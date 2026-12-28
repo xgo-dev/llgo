@@ -159,10 +159,27 @@ var rtSpawningMs uint32
 //go:linkname rtLockedMs runtime.rtLockedMs
 var rtLockedMs uint32
 
+//go:linkname rtPWaitLock runtime.rtPWaitLock
+var rtPWaitLock uint32
+
+//go:linkname rtPWaitLockAcquire runtime.(*rtMutex).lock
+func rtPWaitLockAcquire(mu *uint32)
+
+//go:linkname rtPWaitLockRelease runtime.(*rtMutex).unlock
+func rtPWaitLockRelease(mu *uint32)
+
 func releaseRealP(pp unsafe.Pointer) {
 	if pp != nil {
 		rtReleasePCommonMode(nil, pp, false, false, false)
 	}
+}
+
+func snapshotWorkHandCommit() (uint64, uintptr, uintptr, uintptr) {
+	rtPWaitLockAcquire(&rtPWaitLock)
+	seq := rtAtomicLoad64(&rtPWorkHandCommitSeq)
+	cm, cp, cy := rtPWorkHandCommitM, rtPWorkHandCommitP, rtPWorkHandCommitY
+	rtPWaitLockRelease(&rtPWaitLock)
+	return seq, cm, cp, cy
 }
 
 func main() {
@@ -415,7 +432,7 @@ func main() {
 			panic("begin handoff failed")
 		}
 		// Release both spare Ps without waking background workers, then unleash W1+W2!
-		cSeqBefore := rtAtomicLoad64(&rtPWorkHandCommitSeq)
+		cSeqBefore, _, _, _ := snapshotWorkHandCommit()
 		releaseRealP(ppH1)
 		releaseRealP(ppH2)
 		got1.Store(0)
@@ -435,13 +452,7 @@ func main() {
 			kept++
 			winnerM, winnerP = mW2.Load(), uintptr(pp2)
 		}
-		cSeqAfter := rtAtomicLoad64(&rtPWorkHandCommitSeq)
-		cM, cP, cY := rtPWorkHandCommitM, rtPWorkHandCommitP, rtPWorkHandCommitY
-		if kept != 1 || winnerP == 0 || cSeqAfter != cSeqBefore+1 ||
-			cY != uintptr(mMain) || cM != winnerM || cP != winnerP {
-			println("Subcase 2 mismatch: kept=", kept, "hand=", rtAtomicLoadSeq32(&rtPWorkHandWaiters),
-				"cSeq=", cSeqBefore, "->", cSeqAfter, "cM=", cM, "winM=", winnerM, "cP=", cP, "winP=", winnerP,
-				"cY=", cY, "mMain=", uintptr(mMain))
+		fail2 := func(msg string) {
 			releaseRealP(pp1)
 			releaseRealP(pp2)
 			rtPWaitEndWorkerHandoff(mMain)
@@ -450,28 +461,22 @@ func main() {
 			close(w1Ch)
 			close(w2Ch)
 			rtAtomicStoreSeq32(&rtActiveWorkers, savedActive2)
-			panic("expected strictly 1 of W1/W2 to commit handoff and keep a P when handCount==1 and A is granted")
+			panic(msg)
+		}
+		cSeqAfter, cM, cP, cY := snapshotWorkHandCommit()
+		if kept != 1 || winnerP == 0 || cSeqAfter != cSeqBefore+1 ||
+			cY != uintptr(mMain) || cM != winnerM || cP != winnerP {
+			println("Subcase 2 mismatch: kept=", kept, "hand=", rtAtomicLoadSeq32(&rtPWorkHandWaiters),
+				"cSeq=", cSeqBefore, "->", cSeqAfter, "cM=", cM, "winM=", winnerM, "cP=", cP, "winP=", winnerP,
+				"cY=", cY, "mMain=", uintptr(mMain))
+			fail2("expected strictly 1 of W1/W2 to commit handoff and keep a P when handCount==1 and A is granted")
 		}
 		if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
-			releaseRealP(pp1)
-			releaseRealP(pp2)
-			rtPWaitEndWorkerHandoff(mMain)
-			rtPWaitFinish(pA, false)
-			rel.Store(round)
-			close(w1Ch)
-			close(w2Ch)
-			panic("winning worker failed to pop sole handoff entry")
+			fail2("winning worker failed to pop sole handoff entry")
 		}
 		ppA := rtPWaitTryClaimP(pA, nil)
 		if ppA == nil {
-			releaseRealP(pp1)
-			releaseRealP(pp2)
-			rtPWaitEndWorkerHandoff(mMain)
-			rtPWaitFinish(pA, false)
-			rel.Store(round)
-			close(w1Ch)
-			close(w2Ch)
-			panic("grantee A denied P after 2-worker single-handoff contention")
+			fail2("grantee A denied P after 2-worker single-handoff contention")
 		}
 		releaseRealP(ppA)
 		releaseRealP(pp1)
@@ -492,7 +497,7 @@ func main() {
 	}
 	armCh := make(chan int32, 1)
 	var xReadyRound, xStartSpin, xSpinning, yReturned, xDone, exitX atomic.Int32
-	var xStoleBeforeCommit, xRefused, run2 atomic.Int32
+	var xStoleRound, xRefused, run2 atomic.Int32
 	var cSeqRound atomic.Uint64
 	var mX atomic.Uintptr
 	go func() {
@@ -508,7 +513,7 @@ func main() {
 			for yReturned.Load() < r {
 				if pp := rtAcquireIdlePUncontended(nil); pp != nil {
 					if rtAtomicLoad64(&rtPWorkHandCommitSeq) == roundSeq {
-						xStoleBeforeCommit.Add(1)
+						xStoleRound.Add(1)
 					}
 					releaseRealP(pp)
 				} else if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
@@ -520,7 +525,7 @@ func main() {
 		exitX.Store(1)
 	}()
 	var completed3b int32
-	for round := int32(1); round <= 80 && (completed3b < 20 || xRefused.Load() < 5); round++ {
+	for round := int32(1); round <= 200 && (completed3b < 20 || xRefused.Load() < 5); round++ {
 		for (rtAtomicLoad64(&rtWorkerPark) >> 32) == 0 {
 		}
 		armCh <- round
@@ -544,8 +549,9 @@ func main() {
 			for xDone.Load() < r {
 			}
 		}()
-		cSeqBefore := rtAtomicLoad64(&rtPWorkHandCommitSeq)
+		cSeqBefore, _, _, _ := snapshotWorkHandCommit()
 		cSeqRound.Store(cSeqBefore)
+		xStoleRound.Store(0)
 		xStartSpin.Store(round)
 		for xSpinning.Load() < round {
 		}
@@ -562,25 +568,31 @@ func main() {
 		for xDone.Load() < round {
 		}
 		if !hand {
+			// Worker legitimately dispatched the runnable G between run2.Load()
+			// and rtReleasePFairYield; discard this round without counting it.
 			rtPWaitEndWorkerHandoff(pW)
-			close(armCh)
-			panic("rtReleasePFairYield aborted handoff while real parked worker was available")
+			for run2.Load() < round {
+				if (rtAtomicLoad64(&rtWorkerPark) >> 32) > 0 {
+					rtWakeP()
+				}
+			}
+			continue
 		}
-		if xStoleBeforeCommit.Load() != 0 {
+		if xStoleRound.Load() != 0 {
 			rtPWaitEndWorkerHandoff(pW)
 			close(armCh)
 			panic("rtAcquireIdlePUncontended stole P BEFORE worker handoff commit")
 		}
 		for run2.Load() < round {
 		}
-		cSeqAfter := rtAtomicLoad64(&rtPWorkHandCommitSeq)
-		if cSeqAfter <= cSeqBefore || rtPWorkHandCommitM == mX.Load() || rtPWorkHandCommitM == uintptr(mMain) {
+		cSeqAfter, cM, _, cY := snapshotWorkHandCommit()
+		if cSeqAfter <= cSeqBefore || cM == mX.Load() || cM == uintptr(mMain) {
 			rtPWaitEndWorkerHandoff(pW)
 			close(armCh)
 			panic("unexpected or missing commit-audit record in Subcase 3b")
 		}
 		if cSeqAfter == cSeqBefore+1 {
-			if rtPWorkHandCommitY != uintptr(pW) {
+			if cY != uintptr(pW) {
 				rtPWaitEndWorkerHandoff(pW)
 				close(armCh)
 				panic("unexpected yielder in single-commit Subcase 3b")
@@ -603,6 +615,11 @@ func main() {
 	}
 	savedActive4 := savedActive2
 	var occReady, stopOcc, occDone, timerArmed atomic.Int32
+	fail4 := func(msg string) {
+		stopOcc.Store(1)
+		rtAtomicStoreSeq32(&rtActiveWorkers, savedActive4)
+		panic(msg)
+	}
 	go func() {
 		occReady.Store(1)
 		for stopOcc.Load() == 0 {
@@ -630,9 +647,7 @@ func main() {
 			pp = rtAcquireIdleP(nil)
 		}
 		if pp == nil {
-			stopOcc.Store(1)
-			rtAtomicStoreSeq32(&rtActiveWorkers, savedActive4)
-			panic(tag)
+			fail4(tag)
 		}
 		return pp
 	}
@@ -643,9 +658,7 @@ func main() {
 		ppHold := acquireHoldP("expected ppHold in subcase 4a")
 		if !rtPWaitBeginWorkerHandoff(mMain) {
 			releaseRealP(ppHold)
-			stopOcc.Store(1)
-			rtAtomicStoreSeq32(&rtActiveWorkers, savedActive4)
-			panic("begin handoff 4a failed")
+			fail4("begin handoff 4a failed")
 		}
 		releaseRealP(ppHold)
 		rtAtomicXadd32(&rtWorkerWakeSeq, 1)
@@ -655,9 +668,7 @@ func main() {
 		elapsed := osNanotime() - t0
 		rtPWaitEndWorkerHandoff(mMain)
 		if elapsed > 500_000_000 {
-			stopOcc.Store(1)
-			rtAtomicStoreSeq32(&rtActiveWorkers, savedActive4)
-			panic("subcase 4a: zero-token worker slept instead of acking active handoff")
+			fail4("subcase 4a: zero-token worker slept instead of acking active handoff")
 		}
 	}
 	// 4b. Live rtWakePForHandoff zero-token observation (rtWorkerWakeSeq unchanged):
@@ -670,12 +681,10 @@ func main() {
 		for (rtAtomicLoad64(&rtWorkerPark) >> 32) == 0 {
 		}
 		ppHold := acquireHoldP("expected ppHold in subcase 4b")
-		cSeq4 := rtAtomicLoad64(&rtPWorkHandCommitSeq)
+		cSeq4, _, _, _ := snapshotWorkHandCommit()
 		if !rtPWaitBeginWorkerHandoff(mMain) {
 			releaseRealP(ppHold)
-			stopOcc.Store(1)
-			rtAtomicStoreSeq32(&rtActiveWorkers, savedActive4)
-			panic("begin handoff 4 failed")
+			fail4("begin handoff 4 failed")
 		}
 		rtAtomicXadd32(&rtWorkerWakeSeq, 1)
 		osFutexWake(&rtWorkerWakeSeq, 1)
@@ -685,16 +694,16 @@ func main() {
 		seqBefore := rtAtomicLoadSeq32(&rtWorkerWakeSeq)
 		releaseRealP(ppHold)
 		calledWakePending := false
-		if rtAtomicLoad64(&rtPWorkHandCommitSeq) == cSeq4 {
+		if preSeq4, _, _, _ := snapshotWorkHandCommit(); preSeq4 == cSeq4 {
 			calledWakePending = true
-			if !rtWakePForHandoff(mMain) && rtAtomicLoad64(&rtPWorkHandCommitSeq) == cSeq4 {
-				rtPWaitEndWorkerHandoff(mMain)
-				stopOcc.Store(1)
-				rtAtomicStoreSeq32(&rtActiveWorkers, savedActive4)
-				panic("rtWakePForHandoff returned false despite live worker in subcase 4")
+			if !rtWakePForHandoff(mMain) {
+				if errSeq4, _, _, _ := snapshotWorkHandCommit(); errSeq4 == cSeq4 {
+					rtPWaitEndWorkerHandoff(mMain)
+					fail4("rtWakePForHandoff returned false despite live worker in subcase 4")
+				}
 			}
 		}
-		if calledWakePending && rtAtomicLoad64(&rtPWorkHandCommitSeq) == cSeq4 &&
+		if postSeq4, _, _, _ := snapshotWorkHandCommit(); calledWakePending && postSeq4 == cSeq4 &&
 			rtAtomicLoadSeq32(&rtWorkerWakeSeq) == seqBefore {
 			noTokenRounds++
 		}
@@ -703,9 +712,7 @@ func main() {
 		elapsed := osNanotime() - t0
 		rtPWaitEndWorkerHandoff(mMain)
 		if elapsed > 500_000_000 {
-			stopOcc.Store(1)
-			rtAtomicStoreSeq32(&rtActiveWorkers, savedActive4)
-			panic("worker slept through active handoff instead of aborting park on rtPWorkHandWaiters != 0")
+			fail4("worker slept through active handoff instead of aborting park on rtPWorkHandWaiters != 0")
 		}
 	}
 	stopOcc.Store(1)

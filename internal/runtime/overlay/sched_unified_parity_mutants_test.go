@@ -653,6 +653,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 		},
 	}
 	mutants = append(mutants, pwaitParityMutants(cloneMap, replaceOnce)...)
+	mutants = append(mutants, pwaitParityExtraMutants(cloneMap, replaceOnce)...)
 
 	// Verify CRLF checkouts (e.g. Windows core.autocrlf) normalize cleanly so
 	// every mutant mutates the source and gets rejected identically.

@@ -3,6 +3,7 @@ package overlay_test
 import (
 	"go/ast"
 	"go/token"
+	"strconv"
 	"strings"
 )
 
@@ -333,7 +334,100 @@ func exprIsExactNotIdlePOrZeroHandoff(expr ast.Expr) bool {
 		(isExactSeqLoadCmpZero(be.X, "rtPWorkHandWaiters", token.EQL) && isNotIdleP(be.Y))
 }
 
-func isExactWorkerParkTokensEqZero(expr ast.Expr) bool {
+func exprIsExactNotSel(expr ast.Expr, x, sel string) bool {
+	u, ok := unwrapParen(expr).(*ast.UnaryExpr)
+	return ok && u.Op == token.NOT && isSelector(u.X, x, sel)
+}
+
+func evalUint64ConstExpr(expr ast.Expr, consts map[string]uint64) (uint64, bool) {
+	e := unwrapParen(expr)
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		if x.Kind != token.INT {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(strings.ReplaceAll(x.Value, "_", ""), 0, 64)
+		return v, err == nil
+	case *ast.Ident:
+		v, ok := consts[x.Name]
+		return v, ok
+	case *ast.CallExpr:
+		if len(x.Args) == 1 {
+			if id, ok := x.Fun.(*ast.Ident); ok && (id.Name == "uint64" || id.Name == "uintptr" || id.Name == "uint32" || id.Name == "int64") {
+				return evalUint64ConstExpr(x.Args[0], consts)
+			}
+		}
+		return 0, false
+	case *ast.BinaryExpr:
+		l, lok := evalUint64ConstExpr(x.X, consts)
+		r, rok := evalUint64ConstExpr(x.Y, consts)
+		if !lok || !rok {
+			return 0, false
+		}
+		switch x.Op {
+		case token.ADD:
+			return l + r, true
+		case token.SUB:
+			return l - r, true
+		case token.SHL:
+			if r >= 64 {
+				return 0, false
+			}
+			return l << r, true
+		case token.SHR:
+			if r >= 64 {
+				return 0, false
+			}
+			return l >> r, true
+		case token.OR:
+			return l | r, true
+		case token.AND:
+			return l & r, true
+		case token.XOR:
+			return l ^ r, true
+		}
+	}
+	return 0, false
+}
+
+func collectUint64Consts(parsedFiles map[string]*ast.File) map[string]uint64 {
+	consts := make(map[string]uint64)
+	for pass := 0; pass < 3; pass++ {
+		changed := false
+		for _, f := range parsedFiles {
+			if f == nil {
+				continue
+			}
+			for _, decl := range f.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.CONST {
+					continue
+				}
+				for _, sp := range gd.Specs {
+					vs, ok := sp.(*ast.ValueSpec)
+					if !ok || len(vs.Names) != len(vs.Values) {
+						continue
+					}
+					for i, name := range vs.Names {
+						if _, exists := consts[name.Name]; exists {
+							continue
+						}
+						if v, ok := evalUint64ConstExpr(vs.Values[i], consts); ok {
+							consts[name.Name] = v
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return consts
+}
+
+func isExactWorkerParkTokensEqZero(expr ast.Expr, consts map[string]uint64) bool {
 	be, ok := unwrapParen(expr).(*ast.BinaryExpr)
 	if !ok || be.Op != token.EQL {
 		return false
@@ -349,31 +443,38 @@ func isExactWorkerParkTokensEqZero(expr ast.Expr) bool {
 				return false
 			}
 			id, ok := ce.Fun.(*ast.Ident)
-			if !ok || !strings.HasPrefix(id.Name, "rtAtomicLoad") {
+			// rtAtomicLoad64 lowers to AtomicAcquire and rtAtomicLoadSeq64 to
+			// AtomicSeqCst; strictly reject rtAtomicLoadRelaxed64 / 32-bit loads.
+			if !ok || (id.Name != "rtAtomicLoad64" && id.Name != "rtAtomicLoadSeq64") {
 				return false
 			}
 			ue, ok := unwrapParen(ce.Args[0]).(*ast.UnaryExpr)
 			return ok && ue.Op == token.AND && isIdent(ue.X, "rtWorkerPark")
 		}
 		isTokenMask := func(x ast.Expr) bool {
-			if isIdent(x, "rtWorkerParkTokenMask") {
-				return true
-			}
-			bl, ok := unwrapParen(x).(*ast.BasicLit)
-			return ok && bl.Kind == token.INT && strings.EqualFold(bl.Value, "0xFFFFFFFF")
+			v, ok := evalUint64ConstExpr(x, consts)
+			return ok && v == 0xFFFFFFFF
 		}
 		return (isParkLoad(m.X) && isTokenMask(m.Y)) || (isTokenMask(m.X) && isParkLoad(m.Y))
 	}
 	return (isMaskedParkLoad(be.X) && isIntLit(be.Y, "0")) || (isIntLit(be.X, "0") && isMaskedParkLoad(be.Y))
 }
 
-func isDirectCallStmt(st ast.Stmt, fnName string) bool {
+func isDirectCallStmtWithIdents(st ast.Stmt, fnName string, argNames ...string) bool {
 	es, ok := st.(*ast.ExprStmt)
 	if !ok {
 		return false
 	}
 	ce, ok := unwrapParen(es.X).(*ast.CallExpr)
-	return ok && isIdent(ce.Fun, fnName)
+	if !ok || !isIdent(ce.Fun, fnName) || len(ce.Args) != len(argNames) {
+		return false
+	}
+	for i, want := range argNames {
+		if !isIdent(ce.Args[i], want) {
+			return false
+		}
+	}
+	return true
 }
 
 func isDirectWakingMarkIfWorkerStmt(st ast.Stmt) bool {
@@ -394,8 +495,9 @@ func isDirectWakingMarkIfWorkerStmt(st ast.Stmt) bool {
 
 // workerLoopRunCoroChainMarksWaking verifies EVERY `if rtRunCoroChain(...) { continue }`
 // site followed by `curP = nil` in rtWorkerLoop (both normal and spin dispatch)
-// executes an unconditional top-level `rtWorkerWakingMarkIfWorker(mp, &workerWaking)`
-// statement strictly before `curP = nil`.
+// uses strictly positive `rtRunCoroChain(...)` polarity with no `else`, executes
+// an unconditional `continue` inside the body, and executes an unconditional
+// top-level `rtWorkerWakingMarkIfWorker(mp, &workerWaking)` strictly before `curP = nil`.
 func workerLoopRunCoroChainMarksWaking(fn *ast.FuncDecl) bool {
 	if fn == nil || fn.Body == nil {
 		return false
@@ -424,7 +526,18 @@ func workerLoopRunCoroChainMarksWaking(fn *ast.FuncDecl) bool {
 			}
 			if idxNil > i {
 				sites++
-				if idxMark > i && idxMark < idxNil {
+				ce, okCall := unwrapParen(ifs.Cond).(*ast.CallExpr)
+				condPositive := okCall && isIdent(ce.Fun, "rtRunCoroChain")
+				bodyContinues := false
+				if ifs.Body != nil {
+					for _, bst := range ifs.Body.List {
+						if br, ok := bst.(*ast.BranchStmt); ok && br.Tok == token.CONTINUE && br.Label == nil {
+							bodyContinues = true
+							break
+						}
+					}
+				}
+				if ifs.Init == nil && ifs.Else == nil && condPositive && bodyContinues && idxMark > i && idxMark < idxNil {
 					okSites++
 				}
 			}

@@ -62,9 +62,10 @@ func workerAcquireLinearizableUnderLock(fn *ast.FuncDecl) bool {
 // workerLoopUsesWorkerHasIdlePConsistently verifies rtWorkerLoop's park block
 // captures `workerHasIdleP := rtHasIdlePForWorker()`, uses workerHasIdleP in
 // the timer-deadline check, canSleep, watchdog arm condition, AND checks
-// `(!workerHasIdleP || rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0)` in the
-// worker `!mp.isMain` canSleep branch with zero raw rtHasIdleP() calls.
-func workerLoopUsesWorkerHasIdlePConsistently(fn *ast.FuncDecl) bool {
+// `(rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 && (!workerHasIdleP || rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0)`
+// strictly inside the worker (`!mp.isMain` / `else` of `if mp.isMain`) branch
+// of `if canSleep` with zero raw rtHasIdleP() calls.
+func workerLoopUsesWorkerHasIdlePConsistently(fn *ast.FuncDecl, consts map[string]uint64) bool {
 	okPark := false
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		fs, ok := n.(*ast.ForStmt)
@@ -107,18 +108,31 @@ func workerLoopUsesWorkerHasIdlePConsistently(fn *ast.FuncDecl) bool {
 					canSleepUsesVar = true
 				}
 			}
-			if ifs, ok := st.(*ast.IfStmt); ok && isIdent(ifs.Cond, "canSleep") {
-				ast.Inspect(ifs.Body, func(cn ast.Node) bool {
-					as, ok := cn.(*ast.AssignStmt)
-					if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !isIdent(as.Lhs[0], "canSleep") {
-						return true
+			if ifs, ok := st.(*ast.IfStmt); ok && isIdent(ifs.Cond, "canSleep") && ifs.Body != nil {
+				for _, bst := range ifs.Body.List {
+					bif, ok := bst.(*ast.IfStmt)
+					if !ok {
+						continue
 					}
-					if astHasIdentOrSel(as.Rhs[0], "rtWorkerPark") {
+					var workerBlk *ast.BlockStmt
+					if isSelector(bif.Cond, "mp", "isMain") {
+						workerBlk, _ = bif.Else.(*ast.BlockStmt)
+					} else if exprIsExactNotSel(bif.Cond, "mp", "isMain") {
+						workerBlk = bif.Body
+					}
+					if workerBlk == nil {
+						continue
+					}
+					for _, wst := range workerBlk.List {
+						as, ok := wst.(*ast.AssignStmt)
+						if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !isIdent(as.Lhs[0], "canSleep") {
+							continue
+						}
 						leaves := splitLandLeaves(as.Rhs[0])
 						if len(leaves) == 2 {
 							var sawParkLeaf, sawHandoffLeaf bool
 							for _, leaf := range leaves {
-								if isExactWorkerParkTokensEqZero(leaf) {
+								if isExactWorkerParkTokensEqZero(leaf, consts) {
 									sawParkLeaf = true
 								} else if exprIsExactNotIdlePOrZeroHandoff(leaf) {
 									sawHandoffLeaf = true
@@ -129,8 +143,7 @@ func workerLoopUsesWorkerHasIdlePConsistently(fn *ast.FuncDecl) bool {
 							}
 						}
 					}
-					return true
-				})
+				}
 			}
 		}
 		if timerUsesVar && canSleepUsesVar && watchdogUsesVar && handoffParkAbortOK && !rawIdlePCall {
@@ -435,11 +448,12 @@ func auditPWaitAndHandoffParity(
 			addErr("rtShrinkDetachRetiredPsSTW must clear retired rtRunningPMask bits via rtReleaseRunningBitWithGrantRefresh")
 		}
 	})
+	constVals := collectUint64Consts(parsedFiles)
 	checkFunc("rtWorkerLoop", func(idents, sels, calls map[string]bool) {
 		if !idents["rtTimedParkers"] {
 			addErr("rtWorkerLoop must maintain rtTimedParkers around timed osFutexWait")
 		}
-		if !workerLoopUsesWorkerHasIdlePConsistently(funcs["rtWorkerLoop"]) {
+		if !workerLoopUsesWorkerHasIdlePConsistently(funcs["rtWorkerLoop"], constVals) {
 			addErr("rtWorkerLoop must use workerHasIdleP := rtHasIdlePForWorker() consistently for timer-deadline/delay, canSleep (including rtPWorkHandWaiters == 0), AND watchdog arming with zero raw rtHasIdleP() calls in the park block")
 		}
 		firstSpawnOK, preNetpollOK := workerLoopFirstSpawnAndPreNetpollOK(funcs["rtWorkerLoop"])
@@ -477,10 +491,10 @@ func auditPWaitAndHandoffParity(
 		fn := funcs["rtExtThreadDestructor"]
 		idxFinish, idxEndHand, idxFree := -1, -1, -1
 		for i, st := range fn.Body.List {
-			if isDirectCallStmt(st, "rtPWaitFinish") && idxFinish < 0 {
+			if isDirectCallStmtWithIdents(st, "rtPWaitFinish", "mp", "true") && idxFinish < 0 {
 				idxFinish = i
 			}
-			if isDirectCallStmt(st, "rtPWaitEndWorkerHandoff") && idxEndHand < 0 {
+			if isDirectCallStmtWithIdents(st, "rtPWaitEndWorkerHandoff", "mp") && idxEndHand < 0 {
 				idxEndHand = i
 			}
 			if (isLockCallStmt(st, "gcExtMLock", "lock") || astHasIdentOrSel(st, "gcExtMFreeHead")) && idxFree < 0 {
@@ -488,7 +502,7 @@ func auditPWaitAndHandoffParity(
 			}
 		}
 		if idxFinish < 0 || idxEndHand < 0 || idxFree <= idxFinish || idxFree <= idxEndHand {
-			addErr("rtExtThreadDestructor must call both rtPWaitFinish and rtPWaitEndWorkerHandoff unconditionally before gcExtMLock.lock()/gcExtMFreeHead")
+			addErr("rtExtThreadDestructor must call both rtPWaitFinish and rtPWaitEndWorkerHandoff unconditionally before gcExtMLock.lock()/gcExtMFreeHead with exact args (mp, true) and (mp)")
 		}
 	})
 	checkFunc("rtWakePForHandoff", func(idents, sels, calls map[string]bool) {
