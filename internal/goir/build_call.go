@@ -67,17 +67,20 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 		return []int{fl.emitZeroValue(fl.b.types.lower(dstT))}
 	}
 
-	// 2. Universe builtins (len, cap, make, new, append, copy, delete, close, panic, recover, ...).
-	if id, ok := funExpr.(*ast.Ident); ok {
-		if bi, ok := fl.b.info.Uses[id].(*gotypes.Builtin); ok && bi != nil {
-			return fl.lowerBuiltinCall(bi.Name(), call)
-		}
+	// 2. Universe and unsafe.* builtins (including aliased and dot-imported unsafe).
+	var biIdent *ast.Ident
+	switch f := funExpr.(type) {
+	case *ast.Ident:
+		biIdent = f
+	case *ast.SelectorExpr:
+		biIdent = f.Sel
 	}
-
-	// 3. unsafe.* builtins (unsafe.Add, unsafe.Slice, unsafe.SliceData, unsafe.String, unsafe.StringData).
-	if sel, ok := funExpr.(*ast.SelectorExpr); ok {
-		if bi, ok := fl.b.info.Uses[sel.Sel].(*gotypes.Builtin); ok && bi != nil {
-			return fl.lowerUnsafeBuiltin(bi.Name(), call)
+	if biIdent != nil {
+		if bi, ok := fl.b.info.Uses[biIdent].(*gotypes.Builtin); ok && bi != nil {
+			if bi.Pkg() == gotypes.Unsafe {
+				return fl.lowerUnsafeBuiltin(bi.Name(), call)
+			}
+			return fl.lowerBuiltinCall(bi.Name(), call)
 		}
 	}
 
@@ -498,7 +501,9 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 			}
 			return []int{fl.emitConstInt(intTID, u.Len())}
 		case *gotypes.Pointer:
-			_ = fl.lowerExpr(call.Args[0])
+			if fl.exprHasCallOrRecv(call.Args[0]) {
+				_ = fl.lowerExpr(call.Args[0])
+			}
 			arr := gotypes.Unalias(u.Elem()).Underlying().(*gotypes.Array)
 			return []int{fl.emitConstInt(intTID, arr.Len())}
 		}
@@ -518,7 +523,9 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 			}
 			return []int{fl.emitConstInt(intTID, u.Len())}
 		case *gotypes.Pointer:
-			_ = fl.lowerExpr(call.Args[0])
+			if fl.exprHasCallOrRecv(call.Args[0]) {
+				_ = fl.lowerExpr(call.Args[0])
+			}
 			arr := gotypes.Unalias(u.Elem()).Underlying().(*gotypes.Array)
 			return []int{fl.emitConstInt(intTID, arr.Len())}
 		}
@@ -549,24 +556,24 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 		dstTID := fl.b.types.lower(dstGoT)
 		switch gotypes.Unalias(dstGoT).Underlying().(type) {
 		case *gotypes.Slice:
-			lenV := fl.lowerExprAs(call.Args[1], gotypes.Typ[gotypes.Int])
+			lenV := fl.lowerMakeSize(call.Args[1])
 			capV := lenV
 			if len(call.Args) >= 3 {
-				capV = fl.lowerExprAs(call.Args[2], gotypes.Typ[gotypes.Int])
+				capV = fl.lowerMakeSize(call.Args[2])
 			}
 			res, _ := fl.emitMemTuple(OpSliceMake, 0, 0, dstTID, 0, []TypeID{dstTID}, call.Pos(), lenV, capV)
 			return res
 		case *gotypes.Map:
 			hintV := fl.emitConstInt(intTID, 0)
 			if len(call.Args) >= 2 {
-				hintV = fl.lowerExprAs(call.Args[1], gotypes.Typ[gotypes.Int])
+				hintV = fl.lowerMakeSize(call.Args[1])
 			}
 			res, _ := fl.emitMemTuple(OpMapMake, 0, 0, dstTID, 0, []TypeID{dstTID}, call.Pos(), hintV)
 			return res
 		case *gotypes.Chan:
 			bufV := fl.emitConstInt(intTID, 0)
 			if len(call.Args) >= 2 {
-				bufV = fl.lowerExprAs(call.Args[1], gotypes.Typ[gotypes.Int])
+				bufV = fl.lowerMakeSize(call.Args[1])
 			}
 			res, _ := fl.emitMemTuple(OpChanMake, 0, 0, dstTID, 0, []TypeID{dstTID}, call.Pos(), bufV)
 			return res
@@ -721,4 +728,15 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 		return nil
 	}
 	return nil
+}
+
+// lowerMakeSize lowers a make size/capacity/hint operand preserving runtime
+// integer width and signedness so 32-bit lowering checks 64-bit overflow and
+// negative values before narrowing to target int.
+func (fl *funcLowerer) lowerMakeSize(e ast.Expr) int {
+	e = ast.Unparen(e)
+	if tv, ok := fl.b.info.Types[e]; ok && tv.Value != nil {
+		return fl.lowerExprAs(e, gotypes.Typ[gotypes.Int])
+	}
+	return fl.lowerExpr(e)
 }

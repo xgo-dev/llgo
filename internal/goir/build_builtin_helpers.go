@@ -12,18 +12,14 @@ func (fl *funcLowerer) lowerMinMax(isMin bool, call *ast.CallExpr) int {
 	boolTID := fl.b.types.basic(TypeBool)
 	accSlot := fl.emitAllocInEntry(resTID, resGoT)
 
-	first := fl.lowerExprAs(call.Args[0], resGoT)
-	fl.emitStore(accSlot.ptrVal, first, call.Args[0].Pos())
-
 	cmpOp := OpCmpLT
 	if !isMin {
 		cmpOp = OpCmpGT
 	}
 	resKind := fl.b.pkg.Type(resTID).Kind()
 	isFloat := resKind == TypeFloat32 || resKind == TypeFloat64
-	for _, argExpr := range call.Args[1:] {
-		pos := argExpr.Pos()
-		cand := fl.lowerExprAs(argExpr, resGoT)
+
+	mergeCand := func(cand int, pos token.Pos) {
 		cur := fl.emitLoad(resTID, accSlot.ptrVal, pos)
 		cond := fl.emit(irVal{op: cmpOp, typeID: boolTID, args: []int{cand, cur}, pos: pos, slotID: -1})
 		if !isFloat {
@@ -36,7 +32,7 @@ func (fl *funcLowerer) lowerMinMax(isMin bool, call *ast.CallExpr) int {
 			fl.termPlain(joinBlk)
 
 			fl.curBlk = joinBlk
-			continue
+			return
 		}
 		// Per Go spec:
 		//  1. NaN propagates whenever any floating-point argument is NaN.
@@ -78,15 +74,57 @@ func (fl *funcLowerer) lowerMinMax(isMin bool, call *ast.CallExpr) int {
 
 		fl.curBlk = joinBlk
 	}
+
+	if len(call.Args) == 1 {
+		if tup, ok := fl.exprGoType(call.Args[0]).(*gotypes.Tuple); ok && tup.Len() >= 2 {
+			pos := call.Args[0].Pos()
+			rawVals := fl.lowerMultiExpr(call.Args[0], tup.Len())
+			first := fl.emitAssignConvert(rawVals[0], fl.substType(tup.At(0).Type()), resGoT, pos)
+			fl.emitStore(accSlot.ptrVal, first, pos)
+			for i := 1; i < len(rawVals); i++ {
+				cand := fl.emitAssignConvert(rawVals[i], fl.substType(tup.At(i).Type()), resGoT, pos)
+				mergeCand(cand, pos)
+			}
+			return fl.emitLoad(resTID, accSlot.ptrVal, call.Pos())
+		}
+	}
+
+	first := fl.lowerExprAs(call.Args[0], resGoT)
+	fl.emitStore(accSlot.ptrVal, first, call.Args[0].Pos())
+	for _, argExpr := range call.Args[1:] {
+		pos := argExpr.Pos()
+		cand := fl.lowerExprAs(argExpr, resGoT)
+		mergeCand(cand, pos)
+	}
 	return fl.emitLoad(resTID, accSlot.ptrVal, call.Pos())
+}
+
+func (fl *funcLowerer) lowerUnsafePairArgs(call *ast.CallExpr, arg0DstT gotypes.Type) (int, int) {
+	if len(call.Args) == 1 {
+		if tup, ok := fl.exprGoType(call.Args[0]).(*gotypes.Tuple); ok && tup.Len() >= 2 {
+			vals := fl.lowerMultiExpr(call.Args[0], tup.Len())
+			arg0 := vals[0]
+			if arg0DstT != nil {
+				arg0 = fl.emitAssignConvert(arg0, fl.substType(tup.At(0).Type()), arg0DstT, call.Pos())
+			}
+			return arg0, vals[1]
+		}
+	}
+	var arg0 int
+	if arg0DstT != nil {
+		arg0 = fl.lowerExprAs(call.Args[0], arg0DstT)
+	} else {
+		arg0 = fl.lowerExpr(call.Args[0])
+	}
+	arg1 := fl.lowerExpr(call.Args[1])
+	return arg0, arg1
 }
 
 func (fl *funcLowerer) lowerUnsafeBuiltin(name string, call *ast.CallExpr) []int {
 	resTID := fl.b.types.lower(fl.exprConcreteType(call))
 	switch name {
 	case "Add":
-		ptr := fl.lowerExprAs(call.Args[0], gotypes.Typ[gotypes.UnsafePointer])
-		off := fl.lowerExpr(call.Args[1])
+		ptr, off := fl.lowerUnsafePairArgs(call, gotypes.Typ[gotypes.UnsafePointer])
 		return []int{fl.emit(irVal{op: OpPtrAdd, typeID: resTID, args: []int{ptr, off}, pos: call.Pos(), slotID: -1})}
 	case "SliceData":
 		sl := fl.lowerExpr(call.Args[0])
@@ -99,18 +137,11 @@ func (fl *funcLowerer) lowerUnsafeBuiltin(name string, call *ast.CallExpr) []int
 		if slT, ok := gotypes.Unalias(fl.exprConcreteType(call)).Underlying().(*gotypes.Slice); ok {
 			ptrGoT = gotypes.NewPointer(slT.Elem())
 		}
-		var ptr int
-		if ptrGoT != nil {
-			ptr = fl.lowerExprAs(call.Args[0], ptrGoT)
-		} else {
-			ptr = fl.lowerExpr(call.Args[0])
-		}
-		n := fl.lowerExpr(call.Args[1])
+		ptr, n := fl.lowerUnsafePairArgs(call, ptrGoT)
 		res, _ := fl.emitMemTuple(OpIntrinsic, 0, fl.b.internSym("unsafe.Slice"), 0, 0, []TypeID{resTID}, call.Pos(), ptr, n)
 		return res
 	case "String":
-		ptr := fl.lowerExprAs(call.Args[0], gotypes.NewPointer(gotypes.Typ[gotypes.Byte]))
-		n := fl.lowerExpr(call.Args[1])
+		ptr, n := fl.lowerUnsafePairArgs(call, gotypes.NewPointer(gotypes.Typ[gotypes.Byte]))
 		res, _ := fl.emitMemTuple(OpIntrinsic, 0, fl.b.internSym("unsafe.String"), 0, 0, []TypeID{resTID}, call.Pos(), ptr, n)
 		return res
 	case "Sizeof":
@@ -149,9 +180,9 @@ func (fl *funcLowerer) lowerUnsafeBuiltin(name string, call *ast.CallExpr) []int
 	return []int{fl.emitZeroValue(resTID)}
 }
 
-// exprHasCallOrRecv reports whether e contains a function call (excluding type
-// conversions) or channel receive, matching Go's len/cap/range evaluation rule
-// for array expressions.
+// exprHasCallOrRecv reports whether e contains a non-constant function call
+// (excluding type conversions and compile-time constant builtins) or channel
+// receive, matching Go's len/cap/range evaluation rule for array expressions.
 func (fl *funcLowerer) exprHasCallOrRecv(e ast.Expr) bool {
 	found := false
 	ast.Inspect(e, func(n ast.Node) bool {
@@ -163,6 +194,9 @@ func (fl *funcLowerer) exprHasCallOrRecv(e ast.Expr) bool {
 			return false
 		case *ast.CallExpr:
 			if tv, ok := fl.b.info.Types[ast.Unparen(x.Fun)]; ok && tv.IsType() {
+				return true
+			}
+			if tv, ok := fl.b.info.Types[x]; ok && tv.Value != nil {
 				return true
 			}
 			found = true

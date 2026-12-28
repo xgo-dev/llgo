@@ -673,7 +673,7 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		}
 	}
 
-	gp, err := readGenericPackage(r, out.summary.PkgPath, out.summary.PkgName)
+	gp, err := readGenericPackage(r, out.summary.PkgPath, out.summary.PkgName, out.summary.GoVersion)
 	if err != nil {
 		return nil, err
 	}

@@ -111,6 +111,7 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 		var elemGoT gotypes.Type
 		var elemTID TypeID
 		isSlice := false
+		hasValVar := s.Value != nil
 		needVal := s.Value != nil && !isBlankIdent(s.Value)
 
 		switch x := u.(type) {
@@ -120,7 +121,7 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 			lenVal = fl.emit(irVal{op: OpSliceLen, typeID: intTID, args: []int{baseVal}, pos: s.X.Pos(), slotID: -1})
 			elemGoT = fl.substType(x.Elem())
 		case *gotypes.Array:
-			if needVal || fl.exprHasCallOrRecv(s.X) {
+			if hasValVar || fl.exprHasCallOrRecv(s.X) {
 				arrVal := fl.lowerExpr(s.X)
 				if needVal {
 					// Copy array value once per Go spec so mutating the original array
@@ -135,9 +136,9 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 			elemGoT = fl.substType(x.Elem())
 		case *gotypes.Pointer:
 			arr := gotypes.Unalias(x.Elem()).Underlying().(*gotypes.Array)
-			if needVal || fl.exprHasCallOrRecv(s.X) {
+			if hasValVar || fl.exprHasCallOrRecv(s.X) {
 				baseVal = fl.lowerExpr(s.X)
-				if needVal {
+				if needVal && arr.Len() > 0 {
 					fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, s.X.Pos(), baseVal)
 				}
 			}
@@ -566,13 +567,17 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 			if inLoop {
 				fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, ci.clause.Pos(), bufPtr)
 			}
-			if ci.recvValUsed {
-				t0 := fl.prepareLHSTarget(ci.recvStmt.Lhs[0], isDef)
-				fl.storeTarget(t0, recvVal, ci.elemGoT, ci.clause.Pos())
+			// Evaluate all LHS target operands left-to-right before storing
+			// either the received value or the ok boolean.
+			targets := make([]lhsTarget, len(ci.recvStmt.Lhs))
+			for i, lhs := range ci.recvStmt.Lhs {
+				targets[i] = fl.prepareLHSTarget(lhs, isDef)
 			}
-			if len(ci.recvStmt.Lhs) == 2 {
-				t1 := fl.prepareLHSTarget(ci.recvStmt.Lhs[1], isDef)
-				fl.storeTarget(t1, recvOK, gotypes.Typ[gotypes.Bool], ci.clause.Pos())
+			if ci.recvValUsed && len(targets) >= 1 {
+				fl.storeTarget(targets[0], recvVal, ci.elemGoT, ci.clause.Pos())
+			}
+			if len(targets) == 2 {
+				fl.storeTarget(targets[1], recvOK, gotypes.Typ[gotypes.Bool], ci.clause.Pos())
 			}
 		} else if inLoop {
 			fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, ci.clause.Pos(), bufPtr)

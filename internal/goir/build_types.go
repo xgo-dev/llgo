@@ -151,11 +151,20 @@ func canonicalTypeName(t gotypes.Type, localNames map[*gotypes.TypeName]string) 
 		parts := make([]string, x.NumFields())
 		for i := range x.NumFields() {
 			f := x.Field(i)
+			ftStr := canonicalTypeName(f.Type(), localNames)
 			name := f.Name()
-			if !token.IsExported(name) && f.Pkg() != nil {
+			if !token.IsExported(name) && f.Pkg() != nil && f.Pkg().Path() != "" {
 				name = f.Pkg().Path() + "." + name
 			}
-			parts[i] = name + " " + canonicalTypeName(f.Type(), localNames)
+			if f.Embedded() {
+				if embeddedFieldMatchesTypeName(f) {
+					parts[i] = ftStr
+				} else {
+					parts[i] = name + " = " + ftStr
+				}
+			} else {
+				parts[i] = name + " " + ftStr
+			}
 			if tag := x.Tag(i); tag != "" {
 				parts[i] += fmt.Sprintf(" %q", tag)
 			}

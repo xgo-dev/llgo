@@ -114,16 +114,13 @@ emit_merged_xfail_yaml() {
   local overlay_file="$1"
   cat > "$overlay_file" <<'YAML'
   # --- dev-branch compat xfail overlay (audited against GOROOT/test) ---
-  # 7 empirically verified run failures on dev:
+  # 6 empirically verified run failures on dev:
   - directive: run
     case: convert5.go
     reason: dev float-to-uint32 negative overflow conversion differs from gc baseline
   - directive: run
     case: inline_caller.go
     reason: dev caller frame tail reports runtime.rtCallRawFn0 instead of runtime.main
-  - directive: run
-    case: fixedbugs/bug491.go
-    reason: dev builtin argument evaluation ordering differs on cap/complex/imag/len/real
   - directive: run
     case: fixedbugs/issue22605.go
     reason: dev type assertion error behavior differs on interface conversion

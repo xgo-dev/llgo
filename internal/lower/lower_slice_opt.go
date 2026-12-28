@@ -135,6 +135,26 @@ func (fl *funcLowerer) scanFusedAppendMakes(rpo []ssa.BlockID) {
 	}
 }
 
+// coerceMakeSizeToWord converts a make size/capacity/hint argument to target
+// Go int width without silently truncating wider 64-bit values on 32-bit
+// targets. Values outside [0, MaxInt] map to overflowVal (-1 for slice/chan so
+// runtime.makeslice/makechan panics, 0 for map matching runtime.makemap64).
+func (fl *funcLowerer) coerceMakeSizeToWord(goVal goir.Value, lirVal ssa.ValueID, overflowVal int64) ssa.ValueID {
+	k := goVal.Type().Kind()
+	argBits := intBitWidth(k, fl.tl.wordSize)
+	wordBits := fl.tl.wordSize * 8
+	if argBits <= wordBits {
+		return fl.coerceToWord(goVal, lirVal)
+	}
+	argPhys := fl.lirFn.Value(lirVal).TypeID
+	maxInt := int64((uint64(1) << (uint(wordBits) - 1)) - 1)
+	maxIntV := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, argPhys, maxInt, "")
+	outOfRange := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", lirVal, maxIntV)
+	trunc := fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", lirVal)
+	ovV := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, overflowVal, "")
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, fl.tl.wordT, 0, "", outOfRange, ovV, trunc)
+}
+
 func (fl *funcLowerer) maxSliceElems(elemSz int64) int64 {
 	var maxInt int64 = math.MaxInt64
 	var maxAlloc uint64 = 1 << 48
@@ -183,13 +203,13 @@ func (fl *funcLowerer) lowerFusedAppendMake(v, mk goir.Value) error {
 	elemAlign := max(elemT.Align(), 1)
 
 	mkLenGo := mk.Arg(0)
-	mkLenVal := fl.coerceToWord(mkLenGo, fl.getVal(mkLenGo.ID()))
+	mkLenVal := fl.coerceMakeSizeToWord(mkLenGo, fl.getVal(mkLenGo.ID()), -1)
 	mkCapGo := mkLenGo
 	mkCapVal := mkLenVal
 	twoDistinct := false
 	if mk.NumArgs() >= 2 && mk.ArgID(1) != mk.ArgID(0) {
 		mkCapGo = mk.Arg(1)
-		mkCapVal = fl.coerceToWord(mkCapGo, fl.getVal(mkCapGo.ID()))
+		mkCapVal = fl.coerceMakeSizeToWord(mkCapGo, fl.getVal(mkCapGo.ID()), -1)
 		twoDistinct = true
 	}
 

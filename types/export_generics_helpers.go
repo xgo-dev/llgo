@@ -7,8 +7,24 @@ import (
 	"go/parser"
 	"go/token"
 	gotypes "go/types"
+	"go/version"
 	"strings"
 )
+
+// prependFileGoVersion attaches a canonical //go:build go1.xx header to a
+// synthesized generic source file whenever its effective Go language version
+// differs from the package's GoVersion (preserving per-file version overrides
+// across L1 ExportData without changing the wire format).
+func prependFileGoVersion(src, fileVer, pkgGoVer string) string {
+	fileLang := version.Lang(fileVer)
+	if fileLang == "" {
+		return src
+	}
+	if fileLang == version.Lang(pkgGoVer) {
+		return src
+	}
+	return "//go:build " + fileLang + "\n\n" + src
+}
 
 func formatCanonicalAST(f *ast.File) (string, bool) {
 	var rawBuf bytes.Buffer

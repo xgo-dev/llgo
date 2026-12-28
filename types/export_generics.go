@@ -23,10 +23,11 @@ type GenericFile struct {
 // GenericPackage bundles canonical generic source files and external import
 // paths for one package.
 type GenericPackage struct {
-	PkgPath string
-	PkgName string
-	Imports []string
-	Files   []GenericFile
+	PkgPath   string
+	PkgName   string
+	GoVersion string
+	Imports   []string
+	Files     []GenericFile
 }
 
 func (g *GenericPackage) clone() *GenericPackage {
@@ -34,10 +35,8 @@ func (g *GenericPackage) clone() *GenericPackage {
 		return nil
 	}
 	return &GenericPackage{
-		PkgPath: g.PkgPath,
-		PkgName: g.PkgName,
-		Imports: slices.Clone(g.Imports),
-		Files:   slices.Clone(g.Files),
+		PkgPath: g.PkgPath, PkgName: g.PkgName, GoVersion: g.GoVersion,
+		Imports: slices.Clone(g.Imports), Files: slices.Clone(g.Files),
 	}
 }
 
@@ -58,7 +57,7 @@ func writeGenericPackage(buf *bytes.Buffer, gp *GenericPackage) {
 	}
 }
 
-func readGenericPackage(r *binReader, pkgPath, pkgName string) (*GenericPackage, error) {
+func readGenericPackage(r *binReader, pkgPath, pkgName, goVersion string) (*GenericPackage, error) {
 	nImps, err := r.readUvarint()
 	if err != nil {
 		return nil, err
@@ -103,10 +102,8 @@ func readGenericPackage(r *binReader, pkgPath, pkgName string) (*GenericPackage,
 		return nil, nil
 	}
 	return &GenericPackage{
-		PkgPath: pkgPath,
-		PkgName: pkgName,
-		Imports: imps,
-		Files:   files,
+		PkgPath: pkgPath, PkgName: pkgName, GoVersion: goVersion,
+		Imports: imps, Files: files,
 	}, nil
 }
 
@@ -114,6 +111,7 @@ func collectAndExtractGenericPackages(
 	rawPkg *gotypes.Package,
 	files []*ast.File,
 	info *gotypes.Info,
+	goVersion string,
 	extMeta exportMetadataProvider,
 ) map[string]*GenericPackage {
 	var out map[string]*GenericPackage
@@ -148,7 +146,7 @@ func collectAndExtractGenericPackages(
 	}
 
 	if rawPkg != nil && len(files) > 0 && info != nil {
-		if selfGP := extractGenericPackage(rawPkg, files, info); selfGP != nil {
+		if selfGP := extractGenericPackage(rawPkg, files, info, goVersion); selfGP != nil {
 			add(rawPkg.Path(), selfGP)
 		}
 	}
@@ -187,7 +185,7 @@ func recvNamedTypeName(fn *gotypes.Func) *gotypes.TypeName {
 	return nil
 }
 
-func extractGenericPackage(rawPkg *gotypes.Package, files []*ast.File, info *gotypes.Info) *GenericPackage {
+func extractGenericPackage(rawPkg *gotypes.Package, files []*ast.File, info *gotypes.Info, goVersion string) *GenericPackage {
 	type funcRec struct {
 		decl      *ast.FuncDecl
 		isGeneric bool
@@ -720,6 +718,7 @@ func extractGenericPackage(rawPkg *gotypes.Package, files []*ast.File, info *got
 		if !ok {
 			continue
 		}
+		src = prependFileGoVersion(src, info.FileVersions[f], goVersion)
 		rawSources = append(rawSources, src)
 	}
 
@@ -732,15 +731,10 @@ func extractGenericPackage(rawPkg *gotypes.Package, files []*ast.File, info *got
 
 	gfiles := make([]GenericFile, len(rawSources))
 	for i, src := range rawSources {
-		gfiles[i] = GenericFile{
-			Name:   "g" + strconv.Itoa(i) + ".go",
-			Source: src,
-		}
+		gfiles[i] = GenericFile{Name: "g" + strconv.Itoa(i) + ".go", Source: src}
 	}
 	return &GenericPackage{
-		PkgPath: rawPkg.Path(),
-		PkgName: rawPkg.Name(),
-		Imports: allImports,
-		Files:   gfiles,
+		PkgPath: rawPkg.Path(), PkgName: rawPkg.Name(), GoVersion: goVersion,
+		Imports: allImports, Files: gfiles,
 	}
 }
