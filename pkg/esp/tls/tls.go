@@ -623,6 +623,8 @@ func dialIP(ip uint32, port uint16, timeoutMs int32, hostname string,
 	// Handshake by quanta: one handshake_step per loop, a poll quantum for
 	// the WANT direction, the same total deadline as the TCP phase.
 	hn := 0
+	readyN := 0
+	wrN := 0
 	for {
 		hn++
 		if hn%50 == 0 {
@@ -634,6 +636,9 @@ func dialIP(ip uint32, port uint16, timeoutMs int32, hostname string,
 			return &TLSConn{h: h, fd: fd}, nil
 		}
 		if r == mbErrWantRead || r == mbErrWantWrite {
+			if r == mbErrWantWrite {
+				wrN++
+			}
 			var ready int32
 			w := int32(0)
 			if r == mbErrWantWrite {
@@ -644,7 +649,11 @@ func dialIP(ip uint32, port uint16, timeoutMs int32, hostname string,
 				netClose(fd)
 				return nil, errOf(pe)
 			}
+			if ready != 0 {
+				readyN++
+			}
 			if past(deadline) {
+				println("[tlsdbg] handshake timeout hn", hn, "ready", readyN, "ww", wrN)
 				tlsFree(h)
 				netClose(fd)
 				return nil, ErrHandshakeTimeout

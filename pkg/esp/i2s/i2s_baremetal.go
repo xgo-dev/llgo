@@ -73,13 +73,16 @@ const (
 // bmPortCount is the chip's I2S instance count (soc_caps.h: 2).
 const bmPortCount = 2
 
-// The DMA ring geometry: 4 descriptors of 480 words (1920 bytes) per
-// channel slot - 240 frames * 4 bytes * 2 slots, the I2S_CHANNEL_DEFAULT
-// buffer size (i2s_common.c:673-707), with desc_num shrunk to 4.
+// The DMA ring geometry: 4 descriptors of 800 words (3200 bytes) per
+// channel slot = 800 frames (50 ms at 16 kHz) per descriptor, 200 ms of
+// audio queued in the ring. A 120 ms ring (480-word descriptors) was not
+// enough to ride out the TTS stream's arrival pattern (frames arrive in
+// pairs: ~30 ms then ~90 ms), so the last descriptor ran dry and the
+// speaker warbled; 200 ms leaves ~2x headroom while still fitting SRAM.
 const (
 	bmDescNum   = 4
-	bmBufWords  = 480
-	bmBufBytes  = bmBufWords * 4  // 1920
+	bmBufWords  = 800
+	bmBufBytes  = bmBufWords * 4  // 3200
 	bmSlotCount = 2 * bmPortCount // port0 TX, port0 RX, port1 TX, port1 RX
 )
 
