@@ -42,6 +42,19 @@ func IsRuntimeInlineHelper(sym string) bool {
 	return rtcontract.IsCrossPkgInlineRuntimeSym(sym)
 }
 
+// IsNoReturnTrapSym reports whether sym is a non-returning panic/fatal trap
+// entrypoint whose call never returns normally to a caller continuation and
+// therefore never creates a coroutine suspension point.
+func IsNoReturnTrapSym(sym string) bool {
+	return rtcontract.HasAttr(sym, rtcontract.AttrNoReturn)
+}
+
+// IsDirectPanicTrapSym reports whether sym is a runtime/EH entrypoint that
+// directly initiates Go panic unwinding.
+func IsDirectPanicTrapSym(sym string) bool {
+	return rtcontract.HasAttr(sym, rtcontract.AttrDirectPanic)
+}
+
 // ColdPanicBlocks marks live blocks in fn that unconditionally terminate in a
 // panic, noreturn trap, or BlockUnreachable without ever being able to reach a
 // BlockRet or enter a cycle. Computed by fixed-point backward induction over
