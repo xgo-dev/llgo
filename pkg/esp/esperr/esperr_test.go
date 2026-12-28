@@ -215,3 +215,33 @@ func withCode(err error, code int32) error {
 	e.Code = code
 	return e
 }
+
+// TestNewSentinel pins the coded sentinel constructor: it keeps the text
+// rendering plus the code annotation, and unwraps to nil like every root.
+func TestNewSentinel(t *testing.T) {
+	s := NewSentinel("esp/x: busy", 16, "EBUSY")
+	if got := s.Error(); got != "esp/x: busy (code 16)" {
+		t.Errorf("Error() = %q, want %q", got, "esp/x: busy (code 16)")
+	}
+	if Code(s) != 16 {
+		t.Errorf("Code() = %d, want 16", Code(s))
+	}
+	if u := s.Unwrap(); u != nil {
+		t.Errorf("Unwrap() = %v, want nil", u)
+	}
+}
+
+// TestEdgeRendering pins the rendering paths the normal shapes miss: a nil
+// receiver, a negative pipeline code and an opError with no next error.
+func TestEdgeRendering(t *testing.T) {
+	var nilErr *Error
+	if got := nilErr.Error(); got != "<nil esperr.Error>" {
+		t.Errorf("nil Error() = %q", got)
+	}
+	if got := (&Error{Code: -125}).Error(); got != "esp error -125" {
+		t.Errorf("negative code rendering = %q", got)
+	}
+	if got := (&opError{op: "esp/x: only"}).Error(); got != "esp/x: only" {
+		t.Errorf("opError without next = %q", got)
+	}
+}
