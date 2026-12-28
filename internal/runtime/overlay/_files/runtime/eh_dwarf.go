@@ -185,6 +185,10 @@ func unwindGetIP(ctx unsafe.Pointer) uintptr
 func unwindGetRegionStart(ctx unsafe.Pointer) uintptr
 
 //llgo:nonblocking
+//go:linkname unwindGetGR C._Unwind_GetGR
+func unwindGetGR(ctx unsafe.Pointer, idx int32) uintptr
+
+//llgo:nonblocking
 //go:linkname unwindSetGR C._Unwind_SetGR
 func unwindSetGR(ctx unsafe.Pointer, idx int32, val uintptr)
 
@@ -682,69 +686,4 @@ func gorecover() any {
 //go:noinline
 func gorecoverDefer() any {
 	return ehRecoverDirect(true)
-}
-
-// --- Stack backtrace via Itanium _Unwind_Backtrace (Darwin + Linux) ---
-
-type ehBacktraceState struct {
-	pcs        *uintptr
-	entries    *uintptr
-	max        int
-	entriesMax int
-	skip       int
-	seen       int
-	count      int
-}
-
-//go:nosplit
-func ehBacktraceCallback(ctx, arg unsafe.Pointer) int32 {
-	st := (*ehBacktraceState)(arg)
-	if st == nil || st.count >= st.max {
-		return urcNormalStop
-	}
-	ip := unwindGetIP(ctx)
-	if ip == 0 {
-		return urcEndOfStack
-	}
-	if st.seen < st.skip {
-		st.seen++
-		return urcNoReason
-	}
-	ptrSz := unsafe.Sizeof(uintptr(0))
-	off := uintptr(st.count) * ptrSz
-	*(*uintptr)(unsafe.Add(unsafe.Pointer(st.pcs), off)) = ip
-	if st.entries != nil && st.count < st.entriesMax {
-		*(*uintptr)(unsafe.Add(unsafe.Pointer(st.entries), off)) = unwindGetRegionStart(ctx)
-	}
-	st.count++
-	if st.count >= st.max {
-		return urcNormalStop
-	}
-	return urcNoReason
-}
-
-//go:nosplit
-func ehBacktraceCodePtr() unsafe.Pointer {
-	fn := ehBacktraceCallback
-	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn)); fv != nil {
-		return *(*unsafe.Pointer)(fv)
-	}
-	return nil
-}
-
-//go:nosplit
-func ehBacktraceSupported() bool { return true }
-
-//go:noinline
-//go:nosplit
-func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int {
-	if maxFrames <= 0 || pcs == nil {
-		return 0
-	}
-	if skip < 0 {
-		skip = 0
-	}
-	st := ehBacktraceState{pcs: pcs, entries: entries, max: maxFrames, entriesMax: maxEntries, skip: skip}
-	_ = unwindBacktrace(ehBacktraceCodePtr(), unsafe.Pointer(&st))
-	return st.count
 }

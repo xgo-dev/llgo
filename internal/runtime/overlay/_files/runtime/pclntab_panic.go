@@ -33,6 +33,7 @@ var (
 	rtPanicRing         [rtPanicRingSize]rtPanicTrace
 	rtPanicOverflowSeq  uint32
 	rtPanicOverflowRing [rtPanicOverflowSize]rtPanicOverflowTrace
+	rtPanicOverflowFPs  [rtPanicOverflowSize][rtPanicMaxFrames]uintptr
 )
 
 //go:linkname rtCapturePanicStack __llgo_rt_capture_panic_stack
@@ -54,17 +55,36 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 	rtAtomicStore32((*uint32)(unsafe.Pointer(&slot.ovIdx)), 0)
 	pcsPtr := (*uintptr)(unsafe.Pointer(&slot.pcs))
 	entPtr := (*uintptr)(unsafe.Pointer(&slot.entries))
-	// Skip ehBacktrace (0) and rtCapturePanicStack (1) so pcs[0] begins at
-	// runtime.gopanic (or the function into which gopanic was inlined).
-	n := ehBacktrace(2, pcsPtr, entPtr, rtPanicInlineFrames, rtPanicInlineFrames)
-	if n == rtPanicInlineFrames {
+	mp := gTLS.m
+	wantFPs := ehWrapMaxFP(mp) != 0
+	var inlineFPs [rtPanicInlineFrames]uintptr
+	var inlineFPPtr *uintptr
+	if wantFPs {
+		inlineFPPtr = &inlineFPs[0]
+	}
+	// Skip ehBacktraceWithFP (0), rtCapturePanicStack (1), and the //go:noinline
+	// ehRaisePanicVal / ehRaiseFaultVal wrapper (2) so pcs[0] begins cleanly at
+	// runtime.gopanic (or fault site) identically with and without PCLN/symbols.
+	rawN := ehBacktraceWithFP(3, pcsPtr, entPtr, inlineFPPtr, rtPanicInlineFrames, rtPanicInlineFrames)
+	n := rawN
+	if wantFPs && n > 0 {
+		n = ehFilterSingleBodyPCs(mp, pcsPtr, entPtr, inlineFPPtr, n)
+	}
+	if rawN == rtPanicInlineFrames {
 		ovSeq := rtAtomicXadd32(&rtPanicOverflowSeq, 1) - 1
 		ovIdx := uintptr(ovSeq) & (rtPanicOverflowSize - 1)
 		ov := (*rtPanicOverflowTrace)(unsafe.Add(unsafe.Pointer(&rtPanicOverflowRing[0]), ovIdx*unsafe.Sizeof(rtPanicOverflowTrace{})))
 		rtAtomicStorePtr(&ov.ex, nil)
 		ovPCs := (*uintptr)(unsafe.Pointer(&ov.pcs))
 		ovEnt := (*uintptr)(unsafe.Pointer(&ov.entries))
-		ovN := ehBacktrace(2, ovPCs, ovEnt, rtPanicMaxFrames, rtPanicMaxFrames)
+		var ovFPPtr *uintptr
+		if wantFPs {
+			ovFPPtr = (*uintptr)(unsafe.Pointer(&rtPanicOverflowFPs[ovIdx][0]))
+		}
+		ovN := ehBacktraceWithFP(3, ovPCs, ovEnt, ovFPPtr, rtPanicMaxFrames, rtPanicMaxFrames)
+		if wantFPs && ovN > 0 {
+			ovN = ehFilterSingleBodyPCs(mp, ovPCs, ovEnt, ovFPPtr, ovN)
+		}
 		if ovN > 0 {
 			rtAtomicStore32((*uint32)(unsafe.Pointer(&ov.n)), uint32(ovN))
 			rtAtomicStorePtr(&ov.ex, ex)
@@ -140,7 +160,7 @@ func rtTrimAfterMainEntry(pcs []uintptr) int {
 	return len(pcs)
 }
 
-func rtSplicePanicStack(curPCs, curEntries []uintptr) ([]uintptr, []uintptr) {
+func rtSplicePanicStack(curPCs, curEntries, curFPs []uintptr) ([]uintptr, []uintptr) {
 	ex := ehActivePanicPtr()
 	if ex == nil {
 		return curPCs, curEntries
@@ -221,6 +241,7 @@ func rtSplicePanicStack(curPCs, curEntries []uintptr) ([]uintptr, []uintptr) {
 	// Strip immediately preceding $deferUnwind / $resumeUnwind helper frames
 	// and scheduler trampoline frames so runtime.Stack does not truncate at a
 	// scheduler boundary before reaching the spliced panic origin.
+	mp := gTLS.m
 	for prefixEnd > 0 {
 		q := curPCs[prefixEnd-1]
 		if q > 1 {
@@ -229,6 +250,13 @@ func rtSplicePanicStack(curPCs, curEntries []uintptr) ([]uintptr, []uintptr) {
 		if e := rtPCLNFindEntry(q); e != nil && (e.flags&pclnFlagSkip != 0 || rtIsSchedBoundaryFunc(rtPCLNEntryName(e))) {
 			prefixEnd--
 			continue
+		}
+		if prefixEnd-1 < len(curFPs) {
+			fp := curFPs[prefixEnd-1]
+			if ehIsMarkedDeferUnwind(mp, fp) || ehIsMarkedCoroRecoverWrap(mp, fp) {
+				prefixEnd--
+				continue
+			}
 		}
 		break
 	}

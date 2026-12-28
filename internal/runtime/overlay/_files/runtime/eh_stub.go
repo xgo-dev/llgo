@@ -142,7 +142,29 @@ func ehLeaveWrap(tok uint32) { _ = tok }
 
 //go:nosplit
 //go:nowritebarrierrec
+func ehWrapCursorKind(mp *mState, cursor *uint32, fp uintptr) uint32 {
+	_, _, _ = mp, cursor, fp
+	return 0
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehFilterSingleBodyPCs(mp *mState, pcs, entries, fps *uintptr, n int) int {
+	_, _, _, _ = mp, pcs, entries, fps
+	return n
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func ehWrapMaxFP(mp *mState) uintptr { _ = mp; return 0 }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehIsMarkedDeferUnwind(mp *mState, fp uintptr) bool { _, _ = mp, fp; return false }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehIsMarkedCoroRecoverWrap(mp *mState, fp uintptr) bool { _, _ = mp, fp; return false }
 
 //go:nosplit
 //go:nowritebarrierrec

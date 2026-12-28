@@ -66,6 +66,7 @@ func init() {
 		"SwitchToThread",
 		"VirtualAlloc",
 		"VirtualFree",
+		"_Unwind_GetGR",
 		"_Unwind_GetIP",
 		"_Unwind_GetLanguageSpecificData",
 		"_Unwind_GetRegionStart",

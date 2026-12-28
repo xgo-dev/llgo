@@ -140,6 +140,72 @@ func ehWrapLookupKind(mp *mState, fp uintptr) uint32 {
 	return 0
 }
 
+// ehWrapCursorKind advances *cursor monotonically downward through mp.ehWrap
+// (from innermost/smallest FP toward base/largest FP) in O(N + M) total time
+// across an ascending sequence of physical frame pointers.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapCursorKind(mp *mState, cursor *uint32, fp uintptr) uint32 {
+	if mp == nil || cursor == nil || fp == 0 || (fp&ehWrapKindMask) != 0 {
+		return 0
+	}
+	s := &mp.ehWrap
+	base := s.base
+	idx := *cursor
+	if idx > s.n {
+		idx = s.n
+	}
+	for idx > base {
+		w := *ehWrapEntryAt(mp, idx-1)
+		efp := w &^ ehWrapKindMask
+		if efp < fp {
+			idx--
+			continue
+		}
+		if efp == fp {
+			*cursor = idx - 1
+			return uint32(w & ehWrapKindMask)
+		}
+		*cursor = idx
+		return 0
+	}
+	*cursor = base
+	return 0
+}
+
+// ehFilterSingleBodyPCs compacts (pcs, entries, fps)[0:n] in-place in O(N + M)
+// time, dropping active physical single-body $sb$resume trampolines identified
+// by mp.ehWrap marks.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func ehFilterSingleBodyPCs(mp *mState, pcs, entries, fps *uintptr, n int) int {
+	if mp == nil || pcs == nil || fps == nil || n <= 0 || ehWrapMaxFP(mp) == 0 {
+		return n
+	}
+	ptrSz := unsafe.Sizeof(uintptr(0))
+	cur := mp.ehWrap.n
+	w := 0
+	for i := 0; i < n; i++ {
+		off := uintptr(i) * ptrSz
+		fp := *(*uintptr)(unsafe.Add(unsafe.Pointer(fps), off))
+		if ehWrapCursorKind(mp, &cur, fp) == ehWrapKindSingleBody {
+			continue
+		}
+		if w != i {
+			dstOff := uintptr(w) * ptrSz
+			*(*uintptr)(unsafe.Add(unsafe.Pointer(pcs), dstOff)) = *(*uintptr)(unsafe.Add(unsafe.Pointer(pcs), off))
+			if entries != nil {
+				*(*uintptr)(unsafe.Add(unsafe.Pointer(entries), dstOff)) = *(*uintptr)(unsafe.Add(unsafe.Pointer(entries), off))
+			}
+			*(*uintptr)(unsafe.Add(unsafe.Pointer(fps), dstOff)) = fp
+		}
+		w++
+	}
+	return w
+}
+
 //go:nosplit
 //go:nowritebarrierrec
 func ehWrapMaxFP(mp *mState) uintptr {

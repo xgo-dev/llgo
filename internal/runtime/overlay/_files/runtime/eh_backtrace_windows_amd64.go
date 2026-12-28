@@ -171,7 +171,7 @@ func ehBacktraceWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntri
 	if maxSteps > 16448 {
 		maxSteps = 16448
 	}
-	for step := 0; step < maxSteps && count < maxFrames; step++ {
+	for step := 0; step < maxSteps; step++ {
 		pc := uintptr(ctx.rip)
 		if pc == 0 {
 			break
@@ -193,6 +193,15 @@ func ehBacktraceWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntri
 			var handlerData unsafe.Pointer
 			winRtlVirtualUnwind(winUnwFlagNHandler, imageBase, pc, fn, ctx, &handlerData, &establisher, nil)
 		}
+		if count >= maxFrames {
+			if fps != nil && establisher != 0 && count > 0 {
+				prevOff := uintptr(count-1) * ptrSz
+				if *(*uintptr)(unsafe.Add(unsafe.Pointer(fps), prevOff)) == establisher {
+					*(*uintptr)(unsafe.Add(unsafe.Pointer(fps), prevOff)) = 0
+				}
+			}
+			break
+		}
 		if seen < skip {
 			seen++
 		} else {
@@ -203,9 +212,15 @@ func ehBacktraceWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntri
 			}
 			if fps != nil {
 				*(*uintptr)(unsafe.Add(unsafe.Pointer(fps), off)) = establisher
+				if count > 0 && establisher != 0 {
+					prevOff := uintptr(count-1) * ptrSz
+					if *(*uintptr)(unsafe.Add(unsafe.Pointer(fps), prevOff)) == establisher {
+						*(*uintptr)(unsafe.Add(unsafe.Pointer(fps), prevOff)) = 0
+					}
+				}
 			}
 			count++
-			if count >= maxFrames {
+			if count >= maxFrames && fps == nil {
 				break
 			}
 		}

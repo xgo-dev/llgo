@@ -71,9 +71,127 @@ func ehEnterWrapWithCaller(kind uint32) uint32 {
 	return tok
 }
 
+// --- Stack backtrace via Itanium _Unwind_Backtrace (Darwin + Linux) ---
+
+type ehBacktraceState struct {
+	pcs        *uintptr
+	entries    *uintptr
+	fps        *uintptr
+	max        int
+	entriesMax int
+	skip       int
+	seen       int
+	count      int
+	fpReg      int32
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehDwarfFPReg() int32 {
+	switch GOARCH {
+	case "arm64":
+		return 29 // x29
+	case "amd64":
+		return 6 // rbp
+	case "386":
+		return 5 // ebp
+	case "arm":
+		return 11 // r11
+	default:
+		return -1
+	}
+}
+
+//go:nosplit
+func ehBacktraceCallback(ctx, arg unsafe.Pointer) int32 {
+	st := (*ehBacktraceState)(arg)
+	if st == nil {
+		return urcNormalStop
+	}
+	ip := unwindGetIP(ctx)
+	if ip == 0 {
+		return urcEndOfStack
+	}
+	ptrSz := unsafe.Sizeof(uintptr(0))
+	if st.count >= st.max {
+		// One-frame lookahead when capturing FPs so a frameless helper at the
+		// exact last captured frame (which inherited its caller's FP) has its
+		// FP cleared and is never misattributed an outer wrapper's mark.
+		if st.fps != nil && st.fpReg >= 0 && st.count > 0 {
+			nextFP := unwindGetGR(ctx, st.fpReg)
+			if nextFP != 0 {
+				prevOff := uintptr(st.count-1) * ptrSz
+				prevFP := *(*uintptr)(unsafe.Add(unsafe.Pointer(st.fps), prevOff))
+				if prevFP == nextFP {
+					*(*uintptr)(unsafe.Add(unsafe.Pointer(st.fps), prevOff)) = 0
+				}
+			}
+		}
+		return urcNormalStop
+	}
+	if st.seen < st.skip {
+		st.seen++
+		return urcNoReason
+	}
+	off := uintptr(st.count) * ptrSz
+	*(*uintptr)(unsafe.Add(unsafe.Pointer(st.pcs), off)) = ip
+	if st.entries != nil && st.count < st.entriesMax {
+		*(*uintptr)(unsafe.Add(unsafe.Pointer(st.entries), off)) = unwindGetRegionStart(ctx)
+	}
+	if st.fps != nil {
+		var fp uintptr
+		if st.fpReg >= 0 {
+			fp = unwindGetGR(ctx, st.fpReg)
+		}
+		*(*uintptr)(unsafe.Add(unsafe.Pointer(st.fps), off)) = fp
+		// Disambiguate frameless non-leaf helpers: every Go wrapper uses
+		// "frame-pointer"="all" (distinct FP from its caller), so a callee
+		// frame sharing its caller's exact FP is frameless and must not
+		// inherit the caller wrapper's ehWrap mark.
+		if st.count > 0 && fp != 0 {
+			prevOff := uintptr(st.count-1) * ptrSz
+			if *(*uintptr)(unsafe.Add(unsafe.Pointer(st.fps), prevOff)) == fp {
+				*(*uintptr)(unsafe.Add(unsafe.Pointer(st.fps), prevOff)) = 0
+			}
+		}
+	}
+	st.count++
+	if st.count >= st.max && st.fps == nil {
+		return urcNormalStop
+	}
+	return urcNoReason
+}
+
+//go:nosplit
+func ehBacktraceCodePtr() unsafe.Pointer {
+	fn := ehBacktraceCallback
+	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn)); fv != nil {
+		return *(*unsafe.Pointer)(fv)
+	}
+	return nil
+}
+
+//go:nosplit
+func ehBacktraceSupported() bool { return true }
+
+//go:noinline
+//go:nosplit
+func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int {
+	if maxFrames <= 0 || pcs == nil {
+		return 0
+	}
+	if skip < 0 {
+		skip = 0
+	}
+	st := ehBacktraceState{pcs: pcs, entries: entries, max: maxFrames, entriesMax: maxEntries, skip: skip, fpReg: -1}
+	_ = unwindBacktrace(ehBacktraceCodePtr(), unsafe.Pointer(&st))
+	return st.count
+}
+
 // ehBacktraceWithFP captures return PCs, region-start entries, and (when fps !=
-// nil and mp.ehWrap is non-empty) each frame's canonical Unix FP strictly within
-// [curFP, ehWrapMaxFP(mp)] using the "frame-pointer"="all" chain.
+// nil) each frame's canonical Unix FP directly from _Unwind_Backtrace's unwind
+// cursor (_Unwind_GetGR), disambiguating frameless helpers whose inherited FP
+// equals their caller's FP.
 //
 //go:noinline
 //go:nosplit
@@ -84,61 +202,21 @@ func ehBacktraceWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntri
 	if skip < 0 {
 		skip = 0
 	}
-	st := ehBacktraceState{pcs: pcs, entries: entries, max: maxFrames, entriesMax: maxEntries, skip: skip}
+	fpReg := int32(-1)
+	if fps != nil {
+		fpReg = ehDwarfFPReg()
+	}
+	st := ehBacktraceState{
+		pcs:        pcs,
+		entries:    entries,
+		fps:        fps,
+		max:        maxFrames,
+		entriesMax: maxEntries,
+		skip:       skip,
+		fpReg:      fpReg,
+	}
 	_ = unwindBacktrace(ehBacktraceCodePtr(), unsafe.Pointer(&st))
-	n := st.count
-	if fps == nil || n == 0 {
-		return n
-	}
-	ptrSz := unsafe.Sizeof(uintptr(0))
-	for i := 0; i < n; i++ {
-		*(*uintptr)(unsafe.Add(unsafe.Pointer(fps), uintptr(i)*ptrSz)) = 0
-	}
-	mp := gTLS.m
-	maxFP := ehWrapMaxFP(mp)
-	if maxFP == 0 {
-		return n
-	}
-	curFP := uintptr(ehLLVMFrameAddress(0))
-	if curFP < ehMinValidAddr || (curFP&(ptrSz-1)) != 0 || maxFP <= curFP || maxFP-curFP > ehMaxFPDelta {
-		return n
-	}
-	sp := curFP
-	want0 := *(*uintptr)(unsafe.Pointer(pcs))
-	walkFP := curFP
-	var fr ehRecoverFrame
-	aligned := false
-	for probe := 0; probe < 4; probe++ {
-		next, ok := ehStepFP(walkFP, sp, maxFP)
-		if !ok {
-			return n
-		}
-		walkFP = next.fp
-		if next.ip == want0 {
-			fr = next
-			aligned = true
-			break
-		}
-	}
-	if !aligned {
-		return n
-	}
-	for i := 0; i < n; i++ {
-		wantPC := *(*uintptr)(unsafe.Add(unsafe.Pointer(pcs), uintptr(i)*ptrSz))
-		if fr.ip != wantPC {
-			break
-		}
-		*(*uintptr)(unsafe.Add(unsafe.Pointer(fps), uintptr(i)*ptrSz)) = fr.fp
-		if fr.fp >= maxFP {
-			break
-		}
-		next, ok := ehStepFP(fr.fp, sp, maxFP)
-		if !ok {
-			break
-		}
-		fr = next
-	}
-	return n
+	return st.count
 }
 
 // ehDirectHostMatchesOwnerFP reports whether the native caller of

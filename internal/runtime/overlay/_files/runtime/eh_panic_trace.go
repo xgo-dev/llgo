@@ -83,10 +83,19 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 	}
 	var curPCs [ehMaxTraceFrames]uintptr
 	var curEntries [ehMaxTraceFrames]uintptr
-	// Skip ehBacktrace (0) and ehInitPanicChainAndTrace (1).
-	curN := ehBacktrace(2, &curPCs[0], &curEntries[0], ehMaxTraceFrames, ehMaxTraceFrames)
+	var curFPs [ehMaxTraceFrames]uintptr
+	mp := gTLS.m
+	var fpPtr *uintptr
+	if ehWrapMaxFP(mp) != 0 {
+		fpPtr = &curFPs[0]
+	}
+	// Skip ehBacktraceWithFP (0) and ehInitPanicChainAndTrace (1).
+	curN := ehBacktraceWithFP(2, &curPCs[0], &curEntries[0], fpPtr, ehMaxTraceFrames, ehMaxTraceFrames)
 	if curN > ehMaxTraceFrames {
 		curN = ehMaxTraceFrames
+	}
+	if fpPtr != nil && curN > 0 {
+		curN = ehFilterSingleBodyPCs(mp, &curPCs[0], &curEntries[0], fpPtr, curN)
 	}
 	if prevEx == nil || prevEx.trace == nil || prevEx.trace.n <= 0 {
 		for i := 0; i < curN; i++ {

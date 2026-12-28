@@ -205,36 +205,59 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		funcWeights[fi] = w
 		return w
 	}
-	var units []plannedUnit
-	companionSuffixes := [6]string{"$sb$resume", "$resume", "$deferUnwind", "$resumeUnwind", "$deferUnwind$resume", "$deferUnwind$resumeUnwind"}
-	for _, fi := range defFuncIdxs {
-		ff := fc.FuncAt(fi)
-		sym := ff.Sym()
-		isCompanion := false
+	// Longest suffixes first so multi-level companions (e.g. F$resume$sb$resume
+	// -> F$resume -> F, or F$deferUnwind$resume -> F$deferUnwind -> F) resolve
+	// transitively to a single root function unit without dropping any symbol.
+	companionSuffixes := [6]string{
+		"$deferUnwind$resumeUnwind",
+		"$deferUnwind$resume",
+		"$sb$resume",
+		"$deferUnwind",
+		"$resumeUnwind",
+		"$resume",
+	}
+	directParentIdx := func(fi int) (int, bool) {
+		sym := fc.FuncAt(fi).Sym()
 		for _, sfx := range companionSuffixes {
-			if strings.HasSuffix(sym, sfx) {
-				base := strings.TrimSuffix(sym, sfx)
-				if _, hasParent := defFuncIdxBySym[base]; hasParent {
-					isCompanion = true
-					break
+			if base, ok := strings.CutSuffix(sym, sfx); ok {
+				if pIdx, hasParent := defFuncIdxBySym[base]; hasParent && pIdx != fi {
+					return pIdx, true
 				}
+				break
 			}
 		}
-		if isCompanion {
-			continue
+		return -1, false
+	}
+	rootOf := make(map[int]int, len(defFuncIdxs))
+	resolveRoot := func(fi int) int {
+		if r, ok := rootOf[fi]; ok {
+			return r
 		}
-		u := plannedUnit{
-			baseSym:  sym,
-			funcIdxs: []int{fi},
-			weight:   cachedFuncWeight(fi),
-		}
-		for _, sfx := range companionSuffixes {
-			if cIdx, hasC := defFuncIdxBySym[sym+sfx]; hasC {
-				u.funcIdxs = append(u.funcIdxs, cIdx)
-				u.weight += cachedFuncWeight(cIdx)
+		cur := fi
+		for range 8 {
+			pIdx, ok := directParentIdx(cur)
+			if !ok {
+				break
 			}
+			cur = pIdx
 		}
-		units = append(units, u)
+		rootOf[fi] = cur
+		return cur
+	}
+	unitByRoot := make(map[int]int, len(defFuncIdxs))
+	var units []plannedUnit
+	for _, fi := range defFuncIdxs {
+		rootIdx := resolveRoot(fi)
+		uIdx, ok := unitByRoot[rootIdx]
+		if !ok {
+			uIdx = len(units)
+			unitByRoot[rootIdx] = uIdx
+			units = append(units, plannedUnit{
+				baseSym: fc.FuncAt(rootIdx).Sym(),
+			})
+		}
+		units[uIdx].funcIdxs = append(units[uIdx].funcIdxs, fi)
+		units[uIdx].weight += cachedFuncWeight(fi)
 	}
 	slices.SortFunc(units, func(a, b plannedUnit) int {
 		return cmp.Compare(a.baseSym, b.baseSym)

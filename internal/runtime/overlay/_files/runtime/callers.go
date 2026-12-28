@@ -493,7 +493,7 @@ func Callers(skip int, pc []uintptr) int {
 		}
 	}
 	triedSmall := false
-	wantFPs := !activePanic && ehWrapMaxFP(mp) != 0
+	wantFPs := ehWrapMaxFP(mp) != 0
 
 	for {
 		var physPCs, physEntries, physFPs []uintptr
@@ -556,13 +556,23 @@ func Callers(skip int, pc []uintptr) int {
 			}
 		}
 		if activePanic {
-			physPCs, physEntries = rtSplicePanicStack(physPCs, physEntries)
+			if len(physFPs) > 0 {
+				kept := ehFilterSingleBodyPCs(mp, &physPCs[0], &physEntries[0], &physFPs[0], len(physPCs))
+				physPCs = physPCs[:kept]
+				physEntries = physEntries[:kept]
+				physFPs = physFPs[:kept]
+			}
+			physPCs, physEntries = rtSplicePanicStack(physPCs, physEntries, physFPs)
 			physFPs = nil
 		}
 
 		remSkip := skip
 		written := 0
 		hitStop := false
+		var wrapCur uint32
+		if mp != nil {
+			wrapCur = mp.ehWrap.n
+		}
 
 		for i := 0; i < len(physPCs) && written < len(pc); i++ {
 			retPC := physPCs[i]
@@ -641,9 +651,9 @@ func Callers(skip int, pc []uintptr) int {
 				break
 			}
 			// Skip active physical single-body $sb$resume trampolines via their
-			// exact recorded stack FP (works without PCLN or symbols on Darwin,
-			// Linux, and Windows, including stripped -s -w binaries).
-			if i < len(physFPs) && ehIsMarkedSingleBody(mp, physFPs[i]) {
+			// exact recorded stack FP in O(N + M) total time (works without PCLN
+			// or symbols on Darwin, Linux, and Windows, including stripped -s -w).
+			if i < len(physFPs) && ehWrapCursorKind(mp, &wrapCur, physFPs[i]) == ehWrapKindSingleBody {
 				continue
 			}
 			var fallbackName string

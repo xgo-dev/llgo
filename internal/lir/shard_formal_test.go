@@ -167,14 +167,20 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 		}
 	}
 
-	// Coroutine pair co-location invariant (dual-body $resume and single-body $sb$resume).
+	// Coroutine pair co-location invariant (dual-body $resume and single-body
+	// $sb$resume, stripping at most one longest-match suffix).
 	for sym, owner := range funcOwner {
-		if strings.HasSuffix(sym, "$resume") {
-			base := strings.TrimSuffix(strings.TrimSuffix(sym, "$sb$resume"), "$resume")
-			if parentOwner, hasParent := funcOwner[base]; hasParent && parentOwner != owner {
-				return fmt.Errorf("coroutine pair (%q in shard %d, %q in shard %d) split across shards",
-					base, parentOwner, sym, owner)
-			}
+		var base string
+		if b, ok := strings.CutSuffix(sym, "$sb$resume"); ok {
+			base = b
+		} else if b, ok := strings.CutSuffix(sym, "$resume"); ok {
+			base = b
+		} else {
+			continue
+		}
+		if parentOwner, hasParent := funcOwner[base]; hasParent && parentOwner != owner {
+			return fmt.Errorf("coroutine pair (%q in shard %d, %q in shard %d) split across shards",
+				base, parentOwner, sym, owner)
 		}
 	}
 
@@ -351,6 +357,38 @@ func buildUnbalancedLargeCGU(editConst int64) *lir.CGU {
 	src := sbResFn.AddValue(srb0, lir.OpConstInt, i64T, 0, "")
 	sbResFn.SetBlock(srb0, lir.BlockRet, []ssa.ValueID{src}, nil)
 
+	// Multi-level companion family (e.g. //go:linkname naming F$resume whose
+	// single-body lowering emits F$resume$sb$resume): all 3 must co-locate.
+	mlFn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/bigpkg.CoroMulti",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{ptrT}},
+	})
+	mlb0 := mlFn.AddBlock()
+	mlAddr := mlFn.AddValue(mlb0, lir.OpSymAddr, ptrT, 0, "example.com/bigpkg.CoroMulti$resume")
+	mlFn.SetBlock(mlb0, lir.BlockRet, []ssa.ValueID{mlAddr}, nil)
+
+	mlResFn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/bigpkg.CoroMulti$resume",
+		Linkage: lir.LinkInternal,
+		Vis:     lir.VisHidden,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{ptrT}},
+	})
+	mlrb0 := mlResFn.AddBlock()
+	mlSBAddr := mlResFn.AddValue(mlrb0, lir.OpSymAddr, ptrT, 0, "example.com/bigpkg.CoroMulti$resume$sb$resume")
+	mlResFn.SetBlock(mlrb0, lir.BlockRet, []ssa.ValueID{mlSBAddr}, nil)
+
+	mlSBResFn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/bigpkg.CoroMulti$resume$sb$resume",
+		Linkage: lir.LinkInternal,
+		Vis:     lir.VisHidden,
+		Attr:    lir.AttrWrapper,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{i64T}},
+	})
+	mlsb0 := mlSBResFn.AddBlock()
+	mlsc := mlSBResFn.AddValue(mlsb0, lir.OpConstInt, i64T, 0, "")
+	mlSBResFn.SetBlock(mlsb0, lir.BlockRet, []ssa.ValueID{mlsc}, nil)
+
 	// Two giant functions (> SoloFuncWeight) to trigger solo shards.
 	for _, bigName := range []string{"example.com/bigpkg.GiantFSM", "example.com/bigpkg.GiantProto"} {
 		bf := cgu.AddFunc(lir.FuncSpec{
@@ -427,10 +465,13 @@ func TestFormalGroup2_DeterministicHybridCGUSharding(t *testing.T) {
 	if soloCount != 2 {
 		t.Fatalf("expected 2 solo shards for giant functions, got %d", soloCount)
 	}
-	// Verify F$resume and SB$sb$resume stayed LinkInternal (co-located with parent).
+	// Verify F$resume, SB$sb$resume, and 3-level CoroMulti$resume$sb$resume
+	// stayed LinkInternal (co-located with their root parent).
 	for _, pair := range [][2]string{
 		{"example.com/bigpkg.CoroWork", "example.com/bigpkg.CoroWork$resume"},
 		{"example.com/bigpkg.CoroSingle", "example.com/bigpkg.CoroSingle$sb$resume"},
+		{"example.com/bigpkg.CoroMulti", "example.com/bigpkg.CoroMulti$resume"},
+		{"example.com/bigpkg.CoroMulti", "example.com/bigpkg.CoroMulti$resume$sb$resume"},
 	} {
 		foundResume := false
 		for _, sc := range shardsA {
@@ -556,13 +597,18 @@ func TestFormalGroup2_DeterministicHybridCGUSharding(t *testing.T) {
 	})
 
 	t.Run("Mutant4_SplitCoroPairRejected", func(t *testing.T) {
-		// Splitting either dual-body (F, F$resume) or single-body (F, F$sb$resume)
-		// across shard 0 and shard 1 must be rejected by the independent verifier.
-		for _, sfx := range []string{"$resume", "$sb$resume"} {
-			resSym := "p.F" + sfx
+		// Splitting dual-body (p.F, p.F$resume), single-body (p.F, p.F$sb$resume),
+		// or nested-suffix (p.F$resume, p.F$resume$sb$resume) across shard 0 and
+		// shard 1 must be rejected by the independent verifier.
+		for _, pair := range [][2]string{
+			{"p.F", "p.F$resume"},
+			{"p.F", "p.F$sb$resume"},
+			{"p.F$resume", "p.F$resume$sb$resume"},
+		} {
+			parentSym, resSym := pair[0], pair[1]
 			orig := lir.NewCGU("example.com/splitcoro", 8)
 			pT := orig.AddType(lir.PhysPtr, 8, 8)
-			f1 := orig.AddFunc(lir.FuncSpec{Sym: "p.F", Sig: lir.FuncSig{Results: []lir.TypeID{pT}}})
+			f1 := orig.AddFunc(lir.FuncSpec{Sym: parentSym, Sig: lir.FuncSig{Results: []lir.TypeID{pT}}})
 			b1 := f1.AddBlock()
 			a1 := f1.AddValue(b1, lir.OpSymAddr, pT, 0, resSym)
 			f1.SetBlock(b1, lir.BlockRet, []ssa.ValueID{a1}, nil)
@@ -573,7 +619,7 @@ func TestFormalGroup2_DeterministicHybridCGUSharding(t *testing.T) {
 
 			s0 := lir.NewCGU("example.com/splitcoro#s0", 8)
 			p0 := s0.AddType(lir.PhysPtr, 8, 8)
-			sf1 := s0.AddFunc(lir.FuncSpec{Sym: "p.F", Sig: lir.FuncSig{Results: []lir.TypeID{p0}}})
+			sf1 := s0.AddFunc(lir.FuncSpec{Sym: parentSym, Sig: lir.FuncSig{Results: []lir.TypeID{p0}}})
 			sb1 := sf1.AddBlock()
 			sa1 := sf1.AddValue(sb1, lir.OpSymAddr, p0, 0, resSym)
 			sf1.SetBlock(sb1, lir.BlockRet, []ssa.ValueID{sa1}, nil)
@@ -589,7 +635,7 @@ func TestFormalGroup2_DeterministicHybridCGUSharding(t *testing.T) {
 			s1.Hash = s1.ComputeHash()
 
 			if err := verifyShardPartitionIndependently(orig, []*lir.CGU{s0, s1}, 64); err == nil {
-				t.Fatalf("verifier failed to reject split (p.F, %s) coroutine pair", resSym)
+				t.Fatalf("verifier failed to reject split (%s, %s) coroutine pair", parentSym, resSym)
 			}
 		}
 	})

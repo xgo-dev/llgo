@@ -469,6 +469,9 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 		}
 		for i := range s.Funcs {
 			fs := &s.Funcs[i]
+			if fs.IsDecl {
+				continue
+			}
 			leafLocal[fs.Sym] = fs.IsLocallyPureLeaf()
 			for _, callee := range fs.DirectCalls {
 				if callee == "" {
@@ -548,6 +551,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		usesMemProfile:  opts.PluginHostOpenWorld || opts.EntryID == "runtime",
 	}
 	liveMethodSet := make(map[string]bool)
+	definedFuncs := make(map[string]bool)
 	for _, s := range summaries {
 		if s == nil {
 			continue
@@ -620,15 +624,20 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 				mayPan = false
 				mayRec = false
 			}
-			pf.funcs[fs.Sym] = FuncFacts{
-				reachable:         true,
-				maySuspend:        maySusp,
-				maySafepoint:      maySP,
-				mayPanic:          mayPan,
-				mayRecover:        mayRec,
-				noNormalSafepoint: !maySP && (fs.IsLocallyPureLeaf() || pureIntrinsic),
-				baseMaySuspend:    maySusp,
-				escape:            escapeSummaryFromLocal(fs.Escape),
+			if !fs.IsDecl || !definedFuncs[fs.Sym] {
+				if !fs.IsDecl {
+					definedFuncs[fs.Sym] = true
+				}
+				pf.funcs[fs.Sym] = FuncFacts{
+					reachable:         true,
+					maySuspend:        maySusp,
+					maySafepoint:      maySP,
+					mayPanic:          mayPan,
+					mayRecover:        mayRec,
+					noNormalSafepoint: !maySP && (fs.IsLocallyPureLeaf() || pureIntrinsic),
+					baseMaySuspend:    maySusp,
+					escape:            escapeSummaryFromLocal(fs.Escape),
+				}
 			}
 			if fs.InlineCandidate {
 				pf.inlineSummaries[fs.Sym] = fs.Clone()
