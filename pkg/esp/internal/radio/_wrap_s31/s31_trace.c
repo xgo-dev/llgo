@@ -1,12 +1,5 @@
-/* WiFi start-window trace gate. The OSI call-order tracer was retired
- * together with its trace table; the start wrapper still brackets the blob
- * hand-off with gate on/off and an index counter. */
+/* On-demand diagnostic dumps for the S31 Wi-Fi bring-up. */
 #include <stdint.h>
-
-static int trace_gate;
-static int trace_ix;
-void s31_trace_gate_set(int on) { trace_gate = on; }
-int s31_trace_ix_get(void) { return trace_ix; }
 
 /* [S31-RX probe] regi2c analog-block sweep at SCAN_DONE: the same eleven
  * blocks (ids/bits from artifacts/s31-rf/jtag_ana.py) read through the
