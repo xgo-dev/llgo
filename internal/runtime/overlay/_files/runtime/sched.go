@@ -283,34 +283,14 @@ type g struct {
 	timer        *rtTimer
 }
 
-// rtGAlloc appends creator metadata strictly inside the unused tail of g's
-// GC size class (248B <= 256B on 64-bit; 176B <= 192B on 32-bit), preserving
-// sizeof(g) and debugabi layout v4 with zero extra allocation cost.
+// rtGAlloc appends creator and pull-coro metadata strictly inside the unused
+// tail of g's GC size class (256B on 64-bit; 180B <= 192B on 32-bit),
+// preserving sizeof(g) and debugabi layout v4 with zero extra allocation cost.
 type rtGAlloc struct {
 	base        g
 	creatorPC   uintptr
 	creatorGoid uint64
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func rtSetGCreator(gp *g, pc uintptr, goid uint64) {
-	if gp == nil || gp.role != gRoleNormal {
-		return
-	}
-	a := (*rtGAlloc)(unsafe.Pointer(gp))
-	a.creatorPC = pc
-	a.creatorGoid = goid
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func rtGetGCreator(gp *g) (uintptr, uint64) {
-	if gp == nil || gp.role != gRoleNormal {
-		return 0, 0
-	}
-	a := (*rtGAlloc)(unsafe.Pointer(gp))
-	return a.creatorPC, a.creatorGoid
+	coroOwner   *coro
 }
 
 //go:nosplit
@@ -490,7 +470,7 @@ func exitsyscall() {
 		}
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			gcSTWPark()
-			if mp.id >= 0 && rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
+			if rtNeedsPForGo(mp) {
 				if pp := (*pState)(mp.p); pp == nil || pp.id >= rtNumProcs() {
 					if pp != nil {
 						rtReleasePIdle(mp)
@@ -593,6 +573,10 @@ func goreadyMode(gp *g, next bool) {
 		return
 	}
 	if rtMultiM == 0 {
+		if gp.isCoro {
+			rtGoreadyCoroSingleM(gp, next)
+			return
+		}
 		if gp.parkState == gParkNone {
 			return
 		}
@@ -618,6 +602,10 @@ func goreadyMode(gp *g, next bool) {
 		}
 		if st == gParkWaiting {
 			if rtAtomicCas32(&gp.parkState, gParkWaiting, gParkNone) {
+				if gp.isCoro {
+					rtGoreadyCoro(gp, next)
+					return
+				}
 				if gp.hasFlag(gFlagNeedWorkerM) {
 					gp.clearFlag(gFlagNeedWorkerM)
 					rtAtomicXadd32(&rtNeedWorkerMs, -1)
@@ -644,6 +632,9 @@ func goreadyMode(gp *g, next bool) {
 		}
 		// Cold path (st == gParkNone): gp may be direct-parked on its OS thread
 		// (e.g. a Go->C->Go callback blocking on a Go thread).
+		if gp.isCoro {
+			return
+		}
 		rtWakeDirectParkedG(gp)
 		return
 	}

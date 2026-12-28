@@ -99,7 +99,7 @@ func rtPollTryClaimDirect(mp *mState, gp *g) bool {
 	if gp == nil {
 		return false
 	}
-	if gp.usesDirectPark() {
+	if gp.usesDirectPark() || gp.isCoro {
 		return false
 	}
 	if mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) != 0 {
@@ -145,7 +145,7 @@ func rtPollTryClaimDirect(mp *mState, gp *g) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtPollMarkForGlob(gp *g) bool {
-	if gp == nil || gp.usesDirectPark() {
+	if gp == nil || gp.usesDirectPark() || gp.isCoro {
 		return false
 	}
 	for {

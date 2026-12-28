@@ -446,6 +446,7 @@ var (
 	rtLeafSemaResumePC       uintptr
 	rtLeafSelectResumePC     uintptr
 	rtLeafSleepResumePC      uintptr
+	rtCoroSwitchWaitResumePC uintptr
 )
 
 //go:nosplit
@@ -463,128 +464,6 @@ func rtInitCursorTrampolines() {
 	rtLeafSemaResumePC = rtResumeCodePtr(leafSemaResume)
 	rtLeafSelectResumePC = rtResumeCodePtr(leafSelectResume)
 	rtLeafSleepResumePC = rtResumeCodePtr(leafSleepResume)
+	rtCoroSwitchWaitResumePC = rtResumeCodePtr(coroSwitchWaitResume)
 	rtPreemptInitTrampoline()
-}
-
-// --- Coroutine primitives pulled by Go 1.23+ stdlib iter.Pull ---
-
-type coro struct {
-	fn     func(*coro)
-	gp     *g
-	caller *g
-	done   bool
-}
-
-func newcoro(f func(*coro)) *coro {
-	c := (*coro)(rtAllocZeroed(unsafe.Sizeof(coro{})))
-	c.fn = f
-	gp := rtAllocG()
-	gp.isCoro = true
-	gp.status = gWaiting
-	gp.setFlag(gFlagParked)
-	gp.waitReason = waitReasonCoroutine
-	c.gp = gp
-	return c
-}
-
-//go:nosplit
-func leafCoroSwitchResume(tls, frame, retOut unsafe.Pointer) int32 {
-	_, _, _ = tls, frame, retOut
-	return coroDone
-}
-
-//go:nosplit
-func coroswitch(c *coro) {
-	if c == nil || c.gp == nil {
-		return
-	}
-	t := &gTLS
-	mp := t.m
-	cur := rtCurrentG()
-
-	// Producer (inside c.gp) yielding back to caller.
-	if cur == c.gp {
-		gopark(waitReasonCoroutine)
-		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
-		rtPublishLeafFrame(frame, rtResumeCodePtr(leafCoroSwitchResume))
-		return
-	}
-
-	// Caller stepping c.gp symmetrically until it yields or finishes.
-	if c.done {
-		return
-	}
-	c.caller = cur
-	prevG := t.curG
-	prevGC := t.gcFrame
-	prevSusp := t.suspFrame
-	prevActive := mp.activeLoop
-	var prevSavedGC *shadowFrame
-	if prevG != nil {
-		// Anchor the suspended caller's live shadow stack on prevG.gcFrame so
-		// any GC cycle triggered while c.gp runs still scans prevG's full stack.
-		prevSavedGC = (*g)(prevG).gcFrame
-		(*g)(prevG).gcFrame = prevGC
-	}
-
-	t.curG = unsafe.Pointer(c.gp)
-	t.gcFrame = c.gp.gcFrame
-	t.suspFrame = nil
-	mp.activeLoop = true
-	c.gp.status = gRunning
-	c.gp.clearFlag(gFlagParked)
-
-	var doneGP *g
-	if !c.gp.hasFlag(gFlagStarted) {
-		c.gp.setFlag(gFlagStarted)
-		rtCallCoroFn(c.fn, c)
-		susp := t.suspFrame
-		if susp != nil {
-			c.gp.rootFrame = susp
-			t.suspFrame = nil
-			c.gp.gcFrame = t.gcFrame
-			c.gp.status = gWaiting
-			c.gp.setFlag(gFlagParked)
-		} else {
-			c.done = true
-			doneGP = c.gp
-			c.gp = nil
-			doneGP.gcFrame = nil
-			doneGP.status = gDead
-		}
-	} else if c.gp.rootFrame != nil {
-		hdr := (*coroFrameHeader)(c.gp.rootFrame)
-		status := rtCallResume(hdr.resume, unsafe.Pointer(t), c.gp.rootFrame, nil)
-		t.suspFrame = nil
-		if status == coroDone {
-			root := c.gp.rootFrame
-			c.gp.rootFrame = nil
-			rtFreeCoroChain(root)
-			c.done = true
-			doneGP = c.gp
-			c.gp = nil
-			doneGP.gcFrame = nil
-			doneGP.status = gDead
-		} else {
-			c.gp.gcFrame = t.gcFrame
-			c.gp.status = gWaiting
-			c.gp.setFlag(gFlagParked)
-		}
-	} else {
-		c.done = true
-		doneGP = c.gp
-		c.gp = nil
-		doneGP.status = gDead
-	}
-
-	mp.activeLoop = prevActive
-	if prevG != nil {
-		(*g)(prevG).gcFrame = prevSavedGC
-	}
-	t.curG = prevG
-	t.gcFrame = prevGC
-	t.suspFrame = prevSusp
-	if doneGP != nil {
-		rtFreeGOnM(mp, doneGP)
-	}
 }

@@ -483,7 +483,7 @@ func rtFreeGOnP(pp *pState, gp *g) {
 	}
 	gp.gcFrame, gp.rootFrame, gp.activeFrame, gp.m = nil, nil, nil, nil
 	gp.fn, gp.profLabels = nil, nil
-	rtSetGCreator(gp, 0, 0)
+	rtClearGAllocMeta(gp)
 	gp.parkState, gp.lockedParked, gp.mParkFutex, gp.flags = gParkNone, 0, 0, 0
 	gp.lockedCount, gp.status, gp.waitReason = 0, gDead, waitReasonZero
 	gp.isFuncVal, gp.isCoro, gp.panicOnFault = false, false, false

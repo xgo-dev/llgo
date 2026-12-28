@@ -102,7 +102,10 @@ func rtValidPMask(np int32) uint64 {
 	if np <= 0 {
 		return 1
 	}
-	if np >= rtMaxP {
+	if np > rtMaxP {
+		np = rtMaxP
+	}
+	if np >= 64 {
 		return ^uint64(0)
 	}
 	return (uint64(1) << uint32(np)) - 1
@@ -408,21 +411,17 @@ func rtWaitForIdlePLoop(prefer *pState) *pState {
 	return got
 }
 
-// rtReacquirePFromSyscall reacquires a P for an M currently in mCStateIdle (or
-// mCStateDetachedSTW) with mp.p == nil, cooperating with STW GC and posting a
-// single yield ticket per waiter via rtPYieldTickets / rtPWaitersSeq to prevent
-// both reacquire livelock and yield storms.
-// On return, mp holds a valid P in [0, GOMAXPROCS) and is in mCStateGo.
+// rtReacquirePFromSyscall reacquires a P for an M in mCStateIdle / DetachedSTW,
+// returning in mCStateGo with a valid P (< GOMAXPROCS) whenever rtNeedsPForGo holds.
 //
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec
 func rtReacquirePFromSyscall(mp *mState) {
-	if mp == nil {
-		return
-	}
-	if mp.id < 0 {
-		rtExitIdleM(mp)
+	if !rtNeedsPForGo(mp) {
+		if mp != nil {
+			rtExitIdleM(mp)
+		}
 		return
 	}
 	for {
@@ -497,13 +496,13 @@ func rtAcquirePForForeignPin(mp *mState) *pState {
 	}
 }
 
-// rtEnsurePForGo guarantees that a Go-managed M holds a valid P (< GOMAXPROCS)
-// before returning to Go code.
+// rtEnsurePForGo guarantees mp holds a valid P (< GOMAXPROCS) before returning
+// to Go code whenever rtNeedsPForGo(mp) holds.
 //
 //go:nosplit
 //go:nowritebarrierrec
 func rtEnsurePForGo(mp *mState) {
-	if mp == nil || mp.id < 0 || rtMultiM == 0 {
+	if !rtNeedsPForGo(mp) {
 		return
 	}
 	pp := (*pState)(rtAtomicLoadPtr(&mp.p))

@@ -238,7 +238,7 @@ func gcSTWPark() {
 	if mp == nil || unsafe.Pointer(mp) == rtAtomicLoadPtr(&gcCollectorM) {
 		return
 	}
-	hadP := mp.id >= 0 && t.curG != nil && rtAtomicLoadPtr(&mp.p) != nil
+	hadP := rtNeedsPForGo(mp) && t.curG != nil && rtAtomicLoadPtr(&mp.p) != nil
 	mp.activePanic = ehActivePanicPtr()
 	for {
 		rtSaveSTWFrame(mp)

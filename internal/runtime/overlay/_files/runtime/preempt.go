@@ -87,6 +87,43 @@ func rtAtomicAndNotBit32(p *uint32, bit uint32) {
 	}
 }
 
+// rtExtTLSGateTryPin pins mp's foreign-thread tlsGate (CAS 1->2) so remote
+// writers can safely dereference mp.tls without racing against Darwin _tlv_exit
+// or rtExtClearTLS. When pinned is true, the caller MUST unconditionally call
+// rtExtTLSGateUnpin(mp) after updating *t.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtExtTLSGateTryPin(mp *mState) (*tlsState, bool) {
+	if mp == nil || mp.extNode == nil {
+		return nil, false
+	}
+	node := (*gcExtThreadNode)(mp.extNode)
+	for {
+		st := rtAtomicLoadSeq32(&node.tlsGate)
+		if st == 0 {
+			return nil, false
+		}
+		if st == 2 {
+			rtProcPause()
+			continue
+		}
+		if rtAtomicCas32(&node.tlsGate, 1, 2) {
+			return (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))), true
+		}
+	}
+}
+
+// rtExtTLSGateUnpin releases the foreign-thread tlsGate acquired by
+// rtExtTLSGateTryPin.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtExtTLSGateUnpin(mp *mState) {
+	node := (*gcExtThreadNode)(mp.extNode)
+	rtAtomicStoreSeq32(&node.tlsGate, 1)
+}
+
 //go:nosplit
 func rtPreemptSetSTW() {
 	for {
@@ -101,26 +138,11 @@ func rtPreemptSetSTW() {
 	}
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		if mp.id < 0 {
-			if mp.extNode == nil {
-				continue
-			}
-			node := (*gcExtThreadNode)(mp.extNode)
-			for {
-				st := rtAtomicLoadSeq32(&node.tlsGate)
-				if st == 0 {
-					break
+			if t, pinned := rtExtTLSGateTryPin(mp); pinned {
+				if t != nil {
+					rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)
 				}
-				if st == 2 {
-					rtProcPause()
-					continue
-				}
-				if rtAtomicCas32(&node.tlsGate, 1, 2) {
-					if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
-						rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)
-					}
-					rtAtomicStoreSeq32(&node.tlsGate, 1)
-					break
-				}
+				rtExtTLSGateUnpin(mp)
 			}
 			continue
 		}
@@ -143,26 +165,11 @@ func rtPreemptClearSTW() {
 	}
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		if mp.id < 0 {
-			if mp.extNode == nil {
-				continue
-			}
-			node := (*gcExtThreadNode)(mp.extNode)
-			for {
-				st := rtAtomicLoadSeq32(&node.tlsGate)
-				if st == 0 {
-					break
+			if t, pinned := rtExtTLSGateTryPin(mp); pinned {
+				if t != nil {
+					rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)
 				}
-				if st == 2 {
-					rtProcPause()
-					continue
-				}
-				if rtAtomicCas32(&node.tlsGate, 1, 2) {
-					if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
-						rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)
-					}
-					rtAtomicStoreSeq32(&node.tlsGate, 1)
-					break
-				}
+				rtExtTLSGateUnpin(mp)
 			}
 			continue
 		}
@@ -180,25 +187,11 @@ func rtPreemptArmM(mp *mState) {
 	if rtAtomicCas32(&mp.preemptState, rtPreemptStateClear, rtPreemptStateArming) {
 		rtAtomicXadd32(&rtPreemptFlag, int32(rtPreemptSchedInc))
 		if mp.id < 0 {
-			if mp.extNode != nil {
-				node := (*gcExtThreadNode)(mp.extNode)
-				for {
-					st := rtAtomicLoadSeq32(&node.tlsGate)
-					if st == 0 {
-						break
-					}
-					if st == 2 {
-						rtProcPause()
-						continue
-					}
-					if rtAtomicCas32(&node.tlsGate, 1, 2) {
-						if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
-							rtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)
-						}
-						rtAtomicStoreSeq32(&node.tlsGate, 1)
-						break
-					}
+			if t, pinned := rtExtTLSGateTryPin(mp); pinned {
+				if t != nil {
+					rtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)
 				}
+				rtExtTLSGateUnpin(mp)
 			}
 		} else if t := mp.tls; t != nil {
 			rtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)
@@ -219,25 +212,11 @@ func rtPreemptClearM(mp *mState) bool {
 	if rtAtomicLoadRelaxed32(&mp.preemptState) == rtPreemptStateArmed &&
 		rtAtomicCas32(&mp.preemptState, rtPreemptStateArmed, rtPreemptStateClear) {
 		if mp.id < 0 {
-			if mp.extNode != nil {
-				node := (*gcExtThreadNode)(mp.extNode)
-				for {
-					st := rtAtomicLoadSeq32(&node.tlsGate)
-					if st == 0 {
-						break
-					}
-					if st == 2 {
-						rtProcPause()
-						continue
-					}
-					if rtAtomicCas32(&node.tlsGate, 1, 2) {
-						if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
-							rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)
-						}
-						rtAtomicStoreSeq32(&node.tlsGate, 1)
-						break
-					}
+			if t, pinned := rtExtTLSGateTryPin(mp); pinned {
+				if t != nil {
+					rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)
 				}
+				rtExtTLSGateUnpin(mp)
 			}
 		} else if t := mp.tls; t != nil {
 			rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)
@@ -399,8 +378,18 @@ func rtPreemptCheck() bool {
 			if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
 				rtEnsurePForGo(mp)
 			} else {
+				if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
+					rtTimersPoll(osNanotime())
+				}
 				rtLockedMYield(mp)
 			}
+		} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {
+			if rtPollWaiterCount() > 0 || rtTimerCount() > 0 {
+				mp.schedPollTicks |= 63
+			}
+			mp.preemptStepDepth++
+			rtScheduleStep(false)
+			mp.preemptStepDepth--
 		}
 		return false
 	}
@@ -434,7 +423,15 @@ func rtPreemptCheck() bool {
 	}
 	if mp.id < 0 {
 		if rtMultiM != 0 && rtAtomicLoadPtr(&mp.p) != nil {
-			rtReleasePIdle(mp)
+			if rtNeedsPForGo(mp) {
+				if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
+					rtEnsurePForGo(mp)
+				} else {
+					rtLockedMYield(mp)
+				}
+			} else {
+				rtReleasePIdle(mp)
+			}
 		}
 		return false
 	}
@@ -469,7 +466,15 @@ func preemptPoll() {
 	rtStatIncPreemptPoll()
 	if mp.id < 0 {
 		if rtMultiM != 0 && rtAtomicLoadPtr(&mp.p) != nil {
-			rtReleasePIdle(mp)
+			if rtNeedsPForGo(mp) {
+				if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
+					rtEnsurePForGo(mp)
+				} else {
+					rtLockedMYield(mp)
+				}
+			} else {
+				rtReleasePIdle(mp)
+			}
 		}
 		return
 	}
@@ -478,8 +483,18 @@ func preemptPoll() {
 			if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
 				rtEnsurePForGo(mp)
 			} else {
+				if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
+					rtTimersPoll(osNanotime())
+				}
 				rtLockedMYield(mp)
 			}
+		} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {
+			if rtPollWaiterCount() > 0 || rtTimerCount() > 0 {
+				mp.schedPollTicks |= 63
+			}
+			mp.preemptStepDepth++
+			rtScheduleStep(false)
+			mp.preemptStepDepth--
 		}
 		return
 	}

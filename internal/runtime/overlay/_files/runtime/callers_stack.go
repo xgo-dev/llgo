@@ -220,7 +220,8 @@ func rtIsInternalCoroResume(resumePC uintptr, flags uint32) bool {
 	return resumePC == rtCompletedChildResumePC ||
 		resumePC == rtForwardWrapResumePC ||
 		resumePC == rtRecoverWrapResumePC ||
-		resumePC == rtRethrowChildResumePC
+		resumePC == rtRethrowChildResumePC ||
+		resumePC == rtCoroSwitchWaitResumePC
 }
 
 // rtCollectCoroChainPCs walks [root, stopAt) along coroFrameHeader.child,

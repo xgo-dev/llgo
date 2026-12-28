@@ -58,29 +58,31 @@ func rtSetMP(mp *mState, pp *pState) {
 	}
 }
 
+// rtNeedsPForGo reports whether mp is executing a Go-managed goroutine (any
+// Go-owned M, or a foreign M currently stepping an ordinary/main goroutine)
+// and therefore MUST hold a valid P (< GOMAXPROCS) before executing Go code.
+//
+//go:nosplit
+func rtNeedsPForGo(mp *mState) bool {
+	if mp == nil || rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		return false
+	}
+	if mp.id >= 0 {
+		return true
+	}
+	gp := (*g)(gTLS.curG)
+	return gp != nil && gp.role != gRoleForeignExt
+}
+
 //go:nosplit
 func rtClearMP(mp *mState) *pState {
 	pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))
 	if mp.id < 0 {
-		if mp.extNode != nil {
-			node := (*gcExtThreadNode)(mp.extNode)
-			for {
-				st := rtAtomicLoadSeq32(&node.tlsGate)
-				if st == 0 {
-					break
-				}
-				if st == 2 {
-					rtProcPause()
-					continue
-				}
-				if rtAtomicCas32(&node.tlsGate, 1, 2) {
-					if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
-						rtAtomicStorePtr(&t.p, nil)
-					}
-					rtAtomicStoreSeq32(&node.tlsGate, 1)
-					break
-				}
+		if t, pinned := rtExtTLSGateTryPin(mp); pinned {
+			if t != nil {
+				rtAtomicStorePtr(&t.p, nil)
 			}
+			rtExtTLSGateUnpin(mp)
 		}
 		return pp
 	}
@@ -466,6 +468,10 @@ func goreadyNoWake(gp *g, next bool) bool {
 		return false
 	}
 	if rtMultiM == 0 {
+		if gp.isCoro {
+			rtGoreadyCoroSingleM(gp, next)
+			return false
+		}
 		if gp.parkState == gParkNone {
 			return false
 		}
@@ -491,6 +497,9 @@ func goreadyNoWake(gp *g, next bool) bool {
 		}
 		if st == gParkWaiting {
 			if rtAtomicCas32(&gp.parkState, gParkWaiting, gParkNone) {
+				if gp.isCoro {
+					return rtGoreadyCoroNoWake(gp, next)
+				}
 				if gp.hasFlag(gFlagNeedWorkerM) {
 					gp.clearFlag(gFlagNeedWorkerM)
 					rtAtomicXadd32(&rtNeedWorkerMs, -1)
@@ -506,6 +515,9 @@ func goreadyNoWake(gp *g, next bool) bool {
 				return true
 			}
 			continue
+		}
+		if gp.isCoro {
+			return false
 		}
 		rtWakeDirectParkedG(gp)
 		return false

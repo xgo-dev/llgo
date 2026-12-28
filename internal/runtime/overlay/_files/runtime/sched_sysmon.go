@@ -528,7 +528,7 @@ func exitsyscallSlow(mp *mState) {
 			if (rtAtomicLoadSeq32(&mp.cSlow) & mCSlowNeedAcquire) != 0 {
 				rtAtomicAndNotBit32(&mp.cSlow, mCSlowNeedAcquire)
 			}
-			if mp.id >= 0 && rtMultiM != 0 &&
+			if rtNeedsPForGo(mp) &&
 				(rtAtomicLoadSeq32(&mp.inSyscallDetached) != 0 || rtAtomicLoadPtr(&mp.p) == nil) {
 				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo), uint32(mCStateIdle)) {
 					rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon)
@@ -539,7 +539,7 @@ func exitsyscallSlow(mp *mState) {
 					goto haveStateGo
 				}
 				continue
-			} else if mp.id < 0 && (rtAtomicLoadSeq32(&mp.cSlow)&mCSlowSysmon) != 0 {
+			} else if !rtNeedsPForGo(mp) && (rtAtomicLoadSeq32(&mp.cSlow)&mCSlowSysmon) != 0 {
 				rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon)
 			}
 			// Publish mCStateGo with SeqCst and Dekker re-check gcSTWRequested
@@ -559,7 +559,7 @@ func exitsyscallSlow(mp *mState) {
 		}
 		switch st {
 		case mCStateDetachedSTW:
-			if mp.id < 0 || rtAtomicLoadPtr(&mp.p) != nil {
+			if !rtNeedsPForGo(mp) || rtAtomicLoadPtr(&mp.p) != nil {
 				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSTW), uint32(mCStateGo)) {
 					if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 						gcSTWPark()
@@ -581,7 +581,7 @@ func exitsyscallSlow(mp *mState) {
 				if rtAtomicXchg32(&mp.inSyscallDetached, 0) != 0 {
 					rtAtomicXadd32(&rtDetachedMs, -1)
 				}
-				if mp.id >= 0 && rtMultiM != 0 {
+				if rtNeedsPForGo(mp) {
 					rtReacquirePFromSyscall(mp)
 				} else {
 					rtExitIdleM(mp)
@@ -593,7 +593,7 @@ func exitsyscallSlow(mp *mState) {
 			if rtAtomicXchg32(&mp.inSyscallDetached, 0) != 0 {
 				rtAtomicXadd32(&rtDetachedMs, -1)
 			}
-			if mp.id >= 0 && rtMultiM != 0 {
+			if rtNeedsPForGo(mp) {
 				rtReacquirePFromSyscall(mp)
 			} else {
 				rtExitIdleM(mp)
@@ -607,7 +607,7 @@ func exitsyscallSlow(mp *mState) {
 		}
 	}
 haveStateGo:
-	if mp.id >= 0 && rtMultiM != 0 {
+	if rtNeedsPForGo(mp) {
 		rtEnsurePForGo(mp)
 	} else if mp.id < 0 && rtAtomicLoadPtr(&mp.p) == nil {
 		rtAtomicStorePtr(&gTLS.p, nil)

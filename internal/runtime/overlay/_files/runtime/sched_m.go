@@ -8,7 +8,6 @@ import "unsafe"
 // spawning, bounded adaptive spinning, and zero-lost-wakeup parking.
 
 const (
-	rtMaxP               = 64
 	rtMaxM               = 512
 	rtLocalQSize         = 256
 	rtLocalQMask         = rtLocalQSize - 1
