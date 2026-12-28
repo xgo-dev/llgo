@@ -103,9 +103,9 @@ func (s csSTWState) checkInvariants() string {
 	// holding wbGrey, since STW2 drains all per-M WB buffers before sweep).
 	if s.termWanted && s.termSetter >= 0 && s.termSetter < csNumWorkers {
 		sw := s.w[s.termSetter]
-		if sw.hitSTW {
-			return fmt.Sprintf("Invariant 3 (Premature TermWanted On STW Break): W%d armed gcConcTermWanted=1 on hitSTW break (w=%+v)",
-				s.termSetter, sw)
+		if sw.hitSTW || sw.curBuf != csNoBuf || sw.localBuf != csNoBuf {
+			return fmt.Sprintf("Invariant 3 (Premature TermWanted On STW Break): W%d armed gcConcTermWanted=1 with hitSTW=%v curBuf=%d localBuf=%d (w=%+v)",
+				s.termSetter, sw.hitSTW, sw.curBuf, sw.localBuf, sw)
 		}
 	}
 	return ""
