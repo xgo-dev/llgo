@@ -636,10 +636,8 @@ func rtNetpollReleaseOwner(handoff bool) {
 	rtAtomicFence()
 	if rtPollWaiterCount() > 0 {
 		rtWakeP()
-		if rtExtPollWaiterCount() > 0 {
-			rtWakeExtPoller()
-		}
-	} else if rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0 {
+	}
+	if rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0) {
 		rtWakeExtPoller()
 	}
 }

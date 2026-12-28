@@ -190,8 +190,9 @@ const (
 	gDead     uint8 = 4
 
 	// Explicit goroutine execution mode (atomic g.execKind @64 on 64-bit / @36 on 32-bit).
-	gExecStackless    uint32 = 0
-	gExecDirectThread uint32 = 1
+	// Binary- and value-compatible with debugabi layout v3 is_main_coro (0=direct, 1=stackless).
+	gExecDirectThread uint32 = 0
+	gExecStackless    uint32 = 1
 	gExecStackful     uint32 = 2
 
 	// Immutable goroutine role (g.role @92 on 64-bit / @64 on 32-bit).

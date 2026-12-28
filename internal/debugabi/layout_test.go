@@ -455,12 +455,54 @@ func TestRuntimeLayoutMatchesDevOverlayStructs(t *testing.T) {
 			checkConst("waitReasonNetpoll", WaitReasonNetpoll)
 			checkConst("waitReasonCoroutine", WaitReasonCoroutine)
 			checkConst("waitReasonGosched", WaitReasonGosched)
-			// Verify debugabi layout v3 binary compatibility for g.role (is_main) and g.execKind.
+			// Verify debugabi layout v3 binary & value compatibility for g.role (is_main) and g.execKind (is_main_coro).
 			checkConst("gRoleNormal", 0)
 			checkConst("gRoleMain", 1)
 			checkConst("gRoleForeignExt", 2)
-			checkConst("gExecStackless", 0)
-			checkConst("gExecDirectThread", 1)
+			checkConst("gExecDirectThread", 0)
+			checkConst("gExecStackless", 1)
+			checkConst("gExecStackful", 2)
+
+			// Verify actual v3 decoded values across all 5 goroutine kinds
+			// (normalG, stackless mainG, direct mainG, locked normalG, foreignExtG).
+			type decodedG struct {
+				name           string
+				role           uint8
+				execKind       uint32
+				lockedCount    uint16
+				wantIsMain     bool
+				wantIsMainCoro bool
+				wantDirectPark bool
+			}
+			for _, gCase := range []decodedG{
+				{"normalG", 0, 1, 0, false, true, false},
+				{"mainG_stackless", 1, 1, 0, true, true, false},
+				{"mainG_direct", 1, 0, 0, true, false, true},
+				{"locked_normalG", 0, 1, 1, false, true, true},
+				{"foreignExtG", 2, 0, 0, false, false, true},
+			} {
+				raw := make([]byte, tc.gOffs["g_size"])
+				raw[tc.gOffs["is_main"]] = gCase.role
+				offExec := tc.gOffs["is_main_coro"]
+				raw[offExec] = byte(gCase.execKind)
+				raw[offExec+1] = byte(gCase.execKind >> 8)
+				raw[offExec+2] = byte(gCase.execKind >> 16)
+				raw[offExec+3] = byte(gCase.execKind >> 24)
+				offLock := tc.gOffs["locked_count"]
+				raw[offLock] = byte(gCase.lockedCount)
+				raw[offLock+1] = byte(gCase.lockedCount >> 8)
+
+				gotIsMain := raw[tc.gOffs["is_main"]] == 1
+				gotExec := uint32(raw[offExec]) | uint32(raw[offExec+1])<<8 | uint32(raw[offExec+2])<<16 | uint32(raw[offExec+3])<<24
+				gotIsMainCoro := gotExec == 1
+				gotLock := uint16(raw[offLock]) | uint16(raw[offLock+1])<<8
+				gotDirectPark := gotLock > 0 || gotExec != 1
+				if gotIsMain != gCase.wantIsMain || gotIsMainCoro != gCase.wantIsMainCoro || gotDirectPark != gCase.wantDirectPark {
+					t.Errorf("%s: decoded (isMain=%v isMainCoro=%v directPark=%v), want (%v %v %v)",
+						gCase.name, gotIsMain, gotIsMainCoro, gotDirectPark,
+						gCase.wantIsMain, gCase.wantIsMainCoro, gCase.wantDirectPark)
+				}
+			}
 		})
 	}
 }

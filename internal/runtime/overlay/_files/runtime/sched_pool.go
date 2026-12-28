@@ -229,6 +229,7 @@ func rtAllocGSlow(mp *mState, pp *pState) *g {
 		rtGPoolLock.unlock()
 	}
 	gp := &(*rtGAlloc)(rtAllocZeroed(unsafe.Sizeof(rtGAlloc{}))).base
+	rtAtomicStoreRelaxed32(&gp.execKind, gExecStackless)
 	rtRegisterG(gp)
 	gp.goid = rtNextGoid(mp)
 	return gp
@@ -240,8 +241,7 @@ func rtAllocGOnMP(mp *mState, pp *pState) *g {
 		gp := pp.gFreeHead
 		pp.gFreeHead = gp.schedNext
 		pp.gFreeCnt--
-		gp.schedNext = nil
-		gp.goid = rtNextGoid(mp)
+		gp.schedNext, gp.goid = nil, rtNextGoid(mp)
 		return gp
 	}
 	return rtAllocGSlow(mp, pp)

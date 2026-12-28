@@ -108,10 +108,12 @@ func rtShrinkDetachRetiredPsSTW(self *mState, prev, n int) int {
 		bit := uint64(1) << uint32(pp.id)
 		rtAtomicAnd64(&rtActivePMask, ^bit)
 		rtAtomicAnd64(&rtRunningPMask, ^bit)
-		st := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
-		if st == mCStateInC || st == mCStateDetachedSTW {
-			if rtAtomicXchg32(&mp.inSyscallDetached, 1) == 0 {
-				rtAtomicXadd32(&rtDetachedMs, 1)
+		if mp.id >= 0 {
+			st := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
+			if st == mCStateInC || st == mCStateDetachedSTW {
+				if rtAtomicXchg32(&mp.inSyscallDetached, 1) == 0 {
+					rtAtomicXadd32(&rtDetachedMs, 1)
+				}
 			}
 		}
 		rtPreemptArmDetachedGoM(mp)

@@ -214,8 +214,24 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		require(idents, sels, calls)
 	}
 	checkFunc("rtNeedsDirectMPark", func(idents, sels, calls map[string]bool) {
-		if !calls["rtCanSuspendOn"] {
-			errs = append(errs, "rtNeedsDirectMPark must be defined via !rtCanSuspendOn")
+		fn := funcs["rtNeedsDirectMPark"]
+		hasNegatedCall := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			u, ok := n.(*ast.UnaryExpr)
+			if !ok || u.Op != token.NOT {
+				return true
+			}
+			c, ok := u.X.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "rtCanSuspendOn" {
+				hasNegatedCall = true
+			}
+			return true
+		})
+		if !hasNegatedCall {
+			errs = append(errs, "rtNeedsDirectMPark must negate rtCanSuspendOn via unary !rtCanSuspendOn")
 		}
 	})
 	checkFunc("rtIsExtG", func(idents, sels, calls map[string]bool) {
@@ -231,6 +247,55 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	checkFunc("rtNetpollReleaseOwner", func(idents, sels, calls map[string]bool) {
 		if !calls["rtExtTimerWaiterCount"] || !calls["rtWakeExtPoller"] {
 			errs = append(errs, "rtNetpollReleaseOwner must hand off pending external timer waiters via rtWakeExtPoller")
+		}
+		fn := funcs["rtNetpollReleaseOwner"]
+		extInElse := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			ifs, ok := n.(*ast.IfStmt)
+			if !ok || ifs.Else == nil {
+				return true
+			}
+			ast.Inspect(ifs.Else, func(en ast.Node) bool {
+				if id, ok := en.(*ast.Ident); ok && id.Name == "rtExtTimerWaiterCount" {
+					extInElse = true
+				}
+				return true
+			})
+			return true
+		})
+		if extInElse {
+			errs = append(errs, "rtNetpollReleaseOwner must check external timer waiters independently of rtPollWaiterCount else branch")
+		}
+	})
+	checkFunc("rtShrinkDetachRetiredPsSTW", func(idents, sels, calls map[string]bool) {
+		fn := funcs["rtShrinkDetachRetiredPsSTW"]
+		guarded := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			ifs, ok := n.(*ast.IfStmt)
+			if !ok {
+				return true
+			}
+			condHasMPID := false
+			ast.Inspect(ifs.Cond, func(cn ast.Node) bool {
+				if se, ok := cn.(*ast.SelectorExpr); ok && se.Sel.Name == "id" {
+					condHasMPID = true
+				}
+				return true
+			})
+			bodyHasDetached := false
+			ast.Inspect(ifs.Body, func(bn ast.Node) bool {
+				if id, ok := bn.(*ast.Ident); ok && id.Name == "rtDetachedMs" {
+					bodyHasDetached = true
+				}
+				return true
+			})
+			if condHasMPID && bodyHasDetached {
+				guarded = true
+			}
+			return true
+		})
+		if !guarded {
+			errs = append(errs, "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with mp.id >= 0")
 		}
 	})
 	for _, fnName := range []string{"rtSysmonNeedsPoller", "rtSysmonPollerStalled"} {
@@ -322,10 +387,39 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			name: "Mutant_ConstantDrift",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
-				replaceOnce(t, f, "sched.go", "gExecDirectThread uint32 = 1", "gExecDirectThread uint32 = 9")
+				replaceOnce(t, f, "sched.go", "gExecDirectThread uint32 = 0", "gExecDirectThread uint32 = 9")
 				return model, f
 			},
 			wantMatch: "constant drift",
+		},
+		{
+			name: "Mutant_NeedsDirectMParkInvertedPolarity",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_main.go", "!rtCanSuspendOn(mp, gp)", "rtCanSuspendOn(mp, gp)")
+				return model, f
+			},
+			wantMatch: "rtNeedsDirectMPark must negate rtCanSuspendOn",
+		},
+		{
+			name: "Mutant_NetpollReleaseMaskedByOrdinaryPoll",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_main.go",
+					"\tif rtPollWaiterCount() > 0 {\n\t\trtWakeP()\n\t}\n\tif rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0) {\n\t\trtWakeExtPoller()\n\t}",
+					"\tif rtPollWaiterCount() > 0 {\n\t\trtWakeP()\n\t} else if rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0 {\n\t\trtWakeExtPoller()\n\t}")
+				return model, f
+			},
+			wantMatch: "rtNetpollReleaseOwner must check external timer waiters independently",
+		},
+		{
+			name: "Mutant_ShrinkDetachedMsIncludesForeignM",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go", "if mp.id >= 0 {", "if true {")
+				return model, f
+			},
+			wantMatch: "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with mp.id >= 0",
 		},
 		{
 			name: "Mutant_DuplicatedActiveLoopLockedPredicate",

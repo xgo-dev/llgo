@@ -299,15 +299,26 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 		} else {
 			rtWakeP()
 		}
-		if rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
+		if rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0) {
 			rtWakeExtPoller()
 		}
+	} else if firstG != nil {
+		if exitingMain {
+			rtNetpollReleaseOwner(true)
+		} else {
+			// Clear rtNetpollOwner + Dekker fence BEFORE inspecting foreign
+			// waiters so a concurrent rtWakeExtPoller cannot break the old
+			// owner and miss handoff.
+			rtAtomicStore32(&rtNetpollOwner, 0)
+			rtAtomicFence()
+			if rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0) {
+				rtWakeExtPoller()
+			}
+		}
 	} else {
-		hasExtWait := rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0)
 		handoff := exitingMain ||
-			(firstG != nil && hasExtWait) ||
-			(firstG == nil && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() ||
-				(rtIdleWorkerCount() == 0 && rtAnyStealableWork())))
+			rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() ||
+			(rtIdleWorkerCount() == 0 && rtAnyStealableWork())
 		rtNetpollReleaseOwner(handoff)
 	}
 	gcSTWCheck()
