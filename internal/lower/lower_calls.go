@@ -655,7 +655,11 @@ func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
 	if v.Op() == goir.OpGoSpawn {
 		args = append(args, fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, v.SymName()))
 	}
-	args = append(args, fl.resolveArgs(v)...)
+	if v.Op() == goir.OpChanMake && v.NumArgs() >= 1 {
+		args = append(args, fl.coerceMakeSizeToWord(v.Arg(0), fl.getVal(v.ArgID(0)), -1))
+	} else {
+		args = append(args, fl.resolveArgs(v)...)
+	}
 
 	return fl.emitGoCall(v, sym, lir.OpCall, ssa.NoValue, args, ls, sretSlot, nil, safepoint)
 }

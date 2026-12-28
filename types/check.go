@@ -77,13 +77,14 @@ func (c *Config) Check(
 	checkFiles := stripFlagOnlyImportC(files, dirs)
 
 	localInfo := &gotypes.Info{
-		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-		Instances:  make(map[*ast.Ident]gotypes.Instance),
-		Defs:       make(map[*ast.Ident]gotypes.Object),
-		Uses:       make(map[*ast.Ident]gotypes.Object),
-		Implicits:  make(map[ast.Node]gotypes.Object),
-		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:     make(map[ast.Node]*gotypes.Scope),
+		Types:        make(map[ast.Expr]gotypes.TypeAndValue),
+		Instances:    make(map[*ast.Ident]gotypes.Instance),
+		Defs:         make(map[*ast.Ident]gotypes.Object),
+		Uses:         make(map[*ast.Ident]gotypes.Object),
+		Implicits:    make(map[ast.Node]gotypes.Object),
+		Selections:   make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:       make(map[ast.Node]*gotypes.Scope),
+		FileVersions: make(map[*ast.File]string, len(checkFiles)),
 	}
 	if info != nil {
 		if info.Types != nil {
@@ -200,7 +201,7 @@ func (c *Config) Check(
 
 	// Populate frozen typesMap, objectsMap, and generic source bundles (no AST or gotypes.Info retained).
 	populatePackageMaps(pkg, rawPkg, localInfo, objState)
-	pkg.genericPkgs = collectAndExtractGenericPackages(rawPkg, checkFiles, localInfo, extMeta)
+	pkg.genericPkgs = collectAndExtractGenericPackages(rawPkg, checkFiles, localInfo, goVersion, extMeta)
 
 	pkg.diags = bag.All()
 	if bag.HasErrors() || goTypesErr != nil {

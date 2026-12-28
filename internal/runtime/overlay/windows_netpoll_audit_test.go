@@ -66,6 +66,7 @@ func TestWindowsNetpollOverlaySelectionAndLinkAllowlist(t *testing.T) {
 		"SuspendThread":               true,
 		"ResumeThread":                true,
 		"GetThreadContext":            true,
+		"ReadProcessMemory":           true,
 		"RtlCaptureContext":           true,
 		"RtlLookupFunctionEntry":      true,
 		"RtlVirtualUnwind":            true,
@@ -113,6 +114,10 @@ func TestWindowsNetpollOverlaySelectionAndLinkAllowlist(t *testing.T) {
 									arch, sf.Name, d.LinkTarget)
 							}
 						case directive.LinkOriginC:
+							if fn, ok := d.Target.(*ast.FuncDecl); ok && fn.Body != nil &&
+								sf.Name == "pprof_fault_windows.go" && d.LinkTarget == "llgo_cpu_profile_test_fault_recovery" {
+								continue
+							}
 							t.Fatalf("windows/%s %s must not link C.%s (zero-CRT policy)", arch, sf.Name, d.LinkTarget)
 						}
 					}

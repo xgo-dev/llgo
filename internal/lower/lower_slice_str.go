@@ -18,12 +18,12 @@ func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
 	var ptrVal, lenVal, capVal ssa.ValueID
 	if v.NumArgs() == 3 {
 		ptrVal = fl.getVal(v.ArgID(0))
-		lenVal = fl.getVal(v.ArgID(1))
-		capVal = fl.getVal(v.ArgID(2))
+		lenVal = fl.coerceToWord(v.Arg(1), fl.getVal(v.ArgID(1)))
+		capVal = fl.coerceToWord(v.Arg(2), fl.getVal(v.ArgID(2)))
 	} else {
-		lenVal = fl.getVal(v.ArgID(0))
-		if v.NumArgs() >= 2 {
-			capVal = fl.getVal(v.ArgID(1))
+		lenVal = fl.coerceMakeSizeToWord(v.Arg(0), fl.getVal(v.ArgID(0)), -1)
+		if v.NumArgs() >= 2 && v.ArgID(1) != v.ArgID(0) {
+			capVal = fl.coerceMakeSizeToWord(v.Arg(1), fl.getVal(v.ArgID(1)), -1)
 		} else {
 			capVal = lenVal
 		}

@@ -695,3 +695,38 @@ func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta
 	}
 	fn.Spec.Attr |= lir.AttrNoUnwind
 }
+
+// applyDisableOptAndInlineAttrs propagates per-package `-gcflags=-N` and
+// `-gcflags=-l` through LLVM optimization and LTO:
+//   - disableOpt stamps AttrOptNone | AttrNoInline (clearing optsize/minsize/
+//     alwaysinline/inlinehint) so functions remain unoptimized even under LTO.
+//   - disableInline stamps AttrNoInline on package definitions AND FlagNoInline
+//     on call sites inside those definitions so LLVM/LTO cannot inline callees
+//     from other packages into a `-l` caller.
+func applyDisableOptAndInlineAttrs(cgu *lir.CGU, disableOpt, disableInline bool) {
+	if cgu == nil || (!disableOpt && !disableInline) {
+		return
+	}
+	for _, fn := range cgu.Funcs {
+		if fn == nil || fn.NumBlocks() == 0 || fn.Spec.Linkage == lir.LinkAvailableExternally {
+			continue
+		}
+		if disableOpt {
+			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint | lir.AttrOptSize | lir.AttrMinSize)) |
+				lir.AttrOptNone | lir.AttrNoInline
+		}
+		if disableInline {
+			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint)) | lir.AttrNoInline
+			for bi := range fn.NumBlocks() {
+				b := fn.Block(ssa.BlockID(bi))
+				for vi := range b.NumValues() {
+					v := fn.Value(b.ValueID(vi))
+					if (v.Op == lir.OpCall || v.Op == lir.OpCallIndirect) &&
+						!strings.HasPrefix(v.AuxSym, "llvm.") {
+						v.AddFlags(lir.FlagNoInline)
+					}
+				}
+			}
+		}
+	}
+}

@@ -22,6 +22,7 @@ type entryMainOpts struct {
 	workerStackSize uint64
 	noUnwind        bool
 	noGoSpawn       bool
+	useRuntimeTLS   bool
 }
 
 // buildEntryMainCGU synthesizes the minimal executable startup entry CGU
@@ -58,7 +59,7 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
 
 	useSwiftSelf := lower.TargetSupportsSwiftSelfTLS(spec)
-	usesRuntimeTLS := useSwiftSelf && (len(initSyms) > 0 || initArgsEnvSym != "" || opts.runMainSym != "" || opts.pclnLoadPolicy != 0 || opts.workerStackSize > 0)
+	usesRuntimeTLS := useSwiftSelf && (opts.useRuntimeTLS || len(initSyms) > 0 || initArgsEnvSym != "" || opts.runMainSym != "" || opts.pclnLoadPolicy != 0 || opts.workerStackSize > 0)
 	var tlsSpec lir.ParamSpec
 	if useSwiftSelf {
 		tlsLayout := gc.TLSLayoutForTarget(addrSize, addrSize)
@@ -240,8 +241,18 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	if usesRuntimeTLS {
 		tlsVal = blk.AddValue(lir.OpSymAddr, tyPtr, 0, "runtime.gTLS")
 	} else if useSwiftSelf {
+		tyWord := tyI32
+		if addrSize == 8 {
+			if tyI64 == 0 {
+				tyI64 = cgu.AddType(lir.PhysI64, 8, 8)
+			}
+			tyWord = tyI64
+		}
 		tlsVal = blk.AddValue(lir.OpStackAlloc, tyPtr, tlsSpec.DerefBytes, "dummy_tls")
 		tlsVal.AddFlags(lir.EncodeAlignFlag(addrSize))
+		zeroByte := blk.AddValue(lir.OpConstInt, tyI8, 0, "")
+		tlsSz := blk.AddValue(lir.OpConstInt, tyWord, tlsSpec.DerefBytes, "")
+		blk.AddValue(lir.OpMemset, tyVoid, addrSize, "", tlsVal.ID, zeroByte.ID, tlsSz.ID)
 	}
 	callGo := func(sym string, args ...lir.ValueID) {
 		if useSwiftSelf {
@@ -347,7 +358,7 @@ func shouldUseMinimalDirectMain(
 	cfg build.Config,
 	hasGCRoots, hasPkgInits, hasNativeOrCgo bool,
 ) bool {
-	if prepared == nil || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() || hasGCRoots || hasPkgInits || hasNativeOrCgo {
+	if prepared == nil || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() || prepared.cguRequiresRuntime || hasGCRoots || hasPkgInits || hasNativeOrCgo {
 		return false
 	}
 	if cfg.Race || cfg.ASan || cfg.MSan || cfg.PthreadStackSize > 0 {
@@ -522,7 +533,7 @@ func planExeEntryMain(
 		initSyms = append(initSyms, sym)
 	}
 
-	var opts entryMainOpts
+	opts := entryMainOpts{useRuntimeTLS: true}
 	hasRtSchedMain := synthRuntimeHasInit
 	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && hasRuntimePkg && prepared.goTC != nil {
 		if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "llgo_overlay_stdlib_hooks.go")]; hasRtOverlay {

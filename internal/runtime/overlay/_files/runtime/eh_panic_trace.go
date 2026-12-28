@@ -273,9 +273,14 @@ func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 func ehIsStopFrameName(buf *[ehStrBufCap]byte, n int) bool {
 	return ehBufEquals(buf, n, "runtime.rtStepGRunInitial") ||
 		ehBufEquals(buf, n, "runtime.rtStepGResume") ||
+		ehBufEquals(buf, n, "runtime.rtStepG") ||
+		ehBufEquals(buf, n, "runtime.rtRunCoroChain") ||
 		ehBufEquals(buf, n, "runtime.rtCoroRunInitial") ||
 		ehBufEquals(buf, n, "runtime.rtCoroRunResume") ||
 		ehBufEquals(buf, n, "runtime.rtRunMain") ||
+		ehBufEquals(buf, n, "runtime.rtWorkerLoop") ||
+		ehBufEquals(buf, n, "runtime.rtWorkerEntry") ||
+		ehBufEquals(buf, n, "runtime.rtCallResume") ||
 		ehBufEquals(buf, n, "runtime.rtCallFuncVal0") ||
 		ehBufEquals(buf, n, "runtime.rtCallRawFn0") ||
 		ehBufEquals(buf, n, "runtime.rtCallRawFn1")
@@ -392,19 +397,18 @@ func ehPrintTrace(tr *ehPanicTrace) {
 		}
 		nLog := ehPCLNExpandNoAlloc(pe, q, &refs)
 		if nLog == 0 {
-			if pe.flags&pclnFlagSkip != 0 {
-				continue
-			}
 			if pe.flags&pclnFlagCompact != 0 {
 				nLen := ehPCLNFormatV2FuncName(&nameBuf, uintptr(pe.payload))
-				if ehIsSkipFrameName(&nameBuf, nLen, printed) {
-					continue
-				}
 				if printed > 0 && ehIsStopFrameName(&nameBuf, nLen) {
 					break
 				}
+				if pe.flags&pclnFlagSkip != 0 || ehIsSkipFrameName(&nameBuf, nLen, printed) {
+					continue
+				}
 				ehPrintOneFrame(&nameBuf, nLen, &fileBuf, 0, 0, rawPC, pe.fnAddr)
 				printed++
+			} else if pe.flags&pclnFlagSkip != 0 {
+				continue
 			}
 			if pe.flags&pclnFlagMainEntry != 0 {
 				break
@@ -415,15 +419,15 @@ func ehPrintTrace(tr *ehPanicTrace) {
 		for k := 0; k < nLog; k++ {
 			ref := &refs[k]
 			nLen := ehFormatFrameName(&nameBuf, ref)
+			if printed > 0 && ehIsStopFrameName(&nameBuf, nLen) {
+				stop = true
+				break
+			}
 			if ehIsSkipFrameName(&nameBuf, nLen, printed) {
 				continue
 			}
 			if nLog == 1 && pe.flags&pclnFlagSkip != 0 {
 				continue
-			}
-			if printed > 0 && ehIsStopFrameName(&nameBuf, nLen) {
-				stop = true
-				break
 			}
 			fLen := ehFormatFrameFile(&fileBuf, ref)
 			ehPrintOneFrame(&nameBuf, nLen, &fileBuf, fLen, ref.line, rawPC, ref.entry)

@@ -226,7 +226,6 @@ var repoInventoryGapManifest = []inventoryGapEntry{
 	{id: "ci_std_enabled:./std/runtime/abicall", reason: "excluded in chore/ci_compat_std.sh: uses retired legacy LLGoFiles directive (LLGO0105)"},
 	{id: "ci_std_enabled:./std/simd", reason: "excluded in chore/ci_compat_std.sh: gated on GOEXPERIMENT=simd and portable simd Midway"},
 	{id: "ci_std_enabled:./go/escape", reason: "excluded in chore/ci_compat_std.sh: uses retired public builtin link target llgo.noescape (LLGO0106)"},
-	{id: "ci_std_enabled_windows:./std/runtime/pprof", reason: "excluded on windows in chore/ci_compat_std.sh: links C.llgo_cpu_profile_test_fault_recovery"},
 	{id: "ci_suite_enabled:test/cgo_root", reason: "deferred in chore/ci_compat_extras.sh: narrow.go unresolved C.narrow_s8 and legacy LLGoFiles testdata"},
 	{id: "ci_suite_enabled:test/std/simd", reason: "excluded in chore/ci_compat_std.sh without GOEXPERIMENT=simd (runs under GOEXPERIMENT=simd in chore/ci_compat_extras.sh)"},
 }

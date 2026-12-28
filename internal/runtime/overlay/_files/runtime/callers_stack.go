@@ -192,7 +192,9 @@ func rtIsSchedBoundaryFunc(name string) bool {
 		"runtime.rtStepG",
 		"runtime.rtWorkerLoop",
 		"runtime.rtWorkerEntry",
-		"runtime.rtRunMain":
+		"runtime.rtRunMain",
+		"runtime.main",
+		"runtime.goexit":
 		return true
 	}
 	return false

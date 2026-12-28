@@ -318,7 +318,7 @@ func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcNa
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	effDbg := effectiveBuildDebugInfoWithArtifact(spec, cfg, ldSpec, false)
 	h := sha256.New()
-	writeLenStr(h, "llgo-codegen-cfg-v8")
+	writeLenStr(h, "llgo-codegen-cfg-v10")
 	writeCompilerRevision(h)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
@@ -342,6 +342,7 @@ func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcNa
 		boolByte(cfg.ASan),
 		boolByte(cfg.MSan),
 		boolByte(spec.IsBareMetal()),
+		boolByte(cfg.SaturatingFloatToInt),
 	})
 	var out [32]byte
 	h.Sum(out[:0])

@@ -266,7 +266,16 @@ func ClassifyFlags(cguID, sym string) uint32 {
 		"runtime.ehDrivePanicDeferChild",
 		"runtime.goexitDeferResume",
 		"__llgo_rt_capture_panic_stack",
-		"runtime.rtCapturePanicStack":
+		"runtime.rtCapturePanicStack",
+		"runtime.rtCallRawFn0",
+		"runtime.rtCallRawFn1",
+		"runtime.rtCallFuncVal0",
+		"runtime.rtCallResume",
+		"runtime.rtStepGRunInitial",
+		"runtime.rtStepGResume",
+		"runtime.rtRunCoroChain",
+		"runtime.rtStepG",
+		"runtime.rtRunMain":
 		return FlagSkip
 	}
 	return 0

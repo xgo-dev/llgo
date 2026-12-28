@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -158,6 +159,36 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	if cfg.CacheDir != "" {
 		args = append(args, "-cache-dir="+cfg.CacheDir)
 	}
+	gcFlags := slices.Clone(cfg.GCFlags)
+	if len(gcFlags) == 0 && cfg.SaturatingFloatToInt {
+		gcFlags = []string{"all=-d=converthash=qy"}
+	}
+	if cfg.GoVersion != "" {
+		existingLang, _ := ParseGCFlagsLang(gcFlags)
+		if existingLang != cfg.GoVersion {
+			if existingLang == "" {
+				// Emit GoVersion before user -gcflags so it never overrides
+				// later per-package -gcflags under last-match-wins precedence.
+				gcFlags = append([]string{"all=-lang=" + cfg.GoVersion}, gcFlags...)
+			} else if len(gcFlags) > 0 {
+				last := gcFlags[len(gcFlags)-1]
+				pat, payload := splitGCFlagsEntry(last)
+				if payload == "" {
+					payload = "-lang=" + cfg.GoVersion
+				} else {
+					payload = payload + " -lang=" + cfg.GoVersion
+				}
+				if pat != "" {
+					gcFlags[len(gcFlags)-1] = pat + "=" + payload
+				} else {
+					gcFlags[len(gcFlags)-1] = payload
+				}
+			}
+		}
+	}
+	for _, gf := range gcFlags {
+		args = append(args, "-gcflags="+gf)
+	}
 	if cfg.ForceRebuild {
 		args = append(args, "-a")
 	}
@@ -172,9 +203,6 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	}
 	if cfg.OverlayFile != "" {
 		args = append(args, "-overlay="+cfg.OverlayFile)
-	}
-	if cfg.GoVersion != "" {
-		args = append(args, "-gcflags=-lang="+cfg.GoVersion)
 	}
 	if cfg.DebugArtifact != DebugArtifactDefault {
 		args = append(args, "-debug-artifact="+cfg.DebugArtifact.String())

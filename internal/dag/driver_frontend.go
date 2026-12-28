@@ -81,28 +81,31 @@ func (e *l2Entry) asmSigsSnapshot() map[string]plan9asm.FuncSig {
 }
 
 type preparedBuild struct {
-	spec             *target.Spec
-	goTC             *toolchain.GoToolchain
-	effectiveOverlay map[string][]byte
-	overlayDigest    [32]byte
-	graph            *packages.Graph
-	entryNode        *packages.GraphNode
-	entryPkgPath     string
-	topo             []*packages.GraphNode
-	pkgPathByID      map[string]string
-	nodeByPkg        map[string]*packages.GraphNode
-	l1ByPkg          map[string]*l1Entry
-	l2ByPkg          map[string]*l2Entry
-	transDepsByPkg   map[string][]string
-	planOpts         ipa.PlanOptions
-	facts            *ipa.ProgramFacts
-	reachableOrder   []string
-	ldSpec           build.LDFlagsSpec
-	pkgOverrides     map[string]map[string]string
-	pgoProfile       *pgo.Profile
-	pgoDigest        [32]byte
-	pgoUnbind        func()
-	diags            []diag.Diagnostic
+	spec               *target.Spec
+	goTC               *toolchain.GoToolchain
+	effectiveOverlay   map[string][]byte
+	overlayDigest      [32]byte
+	graph              *packages.Graph
+	entryNode          *packages.GraphNode
+	entryPkgPath       string
+	topo               []*packages.GraphNode
+	pkgPathByID        map[string]string
+	nodeByPkg          map[string]*packages.GraphNode
+	l1ByPkg            map[string]*l1Entry
+	l2ByPkg            map[string]*l2Entry
+	transDepsByPkg     map[string][]string
+	planOpts           ipa.PlanOptions
+	facts              *ipa.ProgramFacts
+	reachableOrder     []string
+	ldSpec             build.LDFlagsSpec
+	pkgOverrides       map[string]map[string]string
+	pgoProfile         *pgo.Profile
+	pgoDigest          [32]byte
+	pgoUnbind          func()
+	diags              []diag.Diagnostic
+	cguRequiresRuntime bool
+	gcDepIdxOnce       sync.Once
+	gcDepIdx           *gcFlagsDepIndex
 }
 
 func (p *preparedBuild) depExportsFor(pkgPath string) map[string][]byte {

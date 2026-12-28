@@ -189,13 +189,15 @@ func (e *emitter) recordLocalTypeAssertTypelinks() {
 	if e.opts.SkipTypelinks || e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil {
 		return
 	}
-	localAsserts := make(map[goir.TypeID]bool)
+	localAsserts := make(map[string]bool)
+	seen := make(map[goir.TypeID]bool)
 	var mark func(t goir.Type)
 	mark = func(t goir.Type) {
-		if !isDataType(t) || localAsserts[t.ID()] {
+		if !isDataType(t) || seen[t.ID()] {
 			return
 		}
-		localAsserts[t.ID()] = true
+		seen[t.ID()] = true
+		localAsserts[e.typeDesc(t)] = true
 		switch t.Kind() {
 		case goir.TypePointer, goir.TypeSlice, goir.TypeArray, goir.TypeChan, goir.TypeVector:
 			mark(t.Elem())
@@ -238,7 +240,7 @@ func (e *emitter) recordLocalTypeAssertTypelinks() {
 		return
 	}
 	for _, t := range e.emittedTypes {
-		if localAsserts[t.ID()] && isTypelinkCompositeKind(t) && e.isReflectConstructible(t, nil) {
+		if localAsserts[e.typeDesc(t)] && isTypelinkCompositeKind(t) && e.isReflectConstructible(t, nil) {
 			e.recordEmittedTypeSym(e.typeSym(t), formatGoTypeString(t, e.pkgNames, nil))
 		}
 	}

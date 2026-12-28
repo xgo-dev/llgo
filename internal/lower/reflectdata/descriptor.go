@@ -481,7 +481,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		(e.opts.KeepAuthoritativeMethodTypes && e.pkg.PkgPath() != "runtime" && isDeclPkg &&
 			t.Kind() != goir.TypeInterface && len(e.concreteMethodsFor(t)) > 0)
 	var ptrToThisSym string
-	if pt, ok := e.ptrToType[t.ID()]; ok {
+	if pt, ok := e.ptrToType[e.typeDesc(t)]; ok {
 		if e.opts.SkipTypelinks || e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil ||
 			e.isLeafOrSummaryVisible(pt) ||
 			(len(e.concreteMethodsFor(pt)) > 0 && e.isLeafOrSummaryVisible(t)) {
@@ -512,7 +512,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		b.putPtr(cs, e.typeSym(elem))
 		arrTypelink := e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(t)
 		var sliceSym string
-		if st, ok := e.sliceToElem[elem.ID()]; ok {
+		if st, ok := e.sliceToElem[e.typeDesc(elem)]; ok {
 			sliceSym = e.typeSym(st)
 			if arrTypelink && !e.opts.SkipTypelinks {
 				e.recordEmittedTypeSym(sliceSym, formatGoTypeString(st, e.pkgNames, nil))

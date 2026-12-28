@@ -460,6 +460,22 @@ func bmSelectRandIntn(n int) int {
 	return int(rtFastrandn(uint32(n)))
 }
 
+//go:nosplit
+func bmSelectCaseReady(c *bmSelectCase) bool {
+	if c == nil || c.ch == nil {
+		return false
+	}
+	ch := (*bmChan)(c.ch)
+	switch c.dir {
+	case 1:
+		return ch.closed || ch.count < ch.cap
+	case 2:
+		return ch.count > 0 || ch.closed
+	default:
+		return false
+	}
+}
+
 func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	if ncases <= 0 || cas0 == nil {
 		rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
@@ -467,46 +483,53 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	}
 	caseSz := unsafe.Sizeof(bmSelectCase{})
 	defIdx := -1
-	var order [16]int
-	useShuffle := ncases <= len(order)
-	start := 0
-	if useShuffle {
-		for i := 0; i < ncases; i++ {
-			order[i] = i
-		}
-		for i := ncases - 1; i > 0; i-- {
-			j := bmSelectRandIntn(i + 1)
-			order[i], order[j] = order[j], order[i]
-		}
-	} else {
-		start = bmSelectRandIntn(ncases)
-	}
-	for step := 0; step < ncases; step++ {
-		i := step
-		if useShuffle {
-			i = order[step]
-		} else {
-			i = start + step
-			if i >= ncases {
-				i -= ncases
-			}
-		}
+	readyCount := 0
+	chosen := -1
+	for i := 0; i < ncases; i++ {
 		c := (*bmSelectCase)(unsafe.Add(cas0, uintptr(i)*caseSz))
 		switch c.dir {
 		case 0, 3:
 			defIdx = i
-		case 1:
-			if chansend(c.ch, c.val, false) {
-				return i, true
-			}
-		case 2:
-			if sel, ok := chanrecv(c.ch, c.val, false); sel {
-				return i, ok
+		case 1, 2:
+			if bmSelectCaseReady(c) {
+				if readyCount == 0 {
+					chosen = i
+				}
+				readyCount++
 			}
 		}
 	}
-	if defIdx >= 0 {
-		return defIdx, false
+	if readyCount == 0 {
+		if defIdx >= 0 {
+			return defIdx, false
+		}
+		rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
+		osExit(2)
+		return -1, false
+	}
+	if readyCount > 1 {
+		pick := bmSelectRandIntn(readyCount)
+		seen := 0
+		for i := 0; i < ncases; i++ {
+			c := (*bmSelectCase)(unsafe.Add(cas0, uintptr(i)*caseSz))
+			if (c.dir == 1 || c.dir == 2) && bmSelectCaseReady(c) {
+				if seen == pick {
+					chosen = i
+					break
+				}
+				seen++
+			}
+		}
+	}
+	c := (*bmSelectCase)(unsafe.Add(cas0, uintptr(chosen)*caseSz))
+	if c.dir == 1 {
+		if chansend(c.ch, c.val, false) {
+			return chosen, true
+		}
+	} else if c.dir == 2 {
+		if sel, ok := chanrecv(c.ch, c.val, false); sel {
+			return chosen, ok
+		}
 	}
 	rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
 	osExit(2)
