@@ -291,7 +291,7 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 				}
 				if recv0, tailSig, ok := stripFirstFuncSigParam(sk); ok &&
 					visibleMethodNoRecvSigs[tailSig] &&
-					isFuncSigParamVisible(recv0, a.pf.visibleTypes, canSynthesizePtr) {
+					isFuncSigMethodRecvVisible(recv0, a.pf.visibleTypes) {
 					producible[sk] = true
 				}
 			}
@@ -340,30 +340,29 @@ func stripFirstFuncSigParam(sigKey string) (firstParam, tailSig string, ok bool)
 	return "", "", false
 }
 
-// isFuncSigParamVisible reports whether a CanonicalFuncSigKey type fragment
-// could be a reflect-visible type in visibleTypes. Unnamed composite types
-// conservatively return true.
-func isFuncSigParamVisible(frag string, visibleTypes map[string]bool, canSynthesizePtr bool) bool {
+// isFuncSigMethodRecvVisible reports whether a CanonicalFuncSigKey type
+// fragment can be the receiver type of a promoted concrete method synthesized
+// by (*reflect.rtype).Method. In Go, only named types (or *NamedType) and
+// unnamed structs with embedded fields (or *struct{...}) can have promoted
+// concrete methods; predeclared basic types (e.g. string, int) and unnamed
+// slices/arrays/maps/chans/funcs never have methods.
+func isFuncSigMethodRecvVisible(frag string, visibleTypes map[string]bool) bool {
 	frag = strings.TrimSpace(frag)
 	if frag == "" {
 		return false
 	}
-	isPtr := strings.HasPrefix(frag, "*")
 	base := strings.TrimPrefix(frag, "*")
 	if base == "" {
-		return true
+		return false
 	}
-	if goir.IsBasicTypeKey(base) {
-		if visibleTypes[frag] {
-			return true
-		}
-		return isPtr && canSynthesizePtr && visibleTypes[base]
+	if strings.HasPrefix(base, "struct{") {
+		return true
 	}
 	if isNamedFuncSigFrag(base) {
 		nk := "N(" + strconv.Quote(base) + ")"
 		return visibleTypes[nk] || visibleTypes["*"+nk]
 	}
-	return true
+	return false
 }
 
 func isNamedFuncSigFrag(s string) bool {

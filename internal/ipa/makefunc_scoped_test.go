@@ -564,3 +564,77 @@ func main() {
 	suite.assertMaySuspend(t, loweredApp, "example.com/app.CallSecret", false)
 	suite.assertMaySuspend(t, loweredApp, "example.com/app.RunSecretOnly", false)
 }
+
+// TestMakeFuncPromotedMethodReceiverFiltering verifies that general
+// closed-type-domain scoping rejects predeclared basic types (e.g. string)
+// as promoted method receivers for (*reflect.rtype).Method while still
+// conservatively opening visible named-struct promoted method signatures.
+func TestMakeFuncPromotedMethodReceiverFiltering(t *testing.T) {
+	const appSrc = `package app
+
+import "reflect"
+
+type Inner struct{ Base int }
+
+//go:noinline
+func (i Inner) Get() int { return i.Base }
+
+type BoxedOuter struct {
+	Inner
+}
+
+var strHook func(string) int
+var outerHook func(BoxedOuter) int
+
+//go:noinline
+func CallStrHook(s string) int {
+	if strHook != nil {
+		return strHook(s)
+	}
+	return len(s)
+}
+
+//go:noinline
+func CallOuterHook(o BoxedOuter) int {
+	if outerHook != nil {
+		return outerHook(o)
+	}
+	return o.Base
+}
+
+//go:noinline
+func TriggerGeneralMakeFunc(ch chan int) {
+	_ = reflect.ValueOf("hello")
+	mt := reflect.TypeOf(BoxedOuter{}).Method(0).Type
+	rf := reflect.MakeFunc(mt, func(in []reflect.Value) []reflect.Value {
+		<-ch
+		return []reflect.Value{reflect.ValueOf(1)}
+	})
+	_ = rf
+	strHook = func(s string) int { return len(s) + 1 }
+	outerHook = func(o BoxedOuter) int { return o.Base + 1 }
+	_ = CallStrHook("abc")
+	_ = CallOuterHook(BoxedOuter{Inner: Inner{Base: 2}})
+}
+`
+	const mainSrc = `package main
+
+import "example.com/app"
+
+func bg(ch chan int) { ch <- 1 }
+
+func main() {
+	ch := make(chan int, 1)
+	go bg(ch)
+	app.TriggerGeneralMakeFunc(ch)
+}
+`
+	suite := buildPrecisionSuite(t, []precisionPkgSpec{
+		{path: "reflect", scope: directive.ScopeStdPatch, src: stubReflectMakeFuncSrc},
+		{path: "example.com/app", scope: directive.ScopeStdPatch, src: appSrc},
+		{path: "main", scope: directive.ScopeUser, src: mainSrc},
+	})
+	loweredApp := suite.lowerPkg(t, "example.com/app")
+	suite.assertMaySuspend(t, loweredApp, "example.com/app.CallStrHook", false)
+	suite.assertMaySuspend(t, loweredApp, "example.com/app.CallOuterHook", true)
+}
