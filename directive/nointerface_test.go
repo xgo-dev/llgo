@@ -1,6 +1,11 @@
 package directive
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo/diag"
+)
 
 func TestParseGoNoInterfaceDirective(t *testing.T) {
 	src := `package p
@@ -66,5 +71,55 @@ func (T) DetachedVisible() {}
 				t.Fatalf("%s: expected single LLGO0102 diagnostic, got %v", tc.name, ds)
 			}
 		})
+	}
+}
+
+func TestFilterDiagnosticsAndGoDirectiveParsingEdgeCases(t *testing.T) {
+	// FilterDiagnostics returns a filtered snapshot without mutating the original.
+	_, fd := parseTestSource(t, "package p\n//go:nointerface\nvar x int\n", "linux", "amd64", ScopeUser)
+	if len(fd.Diagnostics()) != 1 {
+		t.Fatalf("expected 1 diagnostic before filtering, got %v", fd.Diagnostics())
+	}
+	filtered := fd.FilterDiagnostics(func(d diag.Diagnostic) bool {
+		return d.Code != "LLGO0102"
+	})
+	if len(filtered.Diagnostics()) != 0 {
+		t.Fatalf("expected 0 diagnostics after filtering, got %v", filtered.Diagnostics())
+	}
+	if len(fd.Diagnostics()) != 1 {
+		t.Fatalf("FilterDiagnostics mutated original snapshot: got %v", fd.Diagnostics())
+	}
+
+	// //go:cgo_ldflag allows at most one stray trailing quote.
+	for _, tc := range []struct {
+		name    string
+		src     string
+		wantErr bool
+	}{
+		{"single_quoted", "package rt\n//go:cgo_ldflag \"-lm\"\n", false},
+		{"one_stray_quote", "package rt\n//go:cgo_ldflag \"-lm\"\"\n", false},
+		{"two_stray_quotes", "package rt\n//go:cgo_ldflag \"-lm\"\"\"\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cfd := parseTestSource(t, tc.src, "linux", "amd64", ScopeStdPatch)
+			ds := cfd.Diagnostics()
+			if tc.wantErr {
+				if len(ds) != 1 || !strings.Contains(ds[0].Message, `usage: //go:cgo_ldflag "arg"`) {
+					t.Fatalf("%s: expected usage diagnostic, got %v", tc.name, ds)
+				}
+			} else if len(ds) != 0 {
+				t.Fatalf("%s: unexpected diagnostics %v", tc.name, ds)
+			}
+		})
+	}
+
+	// Non-ASCII Unicode whitespace (NBSP \u00a0) immediately after "//go:" is a
+	// normal comment, never a directive.
+	_, nbspFD := parseTestSource(t, "package p\n//go:\u00a0noinline\n//go:\u00a0cgo_ldflag bad\nvar x int\n", "linux", "amd64", ScopeUser)
+	if ds := nbspFD.Diagnostics(); len(ds) != 0 {
+		t.Fatalf("expected NBSP comments to be ignored, got diagnostics %v", ds)
+	}
+	if all := nbspFD.All(); len(all) != 0 {
+		t.Fatalf("expected 0 parsed directives for NBSP comments, got %+v", all)
 	}
 }

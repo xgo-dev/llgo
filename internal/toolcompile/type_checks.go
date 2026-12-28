@@ -54,6 +54,7 @@ func checkAnonymousInterfaceCycles(
 type anonInterfaceCycleFinder struct {
 	cyclic map[*gotypes.Interface]bool
 	done   map[gotypes.Type]bool
+	visits int
 }
 
 func (f *anonInterfaceCycleFinder) hasCycle(typ *gotypes.Interface) bool {
@@ -66,6 +67,7 @@ func (f *anonInterfaceCycleFinder) hasCycle(typ *gotypes.Interface) bool {
 }
 
 func (f *anonInterfaceCycleFinder) visit(typ0 gotypes.Type) bool {
+	f.visits++
 	typ := gotypes.Unalias(typ0)
 	switch t := typ.(type) {
 	case *gotypes.Basic, *gotypes.Named, *gotypes.TypeParam:
@@ -152,6 +154,7 @@ func checkNotInHeapTypeArgs(
 		pos token.Pos
 		typ gotypes.Type
 	}
+	var checker notInHeapChecker
 	var bad []instEntry
 	for ident, inst := range info.Instances {
 		if ident == nil || inst.TypeArgs == nil {
@@ -159,7 +162,7 @@ func checkNotInHeapTypeArgs(
 		}
 		for i := range inst.TypeArgs.Len() {
 			targ := inst.TypeArgs.At(i)
-			if isNotInHeapType(targ, nil) {
+			if checker.isNotInHeap(targ) {
 				bad = append(bad, instEntry{pos: ident.Pos(), typ: targ})
 			}
 		}
@@ -193,41 +196,50 @@ func checkNotInHeapTypeArgs(
 	return diags
 }
 
-func isNotInHeapType(t gotypes.Type, seen map[gotypes.Type]bool) bool {
+type notInHeapChecker struct {
+	memo   map[gotypes.Type]bool
+	visits int
+}
+
+func (c *notInHeapChecker) isNotInHeap(t gotypes.Type) bool {
+	c.visits++
 	if t == nil {
 		return false
 	}
 	t = gotypes.Unalias(t)
-	if seen != nil && seen[t] {
-		return false
+	if res, ok := c.memo[t]; ok {
+		return res
 	}
-	if named, ok := t.(*gotypes.Named); ok {
-		if obj := named.Obj(); obj != nil && obj.Pkg() != nil {
+	if c.memo == nil {
+		c.memo = make(map[gotypes.Type]bool)
+	}
+	// Mark false while active to break cycles on malformed recursive types.
+	c.memo[t] = false
+
+	var res bool
+	switch u := t.(type) {
+	case *gotypes.Named:
+		if obj := u.Obj(); obj != nil && obj.Pkg() != nil {
 			pkgPath := obj.Pkg().Path()
 			if (obj.Name() == "nih" && (pkgPath == "internal/runtime/sys" || pkgPath == "runtime/internal/sys")) ||
 				(obj.Name() == "Incomplete" && pkgPath == "runtime/cgo") {
-				return true
+				res = true
+				break
 			}
 		}
-		if seen == nil {
-			seen = make(map[gotypes.Type]bool)
-		}
-		seen[t] = true
-		t = named.Underlying()
-	}
-	switch u := t.(type) {
+		res = c.isNotInHeap(u.Underlying())
 	case *gotypes.Array:
-		return isNotInHeapType(u.Elem(), seen)
+		res = c.isNotInHeap(u.Elem())
 	case *gotypes.Struct:
 		for i := range u.NumFields() {
-			if isNotInHeapType(u.Field(i).Type(), seen) {
-				return true
+			if c.isNotInHeap(u.Field(i).Type()) {
+				res = true
+				break
 			}
 		}
-		return false
-	default:
-		return false
 	}
+	c.memo[t] = res
+	return res
 }
 
 // annotateGotoBlockStart enriches go/types "goto <L> jumps into block" messages
@@ -384,7 +396,7 @@ func refineMultiVarRangeDiagnostics(
 		if diags[i].Message != "range clause permits at most two iteration variables" {
 			continue
 		}
-		exprIdent, stmtPos, scope, ok := findBadRangeExprInScope(fset, files, fileSrcs, info, diags[i].File, diags[i].Line)
+		exprIdent, stmtPos, scope, ok := findBadRangeExprInScope(fset, files, fileSrcs, info, diags[i].File, diags[i].Line, diags[i].Col)
 		if !ok || exprIdent == "" || scope == nil {
 			continue
 		}
@@ -406,6 +418,7 @@ func findBadRangeExprInScope(
 	info *gotypes.Info,
 	file string,
 	line int,
+	col int,
 ) (string, token.Pos, *gotypes.Scope, bool) {
 	for i, af := range files {
 		if af == nil || i >= len(fileSrcs) {
@@ -439,8 +452,9 @@ func findBadRangeExprInScope(
 				}
 			}
 			if bs, ok := n.(*ast.BadStmt); ok {
-				p := fset.Position(bs.From)
-				if p.Filename == file && p.Line == line {
+				start := fset.Position(bs.From)
+				end := fset.Position(bs.To)
+				if start.Filename == file && posInSpan(line, col, start, end) {
 					if name := scanRangeTargetBareIdent(src, tf.Offset(bs.From), tf.Offset(bs.To)); name != "" {
 						foundExpr = name
 						foundPos = bs.From
@@ -463,6 +477,21 @@ func findBadRangeExprInScope(
 		}
 	}
 	return "", token.NoPos, nil, false
+}
+
+func posInSpan(line, col int, start, end token.Position) bool {
+	if line < start.Line || (end.Line > 0 && line > end.Line) {
+		return false
+	}
+	if col > 0 {
+		if line == start.Line && col < start.Column {
+			return false
+		}
+		if end.Line > 0 && line == end.Line && end.Column > 0 && col > end.Column {
+			return false
+		}
+	}
+	return true
 }
 
 func scanRangeTargetBareIdent(src []byte, from, to int) string {

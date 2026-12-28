@@ -127,6 +127,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	scope := compileScope(opts.PkgPath, opts.Std, opts.CompilingRT)
+	fieldtrack := hasGoExperiment(envGet("GOEXPERIMENT"), "fieldtrack")
 	fset := token.NewFileSet()
 	parseMode := goparser.ParseComments
 	if opts.UnlimitedErrs {
@@ -150,7 +151,8 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		if af != nil {
 			astFiles = append(astFiles, af)
 			fileSrcs = append(fileSrcs, src)
-			fileDirs = append(fileDirs, directive.ParseFile(fset, af, spec.GOOS, spec.GOARCH, scope))
+			fd := directive.ParseFile(fset, af, spec.GOOS, spec.GOARCH, scope)
+			fileDirs = append(fileDirs, filterIgnoredDirectiveDiagnostics(fd, fieldtrack))
 		}
 	}
 
@@ -205,16 +207,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	info := &gotypes.Info{
-		Types:        make(map[ast.Expr]gotypes.TypeAndValue),
-		Instances:    make(map[*ast.Ident]gotypes.Instance),
-		Defs:         make(map[*ast.Ident]gotypes.Object),
-		Uses:         make(map[*ast.Ident]gotypes.Object),
-		Implicits:    make(map[ast.Node]gotypes.Object),
-		Selections:   make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:       make(map[ast.Node]*gotypes.Scope),
-		FileVersions: make(map[*ast.File]string, len(astFiles)),
-	}
+	info := newTypesInfo(len(astFiles))
 
 	explicitLang := strings.TrimSpace(opts.Lang)
 	effGoVersion := explicitLang
@@ -244,22 +237,16 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 			}
 			totalTpkgErrs++
 			// Prior to Go 1.18, ineffectual //go:linkname directives were no-ops.
-			if ignorePre118Linkname && (strings.HasPrefix(d.Message, "link directive references undeclared") ||
-				strings.HasPrefix(d.Message, "link directive target ") ||
-				d.Message == "//go:linkname must refer to declared function or variable") {
+			if ignorePre118Linkname && directive.IsUndeclaredLinknameDiag(d) {
 				filteredTpkgErrs++
 				continue
 			}
 			// Go function-pragma placement diagnostics are handled by
 			// checkCompileDirectives below; preserve non-func-pragma errors
 			// such as //go:wasmimport and //go:wasmexport.
-			if d.Code == "LLGO0102" && strings.HasPrefix(d.Message, "//go:") &&
-				strings.HasSuffix(d.Message, " must immediately precede a function declaration") {
-				pragmaName := strings.TrimSuffix(strings.TrimPrefix(d.Message, "//go:"), " must immediately precede a function declaration")
-				if isGoFuncPragma(pragmaName, true) {
-					filteredTpkgErrs++
-					continue
-				}
+			if pragmaName, ok := directive.GoFuncPragmaPlacementDiag(d); ok && directive.IsGoFuncPragma(pragmaName, true) {
+				filteredTpkgErrs++
+				continue
 			}
 			// Avoid redundant import error when checkImportPaths already reported an
 			// absolute or non-canonical import path at the same file:line.
@@ -279,20 +266,13 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	fieldtrack := hasGoExperiment(envGet("GOEXPERIMENT"), "fieldtrack")
 	diags = append(diags, checkCompileDirectives(fset, astFiles, fileSrcs, fileDirs, explicitLang, scope, fieldtrack)...)
 	if len(contParseDiags) > 0 {
 		diags = mergeContinuableParseDiagnostics(contParseDiags, diags)
 		refineMultiVarRangeDiagnostics(fset, astFiles, fileSrcs, info, tpkg, diags)
 	}
 	if tpkg != nil && len(diags) == 0 {
-		diags = append(diags, checkAnonymousInterfaceCycles(fset, astFiles, info)...)
-		diags = append(diags, checkNotInHeapTypeArgs(fset, tpkg, info)...)
-		diags = append(diags, checkPrintBuiltinArgs(fset, astFiles, info)...)
-		if fieldtrack {
-			diags = append(diags, checkNoInterfaceFieldtrack(fset, astFiles, tpkg, info)...)
-		}
-		diags = append(diags, checkCompileTypeLimits(fset, astFiles, info, tpkg.Sizes(), spec)...)
+		diags = append(diags, runTypePostChecks(fset, astFiles, tpkg, info, spec, fieldtrack)...)
 	}
 
 	if opts.Complete {
@@ -329,6 +309,70 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		ExportData: exportData,
 		Failed:     false,
 	}, nil
+}
+
+func newTypesInfo(fileCount int) *gotypes.Info {
+	return &gotypes.Info{
+		Types:        make(map[ast.Expr]gotypes.TypeAndValue),
+		Instances:    make(map[*ast.Ident]gotypes.Instance),
+		Defs:         make(map[*ast.Ident]gotypes.Object),
+		Uses:         make(map[*ast.Ident]gotypes.Object),
+		Implicits:    make(map[ast.Node]gotypes.Object),
+		Selections:   make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:       make(map[ast.Node]*gotypes.Scope),
+		FileVersions: make(map[*ast.File]string, fileCount),
+	}
+}
+
+// filterIgnoredDirectiveDiagnostics removes //go:nointerface placement errors
+// before types.Config.Check when GOEXPERIMENT=fieldtrack is disabled, so gc's
+// ignored-pragma semantics still allow Check to emit valid L1 export data.
+func filterIgnoredDirectiveDiagnostics(fd *directive.FileDirectives, fieldtrack bool) *directive.FileDirectives {
+	if fd == nil || fieldtrack {
+		return fd
+	}
+	return fd.WithoutIgnoredNoInterface()
+}
+
+func runTypePostChecks(
+	fset *token.FileSet,
+	files []*ast.File,
+	tpkg *types.Package,
+	info *gotypes.Info,
+	spec *target.Spec,
+	fieldtrack bool,
+) []Diagnostic {
+	if tpkg == nil || info == nil {
+		return nil
+	}
+	var diags []Diagnostic
+	diags = append(diags, checkAnonymousInterfaceCycles(fset, files, info)...)
+	diags = append(diags, checkNotInHeapTypeArgs(fset, tpkg, info)...)
+	diags = append(diags, checkPrintBuiltinArgs(fset, files, info)...)
+	if fieldtrack {
+		diags = append(diags, checkNoInterfaceFieldtrack(fset, files, tpkg, info)...)
+	}
+	diags = append(diags, checkCompileTypeLimits(fset, files, info, tpkg.Sizes(), spec)...)
+	return diags
+}
+
+func runPackagePostChecks(
+	fset *token.FileSet,
+	files []*ast.File,
+	fileSrcs [][]byte,
+	fileDirs []*directive.FileDirectives,
+	lang string,
+	scope directive.PackageScope,
+	fieldtrack bool,
+	tpkg *types.Package,
+	info *gotypes.Info,
+	spec *target.Spec,
+) []Diagnostic {
+	diags := checkCompileDirectives(fset, files, fileSrcs, fileDirs, lang, scope, fieldtrack)
+	if len(diags) > 0 {
+		return diags
+	}
+	return runTypePostChecks(fset, files, tpkg, info, spec, fieldtrack)
 }
 
 func compileScope(pkgPath string, std, compilingRT bool) directive.PackageScope {

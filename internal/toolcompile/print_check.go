@@ -9,9 +9,12 @@ import (
 	"slices"
 )
 
+const maxGenericPrintInstsPerFunc = 64
+
 // checkPrintBuiltinArgs rejects aggregate types (arrays and structs) passed to
 // the predeclared print and println builtins across reachable non-generic code
-// and concretely instantiated local generic functions/methods.
+// and transitively reachable concrete instantiations of local generic
+// functions and methods.
 func checkPrintBuiltinArgs(
 	fset *token.FileSet,
 	files []*ast.File,
@@ -54,8 +57,78 @@ func checkPrintBuiltinArgs(
 		})
 	}
 
+	ctxt := gotypes.NewContext()
+
+	type workItem struct {
+		decl  *ast.FuncDecl
+		subst map[*gotypes.TypeParam]gotypes.Type
+	}
+	var queue []workItem
+	seenInsts := make(map[*gotypes.Func][][]gotypes.Type)
+
+	enqueueFunc := func(origin *gotypes.Func, args []gotypes.Type) {
+		if origin == nil || len(args) == 0 {
+			return
+		}
+		decl := genericDecls[origin]
+		if decl == nil || decl.Body == nil {
+			return
+		}
+		tps := funcTypeParams(origin)
+		if len(tps) == 0 || len(args) != len(tps) {
+			return
+		}
+		for _, arg := range args {
+			if arg == nil || containsTypeParam(arg, nil) {
+				return
+			}
+		}
+		prevList := seenInsts[origin]
+		if len(prevList) >= maxGenericPrintInstsPerFunc {
+			return
+		}
+		for _, prev := range prevList {
+			if slices.EqualFunc(prev, args, gotypes.Identical) {
+				return
+			}
+		}
+		seenInsts[origin] = append(prevList, args)
+		subst := make(map[*gotypes.TypeParam]gotypes.Type, len(tps))
+		for i, tp := range tps {
+			subst[tp] = args[i]
+		}
+		queue = append(queue, workItem{decl: decl, subst: subst})
+	}
+
+	var enqueueNamedMethods func(named *gotypes.Named, visited map[gotypes.Type]bool)
+	enqueueNamedMethods = func(named *gotypes.Named, visited map[gotypes.Type]bool) {
+		if named == nil || named.TypeArgs() == nil || named.TypeArgs().Len() == 0 {
+			return
+		}
+		if visited[named] {
+			return
+		}
+		visited[named] = true
+		targs := typeListToSlice(named.TypeArgs())
+		orig := named.Origin()
+		for i := range orig.NumMethods() {
+			enqueueFunc(orig.Method(i), targs)
+		}
+		if st, ok := named.Underlying().(*gotypes.Struct); ok {
+			for i := range st.NumFields() {
+				ft := gotypes.Unalias(st.Field(i).Type())
+				if ptr, ok := ft.(*gotypes.Pointer); ok {
+					ft = gotypes.Unalias(ptr.Elem())
+				}
+				if emb, ok := ft.(*gotypes.Named); ok && emb.TypeArgs() != nil && emb.TypeArgs().Len() > 0 {
+					enqueueNamedMethods(emb, visited)
+				}
+			}
+		}
+	}
+
 	checkArgType := func(pos token.Pos, builtinName string, t gotypes.Type, subst map[*gotypes.TypeParam]gotypes.Type) {
-		t = resolveTypeParam(t, subst)
+		t = substituteType(ctxt, t, subst, nil)
 		if t == nil {
 			return
 		}
@@ -75,10 +148,10 @@ func checkPrintBuiltinArgs(
 			if subst == nil && isGenericFuncDecl(x) {
 				return
 			}
-			if x.Body != nil {
-				walkNode(x.Body, subst)
+		case *ast.TypeSpec:
+			if subst == nil && x.TypeParams != nil && x.TypeParams.NumFields() > 0 {
+				return
 			}
-			return
 		case *ast.IfStmt:
 			if x.Init != nil {
 				walkNode(x.Init, subst)
@@ -97,6 +170,35 @@ func checkPrintBuiltinArgs(
 			walkNode(x.Body, subst)
 			walkNode(x.Else, subst)
 			return
+		case *ast.Ident:
+			if inst, ok := info.Instances[x]; ok {
+				switch obj := info.Uses[x].(type) {
+				case *gotypes.Func:
+					if inst.TypeArgs != nil && inst.TypeArgs.Len() > 0 {
+						args := substituteTypeList(ctxt, inst.TypeArgs, subst)
+						enqueueFunc(obj.Origin(), args)
+					}
+				case *gotypes.TypeName:
+					if inst.Type != nil {
+						sub := substituteType(ctxt, inst.Type, subst, nil)
+						if named, ok := gotypes.Unalias(sub).(*gotypes.Named); ok && named.TypeArgs() != nil && named.TypeArgs().Len() > 0 {
+							enqueueNamedMethods(named, make(map[gotypes.Type]bool))
+						}
+					}
+				}
+			}
+		case *ast.SelectorExpr:
+			if sel := info.Selections[x]; sel != nil {
+				if fn, ok := sel.Obj().(*gotypes.Func); ok && fn.Origin() != fn {
+					if recvArgs := instantiatedMethodRecvTypeArgs(fn); len(recvArgs) > 0 {
+						args := make([]gotypes.Type, len(recvArgs))
+						for i, arg := range recvArgs {
+							args[i] = substituteType(ctxt, arg, subst, nil)
+						}
+						enqueueFunc(fn.Origin(), args)
+					}
+				}
+			}
 		case *ast.CallExpr:
 			fun := ast.Unparen(x.Fun)
 			if ident, ok := fun.(*ast.Ident); ok {
@@ -131,112 +233,163 @@ func checkPrintBuiltinArgs(
 	for _, af := range files {
 		walkNode(af, nil)
 	}
-
-	// Check concretely instantiated local generic functions and methods.
-	if len(genericDecls) > 0 {
-		for _, inst := range collectConcreteGenericInstantiations(info, genericDecls) {
-			walkNode(inst.decl.Body, inst.subst)
-		}
+	for i := 0; i < len(queue); i++ {
+		item := queue[i]
+		walkNode(item.decl.Body, item.subst)
 	}
 	return diags
 }
 
-type concreteGenericInst struct {
-	decl  *ast.FuncDecl
-	subst map[*gotypes.TypeParam]gotypes.Type
+// instantiatedMethodRecvTypeArgs extracts the declaring receiver's instantiated
+// type arguments from fn's signature (rather than Selection.Recv), so promoted
+// methods embedded inside an outer type bind the declaring base receiver's
+// type arguments.
+func instantiatedMethodRecvTypeArgs(fn *gotypes.Func) []gotypes.Type {
+	if fn == nil {
+		return nil
+	}
+	sig, ok := fn.Type().(*gotypes.Signature)
+	if !ok || sig.Recv() == nil {
+		return nil
+	}
+	recv := gotypes.Unalias(sig.Recv().Type())
+	if ptr, ok := recv.(*gotypes.Pointer); ok {
+		recv = gotypes.Unalias(ptr.Elem())
+	}
+	named, ok := recv.(*gotypes.Named)
+	if !ok || named.TypeArgs() == nil || named.TypeArgs().Len() == 0 {
+		return nil
+	}
+	return typeListToSlice(named.TypeArgs())
 }
 
-func collectConcreteGenericInstantiations(
-	info *gotypes.Info,
-	genericDecls map[*gotypes.Func]*ast.FuncDecl,
-) []concreteGenericInst {
-	var out []concreteGenericInst
-	type instNode struct {
-		pos  token.Pos
-		decl *ast.FuncDecl
-		args []gotypes.Type
-		tps  []*gotypes.TypeParam
+func funcTypeParams(origin *gotypes.Func) []*gotypes.TypeParam {
+	if origin == nil {
+		return nil
 	}
-	var items []instNode
-	addInst := func(pos token.Pos, fn *gotypes.Func, targs *gotypes.TypeList) {
-		if fn == nil || targs == nil {
-			return
-		}
-		origin := fn.Origin()
-		decl := genericDecls[origin]
-		if decl == nil || decl.Body == nil {
-			return
-		}
-		sig, ok := origin.Type().(*gotypes.Signature)
-		if !ok {
-			return
-		}
-		var tps []*gotypes.TypeParam
-		if rtp := sig.RecvTypeParams(); rtp != nil {
-			for i := range rtp.Len() {
-				tps = append(tps, rtp.At(i))
-			}
-		}
-		if ftp := sig.TypeParams(); ftp != nil {
-			for i := range ftp.Len() {
-				tps = append(tps, ftp.At(i))
-			}
-		}
-		if len(tps) == 0 || targs.Len() < len(tps) {
-			return
-		}
-		args := make([]gotypes.Type, len(tps))
-		for i := range len(tps) {
-			arg := targs.At(i)
-			if containsTypeParam(arg, nil) {
-				return
-			}
-			args[i] = arg
-		}
-		items = append(items, instNode{pos: pos, decl: decl, args: args, tps: tps})
+	sig, ok := origin.Type().(*gotypes.Signature)
+	if !ok {
+		return nil
 	}
+	var tps []*gotypes.TypeParam
+	if rtp := sig.RecvTypeParams(); rtp != nil {
+		for i := range rtp.Len() {
+			tps = append(tps, rtp.At(i))
+		}
+	}
+	if ftp := sig.TypeParams(); ftp != nil {
+		for i := range ftp.Len() {
+			tps = append(tps, ftp.At(i))
+		}
+	}
+	return tps
+}
 
-	for id, inst := range info.Instances {
-		if id == nil {
-			continue
-		}
-		if fn, ok := info.Uses[id].(*gotypes.Func); ok {
-			addInst(id.Pos(), fn, inst.TypeArgs)
-		}
+func typeListToSlice(tl *gotypes.TypeList) []gotypes.Type {
+	if tl == nil || tl.Len() == 0 {
+		return nil
 	}
-	for selExpr, sel := range info.Selections {
-		if selExpr == nil || sel == nil {
-			continue
-		}
-		fn, ok := sel.Obj().(*gotypes.Func)
-		if !ok || fn.Origin() == fn {
-			continue
-		}
-		recv := sel.Recv()
-		if ptr, ok := gotypes.Unalias(recv).(*gotypes.Pointer); ok {
-			recv = ptr.Elem()
-		}
-		if named, ok := gotypes.Unalias(recv).(*gotypes.Named); ok && named.TypeArgs() != nil {
-			addInst(selExpr.Pos(), fn, named.TypeArgs())
-		}
-	}
-	slices.SortFunc(items, func(a, b instNode) int {
-		if a.pos < b.pos {
-			return -1
-		}
-		if a.pos > b.pos {
-			return 1
-		}
-		return 0
-	})
-	for _, item := range items {
-		subst := make(map[*gotypes.TypeParam]gotypes.Type, len(item.tps))
-		for i, tp := range item.tps {
-			subst[tp] = item.args[i]
-		}
-		out = append(out, concreteGenericInst{decl: item.decl, subst: subst})
+	out := make([]gotypes.Type, tl.Len())
+	for i := range tl.Len() {
+		out[i] = tl.At(i)
 	}
 	return out
+}
+
+func substituteTypeList(ctxt *gotypes.Context, tl *gotypes.TypeList, subst map[*gotypes.TypeParam]gotypes.Type) []gotypes.Type {
+	if tl == nil || tl.Len() == 0 {
+		return nil
+	}
+	out := make([]gotypes.Type, tl.Len())
+	for i := range tl.Len() {
+		out[i] = substituteType(ctxt, tl.At(i), subst, nil)
+	}
+	return out
+}
+
+func substituteType(
+	ctxt *gotypes.Context,
+	t gotypes.Type,
+	subst map[*gotypes.TypeParam]gotypes.Type,
+	seen map[gotypes.Type]gotypes.Type,
+) gotypes.Type {
+	if t == nil || len(subst) == 0 {
+		return t
+	}
+	t = gotypes.Unalias(t)
+	if prev, ok := seen[t]; ok {
+		return prev
+	}
+	switch u := t.(type) {
+	case *gotypes.Basic:
+		return u
+	case *gotypes.TypeParam:
+		if concrete, ok := subst[u]; ok {
+			return concrete
+		}
+		return u
+	case *gotypes.Named:
+		ta := u.TypeArgs()
+		if ta == nil || ta.Len() == 0 {
+			return u
+		}
+		if seen == nil {
+			seen = make(map[gotypes.Type]gotypes.Type)
+		}
+		seen[u] = u
+		changed := false
+		newArgs := make([]gotypes.Type, ta.Len())
+		for i := range ta.Len() {
+			origArg := ta.At(i)
+			subArg := substituteType(ctxt, origArg, subst, seen)
+			if subArg != origArg {
+				changed = true
+			}
+			newArgs[i] = subArg
+		}
+		if !changed {
+			return u
+		}
+		inst, err := gotypes.Instantiate(ctxt, u.Origin(), newArgs, false)
+		if err != nil || inst == nil {
+			return u
+		}
+		seen[u] = inst
+		return inst
+	case *gotypes.Pointer:
+		el := substituteType(ctxt, u.Elem(), subst, seen)
+		if el == u.Elem() {
+			return u
+		}
+		return gotypes.NewPointer(el)
+	case *gotypes.Slice:
+		el := substituteType(ctxt, u.Elem(), subst, seen)
+		if el == u.Elem() {
+			return u
+		}
+		return gotypes.NewSlice(el)
+	case *gotypes.Array:
+		el := substituteType(ctxt, u.Elem(), subst, seen)
+		if el == u.Elem() {
+			return u
+		}
+		return gotypes.NewArray(el, u.Len())
+	case *gotypes.Chan:
+		el := substituteType(ctxt, u.Elem(), subst, seen)
+		if el == u.Elem() {
+			return u
+		}
+		return gotypes.NewChan(u.Dir(), el)
+	case *gotypes.Map:
+		k := substituteType(ctxt, u.Key(), subst, seen)
+		v := substituteType(ctxt, u.Elem(), subst, seen)
+		if k == u.Key() && v == u.Elem() {
+			return u
+		}
+		return gotypes.NewMap(k, v)
+	default:
+		return u
+	}
 }
 
 func isGenericFuncDecl(fn *ast.FuncDecl) bool {
@@ -257,17 +410,4 @@ func isGenericFuncDecl(fn *ast.FuncDecl) bool {
 		}
 	}
 	return false
-}
-
-func resolveTypeParam(t gotypes.Type, subst map[*gotypes.TypeParam]gotypes.Type) gotypes.Type {
-	if t == nil || len(subst) == 0 {
-		return t
-	}
-	t = gotypes.Unalias(t)
-	if tp, ok := t.(*gotypes.TypeParam); ok {
-		if concrete, ok := subst[tp]; ok {
-			return concrete
-		}
-	}
-	return t
 }

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestToolCompileDirectiveScopeAndGenericMapLimits(t *testing.T) {
@@ -50,7 +49,7 @@ func TestToolCompileDirectiveScopeAndGenericMapLimits(t *testing.T) {
 
 	// Standard runtime package classification for restricted pragmas.
 	wbSrc := "package rt\n//go:nowritebarrier\nfunc f() {}\n"
-	for _, pkg := range []string{"internal/abi", "internal/bytealg"} {
+	for _, pkg := range []string{"internal/abi", "internal/bytealg", "internal/runtime/syscall"} {
 		p := writeFile("rt_"+strings.ReplaceAll(pkg, "/", "_")+".go", wbSrc)
 		res, err = Compile(context.Background(), Options{
 			Dir: dir, Files: []string{p}, PkgPath: pkg, Std: true, CacheDir: cacheDir,
@@ -280,7 +279,8 @@ func useBad() {
 		t.Fatalf("unexpected lex+EOF diagnostics:\n%s", leMsg)
 	}
 
-	// Linear O(V+E) memoization on 40-level shared alias DAG.
+	// Acyclic 40-level shared alias DAG compiles cleanly (bounded visit counts
+	// are verified deterministically in TestToolCompileDAGWalkVisitBounds).
 	var dag strings.Builder
 	dag.WriteString("package p\ntype A0 = struct{ x int }\n")
 	for i := 1; i <= 40; i++ {
@@ -288,13 +288,9 @@ func useBad() {
 	}
 	dag.WriteString("type I interface{ M(A40) }\n")
 	dagPath := writeFile("iface_dag.go", dag.String())
-	start := time.Now()
 	res, err = Compile(context.Background(), Options{Dir: dir, Files: []string{dagPath}, CacheDir: cacheDir})
 	if err != nil || res.Failed {
 		t.Fatalf("expected acyclic 40-level alias DAG to pass, got res=%+v err=%v", res, err)
-	}
-	if time.Since(start) > 2*time.Second {
-		t.Fatalf("anonymous interface cycle check took %v on 40-level DAG (expected linear time)", time.Since(start))
 	}
 
 	// Multi-var range fallback only applies to bare identifier resolved at stmt.Pos().

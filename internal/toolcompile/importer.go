@@ -18,7 +18,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const l1CacheDomain = "llgo-tool-compile-l1-v2\x00"
+const l1CacheDomain = "llgo-tool-compile-l1-v3\x00"
 
 var llgoExportMagic = []byte("LLGOEX01")
 

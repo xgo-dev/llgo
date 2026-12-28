@@ -183,6 +183,7 @@ func (imp *importer) checkSourceFiles(
 	imp.loadingDirs[cleanDir] = true
 	defer delete(imp.loadingDirs, cleanDir)
 
+	fieldtrack := hasGoExperiment(imp.goExperiment, "fieldtrack")
 	fset := token.NewFileSet()
 	astFiles := make([]*ast.File, 0, len(goFiles))
 	fileDirs := make([]*directive.FileDirectives, 0, len(goFiles))
@@ -192,15 +193,41 @@ func (imp *importer) checkSourceFiles(
 			return nil, perr
 		}
 		astFiles = append(astFiles, af)
-		fileDirs = append(fileDirs, directive.ParseFile(fset, af, imp.spec.GOOS, imp.spec.GOARCH, scope))
+		fd := directive.ParseFile(fset, af, imp.spec.GOOS, imp.spec.GOARCH, scope)
+		fileDirs = append(fileDirs, filterIgnoredDirectiveDiagnostics(fd, fieldtrack))
 	}
 
-	tcfg := &types.Config{
-		Target:   imp.spec,
-		Scope:    scope,
-		Importer: imp.metaImp,
+	if preDiags := checkImportPaths(fset, astFiles, false); len(preDiags) > 0 {
+		d := preDiags[0]
+		if d.File != "" && d.Line > 0 {
+			return nil, fmt.Errorf("%s:%d:%d: %s", d.File, d.Line, d.Col, d.Message)
+		}
+		return nil, fmt.Errorf("%s", d.Message)
 	}
-	return tcfg.Check(fset, pkgPath, astFiles, fileDirs, nil)
+
+	effGoVersion := ""
+	if imp.goTC != nil && imp.goTC.Minor > 0 {
+		effGoVersion = fmt.Sprintf("go1.%d", imp.goTC.Minor)
+	}
+	info := newTypesInfo(len(astFiles))
+	tcfg := &types.Config{
+		Target:    imp.spec,
+		GoVersion: effGoVersion,
+		Scope:     scope,
+		Importer:  imp.metaImp,
+	}
+	tpkg, err := tcfg.Check(fset, pkgPath, astFiles, fileDirs, info)
+	if err != nil {
+		return nil, err
+	}
+	if postDiags := runPackagePostChecks(fset, astFiles, fileContents, fileDirs, "", scope, fieldtrack, tpkg, info, imp.spec); len(postDiags) > 0 {
+		d := postDiags[0]
+		if d.File != "" && d.Line > 0 {
+			return nil, fmt.Errorf("%s:%d:%d: %s", d.File, d.Line, d.Col, d.Message)
+		}
+		return nil, fmt.Errorf("%s", d.Message)
+	}
+	return tpkg, nil
 }
 
 func (imp *importer) matchDirGoFiles(dir string) ([]string, error) {
