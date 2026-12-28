@@ -105,6 +105,7 @@ type llgoUnwindException struct {
 	repanicked       uint32
 	isGoexit         uint32
 	goexitCaught     uint32
+	goexitCarry      uint32
 	atOutermost      uint32
 	coroPause        uint32
 	isFault          uint32     // 1 = raised by synchronous hardware fault (VEH)
@@ -113,14 +114,15 @@ type llgoUnwindException struct {
 }
 
 type llgoEHSlot struct {
-	ex           *llgoUnwindException
-	prevPanic    *llgoUnwindException
-	prevSlot     *llgoEHSlot
-	savedGoexit  *llgoUnwindException
-	panicWrap    unsafe.Pointer
-	ownerFP      uintptr
-	goexitActive uint32
-	superseded   uint32
+	ex             *llgoUnwindException
+	prevPanic      *llgoUnwindException
+	prevSlot       *llgoEHSlot
+	savedGoexit    *llgoUnwindException
+	panicWrap      unsafe.Pointer
+	ownerFP        uintptr
+	goexitActive   uint32
+	superseded     uint16
+	fromDeferChain uint16
 }
 
 var (
@@ -447,7 +449,7 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 	if !ehIsGoException(ex) {
 		if curSlot != s {
 			s.prevSlot, s.prevPanic = curSlot, curPanic
-			s.ex, s.savedGoexit, s.panicWrap, s.ownerFP, s.goexitActive, s.superseded = nil, nil, nil, 0, 0, 0
+			s.ex, s.savedGoexit, s.panicWrap, s.ownerFP, s.goexitActive, s.superseded, s.fromDeferChain = nil, nil, nil, 0, 0, 0, 0
 			mp.ehSlot, mp.ehPanic = slot, nil
 		}
 		return
@@ -456,26 +458,28 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 	if curSlot != s {
 		ownerFP := ehWinCallerEstablisher()
 		s.prevSlot, s.prevPanic = curSlot, curPanic
-		s.ex, s.savedGoexit, s.panicWrap, s.ownerFP, s.goexitActive, s.superseded = e, nil, nil, ownerFP, 0, 0
-		if e != nil && e.isGoexit != 0 {
+		s.ex, s.savedGoexit, s.panicWrap, s.ownerFP, s.goexitActive, s.superseded, s.fromDeferChain = e, nil, nil, ownerFP, 0, 0, 0
+		if e != nil && (e.isGoexit != 0 || e.goexitCarry != 0) {
 			s.goexitActive, s.savedGoexit = 1, e
 		}
 		mp.ehSlot, mp.ehPanic = slot, ex
 		return
 	}
 	oldEx := s.ex
-	s.superseded = 0
-	if e != nil && e.isGoexit != 0 {
+	s.superseded, s.fromDeferChain = 0, 0
+	if e != nil && (e.isGoexit != 0 || e.goexitCarry != 0) {
 		if oldEx != nil && oldEx != e && oldEx != s.savedGoexit {
 			ehUnlinkInFlight(oldEx)
 		}
-		if s.savedGoexit != nil && s.savedGoexit != e {
-			ehUnlinkInFlight(s.savedGoexit)
+		if e.isGoexit != 0 {
+			if s.savedGoexit != nil && s.savedGoexit != e {
+				ehUnlinkInFlight(s.savedGoexit)
+			}
+			s.goexitActive, s.savedGoexit, s.ex, mp.ehPanic = 1, e, e, ex
+			return
 		}
-		s.goexitActive, s.savedGoexit, s.ex, mp.ehPanic = 1, e, e, ex
-		return
-	}
-	if oldEx != nil && oldEx != e && oldEx != s.savedGoexit {
+		s.goexitActive = 1
+	} else if oldEx != nil && oldEx != e && oldEx != s.savedGoexit {
 		ehUnlinkInFlight(oldEx)
 	}
 	s.ex, mp.ehPanic = e, ex
@@ -486,7 +490,7 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 //go:nowritebarrierrec
 func ehEndCatch(slot unsafe.Pointer) bool {
 	s := (*llgoEHSlot)(slot)
-	e, prevPanic, prevSlot, goexitActive, savedGoexit, superseded := s.ex, s.prevPanic, s.prevSlot, s.goexitActive, s.savedGoexit, s.superseded
+	e, prevPanic, prevSlot, goexitActive, savedGoexit, superseded, fromDeferChain := s.ex, s.prevPanic, s.prevSlot, s.goexitActive, s.savedGoexit, s.superseded, s.fromDeferChain
 
 	if mp := gTLS.m; mp != nil {
 		if mp.ehSlot == slot {
@@ -494,34 +498,44 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 		}
 		mp.ehPanic = unsafe.Pointer(prevPanic)
 	}
-	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.panicWrap, s.ownerFP, s.goexitActive, s.superseded = nil, nil, nil, nil, nil, 0, 0, 0
+	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.panicWrap, s.ownerFP, s.goexitActive, s.superseded, s.fromDeferChain = nil, nil, nil, nil, nil, 0, 0, 0, 0
 
 	if superseded != 0 && goexitActive == 0 {
+		if fromDeferChain == 0 {
+			ehClearDeferChainWrapHost(gTLS.suspFrame)
+		}
 		if savedGoexit != nil && savedGoexit != e {
 			ehUnlinkInFlight(savedGoexit)
 		}
 		if e != nil {
 			ehUnlinkInFlight(e)
 		}
+		return true
+	}
+
+	if gTLS.suspFrame != nil && e != nil && e.isGoexit == 0 && (e.recovered == 0 || goexitActive == 0) {
+		if goexitActive != 0 {
+			e.goexitCarry = 1
+		}
+		if savedGoexit != nil && savedGoexit != e {
+			ehUnlinkInFlight(savedGoexit)
+		}
+		ehWrapSuspendedPanicDefer(e, fromDeferChain)
 		return true
 	}
 
 	if gTLS.suspFrame != nil && (goexitActive != 0 || (e != nil && e.isGoexit != 0)) {
-		if savedGoexit != nil && savedGoexit != e {
-			ehUnlinkInFlight(savedGoexit)
+		gx := savedGoexit
+		if gx == nil {
+			gx = e
 		}
-		if e != nil {
+		if e != nil && e != gx {
 			ehUnlinkInFlight(e)
 		}
-		ehWrapSuspendedGoexitDefer()
-		return true
-	}
-
-	if gTLS.suspFrame != nil && e != nil && e.recovered == 0 {
-		if savedGoexit != nil && savedGoexit != e {
-			ehUnlinkInFlight(savedGoexit)
+		if gx != nil {
+			gx.isGoexit, gx.recovered, gx.goexitCaught, gx.goexitCarry, gx.panicVal = 1, 0, 0, 0, efaceWord{}
 		}
-		ehWrapSuspendedPanicDefer(e)
+		ehWrapSuspendedGoexitDefer(gx)
 		return true
 	}
 
@@ -545,20 +559,20 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 	}
 
 	if e != nil && e.recovered != 0 {
-		if goexitActive != 0 {
+		if goexitActive != 0 || e.goexitCarry != 0 {
 			if savedGoexit != nil && savedGoexit != e {
 				ehUnlinkInFlight(savedGoexit)
 			}
-			e.isGoexit = 1
-			e.recovered = 0
-			e.goexitCaught = 0
-			e.panicVal = efaceWord{}
+			e.isGoexit, e.recovered, e.goexitCaught, e.goexitCarry, e.panicVal = 1, 0, 0, 0, efaceWord{}
 			return false
 		}
 		ehUnlinkInFlight(e)
 		return true
 	}
 
+	if goexitActive != 0 && e != nil && e.isGoexit == 0 {
+		e.goexitCarry = 1
+	}
 	if savedGoexit != nil && savedGoexit != e {
 		ehUnlinkInFlight(savedGoexit)
 	}

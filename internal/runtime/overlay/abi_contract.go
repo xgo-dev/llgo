@@ -21,6 +21,7 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "rtWrapRecoveredSuspend", Category: "coro_tls"},
 		{Name: "rtWrapAddNamedResult", Category: "coro_tls"},
 		{Name: "ehSupersedePanicDeferChild", Category: "coro_tls"},
+		{Name: "ehSupersedePanicDeferNative", Category: "coro_tls"},
 		{Name: "newproc", Category: "coro_tls"},
 		{Name: "newprocFunc", Category: "coro_tls"},
 		{Name: "preemptCheck", Category: "coro_tls"},

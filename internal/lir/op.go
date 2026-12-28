@@ -37,6 +37,7 @@ const (
 	AttrMinSize
 	AttrOptNone
 	AttrNoTailCalls // Emit LLVM "disable-tail-calls"="true" to preserve Go call frames
+	AttrWrapper     // Compiler-synthesized transparent trampoline (sets objpcln FlagWrapper)
 )
 
 type ParamAttr uint16

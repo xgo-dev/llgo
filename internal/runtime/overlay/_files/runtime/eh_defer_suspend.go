@@ -9,54 +9,63 @@ import "unsafe"
 // recover() frame depth, and gInFlightPanic root lifetime.
 
 type panicDeferWrapFrame struct {
-	hdr  coroFrameHeader
-	ex   *llgoUnwindException
-	slot llgoEHSlot
+	hdr            coroFrameHeader
+	ex             *llgoUnwindException
+	slot           llgoEHSlot
+	fromDeferChain uint16
 }
 
+//go:noinline
 //go:nosplit
 func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_ = retOut
-	hdr := (*coroFrameHeader)(frame)
-	if hdr.child != nil {
-		chdr := (*coroFrameHeader)(hdr.child)
-		status := rtCallResume(chdr.resume, tls, hdr.child, nil)
-		if status != coroDone {
+	w := (*panicDeferWrapFrame)(frame)
+	if w.hdr.child != nil {
+		ehDrivePanicDeferChild(w, tls)
+		if w.hdr.state != coroDone {
 			return coroSuspended
 		}
-		child := hdr.child
-		hdr.child = nil
+		child := w.hdr.child
+		w.hdr.child = nil
 		rtFreeCoroChain(child)
+	}
+	ex := w.ex
+	w.ex = nil
+	if ex != nil {
+		ehRethrow(unsafe.Pointer(ex))
+		return coroDone
 	}
 	ehRaiseGoexit()
 	return coroDone
 }
 
-// ehWrapSuspendedGoexitDefer wraps gTLS.suspFrame in a goexitDeferResume frame
-// when a defer suspends during Goexit unwinding.
+// ehWrapSuspendedGoexitDefer wraps gTLS.suspFrame in a panicDeferWrapFrame
+// (with goexitDeferResume) when a defer suspends during Goexit unwinding,
+// keeping the Goexit exception rooted so nested panics inherit goexitCarry.
 //
 //go:nosplit
 //go:nowritebarrierrec
-func ehWrapSuspendedGoexitDefer() {
-	wrap := (*coroFrameHeader)(coroAllocFrame(unsafe.Sizeof(coroFrameHeader{})))
-	wrap.child = gTLS.suspFrame
+func ehWrapSuspendedGoexitDefer(e *llgoUnwindException) {
+	wrap := (*panicDeferWrapFrame)(coroAllocFrame(unsafe.Sizeof(panicDeferWrapFrame{})))
+	wrap.hdr.child = gTLS.suspFrame
 	pc := rtGoexitDeferResumePC
 	if pc == 0 {
 		pc = rtResumeCodePtr(goexitDeferResume)
 	}
-	wrap.resume = pc
-	wrap.state = 1
-	wrap.flags = cframeFlagCFrame
+	wrap.hdr.resume = pc
+	wrap.hdr.state = 1
+	wrap.hdr.flags = cframeFlagCFrame
+	wrap.ex = e
 	gTLS.suspFrame = unsafe.Pointer(wrap)
 }
 
 // ehWrapSuspendedPanicDefer wraps gTLS.suspFrame in a panicDeferWrapFrame when
-// a defer suspends during an unrecovered panic, keeping e rooted in
-// gInFlightPanic until remaining defers finish or recover.
+// a defer suspends during an unrecovered or recovered-child panic unwind,
+// keeping e rooted in gInFlightPanic until remaining defers finish or recover.
 //
 //go:nosplit
 //go:nowritebarrierrec
-func ehWrapSuspendedPanicDefer(e *llgoUnwindException) {
+func ehWrapSuspendedPanicDefer(e *llgoUnwindException, fromDeferChain uint16) {
 	wrap := (*panicDeferWrapFrame)(coroAllocFrame(unsafe.Sizeof(panicDeferWrapFrame{})))
 	wrap.hdr.child = gTLS.suspFrame
 	pc := rtPanicDeferResumePC
@@ -67,16 +76,29 @@ func ehWrapSuspendedPanicDefer(e *llgoUnwindException) {
 	wrap.hdr.state = 1
 	wrap.hdr.flags = cframeFlagCFrame
 	wrap.ex = e
+	wrap.fromDeferChain = fromDeferChain
 	gTLS.suspFrame = unsafe.Pointer(wrap)
 }
 
-// ehFreePanicDeferWrapIf unlinks an owned panic exception from gInFlightPanic
-// before freeing a panicDeferWrapFrame (e.g., on force-kill or nested unwind).
+// ehClearDeferChainWrapHost clears fromDeferChain on a suspended .$deferChain
+// panic wrapper when its enclosing user host function pops via ehEndCatch.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func ehClearDeferChainWrapHost(frame unsafe.Pointer) {
+	if frame != nil && rtPanicDeferResumePC != 0 && (*coroFrameHeader)(frame).resume == rtPanicDeferResumePC {
+		(*panicDeferWrapFrame)(frame).fromDeferChain = 0
+	}
+}
+
+// ehFreePanicDeferWrapIf unlinks an owned panic/Goexit exception from
+// gInFlightPanic before freeing a panicDeferWrapFrame / goexitDeferResume frame.
 //
 //go:nosplit
 //go:nowritebarrierrec
 func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) {
-	if rtPanicDeferResumePC != 0 && resumePC == rtPanicDeferResumePC && frame != nil {
+	if frame != nil && ((rtPanicDeferResumePC != 0 && resumePC == rtPanicDeferResumePC) ||
+		(rtGoexitDeferResumePC != 0 && resumePC == rtGoexitDeferResumePC)) {
 		w := (*panicDeferWrapFrame)(frame)
 		if w.ex != nil {
 			ehUnlinkInFlight(w.ex)
@@ -86,41 +108,77 @@ func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) {
 }
 
 // ehSupersedePanicDeferChild aborts and unlinks the superseded outer panic on
-// the enclosing eh_slot when a nested panic or Goexit unwinds into either:
-//   - F$deferUnwind$resume's landingpad (frame != nil, matching w.hdr.child), or
-//   - F$deferUnwind's own landingpad (frame == nil, where cur.prevSlot is F's
-//     own enclosing unwind slot).
-//
-// Outer Goexit slots (prev.goexitActive != 0) are never superseded because
-// recovering a nested panic during Goexit must still continue Goexit unwinding.
-// Unrelated outer slots (frame != nil && w.hdr.child != frame) are untouched so
-// inherited recovery in an enclosing caller still observes its own panic.
+// the enclosing panicDeferWrapFrame (or propagates goexitActive/goexitCarry)
+// when a nested panic/Goexit unwinds into F$deferUnwind$resume or
+// pkg.$deferChain$resume's landingpad.
 //
 //go:nosplit
 //go:nowritebarrierrec
-func ehSupersedePanicDeferChild(frame unsafe.Pointer) {
+func ehSupersedePanicDeferChild(frame unsafe.Pointer, isChain bool) {
+	mp := gTLS.m
+	if mp == nil || mp.ehSlot == nil || frame == nil {
+		return
+	}
+	cur := (*llgoEHSlot)(mp.ehSlot)
+	if isChain {
+		cur.fromDeferChain = 1
+	}
+	prev := cur.prevSlot
+	if prev == nil || prev.panicWrap == nil {
+		return
+	}
+	w := (*panicDeferWrapFrame)(prev.panicWrap)
+	matched := w.hdr.child == frame
+	if !matched && isChain && w.hdr.child != nil {
+		matched = (*coroFrameHeader)(w.hdr.child).child == frame
+	}
+	if !matched {
+		return
+	}
+	if prev.goexitActive != 0 {
+		cur.goexitActive = 1
+		if cur.ex != nil && cur.ex.isGoexit == 0 {
+			cur.ex.goexitCarry = 1
+		}
+		return
+	}
+	if w.ex != nil {
+		ehUnlinkInFlight(w.ex)
+		w.ex = nil
+	}
+	prev.ex = nil
+	prev.superseded = 1
+	cur.prevPanic = prev.prevPanic
+}
+
+// ehSupersedePanicDeferNative performs the native-stack counterpart of
+// ehSupersedePanicDeferChild from F$deferUnwind or pkg.$deferChain's landingpad,
+// verifying via ehDirectHostMatchesOwnerFP that prev belongs directly to F so
+// child functions returning normally into their own $deferUnwind/.$deferChain
+// never disturb an enclosing caller's outer panic or Goexit.
+//
+//go:noinline
+func ehSupersedePanicDeferNative(isChain bool) {
 	mp := gTLS.m
 	if mp == nil || mp.ehSlot == nil {
 		return
 	}
 	cur := (*llgoEHSlot)(mp.ehSlot)
+	if isChain {
+		cur.fromDeferChain = 1
+	}
 	prev := cur.prevSlot
-	if prev == nil || prev.goexitActive != 0 {
+	if prev == nil || !ehDirectHostMatchesOwnerFP(prev.ownerFP) {
 		return
 	}
-	if frame != nil {
-		if prev.panicWrap == nil {
-			return
+	if prev.goexitActive != 0 {
+		cur.goexitActive = 1
+		if cur.ex != nil && cur.ex.isGoexit == 0 {
+			cur.ex.goexitCarry = 1
 		}
-		w := (*panicDeferWrapFrame)(prev.panicWrap)
-		if w.hdr.child != frame {
-			return
-		}
-		if w.ex != nil {
-			ehUnlinkInFlight(w.ex)
-			w.ex = nil
-		}
-	} else if prev.panicWrap != nil {
+		return
+	}
+	if prev.panicWrap != nil {
 		w := (*panicDeferWrapFrame)(prev.panicWrap)
 		if w.ex != nil {
 			ehUnlinkInFlight(w.ex)
@@ -135,9 +193,10 @@ func ehSupersedePanicDeferChild(frame unsafe.Pointer) {
 }
 
 // ehLeavePanicDeferSlot restores mp.ehSlot/mp.ehPanic after driving a suspended
-// panic-defer child. On a nested panic/Goexit unwind (when mp.ehSlot is the
-// landingpad's own slot chained onto &w.slot), it splices &w.slot out of
-// lpadSlot.prevSlot, unlinks the superseded w.ex, and frees w.hdr.child.
+// panic/Goexit-defer child. On a nested panic/Goexit unwind (when mp.ehSlot is
+// the landingpad's own slot chained onto &w.slot), it splices &w.slot out of
+// lpadSlot.prevSlot, propagates goexitActive/goexitCarry when leaving a Goexit
+// slot, unlinks the superseded w.ex, and frees w.hdr.child.
 //
 //go:nosplit
 //go:nowritebarrier
@@ -154,6 +213,12 @@ func ehLeavePanicDeferSlot(w *panicDeferWrapFrame) {
 		} else if mp.ehSlot != nil {
 			cur := (*llgoEHSlot)(mp.ehSlot)
 			if cur.prevSlot == s {
+				if s.goexitActive != 0 {
+					cur.goexitActive = 1
+					if cur.ex != nil && cur.ex.isGoexit == 0 {
+						cur.ex.goexitCarry = 1
+					}
+				}
 				cur.prevSlot = s.prevSlot
 				cur.prevPanic = s.prevPanic
 				if w.ex != nil {
@@ -167,7 +232,7 @@ func ehLeavePanicDeferSlot(w *panicDeferWrapFrame) {
 			}
 		}
 	}
-	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.panicWrap, s.ownerFP, s.goexitActive, s.superseded = nil, nil, nil, nil, nil, 0, 0, 0
+	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.panicWrap, s.ownerFP, s.goexitActive, s.superseded, s.fromDeferChain = nil, nil, nil, nil, nil, 0, 0, 0, 0
 }
 
 // ehDrivePanicDeferChild invokes w.hdr.child directly under w.slot so any
@@ -183,6 +248,7 @@ func ehDrivePanicDeferChild(w *panicDeferWrapFrame, tls unsafe.Pointer) {
 	if w.ex != nil {
 		ehEnterLpad(unsafe.Pointer(&w.slot), unsafe.Pointer(w.ex))
 		w.slot.panicWrap = unsafe.Pointer(w)
+		w.slot.fromDeferChain = w.fromDeferChain
 		defer ehLeavePanicDeferSlot(w)
 	}
 	chdr := (*coroFrameHeader)(w.hdr.child)
@@ -209,6 +275,11 @@ func panicDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 	w.ex = nil
 	if ex != nil {
 		if ex.recovered != 0 {
+			if ex.goexitCarry != 0 {
+				ex.isGoexit, ex.recovered, ex.goexitCaught, ex.goexitCarry, ex.panicVal = 1, 0, 0, 0, efaceWord{}
+				ehRethrow(unsafe.Pointer(ex))
+				return coroDone
+			}
 			ehUnlinkInFlight(ex)
 			return coroDone
 		}

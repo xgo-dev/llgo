@@ -227,7 +227,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// Compute raw per-site live sets (before conditional rematerialization) and
 	// detect whether each suspend call's results have any post-suspend uses.
 	wantUnwindSym := fn.Sym() + DeferUnwindSymSuffix
-	isSelfUnwind := strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix)
+	isSelfUnwind := isSelfUnwindSym(fn.Sym())
+	isDeferUnwindHelper := strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix)
 	rawLive := make([]bitvec.BitVec, len(sites))
 	for si := range sites {
 		s := &sites[si]
@@ -245,7 +246,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					continue
 				}
 				dpv := fn.Value(dp.val)
-				if isSelfUnwind && dp.block == 0 && dpv.NumArgs() == 1 && dpv.SymName() == fn.Sym() {
+				if isDeferUnwindHelper && dp.block == 0 && dpv.NumArgs() == 1 && dpv.SymName() == fn.Sym() {
 					continue
 				}
 				for ai := range dpv.NumArgs() {
@@ -693,8 +694,11 @@ func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
 				if sym == deferUnwindSym || isKnownNoRecoverDeferSym(sym) {
 					continue
 				}
+				if strings.HasSuffix(sym, ".$deferChain") {
+					return true
+				}
 				callee := pkg.Func(sym)
-				if !callee.Valid() || !callee.IsDefined() || coroFuncHasRecover(callee) {
+				if !callee.Valid() || !callee.IsDefined() || coroFuncHasRecover(callee) || callee.HasFeature(goir.FeatHasDefer) {
 					return true
 				}
 			}

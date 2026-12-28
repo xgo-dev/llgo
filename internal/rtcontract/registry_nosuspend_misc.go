@@ -67,7 +67,9 @@ func init() {
 	)
 	registerRuntimeGroup(
 		ContractProfile{Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay, Inline: InlineNever},
+		"runtime.ehDirectHostMatchesOwnerFP",
 		"runtime.ehRecoverDirect",
+		"runtime.ehSupersedePanicDeferNative",
 		"runtime.ehWinRecoverDirect",
 		"runtime.makemapSlow",
 		"runtime.rtCaptureSelfPCs",
@@ -247,6 +249,7 @@ func init() {
 		"runtime.gcMarkOnly",
 		"runtime.gcMarkScanOne",
 		"runtime.gcMarkShadeOne",
+		"runtime.ehClearDeferChainWrapHost",
 		"runtime.ehFreePanicDeferWrapIf",
 		"runtime.ehLeavePanicDeferSlot",
 		"runtime.ehWrapSuspendedGoexitDefer",

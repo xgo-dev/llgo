@@ -14,51 +14,55 @@ import (
 type nestedMutant uint8
 
 const (
-	nMutNone                       nestedMutant = iota
-	nMutNoSupersedeOuterPanic                   // PR #3605 bug #2: wrap1.ex not cleared when $deferUnwind$resumeUnwind catches ex2
-	nMutOverEagerSupersedeOnChild               // Wrong fix: clears wrap1.ex when child function innerfn recovers its own ex2
-	nMutTailElideRecoveringCallee               // PR #3605 bug #3: tail-passthrough elides tail() calling recovering parkedHelper()
-	nMutSelfSymSkipDesugar                      // PR #3605 bug #1: sym == fn.Sym() skips desugaring recursive user loop-defer
-	nMutNullStateDerefOnLastPanic               // Unsafe last-defer optimization: $deferUnwind$resumeUnwind calls F$deferUnwind(nil)
-	nMutNoSupersedeDeferUnwindLpad              // Missing ehSupersedePanicDeferChild(nil) in F$deferUnwind landingpad when D2 panics sync
-	nMutSharedGorecoverICFFold                  // Linux --icf=safe / Windows /OPT:ICF folds $defer1(gorecover) into normal func(){recover()}
+	nMutNone                              nestedMutant = iota
+	nMutNoSupersedeOuterPanic                          // PR #3605 bug #2: wrap1.ex not cleared when $deferUnwind$resumeUnwind catches ex2
+	nMutOverEagerSupersedeOnChild                      // Wrong fix: clears wrap1.ex when child function innerfn recovers its own ex2
+	nMutTailElideRecoveringCallee                      // PR #3605 bug #3: tail-passthrough elides tail() calling recovering parkedHelper()
+	nMutSelfSymSkipDesugar                             // PR #3605 bug #1: sym == fn.Sym() skips desugaring recursive user loop-defer
+	nMutNullStateDerefOnLastPanic                      // Unsafe last-defer optimization: $deferUnwind$resumeUnwind calls F$deferUnwind(nil)
+	nMutNoSupersedeDeferUnwindLpad                     // Missing ehSupersedePanicDeferChild(nil) in F$deferUnwind landingpad when D2 panics sync
+	nMutSharedGorecoverICFFold                         // Linux --icf=safe / Windows /OPT:ICF folds $defer1(gorecover) into normal func(){recover()}
+	nMutGoexitLostOnResumedPanic                       // P1 #1: goexitDeferResume drops Goexit when resumed defer panics into caller
+	nMutNoIsolateRecoveredChildWrap                    // P1 #2: ehEndCatch skips panicDeferWrapFrame for recovered child suspending remaining defer
+	nMutTest6BlockedByCoroWrapper                      // P1 #3: ehRecoverDirect(true) fails to walk past recovered panicDeferResume wrapper
+	nMutRangeDwrapUsesGorecover                        // P1 #4: range-over-func $dwrapN lowers defer recover() to runtime.gorecover
+	nMutDeferChainDropsRemainingOnPanic                // P1 #5: .$deferChain$resume lacks self-defer unwind, dropping remaining chain nodes on panic
+	nMutBlindSupersedeInChildNormalUnwind              // Safety: child normal-return $deferUnwind landingpad blindly supersedes caller's outer panic
 )
 
 type nestedKind uint8
 
 const (
-	nkNestedSuperseded      nestedKind = iota // D2 suspends+panics ex2; D1 suspends+recovers ex2; D0 sees nil -> returns cleanly
-	nkSyncNestedThenAsync                     // D2 panics sync inside $deferUnwind; D1 suspends+recovers ex2 -> F's ehEndCatch must not wrap ex1
-	nkRecSubSuperseded                        // D1 calls sub() (suspends+panics ex2); D0 suspends+recovers ex2 -> returns cleanly
-	nkInheritedOuter                          // D1 suspends+calls innerfn() (recovers ex2 internally); D0 recovers outer ex1
-	nkIndirectTail                            // defer tail() -> parkedHelper() (suspends+calls recover()) -> MUST NOT recover ex1
-	nkSelfRecursiveLoop                       // func self(3) { for range 3 { defer self(0) }; panic("top") } -> all 3 defers run
-	nkThreeLevelNested                        // D3 panics ex2 -> D2 suspends+panics ex3 -> D1 suspends+recovers ex3 -> D0 sees nil
-	nkLastDeferPanics                         // D1 runs sync; D0 (last defer) suspends with st=nil, resumes, panics ex2
-	nkDirectDeferRecoverICF                   // defer recover() + suspending D1 under linker ICF (--icf=safe / /OPT:ICF) -> MUST NOT recover ex1
+	nkNestedSuperseded           nestedKind = iota // D2 suspends+panics ex2; D1 suspends+recovers ex2; D0 sees nil -> returns cleanly
+	nkSyncNestedThenAsync                          // D2 panics sync inside $deferUnwind; D1 suspends+recovers ex2 -> F's ehEndCatch must not wrap ex1
+	nkRecSubSuperseded                             // D1 calls sub() (suspends+panics ex2); D0 suspends+recovers ex2 -> returns cleanly
+	nkInheritedOuter                               // D1 suspends+calls innerfn() (recovers ex2 internally); D0 recovers outer ex1
+	nkIndirectTail                                 // defer tail() -> parkedHelper() (suspends+calls recover()) -> MUST NOT recover ex1
+	nkSelfRecursiveLoop                            // func self(3) { for range 3 { defer self(0) }; panic("top") } -> all 3 defers run
+	nkThreeLevelNested                             // D3 panics ex2 -> D2 suspends+panics ex3 -> D1 suspends+recovers ex3 -> D0 sees nil
+	nkLastDeferPanics                              // D1 runs sync; D0 (last defer) suspends with st=nil, resumes, panics ex2
+	nkDirectDeferRecoverICF                        // defer recover() + suspending D1 under linker ICF (--icf=safe / /OPT:ICF) -> MUST NOT recover ex1
+	nkGoexitResumedPanicCaller                     // P1 #1: H calls Goexit, resumed defer panics into F (F recovers -> Goexit MUST continue)
+	nkRecoveredChildIsolates                       // P1 #2: F panics outer, H panics inner, H.D1 recovers sync, H.D0 parks+recover() -> nil, F sees outer
+	nkTest6SuspendedRecover                        // P1 #3: F panics outer, H panics inner, H.D1 parks+recovers inner, H.D0 defer recover() -> recovers outer
+	nkRangeDeferRecoverDwrap                       // P1 #4: for range seq { defer recover() }; defer park(); panic("old") -> MUST NOT recover old
+	nkRangeDeferChainPanic                         // P1 #5: for range seq { defer parkedRecover() }; defer parkedPanic(); panic("old") -> recovers new
+	nkChildNormalUnwindPreserves                   // Safety: F panics outer, H returns normally into H$deferUnwind which panics+recovers inner -> F sees outer
 )
 
 type nestedState struct {
-	step            uint8
-	wrap1Ex         uint8 // 0=none, 1=ex1
-	wrap2Ex         uint8 // 0=none, 2=ex2
-	wrap3Ex         uint8 // 0=none, 3=ex3
-	inFlightMask    uint8 // bit 1=ex1, bit 2=ex2, bit 3=ex3
-	activeEx        uint8 // propagating exception
-	lastStNil       bool
-	tailFrameKept   bool
-	defersExpected  uint8
-	defersRan       uint8
-	d0RecoverVal    uint8
-	d1RecoverVal    uint8
-	resurrectedErr  bool
-	lostOuterErr    bool
-	illegalRecErr   bool
-	droppedDeferErr bool
-	nilStDerefErr   bool
-	returnedCleanly bool
-	propagatedEx    uint8
-	done            bool
+	step, wrap1Ex, wrap2Ex, wrap3Ex  uint8
+	inFlightMask, activeEx           uint8
+	lastStNil, tailFrameKept         bool
+	defersExpected, defersRan        uint8
+	d0RecoverVal, d1RecoverVal       uint8
+	resurrectedErr, lostOuterErr     bool
+	illegalRecErr, droppedDeferErr   bool
+	nilStDerefErr, lostGoexitErr     bool
+	stoleOuterErr, missedTest6Err    bool
+	droppedChainErr, returnedCleanly bool
+	propagatedEx                     uint8
+	goexitCarried, done              bool
 }
 
 func checkNestedInvariants(st nestedState, kind nestedKind) string {
@@ -76,6 +80,18 @@ func checkNestedInvariants(st nestedState, kind nestedKind) string {
 	}
 	if st.nilStDerefErr {
 		return "NIL_STATE_DEREF: $deferUnwind$resumeUnwind invoked $deferUnwind(nil) when last defer panicked"
+	}
+	if st.lostGoexitErr {
+		return "LOST_GOEXIT_AFTER_CALLER_RECOVER: Goexit was lost when resumed defer panicked into recovering caller"
+	}
+	if st.stoleOuterErr {
+		return "RECOVERED_CHILD_STOLE_OUTER_PANIC: recovered child remaining defer saw caller outer panic"
+	}
+	if st.missedTest6Err {
+		return "MISSED_TEST6_OUTER_RECOVER: direct defer recover() after suspended inner recover failed to recover outer panic"
+	}
+	if st.droppedChainErr {
+		return "DROPPED_DEFER_CHAIN_NODE: .$deferChain$resume dropped remaining chain nodes on nested panic"
 	}
 	if st.wrap1Ex != 0 && st.inFlightMask&(1<<st.wrap1Ex) == 0 {
 		return "GC_ROOT_GAP: wrap1 holds unlinked ex1"
@@ -96,15 +112,23 @@ func checkNestedInvariants(st nestedState, kind nestedKind) string {
 		return fmt.Sprintf("DEFER_COUNT_MISMATCH: ran=%d want=%d", st.defersRan, st.defersExpected)
 	}
 	switch kind {
-	case nkNestedSuperseded, nkSyncNestedThenAsync, nkRecSubSuperseded, nkThreeLevelNested:
+	case nkNestedSuperseded, nkSyncNestedThenAsync, nkRecSubSuperseded, nkThreeLevelNested, nkRangeDeferChainPanic:
 		if !st.returnedCleanly || st.propagatedEx != 0 {
 			return fmt.Sprintf("expected clean return after inner recover, got clean=%v propEx=%d", st.returnedCleanly, st.propagatedEx)
 		}
-	case nkInheritedOuter:
+	case nkInheritedOuter, nkRecoveredChildIsolates, nkChildNormalUnwindPreserves:
 		if !st.returnedCleanly || st.d0RecoverVal != 1 {
-			return fmt.Sprintf("expected D0 to recover outer ex1, got clean=%v d0Rec=%d", st.returnedCleanly, st.d0RecoverVal)
+			return fmt.Sprintf("expected outer D0 to recover ex1, got clean=%v d0Rec=%d", st.returnedCleanly, st.d0RecoverVal)
 		}
-	case nkIndirectTail, nkDirectDeferRecoverICF:
+	case nkTest6SuspendedRecover:
+		if !st.returnedCleanly || st.d0RecoverVal != 0 {
+			return fmt.Sprintf("expected test6 defer recover() to consume outer ex1 so F's next defer sees nil, got clean=%v fNextRec=%d", st.returnedCleanly, st.d0RecoverVal)
+		}
+	case nkGoexitResumedPanicCaller:
+		if st.returnedCleanly || !st.goexitCarried {
+			return fmt.Sprintf("expected Goexit to continue after caller recovers resumed panic, got clean=%v goexit=%v", st.returnedCleanly, st.goexitCarried)
+		}
+	case nkIndirectTail, nkDirectDeferRecoverICF, nkRangeDeferRecoverDwrap:
 		if st.returnedCleanly || st.propagatedEx != 1 {
 			return fmt.Sprintf("expected outer ex1 to propagate past non-recovering defer, got clean=%v propEx=%d", st.returnedCleanly, st.propagatedEx)
 		}
@@ -123,23 +147,15 @@ func checkNestedInvariants(st nestedState, kind nestedKind) string {
 func exploreNestedScenario(kind nestedKind, mut nestedMutant) (states int, viol string, trace []string) {
 	init := nestedState{step: 0, inFlightMask: 1 << 1, activeEx: 1}
 	switch kind {
-	case nkNestedSuperseded, nkSyncNestedThenAsync:
+	case nkNestedSuperseded, nkSyncNestedThenAsync, nkRecSubSuperseded, nkSelfRecursiveLoop,
+		nkGoexitResumedPanicCaller, nkRecoveredChildIsolates, nkTest6SuspendedRecover, nkChildNormalUnwindPreserves:
 		init.defersExpected = 3
-	case nkRecSubSuperseded:
-		init.defersExpected = 3
-	case nkInheritedOuter:
+	case nkInheritedOuter, nkLastDeferPanics, nkDirectDeferRecoverICF, nkRangeDeferRecoverDwrap, nkRangeDeferChainPanic:
 		init.defersExpected = 2
 	case nkIndirectTail:
-		init.defersExpected = 1
-		init.tailFrameKept = (mut != nMutTailElideRecoveringCallee)
-	case nkSelfRecursiveLoop:
-		init.defersExpected = 3
+		init.defersExpected, init.tailFrameKept = 1, (mut != nMutTailElideRecoveringCallee)
 	case nkThreeLevelNested:
 		init.defersExpected = 4
-	case nkLastDeferPanics:
-		init.defersExpected = 2
-	case nkDirectDeferRecoverICF:
-		init.defersExpected = 2
 	}
 
 	type pinfo struct {
@@ -462,34 +478,195 @@ func exploreNestedScenario(kind nestedKind, mut nestedMutant) (states int, viol 
 				}
 			}
 
-		case nkDirectDeferRecoverICF:
+		case nkDirectDeferRecoverICF, nkRangeDeferRecoverDwrap:
 			switch cur.step {
-			case 0: // D1 suspends; wrap1 wraps ex1.
+			case 0:
 				nxt := cur
 				nxt.wrap1Ex = 1
 				nxt.step = 1
 				if !enqueue(cur, nxt, "d1_suspends_wrap1") {
 					return
 				}
-			case 1: // D1 completes; D0 is `defer recover()` thunk under --icf=safe / /OPT:ICF.
+			case 1:
 				nxt := cur
 				nxt.defersRan = 2
-				if mut == nMutSharedGorecoverICFFold {
-					// Bug: $defer1 shared runtime.gorecover() with func(){recover()},
-					// so ICF folded them, losing $defer1 symbol identity -> illegally recovers ex1!
+				bad := (kind == nkDirectDeferRecoverICF && mut == nMutSharedGorecoverICFFold) ||
+					(kind == nkRangeDeferRecoverDwrap && mut == nMutRangeDwrapUsesGorecover)
+				if bad {
 					nxt.illegalRecErr = true
 					nxt.inFlightMask &^= 1 << 1
 					nxt.wrap1Ex = 0
 					nxt.returnedCleanly = true
 				} else {
-					// Fix: $defer1 calls dedicated runtime.gorecoverDefer() (distinct relocation),
-					// cannot ICF-fold with normal closures; ehRecoverDirect(true) sees host==ownerFP -> returns nil!
 					nxt.inFlightMask &^= 1 << 1
 					nxt.wrap1Ex = 0
 					nxt.propagatedEx = 1
 				}
 				nxt.done = true
-				if !enqueue(cur, nxt, "d0_direct_defer_recover_icf_check") {
+				if !enqueue(cur, nxt, "d0_direct_defer_recover_check") {
+					return
+				}
+			}
+
+		case nkGoexitResumedPanicCaller:
+			switch cur.step {
+			case 0:
+				nxt := cur
+				nxt.wrap1Ex, nxt.goexitCarried, nxt.step = 1, true, 1
+				if !enqueue(cur, nxt, "h_goexit_d1_parks") {
+					return
+				}
+			case 1:
+				nxt := cur
+				nxt.defersRan, nxt.wrap1Ex, nxt.step = 2, 0, 2
+				nxt.inFlightMask = (nxt.inFlightMask &^ (1 << 1)) | (1 << 2)
+				if mut == nMutGoexitLostOnResumedPanic {
+					nxt.goexitCarried = false
+				}
+				if !enqueue(cur, nxt, "h_d0_panics_ex2_to_f") {
+					return
+				}
+			case 2:
+				nxt := cur
+				nxt.defersRan, nxt.done = 3, true
+				nxt.inFlightMask &^= 1 << 2
+				if !nxt.goexitCarried {
+					nxt.lostGoexitErr, nxt.returnedCleanly = true, true
+				}
+				if !enqueue(cur, nxt, "f_recovers_ex2_goexit_continues") {
+					return
+				}
+			}
+
+		case nkRecoveredChildIsolates:
+			switch cur.step {
+			case 0:
+				nxt := cur
+				nxt.wrap1Ex, nxt.inFlightMask, nxt.defersRan = 1, nxt.inFlightMask|(1<<2), 1
+				if mut != nMutNoIsolateRecoveredChildWrap {
+					nxt.wrap2Ex = 2
+				} else {
+					nxt.inFlightMask &^= 1 << 2
+				}
+				nxt.step = 1
+				if !enqueue(cur, nxt, "h_recovers_ex2_d0_parks") {
+					return
+				}
+			case 1:
+				nxt := cur
+				nxt.defersRan = 2
+				if nxt.wrap2Ex != 0 {
+					nxt.inFlightMask &^= 1 << 2
+					nxt.wrap2Ex = 0
+				} else {
+					nxt.stoleOuterErr = true
+					nxt.inFlightMask &^= 1 << 1
+					nxt.wrap1Ex = 0
+				}
+				nxt.step = 2
+				if !enqueue(cur, nxt, "h_d0_recover_isolated") {
+					return
+				}
+			case 2:
+				nxt := cur
+				nxt.defersRan = 3
+				if nxt.wrap1Ex == 1 {
+					nxt.d0RecoverVal = 1
+					nxt.inFlightMask &^= 1 << 1
+					nxt.wrap1Ex = 0
+				}
+				nxt.returnedCleanly, nxt.done = true, true
+				if !enqueue(cur, nxt, "f_recovers_outer_ex1") {
+					return
+				}
+			}
+
+		case nkTest6SuspendedRecover:
+			switch cur.step {
+			case 0:
+				nxt := cur
+				nxt.wrap1Ex, nxt.wrap2Ex, nxt.inFlightMask, nxt.defersRan, nxt.step = 1, 2, nxt.inFlightMask|(1<<2), 1, 1
+				if !enqueue(cur, nxt, "h_d1_parks_recovers_ex2") {
+					return
+				}
+			case 1:
+				nxt := cur
+				nxt.defersRan = 2
+				nxt.inFlightMask &^= 1 << 2
+				nxt.wrap2Ex = 0
+				if mut == nMutTest6BlockedByCoroWrapper {
+					nxt.missedTest6Err = true
+				} else {
+					nxt.inFlightMask &^= 1 << 1
+					nxt.wrap1Ex = 0
+				}
+				nxt.step = 2
+				if !enqueue(cur, nxt, "h_d0_test6_recovers_outer") {
+					return
+				}
+			case 2:
+				nxt := cur
+				nxt.defersRan = 3
+				if nxt.wrap1Ex == 1 {
+					nxt.d0RecoverVal = 1
+					nxt.inFlightMask &^= 1 << 1
+					nxt.wrap1Ex = 0
+				}
+				nxt.returnedCleanly, nxt.done = true, true
+				if !enqueue(cur, nxt, "f_next_defer_sees_nil") {
+					return
+				}
+			}
+
+		case nkRangeDeferChainPanic:
+			switch cur.step {
+			case 0:
+				nxt := cur
+				nxt.wrap1Ex, nxt.step = 1, 1
+				if !enqueue(cur, nxt, "chain_node1_parks") {
+					return
+				}
+			case 1:
+				nxt := cur
+				nxt.inFlightMask = (nxt.inFlightMask &^ (1 << 1)) | (1 << 2)
+				nxt.wrap1Ex = 0
+				if mut == nMutDeferChainDropsRemainingOnPanic {
+					nxt.defersRan, nxt.droppedChainErr, nxt.propagatedEx = 1, true, 2
+				} else {
+					nxt.defersRan, nxt.returnedCleanly = 2, true
+				}
+				nxt.inFlightMask &^= 1 << 2
+				nxt.done = true
+				if !enqueue(cur, nxt, "chain_resume_unwind_runs_node0") {
+					return
+				}
+			}
+
+		case nkChildNormalUnwindPreserves:
+			switch cur.step {
+			case 0:
+				nxt := cur
+				nxt.wrap1Ex, nxt.inFlightMask, nxt.defersRan = 1, nxt.inFlightMask|(1<<2), 1
+				if mut == nMutBlindSupersedeInChildNormalUnwind {
+					nxt.lostOuterErr = true
+					nxt.inFlightMask &^= 1 << 1
+					nxt.wrap1Ex = 0
+				}
+				nxt.step = 1
+				if !enqueue(cur, nxt, "child_normal_deferUnwind_panics_ex2") {
+					return
+				}
+			case 1:
+				nxt := cur
+				nxt.defersRan = 3
+				nxt.inFlightMask &^= 1 << 2
+				if nxt.wrap1Ex == 1 {
+					nxt.d0RecoverVal = 1
+					nxt.inFlightMask &^= 1 << 1
+					nxt.wrap1Ex = 0
+				}
+				nxt.returnedCleanly, nxt.done = true, true
+				if !enqueue(cur, nxt, "f_d0_recovers_preserved_ex1") {
 					return
 				}
 			}
@@ -512,6 +689,12 @@ func TestFormalModel_DeferUnwindAdversarialCases(t *testing.T) {
 		{"ThreeLevelNestedPanic_OuterAndMidSuperseded", nkThreeLevelNested},
 		{"LastDeferDeadStateElision_PanicsSafelyWithNilStateGuard", nkLastDeferPanics},
 		{"DirectDeferRecoverThunk_ICFCollisionCannotStealPanic", nkDirectDeferRecoverICF},
+		{"Goexit_ResumedDeferPanics_CallerRecovers_GoexitContinues", nkGoexitResumedPanicCaller},
+		{"RecoveredChildSuspends_IsolatedFromOuterPanic", nkRecoveredChildIsolates},
+		{"Test6_DirectDeferRecoverAfterInnerSuspendedRecover", nkTest6SuspendedRecover},
+		{"RangeOverFunc_DeferRecoverDwrap_CannotStealOuter", nkRangeDeferRecoverDwrap},
+		{"RangeOverFunc_DeferChainResumesAfterNestedPanic", nkRangeDeferChainPanic},
+		{"ChildNormalReturn_DeferUnwindNestedPanic_PreservesOuterPanic", nkChildNormalUnwindPreserves},
 	}
 	total := 0
 	for _, tc := range cases {
@@ -539,6 +722,12 @@ func TestFormalModel_DeferUnwindAdversarialCases(t *testing.T) {
 		{"nMutSelfSymSkipDesugar", nkSelfRecursiveLoop, nMutSelfSymSkipDesugar, "DROPPED_SELF_RECURSIVE_DEFER"},
 		{"nMutNullStateDerefOnLastPanic", nkLastDeferPanics, nMutNullStateDerefOnLastPanic, "NIL_STATE_DEREF"},
 		{"nMutSharedGorecoverICFFold", nkDirectDeferRecoverICF, nMutSharedGorecoverICFFold, "ILLEGAL_INDIRECT_RECOVER"},
+		{"nMutGoexitLostOnResumedPanic", nkGoexitResumedPanicCaller, nMutGoexitLostOnResumedPanic, "LOST_GOEXIT_AFTER_CALLER_RECOVER"},
+		{"nMutNoIsolateRecoveredChildWrap", nkRecoveredChildIsolates, nMutNoIsolateRecoveredChildWrap, "RECOVERED_CHILD_STOLE_OUTER_PANIC"},
+		{"nMutTest6BlockedByCoroWrapper", nkTest6SuspendedRecover, nMutTest6BlockedByCoroWrapper, "MISSED_TEST6_OUTER_RECOVER"},
+		{"nMutRangeDwrapUsesGorecover", nkRangeDeferRecoverDwrap, nMutRangeDwrapUsesGorecover, "ILLEGAL_INDIRECT_RECOVER"},
+		{"nMutDeferChainDropsRemainingOnPanic", nkRangeDeferChainPanic, nMutDeferChainDropsRemainingOnPanic, "DROPPED_DEFER_CHAIN_NODE"},
+		{"nMutBlindSupersedeInChildNormalUnwind", nkChildNormalUnwindPreserves, nMutBlindSupersedeInChildNormalUnwind, "LOST_OUTER_PANIC_INHERITED"},
 	}
 	for _, m := range mutants {
 		_, viol, tr := exploreNestedScenario(m.kind, m.mut)

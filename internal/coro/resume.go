@@ -428,7 +428,8 @@ func buildResumeUnwindFunc(
 	statePtrTID goir.TypeID,
 ) goir.SymID {
 	resUnwindSym := fn.Sym() + ResumeUnwindSymSuffix
-	isDeferUnwind := strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix)
+	isDeferUnwind := isSelfUnwindSym(fn.Sym())
+	isDeferChain := strings.HasSuffix(fn.Sym(), ".$deferChain")
 	sigTID := work.AddFuncType([]goir.TypeID{h.uptrTID, h.uptrTID, statePtrTID}, nil, 0, false)
 	symResUnwind := h.internSym(resUnwindSym)
 	symDeferUnwind := h.internSym(deferUnwindSym)
@@ -447,12 +448,16 @@ func buildResumeUnwindFunc(
 
 	mCur := m0
 	if isDeferUnwind {
-		// Supersede the enclosing panicDeferWrapFrame's outer panic when a
-		// nested panic/Goexit unwinds out of a resumed deferred call into
-		// F$deferUnwind$resume's own landingpad so recovering the nested panic
-		// never resurrects the aborted outer panic.
+		// Supersede the enclosing panicDeferWrapFrame's outer panic (or carry
+		// Goexit) when a nested panic/Goexit unwinds into F$deferUnwind$resume
+		// or pkg.$deferChain$resume's own landingpad.
 		symSupersede := h.internSym(SymRuntimeEHSupersedePanicDeferChild)
-		_, mSuper := fb.Block(b0).AddCall(mCur, symSupersede, nil, pFrameRaw)
+		chainBit := int64(0)
+		if isDeferChain {
+			chainBit = 1
+		}
+		isChainVal := fb.AddConstInt(b0, h.boolTID, chainBit)
+		_, mSuper := fb.Block(b0).AddCall(mCur, symSupersede, nil, pFrameRaw, isChainVal)
 		mCur = mSuper.ID()
 	}
 

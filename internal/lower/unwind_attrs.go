@@ -53,6 +53,9 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		return
 	}
 	if meta, ok := pkg.CoroFrameMeta(baseSym); ok {
+		if meta.IsSingleBody {
+			spec.Attr |= lir.AttrWrapper
+		}
 		if !meta.HasLoopSuspend || meta.NumSites >= 3 || fn.IsNoInline() ||
 			(pkg.PkgPath() != "main" && !pkg.Policy().IsRuntimePkg() && fn.NumBlocks() >= 10) {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
@@ -158,6 +161,17 @@ func isDeferThunkSym(sym string) bool {
 	return strings.HasSuffix(sym[:i+1], "$defer")
 }
 
+func isDeferChainWrapSym(sym string) bool {
+	i := len(sym) - 1
+	if i < 6 || sym[i] < '0' || sym[i] > '9' {
+		return false
+	}
+	for i >= 0 && sym[i] >= '0' && sym[i] <= '9' {
+		i--
+	}
+	return strings.HasSuffix(sym[:i+1], "$dwrap")
+}
+
 func isRuntimeRecoverFrameSym(sym string) bool {
 	switch sym {
 	case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
@@ -225,7 +239,7 @@ func computePkgMayRecover(pkg *goir.Package) map[string]bool {
 		if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
 			strings.HasSuffix(sym, "$deferUnwind$resume") ||
 			strings.HasSuffix(sym, ".$deferChain") ||
-			isDeferThunkSym(sym) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
+			isDeferThunkSym(sym) || isDeferChainWrapSym(sym) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
 			mark(sym)
 		}
 		for bi := range fn.NumBlocks() {

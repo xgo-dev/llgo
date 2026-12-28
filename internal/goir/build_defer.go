@@ -366,6 +366,9 @@ func (fl *funcLowerer) initDeferChain() {
 		bLoop := sub.newBlock()
 		bStep := sub.newBlock()
 		bDone := sub.newBlock()
+		// Self-reentrant unwind defer ensures remaining nodes in *headParam still
+		// drain LIFO if a deferred closure panics (synchronously or after resume).
+		sub.emitMemTuple(OpDeferPush, 0, fl.b.internSym(drainSym), 0, 0, nil, fl.funcPos, headParam)
 		sub.termPlain(bLoop)
 
 		sub.curBlk = bLoop

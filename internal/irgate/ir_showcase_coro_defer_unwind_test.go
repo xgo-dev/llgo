@@ -2,11 +2,15 @@ package irgate_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/target"
 )
 
 const coroDeferUnwindShowcaseSrc = `package main
@@ -119,7 +123,21 @@ func DeferRecoverBuiltin(ch chan int) {
 	panic("builtin-rec")
 }
 
-// 7. Pure non-suspending multi-defer control (zero coro/unwind-split overhead).
+// 7. Range-over-func defer recover() ($dwrap -> runtime.gorecoverDefer) and
+//    coroutine-split .$deferChain$resume with self-defer $resumeUnwind.
+//go:noinline
+func RangeDeferRecoverAndChain(ch chan int) {
+	seq := func(yield func(int) bool) {
+		yield(1)
+	}
+	for range seq {
+		defer recover()
+		defer suspCleanup(ch, 40)
+	}
+	panic("range-boom")
+}
+
+// 8. Pure non-suspending multi-defer control (zero coro/unwind-split overhead).
 //go:noinline
 func MultiDeferPure(x int) int {
 	defer pureCleanup(1)
@@ -141,6 +159,7 @@ func main() {
 		TailDeferMayRecover(ch)
 		TailDeferNoRecover(ch)
 		DeferRecoverBuiltin(ch)
+		RangeDeferRecoverAndChain(ch)
 		runtime.Goexit()
 	}
 }
@@ -263,7 +282,34 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 			!strings.Contains(builtinRecThunk.raw, `@"runtime.gorecover"(`),
 		"DeferRecoverBuiltin$defer1 must call runtime.gorecoverDefer instead of runtime.gorecover")
 
-	// 7. MultiDeferPure control: ZERO $deferUnwind$resume, ZERO coroAllocFrame, ZERO gcAlloc.
+	// 7. Range-over-func `defer recover()` ($dwrap -> runtime.gorecoverDefer) and
+	//    coroutine-split `.$deferChain$resume` with landingpad + `$resumeUnwind`.
+	var rangeDwrap *parsedIRFunc
+	var rangeDwrapName string
+	for name, fn := range mainMod.funcs {
+		if strings.Contains(name, "RangeDeferRecoverAndChain") && strings.Contains(name, "$dwrap") {
+			rangeDwrap = fn
+			rangeDwrapName = name
+			break
+		}
+	}
+	chainFn := mainMod.funcs["main.$deferChain"]
+	chainRes := mainMod.funcs["main.$deferChain$resume"]
+	chainResUnw := mainMod.funcs["main.$deferChain$resumeUnwind"]
+	add("coro_defer_unwind:range_dwrap_uses_gorecoverDefer",
+		rangeDwrap != nil &&
+			strings.Contains(rangeDwrap.raw, "runtime.gorecoverDefer") &&
+			!strings.Contains(rangeDwrap.raw, `@"runtime.gorecover"(`),
+		fmt.Sprintf("range-over-func $dwrap (%s) must call runtime.gorecoverDefer", rangeDwrapName))
+	add("coro_defer_unwind:defer_chain_resume_has_lpad_and_resumeUnwind",
+		chainFn != nil && chainRes != nil && chainResUnw != nil &&
+			strings.Contains(chainRes.raw, "landingpad") &&
+			strings.Contains(chainRes.raw, "main.$deferChain$resumeUnwind") &&
+			strings.Contains(chainResUnw.raw, "runtime.ehSupersedePanicDeferChild") &&
+			strings.Contains(chainResUnw.raw, "main.$deferChain"),
+		"main.$deferChain$resume must have landingpad calling $resumeUnwind with ehSupersedePanicDeferChild")
+
+	// 8. MultiDeferPure control: ZERO $deferUnwind$resume, ZERO coroAllocFrame, ZERO gcAlloc.
 	pureFn := mainMod.funcs["main.MultiDeferPure"]
 	add("coro_defer_unwind:pure_multi_defer_zero_coro_overhead",
 		pureFn != nil &&
@@ -282,11 +328,12 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 	rtGoexitResume := rtMod.funcs["runtime.goexitDeferResume"]
 	rtDriveChild := rtMod.funcs["runtime.ehDrivePanicDeferChild"]
 	rtSupersede := rtMod.funcs["runtime.ehSupersedePanicDeferChild"]
+	rtSupersedeNative := rtMod.funcs["runtime.ehSupersedePanicDeferNative"]
 	add("coro_defer_unwind:runtime_unwind_helpers_present",
 		rtEndCatch != nil && rtWrapPanic != nil && rtPanicResume != nil &&
-			rtGoexitResume != nil && rtDriveChild != nil && rtSupersede != nil,
-		fmt.Sprintf("runtime helpers present: endCatch=%v wrapPanic=%v panicResume=%v goexitResume=%v driveChild=%v supersede=%v",
-			rtEndCatch != nil, rtWrapPanic != nil, rtPanicResume != nil, rtGoexitResume != nil, rtDriveChild != nil, rtSupersede != nil))
+			rtGoexitResume != nil && rtDriveChild != nil && rtSupersede != nil && rtSupersedeNative != nil,
+		fmt.Sprintf("runtime helpers present: endCatch=%v wrapPanic=%v panicResume=%v goexitResume=%v driveChild=%v supersede=%v supersedeNative=%v",
+			rtEndCatch != nil, rtWrapPanic != nil, rtPanicResume != nil, rtGoexitResume != nil, rtDriveChild != nil, rtSupersede != nil, rtSupersedeNative != nil))
 	add("coro_defer_unwind:goexit_defer_resume_zero_panic_stack_capture",
 		rtGoexitResume != nil && !strings.Contains(rtGoexitResume.raw, "__llgo_rt_capture_panic_stack"),
 		"runtime.goexitDeferResume must not capture panic stack on Goexit resume")
@@ -348,7 +395,7 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 		add("coro_defer_unwind:post_opt_O2_maypanic_defer_unwind_single_lazy_alloc",
 			optRecUnw != nil &&
 				strings.Contains(optRecUnw.raw, "landingpad") &&
-				strings.Contains(optRecUnw.raw, "runtime.ehSupersedePanicDeferChild") &&
+				strings.Contains(optRecUnw.raw, "runtime.ehSupersedePanicDeferNative") &&
 				optRecAlloc == 1,
 			fmt.Sprintf("post-O2 DeferSuspendRecover$deferUnwind must keep landingpad+supersede and 1 lazy gcAlloc (got gcAlloc=%d)", optRecAlloc))
 	}
@@ -371,15 +418,96 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 		"main.tailMayRecover$resume",
 		"main.tailNoRecover",
 		"main.DeferRecoverBuiltin$defer1",
+		rangeDwrapName,
+		"main.$deferChain",
+		"main.$deferChain$resume",
+		"main.$deferChain$resumeUnwind",
 		"main.MultiDeferPure",
 	}) +
 		"; --- Core Runtime Panic-Defer Suspension & Supersession Helpers (package runtime) ---\n\n" +
 		normalizeFuncBodyIR(rtEndCatch.raw) + "\n\n" +
 		normalizeFuncBodyIR(rtWrapPanic.raw) + "\n\n" +
 		normalizeFuncBodyIR(rtPanicResume.raw) + "\n\n" +
+		normalizeFuncBodyIR(rtGoexitResume.raw) + "\n\n" +
 		normalizeFuncBodyIR(rtDriveChild.raw) + "\n\n" +
 		normalizeFuncBodyIR(rtSupersede.raw) + "\n"
 
 	assertOrUpdateIRSnapshot(t, filepath.Join("testdata", "ir_snapshots", "coro_defer_unwind.ir.snap"), snap)
 	enforceIRRatchet(t, "IR Showcase: coro_defer_unwind", checks, nil)
+}
+
+func TestCoroDeferUnwindWin64SEHVerify(t *testing.T) {
+	env := newShowcaseEnv(t)
+	winSpec, err := target.Resolve("windows", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(windows/amd64): %v", err)
+	}
+	dir := t.TempDir()
+	writeTestFile(t, dir, "go.mod", "module example.com/corodeferunwindwin64\n\ngo 1.24\n")
+	writeTestFile(t, dir, "main.go", coroDeferUnwindShowcaseSrc)
+	arts, _, err := env.drv.InspectPackages(context.Background(), build.Config{
+		Dir:      dir,
+		Target:   winSpec,
+		OptLevel: build.OptO2,
+		TrimPath: true,
+		CacheDir: env.cacheDir,
+	}, false, ".")
+	if err != nil {
+		t.Fatalf("InspectPackages(windows/amd64 -O2): %v", err)
+	}
+	if err := verifyArtifactsParallel(env.clangPath, arts); err != nil {
+		t.Fatalf("Win64 IR verify failed: %v", err)
+	}
+	if arts["main"] == nil || arts["runtime"] == nil {
+		t.Fatalf("missing Win64 artifacts: main=%v runtime=%v", arts["main"] != nil, arts["runtime"] != nil)
+	}
+	rtIR, mainIR := arts["runtime"].IR, arts["main"].IR
+	for _, sym := range []string{
+		"__llgo_eh_end_catch",
+		"runtime.ehWrapSuspendedPanicDefer",
+		"runtime.ehClearDeferChainWrapHost",
+		"runtime.ehSupersedePanicDeferChild",
+		"runtime.ehSupersedePanicDeferNative",
+		"runtime.panicDeferResume",
+		"runtime.goexitDeferResume",
+		"runtime.ehDrivePanicDeferChild",
+		"runtime.ehWinRecoverDirect",
+		"runtime.gorecoverDefer",
+	} {
+		if !strings.Contains(rtIR, sym) {
+			t.Fatalf("Win64 runtime IR missing %s", sym)
+		}
+	}
+	for _, sym := range []string{
+		"runtime.gorecoverDefer",
+		"main.$deferChain$resume",
+		"main.$deferChain$resumeUnwind",
+		"runtime.ehSupersedePanicDeferChild",
+		"runtime.ehSupersedePanicDeferNative",
+	} {
+		if !strings.Contains(mainIR, sym) {
+			t.Fatalf("Win64 main IR missing %s", sym)
+		}
+	}
+	// Verify both Win64 runtime and main compile cleanly to x86_64-pc-windows-msvc -O2 ASM.
+	for _, item := range []struct {
+		name string
+		ir   string
+	}{
+		{"runtime", rtIR},
+		{"main", mainIR},
+	} {
+		cmd := exec.Command(env.clangPath, "--target=x86_64-pc-windows-msvc", "-x", "ir", "-O2", "-S", "-Wno-override-module", "-", "-o", "-")
+		cmd.Stdin = strings.NewReader(item.ir)
+		var out, stderr bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("Win64 clang -O2 -S failed for %s: %v\n%s", item.name, err, stderr.String())
+		}
+		if out.Len() == 0 {
+			t.Fatalf("Win64 clang -O2 -S produced empty ASM for %s", item.name)
+		}
+		t.Logf("Win64 %s verified: %d bytes IR -> %d bytes x86_64-msvc -O2 ASM", item.name, len(item.ir), out.Len())
+	}
 }

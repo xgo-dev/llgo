@@ -104,7 +104,13 @@ func panicDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 
 //go:nosplit
 //go:nowritebarrierrec
-func ehSupersedePanicDeferChild(frame unsafe.Pointer) { _ = frame }
+func ehSupersedePanicDeferChild(frame unsafe.Pointer, isChain bool) { _, _ = frame, isChain }
+
+//go:noinline
+func ehSupersedePanicDeferNative(isChain bool) { _ = isChain }
+
+//go:noinline
+func ehDirectHostMatchesOwnerFP(wantFP uintptr) bool { _ = wantFP; return false }
 
 //go:nosplit
 func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) { _, _ = frame, resumePC }

@@ -619,12 +619,11 @@ func ehRecoverDirect(fromDeferThunk bool) any {
 	// current stack span. Stopping at stopFP avoids ever dereferencing past the
 	// Go panic owner into C/pthread frames whose x29/rbp may not be a valid FP.
 	stopFP := uintptr(0)
-	if slot.ownerFP > curFP && slot.ownerFP-sp <= ehMaxFPDelta && (slot.ownerFP&(ptrSz-1)) == 0 {
-		stopFP = slot.ownerFP
-	}
-	if slot.prevSlot != nil && slot.prevSlot.ownerFP > stopFP && slot.prevSlot.ownerFP > curFP &&
-		slot.prevSlot.ownerFP-sp <= ehMaxFPDelta && (slot.prevSlot.ownerFP&(ptrSz-1)) == 0 {
-		stopFP = slot.prevSlot.ownerFP
+	for s := slot; s != nil; s = s.prevSlot {
+		if s.ownerFP > stopFP && s.ownerFP > curFP &&
+			s.ownerFP-sp <= ehMaxFPDelta && (s.ownerFP&(ptrSz-1)) == 0 {
+			stopFP = s.ownerFP
+		}
 	}
 	if stopFP == 0 {
 		return nil
@@ -651,28 +650,35 @@ func ehRecoverDirect(fromDeferThunk bool) any {
 		if !okH {
 			return nil
 		}
+		poppedRecoveredSlot := false
+		needHostAfterChain := false
 		var hostName *byte
 		var hostLen int
 		for steps := 0; steps < ehMaxRecoverSteps; steps++ {
+			if slot != nil && host.fp == slot.ownerFP {
+				if slot.goexitActive != 0 || slot.ex == nil || slot.ex.isGoexit != 0 || slot.ex.recovered == 0 {
+					return nil
+				}
+				poppedRecoveredSlot = true
+				if slot.fromDeferChain != 0 {
+					needHostAfterChain = true
+				}
+				slot = slot.prevSlot
+				for slot != nil && slot.superseded != 0 && slot.goexitActive == 0 {
+					slot = slot.prevSlot
+				}
+			}
 			hostName, hostLen = ehFrameSymCStr(host)
-			if !ehIsCoroDeferUnwindName(hostName, hostLen) {
-				break
+			if ehIsCoroDeferUnwindName(hostName, hostLen) ||
+				(needHostAfterChain && ehIsCoroRecoverWrapName(hostName, hostLen)) {
+				next, okN := ehStepFP(host.fp, sp, stopFP)
+				if !okN {
+					return nil
+				}
+				host = next
+				continue
 			}
-			next, okN := ehStepFP(host.fp, sp, stopFP)
-			if !okN {
-				return nil
-			}
-			host = next
-		}
-		if host.fp == slot.ownerFP {
-			// If H still has an unrecovered panic or active Goexit, `defer recover()`
-			// is running as a direct defer of H and must be a no-op (test2 / test7).
-			// If H's own panic was already recovered, H is returning normally and its
-			// remaining `defer recover()` may recover H's caller's panic (test6).
-			if slot.goexitActive != 0 || slot.ex == nil || slot.ex.isGoexit != 0 || slot.ex.recovered == 0 {
-				return nil
-			}
-			slot = slot.prevSlot
+			break
 		}
 		if slot == nil || slot.ownerFP <= host.fp {
 			return nil
@@ -694,7 +700,7 @@ func ehRecoverDirect(fromDeferThunk bool) any {
 			}
 			var transparent bool
 			transparent, prevName, prevLen = ehIsTransparentFrame(fr, prevName, prevLen)
-			if !transparent {
+			if !transparent && !(poppedRecoveredSlot && ehIsCoroRecoverWrapName(prevName, prevLen)) {
 				return nil
 			}
 			walkFP = fr.fp

@@ -168,15 +168,16 @@ func (s *FrameSlot) HasPointers() bool { return s.hasPtr }
 //
 // PtrBitmap indexes words of size ABI.WordSize, with bit 0 always set for Child @0.
 type FrameLayout struct {
-	ABI         gc.CoroFrameABI
-	HeaderBytes int64 // Matches ABI.HeaderSize (16B when WordSize=4, 24B when WordSize=8)
-	Size        int64
-	Align       int64
-	PtrData     int64  // Prefix byte length containing GC pointers (includes Child ptr @0)
-	PtrBitmap   []byte // Exact GC pointer bitmap (1 bit per ABI.WordSize word; bit 0 = Child)
-	useCFrame   bool
-	Slots       []FrameSlot
-	Sites       []SuspendSite
+	ABI          gc.CoroFrameABI
+	HeaderBytes  int64 // Matches ABI.HeaderSize (16B when WordSize=4, 24B when WordSize=8)
+	Size         int64
+	Align        int64
+	PtrData      int64  // Prefix byte length containing GC pointers (includes Child ptr @0)
+	PtrBitmap    []byte // Exact GC pointer bitmap (1 bit per ABI.WordSize word; bit 0 = Child)
+	useCFrame    bool
+	isSingleBody bool
+	Slots        []FrameSlot
+	Sites        []SuspendSite
 
 	resumeSym          string
 	frameTypeID        goir.TypeID
@@ -293,6 +294,7 @@ func (fl *FrameLayout) toGoIRMeta(origSym string) goir.CoroFrameMeta {
 		PtrBitmap:          fl.PtrBitmap,
 		ResultSlotOffsets:  fl.resultSlotOffsets,
 		UseCFrame:          fl.useCFrame,
+		IsSingleBody:       fl.isSingleBody,
 		ResumeCold:         fl.ResumeCold(),
 		ResumeMinSize:      fl.ResumeMinSize(),
 		HasLoopSuspend:     fl.HasLoopSuspend(),

@@ -406,6 +406,65 @@ func ehWinFindSlotFrame(st *ehWinRecoverState, startIdx int, slot *llgoEHSlot) i
 	return -1
 }
 
+//go:nosplit
+func ehWinIsCoroRecoverWrap(p *byte, n int) bool {
+	return ehWinEquals(p, n, "runtime.panicDeferResume") ||
+		ehWinEquals(p, n, "runtime.rtRecoverWrapResume") ||
+		ehWinEquals(p, n, "runtime.rtForwardWrapResume") ||
+		ehWinEquals(p, n, "runtime.rtCallResume") ||
+		ehWinEquals(p, n, "runtime.ehDrivePanicDeferChild")
+}
+
+//go:noinline
+func ehDirectHostMatchesOwnerFP(wantFP uintptr) bool {
+	if wantFP == 0 {
+		return false
+	}
+	ctx, ctxSlot, ctxPage := winAcquireContext()
+	if ctx == nil {
+		return false
+	}
+	winRtlCaptureContext(ctx)
+	var st ehWinRecoverState
+	for st.count < 16 {
+		pc := uintptr(ctx.rip)
+		if pc == 0 {
+			break
+		}
+		var imageBase uintptr
+		fn := winRtlLookupFunctionEntry(pc, &imageBase, nil)
+		var establisher uintptr
+		if fn == nil {
+			if ctx.rsp == 0 {
+				break
+			}
+			establisher = uintptr(ctx.rsp)
+			ctx.rip = *(*uint64)(unsafe.Pointer(uintptr(ctx.rsp)))
+			ctx.rsp += 8
+		} else {
+			var handlerData unsafe.Pointer
+			winRtlVirtualUnwind(winUnwFlagNHandler, imageBase, pc, fn, ctx, &handlerData, &establisher, nil)
+		}
+		*ehWinRecoverFrameAt(&st, st.count) = ehWinRecoverFrame{ip: pc, fp: establisher}
+		st.count++
+		if establisher >= wantFP {
+			break
+		}
+	}
+	winReleaseContext(ctxSlot, ctxPage)
+	for idx := 2; idx < st.count; idx++ {
+		fr := *ehWinRecoverFrameAt(&st, idx)
+		if fr.fp == wantFP {
+			return true
+		}
+		fn, fl := ehWinFrameSym(fr)
+		if !ehWinIsCoroDeferUnwind(fn, fl) {
+			return false
+		}
+	}
+	return false
+}
+
 //go:noinline
 func ehWinRecoverDirect(fromDeferThunk bool) any {
 	mp := gTLS.m
@@ -413,9 +472,11 @@ func ehWinRecoverDirect(fromDeferThunk bool) any {
 		return nil
 	}
 	slot := (*llgoEHSlot)(mp.ehSlot)
-	stopFP := slot.ownerFP
-	if slot.prevSlot != nil && slot.prevSlot.ownerFP > stopFP {
-		stopFP = slot.prevSlot.ownerFP
+	stopFP := uintptr(0)
+	for s := slot; s != nil; s = s.prevSlot {
+		if s.ownerFP > stopFP {
+			stopFP = s.ownerFP
+		}
 	}
 	if stopFP == 0 {
 		return nil
@@ -471,21 +532,32 @@ func ehWinRecoverDirect(fromDeferThunk bool) any {
 	callerName, callerLen := ehWinFrameSym(*ehWinRecoverFrameAt(&st, callerIdx))
 	if fromDeferThunk {
 		hostIdx := callerIdx + 1
+		poppedRecoveredSlot := false
+		needHostAfterChain := false
 		for hostIdx < st.count {
-			hn, hl := ehWinFrameSym(*ehWinRecoverFrameAt(&st, hostIdx))
-			if !ehWinIsCoroDeferUnwind(hn, hl) {
-				break
+			if slot != nil && ehWinRecoverFrameAt(&st, hostIdx).fp == slot.ownerFP {
+				if slot.goexitActive != 0 || slot.ex == nil || slot.ex.isGoexit != 0 || slot.ex.recovered == 0 {
+					return nil
+				}
+				poppedRecoveredSlot = true
+				if slot.fromDeferChain != 0 {
+					needHostAfterChain = true
+				}
+				slot = slot.prevSlot
+				for slot != nil && slot.superseded != 0 && slot.goexitActive == 0 {
+					slot = slot.prevSlot
+				}
 			}
-			hostIdx++
+			hn, hl := ehWinFrameSym(*ehWinRecoverFrameAt(&st, hostIdx))
+			if ehWinIsCoroDeferUnwind(hn, hl) ||
+				(needHostAfterChain && ehWinIsCoroRecoverWrap(hn, hl)) {
+				hostIdx++
+				continue
+			}
+			break
 		}
 		if hostIdx >= st.count {
 			return nil
-		}
-		if ehWinFindSlotFrame(&st, callerIdx, slot) == hostIdx {
-			if slot.goexitActive != 0 || slot.ex == nil || slot.ex.isGoexit != 0 || slot.ex.recovered == 0 {
-				return nil
-			}
-			slot = slot.prevSlot
 		}
 		if slot == nil {
 			return nil
@@ -502,7 +574,8 @@ func ehWinRecoverDirect(fromDeferThunk bool) any {
 		for k := hostIdx + 1; k < ownerIdx; k++ {
 			kf := *ehWinRecoverFrameAt(&st, k)
 			kn, kl := ehWinFrameSym(kf)
-			if !rtPCLNIsWrapperPC(kf.ip) && !ehWinIsTransparent(kn, kl, prevName, prevLen) {
+			if !rtPCLNIsWrapperPC(kf.ip) && !ehWinIsTransparent(kn, kl, prevName, prevLen) &&
+				!(poppedRecoveredSlot && ehWinIsCoroRecoverWrap(kn, kl)) {
 				return nil
 			}
 			prevName, prevLen = kn, kl

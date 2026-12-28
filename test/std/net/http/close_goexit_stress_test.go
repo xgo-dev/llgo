@@ -85,6 +85,7 @@ func singleBodyCloseGuard(doneCh <-chan struct{}, srv *httptest.Server, tag int6
 }
 
 func runOneHTTPTeardownUnwindRound(wid, round int) error {
+	const syntheticTeardownPanic = "synthetic-teardown-panic"
 	usePanic := (wid+round)%2 == 1
 	done := make(chan error, 1)
 	var orderMu sync.Mutex
@@ -96,12 +97,21 @@ func runOneHTTPTeardownUnwindRound(wid, round int) error {
 	}
 
 	go func() {
+		returnedNormally := false
 		defer func() {
-			if r := recover(); r != nil {
-				if !usePanic {
-					done <- fmt.Errorf("w=%d r=%d unexpected panic: %v", wid, round, r)
+			r := recover()
+			if returnedNormally {
+				done <- fmt.Errorf("w=%d r=%d runSub returned normally (usePanic=%v, recover=%v)", wid, round, usePanic, r)
+				return
+			}
+			if usePanic {
+				if r != syntheticTeardownPanic {
+					done <- fmt.Errorf("w=%d r=%d panic recover = %v, want %q", wid, round, r, syntheticTeardownPanic)
 					return
 				}
+			} else if r != nil {
+				done <- fmt.Errorf("w=%d r=%d unexpected panic on Goexit round: %v", wid, round, r)
+				return
 			}
 			done <- nil
 		}()
@@ -192,11 +202,12 @@ func runOneHTTPTeardownUnwindRound(wid, round int) error {
 			// Trigger unwind while keep-alive connections and idle conns are actively churning.
 			time.Sleep(time.Duration(2+(wid+round)%5) * time.Millisecond)
 			if usePanic {
-				panic("synthetic-teardown-panic")
+				panic(syntheticTeardownPanic)
 			}
 			runtime.Goexit()
 		}
 		runSub()
+		returnedNormally = true
 	}()
 
 	select {

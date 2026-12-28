@@ -98,7 +98,7 @@ func (fl *funcLowerer) emitDeferDrain(blk ssa.BlockID, activeEx ssa.ValueID) (ss
 		bNext := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(cur, lir.BlockIf, []ssa.ValueID{active}, []ssa.BlockID{bRun, bNext})
 
-		if isDeferChainEntry(d) {
+		if isDeferChainEntry(d) && !strings.HasSuffix(fl.goFn.Sym(), ".$deferChain") {
 			headPtr := fl.lirFn.AddValue(bRun, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", d.argSlots[0])
 			fl.meta.rootInput.GCRoots[headPtr] = true
 			doneEx, err := fl.emitDeferChainDrain(bRun, headPtr, d.bit, bNext, curEx)
@@ -323,14 +323,18 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	}
 	fl.recordDeferCapturedStackSlots()
 
-	if strings.HasSuffix(fl.goFn.Sym(), "$deferUnwind") {
-		// A nested panic/Goexit caught by F$deferUnwind's own landingpad
-		// supersedes F's outer panic on the enclosing eh_slot (matching
-		// same-slot overwrite in non-desugared functions) so recovering the
-		// nested panic or suspending a later defer never resurrects the outer
-		// panic when F$deferUnwind returns to F's landingpad.
-		nilFrame := fl.lirFn.AddValue(bDrain, lir.OpConstNull, fl.tl.ptrT, 0, "")
-		sup := fl.lirFn.AddValue(bDrain, lir.OpCall, fl.tl.voidT, 0, "runtime.ehSupersedePanicDeferChild", nilFrame)
+	isDeferUnw := strings.HasSuffix(fl.goFn.Sym(), "$deferUnwind")
+	isDeferChain := strings.HasSuffix(fl.goFn.Sym(), ".$deferChain")
+	if isDeferUnw || isDeferChain {
+		// A nested panic/Goexit caught by F$deferUnwind or pkg.$deferChain's
+		// landingpad supersedes F's outer panic (or carries Goexit) iff F is
+		// its direct host (verified by ehDirectHostMatchesOwnerFP).
+		chainBit := int64(0)
+		if isDeferChain {
+			chainBit = 1
+		}
+		isChainVal := fl.lirFn.AddValue(bDrain, lir.OpConstInt, fl.tl.i1T, chainBit, "")
+		sup := fl.lirFn.AddValue(bDrain, lir.OpCall, fl.tl.voidT, 0, "runtime.ehSupersedePanicDeferNative", isChainVal)
 		fl.lirFn.Value(sup).AddFlags(lir.FlagNoUnwind)
 	}
 

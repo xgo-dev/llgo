@@ -23,6 +23,7 @@ type CoroFrameMeta struct {
 	PtrBitmap          []byte
 	ResultSlotOffsets  []int64
 	UseCFrame          bool
+	IsSingleBody       bool
 	ResumeCold         bool
 	ResumeMinSize      bool
 	HasLoopSuspend     bool

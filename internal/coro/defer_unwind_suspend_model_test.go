@@ -22,20 +22,20 @@ const (
 type unwindEntryKind uint8
 
 const (
-	ueInitialStack   unwindEntryKind = iota // F on initial OS stack (stack FlagDStack $deferState)
-	ueResumedInline                         // F$resume with inline $deferState inside F$frame
-	uePanicOnlyStack                        // Panic-only F with no OpDeferRun / no body suspend sites
+	ueInitialStack   unwindEntryKind = iota // initial OS stack FlagDStack $deferState
+	ueResumedInline                         // F$resume inline $deferState in F$frame
+	uePanicOnlyStack                        // panic-only F (no OpDeferRun / no body suspend)
 )
 
 type deferBehavior uint8
 
 const (
-	dbSync           deferBehavior = iota // Completes synchronously without suspending
-	dbSuspend                             // Suspends once, then completes on resume
-	dbRecover                             // Calls recover() directly (and writes named result)
-	dbSuspendRecover                      // Suspends once, then calls recover() on resume
-	dbNestedPanic                         // Raises a nested panic (ex2) synchronously
-	dbSuspendPanic                        // Suspends once, then raises nested panic (ex2) on resume
+	dbSync deferBehavior = iota
+	dbSuspend
+	dbRecover
+	dbSuspendRecover
+	dbNestedPanic
+	dbSuspendPanic
 )
 
 type unwindMutant uint8
@@ -49,6 +49,7 @@ const (
 	uMutCursorSkipsPanicWrap                     // Hazard 5: cursor advances under panicDeferWrapFrame -> recover() misses ehSlot
 	uMutNoSpliceEhSlotOnNestedPanic              // Exit-B bug: nested panic unwind restores unspliced popped ehSlot
 	uMutNoUnlinkExOnFreeWrap                     // Leak bug: freeing panicDeferWrapFrame forgets ehUnlinkInFlight(w.ex)
+	uMutNoUnlinkUnwChildBeforeFree               // Double-free bug: freeing ufDefer without unlinking ufUnw.child
 )
 
 type unwindScenario struct {
@@ -137,7 +138,7 @@ func uFreeFrame(st *unwindModelState, f int8, mut unwindMutant) string {
 		if !st.alloc[f] {
 			return fmt.Sprintf("double-free on frame %d", f)
 		}
-		if st.wKind[f] == wkPanic && st.wExID[f] != 0 {
+		if (st.wKind[f] == wkPanic || st.wKind[f] == wkGoexit) && st.wExID[f] != 0 {
 			if mut != uMutNoUnlinkExOnFreeWrap {
 				st.inFlightExMask &^= 1 << st.wExID[f]
 			}
@@ -159,14 +160,14 @@ func uAdvanceCursor(st *unwindModelState, mut unwindMutant) {
 		return
 	}
 	best := st.rootFrame
-	underPanic := st.wKind[best] == wkPanic
+	underPanic := st.wKind[best] == wkPanic || st.wKind[best] == wkGoexit
 	for cur, steps := st.rootFrame, 0; cur >= 0 && steps < 10; steps++ {
 		nxt := st.child[cur]
 		if nxt < 0 {
 			break
 		}
 		st.parent[nxt] = cur
-		if st.wKind[nxt] == wkPanic && mut != uMutCursorSkipsPanicWrap {
+		if (st.wKind[nxt] == wkPanic || st.wKind[nxt] == wkGoexit) && mut != uMutCursorSkipsPanicWrap {
 			underPanic = true
 		}
 		if (!underPanic || mut == uMutCursorSkipsPanicWrap) && st.cursorOK[nxt] && st.child[nxt] >= 0 {
@@ -235,10 +236,8 @@ func checkUnwindInvariants(st unwindModelState, sc unwindScenario) string {
 		if st.alloc[i] && !reachable[i] {
 			return fmt.Sprintf("GC root gap / frame leak: live frame %d unreachable", i)
 		}
-		if st.alloc[i] && st.wKind[i] == wkPanic && st.wExID[i] != 0 {
-			if st.inFlightExMask&(1<<st.wExID[i]) == 0 {
-				return fmt.Sprintf("GC root gap: panicWrap frame %d holds unlinked ex%d", i, st.wExID[i])
-			}
+		if st.alloc[i] && st.wKind[i] == wkPanic && st.wExID[i] != 0 && st.inFlightExMask&(1<<st.wExID[i]) == 0 {
+			return fmt.Sprintf("GC root gap: panicWrap frame %d holds unlinked ex%d", i, st.wExID[i])
 		}
 	}
 
@@ -264,19 +263,16 @@ func checkUnwindInvariants(st unwindModelState, sc unwindScenario) string {
 			return fmt.Sprintf("terminal defer order not LIFO (D1 then D0): %v", st.order[:st.orderLen])
 		}
 		if sc.expectRecovered && (!st.gDone || !st.parentGotRes || st.namedRes != 42) {
-			return fmt.Sprintf("expected F recover with namedRes=42, got gDone=%v parentGotRes=%v namedRes=%d crash=%v",
-				st.gDone, st.parentGotRes, st.namedRes, st.uncaughtCrash)
+			return fmt.Sprintf("expected F recover with namedRes=42, got gDone=%v parentGotRes=%v namedRes=%d crash=%v", st.gDone, st.parentGotRes, st.namedRes, st.uncaughtCrash)
 		}
 		if sc.expectParentRec && (!st.gDone || !st.parentDone || st.uncaughtCrash) {
-			return fmt.Sprintf("expected Parent recover, got gDone=%v parentDone=%v crash=%v",
-				st.gDone, st.parentDone, st.uncaughtCrash)
+			return fmt.Sprintf("expected Parent recover, got gDone=%v parentDone=%v crash=%v", st.gDone, st.parentDone, st.uncaughtCrash)
 		}
 		if sc.expectCrash && !st.uncaughtCrash {
 			return fmt.Sprintf("expected uncaught panic crash, got gDone=%v", st.gDone)
 		}
 		if sc.expectGoexit && (!st.gDone || st.uncaughtCrash || (sc.parentHasDefer && !st.parentDone)) {
-			return fmt.Sprintf("expected clean Goexit with parent defer, got gDone=%v crash=%v parentDone=%v",
-				st.gDone, st.uncaughtCrash, st.parentDone)
+			return fmt.Sprintf("expected clean Goexit with parent defer, got gDone=%v crash=%v parentDone=%v", st.gDone, st.uncaughtCrash, st.parentDone)
 		}
 	}
 	return ""
@@ -296,11 +292,10 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 		ehSlotOwnerLive: true,
 	}
 	if sc.entry == ueResumedInline {
-		init.stLocation = stLocFFrameInline
+		init.stLocation, init.rootFrame, init.activeFrame = stLocFFrameInline, ufParent, ufF
 		init.alloc[ufParent], init.alloc[ufF] = true, true
 		init.child[ufParent], init.parent[ufF] = ufF, ufParent
 		init.cursorOK[ufParent], init.cursorOK[ufF] = true, true
-		init.rootFrame, init.activeFrame = ufParent, ufF
 	} else {
 		init.stLocation = stLocFStack
 		if sc.parentHasDefer {
@@ -340,22 +335,28 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 		return true
 	}
 
+	freeOrFail := func(cur unwindModelState, st *unwindModelState, f int8, tag string) bool {
+		if err := uFreeFrame(st, f, mut); err != "" {
+			viol, trace = err, buildTrace(cur, tag)
+			return false
+		}
+		return true
+	}
+
 	// Helper: finish F's unwind landingpad (ehEndCatch) when F$deferUnwind returns.
-	finishFLandingpad := func(nxt *unwindModelState) {
+	finishFLandingpad := func(nxt *unwindModelState) string {
 		ex := nxt.activeExID
 		if nxt.tlsSuspFrame >= 0 {
 			isGoexit := sc.cause == ucGoexit
 			exRec := ex == 1 && (nxt.exRecoveredMask&(1<<1)) != 0
 			if isGoexit {
-				nxt.inFlightExMask &^= 1 << 1
-				nxt.alloc[ufWrap], nxt.wKind[ufWrap] = true, wkGoexit
+				nxt.alloc[ufWrap], nxt.wKind[ufWrap], nxt.wExID[ufWrap] = true, wkGoexit, 1
 			} else if exRec {
-				nxt.inFlightExMask &^= 1 << 1
-				nxt.alloc[ufWrap], nxt.wKind[ufWrap] = true, wkRecover
+				nxt.alloc[ufWrap], nxt.wKind[ufWrap], nxt.wExID[ufWrap] = true, wkPanic, ex
 			} else {
 				if mut == uMutEhEndCatchNoPanicWrap {
 					nxt.fStackLive, nxt.phase = false, upUnwindParent
-					return
+					return ""
 				}
 				nxt.alloc[ufWrap], nxt.wKind[ufWrap], nxt.wExID[ufWrap] = true, wkPanic, ex
 			}
@@ -375,19 +376,22 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 			nxt.tlsSuspFrame = -1
 			uAdvanceCursor(nxt, mut)
 			nxt.phase = upParked
-			return
+			return ""
 		}
 		nxt.fStackLive = false
 		if sc.cause == ucPanic && ex == 1 && (nxt.exRecoveredMask&(1<<1)) != 0 {
 			nxt.inFlightExMask &^= 1 << 1
 			if nxt.rootFrame >= 0 {
-				_ = uFreeFrame(nxt, nxt.rootFrame, mut)
+				if err := uFreeFrame(nxt, nxt.rootFrame, mut); err != "" {
+					return err
+				}
 				nxt.rootFrame, nxt.activeFrame = -1, -1
 			}
 			nxt.parentGotRes, nxt.gDone, nxt.phase = true, true, upDone
-			return
+			return ""
 		}
 		nxt.phase = upUnwindParent
+		return ""
 	}
 
 	for head := 0; head < len(queue) && viol == ""; head++ {
@@ -400,14 +404,10 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 		switch cur.phase {
 		case upStart:
 			nxt := cur
+			nxt.activeExID, nxt.inFlightExMask, nxt.phase = 1, nxt.inFlightExMask|(1<<1), upRunD1
 			if sc.cause == ucGoexit {
 				nxt.activeExID = 3
-				nxt.inFlightExMask |= 1 << 1 // Goexit ex object
-			} else {
-				nxt.activeExID = 1
-				nxt.inFlightExMask |= 1 << 1
 			}
-			nxt.phase = upRunD1
 			if !enqueue(cur, nxt, "enter_F_landingpad") {
 				return
 			}
@@ -415,7 +415,6 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 		case upRunD1:
 			nxt := cur
 			uReadDeferState(&nxt)
-			// Pop D1 bit BEFORE calling D1.
 			nxt.deferMask &^= 0b10
 			if nxt.tlsSuspFrame >= 0 {
 				nxt.singleBodyErr = true
@@ -428,12 +427,10 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 					nxt.namedRes = 42
 				}
 				if sc.d1 == dbNestedPanic {
-					nxt.inFlightExMask = (nxt.inFlightExMask &^ (1 << 1)) | (1 << 2)
-					nxt.activeExID = 2
+					nxt.inFlightExMask, nxt.activeExID = (nxt.inFlightExMask&^(1<<1))|(1<<2), 2
 				}
-				nxt.d1Done = true
+				nxt.d1Done, nxt.phase = true, upRunD0
 				nxt.order[nxt.orderLen], nxt.orderLen = 1, nxt.orderLen+1
-				nxt.phase = upRunD0
 			case dbSuspend, dbSuspendRecover, dbSuspendPanic:
 				nxt.alloc[ufDefer], nxt.alloc[ufLeaf], nxt.cursorOK[ufDefer] = true, true, true
 				nxt.child[ufDefer], nxt.parent[ufLeaf], nxt.tlsSuspFrame = ufLeaf, ufDefer, ufDefer
@@ -445,7 +442,10 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 					}
 					nxt.alloc[ufUnw], nxt.cursorOK[ufUnw] = true, (mut == uMutCursorSkipsPanicWrap)
 					nxt.child[ufUnw], nxt.parent[ufDefer], nxt.tlsSuspFrame = ufDefer, ufUnw, ufUnw
-					finishFLandingpad(&nxt)
+					if err := finishFLandingpad(&nxt); err != "" {
+						viol, trace = err, buildTrace(cur, "finish_lpad_d1")
+						return
+					}
 				}
 			}
 			if !enqueue(cur, nxt, "run_D1") {
@@ -453,16 +453,9 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 			}
 
 		case upParked:
-			// Goroutine wakes up and resumes from activeFrame!
 			nxt := cur
-			// Check whether panicDeferResume (ufWrap) is on the native stack above resumed defer.
-			if nxt.alloc[ufWrap] && nxt.wKind[ufWrap] == wkPanic {
-				// If activeFrame jumped underneath ufWrap, panicDeferResume is NOT on stack!
-				nxt.ehSlotOwnerLive = (nxt.activeFrame == nxt.rootFrame || nxt.activeFrame == ufWrap ||
-					(nxt.activeFrame == ufParent))
-			} else {
-				nxt.ehSlotOwnerLive = false
-			}
+			nxt.ehSlotOwnerLive = nxt.alloc[ufWrap] && nxt.wKind[ufWrap] == wkPanic &&
+				(nxt.activeFrame == nxt.rootFrame || nxt.activeFrame == ufWrap || nxt.activeFrame == ufParent)
 			if !nxt.d1Done {
 				nxt.phase = upResumeD1
 			} else if !nxt.d0Done {
@@ -475,8 +468,7 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 			}
 			fk := cur
 			if fk.rootFrame >= 0 {
-				if err := uFreeFrame(&fk, fk.rootFrame, mut); err != "" {
-					viol, trace = err, buildTrace(cur, "force_kill")
+				if !freeOrFail(cur, &fk, fk.rootFrame, "force_kill") {
 					return
 				}
 				fk.rootFrame, fk.activeFrame = -1, -1
@@ -488,43 +480,35 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 
 		case upResumeD1:
 			nxt := cur
-			// D1 resumes and finishes (freeing D1$frame, returning to F$deferUnwind$resume).
-			if err := uFreeFrame(&nxt, ufDefer, mut); err != "" {
-				viol, trace = err, buildTrace(cur, "free_D1")
+			if !freeOrFail(cur, &nxt, ufDefer, "free_D1") {
 				return
 			}
 			if nxt.alloc[ufUnw] {
 				nxt.child[ufUnw] = -1
 			}
 			nxt.d1Done = true
-			nxt.order[nxt.orderLen] = 1
-			nxt.orderLen++
+			nxt.order[nxt.orderLen], nxt.orderLen = 1, nxt.orderLen+1
 			switch sc.d1 {
 			case dbSuspendRecover:
 				if sc.cause == ucPanic && nxt.ehSlotOwnerLive && nxt.activeExID == 1 {
 					nxt.exRecoveredMask |= 1 << 1
 					nxt.namedRes = 42
 				}
-				nxt.phase = upRunD0
 			case dbSuspendPanic:
-				// D1 raises nested panic ex2 on resume!
-				// F$deferUnwind$resume catches ex2 in its own landingpad (setting a live
-				// ehSlot owned by F$deferUnwind$resume) -> calls F$deferUnwind$resumeUnwind -> runs D0!
 				nxt.inFlightExMask |= 1 << 2
-				nxt.activeExID = 2
-				nxt.ehSlotOwnerLive = true
+				nxt.activeExID, nxt.ehSlotOwnerLive = 2, true
+				if sc.cause == ucPanic && nxt.alloc[ufWrap] && nxt.wKind[ufWrap] == wkPanic && nxt.wExID[ufWrap] == 1 && mut != uMutNoUnlinkExOnFreeWrap {
+					nxt.inFlightExMask &^= 1 << 1
+					nxt.wExID[ufWrap] = 0
+				}
 				if mut == uMutNoSpliceEhSlotOnNestedPanic && nxt.alloc[ufWrap] && nxt.wKind[ufWrap] == wkPanic {
 					nxt.ehSlotDangling = true
 				}
-				nxt.phase = upRunD0
-			default:
-				nxt.phase = upRunD0
 			}
+			nxt.phase = upRunD0
 			if !enqueue(cur, nxt, "resume_D1_done") {
 				return
 			}
-			// Nondeterministic branch: D1 re-suspends a second time before finishing
-			// (verifies repeated re-suspension under panicWrap/goexitWrap keeps ehSlot & frames intact).
 			if sc.d1 == dbSuspend || sc.d1 == dbSuspendRecover {
 				re := cur
 				uAdvanceCursor(&re, mut)
@@ -555,34 +539,36 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 						nxt.exRecoveredMask |= 1 << 2
 						nxt.inFlightExMask &^= 1 << 2
 						if sc.cause == ucPanic {
-							nxt.activeExID = 1
+							nxt.activeExID, nxt.namedRes = 0, 42
 						} else {
 							nxt.activeExID = 3
 						}
 					}
 				}
 				nxt.d0Done = true
-				nxt.order[nxt.orderLen] = 2
-				nxt.orderLen++
+				nxt.order[nxt.orderLen], nxt.orderLen = 2, nxt.orderLen+1
 				if nxt.alloc[ufUnw] {
 					if nxt.alloc[ufWrap] {
 						nxt.child[ufWrap] = -1
 					}
-					if err := uFreeFrame(&nxt, ufUnw, mut); err != "" {
-						viol, trace = err, buildTrace(cur, "free_unw")
+					if !freeOrFail(cur, &nxt, ufUnw, "free_unw") {
 						return
 					}
 					if nxt.alloc[ufWrap] && nxt.wKind[ufWrap] == wkPanic {
 						if nxt.activeExID == 2 {
-							if mut != uMutNoUnlinkExOnFreeWrap {
+							if mut != uMutNoUnlinkExOnFreeWrap && nxt.wExID[ufWrap] != 0 {
 								nxt.inFlightExMask &^= 1 << nxt.wExID[ufWrap]
 								nxt.wExID[ufWrap] = 0
 							}
 							nxt.phase = upUnwindParent
-						} else if (nxt.exRecoveredMask & (1 << nxt.wExID[ufWrap])) != 0 {
-							nxt.inFlightExMask &^= 1 << nxt.wExID[ufWrap]
-							nxt.wExID[ufWrap] = 0
-							_ = uFreeFrame(&nxt, nxt.rootFrame, mut)
+						} else if nxt.activeExID == 0 || (nxt.wExID[ufWrap] != 0 && (nxt.exRecoveredMask&(1<<nxt.wExID[ufWrap])) != 0) {
+							if nxt.wExID[ufWrap] != 0 {
+								nxt.inFlightExMask &^= 1 << nxt.wExID[ufWrap]
+								nxt.wExID[ufWrap] = 0
+							}
+							if !freeOrFail(cur, &nxt, nxt.rootFrame, "free_root_d0_rec") {
+								return
+							}
 							nxt.rootFrame, nxt.activeFrame = -1, -1
 							nxt.parentGotRes, nxt.gDone, nxt.phase = true, true, upDone
 						} else {
@@ -590,14 +576,17 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 							nxt.phase = upUnwindParent
 						}
 					} else if nxt.alloc[ufWrap] && nxt.wKind[ufWrap] == wkRecover {
-						_ = uFreeFrame(&nxt, nxt.rootFrame, mut)
+						if !freeOrFail(cur, &nxt, nxt.rootFrame, "free_root_d0_wrec") {
+							return
+						}
 						nxt.rootFrame, nxt.activeFrame = -1, -1
 						nxt.parentGotRes, nxt.gDone, nxt.phase = true, true, upDone
 					} else {
 						nxt.phase = upUnwindParent
 					}
-				} else {
-					finishFLandingpad(&nxt)
+				} else if err := finishFLandingpad(&nxt); err != "" {
+					viol, trace = err, buildTrace(cur, "finish_lpad_d0")
+					return
 				}
 			case dbSuspend:
 				nxt.alloc[ufDefer], nxt.alloc[ufLeaf], nxt.cursorOK[ufDefer] = true, true, true
@@ -608,7 +597,10 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 					nxt.phase = upParked
 				} else {
 					nxt.tlsSuspFrame = ufDefer
-					finishFLandingpad(&nxt)
+					if err := finishFLandingpad(&nxt); err != "" {
+						viol, trace = err, buildTrace(cur, "finish_lpad_d0_susp")
+						return
+					}
 				}
 			}
 			if !enqueue(cur, nxt, "run_D0") {
@@ -617,35 +609,43 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 
 		case upResumeD0:
 			nxt := cur
-			_ = uFreeFrame(&nxt, ufDefer, mut)
+			if !freeOrFail(cur, &nxt, ufDefer, "free_D0") {
+				return
+			}
 			if nxt.alloc[ufUnw] {
-				nxt.child[ufUnw] = -1
+				if mut != uMutNoUnlinkUnwChildBeforeFree {
+					nxt.child[ufUnw] = -1
+				}
 				if nxt.alloc[ufWrap] {
 					nxt.child[ufWrap] = -1
 				}
-				_ = uFreeFrame(&nxt, ufUnw, mut)
+				if !freeOrFail(cur, &nxt, ufUnw, "free_unw_after_D0") {
+					return
+				}
 			} else if nxt.alloc[ufWrap] {
 				nxt.child[ufWrap] = -1
 			}
 			nxt.d0Done = true
-			nxt.order[nxt.orderLen] = 2
-			nxt.orderLen++
-			if nxt.alloc[ufWrap] && nxt.wKind[ufWrap] == wkRecover {
-				_ = uFreeFrame(&nxt, nxt.rootFrame, mut)
+			nxt.order[nxt.orderLen], nxt.orderLen = 2, nxt.orderLen+1
+			if nxt.alloc[ufWrap] && (nxt.wKind[ufWrap] == wkRecover || (nxt.wKind[ufWrap] == wkPanic && nxt.wExID[ufWrap] != 0 && (nxt.exRecoveredMask&(1<<nxt.wExID[ufWrap])) != 0)) {
+				if nxt.wExID[ufWrap] != 0 {
+					nxt.inFlightExMask &^= 1 << nxt.wExID[ufWrap]
+					nxt.wExID[ufWrap] = 0
+				}
+				if !freeOrFail(cur, &nxt, nxt.rootFrame, "free_root_resD0_rec") {
+					return
+				}
 				nxt.rootFrame, nxt.activeFrame = -1, -1
-				nxt.parentGotRes = true
-				nxt.gDone = true
-				nxt.phase = upDone
-			} else if nxt.alloc[ufWrap] && nxt.wKind[ufWrap] == wkPanic {
-				nxt.wExID[ufWrap] = 0
-				nxt.phase = upUnwindParent
+				nxt.parentGotRes, nxt.gDone, nxt.phase = true, true, upDone
 			} else {
+				if nxt.alloc[ufWrap] && nxt.wKind[ufWrap] == wkPanic {
+					nxt.wExID[ufWrap] = 0
+				}
 				nxt.phase = upUnwindParent
 			}
 			if !enqueue(cur, nxt, "resume_D0_done") {
 				return
 			}
-			// Nondeterministic branch: D0 re-suspends before finishing.
 			re0 := cur
 			uAdvanceCursor(&re0, mut)
 			re0.phase = upParked
@@ -655,22 +655,23 @@ func exploreUnwindScenario(sc unwindScenario, mut unwindMutant) (states int, vio
 
 		case upUnwindParent:
 			nxt := cur
-			// If Parent has a defer, check single-body entry invariant on Parent's defer!
 			if sc.parentHasDefer {
 				if nxt.tlsSuspFrame >= 0 {
 					nxt.singleBodyErr = true
 				}
 				nxt.parentDone = true
-				nxt.order[nxt.orderLen] = 3
-				nxt.orderLen++
+				nxt.order[nxt.orderLen], nxt.orderLen = 3, nxt.orderLen+1
 			}
-			// Free all remaining frames along rootFrame (Parent's resumeUnwind / rtStepGHandleUnwind).
 			if nxt.rootFrame >= 0 {
-				_ = uFreeFrame(&nxt, nxt.rootFrame, mut)
+				if !freeOrFail(cur, &nxt, nxt.rootFrame, "free_root_unwind") {
+					return
+				}
 				nxt.rootFrame, nxt.activeFrame = -1, -1
 			}
 			if nxt.tlsSuspFrame >= 0 {
-				_ = uFreeFrame(&nxt, nxt.tlsSuspFrame, mut)
+				if !freeOrFail(cur, &nxt, nxt.tlsSuspFrame, "free_tls_unwind") {
+					return
+				}
 				nxt.tlsSuspFrame = -1
 			}
 			if sc.cause == ucGoexit && nxt.activeExID != 2 {
@@ -703,21 +704,21 @@ func TestFormalModel_DeferUnwindSuspend(t *testing.T) {
 		{name: "PanicOnly_NoDeferRun_D1Susp_D0SingleBody_ParentRecovers", entry: uePanicOnlyStack, cause: ucPanic, d1: dbSuspend, d0: dbSync, d0SingleBody: true, parentHasDefer: true, parentRecovers: true, expectParentRec: true},
 		{name: "Panic_D1SuspendsThenNestedPanic_D0Sync_Crash", entry: ueResumedInline, cause: ucPanic, d1: dbSuspendPanic, d0: dbSync, d0SingleBody: true, expectCrash: true},
 		{name: "Goexit_D1NestedPanic_D0RecoversInner_GoexitResumes", entry: ueResumedInline, cause: ucGoexit, d1: dbSuspendPanic, d0: dbRecover, parentHasDefer: true, expectGoexit: true},
+		{name: "Panic_InitialStack_D1SuspPanic_D0RecoversNested", entry: ueInitialStack, cause: ucPanic, d1: dbSuspendPanic, d0: dbRecover, parentHasDefer: true, expectRecovered: true},
+		{name: "Panic_InitialStack_D1SuspRecover_D0Suspends", entry: ueInitialStack, cause: ucPanic, d1: dbSuspendRecover, d0: dbSuspend, d0SingleBody: true, parentHasDefer: true, expectRecovered: true},
 	}
 
 	totalStates := 0
 	for _, sc := range scenarios {
 		states, viol, trace := exploreUnwindScenario(sc, uMutNone)
 		if viol != "" {
-			t.Fatalf("scenario %s FAILED after %d states: %s\ntrace: %s",
-				sc.name, states, viol, strings.Join(trace, " -> "))
+			t.Fatalf("scenario %s FAILED after %d states: %s\ntrace: %s", sc.name, states, viol, strings.Join(trace, " -> "))
 		}
 		totalStates += states
 		t.Logf("DeferUnwindSuspend[%s]: %d states verified GREEN", sc.name, states)
 	}
 	t.Logf("DeferUnwindSuspend total: %d states verified GREEN", totalStates)
 
-	// Negative mutants: EVERY bug identified in our root-cause audit MUST be caught RED!
 	mutants := []struct {
 		name string
 		sc   unwindScenario
@@ -733,6 +734,7 @@ func TestFormalModel_DeferUnwindSuspend(t *testing.T) {
 		{"uMutCursorSkipsPanicWrap_D1PostSuspRecovers", scenarios[4], uMutCursorSkipsPanicWrap, "expected F recover"},
 		{"uMutNoSpliceEhSlotOnNestedPanic", scenarios[7], uMutNoSpliceEhSlotOnNestedPanic, "DANGLING_EH_SLOT"},
 		{"uMutNoUnlinkExOnFreeWrap", scenarios[7], uMutNoUnlinkExOnFreeWrap, "gInFlightPanic leak"},
+		{"uMutNoUnlinkUnwChildBeforeFree", scenarios[1], uMutNoUnlinkUnwChildBeforeFree, "double-free"},
 	}
 	for _, tc := range mutants {
 		_, viol, tr := exploreUnwindScenario(tc.sc, tc.mut)
@@ -740,8 +742,7 @@ func TestFormalModel_DeferUnwindSuspend(t *testing.T) {
 			t.Fatalf("negative mutant %s unexpectedly PASSED!", tc.name)
 		}
 		if !strings.Contains(viol, tc.want) {
-			t.Fatalf("negative mutant %s caught wrong violation: got %q, want substring %q (trace: %s)",
-				tc.name, viol, tc.want, strings.Join(tr, " -> "))
+			t.Fatalf("negative mutant %s caught wrong violation: got %q, want substring %q (trace: %s)", tc.name, viol, tc.want, strings.Join(tr, " -> "))
 		}
 		t.Logf("Negative mutant %s caught RED: %s (trace: %s)", tc.name, viol, strings.Join(tr, " -> "))
 	}

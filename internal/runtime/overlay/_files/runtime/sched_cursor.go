@@ -110,7 +110,8 @@ func rtAdvanceCursor(gp *g, start unsafe.Pointer) {
 	if best != gp.rootFrame && (hdr.flags&cframeFlagCursorOK) == 0 {
 		best = gp.rootFrame
 	}
-	underPanic := rtPanicDeferResumePC != 0 && hdr.resume == rtPanicDeferResumePC
+	underWrap := (rtPanicDeferResumePC != 0 && hdr.resume == rtPanicDeferResumePC) ||
+		(rtGoexitDeferResumePC != 0 && hdr.resume == rtGoexitDeferResumePC)
 	cur := start
 	for steps := 0; steps < 65536; steps++ {
 		next := (*coroFrameHeader)(cur).child
@@ -122,10 +123,11 @@ func rtAdvanceCursor(gp *g, start unsafe.Pointer) {
 			break
 		}
 		cframeSetParent(next, cur)
-		if rtPanicDeferResumePC != 0 && nextHdr.resume == rtPanicDeferResumePC {
-			underPanic = true
+		if (rtPanicDeferResumePC != 0 && nextHdr.resume == rtPanicDeferResumePC) ||
+			(rtGoexitDeferResumePC != 0 && nextHdr.resume == rtGoexitDeferResumePC) {
+			underWrap = true
 		}
-		if !underPanic && (nextHdr.flags&cframeFlagCursorOK) != 0 {
+		if !underWrap && (nextHdr.flags&cframeFlagCursorOK) != 0 {
 			best = next
 		}
 		cur = next
