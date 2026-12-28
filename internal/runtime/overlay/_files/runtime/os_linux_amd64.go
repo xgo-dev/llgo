@@ -3,6 +3,7 @@
 package runtime
 
 const (
+	sysNrRead             uintptr = 0
 	sysNrWrite            uintptr = 1
 	sysNrClose            uintptr = 3
 	sysNrMmap             uintptr = 9
@@ -18,6 +19,7 @@ const (
 	sysNrClockGettime     uintptr = 228
 	sysNrExitGroup        uintptr = 231
 	sysNrEpollCtl         uintptr = 233
+	sysNrOpenat           uintptr = 257
 	sysNrEpollPwait       uintptr = 281
 	sysNrEventfd2         uintptr = 290
 	sysNrEpollCreate1     uintptr = 291

@@ -5,6 +5,7 @@ package runtime
 import "unsafe"
 
 const (
+	sysNrRead             uintptr = 3
 	sysNrWrite            uintptr = 4
 	sysNrClose            uintptr = 6
 	sysNrFcntl            uintptr = 55
@@ -18,6 +19,7 @@ const (
 	sysNrExitGroup        uintptr = 252
 	sysNrEpollCtl         uintptr = 255
 	sysNrClockGettime     uintptr = 265
+	sysNrOpenat           uintptr = 295
 	sysNrEpollPwait       uintptr = 319
 	sysNrEventfd2         uintptr = 328
 	sysNrEpollCreate1     uintptr = 329

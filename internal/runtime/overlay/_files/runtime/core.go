@@ -237,8 +237,6 @@ func vgetrandom(p []byte, flags uint32) (ret int, supported bool) {
 	return 0, false
 }
 
-func getAuxv() []uintptr { return nil }
-
 func throw(s string) { gopanic(plainError(s)) }
 func fatal(s string) { gopanic(plainError(s)) }
 

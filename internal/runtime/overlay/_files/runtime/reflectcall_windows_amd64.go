@@ -98,153 +98,165 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 	mask := packed.winFloatMask & 15
 	switch shape {
 	case rtRetShapeFloat3:
+		var r0, r1, r2 uintptr
 		var rf0, rf1, rf2 float64
 		switch mask {
 		case 0:
-			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(i0, i1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(i0, i1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 1:
-			var f func(float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(f0, i1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(f0, i1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 2:
-			var f func(uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(i0, f1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(i0, f1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 3:
-			var f func(float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(f0, f1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(f0, f1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 4:
-			var f func(uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(i0, i1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(i0, i1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 5:
-			var f func(float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(f0, i1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(f0, i1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 6:
-			var f func(uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(i0, f1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(i0, f1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 7:
-			var f func(float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(f0, f1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(f0, f1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 8:
-			var f func(uintptr, uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(uintptr, uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(i0, i1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(i0, i1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 9:
-			var f func(float64, uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(float64, uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(f0, i1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(f0, i1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 10:
-			var f func(uintptr, float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(uintptr, float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(i0, f1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(i0, f1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 11:
-			var f func(float64, float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(float64, float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(f0, f1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(f0, f1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 12:
-			var f func(uintptr, uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(uintptr, uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(i0, i1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(i0, i1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 13:
-			var f func(float64, uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(float64, uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(f0, i1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(f0, i1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 14:
-			var f func(uintptr, float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(uintptr, float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(i0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(i0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		default:
-			var f func(float64, float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64)
+			var f func(float64, float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2 = f(f0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2 = f(f0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		}
-		buf := [3]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1), rtReflectFloat64ToBits(rf2)}
-		regArgs.Floats[0], regArgs.Floats[1], regArgs.Floats[2] = buf[0], buf[1], buf[2]
+		intBuf := [3]uintptr{r0, r1, r2}
+		fltBuf := [3]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1), rtReflectFloat64ToBits(rf2)}
+		if rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
+			return
+		}
+		regArgs.Ints[0], regArgs.Ints[1], regArgs.Ints[2] = r0, r1, r2
+		regArgs.Floats[0], regArgs.Floats[1], regArgs.Floats[2] = fltBuf[0], fltBuf[1], fltBuf[2]
 		if stackArgsSize > stackRetOffset {
-			rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&buf[0]), unsafe.Sizeof(buf))
+			rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&fltBuf[0]), unsafe.Sizeof(fltBuf))
 		}
 	case rtRetShapeFloat4:
+		var r0, r1, r2 uintptr
 		var rf0, rf1, rf2, rf3 float64
 		switch mask {
 		case 0:
-			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(i0, i1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(i0, i1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 1:
-			var f func(float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(f0, i1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(f0, i1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 2:
-			var f func(uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(i0, f1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(i0, f1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 3:
-			var f func(float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(f0, f1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(f0, f1, i2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 4:
-			var f func(uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(i0, i1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(i0, i1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 5:
-			var f func(float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(f0, i1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(f0, i1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 6:
-			var f func(uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(i0, f1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(i0, f1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 7:
-			var f func(float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(f0, f1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(f0, f1, f2, i3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 8:
-			var f func(uintptr, uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(uintptr, uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(i0, i1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(i0, i1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 9:
-			var f func(float64, uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(float64, uintptr, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(f0, i1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(f0, i1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 10:
-			var f func(uintptr, float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(uintptr, float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(i0, f1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(i0, f1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 11:
-			var f func(float64, float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(float64, float64, uintptr, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(f0, f1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(f0, f1, i2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 12:
-			var f func(uintptr, uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(uintptr, uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(i0, i1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(i0, i1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 13:
-			var f func(float64, uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(float64, uintptr, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(f0, i1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(f0, i1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		case 14:
-			var f func(uintptr, float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(uintptr, float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(i0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(i0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		default:
-			var f func(float64, float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (float64, float64, float64, float64)
+			var f func(float64, float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			rf0, rf1, rf2, rf3 = f(f0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+			r0, r1, r2, rf0, rf1, rf2, rf3 = f(f0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		}
-		buf := [4]uint64{
+		intBuf := [3]uintptr{r0, r1, r2}
+		fltBuf := [4]uint64{
 			rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1),
 			rtReflectFloat64ToBits(rf2), rtReflectFloat64ToBits(rf3),
 		}
-		regArgs.Floats[0], regArgs.Floats[1], regArgs.Floats[2], regArgs.Floats[3] = buf[0], buf[1], buf[2], buf[3]
+		if rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
+			return
+		}
+		regArgs.Ints[0], regArgs.Ints[1], regArgs.Ints[2] = r0, r1, r2
+		regArgs.Floats[0], regArgs.Floats[1], regArgs.Floats[2], regArgs.Floats[3] = fltBuf[0], fltBuf[1], fltBuf[2], fltBuf[3]
 		if stackArgsSize > stackRetOffset {
-			rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&buf[0]), unsafe.Sizeof(buf))
+			rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&fltBuf[0]), unsafe.Sizeof(fltBuf))
 		}
 	default:
 		var r0, r1, r2 uintptr
@@ -317,7 +329,7 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 		}
 		intBuf := [3]uintptr{r0, r1, r2}
 		fltBuf := [2]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1)}
-		if info.retHasPad && rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
+		if rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
 			return
 		}
 		regArgs.Ints[0], regArgs.Ints[1], regArgs.Ints[2] = r0, r1, r2
