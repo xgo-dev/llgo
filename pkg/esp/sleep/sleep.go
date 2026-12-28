@@ -1,5 +1,6 @@
-// Package sleep puts the ESP32-S31 into deep or light sleep and reports
-// which wakeup source ended the sleep.
+// Package sleep puts the ESP32-S31 (deep and light sleep) or the ESP32-C3
+// (deep sleep) into a low-power state and reports which wakeup source
+// ended the sleep.
 //
 // # What the two modes keep
 //
@@ -38,9 +39,10 @@
 // # Retention memory
 //
 // Retention returns the chip's retention memory as a byte slice: the LP
-// RAM on the S31 (32 KiB), kept powered while the HP domain is down. Its
-// contents survive a deep sleep (and any other reset); the caller stores
-// its own validity marker because a cold boot leaves the bytes undefined.
+// RAM on the S31 (32 KiB) or the RTC slow memory on the C3 (8 KiB), kept
+// powered while the HP domain is down. Its contents survive a deep sleep
+// (and any other reset); the caller stores its own validity marker because
+// a cold boot leaves the bytes undefined.
 //
 //	s := sleep.Retention() // nil on a host build
 //	if len(s) >= 8 && binary.LittleEndian.Uint32(s) == magic { ... }
@@ -54,6 +56,15 @@
 //
 //	sleep.EnableTimer(500 * time.Millisecond)
 //	if err := sleep.LightSleep(); err != nil { ... } // returns after wake
+//
+// # Targets
+//
+// Each baremetal target has its own register backend behind the same API.
+// The S31 drives the PMU (deep sleep, light sleep, timer, LP GPIO0..7 and
+// touch wakeups); the C3 drives the RTC_CNTL block (deep sleep only, with
+// timer and GPIO0..5 wakeups, and reports an unsupported error for light
+// sleep and touch). A host build keeps the honest stub: every hardware
+// entry reports an unsupported error.
 package sleep
 
 import (
@@ -88,7 +99,8 @@ var (
 	// ErrInvalidDuration reports a timer duration outside
 	// [MinSleepDuration, MaxSleepDuration].
 	ErrInvalidDuration error
-	// ErrInvalidPin reports a GPIO wakeup pin outside [MinGPIOPin, MaxGPIOPin].
+	// ErrInvalidPin reports a GPIO wakeup pin outside [MinGPIOPin, MaxGPIOPin]
+	// or above the built target's wakeup pad limit (GPIO5 on the C3).
 	ErrInvalidPin error
 	// ErrInvalidLevel reports a wakeup level other than LevelLow/LevelHigh.
 	ErrInvalidLevel error
@@ -148,12 +160,18 @@ const (
 	MaxSleepDuration = 365 * 24 * time.Hour
 )
 
-// GPIO wakeup pin bounds. Only GPI0..GPIO7 (the RTC IO pads) have a
-// low-power path that works while the HP domain is powered down.
+// GPIO wakeup pin bounds. On the S31 only GPIO0..GPIO7 (the LP GPIO pads)
+// have a low-power wakeup path; the C3 backend drives the pads
+// GPIO0..GPIO5 and refuses anything above that with ErrInvalidPin.
 const (
 	MinGPIOPin = 0
 	MaxGPIOPin = 7
 )
+
+// maxWakeupPin is the highest pad with a wakeup path on the built target.
+// Each backend declares it: the S31 accepts the full MaxGPIOPin range, the
+// C3 stops at GPIO5 (SOC_GPIO_HP_PERIPH_PD_SLEEP_WAKEABLE_MASK), and the
+// host stub mirrors MaxGPIOPin.
 
 // Touch wakeup channel bounds: the S31 touch sensor has 14 channels
 // (SOC_TOUCH_MIN_CHAN_ID..SOC_TOUCH_MAX_CHAN_ID).
@@ -237,7 +255,7 @@ func DisableTimer() {
 // opposite level and cannot wake the chip while awake.
 func EnableGPIO(pin int, level Level) error {
 	initSentinels()
-	if pin < MinGPIOPin || pin > MaxGPIOPin {
+	if pin < MinGPIOPin || pin > maxWakeupPin {
 		return errOf(errInvalidPin)
 	}
 	if level != LevelLow && level != LevelHigh {

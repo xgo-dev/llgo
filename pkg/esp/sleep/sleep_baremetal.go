@@ -79,6 +79,10 @@ import (
 
 var slCalibHz uint32
 
+// maxWakeupPin is the highest pad with a wakeup path on this chip: the
+// PMU EXT1 wakeup covers the 8 LP GPIO pads GPIO0..GPIO7.
+const maxWakeupPin = MaxGPIOPin
+
 // rtcTimerNow snapshots and reads the 48-bit LP timer counter (TAR0's
 // time base, MAIN_TIMER_BUF0): write the update bit, then read the latched
 // low/high halves (rtc_timer_ll_get_cycle_count, rtc_timer_ll.h).

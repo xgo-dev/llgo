@@ -1,10 +1,15 @@
-//go:build !(llgo && baremetal && esp32s31)
+//go:build !(llgo && baremetal && (esp32s31 || esp32c3))
 
-// Host build (go build / go vet / gopls) and baremetal targets without an
-// S31 register table: the sleep backend only exists for the ESP32-S31
-// baremetal target, so every hardware entry reports errUnsupported instead
-// of pretending the chip slept. Nothing here is meant to run on a host.
+// Host build (go build / go vet / gopls) and baremetal targets without a
+// register backend: the sleep backend only exists for the ESP32-S31 and
+// ESP32-C3 baremetal targets, so every hardware entry reports
+// errUnsupported instead of pretending the chip slept. Nothing here is
+// meant to run on a host.
 package sleep
+
+// maxWakeupPin mirrors the documented bound on a host build; the S31
+// backend accepts the full range and the C3 backend stops at GPIO5.
+const maxWakeupPin = MaxGPIOPin
 
 // The backend entry points are package-level variables so host tests can
 // substitute a scripted backend and exercise the state layer in sleep.go.
