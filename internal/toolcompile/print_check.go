@@ -203,7 +203,19 @@ func substituteType(
 	case *gotypes.Named:
 		ta := u.TypeArgs()
 		if ta == nil || ta.Len() == 0 {
-			return u
+			if isLocalNamedType(u) {
+				freshObj := gotypes.NewTypeName(u.Obj().Pos(), u.Obj().Pkg(), u.Obj().Name(), nil)
+				fresh := gotypes.NewNamed(freshObj, nil, nil)
+				seen[t] = fresh
+				subUnder := substituteType(ctxt, u.Underlying(), subst, seen)
+				if subUnder != u.Underlying() {
+					fresh.SetUnderlying(subUnder)
+					res = fresh
+				} else {
+					seen[t] = u
+				}
+			}
+			return res
 		}
 		changed := false
 		newArgs := make([]gotypes.Type, ta.Len())
@@ -341,6 +353,17 @@ func substituteType(
 	}
 	seen[t] = res
 	return res
+}
+
+func isLocalNamedType(n *gotypes.Named) bool {
+	if n == nil {
+		return false
+	}
+	obj := n.Obj()
+	if obj == nil || obj.Pkg() == nil {
+		return false
+	}
+	return obj.Parent() != obj.Pkg().Scope()
 }
 
 func isGenericFuncDecl(fn *ast.FuncDecl) bool {

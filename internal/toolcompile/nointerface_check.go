@@ -171,15 +171,15 @@ func checkNoInterfaceFieldtrack(
 						if argTV, ok := info.Types[x.Args[0]]; ok {
 							checkConv(x.Args[0].Pos(), argTV.Type, funTV.Type)
 						}
-					} else if sig, ok := gotypes.Unalias(funTV.Type).Underlying().(*gotypes.Signature); ok {
+					} else if sig, ok := coreContainerType(funTV.Type).(*gotypes.Signature); ok {
 						checkCallArgsNoInterface(x, sig, info, checkConv)
 					}
 				}
 			case *ast.IndexExpr:
 				if xTV, ok := info.Types[x.X]; ok && xTV.Type != nil {
-					if mp, ok := coreContainerType(xTV.Type).(*gotypes.Map); ok {
+					if keyType := coreMapKeyType(xTV.Type); keyType != nil {
 						if kTV, ok := info.Types[x.Index]; ok {
-							checkConv(x.Index.Pos(), kTV.Type, mp.Key())
+							checkConv(x.Index.Pos(), kTV.Type, keyType)
 						}
 					}
 				}
@@ -351,7 +351,11 @@ func checkCompositeLitNoInterface(
 	if !ok || litTV.Type == nil {
 		return
 	}
-	switch u := coreContainerType(litTV.Type).(type) {
+	ct := coreContainerType(litTV.Type)
+	if ptr, ok := ct.(*gotypes.Pointer); ok {
+		ct = coreContainerType(ptr.Elem())
+	}
+	switch u := ct.(type) {
 	case *gotypes.Slice:
 		for _, elt := range x.Elts {
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
@@ -486,8 +490,8 @@ func checkBuiltinArgsNoInterface(
 	switch name {
 	case "delete":
 		if len(args) == 2 && args[0].typ != nil && args[1].typ != nil {
-			if mp, ok := coreContainerType(args[0].typ).(*gotypes.Map); ok {
-				checkConv(args[1].pos, args[1].typ, mp.Key())
+			if keyType := coreMapKeyType(args[0].typ); keyType != nil {
+				checkConv(args[1].pos, args[1].typ, keyType)
 			}
 		}
 	case "append":

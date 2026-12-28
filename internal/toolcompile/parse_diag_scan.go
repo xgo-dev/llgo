@@ -69,9 +69,11 @@ func scanLineTokens(line []byte) []scannedTok {
 	return out
 }
 
-// hasUnclosedDelimiter reports whether src has any unclosed (), [], or {}
-// token at EOF.
-func hasUnclosedDelimiter(src []byte) bool {
+// hasUnclosedDelimiterAfter reports whether src has an independent unclosed
+// (), [], or {} token at EOF opened after minOffset once delimiter nesting has
+// returned to top level (depth 0). When minOffset < 0, any unclosed delimiter
+// in src counts.
+func hasUnclosedDelimiterAfter(src []byte, minOffset int) bool {
 	if len(src) == 0 {
 		return false
 	}
@@ -79,34 +81,53 @@ func hasUnclosedDelimiter(src []byte) bool {
 	tf := fset.AddFile("", 1, len(src))
 	var sc scanner.Scanner
 	sc.Init(tf, src, func(token.Position, string) {}, 0)
-	var paren, brack, brace int
+	type openDelim struct {
+		independent bool
+	}
+	var parens, bracks, braces []openDelim
+	reachedTopAfterErr := minOffset < 0
 	for {
-		_, tok, _ := sc.Scan()
+		pos, tok, _ := sc.Scan()
 		if tok == token.EOF {
 			break
 		}
+		off := tf.Offset(pos)
+		depth := len(parens) + len(bracks) + len(braces)
+		if !reachedTopAfterErr && off > minOffset && depth == 0 {
+			reachedTopAfterErr = true
+		}
 		switch tok {
 		case token.LPAREN:
-			paren++
+			parens = append(parens, openDelim{independent: reachedTopAfterErr})
 		case token.RPAREN:
-			if paren > 0 {
-				paren--
+			if len(parens) > 0 {
+				parens = parens[:len(parens)-1]
 			}
 		case token.LBRACK:
-			brack++
+			bracks = append(bracks, openDelim{independent: reachedTopAfterErr})
 		case token.RBRACK:
-			if brack > 0 {
-				brack--
+			if len(bracks) > 0 {
+				bracks = bracks[:len(bracks)-1]
 			}
 		case token.LBRACE:
-			brace++
+			braces = append(braces, openDelim{independent: reachedTopAfterErr})
 		case token.RBRACE:
-			if brace > 0 {
-				brace--
+			if len(braces) > 0 {
+				braces = braces[:len(braces)-1]
+			}
+		}
+		if !reachedTopAfterErr && off > minOffset && len(parens)+len(bracks)+len(braces) == 0 {
+			reachedTopAfterErr = true
+		}
+	}
+	for _, list := range [][]openDelim{parens, bracks, braces} {
+		for _, d := range list {
+			if d.independent {
+				return true
 			}
 		}
 	}
-	return paren > 0 || brack > 0 || brace > 0
+	return false
 }
 
 func scanTokenDescAt(src []byte, offset int) string {

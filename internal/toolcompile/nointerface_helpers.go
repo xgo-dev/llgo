@@ -66,11 +66,48 @@ func coreContainerType(t gotypes.Type) gotypes.Type {
 	return first
 }
 
+// coreMapKeyType resolves the shared map key type for concrete maps and
+// constrained map type parameters (even when union map terms have distinct
+// value types, e.g. ~map[I]int | ~map[I]string).
+func coreMapKeyType(t gotypes.Type) gotypes.Type {
+	if t == nil {
+		return nil
+	}
+	u := gotypes.Unalias(t)
+	tp, isTP := u.(*gotypes.TypeParam)
+	if !isTP {
+		if mp, ok := u.Underlying().(*gotypes.Map); ok {
+			return mp.Key()
+		}
+		return nil
+	}
+	terms, ok := collectConstraintUnderlyingTypes(tp.Constraint(), nil)
+	if !ok || len(terms) == 0 {
+		return nil
+	}
+	var keyType gotypes.Type
+	for _, term := range terms {
+		mp, ok := term.(*gotypes.Map)
+		if !ok {
+			return nil
+		}
+		if keyType == nil {
+			keyType = mp.Key()
+		} else if !gotypes.Identical(keyType, mp.Key()) {
+			return nil
+		}
+	}
+	return keyType
+}
+
 func collectConstraintUnderlyingTypes(t gotypes.Type, seen map[gotypes.Type]bool) ([]gotypes.Type, bool) {
 	if t == nil {
 		return nil, false
 	}
 	u := gotypes.Unalias(t)
+	if iface, ok := u.Underlying().(*gotypes.Interface); ok {
+		u = iface
+	}
 	if seen[u] {
 		return nil, false
 	}
@@ -103,8 +140,8 @@ func collectConstraintUnderlyingTypes(t gotypes.Type, seen map[gotypes.Type]bool
 		var out []gotypes.Type
 		for i := range x.Len() {
 			termType := gotypes.Unalias(x.Term(i).Type())
-			if _, isIface := termType.(*gotypes.Interface); isIface {
-				sub, ok := collectConstraintUnderlyingTypes(termType, seen)
+			if iface, ok := termType.Underlying().(*gotypes.Interface); ok {
+				sub, ok := collectConstraintUnderlyingTypes(iface, seen)
 				if !ok {
 					return nil, false
 				}

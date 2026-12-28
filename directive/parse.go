@@ -260,8 +260,9 @@ func nextTopLevelFuncForComment(fset *token.FileSet, file *ast.File, pos token.P
 	if fset == nil || file == nil || pos < file.Package {
 		return nil
 	}
-	cLine := fset.Position(pos).Line
-	if cLine == fset.Position(file.Package).Line || (file.Name != nil && cLine == fset.Position(file.Name.End()).Line) {
+	cLine := fset.PositionFor(pos, false).Line
+	if cLine == fset.PositionFor(file.Package, false).Line ||
+		(file.Name != nil && cLine == fset.PositionFor(file.Name.End(), false).Line) {
 		return nil
 	}
 	for _, decl := range file.Decls {
@@ -269,8 +270,8 @@ func nextTopLevelFuncForComment(fset *token.FileSet, file *ast.File, pos token.P
 			return nil
 		}
 		if decl.End() < pos {
-			if fset.Position(decl.End()).Line == cLine {
-				// Inline trailing comment on the same line as a previous declaration.
+			if fset.PositionFor(decl.End(), false).Line == cLine {
+				// Inline trailing comment on the same physical line as a previous declaration.
 				return nil
 			}
 			continue

@@ -4,7 +4,6 @@ import (
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
-	"strings"
 
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/types"
@@ -168,19 +167,7 @@ func checkCompileTypeLimits(
 		}
 	}
 
-	pkgMayContainLimits := func(gp *types.GenericPackage) bool {
-		if gp == nil {
-			return false
-		}
-		for _, gf := range gp.Files {
-			if strings.Contains(gf.Source, "chan") || strings.Contains(gf.Source, "map[") {
-				return true
-			}
-		}
-		return false
-	}
-
-	walker = makeGenericReachWalker(fset, files, tpkg, info, fallbackImp, pkgMayContainLimits,
+	walker = makeGenericReachWalker(fset, files, tpkg, info, fallbackImp, nil,
 		func(n ast.Node, curInfo *gotypes.Info, subst map[*gotypes.TypeParam]gotypes.Type, reportPos token.Pos, isLocal bool) {
 			switch x := n.(type) {
 			case *ast.ValueSpec:

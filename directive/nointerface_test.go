@@ -131,4 +131,16 @@ func TestFilterDiagnosticsAndGoDirectiveParsingEdgeCases(t *testing.T) {
 	if !IsGoFuncPragma("nocheckptr", false) || !IsGoFuncPragma("registerparams", false) {
 		t.Fatal("expected nocheckptr and registerparams to be recognized Go function pragmas")
 	}
+
+	// //line directives resetting the logical line to 1 must not prevent a
+	// blank-line-separated pragma on a later physical line from binding to func.
+	lineSrc := "package p\n\n//line generated.go:1\n//go:noescape\n\nfunc f(p *int) {}\n"
+	_, lineFD := parseTestSource(t, lineSrc, "linux", "amd64", ScopeUser)
+	if ds := lineFD.Diagnostics(); len(ds) != 0 {
+		t.Fatalf("unexpected diagnostics with //line before blank-line pragma: %v", ds)
+	}
+	lineAll := lineFD.All()
+	if len(lineAll) != 1 || lineAll[0].Kind != KindGoNoEscape || lineAll[0].LocalName != "f" || lineAll[0].Target == nil {
+		t.Fatalf("expected blank-line //go:noescape after //line to bind to f, got %+v", lineAll)
+	}
 }

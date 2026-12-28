@@ -105,11 +105,17 @@ func findRangeStmtSpanAt(
 				return false
 			}
 			switch x := n.(type) {
-			case *ast.RangeStmt, *ast.BadStmt:
+			case *ast.RangeStmt:
+				hdrEnd := x.End()
+				if x.Body != nil && x.Body.Lbrace.IsValid() {
+					hdrEnd = x.Body.Lbrace
+				} else if x.X != nil {
+					hdrEnd = x.X.End()
+				}
 				start := fset.Position(x.Pos())
-				end := fset.Position(x.End())
+				end := fset.Position(hdrEnd)
 				if start.Filename == file && posInSpan(line, col, start, end) {
-					width := int(x.End() - x.Pos())
+					width := int(hdrEnd - x.Pos())
 					if !found || width < bestWidth {
 						bestStart = start
 						bestEnd = end
@@ -204,6 +210,7 @@ func refineScannerErrorList(src []byte, rawErrs scanner.ErrorList) []Diagnostic 
 	// error, then compute hasNonEOFParserErr strictly from retained diagnostics.
 	filtered := make([]scanner.Error, 0, len(entries))
 	hasNonEOFParserErr := false
+	lastNonEOFParserOffset := -1
 	droppedIllegal := false
 	for _, ent := range entries {
 		e := ent.err
@@ -213,42 +220,32 @@ func refineScannerErrorList(src []byte, rawErrs scanner.ErrorList) []Diagnostic 
 		}
 		if !ent.isLex && !isParserEOFCascade(src, e) {
 			hasNonEOFParserErr = true
+			if e.Pos.Offset > lastNonEOFParserOffset {
+				lastNonEOFParserOffset = e.Pos.Offset
+			}
 		}
 		filtered = append(filtered, e)
 	}
 
-	// Pass 3: suppress follow-up EOF unwind diagnostics when an earlier retained
-	// non-EOF parser error ran recovery, an unterminated literal consumed EOF,
-	// or a dropped ILLEGAL cascade caused go/parser to skip past balanced
-	// delimiters. Preserve independent EOF errors (such as an unclosed block
-	// after a terminated lexical error or invalid character).
-	if hasNonEOFParserErr {
-		kept := filtered[:0]
-		for _, e := range filtered {
-			if isParserEOFCascade(src, e) {
-				continue
+	// Pass 3: suppress follow-up EOF unwind diagnostics when an unterminated
+	// multiline raw string or block comment consumed EOF, or when no new
+	// unclosed delimiter opens after an earlier parser or ILLEGAL error.
+	suppressEOF := hasEOFUnterminated || ((hasNonEOFParserErr || droppedIllegal) && !hasUnclosedDelimiterAfter(src, lastNonEOFParserOffset))
+	var nonEOF []scanner.Error
+	var eofErrs []scanner.Error
+	for _, e := range filtered {
+		if isParserEOFCascade(src, e) {
+			if !suppressEOF && !unterminatedLitLines[fileLineKey{file: e.Pos.Filename, line: e.Pos.Line}] {
+				eofErrs = append(eofErrs, e)
 			}
-			kept = append(kept, e)
+			continue
 		}
-		filtered = kept
-	} else {
-		suppressBalancedIllegalEOF := hasEOFUnterminated || (droppedIllegal && !hasUnclosedDelimiter(src))
-		var nonEOF []scanner.Error
-		var eofErrs []scanner.Error
-		for _, e := range filtered {
-			if isParserEOFCascade(src, e) {
-				if !suppressBalancedIllegalEOF && !unterminatedLitLines[fileLineKey{file: e.Pos.Filename, line: e.Pos.Line}] {
-					eofErrs = append(eofErrs, e)
-				}
-				continue
-			}
-			nonEOF = append(nonEOF, e)
-		}
-		if len(eofErrs) > 0 {
-			nonEOF = append(nonEOF, pickPrimaryEOFError(eofErrs))
-		}
-		filtered = nonEOF
+		nonEOF = append(nonEOF, e)
 	}
+	if len(eofErrs) > 0 {
+		nonEOF = append(nonEOF, pickPrimaryEOFError(eofErrs))
+	}
+	filtered = nonEOF
 
 	// Pass 4: suppress known same-line go/parser recovery follow-ons under AllErrors
 	// and format parser syntax errors into standard Go compiler phrasing.
