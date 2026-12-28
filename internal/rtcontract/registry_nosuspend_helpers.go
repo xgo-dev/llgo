@@ -327,6 +327,7 @@ func init() {
 		"internal/poll.runtime_isPollServerDescriptor",
 		"internal/poll.runtime_pollReset",
 		"internal/runtime/maps.typeString",
+		"runtime.NumCgoCall",
 		"runtime.NumGoroutine",
 		"runtime.bmSelectRandIntn",
 		"runtime.isFinite",

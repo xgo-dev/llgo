@@ -42,6 +42,13 @@ func NumCPU() int {
 	return rtNumCPU()
 }
 
+var rtNumCgoCalls uint64
+
+// NumCgoCall returns the number of cgo calls made by the current process.
+func NumCgoCall() int64 {
+	return int64(rtAtomicLoadRelaxed64(&rtNumCgoCalls))
+}
+
 var rtProcsUpdating uint32 // Serializes concurrent GOMAXPROCS(n >= 1) updates (STW-safe)
 
 // rtHasAnyProcPin reports whether the calling collector M currently holds an
