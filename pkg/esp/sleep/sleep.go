@@ -1,0 +1,331 @@
+// Package sleep puts the ESP32-S31 into deep or light sleep and reports
+// which wakeup source ended the sleep.
+//
+// # What the two modes keep
+//
+//   - DeepSleep powers down the HP core, the digital top domain, the
+//     memories, the modem and the 40 MHz crystal. The LP domain (the PMU
+//     state machine, the LP timer and the LP GPIO pads) stays powered so a
+//     wakeup source can restart the chip. Waking from deep sleep resets
+//     the HP core: the program boots from the start again, and WakeCause
+//     reads the cause out of the PMU wakeup status register that survived
+//     the power cycle.
+//   - LightSleep stops the CPU and gates its clock while every power
+//     domain and the crystal stay up. RAM, the Go heap and the peripheral
+//     state are retained and execution resumes at the call site. The
+//     runtime's monotonic clock (SYSTIMER) is frozen while the CPU sleeps,
+//     so time spent in light sleep does not advance time.Now; the LP timer
+//     Ticks counter keeps running and tells the caller how long the sleep
+//     actually lasted.
+//
+// # Wakeup sources
+//
+//   - EnableTimer arms the LP timer's comparator 0 (RTC_TIMER) for a
+//     duration. It is a one-shot deadline re-armed by every sleep call, and
+//     it works in both modes.
+//   - EnableGPIO arms the PMU EXT1 wakeup on one or more LP GPIO pads
+//     (GPIO0..GPIO7, the RTC IO pads). Each pad wakes the chip when it
+//     reaches the requested level; the pad's pull resistor is configured
+//     against that level (wake-low gets a pull-up, wake-high a pull-down).
+//     It works in both modes.
+//
+// # Usage
+//
+//	if err := sleep.EnableTimer(5 * time.Second); err != nil { ... }
+//	cause := sleep.WakeCause() // after a deep-sleep wake, on the next boot
+//	if cause.Has(sleep.CauseTimer) { ... }
+//	sleep.DeepSleep() // does not return; waking resets the chip
+//
+//	sleep.EnableTimer(500 * time.Millisecond)
+//	if err := sleep.LightSleep(); err != nil { ... } // returns after wake
+package sleep
+
+import (
+	"time"
+
+	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+)
+
+// The package's internal error segment: 0x7501..0x750F, reserved for the
+// sleep binding's refusals. Refusals made in Go carry these codes on
+// Error.Code (the pkg/esp 0x75xx block is not shared with any other
+// package); codes forwarded from the hardware path are bare esp_err style
+// values.
+const (
+	errInvalidDuration = 0x7501
+	errInvalidPin      = 0x7502
+	errInvalidLevel    = 0x7503
+	errSleepRejected   = 0x7504
+
+	// errUnsupported is the honest-stub answer on builds without an S31
+	// register backend (see sleep_stub.go).
+	errUnsupported = 0x7F00
+)
+
+// The refusals this package makes itself. Init lazily builds them from a
+// package entry point rather than package init: llgo never invokes a
+// package's init, and the llgo var-initializer context does not execute
+// the cross-package call that constructs an esperr value.
+var (
+	// ErrInvalidDuration reports a timer duration outside
+	// [MinSleepDuration, MaxSleepDuration].
+	ErrInvalidDuration error
+	// ErrInvalidPin reports a GPIO wakeup pin outside [MinGPIOPin, MaxGPIOPin].
+	ErrInvalidPin error
+	// ErrInvalidLevel reports a wakeup level other than LevelLow/LevelHigh.
+	ErrInvalidLevel error
+	// ErrSleepRejected reports that the PMU refused the sleep request (a
+	// wakeup source was already asserted when a light sleep started).
+	ErrSleepRejected error
+)
+
+func initSentinels() {
+	if ErrInvalidDuration != nil {
+		return
+	}
+	ErrInvalidDuration = esperr.NewSentinel("esp/sleep: invalid timer duration", errInvalidDuration, "")
+	ErrInvalidPin = esperr.NewSentinel("esp/sleep: invalid wakeup pin", errInvalidPin, "")
+	ErrInvalidLevel = esperr.NewSentinel("esp/sleep: invalid wakeup level", errInvalidLevel, "")
+	ErrSleepRejected = esperr.NewSentinel("esp/sleep: sleep request rejected", errSleepRejected, "")
+}
+
+// errOf maps a backend result code to the package's error value (nil for
+// 0). The package's own refusal codes become the sentinels above; every
+// other code forwards as a bare esperr.Coded value so the raw code stays
+// inspectable.
+func errOf(code int32) error {
+	if code == 0 {
+		return nil
+	}
+	switch code {
+	case errInvalidDuration:
+		return ErrInvalidDuration
+	case errInvalidPin:
+		return ErrInvalidPin
+	case errInvalidLevel:
+		return ErrInvalidLevel
+	case errSleepRejected:
+		return ErrSleepRejected
+	}
+	return esperr.Coded(code, "")
+}
+
+// Sleep duration bounds. MinSleepDuration is the shortest deadline the
+// wakeup timer is armed for; MaxSleepDuration keeps the 48-bit LP timer
+// deadline and the tick conversion inside their ranges.
+const (
+	MinSleepDuration = time.Millisecond
+	MaxSleepDuration = 365 * 24 * time.Hour
+)
+
+// GPIO wakeup pin bounds. Only GPI0..GPIO7 (the RTC IO pads) have a
+// low-power path that works while the HP domain is powered down.
+const (
+	MinGPIOPin = 0
+	MaxGPIOPin = 7
+)
+
+// Level selects the pad level that triggers a GPIO wakeup.
+type Level uint8
+
+const (
+	LevelLow  Level = 0
+	LevelHigh Level = 1
+)
+
+// Cause is the set of wakeup sources reported by the PMU for the most
+// recent sleep. Its values are the PMU wakeup-enable bit positions
+// (pmu_bit_defs.h), so a Cause is both the hardware mask and the report.
+type Cause uint32
+
+const (
+	CauseNone  Cause = 0
+	CauseTimer Cause = 1 << 13 // PMU_RTC_TIMER_WAKEUP_EN
+	CauseGPIO  Cause = 1 << 12 // PMU_EXT1_WAKEUP_EN
+)
+
+// validCauseMask is the set of sources this package can arm and report.
+const validCauseMask = uint32(CauseTimer | CauseGPIO)
+
+// Has reports whether the wakeup set contains s.
+func (c Cause) Has(s Cause) bool { return c&s != 0 }
+
+// resetCauseDeepSleep is the HP core reset cause the S31 reports after a
+// deep-sleep wake (RESET_REASON_CORE_DEEP_SLEEP, reset_reasons.h:32).
+const resetCauseDeepSleep = 0x05
+
+// maxTimerTicks is the 48-bit LP timer comparator width.
+const maxTimerTicks = uint64(1)<<48 - 1
+
+// The configured wakeup sources and the state of the last sleep. The
+// source configuration stays armed until the caller disables it, so the
+// package can be called again without re-describing the same request.
+var (
+	timerArmed bool
+	timerDur   time.Duration
+	gpioMask   uint32
+	gpioLevel  uint32
+	lightSlept bool // the most recent sleep that ran was a light sleep
+)
+
+// EnableTimer arms the LP timer comparator 0 to end the next sleep after
+// d. The deadline is relative to the moment DeepSleep/LightSleep is
+// called, so the same duration can be reused for a loop of sleeps.
+// A second call replaces the previous duration.
+func EnableTimer(d time.Duration) error {
+	initSentinels()
+	if d < MinSleepDuration || d > MaxSleepDuration {
+		return errOf(errInvalidDuration)
+	}
+	timerArmed = true
+	timerDur = d
+	return nil
+}
+
+// DisableTimer disarms the timer wakeup source.
+func DisableTimer() {
+	timerArmed = false
+	timerDur = 0
+}
+
+// EnableGPIO arms the EXT1 wakeup on pin, waking when the pad reaches
+// level. Several pins can be armed at once (EnableGPIO per pin): the wake
+// condition is the OR of the armed pads, each against its own level. The
+// pad must be a low-power pad (GPIO0..GPIO7); the package configures its
+// pull resistor against the wake level, so an idle pad sits at the
+// opposite level and cannot wake the chip while awake.
+func EnableGPIO(pin int, level Level) error {
+	initSentinels()
+	if pin < MinGPIOPin || pin > MaxGPIOPin {
+		return errOf(errInvalidPin)
+	}
+	if level != LevelLow && level != LevelHigh {
+		return errOf(errInvalidLevel)
+	}
+	bit := uint32(1) << uint(pin)
+	gpioMask |= bit
+	if level == LevelHigh {
+		gpioLevel |= bit
+	} else {
+		gpioLevel &^= bit
+	}
+	return nil
+}
+
+// DisableGPIO disarms every GPIO wakeup pad.
+func DisableGPIO() {
+	gpioMask = 0
+	gpioLevel = 0
+}
+
+// DisableAll disarms every wakeup source.
+func DisableAll() {
+	DisableTimer()
+	DisableGPIO()
+}
+
+// wakeMask is the hardware wakeup-enable mask for the armed sources.
+func wakeMask() uint32 {
+	var m uint32
+	if timerArmed {
+		m |= uint32(CauseTimer)
+	}
+	if gpioMask != 0 {
+		m |= uint32(CauseGPIO)
+	}
+	return m
+}
+
+// timerTicks converts the armed duration to LP slow-clock ticks. It is
+// kept exact for the ranges the package accepts by splitting the
+// microsecond count so the hz multiply cannot overflow uint64.
+func timerTicks(hz uint32) uint64 {
+	if !timerArmed || hz == 0 {
+		return 0
+	}
+	us := uint64(timerDur / time.Microsecond)
+	sec := us / 1_000_000
+	rem := us % 1_000_000
+	ticks := sec*uint64(hz) + rem*uint64(hz)/1_000_000
+	if ticks == 0 {
+		ticks = 1
+	}
+	if ticks > maxTimerTicks {
+		ticks = maxTimerTicks
+	}
+	return ticks
+}
+
+// DeepSleep enters deep sleep with the armed wakeup sources. On success
+// the chip powers down and the call never returns: waking resets the HP
+// core and the program boots again. It returns only when the hardware
+// refuses the request, mapped to ErrSleepRejected.
+func DeepSleep() error {
+	initSentinels()
+	hz := hwSlowClockHz()
+	code := hwEnter(true, wakeMask(), timerTicks(hz), gpioMask, gpioLevel)
+	if code == 0 {
+		// A deep sleep that returned without a reset cannot happen on
+		// hardware; treat it as a refusal so callers do not continue
+		// believing the chip slept.
+		return ErrSleepRejected
+	}
+	return errOf(code)
+}
+
+// LightSleep enters light sleep with the armed wakeup sources and returns
+// after the wakeup source fires. RAM and peripheral state survive. A
+// wakeup source that is already asserted when the request is made rejects
+// the sleep instead: the call returns ErrSleepRejected without sleeping.
+func LightSleep() error {
+	initSentinels()
+	hz := hwSlowClockHz()
+	code := hwEnter(false, wakeMask(), timerTicks(hz), gpioMask, gpioLevel)
+	if code == 0 {
+		lightSlept = true
+		return nil
+	}
+	return errOf(code)
+}
+
+// WakeCause returns the wakeup sources of the most recent sleep. On a
+// normal cold boot (not a deep-sleep wake) it returns CauseNone. After a
+// deep-sleep wake it reads the PMU wakeup status register, which the LP
+// domain kept across the reset.
+func WakeCause() Cause {
+	return wakeCause(hwResetCause(), hwWakeupStatus(), lightSlept)
+}
+
+// wakeCause is the pure decision: only a deep-sleep reset (or a completed
+// light sleep in this run) makes the wakeup status meaningful; on any
+// other reset the PMU status is stale data and reports CauseNone.
+func wakeCause(resetCause, status uint32, light bool) Cause {
+	if resetCause != resetCauseDeepSleep && !light {
+		return CauseNone
+	}
+	return Cause(status) & Cause(validCauseMask)
+}
+
+// ResetCause returns the raw HP core reset cause code from the LP AON
+// clock/reset block (reset_reasons.h; 0x01 = power on, 0x05 = deep sleep).
+// It is a board-bring-up aid that the demo prints alongside WakeCause.
+func ResetCause() uint32 {
+	return hwResetCause()
+}
+
+// Ticks returns the current LP timer counter value (48-bit, LP slow clock
+// ticks). The counter keeps running through both sleep modes, so the
+// difference across a LightSleep measures the real sleep time even though
+// the CPU's monotonic clock is frozen.
+func Ticks() uint64 {
+	return hwTicks()
+}
+
+// SlowClockHz returns the calibrated LP slow clock frequency the sleep
+// deadlines are converted with. The S31's slow clock is the internal
+// RC_SLOW oscillator (nominal ~136 kHz); the backend measures it once
+// against the runtime clock so a timer deadline is as accurate as the RC
+// allows.
+func SlowClockHz() uint32 {
+	return hwSlowClockHz()
+}

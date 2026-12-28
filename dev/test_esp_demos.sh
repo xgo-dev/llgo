@@ -32,6 +32,7 @@ demos=(
 	esp-espnow-s31:esp32s31-f-flash
 	esp-baremetal-periph:esp32s31
 	esp-periph-s31:esp32s31-flash
+	esp-sleep-s31:esp32s31-flash
 	esp-init-smoke:esp32s31
 	esp-wifi-c3:esp32c3-flash
 	esp-apclient-c3:esp32c3-flash

@@ -1,0 +1,179 @@
+//go:build esp32s31
+
+// Host checks for the S31 sleep register table (the file carries only the
+// chip tag, so a hosted `go test -tags esp32s31` compiles it). Every
+// expected value is cross-checked against the IDF headers cited in
+// sleep_regs_esp32s31.go.
+package sleep
+
+import "testing"
+
+func TestSleepRegisterBases(t *testing.T) {
+	checks := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"PMU", slPmuBase, 0x20704000},
+		{"LP_SYS", slLpSysBase, 0x20700000},
+		{"LP_AONCLKRST", slLpAonClkBase, 0x20701000},
+		{"LP_PERICLKRST", slLpPeriClk, 0x20710000},
+		{"LP_IO_MUX", slLpIOmuxBase, 0x20712000},
+		{"LP_GPIO", slLpGpioBase, 0x20713000},
+		{"RTC_TIMER", slRtcTimerBase, 0x20800000},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Fatalf("%s base = %#x, want %#x", c.name, c.got, c.want)
+		}
+	}
+}
+
+func TestSleepPmuOffsets(t *testing.T) {
+	checks := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"HP_ACTIVE_ICG_MODEM", slHpActiveIcgModemOff, 0x14},
+		{"HP_ACTIVE_HP_SYS_CNTL", slHpActiveSysCntlOff, 0x18},
+		{"HP_ACTIVE_BIAS", slHpActiveBiasOff, 0x20},
+		{"HP_ACTIVE_SYSCLK", slHpActiveSysclkOff, 0x30},
+		{"HP_SLEEP_DIG_POWER", slPmuHpSleepDigPowerOff, 0x80},
+		{"HP_SLEEP_ICG_HP_FUNC", slPmuHpSleepIcgFuncOff, 0x84},
+		{"HP_SLEEP_ICG_HP_APB", slPmuHpSleepIcgApbOff, 0x88},
+		{"HP_SLEEP_ICG_HP_FUNC1", slPmuHpSleepIcgFunc1Off, 0x8c},
+		{"HP_SLEEP_ICG_HP_APB1", slPmuHpSleepIcgApb1Off, 0x90},
+		{"HP_SLEEP_ICG_MODEM", slPmuHpSleepIcgModemOff, 0x94},
+		{"HP_SLEEP_HP_SYS_CNTL", slPmuHpSleepSysCntlOff, 0x98},
+		{"HP_SLEEP_HP_CK_POWER", slPmuHpSleepClkPowerOff, 0x9c},
+		{"HP_SLEEP_BIAS", slPmuHpSleepBiasOff, 0xa0},
+		{"HP_SLEEP_SYSCLK", slPmuHpSleepSysclkOff, 0xb0},
+		{"HP_SLEEP_HP_REGULATOR0", slPmuHpSleepReg0Off, 0xb4},
+		{"HP_SLEEP_HP_REGULATOR1", slPmuHpSleepReg1Off, 0xb8},
+		{"HP_SLEEP_XTAL", slPmuHpSleepXtalOff, 0xbc},
+		{"HP_SLEEP_LP_DIG_POWER", slPmuHpSleepLpDigPowerOff, 0xcc},
+		{"HP_SLEEP_LP_CK_POWER", slPmuHpSleepLpClkPowerOff, 0xd0},
+		{"LP_SLEEP_LP_REGULATOR0", slPmuLpSleepReg0Off, 0xd8},
+		{"LP_SLEEP_LP_REGULATOR1", slPmuLpSleepReg1Off, 0xdc},
+		{"LP_SLEEP_XTAL", slPmuLpSleepXtalOff, 0xe0},
+		{"LP_SLEEP_LP_DIG_POWER", slPmuLpSleepDigPowerOff, 0xe4},
+		{"LP_SLEEP_LP_CK_POWER", slPmuLpSleepClkPowerOff, 0xe8},
+		{"LP_SLEEP_BIAS", slPmuLpSleepBiasOff, 0xec},
+		{"POWER_WAIT_TIMER0", slPmuPowerWaitTimer0Off, 0x114},
+		{"POWER_WAIT_TIMER1", slPmuPowerWaitTimer1Off, 0x118},
+		{"POWER_WAIT_TIMER2", slPmuPowerWaitTimer2Off, 0x11c},
+		{"POWER_PD_MEM_CNTL", slPmuPowerMemCntlOff, 0x13c},
+		{"POWER_PD_MEM_MASK", slPmuPowerMemMaskOff, 0x140},
+		{"POWER_CK_WAIT_CNTL", slPmuPowerClkWaitOff, 0x14c},
+		{"SLP_WAKEUP_CNTL0", slPmuSlpWakeupCntl0Off, 0x150},
+		{"SLP_WAKEUP_CNTL1", slPmuSlpWakeupCntl1Off, 0x154},
+		{"SLP_WAKEUP_CNTL2", slPmuSlpWakeupCntl2Off, 0x158},
+		{"SLP_WAKEUP_CNTL3", slPmuSlpWakeupCntl3Off, 0x15c},
+		{"SLP_WAKEUP_CNTL4", slPmuSlpWakeupCntl4Off, 0x160},
+		{"SLP_WAKEUP_CNTL5", slPmuSlpWakeupCntl5Off, 0x164},
+		{"SLP_WAKEUP_CNTL7", slPmuSlpWakeupCntl7Off, 0x16c},
+		{"SLP_WAKEUP_STATUS0", slPmuSlpWakeupStatusOff, 0x170},
+		{"INT_RAW", slPmuIntRawOff, 0x18c},
+		{"INT_CLR", slPmuIntClrOff, 0x198},
+		{"EXT_WAKEUP_LV", slPmuExtWakeupLvOff, 0x1f0},
+		{"EXT_WAKEUP_SEL", slPmuExtWakeupSelOff, 0x1f4},
+		{"EXT_WAKEUP_ST", slPmuExtWakeupStOff, 0x1f8},
+		{"EXT_WAKEUP_CNTL", slPmuExtWakeupCntlOff, 0x1fc},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Fatalf("%s offset = %#x, want %#x", c.name, c.got, c.want)
+		}
+	}
+}
+
+func TestSleepPmuFieldsAndValues(t *testing.T) {
+	checks := []struct {
+		name string
+		got  uint32
+		want uint32
+	}{
+		{"HP_SLEEP_DIG_POWER deep", slHpSleepDigPowerDeep, 0xF8300000},
+		{"HP_SLEEP_HP_CK_POWER", slHpSleepClkPower, 0x00300000},
+		{"HP_SLEEP_SYSCLK", slHpSleepSysClk, 0x30000000},
+		{"HP_SLEEP_HP_SYS_CNTL deep", slHpSleepSysCntlDeep, 0x36000000},
+		{"HP_SLEEP_HP_SYS_CNTL light", slHpSleepSysCntlLight, 0x38800000},
+		{"HP_SLEEP_BIAS deep", slHpSleepBiasDeep, 0xC0000000},
+		{"HP_SLEEP_HP_REGULATOR0 light", slHpSleepReg0Light, 0xD0040000},
+		{"HP_SLEEP_XTAL light", slHpSleepXtalLight, 0x80000000},
+		{"LP_SLEEP_BIAS deep", slLpSleepBiasDeep, 0xF0000000},
+		{"LP_SLEEP_LP_REGULATOR0 deep", slLpSleepReg0Deep, 0xB8400000},
+		{"LP_SLEEP_LP_REGULATOR0 light", slLpSleepReg0Light, 0x60400000},
+		{"LP_SLEEP_LP_DIG_POWER deep", slLpSleepDigPowerDeep, 0x80000000},
+		{"LP clock all on", slLpClkAllOn, 0x70000000},
+		{"memory keep-on mask", slMemMaskKeepOn, 0xFFFFE000},
+		{"wakeup interrupt bits", slIntWakeup | slIntReject | slIntSw, 0xE0000000},
+		{"sleep request bits", slSleepReq | slSlpRejectEn, 0xC0000000},
+		{"sleep protect mode", slSleepProtectHpLp, 0x00020000},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Fatalf("%s = %#x, want %#x", c.name, c.got, c.want)
+		}
+	}
+}
+
+func TestSleepWakeSourceBits(t *testing.T) {
+	// The cause values are the PMU wakeup-enable bits
+	// (pmu_bit_defs.h: PMU_EXT1_WAKEUP_EN BIT(12),
+	// PMU_RTC_TIMER_WAKEUP_EN BIT(13)).
+	if CauseGPIO != 1<<12 {
+		t.Fatalf("CauseGPIO = %#x, want BIT(12)", CauseGPIO)
+	}
+	if CauseTimer != 1<<13 {
+		t.Fatalf("CauseTimer = %#x, want BIT(13)", CauseTimer)
+	}
+	if validCauseMask != (1<<12)|(1<<13) {
+		t.Fatalf("validCauseMask = %#x", validCauseMask)
+	}
+}
+
+func TestSleepLowPowerRegisters(t *testing.T) {
+	checks := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"LP_STORE8", slLpSysStore8Off, 0x4c},
+		{"LP_SYS PADCTRL", slLpSysPadctrlOff, 0x1c4},
+		{"LP_AONCLKRST reset cause", slLpAonResetCauseOff, 0x30},
+		{"LP_PERICLKRST IOMUX_CTRL", slLpPeriIomuxCtrlOff, 0x34},
+		{"LP_GPIO CLOCK_GATE", slLpGpioClkGateOff, 0x3f8},
+		{"LP_GPIO FUNC0_OUT_SEL", slLpGpioFuncOutSel, 0x2b0},
+		{"RTC_TIMER TAR0_LOW", slRtcTimerTar0LowOff, 0x0},
+		{"RTC_TIMER TAR0_HIGH", slRtcTimerTar0HighOff, 0x4},
+		{"RTC_TIMER UPDATE", slRtcTimerUpdateOff, 0x10},
+		{"RTC_TIMER BUF0_LOW", slRtcTimerBuf0LowOff, 0x14},
+		{"RTC_TIMER BUF0_HIGH", slRtcTimerBuf0HighOff, 0x18},
+		{"RTC_TIMER INT_CLR", slRtcTimerIntClrOff, 0x34},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Fatalf("%s offset = %#x, want %#x", c.name, c.got, c.want)
+		}
+	}
+	if slLpIomuxMcuWpu != 1<<3 || slLpIomuxMcuIe != 1<<4 || slLpIomuxSlpSel != 1<<1 {
+		t.Fatalf("LP IO MUX pad bits drifted")
+	}
+	if slLpIomuxMcuSelLP != 1<<12 || slLpIomuxMcuSelMsk != 7<<12 || slLpIomuxFunIe != 1<<9 {
+		t.Fatalf("LP IO MUX function bits drifted")
+	}
+	if slLpSysPadMuxSel != 0xFF || slLpSysPadHoldBase != 8 {
+		t.Fatalf("LP_SYS PADCTRL fields drifted")
+	}
+	if slRtcTimerTarEn != 1<<31 || slRtcTimerWakeupClr != 1<<31 || slRtcTimerUpdateMain != 1<<27 {
+		t.Fatalf("RTC_TIMER field bits drifted")
+	}
+	if slSlowHzNominal != 136000 || slFastHzXtal != 40_000_000 || slFastHzRC != 17_500_000 {
+		t.Fatalf("clock constants drifted")
+	}
+	if slLpAonResetCauseSh != 1 || slLpAonResetCauseMsk != 0x3F<<1 {
+		t.Fatalf("reset cause field drifted")
+	}
+}
