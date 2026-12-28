@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/types"
 )
 
@@ -368,9 +369,10 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 	}
 
 	// Unwrap nested non-panicking, representation-preserving conversions
-	// (pointer/unsafe.Pointer/integer/same-ABI func). Never strip slice-to-
-	// array-pointer conversions like (*[1]int)([]int(nil)), which must panic
-	// at runtime when len(s) < N.
+	// (pointer/unsafe.Pointer/pointer-width integer/same-ABI func). Never strip
+	// slice-to-array-pointer conversions (which may panic), narrowing integer
+	// conversions (which truncate address bits), or Go-to-native callback
+	// conversions (which require hasCCallback tracking and a trampoline).
 	inner := expr
 	for {
 		call, ok := inner.(*ast.CallExpr)
@@ -386,20 +388,38 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		if !ok || atv.Type == nil {
 			break
 		}
+		if atv.Value != nil {
+			inner = arg
+			break
+		}
 		if !atv.IsNil() {
 			argU := gotypes.Unalias(atv.Type).Underlying()
 			if k == TypeFunc {
 				if _, isSig := argU.(*gotypes.Signature); !isSig {
-					break
+					return nil, nil, false
 				}
-				if b.tpkg != nil && b.tpkg.Type(atv.Type).IsNativeFunc() != t.IsNativeFunc() {
-					break
+				if b.tpkg != nil {
+					argT := b.tpkg.Type(atv.Type)
+					if argT.IsNativeFunc() != t.IsNativeFunc() || argT.CallConv() != t.CallConv() {
+						return nil, nil, false
+					}
 				}
 			} else {
+				dstT := b.pkg.Type(b.types.lower(ftv.Type))
+				if isIntKind(dstT.Kind()) && dstT.Size() < b.pkg.AddrSize() {
+					return nil, nil, false
+				}
 				switch bu := argU.(type) {
 				case *gotypes.Pointer:
 				case *gotypes.Basic:
-					if bu.Kind() != gotypes.UnsafePointer && bu.Info()&gotypes.IsInteger == 0 {
+					if bu.Kind() == gotypes.UnsafePointer {
+						// Representation-preserving pointer conversion.
+					} else if bu.Info()&gotypes.IsInteger != 0 {
+						argT := b.pkg.Type(b.types.lower(atv.Type))
+						if argT.Size() < b.pkg.AddrSize() {
+							return nil, nil, false
+						}
+					} else {
 						return nil, nil, false
 					}
 				default:
@@ -425,7 +445,10 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		return e.encodeGoFuncVal(inner, t)
 	}
 
-	// Native C function pointer (//llgo:cdecl func() / ISR handler).
+	// Native C function pointer (//llgo:cdecl or //llgo:stdcall ISR handler /
+	// external native symbol). Only fold directly when fn itself already has
+	// the exact target native CallConv; ordinary Go funcs must decline static
+	// folding so emitAssignConvert marks hasCCallback and emits a trampoline.
 	if k == TypeFunc && t.IsNativeFunc() {
 		var fn *gotypes.Func
 		switch x := inner.(type) {
@@ -435,8 +458,14 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 			fn, _ = b.info.Uses[x.Sel].(*gotypes.Func)
 		}
 		if fn != nil {
-			sym := b.funcSym(fn)
-			return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
+			if obj := b.lookupObject(fn); obj != nil {
+				if ls, ok := obj.LinkSpec(); ok {
+					if srcCC, ok := directive.CallConvFromLinkOrigin(ls.Origin); ok && srcCC == t.CallConv() {
+						sym := b.funcSym(fn)
+						return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
+					}
+				}
+			}
 		}
 		return nil, nil, false
 	}

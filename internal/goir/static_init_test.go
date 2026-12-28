@@ -639,7 +639,7 @@ func SparseStruct() Sparse {
 		}
 	}
 
-	// P2 #12: Sparse struct (32 initialized bytes out of 512 KiB) must not emit huge template.
+	// Sparse struct (32 initialized bytes out of 512 KiB) must not emit huge template.
 	if hasLitGlobalAddr("SparseStruct") || hasOp("SparseStruct", goir.OpMemCopy) {
 		t.Fatal("SparseStruct must not emit static template for sparse 512 KiB struct")
 	}
@@ -647,6 +647,99 @@ func SparseStruct() Sparse {
 		g := pkg.Global(gi)
 		if g.DataLen() > 64<<10 {
 			t.Fatalf("unexpected oversized static template global %s (%d bytes)", g.Sym, g.DataLen())
+		}
+	}
+}
+
+func TestStaticLitCallbackAndNarrowAddrCastRegressions(t *testing.T) {
+	const src = `package litcb
+
+import "unsafe"
+
+//llgo:cdecl
+type CCb func(int) int
+
+func goCb(x int) int { return x + 1 }
+
+var anchor int
+
+func MakeCallbacks() []CCb {
+	return []CCb{goCb, goCb, goCb, goCb}
+}
+
+func NarrowAddrCast() [4]uintptr {
+	return [4]uintptr{uintptr(uint8(uintptr(unsafe.Pointer(&anchor)))), 0, 0, 0}
+}
+`
+	pkg := buildGoIRPkgFromSrc(t, "example.com/litcb", src)
+
+	if !pkg.Summary().HasCCallback {
+		t.Fatal("MakeCallbacks must mark HasCCallback=true instead of folding Go func directly into native callback slice")
+	}
+	fnCB := pkg.Func("example.com/litcb.MakeCallbacks")
+	sawConvert := false
+	for bi := range fnCB.NumBlocks() {
+		b := fnCB.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpMemCopy {
+				t.Fatalf("MakeCallbacks must not fold Go-to-native callbacks into static OpMemCopy:\n%s", fnCB.String())
+			}
+			if v.Op() == goir.OpConvert {
+				sawConvert = true
+			}
+		}
+	}
+	if !sawConvert {
+		t.Fatalf("MakeCallbacks must emit OpConvert for Go-to-native callback trampoline:\n%s", fnCB.String())
+	}
+
+	// Also verify //llgo:stdcall on Windows declines static folding and marks HasCCallback.
+	winSpec, err := target.Resolve("windows", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const winSrc = `package wincb
+
+//llgo:stdcall
+type WinCb func(int) int
+
+func goCb(x int) int { return x + 1 }
+
+func MakeWinCallbacks() []WinCb {
+	return []WinCb{goCb, goCb, goCb, goCb}
+}
+`
+	winPkg := buildFromSource(t, "example.com/wincb", winSrc, winSpec, directive.ScopeUser, nil, nil)
+	if !winPkg.Summary().HasCCallback {
+		t.Fatal("MakeWinCallbacks must mark HasCCallback=true for //llgo:stdcall callback slice")
+	}
+	fnWinCB := winPkg.Func("example.com/wincb.MakeWinCallbacks")
+	for bi := range fnWinCB.NumBlocks() {
+		b := fnWinCB.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpMemCopy {
+				t.Fatalf("MakeWinCallbacks must not fold //llgo:stdcall Go callbacks into static OpMemCopy:\n%s", fnWinCB.String())
+			}
+		}
+	}
+
+	fnNarrow := pkg.Func("example.com/litcb.NarrowAddrCast")
+	for bi := range fnNarrow.NumBlocks() {
+		b := fnNarrow.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpGlobalAddr && strings.Contains(v.SymName(), ".$lit.") {
+				t.Fatalf("NarrowAddrCast must not fold narrowing uint8 address cast into static $lit template:\n%s", fnNarrow.String())
+			}
+		}
+	}
+	for gi := range pkg.NumGlobals() {
+		g := pkg.Global(gi)
+		for ri := range g.RelocsLen() {
+			if g.Reloc(ri).Sym == "example.com/litcb.anchor" {
+				t.Fatalf("global %s must not relocate full address of anchor through narrowing uint8 cast", g.Sym)
+			}
 		}
 	}
 }

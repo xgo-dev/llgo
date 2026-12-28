@@ -22,6 +22,8 @@ func TestE2E_StaticLitSoundness(t *testing.T) {
 	writeTestFile(t, modDir, "go.mod", "module example.com/litsound\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", `package main
 
+import "unsafe"
+
 type WithBlank struct {
 	_ int
 	A int
@@ -37,6 +39,7 @@ func bump() int {
 }
 
 var z struct{}
+var narrowTarget int
 
 func main() {
 	s1 := WithBlank{bump(), 1, 2, 3}
@@ -82,6 +85,12 @@ func main() {
 	zs := []*struct{}{&z, &z, &z, &z}
 	if &z != zs[0] || zs[0] != zs[3] {
 		panic("zero-sized global pointer identity mismatch")
+	}
+
+	narrow := [4]uintptr{uintptr(uint8(uintptr(unsafe.Pointer(&narrowTarget)))), 0, 0, 0}
+	wantNarrow := uintptr(uint8(uintptr(unsafe.Pointer(&narrowTarget))))
+	if narrow[0] != wantNarrow || narrow[0] >= 256 {
+		panic("narrowing uint8 address cast not preserved")
 	}
 
 	println("ok")

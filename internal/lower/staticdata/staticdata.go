@@ -302,6 +302,9 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	if align == 0 {
 		align = int32(pt.Align())
 	}
+	if g.Sym == "runtime.rtNumCgoCalls" && align < 8 {
+		align = 8
+	}
 	linkage := b.globalLinkage(g.Sym, len(data) > 0 || len(relocs) > 0, g.Const, g.Internal)
 	vis := b.symVis()
 	if g.Internal {

@@ -281,7 +281,7 @@ func TestUsesMemProfileReachabilityAndConservatism(t *testing.T) {
 
 func TestUsesNumCgoCallReachabilityAndSliceHash(t *testing.T) {
 	salt := sha256.Sum256([]byte("numcgocall-test-salt"))
-	opts := PlanOptions{EntryID: "main", BuildConfigSalt: salt}
+	opts := PlanOptions{EntryID: "main", BuildConfigSalt: salt, KeepAllSafeStd: []string{"fmt"}}
 	rtSum := &goir.RawSummary{
 		PkgPath: "runtime",
 		Funcs: []goir.FuncSummary{
@@ -344,7 +344,11 @@ func TestUsesNumCgoCallReachabilityAndSliceHash(t *testing.T) {
 	if fPlain.SliceHash("example.com/cdep") == fCount.SliceHash("example.com/cdep") {
 		t.Fatal("non-shared user package SliceHash must flip when UsesNumCgoCall changes")
 	}
-	if fPlain.IsSharedStdPkg("fmt") && fPlain.SliceHash("fmt") != fCount.SliceHash("fmt") {
+	if !fPlain.IsSharedStdPkg("fmt") || !fCount.IsSharedStdPkg("fmt") {
+		t.Fatalf("expected fmt to be marked shared stdlib in both analyses: plain=%v count=%v",
+			fPlain.IsSharedStdPkg("fmt"), fCount.IsSharedStdPkg("fmt"))
+	}
+	if fPlain.SliceHash("fmt") != fCount.SliceHash("fmt") {
 		t.Fatal("shared stdlib package SliceHash must remain stable when UsesNumCgoCall flips")
 	}
 

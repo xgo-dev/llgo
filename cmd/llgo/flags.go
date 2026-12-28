@@ -4,17 +4,64 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/wasmworkers"
 	"github.com/xgo-dev/llgo/target"
 )
+
+type optFlagState struct {
+	active []build.OptLevel
+}
+
+func (s *optFlagState) set(level build.OptLevel, on bool) {
+	s.active = slices.DeleteFunc(s.active, func(v build.OptLevel) bool { return v == level })
+	if on {
+		s.active = append(s.active, level)
+	}
+}
+
+func (s *optFlagState) hasExplicit() bool {
+	return len(s.active) > 0
+}
+
+func (s *optFlagState) selected() (build.OptLevel, bool) {
+	if len(s.active) == 0 {
+		return build.OptO0, false
+	}
+	return s.active[len(s.active)-1], true
+}
+
+func (s *optFlagState) bind(fs *flag.FlagSet, usageSuffix string) {
+	for _, spec := range []struct {
+		name  string
+		level build.OptLevel
+	}{
+		{"O0", build.OptO0},
+		{"O1", build.OptO1},
+		{"O2", build.OptO2},
+		{"O3", build.OptO3},
+		{"Os", build.OptOs},
+		{"Oz", build.OptOz},
+	} {
+		lvl := spec.level
+		usage := "optimization level " + spec.name
+		if usageSuffix != "" {
+			usage += " " + usageSuffix
+		}
+		fs.BoolFunc(spec.name, usage, func(v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			s.set(lvl, b)
+			return nil
+		})
+	}
+}
 
 type multiStringFlag []string
 
@@ -28,14 +75,7 @@ type cliFlags struct {
 	dir                 string
 	output              string
 	forceRebuild        bool
-	optO0               bool
-	optO1               bool
-	optO2               bool
-	optO3               bool
-	optOs               bool
-	optOz               bool
-	optSelected         bool
-	optVal              build.OptLevel
+	opt                 optFlagState
 	gcflags             multiStringFlag
 	ldflags             multiStringFlag
 	pclntab             string
@@ -94,94 +134,29 @@ type cliFlags struct {
 }
 
 func (f *cliFlags) optLevel() build.OptLevel {
-	return f.resolveOptLevel(nil, strings.TrimSpace(f.pgo), f.dir, "")
+	return f.resolveOptLevel(nil, strings.TrimSpace(f.pgo))
 }
 
 func (f *cliFlags) hasExplicitOpt() bool {
-	return f.optSelected || f.optO3 || f.optO2 || f.optO1 || f.optOs || f.optOz || f.optO0
+	return f.opt.hasExplicit()
 }
 
-func (f *cliFlags) resolveOptLevel(spec *target.Spec, pgoProfile, dir, mainDir string) build.OptLevel {
-	if f.optSelected {
-		return f.optVal
-	}
-	switch {
-	case f.optO3:
-		return build.OptO3
-	case f.optO2:
-		return build.OptO2
-	case f.optO1:
-		return build.OptO1
-	case f.optOs:
-		return build.OptOs
-	case f.optOz:
-		return build.OptOz
-	case f.optO0:
-		return build.OptO0
+func (f *cliFlags) resolveOptLevel(spec *target.Spec, pgoProfile string) build.OptLevel {
+	if lvl, ok := f.opt.selected(); ok {
+		return lvl
 	}
 	if spec != nil && (spec.IsBareMetal() || spec.IsWasm()) {
 		return build.OptOz
 	}
 	lto := strings.ToLower(strings.TrimSpace(f.lto))
-	pgoOn := false
-	if p := strings.TrimSpace(pgoProfile); p != "" && !strings.EqualFold(p, "off") {
-		if strings.EqualFold(p, "auto") {
-			_, pgoOn, _ = pgo.ResolvePath(p, dir, mainDir)
-		} else {
-			pgoOn = true
-		}
-	}
+	p := strings.TrimSpace(pgoProfile)
+	explicitPGO := p != "" && !strings.EqualFold(p, "off") && !strings.EqualFold(p, "auto")
 	llvmPGO := strings.TrimSpace(f.llvmPGO)
 	llvmPGOOn := llvmPGO != "" && !strings.EqualFold(llvmPGO, "off")
-	if lto == "thin" || lto == "full" || pgoOn || llvmPGOOn {
+	if lto == "thin" || lto == "full" || explicitPGO || llvmPGOOn {
 		return build.OptO2
 	}
 	return build.OptOs
-}
-
-func (f *cliFlags) applyPatternPGOOpt(cfg *build.Config, dir string, patterns []string) {
-	if cfg == nil || f.hasExplicitOpt() || !strings.EqualFold(strings.TrimSpace(cfg.PGOProfile), "auto") {
-		return
-	}
-	cfg.OptLevel = f.resolveOptLevel(cfg.Target, cfg.PGOProfile, dir, inferMainPkgDir(dir, patterns))
-}
-
-func inferMainPkgDir(workDir string, patterns []string) string {
-	if len(patterns) == 0 {
-		return workDir
-	}
-	p := strings.TrimSpace(patterns[0])
-	if p == "" || strings.Contains(p, "...") {
-		return workDir
-	}
-	if strings.HasSuffix(p, ".go") {
-		p = filepath.Dir(p)
-	}
-	if !filepath.IsAbs(p) && strings.TrimSpace(workDir) != "" {
-		p = filepath.Join(workDir, p)
-	}
-	if st, err := os.Stat(p); err == nil && st.IsDir() {
-		return p
-	}
-	return workDir
-}
-
-func (f *cliFlags) bindOptFlag(fs *flag.FlagSet, field *bool, name string, level build.OptLevel, usage string) {
-	fs.BoolFunc(name, usage, func(v string) error {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return err
-		}
-		*field = b
-		if b {
-			f.optSelected = true
-			f.optVal = level
-		} else if f.optSelected && f.optVal == level {
-			f.optSelected = false
-			f.optVal = build.OptO0
-		}
-		return nil
-	})
 }
 
 // gcFlagsDisableOpt parses Go-compatible -gcflags="[pattern=]arg list" entries
@@ -272,12 +247,7 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 		fs.StringVar(&f.output, "o", "", "output file path")
 	}
 	fs.BoolVar(&f.forceRebuild, "a", false, "force rebuilding of packages that are already up-to-date")
-	f.bindOptFlag(fs, &f.optO0, "O0", build.OptO0, "optimization level O0")
-	f.bindOptFlag(fs, &f.optO1, "O1", build.OptO1, "optimization level O1")
-	f.bindOptFlag(fs, &f.optO2, "O2", build.OptO2, "optimization level O2")
-	f.bindOptFlag(fs, &f.optO3, "O3", build.OptO3, "optimization level O3")
-	f.bindOptFlag(fs, &f.optOs, "Os", build.OptOs, "optimization level Os")
-	f.bindOptFlag(fs, &f.optOz, "Oz", build.OptOz, "optimization level Oz")
+	f.opt.bind(fs, "")
 	fs.Var(&f.gcflags, "gcflags", "Go compiler flags (honors -N, -l=1, and -lang=go1.XX; ignores other gc-specific flags)")
 	fs.Var(&f.ldflags, "ldflags", "linker flags (e.g. -X pkg.Var=val, -s, -w, -extld, -extldflags, -compressdwarf)")
 	fs.StringVar(&f.pclntab, "pclntab", "embedded", "PCLN metadata mode: embedded, external, or none")
@@ -510,7 +480,8 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 		Target:           spec,
 		Mode:             mode,
 		CRTMode:          crtMode,
-		OptLevel:         f.resolveOptLevel(spec, pgoProfile, dir, ""),
+		OptLevel:         f.resolveOptLevel(spec, pgoProfile),
+		OptLevelAutoPGO:  !f.hasExplicitOpt(),
 		LTO:              f.lto,
 		CoroMode:         coroMode,
 		GCProfile:        gcProfile,

@@ -198,7 +198,7 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 		var irText string
 		if isReflectMakeFuncFile(cfg.PkgPath, funcSyms) {
 			irText = emitReflectMakeFuncIR(triple, cfg.Target, funcSyms)
-		} else if isWasmBytealgIndexByteFile(cfg.PkgPath, cfg.Target, funcSyms) {
+		} else if isWasmBytealgIndexByteFile(cfg.PkgPath, cfg.Target, funcSyms, globalSyms) {
 			irText = emitWasmBytealgIndexByteIR(triple, cfg.Target, funcSyms)
 		} else {
 			hasLinuxRawVfork := stripLinuxRawVforkSyscall(cfg.PkgPath, cfg.Target, parsed, resolveSym)

@@ -102,6 +102,7 @@ type preparedBuild struct {
 	pgoProfile         *pgo.Profile
 	pgoDigest          [32]byte
 	pgoUnbind          func()
+	optLevel           build.OptLevel
 	diags              []diag.Diagnostic
 	cguRequiresRuntime bool
 	gcDepIdxOnce       sync.Once
@@ -176,6 +177,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
+	cfg.OptLevel = effectiveAutoPGOOptLevel(cfg, spec, pgoProf)
 	keepPGO := false
 	defer func() {
 		if !keepPGO {
@@ -391,6 +393,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		l2ByPkg:          l2ByPkg,
 		transDepsByPkg:   transDepsByPkg,
 		ldSpec:           ldSpec,
+		optLevel:         cfg.OptLevel,
 		diags:            allDiags,
 	}
 

@@ -245,3 +245,58 @@ TEXT <DOT>typedCaller(SB), NOSPLIT, $0-16
 		t.Fatalf("expected external tail target to inherit typedCaller signature %q, got IR:\n%s", want, unit.Files[0].IR)
 	}
 }
+
+func TestCollectFileSigs_FixedPointTailBranchChain(t *testing.T) {
+	// Untyped helper H1 -> H2 appears BEFORE typed wrapper W -> H1.
+	// Fixed-point propagation must infer BOTH H1 and H2 from W.
+	src := strings.ReplaceAll(`TEXT <DOT>h1(SB), NOSPLIT, $0-16
+	B <DOT>h2(SB)
+
+TEXT <DOT>h2(SB), NOSPLIT, $0-16
+	MOVD x+0(FP), R0
+	MOVD R0, ret+8(FP)
+	RET
+
+TEXT <DOT>wrapper(SB), NOSPLIT, $0-16
+	B <DOT>h1(SB)
+`, "<DOT>", "\u00b7")
+	parsed, err := p9ir.Parse(p9ir.ArchARM64, src)
+	if err != nil {
+		t.Fatalf("p9ir.Parse: %v", err)
+	}
+	wSig := FuncSig{
+		Params:  []Slot{{Name: "x", Kind: SlotI64, Offset: 0, HasOffset: true}},
+		Results: []Slot{{Name: "ret", Kind: SlotI64, Offset: 8, HasOffset: true}},
+	}
+	cfgSigs := map[string]FuncSig{"example.com/chain.wrapper": wSig}
+	baseSigs := map[string]p9ir.FuncSig{
+		"example.com/chain.wrapper": toP9IRFuncSig("example.com/chain.wrapper", wSig, 8),
+	}
+	resolveSym := func(raw string) string {
+		sym, _, _ := CanonicalSym("example.com/chain", raw)
+		return sym
+	}
+	fileSigs, _ := collectFileSigs(p9ir.ArchARM64, "example.com/chain", parsed, 8, cfgSigs, baseSigs, nil, resolveSym)
+	for _, wantSym := range []string{"example.com/chain.h1", "example.com/chain.h2"} {
+		got, ok := fileSigs[wantSym]
+		if !ok || len(got.Args) != 1 || got.Args[0] != p9ir.I64 || got.Ret != p9ir.I64 {
+			t.Fatalf("%s sig = %+v (ok=%v), want args=[i64] ret=i64", wantSym, got, ok)
+		}
+	}
+}
+
+func TestIsWasmBytealgIndexByteFile_PreservesExtraDefs(t *testing.T) {
+	wasmSpec := &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}
+	if !isWasmBytealgIndexByteFile("internal/bytealg", wasmSpec,
+		[]string{"internal/bytealg.IndexByte", "internal/bytealg.IndexByteString", "memchr"}, nil) {
+		t.Fatal("expected standard indexbyte_wasm.s symbols to match")
+	}
+	if isWasmBytealgIndexByteFile("internal/bytealg", wasmSpec,
+		[]string{"internal/bytealg.IndexByte", "internal/bytealg.ExtraHelper"}, nil) {
+		t.Fatal("must not replace wasm assembly file containing extra TEXT symbol")
+	}
+	if isWasmBytealgIndexByteFile("internal/bytealg", wasmSpec,
+		[]string{"internal/bytealg.IndexByte"}, []string{"internal/bytealg.extraTable"}) {
+		t.Fatal("must not replace wasm assembly file containing GLOBL/DATA symbol")
+	}
+}

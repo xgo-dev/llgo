@@ -338,6 +338,7 @@ func (d *Driver) buildWithGraph(
 	if prepared.pgoUnbind != nil {
 		defer prepared.pgoUnbind()
 	}
+	cfg.OptLevel = prepared.optLevel
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, false); err != nil {
 		return nil, metrics, err
 	}
@@ -679,6 +680,7 @@ func (d *Driver) InspectPackages(
 	if prepared.pgoUnbind != nil {
 		defer prepared.pgoUnbind()
 	}
+	cfg.OptLevel = prepared.optLevel
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, true); err != nil {
 		return nil, metrics, err
 	}

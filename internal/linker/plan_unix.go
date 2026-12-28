@@ -78,12 +78,12 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 			args = append(args, "-map", cfg.MapFile)
 		}
 		if cfg.LTOMode != LTOOff {
-			if isDarwinLLDLinker(tool) {
-				if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+				if isDarwinLLDLinker(tool) {
 					args = append(args, "--lto-O"+ltoNum)
+				} else {
+					args = append(args, "-mllvm", "-O"+ltoNum)
 				}
-			} else if optFlag := clangLTOOptFlag(cfg.OptLevel); optFlag != "" {
-				args = append(args, optFlag)
 			}
 		}
 		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
@@ -105,6 +105,15 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 			args = append(args, "-Wl,-map,"+cfg.MapFile)
 		}
 		args = appendClangLTO(args, cfg, "-Wl,-cache_path_lto,")
+		if cfg.LTOMode != LTOOff {
+			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+				if isDarwinLLDLinker(cmp.Or(extLD, tools.Linker)) {
+					args = append(args, "-Wl,--lto-O"+ltoNum)
+				} else {
+					args = append(args, "-Wl,-mllvm,-O"+ltoNum)
+				}
+			}
+		}
 		args = appendSanitizersAndPGO(args, cfg)
 	}
 

@@ -168,7 +168,8 @@ func (pl *pkgLowerer) shouldCountNumCgoCall(cSym string) bool {
 func emitNumCgoCallBump(fn *lir.Func, tl *typeLowerer, blk ssa.BlockID) {
 	cntAddr := fn.AddValue(blk, lir.OpSymAddr, tl.ptrT, 0, "runtime.rtNumCgoCalls")
 	one64 := fn.AddValue(blk, lir.OpConstInt, tl.i64T, 1, "")
-	_ = fn.AddValue(blk, lir.OpAtomicRMW, tl.i64T, lir.PackAtomicRMW(lir.RMWAdd, lir.OrderMonotonic), "", cntAddr, one64)
+	rmw := fn.AddValue(blk, lir.OpAtomicRMW, tl.i64T, lir.PackAtomicRMW(lir.RMWAdd, lir.OrderMonotonic), "", cntAddr, one64)
+	fn.Value(rmw).AddFlags(lir.EncodeAlignFlag(8))
 }
 
 func stripCPrefix(sym string) string {

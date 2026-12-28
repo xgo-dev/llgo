@@ -471,7 +471,6 @@ func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
-	fl.applyPatternPGOOpt(&cfg, wd, patterns)
 	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
@@ -575,7 +574,6 @@ func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr i
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
 	}
-	fl.applyPatternPGOOpt(&cfg, wd, patterns)
 	if fl.browser && (cfg.Target == nil || !cfg.Target.IsWasm() || cfg.Target.GOOS != "js") {
 		fmt.Fprintln(stderr, "llgo run: -browser requires a js/wasm target")
 		return 2
@@ -661,7 +659,6 @@ func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
-	fl.applyPatternPGOOpt(&cfg, wd, patterns)
 	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)

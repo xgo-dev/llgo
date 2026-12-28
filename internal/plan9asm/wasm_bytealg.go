@@ -42,25 +42,34 @@ func collectFileSigs(
 			Ret:  p9ir.Void,
 		}
 	}
-	for _, fn := range parsed.Funcs {
-		callerSym := resolveSym(fn.Sym)
-		callerSig := fileSigs[callerSym]
-		callerKnown := knownSigs[callerSym]
-		for _, ins := range fn.Instrs {
-			if rawTarget, isTail := tailJmpSBTarget(arch, ins); isTail {
-				resolved := resolveSym(rawTarget)
-				if !aliasedTargets[resolved] && !knownSigs[resolved] {
-					if fs, exists := baseSigs[resolved]; exists {
-						fileSigs[resolved] = fs
-						knownSigs[resolved] = true
-					} else if callerKnown {
-						targetSig := callerSig
-						targetSig.Name = resolved
-						fileSigs[resolved] = targetSig
-						knownSigs[resolved] = true
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range parsed.Funcs {
+			callerSym := resolveSym(fn.Sym)
+			callerSig := fileSigs[callerSym]
+			callerKnown := knownSigs[callerSym]
+			for _, ins := range fn.Instrs {
+				if rawTarget, isTail := tailJmpSBTarget(arch, ins); isTail {
+					resolved := resolveSym(rawTarget)
+					if !aliasedTargets[resolved] && !knownSigs[resolved] {
+						if fs, exists := baseSigs[resolved]; exists {
+							fileSigs[resolved] = fs
+							knownSigs[resolved] = true
+							changed = true
+						} else if callerKnown {
+							targetSig := callerSig
+							targetSig.Name = resolved
+							fileSigs[resolved] = targetSig
+							knownSigs[resolved] = true
+							changed = true
+						}
 					}
 				}
 			}
+		}
+	}
+	for _, fn := range parsed.Funcs {
+		for _, ins := range fn.Instrs {
 			for _, op := range ins.Args {
 				if op.Kind == p9ir.OpSym && op.Sym != "" {
 					sym := strings.TrimSuffix(op.Sym, "(SB)")
@@ -81,12 +90,22 @@ func collectFileSigs(
 	return fileSigs, funcSyms
 }
 
-func isWasmBytealgIndexByteFile(pkgPath string, spec *target.Spec, funcSyms []string) bool {
-	if pkgPath != "internal/bytealg" || spec == nil || spec.GOARCH != "wasm" {
+func isWasmBytealgIndexByteFile(pkgPath string, spec *target.Spec, funcSyms, globalSyms []string) bool {
+	if pkgPath != "internal/bytealg" || spec == nil || spec.GOARCH != "wasm" || len(globalSyms) != 0 {
 		return false
 	}
-	return slices.Contains(funcSyms, "internal/bytealg.IndexByte") ||
-		slices.Contains(funcSyms, "internal/bytealg.IndexByteString")
+	hasEntry := false
+	for _, sym := range funcSyms {
+		switch sym {
+		case "internal/bytealg.IndexByte", "internal/bytealg.IndexByteString":
+			hasEntry = true
+		case "memchr", "internal/bytealg.memchr":
+			// Private helper in stdlib internal/bytealg/indexbyte_wasm.s.
+		default:
+			return false
+		}
+	}
+	return hasEntry
 }
 
 // emitWasmBytealgIndexByteIR lowers internal/bytealg/indexbyte_wasm.s directly

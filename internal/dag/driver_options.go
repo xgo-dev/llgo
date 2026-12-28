@@ -393,6 +393,13 @@ func resolveBuildPGO(cfg build.Config, entryNode *packages.GraphNode) (*pgo.Prof
 	return prof, digest, nil
 }
 
+func effectiveAutoPGOOptLevel(cfg build.Config, spec *target.Spec, pgoProf *pgo.Profile) build.OptLevel {
+	if cfg.OptLevelAutoPGO && pgoProf != nil && spec != nil && !spec.IsBareMetal() && !spec.IsWasm() && cfg.OptLevel == build.OptOs {
+		return build.OptO2
+	}
+	return cfg.OptLevel
+}
+
 func bindBuildPGO(spec *target.Spec, prof *pgo.Profile) (*target.Spec, func()) {
 	if spec == nil || prof == nil {
 		return spec, func() {}
