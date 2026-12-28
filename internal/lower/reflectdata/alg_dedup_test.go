@@ -72,7 +72,7 @@ func TestSharedPtrHashDedupAndNoInlineThunkAndMinimalDeferDesc(t *testing.T) {
 		t.Fatal("rtti.thunk missing forwarding call to Alpha.Get")
 	}
 
-	// Verify $deferState emits minimal LinkInternal descriptor with 0 $fields and 0 typelinks entry.
+	// Verify $deferState emits minimal LinkOnceODR descriptor with 0 $fields and 0 typelinks entry.
 	defSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(defSt))
 	var defG *lir.Global
 	for i := range cgu.Globals {
@@ -87,8 +87,8 @@ func TestSharedPtrHashDedupAndNoInlineThunkAndMinimalDeferDesc(t *testing.T) {
 	if defG == nil {
 		t.Fatalf("missing minimal descriptor %q", defSym)
 	}
-	if defG.Linkage != lir.LinkInternal || defG.Vis != lir.VisHidden {
-		t.Fatalf("$deferState linkage/vis = (%v,%v), want (LinkInternal,VisHidden)", defG.Linkage, defG.Vis)
+	if defG.Linkage != lir.LinkOnceODR || defG.Vis != lir.VisHidden {
+		t.Fatalf("$deferState linkage/vis = (%v,%v), want (LinkOnceODR,VisHidden)", defG.Linkage, defG.Vis)
 	}
 	// Minimal descriptor: 48B abi.Type header + 3B empty abi.Name aligned to 8B = 56B.
 	if len(defG.Data) > 56 {

@@ -397,7 +397,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		b := newTypeDescBuilder(e, cs)
 		align := uint8(max(t.Align(), 1))
 		b.writeABITypeHeader(t.Size(), ptrData, typeHash32(desc), 0, align, align, e.abiKind(t), "", gcDataSym, "", false)
-		b.finishWithLinkage(sym, lir.LinkInternal, lir.VisHidden)
+		b.finish(sym, lir.VisHidden)
 		return nil
 	}
 
