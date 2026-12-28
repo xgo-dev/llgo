@@ -179,7 +179,7 @@ func isAddrOfField(expr ast.Expr, recv, field string) bool {
 
 // hasForeignTLSGateSpan verifies fn acquires node.tlsGate (CAS 1->2), loads
 // mp.tls, performs opFn(&t.<field>, <arg1>), and only afterward releases
-// node.tlsGate (StoreSeq32 1) in pre-order execution sequence.
+// node.tlsGate (StoreSeq32 1) as a direct top-level statement in the CAS body.
 func hasForeignTLSGateSpan(fn *ast.FuncDecl, opFn, field, arg1 string) bool {
 	isGateCAS := func(expr ast.Expr) bool {
 		ce, ok := unwrapParen(expr).(*ast.CallExpr)
@@ -189,6 +189,14 @@ func hasForeignTLSGateSpan(fn *ast.FuncDecl, opFn, field, arg1 string) bool {
 	isGateReleaseCall := func(ce *ast.CallExpr) bool {
 		return isIdent(ce.Fun, "rtAtomicStoreSeq32") && len(ce.Args) == 2 &&
 			isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1")
+	}
+	isGateReleaseStmt := func(st ast.Stmt) bool {
+		es, ok := st.(*ast.ExprStmt)
+		if !ok {
+			return false
+		}
+		ce, ok := unwrapParen(es.X).(*ast.CallExpr)
+		return ok && isGateReleaseCall(ce)
 	}
 	isTargetOp := func(ce *ast.CallExpr) bool {
 		return isIdent(ce.Fun, opFn) && len(ce.Args) == 2 &&
@@ -200,29 +208,41 @@ func hasForeignTLSGateSpan(fn *ast.FuncDecl, opFn, field, arg1 string) bool {
 		if !ok || !isGateCAS(ifs.Cond) {
 			return true
 		}
-		step := 0
-		posTLS, posOp, posRel := -1, -1, -1
-		ast.Inspect(ifs.Body, func(bn ast.Node) bool {
-			if bn == nil {
-				return false
+		idxRel := -1
+		for i, st := range ifs.Body.List {
+			if isGateReleaseStmt(st) {
+				idxRel = i
+				break
 			}
-			step++
-			switch x := bn.(type) {
-			case *ast.SelectorExpr:
-				if isSelector(x, "mp", "tls") && posTLS < 0 {
-					posTLS = step
-				}
-			case *ast.CallExpr:
-				if isTargetOp(x) && posOp < 0 {
-					posOp = step
-				}
-				if isGateReleaseCall(x) && posRel < 0 {
-					posRel = step
-				}
-			}
+		}
+		if idxRel <= 0 {
 			return true
-		})
-		if posTLS >= 0 && posOp >= 0 && posRel >= 0 && posTLS < posOp && posOp < posRel {
+		}
+		step := 0
+		posTLS, posOp, posEarlyRel := -1, -1, -1
+		for i := 0; i < idxRel; i++ {
+			ast.Inspect(ifs.Body.List[i], func(bn ast.Node) bool {
+				if bn == nil {
+					return false
+				}
+				step++
+				switch x := bn.(type) {
+				case *ast.SelectorExpr:
+					if isSelector(x, "mp", "tls") && posTLS < 0 {
+						posTLS = step
+					}
+				case *ast.CallExpr:
+					if isTargetOp(x) && posOp < 0 {
+						posOp = step
+					}
+					if isGateReleaseCall(x) && posEarlyRel < 0 {
+						posEarlyRel = step
+					}
+				}
+				return true
+			})
+		}
+		if posTLS >= 0 && posOp >= 0 && posTLS < posOp && posEarlyRel < 0 {
 			validSpan = true
 		}
 		return true
