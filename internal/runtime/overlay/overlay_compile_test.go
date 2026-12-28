@@ -314,9 +314,20 @@ func TestTLSLayoutMatchesSchedGo(t *testing.T) {
 			t.Fatalf("ws=%d: sched.go sizeof(tlsState) = %d, want %d", ws, gotSz, want.Size)
 		}
 		mStruct := pkg.Scope().Lookup("mState").Type().Underlying().(*gotypes.Struct)
-		mFields := []*gotypes.Var{mStruct.Field(0)}
-		if mFields[0].Name() != "cState" || sizes.Offsetsof(mFields)[0] != want.MCStateOffset {
-			t.Fatalf("ws=%d: sched.go mState.cState offset mismatch", ws)
+		mFields := make([]*gotypes.Var, mStruct.NumFields())
+		for i := range mFields {
+			mFields[i] = mStruct.Field(i)
+		}
+		mOffs := sizes.Offsetsof(mFields)
+		mByName := make(map[string]int64, len(mFields))
+		for i, f := range mFields {
+			mByName[f.Name()] = mOffs[i]
+		}
+		if off, ok := mByName["cState"]; !ok || off != want.MCStateOffset {
+			t.Fatalf("ws=%d: sched.go mState.cState offset = %d (present=%v), want %d", ws, off, ok, want.MCStateOffset)
+		}
+		if off, ok := mByName["cSlow"]; !ok || off != want.MCSlowOffset {
+			t.Fatalf("ws=%d: sched.go mState.cSlow offset = %d (present=%v), want %d", ws, off, ok, want.MCSlowOffset)
 		}
 	}
 }

@@ -44,6 +44,9 @@ var (
 	rtAllM                 unsafe.Pointer // Lock-free append-only *mState list head
 	rtMainInited           uint32
 	rtSingleMainM          uint32 // 1 while single-M fast path is active (no sysmon, workers, or foreign Ms)
+	rtAsymCBarrier         uint32 // 1 when OS process-wide asymmetric barrier (membarrier/FlushProcessWriteBuffers) is active
+	rtNoGoSpawn            uint32 // 1 when executable has no reachable go statement (set by entry_lir)
+	rtHasLockedThread      uint32 // 1 if mainG called LockOSThread while single-goroutine
 	rtNumCPUVal            uint32 // Cached host CPU count populated once at runtime init
 	rtMaxProcsVal          uint32
 	rtHighWaterP           uint32         = 1 // Monotonic high-water count of Ps ever acquired
@@ -143,19 +146,19 @@ func rtInitMainThread() {
 		if rtMultiM == 0 {
 			rtAtomicStoreSeq32(&rtSingleMainM, 1)
 		}
+		if osSupportsThreads() && osAsymBarrier(true) {
+			rtAtomicStoreRelaxed32(&rtAsymCBarrier, 1)
+		}
 	}
 	gTLS.curG = unsafe.Pointer(&rtSched.mainG)
 }
 
-// rtEnableMultiM enables multi-M scheduling when GOMAXPROCS > 1. Under
-// GOMAXPROCS == 1, pure-Go programs remain on the single-M fast path
-// (rtMultiM == 0, rtSingleMainM == 1) until a blocking syscall with another
-// live goroutine, LockOSThread, external C callback, or GOMAXPROCS(>1) calls
-// rtEnableMultiMForce.
+// rtEnableMultiM enables multi-M scheduling when GOMAXPROCS > 1 (or when
+// mainG previously called LockOSThread while single-goroutine).
 //
 //go:nosplit
 func rtEnableMultiM() {
-	if rtAtomicLoadRelaxed32(&rtMaxProcsVal) <= 1 {
+	if rtAtomicLoadRelaxed32(&rtMaxProcsVal) <= 1 && rtAtomicLoadRelaxed32(&rtHasLockedThread) == 0 {
 		return
 	}
 	rtEnableMultiMForce()
@@ -302,6 +305,9 @@ func rtExitIdleM(mp *mState) {
 			case mCStateIdle, mCStateDetachedSTW:
 				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(st), uint32(mCStateGo)) {
 					if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+						if (rtAtomicLoadSeq32(&mp.cSlow) & mCSlowNeedAcquire) != 0 {
+							rtAtomicAndNotBit32(&mp.cSlow, mCSlowNeedAcquire)
+						}
 						return
 					}
 					gcSTWPark()
@@ -317,6 +323,9 @@ func rtExitIdleM(mp *mState) {
 						rtAtomicXadd32(&rtDetachedMs, -1)
 					}
 					if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+						if (rtAtomicLoadSeq32(&mp.cSlow) & mCSlowNeedAcquire) != 0 {
+							rtAtomicAndNotBit32(&mp.cSlow, mCSlowNeedAcquire)
+						}
 						return
 					}
 					gcSTWPark()

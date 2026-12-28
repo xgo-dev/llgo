@@ -58,6 +58,7 @@ var tlsInitAllowedFuncs = map[string]bool{
 var auditedStructFields = []structFieldRule{
 	{structName: "g", fieldName: "isMainCoro", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "cState", mode: atomicReadWrite, failClosedOnUnknown: true, initAllowedFuncs: map[string]bool{"rtInitMainThread": true, "rtAllocWorkerM": true, "rtAttachForeignM": true}},
+	{structName: "mState", fieldName: "cSlow", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "retakePending", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "syscallTick", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "inSyscallDetached", mode: atomicReadWrite, unambiguousField: true},

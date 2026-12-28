@@ -143,11 +143,12 @@ func (d *Driver) buildRuntimeUnitCGU(
 	effDbg := effectiveBuildDebugInfo(spec, cfg, ldSpec, false)
 	needLineTables := !effDbg && cfg.PCLNMode != build.PCLNNone && spec != nil && !spec.IsBareMetal() && !spec.IsWasm()
 	cgu, err := lower.Run(work, facts, lower.Options{
-		Target:         spec,
-		GoVersion:      ps.GoVersion,
-		GCCaps:         gcProf.Caps(),
-		DebugInfo:      effDbg || needLineTables,
-		LineTablesOnly: needLineTables,
+		Target:                          spec,
+		GoVersion:                       ps.GoVersion,
+		GCCaps:                          gcProf.Caps(),
+		DebugInfo:                       effDbg || needLineTables,
+		LineTablesOnly:                  needLineTables,
+		DisableSingleThreadCCallElision: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("dag: stage 6 lower pure-Go runtime: %w", err)

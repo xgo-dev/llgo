@@ -220,6 +220,9 @@ func (e *emitter) emitFence(v *lir.Value) error {
 		return fmt.Errorf("llvm: OpFence %s: %w", v, err)
 	}
 	e.out.WriteString("  fence ")
+	if v.Flags&lir.FlagSingleThread != 0 {
+		e.out.WriteString(`syncscope("singlethread") `)
+	}
 	e.out.WriteString(ord)
 	e.out.WriteByte('\n')
 	return nil

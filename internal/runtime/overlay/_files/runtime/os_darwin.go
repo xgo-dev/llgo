@@ -300,6 +300,15 @@ func osFutexWake(addr *uint32, count int32) {
 func osSupportsThreads() bool { return true }
 
 //go:nosplit
+//go:nowritebarrierrec
+func osAsymBarrier(initOnly bool) bool {
+	if !initOnly {
+		rtAtomicFence()
+	}
+	return false
+}
+
+//go:nosplit
 func osThreadStart(fn, arg unsafe.Pointer) bool {
 	if fn == nil {
 		return false

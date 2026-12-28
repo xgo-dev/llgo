@@ -236,7 +236,11 @@ func LockOSThread() {
 	if mp == nil || gp == nil {
 		return
 	}
-	rtEnableMultiMForce()
+	if rtLiveGoroutines() > 1 || !gp.isMain {
+		rtEnableMultiMForce()
+	} else {
+		rtAtomicStoreRelaxed32(&rtHasLockedThread, 1)
+	}
 	// A child goroutine executing on gMainM must migrate onto a worker M before
 	// locking so blocking while locked never traps gMainM or mainG.
 	if mp.isMain && !gp.isMain && rtMultiM != 0 && rtCanSuspend() {

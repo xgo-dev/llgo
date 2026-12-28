@@ -413,9 +413,14 @@ func osThreadStackBounds(curFP uintptr) (uintptr, uintptr) {
 }
 
 var (
-	winBootFV          struct{ fn uintptr }
-	winBootPtr         unsafe.Pointer
-	winKernel32DLLName = [13]byte{'k', 'e', 'r', 'n', 'e', 'l', '3', '2', '.', 'd', 'l', 'l', 0}
+	winBootFV                struct{ fn uintptr }
+	winBootPtr               unsafe.Pointer
+	winKernel32DLLName       = [13]byte{'k', 'e', 'r', 'n', 'e', 'l', '3', '2', '.', 'd', 'l', 'l', 0}
+	winFlushProcWriteBufName = [25]byte{
+		'F', 'l', 'u', 's', 'h', 'P', 'r', 'o', 'c', 'e', 's', 's',
+		'W', 'r', 'i', 't', 'e', 'B', 'u', 'f', 'f', 'e', 'r', 's', 0,
+	}
+	winFlushProcWriteBufPC uint64
 )
 
 //go:noescape
@@ -427,3 +432,42 @@ func winGetModuleHandleA(name unsafe.Pointer) uintptr
 //llgo:nonblocking
 //go:linkname winGetProcAddress stdcall.GetProcAddress
 func winGetProcAddress(mod uintptr, name unsafe.Pointer) unsafe.Pointer
+
+// Lowered directly by internal/lower/cgo_funcval.go into a direct non-blocking
+// Win32 stdcall indirect call (zero Go closure suspend edge, zero write barrier).
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func rtCallWinVoid0(fn unsafe.Pointer) {
+	_ = fn
+}
+
+// osAsymBarrier resolves (initOnly=true) or invokes (initOnly=false)
+// kernel32.dll FlushProcessWriteBuffers for asymmetric C-call barriers.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func osAsymBarrier(initOnly bool) bool {
+	if !osSupportsThreads() {
+		return false
+	}
+	if initOnly {
+		k32 := winGetModuleHandleA(unsafe.Pointer(&winKernel32DLLName[0]))
+		if k32 == 0 {
+			return false
+		}
+		p := winGetProcAddress(k32, unsafe.Pointer(&winFlushProcWriteBufName[0]))
+		if p == nil {
+			return false
+		}
+		rtAtomicStoreRelaxed64(&winFlushProcWriteBufPC, uint64(uintptr(p)))
+		return true
+	}
+	if pc := rtAtomicLoad64(&winFlushProcWriteBufPC); pc != 0 {
+		rtCallWinVoid0(unsafe.Pointer(uintptr(pc)))
+		return true
+	}
+	rtAtomicFence()
+	return false
+}

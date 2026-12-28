@@ -454,7 +454,10 @@ func gcScheduleFinalizers() {
 		return
 	}
 	_ = rtCurrentG()
-	rtEnableMultiM()
+	noGoSpawn := rtAtomicLoadRelaxed32(&rtNoGoSpawn) != 0
+	if !noGoSpawn {
+		rtEnableMultiM()
+	}
 	mp := rtCurrentM()
 	mp.scratchFn0 = gcFinalizerLoop
 	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchFn0))
@@ -469,8 +472,10 @@ func gcScheduleFinalizers() {
 	rtAtomicStorePtr(&gcFinGPtr, unsafe.Pointer(gp))
 	gcFinLock.unlock()
 	runqPut(gp, true)
-	rtSysmonEnsureStarted()
-	rtWakeP()
+	if !noGoSpawn {
+		rtSysmonEnsureStarted()
+		rtWakeP()
+	}
 }
 
 func rtFuncTypeParam0(ft *rtABIFuncType) *rtABIType {

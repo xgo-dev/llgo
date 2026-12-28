@@ -117,6 +117,15 @@ func osFutexWake(addr *uint32, count int32) { _, _ = addr, count }
 func osSupportsThreads() bool { return false }
 
 //go:nosplit
+//go:nowritebarrierrec
+func osAsymBarrier(initOnly bool) bool {
+	if !initOnly {
+		rtAtomicFence()
+	}
+	return false
+}
+
+//go:nosplit
 func osThreadStart(fn, arg unsafe.Pointer) bool { _, _ = fn, arg; return false }
 
 //go:linkname wasiMulti3 C.__multi3

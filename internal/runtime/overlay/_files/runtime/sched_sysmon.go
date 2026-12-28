@@ -20,6 +20,11 @@ const (
 	rtSysmonMinSleepNs int64 = 2_000_000  // 2ms active polling quantum
 	rtSysmonMaxSleepNs int64 = 10_000_000 // 10ms idle-active backoff cap
 	rtSysmonRetakeNs   int64 = 5_000_000  // 5ms (>= 2 ticks) syscall retake threshold
+
+	// Per-M cSlow bitmask flags for asymmetric C-call barriers.
+	mCSlowSysmon      uint32 = 1 << 0 // sysmon P-retake in progress or completed
+	mCSlowSTW         uint32 = 1 << 1 // STW GC active (owned exclusively by collector)
+	mCSlowNeedAcquire uint32 = 1 << 2 // STW ran while M was in C; M must run SeqCst CAS
 )
 
 var (
@@ -319,6 +324,30 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 	if expected != mCStateInC && expected != mCStateDetachedSTW {
 		return false
 	}
+	if expected == mCStateInC && rtAtomicLoadRelaxed32(&rtAsymCBarrier) != 0 {
+		rtAtomicXadd32(&mp.retakePending, 1)
+		rtAtomicOrBit32(&mp.cSlow, mCSlowSysmon)
+		if !osAsymBarrier(false) ||
+			int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState)))) != mCStateInC {
+			rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon)
+			rtAtomicXadd32(&mp.retakePending, -1)
+			return false
+		}
+		pp := rtClearMP(mp)
+		mp.sysmonInCSince = 0
+		if pp != nil {
+			rtAtomicStore32(&mp.inSyscallDetached, 1)
+			rtAtomicXadd32(&rtDetachedMs, 1)
+			if rtSchedStatsOn {
+				rtSchedStatIncSyscallRetake()
+			}
+			rtReleasePCommon(mp, pp, true, false)
+		} else {
+			rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon)
+		}
+		rtAtomicXadd32(&mp.retakePending, -1)
+		return pp != nil
+	}
 	rtAtomicXadd32(&mp.retakePending, 1)
 	if !rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(expected), uint32(mCStateDetachedSysmon)) {
 		rtAtomicXadd32(&mp.retakePending, -1)
@@ -445,6 +474,9 @@ func exitsyscallSlow(mp *mState) {
 		st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
 		if st == mCStateInC {
 			if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
+				if rtAtomicLoadSeq32(&mp.cSlow) != 0 {
+					continue
+				}
 				if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 					gcSTWPark()
 				}
@@ -453,7 +485,39 @@ func exitsyscallSlow(mp *mState) {
 			continue
 		}
 		if st == mCStateGo {
-			gcSTWCheck()
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				// Park directly on gcSTWSeq without mutating activePanic/stwFP
+				// because STW may already be scanning this M after observing InC.
+				seq := rtAtomicLoad32(&gcSTWSeq)
+				rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateSTWParked))
+				for rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+					gcSTWWait(seq)
+					seq = rtAtomicLoad32(&gcSTWSeq)
+				}
+				rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo))
+				continue
+			}
+			if (rtAtomicLoadSeq32(&mp.cSlow) & mCSlowNeedAcquire) != 0 {
+				rtAtomicAndNotBit32(&mp.cSlow, mCSlowNeedAcquire)
+			}
+			if mp.id >= 0 && rtMultiM != 0 &&
+				(rtAtomicLoadSeq32(&mp.inSyscallDetached) != 0 || rtAtomicLoadPtr(&mp.p) == nil) {
+				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo), uint32(mCStateIdle)) {
+					rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon)
+					if rtAtomicXchg32(&mp.inSyscallDetached, 0) != 0 {
+						rtAtomicXadd32(&rtDetachedMs, -1)
+					}
+					rtReacquirePFromSyscall(mp)
+					goto haveStateGo
+				}
+				continue
+			}
+			// Publish mCStateGo with SeqCst and Dekker re-check gcSTWRequested
+			// before returning to Go (covers monotonic asymmetric fast-path exit).
+			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo))
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				continue
+			}
 			break
 		}
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
@@ -483,6 +547,7 @@ func exitsyscallSlow(mp *mState) {
 			}
 		case mCStateDetachedSysmon, mCStateDetachedBoth:
 			if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(st), uint32(mCStateIdle)) {
+				rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon|mCSlowNeedAcquire)
 				if rtAtomicXchg32(&mp.inSyscallDetached, 0) != 0 {
 					rtAtomicXadd32(&rtDetachedMs, -1)
 				}
@@ -494,6 +559,7 @@ func exitsyscallSlow(mp *mState) {
 				goto haveStateGo
 			}
 		case mCStateIdle:
+			rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon|mCSlowNeedAcquire)
 			if rtAtomicXchg32(&mp.inSyscallDetached, 0) != 0 {
 				rtAtomicXadd32(&rtDetachedMs, -1)
 			}

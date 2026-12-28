@@ -108,6 +108,16 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		return pl.internFuncVal(wrapSym), nil
 	}
 
+	if pl.canElideCCallState() {
+		cid := wrapFn.AddValue(b0, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
+		if cLS.needsCallSig() {
+			wrapFn.SetCallSig(cid, cLS.sig)
+		}
+		emitRet(b0, cid)
+		return pl.internFuncVal(wrapSym), nil
+	}
+
+	asymTarget := targetSupportsAsymCBarrier(pl.opts.Target)
 	tlsLayout := gc.TLSLayoutForTarget(pl.tl.wordSize, pl.tl.addrSize)
 	tlsVal := wrapFn.AddValue(b0, lir.OpCall, pl.tl.ptrT, 0, "runtime.tlsPtr")
 	wrapFn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
@@ -116,38 +126,41 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	cStatePtr := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, tlsLayout.MCStateOffset, "m.cState", mPtr)
 	cGoVal := wrapFn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, int64(gc.CStateGo), "")
 	cInCVal := wrapFn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, int64(gc.CStateInC), "")
+	var asymOn, cSlowPtr ssa.ValueID
+	if asymTarget {
+		asymOn, cSlowPtr = emitCCallAsymSetup(wrapFn, pl.tl, b0, mPtr, tlsLayout)
+	}
 
-	_ = wrapFn.AddValue(b0, lir.OpAtomicStore, pl.tl.voidT, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal)
-	cid := wrapFn.AddValue(b0, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
+	bCall := emitCCallEnter(wrapFn, pl.tl, b0, cStatePtr, cInCVal, asymOn, true, asymTarget)
+	cid := wrapFn.AddValue(bCall, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
 	if cLS.needsCallSig() {
 		wrapFn.SetCallSig(cid, cLS.sig)
 	}
 
 	bNorm := wrapFn.AddBlock()
-	bSlow := wrapFn.AddBlock()
 	bRet := wrapFn.AddBlock()
 	bUnw := wrapFn.AddBlock()
-	bUnwSlow := wrapFn.AddBlock()
 	bResume := wrapFn.AddBlock()
-	wrapFn.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{cid}, []ssa.BlockID{bNorm, bUnw})
+	wrapFn.SetBlock(bCall, lir.BlockInvoke, []ssa.ValueID{cid}, []ssa.BlockID{bNorm, bUnw})
 
-	okExit := wrapFn.AddValue(bNorm, lir.OpAtomicCmpXchg, pl.tl.i1T, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal, cGoVal)
-	wrapFn.Value(okExit).AddFlags(lir.FlagLikely)
-	wrapFn.SetBlock(bNorm, lir.BlockIf, []ssa.ValueID{okExit}, []ssa.BlockID{bRet, bSlow})
-
-	exitNorm := wrapFn.AddValue(bSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
-	wrapFn.Value(exitNorm).AddFlags(lir.FlagNoUnwind)
-	wrapFn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bRet})
+	_ = emitCCallExit(wrapFn, pl.tl, bNorm, bRet, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, true, asymTarget)
 	emitRet(bRet, cid)
 
 	ex := wrapFn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
-	okUnw := wrapFn.AddValue(bUnw, lir.OpAtomicCmpXchg, pl.tl.i1T, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal, cGoVal)
-	wrapFn.Value(okUnw).AddFlags(lir.FlagLikely)
-	wrapFn.SetBlock(bUnw, lir.BlockIf, []ssa.ValueID{okUnw}, []ssa.BlockID{bResume, bUnwSlow})
+	if asymTarget {
+		exitUnw := wrapFn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
+		wrapFn.Value(exitUnw).AddFlags(lir.FlagNoUnwind)
+		wrapFn.SetBlock(bUnw, lir.BlockPlain, nil, []ssa.BlockID{bResume})
+	} else {
+		bUnwSlow := wrapFn.AddBlock()
+		okUnw := wrapFn.AddValue(bUnw, lir.OpAtomicCmpXchg, pl.tl.i1T, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal, cGoVal)
+		wrapFn.Value(okUnw).AddFlags(lir.FlagLikely)
+		wrapFn.SetBlock(bUnw, lir.BlockIf, []ssa.ValueID{okUnw}, []ssa.BlockID{bResume, bUnwSlow})
 
-	exitUnw := wrapFn.AddValue(bUnwSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
-	wrapFn.Value(exitUnw).AddFlags(lir.FlagNoUnwind)
-	wrapFn.SetBlock(bUnwSlow, lir.BlockPlain, nil, []ssa.BlockID{bResume})
+		exitUnw := wrapFn.AddValue(bUnwSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
+		wrapFn.Value(exitUnw).AddFlags(lir.FlagNoUnwind)
+		wrapFn.SetBlock(bUnwSlow, lir.BlockPlain, nil, []ssa.BlockID{bResume})
+	}
 
 	suspPtr := wrapFn.AddValue(bResume, lir.OpFieldPtr, pl.tl.ptrT, tlsLayout.SuspFrameOffset, "tls.suspFrame", tlsVal)
 	nullPtr := wrapFn.AddValue(bResume, lir.OpConstNull, pl.tl.ptrT, 0, "")
@@ -207,6 +220,18 @@ func (fl *funcLowerer) tryLowerRuntimeCEnvCall(v goir.Value, sym string) bool {
 			ResultSpecs: []lir.ResultSpec{{TypeID: fl.tl.i32T, Sign: lir.SignSigned}},
 		})
 		fl.bindSingleOrTuple(v, cid)
+		return true
+
+	case "runtime.rtCallWinVoid0":
+		if v.NumArgs() != 1 {
+			return false
+		}
+		fnPtr := fl.getVal(v.ArgID(0))
+		cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCallIndirect, fl.tl.voidT, int64(lir.CCStdcall), "", fnPtr)
+		fl.lirFn.Value(cid).AddFlags(lir.FlagNoUnwind)
+		fl.lirFn.SetCallSig(cid, lir.FuncSig{
+			CallConv: lir.CCStdcall,
+		})
 		return true
 	}
 	return false

@@ -26,6 +26,9 @@ const (
 	osSigSASiginfo  int32   = 0x00000004
 	linuxSigUnblock uintptr = 1
 	linuxSigsetSize uintptr = 8
+
+	linuxMembarrierCmdPrivateExpedited         uintptr = 1 << 3 // 8
+	linuxMembarrierCmdRegisterPrivateExpedited uintptr = 1 << 4 // 16
 )
 
 type linuxKernelSigactionT struct {
@@ -264,6 +267,21 @@ func osFutexWake(addr *uint32, count int32) {
 
 //go:nosplit
 func osSupportsThreads() bool { return unsafe.Sizeof(uintptr(0)) >= 8 }
+
+// osAsymBarrier registers (initOnly=true) or executes (initOnly=false) a
+// process-wide expedited memory barrier via Linux membarrier(2) (Linux >= 4.14).
+// Returns false on ENOSYS/EPERM so callers cleanly keep SeqCst CAS fallback.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func osAsymBarrier(initOnly bool) bool {
+	cmd := linuxMembarrierCmdPrivateExpedited
+	if initOnly {
+		cmd = linuxMembarrierCmdRegisterPrivateExpedited
+	}
+	r := rawSyscall5(sysNrMembarrier, cmd, 0, 0, 0, 0)
+	return !linuxSyscallErr(r)
+}
 
 //go:nosplit
 func linuxHexDigit(b byte) (uintptr, bool) {
