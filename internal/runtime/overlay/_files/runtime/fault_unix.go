@@ -266,9 +266,11 @@ func ehIsDeferThunkName(p *byte, n int) bool {
 
 //go:nosplit
 func ehStripResumeSuffix(p *byte, n int) int {
-	const resumeSuffix = "$resume"
-	if ehCStrHasSuffix(p, n, resumeSuffix) {
-		return n - len(resumeSuffix)
+	if ehCStrHasSuffix(p, n, "$sb$resume") {
+		return n - 10
+	}
+	if ehCStrHasSuffix(p, n, "$resume") {
+		return n - 7
 	}
 	return n
 }
@@ -305,9 +307,7 @@ func ehIsMethodValueThunkName(p *byte, n int) bool {
 	return true
 }
 
-// ehIsDeferChainWrapName reports whether a symbol is a range-over-func defer
-// chain argument wrapper (`$dwrap<digits>` or `$dwrap_<typeIDs>`, optionally
-// followed by `$resume`).
+// ehIsDeferChainWrapName reports range-over-func defer chain wrappers (`$dwrap*`).
 //
 //go:nosplit
 func ehIsDeferChainWrapName(p *byte, n int) bool {
@@ -328,7 +328,7 @@ func ehIsDeferChainWrapName(p *byte, n int) bool {
 		}
 		break
 	}
-	if i == n-1 || i+1 < len(marker) {
+	if i+1 < len(marker) {
 		return false
 	}
 	start := i + 1 - len(marker)
@@ -351,20 +351,15 @@ func ehIsCoroDeferUnwindName(p *byte, n int) bool {
 
 //go:nosplit
 func ehIsReflectWrapperName(p *byte, n int) bool {
+	n = ehStripResumeSuffix(p, n)
 	return ehCStrEquals(p, n, "reflect.callReflect") ||
-		ehCStrEquals(p, n, "reflect.callReflect$resume") ||
 		ehCStrEquals(p, n, "reflect.makeFuncStub") ||
 		ehCStrEquals(p, n, "reflect.methodValueCall") ||
 		ehCStrEquals(p, n, "reflect.callMethod") ||
-		ehCStrEquals(p, n, "reflect.callMethod$resume") ||
 		ehCStrEquals(p, n, "reflect.Value.call") ||
-		ehCStrEquals(p, n, "reflect.Value.call$resume") ||
 		ehCStrEquals(p, n, "(reflect.Value).call") ||
-		ehCStrEquals(p, n, "(reflect.Value).call$resume") ||
 		ehCStrEquals(p, n, "runtime.reflectcall") ||
-		ehCStrEquals(p, n, "runtime.reflectcall$resume") ||
 		ehCStrEquals(p, n, "runtime.rtReflectCallDispatch") ||
-		ehCStrEquals(p, n, "runtime.rtReflectCallDispatch$resume") ||
 		ehCStrEquals(p, n, "runtime.rtReflectMakeFuncCall") ||
 		ehCStrEquals(p, n, "runtime.rtReflectMakeFuncResume") ||
 		ehCStrEquals(p, n, "runtime.rtCallRawFn4")

@@ -40,7 +40,7 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		spec.Attr |= classifyNormalFuncSizeAttr(pkg, fn)
 		return
 	}
-	baseSym := strings.TrimSuffix(sym, "$resume")
+	baseSym := trimResumeSuffix(sym)
 	parentSym := strings.TrimSuffix(baseSym, "$deferUnwind")
 	if isParentLinkOnce(pkg, fn, parentSym) {
 		spec.Linkage = lir.LinkWeakODR
@@ -172,8 +172,18 @@ func isDeferChainWrapSym(sym string) bool {
 	return strings.HasSuffix(sym[:i+1], "$dwrap")
 }
 
+func trimResumeSuffix(sym string) string {
+	if strings.HasSuffix(sym, "$sb$resume") {
+		return strings.TrimSuffix(sym, "$sb$resume")
+	}
+	return strings.TrimSuffix(sym, "$resume")
+}
+
 func isAnyDeferChainWrapSym(sym string) bool {
-	sym = strings.TrimSuffix(sym, "$resume")
+	sym = trimResumeSuffix(sym)
+	if strings.HasSuffix(sym, "$dwrap") {
+		return true
+	}
 	i := len(sym) - 1
 	for i >= 0 && ((sym[i] >= '0' && sym[i] <= '9') || sym[i] == '_') {
 		i--
@@ -182,7 +192,7 @@ func isAnyDeferChainWrapSym(sym string) bool {
 }
 
 func isMethodValueThunkSym(sym string) bool {
-	sym = strings.TrimSuffix(sym, "$resume")
+	sym = trimResumeSuffix(sym)
 	i := len(sym) - 1
 	if i < 5 || sym[i] < '0' || sym[i] > '9' {
 		return false
@@ -218,15 +228,30 @@ func isRecoverOnlyDeferThunk(fn goir.Func) bool {
 	return sawRecover
 }
 
+func symMayRecoverForPkg(pkg *goir.Package, facts *ipa.ProgramFacts, mayRecover map[string]bool, sym string) bool {
+	if sym == "" {
+		return true
+	}
+	if facts != nil {
+		if f := facts.Func(sym); f.Reachable() {
+			return f.MayRecover()
+		}
+	}
+	if pkg != nil && pkg.Func(sym).IsDefined() {
+		return mayRecover == nil || mayRecover[sym]
+	}
+	return !isKnownNoRecoverCall(sym)
+}
+
 const (
 	ehWrapKindDeferUnwind = 1 << 0
 	ehWrapKindTransparent = 1 << 2
 )
 
 // ehWrapKind returns the runtime.ehEnterWrap bitmask for compiler-synthesized
-// transparent EH wrappers so direct-defer recover() and ehDirectHostMatchesOwnerFP
-// work identically under -pclntab=none and stripped (-s -w) builds without
-// symbols or PCLN metadata.
+// transparent EH wrappers (carried via goir.PolicyWrapper -> lir.AttrWrapper)
+// so direct-defer recover() and ehDirectHostMatchesOwnerFP work identically
+// under -pclntab=none and stripped (-s -w) builds without symbols or PCLN.
 func (fl *funcLowerer) ehWrapKind() int64 {
 	if fl.pl.pkg.PkgPath() == "runtime" {
 		return 0
@@ -238,17 +263,19 @@ func (fl *funcLowerer) ehWrapKind() int64 {
 	if isCoroDeferUnwindSym(sym) {
 		return ehWrapKindDeferUnwind
 	}
-	baseSym := strings.TrimSuffix(sym, "$resume")
-	if isDeferThunkSym(baseSym) || isAnyDeferChainWrapSym(sym) {
-		if isRecoverOnlyDeferThunk(fl.goFn) {
-			return 0
-		}
-		return ehWrapKindTransparent
+	baseSym := trimResumeSuffix(sym)
+	isSynthWrapper := fl.goFn.IsWrapper() || fl.lirFn.Spec.HasAttr(lir.AttrWrapper) ||
+		isDeferThunkSym(baseSym) || isAnyDeferChainWrapSym(sym) ||
+		isMethodValueThunkSym(sym) || strings.HasPrefix(sym, "rtti.promoted.") ||
+		strings.HasSuffix(baseSym, "$expr")
+	if !isSynthWrapper {
+		return 0
 	}
-	if fl.lirFn.Spec.HasAttr(lir.AttrWrapper) || isMethodValueThunkSym(sym) || strings.HasPrefix(sym, "rtti.promoted.") {
-		if fl.pl.mayRecover == nil || fl.pl.mayRecover[sym] {
-			return ehWrapKindTransparent
-		}
+	if isRecoverOnlyDeferThunk(fl.goFn) {
+		return 0
+	}
+	if symMayRecoverForPkg(fl.pl.pkg, fl.pl.facts, fl.pl.mayRecover, sym) {
+		return ehWrapKindTransparent
 	}
 	return 0
 }
@@ -257,6 +284,13 @@ func (fl *funcLowerer) emitEHWrapEnter(b0 ssa.BlockID) {
 	kind := fl.ehWrapKind()
 	if kind == 0 {
 		return
+	}
+	// Prevent LLVM from inlining an ehEnterWrap-instrumented wrapper into a
+	// user caller (which would mark the caller's FP transparent) or tail-calling
+	// past ehLeaveWrap.
+	fl.lirFn.Spec.Attr |= lir.AttrNoInline | lir.AttrNoTailCalls
+	if fl.meta != nil {
+		fl.meta.hasEHWrap = true
 	}
 	kVal := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.i32T, kind, "")
 	tok := fl.lirFn.AddValue(b0, lir.OpCall, fl.tl.i32T, 0, "runtime.ehEnterWrap", kVal)
@@ -551,9 +585,10 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 	sym := goFn.Sym()
 	isUnwindHelper := strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
 		strings.HasSuffix(sym, "$deferUnwind$resume") ||
-		strings.HasSuffix(sym, ".$deferChain")
+		strings.HasSuffix(sym, ".$deferChain") || strings.HasSuffix(sym, ".$deferChain$resume")
 	isExprWrapper := strings.HasSuffix(sym, "$expr")
-	if isUnwindHelper || isExprWrapper {
+	hasEHWrap := meta != nil && meta.hasEHWrap
+	if isUnwindHelper || isExprWrapper || hasEHWrap {
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
@@ -565,7 +600,10 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 				if v.Op != lir.OpCall || isInternalDeferRuntimeHelper(v.AuxSym) {
 					continue
 				}
-				if isUnwindHelper {
+				if isUnwindHelper || hasEHWrap {
+					// Never inline a user callee into an ehEnterWrap-instrumented
+					// transparent wrapper (would erase the user callee's frame
+					// boundary and allow indirect recover() to swallow panics).
 					v.AddFlags(lir.FlagNoInline)
 					continue
 				}

@@ -33,7 +33,9 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan) bool 
 	if work == nil || plan == nil || plan.layout == nil || len(plan.sites) == 0 {
 		return false
 	}
-	if work.PkgPath() == "runtime" || isEffGateMutexSym(fn.Sym()) || strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix) {
+	if work.PkgPath() == "runtime" || isEffGateMutexSym(fn.Sym()) ||
+		strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix) ||
+		strings.HasSuffix(fn.Sym(), ".$deferChain") {
 		return false
 	}
 	sig := fn.Sig()
@@ -555,7 +557,7 @@ func buildSingleBodyResumeTrampoline(
 ) error {
 	fl := plan.layout
 	fb := work.NewFuncBuilder(fl.resumeSym, h.resumeSigTID)
-	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline)
+	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline | goir.PolicyWrapper)
 	fb.SetLoc(fn.Loc())
 
 	b0 := fb.AddBlock()

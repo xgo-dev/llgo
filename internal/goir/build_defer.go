@@ -158,7 +158,11 @@ func (fl *funcLowerer) emitAsyncDirectCall(op Op, fn *gotypes.Func, targetSym st
 				paramTIDs[i] = fl.vals[a].typeID
 			}
 			thunkSigID := fl.b.pkg.AddFuncType(paramTIDs, nil, 0, false)
-			sub := newFuncLowerer(fl.b, thunkSym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
+			pol := fl.b.basePkgPolicy() | (fl.policy & PolicyLinkOnce)
+			if op == OpDeferPush {
+				pol |= PolicyWrapper
+			}
+			sub := newFuncLowerer(fl.b, thunkSym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, pol, nil, nil)
 			pVals := make([]int, len(paramTIDs))
 			for i, pt := range paramTIDs {
 				pVals[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: pt, auxInt: int64(i), slotID: -1})
@@ -225,7 +229,11 @@ func (fl *funcLowerer) synthesizeIfaceAsyncThunk(sig *gotypes.Signature, recvTID
 		}
 	}
 	thunkSigID := fl.b.pkg.AddFuncType(params, nil, 0, false)
-	sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
+	pol := fl.b.basePkgPolicy() | (fl.policy & PolicyLinkOnce)
+	if op == OpDeferPush {
+		pol |= PolicyWrapper
+	}
+	sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, pol, nil, nil)
 	pVals := make([]int, len(params))
 	for i, pt := range params {
 		pVals[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: pt, auxInt: int64(i), slotID: -1})
@@ -252,7 +260,11 @@ func (fl *funcLowerer) emitBuiltinAsyncThunk(op Op, name string, call *ast.CallE
 	}
 
 	thunkSigID := fl.b.pkg.AddFuncType(paramTIDs, nil, 0, false)
-	sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
+	pol := fl.b.basePkgPolicy() | (fl.policy & PolicyLinkOnce)
+	if op == OpDeferPush {
+		pol |= PolicyWrapper
+	}
+	sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, pol, nil, nil)
 	pVals := make([]int, len(paramTIDs))
 	for i, pt := range paramTIDs {
 		pVals[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: pt, auxInt: int64(i), slotID: -1})
@@ -358,7 +370,7 @@ func (fl *funcLowerer) initDeferChain() {
 	if !fl.b.thunkEmitted[drainSym] {
 		fl.b.thunkEmitted[drainSym] = true
 		drainSigID := fl.b.pkg.AddFuncType([]TypeID{headPtrTID}, nil, 0, false)
-		sub := newFuncLowerer(fl.b, drainSym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), drainSigID, fl.b.basePkgPolicy()|PolicyLinkOnce|PolicyNoLoopPreempt, nil, nil)
+		sub := newFuncLowerer(fl.b, drainSym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), drainSigID, fl.b.basePkgPolicy()|PolicyLinkOnce|PolicyNoLoopPreempt|PolicyWrapper, nil, nil)
 		headParam := sub.emitInBlock(0, irVal{op: OpParam, typeID: headPtrTID, auxInt: 0, slotID: -1})
 		boolTID := fl.b.types.basic(TypeBool)
 		nodePtrTID := fl.b.types.ptrTo(nodeTID)
@@ -589,7 +601,7 @@ func (fl *funcLowerer) makeDeferChainDirectThunk(fn0TID TypeID, targetSym string
 	sym := key.String()
 	if !fl.b.thunkEmitted[sym] {
 		fl.b.thunkEmitted[sym] = true
-		sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), fn0TID, fl.b.basePkgPolicy()|PolicyLinkOnce, nil, nil)
+		sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), fn0TID, fl.b.basePkgPolicy()|PolicyLinkOnce|PolicyWrapper, nil, nil)
 		var caps []int
 		if len(capVals) > 0 {
 			fields := make([]FieldDesc, len(capVals))
@@ -632,7 +644,7 @@ func (fl *funcLowerer) makeDeferChainUintptrThunk(fn0TID TypeID, targetSym strin
 func (fl *funcLowerer) makeDeferChainThunk(fn0TID TypeID, capVals []int, pos token.Pos, emitBody func(sub *funcLowerer, caps []int)) int {
 	fl.nextDeferIdx++
 	sym := fmt.Sprintf("%s$dwrap%d", fl.sym, fl.nextDeferIdx)
-	sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), fn0TID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
+	sub := newFuncLowerer(fl.b, sym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), fn0TID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce)|PolicyWrapper, nil, nil)
 	var caps []int
 	if len(capVals) > 0 {
 		fields := make([]FieldDesc, len(capVals))

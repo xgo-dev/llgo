@@ -178,6 +178,7 @@ type funcLowerMeta struct {
 	tlsCalls        []ssa.ValueID
 	stackRanges     []gcshadow.StackRange
 	hasDefer        bool
+	hasEHWrap       bool
 	ehSlot          ssa.ValueID
 	deferDrainBlk   ssa.BlockID
 	deferDrainExPhi ssa.ValueID
@@ -323,6 +324,9 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	}
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
+	}
+	if fn.IsWrapper() {
+		spec.Attr |= lir.AttrWrapper
 	}
 	if isHugeLoopFreeInit(pl.pkg.PkgPath(), fn) {
 		spec.Attr |= lir.AttrNoInline | lir.AttrOptNone | lir.AttrCold

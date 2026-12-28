@@ -314,7 +314,7 @@ bb25:
   %v156 = icmp eq ptr %v25, null
   br i1 %v156, label %bb26, label %bb27
 bb26:
-  %v157 = ptrtoint ptr @"main.MultiDeferSuspend$resume" to i64
+  %v157 = ptrtoint ptr @"main.MultiDeferSuspend$sb$resume" to i64
   %v158 = getelementptr inbounds i8, ptr %v152, i64 8
   store i64 %v157, ptr %v158, align 8
   %v159 = getelementptr inbounds i8, ptr %v152, i64 20
@@ -2487,7 +2487,7 @@ bb18:
   call void @__llgo_eh_enter_lpad(ptr %v1, ptr %v60, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb17
 bb19:
-  %v63 = call ptr @"runtime.rtWrapRecoveredSuspend"(ptr %arg1, i64 0, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v63 = call ptr @"runtime.rtWrapRecoveredSuspend"(ptr %arg1, i64 0, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) noinline nounwind
   %v64 = icmp ne ptr %v63, null
   br i1 %v64, label %bb21, label %bb22
 bb20:

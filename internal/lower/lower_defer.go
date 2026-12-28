@@ -511,7 +511,7 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 // and direct completion into *retOut (zeroing unnamed results while copying any
 // named result slots preserved in the coroutine frame).
 func (fl *funcLowerer) emitResumeRecoverReturn(bRecRet ssa.BlockID) error {
-	origSym := strings.TrimSuffix(fl.goFn.Sym(), "$resume")
+	origSym := trimResumeSuffix(fl.goFn.Sym())
 	origFn := fl.pl.pkg.Func(origSym)
 	var retSz int64
 	var offsets []int64

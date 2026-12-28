@@ -477,21 +477,26 @@ func Callers(skip int, pc []uintptr) int {
 		skip = 0
 	}
 	activePanic := ehActivePanicPtr() != nil
-	capN := rtMaxUnwindFrames
-	if !activePanic && skip < rtMaxUnwindFrames && len(pc) < rtMaxUnwindFrames {
-		if sum := skip + len(pc) + 8; sum < capN {
-			capN = sum
-		}
-	}
-
 	var smallPCs [rtSmallUnwindFrames]uintptr
 	var smallEntries [rtSmallUnwindFrames]uintptr
 	var logical [rtMaxInlineDepth]rtLogicalFrame
 
+	// Always probe the stack-allocated [rtSmallUnwindFrames] buffer first so
+	// shallow stacks never heap-allocate even when skip or len(pc) is large
+	// (e.g. Callers(16384, onePC) or Callers(2, make([]uintptr, 32))).
+	capN := rtSmallUnwindFrames
+	if !activePanic && skip < rtSmallUnwindFrames && len(pc) < rtSmallUnwindFrames {
+		if sum := skip + len(pc) + 8; sum < capN {
+			capN = sum
+		}
+	}
+	triedSmall := false
+
 	for {
 		var physPCs, physEntries []uintptr
 		var rawN int
-		if capN <= rtSmallUnwindFrames {
+		if !triedSmall {
+			triedSmall = true
 			// Skip 1 frame for ehBacktrace itself so rawPCs[0] begins at runtime.Callers.
 			rawN = ehBacktrace(1, &smallPCs[0], &smallEntries[0], capN, capN)
 			if rawN == 0 {
@@ -499,27 +504,36 @@ func Callers(skip int, pc []uintptr) int {
 			}
 			physPCs = smallPCs[:rawN]
 			physEntries = smallEntries[:rawN]
-		} else {
-			curCap := capN
-			if activePanic && curCap > 256 {
-				curCap = 256
+			if rawN == capN && capN < rtMaxUnwindFrames {
+				want := rtMaxUnwindFrames
+				if !activePanic && skip < rtMaxUnwindFrames && len(pc) < rtMaxUnwindFrames {
+					if sum := skip + len(pc) + 8; sum < want {
+						want = sum
+					}
+				}
+				if activePanic || want > capN {
+					capN = want
+					if activePanic && capN > 256 {
+						capN = 256
+					}
+					continue
+				}
 			}
-			for {
-				bigPCs := make([]uintptr, curCap)
-				bigEntries := make([]uintptr, curCap)
-				rawN = ehBacktrace(1, &bigPCs[0], &bigEntries[0], curCap, curCap)
-				if rawN == 0 {
-					return 0
+		} else {
+			bigPCs := make([]uintptr, capN)
+			bigEntries := make([]uintptr, capN)
+			rawN = ehBacktrace(1, &bigPCs[0], &bigEntries[0], capN, capN)
+			if rawN == 0 {
+				return 0
+			}
+			physPCs = bigPCs[:rawN]
+			physEntries = bigEntries[:rawN]
+			if activePanic && rawN == capN && capN < rtMaxUnwindFrames {
+				capN *= 4
+				if capN > rtMaxUnwindFrames {
+					capN = rtMaxUnwindFrames
 				}
-				physPCs = bigPCs[:rawN]
-				physEntries = bigEntries[:rawN]
-				if rawN < curCap || curCap >= capN {
-					break
-				}
-				curCap *= 4
-				if curCap > capN {
-					curCap = capN
-				}
+				continue
 			}
 		}
 		if activePanic {
@@ -610,7 +624,7 @@ func Callers(skip int, pc []uintptr) int {
 			if fr, _, hit := rtLookupResolvedPC(queryPC, false); hit {
 				fallbackName = fr.Function
 			} else {
-				symName, symEntry := osSymbolForPC(queryPC)
+				symName, symEntry := osSymbolNameViewForPC(queryPC)
 				if symEntry != 0 && (entry == 0 || (symEntry >= entry && symEntry <= queryPC)) {
 					fallbackName = symName
 				}

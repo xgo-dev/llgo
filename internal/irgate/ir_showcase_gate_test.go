@@ -79,9 +79,12 @@ func checkPoisonAndNonCoroUndef(mods map[string]*parsedIRModule) []string {
 			if fn.hasPoisonRet {
 				errs = append(errs, fmt.Sprintf("%s:%s returns poison", label, name))
 			}
-			isSuspending := strings.HasSuffix(name, "$resume") || mod.funcs[name+"$resume"] != nil
+			isSuspending := strings.HasSuffix(name, "$resume") ||
+				mod.funcs[name+"$resume"] != nil ||
+				mod.funcs[name+"$sb$resume"] != nil
 			if !isSuspending {
-				if base, ok := strings.CutSuffix(name, "$go"); ok && mod.funcs[base+"$resume"] != nil {
+				if base, ok := strings.CutSuffix(name, "$go"); ok &&
+					(mod.funcs[base+"$resume"] != nil || mod.funcs[base+"$sb$resume"] != nil) {
 					isSuspending = true
 				}
 			}

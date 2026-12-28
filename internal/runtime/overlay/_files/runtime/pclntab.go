@@ -434,7 +434,8 @@ func rtIsSkipLogicalFunc(name string) bool {
 		return true
 	}
 	n := len(name)
-	return (n > 12 && name[n-12:] == "$deferUnwind") ||
+	return (n > 10 && name[n-10:] == "$sb$resume") ||
+		(n > 12 && name[n-12:] == "$deferUnwind") ||
 		(n > 13 && name[n-13:] == "$resumeUnwind") ||
 		(n > 19 && name[n-19:] == "$deferUnwind$resume") ||
 		(n > 12 && name[n-12:] == ".$deferChain") ||

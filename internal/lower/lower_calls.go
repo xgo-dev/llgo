@@ -194,7 +194,7 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 		if isNoUnwindRuntimeCall(sym) || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && !fl.pl.facts.Func(sym).MayPanic()) {
 			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		}
-		if fl.isResumeFn && sym == strings.TrimSuffix(fl.goFn.Sym(), "$resume") {
+		if fl.isResumeFn && sym == trimResumeSuffix(fl.goFn.Sym()) {
 			fl.lirFn.Value(callID).AddFlags(lir.FlagNoInline)
 		}
 	} else if op == lir.OpCallIndirect && fl.pl.facts != nil {
@@ -211,7 +211,7 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 				}
 			} else if v.HasFlag(goir.FlagDirectCall) {
 				if strings.HasSuffix(fl.goFn.Sym(), "$resume") {
-					baseSym := strings.TrimSuffix(fl.goFn.Sym(), "$resume")
+					baseSym := trimResumeSuffix(fl.goFn.Sym())
 					if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
 						fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 					}

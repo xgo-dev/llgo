@@ -436,7 +436,7 @@ func buildResumeUnwindFunc(
 	symDeferUnwind := h.internSym(deferUnwindSym)
 
 	fb := work.NewFuncBuilder(resUnwindSym, sigTID)
-	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline)
+	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline | goir.PolicyWrapper)
 
 	b0 := fb.AddBlock()
 	bFree := fb.AddBlock()

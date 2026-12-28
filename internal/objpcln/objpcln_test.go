@@ -61,13 +61,14 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 	}
 	addFn("rtti.promoted.example.com/pkg.Wrap.Catch", 0, 0)
 	addFn("(*example.com/pkg.Wrap).Catch", 0, 0)
-	addFn("example.com/pkg.SingleBody$resume", 10, lir.AttrWrapper)
+	addFn("example.com/pkg.SingleBody$sb$resume", 10, lir.AttrWrapper)
+	addFn("example.com/pkg.WrapThunk$mval1$resume", 10, lir.AttrWrapper)
 	addFn("example.com/pkg.DualBody$resume", 10, 0)
 	addFn("(*example.com/pkg.Wrap).UserMethod", 42, 0)
 	addFn("(*example.com/pkg.Wrap).UserMethod$func1", 0, 0)
 
 	m := buildCGUFuncMap(FormatMachO, 8, cgu)
-	for _, sym := range []string{"_rtti.promoted.example.com/pkg.Wrap.Catch", "_(*example.com/pkg.Wrap).Catch", "_example.com/pkg.SingleBody$resume"} {
+	for _, sym := range []string{"_rtti.promoted.example.com/pkg.Wrap.Catch", "_(*example.com/pkg.Wrap).Catch", "_example.com/pkg.SingleBody$sb$resume", "_example.com/pkg.WrapThunk$mval1$resume"} {
 		meta, ok := m[sym]
 		if !ok {
 			t.Fatalf("missing metadata for %s", sym)
@@ -75,8 +76,11 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 		if meta.flags&FlagWrapper == 0 {
 			t.Fatalf("%s flags = %#x, want FlagWrapper set", sym, meta.flags)
 		}
-		if strings.HasSuffix(sym, "$resume") && meta.flags&FlagSkip == 0 {
+		if strings.HasSuffix(sym, "$sb$resume") && meta.flags&FlagSkip == 0 {
 			t.Fatalf("%s flags = %#x, want FlagSkip set for single-body resume trampoline", sym, meta.flags)
+		}
+		if strings.HasSuffix(sym, "$mval1$resume") && meta.flags&FlagSkip != 0 {
+			t.Fatalf("%s flags = %#x, want FlagSkip clear for dual-body wrapper continuation", sym, meta.flags)
 		}
 	}
 	for _, sym := range []string{"_(*example.com/pkg.Wrap).UserMethod", "_(*example.com/pkg.Wrap).UserMethod$func1", "_example.com/pkg.DualBody$resume"} {

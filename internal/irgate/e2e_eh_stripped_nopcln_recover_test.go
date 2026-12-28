@@ -79,6 +79,42 @@ func (b *mvalBox) Rec() {
 	}
 }
 
+type emptyRecv struct{}
+
+var emptyIndirectSaw any = "UNSET"
+
+//go:noinline
+func (emptyRecv) R() {
+	emptyIndirectSaw = recover()
+}
+
+var nestedIndirectSaw any = "UNSET"
+
+//go:noinline
+func nestedLeafRecover() {
+	nestedIndirectSaw = recover()
+}
+
+func (emptyRecv) Nested() {
+	nestedLeafRecover()
+}
+
+var zeroArgDwrapSaw any
+
+//go:noinline
+func zeroArgRetIntRecover() int {
+	zeroArgDwrapSaw = recover()
+	return 7
+}
+
+type promotedOuter struct {
+	*mvalBox
+}
+
+type recIface interface {
+	Rec()
+}
+
 func oneShotSeq(yield func(int) bool) {
 	yield(1)
 }
@@ -291,6 +327,91 @@ func testNegativeBoundaryControls() {
 	if childRec != "B" || fOuter != "F-outer" {
 		panic(fmt.Sprintf("5d childRec=%v fOuter=%v, want B/F-outer", childRec, fOuter))
 	}
+
+	// 5e. Codex P1 #1: deferred user closure calling Empty{}.R via [1]func() array.
+	//     $mval thunk MUST NOT be inlined into the user closure (otherwise ehEnterWrap
+	//     would mark the user closure's FP transparent and swallow the panic).
+	emptyIndirectSaw = "UNSET"
+	var p1aEscaped any
+	func() {
+		defer func() { p1aEscaped = recover() }()
+		func() {
+			defer func() {
+				a := [1]func(){emptyRecv{}.R}
+				a[0]()
+			}()
+			panic("p1a-must-escape")
+		}()
+	}()
+	if emptyIndirectSaw != nil || p1aEscaped != "p1a-must-escape" {
+		panic(fmt.Sprintf("5e mval-in-closure indirect saw=%v escaped=%v, want <nil>/p1a-must-escape", emptyIndirectSaw, p1aEscaped))
+	}
+
+	// 5f. Codex P1 #2: f := e.Nested; defer f() where Nested calls noinline H calling recover().
+	//     Nested MUST NOT be inlined into $mval (otherwise H would wrongly recover).
+	nestedIndirectSaw = "UNSET"
+	var p1bEscaped any
+	func() {
+		defer func() { p1bEscaped = recover() }()
+		func() {
+			var e emptyRecv
+			f := e.Nested
+			defer f()
+			panic("p1b-must-escape")
+		}()
+	}()
+	if nestedIndirectSaw != nil || p1bEscaped != "p1b-must-escape" {
+		panic(fmt.Sprintf("5f nested-in-mval indirect saw=%v escaped=%v, want <nil>/p1b-must-escape", nestedIndirectSaw, p1bEscaped))
+	}
+}
+
+// 6. Codex P2 #1 & P2 #2: zero-arg non-void $dwrap, $expr method expression,
+//    and promoted methods on anonymous embedded structs (both pointer & value iface).
+func testZeroArgDwrapAndPromotedWrappers() {
+	// 6a. for range seq { defer H() }; panic(2) where H() int has 0 args -> H$dwrap.
+	zeroArgDwrapSaw = nil
+	func() {
+		for range oneShotSeq {
+			defer zeroArgRetIntRecover()
+		}
+		panic(2)
+	}()
+	if zeroArgDwrapSaw != 2 {
+		panic(fmt.Sprintf("6a zero-arg $dwrap got=%v, want 2", zeroArgDwrapSaw))
+	}
+
+	// 6b. Method expression on promoted method: f := promotedOuter.Rec; defer f(o) -> $expr.
+	o := promotedOuter{mvalBox: &mvalBox{prefix: "expr"}}
+	func() {
+		f := promotedOuter.Rec
+		defer f(o)
+		panic("expr-ok")
+	}()
+	if o.mvalBox.got != "expr:expr-ok" {
+		panic(fmt.Sprintf("6b promoted $expr got=%q, want expr:expr-ok", o.mvalBox.got))
+	}
+
+	// 6c. Interface holding pointer to anonymous embedding struct: (*struct{ *mvalBox }).Rec.
+	abPtr := &mvalBox{prefix: "anonptr"}
+	func() {
+		var i recIface = &struct{ *mvalBox }{mvalBox: abPtr}
+		defer i.Rec()
+		panic("anonptr-ok")
+	}()
+	if abPtr.got != "anonptr:anonptr-ok" {
+		panic(fmt.Sprintf("6c anon ptr promoted iface got=%q, want anonptr:anonptr-ok", abPtr.got))
+	}
+
+	// 6d. Interface holding value anonymous embedding struct: rtti.thunk.(struct{ *mvalBox }).Rec.
+	abVal := &mvalBox{prefix: "anonval"}
+	func() {
+		var iv recIface = struct{ *mvalBox }{mvalBox: abVal}
+		defer iv.Rec()
+		panic("anonval-ok")
+	}()
+	if abVal.got != "anonval:anonval-ok" {
+		panic(fmt.Sprintf("6d anon val promoted iface got=%q, want anonval:anonval-ok", abVal.got))
+	}
 }
 
 func main() {
@@ -299,16 +420,24 @@ func main() {
 	testDeferThunksAndRangeChain()
 	testNestedSupersessionAndTest6()
 	testNegativeBoundaryControls()
+	testZeroArgDwrapAndPromotedWrappers()
 	fmt.Println("STRIPPED_NOPCLN_EH_OK")
 }
 `)
 
 	for _, tc := range []struct {
-		name string
-		opt  build.OptLevel
+		name      string
+		opt       build.OptLevel
+		pcln      build.PCLNMode
+		debugInfo bool
+		ldFlags   []string
 	}{
-		{name: "O0_stripped_nopcln", opt: build.OptO0},
-		{name: "O2_stripped_nopcln", opt: build.OptO2},
+		{name: "O0_default", opt: build.OptO0, pcln: build.PCLNEmbedded, debugInfo: true},
+		{name: "O0_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: true},
+		{name: "O0_stripped_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
+		{name: "O2_default", opt: build.OptO2, pcln: build.PCLNEmbedded, debugInfo: true},
+		{name: "O2_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: true},
+		{name: "O2_stripped_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -324,9 +453,9 @@ func main() {
 				OptLevel:   tc.opt,
 				GCProfile:  "precise",
 				CoroMode:   "stackless",
-				PCLNMode:   build.PCLNNone,
-				DebugInfo:  false,
-				LDFlags:    []string{"-s", "-w"},
+				PCLNMode:   tc.pcln,
+				DebugInfo:  tc.debugInfo,
+				LDFlags:    tc.ldFlags,
 			}
 			res, err := drv.Build(context.Background(), cfg, ".")
 			if err != nil {

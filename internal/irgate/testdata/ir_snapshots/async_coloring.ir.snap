@@ -846,7 +846,7 @@ bb34:
   store ptr %v64, ptr %v167, align 8
   %v169 = getelementptr inbounds i8, ptr %v168, i64 16
   store i32 1, ptr %v169, align 4
-  %v170 = ptrtoint ptr @"main.AsyncReflectCall$resume" to i64
+  %v170 = ptrtoint ptr @"main.AsyncReflectCall$sb$resume" to i64
   %v171 = getelementptr inbounds i8, ptr %v168, i64 8
   store i64 %v170, ptr %v171, align 8
   %v172 = getelementptr inbounds i8, ptr %v168, i64 20
@@ -946,7 +946,7 @@ bb55:
   br label %bb17
 }
 
-define internal i32 @"main.AsyncReflectCall$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+define internal i32 @"main.AsyncReflectCall$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
   %v0 = call i32 @"runtime.ehEnterWrap"(i32 4, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   %v1 = getelementptr inbounds i8, ptr %arg0, i64 8
@@ -1246,7 +1246,7 @@ bb34:
   store ptr %v66, ptr %v169, align 8
   %v171 = getelementptr inbounds i8, ptr %v170, i64 16
   store i32 1, ptr %v171, align 4
-  %v172 = ptrtoint ptr @"main.PureReflectCall$resume" to i64
+  %v172 = ptrtoint ptr @"main.PureReflectCall$sb$resume" to i64
   %v173 = getelementptr inbounds i8, ptr %v170, i64 8
   store i64 %v172, ptr %v173, align 8
   %v174 = getelementptr inbounds i8, ptr %v170, i64 20
@@ -1701,7 +1701,7 @@ bb44:
   %v208 = icmp eq ptr %v5, null
   br i1 %v208, label %bb45, label %bb46
 bb45:
-  %v209 = ptrtoint ptr @"main.AsyncReflectMethodByName$resume" to i64
+  %v209 = ptrtoint ptr @"main.AsyncReflectMethodByName$sb$resume" to i64
   %v210 = getelementptr inbounds i8, ptr %v203, i64 8
   store i64 %v209, ptr %v210, align 8
   %v211 = getelementptr inbounds i8, ptr %v203, i64 20
@@ -1803,7 +1803,7 @@ bb67:
   br label %bb21
 }
 
-define internal i32 @"main.AsyncReflectMethodByName$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+define internal i32 @"main.AsyncReflectMethodByName$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
   %v0 = call i32 @"runtime.ehEnterWrap"(i32 4, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   %v1 = getelementptr inbounds i8, ptr %arg0, i64 8
@@ -2156,7 +2156,7 @@ bb41:
   %v192 = icmp eq ptr %v5, null
   br i1 %v192, label %bb42, label %bb43
 bb42:
-  %v193 = ptrtoint ptr @"main.PureReflectMethodByName$resume" to i64
+  %v193 = ptrtoint ptr @"main.PureReflectMethodByName$sb$resume" to i64
   %v194 = getelementptr inbounds i8, ptr %v188, i64 8
   store i64 %v193, ptr %v194, align 8
   %v195 = getelementptr inbounds i8, ptr %v188, i64 20

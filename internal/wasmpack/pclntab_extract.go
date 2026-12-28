@@ -648,6 +648,8 @@ func formatWasmGoFuncName(sym string) string {
 		switch {
 		case strings.HasSuffix(s, "$rescoro"):
 			s = strings.TrimSuffix(s, "$rescoro")
+		case strings.HasSuffix(s, "$sb$resume"):
+			s = strings.TrimSuffix(s, "$sb$resume")
 		case strings.HasSuffix(s, "$resume"):
 			s = strings.TrimSuffix(s, "$resume")
 		case strings.HasSuffix(s, "$coro"):

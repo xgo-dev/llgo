@@ -108,8 +108,11 @@ const (
 	DefaultMaxInterferenceValues = 512
 
 	// ResumeSymSuffix is appended to a suspending function symbol to name its
-	// package-private resume function.
-	ResumeSymSuffix = "$resume"
+	// package-private resume function. SingleBodyResumeSymSuffix names a
+	// single-body resume trampoline so PCLN and unstripped -pclntab=none Callers
+	// distinguish trampolines from recursive dual-body $resume continuations.
+	ResumeSymSuffix           = "$resume"
+	SingleBodyResumeSymSuffix = "$sb$resume"
 
 	// DeferUnwindSymSuffix and ResumeUnwindSymSuffix name the package-private
 	// unwind-drain helpers synthesized when a suspending function has defers.

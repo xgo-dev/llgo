@@ -56,8 +56,8 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 		}
 		if fn.Spec.HasAttr(lir.AttrWrapper) {
 			flags |= FlagWrapper
-			if strings.HasSuffix(sym, "$resume") {
-				// Single-body $resume trampolines invoke pkg.F directly; mark
+			if strings.HasSuffix(sym, "$sb$resume") {
+				// Single-body $sb$resume trampolines invoke pkg.F directly; mark
 				// FlagSkip so active-stack Callers/panic traces do not emit
 				// duplicate pkg.F frames while suspended coro chains still
 				// resolve GoName via CallersFrames.

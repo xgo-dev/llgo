@@ -87,9 +87,9 @@ func TestSingleBodyLoweringSingleAcyclicAndMultiSite(t *testing.T) {
 
 	// SingleAcyclic: single-body trampoline calling SingleAcyclic, direct OpCoroAllocFrame.
 	saFn := out.Func("example.com/sbtest.SingleAcyclic")
-	saRes := out.Func("example.com/sbtest.SingleAcyclic$resume")
-	if !saRes.Valid() || countCallsTo(saRes, "example.com/sbtest.SingleAcyclic") != 1 {
-		t.Fatalf("SingleAcyclic$resume expected single-body trampoline call to SingleAcyclic")
+	saRes := out.Func("example.com/sbtest.SingleAcyclic$sb$resume")
+	if !saRes.Valid() || !saRes.IsWrapper() || countCallsTo(saRes, "example.com/sbtest.SingleAcyclic") != 1 {
+		t.Fatalf("SingleAcyclic$sb$resume expected single-body PolicyWrapper trampoline call to SingleAcyclic")
 	}
 	if countOp(saFn, goir.OpCoroAllocFrame) != 1 || countCallsTo(saFn, "__llgo.coro.ensureFrame") != 0 {
 		t.Fatalf("SingleAcyclic expected direct OpCoroAllocFrame=1 and ensureFrame=0, got alloc=%d ensure=%d",
@@ -98,9 +98,9 @@ func TestSingleBodyLoweringSingleAcyclicAndMultiSite(t *testing.T) {
 
 	// WideMulti: single-body wide frame uses __llgo.coro.ensureFrame instead of N OpCoroAllocFrame.
 	wmFn := out.Func("example.com/sbtest.WideMulti")
-	wmRes := out.Func("example.com/sbtest.WideMulti$resume")
-	if !wmRes.Valid() || countCallsTo(wmRes, "example.com/sbtest.WideMulti") != 1 {
-		t.Fatalf("WideMulti$resume expected single-body trampoline call to WideMulti")
+	wmRes := out.Func("example.com/sbtest.WideMulti$sb$resume")
+	if !wmRes.Valid() || !wmRes.IsWrapper() || countCallsTo(wmRes, "example.com/sbtest.WideMulti") != 1 {
+		t.Fatalf("WideMulti$sb$resume expected single-body PolicyWrapper trampoline call to WideMulti")
 	}
 	if got := countCallsTo(wmFn, "__llgo.coro.ensureFrame"); got != 3 {
 		t.Fatalf("WideMulti expected 3 __llgo.coro.ensureFrame calls, got %d", got)
@@ -109,9 +109,9 @@ func TestSingleBodyLoweringSingleAcyclicAndMultiSite(t *testing.T) {
 		t.Fatalf("WideMulti expected 0 inline OpCoroAllocFrame ops, got %d", got)
 	}
 
-	// Tiny: stays dual-body ($resume does NOT call Tiny).
+	// Tiny: stays dual-body ($resume does NOT call Tiny and is NOT PolicyWrapper).
 	tinyRes := out.Func("example.com/sbtest.Tiny$resume")
-	if !tinyRes.Valid() || countCallsTo(tinyRes, "example.com/sbtest.Tiny") != 0 {
+	if !tinyRes.Valid() || tinyRes.IsWrapper() || countCallsTo(tinyRes, "example.com/sbtest.Tiny") != 0 {
 		t.Fatalf("Tiny$resume expected dual-body lowering without trampoline call to Tiny")
 	}
 }
@@ -157,9 +157,9 @@ func TestSingleBodyNamedResultDeferRecovery(t *testing.T) {
 	}
 
 	fn := out.Func("example.com/sbdefer.NamedDefer")
-	resFn := out.Func("example.com/sbdefer.NamedDefer$resume")
-	if !resFn.Valid() || countCallsTo(resFn, "example.com/sbdefer.NamedDefer") != 1 {
-		t.Fatalf("NamedDefer$resume expected single-body trampoline call to NamedDefer")
+	resFn := out.Func("example.com/sbdefer.NamedDefer$sb$resume")
+	if !resFn.Valid() || !resFn.IsWrapper() || countCallsTo(resFn, "example.com/sbdefer.NamedDefer") != 1 {
+		t.Fatalf("NamedDefer$sb$resume expected single-body PolicyWrapper trampoline call to NamedDefer")
 	}
 	meta, ok := out.CoroFrameMeta("example.com/sbdefer.NamedDefer")
 	if !ok || len(meta.ResultSlotOffsets) != 1 || meta.ResultSlotOffsets[0] < meta.HeaderBytes {
@@ -181,7 +181,7 @@ func TestSingleBodyNamedResultDeferRecovery(t *testing.T) {
 	if !foundCell {
 		t.Fatalf("NamedDefer b0 missing OpAlloc(*int64) named-result pointer cell")
 	}
-	if !strings.Contains(fmt.Sprint(resFn), "NamedDefer$resume") {
-		t.Fatalf("NamedDefer$resume missing self resumePC check")
+	if !strings.Contains(fmt.Sprint(resFn), "NamedDefer$sb$resume") {
+		t.Fatalf("NamedDefer$sb$resume missing self resumePC check")
 	}
 }

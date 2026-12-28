@@ -189,7 +189,7 @@ func (fl *funcLowerer) lowerGenericFuncValue(fun ast.Expr, indexNode ast.Expr) i
 
 func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signature, recvTID TypeID, fn *gotypes.Func, targetSym string, fnSig *gotypes.Signature) {
 	sigID := fl.b.types.lowerFuncSig(sig, directive.CallConvGo, false, false)
-	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
+	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce)|PolicyWrapper, nil, nil)
 	sigT := fl.b.pkg.Type(sigID)
 
 	var recvVal int
@@ -215,7 +215,7 @@ func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signa
 
 func (fl *funcLowerer) synthesizeBoundIfaceMethodThunk(sym string, sig *gotypes.Signature, recvTID TypeID, slotKey string) {
 	sigID := fl.b.types.lowerFuncSig(sig, directive.CallConvGo, false, false)
-	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), nil, nil)
+	sub := newFuncLowerer(fl.b, sym, sig, sigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce)|PolicyWrapper, nil, nil)
 	sigT := fl.b.pkg.Type(sigID)
 
 	envStruct := fl.b.pkg.AddStructType("", []FieldDesc{{Name: "recv", TypeID: recvTID}})
@@ -237,7 +237,7 @@ func (fl *funcLowerer) synthesizeBoundIfaceMethodThunk(sym string, sig *gotypes.
 func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Signature, sel *gotypes.Selection, selIdent *ast.Ident) {
 	sigID := fl.b.types.lowerFuncSig(exprSig, directive.CallConvGo, false, false)
 	fn, indices, _ := fl.resolveSelectionMethod(sel)
-	pol := fl.b.basePkgPolicy() | PolicyLinkOnce
+	pol := fl.b.basePkgPolicy() | PolicyLinkOnce | PolicyWrapper
 	if fl.isUintptrEscapesFunc(fn) {
 		pol |= PolicyUintptrEscapes
 	}

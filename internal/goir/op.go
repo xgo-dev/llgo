@@ -373,6 +373,7 @@ const (
 	PolicyNoInterface        // //go:nointerface (omitted from runtime RTTI method tables and itabs)
 	PolicyNoWriteBarrierRec  // //go:nowritebarrierrec (prohibits write barriers transitively across calls)
 	PolicyYesWriteBarrierRec // //go:yeswritebarrierrec (explicit stop boundary for nowritebarrierrec callgraph)
+	PolicyWrapper            // Compiler-synthesized transparent EH wrapper (defer/mval/expr/promoted/single-body resume)
 )
 
 // IsLinkOnce reports whether f should be emitted with LinkOnceODR linkage so

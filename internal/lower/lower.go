@@ -133,8 +133,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	}
 
 	// Stage 6.1b: Materialize RTTI type descriptors, synthesized Eq/Hash helpers,
-	// and interface itables.
-	reflectOpts := buildReflectDataOptions(pkg.PkgPath(), facts, opts, tm)
+	// and interface itables. Compute package recover reachability first so
+	// synthesized rtti.thunk.* and rtti.promoted.* wrappers receive ehEnterWrap
+	// and noinline guards whenever their target can reach recover().
+	mayRecover := computePkgMayRecover(pkg)
+	reflectOpts := buildReflectDataOptions(pkg, facts, opts, tm, mayRecover)
 	if err := reflectdata.Lower(pkg, cgu, reflectOpts); err != nil {
 		return nil, fmt.Errorf("lower reflectdata: %w", err)
 	}
@@ -143,7 +146,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// lowering, write barriers, open-coded defer/EH, and C-call boundary + unwind cleanup.
 	tl := newTypeLowerer(pkg, cgu, tm)
 	pl := newPkgLowerer(pkg, cgu, facts, opts, tl)
-	pl.mayRecover = computePkgMayRecover(pkg)
+	pl.mayRecover = mayRecover
 	liveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
 	type shadowJob struct {
 		fnIdx       int

@@ -98,9 +98,11 @@ func ehWinIsDeferThunk(p *byte, n int) bool {
 
 //go:nosplit
 func ehWinStripResume(p *byte, n int) int {
-	const suffix = "$resume"
-	if ehWinHasSuffix(p, n, suffix) {
-		return n - len(suffix)
+	if ehWinHasSuffix(p, n, "$sb$resume") {
+		return n - 10
+	}
+	if ehWinHasSuffix(p, n, "$resume") {
+		return n - 7
 	}
 	return n
 }
@@ -154,7 +156,7 @@ func ehWinIsDeferChainWrap(p *byte, n int) bool {
 		}
 		break
 	}
-	if i == n-1 || i+1 < len(marker) {
+	if i+1 < len(marker) {
 		return false
 	}
 	mp := unsafe.StringData(marker)
@@ -178,20 +180,15 @@ func ehWinIsCoroDeferUnwind(p *byte, n int) bool {
 
 //go:nosplit
 func ehWinIsReflectWrapper(p *byte, n int) bool {
+	n = ehWinStripResume(p, n)
 	return ehWinEquals(p, n, "reflect.callReflect") ||
-		ehWinEquals(p, n, "reflect.callReflect$resume") ||
 		ehWinEquals(p, n, "reflect.makeFuncStub") ||
 		ehWinEquals(p, n, "reflect.methodValueCall") ||
 		ehWinEquals(p, n, "reflect.callMethod") ||
-		ehWinEquals(p, n, "reflect.callMethod$resume") ||
 		ehWinEquals(p, n, "reflect.Value.call") ||
-		ehWinEquals(p, n, "reflect.Value.call$resume") ||
 		ehWinEquals(p, n, "(reflect.Value).call") ||
-		ehWinEquals(p, n, "(reflect.Value).call$resume") ||
 		ehWinEquals(p, n, "runtime.reflectcall") ||
-		ehWinEquals(p, n, "runtime.reflectcall$resume") ||
 		ehWinEquals(p, n, "runtime.rtReflectCallDispatch") ||
-		ehWinEquals(p, n, "runtime.rtReflectCallDispatch$resume") ||
 		ehWinEquals(p, n, "runtime.rtWin64CallDefault") ||
 		ehWinEquals(p, n, "runtime.rtWin64CallSRet") ||
 		ehWinEquals(p, n, "runtime.rtWin64CallFloat3") ||
