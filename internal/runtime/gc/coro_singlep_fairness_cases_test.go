@@ -215,10 +215,11 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		prod:          [3]uint8{spProdRunning, spProdQueued, spProdFastPreChecked},
 		activeWorkers: 1, workerCap: 1, freeWorker: spWorkerWaking,
 	}
-	// Unbounded intrusive doubly-linked FIFO queue on mState: arrival 1 at
-	// old cap=1 always enqueues in arrival order ahead of later arrival 2.
+	// Unbounded intrusive doubly-linked FIFO queue on mState: BOTH clean and
+	// bounded-ring mutant start with identical ringCap=1 so spQueuePush's
+	// unbounded enqueue rule is what separates clean PASS from mutant FAIL.
 	unboundedIntrusiveFIFOInit := spFairState{
-		mode: spModeUnboundedIntrusiveFIFO, multiM: true, np: 1, pOwner: -1, procBOwner: -1, grantM: -1,
+		mode: spModeUnboundedIntrusiveFIFO, multiM: true, np: 1, pOwner: -1, procBOwner: -1, grantM: -1, ringCap: 1,
 		prod: [3]uint8{spProdWaitingP, spProdArriving, spProdArriving}, qLen: 1, q: [3]uint8{0, 0, 0},
 	}
 

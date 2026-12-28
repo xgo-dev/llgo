@@ -458,9 +458,6 @@ func spFairExtNextStates(
 		switch s.extStep {
 		case 0:
 			emit("Waiter1:rtPWaitPush_atOldRingCap", func(ns *spFairState) {
-				if mut == spMutantBoundedRingOverflowLaterArrivalBarges {
-					ns.ringCap = 1
-				}
 				if spQueuePush(ns, 1, mut) {
 					ns.prod[1] = spProdWaitingP
 				}
