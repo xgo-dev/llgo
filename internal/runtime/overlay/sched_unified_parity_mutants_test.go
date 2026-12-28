@@ -593,6 +593,64 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			},
 			wantMatch: "LockOSThread must guard gFlagNeedWorkerM migration with !gp.isCoro",
 		},
+		{
+			name: "Mutant_WorkerLoopSpinRunCoroChainConditionalWakingMark",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\t\t\tif rtRunCoroChain(mp, gp, done) {\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t\trtWorkerWakingMarkIfWorker(mp, &workerWaking)\n\t\t\t\t\tcurP = nil",
+					"\t\t\t\t\tif rtRunCoroChain(mp, gp, done) {\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t\tif mp.isMain {\n\t\t\t\t\t\trtWorkerWakingMarkIfWorker(mp, &workerWaking)\n\t\t\t\t\t}\n\t\t\t\t\tcurP = nil")
+				return model, f
+			},
+			wantMatch: "rtWorkerLoop must call rtWorkerWakingMarkIfWorker before curP = nil on every !rtRunCoroChain P-loss branch",
+		},
+		{
+			name: "Mutant_WorkerLoopParkFlipsTokenEqZero",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\t\tcanSleep = (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 &&",
+					"\t\t\t\tcanSleep = (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) != 0 &&")
+				return model, f
+			},
+			wantMatch: "canSleep (including rtPWorkHandWaiters == 0)",
+		},
+		{
+			name: "Mutant_WorkerLoopPreNetpollExtraConjunct",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\tif !mp.isMain && rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 && rtHasIdleP() {",
+					"\t\t\tif !mp.isMain && rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 && rtHasIdleP() && mp.isMain {")
+				return model, f
+			},
+			wantMatch: "rtWorkerLoop must recheck !mp.isMain && rtPWorkHandWaiters != 0 && rtHasIdleP()",
+		},
+		{
+			name: "Mutant_ExtThreadDestructorConditionalEndHandoff",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "cgo_ext_thread.go",
+					"\trtPWaitFinish(mp, true)\n\trtPWaitEndWorkerHandoff(mp)",
+					"\trtPWaitFinish(mp, true)\n\tif mp.id >= 0 {\n\t\trtPWaitEndWorkerHandoff(mp)\n\t}")
+				return model, f
+			},
+			wantMatch: "rtExtThreadDestructor must call both rtPWaitFinish and rtPWaitEndWorkerHandoff unconditionally before gcExtMLock.lock()/gcExtMFreeHead",
+		},
+		{
+			name: "Mutant_GOMAXPROCSMovesBootCASIntoSetter",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"\t\t\tif rtAtomicCas32(&rtMaxProcsVal, 0, uint32(def)) {\n\t\t\t\treturn def\n\t\t\t}",
+					"\t\t\t_ = def")
+				replaceOnce(t, f, "sched_procs.go",
+					"\tif n > rtMaxP {\n\t\tn = rtMaxP\n\t}",
+					"\tif n > rtMaxP {\n\t\tdef := rtMaxP\n\t\t_ = rtAtomicCas32(&rtMaxProcsVal, 0, uint32(def))\n\t\tn = rtMaxP\n\t}")
+				return model, f
+			},
+			wantMatch: "sched_procs.go:GOMAXPROCS mutates or aliases rtMaxProcsVal outside rtPublishMaxProcs",
+		},
 	}
 	mutants = append(mutants, pwaitParityMutants(cloneMap, replaceOnce)...)
 

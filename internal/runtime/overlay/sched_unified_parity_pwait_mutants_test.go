@@ -500,7 +500,7 @@ func pwaitParityMutants(
 					"\trtPWaitEndWorkerHandoff(mp)")
 				return model, f
 			},
-			wantMatch: "rtExtThreadDestructor must call both rtPWaitFinish and rtPWaitEndWorkerHandoff strictly before gcExtMLock.lock()/gcExtMFreeHead",
+			wantMatch: "rtExtThreadDestructor must call both rtPWaitFinish and rtPWaitEndWorkerHandoff unconditionally before gcExtMLock.lock()/gcExtMFreeHead",
 		},
 		{
 			name: "Mutant_ExtThreadDestructorMovesEndHandoffAfterFree",
@@ -514,7 +514,7 @@ func pwaitParityMutants(
 					"\tgcExtMLock.unlock()\n\trtPWaitEndWorkerHandoff(mp)\n}")
 				return model, f
 			},
-			wantMatch: "rtExtThreadDestructor must call both rtPWaitFinish and rtPWaitEndWorkerHandoff strictly before gcExtMLock.lock()/gcExtMFreeHead",
+			wantMatch: "rtExtThreadDestructor must call both rtPWaitFinish and rtPWaitEndWorkerHandoff unconditionally before gcExtMLock.lock()/gcExtMFreeHead",
 		},
 		{
 			name: "Mutant_WorkerAcquirePublishesWaitersBeforeWorkHandAck",

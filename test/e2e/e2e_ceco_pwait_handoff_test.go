@@ -174,10 +174,10 @@ func main() {
 	// 2. 20/20 real mutex contention replay: A enters rtPWaitTryClaimP while
 	// rtPWorkHandCount==0 and genuinely contends on rtPWaitLock (state==2);
 	// main publishes rtPWorkHandCount=1 before unlocking -> A yields 20/20!
-	// Start A at GOMAXPROCS(2) so strictly 1 worker M (bound to A) spawns, then
-	// cap rtActiveWorkers while growing to 3 Ps so 0 background workers pop mMain.
+	// Keep main UNLOCKED at GOMAXPROCS(2) while spawning A (so rtLockedMs==0,
+	// mathematically bounding workers <= 1 even under >10ms preemption), then
+	// pin rtActiveWorkers=256 BEFORE locking main and growing to 3 Ps!
 	runtime.GOMAXPROCS(2)
-	runtime.LockOSThread()
 	a2Ch := make(chan int32, 1)
 	var a2Locked, a2Capped, a2Ready, a2Go, a2Claimed, a2Done, a2Exit atomic.Int32
 	go func() {
@@ -208,6 +208,8 @@ func main() {
 		panic("expected strictly 1 worker (a2) before Subcase 2 lock-contention test")
 	}
 	rtAtomicStoreSeq32(&rtActiveWorkers, 256)
+	runtime.LockOSThread()
+	mMain = rtCurrentM()
 	a2Capped.Store(1)
 	runtime.GOMAXPROCS(3)
 	for round := int32(1); round <= 20; round++ {

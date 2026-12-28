@@ -105,38 +105,64 @@ func isUint32DefExpr(expr ast.Expr) bool {
 	return ok && isIdent(ce.Fun, "uint32") && len(ce.Args) == 1 && isIdent(ce.Args[0], "def")
 }
 
+func isIdentLtOne(expr ast.Expr, name string) bool {
+	be, ok := unwrapParen(expr).(*ast.BinaryExpr)
+	return ok && be.Op == token.LSS && isIdent(be.X, name) && isIntLit(be.Y, "1")
+}
+
 // nodeMutatesOrAliasesGlobalExempt reports whether node performs ANY direct
 // assignment (`=`, `|=`, `&^=`), inc/dec, non-load atomic write, or aliased
 // address-taking `&varName` outside direct `rtAtomicLoad*(&varName)` calls
 // (and, when allowBootZeroCAS is true, strictly ONE boot-only
-// `rtAtomicCas32(&varName, 0, uint32(def))` expression).
+// `rtAtomicCas32(&varName, 0, uint32(def))` inside `if n < 1 { ... if prev < 1 { ... } }`).
 func nodeMutatesOrAliasesGlobalExempt(node ast.Node, varName string, allowBootZeroCAS bool) bool {
 	allowedAddrs := make(map[*ast.UnaryExpr]bool)
-	bootCASCount := 0
 	ast.Inspect(node, func(n ast.Node) bool {
 		ce, ok := n.(*ast.CallExpr)
 		if !ok || len(ce.Args) == 0 {
 			return true
 		}
 		id, ok := ce.Fun.(*ast.Ident)
-		if !ok {
+		if !ok || !strings.HasPrefix(id.Name, "rtAtomicLoad") {
 			return true
 		}
-		ue, ok := unwrapParen(ce.Args[0]).(*ast.UnaryExpr)
-		if !ok || ue.Op != token.AND || !isIdent(ue.X, varName) {
-			return true
-		}
-		if strings.HasPrefix(id.Name, "rtAtomicLoad") {
+		if ue, ok := unwrapParen(ce.Args[0]).(*ast.UnaryExpr); ok && ue.Op == token.AND && isIdent(ue.X, varName) {
 			allowedAddrs[ue] = true
-		} else if allowBootZeroCAS && id.Name == "rtAtomicCas32" && len(ce.Args) == 3 &&
-			isIntLit(ce.Args[1], "0") && isUint32DefExpr(ce.Args[2]) {
-			bootCASCount++
-			if bootCASCount == 1 {
-				allowedAddrs[ue] = true
-			}
 		}
 		return true
 	})
+	if allowBootZeroCAS {
+		bootCASCount := 0
+		ast.Inspect(node, func(n ast.Node) bool {
+			outer, ok := n.(*ast.IfStmt)
+			if !ok || !isIdentLtOne(outer.Cond, "n") || outer.Body == nil {
+				return true
+			}
+			ast.Inspect(outer.Body, func(m ast.Node) bool {
+				inner, ok := m.(*ast.IfStmt)
+				if !ok || !isIdentLtOne(inner.Cond, "prev") || inner.Body == nil {
+					return true
+				}
+				ast.Inspect(inner.Body, func(k ast.Node) bool {
+					ce, ok := k.(*ast.CallExpr)
+					if !ok || !isIdent(ce.Fun, "rtAtomicCas32") || len(ce.Args) != 3 {
+						return true
+					}
+					ue, ok := unwrapParen(ce.Args[0]).(*ast.UnaryExpr)
+					if ok && ue.Op == token.AND && isIdent(ue.X, varName) &&
+						isIntLit(ce.Args[1], "0") && isUint32DefExpr(ce.Args[2]) {
+						bootCASCount++
+						if bootCASCount == 1 {
+							allowedAddrs[ue] = true
+						}
+					}
+					return true
+				})
+				return false
+			})
+			return false
+		})
+	}
 	bad := false
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch x := n.(type) {
@@ -307,9 +333,69 @@ func exprIsExactNotIdlePOrZeroHandoff(expr ast.Expr) bool {
 		(isExactSeqLoadCmpZero(be.X, "rtPWorkHandWaiters", token.EQL) && isNotIdleP(be.Y))
 }
 
+func isExactWorkerParkTokensEqZero(expr ast.Expr) bool {
+	be, ok := unwrapParen(expr).(*ast.BinaryExpr)
+	if !ok || be.Op != token.EQL {
+		return false
+	}
+	isMaskedParkLoad := func(e ast.Expr) bool {
+		m, ok := unwrapParen(e).(*ast.BinaryExpr)
+		if !ok || m.Op != token.AND {
+			return false
+		}
+		isParkLoad := func(x ast.Expr) bool {
+			ce, ok := unwrapParen(x).(*ast.CallExpr)
+			if !ok || len(ce.Args) != 1 {
+				return false
+			}
+			id, ok := ce.Fun.(*ast.Ident)
+			if !ok || !strings.HasPrefix(id.Name, "rtAtomicLoad") {
+				return false
+			}
+			ue, ok := unwrapParen(ce.Args[0]).(*ast.UnaryExpr)
+			return ok && ue.Op == token.AND && isIdent(ue.X, "rtWorkerPark")
+		}
+		isTokenMask := func(x ast.Expr) bool {
+			if isIdent(x, "rtWorkerParkTokenMask") {
+				return true
+			}
+			bl, ok := unwrapParen(x).(*ast.BasicLit)
+			return ok && bl.Kind == token.INT && strings.EqualFold(bl.Value, "0xFFFFFFFF")
+		}
+		return (isParkLoad(m.X) && isTokenMask(m.Y)) || (isTokenMask(m.X) && isParkLoad(m.Y))
+	}
+	return (isMaskedParkLoad(be.X) && isIntLit(be.Y, "0")) || (isIntLit(be.X, "0") && isMaskedParkLoad(be.Y))
+}
+
+func isDirectCallStmt(st ast.Stmt, fnName string) bool {
+	es, ok := st.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	ce, ok := unwrapParen(es.X).(*ast.CallExpr)
+	return ok && isIdent(ce.Fun, fnName)
+}
+
+func isDirectWakingMarkIfWorkerStmt(st ast.Stmt) bool {
+	es, ok := st.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	ce, ok := unwrapParen(es.X).(*ast.CallExpr)
+	if !ok || !isIdent(ce.Fun, "rtWorkerWakingMarkIfWorker") || len(ce.Args) != 2 {
+		return false
+	}
+	if !isIdent(ce.Args[0], "mp") {
+		return false
+	}
+	ue, ok := unwrapParen(ce.Args[1]).(*ast.UnaryExpr)
+	return ok && ue.Op == token.AND && isIdent(ue.X, "workerWaking")
+}
+
 // workerLoopRunCoroChainMarksWaking verifies EVERY `if rtRunCoroChain(...) { continue }`
 // site followed by `curP = nil` in rtWorkerLoop (both normal and spin dispatch)
-// calls rtWorkerWakingMarkIfWorker strictly before `curP = nil`.
+// executes an unconditional top-level `rtWorkerWakingMarkIfWorker(mp, &workerWaking)`
+// statement strictly before `curP = nil`.
 func workerLoopRunCoroChainMarksWaking(fn *ast.FuncDecl) bool {
 	if fn == nil || fn.Body == nil {
 		return false
@@ -327,7 +413,7 @@ func workerLoopRunCoroChainMarksWaking(fn *ast.FuncDecl) bool {
 			}
 			idxNil, idxMark := -1, -1
 			for j := i + 1; j < len(blk.List); j++ {
-				if astHasCall(blk.List[j], "rtWorkerWakingMarkIfWorker") && idxMark < 0 {
+				if isDirectWakingMarkIfWorkerStmt(blk.List[j]) && idxMark < 0 {
 					idxMark = j
 				}
 				if as, ok := blk.List[j].(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 &&

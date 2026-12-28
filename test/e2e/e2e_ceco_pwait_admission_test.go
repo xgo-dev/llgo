@@ -574,13 +574,19 @@ func main() {
 		for run2.Load() < round {
 		}
 		cSeqAfter := rtAtomicLoad64(&rtPWorkHandCommitSeq)
-		if cSeqAfter <= cSeqBefore || rtPWorkHandCommitM == mX.Load() || rtPWorkHandCommitM == uintptr(mMain) ||
-			(cSeqAfter == cSeqBefore+1 && rtPWorkHandCommitY != uintptr(pW)) {
+		if cSeqAfter <= cSeqBefore || rtPWorkHandCommitM == mX.Load() || rtPWorkHandCommitM == uintptr(mMain) {
 			rtPWaitEndWorkerHandoff(pW)
 			close(armCh)
 			panic("unexpected or missing commit-audit record in Subcase 3b")
 		}
-		completed3b++
+		if cSeqAfter == cSeqBefore+1 {
+			if rtPWorkHandCommitY != uintptr(pW) {
+				rtPWaitEndWorkerHandoff(pW)
+				close(armCh)
+				panic("unexpected yielder in single-commit Subcase 3b")
+			}
+			completed3b++
+		}
 		rtPWaitEndWorkerHandoff(pW)
 	}
 	close(armCh)
@@ -688,7 +694,8 @@ func main() {
 				panic("rtWakePForHandoff returned false despite live worker in subcase 4")
 			}
 		}
-		if calledWakePending && rtAtomicLoadSeq32(&rtWorkerWakeSeq) == seqBefore {
+		if calledWakePending && rtAtomicLoad64(&rtPWorkHandCommitSeq) == cSeq4 &&
+			rtAtomicLoadSeq32(&rtWorkerWakeSeq) == seqBefore {
 			noTokenRounds++
 		}
 		t0 := osNanotime()
