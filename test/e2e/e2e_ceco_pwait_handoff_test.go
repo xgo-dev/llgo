@@ -117,6 +117,9 @@ var rtPWorkHandCount uint32
 //go:linkname rtActiveWorkers runtime.rtActiveWorkers
 var rtActiveWorkers uint32
 
+//go:linkname rtSpawningMs runtime.rtSpawningMs
+var rtSpawningMs uint32
+
 //go:linkname rtAcquireIdlePForWorker runtime.rtAcquireIdlePForWorker
 func rtAcquireIdlePForWorker(prefer unsafe.Pointer) unsafe.Pointer
 
@@ -196,10 +199,14 @@ func main() {
 		}
 		a2Exit.Store(1)
 	}()
-	for a2Locked.Load() == 0 {
-		runtime.Gosched()
+	for a2Locked.Load() == 0 || rtAtomicLoadSeq32(&rtSpawningMs) != 0 {
 	}
 	savedAct2 := rtAtomicLoadSeq32(&rtActiveWorkers)
+	if savedAct2 != 1 {
+		a2Capped.Store(1)
+		close(a2Ch)
+		panic("expected strictly 1 worker (a2) before Subcase 2 lock-contention test")
+	}
 	rtAtomicStoreSeq32(&rtActiveWorkers, 256)
 	a2Capped.Store(1)
 	runtime.GOMAXPROCS(3)
@@ -207,7 +214,6 @@ func main() {
 		a2Claimed.Store(0)
 		a2Ch <- round
 		for a2Ready.Load() < round {
-			runtime.Gosched()
 		}
 		if _, ok := rtPWaitPush(pA); !ok {
 			rtAtomicStoreSeq32(&rtActiveWorkers, savedAct2)

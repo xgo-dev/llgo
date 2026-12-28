@@ -404,6 +404,17 @@ func pwaitParityMutants(
 			wantMatch: "guard sole granted P with idle <= 1",
 		},
 		{
+			name: "Mutant_WorkerAcquireSoleGuardExtraConjunct",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\tif idle <= 0 || (rtPWorkHandCount == 0 && rtPWaitGrantM != 0 && idle <= 1) {",
+					"\tif idle <= 0 || (rtPWorkHandCount == 0 && rtPWaitGrantM != 0 && idle <= 1 && idle > 1) {")
+				return model, f
+			},
+			wantMatch: "guard sole granted P with idle <= 1",
+		},
+		{
 			name: "Mutant_WorkerParkEnterSplitsLockInsideIf",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
@@ -448,6 +459,39 @@ func pwaitParityMutants(
 			wantMatch: "sched_procs.go:GOMAXPROCS mutates or aliases rtMaxProcsVal outside rtPublishMaxProcs",
 		},
 		{
+			name: "Mutant_GOMAXPROCSSecondZeroCAS",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"\tif n > rtMaxP {\n\t\tn = rtMaxP\n\t}",
+					"\tif n > rtMaxP {\n\t\tdef := 1\n\t\t_ = rtAtomicCas32(&rtMaxProcsVal, 0, uint32(def))\n\t\tn = rtMaxP\n\t}")
+				return model, f
+			},
+			wantMatch: "sched_procs.go:GOMAXPROCS mutates or aliases rtMaxProcsVal outside rtPublishMaxProcs",
+		},
+		{
+			name: "Mutant_GOMAXPROCSBootCASWrongArg",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"\tif rtAtomicCas32(&rtMaxProcsVal, 0, uint32(def)) {",
+					"\tif rtAtomicCas32(&rtMaxProcsVal, 0, uint32(n)) {")
+				return model, f
+			},
+			wantMatch: "sched_procs.go:GOMAXPROCS mutates or aliases rtMaxProcsVal outside rtPublishMaxProcs",
+		},
+		{
+			name: "Mutant_PackageVarAliasesAcquireIdlePLocked",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"var rtProcsUpdating uint32",
+					"var badAcquireFn = rtAcquireIdlePLocked\n\nvar rtProcsUpdating uint32")
+				return model, f
+			},
+			wantMatch: "sched_procs.go package-level var calls or aliases rtAcquireIdlePLocked",
+		},
+		{
 			name: "Mutant_ExtThreadDestructorOmitsPWaitFinish",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
@@ -456,7 +500,21 @@ func pwaitParityMutants(
 					"\trtPWaitEndWorkerHandoff(mp)")
 				return model, f
 			},
-			wantMatch: "rtExtThreadDestructor must call rtPWaitFinish and rtPWaitEndWorkerHandoff strictly before returning node to gcExtMFreeHead",
+			wantMatch: "rtExtThreadDestructor must call both rtPWaitFinish and rtPWaitEndWorkerHandoff strictly before gcExtMLock.lock()/gcExtMFreeHead",
+		},
+		{
+			name: "Mutant_ExtThreadDestructorMovesEndHandoffAfterFree",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "cgo_ext_thread.go",
+					"\trtPWaitFinish(mp, true)\n\trtPWaitEndWorkerHandoff(mp)",
+					"\trtPWaitFinish(mp, true)")
+				replaceOnce(t, f, "cgo_ext_thread.go",
+					"\tgcExtMLock.unlock()\n}",
+					"\tgcExtMLock.unlock()\n\trtPWaitEndWorkerHandoff(mp)\n}")
+				return model, f
+			},
+			wantMatch: "rtExtThreadDestructor must call both rtPWaitFinish and rtPWaitEndWorkerHandoff strictly before gcExtMLock.lock()/gcExtMFreeHead",
 		},
 		{
 			name: "Mutant_WorkerAcquirePublishesWaitersBeforeWorkHandAck",
@@ -561,6 +619,28 @@ func pwaitParityMutants(
 			wantMatch: "canSleep (including rtPWorkHandWaiters == 0)",
 		},
 		{
+			name: "Mutant_WorkerLoopParkUsesOrForHandoff",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\t\tcanSleep = (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 &&\n\t\t\t\t\t(!workerHasIdleP || rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0)",
+					"\t\t\t\tcanSleep = (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 ||\n\t\t\t\t\t(!workerHasIdleP || rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0)")
+				return model, f
+			},
+			wantMatch: "canSleep (including rtPWorkHandWaiters == 0)",
+		},
+		{
+			name: "Mutant_WorkerLoopSpinRunCoroChainOmitsWakingMark",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\t\t\tif rtRunCoroChain(mp, gp, done) {\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t\trtWorkerWakingMarkIfWorker(mp, &workerWaking)\n\t\t\t\t\tcurP = nil",
+					"\t\t\t\t\tif rtRunCoroChain(mp, gp, done) {\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t\tcurP = nil")
+				return model, f
+			},
+			wantMatch: "rtWorkerLoop must call rtWorkerWakingMarkIfWorker before curP = nil on every !rtRunCoroChain P-loss branch",
+		},
+		{
 			name: "Mutant_WorkerLoopSnapshotsIdlePBeforeParkEnter",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
@@ -581,6 +661,17 @@ func pwaitParityMutants(
 				replaceOnce(t, f, "sched_m.go",
 					"\t\t\tif !mp.isMain && rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 && rtHasIdleP() {",
 					"\t\t\tif !mp.isMain && rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0 && rtHasIdleP() {")
+				return model, f
+			},
+			wantMatch: "rtWorkerLoop must recheck !mp.isMain && rtPWorkHandWaiters != 0 && rtHasIdleP()",
+		},
+		{
+			name: "Mutant_WorkerLoopPreNetpollNegatesWaitersCheck",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\tif !mp.isMain && rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 && rtHasIdleP() {",
+					"\t\t\tif !mp.isMain && !(rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0) && rtHasIdleP() {")
 				return model, f
 			},
 			wantMatch: "rtWorkerLoop must recheck !mp.isMain && rtPWorkHandWaiters != 0 && rtHasIdleP()",

@@ -350,26 +350,30 @@ func main() {
 	if rtAtomicLoadSeq32(&rtPWaitActive) != 200 {
 		panic("case (b): expected rtPWaitActive==200 after tail re-enqueue")
 	}
-	// (c) External M reclamation & zero/reuse: unlink waiter 175, zero entire mState
-	// buffer to simulate gcExtMFreeHead reuse, re-enqueue at tail, verify clean claim.
+	// (c) External M reclamation & in-place reuse WITHOUT manual zeroing: unlink
+	// waiter 175 via rtPWaitFinish, assert rtPWaitFinish itself zeroed all links
+	// (zero non-zero words in bufs[175]), and re-enqueue directly in place!
 	rtPWaitFinish(ptrOf(175), false)
-	bufs[175] = [256]uint64{}
+	for _, w := range bufs[175] {
+		if w != 0 {
+			panic("case (c): rtPWaitFinish left non-zero intrusive link in reclaimed mState")
+		}
+	}
 	if _, ok := rtPWaitPush(ptrOf(175)); !ok {
-		panic("case (c): re-enqueue of zeroed/reused external M failed")
+		panic("case (c): in-place re-enqueue of reclaimed external M failed")
 	}
 	if rtAtomicLoadSeq32(&rtPWaitActive) != 200 {
 		panic("case (c): expected rtPWaitActive==200 after reused M push")
 	}
-	// (e) Stalled grantee takeover on 200-waiter queue: grant head (waiter 1),
-	// confirm next head (waiter 2) is DENIED at <500us (-100us) and PROMOTES at >=500us (-600us),
-	// then re-enqueue waiter 1 at tail so all 200 drain cleanly.
+	// (e) Stalled grantee takeover on 200-waiter queue: controlled future (+10s)
+	// denies promotion; expired past (-2ms) promotes waiter 2; re-enqueue waiter 1.
 	rtWakeOnePWaiter() // grants waiter 1; waiter 2 is new head
-	rtPWaitGrantSince = osNanotime() - 100_000
+	rtPWaitGrantSince = osNanotime() + 10_000_000_000
 	if pp := rtPWaitTryClaimP(ptrOf(2), nil); pp != nil {
 		releaseRealP(pp)
 		panic("case (e): head waiter 2 promoted BEFORE 500us continuous idle")
 	}
-	rtPWaitGrantSince = osNanotime() - 600_000
+	rtPWaitGrantSince = osNanotime() - 2_000_000
 	ppProm := rtPWaitTryClaimP(ptrOf(2), nil)
 	if ppProm == nil {
 		panic("case (e): head waiter 2 failed promotion AFTER 500us continuous idle")

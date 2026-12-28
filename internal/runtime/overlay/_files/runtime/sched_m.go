@@ -538,6 +538,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 					if rtRunCoroChain(mp, gp, done) {
 						continue
 					}
+					rtWorkerWakingMarkIfWorker(mp, &workerWaking)
 					curP = nil
 				} else {
 					rtStopSpinning(mp, false)

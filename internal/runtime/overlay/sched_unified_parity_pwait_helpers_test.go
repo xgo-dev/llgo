@@ -92,13 +92,27 @@ func funcDeclKey(fileName string, fn *ast.FuncDecl) string {
 	return fileName + ":method." + fn.Name.Name
 }
 
+func splitLandLeaves(expr ast.Expr) []ast.Expr {
+	e := unwrapParen(expr)
+	if be, ok := e.(*ast.BinaryExpr); ok && be.Op == token.LAND {
+		return append(splitLandLeaves(be.X), splitLandLeaves(be.Y)...)
+	}
+	return []ast.Expr{e}
+}
+
+func isUint32DefExpr(expr ast.Expr) bool {
+	ce, ok := unwrapParen(expr).(*ast.CallExpr)
+	return ok && isIdent(ce.Fun, "uint32") && len(ce.Args) == 1 && isIdent(ce.Args[0], "def")
+}
+
 // nodeMutatesOrAliasesGlobalExempt reports whether node performs ANY direct
 // assignment (`=`, `|=`, `&^=`), inc/dec, non-load atomic write, or aliased
 // address-taking `&varName` outside direct `rtAtomicLoad*(&varName)` calls
-// (and, when allowBootZeroCAS is true, the single boot-only
-// `rtAtomicCas32(&varName, 0, ...)` expression).
+// (and, when allowBootZeroCAS is true, strictly ONE boot-only
+// `rtAtomicCas32(&varName, 0, uint32(def))` expression).
 func nodeMutatesOrAliasesGlobalExempt(node ast.Node, varName string, allowBootZeroCAS bool) bool {
 	allowedAddrs := make(map[*ast.UnaryExpr]bool)
+	bootCASCount := 0
 	ast.Inspect(node, func(n ast.Node) bool {
 		ce, ok := n.(*ast.CallExpr)
 		if !ok || len(ce.Args) == 0 {
@@ -114,8 +128,12 @@ func nodeMutatesOrAliasesGlobalExempt(node ast.Node, varName string, allowBootZe
 		}
 		if strings.HasPrefix(id.Name, "rtAtomicLoad") {
 			allowedAddrs[ue] = true
-		} else if allowBootZeroCAS && id.Name == "rtAtomicCas32" && len(ce.Args) == 3 && isIntLit(ce.Args[1], "0") {
-			allowedAddrs[ue] = true
+		} else if allowBootZeroCAS && id.Name == "rtAtomicCas32" && len(ce.Args) == 3 &&
+			isIntLit(ce.Args[1], "0") && isUint32DefExpr(ce.Args[2]) {
+			bootCASCount++
+			if bootCASCount == 1 {
+				allowedAddrs[ue] = true
+			}
 		}
 		return true
 	})
@@ -147,41 +165,40 @@ func nodeMutatesOrAliasesGlobalExempt(node ast.Node, varName string, allowBootZe
 
 // exprMatchesSoleGrantedPRefusal verifies expr is the exact outer disjunction
 // `idle <= 0 || (rtPWorkHandCount == 0 && rtPWaitGrantM != 0 && idle <= 1)`
-// (rejecting `idle <= 0 && (...)` or weakened `idle < 1`).
+// with strictly those 3 leaves in the conjunction (rejecting `&&` outer op,
+// weakened `idle < 1`, or extra/contradictory conjuncts like `&& idle > 1`).
 func exprMatchesSoleGrantedPRefusal(expr ast.Expr) bool {
 	isIdleLEQZero := func(e ast.Expr) bool {
 		be, ok := unwrapParen(e).(*ast.BinaryExpr)
 		return ok && be.Op == token.LEQ && isIdent(be.X, "idle") && isIntLit(be.Y, "0")
 	}
-	var checkConj func(ast.Expr) (bool, bool, bool)
-	checkConj = func(e ast.Expr) (hasHandZero, hasGrantNeq, hasIdleLEQ1 bool) {
-		be, ok := unwrapParen(e).(*ast.BinaryExpr)
-		if !ok {
-			return false, false, false
-		}
-		if be.Op == token.LAND {
-			h1, g1, i1 := checkConj(be.X)
-			h2, g2, i2 := checkConj(be.Y)
-			return h1 || h2, g1 || g2, i1 || i2
-		}
-		if be.Op == token.EQL &&
-			((isIdent(be.X, "rtPWorkHandCount") && isIntLit(be.Y, "0")) ||
-				(isIntLit(be.X, "0") && isIdent(be.Y, "rtPWorkHandCount"))) {
-			return true, false, false
-		}
-		if be.Op == token.NEQ &&
-			((isIdent(be.X, "rtPWaitGrantM") && isIntLit(be.Y, "0")) ||
-				(isIntLit(be.X, "0") && isIdent(be.Y, "rtPWaitGrantM"))) {
-			return false, true, false
-		}
-		if be.Op == token.LEQ && isIdent(be.X, "idle") && isIntLit(be.Y, "1") {
-			return false, false, true
-		}
-		return false, false, false
-	}
 	isSoleConj := func(e ast.Expr) bool {
-		h, g, i := checkConj(e)
-		return h && g && i
+		leaves := splitLandLeaves(e)
+		if len(leaves) != 3 {
+			return false
+		}
+		var hasHandZero, hasGrantNeq, hasIdleLEQ1 bool
+		for _, leaf := range leaves {
+			be, ok := leaf.(*ast.BinaryExpr)
+			if !ok {
+				return false
+			}
+			switch {
+			case be.Op == token.EQL &&
+				((isIdent(be.X, "rtPWorkHandCount") && isIntLit(be.Y, "0")) ||
+					(isIntLit(be.X, "0") && isIdent(be.Y, "rtPWorkHandCount"))):
+				hasHandZero = true
+			case be.Op == token.NEQ &&
+				((isIdent(be.X, "rtPWaitGrantM") && isIntLit(be.Y, "0")) ||
+					(isIntLit(be.X, "0") && isIdent(be.Y, "rtPWaitGrantM"))):
+				hasGrantNeq = true
+			case be.Op == token.LEQ && isIdent(be.X, "idle") && isIntLit(be.Y, "1"):
+				hasIdleLEQ1 = true
+			default:
+				return false
+			}
+		}
+		return hasHandZero && hasGrantNeq && hasIdleLEQ1
 	}
 	be, ok := unwrapParen(expr).(*ast.BinaryExpr)
 	if !ok || be.Op != token.LOR {
@@ -290,16 +307,45 @@ func exprIsExactNotIdlePOrZeroHandoff(expr ast.Expr) bool {
 		(isExactSeqLoadCmpZero(be.X, "rtPWorkHandWaiters", token.EQL) && isNotIdleP(be.Y))
 }
 
-func exprContainsExactSeqLoadNeqZero(expr ast.Expr, varName string) bool {
-	found := false
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if e, ok := n.(ast.Expr); ok && isExactSeqLoadCmpZero(e, varName, token.NEQ) {
-			found = true
-			return false
+// workerLoopRunCoroChainMarksWaking verifies EVERY `if rtRunCoroChain(...) { continue }`
+// site followed by `curP = nil` in rtWorkerLoop (both normal and spin dispatch)
+// calls rtWorkerWakingMarkIfWorker strictly before `curP = nil`.
+func workerLoopRunCoroChainMarksWaking(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Body == nil {
+		return false
+	}
+	sites, okSites := 0, 0
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		blk, ok := n.(*ast.BlockStmt)
+		if !ok {
+			return true
+		}
+		for i, st := range blk.List {
+			ifs, ok := st.(*ast.IfStmt)
+			if !ok || !astHasCall(ifs.Cond, "rtRunCoroChain") {
+				continue
+			}
+			idxNil, idxMark := -1, -1
+			for j := i + 1; j < len(blk.List); j++ {
+				if astHasCall(blk.List[j], "rtWorkerWakingMarkIfWorker") && idxMark < 0 {
+					idxMark = j
+				}
+				if as, ok := blk.List[j].(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 &&
+					isIdent(as.Lhs[0], "curP") && isIdent(as.Rhs[0], "nil") {
+					idxNil = j
+					break
+				}
+			}
+			if idxNil > i {
+				sites++
+				if idxMark > i && idxMark < idxNil {
+					okSites++
+				}
+			}
 		}
 		return true
 	})
-	return found
+	return sites >= 2 && okSites == sites
 }
 
 // funcClearsIntrusiveLinks reports whether fn unconditionally assigns 0 to
