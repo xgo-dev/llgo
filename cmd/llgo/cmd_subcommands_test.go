@@ -21,7 +21,7 @@ func TestCLIHelpListsNewSubcommands(t *testing.T) {
 	if code := runCLI([]string{"help"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("llgo help failed (%d): %s", code, errBuf.String())
 	}
-	for _, cmd := range []string{"flash", "monitor", "debug", "gdb", "lldb"} {
+	for _, cmd := range []string{"flash", "monitor", "wasmpack", "debug", "gdb", "lldb"} {
 		if !strings.Contains(out.String(), cmd) {
 			t.Errorf("llgo help missing subcommand %q:\n%s", cmd, out.String())
 		}

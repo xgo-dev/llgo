@@ -134,7 +134,7 @@ func (d *Driver) compileAndCachePlannedShard(
 			"bytes": len(payload),
 		})
 	}
-	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
+	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	ref, serr := putCachedObjectRef(diskCache, storeKey, payload, out.PCLN, needPCLN)
 	if serr != nil {
 		if singleShard {
@@ -167,7 +167,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 	if plan == nil {
 		return
 	}
-	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
+	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	pPath := pl.pkgPath
 	if plan.NumShards() == 1 {
 		if len(pl.goShardHits) > 0 && pl.goShardHits[0] {

@@ -580,7 +580,7 @@ func (d *Driver) getOrBuildEntryMain(
 		diskCache = d.diskCache
 	}
 
-	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
+	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	key := ObjectKey(d.backend, cgu.Hash, [32]byte{}, baseCodegenCfg)
 	if ref, hit := getCachedObjectRef(diskCache, key, needPCLN); hit {
 		return ref, nil

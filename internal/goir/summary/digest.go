@@ -316,7 +316,7 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v17\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v18\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -398,6 +398,7 @@ func (s *RawSummary) Digest() [32]byte {
 			writeStr(gi.GlobalSym)
 			writeStr(gi.SlotKey)
 		}
+		writeU64(f.MakeFuncInParamMask)
 		writeBool(f.HasIndirectCall)
 		writeBool(f.LocalSuspend)
 		writeBool(f.LocalSafepoint)
@@ -488,6 +489,47 @@ func (s *RawSummary) Digest() [32]byte {
 
 	writeStrSet(s.StructTypes)
 	writeStrSet(s.TypelinkLeafTypes)
+	if len(s.FuncTypes) == 0 {
+		writeU64(0)
+	} else {
+		fts := make([]FuncTypeMeta, len(s.FuncTypes))
+		for i, ft := range s.FuncTypes {
+			fts[i] = ft.Clone()
+		}
+		slices.SortFunc(fts, func(a, b FuncTypeMeta) int {
+			return cmp.Or(cmp.Compare(a.TypeKey, b.TypeKey), cmp.Compare(a.SigKey, b.SigKey))
+		})
+		writeU64(uint64(len(fts)))
+		for _, ft := range fts {
+			writeStr(ft.TypeKey)
+			writeStr(ft.SigKey)
+			writeParamSigs(ft.ParamSigs)
+		}
+	}
+	if len(s.ExportedMethodSigs) == 0 {
+		writeU64(0)
+	} else {
+		ems := make([]MethodFuncSig, len(s.ExportedMethodSigs))
+		for i, em := range s.ExportedMethodSigs {
+			ems[i] = em.Clone()
+		}
+		slices.SortFunc(ems, func(a, b MethodFuncSig) int {
+			return cmp.Or(
+				cmp.Compare(a.Receiver, b.Receiver),
+				cmp.Compare(a.NoRecvSigKey, b.NoRecvSigKey),
+				cmp.Compare(a.RecvSigKey, b.RecvSigKey),
+				cmp.Compare(a.RecvFuncSig, b.RecvFuncSig),
+			)
+		})
+		writeU64(uint64(len(ems)))
+		for _, em := range ems {
+			writeStr(em.Receiver)
+			writeStr(em.NoRecvSigKey)
+			writeStr(em.RecvSigKey)
+			writeStr(em.RecvFuncSig)
+			writeParamSigs(em.ParamSigs)
+		}
+	}
 	writeU64(uint64(len(s.ImmutableGlobals)))
 	for _, ig := range s.ImmutableGlobals {
 		writeStr(ig.Sym)

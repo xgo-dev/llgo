@@ -732,9 +732,10 @@ func (a *analyzeState) finalizeSortedSlotTargets() {
 }
 
 type closedFuncSigIndex struct {
-	enabled bool
-	sigs    []string
-	nodeID  map[string]int
-	targets map[string][]int
-	unknown map[string]bool
+	enabled         bool
+	sigs            []string
+	nodeID          map[string]int
+	targets         map[string][]int
+	unknown         map[string]bool
+	makeFuncUnknown map[string]bool
 }

@@ -118,6 +118,7 @@ func buildRichRawSummary() *RawSummary {
 				}},
 				FactoryOwnerSym:          "example.com/pkg.make",
 				FactoryOwnerParamMask:    0b01,
+				MakeFuncInParamMask:      0b01,
 				WrittenUnexportedGlobals: []string{"example.com/pkg.hook"},
 				GlobalFuncCalls: []GlobalFuncCall{{
 					GlobalSym: "example.com/pkg.onceFn",
@@ -199,6 +200,21 @@ func buildRichRawSummary() *RawSummary {
 		MethodTypeChildren: []MethodTypeEdge{
 			{Receiver: repeatedType, MethodKey: "Process(int)error", Types: []string{"int", "error"}},
 		},
+		FuncTypes: []FuncTypeMeta{
+			{
+				TypeKey:   `N("example.com/pkg.Iter")`,
+				SigKey:    "func(func(int)->(bool))->()",
+				ParamSigs: []ParamSig{{ParamIdx: 0, SigKey: "func(int)->(bool)"}},
+			},
+		},
+		ExportedMethodSigs: []MethodFuncSig{
+			{
+				Receiver:     repeatedType,
+				NoRecvSigKey: "func(int)->(error)",
+				RecvSigKey:   "func(*example.com/pkg.Node,int)->(error)",
+				ParamSigs:    []ParamSig{{ParamIdx: 0, SigKey: "func(int)->(bool)"}},
+			},
+		},
 		StructTypes:       []string{repeatedType},
 		TypelinkLeafTypes: []string{`N("example.com/pkg.Node")`, `iface{Process(int)error}`},
 		ImmutableGlobals: []ImmutableGlobalBinding{
@@ -235,14 +251,14 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	}
 	// Also verify nested FuncSummary, ReachSummary, and LocalEscape field counts
 	// stay in sync with codec.go.
-	if got := reflect.TypeOf(RawSummary{}).NumField(); got != 14 {
-		t.Fatalf("RawSummary field count changed (%d != 14); update codec.go", got)
+	if got := reflect.TypeOf(RawSummary{}).NumField(); got != 16 {
+		t.Fatalf("RawSummary field count changed (%d != 16); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 7 {
 		t.Fatalf("ReachSummary field count changed (%d != 7); update codec.go", got)
 	}
-	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 51 {
-		t.Fatalf("FuncSummary field count changed (%d != 51); update codec.go", got)
+	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 52 {
+		t.Fatalf("FuncSummary field count changed (%d != 52); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 8 {
 		t.Fatalf("ReachUses field count changed (%d != 8); update codec.go", got)
@@ -414,7 +430,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 		t.Fatal("expected error on out-of-range string ID")
 	}
 
-	// Invalid FuncSummary flags (bit 17 set beyond 0x1ffff) must fail.
+	// Invalid FuncSummary flags (bit 25 set beyond 0x1ffffff) must fail.
 	var badFF []byte
 	badFF = append(badFF, rawSummaryCodecMagic[:]...)
 	badFF = binary.LittleEndian.AppendUint32(badFF, rawSummaryCodecVersion)
@@ -425,7 +441,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	badFF = append(badFF, 0)               // topFlags = 0 (no Reach)
 	badFF = binary.AppendUvarint(badFF, 1) // 1 FuncSummary
 	badFF = append(badFF, 0, 0)            // reachUses, runtimeInit
-	badFF = binary.AppendUvarint(badFF, 1<<17)
+	badFF = binary.AppendUvarint(badFF, 1<<25)
 	badFF = append(badFF, make([]byte, 20)...)
 	if _, err := Decode(badFF); err == nil {
 		t.Fatal("expected error on invalid FuncSummary flags")

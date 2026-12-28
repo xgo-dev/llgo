@@ -250,7 +250,7 @@ func (d *Driver) buildReachableCodegenActions(
 		codegenSem = newPrioritySem(workerCap)
 	}
 	midSem := newPrioritySem(max(workerCap/2, 1))
-	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
+	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 
 	for i, pkgPath := range prep.reachableOrder {
 		idx := i

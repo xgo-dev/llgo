@@ -2,9 +2,7 @@ package irgate_test
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -414,6 +412,42 @@ func PureReflectMakeFunc(x int32) int32 {
 	return fn(x, 2) + 1
 }
 
+// Scoped reflect.MakeFunc isolation controls: unrelated pure indirect funcval
+// and 3-impl polymorphic interface dispatch in the same binary as live
+// suspending reflect.MakeFunc.
+//go:noinline
+func strLenA(s string) int { return len(s) + 1 }
+
+//go:noinline
+func strLenB(s string) int { return len(s)*2 + 3 }
+
+//go:noinline
+func PureIndirectUnrelatedSig(fn func(string) int, s string) int {
+	return fn(s) + 1
+}
+
+type pureStrIface interface {
+	Measure(string, int) int
+}
+
+type pureStrImplA struct{ bias int }
+type pureStrImplB struct{ bias int }
+type pureStrImplC struct{ bias int }
+
+//go:noinline
+func (a *pureStrImplA) Measure(s string, k int) int { return len(s) + k + a.bias }
+
+//go:noinline
+func (b *pureStrImplB) Measure(s string, k int) int { return len(s)*2 + k + b.bias }
+
+//go:noinline
+func (c *pureStrImplC) Measure(s string, k int) int { return len(s)*3 + k + c.bias }
+
+//go:noinline
+func PureIfaceUnrelatedSig(p pureStrIface, s string) int {
+	return p.Measure(s, 1) + 1
+}
+
 func main() {
 	ch := make(chan int, 1)
 	ch <- 1
@@ -421,6 +455,10 @@ func main() {
 	_ = AsyncReflectCall(ch, 6) + PureReflectCall(6)
 	_ = AsyncReflectMethodByName(w, ch, 7) + PureReflectMethodByName(w, 7)
 	_ = AsyncReflectMakeFunc(ch, 8) + int(PureReflectMakeFunc(8))
+	_ = PureIndirectUnrelatedSig(strLenA, "hi") + PureIndirectUnrelatedSig(strLenB, "hello")
+	_ = PureIfaceUnrelatedSig(&pureStrImplA{bias: 1}, "a") +
+		PureIfaceUnrelatedSig(&pureStrImplB{bias: 2}, "bb") +
+		PureIfaceUnrelatedSig(&pureStrImplC{bias: 3}, "ccc")
 }
 `
 
@@ -543,8 +581,7 @@ func runCGoCInteropShowcase(t *testing.T, env *showcaseEnv) {
 func runAsyncColoringShowcase(t *testing.T, env *showcaseEnv) {
 	t.Helper()
 
-	// Program A: closed-world async coloring across forms 1-6 + 10 (no reflect,
-	// so reflect.Value.Seq -> reflect.MakeFunc does not open indirect-call sigs).
+	// Program A: closed-world async coloring across forms 1-6 + 10 without reflect.
 	dirA := t.TempDir()
 	writeTestFile(t, dirA, "go.mod", "module example.com/asynccoloring\n\ngo 1.24\n")
 	writeTestFile(t, dirA, "main.go", asyncColoringShowcaseSrc)
@@ -552,7 +589,9 @@ func runAsyncColoringShowcase(t *testing.T, env *showcaseEnv) {
 	verifyAErr := verifyArtifactsParallel(env.clangPath, artsA)
 	modA := parseIRModule(artsA["main"].IR)
 
-	// Program B: forms 7-9 (reflect.Value.Call, reflect.Value.MethodByName.Call, reflect.MakeFunc).
+	// Program B: forms 7-9 (reflect.Value.Call, reflect.Value.MethodByName.Call,
+	// reflect.MakeFunc) plus unrelated pure indirect funcval and dynamic
+	// interface dispatches proving scoped MakeFunc signature isolation.
 	dirB := t.TempDir()
 	writeTestFile(t, dirB, "go.mod", "module example.com/asyncreflect\n\ngo 1.24\n")
 	writeTestFile(t, dirB, "main.go", asyncReflectShowcaseSrc)
@@ -621,6 +660,8 @@ func runAsyncColoringShowcase(t *testing.T, env *showcaseEnv) {
 		{modA, "pure_callback_reentry$go"},
 		{modB, "main.pureAddRef"},
 		{modB, "(*main.refWorker).DoPure"},
+		{modB, "main.PureIndirectUnrelatedSig"},
+		{modB, "main.PureIfaceUnrelatedSig"},
 	}
 	for _, tc := range pureControls {
 		fn := tc.mod.funcs[tc.name]
@@ -631,6 +672,30 @@ func runAsyncColoringShowcase(t *testing.T, env *showcaseEnv) {
 				!strings.Contains(fn.raw, "$cfence"),
 			fmt.Sprintf("pure control %s must emit 0 $resume, 0 coroAllocFrame, 0 $cfence", tc.name))
 	}
+
+	// Scoped reflect.MakeFunc isolation: unrelated pure indirect funcval and
+	// 3-impl dynamic interface dispatch in Program B must remain genuinely
+	// indirect/polymorphic with zero suspFrame (+8) check or coroutine split.
+	pureIndUnrel := modB.funcs["main.PureIndirectUnrelatedSig"]
+	add("async_coloring:makefunc_scoped_pure_indirect_unrelated_sig",
+		pureIndUnrel != nil && modB.funcs["main.PureIndirectUnrelatedSig$resume"] == nil &&
+			!slices.Contains(pureIndUnrel.calls, "main.strLenA") &&
+			!slices.Contains(pureIndUnrel.calls, "main.strLenB") &&
+			!strings.Contains(pureIndUnrel.raw, "coroPoolAlloc") &&
+			!strings.Contains(pureIndUnrel.raw, "coroAllocFrame") &&
+			!strings.Contains(pureIndUnrel.raw, "i64 8"),
+		"PureIndirectUnrelatedSig must stay genuine indirect call with 0 $resume, 0 coroAllocFrame, 0 suspFrame (+8) check")
+
+	pureIfaceUnrel := modB.funcs["main.PureIfaceUnrelatedSig"]
+	add("async_coloring:makefunc_scoped_pure_iface_unrelated_sig",
+		pureIfaceUnrel != nil && modB.funcs["main.PureIfaceUnrelatedSig$resume"] == nil &&
+			!slices.Contains(pureIfaceUnrel.calls, "(*main.pureStrImplA).Measure") &&
+			!slices.Contains(pureIfaceUnrel.calls, "(*main.pureStrImplB).Measure") &&
+			!slices.Contains(pureIfaceUnrel.calls, "(*main.pureStrImplC).Measure") &&
+			!strings.Contains(pureIfaceUnrel.raw, "coroPoolAlloc") &&
+			!strings.Contains(pureIfaceUnrel.raw, "coroAllocFrame") &&
+			!strings.Contains(pureIfaceUnrel.raw, "i64 8"),
+		"PureIfaceUnrelatedSig must stay genuine 3-impl dynamic dispatch with 0 $resume, 0 coroAllocFrame, 0 suspFrame (+8) check")
 
 	snap := buildFullIRSnapshot(modA, []string{
 		"main.AsyncDirect",
@@ -668,44 +733,9 @@ func runAsyncColoringShowcase(t *testing.T, env *showcaseEnv) {
 		normalizeFuncBodyIR(modB.funcs["main.AsyncReflectMakeFunc$resume"].raw) + "\n\n" +
 		normalizeFuncBodyIR(modB.funcs["main.PureReflectMakeFunc"].raw) + "\n\n" +
 		normalizeFuncBodyIR(modB.funcs["main.pureAddRef"].raw) + "\n\n" +
-		normalizeFuncBodyIR(modB.funcs["(*main.refWorker).DoPure"].raw) + "\n"
+		normalizeFuncBodyIR(modB.funcs["(*main.refWorker).DoPure"].raw) + "\n\n" +
+		normalizeFuncBodyIR(modB.funcs["main.PureIndirectUnrelatedSig"].raw) + "\n\n" +
+		normalizeFuncBodyIR(modB.funcs["main.PureIfaceUnrelatedSig"].raw) + "\n"
 	assertOrUpdateIRSnapshot(t, filepath.Join("testdata", "ir_snapshots", "async_coloring.ir.snap"), snap)
 	enforceIRRatchet(t, "IR Showcase: async_coloring", checks, nil)
-}
-
-func runSIMDShowcase(t *testing.T, env *showcaseEnv) {
-	t.Helper()
-	if _, statErr := os.Stat(filepath.Join(runtime.GOROOT(), "src", "simd", "archsimd")); statErr != nil {
-		t.Skip("GOROOT lacks Go 1.27 simd/archsimd")
-	}
-	t.Setenv("GOEXPERIMENT", "simd")
-	simdDir := t.TempDir()
-	writeTestFile(t, simdDir, "go.mod", "module example.com/simdshowcase\n\ngo 1.27\n")
-	writeTestFile(t, simdDir, "main.go", simdShowcaseSrc)
-	simdArts := env.inspectO2(t, simdDir)
-	simdVerifyErr := verifyArtifactsParallel(env.clangPath, simdArts)
-	simdMod := parseIRModule(simdArts["main"].IR)
-	simdDirectFn := simdMod.funcs["main.ShowcaseSIMDDirectAndMasks"]
-	poisonErrs := checkPoisonAndNonCoroUndef(map[string]*parsedIRModule{"simdO2": simdMod})
-
-	var checks []irCheckResult
-	add := func(id string, passed bool, detail string) {
-		checks = append(checks, irCheckResult{id: id, passed: passed, detail: detail})
-	}
-	add("simd_archsimd:opt_verify_O2_all_modules", simdVerifyErr == nil, fmt.Sprintf("%v", simdVerifyErr))
-	add("simd_archsimd:zero_poison_and_noncoro_undef", len(poisonErrs) == 0, strings.Join(poisonErrs, "; "))
-	add("simd_archsimd:hw_vector_ops_emitted",
-		simdDirectFn != nil &&
-			strings.Contains(simdDirectFn.raw, "add <4 x i32>") &&
-			strings.Contains(simdDirectFn.raw, "llvm.smax.v4i32") &&
-			strings.Contains(simdDirectFn.raw, "llvm.sadd.sat.v8i16") &&
-			strings.Contains(simdDirectFn.raw, "llvm.sqrt.v4f32"),
-		"ShowcaseSIMDDirectAndMasks must emit native LLVM vector ops")
-
-	simdSnap := buildFullIRSnapshot(simdMod, []string{
-		"main.ShowcaseSIMDDirectAndMasks",
-		"main.ShowcaseSIMD5FormsAndFMV",
-	})
-	assertOrUpdateIRSnapshot(t, filepath.Join("testdata", "ir_snapshots", "simd_archsimd.ir.snap"), simdSnap)
-	enforceIRRatchet(t, "IR Showcase: simd_archsimd", checks, nil)
 }

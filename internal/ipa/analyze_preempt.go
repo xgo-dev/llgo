@@ -534,14 +534,16 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 
 // collectClosedFuncSigs indexes reachable typed OpCallIndirect signatures and
 // matching address-taken/closure FuncValSigs targets when closed-world indirect
-// signature partitioning is sound (closed world, complete Reach metadata, and
-// reflect.MakeFunc unreachable). Package runtime is excluded because its
-// non-whitelisted trampolines (rtReflectCallDispatch, gcInvokeFinalizer) cast
-// raw unsafe.Pointer code pointers to synthetic ABI signatures; compiler-owned
-// internal/sync HashTrieMap hash/equal hooks stay handled independently by
-// isNonSuspendingRuntimeSig even when reflect.MakeFunc is reachable.
+// signature partitioning is sound (closed world and complete Reach metadata).
+// When reflect.MakeFunc is reachable, only signatures soundly producible by
+// MakeFunc are marked unknown while unrelated signatures and static
+// ParamCallMask call sites stay closed. Package runtime is excluded because
+// its non-whitelisted trampolines (rtReflectCallDispatch, gcInvokeFinalizer)
+// cast raw unsafe.Pointer code pointers to synthetic ABI signatures;
+// compiler-owned internal/sync HashTrieMap hash/equal hooks stay handled
+// independently by isNonSuspendingRuntimeSig.
 func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map[string]int, nodeBase int, noEsc []uint64) closedFuncSigIndex {
-	if a.opts.PluginHostOpenWorld || a.anyMissingReach || a.funcReachable["reflect.MakeFunc"] {
+	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
 		return closedFuncSigIndex{}
 	}
 	sigSet := make(map[string]struct{})
@@ -641,5 +643,8 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 		}
 	}
 	a.collectReachableGlobalFuncValSigs(&idx, funcID, seenEdge)
+	if a.funcReachable["reflect.MakeFunc"] {
+		a.markMakeFuncUnknownSigs(&idx, reachFuncs)
+	}
 	return idx
 }

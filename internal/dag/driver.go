@@ -542,6 +542,7 @@ func (d *Driver) buildWithGraph(
 		extraLinkFlags = ensureLinuxExternalBuildIDFlag(prepared.spec, cfg.PCLNMode, extraLinkFlags)
 	}
 
+	wasmDeferStrip := prepared.spec.IsWasm() && cfg.PCLNMode == build.PCLNExternal
 	linkCfg := linker.Config{
 		Target:           prepared.spec,
 		Tools:            nativeTC,
@@ -558,9 +559,9 @@ func (d *Driver) buildWithGraph(
 		LibDirs:          cgoLibDirs,
 		Libs:             cgoLibs,
 		LinkerScript:     prepared.spec.LinkerScript,
-		Strip:            prepared.ldSpec.Strip,
-		StripDebug:       !effDbg && (prepared.ldSpec.EffectiveStripDebug() || (prepared.spec.IsDarwin() && cfg.Mode == build.ModeCShared)),
-		PreserveDebug:    effDbg && prepared.ldSpec.Strip,
+		Strip:            prepared.ldSpec.Strip && !wasmDeferStrip,
+		StripDebug:       !effDbg && !wasmDeferStrip && (prepared.ldSpec.EffectiveStripDebug() || (prepared.spec.IsDarwin() && cfg.Mode == build.ModeCShared)),
+		PreserveDebug:    effDbg && prepared.ldSpec.Strip && !wasmDeferStrip,
 		CompressDWARF:    effectiveLinkCompressDWARF(prepared.spec, cfg, effDbg),
 		FastLink:         cfg.OptLevel == build.OptO0,
 		Race:             cfg.Race,
@@ -591,6 +592,9 @@ func (d *Driver) buildWithGraph(
 		inputDigests = append(inputDigests, collectExternalPCLNDigests(pclnRefs)...)
 	}
 	linkCfgDigest := derivePCLNLinkConfig(linker.ConfigDigest(linkPlan), cfg.PCLNMode, cfg.PCLNLoad)
+	if prepared.spec.IsWasm() {
+		linkCfgDigest = deriveWasmLinkArtifactConfig(linkCfgDigest, cfg.DebugArtifact, effDbg, prepared.ldSpec.Strip)
+	}
 	linkKey := LinkKey(linkCfgDigest, inputDigests)
 
 	relinked, artifactSize, err := linkAndFinalizeArtifact(
