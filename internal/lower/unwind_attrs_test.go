@@ -357,13 +357,38 @@ func PureLeaf(x int) int {
 			}
 		}
 
-		// Verify emitted LLVM IR reflects volatile vs non-volatile lowering.
+		// Verify emitted LLVM IR reflects volatile vs non-volatile lowering
+		// AND uwtable(sync) retention on PureLeaf when HasPanicOnFault() == true.
 		ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec})
 		if err != nil {
 			t.Fatalf("llvm.EmitIR: %v", err)
 		}
 		if !strings.Contains(ir, "store volatile") {
 			t.Fatal("expected emitted LLVM IR to contain volatile defer_mask stores")
+		}
+		leafIdx := strings.Index(ir, `@"example.com/recvol.PureLeaf"(`)
+		if leafIdx < 0 {
+			t.Fatal("missing PureLeaf in emitted LLVM IR")
+		}
+		leafEnd := strings.IndexByte(ir[leafIdx:], '\n')
+		leafDef := ir[leafIdx : leafIdx+leafEnd]
+		hIdx := strings.LastIndexByte(leafDef, '#')
+		if hIdx < 0 {
+			t.Fatalf("PureLeaf missing attr group: %s", leafDef)
+		}
+		grp := strings.Fields(leafDef[hIdx:])[0]
+		aIdx := strings.Index(ir, "attributes "+grp+" = {")
+		if aIdx < 0 {
+			t.Fatalf("missing attribute group %s in IR", grp)
+		}
+		aEnd := strings.IndexByte(ir[aIdx:], '\n')
+		attrLine := ir[aIdx : aIdx+aEnd]
+		if wantNamedVolatile {
+			if !strings.Contains(attrLine, "uwtable(sync)") || strings.Contains(attrLine, "nounwind") {
+				t.Fatalf("PureLeaf attrs with HasPanicOnFault=true must carry uwtable(sync) without nounwind, got: %s", attrLine)
+			}
+		} else if !strings.Contains(attrLine, "nounwind") {
+			t.Fatalf("PureLeaf attrs with HasPanicOnFault=false must carry nounwind, got: %s", attrLine)
 		}
 	}
 

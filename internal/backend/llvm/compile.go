@@ -94,6 +94,9 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 	if abi := strings.TrimSpace(rt.targetABI); abi != "" {
 		args = append(args, "-mabi="+abi)
 	}
+	if opts.DisableShrinkWrap {
+		args = append(args, "-mllvm", "-enable-shrink-wrap=false")
+	}
 
 	args = append(args, b.extraArgs...)
 	return args, nil
@@ -103,7 +106,7 @@ func (b *Backend) canUseDirectCC1(opts backend.Options) bool {
 	if runtime.GOOS == "windows" || b.clangPath == "" || len(b.extraArgs) > 0 {
 		return false
 	}
-	if opts.Race || opts.ASan || opts.MSan {
+	if opts.Race || opts.ASan || opts.MSan || opts.DisableShrinkWrap {
 		return false
 	}
 	if pgo := strings.TrimSpace(opts.LLVMPGO); pgo != "" && pgo != "off" {

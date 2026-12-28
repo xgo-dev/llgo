@@ -336,6 +336,9 @@ func pkgBackendOptions(base backend.Options, cfg build.Config, prep *preparedBui
 	if pkgGC.DisableOpt {
 		base.OptLevel = backend.OptO0
 	}
+	if prep != nil && prep.spec != nil && prep.spec.IsDarwin() && prep.facts != nil && prep.facts.HasPanicOnFault() {
+		base.DisableShrinkWrap = true
+	}
 	return base, nil
 }
 

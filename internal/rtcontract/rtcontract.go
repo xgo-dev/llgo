@@ -278,6 +278,8 @@ var symTable = map[string]SymAttr{
 	"runtime.ehRaisePanicVal":         AttrDirectPanic | AttrNeedsUnwindTable,
 	"runtime.ehBacktrace":             AttrDirectPanic | AttrNeedsUnwindTable,
 	"runtime.ehBacktraceWithFP":       AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.rtArm64PatchFaultLR":     AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.rtArm64ProbeAndPatchLR":  AttrDirectPanic | AttrNeedsUnwindTable,
 	"runtime.unwindForcedUnwind":      AttrDirectPanic,
 	"runtime.unwindBacktrace":         AttrDirectPanic,
 	"runtime.rtRuntimeErrorPanic":     AttrDirectPanic | AttrNoReturn | AttrCold,

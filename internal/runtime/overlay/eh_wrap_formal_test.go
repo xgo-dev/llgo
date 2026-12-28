@@ -500,42 +500,43 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 			}
 
 			// Verify arm64 hardware-fault leaf classification runs in normal
-			// execution context via rtArm64PatchFaultLR -> _Unwind_FindEnclosingFunction,
-			// never inside the async signal handler via lr-4 / live Xn heuristics.
+			// execution context via rtArm64PatchFaultLR -> rtArm64ProbeAndPatchLR
+			// -> _Unwind_Backtrace (zero instruction scans, zero lr-4/callerFP+8
+			// heuristics, zero _Unwind_FindEnclosingFunction dependency).
 			if tc.goarch == "arm64" {
 				if cgu.Func("runtime.rtArm64IsLeafFrame") != nil {
 					t.Fatalf("%s/%s: obsolete signal-handler runtime.rtArm64IsLeafFrame must not exist", tc.goos, tc.goarch)
 				}
 				pf := cgu.Func("runtime.rtPanicFault")
 				patchFn := cgu.Func("runtime.rtArm64PatchFaultLR")
-				if pf == nil || patchFn == nil {
-					t.Fatalf("%s/%s: missing rtPanicFault (%v) or rtArm64PatchFaultLR (%v)", tc.goos, tc.goarch, pf != nil, patchFn != nil)
+				probeFn := cgu.Func("runtime.rtArm64ProbeAndPatchLR")
+				if pf == nil || patchFn == nil || probeFn == nil {
+					t.Fatalf("%s/%s: missing rtPanicFault (%v), rtArm64PatchFaultLR (%v), or rtArm64ProbeAndPatchLR (%v)",
+						tc.goos, tc.goarch, pf != nil, patchFn != nil, probeFn != nil)
 				}
-				pfCallsPatch := false
-				for bi := range pf.NumBlocks() {
-					b := pf.Block(ssa.BlockID(bi))
-					for vi := range b.NumValues() {
-						v := b.Value(vi)
-						if v.Op == lir.OpCall && v.AuxSym == "runtime.rtArm64PatchFaultLR" {
-							pfCallsPatch = true
+				hasCall := func(fn *lir.Func, sym string) bool {
+					for bi := range fn.NumBlocks() {
+						b := fn.Block(ssa.BlockID(bi))
+						for vi := range b.NumValues() {
+							v := b.Value(vi)
+							if v.Op == lir.OpCall && v.AuxSym == sym {
+								return true
+							}
 						}
 					}
+					return false
 				}
-				if !pfCallsPatch {
+				if !hasCall(pf, "runtime.rtArm64PatchFaultLR") {
 					t.Fatalf("%s/%s: runtime.rtPanicFault must call runtime.rtArm64PatchFaultLR", tc.goos, tc.goarch)
 				}
-				patchCallsEnclosing := false
-				for bi := range patchFn.NumBlocks() {
-					b := patchFn.Block(ssa.BlockID(bi))
-					for vi := range b.NumValues() {
-						v := b.Value(vi)
-						if v.Op == lir.OpCall && v.AuxSym == "_Unwind_FindEnclosingFunction" {
-							patchCallsEnclosing = true
-						}
-					}
+				if !hasCall(patchFn, "runtime.rtArm64ProbeAndPatchLR") {
+					t.Fatalf("%s/%s: runtime.rtArm64PatchFaultLR must call runtime.rtArm64ProbeAndPatchLR", tc.goos, tc.goarch)
 				}
-				if !patchCallsEnclosing {
-					t.Fatalf("%s/%s: runtime.rtArm64PatchFaultLR must call _Unwind_FindEnclosingFunction", tc.goos, tc.goarch)
+				if !hasCall(probeFn, "_Unwind_Backtrace") {
+					t.Fatalf("%s/%s: runtime.rtArm64ProbeAndPatchLR must call _Unwind_Backtrace", tc.goos, tc.goarch)
+				}
+				if hasCall(patchFn, "_Unwind_FindEnclosingFunction") || hasCall(probeFn, "_Unwind_FindEnclosingFunction") {
+					t.Fatalf("%s/%s: arm64 fault probe must not depend on _Unwind_FindEnclosingFunction", tc.goos, tc.goarch)
 				}
 			}
 		})
@@ -618,12 +619,28 @@ func TestFaultPanicStackRealignX86_64(t *testing.T) {
 			if fnIdx < 0 {
 				t.Fatalf("%s/%s: missing runtime.rtPanicFault label in ASM", tc.goos, tc.goarch)
 			}
-			body := asm[fnIdx:]
-			endIdx := strings.Index(body, ".cfi_endproc")
-			if endIdx < 0 {
-				t.Fatalf("%s/%s: runtime.rtPanicFault ASM missing .cfi_endproc", tc.goos, tc.goarch)
+			// Bound rtPanicFault strictly to its own function body (stopping at
+			// .size, .globl, .p2align, next non-local symbol label, or .cfi_endproc)
+			// so missing CFI in rtPanicFault can never match a later function.
+			rest := asm[fnIdx:]
+			lines := strings.Split(rest, "\n")
+			var bodyLines []string
+			for li, line := range lines {
+				bodyLines = append(bodyLines, line)
+				if li == 0 {
+					continue
+				}
+				trim := strings.TrimSpace(line)
+				if trim == ".cfi_endproc" || strings.HasPrefix(trim, ".globl") ||
+					strings.HasPrefix(trim, ".p2align") ||
+					(strings.HasSuffix(trim, ":") && !strings.HasPrefix(trim, ".") && !strings.HasPrefix(trim, "L")) {
+					break
+				}
 			}
-			body = body[:endIdx+len(".cfi_endproc")]
+			body := strings.Join(bodyLines, "\n")
+			if !strings.Contains(body, ".cfi_endproc") {
+				t.Fatalf("%s/%s: runtime.rtPanicFault ASM missing its own .cfi_endproc:\n%s", tc.goos, tc.goarch, body)
+			}
 			offIdx := strings.Index(body, ".cfi_def_cfa_offset 16")
 			regIdx := strings.Index(body, ".cfi_def_cfa_register %rbp")
 			andIdx := strings.Index(body, "andq\t$-16, %rsp")

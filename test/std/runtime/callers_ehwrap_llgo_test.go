@@ -247,8 +247,9 @@ func stwBudgetUserB(out *stwBudgetSnap) int {
 //   - dropMarked=false MUST keep the marked wrapper at slot 0 with flags[0]==1
 //     and user A at slot 1 with flags[1]==0.
 func TestRTWalkSTWMStackDropMarkedBudget(t *testing.T) {
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		t.Skip("Unix FP-chain rtWalkSTWMStack test only applies to darwin/linux")
+	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") ||
+		(runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64" && runtime.GOARCH != "386") {
+		t.Skip("Unix FP-chain rtWalkSTWMStack test only applies to darwin/linux on arm64/amd64/386")
 	}
 	_, file, _, _ := runtime.Caller(0)
 	if file != "" && file != "???" {
