@@ -9,28 +9,29 @@ import (
 // Exhaustive BFS formal model of concurrent runtime.Pinner table growth,
 // shrinking, and lock-drop OS-page allocation in pinner.go.
 //
-// Scaled 1:1 to pinner.go's exact boot/OS ratios and page-alignment jump:
-//   - bootHashCap = 4  (real: 128), grow when (len+1)*2 > hashCap (at len == 2; real: 64)
-//   - bootLiveCap = 2  (real: 64),  grow when len >= liveCap (at len == 2; real: 64)
-//   - OS page granularity jumps hash 4 -> 16 (4x; real 128 -> 512) and live 2 -> 8 (real 64 -> 2048)
-//   - 2x boot shrink hysteresis: shrink back to boot only when len <= bootLiveCap/2 (1; real 32)
-//     and len*4 <= bootHashCap (1; real 32), and never allocate a shrunk OS buffer unless
-//     newBytes < curOSB.
+// Two scaled configurations mirror pinner.go's exact mechanics:
+//  1. Multi-tier OS geometry (hash 4 -> 8 (16B) -> 16 (32B), live 2 -> 4 (8B) -> 8 (16B),
+//     5 objects, 2 concurrent threads): exercises Tier 1 -> Tier 2 grows, OS-to-OS hash
+//     and live shrink lock-drop windows, post-alloc capacity retries, and zero-pin release.
+//  2. Page-floor geometry (hash 4 -> 16 (16B), live 2 -> 8 (16B), matching pinner.go's
+//     16 KiB gcAlignPage jump 128 -> 512 and 64 -> 2048): exercises boot-boundary
+//     oscillation hysteresis and the unconditional newBytes < curOSB shrink guard.
 //
-// Models 3 concurrent OS threads executing Pin/Unpin with explicit lock-drop
-// windows around osAllocPages, verifying:
+// Invariants verified across every reachable state:
 //   - INV-1: Every insert holds gcPinLock with (len+1)*2 <= hashCap && len < liveCap (zero OOB).
-//   - INV-2: Strict hash <-> live[0:len] bijection whenever gcPinLock is unlocked.
-//   - INV-3: Swap-remove probe in pinnerUnpin always locates movedBase cleanly.
-//   - INV-4: Zero boot<->OS grow/shrink thrashing when oscillating across len == bootLiveCap.
-//   - INV-5: Zero wasted shrink osAllocPages when page-aligned newBytes >= curOSB.
-//   - INV-6: Exact OS page accounting (zero leaks, zero double-frees, shrinks to boot at idle).
+//   - INV-2: Exact liveArr[0:pinLen] <-> denseIdx[obj-1] bijection whenever gcPinLock is unlocked.
+//   - INV-3: Swap-remove in pinnerUnpin always observes liveArr[denseIdx[obj-1]] == obj.
+//   - INV-4: Zero boot<->OS grow/shrink thrashing while oscillating across len == bootLiveCap.
+//   - INV-5: Every proposed OS shrink allocation strictly satisfies newBytes < curOSB.
+//   - INV-6: Exact OS page accounting (zero leaks/double-frees) and quiescent len == 0
+//     always releases both OS buffers back to boot capacities.
 
 type pinMutant uint8
 
 const (
 	pinMutantNone pinMutant = iota
 	pinMutantSingleRecheckHashOnly
+	pinMutantSkipRecheckAfterReacquire
 	pinMutantNoHysteresisBootShrink
 	pinMutantSameBytesShrinkAlloc
 	pinMutantSkipDenseIdxUpdate
@@ -39,12 +40,45 @@ const (
 const (
 	pinBootHashCap = 4
 	pinBootLiveCap = 2
-	pinPageHashCap = 16 // First 16 KiB OS page jump for hash table (4x boot)
-	pinPageLiveCap = 8  // First 16 KiB OS page jump for live array (4x boot)
-	pinMinOSBytes  = 16 // Scaled 16 KiB page floor (hash: 1B/slot, live: 2B/slot)
-	pinMaxObjs     = 4
-	pinThreads     = 3
+	pinMaxObjs     = 5
+	pinThreads     = 2
+	pinUnsetIdx    = 0xFF
 )
+
+type pinTierConfig struct {
+	maxObjs      uint8
+	hashEntrySz  uint8
+	hashPageSize uint8
+	livePtrSz    uint8
+	livePageSize uint8
+	boundaryOnly bool
+}
+
+var (
+	pinCfgMultiTier = pinTierConfig{
+		maxObjs:      5,
+		hashEntrySz:  2,
+		hashPageSize: 16, // 4 -> 8 (16B) -> 16 (32B)
+		livePtrSz:    2,
+		livePageSize: 8, // 2 -> 4 (8B) -> 8 (16B)
+	}
+	pinCfgPageFloorBoundary = pinTierConfig{
+		maxObjs:      4,
+		hashEntrySz:  1,
+		hashPageSize: 16, // 4 -> 16 (16B)
+		livePtrSz:    2,
+		livePageSize: 16, // 2 -> 8 (16B)
+		boundaryOnly: true,
+	}
+)
+
+type pinModelStats struct {
+	states               int
+	postAllocRetries     int
+	shrinkHashLockDrops  int
+	shrinkLiveLockDrops  int
+	quiescentZeroAfterOS int
+}
 
 type pinThreadPC uint8
 
@@ -53,12 +87,10 @@ const (
 	pinPCPinLoop
 	pinPCPinAllocUnlocked
 	pinPCPinReacquire
-	// Pre-fix two-phase Pin PCs (only used by pinMutantSingleRecheckHashOnly):
 	pinPCMut1NeedLiveUnlocked
 	pinPCMut1ReacquireLive
 	pinPCMut1NeedHash2Unlocked
 	pinPCMut1ReacquireHash2
-	// Unpin shrink lock-drop PCs:
 	pinPCUnpinShrinkHashUnlocked
 	pinPCUnpinShrinkHashReacquire
 	pinPCUnpinShrinkLiveUnlocked
@@ -67,61 +99,79 @@ const (
 
 type pinThreadState struct {
 	pc       pinThreadPC
-	obj      uint8 // object ID 1..pinMaxObjs
-	allocH   uint8 // pending hash cap allocated outside lock
-	allocL   uint8 // pending live cap allocated outside lock
-	allocOSB uint8 // OS byte size of pending shrink alloc
-	heldBufs uint8 // detached OS buffers waiting to be freed outside lock
+	obj      uint8
+	allocH   uint8
+	allocL   uint8
+	allocHB  uint8
+	allocLB  uint8
+	heldBufs uint8
 }
 
 type pinModelState struct {
-	lockOwner   int8 // -1 = unlocked, 0..pinThreads-1 = owning thread
+	lockOwner   int8
 	pinLen      uint8
 	hashCap     uint8
 	hashOSB     uint8
 	liveCap     uint8
 	liveOSB     uint8
-	liveOSBufs  uint8 // total currently allocated OS pages (globals + in-flight + deferred)
-	shrinkCnt   uint8 // count of boot<->OS shrinks (for hysteresis check)
-	growCnt     uint8 // count of boot->OS grows (for hysteresis check)
-	pinnedMask  uint8 // bitmask of pinned object IDs (1..pinMaxObjs)
-	denseMask   uint8 // bitmask of objects present in live[0:pinLen]
-	corruptIdx  bool  // denseIdx mismatch simulated by Mutant4
+	liveOSBufs  uint8
+	shrinkCnt   uint8
+	growCnt     uint8
+	pinnedMask  uint8
+	liveArr     [pinMaxObjs]uint8
+	denseIdx    [pinMaxObjs]uint8
 	threads     [pinThreads]pinThreadState
 	oscSteps    uint8
 	boundaryRun bool
 }
 
-func pinHashBytesFor(cap uint8) uint8 {
-	b := cap
-	if b < pinMinOSBytes {
-		return pinMinOSBytes
+func pinAlignPage(n, page uint8) uint8 {
+	if n == 0 {
+		return page
 	}
-	return b
+	return ((n + page - 1) / page) * page
 }
 
-func pinLiveBytesFor(cap uint8) uint8 {
-	b := cap * 2
-	if b < pinMinOSBytes {
-		return pinMinOSBytes
+func pinHashPlan(cfg pinTierConfig, pinLen, curCap uint8) (capOut, bytesOut uint8) {
+	newCap := curCap * 2
+	for (pinLen+1)*2 > newCap {
+		newCap *= 2
 	}
-	return b
+	bytesOut = pinAlignPage(newCap*cfg.hashEntrySz, cfg.hashPageSize)
+	maxEnt := bytesOut / cfg.hashEntrySz
+	capOut = newCap
+	for capOut*2 <= maxEnt {
+		capOut *= 2
+	}
+	return capOut, bytesOut
 }
 
-func pinGlobalOSBufCount(s pinModelState) uint8 {
-	var n uint8
+func pinLivePlan(cfg pinTierConfig, pinLen, curCap uint8) (capOut, bytesOut uint8) {
+	newCap := curCap * 2
+	for pinLen >= newCap {
+		newCap *= 2
+	}
+	bytesOut = pinAlignPage(newCap*cfg.livePtrSz, cfg.livePageSize)
+	return bytesOut / cfg.livePtrSz, bytesOut
+}
+
+func pinAllThreadsIdle(s pinModelState) bool {
+	for i := 0; i < pinThreads; i++ {
+		if s.threads[i].pc != pinPCIdle {
+			return false
+		}
+	}
+	return true
+}
+
+func pinCheckInvariants(s pinModelState, cfg pinTierConfig) string {
+	var expectedBufs uint8
 	if s.hashOSB > 0 {
-		n++
+		expectedBufs++
 	}
 	if s.liveOSB > 0 {
-		n++
+		expectedBufs++
 	}
-	return n
-}
-
-func pinCheckInvariants(s pinModelState, mut pinMutant) string {
-	// Exact OS page accounting: globals + in-flight allocated buffers + deferred frees must equal liveOSBufs.
-	expectedBufs := pinGlobalOSBufCount(s)
 	for i := 0; i < pinThreads; i++ {
 		th := s.threads[i]
 		expectedBufs += th.heldBufs
@@ -140,139 +190,160 @@ func pinCheckInvariants(s pinModelState, mut pinMutant) string {
 		return fmt.Sprintf("OS_PAGE_LEAK_OR_DOUBLE_FREE: liveOSBufs=%d expected=%d", s.liveOSBufs, expectedBufs)
 	}
 	if s.lockOwner < 0 {
-		// Outside gcPinLock, hash and live must be a strict bijection and within capacity.
 		if s.pinLen > s.liveCap {
 			return fmt.Sprintf("OOB_LIVE_LEN: pinLen=%d > liveCap=%d", s.pinLen, s.liveCap)
 		}
 		if s.pinLen*2 > s.hashCap {
 			return fmt.Sprintf("HASH_LOAD_VIOLATION: pinLen=%d hashCap=%d", s.pinLen, s.hashCap)
 		}
-		if s.pinnedMask != s.denseMask || s.corruptIdx {
-			return fmt.Sprintf("BIJECTION_VIOLATION: pinned=%#x dense=%#x corruptIdx=%v", s.pinnedMask, s.denseMask, s.corruptIdx)
+		var seenMask uint8
+		for i := uint8(0); i < pinMaxObjs; i++ {
+			obj := s.liveArr[i]
+			if i >= s.pinLen {
+				if obj != 0 {
+					return fmt.Sprintf("BIJECTION_VIOLATION: stale liveArr[%d]=%d (pinLen=%d)", i, obj, s.pinLen)
+				}
+				continue
+			}
+			if obj == 0 || obj > cfg.maxObjs {
+				return fmt.Sprintf("BIJECTION_VIOLATION: invalid liveArr[%d]=%d", i, obj)
+			}
+			bit := uint8(1) << (obj - 1)
+			if (s.pinnedMask&bit) == 0 || (seenMask&bit) != 0 {
+				return fmt.Sprintf("BIJECTION_VIOLATION: liveArr[%d]=%d pinned=%#x seen=%#x", i, obj, s.pinnedMask, seenMask)
+			}
+			if s.denseIdx[obj-1] != i {
+				return fmt.Sprintf("BIJECTION_VIOLATION: obj=%d denseIdx=%d want=%d", obj, s.denseIdx[obj-1], i)
+			}
+			seenMask |= bit
+		}
+		if seenMask != s.pinnedMask {
+			return fmt.Sprintf("BIJECTION_VIOLATION: seen=%#x != pinned=%#x", seenMask, s.pinnedMask)
+		}
+		for obj := uint8(1); obj <= cfg.maxObjs; obj++ {
+			if (s.pinnedMask&(uint8(1)<<(obj-1))) == 0 && s.denseIdx[obj-1] != pinUnsetIdx {
+				return fmt.Sprintf("BIJECTION_VIOLATION: unpinned obj=%d has denseIdx=%d", obj, s.denseIdx[obj-1])
+			}
+		}
+		if s.pinLen == 0 && pinAllThreadsIdle(s) && (s.hashCap != pinBootHashCap ||
+			s.liveCap != pinBootLiveCap || s.hashOSB != 0 || s.liveOSB != 0 || s.liveOSBufs != 0) {
+			return fmt.Sprintf("IDLE_OS_NOT_RELEASED: hashCap=%d liveCap=%d hashOSB=%d liveOSB=%d liveOSBufs=%d",
+				s.hashCap, s.liveCap, s.hashOSB, s.liveOSB, s.liveOSBufs)
 		}
 	}
 	if s.boundaryRun && s.shrinkCnt > 0 && s.growCnt > 1 {
-		return fmt.Sprintf("BOUNDARY_THRASH: repeated grow=%d shrink=%d while oscillating around bootLiveCap=%d", s.growCnt, s.shrinkCnt, pinBootLiveCap)
+		return fmt.Sprintf("BOUNDARY_THRASH: repeated grow=%d shrink=%d around bootLiveCap=%d", s.growCnt, s.shrinkCnt, pinBootLiveCap)
 	}
-	_ = mut
 	return ""
 }
 
-func pinInstallHash(s *pinModelState, tid int, newCap, newBytes uint8) {
-	if (s.pinLen+1)*2 > s.hashCap && newCap >= s.hashCap*2 && (s.pinLen+1)*2 <= newCap {
-		if s.hashOSB > 0 {
-			s.threads[tid].heldBufs++
-		} else if s.boundaryRun && s.growCnt < 3 {
-			s.growCnt++
-		}
-		s.hashCap = newCap
-		s.hashOSB = newBytes
-	} else {
-		// Unused allocation stashed for unlocked free.
+func pinReleaseToIdle(s *pinModelState, tid int) {
+	s.lockOwner = -1
+	s.liveOSBufs -= s.threads[tid].heldBufs
+	s.threads[tid] = pinThreadState{pc: pinPCIdle}
+}
+
+func pinInstallTable(s *pinModelState, tid int, capPtr, osbPtr *uint8, ok bool, newCap, newBytes uint8) {
+	if !ok {
 		s.threads[tid].heldBufs++
+		return
 	}
+	if *osbPtr > 0 {
+		s.threads[tid].heldBufs++
+	} else if s.boundaryRun && s.growCnt < 3 {
+		s.growCnt++
+	}
+	*capPtr, *osbPtr = newCap, newBytes
+}
+
+func pinInstallHash(s *pinModelState, tid int, newCap, newBytes uint8) {
+	ok := (s.pinLen+1)*2 > s.hashCap && newCap >= s.hashCap*2 && (s.pinLen+1)*2 <= newCap
+	pinInstallTable(s, tid, &s.hashCap, &s.hashOSB, ok, newCap, newBytes)
 }
 
 func pinInstallLive(s *pinModelState, tid int, newCap, newBytes uint8) {
-	if s.pinLen >= s.liveCap && newCap > s.liveCap && s.pinLen < newCap {
-		if s.liveOSB > 0 {
-			s.threads[tid].heldBufs++
-		} else if s.boundaryRun && s.growCnt < 3 {
-			s.growCnt++
-		}
-		s.liveCap = newCap
-		s.liveOSB = newBytes
-	} else {
-		s.threads[tid].heldBufs++
+	ok := s.pinLen >= s.liveCap && newCap > s.liveCap && s.pinLen < newCap
+	pinInstallTable(s, tid, &s.liveCap, &s.liveOSB, ok, newCap, newBytes)
+}
+
+func pinDropToBoot(s *pinModelState, tid int, capPtr, osbPtr *uint8, bootCap uint8) {
+	*capPtr, *osbPtr = bootCap, 0
+	s.threads[tid].heldBufs++
+	if s.boundaryRun && s.shrinkCnt < 3 {
+		s.shrinkCnt++
 	}
 }
 
-func pinApplyShrinkAndUnlock(s *pinModelState, tid int, mut pinMutant) (viol string, needsAlloc bool) {
-	// Idle shrink to boot when pinLen == 0.
+func pinWantShrinkAlloc(kind string, nb, curOSB, target uint8, mut pinMutant) (bool, string) {
+	want := nb < curOSB
+	if mut == pinMutantSameBytesShrinkAlloc {
+		want = nb <= curOSB
+	}
+	if want && nb >= curOSB {
+		return false, fmt.Sprintf("WASTED_SHRINK_ALLOC: %s newBytes=%d >= curOSB=%d (target=%d)", kind, nb, curOSB, target)
+	}
+	return want, ""
+}
+
+// pinCheckShrinkLive models the live-array shrink phase of gcPinMaybeShrinkLocked.
+func pinCheckShrinkLive(s *pinModelState, tid int, cfg pinTierConfig, mut pinMutant) (string, bool) {
+	if s.liveOSB == 0 || s.liveCap <= pinBootLiveCap || s.pinLen*4 > s.liveCap {
+		return "", false
+	}
+	bootThresh := uint8(pinBootLiveCap / 2)
+	if mut == pinMutantNoHysteresisBootShrink {
+		bootThresh = pinBootLiveCap
+	}
+	if s.pinLen <= bootThresh {
+		pinDropToBoot(s, tid, &s.liveCap, &s.liveOSB, pinBootLiveCap)
+		return "", false
+	}
+	targetLive := max(s.liveCap/2, uint8(pinBootLiveCap))
+	nb := pinAlignPage(targetLive*cfg.livePtrSz, cfg.livePageSize)
+	want, viol := pinWantShrinkAlloc("live", nb, s.liveOSB, targetLive, mut)
+	if viol != "" || !want {
+		return viol, false
+	}
+	s.lockOwner = -1
+	s.threads[tid].pc = pinPCUnpinShrinkLiveUnlocked
+	s.threads[tid].allocL, s.threads[tid].allocLB = nb/cfg.livePtrSz, nb
+	return "", true
+}
+
+func pinApplyShrinkAndUnlock(s *pinModelState, tid int, cfg pinTierConfig, mut pinMutant) (string, bool) {
 	if s.pinLen == 0 {
 		if s.hashOSB > 0 {
-			s.hashCap, s.hashOSB = pinBootHashCap, 0
-			s.threads[tid].heldBufs++
-			if s.boundaryRun && s.shrinkCnt < 3 {
-				s.shrinkCnt++
-			}
+			pinDropToBoot(s, tid, &s.hashCap, &s.hashOSB, pinBootHashCap)
 		}
 		if s.liveOSB > 0 {
-			s.liveCap, s.liveOSB = pinBootLiveCap, 0
-			s.threads[tid].heldBufs++
-			if s.boundaryRun && s.shrinkCnt < 3 {
-				s.shrinkCnt++
-			}
+			pinDropToBoot(s, tid, &s.liveCap, &s.liveOSB, pinBootLiveCap)
 		}
 		return "", false
 	}
-
-	// Hash shrink check.
 	if s.hashOSB > 0 && s.hashCap > pinBootHashCap && s.pinLen*8 <= s.hashCap {
 		targetCap := uint8(pinBootHashCap)
 		for targetCap*2 < s.hashCap && s.pinLen*4 > targetCap {
 			targetCap *= 2
 		}
 		if targetCap == pinBootHashCap {
-			canShrinkBoot := s.pinLen*4 <= pinBootHashCap
-			if mut == pinMutantNoHysteresisBootShrink {
-				canShrinkBoot = true
-			}
-			if canShrinkBoot {
-				s.hashCap, s.hashOSB = pinBootHashCap, 0
-				s.threads[tid].heldBufs++
-				if s.boundaryRun && s.shrinkCnt < 3 {
-					s.shrinkCnt++
-				}
+			if s.pinLen*4 <= pinBootHashCap || mut == pinMutantNoHysteresisBootShrink {
+				pinDropToBoot(s, tid, &s.hashCap, &s.hashOSB, pinBootHashCap)
 			}
 		} else {
-			nb := pinHashBytesFor(targetCap)
-			if mut == pinMutantSameBytesShrinkAlloc {
-				if nb >= s.hashOSB {
-					return fmt.Sprintf("WASTED_SHRINK_ALLOC: hash newBytes=%d >= curOSB=%d (targetCap=%d)", nb, s.hashOSB, targetCap), false
-				}
-			} else if nb < s.hashOSB {
+			nb := pinAlignPage(targetCap*cfg.hashEntrySz, cfg.hashPageSize)
+			want, viol := pinWantShrinkAlloc("hash", nb, s.hashOSB, targetCap, mut)
+			if viol != "" {
+				return viol, false
+			}
+			if want {
 				s.lockOwner = -1
 				s.threads[tid].pc = pinPCUnpinShrinkHashUnlocked
-				s.threads[tid].allocH = targetCap
-				s.threads[tid].allocOSB = nb
+				s.threads[tid].allocH, s.threads[tid].allocHB = targetCap, nb
 				return "", true
 			}
 		}
 	}
-
-	// Live shrink check.
-	if s.liveOSB > 0 && s.liveCap > pinBootLiveCap && s.pinLen*4 <= s.liveCap {
-		shrinkBootThresh := uint8(pinBootLiveCap / 2)
-		if mut == pinMutantNoHysteresisBootShrink {
-			shrinkBootThresh = pinBootLiveCap
-		}
-		if s.pinLen <= shrinkBootThresh {
-			s.liveCap, s.liveOSB = pinBootLiveCap, 0
-			s.threads[tid].heldBufs++
-			if s.boundaryRun && s.shrinkCnt < 3 {
-				s.shrinkCnt++
-			}
-		} else {
-			targetLive := s.liveCap / 2
-			if targetLive < pinBootLiveCap {
-				targetLive = pinBootLiveCap
-			}
-			nb := pinLiveBytesFor(targetLive)
-			if mut == pinMutantSameBytesShrinkAlloc {
-				if nb >= s.liveOSB {
-					return fmt.Sprintf("WASTED_SHRINK_ALLOC: live newBytes=%d >= curOSB=%d (targetLive=%d)", nb, s.liveOSB, targetLive), false
-				}
-			} else if nb < s.liveOSB {
-				s.lockOwner = -1
-				s.threads[tid].pc = pinPCUnpinShrinkLiveUnlocked
-				s.threads[tid].allocL = targetLive
-				s.threads[tid].allocOSB = nb
-				return "", true
-			}
-		}
-	}
-	return "", false
+	return pinCheckShrinkLive(s, tid, cfg, mut)
 }
 
 func pinDoInsert(s *pinModelState, tid int) string {
@@ -285,62 +356,95 @@ func pinDoInsert(s *pinModelState, tid int) string {
 		if s.pinLen >= s.liveCap {
 			return fmt.Sprintf("OOB_LIVE_WRITE: idx=%d >= liveCap=%d (overwrites gcPinLivePtr!)", s.pinLen, s.liveCap)
 		}
+		idx := s.pinLen
+		s.liveArr[idx] = obj
+		s.denseIdx[obj-1] = idx
 		s.pinnedMask |= bit
-		s.denseMask |= bit
 		s.pinLen++
 	}
-	// Release gcPinLock and free detached OS buffers outside lock.
-	s.lockOwner = -1
-	s.liveOSBufs -= s.threads[tid].heldBufs
-	s.threads[tid] = pinThreadState{pc: pinPCIdle}
+	pinReleaseToIdle(s, tid)
 	return ""
 }
 
-func explorePinnerResizeModel(mut pinMutant, boundaryOnly bool) (states int, viol string, trace []string) {
+func pinDoUnpinSwapRemove(s *pinModelState, obj uint8, mut pinMutant) string {
+	deadIdx := s.denseIdx[obj-1]
+	lastIdx := s.pinLen - 1
+	if deadIdx >= s.pinLen || s.liveArr[deadIdx] != obj {
+		return fmt.Sprintf("PROBE_OR_DENSE_CORRUPT: obj=%d deadIdx=%d live=%d", obj, deadIdx, s.liveArr[deadIdx])
+	}
+	if deadIdx != lastIdx {
+		moved := s.liveArr[lastIdx]
+		s.liveArr[deadIdx] = moved
+		if mut != pinMutantSkipDenseIdxUpdate {
+			s.denseIdx[moved-1] = deadIdx
+		}
+	}
+	s.liveArr[lastIdx] = 0
+	s.denseIdx[obj-1] = pinUnsetIdx
+	s.pinnedMask &^= uint8(1) << (obj - 1)
+	s.pinLen--
+	return ""
+}
+
+func explorePinnerResizeModel(cfg pinTierConfig, mut pinMutant) (stats pinModelStats, viol string, trace []string) {
 	init := pinModelState{
 		lockOwner:   -1,
 		hashCap:     pinBootHashCap,
 		liveCap:     pinBootLiveCap,
-		boundaryRun: boundaryOnly,
+		boundaryRun: cfg.boundaryOnly,
 	}
-	if boundaryOnly {
-		// Start right at the boot grow boundary (pinLen == bootLiveCap == 2, objects 1 and 2 pinned).
-		init.pinLen = 2
-		init.pinnedMask = 0b0011
-		init.denseMask = 0b0011
+	for i := range init.denseIdx {
+		init.denseIdx[i] = pinUnsetIdx
+	}
+	if cfg.boundaryOnly {
+		init.pinLen, init.pinnedMask = 2, 0b0011
+		init.liveArr[0], init.liveArr[1] = 1, 2
+		init.denseIdx[0], init.denseIdx[1] = 0, 1
 	}
 
 	type node struct {
 		st     pinModelState
+		seenOS bool
 		parent int
 		action string
 	}
 	visited := map[pinModelState]int{init: 0}
 	queue := []node{{st: init, parent: -1, action: "INIT"}}
 
-	traceOf := func(idx int, lastAct string) []string {
-		var rev []string
-		if lastAct != "" {
-			rev = append(rev, lastAct)
-		}
-		for cur := idx; cur >= 0; cur = queue[cur].parent {
-			rev = append(rev, queue[cur].action)
+	fail := func(curIdx int, v, act string) (pinModelStats, string, []string) {
+		stats.states = len(visited)
+		rev := []string{act}
+		for c := curIdx; c >= 0; c = queue[c].parent {
+			rev = append(rev, queue[c].action)
 		}
 		for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
 			rev[i], rev[j] = rev[j], rev[i]
 		}
-		return rev
+		return stats, v, rev
 	}
 
-	enqueue := func(curIdx int, ns pinModelState, act string) string {
-		if v := pinCheckInvariants(ns, mut); v != "" {
+	var lastAct string
+	push := func(curIdx int, ns pinModelState, act string) string {
+		lastAct = act
+		if v := pinCheckInvariants(ns, cfg); v != "" {
 			return v
+		}
+		seenOS := queue[curIdx].seenOS || ns.hashOSB > 0 || ns.liveOSB > 0
+		if seenOS && ns.pinLen == 0 && ns.lockOwner < 0 && pinAllThreadsIdle(ns) {
+			stats.quiescentZeroAfterOS++
 		}
 		if _, seen := visited[ns]; !seen {
 			visited[ns] = len(queue)
-			queue = append(queue, node{st: ns, parent: curIdx, action: act})
+			queue = append(queue, node{st: ns, seenOS: seenOS, parent: curIdx, action: act})
 		}
 		return ""
+	}
+	tryInsert := func(curIdx int, ns pinModelState, tid int, act string) string {
+		lastAct = act
+		if v := pinDoInsert(&ns, tid); v != "" {
+			return v
+		}
+		return push(curIdx, ns, act)
 	}
 
 	for qIdx := 0; qIdx < len(queue); qIdx++ {
@@ -351,80 +455,64 @@ func explorePinnerResizeModel(mut pinMutant, boundaryOnly bool) (states int, vio
 
 			switch th.pc {
 			case pinPCIdle:
-				if cur.lockOwner >= 0 {
+				if cur.lockOwner >= 0 || (cfg.boundaryOnly && cur.oscSteps >= 6) {
 					continue
 				}
-				// Option A: Start pinnerPin on an unpinned object.
-				objStart, objEnd := uint8(1), uint8(pinMaxObjs)
-				if boundaryOnly {
-					// Keep objects 1..2 pinned (baseline=bootLiveCap); oscillate object 3 & 4 (len 2 <-> 3 <-> 4).
-					objStart, objEnd = 3, 3
-					if tid == 1 {
-						objStart, objEnd = 4, 4
-					}
-					if cur.oscSteps >= 6 {
-						continue
-					}
+				objStart, objEnd := uint8(1), cfg.maxObjs
+				if cfg.boundaryOnly {
+					objStart, objEnd = uint8(3+tid), uint8(3+tid)
 				}
 				for obj := objStart; obj <= objEnd; obj++ {
-					bit := uint8(1) << (obj - 1)
-					if (cur.pinnedMask & bit) != 0 {
+					if (cur.pinnedMask & (uint8(1) << (obj - 1))) != 0 {
 						continue
 					}
 					ns := cur
 					ns.lockOwner = int8(tid)
 					ns.threads[tid] = pinThreadState{pc: pinPCPinLoop, obj: obj}
-					if boundaryOnly {
+					if cfg.boundaryOnly {
 						ns.oscSteps++
 					}
-					if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:PinLock(obj=%d)", tid, obj)); v != "" {
-						return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:PinLock(obj=%d)", tid, obj))
-					}
-					// In full concurrency mode, only branch on the first free object per thread
-					// to keep BFS state space tight while covering every capacity transition.
-					break
-				}
-				// Option B: Run pinnerUnpin on a pinned object.
-				unpinMin := uint8(1)
-				if boundaryOnly {
-					unpinMin = 3
-					if cur.oscSteps >= 6 {
-						continue
-					}
-				}
-				for obj := unpinMin; obj <= pinMaxObjs; obj++ {
-					bit := uint8(1) << (obj - 1)
-					if (cur.pinnedMask & bit) == 0 {
-						continue
-					}
-					ns := cur
-					ns.lockOwner = int8(tid)
-					if boundaryOnly {
-						ns.oscSteps++
-					}
-					// Swap-remove from live[0:pinLen] and update movedBase.denseIdx in hash.
-					if ns.corruptIdx {
-						return len(visited), "PROBE_MISS_INFINITE_LOOP: corrupted denseIdx caused unbounded hash probe in pinnerUnpin", traceOf(qIdx, fmt.Sprintf("T%d:Unpin(obj=%d)", tid, obj))
-					}
-					if mut == pinMutantSkipDenseIdxUpdate && ns.pinLen > 1 {
-						ns.corruptIdx = true
-					}
-					ns.pinnedMask &^= bit
-					ns.denseMask &^= bit
-					ns.pinLen--
-					v, needsAlloc := pinApplyShrinkAndUnlock(&ns, tid, mut)
-					if v != "" {
-						return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:UnpinShrink(obj=%d)", tid, obj))
-					}
-					if !needsAlloc {
-						ns.lockOwner = -1
-						ns.liveOSBufs -= ns.threads[tid].heldBufs
-						ns.threads[tid] = pinThreadState{pc: pinPCIdle}
-					}
-					if v2 := enqueue(qIdx, ns, fmt.Sprintf("T%d:Unpin(obj=%d,len->%d)", tid, obj, ns.pinLen)); v2 != "" {
-						return len(visited), v2, traceOf(qIdx, fmt.Sprintf("T%d:Unpin(obj=%d)", tid, obj))
+					if v := push(qIdx, ns, fmt.Sprintf("T%d:PinLock(obj=%d)", tid, obj)); v != "" {
+						return fail(qIdx, v, lastAct)
 					}
 					break
+				}
+				if cur.pinLen == 0 {
+					continue
+				}
+				targetObj := cur.liveArr[0]
+				if cfg.boundaryOnly {
+					targetObj = 0
+					for i := uint8(0); i < cur.pinLen && targetObj == 0; i++ {
+						if cur.liveArr[i] >= 3 {
+							targetObj = cur.liveArr[i]
+						}
+					}
+				}
+				if targetObj == 0 {
+					continue
+				}
+				ns := cur
+				ns.lockOwner = int8(tid)
+				if cfg.boundaryOnly {
+					ns.oscSteps++
+				}
+				if v := pinDoUnpinSwapRemove(&ns, targetObj, mut); v != "" {
+					return fail(qIdx, v, fmt.Sprintf("T%d:Unpin(obj=%d)", tid, targetObj))
+				}
+				v, needsAlloc := pinApplyShrinkAndUnlock(&ns, tid, cfg, mut)
+				if v != "" {
+					return fail(qIdx, v, fmt.Sprintf("T%d:Unpin(obj=%d)", tid, targetObj))
+				}
+				if !needsAlloc {
+					pinReleaseToIdle(&ns, tid)
+				} else if ns.threads[tid].pc == pinPCUnpinShrinkHashUnlocked {
+					stats.shrinkHashLockDrops++
+				} else if ns.threads[tid].pc == pinPCUnpinShrinkLiveUnlocked {
+					stats.shrinkLiveLockDrops++
+				}
+				if v := push(qIdx, ns, fmt.Sprintf("T%d:Unpin(obj=%d,len->%d)", tid, targetObj, ns.pinLen)); v != "" {
+					return fail(qIdx, v, lastAct)
 				}
 
 			case pinPCPinLoop:
@@ -433,80 +521,56 @@ func explorePinnerResizeModel(mut pinMutant, boundaryOnly bool) (states int, vio
 				}
 				needHash := (cur.pinLen+1)*2 > cur.hashCap
 				needLive := cur.pinLen >= cur.liveCap
-				if mut == pinMutantSingleRecheckHashOnly {
-					// Pre-fix pinner.go: ensureHash, then ensureLive, then if needHash { ensureHash } WITHOUT re-checking live!
-					if needHash {
-						ns := cur
-						ns.lockOwner = -1
-						ns.liveOSBufs -= ns.threads[tid].heldBufs
-						ns.threads[tid].heldBufs = 0
-						ns.threads[tid].pc = pinPCPinAllocUnlocked
-						ns.threads[tid].allocH = pinPageHashCap
-						ns.threads[tid].allocL = 0
-						if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:Mut1UnlockForHash", tid)); v != "" {
-							return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1UnlockForHash", tid))
-						}
-						continue
-					}
-					if needLive {
-						ns := cur
-						ns.lockOwner = -1
-						ns.liveOSBufs -= ns.threads[tid].heldBufs
-						ns.threads[tid].heldBufs = 0
-						ns.threads[tid].pc = pinPCMut1NeedLiveUnlocked
-						ns.threads[tid].allocL = pinPageLiveCap
-						if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:Mut1UnlockForLive", tid)); v != "" {
-							return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1UnlockForLive", tid))
-						}
-						continue
-					}
-					ns := cur
-					if v := pinDoInsert(&ns, tid); v != "" {
-						return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1Insert", tid))
-					}
-					if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:Mut1Insert(obj=%d)", tid, th.obj)); v != "" {
-						return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1Insert", tid))
+				if !needHash && !needLive {
+					if v := tryInsert(qIdx, cur, tid, fmt.Sprintf("T%d:PinInsert(obj=%d,len->%d)", tid, th.obj, cur.pinLen+1)); v != "" {
+						return fail(qIdx, v, lastAct)
 					}
 					continue
 				}
-
-				// Fixed unified gcPinEnsureCapacityLocked loop:
-				if !needHash && !needLive {
-					ns := cur
-					if v := pinDoInsert(&ns, tid); v != "" {
-						return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:PinInsert", tid))
-					}
-					if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:PinInsert(obj=%d,len->%d)", tid, th.obj, ns.pinLen)); v != "" {
-						return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:PinInsert", tid))
-					}
-					continue
+				if mut != pinMutantSingleRecheckHashOnly && th.heldBufs > 0 {
+					stats.postAllocRetries++
 				}
 				ns := cur
 				ns.lockOwner = -1
 				ns.liveOSBufs -= ns.threads[tid].heldBufs
 				ns.threads[tid].heldBufs = 0
-				ns.threads[tid].pc = pinPCPinAllocUnlocked
-				if needHash {
-					ns.threads[tid].allocH = pinPageHashCap
+				if mut == pinMutantSingleRecheckHashOnly {
+					if needHash {
+						ns.threads[tid].pc = pinPCPinAllocUnlocked
+						ns.threads[tid].allocH, ns.threads[tid].allocHB = pinHashPlan(cfg, cur.pinLen, cur.hashCap)
+					} else {
+						ns.threads[tid].pc = pinPCMut1NeedLiveUnlocked
+						ns.threads[tid].allocL, ns.threads[tid].allocLB = pinLivePlan(cfg, cur.pinLen, cur.liveCap)
+					}
+				} else {
+					ns.threads[tid].pc = pinPCPinAllocUnlocked
+					if needHash {
+						ns.threads[tid].allocH, ns.threads[tid].allocHB = pinHashPlan(cfg, cur.pinLen, cur.hashCap)
+					}
+					if needLive {
+						ns.threads[tid].allocL, ns.threads[tid].allocLB = pinLivePlan(cfg, cur.pinLen, cur.liveCap)
+					}
 				}
-				if needLive {
-					ns.threads[tid].allocL = pinPageLiveCap
-				}
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:UnlockForGrow(h=%v,l=%v)", tid, needHash, needLive)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:UnlockForGrow", tid))
+				if v := push(qIdx, ns, fmt.Sprintf("T%d:UnlockGrow(h=%d,l=%d)", tid, ns.threads[tid].allocH, ns.threads[tid].allocL)); v != "" {
+					return fail(qIdx, v, lastAct)
 				}
 
-			case pinPCPinAllocUnlocked:
+			case pinPCPinAllocUnlocked, pinPCMut1NeedLiveUnlocked, pinPCMut1NeedHash2Unlocked,
+				pinPCUnpinShrinkHashUnlocked, pinPCUnpinShrinkLiveUnlocked:
 				ns := cur
-				if ns.threads[tid].allocH > 0 {
+				if th.pc == pinPCPinAllocUnlocked {
+					if th.allocH > 0 {
+						ns.liveOSBufs++
+					}
+					if th.allocL > 0 {
+						ns.liveOSBufs++
+					}
+				} else {
 					ns.liveOSBufs++
 				}
-				if ns.threads[tid].allocL > 0 {
-					ns.liveOSBufs++
-				}
-				ns.threads[tid].pc = pinPCPinReacquire
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:OSAllocGrow", tid)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:OSAllocGrow", tid))
+				ns.threads[tid].pc = th.pc + 1
+				if v := push(qIdx, ns, fmt.Sprintf("T%d:OSAllocStep(%d)", tid, th.pc)); v != "" {
+					return fail(qIdx, v, lastAct)
 				}
 
 			case pinPCPinReacquire:
@@ -515,45 +579,38 @@ func explorePinnerResizeModel(mut pinMutant, boundaryOnly bool) (states int, vio
 				}
 				ns := cur
 				ns.lockOwner = int8(tid)
-				ah, al := ns.threads[tid].allocH, ns.threads[tid].allocL
-				ns.threads[tid].allocH, ns.threads[tid].allocL = 0, 0
-				if ah > 0 {
-					pinInstallHash(&ns, tid, ah, pinHashBytesFor(ah))
+				ns.threads[tid].allocH, ns.threads[tid].allocHB = 0, 0
+				ns.threads[tid].allocL, ns.threads[tid].allocLB = 0, 0
+				if th.allocH > 0 {
+					pinInstallHash(&ns, tid, th.allocH, th.allocHB)
 				}
-				if al > 0 {
-					pinInstallLive(&ns, tid, al, pinLiveBytesFor(al))
+				if th.allocL > 0 {
+					pinInstallLive(&ns, tid, th.allocL, th.allocLB)
 				}
 				if mut == pinMutantSingleRecheckHashOnly {
-					// After ensureHash, fall straight into ensureLive check.
 					if ns.pinLen >= ns.liveCap {
 						ns.lockOwner = -1
 						ns.threads[tid].pc = pinPCMut1NeedLiveUnlocked
-						ns.threads[tid].allocL = pinPageLiveCap
-						if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:Mut1EnsureLiveUnlock", tid)); v != "" {
-							return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1EnsureLiveUnlock", tid))
+						ns.threads[tid].allocL, ns.threads[tid].allocLB = pinLivePlan(cfg, ns.pinLen, ns.liveCap)
+						if v := push(qIdx, ns, fmt.Sprintf("T%d:Mut1EnsureLive(%d)", tid, ns.threads[tid].allocL)); v != "" {
+							return fail(qIdx, v, lastAct)
 						}
 						continue
 					}
-					if v := pinDoInsert(&ns, tid); v != "" {
-						return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1InsertAfterHash", tid))
-					}
-					if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:Mut1InsertAfterHash", tid)); v != "" {
-						return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1InsertAfterHash", tid))
+					if v := tryInsert(qIdx, ns, tid, fmt.Sprintf("T%d:Mut1InsertAfterHash", tid)); v != "" {
+						return fail(qIdx, v, lastAct)
 					}
 					continue
 				}
-				// Fixed: ALWAYS loop back to pinPCPinLoop to re-verify BOTH hash & live invariants!
-				ns.threads[tid].pc = pinPCPinLoop
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:ReacquireAndRecheckBoth", tid)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:ReacquireAndRecheckBoth", tid))
+				if mut == pinMutantSkipRecheckAfterReacquire {
+					if v := tryInsert(qIdx, ns, tid, fmt.Sprintf("T%d:MutSkipRecheckInsert", tid)); v != "" {
+						return fail(qIdx, v, lastAct)
+					}
+					continue
 				}
-
-			case pinPCMut1NeedLiveUnlocked:
-				ns := cur
-				ns.liveOSBufs++
-				ns.threads[tid].pc = pinPCMut1ReacquireLive
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:Mut1OSAllocLive", tid)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1OSAllocLive", tid))
+				ns.threads[tid].pc = pinPCPinLoop
+				if v := push(qIdx, ns, fmt.Sprintf("T%d:ReacquireAndRecheckBoth", tid)); v != "" {
+					return fail(qIdx, v, lastAct)
 				}
 
 			case pinPCMut1ReacquireLive:
@@ -562,32 +619,19 @@ func explorePinnerResizeModel(mut pinMutant, boundaryOnly bool) (states int, vio
 				}
 				ns := cur
 				ns.lockOwner = int8(tid)
-				al := ns.threads[tid].allocL
-				ns.threads[tid].allocL = 0
-				pinInstallLive(&ns, tid, al, pinLiveBytesFor(al))
-				// Pre-fix line 313: re-check ONLY hash, NOT live!
+				ns.threads[tid].allocL, ns.threads[tid].allocLB = 0, 0
+				pinInstallLive(&ns, tid, th.allocL, th.allocLB)
 				if (ns.pinLen+1)*2 > ns.hashCap {
 					ns.lockOwner = -1
 					ns.threads[tid].pc = pinPCMut1NeedHash2Unlocked
-					ns.threads[tid].allocH = pinPageHashCap
-					if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:Mut1EnsureHash2Unlock", tid)); v != "" {
-						return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1EnsureHash2Unlock", tid))
+					ns.threads[tid].allocH, ns.threads[tid].allocHB = pinHashPlan(cfg, ns.pinLen, ns.hashCap)
+					if v := push(qIdx, ns, fmt.Sprintf("T%d:Mut1EnsureHash2(%d)", tid, ns.threads[tid].allocH)); v != "" {
+						return fail(qIdx, v, lastAct)
 					}
 					continue
 				}
-				if v := pinDoInsert(&ns, tid); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1InsertAfterLive", tid))
-				}
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:Mut1InsertAfterLive", tid)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1InsertAfterLive", tid))
-				}
-
-			case pinPCMut1NeedHash2Unlocked:
-				ns := cur
-				ns.liveOSBufs++
-				ns.threads[tid].pc = pinPCMut1ReacquireHash2
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:Mut1OSAllocHash2", tid)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1OSAllocHash2", tid))
+				if v := tryInsert(qIdx, ns, tid, fmt.Sprintf("T%d:Mut1InsertAfterLive", tid)); v != "" {
+					return fail(qIdx, v, lastAct)
 				}
 
 			case pinPCMut1ReacquireHash2:
@@ -596,23 +640,10 @@ func explorePinnerResizeModel(mut pinMutant, boundaryOnly bool) (states int, vio
 				}
 				ns := cur
 				ns.lockOwner = int8(tid)
-				ah := ns.threads[tid].allocH
-				ns.threads[tid].allocH = 0
-				pinInstallHash(&ns, tid, ah, pinHashBytesFor(ah))
-				// Pre-fix BUG: falls directly into insert WITHOUT checking pinLen < liveCap!
-				if v := pinDoInsert(&ns, tid); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1InsertAfterHash2", tid))
-				}
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:Mut1InsertAfterHash2", tid)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:Mut1InsertAfterHash2", tid))
-				}
-
-			case pinPCUnpinShrinkHashUnlocked:
-				ns := cur
-				ns.liveOSBufs++
-				ns.threads[tid].pc = pinPCUnpinShrinkHashReacquire
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:OSAllocShrinkHash", tid)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:OSAllocShrinkHash", tid))
+				ns.threads[tid].allocH, ns.threads[tid].allocHB = 0, 0
+				pinInstallHash(&ns, tid, th.allocH, th.allocHB)
+				if v := tryInsert(qIdx, ns, tid, fmt.Sprintf("T%d:Mut1InsertAfterHash2", tid)); v != "" {
+					return fail(qIdx, v, lastAct)
 				}
 
 			case pinPCUnpinShrinkHashReacquire:
@@ -621,28 +652,25 @@ func explorePinnerResizeModel(mut pinMutant, boundaryOnly bool) (states int, vio
 				}
 				ns := cur
 				ns.lockOwner = int8(tid)
-				targetCap, nb := ns.threads[tid].allocH, ns.threads[tid].allocOSB
-				ns.threads[tid].allocH, ns.threads[tid].allocOSB = 0, 0
-				if ns.hashOSB > nb && ns.hashCap > targetCap && ns.pinLen*4 <= targetCap {
-					ns.threads[tid].heldBufs++
-					ns.hashCap, ns.hashOSB = targetCap, nb
-					ns.shrinkCnt++
+				ns.threads[tid].allocH, ns.threads[tid].allocHB = 0, 0
+				ns.threads[tid].heldBufs++
+				if ns.hashOSB > th.allocHB && ns.hashCap > th.allocH && ns.pinLen*4 <= th.allocH {
+					ns.hashCap, ns.hashOSB = th.allocH, th.allocHB
+					if ns.boundaryRun && ns.shrinkCnt < 3 {
+						ns.shrinkCnt++
+					}
+				}
+				v, needsLive := pinCheckShrinkLive(&ns, tid, cfg, mut)
+				if v != "" {
+					return fail(qIdx, v, fmt.Sprintf("T%d:FinishShrinkHash", tid))
+				}
+				if needsLive {
+					stats.shrinkLiveLockDrops++
 				} else {
-					ns.threads[tid].heldBufs++
+					pinReleaseToIdle(&ns, tid)
 				}
-				ns.lockOwner = -1
-				ns.liveOSBufs -= ns.threads[tid].heldBufs
-				ns.threads[tid] = pinThreadState{pc: pinPCIdle}
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:FinishShrinkHash", tid)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:FinishShrinkHash", tid))
-				}
-
-			case pinPCUnpinShrinkLiveUnlocked:
-				ns := cur
-				ns.liveOSBufs++
-				ns.threads[tid].pc = pinPCUnpinShrinkLiveReacquire
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:OSAllocShrinkLive", tid)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:OSAllocShrinkLive", tid))
+				if v := push(qIdx, ns, fmt.Sprintf("T%d:FinishShrinkHash", tid)); v != "" {
+					return fail(qIdx, v, lastAct)
 				}
 
 			case pinPCUnpinShrinkLiveReacquire:
@@ -651,82 +679,70 @@ func explorePinnerResizeModel(mut pinMutant, boundaryOnly bool) (states int, vio
 				}
 				ns := cur
 				ns.lockOwner = int8(tid)
-				targetLive, nb := ns.threads[tid].allocL, ns.threads[tid].allocOSB
-				ns.threads[tid].allocL, ns.threads[tid].allocOSB = 0, 0
-				if ns.liveOSB > nb && ns.liveCap > targetLive && ns.pinLen <= targetLive {
-					ns.threads[tid].heldBufs++
-					ns.liveCap, ns.liveOSB = targetLive, nb
-					ns.shrinkCnt++
-				} else {
-					ns.threads[tid].heldBufs++
+				ns.threads[tid].allocL, ns.threads[tid].allocLB = 0, 0
+				ns.threads[tid].heldBufs++
+				if ns.liveOSB > th.allocLB && ns.liveCap > th.allocL && ns.pinLen <= th.allocL {
+					ns.liveCap, ns.liveOSB = th.allocL, th.allocLB
+					if ns.boundaryRun && ns.shrinkCnt < 3 {
+						ns.shrinkCnt++
+					}
 				}
-				ns.lockOwner = -1
-				ns.liveOSBufs -= ns.threads[tid].heldBufs
-				ns.threads[tid] = pinThreadState{pc: pinPCIdle}
-				if v := enqueue(qIdx, ns, fmt.Sprintf("T%d:FinishShrinkLive", tid)); v != "" {
-					return len(visited), v, traceOf(qIdx, fmt.Sprintf("T%d:FinishShrinkLive", tid))
+				pinReleaseToIdle(&ns, tid)
+				if v := push(qIdx, ns, fmt.Sprintf("T%d:FinishShrinkLive", tid)); v != "" {
+					return fail(qIdx, v, lastAct)
 				}
 			}
 		}
 	}
-	return len(visited), "", nil
+	stats.states = len(visited)
+	return stats, "", nil
 }
 
 func TestFormalPinnerConcurrentResizeModel(t *testing.T) {
-	stFull, violFull, trFull := explorePinnerResizeModel(pinMutantNone, false)
-	if violFull != "" {
-		t.Fatalf("fixed concurrent resize model violated %s after %d states:\n%s", violFull, stFull, strings.Join(trFull, " -> "))
+	stMulti, violMulti, trMulti := explorePinnerResizeModel(pinCfgMultiTier, pinMutantNone)
+	if violMulti != "" {
+		t.Fatalf("fixed multi-tier model violated %s after %d states:\n%s", violMulti, stMulti.states, strings.Join(trMulti, " -> "))
 	}
-	stBound, violBound, trBound := explorePinnerResizeModel(pinMutantNone, true)
+	if stMulti.postAllocRetries == 0 {
+		t.Fatalf("multi-tier model failed to exercise post-alloc capacity retries (got 0)")
+	}
+	if stMulti.shrinkHashLockDrops == 0 || stMulti.shrinkLiveLockDrops == 0 {
+		t.Fatalf("multi-tier model failed to exercise OS-to-OS shrink lock-drop windows: hash=%d live=%d",
+			stMulti.shrinkHashLockDrops, stMulti.shrinkLiveLockDrops)
+	}
+	if stMulti.quiescentZeroAfterOS == 0 {
+		t.Fatalf("multi-tier model failed to reach quiescent zero-pin state after OS growth")
+	}
+
+	stBound, violBound, trBound := explorePinnerResizeModel(pinCfgPageFloorBoundary, pinMutantNone)
 	if violBound != "" {
-		t.Fatalf("fixed boundary oscillation model violated %s after %d states:\n%s", violBound, stBound, strings.Join(trBound, " -> "))
+		t.Fatalf("fixed boundary oscillation model violated %s after %d states:\n%s", violBound, stBound.states, strings.Join(trBound, " -> "))
 	}
-	t.Logf("BFS Pinner Concurrent Resize Model GREEN: full=%d states, boundary=%d states, 0 violations", stFull, stBound)
+	t.Logf("BFS Pinner Model GREEN: multiTier=%d states (retries=%d shrinkHashDrops=%d shrinkLiveDrops=%d zeroAfterOS=%d), boundary=%d states, 0 violations",
+		stMulti.states, stMulti.postAllocRetries, stMulti.shrinkHashLockDrops, stMulti.shrinkLiveLockDrops, stMulti.quiescentZeroAfterOS, stBound.states)
 
 	mutants := []struct {
-		name         string
-		mut          pinMutant
-		boundaryOnly bool
-		wantSubstr   string
+		name       string
+		cfg        pinTierConfig
+		mut        pinMutant
+		wantSubstr string
 	}{
-		{
-			// Exact pre-fix pinner.go bug: two-phase ensureHash -> ensureLive -> recheckHash2
-			// combined with shrink back to bootLiveCap while hash2 is unlocked causes OOB live[64] write!
-			name:         "Mutant1_SingleRecheckHashOnly_WithBootShrink",
-			mut:          pinMutantSingleRecheckHashOnly,
-			boundaryOnly: false,
-			wantSubstr:   "OOB_LIVE_WRITE",
-		},
-		{
-			name:         "Mutant2_NoHysteresisBootShrink",
-			mut:          pinMutantNoHysteresisBootShrink,
-			boundaryOnly: true,
-			wantSubstr:   "BOUNDARY_THRASH",
-		},
-		{
-			name:         "Mutant3_SameBytesShrinkAlloc",
-			mut:          pinMutantSameBytesShrinkAlloc,
-			boundaryOnly: true,
-			wantSubstr:   "WASTED_SHRINK_ALLOC",
-		},
-		{
-			name:         "Mutant4_SkipDenseIdxUpdate",
-			mut:          pinMutantSkipDenseIdxUpdate,
-			boundaryOnly: false,
-			wantSubstr:   "BIJECTION_VIOLATION",
-		},
+		{"Mutant1_SingleRecheckHashOnly", pinCfgMultiTier, pinMutantSingleRecheckHashOnly, "OOB_LIVE_WRITE"},
+		{"Mutant2_SkipRecheckAfterReacquire", pinCfgMultiTier, pinMutantSkipRecheckAfterReacquire, "OOB_LIVE_WRITE"},
+		{"Mutant3_NoHysteresisBootShrink", pinCfgPageFloorBoundary, pinMutantNoHysteresisBootShrink, "BOUNDARY_THRASH"},
+		{"Mutant4_SameBytesShrinkAlloc", pinCfgPageFloorBoundary, pinMutantSameBytesShrinkAlloc, "WASTED_SHRINK_ALLOC"},
+		{"Mutant5_SkipDenseIdxUpdate", pinCfgMultiTier, pinMutantSkipDenseIdxUpdate, "BIJECTION_VIOLATION"},
 	}
-
 	for _, tc := range mutants {
 		t.Run(tc.name, func(t *testing.T) {
-			st, viol, tr := explorePinnerResizeModel(tc.mut, tc.boundaryOnly)
+			st, viol, tr := explorePinnerResizeModel(tc.cfg, tc.mut)
 			if viol == "" {
-				t.Fatalf("negative mutant %s was NOT caught (%d states explored)", tc.name, st)
+				t.Fatalf("negative mutant %s was NOT caught (%d states explored)", tc.name, st.states)
 			}
 			if !strings.Contains(viol, tc.wantSubstr) {
 				t.Fatalf("negative mutant %s failed with %q, want substring %q", tc.name, viol, tc.wantSubstr)
 			}
-			t.Logf("caught RED in %d states: %s (trace=%s)", st, viol, strings.Join(tr, " -> "))
+			t.Logf("caught RED in %d states: %s (trace=%s)", st.states, viol, strings.Join(tr, " -> "))
 		})
 	}
 }

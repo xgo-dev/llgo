@@ -4,13 +4,36 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"weak"
 )
+
+type pinnerTrackedObj struct {
+	tag uint64
+	pad [120]byte
+}
+
+//go:noinline
+func pinSharedObjectTwice(p1, p2 *runtime.Pinner, tag uint64) weak.Pointer[pinnerTrackedObj] {
+	obj := &pinnerTrackedObj{tag: tag}
+	p1.Pin(obj)
+	p2.Pin(obj)
+	return weak.Make(obj)
+}
+
+//go:noinline
+func readWeakTag(wp weak.Pointer[pinnerTrackedObj]) (uint64, bool) {
+	v := wp.Value()
+	if v == nil {
+		return 0, false
+	}
+	return v.tag, true
+}
 
 // TestPinnerConcurrentBootBoundaryAndResizeStress stresses concurrent
 // runtime.Pinner.Pin/Unpin across the 64-pin boot/OS-page transition boundary
 // (matching Windows IOCP internal/poll.FD.execIO pinning overlapped structs and
 // 4 KiB I/O buffers under multi-worker HTTP load) together with concurrent GC
-// cycles and burst-grow/shrink waves.
+// cycles, burst-grow/shrink waves, and shared-object refcount lifetime checks.
 func TestPinnerConcurrentBootBoundaryAndResizeStress(t *testing.T) {
 	t.Run("Oscillate64BoundaryWithNonZeroBuffersAndGC", func(t *testing.T) {
 		var baseline runtime.Pinner
@@ -56,6 +79,48 @@ func TestPinnerConcurrentBootBoundaryAndResizeStress(t *testing.T) {
 	})
 
 	t.Run("BurstGrowShrinkToZeroAndSharedRefCount", func(t *testing.T) {
+		// Deterministic overlapping-pin refcount oracle: drop all strong Go
+		// references to an object pinned by two Pinners, unpin the first, force
+		// GC, and verify the second Pinner alone keeps the object alive (fails
+		// immediately if pinnerPin omits e.count++), then unpin the second and
+		// verify GC reclaims the object cleanly.
+		for round := 0; round < 8; round++ {
+			var p1, p2 runtime.Pinner
+			wantTag := uint64(0x5A00 + round)
+			wp := pinSharedObjectTwice(&p1, &p2, wantTag)
+
+			runtime.GC()
+			runtime.GC()
+			if tag, ok := readWeakTag(wp); !ok || tag != wantTag {
+				p1.Unpin()
+				p2.Unpin()
+				t.Fatalf("round %d: object missing while pinned twice: ok=%v tag=%#x", round, ok, tag)
+			}
+
+			p1.Unpin()
+			runtime.GC()
+			runtime.GC()
+			if tag, ok := readWeakTag(wp); !ok || tag != wantTag {
+				p2.Unpin()
+				t.Fatalf("round %d: object collected after partial Unpin (refcount lost!): ok=%v tag=%#x", round, ok, tag)
+			}
+
+			p2.Unpin()
+			reclaimed := false
+			for attempt := 0; attempt < 6; attempt++ {
+				runtime.GC()
+				runtime.Gosched()
+				if _, ok := readWeakTag(wp); !ok {
+					reclaimed = true
+					break
+				}
+			}
+			if !reclaimed {
+				t.Fatalf("round %d: object leaked after final Unpin", round)
+			}
+		}
+
+		// Concurrent burst grow/shrink waves with shared ref-counted object.
 		shared := make([]byte, 1024)
 		shared[0] = 0x5A
 		var wg sync.WaitGroup
