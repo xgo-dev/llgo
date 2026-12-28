@@ -1602,22 +1602,22 @@ uint32_t llgo_osal_slowclk_cal_get(void) {
  */
 #define OSAL_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
-/* Random source. Two blob consumers pull draws back to back and must see
- * them change: the ESP-NOW vendor action frame builder
- * (ieee80211_add_action_vendor_spec_esp) retries until the draw differs
- * from the previous one - a constant source hangs there forever - and the
- * ROM lmacTxFrame seeds its TXOP grant mask from the low bits
- * (mask = ~(all-ones << w) & rand), so the sequence has to keep moving.
- * xorshift32 mixed with the TRNG data register gives both. Non-security
- * use only (jitter and frame nonces, not keys). */
+/* Random source. The blob pulls draws back to back and expects two
+ * properties at once:
+ *   - consecutive draws must differ: the ESP-NOW vendor action frame
+ *     builder (ieee80211_add_action_vendor_spec_esp) retries until a draw
+ *     differs from the previous one, so a constant source spins there
+ *     forever;
+ *   - the low 16 bits must stay all ones: ROM lmacTxFrame derives each
+ *     frame's TXOP grant width from (rand & ((1 << w) - 1)) and stores it
+ *     in a halfword, so a zero draw for the queue's width drops frames
+ *     (a uniform random source lost about 1/8 of the frames with w = 3).
+ * A 16-bit sequence counter in the high half satisfies both without
+ * trusting the TRNG register. Non-security use only. */
 uint32_t llgo_osal_rand(void) {
-    static uint32_t s_state = 0x9e3779b9u;
-    uint32_t t = OSAL_REG32(0x20814000u);
-    s_state ^= t + 0x85ebca6bu + (s_state << 6) + (s_state >> 2);
-    s_state ^= s_state << 13;
-    s_state ^= s_state >> 17;
-    s_state ^= s_state << 5;
-    return s_state;
+    static uint32_t s_seq;
+    s_seq++;
+    return (s_seq << 16) | 0xFFFFu;
 }
 
 unsigned long llgo_osal_random(void) {
