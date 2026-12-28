@@ -20,6 +20,9 @@
 //	esp_hal_pmu/esp32s31/pmu_ll.h (+ include/hal/pmu_ll.h)       PMU field setters
 //	hal/esp32s31/include/hal/rtc_timer_ll.h                      alarm target/clear sequence
 //	soc/esp32s31/include/soc/clk_tree_defs.h:51-52,123-129       RC_FAST 17.5 MHz, RC_SLOW 136 kHz, RTC_FAST default XTAL, RTC_SLOW default RC_SLOW
+//	soc/esp32s31/register/soc/reg_base.h:31-34,81               UART0..3 0x2038A000..0x2038D000, HP_ALIVE_SYS 0x20589000
+//	soc/esp32s31/register/soc/uart_reg.h:1014-1103, UART sleep_conf2 fields
+//	esp_hal_uart/esp32s31/include/hal/uart_ll.h:1207-1328       UART wakeup threshold/mode and pad sleep clock
 package sleep
 
 // Register block bases.
@@ -176,10 +179,11 @@ const (
 	// b27 = 0, dig_sysclk_sel = XTAL (0) - the HP_SLEEP clock default.
 	slHpSleepSysClk uint32 = (1 << 28) | (1 << 29)
 
-	// HP_SLEEP_HP_SYS_CNTL: deep = pad hold all + pause WDT + CPU stall;
-	// light = keep c_channel, digital pad sleep select, pause WDT, stall.
-	slHpSleepSysCntlDeep  uint32 = slSysCntlLpHoldAll | slSysCntlHpHoldAll | slSysCntlPauseWdt | slSysCntlDigCPUStall
-	slHpSleepSysCntlLight uint32 = slSysCntlCChannel | slSysCntlPadSlpSel | slSysCntlPauseWdt | slSysCntlDigCPUStall
+	// HP_SLEEP_HP_SYS_CNTL: deep = uart wakeup + pad hold all + pause WDT +
+	// CPU stall (pmu_param.c PMU_HP_SLEEP_DIGITAL_CONFIG_DEFAULT); light =
+	// keep c_channel, uart wakeup, digital pad sleep select, pause WDT, stall.
+	slHpSleepSysCntlDeep  uint32 = slSysCntlUartWakeup | slSysCntlLpHoldAll | slSysCntlHpHoldAll | slSysCntlPauseWdt | slSysCntlDigCPUStall
+	slHpSleepSysCntlLight uint32 = slSysCntlCChannel | slSysCntlUartWakeup | slSysCntlPadSlpSel | slSysCntlPauseWdt | slSysCntlDigCPUStall
 
 	// HP_SLEEP_BIAS: pd_cur b30, bias_sleep b31. Deep sleeps them; light
 	// keeps XTAL on and therefore keeps the current/bias circuits on
@@ -356,6 +360,39 @@ const (
 	slRtcTimerTarEn      uint32 = 1 << 31 // RTC_TIMER_MAIN_TIMER_TAR_EN0
 	slRtcTimerWakeupClr  uint32 = 1 << 31 // RTC_TIMER_SOC_WAKEUP_INT_CLR
 	slRtcTimerBufHighMsk uint32 = 0xFFFF
+)
+
+// UART wakeup registers (uart_reg.h / uart_struct.h / hp_alive_sys_reg.h /
+// esp_hal_uart/esp32s31/include/hal/uart_ll.h):
+//
+//	REG_UART_BASE(i) = DR_REG_UART0_BASE + i*0x1000        (soc.h:19)
+//	UART_SLEEP_CONF2_REG(i) = base + 0x38                  (uart_reg.h:1062)
+//	    active_threshold [9:0], wk_mode_sel [27:26]
+//	HP_ALIVE_SYS_HP_PAD_UARTn_CTRL_REG = base + 0x10 + 4n  (hp_alive_sys_reg.h:169-205)
+//	    hp_pad_uartn_slp_clk_en b31
+//	uart_ll_set_wakeup_edge_thrd: active_threshold = threshold - 3
+//	uart_ll_set_wakeup_mode: UART_WK_MODE_ACTIVE_THRESH writes wk_mode_sel 0
+//	uart_ll_enable_pad_sleep_clock: set hp_pad_uartn_slp_clk_en
+//	UART_WAKEUP_INT_RAW/CLR: bit 19 (uart_reg.h:163,598)
+const (
+	slUartBase          uintptr = 0x2038A000 // DR_REG_UART0_BASE
+	slUartStride        uintptr = 0x1000     // REG_UART_BASE(i)
+	slUartIntClrOff     uintptr = 0x10       // UART_INT_CLR_REG
+	slUartIntWakeup     uint32  = 1 << 19    // UART_WAKEUP_INT_CLR
+	slUartSleepConf2Off uintptr = 0x38       // UART_SLEEP_CONF2_REG
+
+	slUartActiveThreshSh  uint   = 0
+	slUartActiveThreshMsk uint32 = 0x3FF
+	slUartWkModeSh        uint   = 26
+	slUartWkModeMsk       uint32 = 3 << 26
+	slUartWkModeActive    uint32 = 0 // UART_WK_MODE_ACTIVE_THRESH
+
+	slHpAliveSysBase    uintptr = 0x20589000 // DR_REG_HP_ALIVE_SYS_BASE
+	slHpPadUartCtrlOff  uintptr = 0x10       // HP_PAD_UART0_CTRL_REG
+	slHpPadUartStride   uintptr = 4
+	slHpPadUartSlpClkEn uint32  = 1 << 31 // hp_pad_uartn_slp_clk_en
+
+	slUartNum = 4 // SOC_UART_HP_NUM
 )
 
 // Clock facts (clk_tree_defs.h).

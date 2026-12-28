@@ -53,6 +53,18 @@
 //     and pin masks go into PMU_EXT_WAKEUP_LV/SEL. EXT1 is sampled by the
 //     PMU itself (SOC_PM_EXT1_WAKEUP_BY_PMU), so it works even with the
 //     LP peripheral domain powered down, as long as the pad is held.
+//   - UART0..UART3: the controller's active-edge threshold comparator
+//     (UART_SLEEP_CONF2.wk_mode_sel = 0, active_threshold = threshold-3)
+//     watches RX while the PMU keeps the UART pad sleep clock enabled
+//     (HP_ALIVE_SYS.HP_PAD_UARTn_CTRL.hp_pad_uartn_slp_clk_en); the PMU
+//     wakeup bit is our own CauseUARTn bit (PMU_UARTn_WAKEUP_EN). It is a
+//     light-sleep source: the UART must already be configured and stay
+//     powered, and the HP_SLEEP syscntl carries uart_wakeup_en.
+//   - WiFi / Bluetooth / USB: the PMU wakeup bits (PMU_WIFI_SOC_WAKEUP_EN,
+//     PMU_WIFI_BEACON_WAKEUP_EN, PMU_BLE_SOC_WAKEUP_EN, PMU_USB_WAKEUP_EN)
+//     are armed in the wakeup mask; the respective driver must keep the
+//     modem/link in its sleep state so the hardware raises the trigger.
+//     All four are light-sleep only.
 //
 // # Light sleep and the runtime clock
 //
@@ -482,6 +494,22 @@ func disarmEXT1(mask uint32) {
 	}
 }
 
+// armUART programs the UART controller's wakeup comparator: active-edge
+// threshold mode (wk_mode_sel = 0, active_threshold = threshold-3), the
+// pad sleep clock that keeps the wakeup detector clocked while HP sleeps
+// (uart_ll_enable_pad_sleep_clock), and clears a stale wakeup interrupt.
+func armUART(num int, threshold uint32) {
+	base := slUartBase + uintptr(num)*slUartStride
+	v := mmio.Read32(base + slUartSleepConf2Off)
+	v &^= slUartActiveThreshMsk | slUartWkModeMsk
+	v |= (uartActiveThresh(threshold) & slUartActiveThreshMsk) << slUartActiveThreshSh
+	v |= slUartWkModeActive << slUartWkModeSh
+	mmio.Write32(base+slUartSleepConf2Off, v)
+	mmio.Write32(base+slUartIntClrOff, slUartIntWakeup)
+	mmio.Set32(slHpAliveSysBase+slHpPadUartCtrlOff+uintptr(num)*slHpPadUartStride,
+		slHpPadUartSlpClkEn)
+}
+
 // armTouch programs the touch sensor sleep channel so the touch sensor
 // can wake the chip while the HP domain is down: the sleep pad, the
 // sleep-channel thresholds (all three sample configs), the PMU wait
@@ -533,6 +561,13 @@ func hwEnter(req sleepReq) int32 {
 	gpioMask := req.gpioMask
 	gpioLevel := req.gpioLevel
 
+	// UART, WiFi, Bluetooth and USB wakeups only exist while the HP domain
+	// stays powered; refuse a deep-sleep request that asks for them before
+	// touching any hardware.
+	if deep && wakeMask&lightOnlyCauseMask != 0 {
+		return errUnsupported
+	}
+
 	selectFastClockRC()
 	hz := hwSlowClockHz()
 	fastHz := fastClockHz()
@@ -550,6 +585,11 @@ func hwEnter(req sleepReq) int32 {
 	}
 	if wakeMask&uint32(CauseTouch) != 0 {
 		armTouch(req.touchChan, req.touchThresh)
+	}
+	for num := 0; num < slUartNum; num++ {
+		if req.uartMask&(1<<uint(num)) != 0 {
+			armUART(num, req.uartThresh[num])
+		}
 	}
 
 	programSleepState(deep, wakeMask&uint32(CauseLPCore) != 0)

@@ -216,8 +216,35 @@ func TestC3WakeupCauseMapping(t *testing.T) {
 	if got := c3WakeupCause(slC3TrigTimer | slC3TrigGPIO); got != uint32(CauseTimer|CauseGPIO) {
 		t.Fatalf("both cause = %#x", got)
 	}
+	// The light-sleep-only triggers map to the canonical S31-style Cause
+	// bits and back.
+	more := []struct {
+		trig uint32
+		want Cause
+	}{
+		{slC3TrigUART0, CauseUART0},
+		{slC3TrigUART1, CauseUART1},
+		{slC3TrigWiFi, CauseWiFi},
+		{slC3TrigBT, CauseBLE},
+	}
+	for _, c := range more {
+		if got := c3WakeupCause(c.trig); got != uint32(c.want) {
+			t.Fatalf("cause(%#x) = %#x, want %#x", c.trig, got, uint32(c.want))
+		}
+		if got := c3WakeupOpt(uint32(c.want)); got != c.trig {
+			t.Fatalf("wakeup opt(%#x) = %#x, want %#x", uint32(c.want), got, c.trig)
+		}
+	}
+	allTrig := slC3TrigTimer | slC3TrigGPIO | slC3TrigUART0 | slC3TrigUART1 | slC3TrigWiFi | slC3TrigBT
+	allCause := uint32(CauseTimer | CauseGPIO | CauseUART0 | CauseUART1 | CauseWiFi | CauseBLE)
+	if got := c3WakeupCause(allTrig); got != allCause {
+		t.Fatalf("all cause = %#x, want %#x", got, allCause)
+	}
+	if got := c3WakeupOpt(allCause); got != allTrig {
+		t.Fatalf("all wakeup opt = %#x, want %#x", got, allTrig)
+	}
 	// Bits outside the C3 trigger set are not reported as a Cause.
-	if got := c3WakeupCause(^uint32(slC3TrigTimer | slC3TrigGPIO)); got != 0 {
+	if got := c3WakeupCause(^uint32(allTrig)); got != 0 {
 		t.Fatalf("foreign cause bits = %#x, want 0", got)
 	}
 	// And the reverse: the armed Cause mask becomes the RTC trigger word.
@@ -226,5 +253,66 @@ func TestC3WakeupCauseMapping(t *testing.T) {
 	}
 	if got := c3WakeupOpt(uint32(CauseTouch)); got != 0 {
 		t.Fatalf("touch wakeup opt = %#x, want 0 (no touch on the C3)", got)
+	}
+	if got := c3WakeupOpt(uint32(CauseUSB)); got != 0 {
+		t.Fatalf("usb wakeup opt = %#x, want 0 (no USB wakeup cap on the C3)", got)
+	}
+	if got := c3WakeupOpt(uint32(CauseLPCore)); got != 0 {
+		t.Fatalf("lp core wakeup opt = %#x, want 0", got)
+	}
+	// Deep sleep only accepts timer and GPIO; light sleep also accepts the
+	// UART/WiFi/BLE triggers and nothing else.
+	if c3DeepCauseMask != uint32(CauseTimer|CauseGPIO) {
+		t.Fatalf("c3DeepCauseMask = %#x", c3DeepCauseMask)
+	}
+	if c3LightCauseMask != allCause {
+		t.Fatalf("c3LightCauseMask = %#x, want %#x", c3LightCauseMask, allCause)
+	}
+	if c3DeepCauseMask&^c3LightCauseMask != 0 {
+		t.Fatalf("c3DeepCauseMask %#x is not a subset of light", c3DeepCauseMask)
+	}
+}
+
+func TestC3LightSleepConstants(t *testing.T) {
+	if slC3TrigWiFi != 1<<5 || slC3TrigUART0 != 1<<6 || slC3TrigUART1 != 1<<7 || slC3TrigBT != 1<<10 {
+		t.Fatalf("C3 trigger bits drifted: %#x %#x %#x %#x",
+			slC3TrigWiFi, slC3TrigUART0, slC3TrigUART1, slC3TrigBT)
+	}
+	// rtc_sleep.c light-sleep defaults for sleep_flags = 0.
+	if slC3DbgAttenLightNoDrop != 0 || slC3DbiasLight1V10 != 23 {
+		t.Fatalf("light analog trim drifted: atten=%d dbias=%d", slC3DbgAttenLightNoDrop, slC3DbiasLight1V10)
+	}
+	if slC3BiasConfDgVddDrvBSlpEn != 1<<8 || slC3BiasConfDgVddDrvBSlpMsk != 0xFF || slC3DgVddDrvBSlpDefault != 254 {
+		t.Fatalf("DG_VDD_DRV_B_SLP fields drifted")
+	}
+	if slC3PllBufWaitSlpCycles != 1 || slC3Ck8mWaitSlpCycles != 4 || slC3XtlBufWaitSlpUs != 250 {
+		t.Fatalf("light state-machine waits drifted: %d %d %d",
+			slC3PllBufWaitSlpCycles, slC3Ck8mWaitSlpCycles, slC3XtlBufWaitSlpUs)
+	}
+	// 250 us at the 136 kHz RC_SLOW nominal is ~34 slow cycles.
+	if got := uint32(slC3XtlBufWaitSlpUs * 136_000 / 1_000_000); got != 34 {
+		t.Fatalf("250us slow cycles = %d, want 34", got)
+	}
+}
+
+func TestC3UARTWakeupRegs(t *testing.T) {
+	checks := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"UART0 base", slC3UartBase, 0x60000000},
+		{"UART1 base", slC3UartBase + slC3UartStride, 0x60010000},
+		{"UART INT_CLR", slC3UartIntClrOff, 0x10},
+		{"UART SLEEP_CONF", slC3UartSleepConfOff, 0x38},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Fatalf("%s = %#x, want %#x", c.name, c.got, c.want)
+		}
+	}
+	if slC3UartActiveThreshMsk != 0x3FF || slC3UartIntWakeup != 1<<19 || slC3UartNum != 2 {
+		t.Fatalf("C3 UART wakeup fields drifted: %#x %#x %d",
+			slC3UartActiveThreshMsk, slC3UartIntWakeup, slC3UartNum)
 	}
 }

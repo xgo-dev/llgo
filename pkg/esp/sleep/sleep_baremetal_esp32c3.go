@@ -4,8 +4,9 @@
 // FreeRTOS, no glue template. It keeps the package's public API byte for
 // byte (sleep.go) and drives the RTC_CNTL block the way IDF's
 // esp_hw_support/port/esp32c3/rtc_sleep.c and esp_sleep/sleep_modes.c do,
-// so a plain `llgo build -target esp32c3-flash` program can deep sleep and
-// wake on the RTC timer or on GPIO 0..5.
+// so a plain `llgo build -target esp32c3-flash` program can deep sleep on
+// the RTC timer or GPIO 0..5, and light sleep on the RTC timer, GPIO 0..5
+// or one of the UART/WiFi/Bluetooth wakeup triggers.
 //
 // # What the C3 has instead of the S31 PMU
 //
@@ -23,12 +24,20 @@
 //
 // # What is implemented
 //
-//   - DeepSleep with the RTC timer and GPIO 0..5 wakeups.
+//   - DeepSleep with the RTC timer and GPIO 0..5 wakeups (the RTC domain
+//     state machine, rtc_sleep_init with the default deep-sleep flags).
+//   - LightSleep with the RTC timer, GPIO 0..5, UART0/UART1, WiFi and
+//     Bluetooth triggers. rtc_sleep_init is called with the light-sleep
+//     flag set (sleep_flags = 0): every power domain and the crystal stay
+//     on, the RTC_CNTL state machine clock-gates the CPU and resumes it in
+//     place on wake, so no CPU context save is needed. The state-machine
+//     waits use rtc_sleep_low_init(dslp = false).
 //   - WakeCause / ResetCause / Ticks / SlowClockHz / Retention (the 8 KiB
 //     RTC slow memory at 0x50000000).
-//   - LightSleep, touch wakeup and any other trigger are not implemented
-//     and report an error: the C3 has no touch sensor, and light sleep
-//     needs the CPU-retention context save this backend does not provide.
+//   - Touch and LP core wakeups, UART/WiFi/BT from deep sleep and USB
+//     are refused with errUnsupported: the C3 has no touch sensor or LP
+//     core, the UART/WiFi/BT triggers are light-sleep only, and the C3
+//     has no SOC_PM_SUPPORT_USB_WAKEUP.
 //
 // # Wakeup sources
 //
@@ -43,7 +52,17 @@
 //     pad is configured as a GPIO input with the pull resistor against
 //     the wake level and held through the power-down; the RTC domain
 //     samples the held pad through RTC_CNTL_GPIO_WAKEUP (per-pin enable at
-//     bit 31-n, level type at 23-3n) and raises RTC_GPIO_TRIG_EN.
+//     bit 31-n, level type at 23-3n) and raises RTC_GPIO_TRIG_EN. Light
+//     sleep reuses the same RTC-domain sampling (armGPIOWakeup) and
+//     releases the pad hold and wakeup enables when it returns.
+//   - UART0/UART1: the controller's UART_SLEEP_CONF.active_threshold
+//     comparator counts RX rising edges (active_threshold = threshold-3)
+//     and raises RTC_UART0_TRIG_EN / RTC_UART1_TRIG_EN. Light sleep only;
+//     the UART must already be configured (pkg/esp/uart) and stays
+//     powered.
+//   - WiFi / Bluetooth: the RTC_WIFI_TRIG_EN / RTC_BT_TRIG_EN trigger
+//     bits; the WiFi/BT stack must keep its modem in modem-sleep mode for
+//     the hardware to raise them. Light sleep only.
 //
 // # Console output
 //
@@ -138,6 +157,39 @@ func armTimer(ticks uint64) {
 func disarmTimer() {
 	mmio.Clear32(slC3RtcCntlBase+slC3SlpTimer1Off, slC3SlpTimerAlarmEn)
 	mmio.Write32(slC3RtcCntlBase+slC3IntClrOff, slC3IntMainTimer)
+}
+
+// armUART programs the controller's active-edge threshold comparator and
+// clears a stale wakeup interrupt (uart_ll_set_wakeup_edge_thrd: the
+// hardware fires at field+3 rising edges; the C3 has no wakeup mode
+// selector, only mode 0).
+func armUART(num int, threshold uint32) {
+	base := slC3UartBase + uintptr(num)*slC3UartStride
+	off := base + slC3UartSleepConfOff
+	v := mmio.Read32(off)
+	v &^= slC3UartActiveThreshMsk
+	v |= uartActiveThresh(threshold) & slC3UartActiveThreshMsk
+	mmio.Write32(off, v)
+	mmio.Write32(base+slC3UartIntClrOff, slC3UartIntWakeup)
+}
+
+// disarmGPIOWakeup undoes armGPIOWakeup after a light sleep returns: the
+// pad hold is released, the per-pin wakeup enable and level type are
+// cleared, and the stale wakeup status is dropped.
+func disarmGPIOWakeup(mask uint32) {
+	mmio.Set32(slC3RtcCntlBase+slC3GpioWakeupOff, slC3GpioStatusClr)
+	mmio.Clear32(slC3RtcCntlBase+slC3GpioWakeupOff, slC3GpioStatusClr)
+	for pin := uint(0); pin <= uint(maxWakeupPin); pin++ {
+		bit := uint32(1) << pin
+		if mask&bit == 0 {
+			continue
+		}
+		mmio.Clear32(slC3RtcCntlBase+slC3PadHoldOff, bit)
+		w := mmio.Read32(slC3RtcCntlBase + slC3GpioWakeupOff)
+		w &^= uint32(1) << (slC3GpioWakeupEnSh - pin)
+		w &^= slC3GpioIntTypeMsk << (slC3GpioIntTypeSh - 3*pin)
+		mmio.Write32(slC3RtcCntlBase+slC3GpioWakeupOff, w)
+	}
 }
 
 // armGPIOWakeup configures the selected pads for a deep-sleep wakeup
@@ -288,6 +340,74 @@ func c3SleepInit() {
 	mmio.Clear32(slC3RtcCntlBase+slC3ClkConfOff, slC3ClkConfXtalNoGating)
 }
 
+// c3SleepInitLight writes the light-sleep power configuration IDF's
+// rtc_sleep_init programs for the C3 light-sleep flag set (sleep_flags
+// = 0, every domain and the crystal stay on, CPU clock-gated in place).
+func c3SleepInitLight() {
+	// Digital power domains stay on: wifi, BT, CPU top and digital peri
+	// power-down enables cleared, digital wrapper stays on.
+	mmio.Clear32(slC3RtcCntlBase+slC3DigPwcOff,
+		slC3WifiPdEn|slC3BtPdEn|slC3CpuTopPdEn|slC3DgPeriPdEn|slC3DgWrapPdEn)
+
+	// Monitor-side bias fields fall back to their reset defaults (0).
+	// The sleep-view trim keeps the crystal on: dbg_atten 0 (NODROP),
+	// dbias 1.10 V for the RTC and digital LDOs (REGI2C), bias_sleep and
+	// pd_cur OFF. !deep_slp adds DG_VDD_DRV_B_SLP_EN + its 254 default.
+	v := mmio.Read32(slC3RtcCntlBase + slC3BiasConfOff)
+	v &^= slC3DbgAttenMonitorMsk | slC3BiasSleepMonitor | slC3PdCurMonitor
+	v &^= slC3DbgAttenDeepMsk | slC3BiasSleepDeep | slC3PdCurDeep
+	v |= slC3DbgAttenLightNoDrop << slC3DbgAttenDeepSh
+	v |= slC3BiasConfDgVddDrvBSlpEn
+	v = v&^slC3BiasConfDgVddDrvBSlpMsk | slC3DgVddDrvBSlpDefault
+	mmio.Write32(slC3RtcCntlBase+slC3BiasConfOff, v)
+	c3Regi2cWriteMask(slC3I2cDigReg, slC3DigRegRtcDregSleep, 4, 0, slC3DbiasLight1V10)
+	c3Regi2cWriteMask(slC3I2cDigReg, slC3DigRegDigDregSleep, 4, 0, slC3DbiasLight1V10)
+
+	// Keep the LSLP and fast memories on.
+	mmio.Set32(slC3RtcCntlBase+slC3DigPwcOff, slC3LslpMemForcePu|slC3FastmemForceLpu)
+
+	// The RTC regulator stays on.
+	mmio.Set32(slC3RtcCntlBase+slC3RtcCntlRegOff, slC3RegulatorForcePu)
+
+	// int_8m_pd_en = 0: RC 8M is forced on and not gated.
+	mmio.Set32(slC3RtcCntlBase+slC3ClkConfOff, slC3ClkConfCk8mForcePu|slC3ClkConfCk8mForceNoGating)
+
+	// The RTC watchdog pauses in sleep (rtc_wdt_en = 0).
+	mmio.Write32(slC3RtcCntlBase+slC3WdtWprotectOff, slC3WdtWriteKey)
+	mmio.Set32(slC3RtcCntlBase+slC3WdtConfig0Off, slC3WdtPauseInSlp)
+	mmio.Write32(slC3RtcCntlBase+slC3WdtWprotectOff, 0)
+
+	// VDDSDIO is controlled by the state machine and stays on.
+	mmio.Clear32(slC3RtcCntlBase+slC3SdioConfOff, slC3SdioForce|slC3SdioPdEn)
+
+	// Deep and light sleep reject are enabled for later requests.
+	mmio.Set32(slC3RtcCntlBase+slC3SlpRejectConfOff, slC3DeepSlpRejectEn|slC3LightSlpRejectEn)
+
+	// The crystal is forced on and its clock is not gated.
+	mmio.Set32(slC3RtcCntlBase+slC3Options0Off, slC3Options0XtlForcePu)
+	mmio.Set32(slC3RtcCntlBase+slC3ClkConfOff, slC3ClkConfXtalNoGating)
+}
+
+// c3SleepLowInitLight programs the state-machine waits for a light sleep:
+// rtc_sleep_low_init(slowclk_period, dslp = false) uses the 1-cycle PLL
+// wait, 4-cycle 8M wait and the 250 us crystal wait converted to slow
+// clock cycles.
+func c3SleepLowInitLight(hz uint32) {
+	if hz == 0 {
+		hz = slC3SlowHzNominal
+	}
+	xtl := uint32(slC3XtlBufWaitSlpUs * uint64(hz) / 1_000_000)
+	if xtl > 0x3FF {
+		xtl = 0x3FF
+	}
+	v := mmio.Read32(slC3RtcCntlBase + slC3Timer1Off)
+	v = v&^(slC3PllBufWaitMsk|slC3XtlBufWaitMsk|slC3Ck8mWaitMsk) |
+		slC3PllBufWaitSlpCycles<<slC3PllBufWaitSh |
+		xtl<<slC3XtlBufWaitSh |
+		slC3Ck8mWaitSlpCycles<<slC3Ck8mWaitSh
+	mmio.Write32(slC3RtcCntlBase+slC3Timer1Off, v)
+}
+
 // c3SleepLowInit programs the state-machine waits for a deep sleep: the
 // fixed cycle defaults rtc_sleep_low_init uses when dslp is true.
 func c3SleepLowInit() {
@@ -299,24 +419,57 @@ func c3SleepLowInit() {
 	mmio.Write32(slC3RtcCntlBase+slC3Timer1Off, v)
 }
 
-// hwEnter runs the full deep-sleep sequence: configure the armed wakeup
-// sources, write the power and state-machine configuration, then request
-// the sleep transition and wait for the RTC domain to answer.
+// c3SleepStart writes the wakeup-enable word and the reject mask, clears
+// the stale status and reject cause, then asserts STATE0.SLEEP_EN and
+// polls for the RTC domain's answer (rtc_sleep_start). It returns 0 when
+// SLP_WAKEUP fires and errSleepRejected when SLP_REJECT fires.
+func c3SleepStart(wakeupOpt, rejectOpt uint32) int32 {
+	// The wakeup-enable and reject words are the RTC_*_TRIG_EN bit masks,
+	// not the package's Cause values.
+	v := mmio.Read32(slC3RtcCntlBase + slC3WakeupStateOff)
+	v = v&^slC3WakeupEnaMsk | wakeupOpt<<slC3WakeupEnaSh
+	mmio.Write32(slC3RtcCntlBase+slC3WakeupStateOff, v)
+
+	v = mmio.Read32(slC3RtcCntlBase + slC3SlpRejectConfOff)
+	v = v&^slC3SleepRejectEnaMsk | (rejectOpt<<slC3SleepRejectEnaSh)&slC3SleepRejectEnaMsk
+	mmio.Write32(slC3RtcCntlBase+slC3SlpRejectConfOff, v)
+
+	mmio.Write32(slC3RtcCntlBase+slC3IntClrOff, slC3IntSlpReject|slC3IntSlpWakeup)
+	mmio.Set32(slC3RtcCntlBase+slC3State0Off, slC3State0RejectCauseClr)
+	mmio.Set32(slC3RtcCntlBase+slC3State0Off, slC3State0SleepEn)
+	for {
+		raw := mmio.Read32(slC3RtcCntlBase + slC3IntRawOff)
+		if raw&slC3IntSlpReject != 0 {
+			mmio.Write32(slC3RtcCntlBase+slC3IntClrOff, slC3IntSlpReject|slC3IntSlpWakeup)
+			return errSleepRejected
+		}
+		if raw&slC3IntSlpWakeup != 0 {
+			mmio.Write32(slC3RtcCntlBase+slC3IntClrOff, slC3IntSlpReject|slC3IntSlpWakeup)
+			return 0
+		}
+	}
+}
+
+// hwEnter runs the full sleep sequence: validate the armed sources for the
+// requested mode, configure them, write the power and state-machine
+// configuration, then request the transition and wait for the RTC domain
+// to answer.
 //
-// Return codes: errSleepRejected = the RTC domain refused the request (a
-// real deep sleep resets the core before the poll sees anything), or the
-// request used a feature the C3 backend does not implement
-// (errUnsupported for light sleep and touch wakeup, errInvalidPin for a
-// pad outside GPIO 0..5).
+// Return codes: 0 = a light sleep completed and the CPU resumed;
+// errSleepRejected = the RTC domain refused the request (or a deep-sleep
+// request unexpectedly returned); errUnsupported = the request used a
+// source or mode this C3 backend cannot drive (touch, LP core, USB,
+// UART/WiFi/BT in deep sleep); errInvalidPin = a pad outside GPIO 0..5.
 func hwEnter(req sleepReq) int32 {
-	if !req.deep {
-		return errUnsupported
-	}
-	if req.wakeMask&uint32(CauseTouch) != 0 {
-		return errUnsupported
-	}
 	if req.gpioMask&^uint32(slC3GpioWakeableMask) != 0 {
 		return errInvalidPin
+	}
+	if req.deep {
+		if req.wakeMask&^c3DeepCauseMask != 0 {
+			return errUnsupported
+		}
+	} else if req.wakeMask&^c3LightCauseMask != 0 {
+		return errUnsupported
 	}
 
 	if req.wakeMask&uint32(CauseTimer) != 0 && req.timerTicks > 0 {
@@ -327,37 +480,41 @@ func hwEnter(req sleepReq) int32 {
 	if req.wakeMask&uint32(CauseGPIO) != 0 {
 		armGPIOWakeup(req.gpioMask, req.gpioLevel)
 	}
-
-	c3SleepInit()
-	c3SleepLowInit()
-
-	// The wakeup-enable word is the RTC_*_TRIG_EN bit mask, not the
-	// package's Cause values.
-	wakeupOpt := c3WakeupOpt(req.wakeMask)
-
-	// rtc_deep_sleep_start's entry: wakeup enable, an empty reject mask
-	// (deep sleep is forced through), clear the stale status and the
-	// reject cause.
-	v := mmio.Read32(slC3RtcCntlBase + slC3WakeupStateOff)
-	v = v&^slC3WakeupEnaMsk | wakeupOpt<<slC3WakeupEnaSh
-	mmio.Write32(slC3RtcCntlBase+slC3WakeupStateOff, v)
-
-	v = mmio.Read32(slC3RtcCntlBase + slC3SlpRejectConfOff)
-	v &^= slC3SleepRejectEnaMsk
-	mmio.Write32(slC3RtcCntlBase+slC3SlpRejectConfOff, v)
-
-	mmio.Write32(slC3RtcCntlBase+slC3IntClrOff, slC3IntSlpReject|slC3IntSlpWakeup)
-	mmio.Set32(slC3RtcCntlBase+slC3State0Off, slC3State0RejectCauseClr)
-
-	// Request the transition and wait for the RTC domain to answer. A
-	// deep sleep that really takes the HP domain down resets the core
-	// before the poll sees a bit, so any answer is a refusal.
-	mmio.Set32(slC3RtcCntlBase+slC3State0Off, slC3State0SleepEn)
-	for {
-		raw := mmio.Read32(slC3RtcCntlBase + slC3IntRawOff)
-		if raw&(slC3IntSlpReject|slC3IntSlpWakeup) != 0 {
-			mmio.Write32(slC3RtcCntlBase+slC3IntClrOff, slC3IntSlpReject|slC3IntSlpWakeup)
-			return errSleepRejected
+	for num := 0; num < slC3UartNum; num++ {
+		if req.uartMask&(1<<uint(num)) != 0 {
+			armUART(num, req.uartThresh[num])
 		}
 	}
+
+	wakeupOpt := c3WakeupOpt(req.wakeMask)
+
+	if req.deep {
+		c3SleepInit()
+		c3SleepLowInit()
+
+		// Deep sleep is forced through with an empty reject mask, and a
+		// real deep sleep resets the core before the poll sees an answer,
+		// so any answer from the RTC domain is a refusal.
+		c3SleepStart(wakeupOpt, 0)
+		return errSleepRejected
+	}
+
+	// IDF also switches the CPU clock to XTAL and gates the BBPLL before
+	// sleeping (rtc_clk_cpu_freq_set_xtal_for_sleep) and restores the
+	// previous clock config afterwards. The baremetal boot leaves the CPU
+	// on XTAL, so this backend does not touch the CPU clock; an
+	// application that has enabled the PLL must switch back to XTAL
+	// before calling LightSleep.
+	c3SleepInitLight()
+	c3SleepLowInitLight(hwSlowClockHz())
+	// Light sleep rejects an already asserted wakeup source instead of
+	// losing it (IDF passes wakeup_triggers & RTC_SLEEP_REJECT_MASK).
+	code := c3SleepStart(wakeupOpt, wakeupOpt&slC3RejectOptMsk)
+	if code != 0 {
+		return code
+	}
+	if req.wakeMask&uint32(CauseGPIO) != 0 {
+		disarmGPIOWakeup(req.gpioMask)
+	}
+	return 0
 }

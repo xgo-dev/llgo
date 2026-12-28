@@ -19,6 +19,11 @@
 //	esp_hal_pmu/esp32c3/include/hal/rtc_cntl_ll.h  wakeup cause and GPIO wakeup status
 //	soc/esp32c3/include/soc/reset_reasons.h:34     RESET_REASON_CORE_DEEP_SLEEP 0x05
 //	soc/esp32c3/include/soc/clk_tree_defs.h:44     RC_SLOW ~136 kHz
+//	soc/esp32c3/register/soc/reg_base.h:20,29      UART0 0x60000000, UART1 0x60010000
+//	soc/esp32c3/register/soc/uart_reg.h:421,897   UART_INT_CLR +0x10 (wakeup b19), UART_SLEEP_CONF +0x38
+//	esp_hal_uart/esp32c3/include/hal/uart_ll.h:784-796 uart_ll_set_wakeup_edge_thrd: active_threshold = threshold - 3
+//	esp_hw_support/port/esp32c3/include/soc/rtc.h:657-664 RTC_*_TRIG_EN trigger bits
+//	esp_hw_support/port/esp32c3/include/soc/rtc.h:100-119 light-sleep analog/state-machine defaults
 package sleep
 
 // Register block bases.
@@ -112,6 +117,7 @@ const (
 	slC3LightSlpRejectEn  uint32 = 1 << 30 // RTC_CNTL_LIGHT_SLP_REJECT_EN
 	slC3SleepRejectEnaSh  uint   = 12      // RTC_CNTL_SLEEP_REJECT_ENA [29:12]
 	slC3SleepRejectEnaMsk uint32 = 0x3FFFF << 12
+	slC3RejectOptMsk      uint32 = 0x3FFFF // 18-bit SLEEP_REJECT_ENA field
 
 	slC3ClkConfCk8mForcePu       uint32 = 1 << 26 // RTC_CNTL_CK8M_FORCE_PU
 	slC3ClkConfCk8mForceNoGating uint32 = 1 << 16 // RTC_CNTL_CK8M_FORCE_NOGATING
@@ -201,11 +207,61 @@ const (
 )
 
 // Wakeup trigger bits the C3 RTC domain uses for its wakeup-enable and
-// wakeup-cause words (soc/rtc.h:657-658): the sleep backend translates
+// wakeup-cause words (soc/rtc.h:657-664): the sleep backend translates
 // them to and from the package's Cause values.
 const (
-	slC3TrigGPIO  uint32 = 1 << 2 // RTC_GPIO_TRIG_EN
-	slC3TrigTimer uint32 = 1 << 3 // RTC_TIMER_TRIG_EN
+	slC3TrigGPIO  uint32 = 1 << 2  // RTC_GPIO_TRIG_EN
+	slC3TrigTimer uint32 = 1 << 3  // RTC_TIMER_TRIG_EN
+	slC3TrigWiFi  uint32 = 1 << 5  // RTC_WIFI_TRIG_EN
+	slC3TrigUART0 uint32 = 1 << 6  // RTC_UART0_TRIG_EN
+	slC3TrigUART1 uint32 = 1 << 7  // RTC_UART1_TRIG_EN
+	slC3TrigBT    uint32 = 1 << 10 // RTC_BT_TRIG_EN
+)
+
+// c3DeepCauseMask and c3LightCauseMask are the package Cause sets the C3
+// backend can arm in each sleep mode. Deep sleep keeps the RTC domain
+// only (timer and GPIO0..5); light sleep also has the HP UARTs and the
+// modem/radio triggers.
+const (
+	c3DeepCauseMask  = uint32(CauseTimer | CauseGPIO)
+	c3LightCauseMask = uint32(CauseTimer | CauseGPIO | CauseUART0 | CauseUART1 | CauseWiFi | CauseBLE)
+)
+
+// C3 UART wakeup registers (uart_reg.h / esp_hal_uart/esp32c3 uart_ll.h):
+// each HP UART has a sleep_conf register at +0x38 whose active_threshold
+// field [9:0] fires at field+3 RX rising edges; the wakeup interrupt raw
+// bit is UART_WAKEUP_INT at bit 19, cleared through INT_CLR +0x10.
+const (
+	slC3UartBase            uintptr = 0x60000000 // DR_REG_UART_BASE
+	slC3UartStride          uintptr = 0x10000    // REG_UART_BASE(i) stride
+	slC3UartIntClrOff       uintptr = 0x10       // UART_INT_CLR_REG
+	slC3UartSleepConfOff    uintptr = 0x38       // UART_SLEEP_CONF_REG
+	slC3UartActiveThreshMsk uint32  = 0x3FF      // UART_ACTIVE_THRESHOLD [9:0]
+	slC3UartIntWakeup       uint32  = 1 << 19    // UART_WAKEUP_INT_CLR
+	slC3UartNum                     = 2          // SOC_UART_HP_NUM
+)
+
+// Light-sleep configuration values (rtc_sleep.c rtc_sleep_init /
+// rtc_sleep_low_init with sleep_flags = 0: every domain and the XTAL stay
+// on, the CPU is clock-gated by the state machine and resumes in place):
+//
+//	RTC_SLEEP_PD_XTAL clear -> rtc_regulator_fpu = 1, dbg_atten_slp =
+//	    RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_NODROP (0), dig/rtc_dbias_slp =
+//	    RTC_CNTL_DBIAS_1V10 (23), bias_sleep_slp/pd_cur_slp = ON (0).
+//	rtc_sleep_init(!deep_slp) sets DG_VDD_DRV_B_SLP_EN + DG_VDD_DRV_B_SLP
+//	    (254), mem force-PU, RTC regulator, RC8M force-PU/no-gating,
+//	    XTAL force-PU/no-gating and the light-sleep reject enables.
+//	rtc_sleep_low_init(slowclk, false): PLL_BUF_WAIT = 1 slow cycle,
+//	    XTL_BUF_WAIT = 250 us converted to slow clocks, CK8M_WAIT = 4.
+const (
+	slC3BiasConfDgVddDrvBSlpEn  uint32 = 1 << 8
+	slC3BiasConfDgVddDrvBSlpMsk uint32 = 0xFF
+	slC3DgVddDrvBSlpDefault     uint32 = 254
+	slC3DbgAttenLightNoDrop     uint32 = 0   // RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_NODROP
+	slC3DbiasLight1V10          uint8  = 23  // RTC_CNTL_DBIAS_1V10
+	slC3PllBufWaitSlpCycles     uint32 = 1   // RTC_CNTL_PLL_BUF_WAIT_SLP_CYCLES
+	slC3Ck8mWaitSlpCycles       uint32 = 4   // RTC_CNTL_CK8M_WAIT_SLP_CYCLES
+	slC3XtlBufWaitSlpUs         uint64 = 250 // RTC_CNTL_XTL_BUF_WAIT_SLP_US
 )
 
 // GPIO wakeup on HP-peripheral power-down sleep (soc_caps.h:172): the RTC
@@ -250,6 +306,18 @@ func c3WakeupCause(raw uint32) uint32 {
 	if raw&slC3TrigGPIO != 0 {
 		c |= uint32(CauseGPIO)
 	}
+	if raw&slC3TrigUART0 != 0 {
+		c |= uint32(CauseUART0)
+	}
+	if raw&slC3TrigUART1 != 0 {
+		c |= uint32(CauseUART1)
+	}
+	if raw&slC3TrigWiFi != 0 {
+		c |= uint32(CauseWiFi)
+	}
+	if raw&slC3TrigBT != 0 {
+		c |= uint32(CauseBLE)
+	}
 	return c
 }
 
@@ -262,6 +330,18 @@ func c3WakeupOpt(wakeMask uint32) uint32 {
 	}
 	if wakeMask&uint32(CauseGPIO) != 0 {
 		opt |= slC3TrigGPIO
+	}
+	if wakeMask&uint32(CauseUART0) != 0 {
+		opt |= slC3TrigUART0
+	}
+	if wakeMask&uint32(CauseUART1) != 0 {
+		opt |= slC3TrigUART1
+	}
+	if wakeMask&uint32(CauseWiFi) != 0 {
+		opt |= slC3TrigWiFi
+	}
+	if wakeMask&uint32(CauseBLE) != 0 {
+		opt |= slC3TrigBT
 	}
 	return opt
 }

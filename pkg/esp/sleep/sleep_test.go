@@ -22,6 +22,12 @@ func resetState() {
 	touchChan = 0
 	touchThresh = 0
 	lpCoreArmed = false
+	uartMask = 0
+	uartThresh = [maxUARTPorts]uint32{}
+	wifiArmed = false
+	beaconArmed = false
+	bleArmed = false
+	usbArmed = false
 	lightSlept = false
 }
 
@@ -152,6 +158,124 @@ func TestDisableAllAndWakeMask(t *testing.T) {
 	}
 }
 
+func TestEnableUARTValidation(t *testing.T) {
+	resetState()
+	for _, num := range []int{-1, MaxUART + 1, 100} {
+		err := EnableUART(num, 8)
+		if !errors.Is(err, ErrInvalidUARTPort) || esperr.Code(err) != errInvalidUARTPort {
+			t.Fatalf("EnableUART(%d) = %v code=%#x, want ErrInvalidUARTPort", num, err, esperr.Code(err))
+		}
+		if uartMask != 0 {
+			t.Fatalf("EnableUART(%d) armed a controller after refusal", num)
+		}
+	}
+	for _, th := range []uint32{0, MinUARTThreshold - 1, MaxUARTThreshold + 1, 0xFFFFFFFF} {
+		err := EnableUART(0, th)
+		if !errors.Is(err, ErrInvalidUARTThreshold) || esperr.Code(err) != errInvalidUARTTh {
+			t.Fatalf("EnableUART(0, %#x) = %v code=%#x, want ErrInvalidUARTThreshold", th, err, esperr.Code(err))
+		}
+		if uartMask != 0 {
+			t.Fatalf("EnableUART(0, %#x) armed a controller after refusal", th)
+		}
+	}
+	if err := EnableUART(MinUART, MinUARTThreshold); err != nil {
+		t.Fatalf("EnableUART(min) = %v", err)
+	}
+	if uartMask != 1 || uartThresh[0] != MinUARTThreshold {
+		t.Fatalf("EnableUART(min) mask=%#x thresh=%d", uartMask, uartThresh[0])
+	}
+	if err := EnableUART(MaxUART, MaxUARTThreshold); err != nil {
+		t.Fatalf("EnableUART(max) = %v", err)
+	}
+	if uartMask != 1|uint32(1)<<MaxUART || uartThresh[MaxUART] != MaxUARTThreshold {
+		t.Fatalf("EnableUART(max) mask=%#x thresh=%d", uartMask, uartThresh[MaxUART])
+	}
+	// Re-arming one controller replaces its threshold, not its mask.
+	if err := EnableUART(MinUART, 42); err != nil || uartThresh[0] != 42 {
+		t.Fatalf("re-arm EnableUART = %v thresh=%d", err, uartThresh[0])
+	}
+	want := uint32(CauseUART0 | CauseUART3)
+	if got := wakeMask(); got != want {
+		t.Fatalf("UART wakeMask = %#x, want %#x", got, want)
+	}
+	DisableUART()
+	if uartMask != 0 || uartThresh != [maxUARTPorts]uint32{} {
+		t.Fatalf("DisableUART left mask=%#x thresh=%v", uartMask, uartThresh)
+	}
+}
+
+func TestEnableRadioWakeups(t *testing.T) {
+	resetState()
+	EnableWiFi()
+	if !wifiArmed || wakeMask() != uint32(CauseWiFi) {
+		t.Fatalf("EnableWiFi armed=%v mask=%#x", wifiArmed, wakeMask())
+	}
+	EnableWiFiBeacon()
+	if !beaconArmed || wakeMask() != uint32(CauseWiFi|CauseWiFiBeacon) {
+		t.Fatalf("EnableWiFiBeacon armed=%v mask=%#x", beaconArmed, wakeMask())
+	}
+	EnableBLE()
+	if !bleArmed || wakeMask() != uint32(CauseWiFi|CauseWiFiBeacon|CauseBLE) {
+		t.Fatalf("EnableBLE armed=%v mask=%#x", bleArmed, wakeMask())
+	}
+	EnableUSB()
+	if !usbArmed || wakeMask() != uint32(CauseWiFi|CauseWiFiBeacon|CauseBLE|CauseUSB) {
+		t.Fatalf("EnableUSB armed=%v mask=%#x", usbArmed, wakeMask())
+	}
+	DisableWiFi()
+	if wifiArmed || wakeMask()&uint32(CauseWiFi) != 0 {
+		t.Fatalf("DisableWiFi left armed=%v mask=%#x", wifiArmed, wakeMask())
+	}
+	DisableWiFiBeacon()
+	if beaconArmed || wakeMask()&uint32(CauseWiFiBeacon) != 0 {
+		t.Fatalf("DisableWiFiBeacon left armed=%v mask=%#x", beaconArmed, wakeMask())
+	}
+	DisableBLE()
+	if bleArmed || wakeMask()&uint32(CauseBLE) != 0 {
+		t.Fatalf("DisableBLE left armed=%v mask=%#x", bleArmed, wakeMask())
+	}
+	DisableUSB()
+	if usbArmed || wakeMask() != 0 {
+		t.Fatalf("DisableUSB left armed=%v mask=%#x", usbArmed, wakeMask())
+	}
+	EnableWiFi()
+	EnableWiFiBeacon()
+	EnableBLE()
+	EnableUSB()
+	DisableAll()
+	if wifiArmed || beaconArmed || bleArmed || usbArmed || wakeMask() != 0 {
+		t.Fatalf("DisableAll left radio mask=%#x", wakeMask())
+	}
+}
+
+func TestUARTMappingAndMasks(t *testing.T) {
+	want := []Cause{CauseUART0, CauseUART1, CauseUART2, CauseUART3}
+	wantBits := []Cause{1 << 8, 1 << 7, 1 << 6, 1 << 5}
+	for num := 0; num < maxUARTPorts; num++ {
+		if got := uartCause(num); got != want[num] || got != wantBits[num] {
+			t.Fatalf("uartCause(%d) = %#x, want %#x/%#x", num, got, want[num], wantBits[num])
+		}
+	}
+	if CauseUART != CauseUART0|CauseUART1|CauseUART2|CauseUART3 {
+		t.Fatalf("CauseUART = %#x", CauseUART)
+	}
+	if got := uartActiveThresh(MinUARTThreshold); got != 0 {
+		t.Fatalf("uartActiveThresh(min) = %d, want 0", got)
+	}
+	if got := uartActiveThresh(MaxUARTThreshold); got != 0x3FC {
+		t.Fatalf("uartActiveThresh(max) = %#x, want 0x3FC", got)
+	}
+	lightOnly := uint32(CauseUSB | CauseUART | CauseWiFi | CauseWiFiBeacon | CauseBLE)
+	if lightOnlyCauseMask != lightOnly {
+		t.Fatalf("lightOnlyCauseMask = %#x, want %#x", lightOnlyCauseMask, lightOnly)
+	}
+	// Every cause the package can arm is in validCauseMask, and none of
+	// the light-only sources can survive a deep-sleep request.
+	if validCauseMask&lightOnlyCauseMask != lightOnlyCauseMask {
+		t.Fatalf("validCauseMask %#x lacks light-only causes", validCauseMask)
+	}
+}
+
 func TestEnableLPCore(t *testing.T) {
 	resetState()
 	if CauseLPCore != 1<<0 {
@@ -240,9 +364,17 @@ func TestWakeCause(t *testing.T) {
 	if got := wakeCause(resetCauseDeepSleep, uint32(CauseLPCore), false); got != CauseLPCore {
 		t.Fatalf("deep sleep lp core WakeCause = %#x", got)
 	}
+	all := CauseUSB | CauseUART | CauseWiFi | CauseWiFiBeacon | CauseBLE
+	if got := wakeCause(resetCauseDeepSleep, uint32(all), true); got != all {
+		t.Fatalf("light sleep new sources WakeCause = %#x, want %#x", got, all)
+	}
 	// A light sleep wake makes the status meaningful without a reset.
 	if got := wakeCause(0x01, uint32(CauseTimer), true); got != CauseTimer {
 		t.Fatalf("light sleep WakeCause = %#x", got)
+	}
+	// Stale bits outside the implemented set stay masked out.
+	if got := wakeCause(resetCauseDeepSleep, uint32(CauseUART0)|1<<14|1<<17|1<<18|1<<24, false); got != CauseUART0 {
+		t.Fatalf("masked WakeCause = %#x, want CauseUART0", got)
 	}
 	// CauseNone when nothing matched.
 	if got := wakeCause(resetCauseDeepSleep, 1<<2, false); got != CauseNone {
@@ -264,6 +396,8 @@ func TestErrOf(t *testing.T) {
 		{errSleepRejected, ErrSleepRejected},
 		{errInvalidTouchCh, ErrInvalidTouchChannel},
 		{errInvalidThresh, ErrInvalidTouchThreshold},
+		{errInvalidUARTPort, ErrInvalidUARTPort},
+		{errInvalidUARTTh, ErrInvalidUARTThreshold},
 	}
 	for _, c := range cases {
 		err := errOf(c.code)
@@ -277,7 +411,8 @@ func TestErrOf(t *testing.T) {
 		t.Fatalf("errOf(0x102) = %v code=%#x", err, esperr.Code(err))
 	}
 	if ErrInvalidDuration == nil || ErrInvalidPin == nil || ErrInvalidLevel == nil ||
-		ErrSleepRejected == nil || ErrInvalidTouchChannel == nil || ErrInvalidTouchThreshold == nil {
+		ErrSleepRejected == nil || ErrInvalidTouchChannel == nil || ErrInvalidTouchThreshold == nil ||
+		ErrInvalidUARTPort == nil || ErrInvalidUARTThreshold == nil {
 		t.Fatalf("sentinels not built")
 	}
 }
@@ -340,14 +475,21 @@ func TestBackendCalls(t *testing.T) {
 	if err := EnableTouch(3, 150); err != nil {
 		t.Fatalf("EnableTouch = %v", err)
 	}
+	if err := EnableUART(1, 8); err != nil {
+		t.Fatalf("EnableUART = %v", err)
+	}
+	EnableWiFi()
+	EnableBLE()
 	if err := LightSleep(); err != nil {
 		t.Fatalf("LightSleep = %v", err)
 	}
-	if calls != 1 || got.deep || got.wakeMask != uint32(CauseTimer|CauseGPIO|CauseTouch) ||
+	if calls != 1 || got.deep ||
+		got.wakeMask != uint32(CauseTimer|CauseGPIO|CauseTouch|CauseUART1|CauseWiFi|CauseBLE) ||
 		got.timerTicks != 2*136000 || got.gpioMask != 1<<4 || got.gpioLevel != 1<<4 ||
-		got.touchChan != 3 || got.touchThresh != 150 {
-		t.Fatalf("LightSleep req deep=%v mask=%#x ticks=%d gpio=%#x/%#x touch=%d/%d",
-			got.deep, got.wakeMask, got.timerTicks, got.gpioMask, got.gpioLevel, got.touchChan, got.touchThresh)
+		got.touchChan != 3 || got.touchThresh != 150 || got.uartMask != 1<<1 || got.uartThresh[1] != 8 {
+		t.Fatalf("LightSleep req deep=%v mask=%#x ticks=%d gpio=%#x/%#x touch=%d/%d uart=%#x/%v",
+			got.deep, got.wakeMask, got.timerTicks, got.gpioMask, got.gpioLevel, got.touchChan, got.touchThresh,
+			got.uartMask, got.uartThresh)
 	}
 	if !lightSlept {
 		t.Fatalf("successful LightSleep did not mark the light wake")

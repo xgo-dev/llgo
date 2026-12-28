@@ -1,6 +1,6 @@
-// Package sleep puts the ESP32-S31 (deep and light sleep) or the ESP32-C3
-// (deep sleep) into a low-power state and reports which wakeup source
-// ended the sleep.
+// Package sleep puts the ESP32-S31 or the ESP32-C3 into a low-power state
+// (deep and light sleep on the S31, deep and light sleep on the C3) and
+// reports which wakeup source ended the sleep.
 //
 // # What the two modes keep
 //
@@ -40,6 +40,31 @@
 //     sleep so an LP core program (pkg/esp/lpcore) can keep running and
 //     wake the HP core through PMU_HP_LP_CPU_COMM.lp_trigger_hp. It is a
 //     deep-sleep source.
+//   - EnableUART arms the UART wakeup on one controller (UART0..UART3 on
+//     the S31, UART0/UART1 on the C3): the controller's active-edge
+//     threshold comparator watches the RX line while the CPU is stalled
+//     and fires once the configured number of rising edges arrives. The
+//     threshold fills the 10-bit comparator (3..1023). It is a light-sleep
+//     source; the UART must already be configured with pkg/esp/uart and
+//     its controller kept powered.
+//   - EnableWiFi and EnableWiFiBeacon arm the two WiFi wakeup triggers
+//     (PMU_WIFI_SOC_WAKEUP_EN / PMU_WIFI_BEACON_WAKEUP_EN): a WiFi MAC
+//     event or a received beacon wakes the chip from light sleep. The
+//     package arms the PMU trigger bits; the WiFi stack must keep the
+//     modem in modem-sleep mode with the association alive
+//     (wifi.SetPowerSave) for the MAC to raise them.
+//   - EnableBLE arms the Bluetooth wakeup trigger (PMU_BLE_SOC_WAKEUP_EN):
+//     a BT/BLE baseband event wakes the chip from light sleep while the
+//     controller keeps its connection in modem-sleep mode.
+//   - EnableUSB arms the USB wakeup trigger (PMU_USB_WAKEUP_EN) on the
+//     S31: USB activity wakes the chip from light sleep while the OTG
+//     link is suspended with its wakeup path enabled.
+//
+// The UART, WiFi, Bluetooth and USB sources only exist while the HP
+// domain stays powered, so the backends refuse them for a deep sleep
+// request. Arm the WiFi/Bluetooth driver's own modem sleep before using
+// their wakeup triggers: the PMU bit is necessary but not sufficient
+// without the MAC/baseband configured to raise it.
 //
 // # Retention memory
 //
@@ -65,11 +90,13 @@
 // # Targets
 //
 // Each baremetal target has its own register backend behind the same API.
-// The S31 drives the PMU (deep sleep, light sleep, timer, LP GPIO0..7 and
-// touch wakeups); the C3 drives the RTC_CNTL block (deep sleep only, with
-// timer and GPIO0..5 wakeups, and reports an unsupported error for light
-// sleep and touch). A host build keeps the honest stub: every hardware
-// entry reports an unsupported error.
+// The S31 drives the PMU (deep sleep, light sleep, timer, LP GPIO0..7,
+// touch, LP core, UART0..3, WiFi, Bluetooth and USB wakeups); the C3
+// drives the RTC_CNTL block (deep sleep with timer and GPIO0..5 wakeups,
+// light sleep with timer, GPIO0..5, UART0/1, WiFi and Bluetooth wakeups,
+// and reports an unsupported error for touch, LP core and USB). A host
+// build keeps the honest stub: every hardware entry reports an
+// unsupported error.
 package sleep
 
 import (
@@ -90,6 +117,8 @@ const (
 	errSleepRejected   = 0x7504
 	errInvalidTouchCh  = 0x7505
 	errInvalidThresh   = 0x7506
+	errInvalidUARTPort = 0x7507
+	errInvalidUARTTh   = 0x7508
 
 	// errUnsupported is the honest-stub answer on builds without an S31
 	// register backend (see sleep_stub.go).
@@ -118,6 +147,12 @@ var (
 	// ErrInvalidTouchThreshold reports a sleep-channel threshold of zero
 	// or one that does not fit the 16-bit comparator field.
 	ErrInvalidTouchThreshold error
+	// ErrInvalidUARTPort reports a UART wakeup controller outside
+	// [MinUART, MaxUART].
+	ErrInvalidUARTPort error
+	// ErrInvalidUARTThreshold reports a UART wakeup edge threshold outside
+	// [MinUARTThreshold, MaxUARTThreshold].
+	ErrInvalidUARTThreshold error
 )
 
 func initSentinels() {
@@ -130,6 +165,8 @@ func initSentinels() {
 	ErrSleepRejected = esperr.NewSentinel("esp/sleep: sleep request rejected", errSleepRejected, "")
 	ErrInvalidTouchChannel = esperr.NewSentinel("esp/sleep: invalid touch channel", errInvalidTouchCh, "")
 	ErrInvalidTouchThreshold = esperr.NewSentinel("esp/sleep: invalid touch threshold", errInvalidThresh, "")
+	ErrInvalidUARTPort = esperr.NewSentinel("esp/sleep: invalid UART controller", errInvalidUARTPort, "")
+	ErrInvalidUARTThreshold = esperr.NewSentinel("esp/sleep: invalid UART wakeup threshold", errInvalidUARTTh, "")
 }
 
 // errOf maps a backend result code to the package's error value (nil for
@@ -153,6 +190,10 @@ func errOf(code int32) error {
 		return ErrInvalidTouchChannel
 	case errInvalidThresh:
 		return ErrInvalidTouchThreshold
+	case errInvalidUARTPort:
+		return ErrInvalidUARTPort
+	case errInvalidUARTTh:
+		return ErrInvalidUARTThreshold
 	}
 	return esperr.Coded(code, "")
 }
@@ -185,6 +226,20 @@ const (
 	MaxTouchChannel = 13
 )
 
+// UART wakeup bounds: UART0..UART3 (SOC_UART_HP_NUM = 4 on the S31; the
+// C3 backend accepts UART0/UART1 and refuses the rest). The threshold is
+// the number of RX rising edges the wakeup comparator counts before it
+// fires (UART_LL_WAKEUP_EDGE_THRED_MIN = 3,
+// UART_ACTIVE_THRESHOLD_V = 0x3FF).
+const (
+	MinUART          = 0
+	MaxUART          = 3
+	MinUARTThreshold = 3
+	MaxUARTThreshold = 0x3FF
+
+	maxUARTPorts = MaxUART - MinUART + 1
+)
+
 // Level selects the pad level that triggers a GPIO wakeup.
 type Level uint8
 
@@ -199,15 +254,32 @@ const (
 type Cause uint32
 
 const (
-	CauseNone   Cause = 0
-	CauseLPCore Cause = 1 << 0  // PMU_LP_CORE_WAKEUP_HP_EN
-	CauseTimer  Cause = 1 << 13 // PMU_RTC_TIMER_WAKEUP_EN
-	CauseGPIO   Cause = 1 << 12 // PMU_EXT1_WAKEUP_EN
-	CauseTouch  Cause = 1 << 11 // PMU_TOUCH_WAKEUP_EN
+	CauseNone       Cause = 0
+	CauseLPCore     Cause = 1 << 0  // PMU_LP_CORE_WAKEUP_HP_EN
+	CauseUSB        Cause = 1 << 3  // PMU_USB_WAKEUP_EN
+	CauseUART3      Cause = 1 << 5  // PMU_UART3_WAKEUP_EN
+	CauseUART2      Cause = 1 << 6  // PMU_UART2_WAKEUP_EN
+	CauseUART1      Cause = 1 << 7  // PMU_UART1_WAKEUP_EN
+	CauseUART0      Cause = 1 << 8  // PMU_UART0_WAKEUP_EN
+	CauseTouch      Cause = 1 << 11 // PMU_TOUCH_WAKEUP_EN
+	CauseGPIO       Cause = 1 << 12 // PMU_EXT1_WAKEUP_EN
+	CauseTimer      Cause = 1 << 13 // PMU_RTC_TIMER_WAKEUP_EN
+	CauseWiFi       Cause = 1 << 22 // PMU_WIFI_SOC_WAKEUP_EN
+	CauseWiFiBeacon Cause = 1 << 23 // PMU_WIFI_BEACON_WAKEUP_EN
+	CauseBLE        Cause = 1 << 25 // PMU_BLE_SOC_WAKEUP_EN
 )
 
+// CauseUART is the set of all UART controller wakeup causes.
+const CauseUART = CauseUART0 | CauseUART1 | CauseUART2 | CauseUART3
+
 // validCauseMask is the set of sources this package can arm and report.
-const validCauseMask = uint32(CauseLPCore | CauseTimer | CauseGPIO | CauseTouch)
+const validCauseMask = uint32(CauseLPCore | CauseUSB | CauseUART0 | CauseUART1 | CauseUART2 |
+	CauseUART3 | CauseTouch | CauseGPIO | CauseTimer | CauseWiFi | CauseWiFiBeacon | CauseBLE)
+
+// lightOnlyCauseMask is the set of wakeup sources the hardware only
+// supports while the HP domain stays powered. Backends refuse a deep-sleep
+// request carrying any of them.
+const lightOnlyCauseMask = uint32(CauseUSB | CauseUART | CauseWiFi | CauseWiFiBeacon | CauseBLE)
 
 // Has reports whether the wakeup set contains s.
 func (c Cause) Has(s Cause) bool { return c&s != 0 }
@@ -231,8 +303,23 @@ var (
 	touchChan   uint32
 	touchThresh uint32
 	lpCoreArmed bool // the LP core may wake the HP core
+	uartMask    uint32
+	uartThresh  [maxUARTPorts]uint32
+	wifiArmed   bool
+	beaconArmed bool
+	bleArmed    bool
+	usbArmed    bool
 	lightSlept  bool // the most recent sleep that ran was a light sleep
 )
+
+// uartCause maps a UART controller number onto its PMU wakeup bit:
+// UART0 is BIT(8) and the bits descend to UART3 at BIT(5).
+func uartCause(num int) Cause { return CauseUART0 >> uint(num) }
+
+// uartActiveThresh converts the public edge threshold into the 10-bit
+// active_threshold field: the hardware fires at field+3 rising edges
+// (uart_ll_set_wakeup_edge_thrd subtracts UART_LL_WAKEUP_EDGE_THRED_MIN).
+func uartActiveThresh(threshold uint32) uint32 { return threshold - MinUARTThreshold }
 
 // EnableTimer arms the LP timer comparator 0 to end the next sleep after
 // d. The deadline is relative to the moment DeepSleep/LightSleep is
@@ -327,12 +414,96 @@ func DisableLPCore() {
 	lpCoreArmed = false
 }
 
+// EnableUART arms the UART wakeup on controller num (0..3 on the S31,
+// 0..1 on the C3) with threshold rising edges on RX (3..1023). The
+// backend programs the controller's active-edge threshold comparator
+// (and on the S31 enables its sleep pad clock); the UART itself must
+// already be configured (pkg/esp/uart) and stay powered during the sleep.
+// It is a light-sleep source.
+func EnableUART(num int, threshold uint32) error {
+	initSentinels()
+	if num < MinUART || num > MaxUART {
+		return errOf(errInvalidUARTPort)
+	}
+	if threshold < MinUARTThreshold || threshold > MaxUARTThreshold {
+		return errOf(errInvalidUARTTh)
+	}
+	uartMask |= 1 << uint(num)
+	uartThresh[num] = threshold
+	return nil
+}
+
+// DisableUART disarms every UART wakeup controller.
+func DisableUART() {
+	uartMask = 0
+	for i := range uartThresh {
+		uartThresh[i] = 0
+	}
+}
+
+// EnableWiFi arms the WiFi wakeup trigger (PMU_WIFI_SOC_WAKEUP_EN): a
+// WiFi MAC interrupt wakes the chip from light sleep. The PMU bit alone
+// is not enough: the WiFi stack must keep the modem in modem-sleep mode
+// with the station associated (wifi.SetPowerSave) so the MAC receives a
+// buffered frame and raises the interrupt.
+func EnableWiFi() {
+	wifiArmed = true
+}
+
+// DisableWiFi disarms the WiFi wakeup trigger.
+func DisableWiFi() {
+	wifiArmed = false
+}
+
+// EnableWiFiBeacon arms the WiFi beacon wakeup trigger
+// (PMU_WIFI_BEACON_WAKEUP_EN): the WiFi hardware wakes the chip at the
+// next beacon (DTIM) while in modem state. As with EnableWiFi, the modem
+// sleep state and association belong to the WiFi stack.
+func EnableWiFiBeacon() {
+	beaconArmed = true
+}
+
+// DisableWiFiBeacon disarms the WiFi beacon wakeup trigger.
+func DisableWiFiBeacon() {
+	beaconArmed = false
+}
+
+// EnableBLE arms the Bluetooth wakeup trigger (PMU_BLE_SOC_WAKEUP_EN): a
+// BT/BLE baseband event wakes the chip from light sleep. The controller
+// must keep its connection in modem-sleep mode for the baseband to raise
+// the trigger.
+func EnableBLE() {
+	bleArmed = true
+}
+
+// DisableBLE disarms the Bluetooth wakeup trigger.
+func DisableBLE() {
+	bleArmed = false
+}
+
+// EnableUSB arms the USB wakeup trigger (PMU_USB_WAKEUP_EN) on the S31: a
+// USB event wakes the chip from light sleep. The OTG/PHY driver must have
+// suspended the link and enabled its wakeup path; this arms the PMU bit.
+func EnableUSB() {
+	usbArmed = true
+}
+
+// DisableUSB disarms the USB wakeup trigger.
+func DisableUSB() {
+	usbArmed = false
+}
+
 // DisableAll disarms every wakeup source.
 func DisableAll() {
 	DisableTimer()
 	DisableGPIO()
 	DisableTouch()
 	DisableLPCore()
+	DisableUART()
+	DisableWiFi()
+	DisableWiFiBeacon()
+	DisableBLE()
+	DisableUSB()
 }
 
 // wakeMask is the hardware wakeup-enable mask for the armed sources.
@@ -349,6 +520,23 @@ func wakeMask() uint32 {
 	}
 	if lpCoreArmed {
 		m |= uint32(CauseLPCore)
+	}
+	for num := 0; num < maxUARTPorts; num++ {
+		if uartMask&(1<<uint(num)) != 0 {
+			m |= uint32(uartCause(num))
+		}
+	}
+	if wifiArmed {
+		m |= uint32(CauseWiFi)
+	}
+	if beaconArmed {
+		m |= uint32(CauseWiFiBeacon)
+	}
+	if bleArmed {
+		m |= uint32(CauseBLE)
+	}
+	if usbArmed {
+		m |= uint32(CauseUSB)
 	}
 	return m
 }
@@ -384,6 +572,8 @@ type sleepReq struct {
 	gpioLevel   uint32
 	touchChan   uint32
 	touchThresh uint32
+	uartMask    uint32
+	uartThresh  [maxUARTPorts]uint32
 }
 
 // DeepSleep enters deep sleep with the armed wakeup sources. On success
@@ -394,7 +584,8 @@ func DeepSleep() error {
 	initSentinels()
 	hz := hwSlowClockHz()
 	code := hwEnter(sleepReq{deep: true, wakeMask: wakeMask(), timerTicks: timerTicks(hz),
-		gpioMask: gpioMask, gpioLevel: gpioLevel, touchChan: touchChan, touchThresh: touchThresh})
+		gpioMask: gpioMask, gpioLevel: gpioLevel, touchChan: touchChan, touchThresh: touchThresh,
+		uartMask: uartMask, uartThresh: uartThresh})
 	if code == 0 {
 		// A deep sleep that returned without a reset cannot happen on
 		// hardware; treat it as a refusal so callers do not continue
@@ -412,7 +603,8 @@ func LightSleep() error {
 	initSentinels()
 	hz := hwSlowClockHz()
 	code := hwEnter(sleepReq{deep: false, wakeMask: wakeMask(), timerTicks: timerTicks(hz),
-		gpioMask: gpioMask, gpioLevel: gpioLevel, touchChan: touchChan, touchThresh: touchThresh})
+		gpioMask: gpioMask, gpioLevel: gpioLevel, touchChan: touchChan, touchThresh: touchThresh,
+		uartMask: uartMask, uartThresh: uartThresh})
 	if code == 0 {
 		lightSlept = true
 		return nil

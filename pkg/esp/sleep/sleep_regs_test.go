@@ -100,8 +100,8 @@ func TestSleepPmuFieldsAndValues(t *testing.T) {
 		{"HP_SLEEP_DIG_POWER deep", slHpSleepDigPowerDeep, 0xF8300000},
 		{"HP_SLEEP_HP_CK_POWER", slHpSleepClkPower, 0x00300000},
 		{"HP_SLEEP_SYSCLK", slHpSleepSysClk, 0x30000000},
-		{"HP_SLEEP_HP_SYS_CNTL deep", slHpSleepSysCntlDeep, 0x36000000},
-		{"HP_SLEEP_HP_SYS_CNTL light", slHpSleepSysCntlLight, 0x38800000},
+		{"HP_SLEEP_HP_SYS_CNTL deep", slHpSleepSysCntlDeep, 0x37000000},
+		{"HP_SLEEP_HP_SYS_CNTL light", slHpSleepSysCntlLight, 0x39800000},
 		{"HP_SLEEP_BIAS deep", slHpSleepBiasDeep, 0xC0000000},
 		{"HP_SLEEP_HP_REGULATOR0 light", slHpSleepReg0Light, 0xD0040000},
 		{"HP_SLEEP_XTAL light", slHpSleepXtalLight, 0x80000000},
@@ -138,8 +138,37 @@ func TestSleepWakeSourceBits(t *testing.T) {
 	if CauseLPCore != 1<<0 { // PMU_LP_CORE_WAKEUP_HP_EN BIT(0)
 		t.Fatalf("CauseLPCore = %#x, want BIT(0)", CauseLPCore)
 	}
-	if validCauseMask != (1<<0)|(1<<11)|(1<<12)|(1<<13) {
-		t.Fatalf("validCauseMask = %#x", validCauseMask)
+	// UART/USB/WiFi/beacon/BLE bits from pmu_bit_defs.h.
+	checks := []struct {
+		name string
+		got  Cause
+		want Cause
+	}{
+		{"USB", CauseUSB, 1 << 3},
+		{"UART3", CauseUART3, 1 << 5},
+		{"UART2", CauseUART2, 1 << 6},
+		{"UART1", CauseUART1, 1 << 7},
+		{"UART0", CauseUART0, 1 << 8},
+		{"WiFi", CauseWiFi, 1 << 22},
+		{"WiFiBeacon", CauseWiFiBeacon, 1 << 23},
+		{"BLE", CauseBLE, 1 << 25},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Fatalf("Cause%s = %#x, want BIT(%d)", c.name, c.got, c.want)
+		}
+		if validCauseMask&uint32(c.got) == 0 {
+			t.Fatalf("validCauseMask %#x lacks Cause%s", validCauseMask, c.name)
+		}
+	}
+	wantMask := uint32(1<<0 | 1<<3 | 1<<5 | 1<<6 | 1<<7 | 1<<8 | 1<<11 | 1<<12 | 1<<13 | 1<<22 | 1<<23 | 1<<25)
+	if validCauseMask != wantMask {
+		t.Fatalf("validCauseMask = %#x, want %#x", validCauseMask, wantMask)
+	}
+	// The UART wakeup bit sits in HP_SLEEP_HP_SYS_CNTL.uart_wakeup_en b24
+	// (pmu_param.c HP_SLEEP digital default).
+	if slSysCntlUartWakeup != 1<<24 {
+		t.Fatalf("slSysCntlUartWakeup = %#x, want BIT(24)", slSysCntlUartWakeup)
 	}
 }
 
@@ -211,5 +240,42 @@ func TestTouchSleepRegs(t *testing.T) {
 	}
 	if slTouchIntClrOff != 0x0C || slTouchIntAllMsk != 0x7F {
 		t.Fatalf("TOUCH_SENS INT_CLR = %#x/%#x", slTouchIntClrOff, slTouchIntAllMsk)
+	}
+}
+
+func TestUARTWakeupRegs(t *testing.T) {
+	checks := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"UART0 base", slUartBase, 0x2038A000},
+		{"UART1 base", slUartBase + slUartStride, 0x2038B000},
+		{"UART3 base", slUartBase + 3*slUartStride, 0x2038D000},
+		{"UART INT_CLR", slUartIntClrOff, 0x10},
+		{"UART SLEEP_CONF2", slUartSleepConf2Off, 0x38},
+		{"HP_ALIVE_SYS", slHpAliveSysBase, 0x20589000},
+		{"HP_PAD_UART0_CTRL", slHpPadUartCtrlOff, 0x10},
+		{"HP_PAD_UART3_CTRL", slHpPadUartCtrlOff + 3*slHpPadUartStride, 0x1c},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Fatalf("%s = %#x, want %#x", c.name, c.got, c.want)
+		}
+	}
+	if slUartIntWakeup != 1<<19 {
+		t.Fatalf("slUartIntWakeup = %#x, want BIT(19)", slUartIntWakeup)
+	}
+	if slUartActiveThreshSh != 0 || slUartActiveThreshMsk != 0x3FF {
+		t.Fatalf("UART active_threshold field = %d/%#x", slUartActiveThreshSh, slUartActiveThreshMsk)
+	}
+	if slUartWkModeSh != 26 || slUartWkModeMsk != 3<<26 || slUartWkModeActive != 0 {
+		t.Fatalf("UART wk_mode_sel field = %d/%#x/%#x", slUartWkModeSh, slUartWkModeMsk, slUartWkModeActive)
+	}
+	if slHpPadUartSlpClkEn != 1<<31 {
+		t.Fatalf("hp_pad_uart_slp_clk_en = %#x, want BIT(31)", slHpPadUartSlpClkEn)
+	}
+	if slUartNum != 4 {
+		t.Fatalf("slUartNum = %d, want 4 (SOC_UART_HP_NUM)", slUartNum)
 	}
 }
