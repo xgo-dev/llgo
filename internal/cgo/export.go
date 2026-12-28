@@ -277,7 +277,8 @@ func emitCompanionCSource(pa *PackageAnalysis, hasExportHeader bool) []byte {
 		b.WriteString("#include \"_cgo_export.h\"\n\n")
 	}
 	if pa.Preamble.HasNonTrivialCode && pa.Preamble.RawPreamble != "" {
-		b.WriteString(pa.Preamble.RawPreamble + "\n\n")
+		b.WriteString(pa.Preamble.RawPreamble)
+		b.WriteString("\n\n")
 	}
 	for _, name := range slices.Sorted(maps.Keys(pa.Funcs)) {
 		fn := pa.Funcs[name]

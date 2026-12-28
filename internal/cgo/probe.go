@@ -72,7 +72,8 @@ func (p *ClangHeaderProbe) Probe(ctx context.Context, req HeaderProbeRequest) (*
 			fmt.Fprintf(&src, "#include %s\n", inc)
 		}
 		if req.Preamble != "" {
-			src.WriteString(req.Preamble + "\n")
+			src.WriteString(req.Preamble)
+			src.WriteString("\n")
 		}
 		f, err := os.CreateTemp("", "llgo-cgo-probe-*.c")
 		if err != nil {
