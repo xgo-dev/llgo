@@ -170,13 +170,13 @@ func init() {
 		{
 			name:    "ir",
 			usage:   "llgo ir [flags] [packages]",
-			summary: "emit LLVM textual IR for Go packages",
-			long:    "Emit LLVM textual IR for Go packages.",
+			summary: "emit LLVM textual IR or inspect/assert function attributes",
+			long:    "Emit LLVM textual IR for Go packages. Pass -attrs or -check-attrs to inspect or assert compiler-proven function attributes.",
 			run: func(workDir string, args []string, _ io.Reader, stdout, stderr io.Writer) int {
 				return runIR(workDir, args, stdout, stderr)
 			},
 			bindFlags: func(fs *flag.FlagSet) {
-				var fl cliFlags
+				var fl irCLIFlags
 				fl.bind(fs)
 			},
 		},
@@ -638,7 +638,7 @@ func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	}
 	fs := flag.NewFlagSet("ir", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var fl cliFlags
+	var fl irCLIFlags
 	fl.bind(fs)
 	if err := applyGOFLAGS(fs, fileEnv); err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
@@ -665,6 +665,9 @@ func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	patterns := fs.Args()
 	if len(patterns) == 0 {
 		patterns = []string{"."}
+	}
+	if fl.attrs || len(fl.checkAttrs) > 0 {
+		return runIRAttrs(wd, &fl, cfg, drv, patterns, stdout, stderr)
 	}
 	artifacts, metrics, err := drv.InspectPackages(context.Background(), cfg, false, patterns...)
 	if err != nil {

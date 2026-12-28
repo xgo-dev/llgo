@@ -111,7 +111,6 @@ type Quad24 struct {
 type PairCallback func(int32, Pair8) Pair8
 
 //llgo:link winRegisterCb stdcall.WinRegisterCb
-//llgo:nonblocking
 func winRegisterCb(cb PairCallback, seed int32) int32 { panic("llgo:link") }
 
 func goPairHandler(k int32, p Pair8) Pair8 {
@@ -145,7 +144,7 @@ func main() {
 	}), "main")
 	for _, want := range []string{
 		`declare x86_stdcallcc i32 @WinRegisterCb(ptr, i32)`,
-		`call x86_stdcallcc i32 @WinRegisterCb(ptr @"main.goPairHandler$ctram.stdcall"`,
+		`invoke x86_stdcallcc i32 @WinRegisterCb(ptr @"main.goPairHandler$ctram.stdcall"`,
 		`invoke x86_stdcallcc i64 (i32, ptr)`,
 		`define internal x86_stdcallcc i64 @"main.goPairHandler$ctram.stdcall"(i32 %p0, ptr byval([8 x i8]) align 4 %p1)`,
 		`define x86_stdcallcc void @WinExportSRet(ptr sret([24 x i8]) align 8 %p0, i32 %p1, ptr byval([24 x i8]) align 4 %p2)`,
@@ -168,7 +167,7 @@ func main() {
 	}
 	for _, want := range []string{
 		`declare i32 @WinRegisterCb(ptr, i32)`,
-		`call i32 @WinRegisterCb(ptr @"main.goPairHandler$ctram.stdcall"`,
+		`invoke i32 @WinRegisterCb(ptr @"main.goPairHandler$ctram.stdcall"`,
 		`invoke i64 (i32, i64)`,
 		`define internal i64 @"main.goPairHandler$ctram.stdcall"(i32 %p0, i64 %p1)`,
 		`define void @WinExportSRet(ptr sret([24 x i8]) align 8 %p0, i32 %p1, ptr %p2)`,

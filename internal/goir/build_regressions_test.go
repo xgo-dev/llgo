@@ -380,8 +380,8 @@ func RangeMap(m map[int]int) int {
 	if fs, ok := declPkg.Summary().Func("sync.wait"); !ok || !fs.IsDecl {
 		t.Fatalf("expected bodyless sync.wait IsDecl=true, got %+v", fs)
 	}
-	rtPkg := buildFromSource(t, "runtime", "package runtime\n//go:nosplit\nfunc rtPublishLeafFrame(f, pc uintptr){ _,_=f,pc }\n//go:nosplit\nfunc rtWait(l uintptr){ rtPublishLeafFrame(l, 0) }\n", nil, directive.ScopeRuntime, nil, nil)
-	if fs, ok := rtPkg.Summary().Func("runtime.rtWait"); !ok || !fs.LocalSuspend {
+	rtPkg := buildFromSource(t, "runtime", "package runtime\n//go:nosplit\nfunc rtPublishLeafFrame(f, pc uintptr){ _,_=f,pc }\n//go:nosplit\nfunc rtPollWait(l uintptr){ rtPublishLeafFrame(l, 0) }\n", nil, directive.ScopeRuntime, nil, nil)
+	if fs, ok := rtPkg.Summary().Func("runtime.rtPollWait"); !ok || !fs.LocalSuspend {
 		t.Fatalf("expected caller of rtPublishLeafFrame LocalSuspend=true, got %+v", fs)
 	}
 }

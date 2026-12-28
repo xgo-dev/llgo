@@ -231,23 +231,22 @@ func extractObjdumpFunc(disasm, symSubstr string) string {
 	return b.String()
 }
 
-// TestCCallbackWrongNonBlockingFailFast verifies default-on runtime fail-fast
-// detection when a C function wrongly marked //llgo:nonblocking invokes a
-// non-leaf Go callback while m.cState == mCStateGo.
+// TestCCallbackWrongNonBlockingFailFast verifies both defense-in-depth layers
+// against misannotated //llgo:nonblocking C declarations:
+//  1. Compile-time LLGO0171 rejection when a //llgo:nonblocking C declaration
+//     directly accepts a native callback function pointer parameter.
+//  2. Default-on runtime fail-fast detection when a C function without a
+//     callback parameter is wrongly marked //llgo:nonblocking and invokes a
+//     previously registered non-leaf Go callback while m.cState == mCStateGo.
 func TestCCallbackWrongNonBlockingFailFast(t *testing.T) {
 	t.Parallel()
 	spec, be := requireNativeToolchain(t)
 	drv := newTestDriver(t, be, sharedE2ECache(t))
 
-	modDir := t.TempDir()
-	writeTestFile(t, modDir, "go.mod", "module example.com/nbviol\n\ngo 1.24\n")
-	writeTestFile(t, modDir, "helper.c", `
-#include <stdint.h>
-int32_t c_invoke_cb_wrong_nb(int32_t (*cb)(int32_t), int32_t x) {
-	return cb(x);
-}
-`)
-	writeTestFile(t, modDir, "main.go", `package main
+	// Layer 1: direct callback parameter on //llgo:nonblocking fails at compile time.
+	directDir := t.TempDir()
+	writeTestFile(t, directDir, "go.mod", "module example.com/nbdirect\n\ngo 1.24\n")
+	writeTestFile(t, directDir, "main.go", `package main
 
 //llgo:cdecl
 type UnaryCb func(int32) int32
@@ -255,6 +254,48 @@ type UnaryCb func(int32) int32
 //go:linkname cInvokeWrongNB C.c_invoke_cb_wrong_nb
 //llgo:nonblocking
 func cInvokeWrongNB(cb UnaryCb, x int32) int32
+
+func cb(x int32) int32 { return x + 1 }
+func main()            { println(cInvokeWrongNB(cb, 41)) }
+`)
+	_, compileErr := drv.Build(context.Background(), build.Config{
+		Dir:        directDir,
+		OutputPath: filepath.Join(t.TempDir(), "nbdirect"),
+		Target:     spec,
+		Mode:       build.ModeExe,
+		OptLevel:   build.OptO2,
+		GCProfile:  "precise",
+		CoroMode:   "stackless",
+	}, ".")
+	if compileErr == nil || !strings.Contains(compileErr.Error(), "LLGO0171") {
+		t.Fatalf("expected compile-time LLGO0171 rejection for callback-taking //llgo:nonblocking C decl, got: %v", compileErr)
+	}
+
+	// Layer 2: indirect callback registered separately, then invoked from a
+	// parameterless-callback //llgo:nonblocking C function, triggers runtime fail-fast.
+	modDir := t.TempDir()
+	writeTestFile(t, modDir, "go.mod", "module example.com/nbviol\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "helper.c", `
+#include <stdint.h>
+static int32_t (*g_registered_cb)(int32_t);
+void c_register_cb_for_nb_test(int32_t (*cb)(int32_t)) {
+	g_registered_cb = cb;
+}
+int32_t c_trigger_cb_wrong_nb(int32_t x) {
+	return g_registered_cb(x);
+}
+`)
+	writeTestFile(t, modDir, "main.go", `package main
+
+//llgo:cdecl
+type UnaryCb func(int32) int32
+
+//go:linkname cRegisterCb C.c_register_cb_for_nb_test
+func cRegisterCb(cb UnaryCb)
+
+//go:linkname cTriggerWrongNB C.c_trigger_cb_wrong_nb
+//llgo:nonblocking
+func cTriggerWrongNB(x int32) int32
 
 var sink *int32
 
@@ -266,7 +307,8 @@ func nonLeafCb(x int32) int32 {
 }
 
 func main() {
-	println(cInvokeWrongNB(nonLeafCb, 41))
+	cRegisterCb(nonLeafCb)
+	println(cTriggerWrongNB(41))
 }
 `)
 

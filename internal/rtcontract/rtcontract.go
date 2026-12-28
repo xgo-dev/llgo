@@ -68,6 +68,11 @@ const (
 	// AttrCrossPkgInline marks tiny, audited, non-suspending runtime helpers
 	// eligible for selective cross-package inlining into caller packages.
 	AttrCrossPkgInline
+
+	// AttrLeafSuspendInitiator marks audited //go:nosplit runtime functions
+	// that directly publish a coroutine leaf suspend frame via
+	// runtime.rtPublishLeafFrame.
+	AttrLeafSuspendInitiator
 )
 
 // Has reports whether a contains every flag in mask.

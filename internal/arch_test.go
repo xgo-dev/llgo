@@ -63,7 +63,7 @@ var packageLayerRules = map[string]layerRule{
 	"cmd/llgo": {
 		allowedModuleImports: []string{
 			"build", "packages", "target", "toolchain",
-			"internal/dag", "internal/objpcln", "internal/toolcompile", "internal/backend/llvm",
+			"internal/dag", "internal/ipa", "internal/objpcln", "internal/toolcompile", "internal/backend/llvm",
 			"internal/sizereport", "internal/dwarfcompress",
 			"internal/firmware", "internal/flash", "internal/monitor",
 			"internal/debugabi", "internal/debuggers/gdb", "internal/debuggers/lldb", "internal/debuggers/session",
@@ -108,7 +108,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/ssa":                        {allowedModuleImports: []string{"internal/bitvec"}},
 	"internal/goir/summary":               {allowedModuleImports: []string{"internal/bincodec"}},
 	"internal/goir":                       {allowedModuleImports: []string{"directive", "types", "internal/bincodec", "internal/ssa", "internal/rtcontract", "internal/goir/summary"}},
-	"internal/ipa":                        {allowedModuleImports: []string{"internal/bincodec", "internal/goir"}},
+	"internal/ipa":                        {allowedModuleImports: []string{"internal/bincodec", "internal/goir", "internal/rtcontract"}},
 	"internal/opt/devirtualize":           {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/inline":                 {allowedModuleImports: []string{"target", "internal/ssa", "internal/goir", "internal/ipa", "internal/rtcontract", "internal/pgo"}},
 	"internal/opt/escape":                 {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},

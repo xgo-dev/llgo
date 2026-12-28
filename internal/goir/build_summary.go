@@ -300,10 +300,15 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	// Intra-package inlining resolves local pkg.Func(sym) directly.
 	unimportableMain := pkgPath == "main" && !boxedMethods[sym] && !f.IsExported()
 
+	paramCount := uint8(min(f.Sig().NumParams(), 255))
 	fs := FuncSummary{
-		Sym:         sym,
-		IsRoot:      isMain || f.IsExported() || f.IsWeak() || p.Policy().SeedAllFuncsInReach(),
-		NoInterface: f.IsNoInterface(),
+		Sym:                 sym,
+		IsRoot:              isMain || f.IsExported() || f.IsWeak() || p.Policy().SeedAllFuncsInReach(),
+		NoInterface:         f.IsNoInterface(),
+		IsNoSplit:           f.IsNoSplit(),
+		IsNoWriteBarrier:    f.IsNoWriteBarrier(),
+		IsNoWriteBarrierRec: f.IsNoWriteBarrierRec(),
+		ParamCount:          paramCount,
 	}
 	if !f.IsDecl() && !f.IsNoInterface() {
 		fs.MethodSlotKey = methodSlotKeyForFunc(p, f)
@@ -314,6 +319,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	}
 	if symAttrs.Has(rtcontract.AttrDirectPanic) {
 		fs.LocalMayPanic = true
+	}
+	if symAttrs.Has(rtcontract.AttrAlloc) {
+		fs.LocalAlloc = true
 	}
 	isReflectImpl := summary.IsReflectInternalMethodImpl(sym)
 	isReflectMetaImpl := summary.IsReflectInternalMethodMetaImpl(sym)
@@ -509,6 +517,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpMakeClosure:
 				if !IsZeroAllocClosure(v) {
 					fs.RuntimeInit |= UsesAlloc
+					fs.LocalAlloc = true
 				}
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
@@ -526,11 +535,14 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				}
 			case OpHeapAlloc, OpSliceMake, OpSliceAppend, OpStringConcat, OpMapMake:
 				fs.RuntimeInit |= UsesAlloc
+				fs.LocalAlloc = true
 			case OpMapAssign:
 				fs.RuntimeInit |= UsesAlloc
+				fs.LocalAlloc = true
 			case OpMakeIface:
 				if !isZeroSizedConcreteMakeIface(v) {
 					fs.RuntimeInit |= UsesAlloc
+					fs.LocalAlloc = true
 				}
 				var srcT Type
 				if v.AuxType() != 0 && p.validTypeID(v.AuxType()) {
@@ -561,9 +573,13 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpConvert:
 				if IsTupleWithTrailingMem(v.Type()) {
 					fs.RuntimeInit |= UsesAlloc
+					if !v.HasFlag(FlagStackBuf) {
+						fs.LocalAlloc = true
+					}
 				}
 			case OpChanMake:
 				fs.RuntimeInit |= UsesAlloc | UsesConcurrency
+				fs.LocalAlloc = true
 			case OpChanSend, OpChanRecv, OpChanSelect:
 				if !v.HasFlag(FlagNonBlock) {
 					fs.LocalSuspend = true
@@ -651,7 +667,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpCoroSuspend:
 				fs.LocalSuspend = true
 			case OpForeignCall:
-				if v.SymName() == "" {
+				if v.SymName() == "" && !rtcontract.IsNonSuspendingRuntimeIndirect(pkgPath, sym) {
 					fs.HasIndirectCall = true
 				}
 			}

@@ -57,12 +57,6 @@ func ExportNoSplit(x int8) uint8 {
 	return uint8(x + 1)
 }
 
-//llgo:nonblocking
-//export ExportNonBlocking
-func ExportNonBlocking(x int32) int32 {
-	return x + 2
-}
-
 //export ExportLargeS72
 func ExportLargeS72(v S72) S72 {
 	v.V[0]++
@@ -111,7 +105,7 @@ func ExportLargeS72(v S72) S72 {
 
 	// 2 & 3. All user //export wrappers retain runtime.cgocallbackEnter / Exit /
 	// Unwind (never inlined/stripped by AttachRuntimeInlineHooks) + balanced EH/GC.
-	for _, sym := range []string{"ExportWithPtr", "ExportNoSplit", "ExportNonBlocking", "ExportLargeS72"} {
+	for _, sym := range []string{"ExportWithPtr", "ExportNoSplit", "ExportLargeS72"} {
 		w := cgu.Func(sym)
 		if w == nil {
 			t.Fatalf("missing wrapper %s", sym)

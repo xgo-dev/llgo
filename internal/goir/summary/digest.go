@@ -316,7 +316,7 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v15\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v16\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -402,6 +402,7 @@ func (s *RawSummary) Digest() [32]byte {
 		writeBool(f.LocalSuspend)
 		writeBool(f.LocalSafepoint)
 		writeBool(f.LocalMayPanic)
+		writeBool(f.LocalAlloc)
 		writeBool(f.HasLoop)
 		writeBool(f.LoopsNoSuspend)
 		writeBool(f.LoopsNoSuspendIfNoAtomicCall)
@@ -410,6 +411,10 @@ func (s *RawSummary) Digest() [32]byte {
 		writeU64(f.LoopExitParamMask)
 		writeBool(f.HasAtomicOp)
 		writeBool(f.SuppressLoopPreempt)
+		writeBool(f.IsNoSplit)
+		writeBool(f.IsNoWriteBarrier)
+		writeBool(f.IsNoWriteBarrierRec)
+		writeU8(f.ParamCount)
 		writeBool(f.IsRoot)
 		writeBool(f.IsDecl)
 		writeBool(f.NoInterface)

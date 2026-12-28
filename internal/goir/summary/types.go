@@ -319,6 +319,7 @@ type FuncSummary struct {
 	LocalSuspend                 bool                  // Contains direct suspend site (chan/select/park/yield)
 	LocalSafepoint               bool                  // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
 	LocalMayPanic                bool                  // Function body can locally initiate a Go panic / runtime unwind
+	LocalAlloc                   bool                  // Function body directly allocates on the Go heap (distinct from startup RuntimeInit UsesAlloc)
 	HasLoop                      bool                  // Contains a CFG cycle
 	LoopsNoSuspend               bool                  // Every loop in this function is small-bounded or eligible for non-suspending STW+step polling
 	LoopsNoSuspendIfNoAtomicCall bool                  // Non-elided loops are non-suspending provided exit-controlling calls do not transitively use atomics
@@ -327,6 +328,10 @@ type FuncSummary struct {
 	LoopExitParamMask            uint64                // Bit k: under LoopsNoSuspendIfNoAtomicCall, loop exit invokes OpParam(k)
 	HasAtomicOp                  bool                  // Directly executes OpAtomic or calls sync/atomic / internal/runtime/atomic
 	SuppressLoopPreempt          bool                  // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, or runtime pkg)
+	IsNoSplit                    bool                  // //go:nosplit function (prohibits coroutine suspension outside contracted runtime leaf initiators)
+	IsNoWriteBarrier             bool                  // //go:nowritebarrier or //go:nowritebarrierrec
+	IsNoWriteBarrierRec          bool                  // //go:nowritebarrierrec
+	ParamCount                   uint8                 // Signature parameter count (capped at 255) for exact escape attribute checks
 	IsRoot                       bool                  // Entrypoint / init / exported symbol / runtime bridge
 	IsDecl                       bool                  // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
 	NoInterface                  bool                  // //go:nointerface method omitted from runtime RTTI method tables and itabs

@@ -112,7 +112,15 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 		hasFactoryData,
 		hasLoopExitCalls,
 		hasGlobalData,
+		fs.IsNoSplit,
+		fs.IsNoWriteBarrier,
+		fs.IsNoWriteBarrierRec,
+		fs.ParamCount > 0,
+		fs.LocalAlloc,
 	))
+	if fs.ParamCount > 0 {
+		w.WriteUint8(fs.ParamCount)
+	}
 
 	w.WriteInternedString(fs.Sym)
 	w.WriteInternedString(fs.MethodSlotKey)
@@ -331,7 +339,7 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 	var fs goir.FuncSummary
 	rFlags, rtFlags := r.ReadUint8(), r.ReadUint8()
 	bFlags := r.ReadUvarint()
-	if r.Err() == nil && bFlags & ^uint64(0x1ffff) != 0 {
+	if r.Err() == nil && bFlags & ^uint64(0x3fffff) != 0 {
 		r.Failf("invalid FuncSummary flags 0x%x", bFlags)
 		return fs
 	}
@@ -361,6 +369,13 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 	hasFactoryData := bFlags&(1<<14) != 0
 	hasLoopExitCalls := bFlags&(1<<15) != 0
 	hasGlobalData := bFlags&(1<<16) != 0
+	fs.IsNoSplit = bFlags&(1<<17) != 0
+	fs.IsNoWriteBarrier = bFlags&(1<<18) != 0
+	fs.IsNoWriteBarrierRec = bFlags&(1<<19) != 0
+	if bFlags&(1<<20) != 0 {
+		fs.ParamCount = r.ReadUint8()
+	}
+	fs.LocalAlloc = bFlags&(1<<21) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()

@@ -260,6 +260,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 	}
 
+	if err := verifyNoWriteBarrierContracts(pkg, cgu, opts); err != nil {
+		return nil, err
+	}
+
 	// Pin &runtime.gTLS in swiftself register on 64-bit native-TLS targets.
 	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target)
 
@@ -278,20 +282,6 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		return nil, fmt.Errorf("lower aggregate limit: %w", err)
 	}
 	return cgu, nil
-}
-
-// targetHasNoReturnTrap reports whether the runtime overlay's osExit/panic
-// path on spec is guaranteed never to return normally. Targets using
-// os_freestanding_other.go (no-op osExit) must not mark trap decls noreturn.
-func targetHasNoReturnTrap(spec *target.Spec) bool {
-	if spec == nil {
-		return false
-	}
-	switch spec.GOOS {
-	case "darwin", "linux", "windows", "wasip1":
-		return true
-	}
-	return false
 }
 
 func runtimeDeclAttrs(sym string, spec *target.Spec) (lir.FuncAttr, bool) {

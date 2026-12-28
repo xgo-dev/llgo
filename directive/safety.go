@@ -1,5 +1,7 @@
 package directive
 
+import "strings"
+
 // allowlistedNonBlockingC lists C standard library functions assumed to invoke
 // no Go callbacks and perform no non-local jumps (setjmp/longjmp), so calls are
 // eligible for the zero-CFence fast path. Note that allocators and string/math
@@ -121,4 +123,101 @@ var noCFenceC = map[string]struct{}{
 	"qsetjmp":           {},
 	"llgo_setjmp":       {},
 	"llgo_longjmp":      {},
+}
+
+// blockingOrReentrantC lists known blocking, waiting, lock-acquiring, or
+// callback-reentrant OS/libc/Win32 APIs that MUST NOT carry //llgo:nonblocking
+// outside explicitly audited package runtime OS substrate primitives.
+var blockingOrReentrantC = map[string]struct{}{
+	// POSIX / Linux / macOS blocking I/O and network operations
+	"read": {}, "write": {}, "pread": {}, "pwrite": {},
+	"readv": {}, "writev": {}, "preadv": {}, "pwritev": {},
+	"recv": {}, "recvfrom": {}, "recvmsg": {}, "recvmmsg": {},
+	"send": {}, "sendto": {}, "sendmsg": {}, "sendmmsg": {},
+	"accept": {}, "accept4": {}, "connect": {},
+	"poll": {}, "ppoll": {}, "select": {}, "pselect": {},
+	"kevent": {}, "kevent64": {},
+	"epoll_wait": {}, "epoll_pwait": {}, "epoll_pwait2": {},
+	"io_uring_enter": {},
+	"msgrcv":         {}, "msgsnd": {}, "semop": {}, "semtimedop": {},
+	"flock": {}, "lockf": {}, "fsync": {}, "fdatasync": {}, "sync": {},
+
+	// Sleep, wait, futex, signal-wait, and subprocess operations
+	"futex": {},
+	"sleep": {}, "usleep": {}, "nanosleep": {}, "clock_nanosleep": {},
+	"pause": {}, "sigsuspend": {},
+	"sigwait": {}, "sigwaitinfo": {}, "sigtimedwait": {},
+	"wait": {}, "waitpid": {}, "waitid": {}, "wait3": {}, "wait4": {},
+	"system": {}, "popen": {}, "pclose": {},
+
+	// POSIX / C11 threads, mutexes, condition variables, and semaphores
+	"pthread_create": {}, "pthread_join": {},
+	"pthread_mutex_lock": {}, "pthread_mutex_timedlock": {},
+	"pthread_rwlock_rdlock": {}, "pthread_rwlock_wrlock": {},
+	"pthread_rwlock_timedrdlock": {}, "pthread_rwlock_timedwrlock": {},
+	"pthread_cond_wait": {}, "pthread_cond_timedwait": {},
+	"pthread_barrier_wait": {},
+	"sem_wait":             {}, "sem_timedwait": {}, "sem_clockwait": {},
+	"mtx_lock": {}, "mtx_timedlock": {},
+	"cnd_wait": {}, "cnd_timedwait": {},
+	"thrd_join": {}, "thrd_sleep": {},
+
+	// Callback-reentrant C/POSIX library APIs
+	"qsort": {}, "qsort_r": {}, "qsort_s": {},
+	"bsearch": {}, "bsearch_s": {},
+	"heapsort": {}, "mergesort": {},
+	"twalk": {}, "tsearch": {}, "tfind": {}, "tdelete": {},
+	"lsearch": {}, "lfind": {},
+	"ftw": {}, "nftw": {}, "scandir": {}, "glob": {},
+	"signal": {}, "sigaction": {},
+	"atexit": {}, "on_exit": {}, "at_quick_exit": {},
+	"dl_iterate_phdr": {}, "pthread_once": {}, "call_once": {},
+	"pthread_atfork": {},
+
+	// Windows blocking, synchronization, I/O, and callback Win32 APIs
+	"WaitForSingleObject":         {},
+	"WaitForSingleObjectEx":       {},
+	"WaitForMultipleObjects":      {},
+	"WaitForMultipleObjectsEx":    {},
+	"SignalObjectAndWait":         {},
+	"MsgWaitForMultipleObjects":   {},
+	"MsgWaitForMultipleObjectsEx": {},
+	"Sleep":                       {},
+	"SleepEx":                     {},
+	"GetQueuedCompletionStatus":   {},
+	"GetQueuedCompletionStatusEx": {},
+	"SleepConditionVariableSRW":   {},
+	"SleepConditionVariableCS":    {},
+	"AcquireSRWLockExclusive":     {},
+	"AcquireSRWLockShared":        {},
+	"EnterCriticalSection":        {},
+	"WaitOnAddress":               {},
+	"ConnectNamedPipe":            {},
+	"ReadFile":                    {},
+	"ReadFileEx":                  {},
+	"WriteFile":                   {},
+	"WriteFileEx":                 {},
+	"EnumWindows":                 {},
+	"EnumChildWindows":            {},
+	"EnumThreadWindows":           {},
+	"EnumDesktopWindows":          {},
+	"EnumDisplayMonitors":         {},
+	"SetConsoleCtrlHandler":       {},
+	"CreateThread":                {},
+	"CreateRemoteThread":          {},
+	"QueueUserAPC":                {},
+}
+
+func isKnownBlockingOrReentrantC(sym string) bool {
+	if sym == "" {
+		return false
+	}
+	if _, ok := blockingOrReentrantC[sym]; ok {
+		return true
+	}
+	if idx := strings.IndexByte(sym, '$'); idx > 0 {
+		_, ok := blockingOrReentrantC[sym[:idx]]
+		return ok
+	}
+	return false
 }

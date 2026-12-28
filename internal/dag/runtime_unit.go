@@ -121,10 +121,13 @@ func (d *Driver) buildRuntimeUnitCGU(
 		return nil, fmt.Errorf("dag: goir.BuildPackage pure-Go runtime: %w", err)
 	}
 
-	facts := ipa.Analyze([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{
+	facts, err := ipa.AnalyzeChecked([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{
 		EntryID:        "runtime",
 		KeepAllSafeStd: []string{"runtime"},
 	})
+	if err != nil {
+		return nil, fmt.Errorf("dag: ipa verify pure-Go runtime: %w", err)
+	}
 	work := goPkg.Derive()
 	if err := opt.RunOn(work, facts, opt.Options{Target: spec}); err != nil {
 		return nil, fmt.Errorf("dag: stage 4 opt pure-Go runtime: %w", err)

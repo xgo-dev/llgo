@@ -377,9 +377,9 @@ func loadRuntimeIPA(spec *target.Spec, feKey runtimeFrontendKey, fe *runtimeFron
 			}
 			sums = slices.Clone(fe.allSummaries)
 		}
-		return ipa.Analyze(sums, ipa.PlanOptions{
+		return ipa.AnalyzeChecked(sums, ipa.PlanOptions{
 			EntryID: "runtime", PluginHostOpenWorld: cfg.openWorld, EnableLoopPreempt: cfg.loopPreempt,
-		}), nil
+		})
 	}
 	if (cfg.freestanding && !isSharedFreestandingTarget(spec)) || (!cfg.freestanding && !isSharedFullRuntimeTarget(spec)) {
 		facts, err := analyze()

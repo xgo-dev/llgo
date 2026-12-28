@@ -76,13 +76,18 @@ type analyzeState struct {
 	sortedSlotTargets     map[string][]string
 	validImmutableGlobals map[string]goir.ImmutableGlobalBinding
 	trace                 *maySuspendTrace
+	attrTrace             *attrTraceSet
 }
 
 func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
-	return runAnalyzeWithTrace(summaries, opts, nil)
+	return runAnalyzeFull(summaries, opts, nil, nil)
 }
 
 func runAnalyzeWithTrace(summaries []*goir.RawSummary, opts PlanOptions, trace *maySuspendTrace) *ProgramFacts {
+	return runAnalyzeFull(summaries, opts, trace, nil)
+}
+
+func runAnalyzeFull(summaries []*goir.RawSummary, opts PlanOptions, trace *maySuspendTrace, attrTrace *attrTraceSet) *ProgramFacts {
 	totalFuncs := 0
 	for _, s := range summaries {
 		if s != nil {
@@ -132,6 +137,7 @@ func runAnalyzeWithTrace(summaries []*goir.RawSummary, opts PlanOptions, trace *
 		allMTActivated:         opts.PluginHostOpenWorld,
 		methodMetaActivated:    opts.PluginHostOpenWorld,
 		trace:                  trace,
+		attrTrace:              attrTrace,
 	}
 
 	a.indexSummaries(summaries)
