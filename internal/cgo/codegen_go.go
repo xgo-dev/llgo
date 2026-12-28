@@ -79,10 +79,11 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 		}
 		noEsc, noCb := flags.IsNoEscape(name), flags.IsNoCallback(name)
 		allowNB, noCF := directive.IsAllowlistedNonBlockingC(name), directive.IsNoCFenceC(name)
+		inferredNB := fn.InferredNonBlocking
 		usesErrno := pa.ErrnoFuncs[name]
 
 		fmt.Fprintf(&body, "//llgo:link %s C.%s\n", localSym, cSym)
-		if (noCb || allowNB) && !noCF {
+		if (noCb || allowNB || inferredNB) && !noCF {
 			body.WriteString("//llgo:nonblocking\n")
 		}
 		if noEsc {
@@ -113,7 +114,8 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 		}
 		bindings = append(bindings, LinkBinding{
 			LocalSym: localSym, CSym: cSym, NoEscape: noEsc, NoCallback: noCb,
-			AllowlistedNonBlocking: allowNB, NoCFence: noCF, UsesErrno: usesErrno, Variadic: fn.Variadic,
+			AllowlistedNonBlocking: allowNB, InferredNonBlocking: inferredNB,
+			NoCFence: noCF, UsesErrno: usesErrno, Variadic: fn.Variadic,
 		})
 	}
 
