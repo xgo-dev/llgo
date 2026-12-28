@@ -3,15 +3,18 @@ package gc_test
 import "fmt"
 
 // spFairNextStates defines the 1:1 scheduler transitions for Model E2.
-func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairState] {
+func spFairNextStates(s spFairState, mut singlePPreemptMutant) []spEdge {
 	if s.isTerminal() {
 		return nil
 	}
-	var out []bfsEdge[spFairState]
-	emit := func(label string, fn func(*spFairState)) {
+	var out []spEdge
+	emitKind := func(kind spEventKind, label string, fn func(*spFairState)) {
 		ns := s
 		fn(&ns)
-		out = append(out, bfsEdge[spFairState]{label, ns})
+		out = append(out, spEdge{label: label, kind: kind, next: ns})
+	}
+	emit := func(label string, fn func(*spFairState)) {
+		emitKind(spEventNormal, label, fn)
 	}
 	target := s.targetBarrier()
 	if _, handled := spFairExtNextStates(s, mut, emit); handled {
@@ -441,7 +444,7 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 	if s.pOwner == -1 && (s.freeWorker == spWorkerSpawning || s.freeWorker == spWorkerIdle || s.freeWorker == spWorkerNetpoll) &&
 		(s.handTarget == spHandWorker || s.handTarget == spHandNone) {
 		if s.workerDelayed && s.handTarget == spHandWorker {
-			emit("Yielder:workerHandoffTimeout->fallbackWakeWaiter", func(ns *spFairState) {
+			emitKind(spEventHandoffTimeout, "Yielder:workerHandoffTimeout->fallbackWakeWaiter", func(ns *spFairState) {
 				ns.handTarget = spHandNone
 				for i := uint8(0); i < 3; i++ {
 					if ns.prod[i] == spProdYielding {
@@ -569,7 +572,7 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 	if s.pOwner == -1 && s.handTarget != spHandWorker && s.grantM >= 0 && !s.wakeSplitWindow {
 		if s.prod[s.grantM] == spProdWaitingP {
 			g := uint8(s.grantM)
-			emit(fmt.Sprintf("Granted%d:timedRetry250us", g), func(ns *spFairState) {
+			emitKind(spEventTimedRetry250us, fmt.Sprintf("Granted%d:timedRetry250us", g), func(ns *spFairState) {
 				ns.prod[g] = spProdWokenP
 			})
 		}

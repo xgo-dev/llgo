@@ -9,7 +9,7 @@ package gc_test
 //   - 2-worker single-handoff refusal under rtPWaitLock (zero rollback)
 //   - speculative X refusal under rtPWaitLock (zero rollback)
 //   - atomic (rtWorkerPark, rtWorkerWaking) snapshot under rtWorkerWakeLock
-func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(string, func(*spFairState))) ([]bfsEdge[spFairState], bool) {
+func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(string, func(*spFairState))) ([]spEdge, bool) {
 	switch s.mode {
 	case spModeUnifiedZeroToOneRelease:
 		// Step 0: Acquire takes last idle P (1 -> 0) under rtPWaitLock:
@@ -426,6 +426,81 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 				ns.handCount = 0
 				ns.handTarget = spHandNone
 				ns.prod[0] = spProdDone
+			})
+		}
+		return nil, true
+
+	case spModeUnboundedIntrusiveFIFO:
+		// Models >128 waiter arrival order: waiter 0 is already queued (at old
+		// cap=1); waiter 1 arrives, then waiter 0 finishes and waiter 2 arrives.
+		//   - Clean intrusive doubly-linked FIFO on mState: waiter 1 ALWAYS
+		//     enqueues at tail (0 retries, 0 overflow); waiter 2 enqueues behind
+		//     waiter 1 -> strict 0 -> 1 -> 2 grant order!
+		//   - Mutant_BoundedRingOverflowLaterArrivalBarges: bounded ring rejects
+		//     waiter 1 to unordered overflow; waiter 0 frees slot; later arrival
+		//     waiter 2 barges into the freed slot ahead of waiter 1 -> caught by
+		//     FIFO_ORDER_VIOLATION!
+		switch s.extStep {
+		case 0:
+			emit("Waiter1:rtPWaitPush_atOldRingCap", func(ns *spFairState) {
+				if mut == spMutantBoundedRingOverflowLaterArrivalBarges {
+					// Old bounded ring (cap=1) rejects waiter 1 to unordered overflow!
+					ns.ringCap = 1
+					ns.prod[1] = spProdOverflowWait
+					ns.overflowCount++
+				} else {
+					// Unbounded intrusive tail append: always enqueued in order!
+					ns.prod[1] = spProdWaitingP
+					ns.q[ns.qLen] = 1
+					ns.qLen++
+				}
+				ns.extStep = 1
+			})
+		case 1:
+			emit("Waiter0:popAndComplete->freeSlot", func(ns *spFairState) {
+				// Pop waiter 0 from head.
+				for i := uint8(0); i+1 < ns.qLen; i++ {
+					ns.q[i] = ns.q[i+1]
+				}
+				ns.qLen--
+				ns.q[ns.qLen] = 0
+				ns.prod[0] = spProdDone
+				if ns.overflowCount > 0 {
+					ns.overflowWoken = true
+				}
+				ns.extStep = 2
+			})
+		case 2:
+			emit("Waiter2:lateArrivalPush", func(ns *spFairState) {
+				ns.prod[2] = spProdWaitingP
+				ns.q[ns.qLen] = 2
+				ns.qLen++
+				ns.extStep = 3
+			})
+		case 3:
+			emit("GrantHead:claimP", func(ns *spFairState) {
+				head := ns.q[0]
+				for i := uint8(0); i+1 < ns.qLen; i++ {
+					ns.q[i] = ns.q[i+1]
+				}
+				ns.qLen--
+				ns.q[ns.qLen] = 0
+				ns.pOwner = int8(head)
+				ns.prod[head] = spProdDone
+				if ns.qLen == 0 {
+					ns.extStep = 9
+				} else {
+					ns.extStep = 4
+				}
+			})
+		case 4:
+			emit("GrantNext:claimP->done", func(ns *spFairState) {
+				head := ns.q[0]
+				ns.qLen = 0
+				ns.q[0] = 0
+				ns.pOwner = int8(head)
+				ns.prod[head] = spProdDone
+				ns.extStep = 9
 			})
 		}
 		return nil, true

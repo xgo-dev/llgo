@@ -1,6 +1,9 @@
 package gc_test
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 	threeProdInit := spFairState{
@@ -210,6 +213,12 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		prod:       [3]uint8{spProdYielding, spProdQueued, spProdFastPreChecked},
 		handTarget: spHandWorker, handCount: 1, activeWorkers: 1, workerCap: 1, freeWorker: spWorkerWaking,
 	}
+	// Unbounded intrusive doubly-linked FIFO queue on mState: arrival 1 at
+	// old cap=1 always enqueues in arrival order ahead of later arrival 2.
+	unboundedIntrusiveFIFOInit := spFairState{
+		mode: spModeUnboundedIntrusiveFIFO, multiM: true, np: 1, pOwner: -1, procBOwner: -1, grantM: -1,
+		prod: [3]uint8{spProdWaitingP, spProdArriving, spProdArriving}, qLen: 1, q: [3]uint8{0, 0, 0},
+	}
 
 	for _, cfg := range []struct {
 		name string
@@ -243,6 +252,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"23_UnifiedLock_RotatingIdleP1To2To1PreservesClock", rotatingIdlePStalledInit},
 		{"24_UnifiedLock_AtomicParkWakingSnapshotAtCap", atomicParkWakingInit},
 		{"25_UnifiedLock_SpeculativeXRefusedUnderLock", specSuppressWakePInit},
+		{"26_UnboundedIntrusiveFIFO_NoOverflowBarge", unboundedIntrusiveFIFOInit},
 	} {
 		n, viol, dl, cyc, timedRec := exploreNoProgressCycles(cfg.init, spMutantNone)
 		if viol != "" || dl || cyc || timedRec {
@@ -303,6 +313,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_TwoToOneAcquireClearsClock", rotatingIdlePStalledInit, spMutantTwoToOneAcquireClearsClock, "", false, true, false},
 		{"Mutant_SplitParkWakingScanMissesTransition", atomicParkWakingInit, spMutantSplitParkWakingScanMissesTransition, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 		{"Mutant_WorkerSleepsDuringActiveHandoff", atomicParkWakingInit, spMutantWorkerSleepsDuringActiveHandoff, "", true, false, false},
+		{"Mutant_BoundedRingOverflowLaterArrivalBarges", unboundedIntrusiveFIFOInit, spMutantBoundedRingOverflowLaterArrivalBarges, "FIFO_ORDER_VIOLATION: later=2 served before earlier=1", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc, timedRec := exploreNoProgressCycles(tc.init, tc.mut)
@@ -320,5 +331,35 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 			}
 			t.Logf("%s caught cleanly: states=%d viol=%q dl=%v noProgressCycle=%v timedRecovery=%v", tc.name, n, viol, dl, cyc, timedRec)
 		})
+	}
+}
+
+// TestFormalSinglePCoroEdgeInvariantRejectsLabelBypass proves checkTransitionEdge
+// classifies transitions strictly by typed spEventKind and NEVER exempts an
+// invalid ack edge because of debug label substrings such as "BeforeSTWCheck"
+// or "Timeout".
+func TestFormalSinglePCoroEdgeInvariantRejectsLabelBypass(t *testing.T) {
+	prev := spFairState{
+		mode:       spModeTwoYielderPerRoundAck,
+		multiM:     true,
+		np:         2,
+		pOwner:     4, // speculative X holds procA
+		procBOwner: -1,
+		handCount:  2,
+		prod:       [3]uint8{spProdYielding, spProdYielding, spProdFastTempHold},
+	}
+	next := prev
+	next.handCount = 1 // acked without transitioning any idle P (-1 -> 3)!
+	next.prod[0] = spProdDone
+
+	for _, trickyLabel := range []string{
+		"Worker1:ackBeforeSTWCheck",
+		"Worker1:ackBeforeTimeoutSTWCheck",
+		"STWTimeoutFakeAck",
+	} {
+		viol := checkTransitionEdge(prev, next, spEventNormal, trickyLabel)
+		if viol != fmt.Sprintf("EDGE_ACK_WITHOUT_IDLE_TO_WORKER_P: popped=1 workerPAcq=0 label=%s", trickyLabel) {
+			t.Fatalf("label %q bypassed edge invariant: got %q", trickyLabel, viol)
+		}
 	}
 }

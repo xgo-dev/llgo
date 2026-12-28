@@ -1,9 +1,6 @@
 package gc_test
 
-import (
-	"fmt"
-	"strings"
-)
+import "fmt"
 
 // Model E2: Exhaustive BFS + zero-progress-subgraph Tarjan SCC verification of
 // single-P fair FIFO P-handoff across 13 contention scenarios, grounded in real
@@ -57,7 +54,25 @@ const (
 	spMutantWorkerAcksY0WithoutAcquiringProcB
 	spMutantSplitParkWakingScanMissesTransition
 	spMutantWorkerSleepsDuringActiveHandoff
+	spMutantBoundedRingOverflowLaterArrivalBarges
 )
+
+// spEventKind classifies transition edges structurally so edge invariants NEVER
+// inspect debug label strings (closing any label-substring bypass).
+type spEventKind uint8
+
+const (
+	spEventNormal spEventKind = iota
+	spEventHandoffTimeout
+	spEventSTWCancel
+	spEventTimedRetry250us
+)
+
+type spEdge struct {
+	label string
+	kind  spEventKind
+	next  spFairState
+}
 
 const (
 	spModeThreeProducerBarrier       uint8 = 0
@@ -84,6 +99,7 @@ const (
 	spModeRotatingIdlePStalledGrant  uint8 = 21
 	spModeUnifiedAtomicParkWaking    uint8 = 22
 	spModeUnifiedGrow1To2To1         uint8 = 23
+	spModeUnboundedIntrusiveFIFO     uint8 = 24
 )
 
 const (
@@ -280,6 +296,11 @@ func (s spFairState) checkSafety() string {
 	if s.isTerminal() && s.handCount > 0 {
 		return fmt.Sprintf("UNRESOLVED_HANDOFF_AT_TERMINAL: handCount=%d", s.handCount)
 	}
+	// 9. Non-tautological unbounded intrusive FIFO order invariant: later
+	// arrival 2 must never acquire P ahead of earlier waiting arrival 1.
+	if s.mode == spModeUnboundedIntrusiveFIFO && s.pOwner == 2 && s.prod[1] != spProdDone {
+		return "FIFO_ORDER_VIOLATION: later=2 served before earlier=1"
+	}
 	procAHolders := 0
 	for i := 0; i < 3; i++ {
 		if s.prod[i] == spProdRunning && s.procBOwner != int8(i) {
@@ -314,7 +335,7 @@ func (s spFairState) isTerminal() bool {
 	if s.mode == spModeUnifiedZeroToOneRelease || s.mode == spModeUnifiedShrink2To1To2 ||
 		s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeTwoWorkersOneHandoffGrantA ||
 		s.mode == spModeIneligibleMainNetpollOwner || s.mode == spModeRotatingIdlePStalledGrant ||
-		s.mode == spModeUnifiedGrow1To2To1 {
+		s.mode == spModeUnifiedGrow1To2To1 || s.mode == spModeUnboundedIntrusiveFIFO {
 		return s.extStep == 9
 	}
 	if s.mode == spModeUnifiedAtomicParkWaking {
@@ -432,19 +453,18 @@ func spOnPAcquired(ns *spFairState, id uint8, mut singlePPreemptMutant) {
 }
 
 // checkTransitionEdge enforces direct (prev -> next) transition invariants on
-// every explored edge:
-//  1. Worker handoff ack ownership transition: every non-timeout handoff pop
-//     (next.handCount < prev.handCount) must correspond to strictly ONE valid
-//     P (id < np) transitioning idle (-1) -> worker (3) and strictly ONE
-//     acknowledged yielder (leaving sibling yielders in spProdYielding).
-//  2. Grant-clock 0 -> 1 reset invariant: every 0 -> 1 idle-P transition while
-//     an active grant persists must reset grantClockExpired to false (unless
-//     explicitly modeling the fast-release pre-refresh race caught by mask).
-func checkTransitionEdge(prev, next spFairState, label string) string {
+// every explored edge using strictly typed spEventKind (ZERO string matching on
+// debug labels):
+//  1. Worker handoff ack ownership transition: every non-timeout/non-STW-cancel
+//     handoff pop (next.handCount < prev.handCount) must correspond to strictly
+//     ONE valid P (id < np) transitioning idle (-1) -> worker (3) and strictly
+//     ONE acknowledged yielder (leaving sibling yielders in spProdYielding).
+//  2. Grant-clock 1 -> 0 clear and 0 -> 1 active+fresh start invariant.
+func checkTransitionEdge(prev, next spFairState, kind spEventKind, label string) string {
 	// Edge invariant 1: worker handoff ack ownership transition.
 	if next.handCount < prev.handCount &&
-		!strings.Contains(label, "Timeout") &&
-		!strings.Contains(label, "STW") {
+		kind != spEventHandoffTimeout &&
+		kind != spEventSTWCancel {
 		popped := prev.handCount - next.handCount
 		pAcquiredByWorker := 0
 		if prev.pOwner == -1 && next.pOwner == 3 {
@@ -462,8 +482,8 @@ func checkTransitionEdge(prev, next spFairState, label string) string {
 			return fmt.Sprintf("EDGE_ACK_MULTI_YIELDER: prevYielding=%d nextYielding=%d", prevYielding, nextYielding)
 		}
 	}
-	// Edge invariant 2: 0 -> 1 idle-P transition with active grant MUST reset grantClockExpired,
-	// and 1 -> 0 idle-P transition with active grant MUST clear grantClockActive.
+	// Edge invariant 2: 0 -> 1 idle-P transition with active grant MUST start
+	// grantClockActive and clear grantClockExpired; 1 -> 0 MUST clear grantClockActive.
 	if prev.grantM >= 0 && next.grantM == prev.grantM {
 		if prev.mode == spModeBusyWindowGrant && prev.pOwner == 3 && next.pOwner == -1 && !next.pendingGrantRefr {
 			if next.grantClockExpired {
@@ -510,10 +530,10 @@ func exploreNoProgressCycles(init spFairState, mut singlePPreemptMutant) (states
 		}
 		curKey := cur.progressKey()
 		for _, e := range edges {
-			if ev := checkTransitionEdge(cur, e.next, e.label); ev != "" {
+			if ev := checkTransitionEdge(cur, e.next, e.kind, e.label); ev != "" {
 				return states, ev, false, false, usedTimedRecovery
 			}
-			if strings.HasSuffix(e.label, ":timedRetry250us") {
+			if e.kind == spEventTimedRetry250us {
 				usedTimedRecovery = true
 			}
 			if e.next.progressKey() == curKey {
