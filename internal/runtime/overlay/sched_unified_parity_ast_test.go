@@ -349,7 +349,7 @@ func coroPreemptBranchHasBothChecks(fn *ast.FuncDecl) bool {
 		if !ok || !isSelector(ifs.Cond, "gp", "isCoro") {
 			return true
 		}
-		if astHasCall(ifs.Body, "rtTryYieldPForWaiter") && astHasCall(ifs.Body, "rtScheduleStep") {
+		if astHasCall(ifs.Body, "rtEnableMultiMForce") && astHasCall(ifs.Body, "rtTryYieldPForWaiter") && astHasCall(ifs.Body, "rtScheduleStep") {
 			okBranch = true
 			return false
 		}

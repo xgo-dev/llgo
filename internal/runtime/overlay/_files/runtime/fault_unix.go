@@ -523,11 +523,7 @@ func ehIsTransparentWrapper(wName *byte, wn int, cName *byte, cn int) bool {
 	return false
 }
 
-// ehFrameSymCStr resolves the symbol name for f.ip, preferring .llgo_pcln
-// (which has exact [fnAddr, fnAddr+fnSize) bounds and survives -s -w stripping).
-// On Darwin it falls back to dladdr via ehSymbolCStr; on Linux ehSymbolCStr is
-// a zero-libc stub returning nil, so recover frame-depth classification relies
-// on .llgo_pcln names being present.
+// ehFrameSymCStr resolves f.ip symbol name, preferring .llgo_pcln over dladdr.
 func ehFrameSymCStr(f ehRecoverFrame) (*byte, int) {
 	qpc := f.ip
 	if qpc > 1 {
@@ -540,8 +536,7 @@ func ehFrameSymCStr(f ehRecoverFrame) (*byte, int) {
 	return p, ehCStrLen(p)
 }
 
-// ehStepFP advances one frame upward along the frame-pointer chain, staying
-// strictly within [sp, stopFP].
+// ehStepFP advances one frame upward along the FP chain within [sp, stopFP].
 //
 //go:nosplit
 func ehStepFP(curFP, sp, stopFP uintptr) (ehRecoverFrame, bool) {
@@ -568,10 +563,20 @@ func ehIsTransparentFrame(f ehRecoverFrame, cName *byte, cn int) (bool, *byte, i
 	return ehIsTransparentWrapper(wn, wl, cName, cn), wn, wl
 }
 
-// ehMarkReplacedDeferUnwindSlots propagates recovery from a $deferUnwind slot
-// to the enclosing host panic slot(s) whose panic was replaced (excluding Goexit).
+func ehIsCoroDeferUnwindPC(pc uintptr) bool {
+	if pc == 0 {
+		return false
+	}
+	p, n := ehFrameSymCStr(ehRecoverFrame{ip: pc})
+	return ehIsCoroDeferUnwindName(p, n)
+}
+
 func ehMarkReplacedDeferUnwindSlots(ownerFrame ehRecoverFrame, slot *llgoEHSlot, sp uintptr) {
 	if slot == nil || slot.prevSlot == nil {
+		return
+	}
+	if (slot.flags & ehSlotPanicDeferResume) != 0 {
+		ehMarkReplacedPanicDeferSlots(slot)
 		return
 	}
 	if on, ol := ehFrameSymCStr(ownerFrame); !ehIsCoroDeferUnwindName(on, ol) {

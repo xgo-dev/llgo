@@ -423,11 +423,22 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "preempt.go",
-					"\tif gp.isCoro {\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t\t}\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
-					"\tif gp.isCoro {\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t}\n\t\treturn\n\t}")
+					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t\t}\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
+					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t}\n\t\treturn\n\t}")
 				return model, f
 			},
-			wantMatch: "preemptPoll must service P-yield tickets and single-M rtScheduleStep inside its gp.isCoro branch",
+			wantMatch: "preemptPoll must promote multi-M via rtEnableMultiMForce, service P-yield tickets, and keep single-M rtScheduleStep fallback inside its gp.isCoro branch",
+		},
+		{
+			name: "Mutant_PreemptPollOmitsMultiMPromoteForCoro",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t\t}\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
+					"\tif gp.isCoro {\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t\t}\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}")
+				return model, f
+			},
+			wantMatch: "preemptPoll must promote multi-M via rtEnableMultiMForce",
 		},
 		{
 			name: "Mutant_GoreadyModeEnqueuesCoroGDirectly",
@@ -518,11 +529,52 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "eh_dwarf.go",
-					"return ehWrapPanicDeferSuspend(e, savedGoexit)",
+					"return ehWrapPanicDeferSuspend(e, savedGoexit, ownerPC, ownerFP, callerSlotFP)",
 					"return false")
 				return model, f
 			},
 			wantMatch: "eh_dwarf.go:ehEndCatch must wrap suspended unrecovered panic defers via ehWrapPanicDeferSuspend",
+		},
+		{
+			name: "Mutant_EndCatchOmitsEntrySuspGuard",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				f["eh_dwarf.go"] = strings.ReplaceAll(f["eh_dwarf.go"], " && gTLS.suspFrame != entrySusp", "")
+				f["eh_dwarf.go"] = strings.ReplaceAll(f["eh_dwarf.go"], ", entrySusp := s.ownerFP, s.ownerPC, s.entrySusp", " := s.ownerFP, s.ownerPC")
+				return model, f
+			},
+			wantMatch: "eh_dwarf.go:ehEndCatch must guard wrapping against pre-existing entrySusp",
+		},
+		{
+			name: "Mutant_RecoverOmitsSuspendedPanicDeferSlots",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "fault_unix.go", "ehMarkReplacedPanicDeferSlots(slot)", "")
+				return model, f
+			},
+			wantMatch: "ehMarkReplacedDeferUnwindSlots must propagate recovery across suspended rtPanicDeferFrame",
+		},
+		{
+			name: "Mutant_CoroExitClobbersDonatedLockedThread",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pull.go",
+					"\t\trtCoroCheckLock(c, mp, doneGP)\n\t\tdoneGP.lockedCount = 0",
+					"\t\trtCoroCheckLock(c, mp, doneGP)\n\t\tmp.lockedThread -= int32(doneGP.lockedCount)\n\t\tdoneGP.lockedCount = 0")
+				return model, f
+			},
+			wantMatch: "rtCoroStepOnce must not subtract doneGP.lockedCount from caller's donated mp.lockedThread",
+		},
+		{
+			name: "Mutant_CoroThreadLockStateOmitsPerGCBDepth",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pull.go",
+					"cbDepth := rtCoroCallbackDepth(mp, rootG)",
+					"var cbDepth uintptr")
+				return model, f
+			},
+			wantMatch: "rtCoroThreadLockState must compute per-logical-G callback depth",
 		},
 		{
 			name: "Mutant_LockOSThreadMigratesCoroG",

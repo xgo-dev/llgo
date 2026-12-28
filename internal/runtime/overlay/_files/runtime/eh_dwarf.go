@@ -67,13 +67,13 @@ type llgoEHSlot struct {
 	prevSlot     *llgoEHSlot
 	savedGoexit  *llgoUnwindException
 	ownerFP      uintptr
+	ownerPC      uintptr
+	entrySusp    unsafe.Pointer
 	goexitActive uint32
 	flags        uint32
 }
 
-// gInFlightPanic heads the chain of live exception objects across
-// _Unwind_RaiseException and nested panic/defer unwinds so GC never sweeps
-// an outer or inner ex / ex.panicVal before its landingpad completes.
+// gInFlightPanic anchors live exceptions across unwinds for GC scanning.
 var (
 	rtEHLock       rtMutex
 	gInFlightPanic *llgoUnwindException
@@ -373,19 +373,20 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 	if !ehIsGoException(ex) {
 		if curSlot != s {
 			s.prevSlot, s.prevPanic = curSlot, curPanic
-			s.ex, s.savedGoexit, s.ownerFP, s.goexitActive, s.flags = nil, nil, 0, 0, 0
+			s.ex, s.savedGoexit, s.ownerFP, s.ownerPC, s.entrySusp, s.goexitActive, s.flags = nil, nil, 0, 0, gTLS.suspFrame, 0, 0
 			mp.ehSlot, mp.ehPanic = slot, nil
 		}
 		return
 	}
 	e := (*llgoUnwindException)(ex)
 	if curSlot != s {
-		var ownerFP uintptr
+		var ownerFP, ownerPC uintptr
 		if myFP := uintptr(ehLLVMFrameAddress(0)); myFP != 0 {
 			ownerFP = *(*uintptr)(unsafe.Pointer(myFP))
+			ownerPC = *(*uintptr)(unsafe.Pointer(myFP + unsafe.Sizeof(uintptr(0))))
 		}
 		s.prevSlot, s.prevPanic = curSlot, curPanic
-		s.ex, s.savedGoexit, s.ownerFP, s.goexitActive, s.flags = e, nil, ownerFP, 0, 0
+		s.ex, s.savedGoexit, s.ownerFP, s.ownerPC, s.entrySusp, s.goexitActive, s.flags = e, nil, ownerFP, ownerPC, gTLS.suspFrame, 0, 0
 		if e != nil && e.isGoexit != 0 {
 			s.goexitActive, s.savedGoexit = 1, e
 		}
@@ -439,17 +440,20 @@ func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 func ehEndCatch(slot unsafe.Pointer) bool {
 	s := (*llgoEHSlot)(slot)
 	e, prevPanic, prevSlot, goexitActive, savedGoexit := s.ex, s.prevPanic, s.prevSlot, s.goexitActive, s.savedGoexit
-
+	ownerFP, ownerPC, entrySusp := s.ownerFP, s.ownerPC, s.entrySusp
+	var callerSlotFP uintptr
+	if prevSlot != nil {
+		callerSlotFP = prevSlot.ownerFP
+	}
 	if mp := gTLS.m; mp != nil {
 		if mp.ehSlot == slot {
 			mp.ehSlot = unsafe.Pointer(prevSlot)
 		}
 		mp.ehPanic = unsafe.Pointer(prevPanic)
 	}
-	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.ownerFP, s.goexitActive, s.flags = nil, nil, nil, nil, 0, 0, 0
+	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.ownerFP, s.ownerPC, s.entrySusp, s.goexitActive, s.flags = nil, nil, nil, nil, 0, 0, nil, 0, 0
 
-	// If a defer suspended during Goexit unwind, wrap tls.suspFrame in goexitDeferResume.
-	if gTLS.suspFrame != nil && (goexitActive != 0 || (e != nil && e.isGoexit != 0)) {
+	if gTLS.suspFrame != nil && gTLS.suspFrame != entrySusp && (goexitActive != 0 || (e != nil && e.isGoexit != 0)) {
 		if savedGoexit != nil && savedGoexit != e {
 			ehUnlinkInFlight(savedGoexit)
 		}
@@ -457,17 +461,13 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 			ehUnlinkInFlight(e)
 		}
 		wrap := (*coroFrameHeader)(coroAllocFrame(unsafe.Sizeof(coroFrameHeader{})))
-		wrap.child = gTLS.suspFrame
-		wrap.resume = rtResumeCodePtr(goexitDeferResume)
-		wrap.state = 1
-		wrap.flags = cframeFlagCFrame
+		wrap.child, wrap.resume, wrap.state, wrap.flags = gTLS.suspFrame, rtResumeCodePtr(goexitDeferResume), 1, cframeFlagCFrame
 		gTLS.suspFrame = unsafe.Pointer(wrap)
 		return true
 	}
 
-	// If a defer suspended during an unrecovered panic, wrap tls.suspFrame in panicDeferResume.
-	if gTLS.suspFrame != nil && e != nil && e.recovered == 0 && e.coroPause == 0 {
-		return ehWrapPanicDeferSuspend(e, savedGoexit)
+	if gTLS.suspFrame != nil && gTLS.suspFrame != entrySusp && e != nil && e.recovered == 0 && e.coroPause == 0 {
+		return ehWrapPanicDeferSuspend(e, savedGoexit, ownerPC, ownerFP, callerSlotFP)
 	}
 
 	// Non-root panic/Goexit paused by rtStepGResume: keep e in gInFlightPanic.

@@ -402,8 +402,20 @@ func ehWinFindSlotFrame(st *ehWinRecoverState, startIdx int, slot *llgoEHSlot) i
 	return -1
 }
 
+func ehIsCoroDeferUnwindPC(pc uintptr) bool {
+	if pc == 0 {
+		return false
+	}
+	p, n := ehWinFrameSym(ehWinRecoverFrame{ip: pc})
+	return ehWinIsCoroDeferUnwind(p, n)
+}
+
 func ehWinMarkReplacedDeferUnwindSlots(st *ehWinRecoverState, ownerIdx int, slot *llgoEHSlot) {
 	if slot == nil || slot.prevSlot == nil || ownerIdx < 0 || ownerIdx >= st.count {
+		return
+	}
+	if (slot.flags & ehSlotPanicDeferResume) != 0 {
+		ehMarkReplacedPanicDeferSlots(slot)
 		return
 	}
 	if on, ol := ehWinFrameSym(*ehWinRecoverFrameAt(st, ownerIdx)); !ehWinIsCoroDeferUnwind(on, ol) {

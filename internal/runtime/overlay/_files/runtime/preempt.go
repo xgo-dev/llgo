@@ -374,6 +374,9 @@ func rtPreemptCheck() bool {
 	}
 	rtStatIncPreemptCheck()
 	if gp.isCoro {
+		if rtMultiM == 0 && osSupportsThreads() {
+			rtEnableMultiMForce()
+		}
 		if rtMultiM != 0 {
 			if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
 				rtEnsurePForGo(mp)
@@ -479,6 +482,9 @@ func preemptPoll() {
 		return
 	}
 	if gp.isCoro {
+		if rtMultiM == 0 && osSupportsThreads() {
+			rtEnableMultiMForce()
+		}
 		if rtMultiM != 0 {
 			if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
 				rtEnsurePForGo(mp)

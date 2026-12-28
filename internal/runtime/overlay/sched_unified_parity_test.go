@@ -442,6 +442,14 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		if idents["gFlagGoexitPending"] {
 			errs = append(errs, "rtCoroStepOnce must not kill c.gp on gFlagGoexitPending while live suspFrame exists (use gFlagGoexitForceKill only)")
 		}
+		if sels["lockedThread"] {
+			errs = append(errs, "rtCoroStepOnce must not subtract doneGP.lockedCount from caller's donated mp.lockedThread")
+		}
+	})
+	checkFunc("rtCoroThreadLockState", func(idents, sels, calls map[string]bool) {
+		if !calls["rtCoroLogicalRootG"] || !calls["rtCoroCallbackDepth"] {
+			errs = append(errs, "rtCoroThreadLockState must compute per-logical-G callback depth via rtCoroLogicalRootG and rtCoroCallbackDepth")
+		}
 	})
 	for _, fnName := range []string{"rtCoroRunInitial", "rtCoroRunResume"} {
 		checkFunc(fnName, func(idents, sels, calls map[string]bool) {
@@ -510,8 +518,33 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		fn := fileFuncs[key]
 		if fn == nil || !astHasCall(fn.Body, "ehWrapPanicDeferSuspend") {
 			errs = append(errs, fmt.Sprintf("%s must wrap suspended unrecovered panic defers via ehWrapPanicDeferSuspend", key))
+			continue
+		}
+		guardedByEntrySusp := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			ifs, ok := n.(*ast.IfStmt)
+			if !ok || !astHasCall(ifs.Body, "ehWrapPanicDeferSuspend") {
+				return true
+			}
+			ast.Inspect(ifs.Cond, func(cn ast.Node) bool {
+				be, ok := cn.(*ast.BinaryExpr)
+				if ok && be.Op == token.NEQ && isSelector(be.X, "gTLS", "suspFrame") && isIdent(be.Y, "entrySusp") {
+					guardedByEntrySusp = true
+					return false
+				}
+				return true
+			})
+			return true
+		})
+		if !guardedByEntrySusp {
+			errs = append(errs, fmt.Sprintf("%s must guard wrapping against pre-existing entrySusp", key))
 		}
 	}
+	checkFunc("ehMarkReplacedDeferUnwindSlots", func(idents, sels, calls map[string]bool) {
+		if !calls["ehMarkReplacedPanicDeferSlots"] {
+			errs = append(errs, "ehMarkReplacedDeferUnwindSlots must propagate recovery across suspended rtPanicDeferFrame via ehMarkReplacedPanicDeferSlots")
+		}
+	})
 	checkFunc("LockOSThread", func(idents, sels, calls map[string]bool) {
 		fn := funcs["LockOSThread"]
 		guardsCoro := false
@@ -553,7 +586,7 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	for _, fnName := range []string{"rtPreemptCheck", "preemptPoll"} {
 		checkFunc(fnName, func(idents, sels, calls map[string]bool) {
 			if !calls["rtReleasePIdle"] || !coroPreemptBranchHasBothChecks(funcs[fnName]) {
-				errs = append(errs, fmt.Sprintf("%s must service P-yield tickets and single-M rtScheduleStep inside its gp.isCoro branch", fnName))
+				errs = append(errs, fmt.Sprintf("%s must promote multi-M via rtEnableMultiMForce, service P-yield tickets, and keep single-M rtScheduleStep fallback inside its gp.isCoro branch", fnName))
 			}
 		})
 	}

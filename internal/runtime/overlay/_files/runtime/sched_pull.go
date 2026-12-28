@@ -52,6 +52,7 @@ type coro struct {
 	gp             *g
 	caller         *g
 	lockM          *mState
+	lockInt        uintptr
 	lockThread     int32
 	waitDone       uint32
 	coroWaitActive uint32
@@ -65,9 +66,60 @@ type coroSwitchWaitFrame struct {
 }
 
 //go:nosplit
-func rtCoroCheckLock(c *coro, mp *mState) {
-	if c.lockM != nil || (mp != nil && (mp.lockedThread != 0 || mp.id < 0)) {
-		if mp != c.lockM || mp.lockedThread != c.lockThread {
+func rtCoroLogicalRootG(gp *g) *g {
+	for steps := 0; steps < 64 && gp != nil && gp.isCoro; steps++ {
+		c := (*rtGAlloc)(unsafe.Pointer(gp)).coroOwner
+		if c == nil || c.caller == nil {
+			break
+		}
+		gp = c.caller
+	}
+	return gp
+}
+
+//go:nosplit
+func rtCoroCallbackDepth(mp *mState, rootG *g) uintptr {
+	if mp == nil || mp.cbStack == nil || rootG == nil {
+		return 0
+	}
+	st := (*rtCBStack)(mp.cbStack)
+	var depth uintptr
+	for i := st.depth; i > 0; i-- {
+		f := cbStackAt(st, i-1)
+		fg := (*g)(f.curG)
+		if fg != nil && rtCoroLogicalRootG(fg) != rootG {
+			break
+		}
+		if fg == nil && rootG.role != gRoleForeignExt {
+			break
+		}
+		depth++
+	}
+	return depth
+}
+
+//go:nosplit
+func rtCoroThreadLockState(mp *mState, cur *g) (lockM *mState, lockExt int32, lockInt uintptr) {
+	if mp == nil || cur == nil {
+		return nil, 0, 0
+	}
+	rootG := rtCoroLogicalRootG(cur)
+	cbDepth := rtCoroCallbackDepth(mp, rootG)
+	extHeld := rootG.lockedCount != 0 || cur.lockedCount != 0
+	if rootG.role == gRoleForeignExt && cbDepth == 0 {
+		cbDepth = 1
+	}
+	if !extHeld && cbDepth == 0 {
+		return nil, 0, 0
+	}
+	return mp, mp.lockedThread, cbDepth
+}
+
+//go:nosplit
+func rtCoroCheckLock(c *coro, mp *mState, cur *g) {
+	lockM, lockExt, lockInt := rtCoroThreadLockState(mp, cur)
+	if c.lockM != nil || lockM != nil {
+		if lockM != c.lockM || lockExt != c.lockThread || lockInt != c.lockInt {
 			rtFatalWrite("fatal error: coro: OS thread locking must match locking at coroutine creation\n")
 			osExit(2)
 		}
@@ -77,9 +129,9 @@ func rtCoroCheckLock(c *coro, mp *mState) {
 func newcoro(f func(*coro)) *coro {
 	c := (*coro)(rtAllocZeroed(unsafe.Sizeof(coro{})))
 	c.fn = f
-	if mp := gTLS.m; mp != nil && (mp.lockedThread != 0 || mp.id < 0) {
-		c.lockM = mp
-		c.lockThread = mp.lockedThread
+	t := &gTLS
+	if mp := t.m; mp != nil {
+		c.lockM, c.lockThread, c.lockInt = rtCoroThreadLockState(mp, rtResolveCurrentG(t, mp))
 	}
 	gp := rtAllocG()
 	gp.isCoro = true
@@ -328,15 +380,11 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 	t.closureCtx = prevClosureCtx
 	ehRestore(prevEHPanic, prevEHSlot)
 	if doneGP != nil {
-		rtCoroCheckLock(c, mp)
-		if doneGP.lockedCount > 0 {
-			if mp.lockedThread >= int32(doneGP.lockedCount) {
-				mp.lockedThread -= int32(doneGP.lockedCount)
-			} else {
-				mp.lockedThread = 0
-			}
-			doneGP.lockedCount = 0
-		}
+		// rtCoroCheckLock already verified mp.lockedThread == c.lockThread (net
+		// zero lock delta across producer execution); never subtract doneGP.lockedCount
+		// from mp.lockedThread or a caller's donated LockOSThread would be clobbered.
+		rtCoroCheckLock(c, mp, doneGP)
+		doneGP.lockedCount = 0
 		rtFreeGOnM(mp, doneGP)
 	}
 }
@@ -470,7 +518,7 @@ func coroswitch(c *coro) {
 
 	// Producer (inside c.gp) explicitly yielding back to caller.
 	if cur == c.gp {
-		rtCoroCheckLock(c, mp)
+		rtCoroCheckLock(c, mp, cur)
 		c.switched = true
 		gopark(waitReasonCoroutine)
 		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
@@ -481,7 +529,7 @@ func coroswitch(c *coro) {
 	if c.done {
 		return
 	}
-	rtCoroCheckLock(c, mp)
+	rtCoroCheckLock(c, mp, cur)
 	if rtCoroDrive(c, cur, mp, t) == coroSuspended {
 		pc := rtCoroSwitchWaitResumePC
 		if pc == 0 {

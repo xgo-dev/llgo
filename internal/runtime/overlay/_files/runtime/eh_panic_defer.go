@@ -12,15 +12,18 @@ import "unsafe"
 const ehSlotPanicDeferResume uint32 = 1
 
 type rtPanicDeferFrame struct {
-	hdr        coroFrameHeader
-	ex         *llgoUnwindException
-	slot       llgoEHSlot
-	lastStatus int32
+	hdr          coroFrameHeader
+	ex           *llgoUnwindException
+	slot         llgoEHSlot
+	catchPC      uintptr // caller PC of ehEnterLpad/ehEndCatch that wrapped this frame
+	ownerFP      uintptr // original llgoEHSlot.ownerFP of that catch frame
+	callerSlotFP uintptr // original prevSlot.ownerFP (enclosing host slot being replaced)
+	lastStatus   int32
 }
 
 //go:nosplit
 //go:nowritebarrierrec
-func ehWrapPanicDeferSuspend(e, savedGoexit *llgoUnwindException) bool {
+func ehWrapPanicDeferSuspend(e, savedGoexit *llgoUnwindException, catchPC, ownerFP, callerSlotFP uintptr) bool {
 	if savedGoexit != nil && savedGoexit != e {
 		ehUnlinkInFlight(savedGoexit)
 	}
@@ -30,8 +33,42 @@ func ehWrapPanicDeferSuspend(e, savedGoexit *llgoUnwindException) bool {
 	wrap.hdr.state = coroSuspended
 	wrap.hdr.flags = cframeFlagCFrame | cframeFlagCursorBarrier
 	wrap.ex = e
+	wrap.catchPC = catchPC
+	wrap.ownerFP = ownerFP
+	wrap.callerSlotFP = callerSlotFP
 	gTLS.suspFrame = unsafe.Pointer(wrap)
 	return true
+}
+
+// ehMarkReplacedPanicDeferSlots propagates recovery from a resumed
+// $deferUnwind rtPanicDeferFrame slot to the enclosing host panic slot whose
+// panic it replaced, stopping before Goexit or any non-host outer frame.
+func ehMarkReplacedPanicDeferSlots(slot *llgoEHSlot) {
+	cur := slot
+	for steps := 0; steps < 64 && cur != nil && (cur.flags&ehSlotPanicDeferResume) != 0; steps++ {
+		w := (*rtPanicDeferFrame)(unsafe.Add(unsafe.Pointer(cur), -int(unsafe.Offsetof(rtPanicDeferFrame{}.slot))))
+		if !ehIsCoroDeferUnwindPC(w.catchPC) {
+			return
+		}
+		prev := cur.prevSlot
+		if prev == nil || prev.goexitActive != 0 || (prev.ex != nil && prev.ex.isGoexit != 0) {
+			return
+		}
+		var prevOwnerFP uintptr
+		if (prev.flags & ehSlotPanicDeferResume) != 0 {
+			pw := (*rtPanicDeferFrame)(unsafe.Add(unsafe.Pointer(prev), -int(unsafe.Offsetof(rtPanicDeferFrame{}.slot))))
+			prevOwnerFP = pw.ownerFP
+		} else {
+			prevOwnerFP = prev.ownerFP
+		}
+		if w.callerSlotFP == 0 || prevOwnerFP != w.callerSlotFP {
+			return
+		}
+		if prev.ex != nil {
+			prev.ex.recovered = 1
+		}
+		cur = prev
+	}
 }
 
 // ehPopSlotPreserveEx pops slot from mp.ehSlot without unlinking slot.ex so
@@ -46,7 +83,7 @@ func ehPopSlotPreserveEx(slot *llgoEHSlot) {
 		}
 		mp.ehPanic = unsafe.Pointer(slot.prevPanic)
 	}
-	slot.ex, slot.prevPanic, slot.prevSlot, slot.savedGoexit, slot.ownerFP, slot.goexitActive, slot.flags = nil, nil, nil, nil, 0, 0, 0
+	slot.ex, slot.prevPanic, slot.prevSlot, slot.savedGoexit, slot.ownerFP, slot.ownerPC, slot.entrySusp, slot.goexitActive, slot.flags = nil, nil, nil, nil, 0, 0, nil, 0, 0
 }
 
 // ehPanicDeferCleanup runs via defer inside panicDeferRunChild if the resumed
@@ -77,7 +114,7 @@ func ehPanicDeferCleanup(wrap *rtPanicDeferFrame) {
 			}
 		}
 	}
-	slot.ex, slot.prevPanic, slot.prevSlot, slot.savedGoexit, slot.ownerFP, slot.goexitActive, slot.flags = nil, nil, nil, nil, 0, 0, 0
+	slot.ex, slot.prevPanic, slot.prevSlot, slot.savedGoexit, slot.ownerFP, slot.ownerPC, slot.entrySusp, slot.goexitActive, slot.flags = nil, nil, nil, nil, 0, 0, nil, 0, 0
 	if wrap.hdr.child != nil {
 		child := wrap.hdr.child
 		wrap.hdr.child = nil
