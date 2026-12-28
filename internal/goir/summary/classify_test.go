@@ -14,7 +14,6 @@ func TestReflectValueCallEnablesTypeLinks(t *testing.T) {
 		"(*reflect.Value).CallSlice",
 		"(reflect.Value).call",
 		"(*reflect.Value).call",
-		"runtime.reflectcall",
 	} {
 		if !summary.IsReflectTypeLinksSym(sym) {
 			t.Errorf("IsReflectTypeLinksSym(%q) = false, want true", sym)
@@ -27,5 +26,8 @@ func TestReflectValueCallEnablesTypeLinks(t *testing.T) {
 		if fs.UsesDirectTypeLinks {
 			t.Errorf("RecordReflectTypeCapRef(%q) must not set UsesDirectTypeLinks", sym)
 		}
+	}
+	if summary.IsReflectTypeLinksSym("runtime.reflectcall") {
+		t.Error("IsReflectTypeLinksSym(runtime.reflectcall) = true, want false so fmt/reflect.valueInterface strips typelinks")
 	}
 }

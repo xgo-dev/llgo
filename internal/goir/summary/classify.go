@@ -95,8 +95,7 @@ func IsReflectTypeLinksSym(sym string) bool {
 		"(reflect.Value).CallSlice",
 		"(*reflect.Value).CallSlice",
 		"(reflect.Value).call",
-		"(*reflect.Value).call",
-		"runtime.reflectcall":
+		"(*reflect.Value).call":
 		return true
 	}
 	return false

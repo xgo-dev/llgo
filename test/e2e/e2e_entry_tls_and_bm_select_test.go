@@ -5,6 +5,7 @@ import (
 	"context"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -101,7 +102,11 @@ func main() {
 			writeTestFile(t, workDir, "go.mod", "module example.com/zeroimportalloc\n\ngo 1.24\n")
 			writeTestFile(t, workDir, "main.go", mainSrc)
 
-			binPath := filepath.Join(workDir, "prog")
+			binName := "prog"
+			if runtime.GOOS == "windows" {
+				binName += ".exe"
+			}
+			binPath := filepath.Join(workDir, binName)
 			llgoBuild(t, buildOpts{
 				Dir:    workDir,
 				Output: binPath,
