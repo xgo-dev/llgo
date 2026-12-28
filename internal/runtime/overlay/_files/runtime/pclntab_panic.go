@@ -191,15 +191,22 @@ func rtSplicePanicStack(curPCs, curEntries []uintptr) ([]uintptr, []uintptr) {
 			prefixEnd = ci
 		}
 	}
+	if prefixEnd < 0 && ci < curN-1 && pi < panN-1 {
+		// Common suffix matched (e.g. coroutine rethrow resuming both frames
+		// through the same runtime.rtCallResume indirect callsite): splice
+		// immediately before the first shared caller.
+		prefixEnd = ci + 1
+	}
 	if prefixEnd < 0 {
-		// Fallback: scan upward from ci for the first frame whose function entry
-		// appears in the panic stack (handles rare bottom-frame mismatches).
-		for i := curN - 1; i >= 0 && prefixEnd < 0; i-- {
+		// Fallback: scan from the innermost frame for the first frame whose
+		// function entry appears in the panic stack (handles rare bottom-frame
+		// mismatches without retaining scheduler frames before panPCs).
+		for i := 0; i < curN && prefixEnd < 0; i++ {
 			ce := rtFuncEntryForPC(curPCs[i], curEntries[i])
 			if ce == 0 {
 				continue
 			}
-			for j := panN - 1; j >= 0; j-- {
+			for j := 0; j < panN; j++ {
 				if rtFuncEntryForPC(panPCs[j], panEntries[j]) == ce {
 					prefixEnd = i
 					break
@@ -211,13 +218,15 @@ func rtSplicePanicStack(curPCs, curEntries []uintptr) ([]uintptr, []uintptr) {
 		return curPCs[:curN], curEntries[:curN]
 	}
 
-	// Strip immediately preceding $deferUnwind / $resumeUnwind helper frames.
+	// Strip immediately preceding $deferUnwind / $resumeUnwind helper frames
+	// and scheduler trampoline frames so runtime.Stack does not truncate at a
+	// scheduler boundary before reaching the spliced panic origin.
 	for prefixEnd > 0 {
 		q := curPCs[prefixEnd-1]
 		if q > 1 {
 			q--
 		}
-		if e := rtPCLNFindEntry(q); e != nil && e.flags&pclnFlagSkip != 0 {
+		if e := rtPCLNFindEntry(q); e != nil && (e.flags&pclnFlagSkip != 0 || rtIsSchedBoundaryFunc(rtPCLNEntryName(e))) {
 			prefixEnd--
 			continue
 		}

@@ -229,6 +229,7 @@ func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 		ehBufEquals(buf, n, "runtime.rtCapturePanicStack") ||
 		ehBufEquals(buf, n, "__llgo_rt_capture_panic_stack") ||
 		ehBufEquals(buf, n, "runtime.rtRuntimeErrorPanic") ||
+		ehBufEquals(buf, n, "runtime.rtRangeFuncPanic") ||
 		ehBufEquals(buf, n, "runtime.checkNil") ||
 		ehBufEquals(buf, n, "runtime.checkBounds") ||
 		ehBufEquals(buf, n, "runtime.checkSliceBounds") ||

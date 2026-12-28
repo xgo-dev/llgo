@@ -78,6 +78,26 @@ func TestRuntimeSetFinalizerAssignableArgumentTypes(t *testing.T) {
 			},
 		},
 		{
+			name: "empty interface with hidden sret scalar array result",
+			register: func(done chan<- int, value int) {
+				p := &finalizerAssignableValue{value: value, keep: new(int)}
+				runtime.SetFinalizer(p, func(v any) (unused [9]byte) {
+					done <- v.(*finalizerAssignableValue).value
+					return
+				})
+			},
+		},
+		{
+			name: "empty interface with large aggregate result",
+			register: func(done chan<- int, value int) {
+				p := &finalizerAssignableValue{value: value, keep: new(int)}
+				runtime.SetFinalizer(p, func(v any) (unused [10]int64) {
+					done <- v.(*finalizerAssignableValue).value
+					return
+				})
+			},
+		},
+		{
 			name: "implemented interface",
 			register: func(done chan<- int, value int) {
 				p := &finalizerInterfaceValue{value: value, keep: new(int)}

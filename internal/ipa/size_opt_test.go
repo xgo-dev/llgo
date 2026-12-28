@@ -460,3 +460,80 @@ func TestLiveDefinedFuncsValueMaySuspendAndDerivedOverlay(t *testing.T) {
 		t.Fatalf("FuncFactsFromDerived mismatch: %+v", df)
 	}
 }
+
+func TestAnalyzeNoReturnTrapsDoNotPropagateMaySuspend(t *testing.T) {
+	salt := sha256.Sum256([]byte("noreturn-trap-nosuspend"))
+	mainSum := &goir.RawSummary{
+		PkgPath: "main",
+		Reach:   &goir.ReachSummary{InitPure: true, Imports: []string{"runtime", "internal/runtime/maps"}},
+		Funcs: []goir.FuncSummary{
+			{
+				Sym:         "main.main",
+				IsRoot:      true,
+				DirectCalls: []string{"main.rangeYield", "main.mapCheck"},
+			},
+			{
+				Sym:         "main.rangeYield",
+				DirectCalls: []string{"runtime.rtRangeFuncPanic"},
+			},
+			{
+				Sym:         "main.mapCheck",
+				DirectCalls: []string{"internal/runtime/maps.fatal"},
+			},
+		},
+	}
+	rtSum := &goir.RawSummary{
+		PkgPath: "runtime",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs: []goir.FuncSummary{
+			{
+				Sym:           "runtime.rtRangeFuncPanic",
+				LocalMayPanic: true,
+				DirectCalls:   []string{"runtime.gopanic"},
+			},
+			{
+				Sym:           "runtime.gopanic",
+				LocalMayPanic: true,
+				DirectCalls:   []string{"C._Unwind_ForcedUnwind"},
+			},
+		},
+	}
+	mapsSum := &goir.RawSummary{
+		PkgPath: "internal/runtime/maps",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs: []goir.FuncSummary{
+			{
+				Sym:         "internal/runtime/maps.fatal",
+				DirectCalls: []string{"C.abort"},
+			},
+		},
+	}
+
+	pf := Analyze([]*goir.RawSummary{mainSum, rtSum, mapsSum}, PlanOptions{EntryID: "main", BuildConfigSalt: salt})
+
+	for _, tc := range []struct {
+		sym     string
+		wantPan bool
+	}{
+		{"main.rangeYield", true},
+		{"main.mapCheck", false},
+		{"main.main", true},
+	} {
+		ff := pf.Func(tc.sym)
+		if !ff.Reachable() {
+			t.Fatalf("%s must be reachable", tc.sym)
+		}
+		if ff.MaySuspend() {
+			t.Fatalf("%s must not inherit MaySuspend from noreturn trap", tc.sym)
+		}
+		if !ff.MaySafepoint() {
+			t.Fatalf("%s must keep MaySafepoint=true across noreturn trap call", tc.sym)
+		}
+		if ff.MayPanic() != tc.wantPan {
+			t.Fatalf("%s MayPanic = %v, want %v", tc.sym, ff.MayPanic(), tc.wantPan)
+		}
+	}
+	if !pf.Func("runtime.rtRangeFuncPanic").Reachable() || !pf.Func("internal/runtime/maps.fatal").Reachable() {
+		t.Fatal("noreturn traps must remain reachable for linking")
+	}
+}

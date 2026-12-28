@@ -478,6 +478,7 @@ func rtFuncTypeResultInfo(ft *rtABIFuncType) (useSRet bool, totalBytes uintptr, 
 	const maxScalarAggBytes uintptr = 64
 	var curOff uintptr
 	var maxAlign uintptr = 1
+	var totalInts, totalFloats int
 	for i := 0; i < nOut; i++ {
 		rt := *(**rtABIType)(unsafe.Add(unsafe.Pointer(ft), off+uintptr(i)*unsafe.Sizeof(uintptr(0))))
 		if rt == nil {
@@ -499,9 +500,17 @@ func rtFuncTypeResultInfo(ft *rtABIFuncType) (useSRet bool, totalBytes uintptr, 
 		}
 		curOff = (curOff + al - 1) &^ (al - 1)
 		curOff += rt.size
+		if !useSRet {
+			li, lf := rtFinCountLLVMScalarLeaves(rt)
+			totalInts += li
+			totalFloats += lf
+		}
 	}
 	totalBytes = (curOff + maxAlign - 1) &^ (maxAlign - 1)
 	if nOut >= 2 && totalBytes > maxScalarAggBytes {
+		useSRet = true
+	}
+	if !useSRet && rtFinUsesHiddenSRet(totalInts, totalFloats) {
 		useSRet = true
 	}
 	return useSRet, totalBytes, hasPtrs
@@ -599,8 +608,8 @@ func SetFinalizer(obj any, finalizer any) {
 	var outSRetBytes uintptr
 	if outSRet {
 		outSRetBytes = outBytes
-		if outSRetBytes == 0 {
-			outSRetBytes = 1
+		if outSRetBytes < 72 {
+			outSRetBytes = 72
 		}
 	}
 

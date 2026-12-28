@@ -259,6 +259,7 @@ var symTable = map[string]SymAttr{
 	"runtime.unwindForcedUnwind":      AttrDirectPanic,
 	"runtime.unwindBacktrace":         AttrDirectPanic,
 	"runtime.rtRuntimeErrorPanic":     AttrDirectPanic | AttrNoReturn | AttrCold,
+	"runtime.rtRangeFuncPanic":        AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
 	"runtime.rtPanicTypeAssertion":    AttrDirectPanic | AttrNoReturn | AttrCold,
 	"runtime.checkBounds":             AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
 	"runtime.checkSliceBounds":        AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,

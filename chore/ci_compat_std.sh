@@ -249,6 +249,13 @@ START_TS="$(date +%s)"
 echo "==> [compat-std] mode=${MODE} shard=${SHARD}/${SHARDS} pkgs=${#SHARD_PKGS[@]}/${#ELIGIBLE_PKGS[@]} multicore=${WITH_MULTICORE} demos=${WITH_DEMOS}"
 echo "==> [compat-std] llgo=${LLGO_NATIVE} cache=${CACHE_NATIVE}"
 
+# Ensure third-party modules declared in test/go.mod (e.g. golang.org/x/sys for
+# Linux test/go cases) are present in GOMODCACHE before llgo test loads them.
+(
+  cd "$REPO_ROOT/test"
+  go mod download
+)
+
 PKG_SEC=0
 if [[ "${#SHARD_PKGS[@]}" -gt 0 ]]; then
   T0="$(date +%s)"

@@ -129,6 +129,13 @@ func (a *analyzeState) propagateCallFacts() {
 			if callee == "" || isPureStdIntrinsic(callee) {
 				continue
 			}
+			if goir.IsNoReturnTrapSym(callee) {
+				sp = true
+				if goir.IsDirectPanicTrapSym(callee) {
+					pan = true
+				}
+				continue
+			}
 			if cid, ok := funcID[callee]; ok {
 				revDeg[cid]++
 			} else if isArchSIMDIntrinsic(callee) {
@@ -227,7 +234,7 @@ func (a *analyzeState) propagateCallFacts() {
 		}
 		isShared := a.effectiveSharedStd[rec.pkgPath]
 		for _, callee := range fs.DirectCalls {
-			if callee == "" || isPureStdIntrinsic(callee) {
+			if callee == "" || isPureStdIntrinsic(callee) || goir.IsNoReturnTrapSym(callee) {
 				continue
 			}
 			if cid, ok := funcID[callee]; ok {
