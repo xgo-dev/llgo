@@ -261,7 +261,7 @@ func netpollFinishDarwinMany(kq, n int32, nonBlocking, isBlock bool, delayNs int
 		dispM = mp
 	}
 	if !nonBlocking && dispM != nil && dispM.p == nil && (!dispM.isMain || rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0) {
-		if gotP := rtAcquireIdleP((*pState)(dispM.oldP)); gotP != nil {
+		if gotP := rtAcquireIdlePForWorker((*pState)(dispM.oldP)); gotP != nil {
 			rtAttachP(dispM, gotP)
 		}
 	}
@@ -459,7 +459,7 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		dispM = mp
 	}
 	if !nonBlocking && dispM != nil && dispM.p == nil && (!dispM.isMain || rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0) {
-		if gotP := rtAcquireIdleP((*pState)(dispM.oldP)); gotP != nil {
+		if gotP := rtAcquireIdlePForWorker((*pState)(dispM.oldP)); gotP != nil {
 			rtAttachP(dispM, gotP)
 		}
 	}

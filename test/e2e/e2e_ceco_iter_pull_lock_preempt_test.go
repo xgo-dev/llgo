@@ -168,12 +168,16 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	_ "unsafe"
 )
 
 //llgo:link shortCSleepUS C.short_c_sleep_us
 func shortCSleepUS(us int32) {}
+
+//go:linkname rtPollWaiterCount runtime.rtPollWaiterCount
+func rtPollWaiterCount() int
 
 func testReverseWaiterStarvation() {
 	runtime.GOMAXPROCS(1)
@@ -295,23 +299,33 @@ func testLockedSpinnersTimerAndNetpoll() {
 	for ready.Load() < 2 {
 		runtime.Gosched()
 	}
-	pr, pw, err := os.Pipe()
-	if err != nil {
+	var fds [2]int
+	if err := syscall.Pipe(fds[:]); err != nil {
 		panic(err)
 	}
+	if err := syscall.SetNonblock(fds[0], true); err != nil {
+		panic(err)
+	}
+	pr := os.NewFile(uintptr(fds[0]), "pipe-r")
 	defer pr.Close()
-	defer pw.Close()
+	defer syscall.Close(fds[1])
+	readerStarted := make(chan struct{})
 	pipeDone := make(chan struct{})
 	go func() {
 		defer close(pipeDone)
+		close(readerStarted)
 		var buf [1]byte
 		if n, rerr := pr.Read(buf[:]); rerr != nil || n != 1 || buf[0] != 'X' {
 			panic("pipe read failed under locked spinners")
 		}
 	}()
+	<-readerStarted
+	for rtPollWaiterCount() == 0 {
+		runtime.Gosched()
+	}
 	start := time.Now()
 	time.Sleep(100 * time.Millisecond)
-	if _, werr := pw.Write([]byte{'X'}); werr != nil {
+	if _, werr := syscall.Write(fds[1], []byte{'X'}); werr != nil {
 		panic(werr)
 	}
 	<-pipeDone

@@ -8,6 +8,12 @@ import (
 	"testing"
 )
 
+type schedParityMutant struct {
+	name      string
+	mutate    func(t *testing.T, model string, files map[string]string) (string, map[string]string)
+	wantMatch string
+}
+
 // TestFormalSchedCoreZeroBrainSplitParity enforces 1:1 constant and structural
 // parity between internal/runtime/gc/sched_unified_core_model_test.go and the
 // live runtime overlay files, proving zero duplicated 5-flag predicates remain
@@ -60,11 +66,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 		files[name] = strings.Replace(src, oldStr, newStr, 1)
 	}
 
-	mutants := []struct {
-		name      string
-		mutate    func(t *testing.T, model string, files map[string]string) (string, map[string]string)
-		wantMatch string
-	}{
+	mutants := []schedParityMutant{
 		{
 			name: "Mutant_ConstantDrift",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
@@ -452,104 +454,6 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			wantMatch: "preemptPoll must promote multi-M via rtEnableMultiMForce, route multi-M coro yield through rtLockedMYield",
 		},
 		{
-			name: "Mutant_LockedMYieldEarlyDecrement",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "sched_pwait.go",
-					"\trtReacquirePFromSyscall(mp)\n\tif counted {\n\t\trtAtomicXadd32(&rtLockedMs, -1)\n\t}",
-					"\tif counted {\n\t\trtAtomicXadd32(&rtLockedMs, -1)\n\t}\n\trtReacquirePFromSyscall(mp)")
-				return model, f
-			},
-			wantMatch: "rtLockedMYield must use rtReleasePFairYield, hold rtLockedMs until after rtReacquirePFromSyscall",
-		},
-		{
-			name: "Mutant_LockedMYieldOmitsPreemptClear",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "sched_pwait.go", "\trtPreemptClearM(mp)\n", "")
-				return model, f
-			},
-			wantMatch: "rtLockedMYield must use rtReleasePFairYield, hold rtLockedMs until after rtReacquirePFromSyscall, and clear preemption via rtPreemptClearM",
-		},
-		{
-			name: "Mutant_ReleasePFairYieldOmitsAlternation",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "sched_pwait.go",
-					"\t\tturn := rtAtomicXadd32(&rtPReleaseTurn, 1)\n\t\tchooseWorker = (turn & 1) == 1",
-					"\t\tchooseWorker = false")
-				return model, f
-			},
-			wantMatch: "rtReleasePFairYield must alternate rtPReleaseTurn",
-		},
-		{
-			name: "Mutant_ReleasePOmitsFIFOWakeOnePWaiter",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "sched_p.go", "\t\t\trtWakeOnePWaiter()", "\t\t\tosFutexWake(&rtPIdleSeq, 1)")
-				return model, f
-			},
-			wantMatch: "rtReleasePCommonMode must wake FIFO P-waiters via rtWakeOnePWaiter",
-		},
-		{
-			name: "Mutant_WaitIdlePOmitsNonBargingCanClaim",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "sched_pwait.go",
-					"\t\tif rtPWaitCanClaim(mp, &staleEpoch, &staleTicks) {",
-					"\t\tif queued || rtAtomicLoadRelaxed32(&rtPWaitCount) == 0 {")
-				replaceOnce(t, f, "sched_pwait.go",
-					"\t\t\tif rtPWaitCanClaim(mp, nil, nil) {",
-					"\t\t\tif true {")
-				return model, f
-			},
-			wantMatch: "rtWaitForIdlePLoop must gate P claims via non-barging FIFO rtPWaitCanClaim",
-		},
-		{
-			name: "Mutant_WakeOnePWaiterOmitsGrantM",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "sched_pwait.go",
-					"\tif rtPWaitGrantM != 0 {\n\t\traw = rtPWaitGrantM\n\t} else {\n\t\tcnt := rtAtomicLoadRelaxed32(&rtPWaitCount)\n\t\tif cnt > 0 {\n\t\t\traw = rtPWaitRing[rtPWaitHead]\n\t\t\trtPWaitRing[rtPWaitHead] = 0\n\t\t\trtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize\n\t\t\tcnt--\n\t\t\trtAtomicStoreRelaxed32(&rtPWaitCount, cnt)\n\t\t\trtPWaitGrantM = raw\n\t\t\trtPWaitGrantEpoch++\n\t\t\trtAtomicStoreRelaxed32(&rtPWaitGranted, 1)\n\t\t\tif cnt < rtPWaitRingSize && rtAtomicLoadRelaxed32(&rtPWaitOverflow) > 0 {\n\t\t\t\tadmitOverflow = true\n\t\t\t}\n\t\t}\n\t}",
-					"\tcnt := rtAtomicLoadRelaxed32(&rtPWaitCount)\n\tif cnt > 0 {\n\t\traw = rtPWaitRing[rtPWaitHead]\n\t\trtPWaitRing[rtPWaitHead] = 0\n\t\trtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize\n\t\trtAtomicStoreRelaxed32(&rtPWaitCount, cnt-1)\n\t}")
-				return model, f
-			},
-			wantMatch: "rtWakeOnePWaiter must maintain single wake-to-claim grant rtPWaitGrantM",
-		},
-		{
-			name: "Mutant_AttachPOmitsPreemptRunSeqBump",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "sched_p.go",
-					"\trtAtomicStoreRelaxed32(&mp.preemptRunSeq, rtAtomicLoadRelaxed32(&mp.preemptRunSeq)+1)\n",
-					"")
-				return model, f
-			},
-			wantMatch: "rtAttachP must bump mp.preemptRunSeq",
-		},
-		{
-			name: "Mutant_PWaitPushRejectsFullBeforeMembershipScan",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "sched_pwait.go",
-					"\tcnt := rtAtomicLoadRelaxed32(&rtPWaitCount)\n\tfor i := uint32(0); i < cnt; i++ {\n\t\tidx := (rtPWaitHead + i) % rtPWaitRingSize\n\t\tif rtPWaitRing[idx] == want {\n\t\t\tseq := rtAtomicLoad32(&mp.parkFutex)\n\t\t\trtPWaitLock.unlock()\n\t\t\treturn seq, true\n\t\t}\n\t}\n\tif cnt >= rtPWaitRingSize {\n\t\trtPWaitLock.unlock()\n\t\treturn 0, false\n\t}",
-					"\tcnt := rtAtomicLoadRelaxed32(&rtPWaitCount)\n\tif cnt >= rtPWaitRingSize {\n\t\trtPWaitLock.unlock()\n\t\treturn 0, false\n\t}\n\tfor i := uint32(0); i < cnt; i++ {\n\t\tidx := (rtPWaitHead + i) % rtPWaitRingSize\n\t\tif rtPWaitRing[idx] == want {\n\t\t\tseq := rtAtomicLoad32(&mp.parkFutex)\n\t\t\trtPWaitLock.unlock()\n\t\t\treturn seq, true\n\t\t}\n\t}")
-				return model, f
-			},
-			wantMatch: "rtPWaitPush must scan existing membership before checking rtPWaitRingSize capacity",
-		},
-		{
-			name: "Mutant_ReleasePFairYieldIgnoresTimerNetpoll",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "sched_pwait.go",
-					"\tif !hasWorkerWork && rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {\n\t\thasWorkerWork = true\n\t}\n\tif !hasWorkerWork && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\tif next := rtNextTimerDeadlinePeekNs(); next > 0 && next <= osNanotime() {\n\t\t\thasWorkerWork = true\n\t\t} else if rtAtomicLoadSeq32(&rtTimedParkers) == 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {\n\t\t\thasWorkerWork = true\n\t\t}\n\t}",
-					"")
-				return model, f
-			},
-			wantMatch: "rtReleasePFairYield must alternate rtPReleaseTurn between worker work (runq/netpoll/timers)",
-		},
-		{
 			name: "Mutant_CoroLogicalRootUsesLoop",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
@@ -690,6 +594,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			wantMatch: "LockOSThread must guard gFlagNeedWorkerM migration with !gp.isCoro",
 		},
 	}
+	mutants = append(mutants, pwaitParityMutants(cloneMap, replaceOnce)...)
 
 	// Verify CRLF checkouts (e.g. Windows core.autocrlf) normalize cleanly so
 	// every mutant mutates the source and gets rejected identically.

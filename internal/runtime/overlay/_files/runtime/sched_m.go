@@ -440,7 +440,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		}
 
 		if curP == nil && (!mp.isMain || rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0) {
-			curP = rtAcquireIdleP((*pState)(mp.oldP))
+			curP = rtAcquireIdlePForWorker((*pState)(mp.oldP))
 			if curP != nil {
 				rtAttachP(mp, curP)
 			}
@@ -571,7 +571,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				rtHasIdleP() && (rtAtomicLoad32(&rtSched.globLen) > 0 ||
 				rtAnyIdlePHasWork() ||
 				(!rechecked && rtAtomicLoad32(&rtSpinningMs) == 0 && rtAnyStealableWork())) {
-				if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
+				if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
 					rechecked = true
 					rtAttachP(mp, gotP)
 					continue
@@ -724,7 +724,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			rtAtomicFence()
 		}
 		if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-			if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
+			if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
 				rtAttachP(mp, gotP)
 				rtTimersPoll(osNanotime())
 			} else if rtExtTimerWaiterCount() > 0 {

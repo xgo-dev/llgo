@@ -327,7 +327,7 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 	}
 	gcSTWCheck()
 	if firstG != nil && mp.p == nil {
-		if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
+		if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
 			rtAttachP(mp, gotP)
 		} else {
 			globRunqPush(firstG)
@@ -338,7 +338,7 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 	clearFlushed := false
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 && (firstG == nil || delayNs == rtNetpollZeroOwned) {
 		if mp.p == nil {
-			if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
+			if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
 				rtAttachP(mp, gotP)
 			}
 		}

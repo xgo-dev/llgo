@@ -373,11 +373,8 @@ func rtReacquirePFromSyscall(mp *mState) {
 			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 			continue
 		}
-		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
-			rtAtomicLoadRelaxed32(&rtPWaitCount) == 0 &&
-			rtAtomicLoadRelaxed32(&rtPWaitGranted) == 0 &&
-			rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) == 0 {
-			if pp := rtAcquireIdleP((*pState)(mp.oldP)); pp != nil {
+		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+			if pp := rtAcquireIdlePUncontended((*pState)(mp.oldP)); pp != nil {
 				// Keep mp.p == nil (pp reserved in rtRunningPMask) until
 				// rtExitIdleM transitions mp.cState to mCStateGo so sysmon
 				// cannot retake pp out of mCStateDetachedSTW.
@@ -413,7 +410,7 @@ func rtAcquirePForForeignPin(mp *mState) *pState {
 	if mp == nil || rtMultiM == 0 {
 		return nil
 	}
-	if pp := rtAcquireIdleP(nil); pp != nil {
+	if pp := rtAcquireIdlePUncontended(nil); pp != nil {
 		rtAttachP(mp, pp)
 		return pp
 	}
@@ -451,7 +448,7 @@ func rtEnsurePForGo(mp *mState) {
 		}
 		rtReleasePIdle(mp)
 	}
-	if pp = rtAcquireIdleP((*pState)(mp.oldP)); pp != nil {
+	if pp = rtAcquireIdlePUncontended((*pState)(mp.oldP)); pp != nil {
 		rtAttachP(mp, pp)
 		return
 	}

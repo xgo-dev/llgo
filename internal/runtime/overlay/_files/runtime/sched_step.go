@@ -688,7 +688,7 @@ func rtScheduleStepOnce(mp *mState) bool {
 	}
 	borrowed := false
 	if pp == nil {
-		if got := rtAcquireIdleP((*pState)(mp.oldP)); got != nil {
+		if got := rtAcquireIdlePUncontended((*pState)(mp.oldP)); got != nil {
 			rtAttachP(mp, got)
 			pp = got
 			borrowed = true
