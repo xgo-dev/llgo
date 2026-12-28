@@ -6,6 +6,12 @@
 
 /* Platform & core */
 #define MBEDTLS_PLATFORM_C
+/* Wall-clock certificate validity: compiled in and gated at runtime by
+ * pkg/esp/wallclock through the tls glue's time and verify callbacks. */
+#define MBEDTLS_HAVE_TIME
+#define MBEDTLS_HAVE_TIME_DATE
+#define MBEDTLS_PLATFORM_TIME_ALT
+#define MBEDTLS_PLATFORM_MS_TIME_ALT
 #define MBEDTLS_ASN1_PARSE_C
 #define MBEDTLS_ASN1_WRITE_C
 #define MBEDTLS_BASE64_C

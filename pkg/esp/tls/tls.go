@@ -42,9 +42,10 @@
 // TLSDial(ip, port, timeoutMs, caPEM) is the pre-Config form, kept as a
 // deprecated alias: its caPEM==nil behavior is VERIFY_NONE and its
 // caPEM!=nil behavior verifies the certificate chain against that CA but
-// NOT the validity dates (bare-metal targets have no wall clock) and NOT
-// the host name (no SNI, no CN/SAN match) - the caller's identity check
-// is its trust in the CA. New code should use Dial.
+// NOT the host name (no SNI, no CN/SAN match) - the caller's identity check
+// is its trust in the CA. Validity dates are checked only when the wall
+// clock has been anchored (see Certificates and host names). New code
+// should use Dial.
 //
 // # The bounded-quantum model (inherited from net)
 //
@@ -92,11 +93,14 @@
 //     (mbedtls parses them all; any failed member rejects the dial with
 //     CaParseFailed before any bytes hit the network) - a single-CA PEM is
 //     the documented and tested path. The server chain must verify against
-//     that anchor (signature chain and CA constraints; bare-metal targets
-//     without wall-clock time do not check notBefore/notAfter validity dates)
-//     AND the ServerName must match the certificate's CN/SAN entries (IP
-//     literals match IP SANs, names match dNSName SANs); either failure ends
-//     the dial with CertVerifyFailed.
+//     that anchor (signature chain and CA constraints) AND the ServerName
+//     must match the certificate's CN/SAN entries (IP literals match IP
+//     SANs, names match dNSName SANs); either failure ends the dial with
+//     CertVerifyFailed. The notBefore/notAfter dates follow the wall clock:
+//     once pkg/esp/wallclock has been anchored (sntp.Sync does it on
+//     success), expired or not-yet-valid certificates fail the handshake;
+//     while the clock is unanchored the date flags are cleared, keeping the
+//     historical date-unchecked behavior for TLS that never synchronizes.
 //   - InsecureSkipVerify: MBEDTLS_SSL_VERIFY_NONE - the handshake runs and
 //     the session key is still authenticated (an active MITM cannot read
 //     the traffic), but the peer's identity is not checked. A RootCAs set
@@ -120,9 +124,9 @@
 // the explicit opt-out mbedtls demands before it allows certificate
 // verification on a client without a hostname
 // (MBEDTLS_ERR_SSL_CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME, -0x5D80);
-// chain + validity are checked, the CN/SAN match is dropped). Its doc
-// carries the warning; it exists so existing callers keep compiling while
-// they migrate to Dial.
+// the chain is checked (dates too when the wall clock is anchored), the
+// CN/SAN match is dropped). Its doc carries the warning; it exists so
+// existing callers keep compiling while they migrate to Dial.
 //
 // ConnectionState reports what the session ended up with: Version and
 // CipherSuite as mbedtls's own names ("TLSv1.3", "TLS1-3-AES-128-GCM-
@@ -268,8 +272,8 @@ var (
 	ErrHandshakeTimeout *esperr.Error
 	// ErrCertVerifyFailed: VERIFY_REQUIRED and the server failed
 	// verification: the chain does not verify against the CA (validity
-	// included), or the ServerName does not match the certificate's CN/SAN
-	// entries.
+	// dates included when the wall clock is anchored), or the ServerName
+	// does not match the certificate's CN/SAN entries.
 	ErrCertVerifyFailed *esperr.Error
 	// ErrCaParseFailed: the CA PEM did not yield a usable certificate (hard
 	// parse error, or mbedtls reported a failed member in the PEM - any
@@ -533,8 +537,8 @@ func Dial(addr string, timeoutMs int32, cfg *Config) (*TLSConn, error) {
 //     peer's identity is not checked.
 //   - caPEM != nil: VERIFY_REQUIRED against that PEM (same parse rules
 //     and codes as Config.RootCAs), with mbedtls_ssl_set_hostname(NULL):
-//     the certificate chain is verified (without validity dates or CN/SAN
-//     hostname matching).
+//     the certificate chain is verified (validity dates only when the wall
+//     clock is anchored; CN/SAN hostname matching is dropped).
 //
 // Deprecated: use Dial with a Config (ServerName + RootCAs, or
 // InsecureSkipVerify for the VERIFY_NONE shape).

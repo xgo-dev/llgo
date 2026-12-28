@@ -185,6 +185,8 @@ done
 rm -f "$OUT_LIB"
 "$AR" rcs "$OUT_LIB" "${OBJS[@]}"
 echo "$CFG_HASH" > "$STAMP"
-(cd "$SCRIPT_DIR" && shasum -a 256 mbedtls_config_llgo.h crypto_config_llgo.h _lib/libmbedtls_llgo.a > MANIFEST.sha256)
+(cd "$SCRIPT_DIR" && for f in mbedtls_config_llgo.h crypto_config_llgo.h _lib/libmbedtls_llgo.a _lib-f/libmbedtls_llgo.a; do
+    [[ -f "$f" ]] && shasum -a 256 "$f"
+done > MANIFEST.sha256)
 ls -lh "$OUT_LIB"
 echo "Built $OUT_LIB (cfg=$CFG_HASH)"

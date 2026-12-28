@@ -7,6 +7,7 @@ import (
 
 	"github.com/xgo-dev/llgo/pkg/esp/internal/mbedtls"
 	_ "github.com/xgo-dev/llgo/pkg/esp/lwip"
+	"github.com/xgo-dev/llgo/pkg/esp/wallclock"
 )
 
 const (
@@ -31,6 +32,21 @@ func llgoTLSHwRandom(buf *byte, length uint32) int32 {
 		return 1
 	}
 	return 0
+}
+
+// llgoTLSWallTime reports the wall clock in Unix seconds for the mbedtls
+// glue's time and verify callbacks, or -1 while the clock is unanchored
+// (pkg/esp/wallclock.Set / sntp.Sync has not run). The glue turns -1 into a
+// fixed epoch for date arithmetic and clears the expired/future verification
+// flags, preserving date-unchecked TLS until the wall clock is trustworthy.
+//
+//export llgo_tls_wall_time
+func llgoTLSWallTime() int64 {
+	sec, ok := wallclock.Now()
+	if !ok {
+		return -1
+	}
+	return sec
 }
 
 //go:linkname tlsNew C.llgo_tls_new

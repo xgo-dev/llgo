@@ -10,16 +10,23 @@
 #include <string.h>
 
 #include "mbedtls/build_info.h"
+#include "mbedtls/platform_time.h"
 #include "mbedtls/ssl.h"
+#include "mbedtls/x509.h"
 #include "mbedtls/x509_crt.h"
 #include "psa/crypto.h"
 
 /* Provided by pkg/esp/lwip (_wrap/net_glue.c). */
 extern int32_t llgo_net_recv(int32_t fd, uint8_t *buf, int32_t len, int32_t *out_n);
 extern int32_t llgo_net_send(int32_t fd, const uint8_t *buf, int32_t len, int32_t *out_n);
+extern uint32_t llgo_net_now_ms(void);
 
 /* Provided by pkg/esp/tls (tls_baremetal.go -> runtime.llgoEntropyFill). */
 extern int32_t llgo_tls_hw_random(uint8_t *buf, uint32_t len);
+
+/* Provided by pkg/esp/tls (tls_baremetal.go -> pkg/esp/wallclock). Unix
+ * seconds, or -1 while the wall clock has not been anchored. */
+extern int64_t llgo_tls_wall_time(void);
 
 /* Reference prebuilt archive config hash guard symbol. */
 extern const uint32_t llgo_mbedtls_cfg_hash;
@@ -63,6 +70,60 @@ typedef struct {
 } llgo_tls_ctx_t;
 
 static uint8_t s_psa_ready;
+
+/* Mbed TLS platform time (MBEDTLS_PLATFORM_TIME_ALT): the wall clock comes
+ * from pkg/esp/wallclock so certificate notBefore/notAfter arithmetic uses
+ * the SNTP-synchronized time. While the clock is unanchored the callback
+ * returns a fixed epoch and tls_verify_cb clears the date flags below, so
+ * TLS without a wall clock keeps its historical date-unchecked behavior. */
+static mbedtls_time_t tls_time_cb(mbedtls_time_t *t)
+{
+    int64_t s = llgo_tls_wall_time();
+    if (s < 0) {
+        s = 0;
+    }
+    if (t != NULL) {
+        *t = (mbedtls_time_t)s;
+    }
+    return (mbedtls_time_t)s;
+}
+
+/* Mbed TLS monotonic millisecond clock (MBEDTLS_PLATFORM_MS_TIME_ALT) used
+ * for TLS 1.3 ticket ages: the lwIP OSAL uptime, extended past the 32-bit
+ * millisecond wrap. */
+mbedtls_ms_time_t mbedtls_ms_time(void)
+{
+    static uint32_t last;
+    static int64_t total;
+    static uint8_t started;
+    uint32_t now = llgo_net_now_ms();
+    if (!started) {
+        started = 1;
+        last = now;
+        total = (int64_t)now;
+        return (mbedtls_ms_time_t)total;
+    }
+    total += (int64_t)(uint32_t)(now - last);
+    last = now;
+    return (mbedtls_ms_time_t)total;
+}
+
+/* Verification callback: the chain is built and verified in full, but the
+ * expired/future flags are cleared while the wall clock is unknown so a
+ * device that has not run SNTP can still verify the chain signature, CA
+ * anchor and host name exactly as before date checking was compiled in.
+ * Once llgo_tls_wall_time() reports a real time the flags stand. */
+static int tls_verify_cb(void *data, mbedtls_x509_crt *crt, int depth,
+                         uint32_t *flags)
+{
+    (void)data;
+    (void)crt;
+    (void)depth;
+    if (llgo_tls_wall_time() < 0) {
+        *flags &= ~(MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE);
+    }
+    return 0;
+}
 
 static int bio_send(void *ctx, const unsigned char *buf, size_t len) {
     llgo_tls_ctx_t *c = (llgo_tls_ctx_t *)ctx;
@@ -113,6 +174,8 @@ int32_t llgo_tls_new(int32_t fd, const uint8_t *ca_pem, int32_t ca_len,
         }
         s_psa_ready = 1;
     }
+    /* Install the wall-clock time source before any mbedtls setup runs. */
+    mbedtls_platform_set_time(tls_time_cb);
 
     llgo_tls_ctx_t *c = (llgo_tls_ctx_t *)calloc(1, sizeof(*c));
     if (c == NULL) {
@@ -130,6 +193,8 @@ int32_t llgo_tls_new(int32_t fd, const uint8_t *ca_pem, int32_t ca_len,
     if (rc != 0) {
         goto fail;
     }
+
+    mbedtls_ssl_conf_verify(&c->conf, tls_verify_cb, NULL);
 
     if (min_version == 0x0303) {
         mbedtls_ssl_conf_min_tls_version(&c->conf, MBEDTLS_SSL_VERSION_TLS1_2);

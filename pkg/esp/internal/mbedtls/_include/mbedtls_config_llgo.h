@@ -7,8 +7,11 @@
  *   - 16 KiB RX buffer (standards-compliant for public HTTPS servers) +
  *     4 KiB TX buffer + variable buffer length (saves ~12 KiB SRAM/conn)
  *   - Hardware TRNG via MBEDTLS_PSA_CRYPTO_EXTERNAL_RNG (near-zero static BSS)
- *   - No MBEDTLS_HAVE_TIME_DATE (bare-metal devices may boot without SNTP wall
- *     clock; chain/signature/CN/SAN verification still runs in full)
+ *   - Certificate date checks are compiled in (MBEDTLS_HAVE_TIME_DATE in
+ *     crypto_config_llgo.h) and gated at runtime by the wall clock: an
+ *     unanchored clock clears the expired/future flags in the tls verify
+ *     callback, keeping the old date-unchecked behavior until
+ *     pkg/esp/wallclock is set (e.g. by pkg/esp/sntp.Sync)
  */
 #ifndef MBEDTLS_CONFIG_LLGO_H
 #define MBEDTLS_CONFIG_LLGO_H
