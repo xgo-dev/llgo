@@ -421,7 +421,6 @@ func init() {
 		"runtime.rtReadGPoolStats",
 		"runtime.rtReadPinnerStats",
 		"runtime.rtRecoverWrapResume",
-		"runtime.rtReflectMakeFuncResume",
 		"runtime.rtRegisterExtThreadExitHook",
 		"runtime.rtRegisterG",
 		"runtime.rtRegisterTypelinks",

@@ -136,6 +136,28 @@ func recurseDualBodyResume(yield func(int) bool, depth, topDepth int, preTopN, p
 	runtime.KeepAlive(depth)
 }
 
+//go:noinline
+func parkedSingleBodyCoroutine(ready, release chan struct{}) int {
+	a := 1
+	b := 2
+	c := 3
+	d := 4
+	e := 5
+	f := 6
+	g := 7
+	h := 8
+	acc := a + b + c + d + e + f + g + h
+	if acc < 0 {
+		acc = -acc
+	}
+	close(ready)
+	<-release
+	runtime.Gosched()
+	acc += a*2 + b*3 + c*4 + d*5 + e*6 + f*7 + g*8 + h*9
+	runtime.KeepAlive(acc)
+	return acc
+}
+
 func hasFramePastRtCallRawFn1(names []string) bool {
 	for _, fn := range names {
 		if strings.Contains(fn, "runtime.rtStepGRunInitial") ||
@@ -236,18 +258,16 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 			t.Fatalf("nested single-yield pre/post PC count mismatch: nestedPre=(%d,%d) nestedPost=(%d,%d) singlePre=(%d,%d)",
 				nsPreC, nsPreS, nsPostC, nsPostS, sPreC, sPreS)
 		}
+		if preC != postC || preS != postS {
+			t.Fatalf("2-yield pre/post PC count mismatch (duplicate $sb$resume trampoline?): pre=(%d,%d) post=(%d,%d) postNames=%v",
+				preC, preS, postC, postS, postNames)
+		}
 		if hasSymbols {
-			if preC != postC || preS != postS {
-				t.Fatalf("2-yield pre/post PC count mismatch with PCLN/symbols (duplicate $sb$resume trampoline?): pre=(%d,%d) post=(%d,%d) postNames=%v",
-					preC, preS, postC, postS, postNames)
-			}
 			for i := 1; i < len(postNames); i++ {
 				if postNames[i] == postNames[i-1] && postNames[i] != "" {
 					t.Fatalf("duplicate consecutive frame %q in resumed 2-yield producer stack: %v", postNames[i], postNames)
 				}
 			}
-		} else if postC > preC+1 || postS > preS+1 {
-			t.Fatalf("stripped -pclntab=none 2-yield post leaked bridge PC: pre=(%d,%d) post=(%d,%d)", preC, preS, postC, postS)
 		}
 		if stopC != postC+1 || stopS != postS+1 {
 			t.Fatalf("stop-defer PC count mismatch: stop=(%d,%d), want (%d,%d)",
@@ -306,15 +326,13 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 		}
 	})
 
-	// Codex P2 #1 & P2 #4: 20-deep recursive single-body coroutine producer (21
-	// invocations -> 21 $sb$resume trampolines) must grow raw unwind capture when
-	// skipped frames exhaust want = skip + len(pc) + 8 AND skip all 21 $sb$resume
-	// trampolines in BOTH default PCLN AND unstripped -pclntab=none (21 frames,
-	// not 42!).
+	// 20-deep recursive single-body coroutine producer (21 invocations -> 21
+	// $sb$resume trampolines) must grow raw unwind capture when skipped frames
+	// exhaust want = skip + len(pc) + 8 AND skip all 21 $sb$resume trampolines
+	// across ALL modes (default PCLN, unstripped -pclntab=none, AND stripped
+	// -pclntab=none -ldflags="-s -w") via mp.ehWrap FP identity: exact 23 frames.
 	t.Run("DeepSingleBodySkippedWrappersCallerParity", func(t *testing.T) {
 		const depth = 20
-		_, _, probeNames := captureRawCallersAndSkip(8)
-		hasSymbols := len(probeNames) > 0 && probeNames[0] != ""
 
 		var callersN int
 		var callerOK []bool
@@ -328,16 +346,10 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 			}
 		}
 		consumerMarkerStop(stop)
-		// Expected logical frames with PCLN or symbols: 21 recurseSingleBodyYield +
-		// producer closure + iter.Pull closure = 23 (never 44 with duplicate $sb$resume).
 		wantExact := depth + 3
-		if hasSymbols {
-			if callersN != wantExact {
-				t.Fatalf("deep single-body Callers(1) = %d, want exact %d ($sb$resume trampolines must be skipped)",
-					callersN, wantExact)
-			}
-		} else if callersN < wantExact {
-			t.Fatalf("deep single-body Callers(1) = %d, want >= %d", callersN, wantExact)
+		if callersN != wantExact {
+			t.Fatalf("deep single-body Callers(1) = %d, want exact %d ($sb$resume trampolines must be skipped in all modes)",
+				callersN, wantExact)
 		}
 		for skip, ok := range callerOK {
 			if !ok {
@@ -347,6 +359,34 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 		}
 		if callerPast {
 			t.Fatalf("Caller(%d) returned ok=true past producer boundary (callersN=%d)", callersN, callersN)
+		}
+	})
+
+	// Codex P2 #1: parked single-body coroutine frames MUST remain visible in
+	// runtime.Stack(buf, true) (only active physical $sb$resume trampolines are
+	// skipped, never suspended coroPCs where hdr.resume is the sole PC).
+	t.Run("SuspendedSingleBodyStackRetained", func(t *testing.T) {
+		_, _, probeNames := captureRawCallersAndSkip(8)
+		hasSymbols := len(probeNames) > 0 && probeNames[0] != ""
+
+		ready := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			parkedSingleBodyCoroutine(ready, release)
+		}()
+		<-ready
+		time.Sleep(2 * time.Millisecond)
+
+		buf := make([]byte, 64<<10)
+		n := runtime.Stack(buf, true)
+		stackText := string(buf[:n])
+		close(release)
+		<-done
+
+		if hasSymbols && !strings.Contains(stackText, "parkedSingleBodyCoroutine") {
+			t.Fatalf("runtime.Stack(buf, true) dropped suspended single-body frame:\n%s", stackText)
 		}
 	})
 

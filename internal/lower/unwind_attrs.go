@@ -244,22 +244,41 @@ func symMayRecoverForPkg(pkg *goir.Package, facts *ipa.ProgramFacts, mayRecover 
 }
 
 const (
-	ehWrapKindDeferUnwind = 1 << 0
-	ehWrapKindTransparent = 1 << 2
+	ehWrapKindDeferUnwind = 1
+	ehWrapKindSingleBody  = 3
+	ehWrapKindTransparent = 4
 )
 
-// ehWrapKind returns the runtime.ehEnterWrap bitmask for compiler-synthesized
-// transparent EH wrappers (carried via goir.PolicyWrapper -> lir.AttrWrapper)
-// so direct-defer recover() and ehDirectHostMatchesOwnerFP work identically
-// under -pclntab=none and stripped (-s -w) builds without symbols or PCLN.
-func (fl *funcLowerer) ehWrapKind() int64 {
-	if fl.pl.pkg.PkgPath() == "runtime" {
-		return 0
+func isReflectTransparentBridgeSym(sym string) bool {
+	switch trimResumeSuffix(sym) {
+	case "reflect.callReflect", "reflect.callMethod",
+		"reflect.Value.call", "(reflect.Value).call",
+		"runtime.reflectcall", "runtime.rtReflectCallDispatch":
+		return true
 	}
+	return false
+}
+
+// ehWrapKind returns the runtime.ehEnterWrap kind for compiler-synthesized
+// transparent EH wrappers (carried via goir.PolicyWrapper -> lir.AttrWrapper),
+// reflection dispatch bridges (initial and resumed), and single-body $sb$resume
+// trampolines so direct-defer recover(), ehDirectHostMatchesOwnerFP, and active
+// physical Callers work identically under -pclntab=none and stripped (-s -w)
+// builds without symbols or PCLN.
+func (fl *funcLowerer) ehWrapKind() int64 {
 	if fl.pl.opts.Target != nil && (fl.pl.opts.Target.IsWasm() || fl.pl.opts.Target.IsBareMetal()) {
 		return 0
 	}
 	sym := fl.goFn.Sym()
+	if strings.HasSuffix(sym, "$sb$resume") && fl.pl.pkg.PkgPath() != "runtime" {
+		return ehWrapKindSingleBody
+	}
+	if isReflectTransparentBridgeSym(sym) {
+		return ehWrapKindTransparent
+	}
+	if fl.pl.pkg.PkgPath() == "runtime" {
+		return 0
+	}
 	if isCoroDeferUnwindSym(sym) {
 		return ehWrapKindDeferUnwind
 	}

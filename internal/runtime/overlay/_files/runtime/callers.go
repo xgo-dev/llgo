@@ -477,8 +477,10 @@ func Callers(skip int, pc []uintptr) int {
 		skip = 0
 	}
 	activePanic := ehActivePanicPtr() != nil
+	mp := gTLS.m
 	var smallPCs [rtSmallUnwindFrames]uintptr
 	var smallEntries [rtSmallUnwindFrames]uintptr
+	var smallFPs [rtSmallUnwindFrames]uintptr
 	var logical [rtMaxInlineDepth]rtLogicalFrame
 
 	// Always probe the stack-allocated [rtSmallUnwindFrames] buffer first so
@@ -491,19 +493,27 @@ func Callers(skip int, pc []uintptr) int {
 		}
 	}
 	triedSmall := false
+	wantFPs := !activePanic && ehWrapMaxFP(mp) != 0
 
 	for {
-		var physPCs, physEntries []uintptr
+		var physPCs, physEntries, physFPs []uintptr
 		var rawN int
 		if !triedSmall {
 			triedSmall = true
-			// Skip 1 frame for ehBacktrace itself so rawPCs[0] begins at runtime.Callers.
-			rawN = ehBacktrace(1, &smallPCs[0], &smallEntries[0], capN, capN)
+			var fpPtr *uintptr
+			if wantFPs {
+				fpPtr = &smallFPs[0]
+			}
+			// Skip 1 frame for ehBacktraceWithFP itself so rawPCs[0] begins at runtime.Callers.
+			rawN = ehBacktraceWithFP(1, &smallPCs[0], &smallEntries[0], fpPtr, capN, capN)
 			if rawN == 0 {
 				return 0
 			}
 			physPCs = smallPCs[:rawN]
 			physEntries = smallEntries[:rawN]
+			if wantFPs {
+				physFPs = smallFPs[:rawN]
+			}
 			if rawN == capN && capN < rtMaxUnwindFrames {
 				want := rtMaxUnwindFrames
 				if !activePanic && skip < rtMaxUnwindFrames && len(pc) < rtMaxUnwindFrames {
@@ -522,12 +532,21 @@ func Callers(skip int, pc []uintptr) int {
 		} else {
 			bigPCs := make([]uintptr, capN)
 			bigEntries := make([]uintptr, capN)
-			rawN = ehBacktrace(1, &bigPCs[0], &bigEntries[0], capN, capN)
+			var bigFPs []uintptr
+			var fpPtr *uintptr
+			if wantFPs {
+				bigFPs = make([]uintptr, capN)
+				fpPtr = &bigFPs[0]
+			}
+			rawN = ehBacktraceWithFP(1, &bigPCs[0], &bigEntries[0], fpPtr, capN, capN)
 			if rawN == 0 {
 				return 0
 			}
 			physPCs = bigPCs[:rawN]
 			physEntries = bigEntries[:rawN]
+			if wantFPs {
+				physFPs = bigFPs[:rawN]
+			}
 			if activePanic && rawN == capN && capN < rtMaxUnwindFrames {
 				capN *= 4
 				if capN > rtMaxUnwindFrames {
@@ -538,6 +557,7 @@ func Callers(skip int, pc []uintptr) int {
 		}
 		if activePanic {
 			physPCs, physEntries = rtSplicePanicStack(physPCs, physEntries)
+			physFPs = nil
 		}
 
 		remSkip := skip
@@ -620,6 +640,12 @@ func Callers(skip int, pc []uintptr) int {
 				hitStop = true
 				break
 			}
+			// Skip active physical single-body $sb$resume trampolines via their
+			// exact recorded stack FP (works without PCLN or symbols on Darwin,
+			// Linux, and Windows, including stripped -s -w binaries).
+			if i < len(physFPs) && ehIsMarkedSingleBody(mp, physFPs[i]) {
+				continue
+			}
 			var fallbackName string
 			if fr, _, hit := rtLookupResolvedPC(queryPC, false); hit {
 				fallbackName = fr.Function
@@ -633,7 +659,7 @@ func Callers(skip int, pc []uintptr) int {
 				hitStop = true
 				break
 			}
-			if rtIsSkipLogicalFunc(fallbackName) {
+			if rtIsSkipLogicalFunc(fallbackName) || rtIsSingleBodyResumeFunc(fallbackName) {
 				continue
 			}
 			if !rtAppendCallerPC(pc, &remSkip, &written, retPC, entry) {

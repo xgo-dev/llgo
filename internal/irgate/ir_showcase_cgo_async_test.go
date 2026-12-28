@@ -498,7 +498,7 @@ func runCGoCInteropShowcase(t *testing.T, env *showcaseEnv) {
 	add("cgo_cinterop:cgo_allowlisted_abs_zero_overhead",
 		absNoCB != nil && slices.Contains(absNoCB.calls, "abs") &&
 			!absNoCB.hasExitSys && !strings.Contains(absNoCB.raw, "$cfence") &&
-			modA.funcs["main.ShowcaseCGoAllowlistedAbs$resume"] == nil,
+			hasNoResume(modA, "main.ShowcaseCGoAllowlistedAbs"),
 		"C.abs must lower to a bare call @abs nounwind")
 
 	// 2. Ordinary blocking C.c_add in a 0-callback program emits ZERO $cfence / ZERO __llgo_cfence_safe_token.
@@ -537,7 +537,7 @@ func runCGoCInteropShowcase(t *testing.T, env *showcaseEnv) {
 		add("cgo_cinterop:linkmethod_nonblock_"+strings.ReplaceAll(fnName, "*", "ptr_"),
 			fn != nil && slices.Contains(fn.calls, "c_obj_add") &&
 				!fn.hasExitSys && !strings.Contains(fn.raw, "$cfence") &&
-				modA.funcs[fnName+"$resume"] == nil,
+				hasNoResume(modA, fnName),
 			fmt.Sprintf("%s must lower to bare @c_obj_add with 0 exitsyscall / 0 $cfence", fnName))
 	}
 

@@ -330,6 +330,7 @@ func init() {
 		"runtime.cframeZeroPayloadSlow",
 		"runtime.chanCopyElemSlow",
 		"runtime.ehWinCallerEstablisher",
+		"runtime.ehWinCallerEstablishers2",
 		"runtime.gcFindNewMarkSpan",
 		"runtime.gcMProfSize",
 		"runtime.rtCurrentPTimersSlow",
@@ -353,6 +354,7 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemNoWB, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
 		"runtime.ehEnterWrap",
+		"runtime.ehEnterWrapWithCaller",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
@@ -368,10 +370,12 @@ func init() {
 		"runtime.darwinSyscallRawNWithM",
 		"runtime.ehIsMarkedCoroRecoverWrap",
 		"runtime.ehIsMarkedDeferUnwind",
+		"runtime.ehIsMarkedSingleBody",
 		"runtime.ehIsMarkedTransparent",
 		"runtime.ehLeaveWrap",
 		"runtime.ehWrapEntryAt",
 		"runtime.ehWrapLookupKind",
+		"runtime.ehWrapMaxFP",
 		"runtime.ehWrapPruneBelow",
 		"runtime.ehWrapReset",
 		"runtime.ehWrapRestoreFence",

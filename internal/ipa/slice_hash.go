@@ -606,10 +606,13 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared || s.PkgPath == "runtime")
 			unresolvedIndirectAny := (len(fs.IndirectCallSigs) > 0 || len(fs.GlobalFuncCalls) > 0) &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared || s.PkgPath == "runtime")
+			dynIndirect := fs.HasIndirectCall || fs.ParamCallMask != 0 ||
+				len(fs.ParamIfaceCalls) > 0 || len(fs.FactoryClosureCalls) > 0 ||
+				fs.FactoryOwnerParamMask != 0 || len(fs.GlobalFuncCalls) > 0
 			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect
 			maySP := fs.LocalSafepoint || maySusp || unresolvedIndirectAny
 			mayPan := fs.LocalMayPanic || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny || s.Reach == nil
-			mayRec := fs.LocalRecover || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny
+			mayRec := fs.LocalRecover || dynIndirect || unresolvedIface || unresolvedIndirectAny
 			pureIntrinsic := isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym))
 			if pureIntrinsic {
 				maySusp = false

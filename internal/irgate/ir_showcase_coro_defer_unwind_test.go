@@ -231,13 +231,13 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 			strings.Contains(multiUnwResUnwNorm, "MultiDeferSuspend$deferUnwind"),
 		"MultiDeferSuspend$deferUnwind$resumeUnwind must call ehSupersedePanicDeferChild and guard nil state")
 
-	// 2. PanicOnlyMultiDeferSuspend: NO F$resume, YES $deferUnwind$resume.
+	// 2. PanicOnlyMultiDeferSuspend: NO F$resume/$sb$resume, YES $deferUnwind$resume.
 	add("coro_defer_unwind:panic_only_splits_only_defer_unwind",
 		mainMod.funcs["main.PanicOnlyMultiDeferSuspend"] != nil &&
-			mainMod.funcs["main.PanicOnlyMultiDeferSuspend$resume"] == nil &&
+			hasNoResume(mainMod, "main.PanicOnlyMultiDeferSuspend") &&
 			mainMod.funcs["main.PanicOnlyMultiDeferSuspend$deferUnwind"] != nil &&
 			mainMod.funcs["main.PanicOnlyMultiDeferSuspend$deferUnwind$resume"] != nil,
-		"PanicOnlyMultiDeferSuspend must omit F$resume while emitting $deferUnwind$resume")
+		"PanicOnlyMultiDeferSuspend must omit F$resume/$sb$resume while emitting $deferUnwind$resume")
 
 	// 3. SelfLoopDeferSuspend: recursive user function loop-defer MUST emit $deferUnwind$resume.
 	add("coro_defer_unwind:self_loop_defer_emits_unwind_resume",
@@ -269,8 +269,8 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 		"tailMayRecover must NOT be tail-elided so parkedRecover keeps indirect recover() depth")
 	add("coro_defer_unwind:tail_no_recover_stays_elided",
 		mainMod.funcs["main.tailNoRecover"] != nil &&
-			mainMod.funcs["main.tailNoRecover$resume"] == nil,
-		"tailNoRecover control must remain tail-elided with zero $resume")
+			hasNoResume(mainMod, "main.tailNoRecover"),
+		"tailNoRecover control must remain tail-elided with zero $resume/$sb$resume")
 
 	// 6. Direct `defer recover()` thunk calls dedicated runtime.gorecoverDefer
 	//    (distinct from runtime.gorecover used by normal closures so linker ICF
@@ -309,15 +309,15 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 			strings.Contains(chainResUnw.raw, "main.$deferChain"),
 		"main.$deferChain$resume must have landingpad calling $resumeUnwind with ehSupersedePanicDeferChild")
 
-	// 8. MultiDeferPure control: ZERO $deferUnwind$resume, ZERO coroAllocFrame, ZERO gcAlloc.
+	// 8. MultiDeferPure control: ZERO $resume/$sb$resume, ZERO $deferUnwind$resume, ZERO coroAllocFrame, ZERO gcAlloc.
 	pureFn := mainMod.funcs["main.MultiDeferPure"]
 	add("coro_defer_unwind:pure_multi_defer_zero_coro_overhead",
 		pureFn != nil &&
-			mainMod.funcs["main.MultiDeferPure$resume"] == nil &&
-			mainMod.funcs["main.MultiDeferPure$deferUnwind$resume"] == nil &&
+			hasNoResume(mainMod, "main.MultiDeferPure") &&
+			hasNoResume(mainMod, "main.MultiDeferPure$deferUnwind") &&
 			!strings.Contains(pureFn.raw, "coroAllocFrame") &&
 			!strings.Contains(pureFn.raw, "gcAlloc"),
-		"MultiDeferPure must emit zero $resume, zero coroAllocFrame, zero gcAlloc")
+		"MultiDeferPure must emit zero $resume/$sb$resume, zero coroAllocFrame, zero gcAlloc")
 
 	// 8. Core runtime unwind-wrap IR from arts["runtime"]:
 	//    __llgo_eh_end_catch, runtime.ehWrapSuspendedPanicDefer, runtime.panicDeferResume,
@@ -608,5 +608,22 @@ func init() {
 			t.Fatalf("Win64 clang -O2 -S produced empty ASM for %s", item.name)
 		}
 		t.Logf("Win64 %s verified: %d bytes IR -> %d bytes x86_64-msvc -O2 ASM", item.name, len(item.ir), out.Len())
+	}
+}
+
+func TestIRShowcaseHasNoResumeRejectsSingleBody(t *testing.T) {
+	mod := &parsedIRModule{funcs: map[string]*parsedIRFunc{
+		"main.Pure":             {},
+		"main.PureSB$sb$resume": {},
+		"main.PureDual$resume":  {},
+	}}
+	if !hasNoResume(mod, "main.Pure") {
+		t.Fatal("expected clean pure function to pass hasNoResume")
+	}
+	if hasNoResume(mod, "main.PureSB") {
+		t.Fatal("hasNoResume failed to reject bogus $sb$resume on pure function")
+	}
+	if hasNoResume(mod, "main.PureDual") {
+		t.Fatal("hasNoResume failed to reject bogus $resume on pure function")
 	}
 }

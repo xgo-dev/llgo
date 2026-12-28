@@ -511,7 +511,14 @@ func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Op
 		KeepAuthoritativeMethodTypes: facts != nil,
 		EmitEHWrap:                   emitEHWrap,
 		MayRecover: func(sym string) bool {
-			return symMayRecoverForPkg(pkg, facts, mayRecover, sym)
+			// Only consult IPA facts for package-defined targets whose FuncFacts
+			// are guaranteed hashed into pkg's ComputeSliceHash object key. For
+			// external boxed/promoted targets, fall back conservatively so object
+			// cache keys never collide across differing external MayRecover facts.
+			if pkg != nil && pkg.Func(sym).IsDefined() {
+				return symMayRecoverForPkg(pkg, facts, mayRecover, sym)
+			}
+			return !isKnownNoRecoverCall(sym)
 		},
 		Types: tm,
 	}

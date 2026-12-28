@@ -665,8 +665,8 @@ func TestWindowsFullRuntimeFiveColorGate(t *testing.T) {
 				if ff := out.facts.Func(sym); ff.Reachable() && ff.MaySuspend() {
 					t.Errorf("%s: %s must have MaySuspend==false", ol.name, sym)
 				}
-				if out.cgu.Func(sym+"$resume") != nil {
-					t.Errorf("%s: %s must not generate $resume", ol.name, sym)
+				if out.cgu.Func(sym+"$resume") != nil || out.cgu.Func(sym+"$sb$resume") != nil {
+					t.Errorf("%s: %s must not generate $resume/$sb$resume", ol.name, sym)
 				}
 				for _, callee := range collectLIRCalls(fn) {
 					if strings.HasPrefix(callee, "runtime.gcAlloc") {

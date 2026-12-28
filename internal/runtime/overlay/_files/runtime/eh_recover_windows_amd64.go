@@ -417,10 +417,70 @@ func ehWinIsCoroRecoverWrap(p *byte, n int) bool {
 //go:nowritebarrier
 func ehEnterWrap(kind uint32) uint32 {
 	mp := gTLS.m
-	if mp == nil || mp.ehSlot == nil {
+	if mp == nil || (mp.ehSlot == nil && kind != ehWrapKindSingleBody) {
 		return ehWrapNoTok
 	}
 	return ehWrapPushFP(mp, ehWinCallerEstablisher(), kind)
+}
+
+// ehWinCallerEstablishers2 returns the canonical Win64 EstablisherFrames of
+// (caller, grandparent) relative to ehEnterWrapWithCaller's caller.
+//
+//go:noinline
+//go:nosplit
+func ehWinCallerEstablishers2() (callerFP, grandFP uintptr) {
+	ctx, slot, page := winAcquireContext()
+	if ctx == nil {
+		return 0, 0
+	}
+	winRtlCaptureContext(ctx)
+	for step := 0; step < 4; step++ {
+		pc := uintptr(ctx.rip)
+		if pc == 0 {
+			break
+		}
+		var imageBase uintptr
+		fn := winRtlLookupFunctionEntry(pc, &imageBase, nil)
+		var establisher uintptr
+		if fn == nil {
+			if ctx.rsp == 0 {
+				break
+			}
+			establisher = uintptr(ctx.rsp)
+			ctx.rip = *(*uint64)(unsafe.Pointer(uintptr(ctx.rsp)))
+			ctx.rsp += 8
+		} else {
+			var handlerData unsafe.Pointer
+			winRtlVirtualUnwind(winUnwFlagNHandler, imageBase, pc, fn, ctx, &handlerData, &establisher, nil)
+		}
+		if step == 2 {
+			callerFP = establisher
+		} else if step == 3 {
+			grandFP = establisher
+		}
+	}
+	winReleaseContext(slot, page)
+	return callerFP, grandFP
+}
+
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func ehEnterWrapWithCaller(kind uint32) uint32 {
+	mp := gTLS.m
+	if mp == nil || mp.ehSlot == nil {
+		return ehWrapNoTok
+	}
+	callerFP, grandFP := ehWinCallerEstablishers2()
+	tok := ehWrapNoTok
+	if grandFP > callerFP {
+		tok = ehWrapPushFP(mp, grandFP, kind)
+	}
+	tok2 := ehWrapPushFP(mp, callerFP, kind)
+	if tok == ehWrapNoTok {
+		return tok2
+	}
+	return tok
 }
 
 //go:noinline

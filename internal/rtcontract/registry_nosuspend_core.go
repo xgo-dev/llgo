@@ -140,6 +140,7 @@ func init() {
 		"runtime.rtFuncTypeParam0",
 		"runtime.rtFuncTypeResultInfo",
 		"runtime.rtHashRegular",
+		"runtime.rtIsSingleBodyResumeFunc",
 		"runtime.rtIsSkipLogicalFunc",
 		"runtime.rtLookupEnv",
 		"runtime.rtLookupVirtFrame",

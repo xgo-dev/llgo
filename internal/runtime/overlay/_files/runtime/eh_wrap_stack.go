@@ -20,9 +20,10 @@ const (
 	ehWrapInlineCap uint32  = 4
 	ehWrapKindMask  uintptr = 7
 
-	ehWrapKindDeferUnwind     uint32 = 1 << 0
-	ehWrapKindCoroRecoverWrap uint32 = 1 << 1
-	ehWrapKindTransparent     uint32 = 1 << 2
+	ehWrapKindDeferUnwind     uint32 = 1
+	ehWrapKindCoroRecoverWrap uint32 = 2
+	ehWrapKindSingleBody      uint32 = 3
+	ehWrapKindTransparent     uint32 = 4
 )
 
 //go:nosplit
@@ -141,20 +142,36 @@ func ehWrapLookupKind(mp *mState, fp uintptr) uint32 {
 
 //go:nosplit
 //go:nowritebarrierrec
+func ehWrapMaxFP(mp *mState) uintptr {
+	if mp == nil || mp.ehWrap.n <= mp.ehWrap.base {
+		return 0
+	}
+	return (*ehWrapEntryAt(mp, mp.ehWrap.base)) &^ ehWrapKindMask
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func ehIsMarkedDeferUnwind(mp *mState, fp uintptr) bool {
-	return (ehWrapLookupKind(mp, fp) & ehWrapKindDeferUnwind) != 0
+	return ehWrapLookupKind(mp, fp) == ehWrapKindDeferUnwind
 }
 
 //go:nosplit
 //go:nowritebarrierrec
 func ehIsMarkedCoroRecoverWrap(mp *mState, fp uintptr) bool {
-	return (ehWrapLookupKind(mp, fp) & ehWrapKindCoroRecoverWrap) != 0
+	return ehWrapLookupKind(mp, fp) == ehWrapKindCoroRecoverWrap
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehIsMarkedSingleBody(mp *mState, fp uintptr) bool {
+	return ehWrapLookupKind(mp, fp) == ehWrapKindSingleBody
 }
 
 //go:nosplit
 //go:nowritebarrierrec
 func ehIsMarkedTransparent(mp *mState, fp uintptr) bool {
-	return (ehWrapLookupKind(mp, fp) & (ehWrapKindDeferUnwind | ehWrapKindTransparent)) != 0
+	k := ehWrapLookupKind(mp, fp)
+	return k == ehWrapKindDeferUnwind || k == ehWrapKindSingleBody || k == ehWrapKindTransparent
 }
 
 //go:nosplit

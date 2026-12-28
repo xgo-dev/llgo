@@ -65,6 +65,10 @@ func verifyArtifactsParallel(clangPath string, arts map[string]*dag.PackageArtif
 	return nil
 }
 
+func hasNoResume(mod *parsedIRModule, name string) bool {
+	return mod.funcs[name+"$resume"] == nil && mod.funcs[name+"$sb$resume"] == nil
+}
+
 func checkPoisonAndNonCoroUndef(mods map[string]*parsedIRModule) []string {
 	var errs []string
 	labels := make([]string, 0, len(mods))
@@ -534,10 +538,10 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 			bceFn != nil && !strings.Contains(bceFn.raw, "panicIndex"),
 			"ShowcaseSliceBCE must eliminate slice bounds-check panics")
 		add("syntax_builtins:pure_funcs_no_resume_coro",
-			mod.funcs["main.ShowcaseBuiltins$resume"] == nil &&
-				mod.funcs["main.ShowcaseSliceBCE$resume"] == nil &&
-				mod.funcs["main.ShowcaseGenerics$resume"] == nil,
-			"pure builtins/BCE/generics functions must not split into $resume coroutines")
+			hasNoResume(mod, "main.ShowcaseBuiltins") &&
+				hasNoResume(mod, "main.ShowcaseSliceBCE") &&
+				hasNoResume(mod, "main.ShowcaseGenerics"),
+			"pure builtins/BCE/generics functions must not split into $resume/$sb$resume coroutines")
 
 		snap := buildFullIRSnapshot(mod, []string{
 			"main.ShowcaseBuiltins",
@@ -572,8 +576,8 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 				deferRecFn != nil && slices.Contains(deferRecFn.calls, "runtime.gorecover"),
 			"ShowcaseDeferRecover must emit landingpad and ShowcaseDeferRecover$func1 must call runtime.gorecover")
 		add("control_defer_iter:pure_closure_no_resume",
-			mod.funcs["main.ShowcaseClosures$resume"] == nil,
-			"ShowcaseClosures must not split into $resume")
+			hasNoResume(mod, "main.ShowcaseClosures"),
+			"ShowcaseClosures must not split into $resume/$sb$resume")
 
 		snap := buildFullIRSnapshot(mod, []string{
 			"main.ShowcaseRangeIter",
@@ -675,8 +679,8 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 				strings.Contains(mathFn.raw, "cmpxchg"),
 			"ShowcaseMathBitsAtomicPure must emit hardware LLVM ops for sqrt/fabs/ctpop/fshl/atomic")
 		add("intrinsics:math_pure_no_resume_coro",
-			mainMod.funcs["main.ShowcaseMathBitsAtomicPure$resume"] == nil,
-			"pure math/bits/atomic function must not split into $resume")
+			hasNoResume(mainMod, "main.ShowcaseMathBitsAtomicPure"),
+			"pure math/bits/atomic function must not split into $resume/$sb$resume")
 		add("intrinsics:math_sqrt_body_single_hw_insn",
 			sqrtBody != nil && slices.Contains(sqrtBody.intrinsics, "llvm.sqrt.f64") &&
 				len(sqrtBody.calls) == 0 && strings.Count(sqrtBody.raw, "\n") <= 8,

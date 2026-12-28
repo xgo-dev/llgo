@@ -125,7 +125,7 @@ func main() {
 		panic(fmt.Sprintf("defer next 2 = (%d,%v)", v, ok))
 	}
 	dStop()
-	if dPreN != 3 || dPostN < 3 || dPostN > 4 || dStopN != dPostN+1 || !dStopLast || dStopPast {
+	if dPreN != 3 || dPostN != 3 || dStopN != 4 || !dStopLast || dStopPast {
 		panic(fmt.Sprintf("unexpected stop-defer counts: pre=%d post=%d stop=(%d,%v,%v)",
 			dPreN, dPostN, dStopN, dStopLast, dStopPast))
 	}

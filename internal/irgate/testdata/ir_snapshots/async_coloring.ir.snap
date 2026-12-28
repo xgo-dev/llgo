@@ -948,7 +948,7 @@ bb55:
 
 define internal i32 @"main.AsyncReflectCall$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = call i32 @"runtime.ehEnterWrap"(i32 4, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v0 = call i32 @"runtime.ehEnterWrap"(i32 3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   %v1 = getelementptr inbounds i8, ptr %arg0, i64 8
   store ptr %arg1, ptr %v1, align 8
   %v2 = call i64 @"main.AsyncReflectCall"(ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
@@ -1805,7 +1805,7 @@ bb67:
 
 define internal i32 @"main.AsyncReflectMethodByName$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = call i32 @"runtime.ehEnterWrap"(i32 4, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v0 = call i32 @"runtime.ehEnterWrap"(i32 3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   %v1 = getelementptr inbounds i8, ptr %arg0, i64 8
   store ptr %arg1, ptr %v1, align 8
   %v2 = call i64 @"main.AsyncReflectMethodByName"(ptr null, ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline

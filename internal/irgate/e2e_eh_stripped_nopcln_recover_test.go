@@ -28,6 +28,7 @@ func TestE2E_EHStrippedNoPCLNRecover(t *testing.T) {
 import (
 	"fmt"
 	"iter"
+	"reflect"
 	"runtime"
 	"time"
 )
@@ -97,6 +98,38 @@ func nestedLeafRecover() {
 
 func (emptyRecv) Nested() {
 	nestedLeafRecover()
+}
+
+func (emptyRecv) CallCB(cb func()) {
+	cb()
+}
+
+type reflectRecBox struct {
+	got any
+	ch  chan struct{}
+}
+
+//go:noinline
+func (b *reflectRecBox) DirectRec() {
+	b.got = recover()
+}
+
+//go:noinline
+func (b *reflectRecBox) SuspRec() {
+	parkBriefly()
+	<-b.ch
+	b.got = recover()
+}
+
+//go:noinline
+func (b *reflectRecBox) IndirectRec() {
+	b.got = helperIndirectRecover()
+}
+
+//go:noinline
+func (b *reflectRecBox) SuspIndirectRec() {
+	parkBriefly()
+	b.got = helperIndirectRecover()
 }
 
 var zeroArgDwrapSaw any
@@ -363,6 +396,132 @@ func testNegativeBoundaryControls() {
 	if nestedIndirectSaw != nil || p1bEscaped != "p1b-must-escape" {
 		panic(fmt.Sprintf("5f nested-in-mval indirect saw=%v escaped=%v, want <nil>/p1b-must-escape", nestedIndirectSaw, p1bEscaped))
 	}
+
+	// 5g. Codex P2 #3: f := e.CallCB; defer f(func() { cbSaw = recover() }).
+	//     CallCB has ParamCallMask != 0 and must NOT inline into $mval.
+	var cbSaw any = "UNSET"
+	var p2cEscaped any
+	func() {
+		defer func() { p2cEscaped = recover() }()
+		func() {
+			var e emptyRecv
+			f := e.CallCB
+			defer f(func() { cbSaw = recover() })
+			panic("p2c-must-escape")
+		}()
+	}()
+	if cbSaw != nil || p2cEscaped != "p2c-must-escape" {
+		panic(fmt.Sprintf("5g param-cb-in-mval indirect saw=%v escaped=%v, want <nil>/p2c-must-escape", cbSaw, p2cEscaped))
+	}
+}
+
+// 7. Deferred reflect.MakeFunc & reflect.Value.MethodByName direct recover()
+//    (both immediate and suspended via time.Sleep/channel) + negative indirect
+//    helper controls across default, -pclntab=none, and stripped -s -w builds.
+func testReflectMakeFuncAndMethodByNameRecover() {
+	fnType := reflect.TypeOf((func())(nil))
+
+	// 7a. MakeFunc immediate direct recover.
+	var mfImm any
+	func() {
+		fn := reflect.MakeFunc(fnType, func([]reflect.Value) []reflect.Value {
+			mfImm = recover()
+			return nil
+		}).Interface().(func())
+		defer fn()
+		panic("mf-imm")
+	}()
+	if mfImm != "mf-imm" {
+		panic(fmt.Sprintf("7a MakeFunc immediate got=%v, want mf-imm", mfImm))
+	}
+
+	// 7b. MakeFunc suspended (time.Sleep + channel) direct recover.
+	var mfSusp any
+	ch := make(chan struct{})
+	go func() {
+		time.Sleep(time.Millisecond)
+		close(ch)
+	}()
+	func() {
+		fn := reflect.MakeFunc(fnType, func([]reflect.Value) []reflect.Value {
+			parkBriefly()
+			<-ch
+			mfSusp = recover()
+			return nil
+		}).Interface().(func())
+		defer fn()
+		panic("mf-susp")
+	}()
+	if mfSusp != "mf-susp" {
+		panic(fmt.Sprintf("7b MakeFunc suspended got=%v, want mf-susp", mfSusp))
+	}
+
+	// 7c. MakeFunc negative controls: indirect helper (immediate & suspended) MUST return nil.
+	for _, susp := range []bool{false, true} {
+		var indSaw any = "UNSET"
+		var escaped any
+		func() {
+			defer func() { escaped = recover() }()
+			func() {
+				fn := reflect.MakeFunc(fnType, func([]reflect.Value) []reflect.Value {
+					if susp {
+						parkBriefly()
+					}
+					indSaw = helperIndirectRecover()
+					return nil
+				}).Interface().(func())
+				defer fn()
+				panic("mf-ind-escape")
+			}()
+		}()
+		if indSaw != nil || escaped != "mf-ind-escape" {
+			panic(fmt.Sprintf("7c MakeFunc indirect(susp=%v) saw=%v escaped=%v", susp, indSaw, escaped))
+		}
+	}
+
+	// 7d. MethodByName immediate direct recover.
+	boxImm := &reflectRecBox{got: "UNSET"}
+	func() {
+		fn := reflect.ValueOf(boxImm).MethodByName("DirectRec").Interface().(func())
+		defer fn()
+		panic("mbn-imm")
+	}()
+	if boxImm.got != "mbn-imm" {
+		panic(fmt.Sprintf("7d MethodByName immediate got=%v, want mbn-imm", boxImm.got))
+	}
+
+	// 7e. MethodByName suspended (time.Sleep + channel) direct recover.
+	ch2 := make(chan struct{})
+	go func() {
+		time.Sleep(time.Millisecond)
+		close(ch2)
+	}()
+	boxSusp := &reflectRecBox{got: "UNSET", ch: ch2}
+	func() {
+		fn := reflect.ValueOf(boxSusp).MethodByName("SuspRec").Interface().(func())
+		defer fn()
+		panic("mbn-susp")
+	}()
+	if boxSusp.got != "mbn-susp" {
+		panic(fmt.Sprintf("7e MethodByName suspended got=%v, want mbn-susp", boxSusp.got))
+	}
+
+	// 7f. MethodByName negative controls: indirect helper (immediate & suspended) MUST return nil.
+	for _, method := range []string{"IndirectRec", "SuspIndirectRec"} {
+		boxInd := &reflectRecBox{got: "UNSET"}
+		var escaped any
+		func() {
+			defer func() { escaped = recover() }()
+			func() {
+				fn := reflect.ValueOf(boxInd).MethodByName(method).Interface().(func())
+				defer fn()
+				panic("mbn-ind-escape")
+			}()
+		}()
+		if boxInd.got != nil || escaped != "mbn-ind-escape" {
+			panic(fmt.Sprintf("7f MethodByName %s saw=%v escaped=%v", method, boxInd.got, escaped))
+		}
+	}
 }
 
 // 6. Codex P2 #1 & P2 #2: zero-arg non-void $dwrap, $expr method expression,
@@ -421,6 +580,7 @@ func main() {
 	testNestedSupersessionAndTest6()
 	testNegativeBoundaryControls()
 	testZeroArgDwrapAndPromotedWrappers()
+	testReflectMakeFuncAndMethodByNameRecover()
 	fmt.Println("STRIPPED_NOPCLN_EH_OK")
 }
 `)

@@ -120,9 +120,10 @@ func ehSaveAndClear() (unsafe.Pointer, unsafe.Pointer) { return nil, nil }
 
 const (
 	ehWrapNoTok               uint32 = ^uint32(0)
-	ehWrapKindDeferUnwind     uint32 = 1 << 0
-	ehWrapKindCoroRecoverWrap uint32 = 1 << 1
-	ehWrapKindTransparent     uint32 = 1 << 2
+	ehWrapKindDeferUnwind     uint32 = 1
+	ehWrapKindCoroRecoverWrap uint32 = 2
+	ehWrapKindSingleBody      uint32 = 3
+	ehWrapKindTransparent     uint32 = 4
 )
 
 //go:noinline
@@ -130,9 +131,22 @@ const (
 //go:nowritebarrier
 func ehEnterWrap(kind uint32) uint32 { _ = kind; return ehWrapNoTok }
 
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func ehEnterWrapWithCaller(kind uint32) uint32 { _ = kind; return ehWrapNoTok }
+
 //go:nosplit
 //go:nowritebarrierrec
 func ehLeaveWrap(tok uint32) { _ = tok }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapMaxFP(mp *mState) uintptr { _ = mp; return 0 }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehIsMarkedSingleBody(mp *mState, fp uintptr) bool { _, _ = mp, fp; return false }
 
 //go:nosplit
 //go:nowritebarrierrec
@@ -158,6 +172,12 @@ func ehBacktraceSupported() bool { return false }
 //go:nosplit
 func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int {
 	_, _, _, _, _ = skip, pcs, entries, maxFrames, maxEntries
+	return 0
+}
+
+//go:nosplit
+func ehBacktraceWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntries int) int {
+	_, _, _, _, _, _ = skip, pcs, entries, fps, maxFrames, maxEntries
 	return 0
 }
 
