@@ -21,6 +21,7 @@ type entryMainOpts struct {
 	pclnLoadPolicy  uint32
 	workerStackSize uint64
 	noUnwind        bool
+	noGoSpawn       bool
 }
 
 // buildEntryMainCGU synthesizes the minimal executable startup entry CGU
@@ -93,6 +94,15 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 			TypeID:     tyI8,
 			Linkage:    lir.LinkExternal,
 			TLSModel:   lir.TLSInitialExec,
+			ExternDecl: true,
+		})
+	}
+	wantNoGoSpawn := opts.noGoSpawn && !isEmbedded && (spec == nil || !spec.IsWasm())
+	if wantNoGoSpawn {
+		cgu.Globals = append(cgu.Globals, lir.Global{
+			Sym:        "runtime.rtNoGoSpawn",
+			TypeID:     tyI32,
+			Linkage:    lir.LinkExternal,
 			ExternDecl: true,
 		})
 	}
@@ -254,6 +264,11 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	if wantWorkerStack {
 		szVal := blk.AddValue(lir.OpConstInt, tyI64, int64(opts.workerStackSize), "")
 		callGo("runtime.rtSetWorkerStackSize", szVal.ID)
+	}
+	if wantNoGoSpawn {
+		noGoAddr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, "runtime.rtNoGoSpawn")
+		one := blk.AddValue(lir.OpConstInt, tyI32, 1, "")
+		blk.AddValue(lir.OpStore, tyVoid, 4, "", noGoAddr.ID, one.ID)
 	}
 	pclnInitEmitted := false
 	emitPCLNInit := func() {
@@ -534,6 +549,14 @@ func planExeEntryMain(
 				cfg.PCLNLoad == build.PCLNLoadBackground ||
 				!prepared.facts.ClosedTypeDomain() {
 				opts.runMainSym = "runtime.rtRunMain"
+			}
+			if cfg.Mode == build.ModeExe &&
+				!(cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground) &&
+				!caps.PluginHostOpenWorld &&
+				!prepared.facts.HasCCallback() &&
+				!prepared.facts.LoopPreemptActive() &&
+				(caps.RuntimeInitFlags&goir.UsesGoSpawn) == 0 {
+				opts.noGoSpawn = true
 			}
 		}
 	}

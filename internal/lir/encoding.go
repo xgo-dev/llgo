@@ -27,8 +27,9 @@ const (
 // High instruction flags occupying bits [24..31] (strictly above the [16..23]
 // explicit alignment field).
 const (
-	FlagNoInline uint32 = 1 << (24 + iota) // Prevent LLVM inlining at this call/invoke site (bit 24)
-	FlagCold                               // Mark call/invoke site cold (bit 25)
+	FlagNoInline     uint32 = 1 << (24 + iota) // Prevent LLVM inlining at this call/invoke site (bit 24)
+	FlagCold                                   // Mark call/invoke site cold (bit 25)
+	FlagSingleThread                           // OpFence syncscope("singlethread") compiler barrier (bit 26)
 )
 
 // EncodeAlignFlag encodes a power-of-two alignment (1 .. 1<<62) into

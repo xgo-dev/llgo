@@ -35,6 +35,7 @@ type mState struct {
 	spinning          bool
 	activeLoop        bool
 	inWorkerLoop      bool
+	cSlow             uint32
 	lockedThread      int32
 	locks             int32
 	forkDepth         uint32
@@ -329,14 +330,10 @@ var (
 )
 
 //go:nosplit
-func tlsPtr() unsafe.Pointer {
-	return unsafe.Pointer(&gTLS)
-}
+func tlsPtr() unsafe.Pointer { return unsafe.Pointer(&gTLS) }
 
 //go:nosplit
-func rtCurTLS() *tlsState {
-	return &gTLS
-}
+func rtCurTLS() *tlsState { return &gTLS }
 
 //go:noinline
 //go:nosplit
@@ -450,14 +447,10 @@ func makeClosure(fnAddr unsafe.Pointer, envSize uintptr) unsafe.Pointer {
 
 //go:nosplit
 //go:nowritebarrierrec
-func setClosureCtx(fnVal unsafe.Pointer) {
-	gTLS.closureCtx = fnVal
-}
+func setClosureCtx(fnVal unsafe.Pointer) { gTLS.closureCtx = fnVal }
 
 //go:nosplit
-func getClosureCtx() unsafe.Pointer {
-	return gTLS.closureCtx
-}
+func getClosureCtx() unsafe.Pointer { return gTLS.closureCtx }
 
 //go:nosplit
 //go:nowritebarrier
@@ -487,6 +480,10 @@ func exitsyscall() {
 		return
 	}
 	if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
+		if rtAtomicLoadSeq32(&mp.cSlow) != 0 {
+			exitsyscallSlow(mp)
+			return
+		}
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			gcSTWPark()
 			if mp.id >= 0 && rtAtomicLoadRelaxed32(&rtMultiM) != 0 {

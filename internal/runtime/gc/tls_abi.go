@@ -47,6 +47,7 @@ type TLSLayout struct {
 	MCacheOffset      int64 // unsafe.Pointer (cached &mp.tlab[0])
 	PreemptFlagOffset int64 // uint32 (per-M atomic preemption flag)
 	MCStateOffset     int64 // uint32 offset of atomic CState word inside *mState (0)
+	MCSlowOffset      int64 // uint32 offset of asymmetric slow-path bitmask inside *mState (12)
 	Size              int64
 	Align             int64
 }
@@ -71,6 +72,7 @@ func TLSLayoutForTarget(goWordSize, physAddrSize int64) TLSLayout {
 		MCacheOffset:      6 * goWordSize,
 		PreemptFlagOffset: 7 * goWordSize,
 		MCStateOffset:     0,
+		MCSlowOffset:      12,
 		Size:              7*goWordSize + 8,
 		Align:             goWordSize,
 	}

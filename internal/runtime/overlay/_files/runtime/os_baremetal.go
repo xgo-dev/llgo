@@ -117,6 +117,15 @@ func osAllocChunkSize() uintptr { return 4096 }
 func osFreePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
 
 //go:nosplit
+//go:nowritebarrierrec
+func osAsymBarrier(initOnly bool) bool {
+	if !initOnly {
+		rtAtomicFence()
+	}
+	return false
+}
+
+//go:nosplit
 func osScavengePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
 
 //go:nosplit

@@ -47,11 +47,12 @@ type Options struct {
 	// backend.Options.DebugInfo controls whether full DWARF sections are kept
 	// in the final object file. Like Go's default pclntab before -trimpath,
 	// .llgo_pcln embeds compiler-visible source paths from these line tables.
-	DebugInfo           bool
-	LineTablesOnly      bool // Emit source locs/inline sites without DWARF types or local vars
-	StringOverrides     map[string]string
-	HideInternalSymbols bool
-	InlineRuntimeHooks  bool // Attach Stage 6 alwaysinline GC/TLS hooks before Verify/ShardCGU
+	DebugInfo                       bool
+	LineTablesOnly                  bool // Emit source locs/inline sites without DWARF types or local vars
+	StringOverrides                 map[string]string
+	HideInternalSymbols             bool
+	InlineRuntimeHooks              bool // Attach alwaysinline GC/TLS hooks before Verify/ShardCGU
+	DisableSingleThreadCCallElision bool // Force full m.cState isolation even when !UsesGoSpawn
 }
 
 // MaxScalarAggregateBytes is the Stage 6 scalar-SROA ceiling above which

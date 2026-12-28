@@ -24,6 +24,7 @@ const (
 	sysNrMmap             uintptr = 222
 	sysNrMadvise          uintptr = 233
 	sysNrGetrandom        uintptr = 278
+	sysNrMembarrier       uintptr = 283
 )
 
 // linuxEpollEvent matches Linux arm64 struct epoll_event (16 bytes).

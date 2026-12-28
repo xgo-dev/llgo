@@ -191,6 +191,7 @@ func gcAfterCOWForkInChild() {
 		if mp.locks <= 0 {
 			mp.locks = 1
 		}
+		rtAtomicStoreSeq32(&mp.cSlow, 0)
 		rtAtomicStoreSeq32(&mp.preemptState, rtPreemptStateClear)
 		if t := mp.tls; t != nil {
 			rtAtomicStoreSeq32(&t.preemptFlag, 0)
@@ -298,19 +299,35 @@ func gcStopTheWorld(self *mState) {
 			}
 		}
 	}
+	asym := rtAtomicLoadRelaxed32(&rtAsymCBarrier) != 0
 	rtAtomicStorePtr(&gcCollectorM, unsafe.Pointer(self))
 	rtPreemptSetSTW()
 	rtAtomicStoreSeq32(&gcSTWRequested, 1)
 	if rtAtomicLoadSeq32(&gcForkWaiters) != 0 {
 		osFutexWake(&gcForkState, 0x7fffffff)
 	}
+	if asym {
+		for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+			if mp != self {
+				rtAtomicOrBit32(&mp.cSlow, mCSlowSTW)
+			}
+		}
+		_ = osAsymBarrier(false)
+	}
 
 	spins := 0
 	for {
 		allStopped := rtAtomicLoadSeq32(&rtSysmonInRetake) == 0
+		needAsymBarrier := false
 		if allStopped {
 			for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 				if mp == self {
+					continue
+				}
+				if asym && (rtAtomicLoadSeq32(&mp.cSlow)&mCSlowSTW) == 0 {
+					rtAtomicOrBit32(&mp.cSlow, mCSlowSTW)
+					needAsymBarrier = true
+					allStopped = false
 					continue
 				}
 				st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
@@ -323,6 +340,12 @@ func gcStopTheWorld(self *mState) {
 					}
 					allStopped = false
 				case mCStateInC:
+					if asym {
+						if (rtAtomicLoadSeq32(&mp.cSlow) & mCSlowNeedAcquire) == 0 {
+							rtAtomicOrBit32(&mp.cSlow, mCSlowNeedAcquire)
+						}
+						continue
+					}
 					if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateDetachedSTW)) {
 						continue
 					}
@@ -338,6 +361,10 @@ func gcStopTheWorld(self *mState) {
 				}
 			}
 		}
+		if needAsymBarrier {
+			_ = osAsymBarrier(false)
+			continue
+		}
 		if allStopped {
 			break
 		}
@@ -348,6 +375,9 @@ func gcStopTheWorld(self *mState) {
 			osYield()
 		}
 	}
+	if asym {
+		_ = osAsymBarrier(false)
+	}
 	// Acquire fence ensuring all prior mutator memory writes are visible to STW.
 	rtAtomicFence()
 }
@@ -357,9 +387,15 @@ func gcStopTheWorld(self *mState) {
 //
 //go:nosplit
 func gcStartTheWorld(self *mState) {
-	_ = self
 	if rtMultiM == 0 {
 		return
+	}
+	if rtAtomicLoadRelaxed32(&rtAsymCBarrier) != 0 {
+		for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+			if mp != self {
+				rtAtomicAndNotBit32(&mp.cSlow, mCSlowSTW)
+			}
+		}
 	}
 	rtAtomicStorePtr(&gcCollectorM, nil)
 	rtAtomicStoreSeq32(&gcSTWRequested, 0)

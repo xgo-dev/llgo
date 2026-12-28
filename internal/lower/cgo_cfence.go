@@ -95,15 +95,22 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 	fn.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bUnw})
 
 	bAfterExit := fn.AddBlock()
+	asymTarget := targetSupportsAsymCBarrier(pl.opts.Target)
 	if needExit {
-		bExitSlow := fn.AddBlock()
-		okExit := fn.AddValue(bNorm, lir.OpAtomicCmpXchg, pl.tl.i1T, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal, cGoVal)
-		fn.Value(okExit).AddFlags(lir.FlagLikely)
-		fn.SetBlock(bNorm, lir.BlockIf, []ssa.ValueID{okExit}, []ssa.BlockID{bAfterExit, bExitSlow})
+		if asymTarget {
+			exitCall := fn.AddValue(bNorm, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
+			fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
+			fn.SetBlock(bNorm, lir.BlockPlain, nil, []ssa.BlockID{bAfterExit})
+		} else {
+			bExitSlow := fn.AddBlock()
+			okExit := fn.AddValue(bNorm, lir.OpAtomicCmpXchg, pl.tl.i1T, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal, cGoVal)
+			fn.Value(okExit).AddFlags(lir.FlagLikely)
+			fn.SetBlock(bNorm, lir.BlockIf, []ssa.ValueID{okExit}, []ssa.BlockID{bAfterExit, bExitSlow})
 
-		exitCall := fn.AddValue(bExitSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
-		fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
-		fn.SetBlock(bExitSlow, lir.BlockPlain, nil, []ssa.BlockID{bAfterExit})
+			exitCall := fn.AddValue(bExitSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
+			fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
+			fn.SetBlock(bExitSlow, lir.BlockPlain, nil, []ssa.BlockID{bAfterExit})
+		}
 	} else {
 		fn.SetBlock(bNorm, lir.BlockPlain, nil, []ssa.BlockID{bAfterExit})
 	}
@@ -133,14 +140,20 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 	}
 	bUnwDone := fn.AddBlock()
 	if needExit {
-		bUnwSlow := fn.AddBlock()
-		okUnw := fn.AddValue(bUnw, lir.OpAtomicCmpXchg, pl.tl.i1T, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal, cGoVal)
-		fn.Value(okUnw).AddFlags(lir.FlagLikely)
-		fn.SetBlock(bUnw, lir.BlockIf, []ssa.ValueID{okUnw}, []ssa.BlockID{bUnwDone, bUnwSlow})
+		if asymTarget {
+			exitCall := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
+			fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
+			fn.SetBlock(bUnw, lir.BlockPlain, nil, []ssa.BlockID{bUnwDone})
+		} else {
+			bUnwSlow := fn.AddBlock()
+			okUnw := fn.AddValue(bUnw, lir.OpAtomicCmpXchg, pl.tl.i1T, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal, cGoVal)
+			fn.Value(okUnw).AddFlags(lir.FlagLikely)
+			fn.SetBlock(bUnw, lir.BlockIf, []ssa.ValueID{okUnw}, []ssa.BlockID{bUnwDone, bUnwSlow})
 
-		exitCall := fn.AddValue(bUnwSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
-		fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
-		fn.SetBlock(bUnwSlow, lir.BlockPlain, nil, []ssa.BlockID{bUnwDone})
+			exitCall := fn.AddValue(bUnwSlow, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
+			fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
+			fn.SetBlock(bUnwSlow, lir.BlockPlain, nil, []ssa.BlockID{bUnwDone})
+		}
 	} else {
 		fn.SetBlock(bUnw, lir.BlockPlain, nil, []ssa.BlockID{bUnwDone})
 	}

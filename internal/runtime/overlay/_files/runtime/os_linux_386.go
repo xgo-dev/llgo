@@ -24,6 +24,7 @@ const (
 	sysNrEventfd2         uintptr = 328
 	sysNrEpollCreate1     uintptr = 329
 	sysNrGetrandom        uintptr = 355
+	sysNrMembarrier       uintptr = 375
 )
 
 // linuxEpollEvent matches Linux 386 struct epoll_event (12 bytes).

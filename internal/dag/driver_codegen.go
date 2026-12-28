@@ -109,6 +109,9 @@ func (d *Driver) lowerPackageToCGU(
 	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = cfg.OptLevel != build.OptO0 && pkgPath != "runtime"
+	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||
+		coroMode != coro.ModeStackless ||
+		(cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground)
 	cgu, err := lower.Run(work, prep.facts, lowerOpts)
 	if err != nil {
 		return nil, midDur, 0, fmt.Errorf("dag: stage 6 lower %s: %w", pkgPath, err)
@@ -269,6 +272,9 @@ func (d *Driver) buildReachableCodegenActions(
 				pl := &plans[idx]
 				pl.pkgPath = pPath
 				pl.pkgCfg = StringOverridesConfig(baseCodegenCfg, prep.pkgOverrides[pPath])
+				if cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground && !prep.facts.IsSharedStdPkg(pPath) {
+					pl.pkgCfg = sha256.Sum256(append(pl.pkgCfg[:], 'B'))
+				}
 				if pPath == prep.entryPkgPath {
 					pl.pkgCfg = StartupConfig(pl.pkgCfg, prep.facts.ProgramCaps().RuntimeInitFlags)
 				}

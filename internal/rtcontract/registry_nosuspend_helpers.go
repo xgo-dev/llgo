@@ -438,6 +438,7 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{MemEffect: MemNoWB, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
 		"runtime.darwinSyscallRawNSlow",
+		"runtime.rtCallWinVoid0",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Escape: EscapeReadOnly, MemEffect: MemReadOnly, Boundary: BoundaryNoSplit},
