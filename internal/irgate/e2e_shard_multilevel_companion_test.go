@@ -143,9 +143,10 @@ func main() {
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			// Use an isolated cold cache so shared L3 cache hits can never
+			// Use an isolated cold cache subdirectory (created 0700 by diskcache
+			// even under umask 0002 on Linux CI) so shared L3 cache hits can never
 			// bypass compileAndCachePlannedShard and omit shard DebugTrace IDs.
-			coldDrv := newTestDriver(t, be, t.TempDir())
+			coldDrv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 			tmp := t.TempDir()
 			outBin := filepath.Join(tmp, "shard_linkname_"+tc.name)
 			if spec.IsWindows() {
