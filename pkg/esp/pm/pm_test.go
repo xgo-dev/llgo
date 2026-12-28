@@ -24,6 +24,7 @@ func resetPM() {
 	allLocks = nil
 	lockCounts = [numKinds]int{}
 	lightSleepOn = false
+	lightSleepBusy = nil
 	lightSleeps = 0
 	lightSleepMs = 0
 	pmMu.Unlock()

@@ -32,9 +32,10 @@
 //
 // NoLightSleep never changes the CPU frequency. It gates automatic light
 // sleep: while any NoLightSleep lock is held the scheduler's idle park stays
-// on the WFI path, and the WiFi, Bluetooth, BLE and wakenet drivers hold one
-// from start to stop so the frozen runtime clock of a light sleep can never
-// cut into the radio stacks' timing.
+// on the WFI path. The WiFi, Bluetooth, BLE and wakenet drivers hold one from
+// before their bring-up to stop, and pkg/esp/core1 vetoes light sleep while a
+// core-1 job is in flight, so the frozen runtime clock of a light sleep can
+// never cut into the radio stacks' timing or a core-1 job.
 //
 // # Automatic light sleep
 //
@@ -235,10 +236,14 @@ var (
 	lockCounts   [numKinds]int // reference counts per lock kind
 	lightSleepOn bool          // idle light sleep hook currently enabled
 
+	// lightSleepBusy is an extra veto the idle hook consults before entering
+	// light sleep, independent of the lock counts: pkg/esp/core1 installs a
+	// probe that reports a core-1 job in flight, which owns the Go heap and
+	// relies on the shared clock tree the park would change.
+	lightSleepBusy func() bool
+
 	// Counters for the idle light sleeps the S31 hook performed, read back
-	// through GetStats. Written from the scheduler's idle path on the single
-	// hart and read under pmMu: the cooperative scheduler never preempts the
-	// writer, so plain words are safe.
+	// through GetStats. The hook updates them under pmMu.
 	lightSleeps  uint64
 	lightSleepMs uint64
 )
@@ -415,6 +420,30 @@ func idleLightSleepAllowedLocked() bool {
 	return configured && config.LightSleep && lockCounts[NoLightSleep] == 0
 }
 
+// SetLightSleepBusyProbe installs (or clears, with nil) a probe the idle
+// hook consults before entering automatic light sleep. It lets a subsystem
+// veto light sleep for its own busy window without a pm lock transition;
+// pkg/esp/core1 reports a core-1 job in flight that way.
+func SetLightSleepBusyProbe(probe func() bool) {
+	pmMu.Lock()
+	lightSleepBusy = probe
+	pmMu.Unlock()
+}
+
+// idleLightSleepReady reports whether the scheduler's idle hook may enter
+// light sleep right now: allowed by Configure and the locks, and no busy
+// probe veto. The S31 idle hook calls it on every park, since a busy window
+// can begin and end without a lock transition.
+func idleLightSleepReady() bool {
+	pmMu.Lock()
+	ok := idleLightSleepAllowedLocked()
+	if ok && lightSleepBusy != nil && lightSleepBusy() {
+		ok = false
+	}
+	pmMu.Unlock()
+	return ok
+}
+
 // updateLightSleepLocked tells the backend to enable or disable the idle
 // light-sleep hook when the allowed state changed. Caller holds pmMu.
 func updateLightSleepLocked() {
@@ -427,32 +456,40 @@ func updateLightSleepLocked() {
 }
 
 // HoldNoLightSleep lazily creates the NoLightSleep lock named name in *slot
-// and holds one reference on it. The WiFi, Bluetooth, BLE and wakenet
-// drivers call it from their start path so the idle park stays on the WFI
-// path while the subsystem that depends on the runtime clock is running.
-// Calling it while the reference is already held is a no-op.
-func HoldNoLightSleep(slot **Lock, name string) {
+// and holds one reference on it. The drivers call it before their bring-up
+// so the idle park stays on the WFI path while the subsystem that depends on
+// the runtime clock is running. Calling it while the reference is already
+// held is a no-op.
+//
+// It returns the Acquire error when the reference could not be taken (the
+// policy switch that follows a reference change failed); the lock is already
+// stored in *slot, so a later call retries the Acquire.
+func HoldNoLightSleep(slot **Lock, name string) error {
 	if slot == nil {
-		return
+		return nil
 	}
 	if *slot == nil {
 		lk, err := NewLock(NoLightSleep, name)
 		if err != nil {
-			return
+			return err
 		}
 		*slot = lk
 	}
 	if (*slot).Count() == 0 {
-		_ = (*slot).Acquire()
+		return (*slot).Acquire()
 	}
+	return nil
 }
 
 // ReleaseNoLightSleep drops the reference HoldNoLightSleep took. Calling it
-// with nothing held (or a nil slot) is a no-op.
-func ReleaseNoLightSleep(slot **Lock) {
-	if slot != nil && *slot != nil && (*slot).Count() > 0 {
-		_ = (*slot).Release()
+// with nothing held (or a nil slot) is a no-op. It returns the Release error
+// when the reference could not be dropped; the lock then stays held, which
+// keeps light sleep suppressed.
+func ReleaseNoLightSleep(slot **Lock) error {
+	if slot == nil || *slot == nil || (*slot).Count() == 0 {
+		return nil
 	}
+	return (*slot).Release()
 }
 
 // sleepTicksToClockTicks converts the LP slow-clock ticks measured across a
@@ -460,8 +497,9 @@ func ReleaseNoLightSleep(slot **Lock) {
 // LP slow clock rate (sleep.SlowClockHz) and ticksPerUs the runtime clock's
 // calibrated ticks per microsecond (llgoTimeTicksPerUs): the elapsed time is
 // lp_ticks/slowHz seconds and a second is ticksPerUs*1e6 runtime ticks. The
-// result wraps at 32 bits like the runtime clock itself. A single scheduler
-// idle park is capped at half a 32-bit wrap window, which keeps the product
+// result wraps at 32 bits like the runtime clock itself. The scheduler caps
+// a single idle park at baremetalIdleMaxTicks (1<<29 runtime ticks, about
+// 33 s at 16 MHz: 1/8 of the 32-bit wrap window), which keeps the product
 // inside uint64 on the S31's clocks.
 func sleepTicksToClockTicks(lpTicks uint64, slowHz, ticksPerUs uint32) uint32 {
 	if slowHz == 0 || ticksPerUs == 0 {
@@ -480,7 +518,9 @@ type Stats struct {
 	FreqMHz    int    // last applied CPU frequency; 0 before the first switch
 	Switches   uint64 // hardware frequency switches performed
 	// LightSleep reports whether the idle light-sleep hook is currently
-	// enabled (LightSleep configured and no NoLightSleep lock held).
+	// enabled (LightSleep configured and no NoLightSleep lock held). A busy
+	// core-1 job vetoes each idle park on top of that; the hook stays
+	// installed across the veto.
 	LightSleep bool
 	// LightSleeps counts the idle light sleeps the S31 hook entered.
 	LightSleeps uint64

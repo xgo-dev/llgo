@@ -126,21 +126,13 @@ func cpllMHz() int {
 	return xtalMHz * int(fb) / int(ref)
 }
 
-// slowClockCalibrated records that the LP slow clock rate was measured. The
-// 20 ms calibration spin runs while the runtime clock still ticks (before
-// any idle light sleep), so enabling the hook pays it once up front instead
-// of letting the first idle park absorb it.
-var slowClockCalibrated bool
-
 // hwSetIdleLightSleep installs or clears the runtime's idle light-sleep hook.
-// Enabling also calibrates the LP slow clock the idle sleep measures time
-// with.
+// Enabling also measures the LP slow clock the idle sleep is timed with: the
+// calibration spin runs while the runtime clock still ticks, so it is paid
+// once up front instead of inside the first idle park.
 func hwSetIdleLightSleep(enable bool) {
 	if enable {
-		if !slowClockCalibrated {
-			sleep.SlowClockHz()
-			slowClockCalibrated = true
-		}
+		sleep.SlowClockHz()
 		setIdleLightSleep(1)
 		return
 	}
@@ -150,21 +142,30 @@ func hwSetIdleLightSleep(enable bool) {
 // llgo_pm_s31_idle_light_sleep is the runtime idle hook: the scheduler passes
 // the wait to the earliest deadline in microseconds, this sleeps on the LP
 // timer and steps the runtime clock by the elapsed LP time. It returns 1
-// after a completed sleep and 0 to fall back to the WFI park (a PMU
-// rejection or a missing slow clock).
+// after a completed sleep and 0 to fall back to the WFI park: a PMU
+// rejection, a missing slow clock, or a veto (NoLightSleep, a core-1 job in
+// flight). The hook runs on the idle path with interrupts masked, so it must
+// not allocate.
 //
 //export llgo_pm_s31_idle_light_sleep
 func llgo_pm_s31_idle_light_sleep(us uint32) int32 {
-	ticks, err := sleep.IdleLightSleep(time.Duration(us) * time.Microsecond)
-	if err != nil {
+	if !idleLightSleepReady() {
 		return 0
 	}
 	hz := sleep.SlowClockHz()
 	if hz == 0 {
 		return 0
 	}
+	ticks, err := sleep.IdleLightSleep(time.Duration(us) * time.Microsecond)
+	if err != nil {
+		return 0
+	}
+	// Advance the clock before anything that can still fail: the sleep
+	// already happened, so its elapsed time must reach the runtime clock.
 	clockAddSleepTicks(sleepTicksToClockTicks(ticks, hz, runtimeClockTicksPerUs()))
+	pmMu.Lock()
 	lightSleeps++
 	lightSleepMs += ticks * 1000 / uint64(hz)
+	pmMu.Unlock()
 	return 1
 }

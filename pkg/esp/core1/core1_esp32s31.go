@@ -18,7 +18,11 @@
 
 package core1
 
-import _ "unsafe" // for go:linkname
+import (
+	_ "unsafe" // for go:linkname
+
+	"github.com/xgo-dev/llgo/pkg/esp/pm"
+)
 
 // LLGoFiles compiles the core-1 entry, its boot sequence, its static stack
 // and the volatile word accessors into every binary that imports this package.
@@ -75,6 +79,11 @@ func jobBusy() bool {
 // worker goroutine and stack bounds) and then runs the boot sequence that
 // points core 1 at the shared entry.
 //
+// It also registers the work slot as an automatic light-sleep veto: while a
+// job is in flight the scheduler's idle park must stay on the WFI path, since
+// the job owns the Go heap and the light-sleep clock park changes the clock
+// tree it runs on.
+//
 // It is idempotent and must be called on core 0.
 func Ensure() bool {
 	if core1Up {
@@ -85,6 +94,7 @@ func Ensure() bool {
 			return false
 		}
 		workerBound = true
+		pm.SetLightSleepBusyProbe(jobBusy)
 	}
 	if cBoot() != 0 {
 		return false
@@ -95,7 +105,8 @@ func Ensure() bool {
 
 // Run hands fn to HP core 1 and blocks until it returns. It reports false
 // when core 1 cannot be brought up, another job is still in flight, or the
-// wait bound expires.
+// wait bound expires. A wait timeout leaves the job running: core 1 still
+// owns the Go heap and the slot stays busy until the job finishes.
 //
 // What a core-1 job may and may not do:
 //   - It may compute (floating point included), read and write Go memory, and

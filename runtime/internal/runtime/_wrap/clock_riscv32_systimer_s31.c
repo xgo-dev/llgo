@@ -36,7 +36,7 @@
  *     bit29 (asserts within a few ticks, measured on the C3), then read
  *     UNIT0_VALUE_LO (0x20399044).
  *
- * Only the low 32 bits are used - the wrap window is 134 s at 16 MHz - and
+ * Only the low 32 bits are used - the wrap window is 268 s at 16 MHz - and
  * the runtime's forward-distance extension owns the carry. The bounded
  * handshake spin falls back to the last returned value so the clock can
  * never regress even if the valid handshake stalls. Integer-only register

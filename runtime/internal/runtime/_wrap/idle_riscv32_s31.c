@@ -47,10 +47,15 @@
  * the CPU into light sleep on the LP timer (the SYSTIMER stops in light
  * sleep, so the SYSTIMER comparator cannot wake it) and compensates the
  * runtime clock. The hook returns 0 when the sleep did not happen (refused,
- * unavailable), and the park falls back to the WFI path below unchanged.
- * mstatus.MIE is masked across the hook call (the plain boot path leaves it
- * set) and restored afterwards: the radio stacks that rely on live
- * interrupts hold NoLightSleep, so the hook is not installed for them.
+ * unavailable, a busy core-1 job), and the park falls back to the WFI path
+ * below unchanged. mstatus.MIE is masked across the hook call (the plain
+ * boot path leaves it set) and restored afterwards.
+ *
+ * The light-sleep branch runs only when the WFI path would park: the
+ * mintthresh check and the "no enabled CLIC line pending" probe come first,
+ * so an interrupt that is already deliverable is serviced before the CPU
+ * parks (WFI would wake at once; light sleep would hold it for the whole
+ * deadline).
  */
 #include <stdint.h>
 
@@ -69,6 +74,7 @@
 #define S31_CLIC_CTRL_BASE 0x10801000u
 #define S31_INTR_MATRIX    0x20585000u
 #define S31_ST_TGT0_SRC    33u /* ETS_SYSTIMER_TARGET0_INTR_SOURCE */
+#define S31_CLIC_NUM_INTR  48u /* CLIC_INT_INFO_REG.num_int */
 
 #define S31_IDLE_CLIC_LINE (30u + 16u) /* CPU line 30 -> CLIC line 46 */
 
@@ -107,6 +113,20 @@ static int systimer_now64(uint64_t *out)
     return 0;
 }
 
+/* clic_any_pending reports whether any CLIC line is both enabled and
+ * pending: such an interrupt must be taken before a light sleep, not held
+ * back for the whole idle deadline by the parked CPU. */
+static int clic_any_pending(void)
+{
+    for (uint32_t line = 0; line < S31_CLIC_NUM_INTR; line++) {
+        uint32_t w = rd32(S31_CLIC_CTRL_BASE + 4u * line);
+        if ((w & 0x100u) != 0u && (w & 1u) != 0u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* llgo_s31_idle_sleep parks the hart until delta_ticks SYSTIMER ticks have
  * elapsed or another pending interrupt wakes WFI. It returns immediately
  * when the environment makes a park unsafe. */
@@ -119,8 +139,21 @@ void llgo_s31_idle_sleep(uint32_t delta_ticks)
     __asm__ volatile("csrr %0, mstatus" : "=r"(mstatus));
     uint32_t mie = mstatus & 8u;
 
+    /* The WFI path refuses to park when mintthresh admits level >= 1:
+     * such an interrupt is taken regardless of MIE, so it could trap
+     * inside the light-sleep hook where the CPU clock tree is parked.
+     * pending_ms excludes an already-pending enabled line from entering
+     * light sleep: WFI wake-up would service it at once, light sleep
+     * would defer it for the whole idle deadline. */
+    uint32_t thresh;
+    __asm__ volatile("csrr %0, 0x347" : "=r"(thresh));
+    if ((thresh >> 5) >= 1u) {
+        return;
+    }
+
     llgo_s31_idle_light_fn light = s_idle_light;
-    if (light != 0) {
+    int pending = light != 0 && clic_any_pending();
+    if (light != 0 && !pending) {
         extern unsigned int llgoTimeTicksPerUs(void);
         uint32_t per_us = llgoTimeTicksPerUs();
         if (per_us != 0u) {
@@ -150,12 +183,6 @@ void llgo_s31_idle_sleep(uint32_t delta_ticks)
                 vectored = 1;
             }
         }
-    }
-
-    uint32_t thresh;
-    __asm__ volatile("csrr %0, 0x347" : "=r"(thresh));
-    if ((thresh >> 5) >= 1u) {
-        return;
     }
 
     uint64_t now;

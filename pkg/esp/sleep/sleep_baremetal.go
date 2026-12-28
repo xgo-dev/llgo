@@ -73,6 +73,11 @@
 // CPU is stalled, so time.Now does not advance across a light sleep. The
 // LP timer counter keeps running; sleep.Ticks reads it.
 //
+// While the CPU clock tree is parked on the XTAL the core makes no MSPI or
+// PSRAM access: the park and wake code runs from internal RAM and the parked
+// window only writes PMU/HP_SYS_CLKRST registers and waits for the PMU
+// answer. The MSPI timing therefore stays at its configured speed.
+//
 // # Console output
 //
 // A deep sleep request powers the HP domain, and with it the UART, down;
@@ -561,111 +566,68 @@ func armTouch(ch, thresh uint32) {
 	mmio.Write32(slTouchSensBase+slTouchIntClrOff, slTouchIntAllMsk)
 }
 
-// saveAndParkCpuClock records the HP_SYS_CLKRST CPU clock state and parks
-// the clock tree on the 40 MHz XTAL with all dividers at 1 while the chip
-// sleeps. The PMU brings the CPU back on the XTAL after a light sleep, so
-// the clock tree must be a valid XTAL configuration both at sleep entry and
-// through the first instructions after wake; restoreCpuClock then puts the
-// saved source and dividers back.
-func saveAndParkCpuClock() (uint32, [4]uint32) {
-	sel := mmio.Read32(slHpSysClkrstBase)
-	div := [4]uint32{
-		mmio.Read32(slHpSysClkrstBase + slHpSysClkrstCPUDivOff),
-		mmio.Read32(slHpSysClkrstBase + slHpSysClkrstMemDivOff),
-		mmio.Read32(slHpSysClkrstBase + slHpSysClkrstSysDivOff),
-		mmio.Read32(slHpSysClkrstBase + slHpSysClkrstAPBDivOff),
-	}
-	mmio.Write32(slHpSysClkrstBase, sel&^slSocClkSelMask)
-	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstCPUDivOff, 0)
-	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstMemDivOff, 0)
-	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstSysDivOff, 0)
-	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstAPBDivOff, 0)
-	triggerClkUpdate()
-	return sel, div
-}
+// s31Hw is the S31 register binding of the sleep flow in sleep_flow.go: it
+// implements sleepChip directly on top of the volatile mmio accessors. hwEnter
+// passes the one shared instance, so the scheduler's idle hook path allocates
+// nothing.
+type s31Hw struct{}
 
-func restoreCpuClock(sel uint32, div [4]uint32) {
-	mmio.Write32(slHpSysClkrstBase, sel)
-	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstCPUDivOff, div[0])
-	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstMemDivOff, div[1])
-	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstSysDivOff, div[2])
-	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstAPBDivOff, div[3])
-	triggerClkUpdate()
-}
+var s31HwState s31Hw
 
-func triggerClkUpdate() {
-	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstUpdateOff, 1)
-	for i := 0; i < slClkUpdatePollLimit; i++ {
-		if mmio.Read32(slHpSysClkrstBase+slHpSysClkrstUpdateOff)&1 == 0 {
-			return
-		}
-	}
-}
-
-// hwEnter runs the full sleep sequence: program the wakeup source
-// hardware, latch the sleep state config, set the wakeup and reject
-// masks, then request the transition and wait for the PMU to answer.
-//
-// Return codes: 0 = the sleep completed and the CPU woke up (light sleep
-// only; deep sleep resets before reaching here), errSleepRejected = the
-// PMU refused the request or a deep-sleep request unexpectedly returned.
-func hwEnter(req sleepReq) int32 {
-	deep := req.deep
-	wakeMask := req.wakeMask
-	timerTicks := req.timerTicks
-	gpioMask := req.gpioMask
-	gpioLevel := req.gpioLevel
-
-	// UART, WiFi, Bluetooth and USB wakeups only exist while the HP domain
-	// stays powered; refuse a deep-sleep request that asks for them before
-	// touching any hardware.
-	if deep && wakeMask&lightOnlyCauseMask != 0 {
-		return errUnsupported
-	}
-
-	selectFastClockRC()
-	hz := hwSlowClockHz()
-	fastHz := fastClockHz()
-	savedClkSel := uint32(0)
-	var savedClkDiv [4]uint32
-	if !deep {
-		savedClkSel, savedClkDiv = saveAndParkCpuClock()
-	}
-
-	releaseDomainForces()
-	assertActiveState()
-
-	if wakeMask&uint32(CauseTimer) != 0 && timerTicks > 0 {
-		armTimer(timerTicks)
-	} else {
-		disarmTimer()
-	}
-	if wakeMask&uint32(CauseGPIO) != 0 {
-		armEXT1(gpioMask, gpioLevel, deep)
-	}
-	if wakeMask&uint32(CauseTouch) != 0 {
-		armTouch(req.touchChan, req.touchThresh)
-	}
-	for num := 0; num < slUartNum; num++ {
-		if req.uartMask&(1<<uint(num)) != 0 {
-			armUART(num, req.uartThresh[num])
-		}
-	}
-
-	programSleepState(deep, wakeMask&uint32(CauseLPCore) != 0)
+func (h *s31Hw) read(addr uintptr) uint32              { return mmio.Read32(addr) }
+func (h *s31Hw) write(addr uintptr, v uint32)          { mmio.Write32(addr, v) }
+func (h *s31Hw) selectFastClockRC()                    { selectFastClockRC() }
+func (h *s31Hw) slowClockHz() uint32                   { return hwSlowClockHz() }
+func (h *s31Hw) fastClockHz() uint32                   { return fastClockHz() }
+func (h *s31Hw) releaseDomainForces()                  { releaseDomainForces() }
+func (h *s31Hw) assertActiveState()                    { assertActiveState() }
+func (h *s31Hw) armTimer(ticks uint64)                 { armTimer(ticks) }
+func (h *s31Hw) disarmTimer()                          { disarmTimer() }
+func (h *s31Hw) armEXT1(mask, level uint32, deep bool) { armEXT1(mask, level, deep) }
+func (h *s31Hw) disarmEXT1(mask uint32)                { disarmEXT1(mask) }
+func (h *s31Hw) armTouch(ch, thresh uint32)            { armTouch(ch, thresh) }
+func (h *s31Hw) armUART(num int, threshold uint32)     { armUART(num, threshold) }
+func (h *s31Hw) programSleepState(deep, lpCore bool)   { programSleepState(deep, lpCore) }
+func (h *s31Hw) programSleepParams(deep bool, hz, fastHz uint32) {
 	programSleepParams(deep, hz, fastHz)
+}
 
-	// Tell the ROM which sleep kind this is (LP_SYS STORE8 bit 0, read by
-	// the ROM as RTC_SLEEP_MODE_REG; lp_sys_ll_inform_wakeup_type).
+// clkTree locates the HP_SYS_CLKRST CPU clock tree registers the park and
+// restore use.
+func (h *s31Hw) clkTree() clockTree {
+	return clockTree{
+		selAddr: slHpSysClkrstBase,
+		selMask: slSocClkSelMask,
+		divAddr: [4]uintptr{
+			slHpSysClkrstBase + slHpSysClkrstCPUDivOff,
+			slHpSysClkrstBase + slHpSysClkrstMemDivOff,
+			slHpSysClkrstBase + slHpSysClkrstSysDivOff,
+			slHpSysClkrstBase + slHpSysClkrstAPBDivOff,
+		},
+		updateAddr: slHpSysClkrstBase + slHpSysClkrstUpdateOff,
+		pollLimit:  slClkUpdatePollLimit,
+	}
+}
+
+func (h *s31Hw) parkCpuClock() (uint32, [4]uint32) { return h.clkTree().saveAndPark(h) }
+
+func (h *s31Hw) restoreCpuClock(sel uint32, div [4]uint32) {
+	h.clkTree().restore(h, sel, div)
+}
+
+// setSleepKind stores the sleep kind marker in LP_SYS STORE8 bit 0, which the
+// ROM reads as RTC_SLEEP_MODE_REG (lp_sys_ll_inform_wakeup_type).
+func (h *s31Hw) setSleepKind(deep bool) {
 	if deep {
 		mmio.Set32(slLpSysBase+slLpSysStore8Off, 1)
 	} else {
 		mmio.Clear32(slLpSysBase+slLpSysStore8Off, 1)
 	}
+}
 
-	// Wakeup enable mask, reject mask (a light sleep returns at once if a
-	// source is already asserted; a deep sleep is forced through), clear
-	// the reject cause and the PMU interrupt status.
+// requestSleep writes the wakeup-enable and reject masks, clears the reject
+// cause and the PMU interrupt status, and latches the sleep request.
+func (h *s31Hw) requestSleep(deep bool, wakeMask uint32) {
 	mmio.Write32(slPmuBase+slPmuSlpWakeupCntl2Off, wakeMask)
 	var rejectMask uint32
 	if !deep {
@@ -680,25 +642,26 @@ func hwEnter(req sleepReq) int32 {
 		cntl0 |= slSlpRejectEn
 	}
 	mmio.Write32(slPmuBase+slPmuSlpWakeupCntl0Off, cntl0)
+}
 
-	for {
-		raw := mmio.Read32(slPmuBase + slPmuIntRawOff)
-		if raw&slIntReject != 0 {
-			mmio.Write32(slPmuBase+slPmuIntClrOff, slIntReject)
-			mmio.Write32(slPmuBase+slPmuSlpWakeupCntl4Off, slRejectCauseClr)
-			return errSleepRejected
-		}
-		if raw&slIntWakeup != 0 {
-			mmio.Write32(slPmuBase+slPmuIntClrOff, slIntWakeup)
-			if deep {
-				// Deep sleep resets the core; a returning request means
-				// the hardware refused it.
-				return errSleepRejected
-			}
-			// Return the EXT1 pads to the HP IO MUX for the caller.
-			disarmEXT1(gpioMask)
-			restoreCpuClock(savedClkSel, savedClkDiv)
-			return 0
-		}
-	}
+func (h *s31Hw) pmuRejected() bool {
+	return mmio.Read32(slPmuBase+slPmuIntRawOff)&slIntReject != 0
+}
+
+func (h *s31Hw) pmuWoke() bool {
+	return mmio.Read32(slPmuBase+slPmuIntRawOff)&slIntWakeup != 0
+}
+
+func (h *s31Hw) ackReject() {
+	mmio.Write32(slPmuBase+slPmuIntClrOff, slIntReject)
+	mmio.Write32(slPmuBase+slPmuSlpWakeupCntl4Off, slRejectCauseClr)
+}
+
+func (h *s31Hw) ackWake() {
+	mmio.Write32(slPmuBase+slPmuIntClrOff, slIntWakeup)
+}
+
+// hwEnter runs the full sleep sequence (sleep_flow.go) on the S31 registers.
+func hwEnter(req sleepReq) int32 {
+	return enterSleep(&s31HwState, req)
 }

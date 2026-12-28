@@ -574,6 +574,11 @@ type sleepReq struct {
 	touchThresh uint32
 	uartMask    uint32
 	uartThresh  [maxUARTPorts]uint32
+	// keepWake leaves the armed GPIO pads in place on a light-sleep exit
+	// instead of returning them to the HP IO MUX. An idle sleep reuses the
+	// caller's persistent wakeup configuration, so that configuration must
+	// survive the sleep.
+	keepWake bool
 }
 
 // DeepSleep enters deep sleep with the armed wakeup sources. On success
@@ -616,9 +621,13 @@ func LightSleep() error {
 // for at most d on the LP timer and returns the LP slow-clock ticks that
 // elapsed, leaving the caller's wakeup-source configuration exactly as it
 // was (its own timer arming is restored, other armed sources stay armed).
+// A caller-armed timer shorter than d bounds the sleep just like d does.
 // The runtime clock's SYSTIMER is frozen while the CPU sleeps, so the caller
 // steps its clock by the returned delta; the LP timer keeps running and
 // provides that measurement.
+//
+// An idle sleep is an internal scheduler park, not a sleep the caller asked
+// for: it does not change what WakeCause reports.
 //
 // A PMU rejection (a wakeup source already asserted) or a backend without a
 // slow clock returns the error and no ticks, so the scheduler falls back to
@@ -633,17 +642,20 @@ func IdleLightSleep(d time.Duration) (uint64, error) {
 		return 0, errOf(errUnsupported)
 	}
 	savedArmed, savedDur := timerArmed, timerDur
-	timerArmed, timerDur = true, d
+	idleDur := d
+	if timerArmed && timerDur < idleDur {
+		idleDur = timerDur
+	}
+	timerArmed, timerDur = true, idleDur
 	t0 := hwTicks()
 	code := hwEnter(sleepReq{deep: false, wakeMask: wakeMask(), timerTicks: timerTicks(hz),
 		gpioMask: gpioMask, gpioLevel: gpioLevel, touchChan: touchChan, touchThresh: touchThresh,
-		uartMask: uartMask, uartThresh: uartThresh})
+		uartMask: uartMask, uartThresh: uartThresh, keepWake: true})
 	t1 := hwTicks()
 	timerArmed, timerDur = savedArmed, savedDur
 	if code != 0 {
 		return 0, errOf(code)
 	}
-	lightSlept = true
 	return t1 - t0, nil
 }
 
@@ -685,7 +697,12 @@ func Ticks() uint64 {
 // RC_SLOW oscillator (nominal ~136 kHz); the backend measures it once
 // against the runtime clock so a timer deadline is as accurate as the RC
 // allows.
+//
+// It also builds the package's sentinel block: the idle light-sleep hook
+// calls it before the hook is installed, so the scheduler's idle path never
+// allocates one.
 func SlowClockHz() uint32 {
+	initSentinels()
 	return hwSlowClockHz()
 }
 

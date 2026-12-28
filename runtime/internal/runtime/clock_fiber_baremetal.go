@@ -28,7 +28,7 @@ import _ "unsafe" // for go:linkname
 // difference is true forward progress on this single-hart runtime (the
 // counter never runs backwards between two cooperative reads), and it stays
 // exact as long as consecutive reads land within one full window (2^32
-// ticks - 17.9 s at a 240 MHz cycle CSR, 134 s at a 16 MHz SYSTIMER) of
+// ticks - 17.9 s at a 240 MHz cycle CSR, 268 s at a 16 MHz SYSTIMER) of
 // each other. baremetalWakeSleepers feeds its
 // raw reading back into the extension while sleepers are parked, which is
 // what keeps the bound under long sleeps: the deadline spin itself reads

@@ -50,6 +50,10 @@ func TestSleepPmuOffsets(t *testing.T) {
 		{"HP_ACTIVE_SYSCLK", slHpActiveSysclkOff, 0x30},
 		{"HP_ACTIVE_XTAL", slHpActiveXtalOff, 0x3c},
 		{"HP_SYS_CLKRST_SOC_CLK_SEL", slHpSysClkrstBase, 0x20587000},
+		{"HP_SYS_CLKRST_CPU_FREQ_CTRL0", slHpSysClkrstCPUDivOff, 0x04},
+		{"HP_SYS_CLKRST_MEM_FREQ_CTRL0", slHpSysClkrstMemDivOff, 0x08},
+		{"HP_SYS_CLKRST_SYS_FREQ_CTRL0", slHpSysClkrstSysDivOff, 0x0c},
+		{"HP_SYS_CLKRST_APB_FREQ_CTRL0", slHpSysClkrstAPBDivOff, 0x10},
 		{"HP_SYS_CLKRST_ROOT_CLK_CTRL0", slHpSysClkrstUpdateOff, 0x14},
 		{"HP_SLEEP_DIG_POWER", slPmuHpSleepDigPowerOff, 0x80},
 		{"HP_SLEEP_ICG_HP_FUNC", slPmuHpSleepIcgFuncOff, 0x84},
@@ -291,5 +295,8 @@ func TestUARTWakeupRegs(t *testing.T) {
 	}
 	if slUartNum != 4 {
 		t.Fatalf("slUartNum = %d, want 4 (SOC_UART_HP_NUM)", slUartNum)
+	}
+	if maxUARTPorts != slUartNum {
+		t.Fatalf("maxUARTPorts = %d, want %d (the sleep flow loops over all UART ports)", maxUARTPorts, slUartNum)
 	}
 }
