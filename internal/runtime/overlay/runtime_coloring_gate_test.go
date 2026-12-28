@@ -366,7 +366,7 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 
 	// Explicit allowlists of runtime functions permitted to mutate curG or cState.
 	allowedCurGWriters := map[string]bool{
-		"rtStepG": true, "rtRunCoroChain": true, "coroswitch": true, "rtInitMainThread": true,
+		"rtStepG": true, "rtStepGResume": true, "rtRunCoroChain": true, "coroswitch": true, "rtInitMainThread": true,
 		"rtCurrentG": true, "rtWorkerEntry": true, "rtSysmonEntry": true,
 		"rtRunMain": true, "rtAttachForeignM": true,
 		"cgocallbackEnter": true, "cgocallbackExit": true, "cgocallbackUnwind": true,

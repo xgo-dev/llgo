@@ -118,8 +118,10 @@ func runqPut(gp *g, next bool) bool {
 	return pRunqPut(pp, gp, next)
 }
 
-// pRunqPut enqueues gp onto pp and reports true iff gp landed in an empty
-// runnext while pp's local ring buffer was also empty (single-waiter handoff).
+// pRunqPut enqueues gp onto pp. When next is true, it reports true iff gp
+// landed in an empty runnext while pp's local ring buffer was also empty
+// (single-waiter handoff). When next is false, it reports true iff gp landed
+// as the sole runnable goroutine on pp (both ring and runnext were empty).
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -182,7 +184,7 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 		if t-h < rtLocalQSize {
 			pp.runq[t&rtLocalQMask] = gp
 			rtAtomicStore32(&pp.runqTail, t+1)
-			return false
+			return !next && h == t && rtAtomicLoadPtr(&pp.runnext) == nil
 		}
 		if pRunqPutSlow(pp, gp, h, t) {
 			return false
