@@ -1,0 +1,287 @@
+package overlay_test
+
+import (
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestFormalSchedCoreZeroBrainSplitParity enforces 1:1 constant and structural
+// parity between internal/runtime/gc/sched_unified_core_model_test.go and the
+// live runtime overlay files, proving zero duplicated 5-flag predicates remain
+// and verifying all negative-control self-mutants are rejected.
+func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
+	modelBytes, err := os.ReadFile(filepath.Join("..", "gc", "sched_unified_core_model_test.go"))
+	if err != nil {
+		t.Fatalf("read formal model: %v", err)
+	}
+	normalizeLF := func(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+	modelSrc := normalizeLF(string(modelBytes))
+	rtDir := filepath.Join("_files", "runtime")
+	entries, err := os.ReadDir(rtDir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", rtDir, err)
+	}
+	rtFiles := make(map[string]string)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+			continue
+		}
+		b, rerr := os.ReadFile(filepath.Join(rtDir, ent.Name()))
+		if rerr != nil {
+			t.Fatalf("read %s: %v", ent.Name(), rerr)
+		}
+		rtFiles[ent.Name()] = normalizeLF(string(b))
+	}
+
+	if errs := auditSchedCoreZeroBrainSplit(modelSrc, rtFiles); len(errs) != 0 {
+		t.Fatalf("zero-brain-split parity check failed:\n  %s", strings.Join(errs, "\n  "))
+	}
+	t.Logf("Zero-brain-split parity audit PASSED across %d runtime files (10 constants, 0 duplicated predicates, 1:1 poller/park/preempt transitions)", len(rtFiles))
+
+	cloneMap := func(m map[string]string) map[string]string {
+		out := make(map[string]string, len(m))
+		for k, v := range m {
+			out[k] = v
+		}
+		return out
+	}
+	replaceOnce := func(t *testing.T, files map[string]string, name, oldStr, newStr string) {
+		t.Helper()
+		src, ok := files[name]
+		if !ok {
+			t.Fatalf("missing runtime file %s", name)
+		}
+		if !strings.Contains(src, oldStr) {
+			t.Fatalf("mutant needle not found in %s: %q", name, oldStr)
+		}
+		files[name] = strings.Replace(src, oldStr, newStr, 1)
+	}
+
+	mutants := []struct {
+		name      string
+		mutate    func(t *testing.T, model string, files map[string]string) (string, map[string]string)
+		wantMatch string
+	}{
+		{
+			name: "Mutant_ConstantDrift",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched.go", "gExecDirectThread uint32 = 0", "gExecDirectThread uint32 = 9")
+				return model, f
+			},
+			wantMatch: "constant drift",
+		},
+		{
+			name: "Mutant_NeedsDirectMParkInvertedPolarity",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_main.go", "!rtCanSuspendOn(mp, gp)", "rtCanSuspendOn(mp, gp)")
+				return model, f
+			},
+			wantMatch: "rtNeedsDirectMPark must return exact gp != nil && !rtCanSuspendOn(mp, gp)",
+		},
+		{
+			name: "Mutant_NeedsDirectMParkDoubleNegated",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_main.go", "!rtCanSuspendOn(mp, gp)", "!!rtCanSuspendOn(mp, gp)")
+				return model, f
+			},
+			wantMatch: "rtNeedsDirectMPark must return exact gp != nil && !rtCanSuspendOn(mp, gp)",
+		},
+		{
+			name: "Mutant_NetpollReleaseMaskedByOrdinaryPoll",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_main.go",
+					"\tif rtPollWaiterCount() > 0 {\n\t\trtWakeP()\n\t}\n\tif ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 {",
+					"\tif rtPollWaiterCount() > 0 {\n\t\trtWakeP()\n\t} else if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 {")
+				return model, f
+			},
+			wantMatch: "rtNetpollReleaseOwner must check external timer waiters independently",
+		},
+		{
+			name: "Mutant_NetpollReleaseMaskedByBoolCheck",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_main.go",
+					"if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 {",
+					"if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); rtPollWaiterCount() == 0 && ext != 0 {")
+				return model, f
+			},
+			wantMatch: "rtNetpollReleaseOwner must check external timer waiters independently",
+		},
+		{
+			name: "Mutant_NetpollReleaseEarlyReturnMasksExtWake",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_main.go",
+					"\tif rtPollWaiterCount() > 0 {\n\t\trtWakeP()\n\t}",
+					"\tif rtPollWaiterCount() > 0 {\n\t\trtWakeP()\n\t\treturn\n\t}")
+				return model, f
+			},
+			wantMatch: "rtNetpollReleaseOwner must check external timer waiters independently",
+		},
+		{
+			name: "Mutant_ShrinkDetachedMsIncludesForeignM",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go", "if mp.id >= 0 {", "if true {")
+				return model, f
+			},
+			wantMatch: "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with positive mp.id >= 0",
+		},
+		{
+			name: "Mutant_ShrinkDetachedMsInvertedIdGuard",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go", "if mp.id >= 0 {", "if mp.id < 0 {")
+				return model, f
+			},
+			wantMatch: "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with positive mp.id >= 0",
+		},
+		{
+			name: "Mutant_ShrinkDetachedMsNegatedIdGuard",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go", "if mp.id >= 0 {", "if !(mp.id >= 0) {")
+				return model, f
+			},
+			wantMatch: "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with positive mp.id >= 0",
+		},
+		{
+			name: "Mutant_SysmonTickDisablesWakeExtPoller",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_sysmon.go", "if needExt {", "if false && needExt {")
+				return model, f
+			},
+			wantMatch: "rtSysmonTick must invoke rtWakeExtPoller under positive needExt",
+		},
+		{
+			name: "Mutant_SysmonTickInvertedNeedExtGuard",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_sysmon.go", "if needExt {", "if !needExt {")
+				return model, f
+			},
+			wantMatch: "rtSysmonTick must invoke rtWakeExtPoller under positive needExt",
+		},
+		{
+			name: "Mutant_PreemptSetSTWReleasesGateBeforeTLSLoad",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"if rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\trtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)\n\t\t\t\t\t}\n\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\tbreak\n\t\t\t\t}",
+					"if rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\trtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)\n\t\t\t\t\t}\n\t\t\t\t\tbreak\n\t\t\t\t}")
+				return model, f
+			},
+			wantMatch: "rtPreemptSetSTW must load mp.tls and call rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW) strictly before releasing node.tlsGate",
+		},
+		{
+			name: "Mutant_PreemptSetSTWClearsInsteadOfSets",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)",
+					"rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)")
+				return model, f
+			},
+			wantMatch: "rtPreemptSetSTW must load mp.tls and call rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW) strictly before releasing node.tlsGate",
+		},
+		{
+			name: "Mutant_STWParkOmitsEnsureP",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "gc_stw.go", "rtEnsurePForGo(mp)", "_ = mp")
+				return model, f
+			},
+			wantMatch: "gcSTWPark must reacquire a valid P via rtEnsurePForGo",
+		},
+		{
+			name: "Mutant_WaitIdlePOmitsExtWake",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_p.go",
+					"\tif rtAtomicLoadSeq64(&rtExtWaiters) != 0 {\n\t\trtWakeExtPoller()\n\t}",
+					"")
+				return model, f
+			},
+			wantMatch: "rtWaitForIdlePLoop must check rtExtWaiters and wake external poller",
+		},
+		{
+			name: "Mutant_DuplicatedActiveLoopLockedPredicate",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				f["select.go"] += "\nfunc badSelectCheck(mp *mState, gp *g) bool { return mp.activeLoop && gp.lockedCount == 0 }\n"
+				return model, f
+			},
+			wantMatch: "duplicates activeLoop+lockedCount",
+		},
+		{
+			name: "Mutant_LegacyIsMainCoroReintroduced",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				f["netpoll.go"] += "\nfunc badLegacy(gp *g) bool { return gp.isMainCoro != 0 }\n"
+				return model, f
+			},
+			wantMatch: "forbidden legacy identifier isMainCoro",
+		},
+		{
+			name: "Mutant_WakeExtPollerOmitsMainM",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				const needle = "if rtAtomicLoadSeq32(&rtMainParked) != 0 {\n\t\trtWakeMainM()\n\t\treturn\n\t}"
+				replaceOnce(t, f, "sched_main.go", needle, "")
+				return model, f
+			},
+			wantMatch: "rtWakeExtPoller must wake parked gMainM",
+		},
+		{
+			name: "Mutant_SysmonRevertsToIdleWorkerHeuristic",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_sysmon.go", "rtAtomicLoadSeq32(&rtTimedParkers) == 0", "rtIdleWorkerCount() == 0")
+				return model, f
+			},
+			wantMatch: "rtSysmonNeedsPoller must check rtTimedParkers",
+		},
+		{
+			name: "Mutant_ExtIdleOmitsClearTLS",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "cgo_ext_thread.go", "rtExtClearTLS(mp)", "_ = mp")
+				return model, f
+			},
+			wantMatch: "rtExtCallbackCleanupBeforeIdle must clear preemption and detach mp.tls",
+		},
+	}
+
+	// Verify CRLF checkouts (e.g. Windows core.autocrlf) normalize cleanly so
+	// every mutant mutates the source and gets rejected identically.
+	crlfModel := normalizeLF(strings.ReplaceAll(modelSrc, "\n", "\r\n"))
+	crlfFiles := make(map[string]string, len(rtFiles))
+	for k, v := range rtFiles {
+		crlfFiles[k] = normalizeLF(strings.ReplaceAll(v, "\n", "\r\n"))
+	}
+
+	for _, tc := range mutants {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f := tc.mutate(t, crlfModel, crlfFiles)
+			if m == crlfModel && maps.Equal(f, crlfFiles) {
+				t.Fatalf("mutant %s was a no-op", tc.name)
+			}
+			errs := auditSchedCoreZeroBrainSplit(m, f)
+			for _, e := range errs {
+				if strings.Contains(e, tc.wantMatch) {
+					t.Logf("mutant %s rejected cleanly: %s", tc.name, e)
+					return
+				}
+			}
+			t.Fatalf("mutant %s was NOT caught (want %q, got %v)", tc.name, tc.wantMatch, errs)
+		})
+	}
+}

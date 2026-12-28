@@ -266,7 +266,11 @@ func main() {
 
 	t.Run("mixed_ordinary_pipe_and_foreign_timer_netpoll_handoff", func(t *testing.T) {
 		t.Parallel()
-		binPath := buildStress(t, "cecomixedpoll", `package main
+		// Disable sysmon in init() via rtSysmonStarted = 1 so sysmon CANNOT
+		// rescue a missed handoff; run firstG-exit (netpoll_batch.go) and
+		// handoff-release (rtNetpollReleaseOwner) in separate fresh binaries so
+		// reverting either handoff hangs deterministically.
+		const commonHead = `package main
 
 import (
 	"os"
@@ -289,6 +293,9 @@ func joinCB(slot int32) {}
 //llgo:link cSleepMs C.c_sleep_ms
 func cSleepMs(ms int32) {}
 
+//go:linkname rtSysmonStarted runtime.rtSysmonStarted
+var rtSysmonStarted uint32
+
 //go:linkname rtPollWaiterCount runtime.rtPollWaiterCount
 func rtPollWaiterCount() int
 
@@ -297,6 +304,11 @@ func rtReadExtTimerWaiterCount() uint32
 
 //go:linkname rtReadExtPollState runtime.rtReadExtPollState
 func rtReadExtPollState(owner, waiters *uint32)
+
+func init() {
+	// Prevent sysmon startup so progress strictly requires direct netpoll handoff.
+	rtSysmonStarted = 1
+}
 
 var (
 	stopBusy  atomic.Int32
@@ -341,7 +353,8 @@ func waitPollReady(wantWaiters int, wantExtTimers uint32) {
 	}
 	panic("timed out waiting for synchronized netpoll/foreign-timer preconditions")
 }
-
+`
+		binFirstG := buildStress(t, "cecomixedfirstg", commonHead+`
 func main() {
 	runtime.GOMAXPROCS(2)
 	rOrd, wOrd = makePipe()
@@ -351,15 +364,10 @@ func main() {
 	defer rWake.Close()
 	defer syscall.Close(wWake)
 
-	// Ordinary Go pipe reader keeps rtPollWaiterCount() > 0 throughout both
-	// handoff rounds.
 	go func() {
 		var buf [4]byte
 		_, _ = rOrd.Read(buf[:])
 	}()
-
-	// Round 1: rWake wakes worker M1 out of OS poll with firstG != nil while
-	// rOrd remains parked and foreignTimerCB is already registered in rtExtWaiters.
 	go func() {
 		var buf [4]byte
 		if _, err := rWake.Read(buf[:]); err != nil {
@@ -374,8 +382,6 @@ func main() {
 		panic("pthread_create failed")
 	}
 	waitPollReady(2, 1)
-	// Confirm netpoll owner is stably parked with both pipes + foreign timer
-	// before waking rWake.
 	cSleepMs(2)
 	waitPollReady(2, 1)
 	if _, err := syscall.Write(wWake, []byte("x")); err != nil {
@@ -386,20 +392,31 @@ func main() {
 	}
 	spinForCB(1)
 	stopBusy.Store(1)
+	_, _ = syscall.Write(wOrd, []byte("y"))
 	joinCB(0)
+	println("MIXED_FIRSTG_HANDOFF_OK")
+}
+`)
+		binRelease := buildStress(t, "cecomixedrel", commonHead+`
+func main() {
+	runtime.GOMAXPROCS(2)
+	rOrd, wOrd = makePipe()
+	defer rOrd.Close()
+	defer syscall.Close(wOrd)
 
-	// Round 2: spawn a runnable goroutine while rOrd keeps rtPollWaiterCount() == 1,
-	// owner != 0, and foreignTimerCB is registered, exercising rtNetpollReleaseOwner(true)
-	// with ordinary poll waiters present alongside a foreign timer waiter.
-	stopBusy.Store(0)
-	busyReady.Store(0)
+	go func() {
+		var buf [4]byte
+		_, _ = rOrd.Read(buf[:])
+	}()
 	waitPollReady(1, 0)
 	if startCB(0, VoidCB(foreignTimerCB)) != 0 {
-		panic("pthread_create round 2 failed")
+		panic("pthread_create failed")
 	}
 	waitPollReady(1, 1)
 	cSleepMs(2)
 	waitPollReady(1, 1)
+	// Spawn a runnable G while rOrd keeps rtPollWaiterCount() == 1 and
+	// owner != 0, breaking worker M1 into rtNetpollReleaseOwner(true).
 	go func() {
 		busyReady.Store(1)
 		for stopBusy.Load() == 0 {
@@ -408,17 +425,21 @@ func main() {
 	for busyReady.Load() == 0 {
 		runtime.Gosched()
 	}
-	spinForCB(2)
+	spinForCB(1)
 	stopBusy.Store(1)
 	_, _ = syscall.Write(wOrd, []byte("y"))
 	joinCB(0)
-	println("MIXED_ORDINARY_POLL_FOREIGN_TIMER_OK")
+	println("MIXED_RELEASE_HANDOFF_OK")
 }
 `)
 		for i := 0; i < 3; i++ {
-			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
-			if !strings.Contains(got, "MIXED_ORDINARY_POLL_FOREIGN_TIMER_OK") {
-				t.Fatalf("run %d: unexpected output: %q", i, got)
+			got1 := runNativeBinaryBounded(t, binFirstG, 10*time.Second)
+			if !strings.Contains(got1, "MIXED_FIRSTG_HANDOFF_OK") {
+				t.Fatalf("firstG run %d: unexpected output: %q", i, got1)
+			}
+			got2 := runNativeBinaryBounded(t, binRelease, 10*time.Second)
+			if !strings.Contains(got2, "MIXED_RELEASE_HANDOFF_OK") {
+				t.Fatalf("release run %d: unexpected output: %q", i, got2)
 			}
 		}
 	})

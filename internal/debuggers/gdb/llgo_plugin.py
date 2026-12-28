@@ -1125,10 +1125,12 @@ def _read_one_g(g_addr, info, layout, status_names, wait_reasons):
     goid = _read_uint(g_addr + offs["goid"], 8, bo)
     status = _read_uint(g_addr + offs["status"], 1, bo)
     wait_reason = _read_uint(g_addr + offs["wait_reason"], 1, bo)
-    role_off = offs.get("role", offs.get("is_main"))
-    role = _read_uint(g_addr + role_off, 1, bo) if role_off is not None else 0
-    exec_off = offs.get("exec_kind", offs.get("is_main_coro"))
-    exec_kind = _read_uint(g_addr + exec_off, 4, bo) if exec_off is not None else 0
+    if "role" not in offs or "exec_kind" not in offs:
+        raise gdb.GdbError(
+            "Unsupported LLGo goroutine layout: missing v4 role/exec_kind offsets."
+        )
+    role = _read_uint(g_addr + offs["role"], 1, bo)
+    exec_kind = _read_uint(g_addr + offs["exec_kind"], 4, bo)
     is_func_val = _read_uint(g_addr + offs["is_func_val"], 1, bo)
     is_coro = _read_uint(g_addr + offs["is_coro"], 1, bo)
     fn_ptr = _read_pointer(g_addr + offs["fn"], ps, bo)

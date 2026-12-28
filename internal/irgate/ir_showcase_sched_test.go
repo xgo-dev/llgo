@@ -3,6 +3,7 @@ package irgate_test
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -123,21 +124,29 @@ func runRuntimeSchedCoreShowcase(t *testing.T, env *showcaseEnv) {
 	releaseFn := rtMod.funcs["runtime.rtNetpollReleaseOwner"]
 	wakeExtFn := rtMod.funcs["runtime.rtWakeExtPoller"]
 
+	hasFieldGEP := func(fn *parsedIRFunc, off int) bool {
+		if fn == nil {
+			return false
+		}
+		re := regexp.MustCompile(fmt.Sprintf(`getelementptr inbounds i8, ptr %%[a-zA-Z0-9_$.]+, i64 %d\b`, off))
+		return re.MatchString(fn.raw)
+	}
+
 	add("sched_core:zero_legacy_isMainCoro_in_runtime_ir",
 		!strings.Contains(rtArt.IR, "isMainCoro"),
 		"legacy isMainCoro symbol must not reappear in runtime IR")
 	add("sched_core:gosched_compact_execKind_and_lockedCount_offsets",
-		goschedFn != nil &&
-			strings.Contains(goschedFn.raw, "64") &&
-			strings.Contains(goschedFn.raw, "88"),
-		"runtime.Gosched must inspect compact g.execKind (@64) and g.lockedCount (@88)")
+		hasFieldGEP(goschedFn, 92) &&
+			hasFieldGEP(goschedFn, 64) &&
+			hasFieldGEP(goschedFn, 88),
+		"runtime.Gosched must GEP g.role (@92), g.execKind (@64), and g.lockedCount (@88)")
 	add("sched_core:goready_compact_role_execKind_lockedCount_offsets",
 		goreadyFn != nil &&
-			strings.Contains(goreadyFn.raw, "88") &&
-			strings.Contains(goreadyFn.raw, "92") &&
-			strings.Contains(goreadyFn.raw, "64") &&
+			hasFieldGEP(goreadyFn, 88) &&
+			hasFieldGEP(goreadyFn, 92) &&
+			hasFieldGEP(goreadyFn, 64) &&
 			!strings.Contains(goreadyFn.raw, "load { ptr, ptr,"),
-		"runtime.goreadyMode must route via g.lockedCount (@88), g.role (@92), g.execKind (@64) without 64B whole-TLS struct load")
+		"runtime.goreadyMode must GEP g.lockedCount (@88), g.role (@92), g.execKind (@64) without 64B whole-TLS struct load")
 	add("sched_core:netpoll_release_has_dekker_fence_and_single_ext_load",
 		releaseFn != nil &&
 			strings.Contains(releaseFn.raw, "fence seq_cst") &&

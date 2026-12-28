@@ -676,23 +676,29 @@ func rtScheduleStepOnce(mp *mState) bool {
 	if pp != nil && rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
 		pp = nil
 	}
+	borrowed := false
 	if pp == nil {
 		if got := rtAcquireIdleP((*pState)(mp.oldP)); got != nil {
 			rtAttachP(mp, got)
 			pp = got
+			borrowed = true
 		}
 	}
 	if pp == nil {
 		rtEnsurePForGo(mp)
 		return false
 	}
+	ran := false
 	if gp := rtFindRunnableWorker(mp, true, false); gp != nil {
-		if rtStepOrDeferMain(mp, gp) {
-			return true
-		}
+		ran = rtStepOrDeferMain(mp, gp)
 	}
-	rtEnsurePForGo(mp)
-	return false
+	if borrowed && mp.id < 0 && mp.locks == 0 {
+		rtReleasePIdle(mp)
+	}
+	if !ran {
+		rtEnsurePForGo(mp)
+	}
+	return ran
 }
 
 //go:nosplit

@@ -253,6 +253,17 @@ test('stackless goroutine decoder rejects corrupt, cyclic, oversized, and incomp
       const read = f.plugin.languageServices.getWasmLinearMemory;
       f.plugin.languageServices.getWasmLinearMemory = async (at, size) => (await read(at, size)).slice(0, size - 1);
     }, /incomplete debugger memory read/],
+    ['legacy v3 offsets without v4 role/exec_kind', f => {
+      const v3Offs = {...f.module.layout.goroutine.offsets_32};
+      delete v3Offs.role;
+      delete v3Offs.exec_kind;
+      v3Offs.is_main = 64;
+      v3Offs.is_main_coro = 36;
+      f.module.layout = {
+        ...f.module.layout,
+        goroutine: {...f.module.layout.goroutine, offsets_32: v3Offs},
+      };
+    }, /missing v4 role\/exec_kind offsets/],
   ];
   for (const [name, mutate, pattern] of cases) {
     await t.test(name, async () => {

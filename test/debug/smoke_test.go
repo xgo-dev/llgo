@@ -377,7 +377,7 @@ func main() {
 }
 
 // TestDebugPluginMarkerAndABIGuards verifies the embedded LLDB/GDB plugins
-// recognize valid schema v1 / runtime layout v3 ABI records and safely disable
+// recognize valid schema v1 / runtime layout v4 ABI records and safely disable
 // LLGo presentation on plain C targets, unknown/ambiguous markers, and
 // malformed ABI records while preserving raw debugger commands.
 func TestDebugPluginMarkerAndABIGuards(t *testing.T) {
@@ -427,9 +427,14 @@ func TestDebugPluginMarkerAndABIGuards(t *testing.T) {
 			wantStatus: "Not an LLGo target",
 		},
 		{
-			name:       "valid_v3_abi",
-			src:        fmt.Sprintf("%s unsigned char __llgo_debugger_abi_v1[16] = {76,76,71,79,68,66,71,0,1,1,3,1,0,sizeof(void*),1,0}; int main(void) { return 0; }\n", attr),
-			wantStatus: "LLGo debugger schema v1 (runtime layout v3)",
+			name:       "valid_v4_abi",
+			src:        fmt.Sprintf("%s unsigned char __llgo_debugger_abi_v1[16] = {76,76,71,79,68,66,71,0,1,1,4,1,0,sizeof(void*),1,0}; int main(void) { return 0; }\n", attr),
+			wantStatus: "LLGo debugger schema v1 (runtime layout v4)",
+		},
+		{
+			name:       "bad_layout_v3_abi",
+			src:        fmt.Sprintf("%s int __llgo_debugger_marker_v1 = 1; %s unsigned char __llgo_debugger_abi_v1[16] = {76,76,71,79,68,66,71,0,1,1,3,1,0,sizeof(void*),1,0}; int main(void) { return 0; }\n", attr, attr),
+			wantStatus: "Unsupported LLGo debugger ABI",
 		},
 		{
 			name:       "unsupported_marker_v2",

@@ -776,8 +776,11 @@ def _read_one_g(target: lldb.SBTarget, process: lldb.SBProcess, g_addr: int,
     goid = _read_uint(process, g_addr + offs["goid"], 8, bo)
     status = _read_uint(process, g_addr + offs["status"], 1, bo)
     wait_reason = _read_uint(process, g_addr + offs["wait_reason"], 1, bo)
-    role_off = offs.get("role", offs.get("is_main"))
-    role = _read_uint(process, g_addr + role_off, 1, bo) if role_off is not None else 0
+    if "role" not in offs or "exec_kind" not in offs:
+        raise ValueError(
+            "Unsupported LLGo goroutine layout: missing v4 role/exec_kind offsets."
+        )
+    role = _read_uint(process, g_addr + offs["role"], 1, bo)
     is_func_val = _read_uint(process, g_addr + offs["is_func_val"], 1, bo)
     is_coro = _read_uint(process, g_addr + offs["is_coro"], 1, bo)
     fn_ptr = _read_pointer(process, g_addr + offs["fn"], ps, bo)

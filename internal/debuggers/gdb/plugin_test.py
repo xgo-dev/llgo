@@ -456,6 +456,17 @@ class PluginTests(unittest.TestCase):
         all_g = plugin._goroutines(include_dead=True)
         self.assertEqual([g["goid"] for g in all_g], [1, 2, 3])
 
+        # Reject legacy v3 offset tables instead of fabricating v4 role/exec_kind.
+        v3_offs = dict(self.layout["goroutine"]["offsets_64"])
+        v3_offs.pop("role")
+        v3_offs.pop("exec_kind")
+        v3_offs["is_main"] = 92
+        v3_offs["is_main_coro"] = 64
+        v3_layout = dict(self.layout["goroutine"])
+        v3_layout["offsets_64"] = v3_offs
+        with self.assertRaises(gdb.GdbError):
+            plugin._read_one_g(0x9000, self.info, v3_layout, {2: "running"}, {})
+
 
 if __name__ == "__main__":
     unittest.main()

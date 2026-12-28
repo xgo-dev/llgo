@@ -482,6 +482,7 @@ func rtExtCallbackCleanupBeforeIdle(mp *mState) {
 	}
 	mp.activePanic = nil
 	if mp.id < 0 {
+		rtPreemptClearM(mp)
 		rtExtClearTLS(mp)
 	}
 }

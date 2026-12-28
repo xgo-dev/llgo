@@ -150,12 +150,33 @@ func rtPreemptClearSTW() {
 
 //go:nosplit
 func rtPreemptArmM(mp *mState) {
-	if mp == nil || mp.id < 0 {
+	if mp == nil {
 		return
 	}
 	if rtAtomicCas32(&mp.preemptState, rtPreemptStateClear, rtPreemptStateArming) {
 		rtAtomicXadd32(&rtPreemptFlag, int32(rtPreemptSchedInc))
-		if t := mp.tls; t != nil {
+		if mp.id < 0 {
+			if mp.extNode != nil {
+				node := (*gcExtThreadNode)(mp.extNode)
+				for {
+					st := rtAtomicLoadSeq32(&node.tlsGate)
+					if st == 0 {
+						break
+					}
+					if st == 2 {
+						rtProcPause()
+						continue
+					}
+					if rtAtomicCas32(&node.tlsGate, 1, 2) {
+						if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
+							rtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)
+						}
+						rtAtomicStoreSeq32(&node.tlsGate, 1)
+						break
+					}
+				}
+			}
+		} else if t := mp.tls; t != nil {
 			rtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)
 		}
 		rtAtomicStoreSeq32(&mp.preemptState, rtPreemptStateArmed)
@@ -168,12 +189,33 @@ func rtPreemptArmM(mp *mState) {
 
 //go:nosplit
 func rtPreemptClearM(mp *mState) bool {
-	if mp == nil || mp.id < 0 {
+	if mp == nil {
 		return false
 	}
 	if rtAtomicLoadRelaxed32(&mp.preemptState) == rtPreemptStateArmed &&
 		rtAtomicCas32(&mp.preemptState, rtPreemptStateArmed, rtPreemptStateClear) {
-		if t := mp.tls; t != nil {
+		if mp.id < 0 {
+			if mp.extNode != nil {
+				node := (*gcExtThreadNode)(mp.extNode)
+				for {
+					st := rtAtomicLoadSeq32(&node.tlsGate)
+					if st == 0 {
+						break
+					}
+					if st == 2 {
+						rtProcPause()
+						continue
+					}
+					if rtAtomicCas32(&node.tlsGate, 1, 2) {
+						if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
+							rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)
+						}
+						rtAtomicStoreSeq32(&node.tlsGate, 1)
+						break
+					}
+				}
+			}
+		} else if t := mp.tls; t != nil {
 			rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)
 		}
 		rtAtomicXadd32(&rtPreemptFlag, -int32(rtPreemptSchedInc))
@@ -185,9 +227,6 @@ func rtPreemptClearM(mp *mState) bool {
 //go:nosplit
 func rtPreemptClearAllMs() {
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		if mp.id < 0 {
-			continue
-		}
 		mp.preemptSinceNs = 0
 		rtPreemptClearM(mp)
 	}
@@ -319,7 +358,7 @@ func rtPreemptAfterGC() {
 func rtPreemptCheck() bool {
 	gcSTWCheck()
 	mp := gTLS.m
-	if mp == nil || mp.id < 0 || mp.locks > 0 ||
+	if mp == nil || mp.locks > 0 ||
 		rtAtomicLoadRelaxed32(&gcInProgress) != 0 || mp.poolPinDepth > 0 {
 		return false
 	}
@@ -332,6 +371,13 @@ func rtPreemptCheck() bool {
 	}
 	rtStatIncPreemptCheck()
 	if gp.isCoro {
+		if rtMultiM != 0 {
+			if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
+				rtEnsurePForGo(mp)
+			} else {
+				rtLockedMYield(mp)
+			}
+		}
 		return false
 	}
 	if gp.lockedCount > 0 {
@@ -362,6 +408,12 @@ func rtPreemptCheck() bool {
 		rtStatIncPreemptSuspend()
 		return true
 	}
+	if mp.id < 0 {
+		if rtMultiM != 0 && rtAtomicLoadPtr(&mp.p) != nil {
+			rtReleasePIdle(mp)
+		}
+		return false
+	}
 	if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {
 		mp.preemptStepDepth++
 		rtScheduleStep(false)
@@ -379,7 +431,7 @@ func rtPreemptCheck() bool {
 func preemptPoll() {
 	gcSTWCheck()
 	mp := gTLS.m
-	if mp == nil || mp.id < 0 || mp.locks > 0 ||
+	if mp == nil || mp.locks > 0 ||
 		rtAtomicLoadRelaxed32(&gcInProgress) != 0 || mp.poolPinDepth > 0 {
 		return
 	}
@@ -391,7 +443,20 @@ func preemptPoll() {
 		return
 	}
 	rtStatIncPreemptPoll()
+	if mp.id < 0 {
+		if rtMultiM != 0 && rtAtomicLoadPtr(&mp.p) != nil {
+			rtReleasePIdle(mp)
+		}
+		return
+	}
 	if gp.isCoro {
+		if rtMultiM != 0 {
+			if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
+				rtEnsurePForGo(mp)
+			} else {
+				rtLockedMYield(mp)
+			}
+		}
 		return
 	}
 	if gp.lockedCount > 0 {
@@ -483,11 +548,20 @@ func rtPreemptSysmonTick(now int64) bool {
 	anyWork := runnableNeedsPreempt || timerNeedsPreempt || unpolledNetpoll
 	needFast := false
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		if mp.id < 0 {
-			continue
-		}
 		st := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
 		pp := (*pState)(rtAtomicLoadPtr(&mp.p))
+		if mp.id < 0 {
+			if st != mCStateGo || !multiM || pp == nil {
+				mp.preemptSinceNs = 0
+				rtPreemptClearM(mp)
+				continue
+			}
+			if anyWork || pp.id >= np || mp.activeLoop {
+				rtPreemptArmM(mp)
+				needFast = true
+			}
+			continue
+		}
 		// Never arm preemption on an M that is not running Go code or does not
 		// own a P in multi-M mode: a P-less M executing runtime scheduler loops
 		// has no user loop backedge to clear preemptState and would otherwise

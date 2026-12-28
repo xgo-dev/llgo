@@ -307,4 +307,272 @@ func main() {
 			t.Fatalf("unexpected output: %q", got)
 		}
 	})
+
+	t.Run("coro_iter_pull_proc0_holder_post_shrink_no_deadlock", func(t *testing.T) {
+		t.Parallel()
+		modDir := t.TempDir()
+		writeTestFile(t, modDir, "go.mod", "module example.com/coroproc0shrink\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"iter"
+	"runtime"
+	"sync/atomic"
+	"unsafe"
+)
+
+//go:linkname tlsPtr runtime.tlsPtr
+func tlsPtr() unsafe.Pointer
+
+//go:nosplit
+func currentProcID() int32 {
+	p := *(*unsafe.Pointer)(unsafe.Add(tlsPtr(), 5*unsafe.Sizeof(uintptr(0))))
+	if p == nil {
+		return -1
+	}
+	return *(*int32)(p)
+}
+
+func main() {
+	for round := 0; round < 10; round++ {
+		runtime.GOMAXPROCS(2)
+		var sawProc1, goFlag, childAck, nilPObs atomic.Int32
+		done := make(chan struct{})
+		seq := func(yield func(int) bool) {
+			go func() {
+				defer close(done)
+				for goFlag.Load() == 0 {
+					pid := currentProcID()
+					if pid < 0 {
+						nilPObs.Add(1)
+					} else if pid == 1 {
+						sawProc1.Add(1)
+					}
+				}
+				if currentProcID() < 0 {
+					nilPObs.Add(1)
+				}
+				childAck.Store(1)
+			}()
+			for i := 0; i < 64 && currentProcID() != 0; i++ {
+				runtime.Gosched()
+			}
+			for i := 0; i < 5_000_000 && sawProc1.Load() < 50; i++ {
+			}
+			runtime.GOMAXPROCS(1)
+			goFlag.Store(1)
+			// Spin inside iter.Pull producer (gp.isCoro == true) waiting for childAck;
+			// preemptCheck/preemptPoll must service rtPYieldTickets without suspending coro.
+			for childAck.Load() == 0 {
+			}
+			yield(round)
+		}
+		next, stop := iter.Pull(seq)
+		v, ok := next()
+		stop()
+		<-done
+		if !ok || v != round || nilPObs.Load() != 0 {
+			panic("coro iter.Pull post-shrink failed")
+		}
+	}
+	println("CORO_ITER_PULL_POST_SHRINK_OK")
+}
+`)
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:     modDir,
+			Output:  filepath.Join(t.TempDir(), "coroproc0shrink"),
+			Opt:     "-O2",
+			GC:      "precise",
+			Coro:    "stackless",
+			LDFlags: ldFlags,
+		})
+		for i := 0; i < 5; i++ {
+			got := runNativeBinaryBounded(t, binPath, 15*time.Second)
+			if !strings.Contains(got, "CORO_ITER_PULL_POST_SHRINK_OK") {
+				t.Fatalf("run %d: unexpected output: %q", i, got)
+			}
+		}
+	})
+
+	t.Run("foreign_pthread_proc0_borrower_post_shrink_no_deadlock", func(t *testing.T) {
+		t.Parallel()
+		modDir := t.TempDir()
+		writeTestFile(t, modDir, "go.mod", "module example.com/foreignproc0shrink\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "helper.c", unifiedSchedStressHelperC)
+		writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"runtime"
+	"sync/atomic"
+	"unsafe"
+)
+
+//llgo:cdecl
+type VoidCB func()
+
+//llgo:link startCB C.start_cb_slot
+func startCB(slot int32, cb VoidCB) int32 { return 0 }
+
+//llgo:link joinCB C.join_cb_slot
+func joinCB(slot int32) {}
+
+//go:linkname tlsPtr runtime.tlsPtr
+func tlsPtr() unsafe.Pointer
+
+//go:nosplit
+func currentProcID() int32 {
+	p := *(*unsafe.Pointer)(unsafe.Add(tlsPtr(), 5*unsafe.Sizeof(uintptr(0))))
+	if p == nil {
+		return -1
+	}
+	return *(*int32)(p)
+}
+
+var (
+	fSawProc1 atomic.Int32
+	fGoFlag   atomic.Int32
+	fChildAck atomic.Int32
+	fNilPObs  atomic.Int32
+	fCBOk     atomic.Int32
+	fChildCh  chan struct{}
+)
+
+func foreignBorrowShrinkSpinCB() {
+	runtime.Gosched()
+	runtime.GOMAXPROCS(1)
+	fGoFlag.Store(1)
+	for fChildAck.Load() == 0 {
+	}
+	fCBOk.Add(1)
+}
+
+func main() {
+	for round := 0; round < 10; round++ {
+		runtime.GOMAXPROCS(2)
+		fSawProc1.Store(0)
+		fGoFlag.Store(0)
+		fChildAck.Store(0)
+		fChildCh = make(chan struct{})
+		go func() {
+			defer close(fChildCh)
+			for fGoFlag.Load() == 0 {
+				pid := currentProcID()
+				if pid < 0 {
+					fNilPObs.Add(1)
+				} else if pid == 1 {
+					fSawProc1.Add(1)
+				}
+			}
+			if currentProcID() < 0 {
+				fNilPObs.Add(1)
+			}
+			fChildAck.Store(1)
+		}()
+		for i := 0; i < 5_000_000 && fSawProc1.Load() < 50; i++ {
+		}
+		if startCB(0, VoidCB(foreignBorrowShrinkSpinCB)) != 0 {
+			panic("pthread_create failed")
+		}
+		joinCB(0)
+		<-fChildCh
+	}
+	if fCBOk.Load() != 10 || fNilPObs.Load() != 0 {
+		panic("foreign proc 0 borrower post-shrink failed")
+	}
+	println("FOREIGN_PROC0_BORROWER_POST_SHRINK_OK")
+}
+`)
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:     modDir,
+			Output:  filepath.Join(t.TempDir(), "foreignproc0shrink"),
+			Opt:     "-O2",
+			GC:      "precise",
+			Coro:    "stackless",
+			LDFlags: ldFlags,
+		})
+		for i := 0; i < 5; i++ {
+			got := runNativeBinaryBounded(t, binPath, 15*time.Second)
+			if !strings.Contains(got, "FOREIGN_PROC0_BORROWER_POST_SHRINK_OK") {
+				t.Fatalf("run %d: unexpected output: %q", i, got)
+			}
+		}
+	})
+
+	t.Run("gc_conc_bg_workers_no_underflow_gogc1", func(t *testing.T) {
+		t.Parallel()
+		modDir := t.TempDir()
+		writeTestFile(t, modDir, "go.mod", "module example.com/gcbgunderflow\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"runtime"
+	"runtime/debug"
+	"sync"
+	"sync/atomic"
+	_ "unsafe"
+)
+
+//go:linkname gcConcBgWorkers runtime.gcConcBgWorkers
+var gcConcBgWorkers uint32
+
+func main() {
+	debug.SetGCPercent(1)
+	runtime.GOMAXPROCS(4)
+
+	var stop atomic.Int32
+	var underflows atomic.Int64
+	var wg sync.WaitGroup
+
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sink := make([][]byte, 64)
+			for i := 0; stop.Load() == 0; i++ {
+				sink[i&63] = make([]byte, 4096)
+				if v := atomic.LoadUint32(&gcConcBgWorkers); v > 1024 {
+					underflows.Add(1)
+				}
+				if i&31 == 31 {
+					runtime.Gosched()
+				}
+			}
+		}()
+	}
+
+	seq := []int{4, 1, 2, 1, 4, 2, 1, 3}
+	for i := 0; i < 48; i++ {
+		runtime.GOMAXPROCS(seq[i%len(seq)])
+		if v := atomic.LoadUint32(&gcConcBgWorkers); v > 1024 {
+			underflows.Add(1)
+		}
+		if i%4 == 0 {
+			runtime.GC()
+		}
+	}
+	stop.Store(1)
+	wg.Wait()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if v := atomic.LoadUint32(&gcConcBgWorkers); v > 1024 || underflows.Load() != 0 || ms.NumGC < 12 {
+		panic("gcConcBgWorkers underflowed or insufficient GC cycles")
+	}
+	println("GC_CONC_BG_WORKERS_NO_UNDERFLOW_OK")
+}
+`)
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:     modDir,
+			Output:  filepath.Join(t.TempDir(), "gcbgunderflow"),
+			Opt:     "-O2",
+			GC:      "precise",
+			Coro:    "stackless",
+			LDFlags: ldFlags,
+		})
+		for i := 0; i < 10; i++ {
+			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
+			if !strings.Contains(got, "GC_CONC_BG_WORKERS_NO_UNDERFLOW_OK") {
+				t.Fatalf("run %d: unexpected output: %q", i, got)
+			}
+		}
+	})
 }
