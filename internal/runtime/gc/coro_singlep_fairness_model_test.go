@@ -40,6 +40,7 @@ const (
 	spMutantYielderBreaksWorkerHandoffOnNoIdleP
 	spMutantWorkerHandoffSharesWaitersSeq
 	spMutantGlobalWorkHandSeqWakesBothYielders
+	spMutantSplitZeroToOneReleaseAndGrantRefresh
 )
 
 const (
@@ -107,7 +108,9 @@ type spFairState struct {
 	grantM            int8     // -1=none, 0..2=rtPWaitGrantM popped FIFO head permitted to claim procA
 	grantStalled      bool     // true in grant-expiration mode: OS descheduled grantM >= 500us
 	busyElapsed       bool     // true in busy-window mode once >= 500us elapsed with 0 idle Ps
-	grantClockExpired bool     // true when rtPWaitGrantSince age >= 500us (reset on 0->1 beganIdle)
+	grantClockExpired bool     // true when rtPWaitGrantSince age >= 500us (reset indivisibly on 0->1)
+	pendingGrantRefr  bool     // split mutant only: P released to idle before rtPWaitLock refresh
+	yCheckedNoIdle    bool     // reference model: Yielder observed pOwner==4 and checked workHandAck==0
 	stwStep           uint8    // 0=none, 1=STW requested, 2=waiter parked in gcSTWWait
 	ringCap           uint8    // bounded rtPWaitRing capacity (0 means default 3; 1 exercises full-ring overflow)
 	overflowCount     uint8    // rtPWaitOverflow count of overflow waiters registered on rtPIdleSeq

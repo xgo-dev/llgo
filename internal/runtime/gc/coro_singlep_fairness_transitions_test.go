@@ -90,6 +90,15 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 		}
 	}
 
+	// 0a3. Split 0->1 release/refresh mutant completion: delayed refresh finishes
+	// after releasing P to idle (racing with head B observing stale timestamp).
+	if s.pendingGrantRefr {
+		emit("ReleaseP:delayedRefreshGrantAfterUnlock", func(ns *spFairState) {
+			ns.pendingGrantRefr = false
+			ns.grantClockExpired = false
+		})
+	}
+
 	// 0b. Arriving M calling rtPWaitPush (exercises genuine full-ring capacity rejection).
 	for i := uint8(0); i < 3; i++ {
 		if s.prod[i] == spProdArriving {
@@ -137,12 +146,22 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 	//   - Step 3: M_X executes rtAcquireIdlePPostCheck (rolls P back + re-wakes M_A
 	//     unless mutant omits post-check or omits re-waking granted M_A).
 	if s.pOwner == 4 {
-		// Mutants: Yielder exits handoff early on speculative !rtHasIdleP() OR on
-		// an unrelated rtPWaitersSeq increment from a prior FIFO waiter completion.
-		if (mut == spMutantYielderBreaksWorkerHandoffOnNoIdleP || mut == spMutantWorkerHandoffSharesWaitersSeq) && s.handTarget == spHandWorker {
-			emit("Yielder:mutantExitHandoffEarly", func(ns *spFairState) {
-				ns.handTarget = spHandNone
-			})
+		// Yielder's own wait-entry decision while speculative X transiently holds P
+		// (pOwner == 4, !rtHasIdleP()):
+		//   - Clean reference model: checks mp.workHandAck == 0 (NOT !rtHasIdleP())
+		//     and stays waiting (keeping handTarget = spHandWorker).
+		//   - Broken mutants: exit handoff early on !rtHasIdleP() or rtPWaitersSeq!
+		if s.handTarget == spHandWorker && !s.yCheckedNoIdle {
+			if mut == spMutantYielderBreaksWorkerHandoffOnNoIdleP || mut == spMutantWorkerHandoffSharesWaitersSeq {
+				emit("Yielder:mutantExitHandoffEarly", func(ns *spFairState) {
+					ns.yCheckedNoIdle = true
+					ns.handTarget = spHandNone
+				})
+			} else {
+				emit("Yielder:checkWorkHandAckStillZero(staysWaiting)", func(ns *spFairState) {
+					ns.yCheckedNoIdle = true
+				})
+			}
 		}
 		// Two concurrent yielders Y0, Y1 active (handCount==2): ONE worker commits
 		// an unrelated P and acknowledges ONLY Y0 (handCount: 2->1, keeping
@@ -420,6 +439,7 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 				} else {
 					ns.handCount = 0
 					ns.handTarget = spHandNone
+					ns.yCheckedNoIdle = false
 				}
 				for i := uint8(0); i < 3; i++ {
 					if ns.prod[i] == spProdYielding {
@@ -472,9 +492,14 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 				}
 				ns.pOwner = -1
 				ns.freeWorker = spWorkerIdle
-				// 0->1 beganIdle P release refreshes rtPWaitGrantSince for active grant.
-				if ns.grantM >= 0 && mut != spMutantBusyZeroIdleTimeExpiresGrant {
-					ns.grantClockExpired = false
+				// 0->1 beganIdle P release refreshes rtPWaitGrantSince INDIVISIBLY under
+				// rtPWaitLock (unless split mutant publishes pOwner=-1 before refresh!).
+				if ns.grantM >= 0 {
+					if mut == spMutantSplitZeroToOneReleaseAndGrantRefresh {
+						ns.pendingGrantRefr = true
+					} else if mut != spMutantBusyZeroIdleTimeExpiresGrant {
+						ns.grantClockExpired = false
+					}
 				}
 				if mut == spMutantUnfairWorkerAlwaysWins {
 					ns.handTarget = spHandWorker
