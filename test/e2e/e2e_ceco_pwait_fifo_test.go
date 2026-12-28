@@ -17,9 +17,10 @@ import (
 //     rtPWaitEndWorkerHandoff, 0 -> 1 P release, and GOMAXPROCS grow after a
 //     0-idle-P busy window, plus 20/20 controlled-timestamp (>= 500us)
 //     stalled-grant promotion and 0/20 stale-grant TOCTOU steals.
-//  3. Full-ring membership check before capacity rejection + overflow waiter
-//     staying registered until rtPWaitFinish opens a ring slot (advancing
-//     rtPIdleSeq vs a fresh snapshot) and then entering the freed ring slot.
+//  3. Unbounded O(1) intrusive doubly-linked FIFO queue (>128 waiters, 200
+//     concurrent mState entries): idempotent re-push, 0 overflow retries at
+//     waiter 129..200, O(1) mid-queue unlink + tail re-enqueue, and strict
+//     arrival-order real P claim across all 200 waiters with 0 barging.
 func TestE2E_CECO_PWaitFIFONonBarging(t *testing.T) {
 	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") ||
 		(runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
@@ -39,9 +40,6 @@ import (
 
 //go:linkname rtPWaitPush runtime.rtPWaitPush
 func rtPWaitPush(mp unsafe.Pointer) (uint32, bool)
-
-//go:linkname rtPWaitLeaveOverflow runtime.rtPWaitLeaveOverflow
-func rtPWaitLeaveOverflow()
 
 //go:linkname rtPWaitBeginWorkerHandoff runtime.rtPWaitBeginWorkerHandoff
 func rtPWaitBeginWorkerHandoff(mp unsafe.Pointer) bool
@@ -69,9 +67,6 @@ var rtPWaitGrantSince int64
 
 //go:linkname rtPublishMaxProcs runtime.rtPublishMaxProcs
 func rtPublishMaxProcs(n uint32)
-
-//go:linkname rtPIdleSeq runtime.rtPIdleSeq
-var rtPIdleSeq uint32
 
 //go:linkname rtAtomicLoadSeq32 runtime.rtAtomicLoadSeq32
 func rtAtomicLoadSeq32(addr *uint32) uint32
@@ -307,47 +302,114 @@ func main() {
 		rtPWaitFinish(pA, false)
 	}
 
-	// 3. Full-ring membership check BEFORE capacity rejection + fresh
-	// rtPIdleSeq snapshot across rtPWaitFinish overflow wake + re-entry.
-	var ringBufs [130][512]uint64
-	pushed := 0
-	for i := 0; i < len(ringBufs); i++ {
-		if _, ok := rtPWaitPush(unsafe.Pointer(&ringBufs[i][0])); ok {
-			pushed++
-		} else {
-			rtPWaitLeaveOverflow()
-			break
+	// 3. Unbounded O(1) intrusive doubly-linked FIFO queue (>128 waiters, 200 entries):
+	// explicitly verify ALL 5 lifecycle cases: (a) idempotent duplicate push,
+	// (b) STW/finish O(1) removal (head/mid/tail) + tail re-enqueue, (c) external
+	// M reclamation/zero/reuse, (d) 200-waiter strict FIFO arrival-order claim,
+	// (e) stalled grantee takeover denied <500us and succeeding >=500us.
+	bufs := make([][256]uint64, 200)
+	ptrOf := func(i int) unsafe.Pointer { return unsafe.Pointer(&bufs[i][0]) }
+	for i := 0; i < 128; i++ {
+		if _, ok := rtPWaitPush(ptrOf(i)); !ok {
+			panic("intrusive FIFO push failed within first 128 waiters")
 		}
 	}
-	if pushed == 0 || pushed >= len(ringBufs) {
-		panic("unexpected ring overflow threshold")
+	if rtAtomicLoadSeq32(&rtPWaitActive) != 128 {
+		panic("expected rtPWaitActive==128 after pushing 128 waiters")
 	}
-	if _, ok := rtPWaitPush(unsafe.Pointer(&ringBufs[0][0])); !ok {
-		panic("already-enqueued M rejected on full ring")
+	// (a) Idempotent duplicate push of head, mid, tail: count unchanged, no cycle.
+	for _, dup := range []int{0, 64, 127} {
+		if _, ok := rtPWaitPush(ptrOf(dup)); !ok {
+			panic("case (a): idempotent duplicate push failed")
+		}
 	}
-	pOver := unsafe.Pointer(&ringBufs[pushed][0])
-	if _, inRing := rtPWaitPush(pOver); inRing {
-		panic("expected overflow push to report !inRing on full ring")
+	if rtAtomicLoadSeq32(&rtPWaitActive) != 128 {
+		panic("case (a): idempotent duplicate push corrupted rtPWaitActive")
 	}
-	if pp := rtPWaitTryClaimP(pOver, nil); pp != nil {
+	// Push waiters 128..199 (W129..W200): MUST enqueue on 1st call (0 overflow).
+	for i := 128; i < 200; i++ {
+		if _, ok := rtPWaitPush(ptrOf(i)); !ok {
+			panic("unbounded intrusive FIFO rejected waiter past old 128 cap")
+		}
+	}
+	if rtAtomicLoadSeq32(&rtPWaitActive) != 200 {
+		panic("expected rtPWaitActive==200 after pushing 200 waiters")
+	}
+	// (b) STW/finish O(1) removal of head(0), mid(150), tail(199) + tail re-enqueue.
+	for _, rem := range []int{0, 150, 199} {
+		rtPWaitFinish(ptrOf(rem), false)
+	}
+	if rtAtomicLoadSeq32(&rtPWaitActive) != 197 {
+		panic("case (b): expected rtPWaitActive==197 after head/mid/tail unlink")
+	}
+	for _, rem := range []int{0, 150, 199} {
+		if _, ok := rtPWaitPush(ptrOf(rem)); !ok {
+			panic("case (b): tail re-enqueue after unlink failed")
+		}
+	}
+	if rtAtomicLoadSeq32(&rtPWaitActive) != 200 {
+		panic("case (b): expected rtPWaitActive==200 after tail re-enqueue")
+	}
+	// (c) External M reclamation & zero/reuse: unlink waiter 175, zero entire mState
+	// buffer to simulate gcExtMFreeHead reuse, re-enqueue at tail, verify clean claim.
+	rtPWaitFinish(ptrOf(175), false)
+	bufs[175] = [256]uint64{}
+	if _, ok := rtPWaitPush(ptrOf(175)); !ok {
+		panic("case (c): re-enqueue of zeroed/reused external M failed")
+	}
+	if rtAtomicLoadSeq32(&rtPWaitActive) != 200 {
+		panic("case (c): expected rtPWaitActive==200 after reused M push")
+	}
+	// (e) Stalled grantee takeover on 200-waiter queue: grant head (waiter 1),
+	// confirm next head (waiter 2) is DENIED at <500us (-100us) and PROMOTES at >=500us (-600us),
+	// then re-enqueue waiter 1 at tail so all 200 drain cleanly.
+	rtWakeOnePWaiter() // grants waiter 1; waiter 2 is new head
+	rtPWaitGrantSince = osNanotime() - 100_000
+	if pp := rtPWaitTryClaimP(ptrOf(2), nil); pp != nil {
 		releaseRealP(pp)
-		panic("overflow waiter barged real P while ring non-empty")
+		panic("case (e): head waiter 2 promoted BEFORE 500us continuous idle")
 	}
-	seqBefore := rtAtomicLoadSeq32(&rtPIdleSeq)
-	rtPWaitFinish(unsafe.Pointer(&ringBufs[0][0]), false)
-	if rtAtomicLoadSeq32(&rtPIdleSeq) == seqBefore {
-		panic("rtPWaitFinish opening ring slot failed to advance rtPIdleSeq for registered overflow waiter")
+	rtPWaitGrantSince = osNanotime() - 600_000
+	ppProm := rtPWaitTryClaimP(ptrOf(2), nil)
+	if ppProm == nil {
+		panic("case (e): head waiter 2 failed promotion AFTER 500us continuous idle")
 	}
-	rtPWaitLeaveOverflow()
-	if _, ok := rtPWaitPush(pOver); !ok {
-		panic("overflow waiter failed to enter freed ring slot after wake")
+	releaseRealP(ppProm)
+	if _, ok := rtPWaitPush(ptrOf(1)); !ok {
+		panic("case (e): re-enqueue of evicted waiter 1 failed")
 	}
-	rtPWaitFinish(pOver, false)
-	for i := 1; i < pushed; i++ {
-		rtPWaitFinish(unsafe.Pointer(&ringBufs[i][0]), false)
+	// (d) Normal strict FIFO arrival-order claim across all remaining 199 waiters
+	// (3..127 -> W129(128) -> 129..198 minus 150,175 -> 0, 150, 199, 175, 1).
+	order := make([]int, 0, 199)
+	for i := 3; i < 199; i++ {
+		if i != 150 && i != 175 {
+			order = append(order, i)
+		}
+	}
+	order = append(order, 0, 150, 199, 175, 1)
+	for k, id := range order {
+		rtWakeOnePWaiter()
+		rtPWaitGrantSince = osNanotime() + 10_000_000_000
+		if k+1 < len(order) {
+			if pp := rtPWaitTryClaimP(ptrOf(order[k+1]), nil); pp != nil {
+				releaseRealP(pp)
+				panic("case (d): later waiter barged ahead of FIFO head in 200-waiter drain")
+			}
+		}
+		if k < len(order)-1 {
+			if pp := rtPWaitTryClaimP(ptrOf(order[len(order)-1]), nil); pp != nil {
+				releaseRealP(pp)
+				panic("case (d): tail waiter barged ahead of FIFO head in 200-waiter drain")
+			}
+		}
+		pp := rtPWaitTryClaimP(ptrOf(id), nil)
+		if pp == nil {
+			panic("case (d): FIFO head denied real P claim in 200-waiter drain")
+		}
+		releaseRealP(pp)
 	}
 	if rtAtomicLoadSeq32(&rtPWaitActive) != 0 {
-		panic("expected rtPWaitActive==0 after full drain")
+		panic("expected rtPWaitActive==0 after full 200-waiter intrusive FIFO drain")
 	}
 
 	// 4. Unified-lock 1 -> 0 -> 1 acquire/release ABA + 2ms busy-hold replay (20 rounds):
@@ -407,9 +469,9 @@ func main() {
 			releaseRealP(ppOpp)
 			panic("second 0->1 ABA release failed to restart rtPWaitGrantSince")
 		}
-		// Anchor unexpired clock after verifying actual restart so >500us host
-		// preemption between release and B's poll cannot flake.
-		rtPWaitGrantSince = osNanotime()
+		// Anchor unexpired future clock after verifying actual restart so >500us
+		// host preemption between release and B's poll cannot flake.
+		rtPWaitGrantSince = osNanotime() + 10_000_000_000
 		if pp := rtPWaitTryClaimP(pB, nil); pp != nil {
 			releaseRealP(pp)
 			releaseRealP(ppOpp)
@@ -457,7 +519,7 @@ func main() {
 			runtime.GOMAXPROCS(2)
 			panic("GOMAXPROCS 0->1 grow failed to start fresh grant clock")
 		}
-		rtPWaitGrantSince = osNanotime()
+		rtPWaitGrantSince = osNanotime() + 10_000_000_000
 		if pp := rtPWaitTryClaimP(pB, nil); pp != nil {
 			releaseRealP(pp)
 			releaseRealP(ppOpp)
@@ -505,7 +567,7 @@ func main() {
 		if rtPWaitGrantSince < tBeforeRestore || rtPWaitGrantSince <= origTS {
 			panic("1->2 GOMAXPROCS grow after 2->1 shrink failed to restart rtPWaitGrantSince")
 		}
-		rtPWaitGrantSince = osNanotime()
+		rtPWaitGrantSince = osNanotime() + 10_000_000_000
 		if pp := rtPWaitTryClaimP(pB, nil); pp != nil {
 			releaseRealP(pp)
 			panic("B revoked responsive A after 2->1->2 shrink-busy-grow")

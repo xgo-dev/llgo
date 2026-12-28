@@ -65,7 +65,6 @@ var (
 	rtActivePMask          uint64             // Bitmask of running Ps and idle Ps with local runnable work
 	rtPWaiters             uint32             // Syscall/main Ms waiting to reacquire a P
 	rtPYieldTickets        uint32             // Yield tickets bounding yields to <= 1 P-holding M per waiter
-	rtPIdleSeq             uint32             // Futex incremented when a P is released while rtPWaiters > 0
 	rtPWaitersSeq          uint32             // Futex incremented when a P waiter acquires a P
 	rtMainParked           uint32             // 1 while gMainM is parked in rtWorkerLoop on gMainM.parkFutex
 	rtWorkerPark           uint64             // Packed (waiters << 32) | tokens, invariant: tokens <= waiters
@@ -411,6 +410,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 
 		curP := (*pState)(mp.p)
 		if curP != nil && curP.id >= rtNumProcs() {
+			rtWorkerWakingMarkIfWorker(mp, &workerWaking)
 			rtReleasePIdle(mp)
 			if !mp.isMain && !cachesFlushed {
 				gcFlushAndReleaseMCache(mp)
@@ -422,6 +422,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 
 		if curP != nil && !firstSpawnTurn && rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 &&
 			(done == nil || rtAtomicLoadSeq32(done) == 0) && rtTryYieldPForWaiter(mp) {
+			rtWorkerWakingMarkIfWorker(mp, &workerWaking)
 			curP = nil
 			continue
 		}
@@ -467,6 +468,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				if rtRunCoroChain(mp, gp, done) {
 					continue
 				}
+				rtWorkerWakingMarkIfWorker(mp, &workerWaking)
 				curP = nil
 			}
 		}

@@ -48,7 +48,7 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	}
 
 	funcs := make(map[string]*ast.FuncDecl)
-	fileFuncs := make(map[string]*ast.FuncDecl)
+	parsedFiles := make(map[string]*ast.File, len(rtFiles))
 	fileCallsCanSuspendOn := make(map[string]bool)
 	names := make([]string, 0, len(rtFiles))
 	for name := range rtFiles {
@@ -63,6 +63,7 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			errs = append(errs, fmt.Sprintf("parse %s: %v", name, perr))
 			continue
 		}
+		parsedFiles[name] = f
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.Ident:
@@ -92,7 +93,6 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 				continue
 			}
 			fnName := fn.Name.Name
-			fileFuncs[name+":"+fnName] = fn
 			if name != "sched_baremetal.go" && name != "alloc_bump.go" {
 				funcs[fnName] = fn
 			}
@@ -553,7 +553,7 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	if _, ok := rtFiles["sched_maxp_single.go"]; !ok {
 		errs = append(errs, "missing sched_maxp_single.go for single-P baremetal/wasm rtMaxP = 1")
 	}
-	auditPWaitAndHandoffParity(funcs, fileFuncs, checkFunc, func(msg string) {
+	auditPWaitAndHandoffParity(funcs, parsedFiles, checkFunc, func(msg string) {
 		errs = append(errs, msg)
 	})
 	checkFunc("rtPreemptArmDetachedGoM", func(idents, sels, calls map[string]bool) {

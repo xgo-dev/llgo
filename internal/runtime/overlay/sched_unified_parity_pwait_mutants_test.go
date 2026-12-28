@@ -298,22 +298,55 @@ func pwaitParityMutants(
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "sched_pwait.go",
-					"\trtPWaitPublishActiveLocked()\n\twakeWorker := clearedGrant && rtPWaitGrantM == 0 && hasIdle &&\n\t\t(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork())\n\trtPWaitLock.unlock()\n\tif nextRaw != 0 {\n\t\ttarget := (*mState)(unsafe.Pointer(nextRaw))\n\t\trtAtomicXadd32(&target.parkFutex, 1)\n\t\tif rtSchedStatsOn {\n\t\t\trtSchedStatIncFutexWake()\n\t\t}\n\t\tosFutexWake(&target.parkFutex, 1)\n\t}\n\tif wakeOverflow {\n\t\trtAtomicXadd32(&rtPIdleSeq, 1)\n\t\tif rtSchedStatsOn {\n\t\t\trtSchedStatIncFutexWake()\n\t\t}\n\t\tosFutexWake(&rtPIdleSeq, 1)\n\t}\n\tif wakeWorker {\n\t\trtWakeP()\n\t}\n}",
-					"\twakeWorker := clearedGrant && rtPWaitGrantM == 0 && hasIdle &&\n\t\t(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork())\n\trtPWaitPublishActiveLocked()\n\trtPWaitLock.unlock()\n\tif nextRaw != 0 {\n\t\ttarget := (*mState)(unsafe.Pointer(nextRaw))\n\t\trtAtomicXadd32(&target.parkFutex, 1)\n\t\tif rtSchedStatsOn {\n\t\t\trtSchedStatIncFutexWake()\n\t\t}\n\t\tosFutexWake(&target.parkFutex, 1)\n\t}\n\tif wakeOverflow {\n\t\trtAtomicXadd32(&rtPIdleSeq, 1)\n\t\tif rtSchedStatsOn {\n\t\t\trtSchedStatIncFutexWake()\n\t\t}\n\t\tosFutexWake(&rtPIdleSeq, 1)\n\t}\n\tif wakeWorker {\n\t\trtWakeP()\n\t}\n}")
+					"\trtPWaitPublishActiveLocked()\n\twakeWorker := clearedGrant && rtPWaitGrantM == 0 && hasIdle &&\n\t\t(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork())\n\trtPWaitLock.unlock()\n\tif nextRaw != 0 {\n\t\ttarget := (*mState)(unsafe.Pointer(nextRaw))\n\t\trtAtomicXadd32(&target.parkFutex, 1)\n\t\tif rtSchedStatsOn {\n\t\t\trtSchedStatIncFutexWake()\n\t\t}\n\t\tosFutexWake(&target.parkFutex, 1)\n\t}\n\tif wakeWorker {\n\t\trtWakeP()\n\t}\n}",
+					"\twakeWorker := clearedGrant && rtPWaitGrantM == 0 && hasIdle &&\n\t\t(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork())\n\trtPWaitPublishActiveLocked()\n\trtPWaitLock.unlock()\n\tif nextRaw != 0 {\n\t\ttarget := (*mState)(unsafe.Pointer(nextRaw))\n\t\trtAtomicXadd32(&target.parkFutex, 1)\n\t\tif rtSchedStatsOn {\n\t\t\trtSchedStatIncFutexWake()\n\t\t}\n\t\tosFutexWake(&target.parkFutex, 1)\n\t}\n\tif wakeWorker {\n\t\trtWakeP()\n\t}\n}")
 				return model, f
 			},
 			wantMatch: "rtPWaitFinish must execute unconditional top-level rtPWaitPublishActiveLocked",
 		},
 		{
-			name: "Mutant_PWaitPushRejectsFullBeforeMembershipScan",
+			name: "Mutant_PWaitPushOmitsIntrusiveMembershipCheck",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "sched_pwait.go",
-					"\tcnt := rtPWaitCount\n\tfor i := uint32(0); i < cnt; i++ {\n\t\tidx := (rtPWaitHead + i) % rtPWaitRingSize\n\t\tif rtPWaitRing[idx] == want {\n\t\t\tseq := rtAtomicLoad32(&mp.parkFutex)\n\t\t\trtPWaitLock.unlock()\n\t\t\treturn seq, true\n\t\t}\n\t}\n\tif cnt >= rtPWaitRingSize {",
-					"\tcnt := rtPWaitCount\n\tif cnt >= rtPWaitRingSize {")
+					"\tif rtPWaitGrantM == want || mp.pWaitPrev != 0 || rtPWaitHead == want {",
+					"\tif rtPWaitGrantM == want {")
 				return model, f
 			},
-			wantMatch: "rtPWaitPush must scan existing membership before rtPWaitRingSize",
+			wantMatch: "rtPWaitPush must perform O(1) membership check (rtPWaitGrantM/pWaitPrev/rtPWaitHead)",
+		},
+		{
+			name: "Mutant_PWaitPushReintroducesBoundedCap",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pwait.go",
+					"\tseq := rtAtomicLoad32(&mp.parkFutex)\n\tmp.pWaitPrev = rtPWaitTail",
+					"\tif rtPWaitCount >= 128 {\n\t\trtPWaitLock.unlock()\n\t\treturn 0, false\n\t}\n\tseq := rtAtomicLoad32(&mp.parkFutex)\n\tmp.pWaitPrev = rtPWaitTail")
+				return model, f
+			},
+			wantMatch: "unbounded intrusive tail append (no loop, no capacity cap)",
+		},
+		{
+			name: "Mutant_PWaitPopHeadOmitsClearLinks",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pwait.go",
+					"\thead.pWaitPrev = 0\n\thead.pWaitNext = 0\n\trtPWaitCount--",
+					"\thead.pWaitNext = 0\n\trtPWaitCount--")
+				return model, f
+			},
+			wantMatch: "rtPWaitPopHeadLocked must pop intrusive FIFO head and clear both pWaitPrev = 0 and pWaitNext = 0",
+		},
+		{
+			name: "Mutant_PWaitRemoveOmitsClearLinks",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pwait.go",
+					"\tmp.pWaitPrev = 0\n\tmp.pWaitNext = 0\n\trtPWaitCount--",
+					"\tmp.pWaitPrev = 0\n\trtPWaitCount--")
+				return model, f
+			},
+			wantMatch: "rtPWaitRemoveLocked must unlink mp in O(1) via pWaitPrev/pWaitNext and clear both pWaitPrev = 0 and pWaitNext = 0",
 		},
 		{
 			name: "Mutant_UncontendedAcquireSkipsInLockHandoffCheck",
@@ -357,14 +390,80 @@ func pwaitParityMutants(
 					"\trtWorkerWakeLock.lock()\n\tif *waking {\n\t\trtAtomicXadd32(&rtWorkerWaking, -1)\n\t\t*waking = false\n\t}\n\tseq := rtAtomicLoad32(&rtWorkerWakeSeq)\n\trtWorkerWakeLock.unlock()\n\trtWorkerParkEnter()")
 				return model, f
 			},
-			wantMatch: "rtWorkerParkEnterFromWaking must execute rtWorkerParkEnter() and rtWorkerWaking update strictly inside rtWorkerWakeLock",
+			wantMatch: "rtWorkerParkEnterFromWaking must execute rtWorkerParkEnter() and signed rtAtomicXadd32(&rtWorkerWaking, -1) strictly inside one continuous rtWorkerWakeLock.lock()/unlock() span",
+		},
+		{
+			name: "Mutant_WorkerAcquireSoleGuardUsesAnd",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\tif idle <= 0 || (rtPWorkHandCount == 0 && rtPWaitGrantM != 0 && idle <= 1) {",
+					"\tif idle <= 0 && (rtPWorkHandCount == 0 && rtPWaitGrantM != 0 && idle <= 1) {")
+				return model, f
+			},
+			wantMatch: "guard sole granted P with idle <= 1",
+		},
+		{
+			name: "Mutant_WorkerParkEnterSplitsLockInsideIf",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\tif *waking {\n\t\trtAtomicXadd32(&rtWorkerWaking, -1)\n\t\t*waking = false\n\t}",
+					"\tif *waking {\n\t\trtWorkerWakeLock.unlock()\n\t\trtAtomicXadd32(&rtWorkerWaking, -1)\n\t\trtWorkerWakeLock.lock()\n\t\t*waking = false\n\t}")
+				return model, f
+			},
+			wantMatch: "strictly inside one continuous rtWorkerWakeLock.lock()/unlock() span",
+		},
+		{
+			name: "Mutant_WorkerParkEnterReadsWakingOnly",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\trtWorkerParkEnter()\n\tif *waking {\n\t\trtAtomicXadd32(&rtWorkerWaking, -1)\n\t\t*waking = false\n\t}",
+					"\trtWorkerParkEnter()\n\tif *waking {\n\t\t_ = rtAtomicLoad32(&rtWorkerWaking)\n\t\t*waking = false\n\t}")
+				return model, f
+			},
+			wantMatch: "signed rtAtomicXadd32(&rtWorkerWaking, -1)",
+		},
+		{
+			name: "Mutant_PackageVarAliasesMaxProcs",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"var rtProcsUpdating uint32",
+					"var badMaxProcsAlias = &rtMaxProcsVal\n\nvar rtProcsUpdating uint32")
+				return model, f
+			},
+			wantMatch: "sched_procs.go package-level var aliases rtMaxProcsVal outside rtPublishMaxProcs",
+		},
+		{
+			name: "Mutant_GOMAXPROCSNonBootDirectStore",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"\tif n > rtMaxP {\n\t\tn = rtMaxP\n\t}",
+					"\tif n > rtMaxP {\n\t\t_ = &rtMaxProcsVal\n\t\tn = rtMaxP\n\t}")
+				return model, f
+			},
+			wantMatch: "sched_procs.go:GOMAXPROCS mutates or aliases rtMaxProcsVal outside rtPublishMaxProcs",
+		},
+		{
+			name: "Mutant_ExtThreadDestructorOmitsPWaitFinish",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "cgo_ext_thread.go",
+					"\trtPWaitFinish(mp, true)\n\trtPWaitEndWorkerHandoff(mp)",
+					"\trtPWaitEndWorkerHandoff(mp)")
+				return model, f
+			},
+			wantMatch: "rtExtThreadDestructor must call rtPWaitFinish and rtPWaitEndWorkerHandoff strictly before returning node to gcExtMFreeHead",
 		},
 		{
 			name: "Mutant_WorkerAcquirePublishesWaitersBeforeWorkHandAck",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "sched_phandoff.go",
-					"\t\ty := (*mState)(unsafe.Pointer(ackRaw))\n\t\trtAtomicStoreSeq32(&y.workHandAck, 1)\n\t\tif rtPWorkHandCount == 0 && rtPWaitGrantM != 0 {\n\t\t\tif (rtAtomicLoadRelaxed64(&rtRunningPMask) & valid) != valid {\n\t\t\t\trtPWaitGrantSince = osNanotime()\n\t\t\t} else {\n\t\t\t\trtPWaitGrantSince = 0\n\t\t\t}\n\t\t}\n\t\trtAtomicStoreSeq32(&rtPWorkHandWaiters, rtPWorkHandCount)",
+					"\t\ty := (*mState)(unsafe.Pointer(ackRaw))\n\t\trtAtomicStoreSeq32(&y.workHandAck, 1)\n\t\trtPWorkHandCommitM = uintptr(unsafe.Pointer(gTLS.m))\n\t\trtPWorkHandCommitP = uintptr(unsafe.Pointer(pp))\n\t\trtPWorkHandCommitY = ackRaw\n\t\trtAtomicStoreSeq64(&rtPWorkHandCommitSeq, rtAtomicLoadRelaxed64(&rtPWorkHandCommitSeq)+1)\n\t\tif rtPWorkHandCount == 0 && rtPWaitGrantM != 0 {\n\t\t\tif (rtAtomicLoadRelaxed64(&rtRunningPMask) & valid) != valid {\n\t\t\t\trtPWaitGrantSince = osNanotime()\n\t\t\t} else {\n\t\t\t\trtPWaitGrantSince = 0\n\t\t\t}\n\t\t}\n\t\trtAtomicStoreSeq32(&rtPWorkHandWaiters, rtPWorkHandCount)",
 					"\t\trtAtomicStoreSeq32(&rtPWorkHandWaiters, rtPWorkHandCount)\n\t\ty := (*mState)(unsafe.Pointer(ackRaw))\n\t\trtAtomicStoreSeq32(&y.workHandAck, 1)")
 				return model, f
 			},
@@ -375,8 +474,8 @@ func pwaitParityMutants(
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "sched_phandoff.go",
-					"\t\ty := (*mState)(unsafe.Pointer(ackRaw))\n\t\trtAtomicStoreSeq32(&y.workHandAck, 1)\n\t\tif rtPWorkHandCount == 0 && rtPWaitGrantM != 0 {",
-					"\t\tif rtPWorkHandCount == 0 && rtPWaitGrantM != 0 {")
+					"\t\ty := (*mState)(unsafe.Pointer(ackRaw))\n\t\trtAtomicStoreSeq32(&y.workHandAck, 1)",
+					"\t\t_ = ackRaw")
 				replaceOnce(t, f, "sched_phandoff.go",
 					"\tif ackRaw != 0 {\n\t\ty := (*mState)(unsafe.Pointer(ackRaw))",
 					"\tif ackRaw != 0 {\n\t\ty := (*mState)(unsafe.Pointer(ackRaw))\n\t\trtAtomicStoreSeq32(&y.workHandAck, 1)")
@@ -449,6 +548,53 @@ func pwaitParityMutants(
 				return model, f
 			},
 			wantMatch: "canSleep (including rtPWorkHandWaiters == 0)",
+		},
+		{
+			name: "Mutant_WorkerLoopParkFlipsIdlePPolarity",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\t\tcanSleep = (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 &&\n\t\t\t\t\t(!workerHasIdleP || rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0)",
+					"\t\t\t\tcanSleep = (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) == 0 &&\n\t\t\t\t\t(workerHasIdleP || rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0)")
+				return model, f
+			},
+			wantMatch: "canSleep (including rtPWorkHandWaiters == 0)",
+		},
+		{
+			name: "Mutant_WorkerLoopSnapshotsIdlePBeforeParkEnter",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\tvar seq uint32\n\t\tif mp.isMain {",
+					"\t\tworkerHasIdleP := rtHasIdlePForWorker()\n\t\tvar seq uint32\n\t\tif mp.isMain {")
+				replaceOnce(t, f, "sched_m.go",
+					"\t\tworkerHasIdleP := rtHasIdlePForWorker()\n\t\textTimers := !workerHasIdleP",
+					"\t\textTimers := !workerHasIdleP")
+				return model, f
+			},
+			wantMatch: "rtWorkerLoop must use workerHasIdleP := rtHasIdlePForWorker() consistently",
+		},
+		{
+			name: "Mutant_WorkerLoopPreNetpollFlipsWaitersPolarity",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\tif !mp.isMain && rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 && rtHasIdleP() {",
+					"\t\t\tif !mp.isMain && rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0 && rtHasIdleP() {")
+				return model, f
+			},
+			wantMatch: "rtWorkerLoop must recheck !mp.isMain && rtPWorkHandWaiters != 0 && rtHasIdleP()",
+		},
+		{
+			name: "Mutant_WorkerLoopPreNetpollConditionalRelease",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_m.go",
+					"\t\t\t\trtNetpollReleaseOwner(true)\n\t\t\t\tcontinue",
+					"\t\t\t\tif mp == nil {\n\t\t\t\t\trtNetpollReleaseOwner(true)\n\t\t\t\t}\n\t\t\t\tcontinue")
+				return model, f
+			},
+			wantMatch: "call rtNetpollReleaseOwner(true), and continue before rtWorkerNetpollBlock",
 		},
 		{
 			name: "Mutant_LockedMYieldDecrementsLockedMsEarly",

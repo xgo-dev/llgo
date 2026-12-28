@@ -400,9 +400,10 @@ func init() {
 		"runtime.rtPWaitBeginWorkerHandoff",
 		"runtime.rtPWaitEndWorkerHandoff",
 		"runtime.rtPWaitFinish",
-		"runtime.rtPWaitLeaveOverflow",
+		"runtime.rtPWaitPopHeadLocked",
 		"runtime.rtPWaitPublishActiveLocked",
 		"runtime.rtPWaitPush",
+		"runtime.rtPWaitRemoveLocked",
 		"runtime.rtPublishMaxProcs",
 		"runtime.rtReleasePCommon",
 		"runtime.rtReleasePCommonMode",
@@ -413,6 +414,7 @@ func init() {
 		"runtime.rtWakeOnePWaiter",
 		"runtime.rtWorkerParkEnterFromWaking",
 		"runtime.rtWorkerParkExitToWaking",
+		"runtime.rtWorkerWakingMarkIfWorker",
 		"runtime.weakSweepClear",
 	)
 	registerRuntimeGroup(

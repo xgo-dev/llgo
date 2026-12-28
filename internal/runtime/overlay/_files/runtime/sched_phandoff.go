@@ -30,6 +30,14 @@ func rtWorkerWakingMark(waking *bool) {
 
 //go:nosplit
 //go:nowritebarrierrec
+func rtWorkerWakingMarkIfWorker(mp *mState, waking *bool) {
+	if !mp.isMain {
+		rtWorkerWakingMark(waking)
+	}
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func rtWorkerWakingClear(waking *bool) {
 	if *waking {
 		rtWorkerWakeLock.lock()
@@ -238,6 +246,10 @@ func rtAcquireIdlePForWorker(prefer *pState) *pState {
 		rtPWorkHandCount--
 		y := (*mState)(unsafe.Pointer(ackRaw))
 		rtAtomicStoreSeq32(&y.workHandAck, 1)
+		rtPWorkHandCommitM = uintptr(unsafe.Pointer(gTLS.m))
+		rtPWorkHandCommitP = uintptr(unsafe.Pointer(pp))
+		rtPWorkHandCommitY = ackRaw
+		rtAtomicStoreSeq64(&rtPWorkHandCommitSeq, rtAtomicLoadRelaxed64(&rtPWorkHandCommitSeq)+1)
 		if rtPWorkHandCount == 0 && rtPWaitGrantM != 0 {
 			if (rtAtomicLoadRelaxed64(&rtRunningPMask) & valid) != valid {
 				rtPWaitGrantSince = osNanotime()

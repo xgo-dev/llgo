@@ -126,8 +126,13 @@ type mState struct {
 	// Per-M STW stack-dump frame pointer (valid strictly while parked for STW).
 	stwFP uintptr
 
+	// Intrusive doubly-linked FIFO P-waiter queue links (strictly under rtPWaitLock;
+	// stored as uintptr so //go:nowritebarrierrec emits zero GC write barriers).
+	pWaitPrev uintptr
+	pWaitNext uintptr
+
 	// Prevent cross-M false sharing across cache lines while keeping mState <= 1976 B.
-	_padEnd [80]byte
+	_padEnd [64]byte
 }
 
 // tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache

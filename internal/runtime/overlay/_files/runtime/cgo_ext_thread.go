@@ -614,6 +614,8 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	if pp := rtClearMP(mp); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
 	}
+	rtPWaitFinish(mp, true)
+	rtPWaitEndWorkerHandoff(mp)
 	rtLockedWorkerLeave(&node.extG)
 	gcExtDrainMCaches(mp)
 	cbStackReset(&node.cbStack)
