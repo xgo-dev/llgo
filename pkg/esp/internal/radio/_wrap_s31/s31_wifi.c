@@ -971,67 +971,28 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         g_ic[0x20a] = 3u;
         g_ic[0x20c] = 3u;
         {
-            /* __wpa_send_eapol picks the EAPOL-Key descriptor type from
-             * wpa_sm+468: 2 -> RSN (0x02), else WPA (0xfe). The only
-             * writer is wpa_validate_wpa_ie, called only from the AP-side
-             * hostap_new_assoc_sta, so the STA's gWpaSm (0x2f02e080)
-             * never gets its version/key_mgmt set. Force WPA2 + PSK. */
-            extern uint8_t gWpaSm[];
-            volatile uint32_t *sm = (volatile uint32_t *)(uintptr_t)gWpaSm;
-            sm[468u / 4u] = 2u;   /* WPA_VERSION_WPA2 */
-            sm[472u / 4u] = 2u;   /* WPA_KEY_MGMT_PSK */
-            sm[476u / 4u] = 1u;   /* akm bit0: passes PTKSTART mask 0x403cca1 */
-            sm[560u / 4u] = 2u;   /* wpa_sm_key_request's wpa_version check */
-            sm[496u / 4u] = 2u;   /* WPA_KEY_MGMT_PSK (wpa_set_profile maps authmode 3 -> 2) */
-            ets_printf("[wpas] 468=%u 472=%u\n", (unsigned)sm[468u / 4u],
-                       (unsigned)sm[472u / 4u]);
-            {
-                /* Run the normal supplicant bss setup (ssid/password/cipher
-                 * from the profile): computes PMK into sm+144 and sets
-                 * sm+64 = pmk_len (32). DirectConnect bypassed the whole
-                 * wpa_sta_connect chain. */
-                extern int32_t wpa_config_bss(const void *bssid);
-                uint32_t b528 = sm[528u / 4u], b484 = sm[484u / 4u],
-                         b532 = sm[532u / 4u], b64 = sm[64u / 4u];
-                int32_t rc = wpa_config_bss((const void *)(uintptr_t)(found + 4u));
-                {
-                    extern int32_t wpa_set_passphrase(const void *pw);
-                    extern const void *esp_wifi_sta_get_prof_password_internal(void);
-                    const void *pw = esp_wifi_sta_get_prof_password_internal();
-                    /* reset_nvs_pmk flag (g_ic+0x20e): makes wpa_set_passphrase
-                     * run PBKDF2-SHA1 into the saved ap-info PMK instead of
-                     * just copying an uninitialised stored PMK. */
-                    g_ic[0x20e] = 1u;
-                    int32_t r2 = wpa_set_passphrase(pw);
-                    {
-                        uint32_t iep = sm[524u / 4u];
-                        if (iep >= 0x2f000000u && iep < 0x2f080000u) {
-                            volatile uint8_t *ie = (volatile uint8_t *)(uintptr_t)iep;
-                            ets_printf("[wpie] len=%u:", (unsigned)sm[528u / 4u]);
-                            for (uint32_t i = 0; i < 44u; i++) ets_printf(" %02x", (unsigned)ie[i]);
-                            ets_printf("\n");
-                        }
-                    }
-                    ets_printf("[wpass] r=%d pw=%p sm64=%u pmk=%08x%08x\n",
-                               (int)r2, pw, (unsigned)sm[64u / 4u],
-                               (unsigned)*(volatile uint32_t *)(uintptr_t)(gWpaSm + 144u),
-                               (unsigned)*(volatile uint32_t *)(uintptr_t)(gWpaSm + 148u));
-                }
-                ets_printf("[wcb3] rc=%d 528:%u->%u 484:%u->%u 532:%x->%x 64:%u->%u\n",
-                           (int)rc, (unsigned)b528, (unsigned)sm[528u / 4u],
-                           (unsigned)b484, (unsigned)sm[484u / 4u],
-                           (unsigned)b532, (unsigned)sm[532u / 4u],
-                           (unsigned)b64, (unsigned)sm[64u / 4u]);
-                ets_printf("[wcb] rc=%d sm64=%u pmk0=%08x 560=%u 496=%08x\n",
-                           (int)rc, (unsigned)sm[64u / 4u],
-                           (unsigned)*(volatile uint32_t *)(uintptr_t)(gWpaSm + 144u),
-                           (unsigned)sm[560u / 4u], (unsigned)sm[496u / 4u]);
-                ets_printf("[wcb2] 488=%08x 492=%08x 500=%08x 504=%08x 524=%08x 528=%08x 348=%u 64=%u\n",
-                           (unsigned)sm[488u / 4u], (unsigned)sm[492u / 4u],
-                           (unsigned)sm[500u / 4u], (unsigned)sm[504u / 4u],
-                           (unsigned)sm[524u / 4u], (unsigned)sm[528u / 4u],
-                           (unsigned)sm[348u / 4u], (unsigned)sm[64u / 4u]);
-            }
+            /* DirectConnect bypassed the wpa_sta_connect chain, so drive
+             * the supplicant through its public API: wpa_set_profile
+             * sets sm->proto/key_mgmt, wpa_config_bss fills the bss
+             * ssid/ciphers/IE, wpa_set_passphrase runs PBKDF2 into the
+             * PMK. Never poke struct wpa_sm fields by offset here: the
+             * layout changes whenever the supplicant archive is rebuilt. */
+            extern void wpa_set_profile(uint32_t proto, uint8_t auth_mode);
+            extern int32_t wpa_config_bss(const void *bssid);
+            extern void wpa_set_passphrase(const char *pw, const void *ssid,
+                                           uint32_t ssid_len);
+            extern const void *esp_wifi_sta_get_prof_password_internal(void);
+            wpa_set_profile(2u /* WPA_PROTO_RSN */, g_ic[0x209]);
+            /* Run the normal supplicant bss setup (ssid/password/cipher
+             * from the profile). */
+            int32_t rc = wpa_config_bss((const void *)(uintptr_t)(found + 4u));
+            const void *pw = esp_wifi_sta_get_prof_password_internal();
+            /* reset_nvs_pmk flag (g_ic+0x20e): makes wpa_set_passphrase
+             * run PBKDF2-SHA1 into the saved ap-info PMK instead of
+             * just copying an uninitialised stored PMK. */
+            g_ic[0x20e] = 1u;
+            wpa_set_passphrase((const char *)pw, 0, 0);
+            ets_printf("[wpa] profile rc=%d pw=%p\n", (int)rc, pw);
         }
         *(volatile uint16_t *)(uintptr_t)(g_ic + 528u) = 0u;
         *(volatile uint32_t *)(uintptr_t)(g_ic + 52u) = (uint32_t)(uintptr_t)s_rsn_h;
