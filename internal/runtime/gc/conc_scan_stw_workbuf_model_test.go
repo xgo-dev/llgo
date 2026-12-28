@@ -491,6 +491,17 @@ func csNextStates(s csSTWState, scen csScenario, mut csMutant) []csEdge {
 			ns.bufCount[b]--
 			ns.totalGreyRem--
 			add(fmt.Sprintf("W%d:scanOne(Buf%d,rem=%d)", wi, b, ns.bufCount[b]), ns)
+			// Legal non-STW early slice exit (done/maxBytes/maxObjs/yield,
+			// hitSTW=false): mirrors gc_mark_concurrent.go L237-238, L322-334
+			// where a worker may set gcConcTermWanted=1 even if it still owns
+			// wbGrey (STW2's gcWBDrainAllMsSTW drains all per-M WB buffers).
+			if scen == csScenNonGCSTWAndMarkTermOverlap && ns.bufCount[b] == 0 {
+				nsExit := ns
+				nsExit.w[wi].hitSTW = false
+				nsExit.w[wi].drained = false
+				nsExit.w[wi].pc = csWScanCleanup
+				add(fmt.Sprintf("W%d:earlySliceExit->cleanup", wi), nsExit)
+			}
 			if s.childSpawnLeft > 0 && w.localBuf == csNoBuf {
 				ns2 := ns
 				if lb := csPopFree(&ns2); lb != csNoBuf {

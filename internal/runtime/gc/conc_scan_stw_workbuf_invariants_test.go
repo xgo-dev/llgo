@@ -97,10 +97,14 @@ func (s csSTWState) checkInvariants() string {
 				s.totalGreyRem, liveWBGrey, s.workFullCnt)
 		}
 	}
+	// STW-break cleanup invariant: a worker exiting gcConcScanSlice via
+	// hitSTW=true must never arm gcConcTermWanted (whereas normal done/budget
+	// exits with hitSTW=false may legally arm gcConcTermWanted even while
+	// holding wbGrey, since STW2 drains all per-M WB buffers before sweep).
 	if s.termWanted && s.termSetter >= 0 && s.termSetter < csNumWorkers {
 		sw := s.w[s.termSetter]
-		if sw.wbGrey || sw.curBuf != csNoBuf || sw.localBuf != csNoBuf {
-			return fmt.Sprintf("Invariant 3 (Premature TermWanted On STW Break): W%d set gcConcTermWanted=1 without draining own work (w=%+v)",
+		if sw.hitSTW {
+			return fmt.Sprintf("Invariant 3 (Premature TermWanted On STW Break): W%d armed gcConcTermWanted=1 on hitSTW break (w=%+v)",
 				s.termSetter, sw)
 		}
 	}

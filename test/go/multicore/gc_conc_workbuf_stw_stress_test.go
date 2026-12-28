@@ -214,7 +214,6 @@ func TestConcGCBackToBackSTWAndNonGCSTWChurn(t *testing.T) {
 	case <-finished:
 	case <-time.After(10 * time.Second):
 		stop.Store(true)
-		runtime.GOMAXPROCS(4)
 		t.Fatalf("concurrent stop requester watchdog timeout (gc=%d procs=%d stack=%d mut=%d)",
 			gcDone.Load(), procsDone.Load(), stackDone.Load(), mutSteps.Load())
 	}
