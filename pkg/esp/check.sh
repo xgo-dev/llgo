@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Regression check for pkg/esp (the baremetal ESP packages).
+#
+# Quick mode (`--quick`) runs `go vet ./pkg/esp/...` and
+# `go test -cover ./pkg/esp/...`, parses the coverage of every package that
+# has tests and fails when any of them is below the gate (90% by default).
+#
+# The full mode adds the rest of the regression surface the host suite does
+# not compile:
+#   - `go test -tags esp32s31 ./pkg/esp/...` (the chip-tagged host tests and
+#     register-sequence code; its coverage table is printed, the package list
+#     is not gated because several peripheral packages carry chip-tagged
+#     register helpers that only the baremetal backends call),
+#   - a type-check of both baremetal profiles
+#     (`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile),
+#   - cross-target builds of a few demos through dev/test_esp_demos.sh,
+#   - an esp-emu smoke (TestS31InitSmokeGolden) when esp-emu is installed.
+#
+# Usage:
+#   pkg/esp/check.sh            # full check
+#   pkg/esp/check.sh --quick    # host vet + coverage-gated unit tests
+#   pkg/esp/check.sh --no-emu   # full check, skip the emulator smoke
+#   pkg/esp/check.sh --no-demos # full check, skip the demo builds
+#   pkg/esp/check.sh --help
+#
+# Environment:
+#   LLGO_BIN=path           llgo compiler for the demo builds (also read from
+#                           LLGO_TEST_COMPILER); when unset one is built from
+#                           this tree into ${TMPDIR:-/tmp}/llgo-esp-check
+#   ESP_EMU=path            esp-emu binary for the smoke (default: esp-emu in
+#                           PATH; the smoke is skipped when it is missing)
+#   ESP_CHECK_DEMOS="a b"   override the demo build list
+#   ESP_COVER_MIN=90        coverage gate percentage
+#
+# esp-emu instances cannot run concurrently: do not run the emulator smoke
+# in parallel with another emulator session.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$root"
+
+cover_min="${ESP_COVER_MIN:-90}"
+quick=0
+no_emu=0
+no_demos=0
+
+usage() {
+	awk 'NR == 1 { next } /^set -euo pipefail/ { exit } { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+}
+
+for arg in "$@"; do
+	case "$arg" in
+	--quick) quick=1 ;;
+	--no-emu) no_emu=1 ;;
+	--no-demos) no_demos=1 ;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*)
+		echo "error: unknown option: $arg" >&2
+		usage >&2
+		exit 2
+		;;
+	esac
+done
+
+if [[ "$quick" == 1 ]]; then
+	no_emu=1
+	no_demos=1
+fi
+
+fail=0
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/esp-check.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+# host_tests LABEL TAGS GATE
+# Runs `go test -cover` over ./pkg/esp/... (with TAGS when set), prints one
+# line per package with its measured coverage, and fails (returns 1) when a
+# test failed or, with GATE=1, when a package with tests is below cover_min.
+host_tests() {
+	local label=$1 tags=$2 gate=$3
+	local log="$tmp/$label.log"
+	local -a args=(-count=1 -cover)
+	if [[ -n "$tags" ]]; then
+		args+=(-tags "$tags")
+	fi
+	local test_rc=0
+	go test "${args[@]}" ./pkg/esp/... >"$log" 2>&1 || test_rc=$?
+
+	local cov_rc=0
+	awk -v gate="$gate" -v label="$label" -v min="$cover_min" '
+		function cov_pct(line,    n, a, i, tok) {
+			n = split(line, a, /[ \t]+/)
+			for (i = 1; i < n; i++) {
+				if (a[i] == "coverage:") {
+					tok = a[i + 1]
+					sub(/%$/, "", tok)
+					if (tok ~ /^[0-9]+(\.[0-9]+)?$/) return tok
+					return "na"
+				}
+			}
+			return "none"
+		}
+		BEGIN { measured = 0; low = 0; failed = 0 }
+		$1 == "ok" && $2 ~ /^github\.com\// {
+			pct = cov_pct($0)
+			if (pct == "na") {
+				printf "%-72s %8s  %s\n", $2, "-", "no statements"
+				next
+			}
+			if (pct == "none") {
+				printf "%-72s %8s  %s\n", $2, "?", "NO COVERAGE LINE"
+				failed++
+				next
+			}
+			verdict = "ok"
+			if (pct + 0 < min + 0) {
+				if (gate == 1) {
+					verdict = "BELOW " min "% <-- FAIL"
+				} else {
+					verdict = "below " min "% (info)"
+				}
+				low++
+			}
+			measured++
+			printf "%-72s %7s%%  %s\n", $2, pct, verdict
+		}
+		$1 == "FAIL" && $2 ~ /^github\.com\// {
+			printf "%-72s %8s  %s\n", $2, "-", "TEST FAILED"
+			failed++
+		}
+		END {
+			printf "%s: %d packages measured, %d below %s%%%s\n", label, measured, low, min, (gate == 1 && low > 0 ? "  <-- GATE FAILED" : "")
+			if (gate == 1 && low > 0) exit 3
+			if (failed > 0) exit 4
+		}
+	' "$log" || cov_rc=$?
+
+	if [[ "$test_rc" != 0 || "$cov_rc" != 0 ]]; then
+		if [[ "$test_rc" != 0 ]]; then
+			echo "--- $label: go test exited $test_rc; failure lines:"
+			grep -E '^(--- FAIL|FAIL|panic:|.*\.go:[0-9]+:)' "$log" | head -40 | sed 's/^/  /' || true
+		fi
+		return 1
+	fi
+	return 0
+}
+
+echo "== go vet (host)"
+if ! go vet ./pkg/esp/...; then
+	echo "VET FAILED"
+	fail=1
+fi
+
+echo
+echo "== host unit tests + coverage gate (>= ${cover_min}%)"
+if ! host_tests host "" 1; then
+	fail=1
+fi
+
+if [[ "$quick" != 1 ]]; then
+	echo
+	echo "== esp32s31-tagged host tests (coverage listed, not gated)"
+	if ! go vet -tags esp32s31 ./pkg/esp/...; then
+		echo "VET (esp32s31 tags) FAILED"
+		fail=1
+	fi
+	if ! host_tests esp32s31 esp32s31 0; then
+		fail=1
+	fi
+
+	echo
+	echo "== baremetal profile type-checks"
+	for profile in "llgo baremetal esp32s31" "llgo baremetal esp32c3 esp32c3flash"; do
+		if go build -tags "$profile" ./pkg/esp/...; then
+			echo "PASS go build -tags \"$profile\" ./pkg/esp/..."
+		else
+			echo "FAIL go build -tags \"$profile\" ./pkg/esp/..."
+			fail=1
+		fi
+	done
+
+	if [[ "$no_demos" != 1 ]]; then
+		echo
+		echo "== demo cross-target build smoke"
+		llgo_bin="${LLGO_BIN:-${LLGO_TEST_COMPILER:-}}"
+		if [[ -z "$llgo_bin" ]]; then
+			llgo_bin="${TMPDIR:-/tmp}/llgo-esp-check"
+			echo "building llgo compiler -> $llgo_bin"
+			if ! go build -tags=dev -o "$llgo_bin" ./cmd/llgo; then
+				echo "FAIL could not build llgo compiler"
+				exit 1
+			fi
+		fi
+		if [[ ! -x "$llgo_bin" ]]; then
+			echo "error: llgo binary is not executable: $llgo_bin" >&2
+			exit 2
+		fi
+		demos="${ESP_CHECK_DEMOS:-esp-baremetal-periph esp-bt-s31 esp-wifi-c3 esp-periph-s31 esp-sleep-s31}"
+		# shellcheck disable=SC2086 # the demo list is whitespace-separated
+		if ! LLGO_TEST_COMPILER="$llgo_bin" bash "$root/dev/test_esp_demos.sh" $demos; then
+			echo "FAIL demo build smoke"
+			fail=1
+		fi
+	fi
+
+	if [[ "$no_emu" != 1 ]]; then
+		echo
+		echo "== esp-emu smoke (TestS31InitSmokeGolden)"
+		emu="${ESP_EMU:-$(command -v esp-emu || true)}"
+		if [[ -z "$emu" || ! -x "$emu" ]]; then
+			echo "SKIP esp-emu smoke: esp-emu not found (set ESP_EMU)"
+		elif LLGO_EMBED_TESTS=1 LLGO_ROOT="$root" ESP_EMU="$emu" \
+			go test ./cl/ -run '^TestS31InitSmokeGolden$' -count=1; then
+			echo "PASS esp-emu smoke"
+		else
+			echo "FAIL esp-emu smoke"
+			fail=1
+		fi
+	fi
+fi
+
+echo
+if [[ "$fail" != 0 ]]; then
+	echo "check_esp: FAILED"
+	exit 1
+fi
+echo "check_esp: OK"

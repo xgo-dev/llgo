@@ -30,6 +30,34 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 - **Shared error base**: `pkg/esp/esperr` (Go-idiomatic `errors.Is` / `errors.As`
   sentinels preserving raw ESP/lwIP codes).
 
+## Regression check
+
+`pkg/esp/check.sh` is the one-command regression gate for these packages:
+
+```
+ pkg/esp/check.sh            # full check (~30 s warm)
+ pkg/esp/check.sh --quick    # go vet + host unit tests with the coverage gate
+```
+
+`--quick` runs `go vet ./pkg/esp/...` and `go test -cover ./pkg/esp/...`, prints
+every package's measured coverage and fails when a package with tests drops
+below 90% (`ESP_COVER_MIN` overrides the gate).
+
+The full mode additionally runs `go test -tags esp32s31 ./pkg/esp/...` (the
+chip-tagged host tests; its coverage table is printed for reference because
+some peripheral packages still carry chip-tagged register helpers that only
+the baremetal backends call), type-checks both baremetal profiles
+(`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile), builds a
+few demos across targets through `dev/test_esp_demos.sh` and runs the
+`TestS31InitSmokeGolden` esp-emu smoke when `esp-emu` is installed.
+
+`LLGO_BIN` (or `LLGO_TEST_COMPILER`) names the llgo compiler for the demo
+builds; when unset one is built from the tree into `${TMPDIR:-/tmp}/llgo-esp-check`.
+`ESP_CHECK_DEMOS` overrides the demo list, `ESP_EMU` the emulator path, and
+`--no-demos` / `--no-emu` skip the matching step. esp-emu instances cannot
+run concurrently, so do not run the emulator smoke next to another emulator
+session.
+
 ## Package Layout
 
 ```
