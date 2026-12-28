@@ -120,17 +120,28 @@ func ehSupersedePanicDeferChild(frame unsafe.Pointer, isChain bool) {
 		return
 	}
 	cur := (*llgoEHSlot)(mp.ehSlot)
-	if isChain {
-		cur.fromDeferChain = 1
-	}
 	prev := cur.prevSlot
-	if prev == nil || prev.panicWrap == nil {
-		return
+	matched := false
+	var w *panicDeferWrapFrame
+	if prev != nil && prev.panicWrap != nil {
+		w = (*panicDeferWrapFrame)(prev.panicWrap)
+		for f, steps := w.hdr.child, 0; f != nil && steps < 8; steps++ {
+			if f == frame {
+				matched = true
+				break
+			}
+			if ((*coroFrameHeader)(f).flags & cframeFlagDeferUnwind) == 0 {
+				break
+			}
+			f = (*coroFrameHeader)(f).child
+		}
 	}
-	w := (*panicDeferWrapFrame)(prev.panicWrap)
-	matched := w.hdr.child == frame
-	if !matched && isChain && w.hdr.child != nil {
-		matched = (*coroFrameHeader)(w.hdr.child).child == frame
+	if isChain {
+		if matched {
+			cur.fromDeferChain = prev.fromDeferChain
+		} else {
+			cur.fromDeferChain = 1
+		}
 	}
 	if !matched {
 		return
@@ -164,11 +175,16 @@ func ehSupersedePanicDeferNative(isChain bool) {
 		return
 	}
 	cur := (*llgoEHSlot)(mp.ehSlot)
-	if isChain {
-		cur.fromDeferChain = 1
-	}
 	prev := cur.prevSlot
-	if prev == nil || !ehDirectHostMatchesOwnerFP(prev.ownerFP) {
+	directHost := prev != nil && ehDirectHostMatchesOwnerFP(prev.ownerFP)
+	if isChain {
+		if directHost && prev.panicWrap != nil {
+			cur.fromDeferChain = prev.fromDeferChain
+		} else {
+			cur.fromDeferChain = 1
+		}
+	}
+	if !directHost {
 		return
 	}
 	if prev.goexitActive != 0 {

@@ -85,16 +85,18 @@ const (
 	//   bit 0:    FrameHeaderFlagCFrame   - eligible for small cframe pool
 	//   bit 1:    FrameHeaderFlagHasDefer - $resume registers $resumeUnwind defer
 	//   bit 2:    FrameHeaderFlagCursorOK - eligible for O(1) activeFrame cursor (retSize <= 64B)
-	//   bit 3:    FrameHeaderFlagLeaf     - runtime leaf suspend frame
+	//   bit 3:    FrameHeaderFlagLeaf        - runtime leaf suspend frame
+	//   bit 12:   FrameHeaderFlagDeferUnwind - $deferUnwind / .$deferChain frame
 	//   bits 16..31: return payload byte size (0..65535) for completion/zero-recover handoff.
-	FrameHeaderFlagCFrame   uint32 = 1 << 0
-	FrameHeaderFlagHasDefer uint32 = 1 << 1
-	FrameHeaderFlagCursorOK uint32 = 1 << 2
-	FrameHeaderFlagLeaf     uint32 = 1 << 3
-	FrameHeaderRetSizeShift        = 16
-	FrameHeaderRetSizeMask  uint32 = 0xFFFF << FrameHeaderRetSizeShift
-	CoroCursorMaxRetBytes   int64  = 64
-	CoroMaxEncodedRetBytes  int64  = goir.CoroMaxEncodedRetBytes
+	FrameHeaderFlagCFrame      uint32 = 1 << 0
+	FrameHeaderFlagHasDefer    uint32 = 1 << 1
+	FrameHeaderFlagCursorOK    uint32 = 1 << 2
+	FrameHeaderFlagLeaf        uint32 = 1 << 3
+	FrameHeaderFlagDeferUnwind uint32 = 1 << 12
+	FrameHeaderRetSizeShift           = 16
+	FrameHeaderRetSizeMask     uint32 = 0xFFFF << FrameHeaderRetSizeShift
+	CoroCursorMaxRetBytes      int64  = 64
+	CoroMaxEncodedRetBytes     int64  = goir.CoroMaxEncodedRetBytes
 
 	// DefaultSmallBodyThreshold is the maximum number of post-suspend non-plumbing
 	// instructions allowed for an acyclic pkg.F$resume to be classified as

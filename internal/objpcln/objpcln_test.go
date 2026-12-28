@@ -39,7 +39,7 @@ func TestFormatGoFuncNameAndClassifyFlags(t *testing.T) {
 	if got := ClassifyFlags("llgo.entry.main", "main"); got != FlagMainEntry {
 		t.Fatalf("ClassifyFlags(main entry) = %#x, want %#x", got, FlagMainEntry)
 	}
-	for _, skipSym := range []string{"runtime.ehRaisePanicVal", "main.f$deferUnwind", "main.g$resumeUnwind"} {
+	for _, skipSym := range []string{"runtime.ehRaisePanicVal", "main.f$deferUnwind", "main.g$resumeUnwind", "main.$deferChain", "main.$deferChain$resume"} {
 		if got := ClassifyFlags("pkg", skipSym); got != FlagSkip {
 			t.Fatalf("ClassifyFlags(%q) = %#x, want FlagSkip", skipSym, got)
 		}

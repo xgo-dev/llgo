@@ -214,7 +214,7 @@ func rtIsSTWParkLeadFunc(name string) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtIsInternalCoroResume(resumePC uintptr, flags uint32) bool {
-	if resumePC == 0 || (flags&cframeFlagLeaf) != 0 {
+	if resumePC == 0 || (flags&(cframeFlagLeaf|cframeFlagDeferUnwind)) != 0 {
 		return true
 	}
 	return resumePC == rtCompletedChildResumePC ||

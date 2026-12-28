@@ -616,6 +616,9 @@ func computeInitialFrameFlags(fn goir.Func, plan *funcPlan, h *coroHelpers) uint
 			flags |= FrameHeaderFlagHasDefer
 		}
 	}
+	if isSelfUnwindSym(fn.Sym()) {
+		flags |= FrameHeaderFlagDeferUnwind
+	}
 	sig := fn.Sig()
 	retSize, _ := goir.MultiResultLayout(sig)
 	retAlign := int64(1)

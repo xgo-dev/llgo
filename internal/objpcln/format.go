@@ -237,7 +237,9 @@ func ClassifyFlags(cguID, sym string) uint32 {
 	if sym == "main" && cguID == "llgo.entry.main" {
 		return FlagMainEntry
 	}
-	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") || strings.HasSuffix(sym, "$deferUnwind$resume") {
+	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
+		strings.HasSuffix(sym, "$deferUnwind$resume") ||
+		strings.HasSuffix(sym, ".$deferChain") || strings.HasSuffix(sym, ".$deferChain$resume") {
 		return FlagSkip
 	}
 	switch sym {
