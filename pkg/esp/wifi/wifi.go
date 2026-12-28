@@ -112,7 +112,17 @@
 // backoff / connecting). See reconnect.go for the full contract.
 package wifi
 
-import "github.com/xgo-dev/llgo/pkg/esp/esperr"
+import (
+	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+	"github.com/xgo-dev/llgo/pkg/esp/pm"
+)
+
+// noLightSleep is the WiFi driver's pm.NoLightSleep lock, created on the
+// first successful Start and released by Stop or Finish. The radio stack's
+// OSAL timers and beacon handling depend on the runtime clock, which is
+// frozen while the chip is in light sleep, so automatic light sleep stays
+// off while the driver is started.
+var noLightSleep *pm.Lock
 
 // ErrTimeout reports a bounded wifi wait that found nothing - a
 // Subscription.Next, or a Scan's wait for the SCAN_DONE event, whose bound
@@ -457,7 +467,13 @@ func SetModeAPSTA() error { return errOf(setMode(modeAPSTA)) }
 // Start calls esp_wifi_start for whatever mode is configured. The
 // asynchronous WIFI_EVENT_STA_START or WIFI_EVENT_AP_START shows up in the
 // mailbox (EvStaStart / EvAPStart); an APSTA start delivers both.
-func Start() error { return errOf(start()) }
+func Start() error {
+	if err := errOf(start()); err != nil {
+		return err
+	}
+	pm.HoldNoLightSleep(&noLightSleep, "wifi")
+	return nil
+}
 
 // Stop calls esp_wifi_stop. For an AP that ends beaconing: the pending
 // WIFI_EVENT_AP_STOP arrives as EvAPStop and the driver releases its
@@ -465,7 +481,13 @@ func Start() error { return errOf(start()) }
 // still answers), and there is no Deinit counterpart - the package keeps
 // its one-shot Setup model, so a program that wants the radio again calls
 // Start after reconfiguring.
-func Stop() error { return errOf(stop()) }
+func Stop() error {
+	err := errOf(stop())
+	if err == nil {
+		pm.ReleaseNoLightSleep(&noLightSleep)
+	}
+	return err
+}
 
 // ScanStart calls esp_wifi_scan_start(NULL, blocking). A blocking scan
 // freezes the llgo scheduler for the scan duration (well under a second on
@@ -997,7 +1019,10 @@ func DefaultSTA() (string, string) {
 // Finish flushes the C-side stdio buffers. Defer it at the top of main:
 // once the firmware parks the main task, nothing will ever flush pending
 // UART output again.
-func Finish() { finish() }
+func Finish() {
+	finish()
+	pm.ReleaseNoLightSleep(&noLightSleep)
+}
 
 // HeapFree returns the IDF heap pool's current free bytes
 // (esp_get_free_heap_size). It does not include the llgo GC heap, which is

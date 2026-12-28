@@ -39,6 +39,18 @@
  *     Interrupt matrix: 0x20585000 + 4*source holds the target CPU line
  *     (num + 16 = CLIC line).
  *   CSRs: mintthresh 0x347, mtvec / mtvt (mtvt2) 0x307.
+ *
+ * Automatic light sleep: when pkg/esp/pm allows it (LightSleep configured and
+ * no NoLightSleep lock held), it installs a hook through
+ * llgo_s31_set_idle_light_sleep_hook. A park whose wait is long enough is
+ * handed to the hook in microseconds instead of the WFI path: the hook puts
+ * the CPU into light sleep on the LP timer (the SYSTIMER stops in light
+ * sleep, so the SYSTIMER comparator cannot wake it) and compensates the
+ * runtime clock. The hook returns 0 when the sleep did not happen (refused,
+ * unavailable), and the park falls back to the WFI path below unchanged.
+ * mstatus.MIE is masked across the hook call (the plain boot path leaves it
+ * set) and restored afterwards: the radio stacks that rely on live
+ * interrupts hold NoLightSleep, so the hook is not installed for them.
  */
 #include <stdint.h>
 
@@ -59,6 +71,21 @@
 #define S31_ST_TGT0_SRC    33u /* ETS_SYSTIMER_TARGET0_INTR_SOURCE */
 
 #define S31_IDLE_CLIC_LINE (30u + 16u) /* CPU line 30 -> CLIC line 46 */
+
+/* Shorter waits than this stay on the WFI path: the light-sleep entry and
+ * wake overhead is on the order of the LP timer's tick period, so sleeping
+ * a couple of milliseconds or less gains nothing and mis-times the wake. */
+#define S31_IDLE_LIGHT_MIN_US 2000u
+
+typedef int (*llgo_s31_idle_light_fn)(uint32_t delta_us);
+static volatile llgo_s31_idle_light_fn s_idle_light;
+
+/* llgo_s31_set_idle_light_sleep_hook installs (or clears, with 0) the
+ * automatic light-sleep hook the scheduler idle park calls. */
+void llgo_s31_set_idle_light_sleep_hook(llgo_s31_idle_light_fn fn)
+{
+    s_idle_light = fn;
+}
 
 static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *)a; }
 static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
@@ -91,6 +118,27 @@ void llgo_s31_idle_sleep(uint32_t delta_ticks)
     uint32_t mstatus;
     __asm__ volatile("csrr %0, mstatus" : "=r"(mstatus));
     uint32_t mie = mstatus & 8u;
+
+    llgo_s31_idle_light_fn light = s_idle_light;
+    if (light != 0) {
+        extern unsigned int llgoTimeTicksPerUs(void);
+        uint32_t per_us = llgoTimeTicksPerUs();
+        if (per_us != 0u) {
+            uint64_t us = (uint64_t)delta_ticks / per_us;
+            if (us >= S31_IDLE_LIGHT_MIN_US && us <= 0xffffffffu) {
+                if (mie) {
+                    __asm__ volatile("csrci mstatus, 8" ::: "memory");
+                }
+                int slept = light((uint32_t)us);
+                if (mie) {
+                    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+                }
+                if (slept) {
+                    return;
+                }
+            }
+        }
+    }
 
     int vectored = 0;
     if (mie) {

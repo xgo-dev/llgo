@@ -158,7 +158,15 @@
 // machine depends on, payload tiers with a bounded copy).
 package ble
 
-import "github.com/xgo-dev/llgo/pkg/esp/esperr"
+import (
+	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+	"github.com/xgo-dev/llgo/pkg/esp/pm"
+)
+
+// noLightSleep is the NimBLE stack's pm.NoLightSleep lock, created on the
+// first successful Init and released by Deinit: the controller's timers
+// depend on the runtime clock, which is frozen in light sleep.
+var noLightSleep *pm.Lock
 
 // NimbleBase offsets a NimBLE host status (BLE_HS_*, ATT, HCI or L2CAP, all
 // below 0x8000) into this package's code space. See the error model above.
@@ -1050,6 +1058,7 @@ func Init() error {
 			if ev.Status != 0 {
 				return nimbleErr(ev.Status)
 			}
+			pm.HoldNoLightSleep(&noLightSleep, "ble")
 			return nil
 		case EvReset:
 			// The controller reset while the host was waiting for sync;
@@ -1086,6 +1095,7 @@ func Deinit() error {
 		gchrs = nil
 		committed = false
 		gattBusy = false
+		pm.ReleaseNoLightSleep(&noLightSleep)
 	}
 	return err
 }

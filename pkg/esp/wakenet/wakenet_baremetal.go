@@ -8,6 +8,7 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/core1"
 	"github.com/xgo-dev/llgo/pkg/esp/internal/espsr"
 	"github.com/xgo-dev/llgo/pkg/esp/internal/flash"
+	"github.com/xgo-dev/llgo/pkg/esp/pm"
 )
 
 const (
@@ -122,6 +123,7 @@ func Init(cfg Config) error {
 		model = string(out[:ln])
 	}
 	opened = true
+	pm.HoldNoLightSleep(&noLightSleep, "wakenet")
 	return nil
 }
 
@@ -167,5 +169,6 @@ func Close() error {
 	}
 	opened = false
 	chunkN, rateHz, model, modelBuf = 0, 0, "", nil
+	pm.ReleaseNoLightSleep(&noLightSleep)
 	return nil
 }

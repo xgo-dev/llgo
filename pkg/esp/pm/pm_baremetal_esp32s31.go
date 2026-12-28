@@ -8,17 +8,28 @@
 package pm
 
 import (
+	"time"
 	_ "unsafe" // for go:linkname
 
 	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
+	"github.com/xgo-dev/llgo/pkg/esp/sleep"
 )
 
-// LLGoFiles pulls the C helper that calls the ROM ets_update_cpu_frequency
-// at its fixed address into the link.
+// LLGoFiles pulls the C helpers: the ROM ets_update_cpu_frequency call and
+// the idle light-sleep hook installer.
 const LLGoFiles = "_wrap/pm_s31.c"
 
 //go:linkname romUpdateCPUFreq C.llgo_pm_s31_update_cpu_frequency
 func romUpdateCPUFreq(mhz uint32)
+
+//go:linkname setIdleLightSleep C.llgo_pm_s31_set_idle_light_sleep
+func setIdleLightSleep(enable int32)
+
+//go:linkname clockAddSleepTicks C.llgo_s31_clock_add_ticks
+func clockAddSleepTicks(ticks uint32)
+
+//go:linkname runtimeClockTicksPerUs C.llgoTimeTicksPerUs
+func runtimeClockTicksPerUs() uint32
 
 // HP_SYS_CLKRST (soc/esp32s31/register/soc/hp_sys_clkrst_struct.h):
 //
@@ -113,4 +124,47 @@ func cpllMHz() int {
 	}
 	fb := (v >> cpllFbDivShift) & cpllFbDivMask
 	return xtalMHz * int(fb) / int(ref)
+}
+
+// slowClockCalibrated records that the LP slow clock rate was measured. The
+// 20 ms calibration spin runs while the runtime clock still ticks (before
+// any idle light sleep), so enabling the hook pays it once up front instead
+// of letting the first idle park absorb it.
+var slowClockCalibrated bool
+
+// hwSetIdleLightSleep installs or clears the runtime's idle light-sleep hook.
+// Enabling also calibrates the LP slow clock the idle sleep measures time
+// with.
+func hwSetIdleLightSleep(enable bool) {
+	if enable {
+		if !slowClockCalibrated {
+			sleep.SlowClockHz()
+			slowClockCalibrated = true
+		}
+		setIdleLightSleep(1)
+		return
+	}
+	setIdleLightSleep(0)
+}
+
+// llgo_pm_s31_idle_light_sleep is the runtime idle hook: the scheduler passes
+// the wait to the earliest deadline in microseconds, this sleeps on the LP
+// timer and steps the runtime clock by the elapsed LP time. It returns 1
+// after a completed sleep and 0 to fall back to the WFI park (a PMU
+// rejection or a missing slow clock).
+//
+//export llgo_pm_s31_idle_light_sleep
+func llgo_pm_s31_idle_light_sleep(us uint32) int32 {
+	ticks, err := sleep.IdleLightSleep(time.Duration(us) * time.Microsecond)
+	if err != nil {
+		return 0
+	}
+	hz := sleep.SlowClockHz()
+	if hz == 0 {
+		return 0
+	}
+	clockAddSleepTicks(sleepTicksToClockTicks(ticks, hz, runtimeClockTicksPerUs()))
+	lightSleeps++
+	lightSleepMs += ticks * 1000 / uint64(hz)
+	return 1
 }

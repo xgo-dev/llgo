@@ -12,3 +12,8 @@ var hwSetCPUFreq = func(mhz int) int32 {
 	_ = mhz
 	return errUnsupported
 }
+
+// hwSetIdleLightSleep is the backend hook that installs or clears the idle
+// light-sleep hook. Targets without an S31 idle backend keep the no-op: the
+// policy still tracks the allowed state.
+var hwSetIdleLightSleep = func(enable bool) {}

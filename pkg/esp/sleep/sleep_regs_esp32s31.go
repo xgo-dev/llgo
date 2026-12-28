@@ -36,22 +36,51 @@ const (
 	slRtcTimerBase uintptr = 0x20800000 // DR_REG_RTC_TIMER_BASE
 )
 
-// PMU HP_ACTIVE state fields the baremetal boot skips (IDF's pmu_init
-// programs the active state bank; the boot path here does not, and the
-// PMU restores the HP_ACTIVE bank on a light-sleep wake). pmu_reg.h:
-// HP_ACTIVE_ICG_MODEM +0x14, HP_ACTIVE_HP_SYS_CNTL +0x18, HP_ACTIVE_BIAS
-// +0x20, HP_ACTIVE_SYSCLK +0x30.
+// PMU HP_ACTIVE state bank (pmu_reg.h offsets 0x00..0x3c). The boot path
+// does not run IDF's pmu_init, so the backend writes the active-state bank
+// itself: a light-sleep wake restores HP_ACTIVE from these registers (power
+// domains, PLL rails, clock gates, modem ICG code and the XTAL clock
+// source), and the CPU clock tree is parked on the XTAL across the sleep.
 const (
+	slHpActiveDigPowerOff uintptr = 0x00
+	slHpActiveIcgFuncOff  uintptr = 0x04
+	slHpActiveIcgApbOff   uintptr = 0x08
+	slHpActiveIcgFunc1Off uintptr = 0x0c
+	slHpActiveIcgApb1Off  uintptr = 0x10
 	slHpActiveIcgModemOff uintptr = 0x14
 	slHpActiveSysCntlOff  uintptr = 0x18
+	slHpActiveClkPowerOff uintptr = 0x1c
 	slHpActiveBiasOff     uintptr = 0x20
 	slHpActiveSysclkOff   uintptr = 0x30
+	slHpActiveXtalOff     uintptr = 0x3c
 
 	slIcgModemCodeMsk    uint32 = 3 << 30 // pmu_hp_icg_modem_reg_t.code [31:30]
 	slIcgModemCodeActive uint32 = 2 << 30 // PMU_HP_ICG_MODEM_CODE_ACTIVE
 	slHpSysCntlCChannel  uint32 = 1 << 23 // pmu_hp_sys_cntl_reg_t.c_channel
 	slHpBiasXpd          uint32 = 1 << 25 // pmu_hp_bias_reg_t.xpd_bias
 	slHpSysclkIcgEn      uint32 = 1 << 27 // pmu_hp_sysclk_reg_t.icg_sysclk_en
+
+	// HP_ACTIVE_POWER_CONFIG_DEFAULT: every HP power domain on and the PLL
+	// power rails (bb/cpll/bbpll i2c and core) on. The PMU wake leaves the
+	// digital clock on the XTAL and the park/restore path re-selects the
+	// saved source afterwards.
+	slHpActiveClkPower uint32 = (1 << 22) | (1 << 23) | (1 << 24) | (1 << 27) | (1 << 28)
+	slHpActiveXtalXpd  uint32 = 1 << 31
+	slHpActiveIcgAllOn uint32 = 0xffffffff
+)
+
+// HP_SYS_CLKRST clock tree registers (soc/esp32s31/register/soc/
+// hp_sys_clkrst_struct.h): the CPU clock source and dividers parked on the
+// XTAL for a light sleep and restored on wake.
+const (
+	slHpSysClkrstBase      uintptr = 0x20587000
+	slHpSysClkrstCPUDivOff uintptr = 0x04
+	slHpSysClkrstMemDivOff uintptr = 0x08
+	slHpSysClkrstSysDivOff uintptr = 0x0c
+	slHpSysClkrstAPBDivOff uintptr = 0x10
+	slHpSysClkrstUpdateOff uintptr = 0x14
+	slClkUpdatePollLimit           = 100000
+	slSocClkSelMask        uint32  = 0x3 // soc_clk_sel [1:0]
 )
 
 // PMU HP_SLEEP state config bank, pmu_reg.h offsets 0x80..0xbc. These are
@@ -174,6 +203,14 @@ const (
 	// HP_SLEEP_HP_CK_POWER: i2c_iso_en b20, i2c_retention b21 (both modes;
 	// pmu_hp_system_power_param_default's HP_SLEEP entry).
 	slHpSleepClkPower uint32 = (1 << 20) | (1 << 21)
+
+	// PLL rails the bare-metal boot keeps up in the active state: CPLL for
+	// the CPU, BBPLL and MPLL for the MSPI flash/PSRAM clock. Light sleep
+	// keeps them powered so the PLLs stay locked across the sleep (a
+	// powered-down MPLL would need its analog calibration redone on wake,
+	// the way IDF's pmu_sleep_finish does). Deep sleep powers the crystal
+	// down and turns them off.
+	slHpSleepClkPowerPLL uint32 = slHpSleepClkPower | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 30)
 
 	// HP_SLEEP_SYSCLK: sysclk_slp_sel b28, icg_slp_sel b29, icg_sysclk_en
 	// b27 = 0, dig_sysclk_sel = XTAL (0) - the HP_SLEEP clock default.

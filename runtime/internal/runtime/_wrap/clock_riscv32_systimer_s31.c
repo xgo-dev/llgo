@@ -41,6 +41,14 @@
  * handshake spin falls back to the last returned value so the clock can
  * never regress even if the valid handshake stalls. Integer-only register
  * pokes: safe from trap context.
+ *
+ * Light-sleep offset: the SYSTIMER stops while the CPU is in light sleep, so
+ * the idle light-sleep path measures the sleep on the always-on LP timer and
+ * adds the elapsed time in SYSTIMER ticks through llgo_s31_clock_add_ticks.
+ * Every reader of llgoRiscv32Cycle then advances across the sleep: the Go
+ * monotonic clock, the sleeper deadlines and the driver wait budgets all
+ * share that one counter. The offset wraps with the counter and the forward
+ * distance extension owns the carry the same way a hardware wrap does.
  */
 #include <stdint.h>
 
@@ -66,6 +74,7 @@ static unsigned int s_systimer_last;
 static unsigned int s_source;   /* 0 = SYSTIMER, 1 = cycle CSR */
 static uint32_t s_ticks_per_us; /* calibrated ticks/us; 0 = not picked yet */
 static unsigned int s_stalls, s_stalls_recovered;
+static uint32_t s_sleep_ticks;  /* SYSTIMER ticks compensated for light sleep */
 /* The stall diagnostic goes through libc stderr - the same console PrintString
  * uses when the target has no direct builtin console. It must not reach for
  * ets_printf: the ROM symbol only links when a BT package drags the rom
@@ -168,12 +177,20 @@ static void clock_pick_and_calibrate(void)
     s_ticks_per_us = per_us;
 }
 
+/* llgo_s31_clock_add_ticks steps the runtime clock across a light sleep:
+ * the idle hook passes the LP-timer-measured sleep duration in ticks of
+ * this clock (llgoTimeTicksPerUs). Wraps with the counter. */
+void llgo_s31_clock_add_ticks(uint32_t ticks)
+{
+    s_sleep_ticks += ticks;
+}
+
 unsigned int llgoRiscv32Cycle(void)
 {
     if (s_ticks_per_us == 0) {
         clock_pick_and_calibrate();
     }
-    return s_sources[s_source]();
+    return s_sources[s_source]() + s_sleep_ticks;
 }
 
 unsigned int llgoTimeTicksPerUs(void)

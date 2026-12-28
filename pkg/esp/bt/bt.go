@@ -102,7 +102,13 @@ package bt
 
 import (
 	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+	"github.com/xgo-dev/llgo/pkg/esp/pm"
 )
+
+// noLightSleep is the Bluedroid stack's pm.NoLightSleep lock, created on the
+// first successful Init and released by Deinit: the stack's OSAL timers
+// depend on the runtime clock, which is frozen in light sleep.
+var noLightSleep *pm.Lock
 
 // ---- error domain ----
 //
@@ -545,7 +551,11 @@ func Init() error {
 	if glueABI() != glueABIVersion {
 		return ErrGlueABI
 	}
-	return errOf(initBT())
+	if err := errOf(initBT()); err != nil {
+		return err
+	}
+	pm.HoldNoLightSleep(&noLightSleep, "bt")
+	return nil
 }
 
 // Deinit tears the stack down in IDF's own order (SPP profile deinit - which
@@ -559,6 +569,9 @@ func Deinit() error {
 		c.closed = true
 	}
 	conns = conns[:0]
+	if err == nil {
+		pm.ReleaseNoLightSleep(&noLightSleep)
+	}
 	return err
 }
 

@@ -38,10 +38,19 @@ func TestSleepPmuOffsets(t *testing.T) {
 		got  uintptr
 		want uintptr
 	}{
+		{"HP_ACTIVE_DIG_POWER", slHpActiveDigPowerOff, 0x0},
+		{"HP_ACTIVE_ICG_HP_FUNC", slHpActiveIcgFuncOff, 0x4},
+		{"HP_ACTIVE_ICG_HP_APB", slHpActiveIcgApbOff, 0x8},
+		{"HP_ACTIVE_ICG_HP_FUNC1", slHpActiveIcgFunc1Off, 0xc},
+		{"HP_ACTIVE_ICG_HP_APB1", slHpActiveIcgApb1Off, 0x10},
 		{"HP_ACTIVE_ICG_MODEM", slHpActiveIcgModemOff, 0x14},
 		{"HP_ACTIVE_HP_SYS_CNTL", slHpActiveSysCntlOff, 0x18},
+		{"HP_ACTIVE_HP_CK_POWER", slHpActiveClkPowerOff, 0x1c},
 		{"HP_ACTIVE_BIAS", slHpActiveBiasOff, 0x20},
 		{"HP_ACTIVE_SYSCLK", slHpActiveSysclkOff, 0x30},
+		{"HP_ACTIVE_XTAL", slHpActiveXtalOff, 0x3c},
+		{"HP_SYS_CLKRST_SOC_CLK_SEL", slHpSysClkrstBase, 0x20587000},
+		{"HP_SYS_CLKRST_ROOT_CLK_CTRL0", slHpSysClkrstUpdateOff, 0x14},
 		{"HP_SLEEP_DIG_POWER", slPmuHpSleepDigPowerOff, 0x80},
 		{"HP_SLEEP_ICG_HP_FUNC", slPmuHpSleepIcgFuncOff, 0x84},
 		{"HP_SLEEP_ICG_HP_APB", slPmuHpSleepIcgApbOff, 0x88},
@@ -98,7 +107,12 @@ func TestSleepPmuFieldsAndValues(t *testing.T) {
 		want uint32
 	}{
 		{"HP_SLEEP_DIG_POWER deep", slHpSleepDigPowerDeep, 0xF8300000},
+		{"HP_ACTIVE_CK_POWER", slHpActiveClkPower, 0x19C00000},
+		{"HP_ACTIVE_SYSCLK", slHpSysclkIcgEn, 0x08000000},
+		{"soc_clk_sel mask", slSocClkSelMask, 0x3},
+		{"HP_ACTIVE_XTAL", slHpActiveXtalXpd, 0x80000000},
 		{"HP_SLEEP_HP_CK_POWER", slHpSleepClkPower, 0x00300000},
+		{"HP_SLEEP_HP_CK_POWER light", slHpSleepClkPowerPLL, 0x5DF00000},
 		{"HP_SLEEP_SYSCLK", slHpSleepSysClk, 0x30000000},
 		{"HP_SLEEP_HP_SYS_CNTL deep", slHpSleepSysCntlDeep, 0x37000000},
 		{"HP_SLEEP_HP_SYS_CNTL light", slHpSleepSysCntlLight, 0x39800000},

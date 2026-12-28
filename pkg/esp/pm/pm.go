@@ -18,11 +18,11 @@
 //
 //	CPUFreqMax     keep the CPU at Config.MaxFreqMHz
 //	APBFreqMax     keep the APB clock at its highest reachable value
-//	NoLightSleep   keep out of automatic light sleep (recorded only)
+//	NoLightSleep   keep out of automatic light sleep
 //
-// Configure installs the frequency range and enables the policy. The
-// policy is re-evaluated after every successful Configure, Acquire and
-// Release:
+// Configure installs the frequency range, enables the DFS policy and (with
+// LightSleep set) enables automatic light sleep while idle. The policy is
+// re-evaluated after every successful Configure, Acquire and Release:
 //
 //   - while at least one CPUFreqMax lock is held: MaxFreqMHz;
 //   - otherwise, while at least one APBFreqMax lock is held: the lowest
@@ -30,8 +30,27 @@
 //     the highest one reachable in that range (see apbMaxFreq);
 //   - otherwise: MinFreqMHz.
 //
-// NoLightSleep never changes the CPU frequency: it is recorded so the idle
-// path can consult it once automatic light sleep exists.
+// NoLightSleep never changes the CPU frequency. It gates automatic light
+// sleep: while any NoLightSleep lock is held the scheduler's idle park stays
+// on the WFI path, and the WiFi, Bluetooth, BLE and wakenet drivers hold one
+// from start to stop so the frozen runtime clock of a light sleep can never
+// cut into the radio stacks' timing.
+//
+// # Automatic light sleep
+//
+// With LightSleep configured and no NoLightSleep lock held, the scheduler's
+// idle park enters light sleep on the ESP32-S31 whenever the earliest pending
+// deadline is at least 2 ms away. The SYSTIMER stops in light sleep, so the
+// park wakes on the LP timer (RC_SLOW, ~136 kHz) instead; the sleep is
+// measured on the LP timer's always-on counter and the elapsed time is added
+// to the runtime clock, so the sleepers and timers see time advance across
+// the sleep. A wake earlier than the deadline (the RC_SLOW tolerance or an
+// armed wakeup source) simply returns to the scheduler, which re-evaluates
+// the remaining deadline and sleeps again.
+//
+// Light sleep is a no-op on targets without an S31 idle light-sleep hook: the
+// configuration is accepted and stored, and the idle park keeps its WFI
+// path.
 //
 // Before Configure succeeds the package leaves the core clock alone (the
 // boot path leaves it at 160 MHz). Configure switches the core right away
@@ -69,14 +88,13 @@ import (
 // sleep's 0x7501..0x750F in the 0x75xx segment and below the shared stub
 // tag (0x7F00).
 const (
-	errInvalidFreq           = 0x7510
-	errInvalidConfig         = 0x7511
-	errInvalidKind           = 0x7512
-	errLockNotHeld           = 0x7513
-	errLightSleepUnsupported = 0x7514
-	errNotCPLL               = 0x7515
-	errCPLLNot320            = 0x7516
-	errBusUpdateTimeout      = 0x7517
+	errInvalidFreq      = 0x7510
+	errInvalidConfig    = 0x7511
+	errInvalidKind      = 0x7512
+	errLockNotHeld      = 0x7513
+	errNotCPLL          = 0x7515
+	errCPLLNot320       = 0x7516
+	errBusUpdateTimeout = 0x7517
 
 	// errUnsupported is the honest-stub answer on builds without an S31
 	// frequency backend (see pm_stub.go), and the shared pkg/esp stub tag.
@@ -98,10 +116,6 @@ var (
 	ErrInvalidKind error
 	// ErrLockNotHeld reports a Release of a lock whose reference count is 0.
 	ErrLockNotHeld error
-	// ErrLightSleepUnsupported reports Configure with LightSleep set:
-	// automatic light sleep is not implemented, so the request is refused
-	// instead of silently dropped.
-	ErrLightSleepUnsupported error
 	// ErrNotCPLL reports a frequency switch while the CPU clock source is
 	// not the CPLL; the divider table is computed for that root only.
 	ErrNotCPLL error
@@ -125,7 +139,6 @@ func initSentinels() {
 	ErrInvalidConfig = esperr.NewSentinel("esp/pm: min frequency above max frequency", errInvalidConfig, "")
 	ErrInvalidKind = esperr.NewSentinel("esp/pm: invalid lock kind", errInvalidKind, "")
 	ErrLockNotHeld = esperr.NewSentinel("esp/pm: lock not held", errLockNotHeld, "")
-	ErrLightSleepUnsupported = esperr.NewSentinel("esp/pm: automatic light sleep is not implemented", errLightSleepUnsupported, "")
 	ErrNotCPLL = esperr.NewSentinel("esp/pm: cpu clock is not sourced from CPLL", errNotCPLL, "")
 	ErrCPLLNot320 = esperr.NewSentinel("esp/pm: CPLL is not configured at 320 MHz", errCPLLNot320, "")
 	ErrBusUpdateTimeout = esperr.NewSentinel("esp/pm: soc_clk_update did not commit", errBusUpdateTimeout, "")
@@ -148,8 +161,6 @@ func errOf(code int32) error {
 		return ErrInvalidKind
 	case errLockNotHeld:
 		return ErrLockNotHeld
-	case errLightSleepUnsupported:
-		return ErrLightSleepUnsupported
 	case errNotCPLL:
 		return ErrNotCPLL
 	case errCPLLNot320:
@@ -173,7 +184,8 @@ const (
 	// configured range can reach while held.
 	APBFreqMax
 	// NoLightSleep keeps the core out of automatic light sleep. It has no
-	// frequency effect; the reference count is recorded for the idle path.
+	// frequency effect; while any reference is held the scheduler's idle park
+	// stays on the WFI path.
 	NoLightSleep
 
 	numKinds = 3
@@ -201,9 +213,10 @@ type Config struct {
 	// frequency lock is held: one of the four table frequencies, not above
 	// MaxFreqMHz.
 	MinFreqMHz int
-	// LightSleep requests automatic light sleep while idle. Configure
-	// refuses a true value with ErrLightSleepUnsupported: automatic light
-	// sleep is not implemented yet.
+	// LightSleep requests automatic light sleep while idle: the scheduler's
+	// idle park enters light sleep on the LP timer whenever no NoLightSleep
+	// lock is held and the earliest deadline is far enough away. Accepted on
+	// every target; the S31 idle backend is the one that acts on it.
 	LightSleep bool
 }
 
@@ -214,12 +227,20 @@ type Config struct {
 var (
 	pmMu sync.Mutex
 
-	configured bool
-	config     Config
-	curFreq    int    // frequency of the last hardware switch; 0 = none yet
-	switches   uint64 // hardware frequency switches performed
-	allLocks   []*Lock
-	lockCounts [numKinds]int // reference counts per lock kind
+	configured   bool
+	config       Config
+	curFreq      int    // frequency of the last hardware switch; 0 = none yet
+	switches     uint64 // hardware frequency switches performed
+	allLocks     []*Lock
+	lockCounts   [numKinds]int // reference counts per lock kind
+	lightSleepOn bool          // idle light sleep hook currently enabled
+
+	// Counters for the idle light sleeps the S31 hook performed, read back
+	// through GetStats. Written from the scheduler's idle path on the single
+	// hart and read under pmMu: the cooperative scheduler never preempts the
+	// writer, so plain words are safe.
+	lightSleeps  uint64
+	lightSleepMs uint64
 )
 
 // Lock is a reference-counted PM lock. Acquire and Release pair up; the
@@ -278,6 +299,7 @@ func (l *Lock) Acquire() error {
 		lockCounts[l.kind]--
 		return err
 	}
+	updateLightSleepLocked()
 	l.acquires++
 	return nil
 }
@@ -300,6 +322,7 @@ func (l *Lock) Release() error {
 		lockCounts[l.kind]++
 		return err
 	}
+	updateLightSleepLocked()
 	l.releases++
 	return nil
 }
@@ -307,11 +330,11 @@ func (l *Lock) Release() error {
 // Configure installs cfg and enables the DFS policy: the core is switched to
 // the frequency the policy selects for the current locks right away, and
 // follows the policy on every later Acquire and Release. A second call
-// replaces the configuration.
+// replaces the configuration, including the LightSleep request.
 //
 // Configure is refused without changing any state when a frequency is not
-// in the S31 divider table, MinFreqMHz exceeds MaxFreqMHz, LightSleep is
-// requested, or the hardware switch fails.
+// in the S31 divider table, MinFreqMHz exceeds MaxFreqMHz, or the hardware
+// switch fails.
 func Configure(cfg Config) error {
 	initSentinels()
 	if _, ok := dividerFor(cfg.MaxFreqMHz); !ok {
@@ -323,9 +346,6 @@ func Configure(cfg Config) error {
 	if cfg.MinFreqMHz > cfg.MaxFreqMHz {
 		return errOf(errInvalidConfig)
 	}
-	if cfg.LightSleep {
-		return errOf(errLightSleepUnsupported)
-	}
 	pmMu.Lock()
 	defer pmMu.Unlock()
 	target := selectFreq(cfg, lockCounts[CPUFreqMax] > 0, lockCounts[APBFreqMax] > 0)
@@ -336,6 +356,7 @@ func Configure(cfg Config) error {
 	}
 	config = cfg
 	configured = true
+	updateLightSleepLocked()
 	return nil
 }
 
@@ -387,14 +408,84 @@ func reconcileLocked() error {
 	return switchToLocked(target)
 }
 
+// idleLightSleepAllowedLocked reports whether the scheduler's idle park may
+// enter light sleep: LightSleep configured and no NoLightSleep reference
+// held. Caller holds pmMu.
+func idleLightSleepAllowedLocked() bool {
+	return configured && config.LightSleep && lockCounts[NoLightSleep] == 0
+}
+
+// updateLightSleepLocked tells the backend to enable or disable the idle
+// light-sleep hook when the allowed state changed. Caller holds pmMu.
+func updateLightSleepLocked() {
+	allow := idleLightSleepAllowedLocked()
+	if allow == lightSleepOn {
+		return
+	}
+	hwSetIdleLightSleep(allow)
+	lightSleepOn = allow
+}
+
+// HoldNoLightSleep lazily creates the NoLightSleep lock named name in *slot
+// and holds one reference on it. The WiFi, Bluetooth, BLE and wakenet
+// drivers call it from their start path so the idle park stays on the WFI
+// path while the subsystem that depends on the runtime clock is running.
+// Calling it while the reference is already held is a no-op.
+func HoldNoLightSleep(slot **Lock, name string) {
+	if slot == nil {
+		return
+	}
+	if *slot == nil {
+		lk, err := NewLock(NoLightSleep, name)
+		if err != nil {
+			return
+		}
+		*slot = lk
+	}
+	if (*slot).Count() == 0 {
+		_ = (*slot).Acquire()
+	}
+}
+
+// ReleaseNoLightSleep drops the reference HoldNoLightSleep took. Calling it
+// with nothing held (or a nil slot) is a no-op.
+func ReleaseNoLightSleep(slot **Lock) {
+	if slot != nil && *slot != nil && (*slot).Count() > 0 {
+		_ = (*slot).Release()
+	}
+}
+
+// sleepTicksToClockTicks converts the LP slow-clock ticks measured across a
+// light sleep into the runtime clock's tick domain. slowHz is the calibrated
+// LP slow clock rate (sleep.SlowClockHz) and ticksPerUs the runtime clock's
+// calibrated ticks per microsecond (llgoTimeTicksPerUs): the elapsed time is
+// lp_ticks/slowHz seconds and a second is ticksPerUs*1e6 runtime ticks. The
+// result wraps at 32 bits like the runtime clock itself. A single scheduler
+// idle park is capped at half a 32-bit wrap window, which keeps the product
+// inside uint64 on the S31's clocks.
+func sleepTicksToClockTicks(lpTicks uint64, slowHz, ticksPerUs uint32) uint32 {
+	if slowHz == 0 || ticksPerUs == 0 {
+		return 0
+	}
+	return uint32(lpTicks * 1_000_000 * uint64(ticksPerUs) / uint64(slowHz))
+}
+
 // Stats is a snapshot of the package's DFS state: the installed
-// configuration, the frequency last applied and the switch counter.
+// configuration, the frequency last applied, the switch counter and the
+// automatic light-sleep counters.
 type Stats struct {
 	Configured bool
 	MaxFreqMHz int
 	MinFreqMHz int
 	FreqMHz    int    // last applied CPU frequency; 0 before the first switch
 	Switches   uint64 // hardware frequency switches performed
+	// LightSleep reports whether the idle light-sleep hook is currently
+	// enabled (LightSleep configured and no NoLightSleep lock held).
+	LightSleep bool
+	// LightSleeps counts the idle light sleeps the S31 hook entered.
+	LightSleeps uint64
+	// LightSleepMs is the LP timer time spent in those idle light sleeps.
+	LightSleepMs uint64
 }
 
 // GetStats returns a snapshot of the DFS state.
@@ -402,11 +493,14 @@ func GetStats() Stats {
 	pmMu.Lock()
 	defer pmMu.Unlock()
 	return Stats{
-		Configured: configured,
-		MaxFreqMHz: config.MaxFreqMHz,
-		MinFreqMHz: config.MinFreqMHz,
-		FreqMHz:    curFreq,
-		Switches:   switches,
+		Configured:   configured,
+		MaxFreqMHz:   config.MaxFreqMHz,
+		MinFreqMHz:   config.MinFreqMHz,
+		FreqMHz:      curFreq,
+		Switches:     switches,
+		LightSleep:   lightSleepOn,
+		LightSleeps:  lightSleeps,
+		LightSleepMs: lightSleepMs,
 	}
 }
 

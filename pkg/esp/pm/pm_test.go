@@ -23,7 +23,25 @@ func resetPM() {
 	switches = 0
 	allLocks = nil
 	lockCounts = [numKinds]int{}
+	lightSleepOn = false
+	lightSleeps = 0
+	lightSleepMs = 0
 	pmMu.Unlock()
+}
+
+// fakeLightSleep records the enable/disable calls the policy makes to the
+// idle light-sleep backend hook and restores the stub afterwards.
+type fakeLightSleep struct {
+	calls []bool
+}
+
+func useLightSleepBackend(t *testing.T) *fakeLightSleep {
+	t.Helper()
+	f := &fakeLightSleep{}
+	prev := hwSetIdleLightSleep
+	hwSetIdleLightSleep = func(enable bool) { f.calls = append(f.calls, enable) }
+	t.Cleanup(func() { hwSetIdleLightSleep = prev })
+	return f
 }
 
 // fakeBackend stands in for the S31 clock switch on a host build: it records
@@ -160,12 +178,6 @@ func TestConfigureValidation(t *testing.T) {
 	err := Configure(Config{MaxFreqMHz: Freq80MHz, MinFreqMHz: Freq160MHz})
 	if !errors.Is(err, ErrInvalidConfig) || esperr.Code(err) != errInvalidConfig {
 		t.Fatalf("Configure(min>max) = %v code=%#x, want ErrInvalidConfig", err, esperr.Code(err))
-	}
-	assertUnconfigured(t)
-
-	err = Configure(Config{MaxFreqMHz: Freq320MHz, MinFreqMHz: Freq80MHz, LightSleep: true})
-	if !errors.Is(err, ErrLightSleepUnsupported) || esperr.Code(err) != errLightSleepUnsupported {
-		t.Fatalf("Configure(light sleep) = %v code=%#x, want ErrLightSleepUnsupported", err, esperr.Code(err))
 	}
 	assertUnconfigured(t)
 
@@ -552,7 +564,6 @@ func TestErrOfMapping(t *testing.T) {
 		{errInvalidConfig, ErrInvalidConfig},
 		{errInvalidKind, ErrInvalidKind},
 		{errLockNotHeld, ErrLockNotHeld},
-		{errLightSleepUnsupported, ErrLightSleepUnsupported},
 		{errNotCPLL, ErrNotCPLL},
 		{errCPLLNot320, ErrCPLLNot320},
 		{errBusUpdateTimeout, ErrBusUpdateTimeout},
@@ -568,5 +579,186 @@ func TestErrOfMapping(t *testing.T) {
 	fwd := errOf(0x1234)
 	if fwd == nil || esperr.Code(fwd) != 0x1234 || errors.Is(fwd, ErrUnsupported) {
 		t.Fatalf("errOf(0x1234) = %v code=%#x", fwd, esperr.Code(fwd))
+	}
+}
+
+func TestConfigureLightSleepAccepted(t *testing.T) {
+	f := &fakeBackend{}
+	useBackend(t, f)
+	ls := useLightSleepBackend(t)
+
+	if err := Configure(Config{MaxFreqMHz: Freq320MHz, MinFreqMHz: Freq80MHz, LightSleep: true}); err != nil {
+		t.Fatalf("Configure(LightSleep) = %v", err)
+	}
+	if len(ls.calls) != 1 || !ls.calls[0] {
+		t.Fatalf("Configure(LightSleep) hook calls = %v, want [true]", ls.calls)
+	}
+	if st := GetStats(); !st.Configured || !st.LightSleep {
+		t.Fatalf("GetStats() after Configure(LightSleep) = %+v", st)
+	}
+
+	// Validation still runs with LightSleep set.
+	if err := Configure(Config{MaxFreqMHz: 240, MinFreqMHz: Freq80MHz, LightSleep: true}); !errors.Is(err, ErrInvalidFreq) {
+		t.Fatalf("Configure(bad freq, LightSleep) = %v, want ErrInvalidFreq", err)
+	}
+	if err := Configure(Config{MaxFreqMHz: Freq80MHz, MinFreqMHz: Freq160MHz, LightSleep: true}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Configure(min>max, LightSleep) = %v, want ErrInvalidConfig", err)
+	}
+	if len(ls.calls) != 1 {
+		t.Fatalf("a refused Configure changed the light-sleep hook: %v", ls.calls)
+	}
+}
+
+func TestLightSleepPolicyAndLocks(t *testing.T) {
+	f := &fakeBackend{}
+	useBackend(t, f)
+	ls := useLightSleepBackend(t)
+
+	// Before Configure the hook stays off even with NoLightSleep locks cycling.
+	lk, err := NewLock(NoLightSleep, "radio")
+	if err != nil {
+		t.Fatalf("NewLock = %v", err)
+	}
+	if err := lk.Acquire(); err != nil {
+		t.Fatalf("Acquire = %v", err)
+	}
+	if len(ls.calls) != 0 {
+		t.Fatalf("unconfigured Acquire touched the hook: %v", ls.calls)
+	}
+
+	// Configure with LightSleep while a NoLightSleep lock is held: stays off.
+	if err := Configure(Config{MaxFreqMHz: Freq320MHz, MinFreqMHz: Freq80MHz, LightSleep: true}); err != nil {
+		t.Fatalf("Configure = %v", err)
+	}
+	if len(ls.calls) != 0 || GetStats().LightSleep {
+		t.Fatalf("hook enabled under NoLightSleep: calls=%v stats=%+v", ls.calls, GetStats())
+	}
+
+	// Last release turns it on, the next acquire turns it off again.
+	if err := lk.Release(); err != nil {
+		t.Fatalf("Release = %v", err)
+	}
+	if len(ls.calls) != 1 || !ls.calls[0] || !GetStats().LightSleep {
+		t.Fatalf("hook after last release: calls=%v stats=%+v", ls.calls, GetStats())
+	}
+	second, err := NewLock(NoLightSleep, "bt")
+	if err != nil {
+		t.Fatalf("NewLock = %v", err)
+	}
+	if err := second.Acquire(); err != nil {
+		t.Fatalf("Acquire#2 = %v", err)
+	}
+	if len(ls.calls) != 2 || ls.calls[1] || GetStats().LightSleep {
+		t.Fatalf("hook after acquire: calls=%v stats=%+v", ls.calls, GetStats())
+	}
+	// A second NoLightSleep reference keeps the hook off.
+	if err := lk.Acquire(); err != nil {
+		t.Fatalf("Acquire re-hold = %v", err)
+	}
+	if len(ls.calls) != 2 {
+		t.Fatalf("second lock reference changed the hook: %v", ls.calls)
+	}
+	if err := lk.Release(); err != nil {
+		t.Fatalf("Release re-hold = %v", err)
+	}
+	if len(ls.calls) != 2 || GetStats().LightSleep {
+		t.Fatalf("still-held lock enabled the hook: calls=%v stats=%+v", ls.calls, GetStats())
+	}
+	if err := second.Release(); err != nil {
+		t.Fatalf("Release#2 = %v", err)
+	}
+	if len(ls.calls) != 3 || !ls.calls[2] || !GetStats().LightSleep {
+		t.Fatalf("hook after all released: calls=%v stats=%+v", ls.calls, GetStats())
+	}
+
+	// Reconfigure with LightSleep off clears it; turning it back on re-enables.
+	if err := Configure(Config{MaxFreqMHz: Freq320MHz, MinFreqMHz: Freq80MHz}); err != nil {
+		t.Fatalf("reconfigure off = %v", err)
+	}
+	if len(ls.calls) != 4 || ls.calls[3] || GetStats().LightSleep {
+		t.Fatalf("hook after reconfigure off: calls=%v stats=%+v", ls.calls, GetStats())
+	}
+	if err := Configure(Config{MaxFreqMHz: Freq320MHz, MinFreqMHz: Freq80MHz, LightSleep: true}); err != nil {
+		t.Fatalf("reconfigure on = %v", err)
+	}
+	if len(ls.calls) != 5 || !ls.calls[4] {
+		t.Fatalf("hook after reconfigure on: calls=%v", ls.calls)
+	}
+
+	// A CPUFreqMax lock does not affect the light-sleep hook.
+	cpu, err := NewLock(CPUFreqMax, "audio")
+	if err != nil {
+		t.Fatalf("NewLock(CPUFreqMax) = %v", err)
+	}
+	if err := cpu.Acquire(); err != nil {
+		t.Fatalf("Acquire(CPUFreqMax) = %v", err)
+	}
+	if err := cpu.Release(); err != nil {
+		t.Fatalf("Release(CPUFreqMax) = %v", err)
+	}
+	if len(ls.calls) != 5 {
+		t.Fatalf("CPUFreqMax lock touched the light-sleep hook: %v", ls.calls)
+	}
+}
+
+func TestHoldReleaseNoLightSleep(t *testing.T) {
+	resetPM()
+	t.Cleanup(resetPM)
+
+	var slot *Lock
+	ReleaseNoLightSleep(nil)
+	ReleaseNoLightSleep(&slot)
+
+	HoldNoLightSleep(&slot, "drv")
+	if slot == nil || slot.Kind() != NoLightSleep || slot.Name() != "drv" || slot.Count() != 1 {
+		t.Fatalf("HoldNoLightSleep slot=%+v", slot)
+	}
+	HoldNoLightSleep(&slot, "drv")
+	if slot.Count() != 1 || len(allLocks) != 1 {
+		t.Fatalf("second Hold re-created or re-acquired: count=%d locks=%d", slot.Count(), len(allLocks))
+	}
+	ReleaseNoLightSleep(&slot)
+	if slot.Count() != 0 {
+		t.Fatalf("ReleaseNoLightSleep left count=%d", slot.Count())
+	}
+	ReleaseNoLightSleep(&slot)
+	if slot.Count() != 0 {
+		t.Fatalf("extra ReleaseNoLightSleep changed count=%d", slot.Count())
+	}
+	HoldNoLightSleep(&slot, "drv")
+	if slot.Count() != 1 || len(allLocks) != 1 {
+		t.Fatalf("re-Hold: count=%d locks=%d", slot.Count(), len(allLocks))
+	}
+	ReleaseNoLightSleep(&slot)
+}
+
+func TestSleepTicksToClockTicks(t *testing.T) {
+	if got := sleepTicksToClockTicks(1000, 0, 16); got != 0 {
+		t.Fatalf("zero slow clock = %d, want 0", got)
+	}
+	if got := sleepTicksToClockTicks(1000, 136000, 0); got != 0 {
+		t.Fatalf("zero ticks/us = %d, want 0", got)
+	}
+	cases := []struct {
+		lp    uint64
+		hz    uint32
+		perUs uint32
+		want  uint32
+	}{
+		{0, 136000, 16, 0},
+		{136000, 136000, 16, 16_000_000},   // 1 s at 16 MHz
+		{32768, 32768, 16, 16_000_000},     // 1 s on the 32k crystal
+		{136, 136000, 16, 16_000},          // 1 ms
+		{136, 136000, 40, 40_000},          // 1 ms on a 40 MHz clock
+		{1360000, 136000, 16, 160_000_000}, // 10 s
+		{1, 136000, 16, 117},               // 117.6 ticks, truncated
+		{18253611, 136000, 16, 2147483647}, // half a 32-bit wrap at 16 MHz
+		{18253612, 136000, 16, 2147483764}, // just past half a wrap
+	}
+	for _, c := range cases {
+		if got := sleepTicksToClockTicks(c.lp, c.hz, c.perUs); got != c.want {
+			t.Fatalf("sleepTicksToClockTicks(%d, %d, %d) = %d, want %d",
+				c.lp, c.hz, c.perUs, got, c.want)
+		}
 	}
 }

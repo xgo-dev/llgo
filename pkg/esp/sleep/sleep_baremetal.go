@@ -12,8 +12,9 @@
 // (HP_ACTIVE / HP_MODEM / HP_SLEEP and LP_ACTIVE / LP_SLEEP). IDF's
 // pmu_init programs all of them at boot; the baremetal boot skips it, so
 // this backend writes the HP_SLEEP and LP_SLEEP banks before every sleep
-// request and re-asserts the handful of HP_ACTIVE fields a light-sleep
-// wake restores (the same fields the bluedroid bring-up writes).
+// request and re-asserts the HP_ACTIVE bank a light-sleep wake restores
+// (power domains, PLL rails, clock gates, modem code and the crystal clock
+// source), with the CPU clock tree parked on the crystal across the sleep.
 // The state machine latches the HP_SLEEP config when the CPU writes
 // PMU_SLP_WAKEUP_CNTL0.sleep_req and returns to HP_ACTIVE on wake.
 //
@@ -218,16 +219,29 @@ func selectFastClockRC() {
 	}
 }
 
-// assertActiveState writes the HP_ACTIVE state bank fields IDF's pmu_init
-// programs for the active state. The baremetal boot skips pmu_init, and a
-// light-sleep wake restores HP_ACTIVE from this bank: without the active
-// ICG modem code the PMU would re-enter active with the HP_SLEEP code and
-// gate the modem domains (see the bluedroid bring-up).
+// assertActiveState writes the HP_ACTIVE state bank the way IDF's pmu_init
+// programs it for the active state. The boot path here skips pmu_init, and
+// a light-sleep wake restores HP_ACTIVE from this bank:
+//   - HP_CK_POWER turns the PLL power rails back on (their reset default
+//     is all off); the boot path's MPLL rails stay set.
+//   - SYSCLK selects the XTAL (the clock tree is parked on the XTAL across
+//     the sleep and restored by restoreCpuClock).
+//   - ICG_FUNC/APB are fully enabled, the active ICG modem code keeps the
+//     modem domains clocked, and the crystal/bias/current are on.
 func assertActiveState() {
+	mmio.Write32(slPmuBase+slHpActiveDigPowerOff, 0)
+	mmio.Write32(slPmuBase+slHpActiveIcgFuncOff, slHpActiveIcgAllOn)
+	mmio.Write32(slPmuBase+slHpActiveIcgApbOff, slHpActiveIcgAllOn)
+	mmio.Write32(slPmuBase+slHpActiveIcgFunc1Off, slHpActiveIcgAllOn)
+	mmio.Write32(slPmuBase+slHpActiveIcgApb1Off, slHpActiveIcgAllOn)
 	mmio.Write32(slPmuBase+slHpActiveIcgModemOff, slIcgModemCodeActive)
 	mmio.Write32(slPmuBase+slHpActiveSysCntlOff, slHpSysCntlCChannel)
+	// Keep the PLL rails the boot path already enabled (the MSPI clock
+	// runs off the MPLL); only make sure the CPLL/BBPLL rails are on.
+	mmio.Set32(slPmuBase+slHpActiveClkPowerOff, slHpActiveClkPower)
 	mmio.Write32(slPmuBase+slHpActiveBiasOff, slHpBiasXpd)
 	mmio.Write32(slPmuBase+slHpActiveSysclkOff, slHpSysclkIcgEn)
+	mmio.Write32(slPmuBase+slHpActiveXtalOff, slHpActiveXtalXpd)
 }
 
 // usToSlow / usToFast convert microseconds to PMU clock cycles (the
@@ -281,7 +295,7 @@ func programSleepState(deep, lpCore bool) {
 		sysCntl &^= slSysCntlLpHoldAll
 	}
 	mmio.Write32(slPmuBase+slPmuHpSleepSysCntlOff, sysCntl)
-	mmio.Write32(slPmuBase+slPmuHpSleepClkPowerOff, slHpSleepClkPower)
+	mmio.Write32(slPmuBase+slPmuHpSleepClkPowerOff, pick(deep, slHpSleepClkPower, slHpSleepClkPowerPLL))
 	mmio.Write32(slPmuBase+slPmuHpSleepSysclkOff, slHpSleepSysClk)
 	mmio.Write32(slPmuBase+slPmuHpSleepBiasOff, pick(deep, slHpSleepBiasDeep, slHpSleepBiasLight))
 	mmio.Write32(slPmuBase+slPmuHpSleepReg0Off, pick(deep, slHpSleepReg0Deep, slHpSleepReg0Light))
@@ -547,6 +561,47 @@ func armTouch(ch, thresh uint32) {
 	mmio.Write32(slTouchSensBase+slTouchIntClrOff, slTouchIntAllMsk)
 }
 
+// saveAndParkCpuClock records the HP_SYS_CLKRST CPU clock state and parks
+// the clock tree on the 40 MHz XTAL with all dividers at 1 while the chip
+// sleeps. The PMU brings the CPU back on the XTAL after a light sleep, so
+// the clock tree must be a valid XTAL configuration both at sleep entry and
+// through the first instructions after wake; restoreCpuClock then puts the
+// saved source and dividers back.
+func saveAndParkCpuClock() (uint32, [4]uint32) {
+	sel := mmio.Read32(slHpSysClkrstBase)
+	div := [4]uint32{
+		mmio.Read32(slHpSysClkrstBase + slHpSysClkrstCPUDivOff),
+		mmio.Read32(slHpSysClkrstBase + slHpSysClkrstMemDivOff),
+		mmio.Read32(slHpSysClkrstBase + slHpSysClkrstSysDivOff),
+		mmio.Read32(slHpSysClkrstBase + slHpSysClkrstAPBDivOff),
+	}
+	mmio.Write32(slHpSysClkrstBase, sel&^slSocClkSelMask)
+	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstCPUDivOff, 0)
+	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstMemDivOff, 0)
+	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstSysDivOff, 0)
+	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstAPBDivOff, 0)
+	triggerClkUpdate()
+	return sel, div
+}
+
+func restoreCpuClock(sel uint32, div [4]uint32) {
+	mmio.Write32(slHpSysClkrstBase, sel)
+	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstCPUDivOff, div[0])
+	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstMemDivOff, div[1])
+	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstSysDivOff, div[2])
+	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstAPBDivOff, div[3])
+	triggerClkUpdate()
+}
+
+func triggerClkUpdate() {
+	mmio.Write32(slHpSysClkrstBase+slHpSysClkrstUpdateOff, 1)
+	for i := 0; i < slClkUpdatePollLimit; i++ {
+		if mmio.Read32(slHpSysClkrstBase+slHpSysClkrstUpdateOff)&1 == 0 {
+			return
+		}
+	}
+}
+
 // hwEnter runs the full sleep sequence: program the wakeup source
 // hardware, latch the sleep state config, set the wakeup and reject
 // masks, then request the transition and wait for the PMU to answer.
@@ -571,6 +626,11 @@ func hwEnter(req sleepReq) int32 {
 	selectFastClockRC()
 	hz := hwSlowClockHz()
 	fastHz := fastClockHz()
+	savedClkSel := uint32(0)
+	var savedClkDiv [4]uint32
+	if !deep {
+		savedClkSel, savedClkDiv = saveAndParkCpuClock()
+	}
 
 	releaseDomainForces()
 	assertActiveState()
@@ -637,6 +697,7 @@ func hwEnter(req sleepReq) int32 {
 			}
 			// Return the EXT1 pads to the HP IO MUX for the caller.
 			disarmEXT1(gpioMask)
+			restoreCpuClock(savedClkSel, savedClkDiv)
 			return 0
 		}
 	}

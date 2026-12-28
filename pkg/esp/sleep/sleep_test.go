@@ -547,3 +547,87 @@ func override[V any](t *testing.T, target *V, fake V) {
 	*target = fake
 	t.Cleanup(func() { *target = old })
 }
+
+func TestIdleLightSleep(t *testing.T) {
+	resetState()
+
+	// Duration validation matches the public sleep calls.
+	for _, d := range []time.Duration{-time.Second, 0, MinSleepDuration - 1, MaxSleepDuration + 1} {
+		if _, err := IdleLightSleep(d); !errors.Is(err, ErrInvalidDuration) {
+			t.Fatalf("IdleLightSleep(%v) = %v, want ErrInvalidDuration", d, err)
+		}
+	}
+
+	// The stub backend reports unsupported without touching the wake sources.
+	if _, err := IdleLightSleep(10 * time.Millisecond); esperr.Code(err) != errUnsupported {
+		t.Fatalf("IdleLightSleep on stub = %v, want errUnsupported", err)
+	}
+	if timerArmed || gpioMask != 0 || lightSlept {
+		t.Fatalf("stub IdleLightSleep changed state: armed=%v gpio=%#x slept=%v", timerArmed, gpioMask, lightSlept)
+	}
+
+	// Scripted backend: the idle sleep arms the LP timer for its own
+	// duration, keeps the caller's other armed sources, restores the
+	// caller's timer arming and returns the LP tick delta.
+	override(t, &hwSlowClockHz, func() uint32 { return 136000 })
+	var (
+		got   sleepReq
+		ticks uint64 = 100
+		calls int
+	)
+	override(t, &hwTicks, func() uint64 { ticks += 1360; return ticks })
+	override(t, &hwEnter, func(req sleepReq) int32 {
+		calls++
+		got = req
+		if req.deep {
+			return errSleepRejected
+		}
+		return 0
+	})
+	if err := EnableGPIO(2, LevelHigh); err != nil {
+		t.Fatalf("EnableGPIO = %v", err)
+	}
+	if err := EnableTimer(2 * time.Second); err != nil {
+		t.Fatalf("EnableTimer = %v", err)
+	}
+	lp, err := IdleLightSleep(50 * time.Millisecond)
+	if err != nil {
+		t.Fatalf("IdleLightSleep = %v", err)
+	}
+	if calls != 1 || got.deep || got.timerTicks != 50*136 ||
+		got.wakeMask != uint32(CauseTimer|CauseGPIO) || got.gpioMask != 1<<2 {
+		t.Fatalf("IdleLightSleep req deep=%v ticks=%d mask=%#x gpio=%#x",
+			got.deep, got.timerTicks, got.wakeMask, got.gpioMask)
+	}
+	if lp != 1360 {
+		t.Fatalf("IdleLightSleep ticks = %d, want 1360", lp)
+	}
+	if !timerArmed || timerDur != 2*time.Second {
+		t.Fatalf("IdleLightSleep did not restore the caller timer: armed=%v dur=%v", timerArmed, timerDur)
+	}
+	if !lightSlept {
+		t.Fatalf("successful IdleLightSleep did not mark the light wake")
+	}
+
+	// No caller timer armed: it stays disarmed after the call.
+	DisableTimer()
+	DisableGPIO()
+	lightSlept = false
+	if _, err := IdleLightSleep(10 * time.Millisecond); err != nil {
+		t.Fatalf("IdleLightSleep (no caller timer) = %v", err)
+	}
+	if timerArmed || timerDur != 0 || got.wakeMask != uint32(CauseTimer) {
+		t.Fatalf("IdleLightSleep polluted the timer state: armed=%v dur=%v mask=%#x", timerArmed, timerDur, got.wakeMask)
+	}
+
+	// A rejected request returns the sentinel, no ticks and no wake mark.
+	lightSlept = false
+	override(t, &hwEnter, func(sleepReq) int32 { return errSleepRejected })
+	lp, err = IdleLightSleep(10 * time.Millisecond)
+	if !errors.Is(err, ErrSleepRejected) || lp != 0 {
+		t.Fatalf("rejected IdleLightSleep = %d, %v; want 0, ErrSleepRejected", lp, err)
+	}
+	if lightSlept || timerArmed {
+		t.Fatalf("rejected IdleLightSleep changed state: slept=%v armed=%v", lightSlept, timerArmed)
+	}
+}

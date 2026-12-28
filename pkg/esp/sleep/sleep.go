@@ -612,6 +612,41 @@ func LightSleep() error {
 	return errOf(code)
 }
 
+// IdleLightSleep is the scheduler's automatic light-sleep entry: it sleeps
+// for at most d on the LP timer and returns the LP slow-clock ticks that
+// elapsed, leaving the caller's wakeup-source configuration exactly as it
+// was (its own timer arming is restored, other armed sources stay armed).
+// The runtime clock's SYSTIMER is frozen while the CPU sleeps, so the caller
+// steps its clock by the returned delta; the LP timer keeps running and
+// provides that measurement.
+//
+// A PMU rejection (a wakeup source already asserted) or a backend without a
+// slow clock returns the error and no ticks, so the scheduler falls back to
+// its normal idle wait.
+func IdleLightSleep(d time.Duration) (uint64, error) {
+	initSentinels()
+	if d < MinSleepDuration || d > MaxSleepDuration {
+		return 0, errOf(errInvalidDuration)
+	}
+	hz := hwSlowClockHz()
+	if hz == 0 {
+		return 0, errOf(errUnsupported)
+	}
+	savedArmed, savedDur := timerArmed, timerDur
+	timerArmed, timerDur = true, d
+	t0 := hwTicks()
+	code := hwEnter(sleepReq{deep: false, wakeMask: wakeMask(), timerTicks: timerTicks(hz),
+		gpioMask: gpioMask, gpioLevel: gpioLevel, touchChan: touchChan, touchThresh: touchThresh,
+		uartMask: uartMask, uartThresh: uartThresh})
+	t1 := hwTicks()
+	timerArmed, timerDur = savedArmed, savedDur
+	if code != 0 {
+		return 0, errOf(code)
+	}
+	lightSlept = true
+	return t1 - t0, nil
+}
+
 // WakeCause returns the wakeup sources of the most recent sleep. On a
 // normal cold boot (not a deep-sleep wake) it returns CauseNone. After a
 // deep-sleep wake it reads the PMU wakeup status register, which the LP

@@ -12,3 +12,17 @@ void llgo_pm_s31_update_cpu_frequency(uint32_t mhz)
 {
     ((void (*)(uint32_t))0x2f800044u)(mhz);
 }
+
+/* Idle light-sleep hook glue. The runtime's S31 idle backend exposes the
+ * installer; the hook itself is the Go function exported by
+ * pm_baremetal_esp32s31.go. Keeping the installer call here means the
+ * runtime object never references a symbol that only exists when pkg/esp/pm
+ * is linked. */
+extern void llgo_s31_set_idle_light_sleep_hook(int (*fn)(uint32_t));
+extern int llgo_pm_s31_idle_light_sleep(uint32_t us);
+
+void llgo_pm_s31_set_idle_light_sleep(int enable)
+{
+    llgo_s31_set_idle_light_sleep_hook(
+        enable ? llgo_pm_s31_idle_light_sleep : (int (*)(uint32_t))0);
+}
