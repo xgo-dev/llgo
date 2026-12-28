@@ -291,12 +291,24 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 						bgHeld = h
 					}
 				}
-				checkExprCalls(s.Cond, bgHeld, false)
-				bodyHeld, _ := walkStmts(s.Body.List, bgHeld)
-				if s.Post != nil {
-					_, _ = walkStmts([]ast.Stmt{s.Post}, bodyHeld)
+				entryHeld := bgHeld
+				checkExprCalls(s.Cond, entryHeld, false)
+				bodyHeld, bodyRet := walkStmts(s.Body.List, entryHeld)
+				if !bodyRet {
+					postHeld := bodyHeld
+					if s.Post != nil {
+						postHeld, _ = walkStmts([]ast.Stmt{s.Post}, bodyHeld)
+					}
+					if postHeld != entryHeld {
+						errs = append(errs, fmt.Sprintf("%s for loop changes gcConcBgWorkers ownership across iterations (entry=%v, after-post=%v)", fn.Name.Name, entryHeld, postHeld))
+					}
+					if s.Cond == nil && entryHeld {
+						errs = append(errs, fmt.Sprintf("%s has unbounded for loop while holding gcConcBgWorkers", fn.Name.Name))
+					}
+				} else if s.Cond == nil {
+					return false, true
 				}
-				bgHeld = bgHeld || bodyHeld
+				bgHeld = entryHeld
 			case *ast.SwitchStmt:
 				if s.Init != nil {
 					if h, ret := walkStmts([]ast.Stmt{s.Init}, bgHeld); ret {
@@ -568,6 +580,37 @@ func TestConcurrentGCMarkAuditHelpersRejectBadPatterns(t *testing.T) {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				_, _, _ = gcConcScanSlice()
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				return false
+			}`},
+			{"MissingDecrement", "returns while holding gcConcBgWorkers", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				_, _, _ = gcConcScanSlice()
+				return false
+			}`},
+			{"ForLoopBodyExtraDecrement", "for loop changes gcConcBgWorkers ownership", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				_, _, _ = gcConcScanSlice()
+				for i := 0; i < 2; i++ {
+					rtAtomicXadd32(&gcConcBgWorkers, -1)
+				}
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				return false
+			}`},
+			{"ForLoopPostExtraDecrement", "for loop changes gcConcBgWorkers ownership", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				_, _, _ = gcConcScanSlice()
+				for i := 0; i < 2; rtAtomicXadd32(&gcConcBgWorkers, -1) {
+					i++
+				}
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				return false
+			}`},
+			{"ForLoopClaimInsideLoop", "for loop changes gcConcBgWorkers ownership", `func gcWorkerRunDedicatedMark() bool {
+				for i := 0; i < 2; i++ {
+					if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+					_, _, _ = gcConcScanSlice()
+				}
 				rtAtomicXadd32(&gcConcBgWorkers, -1)
 				return false
 			}`},
