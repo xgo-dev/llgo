@@ -338,11 +338,12 @@ func ehWinUnwind(ex *llgoUnwindException) {
 	frameCtx := winAlignContext(&ex.winFrameBuf[0])
 	winRtlCaptureContext(ctx)
 
-	for step := 0; step < 4096; step++ {
+	for step := 0; step < 65536; step++ {
 		pc := uintptr(ctx.rip)
 		if pc == 0 {
 			break
 		}
+		prevRSP := ctx.rsp
 		var imageBase uintptr
 		fn := winRtlLookupFunctionEntry(pc, &imageBase, nil)
 		if fn == nil {
@@ -371,6 +372,9 @@ func ehWinUnwind(ex *llgoUnwindException) {
 				*ctx = *frameCtx
 				winRawVoidCall2(restorePC, uintptr(unsafe.Pointer(ctx)), 0)
 			}
+		}
+		if ctx.rsp < prevRSP || (ctx.rsp == prevRSP && uintptr(ctx.rip) == pc) {
+			break
 		}
 	}
 

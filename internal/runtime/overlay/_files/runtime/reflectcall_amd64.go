@@ -11,10 +11,10 @@ import (
 //
 // On System V AMD64, LLVM's default C calling convention passes integer args
 // 0..5 in rdi, rsi, rdx, rcx, r8, r9, float args 0..7 in xmm0..xmm7, and
-// overflow/byval args on stack. Returns of <= 3 integer words and <= 2 float
-// words occupy rax/rdx/rcx and xmm0/xmm1 directly; >= 4 integer return words,
-// >= 3 float return words, or > 64 B aggregates use an sret pointer in rdi
-// (reducing the remaining integer argument registers to 5: rsi..r9).
+// overflow/byval args on stack. Returns of <= 3 integer words and <= 4 float
+// words occupy rax/rdx/rcx and xmm0/xmm1/st0/st1 directly; >= 4 integer return
+// words, >= 5 float return words, or > 64 B aggregates use an sret pointer in
+// rdi (reducing the remaining integer argument registers to 5: rsi..r9).
 
 func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset uint32, regArgs *abi.RegArgs, info rtReflectSigInfo, shape uint8) {
 	usesSRet := shape == rtRetShapeSRet || shape == rtRetShapeInt8 || shape == rtRetShapeFloat8
@@ -99,18 +99,23 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 			float64, float64, float64, float64, float64, float64, float64, float64,
 			uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
 			uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
-		) (float64, float64, float64)
+		) (uintptr, uintptr, uintptr, float64, float64, float64)
 		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		rf0, rf1, rf2 := f(
+		r0, r1, r2, rf0, rf1, rf2 := f(
 			packed.ints[0], packed.ints[1], packed.ints[2], packed.ints[3], packed.ints[4], packed.ints[5],
 			f0, f1, f2, f3, f4, f5, f6, f7,
 			stk[0], stk[1], stk[2], stk[3], stk[4], stk[5], stk[6], stk[7],
 			stk[8], stk[9], stk[10], stk[11], stk[12], stk[13], stk[14], stk[15],
 		)
-		buf := [3]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1), rtReflectFloat64ToBits(rf2)}
-		regArgs.Floats[0], regArgs.Floats[1], regArgs.Floats[2] = buf[0], buf[1], buf[2]
+		intBuf := [3]uintptr{r0, r1, r2}
+		fltBuf := [3]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1), rtReflectFloat64ToBits(rf2)}
+		if rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
+			return
+		}
+		regArgs.Ints[0], regArgs.Ints[1], regArgs.Ints[2] = r0, r1, r2
+		regArgs.Floats[0], regArgs.Floats[1], regArgs.Floats[2] = fltBuf[0], fltBuf[1], fltBuf[2]
 		if stackArgsSize > stackRetOffset {
-			rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&buf[0]), unsafe.Sizeof(buf))
+			rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&fltBuf[0]), unsafe.Sizeof(fltBuf))
 		}
 
 	case rtRetShapeFloat4:
@@ -119,21 +124,26 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 			float64, float64, float64, float64, float64, float64, float64, float64,
 			uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
 			uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
-		) (float64, float64, float64, float64)
+		) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		rf0, rf1, rf2, rf3 := f(
+		r0, r1, r2, rf0, rf1, rf2, rf3 := f(
 			packed.ints[0], packed.ints[1], packed.ints[2], packed.ints[3], packed.ints[4], packed.ints[5],
 			f0, f1, f2, f3, f4, f5, f6, f7,
 			stk[0], stk[1], stk[2], stk[3], stk[4], stk[5], stk[6], stk[7],
 			stk[8], stk[9], stk[10], stk[11], stk[12], stk[13], stk[14], stk[15],
 		)
-		buf := [4]uint64{
+		intBuf := [3]uintptr{r0, r1, r2}
+		fltBuf := [4]uint64{
 			rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1),
 			rtReflectFloat64ToBits(rf2), rtReflectFloat64ToBits(rf3),
 		}
-		regArgs.Floats[0], regArgs.Floats[1], regArgs.Floats[2], regArgs.Floats[3] = buf[0], buf[1], buf[2], buf[3]
+		if rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
+			return
+		}
+		regArgs.Ints[0], regArgs.Ints[1], regArgs.Ints[2] = r0, r1, r2
+		regArgs.Floats[0], regArgs.Floats[1], regArgs.Floats[2], regArgs.Floats[3] = fltBuf[0], fltBuf[1], fltBuf[2], fltBuf[3]
 		if stackArgsSize > stackRetOffset {
-			rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&buf[0]), unsafe.Sizeof(buf))
+			rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&fltBuf[0]), unsafe.Sizeof(fltBuf))
 		}
 
 	case rtRetShapeFloat8:
@@ -181,7 +191,7 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 		)
 		intBuf := [3]uintptr{r0, r1, r2}
 		fltBuf := [2]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1)}
-		if info.retHasPad && rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
+		if rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
 			return
 		}
 		regArgs.Ints[0], regArgs.Ints[1], regArgs.Ints[2] = r0, r1, r2

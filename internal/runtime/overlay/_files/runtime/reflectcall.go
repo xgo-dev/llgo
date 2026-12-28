@@ -17,8 +17,8 @@ const (
 	rtRetShapeInt8    uint8 = 1 // Wide integer register return (arm64: 8i; amd64: 4..8i via hidden sret)
 	rtRetShapeFloat8  uint8 = 2 // Wide float register return (arm64: 8f; amd64: 5..8f via hidden sret)
 	rtRetShapeSRet    uint8 = 3 // Explicit >64B or mixed-hidden sret aggregate return
-	rtRetShapeFloat3  uint8 = 4 // amd64 LLVM RetCC_X86_64_C 3-float return (xmm0, xmm1, st0; no sret)
-	rtRetShapeFloat4  uint8 = 5 // amd64 LLVM RetCC_X86_64_C 4-float return (xmm0, xmm1, st0, st1; no sret)
+	rtRetShapeFloat3  uint8 = 4 // amd64 LLVM RetCC_X86_64_C <=3i+3f return (rax, rdx, rcx, xmm0, xmm1, st0; no sret)
+	rtRetShapeFloat4  uint8 = 5 // amd64 LLVM RetCC_X86_64_C <=3i+4f return (rax, rdx, rcx, xmm0, xmm1, st0, st1; no sret)
 )
 
 type rtReflectSigInfo struct {
@@ -84,24 +84,27 @@ func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArg
 		return rtRetShapeSRet
 	}
 	if GOARCH == "amd64" {
-		if info.retKnown && (info.retIntWords > 8 || info.retFloatWords > 8) {
-			return rtRetShapeSRet
-		}
-		if info.retKnown && (info.retIntWords > 3 || info.retFloatWords > 2) {
-			if info.retFloatWords == 0 {
-				return rtRetShapeInt8
+		if info.retKnown {
+			if info.retIntWords > 8 || info.retFloatWords > 8 {
+				return rtRetShapeSRet
 			}
-			if info.retIntWords == 0 {
-				switch info.retFloatWords {
-				case 3:
-					return rtRetShapeFloat3
-				case 4:
-					return rtRetShapeFloat4
-				default:
+			if info.retIntWords > 3 || info.retFloatWords > 4 {
+				if info.retFloatWords == 0 {
+					return rtRetShapeInt8
+				}
+				if info.retIntWords == 0 {
 					return rtRetShapeFloat8
 				}
+				return rtRetShapeSRet
 			}
-			return rtRetShapeSRet
+			switch info.retFloatWords {
+			case 3:
+				return rtRetShapeFloat3
+			case 4:
+				return rtRetShapeFloat4
+			default:
+				return rtRetShapeDefault
+			}
 		}
 		if stackRetBytes > 24 {
 			return rtRetShapeInt8

@@ -210,6 +210,22 @@ func rtReflectReadFloatReg(floatRegs []uint64, fi *int) (uint64, bool) {
 	return v, true
 }
 
+func rtReflectReadFloat32Reg(floatRegs []uint64, fi *int) (uint32, bool) {
+	slot := *fi
+	v, ok := rtReflectReadFloatReg(floatRegs, fi)
+	if !ok {
+		return 0, false
+	}
+	// On amd64, LLVM RetCC_X86_64_C returns float slots 2 and 3 via x87
+	// st(0)/st(1), which the trampoline pops as float64 (fstpl). Narrowing
+	// back to float32 losslessly recovers the exact IEEE-754 float32 bits.
+	if GOARCH == "amd64" && slot >= 2 {
+		f32 := float32(rtReflectBitsToFloat64(v))
+		return *(*uint32)(unsafe.Pointer(&f32)), true
+	}
+	return uint32(v), true
+}
+
 // rtReflectReadCCGoRegsToMem decodes a single CCGo register-returned value of
 // type t (skipping explicit `[N x i8]` padding leaves) into Go memory at dst.
 func rtReflectReadCCGoRegsToMem(t *rtABIType, dst unsafe.Pointer, intRegs []uintptr, floatRegs []uint64, ii, fi *int) bool {
@@ -260,11 +276,11 @@ func rtReflectReadCCGoRegsToMem(t *rtABIType, dst unsafe.Pointer, intRegs []uint
 			*(*uint64)(dst) = uint64(v)
 		}
 	case abi.Float32:
-		v, ok := rtReflectReadFloatReg(floatRegs, fi)
+		v, ok := rtReflectReadFloat32Reg(floatRegs, fi)
 		if !ok {
 			return false
 		}
-		*(*uint32)(dst) = uint32(v)
+		*(*uint32)(dst) = v
 	case abi.Float64:
 		v, ok := rtReflectReadFloatReg(floatRegs, fi)
 		if !ok {
@@ -272,13 +288,13 @@ func rtReflectReadCCGoRegsToMem(t *rtABIType, dst unsafe.Pointer, intRegs []uint
 		}
 		*(*uint64)(dst) = v
 	case abi.Complex64:
-		v0, ok0 := rtReflectReadFloatReg(floatRegs, fi)
-		v1, ok1 := rtReflectReadFloatReg(floatRegs, fi)
+		v0, ok0 := rtReflectReadFloat32Reg(floatRegs, fi)
+		v1, ok1 := rtReflectReadFloat32Reg(floatRegs, fi)
 		if !ok0 || !ok1 {
 			return false
 		}
-		*(*uint32)(dst) = uint32(v0)
-		*(*uint32)(unsafe.Add(dst, 4)) = uint32(v1)
+		*(*uint32)(dst) = v0
+		*(*uint32)(unsafe.Add(dst, 4)) = v1
 	case abi.Complex128:
 		v0, ok0 := rtReflectReadFloatReg(floatRegs, fi)
 		v1, ok1 := rtReflectReadFloatReg(floatRegs, fi)
