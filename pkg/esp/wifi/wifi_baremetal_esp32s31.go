@@ -9,9 +9,8 @@ import (
 	_ "github.com/xgo-dev/llgo/pkg/esp/lwip"
 )
 
-// vTaskDelay sleeps ticks * 10ms (matching wifi.go's tickMs = 10 contract).
-// S31's Bluedroid FreeRTOS shim runs at 1000Hz (1ms/tick), so calling C.vTaskDelay
-// directly would sleep 10x too short.
+// vTaskDelay sleeps vTaskDelayDuration(ticks) (matching wifi.go's tickMs =
+// 10 contract; see vtdelay.go).
 func vTaskDelay(ticks uint32) {
-	time.Sleep(time.Duration(ticks) * 10 * time.Millisecond)
+	time.Sleep(vTaskDelayDuration(ticks))
 }

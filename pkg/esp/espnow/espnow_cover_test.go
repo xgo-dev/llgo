@@ -99,10 +99,17 @@ func TestInitPaths(t *testing.T) {
 	// Success with pumpRunning clear: the pump goroutine starts; vTaskDelay
 	// parks it so the host test does not busy-spin.
 	park := make(chan struct{})
+	parked := make(chan struct{}, 1)
 	override(t, &poll, func(kind *int32, mac *uint8, aux *int32, data *uint8, length *int32) int32 {
 		return 0
 	})
-	override(t, &vTaskDelay, func(uint32) { <-park })
+	override(t, &vTaskDelay, func(uint32) {
+		select {
+		case parked <- struct{}{}:
+		default:
+		}
+		<-park
+	})
 	override(t, &gosched, func() {})
 	pumpRunning = false
 	if err := Init(); err != nil {
@@ -111,6 +118,11 @@ func TestInitPaths(t *testing.T) {
 	if !pumpRunning {
 		t.Error("pumpRunning not set after Init")
 	}
+	// The pump goroutine outlives the test: wait until it is parked inside
+	// the stubbed vTaskDelay before the cleanup restores the function value,
+	// or the restored no-op vTaskDelay lets it spin forever and pick up the
+	// next test's vTaskDelay override.
+	<-parked
 }
 
 func TestWaitPollsUntilTimeout(t *testing.T) {

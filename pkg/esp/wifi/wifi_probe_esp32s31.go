@@ -145,10 +145,7 @@ func RxPathArm() bool { return rxpathArm() == 0 }
 func rxCensus() int32
 
 // RxCensus: {target count, other count, target ssid len} beacon census.
-func RxCensus() (int, int, int) {
-	v := uint32(rxCensus())
-	return int(v & 0xfff), int((v >> 12) & 0xfff), int((v >> 24) & 0xff)
-}
+func RxCensus() (int, int, int) { return decodeRxCensus(uint32(rxCensus())) }
 
 //go:linkname rxpathCounts C.llgo_rxpath_counts
 func rxpathCounts() int32
@@ -239,22 +236,7 @@ func TxqLive() string {
 	if txqLive(&v[0], 12) != 0 {
 		return ""
 	}
-	const d = "0123456789abcdef"
-	buf := make([]byte, 0, 90)
-	buf = append(buf, "[txq] f:"...)
-	for i := 0; i < 6; i++ {
-		if i > 0 {
-			buf = append(buf, ' ')
-		}
-		for sh := 28; sh >= 0; sh -= 4 {
-			buf = append(buf, d[(v[i]>>uint(sh))&0xf])
-		}
-	}
-	buf = append(buf, " t:"...)
-	for i := 6; i < 11; i++ {
-		buf = append(buf, byte('0'+v[i]&0xf), ' ')
-	}
-	return string(buf)
+	return formatTxqLive(v)
 }
 
 //go:linkname modemGrant C.llgo_wifi_modem_grant

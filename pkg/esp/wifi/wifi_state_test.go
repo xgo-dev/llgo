@@ -614,6 +614,7 @@ func TestPollerStartsLazily(t *testing.T) {
 	t.Cleanup(func() { pollerStarted = true })
 	events := make(chan Event, 1)
 	done := make(chan struct{})
+	parked := make(chan struct{}, 1)
 	override(t, &poll, func(kind, aux *int32, ip *uint32, mac *uint8, aid *uint16) int32 {
 		select {
 		case ev := <-events:
@@ -626,6 +627,7 @@ func TestPollerStartsLazily(t *testing.T) {
 	override(t, &vTaskDelay, func(uint32) {
 		select {
 		case <-done:
+			parked <- struct{}{}
 			select {} // park the poller after the test gets its event
 		default:
 			time.Sleep(time.Millisecond)
@@ -641,6 +643,11 @@ func TestPollerStartsLazily(t *testing.T) {
 		t.Fatalf("poller event = %+v, %v", ev, err)
 	}
 	close(done)
+	// The poller goroutine outlives the test: wait until it is parked inside
+	// the stubbed vTaskDelay before the cleanup restores the function value,
+	// or the restored no-op vTaskDelay lets it spin forever and pick up the
+	// next test's vTaskDelay override.
+	<-parked
 	s.Close()
 }
 
