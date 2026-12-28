@@ -26,6 +26,40 @@ func prependFileGoVersion(src, fileVer, pkgGoVer string) string {
 	return "//go:build " + fileLang + "\n\n" + src
 }
 
+// maxPackageFileLang returns the highest valid Go language version recorded in
+// info.FileVersions across files (e.g. "go1.18" when a go 1.17 module includes
+// a //go:build go1.18 generic file).
+func maxPackageFileLang(files []*ast.File, info *gotypes.Info) string {
+	if info == nil || len(info.FileVersions) == 0 {
+		return ""
+	}
+	best := ""
+	for _, f := range files {
+		if lang := version.Lang(info.FileVersions[f]); lang != "" {
+			if best == "" || version.Compare(lang, best) > 0 {
+				best = lang
+			}
+		}
+	}
+	return best
+}
+
+// stubFileGoVersion selects the effective Go version for a synthesized
+// bodyless declaration file (containing only vars/types/consts/prototypes and
+// no function bodies) so synthesized generic types (e.g. `var cached Box[int]`
+// extracted from a go 1.17 file) type-check cleanly without altering the Go
+// version of any file that carries real generic function bodies.
+func stubFileGoVersion(fileVer, maxFileLang string) string {
+	lang := version.Lang(fileVer)
+	if maxFileLang != "" && (lang == "" || version.Compare(maxFileLang, lang) > 0) {
+		return maxFileLang
+	}
+	if lang != "" && version.Compare(lang, "go1.21") < 0 {
+		return "go1.21"
+	}
+	return lang
+}
+
 func formatCanonicalAST(f *ast.File) (string, bool) {
 	var rawBuf bytes.Buffer
 	if err := format.Node(&rawBuf, token.NewFileSet(), f); err != nil {

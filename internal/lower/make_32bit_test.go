@@ -159,3 +159,67 @@ func MapU64(n uint64) map[int]int { return make(map[int]int, n) }
 		}
 	})
 }
+
+func funcContainsOp(fn *lir.Func, want lir.Op) bool {
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestLowerUnsafeAddOffsetSignedness(t *testing.T) {
+	src := `package make32
+
+import "unsafe"
+
+func AddU8Direct(p unsafe.Pointer, n uint8) unsafe.Pointer   { return unsafe.Add(p, n) }
+func AddU16Direct(p unsafe.Pointer, n uint16) unsafe.Pointer { return unsafe.Add(p, n) }
+func AddU32Direct(p unsafe.Pointer, n uint32) unsafe.Pointer { return unsafe.Add(p, n) }
+func AddI8Direct(p unsafe.Pointer, n int8) unsafe.Pointer    { return unsafe.Add(p, n) }
+func AddI16Direct(p unsafe.Pointer, n int16) unsafe.Pointer  { return unsafe.Add(p, n) }
+func AddI32Direct(p unsafe.Pointer, n int32) unsafe.Pointer  { return unsafe.Add(p, n) }
+
+func pairU8(p unsafe.Pointer, n uint8) (unsafe.Pointer, uint8)    { return p, n }
+func pairU32(p unsafe.Pointer, n uint32) (unsafe.Pointer, uint32) { return p, n }
+func pairI8(p unsafe.Pointer, n int8) (unsafe.Pointer, int8)      { return p, n }
+
+func AddU8Tuple(p unsafe.Pointer, n uint8) unsafe.Pointer   { return unsafe.Add(pairU8(p, n)) }
+func AddU32Tuple(p unsafe.Pointer, n uint32) unsafe.Pointer { return unsafe.Add(pairU32(p, n)) }
+func AddI8Tuple(p unsafe.Pointer, n int8) unsafe.Pointer    { return unsafe.Add(pairI8(p, n)) }
+`
+	cgu := buildAndLowerForTarget(t, "linux", "amd64", "", src)
+	for _, sym := range []string{
+		"example.com/make32.AddU8Direct",
+		"example.com/make32.AddU16Direct",
+		"example.com/make32.AddU32Direct",
+		"example.com/make32.AddU8Tuple",
+		"example.com/make32.AddU32Tuple",
+	} {
+		fn := cgu.Func(sym)
+		if fn == nil {
+			t.Fatalf("missing %s", sym)
+		}
+		if !funcContainsOp(fn, lir.OpZExt) || funcContainsOp(fn, lir.OpSExt) {
+			t.Fatalf("%s: expected OpZExt (without OpSExt) for unsigned unsafe.Add offset", sym)
+		}
+	}
+	for _, sym := range []string{
+		"example.com/make32.AddI8Direct",
+		"example.com/make32.AddI16Direct",
+		"example.com/make32.AddI32Direct",
+		"example.com/make32.AddI8Tuple",
+	} {
+		fn := cgu.Func(sym)
+		if fn == nil {
+			t.Fatalf("missing %s", sym)
+		}
+		if !funcContainsOp(fn, lir.OpSExt) {
+			t.Fatalf("%s: expected OpSExt for signed unsafe.Add offset", sym)
+		}
+	}
+}

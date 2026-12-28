@@ -125,6 +125,10 @@ func (fl *funcLowerer) lowerUnsafeBuiltin(name string, call *ast.CallExpr) []int
 	switch name {
 	case "Add":
 		ptr, off := fl.lowerUnsafePairArgs(call, gotypes.Typ[gotypes.UnsafePointer])
+		uptrTID := fl.b.types.basic(TypeUintptr)
+		if fl.vals[off].typeID != uptrTID {
+			off = fl.emit(irVal{op: OpConvert, typeID: uptrTID, auxType: uptrTID, args: []int{off}, pos: call.Pos(), slotID: -1})
+		}
 		return []int{fl.emit(irVal{op: OpPtrAdd, typeID: resTID, args: []int{ptr, off}, pos: call.Pos(), slotID: -1})}
 	case "SliceData":
 		sl := fl.lowerExpr(call.Args[0])

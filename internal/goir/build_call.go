@@ -481,6 +481,10 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 	intTID := fl.b.types.basic(TypeInt)
 	switch name {
 	case "len":
+		isConstCall := false
+		if tv, ok := fl.b.info.Types[call]; ok && tv.Value != nil {
+			isConstCall = true
+		}
 		argT := fl.exprConcreteType(call.Args[0])
 		switch u := gotypes.Unalias(argT).Underlying().(type) {
 		case *gotypes.Slice:
@@ -496,12 +500,12 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 			v := fl.lowerExpr(call.Args[0])
 			return []int{fl.emit(irVal{op: OpChanLen, typeID: intTID, hasMem: true, args: []int{v}, pos: call.Pos(), slotID: -1})}
 		case *gotypes.Array:
-			if fl.exprHasCallOrRecv(call.Args[0]) {
+			if !isConstCall {
 				_ = fl.lowerExpr(call.Args[0])
 			}
 			return []int{fl.emitConstInt(intTID, u.Len())}
 		case *gotypes.Pointer:
-			if fl.exprHasCallOrRecv(call.Args[0]) {
+			if !isConstCall {
 				_ = fl.lowerExpr(call.Args[0])
 			}
 			arr := gotypes.Unalias(u.Elem()).Underlying().(*gotypes.Array)
@@ -509,6 +513,10 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 		}
 
 	case "cap":
+		isConstCall := false
+		if tv, ok := fl.b.info.Types[call]; ok && tv.Value != nil {
+			isConstCall = true
+		}
 		argT := fl.exprConcreteType(call.Args[0])
 		switch u := gotypes.Unalias(argT).Underlying().(type) {
 		case *gotypes.Slice:
@@ -518,12 +526,12 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 			v := fl.lowerExpr(call.Args[0])
 			return []int{fl.emit(irVal{op: OpChanCap, typeID: intTID, hasMem: true, args: []int{v}, pos: call.Pos(), slotID: -1})}
 		case *gotypes.Array:
-			if fl.exprHasCallOrRecv(call.Args[0]) {
+			if !isConstCall {
 				_ = fl.lowerExpr(call.Args[0])
 			}
 			return []int{fl.emitConstInt(intTID, u.Len())}
 		case *gotypes.Pointer:
-			if fl.exprHasCallOrRecv(call.Args[0]) {
+			if !isConstCall {
 				_ = fl.lowerExpr(call.Args[0])
 			}
 			arr := gotypes.Unalias(u.Elem()).Underlying().(*gotypes.Array)

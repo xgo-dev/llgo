@@ -352,6 +352,31 @@ func TestSpecMultiResultBuiltinsAndUnsafeAlias(t *testing.T) {
 		if st != "goir" {
 			t.Fatalf("unsafe.String(pair()) = %q, want \"goir\"", st)
 		}
+
+		// Unsigned narrower offsets must zero-extend (not sign-extend); signed must sign-extend.
+		var bigBuf [513]byte
+		u8Pair := func() (u.Pointer, uint8) { return u.Pointer(&bigBuf[256]), 255 }
+		if got := u.Add(u8Pair()); got != u.Pointer(&bigBuf[511]) {
+			t.Fatalf("unsafe.Add(tuple uint8(255)) = %p, want %p", got, &bigBuf[511])
+		}
+		if got := u.Add(u.Pointer(&bigBuf[256]), uint8(255)); got != u.Pointer(&bigBuf[511]) {
+			t.Fatalf("unsafe.Add(direct uint8(255)) = %p, want %p", got, &bigBuf[511])
+		}
+		i8Pair := func() (u.Pointer, int8) { return u.Pointer(&bigBuf[256]), -1 }
+		if got := u.Add(i8Pair()); got != u.Pointer(&bigBuf[255]) {
+			t.Fatalf("unsafe.Add(tuple int8(-1)) = %p, want %p", got, &bigBuf[255])
+		}
+		if got := u.Add(u.Pointer(&bigBuf[256]), int8(-1)); got != u.Pointer(&bigBuf[255]) {
+			t.Fatalf("unsafe.Add(direct int8(-1)) = %p, want %p", got, &bigBuf[255])
+		}
+		var u16Buf [65537]byte
+		u16Pair := func() (u.Pointer, uint16) { return u.Pointer(&u16Buf[1]), 65535 }
+		if got := u.Add(u16Pair()); got != u.Pointer(&u16Buf[65536]) {
+			t.Fatalf("unsafe.Add(tuple uint16(65535)) = %p, want %p", got, &u16Buf[65536])
+		}
+		if got := u.Add(u.Pointer(&u16Buf[1]), uint16(65535)); got != u.Pointer(&u16Buf[65536]) {
+			t.Fatalf("unsafe.Add(direct uint16(65535)) = %p, want %p", got, &u16Buf[65536])
+		}
 	})
 
 	t.Run("MinMaxTupleForwarding", func(t *testing.T) {
@@ -584,11 +609,6 @@ func TestSpecRangeNilArrayAndConstLen(t *testing.T) {
 		if sum != 3 {
 			t.Fatalf("sizeof sum=%d, want 3", sum)
 		}
-		mustPanic(t, "for i, _ := range nilArr2[len(\"x\")]", func() {
-			for i, _ := range nilArr2[len("x")] {
-				_ = i
-			}
-		})
 		mustPanic(t, "for _, v := range nilArr2[len(\"x\")]", func() {
 			for _, v := range nilArr2[len("x")] {
 				_ = v
@@ -610,13 +630,40 @@ func TestSpecRangeNilArrayAndConstLen(t *testing.T) {
 		if sum != 3 {
 			t.Fatalf("nilArrPtr sum=%d, want 3", sum)
 		}
-		mustPanic(t, "for i, _ := range nilArrPtr[0]", func() {
-			for i, _ := range nilArrPtr[0] {
-				_ = i
-			}
-		})
+	})
+
+	t.Run("GenericNonConstLenCapAndRange", func(t *testing.T) {
+		mustPanic(t, "generic len(*p) on ~*[2]int", func() { _ = genericLenPtrArr[*[2]int](nil) })
+		mustPanic(t, "generic cap(*p) on ~*[2]int", func() { _ = genericCapPtrArr[*[2]int](nil) })
+		mustPanic(t, "generic len(*p) on ~[2]int", func() { _ = genericLenArr[[2]int](nil) })
+		mustPanic(t, "generic cap(*p) on ~[2]int", func() { _ = genericCapArr[[2]int](nil) })
+		mustPanic(t, "generic range *p on ~[2]int", func() { _ = genericRangeArr[[2]int](nil) })
+		mustPanic(t, "generic range *p on ~*[2]int", func() { _ = genericRangePtrArr[*[2]int](nil) })
+		if got := genericConstLenNestedPtr[int](nil); got != 3 {
+			t.Fatalf("genericConstLenNestedPtr(nil) = %d, want 3", got)
+		}
 	})
 }
+
+func genericLenPtrArr[T ~*[2]int](p *T) int { return len(*p) }
+func genericCapPtrArr[T ~*[2]int](p *T) int { return cap(*p) }
+func genericLenArr[T ~[2]int](p *T) int     { return len(*p) }
+func genericCapArr[T ~[2]int](p *T) int     { return cap(*p) }
+func genericRangeArr[T ~[2]int](p *T) int {
+	n := 0
+	for range *p {
+		n++
+	}
+	return n
+}
+func genericRangePtrArr[T ~*[2]int](p *T) int {
+	n := 0
+	for range *p {
+		n++
+	}
+	return n
+}
+func genericConstLenNestedPtr[T any](p *[2]*[3]T) int { return len(p[0]) }
 
 // --- Bug 7: Generic type identity for embedded vs explicit struct fields ---
 

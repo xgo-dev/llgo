@@ -290,6 +290,79 @@ func main() {
 			}
 		}
 	})
+
+	t.Run("dep_go117_with_go118_generics_and_untagged_var", func(t *testing.T) {
+		dep117Dir := filepath.Join(root, "dep117")
+		app117Dir := filepath.Join(root, "app117")
+
+		writeTestFile(t, dep117Dir, "go.mod", "module example.com/dep117\n\ngo 1.17\n")
+		writeTestFile(t, dep117Dir, "gen.go", `//go:build go1.18
+
+package dep117
+
+type Box[T any] struct{ V T }
+
+func makeBox() Box[int] { return Box[int]{V: 42} }
+
+func Read[T any](xs []T) ([]func() T, int) {
+	var out []func() T
+	for _, v := range xs {
+		out = append(out, func() T { return v })
+	}
+	return out, cached.V
+}
+`)
+		writeTestFile(t, dep117Dir, "cache.go", `package dep117
+
+var cached = makeBox()
+`)
+
+		writeTestFile(t, app117Dir, "go.mod", fmt.Sprintf(
+			"module example.com/app117\n\ngo 1.27\n\nrequire example.com/dep117 v0.0.0\n\nreplace example.com/dep117 => %s\n",
+			filepath.ToSlash(dep117Dir),
+		))
+		writeTestFile(t, app117Dir, "main.go", `package main
+
+import (
+	"fmt"
+
+	"example.com/dep117"
+)
+
+func main() {
+	fns, v := dep117.Read([]int{1, 2, 3})
+	out := make([]int, len(fns))
+	for i, fn := range fns {
+		out[i] = fn()
+	}
+	fmt.Println("dep117:", out, v)
+}
+`)
+
+		goCmd := exec.Command("go", "run", ".")
+		goCmd.Dir = app117Dir
+		goCmd.Env = append(goCmd.Environ(), "GOWORK=off")
+		goOut, err := goCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("stock go run failed: %v\n%s", err, goOut)
+		}
+		stock := strings.TrimSpace(string(goOut))
+		if stock != "dep117: [3 3 3] 42" {
+			t.Fatalf("stock go output = %q, want \"dep117: [3 3 3] 42\"", stock)
+		}
+		for _, opt := range []string{"-O0", "-O2"} {
+			bin, _ := llgoBuild(t, buildOpts{
+				Dir:    app117Dir,
+				Output: filepath.Join(t.TempDir(), "app117"+opt),
+				Opt:    opt,
+				GC:     "precise",
+				Coro:   "stackless",
+			})
+			if got := runBinStdout(t, bin); got != stock {
+				t.Fatalf("app117 (%s) mismatch:\ngot:\n%s\nwant:\n%s", opt, got, stock)
+			}
+		}
+	})
 }
 
 // TestE2E_CortexM3_32BitMakeAndIndexBounds builds bare-metal thumbv7m
@@ -532,6 +605,9 @@ func main() {
 			qcmd.Stderr = &stderr
 			err := qcmd.Run()
 			combined := stdout.String() + stderr.String()
+			if qctx.Err() != nil {
+				t.Fatalf("%s: qemu-system-arm timed out: %v\noutput=%q", tc.name, qctx.Err(), combined)
+			}
 			if tc.wantPanic {
 				if err == nil {
 					t.Fatalf("%s: expected non-zero panic exit, got exit 0; output=%q", tc.name, combined)

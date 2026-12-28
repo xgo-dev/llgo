@@ -111,8 +111,14 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 		var elemGoT gotypes.Type
 		var elemTID TypeID
 		isSlice := false
-		hasValVar := s.Value != nil
+		// Per Go spec: if at most one non-blank iteration variable is present
+		// (omitting a trailing blank `, _`) and len(s.X) is constant (not a
+		// type parameter and no call/recv), s.X is not evaluated.
 		needVal := s.Value != nil && !isBlankIdent(s.Value)
+		origIsTypeParam := false
+		if tv, ok := fl.b.info.Types[s.X]; ok && tv.Type != nil {
+			_, origIsTypeParam = gotypes.Unalias(tv.Type).(*gotypes.TypeParam)
+		}
 
 		switch x := u.(type) {
 		case *gotypes.Slice:
@@ -121,7 +127,7 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 			lenVal = fl.emit(irVal{op: OpSliceLen, typeID: intTID, args: []int{baseVal}, pos: s.X.Pos(), slotID: -1})
 			elemGoT = fl.substType(x.Elem())
 		case *gotypes.Array:
-			if hasValVar || fl.exprHasCallOrRecv(s.X) {
+			if needVal || origIsTypeParam || fl.exprHasCallOrRecv(s.X) {
 				arrVal := fl.lowerExpr(s.X)
 				if needVal {
 					// Copy array value once per Go spec so mutating the original array
@@ -136,7 +142,7 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 			elemGoT = fl.substType(x.Elem())
 		case *gotypes.Pointer:
 			arr := gotypes.Unalias(x.Elem()).Underlying().(*gotypes.Array)
-			if hasValVar || fl.exprHasCallOrRecv(s.X) {
+			if needVal || origIsTypeParam || fl.exprHasCallOrRecv(s.X) {
 				baseVal = fl.lowerExpr(s.X)
 				if needVal && arr.Len() > 0 {
 					fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, s.X.Pos(), baseVal)

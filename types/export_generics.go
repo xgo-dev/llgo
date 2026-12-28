@@ -420,6 +420,7 @@ func extractGenericPackage(rawPkg *gotypes.Package, files []*ast.File, info *got
 	var rawSources []string
 	var allImports []string
 	seenAllImp := make(map[string]bool)
+	maxFileLang := maxPackageFileLang(files, info)
 	addGlobalImp := func(path string) {
 		if path == "" || path == "unsafe" || path == rawPkg.Path() || seenAllImp[path] {
 			return
@@ -433,6 +434,7 @@ func extractGenericPackage(rawPkg *gotypes.Package, files []*ast.File, info *got
 			continue
 		}
 		var keptDecls []ast.Decl
+		hasKeptBody := false
 		// Track existing imports in f by import path -> local identifier name.
 		impLocalByPath := make(map[string]string, len(f.Imports))
 		var extraImpSpecs []*ast.ImportSpec
@@ -497,6 +499,7 @@ func extractGenericPackage(rawPkg *gotypes.Package, files []*ast.File, info *got
 					continue
 				}
 				if keepFuncBody[fn] {
+					hasKeptBody = true
 					cp := *d
 					cp.Doc = nil
 					keptDecls = append(keptDecls, &cp)
@@ -718,7 +721,11 @@ func extractGenericPackage(rawPkg *gotypes.Package, files []*ast.File, info *got
 		if !ok {
 			continue
 		}
-		src = prependFileGoVersion(src, info.FileVersions[f], goVersion)
+		fileVer := info.FileVersions[f]
+		if !hasKeptBody {
+			fileVer = stubFileGoVersion(fileVer, maxFileLang)
+		}
+		src = prependFileGoVersion(src, fileVer, goVersion)
 		rawSources = append(rawSources, src)
 	}
 
