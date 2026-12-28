@@ -111,6 +111,7 @@ type Config struct {
 	CoroMode             string // stackless | none (stackful, pthread not yet implemented)
 	GCProfile            string // precise | linear | tiny | nogc (bdwgc, arena not yet implemented)
 	BuildTags            []string
+	GCFlags              []string          // Per-package Go compiler flags (e.g. "-d=converthash=qy", "all=-d=converthash=qy")
 	LDFlags              []string          // Linker flags (e.g. "-X example.com/pkg.Version=1.0")
 	PCLNMode             PCLNMode          // PCLN metadata mode: embedded (default) | external | none
 	PCLNLoad             PCLNLoadPolicy    // Wasm external PCLN loading policy: lazy (default) | required | background | none

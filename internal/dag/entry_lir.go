@@ -358,7 +358,7 @@ func shouldUseMinimalDirectMain(
 	cfg build.Config,
 	hasGCRoots, hasPkgInits, hasNativeOrCgo bool,
 ) bool {
-	if prepared == nil || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() || hasGCRoots || hasPkgInits || hasNativeOrCgo {
+	if prepared == nil || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() || prepared.cguRequiresRuntime || hasGCRoots || hasPkgInits || hasNativeOrCgo {
 		return false
 	}
 	if cfg.Race || cfg.ASan || cfg.MSan || cfg.PthreadStackSize > 0 {

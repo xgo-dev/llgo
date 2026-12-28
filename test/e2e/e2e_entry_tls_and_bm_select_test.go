@@ -94,30 +94,86 @@ func main() {
 	println("ZERO_IMPORT_ALLOC_OK")
 }
 `
+	const loopCarriedSrc = `package main
 
-	for _, opt := range []string{"-O0", "-O2"} {
-		t.Run(opt, func(t *testing.T) {
-			t.Parallel()
-			workDir := t.TempDir()
-			writeTestFile(t, workDir, "go.mod", "module example.com/zeroimportalloc\n\ngo 1.24\n")
-			writeTestFile(t, workDir, "main.go", mainSrc)
+//go:noinline
+func runLoop() bool {
+	var prev *int
+	for i := 0; i < 2; i++ {
+		x := i
+		if prev == &x {
+			return true
+		}
+		prev = &x
+	}
+	return false
+}
 
-			binName := "prog"
-			if runtime.GOOS == "windows" {
-				binName += ".exe"
-			}
-			binPath := filepath.Join(workDir, binName)
-			llgoBuild(t, buildOpts{
-				Dir:    workDir,
-				Output: binPath,
-				Opt:    opt,
+func main() {
+	if runLoop() {
+		panic("loop addresses aliased")
+	}
+	println("ZERO_IMPORT_LOOP_OK")
+}
+`
+	const ptrPhiSrc = `package main
+
+//go:noinline
+func pickPtr(choose bool) *int {
+	var p, q *int
+	dst := &p
+	if choose {
+		dst = &q
+	}
+	x := 13
+	*dst = &x
+	return p
+}
+
+func main() {
+	p := pickPtr(false)
+	if p == nil || *p != 13 {
+		panic("bad phi ptr")
+	}
+	println("ZERO_IMPORT_PHI_OK")
+}
+`
+
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"basic_allocs", mainSrc, "ZERO_IMPORT_ALLOC_OK"},
+		{"loop_carried_addr", loopCarriedSrc, "ZERO_IMPORT_LOOP_OK"},
+		{"ptr_phi_ambiguous_store", ptrPhiSrc, "ZERO_IMPORT_PHI_OK"},
+	}
+
+	for _, tc := range cases {
+		for _, opt := range []string{"-O0", "-O2"} {
+			t.Run(tc.name+"/"+opt, func(t *testing.T) {
+				t.Parallel()
+				workDir := t.TempDir()
+				writeTestFile(t, workDir, "go.mod", "module example.com/zeroimportalloc\n\ngo 1.24\n")
+				writeTestFile(t, workDir, "main.go", tc.src)
+
+				binName := "prog"
+				if runtime.GOOS == "windows" {
+					binName += ".exe"
+				}
+				binPath := filepath.Join(workDir, binName)
+				llgoBuild(t, buildOpts{
+					Dir:    workDir,
+					Output: binPath,
+					Opt:    opt,
+				})
+				stdout, stderr := runNativeBinaryStreams(t, binPath)
+				combined := stdout + stderr
+				if !strings.Contains(combined, tc.want) {
+					t.Fatalf("%s %s missing %s: stdout=%q stderr=%q", tc.name, opt, tc.want, stdout, stderr)
+				}
 			})
-			stdout, stderr := runNativeBinaryStreams(t, binPath)
-			combined := stdout + stderr
-			if !strings.Contains(combined, "ZERO_IMPORT_ALLOC_OK") {
-				t.Fatalf("%s missing ZERO_IMPORT_ALLOC_OK: stdout=%q stderr=%q", opt, stdout, stderr)
-			}
-		})
+		}
 	}
 }
 
@@ -378,4 +434,134 @@ func main() {
 		}
 	}
 	t.Logf("Cortex-M3 QEMU uniform select PASS: SEL17=%v SEL24=%v", got17, got24)
+}
+
+// TestE2E_PerPackageConverthashScopingAndOverride verifies:
+//   - unscoped -gcflags=-d=converthash=qy applies to main only, not imported libraries
+//   - union bisect pattern -gcflags=-d=converthash=q0+1 enables converthash
+//   - a later matching -gcflags=-l replaces an earlier -gcflags=-d=converthash=qy
+//   - selective bisect pattern -gcflags=-d=converthash=q0 fails explicitly
+//   - on amd64, +/-qNaN sign-dependent results match Go 1.27 converthash
+func TestE2E_PerPackageConverthashScopingAndOverride(t *testing.T) {
+	t.Parallel()
+
+	const helperSrc = `package helper
+
+//go:noinline
+func ConvNeg1(x float64) uint32 {
+	return uint32(x)
+}
+`
+	const mainSrc = `package main
+
+import (
+	"example.com/cvhscope/helper"
+	"math"
+)
+
+//go:noinline
+func convMain(x float64) uint32 {
+	return uint32(x)
+}
+
+//go:noinline
+func convI32(x float64) int32 {
+	return int32(x)
+}
+
+//go:noinline
+func convU64(x float64) uint64 {
+	return uint64(x)
+}
+
+func main() {
+	x := -1.0
+	posNaN := math.Float64frombits(0x7ff8000000000001)
+	negNaN := math.Float64frombits(0xfff8000000000001)
+	println("CONV", convMain(x), helper.ConvNeg1(x),
+		convI32(posNaN), convI32(negNaN),
+		convMain(posNaN), convMain(negNaN),
+		convU64(posNaN), convU64(negNaN))
+}
+`
+	workDir := t.TempDir()
+	writeTestFile(t, workDir, "go.mod", "module example.com/cvhscope\n\ngo 1.24\n")
+	writeTestFile(t, workDir, "helper/helper.go", helperSrc)
+	writeTestFile(t, workDir, "main.go", mainSrc)
+
+	buildAndRun := func(t *testing.T, name string, gcflags ...string) string {
+		t.Helper()
+		binName := name
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		binPath := filepath.Join(workDir, binName)
+		args := []string{"build", "-cache-dir=" + sharedE2ECache(), "-o", binPath}
+		for _, gf := range gcflags {
+			args = append(args, "-gcflags="+gf)
+		}
+		args = append(args, ".")
+		stdout, stderr, err := runLLGOCommand(t, workDir, nil, args...)
+		if err != nil {
+			t.Fatalf("llgo %v failed: %v\nstdout=%s\nstderr=%s", args, err, stdout, stderr)
+		}
+		out, errOut := runNativeBinaryStreams(t, binPath)
+		return strings.TrimSpace(out + errOut)
+	}
+
+	const u32Neg1Legacy = "4294967295" // 0xffffffff
+
+	// 1. Unscoped -gcflags=-d=converthash=qy affects main only, not helper.
+	outMainOnly := buildAndRun(t, "main_only", "-d=converthash=qy")
+	fields := strings.Fields(outMainOnly)
+	if len(fields) != 9 || fields[0] != "CONV" {
+		t.Fatalf("unexpected output: %q", outMainOnly)
+	}
+	if fields[1] != "0" || fields[2] != u32Neg1Legacy {
+		t.Fatalf("unscoped -d=converthash=qy: got main=%s helper=%s, want main=0 helper=%s",
+			fields[1], fields[2], u32Neg1Legacy)
+	}
+	if runtime.GOARCH == "amd64" {
+		wantAMD64NaN := []string{
+			"2147483647",           // int32(+qNaN) == MaxInt32
+			"-2147483648",          // int32(-qNaN) == MinInt32
+			"4294967295",           // uint32(+qNaN) == MaxUint32
+			"2147483648",           // uint32(-qNaN) == 1<<31
+			"18446744073709551615", // uint64(+qNaN) == MaxUint64
+			"9223372036854775808",  // uint64(-qNaN) == 1<<63
+		}
+		for i, want := range wantAMD64NaN {
+			if fields[3+i] != want {
+				t.Fatalf("amd64 converthash NaN field[%d] = %s, want %s (full=%q)", i, fields[3+i], want, outMainOnly)
+			}
+		}
+	}
+
+	// 2. Complete bisect union q0+1 enables converthash for main only.
+	outUnion := buildAndRun(t, "union_all", "-d=converthash=q0+1")
+	fUnion := strings.Fields(outUnion)
+	if len(fUnion) != 9 || fUnion[1] != "0" || fUnion[2] != u32Neg1Legacy {
+		t.Fatalf("-d=converthash=q0+1: got %q, want main=0 helper=%s", outUnion, u32Neg1Legacy)
+	}
+
+	// 3. Later matching -gcflags=-l replaces earlier -gcflags=-d=converthash=qy.
+	outOverride := buildAndRun(t, "override_l", "-d=converthash=qy", "-l")
+	fOverride := strings.Fields(outOverride)
+	if len(fOverride) != 9 || fOverride[1] != u32Neg1Legacy || fOverride[2] != u32Neg1Legacy {
+		t.Fatalf("-d=converthash=qy followed by -l: got %q, want both=%s", outOverride, u32Neg1Legacy)
+	}
+
+	// 4. Selective bisect pattern q0 must fail explicitly instead of silently disabling.
+	binBad := filepath.Join(workDir, "selective_bad")
+	if runtime.GOOS == "windows" {
+		binBad += ".exe"
+	}
+	stdout, stderr, err := runLLGOCommand(t, workDir, nil,
+		"build", "-cache-dir="+sharedE2ECache(), "-o", binBad, "-gcflags=-d=converthash=q0", ".")
+	if err == nil {
+		t.Fatalf("expected selective -gcflags=-d=converthash=q0 to fail, succeeded: stdout=%s stderr=%s", stdout, stderr)
+	}
+	if !strings.Contains(stdout+stderr, "selective") {
+		t.Fatalf("selective converthash error missing diagnostic: stdout=%s stderr=%s", stdout, stderr)
+	}
 }

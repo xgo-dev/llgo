@@ -10,6 +10,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -87,5 +88,111 @@ func TestCodegenConfigDigestDistinguishesSaturatingFloatToInt(t *testing.T) {
 	dOn := computeCodegenConfigDigest(spec, build.Config{OptLevel: build.OptO2, SaturatingFloatToInt: true}, "precise", coro.ModeStackless)
 	if dOff == dOn {
 		t.Fatal("computeCodegenConfigDigest must distinguish SaturatingFloatToInt")
+	}
+}
+
+func TestCGURuntimeStartupDefenseInDepth(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeCGU := func(callSym string) *lir.CGU {
+		cgu := lir.NewCGU("main", 8)
+		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+		fn := cgu.AddFunc(lir.FuncSpec{Sym: "main.main", Sig: lir.FuncSig{CallConv: lir.CCGo}})
+		b := fn.NewBlock()
+		if callSym != "" {
+			b.AddValue(lir.OpCall, voidT, 0, callSym)
+		}
+		b.Set(lir.BlockRet, nil, nil)
+		return cgu
+	}
+
+	if cguRequiresRuntimeStartup(makeCGU("runtime.writeStdout")) {
+		t.Fatal("freestanding runtime.writeStdout must not force runtime startup")
+	}
+	if !cguRequiresRuntimeStartup(makeCGU("runtime.gcAllocNoScan")) {
+		t.Fatal("runtime.gcAllocNoScan must force runtime startup")
+	}
+
+	zeroSum := &goir.RawSummary{
+		PkgPath: "main",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "main.main"}},
+	}
+	facts := ipa.Analyze([]*goir.RawSummary{zeroSum}, ipa.PlanOptions{EntryID: "main"})
+	prep := &preparedBuild{
+		spec:               spec,
+		entryPkgPath:       "main",
+		reachableOrder:     []string{"main"},
+		l2ByPkg:            map[string]*l2Entry{"main": {pkgPath: "main", rawSummary: zeroSum}},
+		facts:              facts,
+		cguRequiresRuntime: true,
+	}
+	inits, opts := planExeEntryMain(prep, nil, build.Config{}, gc.ProfilePrecise, true, false)
+	if opts.noUnwind || !opts.useRuntimeTLS || !containsStr(inits, "runtime.init") {
+		t.Fatalf("cguRequiresRuntime must disable minimal direct main: inits=%v opts=%+v", inits, opts)
+	}
+}
+
+func TestPerPackageConverthashCacheKeyAndScoping(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainSum := &goir.RawSummary{
+		PkgPath: "main",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "main.main"}},
+	}
+	libSum := &goir.RawSummary{
+		PkgPath: "example.com/lib",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/lib.F"}},
+	}
+	facts := ipa.Analyze([]*goir.RawSummary{mainSum, libSum}, ipa.PlanOptions{EntryID: "main"})
+	prep := &preparedBuild{
+		spec:           spec,
+		entryPkgPath:   "main",
+		reachableOrder: []string{"main", "example.com/lib"},
+		facts:          facts,
+	}
+	baseCfg := computeCodegenConfigDigest(spec, build.Config{OptLevel: build.OptO2}, "precise", coro.ModeStackless)
+
+	// Main-only -gcflags=-d=converthash=qy changes main's pkgCfg without changing example.com/lib's pkgCfg.
+	cfgMainOnly := build.Config{OptLevel: build.OptO2, GCFlags: []string{"-d=converthash=qy"}}
+	cfgPlain := build.Config{OptLevel: build.OptO2}
+	mainPlain, err := computePkgCodegenConfig(baseCfg, cfgPlain, prep, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainSat, err := computePkgCodegenConfig(baseCfg, cfgMainOnly, prep, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mainPlain == mainSat {
+		t.Fatal("main pkgCfg must change when -gcflags=-d=converthash=qy applies to main")
+	}
+	libPlain, err := computePkgCodegenConfig(baseCfg, cfgPlain, prep, "example.com/lib")
+	if err != nil {
+		t.Fatal(err)
+	}
+	libWithMainFlag, err := computePkgCodegenConfig(baseCfg, cfgMainOnly, prep, "example.com/lib")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if libPlain != libWithMainFlag {
+		t.Fatal("main-only -gcflags=-d=converthash=qy must not bleed into example.com/lib")
+	}
+
+	// A later matching -gcflags=-l replaces earlier -gcflags=-d=converthash=qy.
+	cfgOverridden := build.Config{OptLevel: build.OptO2, GCFlags: []string{"-d=converthash=qy", "-l"}}
+	mainOverridden, err := computePkgCodegenConfig(baseCfg, cfgOverridden, prep, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mainOverridden != mainPlain {
+		t.Fatal("later matching -gcflags=-l must override earlier -gcflags=-d=converthash=qy")
 	}
 }

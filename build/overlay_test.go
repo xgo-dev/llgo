@@ -129,15 +129,20 @@ func TestParseGCFlagsConverthash(t *testing.T) {
 		{"y", []string{"-d=converthash=y"}, true},
 		{"vy", []string{"-d=converthash=vy"}, true},
 		{"q_not_n", []string{"-d=converthash=q!n"}, true},
+		{"q0_plus_1", []string{"-d=converthash=q0+1"}, true},
+		{"two_bit_cover", []string{"-d=converthash=00+10+1"}, true},
+		{"q_not_0_plus_1", []string{"-d=converthash=q!0+1"}, false},
+		{"y_minus_y", []string{"-d=converthash=y-y"}, false},
 		{"qn", []string{"-d=converthash=qn"}, false},
 		{"n", []string{"-d=converthash=n"}, false},
 		{"not_y", []string{"-d=converthash=!y"}, false},
 		{"space_form", []string{"-d converthash=qy"}, true},
 		{"comma_list", []string{"-d=foo=1,converthash=qy,bar=2"}, true},
 		{"all_prefix", []string{"all=-d=converthash=qy"}, true},
-		{"pkg_prefix_ignored", []string{"example.com/pkg=-d=converthash=qy"}, false},
+		{"pkg_prefix_ignored_for_main", []string{"example.com/pkg=-d=converthash=qy"}, false},
 		{"last_wins_off", []string{"-d=converthash=qy", "-d=converthash=qn"}, false},
 		{"last_wins_on", []string{"-d=converthash=qn", "-d=converthash=qy"}, true},
+		{"later_gcflags_replaces_earlier", []string{"-d=converthash=qy", "-l"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,15 +151,56 @@ func TestParseGCFlagsConverthash(t *testing.T) {
 			}
 		})
 	}
-	args := buildExecArgs("build", Config{SaturatingFloatToInt: true}, []string{"."})
+
+	// Selective and malformed bisect patterns must return explicit errors.
+	for _, bad := range [][]string{
+		{"-d=converthash=q0"},
+		{"-d=converthash=00+01+1"},
+		{"-d=converthash=q0+1-00"},
+		{"-d=converthash=1"},
+		{"-d=converthash=q"},
+		{"-d=converthash=bogus"},
+		{"-d=converthash=1-0+1"},
+	} {
+		if err := ValidateGCFlags(bad); err == nil {
+			t.Fatalf("ValidateGCFlags(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	// Per-package matching: default (empty pattern) matches only main; package
+	// patterns match only targeted packages; later matching entry replaces earlier.
+	mainTgt := GCFlagsPkgTarget{ImportPath: "example.com/app", IsMain: true}
+	libTgt := GCFlagsPkgTarget{ImportPath: "example.com/lib/sub"}
+	stdTgt := GCFlagsPkgTarget{ImportPath: "math", IsStd: true}
+
+	if got, err := ResolveGCFlagsConverthash([]string{"-d=converthash=qy"}, libTgt); err != nil || got {
+		t.Fatalf("main-only gcflags bled into lib: got=%v err=%v", got, err)
+	}
+	if got, err := ResolveGCFlagsConverthash([]string{"example.com/lib/...=-d=converthash=q0+1"}, libTgt); err != nil || !got {
+		t.Fatalf("wildcard package gcflags missed lib: got=%v err=%v", got, err)
+	}
+	if got, err := ResolveGCFlagsConverthash([]string{"example.com/lib/...=-d=converthash=q0+1"}, mainTgt); err != nil || got {
+		t.Fatalf("wildcard lib gcflags bled into main: got=%v err=%v", got, err)
+	}
+	if got, err := ResolveGCFlagsConverthash([]string{"std=-d=converthash=qy"}, stdTgt); err != nil || !got {
+		t.Fatalf("std gcflags missed math: got=%v err=%v", got, err)
+	}
+	if got, err := ResolveGCFlagsConverthash([]string{"all=-d=converthash=qy", "example.com/lib/...=-l"}, libTgt); err != nil || got {
+		t.Fatalf("later lib -l must override earlier all=-d=converthash=qy: got=%v err=%v", got, err)
+	}
+	if got, err := ResolveGCFlagsConverthash([]string{"all=-d=converthash=qy", "example.com/lib/...=-l"}, mainTgt); err != nil || !got {
+		t.Fatalf("lib -l must not override main under all=-d=converthash=qy: got=%v err=%v", got, err)
+	}
+
+	args := buildExecArgs("build", Config{GCFlags: []string{"-d=converthash=q0+1"}}, []string{"."})
 	found := false
 	for _, a := range args {
-		if a == "-gcflags=-d=converthash=qy" {
+		if a == "-gcflags=-d=converthash=q0+1" {
 			found = true
 			break
 		}
 	}
 	if !found {
-		t.Fatalf("buildExecArgs missing -gcflags=-d=converthash=qy: %v", args)
+		t.Fatalf("buildExecArgs missing -gcflags=-d=converthash=q0+1: %v", args)
 	}
 }

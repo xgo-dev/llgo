@@ -82,10 +82,35 @@ func stackOnly() int64 {
 	return *p
 }
 
+func loopCarriedAddr() bool {
+	var prev *int
+	for i := 0; i < 2; i++ {
+		x := i
+		if prev == &x {
+			return true
+		}
+		prev = &x
+	}
+	return false
+}
+
+func ptrPhiAmbiguousStore(choose bool) *int {
+	var p, q *int
+	dst := &p
+	if choose {
+		dst = &q
+	}
+	x := 13
+	*dst = &x
+	return p
+}
+
 func main() {
 	_ = escapeRet()
 	_ = oversizedLocal()
 	_ = stackOnly()
+	_ = loopCarriedAddr()
+	_ = ptrPhiAmbiguousStore(false)
 }
 `
 	pkg := buildTestGoIRPkg(t, "main", src)
@@ -95,7 +120,12 @@ func main() {
 		bySym[fs.Sym] = fs
 	}
 
-	for _, sym := range []string{"main.escapeRet", "main.oversizedLocal"} {
+	for _, sym := range []string{
+		"main.escapeRet",
+		"main.oversizedLocal",
+		"main.loopCarriedAddr",
+		"main.ptrPhiAmbiguousStore",
+	} {
 		fs, ok := bySym[sym]
 		if !ok {
 			t.Fatalf("missing summary for %s", sym)

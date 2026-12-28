@@ -27,23 +27,24 @@ import (
 )
 
 type pkgCodegenPlan struct {
-	pkgPath        string
-	preObjKey      [32]byte
-	manifestKey    [32]byte
-	sliceHash      [32]byte
-	pkgCfg         [32]byte
-	goReady        []ArtifactRef
-	goShardPlan    *lir.ShardPlan
-	goShardCount   int
-	goShardKeys    [][32]byte
-	goShardRefs    []ArtifactRef
-	goShardHits    []bool
-	asmManifestKey [32]byte
-	asmHit         bool
-	asmReady       []ArtifactRef
-	asmFiles       []plan9asm.CompiledFile
-	asmKeys        [][32]byte
-	asmRefs        []ArtifactRef
+	pkgPath             string
+	preObjKey           [32]byte
+	manifestKey         [32]byte
+	sliceHash           [32]byte
+	pkgCfg              [32]byte
+	needsRuntimeStartup bool
+	goReady             []ArtifactRef
+	goShardPlan         *lir.ShardPlan
+	goShardCount        int
+	goShardKeys         [][32]byte
+	goShardRefs         []ArtifactRef
+	goShardHits         []bool
+	asmManifestKey      [32]byte
+	asmHit              bool
+	asmReady            []ArtifactRef
+	asmFiles            []plan9asm.CompiledFile
+	asmKeys             [][32]byte
+	asmRefs             []ArtifactRef
 }
 
 // lowerPackageToCGU runs Stages 4, 5, and 6 for one package. Shared by both
@@ -106,8 +107,12 @@ func (d *Driver) lowerPackageToCGU(
 		abiGoVersion = prep.goTC.Version
 	}
 	effDbg := effectiveBuildDebugInfo(prep.spec, cfg, prep.ldSpec, isIR)
+	satConv, scErr := resolvePkgSaturatingFloatToInt(cfg, prep, pkgPath)
+	if scErr != nil {
+		return nil, midDur, 0, scErr
+	}
 	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
-	lowerOpts.SaturatingFloatToInt = cfg.SaturatingFloatToInt
+	lowerOpts.SaturatingFloatToInt = satConv
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = cfg.OptLevel != build.OptO0 && pkgPath != "runtime"
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||
@@ -272,16 +277,11 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 				pl := &plans[idx]
 				pl.pkgPath = pPath
-				pl.pkgCfg = StringOverridesConfig(baseCodegenCfg, prep.pkgOverrides[pPath])
-				if cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground && !prep.facts.IsSharedStdPkg(pPath) {
-					pl.pkgCfg = sha256.Sum256(append(pl.pkgCfg[:], 'B'))
+				pkgCfg, scErr := computePkgCodegenConfig(baseCodegenCfg, cfg, prep, pPath)
+				if scErr != nil {
+					return scErr
 				}
-				if pPath == prep.entryPkgPath {
-					pl.pkgCfg = StartupConfig(pl.pkgCfg, prep.facts.ProgramCaps().RuntimeInitFlags)
-				}
-				if cfg.OptLevel != build.OptO0 && pkgUsesRuntimeInlineHelpers(prep, pPath) {
-					pl.pkgCfg = runtimeInlineConfig(pl.pkgCfg, prep.l2ByPkg["runtime"].l2Key)
-				}
+				pl.pkgCfg = pkgCfg
 				pl.sliceHash = prep.facts.SliceHash(pPath)
 				pkgShardOpts := d.shardOpts
 				if pPath == prep.entryPkgPath && pkgShardOpts == (lir.ShardOptions{}) {
@@ -308,9 +308,11 @@ func (d *Driver) buildReachableCodegenActions(
 				if ref, hit := getCachedObjectRef(diskCache, pl.preObjKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
 					pl.goReady = []ArtifactRef{ref}
+					pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
 				} else if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, pl.manifestKey, false, needPCLN); hit {
 					counters.cacheHitCnt.Add(int64(len(refs)))
 					pl.goReady = refs
+					pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
 				} else {
 					releaseMid, aerr := midSem.Acquire(runCtx, estBytes)
 					if aerr != nil {
@@ -336,6 +338,8 @@ func (d *Driver) buildReachableCodegenActions(
 						maybeReclaimGiantPkgMemory(estBytes)
 					}
 
+					pl.needsRuntimeStartup = cguRequiresRuntimeStartup(cgu)
+					saveCGURuntimeReq(diskCache, pl.preObjKey, pl.needsRuntimeStartup)
 					err = d.planPackageShards(cgu, pkgShardOpts, pl, diskCache, needPCLN, counters)
 					cgu = nil
 					releaseMid()
@@ -537,6 +541,9 @@ func (d *Driver) compileReachableCGUs(
 	pkgRefs := make(map[string][]ArtifactRef, len(plans))
 	for i := range plans {
 		pl := &plans[i]
+		if pl.needsRuntimeStartup {
+			prep.cguRequiresRuntime = true
+		}
 		l2 := prep.l2ByPkg[pl.pkgPath]
 
 		var objs []ArtifactRef

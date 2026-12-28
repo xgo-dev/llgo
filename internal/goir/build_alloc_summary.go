@@ -64,10 +64,10 @@ func valueHasOversizedTemp(p *Package, v Value) bool {
 // aggregate temporary or a stack OpAlloc that may or must be promoted to
 // OpHeapAlloc by later escape analysis or stack-budget caps.
 //   - mayPromote: conservative whitelist; safe for startup RuntimeInit UsesAlloc.
-//   - mustPromote: unconditional escape (oversized alloc, return/exit of local
-//     address, or store of local address into non-local memory); safe for
-//     LocalAlloc and LocalSafepoint without false positives on cross-package
-//     no-escape calls.
+//   - mustPromote: unconditional escape (oversized alloc, loop-carried alloc,
+//     return/exit of local address, or store of local address into non-local
+//     memory); safe for LocalAlloc and LocalSafepoint without false positives
+//     on cross-package no-escape calls.
 func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalEscape) (mayPromote, mustPromote bool) {
 	nVals := f.NumValues()
 	if nVals == 0 {
@@ -115,10 +115,32 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 		return false, false
 	}
 
+	loops := f.Loops()
+	var blockLoops [][]*ssa.Loop
+	var loopHeaderSet []bool
+	if len(loops) > 0 {
+		blockLoops = make([][]*ssa.Loop, f.NumBlocks())
+		loopHeaderSet = make([]bool, f.NumBlocks())
+		for _, L := range loops {
+			if int(L.Header) < len(loopHeaderSet) {
+				loopHeaderSet[L.Header] = true
+			}
+			for _, bid := range L.Blocks {
+				if int(bid) < len(blockLoops) {
+					blockLoops[bid] = append(blockLoops[bid], L)
+				}
+			}
+		}
+	}
+
 	isLocalPtr := make([]bool, nVals)
 	rootOf := make([]ssa.ValueID, nVals)
+	rootLoops := make([][]*ssa.Loop, nVals)
 	slotHoldsLocal := make([]bool, nVals)
-	anySlotHoldsLocal := false
+	slotHoldsLoopVal := make([]bool, nVals)
+	allSlotsMayHoldLocal := false
+	allSlotsMayHoldLoopVal := false
+	anyLoopLocalAlloc := false
 
 	mergeRoot := func(cur, add ssa.ValueID) ssa.ValueID {
 		if add == ssa.NoValue {
@@ -130,26 +152,90 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 		return multiRoot
 	}
 	slotMayHoldLocal := func(root ssa.ValueID) bool {
+		if allSlotsMayHoldLocal {
+			return true
+		}
 		if root == multiRoot {
-			return anySlotHoldsLocal
+			return allSlotsMayHoldLocal || anySlotTrue(slotHoldsLocal)
 		}
 		if root == ssa.NoValue {
 			return false
 		}
 		return slotHoldsLocal[root]
 	}
+	valEnclosingLoops := func(vid ssa.ValueID) ([]*ssa.Loop, bool) {
+		r := rootOf[vid]
+		if r == multiRoot {
+			return nil, anyLoopLocalAlloc
+		}
+		if r == ssa.NoValue {
+			return nil, false
+		}
+		return rootLoops[r], len(rootLoops[r]) > 0
+	}
+	loopEscapesToHeader := func(arg ssa.ValueID, hdr ssa.BlockID) bool {
+		if len(loops) == 0 || !loopHeaderSet[hdr] {
+			return false
+		}
+		ls, hasLoop := valEnclosingLoops(arg)
+		if !hasLoop {
+			return false
+		}
+		if ls == nil {
+			// Ambiguous multiRoot when at least one local alloc lives in a loop.
+			return true
+		}
+		for _, L := range ls {
+			if L.Header == hdr {
+				return true
+			}
+		}
+		return false
+	}
+	loopEscapesToStoreDst := func(val, dst ssa.ValueID) bool {
+		if len(loops) == 0 {
+			return false
+		}
+		ls, hasLoop := valEnclosingLoops(val)
+		if !hasLoop {
+			return false
+		}
+		dstRoot := rootOf[dst]
+		if ls == nil || dstRoot == multiRoot || dstRoot == ssa.NoValue {
+			return true
+		}
+		dstBlk := f.ValueBlock(dstRoot)
+		for _, L := range ls {
+			if !L.Contains(dstBlk) {
+				return true
+			}
+		}
+		return false
+	}
 
 	for bi := range f.NumBlocks() {
 		blk := f.BlockAt(bi)
+		bid := blk.id
 		for vi := range blk.NumValues() {
 			vid := blk.ValueID(vi)
 			v := f.Value(vid)
 			if allocMask[vid] && !v.Type().IsTuple() {
 				isLocalPtr[vid] = true
 				rootOf[vid] = vid
+				if len(blockLoops) > 0 && len(blockLoops[bid]) > 0 {
+					rootLoops[vid] = blockLoops[bid]
+					anyLoopLocalAlloc = true
+				}
 			} else if v.Op() == OpSelectN && v.AuxInt() == 0 && v.NumArgs() > 0 && allocMask[v.ArgID(0)] {
 				isLocalPtr[vid] = true
 				rootOf[vid] = vid
+				if len(blockLoops) > 0 {
+					ab := f.ValueBlock(v.ArgID(0))
+					if len(blockLoops[ab]) > 0 {
+						rootLoops[vid] = blockLoops[ab]
+						anyLoopLocalAlloc = true
+					}
+				}
 			}
 		}
 	}
@@ -168,14 +254,25 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 		}
 		return changed
 	}
-	markSlotHolds := func(root ssa.ValueID) bool {
+	markSlotHolds := func(root ssa.ValueID, fromLoop bool) bool {
 		changed := false
-		if !anySlotHoldsLocal {
-			anySlotHoldsLocal = true
+		if root == multiRoot || root == ssa.NoValue {
+			if !allSlotsMayHoldLocal {
+				allSlotsMayHoldLocal = true
+				changed = true
+			}
+			if fromLoop && !allSlotsMayHoldLoopVal {
+				allSlotsMayHoldLoopVal = true
+				changed = true
+			}
+			return changed
+		}
+		if !slotHoldsLocal[root] {
+			slotHoldsLocal[root] = true
 			changed = true
 		}
-		if root != ssa.NoValue && root != multiRoot && !slotHoldsLocal[root] {
-			slotHoldsLocal[root] = true
+		if fromLoop && !slotHoldsLoopVal[root] {
+			slotHoldsLoopVal[root] = true
 			changed = true
 		}
 		return changed
@@ -185,6 +282,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 		changed := false
 		for bi := range f.NumBlocks() {
 			blk := f.BlockAt(bi)
+			bid := blk.id
 			for vi := range blk.NumValues() {
 				vid := blk.ValueID(vi)
 				v := f.Value(vid)
@@ -213,20 +311,31 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 				case OpStore:
 					if v.NumArgs() >= 2 && isLocalPtr[v.ArgID(1)] {
 						dst := v.ArgID(0)
+						val := v.ArgID(1)
 						if !isLocalPtr[dst] {
 							return true, true
 						}
-						if markSlotHolds(rootOf[dst]) {
+						if loopEscapesToStoreDst(val, dst) {
+							return true, true
+						}
+						_, valInLoop := valEnclosingLoops(val)
+						if markSlotHolds(rootOf[dst], valInLoop) {
 							changed = true
 						}
 					}
 				case OpMemCopy, OpSliceCopy:
 					if v.NumArgs() >= 2 && isLocalPtr[v.ArgID(1)] && slotMayHoldLocal(rootOf[v.ArgID(1)]) {
 						dst := v.ArgID(0)
+						src := v.ArgID(1)
 						if !isLocalPtr[dst] {
 							return true, true
 						}
-						if markSlotHolds(rootOf[dst]) {
+						srcRoot := rootOf[src]
+						srcLoop := allSlotsMayHoldLoopVal || (srcRoot != ssa.NoValue && srcRoot != multiRoot && slotHoldsLoopVal[srcRoot])
+						if srcLoop || loopEscapesToStoreDst(src, dst) {
+							return true, true
+						}
+						if markSlotHolds(rootOf[dst], srcLoop) {
 							changed = true
 						}
 					}
@@ -277,6 +386,9 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 						for k := range v.NumArgs() {
 							a := v.ArgID(k)
 							if isLocalPtr[a] {
+								if loopEscapesToHeader(a, bid) {
+									return true, true
+								}
 								r = mergeRoot(r, rootOf[a])
 							}
 						}
@@ -414,4 +526,13 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 		}
 	}
 	return mayPromote, false
+}
+
+func anySlotTrue(s []bool) bool {
+	for _, b := range s {
+		if b {
+			return true
+		}
+	}
+	return false
 }

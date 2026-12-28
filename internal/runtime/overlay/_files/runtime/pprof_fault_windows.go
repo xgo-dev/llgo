@@ -4,12 +4,12 @@ package runtime
 
 import "unsafe"
 
-// Guarded frame-pointer stack walking for Windows CPU profiling using
-// kernel32.dll ReadProcessMemory so stale or invalid frame pointers terminate
-// the sample cleanly without faulting the sampler thread.
+// Guarded stack-memory reads and fault-recovery test hook for Windows CPU
+// profiling using kernel32.dll ReadProcessMemory so stale or unmapped stack
+// addresses terminate unwinding cleanly without faulting the sampler thread.
 
 const (
-	winProfMaxStack    = 64
+	winProfMaxStack    = rtProfMaxStack
 	winProfMaxFPStride = uintptr(1 << 20)
 )
 
@@ -17,6 +17,20 @@ const (
 //llgo:nonblocking
 //go:linkname winReadProcessMemory stdcall.ReadProcessMemory
 func winReadProcessMemory(proc uintptr, addr uintptr, buf unsafe.Pointer, size uintptr, read *uintptr) int32
+
+//go:nosplit
+func winProfReadUintptr(proc, addr uintptr) (uintptr, bool) {
+	wordSz := unsafe.Sizeof(uintptr(0))
+	if addr == 0 || (addr&(wordSz-1)) != 0 {
+		return 0, false
+	}
+	var word uintptr
+	var read uintptr
+	if winReadProcessMemory(proc, addr, unsafe.Pointer(&word), wordSz, &read) == 0 || read != wordSz {
+		return 0, false
+	}
+	return word, true
+}
 
 //go:nosplit
 func winProfWalkFrames(dst *[winProfMaxStack]uintptr, n int, fp uintptr) int {
@@ -50,14 +64,5 @@ func winProfWalkFrames(dst *[winProfMaxStack]uintptr, n int, fp uintptr) int {
 //go:linkname winCPUProfileTestFaultRecovery C.llgo_cpu_profile_test_fault_recovery
 //go:nosplit
 func winCPUProfileTestFaultRecovery() int32 {
-	var stk [winProfMaxStack]uintptr
-	stk[0] = 1
-	// Exercise both unaligned and unmapped frame pointers to verify guarded
-	// ReadProcessMemory walking returns only the interrupted PC without faulting.
-	n := winProfWalkFrames(&stk, 1, 1)
-	if n != 1 {
-		return int32(n)
-	}
-	n = winProfWalkFrames(&stk, 1, 0x1000)
-	return int32(n)
+	return winProfTestFaultRecoveryArch()
 }

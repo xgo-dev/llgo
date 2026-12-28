@@ -379,9 +379,6 @@ not_applicable:
   - directive: errorcheck
     case: known_bits.go
     reason: "not applicable: this case asserts gc SSA known_bits diagnostics (-d=ssa/known_bits/debug=1); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
-  - directive: buildrundir
-    case: fixedbugs/issue37513.go
-    reason: "not applicable: this case builds Go Plan9 assembly (sigill_amd64.s) outside LLGo's LLVM and C build pipeline; supporting this toolchain-specific Go assembler case is not an LLGo compatibility goal"
   - directive: errorcheck
     case: checkbce.go
     reason: "not applicable: this case asserts gc SSA bounds-check-elimination diagnostics (-d=ssa/check_bce/debug=3); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"

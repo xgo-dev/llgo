@@ -122,6 +122,10 @@ emit_merged_xfail_yaml() {
   - directive: run
     case: fixedbugs/issue20780b.go
     reason: run -race cgo case skipped by ci mode; tracked in dev coverage overlay
+  # 1 amd64 buildrundir SIGILL diagnostic case:
+  - directive: buildrundir
+    case: fixedbugs/issue37513.go
+    reason: amd64 SIGILL instruction-bytes diagnostic output differs from gc runtime
   # 63 empirically verified dev frontend errorcheck wording/recovery mismatches:
   - directive: errorcheck
     case: directive.go

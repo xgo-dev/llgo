@@ -111,6 +111,9 @@ func validateBuildConfig(cfg build.Config) error {
 	if err := build.ValidateModMode(cfg.ModMode); err != nil {
 		return fmt.Errorf("dag: %w", err)
 	}
+	if err := build.ValidateGCFlags(cfg.GCFlags); err != nil {
+		return fmt.Errorf("dag: %w", err)
+	}
 	if gv := strings.TrimSpace(cfg.GoVersion); gv != "" && !version.IsValid(gv) {
 		return fmt.Errorf("dag: invalid Go language version %q", cfg.GoVersion)
 	}
