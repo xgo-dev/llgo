@@ -6,40 +6,44 @@ import (
 )
 
 // Exhaustive BFS model of the foreign C thread (mp.id < 0) TLS lifecycle across
-// C->Go callback entry/exit, Darwin _tlv_exit deallocation, OS thread-exit
+// outermost and nested Go->C->Go callbacks (depth 0 -> 1 -> 2 -> 1 -> 0, both
+// normal exit and unwind), Darwin _tlv_exit deallocation, OS thread-exit
 // destructor synchronization, and STW GC (rtPreemptSetSTW, root scanning,
 // rtPreemptClearSTW).
 //
-// Proves the 3-state lock-free mp.tls pointer protocol (nil / &gTLS / &gTLS|1)
-// paired with Dekker ordering (gcSTWRequested=1 -> rtPreemptSetSTW vs
-// mp.tls=&gTLS -> Fence -> Load(gcSTWRequested)) and pre-release
-// rtPreemptClearSTW eliminates:
-//   1. STW root-scan use-after-free when _tlv_exit frees gTLS before
-//      rtExtThreadDestructor runs.
-//   2. rtPreemptSetSTW / rtPreemptClearSTW use-after-free on exiting foreign Ms.
-//   3. Missed STW preemption on newly re-entering foreign C callbacks.
-//   4. Livelock/deadlock between STW collector and foreign callback exit/dtor.
+// Models mp.tls (tlsPtr) and gcExtThreadNode.tlsGate (tlsGate) as TWO separate
+// ordered state words matching runtime/cgo_ext_thread.go and runtime/preempt.go:
+//   - rtExtPublishTLS: StorePtr(mp.tls, &gTLS) -> StoreSeq(tlsGate, 1) -> Dekker Load(gcSTWRequested)
+//   - rtExtClearTLS:   CAS(tlsGate, 1->0) -> StorePtr(mp.tls, nil) -> StoreSeq(cState, Idle)
+//   - rtPreemptSetSTW: CAS(tlsGate, 1->2) -> LoadPtr(mp.tls) -> Or(preemptFlag) -> StoreSeq(tlsGate, 1)
+//   - Nested depth-2 exit/unwind: transitions cState=InC (exitsyscall/entersyscall)
+//     WITHOUT calling rtExtClearTLS so outer depth-1 roots remain visible to STW.
 
 const (
 	extCIdle uint8 = iota
 	extCGo
+	extCInC
 	extCSTWParked
 	extCDetachedSTW
 )
 
 const (
-	extTLSNil uint8 = iota
-	extTLSValid
-	extTLSPinned
+	extGateClosed uint8 = iota // 0: detached
+	extGateActive              // 1: active
+	extGatePinned              // 2: pinned by rtPreemptSetSTW
 )
 
 const (
 	extFIdleInC uint8 = iota
-	extFEnterAfterExitIdle
-	extFEnterAfterPublish
+	extFEnterStoreTLS
+	extFEnterOpenGate
+	extFEnterDekkerCheck
 	extFRunningGo
+	extFInNestedC
 	extFSTWParked
-	extFExitClearTLS
+	extFNestedExit
+	extFExitCloseGate
+	extFExitClearPtr
 	extFExitStoreIdle
 	extFTLVFreed
 	extFDtorSync
@@ -50,6 +54,7 @@ const (
 	extCCollIdle uint8 = iota
 	extCCollPublishSTW
 	extCCollSetSTWPin
+	extCCollSetSTWLoadPtr
 	extCCollSetSTWWrite
 	extCCollWaitStopped
 	extCCollScanRoots
@@ -64,51 +69,58 @@ type extTLSMutant uint8
 const (
 	extMutantNone extTLSMutant = iota
 	extMutantBaselineLeaveTLSOnIdle
-	extMutantSetSTWNoPinBit
+	extMutantSetSTWNoPinGate
 	extMutantClearSTWAfterRelease
 	extMutantSetSTWBeforePublishSTW
+	extMutantNestedExitClearsTLS
 )
 
 type extTLSState struct {
 	fPC        uint8
 	cState     uint8
-	tlsSlot    uint8 // extTLSNil / extTLSValid / extTLSPinned
+	cbDepth    uint8 // 0=in C, 1=outermost Go callback, 2=nested Go->C->Go callback
+	tlsPtr     bool  // mp.tls != nil
+	tlsGate    uint8 // gcExtThreadNode.tlsGate (0/1/2)
 	tlvAlive   bool
 	preemptBit bool
 	reentered  bool
+	didNested  bool
 
 	cPC          uint8
 	stwRequested bool
-	cHeldTLS     bool // collector holds raw pointer read from mp.tls
+	cHeldTLS     bool
 }
 
 func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation string) {
 	t.Helper()
 
-	init := extTLSState{
+	initRunning := extTLSState{
 		fPC:      extFRunningGo,
 		cState:   extCGo,
-		tlsSlot:  extTLSValid,
+		cbDepth:  1,
+		tlsPtr:   true,
+		tlsGate:  extGateActive,
 		tlvAlive: true,
 		cPC:      extCCollIdle,
 	}
-	// Also explore starting from an already-idle foreign thread re-entering Go
-	// and/or exiting immediately via _tlv_exit.
-	init2 := extTLSState{
+	initIdle := extTLSState{
 		fPC:      extFIdleInC,
 		cState:   extCIdle,
-		tlsSlot:  extTLSNil,
+		cbDepth:  0,
+		tlsPtr:   false,
+		tlsGate:  extGateClosed,
 		tlvAlive: true,
 		cPC:      extCCollIdle,
 	}
 	if mutant == extMutantBaselineLeaveTLSOnIdle {
-		init2.tlsSlot = extTLSValid
+		initIdle.tlsPtr = true
+		initIdle.tlsGate = extGateActive
 	}
 
-	starts := []extTLSState{init, init2}
-	visited := make(map[extTLSState]bool, 4096)
-	queue := make([]extTLSState, 0, 4096)
-	adj := make(map[extTLSState][]extTLSState, 4096)
+	starts := []extTLSState{initRunning, initIdle}
+	visited := make(map[extTLSState]bool, 8192)
+	queue := make([]extTLSState, 0, 8192)
+	adj := make(map[extTLSState][]extTLSState, 8192)
 	for _, st := range starts {
 		visited[st] = true
 		queue = append(queue, st)
@@ -142,11 +154,63 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 				ns.cState = extCSTWParked
 				emit(ns)
 			}
-			// Option 2: normal callback return to C (only if not forced to stay
-			// in a tight loop; tight-loop missed-preempt is checked below).
-			ns := s
-			ns.fPC = extFExitClearTLS
-			emit(ns)
+			// Option 2: at depth 1, call into C (entersyscall -> mCStateInC) for nested callback.
+			if s.cbDepth == 1 && !s.didNested {
+				ns := s
+				ns.didNested = true
+				ns.cState = extCInC
+				ns.fPC = extFInNestedC
+				emit(ns)
+			}
+			// Option 3: exit current callback (normal exit or unwind).
+			if s.cbDepth == 2 {
+				ns := s
+				ns.fPC = extFNestedExit
+				emit(ns)
+			} else {
+				ns := s
+				ns.fPC = extFExitCloseGate
+				emit(ns)
+			}
+
+		case extFInNestedC:
+			// Option 1: C invokes a nested Go callback (depth 1 -> 2, exitsyscall).
+			if !s.stwRequested && (s.cState == extCInC || s.cState == extCDetachedSTW) {
+				if s.cbDepth == 1 {
+					nsNested := s
+					nsNested.cState = extCGo
+					nsNested.cbDepth = 2
+					nsNested.fPC = extFRunningGo
+					emit(nsNested)
+				}
+				// Option 2: C returns to outer Go callback depth 1 (exitsyscall).
+				nsRet := s
+				nsRet.cState = extCGo
+				nsRet.cbDepth = 1
+				nsRet.fPC = extFRunningGo
+				emit(nsRet)
+			}
+
+		case extFNestedExit:
+			// Nested depth-2 cgocallbackExit / cgocallbackUnwind: restores
+			// cState=mCStateInC and depth=1 WITHOUT clearing mp.tls/tlsGate.
+			if mutant == extMutantNestedExitClearsTLS {
+				if s.tlsGate != extGatePinned {
+					ns := s
+					ns.tlsGate = extGateClosed
+					ns.tlsPtr = false
+					ns.cbDepth = 1
+					ns.cState = extCInC
+					ns.fPC = extFInNestedC
+					emit(ns)
+				}
+			} else {
+				ns := s
+				ns.cbDepth = 1
+				ns.cState = extCInC
+				ns.fPC = extFInNestedC
+				emit(ns)
+			}
 
 		case extFSTWParked:
 			if !s.stwRequested {
@@ -156,31 +220,36 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 				emit(ns)
 			}
 
-		case extFExitClearTLS:
+		case extFExitCloseGate:
+			// Outermost rtExtClearTLS step 1: CAS tlsGate 1 -> 0 (spins if pinned).
 			if mutant == extMutantBaselineLeaveTLSOnIdle {
 				ns := s
 				ns.fPC = extFExitStoreIdle
 				emit(ns)
-			} else if s.tlsSlot == extTLSValid {
+			} else if s.tlsGate == extGateActive || s.tlsGate == extGateClosed {
 				ns := s
-				ns.tlsSlot = extTLSNil
-				ns.fPC = extFExitStoreIdle
-				emit(ns)
-			} else if s.tlsSlot == extTLSNil {
-				ns := s
-				ns.fPC = extFExitStoreIdle
+				ns.tlsGate = extGateClosed
+				ns.fPC = extFExitClearPtr
 				emit(ns)
 			}
-			// If extTLSPinned, foreign thread spins until collector unpins.
+
+		case extFExitClearPtr:
+			// Outermost rtExtClearTLS step 2: StorePtr(mp.tls, nil).
+			ns := s
+			ns.tlsPtr = false
+			ns.fPC = extFExitStoreIdle
+			emit(ns)
 
 		case extFExitStoreIdle:
+			// cgocallbackExit / cgocallbackUnwind outermost step 3: StoreSeq(cState, Idle).
 			ns := s
+			ns.cbDepth = 0
 			ns.cState = extCIdle
 			ns.fPC = extFIdleInC
 			emit(ns)
 
 		case extFIdleInC:
-			// Option 1: thread exits OS pthread -> Darwin _tlv_exit frees gTLS.
+			// Option 1: OS thread exits -> Darwin _tlv_exit frees gTLS.
 			nsExit := s
 			nsExit.tlvAlive = false
 			nsExit.fPC = extFTLVFreed
@@ -190,18 +259,28 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 				nsRe := s
 				nsRe.reentered = true
 				nsRe.cState = extCGo
+				nsRe.cbDepth = 1
 				nsRe.preemptBit = false
-				nsRe.fPC = extFEnterAfterExitIdle
+				nsRe.fPC = extFEnterStoreTLS
 				emit(nsRe)
 			}
 
-		case extFEnterAfterExitIdle:
+		case extFEnterStoreTLS:
+			// rtExtPublishTLS step 1: StorePtr(mp.tls, &gTLS).
 			ns := s
-			ns.tlsSlot = extTLSValid
-			ns.fPC = extFEnterAfterPublish
+			ns.tlsPtr = true
+			ns.fPC = extFEnterOpenGate
 			emit(ns)
 
-		case extFEnterAfterPublish:
+		case extFEnterOpenGate:
+			// rtExtPublishTLS step 2: StoreSeq(tlsGate, 1).
+			ns := s
+			ns.tlsGate = extGateActive
+			ns.fPC = extFEnterDekkerCheck
+			emit(ns)
+
+		case extFEnterDekkerCheck:
+			// rtExtPublishTLS step 3: Dekker LoadSeq(gcSTWRequested).
 			ns := s
 			if s.stwRequested {
 				ns.preemptBit = true
@@ -219,12 +298,15 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 			}
 
 		case extFDtorSync:
-			// Destructor finishes cleanup, detaches mp.tls (already nil), returns to Idle.
-			ns := s
-			ns.tlsSlot = extTLSNil
-			ns.cState = extCIdle
-			ns.fPC = extFDone
-			emit(ns)
+			// Destructor finishes cleanup (tlsGate already 0, tlsPtr already nil).
+			if s.tlsGate != extGatePinned {
+				ns := s
+				ns.tlsGate = extGateClosed
+				ns.tlsPtr = false
+				ns.cState = extCIdle
+				ns.fPC = extFDone
+				emit(ns)
+			}
 		}
 
 		// --- STW Collector transitions ---
@@ -249,7 +331,19 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 			emit(ns)
 
 		case extCCollSetSTWPin:
-			if s.tlsSlot == extTLSNil {
+			if mutant == extMutantSetSTWNoPinGate {
+				// Buggy mutant: skips tlsGate pin and reads mp.tls directly.
+				ns := s
+				ns.cHeldTLS = s.tlsPtr
+				if ns.cHeldTLS {
+					ns.cPC = extCCollSetSTWWrite
+				} else if mutant == extMutantSetSTWBeforePublishSTW {
+					ns.cPC = extCCollPublishSTW
+				} else {
+					ns.cPC = extCCollWaitStopped
+				}
+				emit(ns)
+			} else if s.tlsGate == extGateClosed {
 				ns := s
 				if mutant == extMutantSetSTWBeforePublishSTW {
 					ns.cPC = extCCollPublishSTW
@@ -257,25 +351,30 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 					ns.cPC = extCCollWaitStopped
 				}
 				emit(ns)
-			} else if s.tlsSlot == extTLSValid {
+			} else if s.tlsGate == extGateActive {
 				ns := s
-				ns.cHeldTLS = true
-				if mutant != extMutantSetSTWNoPinBit {
-					ns.tlsSlot = extTLSPinned
-				}
-				ns.cPC = extCCollSetSTWWrite
+				ns.tlsGate = extGatePinned
+				ns.cPC = extCCollSetSTWLoadPtr
 				emit(ns)
 			}
+
+		case extCCollSetSTWLoadPtr:
+			ns := s
+			ns.cHeldTLS = s.tlsPtr
+			ns.cPC = extCCollSetSTWWrite
+			emit(ns)
 
 		case extCCollSetSTWWrite:
 			if s.cHeldTLS && !s.tlvAlive {
 				recordViolation(fmt.Sprintf("UAF in rtPreemptSetSTW: dereferenced freed gTLS (state=%+v)", s))
 			}
 			ns := s
-			ns.preemptBit = true
-			ns.cHeldTLS = false
-			if ns.tlsSlot == extTLSPinned {
-				ns.tlsSlot = extTLSValid
+			if s.cHeldTLS {
+				ns.preemptBit = true
+				ns.cHeldTLS = false
+			}
+			if ns.tlsGate == extGatePinned {
+				ns.tlsGate = extGateActive
 			}
 			if mutant == extMutantSetSTWBeforePublishSTW {
 				ns.cPC = extCCollPublishSTW
@@ -285,9 +384,6 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 			emit(ns)
 
 		case extCCollWaitStopped:
-			// Safety check for tight-loop preemption: if F is actively running Go
-			// after STW was published and rtPreemptSetSTW finished, F MUST have
-			// preemptBit set so loop-backedge preemption can park it!
 			if s.fPC == extFRunningGo && s.cState == extCGo && !s.preemptBit {
 				recordViolation(fmt.Sprintf("missed STW preemption on active foreign callback (state=%+v)", s))
 			}
@@ -295,7 +391,7 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 				ns := s
 				ns.cPC = extCCollScanRoots
 				emit(ns)
-			} else if s.cState == extCIdle {
+			} else if s.cState == extCIdle || s.cState == extCInC {
 				ns := s
 				ns.cState = extCDetachedSTW
 				ns.cPC = extCCollScanRoots
@@ -303,11 +399,14 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 			}
 
 		case extCCollScanRoots:
-			if s.tlsSlot == extTLSPinned {
-				recordViolation(fmt.Sprintf("STW root scan observed pinned mp.tls bit (state=%+v)", s))
+			if s.tlsGate == extGatePinned {
+				recordViolation(fmt.Sprintf("STW root scan observed pinned tlsGate (state=%+v)", s))
 			}
-			if s.tlsSlot != extTLSNil && !s.tlvAlive {
+			if s.tlsPtr && !s.tlvAlive {
 				recordViolation(fmt.Sprintf("UAF in STW root scan: mp.tls non-nil after _tlv_exit freed gTLS (state=%+v)", s))
+			}
+			if s.cbDepth > 0 && !s.tlsPtr {
+				recordViolation(fmt.Sprintf("lost active outer callback TLS roots during STW scan (state=%+v)", s))
 			}
 			ns := s
 			if mutant == extMutantClearSTWAfterRelease {
@@ -319,7 +418,7 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 
 		case extCCollClearSTWLoad:
 			ns := s
-			ns.cHeldTLS = s.tlsSlot != extTLSNil
+			ns.cHeldTLS = s.tlsPtr
 			ns.cPC = extCCollClearSTWWrite
 			emit(ns)
 
@@ -357,8 +456,6 @@ func checkExtTLSModel(t *testing.T, mutant extTLSMutant) (states int, violation 
 		return len(visited), firstViolation
 	}
 
-	// Backward reachability: every reachable state must be able to reach goal
-	// (collector done AND foreign thread exited cleanly).
 	rev := make(map[extTLSState][]extTLSState, len(visited))
 	canReachGoal := make(map[extTLSState]bool, len(visited))
 	var bq []extTLSState
@@ -393,16 +490,17 @@ func TestFormalExtThreadTLSLifecycle(t *testing.T) {
 	if viol != "" {
 		t.Fatalf("clean model violated invariant: %s", viol)
 	}
-	t.Logf("Model ExtThreadTLSLifecycle: %d reachable states, 0 violations, 100%% progress", states)
+	t.Logf("Model C (ExtThreadTLSLifecycle, 2-word tlsPtr+tlsGate & nested Go->C->Go): %d reachable states, 0 violations, 100%% progress", states)
 
 	mutants := []struct {
 		name   string
 		mutant extTLSMutant
 	}{
 		{"Mutant_BaselineDarwinTlvExitUAF", extMutantBaselineLeaveTLSOnIdle},
-		{"Mutant_SetSTWWithoutPinBit", extMutantSetSTWNoPinBit},
+		{"Mutant_SetSTWWithoutPinGate", extMutantSetSTWNoPinGate},
 		{"Mutant_ClearSTWAfterReleaseSTW", extMutantClearSTWAfterRelease},
 		{"Mutant_SetSTWBeforePublishSTW", extMutantSetSTWBeforePublishSTW},
+		{"Mutant_NestedExitClearsTLS", extMutantNestedExitClearsTLS},
 	}
 	for _, tc := range mutants {
 		t.Run(tc.name, func(t *testing.T) {
