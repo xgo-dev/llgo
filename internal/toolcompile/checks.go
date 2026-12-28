@@ -3,6 +3,7 @@ package toolcompile
 import (
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/token"
 	gotypes "go/types"
 	"path"
@@ -14,7 +15,8 @@ import (
 )
 
 const (
-	goMaxChanElemBytes = 1 << 16 // Go runtime channel element limit (64 KiB)
+	goMaxChanElemBytes   = 1 << 16 // Go runtime channel element limit (64 KiB)
+	goMaxMapKeyElemBytes = 1 << 31 // Go compiler map key/element limit (2 GiB)
 )
 
 // archMaxWidth returns Go cmd/compile's MaxWidth for spec's target architecture:
@@ -84,19 +86,31 @@ func checkImportPaths(fset *token.FileSet, files []*ast.File, noLocalImports boo
 }
 
 // checkCompileDirectives enforces Go cmd/compile directive constraints beyond
-// go/types (//go:embed version & import "embed", //go:noescape on bodyless
-// funcs only, and //go:uintptrkeepalive requiring //go:nosplit on bodied funcs
-// not marked //go:uintptrescapes).
+// go/types: misplaced compiler directives, runtime-only pragmas, //go:embed
+// version & import "embed", //go:noescape on bodyless funcs only, and
+// //go:uintptrkeepalive requiring //go:nosplit on bodied funcs not marked
+// //go:uintptrescapes.
 func checkCompileDirectives(
 	fset *token.FileSet,
 	files []*ast.File,
+	fileSrcs [][]byte,
 	dirs []*directive.FileDirectives,
 	lang string,
+	scope directive.PackageScope,
 ) []Diagnostic {
 	var diags []Diagnostic
 	embedTooOld := langBefore(lang, 16)
 
 	for i, af := range files {
+		if af == nil {
+			continue
+		}
+		var src []byte
+		if i < len(fileSrcs) {
+			src = fileSrcs[i]
+		}
+		diags = append(diags, checkFileGoPragmaPlacement(fset, af, src, scope)...)
+
 		var fd *directive.FileDirectives
 		if i < len(dirs) {
 			fd = dirs[i]
@@ -165,6 +179,97 @@ func checkCompileDirectives(
 	return diags
 }
 
+func checkFileGoPragmaPlacement(
+	fset *token.FileSet,
+	af *ast.File,
+	src []byte,
+	scope directive.PackageScope,
+) []Diagnostic {
+	if fset == nil || af == nil {
+		return nil
+	}
+	tf := fset.File(af.Pos())
+	var diags []Diagnostic
+	emit := func(pos token.Pos, msg string) {
+		p := fset.Position(pos)
+		diags = append(diags, Diagnostic{
+			File:    p.Filename,
+			Line:    p.Line,
+			Col:     p.Column,
+			Message: msg,
+		})
+	}
+
+	for _, cg := range af.Comments {
+		for _, c := range cg.List {
+			if !strings.HasPrefix(c.Text, "//go:") {
+				continue
+			}
+			body := strings.TrimPrefix(c.Text, "//go:")
+			fields := strings.Fields(body)
+			if len(fields) == 0 {
+				continue
+			}
+			name := fields[0]
+			if name == "build" {
+				if c.Pos() > af.Package {
+					emit(c.Pos(), "misplaced compiler directive")
+				}
+				continue
+			}
+			if !isGoFuncPragma(name) {
+				continue
+			}
+			// Must be on a line by itself (only leading whitespace).
+			if tf != nil && len(src) > 0 && !isBlankBeforeOnLine(src, tf.Offset(c.Pos())) {
+				emit(c.Pos(), "misplaced compiler directive")
+				continue
+			}
+			// Must appear after package clause, outside any declaration body,
+			// and precede a top-level function declaration.
+			if c.Pos() < af.Package || !precedesTopLevelFunc(af, c.Pos()) {
+				emit(c.Pos(), "misplaced compiler directive")
+				continue
+			}
+			if isRuntimeOnlyGoPragma(name) && scope != directive.ScopeRuntime {
+				emit(c.Pos(), fmt.Sprintf("//go:%s only allowed in runtime", name))
+			}
+		}
+	}
+	return diags
+}
+
+func isGoFuncPragma(name string) bool {
+	switch name {
+	case "noinline", "noescape", "nosplit", "nointerface", "norace",
+		"nowritebarrier", "nowritebarrierrec", "yeswritebarrierrec",
+		"systemstack", "uintptrescapes", "uintptrkeepalive":
+		return true
+	}
+	return false
+}
+
+func isRuntimeOnlyGoPragma(name string) bool {
+	switch name {
+	case "nowritebarrier", "nowritebarrierrec", "yeswritebarrierrec", "systemstack":
+		return true
+	}
+	return false
+}
+
+func precedesTopLevelFunc(af *ast.File, pos token.Pos) bool {
+	for _, decl := range af.Decls {
+		if pos >= decl.Pos() && pos <= decl.End() {
+			return false
+		}
+		if decl.Pos() > pos {
+			_, isFunc := decl.(*ast.FuncDecl)
+			return isFunc
+		}
+	}
+	return false
+}
+
 type typeSizeOutcome struct {
 	size int64
 	ok   bool
@@ -188,12 +293,18 @@ func checkCompileTypeLimits(
 
 	var diags []Diagnostic
 	reported := make(map[token.Pos]bool)
+	reportedMsg := make(map[string]bool)
 	emit := func(pos token.Pos, msg string) {
 		if !pos.IsValid() || reported[pos] {
 			return
 		}
-		reported[pos] = true
 		p := fset.Position(pos)
+		mk := parseDiagnosticKey(p.Filename, p.Line, msg)
+		if reportedMsg[mk] {
+			return
+		}
+		reported[pos] = true
+		reportedMsg[mk] = true
 		diags = append(diags, Diagnostic{
 			File:    p.Filename,
 			Line:    p.Line,
@@ -211,6 +322,13 @@ func checkCompileTypeLimits(
 			res := memoTypeSize(sizes, u.Elem(), maxWidth, memo)
 			if !res.ok || res.size >= goMaxChanElemBytes {
 				emit(pos, "channel element type too large")
+			}
+		case *gotypes.Map:
+			if res := memoTypeSize(sizes, u.Elem(), maxWidth, memo); !res.ok || res.size >= goMaxMapKeyElemBytes {
+				emit(pos, "map element type too large")
+			}
+			if res := memoTypeSize(sizes, u.Key(), maxWidth, memo); !res.ok || res.size >= goMaxMapKeyElemBytes {
+				emit(pos, "map key type too large")
 			}
 		case *gotypes.Array:
 			if res := memoTypeSize(sizes, u, maxWidth, memo); !res.ok {
@@ -233,6 +351,10 @@ func checkCompileTypeLimits(
 					checkType(x.Pos(), obj.Type())
 				}
 			case *ast.ChanType:
+				if tv, ok := info.Types[x]; ok && tv.Type != nil {
+					checkType(x.Pos(), tv.Type)
+				}
+			case *ast.MapType:
 				if tv, ok := info.Types[x]; ok && tv.Type != nil {
 					checkType(x.Pos(), tv.Type)
 				}
@@ -380,7 +502,11 @@ func collectFileBuildVersions(fset *token.FileSet, files []*ast.File, info *goty
 			continue
 		}
 		fv := info.FileVersions[af]
-		if fv == "" || fv == defaultVer {
+		if fv == "" {
+			continue
+		}
+		explicitBV := explicitFileBuildGoVersion(af)
+		if fv == defaultVer && explicitBV != fv {
 			continue
 		}
 		if tf := fset.File(af.Pos()); tf != nil {
@@ -388,4 +514,25 @@ func collectFileBuildVersions(fset *token.FileSet, files []*ast.File, info *goty
 		}
 	}
 	return out
+}
+
+func explicitFileBuildGoVersion(af *ast.File) string {
+	if af == nil {
+		return ""
+	}
+	for _, cg := range af.Comments {
+		if cg.Pos() >= af.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if constraint.IsGoBuild(c.Text) {
+				if expr, err := constraint.Parse(c.Text); err == nil {
+					if v := constraint.GoVersion(expr); v != "" {
+						return v
+					}
+				}
+			}
+		}
+	}
+	return ""
 }

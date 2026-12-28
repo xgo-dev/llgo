@@ -340,6 +340,17 @@ func parseGoDirective(
 		})
 
 	case "cgo_ldflag":
+		rest := strings.TrimSpace(strings.TrimPrefix(body, "cgo_ldflag"))
+		arg, ok := parseSingleQuotedCgoArg(rest)
+		if !ok {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0101",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  `usage: //go:cgo_ldflag "arg"`,
+			})
+			return
+		}
 		if !scope.AllowsInternal() && !cgoGenerated {
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0103",
@@ -349,25 +360,25 @@ func parseGoDirective(
 			})
 			return
 		}
-		rest := strings.TrimSpace(strings.TrimPrefix(body, "cgo_ldflag"))
-		toks, err := parseQuotedFields(rest)
-		if err != nil || len(toks) == 0 {
-			bag.Add(diag.Diagnostic{
-				Code:     "LLGO0101",
-				Severity: diag.SeverityError,
-				Span:     spanFromPos(fset, pos),
-				Message:  "invalid //go:cgo_ldflag directive: expected at least 1 flag argument",
-			})
-			return
-		}
 		add(Directive{
 			Kind:     KindGoCgoLDFlag,
 			prefix:   PrefixGo,
 			Pos:      pos,
 			Raw:      raw,
-			Patterns: toks,
+			Patterns: []string{arg},
 		})
 	}
+}
+
+func parseSingleQuotedCgoArg(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return "", false
+	}
+	u, err := strconv.Unquote(s)
+	if err != nil {
+		return "", false
+	}
+	return u, true
 }
 
 // parseEmbedPatterns parses Go //go:embed arguments supporting unquoted tokens,

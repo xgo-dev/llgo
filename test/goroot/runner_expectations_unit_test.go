@@ -243,9 +243,7 @@ func TestObservedFailuresHaveXFailClassifications(t *testing.T) {
 		{version: "go1.27.0", platform: "wasip1/wasm", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
 		{version: "go1.27.0", platform: "windows-msvc/arm64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
 		{version: "go1.27.0", platform: "windows-msvc/386", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue4405.go", Directive: "errorcheck"}},
 		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue20789.go", Directive: "errorcheck"}},
-		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "bombad.go", Directive: "errorcheck"}},
 	}
 	for _, tt := range tests {
 		if match, _ := cfg.Match(tt.version, tt.platform, tt.tc); !match {
@@ -273,7 +271,7 @@ func TestObservedPassesDoNotHaveXFailClassifications(t *testing.T) {
 			tests = append(tests, passCase{"go1.27.0", platform, testCase{RelPath: "heapsampling.go", Directive: "run"}})
 		}
 	}
-	for _, errCase := range []string{"fixedbugs/issue4776.go", "fixedbugs/issue13266.go", "fixedbugs/bug050.go"} {
+	for _, errCase := range []string{"fixedbugs/issue4776.go", "fixedbugs/issue13266.go", "fixedbugs/bug050.go", "bombad.go", "fixedbugs/issue4405.go"} {
 		tests = append(tests, passCase{"go1.27.0", "darwin/arm64", testCase{RelPath: errCase, Directive: "errorcheck"}})
 	}
 	tests = append(tests, []passCase{

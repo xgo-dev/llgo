@@ -134,6 +134,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	astFiles := make([]*ast.File, 0, len(opts.Files))
+	fileSrcs := make([][]byte, 0, len(opts.Files))
 	fileDirs := make([]*directive.FileDirectives, 0, len(opts.Files))
 	var parseDiags []Diagnostic
 
@@ -144,25 +145,31 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		}
 		af, perr := goparser.ParseFile(fset, filePath, src, parseMode)
 		if perr != nil {
-			parseDiags = appendScannerDiagnostics(parseDiags, perr)
+			parseDiags = append(parseDiags, refineFileParseDiagnostics(src, perr)...)
 		}
 		if af != nil {
 			astFiles = append(astFiles, af)
+			fileSrcs = append(fileSrcs, src)
 			fileDirs = append(fileDirs, directive.ParseFile(fset, af, spec.GOOS, spec.GOARCH, scope))
 		}
 	}
 
+	var contParseDiags []Diagnostic
 	if len(parseDiags) > 0 {
-		if opts.ShowRawFilename {
-			attachRawLinePositions(fset, astFiles, parseDiags)
+		if len(astFiles) == len(opts.Files) && isContinuableParseDiagnostics(parseDiags) {
+			contParseDiags = normalizeContinuableParseDiagnostics(parseDiags)
+		} else {
+			if opts.ShowRawFilename {
+				attachRawLinePositions(fset, astFiles, parseDiags)
+			}
+			if opts.HaltOnErr && len(parseDiags) > 1 {
+				parseDiags = parseDiags[:1]
+			}
+			return &Result{
+				Diagnostics: parseDiags,
+				Failed:      true,
+			}, nil
 		}
-		if opts.HaltOnErr && len(parseDiags) > 1 {
-			parseDiags = parseDiags[:1]
-		}
-		return &Result{
-			Diagnostics: parseDiags,
-			Failed:      true,
-		}, nil
 	}
 
 	if len(astFiles) == 0 {
@@ -234,7 +241,14 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 			}
 			// Prior to Go 1.18, ineffectual //go:linkname directives were no-ops.
 			if ignorePre118Linkname && (strings.HasPrefix(d.Message, "link directive references undeclared") ||
-				strings.HasPrefix(d.Message, "link directive target ")) {
+				strings.HasPrefix(d.Message, "link directive target ") ||
+				d.Message == "//go:linkname must refer to declared function or variable") {
+				continue
+			}
+			// Go function-pragma placement diagnostics are reported uniformly as
+			// "misplaced compiler directive" by checkCompileDirectives below.
+			if d.Code == "LLGO0102" && strings.HasPrefix(d.Message, "//go:") &&
+				strings.HasSuffix(d.Message, " must immediately precede a function declaration") {
 				continue
 			}
 			// Avoid redundant import error when checkImportPaths already reported an
@@ -251,14 +265,25 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	diags = append(diags, checkCompileDirectives(fset, astFiles, fileDirs, explicitLang)...)
+	diags = append(diags, checkCompileDirectives(fset, astFiles, fileSrcs, fileDirs, explicitLang, scope)...)
+	if len(contParseDiags) > 0 {
+		diags = mergeContinuableParseDiagnostics(contParseDiags, diags)
+		refineMultiVarRangeDiagnostics(fset, astFiles, fileSrcs, info, tpkg, diags)
+	}
 	if tpkg != nil && len(diags) == 0 {
+		diags = append(diags, checkAnonymousInterfaceCycles(fset, astFiles, info)...)
+		diags = append(diags, checkNotInHeapTypeArgs(fset, tpkg, info)...)
+		diags = append(diags, checkPrintBuiltinArgs(fset, astFiles, info)...)
+		if hasGoExperiment(envGet("GOEXPERIMENT"), "fieldtrack") {
+			diags = append(diags, checkNoInterfaceFieldtrack(fset, astFiles, tpkg, info)...)
+		}
 		diags = append(diags, checkCompileTypeLimits(fset, astFiles, info, tpkg.Sizes(), spec)...)
 	}
 
 	if opts.Complete {
 		diags = appendCompleteBodyDiagnostics(diags, fset, astFiles, fileDirs)
 	}
+	annotateGotoBlockStart(fset, astFiles, diags)
 
 	if len(diags) > 0 || (checkErr != nil && !ignorePre118Linkname) {
 		if len(diags) == 0 && checkErr != nil {
