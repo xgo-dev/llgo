@@ -27,6 +27,9 @@ func cModelName(out *uint8, cap int32) int32
 //go:linkname cEngineOpen C.llgo_wn_engine_open
 func cEngineOpen(thresholdMilli int32) int32
 
+//go:linkname cModelDeinit C.llgo_wn_model_deinit
+func cModelDeinit()
+
 //go:linkname cChunkSamples C.llgo_wn_chunk_samples
 func cChunkSamples() int32
 
@@ -73,7 +76,23 @@ func Init(cfg Config) error {
 	if len(cfg.Model) > 31 {
 		return ErrBadValue
 	}
+	// The lock is held before the bring-up: the flash read and the core-1
+	// engine creation must not be interrupted by an idle light sleep.
+	if err := pm.HoldNoLightSleep(&noLightSleep, "wakenet"); err != nil {
+		return err
+	}
+	if err := bringUp(cfg); err != nil {
+		// Release what the failed bring-up loaded so a retry starts clean.
+		cModelDeinit()
+		modelBuf = nil
+		pm.ReleaseNoLightSleep(&noLightSleep)
+		return err
+	}
+	opened = true
+	return nil
+}
 
+func bringUp(cfg Config) error {
 	// the model partition: label "model", any data subtype (esp-sr's
 	// boards use 0x82; the lookup is label-driven)
 	part, ok, err := flash.FindPartition(flash.Default(), flash.PartTypeData, 0xff, "model")
@@ -122,8 +141,6 @@ func Init(cfg Config) error {
 	if ln > 0 && ln < int32(len(out)) {
 		model = string(out[:ln])
 	}
-	opened = true
-	pm.HoldNoLightSleep(&noLightSleep, "wakenet")
 	return nil
 }
 

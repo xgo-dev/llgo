@@ -163,9 +163,10 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/pm"
 )
 
-// noLightSleep is the NimBLE stack's pm.NoLightSleep lock, created on the
-// first successful Init and released by Deinit: the controller's timers
-// depend on the runtime clock, which is frozen in light sleep.
+// noLightSleep is the NimBLE stack's pm.NoLightSleep lock: Init takes it
+// before the blocking bring-up (and drops it again when the bring-up fails)
+// and Deinit releases it. The controller's timers depend on the runtime
+// clock, which is frozen in light sleep.
 var noLightSleep *pm.Lock
 
 // NimbleBase offsets a NimBLE host status (BLE_HS_*, ATT, HCI or L2CAP, all
@@ -1045,24 +1046,33 @@ func Init() error {
 	initSentinels()
 	sub := Subscribe(EvSync, EvReset)
 	defer sub.Close()
+	// The lock is held before the bring-up: the wait for sync blocks (gosched
+	// plus vTaskDelay), and the idle park must not enter light sleep while
+	// the controller and host task are coming up.
+	if err := pm.HoldNoLightSleep(&noLightSleep, "ble"); err != nil {
+		return err
+	}
 	if err := espErr(initHost()); err != nil {
+		pm.ReleaseNoLightSleep(&noLightSleep)
 		return err
 	}
 	for {
 		ev, err := sub.Next(InitWaitMs)
 		if err != nil {
+			pm.ReleaseNoLightSleep(&noLightSleep)
 			return ErrTimeout // no sync: the controller or the host task is stuck
 		}
 		switch ev.Kind {
 		case EvSync:
 			if ev.Status != 0 {
+				pm.ReleaseNoLightSleep(&noLightSleep)
 				return nimbleErr(ev.Status)
 			}
-			pm.HoldNoLightSleep(&noLightSleep, "ble")
 			return nil
 		case EvReset:
 			// The controller reset while the host was waiting for sync;
-			// nothing usable came up.
+			// nothing usable came up, so the lock goes again.
+			pm.ReleaseNoLightSleep(&noLightSleep)
 			return nimbleErr(StatusECONTROLLER)
 		}
 	}
@@ -1095,7 +1105,12 @@ func Deinit() error {
 		gchrs = nil
 		committed = false
 		gattBusy = false
-		pm.ReleaseNoLightSleep(&noLightSleep)
+	}
+	// The glue marks the host down before reporting its status, so the lock
+	// goes on every return: a failed deinit must not leave light sleep
+	// disabled for the rest of the run.
+	if rerr := pm.ReleaseNoLightSleep(&noLightSleep); err == nil {
+		err = rerr
 	}
 	return err
 }

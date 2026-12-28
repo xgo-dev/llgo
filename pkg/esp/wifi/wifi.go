@@ -117,11 +117,11 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/pm"
 )
 
-// noLightSleep is the WiFi driver's pm.NoLightSleep lock, created on the
-// first successful Start and released by Stop or Finish. The radio stack's
-// OSAL timers and beacon handling depend on the runtime clock, which is
-// frozen while the chip is in light sleep, so automatic light sleep stays
-// off while the driver is started.
+// noLightSleep is the WiFi driver's pm.NoLightSleep lock: Setup and Start
+// take it before the blocking bring-up (Setup drops it again when setup
+// fails) and Stop releases it. The radio stack's OSAL timers and beacon
+// handling depend on the runtime clock, which is frozen while the chip is in
+// light sleep, so automatic light sleep stays off while the driver is up.
 var noLightSleep *pm.Lock
 
 // ErrTimeout reports a bounded wifi wait that found nothing - a
@@ -428,7 +428,17 @@ func Setup() error {
 	if v := glueABI(); v != glueABIVersion {
 		return esperr.Wrap("wifi: setup", ErrGlueABI)
 	}
-	return errOf(setup())
+	// The lock is held before the bring-up: setup() blocks while the IDF
+	// event loop and the radio come up, and the idle park must not enter
+	// light sleep (freezing the runtime clock) in the middle of it.
+	if err := pm.HoldNoLightSleep(&noLightSleep, "wifi"); err != nil {
+		return esperr.Wrap("wifi: setup", err)
+	}
+	if err := errOf(setup()); err != nil {
+		pm.ReleaseNoLightSleep(&noLightSleep)
+		return err
+	}
+	return nil
 }
 
 // EventsRegister hooks the glue's event handler into WIFI_EVENT (any id)
@@ -483,8 +493,11 @@ func Start() error {
 // Start after reconfiguring.
 func Stop() error {
 	err := errOf(stop())
-	if err == nil {
-		pm.ReleaseNoLightSleep(&noLightSleep)
+	// The glue marks the stack stopped before calling the driver, so the
+	// lock goes whether or not the driver reported an error: a failed stop
+	// must not disable automatic light sleep for the rest of the run.
+	if rerr := pm.ReleaseNoLightSleep(&noLightSleep); err == nil {
+		err = rerr
 	}
 	return err
 }
@@ -1021,7 +1034,6 @@ func DefaultSTA() (string, string) {
 // UART output again.
 func Finish() {
 	finish()
-	pm.ReleaseNoLightSleep(&noLightSleep)
 }
 
 // HeapFree returns the IDF heap pool's current free bytes

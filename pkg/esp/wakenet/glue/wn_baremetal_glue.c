@@ -36,7 +36,6 @@
 #include "model_path.h"
 
 srmodel_list_t *srmodel_load(const void *root);
-void srmodel_mmap_deinit(srmodel_list_t *models);
 
 static srmodel_list_t *s_models;
 static const esp_wn_iface_t *s_iface;
@@ -161,7 +160,7 @@ int32_t llgo_wn_detect_state(void) {
 
 void llgo_wn_model_deinit(void) {
     if (s_models != NULL) {
-        srmodel_mmap_deinit(s_models);
+        srmodel_host_deinit(s_models);
         s_models = NULL;
     }
     s_iface = NULL;

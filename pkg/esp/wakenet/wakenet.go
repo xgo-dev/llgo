@@ -19,10 +19,10 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/pm"
 )
 
-// noLightSleep is the wake-word engine's pm.NoLightSleep lock, created on
-// the first successful Init and released by Close: engine calls run on HP
-// core 1 and the audio pump depends on the runtime clock, which is frozen
-// while the chip is in light sleep.
+// noLightSleep is the wake-word engine's pm.NoLightSleep lock: Init takes it
+// before the bring-up (and drops it again when the bring-up fails) and Close
+// releases it. Engine calls run on HP core 1 and the audio pump depends on
+// the runtime clock, which is frozen while the chip is in light sleep.
 var noLightSleep *pm.Lock
 
 // Model names shipped in the board's srmodels partition (esp-sr

@@ -105,9 +105,10 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/pm"
 )
 
-// noLightSleep is the Bluedroid stack's pm.NoLightSleep lock, created on the
-// first successful Init and released by Deinit: the stack's OSAL timers
-// depend on the runtime clock, which is frozen in light sleep.
+// noLightSleep is the Bluedroid stack's pm.NoLightSleep lock: Init takes it
+// before the blocking bring-up (and drops it again when the bring-up fails)
+// and Deinit releases it. The stack's timers depend on the runtime clock,
+// which is frozen in light sleep.
 var noLightSleep *pm.Lock
 
 // ---- error domain ----
@@ -551,10 +552,16 @@ func Init() error {
 	if glueABI() != glueABIVersion {
 		return ErrGlueABI
 	}
-	if err := errOf(initBT()); err != nil {
+	// The lock is held before the bring-up: initBT blocks (the bluedroid
+	// enable parks on an OS semaphore and yields), and the idle park must
+	// not enter light sleep while the stack comes up.
+	if err := pm.HoldNoLightSleep(&noLightSleep, "bt"); err != nil {
 		return err
 	}
-	pm.HoldNoLightSleep(&noLightSleep, "bt")
+	if err := errOf(initBT()); err != nil {
+		pm.ReleaseNoLightSleep(&noLightSleep)
+		return err
+	}
 	return nil
 }
 
@@ -569,8 +576,11 @@ func Deinit() error {
 		c.closed = true
 	}
 	conns = conns[:0]
-	if err == nil {
-		pm.ReleaseNoLightSleep(&noLightSleep)
+	// The glue marks the stack down before reporting its status, so the lock
+	// goes on every return: a failed teardown must not leave light sleep
+	// disabled for the rest of the run.
+	if rerr := pm.ReleaseNoLightSleep(&noLightSleep); err == nil {
+		err = rerr
 	}
 	return err
 }
