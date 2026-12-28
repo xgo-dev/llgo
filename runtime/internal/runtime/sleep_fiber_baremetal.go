@@ -50,18 +50,28 @@ var baremetalSleepers *baremetalSleeper
 // further out would alias an already-due one under the int32 comparison.
 const maxSleepCycles = 1<<31 - 1
 
-// BaremetalSleep parks the current G for at least ns, silently clamping
-// durations beyond half a wrap window to that bound (such a duration cannot
-// be expressed in the 32-bit deadline domain; TODO: loop
-// segment sleeps if durations that long ever matter). The final stretch is
-// a scheduler busy-poll: the single hart has no timer interrupt to sleep
-// on, so RunMain spins between deadline checks. With other goroutines
-// runnable they interleave normally; a lone sleeping G genuinely burns
-// cycles until its deadline.
+// BaremetalSleep parks the current G for at least ns. A duration beyond
+// half a wrap window cannot be expressed in the 32-bit deadline domain, so
+// it is slept in segments of at most maxSleepNsAt each - one segment per
+// wrap-safe deadline - and the request is never truncated. The final
+// stretch is a scheduler busy-poll: the single hart has no timer interrupt
+// to sleep on, so RunMain spins between deadline checks. With other
+// goroutines runnable they interleave normally; a lone sleeping G genuinely
+// burns cycles until its deadline.
 func BaremetalSleep(ns int64) {
-	if ns <= 0 {
-		return
+	for ns > 0 {
+		step := ns
+		if lim := maxSleepNsAt(baremetalClockRate()); step > lim {
+			step = lim
+		}
+		baremetalSleepSegment(step)
+		ns -= step
 	}
+}
+
+// baremetalSleepSegment parks the current G for one deadline-sized
+// stretch (ns <= maxSleepNsAt at the clock's rate).
+func baremetalSleepSegment(ns int64) {
 	s := sleepNodeGet()
 	if s == nil {
 		// Pool exhausted: busy-wait out the deadline instead of allocating
