@@ -9,6 +9,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/toolcompile"
+	"github.com/xgo-dev/llgo/target"
 )
 
 func TestGCFlagsParsingAndOptOverride(t *testing.T) {
@@ -67,6 +68,43 @@ func TestGCFlagsParsingAndOptOverride(t *testing.T) {
 	// `llgo test` accepts -gcflags without flag error.
 	if _, _, _, err := parseTestCLIArgs([]string{"-gcflags=all=-N -l", "-c", "."}, t.TempDir(), ioDiscard{}); err != nil {
 		t.Fatalf("parseTestCLIArgs with -gcflags failed: %v", err)
+	}
+}
+
+func TestDefaultOptLevelPolicy(t *testing.T) {
+	nativeSpec := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
+	wasmSpec := &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}
+	bareSpec := &target.Spec{GOOS: "none", GOARCH: "arm", BuildTags: []string{"baremetal"}}
+
+	var def cliFlags
+	if got := def.resolveOptLevel(nativeSpec, ""); got != build.OptOs {
+		t.Fatalf("native default opt = %v, want OptOs", got)
+	}
+	if got := def.resolveOptLevel(wasmSpec, ""); got != build.OptOz {
+		t.Fatalf("wasm default opt = %v, want OptOz", got)
+	}
+	if got := def.resolveOptLevel(bareSpec, ""); got != build.OptOz {
+		t.Fatalf("baremetal default opt = %v, want OptOz", got)
+	}
+
+	ltoFlags := cliFlags{lto: "full"}
+	if got := ltoFlags.resolveOptLevel(nativeSpec, ""); got != build.OptO2 {
+		t.Fatalf("native -lto=full default opt = %v, want OptO2", got)
+	}
+	if got := ltoFlags.resolveOptLevel(wasmSpec, ""); got != build.OptOz {
+		t.Fatalf("wasm -lto=full default opt = %v, want OptOz", got)
+	}
+
+	if got := def.resolveOptLevel(nativeSpec, "auto"); got != build.OptO2 {
+		t.Fatalf("native -pgo=auto default opt = %v, want OptO2", got)
+	}
+	if got := def.resolveOptLevel(nativeSpec, "off"); got != build.OptOs {
+		t.Fatalf("native -pgo=off default opt = %v, want OptOs", got)
+	}
+
+	explicitO0 := cliFlags{optSelected: true, optVal: build.OptO0, lto: "full"}
+	if got := explicitO0.resolveOptLevel(nativeSpec, "auto"); got != build.OptO0 {
+		t.Fatalf("explicit -O0 opt = %v, want OptO0", got)
 	}
 }
 

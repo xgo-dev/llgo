@@ -10,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/wasmworkers"
+	"github.com/xgo-dev/llgo/target"
 )
 
 type multiStringFlag []string
@@ -90,6 +91,10 @@ type cliFlags struct {
 }
 
 func (f *cliFlags) optLevel() build.OptLevel {
+	return f.resolveOptLevel(nil, strings.TrimSpace(f.pgo))
+}
+
+func (f *cliFlags) resolveOptLevel(spec *target.Spec, pgoProfile string) build.OptLevel {
 	if f.optSelected {
 		return f.optVal
 	}
@@ -104,9 +109,20 @@ func (f *cliFlags) optLevel() build.OptLevel {
 		return build.OptOs
 	case f.optOz:
 		return build.OptOz
-	default:
+	case f.optO0:
 		return build.OptO0
 	}
+	if spec != nil && (spec.IsBareMetal() || spec.IsWasm()) {
+		return build.OptOz
+	}
+	lto := strings.ToLower(strings.TrimSpace(f.lto))
+	pgoOn := pgoProfile != "" && !strings.EqualFold(pgoProfile, "off")
+	llvmPGO := strings.TrimSpace(f.llvmPGO)
+	llvmPGOOn := llvmPGO != "" && !strings.EqualFold(llvmPGO, "off")
+	if lto == "thin" || lto == "full" || pgoOn || llvmPGOOn {
+		return build.OptO2
+	}
+	return build.OptOs
 }
 
 func (f *cliFlags) bindOptFlag(fs *flag.FlagSet, field *bool, name string, level build.OptLevel, usage string) {
@@ -452,7 +468,7 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 		Target:           spec,
 		Mode:             mode,
 		CRTMode:          crtMode,
-		OptLevel:         f.optLevel(),
+		OptLevel:         f.resolveOptLevel(spec, pgoProfile),
 		LTO:              f.lto,
 		CoroMode:         coroMode,
 		GCProfile:        gcProfile,
