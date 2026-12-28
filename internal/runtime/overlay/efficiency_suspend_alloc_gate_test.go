@@ -665,7 +665,8 @@ func runEffSuspendAndAllocChecks(
 			{"main.PostSuspendStackSlice", effSuspendExpect{sites: 1, maxEntryGCPush: 1}},
 			// Unbounded atomic spin loop retains 1 cooperative preempt site.
 			{"main.UnboundedAtomicSpin", effSuspendExpect{sites: 1, maxEntryGCPush: 1, maxResGCPush: 1}},
-			{"main.MutexLockUnlock", effSuspendExpect{sites: 2, maxEntryGCPush: 1}},
+			// Mutex.Lock suspends while Mutex.Unlock is a non-suspending CAS+Semrelease.
+			{"main.MutexLockUnlock", effSuspendExpect{sites: 1, maxEntryGCPush: 1}},
 		}
 		for _, tc := range cases {
 			assertEffSuspending(t, measureEffFunc(userOut, tc.sym), tc.want)
@@ -684,7 +685,7 @@ func runEffSuspendAndAllocChecks(
 		assertEffEntryBlockClean(t, lockM)
 
 		unlockM := measureEffFunc(syncOut, "(*sync.Mutex).Unlock")
-		assertEffSuspending(t, unlockM, effSuspendExpect{sites: 1})
+		assertEffZeroSuspend(t, unlockM, 0)
 		assertEffEntryBlockClean(t, unlockM)
 
 		if intSync := stdOuts["internal/sync"]; intSync != nil {
@@ -698,11 +699,10 @@ func runEffSuspendAndAllocChecks(
 				effSuspendExpect{sites: 2, maxEntryGCPush: lockSlowEntryGP, maxResGCPush: lockSlowResGP})
 
 			iUnlock := measureEffFunc(intSync, "(*internal/sync.Mutex).Unlock")
-			assertEffSuspending(t, iUnlock, effSuspendExpect{sites: 1})
+			assertEffZeroSuspend(t, iUnlock, 0)
 			assertEffEntryBlockClean(t, iUnlock)
 
-			assertEffSuspending(t, measureEffFunc(intSync, "(*internal/sync.Mutex).unlockSlow"),
-				effSuspendExpect{sites: 1, maxEntryGCPush: 2, maxResGCPush: 1})
+			assertEffZeroSuspend(t, measureEffFunc(intSync, "(*internal/sync.Mutex).unlockSlow"), 0)
 		}
 	})
 

@@ -118,6 +118,7 @@ func (s *RawSummary) Digest() [32]byte {
 				cmp.Compare(a.SlotKey, b.SlotKey),
 				cmp.Compare(a.ConcreteMethod, b.ConcreteMethod),
 				cmp.Compare(a.Receiver, b.Receiver),
+				cmp.Compare(a.EmbeddedSlot, b.EmbeddedSlot),
 			)
 		})
 		impls = slices.Compact(impls)
@@ -126,10 +127,196 @@ func (s *RawSummary) Digest() [32]byte {
 			writeStr(bi.SlotKey)
 			writeStr(bi.ConcreteMethod)
 			writeStr(bi.Receiver)
+			writeStr(bi.EmbeddedSlot)
+		}
+	}
+	writeParamSigs := func(raw []ParamSig) {
+		if len(raw) == 0 {
+			writeU64(0)
+			return
+		}
+		items := slices.Clone(raw)
+		slices.SortFunc(items, func(a, b ParamSig) int {
+			return cmp.Or(cmp.Compare(a.ParamIdx, b.ParamIdx), cmp.Compare(a.SigKey, b.SigKey))
+		})
+		items = slices.Compact(items)
+		writeU64(uint64(len(items)))
+		for _, it := range items {
+			writeU8(it.ParamIdx)
+			writeStr(it.SigKey)
+		}
+	}
+	writeScopedFuncVals := func(raw []ScopedFuncSigTarget) {
+		if len(raw) == 0 {
+			writeU64(0)
+			return
+		}
+		items := slices.Clone(raw)
+		cmpBool := func(a, b bool) int {
+			if a == b {
+				return 0
+			}
+			if !a {
+				return -1
+			}
+			return 1
+		}
+		slices.SortFunc(items, func(a, b ScopedFuncSigTarget) int {
+			return cmp.Or(
+				cmp.Compare(a.SigKey, b.SigKey),
+				cmp.Compare(a.TargetSym, b.TargetSym),
+				cmp.Compare(a.Callee, b.Callee),
+				cmp.Compare(a.ParamIdx, b.ParamIdx),
+				cmpBool(a.ViaFactoryRet, b.ViaFactoryRet),
+			)
+		})
+		items = slices.Compact(items)
+		writeU64(uint64(len(items)))
+		for _, it := range items {
+			writeStr(it.SigKey)
+			writeStr(it.TargetSym)
+			writeStr(it.Callee)
+			writeU8(it.ParamIdx)
+			writeBool(it.ViaFactoryRet)
+		}
+	}
+	cmpStaticArg := func(x, y ParamStaticArg) int {
+		if c := cmp.Or(cmp.Compare(x.ParamIdx, y.ParamIdx), cmp.Compare(x.TargetSym, y.TargetSym)); c != 0 {
+			return c
+		}
+		if x.IsFactoryRet == y.IsFactoryRet {
+			return 0
+		}
+		if !x.IsFactoryRet {
+			return -1
+		}
+		return 1
+	}
+	writeParamIfaceCalls := func(raw []ParamIfaceCall) {
+		if len(raw) == 0 {
+			writeU64(0)
+			return
+		}
+		items := slices.Clone(raw)
+		slices.SortFunc(items, func(a, b ParamIfaceCall) int {
+			if c := cmp.Or(cmp.Compare(a.ParamIdx, b.ParamIdx), cmp.Compare(a.SlotKey, b.SlotKey)); c != 0 {
+				return c
+			}
+			if a.ViaTypeAssert == b.ViaTypeAssert {
+				return 0
+			}
+			if !a.ViaTypeAssert {
+				return -1
+			}
+			return 1
+		})
+		items = slices.Compact(items)
+		writeU64(uint64(len(items)))
+		for _, it := range items {
+			writeU8(it.ParamIdx)
+			writeStr(it.SlotKey)
+			writeBool(it.ViaTypeAssert)
+		}
+	}
+	cmpIfaceArg := func(x, y ParamIfaceArg) int {
+		return cmp.Or(
+			cmp.Compare(x.ParamIdx, y.ParamIdx),
+			cmp.Compare(x.ConcreteRecv, y.ConcreteRecv),
+			cmp.Compare(x.IfaceSetHash, y.IfaceSetHash),
+		)
+	}
+	normParamCallEdge := func(e ParamCallEdge) ParamCallEdge {
+		sa := slices.Clone(e.StaticArgs)
+		slices.SortFunc(sa, cmpStaticArg)
+		sa = slices.Compact(sa)
+		fp := slices.Clone(e.ForwardParams)
+		slices.SortFunc(fp, func(a, b ParamForward) int {
+			return cmp.Or(cmp.Compare(a.CallerParam, b.CallerParam), cmp.Compare(a.CalleeParam, b.CalleeParam))
+		})
+		fp = slices.Compact(fp)
+		ia := slices.Clone(e.IfaceArgs)
+		slices.SortFunc(ia, cmpIfaceArg)
+		ia = slices.Compact(ia)
+		return ParamCallEdge{Callee: e.Callee, StaticArgs: sa, ForwardParams: fp, IfaceArgs: ia}
+	}
+	cmpParamCallEdge := func(a, b ParamCallEdge) int {
+		if c := cmp.Compare(a.Callee, b.Callee); c != 0 {
+			return c
+		}
+		if c := slices.CompareFunc(a.StaticArgs, b.StaticArgs, cmpStaticArg); c != 0 {
+			return c
+		}
+		if c := slices.CompareFunc(a.ForwardParams, b.ForwardParams, func(x, y ParamForward) int {
+			return cmp.Or(cmp.Compare(x.CallerParam, y.CallerParam), cmp.Compare(x.CalleeParam, y.CalleeParam))
+		}); c != 0 {
+			return c
+		}
+		return slices.CompareFunc(a.IfaceArgs, b.IfaceArgs, cmpIfaceArg)
+	}
+	writeOneParamCallEdge := func(e ParamCallEdge) {
+		writeStr(e.Callee)
+		writeU64(uint64(len(e.StaticArgs)))
+		for _, sa := range e.StaticArgs {
+			writeU8(sa.ParamIdx)
+			writeStr(sa.TargetSym)
+			writeBool(sa.IsFactoryRet)
+		}
+		writeU64(uint64(len(e.ForwardParams)))
+		for _, fp := range e.ForwardParams {
+			writeU8(fp.CallerParam)
+			writeU8(fp.CalleeParam)
+		}
+		writeU64(uint64(len(e.IfaceArgs)))
+		for _, ia := range e.IfaceArgs {
+			writeU8(ia.ParamIdx)
+			writeStr(ia.ConcreteRecv)
+			writeStr(ia.IfaceSetHash)
+		}
+	}
+	writeParamCallEdges := func(raw []ParamCallEdge) {
+		if len(raw) == 0 {
+			writeU64(0)
+			return
+		}
+		edges := make([]ParamCallEdge, len(raw))
+		for i, e := range raw {
+			edges[i] = normParamCallEdge(e)
+		}
+		slices.SortFunc(edges, cmpParamCallEdge)
+		edges = slices.CompactFunc(edges, func(a, b ParamCallEdge) bool { return cmpParamCallEdge(a, b) == 0 })
+		writeU64(uint64(len(edges)))
+		for _, e := range edges {
+			writeOneParamCallEdge(e)
+		}
+	}
+	writeFactoryCallSites := func(raw []FactoryCallSite) {
+		if len(raw) == 0 {
+			writeU64(0)
+			return
+		}
+		sites := make([]FactoryCallSite, len(raw))
+		for i, s := range raw {
+			sites[i] = FactoryCallSite{
+				FactoryEdge: normParamCallEdge(s.FactoryEdge),
+				CallArgs:    normParamCallEdge(s.CallArgs),
+			}
+		}
+		cmpSite := func(a, b FactoryCallSite) int {
+			if c := cmpParamCallEdge(a.FactoryEdge, b.FactoryEdge); c != 0 {
+				return c
+			}
+			return cmpParamCallEdge(a.CallArgs, b.CallArgs)
+		}
+		slices.SortFunc(sites, cmpSite)
+		sites = slices.CompactFunc(sites, func(a, b FactoryCallSite) bool { return cmpSite(a, b) == 0 })
+		writeU64(uint64(len(sites)))
+		for _, s := range sites {
+			writeOneParamCallEdge(s.FactoryEdge)
+			writeOneParamCallEdge(s.CallArgs)
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v10\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v15\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -188,13 +375,40 @@ func (s *RawSummary) Digest() [32]byte {
 		writeStrSet(f.BoxedTypes)
 		writeStrSet(f.TypeAssertTypes)
 		writeFuncSigTargets(f.FuncValSigs)
+		writeScopedFuncVals(f.ScopedFuncValSigs)
 		writeStrSet(f.IndirectCallSigs)
+		writeU64(f.ParamCallMask)
+		writeParamSigs(f.ParamCallSigs)
+		writeParamIfaceCalls(f.ParamIfaceCalls)
+		writeParamCallEdges(f.ParamCallEdges)
+		writeStr(f.FactoryClosureSym)
+		writeU64(f.FactoryClosureParamMask)
+		writeFactoryCallSites(f.FactoryClosureCalls)
+		writeStr(f.FactoryOwnerSym)
+		writeU64(f.FactoryOwnerParamMask)
+		writeStrSet(f.WrittenUnexportedGlobals)
+		writeU64(uint64(len(f.GlobalFuncCalls)))
+		for _, gc := range f.GlobalFuncCalls {
+			writeStr(gc.GlobalSym)
+			writeStr(gc.SigKey)
+			writeOneParamCallEdge(gc.CallArgs)
+		}
+		writeU64(uint64(len(f.GlobalIfaceCalls)))
+		for _, gi := range f.GlobalIfaceCalls {
+			writeStr(gi.GlobalSym)
+			writeStr(gi.SlotKey)
+		}
 		writeBool(f.HasIndirectCall)
 		writeBool(f.LocalSuspend)
 		writeBool(f.LocalSafepoint)
 		writeBool(f.LocalMayPanic)
 		writeBool(f.HasLoop)
 		writeBool(f.LoopsNoSuspend)
+		writeBool(f.LoopsNoSuspendIfNoAtomicCall)
+		writeBool(f.LoopExitDynamic)
+		writeStrSet(f.LoopExitDirectCalls)
+		writeU64(f.LoopExitParamMask)
+		writeBool(f.HasAtomicOp)
 		writeBool(f.SuppressLoopPreempt)
 		writeBool(f.IsRoot)
 		writeBool(f.IsDecl)
@@ -268,6 +482,14 @@ func (s *RawSummary) Digest() [32]byte {
 
 	writeStrSet(s.StructTypes)
 	writeStrSet(s.TypelinkLeafTypes)
+	writeU64(uint64(len(s.ImmutableGlobals)))
+	for _, ig := range s.ImmutableGlobals {
+		writeStr(ig.Sym)
+		writeU8(uint8(ig.Kind))
+		writeBool(ig.IsIface)
+		writeStr(ig.StaticSym)
+		writeOneParamCallEdge(ig.FactoryEdge)
+	}
 	writeBool(s.HasTypelinks)
 
 	var out [32]byte

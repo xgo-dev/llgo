@@ -472,13 +472,33 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 			for _, ref := range fs.DataRefs {
 				markSym(ref)
 			}
-			for _, sl := range fs.IfaceCallSlots {
-				if sl != "" && !activeSlot[sl] {
-					activeSlot[sl] = true
-					for m := range a.liveBoxedBySlot[sl] {
+			activateSlot := func(sl string) {
+				if sl == "" || activeSlot[sl] {
+					return
+				}
+				slotStack := []string{sl}
+				for len(slotStack) > 0 {
+					cur := slotStack[len(slotStack)-1]
+					slotStack = slotStack[:len(slotStack)-1]
+					if activeSlot[cur] {
+						continue
+					}
+					activeSlot[cur] = true
+					for m := range a.liveBoxedBySlot[cur] {
 						markSym(m)
 					}
+					for emb := range a.slotDelegations[cur] {
+						if !activeSlot[emb] {
+							slotStack = append(slotStack, emb)
+						}
+					}
 				}
+			}
+			for _, sl := range fs.IfaceCallSlots {
+				activateSlot(sl)
+			}
+			for _, pic := range fs.ParamIfaceCalls {
+				activateSlot(pic.SlotKey)
 			}
 		}
 		for visHead < len(visQ) {
@@ -520,7 +540,7 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 // raw unsafe.Pointer code pointers to synthetic ABI signatures; compiler-owned
 // internal/sync HashTrieMap hash/equal hooks stay handled independently by
 // isNonSuspendingRuntimeSig even when reflect.MakeFunc is reachable.
-func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map[string]int, nodeBase int) closedFuncSigIndex {
+func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map[string]int, nodeBase int, noEsc []uint64) closedFuncSigIndex {
 	if a.opts.PluginHostOpenWorld || a.anyMissingReach || a.funcReachable["reflect.MakeFunc"] {
 		return closedFuncSigIndex{}
 	}
@@ -532,6 +552,21 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 		for _, sk := range rec.fs.IndirectCallSigs {
 			if sk != "" {
 				sigSet[sk] = struct{}{}
+			}
+		}
+		for _, ps := range rec.fs.ParamCallSigs {
+			if ps.SigKey != "" {
+				sigSet[ps.SigKey] = struct{}{}
+			}
+		}
+		for _, fc := range rec.fs.FactoryClosureCalls {
+			if fc.CallArgs.Callee != "" {
+				sigSet[fc.CallArgs.Callee] = struct{}{}
+			}
+		}
+		for _, gc := range rec.fs.GlobalFuncCalls {
+			if gc.SigKey != "" {
+				sigSet[gc.SigKey] = struct{}{}
 			}
 		}
 	}
@@ -551,21 +586,58 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 		idx.nodeID[sk] = nodeBase + i
 	}
 	seenEdge := make(map[uint64]struct{})
+	addTarget := func(sk, targetSym string) {
+		sid, needed := idx.nodeID[sk]
+		if !needed {
+			return
+		}
+		if tid, ok := funcID[targetSym]; ok {
+			ek := (uint64(sid) << 32) | uint64(uint32(tid))
+			if _, dup := seenEdge[ek]; !dup {
+				seenEdge[ek] = struct{}{}
+				idx.targets[sk] = append(idx.targets[sk], tid)
+			}
+		} else {
+			idx.unknown[sk] = true
+		}
+	}
 	for _, rec := range reachFuncs {
 		for _, fvt := range rec.fs.FuncValSigs {
-			sid, needed := idx.nodeID[fvt.SigKey]
-			if !needed {
+			addTarget(fvt.SigKey, fvt.TargetSym)
+		}
+		for _, sv := range rec.fs.ScopedFuncValSigs {
+			// Callee == "" marks a non-escaping direct OpCallIndirect/OpDeferPush
+			// target kept only so published funcSigNoSuspend/funcSigNoPanic facts
+			// stay sound for un-devirtualized indirect calls/defers.
+			if sv.Callee == "" {
 				continue
 			}
-			if tid, ok := funcID[fvt.TargetSym]; ok {
-				ek := (uint64(sid) << 32) | uint64(uint32(tid))
-				if _, dup := seenEdge[ek]; !dup {
-					seenEdge[ek] = struct{}{}
-					idx.targets[fvt.SigKey] = append(idx.targets[fvt.SigKey], tid)
+			// Promote a single-callee func arg into the global signature bucket
+			// ONLY if the callee (or factory-returned closure when ViaFactoryRet)
+			// may escape ParamIdx outside a tracked closure factory.
+			if sv.ViaFactoryRet {
+				if fid, ok := funcID[sv.Callee]; ok && sv.ParamIdx < 64 {
+					if c1 := reachFuncs[fid].fs.FactoryClosureSym; c1 != "" {
+						if c1ID, okC := funcID[c1]; okC && c1ID < len(noEsc) && noEsc[c1ID]&(1<<sv.ParamIdx) != 0 {
+							continue
+						}
+					}
 				}
-			} else {
-				idx.unknown[fvt.SigKey] = true
+				addTarget(sv.SigKey, sv.TargetSym)
+				continue
 			}
+			if cid, ok := funcID[sv.Callee]; ok {
+				if sv.ParamIdx < 64 {
+					if cid < len(noEsc) && noEsc[cid]&(1<<sv.ParamIdx) != 0 {
+						continue
+					}
+					cfs := reachFuncs[cid].fs
+					if cfs.FactoryClosureSym != "" && cfs.FactoryClosureParamMask&(1<<sv.ParamIdx) != 0 {
+						continue
+					}
+				}
+			}
+			addTarget(sv.SigKey, sv.TargetSym)
 		}
 	}
 	a.collectReachableGlobalFuncValSigs(&idx, funcID, seenEdge)

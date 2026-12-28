@@ -2,7 +2,6 @@ package goir
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -54,20 +53,11 @@ func FindIrreducibleCycleEntries(fn Func, dt *ssa.DomTree) map[ssa.BlockID]bool 
 	return irred
 }
 
-// IsAtomicOrSyncCall reports whether sym is an atomic or synchronization helper
-// whose presence inside a loop indicates potential cross-goroutine spin-waiting.
-func IsAtomicOrSyncCall(sym string) bool {
-	return sym == "runtime.GC" ||
-		strings.HasPrefix(sym, "sync/atomic.") ||
-		strings.HasPrefix(sym, "internal/runtime/atomic.") ||
-		strings.HasPrefix(sym, "(*sync/atomic.")
-}
-
 // FindSmallBoundedLoops returns the set of natural loops in fn whose preemption
 // poll may be safely elided because their total iteration work (including all
 // nested child loops) is statically proven <= MaxUnpolledSmallLoopTrips.
-// Top-level loops additionally require no atomics, blocking concurrency ops,
-// dynamic/foreign calls, or direct self-recursion inside the loop body.
+// Top-level loops additionally require no blocking concurrency ops, runtime.GC,
+// spinning atomic.Value writes, dynamic/foreign calls, or direct self-recursion.
 func FindSmallBoundedLoops(fn Func, loops []*ssa.Loop, irred map[ssa.BlockID]bool) map[*ssa.Loop]bool {
 	if len(loops) == 0 || !fn.Valid() || fn.rec.pkg == nil {
 		return nil
@@ -143,13 +133,16 @@ func topLevelSmallLoopSafe(fn Func, L *ssa.Loop) bool {
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
 			switch v.Op() {
-			case OpAtomic, OpChanSend, OpChanRecv, OpChanSelect,
+			case OpChanSend, OpChanRecv, OpChanSelect,
 				OpGoSpawn, OpCoroSuspend,
 				OpIfaceCall, OpCallIndirect, OpForeignCall:
 				return false
 			case OpCall:
 				sym := v.SymName()
-				if sym == "" || sym == selfSym || IsAtomicOrSyncCall(sym) {
+				if sym == "" || sym == selfSym || sym == "runtime.GC" {
+					return false
+				}
+				if IsAtomicCall(sym) && !isSingleStepAtomicCall(sym) {
 					return false
 				}
 			}
@@ -169,141 +162,65 @@ func LoopMaySpinOrBlock(
 	irred map[ssa.BlockID]bool,
 	maySuspendCall func(Value) bool,
 ) bool {
+	kind, _, _, _ := classifyLoopSpin(fn, dt, L, loops, irred, maySuspendCall)
+	return kind != loopSpinNone
+}
+
+func classifyLoopSpin(
+	fn Func,
+	dt *ssa.DomTree,
+	L *ssa.Loop,
+	loops []*ssa.Loop,
+	irred map[ssa.BlockID]bool,
+	maySuspendCall func(Value) bool,
+) (kind loopSpinKind, exitDynamic bool, exitDirectCalls []string, exitParamMask uint64) {
 	if L == nil || irred[L.Header] || len(L.Exits) == 0 {
-		return true
+		return loopSpinYes, false, nil, 0
 	}
 	inLoop := make(map[ssa.BlockID]bool, len(L.Blocks))
 	for _, bid := range L.Blocks {
 		inLoop[bid] = true
 	}
+	hasAtomics := false
 	for _, bid := range L.Blocks {
 		b := fn.Block(bid)
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
 			switch v.Op() {
-			case OpAtomic, OpChanSend, OpChanRecv, OpChanSelect,
+			case OpChanSend, OpChanRecv, OpChanSelect,
 				OpGoSpawn, OpCoroSuspend:
-				return true
+				return loopSpinYes, false, nil, 0
+			case OpAtomic:
+				hasAtomics = true
 			case OpCall:
-				if IsAtomicOrSyncCall(v.SymName()) {
-					return true
+				sym := v.SymName()
+				if sym == "runtime.GC" {
+					return loopSpinYes, false, nil, 0
+				}
+				if IsAtomicCall(sym) {
+					hasAtomics = true
 				}
 				if maySuspendCall != nil && maySuspendCall(v) {
-					return true
+					return loopSpinYes, false, nil, 0
 				}
 			case OpIfaceCall, OpCallIndirect, OpForeignCall:
 				if maySuspendCall != nil && maySuspendCall(v) {
-					return true
+					return loopSpinYes, false, nil, 0
 				}
 			}
 		}
 	}
-	return loopExitPollsExternalState(fn, L, loops, inLoop)
-}
 
-func loopExitPollsExternalState(fn Func, L *ssa.Loop, loops []*ssa.Loop, inLoop map[ssa.BlockID]bool) bool {
-	loopHeaders := make(map[ssa.BlockID]bool, 4)
-	loopHeaders[L.Header] = true
-	for _, other := range loops {
-		if other != L && inLoop[other.Header] {
-			loopHeaders[other.Header] = true
+	isVariant := makeLoopVariantClassifier(fn, L, loops, inLoop)
+	casVerified := false
+	if hasAtomics {
+		maySpin, isCAS := loopAtomicsMaySpin(fn, dt, L, inLoop, isVariant)
+		if maySpin {
+			return loopSpinYes, false, nil, 0
 		}
+		casVerified = isCAS
 	}
-
-	varState := make(map[ssa.ValueID]uint8) // 1=visiting/false, 2=variant, 3=invariant
-	var isVariant func(id ssa.ValueID) bool
-	isVariant = func(id ssa.ValueID) bool {
-		if id == ssa.NoValue {
-			return false
-		}
-		if st := varState[id]; st != 0 {
-			return st == 2
-		}
-		v := fn.Value(id)
-		if !inLoop[v.BlockID()] {
-			varState[id] = 3
-			return false
-		}
-		switch v.Op() {
-		case OpMapIterNext:
-			varState[id] = 2
-			return true
-		case OpPhi:
-			if loopHeaders[v.BlockID()] {
-				varState[id] = 2
-				return true
-			}
-		}
-		varState[id] = 1
-		for ai := range v.NumArgs() {
-			arg := v.Arg(ai)
-			if arg.IsMemory() {
-				continue
-			}
-			if isVariant(arg.ID()) {
-				varState[id] = 2
-				return true
-			}
-		}
-		varState[id] = 3
-		return false
-	}
-
-	hasExternalPoll := func(root ssa.ValueID) bool {
-		seen := make(map[ssa.ValueID]bool, 8)
-		stack := []ssa.ValueID{root}
-		for len(stack) > 0 {
-			curID := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if curID == ssa.NoValue || seen[curID] {
-				continue
-			}
-			seen[curID] = true
-			v := fn.Value(curID)
-			if !inLoop[v.BlockID()] {
-				continue
-			}
-			switch v.Op() {
-			case OpLoad, OpAtomic, OpCall, OpIfaceCall, OpCallIndirect, OpForeignCall:
-				return true
-			}
-			for ai := range v.NumArgs() {
-				arg := v.Arg(ai)
-				if !arg.IsMemory() {
-					stack = append(stack, arg.ID())
-				}
-			}
-		}
-		return false
-	}
-
-	coldBlks := ColdPanicBlocks(fn, ConstReachableBlocks(fn))
-	hasNormalExit := false
-	for _, ebID := range L.Exits {
-		eb := fn.Block(ebID)
-		exitsNormally := false
-		for si := range eb.NumSuccs() {
-			s := eb.Succ(si)
-			if !inLoop[s] && !coldBlks[s] {
-				exitsNormally = true
-				break
-			}
-		}
-		if !exitsNormally {
-			// Cold panic/trap guards leaving L only to unwind/abort are not
-			// normal spin-wait loop exits.
-			continue
-		}
-		hasNormalExit = true
-		if (eb.Kind() != BlockIf && eb.Kind() != BlockSwitch) || eb.NumControls() == 0 {
-			continue
-		}
-		ctrl := eb.Control(0)
-		if !isVariant(ctrl) && hasExternalPoll(ctrl) {
-			return true
-		}
-	}
-	return !hasNormalExit
+	return classifyLoopExitSpin(fn, L, inLoop, isVariant, hasAtomics, casVerified)
 }
 
 // FuncHasStackAllocPressure reports whether marking fn MaySuspend=true would
@@ -398,37 +315,75 @@ func isStringBytesConvert(v Value) bool {
 // FuncLoopsNoSuspend reports whether every reachable loop in fn can be handled
 // without coroutine suspension (either constant-unreachable, elided as small
 // statically bounded, or polled via non-suspending FlagNonBlock STW+step polls
-// because fn has stack-allocation pressure and no spin/blocking loops).
-func FuncLoopsNoSuspend(fn Func, esc LocalEscape, maySuspendCall func(Value) bool) bool {
+// because no loop may spin-wait or block).
+func FuncLoopsNoSuspend(fn Func, _ LocalEscape, maySuspendCall func(Value) bool) bool {
+	noSusp, _, _, _, _ := AnalyzeFuncLoops(fn, maySuspendCall)
+	return noSusp
+}
+
+// AnalyzeFuncLoops classifies all reachable loops in fn for summary
+// extraction and preempt poll selection:
+//   - noSuspend: every non-elided reachable loop is unconditionally non-spinning.
+//   - noSuspendIfNoAtomicCall: every non-elided loop is non-spinning provided
+//     no exit-controlling call transitively executes an atomic operation.
+//   - exitDynamic: under noSuspendIfNoAtomicCall, at least one exit depends on
+//     an interface/indirect/foreign call.
+//   - exitDirectCalls: sorted direct call symbols controlling loop exits under
+//     noSuspendIfNoAtomicCall.
+//   - exitParamMask: bit k set when a loop exit invokes OpParam(k).
+func AnalyzeFuncLoops(fn Func, maySuspendCall func(Value) bool) (
+	noSuspend bool,
+	noSuspendIfNoAtomicCall bool,
+	exitDynamic bool,
+	exitDirectCalls []string,
+	exitParamMask uint64,
+) {
 	if !fn.Valid() || !fn.IsDefined() || !fn.HasLoops() {
-		return true
+		return true, false, false, nil, 0
 	}
 	dt := fn.DomTree()
 	constReach := ConstReachableBlocks(fn)
 	irred := FindIrreducibleCycleEntries(fn, dt)
 	for h := range irred {
 		if h != 0 && constReach[h] {
-			return false
+			return false, false, false, nil, 0
 		}
 	}
 	loops := fn.Loops()
 	skip := FindSmallBoundedLoops(fn, loops, irred)
-	hasPressure := false
-	checkedPressure := false
+	needsAtomicCheck := false
+	var callSet map[string]struct{}
 	for _, L := range loops {
 		if L.Header == 0 || !constReach[L.Header] || skip[L] {
 			continue
 		}
-		if LoopMaySpinOrBlock(fn, dt, L, loops, irred, maySuspendCall) {
-			return false
-		}
-		if !checkedPressure {
-			checkedPressure = true
-			hasPressure = FuncHasStackAllocPressure(fn, esc)
-		}
-		if !hasPressure {
-			return false
+		kind, dyn, calls, pMask := classifyLoopSpin(fn, dt, L, loops, irred, maySuspendCall)
+		switch kind {
+		case loopSpinYes:
+			return false, false, false, nil, 0
+		case loopSpinNeedsNoAtomicCall:
+			needsAtomicCheck = true
+			if dyn {
+				exitDynamic = true
+			}
+			exitParamMask |= pMask
+			for _, c := range calls {
+				if callSet == nil {
+					callSet = make(map[string]struct{})
+				}
+				callSet[c] = struct{}{}
+			}
 		}
 	}
-	return true
+	if !needsAtomicCheck {
+		return true, false, false, nil, 0
+	}
+	if len(callSet) > 0 {
+		exitDirectCalls = make([]string, 0, len(callSet))
+		for c := range callSet {
+			exitDirectCalls = append(exitDirectCalls, c)
+		}
+		slices.Sort(exitDirectCalls)
+	}
+	return false, true, exitDynamic, exitDirectCalls, exitParamMask
 }

@@ -60,12 +60,12 @@ type Mixed struct {
 
 var sinkInt int
 var escPtrs []*int
-var safepointHook func()
+var SafepointHook func()
 
 //go:noinline
 func consumeAny(args ...any) int {
-	if safepointHook != nil {
-		safepointHook()
+	if SafepointHook != nil {
+		SafepointHook()
 	}
 	n := 0
 	for _, a := range args {
@@ -78,8 +78,8 @@ func consumeAny(args ...any) int {
 
 //go:noinline
 func consumePtrs(xs []*int) int {
-	if safepointHook != nil {
-		safepointHook()
+	if SafepointHook != nil {
+		SafepointHook()
 	}
 	s := 0
 	for _, p := range xs {
@@ -92,8 +92,8 @@ func consumePtrs(xs []*int) int {
 
 //go:noinline
 func consumeStrings(ss []string) int {
-	if safepointHook != nil {
-		safepointHook()
+	if SafepointHook != nil {
+		SafepointHook()
 	}
 	s := 0
 	for _, str := range ss {
@@ -104,8 +104,8 @@ func consumeStrings(ss []string) int {
 
 //go:noinline
 func consumeMixed(ms []Mixed) int {
-	if safepointHook != nil {
-		safepointHook()
+	if SafepointHook != nil {
+		SafepointHook()
 	}
 	s := 0
 	for _, m := range ms {
@@ -327,12 +327,12 @@ func Touch() {
 func TestPointerBearingStackSliceCoroSuspension(t *testing.T) {
 	const src = `package coroslice
 
-var safepointHook func()
+var SafepointHook func()
 
 //go:noinline
 func consumePtrs(xs []*int) int {
-	if safepointHook != nil {
-		safepointHook()
+	if SafepointHook != nil {
+		SafepointHook()
 	}
 	s := 0
 	for _, p := range xs {
@@ -345,8 +345,8 @@ func consumePtrs(xs []*int) int {
 
 //go:noinline
 func consumeAny(args ...any) int {
-	if safepointHook != nil {
-		safepointHook()
+	if SafepointHook != nil {
+		SafepointHook()
 	}
 	return len(args)
 }

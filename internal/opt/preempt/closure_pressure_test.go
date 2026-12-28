@@ -54,16 +54,16 @@ func buildClosureLoopPkg(t *testing.T, spinExternal bool) *goir.Package {
 }
 
 func TestClosureEnvNoEscapeStackPressurePreemptPoll(t *testing.T) {
-	// 1. Finite non-spin closure with non-escaping pointer env field gets
-	//    LoopsNoSuspend=true and FlagNonBlock poll.
+	// 1. Finite non-spin closure gets LoopsNoSuspend=true and FlagNonBlock poll
+	//    regardless of stack-allocation pressure.
 	pFinite := buildClosureLoopPkg(t, false)
 	fn := pFinite.Func("example.com/cloloop.Run$func1")
 	noEsc := goir.LocalEscape{EnvFieldNoEscapeMask: 1}
 	if !goir.FuncLoopsNoSuspend(fn, noEsc, nil) {
 		t.Fatal("finite closure with non-escaping pointer env field must satisfy FuncLoopsNoSuspend")
 	}
-	if goir.FuncLoopsNoSuspend(fn, goir.LocalEscape{EnvFieldNoEscapeMask: 0}, nil) {
-		t.Fatal("closure with escaping env field and no local allocs must NOT satisfy FuncLoopsNoSuspend")
+	if !goir.FuncLoopsNoSuspend(fn, goir.LocalEscape{EnvFieldNoEscapeMask: 0}, nil) {
+		t.Fatal("finite non-spin closure must satisfy FuncLoopsNoSuspend even without stack alloc pressure")
 	}
 
 	facts := ipa.Analyze([]*goir.RawSummary{{

@@ -6,368 +6,56 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 )
 
-// propagateCallFacts propagates MaySuspend and MaySafepoint backward along
-// DirectCalls and closed-world resolved IfaceCallSlots in O(V + E) time using
-// a flat CSR integer-indexed reverse-edge worklist. Interface slots act as
-// intermediate nodes to avoid quadratic caller-x-target expansion on
-// high-fan-in slots.
-func (a *analyzeState) propagateCallFacts() {
-	reachFuncs := make([]funcRecord, 0, len(a.funcReachable))
-	seenSym := make(map[string]bool, len(a.funcBySym))
-	for _, pkgPath := range a.sortedPkgPaths {
-		s := a.pkgByPath[pkgPath]
-		for i := range s.Funcs {
-			sym := s.Funcs[i].Sym
-			if sym == "" || seenSym[sym] {
-				continue
-			}
-			seenSym[sym] = true
-			rec := a.funcBySym[sym]
-			if a.funcReachable[sym] {
-				reachFuncs = append(reachFuncs, rec)
-			} else {
-				// Record unreachable functions with conservative unknownFuncFacts
-				// (Reachable=false, MaySuspend=true, MaySafepoint=true, IsPureLeaf=false,
-				// Escape().Known()==false). This keeps ProgramFacts.Func(sym) strictly
-				// conservative even if a caller does not check Reachable() first, while
-				// remaining completely independent of dead callees for SliceHash stability.
-				a.pf.funcs[sym] = unknownFuncFacts
-			}
-		}
-	}
-
-	numFuncs := len(reachFuncs)
-	funcID := make(map[string]int, numFuncs)
-	for i, rec := range reachFuncs {
-		funcID[rec.fs.Sym] = i
-	}
-
-	var calledSlots []string
-	if !a.opts.PluginHostOpenWorld {
-		calledSlots = make([]string, 0, len(a.slotCalled))
-		for sl := range a.slotCalled {
-			calledSlots = append(calledSlots, sl)
-		}
-		slices.Sort(calledSlots)
-	}
-	slotID := make(map[string]int, len(calledSlots))
-	for i, sl := range calledSlots {
-		slotID[sl] = numFuncs + i
-	}
-
-	funcSigIdx := a.collectClosedFuncSigs(reachFuncs, funcID, numFuncs+len(calledSlots))
-	totalNodes := numFuncs + len(calledSlots) + len(funcSigIdx.sigs)
-	maySusp := make([]bool, totalNodes)
-	maySP := make([]bool, totalNodes)
-	mayPanic := make([]bool, totalNodes)
-	revDeg := make([]int, totalNodes)
-
-	// Pass 1: seed initial monotone facts and count reverse-edge degrees for flat CSR.
-	for i, sl := range calledSlots {
-		sid := numFuncs + i
-		targets := a.sortedSlotTargets[sl]
-		if len(targets) == 0 {
-			mayPanic[sid] = true // Nil interface call panics.
-			if a.anyMissingReach {
-				maySusp[sid] = true
-				maySP[sid] = true
-			} else {
-				// Calling an interface slot with zero concrete implementations
-				// traps on nil interface dereference (safepoint, never suspends).
-				maySP[sid] = true
-			}
-			continue
-		}
-		for _, tgt := range targets {
-			if tid, ok := funcID[tgt]; ok {
-				revDeg[tid]++
-			} else {
-				// Unindexed concrete target: fall back to conservative unknownFuncFacts.
-				maySusp[sid] = true
-				maySP[sid] = true
-				mayPanic[sid] = true
-			}
-		}
-	}
-	for i, sk := range funcSigIdx.sigs {
-		sid := numFuncs + len(calledSlots) + i
-		maySP[sid] = true // Indirect calls always trap on nil or perform a call safepoint.
-		if funcSigIdx.unknown[sk] {
-			maySusp[sid] = true
-			mayPanic[sid] = true
-			continue
-		}
-		for _, tid := range funcSigIdx.targets[sk] {
-			revDeg[tid]++
-		}
-	}
-
-	for uid, rec := range reachFuncs {
-		fs := rec.fs
-		if isPureStdIntrinsic(fs.Sym) {
-			// Unconditionally lowered to a pure hardware LLVM intrinsic or
-			// non-allocating leaf routine: zero safepoint, zero panic, zero suspension.
-			continue
-		}
-		if fs.IsDecl && isArchSIMDIntrinsic(fs.Sym) {
-			if isArchSIMDMayPanic(fs.Sym) {
-				mayPanic[uid] = true
-			}
-			continue
-		}
-		isShared := a.effectiveSharedStd[rec.pkgPath]
-		s := a.pkgByPath[rec.pkgPath]
-
-		loopPoll := a.pf.loopPreemptActive && !fs.IsDecl && fs.HasLoop &&
-			!fs.SuppressLoopPreempt && !a.pkgSuppressLoopPreempt[rec.pkgPath]
-		loopPreempt := loopPoll && !fs.LoopsNoSuspend && !isPureStdIntrinsicHelper(fs.Sym)
-		susp := fs.LocalSuspend || fs.HasIndirectCall || loopPreempt
-		sp := fs.LocalSafepoint || susp || loopPoll
-		pan := fs.LocalMayPanic || fs.HasIndirectCall || s == nil || s.Reach == nil
-
-		for _, callee := range fs.DirectCalls {
-			if callee == "" || isPureStdIntrinsic(callee) {
-				continue
-			}
-			if goir.IsNoReturnTrapSym(callee) {
-				sp = true
-				if goir.IsDirectPanicTrapSym(callee) {
-					pan = true
-				}
-				continue
-			}
-			if cid, ok := funcID[callee]; ok {
-				revDeg[cid]++
-			} else if isArchSIMDIntrinsic(callee) {
-				if isArchSIMDMayPanic(callee) {
-					pan = true
-				}
-				continue
-			} else {
-				// Unknown external callee: share unknownFuncFacts fallback.
-				susp = true
-				sp = true
-				pan = true
-			}
-		}
-
-		for _, sl := range fs.IfaceCallSlots {
-			if sl == "" {
-				continue
-			}
-			if a.opts.PluginHostOpenWorld || isShared {
-				susp = true
-				sp = true
-				pan = true
-				continue
-			}
-			if sid, ok := slotID[sl]; ok {
-				revDeg[sid]++
-			} else {
-				susp = true
-				sp = true
-				pan = true
-			}
-		}
-
-		for _, sk := range fs.IndirectCallSigs {
-			if sk == "" {
-				continue
-			}
-			if isNonSuspendingRuntimeSig(fs.Sym, rec.pkgPath, sk) {
-				sp = true
-				pan = true
-				continue
-			}
-			if !funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
-				susp = true
-				sp = true
-				pan = true
-				continue
-			}
-			if sid, ok := funcSigIdx.nodeID[sk]; ok {
-				revDeg[sid]++
-			} else {
-				susp = true
-				sp = true
-				pan = true
-			}
-		}
-
-		maySusp[uid] = susp
-		maySP[uid] = sp
-		mayPanic[uid] = pan
-	}
-
-	// Build flat CSR reverse adjacency table with 2 allocations total.
-	revOff := make([]int, totalNodes+1)
-	for i := range totalNodes {
-		revOff[i+1] = revOff[i] + revDeg[i]
-	}
-	revEdges := make([]int, revOff[totalNodes])
-	cursor := make([]int, totalNodes)
-	copy(cursor, revOff[:totalNodes])
-
-	for i, sl := range calledSlots {
-		sid := numFuncs + i
-		for _, tgt := range a.sortedSlotTargets[sl] {
-			if tid, ok := funcID[tgt]; ok {
-				revEdges[cursor[tid]] = sid
-				cursor[tid]++
-			}
-		}
-	}
-	for i, sk := range funcSigIdx.sigs {
-		if funcSigIdx.unknown[sk] {
-			continue
-		}
-		sid := numFuncs + len(calledSlots) + i
-		for _, tid := range funcSigIdx.targets[sk] {
-			revEdges[cursor[tid]] = sid
-			cursor[tid]++
-		}
-	}
-	for uid, rec := range reachFuncs {
-		fs := rec.fs
-		if isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)) {
-			continue
-		}
-		isShared := a.effectiveSharedStd[rec.pkgPath]
-		for _, callee := range fs.DirectCalls {
-			if callee == "" || isPureStdIntrinsic(callee) || goir.IsNoReturnTrapSym(callee) {
-				continue
-			}
-			if cid, ok := funcID[callee]; ok {
-				revEdges[cursor[cid]] = uid
-				cursor[cid]++
-			}
-		}
-		if !a.opts.PluginHostOpenWorld && !isShared {
-			for _, sl := range fs.IfaceCallSlots {
-				if sl == "" {
-					continue
-				}
-				if sid, ok := slotID[sl]; ok {
-					revEdges[cursor[sid]] = uid
-					cursor[sid]++
-				}
-			}
-		}
-		if funcSigIdx.enabled && !isShared && rec.pkgPath != "runtime" {
-			for _, sk := range fs.IndirectCallSigs {
-				if sk == "" || isNonSuspendingRuntimeSig(fs.Sym, rec.pkgPath, sk) {
-					continue
-				}
-				if sid, ok := funcSigIdx.nodeID[sk]; ok {
-					revEdges[cursor[sid]] = uid
-					cursor[sid]++
-				}
-			}
-		}
-	}
-
-	queue := make([]int, 0, totalNodes)
-	inQueue := make([]bool, totalNodes)
-	for id := range totalNodes {
-		if maySusp[id] || maySP[id] || mayPanic[id] {
-			inQueue[id] = true
-			queue = append(queue, id)
-		}
-	}
-
-	// Each node has three monotone boolean facts (maySusp, maySP, mayPanic)
-	// that only transition false -> true, so each node is dequeued at most 3x.
-	for head := 0; head < len(queue); head++ {
-		nid := queue[head]
-		inQueue[nid] = false
-		cs, csp, cp := maySusp[nid], maySP[nid], mayPanic[nid]
-		for _, parent := range revEdges[revOff[nid]:revOff[nid+1]] {
-			os, osp, op := maySusp[parent], maySP[parent], mayPanic[parent]
-			ns := os || cs
-			nsp := osp || csp || cs
-			np := op || cp
-			if ns != os || nsp != osp || np != op {
-				maySusp[parent] = ns
-				maySP[parent] = nsp
-				mayPanic[parent] = np
-				if !inQueue[parent] {
-					inQueue[parent] = true
-					queue = append(queue, parent)
-				}
-			}
-		}
-	}
-
-	for i, sk := range funcSigIdx.sigs {
-		sid := numFuncs + len(calledSlots) + i
-		if !maySusp[sid] {
-			if a.pf.funcSigNoSuspend == nil {
-				a.pf.funcSigNoSuspend = make(map[string]bool)
-			}
-			a.pf.funcSigNoSuspend[sk] = true
-		}
-		if !mayPanic[sid] {
-			if a.pf.funcSigNoPanic == nil {
-				a.pf.funcSigNoPanic = make(map[string]bool)
-			}
-			a.pf.funcSigNoPanic[sk] = true
-		}
-	}
-
-	for uid, rec := range reachFuncs {
-		fs := rec.fs
-		sp := maySP[uid]
-		pureLeaf := !sp && (fs.IsLocallyPureLeaf() || isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)))
-		a.pf.funcs[fs.Sym] = FuncFacts{
-			reachable:         true,
-			maySuspend:        maySusp[uid],
-			maySafepoint:      sp,
-			mayPanic:          mayPanic[uid],
-			noNormalSafepoint: pureLeaf,
-			escape:            escapeSummaryFromLocal(fs.Escape),
-		}
-	}
-	a.propagateEscapeFacts(reachFuncs, funcID)
+type escapeFactsResult struct {
+	edgeSet  []bool
+	noEsc    []uint64
+	ro       []uint64
+	retAlias []uint64
+	retSlots [][]uint64
 }
 
-// propagateEscapeFacts solves cross-package parameter escape, read-only, and
+// computeEscapeFacts solves cross-package parameter escape, read-only, and
 // return-slot aliasing facts to a monotone fixed point over EscapeCallEdge
-// metadata recorded in Stage 2 summaries (zero IR decoding).
-func (a *analyzeState) propagateEscapeFacts(reachFuncs []funcRecord, funcID map[string]int) {
+// metadata recorded in package summaries (zero IR decoding). Running before
+// propagateCallFacts lets closed-world function-signature partitioning exclude
+// non-escaping ScopedFuncValSigs callbacks.
+func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[string]int) escapeFactsResult {
 	numFuncs := len(reachFuncs)
+	res := escapeFactsResult{
+		edgeSet:  make([]bool, numFuncs),
+		noEsc:    make([]uint64, numFuncs),
+		ro:       make([]uint64, numFuncs),
+		retAlias: make([]uint64, numFuncs),
+		retSlots: make([][]uint64, numFuncs),
+	}
 	if numFuncs == 0 {
-		return
+		return res
 	}
 	var edgeFuncs []int
-	noEsc := make([]uint64, numFuncs)
-	ro := make([]uint64, numFuncs)
-	retAlias := make([]uint64, numFuncs)
-	retSlots := make([][]uint64, numFuncs)
-
 	for uid, rec := range reachFuncs {
 		le := rec.fs.Escape
 		if len(le.CallEdges) > 0 {
+			res.edgeSet[uid] = true
 			edgeFuncs = append(edgeFuncs, uid)
-			noEsc[uid] = le.BaseNoEscapeMask
-			ro[uid] = le.BaseReadOnlyMask
-			retAlias[uid] = le.BaseRetAliasMask
+			res.noEsc[uid] = le.BaseNoEscapeMask
+			res.ro[uid] = le.BaseReadOnlyMask
+			res.retAlias[uid] = le.BaseRetAliasMask
 			if len(le.BaseRetSlotMasks) > 0 {
-				retSlots[uid] = slices.Clone(le.BaseRetSlotMasks)
+				res.retSlots[uid] = slices.Clone(le.BaseRetSlotMasks)
 			}
 		} else {
-			noEsc[uid] = le.NoEscapeParamMask
-			ro[uid] = le.ReadOnlyParamMask
-			retAlias[uid] = le.RetAliasParamMask
+			res.noEsc[uid] = le.NoEscapeParamMask
+			res.ro[uid] = le.ReadOnlyParamMask
+			res.retAlias[uid] = le.RetAliasParamMask
 			if len(le.RetSlotParamMasks) > 0 {
-				retSlots[uid] = slices.Clone(le.RetSlotParamMasks)
+				res.retSlots[uid] = slices.Clone(le.RetSlotParamMasks)
 			}
 		}
 	}
 	if len(edgeFuncs) == 0 {
-		return
+		return res
 	}
 
-	// Build reverse adjacency from callee -> callers with CallEdges for O(V+E) worklist.
 	revCallers := make([][]int, numFuncs)
 	inQueue := make([]bool, numFuncs)
 	queue := make([]int, 0, len(edgeFuncs))
@@ -383,12 +71,10 @@ func (a *analyzeState) propagateEscapeFacts(reachFuncs []funcRecord, funcID map[
 		}
 	}
 
-	// Monotone fixed point: noEsc and ro strictly shrink (&^=), retAlias and
-	// retSlots strictly grow (|=), guaranteeing convergence in O((V+E)*bits).
 	for head := 0; head < len(queue); head++ {
 		uid := queue[head]
 		inQueue[uid] = false
-		oldNoEsc, oldRO, oldRet := noEsc[uid], ro[uid], retAlias[uid]
+		oldNoEsc, oldRO, oldRet := res.noEsc[uid], res.ro[uid], res.retAlias[uid]
 		changed := false
 
 		for _, ce := range reachFuncs[uid].fs.Escape.CallEdges {
@@ -398,42 +84,42 @@ func (a *analyzeState) propagateEscapeFacts(reachFuncs []funcRecord, funcID map[
 					if pm == 0 {
 						continue
 					}
-					noEsc[uid] &^= pm
-					ro[uid] &^= pm
+					res.noEsc[uid] &^= pm
+					res.ro[uid] &^= pm
 				}
 				continue
 			}
-			cNoEsc, cRO, cRet := noEsc[cid], ro[cid], retAlias[cid]
+			cNoEsc, cRO, cRet := res.noEsc[cid], res.ro[cid], res.retAlias[cid]
 			for j, pm := range ce.ArgParamMasks {
 				if pm == 0 {
 					continue
 				}
 				if j >= 64 || cNoEsc&(1<<j) == 0 {
-					noEsc[uid] &^= pm
+					res.noEsc[uid] &^= pm
 				}
 				if j >= 64 || cRO&(1<<j) == 0 {
-					ro[uid] &^= pm
+					res.ro[uid] &^= pm
 				}
 				if j < 64 && cRet&(1<<j) != 0 {
 					if ce.RetEscapes {
-						noEsc[uid] &^= pm
+						res.noEsc[uid] &^= pm
 					}
 					if ce.RetMutated {
-						ro[uid] &^= pm
+						res.ro[uid] &^= pm
 					}
 					if ce.RetSlotMask != 0 {
-						retAlias[uid] |= pm
+						res.retAlias[uid] |= pm
 						m := ce.RetSlotMask
 						for r := 0; m != 0 && r < 64; r++ {
 							if m&(1<<r) != 0 {
 								m &^= 1 << r
-								if len(retSlots[uid]) <= r {
+								if len(res.retSlots[uid]) <= r {
 									grown := make([]uint64, r+1)
-									copy(grown, retSlots[uid])
-									retSlots[uid] = grown
+									copy(grown, res.retSlots[uid])
+									res.retSlots[uid] = grown
 								}
-								if retSlots[uid][r]|pm != retSlots[uid][r] {
-									retSlots[uid][r] |= pm
+								if res.retSlots[uid][r]|pm != res.retSlots[uid][r] {
+									res.retSlots[uid][r] |= pm
 									changed = true
 								}
 							}
@@ -442,7 +128,7 @@ func (a *analyzeState) propagateEscapeFacts(reachFuncs []funcRecord, funcID map[
 				}
 			}
 		}
-		if noEsc[uid] != oldNoEsc || ro[uid] != oldRO || retAlias[uid] != oldRet {
+		if res.noEsc[uid] != oldNoEsc || res.ro[uid] != oldRO || res.retAlias[uid] != oldRet {
 			changed = true
 		}
 		if changed {
@@ -454,18 +140,17 @@ func (a *analyzeState) propagateEscapeFacts(reachFuncs []funcRecord, funcID map[
 			}
 		}
 	}
+	return res
+}
 
-	for _, uid := range edgeFuncs {
-		sym := reachFuncs[uid].fs.Sym
-		ff := a.pf.funcs[sym]
-		le := reachFuncs[uid].fs.Escape
-		le.NoEscapeParamMask = noEsc[uid]
-		le.ReadOnlyParamMask = ro[uid]
-		le.RetAliasParamMask = retAlias[uid]
-		le.RetSlotParamMasks = retSlots[uid]
-		ff.escape = escapeSummaryFromLocal(le)
-		a.pf.funcs[sym] = ff
+func (r *escapeFactsResult) summaryFor(uid int, base goir.LocalEscape) EscapeSummary {
+	if uid < len(r.edgeSet) && r.edgeSet[uid] {
+		base.NoEscapeParamMask = r.noEsc[uid]
+		base.ReadOnlyParamMask = r.ro[uid]
+		base.RetAliasParamMask = r.retAlias[uid]
+		base.RetSlotParamMasks = r.retSlots[uid]
 	}
+	return escapeSummaryFromLocal(base)
 }
 
 // meetEscape computes the sound, associative, commutative, idempotent lattice
@@ -529,8 +214,20 @@ func (a *analyzeState) buildIfaceSlots() {
 		// devirtualization and closed-world interface escape specialization.
 		return
 	}
-	for sl, targets := range a.sortedSlotTargets {
-		if len(targets) == 0 {
+	slotSet := make(map[string]struct{}, len(a.sortedSlotTargets)+len(a.slotHasEmbeddedDeleg)+len(a.slotCalled))
+	for sl := range a.sortedSlotTargets {
+		slotSet[sl] = struct{}{}
+	}
+	for sl := range a.slotHasEmbeddedDeleg {
+		slotSet[sl] = struct{}{}
+	}
+	for sl := range a.slotCalled {
+		slotSet[sl] = struct{}{}
+	}
+	for sl := range slotSet {
+		targets := a.sortedSlotTargets[sl]
+		hasDeleg := a.slotHasEmbeddedDeleg[sl]
+		if len(targets) == 0 && !hasDeleg {
 			if !a.anyMissingReach {
 				// Closed-world unimplemented slot traps on nil iface without suspending.
 				a.pf.ifaceSlots[sl] = IfaceSlotFacts{noSuspend: true}
@@ -547,8 +244,8 @@ func (a *analyzeState) buildIfaceSlots() {
 				sf.biTargets = [2]string{targets[0], targets[1]}
 			}
 		}
-		anySusp := false
-		anyPanic := a.slotNoDevirt[sl]
+		anySusp := a.slotMaySusp[sl]
+		anyPanic := a.slotNoDevirt[sl] || a.slotMayPanic[sl] || hasDeleg
 		for _, tgt := range targets {
 			tf := a.pf.Func(tgt)
 			if tf.MaySuspend() {
@@ -563,11 +260,13 @@ func (a *analyzeState) buildIfaceSlots() {
 		}
 		sf.noSuspend = !anySusp
 		sf.noPanic = !anyPanic
-		esc := a.pf.Func(targets[0]).Escape()
-		for i := 1; i < len(targets) && esc.Known(); i++ {
-			esc = meetEscape(esc, a.pf.Func(targets[i]).Escape())
+		if !hasDeleg && len(targets) > 0 {
+			esc := a.pf.Func(targets[0]).Escape()
+			for i := 1; i < len(targets) && esc.Known(); i++ {
+				esc = meetEscape(esc, a.pf.Func(targets[i]).Escape())
+			}
+			sf.escape = esc
 		}
-		sf.escape = esc
 		a.pf.ifaceSlots[sl] = sf
 	}
 }
@@ -583,22 +282,13 @@ func (a *analyzeState) publishInlineCandidates() {
 			if fs.Sym == "" || !fs.InlineCandidate || !a.funcReachable[fs.Sym] {
 				continue
 			}
-			cp := fs
-			cp.DataRefs = slices.Clone(fs.DataRefs)
-			cp.DirectCalls = slices.Clone(fs.DirectCalls)
-			cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
-			cp.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
-			cp.BoxedImpls = slices.Clone(fs.BoxedImpls)
-			cp.BoxedTypes = slices.Clone(fs.BoxedTypes)
-			cp.TypeAssertTypes = slices.Clone(fs.TypeAssertTypes)
-			cp.FuncValSigs = slices.Clone(fs.FuncValSigs)
-			cp.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
-			end := len(fs.Escape.RetSlotParamMasks)
-			for end > 0 && fs.Escape.RetSlotParamMasks[end-1] == 0 {
+			cp := fs.Clone()
+			end := len(cp.Escape.RetSlotParamMasks)
+			for end > 0 && cp.Escape.RetSlotParamMasks[end-1] == 0 {
 				end--
 			}
 			if end > 0 {
-				cp.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks[:end])
+				cp.Escape.RetSlotParamMasks = cp.Escape.RetSlotParamMasks[:end]
 			} else {
 				cp.Escape.RetSlotParamMasks = nil
 			}

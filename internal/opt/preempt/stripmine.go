@@ -356,21 +356,23 @@ func isStripMineSafeOp(v goir.Value) bool {
 // stripMineState holds the synthetic blocks and SSA handles created while
 // rewriting one strip-mined loop inside rewriteFuncWithPolls.
 type stripMineState struct {
-	plan        *stripMinePlan
-	pollBlk     ssa.BlockID
-	preemptBlk  ssa.BlockID
-	stripInit   ssa.BlockID
-	addSpanBlk  ssa.BlockID
-	satJoin     ssa.BlockID
-	useSatBlk   ssa.BlockID
-	stripJoin   ssa.BlockID
-	innerHdr    ssa.BlockID
-	limitVal    ssa.ValueID
-	cntPhi      ssa.ValueID // NoValue when mode == stripModeCounted
-	innerMemPhi ssa.ValueID // NoValue when !plan.bodyMemOp
-	innerMemOut ssa.ValueID
-	innerData   []clonedDataPhi
-	outerToIn   map[ssa.ValueID]ssa.ValueID
+	plan         *stripMinePlan
+	checkBackBlk ssa.BlockID
+	pollBlk      ssa.BlockID
+	preemptBlk   ssa.BlockID
+	stripInit    ssa.BlockID
+	addSpanBlk   ssa.BlockID
+	satJoin      ssa.BlockID
+	useSatBlk    ssa.BlockID
+	stripJoin    ssa.BlockID
+	innerHdr     ssa.BlockID
+	backPhi      ssa.ValueID
+	limitVal     ssa.ValueID
+	cntPhi       ssa.ValueID // NoValue when mode == stripModeCounted
+	innerMemPhi  ssa.ValueID // NoValue when !plan.bodyMemOp
+	innerMemOut  ssa.ValueID
+	innerData    []clonedDataPhi
+	outerToIn    map[ssa.ValueID]ssa.ValueID
 }
 
 func maxIntForType(signed bool, bits int) int64 {
@@ -426,10 +428,10 @@ func emitStripMinedHeader(
 	var exitSpec goir.BlockSpec
 	exitEdgeIdx := 1
 	if origBlk.Succ(0) == pl.exitSucc {
-		exitSpec = goir.If(condID, exitNew, st.pollBlk)
+		exitSpec = goir.If(condID, exitNew, st.checkBackBlk)
 		exitEdgeIdx = 0
 	} else {
-		exitSpec = goir.If(condID, st.pollBlk, exitNew)
+		exitSpec = goir.If(condID, st.checkBackBlk, exitNew)
 		exitEdgeIdx = 1
 	}
 	se := origBlk.SuccEdge(exitEdgeIdx)
@@ -454,6 +456,9 @@ func emitStripMinedHeader(
 	fb.SetBlock(hb, exitSpec)
 	fb.SetBlockLoc(hb, origBlk.TermLoc(), origBlk.TermInlSite())
 
+	// 1b. Skip rtPreemptFlag load on initial loop entry; poll only on outer strip back-edges.
+	fb.SetBlock(st.checkBackBlk, goir.If(st.backPhi, st.pollBlk, st.stripInit))
+
 	// 2. H_poll: single relaxed atomic load of runtime.rtPreemptFlag + cold branch.
 	pollB := fb.Block(st.pollBlk)
 	flagAddr := pollB.AddOp(goir.OpGlobalAddr, pt.u32PtrID, ssa.NoValue, 0, pt.flagSym, 0)
@@ -471,13 +476,13 @@ func emitStripMinedHeader(
 	}
 	fb.SetBlock(st.preemptBlk, goir.Plain(st.stripInit))
 
-	// 4. H_stripInit: merge memory + compute overflow-proof inclusive inner limit
-	//    in saturating-add + min form so LLVM folds it to {s,u}add.sat + {s,u}min
-	//    and SCEV directly proves limit <= nLast:
+	// 4. H_stripInit: merge memory [checkBackBlk, pollBlk, preemptBlk] + compute overflow-proof
+	//    inclusive inner limit in saturating-add + min form so LLVM folds it to
+	//    {s,u}add.sat + {s,u}min and SCEV directly proves limit <= nLast:
 	//      nLast = (bound - 1) if cmpOp == OpCmpLT else bound
 	//      sat   = (ivOuter <= maxT - (stripMineChunk-1)) ? ivOuter + (stripMineChunk-1) : maxT
 	//      limit = (sat < nLast) ? sat : nLast
-	memStrip := fb.AddPhi(st.stripInit, pt.memTID, mAtomic.ID(), mPreempt.ID())
+	memStrip := fb.AddPhi(st.stripInit, pt.memTID, curMem, mAtomic.ID(), mPreempt.ID())
 	ivTID := fn.Value(pl.ivPhi).TypeID()
 	ivOuter := lookup(pl.ivPhi)
 	boundNew := lookup(pl.boundVal)

@@ -55,7 +55,7 @@ func ComputeSummary(p *Package) *RawSummary {
 	if raw.Reach != nil {
 		imports = raw.Reach.Imports
 	}
-	finalizeRawSummary(p, raw, defaultInlineCostLimit, imports, funcBoxedFn)
+	finalizeRawSummary(p, raw, defaultInlineCostLimit, imports, funcBoxedFn, nil)
 	return raw
 }
 
@@ -65,9 +65,16 @@ func finalizeRawSummary(
 	maxInlineCost int32,
 	imports []string,
 	funcBoxed func(sym string) []IfaceImpl,
+	embIfaceSets map[string][]string,
 ) {
 	boxedMethods := boxedMethodSet(raw.BoxedImpls)
 	var ifaceMethodSets map[string][]string
+	for k, v := range embIfaceSets {
+		if ifaceMethodSets == nil {
+			ifaceMethodSets = make(map[string][]string, len(embIfaceSets))
+		}
+		ifaceMethodSets[k] = v
+	}
 	for i := range p.NumFuncs() {
 		f := p.FuncAt(i)
 		if f.IsExported() {
@@ -82,6 +89,7 @@ func finalizeRawSummary(
 	raw.IfaceMethodSets = ifaceMethodSets
 	raw.TypeChildren, raw.MethodTypeChildren, raw.StructTypes, raw.TypelinkLeafTypes, raw.HasTypelinks = collectPkgTypeGraph(p, imports)
 	refinePkgLocalEscapes(p, raw.Funcs)
+	refinePkgParamAndFactories(p, raw)
 	raw.Hash = raw.Digest()
 }
 
@@ -143,11 +151,12 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 		reach.SymbolRefs = nil
 	}
 
+	embIfaceSets := make(map[string][]string)
 	raw := &RawSummary{
 		PkgPath:           b.pkg.PkgPath(),
 		Reach:             reach,
 		Funcs:             make([]FuncSummary, 0, b.pkg.NumFuncs()),
-		BoxedImpls:        b.collectBoxedImpls(),
+		BoxedImpls:        b.collectBoxedImpls(embIfaceSets),
 		HasFuncBoxedImpls: true,
 		HasCCallback:      b.hasCCallback,
 	}
@@ -155,8 +164,8 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 	directImplCache := make(map[gotypes.Type][]IfaceImpl)
 	compImplCache := make(map[gotypes.Type][]IfaceImpl)
 	finalizeRawSummary(b.pkg, raw, b.maxInlineCost, imports, func(sym string) []IfaceImpl {
-		return b.collectFuncBoxedImpls(sym, directImplCache, compImplCache)
-	})
+		return b.collectFuncBoxedImpls(sym, directImplCache, compImplCache, embIfaceSets)
+	}, embIfaceSets)
 	return raw
 }
 
@@ -233,7 +242,7 @@ func (b *pkgBuilder) analyzeInitStmt(initItem *gotypes.Initializer) InitStmtSumm
 	return stmt
 }
 
-func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
+func (b *pkgBuilder) collectBoxedImpls(embIfaceSets map[string][]string) []IfaceImpl {
 	if len(b.boxedTargets) == 0 {
 		return nil
 	}
@@ -252,12 +261,13 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 		// ANY interface (empty or non-empty) so downstream dynamic assertions such
 		// as `w.(io.StringWriter)` or `r.(flate.Reader)` never miss implementations
 		// during IPA RTA / devirtualization.
-		out = append(out, b.computeTypeBoxedImpls(concreteGoT, true)...)
+		out = append(out, b.computeTypeBoxedImpls(concreteGoT, true, embIfaceSets)...)
 	}
 	slices.SortFunc(out, func(a, c IfaceImpl) int {
 		return cmp.Or(
 			cmp.Compare(a.SlotKey, c.SlotKey),
 			cmp.Compare(a.ConcreteMethod, c.ConcreteMethod),
+			cmp.Compare(a.EmbeddedSlot, c.EmbeddedSlot),
 			cmp.Compare(a.Receiver, c.Receiver),
 		)
 	})
@@ -330,13 +340,19 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 
 	directCalls := make(map[string]struct{})
 	ifaceSlots := make(map[string]struct{})
+	plainIfaceSlots := make(map[string]bool)
 	ifaceMethodNames := make(map[string]struct{})
 	boxedTypes := make(map[string]struct{})
 	typeAssertTypes := make(map[string]struct{})
 	dataRefs := make(map[string]struct{})
 	funcValSigs := make(map[FuncSigTarget]struct{})
 	indirectCallSigs := make(map[string]struct{})
-	nonEscSpawnDefer := collectNonEscapingSpawnOrDeferVals(f)
+	var paramCallSigs []ParamSig
+	var paramIfaceCalls []ParamIfaceCall
+	var globalIfaceCalls []GlobalIfaceCall
+	var paramCallEdges []ParamCallEdge
+	var factoryClosureCalls []FactoryCallSite
+	fvClass := classifyLocalFuncVals(f)
 
 	disallowInline := false
 
@@ -363,9 +379,17 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				fs.LocalMayPanic = true
 			}
 			switch op {
+			case OpAtomic:
+				fs.HasAtomicOp = true
 			case OpCall:
 				if name := v.SymName(); name != "" {
 					directCalls[name] = struct{}{}
+					if IsAtomicCall(name) {
+						fs.HasAtomicOp = true
+					}
+					if edge, okEdge := buildParamCallEdge(p, v, ifaceMethodSets); okEdge {
+						paramCallEdges = append(paramCallEdges, edge)
+					}
 					summary.RecordReflectTypeCapRef(sym, name, &fs)
 					if name == "runtime.rtPublishLeafFrame" {
 						fs.LocalSuspend = true
@@ -387,9 +411,31 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					fs.RuntimeInit |= UsesPanic
 				}
 				if !rtcontract.IsNonSuspendingRuntimeIndirect(pkgPath, sym) {
-					if !v.HasFlag(FlagDirectCall) && v.NumArgs() > 0 {
-						if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
-							indirectCallSigs[sk] = struct{}{}
+					if v.NumArgs() > 0 {
+						calleeSym, isParam, pIdx, isNil := resolveLocalFuncVal(v.Arg(0))
+						if calleeSym != "" {
+							directCalls[calleeSym] = struct{}{}
+							if edge, okEdge := buildIndirectParamCallEdge(p, v, calleeSym, ifaceMethodSets); okEdge {
+								paramCallEdges = append(paramCallEdges, edge)
+							}
+						} else if isNil {
+							// Calling a literal nil function panics without suspending.
+						} else if !v.HasFlag(FlagDirectCall) {
+							if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
+								if isParam {
+									fs.ParamCallMask |= 1 << uint(pIdx)
+									paramCallSigs = append(paramCallSigs, ParamSig{ParamIdx: uint8(pIdx), SigKey: sk})
+								} else if fCall := unwrapSimpleCopy(v.Arg(0)); fCall.Valid() && fCall.Op() == OpCall && fCall.SymName() != "" {
+									factoryClosureCalls = append(factoryClosureCalls, FactoryCallSite{
+										FactoryEdge: buildCallEdgeAlways(p, fCall, ifaceMethodSets),
+										CallArgs:    buildIndirectCallArgsEdge(p, v, sk, ifaceMethodSets),
+									})
+								} else {
+									indirectCallSigs[sk] = struct{}{}
+								}
+							} else {
+								fs.HasIndirectCall = true
+							}
 						} else {
 							fs.HasIndirectCall = true
 						}
@@ -405,6 +451,24 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				slot, reqSlots := ifaceCallSlotInfo(v)
 				if slot != "" {
 					ifaceSlots[slot] = struct{}{}
+					if v.NumArgs() > 0 {
+						if isP, pIdx, viaTA := resolveLocalIfaceParam(v.Arg(0)); isP {
+							paramIfaceCalls = append(paramIfaceCalls, ParamIfaceCall{
+								ParamIdx:      uint8(pIdx),
+								SlotKey:       slot,
+								ViaTypeAssert: viaTA,
+							})
+						} else if gSym := resolveLocalUnexportedIfaceGlobal(v.Arg(0)); gSym != "" {
+							globalIfaceCalls = append(globalIfaceCalls, GlobalIfaceCall{
+								GlobalSym: gSym,
+								SlotKey:   slot,
+							})
+						} else {
+							plainIfaceSlots[slot] = true
+						}
+					} else {
+						plainIfaceSlots[slot] = true
+					}
 					if len(reqSlots) > 1 {
 						if *ifaceMethodSets == nil {
 							*ifaceMethodSets = make(map[string][]string)
@@ -436,7 +500,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					dataRefs[name] = struct{}{}
 					summary.RecordReflectTypeCapRef(sym, name, &fs)
 					summary.RecordReflectMethodRef(name, isReflectImpl, isReflectMetaImpl, false, &fs)
-					if !nonEscSpawnDefer[v.ID()] {
+					if !fvClass.skipGlobal[v.ID()] {
 						if sk := CanonicalFuncSigKey(v.Type()); sk != "" {
 							funcValSigs[FuncSigTarget{SigKey: sk, TargetSym: name}] = struct{}{}
 						}
@@ -450,7 +514,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					dataRefs[name] = struct{}{}
 					summary.RecordReflectTypeCapRef(sym, name, &fs)
 					summary.RecordReflectMethodRef(name, isReflectImpl, isReflectMetaImpl, false, &fs)
-					if !nonEscSpawnDefer[v.ID()] {
+					if !fvClass.skipGlobal[v.ID()] {
 						ft := v.Type()
 						if ft.IsTuple() && ft.NumTupleElems() > 0 {
 							ft = ft.TupleElem(0)
@@ -520,9 +584,28 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				if name := v.SymName(); name != "" {
 					directCalls[name] = struct{}{}
 					summary.RecordReflectTypeCapRef(sym, name, &fs)
+					for ai := 1; ai < v.NumArgs(); ai++ {
+						if !v.Arg(ai).IsMemory() {
+							ak := v.Arg(ai).Type().Kind()
+							if ak == TypeFunc || (ak == TypeInterface && v.Arg(ai).Type().NumMethods() > 0) {
+								paramCallEdges = append(paramCallEdges, ParamCallEdge{Callee: name})
+								break
+							}
+						}
+					}
 				} else if v.NumArgs() > 0 {
-					if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
-						indirectCallSigs[sk] = struct{}{}
+					calleeSym, isParam, pIdx, isNil := resolveLocalFuncVal(v.Arg(0))
+					if calleeSym != "" {
+						directCalls[calleeSym] = struct{}{}
+					} else if isNil {
+						// Deferring literal nil panics without suspending.
+					} else if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
+						if isParam {
+							fs.ParamCallMask |= 1 << uint(pIdx)
+							paramCallSigs = append(paramCallSigs, ParamSig{ParamIdx: uint8(pIdx), SigKey: sk})
+						} else {
+							indirectCallSigs[sk] = struct{}{}
+						}
 					} else {
 						fs.HasIndirectCall = true
 					}
@@ -589,10 +672,34 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	fs.TypeAssertTypes = sortedKeys(typeAssertTypes)
 	fs.DataRefs = sortedKeys(dataRefs)
 	fs.FuncValSigs = sortedFuncSigTargets(funcValSigs)
+	fs.ScopedFuncValSigs = fvClass.scoped
 	fs.IndirectCallSigs = sortedKeys(indirectCallSigs)
+	fs.ParamCallSigs = sortAndCompactParamSigs(paramCallSigs)
+	if len(paramIfaceCalls) > 0 && len(plainIfaceSlots) > 0 {
+		filtered := paramIfaceCalls[:0]
+		for _, pic := range paramIfaceCalls {
+			if !plainIfaceSlots[pic.SlotKey] {
+				filtered = append(filtered, pic)
+			}
+		}
+		paramIfaceCalls = filtered
+	}
+	if len(globalIfaceCalls) > 0 && len(plainIfaceSlots) > 0 {
+		filtered := globalIfaceCalls[:0]
+		for _, gic := range globalIfaceCalls {
+			if !plainIfaceSlots[gic.SlotKey] {
+				filtered = append(filtered, gic)
+			}
+		}
+		globalIfaceCalls = filtered
+	}
+	fs.ParamIfaceCalls = sortAndCompactParamIfaceCalls(paramIfaceCalls)
+	fs.GlobalIfaceCalls = sortAndCompactGlobalIfaceCalls(globalIfaceCalls)
+	fs.ParamCallEdges = sortAndCompactParamCallEdges(paramCallEdges)
+	fs.FactoryClosureCalls = sortAndCompactFactoryCallSites(factoryClosureCalls)
 	fs.Escape = analyzeLocalEscape(p, f, nil)
 	if fs.HasLoop && !fs.SuppressLoopPreempt {
-		fs.LoopsNoSuspend = FuncLoopsNoSuspend(f, fs.Escape, nil)
+		fs.LoopsNoSuspend, fs.LoopsNoSuspendIfNoAtomicCall, fs.LoopExitDynamic, fs.LoopExitDirectCalls, fs.LoopExitParamMask = AnalyzeFuncLoops(f, nil)
 	}
 	fs.FactoryReturnType = detectFactoryReturnType(p, f)
 	fs.InlineCost = inlineCost

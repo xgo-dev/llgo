@@ -49,6 +49,10 @@ type analyzeState struct {
 	qualSlotsByBare      map[string][]string
 	liveRecvSlots        map[string]map[string]recvSlotTarget
 	slotNoDevirt         map[string]bool
+	slotHasEmbeddedDeleg map[string]bool
+	slotDelegations      map[string]map[string]struct{}
+	slotMaySusp          map[string]bool
+	slotMayPanic         map[string]bool
 
 	allMTActivated      bool
 	methodMetaActivated bool
@@ -69,10 +73,16 @@ type analyzeState struct {
 	slotQueue      []string
 	slotHead       int
 
-	sortedSlotTargets map[string][]string
+	sortedSlotTargets     map[string][]string
+	validImmutableGlobals map[string]goir.ImmutableGlobalBinding
+	trace                 *maySuspendTrace
 }
 
 func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
+	return runAnalyzeWithTrace(summaries, opts, nil)
+}
+
+func runAnalyzeWithTrace(summaries []*goir.RawSummary, opts PlanOptions, trace *maySuspendTrace) *ProgramFacts {
 	totalFuncs := 0
 	for _, s := range summaries {
 		if s != nil {
@@ -115,8 +125,13 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 		qualSlotsByBare:        make(map[string][]string),
 		liveRecvSlots:          make(map[string]map[string]recvSlotTarget),
 		slotNoDevirt:           make(map[string]bool),
+		slotHasEmbeddedDeleg:   make(map[string]bool),
+		slotDelegations:        make(map[string]map[string]struct{}),
+		slotMaySusp:            make(map[string]bool),
+		slotMayPanic:           make(map[string]bool),
 		allMTActivated:         opts.PluginHostOpenWorld,
 		methodMetaActivated:    opts.PluginHostOpenWorld,
+		trace:                  trace,
 	}
 
 	a.indexSummaries(summaries)
@@ -665,6 +680,22 @@ func (a *analyzeState) drainWorklists() {
 			for _, sl := range fs.IfaceCallSlots {
 				a.markSlotCalled(sl)
 			}
+			for _, pic := range fs.ParamIfaceCalls {
+				a.markSlotCalled(pic.SlotKey)
+			}
+			for _, fc := range fs.FactoryClosureCalls {
+				a.markSymReachableFrom(rec.pkgPath, fc.FactoryEdge.Callee)
+				for _, sa := range fc.FactoryEdge.StaticArgs {
+					if sa.TargetSym != "" {
+						a.markSymReachableFrom(rec.pkgPath, sa.TargetSym)
+					}
+				}
+				for _, sa := range fc.CallArgs.StaticArgs {
+					if sa.TargetSym != "" {
+						a.markSymReachableFrom(rec.pkgPath, sa.TargetSym)
+					}
+				}
+			}
 		}
 
 		for a.slotHead < len(a.slotQueue) {
@@ -672,6 +703,9 @@ func (a *analyzeState) drainWorklists() {
 			a.slotHead++
 			for m := range a.liveBoxedBySlot[sl] {
 				a.markSymReachable(m)
+			}
+			for emb := range a.slotDelegations[sl] {
+				a.markSlotCalled(emb)
 			}
 		}
 	}
