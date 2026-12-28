@@ -26,6 +26,9 @@ func parseGoDirective(
 	bag *diag.Bag,
 ) {
 	body := strings.TrimPrefix(raw, "//go:")
+	if body == "" || body[0] == ' ' || body[0] == '\t' {
+		return
+	}
 	fields := strings.Fields(body)
 	if len(fields) == 0 {
 		return
@@ -371,11 +374,34 @@ func parseGoDirective(
 }
 
 func parseSingleQuotedCgoArg(s string) (string, bool) {
-	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+	if len(s) < 2 || s[0] != '"' {
 		return "", false
 	}
-	u, err := strconv.Unquote(s)
+	j := 1
+	for j < len(s) {
+		if s[j] == '\\' {
+			j += 2
+			continue
+		}
+		if s[j] == '"' {
+			break
+		}
+		j++
+	}
+	if j >= len(s) {
+		return "", false
+	}
+	u, err := strconv.Unquote(s[:j+1])
 	if err != nil {
+		return "", false
+	}
+	// Match Go's cmd/compile (and parseQuotedFields): allow stray
+	// immediately-adjacent '"' before EOF (e.g. //go:cgo_ldflag "-lm"").
+	rest := s[j+1:]
+	for len(rest) > 0 && rest[0] == '"' {
+		rest = rest[1:]
+	}
+	if rest != "" {
 		return "", false
 	}
 	return u, true

@@ -226,7 +226,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		Target:    spec,
 		GoVersion: effGoVersion,
 		Scope:     scope,
-		Importer:  imp,
+		Importer:  imp.metaImp,
 	}
 
 	tpkg, checkErr := tcfg.Check(fset, pkgPath, astFiles, fileDirs, info)
@@ -234,26 +234,37 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 	ignorePre118Linkname := langBefore(explicitLang, 18)
 
 	diags := append([]Diagnostic{}, preDiags...)
+	allTpkgErrsFiltered := false
 	if tpkg != nil {
+		totalTpkgErrs := 0
+		filteredTpkgErrs := 0
 		for _, d := range tpkg.Diagnostics() {
 			if !d.IsError() {
 				continue
 			}
+			totalTpkgErrs++
 			// Prior to Go 1.18, ineffectual //go:linkname directives were no-ops.
 			if ignorePre118Linkname && (strings.HasPrefix(d.Message, "link directive references undeclared") ||
 				strings.HasPrefix(d.Message, "link directive target ") ||
 				d.Message == "//go:linkname must refer to declared function or variable") {
+				filteredTpkgErrs++
 				continue
 			}
-			// Go function-pragma placement diagnostics are reported uniformly as
-			// "misplaced compiler directive" by checkCompileDirectives below.
+			// Go function-pragma placement diagnostics are handled by
+			// checkCompileDirectives below; preserve non-func-pragma errors
+			// such as //go:wasmimport and //go:wasmexport.
 			if d.Code == "LLGO0102" && strings.HasPrefix(d.Message, "//go:") &&
 				strings.HasSuffix(d.Message, " must immediately precede a function declaration") {
-				continue
+				pragmaName := strings.TrimSuffix(strings.TrimPrefix(d.Message, "//go:"), " must immediately precede a function declaration")
+				if isGoFuncPragma(pragmaName, true) {
+					filteredTpkgErrs++
+					continue
+				}
 			}
 			// Avoid redundant import error when checkImportPaths already reported an
 			// absolute or non-canonical import path at the same file:line.
 			if hasDiagAtLine(preDiags, d.Span.File, d.Span.Line) && strings.HasPrefix(d.Message, "could not import ") {
+				filteredTpkgErrs++
 				continue
 			}
 			diags = append(diags, Diagnostic{
@@ -263,9 +274,13 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 				Message: annotateLangVersionDiagnostic(d.Message, d.Span.File, explicitLang, fileBuildVers),
 			})
 		}
+		if totalTpkgErrs > 0 && filteredTpkgErrs == totalTpkgErrs {
+			allTpkgErrsFiltered = true
+		}
 	}
 
-	diags = append(diags, checkCompileDirectives(fset, astFiles, fileSrcs, fileDirs, explicitLang, scope)...)
+	fieldtrack := hasGoExperiment(envGet("GOEXPERIMENT"), "fieldtrack")
+	diags = append(diags, checkCompileDirectives(fset, astFiles, fileSrcs, fileDirs, explicitLang, scope, fieldtrack)...)
 	if len(contParseDiags) > 0 {
 		diags = mergeContinuableParseDiagnostics(contParseDiags, diags)
 		refineMultiVarRangeDiagnostics(fset, astFiles, fileSrcs, info, tpkg, diags)
@@ -274,7 +289,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		diags = append(diags, checkAnonymousInterfaceCycles(fset, astFiles, info)...)
 		diags = append(diags, checkNotInHeapTypeArgs(fset, tpkg, info)...)
 		diags = append(diags, checkPrintBuiltinArgs(fset, astFiles, info)...)
-		if hasGoExperiment(envGet("GOEXPERIMENT"), "fieldtrack") {
+		if fieldtrack {
 			diags = append(diags, checkNoInterfaceFieldtrack(fset, astFiles, tpkg, info)...)
 		}
 		diags = append(diags, checkCompileTypeLimits(fset, astFiles, info, tpkg.Sizes(), spec)...)
@@ -285,7 +300,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 	}
 	annotateGotoBlockStart(fset, astFiles, diags)
 
-	if len(diags) > 0 || (checkErr != nil && !ignorePre118Linkname) {
+	if len(diags) > 0 || (checkErr != nil && !allTpkgErrsFiltered) {
 		if len(diags) == 0 && checkErr != nil {
 			diags = append(diags, Diagnostic{Message: checkErr.Error()})
 		}
@@ -317,7 +332,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 }
 
 func compileScope(pkgPath string, std, compilingRT bool) directive.PackageScope {
-	if compilingRT || pkgPath == "runtime" || strings.HasPrefix(pkgPath, "runtime/internal/") || strings.HasPrefix(pkgPath, "internal/runtime/") {
+	if compilingRT || (std && isStdRuntimePkg(pkgPath)) {
 		return directive.ScopeRuntime
 	}
 	if std {

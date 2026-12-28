@@ -125,8 +125,7 @@ func (imp *importer) importGorootPkg(stdPath, stdDir string, scope directive.Pac
 	if imp.diskCache != nil {
 		if ref, hit, gerr := imp.diskCache.Get(actionID); gerr == nil && hit {
 			if data, rerr := os.ReadFile(ref.Path); rerr == nil && bytes.HasPrefix(data, llgoExportMagic) {
-				exImp := types.ImporterFromExportData(map[string][]byte{stdPath: data}, imp)
-				if p, ierr := exImp.Import(stdPath); ierr == nil && p != nil {
+				if p, ierr := imp.metaImp.ImportExportData(stdPath, data); ierr == nil && p != nil {
 					return p, nil
 				}
 			}
@@ -137,6 +136,7 @@ func (imp *importer) importGorootPkg(stdPath, stdDir string, scope directive.Pac
 	if err != nil {
 		return nil, err
 	}
+	imp.metaImp.RegisterPackage(tpkg)
 	if imp.diskCache != nil {
 		_, _ = imp.diskCache.PutBytes(actionID, tpkg.ExportData())
 	}
@@ -166,6 +166,7 @@ func (imp *importer) importFromSourceDir(
 	if err != nil {
 		return nil, err
 	}
+	imp.metaImp.RegisterPackage(tpkg)
 	return tpkg.GoPackage(), nil
 }
 
@@ -197,7 +198,7 @@ func (imp *importer) checkSourceFiles(
 	tcfg := &types.Config{
 		Target:   imp.spec,
 		Scope:    scope,
-		Importer: imp,
+		Importer: imp.metaImp,
 	}
 	return tcfg.Check(fset, pkgPath, astFiles, fileDirs, nil)
 }

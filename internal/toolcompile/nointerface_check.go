@@ -31,7 +31,8 @@ func hasGoExperiment(goExperiment, expName string) bool {
 }
 
 // checkNoInterfaceFieldtrack enforces //go:nointerface method restrictions on
-// interface conversions and generic constraints when GOEXPERIMENT=fieldtrack is set.
+// interface conversions, type assertions, and generic constraints when
+// GOEXPERIMENT=fieldtrack is set.
 func checkNoInterfaceFieldtrack(
 	fset *token.FileSet,
 	files []*ast.File,
@@ -165,35 +166,25 @@ func checkNoInterfaceFieldtrack(
 					}
 				}
 			case *ast.AssignStmt:
-				if x.Tok == token.ASSIGN && len(x.Lhs) == len(x.Rhs) {
-					for i := range x.Lhs {
-						ltv, lok := info.Types[x.Lhs[i]]
-						rtv, rok := info.Types[x.Rhs[i]]
-						if lok && rok {
-							checkConv(x.Rhs[i].Pos(), rtv.Type, ltv.Type)
-						}
-					}
-				}
+				checkAssignNoInterface(x, info, checkConv)
 			case *ast.ValueSpec:
-				if x.Type != nil {
-					if dstTV, ok := info.Types[x.Type]; ok && len(x.Values) == len(x.Names) {
-						for _, val := range x.Values {
-							if vtv, ok := info.Types[val]; ok {
-								checkConv(val.Pos(), vtv.Type, dstTV.Type)
-							}
-						}
-					}
-				}
+				checkValueSpecNoInterface(x, info, checkConv)
 			case *ast.ReturnStmt:
 				if len(resultStack) > 0 {
-					if res := resultStack[len(resultStack)-1]; res != nil && len(x.Results) == res.Len() {
-						for i, expr := range x.Results {
-							if tv, ok := info.Types[expr]; ok {
-								checkConv(expr.Pos(), tv.Type, res.At(i).Type())
-							}
-						}
+					checkReturnNoInterface(x, resultStack[len(resultStack)-1], info, checkConv)
+				}
+			case *ast.CompositeLit:
+				checkCompositeLitNoInterface(x, info, checkConv)
+			case *ast.TypeAssertExpr:
+				if x.Type != nil {
+					xTV, xOK := info.Types[x.X]
+					tTV, tOK := info.Types[x.Type]
+					if xOK && tOK {
+						checkConv(x.Pos(), tTV.Type, xTV.Type)
 					}
 				}
+			case *ast.TypeSwitchStmt:
+				checkTypeSwitchNoInterface(x, info, checkConv)
 			case *ast.SendStmt:
 				if chTV, ok := info.Types[x.Chan]; ok && chTV.Type != nil {
 					if ch, ok := gotypes.Unalias(chTV.Type).Underlying().(*gotypes.Chan); ok {
@@ -216,6 +207,218 @@ func checkNoInterfaceFieldtrack(
 	return diags
 }
 
+func checkAssignNoInterface(
+	x *ast.AssignStmt,
+	info *gotypes.Info,
+	checkConv func(pos token.Pos, src, dst gotypes.Type),
+) {
+	if x.Tok != token.ASSIGN && x.Tok != token.DEFINE {
+		return
+	}
+	lhsType := func(expr ast.Expr) (gotypes.Type, bool) {
+		if x.Tok == token.DEFINE {
+			id, ok := expr.(*ast.Ident)
+			if !ok || id.Name == "_" || info.Defs[id] != nil {
+				return nil, false
+			}
+			if obj := info.Uses[id]; obj != nil && obj.Type() != nil {
+				return obj.Type(), true
+			}
+			return nil, false
+		}
+		if tv, ok := info.Types[expr]; ok && tv.Type != nil {
+			return tv.Type, true
+		}
+		return nil, false
+	}
+	if len(x.Rhs) == 1 && len(x.Lhs) > 1 {
+		if rtv, ok := info.Types[x.Rhs[0]]; ok {
+			if tup, ok := rtv.Type.(*gotypes.Tuple); ok && tup.Len() == len(x.Lhs) {
+				for i := range x.Lhs {
+					if lt, ok := lhsType(x.Lhs[i]); ok {
+						checkConv(x.Rhs[0].Pos(), tup.At(i).Type(), lt)
+					}
+				}
+			}
+		}
+		return
+	}
+	if len(x.Lhs) == len(x.Rhs) {
+		for i := range x.Lhs {
+			lt, lok := lhsType(x.Lhs[i])
+			rtv, rok := info.Types[x.Rhs[i]]
+			if lok && rok {
+				checkConv(x.Rhs[i].Pos(), rtv.Type, lt)
+			}
+		}
+	}
+}
+
+func checkValueSpecNoInterface(
+	x *ast.ValueSpec,
+	info *gotypes.Info,
+	checkConv func(pos token.Pos, src, dst gotypes.Type),
+) {
+	if x.Type == nil {
+		return
+	}
+	dstTV, ok := info.Types[x.Type]
+	if !ok || dstTV.Type == nil {
+		return
+	}
+	if len(x.Values) == 1 && len(x.Names) > 1 {
+		if vtv, ok := info.Types[x.Values[0]]; ok {
+			if tup, ok := vtv.Type.(*gotypes.Tuple); ok && tup.Len() == len(x.Names) {
+				for i := range tup.Len() {
+					checkConv(x.Values[0].Pos(), tup.At(i).Type(), dstTV.Type)
+				}
+			}
+		}
+		return
+	}
+	for _, val := range x.Values {
+		if vtv, ok := info.Types[val]; ok {
+			checkConv(val.Pos(), vtv.Type, dstTV.Type)
+		}
+	}
+}
+
+func checkReturnNoInterface(
+	x *ast.ReturnStmt,
+	res *gotypes.Tuple,
+	info *gotypes.Info,
+	checkConv func(pos token.Pos, src, dst gotypes.Type),
+) {
+	if res == nil || res.Len() == 0 {
+		return
+	}
+	if len(x.Results) == 1 && res.Len() > 1 {
+		if tv, ok := info.Types[x.Results[0]]; ok {
+			if tup, ok := tv.Type.(*gotypes.Tuple); ok && tup.Len() == res.Len() {
+				for i := range tup.Len() {
+					checkConv(x.Results[0].Pos(), tup.At(i).Type(), res.At(i).Type())
+				}
+			}
+		}
+		return
+	}
+	if len(x.Results) == res.Len() {
+		for i, expr := range x.Results {
+			if tv, ok := info.Types[expr]; ok {
+				checkConv(expr.Pos(), tv.Type, res.At(i).Type())
+			}
+		}
+	}
+}
+
+func checkCompositeLitNoInterface(
+	x *ast.CompositeLit,
+	info *gotypes.Info,
+	checkConv func(pos token.Pos, src, dst gotypes.Type),
+) {
+	litTV, ok := info.Types[x]
+	if !ok || litTV.Type == nil {
+		return
+	}
+	switch u := gotypes.Unalias(litTV.Type).Underlying().(type) {
+	case *gotypes.Slice:
+		for _, elt := range x.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				elt = kv.Value
+			}
+			if tv, ok := info.Types[elt]; ok {
+				checkConv(elt.Pos(), tv.Type, u.Elem())
+			}
+		}
+	case *gotypes.Array:
+		for _, elt := range x.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				elt = kv.Value
+			}
+			if tv, ok := info.Types[elt]; ok {
+				checkConv(elt.Pos(), tv.Type, u.Elem())
+			}
+		}
+	case *gotypes.Map:
+		for _, elt := range x.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			if ktv, ok := info.Types[kv.Key]; ok {
+				checkConv(kv.Key.Pos(), ktv.Type, u.Key())
+			}
+			if vtv, ok := info.Types[kv.Value]; ok {
+				checkConv(kv.Value.Pos(), vtv.Type, u.Elem())
+			}
+		}
+	case *gotypes.Struct:
+		for i, elt := range x.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				var fieldType gotypes.Type
+				if id, ok := kv.Key.(*ast.Ident); ok {
+					if obj := info.Uses[id]; obj != nil {
+						fieldType = obj.Type()
+					} else {
+						for fi := range u.NumFields() {
+							if u.Field(fi).Name() == id.Name {
+								fieldType = u.Field(fi).Type()
+								break
+							}
+						}
+					}
+				}
+				if fieldType != nil {
+					if vtv, ok := info.Types[kv.Value]; ok {
+						checkConv(kv.Value.Pos(), vtv.Type, fieldType)
+					}
+				}
+			} else if i < u.NumFields() {
+				if vtv, ok := info.Types[elt]; ok {
+					checkConv(elt.Pos(), vtv.Type, u.Field(i).Type())
+				}
+			}
+		}
+	}
+}
+
+func checkTypeSwitchNoInterface(
+	x *ast.TypeSwitchStmt,
+	info *gotypes.Info,
+	checkConv func(pos token.Pos, src, dst gotypes.Type),
+) {
+	if x.Body == nil {
+		return
+	}
+	var ta *ast.TypeAssertExpr
+	switch g := x.Assign.(type) {
+	case *ast.ExprStmt:
+		ta, _ = g.X.(*ast.TypeAssertExpr)
+	case *ast.AssignStmt:
+		if len(g.Rhs) == 1 {
+			ta, _ = g.Rhs[0].(*ast.TypeAssertExpr)
+		}
+	}
+	if ta == nil {
+		return
+	}
+	xTV, ok := info.Types[ta.X]
+	if !ok || xTV.Type == nil {
+		return
+	}
+	for _, stmt := range x.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		for _, expr := range cc.List {
+			if tv, ok := info.Types[expr]; ok && tv.IsType() {
+				checkConv(expr.Pos(), tv.Type, xTV.Type)
+			}
+		}
+	}
+}
+
 func checkCallArgsNoInterface(
 	call *ast.CallExpr,
 	sig *gotypes.Signature,
@@ -232,9 +435,9 @@ func checkCallArgsNoInterface(
 				for i := range tup.Len() {
 					checkConv(call.Args[0].Pos(), tup.At(i).Type(), params.At(i).Type())
 				}
+				return
 			}
 		}
-		return
 	}
 	for i, arg := range call.Args {
 		tv, ok := info.Types[arg]
@@ -268,7 +471,12 @@ func instanceTypeParams(obj gotypes.Object) *gotypes.TypeParamList {
 			return sig.TypeParams()
 		}
 	case *gotypes.TypeName:
-		if named, ok := gotypes.Unalias(o.Type()).(*gotypes.Named); ok {
+		// Check *gotypes.Alias before unaliasing so generic aliases retain their
+		// own type parameter list and constraint order.
+		if alias, ok := o.Type().(*gotypes.Alias); ok {
+			return alias.TypeParams()
+		}
+		if named, ok := o.Type().(*gotypes.Named); ok {
 			return named.TypeParams()
 		}
 	}

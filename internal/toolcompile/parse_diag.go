@@ -105,7 +105,9 @@ func refineScannerErrorList(src []byte, rawErrs scanner.ErrorList) []Diagnostic 
 	}
 	seen := make(map[dedupKey]bool, len(rawErrs))
 	lexicalLines := make(map[fileLineKey]bool)
+	unterminatedLitLines := make(map[fileLineKey]bool)
 	entries := make([]scanner.Error, 0, len(rawErrs))
+	hasNonEOFParserErr := false
 
 	for _, e := range rawErrs {
 		if e == nil {
@@ -118,28 +120,32 @@ func refineScannerErrorList(src []byte, rawErrs scanner.ErrorList) []Diagnostic 
 		seen[k] = true
 
 		refined, isLex := refineLexicalError(src, e.Pos.Offset, e.Msg)
+		fl := fileLineKey{file: e.Pos.Filename, line: e.Pos.Line}
 		if isLex {
-			lexicalLines[fileLineKey{file: e.Pos.Filename, line: e.Pos.Line}] = true
+			lexicalLines[fl] = true
+			if isUnterminatedLiteralError(e.Msg) {
+				unterminatedLitLines[fl] = true
+			}
+		} else if !isParserEOFCascade(src, *e) {
+			hasNonEOFParserErr = true
 		}
 		entries = append(entries, scanner.Error{Pos: e.Pos, Msg: refined})
 	}
 
 	// Pass 2: drop same-line `found 'ILLEGAL'` parser cascades after a lexical error.
 	filtered := make([]scanner.Error, 0, len(entries))
-	hasNonEOF := false
 	for _, e := range entries {
 		if lexicalLines[fileLineKey{file: e.Pos.Filename, line: e.Pos.Line}] && strings.Contains(e.Msg, "found 'ILLEGAL'") {
 			continue
-		}
-		if !isParserEOFCascade(src, e) {
-			hasNonEOF = true
 		}
 		filtered = append(filtered, e)
 	}
 
 	// Pass 3: suppress follow-up EOF unwind diagnostics when an earlier non-EOF
-	// error exists; if only EOF errors exist, keep the primary closing-delimiter one.
-	if hasNonEOF {
+	// parser error ran recovery or an unterminated literal consumed EOF; when
+	// independent EOF errors remain (e.g. terminated lexical error followed by
+	// an unclosed block), preserve non-EOF errors plus the single primary EOF.
+	if hasNonEOFParserErr {
 		kept := filtered[:0]
 		for _, e := range filtered {
 			if isParserEOFCascade(src, e) {
@@ -148,9 +154,22 @@ func refineScannerErrorList(src []byte, rawErrs scanner.ErrorList) []Diagnostic 
 			kept = append(kept, e)
 		}
 		filtered = kept
-	} else if len(filtered) > 1 {
-		primary := pickPrimaryEOFError(filtered)
-		filtered = []scanner.Error{primary}
+	} else {
+		var nonEOF []scanner.Error
+		var eofErrs []scanner.Error
+		for _, e := range filtered {
+			if isParserEOFCascade(src, e) {
+				if !unterminatedLitLines[fileLineKey{file: e.Pos.Filename, line: e.Pos.Line}] {
+					eofErrs = append(eofErrs, e)
+				}
+				continue
+			}
+			nonEOF = append(nonEOF, e)
+		}
+		if len(eofErrs) > 0 {
+			nonEOF = append(nonEOF, pickPrimaryEOFError(eofErrs))
+		}
+		filtered = nonEOF
 	}
 
 	// Pass 4: suppress known same-line go/parser recovery follow-ons under AllErrors
@@ -174,6 +193,13 @@ func refineScannerErrorList(src []byte, rawErrs scanner.ErrorList) []Diagnostic 
 		})
 	}
 	return out
+}
+
+func isUnterminatedLiteralError(msg string) bool {
+	return msg == "string literal not terminated" ||
+		msg == "rune literal not terminated" ||
+		msg == "raw string literal not terminated" ||
+		msg == "comment not terminated"
 }
 
 func isParserEOFCascade(src []byte, e scanner.Error) bool {
@@ -474,30 +500,46 @@ func lineBounds(src []byte, offset int) (start, end int) {
 	return start, end
 }
 
-func scanLineTokens(line []byte) []struct {
+type scannedTok struct {
 	tok token.Token
 	lit string
 	off int
-} {
+}
+
+func scanFirstTokens(data []byte, limit int) []scannedTok {
+	if len(data) == 0 || limit <= 0 {
+		return nil
+	}
+	fset := token.NewFileSet()
+	tf := fset.AddFile("", 1, len(data))
+	var sc scanner.Scanner
+	sc.Init(tf, data, func(token.Position, string) {}, 0)
+	out := make([]scannedTok, 0, min(limit, 8))
+	for len(out) < limit {
+		pos, tok, lit := sc.Scan()
+		if tok == token.EOF {
+			break
+		}
+		out = append(out, scannedTok{tok: tok, lit: lit, off: tf.Offset(pos)})
+	}
+	return out
+}
+
+func scanLineTokens(line []byte) []scannedTok {
+	if len(line) == 0 {
+		return nil
+	}
 	fset := token.NewFileSet()
 	tf := fset.AddFile("", 1, len(line))
 	var sc scanner.Scanner
 	sc.Init(tf, line, func(token.Position, string) {}, 0)
-	var out []struct {
-		tok token.Token
-		lit string
-		off int
-	}
+	var out []scannedTok
 	for {
 		pos, tok, lit := sc.Scan()
 		if tok == token.EOF {
 			break
 		}
-		out = append(out, struct {
-			tok token.Token
-			lit string
-			off int
-		}{tok: tok, lit: lit, off: tf.Offset(pos)})
+		out = append(out, scannedTok{tok: tok, lit: lit, off: tf.Offset(pos)})
 	}
 	return out
 }
@@ -506,7 +548,7 @@ func scanTokenDescAt(src []byte, offset int) string {
 	if offset < 0 || offset >= len(src) {
 		return ""
 	}
-	toks := scanLineTokens(src[offset:])
+	toks := scanFirstTokens(src[offset:], 1)
 	if len(toks) == 0 {
 		return ""
 	}
@@ -520,7 +562,7 @@ func scanTokenAfterArrowAt(src []byte, offset int) string {
 	if offset < 0 || offset >= len(src) {
 		return ""
 	}
-	toks := scanLineTokens(src[offset:])
+	toks := scanFirstTokens(src[offset:], 2)
 	idx := 0
 	if len(toks) > 1 && toks[0].tok == token.ARROW {
 		idx = 1
@@ -554,8 +596,14 @@ func prevTokenIsChan(src []byte, offset int) bool {
 }
 
 func prevTokenKeywordOnLine(src []byte, offset int) string {
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(src) {
+		offset = len(src)
+	}
 	start, _ := lineBounds(src, offset)
-	if offset < start {
+	if offset <= start {
 		return ""
 	}
 	toks := scanLineTokens(src[start:offset])
@@ -605,13 +653,24 @@ func isIncompleteTypeDeclLine(src []byte, offset int) bool {
 }
 
 func isOnlyCommentsOrSpaceToEOF(src []byte, offset int) bool {
+	if offset < 0 {
+		offset = 0
+	}
 	if offset >= len(src) {
 		return true
 	}
-	toks := scanLineTokens(src[offset:])
+	toks := scanFirstTokens(src[offset:], 16)
 	for _, tk := range toks {
 		if tk.tok != token.SEMICOLON || tk.lit != "\n" {
 			return false
+		}
+	}
+	// If all scanned tokens were implicit newlines and more might follow, scan remaining.
+	if len(toks) == 16 {
+		for _, tk := range scanLineTokens(src[offset:]) {
+			if tk.tok != token.SEMICOLON || tk.lit != "\n" {
+				return false
+			}
 		}
 	}
 	return true

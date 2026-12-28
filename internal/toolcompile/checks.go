@@ -7,6 +7,7 @@ import (
 	"go/token"
 	gotypes "go/types"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,6 +19,44 @@ const (
 	goMaxChanElemBytes   = 1 << 16 // Go runtime channel element limit (64 KiB)
 	goMaxMapKeyElemBytes = 1 << 31 // Go compiler map key/element limit (2 GiB)
 )
+
+// stdRuntimePkgs matches Go cmd/internal/objabi.LookupPkgSpecial(pkg).Runtime
+// (plus Go 1.22-1.26 runtime/internal/* paths) so -std -p <pkg> enables
+// runtime-only pragmas for the exact standard runtime package set.
+var stdRuntimePkgs = map[string]bool{
+	"runtime":                          true,
+	"internal/runtime/atomic":          true,
+	"internal/runtime/cgroup":          true,
+	"internal/runtime/exithook":        true,
+	"internal/runtime/gc":              true,
+	"internal/runtime/gc/scan":         true,
+	"internal/runtime/maps":            true,
+	"internal/runtime/math":            true,
+	"internal/runtime/sys":             true,
+	"internal/runtime/syscall/linux":   true,
+	"internal/runtime/syscall/windows": true,
+	"runtime/internal/atomic":          true,
+	"runtime/internal/math":            true,
+	"runtime/internal/sys":             true,
+	"runtime/internal/syscall":         true,
+	"internal/abi":                     true,
+	"internal/bytealg":                 true,
+	"internal/byteorder":               true,
+	"internal/chacha8rand":             true,
+	"internal/coverage/rtcov":          true,
+	"internal/cpu":                     true,
+	"internal/goarch":                  true,
+	"internal/godebugs":                true,
+	"internal/goexperiment":            true,
+	"internal/goos":                    true,
+	"internal/profilerecord":           true,
+	"internal/strconv":                 true,
+	"internal/stringslite":             true,
+}
+
+func isStdRuntimePkg(pkgPath string) bool {
+	return stdRuntimePkgs[pkgPath]
+}
 
 // archMaxWidth returns Go cmd/compile's MaxWidth for spec's target architecture:
 //   - mips / mipsle: (1 << 31) - 1
@@ -97,6 +136,7 @@ func checkCompileDirectives(
 	dirs []*directive.FileDirectives,
 	lang string,
 	scope directive.PackageScope,
+	fieldtrack bool,
 ) []Diagnostic {
 	var diags []Diagnostic
 	embedTooOld := langBefore(lang, 16)
@@ -109,7 +149,7 @@ func checkCompileDirectives(
 		if i < len(fileSrcs) {
 			src = fileSrcs[i]
 		}
-		diags = append(diags, checkFileGoPragmaPlacement(fset, af, src, scope)...)
+		diags = append(diags, checkFileGoPragmaPlacement(fset, af, src, scope, fieldtrack)...)
 
 		var fd *directive.FileDirectives
 		if i < len(dirs) {
@@ -184,6 +224,7 @@ func checkFileGoPragmaPlacement(
 	af *ast.File,
 	src []byte,
 	scope directive.PackageScope,
+	fieldtrack bool,
 ) []Diagnostic {
 	if fset == nil || af == nil {
 		return nil
@@ -206,6 +247,9 @@ func checkFileGoPragmaPlacement(
 				continue
 			}
 			body := strings.TrimPrefix(c.Text, "//go:")
+			if body == "" || body[0] == ' ' || body[0] == '\t' {
+				continue
+			}
 			fields := strings.Fields(body)
 			if len(fields) == 0 {
 				continue
@@ -217,7 +261,7 @@ func checkFileGoPragmaPlacement(
 				}
 				continue
 			}
-			if !isGoFuncPragma(name) {
+			if !isGoFuncPragma(name, fieldtrack) {
 				continue
 			}
 			// Must be on a line by itself (only leading whitespace).
@@ -239,9 +283,11 @@ func checkFileGoPragmaPlacement(
 	return diags
 }
 
-func isGoFuncPragma(name string) bool {
+func isGoFuncPragma(name string, fieldtrack bool) bool {
 	switch name {
-	case "noinline", "noescape", "nosplit", "nointerface", "norace",
+	case "nointerface":
+		return fieldtrack
+	case "noinline", "noescape", "nosplit", "norace",
 		"nowritebarrier", "nowritebarrierrec", "yeswritebarrierrec",
 		"systemstack", "uintptrescapes", "uintptrkeepalive":
 		return true
@@ -314,7 +360,7 @@ func checkCompileTypeLimits(
 	}
 
 	checkType := func(pos token.Pos, t gotypes.Type) {
-		if t == nil {
+		if t == nil || containsTypeParam(t, nil) {
 			return
 		}
 		switch u := gotypes.Unalias(t).Underlying().(type) {
@@ -350,6 +396,12 @@ func checkCompileTypeLimits(
 				if obj := info.Defs[x.Name]; obj != nil {
 					checkType(x.Pos(), obj.Type())
 				}
+			case *ast.Field:
+				if x.Type != nil {
+					if tv, ok := info.Types[x.Type]; ok && tv.Type != nil {
+						checkType(x.Type.Pos(), tv.Type)
+					}
+				}
 			case *ast.ChanType:
 				if tv, ok := info.Types[x]; ok && tv.Type != nil {
 					checkType(x.Pos(), tv.Type)
@@ -368,7 +420,97 @@ func checkCompileTypeLimits(
 			return true
 		})
 	}
+	if len(info.Instances) > 0 {
+		type instItem struct {
+			pos token.Pos
+			typ gotypes.Type
+		}
+		items := make([]instItem, 0, len(info.Instances))
+		for id, inst := range info.Instances {
+			if id != nil && inst.Type != nil {
+				items = append(items, instItem{pos: id.Pos(), typ: inst.Type})
+			}
+		}
+		slices.SortFunc(items, func(a, b instItem) int {
+			if a.pos < b.pos {
+				return -1
+			}
+			if a.pos > b.pos {
+				return 1
+			}
+			return 0
+		})
+		for _, item := range items {
+			checkType(item.pos, item.typ)
+		}
+	}
 	return diags
+}
+
+func containsTypeParam(t gotypes.Type, seen map[gotypes.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	if seen != nil && seen[t] {
+		return false
+	}
+	switch u := t.(type) {
+	case *gotypes.TypeParam:
+		return true
+	case *gotypes.Alias:
+		if u.TypeParams() != nil && u.TypeParams().Len() > 0 && (u.TypeArgs() == nil || u.TypeArgs().Len() == 0) {
+			return true
+		}
+		if seen == nil {
+			seen = make(map[gotypes.Type]bool)
+		}
+		seen[t] = true
+		return containsTypeParam(gotypes.Unalias(u), seen)
+	case *gotypes.Named:
+		if u.TypeParams() != nil && u.TypeParams().Len() > 0 && (u.TypeArgs() == nil || u.TypeArgs().Len() == 0) {
+			return true
+		}
+		if seen == nil {
+			seen = make(map[gotypes.Type]bool)
+		}
+		seen[t] = true
+		if ta := u.TypeArgs(); ta != nil {
+			for i := range ta.Len() {
+				if containsTypeParam(ta.At(i), seen) {
+					return true
+				}
+			}
+		}
+		return containsTypeParam(u.Underlying(), seen)
+	case *gotypes.Pointer:
+		return containsTypeParam(u.Elem(), seen)
+	case *gotypes.Slice:
+		return containsTypeParam(u.Elem(), seen)
+	case *gotypes.Array:
+		return containsTypeParam(u.Elem(), seen)
+	case *gotypes.Chan:
+		return containsTypeParam(u.Elem(), seen)
+	case *gotypes.Map:
+		return containsTypeParam(u.Key(), seen) || containsTypeParam(u.Elem(), seen)
+	case *gotypes.Struct:
+		for i := range u.NumFields() {
+			if containsTypeParam(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	case *gotypes.Signature:
+		return containsTypeParam(u.Params(), seen) || containsTypeParam(u.Results(), seen)
+	case *gotypes.Tuple:
+		for i := range u.Len() {
+			if containsTypeParam(u.At(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 // memoTypeSize computes t's byte width using sizes.Sizeof directly (which is

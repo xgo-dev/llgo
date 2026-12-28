@@ -53,6 +53,7 @@ func checkAnonymousInterfaceCycles(
 
 type anonInterfaceCycleFinder struct {
 	cyclic map[*gotypes.Interface]bool
+	done   map[gotypes.Type]bool
 }
 
 func (f *anonInterfaceCycleFinder) hasCycle(typ *gotypes.Interface) bool {
@@ -65,66 +66,76 @@ func (f *anonInterfaceCycleFinder) hasCycle(typ *gotypes.Interface) bool {
 }
 
 func (f *anonInterfaceCycleFinder) visit(typ0 gotypes.Type) bool {
-	for {
-		switch typ := gotypes.Unalias(typ0).(type) {
-		case *gotypes.Basic, *gotypes.Named, *gotypes.TypeParam:
-			return false
-		case *gotypes.Pointer:
-			typ0 = typ.Elem()
-		case *gotypes.Array:
-			typ0 = typ.Elem()
-		case *gotypes.Chan:
-			typ0 = typ.Elem()
-		case *gotypes.Map:
-			if f.visit(typ.Key()) {
-				return true
-			}
-			typ0 = typ.Elem()
-		case *gotypes.Slice:
-			typ0 = typ.Elem()
-		case *gotypes.Struct:
-			for i := range typ.NumFields() {
-				if f.visit(typ.Field(i).Type()) {
-					return true
-				}
-			}
-			return false
-		case *gotypes.Interface:
-			if typ.NumExplicitMethods() == 0 && typ.NumEmbeddeds() == 0 {
-				return false
-			}
-			if x, ok := f.cyclic[typ]; ok {
-				return x
-			}
-			if f.cyclic == nil {
-				f.cyclic = make(map[*gotypes.Interface]bool)
-			}
-			f.cyclic[typ] = true
-			if f.hasCycle(typ) {
-				return true
-			}
-			f.cyclic[typ] = false
-			return false
-		case *gotypes.Signature:
-			return f.visit(typ.Params()) || f.visit(typ.Results())
-		case *gotypes.Tuple:
-			for i := range typ.Len() {
-				if f.visit(typ.At(i).Type()) {
-					return true
-				}
-			}
-			return false
-		case *gotypes.Union:
-			for i := range typ.Len() {
-				if f.visit(typ.Term(i).Type()) {
-					return true
-				}
-			}
-			return false
-		default:
+	typ := gotypes.Unalias(typ0)
+	switch t := typ.(type) {
+	case *gotypes.Basic, *gotypes.Named, *gotypes.TypeParam:
+		return false
+	case *gotypes.Interface:
+		if t.NumExplicitMethods() == 0 && t.NumEmbeddeds() == 0 {
 			return false
 		}
+		if x, ok := f.cyclic[t]; ok {
+			return x
+		}
+		if f.cyclic == nil {
+			f.cyclic = make(map[*gotypes.Interface]bool)
+		}
+		f.cyclic[t] = true
+		if f.hasCycle(t) {
+			return true
+		}
+		f.cyclic[t] = false
+		return false
 	}
+
+	if f.done[typ] {
+		return false
+	}
+	var cyclic bool
+	switch t := typ.(type) {
+	case *gotypes.Pointer:
+		cyclic = f.visit(t.Elem())
+	case *gotypes.Array:
+		cyclic = f.visit(t.Elem())
+	case *gotypes.Chan:
+		cyclic = f.visit(t.Elem())
+	case *gotypes.Map:
+		cyclic = f.visit(t.Key()) || f.visit(t.Elem())
+	case *gotypes.Slice:
+		cyclic = f.visit(t.Elem())
+	case *gotypes.Struct:
+		for i := range t.NumFields() {
+			if f.visit(t.Field(i).Type()) {
+				cyclic = true
+				break
+			}
+		}
+	case *gotypes.Signature:
+		cyclic = f.visit(t.Params()) || f.visit(t.Results())
+	case *gotypes.Tuple:
+		for i := range t.Len() {
+			if f.visit(t.At(i).Type()) {
+				cyclic = true
+				break
+			}
+		}
+	case *gotypes.Union:
+		for i := range t.Len() {
+			if f.visit(t.Term(i).Type()) {
+				cyclic = true
+				break
+			}
+		}
+	default:
+		return false
+	}
+	if !cyclic {
+		if f.done == nil {
+			f.done = make(map[gotypes.Type]bool)
+		}
+		f.done[typ] = true
+	}
+	return cyclic
 }
 
 // checkNotInHeapTypeArgs enforces Go's restriction against instantiating generic
@@ -219,56 +230,6 @@ func isNotInHeapType(t gotypes.Type, seen map[gotypes.Type]bool) bool {
 	}
 }
 
-// checkPrintBuiltinArgs rejects aggregate types (arrays and structs) passed to
-// the predeclared print and println builtins, matching Go compiler restrictions.
-func checkPrintBuiltinArgs(
-	fset *token.FileSet,
-	files []*ast.File,
-	info *gotypes.Info,
-) []Diagnostic {
-	if info == nil {
-		return nil
-	}
-	var diags []Diagnostic
-	for _, af := range files {
-		if af == nil {
-			continue
-		}
-		ast.Inspect(af, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			ident, ok := call.Fun.(*ast.Ident)
-			if !ok {
-				return true
-			}
-			bi, ok := info.Uses[ident].(*gotypes.Builtin)
-			if !ok || (bi.Name() != "print" && bi.Name() != "println") {
-				return true
-			}
-			for _, arg := range call.Args {
-				tv, ok := info.Types[arg]
-				if !ok || tv.Type == nil {
-					continue
-				}
-				switch gotypes.Unalias(tv.Type).Underlying().(type) {
-				case *gotypes.Array, *gotypes.Struct:
-					pos := fset.Position(call.Pos())
-					diags = append(diags, Diagnostic{
-						File:    pos.Filename,
-						Line:    pos.Line,
-						Col:     pos.Column,
-						Message: fmt.Sprintf("illegal types for operand: %s", bi.Name()),
-					})
-				}
-			}
-			return true
-		})
-	}
-	return diags
-}
-
 // annotateGotoBlockStart enriches go/types "goto <L> jumps into block" messages
 // with the target block's starting file:line location, matching Go's compiler.
 func annotateGotoBlockStart(fset *token.FileSet, files []*ast.File, diags []Diagnostic) {
@@ -284,7 +245,7 @@ func annotateGotoBlockStart(fset *token.FileSet, files []*ast.File, diags []Diag
 		if label == "" || strings.ContainsAny(label, " \t") {
 			continue
 		}
-		if blkPos, ok := findGotoTargetBlockPos(fset, files, diags[i].File, diags[i].Line, label); ok {
+		if blkPos, ok := findGotoTargetBlockPos(fset, files, diags[i].File, diags[i].Line, diags[i].Col, label); ok {
 			p := fset.Position(blkPos)
 			if p.IsValid() {
 				diags[i].Message = fmt.Sprintf("%s starting at %s:%d", msg, p.Filename, p.Line)
@@ -293,36 +254,55 @@ func annotateGotoBlockStart(fset *token.FileSet, files []*ast.File, diags []Diag
 	}
 }
 
-func findGotoTargetBlockPos(fset *token.FileSet, files []*ast.File, file string, line int, label string) (token.Pos, bool) {
+func findGotoTargetBlockPos(fset *token.FileSet, files []*ast.File, file string, line, col int, label string) (token.Pos, bool) {
 	for _, af := range files {
 		if af == nil {
 			continue
 		}
 		var enclosing *ast.BlockStmt
-		var findBody func(n ast.Node)
-		findBody = func(n ast.Node) {
-			if n == nil {
+		var bodyStack []*ast.BlockStmt
+		var findGoto func(n ast.Node)
+		findGoto = func(n ast.Node) {
+			if n == nil || enclosing != nil {
 				return
 			}
 			switch x := n.(type) {
 			case *ast.FuncDecl:
-				if x.Body != nil && blockContainsLine(fset, x.Body, file, line) {
-					enclosing = x.Body
+				if x.Body != nil {
+					bodyStack = append(bodyStack, x.Body)
+					findGoto(x.Body)
+					bodyStack = bodyStack[:len(bodyStack)-1]
 				}
+				return
 			case *ast.FuncLit:
-				if x.Body != nil && blockContainsLine(fset, x.Body, file, line) {
-					enclosing = x.Body
+				if x.Body != nil {
+					bodyStack = append(bodyStack, x.Body)
+					findGoto(x.Body)
+					bodyStack = bodyStack[:len(bodyStack)-1]
+				}
+				return
+			case *ast.BranchStmt:
+				if x.Tok == token.GOTO && x.Label != nil && x.Label.Name == label && len(bodyStack) > 0 {
+					p := fset.Position(x.Pos())
+					lp := fset.Position(x.Label.Pos())
+					if p.Filename == file && p.Line == line && (col == 0 || p.Column == col || lp.Column == col) {
+						top := bodyStack[len(bodyStack)-1]
+						if top.Pos() <= x.Pos() && x.End() <= top.End() {
+							enclosing = top
+							return
+						}
+					}
 				}
 			}
 			ast.Inspect(n, func(child ast.Node) bool {
 				if child == nil || child == n {
 					return true
 				}
-				findBody(child)
+				findGoto(child)
 				return false
 			})
 		}
-		findBody(af)
+		findGoto(af)
 		if enclosing == nil {
 			continue
 		}
@@ -331,15 +311,6 @@ func findGotoTargetBlockPos(fset *token.FileSet, files []*ast.File, file string,
 		}
 	}
 	return token.NoPos, false
-}
-
-func blockContainsLine(fset *token.FileSet, body *ast.BlockStmt, file string, line int) bool {
-	if body == nil {
-		return false
-	}
-	start := fset.Position(body.Pos())
-	end := fset.Position(body.End())
-	return start.Filename == file && line >= start.Line && line <= end.Line
 }
 
 func findLabelBlockPosInFunc(root *ast.BlockStmt, label string) (token.Pos, bool) {
@@ -393,7 +364,7 @@ func findLabelBlockPosInFunc(root *ast.BlockStmt, label string) (token.Pos, bool
 
 // refineMultiVarRangeDiagnostics refines "range clause permits at most two
 // iteration variables" on go/parser's BadStmt when the ranged expression is a
-// single-variable type (such as a channel), matching go/types' priority.
+// bare identifier of a single-variable type (such as a channel).
 func refineMultiVarRangeDiagnostics(
 	fset *token.FileSet,
 	files []*ast.File,
@@ -413,11 +384,11 @@ func refineMultiVarRangeDiagnostics(
 		if diags[i].Message != "range clause permits at most two iteration variables" {
 			continue
 		}
-		exprIdent, scope, ok := findBadRangeExprInScope(fset, files, fileSrcs, info, diags[i].File, diags[i].Line)
+		exprIdent, stmtPos, scope, ok := findBadRangeExprInScope(fset, files, fileSrcs, info, diags[i].File, diags[i].Line)
 		if !ok || exprIdent == "" || scope == nil {
 			continue
 		}
-		_, obj := scope.LookupParent(exprIdent, token.NoPos)
+		_, obj := scope.LookupParent(exprIdent, stmtPos)
 		if obj == nil || obj.Type() == nil {
 			continue
 		}
@@ -435,7 +406,7 @@ func findBadRangeExprInScope(
 	info *gotypes.Info,
 	file string,
 	line int,
-) (string, *gotypes.Scope, bool) {
+) (string, token.Pos, *gotypes.Scope, bool) {
 	for i, af := range files {
 		if af == nil || i >= len(fileSrcs) {
 			continue
@@ -446,6 +417,7 @@ func findBadRangeExprInScope(
 		}
 		src := fileSrcs[i]
 		var foundExpr string
+		var foundPos token.Pos
 		var foundScope *gotypes.Scope
 		var walk func(n ast.Node, cur *gotypes.Scope)
 		walk = func(n ast.Node, cur *gotypes.Scope) {
@@ -469,8 +441,9 @@ func findBadRangeExprInScope(
 			if bs, ok := n.(*ast.BadStmt); ok {
 				p := fset.Position(bs.From)
 				if p.Filename == file && p.Line == line {
-					if name := scanRangeTargetIdent(src, tf.Offset(bs.From), tf.Offset(bs.To)); name != "" {
+					if name := scanRangeTargetBareIdent(src, tf.Offset(bs.From), tf.Offset(bs.To)); name != "" {
 						foundExpr = name
+						foundPos = bs.From
 						foundScope = cur
 						return
 					}
@@ -486,13 +459,13 @@ func findBadRangeExprInScope(
 		}
 		walk(af, info.Scopes[af])
 		if foundExpr != "" {
-			return foundExpr, foundScope, true
+			return foundExpr, foundPos, foundScope, true
 		}
 	}
-	return "", nil, false
+	return "", token.NoPos, nil, false
 }
 
-func scanRangeTargetIdent(src []byte, from, to int) string {
+func scanRangeTargetBareIdent(src []byte, from, to int) string {
 	if from < 0 || from >= len(src) {
 		return ""
 	}
@@ -502,7 +475,10 @@ func scanRangeTargetIdent(src []byte, from, to int) string {
 	toks := scanLineTokens(src[from:to])
 	for i := 0; i+1 < len(toks); i++ {
 		if toks[i].tok == token.RANGE && toks[i+1].tok == token.IDENT {
-			return toks[i+1].lit
+			if i+2 >= len(toks) || toks[i+2].tok == token.LBRACE || toks[i+2].tok == token.SEMICOLON {
+				return toks[i+1].lit
+			}
+			return ""
 		}
 	}
 	return ""
