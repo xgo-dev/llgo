@@ -718,20 +718,22 @@ static void esp_open_apm_pms(void) {
 }
 
 // ============================================================================
-// CPU clock: run the boot at 160 MHz
+// CPU clock: run the boot at 320 MHz
 // ============================================================================
 // The second-stage bootloader leaves HP_SYS_CLKRST on CPLL 320 MHz divided
-// by 4 (cpu_freq_ctrl0 = 3), i.e. 80 MHz. Re-clock the core to CPLL/2 =
-// 160 MHz with the divider set IDF's rtc_clk_cpu_freq_to_cpll_mhz(160)
-// writes (esp_hw_support/port/esp32s31/rtc_clk.c):
+// by 4 (cpu_freq_ctrl0 = 3), i.e. 80 MHz. Re-clock the core to CPLL/1 =
+// 320 MHz with the dividers IDF's rtc_clk_cpu_freq_to_cpll_mhz(320) writes
+// (esp_hw_support/port/esp32s31/rtc_clk.c):
 //
 //            CPU_CLK   MEM_CLK   SYS_CLK   APB_CLK
 //   80 MHz:    80        80        80        40
 //  160 MHz:   160       160        80        40
+//  320 MHz:   320       160     320/3      320/6
 //
-// SYS and APB keep their values, so every peripheral timed off them (UART
-// baud, I2S, RMT, timers) runs unchanged; only the core and MEM double.
-// MEM <= 160 MHz is the CPLL constraint the IDF switch respects.
+// The CPLL constraint holds: MEM <= 160, SYS <= 320/3, APB <= 320/6.
+// Every peripheral in pkg/esp picks a fixed clock source (XTAL 40 MHz, the
+// 80 MHz REF tick or BBPLL) rather than SYS/APB, so the SYS/APB change
+// does not disturb them.
 //
 // Registers: HP_SYS_CLKRST (0x20587000) per hp_sys_clkrst_reg.h:
 //   0x00 soc_clk_sel (1 = CPLL)
@@ -746,27 +748,27 @@ static void esp_open_apm_pms(void) {
 #define ESP_S31_HP_SYS_CLKRST 0x20587000u
 #define ESP_S31_ROM_ETS_UPDATE_CPU_FREQ 0x2f800044u
 
-static void esp_s31_boot_cpu_160mhz(void) {
+static void esp_s31_boot_cpu_320mhz(void) {
     volatile uint32_t *base = (volatile uint32_t *)ESP_S31_HP_SYS_CLKRST;
     if ((base[0] & 3u) != 1u) /* soc_clk_sel: only touch a CPLL-sourced core */
         return;
     if ((base[1] & 0xffu) != 3u) /* cpu div_num 3 = divider 4 (80 MHz) */
         return;
-    base[1] = (base[1] & ~0x3fffu) | 1u; /* CPU divider 2 -> 160 MHz */
-    base[2] = (base[2] & ~1u) | 0u;      /* MEM divider 1 -> 160 MHz */
-    base[3] = (base[3] & ~0x3fffu) | 1u; /* SYS divider 2 -> 80 MHz */
-    base[4] = (base[4] & ~0x3fffu) | 1u; /* APB divider 2 -> 40 MHz */
+    base[1] = (base[1] & ~0x3fffu) | 0u; /* CPU divider 1 -> 320 MHz */
+    base[2] = (base[2] & ~1u) | 1u;      /* MEM divider 2 -> 160 MHz */
+    base[3] = (base[3] & ~0x3fffu) | 2u; /* SYS divider 3 -> 106.67 MHz */
+    base[4] = (base[4] & ~0x3fffu) | 1u; /* APB divider 2 -> 53.33 MHz */
     base[5] = 1u;                        /* soc_clk_update */
     for (uint32_t i = 0; i < 100000u && (base[5] & 1u); i++) {
     }
-    ((void (*)(uint32_t))ESP_S31_ROM_ETS_UPDATE_CPU_FREQ)(160u);
+    ((void (*)(uint32_t))ESP_S31_ROM_ETS_UPDATE_CPU_FREQ)(320u);
 }
 
 // Boot hook: disarm the ROM-armed watchdogs and install the exit trap.
 // crt0 runs .init_array constructors before main, so this happens before
 // any Go code - the earliest hook the device C file can install.
 __attribute__((constructor)) static void esp_boot_early(void) {
-    esp_s31_boot_cpu_160mhz();
+    esp_s31_boot_cpu_320mhz();
     esp_open_apm_pms();
     esp_probe_cycle_count();
     esp_disable_hp_wdt();
