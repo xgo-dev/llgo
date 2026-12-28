@@ -161,3 +161,96 @@ func TestPlanLinkSanitizerContracts(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanLinkLTOOptLevelForwarding(t *testing.T) {
+	t.Parallel()
+	bcIn := []Input{{Path: "main.bc", Kind: InputBitcode}}
+
+	t.Run("linux_clang_full_Os", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target:   &target.Spec{GOOS: "linux", GOARCH: "arm64"},
+			Tools:    &toolchain.NativeToolchain{Clang: "clang", Linker: "ld.lld"},
+			Output:   "app",
+			Inputs:   bcIn,
+			LTOMode:  LTOFull,
+			OptLevel: "Os",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(plan.Args, "-flto=full") || !slices.Contains(plan.Args, "-Os") {
+			t.Fatalf("expected -flto=full and -Os in %v", plan.Args)
+		}
+	})
+
+	t.Run("linux_direct_lld_thin_O3", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target:   &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+			Tools:    &toolchain.NativeToolchain{Linker: "ld.lld"},
+			Output:   "app",
+			CRTMode:  CRTNone,
+			Inputs:   bcIn,
+			LTOMode:  LTOThin,
+			OptLevel: "O3",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(plan.Args, "--lto-O3") {
+			t.Fatalf("expected --lto-O3 in %v", plan.Args)
+		}
+	})
+
+	t.Run("wasm_lld_full_Oz", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target:   &target.Spec{GOOS: "wasip1", GOARCH: "wasm"},
+			Tools:    &toolchain.NativeToolchain{Linker: "wasm-ld"},
+			Output:   "app.wasm",
+			CRTMode:  CRTNone,
+			Inputs:   bcIn,
+			LTOMode:  LTOFull,
+			OptLevel: "Oz",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(plan.Args, "--lto-O2") {
+			t.Fatalf("expected --lto-O2 for Oz on wasm-ld in %v", plan.Args)
+		}
+	})
+
+	t.Run("windows_lld_link_full_O1", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target:   &target.Spec{GOOS: "windows", GOARCH: "amd64"},
+			Tools:    &toolchain.NativeToolchain{Linker: "lld-link"},
+			Output:   "app.exe",
+			CRTMode:  CRTNone,
+			Inputs:   bcIn,
+			LTOMode:  LTOFull,
+			OptLevel: "O1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(plan.DirectArgs, "/opt:lldlto=1") {
+			t.Fatalf("expected /opt:lldlto=1 in %v", plan.DirectArgs)
+		}
+	})
+
+	t.Run("lto_off_omits_opt_flag", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target:   &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+			Tools:    &toolchain.NativeToolchain{Clang: "clang", Linker: "ld.lld"},
+			Output:   "app",
+			Inputs:   []Input{{Path: "main.o", Kind: InputObject}},
+			LTOMode:  LTOOff,
+			OptLevel: "Os",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(plan.Args, "-Os") {
+			t.Fatalf("did not expect -Os when LTOMode==LTOOff in %v", plan.Args)
+		}
+	})
+}

@@ -141,7 +141,7 @@ func (d *Driver) buildRuntimeUnitCGU(
 	}
 	if err := coro.LowerInto(work, facts, coro.Options{
 		Mode:         coroMode,
-		OptimizeSize: cfg.OptLevel == build.OptOz && !rtGC.DisableOpt,
+		OptimizeSize: (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !rtGC.DisableOpt,
 	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 5 coro pure-Go runtime: %w", err)
 	}
@@ -163,6 +163,8 @@ func (d *Driver) buildRuntimeUnitCGU(
 		SaturatingFloatToInt:            rtGC.SaturatingFloatToInt,
 		DisableInline:                   rtGC.DisableInline,
 		DisableOpt:                      rtGC.DisableOpt,
+		OptimizeSize:                    (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !rtGC.DisableOpt,
+		MinSize:                         cfg.OptLevel == build.OptOz && !rtGC.DisableOpt,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("dag: stage 6 lower pure-Go runtime: %w", err)

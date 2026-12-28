@@ -284,3 +284,201 @@ func TestVerifyGlobalElemCountAndRelocBoundsAndManyParams(t *testing.T) {
 	sb.WriteString(") int { return paa + pcn }\n")
 	_ = buildGoIRPkgFromSrc(t, "example.com/many", sb.String())
 }
+
+func TestStaticLitTablesAliasesAndSoundness(t *testing.T) {
+	const src = `package littables
+
+type Table struct {
+	ID   int
+	Name string
+}
+
+var _A = &Table{ID: 1, Name: "A"}
+var _B = &Table{ID: 2, Name: "B"}
+var A = _A
+var B = _B
+
+var Ver = "1.0"
+var VerCopy = Ver
+
+var Categories = map[string]*Table{
+	"a": A,
+	"b": B,
+	"c": A,
+	"d": B,
+	"e": A,
+	"f": B,
+}
+
+var MoreCategories = map[string]*Table{
+	"g": A,
+	"h": B,
+	"i": A,
+	"j": B,
+	"k": A,
+	"l": B,
+}
+
+var Keywords = map[string]struct{}{
+	"if":     {},
+	"else":   {},
+	"for":    {},
+	"range":  {},
+	"switch": {},
+	"select": {},
+}
+
+func sideEffect() int { _A = nil; return 1 }
+
+var Trigger = sideEffect()
+var AfterSideEffect = _A
+
+func MakeSlice() []string {
+	return []string{"one", "two", "three", "four", "five"}
+}
+
+func TwoIntArrays() ([4]int, [4]int) {
+	return [4]int{1, 2, 3, 4}, [4]int{5, 6, 7, 8}
+}
+
+func FreshPtrSlice() []*Table {
+	return []*Table{{ID: 1}, {ID: 2}, {ID: 3}, {ID: 4}}
+}
+
+func ZeroElideStruct(z float64) struct{ A, B, C float64 } {
+	return struct{ A, B, C float64 }{A: 0.0, B: -z, C: 0.0}
+}
+`
+	pkg := buildGoIRPkgFromSrc(t, "example.com/littables", src)
+
+	// 1. A and B must fold statically to the same backing global as _A and _B.
+	gA, ok := findGoIRGlobal(pkg, "example.com/littables.A")
+	g_A, ok2 := findGoIRGlobal(pkg, "example.com/littables._A")
+	if !ok || !ok2 || gA.RelocsLen() != 1 || g_A.RelocsLen() != 1 || gA.Reloc(0).Sym != g_A.Reloc(0).Sym {
+		t.Fatalf("expected A to alias _A static backing global, got A=%+v _A=%+v", gA.RelocsCopy(), g_A.RelocsCopy())
+	}
+
+	// 2. VerCopy must NOT fold statically (preserves -ldflags -X on Ver).
+	gVerCopy, ok := findGoIRGlobal(pkg, "example.com/littables.VerCopy")
+	if !ok || gVerCopy.DataLen() != 0 || gVerCopy.RelocsLen() != 0 {
+		t.Fatalf("VerCopy must remain runtime-initialized to preserve -X on Ver, got data=%d relocs=%+v", gVerCopy.DataLen(), gVerCopy.RelocsCopy())
+	}
+
+	// 3. AfterSideEffect must NOT fold statically because sideEffect() precedes it.
+	gAfter, ok := findGoIRGlobal(pkg, "example.com/littables.AfterSideEffect")
+	if !ok || gAfter.RelocsLen() != 0 {
+		t.Fatalf("AfterSideEffect must remain runtime-initialized after impure init, got relocs=%+v", gAfter.RelocsCopy())
+	}
+
+	// 4. Both map[string]*Table literals must share ONE $mapinit helper and pkg.init must have 0 OpMapAssign.
+	initFn := pkg.Func("example.com/littables.init")
+	if !initFn.Valid() {
+		t.Fatal("missing pkg.init")
+	}
+	mapInitCalls := 0
+	for bi := range initFn.NumBlocks() {
+		b := initFn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpMapAssign {
+				t.Fatalf("expected static map literals to avoid inline OpMapAssign in pkg.init:\n%s", initFn.String())
+			}
+			if v.Op() == goir.OpCall && strings.Contains(v.SymName(), ".$mapinit.") {
+				mapInitCalls++
+			}
+		}
+	}
+	if mapInitCalls != 3 {
+		t.Fatalf("expected 3 calls to $mapinit helpers in pkg.init, got %d:\n%s", mapInitCalls, initFn.String())
+	}
+	helperCount := 0
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if strings.Contains(fn.Sym(), ".$mapinit.") {
+			helperCount++
+		}
+	}
+	if helperCount != 2 {
+		t.Fatalf("expected 2 deduplicated $mapinit helpers (map[string]*Table and map[string]struct{}), got %d", helperCount)
+	}
+	// Zero-sized value map must emit $mapk but only 2 $mapv globals (for Categories & MoreCategories).
+	mapKCount, mapVCount := 0, 0
+	for gi := range pkg.NumGlobals() {
+		sym := pkg.Global(gi).Sym
+		if strings.Contains(sym, ".$mapk.") {
+			mapKCount++
+		}
+		if strings.Contains(sym, ".$mapv.") {
+			mapVCount++
+		}
+	}
+	if mapKCount != 3 || mapVCount != 2 {
+		t.Fatalf("expected 3 $mapk and 2 $mapv globals, got mapk=%d mapv=%d", mapKCount, mapVCount)
+	}
+
+	// 5. MakeSlice must lower via OpMemCopy from a Const $lit global (zero per-element OpStore).
+	fnSlice := pkg.Func("example.com/littables.MakeSlice")
+	sawMemCopy := false
+	for bi := range fnSlice.NumBlocks() {
+		b := fnSlice.BlockAt(bi)
+		for vi := range b.NumValues() {
+			op := b.Value(vi).Op()
+			if op == goir.OpMemCopy {
+				sawMemCopy = true
+			}
+			if op == goir.OpStore {
+				t.Fatalf("MakeSlice should use OpMemCopy instead of per-element OpStore:\n%s", fnSlice.String())
+			}
+		}
+	}
+	if !sawMemCopy {
+		t.Fatalf("MakeSlice expected OpMemCopy:\n%s", fnSlice.String())
+	}
+
+	// 6. FreshPtrSlice must allocate 4 fresh heap objects (never share static &Table).
+	fnFresh := pkg.Func("example.com/littables.FreshPtrSlice")
+	heapAllocs := 0
+	for bi := range fnFresh.NumBlocks() {
+		b := fnFresh.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpHeapAlloc {
+				heapAllocs++
+			}
+		}
+	}
+	if heapAllocs != 4 {
+		t.Fatalf("FreshPtrSlice must perform 4 OpHeapAlloc calls, got %d:\n%s", heapAllocs, fnFresh.String())
+	}
+
+	// 7. ZeroElideStruct must elide +0.0 field stores while preserving dynamic -z store.
+	fnZeroElide := pkg.Func("example.com/littables.ZeroElideStruct")
+	stores := 0
+	for bi := range fnZeroElide.NumBlocks() {
+		b := fnZeroElide.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpStore {
+				stores++
+			}
+		}
+	}
+	if stores != 1 {
+		t.Fatalf("ZeroElideStruct should emit exactly 1 OpStore (eliding 0.0 fields), got %d:\n%s", stores, fnZeroElide.String())
+	}
+
+	// 8. TwoIntArrays must emit unique $lit symbols (no duplicate sequence numbers).
+	litSyms := make(map[string]bool)
+	for gi := range pkg.NumGlobals() {
+		sym := pkg.Global(gi).Sym
+		if litSyms[sym] {
+			t.Fatalf("duplicate global symbol %q", sym)
+		}
+		litSyms[sym] = true
+	}
+
+	// 9. Functions referencing Internal $lit globals must not be cross-package InlineCandidate.
+	for _, fs := range pkg.Summary().Funcs {
+		if fs.Sym == "example.com/littables.MakeSlice" && fs.InlineCandidate {
+			t.Fatal("MakeSlice references an Internal $lit global and must not be marked cross-package InlineCandidate")
+		}
+	}
+}

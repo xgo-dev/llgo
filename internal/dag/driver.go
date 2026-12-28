@@ -375,6 +375,7 @@ func (d *Driver) buildWithGraph(
 	if rtRes.err != nil {
 		return nil, metrics, rtRes.err
 	}
+	releaseAllL2Pkgs(prepared)
 
 	// Stage 7 Link: pure-Go runtime unit + synthesized LIR entry main (or
 	// llgo.entry.cinit for host-owned/library builds) + L4 LinkKey cache.
@@ -554,6 +555,7 @@ func (d *Driver) buildWithGraph(
 		HasCInterop:      hasCInterop,
 		LTOMode:          toLinkerLTOMode(cfg.LTO),
 		LTOCacheDir:      ltoCacheDir,
+		OptLevel:         toLinkerOptLevel(cfg.OptLevel),
 		Inputs:           inputs,
 		Frameworks:       cgoFrameworks,
 		LibDirs:          cgoLibDirs,
@@ -596,6 +598,8 @@ func (d *Driver) buildWithGraph(
 		linkCfgDigest = deriveWasmLinkArtifactConfig(linkCfgDigest, cfg.DebugArtifact, effDbg, prepared.ldSpec.Strip)
 	}
 	linkKey := LinkKey(linkCfgDigest, inputDigests)
+	pkgRefs = nil
+	releasePreparedForLink(prepared, ltoEnabled)
 
 	relinked, artifactSize, err := linkAndFinalizeArtifact(
 		ctx, diskCache, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs,

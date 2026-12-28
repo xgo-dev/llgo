@@ -54,6 +54,8 @@ type Options struct {
 	InlineRuntimeHooks              bool // Attach alwaysinline GC/TLS hooks before Verify/ShardCGU
 	DisableInline                   bool // Honor per-package -gcflags=-l (AttrNoInline + call-site FlagNoInline)
 	DisableOpt                      bool // Honor per-package -gcflags=-N (AttrOptNone | AttrNoInline across LTO)
+	OptimizeSize                    bool // -Os/-Oz: outline non-loop write barriers and range WB guards
+	MinSize                         bool // -Oz: outline all write barriers and range WB guards
 	DisableSingleThreadCCallElision bool // Force full m.cState isolation even when !UsesGoSpawn
 	SaturatingFloatToInt            bool // Use saturating float-to-int lowering (-gcflags=-d=converthash=qy)
 }
@@ -259,7 +261,12 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// Attach alwaysinline runtime GC/TLS hooks before freezing CGU (ShardCGU
 	// replicates them on demand into referencing shards).
 	if opts.InlineRuntimeHooks && !opts.DisableInline {
-		if err := AttachRuntimeInlineHooksForTarget(cgu, pkg.WordSize(), opts.Target); err != nil {
+		if err := gcshadow.AttachRuntimeInlineHooksWithOptions(cgu, pkg.WordSize(), gcshadow.InlineHookOptions{
+			UseNativeTLS: targetSupportsNativeTLS(opts.Target),
+			OptimizeSize: opts.OptimizeSize,
+			MinSize:      opts.MinSize,
+			SkipVerify:   true,
+		}); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}
 	}

@@ -186,6 +186,11 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 		args = append(args, ldFlag("--icf=safe"))
 	}
 	if directLD {
+		if isLLD && cfg.LTOMode != LTOOff {
+			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+				args = append(args, "--lto-O"+ltoNum)
+			}
+		}
 		if isLLD && cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 			args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
 		}
@@ -287,13 +292,43 @@ func appendClangLTO(args []string, cfg Config, cacheFlagPrefix string) []string 
 	switch cfg.LTOMode {
 	case LTOThin:
 		args = append(args, "-flto=thin")
+		if optFlag := clangLTOOptFlag(cfg.OptLevel); optFlag != "" {
+			args = append(args, optFlag)
+		}
 		if cfg.LTOCacheDir != "" && cacheFlagPrefix != "" {
 			args = append(args, cacheFlagPrefix+cfg.LTOCacheDir)
 		}
 	case LTOFull:
 		args = append(args, "-flto=full")
+		if optFlag := clangLTOOptFlag(cfg.OptLevel); optFlag != "" {
+			args = append(args, optFlag)
+		}
 	}
 	return args
+}
+
+func clangLTOOptFlag(optLevel string) string {
+	switch strings.TrimPrefix(strings.TrimSpace(optLevel), "-") {
+	case "O0", "O1", "O2", "O3", "Os", "Oz":
+		return "-" + strings.TrimPrefix(strings.TrimSpace(optLevel), "-")
+	default:
+		return ""
+	}
+}
+
+func ltoOptLevelNum(optLevel string) string {
+	switch strings.TrimPrefix(strings.TrimSpace(optLevel), "-") {
+	case "O0":
+		return "0"
+	case "O1":
+		return "1"
+	case "O2", "Os", "Oz":
+		return "2"
+	case "O3":
+		return "3"
+	default:
+		return ""
+	}
 }
 
 func appendSanitizersAndPGO(args []string, cfg Config) []string {

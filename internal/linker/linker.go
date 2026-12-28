@@ -100,6 +100,7 @@ type Config struct {
 	HasCInterop           bool       // Program uses CGo or links external C libraries/objects requiring libc
 	LTOMode               LTOMode
 	LTOCacheDir           string
+	OptLevel              string // Optional optimization tier ("O0".."O3", "Os", "Oz") forwarded to LTO
 	Inputs                []Input
 	Frameworks            []string
 	LibDirs               []string

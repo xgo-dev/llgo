@@ -123,7 +123,7 @@ const (
 type Options struct {
 	Mode                  Mode
 	Cache                 *ssa.Cache
-	OptimizeSize          bool // -Oz: classify acyclic $resume as Cold + MinSize (never loop-suspending)
+	OptimizeSize          bool // -Os/-Oz: single-body large loop-suspending funcs and Cold+MinSize acyclic $resume
 	SmallBodyThreshold    int  // Post-suspend instruction ceiling for Cold+MinSize (0 -> DefaultSmallBodyThreshold)
 	MaxInterferenceValues int  // Spill-set cap before linear slot fallback (0 -> DefaultMaxInterferenceValues)
 
