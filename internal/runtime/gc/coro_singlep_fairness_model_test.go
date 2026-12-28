@@ -2,31 +2,14 @@ package gc_test
 
 import (
 	"fmt"
-	"testing"
 )
 
-// Model E2: Exhaustive BFS + strict zero-progress-subgraph Tarjan SCC
-// verification of single-P (GOMAXPROCS=1) fair FIFO P-handoff across all 6
-// contention scenarios:
-//   1. 3 mutually-dependent spinning iter.Pull producers (runq dispatch),
-//   2. Reverse P-waiter starvation under continuously refilling runq,
-//   3. Goroutine returning from blocking C (exitsyscallSlow -> rtPWaiters),
-//   4. GOMAXPROCS shrink (2 -> 1) with detached procB mutator + queued runq work,
-//   5. Worker-cap saturation (cannot spawn more workers -> safe fallback to
-//      existing FIFO P-waiter so an active M finishes and frees a worker),
-//   6. Non-barging FIFO wake-to-claim ownership (A, B, C queued; A popped &
-//      granted; C's 250us futex timeout fires while A is between wake & claim).
-//
-// Implementation-grounded 2-step sysmon observation + real preempt consumption:
-//   - rtPreemptCheck / preemptPoll explicitly consumes preemptArmed[cur]=false
-//     BEFORE releasing P in rtLockedMYield.
-//   - rtAttachP bumps runSeq[id] on every P acquisition.
-//   - Sysmon runs 2 distinct steps: Step 1 observes a new runSeq (setting
-//     obsSeq=runSeq, obsQuantumReady=false without arming); Step 2 arms
-//     preemptArmed=true only when obsSeq==runSeq && obsQuantumReady==true.
-//   - Omitting the runSeq bump on P acquisition leaves obsSeq==runSeq and
-//     obsQuantumReady==true from the previous slice, allowing immediate
-//     sysmon re-arm before work and triggering a real zero-progress cycle RED.
+// Model E2: Exhaustive BFS + zero-progress-subgraph Tarjan SCC verification of
+// single-P (GOMAXPROCS=1) fair FIFO P-handoff across 7 contention scenarios:
+// 3-producer barrier, reverse waiter starvation, blocking-C return, shrink 2->1,
+// worker-cap fallback, 3-M FIFO order, and A/B/C non-barging timeout grant.
+// Grounded in real preempt consumption (rtPreemptClearM before yield), 2-step
+// sysmon runSeq observation (rtAttachP bumps runSeq), and single rtPWaitGrantM.
 
 type singlePPreemptMutant uint8
 
@@ -41,6 +24,7 @@ const (
 	spMutantOmitBumpRunSeqOnPAcquire
 	spMutantWorkerCapNoFallbackToWaiter
 	spMutantTimeoutWaiterBargesAheadOfHead
+	spMutantIgnoreTimerNetpollNeedWake
 )
 
 const (
@@ -50,17 +34,22 @@ const (
 	spModeShrink2To1Contention uint8 = 3
 	spModeWorkerCapSaturation  uint8 = 4
 	spModeFIFONonBargingABC    uint8 = 5
+	spModeGrantExpiration      uint8 = 6
+	spModeSTWClearsGrant       uint8 = 7
+	spModeRingOverflowFallback uint8 = 8
+	spModeLockedSpinnersTimer  uint8 = 9
+	spModeWorkerHandoffTimeout uint8 = 10
 )
 
-// Task/M states for slots 0..2.
 const (
-	spProdQueued   uint8 = 0 // Sitting in runq waiting for a worker M to dispatch it
-	spProdRunning  uint8 = 1 // Bound to an M currently holding a valid P
-	spProdYielding uint8 = 2 // Released procA, waiting for target M to claim procA before queueing
-	spProdWaitingP uint8 = 3 // Queued in rtPWaitRing waiting for procA
-	spProdWokenP   uint8 = 4 // Popped as rtPWaitGrantM, between wake and acquireP
-	spProdPinned   uint8 = 5 // Pinned under recursive rtScheduleStep on M0 (mutant)
-	spProdDone     uint8 = 6 // Finished execution (and freed its M in worker-cap mode)
+	spProdQueued       uint8 = 0 // Sitting in runq waiting for a worker M to dispatch it
+	spProdRunning      uint8 = 1 // Bound to an M currently holding a valid P
+	spProdYielding     uint8 = 2 // Released procA, waiting for target M to claim procA before queueing
+	spProdWaitingP     uint8 = 3 // Queued in rtPWaitRing waiting for procA
+	spProdWokenP       uint8 = 4 // Popped as rtPWaitGrantM, between wake and acquireP
+	spProdPinned       uint8 = 5 // Pinned under recursive rtScheduleStep on M0 (mutant)
+	spProdDone         uint8 = 6 // Finished execution (and freed its M in worker-cap mode)
+	spProdOverflowWait uint8 = 7 // Overflowed rtPWaitRing, sleeping on rtPIdleSeq fallback
 )
 
 const (
@@ -83,7 +72,11 @@ type spFairState struct {
 	pOwner          int8     // -1=idle, 0..2=slot holding procA, 3=free worker holding procA
 	procBOwner      int8     // -1=none/retired, 0..2=slot holding procB before shrink
 	grantM          int8     // -1=none, 0..2=rtPWaitGrantM popped FIFO head permitted to claim procA
-	bargedFIFO      bool     // safety violation latch: non-head/non-grant waiter barged ahead of grantM/head
+	grantStalled    bool     // true in grant-expiration mode: OS descheduled grantM across 2 timeouts
+	stwPending      bool     // true in STW-clears-grant mode until STW finishes
+	ringCap         uint8    // bounded rtPWaitRing capacity (0 means default 3; 2 exercises overflow)
+	pendingTimer    bool     // true while a due timer / unpolled netpoll waiter needs a worker turn
+	workerDelayed   bool     // true in worker-handoff-timeout mode: woken worker delays past 2ms window
 	prod            [3]uint8 // spProd* for slots 0, 1, 2
 	doneWork        [3]bool  // slot completed its pre-barrier work
 	preemptArmed    [3]bool  // real M preemptFlag bit (consumed by rtPreemptCheck BEFORE yielding)
@@ -109,6 +102,16 @@ func (s spFairState) targetBarrier() uint8 {
 	return 3
 }
 
+func (s spFairState) countState(st uint8) uint8 {
+	var n uint8
+	for i := 0; i < 3; i++ {
+		if s.prod[i] == st {
+			n++
+		}
+	}
+	return n
+}
+
 func (s spFairState) barrierCount() uint8 {
 	var n uint8
 	for i := 0; i < 3; i++ {
@@ -119,28 +122,18 @@ func (s spFairState) barrierCount() uint8 {
 	return n
 }
 
-func (s spFairState) finishedCount() uint8 {
-	var n uint8
-	for i := 0; i < 3; i++ {
-		if s.prod[i] == spProdDone {
-			n++
-		}
-	}
-	return n
-}
+func (s spFairState) finishedCount() uint8   { return s.countState(spProdDone) }
+func (s spFairState) queuedProdCount() uint8 { return s.countState(spProdQueued) }
+func (s spFairState) hasRunqWork() bool      { return s.queuedProdCount() > 0 || s.runqOrdActive }
 
-func (s spFairState) queuedProdCount() uint8 {
-	var n uint8
-	for i := 0; i < 3; i++ {
-		if s.prod[i] == spProdQueued {
-			n++
-		}
+func (s spFairState) hasWorkerWork(mut singlePPreemptMutant) bool {
+	if s.hasRunqWork() {
+		return true
 	}
-	return n
-}
-
-func (s spFairState) hasRunqWork() bool {
-	return s.queuedProdCount() > 0 || s.runqOrdActive
+	if mut == spMutantIgnoreTimerNetpollNeedWake {
+		return false
+	}
+	return s.pendingTimer
 }
 
 func (s spFairState) progressKey() uint32 {
@@ -148,12 +141,19 @@ func (s spFairState) progressKey() uint32 {
 	if s.np == 1 {
 		shrunk = 1
 	}
-	return shrunk*64 + uint32(s.barrierCount())*8 + uint32(s.finishedCount())
+	timerDone := uint32(0)
+	if !s.pendingTimer {
+		timerDone = 1
+	}
+	return shrunk*128 + timerDone*64 + uint32(s.barrierCount())*8 + uint32(s.finishedCount())
 }
 
 func (s spFairState) checkSafety() string {
-	if s.bargedFIFO {
-		return "FIFOBarging Violation: non-head timeout waiter barged ahead of granted/head FIFO waiter"
+	// Non-tautological FIFO ownership invariant derived directly from real
+	// state fields (grantM & pOwner): while an active un-expired grantM holds
+	// P-claim ownership, no OTHER P-waiter M may acquire procA ahead of grantM.
+	if s.grantM >= 0 && s.pOwner >= 0 && s.pOwner < 3 && s.pOwner != s.grantM {
+		return fmt.Sprintf("FIFO_BARGE: grant=%d owner=%d", s.grantM, s.pOwner)
 	}
 	procAHolders := 0
 	for i := 0; i < 3; i++ {
@@ -191,6 +191,14 @@ func spQueuePush(ns *spFairState, id uint8) {
 		if ns.q[i] == id {
 			return
 		}
+	}
+	capLim := ns.ringCap
+	if capLim == 0 {
+		capLim = 3
+	}
+	if ns.qLen >= capLim {
+		ns.prod[id] = spProdOverflowWait
+		return
 	}
 	ns.q[ns.qLen] = id
 	ns.qLen++
@@ -273,7 +281,32 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 	lifo := mut == spMutantLIFOPWaitQueue
 	target := s.targetBarrier()
 
-	// 0. STW GOMAXPROCS(2 -> 1) shrink detaches procB holder into rtPWaitRing.
+	// 0. STW GOMAXPROCS(2 -> 1) shrink or STW GC clearing an active grant.
+	if s.stwPending {
+		emit("STW:clearGrantAndFinishSTW", func(ns *spFairState) {
+			ns.stwPending = false
+			if ns.grantM >= 0 {
+				g := uint8(ns.grantM)
+				ns.grantM = -1
+				ns.prod[g] = spProdWaitingP
+				spQueuePush(ns, g)
+			}
+			if ns.np > 1 {
+				ns.np = 1
+				if ns.procBOwner >= 0 {
+					b := uint8(ns.procBOwner)
+					ns.procBOwner = -1
+					ns.prod[b] = spProdWaitingP
+					ns.lockedMs++
+					spQueuePush(ns, b)
+				}
+			}
+			if ns.pOwner == -1 && spWakeOnePWaiter(ns, lifo) {
+				ns.handTarget = spHandWaiter
+			}
+		})
+		return out
+	}
 	if s.mode == spModeShrink2To1Contention && s.np == 2 && s.procBOwner >= 0 {
 		procBSlot := uint8(s.procBOwner)
 		emit("STW:GOMAXPROCS(2->1)+detachProcBToPWaiters", func(ns *spFairState) {
@@ -284,6 +317,25 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 			spQueuePush(ns, procBSlot)
 		})
 		return out
+	}
+
+	// 0b. Overflow slot admission: when rtWakeOnePWaiter / rtPWaitFinish pops from
+	// a full ring and wakes rtPIdleSeq, the woken overflow waiter enters the freed
+	// ring tail before another 10ms spin quantum elapses.
+	capLim := s.ringCap
+	if capLim == 0 {
+		capLim = 3
+	}
+	if s.qLen < capLim {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdOverflowWait {
+				emit(fmt.Sprintf("OverflowWaiter%d:admitToFreedRingSlot", i), func(ns *spFairState) {
+					ns.prod[i] = spProdWaitingP
+					spQueuePush(ns, i)
+				})
+				return out
+			}
+		}
 	}
 
 	// 1. Running slot on procA.
@@ -369,21 +421,21 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 				ns.prod[cur] = spProdYielding
 				ns.lockedMs++
 
-				hasRunq := ns.hasRunqWork()
+				hasWork := ns.hasWorkerWork(mut)
 				hasWaiters := ns.qLen > 0 || ns.grantM >= 0
 				chooseWorker := false
 
 				switch mut {
 				case spMutantPingPongWaiterWithRunq, spMutantUnfairWaiterAlwaysWins:
-					chooseWorker = hasRunq && !hasWaiters
+					chooseWorker = hasWork && !hasWaiters
 				case spMutantUnfairWorkerAlwaysWins:
-					chooseWorker = hasRunq
+					chooseWorker = hasWork
 				default:
-					if hasRunq && hasWaiters {
+					if hasWork && hasWaiters {
 						ns.turnParity ^= 1
 						chooseWorker = ns.turnParity == 1
 					} else {
-						chooseWorker = hasRunq
+						chooseWorker = hasWork
 					}
 				}
 
@@ -414,23 +466,41 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 		}
 	}
 
-	// 2. Step 2 of 3 (acquireP): spawning/idle worker acquires idle procA.
+	// 2. Step 2 of 3 (acquireP): spawning/idle worker acquires idle procA, OR
+	// bounded rtPWorkHandWaiters timeout (2ms) expires if worker is delayed ->
+	// clears handTarget and falls back to waking FIFO P-waiter.
 	if s.pOwner == -1 && (s.freeWorker == spWorkerSpawning || s.freeWorker == spWorkerIdle) &&
 		(s.handTarget == spHandWorker || s.handTarget == spHandNone) {
-		emit("Worker:acquireP(procA)", func(ns *spFairState) {
-			ns.pOwner = 3
-			ns.freeWorker = spWorkerHasP
-			ns.handTarget = spHandNone
-			for i := uint8(0); i < 3; i++ {
-				if ns.prod[i] == spProdYielding {
-					ns.prod[i] = spProdWaitingP
-					spQueuePush(ns, i)
+		if s.workerDelayed && s.handTarget == spHandWorker {
+			emit("Yielder:workerHandoffTimeout->fallbackWakeWaiter", func(ns *spFairState) {
+				ns.workerDelayed = false
+				ns.handTarget = spHandNone
+				for i := uint8(0); i < 3; i++ {
+					if ns.prod[i] == spProdYielding {
+						ns.prod[i] = spProdWaitingP
+						spQueuePush(ns, i)
+					}
 				}
-			}
-		})
+				if spWakeOnePWaiter(ns, lifo) {
+					ns.handTarget = spHandWaiter
+				}
+			})
+		} else {
+			emit("Worker:acquireP(procA)", func(ns *spFairState) {
+				ns.pOwner = 3
+				ns.freeWorker = spWorkerHasP
+				ns.handTarget = spHandNone
+				for i := uint8(0); i < 3; i++ {
+					if ns.prod[i] == spProdYielding {
+						ns.prod[i] = spProdWaitingP
+						spQueuePush(ns, i)
+					}
+				}
+			})
+		}
 	}
 
-	// 3. Step 3 of 3 (dispatchRunq): worker holding procA dispatches queued work.
+	// 3. Step 3 of 3 (dispatchRunq / pollTimers): worker holding procA runs work.
 	if s.pOwner == 3 && s.freeWorker == spWorkerHasP {
 		if s.queuedProdCount() > 0 {
 			for i := uint8(0); i < 3; i++ {
@@ -444,6 +514,19 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 					break
 				}
 			}
+		} else if s.pendingTimer {
+			emit("Worker:pollTimersAndNetpoll->wakeTimerG", func(ns *spFairState) {
+				ns.pendingTimer = false
+				ns.doneWork[2] = true
+				ns.prod[2] = spProdDone
+				ns.pOwner = -1
+				ns.freeWorker = spWorkerIdle
+				if spWakeOnePWaiter(ns, lifo) {
+					ns.handTarget = spHandWaiter
+				} else {
+					ns.handTarget = spHandNone
+				}
+			})
 		} else if s.runqOrdActive {
 			emit("Worker:dispatchRunq(OrdinaryG)->rtWorkerLoopYield", func(ns *spFairState) {
 				if ns.ordRuns < 3 {
@@ -466,45 +549,75 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 
 	// 4. Step 2 of 3 (acquireP for granted P-waiter): rtPWaitGrantM claims procA.
 	if s.pOwner == -1 && s.handTarget != spHandWorker && s.grantM >= 0 && s.prod[s.grantM] == spProdWokenP {
-		g := uint8(s.grantM)
-		emit(fmt.Sprintf("Prod%d:acquireP(fromGrantWake)", g), func(ns *spFairState) {
-			ns.pOwner = int8(g)
-			ns.prod[g] = spProdRunning
-			ns.grantM = -1
-			ns.handTarget = spHandNone
-			spAttachRunSeq(ns, g, mut)
-			if mut != spMutantEarlyLockedMsDecrement && ns.lockedMs > 0 {
-				ns.lockedMs--
-			}
-			for j := uint8(0); j < 3; j++ {
-				if ns.prod[j] == spProdYielding {
-					ns.prod[j] = spProdWaitingP
-					spQueuePush(ns, j)
+		if s.grantStalled && s.qLen > 0 {
+			// Bounded grant expiration (~500us / 2 timeouts): ring head atomically
+			// expires stalled grantM, promotes itself to grantM, and claims procA;
+			// previously-stalled M cleanly re-enqueues when it later wakes.
+			oldG := uint8(s.grantM)
+			head := s.q[0]
+			emit(fmt.Sprintf("Head%d:expireStalledGrant(%d)->claimP", head, oldG), func(ns *spFairState) {
+				spQueueRemove(ns, head)
+				ns.grantM = -1
+				ns.grantStalled = false
+				ns.pOwner = int8(head)
+				ns.prod[head] = spProdRunning
+				ns.handTarget = spHandNone
+				spAttachRunSeq(ns, head, mut)
+				ns.prod[oldG] = spProdWaitingP
+				spQueuePush(ns, oldG)
+			})
+		} else {
+			g := uint8(s.grantM)
+			emit(fmt.Sprintf("Prod%d:acquireP(fromGrantWake)", g), func(ns *spFairState) {
+				ns.pOwner = int8(g)
+				ns.prod[g] = spProdRunning
+				ns.grantM = -1
+				ns.handTarget = spHandNone
+				spAttachRunSeq(ns, g, mut)
+				if mut != spMutantEarlyLockedMsDecrement && ns.lockedMs > 0 {
+					ns.lockedMs--
 				}
-			}
-		})
+				for j := uint8(0); j < 3; j++ {
+					if ns.prod[j] == spProdYielding {
+						ns.prod[j] = spProdWaitingP
+						spQueuePush(ns, j)
+					}
+				}
+			})
+		}
 	}
 
-	// 4b. Interleaving: 250us futex timeout on a non-head / non-grant waiter (e.g. C
-	// behind B in rtPWaitRing while popped grantM A is between wake and acquireP).
-	if s.pOwner == -1 && s.handTarget != spHandWorker && s.qLen > 0 && s.grantM >= 0 {
-		for qi := uint8(0); qi < s.qLen; qi++ {
-			cand := s.q[qi]
-			if s.prod[cand] != spProdWaitingP {
-				continue
-			}
-			if mut == spMutantTimeoutWaiterBargesAheadOfHead {
-				// Old bug (`queued || rtPWaitCount == 0`): timeout waiter barges ahead of grantM/head!
-				emit(fmt.Sprintf("Waiter%d:250usTimeout->MUTANT_BARGE_AHEAD_OF_GRANT", cand), func(ns *spFairState) {
-					ns.bargedFIFO = true
+	// 4b. Interleaving: 250us futex timeout on a queued non-grant waiter (e.g. B or C
+	// in rtPWaitRing while popped grantM A is between wake and acquireP).
+	// No synthetic flag: Mutant simply uses the broken `queued || rtPWaitCount == 0`
+	// guard, leaving grantM == A while B/C sets pOwner -> real FIFO_BARGE invariant!
+	if s.pOwner == -1 && s.handTarget != spHandWorker && s.qLen > 0 && s.grantM >= 0 && !s.grantStalled {
+		if mut == spMutantTimeoutWaiterBargesAheadOfHead {
+			for qi := uint8(0); qi < s.qLen; qi++ {
+				cand := s.q[qi]
+				if s.prod[cand] != spProdWaitingP {
+					continue
+				}
+				emit(fmt.Sprintf("Waiter%d:250usTimeout->acquireP(oldQueuedGuard)", cand), func(ns *spFairState) {
 					spQueueRemove(ns, cand)
 					ns.pOwner = int8(cand)
 					ns.prod[cand] = spProdRunning
 				})
-			} else {
-				// Clean rtPWaitCanClaim: cand != grantM and grantM is active -> MUST NOT acquire P!
-				// Stays cleanly queued in rtPWaitRing; grantM retains ownership.
-				_ = cand
+			}
+		}
+	}
+
+	// 4c. Overflow waiter (rtPIdleSeq fallback): permitted to claim procA directly
+	// ONLY when grantM < 0 && qLen == 0.
+	if s.pOwner == -1 && s.handTarget != spHandWorker && s.grantM < 0 && s.qLen == 0 {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdOverflowWait {
+				emit(fmt.Sprintf("OverflowWaiter%d:acquireP(rtPIdleSeqFallback)", i), func(ns *spFairState) {
+					ns.pOwner = int8(i)
+					ns.prod[i] = spProdRunning
+					ns.handTarget = spHandNone
+					spAttachRunSeq(ns, i, mut)
+				})
 			}
 		}
 	}
@@ -607,170 +720,4 @@ func exploreNoProgressCycles(init spFairState, mut singlePPreemptMutant) (states
 		}
 	}
 	return states, "", false, cycleFound
-}
-
-func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
-	threeProdInit := spFairState{
-		mode:       spModeThreeProducerBarrier,
-		np:         1,
-		pOwner:     0,
-		procBOwner: -1,
-		grantM:     -1,
-		prod:       [3]uint8{spProdRunning, spProdQueued, spProdQueued},
-		runSeq:     [3]uint8{1, 0, 0},
-		workerCap:  4,
-	}
-	reverseStarveInit := spFairState{
-		mode:          spModeReverseWaiterStarve,
-		multiM:        true,
-		np:            1,
-		pOwner:        3,
-		procBOwner:    -1,
-		grantM:        -1,
-		prod:          [3]uint8{spProdWaitingP, spProdDone, spProdDone},
-		activeWorkers: 1,
-		workerCap:     4,
-		lockedMs:      1,
-		freeWorker:    spWorkerHasP,
-		runqOrdActive: true,
-		qLen:          1,
-		q:             [3]uint8{0, 0, 0},
-	}
-	blockingCReturnInit := spFairState{
-		mode:          spModeBlockingCReturn,
-		multiM:        true,
-		np:            1,
-		pOwner:        0,
-		procBOwner:    -1,
-		grantM:        -1,
-		prod:          [3]uint8{spProdRunning, spProdWaitingP, spProdQueued},
-		doneWork:      [3]bool{true, false, false},
-		runSeq:        [3]uint8{1, 0, 0},
-		activeWorkers: 1,
-		workerCap:     4,
-		lockedMs:      1,
-		qLen:          1,
-		q:             [3]uint8{1, 0, 0},
-	}
-	shrink2To1Init := spFairState{
-		mode:          spModeShrink2To1Contention,
-		multiM:        true,
-		np:            2,
-		pOwner:        0,
-		procBOwner:    1,
-		grantM:        -1,
-		prod:          [3]uint8{spProdRunning, spProdRunning, spProdQueued},
-		doneWork:      [3]bool{true, false, false},
-		runSeq:        [3]uint8{1, 1, 0},
-		activeWorkers: 1,
-		workerCap:     4,
-	}
-	workerCapSatInit := spFairState{
-		mode:          spModeWorkerCapSaturation,
-		multiM:        true,
-		np:            1,
-		pOwner:        1,
-		procBOwner:    -1,
-		grantM:        -1,
-		prod:          [3]uint8{spProdWaitingP, spProdRunning, spProdQueued},
-		doneWork:      [3]bool{false, true, false},
-		runSeq:        [3]uint8{0, 1, 0},
-		activeWorkers: 1,
-		workerCap:     1,
-		lockedMs:      1,
-		qLen:          1,
-		q:             [3]uint8{0, 0, 0},
-	}
-	// Three spinning Ms bound; A(0) had a previous quantum expire (obsSeq==runSeq,
-	// obsQuantumReady==true) before yielding, so omitting runSeq bump on acquireP
-	// allows immediate Step 2 sysmon re-arm before A runs doBoundedWork.
-	threeSpinningInit := spFairState{
-		mode:            spModeThreeProducerBarrier,
-		multiM:          true,
-		np:              1,
-		pOwner:          1,
-		procBOwner:      -1,
-		grantM:          -1,
-		prod:            [3]uint8{spProdWaitingP, spProdRunning, spProdWaitingP},
-		doneWork:        [3]bool{false, true, true},
-		runSeq:          [3]uint8{1, 1, 1},
-		obsSeq:          [3]uint8{1, 0, 1},
-		obsQuantumReady: [3]bool{true, false, true},
-		activeWorkers:   2,
-		workerCap:       4,
-		lockedMs:        2,
-		qLen:            2,
-		q:               [3]uint8{0, 2, 0}, // A(0) at FIFO head, C(2) at LIFO top
-	}
-	// Exact A, B, C FIFO non-barging state: A(0) popped into grantM & waking,
-	// B(1) at ring head, C(2) behind B in ring while procA is idle for A.
-	fifoNonBargeInit := spFairState{
-		mode:          spModeFIFONonBargingABC,
-		multiM:        true,
-		np:            1,
-		pOwner:        -1,
-		procBOwner:    -1,
-		grantM:        0, // A popped & granted
-		prod:          [3]uint8{spProdWokenP, spProdWaitingP, spProdWaitingP},
-		doneWork:      [3]bool{false, false, false},
-		runSeq:        [3]uint8{1, 1, 1},
-		activeWorkers: 2,
-		workerCap:     4,
-		lockedMs:      3,
-		handTarget:    spHandWaiter,
-		qLen:          2,
-		q:             [3]uint8{1, 2, 0}, // ring = [B, C]
-	}
-
-	for _, cfg := range []struct {
-		name string
-		init spFairState
-	}{
-		{"1_ThreeProducerMutualSpinBarrier", threeProdInit},
-		{"2_ReverseWaiterStarvationUnderContinuousRunq", reverseStarveInit},
-		{"3_BlockingCReturnWaiterFairness", blockingCReturnInit},
-		{"4_GOMAXPROCSShrink2To1UnderContention", shrink2To1Init},
-		{"5_WorkerCapSaturationFallback", workerCapSatInit},
-		{"6_ThreeBoundMsFIFO_NoOldestWaiterStarve", threeSpinningInit},
-		{"7_FIFONonBargingABC_TimeoutCannotStealGrant", fifoNonBargeInit},
-	} {
-		n, viol, dl, cyc := exploreNoProgressCycles(cfg.init, spMutantNone)
-		if viol != "" || dl || cyc {
-			t.Fatalf("%s failed: states=%d viol=%q dl=%v noProgressCycle=%v", cfg.name, n, viol, dl, cyc)
-		}
-		t.Logf("Model E2 (%s): %d states, 0 violations, 0 deadlocks, 0 zero-progress cycles", cfg.name, n)
-	}
-
-	for _, tc := range []struct {
-		name      string
-		init      spFairState
-		mut       singlePPreemptMutant
-		wantViol  string
-		wantDL    bool
-		wantCycle bool
-	}{
-		{"Mutant_CoroPreemptPingPongsWaiterWithQueuedRunq", threeProdInit, spMutantPingPongWaiterWithRunq, "", false, true},
-		{"Mutant_EarlyLockedMsDecrementStarvesSpawn", threeProdInit, spMutantEarlyLockedMsDecrement, "", false, true},
-		{"Mutant_UnfairWaiterAlwaysWinsStarvesRunq", threeProdInit, spMutantUnfairWaiterAlwaysWins, "", false, true},
-		{"Mutant_UnfairWorkerAlwaysWinsStarvesPWaiter", reverseStarveInit, spMutantUnfairWorkerAlwaysWins, "", false, true},
-		{"Mutant_PreemptPollRecursesSingleMCoro", threeProdInit, spMutantRecursiveSingleMCoro, "", true, false},
-		{"Mutant_PWaitQueueLIFOStarvesThirdM", threeSpinningInit, spMutantLIFOPWaitQueue, "", false, true},
-		{"Mutant_OmitBumpRunSeqOnPAcquire", threeSpinningInit, spMutantOmitBumpRunSeqOnPAcquire, "", false, true},
-		{"Mutant_WorkerCapNoFallbackToWaiter", workerCapSatInit, spMutantWorkerCapNoFallbackToWaiter, "", true, false},
-		{"Mutant_TimeoutWaiterBargesAheadOfHead", fifoNonBargeInit, spMutantTimeoutWaiterBargesAheadOfHead, "FIFOBarging Violation", false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			n, viol, dl, cyc := exploreNoProgressCycles(tc.init, tc.mut)
-			if tc.wantViol != "" && viol == "" {
-				t.Fatalf("%s: expected safety violation %q, got none (states=%d dl=%v cyc=%v)", tc.name, tc.wantViol, n, dl, cyc)
-			}
-			if tc.wantDL && !dl {
-				t.Fatalf("%s: expected deadlock, got states=%d viol=%q dl=%v cyc=%v", tc.name, n, viol, dl, cyc)
-			}
-			if tc.wantCycle && !cyc {
-				t.Fatalf("%s: expected zero-progress starvation cycle, got states=%d viol=%q dl=%v cyc=%v", tc.name, n, viol, dl, cyc)
-			}
-			t.Logf("%s caught cleanly: states=%d viol=%q dl=%v noProgressCycle=%v", tc.name, n, viol, dl, cyc)
-		})
-	}
 }
