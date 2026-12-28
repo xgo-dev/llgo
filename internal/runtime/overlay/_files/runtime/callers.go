@@ -593,17 +593,12 @@ func Callers(skip int, pc []uintptr) int {
 			}
 			continue
 		}
-		// Fallback when PCLN is absent (-pclntab=none): match recorded entry PCs
-		// (cross-platform, works even on stripped Linux/Windows binaries) and
-		// fall back to OS symbol lookup so Callers/Caller stops cleanly at the
-		// iter.Pull coroutine boundary and skips internal resume trampolines.
-		if entry != 0 {
-			if entry == rtCoroRunInitialPC || entry == rtCoroRunResumePC || entry == rtCallCoroFnPC {
-				break
-			}
-			if entry == rtCallResumePC {
-				continue
-			}
+		// Fallback when PCLN is absent (-pclntab=none): match ONLY the LSDA-bearing
+		// rtCoroRunInitial / rtCoroRunResume entry PCs (which never merge with
+		// frameless trampolines like rtCallRawFn1 in compact-unwind tables), plus
+		// OS symbol lookup when symbols are present.
+		if entry != 0 && (entry == rtCoroRunInitialPC || entry == rtCoroRunResumePC) {
+			break
 		}
 		var fallbackName string
 		if fr, _, hit := rtLookupResolvedPC(queryPC, false); hit {

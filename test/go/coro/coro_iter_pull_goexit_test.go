@@ -639,4 +639,64 @@ func TestCoroIterPullCallersBoundary(t *testing.T) {
 		assertNoConsumerOrCoroBridgeLeak(t, "nested stop-defer Callers", innerStopCallers, nestedForbidden...)
 		assertNoConsumerOrCoroBridgeLeak(t, "nested stop-defer Caller(skip)", innerStopSkip, nestedForbidden...)
 	})
+
+	t.Run("OrdinaryGoroutineNotTruncated", func(t *testing.T) {
+		type res struct {
+			n     int
+			names []string
+		}
+		ch := make(chan res, 1)
+		var leaf, mid func()
+		leaf = func() {
+			var pcs [32]uintptr
+			n := runtime.Callers(1, pcs[:])
+			var names []string
+			frames := runtime.CallersFrames(pcs[:n])
+			for {
+				fr, more := frames.Next()
+				names = append(names, fr.Function)
+				if !more {
+					break
+				}
+			}
+			ch <- res{n: n, names: names}
+		}
+		mid = func() { leaf() }
+		// Also verify main/subtest goroutine reaches testing.tRunner (or full
+		// stack depth when stripped under -pclntab=none -ldflags="-s -w").
+		var directPCs [32]uintptr
+		directN := runtime.Callers(1, directPCs[:])
+		var directNames []string
+		frames := runtime.CallersFrames(directPCs[:directN])
+		for {
+			fr, more := frames.Next()
+			directNames = append(directNames, fr.Function)
+			if !more {
+				break
+			}
+		}
+		if directN < 3 {
+			t.Fatalf("direct goroutine Callers unexpectedly truncated: n=%d names=%v", directN, directNames)
+		}
+		if len(directNames) > 0 && directNames[0] != "" {
+			foundRunner := false
+			for _, fn := range directNames {
+				if strings.Contains(fn, "testing.tRunner") {
+					foundRunner = true
+					break
+				}
+			}
+			if !foundRunner {
+				t.Fatalf("direct goroutine Callers missing testing.tRunner: names=%v", directNames)
+			}
+		} else if directN < 5 {
+			t.Fatalf("stripped direct goroutine Callers unexpectedly truncated: n=%d names=%v", directN, directNames)
+		}
+
+		go func() { mid() }()
+		got := <-ch
+		if got.n < 4 {
+			t.Fatalf("ordinary spawned goroutine Callers truncated: n=%d names=%v", got.n, got.names)
+		}
+	})
 }
