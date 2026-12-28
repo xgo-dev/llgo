@@ -46,6 +46,23 @@ func cStore32(p *uint32, v uint32)
 //go:linkname cFence C.llgo_core1_fence
 func cFence()
 
+// The cross-core wakeup (IPI) primitives the runner's park path uses.
+//
+//go:linkname cWake C.llgo_core1_wake
+func cWake()
+
+//go:linkname cClearWake C.llgo_core1_clear_wake
+func cClearWake()
+
+//go:linkname cIntrOff C.llgo_core1_intr_off
+func cIntrOff()
+
+//go:linkname cIntrOn C.llgo_core1_intr_on
+func cIntrOn()
+
+//go:linkname cWFI C.llgo_core1_wfi
+func cWFI()
+
 // bindWorker binds HP core 1's worker goroutine to the static stack, publishes
 // it as that core's current G, and hands the runtime the "a job is in flight"
 // probe the heap-ownership guard uses (runtime.Core1Worker).
@@ -57,6 +74,16 @@ func bindWorker(stackLo, stackHi uintptr, busy func() bool) bool
 // object: the C accessors only read and write them as volatile words, so the
 // compiler cannot hoist the runner's poll loop or reorder the handover.
 var jobSlot = newSlot(cLoad32, cStore32, cFence)
+
+// core1Runner is the runner's idle loop: it runs a posted job when one is
+// waiting and otherwise parks core 1 in WFI until the poster's IPI wakes it.
+var core1Runner = runner{
+	slot:      jobSlot,
+	disable:   cIntrOff,
+	clearWake: cClearWake,
+	enable:    cIntrOn,
+	wait:      cWFI,
+}
 
 // waitSpins bounds how long a poster polls for completion before giving up:
 // the belt-and-braces wedge detector the wakenet work slot carried (seconds
@@ -127,10 +154,7 @@ func Ensure() bool {
 // visible to core 0 once Run returns (or Idle/Wait reports completion), and
 // core 0's writes before the post are visible to the job at entry.
 func Run(fn func()) bool {
-	if !Ensure() {
-		return false
-	}
-	return jobSlot.post(fn) && jobSlot.wait(waitSpins)
+	return Post(fn) && jobSlot.wait(waitSpins)
 }
 
 // Post hands fn to HP core 1 and returns immediately, so core 0 can do other
@@ -144,7 +168,11 @@ func Post(fn func()) bool {
 	if !Ensure() {
 		return false
 	}
-	return jobSlot.post(fn)
+	if !jobSlot.post(fn) {
+		return false
+	}
+	cWake()
+	return true
 }
 
 // Idle reports whether the job last handed to HP core 1 has finished. It is
@@ -173,12 +201,13 @@ func core1Ensure() int32 {
 }
 
 // llgoCore1Main is the Go runner loop core 1 calls after its entry has set up
-// gp, the PMA window, the stack, the FPU state and interrupts. It runs
-// forever: one jobSlot.runNext per posted job.
+// gp, the PMA window, the stack, the FPU state, the trap vector and
+// interrupts. It runs forever: one runner step per parked wakeup or posted
+// job.
 //
 //export llgoCore1Main
 func core1Loop() {
 	for {
-		jobSlot.runNext()
+		core1Runner.step()
 	}
 }

@@ -1,6 +1,7 @@
 package core1
 
 import (
+	"slices"
 	"sync/atomic"
 	"testing"
 )
@@ -138,5 +139,155 @@ func TestCountersWrap(t *testing.T) {
 		if !s.wait(4) {
 			t.Fatalf("round %d: wait did not report done after runNext", round)
 		}
+	}
+}
+
+func TestTryRunNonBlocking(t *testing.T) {
+	s := hostSlot()
+	if s.tryRun() {
+		t.Fatal("tryRun on an empty slot reported a job")
+	}
+	ran := 0
+	if !s.post(func() { ran++ }) {
+		t.Fatal("post refused")
+	}
+	if !s.tryRun() {
+		t.Fatal("tryRun did not run the posted job")
+	}
+	if ran != 1 || !s.idle() {
+		t.Fatalf("tryRun ran %d times, idle = %v", ran, s.idle())
+	}
+	if s.tryRun() {
+		t.Fatal("tryRun reran an acknowledged job")
+	}
+}
+
+// parkHarness drives the runner state machine with host stand-ins for the
+// rv32 park primitives, and replays a post at a chosen step of the park to
+// check the wakeup handover does not lose it.
+type parkHarness struct {
+	slot     *slot
+	log      []string
+	latched  bool // the wake latch the poster sets and the park clears
+	onClear  func(*parkHarness)
+	onWait   func(*parkHarness)
+	waitSeen bool
+}
+
+func newParkHarness(postAt func(h *parkHarness)) *parkHarness {
+	h := &parkHarness{slot: hostSlot()}
+	h.onClear = postAt
+	return h
+}
+
+func (h *parkHarness) post() {
+	h.latched = true
+	if !h.slot.post(func() {}) {
+		panic("post refused in harness")
+	}
+}
+
+func (h *parkHarness) runner() *runner {
+	return &runner{
+		slot:    h.slot,
+		disable: func() { h.log = append(h.log, "disable") },
+		clearWake: func() {
+			h.log = append(h.log, "clear")
+			h.latched = false
+			if h.onClear != nil {
+				h.onClear(h)
+			}
+		},
+		enable: func() { h.log = append(h.log, "enable") },
+		wait: func() {
+			h.log = append(h.log, "wait")
+			h.waitSeen = true
+			if h.onWait != nil {
+				h.onWait(h)
+			}
+		},
+	}
+}
+
+func TestRunnerRunsPostedJob(t *testing.T) {
+	h := newParkHarness(nil)
+	ran := false
+	if !h.slot.post(func() { ran = true }) {
+		t.Fatal("post refused")
+	}
+	h.runner().step()
+	if !ran {
+		t.Fatal("runner with a posted job did not run it")
+	}
+	if len(h.log) != 0 || h.waitSeen {
+		t.Fatalf("runner touched the park path with a job waiting: %v", h.log)
+	}
+}
+
+func TestRunnerParksAndWakesOnPost(t *testing.T) {
+	h := newParkHarness(nil)
+	h.onWait = func(h *parkHarness) {
+		// The poster wakes the parked hart: publish the slot and latch the IPI.
+		h.latched = true
+		if !h.slot.post(func() {}) {
+			t.Fatal("post refused while parked")
+		}
+	}
+	r := h.runner()
+	r.step()
+	if !h.waitSeen {
+		t.Fatal("runner never reached the wait on an idle slot")
+	}
+	want := []string{"disable", "clear", "wait", "clear", "enable"}
+	if !slices.Equal(h.log, want) {
+		t.Fatalf("park sequence = %v, want %v", h.log, want)
+	}
+	if h.latched {
+		t.Fatal("wake latch survived the post-wait clear")
+	}
+	if h.slot.idle() {
+		t.Fatal("job posted from the wait was not pending")
+	}
+	h.log = nil
+	r.step()
+	if !h.slot.idle() || len(h.log) != 0 {
+		t.Fatalf("runner did not consume the woken job: idle=%v log=%v", h.slot.idle(), h.log)
+	}
+}
+
+func TestRunnerRechecksSlotAfterClearingWake(t *testing.T) {
+	h := newParkHarness(nil)
+	h.onClear = func(h *parkHarness) {
+		// A post that lands right after the clear is visible to the re-check,
+		// so the runner must not go to WFI at all.
+		h.post()
+	}
+	r := h.runner()
+	r.step()
+	if h.waitSeen {
+		t.Fatal("runner parked although the re-check saw a job")
+	}
+	want := []string{"disable", "clear", "enable"}
+	if !slices.Equal(h.log, want) {
+		t.Fatalf("recheck sequence = %v, want %v", h.log, want)
+	}
+	if h.slot.idle() {
+		t.Fatal("job posted after the clear is not pending")
+	}
+}
+
+func TestRunnerClearsStaleWakeBeforeParking(t *testing.T) {
+	h := newParkHarness(nil)
+	h.latched = true // a wake from an earlier post that is already consumed
+	h.runner().step()
+	if !h.waitSeen {
+		t.Fatal("runner never reached the wait on an idle slot")
+	}
+	if h.latched {
+		t.Fatal("stale wake latch survived the pre-wait clear")
+	}
+	want := []string{"disable", "clear", "wait", "clear", "enable"}
+	if !slices.Equal(h.log, want) {
+		t.Fatalf("park sequence = %v, want %v", h.log, want)
 	}
 }

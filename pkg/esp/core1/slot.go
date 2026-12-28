@@ -17,9 +17,9 @@ package core1
 // Three words carry the protocol. seq counts posted jobs and is written only
 // by the poster, done counts finished jobs and is written only by the runner,
 // and job holds the Go function value of the job in flight. post publishes
-// job and then advances seq; runNext waits for seq to differ from done, reads
-// job, runs it, and advances done. The counters are compared for equality, so
-// their uint32 wraparound is harmless.
+// job and then advances seq; the runner waits for seq to differ from done,
+// reads job, runs it, and advances done. The counters are compared for
+// equality, so their uint32 wraparound is harmless.
 //
 // The word and fence operations are injected so the same state machine runs
 // on the target (volatile C accesses: the rv32 Go atomics are single-hart and
@@ -78,11 +78,12 @@ func (s *slot) wait(spins uint32) bool {
 	}
 }
 
-// runNext blocks until a job is posted, runs it, and acknowledges it. It is
-// the core-1 runner's entire loop body.
-func (s *slot) runNext() {
+// tryRun runs a posted job if one is waiting, without blocking: it returns
+// true when a job ran and false when the slot was idle.
+func (s *slot) tryRun() bool {
 	done := s.load32(&s.done)
-	for s.load32(&s.seq) == done {
+	if s.load32(&s.seq) == done {
+		return false
 	}
 	s.fence()
 	fn := s.job
@@ -91,4 +92,46 @@ func (s *slot) runNext() {
 	}
 	s.fence()
 	s.store32(&s.done, done+1)
+	return true
+}
+
+// runNext blocks until a job is posted, runs it, and acknowledges it.
+func (s *slot) runNext() {
+	for !s.tryRun() {
+	}
+}
+
+// runner is the core-1 loop: it runs a posted job when one is waiting and
+// otherwise parks the hart until the poster wakes it.
+//
+// The park steps are injected because they are target primitives (mask this
+// hart's interrupts, clear the wake latch, WFI, unmask) and so the handover
+// can be exercised under host tests, including the wakeup races. Their order
+// is the protocol: the wake latch is cleared *before* re-checking the slot, so
+// a wake that lands after the clear is either caught by the re-check or wakes
+// the wait. A wake the clear drops can only belong to a post whose seq the
+// re-check is about to see (post publishes seq before it wakes).
+type runner struct {
+	slot      *slot
+	disable   func() // mask this hart's interrupts
+	clearWake func() // clear the wake latch
+	enable    func() // unmask this hart's interrupts
+	wait      func() // WFI: wake on any locally enabled pending interrupt
+}
+
+// step runs one posted job if there is one, otherwise parks until the poster
+// wakes the hart. The caller loops.
+func (r *runner) step() {
+	if r.slot.tryRun() {
+		return
+	}
+	r.disable()
+	r.clearWake()
+	if !r.slot.idle() {
+		r.enable()
+		return
+	}
+	r.wait()
+	r.clearWake()
+	r.enable()
 }
