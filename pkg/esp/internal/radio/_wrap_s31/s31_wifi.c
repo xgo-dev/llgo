@@ -1242,22 +1242,6 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         S31LOG("[kick2] q%u rc=%d P0=%08x\n", (unsigned)q, (int)rc,
                    (unsigned)d[0]);
     }
-    /* RX kick: the auth response DOES arrive - boots show rxqHead set
-     * with pp_sig_cnt[17] stuck at 1 (the merge marker set, so every
-     * further pp_post(17) silently drops and the pp task never gets the
-     * queue item - the RX eb sits unprocessed and the CNX state machine
-     * never sees the response). Clear the counter and re-post: the pp
-     * task then consumes the item and hands the frame to the CNX match. */
-    uint32_t cnt_ptr = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;
-    if (cnt_ptr >= 0x2f000000u && cnt_ptr < 0x2f080000u) {
-        volatile uint8_t *cnt17 = (volatile uint8_t *)(uintptr_t)(cnt_ptr + 17u);
-        if (*cnt17 != 0) {
-            *cnt17 = 0;
-            extern void pp_post(int32_t, int32_t);
-            pp_post(17, 0);
-            S31LOG("[rxkick] sig17 cleared and re-posted\n");
-        }
-    }
     /* the ROM's own sig7 timer processor (tbl[89], byte 356): the pp
      * task runs this on every timer tick with the full TX context, and
      * it is the legitimate service for wait-path re-parked (bit16) frames
