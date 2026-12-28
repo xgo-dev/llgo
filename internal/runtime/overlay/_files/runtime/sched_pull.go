@@ -51,6 +51,8 @@ type coro struct {
 	fn             func(*coro)
 	gp             *g
 	caller         *g
+	lockM          *mState
+	lockThread     int32
 	waitDone       uint32
 	coroWaitActive uint32
 	done           bool
@@ -62,9 +64,23 @@ type coroSwitchWaitFrame struct {
 	c   *coro
 }
 
+//go:nosplit
+func rtCoroCheckLock(c *coro, mp *mState) {
+	if c.lockM != nil || (mp != nil && (mp.lockedThread != 0 || mp.id < 0)) {
+		if mp != c.lockM || mp.lockedThread != c.lockThread {
+			rtFatalWrite("fatal error: coro: OS thread locking must match locking at coroutine creation\n")
+			osExit(2)
+		}
+	}
+}
+
 func newcoro(f func(*coro)) *coro {
 	c := (*coro)(rtAllocZeroed(unsafe.Sizeof(coro{})))
 	c.fn = f
+	if mp := gTLS.m; mp != nil && (mp.lockedThread != 0 || mp.id < 0) {
+		c.lockM = mp
+		c.lockThread = mp.lockedThread
+	}
 	gp := rtAllocG()
 	gp.isCoro = true
 	gp.status = gWaiting
@@ -237,14 +253,14 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 		rtCoroRunInitial(c)
 		susp := t.suspFrame
 		t.suspFrame = nil
-		if gp.hasFlag(gFlagGoexitPending | gFlagGoexitForceKill) {
+		if gp.hasFlag(gFlagGoexitForceKill) || susp == nil {
 			rtFreeCoroChain(susp)
 			c.done = true
 			doneGP = gp
 			c.gp = nil
 			doneGP.gcFrame = nil
 			doneGP.status = gDead
-		} else if susp != nil {
+		} else {
 			gp.rootFrame = susp
 			gp.gcFrame = t.gcFrame
 			gp.status = gWaiting
@@ -256,12 +272,6 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 					rtAtomicStoreRelaxed32(&gp.parkState, gParkNone)
 				}
 			}
-		} else {
-			c.done = true
-			doneGP = gp
-			c.gp = nil
-			doneGP.gcFrame = nil
-			doneGP.status = gDead
 		}
 	} else if gp.rootFrame != nil {
 		prevStatus, prevIsRoot := mp.scratchResumeStatus, mp.scratchResumeIsRoot
@@ -273,7 +283,7 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 		mp.scratchDirectNoRetFrame, mp.pendingUnwindEx = prevDirectNoRet, prevPendingEx
 		susp := t.suspFrame
 		t.suspFrame = nil
-		if gp.hasFlag(gFlagGoexitPending|gFlagGoexitForceKill) || (status == coroDone && susp == nil) {
+		if gp.hasFlag(gFlagGoexitForceKill) || (status == coroDone && susp == nil) {
 			root := gp.rootFrame
 			gp.rootFrame = nil
 			rtFreeCoroChain(root)
@@ -318,6 +328,7 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 	t.closureCtx = prevClosureCtx
 	ehRestore(prevEHPanic, prevEHSlot)
 	if doneGP != nil {
+		rtCoroCheckLock(c, mp)
 		if doneGP.lockedCount > 0 {
 			if mp.lockedThread >= int32(doneGP.lockedCount) {
 				mp.lockedThread -= int32(doneGP.lockedCount)
@@ -405,20 +416,7 @@ func rtCoroDrive(c *coro, caller *g, mp *mState, t *tlsState) int32 {
 				gp.waitReason = waitReasonZero
 				continue
 			}
-			if rtMultiM == 0 {
-				for rtAtomicLoadRelaxed32(&c.waitDone) == 0 {
-					if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
-						rtLockedMParkWaitFlag(mp, caller, &c.waitDone)
-						break
-					}
-					if !rtScheduleStep(true) && rtAtomicLoadRelaxed32(&c.waitDone) == 0 && rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
-						rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-						osExit(2)
-					}
-				}
-			} else {
-				rtLockedMParkWaitFlag(mp, caller, &c.waitDone)
-			}
+			rtMainWaitFlag(&c.waitDone)
 			rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
 			continue
 		}
@@ -472,6 +470,7 @@ func coroswitch(c *coro) {
 
 	// Producer (inside c.gp) explicitly yielding back to caller.
 	if cur == c.gp {
+		rtCoroCheckLock(c, mp)
 		c.switched = true
 		gopark(waitReasonCoroutine)
 		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
@@ -482,6 +481,7 @@ func coroswitch(c *coro) {
 	if c.done {
 		return
 	}
+	rtCoroCheckLock(c, mp)
 	if rtCoroDrive(c, cur, mp, t) == coroSuspended {
 		pc := rtCoroSwitchWaitResumePC
 		if pc == 0 {

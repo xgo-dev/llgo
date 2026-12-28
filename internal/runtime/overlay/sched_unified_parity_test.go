@@ -48,6 +48,7 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	}
 
 	funcs := make(map[string]*ast.FuncDecl)
+	fileFuncs := make(map[string]*ast.FuncDecl)
 	fileCallsCanSuspendOn := make(map[string]bool)
 	names := make([]string, 0, len(rtFiles))
 	for name := range rtFiles {
@@ -91,6 +92,7 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 				continue
 			}
 			fnName := fn.Name.Name
+			fileFuncs[name+":"+fnName] = fn
 			if name != "sched_baremetal.go" && name != "alloc_bump.go" {
 				funcs[fnName] = fn
 			}
@@ -434,8 +436,11 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		})
 	}
 	checkFunc("rtCoroStepOnce", func(idents, sels, calls map[string]bool) {
-		if !calls["ehSaveAndClear"] || !calls["ehRestore"] || !calls["rtCoroRunInitial"] || !calls["rtCoroRunResume"] {
-			errs = append(errs, "rtCoroStepOnce must isolate EH via ehSaveAndClear/ehRestore and use rtCoroRunInitial/rtCoroRunResume")
+		if !calls["ehSaveAndClear"] || !calls["ehRestore"] || !calls["rtCoroRunInitial"] || !calls["rtCoroRunResume"] || !calls["rtCoroCheckLock"] {
+			errs = append(errs, "rtCoroStepOnce must isolate EH via ehSaveAndClear/ehRestore, check lock state, and use rtCoroRunInitial/rtCoroRunResume")
+		}
+		if idents["gFlagGoexitPending"] {
+			errs = append(errs, "rtCoroStepOnce must not kill c.gp on gFlagGoexitPending while live suspFrame exists (use gFlagGoexitForceKill only)")
 		}
 	})
 	for _, fnName := range []string{"rtCoroRunInitial", "rtCoroRunResume"} {
@@ -466,10 +471,47 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			}
 			return true
 		})
-		if !sels["switched"] || !sels["coroWaitActive"] || !calls["ehInUnwind"] || posPrep < 0 || posCommit < 0 || posPrep >= posCommit {
-			errs = append(errs, "rtCoroDrive must check c.switched, ehInUnwind(), set coroWaitActive, and call goparkOnG(caller) strictly before committing gp.parkState")
+		if !sels["switched"] || !sels["coroWaitActive"] || !calls["ehInUnwind"] || !calls["rtMainWaitFlag"] || posPrep < 0 || posCommit < 0 || posPrep >= posCommit {
+			errs = append(errs, "rtCoroDrive must check c.switched, ehInUnwind(), set coroWaitActive, wait via rtMainWaitFlag(&c.waitDone), and call goparkOnG(caller) strictly before committing gp.parkState")
 		}
 	})
+	checkFunc("rtWakeDirectParkedG", func(idents, sels, calls map[string]bool) {
+		fn := funcs["rtWakeDirectParkedG"]
+		if !calls["rtLockedWorkerWake"] || !idents["rtExtWaiters"] {
+			errs = append(errs, "rtWakeDirectParkedG must capture rtLockedWorkerWake result and check rtExtWaiters before skipping osFutexWake")
+		}
+		capturesWake := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+				return true
+			}
+			if ce, ok := as.Rhs[0].(*ast.CallExpr); ok && isIdent(ce.Fun, "rtLockedWorkerWake") {
+				capturesWake = true
+				return false
+			}
+			return true
+		})
+		if !capturesWake {
+			errs = append(errs, "rtWakeDirectParkedG must capture rtLockedWorkerWake bool return so foreign/worker direct parks always osFutexWake")
+		}
+	})
+	checkFunc("ehRecoverDirect", func(idents, sels, calls map[string]bool) {
+		if !calls["ehMarkReplacedDeferUnwindSlots"] || !idents["ehSlotPanicDeferResume"] {
+			errs = append(errs, "ehRecoverDirect must call ehMarkReplacedDeferUnwindSlots and recognize ehSlotPanicDeferResume")
+		}
+	})
+	checkFunc("ehWinRecoverDirect", func(idents, sels, calls map[string]bool) {
+		if !calls["ehWinMarkReplacedDeferUnwindSlots"] || !idents["ehSlotPanicDeferResume"] {
+			errs = append(errs, "ehWinRecoverDirect must call ehWinMarkReplacedDeferUnwindSlots and recognize ehSlotPanicDeferResume")
+		}
+	})
+	for _, key := range []string{"eh_dwarf.go:ehEndCatch", "eh_windows_amd64.go:ehEndCatch"} {
+		fn := fileFuncs[key]
+		if fn == nil || !astHasCall(fn.Body, "ehWrapPanicDeferSuspend") {
+			errs = append(errs, fmt.Sprintf("%s must wrap suspended unrecovered panic defers via ehWrapPanicDeferSuspend", key))
+		}
+	}
 	checkFunc("LockOSThread", func(idents, sels, calls map[string]bool) {
 		fn := funcs["LockOSThread"]
 		guardsCoro := false

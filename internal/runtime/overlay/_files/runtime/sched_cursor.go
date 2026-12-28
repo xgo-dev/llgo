@@ -110,6 +110,7 @@ func rtAdvanceCursor(gp *g, start unsafe.Pointer) {
 	if best != gp.rootFrame && (hdr.flags&cframeFlagCursorOK) == 0 {
 		best = gp.rootFrame
 	}
+	barrierHit := (hdr.flags & cframeFlagCursorBarrier) != 0
 	cur := start
 	for steps := 0; steps < 65536; steps++ {
 		next := (*coroFrameHeader)(cur).child
@@ -121,7 +122,10 @@ func rtAdvanceCursor(gp *g, start unsafe.Pointer) {
 			break
 		}
 		cframeSetParent(next, cur)
-		if (nextHdr.flags & cframeFlagCursorOK) != 0 {
+		if (nextHdr.flags & cframeFlagCursorBarrier) != 0 {
+			barrierHit = true
+		}
+		if !barrierHit && (nextHdr.flags&cframeFlagCursorOK) != 0 {
 			best = next
 		}
 		cur = next

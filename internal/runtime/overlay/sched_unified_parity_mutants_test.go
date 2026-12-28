@@ -460,7 +460,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 					"\t\t\t\tvar committed bool\n\t\t\t\tif rtMultiM == 0 {\n\t\t\t\t\tif gp.parkState == gParkParking {\n\t\t\t\t\t\tgp.parkState = gParkWaiting\n\t\t\t\t\t\tcommitted = true\n\t\t\t\t\t}\n\t\t\t\t} else {\n\t\t\t\t\tcommitted = rtAtomicCas32(&gp.parkState, gParkParking, gParkWaiting)\n\t\t\t\t}\n\t\t\t\trtAtomicStoreSeq32(&c.waitDone, 0)\n\t\t\t\trtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitStackless)\n\t\t\t\tgoparkOnG(caller, gp.waitReason)")
 				return model, f
 			},
-			wantMatch: "rtCoroDrive must check c.switched, ehInUnwind(), set coroWaitActive, and call goparkOnG(caller) strictly before committing gp.parkState",
+			wantMatch: "rtCoroDrive must check c.switched, ehInUnwind(), set coroWaitActive, wait via rtMainWaitFlag(&c.waitDone), and call goparkOnG(caller) strictly before committing gp.parkState",
 		},
 		{
 			name: "Mutant_CoroStepOmitsEHIsolation",
@@ -469,7 +469,60 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 				replaceOnce(t, f, "sched_pull.go", "prevEHPanic, prevEHSlot := ehSaveAndClear()", "var prevEHPanic, prevEHSlot unsafe.Pointer")
 				return model, f
 			},
-			wantMatch: "rtCoroStepOnce must isolate EH via ehSaveAndClear/ehRestore",
+			wantMatch: "rtCoroStepOnce must isolate EH via ehSaveAndClear/ehRestore, check lock state, and use rtCoroRunInitial/rtCoroRunResume",
+		},
+		{
+			name: "Mutant_CoroStepKillsGoexitPendingWithLiveSusp",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pull.go",
+					"if gp.hasFlag(gFlagGoexitForceKill) || susp == nil {",
+					"if gp.hasFlag(gFlagGoexitPending|gFlagGoexitForceKill) || susp == nil {")
+				return model, f
+			},
+			wantMatch: "rtCoroStepOnce must not kill c.gp on gFlagGoexitPending while live suspFrame exists",
+		},
+		{
+			name: "Mutant_CoroDriveUsesScheduleStepWithoutDone",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pull.go",
+					"rtMainWaitFlag(&c.waitDone)",
+					"rtScheduleStep(true)")
+				return model, f
+			},
+			wantMatch: "rtCoroDrive must check c.switched, ehInUnwind(), set coroWaitActive, wait via rtMainWaitFlag(&c.waitDone)",
+		},
+		{
+			name: "Mutant_WakeDirectOmitsExtAndLockedResult",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched.go",
+					"\twokeLocked := rtLockedWorkerWake(gp, wakeSeq)\n\tif wokeLocked || gp.usesDirectPark() || gp.role != gRoleNormal ||\n\t\trtAtomicLoadSeq32(&rtLockedMs) > 0 || rtAtomicLoadSeq64(&rtExtWaiters) != 0 {",
+					"\trtLockedWorkerWake(gp, wakeSeq)\n\tif gp.usesDirectPark() || gp.role != gRoleNormal || rtAtomicLoadSeq32(&rtLockedMs) > 0 {")
+				return model, f
+			},
+			wantMatch: "rtWakeDirectParkedG must capture rtLockedWorkerWake result and check rtExtWaiters",
+		},
+		{
+			name: "Mutant_RecoverOmitsDeferUnwindHostSlot",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				f["fault_unix.go"] = strings.ReplaceAll(f["fault_unix.go"], "ehMarkReplacedDeferUnwindSlots(fr, slot, sp)", "")
+				return model, f
+			},
+			wantMatch: "ehRecoverDirect must call ehMarkReplacedDeferUnwindSlots",
+		},
+		{
+			name: "Mutant_EndCatchDropsPanicOnDeferSuspend",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "eh_dwarf.go",
+					"return ehWrapPanicDeferSuspend(e, savedGoexit)",
+					"return false")
+				return model, f
+			},
+			wantMatch: "eh_dwarf.go:ehEndCatch must wrap suspended unrecovered panic defers via ehWrapPanicDeferSuspend",
 		},
 		{
 			name: "Mutant_LockOSThreadMigratesCoroG",

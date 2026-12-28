@@ -306,21 +306,21 @@ func rtLockedWorkerLeave(gp *g) {
 // from its parked counter.
 //
 //go:nosplit
-func rtLockedWorkerWake(gp *g, wakeSeq uint32) {
+func rtLockedWorkerWake(gp *g, wakeSeq uint32) bool {
 	for {
 		v := rtAtomicLoadSeq32(&gp.lockedParked)
 		st := v & gLockedParkStateMask
 		if st == gLockedParkNone || st == gLockedParkWoken {
-			return
+			return false
 		}
 		if rtLockedGenAtOrAfter(v>>gLockedParkGenShift, wakeSeq) {
-			return
+			return false
 		}
 		tag := v &^ gLockedParkStateMask
 		switch st {
 		case gLockedParkEntering:
 			if rtAtomicCas32(&gp.lockedParked, v, tag|gLockedParkWoken) {
-				return
+				return true
 			}
 		case gLockedParkCommitting, gLockedParkLeaving:
 			rtProcPause()
@@ -328,7 +328,7 @@ func rtLockedWorkerWake(gp *g, wakeSeq uint32) {
 			if rtAtomicCas32(&gp.lockedParked, v, tag|gLockedParkLeaving) {
 				rtLockedParkCountAdd(v, -1)
 				rtAtomicStoreSeq32(&gp.lockedParked, tag|gLockedParkWoken)
-				return
+				return true
 			}
 		}
 	}

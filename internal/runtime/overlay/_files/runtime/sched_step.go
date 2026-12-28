@@ -561,6 +561,9 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 		}
 		return true
 	}
+	if done != nil && rtAtomicLoadSeq32(done) != 0 {
+		return true
+	}
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
 		rtTimersPoll(osNanotime())
 	}
@@ -623,6 +626,9 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 			osYield()
 		}
 	} else if delayNs > 0 {
+		if done != nil && rtAtomicLoadSeq32(done) != 0 {
+			return true
+		}
 		osSleepNs(delayNs)
 	}
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {

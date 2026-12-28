@@ -287,6 +287,7 @@ func init() {
 		"runtime.gcWorkGetEmpty",
 		"runtime.goexitDeferResume",
 		"runtime.coroSwitchWaitResume",
+		"runtime.rtCoroCheckLock",
 		"runtime.goreadyMode",
 		"runtime.goreadyTail",
 		"runtime.itabCacheStore",

@@ -68,7 +68,7 @@ type llgoEHSlot struct {
 	savedGoexit  *llgoUnwindException
 	ownerFP      uintptr
 	goexitActive uint32
-	_pad         uint32
+	flags        uint32
 }
 
 // gInFlightPanic heads the chain of live exception objects across
@@ -373,7 +373,7 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 	if !ehIsGoException(ex) {
 		if curSlot != s {
 			s.prevSlot, s.prevPanic = curSlot, curPanic
-			s.ex, s.savedGoexit, s.ownerFP, s.goexitActive = nil, nil, 0, 0
+			s.ex, s.savedGoexit, s.ownerFP, s.goexitActive, s.flags = nil, nil, 0, 0, 0
 			mp.ehSlot, mp.ehPanic = slot, nil
 		}
 		return
@@ -385,7 +385,7 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 			ownerFP = *(*uintptr)(unsafe.Pointer(myFP))
 		}
 		s.prevSlot, s.prevPanic = curSlot, curPanic
-		s.ex, s.savedGoexit, s.ownerFP, s.goexitActive = e, nil, ownerFP, 0
+		s.ex, s.savedGoexit, s.ownerFP, s.goexitActive, s.flags = e, nil, ownerFP, 0, 0
 		if e != nil && e.isGoexit != 0 {
 			s.goexitActive, s.savedGoexit = 1, e
 		}
@@ -416,7 +416,13 @@ func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 	if hdr.child != nil {
 		chdr := (*coroFrameHeader)(hdr.child)
 		status := rtCallResume(chdr.resume, tls, hdr.child, nil)
-		if status != coroDone {
+		if status != coroDone || gTLS.suspFrame != nil {
+			if status == coroDone && gTLS.suspFrame != nil {
+				old := hdr.child
+				hdr.child = gTLS.suspFrame
+				gTLS.suspFrame = nil
+				rtFreeCoroChain(old)
+			}
 			return coroSuspended
 		}
 		child := hdr.child
@@ -440,7 +446,7 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 		}
 		mp.ehPanic = unsafe.Pointer(prevPanic)
 	}
-	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.ownerFP, s.goexitActive = nil, nil, nil, nil, 0, 0
+	s.ex, s.prevPanic, s.prevSlot, s.savedGoexit, s.ownerFP, s.goexitActive, s.flags = nil, nil, nil, nil, 0, 0, 0
 
 	// If a defer suspended during Goexit unwind, wrap tls.suspFrame in goexitDeferResume.
 	if gTLS.suspFrame != nil && (goexitActive != 0 || (e != nil && e.isGoexit != 0)) {
@@ -457,6 +463,11 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 		wrap.flags = cframeFlagCFrame
 		gTLS.suspFrame = unsafe.Pointer(wrap)
 		return true
+	}
+
+	// If a defer suspended during an unrecovered panic, wrap tls.suspFrame in panicDeferResume.
+	if gTLS.suspFrame != nil && e != nil && e.recovered == 0 && e.coroPause == 0 {
+		return ehWrapPanicDeferSuspend(e, savedGoexit)
 	}
 
 	// Non-root panic/Goexit paused by rtStepGResume: keep e in gInFlightPanic.
