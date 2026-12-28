@@ -263,6 +263,8 @@ func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 func ehIsStopFrameName(buf *[ehStrBufCap]byte, n int) bool {
 	return ehBufEquals(buf, n, "runtime.rtStepGRunInitial") ||
 		ehBufEquals(buf, n, "runtime.rtStepGResume") ||
+		ehBufEquals(buf, n, "runtime.rtCoroRunInitial") ||
+		ehBufEquals(buf, n, "runtime.rtCoroRunResume") ||
 		ehBufEquals(buf, n, "runtime.rtRunMain") ||
 		ehBufEquals(buf, n, "runtime.rtCallFuncVal0") ||
 		ehBufEquals(buf, n, "runtime.rtCallRawFn0") ||

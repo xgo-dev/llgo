@@ -184,6 +184,8 @@ func rtIsSchedBoundaryFunc(name string) bool {
 		"runtime.rtCallFuncVal0",
 		"runtime.rtCallRawFn0",
 		"runtime.rtCallRawFn1",
+		"runtime.rtCoroRunInitial",
+		"runtime.rtCoroRunResume",
 		"runtime.rtStepGRunInitial",
 		"runtime.rtStepGResume",
 		"runtime.rtRunCoroChain",

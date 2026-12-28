@@ -504,6 +504,34 @@ func leafCoroSwitchResume(tls, frame, retOut unsafe.Pointer) int32 {
 	return coroDone
 }
 
+// rtCoroRunInitial runs an iter.Pull producer entry function inside an
+// independent EH catch boundary so producer runtime.Goexit() (and any defer
+// panic carrying goexitCarry after iter.Pull's recover) terminates only c.gp
+// without escaping past coroswitch into the consumer.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func rtCoroRunInitial(c *coro) {
+	defer ehCatchGoexit()
+	rtCallCoroFn(c.fn, c)
+}
+
+// rtCoroRunResume resumes a yielded iter.Pull producer root frame inside an
+// independent EH catch boundary. Uses mp.scratchResumeStatus instead of a
+// return value so defer does not heap-allocate an unrooted return cell inside
+// //go:nosplit.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func rtCoroRunResume(mp *mState, t *tlsState, gp *g) {
+	mp.scratchResumeStatus = coroDone
+	defer ehCatchGoexit()
+	hdr := (*coroFrameHeader)(gp.rootFrame)
+	mp.scratchResumeStatus = rtCallResume(hdr.resume, unsafe.Pointer(t), gp.rootFrame, nil)
+}
+
 //go:nosplit
 func coroswitch(c *coro) {
 	if c == nil || c.gp == nil {
@@ -530,6 +558,10 @@ func coroswitch(c *coro) {
 	prevGC := t.gcFrame
 	prevSusp := t.suspFrame
 	prevActive := mp.activeLoop
+	prevPanic, prevSlot := ehSaveAndClear()
+	prevPendingEx := mp.pendingUnwindEx
+	prevStatus := mp.scratchResumeStatus
+	mp.pendingUnwindEx = nil
 	var prevSavedGC *shadowFrame
 	if prevG != nil {
 		// Anchor the suspended caller's live shadow stack on prevG.gcFrame so
@@ -548,10 +580,13 @@ func coroswitch(c *coro) {
 	var doneGP *g
 	if !c.gp.hasFlag(gFlagStarted) {
 		c.gp.setFlag(gFlagStarted)
-		rtCallCoroFn(c.fn, c)
+		rtCoroRunInitial(c)
 		susp := t.suspFrame
 		if susp != nil {
 			c.gp.rootFrame = susp
+			if cframeHasHeader() {
+				cframeSetParent(susp, nil)
+			}
 			t.suspFrame = nil
 			c.gp.gcFrame = t.gcFrame
 			c.gp.status = gWaiting
@@ -564,10 +599,21 @@ func coroswitch(c *coro) {
 			doneGP.status = gDead
 		}
 	} else if c.gp.rootFrame != nil {
-		hdr := (*coroFrameHeader)(c.gp.rootFrame)
-		status := rtCallResume(hdr.resume, unsafe.Pointer(t), c.gp.rootFrame, nil)
+		rtCoroRunResume(mp, t, c.gp)
+		status := mp.scratchResumeStatus
+		susp := t.suspFrame
 		t.suspFrame = nil
-		if status == coroDone {
+		if status == coroDone && susp != nil {
+			oldRoot := c.gp.rootFrame
+			c.gp.rootFrame = susp
+			if cframeHasHeader() {
+				cframeSetParent(susp, nil)
+			}
+			rtFreeCoroChain(oldRoot)
+			c.gp.gcFrame = t.gcFrame
+			c.gp.status = gWaiting
+			c.gp.setFlag(gFlagParked)
+		} else if status == coroDone {
 			root := c.gp.rootFrame
 			c.gp.rootFrame = nil
 			rtFreeCoroChain(root)
@@ -588,6 +634,9 @@ func coroswitch(c *coro) {
 		doneGP.status = gDead
 	}
 
+	mp.scratchResumeStatus = prevStatus
+	mp.pendingUnwindEx = prevPendingEx
+	ehRestore(prevPanic, prevSlot)
 	mp.activeLoop = prevActive
 	if prevG != nil {
 		(*g)(prevG).gcFrame = prevSavedGC
