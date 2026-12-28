@@ -106,6 +106,9 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 				fnName != "rtAcquireIdlePForWorker" {
 				errs = append(errs, fmt.Sprintf("%s:%s calls raw rtAcquireIdleP directly (use rtPWaitTryClaimP, rtAcquireIdlePUncontended, or rtAcquireIdlePForWorker)", name, fnName))
 			}
+			if fnName != "rtAcquireIdlePForWorker" && funcWritesWorkHandAckNonZero(fn) {
+				errs = append(errs, fmt.Sprintf("%s:%s writes non-zero workHandAck (only rtAcquireIdlePForWorker post-commit may set workHandAck=1)", name, fnName))
+			}
 			if fnName != "rtCanSuspendOn" && fnName != "usesDirectPark" {
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					be, ok := n.(*ast.BinaryExpr)
@@ -355,14 +358,6 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			errs = append(errs, "rtSysmonTick must invoke rtWakeExtPoller under positive needExt guarded by rtSysmonNeedsPoller and overdue override")
 		}
 	})
-	checkFunc("rtWorkerLoop", func(idents, sels, calls map[string]bool) {
-		if !idents["rtTimedParkers"] {
-			errs = append(errs, "rtWorkerLoop must maintain rtTimedParkers around timed osFutexWait")
-		}
-		if !calls["rtHasIdlePForWorker"] {
-			errs = append(errs, "rtWorkerLoop must check rtHasIdlePForWorker so workers park when sole idle P is reserved for a FIFO grantee")
-		}
-	})
 	checkFunc("rtNeedsPForGo", func(idents, sels, calls map[string]bool) {
 		fn := funcs["rtNeedsPForGo"]
 		hasExactForeignRet := false
@@ -558,149 +553,8 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	if _, ok := rtFiles["sched_maxp_single.go"]; !ok {
 		errs = append(errs, "missing sched_maxp_single.go for single-P baremetal/wasm rtMaxP = 1")
 	}
-	checkFunc("rtWaitForIdlePLoop", func(idents, sels, calls map[string]bool) {
-		if !idents["rtExtWaiters"] || !calls["rtWakeExtPoller"] {
-			errs = append(errs, "rtWaitForIdlePLoop must check rtExtWaiters and wake external poller via rtWakeExtPoller")
-		}
-		if !calls["rtPWaitPush"] || !calls["rtPWaitTryClaimP"] || !calls["rtPWaitFinish"] || !calls["rtPWaitLeaveOverflow"] || !idents["rtPWaitActive"] || calls["rtAcquireIdleP"] {
-			errs = append(errs, "rtWaitForIdlePLoop must fuse grant check and P reservation via atomic rtPWaitTryClaimP, check packed rtPWaitActive, and use rtPWaitLeaveOverflow (never unlocked rtAcquireIdleP)")
-		}
-		if idents["rtPWaitOverflow"] {
-			errs = append(errs, "rtWaitForIdlePLoop must not mutate rtPWaitOverflow outside rtPWaitLock (use rtPWaitPush/rtPWaitLeaveOverflow)")
-		}
-	})
-	checkFunc("rtPWaitPublishActiveLocked", func(idents, sels, calls map[string]bool) {
-		if !idents["rtPWaitCount"] || !idents["rtPWaitOverflow"] || !idents["rtPWaitGrantM"] || !idents["rtPWaitGrantedBit"] || !idents["rtPWaitActive"] || !hasSingleAtomicSeqStoreToVar(funcs["rtPWaitPublishActiveLocked"], "rtPWaitActive") {
-			errs = append(errs, "rtPWaitPublishActiveLocked must indivisibly pack (rtPWaitGrantedBit | (rtPWaitCount + rtPWaitOverflow)) into rtPWaitActive via strictly ONE rtAtomicStoreSeq32")
-		}
-	})
-	checkFunc("rtPWaitTryClaimP", func(idents, sels, calls map[string]bool) {
-		if !pwaitTryClaimLockContinuous(funcs["rtPWaitTryClaimP"]) {
-			errs = append(errs, "rtPWaitTryClaimP must recheck rtPWorkHandWaiters inside rtPWaitLock and hold rtPWaitLock continuously across all control-flow paths into rtAcquireIdleP")
-		}
-		if !calls["osNanotime"] || !idents["rtPWaitGrantSince"] || !idents["rtPWaitStallNS"] || !calls["rtPWaitPublishActiveLocked"] {
-			errs = append(errs, "rtPWaitTryClaimP must check elapsed time via osNanotime()/rtPWaitGrantSince/rtPWaitStallNS and publish packed rtPWaitActive via rtPWaitPublishActiveLocked")
-		}
-	})
-	checkFunc("rtPWaitEndWorkerHandoff", func(idents, sels, calls map[string]bool) {
-		if !pwaitEndWorkerHandoffOrdered(funcs["rtPWaitEndWorkerHandoff"]) {
-			errs = append(errs, "rtPWaitEndWorkerHandoff must refresh rtPWaitGrantSince strictly before decrementing rtPWorkHandWaiters under rtPWaitLock")
-		}
-	})
-	checkFunc("rtTryAcquirePSlot", func(idents, sels, calls map[string]bool) {
-		if idents["rtPWorkHandWaiters"] || idents["rtPWaitersSeq"] {
-			errs = append(errs, "rtTryAcquirePSlot must not speculatively acknowledge rtPWorkHandWaiters (ack belongs strictly to committed rtAcquireIdlePForWorker)")
-		}
-	})
-	checkFunc("rtWakeOnePWaiter", func(idents, sels, calls map[string]bool) {
-		if !idents["rtPWaitGrantM"] || !idents["rtPWaitGrantSince"] || !calls["osNanotime"] || !calls["rtPWaitPublishActiveLocked"] {
-			errs = append(errs, "rtWakeOnePWaiter must maintain single wake-to-claim grant rtPWaitGrantM/rtPWaitGrantSince and publish packed rtPWaitActive indivisibly via rtPWaitPublishActiveLocked")
-		}
-	})
-	for _, fnName := range []string{"rtReacquirePFromSyscall", "rtAcquirePForForeignPin", "rtEnsurePForGo", "rtScheduleStepOnce"} {
-		checkFunc(fnName, func(idents, sels, calls map[string]bool) {
-			if !calls["rtAcquireIdlePUncontended"] || calls["rtAcquireIdleP"] || idents["rtPWaitCount"] || idents["rtPWaitGranted"] {
-				errs = append(errs, fmt.Sprintf("%s must guard fast-path P acquisition via rtAcquireIdlePUncontended (RCsc commit-and-rollback)", fnName))
-			}
-		})
-	}
-	checkFunc("rtAcquireIdlePUncontended", func(idents, sels, calls map[string]bool) {
-		if !idents["rtPWaitActive"] || !idents["rtPWorkHandWaiters"] || !calls["rtAcquireIdleP"] || !calls["rtAcquireIdlePPostCheck"] {
-			errs = append(errs, "rtAcquireIdlePUncontended must pre-check rtPWaitActive/rtPWorkHandWaiters and revalidate via rtAcquireIdlePPostCheck(rtAcquireIdleP(...))")
-		}
-	})
-	checkFunc("rtAcquireIdlePPostCheck", func(idents, sels, calls map[string]bool) {
-		if !postCheckRechecksAfterRelease(funcs["rtAcquireIdlePPostCheck"]) {
-			errs = append(errs, "rtAcquireIdlePPostCheck must publish rollback via rtReleasePCommonMode strictly before re-checking rtPWorkHandWaiters/rtPWaitActive to wake recipient")
-		}
-	})
-	checkFunc("rtAcquireIdlePForWorker", func(idents, sels, calls map[string]bool) {
-		if !idents["rtPWorkHandWaiters"] || !idents["rtPWaitActive"] || !idents["rtPWaitGrantedBit"] || !calls["rtHasIdleP"] || !calls["rtReleasePCommonMode"] || !calls["rtWakeOnePWaiter"] || !idents["rtPWaitersSeq"] || !calls["osFutexWake"] {
-			errs = append(errs, "rtAcquireIdlePForWorker must refuse/rollback stealing sole idle P from an actively granted FIFO waiter and acknowledge rtPWorkHandWaiters strictly after commit")
-		}
-	})
-	checkFunc("rtAttachP", func(idents, sels, calls map[string]bool) {
-		if !sels["preemptRunSeq"] {
-			errs = append(errs, "rtAttachP must bump mp.preemptRunSeq so 2-step sysmon observes a fresh slice before arming")
-		}
-	})
-	checkFunc("rtReleasePCommonMode", func(idents, sels, calls map[string]bool) {
-		if !calls["rtWakeOnePWaiter"] {
-			errs = append(errs, "rtReleasePCommonMode must wake FIFO P-waiters via rtWakeOnePWaiter")
-		}
-		if !calls["rtAtomicAnd64Old"] || !calls["rtPWaitRefreshGrant"] {
-			errs = append(errs, "rtReleasePCommonMode must detect 0->1 idle-P transitions via rtAtomicAnd64Old and refresh active grant via rtPWaitRefreshGrant")
-		}
-	})
-	checkFunc("rtPWaitPush", func(idents, sels, calls map[string]bool) {
-		fn := funcs["rtPWaitPush"]
-		idxLoop, idxCap := -1, -1
-		overflowInCap := false
-		for i, st := range fn.Body.List {
-			if _, isFor := st.(*ast.ForStmt); isFor && idxLoop < 0 {
-				idxLoop = i
-			}
-			if ifs, isIf := st.(*ast.IfStmt); isIf && idxCap < 0 {
-				ast.Inspect(ifs.Cond, func(n ast.Node) bool {
-					if id, ok := n.(*ast.Ident); ok && id.Name == "rtPWaitRingSize" {
-						idxCap = i
-						return false
-					}
-					return true
-				})
-				if idxCap == i {
-					hasOv, hasSeq, hasPub := false, false, false
-					ast.Inspect(ifs.Body, func(n ast.Node) bool {
-						if id, ok := n.(*ast.Ident); ok {
-							switch id.Name {
-							case "rtPWaitOverflow":
-								hasOv = true
-							case "rtPIdleSeq":
-								hasSeq = true
-							case "rtPWaitPublishActiveLocked":
-								hasPub = true
-							}
-						}
-						return true
-					})
-					overflowInCap = hasOv && hasSeq && hasPub
-				}
-			}
-		}
-		if idxLoop < 0 || idxCap < 0 || idxLoop >= idxCap {
-			errs = append(errs, "rtPWaitPush must scan existing membership before checking rtPWaitRingSize capacity")
-		}
-		if !overflowInCap {
-			errs = append(errs, "rtPWaitPush must register rtPWaitOverflow, publish rtPWaitActive, and capture rtPIdleSeq inside rtPWaitLock on full ring")
-		}
-	})
-	checkFunc("rtReleasePFairYield", func(idents, sels, calls map[string]bool) {
-		if !idents["rtPReleaseTurn"] || !calls["rtPreemptAnyRunnable"] || !calls["rtPollWaiterCount"] || !idents["rtTimerActiveMask"] || !calls["rtNextTimerDeadlinePeekNs"] || !calls["rtWakeP"] || !calls["rtWakeOnePWaiter"] || !calls["rtWorkerHasPendingWake"] || !calls["rtPWaitBeginWorkerHandoff"] || !calls["rtPWaitEndWorkerHandoff"] {
-			errs = append(errs, "rtReleasePFairYield must bracket worker turns with rtPWaitBeginWorkerHandoff/rtPWaitEndWorkerHandoff and alternate rtPReleaseTurn between worker work (runq/netpoll/timers) and FIFO rtWakeOnePWaiter with rtWorkerHasPendingWake cap fallback")
-		}
-	})
-	checkFunc("rtLockedMYield", func(idents, sels, calls map[string]bool) {
-		fn := funcs["rtLockedMYield"]
-		idxReacq, idxDec := -1, -1
-		for i, st := range fn.Body.List {
-			if astHasCall(st, "rtReacquirePFromSyscall") && idxReacq < 0 {
-				idxReacq = i
-			}
-			ast.Inspect(st, func(n ast.Node) bool {
-				ce, ok := n.(*ast.CallExpr)
-				if ok && isIdent(ce.Fun, "rtAtomicXadd32") && len(ce.Args) == 2 {
-					if ue, ok := ce.Args[1].(*ast.UnaryExpr); ok && ue.Op == token.SUB && isIntLit(ue.X, "1") {
-						if addr, ok := ce.Args[0].(*ast.UnaryExpr); ok && addr.Op == token.AND && isIdent(addr.X, "rtLockedMs") {
-							idxDec = i
-						}
-					}
-				}
-				return true
-			})
-		}
-		if !calls["rtReleasePFairYield"] || !calls["rtPreemptClearM"] || !calls["rtPWaitEndWorkerHandoff"] || idxReacq < 0 || idxDec <= idxReacq {
-			errs = append(errs, "rtLockedMYield must use rtReleasePFairYield, end worker handoff via atomic rtPWaitEndWorkerHandoff, hold rtLockedMs until after rtReacquirePFromSyscall, and clear preemption via rtPreemptClearM")
-		}
+	auditPWaitAndHandoffParity(funcs, checkFunc, func(msg string) {
+		errs = append(errs, msg)
 	})
 	checkFunc("rtPreemptArmDetachedGoM", func(idents, sels, calls map[string]bool) {
 		if !idents["mCStateSTWParked"] {

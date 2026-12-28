@@ -64,6 +64,7 @@ var auditedStructFields = []structFieldRule{
 	{structName: "mState", fieldName: "syscallTick", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "inSyscallDetached", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "parkFutex", mode: atomicReadWrite, unambiguousField: true},
+	{structName: "mState", fieldName: "workHandAck", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "tlabSeq", mode: atomicSeqlockSingleWriter, unambiguousField: true},
 	{structName: "mState", fieldName: "p", mode: atomicWriteOnly, failClosedOnUnknown: true, initAllowedFuncs: map[string]bool{"rtInitMainThread": true}, crossMReadMustAtom: map[string]bool{"rtSysmonScanMs": true}},
 	{structName: "tlsState", fieldName: "p", mode: atomicWriteOnly, failClosedOnUnknown: true, initAllowedFuncs: tlsInitAllowedFuncs},

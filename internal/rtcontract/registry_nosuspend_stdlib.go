@@ -314,6 +314,7 @@ func init() {
 		"runtime.rtRunMain",
 		"runtime.rtStepG",
 		"runtime.rtTryYieldPForWaiter",
+		"runtime.rtWaitWorkerHandoffCommit",
 		"runtime.rtWorkerLoop",
 	)
 	registerRuntimeGroup(
@@ -397,8 +398,10 @@ func init() {
 		"runtime.rtPWaitPublishActiveLocked",
 		"runtime.rtPWaitPush",
 		"runtime.rtPWaitRefreshGrant",
+		"runtime.rtPublishMaxProcsGrow",
 		"runtime.rtReleasePCommon",
 		"runtime.rtReleasePCommonMode",
+		"runtime.rtReleaseRunningBitWithGrantRefresh",
 		"runtime.rtResumeCodePtr",
 		"runtime.rtWakeOnePWaiter",
 		"runtime.rtWorkerHasPendingWake",

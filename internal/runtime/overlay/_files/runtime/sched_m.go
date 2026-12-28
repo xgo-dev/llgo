@@ -650,12 +650,11 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			rtNotifyMainIfAllIdle()
 		}
 
-		hasIdleP := rtHasIdleP()
 		workerHasIdleP := rtHasIdlePForWorker()
-		extTimers := !hasIdleP && rtExtTimerWaiterCount() > 0
+		extTimers := !workerHasIdleP && rtExtTimerWaiterCount() > 0
 		var nextDeadline int64
 		var waitNs int64 = -1
-		if (hasIdleP || extTimers) && rtAtomicLoad64(&rtTimerActiveMask) != 0 {
+		if (workerHasIdleP || extTimers) && rtAtomicLoad64(&rtTimerActiveMask) != 0 {
 			nextDeadline = rtNextTimerDeadlineNs()
 			waitNs = rtDelayUntil(nextDeadline)
 		}

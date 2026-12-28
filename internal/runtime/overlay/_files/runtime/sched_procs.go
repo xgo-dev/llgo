@@ -214,7 +214,8 @@ func GOMAXPROCS(n int) int {
 	}
 	if n > prev {
 		// Grow: existing Ps in [0, prev) remain valid and exclusive; no STW needed.
-		rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+		// Publish wider rtMaxProcsVal indivisibly with grant refresh under rtPWaitLock.
+		rtPublishMaxProcsGrow(uint32(n))
 		rtAtomicStore32(&rtProcsUpdating, 0)
 		if n > 1 && rtLiveGoroutines() > 1 {
 			rtEnableMultiM()
@@ -306,6 +307,9 @@ func rtOnSetGOMAXPROCS(prev, n int) {
 		return
 	}
 	if n > prev {
+		if rtAtomicLoadSeq32(&rtPWaitActive) != 0 {
+			rtWakeOnePWaiter()
+		}
 		if glob := int(rtAtomicLoadRelaxed32(&rtSched.globLen)); glob > 0 || rtAnyPNonEmpty() {
 			wake := n - prev
 			if glob > 0 && glob < wake {

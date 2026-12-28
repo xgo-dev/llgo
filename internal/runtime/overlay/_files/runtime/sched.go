@@ -76,6 +76,7 @@ type mState struct {
 	tlabSeq         uint32
 	poolPinP        int32
 	poolPinDepth    uint32
+	workHandAck     uint32 // per-round worker handoff ack latch (fills 4B padding before cframeCache)
 
 	// Per-M lock-free object caches (capped at 64 entries per cframe bucket).
 	cframeCache    [8]unsafe.Pointer

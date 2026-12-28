@@ -422,11 +422,29 @@ func hasContinuingPWaitUnlock(stmts []ast.Stmt) bool {
 	return unlocked
 }
 
+// isExactSeqLoadNeqZero matches exact `rtAtomicLoadSeq32(&varName) != 0`
+// (or `0 != rtAtomicLoadSeq32(&varName)`), rejecting weakened predicates such
+// as `> 1`, masked reads, or relaxed loads.
+func isExactSeqLoadNeqZero(expr ast.Expr, varName string) bool {
+	be, ok := unwrapParen(expr).(*ast.BinaryExpr)
+	if !ok || be.Op != token.NEQ {
+		return false
+	}
+	isCall := func(e ast.Expr) bool {
+		ce, ok := unwrapParen(e).(*ast.CallExpr)
+		if !ok || !isIdent(ce.Fun, "rtAtomicLoadSeq32") || len(ce.Args) != 1 {
+			return false
+		}
+		ue, ok := unwrapParen(ce.Args[0]).(*ast.UnaryExpr)
+		return ok && ue.Op == token.AND && isIdent(ue.X, varName)
+	}
+	return (isCall(be.X) && isIntLit(be.Y, "0")) || (isIntLit(be.X, "0") && isCall(be.Y))
+}
+
 // pwaitTryClaimLockContinuous verifies rtPWaitTryClaimP acquires rtPWaitLock,
-// rechecks rtPWorkHandWaiters inside the lock before validation/reservation,
-// holds the lock continuously across ALL continuing control-flow paths
-// (including nested if/for/switch branches) into rtAcquireIdleP, and unlocks
-// afterwards.
+// rechecks exact `rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0` inside the lock
+// before validation/reservation, holds the lock continuously across ALL
+// continuing control-flow paths into rtAcquireIdleP, and unlocks afterwards.
 func pwaitTryClaimLockContinuous(fn *ast.FuncDecl) bool {
 	idxLock, idxAcquire, idxFinalUnlock := -1, -1, -1
 	inLockHandoffCheck := false
@@ -436,14 +454,9 @@ func pwaitTryClaimLockContinuous(fn *ast.FuncDecl) bool {
 			continue
 		}
 		if idxLock >= 0 && idxAcquire < 0 {
-			if ifs, ok := st.(*ast.IfStmt); ok && astHasReturn(ifs.Body) {
-				ast.Inspect(ifs.Cond, func(n ast.Node) bool {
-					if id, ok := n.(*ast.Ident); ok && id.Name == "rtPWorkHandWaiters" {
-						inLockHandoffCheck = true
-						return false
-					}
-					return true
-				})
+			if ifs, ok := st.(*ast.IfStmt); ok && astHasReturn(ifs.Body) &&
+				isExactSeqLoadNeqZero(ifs.Cond, "rtPWorkHandWaiters") {
+				inLockHandoffCheck = true
 			}
 			if astHasCall(st, "rtAcquireIdleP") {
 				if hasContinuingPWaitUnlock([]ast.Stmt{st}) {
@@ -464,16 +477,20 @@ func pwaitTryClaimLockContinuous(fn *ast.FuncDecl) bool {
 }
 
 // hasSingleAtomicSeqStoreToVar verifies fn performs strictly ONE atomic store
-// to varName via rtAtomicStoreSeq32(&varName, ...) and ZERO intermediate
-// atomic or non-atomic writes to varName.
+// to varName via rtAtomicStoreSeq32(&varName, ...), NEVER aliases &varName
+// anywhere else (rejects `dst := &varName`), and performs ZERO other writes.
 func hasSingleAtomicSeqStoreToVar(fn *ast.FuncDecl, varName string) bool {
-	seqStores, otherStores := 0, 0
+	seqStores, otherStores, totalAddrOf := 0, 0, 0
 	isAddrOf := func(e ast.Expr) bool {
 		ue, ok := unwrapParen(e).(*ast.UnaryExpr)
 		return ok && ue.Op == token.AND && isIdent(ue.X, varName)
 	}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
+		case *ast.UnaryExpr:
+			if x.Op == token.AND && isIdent(x.X, varName) {
+				totalAddrOf++
+			}
 		case *ast.CallExpr:
 			id, ok := x.Fun.(*ast.Ident)
 			if !ok || len(x.Args) == 0 || !isAddrOf(x.Args[0]) {
@@ -498,14 +515,31 @@ func hasSingleAtomicSeqStoreToVar(fn *ast.FuncDecl, varName string) bool {
 		}
 		return true
 	})
-	return seqStores == 1 && otherStores == 0
+	return seqStores == 1 && totalAddrOf == 1 && otherStores == 0
+}
+
+// exprRequiresIdentNeqZero returns true iff expr positively requires
+// `identName != 0` via conjunctions only (rejects `== 0`, `!`, or `||` bypass).
+func exprRequiresIdentNeqZero(expr ast.Expr, identName string) bool {
+	switch e := unwrapParen(expr).(type) {
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND {
+			return exprRequiresIdentNeqZero(e.X, identName) || exprRequiresIdentNeqZero(e.Y, identName)
+		}
+		if e.Op == token.NEQ {
+			return (isIdent(e.X, identName) && isIntLit(e.Y, "0")) ||
+				(isIntLit(e.X, "0") && isIdent(e.Y, identName))
+		}
+	}
+	return false
 }
 
 // pwaitEndWorkerHandoffOrdered verifies rtPWaitEndWorkerHandoff acquires
-// rtPWaitLock, refreshes rtPWaitGrantSince strictly BEFORE decrementing
-// rtPWorkHandWaiters, and unlocks afterwards.
+// rtPWaitLock, refreshes rtPWaitGrantSince under positive `rtPWaitGrantM != 0`
+// strictly BEFORE publishing rtPWorkHandWaiters = rtPWorkHandCount, and
+// unlocks afterwards.
 func pwaitEndWorkerHandoffOrdered(fn *ast.FuncDecl) bool {
-	idxLock, idxRefresh, idxDec, idxUnlock := -1, -1, -1, -1
+	idxLock, idxRefresh, idxPublish, idxUnlock := -1, -1, -1, -1
 	for i, st := range fn.Body.List {
 		if isPWaitLockCallStmt(st, "lock") && idxLock < 0 {
 			idxLock = i
@@ -513,57 +547,62 @@ func pwaitEndWorkerHandoffOrdered(fn *ast.FuncDecl) bool {
 		if isPWaitLockCallStmt(st, "unlock") {
 			idxUnlock = i
 		}
+		if ifs, ok := st.(*ast.IfStmt); ok && exprRequiresIdentNeqZero(ifs.Cond, "rtPWaitGrantM") {
+			ast.Inspect(ifs.Body, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name == "rtPWaitGrantSince" && idxRefresh < 0 {
+					idxRefresh = i
+					return false
+				}
+				return true
+			})
+		}
 		ast.Inspect(st, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && id.Name == "rtPWaitGrantSince" && idxRefresh < 0 {
-				idxRefresh = i
-			}
-			if ce, ok := n.(*ast.CallExpr); ok && isIdent(ce.Fun, "rtAtomicXadd32") && len(ce.Args) == 2 {
+			if ce, ok := n.(*ast.CallExpr); ok && isIdent(ce.Fun, "rtAtomicStoreSeq32") && len(ce.Args) == 2 {
 				if addr, ok := ce.Args[0].(*ast.UnaryExpr); ok && addr.Op == token.AND && isIdent(addr.X, "rtPWorkHandWaiters") {
-					if ue, ok := ce.Args[1].(*ast.UnaryExpr); ok && ue.Op == token.SUB && isIntLit(ue.X, "1") {
-						idxDec = i
-					}
+					idxPublish = i
 				}
 			}
 			return true
 		})
 	}
-	return idxLock >= 0 && idxRefresh > idxLock && idxDec > idxRefresh && idxUnlock > idxDec
+	return idxLock >= 0 && idxRefresh > idxLock && idxPublish > idxRefresh && idxUnlock > idxPublish
 }
 
-// postCheckRechecksAfterRelease verifies rtAcquireIdlePPostCheck executes
-// rtReleasePCommonMode strictly BEFORE inspecting rtPWorkHandWaiters/rtPWaitActive
-// to choose rtWakeP vs rtWakeOnePWaiter.
-func postCheckRechecksAfterRelease(fn *ast.FuncDecl) bool {
-	idxRel := -1
-	for i, st := range fn.Body.List {
-		if astHasCall(st, "rtReleasePCommonMode") {
-			idxRel = i
-			break
-		}
-		if astHasCall(st, "rtWakeP") || astHasCall(st, "rtWakeOnePWaiter") {
+// funcWritesWorkHandAckNonZero reports whether fn writes any non-zero value
+// (or non-0 atomic store/xchg/cas/add) to a .workHandAck field.
+func funcWritesWorkHandAckNonZero(fn *ast.FuncDecl) bool {
+	writes := false
+	isAddrWorkHandAck := func(e ast.Expr) bool {
+		ue, ok := unwrapParen(e).(*ast.UnaryExpr)
+		if !ok || ue.Op != token.AND {
 			return false
 		}
+		se, ok := unwrapParen(ue.X).(*ast.SelectorExpr)
+		return ok && se.Sel.Name == "workHandAck"
 	}
-	if idxRel < 0 {
-		return false
-	}
-	sawWork, sawWait, sawWakeP, sawWakeOne := false, false, false, false
-	for i := idxRel + 1; i < len(fn.Body.List); i++ {
-		ast.Inspect(fn.Body.List[i], func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok {
-				switch id.Name {
-				case "rtPWorkHandWaiters":
-					sawWork = true
-				case "rtPWaitActive":
-					sawWait = true
-				case "rtWakeP":
-					sawWakeP = true
-				case "rtWakeOnePWaiter":
-					sawWakeOne = true
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			id, ok := x.Fun.(*ast.Ident)
+			if !ok || len(x.Args) < 2 || !isAddrWorkHandAck(x.Args[0]) {
+				return true
+			}
+			if len(id.Name) > 8 && id.Name[:8] == "rtAtomic" &&
+				id.Name != "rtAtomicLoad32" && id.Name != "rtAtomicLoadRelaxed32" && id.Name != "rtAtomicLoadSeq32" {
+				if !isIntLit(x.Args[1], "0") {
+					writes = true
+					return false
 				}
 			}
-			return true
-		})
-	}
-	return sawWork && sawWait && sawWakeP && sawWakeOne
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				if se, ok := unwrapParen(lhs).(*ast.SelectorExpr); ok && se.Sel.Name == "workHandAck" {
+					writes = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return writes
 }

@@ -275,11 +275,7 @@ func rtReleasePCommonMode(mp *mState, pp *pState, clearHandoffs, wakeOnWork, wak
 	} else {
 		rtAtomicAnd64(&rtActivePMask, ^bit)
 	}
-	valid := rtValidPMask(np)
-	oldRunning := rtAtomicAnd64Old(&rtRunningPMask, ^bit)
-	if pid < np && (oldRunning&valid) == valid && (rtAtomicLoadSeq32(&rtPWaitActive)&rtPWaitGrantedBit) != 0 {
-		rtPWaitRefreshGrant()
-	}
+	rtReleaseRunningBitWithGrantRefresh(bit, pid, np)
 	if wakePWaiters && pid < np {
 		rtAtomicFence()
 		if rtAtomicLoadSeq32(&rtPWaiters) > 0 {
@@ -352,6 +348,34 @@ func rtTryClaimPYieldTicket() bool {
 			return true
 		}
 	}
+}
+
+// rtTryYieldPForWaiter yields mp's P when a P waiter posted a yield ticket.
+//
+//go:nosplit
+//go:nowritebarrier
+func rtTryYieldPForWaiter(mp *mState) bool {
+	if rtAtomicLoadRelaxed32(&rtPYieldTickets) == 0 || !rtTryClaimPYieldTicket() {
+		return false
+	}
+	wseq := rtAtomicLoad32(&rtPWaitersSeq)
+	rtReleasePIdle(mp)
+	if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtHasIdleP() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+		prevPanic := mp.activePanic
+		if prevPanic == nil {
+			mp.activePanic = ehActivePanicPtr()
+		}
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+		rtAtomicFence()
+		if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtHasIdleP() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+			osFutexWait(&rtPWaitersSeq, wseq, 250_000)
+		}
+		rtExitIdleM(mp)
+		mp.activePanic = prevPanic
+	} else {
+		osYield()
+	}
+	return true
 }
 
 // rtReacquirePFromSyscall reacquires a P for an M in mCStateIdle / DetachedSTW,
