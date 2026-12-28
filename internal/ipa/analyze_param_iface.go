@@ -455,11 +455,6 @@ func (s *maySuspendSolver) stepFactoryCallSite(uid int, rec funcRecord, isShared
 	if s.baseMaySusp[c1ID] && s.setBase(uid, "factory-closure:"+c1Sym, "fn:"+c1Sym) {
 		changed = true
 	}
-	if s.usesShortMutex[c1ID] && !s.a.isShortMutexEligibleFunc(rec.pkgPath, rec.fs.Sym) {
-		if s.maySusp[c1ID] && s.setBase(uid, "factory-closure:"+c1Sym, "fn:"+c1Sym) {
-			changed = true
-		}
-	}
 	if s.factoryOwner[c1ID] == fid {
 		fMask := s.factoryOwnerMask[c1ID]
 		for j := uint8(0); fMask != 0 && j < 64; j++ {

@@ -193,6 +193,7 @@ func (x *Int32) CompareAndSwap(old, new int32) bool {
 type Pointer[T any] struct{ v *T }
 
 func (x *Pointer[T]) Load() *T { return x.v }
+func (x *Pointer[T]) Store(v *T) { x.v = v }
 func (x *Pointer[T]) CompareAndSwap(old, new *T) bool {
 	if x.v == old {
 		x.v = new

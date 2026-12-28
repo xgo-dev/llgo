@@ -22,7 +22,6 @@ package ipa
 import (
 	"cmp"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -159,28 +158,24 @@ func (e EscapeSummary) EnvFieldEscapes(idx int) bool {
 
 // FuncFacts is the frozen, read-only IPA view of one function symbol.
 type FuncFacts struct {
-	reachable           bool
-	maySuspend          bool
-	maySafepoint        bool
-	mayPanic            bool
-	noNormalSafepoint   bool
-	baseMaySuspend      bool   // MaySuspend excluding calls to own callback parameters (paramSuspendMask)
-	paramSuspendMask    uint64 // Bitmask of function-typed parameters whose invocation can cause suspension
-	shortMutexNoSuspend bool   // Confirmed loop-free paired sync.Mutex leaf: lockSlow runs with rtNoSuspendEnter/Exit
-	shortMutexParamWrap bool   // Confirmed loop-free paired sync.Mutex + callback wrapper: emits sym+"$nosuspend"
-	escape              EscapeSummary
+	reachable         bool
+	maySuspend        bool
+	maySafepoint      bool
+	mayPanic          bool
+	noNormalSafepoint bool
+	baseMaySuspend    bool   // MaySuspend excluding calls to own callback parameters (paramSuspendMask)
+	paramSuspendMask  uint64 // Bitmask of function-typed parameters whose invocation can cause suspension
+	escape            EscapeSummary
 }
 
-func (f FuncFacts) Reachable() bool           { return f.reachable }
-func (f FuncFacts) MaySuspend() bool          { return f.maySuspend }
-func (f FuncFacts) MaySafepoint() bool        { return f.maySafepoint }
-func (f FuncFacts) MayPanic() bool            { return f.mayPanic }
-func (f FuncFacts) IsPureLeaf() bool          { return f.noNormalSafepoint }
-func (f FuncFacts) BaseMaySuspend() bool      { return f.baseMaySuspend }
-func (f FuncFacts) ParamSuspendMask() uint64  { return f.paramSuspendMask }
-func (f FuncFacts) ShortMutexNoSuspend() bool { return f.shortMutexNoSuspend }
-func (f FuncFacts) ShortMutexParamWrap() bool { return f.shortMutexParamWrap }
-func (f FuncFacts) Escape() EscapeSummary     { return f.escape }
+func (f FuncFacts) Reachable() bool          { return f.reachable }
+func (f FuncFacts) MaySuspend() bool         { return f.maySuspend }
+func (f FuncFacts) MaySafepoint() bool       { return f.maySafepoint }
+func (f FuncFacts) MayPanic() bool           { return f.mayPanic }
+func (f FuncFacts) IsPureLeaf() bool         { return f.noNormalSafepoint }
+func (f FuncFacts) BaseMaySuspend() bool     { return f.baseMaySuspend }
+func (f FuncFacts) ParamSuspendMask() uint64 { return f.paramSuspendMask }
+func (f FuncFacts) Escape() EscapeSummary    { return f.escape }
 
 // IfaceSlotFacts is the frozen closed-world RTA/WPD view of one interface method slot.
 // Zero value conservatively reports MaySuspend() == true and MayPanic() == true
@@ -266,19 +261,6 @@ func (p *ProgramFacts) Func(sym string) FuncFacts {
 	}
 	if ff, ok := p.funcs[sym]; ok {
 		return ff
-	}
-	if base, ok := strings.CutSuffix(sym, "$nosuspend"); ok {
-		if bf, ok := p.funcs[base]; ok && bf.shortMutexParamWrap {
-			return FuncFacts{
-				reachable:        bf.reachable,
-				maySuspend:       false,
-				maySafepoint:     bf.maySafepoint,
-				mayPanic:         bf.mayPanic,
-				baseMaySuspend:   false,
-				paramSuspendMask: bf.paramSuspendMask,
-				escape:           bf.escape,
-			}
-		}
 	}
 	return unknownFuncFacts
 }

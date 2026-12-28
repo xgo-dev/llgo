@@ -282,12 +282,6 @@ func (a *analyzeState) publishInlineCandidates() {
 			if fs.Sym == "" || !fs.InlineCandidate || !a.funcReachable[fs.Sym] {
 				continue
 			}
-			// Keep mixed-mode short-mutex closure factories (e.g. sync.OnceFunc
-			// when both pure and blocking callers exist) un-inlined so preempt lowering
-			// preempt cleanly rewrites non-suspending call sites to F$nosuspend.
-			if ff := a.pf.funcs[fs.Sym]; ff.shortMutexParamWrap && fs.FactoryClosureSym != "" {
-				continue
-			}
 			cp := fs.Clone()
 			end := len(cp.Escape.RetSlotParamMasks)
 			for end > 0 && cp.Escape.RetSlotParamMasks[end-1] == 0 {

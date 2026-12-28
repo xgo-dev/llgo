@@ -12,34 +12,41 @@ import (
 // classifiers from internal/goir/summary so existing callers keep using goir.*
 // seamlessly while IPA and cache consumers can depend on the leaf package.
 type (
-	RuntimeInitFlags    = summary.RuntimeInitFlags
-	ReachUses           = summary.ReachUses
-	InitStmtSummary     = summary.InitStmtSummary
-	ReachSummary        = summary.ReachSummary
-	EscapeCallEdge      = summary.EscapeCallEdge
-	LocalEscape         = summary.LocalEscape
-	FuncSigTarget       = summary.FuncSigTarget
-	ParamSig            = summary.ParamSig
-	ParamStaticArg      = summary.ParamStaticArg
-	ParamForward        = summary.ParamForward
-	ParamIfaceCall      = summary.ParamIfaceCall
-	ParamIfaceArg       = summary.ParamIfaceArg
-	ParamCallEdge       = summary.ParamCallEdge
-	FactoryCallSite     = summary.FactoryCallSite
-	ScopedFuncSigTarget = summary.ScopedFuncSigTarget
-	FuncSummary         = summary.FuncSummary
-	IfaceImpl           = summary.IfaceImpl
-	MethodTypeEdge      = summary.MethodTypeEdge
-	RawSummary          = summary.RawSummary
+	RuntimeInitFlags       = summary.RuntimeInitFlags
+	ReachUses              = summary.ReachUses
+	InitStmtSummary        = summary.InitStmtSummary
+	ReachSummary           = summary.ReachSummary
+	EscapeCallEdge         = summary.EscapeCallEdge
+	LocalEscape            = summary.LocalEscape
+	FuncSigTarget          = summary.FuncSigTarget
+	ParamSig               = summary.ParamSig
+	ParamStaticArg         = summary.ParamStaticArg
+	ParamForward           = summary.ParamForward
+	ParamIfaceCall         = summary.ParamIfaceCall
+	ParamIfaceArg          = summary.ParamIfaceArg
+	ParamCallEdge          = summary.ParamCallEdge
+	FactoryCallSite        = summary.FactoryCallSite
+	ScopedFuncSigTarget    = summary.ScopedFuncSigTarget
+	ImmutableGlobalKind    = summary.ImmutableGlobalKind
+	ImmutableGlobalBinding = summary.ImmutableGlobalBinding
+	GlobalFuncCall         = summary.GlobalFuncCall
+	GlobalIfaceCall        = summary.GlobalIfaceCall
+	FuncSummary            = summary.FuncSummary
+	IfaceImpl              = summary.IfaceImpl
+	MethodTypeEdge         = summary.MethodTypeEdge
+	RawSummary             = summary.RawSummary
 )
 
 const (
-	UsesAlloc       = summary.UsesAlloc
-	UsesConcurrency = summary.UsesConcurrency
-	UsesArgs        = summary.UsesArgs
-	UsesPanic       = summary.UsesPanic
-	UsesGoSpawn     = summary.UsesGoSpawn
-	AllRuntimeInit  = summary.AllRuntimeInit
+	UsesAlloc              = summary.UsesAlloc
+	UsesConcurrency        = summary.UsesConcurrency
+	UsesArgs               = summary.UsesArgs
+	UsesPanic              = summary.UsesPanic
+	UsesGoSpawn            = summary.UsesGoSpawn
+	AllRuntimeInit         = summary.AllRuntimeInit
+	ImmutableGlobalNil     = summary.ImmutableGlobalNil
+	ImmutableGlobalFunc    = summary.ImmutableGlobalFunc
+	ImmutableGlobalFactory = summary.ImmutableGlobalFactory
 )
 
 // BasicTypeKeys lists the sorted canonical type keys of all 18 predeclared Go

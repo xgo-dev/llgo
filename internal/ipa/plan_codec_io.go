@@ -82,6 +82,7 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 	hasFactoryData := fs.FactoryClosureSym != "" || fs.FactoryClosureParamMask != 0 ||
 		len(fs.FactoryClosureCalls) > 0 || fs.FactoryOwnerSym != "" || fs.FactoryOwnerParamMask != 0
 	hasLoopExitCalls := len(fs.LoopExitDirectCalls) > 0 || fs.LoopExitParamMask != 0
+	hasGlobalData := len(fs.WrittenUnexportedGlobals) > 0 || len(fs.GlobalFuncCalls) > 0 || len(fs.GlobalIfaceCalls) > 0
 	w.WriteUint8(bincodec.PackBits8(
 		fs.UsesReflect,
 		fs.UsesMethodMetadata,
@@ -110,6 +111,7 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 		hasParamData,
 		hasFactoryData,
 		hasLoopExitCalls,
+		hasGlobalData,
 	))
 
 	w.WriteInternedString(fs.Sym)
@@ -172,6 +174,20 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 	if hasLoopExitCalls {
 		w.WriteInternedStrings(fs.LoopExitDirectCalls)
 		w.WriteUvarint(fs.LoopExitParamMask)
+	}
+	if hasGlobalData {
+		w.WriteInternedStrings(fs.WrittenUnexportedGlobals)
+		w.WriteCount(len(fs.GlobalFuncCalls))
+		for _, gc := range fs.GlobalFuncCalls {
+			w.WriteInternedString(gc.GlobalSym)
+			w.WriteInternedString(gc.SigKey)
+			w.paramCallEdge(gc.CallArgs)
+		}
+		w.WriteCount(len(fs.GlobalIfaceCalls))
+		for _, gi := range fs.GlobalIfaceCalls {
+			w.WriteInternedString(gi.GlobalSym)
+			w.WriteInternedString(gi.SlotKey)
+		}
 	}
 	w.escapeSummary(EscapeSummary{
 		noEscapeParamMask:    fs.Escape.NoEscapeParamMask,
@@ -315,7 +331,7 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 	var fs goir.FuncSummary
 	rFlags, rtFlags := r.ReadUint8(), r.ReadUint8()
 	bFlags := r.ReadUvarint()
-	if r.Err() == nil && bFlags & ^uint64(0xffff) != 0 {
+	if r.Err() == nil && bFlags & ^uint64(0x1ffff) != 0 {
 		r.Failf("invalid FuncSummary flags 0x%x", bFlags)
 		return fs
 	}
@@ -344,6 +360,7 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 	hasParamData := bFlags&(1<<13) != 0
 	hasFactoryData := bFlags&(1<<14) != 0
 	hasLoopExitCalls := bFlags&(1<<15) != 0
+	hasGlobalData := bFlags&(1<<16) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()
@@ -439,6 +456,34 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 	if hasLoopExitCalls {
 		fs.LoopExitDirectCalls = r.ReadInternedStrings()
 		fs.LoopExitParamMask = r.ReadUvarint()
+	}
+	if hasGlobalData {
+		fs.WrittenUnexportedGlobals = r.ReadInternedStrings()
+		if nGFC := r.ReadCountMin(3); r.Err() == nil && nGFC > 0 {
+			fs.GlobalFuncCalls = make([]goir.GlobalFuncCall, nGFC)
+			for i := range nGFC {
+				fs.GlobalFuncCalls[i] = goir.GlobalFuncCall{
+					GlobalSym: r.ReadInternedString(),
+					SigKey:    r.ReadInternedString(),
+					CallArgs:  r.paramCallEdge(),
+				}
+				if r.Err() != nil {
+					return fs
+				}
+			}
+		}
+		if nGIC := r.ReadCountMin(2); r.Err() == nil && nGIC > 0 {
+			fs.GlobalIfaceCalls = make([]goir.GlobalIfaceCall, nGIC)
+			for i := range nGIC {
+				fs.GlobalIfaceCalls[i] = goir.GlobalIfaceCall{
+					GlobalSym: r.ReadInternedString(),
+					SlotKey:   r.ReadInternedString(),
+				}
+				if r.Err() != nil {
+					return fs
+				}
+			}
+		}
 	}
 	es := r.escapeSummary()
 	fs.Escape.NoEscapeParamMask = es.noEscapeParamMask

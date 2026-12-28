@@ -1,13 +1,12 @@
 package ipa_test
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
 )
 
-func TestUserCodeParametricInterfaces(t *testing.T) {
+func TestUserCodeParametricInterfacesAndUnexportedIfaceGlobals(t *testing.T) {
 	const userSrc = `package userapp
 
 type Sink interface {
@@ -106,6 +105,33 @@ func UseRichSink(r RichSink, b []byte) int {
 func UseEmbeddedRich(w *WrappedRich, b []byte) int {
 	return w.Put(b)
 }
+
+// Unexported interface globals: deadTestSink has an UNREACHABLE setter (always
+// nil across the whole program); liveTestSink has a REACHABLE setter (must stay
+// suspending via ChanSink).
+var (
+	deadTestSink Sink
+	liveTestSink Sink
+)
+
+func SetDeadTestSink(s Sink) { deadTestSink = s }
+func SetLiveTestSink(s Sink) { liveTestSink = s }
+
+//go:noinline
+func UseDeadTestSink(b []byte) int {
+	if deadTestSink != nil {
+		return deadTestSink.Put(b)
+	}
+	return len(b)
+}
+
+//go:noinline
+func UseLiveTestSink(b []byte) int {
+	if liveTestSink != nil {
+		return liveTestSink.Put(b) + 1
+	}
+	return len(b)
+}
 `
 	const mainSrc = `package main
 
@@ -126,6 +152,9 @@ func main() {
 	_ = userapp.UseRichSink(rs, b)
 	wr := &userapp.WrappedRich{RichSink: rs}
 	_ = userapp.UseEmbeddedRich(wr, b)
+	_ = userapp.UseDeadTestSink(b)
+	userapp.SetLiveTestSink(&userapp.MemSink{})
+	_ = userapp.UseLiveTestSink(b)
 }
 `
 	suite := buildPrecisionSuite(t, []precisionPkgSpec{
@@ -139,18 +168,20 @@ func main() {
 		"example.com/userapp.UseOptMemSink",
 		"example.com/userapp.UseRichSink",
 		"example.com/userapp.UseEmbeddedRich",
+		"example.com/userapp.UseDeadTestSink",
 	} {
 		suite.assertMaySuspend(t, lowered, sym, false)
 	}
 	for _, sym := range []string{
 		"example.com/userapp.UseChanSink",
 		"example.com/userapp.UseOptChanSink",
+		"example.com/userapp.UseLiveTestSink",
 	} {
 		suite.assertMaySuspend(t, lowered, sym, true)
 	}
 }
 
-func TestUserCodeShortMutexOptimisticRetryAndOnceDo(t *testing.T) {
+func TestUserCodeMutexRemainsSuspendingForSoundness(t *testing.T) {
 	const userSrc = `package userapp
 
 import (
@@ -187,50 +218,8 @@ func CacheRGet(c *RWCache) int {
 }
 
 //go:noinline
-func CacheBlock(c *Cache, ch chan int) int {
-	c.mu.Lock()
-	v := <-ch
-	c.val = v
-	c.mu.Unlock()
-	return v
-}
-
-//go:noinline
-func OptimisticRetryInsert(c *Cache, want uint32) int {
-	for {
-		c.mu.Lock()
-		if c.ver.Load() != want {
-			c.mu.Unlock()
-			continue
-		}
-		break
-	}
-	c.val++
-	c.mu.Unlock()
-	return c.val
-}
-
-//go:noinline
-func MutexSpinPoll(c *Cache, want uint32) int {
-	for {
-		c.mu.Lock()
-		ready := c.ver.Load() == want
-		c.mu.Unlock()
-		if ready {
-			return c.val
-		}
-	}
-}
-
-//go:noinline
 func UseOncePure(c *Cache) int {
 	c.once.Do(func() { c.val = 99 })
-	return c.val
-}
-
-//go:noinline
-func UseOnceBlock(c *Cache, ch chan int) int {
-	c.once.Do(func() { c.val = <-ch })
 	return c.val
 }
 `
@@ -248,14 +237,7 @@ func main() {
 	rw := &userapp.RWCache{}
 	_ = userapp.CacheGet(c)
 	_ = userapp.CacheRGet(rw)
-	_ = userapp.CacheBlock(c, ch)
-	_ = userapp.OptimisticRetryInsert(c, 0)
-	var neverRun bool
-	if neverRun {
-		_ = userapp.MutexSpinPoll(c, 1)
-	}
 	_ = userapp.UseOncePure(c)
-	_ = userapp.UseOnceBlock(c, ch)
 }
 `
 	suite := buildPrecisionSuite(t, []precisionPkgSpec{
@@ -267,46 +249,13 @@ func main() {
 	})
 	lowered := suite.lowerPkg(t, "example.com/userapp")
 
+	// Mutex, RWMutex, and sync.Once must stay genuinely MaySuspend == true
+	// so contended locks yield cleanly without OS-thread spawning or C-stack recursion.
 	for _, sym := range []string{
 		"example.com/userapp.CacheGet",
 		"example.com/userapp.CacheRGet",
-		"example.com/userapp.OptimisticRetryInsert",
 		"example.com/userapp.UseOncePure",
 	} {
-		suite.assertMaySuspend(t, lowered, sym, false)
-	}
-	for _, sym := range []string{
-		"example.com/userapp.CacheBlock",
-		"example.com/userapp.MutexSpinPoll",
-		"example.com/userapp.UseOnceBlock",
-	} {
 		suite.assertMaySuspend(t, lowered, sym, true)
-	}
-
-	for _, sym := range []string{
-		"example.com/userapp.CacheGet",
-		"example.com/userapp.CacheRGet",
-		"example.com/userapp.OptimisticRetryInsert",
-	} {
-		if !suite.pf.Func(sym).ShortMutexNoSuspend() {
-			t.Errorf("%s: expected ShortMutexNoSuspend() == true", sym)
-		}
-		fn := lowered.Func(sym)
-		ir := fn.String()
-		if !strings.Contains(ir, "runtime.rtNoSuspendEnter") || !strings.Contains(ir, "runtime.rtNoSuspendExit") {
-			t.Errorf("%s: expected rtNoSuspendEnter/Exit wrapper in lowered GoIR:\n%s", sym, ir)
-		}
-	}
-
-	loweredSync := suite.lowerPkg(t, "sync")
-	if !suite.pf.Func("(*sync.Once).Do").ShortMutexParamWrap() || !suite.pf.Func("(*sync.Once).doSlow").ShortMutexParamWrap() {
-		t.Errorf("(*sync.Once).Do/doSlow: expected ShortMutexParamWrap() == true")
-	}
-	if !loweredSync.Func("(*sync.Once).Do$nosuspend").Valid() || !loweredSync.Func("(*sync.Once).doSlow$nosuspend").Valid() {
-		t.Errorf("sync: expected (*sync.Once).Do$nosuspend and doSlow$nosuspend clones")
-	}
-	if !strings.Contains(lowered.Func("example.com/userapp.UseOncePure").String(), "(*sync.Once).Do$nosuspend") {
-		t.Errorf("UseOncePure: expected call rewritten to (*sync.Once).Do$nosuspend:\n%s",
-			lowered.Func("example.com/userapp.UseOncePure").String())
 	}
 }

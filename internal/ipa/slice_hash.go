@@ -62,8 +62,6 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(ff.noNormalSafepoint)
 		writeBool(ff.baseMaySuspend)
 		writeU64(ff.paramSuspendMask)
-		writeBool(ff.shortMutexNoSuspend)
-		writeBool(ff.shortMutexParamWrap)
 		writeEscape(ff.escape)
 	}
 
@@ -190,6 +188,15 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			for _, sa := range fc.CallArgs.StaticArgs {
 				addCallee(sa.TargetSym)
 			}
+		}
+		for _, gc := range fs.GlobalFuncCalls {
+			addIndirectSig(gc.SigKey)
+			for _, sa := range gc.CallArgs.StaticArgs {
+				addCallee(sa.TargetSym)
+			}
+		}
+		for _, gi := range fs.GlobalIfaceCalls {
+			addSlot(gi.SlotKey)
 		}
 		for _, c := range fs.LoopExitDirectCalls {
 			addCallee(c)
@@ -582,9 +589,9 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 					liveMethodSet[mk] = true
 				}
 			}
-			unresolvedIface := (len(fs.IfaceCallSlots) > 0 || len(fs.ParamIfaceCalls) > 0) &&
+			unresolvedIface := (len(fs.IfaceCallSlots) > 0 || len(fs.ParamIfaceCalls) > 0 || len(fs.GlobalIfaceCalls) > 0) &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
-			hasUnknownIndirectSusp := false
+			hasUnknownIndirectSusp := len(fs.GlobalFuncCalls) > 0
 			for _, sk := range fs.IndirectCallSigs {
 				if sk != "" && !isNonSuspendingRuntimeSig(fs.Sym, s.PkgPath, sk) {
 					hasUnknownIndirectSusp = true
@@ -593,7 +600,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 			}
 			unresolvedIndirect := hasUnknownIndirectSusp &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared || s.PkgPath == "runtime")
-			unresolvedIndirectAny := len(fs.IndirectCallSigs) > 0 &&
+			unresolvedIndirectAny := (len(fs.IndirectCallSigs) > 0 || len(fs.GlobalFuncCalls) > 0) &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared || s.PkgPath == "runtime")
 			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect
 			maySP := fs.LocalSafepoint || maySusp || unresolvedIndirectAny

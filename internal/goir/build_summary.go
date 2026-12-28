@@ -340,7 +340,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 
 	directCalls := make(map[string]struct{})
 	ifaceSlots := make(map[string]struct{})
-	nonParamIfaceSlots := make(map[string]bool)
+	plainIfaceSlots := make(map[string]bool)
 	ifaceMethodNames := make(map[string]struct{})
 	boxedTypes := make(map[string]struct{})
 	typeAssertTypes := make(map[string]struct{})
@@ -349,6 +349,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	indirectCallSigs := make(map[string]struct{})
 	var paramCallSigs []ParamSig
 	var paramIfaceCalls []ParamIfaceCall
+	var globalIfaceCalls []GlobalIfaceCall
 	var paramCallEdges []ParamCallEdge
 	var factoryClosureCalls []FactoryCallSite
 	fvClass := classifyLocalFuncVals(f)
@@ -457,11 +458,16 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 								SlotKey:       slot,
 								ViaTypeAssert: viaTA,
 							})
+						} else if gSym := resolveLocalUnexportedIfaceGlobal(v.Arg(0)); gSym != "" {
+							globalIfaceCalls = append(globalIfaceCalls, GlobalIfaceCall{
+								GlobalSym: gSym,
+								SlotKey:   slot,
+							})
 						} else {
-							nonParamIfaceSlots[slot] = true
+							plainIfaceSlots[slot] = true
 						}
 					} else {
-						nonParamIfaceSlots[slot] = true
+						plainIfaceSlots[slot] = true
 					}
 					if len(reqSlots) > 1 {
 						if *ifaceMethodSets == nil {
@@ -669,16 +675,26 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	fs.ScopedFuncValSigs = fvClass.scoped
 	fs.IndirectCallSigs = sortedKeys(indirectCallSigs)
 	fs.ParamCallSigs = sortAndCompactParamSigs(paramCallSigs)
-	if len(paramIfaceCalls) > 0 && len(nonParamIfaceSlots) > 0 {
+	if len(paramIfaceCalls) > 0 && len(plainIfaceSlots) > 0 {
 		filtered := paramIfaceCalls[:0]
 		for _, pic := range paramIfaceCalls {
-			if !nonParamIfaceSlots[pic.SlotKey] {
+			if !plainIfaceSlots[pic.SlotKey] {
 				filtered = append(filtered, pic)
 			}
 		}
 		paramIfaceCalls = filtered
 	}
+	if len(globalIfaceCalls) > 0 && len(plainIfaceSlots) > 0 {
+		filtered := globalIfaceCalls[:0]
+		for _, gic := range globalIfaceCalls {
+			if !plainIfaceSlots[gic.SlotKey] {
+				filtered = append(filtered, gic)
+			}
+		}
+		globalIfaceCalls = filtered
+	}
 	fs.ParamIfaceCalls = sortAndCompactParamIfaceCalls(paramIfaceCalls)
+	fs.GlobalIfaceCalls = sortAndCompactGlobalIfaceCalls(globalIfaceCalls)
 	fs.ParamCallEdges = sortAndCompactParamCallEdges(paramCallEdges)
 	fs.FactoryClosureCalls = sortAndCompactFactoryCallSites(factoryClosureCalls)
 	fs.Escape = analyzeLocalEscape(p, f, nil)

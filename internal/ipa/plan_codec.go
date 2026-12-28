@@ -15,7 +15,7 @@ var (
 	errCorruptPlan = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 16
+const planCodecVersion uint32 = 17
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a compact, versioned binary representation with a deduplicated string table
@@ -72,8 +72,6 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 			ff.mayPanic,
 			ff.noNormalSafepoint,
 			ff.baseMaySuspend,
-			ff.shortMutexNoSuspend,
-			ff.shortMutexParamWrap,
 			ff.paramSuspendMask != 0,
 		))
 		if ff.paramSuspendMask != 0 {
@@ -207,24 +205,22 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		for range nFuncs {
 			k := r.ReadInternedString()
 			ffFlags := r.ReadUvarint()
-			if r.Err() == nil && ffFlags & ^uint64(0x1ff) != 0 {
+			if r.Err() == nil && ffFlags & ^uint64(0x7f) != 0 {
 				r.Failf("invalid FuncFacts flags 0x%x", ffFlags)
 			}
 			var psm uint64
-			if ffFlags&(1<<8) != 0 {
+			if ffFlags&(1<<6) != 0 {
 				psm = r.ReadUvarint()
 			}
 			ff := FuncFacts{
-				reachable:           ffFlags&(1<<0) != 0,
-				maySuspend:          ffFlags&(1<<1) != 0,
-				maySafepoint:        ffFlags&(1<<2) != 0,
-				mayPanic:            ffFlags&(1<<3) != 0,
-				noNormalSafepoint:   ffFlags&(1<<4) != 0,
-				baseMaySuspend:      ffFlags&(1<<5) != 0,
-				shortMutexNoSuspend: ffFlags&(1<<6) != 0,
-				shortMutexParamWrap: ffFlags&(1<<7) != 0,
-				paramSuspendMask:    psm,
-				escape:              r.escapeSummary(),
+				reachable:         ffFlags&(1<<0) != 0,
+				maySuspend:        ffFlags&(1<<1) != 0,
+				maySafepoint:      ffFlags&(1<<2) != 0,
+				mayPanic:          ffFlags&(1<<3) != 0,
+				noNormalSafepoint: ffFlags&(1<<4) != 0,
+				baseMaySuspend:    ffFlags&(1<<5) != 0,
+				paramSuspendMask:  psm,
+				escape:            r.escapeSummary(),
 			}
 			if r.Err() != nil {
 				break

@@ -56,9 +56,6 @@ func Run(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	if facts == nil {
 		return nil
 	}
-	if err := rewriteShortMutexNoSuspend(work, facts, opts); err != nil {
-		return err
-	}
 	if !facts.LoopPreemptActive() {
 		return nil
 	}

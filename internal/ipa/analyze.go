@@ -73,8 +73,9 @@ type analyzeState struct {
 	slotQueue      []string
 	slotHead       int
 
-	sortedSlotTargets map[string][]string
-	trace             *maySuspendTrace
+	sortedSlotTargets     map[string][]string
+	validImmutableGlobals map[string]goir.ImmutableGlobalBinding
+	trace                 *maySuspendTrace
 }
 
 func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {

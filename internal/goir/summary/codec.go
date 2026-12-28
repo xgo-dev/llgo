@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 7
+const rawSummaryCodecVersion uint32 = 8
 
 func packReachUses(u ReachUses, extraBit7 bool) uint8 {
 	return bincodec.PackBits8(
@@ -52,7 +52,7 @@ func Encode(s *RawSummary) ([]byte, error) {
 	w := sumWriter{Encoder: bincodec.NewInternedEncoder(4096, 256)}
 	w.WriteInternedString(s.PkgPath)
 	w.WriteRaw(s.Hash[:])
-	w.WriteUint8(bincodec.PackBits8(s.Reach != nil, s.HasFuncBoxedImpls, s.HasCCallback, s.HasTypelinks))
+	w.WriteUint8(bincodec.PackBits8(s.Reach != nil, s.HasFuncBoxedImpls, s.HasCCallback, s.HasTypelinks, len(s.ImmutableGlobals) > 0))
 
 	if s.Reach != nil {
 		w.reachSummary(s.Reach)
@@ -77,6 +77,9 @@ func Encode(s *RawSummary) ([]byte, error) {
 
 	w.WriteInternedStrings(s.StructTypes)
 	w.WriteInternedStrings(s.TypelinkLeafTypes)
+	if len(s.ImmutableGlobals) > 0 {
+		w.immutableGlobals(s.ImmutableGlobals)
+	}
 	return w.FinishEnvelope(rawSummaryCodecMagic[:], rawSummaryCodecVersion)
 }
 
@@ -94,12 +97,13 @@ func Decode(data []byte) (*RawSummary, error) {
 	}
 
 	topFlags := r.ReadUint8()
-	if r.Err() == nil && topFlags & ^uint8(0x0f) != 0 {
+	if r.Err() == nil && topFlags & ^uint8(0x1f) != 0 {
 		r.Failf("invalid top flags 0x%x", topFlags)
 	}
 	s.HasFuncBoxedImpls = topFlags&(1<<1) != 0
 	s.HasCCallback = topFlags&(1<<2) != 0
 	s.HasTypelinks = topFlags&(1<<3) != 0
+	hasImmGlobals := topFlags&(1<<4) != 0
 
 	if r.Err() == nil && topFlags&(1<<0) != 0 {
 		s.Reach = r.reachSummary()
@@ -136,6 +140,9 @@ func Decode(data []byte) (*RawSummary, error) {
 
 	s.StructTypes = r.ReadInternedStrings()
 	s.TypelinkLeafTypes = r.ReadInternedStrings()
+	if hasImmGlobals {
+		s.ImmutableGlobals = r.immutableGlobals()
+	}
 	if err := r.ExpectEOF(); err != nil {
 		return nil, err
 	}
@@ -317,6 +324,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 	hasFactoryInfo := fs.FactoryClosureSym != "" || fs.FactoryClosureParamMask != 0 || len(fs.FactoryClosureCalls) > 0 ||
 		fs.FactoryOwnerSym != "" || fs.FactoryOwnerParamMask != 0
 	hasLoopExitInfo := len(fs.LoopExitDirectCalls) > 0 || fs.LoopExitParamMask != 0
+	hasGlobalInfo := len(fs.WrittenUnexportedGlobals) > 0 || len(fs.GlobalFuncCalls) > 0 || len(fs.GlobalIfaceCalls) > 0
 	w.WriteUint8(packReachUses(fs.ReachUses, hasBodyHash))
 	w.WriteUint8(uint8(fs.RuntimeInit))
 	w.WriteUvarint(bincodec.PackBits(
@@ -337,6 +345,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		hasParamInfo,
 		hasFactoryInfo,
 		hasLoopExitInfo,
+		hasGlobalInfo,
 	))
 
 	w.WriteInternedString(fs.Sym)
@@ -367,6 +376,11 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 	if hasLoopExitInfo {
 		w.WriteInternedStrings(fs.LoopExitDirectCalls)
 		w.WriteUvarint(fs.LoopExitParamMask)
+	}
+	if hasGlobalInfo {
+		w.WriteInternedStrings(fs.WrittenUnexportedGlobals)
+		w.globalFuncCalls(fs.GlobalFuncCalls)
+		w.globalIfaceCalls(fs.GlobalIfaceCalls)
 	}
 	w.localEscape(&fs.Escape)
 	w.WriteInternedString(fs.FactoryReturnType)
@@ -655,7 +669,7 @@ func (r *sumReader) localEscape() LocalEscape {
 func (r *sumReader) funcSummary(fs *FuncSummary) {
 	b, rt := r.ReadUint8(), r.ReadUint8()
 	flags := r.ReadUvarint()
-	if r.Err() == nil && flags & ^uint64(0x1ffff) != 0 {
+	if r.Err() == nil && flags & ^uint64(0x3ffff) != 0 {
 		r.Failf("invalid func summary flags 0x%x", flags)
 		return
 	}
@@ -678,6 +692,7 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	hasParamInfo := flags&(1<<14) != 0
 	hasFactoryInfo := flags&(1<<15) != 0
 	hasLoopExitCalls := flags&(1<<16) != 0
+	hasGlobalInfo := flags&(1<<17) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()
@@ -707,6 +722,11 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	if hasLoopExitCalls {
 		fs.LoopExitDirectCalls = r.ReadInternedStrings()
 		fs.LoopExitParamMask = r.ReadUvarint()
+	}
+	if hasGlobalInfo {
+		fs.WrittenUnexportedGlobals = r.ReadInternedStrings()
+		fs.GlobalFuncCalls = r.globalFuncCalls()
+		fs.GlobalIfaceCalls = r.globalIfaceCalls()
 	}
 	fs.Escape = r.localEscape()
 	fs.FactoryReturnType = r.ReadInternedString()

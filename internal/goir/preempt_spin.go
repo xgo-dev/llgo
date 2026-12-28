@@ -206,11 +206,11 @@ func casFailBranch(fn Func, blk Block, inLoop map[ssa.BlockID]bool) (failSucc ss
 
 // loopAtomicsMaySpin reports whether atomic calls inside L may represent a
 // spin-wait or spinlock, returning (maySpin, isCASUpdateLoop).
-// It proves three structurally sound non-spinning cases:
-//  1. All atomics are single-step and no atomic controls any loop exit (e.g.
-//     counted loops with atomic counters or side-effect updates), or every
-//     exit-controlling atomic is a loop-variant-address atomic load (e.g.
-//     pointer-chasing d2 := d.next.Load(); if d2 == nil { return }).
+// It proves two structurally sound non-spinning cases:
+//  1. All atomics are single-step and either every atomic is a variant-address
+//     load (pointer-chasing `p = p.next.Load()`) or L has a variant normal exit
+//     and NO conditional branch inside L (exits or internal branches) depends on
+//     an invariant-address atomic load or non-load atomic call.
 //  2. Pure load-compute-CAS lock-free update loops where every cycle back to
 //     L.Header must fail a CAS whose expected old value is freshly loaded from
 //     the same address (in-iteration, on the CAS-fail latch, or proven equal
@@ -255,22 +255,14 @@ func loopAtomicsMaySpin(fn Func, dt *ssa.DomTree, L *ssa.Loop, inLoop map[ssa.Bl
 	if !hasCAS && allLoadsVariant {
 		return false, false
 	}
-	// Pattern 1b: Single-step atomics with a variant normal exit where NO atomic
-	// in any normal exit slice is an invariant-address load or non-load atomic
-	// (e.g. poolChain.popTail pointer-chasing d = d.next.Load() with side-effect
-	// CAS/Store, or counted loops `for i := 0; i < n; i++ { cnt.Add(1) }`).
-	if exitAtomicsAllVariantOrNone(fn, L, inLoop, isVariant) {
+	// Pattern 1b: Single-step atomics with a variant normal exit where NO
+	// conditional branch anywhere inside L (exits OR internal branches such as
+	// `if ready.Load() == 0 { continue }` or `if lock.CAS(0,1) { done = true }`)
+	// depends on an invariant-address atomic load or non-load atomic call.
+	if loopBranchAtomicsAllVariantOrNone(fn, L, inLoop, isVariant) {
 		return false, false
 	}
 	if !hasCAS {
-		// Pattern 3: Optimistic lock-validation retry loop (e.g. HashTrieMap,
-		// unique.canonMap, lock-coupled concurrent data structures) where all
-		// atomics are single-step loads, every cycle back to L.Header crosses
-		// a Mutex.Unlock dominated by a Mutex.Lock, and a normal exit leaves L
-		// while holding that lock (excluding mutex-guarded spin-polling).
-		if isOptimisticLockRetryLoop(fn, dt, L, inLoop) {
-			return false, true
-		}
 		return true, false
 	}
 	// Pattern 2: Pure load-compute-CAS (or lazy-init CAS) lock-free update loop.
@@ -425,13 +417,79 @@ func isLazyInitCASGuard(fn Func, dt *ssa.DomTree, L *ssa.Loop, inLoop map[ssa.Bl
 	return false
 }
 
-// exitAtomicsAllVariantOrNone reports whether L has a variant normal exit AND
-// no normal exit condition of L depends on an invariant-address atomic load or
-// non-load atomic call.
-func exitAtomicsAllVariantOrNone(fn Func, L *ssa.Loop, inLoop map[ssa.BlockID]bool, isVariant func(ssa.ValueID) bool) bool {
+// isSideEffectOnlyLoopBranch reports whether conditional branch b inside L is
+// a 1-block pure-atomic side-effect diamond (such as
+// `if c.tail.CompareAndSwap(d, d2) { d2.prev.Store(nil) }`) that cannot affect
+// loop termination, back-edges, SSA phis, or non-atomic memory state.
+func isSideEffectOnlyLoopBranch(fn Func, L *ssa.Loop, b Block, inLoop map[ssa.BlockID]bool) bool {
+	if b.Kind() != BlockIf || b.NumSuccs() != 2 {
+		return false
+	}
+	s0, s1 := b.Succ(0), b.Succ(1)
+	if !inLoop[s0] || !inLoop[s1] || s0 == L.Header || s1 == L.Header {
+		return false
+	}
+	stepToMerge := func(id ssa.BlockID) (ssa.BlockID, bool) {
+		blk := fn.Block(id)
+		if blk.Kind() == BlockPlain && blk.NumSuccs() == 1 {
+			return blk.Succ(0), true
+		}
+		return ssa.NoBlock, false
+	}
+	var merge ssa.BlockID
+	var arms []ssa.BlockID
+	if n0, ok0 := stepToMerge(s0); ok0 && n0 == s1 {
+		merge = s1
+		arms = []ssa.BlockID{s0}
+	} else if n1, ok1 := stepToMerge(s1); ok1 && n1 == s0 {
+		merge = s0
+		arms = []ssa.BlockID{s1}
+	} else if ok0 && ok1 && n0 == n1 {
+		merge = n0
+		arms = []ssa.BlockID{s0, s1}
+	} else {
+		return false
+	}
+	if !inLoop[merge] || merge == L.Header {
+		return false
+	}
+	// Merge block must have zero non-memory OpPhi (rules out `if cas { done = true }`).
+	mBlk := fn.Block(merge)
+	for vi := range mBlk.NumValues() {
+		v := mBlk.Value(vi)
+		if v.Op() == OpPhi && !v.IsMemory() {
+			return false
+		}
+	}
+	// Side-effect arms may only execute pure ops and single-step atomic Store/Add
+	// (rules out `if cas { *donePtr = true }` or arbitrary mutating calls).
+	for _, armID := range arms {
+		arm := fn.Block(armID)
+		for vi := range arm.NumValues() {
+			v := arm.Value(vi)
+			switch v.Op() {
+			case OpStore, OpMemCopy, OpMemZero, OpSliceCopy, OpSliceAppend,
+				OpMapAssign, OpMapDelete, OpMapClear, OpCallIndirect,
+				OpIfaceCall, OpForeignCall, OpAtomic:
+				return false
+			case OpCall:
+				sym := v.SymName()
+				if !isSingleStepAtomicCall(sym) || isAtomicLoadCall(sym) || isAtomicCASCall(sym) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// loopBranchAtomicsAllVariantOrNone reports whether L has a variant normal exit
+// AND no control-flow-relevant conditional branch inside L (neither L.Exits nor
+// internal BlockIf/BlockSwitch blocks, excluding pure side-effect diamonds)
+// depends on an invariant-address atomic load or non-load atomic call.
+func loopBranchAtomicsAllVariantOrNone(fn Func, L *ssa.Loop, inLoop map[ssa.BlockID]bool, isVariant func(ssa.ValueID) bool) bool {
 	coldBlks := ColdPanicBlocks(fn, ConstReachableBlocks(fn))
 	hasVariantExit := false
-	var ctrls []ssa.ValueID
 	for _, ebID := range L.Exits {
 		eb := fn.Block(ebID)
 		exitsNormally := false
@@ -445,14 +503,23 @@ func exitAtomicsAllVariantOrNone(fn Func, L *ssa.Loop, inLoop map[ssa.BlockID]bo
 		if !exitsNormally || (eb.Kind() != BlockIf && eb.Kind() != BlockSwitch) || eb.NumControls() == 0 {
 			continue
 		}
-		c := eb.Control(0)
-		ctrls = append(ctrls, c)
-		if isVariant(c) {
+		if isVariant(eb.Control(0)) {
 			hasVariantExit = true
+			break
 		}
 	}
 	if !hasVariantExit {
 		return false
+	}
+	var ctrls []ssa.ValueID
+	for _, bid := range L.Blocks {
+		b := fn.Block(bid)
+		if (b.Kind() == BlockIf || b.Kind() == BlockSwitch) && b.NumControls() > 0 {
+			if isSideEffectOnlyLoopBranch(fn, L, b, inLoop) {
+				continue
+			}
+			ctrls = append(ctrls, b.Control(0))
+		}
 	}
 	seen := make(map[ssa.ValueID]bool, 16)
 	stack := ctrls
@@ -485,148 +552,4 @@ func exitAtomicsAllVariantOrNone(fn Func, L *ssa.Loop, inLoop map[ssa.BlockID]bo
 		}
 	}
 	return true
-}
-
-func isLoopMutexLockSym(sym string) bool {
-	return sym == "(*sync.Mutex).Lock" ||
-		sym == "(*internal/sync.Mutex).Lock" ||
-		sym == "(*internal/sync.Mutex).lockSlow" ||
-		sym == "(*sync.RWMutex).Lock" ||
-		sym == "(*sync.RWMutex).RLock"
-}
-
-func isLoopMutexUnlockSym(sym string) bool {
-	return sym == "(*sync.Mutex).Unlock" ||
-		sym == "(*internal/sync.Mutex).Unlock" ||
-		sym == "(*internal/sync.Mutex).unlockSlow" ||
-		sym == "(*sync.RWMutex).Unlock" ||
-		sym == "(*sync.RWMutex).RUnlock"
-}
-
-// isOptimisticLockRetryLoop proves that L (whose atomics are already known to
-// be single-step calls with no CAS/OpAtomic) is an optimistic lock-validation
-// retry loop rather than a spin-wait:
-//  1. Every atomic call inside L is a single-step atomic load.
-//  2. Every cycle back to L.Header inside L passes through a block calling
-//     Mutex.Unlock that is dominated by a block calling Mutex.Lock inside L.
-//  3. At least one normal exit block E of L is dominated by a Mutex.Lock block
-//     K inside L and reachable from K inside L without passing through any
-//     Mutex.Unlock block (so L exits while holding the lock, unlike a
-//     mutex-guarded spin poll `for { mu.Lock(); ok := done; mu.Unlock(); if ok { break } }`).
-func isOptimisticLockRetryLoop(fn Func, dt *ssa.DomTree, L *ssa.Loop, inLoop map[ssa.BlockID]bool) bool {
-	lockBlks := make(map[ssa.BlockID]int)
-	unlockBlks := make(map[ssa.BlockID]int)
-	for _, bid := range L.Blocks {
-		b := fn.Block(bid)
-		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			if v.Op() != OpCall {
-				continue
-			}
-			sym := v.SymName()
-			if IsAtomicCall(sym) && !isAtomicLoadCall(sym) {
-				return false
-			}
-			if isLoopMutexLockSym(sym) {
-				if _, exists := lockBlks[bid]; !exists {
-					lockBlks[bid] = vi
-				}
-			} else if isLoopMutexUnlockSym(sym) {
-				unlockBlks[bid] = vi
-			}
-		}
-	}
-	if len(lockBlks) == 0 || len(unlockBlks) == 0 {
-		return false
-	}
-
-	// Valid retry cut blocks: Unlock block U dominated by a Lock block K inside L.
-	validCuts := make(map[ssa.BlockID]bool, len(unlockBlks))
-	for u, uIdx := range unlockBlks {
-		for k, kIdx := range lockBlks {
-			if k == u {
-				if kIdx < uIdx {
-					validCuts[u] = true
-					break
-				}
-			} else if dt.Dominates(k, u) {
-				validCuts[u] = true
-				break
-			}
-		}
-	}
-	if len(validCuts) == 0 {
-		return false
-	}
-
-	// Condition 2: L.Header cannot reach L.Header inside L without crossing a valid cut.
-	visited := make(map[ssa.BlockID]bool, len(L.Blocks))
-	hitCut := false
-	stack := []ssa.BlockID{L.Header}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if validCuts[cur] {
-			hitCut = true
-			continue
-		}
-		blk := fn.Block(cur)
-		for si := range blk.NumSuccs() {
-			succ := blk.Succ(si)
-			if !inLoop[succ] {
-				continue
-			}
-			if succ == L.Header {
-				return false
-			}
-			if !visited[succ] {
-				visited[succ] = true
-				stack = append(stack, succ)
-			}
-		}
-	}
-	if !hitCut {
-		return false
-	}
-
-	// Condition 3: at least one normal exit leaves L while holding the lock.
-	coldBlks := ColdPanicBlocks(fn, ConstReachableBlocks(fn))
-	normalExits := make(map[ssa.BlockID]bool)
-	for _, ebID := range L.Exits {
-		eb := fn.Block(ebID)
-		for si := range eb.NumSuccs() {
-			s := eb.Succ(si)
-			if !inLoop[s] && !coldBlks[s] {
-				normalExits[ebID] = true
-				break
-			}
-		}
-	}
-	for k := range lockBlks {
-		if _, hasUnlockInK := unlockBlks[k]; hasUnlockInK {
-			continue
-		}
-		seen := map[ssa.BlockID]bool{k: true}
-		q := []ssa.BlockID{k}
-		for len(q) > 0 {
-			cur := q[len(q)-1]
-			q = q[:len(q)-1]
-			if normalExits[cur] && dt.Dominates(k, cur) {
-				return true
-			}
-			blk := fn.Block(cur)
-			for si := range blk.NumSuccs() {
-				succ := blk.Succ(si)
-				if !inLoop[succ] || seen[succ] {
-					continue
-				}
-				if _, isUnlock := unlockBlks[succ]; isUnlock {
-					continue
-				}
-				seen[succ] = true
-				q = append(q, succ)
-			}
-		}
-	}
-	return false
 }

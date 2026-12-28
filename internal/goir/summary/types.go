@@ -239,6 +239,55 @@ type ScopedFuncSigTarget struct {
 	ViaFactoryRet bool
 }
 
+// ImmutableGlobalKind classifies an unexported package-level func or interface
+// variable's defining-package initialization binding.
+type ImmutableGlobalKind uint8
+
+const (
+	ImmutableGlobalNil     ImmutableGlobalKind = 0 // Zero-initialized (or stored nil in init)
+	ImmutableGlobalFunc    ImmutableGlobalKind = 1 // Stored StaticSym (OpFuncAddr / OpMakeClosure) in init
+	ImmutableGlobalFactory ImmutableGlobalKind = 2 // Stored OpCall(FactoryEdge) in init (e.g. sync.OnceFunc)
+)
+
+// ImmutableGlobalBinding records a candidate immutable binding for an unexported
+// package-level global defined in RawSummary.PkgPath. IPA activates the binding
+// only when no reachable function in any package writes or escapes the global.
+type ImmutableGlobalBinding struct {
+	Sym         string
+	Kind        ImmutableGlobalKind
+	IsIface     bool
+	StaticSym   string
+	FactoryEdge ParamCallEdge
+}
+
+// Clone returns a deep copy of b.
+func (b ImmutableGlobalBinding) Clone() ImmutableGlobalBinding {
+	b.FactoryEdge = b.FactoryEdge.Clone()
+	return b
+}
+
+// GlobalFuncCall records an OpCallIndirect(OpLoad(OpGlobalAddr(GlobalSym))) site
+// on an unexported package-level function variable (possibly defined in another
+// package and accessed from a generic instantiation).
+type GlobalFuncCall struct {
+	GlobalSym string
+	SigKey    string
+	CallArgs  ParamCallEdge
+}
+
+// Clone returns a deep copy of c.
+func (c GlobalFuncCall) Clone() GlobalFuncCall {
+	c.CallArgs = c.CallArgs.Clone()
+	return c
+}
+
+// GlobalIfaceCall records an OpIfaceCall on a receiver loaded from an unexported
+// package-level interface variable (when SlotKey has no other plain calls).
+type GlobalIfaceCall struct {
+	GlobalSym string
+	SlotKey   string
+}
+
 // FuncSummary captures local per-function facts needed by pure-metadata IPA.
 type FuncSummary struct {
 	ReachUses
@@ -263,6 +312,9 @@ type FuncSummary struct {
 	FactoryClosureCalls          []FactoryCallSite     // Invocations of closures returned by direct calls or immutable package-global func vars
 	FactoryOwnerSym              string                // Enclosing closure factory symbol for a factory-owned closure body
 	FactoryOwnerParamMask        uint64                // Owner factory params invoked as callbacks inside this closure body
+	WrittenUnexportedGlobals     []string              // Unexported globals written or address-escaped by this function
+	GlobalFuncCalls              []GlobalFuncCall      // OpCallIndirect sites loaded from unexported func globals
+	GlobalIfaceCalls             []GlobalIfaceCall     // OpIfaceCall sites loaded from unexported interface globals
 	HasIndirectCall              bool                  // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
 	LocalSuspend                 bool                  // Contains direct suspend site (chan/select/park/yield)
 	LocalSafepoint               bool                  // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
@@ -292,6 +344,7 @@ func (f FuncSummary) IsLocallyPureLeaf() bool {
 		!f.HasIndirectCall && len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0 &&
 		len(f.IndirectCallSigs) == 0 && f.ParamCallMask == 0 && len(f.ParamIfaceCalls) == 0 &&
 		len(f.FactoryClosureCalls) == 0 && f.FactoryOwnerParamMask == 0 &&
+		len(f.GlobalFuncCalls) == 0 && len(f.GlobalIfaceCalls) == 0 &&
 		f.RuntimeInit&UsesPanic == 0
 }
 
@@ -323,6 +376,15 @@ func (f FuncSummary) Clone() FuncSummary {
 		}
 		f.FactoryClosureCalls = edges
 	}
+	f.WrittenUnexportedGlobals = slices.Clone(f.WrittenUnexportedGlobals)
+	if len(f.GlobalFuncCalls) > 0 {
+		calls := make([]GlobalFuncCall, len(f.GlobalFuncCalls))
+		for i, c := range f.GlobalFuncCalls {
+			calls[i] = c.Clone()
+		}
+		f.GlobalFuncCalls = calls
+	}
+	f.GlobalIfaceCalls = slices.Clone(f.GlobalIfaceCalls)
 	f.LoopExitDirectCalls = slices.Clone(f.LoopExitDirectCalls)
 	f.Escape = f.Escape.Clone()
 	return f
@@ -353,15 +415,16 @@ type RawSummary struct {
 	Hash               [32]byte
 	Reach              *ReachSummary
 	Funcs              []FuncSummary
-	BoxedImpls         []IfaceImpl         // Concrete types converted to interfaces in this package
-	HasFuncBoxedImpls  bool                // True when FuncSummary.BoxedImpls are populated for per-function RTA
-	IfaceMethodSets    map[string][]string // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
-	TypeChildren       map[string][]string // Canonical type key -> sorted direct structural child type keys
-	MethodTypeChildren []MethodTypeEdge    // Defined concrete method signature param/result type edges
-	StructTypes        []string            // Canonical keys of named field-bearing structs in this package
-	TypelinkLeafTypes  []string            // Canonical keys of non-basic typelink leaf types (named + non-empty unnamed iface)
-	HasTypelinks       bool                // True when package contains at least one complete data type descriptor
-	HasCCallback       bool                // True if package exports C->Go callbacks
+	BoxedImpls         []IfaceImpl              // Concrete types converted to interfaces in this package
+	HasFuncBoxedImpls  bool                     // True when FuncSummary.BoxedImpls are populated for per-function RTA
+	IfaceMethodSets    map[string][]string      // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
+	TypeChildren       map[string][]string      // Canonical type key -> sorted direct structural child type keys
+	MethodTypeChildren []MethodTypeEdge         // Defined concrete method signature param/result type edges
+	StructTypes        []string                 // Canonical keys of named field-bearing structs in this package
+	TypelinkLeafTypes  []string                 // Canonical keys of non-basic typelink leaf types (named + non-empty unnamed iface)
+	ImmutableGlobals   []ImmutableGlobalBinding // Candidate immutable unexported func/iface globals defined in this package
+	HasTypelinks       bool                     // True when package contains at least one complete data type descriptor
+	HasCCallback       bool                     // True if package exports C->Go callbacks
 }
 
 // Clone returns a deep copy of s (or nil if s is nil).
@@ -394,6 +457,13 @@ func (s *RawSummary) Clone() *RawSummary {
 			}
 		}
 	}
+	var immGlobs []ImmutableGlobalBinding
+	if len(s.ImmutableGlobals) > 0 {
+		immGlobs = make([]ImmutableGlobalBinding, len(s.ImmutableGlobals))
+		for i, b := range s.ImmutableGlobals {
+			immGlobs[i] = b.Clone()
+		}
+	}
 	cp := &RawSummary{
 		PkgPath:            s.PkgPath,
 		Hash:               s.Hash,
@@ -406,6 +476,7 @@ func (s *RawSummary) Clone() *RawSummary {
 		MethodTypeChildren: mtc,
 		StructTypes:        slices.Clone(s.StructTypes),
 		TypelinkLeafTypes:  slices.Clone(s.TypelinkLeafTypes),
+		ImmutableGlobals:   immGlobs,
 		HasTypelinks:       s.HasTypelinks,
 		HasCCallback:       s.HasCCallback,
 	}

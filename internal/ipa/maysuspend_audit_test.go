@@ -137,8 +137,56 @@ func TestAuditCacheMaySuspend(t *testing.T) {
 	t.Log("=== SAMPLE EXPLAIN CHAINS ===")
 	for _, sym := range samples {
 		ff := pf.Func(sym)
-		t.Logf("  %s: reach=%v susp=%v base=%v paramMask=0x%x shortMu=%v shortWrap=%v chain=%v",
+		t.Logf("  %s: reach=%v susp=%v base=%v paramMask=0x%x chain=%v",
 			sym, ff.Reachable(), ff.MaySuspend(), ff.BaseMaySuspend(), ff.ParamSuspendMask(),
-			ff.ShortMutexNoSuspend(), ff.ShortMutexParamWrap(), rep.Chain(sym))
+			rep.Chain(sym))
+	}
+
+	if os.Getenv("LLGO_AUDIT_DUMP") != "" {
+		bySym := make(map[string]*goir.FuncSummary)
+		pkgOf := make(map[string]string)
+		for _, rs := range sums {
+			for i := range rs.Funcs {
+				bySym[rs.Funcs[i].Sym] = &rs.Funcs[i]
+				pkgOf[rs.Funcs[i].Sym] = rs.PkgPath
+			}
+		}
+		t.Log("=== ALL LOOP-PREEMPT SEEDS ===")
+		var lps []string
+		for _, sym := range allSusp {
+			if rep.SeedReason(sym) == "loop-preempt" {
+				lps = append(lps, sym)
+			}
+		}
+		slices.Sort(lps)
+		for _, sym := range lps {
+			fs := bySym[sym]
+			t.Logf("  %-65s noSusp=%v ifNoAt=%v exitDyn=%v exitPM=0x%x exitCalls=%v hasAt=%v",
+				sym, fs.LoopsNoSuspend, fs.LoopsNoSuspendIfNoAtomicCall, fs.LoopExitDynamic,
+				fs.LoopExitParamMask, fs.LoopExitDirectCalls, fs.HasAtomicOp)
+		}
+		t.Log("=== SIG func()->() DIRECT CALLERS (addTLS$func1) ===")
+		for _, sym := range allSusp {
+			ch := rep.Chain(sym)
+			if len(ch) == 3 && strings.Contains(ch[2], "addTLS$func1") && strings.Contains(ch[1], "sig:func()->()") {
+				fs := bySym[sym]
+				t.Logf("  [pkg=%s] %s indSigs=%v fCalls=%d", pkgOf[sym], sym, fs.IndirectCallSigs, len(fs.FactoryClosureCalls))
+			}
+		}
+		t.Log("=== DRBG / REQUEST.WRITE ===")
+		for _, sym := range []string{
+			"crypto/internal/fips140/drbg.Read",
+			"crypto/internal/fips140/drbg.SetTestingReader",
+			"(*net/http.Request).write",
+			"runtime.rtDarwinChainOldHandler",
+		} {
+			fs := bySym[sym]
+			ff := pf.Func(sym)
+			if fs == nil {
+				continue
+			}
+			t.Logf("  %s: reach=%v susp=%v indSigs=%v ifaceSlots=%v chain=%v",
+				sym, ff.Reachable(), ff.MaySuspend(), fs.IndirectCallSigs, fs.IfaceCallSlots, rep.Chain(sym))
+		}
 	}
 }

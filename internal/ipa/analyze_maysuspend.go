@@ -5,40 +5,36 @@ import (
 )
 
 type maySuspendResult struct {
-	maySusp             []bool
-	baseMaySusp         []bool
-	paramSuspMask       []uint64
-	shortMutexNoSusp    []bool
-	shortMutexParamWrap []bool
-	slotMaySusp         []bool
-	sigMaySusp          []bool
+	maySusp       []bool
+	baseMaySusp   []bool
+	paramSuspMask []uint64
+	slotMaySusp   []bool
+	sigMaySusp    []bool
 }
 
 type maySuspendSolver struct {
-	a                  *analyzeState
-	reachFuncs         []funcRecord
-	funcID             map[string]int
-	calledSlots        []string
-	slotID             map[string]int
-	slotDelegIDs       [][]int
-	funcSigIdx         closedFuncSigIndex
-	sigIdxByKey        map[string]int
-	baseMaySusp        []bool
-	usesShortMutex     []bool
-	paramSuspMask      []uint64
-	actualArgMaySusp   []uint64
-	maySusp            []bool
-	factoryOwner       []int
-	factoryOwnerMask   []uint64
-	slotMaySusp        []bool
-	sigMaySusp         []bool
-	paramSigID         []map[uint8]int
-	paramIface         paramIfaceIndex
-	paramOnlyIfaceSlot []map[string]bool
-	dynCalled          []bool
-	pairedMutexMask    []uint8
-	paramEdgeCallees   []map[int]bool
-	slotTargetIDs      [][]int
+	a                *analyzeState
+	reachFuncs       []funcRecord
+	funcID           map[string]int
+	calledSlots      []string
+	slotID           map[string]int
+	slotDelegIDs     [][]int
+	funcSigIdx       closedFuncSigIndex
+	sigIdxByKey      map[string]int
+	baseMaySusp      []bool
+	paramSuspMask    []uint64
+	actualArgMaySusp []uint64
+	maySusp          []bool
+	factoryOwner     []int
+	factoryOwnerMask []uint64
+	slotMaySusp      []bool
+	sigMaySusp       []bool
+	paramSigID       []map[uint8]int
+	paramIface       paramIfaceIndex
+	specialIfaceSlot []map[string]bool
+	dynCalled        []bool
+	paramEdgeCallees []map[int]bool
+	slotTargetIDs    [][]int
 }
 
 func (s *maySuspendSolver) resolveStaticSym(sa goir.ParamStaticArg) (string, bool) {
@@ -121,30 +117,28 @@ func (a *analyzeState) solveParametricMaySuspend(
 	numSigs := len(funcSigIdx.sigs)
 
 	s := &maySuspendSolver{
-		a:                  a,
-		reachFuncs:         reachFuncs,
-		funcID:             funcID,
-		calledSlots:        calledSlots,
-		slotID:             slotID,
-		slotDelegIDs:       slotDelegIDs,
-		funcSigIdx:         funcSigIdx,
-		sigIdxByKey:        sigIdxByKey,
-		baseMaySusp:        make([]bool, numFuncs),
-		usesShortMutex:     make([]bool, numFuncs),
-		paramSuspMask:      make([]uint64, numFuncs),
-		actualArgMaySusp:   make([]uint64, numFuncs),
-		maySusp:            make([]bool, numFuncs),
-		factoryOwner:       make([]int, numFuncs),
-		factoryOwnerMask:   make([]uint64, numFuncs),
-		slotMaySusp:        make([]bool, numSlots),
-		sigMaySusp:         make([]bool, numSigs),
-		paramSigID:         make([]map[uint8]int, numFuncs),
-		paramIface:         a.buildParamIfaceIndex(reachFuncs, funcID),
-		paramOnlyIfaceSlot: make([]map[string]bool, numFuncs),
-		dynCalled:          make([]bool, numFuncs),
-		pairedMutexMask:    make([]uint8, numFuncs),
-		paramEdgeCallees:   make([]map[int]bool, numFuncs),
-		slotTargetIDs:      make([][]int, numSlots),
+		a:                a,
+		reachFuncs:       reachFuncs,
+		funcID:           funcID,
+		calledSlots:      calledSlots,
+		slotID:           slotID,
+		slotDelegIDs:     slotDelegIDs,
+		funcSigIdx:       funcSigIdx,
+		sigIdxByKey:      sigIdxByKey,
+		baseMaySusp:      make([]bool, numFuncs),
+		paramSuspMask:    make([]uint64, numFuncs),
+		actualArgMaySusp: make([]uint64, numFuncs),
+		maySusp:          make([]bool, numFuncs),
+		factoryOwner:     make([]int, numFuncs),
+		factoryOwnerMask: make([]uint64, numFuncs),
+		slotMaySusp:      make([]bool, numSlots),
+		sigMaySusp:       make([]bool, numSigs),
+		paramSigID:       make([]map[uint8]int, numFuncs),
+		paramIface:       a.buildParamIfaceIndex(reachFuncs, funcID),
+		specialIfaceSlot: make([]map[string]bool, numFuncs),
+		dynCalled:        make([]bool, numFuncs),
+		paramEdgeCallees: make([]map[int]bool, numFuncs),
+		slotTargetIDs:    make([][]int, numSlots),
 	}
 	for i := range numFuncs {
 		s.factoryOwner[i] = -1
@@ -224,6 +218,24 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 				}
 			}
 		}
+		for _, gc := range rec.fs.GlobalFuncCalls {
+			for _, sa := range gc.CallArgs.StaticArgs {
+				if sym, okR := s.resolveStaticSym(sa); okR {
+					if tid, ok := s.funcID[sym]; ok {
+						s.dynCalled[tid] = true
+					}
+				}
+			}
+			if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && b.Kind == goir.ImmutableGlobalFactory {
+				for _, sa := range b.FactoryEdge.StaticArgs {
+					if sym, okR := s.resolveStaticSym(sa); okR {
+						if tid, ok := s.funcID[sym]; ok {
+							s.dynCalled[tid] = true
+						}
+					}
+				}
+			}
+		}
 	}
 	for _, pkgPath := range a.sortedPkgPaths {
 		if !a.pkgReachable[pkgPath] {
@@ -277,9 +289,6 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 			}
 			s.paramEdgeCallees[uid] = m
 		}
-		if a.isShortMutexEligibleFunc(rec.pkgPath, fs.Sym) && !fs.IsDecl {
-			s.pairedMutexMask[uid] = pairedMutexLockMask(fs)
-		}
 
 		loopPoll := a.pf.loopPreemptActive && !fs.IsDecl && fs.HasLoop &&
 			!fs.SuppressLoopPreempt && !a.pkgSuppressLoopPreempt[rec.pkgPath]
@@ -299,11 +308,17 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 				s.paramSuspMask[uid] = fs.ParamCallMask
 			}
 		}
-		if len(fs.ParamIfaceCalls) > 0 {
+		if len(fs.ParamIfaceCalls) > 0 || len(fs.GlobalIfaceCalls) > 0 {
 			if a.opts.PluginHostOpenWorld || isShared || a.anyMissingReach {
-				s.setBase(uid, "open-or-shared-iface:"+fs.ParamIfaceCalls[0].SlotKey, "")
+				sl := ""
+				if len(fs.ParamIfaceCalls) > 0 {
+					sl = fs.ParamIfaceCalls[0].SlotKey
+				} else {
+					sl = fs.GlobalIfaceCalls[0].SlotKey
+				}
+				s.setBase(uid, "open-or-shared-iface:"+sl, "")
 			} else {
-				pm := make(map[string]bool, len(fs.ParamIfaceCalls))
+				sm := make(map[string]bool, len(fs.ParamIfaceCalls)+len(fs.GlobalIfaceCalls))
 				for _, pic := range fs.ParamIfaceCalls {
 					if pic.SlotKey == "" {
 						continue
@@ -312,11 +327,23 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 						s.setBase(uid, "unindexed-iface:"+pic.SlotKey, "")
 					} else if pic.ParamIdx < 64 {
 						s.paramSuspMask[uid] |= 1 << pic.ParamIdx
-						pm[pic.SlotKey] = true
+						sm[pic.SlotKey] = true
 					}
 				}
-				if len(pm) > 0 {
-					s.paramOnlyIfaceSlot[uid] = pm
+				for _, gic := range fs.GlobalIfaceCalls {
+					if gic.SlotKey == "" {
+						continue
+					}
+					sm[gic.SlotKey] = true
+					if b, ok := a.validImmutableGlobals[gic.GlobalSym]; ok && b.IsIface && b.Kind == goir.ImmutableGlobalNil {
+						continue
+					}
+					if _, ok := s.slotID[gic.SlotKey]; !ok {
+						s.setBase(uid, "unindexed-iface:"+gic.SlotKey, "")
+					}
+				}
+				if len(sm) > 0 {
+					s.specialIfaceSlot[uid] = sm
 				}
 			}
 		}
@@ -352,6 +379,37 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 				continue
 			}
 			if !s.funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
+				why := "indirect-sig-disabled:" + sk
+				if a.funcReachable["reflect.MakeFunc"] {
+					why = "makefunc-disabled:" + sk
+				} else if rec.pkgPath == "runtime" {
+					why = "runtime-indirect:" + sk
+				} else if isShared {
+					why = "shared-indirect:" + sk
+				}
+				s.setBase(uid, why, "")
+			} else if _, ok := s.sigIdxByKey[sk]; !ok {
+				s.setBase(uid, "unindexed-indirect-sig:"+sk, "")
+			}
+		}
+		for _, gc := range fs.GlobalFuncCalls {
+			if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared && !a.opts.PluginHostOpenWorld {
+				switch b.Kind {
+				case goir.ImmutableGlobalNil:
+					continue
+				case goir.ImmutableGlobalFunc:
+					if _, okC := s.funcID[b.StaticSym]; !okC && !isPureStdIntrinsic(b.StaticSym) && !isArchSIMDIntrinsic(b.StaticSym) {
+						s.setBase(uid, "unknown-callee:"+b.StaticSym, "")
+					}
+					continue
+				case goir.ImmutableGlobalFactory:
+					continue
+				}
+			}
+			sk := gc.SigKey
+			if sk == "" {
+				s.setBase(uid, "has-indirect-call", "")
+			} else if !s.funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
 				why := "indirect-sig-disabled:" + sk
 				if a.funcReachable["reflect.MakeFunc"] {
 					why = "makefunc-disabled:" + sk
@@ -463,9 +521,9 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 	isShared := a.effectiveSharedStd[rec.pkgPath]
 
 	if !s.baseMaySusp[uid] && !a.opts.PluginHostOpenWorld && !isShared {
-		pOnly := s.paramOnlyIfaceSlot[uid]
+		sOnly := s.specialIfaceSlot[uid]
 		for _, sl := range fs.IfaceCallSlots {
-			if pOnly[sl] {
+			if sOnly[sl] {
 				continue
 			}
 			if si, ok := s.slotID[sl]; ok && s.slotMaySusp[si] {
@@ -473,6 +531,19 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 					changed = true
 				}
 				break
+			}
+		}
+		if !s.baseMaySusp[uid] {
+			for _, gic := range fs.GlobalIfaceCalls {
+				if b, ok := a.validImmutableGlobals[gic.GlobalSym]; ok && b.IsIface && b.Kind == goir.ImmutableGlobalNil {
+					continue
+				}
+				if si, ok := s.slotID[gic.SlotKey]; ok && s.slotMaySusp[si] {
+					if s.setBase(uid, "iface:"+gic.SlotKey, "slot:"+gic.SlotKey) {
+						changed = true
+					}
+					break
+				}
 			}
 		}
 	}
@@ -500,20 +571,10 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 		if !ok || peMap[cid] {
 			continue
 		}
-		if isPairedLockSymFor(s.pairedMutexMask[uid], c) {
-			if !s.usesShortMutex[uid] {
-				s.usesShortMutex[uid] = true
-				changed = true
-			}
-			continue
-		}
 		if s.baseMaySusp[cid] && s.setBase(uid, "call:"+c, "fn:"+c) {
 			changed = true
 		}
 		if pm := s.paramSuspMask[cid]; pm != 0 {
-			// Direct call without ParamCallEdge (e.g. `any` param or synthetic summary):
-			// test each callback/interface param conservatively against its signature/slot
-			// instead of blindly marking it suspending when all targets are non-suspending.
 			if s.applyCalleeParamArgs(uid, cid, c, goir.ParamCallEdge{Callee: c}, pm) {
 				changed = true
 			}
@@ -523,46 +584,19 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 				changed = true
 			}
 		}
-		if s.usesShortMutex[cid] && !s.baseMaySusp[cid] {
-			if !a.isShortMutexEligibleFunc(rec.pkgPath, fs.Sym) {
-				if s.maySusp[cid] && s.setBase(uid, "call:"+c, "fn:"+c) {
-					changed = true
-				}
-			} else if s.maySusp[cid] && !s.usesShortMutex[uid] {
-				s.usesShortMutex[uid] = true
-				changed = true
-			}
-		}
 	}
 
 	// ParamCallEdges: call-site callback and interface-receiver refinement.
-	for _, e := range fs.ParamCallEdges {
-		cid, ok := s.funcID[e.Callee]
+	stepDirectEdge := func(callee string, e goir.ParamCallEdge) {
+		cid, ok := s.funcID[callee]
 		if !ok {
-			if s.setBase(uid, "unknown-callee:"+e.Callee, "") {
+			if !isPureStdIntrinsic(callee) && !isArchSIMDIntrinsic(callee) && s.setBase(uid, "unknown-callee:"+callee, "") {
 				changed = true
 			}
-			continue
+			return
 		}
-		if isPairedLockSymFor(s.pairedMutexMask[uid], e.Callee) {
-			if !s.usesShortMutex[uid] {
-				s.usesShortMutex[uid] = true
-				changed = true
-			}
-			continue
-		}
-		if s.baseMaySusp[cid] && s.setBase(uid, "call:"+e.Callee, "fn:"+e.Callee) {
+		if s.baseMaySusp[cid] && s.setBase(uid, "call:"+callee, "fn:"+callee) {
 			changed = true
-		}
-		if s.usesShortMutex[cid] && !s.baseMaySusp[cid] {
-			if !a.isShortMutexEligibleFunc(rec.pkgPath, fs.Sym) {
-				if s.maySusp[cid] && s.setBase(uid, "call:"+e.Callee, "fn:"+e.Callee) {
-					changed = true
-				}
-			} else if !s.usesShortMutex[uid] {
-				s.usesShortMutex[uid] = true
-				changed = true
-			}
 		}
 		if s.factoryOwner[cid] >= 0 && s.factoryOwnerMask[cid] != 0 {
 			if s.mergeFactoryOwner(uid, s.factoryOwner[cid], s.factoryOwnerMask[cid]) {
@@ -570,7 +604,7 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 			}
 		}
 		if mask := s.paramSuspMask[cid]; mask != 0 {
-			if s.applyCalleeParamArgs(uid, cid, e.Callee, e, mask) {
+			if s.applyCalleeParamArgs(uid, cid, callee, e, mask) {
 				changed = true
 			}
 		}
@@ -582,23 +616,41 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 			}
 		}
 	}
+	for _, e := range fs.ParamCallEdges {
+		stepDirectEdge(e.Callee, e)
+	}
 
-	// FactoryClosureCalls: invoking closures returned by direct calls or globals.
+	// FactoryClosureCalls: invoking closures returned by direct calls.
 	for _, fc := range fs.FactoryClosureCalls {
 		if s.stepFactoryCallSite(uid, rec, isShared, fc) {
 			changed = true
 		}
 	}
 
-	// Short-mutex functions must not stay parametric over interface args.
-	if s.usesShortMutex[uid] && !s.baseMaySusp[uid] && len(s.paramIface.funcSlots[uid]) > 0 {
-		for _, slots := range s.paramIface.funcSlots[uid] {
-			for _, ref := range slots {
-				if si, okS := s.slotID[ref.slotKey]; !okS || s.slotMaySusp[si] {
-					if s.setBase(uid, "iface:"+ref.slotKey, "slot:"+ref.slotKey) {
-						changed = true
-					}
-					break
+	// GlobalFuncCalls: OpCallIndirect through unexported package globals
+	// (same-package or cross-package generic reads).
+	for _, gc := range fs.GlobalFuncCalls {
+		if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared && !a.opts.PluginHostOpenWorld {
+			switch b.Kind {
+			case goir.ImmutableGlobalNil:
+				continue
+			case goir.ImmutableGlobalFunc:
+				stepDirectEdge(b.StaticSym, gc.CallArgs)
+				continue
+			case goir.ImmutableGlobalFactory:
+				if s.stepFactoryCallSite(uid, rec, isShared, goir.FactoryCallSite{
+					FactoryEdge: b.FactoryEdge,
+					CallArgs:    gc.CallArgs,
+				}) {
+					changed = true
+				}
+				continue
+			}
+		}
+		if !s.baseMaySusp[uid] && s.funcSigIdx.enabled && !isShared && rec.pkgPath != "runtime" {
+			if gi, ok := s.sigIdxByKey[gc.SigKey]; ok && s.sigMaySusp[gi] {
+				if s.setBase(uid, "funcsig:"+gc.SigKey, "sig:"+gc.SigKey) {
+					changed = true
 				}
 			}
 		}
@@ -668,38 +720,11 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 }
 
 func (s *maySuspendSolver) buildResult() maySuspendResult {
-	numFuncs := len(s.reachFuncs)
-	shortMutexNoSusp := make([]bool, numFuncs)
-	shortMutexParamWrap := make([]bool, numFuncs)
-	for uid, rec := range s.reachFuncs {
-		if !s.usesShortMutex[uid] || s.baseMaySusp[uid] || !s.a.isShortMutexEligibleFunc(rec.pkgPath, rec.fs.Sym) {
-			continue
-		}
-		if !s.maySusp[uid] {
-			shortMutexNoSusp[uid] = true
-		} else {
-			shortMutexParamWrap[uid] = true
-		}
-	}
-	// Mark closure factories F (e.g. sync.OnceFunc) whose closure C1 is a
-	// shortMutexParamWrap so preempt lowering emits F$nosuspend -> C1$nosuspend.
-	for uid, rec := range s.reachFuncs {
-		c1Sym := rec.fs.FactoryClosureSym
-		if c1Sym == "" || !s.a.isShortMutexEligibleFunc(rec.pkgPath, rec.fs.Sym) || s.baseMaySusp[uid] {
-			continue
-		}
-		if c1ID, ok := s.funcID[c1Sym]; ok && shortMutexParamWrap[c1ID] && s.factoryOwner[c1ID] == uid {
-			shortMutexParamWrap[uid] = true
-			s.paramSuspMask[uid] |= s.factoryOwnerMask[c1ID]
-		}
-	}
 	return maySuspendResult{
-		maySusp:             s.maySusp,
-		baseMaySusp:         s.baseMaySusp,
-		paramSuspMask:       s.paramSuspMask,
-		shortMutexNoSusp:    shortMutexNoSusp,
-		shortMutexParamWrap: shortMutexParamWrap,
-		slotMaySusp:         s.slotMaySusp,
-		sigMaySusp:          s.sigMaySusp,
+		maySusp:       s.maySusp,
+		baseMaySusp:   s.baseMaySusp,
+		paramSuspMask: s.paramSuspMask,
+		slotMaySusp:   s.slotMaySusp,
+		sigMaySusp:    s.sigMaySusp,
 	}
 }

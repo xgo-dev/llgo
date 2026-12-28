@@ -54,16 +54,15 @@ func ValueMaySuspend(
 	case goir.OpCall:
 		sym := v.SymName()
 		if sym == "runtime.tlsPtr" || sym == "runtime.coroFreeFrame" ||
-			sym == "runtime.rtNoSuspendEnter" || sym == "runtime.rtNoSuspendExit" ||
 			isPureStdIntrinsic(sym) || isArchSIMDIntrinsic(sym) ||
 			goir.IsNoReturnTrapSym(sym) {
 			return false
 		}
 		if facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.ProgramCaps().PluginHostOpenWorld {
 			ff := facts.Func(sym)
-			// A pure parametric helper (baseMaySuspend == false, not a mutex wrapper)
-			// can only suspend when one of its ParamSuspendMask callback args suspends.
-			if ff.Reachable() && !ff.BaseMaySuspend() && ff.ParamSuspendMask() != 0 && !ff.ShortMutexParamWrap() {
+			// A pure parametric helper (baseMaySuspend == false) can only
+			// suspend when one of its ParamSuspendMask callback args suspends.
+			if ff.Reachable() && !ff.BaseMaySuspend() && ff.ParamSuspendMask() != 0 {
 				mask := ff.ParamSuspendMask()
 				allPure := true
 				for k := 0; mask != 0 && k < 64; k++ {

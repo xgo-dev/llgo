@@ -116,8 +116,18 @@ func buildRichRawSummary() *RawSummary {
 						StaticArgs: []ParamStaticArg{{ParamIdx: 0, TargetSym: "example.com/pkg.yield"}},
 					},
 				}},
-				FactoryOwnerSym:              "example.com/pkg.make",
-				FactoryOwnerParamMask:        0b01,
+				FactoryOwnerSym:          "example.com/pkg.make",
+				FactoryOwnerParamMask:    0b01,
+				WrittenUnexportedGlobals: []string{"example.com/pkg.hook"},
+				GlobalFuncCalls: []GlobalFuncCall{{
+					GlobalSym: "example.com/pkg.onceFn",
+					SigKey:    "func()->()",
+					CallArgs:  ParamCallEdge{Callee: "func()->()"},
+				}},
+				GlobalIfaceCalls: []GlobalIfaceCall{{
+					GlobalSym: "example.com/pkg.testReader",
+					SlotKey:   "Read([]uint8)(int,error)",
+				}},
 				HasIndirectCall:              true,
 				LocalSuspend:                 true,
 				LocalSafepoint:               true,
@@ -185,7 +195,19 @@ func buildRichRawSummary() *RawSummary {
 		},
 		StructTypes:       []string{repeatedType},
 		TypelinkLeafTypes: []string{`N("example.com/pkg.Node")`, `iface{Process(int)error}`},
-		HasTypelinks:      true,
+		ImmutableGlobals: []ImmutableGlobalBinding{
+			{Sym: "example.com/pkg.testReader", Kind: ImmutableGlobalNil, IsIface: true},
+			{Sym: "example.com/pkg.staticFn", Kind: ImmutableGlobalFunc, StaticSym: repeatedSym},
+			{
+				Sym:  "example.com/pkg.onceFn",
+				Kind: ImmutableGlobalFactory,
+				FactoryEdge: ParamCallEdge{
+					Callee:     "example.com/pkg.make",
+					StaticArgs: []ParamStaticArg{{ParamIdx: 0, TargetSym: "example.com/pkg.cb"}},
+				},
+			},
+		},
+		HasTypelinks: true,
 	}
 }
 
@@ -207,14 +229,14 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	}
 	// Also verify nested FuncSummary, ReachSummary, and LocalEscape field counts
 	// stay in sync with codec.go.
-	if got := reflect.TypeOf(RawSummary{}).NumField(); got != 13 {
-		t.Fatalf("RawSummary field count changed (%d != 13); update codec.go", got)
+	if got := reflect.TypeOf(RawSummary{}).NumField(); got != 14 {
+		t.Fatalf("RawSummary field count changed (%d != 14); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 7 {
 		t.Fatalf("ReachSummary field count changed (%d != 7); update codec.go", got)
 	}
-	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 42 {
-		t.Fatalf("FuncSummary field count changed (%d != 42); update codec.go", got)
+	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 45 {
+		t.Fatalf("FuncSummary field count changed (%d != 45); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 8 {
 		t.Fatalf("ReachUses field count changed (%d != 8); update codec.go", got)

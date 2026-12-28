@@ -35,7 +35,7 @@ func funcAllowsSuspendLoopPoll(pkg *goir.Package, fn goir.Func, facts *ipa.Progr
 			if !ff.MaySuspend() {
 				return false
 			}
-			if !ff.BaseMaySuspend() && ff.ParamSuspendMask() != 0 {
+			if ff.Reachable() && !ff.BaseMaySuspend() {
 				return false
 			}
 			return true
@@ -48,10 +48,10 @@ func funcAllowsSuspendLoopPoll(pkg *goir.Package, fn goir.Func, facts *ipa.Progr
 	if !ff.MaySuspend() {
 		return false
 	}
-	// Pure parametric helpers and short-mutex callback wrappers (baseMaySuspend==false)
+	// Pure parametric helpers and closure-factory bodies (baseMaySuspend==false)
 	// may be invoked from non-suspending callers with pure callbacks, so their own
 	// loops must use non-suspending polls (preemptPoll).
-	if !ff.BaseMaySuspend() && (ff.ParamSuspendMask() != 0 || ff.ShortMutexParamWrap()) {
+	if ff.Reachable() && !ff.BaseMaySuspend() {
 		return false
 	}
 	return true

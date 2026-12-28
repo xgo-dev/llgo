@@ -564,6 +564,11 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 				sigSet[fc.CallArgs.Callee] = struct{}{}
 			}
 		}
+		for _, gc := range rec.fs.GlobalFuncCalls {
+			if gc.SigKey != "" {
+				sigSet[gc.SigKey] = struct{}{}
+			}
+		}
 	}
 	idx := closedFuncSigIndex{enabled: true}
 	if len(sigSet) == 0 {

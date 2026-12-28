@@ -34,6 +34,7 @@ func (a *analyzeState) propagateCallFacts() {
 		funcID[rec.fs.Sym] = i
 	}
 
+	a.validImmutableGlobals = a.computeValidImmutableGlobals(reachFuncs)
 	escRes := a.computeEscapeFacts(reachFuncs, funcID)
 
 	var calledSlots []string
@@ -89,7 +90,7 @@ func (a *analyzeState) propagateCallFacts() {
 		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey,
 	)
 
-	// 3. Solve parametric, closure-factory, and short-mutex MaySuspend fixed point.
+	// 3. Solve parametric and closure-factory MaySuspend fixed point.
 	suspRes := a.solveParametricMaySuspend(
 		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey, loopsNoSusp,
 	)
@@ -144,18 +145,69 @@ func (a *analyzeState) propagateCallFacts() {
 		sp := maySP[uid] || ms
 		pureLeaf := !sp && (fs.IsLocallyPureLeaf() || isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)))
 		a.pf.funcs[fs.Sym] = FuncFacts{
-			reachable:           true,
-			maySuspend:          ms,
-			maySafepoint:        sp,
-			mayPanic:            mayPanic[uid],
-			noNormalSafepoint:   pureLeaf,
-			baseMaySuspend:      suspRes.baseMaySusp[uid],
-			paramSuspendMask:    suspRes.paramSuspMask[uid],
-			shortMutexNoSuspend: suspRes.shortMutexNoSusp[uid],
-			shortMutexParamWrap: suspRes.shortMutexParamWrap[uid],
-			escape:              escRes.summaryFor(uid, fs.Escape),
+			reachable:         true,
+			maySuspend:        ms,
+			maySafepoint:      sp,
+			mayPanic:          mayPanic[uid],
+			noNormalSafepoint: pureLeaf,
+			baseMaySuspend:    suspRes.baseMaySusp[uid],
+			paramSuspendMask:  suspRes.paramSuspMask[uid],
+			escape:            escRes.summaryFor(uid, fs.Escape),
 		}
 	}
+}
+
+// computeValidImmutableGlobals determines which defining-package ImmutableGlobals
+// candidates remain genuinely immutable across the entire reachable program.
+// Any reachable function in any package writing or taking an escaping address
+// of an unexported global (including generic instantiations and //go:linkname),
+// or any assembly reference, disqualifies that global.
+func (a *analyzeState) computeValidImmutableGlobals(reachFuncs []funcRecord) map[string]goir.ImmutableGlobalBinding {
+	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
+		return nil
+	}
+	written := make(map[string]bool)
+	for _, rec := range reachFuncs {
+		for _, g := range rec.fs.WrittenUnexportedGlobals {
+			written[g] = true
+		}
+	}
+	for _, pkgPath := range a.sortedPkgPaths {
+		if !a.pkgReachable[pkgPath] {
+			continue
+		}
+		if r := a.pkgByPath[pkgPath].Reach; r != nil {
+			for _, sym := range r.AsmRefs {
+				written[sym] = true
+			}
+		}
+	}
+	valid := make(map[string]goir.ImmutableGlobalBinding)
+	for _, pkgPath := range a.sortedPkgPaths {
+		if !a.pkgReachable[pkgPath] || a.effectiveSharedStd[pkgPath] {
+			continue
+		}
+		s := a.pkgByPath[pkgPath]
+		if s == nil || len(s.ImmutableGlobals) == 0 {
+			continue
+		}
+		initReach := a.pkgInitReachable[pkgPath]
+		for _, b := range s.ImmutableGlobals {
+			if written[b.Sym] {
+				continue
+			}
+			if !initReach && b.Kind != goir.ImmutableGlobalNil {
+				valid[b.Sym] = goir.ImmutableGlobalBinding{
+					Sym:     b.Sym,
+					Kind:    goir.ImmutableGlobalNil,
+					IsIface: b.IsIface,
+				}
+				continue
+			}
+			valid[b.Sym] = b
+		}
+	}
+	return valid
 }
 
 func (a *analyzeState) solveSafepointAndPanic(
@@ -228,9 +280,11 @@ func (a *analyzeState) solveSafepointAndPanic(
 		loopPoll := a.pf.loopPreemptActive && !fs.IsDecl && fs.HasLoop &&
 			!fs.SuppressLoopPreempt && !a.pkgSuppressLoopPreempt[rec.pkgPath]
 		sp := fs.LocalSafepoint || fs.LocalSuspend || fs.HasIndirectCall || loopPoll ||
-			fs.ParamCallMask != 0 || len(fs.ParamIfaceCalls) > 0 || len(fs.FactoryClosureCalls) > 0 || fs.FactoryOwnerParamMask != 0
+			fs.ParamCallMask != 0 || len(fs.ParamIfaceCalls) > 0 || len(fs.FactoryClosureCalls) > 0 ||
+			fs.FactoryOwnerParamMask != 0 || len(fs.GlobalFuncCalls) > 0
 		pan := fs.LocalMayPanic || fs.HasIndirectCall || s == nil || s.Reach == nil ||
-			fs.ParamCallMask != 0 || len(fs.ParamIfaceCalls) > 0 || len(fs.FactoryClosureCalls) > 0 || fs.FactoryOwnerParamMask != 0
+			fs.ParamCallMask != 0 || len(fs.ParamIfaceCalls) > 0 || len(fs.FactoryClosureCalls) > 0 ||
+			fs.FactoryOwnerParamMask != 0 || len(fs.GlobalFuncCalls) > 0
 
 		for _, c := range fs.DirectCalls {
 			if c == "" || isPureStdIntrinsic(c) {
@@ -402,112 +456,3 @@ func (a *analyzeState) solveSafepointAndPanic(
 	}
 	return maySP[:numFuncs], mayPanic, mayPanic[slotBase : slotBase+len(calledSlots)]
 }
-
-const (
-	shortLockKindMutex   uint8 = 1 << 0
-	shortLockKindRWRead  uint8 = 1 << 1
-	shortLockKindRWWrite uint8 = 1 << 2
-)
-
-func isMutexLockSym(sym string) bool {
-	return sym == "(*sync.Mutex).Lock" ||
-		sym == "(*internal/sync.Mutex).Lock" ||
-		sym == "(*internal/sync.Mutex).lockSlow"
-}
-
-func isMutexUnlockSym(sym string) bool {
-	return sym == "(*sync.Mutex).Unlock" ||
-		sym == "(*internal/sync.Mutex).Unlock" ||
-		sym == "(*internal/sync.Mutex).unlockSlow"
-}
-
-func isRWMutexRLockSym(sym string) bool {
-	return sym == "(*sync.RWMutex).RLock" || sym == "sync.runtime_SemacquireRWMutexR"
-}
-
-func isRWMutexRUnlockSym(sym string) bool {
-	return sym == "(*sync.RWMutex).RUnlock" || sym == "(*sync.RWMutex).rUnlockSlow"
-}
-
-func isRWMutexWLockSym(sym string) bool {
-	return sym == "(*sync.RWMutex).Lock" || sym == "sync.runtime_SemacquireRWMutex"
-}
-
-func isRWMutexWUnlockSym(sym string) bool {
-	return sym == "(*sync.RWMutex).Unlock"
-}
-
-func pairedMutexLockMask(fs *goir.FuncSummary) uint8 {
-	var hasMuL, hasMuU, hasRL, hasRU, hasWL, hasWU bool
-	for _, c := range fs.DirectCalls {
-		switch {
-		case isMutexLockSym(c):
-			hasMuL = true
-		case isMutexUnlockSym(c):
-			hasMuU = true
-		case isRWMutexRLockSym(c):
-			hasRL = true
-		case isRWMutexRUnlockSym(c):
-			hasRU = true
-		case isRWMutexWLockSym(c):
-			hasWL = true
-		case isRWMutexWUnlockSym(c):
-			hasWU = true
-		}
-	}
-	var mask uint8
-	if hasMuL && hasMuU {
-		mask |= shortLockKindMutex
-	}
-	if hasRL && hasRU {
-		mask |= shortLockKindRWRead
-	}
-	if hasWL && hasWU {
-		mask |= shortLockKindRWWrite
-	}
-	return mask
-}
-
-func isPairedLockSymFor(mask uint8, sym string) bool {
-	if mask == 0 {
-		return false
-	}
-	if mask&shortLockKindMutex != 0 && isMutexLockSym(sym) {
-		return true
-	}
-	if mask&shortLockKindRWRead != 0 && isRWMutexRLockSym(sym) {
-		return true
-	}
-	if mask&shortLockKindRWWrite != 0 && isRWMutexWLockSym(sym) {
-		return true
-	}
-	return false
-}
-
-func isSyncLockPrimitiveSym(sym string) bool {
-	return len(sym) > 0 && (hasPrefix(sym, "(*sync.Mutex).") ||
-		hasPrefix(sym, "(*internal/sync.Mutex).") ||
-		hasPrefix(sym, "(*sync.RWMutex).") ||
-		hasPrefix(sym, "(*sync.rlocker).") ||
-		hasPrefix(sym, "sync.runtime_Semacquire") ||
-		hasPrefix(sym, "internal/sync.runtime_Semacquire"))
-}
-
-func hasPrefix(s, p string) bool {
-	return len(s) >= len(p) && s[:len(p)] == p
-}
-
-func (a *analyzeState) isShortMutexEligibleFunc(pkgPath, sym string) bool {
-	if a.opts.PluginHostOpenWorld || a.anyMissingReach || a.effectiveSharedStd[pkgPath] {
-		return false
-	}
-	switch pkgPath {
-	case "", "runtime", "internal/poll", "testing", "testing/synctest", "internal/synctest":
-		return false
-	}
-	return !isSyncLockPrimitiveSym(sym)
-}
-
-// propagateCallFacts solves whole-program escape, atomic-call reachability,
-// MaySafepoint, MayPanic, and parametric/short-mutex/closure-factory MaySuspend
-// over frozen L2 RawSummary metadata.

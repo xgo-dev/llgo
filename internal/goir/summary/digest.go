@@ -316,7 +316,7 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v14\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v15\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -386,6 +386,18 @@ func (s *RawSummary) Digest() [32]byte {
 		writeFactoryCallSites(f.FactoryClosureCalls)
 		writeStr(f.FactoryOwnerSym)
 		writeU64(f.FactoryOwnerParamMask)
+		writeStrSet(f.WrittenUnexportedGlobals)
+		writeU64(uint64(len(f.GlobalFuncCalls)))
+		for _, gc := range f.GlobalFuncCalls {
+			writeStr(gc.GlobalSym)
+			writeStr(gc.SigKey)
+			writeOneParamCallEdge(gc.CallArgs)
+		}
+		writeU64(uint64(len(f.GlobalIfaceCalls)))
+		for _, gi := range f.GlobalIfaceCalls {
+			writeStr(gi.GlobalSym)
+			writeStr(gi.SlotKey)
+		}
 		writeBool(f.HasIndirectCall)
 		writeBool(f.LocalSuspend)
 		writeBool(f.LocalSafepoint)
@@ -470,6 +482,14 @@ func (s *RawSummary) Digest() [32]byte {
 
 	writeStrSet(s.StructTypes)
 	writeStrSet(s.TypelinkLeafTypes)
+	writeU64(uint64(len(s.ImmutableGlobals)))
+	for _, ig := range s.ImmutableGlobals {
+		writeStr(ig.Sym)
+		writeU8(uint8(ig.Kind))
+		writeBool(ig.IsIface)
+		writeStr(ig.StaticSym)
+		writeOneParamCallEdge(ig.FactoryEdge)
+	}
 	writeBool(s.HasTypelinks)
 
 	var out [32]byte

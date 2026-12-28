@@ -81,8 +81,29 @@ func (a *analyzeState) computeMayAtomic(
 				mayAt[uid] = true
 			}
 		}
+		var globalNilIfaceSlots map[string]bool
+		if len(fs.GlobalIfaceCalls) > 0 && !a.opts.PluginHostOpenWorld && !isShared {
+			allNilBySlot := make(map[string]bool, len(fs.GlobalIfaceCalls))
+			for _, gi := range fs.GlobalIfaceCalls {
+				b, ok := a.validImmutableGlobals[gi.GlobalSym]
+				isNil := ok && b.IsIface && b.Kind == goir.ImmutableGlobalNil
+				if prev, exists := allNilBySlot[gi.SlotKey]; exists {
+					allNilBySlot[gi.SlotKey] = prev && isNil
+				} else {
+					allNilBySlot[gi.SlotKey] = isNil
+				}
+			}
+			for sl, ok := range allNilBySlot {
+				if ok {
+					if globalNilIfaceSlots == nil {
+						globalNilIfaceSlots = make(map[string]bool)
+					}
+					globalNilIfaceSlots[sl] = true
+				}
+			}
+		}
 		for _, sl := range fs.IfaceCallSlots {
-			if sl == "" {
+			if sl == "" || globalNilIfaceSlots[sl] {
 				continue
 			}
 			if a.opts.PluginHostOpenWorld || isShared {
@@ -146,6 +167,37 @@ func (a *analyzeState) computeMayAtomic(
 				mayAt[uid] = true
 			}
 		}
+		for _, gc := range fs.GlobalFuncCalls {
+			if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared {
+				switch b.Kind {
+				case goir.ImmutableGlobalNil:
+					continue
+				case goir.ImmutableGlobalFunc:
+					if cid, okC := funcID[b.StaticSym]; okC {
+						revDeg[cid]++
+					} else {
+						mayAt[uid] = true
+					}
+					continue
+				case goir.ImmutableGlobalFactory:
+					if fid, okF := funcID[b.FactoryEdge.Callee]; okF {
+						if c1 := reachFuncs[fid].fs.FactoryClosureSym; c1 != "" {
+							if c1ID, okC := funcID[c1]; okC {
+								revDeg[c1ID]++
+								continue
+							}
+						}
+					}
+				}
+			}
+			if !funcSigIdx.enabled || isShared || gc.SigKey == "" {
+				mayAt[uid] = true
+			} else if gi, ok := sigIdxByKey[gc.SigKey]; ok {
+				revDeg[sigBase+gi]++
+			} else {
+				mayAt[uid] = true
+			}
+		}
 	}
 
 	revOff := make([]int, total+1)
@@ -195,7 +247,31 @@ func (a *analyzeState) computeMayAtomic(
 			}
 		}
 		if !a.opts.PluginHostOpenWorld && !isShared {
+			var globalNilIfaceSlots map[string]bool
+			if len(fs.GlobalIfaceCalls) > 0 {
+				allNilBySlot := make(map[string]bool, len(fs.GlobalIfaceCalls))
+				for _, gi := range fs.GlobalIfaceCalls {
+					b, ok := a.validImmutableGlobals[gi.GlobalSym]
+					isNil := ok && b.IsIface && b.Kind == goir.ImmutableGlobalNil
+					if prev, exists := allNilBySlot[gi.SlotKey]; exists {
+						allNilBySlot[gi.SlotKey] = prev && isNil
+					} else {
+						allNilBySlot[gi.SlotKey] = isNil
+					}
+				}
+				for sl, ok := range allNilBySlot {
+					if ok {
+						if globalNilIfaceSlots == nil {
+							globalNilIfaceSlots = make(map[string]bool)
+						}
+						globalNilIfaceSlots[sl] = true
+					}
+				}
+			}
 			for _, sl := range fs.IfaceCallSlots {
+				if globalNilIfaceSlots[sl] {
+					continue
+				}
 				if si, ok := slotID[sl]; ok {
 					addRev(slotBase+si, uid)
 				}
@@ -232,6 +308,33 @@ func (a *analyzeState) computeMayAtomic(
 			}
 			if funcSigIdx.enabled && !isShared && fc.CallArgs.Callee != "" {
 				if gi, ok := sigIdxByKey[fc.CallArgs.Callee]; ok {
+					addRev(sigBase+gi, uid)
+				}
+			}
+		}
+		for _, gc := range fs.GlobalFuncCalls {
+			if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared {
+				switch b.Kind {
+				case goir.ImmutableGlobalNil:
+					continue
+				case goir.ImmutableGlobalFunc:
+					if cid, okC := funcID[b.StaticSym]; okC {
+						addRev(cid, uid)
+					}
+					continue
+				case goir.ImmutableGlobalFactory:
+					if fid, okF := funcID[b.FactoryEdge.Callee]; okF {
+						if c1 := reachFuncs[fid].fs.FactoryClosureSym; c1 != "" {
+							if c1ID, okC := funcID[c1]; okC {
+								addRev(c1ID, uid)
+								continue
+							}
+						}
+					}
+				}
+			}
+			if funcSigIdx.enabled && !isShared && gc.SigKey != "" {
+				if gi, ok := sigIdxByKey[gc.SigKey]; ok {
 					addRev(sigBase+gi, uid)
 				}
 			}
