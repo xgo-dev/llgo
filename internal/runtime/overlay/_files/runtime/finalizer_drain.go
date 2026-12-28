@@ -125,3 +125,125 @@ func gcWaitFinalizersAfterGC(prevQueued uint64) {
 		osYield()
 	}
 }
+
+func rtFinAlignUp(v, align uintptr) uintptr {
+	if align <= 1 {
+		return v
+	}
+	return (v + align - 1) &^ (align - 1)
+}
+
+// rtFinCountLLVMScalarLeaves counts flattened integer/pointer and float scalar
+// return leaves matching LLGo's Stage-6 LLVM CCGo aggregate lowering so
+// SetFinalizer detects implicit LLVM hidden-sret returns (for example [4]int64
+// on amd64, where LLVM RetCC_X86_64_C spills returns above 3 integer registers
+// into an implicit hidden sret parameter even when total size <= 64 bytes).
+func rtFinCountLLVMScalarLeaves(t *rtABIType) (ints, floats int) {
+	if t == nil || t.size == 0 {
+		return 0, 0
+	}
+	switch t.kind & abiKindMask {
+	case abiKindFloat32, abiKindFloat64:
+		return 0, 1
+	case abiKindComplex64, abiKindComplex128:
+		return 0, 2
+	case abiKindString, abiKindInterface:
+		return 2, 0
+	case abiKindSlice:
+		return 3, 0
+	case abiKindArray:
+		at := (*rtABIArrayType)(unsafe.Pointer(t))
+		if at.len == 0 || at.elem == nil {
+			return 0, 0
+		}
+		ei, ef := rtFinCountLLVMScalarLeaves(at.elem)
+		return int(at.len) * ei, int(at.len) * ef
+	case abiKindStruct:
+		st := (*rtABIStructType)(unsafe.Pointer(t))
+		align := uintptr(t.align)
+		if align < 1 {
+			align = 1
+		}
+		naturalOK := true
+		var natOff, maxFA uintptr = 0, 1
+		for i := 0; i < len(st.fields); i++ {
+			f := st.fields[i]
+			var fs, fa uintptr = 0, 1
+			if f.typ != nil {
+				fs = f.typ.size
+				if uintptr(f.typ.align) > 1 {
+					fa = uintptr(f.typ.align)
+				}
+			}
+			if fa > maxFA {
+				maxFA = fa
+			}
+			aligned := rtFinAlignUp(natOff, fa)
+			if aligned != f.offset {
+				naturalOK = false
+			}
+			natOff = aligned + fs
+		}
+		packed := !(naturalOK && align >= maxFA && t.size%align == 0 && rtFinAlignUp(natOff, align) <= t.size)
+		var curOff uintptr
+		for i := 0; i < len(st.fields); i++ {
+			f := st.fields[i]
+			if packed && f.offset > curOff {
+				ints += int(f.offset - curOff)
+				curOff = f.offset
+			}
+			fi, ff := rtFinCountLLVMScalarLeaves(f.typ)
+			ints += fi
+			floats += ff
+			if f.typ != nil {
+				curOff = f.offset + f.typ.size
+			}
+		}
+		if packed {
+			if t.size > curOff {
+				ints += int(t.size - curOff)
+			}
+		} else if rtFinAlignUp(natOff, align) < t.size {
+			ints += int(t.size - natOff)
+		}
+		return ints, floats
+	default:
+		if unsafe.Sizeof(uintptr(0)) == 4 && t.size == 8 {
+			return 2, 0
+		}
+		return 1, 0
+	}
+}
+
+func rtFinUsesHiddenSRet(nInt, nFloat int) bool {
+	switch GOARCH {
+	case "amd64":
+		return nInt > 3 || nFloat > 4
+	case "arm64":
+		return nInt > 8 || nFloat > 8
+	case "wasm":
+		return nInt+nFloat > 1
+	case "386":
+		return nInt > 2 || nFloat > 2
+	case "arm":
+		return nInt > 4 || nFloat > 4
+	case "riscv64", "riscv32":
+		return nInt > 2 || nFloat > 2
+	default:
+		return nInt > 2 || nFloat > 2
+	}
+}
+
+func rtFinNativeCABIUsesSRet(nOut int, totalBytes uintptr, nInt, nFloat int) bool {
+	switch GOARCH {
+	case "amd64":
+		if GOOS == "windows" {
+			return nOut >= 2 || (totalBytes != 1 && totalBytes != 2 && totalBytes != 4 && totalBytes != 8)
+		}
+		return totalBytes > 16
+	case "arm64":
+		return totalBytes > 16 && (nInt > 0 || nFloat > 4)
+	default:
+		return totalBytes > 8
+	}
+}

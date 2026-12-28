@@ -110,7 +110,6 @@ export GOWORK=off
 #   ./std/simd/internal/iface      - internal helper under ./std/simd (GOEXPERIMENT=simd)
 #   ./std/simd/internal/pkg        - internal helper under ./std/simd (GOEXPERIMENT=simd)
 #   ./std/simd/internal/simd       - internal helper under ./std/simd (GOEXPERIMENT=simd)
-#   ./go                           - builds & links cleanly; remaining runtime failures in caller/traceback/stack-all, escape-alloc, defer/recover/rangefunc, reflect empty-field/hosttail, nointerface, init-order, and uintptrescapes tests
 #   ./go/escape                    - uses retired public builtin link target llgo.noescape (LLGO0106)
 #
 # WINDOWS_EXCLUDED_PKGS (excluded only on windows):
@@ -123,7 +122,6 @@ is_excluded_pkg() {
     ./std/simd/internal/iface|\
     ./std/simd/internal/pkg|\
     ./std/simd/internal/simd|\
-    ./go|\
     ./go/escape)
       return 0
       ;;
@@ -250,6 +248,13 @@ CACHE_NATIVE="$(to_native_path "$CACHE_ABS")"
 START_TS="$(date +%s)"
 echo "==> [compat-std] mode=${MODE} shard=${SHARD}/${SHARDS} pkgs=${#SHARD_PKGS[@]}/${#ELIGIBLE_PKGS[@]} multicore=${WITH_MULTICORE} demos=${WITH_DEMOS}"
 echo "==> [compat-std] llgo=${LLGO_NATIVE} cache=${CACHE_NATIVE}"
+
+# Ensure third-party modules declared in test/go.mod (e.g. golang.org/x/sys for
+# Linux test/go cases) are present in GOMODCACHE before llgo test loads them.
+(
+  cd "$REPO_ROOT/test"
+  go mod download
+)
 
 PKG_SEC=0
 if [[ "${#SHARD_PKGS[@]}" -gt 0 ]]; then

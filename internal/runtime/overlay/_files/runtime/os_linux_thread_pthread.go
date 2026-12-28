@@ -56,6 +56,11 @@ func linuxPthreadAttrSetDetachState(attr *linuxPthreadAttr, detachstate int32) i
 func linuxPthreadAttrDestroy(attr *linuxPthreadAttr) int32
 
 //go:nosplit
+func linuxUsesLibcPthread() bool {
+	return true
+}
+
+//go:nosplit
 func osThreadStart(fn, arg unsafe.Pointer) bool {
 	if fn == nil || unsafe.Sizeof(uintptr(0)) < 8 {
 		return false

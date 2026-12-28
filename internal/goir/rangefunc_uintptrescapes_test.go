@@ -47,13 +47,13 @@ func Run() int {
 		b := yieldFn.BlockAt(bi)
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
-			if v.Op() == goir.OpCall && v.SymName() == "runtime.rtRuntimeErrorPanic" {
+			if v.Op() == goir.OpCall && v.SymName() == "runtime.rtRangeFuncPanic" {
 				panicCalls++
 			}
 		}
 	}
-	if panicCalls < 3 {
-		t.Fatalf("expected state-machine panic guards in yield closure, got %d rtRuntimeErrorPanic calls:\n%s", panicCalls, yieldFn.String())
+	if panicCalls == 0 {
+		t.Fatalf("expected state-machine panic guard in yield closure, got %d rtRangeFuncPanic calls:\n%s", panicCalls, yieldFn.String())
 	}
 
 	runPanicCalls := 0
@@ -61,7 +61,7 @@ func Run() int {
 		b := fn.BlockAt(bi)
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
-			if v.Op() == goir.OpCall && v.SymName() == "runtime.rtRuntimeErrorPanic" {
+			if v.Op() == goir.OpCall && v.SymName() == "runtime.rtRangeFuncPanic" {
 				runPanicCalls++
 			}
 		}

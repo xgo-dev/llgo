@@ -19,12 +19,12 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 	}
 	intTID := fl.b.types.basic(TypeInt)
 	boolTID := fl.b.types.basic(TypeBool)
-	strTID := fl.b.types.basic(TypeString)
 	const (
-		rangeFuncStateReady     int64 = 0
-		rangeFuncStateDone      int64 = 1
-		rangeFuncStatePanic     int64 = 2
-		rangeFuncStateExhausted int64 = 3
+		rangeFuncStateReady        int64 = 0
+		rangeFuncStateDone         int64 = 1
+		rangeFuncStatePanic        int64 = 2
+		rangeFuncStateExhausted    int64 = 3
+		rangeFuncStateMissingPanic int64 = 4
 	)
 	yieldParamGoT := fl.substType(iterSig.Params().At(0).Type())
 	yieldSig, ok := gotypes.Unalias(yieldParamGoT).Underlying().(*gotypes.Signature)
@@ -248,27 +248,21 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 		}
 	}
 
-	runBlk := sub.newBlock()
-	panicDoneBlk := sub.newBlock()
-	panicBodyBlk := sub.newBlock()
-	panicExhaustedBlk := sub.newBlock()
 	curState := sub.emitLoad(intTID, subStatePtr, s.Pos())
-	sub.termSwitch(
-		curState,
-		panicExhaustedBlk,
-		[]int64{rangeFuncStateReady, rangeFuncStateDone, rangeFuncStatePanic},
-		[]int{runBlk, panicDoneBlk, panicBodyBlk},
-	)
+	badState := sub.emit(irVal{
+		op:     OpCmpNE,
+		typeID: boolTID,
+		args:   []int{curState, sub.emitConstInt(intTID, rangeFuncStateReady)},
+		pos:    s.Pos(),
+		slotID: -1,
+	})
+	panicBlk := sub.newBlock()
+	runBlk := sub.newBlock()
+	sub.termIf(badState, panicBlk, runBlk)
 
-	emitSubRangePanic := func(blk int, msg string) {
-		sub.curBlk = blk
-		msgVal := sub.emit(irVal{op: OpConstString, typeID: strTID, auxSym: fl.b.internSym(msg), pos: s.Pos(), slotID: -1})
-		sub.emitDirectCall("runtime.rtRuntimeErrorPanic", nil, []int{msgVal}, s.Pos())
-		sub.termUnreachable()
-	}
-	emitSubRangePanic(panicDoneBlk, "range function continued iteration after function for loop body returned false")
-	emitSubRangePanic(panicBodyBlk, "range function continued iteration after loop body panic")
-	emitSubRangePanic(panicExhaustedBlk, "range function continued iteration after whole loop exit")
+	sub.curBlk = panicBlk
+	sub.emitDirectCall("runtime.rtRangeFuncPanic", nil, []int{curState}, s.Pos())
+	sub.termUnreachable()
 
 	sub.curBlk = runBlk
 	sub.emitStore(subStatePtr, sub.emitConstInt(intTID, rangeFuncStatePanic), s.Pos())
@@ -381,14 +375,7 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 	fl.termIf(missingPanic, missingPanicBlk, afterIterBlk)
 
 	fl.curBlk = missingPanicBlk
-	mpMsg := fl.emit(irVal{
-		op:     OpConstString,
-		typeID: strTID,
-		auxSym: fl.b.internSym("range function recovered a loop body panic and did not resume panicking"),
-		pos:    s.Pos(),
-		slotID: -1,
-	})
-	fl.emitDirectCall("runtime.rtRuntimeErrorPanic", nil, []int{mpMsg}, s.Pos())
+	fl.emitDirectCall("runtime.rtRangeFuncPanic", nil, []int{fl.emitConstInt(intTID, rangeFuncStateMissingPanic)}, s.Pos())
 	fl.termUnreachable()
 
 	fl.curBlk = afterIterBlk

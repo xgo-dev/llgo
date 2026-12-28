@@ -62,6 +62,7 @@ var unwindSinks = map[string]bool{
 	implicitBoundsCheckSink:           true,
 	"runtime.gopanic":                 true,
 	"runtime.rtRuntimeErrorPanic":     true,
+	"runtime.rtRangeFuncPanic":        true,
 	"runtime.ehRaisePanicVal":         true,
 	"runtime.ehRaiseGoexit":           true,
 	"runtime.ehRethrow":               true,

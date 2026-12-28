@@ -13,24 +13,167 @@ func GC() {
 	rtPreemptAfterGC()
 }
 
+//go:noinline
 //go:nosplit
-func Gosched() {
+func goschedNeedsSysPoll() bool {
+	if rtPollWaiterCount() > 0 {
+		return true
+	}
+	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) == 0 {
+		return false
+	}
+	next := int64(rtAtomicLoadRelaxed64(&rtTimerNextWhen))
+	if next > 0 && osNanotime() < next {
+		return false
+	}
+	return true
+}
+
+//go:noinline
+//go:nosplit
+func goschedAllocFallback() (unsafe.Pointer, uintptr) {
+	pc := rtLeafYieldResumePC
+	if pc == 0 {
+		pc = rtResumeCodePtr(leafYieldResume)
+	}
+	return coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc
+}
+
+//go:noinline
+//go:nosplit
+func goschedSlow(mp *mState, gp *g) {
 	gcSTWCheck()
-	gp := rtCurrentG()
+	if gp == nil {
+		gp = rtCurrentG()
+	}
+	if mp == nil {
+		mp = rtCurrentM()
+	}
 	if gp != nil && gp.lockedCount > 0 {
-		rtLockedMYield(rtCurrentM())
+		rtLockedMYield(mp)
 		return
 	}
 	if rtCanSuspend() {
 		gp.clearFlag(gFlagParked)
 		gp.waitReason = waitReasonGosched
-		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
-		rtPublishLeafFrame(frame, rtResumeCodePtr(leafYieldResume))
+		pc := rtLeafYieldResumePC
+		if !gp.hasFlag(gFlagInlineLeaf) && pc != 0 {
+			gTLS.suspFrame = initInlineYieldLeaf(gp, pc)
+			return
+		}
+		frame, fpc := goschedAllocFallback()
+		rtPublishLeafFrame(frame, fpc)
 		return
 	}
 	if !rtScheduleStep(false) {
 		osYield()
 	}
+}
+
+//go:nosplit
+//go:nowritebarrier
+func initInlineYieldLeaf(gp *g, pc uintptr) unsafe.Pointer {
+	gp.setFlag(gFlagInlineLeaf)
+	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
+	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	hdr := &gp.inlineLeaf.frame.hdr
+	hdr.child, hdr.resume, hdr.state, hdr.flags = nil, pc, 1, cframeFlagCFrame|cframeFlagLeaf
+	gp.inlineLeaf.frame.sg = nil
+	return unsafe.Pointer(hdr)
+}
+
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func goschedSoloTick64(mp *mState, gp *g) {
+	if !goschedNeedsSysPoll() {
+		if rtMultiM == 0 {
+			mp.schedPollTicks++
+			return
+		}
+		pp := (*pState)(mp.p)
+		if pp != nil {
+			otherMask := rtAtomicLoadRelaxed64(&rtActivePMask) &^ (uint64(1) << uint32(pp.id))
+			if otherMask == 0 || !rtAnyPNonEmpty() {
+				pp.schedTick++
+				return
+			}
+		}
+	}
+	gp.clearFlag(gFlagParked)
+	gp.waitReason = waitReasonGosched
+	pc := rtLeafYieldResumePC
+	if !gp.hasFlag(gFlagInlineLeaf) && pc != 0 {
+		gTLS.suspFrame = initInlineYieldLeaf(gp, pc)
+		return
+	}
+	frame, fpc := goschedAllocFallback()
+	rtPublishLeafFrame(frame, fpc)
+}
+
+//go:nosplit
+//go:nowritebarrier
+func Gosched() {
+	t := &gTLS
+	mp := t.m
+	gp := (*g)(t.curG)
+	if rtMultiM == 0 {
+		if gp == nil || mp == nil || !mp.activeLoop || gp.lockedCount != 0 ||
+			(gp.isMain && !gp.isCoro && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+			goschedSlow(mp, gp)
+			return
+		}
+		if rtAtomicLoadRelaxed32(&t.preemptFlag) == 0 {
+			pp := (*pState)(t.p)
+			if pp != nil && pp.runqHead == pp.runqTail && pp.runnext == nil &&
+				rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
+				ticks := mp.schedPollTicks
+				if (ticks & 63) != 63 {
+					mp.schedPollTicks = ticks + 1
+					return
+				}
+				goschedSoloTick64(mp, gp)
+				return
+			}
+		}
+	} else {
+		if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 ||
+			gp == nil || mp == nil || !mp.activeLoop || gp.lockedCount != 0 ||
+			(gp.isMain && !gp.isCoro && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+			goschedSlow(mp, gp)
+			return
+		}
+		if rtAtomicLoadRelaxed32(&t.preemptFlag) == 0 {
+			pp := (*pState)(t.p)
+			if pp != nil &&
+				rtAtomicLoadRelaxed32(&pp.runqHead) == pp.runqTail &&
+				rtAtomicLoadPtr(&pp.runnext) == nil &&
+				rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 &&
+				!gp.hasFlag(gFlagNeedWorkerM) &&
+				pp.id < rtNumProcs() &&
+				rtAtomicLoadRelaxed32(&rtPYieldTickets) == 0 &&
+				rtAtomicLoadRelaxed32(&gcConcMarkingFlag) == 0 &&
+				(rtAtomicLoadRelaxed64(&rtActivePMask)&^rtAtomicLoadRelaxed64(&rtRunningPMask)) == 0 &&
+				(!mp.isMain || rtAtomicLoadRelaxed32(&rtMainDone) == 0) {
+				tick := pp.schedTick
+				if (tick & 63) != 63 {
+					pp.schedTick = tick + 1
+					return
+				}
+				goschedSoloTick64(mp, gp)
+				return
+			}
+		}
+	}
+	gp.clearFlag(gFlagParked)
+	gp.waitReason = waitReasonGosched
+	pc := rtLeafYieldResumePC
+	if !gp.hasFlag(gFlagInlineLeaf) && pc != 0 {
+		t.suspFrame = initInlineYieldLeaf(gp, pc)
+		return
+	}
+	frame, fpc := goschedAllocFallback()
+	rtPublishLeafFrame(frame, fpc)
 }
 
 //go:nosplit
@@ -140,320 +283,230 @@ func KeepAlive(x any) {
 	}
 }
 
-// --- Coroutine primitives pulled by Go 1.23+ stdlib iter.Pull ---
-
-type coro struct {
-	fn     func(*coro)
-	gp     *g
-	caller *g
-	done   bool
-}
-
-func newcoro(f func(*coro)) *coro {
-	c := (*coro)(rtAllocZeroed(unsafe.Sizeof(coro{})))
-	c.fn = f
-	gp := rtAllocG()
-	gp.isCoro = true
-	gp.status = gWaiting
-	gp.setFlag(gFlagParked)
-	gp.waitReason = waitReasonCoroutine
-	c.gp = gp
-	return c
-}
-
-//go:nosplit
-func leafCoroSwitchResume(tls, frame, retOut unsafe.Pointer) int32 {
-	_, _, _ = tls, frame, retOut
-	return coroDone
-}
-
-//go:nosplit
-func coroswitch(c *coro) {
-	if c == nil || c.gp == nil {
-		return
-	}
-	t := &gTLS
-	mp := t.m
-	cur := rtCurrentG()
-
-	// Producer (inside c.gp) yielding back to caller.
-	if cur == c.gp {
-		gopark(waitReasonCoroutine)
-		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
-		rtPublishLeafFrame(frame, rtResumeCodePtr(leafCoroSwitchResume))
-		return
-	}
-
-	// Caller stepping c.gp symmetrically until it yields or finishes.
-	if c.done {
-		return
-	}
-	c.caller = cur
-	prevG := t.curG
-	prevGC := t.gcFrame
-	prevSusp := t.suspFrame
-	prevActive := mp.activeLoop
-	var prevSavedGC *shadowFrame
-	if prevG != nil {
-		// Anchor the suspended caller's live shadow stack on prevG.gcFrame so
-		// any GC cycle triggered while c.gp runs still scans prevG's full stack.
-		prevSavedGC = (*g)(prevG).gcFrame
-		(*g)(prevG).gcFrame = prevGC
-	}
-
-	t.curG = unsafe.Pointer(c.gp)
-	t.gcFrame = c.gp.gcFrame
-	t.suspFrame = nil
-	mp.activeLoop = true
-	c.gp.status = gRunning
-	c.gp.clearFlag(gFlagParked)
-
-	var doneGP *g
-	if !c.gp.hasFlag(gFlagStarted) {
-		c.gp.setFlag(gFlagStarted)
-		rtCallCoroFn(c.fn, c)
-		susp := t.suspFrame
-		if susp != nil {
-			c.gp.rootFrame = susp
-			t.suspFrame = nil
-			c.gp.gcFrame = t.gcFrame
-			c.gp.status = gWaiting
-			c.gp.setFlag(gFlagParked)
-		} else {
-			c.done = true
-			doneGP = c.gp
-			c.gp = nil
-			doneGP.gcFrame = nil
-			doneGP.status = gDead
-		}
-	} else if c.gp.rootFrame != nil {
-		hdr := (*coroFrameHeader)(c.gp.rootFrame)
-		status := rtCallResume(hdr.resume, unsafe.Pointer(t), c.gp.rootFrame, nil)
-		t.suspFrame = nil
-		if status == coroDone {
-			root := c.gp.rootFrame
-			c.gp.rootFrame = nil
-			rtFreeCoroChain(root)
-			c.done = true
-			doneGP = c.gp
-			c.gp = nil
-			doneGP.gcFrame = nil
-			doneGP.status = gDead
-		} else {
-			c.gp.gcFrame = t.gcFrame
-			c.gp.status = gWaiting
-			c.gp.setFlag(gFlagParked)
-		}
-	} else {
-		c.done = true
-		doneGP = c.gp
-		c.gp = nil
-		doneGP.status = gDead
-	}
-
-	mp.activeLoop = prevActive
-	if prevG != nil {
-		(*g)(prevG).gcFrame = prevSavedGC
-	}
-	t.curG = prevG
-	t.gcFrame = prevGC
-	t.suspFrame = prevSusp
-	if doneGP != nil {
-		rtFreeGOnM(mp, doneGP)
-	}
-}
-
-// --- Recovery wrapper preserving named results across suspending defers ---
-
-type rtNamedCopy struct {
-	dstOff uintptr
-	srcPtr unsafe.Pointer
-	sz     uintptr
-}
-
-type rtRecoverWrapFrame struct {
-	hdr      coroFrameHeader
-	retSz    uintptr
-	extra    *rtNamedCopy
-	nNamed   int32
-	extraCap int32
-	named    [4]rtNamedCopy
-}
-
-// rtRecoverWrapResume drives an optional suspended post-recover defer chain
-// (hdr.child), then zeroes *retOut (wrap.retSz bytes) and copies every live
-// named result into *retOut before returning coroDone.
-//
-//go:nosplit
-func rtRecoverWrapResume(tls, frame, retOut unsafe.Pointer) int32 {
-	wrap := (*rtRecoverWrapFrame)(frame)
-	if wrap.hdr.child != nil {
-		chdr := (*coroFrameHeader)(wrap.hdr.child)
-		status := rtCallResume(chdr.resume, tls, wrap.hdr.child, nil)
-		if status != coroDone {
-			return coroSuspended
-		}
-		child := wrap.hdr.child
-		wrap.hdr.child = nil
-		rtFreeCoroChain(child)
-	}
-	if retOut != nil && wrap.retSz > 0 {
-		rtMemclrHasPointers(retOut, wrap.retSz)
-		for i := int32(0); i < wrap.nNamed; i++ {
-			var nc *rtNamedCopy
-			if i < 4 {
-				nc = (*rtNamedCopy)(unsafe.Add(unsafe.Pointer(&wrap.named[0]), uintptr(i)*unsafe.Sizeof(rtNamedCopy{})))
-			} else if wrap.extra != nil {
-				nc = (*rtNamedCopy)(unsafe.Add(unsafe.Pointer(wrap.extra), uintptr(i-4)*unsafe.Sizeof(rtNamedCopy{})))
-			}
-			if nc != nil && nc.srcPtr != nil && nc.sz > 0 && nc.dstOff <= wrap.retSz && nc.sz <= wrap.retSz-nc.dstOff {
-				memmove(unsafe.Add(retOut, nc.dstOff), nc.srcPtr, nc.sz)
-			}
-		}
-	}
-	return coroDone
-}
-
-// rtForwardWrapResume is installed on a recovered $resume frame whose result
-// is delivered by an inner rtRecoverWrapFrame child, forwarding parent's exact
-// retOut pointer directly to the wrapper.
-//
-//go:nosplit
-func rtForwardWrapResume(tls, frame, retOut unsafe.Pointer) int32 {
-	hdr := (*coroFrameHeader)(frame)
-	if hdr.child != nil {
-		chdr := (*coroFrameHeader)(hdr.child)
-		status := rtCallResume(chdr.resume, tls, hdr.child, retOut)
-		if status != coroDone {
-			return coroSuspended
-		}
-		child := hdr.child
-		hdr.child = nil
-		rtFreeCoroChain(child)
-	}
-	return coroDone
-}
-
-// rtWrapRecoveredSuspend wraps a suspended post-recover defer chain (or a
-// direct non-root !CursorOK recovery with retOut==nil) in rtRecoverWrapFrame
-// so parent's retSlot receives zeroed unnamed results and exact named results.
-//
-//go:nosplit
-func rtWrapRecoveredSuspend(frame unsafe.Pointer, retSz uintptr, retOut unsafe.Pointer) unsafe.Pointer {
-	if !cframeHasHeader() {
-		return nil
-	}
-	if frame == nil {
-		if retSz == 0 || gTLS.suspFrame == nil {
-			return nil
-		}
-		wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
-		wrap.hdr.child = gTLS.suspFrame
-		wrap.hdr.resume = rtRecoverWrapResumePC
-		wrap.hdr.state = coroSuspended
-		wrap.hdr.flags = cframeFlagCFrame
-		wrap.retSz = retSz
-		cframeSetParent(gTLS.suspFrame, unsafe.Pointer(wrap))
-		gTLS.suspFrame = unsafe.Pointer(wrap)
-		return unsafe.Pointer(wrap)
-	}
-	if gTLS.suspFrame != nil {
-		wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
-		wrap.hdr.child = gTLS.suspFrame
-		wrap.hdr.resume = rtRecoverWrapResumePC
-		wrap.hdr.state = coroSuspended
-		wrap.hdr.flags = cframeFlagCFrame
-		wrap.retSz = retSz
-		cframeSetParent(gTLS.suspFrame, unsafe.Pointer(wrap))
-		fhdr := (*coroFrameHeader)(frame)
-		if old := fhdr.child; old != nil {
-			fhdr.child = nil
-			rtFreeCoroChain(old)
-		}
-		fhdr.child = unsafe.Pointer(wrap)
-		cframeSetParent(unsafe.Pointer(wrap), frame)
-		fhdr.resume = rtForwardWrapResumePC
-		fhdr.flags &^= cframeFlagCursorOK | cframeFlagHasDefer
-		gTLS.suspFrame = nil
-		return unsafe.Pointer(wrap)
-	}
-	if retOut == nil && retSz > 0 {
-		mp := gTLS.m
-		if mp != nil && mp.scratchDirectNoRetFrame == frame {
-			wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
-			wrap.hdr.child = nil
-			wrap.hdr.resume = rtRecoverWrapResumePC
-			wrap.hdr.state = coroDone
-			wrap.hdr.flags = cframeFlagCFrame
-			wrap.retSz = retSz
-			fhdr := (*coroFrameHeader)(frame)
-			if old := fhdr.child; old != nil {
-				fhdr.child = nil
-				rtFreeCoroChain(old)
-			}
-			fhdr.child = unsafe.Pointer(wrap)
-			cframeSetParent(unsafe.Pointer(wrap), frame)
-			fhdr.resume = rtForwardWrapResumePC
-			fhdr.flags &^= cframeFlagCursorOK | cframeFlagHasDefer
-			return unsafe.Pointer(wrap)
-		}
-	}
-	return nil
-}
-
-// rtWrapAddNamedResult appends a named return slot onto wrap (no-op when wrap
-// is nil). When copyNow != 0 (stack-allocated non-captured named result on an
-// initial call stack), its current bytes are snapshotted into a GC-managed
-// buffer immediately before the returning stack frame is popped.
-//
-//go:nosplit
-func rtWrapAddNamedResult(wrapRaw unsafe.Pointer, dstOff uintptr, srcPtr unsafe.Pointer, sz uintptr, copyNow int32) {
-	if wrapRaw == nil || srcPtr == nil || sz == 0 {
-		return
-	}
-	wrap := (*rtRecoverWrapFrame)(wrapRaw)
-	ptr := srcPtr
-	if copyNow != 0 {
-		buf := rtAllocZeroed(sz)
-		memmove(buf, srcPtr, sz)
-		ptr = buf
-	}
-	idx := wrap.nNamed
-	var dst *rtNamedCopy
-	if idx < 4 {
-		dst = (*rtNamedCopy)(unsafe.Add(unsafe.Pointer(&wrap.named[0]), uintptr(idx)*unsafe.Sizeof(rtNamedCopy{})))
-	} else {
-		extraIdx := idx - 4
-		if extraIdx >= wrap.extraCap {
-			newCap := int32(8)
-			if wrap.extraCap > 0 {
-				newCap = wrap.extraCap * 2
-			}
-			nb := (*rtNamedCopy)(rtAllocZeroed(uintptr(newCap) * unsafe.Sizeof(rtNamedCopy{})))
-			if wrap.extra != nil && extraIdx > 0 {
-				memmove(unsafe.Pointer(nb), unsafe.Pointer(wrap.extra), uintptr(extraIdx)*unsafe.Sizeof(rtNamedCopy{}))
-			}
-			wrap.extra = nb
-			wrap.extraCap = newCap
-		}
-		dst = (*rtNamedCopy)(unsafe.Add(unsafe.Pointer(wrap.extra), uintptr(extraIdx)*unsafe.Sizeof(rtNamedCopy{})))
-	}
-	dst.dstOff = dstOff
-	dst.srcPtr = ptr
-	dst.sz = sz
-	wrap.nNamed = idx + 1
-}
-
 // --- Bounded 64-Hop Direct-Handoff Coroutine Chain Dispatcher ---
 
 const rtCoroChainMaxHops = 64
 
+// rtChainPopNext pops the next runnable goroutine from mp's P (runnext or FIFO
+// runq) for the outer rtRunCoroChain loop and stats/single-M fallback. Returns
+// (nil, true) iff mp.isMain deferred a gFlagNeedWorkerM goroutine.
+//
+//go:nosplit
+//go:nowritebarrier
+func rtChainPopNext(mp *mState, t *tlsState, done *uint32, startMultiM uint32) (*g, bool) {
+	if (done != nil && rtAtomicLoadRelaxed32(done) != 0) ||
+		rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 {
+		return nil, false
+	}
+	curMultiM := rtAtomicLoadRelaxed32(&rtMultiM)
+	if curMultiM != startMultiM {
+		return nil, false
+	}
+	pp := (*pState)(mp.p)
+	if pp == nil {
+		return nil, false
+	}
+	if curMultiM == 0 {
+		if (mp.schedPollTicks & 63) == 63 {
+			return nil, false
+		}
+		rn := (*g)(pp.runnext)
+		h := pp.runqHead
+		tail := pp.runqTail
+		var next *g
+		if rn != nil && (h == tail || pp.runnextStreak < runnextStreakCap) {
+			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
+			if h != tail {
+				pp.runnextStreak++
+			} else {
+				pp.runnextStreak = 0
+			}
+			next = rn
+		} else if h != tail {
+			next = pp.runq[h&rtLocalQMask]
+			rtAtomicStoreRelaxed32(&pp.runqHead, h+1)
+			pp.runnextStreak = 0
+		} else if rn != nil {
+			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
+			pp.runnextStreak = 0
+			next = rn
+		} else {
+			return nil, false
+		}
+		mp.schedPollTicks++
+		return next, false
+	}
+	if pp.id >= rtNumProcs() || rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 {
+		return nil, false
+	}
+	tick := pp.schedTick
+	if (tick&63) == 63 || ((tick+1)%61) == 0 {
+		return nil, false
+	}
+	next := pRunqGet(pp)
+	if next == nil {
+		return nil, false
+	}
+	pp.schedTick = tick + 1
+	if mp.isMain && next.hasFlag(gFlagNeedWorkerM) {
+		globRunqPush(next)
+		rtReleasePIdle(mp)
+		rtWakeP()
+		return nil, true
+	}
+	return next, false
+}
+
+// rtChainCommitAndPopMultiM commits a suspended gp and pops the next runnable
+// goroutine from mp's P (runnext or FIFO runq) on the multi-M or stats-enabled
+// path. Kept //go:noinline so rtStepGResume keeps zero barriers and zero strong
+// atomics in its own machine code while still hoisting EH across 64 hops.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func rtChainCommitAndPopMultiM(mp *mState, t *tlsState, gp *g, done *uint32, startMultiM uint32) *g {
+	if rtSchedStatsOn || startMultiM == 0 {
+		rtCommitParkedG(mp, gp)
+		next, deferred := rtChainPopNext(mp, t, done, startMultiM)
+		if next == nil {
+			if deferred {
+				mp.scratchResumeStatus = coroChainDeferredMain
+			} else {
+				mp.scratchResumeStatus = coroChainCommitted
+			}
+		}
+		return next
+	}
+	pp := (*pState)(mp.p)
+	np := rtNumProcs()
+	if pp == nil ||
+		(done != nil && rtAtomicLoadRelaxed32(done) != 0) ||
+		rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 ||
+		rtAtomicLoadRelaxed32(&rtMultiM) != startMultiM ||
+		pp.id >= np ||
+		rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 {
+		rtCommitParkedG(mp, gp)
+		mp.scratchResumeStatus = coroChainCommitted
+		return nil
+	}
+	tick := pp.schedTick
+	if (tick&63) == 63 || ((tick+1)%61) == 0 {
+		rtCommitParkedG(mp, gp)
+		mp.scratchResumeStatus = coroChainCommitted
+		return nil
+	}
+
+	pushedFast := false
+	var h, tail uint32
+	if gp.hasFlag(gFlagParked) {
+		gp.status = gWaiting
+		if !rtAtomicCas32(&gp.parkState, gParkParking, gParkWaiting) {
+			rtCommitParkedG(mp, gp)
+		}
+		h = rtAtomicLoad32(&pp.runqHead)
+		tail = pp.runqTail
+	} else {
+		if mp.isMain && gp.hasFlag(gFlagNeedWorkerM) {
+			rtCommitParkedG(mp, gp)
+			mp.scratchResumeStatus = coroChainCommitted
+			return nil
+		}
+		gp.status = gRunnable
+		if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+			rtAtomicStore32(&pp.directHandoffs, 0)
+		}
+		h = rtAtomicLoad32(&pp.runqHead)
+		tail = pp.runqTail
+		if tail-h < rtLocalQSize {
+			pp.runq[tail&rtLocalQMask] = gp
+			tail++
+			rtAtomicStore32(&pp.runqTail, tail)
+			pushedFast = true
+		} else {
+			if !pRunqPutSlow(pp, gp, h, tail) {
+				pRunqPut(pp, gp, false)
+			}
+			rtWakeP()
+			h = rtAtomicLoad32(&pp.runqHead)
+			tail = pp.runqTail
+		}
+	}
+
+	var next *g
+	rn := rtAtomicLoadPtr(&pp.runnext)
+	if rn != nil && (h == tail || pp.runnextStreak < runnextStreakCap) {
+		if rtAtomicCasPtr(&pp.runnext, rn, nil) {
+			pp.schedTick = tick + 1
+			if h != tail {
+				pp.runnextStreak++
+				if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+					rtAtomicStore32(&pp.directHandoffs, 0)
+				}
+			} else {
+				pp.runnextStreak = 0
+				if dh := rtAtomicLoadRelaxed32(&pp.directHandoffs); dh < 64 {
+					rtAtomicStore32(&pp.directHandoffs, dh+1)
+				}
+			}
+			next = (*g)(rn)
+		}
+	}
+	if next == nil {
+		for {
+			if h == tail {
+				break
+			}
+			cand := pp.runq[h&rtLocalQMask]
+			if rtAtomicCas32(&pp.runqHead, h, h+1) {
+				h++
+				pp.schedTick = tick + 1
+				pp.runnextStreak = 0
+				if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+					rtAtomicStore32(&pp.directHandoffs, 0)
+				}
+				next = cand
+				break
+			}
+			h = rtAtomicLoad32(&pp.runqHead)
+			tail = pp.runqTail
+		}
+	}
+	if next == nil {
+		if pushedFast && rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 {
+			rtWakeP()
+		}
+		mp.scratchResumeStatus = coroChainCommitted
+		return nil
+	}
+	if pushedFast {
+		// The SeqCst CAS popping next already StoreLoad-orders the prior Release
+		// store to pp.runqTail before this SeqCst load of rtRunningPMask. Only
+		// invoke rtWakeP when surplus runnable work remains and an idle P exists.
+		if h != tail || rtAtomicLoadPtr(&pp.runnext) != nil || rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 {
+			valid := rtValidPMask(np)
+			if (rtAtomicLoadSeq64(&rtRunningPMask) & valid) != valid {
+				rtWakeP()
+			}
+		}
+	}
+	if mp.isMain && next.hasFlag(gFlagNeedWorkerM) {
+		globRunqPush(next)
+		rtReleasePIdle(mp)
+		rtWakeP()
+		mp.scratchResumeStatus = coroChainDeferredMain
+		return nil
+	}
+	return next
+}
+
 // rtRunCoroChain executes gp and chains up to rtCoroChainMaxHops (64) direct
-// runnext handoffs on mp's current P without returning to the outer scheduler
-// loop, amortizing TLS/EH/STW-entry overhead across hot ping-pong chains while
-// yielding immediately for done, STW/preemption, global runq fairness (% 61),
-// FIFO runq fairness (runnextStreakCap), timer/netpoll polls (& 63), yield
-// tickets, retired Ps, or LockOSThread main-M migration.
+// runnext and FIFO runq handoffs on mp's current P without returning to the
+// outer scheduler loop, amortizing TLS/EH/STW-entry overhead across hot
+// ping-pong and Gosched chains while yielding immediately for done,
+// STW/preemption, global runq fairness (% 61), FIFO runq fairness
+// (runnextStreakCap), timer/netpoll polls (& 63), yield tickets, retired Ps,
+// or LockOSThread main-M migration.
 //
 // Returns false iff mp.isMain deferred a gFlagNeedWorkerM goroutine and
 // released mp.p (matching rtStepOrDeferMain).
@@ -504,13 +557,19 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 
 	startMultiM := rtAtomicLoadRelaxed32(&rtMultiM)
 	deferredMain := false
+	prevStatus, prevIsRoot := mp.scratchResumeStatus, mp.scratchResumeIsRoot
+	prevDirectNoRet, prevPendingEx := mp.scratchDirectNoRetFrame, mp.pendingUnwindEx
+	mp.pendingUnwindEx = nil
 
 	for hops := 0; hops < rtCoroChainMaxHops; hops++ {
 		t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
 		gp.m, gp.status, gp.parkState = mp, gRunning, gParkNone
-		gp.clearFlag(gFlagParked)
+		if fl := gp.flags; (fl & gFlagParked) != 0 {
+			gp.flags = fl &^ gFlagParked
+		}
 		rtAtomicStoreRelaxed32(&mp.preemptRunSeq, mp.preemptRunSeq+1)
 
+		chainedNext := false
 		if !gp.hasFlag(gFlagStarted) {
 			gp.setFlag(gFlagStarted)
 			rtStepGRunInitial(gp)
@@ -534,16 +593,30 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 				rtFinishGOnM(mp, gp)
 			}
 		} else if gp.rootFrame != nil {
-			prevStatus, prevIsRoot := mp.scratchResumeStatus, mp.scratchResumeIsRoot
-			prevDirectNoRet, prevPendingEx := mp.scratchDirectNoRetFrame, mp.pendingUnwindEx
-			mp.pendingUnwindEx = nil
+			chainMax := 1
+			if gp.gcFrame == nil {
+				chainMax = rtCoroChainMaxHops - hops
+			}
 			for {
-				rtStepGResume(mp, t, gp)
-				af := gp.activeFrame
-				isRoot := af == gp.rootFrame
+				rtStepGResume(mp, t, gp, done, chainMax, startMultiM)
+				gp = (*g)(t.curG)
 				status := mp.scratchResumeStatus
+				if status == coroChainCommitted {
+					goto doneChain
+				}
+				if status == coroChainDeferredMain {
+					deferredMain = true
+					goto doneChain
+				}
+				if status == coroChainNextG {
+					chainedNext = true
+					break
+				}
+				af := gp.activeFrame
 				susp := t.suspFrame
-				t.suspFrame = nil
+				if susp != nil {
+					t.suspFrame = nil
+				}
 				if gp.hasFlag(gFlagGoexitForceKill) {
 					root := gp.rootFrame
 					gp.rootFrame, gp.activeFrame = nil, nil
@@ -555,13 +628,14 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 					break
 				}
 				if status == coroUnwind {
+					chainMax = 1
 					if rtStepGHandleUnwind(mp, gp, af) {
 						break
 					}
 					continue
 				}
 				if status == coroDone && susp != nil {
-					rtStepGHandleDoneSusp(mp, t, gp, af, susp, isRoot)
+					rtStepGHandleDoneSusp(mp, t, gp, af, susp, af == gp.rootFrame)
 					break
 				}
 				if status == coroDone {
@@ -576,90 +650,33 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 				rtAdvanceCursor(gp, af)
 				gp.gcFrame = t.gcFrame
 				rtCommitParkedG(mp, gp)
+				if chainMax > 1 && susp == nil && gp.gcFrame == nil {
+					goto doneChain
+				}
 				break
 			}
-			mp.scratchResumeStatus, mp.scratchResumeIsRoot = prevStatus, prevIsRoot
-			mp.scratchDirectNoRetFrame, mp.pendingUnwindEx = prevDirectNoRet, prevPendingEx
 		} else {
 			gp.gcFrame = nil
 			rtFinishGOnM(mp, gp)
 		}
 
+		if chainedNext {
+			continue
+		}
 		if hops+1 >= rtCoroChainMaxHops {
 			break
 		}
-		if done != nil && rtAtomicLoadRelaxed32(done) != 0 {
-			break
-		}
-		if rtAtomicLoadRelaxed32(&t.preemptFlag) != 0 {
-			break
-		}
-		curMultiM := rtAtomicLoadRelaxed32(&rtMultiM)
-		if curMultiM != startMultiM {
-			break
-		}
-		pp := (*pState)(mp.p)
-		if pp == nil {
-			break
-		}
-		if curMultiM == 0 {
-			if (mp.schedPollTicks & 63) == 63 {
-				break
-			}
-			rn := (*g)(pp.runnext)
-			if rn == nil {
-				break
-			}
-			if pp.runqHead != pp.runqTail {
-				if pp.runnextStreak >= runnextStreakCap {
-					break
-				}
-				pp.runnextStreak++
-			} else {
-				pp.runnextStreak = 0
-			}
-			mp.schedPollTicks++
-			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
-			gp = rn
-			continue
-		}
-		if pp.id >= rtNumProcs() || rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 {
-			break
-		}
-		if (pp.schedTick&63) == 63 || ((pp.schedTick+1)%61) == 0 {
-			break
-		}
-		h := rtAtomicLoad32(&pp.runqHead)
-		tail := pp.runqTail
-		rn := rtAtomicLoadPtr(&pp.runnext)
-		if rn == nil || (h != tail && pp.runnextStreak >= runnextStreakCap) {
-			break
-		}
-		if !rtAtomicCasPtr(&pp.runnext, rn, nil) {
-			break
-		}
-		pp.schedTick++
-		if h != tail {
-			pp.runnextStreak++
-			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
-				rtAtomicStore32(&pp.directHandoffs, 0)
-			}
-		} else {
-			pp.runnextStreak = 0
-			if dh := rtAtomicLoadRelaxed32(&pp.directHandoffs); dh < 64 {
-				rtAtomicStore32(&pp.directHandoffs, dh+1)
-			}
-		}
-		next := (*g)(rn)
-		if mp.isMain && next.hasFlag(gFlagNeedWorkerM) {
-			globRunqPush(next)
-			rtReleasePIdle(mp)
-			rtWakeP()
-			deferredMain = true
+		next, def := rtChainPopNext(mp, t, done, startMultiM)
+		if next == nil {
+			deferredMain = def
 			break
 		}
 		gp = next
 	}
+
+doneChain:
+	mp.scratchResumeStatus, mp.scratchResumeIsRoot = prevStatus, prevIsRoot
+	mp.scratchDirectNoRetFrame, mp.pendingUnwindEx = prevDirectNoRet, prevPendingEx
 
 	if preemptTracked {
 		rtAtomicStoreRelaxed32(&mp.preemptInStepG, 0)

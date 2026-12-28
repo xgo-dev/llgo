@@ -107,7 +107,7 @@ func computePostOptLocalMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, l
 						mark(sym)
 						continue
 					}
-					if callee == SymRuntimeTLSPtr || callee == SymRuntimeCoroFreeFrame || callee == "internal/abi.NoEscape" {
+					if callee == SymRuntimeTLSPtr || callee == SymRuntimeCoroFreeFrame || callee == "internal/abi.NoEscape" || goir.IsNoReturnTrapSym(callee) {
 						continue
 					}
 					if _, isLocal := localDefs[callee]; isLocal {
