@@ -936,9 +936,6 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     llgo_authpath_report();
     S31LOG("[icx] pre 208=%u 209=%u\n",
                (unsigned)(uint8_t)g_ic[0x208], (unsigned)(uint8_t)g_ic[0x209]);
-    cnx_csa_fn_process();
-    S31LOG("[icx] post 208=%u 209=%u\n",
-               (unsigned)(uint8_t)g_ic[0x208], (unsigned)(uint8_t)g_ic[0x209]);
     if ((uint8_t)g_ic[0x208] == 0u && (uint8_t)g_ic[0x209] == 0u) {
         /* scan_reset_cipher_and_akm() seeds this word to 0x0101 on the
          * normal scan-parse path; DirectConnect skips that path, so the
@@ -1052,6 +1049,17 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                    cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 0x4bau)) : 0,
                    cbss ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cbss + 0x4bbu)) : 0);
     }
+    /* The RSN/WPA configuration above has to be in place BEFORE the
+     * connect is driven: cnx_csa_fn_process sends the auth request, and
+     * the auth response can be handled (and the assoc request built)
+     * while the wpa_set_passphrase/wpa_config_bss calls above yield to
+     * the scheduler. With the config applied afterwards the first
+     * attempt's assoc request goes out without the RSN IE and the AP
+     * rejects it with status 13 (invalid IE), disconnecting with
+     * reason 203. */
+    S31LOG("[icx] post 208=%u 209=%u\n",
+               (unsigned)(uint8_t)g_ic[0x208], (unsigned)(uint8_t)g_ic[0x209]);
+    cnx_csa_fn_process();
     {
         /* cnx_auth_done's first branch after the s4-null check is
          * `lw a5, 0xc(s4); andi a5,1; bnez -> .L1206` (obss scan and
