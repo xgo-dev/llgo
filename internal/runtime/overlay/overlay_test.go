@@ -244,6 +244,18 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		"pthread_attr_setdetachstate": true,
 		"pthread_attr_destroy":        true,
 	}
+	linuxWeakCredAllowedC := map[string]bool{
+		"__errno_location": true,
+		"setuid":           true,
+		"seteuid":          true,
+		"setgid":           true,
+		"setegid":          true,
+		"setreuid":         true,
+		"setregid":         true,
+		"setresuid":        true,
+		"setresgid":        true,
+		"setgroups":        true,
+	}
 
 	targets := []struct {
 		goos, goarch string
@@ -337,6 +349,22 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 									}
 									if !hasWeak {
 										t.Fatalf("runtime/os_linux_thread_clone.go on %s/%s C.%s must carry //llgointernal:weak", tc.goos, tc.goarch, d.LinkTarget)
+									}
+									continue
+								}
+								if pkgPath == "runtime" && sf.Name == "syscall_cred_linux.go" && tc.goos == "linux" {
+									if !linuxWeakCredAllowedC[d.LinkTarget] {
+										t.Fatalf("runtime/syscall_cred_linux.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+									}
+									hasWeak := false
+									for _, nd := range fd.ForNode(d.Target) {
+										if nd.Kind == directive.KindLLGoInternalWeak {
+											hasWeak = true
+											break
+										}
+									}
+									if !hasWeak {
+										t.Fatalf("runtime/syscall_cred_linux.go on %s/%s C.%s must carry //llgointernal:weak", tc.goos, tc.goarch, d.LinkTarget)
 									}
 									continue
 								}

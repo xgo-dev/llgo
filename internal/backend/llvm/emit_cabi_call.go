@@ -372,6 +372,16 @@ func (e *emitter) emitCABICall(fs *funcState, bi int, v *lir.Value, plan *cabi.P
 		}
 	}
 
+	calleeExpr := ""
+	if isIndirect {
+		calleeExpr = fs.valExpr[int(v.Arg(0).ID)]
+		if e.rt.progAddrSpace != 0 {
+			castTmp := fs.nextTmp("cabi.fnptr")
+			fmt.Fprintf(&e.out, "  %s = addrspacecast ptr %s to ptr addrspace(%d)\n", castTmp, calleeExpr, e.rt.progAddrSpace)
+			calleeExpr = castTmp
+		}
+	}
+
 	needsUnmarshal := v.Type().Kind() != lir.PhysVoid && plan.Ret.NeedsPostCallUnmarshal()
 	rawRes := ""
 	e.out.WriteString("  ")
@@ -401,7 +411,16 @@ func (e *emitter) emitCABICall(fs *funcState, bi int, v *lir.Value, plan *cabi.P
 		e.out.WriteString(plan.LLVMCallConv)
 		e.out.WriteByte(' ')
 	}
-	e.out.WriteString(plan.Ret.LLVMRetHeader())
+	if isIndirect && e.rt.progAddrSpace != 0 {
+		if ext := plan.Ret.Ext.LLVMString(); ext != "" {
+			e.out.WriteString(ext)
+			e.out.WriteByte(' ')
+		}
+		fmt.Fprintf(&e.out, "addrspace(%d) ", e.rt.progAddrSpace)
+		e.out.WriteString(plan.Ret.LLVMRetTypeStr)
+	} else {
+		e.out.WriteString(plan.Ret.LLVMRetHeader())
+	}
 	e.out.WriteByte(' ')
 	if isIndirect || plan.Variadic {
 		e.out.WriteByte('(')
@@ -409,7 +428,7 @@ func (e *emitter) emitCABICall(fs *funcState, bi int, v *lir.Value, plan *cabi.P
 		e.out.WriteString(") ")
 	}
 	if isIndirect {
-		e.out.WriteString(fs.valExpr[int(v.Arg(0).ID)])
+		e.out.WriteString(calleeExpr)
 	} else {
 		e.out.WriteString(quoteSym(v.AuxSym))
 	}

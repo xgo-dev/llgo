@@ -52,6 +52,9 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 		"-target", rt.triple,
 		"-Wno-override-module",
 	}
+	if strings.HasPrefix(strings.ToLower(rt.triple), "avr") && rt.cpu != "" && rt.cpu != "generic" {
+		args = append(args, "-mmcu="+rt.cpu)
+	}
 
 	if opts.DebugInfo {
 		args = append(args, "-g")

@@ -158,7 +158,7 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	if cgu == nil {
 		return fmt.Errorf("reflectdata: nil lir.CGU")
 	}
-	if cgu.AddrSize != 4 && cgu.AddrSize != 8 {
+	if cgu.AddrSize != 2 && cgu.AddrSize != 4 && cgu.AddrSize != 8 {
 		return fmt.Errorf("reflectdata: unsupported CGU AddrSize %d", cgu.AddrSize)
 	}
 	if pkg.AddrSize() != cgu.AddrSize {
@@ -389,10 +389,10 @@ func (e *emitter) ensureTypes() {
 	e.abiTypeSize = 4*ws + 16
 	// abi.StructField: { Name (*byte), Typ (*Type), Offset (uintptr) } = 3*ws.
 	e.fieldEntrySz = 3 * ws
-	e.fieldEntryT = tm.InternStructType(e.fieldEntrySz, ws, false, e.goPtrMemT, e.goPtrMemT, e.wordT)
+	e.fieldEntryT = tm.InternStructType(e.fieldEntrySz, tm.WordAlign, false, e.goPtrMemT, e.goPtrMemT, e.wordT)
 	// abi.Imethod: { Name (NameOff int32), Typ (TypeOff int32) } = 8 B.
 	e.imethodSz = 8
-	e.imethodT = tm.InternStructType(e.imethodSz, 4, false, e.i32T, e.i32T)
+	e.imethodT = tm.InternStructType(e.imethodSz, min(4, tm.I64Align), false, e.i32T, e.i32T)
 }
 
 func (e *emitter) putWord(dst []byte, v uint64) {
@@ -434,7 +434,7 @@ func (e *emitter) emitFuncValGlobal(valSym, fnSym string) string {
 			Linkage: lir.LinkOnceODR,
 			Vis:     lir.VisHidden,
 			Const:   true,
-			Align:   int32(e.wordSize),
+			Align:   int32(e.tm.WordAlign),
 			Data:    make([]byte, e.wordSize),
 			Relocs:  []lir.Reloc{{Offset: 0, Sym: fnSym, Kind: lir.RelocAbsPtr}},
 		})

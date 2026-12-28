@@ -477,11 +477,15 @@ func TestStructPkgPathEqOrderAndPromotedForeignMethods(t *testing.T) {
 		{Name: "x", PkgPath: "main", TypeID: anyT, Offset: 16},
 	})
 
-	// 3. Promoted foreign unexported method + rtPanicWrap thunk + diamond ambiguity skip.
+	// 3. Promoted foreign unexported method + direct-iface dthunk vs boxed rtPanicWrap thunk + diamond ambiguity skip.
 	pS := pkg.AddStructType("test/p.S", nil)
 	ptrPS := pkg.AddPointerType(pS)
 	pI := pkg.AddInterfaceType("test/p.I", []goir.MethodDesc{{Name: "get", PkgPath: "test/p", SigID: voidSig}})
 	wrapT := pkg.AddStructType("main.T", []goir.FieldDesc{{Name: "S", PkgPath: "main", TypeID: ptrPS, Offset: 0, Embedded: true}})
+	wrapBoxedT := pkg.AddStructType("main.TBoxed", []goir.FieldDesc{
+		{Name: "S", PkgPath: "main", TypeID: ptrPS, Offset: 0, Embedded: true},
+		{Name: "extra", PkgPath: "main", TypeID: i64, Offset: 8},
+	})
 	dupA := pkg.AddStructType("test/p.DupA", nil)
 	dupB := pkg.AddStructType("test/p.DupB", nil)
 	pkg.AddFunc(pkg.NewFuncBuilder("(test/p.DupA).dup", pkg.AddFuncType([]goir.TypeID{dupA}, nil, directive.CallConvGo, false)))
@@ -491,10 +495,11 @@ func TestStructPkgPathEqOrderAndPromotedForeignMethods(t *testing.T) {
 		{Name: "DupB", PkgPath: "main", TypeID: dupB, Offset: 0, Embedded: true},
 	})
 
-	fb := pkg.NewFuncBuilder("main.run", pkg.AddFuncType([]goir.TypeID{ptrPS, wrapT}, nil, directive.CallConvGo, false))
+	fb := pkg.NewFuncBuilder("main.run", pkg.AddFuncType([]goir.TypeID{ptrPS, wrapT, wrapBoxedT}, nil, directive.CallConvGo, false))
 	b0 := fb.NewBlock()
 	_, m1 := b0.AddCall(fb.InitMem(), pkg.InternSymbol("(*test/p.S).get"), nil, fb.Param(0))
-	_, _ = b0.AddMemOp(goir.OpMakeIface, m1.ID(), 0, 0, wrapT, []goir.TypeID{pI}, fb.Param(1))
+	_, m2 := b0.AddMemOp(goir.OpMakeIface, m1.ID(), 0, 0, wrapT, []goir.TypeID{pI}, fb.Param(1))
+	_, _ = b0.AddMemOp(goir.OpMakeIface, m2.ID(), 0, 0, wrapBoxedT, []goir.TypeID{pI}, fb.Param(2))
 	b0.Set(goir.Ret())
 	pkg.AddFunc(fb)
 	pkg.Freeze()
@@ -567,7 +572,12 @@ func TestStructPkgPathEqOrderAndPromotedForeignMethods(t *testing.T) {
 	if cgu.Func("(main.Diamond).dup") != nil {
 		t.Fatal("ambiguous diamond method dup must not be promoted")
 	}
-	if thunk := cgu.Func(reflectdata.ThunkSymbol("(main.T).get")); thunk == nil || !strings.Contains(strings.Join(collectFuncCallSyms(thunk), ","), "runtime.rtPanicWrap") {
-		t.Fatal("expected runtime.rtPanicWrap in value-receiver thunk for (main.T).get")
+	if dthunk := cgu.Func(reflectdata.DirectThunkSymbol("(main.T).get")); dthunk == nil {
+		t.Fatal("expected direct-iface value-receiver thunk for single-pointer struct (main.T).get")
+	} else if strings.Contains(strings.Join(collectFuncCallSyms(dthunk), ","), "runtime.rtPanicWrap") {
+		t.Fatal("direct-iface value-receiver thunk for (main.T).get must not emit runtime.rtPanicWrap")
+	}
+	if thunk := cgu.Func(reflectdata.ThunkSymbol("(main.TBoxed).get")); thunk == nil || !strings.Contains(strings.Join(collectFuncCallSyms(thunk), ","), "runtime.rtPanicWrap") {
+		t.Fatal("expected runtime.rtPanicWrap in boxed value-receiver thunk for (main.TBoxed).get")
 	}
 }

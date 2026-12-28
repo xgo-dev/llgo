@@ -111,7 +111,7 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 	}
 
 	ws := pkg.WordSize()
-	as := cgu.AddrSize
+	wordAlign := tl.wordAlign
 	putWord := func(dst []byte, v uint64) {
 		if ws == 8 {
 			binary.LittleEndian.PutUint64(dst, v)
@@ -120,15 +120,13 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 		}
 	}
 
-	// On Wasm32 (ws=8, as=4), Go pointers in memory occupy 8 bytes ({ptr, i32}).
-	goPtrMemT := tl.ptrT
-	if ws == 8 && as == 4 {
-		goPtrMemT = cgu.AddStructType(8, 8, false, tl.ptrT, tl.i32T)
-	}
+	// On Wasm32 (ws=8, as=4) and AVR (ws=4, as=2), Go pointers in memory occupy
+	// one Go word via tl.goPtrMemT ({ptr, i32} or {ptr, i16}).
+	goPtrMemT := tl.goPtrMemT
 
 	// runtime.gcRootEntry = struct { addr unsafe.Pointer; size uintptr; ptrMask *byte }
 	entrySize := 3 * ws
-	entryT := cgu.AddStructType(entrySize, ws, false, goPtrMemT, tl.wordT, goPtrMemT)
+	entryT := cgu.AddStructType(entrySize, wordAlign, false, goPtrMemT, tl.wordT, goPtrMemT)
 	tableT := cgu.AddArrayType(entryT, int64(len(roots)))
 	tableData := make([]byte, int64(len(roots))*entrySize)
 	tableRelocs := make([]lir.Reloc, len(roots))
@@ -149,14 +147,14 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 		Linkage: lir.LinkInternal,
 		Vis:     lir.VisHidden,
 		Const:   true,
-		Align:   int32(ws),
+		Align:   int32(wordAlign),
 		Data:    tableData,
 		Relocs:  tableRelocs,
 	})
 
 	// runtime.gcRootTableNode = struct { next *gcRootTableNode; entries unsafe.Pointer; count uintptr; registered uintptr }
 	nodeSize := 4 * ws
-	nodeT := cgu.AddStructType(nodeSize, ws, false, goPtrMemT, goPtrMemT, tl.wordT, tl.wordT)
+	nodeT := cgu.AddStructType(nodeSize, wordAlign, false, goPtrMemT, goPtrMemT, tl.wordT, tl.wordT)
 	nodeData := make([]byte, nodeSize)
 	putWord(nodeData[2*ws:3*ws], uint64(len(roots)))
 	nodeSym := pkg.PkgPath() + ".$gcRootNode"
@@ -166,7 +164,7 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 		Linkage: lir.LinkInternal,
 		Vis:     lir.VisHidden,
 		Const:   false,
-		Align:   int32(ws),
+		Align:   int32(wordAlign),
 		Data:    nodeData,
 		Relocs: []lir.Reloc{{
 			Offset: ws,

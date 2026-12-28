@@ -438,6 +438,24 @@ func bmAEABIDcmpEq(a, b uint64) int32 {
 	return 0
 }
 
+// Soft 32-bit integer multiply for bare-metal targets without hardware 32-bit
+// multiply (e.g. AVR). Defined weak so compiler-rt or libgcc overrides when linked.
+//
+//go:linkname bmMulSI3 C.__mulsi3
+//llgointernal:weak
+//go:nosplit
+func bmMulSI3(a, b uint32) uint32 {
+	var r uint32
+	for b != 0 {
+		if b&1 != 0 {
+			r += a
+		}
+		a <<= 1
+		b >>= 1
+	}
+	return r
+}
+
 //go:nosplit
 func osFcntl(fd, cmd, arg int32) (int32, int32) { _, _, _ = fd, cmd, arg; return -1, 1 }
 

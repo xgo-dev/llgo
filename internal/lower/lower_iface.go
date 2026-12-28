@@ -113,6 +113,15 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 			isZeroSized = true
 		} else if isSingleGoPtrKind(argGo.Type()) {
 			dataPtr = argVal
+		} else if goir.IsDirectIface(argGo.Type()) {
+			if path, ok := fl.tl.tm.DirectIfaceLeafPath(argGo.Type()); ok {
+				if leaf, ok := fl.extractPtrLeaf(argVal, path); ok {
+					dataPtr = leaf
+				}
+			}
+			if dataPtr == ssa.NoValue {
+				dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+			}
 		} else if boxSlot, hasSlot := fl.preBoxSlot[v.ID()]; hasSlot {
 			if isLargeAggregate(argGo.Type()) {
 				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, argGo.Type().Size(), "")
@@ -335,6 +344,9 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		if isSingleGoPtrKind(targetT) {
 			return data
 		}
+		if goir.IsDirectIface(targetT) {
+			return fl.wrapDirectIfaceLeaf(blk, targetT, dstPhys, data)
+		}
 		if isLargeAggregate(targetT) {
 			slot, ok := fl.preAllocSlot[v.ID()]
 			if !ok {
@@ -461,6 +473,33 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
 	}
 	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, true)
+}
+
+func (fl *funcLowerer) wrapDirectIfaceLeaf(blk ssa.BlockID, targetT goir.Type, dstPhys lir.TypeID, leafPtr ssa.ValueID) ssa.ValueID {
+	path, ok := fl.tl.tm.DirectIfaceLeafPath(targetT)
+	if !ok || len(path) == 0 {
+		return leafPtr
+	}
+	containerTypes := make([]lir.TypeID, len(path))
+	curTID := dstPhys
+	for i, idx := range path {
+		containerTypes[i] = curTID
+		ct := fl.pl.cgu.Type(curTID)
+		switch ct.Kind() {
+		case lir.PhysStruct:
+			curTID = ct.FieldID(idx)
+		case lir.PhysArray:
+			curTID = ct.Elem().ID()
+		default:
+			return leafPtr
+		}
+	}
+	cur := leafPtr
+	for i := len(path) - 1; i >= 0; i-- {
+		z := fl.lirFn.AddValue(blk, lir.OpConstZero, containerTypes[i], 0, "")
+		cur = fl.lirFn.AddValue(blk, lir.OpInsertValue, containerTypes[i], int64(path[i]), "", z, cur)
+	}
+	return cur
 }
 
 func buildReflectDataOptions(pkgPath string, facts *ipa.ProgramFacts, opts Options, tm *typelayout.Mapper) reflectdata.Options {

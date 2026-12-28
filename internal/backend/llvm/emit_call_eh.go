@@ -234,6 +234,13 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 		argKeep = append(argKeep, i)
 	}
 
+	calleeExpr := fs.valExpr[int(fnPtr.ID)]
+	if e.rt.progAddrSpace != 0 {
+		castTmp := fs.nextTmp("fnptr")
+		fmt.Fprintf(&e.out, "  %s = addrspacecast ptr %s to ptr addrspace(%d)\n", castTmp, calleeExpr, e.rt.progAddrSpace)
+		calleeExpr = castTmp
+	}
+
 	e.out.WriteString("  ")
 	if v.Type().Kind() != lir.PhysVoid {
 		e.out.WriteString(fs.valExpr[int(v.ID)])
@@ -255,11 +262,14 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 		e.out.WriteString(cc)
 		e.out.WriteByte(' ')
 	}
+	if e.rt.progAddrSpace != 0 {
+		fmt.Fprintf(&e.out, "addrspace(%d) ", e.rt.progAddrSpace)
+	}
 	e.out.WriteString(retTy)
 	e.out.WriteString(" (")
 	e.out.WriteString(strings.Join(argTys, ", "))
 	e.out.WriteString(") ")
-	e.out.WriteString(fs.valExpr[int(fnPtr.ID)])
+	e.out.WriteString(calleeExpr)
 	e.out.WriteByte('(')
 	for ki, i := range argKeep {
 		if ki > 0 {

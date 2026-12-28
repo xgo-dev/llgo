@@ -30,7 +30,7 @@ func Emit(cgu *lir.CGU, opts Options) error {
 	if cgu == nil {
 		return fmt.Errorf("dwarfgen: nil lir.CGU")
 	}
-	if cgu.AddrSize != 4 && cgu.AddrSize != 8 {
+	if cgu.AddrSize != 2 && cgu.AddrSize != 4 && cgu.AddrSize != 8 {
 		return fmt.Errorf("dwarfgen: unsupported CGU AddrSize %d", cgu.AddrSize)
 	}
 	if opts.Target != nil && opts.Target.PtrSize() != 0 && opts.Target.PtrSize() != cgu.AddrSize {

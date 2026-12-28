@@ -20,7 +20,7 @@ func (p *Package) AddPointerType(elem TypeID) TypeID {
 		id:      id,
 		kind:    TypePointer,
 		size:    ws,
-		align:   ws,
+		align:   p.maxAlign(),
 		hasPtrs: true,
 		elemID:  elem,
 	})
@@ -37,7 +37,7 @@ func (p *Package) AddSliceType(elem TypeID) TypeID {
 		id:      id,
 		kind:    TypeSlice,
 		size:    3 * ws,
-		align:   ws,
+		align:   p.maxAlign(),
 		hasPtrs: true,
 		elemID:  elem,
 	})
@@ -55,7 +55,7 @@ func (p *Package) AddMapType(key, elem TypeID) TypeID {
 		id:      id,
 		kind:    TypeMap,
 		size:    ws,
-		align:   ws,
+		align:   p.maxAlign(),
 		hasPtrs: true,
 		keyID:   key,
 		elemID:  elem,
@@ -76,7 +76,7 @@ func (p *Package) AddChanType(elem TypeID, dir uint8) TypeID {
 		id:      id,
 		kind:    TypeChan,
 		size:    ws,
-		align:   ws,
+		align:   p.maxAlign(),
 		hasPtrs: true,
 		elemID:  elem,
 		chanDir: dir,
@@ -317,7 +317,7 @@ func (p *Package) buildInterfaceRecord(id TypeID, name string, methods []MethodD
 		kind:    TypeInterface,
 		name:    name,
 		size:    2 * ws,
-		align:   ws,
+		align:   p.maxAlign(),
 		hasPtrs: true,
 		methods: cloned,
 	}
@@ -342,6 +342,7 @@ func (p *Package) buildFuncRecord(id TypeID, name string, params, results []Type
 		panic("goir: unsupported CallConv in AddFuncType")
 	}
 	ws, as := p.layoutWidths()
+	ma := p.maxAlign()
 	var size, align int64
 	var hasPtrs bool
 	if !cc.IsNative() {
@@ -353,12 +354,12 @@ func (p *Package) buildFuncRecord(id TypeID, name string, params, results []Type
 		// A Go function value in memory is a single pointer-storage word (*runtime.funcval),
 		// matching official Go (unsafe.Sizeof(func()) == ws) and llgo2. Calls may still
 		// split code pointer and closure env into two SSA values during lowering.
-		size, align, hasPtrs = ws, ws, true
+		size, align, hasPtrs = ws, ma, true
 	} else {
 		if variadic && !cc.AllowsVariadic() {
 			panic(fmt.Sprintf("goir: %s TypeFunc cannot be variadic", cc))
 		}
-		size, align, hasPtrs = as, as, false
+		size, align, hasPtrs = as, min(as, ma), false
 	}
 	return typeRecord{
 		id:       id,

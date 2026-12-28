@@ -53,7 +53,7 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	if cgu == nil {
 		return fmt.Errorf("staticdata: nil lir.CGU")
 	}
-	if cgu.AddrSize != 4 && cgu.AddrSize != 8 {
+	if cgu.AddrSize != 2 && cgu.AddrSize != 4 && cgu.AddrSize != 8 {
 		return fmt.Errorf("staticdata: unsupported CGU AddrSize %d", cgu.AddrSize)
 	}
 	if pkg.AddrSize() != cgu.AddrSize {
@@ -448,7 +448,7 @@ func (b *builder) lowerInitTask(skipInit bool, prunedStmts []uint32) error {
 	tm := b.ensureTypes()
 	n := int64(len(retained))
 	taskSize := 8 + n*b.wordSize
-	taskT := tm.InternStructType(taskSize, b.wordSize, false, tm.I32T, tm.I32T, tm.InternArrayType(tm.GoPtrMemT, n))
+	taskT := tm.InternStructType(taskSize, tm.WordAlign, false, tm.I32T, tm.I32T, tm.InternArrayType(tm.GoPtrMemT, n))
 	data := make([]byte, taskSize)
 	binary.LittleEndian.PutUint32(data[4:8], uint32(len(retained)))
 	relocs := make([]lir.Reloc, len(retained))
@@ -461,6 +461,6 @@ func (b *builder) lowerInitTask(skipInit bool, prunedStmts []uint32) error {
 	}
 	return b.addGlobal(lir.Global{
 		Sym: taskSym, TypeID: taskT,
-		Linkage: lir.LinkExternal, Vis: b.symVis(), Align: int32(b.wordSize), Data: data, Relocs: relocs,
+		Linkage: lir.LinkExternal, Vis: b.symVis(), Align: int32(tm.WordAlign), Data: data, Relocs: relocs,
 	})
 }

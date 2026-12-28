@@ -103,7 +103,7 @@ func (fl *funcLowerer) isStaticNonHeapWithAllocs(v goir.Value, untouchedInitGlob
 		if dt.Size() == 0 || v.HasFlag(goir.FlagDStack) {
 			return true
 		}
-		if isSingleGoPtrKind(dt) {
+		if goir.IsDirectIface(dt) {
 			return fl.isStaticNonHeapWithAllocs(v.Arg(0), untouchedInitGlobals, staticAllocs, depth+1)
 		}
 		return false
@@ -226,7 +226,7 @@ func (fl *funcLowerer) isPureNoSafepointBeforeWB(w goir.Value) bool {
 		if !dt.Valid() {
 			return false
 		}
-		return dt.Kind() == goir.TypeInterface || dt.Size() == 0 || isSingleGoPtrKind(dt) || w.HasFlag(goir.FlagDStack)
+		return dt.Kind() == goir.TypeInterface || dt.Size() == 0 || goir.IsDirectIface(dt) || w.HasFlag(goir.FlagDStack)
 	case goir.OpConvert:
 		if w.NumArgs() == 0 {
 			return false

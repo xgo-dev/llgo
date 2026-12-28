@@ -10,19 +10,51 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
+func (e *emitter) isFuncSym(sym string) bool {
+	if _, ok := e.definedFuncs[sym]; ok {
+		return true
+	}
+	_, ok := e.autoFuncs[sym]
+	return ok
+}
+
+func (e *emitter) funcPtrType() string {
+	if e.rt.progAddrSpace != 0 {
+		return fmt.Sprintf("ptr addrspace(%d)", e.rt.progAddrSpace)
+	}
+	return "ptr"
+}
+
+func (e *emitter) symDataPtrExpr(sym string) string {
+	q := quoteSym(sym)
+	if e.rt.progAddrSpace != 0 && e.isFuncSym(sym) {
+		return fmt.Sprintf("addrspacecast (%s %s to ptr)", e.funcPtrType(), q)
+	}
+	return q
+}
+
 func (e *emitter) emitGlobalCtors() {
+	fnPtrTy := e.funcPtrType()
+	entryTy := fmt.Sprintf("{ i32, %s, %s }", fnPtrTy, fnPtrTy)
 	e.out.WriteString("@llvm.global_ctors = appending global [")
 	e.out.WriteString(strconv.Itoa(len(e.ctors)))
-	e.out.WriteString(" x { i32, ptr, ptr }] [")
+	e.out.WriteString(" x ")
+	e.out.WriteString(entryTy)
+	e.out.WriteString("] [")
 	for i, c := range e.ctors {
 		if i > 0 {
 			e.out.WriteString(", ")
 		}
-		e.out.WriteString("{ i32, ptr, ptr } { i32 ")
+		e.out.WriteString(entryTy)
+		e.out.WriteString(" { i32 ")
 		e.out.WriteString(strconv.Itoa(int(c.priority)))
-		e.out.WriteString(", ptr ")
+		e.out.WriteString(", ")
+		e.out.WriteString(fnPtrTy)
+		e.out.WriteByte(' ')
 		e.out.WriteString(quoteSym(c.sym))
-		e.out.WriteString(", ptr null }")
+		e.out.WriteString(", ")
+		e.out.WriteString(fnPtrTy)
+		e.out.WriteString(" null }")
 	}
 	e.out.WriteString("]\n")
 }
@@ -266,7 +298,7 @@ func (e *emitter) formatGlobalInit(g *lir.Global) (string, error) {
 		appendBytes(pos, rel.Offset)
 
 		e.refExtGlobals[rel.Sym] = true
-		targetExpr := quoteSym(rel.Sym)
+		targetExpr := e.symDataPtrExpr(rel.Sym)
 		if rel.Addend != 0 {
 			targetExpr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", targetExpr, e.rt.addrIntType, rel.Addend)
 		}
@@ -283,8 +315,17 @@ func (e *emitter) formatGlobalInit(g *lir.Global) (string, error) {
 				selfExpr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", selfExpr, e.rt.addrIntType, rel.Offset)
 			}
 			ai := e.rt.addrIntType
-			subExpr := fmt.Sprintf("sub (%s ptrtoint (ptr %s to %s), %s ptrtoint (ptr %s to %s))",
-				ai, targetExpr, ai, ai, selfExpr, ai)
+			if e.rt.addrSize < 4 {
+				ai = "i32"
+			}
+			relTargetPtrTy := "ptr"
+			relTargetExpr := targetExpr
+			if e.rt.progAddrSpace != 0 && e.isFuncSym(rel.Sym) && rel.Addend == 0 {
+				relTargetPtrTy = fmt.Sprintf("ptr addrspace(%d)", e.rt.progAddrSpace)
+				relTargetExpr = quoteSym(rel.Sym)
+			}
+			subExpr := fmt.Sprintf("sub (%s ptrtoint (%s %s to %s), %s ptrtoint (ptr %s to %s))",
+				ai, relTargetPtrTy, relTargetExpr, ai, ai, selfExpr, ai)
 			var val string
 			if e.rt.addrSize == 8 {
 				val = fmt.Sprintf("i32 trunc (i64 %s to i32)", subExpr)

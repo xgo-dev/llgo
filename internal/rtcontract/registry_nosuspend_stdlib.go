@@ -4,6 +4,9 @@ package rtcontract
 func init() {
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Boundary: BoundaryNoSplit},
+		"runtime.linuxCredResult",
+		"runtime.rtRestoreLibcErrno",
+		"runtime.rtSaveLibcErrno",
 		"runtime.rtSynctestIsInBubble",
 		"runtime.rtSynctestLookupTimer",
 		"runtime.rtSynctestOnExitG",

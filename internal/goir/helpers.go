@@ -13,6 +13,66 @@ func IsTupleWithTrailingMem(t Type) bool {
 	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory()
 }
 
+// IsSingleGoPtrKind reports whether t is a primitive single-pointer Go type
+// whose SSA representation is a bare physical pointer (*T, unsafe.Pointer,
+// map, chan, or non-native Go funcval).
+func IsSingleGoPtrKind(t Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	switch t.Kind() {
+	case TypePointer, TypeUnsafePtr, TypeMap, TypeChan:
+		return true
+	case TypeFunc:
+		return !t.IsNativeFunc()
+	default:
+		return false
+	}
+}
+
+// IsDirectIface reports whether a concrete value of type t is stored directly
+// in the single-word data field of an interface value (matching Go's
+// cmd/compile/internal/types.IsDirectIface and reflect.ArrayOf/StructOf:
+// single-pointer types, non-native Go functions, 1-element arrays thereof,
+// and structs whose sole non-zero-sized field at offset 0 is direct-iface
+// with identical total size).
+func IsDirectIface(t Type) bool {
+	for t.Valid() {
+		switch t.Kind() {
+		case TypePointer, TypeUnsafePtr, TypeMap, TypeChan:
+			return true
+		case TypeFunc:
+			return !t.IsNativeFunc()
+		case TypeArray:
+			if t.ArrayLen() != 1 {
+				return false
+			}
+			t = t.Elem()
+		case TypeStruct:
+			var sole Type
+			found := false
+			for i := range t.NumFields() {
+				ft := t.FieldType(i)
+				if ft.Size() == 0 {
+					continue
+				}
+				if found || t.Field(i).Offset != 0 {
+					return false
+				}
+				sole = ft
+				found = true
+			}
+			if !found || t.Size() != sole.Size() {
+				return false
+			}
+			t = sole
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // OpInlineCost returns the canonical per-instruction inline cost weight shared
 // by RawSummary candidate screening and inline cost estimation.
 // Returns a negative value for operations that disqualify a function from

@@ -132,8 +132,8 @@ func (e *emitter) synthesizeEq(t goir.Type) string {
 				// Compare string lengths immediately and defer backing memory
 				// comparison until scalars and subsequent string lengths pass.
 				lenOff := f.Offset + e.wordSize
-				lenA := cur.AddValue(lir.OpLoad, e.wordT, e.wordSize, "", cur.AddValue(lir.OpFieldPtr, e.ptrT, lenOff, "", pa).ID).ID
-				lenB := cur.AddValue(lir.OpLoad, e.wordT, e.wordSize, "", cur.AddValue(lir.OpFieldPtr, e.ptrT, lenOff, "", pb).ID).ID
+				lenA := cur.AddValue(lir.OpLoad, e.wordT, e.tm.WordAlign, "", cur.AddValue(lir.OpFieldPtr, e.ptrT, lenOff, "", pa).ID).ID
+				lenB := cur.AddValue(lir.OpLoad, e.wordT, e.tm.WordAlign, "", cur.AddValue(lir.OpFieldPtr, e.ptrT, lenOff, "", pb).ID).ID
 				sameLen := cur.AddValue(lir.OpICmp, e.i1T, lir.ICmpEQ, "", lenA, lenB).ID
 				next := fn.NewBlock()
 				cur.Set(lir.BlockIf, []lir.ValueID{sameLen}, []lir.BlockID{next.BlockID(), getFalse().BlockID()})

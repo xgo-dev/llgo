@@ -14,13 +14,15 @@ import (
 // typeLowerer adapts the shared Stage 6 typelayout.Mapper with call-signature,
 // shadow-frame, and pointer-extraction helpers for internal/lower.
 type typeLowerer struct {
-	pkg      *goir.Package
-	cgu      *lir.CGU
-	tm       *typelayout.Mapper
-	sfLayout gc.ShadowFrameLayout
-	wordSize int64
-	addrSize int64
-	i64Align int64
+	pkg       *goir.Package
+	cgu       *lir.CGU
+	tm        *typelayout.Mapper
+	sfLayout  gc.ShadowFrameLayout
+	wordSize  int64
+	addrSize  int64
+	i64Align  int64
+	wordAlign int64
+	ptrAlign  int64
 
 	voidT          lir.TypeID
 	i1T            lir.TypeID
@@ -47,6 +49,9 @@ type typeLowerer struct {
 	u64PairT lir.TypeID
 
 	ifaceDataFieldIdx int
+	strLenFieldIdx    int
+	sliceLenFieldIdx  int
+	sliceCapFieldIdx  int
 }
 
 func newTypeLowerer(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper) *typeLowerer {
@@ -58,6 +63,8 @@ func newTypeLowerer(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper) *typ
 		wordSize:          tm.WordSize,
 		addrSize:          tm.AddrSize,
 		i64Align:          tm.I64Align,
+		wordAlign:         tm.WordAlign,
+		ptrAlign:          tm.PtrAlign,
 		voidT:             tm.VoidT,
 		i1T:               tm.I1T,
 		i8T:               tm.I8T,
@@ -76,6 +83,9 @@ func newTypeLowerer(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper) *typ
 		complex128T:       tm.Complex128T,
 		mapAccess2RetT:    tm.MapAccess2RetT,
 		ifaceDataFieldIdx: tm.IfaceDataFieldIdx,
+		strLenFieldIdx:    tm.StrLenFieldIdx,
+		sliceLenFieldIdx:  tm.SliceLenFieldIdx,
+		sliceCapFieldIdx:  tm.SliceCapFieldIdx,
 	}
 }
 

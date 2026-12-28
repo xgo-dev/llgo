@@ -79,12 +79,12 @@ type CoroFrameABI struct {
 
 // CoroFrameABIForTarget returns the canonical coroutine frame header layout for
 // a target with the given Go pointer/word storage width (goWordSize: 4 or 8) and
-// physical address width (physAddrSize: 4 or 8).
+// physical address width (physAddrSize: 2, 4, or 8).
 func CoroFrameABIForTarget(goWordSize, physAddrSize int64) CoroFrameABI {
 	if goWordSize != 4 && goWordSize != 8 {
 		panic("gc: unsupported Go word size (expected 4 or 8)")
 	}
-	if physAddrSize != 4 && physAddrSize != 8 || physAddrSize > goWordSize {
+	if (physAddrSize != 2 && physAddrSize != 4 && physAddrSize != 8) || physAddrSize > goWordSize {
 		panic("gc: unsupported physical address size")
 	}
 	return CoroFrameABI{

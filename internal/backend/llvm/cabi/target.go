@@ -26,6 +26,7 @@ const (
 	FamilyRISCV32
 	FamilyRISCV64
 	FamilyWasm
+	FamilyAVR
 	FamilyUnsupported
 )
 
@@ -47,6 +48,8 @@ func (f Family) String() string {
 		return "riscv64"
 	case FamilyWasm:
 		return "wasm"
+	case FamilyAVR:
+		return "avr"
 	default:
 		return "unsupported"
 	}
@@ -69,7 +72,7 @@ type Target struct {
 
 // ResolveTarget maps (spec, addrSize) to its platform C ABI Target descriptor.
 func ResolveTarget(spec *target.Spec, addrSize int64) Target {
-	if addrSize != 4 && addrSize != 8 {
+	if addrSize != 2 && addrSize != 4 && addrSize != 8 {
 		addrSize = 8
 	}
 	if spec == nil {
@@ -117,6 +120,11 @@ func ResolveTarget(spec *target.Spec, addrSize int64) Target {
 	case isWasm:
 		ct.Family = FamilyWasm
 		ct.I64Align = 8
+	case goarch == "avr" || strings.HasPrefix(triple, "avr"):
+		// AVR target configs set goarch="arm" with llvm-target="avr"; match
+		// AVR before ARM32 to preserve 16-bit pointers and 1-byte alignment.
+		ct.Family = FamilyAVR
+		ct.I64Align = 1
 	case caps.Has(target.CapAArch64) || goarch == "arm64" || goarch == "aarch64" ||
 		strings.HasPrefix(triple, "arm64") || strings.HasPrefix(triple, "aarch64"):
 		ct.Family = FamilyAAPCS64

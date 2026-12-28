@@ -110,9 +110,11 @@ func init() {
 	)
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay},
+		"runtime.asmcgocall",
 		"runtime.fsKeyEqual",
 		"runtime.ifaceEq",
 		"runtime.ifaceHashValue",
+		"runtime.libcCall",
 		"runtime.mapaccess1",
 		"runtime.mapaccess2",
 		"runtime.mapassign",
@@ -125,6 +127,7 @@ func init() {
 		"runtime.mapdelete_fast64",
 		"runtime.mapdelete_faststr",
 		"runtime.rtTypeHash",
+		"syscall.cgocaller",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Safepoint: SafepointLocal, Panic: PanicDirect, Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},

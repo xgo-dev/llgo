@@ -55,7 +55,15 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 	shape := rtChooseReflectRetShape(info, stackRetBytes, regArgs)
 
 	prevCtx := gTLS.closureCtx
+	var nativeFV rtFuncVal
 	if info.ftyp != nil && info.ftyp.ptrBytes == 0 {
+		// Native //llgo:cdecl / //llgo:stdcall function descriptors have
+		// PtrBytes == 0 (non-direct-iface), so unmodified GOROOT reflect.Value.call
+		// dereferences the slot and passes the raw C code pointer as fn rather
+		// than a *rtFuncVal. Wrap it in a stack-local rtFuncVal so
+		// rtReflectCallDispatch invokes the code pointer directly.
+		nativeFV.fn = uintptr(fn)
+		fn = unsafe.Pointer(&nativeFV)
 		entersyscall()
 		defer exitsyscall()
 	}
@@ -376,30 +384,17 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 	} else {
 		return rtReflectSigInfo{}
 	}
-	if !rtStrHasPrefix(s, "func(") {
-		return rtReflectSigInfo{}
-	}
-	paramsClose := rtFindMatchingClose(s, 4, '(', ')')
-	if paramsClose < 0 {
-		return rtReflectSigInfo{}
-	}
-
 	var info rtReflectSigInfo
 	info.isMethod = isMethod
-	info.sigParsed = true
-	info.paramsStr = s[5:paramsClose]
-	retStr := rtTrimSpace(s[paramsClose+1:])
-	if rtStrHasPrefix(retStr, "->") {
-		retStr = rtTrimSpace(retStr[2:])
-	}
-	if len(retStr) > 0 && retStr[0] == '(' && retStr[len(retStr)-1] == ')' && rtFindMatchingClose(retStr, 0, '(', ')') == len(retStr)-1 {
-		retStr = retStr[1 : len(retStr)-1]
-	}
-	info.retStr = retStr
 
+	// Look up the exact compiled *rtABIFuncType in typelinks first so named
+	// function types (including named //llgo:cdecl / //llgo:stdcall native
+	// function pointers whose funcLayout string is "funcargs(pkg.NamedFn)")
+	// resolve their ABI signature and native-func metadata directly.
 	if ft := rtLookupTypelinkByName(s, abiKindFunc); ft != nil {
 		ftyp := (*rtABIFuncType)(unsafe.Pointer(ft))
 		info.ftyp = ftyp
+		info.sigParsed = true
 		info.retKnown = true
 		if isMethod {
 			info.argIntWords = 1
@@ -428,6 +423,25 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 		info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, maxAlign)
 		return info
 	}
+
+	if !rtStrHasPrefix(s, "func(") {
+		return rtReflectSigInfo{}
+	}
+	paramsClose := rtFindMatchingClose(s, 4, '(', ')')
+	if paramsClose < 0 {
+		return rtReflectSigInfo{}
+	}
+
+	info.sigParsed = true
+	info.paramsStr = s[5:paramsClose]
+	retStr := rtTrimSpace(s[paramsClose+1:])
+	if rtStrHasPrefix(retStr, "->") {
+		retStr = rtTrimSpace(retStr[2:])
+	}
+	if len(retStr) > 0 && retStr[0] == '(' && retStr[len(retStr)-1] == ')' && rtFindMatchingClose(retStr, 0, '(', ')') == len(retStr)-1 {
+		retStr = retStr[1 : len(retStr)-1]
+	}
+	info.retStr = retStr
 
 	info.retKnown = true
 	if isMethod {

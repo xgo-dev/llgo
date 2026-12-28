@@ -11,17 +11,7 @@ import (
 )
 
 func (e *emitter) isDirectIface(t goir.Type) bool {
-	if !t.Valid() {
-		return false
-	}
-	switch t.Kind() {
-	case goir.TypePointer, goir.TypeUnsafePtr, goir.TypeMap, goir.TypeChan:
-		return true
-	case goir.TypeFunc:
-		return !t.IsNativeFunc()
-	default:
-		return false
-	}
+	return goir.IsDirectIface(t)
 }
 
 func (e *emitter) abiKind(t goir.Type) uint8 {

@@ -67,7 +67,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		lenVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, int64(len(s)), "")
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, ptrVal)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, lenVal)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, int64(fl.tl.strLenFieldIdx), "", s1, lenVal)
 		fl.valMap[v.ID()] = s2
 		return nil
 
@@ -459,12 +459,12 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpSliceLen:
 		s := fl.getVal(v.ArgID(0))
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", s)
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", s)
 		return nil
 
 	case goir.OpSliceCap:
 		s := fl.getVal(v.ArgID(0))
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 2, "", s)
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceCapFieldIdx), "", s)
 		return nil
 
 	case goir.OpSlicePtr:
@@ -480,7 +480,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpStringLen:
 		s := fl.getVal(v.ArgID(0))
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", s)
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", s)
 		return nil
 
 	case goir.OpStringPtr:
@@ -602,6 +602,16 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		ifc := fl.getVal(v.ArgID(0))
 		p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", ifc)
 		fl.registerBaseOf(p, ifc)
+		if vt := v.Type(); goir.IsDirectIface(vt) && !isSingleGoPtrKind(vt) {
+			dstPhys, err := fl.tl.lowerSSAType(vt.ID())
+			if err != nil {
+				return err
+			}
+			wrapped := fl.wrapDirectIfaceLeaf(fl.curBlk, vt, dstPhys, p)
+			fl.registerGCRoot(wrapped, vt.ID())
+			fl.valMap[v.ID()] = wrapped
+			return nil
+		}
 		fl.valMap[v.ID()] = p
 		return nil
 

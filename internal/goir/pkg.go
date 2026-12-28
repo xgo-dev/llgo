@@ -156,13 +156,13 @@ type Package struct {
 }
 
 // NewPackage creates a mutable root Package with the target's Go word width
-// (4 or 8) and physical C address width (4 or 8, <= goWordSize). TypeID(0) is
-// reserved exclusively for TypeMem.
+// (4 or 8) and physical C address width (2, 4, or 8, <= goWordSize). TypeID(0)
+// is reserved exclusively for TypeMem.
 func NewPackage(pkgPath string, goWordSize, physAddrSize int64) *Package {
 	if goWordSize != 4 && goWordSize != 8 {
 		panic("goir: unsupported Go word size (expected 4 or 8)")
 	}
-	if physAddrSize != 4 && physAddrSize != 8 || physAddrSize > goWordSize {
+	if (physAddrSize != 2 && physAddrSize != 4 && physAddrSize != 8) || physAddrSize > goWordSize {
 		panic("goir: unsupported physical address size")
 	}
 	return &Package{
@@ -233,6 +233,16 @@ func (p *Package) WordSize() int64 {
 func (p *Package) AddrSize() int64 {
 	_, as := p.layoutWidths()
 	return as
+}
+
+// maxAlign returns the target's maximum natural Go scalar alignment:
+// 1 byte on 16-bit-address targets (AVR, I64Align=1), wordSize otherwise.
+func (p *Package) maxAlign() int64 {
+	ws, as := p.layoutWidths()
+	if as == 2 {
+		return 1
+	}
+	return ws
 }
 
 func (p *Package) PkgPath() string { return p.pkgPath }

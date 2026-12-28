@@ -88,8 +88,14 @@ func testFunctionMetadata() {
 	}
 
 	cTyp := reflect.TypeOf((*reflectedCFunc)(nil)).Elem()
-	if base.Type().AssignableTo(cTyp) || cTyp.AssignableTo(base.Type()) {
-		panic("Go closure and native function pointer are not directly assignable")
+	if named.Type().AssignableTo(cTyp) || cTyp.AssignableTo(named.Type()) {
+		panic("named Go closure and native function pointer are not assignable")
+	}
+	if _, ok := any(reflectedCFunc(reflectedBase)).(func(int, string) (bool, int)); ok {
+		panic("native function pointer must not assert as unnamed Go func")
+	}
+	if _, ok := any(reflectedBase).(reflectedCFunc); ok {
+		panic("Go closure must not assert as native function pointer")
 	}
 	cValue := reflect.New(cTyp).Elem()
 	cValue.Set(reflect.ValueOf(reflectedCFunc(reflectedBase)))

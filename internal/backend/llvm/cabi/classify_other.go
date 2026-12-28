@@ -372,3 +372,62 @@ func classifyWasmReturn(ty Type) RetPlan {
 	base.Kind = RetSRet
 	return base
 }
+
+type avrClassifier struct{}
+
+func (avrClassifier) Name() string { return "avr" }
+
+func (avrClassifier) Matches(t Target, _ lir.CallConv) bool {
+	return t.Family == FamilyAVR
+}
+
+func (avrClassifier) ScalarExt(_ Target, kind lir.PhysKind, sign lir.IntSign) ExtAttr {
+	// AVR C int is 16-bit: only i1 and i8 carry extension attributes.
+	switch kind {
+	case lir.PhysI1:
+		return ExtZeroExt
+	case lir.PhysI8:
+		if sign == lir.SignSigned {
+			return ExtSignExt
+		}
+		if sign == lir.SignUnsigned {
+			return ExtZeroExt
+		}
+	}
+	return ExtNone
+}
+
+func avrSmallCoerce(sz int64) CoerceType {
+	switch sz {
+	case 1, 2, 4, 8:
+		return CoerceInt(sz)
+	default:
+		return CoerceArrayOf(CoerceI8, sz)
+	}
+}
+
+func (avrClassifier) ClassifyReturn(_ Target, ty Type) RetPlan {
+	base := RetPlan{Size: ty.Size, Align: max(ty.Align, 1)}
+	if ty.Size <= 8 {
+		base.Kind = RetCoerce
+		base.CoerceTypes = []CoerceType{avrSmallCoerce(ty.Size)}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	base.Kind = RetSRet
+	return base
+}
+
+func (avrClassifier) NewState(_ Target, _ bool) CallState { return nil }
+
+func (avrClassifier) ClassifyParam(_ Target, ty Type, _ CallState) ParamPlan {
+	base := ParamPlan{Size: ty.Size, Align: max(ty.Align, 1)}
+	if ty.Size <= 8 {
+		base.Kind = PassCoerce
+		base.CoerceTypes = []CoerceType{avrSmallCoerce(ty.Size)}
+		base.CoerceOffsets = []int64{0}
+		return base
+	}
+	base.Kind = PassByVal
+	return base
+}

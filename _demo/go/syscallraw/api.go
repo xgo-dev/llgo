@@ -1,10 +1,8 @@
 package main
 
 import (
+	"fmt"
 	"syscall"
-	"unsafe"
-
-	"github.com/goplus/lib/c"
 )
 
 func printSyscallError(prefix string, err error) {
@@ -12,20 +10,20 @@ func printSyscallError(prefix string, err error) {
 		return
 	}
 	if errno, ok := err.(syscall.Errno); ok {
-		c.Printf(c.Str("%s: errno=%d\n"), c.AllocaCStr(prefix), errno)
+		fmt.Printf("%s: errno=%d\n", prefix, errno)
 		return
 	}
-	c.Printf(c.Str("%s: error\n"), c.AllocaCStr(prefix))
+	fmt.Printf("%s: error\n", prefix)
 }
 
 // Preserve the portable syscall wrapper calls next to the raw syscall owner.
 // On Windows /etc/hosts is expected to take the original error path.
 func verifySyscallAPI() {
-	c.Printf(c.Str("pid=%d\n"), syscall.Getpid())
+	fmt.Printf("pid=%d\n", syscall.Getpid())
 	if workingDirectory, err := syscall.Getwd(); err != nil {
 		printSyscallError("getwd", err)
 	} else {
-		c.Printf(c.Str("cwd=%s\n"), c.AllocaCStr(workingDirectory))
+		fmt.Printf("cwd=%s\n", workingDirectory)
 	}
 
 	fd, err := syscall.Open("/etc/hosts", 0, 0)
@@ -41,8 +39,8 @@ func verifySyscallAPI() {
 		printSyscallError("read /etc/hosts", err)
 		return
 	}
-	c.Printf(c.Str("read=%d\n"), count)
+	fmt.Printf("read=%d\n", count)
 	if count > 0 {
-		c.Printf(c.Str("head: %.*s\n"), count, (*c.Char)(unsafe.Pointer(&buffer[0])))
+		fmt.Printf("head: %s\n", string(buffer[:count]))
 	}
 }

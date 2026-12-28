@@ -57,11 +57,13 @@ type arrayKey struct {
 // while deduplicating array and struct records so staticdata, reflectdata, and
 // lower share identical lir.TypeIDs.
 type Mapper struct {
-	Pkg      *goir.Package
-	CGU      *lir.CGU
-	WordSize int64
-	AddrSize int64
-	I64Align int64
+	Pkg       *goir.Package
+	CGU       *lir.CGU
+	WordSize  int64
+	AddrSize  int64
+	I64Align  int64
+	WordAlign int64
+	PtrAlign  int64
 
 	VoidT          lir.TypeID
 	I1T            lir.TypeID
@@ -82,6 +84,9 @@ type Mapper struct {
 	MapAccess2RetT lir.TypeID
 
 	IfaceDataFieldIdx int
+	StrLenFieldIdx    int
+	SliceLenFieldIdx  int
+	SliceCapFieldIdx  int
 
 	memCache           map[goir.TypeID]lir.TypeID
 	ssaCache           map[goir.TypeID]lir.TypeID
@@ -99,7 +104,11 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 	i64Align := ws
 	if spec != nil && spec.Info().I64Align > 0 {
 		i64Align = spec.Info().I64Align
+	} else if as == 2 {
+		i64Align = 1
 	}
+	wordAlign := min(ws, i64Align)
+	ptrAlign := min(as, i64Align)
 
 	m := &Mapper{
 		Pkg:                pkg,
@@ -107,6 +116,8 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 		WordSize:           ws,
 		AddrSize:           as,
 		I64Align:           i64Align,
+		WordAlign:          wordAlign,
+		PtrAlign:           ptrAlign,
 		memCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
 		ssaCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
 		arrayCache:         make(map[arrayKey]lir.TypeID),
@@ -118,32 +129,54 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 	m.VoidT = cgu.AddType(lir.PhysVoid, 0, 1)
 	m.I1T = cgu.AddType(lir.PhysI1, 1, 1)
 	m.I8T = cgu.AddType(lir.PhysI8, 1, 1)
-	m.I16T = cgu.AddType(lir.PhysI16, 2, 2)
-	m.I32T = cgu.AddType(lir.PhysI32, 4, 4)
+	m.I16T = cgu.AddType(lir.PhysI16, 2, min(2, i64Align))
+	m.I32T = cgu.AddType(lir.PhysI32, 4, min(4, i64Align))
 	m.I64T = cgu.AddType(lir.PhysI64, 8, i64Align)
-	m.F32T = cgu.AddType(lir.PhysF32, 4, 4)
+	m.F32T = cgu.AddType(lir.PhysF32, 4, min(4, i64Align))
 	m.F64T = cgu.AddType(lir.PhysF64, 8, i64Align)
-	m.PtrT = cgu.AddType(lir.PhysPtr, as, as)
+	m.PtrT = cgu.AddType(lir.PhysPtr, as, ptrAlign)
 	if ws == 8 {
 		m.WordT = m.I64T
 	} else {
 		m.WordT = m.I32T
 	}
-	if ws == 8 && as == 4 {
+	switch {
+	case ws == 8 && as == 4:
 		// Official Go Wasm32 model: 8-byte Go pointer slot storing 4-byte address + 4B pad.
 		m.GoPtrMemT = cgu.AddStructType(8, 8, false, m.PtrT, m.I32T)
 		m.IfaceHdrT = cgu.AddStructType(16, 8, false, m.PtrT, m.I32T, m.PtrT, m.I32T)
 		m.IfaceDataFieldIdx = 2
-	} else {
+		m.StrHdrT = cgu.AddStructType(2*ws, wordAlign, false, m.PtrT, m.WordT)
+		m.SliceHdrT = cgu.AddStructType(3*ws, wordAlign, false, m.PtrT, m.WordT, m.WordT)
+		m.StrLenFieldIdx = 1
+		m.SliceLenFieldIdx = 1
+		m.SliceCapFieldIdx = 2
+	case ws == 4 && as == 2:
+		// 16-bit AVR with Go-spec 32-bit int/uint/word (ws=4, as=2, i64Align=1):
+		// Go pointer slots occupy 4 bytes ({ptr, i16}) so memory layouts and
+		// runtime headers match Go's 32-bit word size while preserving 16-bit
+		// physical addresses.
+		m.GoPtrMemT = cgu.AddStructType(4, wordAlign, false, m.PtrT, m.I16T)
+		m.IfaceHdrT = cgu.AddStructType(8, wordAlign, false, m.PtrT, m.I16T, m.PtrT, m.I16T)
+		m.IfaceDataFieldIdx = 2
+		m.StrHdrT = cgu.AddStructType(8, wordAlign, false, m.PtrT, m.I16T, m.WordT)
+		m.SliceHdrT = cgu.AddStructType(12, wordAlign, false, m.PtrT, m.I16T, m.WordT, m.WordT)
+		m.StrLenFieldIdx = 2
+		m.SliceLenFieldIdx = 2
+		m.SliceCapFieldIdx = 3
+	default:
 		m.GoPtrMemT = m.PtrT
-		m.IfaceHdrT = cgu.AddStructType(2*ws, ws, false, m.PtrT, m.PtrT)
+		m.IfaceHdrT = cgu.AddStructType(2*ws, wordAlign, false, m.PtrT, m.PtrT)
 		m.IfaceDataFieldIdx = 1
+		m.StrHdrT = cgu.AddStructType(2*ws, wordAlign, false, m.PtrT, m.WordT)
+		m.SliceHdrT = cgu.AddStructType(3*ws, wordAlign, false, m.PtrT, m.WordT, m.WordT)
+		m.StrLenFieldIdx = 1
+		m.SliceLenFieldIdx = 1
+		m.SliceCapFieldIdx = 2
 	}
-	m.StrHdrT = cgu.AddStructType(2*ws, ws, false, m.PtrT, m.WordT)
-	m.SliceHdrT = cgu.AddStructType(3*ws, ws, false, m.PtrT, m.WordT, m.WordT)
-	m.Complex64T = cgu.AddStructType(8, 4, false, m.F32T, m.F32T)
+	m.Complex64T = cgu.AddStructType(8, min(4, i64Align), false, m.F32T, m.F32T)
 	m.Complex128T = cgu.AddStructType(16, i64Align, false, m.F64T, m.F64T)
-	m.MapAccess2RetT = cgu.AddStructType(AlignUp(as+1, as), as, false, m.PtrT, m.I1T)
+	m.MapAccess2RetT = cgu.AddStructType(AlignUp(as+1, ptrAlign), ptrAlign, false, m.PtrT, m.I1T)
 	return m
 }
 
@@ -234,6 +267,69 @@ func IntSignForGoIR(k goir.TypeKind) lir.IntSign {
 // index map populated by LowerMemType for struct type tid.
 func (m *Mapper) StructPhysFieldIndices(tid goir.TypeID) []int {
 	return m.structPhysFieldIdx[tid]
+}
+
+// DirectIfaceLeafPath returns the physical OpSelectN / OpInsertValue index path
+// from an SSA value of direct-iface type t to its sole PhysPtr leaf.
+// Primitive single-pointer kinds return (nil, true) because their SSA type is
+// already bare PhysPtr.
+func (m *Mapper) DirectIfaceLeafPath(t goir.Type) ([]int, bool) {
+	if !goir.IsDirectIface(t) {
+		return nil, false
+	}
+	if goir.IsSingleGoPtrKind(t) {
+		return nil, true
+	}
+	switch t.Kind() {
+	case goir.TypeArray:
+		elem := t.Elem()
+		if goir.IsSingleGoPtrKind(elem) {
+			if m.GoPtrMemT != m.PtrT {
+				return []int{0, 0}, true
+			}
+			return []int{0}, true
+		}
+		sub, ok := m.DirectIfaceLeafPath(elem)
+		if !ok {
+			return nil, false
+		}
+		path := make([]int, 1+len(sub))
+		path[0] = 0
+		copy(path[1:], sub)
+		return path, true
+	case goir.TypeStruct:
+		if _, err := m.LowerMemType(t.ID()); err != nil {
+			return nil, false
+		}
+		physIdx := m.StructPhysFieldIndices(t.ID())
+		for i := range t.NumFields() {
+			ft := t.FieldType(i)
+			if ft.Size() == 0 {
+				continue
+			}
+			fPhys := i
+			if i < len(physIdx) {
+				fPhys = physIdx[i]
+			}
+			if goir.IsSingleGoPtrKind(ft) {
+				if m.GoPtrMemT != m.PtrT {
+					return []int{fPhys, 0}, true
+				}
+				return []int{fPhys}, true
+			}
+			sub, ok := m.DirectIfaceLeafPath(ft)
+			if !ok {
+				return nil, false
+			}
+			path := make([]int, 1+len(sub))
+			path[0] = fPhys
+			copy(path[1:], sub)
+			return path, true
+		}
+		return nil, false
+	default:
+		return nil, false
+	}
 }
 
 // LowerMemType lowers a GoIR type to its physical in-memory layout type.

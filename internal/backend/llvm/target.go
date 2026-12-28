@@ -26,6 +26,7 @@ const (
 	dlWasm64Emsc   = "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-f128:64-n32:64-S128-ni:1:10:20"
 	dlThumb        = "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
 	dlRISCV32      = "e-m:e-p:32:32-i64:64-n32-S128"
+	dlAVR          = "e-P1-p:16:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16-a:8"
 	dlGenericLE64  = "e-m:e-p:64:64-i64:64-n32:64-S128"
 	dlGenericLE32  = "e-m:e-p:32:32-i64:64-n32-S128"
 )
@@ -34,7 +35,8 @@ type resolvedTarget struct {
 	triple             string
 	dataLayout         string
 	addrSize           int64
-	addrIntType        string // "i64" or "i32"
+	addrIntType        string // "i64", "i32", or "i16"
+	progAddrSpace      int    // non-zero for Harvard program address space (e.g. 1 for AVR program memory)
 	isMachO            bool
 	isELF              bool
 	isCOFF             bool
@@ -51,7 +53,7 @@ type resolvedTarget struct {
 }
 
 func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
-	if addrSize != 4 && addrSize != 8 {
+	if addrSize != 2 && addrSize != 4 && addrSize != 8 {
 		return resolvedTarget{}, fmt.Errorf("llvm: unsupported CGU AddrSize %d", addrSize)
 	}
 	if spec != nil && spec.PtrSize() != 0 && spec.PtrSize() != addrSize {
@@ -71,8 +73,11 @@ func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
 		addrSize:    addrSize,
 		addrIntType: "i64",
 	}
-	if addrSize == 4 {
+	switch addrSize {
+	case 4:
 		rt.addrIntType = "i32"
+	case 2:
+		rt.addrIntType = "i16"
 	}
 
 	if spec != nil {
@@ -105,6 +110,9 @@ func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
 	}
 	rt.isAArch64 = archPrefix == "arm64" || archPrefix == "arm64e" || archPrefix == "arm64_32" ||
 		archPrefix == "aarch64" || archPrefix == "aarch64_be"
+	if archPrefix == "avr" {
+		rt.progAddrSpace = 1
+	}
 
 	if rt.cpu == "" && rt.isMachO && rt.isAArch64 &&
 		(strings.Contains(lt, "macosx") || strings.Contains(lt, "darwin")) {
@@ -212,8 +220,14 @@ func resolveDataLayout(triple string, addrSize int64) string {
 
 	case arch == "riscv64":
 		return dlLinuxRISCV64
+
+	case arch == "avr":
+		return dlAVR
 	}
 
+	if addrSize == 2 {
+		return dlAVR
+	}
 	if addrSize == 4 {
 		return dlGenericLE32
 	}
