@@ -58,8 +58,7 @@ type llgoUnwindException struct {
 	targetDepth      uint32
 	atOutermost      uint32
 	coroPause        uint32
-	isFault          uint32  // 1 = raised by synchronous hardware fault (SetPanicOnFault)
-	faultLeafPC      uintptr // non-zero faultPC+4 for genuinely frameless arm64 leaf faults
+	isFault          uint32 // 1 = raised by synchronous hardware fault (SetPanicOnFault)
 }
 
 // llgoEHSlot fits strictly inside the lowered 64-byte stack-allocated eh_slot.
@@ -107,14 +106,6 @@ func ehIsGoException(raw unsafe.Pointer) bool {
 //go:nosplit
 func ehIsFaultException(raw unsafe.Pointer) bool {
 	return ehIsGoException(raw) && (*llgoUnwindException)(raw).isFault != 0
-}
-
-//go:nosplit
-func ehFaultLeafPC(raw unsafe.Pointer) uintptr {
-	if !ehIsGoException(raw) {
-		return 0
-	}
-	return (*llgoUnwindException)(raw).faultLeafPC
 }
 
 //go:nosplit

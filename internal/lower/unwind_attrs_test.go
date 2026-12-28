@@ -521,4 +521,60 @@ func TestDualBodyDollarSBResumeUsesOwnerMayPanicAndRuntimeUWTableAsync(t *testin
 	if !strings.Contains(rtIR, "uwtable(async)") {
 		t.Fatalf("runtime.memequal IR missing uwtable(async):\n%s", rtIR)
 	}
+
+	// 3. Renamed defer-unwind resume (main.F$deferUnwind$c1$resume) colliding
+	//    with unmarked user main.F$deferUnwind$resume must be classified by
+	//    recorded owner provenance as ehWrapKindDeferUnwind (kind=1).
+	uPkg := goir.NewPackage("main", 8, 8)
+	uUptrT := uPkg.AddBasicType(goir.TypeUnsafePtr)
+	uI32T := uPkg.AddBasicType(goir.TypeInt32)
+	uVoidSig := uPkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	uResSig := uPkg.AddFuncType([]goir.TypeID{uUptrT, uUptrT, uUptrT}, []goir.TypeID{uI32T}, directive.CallConvGo, false)
+
+	fbUserColl := uPkg.NewFuncBuilder("main.F$deferUnwind$resume", uVoidSig)
+	fbUserColl.NewBlock().Set(goir.Ret())
+	uPkg.AddFunc(fbUserColl)
+
+	fbOwnerUnw := uPkg.NewFuncBuilder("main.F$deferUnwind", uVoidSig)
+	fbOwnerUnw.SetPolicy(goir.PolicyWrapper | goir.PolicyNoInline)
+	fbOwnerUnw.NewBlock().Set(goir.Ret())
+	uPkg.AddFunc(fbOwnerUnw)
+
+	fbRenamedRes := uPkg.NewFuncBuilder("main.F$deferUnwind$c1$resume", uResSig)
+	fbRenamedRes.SetPolicy(goir.PolicyWrapper | goir.PolicyNoInline | goir.PolicyCoroResume)
+	rb := fbRenamedRes.NewBlock()
+	rb.Set(goir.Ret(rb.AddConstInt(uI32T, 0).ID()))
+	uPkg.AddFunc(fbRenamedRes)
+	uPkg.SetCoroFrameMeta("main.F$deferUnwind", goir.CoroFrameMeta{
+		OrigSym:   "main.F$deferUnwind",
+		ResumeSym: "main.F$deferUnwind$c1$resume",
+		Size:      64,
+	})
+	uPkg.Freeze()
+
+	uCGU, err := lower.Run(uPkg, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(renamed deferUnwind): %v", err)
+	}
+	ehEnterWrapKind := func(fn *lir.Func) int64 {
+		for bi := range fn.NumBlocks() {
+			b := fn.Block(ssa.BlockID(bi))
+			for vi := range b.NumValues() {
+				v := fn.Value(b.ValueID(vi))
+				if v.Op == lir.OpCall && v.AuxSym == "runtime.ehEnterWrap" && v.NumArgs() >= 1 {
+					return v.Arg(0).AuxInt
+				}
+			}
+		}
+		return 0
+	}
+	if got := ehEnterWrapKind(uCGU.Func("main.F$deferUnwind$c1$resume")); got != 1 {
+		t.Fatalf("main.F$deferUnwind$c1$resume ehEnterWrap kind = %d, want 1 (ehWrapKindDeferUnwind)", got)
+	}
+	if got := uCGU.Func("main.F$deferUnwind$c1$resume").Spec.OwnerSym; got != "main.F$deferUnwind" {
+		t.Fatalf("main.F$deferUnwind$c1$resume OwnerSym = %q, want main.F$deferUnwind", got)
+	}
+	if got := ehEnterWrapKind(uCGU.Func("main.F$deferUnwind$resume")); got != 0 {
+		t.Fatalf("unmarked user main.F$deferUnwind$resume got ehEnterWrap kind = %d, want 0", got)
+	}
 }

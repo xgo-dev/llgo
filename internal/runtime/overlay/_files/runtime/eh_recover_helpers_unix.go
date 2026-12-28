@@ -27,7 +27,7 @@ func ehIsCoroRecoverWrapName(p *byte, n int) bool {
 //go:nowritebarrier
 func ehEnterWrap(kind uint32) uint32 {
 	mp := gTLS.m
-	if mp == nil || (mp.ehSlot == nil && kind != ehWrapKindSingleBody) {
+	if mp == nil || (mp.ehSlot == nil && kind != ehWrapKindSingleBody && kind != ehWrapKindDeferUnwind) {
 		return ehWrapNoTok
 	}
 	myFP := uintptr(ehLLVMFrameAddress(0))

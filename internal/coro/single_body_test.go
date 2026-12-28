@@ -347,3 +347,127 @@ func TestUnmarkedUserDeferUnwindOmitsDeferUnwindFrameFlag(t *testing.T) {
 		t.Fatal("synthesized PolicyWrapper Real$deferUnwind must receive FrameHeaderFlagDeferUnwind")
 	}
 }
+
+// TestAllocateResumeSymDeterministicIdempotentAndGlobalSafe verifies that
+// FrameAnalyzer.Analyze and LowerInto allocate identical, deterministic,
+// order-independent resume symbols across:
+//  1. repeated Analyze(F) calls (strict idempotence),
+//  2. colliding F and F$c1 analyzed in either order,
+//  3. a //go:linkname global occupying F$sb$resume in LLVM's shared namespace,
+//  4. a colliding F$deferUnwind$resume forcing F$deferUnwind$c1$resume.
+func TestAllocateResumeSymDeterministicIdempotentAndGlobalSafe(t *testing.T) {
+	pkg := goir.NewPackage("example.com/detres", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	sig := pkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	suspSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	suspSym := pkg.AddSymbol("example.com/detres.park")
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/detres.park", suspSig))
+
+	// Global data symbol colliding directly with F's default single-body resume.
+	pkg.AddGlobal(goir.Global{Sym: "example.com/detres.F$sb$resume", TypeID: i64T})
+	// Colliding user function occupying U$deferUnwind$resume.
+	fbColl := pkg.NewFuncBuilder("example.com/detres.U$deferUnwind$resume", suspSig)
+	fbColl.NewBlock().Set(goir.Ret())
+	pkg.AddFunc(fbColl)
+
+	addSingleBody := func(sym string, pol goir.FuncPolicy) {
+		fb := pkg.NewFuncBuilder(sym, sig)
+		if pol != 0 {
+			fb.SetPolicy(pol)
+		}
+		b0 := fb.NewBlock()
+		acc := fb.Param(0)
+		m := fb.InitMem()
+		for range 36 {
+			c1 := b0.AddConstInt(i64T, 1).ID()
+			acc = b0.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, acc, c1).ID()
+		}
+		_, mv := b0.AddMemOp(goir.OpCall, m, 0, suspSym, 0, nil)
+		_ = mv
+		b0.Set(goir.Ret(acc))
+		pkg.AddFunc(fb)
+	}
+	addSingleBody("example.com/detres.F", 0)
+	addSingleBody("example.com/detres.F$c1", 0)
+
+	// Synthesized defer-unwind helper colliding with U$deferUnwind$resume
+	// (2 suspend calls so it is not elided as tail-passthrough).
+	fbUnw := pkg.NewFuncBuilder("example.com/detres.U$deferUnwind", suspSig)
+	fbUnw.SetPolicy(goir.PolicyWrapper | goir.PolicyNoInline)
+	ub := fbUnw.NewBlock()
+	_, mUnw := ub.AddMemOp(goir.OpCall, fbUnw.InitMem(), 0, suspSym, 0, nil)
+	_, _ = ub.AddMemOp(goir.OpCall, mUnw.ID(), 0, suspSym, 0, nil)
+	ub.Set(goir.Ret())
+	pkg.AddFunc(fbUnw)
+	pkg.Freeze()
+
+	facts := makeFacts("example.com/detres",
+		goir.FuncSummary{Sym: "example.com/detres.park", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/detres.F", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/detres.F$c1", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/detres.U$deferUnwind", LocalSuspend: true},
+	)
+	opts := coro.Options{Mode: coro.ModeStackless}
+
+	// Order A: F twice, then F$c1, then U$deferUnwind.
+	faA := coro.NewFrameAnalyzer(pkg, facts, opts)
+	fA1, err := faA.Analyze(pkg.Func("example.com/detres.F"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fA2, err := faA.Analyze(pkg.Func("example.com/detres.F"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fA1 == nil || fA2 == nil || fA1.ResumeSym() != fA2.ResumeSym() {
+		t.Fatalf("Analyze(F) not idempotent: %v vs %v", fA1, fA2)
+	}
+	if fA1.ResumeSym() != "example.com/detres.F$c2$sb$resume" {
+		t.Fatalf("F ResumeSym = %q, want example.com/detres.F$c2$sb$resume (skipping global F$sb$resume and owner F$c1)", fA1.ResumeSym())
+	}
+	fc1A, err := faA.Analyze(pkg.Func("example.com/detres.F$c1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fc1A == nil || fc1A.ResumeSym() != "example.com/detres.F$c1$sb$resume" {
+		t.Fatalf("F$c1 ResumeSym = %v, want example.com/detres.F$c1$sb$resume", fc1A)
+	}
+	unwA, err := faA.Analyze(pkg.Func("example.com/detres.U$deferUnwind"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unwA == nil || unwA.ResumeSym() != "example.com/detres.U$deferUnwind$c1$resume" {
+		t.Fatalf("U$deferUnwind ResumeSym = %v, want example.com/detres.U$deferUnwind$c1$resume", unwA)
+	}
+
+	// Order B: reverse order (F$c1 first, then F) must return identical symbols.
+	faB := coro.NewFrameAnalyzer(pkg, facts, opts)
+	fc1B, err := faB.Analyze(pkg.Func("example.com/detres.F$c1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fB, err := faB.Analyze(pkg.Func("example.com/detres.F"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fB.ResumeSym() != fA1.ResumeSym() || fc1B.ResumeSym() != fc1A.ResumeSym() {
+		t.Fatalf("order-dependent ResumeSym: orderA=(%q,%q) orderB=(%q,%q)",
+			fA1.ResumeSym(), fc1A.ResumeSym(), fB.ResumeSym(), fc1B.ResumeSym())
+	}
+
+	// Lower must match FrameAnalyzer byte-for-byte with zero AddFunc collisions.
+	out, err := coro.Lower(pkg, facts, opts)
+	if err != nil {
+		t.Fatalf("coro.Lower: %v", err)
+	}
+	for _, want := range []struct{ owner, res string }{
+		{"example.com/detres.F", fA1.ResumeSym()},
+		{"example.com/detres.F$c1", fc1A.ResumeSym()},
+		{"example.com/detres.U$deferUnwind", unwA.ResumeSym()},
+	} {
+		meta, ok := out.CoroFrameMeta(want.owner)
+		if !ok || meta.ResumeSym != want.res || !out.Func(want.res).Valid() {
+			t.Fatalf("Lower mismatch for %s: meta=(%+v, ok=%v), want ResumeSym=%q", want.owner, meta, ok, want.res)
+		}
+	}
+}

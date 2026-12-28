@@ -115,16 +115,22 @@ func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 
 	if GOARCH == "arm64" {
 		// Linux arm64 ucontext_t: uc_mcontext (sigcontext) @ 176:
-		// fault_address@176, regs[0]@184, regs[1]@192, fp(x29)@416, lr(x30)@424, sp@432, pc@440
-		// Leave x30 (lr) untouched; rtPanicFault classifies framed vs leaf
-		// safely in normal execution context via PCLN / _Unwind_FindEnclosingFunction.
+		// fault_address@176, regs[0]@184, regs[1]@192, regs[2]@200, fp@416, lr@424, sp@432, pc@440
+		// Redirect to the DWARF-CFI arm64 fault trampoline with x0=faultAddr,
+		// x1=faultPC, x2=rtPanicFault, leaving x19..x30, d8..d15, and sp intact.
+		trampPC := rtFaultArm64TrampolineCodePtr()
+		if trampPC == 0 {
+			rtLinuxFallbackFatal(sig, info, uctx)
+			return
+		}
 		if faultAddr == 0 {
 			faultAddr = uintptr(*(*uint64)(unsafe.Add(uctx, 176)))
 		}
 		pc := uintptr(*(*uint64)(unsafe.Add(uctx, 440)))
 		*(*uint64)(unsafe.Add(uctx, 184)) = uint64(faultAddr) // x0 = faultAddr
 		*(*uint64)(unsafe.Add(uctx, 192)) = uint64(pc)        // x1 = faultPC
-		*(*uint64)(unsafe.Add(uctx, 440)) = uint64(panicPC)   // pc = rtPanicFault
+		*(*uint64)(unsafe.Add(uctx, 200)) = uint64(panicPC)   // x2 = rtPanicFault
+		*(*uint64)(unsafe.Add(uctx, 440)) = uint64(trampPC)   // pc = rtArm64FaultTrampoline
 		return
 	}
 

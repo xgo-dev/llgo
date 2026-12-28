@@ -179,18 +179,6 @@ func ehWinIsCoroDeferUnwind(p *byte, n int) bool {
 }
 
 //go:nosplit
-func ehWinIsReflectWrapper(p *byte, n int) bool {
-	// Compiler-lowered reflect/runtime bridges push verified ehEnterWrap marks;
-	// only raw asm stubs use name match.
-	return ehWinEquals(p, n, "reflect.makeFuncStub") ||
-		ehWinEquals(p, n, "reflect.methodValueCall") ||
-		ehWinEquals(p, n, "runtime.rtWin64CallDefault") ||
-		ehWinEquals(p, n, "runtime.rtWin64CallSRet") ||
-		ehWinEquals(p, n, "runtime.rtWin64CallFloat3") ||
-		ehWinEquals(p, n, "runtime.rtWin64CallFloat4")
-}
-
-//go:nosplit
 func ehWinRttiThunkMatches(wName *byte, wn int, cName *byte, cn int) bool {
 	const rttiPrefix = "rtti.thunk."
 	if !ehWinHasPrefix(wName, wn, rttiPrefix) || cName == nil || cn == 0 {
@@ -318,13 +306,12 @@ func ehWinIsTransparent(wName *byte, wn int, cName *byte, cn int) bool {
 		return ehWinEquals(cName, cn, "runtime.rtReflectMakeFuncCall")
 	}
 	// Compiler-synthesized wrappers ($defer, $dwrap, $mval, $expr, $deferUnwind,
-	// $resumeUnwind, .$deferChain, rtti.promoted.*) carry positive compiler
-	// provenance (mp.ehWrap via ehEnterWrap and PCLN FlagWrapper) checked
-	// before this fallback. Only raw asm reflect stubs and RTTI method thunks
-	// use name fallback.
-	if ehWinIsReflectWrapper(wName, wn) {
-		return true
-	}
+	// $resumeUnwind, .$deferChain, rtti.promoted.*) and reflect.makeFuncStub /
+	// reflect.methodValueCall carry verified mp.ehWrap / PCLN FlagWrapper
+	// provenance checked before this fallback. Never match normalized PCLN
+	// display names like "reflect.makeFuncStub" here (which would alias a user
+	// //go:linkname reflect.makeFuncStub$sb$resume). Only RTTI method thunks
+	// use callee-verified name fallback.
 	if ehWinRttiThunkMatches(wName, wn, cName, cn) {
 		return true
 	}
@@ -387,7 +374,7 @@ func ehWinIsCoroRecoverWrap(p *byte, n int) bool {
 //go:nowritebarrier
 func ehEnterWrap(kind uint32) uint32 {
 	mp := gTLS.m
-	if mp == nil || (mp.ehSlot == nil && kind != ehWrapKindSingleBody) {
+	if mp == nil || (mp.ehSlot == nil && kind != ehWrapKindSingleBody && kind != ehWrapKindDeferUnwind) {
 		return ehWrapNoTok
 	}
 	return ehWrapPushFP(mp, ehWinCallerEstablisher(), kind)

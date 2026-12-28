@@ -10,26 +10,13 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// maxSlotDeriveDepth bounds the OpFieldPtr/OpGEP/OpBitCast pointer-provenance
-// chain walked when checking whether a memory op targets a defer-live slot.
 const maxSlotDeriveDepth = 8
 
-// isCoroResumeFunc reports whether fn is a Stage 5 compiler-synthesized
-// $resume / $sb$resume companion (positive compiler provenance, never matching
-// user functions that happen to be //go:linkname'd with a "$resume" suffix).
-func isCoroResumeFunc(_ *goir.Package, fn goir.Func) bool {
-	return fn.IsCoroResume()
-}
+func isCoroResumeFunc(_ *goir.Package, fn goir.Func) bool       { return fn.IsCoroResume() }
+func isCoroResumeUnwindFunc(_ *goir.Package, fn goir.Func) bool { return fn.IsCoroResumeUnwind() }
 
-// isCoroResumeUnwindFunc reports whether fn is a Stage 5 compiler-synthesized
-// $resumeUnwind companion (positive compiler provenance).
-func isCoroResumeUnwindFunc(_ *goir.Package, fn goir.Func) bool {
-	return fn.IsCoroResumeUnwind()
-}
-
-// applyResumeFuncAttrs configures linkage, visibility, and cold/size
-// optimization attributes for init functions, synthesized coroutine helpers
-// ($resume, $deferUnwind, $resumeUnwind), and cold normal functions.
+// applyResumeFuncAttrs configures linkage, visibility, and cold/size attrs
+// for init functions, synthesized coro helpers, and cold normal functions.
 func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 	sym := fn.Sym()
 	if fn.IsDefined() && rtcontract.HasAttr(sym, rtcontract.AttrStackRealign) {
@@ -232,16 +219,27 @@ func resolveCoroOwnerMeta(pkg *goir.Package, resumeSym string) (string, goir.Cor
 	return trimResumeSuffix(resumeSym), goir.CoroFrameMeta{}, false
 }
 
-func isCoroDeferUnwindFunc(fn goir.Func) bool {
+func isCoroDeferUnwindFunc(pkg *goir.Package, fn goir.Func) bool {
 	if !fn.IsWrapper() {
 		return false
 	}
 	sym := fn.Sym()
-	return strings.HasSuffix(sym, "$deferUnwind") ||
+	if strings.HasSuffix(sym, "$deferUnwind") ||
 		(strings.HasSuffix(sym, "$resumeUnwind") && fn.IsCoroResumeUnwind()) ||
-		(strings.HasSuffix(sym, "$deferUnwind$resume") && fn.IsCoroResume()) ||
-		strings.HasSuffix(sym, ".$deferChain") ||
-		(strings.HasSuffix(sym, ".$deferChain$resume") && fn.IsCoroResume())
+		strings.HasSuffix(sym, ".$deferChain") {
+		return true
+	}
+	if fn.IsCoroResume() {
+		if origSym, _, ok := resolveCoroOwnerMeta(pkg, sym); ok && pkg != nil {
+			if ownerFn := pkg.Func(origSym); ownerFn.Valid() && ownerFn.IsWrapper() &&
+				(strings.HasSuffix(origSym, "$deferUnwind") || strings.HasSuffix(origSym, ".$deferChain")) {
+				return true
+			}
+		}
+		return strings.HasSuffix(sym, "$deferUnwind$resume") ||
+			strings.HasSuffix(sym, ".$deferChain$resume")
+	}
+	return false
 }
 
 func isRecoverOnlyDeferThunk(fn goir.Func) bool {
@@ -320,11 +318,10 @@ func (fl *funcLowerer) ehWrapKind() int64 {
 	if pkgPath == "runtime" {
 		return 0
 	}
-	if isCoroDeferUnwindFunc(fl.goFn) {
+	if isCoroDeferUnwindFunc(fl.pl.pkg, fl.goFn) {
 		return ehWrapKindDeferUnwind
 	}
-	// Require positive compiler provenance (goir.PolicyWrapper or lir.AttrWrapper)
-	// so unmarked //go:linkname user functions (e.g. main.Fake$expr) stay opaque.
+	// Require positive compiler provenance (goir.PolicyWrapper or lir.AttrWrapper).
 	if !fl.goFn.IsWrapper() && !fl.lirFn.Spec.HasAttr(lir.AttrWrapper) {
 		return 0
 	}

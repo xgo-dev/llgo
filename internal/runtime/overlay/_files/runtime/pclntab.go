@@ -433,7 +433,7 @@ func rtIsSkipLogicalFunc(name string) bool {
 	switch name {
 	case "runtime.rtRuntimeErrorPanic", "runtime.rtRangeFuncPanic", "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds", "runtime.panicdivide", "runtime.panicshift",
 		"runtime.panicSliceConvert", "runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr", "runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr",
-		"runtime.ehBacktrace", "runtime.ehBacktraceCallback", "runtime.ehRaisePanicVal", "runtime.ehRaiseFaultVal", "runtime.rtPanicFault", "runtime.rtCapturePanicStack", "__llgo_rt_capture_panic_stack",
+		"runtime.ehBacktrace", "runtime.ehBacktraceCallback", "runtime.ehRaisePanicVal", "runtime.ehRaiseFaultVal", "runtime.rtPanicFault", "runtime.rtArm64FaultTrampoline", "runtime.rtCapturePanicStack", "__llgo_rt_capture_panic_stack",
 		"runtime.panicDeferResume", "runtime.ehDrivePanicDeferChild", "runtime.goexitDeferResume",
 		"runtime.rtCallResume":
 		return true
@@ -441,9 +441,7 @@ func rtIsSkipLogicalFunc(name string) bool {
 	n := len(name)
 	return (n > 12 && name[n-12:] == "$deferUnwind") ||
 		(n > 13 && name[n-13:] == "$resumeUnwind") ||
-		(n > 19 && name[n-19:] == "$deferUnwind$resume") ||
-		(n > 12 && name[n-12:] == ".$deferChain") ||
-		(n > 19 && name[n-19:] == ".$deferChain$resume")
+		(n > 19 && name[n-19:] == "$deferUnwind$resume")
 }
 
 func rtPCLNFileLineForPC(pc uintptr) (file string, line int) {

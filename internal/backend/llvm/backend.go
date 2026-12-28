@@ -557,6 +557,9 @@ func (b *Backend) CompileIR(irText string, opts backend.Options) (*backend.Compi
 	if err != nil {
 		return nil, err
 	}
+	if opts.AsyncUnwind {
+		irText = applyAsyncUnwindToIR(irText, rt)
+	}
 
 	out := &backend.CompileOutput{}
 	if opts.EmitIR {

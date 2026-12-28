@@ -641,6 +641,11 @@ func Callers(skip int, pc []uintptr) int {
 				}
 				continue
 			}
+			// Skip module-level DWARF-CFI arm64 fault trampoline unconditionally
+			// across PCLN, -pclntab=none, and stripped -s -w builds.
+			if rtIsFaultTrampolinePC(retPC, entry) {
+				continue
+			}
 			// Fallback when PCLN is absent (-pclntab=none): rtCoroRunInitial and
 			// rtCoroRunResume invoke the producer directly (zero bridge frame) and
 			// carry defer ehCatchGoexit() LSDAs (unique unwind entries that never
@@ -650,11 +655,15 @@ func Callers(skip int, pc []uintptr) int {
 				hitStop = true
 				break
 			}
-			// Skip active physical single-body $sb$resume trampolines via their
+			// Skip active physical single-body $sb$resume trampolines and
+			// compiler-synthesized defer-unwind/.$deferChain frames via their
 			// exact recorded stack FP in O(N + M) total time (works without PCLN
 			// or symbols on Darwin, Linux, and Windows, including stripped -s -w).
-			if i < len(physFPs) && ehWrapCursorKind(mp, &wrapCur, physFPs[i]) == ehWrapKindSingleBody {
-				continue
+			if i < len(physFPs) {
+				wk := ehWrapCursorKind(mp, &wrapCur, physFPs[i])
+				if wk == ehWrapKindSingleBody || wk == ehWrapKindDeferUnwind {
+					continue
+				}
 			}
 			var fallbackName string
 			if fr, _, hit := rtLookupResolvedPC(queryPC, false); hit {

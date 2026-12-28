@@ -90,25 +90,13 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 		fpPtr = &curFPs[0]
 	}
 	// Skip ehBacktraceWithFP (0) and ehInitPanicChainAndTrace (1).
-	prefix := 0
-	if leafPC := ehFaultLeafPC(unsafe.Pointer(ex)); leafPC != 0 {
-		curPCs[0] = leafPC
-		curEntries[0] = 0
-		prefix = 1
+	curN := ehBacktraceWithFP(2, &curPCs[0], &curEntries[0], fpPtr, ehMaxTraceFrames, ehMaxTraceFrames)
+	if curN > ehMaxTraceFrames {
+		curN = ehMaxTraceFrames
 	}
-	var curFPDst *uintptr
-	if fpPtr != nil {
-		curFPDst = &curFPs[prefix]
+	if fpPtr != nil && curN > 0 {
+		curN = ehFilterSingleBodyPCs(mp, &curPCs[0], &curEntries[0], fpPtr, curN)
 	}
-	curCap := ehMaxTraceFrames - prefix
-	curN := ehBacktraceWithFP(2, &curPCs[prefix], &curEntries[prefix], curFPDst, curCap, curCap)
-	if curN > curCap {
-		curN = curCap
-	}
-	if curFPDst != nil && curN > 0 {
-		curN = ehFilterSingleBodyPCs(mp, &curPCs[prefix], &curEntries[prefix], curFPDst, curN)
-	}
-	curN += prefix
 	if prevEx == nil || prevEx.trace == nil || prevEx.trace.n <= 0 {
 		for i := 0; i < curN; i++ {
 			tr.pcs[i] = curPCs[i]
@@ -234,8 +222,7 @@ func ehBufHasSuffix(buf *[ehStrBufCap]byte, n int, suffix string) bool {
 func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 	if ehBufHasSuffix(buf, n, "$sb$resume") ||
 		ehBufHasSuffix(buf, n, "$deferUnwind") || ehBufHasSuffix(buf, n, "$resumeUnwind") ||
-		ehBufHasSuffix(buf, n, "$deferUnwind$resume") ||
-		ehBufHasSuffix(buf, n, ".$deferChain") || ehBufHasSuffix(buf, n, ".$deferChain$resume") {
+		ehBufHasSuffix(buf, n, "$deferUnwind$resume") {
 		return true
 	}
 	if printed == 0 && ehBufEquals(buf, n, "runtime.gopanic") {
@@ -253,6 +240,7 @@ func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 		ehBufEquals(buf, n, "runtime.ehDrivePanicDeferChild") ||
 		ehBufEquals(buf, n, "runtime.goexitDeferResume") ||
 		ehBufEquals(buf, n, "runtime.rtPanicFault") ||
+		ehBufEquals(buf, n, "runtime.rtArm64FaultTrampoline") ||
 		ehBufEquals(buf, n, "runtime.rtCapturePanicStack") ||
 		ehBufEquals(buf, n, "__llgo_rt_capture_panic_stack") ||
 		ehBufEquals(buf, n, "runtime.rtRuntimeErrorPanic") ||
@@ -395,6 +383,9 @@ func ehPrintTrace(tr *ehPanicTrace) {
 		}
 		pe := ehPCLNFindEntryNoAlloc(q)
 		if pe == nil {
+			if rtIsFaultTrampolinePC(rawPC, entry) {
+				continue
+			}
 			if printed > 0 {
 				continue
 			}

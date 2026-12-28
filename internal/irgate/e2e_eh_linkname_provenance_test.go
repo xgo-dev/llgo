@@ -35,6 +35,7 @@ func TestE2E_EHLinknameProvenanceAndCoroOwner(t *testing.T) {
 
 import (
 	"fmt"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -96,6 +97,49 @@ func userFakeDwrap(out *any) {
 	*out = helperIndirectRecover()
 }
 
+//go:linkname userFakeMakeFuncStub reflect.makeFuncStub$sb$resume
+//go:noinline
+func userFakeMakeFuncStub(out *any) {
+	*out = helperIndirectRecover()
+}
+
+//go:linkname userFakeMethodValCall reflect.methodValueCall$sb$resume
+//go:noinline
+func userFakeMethodValCall(out *any) {
+	*out = helperIndirectRecover()
+}
+
+//go:linkname userFakePromoted rtti.promoted.fake
+//go:noinline
+func userFakePromoted(out *any) {
+	*out = helperIndirectRecover()
+}
+
+//go:linkname userFakeDeferChain main.worker.$deferChain
+//go:noinline
+func userFakeDeferChain(callersOut *int, nameOut *string) int {
+	var pcs [32]uintptr
+	n := runtime.Callers(1, pcs[:])
+	*callersOut = n
+	if n > 0 {
+		fr, _ := runtime.CallersFrames(pcs[:1]).Next()
+		*nameOut = fr.Function
+	}
+	return n + 2
+}
+
+//go:noinline
+func userPlainDeferChainControl(callersOut *int, nameOut *string) int {
+	var pcs [32]uintptr
+	n := runtime.Callers(1, pcs[:])
+	*callersOut = n
+	if n > 0 {
+		fr, _ := runtime.CallersFrames(pcs[:1]).Next()
+		*nameOut = fr.Function
+	}
+	return n + 1
+}
+
 type exprRecv struct{ got *any }
 
 //go:noinline
@@ -129,9 +173,12 @@ func testOpaqueFakeWrappersAndRealExpr() {
 	checkOpaque("fakeMvalSB", userFakeMvalSB)
 	checkOpaque("fakeDefer", userFakeDefer)
 	checkOpaque("fakeDwrap", userFakeDwrap)
+	checkOpaque("fakeMakeFuncStub", userFakeMakeFuncStub)
+	checkOpaque("fakeMethodValCall", userFakeMethodValCall)
+	checkOpaque("fakePromoted", userFakePromoted)
 
 	// Positive control: genuine compiler-synthesized method-expression wrapper
-	// carries goir.PolicyWrapper and MUST allow direct recover().
+	// and reflect.MakeFunc direct-defer MUST recover normally.
 	var realGot any
 	func() {
 		defer (exprRecv).Rec(exprRecv{got: &realGot})
@@ -139,6 +186,74 @@ func testOpaqueFakeWrappersAndRealExpr() {
 	}()
 	if realGot != "real-expr-ok" {
 		panic(fmt.Sprintf("real method-expression defer recover got %v, want real-expr-ok", realGot))
+	}
+	var mfGot any
+	mf := reflect.MakeFunc(reflect.TypeOf((func())(nil)), func([]reflect.Value) []reflect.Value {
+		mfGot = recover()
+		return nil
+	}).Interface().(func())
+	func() {
+		defer mf()
+		panic("real-makefunc-ok")
+	}()
+	if mfGot != "real-makefunc-ok" {
+		panic(fmt.Sprintf("real reflect.MakeFunc defer recover got %v, want real-makefunc-ok", mfGot))
+	}
+}
+
+func rangeOne(yield func(int) bool) {
+	yield(1)
+}
+
+var (
+	plainDeferCallersN int
+	rangeDeferCallersN int
+)
+
+//go:noinline
+func recordPlainDeferCallers() {
+	var pcs [32]uintptr
+	plainDeferCallersN = runtime.Callers(1, pcs[:])
+}
+
+//go:noinline
+func recordRangeDeferCallers() {
+	var pcs [32]uintptr
+	rangeDeferCallersN = runtime.Callers(1, pcs[:])
+}
+
+//go:noinline
+func plainDeferHost() {
+	defer recordPlainDeferCallers()
+}
+
+//go:noinline
+func rangeDeferHost() {
+	for range rangeOne {
+		defer recordRangeDeferCallers()
+	}
+}
+
+func testDeferChainProvenance() {
+	// Unmarked user function linknamed "main.worker.$deferChain" MUST stay
+	// visible in runtime.Callers (exact frame count + name).
+	var plainN, fakeN int
+	var plainName, fakeName string
+	_ = userPlainDeferChainControl(&plainN, &plainName)
+	_ = userFakeDeferChain(&fakeN, &fakeName)
+	if fakeN != plainN {
+		panic(fmt.Sprintf("unmarked main.worker.$deferChain dropped from Callers: got=%d != plain=%d", fakeN, plainN))
+	}
+	if plainName == "main.userPlainDeferChainControl" && fakeName != "main.worker.$deferChain" {
+		panic(fmt.Sprintf("unmarked main.worker.$deferChain name = %q, want main.worker.$deferChain", fakeName))
+	}
+	// Positive control: compiler-synthesized range-over-func .$deferChain MUST
+	// remain hidden from runtime.Callers (same frame count as plain defer).
+	plainDeferCallersN, rangeDeferCallersN = 0, 0
+	plainDeferHost()
+	rangeDeferHost()
+	if rangeDeferCallersN == 0 || rangeDeferCallersN != plainDeferCallersN {
+		panic(fmt.Sprintf("compiler .$deferChain leaked into Callers: rangeDeferN=%d != plainDeferN=%d", rangeDeferCallersN, plainDeferCallersN))
 	}
 }
 
@@ -421,6 +536,7 @@ func testUserFakeSBResumePreserved() {
 
 func main() {
 	testOpaqueFakeWrappersAndRealExpr()
+	testDeferChainProvenance()
 	testSuspendingDollarSBNamedRecover()
 	testUserFakeSBResumePreserved()
 	fmt.Println("LINKNAME_PROVENANCE_OK")

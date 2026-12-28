@@ -42,6 +42,7 @@ func init() {
 		"runtime.rtSynctestFinishBubble",
 		"runtime.rtSynctestNotifyAll",
 		"runtime.rtSynctestNotifyOne",
+		"runtime.rtArm64FaultTrampoline",
 		"runtime.rtSynctestSemaRelease",
 		"runtime.rtTrimAfterMainEntry",
 		"runtime.slicerunetostring",

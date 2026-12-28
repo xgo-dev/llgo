@@ -43,8 +43,6 @@ func TestFormatGoFuncNameAndClassifyFlags(t *testing.T) {
 		"runtime.ehRaisePanicVal",
 		"main.f$deferUnwind",
 		"main.g$resumeUnwind",
-		"main.$deferChain",
-		"main.$deferChain$resume",
 		"runtime.rtCallRawFn0",
 		"runtime.rtCallRawFn1",
 		"runtime.rtCallFuncVal0",
@@ -59,7 +57,7 @@ func TestFormatGoFuncNameAndClassifyFlags(t *testing.T) {
 			t.Fatalf("ClassifyFlags(%q) = %#x, want FlagSkip", skipSym, got)
 		}
 	}
-	for _, nonSkipSym := range []string{"runtime.rtWorkerLoop", "runtime.rtWorkerEntry"} {
+	for _, nonSkipSym := range []string{"runtime.rtWorkerLoop", "runtime.rtWorkerEntry", "main.worker.$deferChain", "main.worker.$deferChain$resume"} {
 		if got := ClassifyFlags("runtime", nonSkipSym); got&FlagSkip != 0 {
 			t.Fatalf("ClassifyFlags(%q) = %#x, must not set FlagSkip", nonSkipSym, got)
 		}
@@ -79,13 +77,19 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 			fn.DebugMeta = &lir.FuncDebugMeta{Loc: lir.SrcLoc{Line: line}}
 		}
 	}
-	addFn("rtti.promoted.example.com/pkg.Wrap.Catch", 0, 0)
+	addFn("rtti.promoted.example.com/pkg.Wrap.Catch", 0, lir.AttrWrapper)
+	addFn("rtti.promoted.fake", 0, 0)
 	addFn("(*example.com/pkg.Wrap).Catch", 0, 0)
 	addFn("example.com/pkg.SingleBody$sb$resume", 10, lir.AttrWrapper)
 	addFn("example.com/pkg.WrapThunk$mval1$resume", 10, lir.AttrWrapper)
+	addFn("example.com/pkg.Real.$deferChain", 0, lir.AttrWrapper)
+	addFn("example.com/pkg.Fake.$deferChain", 10, 0)
 	addFn("example.com/pkg.DualBody$resume", 10, 0)
 	addFn("(*example.com/pkg.Wrap).UserMethod", 42, 0)
 	addFn("(*example.com/pkg.Wrap).UserMethod$func1", 0, 0)
+	// Renamed defer-unwind resume companion (F$deferUnwind$c1$resume) gets FlagSkip via OwnerSym + AttrWrapper.
+	fnUnwC1 := cgu.AddFunc(lir.FuncSpec{Sym: "example.com/pkg.F$deferUnwind$c1$resume", OwnerSym: "example.com/pkg.F$deferUnwind", Sig: voidSig, Attr: lir.AttrWrapper})
+	fnUnwC1.SetBlock(fnUnwC1.AddBlock(), lir.BlockRet, nil, nil)
 	// Dual-body resume of user linknamed "example.com/pkg.F$sb": OwnerSym
 	// preserves "example.com/pkg.F$sb" instead of suffix-guessing "example.com/pkg.F".
 	fnSB := cgu.AddFunc(lir.FuncSpec{Sym: "example.com/pkg.F$sb$resume", OwnerSym: "example.com/pkg.F$sb", Sig: voidSig})
@@ -94,6 +98,18 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 	m := buildCGUFuncMap(FormatMachO, 8, cgu)
 	if meta, ok := m["_example.com/pkg.F$sb$resume"]; !ok || meta.goName != "example.com/pkg.F$sb" || meta.flags&(FlagWrapper|FlagSkip) != 0 {
 		t.Fatalf("F$sb$resume meta = (%+v, ok=%v), want goName=example.com/pkg.F$sb without FlagWrapper/FlagSkip", meta, ok)
+	}
+	if meta, ok := m["_rtti.promoted.fake"]; !ok || meta.flags&FlagWrapper != 0 {
+		t.Fatalf("unmarked rtti.promoted.fake meta = (%+v, ok=%v), must not set FlagWrapper", meta, ok)
+	}
+	if meta, ok := m["_example.com/pkg.Real.$deferChain"]; !ok || meta.flags&(FlagWrapper|FlagSkip) != (FlagWrapper|FlagSkip) {
+		t.Fatalf("compiler Real.$deferChain meta = (%+v, ok=%v), want FlagWrapper|FlagSkip", meta, ok)
+	}
+	if meta, ok := m["_example.com/pkg.Fake.$deferChain"]; !ok || meta.flags&(FlagWrapper|FlagSkip) != 0 {
+		t.Fatalf("unmarked Fake.$deferChain meta = (%+v, ok=%v), must not set FlagWrapper or FlagSkip", meta, ok)
+	}
+	if meta, ok := m["_example.com/pkg.F$deferUnwind$c1$resume"]; !ok || meta.flags&(FlagWrapper|FlagSkip) != (FlagWrapper|FlagSkip) {
+		t.Fatalf("renamed F$deferUnwind$c1$resume meta = (%+v, ok=%v), want FlagWrapper|FlagSkip", meta, ok)
 	}
 	for _, sym := range []string{"_rtti.promoted.example.com/pkg.Wrap.Catch", "_(*example.com/pkg.Wrap).Catch", "_example.com/pkg.SingleBody$sb$resume", "_example.com/pkg.WrapThunk$mval1$resume"} {
 		meta, ok := m[sym]

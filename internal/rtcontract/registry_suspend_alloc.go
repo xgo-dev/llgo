@@ -320,8 +320,6 @@ func init() {
 		ContractProfile{Panic: PanicDirect, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNeedsUnwindTable},
 		"runtime.ehBacktrace",
 		"runtime.ehBacktraceWithFP",
-		"runtime.rtArm64PatchFaultLR",
-		"runtime.rtArm64ProbeAndPatchLR",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},

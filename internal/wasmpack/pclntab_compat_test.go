@@ -102,3 +102,41 @@ func TestPclntabSidecarObjpclnCompatibility(t *testing.T) {
 		t.Fatalf("outer frame mismatch: %+v", frames[1])
 	}
 }
+
+// TestWasmPclntabPreservesDualBodyDollarSBOwner verifies that a dual-body
+// resume companion "main.F$sb$resume" (whose actual owner "main.F$sb" exists
+// in the Wasm module) formats as "main.F$sb", while a true single-body
+// "main.G$sb$resume" (with no "main.G$sb" owner) still formats as "main.G".
+func TestWasmPclntabPreservesDualBodyDollarSBOwner(t *testing.T) {
+	var wasm []byte
+	wasm = append(wasm, 0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00)
+	// Code section (id=10): 3 bodies of 4 bytes each -> total payload 1 + 3*5 = 16 bytes.
+	wasm = append(wasm, 10, 16, 3,
+		4, 0, 0x41, 0x01, 0x0b,
+		4, 0, 0x41, 0x02, 0x0b,
+		4, 0, 0x41, 0x03, 0x0b,
+	)
+	names := []string{"main.F$sb", "main.F$sb$resume", "main.G$sb$resume"}
+	var sub []byte
+	sub = append(sub, byte(len(names)))
+	for i, nm := range names {
+		sub = append(sub, byte(i), byte(len(nm)))
+		sub = append(sub, nm...)
+	}
+	nameSec := append([]byte{1, byte(len(sub))}, sub...)
+	wasm = wasmpack.AppendCustomSection(wasm, "name", nameSec)
+
+	sc, err := wasmpack.BuildPclntabSidecar(wasm, "lazy")
+	if err != nil {
+		t.Fatalf("BuildPclntabSidecar: %v", err)
+	}
+	if len(sc.Entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d (%+v)", len(sc.Entries), sc.Entries)
+	}
+	want := []string{"main.F$sb", "main.F$sb", "main.G"}
+	for i, w := range want {
+		if sc.Entries[i].FuncName != w {
+			t.Errorf("entry[%d] (%s) FuncName = %q, want %q", i, names[i], sc.Entries[i].FuncName, w)
+		}
+	}
+}

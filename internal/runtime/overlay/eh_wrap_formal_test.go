@@ -499,44 +499,40 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 				t.Fatalf("%s/%s: sharded runtime.rtLocalSymProbeAnchor lost LinkInternal/VisHidden: %+v", tc.goos, tc.goarch, shardedAnchor)
 			}
 
-			// Verify arm64 hardware-fault leaf classification runs in normal
-			// execution context via rtArm64PatchFaultLR -> rtArm64ProbeAndPatchLR
-			// -> _Unwind_Backtrace (zero instruction scans, zero lr-4/callerFP+8
-			// heuristics, zero _Unwind_FindEnclosingFunction dependency).
+			// Verify arm64 hardware-fault redirection uses the module-level DWARF-CFI
+			// runtime.rtArm64FaultTrampoline (.cfi_return_column 16 saving x19..x30
+			// and d8..d15) with zero runtime probing heuristics.
 			if tc.goarch == "arm64" {
-				if cgu.Func("runtime.rtArm64IsLeafFrame") != nil {
-					t.Fatalf("%s/%s: obsolete signal-handler runtime.rtArm64IsLeafFrame must not exist", tc.goos, tc.goarch)
-				}
-				pf := cgu.Func("runtime.rtPanicFault")
-				patchFn := cgu.Func("runtime.rtArm64PatchFaultLR")
-				probeFn := cgu.Func("runtime.rtArm64ProbeAndPatchLR")
-				if pf == nil || patchFn == nil || probeFn == nil {
-					t.Fatalf("%s/%s: missing rtPanicFault (%v), rtArm64PatchFaultLR (%v), or rtArm64ProbeAndPatchLR (%v)",
-						tc.goos, tc.goarch, pf != nil, patchFn != nil, probeFn != nil)
-				}
-				hasCall := func(fn *lir.Func, sym string) bool {
-					for bi := range fn.NumBlocks() {
-						b := fn.Block(ssa.BlockID(bi))
-						for vi := range b.NumValues() {
-							v := b.Value(vi)
-							if v.Op == lir.OpCall && v.AuxSym == sym {
-								return true
-							}
-						}
+				for _, obsolete := range []string{
+					"runtime.rtArm64IsLeafFrame",
+					"runtime.rtArm64PatchFaultLR",
+					"runtime.rtArm64ProbeAndPatchLR",
+				} {
+					if cgu.Func(obsolete) != nil {
+						t.Fatalf("%s/%s: obsolete arm64 fault heuristic %s must not exist", tc.goos, tc.goarch, obsolete)
 					}
-					return false
 				}
-				if !hasCall(pf, "runtime.rtArm64PatchFaultLR") {
-					t.Fatalf("%s/%s: runtime.rtPanicFault must call runtime.rtArm64PatchFaultLR", tc.goos, tc.goarch)
+				ir, err := llvm.EmitIR(cgu, backend.Options{Target: resolveSpec(t, tc.goos, tc.goarch), OptLevel: backend.OptO2})
+				if err != nil {
+					t.Fatalf("%s/%s: EmitIR: %v", tc.goos, tc.goarch, err)
 				}
-				if !hasCall(patchFn, "runtime.rtArm64ProbeAndPatchLR") {
-					t.Fatalf("%s/%s: runtime.rtArm64PatchFaultLR must call runtime.rtArm64ProbeAndPatchLR", tc.goos, tc.goarch)
+				wantTrampSym := "runtime.rtArm64FaultTrampoline:"
+				if tc.goos == "darwin" {
+					wantTrampSym = "_runtime.rtArm64FaultTrampoline:"
 				}
-				if !hasCall(probeFn, "_Unwind_Backtrace") {
-					t.Fatalf("%s/%s: runtime.rtArm64ProbeAndPatchLR must call _Unwind_Backtrace", tc.goos, tc.goarch)
-				}
-				if hasCall(patchFn, "_Unwind_FindEnclosingFunction") || hasCall(probeFn, "_Unwind_FindEnclosingFunction") {
-					t.Fatalf("%s/%s: arm64 fault probe must not depend on _Unwind_FindEnclosingFunction", tc.goos, tc.goarch)
+				for _, need := range []string{
+					`module asm "` + wantTrampSym + `"`,
+					`module asm ".cfi_startproc"`,
+					`module asm ".cfi_return_column 16"`,
+					`module asm ".cfi_def_cfa_offset 192"`,
+					`module asm ".cfi_offset 30, -104"`,
+					`module asm ".cfi_offset 16, -32"`,
+					`module asm "blr x2"`,
+					`module asm ".cfi_endproc"`,
+				} {
+					if !strings.Contains(ir, need) {
+						t.Fatalf("%s/%s: runtime IR missing arm64 fault trampoline directive %s", tc.goos, tc.goarch, need)
+					}
 				}
 			}
 		})

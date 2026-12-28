@@ -179,10 +179,9 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, leg
 			return "", err
 		}
 	}
-
-	// Auto-declared external globals (deterministic sorted order).
-	// Emit unsized `[0 x i8]` rather than 1-byte `i8` so LLVM AA / InstCombine
-	// never treats GEP inbounds offsets >= 1 on cross-module globals as poison.
+	e.emitArm64FaultTrampoline()
+	// Auto-declared external globals (deterministic sorted order) as unsized
+	// [0 x i8] so LLVM AA/InstCombine never treats cross-module GEPs as poison.
 	extGlobals := e.collectExternalGlobals()
 	if len(extGlobals) > 0 || e.pclnNeedELFStart || e.pclnNeedELFEnd || e.pclnNeedCOFFA || e.pclnNeedCOFFZ || e.pclnNeedAnchorDecl {
 		e.out.WriteByte('\n')

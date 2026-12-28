@@ -234,14 +234,27 @@ func splitPkgAndType(recv string) (pkg, typ string, ok bool) {
 	return recv[:splitPos], recv[splitPos+1:], true
 }
 
+// isWrapperSkipSym reports compiler-synthesized wrapper symbols (carrying
+// lir.AttrWrapper) that should be hidden from active Callers/panic traces.
+func isWrapperSkipSym(sym string) bool {
+	if sym == "" {
+		return false
+	}
+	return strings.HasSuffix(sym, "$sb$resume") ||
+		strings.HasSuffix(sym, "$deferUnwind") ||
+		strings.HasSuffix(sym, "$resumeUnwind") ||
+		strings.HasSuffix(sym, "$deferUnwind$resume") ||
+		strings.HasSuffix(sym, ".$deferChain") ||
+		strings.HasSuffix(sym, ".$deferChain$resume")
+}
+
 // ClassifyFlags computes runtime PCLN flags for a function symbol in cguID.
 func ClassifyFlags(cguID, sym string) uint32 {
 	if sym == "main" && cguID == "llgo.entry.main" {
 		return FlagMainEntry
 	}
 	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
-		strings.HasSuffix(sym, "$deferUnwind$resume") ||
-		strings.HasSuffix(sym, ".$deferChain") || strings.HasSuffix(sym, ".$deferChain$resume") {
+		strings.HasSuffix(sym, "$deferUnwind$resume") {
 		return FlagSkip
 	}
 	switch sym {
@@ -262,6 +275,7 @@ func ClassifyFlags(cguID, sym string) uint32 {
 		"runtime.ehRaisePanicVal",
 		"runtime.ehRaiseFaultVal",
 		"runtime.rtPanicFault",
+		"runtime.rtArm64FaultTrampoline",
 		"runtime.panicDeferResume",
 		"runtime.ehDrivePanicDeferChild",
 		"runtime.goexitDeferResume",

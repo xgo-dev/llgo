@@ -351,7 +351,8 @@ func ehFilterSingleBodyPCs(mp *mState, pcs, entries, fps *uintptr, n int) int {
 	for i := 0; i < n; i++ {
 		off := uintptr(i) * ptrSz
 		fp := *(*uintptr)(unsafe.Add(unsafe.Pointer(fps), off))
-		if ehWrapCursorKind(mp, &cur, fp) == ehWrapKindSingleBody {
+		wk := ehWrapCursorKind(mp, &cur, fp)
+		if wk == ehWrapKindSingleBody || wk == ehWrapKindDeferUnwind {
 			continue
 		}
 		if w != i {

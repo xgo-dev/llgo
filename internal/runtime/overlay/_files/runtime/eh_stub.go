@@ -64,9 +64,6 @@ func ehIsGoException(raw unsafe.Pointer) bool { _ = raw; return false }
 func ehIsFaultException(raw unsafe.Pointer) bool { _ = raw; return false }
 
 //go:nosplit
-func ehFaultLeafPC(raw unsafe.Pointer) uintptr { _ = raw; return 0 }
-
-//go:nosplit
 func ehUnlinkAndCrashUncaught(raw unsafe.Pointer) { _ = raw; osExit(2) }
 
 //go:nosplit

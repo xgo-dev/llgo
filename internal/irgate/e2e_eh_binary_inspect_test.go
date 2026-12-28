@@ -189,9 +189,73 @@ func readBinaryFuncSizes(t *testing.T, binPath string, wantSyms []string) map[st
 
 func verifyArm64FramelessLeaf(t *testing.T, binPath, symName string, sz uint64) {
 	t.Helper()
-	if runtime.GOARCH != "arm64" || sz < 4 || sz > 256 {
+	if runtime.GOARCH != "arm64" {
 		return
 	}
+	if sz < 4 || sz > 256 {
+		t.Fatalf("%s: unexpected arm64 frameless leaf size %d (want 4..256) in %s", symName, sz, binPath)
+	}
+	code := readArm64FuncCode(t, binPath, symName, sz)
+	for off := 0; off+4 <= len(code); off += 4 {
+		w := binary.LittleEndian.Uint32(code[off : off+4])
+		if isArm64StoreLR(w) {
+			t.Fatalf("%s: expected genuinely frameless arm64 leaf, found LR store (%#08x) at +%#x", symName, w, off)
+		}
+		if isArm64SubSP(w) {
+			t.Fatalf("%s: expected stack-neutral arm64 frameless leaf, found SP allocation (%#08x) at +%#x", symName, w, off)
+		}
+	}
+}
+
+func verifyArm64StackAllocNonLRLeaf(t *testing.T, binPath, symName string, sz uint64) {
+	t.Helper()
+	if runtime.GOARCH != "arm64" {
+		return
+	}
+	if sz < 8 || sz > 512 {
+		t.Fatalf("%s: unexpected arm64 stack-alloc leaf size %d (want 8..512) in %s", symName, sz, binPath)
+	}
+	code := readArm64FuncCode(t, binPath, symName, sz)
+	sawSubSP := false
+	for off := 0; off+4 <= len(code); off += 4 {
+		w := binary.LittleEndian.Uint32(code[off : off+4])
+		if isArm64StoreLR(w) {
+			t.Fatalf("%s: expected non-LR-spilling stack-alloc arm64 leaf, found LR store (%#08x) at +%#x", symName, w, off)
+		}
+		if isArm64SubSP(w) {
+			sawSubSP = true
+		}
+	}
+	if !sawSubSP {
+		t.Fatalf("%s: expected stack-allocating arm64 leaf (sub sp, sp, #...), found none in %d bytes", symName, len(code))
+	}
+}
+
+// isArm64StoreLR matches any 64-bit STP storing x30 (as Rt or Rt2) or STR/STUR x30.
+func isArm64StoreLR(w uint32) bool {
+	if (w&0xfe400000) == 0xa8000000 && ((w&0x1f) == 30 || ((w>>10)&0x1f) == 30) {
+		return true
+	}
+	if (w&0xffc0001f) == 0xf900001e || (w&0xffe0001f) == 0xf800001e {
+		return true
+	}
+	return false
+}
+
+// isArm64SubSP matches sub sp, sp, #imm (shifted or unshifted), sub sp, sp, Xm,
+// and pre-indexed stp/str decrementing sp.
+func isArm64SubSP(w uint32) bool {
+	if (w&0xff8003ff) == 0xd10003ff || (w&0xffe003ff) == 0xcb2003ff {
+		return true
+	}
+	if (w&0xffc003e0) == 0xa98003e0 || (w&0xffe00fe0) == 0xf8000fe0 {
+		return true
+	}
+	return false
+}
+
+func readArm64FuncCode(t *testing.T, binPath, symName string, sz uint64) []byte {
+	t.Helper()
 	var code []byte
 	switch runtime.GOOS {
 	case "darwin":
@@ -240,12 +304,7 @@ func verifyArm64FramelessLeaf(t *testing.T, binPath, symName string, sz uint64) 
 	if len(code) < 4 {
 		t.Fatalf("%s: failed to read arm64 code bytes from %s", symName, binPath)
 	}
-	for off := 0; off+4 <= len(code); off += 4 {
-		w := binary.LittleEndian.Uint32(code[off : off+4])
-		if (w & 0xff407c1f) == 0xa900781d {
-			t.Fatalf("%s: expected genuinely frameless arm64 leaf, found stp x29, x30 (%#08x) at +%#x", symName, w, off)
-		}
-	}
+	return code
 }
 
 func darwinThinLTOLDFlags(clangPath string) []string {

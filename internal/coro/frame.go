@@ -59,7 +59,7 @@ type FrameAnalyzer struct {
 	scratch          *goir.Package
 	helpers          *coroHelpers
 	prepared         map[string]goir.Func
-	reserved         map[string]bool
+	baseOccupied     map[string]bool
 	localMaySusp     map[string]bool
 	localMaySuspInit bool
 	facts            *ipa.ProgramFacts
@@ -157,11 +157,11 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 	if err != nil || plan == nil || plan.tailPassthrough {
 		return nil, err
 	}
-	if a.reserved == nil {
-		a.reserved = make(map[string]bool)
+	if a.baseOccupied == nil {
+		a.baseOccupied = buildBaseOccupiedSyms(a.src)
 	}
-	if !applySingleBodyLayout(pkgView, a.reserved, fnView, plan) {
-		plan.layout.resumeSym = allocateResumeSym(pkgView, a.reserved, fnView.Sym(), false)
+	if !applySingleBodyLayout(pkgView, a.baseOccupied, fnView, plan) {
+		plan.layout.resumeSym = allocateResumeSym(a.baseOccupied, fnView.Sym(), false)
 	}
 	return plan.layout, nil
 }
