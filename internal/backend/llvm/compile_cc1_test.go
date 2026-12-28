@@ -461,8 +461,9 @@ func TestDisableShrinkWrapClangArgsAndDarwinArm64Object(t *testing.T) {
 		return
 	}
 
-	// 2. Build a darwin/arm64 CGU with a shrink-wrappable checkNil + load leaf
-	//    and compile through BOTH PCLNNone and PCLNEmbedded (compileObjectWithPCLN).
+	// 2. Build a darwin/arm64 CGU with minimal debug metadata (so
+	//    shouldProcessPCLN returns true and compileObjectWithPCLN runs for
+	//    PCLNEmbedded!) and a shrink-wrappable checkNil + load leaf.
 	cgu := lir.NewCGU("example.com/noshrink", 8)
 	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 	i8T := cgu.AddType(lir.PhysI8, 1, 1)
@@ -494,8 +495,18 @@ func TestDisableShrinkWrapClangArgsAndDarwinArm64Object(t *testing.T) {
 	fn.SetBlock(bNil, lir.BlockUnreachable, nil, nil)
 	ld := fn.AddValue(bOK, lir.OpLoad, i8T, 1, "", p0)
 	fn.SetBlock(bOK, lir.BlockRet, []ssa.ValueID{ld}, nil)
+	cgu.Debug = &lir.DebugInfo{
+		Producer:     "LLGo",
+		UnitName:     "noshrink",
+		AddrSize:     8,
+		DWARFVersion: 5,
+		Files:        []string{"leaf.go"},
+		Subprograms: []lir.DebugSubprogram{
+			{Sym: "leafFirstInsn", LinkageName: "leafFirstInsn", Line: 10, IsDefined: true, Loc: lir.SrcLoc{FileIdx: 1, Line: 10}},
+		},
+	}
 
-	firstInsnOf := func(objBytes []byte) uint32 {
+	inspectObj := func(objBytes []byte) (uint32, bool) {
 		t.Helper()
 		mf, err := macho.NewFile(bytes.NewReader(objBytes))
 		if err != nil {
@@ -509,17 +520,18 @@ func TestDisableShrinkWrapClangArgsAndDarwinArm64Object(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read __text: %v", err)
 		}
+		hasPCLN := mf.Section("__llgo_pcln") != nil
 		for _, sym := range mf.Symtab.Syms {
 			if sym.Name == "_leafFirstInsn" {
 				off := sym.Value - sec.Addr
 				if int(off)+4 > len(data) {
 					t.Fatalf("symbol _leafFirstInsn offset %d out of range %d", off, len(data))
 				}
-				return binary.LittleEndian.Uint32(data[off : off+4])
+				return binary.LittleEndian.Uint32(data[off : off+4]), hasPCLN
 			}
 		}
 		t.Fatal("_leafFirstInsn symbol not found in Mach-O object")
-		return 0
+		return 0, false
 	}
 
 	isArm64FrameStore := func(w uint32) bool {
@@ -527,11 +539,12 @@ func TestDisableShrinkWrapClangArgsAndDarwinArm64Object(t *testing.T) {
 	}
 
 	for _, pm := range []struct {
-		name string
-		mode backend.PCLNMode
+		name     string
+		mode     backend.PCLNMode
+		wantPCLN bool
 	}{
-		{"PCLNNone", backend.PCLNNone},
-		{"PCLNEmbedded", backend.PCLNEmbedded},
+		{"PCLNNone", backend.PCLNNone, false},
+		{"PCLNEmbedded", backend.PCLNEmbedded, true},
 	} {
 		outOn, err := b.CompileCGU(cgu, backend.Options{
 			Target:            spec,
@@ -543,7 +556,10 @@ func TestDisableShrinkWrapClangArgsAndDarwinArm64Object(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s DisableShrinkWrap=true CompileCGU: %v", pm.name, err)
 		}
-		wOn := firstInsnOf(outOn.Object)
+		wOn, hasPCLN := inspectObj(outOn.Object)
+		if hasPCLN != pm.wantPCLN {
+			t.Fatalf("%s: hasPCLN=%v, want %v (compileObjectWithPCLN must execute for PCLNEmbedded)", pm.name, hasPCLN, pm.wantPCLN)
+		}
 		if !isArm64FrameStore(wOn) {
 			t.Fatalf("%s DisableShrinkWrap=true: first insn %#08x is not stp x29, x30 (shrink-wrap remained enabled!)", pm.name, wOn)
 		}
@@ -561,7 +577,7 @@ func TestDisableShrinkWrapClangArgsAndDarwinArm64Object(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DisableShrinkWrap=false CompileCGU: %v", err)
 	}
-	if wOff := firstInsnOf(outOff.Object); isArm64FrameStore(wOff) {
+	if wOff, _ := inspectObj(outOff.Object); isArm64FrameStore(wOff) {
 		t.Fatalf("negative control: expected DisableShrinkWrap=false to shrink-wrap past entry, got stp %#08x", wOff)
 	}
 }

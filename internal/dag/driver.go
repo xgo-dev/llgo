@@ -359,6 +359,7 @@ func (d *Driver) buildWithGraph(
 		return nil, metrics, err
 	}
 	disableShrinkWrap := shouldDisableShrinkWrap(prepared)
+	ltoEnabled = effectiveLTOForShrinkWrap(cfg, ltoEnabled, disableShrinkWrap)
 	baseCodegenCfg := mixCodegenDisableShrinkWrap(computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest), disableShrinkWrap)
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, false, true)
 	backendOpts.DisableShrinkWrap = disableShrinkWrap
@@ -428,7 +429,7 @@ func (d *Driver) buildWithGraph(
 			cgoLibs = append(cgoLibs, ldLibs...)
 			cgoExtraFlags = append(cgoExtraFlags, ldExtra...)
 			if len(cm.companionC) > 0 {
-				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath)
+				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap)
 				if cerr != nil {
 					return nil, metrics, cerr
 				}
@@ -438,7 +439,7 @@ func (d *Driver) buildWithGraph(
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
 			hasNativeOrCgo = true
-			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath)
+			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath, disableShrinkWrap)
 			if nerr != nil {
 				return nil, metrics, nerr
 			}
@@ -554,7 +555,7 @@ func (d *Driver) buildWithGraph(
 		CRTMode:           linkerCRT,
 		WindowsCRT:        linkerWinCRT,
 		HasCInterop:       hasCInterop,
-		LTOMode:           toLinkerLTOMode(cfg.LTO),
+		LTOMode:           effectiveLinkerLTOMode(cfg, ltoEnabled),
 		LTOCacheDir:       ltoCacheDir,
 		DisableShrinkWrap: disableShrinkWrap,
 		Inputs:            inputs,
@@ -697,6 +698,7 @@ func (d *Driver) InspectPackages(
 	if err != nil {
 		return nil, metrics, err
 	}
+	ltoEnabled = effectiveLTOForShrinkWrap(cfg, ltoEnabled, shouldDisableShrinkWrap(prepared))
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, true, emitObject)
 
 	out := make(map[string]*PackageArtifact, len(prepared.reachableOrder))

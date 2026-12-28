@@ -1,7 +1,10 @@
 package dag
 
 import (
+	"bytes"
 	"context"
+	"debug/macho"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -410,6 +413,40 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 		t.Fatal("mixCodegenDisableShrinkWrap must change cache digest when DisableShrinkWrap flips")
 	}
 
+	// Darwin c-archive + LTO + DisableShrinkWrap must disable LTO so the archive
+	// contains shrink-wrap-safe native .o files rather than bitcode.
+	if effectiveLTOForShrinkWrap(build.Config{Mode: build.ModeCArchive, LTO: "thin"}, true, true) {
+		t.Fatal("Darwin c-archive + HasPanicOnFault must disable LTO")
+	}
+	if !effectiveLTOForShrinkWrap(build.Config{Mode: build.ModeExe, LTO: "thin"}, true, true) {
+		t.Fatal("Darwin exe + HasPanicOnFault must keep LTO enabled")
+	}
+	if !effectiveLTOForShrinkWrap(build.Config{Mode: build.ModeCArchive, LTO: "thin"}, true, false) {
+		t.Fatal("c-archive without DisableShrinkWrap must keep LTO enabled")
+	}
+	if effectiveLinkerLTOMode(build.Config{LTO: "thin"}, false) != linker.LTOOff {
+		t.Fatal("effectiveLinkerLTOMode(_, false) must be LTOOff")
+	}
+
+	// Native/CGo companion shrink-wrap flags + cache key separation.
+	if got := nativeDisableShrinkWrapFlags("helper.c", true); !slices.Equal(got, []string{"-mllvm", "-enable-shrink-wrap=false"}) {
+		t.Fatalf("nativeDisableShrinkWrapFlags(helper.c, true) = %v", got)
+	}
+	if got := nativeDisableShrinkWrapFlags("helper.S", true); len(got) != 0 {
+		t.Fatalf("nativeDisableShrinkWrapFlags(helper.S, true) = %v, want empty", got)
+	}
+	if got := nativeDisableShrinkWrapFlags("helper.c", false); len(got) != 0 {
+		t.Fatalf("nativeDisableShrinkWrapFlags(helper.c, false) = %v, want empty", got)
+	}
+	cgoKeyBase := computeCgoPreambleCacheKey("clang", darwinSpec, nil, "example.com/p", &cgoPkgMeta{companionC: []byte("int x(void){return 1;}")}, false)
+	if mixCodegenDisableShrinkWrap(cgoKeyBase, true) == mixCodegenDisableShrinkWrap(cgoKeyBase, false) {
+		t.Fatal("CGo preamble cache key must differ when DisableShrinkWrap flips")
+	}
+	natKeyBase := computeNativeUnitCacheKey("clang", darwinSpec, nil, "example.com/p", "/tmp", "helper.c", []byte("int x(void){return 1;}"), [32]byte{}, nil, nil, false, false, false)
+	if mixCodegenDisableShrinkWrap(natKeyBase, true) == mixCodegenDisableShrinkWrap(natKeyBase, false) {
+		t.Fatal("sibling native object cache key must differ when DisableShrinkWrap flips")
+	}
+
 	optsFault, err := pkgBackendOptions(backend.Options{Target: darwinSpec}, build.Config{}, &preparedBuild{spec: darwinSpec, facts: factsFault}, "example.com/fault")
 	if err != nil || !optsFault.DisableShrinkWrap {
 		t.Fatalf("pkgBackendOptions(darwin, HasPanicOnFault) = (%+v, %v), want DisableShrinkWrap=true", optsFault, err)
@@ -431,7 +468,7 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = realBe.Close() })
 
-	runBuildCheck := func(name, mainSrc string, wantDisable bool) {
+	runBuildCheck := func(name, mainSrc string, mode build.BuildMode, lto string, wantDisable, wantBitcode bool) {
 		t.Helper()
 		rec := &shrinkWrapRecBackend{inner: realBe}
 		drv, err := NewDriver(DriverConfig{Backend: rec, CacheDir: filepath.Join(t.TempDir(), "cache")})
@@ -446,12 +483,17 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(mainSrc), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		outPath := filepath.Join(t.TempDir(), name)
+		if mode == build.ModeCArchive {
+			outPath += ".a"
+		}
 		_, err = drv.Build(context.Background(), build.Config{
 			Dir:        modDir,
-			OutputPath: filepath.Join(t.TempDir(), name),
+			OutputPath: outPath,
 			Target:     darwinSpec,
-			Mode:       build.ModeExe,
+			Mode:       mode,
 			OptLevel:   build.OptO2,
+			LTO:        lto,
 			GCProfile:  "precise",
 			CoroMode:   "stackless",
 			PCLNMode:   build.PCLNEmbedded,
@@ -461,21 +503,68 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 		}
 		nTrue := rec.disableTrue.Load()
 		nFalse := rec.disableFalse.Load()
+		nBC := rec.emitBitcode.Load()
 		if wantDisable && (nTrue == 0 || nFalse != 0) {
 			t.Fatalf("%s Build: got DisableShrinkWrap true=%d false=%d, want all true", name, nTrue, nFalse)
 		}
 		if !wantDisable && (nFalse == 0 || nTrue != 0) {
 			t.Fatalf("%s Build: got DisableShrinkWrap true=%d false=%d, want all false", name, nTrue, nFalse)
 		}
+		if !wantBitcode && nBC != 0 {
+			t.Fatalf("%s Build: got EmitBitcode=%d, want 0 (LTO must be disabled)", name, nBC)
+		}
 	}
-	runBuildCheck("swplain", "package main\nfunc main() {}\n", false)
-	runBuildCheck("swfault", "package main\nimport \"runtime/debug\"\nfunc main() { debug.SetPanicOnFault(true) }\n", true)
+	runBuildCheck("swplain", "package main\nfunc main() {}\n", build.ModeExe, "", false, false)
+	runBuildCheck("swfault", "package main\nimport \"runtime/debug\"\nfunc main() { debug.SetPanicOnFault(true) }\n", build.ModeExe, "", true, false)
+	runBuildCheck("swcarch", "package main\nimport \"runtime/debug\"\nfunc main() { debug.SetPanicOnFault(true) }\n", build.ModeCArchive, "thin", true, false)
+
+	// Verify native C compilation passes -mllvm -enable-shrink-wrap=false and
+	// prevents Darwin arm64 shrink-wrapping on a cold-trap C leaf.
+	cSrcDir := t.TempDir()
+	cSrcPath := filepath.Join(cSrcDir, "leaf.c")
+	cCode := "extern void cold_trap(void) __attribute__((noreturn, cold));\nunsigned char c_leaf_load(const unsigned char *p) { if (!p) cold_trap(); return *p; }\n"
+	if err := os.WriteFile(cSrcPath, []byte(cCode), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	compileCFirstInsn := func(disable bool) uint32 {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := compileNativeUnitToObject(context.Background(), realBe.ClangPath(), darwinSpec, nil, cSrcPath, nativeDisableShrinkWrapFlags(cSrcPath, disable), false, t.TempDir(), &buf); err != nil {
+			t.Fatalf("compileNativeUnitToObject(disable=%v): %v", disable, err)
+		}
+		mf, err := macho.NewFile(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatalf("macho.NewFile: %v", err)
+		}
+		defer mf.Close()
+		sec := mf.Section("__text")
+		data, err := sec.Data()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sym := range mf.Symtab.Syms {
+			if sym.Name == "_c_leaf_load" {
+				off := sym.Value - sec.Addr
+				return binary.LittleEndian.Uint32(data[off : off+4])
+			}
+		}
+		t.Fatal("_c_leaf_load not found in native object")
+		return 0
+	}
+	isFrameStore := func(w uint32) bool { return (w & 0xff407c1f) == 0xa900781d }
+	if wOn := compileCFirstInsn(true); !isFrameStore(wOn) {
+		t.Fatalf("native C DisableShrinkWrap=true first insn %#08x is not stp x29, x30", wOn)
+	}
+	if wOff := compileCFirstInsn(false); isFrameStore(wOff) {
+		t.Fatalf("native C negative control expected shrink-wrap past entry, got stp %#08x", wOff)
+	}
 }
 
 type shrinkWrapRecBackend struct {
 	inner        *llvm.Backend
 	disableTrue  atomic.Int64
 	disableFalse atomic.Int64
+	emitBitcode  atomic.Int64
 }
 
 func (r *shrinkWrapRecBackend) ID() string            { return r.inner.ID() }
@@ -488,6 +577,9 @@ func (r *shrinkWrapRecBackend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*
 	} else {
 		r.disableFalse.Add(1)
 	}
+	if opts.EmitBitcode {
+		r.emitBitcode.Add(1)
+	}
 	return r.inner.CompileCGU(cgu, opts)
 }
 func (r *shrinkWrapRecBackend) CompileIR(irText string, opts backend.Options) (*backend.CompileOutput, error) {
@@ -495,6 +587,9 @@ func (r *shrinkWrapRecBackend) CompileIR(irText string, opts backend.Options) (*
 		r.disableTrue.Add(1)
 	} else {
 		r.disableFalse.Add(1)
+	}
+	if opts.EmitBitcode {
+		r.emitBitcode.Add(1)
 	}
 	return r.inner.CompileIR(irText, opts)
 }

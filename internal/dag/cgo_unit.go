@@ -438,19 +438,20 @@ func (d *Driver) getOrBuildCgoPreambleObject(
 	pkgPath string,
 	cm *cgoPkgMeta,
 	trimPath bool,
+	disableShrinkWrap bool,
 ) (ArtifactRef, error) {
 	clangPath, err := d.resolveClangPath(native)
 	if err != nil {
 		return ArtifactRef{}, err
 	}
 
-	key := computeCgoPreambleCacheKey(clangPath, spec, native, pkgPath, cm, trimPath)
+	key := mixCodegenDisableShrinkWrap(computeCgoPreambleCacheKey(clangPath, spec, native, pkgPath, cm, trimPath), disableShrinkWrap)
 
 	if diskCache == nil {
 		diskCache = d.diskCache
 	}
 	ref, _, err := diskCache.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
-		extra := make([]string, 0, len(cm.cppFlags)+len(cm.cFlags)+8)
+		extra := make([]string, 0, len(cm.cppFlags)+len(cm.cFlags)+10)
 		extra = append(extra, "-I", workDir)
 		if cm.pkgDir != "" {
 			extra = append(extra, "-I", cm.pkgDir)
@@ -463,6 +464,7 @@ func (d *Driver) getOrBuildCgoPreambleObject(
 		}
 		extra = append(extra, cm.cppFlags...)
 		extra = append(extra, cm.cFlags...)
+		extra = append(extra, nativeDisableShrinkWrapFlags("cgo_preamble.c", disableShrinkWrap)...)
 		return compileCgoSourceToObject(ctx, clangPath, spec, native, cm.companionC, extra, workDir, out)
 	})
 	return ref, err

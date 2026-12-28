@@ -9,6 +9,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/toolchain"
 )
@@ -331,6 +332,34 @@ func resolvePkgSaturatingFloatToInt(cfg build.Config, prep *preparedBuild, pkgPa
 func shouldDisableShrinkWrap(prep *preparedBuild) bool {
 	return prep != nil && prep.spec != nil && prep.spec.IsDarwin() &&
 		prep.facts != nil && prep.facts.HasPanicOnFault()
+}
+
+// effectiveLTOForShrinkWrap disables LTO for Darwin c-archive builds when
+// DisableShrinkWrap is active so the resulting archive ships shrink-wrap-safe
+// native object files instead of bitcode linked without our LTO flags.
+func effectiveLTOForShrinkWrap(cfg build.Config, ltoEnabled, disableShrinkWrap bool) bool {
+	if disableShrinkWrap && cfg.Mode == build.ModeCArchive {
+		return false
+	}
+	return ltoEnabled
+}
+
+func effectiveLinkerLTOMode(cfg build.Config, ltoEnabled bool) linker.LTOMode {
+	if !ltoEnabled {
+		return linker.LTOOff
+	}
+	return toLinkerLTOMode(cfg.LTO)
+}
+
+func nativeDisableShrinkWrapFlags(srcPath string, disable bool) []string {
+	if !disable {
+		return nil
+	}
+	ext := strings.ToLower(filepath.Ext(srcPath))
+	if ext == ".s" {
+		return nil
+	}
+	return []string{"-mllvm", "-enable-shrink-wrap=false"}
 }
 
 func mixCodegenDisableShrinkWrap(base [32]byte, disable bool) [32]byte {
