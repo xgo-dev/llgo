@@ -394,6 +394,64 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			errs = append(errs, "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with positive mp.id >= 0")
 		}
 	})
+	checkFunc("rtClearMP", func(idents, sels, calls map[string]bool) {
+		if !sels["tlsGate"] {
+			errs = append(errs, "rtClearMP must pin gcExtThreadNode.tlsGate around remote foreign mp.tls.p clear")
+		}
+	})
+	checkFunc("rtSysmonScanMs", func(idents, sels, calls map[string]bool) {
+		fn := funcs["rtSysmonScanMs"]
+		skipsForeign := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			ifs, ok := n.(*ast.IfStmt)
+			if !ok {
+				return true
+			}
+			be, ok := unwrapParen(ifs.Cond).(*ast.BinaryExpr)
+			if ok && be.Op == token.LSS && isSelector(be.X, "mp", "id") && isIntLit(be.Y, "0") {
+				skipsForeign = true
+				return false
+			}
+			return true
+		})
+		if skipsForeign {
+			errs = append(errs, "rtSysmonScanMs must not blindly skip mp.id < 0 (foreign M holding borrowed P in C must be retaken)")
+		}
+	})
+	for _, fnName := range []string{"rtSysmonRetakeOne", "entersyscallblock"} {
+		checkFunc(fnName, func(idents, sels, calls map[string]bool) {
+			fn := funcs[fnName]
+			unguarded := false
+			var walk func(n ast.Node, guarded bool)
+			walk = func(n ast.Node, guarded bool) {
+				if n == nil {
+					return
+				}
+				switch x := n.(type) {
+				case *ast.IfStmt:
+					g := guarded || exprGuaranteesMPIDGeqZero(x.Cond)
+					walk(x.Body, g)
+					walk(x.Else, guarded)
+				case *ast.BlockStmt:
+					for _, st := range x.List {
+						walk(st, guarded)
+					}
+				default:
+					ast.Inspect(n, func(sn ast.Node) bool {
+						if id, ok := sn.(*ast.Ident); ok && id.Name == "rtDetachedMs" && !guarded {
+							unguarded = true
+							return false
+						}
+						return true
+					})
+				}
+			}
+			walk(fn.Body, false)
+			if unguarded {
+				errs = append(errs, fmt.Sprintf("%s must guard every rtDetachedMs increment with positive mp.id >= 0", fnName))
+			}
+		})
+	}
 	for _, fnName := range []string{"rtSysmonNeedsPoller", "rtSysmonPollerStalled"} {
 		checkFunc(fnName, func(idents, sels, calls map[string]bool) {
 			if !idents["rtTimedParkers"] {

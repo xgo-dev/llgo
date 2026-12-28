@@ -258,6 +258,39 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			},
 			wantMatch: "rtExtCallbackCleanupBeforeIdle must clear preemption and detach mp.tls",
 		},
+		{
+			name: "Mutant_SysmonScanSkipsForeignM",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_sysmon.go",
+					"\tfor mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {\n\t\tst := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))",
+					"\tfor mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {\n\t\tif mp.id < 0 {\n\t\t\tcontinue\n\t\t}\n\t\tst := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))")
+				return model, f
+			},
+			wantMatch: "rtSysmonScanMs must not blindly skip mp.id < 0",
+		},
+		{
+			name: "Mutant_SysmonRetakeLeaksDetachedMsOnForeignM",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_sysmon.go",
+					"\t\t\tif mp.id >= 0 {\n\t\t\t\trtAtomicStore32(&mp.inSyscallDetached, 1)\n\t\t\t\trtAtomicXadd32(&rtDetachedMs, 1)\n\t\t\t}",
+					"\t\t\trtAtomicStore32(&mp.inSyscallDetached, 1)\n\t\t\trtAtomicXadd32(&rtDetachedMs, 1)")
+				return model, f
+			},
+			wantMatch: "rtSysmonRetakeOne must guard every rtDetachedMs increment with positive mp.id >= 0",
+		},
+		{
+			name: "Mutant_ClearMPOmitsForeignTLSGate",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"func rtClearMP(mp *mState) *pState {\n\tpp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))\n\tif mp.id < 0 {\n\t\tif mp.extNode != nil {\n\t\t\tnode := (*gcExtThreadNode)(mp.extNode)\n\t\t\tfor {\n\t\t\t\tst := rtAtomicLoadSeq32(&node.tlsGate)\n\t\t\t\tif st == 0 {\n\t\t\t\t\tbreak\n\t\t\t\t}\n\t\t\t\tif st == 2 {\n\t\t\t\t\trtProcPause()\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tif rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\trtAtomicStorePtr(&t.p, nil)\n\t\t\t\t\t}\n\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\tbreak\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\treturn pp\n\t}",
+					"func rtClearMP(mp *mState) *pState {\n\tpp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))")
+				return model, f
+			},
+			wantMatch: "rtClearMP must pin gcExtThreadNode.tlsGate",
+		},
 	}
 
 	// Verify CRLF checkouts (e.g. Windows core.autocrlf) normalize cleanly so

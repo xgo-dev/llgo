@@ -293,9 +293,6 @@ func rtSysmonScanMs(now int64) bool {
 	np := rtNumProcs()
 	retook := false
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		if mp.id < 0 {
-			continue
-		}
 		st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
 		pp := (*pState)(rtAtomicLoadPtr(&mp.p))
 		if (st != mCStateInC && st != mCStateDetachedSTW) || pp == nil {
@@ -347,8 +344,10 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 		pp := rtClearMP(mp)
 		mp.sysmonInCSince = 0
 		if pp != nil {
-			rtAtomicStore32(&mp.inSyscallDetached, 1)
-			rtAtomicXadd32(&rtDetachedMs, 1)
+			if mp.id >= 0 {
+				rtAtomicStore32(&mp.inSyscallDetached, 1)
+				rtAtomicXadd32(&rtDetachedMs, 1)
+			}
 			if rtSchedStatsOn {
 				rtSchedStatIncSyscallRetake()
 			}
@@ -367,8 +366,10 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 	pp := rtClearMP(mp)
 	mp.sysmonInCSince = 0
 	if pp != nil {
-		rtAtomicStore32(&mp.inSyscallDetached, 1)
-		rtAtomicXadd32(&rtDetachedMs, 1)
+		if mp.id >= 0 {
+			rtAtomicStore32(&mp.inSyscallDetached, 1)
+			rtAtomicXadd32(&rtDetachedMs, 1)
+		}
 		if rtSchedStatsOn {
 			rtSchedStatIncSyscallRetake()
 		}
@@ -456,16 +457,32 @@ func entersyscallblock() {
 		mp.activePanic = p
 	}
 	rtAtomicStoreRelaxed32(&mp.syscallTick, rtAtomicLoadRelaxed32(&mp.syscallTick)+1)
-	if rtMultiM == 0 || mp.id < 0 {
+	if rtMultiM == 0 {
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+		return
+	}
+	if mp.id < 0 {
+		if rtAtomicLoadPtr(&mp.p) == nil {
+			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+			return
+		}
+		rtAtomicXadd32(&mp.retakePending, 1)
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSysmon))
+		pp := rtClearMP(mp)
+		if pp != nil {
+			rtReleasePCommon(mp, pp, true, true)
+		}
+		rtAtomicXadd32(&mp.retakePending, -1)
 		return
 	}
 	rtAtomicXadd32(&mp.retakePending, 1)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSysmon))
 	pp := rtClearMP(mp)
 	if pp != nil {
-		rtAtomicStore32(&mp.inSyscallDetached, 1)
-		rtAtomicXadd32(&rtDetachedMs, 1)
+		if mp.id >= 0 {
+			rtAtomicStore32(&mp.inSyscallDetached, 1)
+			rtAtomicXadd32(&rtDetachedMs, 1)
+		}
 		rtReleasePCommon(mp, pp, true, true)
 	}
 	rtAtomicXadd32(&mp.retakePending, -1)
@@ -522,6 +539,8 @@ func exitsyscallSlow(mp *mState) {
 					goto haveStateGo
 				}
 				continue
+			} else if mp.id < 0 && (rtAtomicLoadSeq32(&mp.cSlow)&mCSlowSysmon) != 0 {
+				rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon)
 			}
 			// Publish mCStateGo with SeqCst and Dekker re-check gcSTWRequested
 			// before returning to Go (covers monotonic asymmetric fast-path exit).
@@ -590,6 +609,8 @@ func exitsyscallSlow(mp *mState) {
 haveStateGo:
 	if mp.id >= 0 && rtMultiM != 0 {
 		rtEnsurePForGo(mp)
+	} else if mp.id < 0 && rtAtomicLoadPtr(&mp.p) == nil {
+		gTLS.p = nil
 	}
 	mp.activePanic = nil
 	mp.cbUnwindRoot = nil

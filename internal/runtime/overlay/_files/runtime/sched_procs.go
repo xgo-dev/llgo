@@ -61,6 +61,29 @@ func rtSetMP(mp *mState, pp *pState) {
 //go:nosplit
 func rtClearMP(mp *mState) *pState {
 	pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))
+	if mp.id < 0 {
+		if mp.extNode != nil {
+			node := (*gcExtThreadNode)(mp.extNode)
+			for {
+				st := rtAtomicLoadSeq32(&node.tlsGate)
+				if st == 0 {
+					break
+				}
+				if st == 2 {
+					rtProcPause()
+					continue
+				}
+				if rtAtomicCas32(&node.tlsGate, 1, 2) {
+					if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
+						rtAtomicStorePtr(&t.p, nil)
+					}
+					rtAtomicStoreSeq32(&node.tlsGate, 1)
+					break
+				}
+			}
+		}
+		return pp
+	}
 	if t := mp.tls; t != nil {
 		rtAtomicStorePtr(&t.p, nil)
 	}
@@ -89,10 +112,7 @@ func rtShrinkDetachRetiredPsSTW(self *mState, prev, n int) int {
 		if pp == nil || pp.id < int32(n) {
 			continue
 		}
-		rtAtomicStorePtr(&mp.p, nil)
-		if t := mp.tls; t != nil {
-			rtAtomicStorePtr(&t.p, nil)
-		}
+		rtClearMP(mp)
 		rtAtomicStorePtr(&pp.m, nil)
 		if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 			rtAtomicStore32(&pp.directHandoffs, 0)
