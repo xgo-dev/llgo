@@ -242,6 +242,13 @@ func TestParseGCFlagsConverthash(t *testing.T) {
 	if got, err := ResolveGCFlagsConverthash([]string{"..=-d=converthash=qy"}, fromHelperLib); err != nil || got {
 		t.Fatalf("explicit .. from helper/ must NOT match helper: got=%v err=%v", got, err)
 	}
+	// Internal .. segments in relative wildcard patterns must be cleaned before matching.
+	if got, err := ResolveGCFlagsConverthash([]string{"./helper/../helper/...=-d=converthash=qy"}, libTgt); err != nil || !got {
+		t.Fatalf("./helper/../helper/... must match helper: got=%v err=%v", got, err)
+	}
+	if got, err := ResolveGCFlagsConverthash([]string{"./helper/../helper/...=-d=converthash=qy"}, mainTgt); err != nil || got {
+		t.Fatalf("./helper/../helper/... must NOT match parent main: got=%v err=%v", got, err)
+	}
 
 	// Per-package -l resolution.
 	if opts, err := ResolveGCFlagsPkg([]string{"example.com/app/helper=-l -d=converthash=qy"}, libTgt); err != nil || !opts.DisableInline || !opts.SaturatingFloatToInt {

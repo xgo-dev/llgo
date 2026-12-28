@@ -114,6 +114,46 @@ func mixedLocalNonLocalPhi(dst **int, b bool) {
 	*dst = &x
 }
 
+type ptrBox struct {
+	p **int
+}
+
+var globalEscapeTarget *int
+
+//go:noinline
+func pickPtrOrGlobal(p **int, b bool) **int {
+	if b {
+		return p
+	}
+	return &globalEscapeTarget
+}
+
+func callResultNonParamOrigin(b bool) {
+	var tmp *int
+	x := 5
+	*pickPtrOrGlobal(&tmp, b) = &x
+}
+
+func localStructFieldAddr() int {
+	var p *int
+	var b ptrBox
+	b.p = &p
+	x := 7
+	*b.p = &x
+	return *p
+}
+
+func swappedLoopLocalPtrs() int {
+	var a, b int
+	p, q := &a, &b
+	for i := 0; i < 3; i++ {
+		p, q = q, p
+	}
+	*p = 1
+	*q = 2
+	return a + b
+}
+
 func main() {
 	_ = escapeRet()
 	_ = oversizedLocal()
@@ -122,6 +162,9 @@ func main() {
 	_ = ptrPhiAmbiguousStore(false)
 	var out *int
 	mixedLocalNonLocalPhi(&out, false)
+	callResultNonParamOrigin(false)
+	_ = localStructFieldAddr()
+	_ = swappedLoopLocalPtrs()
 }
 `
 	pkg := buildTestGoIRPkg(t, "main", src)
@@ -137,6 +180,7 @@ func main() {
 		"main.loopCarriedAddr",
 		"main.ptrPhiAmbiguousStore",
 		"main.mixedLocalNonLocalPhi",
+		"main.callResultNonParamOrigin",
 	} {
 		fs, ok := bySym[sym]
 		if !ok {
@@ -148,12 +192,19 @@ func main() {
 		}
 	}
 
-	stackFS, ok := bySym["main.stackOnly"]
-	if !ok {
-		t.Fatal("missing summary for main.stackOnly")
-	}
-	if stackFS.RuntimeInit&goir.UsesAlloc != 0 {
-		t.Fatalf("stackOnly must not set UsesAlloc, got RuntimeInit=%#x", stackFS.RuntimeInit)
+	for _, sym := range []string{
+		"main.stackOnly",
+		"main.localStructFieldAddr",
+		"main.swappedLoopLocalPtrs",
+	} {
+		fs, ok := bySym[sym]
+		if !ok {
+			t.Fatalf("missing summary for %s", sym)
+		}
+		if fs.RuntimeInit&goir.UsesAlloc != 0 || fs.LocalAlloc || fs.LocalSafepoint {
+			t.Fatalf("%s must remain stack-only (no alloc/safepoint), got RuntimeInit=%#x LocalAlloc=%v LocalSafepoint=%v",
+				sym, fs.RuntimeInit, fs.LocalAlloc, fs.LocalSafepoint)
+		}
 	}
 }
 

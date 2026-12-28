@@ -90,9 +90,6 @@ type cliFlags struct {
 }
 
 func (f *cliFlags) optLevel() build.OptLevel {
-	if gcFlagsDisableOpt([]string(f.gcflags)) {
-		return build.OptO0
-	}
 	if f.optSelected {
 		return f.optVal
 	}

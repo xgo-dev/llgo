@@ -45,9 +45,15 @@ func TestGCFlagsParsingAndOptOverride(t *testing.T) {
 	if got := fl.optLevel(); got != build.OptO2 {
 		t.Fatalf("optLevel = %v, want OptO2", got)
 	}
+	// Package-scoped -gcflags (including -N/-l) are resolved per package in
+	// internal/dag rather than downgrading global cliFlags.optLevel().
+	fl.gcflags = multiStringFlag{"nosuchpkg=-N -l"}
+	if got := fl.optLevel(); got != build.OptO2 {
+		t.Fatalf("optLevel with scoped -gcflags='nosuchpkg=-N -l' = %v, want OptO2", got)
+	}
 	fl.gcflags = multiStringFlag{"all=-N -l"}
-	if got := fl.optLevel(); got != build.OptO0 {
-		t.Fatalf("optLevel with -gcflags='all=-N -l' = %v, want OptO0", got)
+	if got := fl.optLevel(); got != build.OptO2 {
+		t.Fatalf("optLevel with -gcflags='all=-N -l' = %v, want OptO2 (per-package -N applies in dag)", got)
 	}
 	if err := fl.validate(); err != nil {
 		t.Fatalf("validate valid -gcflags failed: %v", err)

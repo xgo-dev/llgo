@@ -2,6 +2,7 @@ package build
 
 import (
 	"fmt"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -177,12 +178,13 @@ func matchRelDirPattern(normPat, pkgDir, workDir string) bool {
 	}
 	cleanPkg := filepath.Clean(pkgDir)
 	cleanWork := filepath.Clean(workDir)
-	if !strings.Contains(normPat, "...") {
-		wantDir := filepath.Clean(filepath.Join(cleanWork, filepath.FromSlash(normPat)))
+	cleaned := path.Clean(normPat)
+	if !strings.Contains(cleaned, "...") {
+		wantDir := filepath.Clean(filepath.Join(cleanWork, filepath.FromSlash(cleaned)))
 		return cleanPkg == wantDir
 	}
 	anchor := cleanWork
-	rest := normPat
+	rest := cleaned
 	for strings.HasPrefix(rest, "../") {
 		anchor = filepath.Dir(anchor)
 		rest = strings.TrimPrefix(rest, "../")

@@ -138,20 +138,12 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 	rootOf := make([]ssa.ValueID, nVals)
 	rootLoops := make([][]*ssa.Loop, nVals)
 	slotHoldsLocal := make([]bool, nVals)
+	slotHoldsNonLocal := make([]bool, nVals)
 	slotHoldsLoopVal := make([]bool, nVals)
 	allSlotsMayHoldLocal := false
+	allSlotsMayHoldNonLocal := false
 	allSlotsMayHoldLoopVal := false
 	anyLoopLocalAlloc := false
-
-	isNonLocalInput := func(a ssa.ValueID) bool {
-		if a == ssa.NoValue || int(a) >= nVals {
-			return false
-		}
-		if isLocalPtr[a] {
-			return mayBeNonLocal[a]
-		}
-		return f.Value(a).Op() != OpConstNil
-	}
 
 	mergeRoot := func(cur, add ssa.ValueID) ssa.ValueID {
 		if add == ssa.NoValue {
@@ -173,6 +165,18 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 			return false
 		}
 		return slotHoldsLocal[root]
+	}
+	slotMayHoldNonLocal := func(root ssa.ValueID) bool {
+		if allSlotsMayHoldNonLocal {
+			return true
+		}
+		if root == multiRoot {
+			return allSlotsMayHoldNonLocal || anySlotTrue(slotHoldsNonLocal)
+		}
+		if root == ssa.NoValue {
+			return false
+		}
+		return slotHoldsNonLocal[root]
 	}
 	valEnclosingLoops := func(vid ssa.ValueID) ([]*ssa.Loop, bool) {
 		r := rootOf[vid]
@@ -230,14 +234,18 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 		for vi := range blk.NumValues() {
 			vid := blk.ValueID(vi)
 			v := f.Value(vid)
-			if allocMask[vid] && !v.Type().IsTuple() {
-				isLocalPtr[vid] = true
-				rootOf[vid] = vid
-				if len(blockLoops) > 0 && len(blockLoops[bid]) > 0 {
-					rootLoops[vid] = blockLoops[bid]
-					anyLoopLocalAlloc = true
+			if allocMask[vid] {
+				if !v.Type().IsTuple() {
+					isLocalPtr[vid] = true
+					rootOf[vid] = vid
+					if len(blockLoops) > 0 && len(blockLoops[bid]) > 0 {
+						rootLoops[vid] = blockLoops[bid]
+						anyLoopLocalAlloc = true
+					}
 				}
-			} else if v.Op() == OpSelectN && v.AuxInt() == 0 && v.NumArgs() > 0 && allocMask[v.ArgID(0)] {
+				continue
+			}
+			if v.Op() == OpSelectN && v.AuxInt() == 0 && v.NumArgs() > 0 && allocMask[v.ArgID(0)] {
 				isLocalPtr[vid] = true
 				rootOf[vid] = vid
 				if len(blockLoops) > 0 {
@@ -247,11 +255,22 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 						anyLoopLocalAlloc = true
 					}
 				}
+				continue
+			}
+			if !v.IsMemory() && (v.Type().HasPointers() || v.Type().IsTuple()) && isSeedNonLocalOrigin(v) {
+				mayBeNonLocal[vid] = true
 			}
 		}
 	}
 
 	var users [][]ssa.ValueID
+	markNonLocal := func(vid ssa.ValueID) bool {
+		if mayBeNonLocal[vid] {
+			return false
+		}
+		mayBeNonLocal[vid] = true
+		return true
+	}
 	markLocal := func(vid, root ssa.ValueID, nonLocal bool) bool {
 		changed := false
 		if !isLocalPtr[vid] {
@@ -268,6 +287,20 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 			changed = true
 		}
 		return changed
+	}
+	markSlotHoldsNonLocal := func(root ssa.ValueID) bool {
+		if root == multiRoot || root == ssa.NoValue {
+			if !allSlotsMayHoldNonLocal {
+				allSlotsMayHoldNonLocal = true
+				return true
+			}
+			return false
+		}
+		if !slotHoldsNonLocal[root] {
+			slotHoldsNonLocal[root] = true
+			return true
+		}
+		return false
 	}
 	markSlotHolds := func(root ssa.ValueID, fromLoop bool) bool {
 		changed := false
@@ -303,13 +336,17 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 				v := f.Value(vid)
 				op := v.Op()
 				hasLocalArg := false
+				hasNonLocalArg := false
 				for k := range v.NumArgs() {
-					if isLocalPtr[v.ArgID(k)] {
+					ak := v.ArgID(k)
+					if isLocalPtr[ak] {
 						hasLocalArg = true
-						break
+					}
+					if mayBeNonLocal[ak] {
+						hasNonLocalArg = true
 					}
 				}
-				if !hasLocalArg {
+				if !hasLocalArg && !hasNonLocalArg {
 					continue
 				}
 
@@ -317,87 +354,122 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 				case OpNilCheck, OpCmpEQ, OpCmpNE, OpCmpLT, OpCmpLE, OpCmpGT, OpCmpGE,
 					OpSliceLen, OpSliceCap, OpStringLen, OpIfaceType, OpMemZero, OpKeepAlive:
 				case OpLoad:
+					if !v.Type().HasPointers() && !v.Type().IsTuple() {
+						continue
+					}
 					ptr := v.ArgID(0)
-					if isLocalPtr[ptr] && v.Type().HasPointers() && slotMayHoldLocal(rootOf[ptr]) {
-						if markLocal(vid, multiRoot, true) {
+					if isLocalPtr[ptr] {
+						nl := mayBeNonLocal[ptr] || slotMayHoldNonLocal(rootOf[ptr])
+						if slotMayHoldLocal(rootOf[ptr]) {
+							if markLocal(vid, multiRoot, nl) {
+								changed = true
+							}
+						} else if nl && markNonLocal(vid) {
 							changed = true
 						}
+					} else if mayBeNonLocal[ptr] && markNonLocal(vid) {
+						changed = true
 					}
 				case OpStore:
-					if v.NumArgs() >= 2 && isLocalPtr[v.ArgID(1)] {
+					if v.NumArgs() >= 2 {
 						dst := v.ArgID(0)
 						val := v.ArgID(1)
-						if !isLocalPtr[dst] || mayBeNonLocal[dst] {
-							return true, true
+						if isLocalPtr[val] {
+							if !isLocalPtr[dst] || mayBeNonLocal[dst] {
+								return true, true
+							}
+							if loopEscapesToStoreDst(val, dst) {
+								return true, true
+							}
+							_, valInLoop := valEnclosingLoops(val)
+							if markSlotHolds(rootOf[dst], valInLoop) {
+								changed = true
+							}
 						}
-						if loopEscapesToStoreDst(val, dst) {
-							return true, true
-						}
-						_, valInLoop := valEnclosingLoops(val)
-						if markSlotHolds(rootOf[dst], valInLoop) {
-							changed = true
+						if isLocalPtr[dst] && mayBeNonLocal[val] {
+							if markSlotHoldsNonLocal(rootOf[dst]) {
+								changed = true
+							}
 						}
 					}
 				case OpMemCopy, OpSliceCopy:
-					if v.NumArgs() >= 2 && isLocalPtr[v.ArgID(1)] && slotMayHoldLocal(rootOf[v.ArgID(1)]) {
+					if v.NumArgs() >= 2 {
 						dst := v.ArgID(0)
 						src := v.ArgID(1)
-						if !isLocalPtr[dst] || mayBeNonLocal[dst] {
-							return true, true
+						if isLocalPtr[src] && slotMayHoldLocal(rootOf[src]) {
+							if !isLocalPtr[dst] || mayBeNonLocal[dst] {
+								return true, true
+							}
+							srcRoot := rootOf[src]
+							srcLoop := allSlotsMayHoldLoopVal || (srcRoot != ssa.NoValue && srcRoot != multiRoot && slotHoldsLoopVal[srcRoot])
+							if srcLoop || loopEscapesToStoreDst(src, dst) {
+								return true, true
+							}
+							if markSlotHolds(rootOf[dst], srcLoop) {
+								changed = true
+							}
 						}
-						srcRoot := rootOf[src]
-						srcLoop := allSlotsMayHoldLoopVal || (srcRoot != ssa.NoValue && srcRoot != multiRoot && slotHoldsLoopVal[srcRoot])
-						if srcLoop || loopEscapesToStoreDst(src, dst) {
-							return true, true
-						}
-						if markSlotHolds(rootOf[dst], srcLoop) {
-							changed = true
+						if isLocalPtr[dst] && (!isLocalPtr[src] || mayBeNonLocal[src] || slotMayHoldNonLocal(rootOf[src])) {
+							if markSlotHoldsNonLocal(rootOf[dst]) {
+								changed = true
+							}
 						}
 					}
-				case OpFieldAddr, OpIndexAddr, OpPtrAdd, OpSlicePtr, OpStringPtr, OpSliceSub:
-					if v.NumArgs() == 0 || !isLocalPtr[v.ArgID(0)] {
-						mayPromote = true
+				case OpFieldAddr, OpIndexAddr, OpPtrAdd, OpSlicePtr, OpStringPtr, OpSliceSub, OpSliceMake:
+					minArgs := 1
+					if op == OpSliceMake {
+						minArgs = 2
+					}
+					if v.NumArgs() < minArgs {
+						if hasLocalArg {
+							mayPromote = true
+						}
 						continue
 					}
-					for k := 1; k < v.NumArgs(); k++ {
-						if isLocalPtr[v.ArgID(k)] {
-							mayPromote = true
+					a0 := v.ArgID(0)
+					if isLocalPtr[a0] {
+						for k := 1; k < v.NumArgs(); k++ {
+							if isLocalPtr[v.ArgID(k)] {
+								mayPromote = true
+							}
 						}
-					}
-					if markLocal(vid, rootOf[v.ArgID(0)], mayBeNonLocal[v.ArgID(0)]) {
-						changed = true
-					}
-				case OpSliceMake:
-					if v.NumArgs() < 2 || !isLocalPtr[v.ArgID(0)] {
-						mayPromote = true
-						continue
-					}
-					for k := 1; k < v.NumArgs(); k++ {
-						if isLocalPtr[v.ArgID(k)] {
-							mayPromote = true
-						}
-					}
-					if markLocal(vid, rootOf[v.ArgID(0)], mayBeNonLocal[v.ArgID(0)]) {
-						changed = true
-					}
-				case OpConvert:
-					if v.Type().Kind() == TypeUintptr {
-						if users == nil {
-							users = BuildValueUsers(f)
-						}
-						if !IsPureAddressCompareUintptr(f, vid, users) && !IsNoEscapeCallOnlyUintptr(p, f, vid, users) {
-							mayPromote = true
-						}
-					} else if v.Type().HasPointers() {
-						if markLocal(vid, rootOf[v.ArgID(0)], mayBeNonLocal[v.ArgID(0)]) {
+						if markLocal(vid, rootOf[a0], mayBeNonLocal[a0]) {
 							changed = true
 						}
 					} else {
+						if hasLocalArg {
+							mayPromote = true
+						}
+						if mayBeNonLocal[a0] && markNonLocal(vid) {
+							changed = true
+						}
+					}
+				case OpConvert:
+					if v.Type().Kind() == TypeUintptr {
+						if hasLocalArg {
+							if users == nil {
+								users = BuildValueUsers(f)
+							}
+							if !IsPureAddressCompareUintptr(f, vid, users) && !IsNoEscapeCallOnlyUintptr(p, f, vid, users) {
+								mayPromote = true
+							}
+						}
+					} else if v.Type().HasPointers() && v.NumArgs() > 0 {
+						a0 := v.ArgID(0)
+						if isLocalPtr[a0] {
+							if markLocal(vid, rootOf[a0], mayBeNonLocal[a0]) {
+								changed = true
+							}
+						} else if mayBeNonLocal[a0] && markNonLocal(vid) {
+							changed = true
+						}
+					} else if hasLocalArg {
 						mayPromote = true
 					}
 				case OpPhi:
 					if !v.IsMemory() {
 						r := ssa.NoValue
+						hasLoc := false
 						nonLocal := false
 						for k := range v.NumArgs() {
 							a := v.ArgID(k)
@@ -408,31 +480,40 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 								if loopEscapesToHeader(a, bid) {
 									return true, true
 								}
+								hasLoc = true
 								r = mergeRoot(r, rootOf[a])
-								if mayBeNonLocal[a] {
-									nonLocal = true
-								}
-							} else if isNonLocalInput(a) {
+							}
+							if mayBeNonLocal[a] {
 								nonLocal = true
 							}
 						}
-						if markLocal(vid, r, nonLocal) {
+						if hasLoc {
+							if markLocal(vid, r, nonLocal) {
+								changed = true
+							}
+						} else if nonLocal && markNonLocal(vid) {
 							changed = true
 						}
 					}
 				case OpMakeTuple:
 					r := ssa.NoValue
+					hasLoc := false
 					nonLocal := false
 					for k := range v.NumArgs() {
 						a := v.ArgID(k)
 						if isLocalPtr[a] {
+							hasLoc = true
 							r = mergeRoot(r, rootOf[a])
-							if mayBeNonLocal[a] {
-								nonLocal = true
-							}
+						}
+						if mayBeNonLocal[a] {
+							nonLocal = true
 						}
 					}
-					if markLocal(vid, r, nonLocal) {
+					if hasLoc {
+						if markLocal(vid, r, nonLocal) {
+							changed = true
+						}
+					} else if nonLocal && markNonLocal(vid) {
 						changed = true
 					}
 				case OpSelectN:
@@ -443,13 +524,24 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 					switch src.Op() {
 					case OpMakeTuple:
 						idx := int(v.AuxInt())
-						if idx >= 0 && idx < src.NumArgs() && isLocalPtr[src.ArgID(idx)] {
-							if markLocal(vid, rootOf[src.ArgID(idx)], mayBeNonLocal[src.ArgID(idx)]) {
+						if idx >= 0 && idx < src.NumArgs() {
+							a := src.ArgID(idx)
+							if isLocalPtr[a] {
+								if markLocal(vid, rootOf[a], mayBeNonLocal[a]) {
+									changed = true
+								}
+							} else if mayBeNonLocal[a] && markNonLocal(vid) {
 								changed = true
 							}
 						}
 					case OpCall:
 						if v.Type().HasPointers() {
+							if markNonLocal(vid) {
+								changed = true
+							}
+							if !hasLocalArg {
+								continue
+							}
 							ce, ok := knownCallee[src.SymName()]
 							if !ok {
 								mayPromote = true
@@ -464,7 +556,6 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 							}
 							r := ssa.NoValue
 							hit := false
-							nonLocal := false
 							for k := range src.NumArgs() {
 								if k >= 64 || mask&(1<<k) == 0 {
 									continue
@@ -473,33 +564,45 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 								if isLocalPtr[a] {
 									hit = true
 									r = mergeRoot(r, rootOf[a])
-									if mayBeNonLocal[a] {
-										nonLocal = true
-									}
-								} else if isNonLocalInput(a) {
-									nonLocal = true
 								}
 							}
-							if hit && markLocal(vid, r, nonLocal) {
+							if hit && markLocal(vid, r, true) {
 								changed = true
 							}
 						}
 					default:
 						if v.Type().HasPointers() {
-							if markLocal(vid, rootOf[src.ID()], mayBeNonLocal[src.ID()]) {
+							if isLocalPtr[src.ID()] {
+								if markLocal(vid, rootOf[src.ID()], mayBeNonLocal[src.ID()]) {
+									changed = true
+								}
+							} else if mayBeNonLocal[src.ID()] && markNonLocal(vid) {
 								changed = true
 							}
 						}
 					}
 				case OpCall:
+					if !hasLocalArg {
+						continue
+					}
 					sym := v.SymName()
 					if sym == "internal/abi.NoEscape" {
 						continue
 					}
-					if callee := p.Func(sym); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 {
+					if isReadOnlyNoEscapeDecl(sym) {
 						continue
 					}
-					if isReadOnlyNoEscapeDecl(sym) {
+					// Non-read-only calls receiving a local address may store a
+					// non-local pointer into that local slot.
+					for k := range v.NumArgs() {
+						a := v.ArgID(k)
+						if isLocalPtr[a] {
+							if markSlotHoldsNonLocal(rootOf[a]) {
+								changed = true
+							}
+						}
+					}
+					if callee := p.Func(sym); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 {
 						continue
 					}
 					if c, ok := rtcontract.LookupRuntimeContract(sym); ok && c.Escape == rtcontract.EscapeNoEscape {
@@ -512,13 +615,9 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 					}
 					retRoot := ssa.NoValue
 					retAliases := false
-					retNonLocal := false
 					for k := range v.NumArgs() {
 						a := v.ArgID(k)
 						if !isLocalPtr[a] {
-							if k < 64 && ce.RetAliasParamMask&(1<<k) != 0 && isNonLocalInput(a) {
-								retNonLocal = true
-							}
 							continue
 						}
 						if k >= 64 || ce.NoEscapeParamMask&(1<<k) == 0 {
@@ -528,33 +627,55 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 						if ce.RetAliasParamMask&(1<<k) != 0 {
 							retAliases = true
 							retRoot = mergeRoot(retRoot, rootOf[a])
-							if mayBeNonLocal[a] {
-								retNonLocal = true
-							}
 						}
 					}
-					if retAliases && markLocal(vid, retRoot, retNonLocal) {
+					if retAliases && markLocal(vid, retRoot, true) {
 						changed = true
 					}
 				case OpIntrinsic:
 					name := v.SymName()
-					if isPureReadOnlyIntrinsic(name) || v.HasFlag(FlagNoEscape) {
-						continue
-					}
-					if (name == "unsafe.String" || name == "unsafe.Slice") && v.NumArgs() > 0 && isLocalPtr[v.ArgID(0)] {
-						if markLocal(vid, rootOf[v.ArgID(0)], mayBeNonLocal[v.ArgID(0)]) {
+					if (name == "unsafe.String" || name == "unsafe.Slice") && v.NumArgs() > 0 {
+						a0 := v.ArgID(0)
+						if isLocalPtr[a0] {
+							if markLocal(vid, rootOf[a0], mayBeNonLocal[a0]) {
+								changed = true
+							}
+							continue
+						}
+						if mayBeNonLocal[a0] && markNonLocal(vid) {
 							changed = true
 						}
 						continue
 					}
+					if !hasLocalArg {
+						continue
+					}
+					if isPureReadOnlyIntrinsic(name) || v.HasFlag(FlagNoEscape) {
+						continue
+					}
+					for k := range v.NumArgs() {
+						if isLocalPtr[v.ArgID(k)] && markSlotHoldsNonLocal(rootOf[v.ArgID(k)]) {
+							changed = true
+						}
+					}
 					mayPromote = true
 				case OpForeignCall:
+					if !hasLocalArg {
+						continue
+					}
+					for k := range v.NumArgs() {
+						if isLocalPtr[v.ArgID(k)] && markSlotHoldsNonLocal(rootOf[v.ArgID(k)]) {
+							changed = true
+						}
+					}
 					if v.HasFlag(FlagNoEscape) {
 						continue
 					}
 					mayPromote = true
 				default:
-					mayPromote = true
+					if hasLocalArg {
+						mayPromote = true
+					}
 				}
 			}
 
@@ -580,4 +701,35 @@ func anySlotTrue(s []bool) bool {
 		}
 	}
 	return false
+}
+
+func isSeedNonLocalOrigin(v Value) bool {
+	switch v.Op() {
+	case OpInitMem, OpConstNil, OpConstZero, OpConstInt, OpConstFloat, OpConstString, OpUndef,
+		OpStore, OpMemCopy, OpMemZero, OpSliceCopy,
+		OpNilCheck, OpBoundsCheck, OpSliceBoundsCheck,
+		OpPhi, OpMakeTuple,
+		OpFieldAddr, OpIndexAddr, OpPtrAdd, OpSlicePtr, OpStringPtr, OpSliceSub, OpSliceMake,
+		OpLoad:
+		return false
+	case OpSelectN:
+		if v.NumArgs() == 0 {
+			return false
+		}
+		switch v.Arg(0).Op() {
+		case OpCall, OpCallIndirect, OpForeignCall, OpIfaceCall,
+			OpMapLookup, OpMapIterNext, OpChanRecv, OpChanSelect,
+			OpTypeAssert, OpAtomic, OpRecover:
+			return true
+		default:
+			return false
+		}
+	case OpConvert:
+		return v.Type().HasPointers() && (v.NumArgs() == 0 || !v.Arg(0).Type().HasPointers())
+	case OpIntrinsic:
+		name := v.SymName()
+		return name != "unsafe.String" && name != "unsafe.Slice"
+	default:
+		return true
+	}
 }

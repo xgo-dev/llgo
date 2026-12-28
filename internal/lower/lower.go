@@ -52,6 +52,7 @@ type Options struct {
 	StringOverrides                 map[string]string
 	HideInternalSymbols             bool
 	InlineRuntimeHooks              bool // Attach alwaysinline GC/TLS hooks before Verify/ShardCGU
+	DisableInline                   bool // Honor per-package -gcflags=-l by stamping AttrNoInline on package defs
 	DisableSingleThreadCCallElision bool // Force full m.cState isolation even when !UsesGoSpawn
 	SaturatingFloatToInt            bool // Use saturating float-to-int lowering (-gcflags=-d=converthash=qy)
 }
@@ -256,7 +257,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Attach alwaysinline runtime GC/TLS hooks before freezing CGU (ShardCGU
 	// replicates them on demand into referencing shards).
-	if opts.InlineRuntimeHooks {
+	if opts.InlineRuntimeHooks && !opts.DisableInline {
 		if err := AttachRuntimeInlineHooksForTarget(cgu, pkg.WordSize(), opts.Target); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}
@@ -268,6 +269,16 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Pin &runtime.gTLS in swiftself register on 64-bit native-TLS targets.
 	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target)
+
+	// Honor per-package -gcflags=-l through LLVM optimization/LTO by stamping
+	// AttrNoInline on all package-defined functions.
+	if opts.DisableInline {
+		for _, fn := range cgu.Funcs {
+			if fn != nil && fn.NumBlocks() > 0 && fn.Spec.Linkage != lir.LinkAvailableExternally {
+				fn.Spec.Attr = (fn.Spec.Attr &^ lir.AttrAlwaysInline) | lir.AttrNoInline
+			}
+		}
+	}
 
 	// Stage 6.5a: Target-aware DWARF debug metadata.
 	if opts.DebugInfo {

@@ -73,6 +73,10 @@ func (d *Driver) buildRuntimeUnitCGU(
 	gcProf gc.Profile,
 	coroMode coro.Mode,
 ) (*lir.CGU, error) {
+	rtGC, err := resolveRuntimeUnitGCFlags(cfg, goTC)
+	if err != nil {
+		return nil, err
+	}
 	fset := token.NewFileSet()
 	astFiles := make([]*ast.File, 0, len(ps.Sources))
 	fileDirs := make([]*directive.FileDirectives, 0, len(ps.Sources))
@@ -129,12 +133,15 @@ func (d *Driver) buildRuntimeUnitCGU(
 		return nil, fmt.Errorf("dag: ipa verify pure-Go runtime: %w", err)
 	}
 	work := goPkg.Derive()
-	if err := opt.RunOn(work, facts, opt.Options{Target: spec}); err != nil {
+	if err := opt.RunOn(work, facts, opt.Options{
+		Target:        spec,
+		DisableInline: rtGC.DisableInline,
+	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 4 opt pure-Go runtime: %w", err)
 	}
 	if err := coro.LowerInto(work, facts, coro.Options{
 		Mode:         coroMode,
-		OptimizeSize: cfg.OptLevel == build.OptOz,
+		OptimizeSize: cfg.OptLevel == build.OptOz && !rtGC.DisableOpt,
 	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 5 coro pure-Go runtime: %w", err)
 	}
@@ -153,6 +160,8 @@ func (d *Driver) buildRuntimeUnitCGU(
 		DebugInfo:                       effDbg || needLineTables,
 		LineTablesOnly:                  needLineTables,
 		DisableSingleThreadCCallElision: true,
+		SaturatingFloatToInt:            rtGC.SaturatingFloatToInt,
+		DisableInline:                   rtGC.DisableInline,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("dag: stage 6 lower pure-Go runtime: %w", err)
@@ -218,6 +227,10 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	maxWorkers int,
 	codegenSem *prioritySem,
 ) ([]ArtifactRef, bool, error) {
+	rtGC, err := resolveRuntimeUnitGCFlags(cfg, goTC)
+	if err != nil {
+		return nil, false, err
+	}
 	ovCfg := buildOverlayConfig(
 		spec, goTC, gcProfileOverlayTag(gcProf), coroMode.String(),
 		cfg.ASan || cfg.Race || cfg.MSan, true, cfg.BuildTags,
@@ -234,6 +247,10 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	h.Write(fp[:])
 	h.Write(baseCodegenCfg[:])
 	h.Write(ps.Hash[:])
+	if b := gcFlagsOptionsByte(rtGC); b != 0 {
+		writeLenStr(h, "llgo-rt-gcflags-v1")
+		h.Write([]byte{b})
+	}
 	var key [32]byte
 	h.Sum(key[:0])
 
@@ -274,7 +291,9 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	hasInit := cguDefinesExternalFunc(cgu, "runtime.init")
 
 	rtOpts := backendOpts
-	if rtOpts.OptLevel == backend.OptO0 {
+	if rtGC.DisableOpt {
+		rtOpts.OptLevel = backend.OptO0
+	} else if rtOpts.OptLevel == backend.OptO0 {
 		rtOpts.OptLevel = backend.OptO2
 	}
 	shards, serr := lir.ShardCGU(cgu, lir.ShardOptions{

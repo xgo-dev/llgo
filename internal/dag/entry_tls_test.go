@@ -1,6 +1,8 @@
 package dag
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -158,6 +161,55 @@ func TestCGURuntimeStartupDefenseInDepth(t *testing.T) {
 		t.Fatal("reachable rtti.hash.str via rtti.type.string must force runtime startup")
 	}
 
+	// Real user module named rtti.example.org must NEVER be treated as discardable RTTI.
+	rttiModCGU := lir.NewCGU("rtti.example.org", 8)
+	voidT := rttiModCGU.AddType(lir.PhysVoid, 0, 1)
+	readFn := rttiModCGU.AddFunc(lir.FuncSpec{
+		Sym:     "rtti.example.org.Read",
+		Sig:     lir.FuncSig{CallConv: lir.CCGo},
+		Linkage: lir.LinkExternal,
+	})
+	rb := readFn.NewBlock()
+	rb.AddValue(lir.OpCall, voidT, 0, "runtime.GOMAXPROCS")
+	rb.Set(lir.BlockRet, nil, nil)
+	if !cguRequiresRuntimeStartup(rttiModCGU) {
+		t.Fatal("module rtti.example.org calling runtime.GOMAXPROCS must force runtime startup")
+	}
+
+	// Non-passthrough read of rewritten swiftself TLS parameter must force runtime
+	// startup, while forwarding swiftself to minimal runtime.printstring must not.
+	makeSwiftSelfCGU := func(readTLS bool) *lir.CGU {
+		cgu := lir.NewCGU("main", 8)
+		vT := cgu.AddType(lir.PhysVoid, 0, 1)
+		pT := cgu.AddType(lir.PhysPtr, 8, 8)
+		i64T := cgu.AddType(lir.PhysI64, 8, 8)
+		tlsSpec := lir.ParamSpec{TypeID: pT, Attr: lir.ParamSwiftSelf | lir.ParamNonNull}
+		cgu.AddFunc(lir.FuncSpec{
+			Sym:     "runtime.printstring",
+			Sig:     lir.FuncSig{CallConv: lir.CCGo, Params: []lir.ParamSpec{tlsSpec}},
+			Linkage: lir.LinkExternal,
+		})
+		mfn := cgu.AddFunc(lir.FuncSpec{
+			Sym: "main.main",
+			Sig: lir.FuncSig{CallConv: lir.CCGo, Params: []lir.ParamSpec{tlsSpec}},
+		})
+		b := mfn.NewBlock()
+		tlsParam := b.AddValue(lir.OpParam, pT, 0, "tls")
+		if readTLS {
+			b.AddValue(lir.OpLoad, i64T, 0, "", tlsParam.ID)
+		} else {
+			b.AddValue(lir.OpCall, vT, 0, "runtime.printstring", tlsParam.ID)
+		}
+		b.Set(lir.BlockRet, nil, nil)
+		return cgu
+	}
+	if cguRequiresRuntimeStartup(makeSwiftSelfCGU(false)) {
+		t.Fatal("pure swiftself passthrough to runtime.printstring must not force runtime startup")
+	}
+	if !cguRequiresRuntimeStartup(makeSwiftSelfCGU(true)) {
+		t.Fatal("non-passthrough load from swiftself TLS param must force runtime startup")
+	}
+
 	zeroSum := &goir.RawSummary{
 		PkgPath: "main",
 		Reach:   &goir.ReachSummary{InitPure: true},
@@ -205,22 +257,22 @@ func TestPerPackageConverthashCacheKeyAndScoping(t *testing.T) {
 	// Main-only -gcflags=-d=converthash=qy changes main's pkgCfg without changing example.com/lib's pkgCfg.
 	cfgMainOnly := build.Config{OptLevel: build.OptO2, GCFlags: []string{"-d=converthash=qy"}}
 	cfgPlain := build.Config{OptLevel: build.OptO2}
-	mainPlain, err := computePkgCodegenConfig(baseCfg, cfgPlain, prep, "main")
+	mainPlain, err := computePkgCodegenConfig(baseCfg, cfgPlain, prep, nil, "main")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mainSat, err := computePkgCodegenConfig(baseCfg, cfgMainOnly, prep, "main")
+	mainSat, err := computePkgCodegenConfig(baseCfg, cfgMainOnly, prep, nil, "main")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if mainPlain == mainSat {
 		t.Fatal("main pkgCfg must change when -gcflags=-d=converthash=qy applies to main")
 	}
-	libPlain, err := computePkgCodegenConfig(baseCfg, cfgPlain, prep, "example.com/lib")
+	libPlain, err := computePkgCodegenConfig(baseCfg, cfgPlain, prep, nil, "example.com/lib")
 	if err != nil {
 		t.Fatal(err)
 	}
-	libWithMainFlag, err := computePkgCodegenConfig(baseCfg, cfgMainOnly, prep, "example.com/lib")
+	libWithMainFlag, err := computePkgCodegenConfig(baseCfg, cfgMainOnly, prep, nil, "example.com/lib")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,15 +286,15 @@ func TestPerPackageConverthashCacheKeyAndScoping(t *testing.T) {
 	cfgOverridden := build.Config{OptLevel: build.OptO2, GCFlags: []string{"-d=converthash=qy", "-l"}}
 	cfgOnlyL := build.Config{OptLevel: build.OptO2, GCFlags: []string{"-l"}}
 	cfgCleared := build.Config{OptLevel: build.OptO2, GCFlags: []string{"-d=converthash=qy", ""}}
-	mainOverridden, err := computePkgCodegenConfig(baseCfg, cfgOverridden, prep, "main")
+	mainOverridden, err := computePkgCodegenConfig(baseCfg, cfgOverridden, prep, nil, "main")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mainOnlyL, err := computePkgCodegenConfig(baseCfg, cfgOnlyL, prep, "main")
+	mainOnlyL, err := computePkgCodegenConfig(baseCfg, cfgOnlyL, prep, nil, "main")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mainCleared, err := computePkgCodegenConfig(baseCfg, cfgCleared, prep, "main")
+	mainCleared, err := computePkgCodegenConfig(baseCfg, cfgCleared, prep, nil, "main")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,5 +303,48 @@ func TestPerPackageConverthashCacheKeyAndScoping(t *testing.T) {
 	}
 	if mainCleared != mainPlain {
 		t.Fatal("explicit empty -gcflags= must clear earlier -gcflags=-d=converthash=qy back to plain")
+	}
+
+	// Empty Config.Dir must resolve relative '.' against os.Getwd(), NOT entryNode.Dir.
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryOtherDir := filepath.Join(t.TempDir(), "entrypkg")
+	prepRel := &preparedBuild{
+		spec:         spec,
+		entryPkgPath: "example.com/entry",
+		entryNode:    &packages.GraphNode{PkgPath: "example.com/entry", Dir: entryOtherDir},
+		nodeByPkg: map[string]*packages.GraphNode{
+			"example.com/entry": {PkgPath: "example.com/entry", Dir: entryOtherDir},
+			"example.com/cwd":   {PkgPath: "example.com/cwd", Dir: wd},
+		},
+	}
+	cfgEmptyDir := build.Config{GCFlags: []string{".=-d=converthash=qy"}}
+	if got, err := resolvePkgSaturatingFloatToInt(cfgEmptyDir, prepRel, "example.com/entry"); err != nil || got {
+		t.Fatalf("empty Config.Dir wrongly matched entryNode.Dir for '.': got=%v err=%v", got, err)
+	}
+	if got, err := resolvePkgSaturatingFloatToInt(cfgEmptyDir, prepRel, "example.com/cwd"); err != nil || !got {
+		t.Fatalf("empty Config.Dir failed to match os.Getwd() for '.': got=%v err=%v", got, err)
+	}
+
+	// ReadRuntimeBody gate must block runtime inline helpers when runtime has -l or mismatched converthash.
+	dummyRead := func(string) (goir.Func, bool) { return goir.Func{}, false }
+	if fn := wrapRuntimeBodyReader(build.Config{GCFlags: []string{"runtime=-l"}}, prep, build.GCFlagsPkgOptions{}, dummyRead); fn != nil {
+		t.Fatal("wrapRuntimeBodyReader must return nil when runtime has -l")
+	}
+	if fn := wrapRuntimeBodyReader(build.Config{GCFlags: []string{"runtime=-d=converthash=qy"}}, prep, build.GCFlagsPkgOptions{}, dummyRead); fn != nil {
+		t.Fatal("wrapRuntimeBodyReader must return nil when runtime converthash differs from caller")
+	}
+	if fn := wrapRuntimeBodyReader(build.Config{GCFlags: []string{"all=-d=converthash=qy"}}, prep, build.GCFlagsPkgOptions{SaturatingFloatToInt: true}, dummyRead); fn == nil {
+		t.Fatal("wrapRuntimeBodyReader must allow runtime helpers when caller and runtime match")
+	}
+
+	// Synthesized runtime unit rejects effective selective converthash.
+	if _, err := resolveRuntimeUnitGCFlags(build.Config{GCFlags: []string{"runtime=-d=converthash=q0"}}, nil); err == nil {
+		t.Fatal("resolveRuntimeUnitGCFlags must reject effective selective runtime=-d=converthash=q0")
+	}
+	if rtGC, err := resolveRuntimeUnitGCFlags(build.Config{GCFlags: []string{"std=-l -N -d=converthash=qy"}}, nil); err != nil || !rtGC.SaturatingFloatToInt || !rtGC.DisableInline || !rtGC.DisableOpt {
+		t.Fatalf("resolveRuntimeUnitGCFlags(std=-l -N -d=converthash=qy) = (%+v, %v)", rtGC, err)
 	}
 }

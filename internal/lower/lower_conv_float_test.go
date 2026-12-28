@@ -346,3 +346,29 @@ func TestFloatToIntAMD64SaturatingEmitIRAndNaNParity(t *testing.T) {
 		t.Fatalf("uint64(-Inf) = %#x, want 0", got)
 	}
 }
+
+func TestLowerDisableInlineStampsNoInlineAttr(t *testing.T) {
+	amd64Spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("resolve amd64: %v", err)
+	}
+	pkg := buildFloatConvPkg(t, goir.TypeFloat64, goir.TypeUint32)
+	cgu, err := lower.Run(pkg, nil, lower.Options{
+		Target:        amd64Spec,
+		DisableInline: true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	fn := cgu.Func("example.com/fconv.Conv")
+	if fn == nil || !fn.Spec.HasAttr(lir.AttrNoInline) {
+		t.Fatalf("DisableInline must stamp lir.AttrNoInline on package-defined func, got %v", fn)
+	}
+	ir, err := llvm.EmitIR(cgu, backend.Options{Target: amd64Spec})
+	if err != nil {
+		t.Fatalf("llvm.EmitIR: %v", err)
+	}
+	if !strings.Contains(ir, "noinline") {
+		t.Fatalf("DisableInline LLVM IR missing noinline attribute:\n%s", ir)
+	}
+}

@@ -32,6 +32,7 @@ type pkgCodegenPlan struct {
 	sliceHash           [32]byte
 	pkgCfg              [32]byte
 	needsRuntimeStartup bool
+	disableOpt          bool
 	goReady             []ArtifactRef
 	goShardPlan         *lir.ShardPlan
 	goShardCount        int
@@ -71,11 +72,12 @@ func (d *Driver) lowerPackageToCGU(
 	if gcErr != nil {
 		return nil, 0, 0, gcErr
 	}
+	pkgOptO0 := cfg.OptLevel == build.OptO0 || pkgGC.DisableOpt
 	var readFn, readRuntimeFn func(string) (goir.Func, bool)
 	if br != nil && !pkgGC.DisableInline {
 		readFn = wrapCrossPkgBodyReader(cfg, prep, pkgPath, pkgGC, br.read)
-		if cfg.OptLevel != build.OptO0 && pkgUsesRuntimeInlineHelpers(prep, pkgPath) {
-			readRuntimeFn = br.readRuntime
+		if !pkgOptO0 && pkgUsesRuntimeInlineHelpers(prep, pkgPath) {
+			readRuntimeFn = wrapRuntimeBodyReader(cfg, prep, pkgGC, br.readRuntime)
 		}
 	}
 	if err := opt.RunOn(work, prep.facts, opt.Options{
@@ -113,8 +115,9 @@ func (d *Driver) lowerPackageToCGU(
 	effDbg := effectiveBuildDebugInfo(prep.spec, cfg, prep.ldSpec, isIR)
 	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
 	lowerOpts.SaturatingFloatToInt = pkgGC.SaturatingFloatToInt
+	lowerOpts.DisableInline = pkgGC.DisableInline
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
-	lowerOpts.InlineRuntimeHooks = cfg.OptLevel != build.OptO0 && pkgPath != "runtime"
+	lowerOpts.InlineRuntimeHooks = !pkgOptO0 && !pkgGC.DisableInline && pkgPath != "runtime"
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||
 		coroMode != coro.ModeStackless ||
 		(cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground)
@@ -277,7 +280,12 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 				pl := &plans[idx]
 				pl.pkgPath = pPath
-				pkgCfg, scErr := computePkgCodegenConfig(baseCodegenCfg, cfg, prep, pPath)
+				pkgGC, gcErr := resolvePkgGCFlags(cfg, prep, pPath)
+				if gcErr != nil {
+					return gcErr
+				}
+				pl.disableOpt = pkgGC.DisableOpt
+				pkgCfg, scErr := computePkgCodegenConfig(baseCodegenCfg, cfg, prep, diskCache, pPath)
 				if scErr != nil {
 					return scErr
 				}
@@ -427,7 +435,11 @@ func (d *Driver) buildReachableCodegenActions(
 					tasks = append(tasks, weightedCodegenTask{weight: weight, run: fn})
 				}
 
-				d.appendLazyShardCodegenTasks(pl, diskCache, codegenSem, backendOpts, cgTID, counters, trace, addTask)
+				pkgBackendOpts := backendOpts
+				if pl.disableOpt {
+					pkgBackendOpts.OptLevel = backend.OptO0
+				}
+				d.appendLazyShardCodegenTasks(pl, diskCache, codegenSem, pkgBackendOpts, cgTID, counters, trace, addTask)
 
 				if !pl.asmHit && len(pl.asmFiles) > 0 {
 					for ai, af := range pl.asmFiles {
