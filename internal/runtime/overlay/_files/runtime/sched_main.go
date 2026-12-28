@@ -17,31 +17,44 @@ var (
 	rtNeverDone    uint32
 )
 
-// rtIsExtG reports whether gp is an external C thread's dedicated root g.
-//
 //go:nosplit
-func rtIsExtG(gp *g) bool {
-	return gp != nil && gp.isMain && rtAtomicLoad32(&gp.isMainCoro) == 0 && gp.m != nil && gp.m.id < 0
+func rtResolveCurrentG(t *tlsState, mp *mState) *g {
+	gp := (*g)(t.curG)
+	if gp == nil && mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.execKind) != gExecStackless {
+		gp = &rtSched.mainG
+	}
+	return gp
 }
 
-// rtNeedsDirectMPark reports whether gp must park synchronously on its own
-// OS thread's gp.mParkFutex (LockOSThread-pinned goroutine, external C thread,
-// non-activeLoop Go->C->Go callback, or stack-pinned mainG outside rtRunMain)
-// rather than driving the M0 scheduler loop.
+// rtCanSuspendOn reports whether gp on mp can suspend as a stackless coroutine.
+// Checking gp.role != gRoleNormal skips an atomic load for normal goroutines.
 //
 //go:nosplit
-func rtNeedsDirectMPark(mp *mState, gp *g) bool {
-	if gp == nil {
+func rtCanSuspendOn(mp *mState, gp *g) bool {
+	if gp == nil || mp == nil || !mp.activeLoop {
 		return false
 	}
-	if gp.lockedCount > 0 || (rtIsExtG(gp) && (mp == nil || mp.id < 0)) {
-		return true
+	if gp.role != gRoleNormal && rtAtomicLoadRelaxed32(&gp.execKind) != gExecStackless {
+		return false
 	}
-	if mp != nil && !mp.activeLoop {
-		return true
-	}
-	return gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0
+	return gp.lockedCount == 0
 }
+
+//go:nosplit
+func rtCanSuspend() bool {
+	t := rtCurTLS()
+	mp := t.m
+	if mp == nil || !mp.activeLoop {
+		return false
+	}
+	return rtCanSuspendOn(mp, rtResolveCurrentG(t, mp))
+}
+
+//go:nosplit
+func rtIsExtG(gp *g) bool { return gp != nil && gp.role == gRoleForeignExt }
+
+//go:nosplit
+func rtNeedsDirectMPark(mp *mState, gp *g) bool { return gp != nil && !rtCanSuspendOn(mp, gp) }
 
 // rtBlockForeverDeadlock blocks the current goroutine forever (nil channel or
 // empty select{}). Direct-parked goroutines (LockOSThread-pinned, foreign C
@@ -424,7 +437,7 @@ func rtMaxSpinningMs(np int32) uint32 {
 //go:nosplit
 //go:nowritebarrier
 func rtFinishMainG(gp *g) {
-	if gp == nil || rtAtomicLoad32(&gp.isMainCoro) == 0 {
+	if gp == nil || gp.role != gRoleMain || rtAtomicLoad32(&gp.execKind) != gExecStackless {
 		return
 	}
 	if gp.lockedCount > 0 {
@@ -533,7 +546,7 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	rtAtomicStoreRelaxed32(&rtMainDone, 0)
 	rtAtomicStoreRelaxed32(&rtMainExited, 0)
 	rtAtomicStoreRelaxed32(&rtMainGoexited, 0)
-	rtAtomicStore32(&gp.isMainCoro, 1)
+	rtAtomicStore32(&gp.execKind, gExecStackless)
 
 	prevActive := mp.activeLoop
 	mp.activeLoop = true
@@ -555,7 +568,7 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	// Synchronize with rtFinishMainG on a worker M before clearing mainG state.
 	_ = rtAtomicLoad32(&rtMainDone)
 	mp.activeLoop = prevActive
-	rtAtomicStore32(&gp.isMainCoro, 0)
+	rtAtomicStore32(&gp.execKind, gExecDirectThread)
 	t.curG = unsafe.Pointer(gp)
 	rtAtomicStoreSeq32(&rtMainExited, 1)
 	if rtSchedStatsOn {
@@ -605,8 +618,14 @@ func rtWakeAllWorkers() {
 	}
 }
 
+//go:nosplit
+func rtExtTimerWaiterCount() uint32 { return uint32(rtAtomicLoad64(&rtExtWaiters)) }
+
+//go:nosplit
+func rtExtPollWaiterCount() uint32 { return uint32(rtAtomicLoad64(&rtExtWaiters) >> 32) }
+
 // rtNetpollReleaseOwner clears rtNetpollOwner with Dekker ordering and hands
-// netpoll ownership off immediately to an idle worker M when waiters remain.
+// netpoll/timer ownership off immediately when waiters remain.
 //
 //go:nosplit
 func rtNetpollReleaseOwner(handoff bool) {
@@ -617,22 +636,25 @@ func rtNetpollReleaseOwner(handoff bool) {
 	rtAtomicFence()
 	if rtPollWaiterCount() > 0 {
 		rtWakeP()
-		if rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 {
+		if rtExtPollWaiterCount() > 0 {
 			rtWakeExtPoller()
 		}
+	} else if rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0 {
+		rtWakeExtPoller()
 	}
 }
 
-// rtWakeExtPoller wakes an idle worker M (or spawns at most one helper worker
-// M above the GOMAXPROCS P budget) so parked foreign C threads waiting on
-// timers or netpoll make progress even when all Ps are occupied.
+// rtWakeExtPoller wakes an idle worker M, wakes parked gMainM (e.g. when mainG
+// migrated onto a worker M under GOMAXPROCS=1), or spawns at most one helper
+// worker M above the GOMAXPROCS P budget so parked foreign C threads waiting
+// on timers or netpoll make progress even when all Ps are occupied.
 //
 //go:nosplit
 func rtWakeExtPoller() {
 	if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
 		return
 	}
-	if rtAtomicLoadSeq32(&rtExtTimerWaiters) == 0 && rtAtomicLoadSeq32(&rtExtPollWaiters) == 0 {
+	if rtAtomicLoadSeq64(&rtExtWaiters) == 0 {
 		return
 	}
 	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
@@ -642,14 +664,13 @@ func rtWakeExtPoller() {
 		rtNetpollBreak()
 		return
 	}
+	var hadTok bool
 	for {
 		st := rtAtomicLoad64(&rtWorkerPark)
 		w := st >> 32
 		tok := st & 0xFFFFFFFF
 		if w <= tok {
-			if tok > 0 {
-				return
-			}
+			hadTok = tok > 0
 			break
 		}
 		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|(tok+1)) {
@@ -660,6 +681,13 @@ func rtWakeExtPoller() {
 			osFutexWake(&rtWorkerWakeSeq, 1)
 			return
 		}
+	}
+	if rtAtomicLoadSeq32(&rtMainParked) != 0 {
+		rtWakeMainM()
+		return
+	}
+	if hadTok {
+		return
 	}
 	if rtAtomicLoad32(&rtSpawningMs) > 0 {
 		return
@@ -693,7 +721,7 @@ func rtWakeExtPoller() {
 
 //go:nosplit
 func rtReadExtTimerWaiterCount() uint32 {
-	return rtAtomicLoadSeq32(&rtExtTimerWaiters)
+	return uint32(rtAtomicLoadSeq64(&rtExtWaiters))
 }
 
 //go:nosplit
@@ -702,6 +730,6 @@ func rtReadExtPollState(owner, waiters *uint32) {
 		*owner = rtAtomicLoadSeq32(&rtNetpollOwner)
 	}
 	if waiters != nil {
-		*waiters = rtAtomicLoadSeq32(&rtExtPollWaiters)
+		*waiters = uint32(rtAtomicLoadSeq64(&rtExtWaiters) >> 32)
 	}
 }

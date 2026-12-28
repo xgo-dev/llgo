@@ -108,6 +108,12 @@ func rtShrinkDetachRetiredPsSTW(self *mState, prev, n int) int {
 		bit := uint64(1) << uint32(pp.id)
 		rtAtomicAnd64(&rtActivePMask, ^bit)
 		rtAtomicAnd64(&rtRunningPMask, ^bit)
+		st := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
+		if st == mCStateInC || st == mCStateDetachedSTW {
+			if rtAtomicXchg32(&mp.inSyscallDetached, 1) == 0 {
+				rtAtomicXadd32(&rtDetachedMs, 1)
+			}
+		}
 		rtPreemptArmDetachedGoM(mp)
 	}
 	hi := int32(rtAtomicLoad32(&rtHighWaterP))
@@ -427,17 +433,14 @@ func goreadyNoWake(gp *g, next bool) bool {
 	if gp == nil {
 		return false
 	}
-	if gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+	if gp.usesDirectPark() {
 		if rtMultiM != 0 {
 			rtWakeDirectParkedG(gp)
 		}
 		return false
 	}
 	if rtMultiM == 0 {
-		if gp.isMain && gp.parkState == gParkNone {
-			return false
-		}
-		if gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
+		if gp.parkState == gParkNone {
 			return false
 		}
 		if gp.hasFlag(gFlagNeedWorkerM) {

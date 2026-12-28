@@ -307,7 +307,7 @@ func gcScanOneG(gp *g) {
 	if gp == nil {
 		return
 	}
-	if !gp.isMain {
+	if gp.role == gRoleNormal {
 		gcShade(unsafe.Pointer(gp))
 	}
 	if gp.status == gDead || gp.status == gIdle {
@@ -472,7 +472,7 @@ func rtFreeGSpillChunk(head, tail *g, n uint32) {
 
 //go:nosplit
 func rtFreeGOnP(pp *pState, gp *g) {
-	if gp == nil || gp.isMain {
+	if gp == nil || gp.role != gRoleNormal {
 		return
 	}
 	if (gp.flags & gFlagResetSlowMask) != 0 {
@@ -718,8 +718,10 @@ func rtFinishGOnM(mp *mState, gp *g) {
 	if gp == nil {
 		return
 	}
-	if gp.isMain {
-		rtFinishMainG(gp)
+	if gp.role != gRoleNormal {
+		if gp.role == gRoleMain {
+			rtFinishMainG(gp)
+		}
 		return
 	}
 	if gp.hasFlag(gFlagNeedWorkerM) {

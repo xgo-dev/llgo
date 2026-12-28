@@ -360,7 +360,7 @@ func TestRuntimeLayoutMatchesDevOverlayStructs(t *testing.T) {
 				"fn":             "fn",
 				"sched_next":     "schedNext",
 				"prof_labels":    "profLabels",
-				"is_main_coro":   "isMainCoro",
+				"is_main_coro":   "execKind",
 				"park_state":     "parkState",
 				"locked_parked":  "lockedParked",
 				"m_park_futex":   "mParkFutex",
@@ -369,7 +369,7 @@ func TestRuntimeLayoutMatchesDevOverlayStructs(t *testing.T) {
 				"locked_count":   "lockedCount",
 				"status":         "status",
 				"wait_reason":    "waitReason",
-				"is_main":        "isMain",
+				"is_main":        "role",
 				"is_func_val":    "isFuncVal",
 				"is_coro":        "isCoro",
 				"panic_on_fault": "panicOnFault",
@@ -455,6 +455,12 @@ func TestRuntimeLayoutMatchesDevOverlayStructs(t *testing.T) {
 			checkConst("waitReasonNetpoll", WaitReasonNetpoll)
 			checkConst("waitReasonCoroutine", WaitReasonCoroutine)
 			checkConst("waitReasonGosched", WaitReasonGosched)
+			// Verify debugabi layout v3 binary compatibility for g.role (is_main) and g.execKind.
+			checkConst("gRoleNormal", 0)
+			checkConst("gRoleMain", 1)
+			checkConst("gRoleForeignExt", 2)
+			checkConst("gExecStackless", 0)
+			checkConst("gExecDirectThread", 1)
 		})
 	}
 }

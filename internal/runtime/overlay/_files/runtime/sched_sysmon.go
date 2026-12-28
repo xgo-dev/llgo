@@ -89,8 +89,9 @@ func rtSysmonWake() {
 }
 
 // rtSysmonNeedsPoller reports whether netpoll waiters or pending timers lack
-// an active poller (netpoll owner, idle worker, or parked main M), keeping
-// sysmon awake so rtSysmonKickIdleLocked / rtSysmonTick can wake or spawn one.
+// an active poller (netpoll owner or idle M sleeping with a finite timer
+// deadline), keeping sysmon awake so rtSysmonKickIdleLocked / rtSysmonTick
+// can wake or spawn one.
 //
 //go:nosplit
 func rtSysmonNeedsPoller() bool {
@@ -98,8 +99,7 @@ func rtSysmonNeedsPoller() bool {
 		return true
 	}
 	return rtTimerCount() > 0 &&
-		rtIdleWorkerCount() == 0 &&
-		rtAtomicLoadSeq32(&rtMainParked) == 0 &&
+		rtAtomicLoadSeq32(&rtTimedParkers) == 0 &&
 		rtAtomicLoadSeq32(&rtNetpollOwner) == 0
 }
 
@@ -133,8 +133,7 @@ func rtSysmonPollerStalled() bool {
 		return true
 	}
 	return rtTimerCount() > 0 &&
-		rtIdleWorkerCount() == 0 &&
-		rtAtomicLoadSeq32(&rtMainParked) == 0 &&
+		rtAtomicLoadSeq32(&rtTimedParkers) == 0 &&
 		rtAtomicLoadSeq32(&rtNetpollOwner) == 0
 }
 
@@ -269,10 +268,22 @@ func rtSysmonTick(now int64) (retook, hasWork bool) {
 	if kickBreak && rtAtomicLoad32(&rtNetpollOwner) != 0 {
 		rtNetpollBreak()
 	}
-	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 && rtSysmonNeedsPoller() &&
-		(rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 || rtAtomicLoadRelaxed32(&rtExtTimerWaiters) > 0) {
-		rtWakeExtPoller()
-		hasWork = true
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 && rtAtomicLoadSeq64(&rtExtWaiters) != 0 {
+		needExt := rtSysmonNeedsPoller()
+		overdueExt := false
+		if !needExt && rtExtTimerWaiterCount() > 0 && rtTimerCount() > 0 {
+			if next := rtNextTimerDeadlinePeekNs(); next > 0 && next <= now {
+				needExt = true
+				overdueExt = true
+			}
+		}
+		if needExt {
+			if overdueExt {
+				rtAtomicAnd64(&rtWorkerPark, 0xFFFFFFFF00000000)
+			}
+			rtWakeExtPoller()
+			hasWork = true
+		}
 	}
 	return retook, hasWork
 }

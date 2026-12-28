@@ -56,7 +56,8 @@ var tlsInitAllowedFuncs = map[string]bool{
 // single-thread initialization functions. mState.cState, mState.p, and pState.m
 // fail closed if a receiver type cannot be resolved, preventing silent exemptions.
 var auditedStructFields = []structFieldRule{
-	{structName: "g", fieldName: "isMainCoro", mode: atomicReadWrite, unambiguousField: true},
+	{structName: "g", fieldName: "execKind", mode: atomicReadWrite, unambiguousField: true},
+	{structName: "gcExtThreadNode", fieldName: "tlsGate", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "cState", mode: atomicReadWrite, failClosedOnUnknown: true, initAllowedFuncs: map[string]bool{"rtInitMainThread": true, "rtAllocWorkerM": true, "rtAttachForeignM": true}},
 	{structName: "mState", fieldName: "cSlow", mode: atomicReadWrite, unambiguousField: true},
 	{structName: "mState", fieldName: "retakePending", mode: atomicReadWrite, unambiguousField: true},
@@ -87,7 +88,7 @@ var auditedGlobals = []string{
 	"rtSysmonStarted", "rtSysmonParked", "rtSysmonInRetake",
 	"rtRunningPMask", "rtActivePMask", "rtPWaiters", "rtPYieldTickets",
 	"rtMainParked", "rtSpinningMs", "rtWatchdogArmed",
-	"rtLockedMs", "rtLockedWorkerMs", "rtRunnableExtCallbacks", "rtMainLockedParkG", "rtExtTimerWaiters", "rtExtPollWaiters",
+	"rtLockedMs", "rtLockedWorkerMs", "rtRunnableExtCallbacks", "rtMainLockedParkG", "rtExtWaiters", "rtTimedParkers",
 	"rtWorkerPark", "rtAllM", "rtTimerActiveMask", "rtTimerNextWhen",
 }
 
@@ -725,8 +726,8 @@ func TestFormalRuntimeSharedFieldAtomicAudit(t *testing.T) {
 		{"Mutant_PlainChanClosedFlagWrite", "package runtime\nfunc bad(ch *rtChan) { ch.closedFlag = 1 }", "rtChan.closedFlag"},
 		{"Mutant_PlainWaitqHeadWrite", "package runtime\nfunc bad(q *waitq, sg *sudog) { q.head = sg }", "waitq.head"},
 		{"Mutant_PlainWaitqHeadHintRead", "package runtime\ntype rtChan struct{ recvq waitq }\nfunc chanCanSendHint(ch *rtChan) bool { return ch.recvq.head != nil }", "waitq.head"},
-		{"Mutant_PlainGIsMainCoroRead", "package runtime\nfunc bad() bool { return rtSched.mainG.isMainCoro != 0 }", "g.isMainCoro"},
-		{"Mutant_PlainGIsMainCoroWrite", "package runtime\nfunc bad(gp *g) { gp.isMainCoro = 0 }", "g.isMainCoro"},
+		{"Mutant_PlainGExecKindRead", "package runtime\nfunc bad() bool { return rtSched.mainG.execKind != 0 }", "g.execKind"},
+		{"Mutant_PlainGExecKindWrite", "package runtime\nfunc bad(gp *g) { gp.execKind = 0 }", "g.execKind"},
 	}
 
 	for _, tc := range mutants {

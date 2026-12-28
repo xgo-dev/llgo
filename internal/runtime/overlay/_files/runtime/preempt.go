@@ -100,6 +100,30 @@ func rtPreemptSetSTW() {
 		}
 	}
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		if mp.id < 0 {
+			if mp.extNode == nil {
+				continue
+			}
+			node := (*gcExtThreadNode)(mp.extNode)
+			for {
+				st := rtAtomicLoadSeq32(&node.tlsGate)
+				if st == 0 {
+					break
+				}
+				if st == 2 {
+					rtProcPause()
+					continue
+				}
+				if rtAtomicCas32(&node.tlsGate, 1, 2) {
+					if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
+						rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)
+					}
+					rtAtomicStoreSeq32(&node.tlsGate, 1)
+					break
+				}
+			}
+			continue
+		}
 		if t := mp.tls; t != nil {
 			rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)
 		}
@@ -118,7 +142,7 @@ func rtPreemptClearSTW() {
 		}
 	}
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		if t := mp.tls; t != nil {
+		if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
 			rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)
 		}
 	}
@@ -448,9 +472,8 @@ func rtPreemptSysmonTick(now int64) bool {
 		if !hasIdleP {
 			timerNeedsPreempt = true
 		} else {
-			hasIdleTimerPoller := rtIdleWorkerCount() > 0 ||
-				rtAtomicLoadSeq32(&rtNetpollOwner) != 0 ||
-				rtAtomicLoadSeq32(&rtMainParked) != 0
+			hasIdleTimerPoller := rtAtomicLoadSeq32(&rtTimedParkers) > 0 ||
+				rtAtomicLoadSeq32(&rtNetpollOwner) != 0
 			timerNeedsPreempt = !hasIdleTimerPoller
 		}
 	}
@@ -482,7 +505,7 @@ func rtPreemptSysmonTick(now int64) bool {
 		elapsed := now - mp.preemptSinceNs
 		retiredP := multiM && pp != nil && pp.id >= np
 		mainUnderChild := mp.isMain && rtAtomicLoadRelaxed32(&mp.preemptInStepG) != 0 &&
-			(!multiM || rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0)
+			(!multiM || rtAtomicLoadRelaxed32(&rtSched.mainG.execKind) != gExecStackless)
 		shouldPreempt := anyWork || retiredP || mainUnderChild
 		if !shouldPreempt {
 			// Only keep sysmon at fast cadence ahead of an upcoming timer when

@@ -189,13 +189,24 @@ const (
 	gWaiting  uint8 = 3
 	gDead     uint8 = 4
 
+	// Explicit goroutine execution mode (atomic g.execKind @64 on 64-bit / @36 on 32-bit).
+	gExecStackless    uint32 = 0
+	gExecDirectThread uint32 = 1
+	gExecStackful     uint32 = 2
+
+	// Immutable goroutine role (g.role @92 on 64-bit / @64 on 32-bit).
+	// Binary-compatible with debugabi layout v3 is_main (normal=0, main=1).
+	gRoleNormal     uint8 = 0
+	gRoleMain       uint8 = 1
+	gRoleForeignExt uint8 = 2
+
 	gParkNone    uint32 = 0
 	gParkParking uint32 = 1
 	gParkWaiting uint32 = 2
 	gParkWoken   uint32 = 3
 
-	// Non-atomic owner-only g.flags bits (concurrent/atomic state stays in its
-	// own 4-byte-aligned uint32 slots and immutable isMain in its own bool).
+	// Non-atomic owner-only g.flags bits (atomic state stays in isolated
+	// 4-byte uint32 slots and immutable role in its own uint8).
 	gFlagParked          uint32 = 1 << 0
 	gFlagGoexitPending   uint32 = 1 << 1
 	gFlagGoexitForceKill uint32 = 1 << 2
@@ -241,7 +252,7 @@ type gInlineLeaf struct {
 }
 
 // g represents a stackless goroutine (232B 64-bit, 0B padding, 256B GC class).
-// Atomic fields sit in isolated uint32 slots; isMain is immutable; inlineWait
+// Atomic fields sit in isolated uint32 slots; role is immutable; inlineWait
 // overlaps sudog, semaWaiter, and pre-start arg; fn doubles as cachedSelect;
 // timer caches the lazily allocated per-g rtTimer for zero-alloc time.Sleep.
 type g struct {
@@ -253,7 +264,7 @@ type g struct {
 	fn           unsafe.Pointer
 	schedNext    *g
 	profLabels   unsafe.Pointer
-	isMainCoro   uint32 // 1 while rtSched.mainG runs as stackless coroutine (atomic)
+	execKind     uint32 // atomic gExecStackless / gExecDirectThread / gExecStackful
 	parkState    uint32
 	lockedParked uint32
 	mParkFutex   uint32
@@ -262,7 +273,7 @@ type g struct {
 	lockedCount  uint16
 	status       uint8
 	waitReason   uint8
-	isMain       bool
+	role         uint8 // immutable gRoleNormal / gRoleMain / gRoleForeignExt
 	isFuncVal    bool
 	isCoro       bool
 	panicOnFault bool
@@ -283,7 +294,7 @@ type rtGAlloc struct {
 //go:nosplit
 //go:nowritebarrierrec
 func rtSetGCreator(gp *g, pc uintptr, goid uint64) {
-	if gp == nil || gp.isMain {
+	if gp == nil || gp.role != gRoleNormal {
 		return
 	}
 	a := (*rtGAlloc)(unsafe.Pointer(gp))
@@ -294,7 +305,7 @@ func rtSetGCreator(gp *g, pc uintptr, goid uint64) {
 //go:nosplit
 //go:nowritebarrierrec
 func rtGetGCreator(gp *g) (uintptr, uint64) {
-	if gp == nil || gp.isMain {
+	if gp == nil || gp.role != gRoleNormal {
 		return 0, 0
 	}
 	a := (*rtGAlloc)(unsafe.Pointer(gp))
@@ -309,6 +320,11 @@ func (gp *g) setFlag(bit uint32) { gp.flags |= bit }
 
 //go:nosplit
 func (gp *g) clearFlag(bit uint32) { gp.flags &^= bit }
+
+//go:nosplit
+func (gp *g) usesDirectPark() bool {
+	return gp.lockedCount > 0 || (gp.role != gRoleNormal && rtAtomicLoadRelaxed32(&gp.execKind) != gExecStackless)
+}
 
 type schedState struct {
 	mainG      g
@@ -356,24 +372,11 @@ func rtCurrentM() *mState {
 //go:nosplit
 func rtCurrentG() *g {
 	t := rtCurTLS()
-	if t.curG == nil && t.m != nil && t.m.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
-		t.curG = unsafe.Pointer(&rtSched.mainG)
+	gp := rtResolveCurrentG(t, t.m)
+	if t.curG == nil && gp != nil {
+		t.curG = unsafe.Pointer(gp)
 	}
-	return (*g)(t.curG)
-}
-
-//go:nosplit
-func rtCanSuspend() bool {
-	t := rtCurTLS()
-	mp := t.m
-	if mp == nil || !mp.activeLoop {
-		return false
-	}
-	gp := (*g)(t.curG)
-	if gp == nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
-		gp = &rtSched.mainG
-	}
-	return gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
+	return gp
 }
 
 //go:nosplit
@@ -563,7 +566,7 @@ func rtWakeDirectParkedG(gp *g) {
 	wakeSeq := uint32(rtAtomicXadd32(&gp.mParkFutex, 1))
 	rtAtomicFence()
 	rtLockedWorkerWake(gp, wakeSeq)
-	if gp.lockedCount > 0 || gp.isMain || rtAtomicLoadSeq32(&rtLockedMs) > 0 {
+	if gp.usesDirectPark() || gp.role != gRoleNormal || rtAtomicLoadSeq32(&rtLockedMs) > 0 {
 		if rtSchedStatsOn {
 			rtSchedStatIncFutexWake()
 		}
@@ -582,17 +585,14 @@ func goreadyMode(gp *g, next bool) {
 	if gp == nil {
 		return
 	}
-	if gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+	if gp.usesDirectPark() {
 		if rtMultiM != 0 {
 			rtWakeDirectParkedG(gp)
 		}
 		return
 	}
 	if rtMultiM == 0 {
-		if gp.isMain && gp.parkState == gParkNone {
-			return
-		}
-		if gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
+		if gp.parkState == gParkNone {
 			return
 		}
 		if gp.hasFlag(gFlagNeedWorkerM) {

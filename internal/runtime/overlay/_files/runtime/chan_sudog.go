@@ -206,11 +206,9 @@ func releaseSudog(sg *sudog) {
 //go:nosplit
 func rtChanCurG() (*g, bool) {
 	t := &gTLS
-	mp, gp := t.m, (*g)(t.curG)
-	if gp == nil && mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
-		gp = &rtSched.mainG
-	}
-	return gp, mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
+	mp := t.m
+	gp := rtResolveCurrentG(t, mp)
+	return gp, rtCanSuspendOn(mp, gp)
 }
 
 //go:nosplit

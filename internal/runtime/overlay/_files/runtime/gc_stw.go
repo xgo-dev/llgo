@@ -301,8 +301,8 @@ func gcStopTheWorld(self *mState) {
 	}
 	asym := rtAtomicLoadRelaxed32(&rtAsymCBarrier) != 0
 	rtAtomicStorePtr(&gcCollectorM, unsafe.Pointer(self))
-	rtPreemptSetSTW()
 	rtAtomicStoreSeq32(&gcSTWRequested, 1)
+	rtPreemptSetSTW()
 	if rtAtomicLoadSeq32(&gcForkWaiters) != 0 {
 		osFutexWake(&gcForkState, 0x7fffffff)
 	}
@@ -397,9 +397,9 @@ func gcStartTheWorld(self *mState) {
 			}
 		}
 	}
+	rtPreemptClearSTW()
 	rtAtomicStorePtr(&gcCollectorM, nil)
 	rtAtomicStoreSeq32(&gcSTWRequested, 0)
-	rtPreemptClearSTW()
 	gcForkLeaveSTW()
 	rtAtomicXadd32(&gcSTWSeq, 1)
 	osFutexWake(&gcSTWSeq, 0x7fffffff)

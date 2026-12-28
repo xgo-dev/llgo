@@ -99,17 +99,14 @@ func rtPollTryClaimDirect(mp *mState, gp *g) bool {
 	if gp == nil {
 		return false
 	}
-	if gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+	if gp.usesDirectPark() {
 		return false
 	}
 	if mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) != 0 {
 		return false
 	}
 	if rtMultiM == 0 {
-		if gp.isMain && gp.parkState == gParkNone {
-			return false
-		}
-		if gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
+		if gp.parkState == gParkNone {
 			return false
 		}
 		if gp.hasFlag(gFlagNeedWorkerM) {
@@ -148,7 +145,7 @@ func rtPollTryClaimDirect(mp *mState, gp *g) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtPollMarkForGlob(gp *g) bool {
-	if gp == nil || gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+	if gp == nil || gp.usesDirectPark() {
 		return false
 	}
 	for {
@@ -302,12 +299,13 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 		} else {
 			rtWakeP()
 		}
-		if rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 {
+		if rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
 			rtWakeExtPoller()
 		}
 	} else {
+		hasExtWait := rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0)
 		handoff := exitingMain ||
-			(firstG != nil && rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0) ||
+			(firstG != nil && hasExtWait) ||
 			(firstG == nil && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() ||
 				(rtIdleWorkerCount() == 0 && rtAnyStealableWork())))
 		rtNetpollReleaseOwner(handoff)
@@ -329,7 +327,7 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 				rtAttachP(mp, gotP)
 			}
 		}
-		if mp.p != nil || rtAtomicLoadRelaxed32(&rtExtTimerWaiters) > 0 || rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 {
+		if mp.p != nil || rtAtomicLoadRelaxed64(&rtExtWaiters) != 0 {
 			if rtTimersPoll(osNanotime()) > 0 {
 				clearFlushed = true
 			}

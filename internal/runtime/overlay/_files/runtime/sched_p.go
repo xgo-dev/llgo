@@ -616,7 +616,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	}
 	extWait := mp.id < 0
 	if extWait {
-		rtAtomicXadd32(&rtExtTimerWaiters, 1)
+		rtAtomicXadd64(&rtExtWaiters, rtExtWaitersTimerInc)
 		rtAtomicFence()
 		if rtTimerCount() > 0 || rtPollWaiterCount() > 0 {
 			rtWakeP()
@@ -657,7 +657,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	}
 
 	if extWait {
-		rtAtomicXadd32(&rtExtTimerWaiters, -1)
+		rtAtomicXadd64(&rtExtWaiters, -rtExtWaitersTimerInc)
 	}
 	rtLockedParkEnd(mp, counted, prevMainParkG)
 	gp.clearFlag(gFlagParked)
@@ -682,7 +682,7 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	}
 	extPoll := pollNet && mp.id < 0
 	if extPoll {
-		rtAtomicXadd32(&rtExtPollWaiters, 1)
+		rtAtomicXadd64(&rtExtWaiters, rtExtWaitersPollInc)
 		rtAtomicFence()
 		if rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
 			rtWakeP()
@@ -707,7 +707,7 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 		}
 	}
 	if extPoll {
-		rtAtomicXadd32(&rtExtPollWaiters, -1)
+		rtAtomicXadd64(&rtExtWaiters, -rtExtWaitersPollInc)
 	}
 	rtLockedParkEnd(mp, counted, prevMainParkG)
 	gp.clearFlag(gFlagParked)

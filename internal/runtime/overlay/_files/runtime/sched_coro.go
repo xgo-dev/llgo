@@ -118,8 +118,7 @@ func Gosched() {
 	mp := t.m
 	gp := (*g)(t.curG)
 	if rtMultiM == 0 {
-		if gp == nil || mp == nil || !mp.activeLoop || gp.lockedCount != 0 ||
-			(gp.isMain && !gp.isCoro && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+		if !rtCanSuspendOn(mp, gp) {
 			goschedSlow(mp, gp)
 			return
 		}
@@ -137,9 +136,7 @@ func Gosched() {
 			}
 		}
 	} else {
-		if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 ||
-			gp == nil || mp == nil || !mp.activeLoop || gp.lockedCount != 0 ||
-			(gp.isMain && !gp.isCoro && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+		if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 || !rtCanSuspendOn(mp, gp) {
 			goschedSlow(mp, gp)
 			return
 		}
@@ -180,7 +177,7 @@ func Gosched() {
 func Goexit() {
 	gp := rtCurrentG()
 	mp := rtCurrentM()
-	if gp != nil && mp != nil && mp.activeLoop && (!gp.isMain || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) {
+	if gp != nil && mp != nil && mp.activeLoop && rtAtomicLoadRelaxed32(&gp.execKind) == gExecStackless {
 		gp.setFlag(gFlagGoexitPending)
 		gp.clearFlag(gFlagParked)
 		if ehRaiseGoexit() {
@@ -215,7 +212,7 @@ func leafLockOSThreadResume(tls, frame, retOut unsafe.Pointer) int32 {
 	if gp == nil || mp == nil {
 		return coroDone
 	}
-	if mp.isMain && !gp.isMain && rtMultiM != 0 {
+	if mp.isMain && gp.role == gRoleNormal && rtMultiM != 0 {
 		gp.clearFlag(gFlagParked)
 		return coroSuspended
 	}
@@ -236,14 +233,14 @@ func LockOSThread() {
 	if mp == nil || gp == nil {
 		return
 	}
-	if rtLiveGoroutines() > 1 || !gp.isMain {
+	if rtLiveGoroutines() > 1 || gp.role != gRoleMain {
 		rtEnableMultiMForce()
 	} else {
 		rtAtomicStoreRelaxed32(&rtHasLockedThread, 1)
 	}
 	// A child goroutine executing on gMainM must migrate onto a worker M before
 	// locking so blocking while locked never traps gMainM or mainG.
-	if mp.isMain && !gp.isMain && rtMultiM != 0 && rtCanSuspend() {
+	if mp.isMain && gp.role == gRoleNormal && rtMultiM != 0 && rtCanSuspend() {
 		gp.setFlag(gFlagNeedWorkerM)
 		rtAtomicXadd32(&rtNeedWorkerMs, 1)
 		gp.clearFlag(gFlagParked)

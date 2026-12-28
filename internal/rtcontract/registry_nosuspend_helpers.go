@@ -204,6 +204,7 @@ func init() {
 		"runtime.rtReflectResolveOff",
 		"runtime.rtRegFloatSlot",
 		"runtime.rtRegIntSlot",
+		"runtime.rtResolveCurrentG",
 		"runtime.rtResolveMethodFuncType",
 		"runtime.rtSchedStatIncForcedPreempt",
 		"runtime.rtSchedStatIncFutexWake",
