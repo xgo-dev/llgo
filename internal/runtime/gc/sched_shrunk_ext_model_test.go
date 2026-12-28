@@ -30,6 +30,7 @@ const (
 	shrinkExtMutantForeignHolderSkipsPYield
 	shrinkExtMutantSysmonSkipsForeignInC
 	shrinkExtMutantForeignRetakeLeaksDetachedMs
+	shrinkExtMutantForeignSteppedGReturnsNilPFromC
 )
 
 const (
@@ -37,12 +38,12 @@ const (
 )
 
 const (
-	seRunInit, seRunSTWReq, seRunSTWCommit, seRunPostSTW, seRunSpinning, seRunYielded, seRunDone uint8 = 0, 1, 2, 3, 4, 5, 6
-	seExtNotStarted, seExtArmedTimer, seExtNotified, seExtWaiting, seExtDone                     uint8 = 0, 1, 2, 3, 4
-	sePeerRunning, sePeerSTWParked, sePeerPostSTWResume, sePeerReacquireP                        uint8 = 0, 1, 2, 3
-	sePeerNetpollOwned, sePeerNetpollPreCheck, sePeerNetpollReleased                             uint8 = 4, 5, 6
-	sePeerLoopTop, sePeerParkEntered, sePeerParkChecked                                          uint8 = 7, 8, 9
-	sePeerSleeping, sePeerWoken, sePeerDone                                                      uint8 = 10, 11, 12
+	seRunInit, seRunSTWReq, seRunSTWCommit, seRunPostSTW, seRunSpinning, seRunYielded, seRunExitC, seRunPostCGo, seRunDone uint8 = 0, 1, 2, 3, 4, 5, 6, 7, 8
+	seExtNotStarted, seExtArmedTimer, seExtNotified, seExtWaiting, seExtDone                                               uint8 = 0, 1, 2, 3, 4
+	sePeerRunning, sePeerSTWParked, sePeerPostSTWResume, sePeerReacquireP                                                  uint8 = 0, 1, 2, 3
+	sePeerNetpollOwned, sePeerNetpollPreCheck, sePeerNetpollReleased                                                       uint8 = 4, 5, 6
+	sePeerLoopTop, sePeerParkEntered, sePeerParkChecked                                                                    uint8 = 7, 8, 9
+	sePeerSleeping, sePeerWoken, sePeerDone                                                                                uint8 = 10, 11, 12
 )
 
 type shrinkExtState struct {
@@ -55,10 +56,10 @@ type shrinkExtState struct {
 	runKind                                            uint8
 	timedParkers, extTimerWaiters, detachedMs          int8
 	stwRequested, stwConfirmed, mainParked             bool
-	runPreemptArmed, runYieldTicket, runInC            bool
+	runPreemptArmed, runYieldTicket, runInC, runInGo   bool
 	netpollBroken, timerArmed, timerDue, timerFired    bool
 	cbDone, peerInGo, peerResumeGo, peerHadP           bool
-	peerRunningUserG, peerUserGDone                    bool
+	peerRunningUserG, peerAcked, peerUserGDone         bool
 	peerTimedSleep, peerSawTimed                       bool
 	peerSawExtPreRelease, peerHelperReady              bool
 }
@@ -87,6 +88,12 @@ func (s shrinkExtState) checkSafety() string {
 	}
 	if s.peerInGo && s.peerRunningUserG && !s.peerHasOwnedP() {
 		return "Nil-P Safety Violation: peer M executed user Go code with p == nil after STW shrink"
+	}
+	if s.maxProcs == 1 && s.runInGo && s.peerInGo {
+		return "GOMAXPROCS(1) Mutual Exclusion Violation: foreign-stepped ordinary G and peer G ran Go concurrently"
+	}
+	if s.runInGo && s.runKind == seRunKindForeignInC && s.procAOwner != 1 {
+		return "Nil-P Safety Violation: foreign-stepped ordinary G executed Go without owning procA after blocking C"
 	}
 	if s.workerParkTok > s.workerParkW {
 		return fmt.Sprintf("WorkerPark Invariant: tok=%d > w=%d", s.workerParkTok, s.workerParkW)
@@ -228,7 +235,7 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 				if s.runKind == seRunKindForeignInC {
 					// Foreign M holding borrowed procA enters blocking C waiting for Peer ack.
 					emit("Runner(foreignM):enterBlockingC(holdingProcA)", func(ns *shrinkExtState) {
-						ns.runInC, ns.runPC = true, seRunSpinning
+						ns.runInC, ns.runInGo, ns.runPC = true, false, seRunSpinning
 					})
 				} else {
 					// Non-suspending procA owner (isCoro or foreign P-borrower) spins
@@ -249,12 +256,30 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 		}
 	case seRunSpinning:
 		if s.peerUserGMode {
-			if s.peerUserGDone {
+			if s.runKind == seRunKindForeignInC {
+				// Peer signals ack while still holding procA; foreign-stepped
+				// ordinary G returns from blocking C into exitsyscallSlow.
+				if s.peerAcked {
+					if mut == shrinkExtMutantForeignSteppedGReturnsNilPFromC {
+						emit("Runner(foreignM):mutantExitCWithoutReacquiringP", func(ns *shrinkExtState) {
+							ns.runInC, ns.runInGo, ns.runPC = false, true, seRunPostCGo
+						})
+					} else if s.procAOwner == 1 {
+						emit("Runner(foreignM):exitC(keptProcA)->postCGo", func(ns *shrinkExtState) {
+							ns.runInC, ns.runInGo, ns.runPC = false, true, seRunPostCGo
+						})
+					} else {
+						emit("Runner(foreignM):exitC->rtReacquirePFromSyscall", func(ns *shrinkExtState) {
+							ns.runInC, ns.pWaiters, ns.runPC = false, s.pWaiters+1, seRunExitC
+						})
+					}
+				}
+			} else if s.peerUserGDone {
 				emit("Runner:peerAckObserved->done", func(ns *shrinkExtState) {
 					if ns.procAOwner == 1 {
 						ns.procAOwner = 0
 					}
-					ns.runPreemptArmed, ns.runInC, ns.runPC = false, false, seRunDone
+					ns.runPreemptArmed, ns.runInC, ns.runInGo, ns.runPC = false, false, false, seRunDone
 				})
 			} else if s.runPreemptArmed && s.procAOwner == 1 && !s.stwRequested {
 				// Loop backedge preemptCheck/preemptPoll services rtPYieldTickets
@@ -274,6 +299,25 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 		} else if s.cbDone {
 			emit("Runner:cbDone->done", func(ns *shrinkExtState) { ns.procAOwner, ns.runPC = 0, seRunDone })
 		}
+	case seRunExitC:
+		// Foreign M stepping ordinary G waits in rtReacquirePFromSyscall until
+		// procA is free before executing any post-C Go code.
+		if !s.stwRequested && s.procAOwner == 0 {
+			emit("Runner(foreignM):reacquiredProcA->postCGo", func(ns *shrinkExtState) {
+				ns.procAOwner = 1
+				ns.pWaiters--
+				ns.runInGo, ns.runPC = true, seRunPostCGo
+			})
+		}
+	case seRunPostCGo:
+		// Foreign-stepped ordinary G finishes Go code on owned procA, then
+		// rtScheduleStepOnce releases borrowed procA.
+		emit("Runner(foreignM):postCGoDone+releaseProcA", func(ns *shrinkExtState) {
+			if ns.procAOwner == 1 {
+				ns.procAOwner = 0
+			}
+			ns.runPreemptArmed, ns.runInGo, ns.runPC = false, false, seRunDone
+		})
 	}
 
 	switch s.peerPC {
@@ -286,16 +330,25 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 				ns.peerInGo, ns.peerResumeGo, ns.peerPC = false, true, sePeerSTWParked
 			})
 		} else if s.peerUserGMode {
-			// User G completes work cleanly on its owned valid P, then releases P.
-			emit("Peer:userGComplete+releaseP", func(ns *shrinkExtState) {
-				if ns.procBOwner == 2 {
-					ns.procBOwner = 0
-				}
-				if ns.procAOwner == 2 {
-					ns.procAOwner = 0
-				}
-				ns.peerInGo, ns.peerRunningUserG, ns.peerUserGDone, ns.peerPC = false, false, true, sePeerDone
-			})
+			if s.runKind == seRunKindForeignInC && !s.peerAcked && s.maxProcs == 1 {
+				// Peer signals C ack while STILL executing Go code on procA
+				// (reproducing the exact GOMAXPROCS(1) overlap window!).
+				emit("Peer:signalAckWhileStillInGo", func(ns *shrinkExtState) {
+					ns.peerAcked = true
+				})
+			} else {
+				// User G completes work cleanly on its owned valid P, then releases P.
+				emit("Peer:userGComplete+releaseP", func(ns *shrinkExtState) {
+					if ns.procBOwner == 2 {
+						ns.procBOwner = 0
+					}
+					if ns.procAOwner == 2 {
+						ns.procAOwner = 0
+					}
+					ns.peerAcked = true
+					ns.peerInGo, ns.peerRunningUserG, ns.peerUserGDone, ns.peerPC = false, false, true, sePeerDone
+				})
+			}
 		} else {
 			emit("Peer:releaseP->workerLoop", func(ns *shrinkExtState) {
 				if ns.procBOwner == 2 {
@@ -615,6 +668,7 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 		{"Mutant_ForeignHolderSkipsPYield", userGShrinkInit(seRunKindForeignPBorrow), shrinkExtMutantForeignHolderSkipsPYield, true, ""},
 		{"Mutant_SysmonSkipsForeignInCRetake", userGShrinkInit(seRunKindForeignInC), shrinkExtMutantSysmonSkipsForeignInC, true, ""},
 		{"Mutant_ForeignRetakeLeaksDetachedMs", userGShrinkInit(seRunKindForeignInC), shrinkExtMutantForeignRetakeLeaksDetachedMs, false, "rtDetachedMs Leak"},
+		{"Mutant_ForeignSteppedGReturnsNilPFromC", userGShrinkInit(seRunKindForeignInC), shrinkExtMutantForeignSteppedGReturnsNilPFromC, false, "GOMAXPROCS(1) Mutual Exclusion"},
 		{"Mutant_WakeExtOmitsPWaitersBudget", baseInit(false, true), shrinkExtMutantWakeExtOmitsPWaitersBudget, true, ""},
 		{"Mutant_STWOverlapGoExecution", baseInit(false, false), shrinkExtMutantSTWOverlap, false, "STW Safety"},
 		{"Mutant_NetpollReleaseOmitsExtTimerHandoff", netpollInit(2, 0, true), shrinkExtMutantNetpollReleaseOmitsExtTimer, true, ""},
