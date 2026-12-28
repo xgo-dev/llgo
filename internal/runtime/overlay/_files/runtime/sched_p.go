@@ -86,6 +86,16 @@ func rtAtomicAnd64(p *uint64, mask uint64) {
 }
 
 //go:nosplit
+func rtAtomicAnd64Old(p *uint64, mask uint64) uint64 {
+	for {
+		old := rtAtomicLoad64(p)
+		if (old&mask) == old || rtAtomicCas64(p, old, old&mask) {
+			return old
+		}
+	}
+}
+
+//go:nosplit
 func rtNumProcs() int32 {
 	np := int32(rtAtomicLoadRelaxed32(&rtMaxProcsVal))
 	if np < 1 {
@@ -150,13 +160,6 @@ func rtTryAcquirePSlot(idx int32) *pState {
 				}
 			}
 			rtAtomicOr64(&rtActivePMask, bit)
-			if rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) != 0 {
-				rtAtomicXadd32(&rtPWaitersSeq, 1)
-				if rtSchedStatsOn {
-					rtSchedStatIncFutexWake()
-				}
-				osFutexWake(&rtPWaitersSeq, 2)
-			}
 			if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 				rtSysmonWake()
 			}
@@ -272,7 +275,11 @@ func rtReleasePCommonMode(mp *mState, pp *pState, clearHandoffs, wakeOnWork, wak
 	} else {
 		rtAtomicAnd64(&rtActivePMask, ^bit)
 	}
-	rtAtomicAnd64(&rtRunningPMask, ^bit)
+	valid := rtValidPMask(np)
+	oldRunning := rtAtomicAnd64Old(&rtRunningPMask, ^bit)
+	if pid < np && (oldRunning&valid) == valid && (rtAtomicLoadSeq32(&rtPWaitActive)&rtPWaitGrantedBit) != 0 {
+		rtPWaitRefreshGrant()
+	}
 	if wakePWaiters && pid < np {
 		rtAtomicFence()
 		if rtAtomicLoadSeq32(&rtPWaiters) > 0 {

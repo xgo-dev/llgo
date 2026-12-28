@@ -568,7 +568,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				return true
 			}
 			if (!mp.isMain || rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0) &&
-				rtHasIdleP() && (rtAtomicLoad32(&rtSched.globLen) > 0 ||
+				rtHasIdlePForWorker() && (rtAtomicLoad32(&rtSched.globLen) > 0 ||
 				rtAnyIdlePHasWork() ||
 				(!rechecked && rtAtomicLoad32(&rtSpinningMs) == 0 && rtAnyStealableWork())) {
 				if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
@@ -651,6 +651,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		}
 
 		hasIdleP := rtHasIdleP()
+		workerHasIdleP := rtHasIdlePForWorker()
 		extTimers := !hasIdleP && rtExtTimerWaiterCount() > 0
 		var nextDeadline int64
 		var waitNs int64 = -1
@@ -666,7 +667,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		canSleep := waitNs != 0 &&
 			rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
 			(rtPollWaiterCount() == 0 || rtAtomicLoad32(&rtNetpollOwner) != 0) &&
-			(needWork || !hasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyIdlePHasWork() && !rtAnyStealableWork() && !gcHasPendingMarkWork()))
+			(needWork || !workerHasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyIdlePHasWork() && !rtAnyStealableWork() && !gcHasPendingMarkWork()))
 		if canSleep {
 			if mp.isMain {
 				stillActive := rtHasActiveNonMainWork() || needWork || nextDeadline > 0 || rtPollWaiterCount() > 0
@@ -675,7 +676,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				canSleep = (rtAtomicLoad64(&rtWorkerPark) & 0xFFFFFFFF) == 0
 			}
 		}
-		if canSleep && hasIdleP && !needWork && rtAnyPDirectHandoff() {
+		if canSleep && workerHasIdleP && !needWork && rtAnyPDirectHandoff() {
 			if rtAtomicCas32(&rtWatchdogArmed, 0, 1) {
 				watchdog = true
 				if waitNs < 0 || waitNs > rtWatchdogTimeoutNs {

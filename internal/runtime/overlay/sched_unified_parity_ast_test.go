@@ -361,3 +361,209 @@ func coroPreemptBranchHasBothChecks(fn *ast.FuncDecl) bool {
 	})
 	return okBranch
 }
+
+func isPWaitLockCallStmt(st ast.Stmt, method string) bool {
+	es, ok := st.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	ce, ok := es.X.(*ast.CallExpr)
+	return ok && isSelector(ce.Fun, "rtPWaitLock", method)
+}
+
+// hasContinuingPWaitUnlock reports whether any control-flow path through stmts
+// calls rtPWaitLock.unlock() without immediately terminating via return.
+func hasContinuingPWaitUnlock(stmts []ast.Stmt) bool {
+	unlocked := false
+	for _, st := range stmts {
+		switch x := st.(type) {
+		case *ast.ReturnStmt:
+			return false
+		case *ast.ExprStmt:
+			if isPWaitLockCallStmt(x, "unlock") {
+				unlocked = true
+			}
+		case *ast.BlockStmt:
+			if hasContinuingPWaitUnlock(x.List) {
+				unlocked = true
+			}
+		case *ast.IfStmt:
+			if hasContinuingPWaitUnlock(x.Body.List) {
+				unlocked = true
+			}
+			if x.Else != nil {
+				switch e := x.Else.(type) {
+				case *ast.BlockStmt:
+					if hasContinuingPWaitUnlock(e.List) {
+						unlocked = true
+					}
+				case *ast.IfStmt:
+					if hasContinuingPWaitUnlock([]ast.Stmt{e}) {
+						unlocked = true
+					}
+				}
+			}
+		case *ast.ForStmt:
+			if hasContinuingPWaitUnlock(x.Body.List) {
+				unlocked = true
+			}
+		case *ast.RangeStmt:
+			if hasContinuingPWaitUnlock(x.Body.List) {
+				unlocked = true
+			}
+		case *ast.SwitchStmt:
+			for _, cs := range x.Body.List {
+				if cc, ok := cs.(*ast.CaseClause); ok && hasContinuingPWaitUnlock(cc.Body) {
+					unlocked = true
+				}
+			}
+		}
+	}
+	return unlocked
+}
+
+// pwaitTryClaimLockContinuous verifies rtPWaitTryClaimP acquires rtPWaitLock,
+// rechecks rtPWorkHandWaiters inside the lock before validation/reservation,
+// holds the lock continuously across ALL continuing control-flow paths
+// (including nested if/for/switch branches) into rtAcquireIdleP, and unlocks
+// afterwards.
+func pwaitTryClaimLockContinuous(fn *ast.FuncDecl) bool {
+	idxLock, idxAcquire, idxFinalUnlock := -1, -1, -1
+	inLockHandoffCheck := false
+	for i, st := range fn.Body.List {
+		if isPWaitLockCallStmt(st, "lock") && idxLock < 0 {
+			idxLock = i
+			continue
+		}
+		if idxLock >= 0 && idxAcquire < 0 {
+			if ifs, ok := st.(*ast.IfStmt); ok && astHasReturn(ifs.Body) {
+				ast.Inspect(ifs.Cond, func(n ast.Node) bool {
+					if id, ok := n.(*ast.Ident); ok && id.Name == "rtPWorkHandWaiters" {
+						inLockHandoffCheck = true
+						return false
+					}
+					return true
+				})
+			}
+			if astHasCall(st, "rtAcquireIdleP") {
+				if hasContinuingPWaitUnlock([]ast.Stmt{st}) {
+					return false
+				}
+				idxAcquire = i
+				continue
+			}
+			if hasContinuingPWaitUnlock([]ast.Stmt{st}) {
+				return false
+			}
+		}
+		if isPWaitLockCallStmt(st, "unlock") {
+			idxFinalUnlock = i
+		}
+	}
+	return idxLock >= 0 && inLockHandoffCheck && idxAcquire > idxLock && idxFinalUnlock > idxAcquire
+}
+
+// hasSingleAtomicSeqStoreToVar verifies fn performs strictly ONE atomic store
+// to varName via rtAtomicStoreSeq32(&varName, ...) and ZERO intermediate
+// atomic or non-atomic writes to varName.
+func hasSingleAtomicSeqStoreToVar(fn *ast.FuncDecl, varName string) bool {
+	seqStores, otherStores := 0, 0
+	isAddrOf := func(e ast.Expr) bool {
+		ue, ok := unwrapParen(e).(*ast.UnaryExpr)
+		return ok && ue.Op == token.AND && isIdent(ue.X, varName)
+	}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			id, ok := x.Fun.(*ast.Ident)
+			if !ok || len(x.Args) == 0 || !isAddrOf(x.Args[0]) {
+				return true
+			}
+			if id.Name == "rtAtomicStoreSeq32" {
+				seqStores++
+			} else if len(id.Name) > 8 && id.Name[:8] == "rtAtomic" &&
+				id.Name != "rtAtomicLoad32" && id.Name != "rtAtomicLoadRelaxed32" && id.Name != "rtAtomicLoadSeq32" {
+				otherStores++
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				if isIdent(lhs, varName) {
+					otherStores++
+				}
+			}
+		case *ast.IncDecStmt:
+			if isIdent(x.X, varName) {
+				otherStores++
+			}
+		}
+		return true
+	})
+	return seqStores == 1 && otherStores == 0
+}
+
+// pwaitEndWorkerHandoffOrdered verifies rtPWaitEndWorkerHandoff acquires
+// rtPWaitLock, refreshes rtPWaitGrantSince strictly BEFORE decrementing
+// rtPWorkHandWaiters, and unlocks afterwards.
+func pwaitEndWorkerHandoffOrdered(fn *ast.FuncDecl) bool {
+	idxLock, idxRefresh, idxDec, idxUnlock := -1, -1, -1, -1
+	for i, st := range fn.Body.List {
+		if isPWaitLockCallStmt(st, "lock") && idxLock < 0 {
+			idxLock = i
+		}
+		if isPWaitLockCallStmt(st, "unlock") {
+			idxUnlock = i
+		}
+		ast.Inspect(st, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "rtPWaitGrantSince" && idxRefresh < 0 {
+				idxRefresh = i
+			}
+			if ce, ok := n.(*ast.CallExpr); ok && isIdent(ce.Fun, "rtAtomicXadd32") && len(ce.Args) == 2 {
+				if addr, ok := ce.Args[0].(*ast.UnaryExpr); ok && addr.Op == token.AND && isIdent(addr.X, "rtPWorkHandWaiters") {
+					if ue, ok := ce.Args[1].(*ast.UnaryExpr); ok && ue.Op == token.SUB && isIntLit(ue.X, "1") {
+						idxDec = i
+					}
+				}
+			}
+			return true
+		})
+	}
+	return idxLock >= 0 && idxRefresh > idxLock && idxDec > idxRefresh && idxUnlock > idxDec
+}
+
+// postCheckRechecksAfterRelease verifies rtAcquireIdlePPostCheck executes
+// rtReleasePCommonMode strictly BEFORE inspecting rtPWorkHandWaiters/rtPWaitActive
+// to choose rtWakeP vs rtWakeOnePWaiter.
+func postCheckRechecksAfterRelease(fn *ast.FuncDecl) bool {
+	idxRel := -1
+	for i, st := range fn.Body.List {
+		if astHasCall(st, "rtReleasePCommonMode") {
+			idxRel = i
+			break
+		}
+		if astHasCall(st, "rtWakeP") || astHasCall(st, "rtWakeOnePWaiter") {
+			return false
+		}
+	}
+	if idxRel < 0 {
+		return false
+	}
+	sawWork, sawWait, sawWakeP, sawWakeOne := false, false, false, false
+	for i := idxRel + 1; i < len(fn.Body.List); i++ {
+		ast.Inspect(fn.Body.List[i], func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				switch id.Name {
+				case "rtPWorkHandWaiters":
+					sawWork = true
+				case "rtPWaitActive":
+					sawWait = true
+				case "rtWakeP":
+					sawWakeP = true
+				case "rtWakeOnePWaiter":
+					sawWakeOne = true
+				}
+			}
+			return true
+		})
+	}
+	return sawWork && sawWait && sawWakeP && sawWakeOne
+}

@@ -402,6 +402,7 @@ func init() {
 		"runtime.rtAppendFloatG",
 		"runtime.rtArm64IsLeafFrame",
 		"runtime.rtAtomicAnd64",
+		"runtime.rtAtomicAnd64Old",
 		"runtime.rtAtomicAndNotBit32",
 		"runtime.rtAtomicOr64",
 		"runtime.rtAtomicOrBit32",

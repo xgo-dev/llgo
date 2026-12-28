@@ -6,15 +6,16 @@ import "unsafe"
 
 // Fair non-barging FIFO P-waiter queue with indivisible packed admission state
 // (rtPWaitActive = grantedBit | (count + overflow)), explicit wake-to-claim
-// grant ownership, real elapsed-time stalled-grant promotion, atomic
-// rtPWaitTryClaimP, in-lock overflow registration, balanced P-release handoff,
-// and extended-quota rtLockedMYield.
+// grant ownership, idle-P-bounded elapsed-time stalled-grant promotion, atomic
+// rtPWaitTryClaimP, in-lock overflow registration, RCsc commit-and-rollback
+// fast-path/worker admission, balanced P-release handoff, and extended-quota
+// rtLockedMYield.
 
 const (
 	rtPWaitRingSize   = rtMaxP * 2
 	rtPWaitGrantedBit = uint32(1) << 31
 	rtPWaitCountMask  = rtPWaitGrantedBit - 1
-	rtPWaitStallNS    = int64(500_000) // 500us real elapsed time before head may promote a stalled grant
+	rtPWaitStallNS    = int64(500_000) // 500us real elapsed idle-P time before head promotes stalled grant
 )
 
 var (
@@ -24,7 +25,7 @@ var (
 	rtPWaitTail        uint32
 	rtPWaitCount       uint32  // ring length (strictly under rtPWaitLock)
 	rtPWaitGrantM      uintptr // *mState popped & granted P ownership (strictly under rtPWaitLock)
-	rtPWaitGrantSince  int64   // osNanotime() when grant was assigned/refreshed (strictly under rtPWaitLock)
+	rtPWaitGrantSince  int64   // osNanotime() when idle P became available for grant (0=paused, under rtPWaitLock)
 	rtPWaitOverflow    uint32  // overflow waiters sleeping on rtPIdleSeq (strictly under rtPWaitLock)
 	rtPWaitActive      uint32  // atomic packed (grantedBit | (rtPWaitCount + rtPWaitOverflow))
 	rtPReleaseTurn     uint32
@@ -52,11 +53,8 @@ func rtWorkerHasPendingWake() bool {
 		(rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) != 0
 }
 
-// rtPWaitPush enqueues mp at the tail of the FIFO ring (preserving front
-// ownership if mp already holds rtPWaitGrantM, scanning existing membership
-// BEFORE checking ring capacity, and registering rtPWaitOverflow + capturing
-// rtPIdleSeq INSIDE rtPWaitLock if the ring is full so no slot-open wakeup is
-// ever lost).
+// rtPWaitPush enqueues mp at the tail of the FIFO ring (checking membership
+// before capacity and registering rtPWaitOverflow + rtPIdleSeq inside lock).
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -110,22 +108,80 @@ func rtPWaitLeaveOverflow() {
 	rtPWaitLock.unlock()
 }
 
-// rtPWaitRefreshGrant resets rtPWaitGrantSince after a worker-turn handoff
-// interruption so a healthy paused grant is never prematurely promoted.
+// rtPWaitRefreshGrant resets rtPWaitGrantSince when an idle P transitions
+// 0 -> 1 so time spent with zero available idle Ps never counts toward the
+// 500us stall expiration of a responsive grantee.
 //
 //go:nosplit
 //go:nowritebarrierrec
 func rtPWaitRefreshGrant() {
 	rtPWaitLock.lock()
 	if rtPWaitGrantM != 0 {
-		rtPWaitGrantSince = osNanotime()
+		if rtHasIdleP() {
+			rtPWaitGrantSince = osNanotime()
+		} else {
+			rtPWaitGrantSince = 0
+		}
 	}
 	rtPWaitLock.unlock()
 }
 
+// rtPWaitBeginWorkerHandoff publishes a worker-turn handoff pause under
+// rtPWaitLock strictly BEFORE releasing the idle P, so any concurrent
+// rtPWaitTryClaimP blocked on rtPWaitLock observes rtPWorkHandWaiters != 0
+// inside the lock and yields the idle P to the worker.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtPWaitBeginWorkerHandoff() {
+	rtPWaitLock.lock()
+	rtAtomicXadd32(&rtPWorkHandWaiters, 1)
+	rtPWaitLock.unlock()
+}
+
+// rtPWaitEndWorkerHandoff atomically refreshes any paused grant's timestamp
+// under rtPWaitLock BEFORE reopening FIFO admission (rtPWorkHandWaiters--),
+// preventing head B from observing rtPWorkHandWaiters==0 with a stale
+// pre-handoff timestamp or a delayed refresh from resetting a newer grant.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtPWaitEndWorkerHandoff() {
+	rtPWaitLock.lock()
+	if rtPWaitGrantM != 0 {
+		if rtHasIdleP() {
+			rtPWaitGrantSince = osNanotime()
+		} else {
+			rtPWaitGrantSince = 0
+		}
+	}
+	rtAtomicXadd32(&rtPWorkHandWaiters, -1)
+	rtPWaitLock.unlock()
+}
+
+// rtHasIdlePForWorker reports whether at least one idle P is eligible for
+// worker acquisition (excluding a sole idle P reserved for an active FIFO
+// grantee when no worker-turn handoff is in progress).
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtHasIdlePForWorker() bool {
+	idle := rtIdlePCount()
+	if idle <= 0 {
+		return false
+	}
+	if idle == 1 &&
+		rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) == 0 &&
+		(rtAtomicLoadSeq32(&rtPWaitActive)&rtPWaitGrantedBit) != 0 {
+		return false
+	}
+	return true
+}
+
 // rtAcquireIdlePPostCheck validates after rtAcquireIdleP's seq_cst CAS that no
-// FIFO P-waiter or worker-turn handoff became active concurrently. If one did,
-// it rolls pp back to idle and re-wakes the rightful owner before returning nil.
+// FIFO P-waiter or worker-turn handoff became active concurrently. On rollback,
+// it publishes pp back to rtRunningPMask FIRST, then re-reads rtPWorkHandWaiters
+// and rtPWaitActive so it always wakes the currently eligible recipient.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -133,20 +189,19 @@ func rtAcquireIdlePPostCheck(pp *pState) *pState {
 	if pp == nil {
 		return nil
 	}
+	if rtAtomicLoadSeq32(&rtPWorkHandWaiters) == 0 && rtAtomicLoadSeq32(&rtPWaitActive) == 0 {
+		return pp
+	}
+	needWake := rtReleasePCommonMode(nil, pp, false, false, false)
+	rtAtomicFence()
 	if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
-		rtReleasePCommonMode(nil, pp, false, true, false)
-		return nil
+		rtWakeP()
+	} else if rtAtomicLoadSeq32(&rtPWaitActive) != 0 {
+		rtWakeOnePWaiter()
+	} else if needWake {
+		rtWakeP()
 	}
-	if rtAtomicLoadSeq32(&rtPWaitActive) != 0 {
-		needWake := rtReleasePCommonMode(nil, pp, false, false, false)
-		if rtAtomicLoadSeq32(&rtPWaitActive) != 0 {
-			rtWakeOnePWaiter()
-		} else if needWake {
-			rtWakeP()
-		}
-		return nil
-	}
-	return pp
+	return nil
 }
 
 // rtAcquireIdlePUncontended performs a lock-free idle-P reservation only when
@@ -162,10 +217,9 @@ func rtAcquireIdlePUncontended(prefer *pState) *pState {
 	return rtAcquireIdlePPostCheck(rtAcquireIdleP(prefer))
 }
 
-// rtAcquireIdlePForWorker acquires an idle P for a worker/netpoll M. Unless a
-// worker-turn handoff is active (rtPWorkHandWaiters > 0), it refuses to steal
-// the sole remaining idle P out from under an actively granted FIFO waiter
-// (rtPWaitGrantedBit), using RCsc post-acquire rollback if raced.
+// rtAcquireIdlePForWorker acquires an idle P for a worker/netpoll M, refusing
+// to steal a sole idle P from an active FIFO grantee when rtPWorkHandWaiters==0
+// and acknowledging rtPWorkHandWaiters strictly after commit.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -183,29 +237,35 @@ func rtAcquireIdlePForWorker(prefer *pState) *pState {
 		(rtAtomicLoadSeq32(&rtPWaitActive)&rtPWaitGrantedBit) != 0 &&
 		!rtHasIdleP() {
 		needWake := rtReleasePCommonMode(nil, pp, false, false, false)
-		if (rtAtomicLoadSeq32(&rtPWaitActive) & rtPWaitGrantedBit) != 0 {
+		rtAtomicFence()
+		if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
+			rtWakeP()
+		} else if (rtAtomicLoadSeq32(&rtPWaitActive) & rtPWaitGrantedBit) != 0 {
 			rtWakeOnePWaiter()
 		} else if needWake {
 			rtWakeP()
 		}
 		return nil
 	}
+	if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
+		rtAtomicXadd32(&rtPWaitersSeq, 1)
+		if rtSchedStatsOn {
+			rtSchedStatIncFutexWake()
+		}
+		osFutexWake(&rtPWaitersSeq, 2)
+	}
 	return pp
 }
 
-// rtPWaitTryClaimP atomically validates strict non-barging FIFO grant
-// ownership AND reserves an idle P while holding rtPWaitLock, eliminating any
-// TOCTOU window between checking rtPWaitGrantM and calling rtAcquireIdleP:
-//   - Returns nil while a worker-turn handoff is active (rtPWorkHandWaiters > 0).
-//   - Permits claiming iff mp holds rtPWaitGrantM, OR (no grant is active and
-//     mp is either the FIFO ring head or the ring is empty).
-//   - Bounded fallback: if the ring head observes >= rtPWaitStallNS (500us)
-//     real elapsed time since rtPWaitGrantSince while an idle P remains
-//     unclaimed, it atomically revokes the stalled grant, promotes itself, and
-//     reserves P under the same rtPWaitLock critical section.
-//   - Upon acquiring P, removes mp from ring/grant, chain-wakes the next FIFO
-//     head if another idle P remains, admits overflow waiters if a slot opened,
-//     and publishes packed rtPWaitActive indivisibly before unlocking.
+// rtMParkFutexWait blocks the calling OS thread on mp.parkFutex.
+//
+//go:nosplit
+func rtMParkFutexWait(mp *mState, seq uint32, timeoutNs int64) {
+	osFutexWait(&mp.parkFutex, seq, timeoutNs)
+}
+
+// rtPWaitTryClaimP atomically validates non-barging FIFO grant ownership and
+// reserves an idle P under ONE rtPWaitLock critical section.
 //
 //go:nosplit
 func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
@@ -214,6 +274,10 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 	}
 	want := uintptr(unsafe.Pointer(mp))
 	rtPWaitLock.lock()
+	if rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
+		rtPWaitLock.unlock()
+		return nil
+	}
 	grant := rtPWaitGrantM
 	cnt := rtPWaitCount
 	allowed := false
@@ -221,9 +285,39 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 	if grant == want {
 		allowed = true
 	} else if grant == 0 {
-		allowed = cnt == 0 || rtPWaitRing[rtPWaitHead] == want
-	} else if cnt > 0 && rtPWaitRing[rtPWaitHead] == want && rtHasIdleP() {
-		if osNanotime()-rtPWaitGrantSince >= rtPWaitStallNS {
+		if cnt == 0 || rtPWaitRing[rtPWaitHead] == want {
+			allowed = true
+		} else if rtHasIdleP() {
+			headRaw := rtPWaitRing[rtPWaitHead]
+			rtPWaitRing[rtPWaitHead] = 0
+			rtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize
+			rtPWaitCount = cnt - 1
+			rtPWaitGrantM = headRaw
+			rtPWaitGrantSince = osNanotime()
+			rtPWaitPublishActiveLocked()
+			admitOv := rtPWaitCount < rtPWaitRingSize && rtPWaitOverflow > 0
+			rtPWaitLock.unlock()
+			target := (*mState)(unsafe.Pointer(headRaw))
+			rtAtomicXadd32(&target.parkFutex, 1)
+			if rtSchedStatsOn {
+				rtSchedStatIncFutexWake()
+			}
+			osFutexWake(&target.parkFutex, 1)
+			if admitOv {
+				rtAtomicXadd32(&rtPIdleSeq, 1)
+				if rtSchedStatsOn {
+					rtSchedStatIncFutexWake()
+				}
+				osFutexWake(&rtPIdleSeq, 1)
+			}
+			return nil
+		}
+	} else if cnt > 0 && rtPWaitRing[rtPWaitHead] == want {
+		if !rtHasIdleP() {
+			rtPWaitGrantSince = 0
+		} else if rtPWaitGrantSince == 0 {
+			rtPWaitGrantSince = osNanotime()
+		} else if osNanotime()-rtPWaitGrantSince >= rtPWaitStallNS {
 			allowed = true
 			promoted = true
 		}
@@ -243,6 +337,11 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 	}
 	got := rtAcquireIdleP(prefer)
 	if got == nil {
+		if rtPWaitGrantM == want {
+			// Grantee proved responsiveness while 0 idle Ps existed; pause
+			// stall clock until an idle P becomes available.
+			rtPWaitGrantSince = 0
+		}
 		admitOverflow := promoted && rtPWaitCount < rtPWaitRingSize && rtPWaitOverflow > 0
 		rtPWaitLock.unlock()
 		if admitOverflow {
@@ -269,13 +368,16 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 			break
 		}
 	}
+	clearedGrant := false
 	if rtPWaitGrantM == want {
 		rtPWaitGrantM = 0
 		rtPWaitGrantSince = 0
+		clearedGrant = true
 	}
 	var nextRaw uintptr
 	wakeOverflow := false
-	if rtPWaitGrantM == 0 && rtHasIdleP() {
+	hasIdle := rtHasIdleP()
+	if rtPWaitGrantM == 0 && hasIdle {
 		if cnt > 0 {
 			nextRaw = rtPWaitRing[rtPWaitHead]
 			rtPWaitRing[rtPWaitHead] = 0
@@ -291,6 +393,8 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 	if cnt < rtPWaitRingSize && rtPWaitOverflow > 0 {
 		wakeOverflow = true
 	}
+	wakeWorker := clearedGrant && rtPWaitGrantM == 0 && hasIdle &&
+		(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork())
 	rtPWaitPublishActiveLocked()
 	rtPWaitLock.unlock()
 	if nextRaw != 0 {
@@ -308,12 +412,16 @@ func rtPWaitTryClaimP(mp *mState, prefer *pState) *pState {
 		}
 		osFutexWake(&rtPIdleSeq, 1)
 	}
+	if wakeWorker {
+		rtWakeP()
+	}
 	return got
 }
 
 // rtPWaitFinish removes mp from rtPWaitRing, releases rtPWaitGrantM if held by
-// mp, optionally chain-wakes the next FIFO head for multi-P progress, and
-// publishes packed rtPWaitActive indivisibly before unlocking.
+// mp, optionally chain-wakes the next FIFO head for multi-P progress, wakes a
+// worker if worker P-eligibility reopened with runnable work, and publishes
+// packed rtPWaitActive indivisibly before unlocking.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -340,12 +448,15 @@ func rtPWaitFinish(mp *mState, chainWake bool) {
 			break
 		}
 	}
+	clearedGrant := false
 	if rtPWaitGrantM == want {
 		rtPWaitGrantM = 0
 		rtPWaitGrantSince = 0
+		clearedGrant = true
 	}
 	wakeOverflow := false
-	if chainWake && rtPWaitGrantM == 0 && rtHasIdleP() {
+	hasIdle := rtHasIdleP()
+	if chainWake && rtPWaitGrantM == 0 && hasIdle {
 		if cnt > 0 {
 			nextRaw = rtPWaitRing[rtPWaitHead]
 			rtPWaitRing[rtPWaitHead] = 0
@@ -361,6 +472,8 @@ func rtPWaitFinish(mp *mState, chainWake bool) {
 	if cnt < rtPWaitRingSize && rtPWaitOverflow > 0 {
 		wakeOverflow = true
 	}
+	wakeWorker := clearedGrant && rtPWaitGrantM == 0 && hasIdle &&
+		(rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork())
 	rtPWaitPublishActiveLocked()
 	rtPWaitLock.unlock()
 	if nextRaw != 0 {
@@ -378,6 +491,9 @@ func rtPWaitFinish(mp *mState, chainWake bool) {
 		}
 		osFutexWake(&rtPIdleSeq, 1)
 	}
+	if wakeWorker {
+		rtWakeP()
+	}
 }
 
 // rtWakeOnePWaiter grants P ownership to the oldest waiter in the FIFO ring
@@ -393,13 +509,20 @@ func rtWakeOnePWaiter() {
 	rtPWaitLock.lock()
 	if rtPWaitGrantM != 0 {
 		raw = rtPWaitGrantM
+		if rtPWaitGrantSince == 0 && rtHasIdleP() {
+			rtPWaitGrantSince = osNanotime()
+		}
 	} else if rtPWaitCount > 0 {
 		raw = rtPWaitRing[rtPWaitHead]
 		rtPWaitRing[rtPWaitHead] = 0
 		rtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize
 		rtPWaitCount--
 		rtPWaitGrantM = raw
-		rtPWaitGrantSince = osNanotime()
+		if rtHasIdleP() {
+			rtPWaitGrantSince = osNanotime()
+		} else {
+			rtPWaitGrantSince = 0
+		}
 		rtPWaitPublishActiveLocked()
 		if rtPWaitCount < rtPWaitRingSize && rtPWaitOverflow > 0 {
 			admitOverflow = true
@@ -431,22 +554,21 @@ func rtWakeOnePWaiter() {
 
 // rtReleasePFairYield releases pp during rtLockedMYield and alternates turns
 // fairly between worker work (queued runq, unpolled netpoll, or due/unpolled
-// timers) and FIFO rtPWaiters, falling back immediately to FIFO rtPWaiters if
-// worker spawning hits cap.
+// timers) and FIFO rtPWaiters, publishing rtPWaitBeginWorkerHandoff strictly
+// BEFORE releasing pp on a worker turn and falling back immediately via
+// rtPWaitEndWorkerHandoff + rtWakeOnePWaiter if worker spawning hits cap.
 //
 //go:nosplit
 //go:nowritebarrier
 func rtReleasePFairYield(mp *mState, pp *pState) bool {
-	needWake := rtReleasePCommonMode(mp, pp, true, false, false)
 	if pp.id >= rtNumProcs() {
-		if needWake {
+		if rtReleasePCommonMode(mp, pp, true, false, false) {
 			rtWakeP()
 		}
 		return false
 	}
-	rtAtomicFence()
 	hasWaiters := rtAtomicLoadSeq32(&rtPWaiters) > 0
-	hasWorkerWork := rtPreemptAnyRunnable()
+	hasWorkerWork := !pRunqEmpty(pp) || rtPreemptAnyRunnable()
 	if !hasWorkerWork && rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
 		hasWorkerWork = true
 	}
@@ -465,17 +587,23 @@ func rtReleasePFairYield(mp *mState, pp *pState) bool {
 		chooseWorker = hasWorkerWork
 	}
 	if chooseWorker {
+		rtPWaitBeginWorkerHandoff()
+		rtReleasePCommonMode(mp, pp, true, false, false)
+		rtAtomicFence()
 		mainWasParked := rtAtomicLoadSeq32(&rtMainParked) != 0
 		rtWakeP()
 		if rtWorkerHasPendingWake() || (mainWasParked && rtAtomicLoadSeq32(&rtMainParked) == 0) {
 			return true
 		}
-		if hasWaiters && rtHasIdleP() {
+		rtPWaitEndWorkerHandoff()
+		if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtHasIdleP() {
 			rtWakeOnePWaiter()
 		}
 		return false
 	}
-	if hasWaiters {
+	needWake := rtReleasePCommonMode(mp, pp, true, false, false)
+	rtAtomicFence()
+	if rtAtomicLoadSeq32(&rtPWaiters) > 0 {
 		rtWakeOnePWaiter()
 		return false
 	}
@@ -554,7 +682,7 @@ func rtWaitForIdlePLoop(prefer *pState) *pState {
 			if got = rtPWaitTryClaimP(mp, prefer); got != nil {
 				break
 			}
-			osFutexWait(&mp.parkFutex, pseq, 250_000)
+			rtMParkFutexWait(mp, pseq, 250_000)
 		} else {
 			osFutexWait(&rtPIdleSeq, pseq, 250_000)
 			rtPWaitLeaveOverflow()
@@ -571,11 +699,6 @@ func rtWaitForIdlePLoop(prefer *pState) *pState {
 }
 
 // rtLockedMYield releases mp's P fairly without migrating a locked or coro G.
-// Keeps rtLockedMs held across the entire yield + P reacquisition window so
-// rtSpawnWorkerMIfAllowed always has quota for replacement workers, alternates
-// turns fairly between queued runq work and FIFO rtPWaiters, refreshes paused
-// grant timestamps after worker handoff, and resets mp's preemption state upon
-// reacquiring P.
 //
 //go:noinline
 //go:nosplit
@@ -600,13 +723,11 @@ func rtLockedMYield(mp *mState) {
 	}
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	if handToWorker {
-		rtAtomicXadd32(&rtPWorkHandWaiters, 1)
 		rtAtomicFence()
 		if rtHasIdleP() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 			osFutexWait(&rtPWaitersSeq, wseq, 2_000_000)
 		}
-		rtAtomicXadd32(&rtPWorkHandWaiters, -1)
-		rtPWaitRefreshGrant()
+		rtPWaitEndWorkerHandoff()
 		if rtHasIdleP() && rtAtomicLoadSeq32(&rtPWaiters) > 0 {
 			rtWakeOnePWaiter()
 		}
