@@ -77,6 +77,15 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		if cfg.MapFile != "" {
 			args = append(args, "-map", cfg.MapFile)
 		}
+		if cfg.LTOMode != LTOOff {
+			if isDarwinLLDLinker(tool) {
+				if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+					args = append(args, "--lto-O"+ltoNum)
+				}
+			} else if optFlag := clangLTOOptFlag(cfg.OptLevel); optFlag != "" {
+				args = append(args, optFlag)
+			}
+		}
 		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 			args = append(args, "-cache_path_lto", cfg.LTOCacheDir)
 		}
@@ -624,6 +633,11 @@ func isSharedMode(m BuildMode) bool { return m == BuildModeCShared || m == Build
 func isLLDLinker(name string) bool {
 	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
 	return base == "lld" || base == "ld.lld" || strings.HasPrefix(base, "ld.lld-")
+}
+
+func isDarwinLLDLinker(name string) bool {
+	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
+	return base == "ld64.lld" || strings.HasPrefix(base, "ld64.lld-")
 }
 
 func isMoldLinker(name string) bool {

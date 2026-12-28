@@ -116,6 +116,7 @@ func runInstall(preWorkDir string, args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo install: %v\n", err)
 		return 1
 	}
+	fl.applyPatternPGOOpt(&cfg, wd, patterns)
 	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo install: %v\n", err)

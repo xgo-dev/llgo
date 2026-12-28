@@ -230,6 +230,7 @@ func parseTestCLIArgsWithEnv(args []string, wd string, fileEnv map[string]string
 	if err != nil {
 		return build.Config{}, nil, testCLIExtras{}, err
 	}
+	fl.build.applyPatternPGOOpt(&cfg, wd, patterns)
 	cfg.Test = build.TestOptions{
 		CompileOnly:       fl.compileOnly,
 		JSON:              fl.jsonOut,

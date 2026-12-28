@@ -4,11 +4,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/wasmworkers"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -91,10 +94,14 @@ type cliFlags struct {
 }
 
 func (f *cliFlags) optLevel() build.OptLevel {
-	return f.resolveOptLevel(nil, strings.TrimSpace(f.pgo))
+	return f.resolveOptLevel(nil, strings.TrimSpace(f.pgo), f.dir, "")
 }
 
-func (f *cliFlags) resolveOptLevel(spec *target.Spec, pgoProfile string) build.OptLevel {
+func (f *cliFlags) hasExplicitOpt() bool {
+	return f.optSelected || f.optO3 || f.optO2 || f.optO1 || f.optOs || f.optOz || f.optO0
+}
+
+func (f *cliFlags) resolveOptLevel(spec *target.Spec, pgoProfile, dir, mainDir string) build.OptLevel {
 	if f.optSelected {
 		return f.optVal
 	}
@@ -116,13 +123,47 @@ func (f *cliFlags) resolveOptLevel(spec *target.Spec, pgoProfile string) build.O
 		return build.OptOz
 	}
 	lto := strings.ToLower(strings.TrimSpace(f.lto))
-	pgoOn := pgoProfile != "" && !strings.EqualFold(pgoProfile, "off")
+	pgoOn := false
+	if p := strings.TrimSpace(pgoProfile); p != "" && !strings.EqualFold(p, "off") {
+		if strings.EqualFold(p, "auto") {
+			_, pgoOn, _ = pgo.ResolvePath(p, dir, mainDir)
+		} else {
+			pgoOn = true
+		}
+	}
 	llvmPGO := strings.TrimSpace(f.llvmPGO)
 	llvmPGOOn := llvmPGO != "" && !strings.EqualFold(llvmPGO, "off")
 	if lto == "thin" || lto == "full" || pgoOn || llvmPGOOn {
 		return build.OptO2
 	}
 	return build.OptOs
+}
+
+func (f *cliFlags) applyPatternPGOOpt(cfg *build.Config, dir string, patterns []string) {
+	if cfg == nil || f.hasExplicitOpt() || !strings.EqualFold(strings.TrimSpace(cfg.PGOProfile), "auto") {
+		return
+	}
+	cfg.OptLevel = f.resolveOptLevel(cfg.Target, cfg.PGOProfile, dir, inferMainPkgDir(dir, patterns))
+}
+
+func inferMainPkgDir(workDir string, patterns []string) string {
+	if len(patterns) == 0 {
+		return workDir
+	}
+	p := strings.TrimSpace(patterns[0])
+	if p == "" || strings.Contains(p, "...") {
+		return workDir
+	}
+	if strings.HasSuffix(p, ".go") {
+		p = filepath.Dir(p)
+	}
+	if !filepath.IsAbs(p) && strings.TrimSpace(workDir) != "" {
+		p = filepath.Join(workDir, p)
+	}
+	if st, err := os.Stat(p); err == nil && st.IsDir() {
+		return p
+	}
+	return workDir
 }
 
 func (f *cliFlags) bindOptFlag(fs *flag.FlagSet, field *bool, name string, level build.OptLevel, usage string) {
@@ -136,6 +177,7 @@ func (f *cliFlags) bindOptFlag(fs *flag.FlagSet, field *bool, name string, level
 			f.optSelected = true
 			f.optVal = level
 		} else if f.optSelected && f.optVal == level {
+			f.optSelected = false
 			f.optVal = build.OptO0
 		}
 		return nil
@@ -468,7 +510,7 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 		Target:           spec,
 		Mode:             mode,
 		CRTMode:          crtMode,
-		OptLevel:         f.resolveOptLevel(spec, pgoProfile),
+		OptLevel:         f.resolveOptLevel(spec, pgoProfile, dir, ""),
 		LTO:              f.lto,
 		CoroMode:         coroMode,
 		GCProfile:        gcProfile,

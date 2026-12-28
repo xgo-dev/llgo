@@ -9,7 +9,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -93,20 +92,16 @@ func toLinkerOptLevel(lvl build.OptLevel) string {
 
 // pkgReleaseTracker reference-counts live GoIR package consumers during Stage
 // 4-6 codegen so each package's frozen *goir.Package is released as soon as
-// both its own midend and every importing midend finish.
+// both its own midend and every importing midend finish, reusing prep.transDepsByPkg.
 type pkgReleaseTracker struct {
-	prep      *preparedBuild
-	remaining map[string]*atomic.Int32
-	depsOf    map[string][]string
+	prep       *preparedBuild
+	remaining  map[string]*atomic.Int32
+	hasRuntime bool
 }
 
 func newPkgReleaseTracker(prep *preparedBuild) *pkgReleaseTracker {
 	if prep == nil || len(prep.reachableOrder) == 0 {
 		return nil
-	}
-	reachable := make(map[string]bool, len(prep.reachableOrder))
-	for _, p := range prep.reachableOrder {
-		reachable[p] = true
 	}
 	rem := make(map[string]*atomic.Int32, len(prep.reachableOrder))
 	for _, p := range prep.reachableOrder {
@@ -114,42 +109,25 @@ func newPkgReleaseTracker(prep *preparedBuild) *pkgReleaseTracker {
 		c.Store(1) // Package's own midend action.
 		rem[p] = c
 	}
-	depsOf := make(map[string][]string, len(prep.reachableOrder))
-	hasRuntime := reachable["runtime"]
+	hasRuntime := rem["runtime"] != nil
 	for _, p := range prep.reachableOrder {
-		seen := make(map[string]bool)
-		var stack []string
-		if node := prep.nodeByPkg[p]; node != nil {
-			for _, imp := range node.Imports {
-				if reachable[imp] && imp != p && !seen[imp] {
-					seen[imp] = true
-					stack = append(stack, imp)
+		sawRT := p == "runtime"
+		for _, dep := range prep.transDepsByPkg[p] {
+			if dep == p {
+				continue
+			}
+			if c := rem[dep]; c != nil {
+				c.Add(1)
+				if dep == "runtime" {
+					sawRT = true
 				}
 			}
 		}
-		if hasRuntime && p != "runtime" && !seen["runtime"] {
-			seen["runtime"] = true
-			stack = append(stack, "runtime")
-		}
-		for head := 0; head < len(stack); head++ {
-			cur := stack[head]
-			if node := prep.nodeByPkg[cur]; node != nil {
-				for _, imp := range node.Imports {
-					if reachable[imp] && imp != p && !seen[imp] {
-						seen[imp] = true
-						stack = append(stack, imp)
-					}
-				}
-			}
-		}
-		if len(stack) > 0 {
-			depsOf[p] = stack
-			for _, dep := range stack {
-				rem[dep].Add(1)
-			}
+		if hasRuntime && !sawRT {
+			rem["runtime"].Add(1)
 		}
 	}
-	return &pkgReleaseTracker{prep: prep, remaining: rem, depsOf: depsOf}
+	return &pkgReleaseTracker{prep: prep, remaining: rem, hasRuntime: hasRuntime}
 }
 
 func (t *pkgReleaseTracker) done(pkgPath string) {
@@ -164,8 +142,18 @@ func (t *pkgReleaseTracker) done(pkgPath string) {
 		}
 	}
 	releaseIfZero(pkgPath)
-	for _, dep := range t.depsOf[pkgPath] {
+	sawRT := pkgPath == "runtime"
+	for _, dep := range t.prep.transDepsByPkg[pkgPath] {
+		if dep == pkgPath {
+			continue
+		}
 		releaseIfZero(dep)
+		if dep == "runtime" {
+			sawRT = true
+		}
+	}
+	if t.hasRuntime && !sawRT {
+		releaseIfZero("runtime")
 	}
 }
 
@@ -178,7 +166,7 @@ func releaseAllL2Pkgs(prep *preparedBuild) {
 	}
 }
 
-func releasePreparedForLink(prep *preparedBuild, ltoEnabled bool) {
+func releasePreparedForLink(prep *preparedBuild) {
 	if prep == nil {
 		return
 	}
@@ -186,11 +174,9 @@ func releasePreparedForLink(prep *preparedBuild, ltoEnabled bool) {
 	prep.l2ByPkg = nil
 	prep.facts = nil
 	prep.nodeByPkg = nil
+	prep.transDepsByPkg = nil
 	prep.effectiveOverlay = nil
 	prep.pkgOverrides = nil
-	if ltoEnabled {
-		runtime.GC()
-	}
 }
 
 func validateBuildConfig(cfg build.Config) error {

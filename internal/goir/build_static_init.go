@@ -367,7 +367,10 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		}
 	}
 
-	// Unwrap nested pointer / uintptr / unsafe.Pointer / same-ABI func type conversions.
+	// Unwrap nested non-panicking, representation-preserving conversions
+	// (pointer/unsafe.Pointer/integer/same-ABI func). Never strip slice-to-
+	// array-pointer conversions like (*[1]int)([]int(nil)), which must panic
+	// at runtime when len(s) < N.
 	inner := expr
 	for {
 		call, ok := inner.(*ast.CallExpr)
@@ -379,17 +382,28 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 			break
 		}
 		arg := ast.Unparen(call.Args[0])
-		if k == TypeFunc {
-			atv, ok := b.info.Types[arg]
-			if !ok || atv.Type == nil {
-				break
-			}
-			if !atv.IsNil() {
-				if _, isSig := gotypes.Unalias(atv.Type).Underlying().(*gotypes.Signature); !isSig {
+		atv, ok := b.info.Types[arg]
+		if !ok || atv.Type == nil {
+			break
+		}
+		if !atv.IsNil() {
+			argU := gotypes.Unalias(atv.Type).Underlying()
+			if k == TypeFunc {
+				if _, isSig := argU.(*gotypes.Signature); !isSig {
 					break
 				}
 				if b.tpkg != nil && b.tpkg.Type(atv.Type).IsNativeFunc() != t.IsNativeFunc() {
 					break
+				}
+			} else {
+				switch bu := argU.(type) {
+				case *gotypes.Pointer:
+				case *gotypes.Basic:
+					if bu.Kind() != gotypes.UnsafePointer && bu.Info()&gotypes.IsInteger == 0 {
+						return nil, nil, false
+					}
+				default:
+					return nil, nil, false
 				}
 			}
 		}
@@ -440,6 +454,11 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 			v, _ = b.info.Uses[x.Sel].(*gotypes.Var)
 		}
 		if v != nil && isPackageVar(v) {
+			// Zero-sized global addresses lower to runtime.gcZeroBase at runtime;
+			// decline static relocations to v's own symbol so &z == s[0] holds.
+			if b.pkg.Type(b.types.lower(v.Type())).Size() == 0 {
+				return nil, nil, false
+			}
 			sym := b.globalSym(v)
 			// Thread-local addresses vary per thread and cannot be encoded as
 			// absolute static relocations; fall back to runtime init().
@@ -658,11 +677,23 @@ func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotype
 				return nil, nil, false
 			}
 			fDesc := t.Field(fi)
-			if fDesc.Name == "_" {
-				continue
-			}
 			fGoT := stU.Field(fi).Type()
 			fSz := t.FieldType(fi).Size()
+			if fDesc.Name == "_" {
+				// Blank fields still evaluate their expressions for side effects and
+				// panics; probe purity on a scratch encoder copy without leaking globals.
+				probe := *e
+				probe.pending = nil
+				probe.pendingCstr = nil
+				probe.funcValSigs = nil
+				probe.pendingFuncLits = nil
+				probe.pendingMethodThunks = nil
+				probe.pendingGenericInsts = nil
+				if _, _, ok := probe.encode(valExpr, fGoT, false); !ok {
+					return nil, nil, false
+				}
+				continue
+			}
 			fb, fr, ok := e.encode(valExpr, fGoT, false)
 			if !ok || int64(len(fb)) != fSz || fDesc.Offset+fSz > sz {
 				return nil, nil, false

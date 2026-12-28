@@ -482,3 +482,171 @@ func ZeroElideStruct(z float64) struct{ A, B, C float64 } {
 		}
 	}
 }
+
+func TestStaticLitSoundnessAndDensityRegressions(t *testing.T) {
+	const src = `package litregress
+
+var hits int
+
+func bump() int {
+	hits++
+	return 9
+}
+
+type WithBlank struct {
+	_ int
+	A int
+	B int
+	C int
+}
+
+type Sparse struct {
+	A, B, C, D int
+	Pad        [512 << 10]byte
+}
+
+var zeroGlobal struct{}
+
+func BlankSideEffectStruct() WithBlank {
+	return WithBlank{bump(), 1, 2, 3}
+}
+
+func BlankSideEffectSlice() []WithBlank {
+	return []WithBlank{
+		{bump(), 1, 2, 3},
+		{0, 4, 5, 6},
+		{0, 7, 8, 9},
+		{0, 10, 11, 12},
+	}
+}
+
+func BlankSideEffectMap() map[string]WithBlank {
+	return map[string]WithBlank{
+		"a": {bump(), 1, 2, 3},
+		"b": {0, 4, 5, 6},
+		"c": {0, 7, 8, 9},
+		"d": {0, 10, 11, 12},
+		"e": {0, 13, 14, 15},
+		"f": {0, 16, 17, 18},
+	}
+}
+
+func BlankPureStruct() WithBlank {
+	return WithBlank{42, 1, 2, 3}
+}
+
+func PanicSliceToArrayPtr() []*[1]int {
+	return []*[1]int{(*[1]int)([]int(nil)), nil, nil, nil}
+}
+
+func ZeroSizedGlobalPtrSlice() []*struct{} {
+	return []*struct{}{&zeroGlobal, &zeroGlobal, &zeroGlobal, &zeroGlobal}
+}
+
+func SparseStruct() Sparse {
+	return Sparse{A: 1, B: 2, C: 3, D: 4}
+}
+`
+	pkg := buildGoIRPkgFromSrc(t, "example.com/litregress", src)
+
+	hasOp := func(fnName string, op goir.Op) bool {
+		fn := pkg.Func("example.com/litregress." + fnName)
+		if !fn.Valid() {
+			t.Fatalf("missing func %s", fnName)
+		}
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				if b.Value(vi).Op() == op {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	callsSym := func(fnName, substr string) bool {
+		fn := pkg.Func("example.com/litregress." + fnName)
+		if !fn.Valid() {
+			t.Fatalf("missing func %s", fnName)
+		}
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op() == goir.OpCall && strings.Contains(v.SymName(), substr) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	hasLitGlobalAddr := func(fnName string) bool {
+		fn := pkg.Func("example.com/litregress." + fnName)
+		if !fn.Valid() {
+			t.Fatalf("missing func %s", fnName)
+		}
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op() == goir.OpGlobalAddr && strings.Contains(v.SymName(), ".$lit.") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// P1 #1: Blank '_' fields with side effects must not fold to static templates.
+	for _, fnName := range []string{"BlankSideEffectStruct", "BlankSideEffectSlice", "BlankSideEffectMap"} {
+		if !callsSym(fnName, ".bump") {
+			t.Fatalf("%s must still call bump() for blank '_' field", fnName)
+		}
+		if hasOp(fnName, goir.OpMemCopy) {
+			t.Fatalf("%s must not fold side-effecting blank field into OpMemCopy", fnName)
+		}
+	}
+	if hasLitGlobalAddr("BlankSideEffectStruct") {
+		t.Fatal("BlankSideEffectStruct must not fold side-effecting blank field into static $lit template")
+	}
+	if callsSym("BlankSideEffectMap", ".$mapinit.") {
+		t.Fatal("BlankSideEffectMap must not lower via static $mapinit helper")
+	}
+	if !hasLitGlobalAddr("BlankPureStruct") {
+		t.Fatal("BlankPureStruct with pure blank expression should still fold to static $lit template")
+	}
+
+	// P1 #2: Panicking slice-to-array-pointer conversion must not fold statically.
+	if hasLitGlobalAddr("PanicSliceToArrayPtr") || hasOp("PanicSliceToArrayPtr", goir.OpMemCopy) {
+		t.Fatal("PanicSliceToArrayPtr must not fold panicking conversion into static $lit template")
+	}
+	if !hasOp("PanicSliceToArrayPtr", goir.OpConvert) {
+		t.Fatalf("PanicSliceToArrayPtr must retain OpConvert panic check:\n%s",
+			pkg.Func("example.com/litregress.PanicSliceToArrayPtr").String())
+	}
+
+	// P1 #3: Zero-sized global addresses must not emit static template relocations.
+	if hasLitGlobalAddr("ZeroSizedGlobalPtrSlice") || hasOp("ZeroSizedGlobalPtrSlice", goir.OpMemCopy) {
+		t.Fatal("ZeroSizedGlobalPtrSlice must not fold &zeroGlobal into static template")
+	}
+	for gi := range pkg.NumGlobals() {
+		g := pkg.Global(gi)
+		for ri := range g.RelocsLen() {
+			if g.Reloc(ri).Sym == "example.com/litregress.zeroGlobal" {
+				t.Fatalf("global %s must not relocate directly to zero-sized global zeroGlobal", g.Sym)
+			}
+		}
+	}
+
+	// P2 #12: Sparse struct (32 initialized bytes out of 512 KiB) must not emit huge template.
+	if hasLitGlobalAddr("SparseStruct") || hasOp("SparseStruct", goir.OpMemCopy) {
+		t.Fatal("SparseStruct must not emit static template for sparse 512 KiB struct")
+	}
+	for gi := range pkg.NumGlobals() {
+		g := pkg.Global(gi)
+		if g.DataLen() > 64<<10 {
+			t.Fatalf("unexpected oversized static template global %s (%d bytes)", g.Sym, g.DataLen())
+		}
+	}
+}

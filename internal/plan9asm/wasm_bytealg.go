@@ -6,7 +6,80 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/p9ir"
 )
+
+func collectFileSigs(
+	arch p9ir.Arch,
+	pkgPath string,
+	parsed *p9ir.File,
+	wordSize int64,
+	cfgSigs map[string]FuncSig,
+	baseSigs map[string]p9ir.FuncSig,
+	aliasedTargets map[string]bool,
+	resolveSym func(string) string,
+) (map[string]p9ir.FuncSig, []string) {
+	fileSigs := make(map[string]p9ir.FuncSig, len(parsed.Funcs))
+	knownSigs := make(map[string]bool, len(parsed.Funcs))
+	funcSyms := make([]string, 0, len(parsed.Funcs))
+	for _, fn := range parsed.Funcs {
+		resolved := resolveSym(fn.Sym)
+		funcSyms = append(funcSyms, resolved)
+		if fs, ok := baseSigs[resolved]; ok {
+			fileSigs[resolved] = fs
+			knownSigs[resolved] = true
+			continue
+		}
+		if short, ok := shortSymbolName(pkgPath, resolved); ok {
+			if fs, exists := cfgSigs[short]; exists {
+				fileSigs[resolved] = toP9IRFuncSig(resolved, fs, wordSize)
+				knownSigs[resolved] = true
+				continue
+			}
+		}
+		fileSigs[resolved] = p9ir.FuncSig{
+			Name: resolved,
+			Ret:  p9ir.Void,
+		}
+	}
+	for _, fn := range parsed.Funcs {
+		callerSym := resolveSym(fn.Sym)
+		callerSig := fileSigs[callerSym]
+		callerKnown := knownSigs[callerSym]
+		for _, ins := range fn.Instrs {
+			if rawTarget, isTail := tailJmpSBTarget(arch, ins); isTail {
+				resolved := resolveSym(rawTarget)
+				if !aliasedTargets[resolved] && !knownSigs[resolved] {
+					if fs, exists := baseSigs[resolved]; exists {
+						fileSigs[resolved] = fs
+						knownSigs[resolved] = true
+					} else if callerKnown {
+						targetSig := callerSig
+						targetSig.Name = resolved
+						fileSigs[resolved] = targetSig
+						knownSigs[resolved] = true
+					}
+				}
+			}
+			for _, op := range ins.Args {
+				if op.Kind == p9ir.OpSym && op.Sym != "" {
+					sym := strings.TrimSuffix(op.Sym, "(SB)")
+					resolved := resolveSym(sym)
+					if aliasedTargets[resolved] {
+						continue
+					}
+					if _, ok := fileSigs[resolved]; !ok {
+						if fs, exists := baseSigs[resolved]; exists {
+							fileSigs[resolved] = fs
+							knownSigs[resolved] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return fileSigs, funcSyms
+}
 
 func isWasmBytealgIndexByteFile(pkgPath string, spec *target.Spec, funcSyms []string) bool {
 	if pkgPath != "internal/bytealg" || spec == nil || spec.GOARCH != "wasm" {

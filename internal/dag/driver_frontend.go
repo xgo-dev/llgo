@@ -341,11 +341,12 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				goirNS.Add(s12Timings.goir.Nanoseconds())
 				compiledStage2.Add(1)
 
+				pkg := builtL2.pkg
 				d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
-				d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(builtL2.pkg)+4096)
+				d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
 				saveDiskL1(diskCache, l1Key, builtL1)
 				saveDiskL2Index(diskCache, l2Key, builtL2)
-				saveDiskL2ExportIR(diskCache, l2Key, builtL2.pkg)
+				saveDiskL2ExportIR(diskCache, l2Key, pkg)
 				l1Results[pkgIdx] = builtL1
 				l2Results[pkgIdx] = builtL2
 				return nil

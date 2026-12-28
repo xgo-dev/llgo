@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
-	"slices"
 	"strconv"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -171,18 +170,11 @@ func (b *pkgBuilder) precomputeStaticGlobalInits() map[*gotypes.Var]*pendingStat
 				tid := b.types.lower(v.Type())
 				t := b.pkg.Type(tid)
 				if cleanPrefix && !weak && storage == 0 && canCacheStaticVarPayload(t, int64(len(data))) {
-					var fvs map[string]TypeID
-					if len(funcValSigs) > 0 {
-						fvs = make(map[string]TypeID, len(funcValSigs))
-						for k, id := range funcValSigs {
-							fvs[k] = id
-						}
-					}
 					b.staticVarPayloads[v] = staticGlobalPayload{
 						typeID:      tid,
-						data:        slices.Clone(data),
-						relocs:      slices.Clone(relocs),
-						funcValSigs: fvs,
+						data:        data,
+						relocs:      relocs,
+						funcValSigs: funcValSigs,
 					}
 				}
 				continue
@@ -251,9 +243,14 @@ func (fl *funcLowerer) tryLowerStaticStructOrArrayLit(x *ast.CompositeLit, litGo
 	if sz <= 0 || sz > staticSeqLitMaxBytes {
 		return 0, false
 	}
-	if t.Kind() == TypeArray {
+	switch t.Kind() {
+	case TypeArray:
 		elemSz := t.Elem().Size()
 		if sz > 256 && int64(len(x.Elts))*elemSz*4 < sz {
+			return 0, false
+		}
+	case TypeStruct:
+		if sz > 256 && structLitInitBytes(x, litGoT, t)*4 < sz {
 			return 0, false
 		}
 	}
@@ -587,4 +584,36 @@ func buildInternalGlobalSet(p *Package) map[string]bool {
 		}
 	}
 	return out
+}
+
+func structLitInitBytes(x *ast.CompositeLit, litGoT gotypes.Type, t Type) int64 {
+	stU, ok := gotypes.Unalias(litGoT).Underlying().(*gotypes.Struct)
+	if !ok || stU.NumFields() != t.NumFields() {
+		return 0
+	}
+	var total int64
+	for i, elt := range x.Elts {
+		fi := i
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			id, ok := kv.Key.(*ast.Ident)
+			if !ok {
+				return 0
+			}
+			fi = -1
+			for j := range stU.NumFields() {
+				if stU.Field(j).Name() == id.Name {
+					fi = j
+					break
+				}
+			}
+			if fi < 0 {
+				return 0
+			}
+		}
+		if fi < 0 || fi >= t.NumFields() || t.Field(fi).Name == "_" {
+			continue
+		}
+		total += t.FieldType(fi).Size()
+	}
+	return total
 }

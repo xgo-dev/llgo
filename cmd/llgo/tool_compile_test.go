@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,36 +76,102 @@ func TestDefaultOptLevelPolicy(t *testing.T) {
 	nativeSpec := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
 	wasmSpec := &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}
 	bareSpec := &target.Spec{GOOS: "none", GOARCH: "arm", BuildTags: []string{"baremetal"}}
+	emptyDir := t.TempDir()
+	pgoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(pgoDir, "default.pgo"), []byte("pgo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	var def cliFlags
-	if got := def.resolveOptLevel(nativeSpec, ""); got != build.OptOs {
+	if got := def.resolveOptLevel(nativeSpec, "", emptyDir, ""); got != build.OptOs {
 		t.Fatalf("native default opt = %v, want OptOs", got)
 	}
-	if got := def.resolveOptLevel(wasmSpec, ""); got != build.OptOz {
+	if got := def.resolveOptLevel(wasmSpec, "", emptyDir, ""); got != build.OptOz {
 		t.Fatalf("wasm default opt = %v, want OptOz", got)
 	}
-	if got := def.resolveOptLevel(bareSpec, ""); got != build.OptOz {
+	if got := def.resolveOptLevel(bareSpec, "", emptyDir, ""); got != build.OptOz {
 		t.Fatalf("baremetal default opt = %v, want OptOz", got)
 	}
 
 	ltoFlags := cliFlags{lto: "full"}
-	if got := ltoFlags.resolveOptLevel(nativeSpec, ""); got != build.OptO2 {
+	if got := ltoFlags.resolveOptLevel(nativeSpec, "", emptyDir, ""); got != build.OptO2 {
 		t.Fatalf("native -lto=full default opt = %v, want OptO2", got)
 	}
-	if got := ltoFlags.resolveOptLevel(wasmSpec, ""); got != build.OptOz {
+	if got := ltoFlags.resolveOptLevel(wasmSpec, "", emptyDir, ""); got != build.OptOz {
 		t.Fatalf("wasm -lto=full default opt = %v, want OptOz", got)
 	}
 
-	if got := def.resolveOptLevel(nativeSpec, "auto"); got != build.OptO2 {
-		t.Fatalf("native -pgo=auto default opt = %v, want OptO2", got)
+	// P2 #10: -pgo=auto only upgrades to -O2 when default.pgo actually exists.
+	if got := def.resolveOptLevel(nativeSpec, "auto", emptyDir, ""); got != build.OptOs {
+		t.Fatalf("native -pgo=auto without default.pgo = %v, want OptOs", got)
 	}
-	if got := def.resolveOptLevel(nativeSpec, "off"); got != build.OptOs {
+	if got := def.resolveOptLevel(nativeSpec, "auto", pgoDir, ""); got != build.OptO2 {
+		t.Fatalf("native -pgo=auto with default.pgo in dir = %v, want OptO2", got)
+	}
+	if got := def.resolveOptLevel(nativeSpec, "auto", emptyDir, pgoDir); got != build.OptO2 {
+		t.Fatalf("native -pgo=auto with default.pgo in mainDir = %v, want OptO2", got)
+	}
+	if got := def.resolveOptLevel(nativeSpec, "explicit.pgo", emptyDir, ""); got != build.OptO2 {
+		t.Fatalf("native explicit -pgo = %v, want OptO2", got)
+	}
+	if got := def.resolveOptLevel(nativeSpec, "off", pgoDir, ""); got != build.OptOs {
 		t.Fatalf("native -pgo=off default opt = %v, want OptOs", got)
 	}
 
+	// Pattern-resolved -pgo=auto upgrades only when the target package dir has default.pgo.
+	subPkgRoot := t.TempDir()
+	withPGO := filepath.Join(subPkgRoot, "withpgo")
+	noPGO := filepath.Join(subPkgRoot, "nopgo")
+	if err := os.MkdirAll(withPGO, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(noPGO, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(withPGO, "default.pgo"), []byte("pgo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := build.Config{Target: nativeSpec, PGOProfile: "auto", OptLevel: build.OptOs}
+	def.applyPatternPGOOpt(&cfg, subPkgRoot, []string{"./nopgo"})
+	if cfg.OptLevel != build.OptOs {
+		t.Fatalf("applyPatternPGOOpt(./nopgo) = %v, want OptOs", cfg.OptLevel)
+	}
+	def.applyPatternPGOOpt(&cfg, subPkgRoot, []string{"./withpgo"})
+	if cfg.OptLevel != build.OptO2 {
+		t.Fatalf("applyPatternPGOOpt(./withpgo) = %v, want OptO2", cfg.OptLevel)
+	}
+
 	explicitO0 := cliFlags{optSelected: true, optVal: build.OptO0, lto: "full"}
-	if got := explicitO0.resolveOptLevel(nativeSpec, "auto"); got != build.OptO0 {
+	if got := explicitO0.resolveOptLevel(nativeSpec, "auto", pgoDir, ""); got != build.OptO0 {
 		t.Fatalf("explicit -O0 opt = %v, want OptO0", got)
+	}
+
+	// P2 #9: Disabling the active -O* flag clears optSelected and restores target default.
+	var fl cliFlags
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fl.bind(fs)
+	if err := fs.Parse([]string{"-O2", "-O2=false"}); err != nil {
+		t.Fatalf("Parse(-O2 -O2=false): %v", err)
+	}
+	if fl.optSelected {
+		t.Fatal("expected -O2=false to clear optSelected")
+	}
+	if got := fl.resolveOptLevel(nativeSpec, "", emptyDir, ""); got != build.OptOs {
+		t.Fatalf("-O2 -O2=false native opt = %v, want OptOs", got)
+	}
+	if got := fl.resolveOptLevel(wasmSpec, "", emptyDir, ""); got != build.OptOz {
+		t.Fatalf("-O2 -O2=false wasm opt = %v, want OptOz", got)
+	}
+
+	// Disabling the latest flag falls back to any still-enabled prior flag.
+	var fl2 cliFlags
+	fs2 := flag.NewFlagSet("test2", flag.ContinueOnError)
+	fl2.bind(fs2)
+	if err := fs2.Parse([]string{"-O1", "-O2", "-O2=false"}); err != nil {
+		t.Fatalf("Parse(-O1 -O2 -O2=false): %v", err)
+	}
+	if got := fl2.resolveOptLevel(nativeSpec, "", emptyDir, ""); got != build.OptO1 {
+		t.Fatalf("-O1 -O2 -O2=false opt = %v, want OptO1", got)
 	}
 }
 

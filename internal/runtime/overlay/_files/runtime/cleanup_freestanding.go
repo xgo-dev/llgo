@@ -50,7 +50,3 @@ func fsReflectliteResolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer
 
 //go:linkname fsSyncNotifyListCheck sync.runtime_notifyListCheck
 func fsSyncNotifyListCheck(sz uintptr) { _ = sz }
-
-//go:linkname fsSyncRegisterPoolCleanup sync.runtime_registerPoolCleanup
-//go:nosplit
-func fsSyncRegisterPoolCleanup(f func()) { _ = f }

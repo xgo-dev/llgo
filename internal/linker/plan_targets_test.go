@@ -253,4 +253,38 @@ func TestPlanLinkLTOOptLevelForwarding(t *testing.T) {
 			t.Fatalf("did not expect -Os when LTOMode==LTOOff in %v", plan.Args)
 		}
 	})
+
+	t.Run("darwin_direct_ld64_full_Os", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target:   &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
+			Tools:    &toolchain.NativeToolchain{SDKPath: "/fake/sdk"},
+			Output:   "app",
+			Inputs:   bcIn,
+			LTOMode:  LTOFull,
+			OptLevel: "Os",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(plan.DirectArgs, "-Os") {
+			t.Fatalf("expected direct ld64 args to include -Os, got %v", plan.DirectArgs)
+		}
+	})
+
+	t.Run("darwin_direct_ld64_lld_thin_O3", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target:   &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
+			Tools:    &toolchain.NativeToolchain{SDKPath: "/fake/sdk", Linker: "ld64.lld"},
+			Output:   "app",
+			Inputs:   bcIn,
+			LTOMode:  LTOThin,
+			OptLevel: "O3",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(plan.DirectArgs, "--lto-O3") {
+			t.Fatalf("expected direct ld64.lld args to include --lto-O3, got %v", plan.DirectArgs)
+		}
+	})
 }

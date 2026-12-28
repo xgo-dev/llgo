@@ -618,9 +618,10 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		if cerr != nil {
 			return cerr
 		}
-		d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(builtL2.pkg)+4096)
+		pkg := builtL2.pkg
+		d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(pkg)+4096)
 		saveDiskL2Index(diskCache, prunedL2Key, builtL2)
-		saveDiskL2ExportIR(diskCache, prunedL2Key, builtL2.pkg)
+		saveDiskL2ExportIR(diskCache, prunedL2Key, pkg)
 		prunedL2 = builtL2
 	}
 

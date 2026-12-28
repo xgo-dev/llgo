@@ -98,6 +98,10 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		wrapFn.SetBlock(blk, lir.BlockRet, retVals, nil)
 	}
 
+	if pl.shouldCountNumCgoCall(cSym) {
+		emitNumCgoCallBump(wrapFn, pl.tl, b0)
+	}
+
 	if nonBlock {
 		cid := wrapFn.AddValue(b0, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
 		wrapFn.Value(cid).AddFlags(lir.FlagNoUnwind)

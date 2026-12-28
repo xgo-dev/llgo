@@ -599,7 +599,7 @@ func (d *Driver) buildWithGraph(
 	}
 	linkKey := LinkKey(linkCfgDigest, inputDigests)
 	pkgRefs = nil
-	releasePreparedForLink(prepared, ltoEnabled)
+	releasePreparedForLink(prepared)
 
 	relinked, artifactSize, err := linkAndFinalizeArtifact(
 		ctx, diskCache, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs,
