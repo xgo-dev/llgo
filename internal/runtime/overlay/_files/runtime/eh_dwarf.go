@@ -190,6 +190,10 @@ func unwindGetIP(ctx unsafe.Pointer) uintptr
 func unwindGetRegionStart(ctx unsafe.Pointer) uintptr
 
 //llgo:nonblocking
+//go:linkname unwindFindEnclosingFunction C._Unwind_FindEnclosingFunction
+func unwindFindEnclosingFunction(pc unsafe.Pointer) unsafe.Pointer
+
+//llgo:nonblocking
 //go:linkname unwindGetGR C._Unwind_GetGR
 func unwindGetGR(ctx unsafe.Pointer, idx int32) uintptr
 

@@ -63,7 +63,10 @@ var rtFaultNoTailGuard uint32
 // SIGBUS faults when the current goroutine has panicOnFault enabled.
 //
 //go:noinline
-func rtPanicFault(addr uintptr) {
+func rtPanicFault(addr, faultPC uintptr) {
+	if GOARCH == "arm64" {
+		rtArm64PatchFaultLR(faultPC, uintptr(ehLLVMFrameAddress(0)))
+	}
 	var e any = errorAddressString{
 		msg:  "invalid memory address or nil pointer dereference",
 		addr: addr,
@@ -97,58 +100,6 @@ func rtFaultCurrentGPanicOnFault() bool {
 	return rtPanicOnFault
 }
 
-// rtArm64IsLeafFrame reports whether faultPC is executing inside a shrink-wrapped
-// arm64 leaf function that has not pushed (x29, x30) onto the stack.
-// Bounds fp strictly against sp (matching pprof_sampling_unix.go) and prefers
-// the lock-free .llgo_pcln entry address before touching caller lr-4 so bogus
-// registers cannot fault recursively inside the signal handler.
-//
-//go:nosplit
-func rtArm64IsLeafFrame(faultPC, lr, fp, sp uintptr, regsBase unsafe.Pointer) bool {
-	if faultPC < ehMinValidAddr || (faultPC&3) != 0 {
-		return false
-	}
-	if sp != 0 && fp >= sp && fp-sp < ehMaxLeafFPDelta && (fp&7) == 0 && *(*uintptr)(unsafe.Pointer(fp + 8)) == lr {
-		return false
-	}
-	target := rtPCLNEntryAddrNoAlloc(faultPC)
-	if target == 0 {
-		if lr < ehMinValidAddr || (lr&3) != 0 {
-			return false
-		}
-		callInsn := *(*uint32)(unsafe.Pointer(lr - 4))
-		if (callInsn & 0xfc000000) == 0x94000000 {
-			if (lr >= faultPC && lr-faultPC >= ehMaxArm64BLDist) || (lr < faultPC && faultPC-lr >= ehMaxArm64BLDist) {
-				return false
-			}
-			imm26 := int32(callInsn & 0x03ffffff)
-			if (imm26 & 0x02000000) != 0 {
-				imm26 |= ^int32(0x03ffffff)
-			}
-			target = uintptr(int64(lr-4) + int64(imm26)*4)
-		} else if (callInsn&0xfffffc1f) == 0xd63f0000 && regsBase != nil {
-			// Indirect `blr Xn`: recover target entry from Xn when preserved.
-			if rn := (callInsn >> 5) & 31; rn < 29 {
-				target = uintptr(*(*uint64)(unsafe.Add(regsBase, uintptr(rn)*8)))
-			}
-		} else {
-			return false
-		}
-	}
-	if target < ehMinValidAddr || target > faultPC || faultPC-target >= ehMaxLeafFuncScanBytes {
-		return false
-	}
-	// Scan instructions between function entry and faultPC for any 64-bit
-	// `stp x29, x30, [sp, ...]` frame prologue store.
-	for pc := target; pc < faultPC; pc += 4 {
-		w := *(*uint32)(unsafe.Pointer(pc))
-		if (w & 0xff407fff) == 0xa9007bfd {
-			return false
-		}
-	}
-	return true
-}
-
 // --- Direct-defer recover() frame depth enforcement ---
 
 const (
@@ -156,7 +107,6 @@ const (
 	ehMinValidAddr         = uintptr(4096)      // Reject low/null page pointers before dereferencing
 	ehMaxLeafFPDelta       = uintptr(512 << 10) // 512 KiB max SP->FP delta for leaf check (matches pprof_sampling_unix)
 	ehMaxLeafFuncScanBytes = uintptr(4096)      // Max arm64 leaf function prologue scan distance
-	ehMaxArm64BLDist       = uintptr(64 << 20)  // Conservative text-segment distance for direct arm64 `bl` caller
 	ehMaxFPDelta           = uintptr(16 << 20)  // 16 MiB max stack frame walk span (supports large stack frames)
 	ehMaxGorecoverCodeSize = uintptr(256)       // Upper bound on runtime.gorecover wrapper code size
 	ehMaxSymCStrLen        = 512                // Cap for C-string symbol scans from dladdr
@@ -502,8 +452,11 @@ func ehIsTransparentWrapper(wName *byte, wn int, cName *byte, cn int) bool {
 		// exclusive callers of runtime.rtReflectMakeFuncCall.
 		return ehCStrEquals(cName, cn, "runtime.rtReflectMakeFuncCall")
 	}
-	if ehIsCoroDeferUnwindName(wName, wn) ||
-		ehIsDeferThunkName(wName, wn) ||
+	// Compiler-synthesized $deferUnwind/$resumeUnwind/$deferChain helpers always
+	// push ehWrapKindDeferUnwind (checked via ehIsMarkedTransparent before this
+	// symbol fallback), so never match them by suffix alone (an unmarked user
+	// function //go:linkname'd with a "$resumeUnwind" suffix must remain opaque).
+	if ehIsDeferThunkName(wName, wn) ||
 		ehIsDeferChainWrapName(wName, wn) ||
 		ehIsMethodValueThunkName(wName, wn) ||
 		ehIsReflectWrapperName(wName, wn) ||
@@ -673,8 +626,7 @@ func ehRecoverDirect(fromDeferThunk bool) any {
 				continue
 			}
 			hostName, hostLen = ehFrameSymCStr(host)
-			if ehIsCoroDeferUnwindName(hostName, hostLen) ||
-				(needHostAfterChain && ehIsCoroRecoverWrapName(hostName, hostLen)) {
+			if needHostAfterChain && ehIsCoroRecoverWrapName(hostName, hostLen) {
 				next, okN := ehStepFP(host.fp, sp, stopFP)
 				if !okN {
 					return nil

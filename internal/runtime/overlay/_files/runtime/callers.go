@@ -669,7 +669,7 @@ func Callers(skip int, pc []uintptr) int {
 				hitStop = true
 				break
 			}
-			if rtIsSkipLogicalFunc(fallbackName) || rtIsSingleBodyResumeFunc(fallbackName) {
+			if rtIsSkipLogicalFunc(fallbackName) {
 				continue
 			}
 			if !rtAppendCallerPC(pc, &remSkip, &written, retPC, entry) {

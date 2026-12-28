@@ -304,12 +304,6 @@ func rtAppendGoroutineStack(
 			if rtIsSchedBoundaryFunc(fr.Function) {
 				break
 			}
-			if rtIsSingleBodyResumeFunc(fr.Function) {
-				if !more {
-					break
-				}
-				continue
-			}
 			if total < rtStackEdge {
 				out = rtAppendStackFrame(out, fr)
 				if len(out) >= maxLen {

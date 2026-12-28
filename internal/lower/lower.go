@@ -161,7 +161,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			return err
 		}
 		applyDeferRecoverCallAttrs(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, pl.mayRecover)
-		applyFuncNoUnwindAttr(cgu.Funcs[job.fnIdx], job.fn, job.meta)
+		applyFuncNoUnwindAttr(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts)
 		return nil
 	}
 	shadowJobs := make([]shadowJob, 0, pkg.NumFuncs())

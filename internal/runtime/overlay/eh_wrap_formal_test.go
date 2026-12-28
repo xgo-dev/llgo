@@ -498,6 +498,46 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 			if shardedAnchor == nil || shardedAnchor.Linkage != lir.LinkInternal || shardedAnchor.Vis != lir.VisHidden {
 				t.Fatalf("%s/%s: sharded runtime.rtLocalSymProbeAnchor lost LinkInternal/VisHidden: %+v", tc.goos, tc.goarch, shardedAnchor)
 			}
+
+			// Verify arm64 hardware-fault leaf classification runs in normal
+			// execution context via rtArm64PatchFaultLR -> _Unwind_FindEnclosingFunction,
+			// never inside the async signal handler via lr-4 / live Xn heuristics.
+			if tc.goarch == "arm64" {
+				if cgu.Func("runtime.rtArm64IsLeafFrame") != nil {
+					t.Fatalf("%s/%s: obsolete signal-handler runtime.rtArm64IsLeafFrame must not exist", tc.goos, tc.goarch)
+				}
+				pf := cgu.Func("runtime.rtPanicFault")
+				patchFn := cgu.Func("runtime.rtArm64PatchFaultLR")
+				if pf == nil || patchFn == nil {
+					t.Fatalf("%s/%s: missing rtPanicFault (%v) or rtArm64PatchFaultLR (%v)", tc.goos, tc.goarch, pf != nil, patchFn != nil)
+				}
+				pfCallsPatch := false
+				for bi := range pf.NumBlocks() {
+					b := pf.Block(ssa.BlockID(bi))
+					for vi := range b.NumValues() {
+						v := b.Value(vi)
+						if v.Op == lir.OpCall && v.AuxSym == "runtime.rtArm64PatchFaultLR" {
+							pfCallsPatch = true
+						}
+					}
+				}
+				if !pfCallsPatch {
+					t.Fatalf("%s/%s: runtime.rtPanicFault must call runtime.rtArm64PatchFaultLR", tc.goos, tc.goarch)
+				}
+				patchCallsEnclosing := false
+				for bi := range patchFn.NumBlocks() {
+					b := patchFn.Block(ssa.BlockID(bi))
+					for vi := range b.NumValues() {
+						v := b.Value(vi)
+						if v.Op == lir.OpCall && v.AuxSym == "_Unwind_FindEnclosingFunction" {
+							patchCallsEnclosing = true
+						}
+					}
+				}
+				if !patchCallsEnclosing {
+					t.Fatalf("%s/%s: runtime.rtArm64PatchFaultLR must call _Unwind_FindEnclosingFunction", tc.goos, tc.goarch)
+				}
+			}
 		})
 	}
 }
@@ -508,14 +548,9 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 // realigns %rsp (andq $-16, %rsp) with CFA=RBP+16 before calling libgcc/libunwind.
 func TestFaultPanicStackRealignX86_64(t *testing.T) {
 	t.Parallel()
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Skipf("llvm backend unavailable: %v", err)
-	}
-	defer be.Close()
-	clangPath := be.ClangPath()
-	if clangPath == "" {
-		t.Skip("clang unavailable")
+	be, _ := llvm.New(llvm.Config{})
+	if be != nil {
+		defer be.Close()
 	}
 	for _, tc := range []struct {
 		goos, goarch, triple string
@@ -561,28 +596,52 @@ func TestFaultPanicStackRealignX86_64(t *testing.T) {
 				t.Fatalf("%s/%s: rtPanicFault attrs missing frame-pointer=all / stackrealign: %s", tc.goos, tc.goarch, attrLine)
 			}
 
-			cmd := exec.Command(clangPath, "--target="+tc.triple, "-x", "ir", "-O2", "-S", "-Wno-override-module", "-", "-o", "-")
+			// Gate clang -O2 -S ASM inspection on IR21 clang + target availability
+			// while keeping the IR assertions above unconditional everywhere.
+			if be == nil || !be.SupportsIR21Clang() || be.ClangPath() == "" {
+				return
+			}
+			cmd := exec.Command(be.ClangPath(), "--target="+tc.triple, "-x", "ir", "-O2", "-S", "-Wno-override-module", "-", "-o", "-")
 			cmd.Stdin = strings.NewReader(ir)
 			var out, stderr bytes.Buffer
 			cmd.Stdout = &out
 			cmd.Stderr = &stderr
 			if err := cmd.Run(); err != nil {
-				t.Fatalf("%s/%s: clang -O2 -S failed: %v\n%s", tc.goos, tc.goarch, err, stderr.String())
+				errTxt := stderr.String()
+				if strings.Contains(errTxt, "unable to create target") || strings.Contains(errTxt, "unknown target") {
+					t.Skipf("%s/%s: clang lacks target %s: %s", tc.goos, tc.goarch, tc.triple, errTxt)
+				}
+				t.Fatalf("%s/%s: clang -O2 -S failed: %v\n%s", tc.goos, tc.goarch, err, errTxt)
 			}
 			asm := out.String()
 			fnIdx := strings.Index(asm, "runtime.rtPanicFault:")
 			if fnIdx < 0 {
 				t.Fatalf("%s/%s: missing runtime.rtPanicFault label in ASM", tc.goos, tc.goarch)
 			}
-			chunk := asm[fnIdx:]
-			if len(chunk) > 1024 {
-				chunk = chunk[:1024]
+			body := asm[fnIdx:]
+			endIdx := strings.Index(body, ".cfi_endproc")
+			if endIdx < 0 {
+				t.Fatalf("%s/%s: runtime.rtPanicFault ASM missing .cfi_endproc", tc.goos, tc.goarch)
 			}
-			if !strings.Contains(chunk, "andq\t$-16, %rsp") && !strings.Contains(chunk, "andq $-16, %rsp") {
-				t.Fatalf("%s/%s: rtPanicFault ASM missing stack realignment (andq $-16, %%rsp):\n%s", tc.goos, tc.goarch, chunk)
+			body = body[:endIdx+len(".cfi_endproc")]
+			offIdx := strings.Index(body, ".cfi_def_cfa_offset 16")
+			regIdx := strings.Index(body, ".cfi_def_cfa_register %rbp")
+			andIdx := strings.Index(body, "andq\t$-16, %rsp")
+			if andIdx < 0 {
+				andIdx = strings.Index(body, "andq $-16, %rsp")
 			}
-			if !strings.Contains(chunk, ".cfi_def_cfa_register %rbp") {
-				t.Fatalf("%s/%s: rtPanicFault ASM missing .cfi_def_cfa_register %%rbp:\n%s", tc.goos, tc.goarch, chunk)
+			if offIdx < 0 {
+				t.Fatalf("%s/%s: rtPanicFault ASM missing .cfi_def_cfa_offset 16:\n%s", tc.goos, tc.goarch, body)
+			}
+			if regIdx < 0 {
+				t.Fatalf("%s/%s: rtPanicFault ASM missing .cfi_def_cfa_register %%rbp:\n%s", tc.goos, tc.goarch, body)
+			}
+			if andIdx < 0 {
+				t.Fatalf("%s/%s: rtPanicFault ASM missing stack realignment (andq $-16, %%rsp):\n%s", tc.goos, tc.goarch, body)
+			}
+			if !(offIdx < regIdx && regIdx < andIdx) {
+				t.Fatalf("%s/%s: expected .cfi_def_cfa_offset 16 (%d) < .cfi_def_cfa_register %%rbp (%d) < andq $-16, %%rsp (%d):\n%s",
+					tc.goos, tc.goarch, offIdx, regIdx, andIdx, body)
 			}
 		})
 	}

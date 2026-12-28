@@ -4,8 +4,9 @@ package runtime_test
 
 import (
 	"runtime"
+	"sync/atomic"
 	"testing"
-	_ "unsafe"
+	"unsafe"
 )
 
 //go:linkname rtEHBacktraceWithFP runtime.ehBacktraceWithFP
@@ -16,6 +17,32 @@ func rtEHEnterWrap(kind uint32) uint32
 
 //go:linkname rtEHLeaveWrap runtime.ehLeaveWrap
 func rtEHLeaveWrap(tok uint32)
+
+//go:linkname rtCurrentM runtime.rtCurrentM
+func rtCurrentM() unsafe.Pointer
+
+//go:linkname rtSaveSTWFrame runtime.rtSaveSTWFrame
+func rtSaveSTWFrame(mp unsafe.Pointer)
+
+//go:linkname rtClearSTWFrame runtime.rtClearSTWFrame
+func rtClearSTWFrame(mp unsafe.Pointer)
+
+//go:linkname rtWalkSTWMStack runtime.rtWalkSTWMStack
+func rtWalkSTWMStack(mp unsafe.Pointer, dst *uintptr, flags *byte, maxN int, dropMarked bool) int
+
+var (
+	markProbeModes = []bool{false, true}
+	markProbeCount atomic.Int32
+)
+
+//go:noinline
+func runMarkProbeLoop(modes []bool, out [][]uintptr) int {
+	n := 0
+	for i := 0; i < len(modes) && i < len(out); i++ {
+		n += invokeSingleBodyMarkProbe(modes[i], &out[i])
+	}
+	return n
+}
 
 //go:noinline
 func captureWithFPRecurse(depth int, pcs, entries, fps []uintptr) int {
@@ -136,30 +163,116 @@ func TestEHBacktraceWithFPStrictlyAscendingAndMarkIsolation(t *testing.T) {
 	}
 
 	// 3. Mark isolation with exact call-site PC identity checks:
-	//    Calling invokeSingleBodyMarkProbe inside a loop guarantees unmarked
-	//    and marked invocations share the exact same call-site PC at every
-	//    frame above singleBodyMarkProbe (zero byte-window heuristics).
+	//    Driving a noinline slice-bounded loop with a runtime-sized destination
+	//    slice prevents LLVM -O2 from peeling/unrolling the 2-iteration loop
+	//    into distinct call sites, guaranteeing unmarked and marked invocations
+	//    share the exact same PC at every frame above singleBodyMarkProbe.
 	//    - In -pclntab=none mode, Callers uses mp.ehWrap directly.
 	//    - In ALL modes, active-panic filtering uses ehFilterSingleBodyPCs.
+	markProbeCount.Store(int32(len(markProbeModes)))
 	_, file, _, _ := runtime.Caller(0)
 	noPCLN := file == "" || file == "???"
 	if noPCLN {
-		var captures [2][]uintptr
-		for i, mark := range []bool{false, true} {
-			_ = invokeSingleBodyMarkProbe(mark, &captures[i])
-		}
+		nModes := int(markProbeCount.Load())
+		captures := make([][]uintptr, nModes)
+		_ = runMarkProbeLoop(markProbeModes[:nModes], captures)
 		assertExactProbeFrameDropped(t, "-pclntab=none", captures[0], captures[1])
 	}
 
-	var panicCaptures [2][]uintptr
+	nModes := int(markProbeCount.Load())
+	panicCaptures := make([][]uintptr, nModes)
 	func() {
 		defer func() {
-			for i, mark := range []bool{false, true} {
-				_ = invokeSingleBodyMarkProbe(mark, &panicCaptures[i])
-			}
+			_ = runMarkProbeLoop(markProbeModes[:nModes], panicCaptures)
 			_ = recover()
 		}()
 		panic("ehwrap-mark-isolation")
 	}()
 	assertExactProbeFrameDropped(t, "active-panic", panicCaptures[0], panicCaptures[1])
+}
+
+type stwBudgetSnap struct {
+	refN   int
+	refPCs [3]uintptr
+	refFlg [3]byte
+
+	dropN   int
+	dropPCs [2]uintptr
+	dropFlg [2]byte
+
+	keepN   int
+	keepPCs [2]uintptr
+	keepFlg [2]byte
+}
+
+//go:noinline
+func stwBudgetCapture(out *stwBudgetSnap) int {
+	mp := rtCurrentM()
+	rtSaveSTWFrame(mp)
+	out.refN = rtWalkSTWMStack(mp, &out.refPCs[0], &out.refFlg[0], 3, false)
+	out.dropN = rtWalkSTWMStack(mp, &out.dropPCs[0], &out.dropFlg[0], 2, true)
+	out.keepN = rtWalkSTWMStack(mp, &out.keepPCs[0], &out.keepFlg[0], 2, false)
+	rtClearSTWFrame(mp)
+	runtime.KeepAlive(out)
+	return out.dropN + 1
+}
+
+//go:noinline
+func stwBudgetMarkedWrapper(out *stwBudgetSnap) int {
+	tok := rtEHEnterWrap(3)
+	n := stwBudgetCapture(out)
+	rtEHLeaveWrap(tok)
+	runtime.KeepAlive(out)
+	return n + 1
+}
+
+//go:noinline
+func stwBudgetUserA(out *stwBudgetSnap) int {
+	n := stwBudgetMarkedWrapper(out)
+	runtime.KeepAlive(out)
+	return n + 1
+}
+
+//go:noinline
+func stwBudgetUserB(out *stwBudgetSnap) int {
+	n := stwBudgetUserA(out)
+	runtime.KeepAlive(out)
+	return n + 1
+}
+
+// TestRTWalkSTWMStackDropMarkedBudget exercises the REAL production Unix
+// rtWalkSTWMStack with a 2-slot buffer over [marked wrapper, user A, user B]:
+//   - dropMarked=true MUST skip the marked wrapper without consuming a dst slot
+//     so BOTH user A and user B fit in the 2-slot buffer.
+//   - dropMarked=false MUST keep the marked wrapper at slot 0 with flags[0]==1
+//     and user A at slot 1 with flags[1]==0.
+func TestRTWalkSTWMStackDropMarkedBudget(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("Unix FP-chain rtWalkSTWMStack test only applies to darwin/linux")
+	}
+	_, file, _, _ := runtime.Caller(0)
+	if file != "" && file != "???" {
+		t.Skip("dropMarked ehWrap path is active when PCLN is absent (-pclntab=none)")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var snap stwBudgetSnap
+	_ = stwBudgetUserB(&snap)
+	if snap.refN != 3 {
+		t.Fatalf("refN=%d, want 3 (refPCs=%x refFlg=%v)", snap.refN, snap.refPCs, snap.refFlg)
+	}
+	if snap.refFlg[0] != 1 || snap.refFlg[1] != 0 || snap.refFlg[2] != 0 {
+		t.Fatalf("refFlg=%v, want [1 0 0] (refPCs=%x)", snap.refFlg, snap.refPCs)
+	}
+	if snap.dropN != 2 || snap.dropPCs[0] != snap.refPCs[1] || snap.dropPCs[1] != snap.refPCs[2] ||
+		snap.dropFlg[0] != 0 || snap.dropFlg[1] != 0 {
+		t.Fatalf("dropMarked=true failed to preserve 2-slot PC budget: dropN=%d dropPCs=%x dropFlg=%v, want [%x %x] [0 0]",
+			snap.dropN, snap.dropPCs, snap.dropFlg, snap.refPCs[1], snap.refPCs[2])
+	}
+	if snap.keepN != 2 || snap.keepPCs[0] != snap.refPCs[0] || snap.keepPCs[1] != snap.refPCs[1] ||
+		snap.keepFlg[0] != 1 || snap.keepFlg[1] != 0 {
+		t.Fatalf("dropMarked=false mismatch: keepN=%d keepPCs=%x keepFlg=%v, want [%x %x] [1 0]",
+			snap.keepN, snap.keepPCs, snap.keepFlg, snap.refPCs[0], snap.refPCs[1])
+	}
 }

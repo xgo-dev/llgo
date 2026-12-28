@@ -230,6 +230,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		"_Unwind_GetGR":                   true,
 		"_Unwind_GetIP":                   true,
 		"_Unwind_GetRegionStart":          true,
+		"_Unwind_FindEnclosingFunction":   true,
 		"_Unwind_SetGR":                   true,
 		"_Unwind_SetIP":                   true,
 	}

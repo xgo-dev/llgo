@@ -662,8 +662,15 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 // and every call in its finalized LIR is proven non-unwinding (zero
 // BlockInvoke, zero OpLandingPad/OpResume, zero non-FlagNoUnwind calls),
 // letting LLVM omit uwtable(sync) and .eh_frame unwind metadata soundly.
-func applyFuncNoUnwindAttr(fn *lir.Func, goFn goir.Func, meta *funcLowerMeta) {
+// When runtime/debug.SetPanicOnFault is reachable (facts.HasPanicOnFault()),
+// non-runtime user functions retain uwtable(sync) / .eh_frame FDEs so
+// _Unwind_FindEnclosingFunction and _Unwind_ForcedUnwind can unwind any
+// faulting instruction on Linux without PCLN.
+func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts) {
 	if fn == nil || fn.NumBlocks() == 0 || meta == nil || meta.hasDefer {
+		return
+	}
+	if facts != nil && facts.HasPanicOnFault() && (pkg == nil || !pkg.Policy().IsRuntimePkg()) {
 		return
 	}
 	if rtcontract.Lookup(goFn.Sym()).HasAny(rtcontract.AttrDirectPanic | rtcontract.AttrNeedsUnwindTable) {

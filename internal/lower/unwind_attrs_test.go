@@ -225,6 +225,10 @@ func PlainCopy(dst, src []byte) (n int) {
 	}
 	return
 }
+
+func PureLeaf(x int) int {
+	return x + 1
+}
 `
 	pkg, _ := buildLowerFromGoSrc(t, "example.com/recvol", src, gc.ProfilePrecise)
 	spec, err := target.Resolve("linux", "amd64", "")
@@ -245,7 +249,7 @@ func PlainCopy(dst, src []byte) (n int) {
 		PkgPath: "example.com/faultmain",
 		Funcs: []goir.FuncSummary{{
 			Sym:         "example.com/faultmain.main",
-			DirectCalls: []string{"runtime/debug.SetPanicOnFault", "example.com/recvol.FaultCopy", "example.com/recvol.PlainCopy"},
+			DirectCalls: []string{"runtime/debug.SetPanicOnFault", "example.com/recvol.FaultCopy", "example.com/recvol.PlainCopy", "example.com/recvol.PureLeaf"},
 		}},
 		Reach: &goir.ReachSummary{Imports: []string{"runtime/debug", pkg.PkgPath()}},
 	}
@@ -268,17 +272,26 @@ func PlainCopy(dst, src []byte) (n int) {
 		if err := cgu.Verify(); err != nil {
 			t.Fatalf("cgu.Verify: %v", err)
 		}
-		var faultFn, plainFn *lir.Func
+		var faultFn, plainFn, leafFn *lir.Func
 		for _, f := range cgu.Funcs {
 			switch f.Spec.Sym {
 			case "example.com/recvol.FaultCopy":
 				faultFn = f
 			case "example.com/recvol.PlainCopy":
 				plainFn = f
+			case "example.com/recvol.PureLeaf":
+				leafFn = f
 			}
 		}
-		if faultFn == nil || plainFn == nil {
-			t.Fatalf("missing functions: fault=%v plain=%v", faultFn != nil, plainFn != nil)
+		if faultFn == nil || plainFn == nil || leafFn == nil {
+			t.Fatalf("missing functions: fault=%v plain=%v leaf=%v", faultFn != nil, plainFn != nil, leafFn != nil)
+		}
+		if wantNamedVolatile {
+			if leafFn.Spec.HasAttr(lir.AttrNoUnwind) {
+				t.Fatalf("PureLeaf must omit AttrNoUnwind when HasPanicOnFault() == true so Linux retains .eh_frame FDEs")
+			}
+		} else if !leafFn.Spec.HasAttr(lir.AttrNoUnwind) {
+			t.Fatalf("PureLeaf must retain AttrNoUnwind when HasPanicOnFault() == false")
 		}
 
 		// Locate exact defer_mask slot and the named-return `n` slot (first

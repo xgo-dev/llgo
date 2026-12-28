@@ -22,7 +22,6 @@ import (
 func TestE2E_ShardMultiLevelCompanionLinkname(t *testing.T) {
 	t.Parallel()
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
 
 	var sb strings.Builder
 	sb.WriteString(`package main
@@ -144,6 +143,9 @@ func main() {
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			// Use an isolated cold cache so shared L3 cache hits can never
+			// bypass compileAndCachePlannedShard and omit shard DebugTrace IDs.
+			coldDrv := newTestDriver(t, be, t.TempDir())
 			tmp := t.TempDir()
 			outBin := filepath.Join(tmp, "shard_linkname_"+tc.name)
 			if spec.IsWindows() {
@@ -160,7 +162,7 @@ func main() {
 				CoroMode:   "stackless",
 				DebugTrace: tracePath,
 			}
-			res, err := drv.Build(context.Background(), cfg, ".")
+			res, err := coldDrv.Build(context.Background(), cfg, ".")
 			if err != nil {
 				t.Fatalf("Build(%s): %v", tc.name, err)
 			}

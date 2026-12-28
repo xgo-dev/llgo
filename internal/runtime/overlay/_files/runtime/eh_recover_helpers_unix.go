@@ -246,10 +246,7 @@ func ehDirectHostMatchesOwnerFP(wantFP uintptr) bool {
 			return true
 		}
 		if !ehIsMarkedDeferUnwind(mp, fr.fp) {
-			fn, fl := ehFrameSymCStr(fr)
-			if !ehIsCoroDeferUnwindName(fn, fl) {
-				return false
-			}
+			return false
 		}
 		next, okN := ehStepFP(fr.fp, curFP, wantFP)
 		if !okN {

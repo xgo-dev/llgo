@@ -115,20 +115,16 @@ func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 
 	if GOARCH == "arm64" {
 		// Linux arm64 ucontext_t: uc_mcontext (sigcontext) @ 176:
-		// fault_address@176, regs[0]@184, fp(x29)@416, lr(x30)@424, sp@432, pc@440
+		// fault_address@176, regs[0]@184, regs[1]@192, fp(x29)@416, lr(x30)@424, sp@432, pc@440
+		// Leave x30 (lr) untouched; rtPanicFault classifies framed vs leaf
+		// safely in normal execution context via PCLN / _Unwind_FindEnclosingFunction.
 		if faultAddr == 0 {
 			faultAddr = uintptr(*(*uint64)(unsafe.Add(uctx, 176)))
 		}
-		fp := uintptr(*(*uint64)(unsafe.Add(uctx, 416)))
-		lr := uintptr(*(*uint64)(unsafe.Add(uctx, 424)))
-		sp := uintptr(*(*uint64)(unsafe.Add(uctx, 432)))
 		pc := uintptr(*(*uint64)(unsafe.Add(uctx, 440)))
-		isLeaf := rtArm64IsLeafFrame(pc, lr, fp, sp, unsafe.Add(uctx, 184))
 		*(*uint64)(unsafe.Add(uctx, 184)) = uint64(faultAddr) // x0 = faultAddr
-		if !isLeaf {
-			*(*uint64)(unsafe.Add(uctx, 424)) = uint64(pc + 4) // lr = next insn after fault
-		}
-		*(*uint64)(unsafe.Add(uctx, 440)) = uint64(panicPC) // pc = rtPanicFault
+		*(*uint64)(unsafe.Add(uctx, 192)) = uint64(pc)        // x1 = faultPC
+		*(*uint64)(unsafe.Add(uctx, 440)) = uint64(panicPC)   // pc = rtPanicFault
 		return
 	}
 

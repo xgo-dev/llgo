@@ -325,8 +325,10 @@ func ehWinIsTransparent(wName *byte, wn int, cName *byte, cn int) bool {
 		// the exclusive callers of runtime.rtReflectMakeFuncCall.
 		return ehWinEquals(cName, cn, "runtime.rtReflectMakeFuncCall")
 	}
-	if ehWinIsCoroDeferUnwind(wName, wn) ||
-		ehWinIsDeferThunk(wName, wn) ||
+	// Compiler-synthesized $deferUnwind/$resumeUnwind/$deferChain helpers always
+	// push ehWrapKindDeferUnwind (checked via ehIsMarkedTransparent before this
+	// symbol fallback), so never match them by suffix alone.
+	if ehWinIsDeferThunk(wName, wn) ||
 		ehWinIsDeferChainWrap(wName, wn) ||
 		ehWinIsMethodValueThunk(wName, wn) ||
 		ehWinIsReflectWrapper(wName, wn) ||
@@ -527,10 +529,7 @@ func ehDirectHostMatchesOwnerFP(wantFP uintptr) bool {
 			return true
 		}
 		if !ehIsMarkedDeferUnwind(mp, fr.fp) {
-			fn, fl := ehWinFrameSym(fr)
-			if !ehWinIsCoroDeferUnwind(fn, fl) {
-				return false
-			}
+			return false
 		}
 	}
 	return false
@@ -626,8 +625,7 @@ func ehWinRecoverDirect(fromDeferThunk bool) any {
 				continue
 			}
 			hn, hl := ehWinFrameSym(hf)
-			if ehWinIsCoroDeferUnwind(hn, hl) ||
-				(needHostAfterChain && ehWinIsCoroRecoverWrap(hn, hl)) {
+			if needHostAfterChain && ehWinIsCoroRecoverWrap(hn, hl) {
 				hostIdx++
 				continue
 			}

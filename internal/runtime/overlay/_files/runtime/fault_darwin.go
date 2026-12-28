@@ -162,19 +162,15 @@ func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 
 	if GOARCH == "arm64" {
 		// struct __darwin_mcontext64: es(16B) + ss: x[0..28]@16, fp@248, lr@256, sp@264, pc@272
+		// Leave x30 (lr) untouched; rtPanicFault classifies framed vs leaf
+		// safely in normal execution context via PCLN / _Unwind_FindEnclosingFunction.
 		if faultAddr == 0 {
 			faultAddr = uintptr(*(*uint64)(mctx))
 		}
-		fp := uintptr(*(*uint64)(unsafe.Add(mctx, 248)))
-		lr := uintptr(*(*uint64)(unsafe.Add(mctx, 256)))
-		sp := uintptr(*(*uint64)(unsafe.Add(mctx, 264)))
 		pc := uintptr(*(*uint64)(unsafe.Add(mctx, 272)))
-		isLeaf := rtArm64IsLeafFrame(pc, lr, fp, sp, unsafe.Add(mctx, 16))
 		*(*uint64)(unsafe.Add(mctx, 16)) = uint64(faultAddr) // x0 = faultAddr
-		if !isLeaf {
-			*(*uint64)(unsafe.Add(mctx, 256)) = uint64(pc + 4) // lr = next insn after fault
-		}
-		*(*uint64)(unsafe.Add(mctx, 272)) = uint64(panicPC) // pc = rtPanicFault
+		*(*uint64)(unsafe.Add(mctx, 24)) = uint64(pc)        // x1 = faultPC
+		*(*uint64)(unsafe.Add(mctx, 272)) = uint64(panicPC)  // pc = rtPanicFault
 		return
 	}
 
