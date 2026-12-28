@@ -239,8 +239,10 @@ func LockOSThread() {
 		rtAtomicStoreRelaxed32(&rtHasLockedThread, 1)
 	}
 	// A child goroutine executing on gMainM must migrate onto a worker M before
-	// locking so blocking while locked never traps gMainM or mainG.
-	if mp.isMain && gp.role == gRoleNormal && rtMultiM != 0 && rtCanSuspend() {
+	// locking so blocking while locked never traps gMainM or mainG. Pull-coro
+	// producers (gp.isCoro) execute synchronously on their caller's M and lock
+	// directly without migrating onto a runqueue.
+	if mp.isMain && gp.role == gRoleNormal && !gp.isCoro && rtMultiM != 0 && rtCanSuspend() {
 		gp.setFlag(gFlagNeedWorkerM)
 		rtAtomicXadd32(&rtNeedWorkerMs, 1)
 		gp.clearFlag(gFlagParked)

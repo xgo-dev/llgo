@@ -259,9 +259,7 @@ func rtAllocGOnM(mp *mState) *g {
 //go:nosplit
 func rtAllocG() *g { return rtAllocGOnM(rtCurrentM()) }
 
-// gcScanGAuxRoots shades auxiliary pointer fields and inline waiter structs on
-// gp. Shared by gcScanOneG and cgo_ext_thread.go:gcScanExtGAuxRoots so regular
-// and external-thread goroutines never drift.
+// gcScanGAuxRoots shades auxiliary pointers and inline waiter structs on gp.
 //
 //go:nosplit
 func gcScanGAuxRoots(gp *g) {
@@ -273,6 +271,11 @@ func gcScanGAuxRoots(gp *g) {
 	}
 	if gp.timer != nil {
 		gcShade(unsafe.Pointer(gp.timer))
+	}
+	if gp.isCoro && gp.role == gRoleNormal {
+		if c := (*rtGAlloc)(unsafe.Pointer(gp)).coroOwner; c != nil {
+			gcShade(unsafe.Pointer(c))
+		}
 	}
 	if gp.hasFlag(gFlagInlineSudog) {
 		if gp.inlineWait.elem != nil {
@@ -379,9 +382,7 @@ func gcCollectSchedStackObjs() {
 	}
 }
 
-// gcScanSchedRoots scans all scheduler-owned goroutines (runnable, parked,
-// mainG, and bounded warm pooled Gs) and their exact shadow stacks / coroutine
-// frame chains.
+// gcScanSchedRoots scans all scheduler-owned goroutines and their coro chains.
 //
 //go:nosplit
 func gcScanSchedRoots() {
@@ -430,9 +431,7 @@ func rtResetGInlineSlow(gp *g) {
 	gp.clearFlag(gFlagResetSlowMask)
 }
 
-// rtResetGInlineFields clears heap-pointer fields and any active inline waiter
-// state on gp before pooling or recycling. Shared by rtFinishMainG and
-// cgo_ext_thread.go:rtExtThreadDestructor.
+// rtResetGInlineFields clears heap pointers and inline waiter state on gp.
 //
 //go:nosplit
 func rtResetGInlineFields(gp *g) {

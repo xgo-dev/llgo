@@ -188,6 +188,28 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			wantMatch: "rtExtTLSGateTryPin must CAS node.tlsGate 1->2",
 		},
 		{
+			name: "Mutant_ExtTLSGateTryPinReturnsFalse",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"return (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))), true",
+					"return (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))), false")
+				return model, f
+			},
+			wantMatch: "rtExtTLSGateTryPin must CAS node.tlsGate 1->2 and return (mp.tls, true)",
+		},
+		{
+			name: "Mutant_ExtTLSGateUnpinConditional",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"func rtExtTLSGateUnpin(mp *mState) {\n\tnode := (*gcExtThreadNode)(mp.extNode)\n\trtAtomicStoreSeq32(&node.tlsGate, 1)\n}",
+					"func rtExtTLSGateUnpin(mp *mState) {\n\tnode := (*gcExtThreadNode)(mp.extNode)\n\tif mp.tls != nil {\n\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t}\n}")
+				return model, f
+			},
+			wantMatch: "rtExtTLSGateUnpin must unconditionally release node.tlsGate",
+		},
+		{
 			name: "Mutant_PreemptSetSTWReleasesGateBeforeTLSLoad",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
@@ -372,7 +394,40 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 					"haveStateGo:\n\tif mp.id >= 0 && rtMultiM != 0 {\n\t\trtEnsurePForGo(mp)")
 				return model, f
 			},
-			wantMatch: "exitsyscallSlow haveStateGo must guard rtEnsurePForGo(mp) with rtNeedsPForGo(mp)",
+			wantMatch: "exitsyscallSlow must positively guard rtEnsurePForGo(mp) and rtReacquirePFromSyscall(mp) with rtNeedsPForGo(mp)",
+		},
+		{
+			name: "Mutant_ExitsyscallSlowInvertedNeedsPForGo",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_sysmon.go",
+					"haveStateGo:\n\tif rtNeedsPForGo(mp) {\n\t\trtEnsurePForGo(mp)",
+					"haveStateGo:\n\tif !rtNeedsPForGo(mp) {\n\t\trtEnsurePForGo(mp)")
+				return model, f
+			},
+			wantMatch: "exitsyscallSlow must positively guard rtEnsurePForGo(mp) and rtReacquirePFromSyscall(mp) with rtNeedsPForGo(mp)",
+		},
+		{
+			name: "Mutant_NeedsPForGoInvertedRoleCheck",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"return gp != nil && gp.role != gRoleForeignExt",
+					"return gp != nil && gp.role == gRoleForeignExt")
+				return model, f
+			},
+			wantMatch: "rtNeedsPForGo must return exact gp != nil && gp.role != gRoleForeignExt",
+		},
+		{
+			name: "Mutant_PreemptPollDropsSingleMCoroStep",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"\tif gp.isCoro {\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t\t}\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
+					"\tif gp.isCoro {\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t}\n\t\treturn\n\t}")
+				return model, f
+			},
+			wantMatch: "preemptPoll must service P-yield tickets and single-M rtScheduleStep inside its gp.isCoro branch",
 		},
 		{
 			name: "Mutant_GoreadyModeEnqueuesCoroGDirectly",
@@ -386,15 +441,46 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			wantMatch: "goreadyMode must redirect gp.isCoro wakeups via rtGoreadyCoro/rtGoreadyCoroSingleM",
 		},
 		{
+			name: "Mutant_GoreadyModeDropsCoroDirectParkOnParkNone",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched.go",
+					"\t\t// Cold path (st == gParkNone): gp (including a coro producer inside a\n\t\t// Go->C->Go callback) may be direct-parked on its OS thread.\n\t\trtWakeDirectParkedG(gp)",
+					"\t\tif gp.isCoro {\n\t\t\treturn\n\t\t}\n\t\trtWakeDirectParkedG(gp)")
+				return model, f
+			},
+			wantMatch: "goreadyMode must not suppress rtWakeDirectParkedG on st==gParkNone for gp.isCoro",
+		},
+		{
 			name: "Mutant_CoroDriveCommitsGPBeforePrepareCaller",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "sched_pull.go",
-					"\t\t\t\trtAtomicStoreSeq32(&c.waitDone, 0)\n\t\t\t\tgoparkOnG(caller, gp.waitReason)\n\t\t\t\tvar committed bool\n\t\t\t\tif rtMultiM == 0 {\n\t\t\t\t\tif gp.parkState == gParkParking {\n\t\t\t\t\t\tgp.parkState = gParkWaiting\n\t\t\t\t\t\tcommitted = true\n\t\t\t\t\t}\n\t\t\t\t} else {\n\t\t\t\t\tcommitted = rtAtomicCas32(&gp.parkState, gParkParking, gParkWaiting)\n\t\t\t\t}",
-					"\t\t\t\tvar committed bool\n\t\t\t\tif rtMultiM == 0 {\n\t\t\t\t\tif gp.parkState == gParkParking {\n\t\t\t\t\t\tgp.parkState = gParkWaiting\n\t\t\t\t\t\tcommitted = true\n\t\t\t\t\t}\n\t\t\t\t} else {\n\t\t\t\t\tcommitted = rtAtomicCas32(&gp.parkState, gParkParking, gParkWaiting)\n\t\t\t\t}\n\t\t\t\trtAtomicStoreSeq32(&c.waitDone, 0)\n\t\t\t\tgoparkOnG(caller, gp.waitReason)")
+					"\t\t\t\trtAtomicStoreSeq32(&c.waitDone, 0)\n\t\t\t\trtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitStackless)\n\t\t\t\tgoparkOnG(caller, gp.waitReason)\n\t\t\t\tvar committed bool\n\t\t\t\tif rtMultiM == 0 {\n\t\t\t\t\tif gp.parkState == gParkParking {\n\t\t\t\t\t\tgp.parkState = gParkWaiting\n\t\t\t\t\t\tcommitted = true\n\t\t\t\t\t}\n\t\t\t\t} else {\n\t\t\t\t\tcommitted = rtAtomicCas32(&gp.parkState, gParkParking, gParkWaiting)\n\t\t\t\t}",
+					"\t\t\t\tvar committed bool\n\t\t\t\tif rtMultiM == 0 {\n\t\t\t\t\tif gp.parkState == gParkParking {\n\t\t\t\t\t\tgp.parkState = gParkWaiting\n\t\t\t\t\t\tcommitted = true\n\t\t\t\t\t}\n\t\t\t\t} else {\n\t\t\t\t\tcommitted = rtAtomicCas32(&gp.parkState, gParkParking, gParkWaiting)\n\t\t\t\t}\n\t\t\t\trtAtomicStoreSeq32(&c.waitDone, 0)\n\t\t\t\trtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitStackless)\n\t\t\t\tgoparkOnG(caller, gp.waitReason)")
 				return model, f
 			},
-			wantMatch: "rtCoroDrive must check c.switched and call goparkOnG(caller) strictly before committing gp.parkState",
+			wantMatch: "rtCoroDrive must check c.switched, ehInUnwind(), set coroWaitActive, and call goparkOnG(caller) strictly before committing gp.parkState",
+		},
+		{
+			name: "Mutant_CoroStepOmitsEHIsolation",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pull.go", "prevEHPanic, prevEHSlot := ehSaveAndClear()", "var prevEHPanic, prevEHSlot unsafe.Pointer")
+				return model, f
+			},
+			wantMatch: "rtCoroStepOnce must isolate EH via ehSaveAndClear/ehRestore",
+		},
+		{
+			name: "Mutant_LockOSThreadMigratesCoroG",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_coro.go",
+					"if mp.isMain && gp.role == gRoleNormal && !gp.isCoro && rtMultiM != 0 && rtCanSuspend() {",
+					"if mp.isMain && gp.role == gRoleNormal && rtMultiM != 0 && rtCanSuspend() {")
+				return model, f
+			},
+			wantMatch: "LockOSThread must guard gFlagNeedWorkerM migration with !gp.isCoro",
 		},
 	}
 

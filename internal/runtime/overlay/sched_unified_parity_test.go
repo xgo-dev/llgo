@@ -6,289 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"slices"
-	"strconv"
 )
-
-func parseConstIntMap(src string) (map[string]int64, error) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "consts.go", src, 0)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]int64)
-	for _, decl := range f.Decls {
-		gd, ok := decl.(*ast.GenDecl)
-		if !ok || gd.Tok != token.CONST {
-			continue
-		}
-		for _, sp := range gd.Specs {
-			vs, ok := sp.(*ast.ValueSpec)
-			if !ok {
-				continue
-			}
-			for i, id := range vs.Names {
-				if i >= len(vs.Values) {
-					continue
-				}
-				if bl, ok := vs.Values[i].(*ast.BasicLit); ok && bl.Kind == token.INT {
-					if v, perr := strconv.ParseInt(bl.Value, 0, 64); perr == nil {
-						out[id.Name] = v
-					}
-				}
-			}
-		}
-	}
-	return out, nil
-}
-
-func collectFuncIdents(fn *ast.FuncDecl) (idents map[string]bool, sels map[string]bool, calls map[string]bool) {
-	idents = make(map[string]bool)
-	sels = make(map[string]bool)
-	calls = make(map[string]bool)
-	if fn == nil || fn.Body == nil {
-		return
-	}
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.Ident:
-			idents[x.Name] = true
-		case *ast.SelectorExpr:
-			sels[x.Sel.Name] = true
-		case *ast.CallExpr:
-			switch fnExpr := x.Fun.(type) {
-			case *ast.Ident:
-				calls[fnExpr.Name] = true
-			case *ast.SelectorExpr:
-				calls[fnExpr.Sel.Name] = true
-			}
-		}
-		return true
-	})
-	return
-}
-
-func astHasCall(node ast.Node, callee string) bool {
-	found := false
-	ast.Inspect(node, func(n ast.Node) bool {
-		if ce, ok := n.(*ast.CallExpr); ok {
-			if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == callee {
-				found = true
-				return false
-			}
-		}
-		return true
-	})
-	return found
-}
-
-func astHasReturn(node ast.Node) bool {
-	found := false
-	ast.Inspect(node, func(n ast.Node) bool {
-		if _, ok := n.(*ast.ReturnStmt); ok {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func unwrapParen(expr ast.Expr) ast.Expr {
-	for {
-		pe, ok := expr.(*ast.ParenExpr)
-		if !ok {
-			return expr
-		}
-		expr = pe.X
-	}
-}
-
-func isIdent(expr ast.Expr, name string) bool {
-	id, ok := unwrapParen(expr).(*ast.Ident)
-	return ok && id.Name == name
-}
-
-func isSelector(expr ast.Expr, recv, field string) bool {
-	se, ok := unwrapParen(expr).(*ast.SelectorExpr)
-	return ok && se.Sel.Name == field && isIdent(se.X, recv)
-}
-
-func isIntLit(expr ast.Expr, want string) bool {
-	bl, ok := unwrapParen(expr).(*ast.BasicLit)
-	return ok && bl.Kind == token.INT && bl.Value == want
-}
-
-// exprGuaranteesMPIDGeqZero returns true iff expr positively implies mp.id >= 0
-// without negation or disjunctive bypass (rejects !(mp.id >= 0), mp.id < 0, true || ...).
-func exprGuaranteesMPIDGeqZero(expr ast.Expr) bool {
-	switch e := unwrapParen(expr).(type) {
-	case *ast.BinaryExpr:
-		if e.Op == token.LAND {
-			return exprGuaranteesMPIDGeqZero(e.X) || exprGuaranteesMPIDGeqZero(e.Y)
-		}
-		if e.Op == token.GEQ {
-			return isSelector(e.X, "mp", "id") && isIntLit(e.Y, "0")
-		}
-	}
-	return false
-}
-
-// exprRequiresPositiveIdent returns true iff expr positively requires identName
-// (rejecting !identName, false && identName, or || bypass).
-func exprRequiresPositiveIdent(expr ast.Expr, identName string) bool {
-	switch e := unwrapParen(expr).(type) {
-	case *ast.Ident:
-		return e.Name == identName
-	case *ast.BinaryExpr:
-		if e.Op == token.LAND {
-			if isIdent(e.X, "false") || isIdent(e.Y, "false") {
-				return false
-			}
-			return exprRequiresPositiveIdent(e.X, identName) || exprRequiresPositiveIdent(e.Y, identName)
-		}
-	}
-	return false
-}
-
-// isExactNeedsDirectMParkExpr matches `gp != nil && !rtCanSuspendOn(mp, gp)`
-// with exact single negation (rejecting `rtCanSuspendOn` and `!!rtCanSuspendOn`).
-func isExactNeedsDirectMParkExpr(expr ast.Expr) bool {
-	be, ok := unwrapParen(expr).(*ast.BinaryExpr)
-	if !ok || be.Op != token.LAND {
-		return false
-	}
-	nilCheck, ok := unwrapParen(be.X).(*ast.BinaryExpr)
-	if !ok || nilCheck.Op != token.NEQ || !isIdent(nilCheck.X, "gp") || !isIdent(nilCheck.Y, "nil") {
-		return false
-	}
-	u, ok := unwrapParen(be.Y).(*ast.UnaryExpr)
-	if !ok || u.Op != token.NOT {
-		return false
-	}
-	ce, ok := unwrapParen(u.X).(*ast.CallExpr)
-	if !ok || !isIdent(ce.Fun, "rtCanSuspendOn") || len(ce.Args) != 2 {
-		return false
-	}
-	return isIdent(ce.Args[0], "mp") && isIdent(ce.Args[1], "gp")
-}
-
-func isAddrOfField(expr ast.Expr, recv, field string) bool {
-	u, ok := unwrapParen(expr).(*ast.UnaryExpr)
-	return ok && u.Op == token.AND && isSelector(u.X, recv, field)
-}
-
-// hasForeignTLSGateTryPinContract verifies rtExtTLSGateTryPin acquires
-// node.tlsGate via CAS 1->2 and loads mp.tls strictly inside the CAS body.
-func hasForeignTLSGateTryPinContract(fn *ast.FuncDecl) bool {
-	isGateCAS := func(expr ast.Expr) bool {
-		ce, ok := unwrapParen(expr).(*ast.CallExpr)
-		return ok && isIdent(ce.Fun, "rtAtomicCas32") && len(ce.Args) == 3 &&
-			isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1") && isIntLit(ce.Args[2], "2")
-	}
-	valid := false
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		ifs, ok := n.(*ast.IfStmt)
-		if !ok || !isGateCAS(ifs.Cond) {
-			return true
-		}
-		ast.Inspect(ifs.Body, func(bn ast.Node) bool {
-			if se, ok := bn.(*ast.SelectorExpr); ok && isSelector(se, "mp", "tls") {
-				valid = true
-				return false
-			}
-			return true
-		})
-		return true
-	})
-	return valid
-}
-
-// hasForeignTLSGateUnpinContract verifies rtExtTLSGateUnpin releases
-// node.tlsGate via rtAtomicStoreSeq32(&node.tlsGate, 1).
-func hasForeignTLSGateUnpinContract(fn *ast.FuncDecl) bool {
-	valid := false
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		ce, ok := n.(*ast.CallExpr)
-		if ok && isIdent(ce.Fun, "rtAtomicStoreSeq32") && len(ce.Args) == 2 &&
-			isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1") {
-			valid = true
-			return false
-		}
-		return true
-	})
-	return valid
-}
-
-// hasForeignTLSGatePinSpan verifies fn pins mp.tls via rtExtTLSGateTryPin(mp),
-// executes opFn(&t.<field>, <arg1>) inside `if ... pinned`, and releases the
-// gate via a direct top-level rtExtTLSGateUnpin(mp) statement strictly after
-// opFn with no nested early unpin.
-func hasForeignTLSGatePinSpan(fn *ast.FuncDecl, opFn, field, arg1 string) bool {
-	isPinInit := func(init ast.Stmt, cond ast.Expr) bool {
-		as, ok := init.(*ast.AssignStmt)
-		if !ok || len(as.Lhs) != 2 || len(as.Rhs) != 1 || !isIdent(as.Lhs[0], "t") || !isIdent(as.Lhs[1], "pinned") {
-			return false
-		}
-		ce, ok := unwrapParen(as.Rhs[0]).(*ast.CallExpr)
-		if !ok || !isIdent(ce.Fun, "rtExtTLSGateTryPin") || len(ce.Args) != 1 || !isIdent(ce.Args[0], "mp") {
-			return false
-		}
-		return isIdent(cond, "pinned")
-	}
-	isUnpinCall := func(ce *ast.CallExpr) bool {
-		return isIdent(ce.Fun, "rtExtTLSGateUnpin") && len(ce.Args) == 1 && isIdent(ce.Args[0], "mp")
-	}
-	isUnpinStmt := func(st ast.Stmt) bool {
-		es, ok := st.(*ast.ExprStmt)
-		if !ok {
-			return false
-		}
-		ce, ok := unwrapParen(es.X).(*ast.CallExpr)
-		return ok && isUnpinCall(ce)
-	}
-	isTargetOp := func(ce *ast.CallExpr) bool {
-		return isIdent(ce.Fun, opFn) && len(ce.Args) == 2 &&
-			isAddrOfField(ce.Args[0], "t", field) && isIdent(ce.Args[1], arg1)
-	}
-	validSpan := false
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		ifs, ok := n.(*ast.IfStmt)
-		if !ok || !isPinInit(ifs.Init, ifs.Cond) {
-			return true
-		}
-		idxUnpin := -1
-		for i, st := range ifs.Body.List {
-			if isUnpinStmt(st) {
-				idxUnpin = i
-				break
-			}
-		}
-		if idxUnpin <= 0 {
-			return true
-		}
-		foundOp, foundEarlyUnpin := false, false
-		for i := 0; i < idxUnpin; i++ {
-			ast.Inspect(ifs.Body.List[i], func(bn ast.Node) bool {
-				ce, ok := bn.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				if isTargetOp(ce) {
-					foundOp = true
-				}
-				if isUnpinCall(ce) {
-					foundEarlyUnpin = true
-				}
-				return true
-			})
-		}
-		if foundOp && !foundEarlyUnpin {
-			validSpan = true
-		}
-		return true
-	})
-	return validSpan
-}
 
 func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []string {
 	var errs []string
@@ -453,11 +171,11 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		walkBlock = func(stmts []ast.Stmt, inElse, condHasPoll bool) {
 			sawPollEarlyReturn := false
 			for _, st := range stmts {
+				if inElse && astHasCall(st, "rtWakeExtPoller") {
+					extMasked = true
+				}
 				ifs, ok := st.(*ast.IfStmt)
 				if !ok {
-					if astHasCall(st, "rtWakeExtPoller") && (inElse || condHasPoll || sawPollEarlyReturn) {
-						extMasked = true
-					}
 					continue
 				}
 				cPoll := condHasPoll || astHasCall(ifs.Cond, "rtPollWaiterCount")
@@ -509,12 +227,12 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	})
 	checkFunc("rtExtTLSGateTryPin", func(idents, sels, calls map[string]bool) {
 		if !hasForeignTLSGateTryPinContract(funcs["rtExtTLSGateTryPin"]) {
-			errs = append(errs, "rtExtTLSGateTryPin must CAS node.tlsGate 1->2 and load mp.tls strictly inside the CAS body")
+			errs = append(errs, "rtExtTLSGateTryPin must CAS node.tlsGate 1->2 and return (mp.tls, true) strictly inside the CAS body")
 		}
 	})
 	checkFunc("rtExtTLSGateUnpin", func(idents, sels, calls map[string]bool) {
 		if !hasForeignTLSGateUnpinContract(funcs["rtExtTLSGateUnpin"]) {
-			errs = append(errs, "rtExtTLSGateUnpin must release node.tlsGate via rtAtomicStoreSeq32(&node.tlsGate, 1)")
+			errs = append(errs, "rtExtTLSGateUnpin must unconditionally release node.tlsGate via top-level rtAtomicStoreSeq32(&node.tlsGate, 1)")
 		}
 	})
 	type foreignTLSGateSpec struct {
@@ -635,8 +353,18 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		}
 	})
 	checkFunc("rtNeedsPForGo", func(idents, sels, calls map[string]bool) {
-		if !idents["gRoleForeignExt"] || !sels["role"] {
-			errs = append(errs, "rtNeedsPForGo must distinguish ordinary/main goroutines (gp.role != gRoleForeignExt) on foreign Ms")
+		fn := funcs["rtNeedsPForGo"]
+		hasExactForeignRet := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			rs, ok := n.(*ast.ReturnStmt)
+			if ok && len(rs.Results) == 1 && isExactNeedsPForGoForeignReturn(rs.Results[0]) {
+				hasExactForeignRet = true
+				return false
+			}
+			return true
+		})
+		if !hasExactForeignRet {
+			errs = append(errs, "rtNeedsPForGo must return exact gp != nil && gp.role != gRoleForeignExt for foreign Ms")
 		}
 	})
 	for _, fnName := range []string{"exitsyscallSlow", "gcSTWPark", "rtReacquirePFromSyscall", "rtEnsurePForGo"} {
@@ -647,19 +375,26 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		})
 	}
 	checkFunc("exitsyscallSlow", func(idents, sels, calls map[string]bool) {
-		// Verify haveStateGo block specifically checks rtNeedsPForGo(mp) before rtEnsurePForGo(mp).
 		fn := funcs["exitsyscallSlow"]
 		guardedEnsure := false
+		posReacquireCount := 0
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			ifs, ok := n.(*ast.IfStmt)
-			if ok && astHasCall(ifs.Cond, "rtNeedsPForGo") && astHasCall(ifs.Body, "rtEnsurePForGo") {
-				guardedEnsure = true
-				return false
+			if !ok {
+				return true
+			}
+			if exprRequiresPositiveCall(ifs.Cond, "rtNeedsPForGo", "mp") {
+				if astHasCall(ifs.Body, "rtEnsurePForGo") {
+					guardedEnsure = true
+				}
+				if astHasCall(ifs.Body, "rtReacquirePFromSyscall") {
+					posReacquireCount++
+				}
 			}
 			return true
 		})
-		if !guardedEnsure {
-			errs = append(errs, "exitsyscallSlow haveStateGo must guard rtEnsurePForGo(mp) with rtNeedsPForGo(mp)")
+		if !guardedEnsure || posReacquireCount < 3 {
+			errs = append(errs, "exitsyscallSlow must positively guard rtEnsurePForGo(mp) and rtReacquirePFromSyscall(mp) with rtNeedsPForGo(mp)")
 		}
 	})
 	checkFunc("gcSTWPark", func(idents, sels, calls map[string]bool) {
@@ -671,6 +406,20 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		if !sels["isCoro"] || !calls["rtGoreadyCoro"] || !calls["rtGoreadyCoroSingleM"] {
 			errs = append(errs, "goreadyMode must redirect gp.isCoro wakeups via rtGoreadyCoro/rtGoreadyCoroSingleM instead of enqueuing c.gp")
 		}
+		// Cold st == gParkNone fallthrough must unconditionally wake direct-parked Gs (including C-callback coro producers).
+		fn := funcs["goreadyMode"]
+		for _, st := range fn.Body.List {
+			fs, ok := st.(*ast.ForStmt)
+			if !ok {
+				continue
+			}
+			for _, bst := range fs.Body.List {
+				ifs, ok := bst.(*ast.IfStmt)
+				if ok && isSelector(ifs.Cond, "gp", "isCoro") && astHasReturn(ifs.Body) && !astHasCall(ifs.Body, "rtGoreadyCoro") {
+					errs = append(errs, "goreadyMode must not suppress rtWakeDirectParkedG on st==gParkNone for gp.isCoro")
+				}
+			}
+		}
 	})
 	checkFunc("goreadyNoWake", func(idents, sels, calls map[string]bool) {
 		if !sels["isCoro"] || !calls["rtGoreadyCoroNoWake"] || !calls["rtGoreadyCoroSingleM"] {
@@ -681,6 +430,18 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		checkFunc(fnName, func(idents, sels, calls map[string]bool) {
 			if !sels["isCoro"] {
 				errs = append(errs, fmt.Sprintf("%s must reject gp.isCoro so netpoll falls back to goreadyNoWake", fnName))
+			}
+		})
+	}
+	checkFunc("rtCoroStepOnce", func(idents, sels, calls map[string]bool) {
+		if !calls["ehSaveAndClear"] || !calls["ehRestore"] || !calls["rtCoroRunInitial"] || !calls["rtCoroRunResume"] {
+			errs = append(errs, "rtCoroStepOnce must isolate EH via ehSaveAndClear/ehRestore and use rtCoroRunInitial/rtCoroRunResume")
+		}
+	})
+	for _, fnName := range []string{"rtCoroRunInitial", "rtCoroRunResume"} {
+		checkFunc(fnName, func(idents, sels, calls map[string]bool) {
+			if !calls["ehCatchGoexit"] {
+				errs = append(errs, fmt.Sprintf("%s must defer ehCatchGoexit() to catch producer Goexit cleanly", fnName))
 			}
 		})
 	}
@@ -705,8 +466,30 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			}
 			return true
 		})
-		if !sels["switched"] || posPrep < 0 || posCommit < 0 || posPrep >= posCommit {
-			errs = append(errs, "rtCoroDrive must check c.switched and call goparkOnG(caller) strictly before committing gp.parkState")
+		if !sels["switched"] || !sels["coroWaitActive"] || !calls["ehInUnwind"] || posPrep < 0 || posCommit < 0 || posPrep >= posCommit {
+			errs = append(errs, "rtCoroDrive must check c.switched, ehInUnwind(), set coroWaitActive, and call goparkOnG(caller) strictly before committing gp.parkState")
+		}
+	})
+	checkFunc("LockOSThread", func(idents, sels, calls map[string]bool) {
+		fn := funcs["LockOSThread"]
+		guardsCoro := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			ifs, ok := n.(*ast.IfStmt)
+			if !ok || !astHasCall(ifs.Body, "rtPublishLeafFrame") {
+				return true
+			}
+			ast.Inspect(ifs.Cond, func(cn ast.Node) bool {
+				u, ok := cn.(*ast.UnaryExpr)
+				if ok && u.Op == token.NOT && isSelector(u.X, "gp", "isCoro") {
+					guardsCoro = true
+					return false
+				}
+				return true
+			})
+			return true
+		})
+		if !guardsCoro {
+			errs = append(errs, "LockOSThread must guard gFlagNeedWorkerM migration with !gp.isCoro")
 		}
 	})
 	if _, ok := rtFiles["sched_maxp_multi.go"]; !ok {
@@ -727,8 +510,8 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	})
 	for _, fnName := range []string{"rtPreemptCheck", "preemptPoll"} {
 		checkFunc(fnName, func(idents, sels, calls map[string]bool) {
-			if !calls["rtTryYieldPForWaiter"] || !calls["rtReleasePIdle"] || !calls["rtScheduleStep"] {
-				errs = append(errs, fmt.Sprintf("%s must service P-yield tickets for isCoro/foreign P-borrowers and single-M coro preemption", fnName))
+			if !calls["rtReleasePIdle"] || !coroPreemptBranchHasBothChecks(funcs[fnName]) {
+				errs = append(errs, fmt.Sprintf("%s must service P-yield tickets and single-M rtScheduleStep inside its gp.isCoro branch", fnName))
 			}
 		})
 	}

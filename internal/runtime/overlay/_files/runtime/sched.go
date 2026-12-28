@@ -630,11 +630,8 @@ func goreadyMode(gp *g, next bool) {
 			}
 			continue
 		}
-		// Cold path (st == gParkNone): gp may be direct-parked on its OS thread
-		// (e.g. a Go->C->Go callback blocking on a Go thread).
-		if gp.isCoro {
-			return
-		}
+		// Cold path (st == gParkNone): gp (including a coro producer inside a
+		// Go->C->Go callback) may be direct-parked on its OS thread.
 		rtWakeDirectParkedG(gp)
 		return
 	}

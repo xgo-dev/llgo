@@ -41,13 +41,20 @@ func rtClearGAllocMeta(gp *g) {
 	a.coroOwner = nil
 }
 
+const (
+	coroWaitNone      uint32 = 0
+	coroWaitStackless uint32 = 1
+	coroWaitDirect    uint32 = 2
+)
+
 type coro struct {
-	fn       func(*coro)
-	gp       *g
-	caller   *g
-	waitDone uint32
-	done     bool
-	switched bool
+	fn             func(*coro)
+	gp             *g
+	caller         *g
+	waitDone       uint32
+	coroWaitActive uint32
+	done           bool
+	switched       bool
 }
 
 type coroSwitchWaitFrame struct {
@@ -81,12 +88,25 @@ func rtGoreadyCoro(gp *g, next bool) {
 	gp.waitReason, gp.status = waitReasonZero, gRunnable
 	c := (*rtGAlloc)(unsafe.Pointer(gp)).coroOwner
 	if c == nil {
+		rtWakeDirectParkedG(gp)
 		return
 	}
-	rtAtomicStoreSeq32(&c.waitDone, 1)
-	if caller := (*g)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&c.caller)))); caller != nil {
-		goreadyMode(caller, next)
+	mode := rtAtomicLoadRelaxed32(&c.coroWaitActive)
+	if mode == coroWaitNone {
+		rtWakeDirectParkedG(gp)
+		return
 	}
+	caller := (*g)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&c.caller))))
+	rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
+	rtAtomicStoreSeq32(&c.waitDone, 1)
+	if caller == nil {
+		return
+	}
+	if mode == coroWaitStackless {
+		goreadyMode(caller, next)
+		return
+	}
+	rtWakeDirectParkedG(caller)
 }
 
 //go:noinline
@@ -96,12 +116,24 @@ func rtGoreadyCoroNoWake(gp *g, next bool) bool {
 	gp.waitReason, gp.status = waitReasonZero, gRunnable
 	c := (*rtGAlloc)(unsafe.Pointer(gp)).coroOwner
 	if c == nil {
+		rtWakeDirectParkedG(gp)
 		return false
 	}
+	mode := rtAtomicLoadRelaxed32(&c.coroWaitActive)
+	if mode == coroWaitNone {
+		rtWakeDirectParkedG(gp)
+		return false
+	}
+	caller := (*g)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&c.caller))))
+	rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
 	rtAtomicStoreSeq32(&c.waitDone, 1)
-	if caller := (*g)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&c.caller)))); caller != nil {
+	if caller == nil {
+		return false
+	}
+	if mode == coroWaitStackless {
 		return goreadyNoWake(caller, next)
 	}
+	rtWakeDirectParkedG(caller)
 	return false
 }
 
@@ -122,24 +154,60 @@ func rtGoreadyCoroSingleM(gp *g, next bool) {
 	if c == nil {
 		return
 	}
+	mode := rtAtomicLoadRelaxed32(&c.coroWaitActive)
+	if mode == coroWaitNone {
+		return
+	}
+	caller := c.caller
+	rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
 	rtAtomicStoreSeq32(&c.waitDone, 1)
-	if caller := c.caller; caller != nil {
+	if caller != nil && mode == coroWaitStackless {
 		goreadyMode(caller, next)
 	}
 }
 
-// rtCoroStepOnce switches TLS onto c.gp, advances the coroutine for one step,
-// and restores the caller's TLS and shadow-stack anchor cleanly.
+// rtCoroRunInitial invokes c.fn(c) inside a DWARF/SEH catch boundary so
+// runtime.Goexit() inside the producer runs iter.Pull's defer (recording
+// goexitPanicValue) and terminates only c.gp without corrupting caller TLS.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func rtCoroRunInitial(c *coro) {
+	defer ehCatchGoexit()
+	rtCallCoroFn(c.fn, c)
+}
+
+// rtCoroRunResume resumes c.gp.rootFrame inside a DWARF/SEH catch boundary so
+// runtime.Goexit() raised after blocking inside a producer terminates only c.gp
+// and returns cleanly via mp.scratchResumeStatus.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func rtCoroRunResume(mp *mState, t *tlsState, gp *g) {
+	mp.scratchResumeStatus = coroDone
+	mp.scratchResumeIsRoot = true
+	defer ehCatchGoexit()
+	hdr := (*coroFrameHeader)(gp.rootFrame)
+	mp.scratchResumeStatus = rtCallResume(hdr.resume, unsafe.Pointer(t), gp.rootFrame, nil)
+}
+
+// rtCoroStepOnce switches TLS and EH isolation onto c.gp, advances the
+// coroutine for one step, and restores the caller's TLS, shadow-stack anchor,
+// and active panic state cleanly.
 //
 //go:nosplit
 func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 	c.caller = caller
 	c.switched = false
+	rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
 	prevG := t.curG
 	prevGC := t.gcFrame
 	prevSusp := t.suspFrame
 	prevClosureCtx := t.closureCtx
 	prevActive := mp.activeLoop
+	prevEHPanic, prevEHSlot := ehSaveAndClear()
 	var prevSavedGC *shadowFrame
 	if prevG != nil {
 		// Anchor the suspended caller's live shadow stack on prevG.gcFrame so
@@ -166,11 +234,18 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 	var doneGP *g
 	if !gp.hasFlag(gFlagStarted) {
 		gp.setFlag(gFlagStarted)
-		rtCallCoroFn(c.fn, c)
+		rtCoroRunInitial(c)
 		susp := t.suspFrame
-		if susp != nil {
+		t.suspFrame = nil
+		if gp.hasFlag(gFlagGoexitPending | gFlagGoexitForceKill) {
+			rtFreeCoroChain(susp)
+			c.done = true
+			doneGP = gp
+			c.gp = nil
+			doneGP.gcFrame = nil
+			doneGP.status = gDead
+		} else if susp != nil {
 			gp.rootFrame = susp
-			t.suspFrame = nil
 			gp.gcFrame = t.gcFrame
 			gp.status = gWaiting
 			if c.switched {
@@ -189,14 +264,20 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 			doneGP.status = gDead
 		}
 	} else if gp.rootFrame != nil {
-		hdr := (*coroFrameHeader)(gp.rootFrame)
-		status := rtCallResume(hdr.resume, unsafe.Pointer(t), gp.rootFrame, nil)
+		prevStatus, prevIsRoot := mp.scratchResumeStatus, mp.scratchResumeIsRoot
+		prevDirectNoRet, prevPendingEx := mp.scratchDirectNoRetFrame, mp.pendingUnwindEx
+		mp.pendingUnwindEx = nil
+		rtCoroRunResume(mp, t, gp)
+		status := mp.scratchResumeStatus
+		mp.scratchResumeStatus, mp.scratchResumeIsRoot = prevStatus, prevIsRoot
+		mp.scratchDirectNoRetFrame, mp.pendingUnwindEx = prevDirectNoRet, prevPendingEx
 		susp := t.suspFrame
 		t.suspFrame = nil
-		if status == coroDone && susp == nil {
+		if gp.hasFlag(gFlagGoexitPending|gFlagGoexitForceKill) || (status == coroDone && susp == nil) {
 			root := gp.rootFrame
 			gp.rootFrame = nil
 			rtFreeCoroChain(root)
+			rtFreeCoroChain(susp)
 			c.done = true
 			doneGP = gp
 			c.gp = nil
@@ -235,7 +316,16 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 	t.gcFrame = prevGC
 	t.suspFrame = prevSusp
 	t.closureCtx = prevClosureCtx
+	ehRestore(prevEHPanic, prevEHSlot)
 	if doneGP != nil {
+		if doneGP.lockedCount > 0 {
+			if mp.lockedThread >= int32(doneGP.lockedCount) {
+				mp.lockedThread -= int32(doneGP.lockedCount)
+			} else {
+				mp.lockedThread = 0
+			}
+			doneGP.lockedCount = 0
+		}
 		rtFreeGOnM(mp, doneGP)
 	}
 }
@@ -244,8 +334,8 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 // producer coroswitch(c). If c.gp suspends on a scheduler operation instead
 // (<-ch, time.Sleep, mutex, netpoll, Gosched, preemptCheck), rtCoroDrive
 // prepares the caller before committing c.gp.parkState so no wakeup is lost,
-// returning coroSuspended for stackless callers or blocking/yielding inline
-// for direct-thread callers.
+// returning coroSuspended for stackless callers (outside native panic unwind)
+// or blocking/yielding inline for direct-thread and unwinding callers.
 //
 //go:nosplit
 func rtCoroDrive(c *coro, caller *g, mp *mState, t *tlsState) int32 {
@@ -258,9 +348,11 @@ func rtCoroDrive(c *coro, caller *g, mp *mState, t *tlsState) int32 {
 			return coroDone
 		}
 		gp := c.gp
+		canSuspCaller := rtCanSuspendOn(mp, caller) && !ehInUnwind()
 		if gp.hasFlag(gFlagParked) {
-			if rtCanSuspendOn(mp, caller) {
+			if canSuspCaller {
 				rtAtomicStoreSeq32(&c.waitDone, 0)
+				rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitStackless)
 				goparkOnG(caller, gp.waitReason)
 				var committed bool
 				if rtMultiM == 0 {
@@ -276,6 +368,7 @@ func rtCoroDrive(c *coro, caller *g, mp *mState, t *tlsState) int32 {
 				}
 				// Concurrent goreadyMode(gp) already set gParkWoken before commit:
 				// undo caller park state and immediately resume gp.
+				rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
 				caller.clearFlag(gFlagParked)
 				caller.waitReason = waitReasonZero
 				caller.status = gRunning
@@ -291,6 +384,7 @@ func rtCoroDrive(c *coro, caller *g, mp *mState, t *tlsState) int32 {
 				continue
 			}
 			rtAtomicStoreSeq32(&c.waitDone, 0)
+			rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitDirect)
 			var committed bool
 			if rtMultiM == 0 {
 				if gp.parkState == gParkParking {
@@ -301,6 +395,7 @@ func rtCoroDrive(c *coro, caller *g, mp *mState, t *tlsState) int32 {
 				committed = rtAtomicCas32(&gp.parkState, gParkParking, gParkWaiting)
 			}
 			if !committed {
+				rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
 				if rtMultiM == 0 {
 					gp.parkState = gParkNone
 				} else {
@@ -324,10 +419,11 @@ func rtCoroDrive(c *coro, caller *g, mp *mState, t *tlsState) int32 {
 			} else {
 				rtLockedMParkWaitFlag(mp, caller, &c.waitDone)
 			}
+			rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
 			continue
 		}
 		// Non-parked scheduler suspension (Gosched / preemptCheck yield).
-		if rtCanSuspendOn(mp, caller) {
+		if canSuspCaller {
 			caller.clearFlag(gFlagParked)
 			caller.waitReason = waitReasonGosched
 			return coroSuspended

@@ -20,9 +20,29 @@ func runForeignSteppedChildBlockingCAfterShrink(t *testing.T, ldFlags []string) 
 static pthread_mutex_t g_ack_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_ack_cv = PTHREAD_COND_INITIALIZER;
 static int32_t         g_ack_flag = 0;
-void reset_ack_c(void) { pthread_mutex_lock(&g_ack_mu); g_ack_flag = 0; pthread_mutex_unlock(&g_ack_mu); }
-void signal_ack_c(void) { pthread_mutex_lock(&g_ack_mu); g_ack_flag = 1; pthread_cond_broadcast(&g_ack_cv); pthread_mutex_unlock(&g_ack_mu); }
-void wait_ack_c(void) { pthread_mutex_lock(&g_ack_mu); while (!g_ack_flag) pthread_cond_wait(&g_ack_cv, &g_ack_mu); pthread_mutex_unlock(&g_ack_mu); }
+static int32_t         g_in_wait_ack = 0;
+void reset_ack_c(void) {
+	pthread_mutex_lock(&g_ack_mu);
+	g_ack_flag = 0;
+	__atomic_store_n(&g_in_wait_ack, 0, __ATOMIC_SEQ_CST);
+	pthread_mutex_unlock(&g_ack_mu);
+}
+void signal_ack_c(void) {
+	pthread_mutex_lock(&g_ack_mu);
+	g_ack_flag = 1;
+	pthread_cond_broadcast(&g_ack_cv);
+	pthread_mutex_unlock(&g_ack_mu);
+}
+int32_t in_wait_ack_c(void) {
+	return __atomic_load_n(&g_in_wait_ack, __ATOMIC_SEQ_CST);
+}
+void wait_ack_c(void) {
+	pthread_mutex_lock(&g_ack_mu);
+	__atomic_store_n(&g_in_wait_ack, 1, __ATOMIC_SEQ_CST);
+	while (!g_ack_flag) pthread_cond_wait(&g_ack_cv, &g_ack_mu);
+	__atomic_store_n(&g_in_wait_ack, 0, __ATOMIC_SEQ_CST);
+	pthread_mutex_unlock(&g_ack_mu);
+}
 `)
 	writeTestFile(t, modDir, "main.go", `package main
 
@@ -46,6 +66,9 @@ func resetAckC() {}
 
 //llgo:link signalAckC C.signal_ack_c
 func signalAckC() {}
+
+//llgo:link inWaitAckC C.in_wait_ack_c
+func inWaitAckC() int32 { return 0 }
 
 //llgo:link waitAckC C.wait_ack_c
 func waitAckC() {}
@@ -76,9 +99,10 @@ func currentMID() int32 {
 
 var (
 	retakeObserved atomic.Int32
-	g1InC          atomic.Int32
 	g1DoneFlag     atomic.Int32
+	g1PreBadP      atomic.Int32
 	g1BadPostCP    atomic.Int32
+	g1ForeignRound atomic.Int32
 	inGoCount      atomic.Int32
 	overlapCount   atomic.Int32
 	g2SawProc1     atomic.Int32
@@ -104,12 +128,20 @@ func runG1() {
 				g2SawProc1.Add(1)
 			}
 		}
+		if g1ForeignRound.Load() == 0 {
+			return
+		}
 		if currentProcID() != 0 {
 			g2NilPObs.Add(1)
 		}
-		if g1InC.Load() != 0 {
-			retakeObserved.Add(1)
+		// Confirm G1 actually entered blocking wait_ack_c() before signaling ack
+		// so G2 owning proc 0 proves sysmon retook borrowed proc 0 from foreign M.
+		for inWaitAckC() == 0 {
+			if currentProcID() != 0 {
+				g2NilPObs.Add(1)
+			}
 		}
+		retakeObserved.Add(1)
 		// Hold proc 0 in Go code across signalAckC() so any violation of
 		// GOMAXPROCS(1) mutual exclusion by G1 returning with mp.p == nil
 		// immediately observes inGoCount > 1.
@@ -124,16 +156,22 @@ func runG1() {
 		}
 		inGoCount.Add(-1)
 	}()
-	for i := 0; i < 5_000_000 && g2SawProc1.Load() < 50; i++ {
+	for i := 0; i < 5_000_000 && g2SawProc1.Load() < 8; i++ {
 	}
 	runtime.GOMAXPROCS(1)
-	g1InC.Store(1)
-	g2Shrunk.Store(1)
-	if currentMID() >= 0 || currentProcID() != 0 {
-		g1BadPostCP.Add(1)
+	if currentMID() >= 0 {
+		// G1 was preempted and migrated to a Go M before blocking C; retry round.
+		g1ForeignRound.Store(0)
+		g2Shrunk.Store(1)
+		g1DoneFlag.Store(1)
+		return
 	}
+	if currentProcID() != 0 {
+		g1PreBadP.Add(1)
+	}
+	g1ForeignRound.Store(1)
+	g2Shrunk.Store(1)
 	waitAckC()
-	g1InC.Store(0)
 	if currentProcID() != 0 {
 		g1BadPostCP.Add(1)
 	}
@@ -157,10 +195,10 @@ func foreignStepCB() {
 }
 
 func main() {
-	for round := 0; round < 120 && retakeObserved.Load() < 3; round++ {
+	for round := 0; round < 160 && retakeObserved.Load() < 3; round++ {
 		runtime.GOMAXPROCS(1)
 		resetAckC()
-		g1InC.Store(0)
+		g1ForeignRound.Store(0)
 		g1DoneFlag.Store(0)
 		g2SawProc1.Store(0)
 		g2Shrunk.Store(0)
@@ -173,6 +211,9 @@ func main() {
 	}
 	if g2NilPObs.Load() != 0 {
 		panic("G2 observed nil/invalid P after shrink")
+	}
+	if g1PreBadP.Load() != 0 {
+		panic("G1 did not hold proc 0 before blocking C")
 	}
 	if g1BadPostCP.Load() != 0 {
 		panic("G1 returned from blocking C without valid proc 0")
@@ -197,7 +238,7 @@ func main() {
 		Coro:    "stackless",
 		LDFlags: ldFlags,
 	})
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 50; i++ {
 		got := runNativeBinaryBounded(t, binPath, 20*time.Second)
 		if !strings.Contains(got, "FOREIGN_STEPPED_CHILD_BLOCKING_C_OK") {
 			t.Fatalf("run %d: unexpected output: %q", i, got)

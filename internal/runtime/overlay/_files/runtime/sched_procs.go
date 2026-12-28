@@ -516,9 +516,6 @@ func goreadyNoWake(gp *g, next bool) bool {
 			}
 			continue
 		}
-		if gp.isCoro {
-			return false
-		}
 		rtWakeDirectParkedG(gp)
 		return false
 	}

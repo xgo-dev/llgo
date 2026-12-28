@@ -294,9 +294,7 @@ func rtReleasePIdle(mp *mState) {
 	}
 }
 
-// rtEnsurePYieldTicket posts at most one yield ticket per active P waiter so
-// returning syscall/main Ms make progress without triggering a yield storm
-// across all GOMAXPROCS-1 running Ms.
+// rtEnsurePYieldTicket posts at most one yield ticket per active P waiter.
 //
 //go:nosplit
 func rtEnsurePYieldTicket() {
@@ -367,8 +365,7 @@ func rtTryYieldPForWaiter(mp *mState) bool {
 	return true
 }
 
-// rtWaitForIdlePLoop blocks in mCStateIdle on rtPIdleSeq until an idle P in
-// [0, GOMAXPROCS) is reserved in rtRunningPMask, cooperating with STW GC.
+// rtWaitForIdlePLoop blocks in mCStateIdle until a valid P (< GOMAXPROCS) is reserved.
 //
 //go:nosplit
 func rtWaitForIdlePLoop(prefer *pState) *pState {
@@ -525,8 +522,7 @@ func rtEnsurePForGo(mp *mState) {
 	mp.activePanic = prevPanic
 }
 
-// rtAllocWorkerM lazily allocates an unmanaged, cache-line-aligned mState from
-// 16 KiB OS page slabs (zero upfront BSS/mmap cost for single-M CLI programs).
+// rtAllocWorkerM lazily allocates a cache-line-aligned mState from 16 KiB OS slabs.
 //
 //go:noinline
 //go:nosplit
@@ -594,9 +590,7 @@ func rtAllocWorkerM() *mState {
 	return mp
 }
 
-// --- LockOSThread Synchronous M-Parking (Zero G Migration) ---
-
-// rtLockedMParkWaitFlag parks a LockOSThread-pinned goroutine on its OS thread.
+// rtLockedMParkWaitFlag parks a direct-parked goroutine on its OS thread.
 //
 //go:noinline
 //go:nosplit
@@ -609,8 +603,6 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	mp.mainWaitRoot = unsafe.Pointer(done)
 	gp.setFlag(gFlagParked)
 	gp.status = gWaiting
-
-	// Reserve spawn budget and main wake target before releasing P.
 	counted, prevMainParkG := rtLockedParkBegin(mp, gp)
 	if pp := rtClearMP(mp); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
@@ -624,7 +616,10 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 			rtWakeExtPoller()
 		}
 	}
-	mp.activePanic = ehActivePanicPtr()
+	prevActivePanic := mp.activePanic
+	if p := ehActivePanicPtr(); p != nil {
+		mp.activePanic = p
+	}
 	rtSaveSTWFrame(mp)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	for rtAtomicLoadSeq32(done) == 0 {
@@ -665,7 +660,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	gp.status = gRunning
 	rtReacquirePFromSyscall(mp)
 	rtClearSTWFrame(mp)
-	mp.activePanic = nil
+	mp.activePanic = prevActivePanic
 	mp.mainWaitRoot = prevRoot
 }
 
@@ -692,7 +687,10 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	} else if pollNet && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
 		rtWakeP()
 	}
-	mp.activePanic = ehActivePanicPtr()
+	prevActivePanic := mp.activePanic
+	if p := ehActivePanicPtr(); p != nil {
+		mp.activePanic = p
+	}
 	rtSaveSTWFrame(mp)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	if rtLockedWorkerTryCommit(mp, gp, nil, seq) {
@@ -715,7 +713,7 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	gp.status = gRunning
 	rtReacquirePFromSyscall(mp)
 	rtClearSTWFrame(mp)
-	mp.activePanic = nil
+	mp.activePanic = prevActivePanic
 }
 
 // rtLockedMYield releases mp's P for Gosched() without migrating a locked G.
