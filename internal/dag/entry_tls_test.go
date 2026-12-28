@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -418,10 +419,22 @@ func TestGCFlagsDepIndexFailClosedSharedStdIsolationRuntimeHooksAndDirWhitespace
 		t.Fatal(err)
 	}
 
-	// 1. Trailing whitespace in Config.Dir must be preserved (never TrimSpace'd).
-	wsDir := filepath.Join(t.TempDir(), "dir with trailing space ")
-	if got := resolveGCFlagsWorkDir(build.Config{Dir: wsDir}); got != wsDir {
-		t.Fatalf("resolveGCFlagsWorkDir(%q) = %q, want trailing space preserved", wsDir, got)
+	// 1. Significant whitespace in Config.Dir must be preserved (never TrimSpace'd).
+	// Use leading-space relative path cross-platform (Win32 GetFullPathName strips
+	// trailing spaces on Windows) plus trailing-space path on non-Windows targets.
+	leadRel := "  leading-space-dir"
+	wantLead, err := filepath.Abs(leadRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveGCFlagsWorkDir(build.Config{Dir: leadRel}); got != wantLead {
+		t.Fatalf("resolveGCFlagsWorkDir(%q) = %q, want %q", leadRel, got, wantLead)
+	}
+	if runtime.GOOS != "windows" {
+		wsDir := filepath.Join(t.TempDir(), "dir with trailing space ")
+		if got := resolveGCFlagsWorkDir(build.Config{Dir: wsDir}); got != wsDir {
+			t.Fatalf("resolveGCFlagsWorkDir(%q) = %q, want trailing space preserved", wsDir, got)
+		}
 	}
 
 	// 2. Missing l2sum sidecar must fail closed in inlineCandidateCalleePkgs so
