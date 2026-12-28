@@ -212,11 +212,8 @@ func bringUpNetifAfterConnect(seq uint32) {
 	abort := func() bool {
 		return linkSeq.Load() != seq || cNetifConnected() == 0
 	}
-	println("[netif] bringup seq=", int(seq), " conn=", int(cNetifConnected()))
 	for range connectSettleMaxPasses {
 		if abort() {
-			println("[netif] abort in settle seq=", int(seq),
-				" linkseq=", int(linkSeq.Load()), " conn=", int(cNetifConnected()))
 			return
 		}
 		pumpSched()
@@ -227,27 +224,17 @@ func bringUpNetifAfterConnect(seq uint32) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if abort() {
-		println("[netif] abort after settle")
 		return
 	}
-	println("[netif] settled romptrs=", int(cRomPtrsReady()))
-	println("[netif] startRx in")
 	cNetifStartRx(0)
-	println("[netif] startRx out")
 	if netifLinkUpHook == nil {
-		println("[netif] no linkup hook")
 		return
 	}
-	println("[netif] mac in")
 	mac, rc := MAC()
-	println("[netif] mac out rc=", int(rc))
 	if rc != 0 || abort() {
-		println("[netif] mac rc=", int(rc))
 		return
 	}
-	println("[netif] linkUp call")
 	_ = netifLinkUpHook(mac)
-	println("[netif] linkUp returned")
 }
 
 //export llgo_wifi_glue_abi
