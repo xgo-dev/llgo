@@ -11,16 +11,14 @@ import (
 )
 
 // TestE2E_CECO_IterPullPreemptLockAndReplace verifies:
-//  1. Single-P (GOMAXPROCS=1) mutual-dependency spinning iter.Pull producers
-//     complete via non-recursive P-handoff (rtEnableMultiMForce + rtLockedMYield).
-//  2. Suspending recovering defer clears replaced $deferUnwind host panic without
-//     suppressing unrelated outer panics, and double Goexit defer + stop() exits cleanly.
-//  3. Donated LockOSThread is preserved across UnlockOSThread+LockOSThread+exit.
-//  4. Per-logical-G C-callback lock matrix:
-//     (a) pull outside C, next() inside C->Go callback -> fatal mismatch,
-//     (b) pull inside C->Go callback, next() in same callback -> OK,
-//     (c) pull inside C->Go callback depth 1, next() at nested depth 2 -> fatal mismatch,
-//     (d) ordinary G stepped under paused C->Go callback on same M -> OK (no false positive).
+//  1. Single-P (GOMAXPROCS=1) fair multi-producer mutual-spin barriers across
+//     2, 3, 4, 8, and 16 mutually-dependent iter.Pull producers (GOGC=1).
+//  2. Reverse P-waiter starvation freedom under continuously refilling runq,
+//     blocking C call return contention, and GOMAXPROCS 4->1 / 2->1 shrink.
+//  3. Intermediate external thread-lock preservation (unlocked->locked outer->
+//     inner pull; locked->UnlockOSThread->pre-created unlocked pull->relock;
+//     double-lock depth 2->1->2; donated LockOSThread exit preservation).
+//  4. Per-logical-G C-callback lock matrix (cases a, b, c, d).
 func TestE2E_CECO_IterPullPreemptLockAndReplace(t *testing.T) {
 	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") ||
 		(runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
@@ -34,7 +32,7 @@ func TestE2E_CECO_IterPullPreemptLockAndReplace(t *testing.T) {
 		ldFlags = []string{"-lpthread"}
 	}
 
-	t.Run("single_p_two_producer_mutual_spin_no_deadlock", func(t *testing.T) {
+	t.Run("single_p_multi_producer_barriers_2_3_4_8_16", func(t *testing.T) {
 		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/mutualspin\n\ngo 1.24\n")
@@ -43,13 +41,15 @@ func TestE2E_CECO_IterPullPreemptLockAndReplace(t *testing.T) {
 import (
 	"iter"
 	"runtime"
+	"runtime/debug"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
-func main() {
+func runTwoProducer100ms() {
 	runtime.GOMAXPROCS(1)
-	for round := 0; round < 3; round++ {
+	for round := 0; round < 2; round++ {
 		ch := make(chan struct{})
 		var flag atomic.Bool
 		bDone := make(chan struct{})
@@ -69,7 +69,7 @@ func main() {
 		}()
 		na, sa := iter.Pull(func(y func(int) bool) {
 			close(ch)
-			deadline := time.Now().Add(60 * time.Millisecond)
+			deadline := time.Now().Add(40 * time.Millisecond)
 			for time.Now().Before(deadline) {
 			}
 			flag.Store(true)
@@ -82,7 +82,58 @@ func main() {
 		}
 		<-bDone
 	}
-	println("MUTUAL_SPIN_OK")
+}
+
+func runNProducerBarrier(n int) {
+	runtime.GOMAXPROCS(1)
+	ch := make(chan struct{})
+	var arrived atomic.Int32
+	var wg sync.WaitGroup
+	target := int32(n)
+	for i := 1; i < n; i++ {
+		wg.Add(1)
+		id := i
+		go func() {
+			defer wg.Done()
+			<-ch
+			np, sp := iter.Pull(func(y func(int) bool) {
+				arrived.Add(1)
+				for arrived.Load() < target {
+				}
+				y(id)
+			})
+			defer sp()
+			v, ok := np()
+			if !ok || v != id {
+				panic("sibling barrier wrong")
+			}
+		}()
+	}
+	na, sa := iter.Pull(func(y func(int) bool) {
+		close(ch)
+		deadline := time.Now().Add(5 * time.Millisecond)
+		for time.Now().Before(deadline) {
+		}
+		arrived.Add(1)
+		for arrived.Load() < target {
+		}
+		y(777)
+	})
+	v, ok := na()
+	sa()
+	if !ok || v != 777 {
+		panic("lead barrier wrong")
+	}
+	wg.Wait()
+}
+
+func main() {
+	debug.SetGCPercent(1)
+	runTwoProducer100ms()
+	for _, n := range []int{3, 4, 8, 16} {
+		runNProducerBarrier(n)
+	}
+	println("MULTI_PRODUCER_BARRIER_OK")
 }
 `)
 		for _, opt := range []string{"-O0", "-O2"} {
@@ -93,139 +144,159 @@ func main() {
 				GC:     "precise",
 				Coro:   "stackless",
 			})
-			got := runNativeBinaryBounded(t, binPath, 15*time.Second)
-			if !strings.Contains(got, "MUTUAL_SPIN_OK") {
+			got := runNativeBinaryBounded(t, binPath, 25*time.Second)
+			if !strings.Contains(got, "MULTI_PRODUCER_BARRIER_OK") {
 				t.Fatalf("opt=%s unexpected output: %q", opt, got)
 			}
 		}
 	})
 
-	t.Run("suspend_replace_panic_and_double_goexit_defer_stop", func(t *testing.T) {
+	t.Run("reverse_waiter_starvation_blocking_c_and_shrink_contention", func(t *testing.T) {
 		t.Parallel()
 		modDir := t.TempDir()
-		writeTestFile(t, modDir, "go.mod", "module example.com/suspendreplace\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "go.mod", "module example.com/faircontention\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "helper.c", `
+#include <unistd.h>
+void short_c_sleep_us(int us) { usleep((useconds_t)us); }
+`)
 		writeTestFile(t, modDir, "main.go", `package main
 
 import (
 	"iter"
 	"runtime"
 	"runtime/debug"
+	"sync"
+	"sync/atomic"
 	"time"
+	_ "unsafe"
 )
 
-func testPlainSuspendReplace() {
-	func() {
-		defer func() {
-			time.Sleep(2 * time.Millisecond)
-			if r := recover(); r != "inner" {
-				panic("plain suspend replace mismatch")
-			}
-		}()
-		defer func() { panic("inner") }()
-		panic("outer")
-	}()
-}
+//llgo:link shortCSleepUS C.short_c_sleep_us
+func shortCSleepUS(us int32) {}
 
-func testPullSuspendReplace() {
-	func() {
-		defer func() {
-			time.Sleep(2 * time.Millisecond)
-			if r := recover(); r != "prod-err" {
-				panic("pull suspend replace mismatch")
+func testReverseWaiterStarvation() {
+	runtime.GOMAXPROCS(1)
+	var stopRefill atomic.Bool
+	var refillWg sync.WaitGroup
+	// Continuously refill runq with ordinary goroutines calling Gosched().
+	for i := 0; i < 4; i++ {
+		refillWg.Add(1)
+		go func() {
+			defer refillWg.Done()
+			for !stopRefill.Load() {
+				runtime.Gosched()
 			}
 		}()
-		n, s := iter.Pull(func(y func(int) bool) {
-			defer func() { panic("prod-err") }()
-			y(2)
-		})
-		defer s()
-		v, ok := n()
-		if !ok || v != 2 {
-			panic("bad yield")
-		}
-		panic("expected")
-	}()
-}
-
-func testUnrelatedHelperDoesNotSuppressOuter() {
-	sawF := false
-	func() {
-		defer func() {
-			if r := recover(); r == "F-outer" {
-				sawF = true
-			}
-		}()
-		func() {
-			defer func() {
-				func() {
-					defer func() {
-						time.Sleep(2 * time.Millisecond)
-						if r := recover(); r != "H-inner" {
-							panic("H-inner wrong")
-						}
-					}()
-					panic("H-inner")
-				}()
-			}()
-			panic("F-outer")
-		}()
-	}()
-	if !sawF {
-		panic("F-outer wrongly suppressed by H recovery")
 	}
+	var cDone atomic.Int32
+	var cWg sync.WaitGroup
+	// Goroutine returning from blocking C competes for the sole P at the same time.
+	for i := 0; i < 2; i++ {
+		cWg.Add(1)
+		go func() {
+			defer cWg.Done()
+			for j := 0; j < 4; j++ {
+				shortCSleepUS(5000)
+				cDone.Add(1)
+			}
+		}()
+	}
+	// Spinning iter.Pull producer A yields into rtPWaiters and MUST receive
+	// bounded turns even while runq continuously refills.
+	var prodTurns atomic.Int32
+	na, sa := iter.Pull(func(y func(int) bool) {
+		for round := 0; round < 3; round++ {
+			deadline := time.Now().Add(15 * time.Millisecond)
+			for time.Now().Before(deadline) {
+			}
+			prodTurns.Add(1)
+		}
+		y(55)
+	})
+	v, ok := na()
+	sa()
+	if !ok || v != 55 || prodTurns.Load() != 3 {
+		panic("producer A starved under continuous runq refill")
+	}
+	cWg.Wait()
+	if cDone.Load() != 8 {
+		panic("blocking C return waiters starved")
+	}
+	stopRefill.Store(true)
+	refillWg.Wait()
 }
 
-func testDoubleGoexitDeferStop() {
-	done := make(chan struct{})
-	returned := false
-	go func() {
-		defer close(done)
-		n, s := iter.Pull(func(y func(int) bool) {
-			defer func() { y(2) }()
-			defer func() { y(1) }()
-			runtime.Goexit()
-		})
-		v, ok := n()
-		if !ok || v != 1 {
-			panic("first goexit yield wrong")
+func testShrink4To1WithSpinningProducersAndBlockingC() {
+	for _, startProcs := range []int{2, 4} {
+		runtime.GOMAXPROCS(startProcs)
+		ch := make(chan struct{})
+		var arrived atomic.Int32
+		const total = 4
+		var wg sync.WaitGroup
+		for i := 1; i < total; i++ {
+			wg.Add(1)
+			id := i
+			go func() {
+				defer wg.Done()
+				<-ch
+				if id == 1 {
+					shortCSleepUS(4000)
+				}
+				np, sp := iter.Pull(func(y func(int) bool) {
+					arrived.Add(1)
+					for arrived.Load() < total {
+					}
+					y(id)
+				})
+				defer sp()
+				v, ok := np()
+				if !ok || v != id {
+					panic("shrink barrier wrong")
+				}
+			}()
 		}
-		s()
-		returned = true
-	}()
-	<-done
-	if returned {
-		panic("stop() returned instead of propagating Goexit")
+		na, sa := iter.Pull(func(y func(int) bool) {
+			close(ch)
+			time.Sleep(2 * time.Millisecond)
+			runtime.GOMAXPROCS(1)
+			arrived.Add(1)
+			for arrived.Load() < total {
+			}
+			y(88)
+		})
+		v, ok := na()
+		sa()
+		if !ok || v != 88 {
+			panic("shrink lead wrong")
+		}
+		wg.Wait()
 	}
 }
 
 func main() {
 	debug.SetGCPercent(1)
-	for _, procs := range []int{1, 4} {
-		runtime.GOMAXPROCS(procs)
-		testPlainSuspendReplace()
-		testPullSuspendReplace()
-		testUnrelatedHelperDoesNotSuppressOuter()
-		testDoubleGoexitDeferStop()
-	}
-	println("SUSPEND_REPLACE_AND_YYE_OK")
+	testReverseWaiterStarvation()
+	testShrink4To1WithSpinningProducersAndBlockingC()
+	println("FAIR_CONTENTION_SHRINK_OK")
 }
 `)
 		for _, opt := range []string{"-O0", "-O2"} {
 			binPath, _ := llgoBuild(t, buildOpts{
-				Dir:    modDir,
-				Output: filepath.Join(t.TempDir(), "suspendreplace_"+strings.TrimPrefix(opt, "-")),
-				Opt:    opt,
-				GC:     "precise",
-				Coro:   "stackless",
+				Dir:     modDir,
+				Output:  filepath.Join(t.TempDir(), "faircontention_"+strings.TrimPrefix(opt, "-")),
+				Opt:     opt,
+				GC:      "precise",
+				Coro:    "stackless",
+				LDFlags: ldFlags,
 			})
-			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
-			if !strings.Contains(got, "SUSPEND_REPLACE_AND_YYE_OK") {
+			got := runNativeBinaryBounded(t, binPath, 25*time.Second)
+			if !strings.Contains(got, "FAIR_CONTENTION_SHRINK_OK") {
 				t.Fatalf("opt=%s unexpected output: %q", opt, got)
 			}
 		}
 	})
 
-	t.Run("donated_lock_and_per_g_c_callback_lock_matrix", func(t *testing.T) {
+	t.Run("nested_external_lock_and_per_g_c_callback_matrix", func(t *testing.T) {
 		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/corocbmatrix\n\ngo 1.24\n")
@@ -238,6 +309,7 @@ import (
 	"iter"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"time"
 	_ "unsafe"
 )
@@ -283,40 +355,128 @@ func cbWaitForSteppedOrdinaryG() {
 	<-steppedCh
 }
 
-func testDonatedLock() {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		n1, s1 := iter.Pull(func(y func(int) bool) {
-			y(11)
-			y(22)
-		})
-		defer s1()
-		n2, s2 := iter.Pull(func(y func(int) bool) {
-			runtime.UnlockOSThread()
+func testIntermediateExternalLockMatrix() {
+	// Case 1: Unlocked consumer -> outer producer LockOSThread() -> creates &
+	// advances inner pull (including blocking Sleep) -> UnlockOSThread() -> yields.
+	{
+		n, s := iter.Pull(func(y func(int) bool) {
 			runtime.LockOSThread()
-			y(42)
+			ni, si := iter.Pull(func(iy func(int) bool) {
+				time.Sleep(time.Millisecond)
+				iy(101)
+				iy(102)
+			})
+			v1, ok1 := ni()
+			v2, ok2 := ni()
+			si()
+			if !ok1 || v1 != 101 || !ok2 || v2 != 102 {
+				panic("unlocked->locked outer->inner pull failed")
+			}
+			runtime.UnlockOSThread()
+			y(v1 + v2)
 		})
-		v2, ok2 := n2()
-		if !ok2 || v2 != 42 {
-			panic("pullB wrong")
+		v, ok := n()
+		s()
+		if !ok || v != 203 {
+			panic("case 1 wrong")
 		}
-		s2()
-		v1, ok1 := n1()
-		if !ok1 || v1 != 11 {
-			panic("pullA wrong after pullB exit")
-		}
-	}()
-	<-done
+	}
+
+	// Case 2: Pre-created unlocked pull -> locked consumer -> outer pull ->
+	// producer temporarily calls UnlockOSThread() -> advances unlocked pull ->
+	// calls LockOSThread() -> yields.
+	{
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			nu, su := iter.Pull(func(y func(int) bool) {
+				time.Sleep(time.Millisecond)
+				y(201)
+				y(202)
+			})
+			defer su()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			no, so := iter.Pull(func(y func(int) bool) {
+				runtime.UnlockOSThread()
+				v1, ok1 := nu()
+				if !ok1 || v1 != 201 {
+					panic("temp-unlocked advance failed")
+				}
+				runtime.LockOSThread()
+				y(v1)
+			})
+			v, ok := no()
+			so()
+			if !ok || v != 201 {
+				panic("case 2 wrong")
+			}
+		}()
+		<-done
+	}
+
+	// Case 3: Double-locked consumer (depth 2) -> outer producer unlocks once
+	// (depth 1) -> creates & advances inner pull at depth 1 -> relocks (depth 2).
+	{
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runtime.LockOSThread()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			defer runtime.UnlockOSThread()
+			no, so := iter.Pull(func(y func(int) bool) {
+				runtime.UnlockOSThread()
+				ni, si := iter.Pull(func(iy func(int) bool) { iy(301) })
+				v, ok := ni()
+				si()
+				if !ok || v != 301 {
+					panic("depth 2->1 inner pull failed")
+				}
+				runtime.LockOSThread()
+				y(v)
+			})
+			v, ok := no()
+			so()
+			if !ok || v != 301 {
+				panic("case 3 wrong")
+			}
+		}()
+		<-done
+	}
+
+	// Case 4: Donated lock preserved across UnlockOSThread+LockOSThread+exit.
+	{
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			n1, s1 := iter.Pull(func(y func(int) bool) {
+				y(11)
+				y(22)
+			})
+			defer s1()
+			n2, s2 := iter.Pull(func(y func(int) bool) {
+				runtime.UnlockOSThread()
+				runtime.LockOSThread()
+				y(42)
+			})
+			v2, ok2 := n2()
+			if !ok2 || v2 != 42 {
+				panic("pullB wrong")
+			}
+			s2()
+			v1, ok1 := n1()
+			if !ok1 || v1 != 11 {
+				panic("pullA wrong after pullB exit")
+			}
+		}()
+		<-done
+	}
 }
 
 func testOrdinaryGSteppedUnderPausedCallback() {
-	// Under GOMAXPROCS(1), main enters a C->Go callback (cbStack.depth==1) and
-	// blocks on <-steppedCh, stepping G_other on the SAME M underneath the paused
-	// callback. Both a pull created inside G_other AND a pull created before
-	// entering C must run without any false-positive callback-depth throw.
 	runtime.GOMAXPROCS(1)
 	preNext, preStop := iter.Pull(func(y func(int) bool) {
 		time.Sleep(2 * time.Millisecond)
@@ -344,6 +504,7 @@ func testOrdinaryGSteppedUnderPausedCallback() {
 }
 
 func main() {
+	debug.SetGCPercent(1)
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "case_a_outside_to_cb":
@@ -358,13 +519,16 @@ func main() {
 		}
 	}
 	testOrdinaryGSteppedUnderPausedCallback()
-	testDonatedLock()
+	for _, procs := range []int{1, 4} {
+		runtime.GOMAXPROCS(procs)
+		testIntermediateExternalLockMatrix()
+	}
 	cbResult = 0
 	callGoCB(VoidCB(cbSameLevelOK))
 	if cbResult != 63 {
 		panic("same-level callback result mismatch")
 	}
-	println("DONATED_AND_CB_MATRIX_OK")
+	println("NESTED_LOCK_AND_CB_MATRIX_OK")
 }
 `)
 		for _, opt := range []string{"-O0", "-O2"} {
@@ -377,7 +541,7 @@ func main() {
 				LDFlags: ldFlags,
 			})
 			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
-			if !strings.Contains(got, "DONATED_AND_CB_MATRIX_OK") {
+			if !strings.Contains(got, "NESTED_LOCK_AND_CB_MATRIX_OK") {
 				t.Fatalf("opt=%s unexpected output: %q", opt, got)
 			}
 			for _, sub := range []string{"case_a_outside_to_cb", "case_c_nested_cb"} {

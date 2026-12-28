@@ -4,7 +4,11 @@ package runtime
 
 import "unsafe"
 
-// Hardware fault-to-panic error type, direct-defer recover() depth checks, and signal helpers.
+// Hardware fault-to-panic error type, direct-defer recover() frame depth
+// enforcement, and shared Unix signal redirection helpers.
+
+// errorAddressString represents a synchronous hardware memory fault panic
+// raised when runtime/debug.SetPanicOnFault(true) is enabled on a goroutine.
 var rtPanicOnFault bool
 
 type errorAddressString struct {
@@ -13,8 +17,14 @@ type errorAddressString struct {
 }
 
 func (e errorAddressString) RuntimeError() {}
-func (e errorAddressString) Error() string { return "runtime error: " + e.msg }
-func (e errorAddressString) Addr() uintptr { return e.addr }
+
+func (e errorAddressString) Error() string {
+	return "runtime error: " + e.msg
+}
+
+func (e errorAddressString) Addr() uintptr {
+	return e.addr
+}
 
 //go:linkname ehLLVMFrameAddress llvm.frameaddress.p0
 func ehLLVMFrameAddress(level int32) unsafe.Pointer
@@ -47,11 +57,15 @@ func ehRaiseFaultVal(ef efaceWord) {
 	ehPrintUncaughtAndExit(ex)
 }
 
-// rtPanicFault is the ucontext target for SIGSEGV/SIGBUS when panicOnFault is enabled.
+// rtPanicFault is the ucontext redirection target for synchronous SIGSEGV and
+// SIGBUS faults when the current goroutine has panicOnFault enabled.
 //
 //go:noinline
 func rtPanicFault(addr uintptr) {
-	var e any = errorAddressString{msg: "invalid memory address or nil pointer dereference", addr: addr}
+	var e any = errorAddressString{
+		msg:  "invalid memory address or nil pointer dereference",
+		addr: addr,
+	}
 	ehRaiseFaultVal(*(*efaceWord)(unsafe.Pointer(&e)))
 }
 
@@ -523,7 +537,11 @@ func ehIsTransparentWrapper(wName *byte, wn int, cName *byte, cn int) bool {
 	return false
 }
 
-// ehFrameSymCStr resolves f.ip symbol name, preferring .llgo_pcln over dladdr.
+// ehFrameSymCStr resolves the symbol name for f.ip, preferring .llgo_pcln
+// (which has exact [fnAddr, fnAddr+fnSize) bounds and survives -s -w stripping).
+// On Darwin it falls back to dladdr via ehSymbolCStr; on Linux ehSymbolCStr is
+// a zero-libc stub returning nil, so recover frame-depth classification relies
+// on .llgo_pcln names being present.
 func ehFrameSymCStr(f ehRecoverFrame) (*byte, int) {
 	qpc := f.ip
 	if qpc > 1 {
@@ -536,7 +554,8 @@ func ehFrameSymCStr(f ehRecoverFrame) (*byte, int) {
 	return p, ehCStrLen(p)
 }
 
-// ehStepFP advances one frame upward along the FP chain within [sp, stopFP].
+// ehStepFP advances one frame upward along the frame-pointer chain, staying
+// strictly within [sp, stopFP].
 //
 //go:nosplit
 func ehStepFP(curFP, sp, stopFP uintptr) (ehRecoverFrame, bool) {
@@ -563,53 +582,14 @@ func ehIsTransparentFrame(f ehRecoverFrame, cName *byte, cn int) (bool, *byte, i
 	return ehIsTransparentWrapper(wn, wl, cName, cn), wn, wl
 }
 
-func ehIsCoroDeferUnwindPC(pc uintptr) bool {
-	if pc == 0 {
-		return false
-	}
-	p, n := ehFrameSymCStr(ehRecoverFrame{ip: pc})
-	return ehIsCoroDeferUnwindName(p, n)
-}
-
-func ehMarkReplacedDeferUnwindSlots(ownerFrame ehRecoverFrame, slot *llgoEHSlot, sp uintptr) {
-	if slot == nil || slot.prevSlot == nil {
-		return
-	}
-	if (slot.flags & ehSlotPanicDeferResume) != 0 {
-		ehMarkReplacedPanicDeferSlots(slot)
-		return
-	}
-	if on, ol := ehFrameSymCStr(ownerFrame); !ehIsCoroDeferUnwindName(on, ol) {
-		return
-	}
-	const ptrSz = unsafe.Sizeof(uintptr(0))
-	curSlot, curFrame := slot.prevSlot, ownerFrame
-	for steps := 0; steps < ehMaxRecoverSteps && curSlot != nil; steps++ {
-		walkStop := curSlot.ownerFP
-		if walkStop <= curFrame.fp || walkStop-sp > ehMaxFPDelta || (walkStop&(ptrSz-1)) != 0 {
-			return
-		}
-		next, ok := ehStepFP(curFrame.fp, sp, walkStop)
-		if !ok {
-			return
-		}
-		curFrame = next
-		if curFrame.fp == curSlot.ownerFP {
-			if curSlot.goexitActive != 0 || (curSlot.ex != nil && curSlot.ex.isGoexit != 0) {
-				return
-			}
-			if curSlot.ex != nil {
-				curSlot.ex.recovered = 1
-			}
-			curSlot = curSlot.prevSlot
-		}
-		if fn, fl := ehFrameSymCStr(curFrame); !ehIsCoroDeferUnwindName(fn, fl) {
-			return
-		}
-	}
-}
-
-// ehRecoverDirect implements Go's direct-defer recover() semantics using FP walks.
+// ehRecoverDirect implements Go's direct-defer recover() semantics:
+// recover() returns the active panic value if and only if it is called directly
+// by a deferred function of the panicking frame (passing only through
+// compiler-synthesized defer/method/reflect dispatch wrappers).
+//
+// Walking the frame-pointer chain (maintained on every function via
+// "frame-pointer"="all") works uniformly for both uwtable and nounwind
+// functions without DWARF FDE lookups or dynamic allocations.
 //
 //go:noinline
 func ehRecoverDirect() any {
@@ -702,14 +682,10 @@ func ehRecoverDirect() any {
 			}
 			if fr.fp == slot.ownerFP {
 				ex.recovered = 1
-				ehMarkReplacedDeferUnwindSlots(fr, slot, sp)
 				return *(*any)(unsafe.Pointer(&ex.panicVal))
 			}
 			var transparent bool
 			transparent, prevName, prevLen = ehIsTransparentFrame(fr, prevName, prevLen)
-			if !transparent && (slot.flags&ehSlotPanicDeferResume) != 0 && ehCStrEquals(prevName, prevLen, "runtime.rtCallResume") {
-				transparent = true
-			}
 			if !transparent {
 				return nil
 			}
@@ -731,14 +707,10 @@ func ehRecoverDirect() any {
 		}
 		if fr.fp == slot.ownerFP {
 			ex.recovered = 1
-			ehMarkReplacedDeferUnwindSlots(fr, slot, sp)
 			return *(*any)(unsafe.Pointer(&ex.panicVal))
 		}
 		var transparent bool
 		transparent, prevName, prevLen = ehIsTransparentFrame(fr, prevName, prevLen)
-		if !transparent && (slot.flags&ehSlotPanicDeferResume) != 0 && ehCStrEquals(prevName, prevLen, "runtime.rtCallResume") {
-			transparent = true
-		}
 		if !transparent {
 			return nil
 		}

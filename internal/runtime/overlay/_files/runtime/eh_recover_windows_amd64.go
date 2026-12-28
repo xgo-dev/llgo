@@ -402,42 +402,6 @@ func ehWinFindSlotFrame(st *ehWinRecoverState, startIdx int, slot *llgoEHSlot) i
 	return -1
 }
 
-func ehIsCoroDeferUnwindPC(pc uintptr) bool {
-	if pc == 0 {
-		return false
-	}
-	p, n := ehWinFrameSym(ehWinRecoverFrame{ip: pc})
-	return ehWinIsCoroDeferUnwind(p, n)
-}
-
-func ehWinMarkReplacedDeferUnwindSlots(st *ehWinRecoverState, ownerIdx int, slot *llgoEHSlot) {
-	if slot == nil || slot.prevSlot == nil || ownerIdx < 0 || ownerIdx >= st.count {
-		return
-	}
-	if (slot.flags & ehSlotPanicDeferResume) != 0 {
-		ehMarkReplacedPanicDeferSlots(slot)
-		return
-	}
-	if on, ol := ehWinFrameSym(*ehWinRecoverFrameAt(st, ownerIdx)); !ehWinIsCoroDeferUnwind(on, ol) {
-		return
-	}
-	curSlot := slot.prevSlot
-	for k := ownerIdx + 1; k < st.count && curSlot != nil; k++ {
-		if ehWinFindSlotFrame(st, ownerIdx, curSlot) == k {
-			if curSlot.goexitActive != 0 || (curSlot.ex != nil && curSlot.ex.isGoexit != 0) {
-				return
-			}
-			if curSlot.ex != nil {
-				curSlot.ex.recovered = 1
-			}
-			curSlot = curSlot.prevSlot
-		}
-		if fn, fl := ehWinFrameSym(*ehWinRecoverFrameAt(st, k)); !ehWinIsCoroDeferUnwind(fn, fl) {
-			return
-		}
-	}
-}
-
 //go:noinline
 func ehWinRecoverDirect() any {
 	mp := gTLS.m
@@ -446,10 +410,8 @@ func ehWinRecoverDirect() any {
 	}
 	slot := (*llgoEHSlot)(mp.ehSlot)
 	stopFP := slot.ownerFP
-	for s, n := slot.prevSlot, 0; s != nil && n < 8; s, n = s.prevSlot, n+1 {
-		if s.ownerFP > stopFP {
-			stopFP = s.ownerFP
-		}
+	if slot.prevSlot != nil && slot.prevSlot.ownerFP > stopFP {
+		stopFP = slot.prevSlot.ownerFP
 	}
 	if stopFP == 0 {
 		return nil
@@ -536,14 +498,12 @@ func ehWinRecoverDirect() any {
 		for k := hostIdx + 1; k < ownerIdx; k++ {
 			kf := *ehWinRecoverFrameAt(&st, k)
 			kn, kl := ehWinFrameSym(kf)
-			isResumeCall := (slot.flags&ehSlotPanicDeferResume) != 0 && ehWinEquals(kn, kl, "runtime.rtCallResume")
-			if !rtPCLNIsWrapperPC(kf.ip) && !ehWinIsTransparent(kn, kl, prevName, prevLen) && !isResumeCall {
+			if !rtPCLNIsWrapperPC(kf.ip) && !ehWinIsTransparent(kn, kl, prevName, prevLen) {
 				return nil
 			}
 			prevName, prevLen = kn, kl
 		}
 		ex.recovered = 1
-		ehWinMarkReplacedDeferUnwindSlots(&st, ownerIdx, slot)
 		return *(*any)(unsafe.Pointer(&ex.panicVal))
 	}
 
@@ -559,13 +519,11 @@ func ehWinRecoverDirect() any {
 	for k := callerIdx + 1; k < ownerIdx; k++ {
 		kf := *ehWinRecoverFrameAt(&st, k)
 		kn, kl := ehWinFrameSym(kf)
-		isResumeCall := (slot.flags&ehSlotPanicDeferResume) != 0 && ehWinEquals(kn, kl, "runtime.rtCallResume")
-		if !rtPCLNIsWrapperPC(kf.ip) && !ehWinIsTransparent(kn, kl, prevName, prevLen) && !isResumeCall {
+		if !rtPCLNIsWrapperPC(kf.ip) && !ehWinIsTransparent(kn, kl, prevName, prevLen) {
 			return nil
 		}
 		prevName, prevLen = kn, kl
 	}
 	ex.recovered = 1
-	ehWinMarkReplacedDeferUnwindSlots(&st, ownerIdx, slot)
 	return *(*any)(unsafe.Pointer(&ex.panicVal))
 }

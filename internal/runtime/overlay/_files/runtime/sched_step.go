@@ -395,12 +395,15 @@ func rtStepG(gp *g) {
 	prevG, prevGC, prevClosureCtx, prevActive := t.curG, t.gcFrame, t.closureCtx, mp.activeLoop
 	var prevEHPanic, prevEHSlot unsafe.Pointer
 	var prevSavedGC *shadowFrame
+	var prevLockedThread int32
 	if prevG != nil {
 		prevEHPanic, prevEHSlot = ehSaveAndClear()
 		// Anchor the suspended caller's live shadow stack on prevG.gcFrame so
 		// any GC cycle triggered while gp runs still scans prevG's full stack.
 		prevSavedGC = (*g)(prevG).gcFrame
 		(*g)(prevG).gcFrame = prevGC
+		prevLockedThread = mp.lockedThread
+		mp.lockedThread = int32(gp.lockedCount)
 	} else {
 		_, _ = ehSaveAndClear()
 	}
@@ -518,6 +521,7 @@ func rtStepG(gp *g) {
 	}
 	mp.activeLoop = prevActive
 	if prevG != nil {
+		mp.lockedThread = prevLockedThread
 		(*g)(prevG).gcFrame = prevSavedGC
 		t.curG, t.gcFrame, t.closureCtx = prevG, prevGC, prevClosureCtx
 		ehRestore(prevEHPanic, prevEHSlot)

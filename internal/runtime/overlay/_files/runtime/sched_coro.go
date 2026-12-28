@@ -543,10 +543,12 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 	prevG, prevGC, prevClosureCtx, prevActive := t.curG, t.gcFrame, t.closureCtx, mp.activeLoop
 	var prevEHPanic, prevEHSlot unsafe.Pointer
 	var prevSavedGC *shadowFrame
+	var prevLockedThread int32
 	if prevG != nil {
 		prevEHPanic, prevEHSlot = ehSaveAndClear()
 		prevSavedGC = (*g)(prevG).gcFrame
 		(*g)(prevG).gcFrame = prevGC
+		prevLockedThread = mp.lockedThread
 	} else {
 		_, _ = ehSaveAndClear()
 	}
@@ -570,6 +572,9 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 	mp.pendingUnwindEx = nil
 
 	for hops := 0; hops < rtCoroChainMaxHops; hops++ {
+		if prevG != nil {
+			mp.lockedThread = int32(gp.lockedCount)
+		}
 		t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
 		gp.m, gp.status, gp.parkState = mp, gRunning, gParkNone
 		if fl := gp.flags; (fl & gFlagParked) != 0 {
@@ -694,6 +699,7 @@ doneChain:
 	}
 	mp.activeLoop = prevActive
 	if prevG != nil {
+		mp.lockedThread = prevLockedThread
 		(*g)(prevG).gcFrame = prevSavedGC
 		t.curG, t.gcFrame, t.closureCtx = prevG, prevGC, prevClosureCtx
 		ehRestore(prevEHPanic, prevEHSlot)

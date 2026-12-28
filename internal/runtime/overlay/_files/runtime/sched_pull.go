@@ -51,6 +51,7 @@ type coro struct {
 	fn             func(*coro)
 	gp             *g
 	caller         *g
+	logicalRoot    *g // O(1) active logical root goroutine (updated dynamically per step, nil when idle)
 	lockM          *mState
 	lockInt        uintptr
 	lockThread     int32
@@ -67,12 +68,11 @@ type coroSwitchWaitFrame struct {
 
 //go:nosplit
 func rtCoroLogicalRootG(gp *g) *g {
-	for steps := 0; steps < 64 && gp != nil && gp.isCoro; steps++ {
-		c := (*rtGAlloc)(unsafe.Pointer(gp)).coroOwner
-		if c == nil || c.caller == nil {
-			break
-		}
-		gp = c.caller
+	if gp == nil || !gp.isCoro {
+		return gp
+	}
+	if c := (*rtGAlloc)(unsafe.Pointer(gp)).coroOwner; c != nil && c.logicalRoot != nil {
+		return c.logicalRoot
 	}
 	return gp
 }
@@ -105,14 +105,14 @@ func rtCoroThreadLockState(mp *mState, cur *g) (lockM *mState, lockExt int32, lo
 	}
 	rootG := rtCoroLogicalRootG(cur)
 	cbDepth := rtCoroCallbackDepth(mp, rootG)
-	extHeld := rootG.lockedCount != 0 || cur.lockedCount != 0
 	if rootG.role == gRoleForeignExt && cbDepth == 0 {
 		cbDepth = 1
 	}
-	if !extHeld && cbDepth == 0 {
+	lockExt = mp.lockedThread
+	if lockExt == 0 && cbDepth == 0 {
 		return nil, 0, 0
 	}
-	return mp, mp.lockedThread, cbDepth
+	return mp, lockExt, cbDepth
 }
 
 //go:nosplit
@@ -268,6 +268,7 @@ func rtCoroRunResume(mp *mState, t *tlsState, gp *g) {
 //go:nosplit
 func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 	c.caller = caller
+	c.logicalRoot = rtCoroLogicalRootG(caller)
 	c.switched = false
 	rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
 	prevG := t.curG
@@ -387,6 +388,7 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 		doneGP.lockedCount = 0
 		rtFreeGOnM(mp, doneGP)
 	}
+	c.logicalRoot = nil
 }
 
 // rtCoroDrive drives c until c.gp either finishes or executes an explicit
@@ -400,10 +402,14 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 func rtCoroDrive(c *coro, caller *g, mp *mState, t *tlsState) int32 {
 	for {
 		if c.done || c.gp == nil {
+			c.caller = nil
+			c.logicalRoot = nil
 			return coroDone
 		}
 		rtCoroStepOnce(mp, t, c, caller)
 		if c.done || c.switched || c.gp == nil {
+			c.caller = nil
+			c.logicalRoot = nil
 			return coroDone
 		}
 		gp := c.gp

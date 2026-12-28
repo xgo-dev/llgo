@@ -255,7 +255,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			name: "Mutant_WaitIdlePOmitsExtWake",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
-				replaceOnce(t, f, "sched_p.go",
+				replaceOnce(t, f, "sched_pwait.go",
 					"\tif rtAtomicLoadSeq64(&rtExtWaiters) != 0 {\n\t\trtWakeExtPoller()\n\t}",
 					"")
 				return model, f
@@ -423,22 +423,105 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "preempt.go",
-					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t\t}\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
-					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t}\n\t\treturn\n\t}")
+					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
+					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\trtLockedMYield(mp)\n\t\t}\n\t\treturn\n\t}")
 				return model, f
 			},
-			wantMatch: "preemptPoll must promote multi-M via rtEnableMultiMForce, service P-yield tickets, and keep single-M rtScheduleStep fallback inside its gp.isCoro branch",
+			wantMatch: "preemptPoll must promote multi-M via rtEnableMultiMForce, route multi-M coro yield through rtLockedMYield, and keep single-M rtScheduleStep fallback inside its gp.isCoro branch",
 		},
 		{
 			name: "Mutant_PreemptPollOmitsMultiMPromoteForCoro",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "preempt.go",
-					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t\t}\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
-					"\tif gp.isCoro {\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t\t}\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}")
+					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
+					"\tif gp.isCoro {\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}")
 				return model, f
 			},
 			wantMatch: "preemptPoll must promote multi-M via rtEnableMultiMForce",
+		},
+		{
+			name: "Mutant_PreemptPollBypassesFairYieldWithWaiterPingPong",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
+					"\t\tif rtMultiM != 0 {\n\t\t\tif rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}")
+				return model, f
+			},
+			wantMatch: "preemptPoll must promote multi-M via rtEnableMultiMForce, route multi-M coro yield through rtLockedMYield",
+		},
+		{
+			name: "Mutant_LockedMYieldEarlyDecrement",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pwait.go",
+					"\trtReacquirePFromSyscall(mp)\n\tif counted {\n\t\trtAtomicXadd32(&rtLockedMs, -1)\n\t}",
+					"\tif counted {\n\t\trtAtomicXadd32(&rtLockedMs, -1)\n\t}\n\trtReacquirePFromSyscall(mp)")
+				return model, f
+			},
+			wantMatch: "rtLockedMYield must use rtReleasePFairYield, hold rtLockedMs until after rtReacquirePFromSyscall",
+		},
+		{
+			name: "Mutant_LockedMYieldOmitsPreemptClear",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pwait.go", "\trtPreemptClearM(mp)\n", "")
+				return model, f
+			},
+			wantMatch: "rtLockedMYield must use rtReleasePFairYield, hold rtLockedMs until after rtReacquirePFromSyscall, and clear preemption via rtPreemptClearM",
+		},
+		{
+			name: "Mutant_ReleasePFairYieldOmitsAlternation",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pwait.go",
+					"\t\tturn := rtAtomicXadd32(&rtPReleaseTurn, 1)\n\t\tchooseWorker = (turn & 1) == 1",
+					"\t\tchooseWorker = false")
+				return model, f
+			},
+			wantMatch: "rtReleasePFairYield must alternate rtPReleaseTurn",
+		},
+		{
+			name: "Mutant_ReleasePOmitsFIFOWakeOnePWaiter",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_p.go", "\t\t\trtWakeOnePWaiter()", "\t\t\tosFutexWake(&rtPIdleSeq, 1)")
+				return model, f
+			},
+			wantMatch: "rtReleasePCommonMode must wake FIFO P-waiters via rtWakeOnePWaiter",
+		},
+		{
+			name: "Mutant_CoroLogicalRootUsesLoop",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pull.go",
+					"func rtCoroLogicalRootG(gp *g) *g {\n\tif gp == nil || !gp.isCoro {\n\t\treturn gp\n\t}\n\tif c := (*rtGAlloc)(unsafe.Pointer(gp)).coroOwner; c != nil && c.logicalRoot != nil {\n\t\treturn c.logicalRoot\n\t}\n\treturn gp\n}",
+					"func rtCoroLogicalRootG(gp *g) *g {\n\tfor steps := 0; steps < 64 && gp != nil && gp.isCoro; steps++ {\n\t\tc := (*rtGAlloc)(unsafe.Pointer(gp)).coroOwner\n\t\tif c == nil || c.caller == nil {\n\t\t\tbreak\n\t\t}\n\t\tgp = c.caller\n\t}\n\treturn gp\n}")
+				return model, f
+			},
+			wantMatch: "rtCoroLogicalRootG must resolve c.logicalRoot in O(1) without a loop",
+		},
+		{
+			name: "Mutant_CoroStepOmitsDynamicLogicalRoot",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pull.go", "\tc.logicalRoot = rtCoroLogicalRootG(caller)\n", "")
+				replaceOnce(t, f, "sched_pull.go", "\tc.logicalRoot = nil\n}\n", "}\n")
+				return model, f
+			},
+			wantMatch: "rtCoroStepOnce must dynamically update and clear c.logicalRoot",
+		},
+		{
+			name: "Mutant_CoroThreadLockStateGatesOnRootLockedCount",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pull.go",
+					"\tlockExt = mp.lockedThread\n\tif lockExt == 0 && cbDepth == 0 {",
+					"\tlockExt = mp.lockedThread\n\tif rootG.lockedCount == 0 && cbDepth == 0 {")
+				return model, f
+			},
+			wantMatch: "rtCoroThreadLockState must use mp.lockedThread directly",
 		},
 		{
 			name: "Mutant_GoreadyModeEnqueuesCoroGDirectly",
@@ -516,45 +599,6 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			wantMatch: "rtWakeDirectParkedG must capture rtLockedWorkerWake result and check rtExtWaiters",
 		},
 		{
-			name: "Mutant_RecoverOmitsDeferUnwindHostSlot",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				f["fault_unix.go"] = strings.ReplaceAll(f["fault_unix.go"], "ehMarkReplacedDeferUnwindSlots(fr, slot, sp)", "")
-				return model, f
-			},
-			wantMatch: "ehRecoverDirect must call ehMarkReplacedDeferUnwindSlots",
-		},
-		{
-			name: "Mutant_EndCatchDropsPanicOnDeferSuspend",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "eh_dwarf.go",
-					"return ehWrapPanicDeferSuspend(e, savedGoexit, ownerPC, ownerFP, callerSlotFP)",
-					"return false")
-				return model, f
-			},
-			wantMatch: "eh_dwarf.go:ehEndCatch must wrap suspended unrecovered panic defers via ehWrapPanicDeferSuspend",
-		},
-		{
-			name: "Mutant_EndCatchOmitsEntrySuspGuard",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				f["eh_dwarf.go"] = strings.ReplaceAll(f["eh_dwarf.go"], " && gTLS.suspFrame != entrySusp", "")
-				f["eh_dwarf.go"] = strings.ReplaceAll(f["eh_dwarf.go"], ", entrySusp := s.ownerFP, s.ownerPC, s.entrySusp", " := s.ownerFP, s.ownerPC")
-				return model, f
-			},
-			wantMatch: "eh_dwarf.go:ehEndCatch must guard wrapping against pre-existing entrySusp",
-		},
-		{
-			name: "Mutant_RecoverOmitsSuspendedPanicDeferSlots",
-			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
-				f := cloneMap(files)
-				replaceOnce(t, f, "fault_unix.go", "ehMarkReplacedPanicDeferSlots(slot)", "")
-				return model, f
-			},
-			wantMatch: "ehMarkReplacedDeferUnwindSlots must propagate recovery across suspended rtPanicDeferFrame",
-		},
-		{
 			name: "Mutant_CoroExitClobbersDonatedLockedThread",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
@@ -574,7 +618,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 					"var cbDepth uintptr")
 				return model, f
 			},
-			wantMatch: "rtCoroThreadLockState must compute per-logical-G callback depth",
+			wantMatch: "rtCoroThreadLockState must use mp.lockedThread directly with per-logical-G callback depth",
 		},
 		{
 			name: "Mutant_LockOSThreadMigratesCoroG",

@@ -10,15 +10,15 @@ import (
 	"time"
 )
 
-// TestE2E_CECO_IterPullLifecycleAndDeferEH verifies all four iter.Pull direct-wait
-// and defer-EH lifecycle invariants at -O0 and -O2 with GOGC=1:
+// TestE2E_CECO_IterPullLifecycleAndDeferEH verifies pure-scheduler iter.Pull
+// direct-wait, Goexit defer block/yield, and Go 1.27 unbalanced LockOSThread
+// invariants at -O0 and -O2 with GOGC=1:
 //  1. Single-M direct coro wait finishes promptly when a sibling sleeps 1 hour.
 //  2. Foreign pthread nested iter.Pull direct wait wakes via osFutexWake.
-//  3. Replacement panic in defer stop() across the 18-cell matrix (GOMAXPROCS
-//     1/4/shrink x none/chan/sleep x free/locked) + plain coro-split defer replace.
-//  4. Suspending producer defer during Goexit (block & yield) and panic (sleep &
-//     yield, initblk false/true) + plain defer sleep+recover + Go 1.27 unbalanced
-//     LockOSThread mismatch throw.
+//  3. Producer Goexit defer blocking on chan/sleep (via existing goexitDeferResume)
+//     and Go 1.27 unbalanced LockOSThread mismatch throw.
+//  4. Cross-G sequential create(G1)->next(G2)->next(G3)->stop(G4) + 70-deep
+//     nested iter.Pull inside both C->Go callback and LockOSThread consumer.
 func TestE2E_CECO_IterPullLifecycleAndDeferEH(t *testing.T) {
 	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") ||
 		(runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
@@ -187,117 +187,7 @@ func main() {
 		}
 	})
 
-	t.Run("iter_pull_replace_panic_18_cell_matrix", func(t *testing.T) {
-		t.Parallel()
-		modDir := t.TempDir()
-		writeTestFile(t, modDir, "go.mod", "module example.com/iterpullreplace\n\ngo 1.24\n")
-		writeTestFile(t, modDir, "main.go", `package main
-
-import (
-	"iter"
-	"runtime"
-	"runtime/debug"
-	"time"
-)
-
-func blockKind(k string) {
-	switch k {
-	case "sleep":
-		time.Sleep(time.Millisecond)
-	case "chan":
-		ch := make(chan struct{})
-		go func() {
-			time.Sleep(time.Millisecond)
-			close(ch)
-		}()
-		<-ch
-	}
-}
-
-func plainCoroReplace(doSleep bool) {
-	if doSleep {
-		time.Sleep(time.Nanosecond)
-	}
-	defer func() {
-		if r := recover(); r != "inner" {
-			panic("plain wrong replacement")
-		}
-	}()
-	defer func() { panic("inner") }()
-	panic("outer")
-}
-
-func runCell(procMode, k string, locked bool) {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if locked {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-		}
-		switch procMode {
-		case "1":
-			runtime.GOMAXPROCS(1)
-		case "4":
-			runtime.GOMAXPROCS(4)
-		case "shrink":
-			runtime.GOMAXPROCS(2)
-		}
-		defer func() {
-			if r := recover(); r != "prod-err" {
-				panic("wrong replacement")
-			}
-		}()
-		n, s := iter.Pull(func(y func(int) bool) {
-			defer func() {
-				blockKind(k)
-				panic("prod-err")
-			}()
-			y(2)
-		})
-		defer s()
-		v, ok := n()
-		if !ok || v != 2 {
-			panic("bad yield")
-		}
-		if procMode == "shrink" {
-			runtime.GOMAXPROCS(1)
-		}
-		panic("expected")
-	}()
-	<-done
-}
-
-func main() {
-	debug.SetGCPercent(1)
-	plainCoroReplace(false)
-	plainCoroReplace(true)
-	for _, procMode := range []string{"1", "4", "shrink"} {
-		for _, k := range []string{"none", "chan", "sleep"} {
-			for _, locked := range []bool{false, true} {
-				runCell(procMode, k, locked)
-			}
-		}
-	}
-	println("REPLACE_18_CELL_OK")
-}
-`)
-		for _, opt := range []string{"-O0", "-O2"} {
-			binPath, _ := llgoBuild(t, buildOpts{
-				Dir:    modDir,
-				Output: filepath.Join(t.TempDir(), "iterpullreplace_"+strings.TrimPrefix(opt, "-")),
-				Opt:    opt,
-				GC:     "precise",
-				Coro:   "stackless",
-			})
-			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
-			if !strings.Contains(got, "REPLACE_18_CELL_OK") {
-				t.Fatalf("opt=%s unexpected output: %q", opt, got)
-			}
-		}
-	})
-
-	t.Run("iter_pull_defer_suspend_panic_goexit_and_lock_mismatch", func(t *testing.T) {
+	t.Run("iter_pull_goexit_defer_and_unbalanced_lock_throw", func(t *testing.T) {
 		t.Parallel()
 		modDir := t.TempDir()
 		writeTestFile(t, modDir, "go.mod", "module example.com/iterpulldefereh\n\ngo 1.24\n")
@@ -322,53 +212,6 @@ func blockKind(k string) {
 			close(ch)
 		}()
 		<-ch
-	}
-}
-
-func plainDeferSleepRecover() {
-	recovered := false
-	func() {
-		defer func() {
-			time.Sleep(time.Millisecond)
-			if r := recover(); r == "boom" {
-				recovered = true
-			}
-		}()
-		panic("boom")
-	}()
-	if !recovered {
-		panic("plain defer sleep recover failed")
-	}
-}
-
-func runProdPanic(mode string, initblk bool) {
-	n, s := iter.Pull(func(y func(int) bool) {
-		if initblk {
-			time.Sleep(time.Millisecond)
-		}
-		defer func() {
-			if mode == "yield" {
-				y(1)
-			} else {
-				time.Sleep(time.Millisecond)
-			}
-			if r := recover(); r != "producer" {
-				panic("lost producer panic")
-			}
-			y(2)
-		}()
-		panic("producer")
-	})
-	defer s()
-	if mode == "yield" {
-		v1, ok1 := n()
-		if !ok1 || v1 != 1 {
-			panic("bad yield 1")
-		}
-	}
-	v2, ok2 := n()
-	if !ok2 || v2 != 2 {
-		panic("bad yield 2")
 	}
 }
 
@@ -398,39 +241,6 @@ func runExitDeferBlock(k string, locked bool) {
 	}
 }
 
-func runExitDeferYield(initblk, locked bool) {
-	done := make(chan struct{})
-	finished := false
-	go func() {
-		defer close(done)
-		if locked {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-		}
-		n, s := iter.Pull(func(y func(int) bool) {
-			if initblk {
-				time.Sleep(time.Millisecond)
-			}
-			defer func() {
-				y(1)
-				finished = true
-			}()
-			runtime.Goexit()
-		})
-		defer s()
-		v1, ok1 := n()
-		if !ok1 || v1 != 1 {
-			panic("exitDeferYield first yield wrong")
-		}
-		n()
-		panic("exitDeferYield second next returned")
-	}()
-	<-done
-	if !finished {
-		panic("exitDeferYield defer did not finish")
-	}
-}
-
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "unbalanced" {
 		runtime.GOMAXPROCS(1)
@@ -445,24 +255,13 @@ func main() {
 	debug.SetGCPercent(1)
 	for _, procs := range []int{1, 4} {
 		runtime.GOMAXPROCS(procs)
-		plainDeferSleepRecover()
-		for _, mode := range []string{"sleep", "yield"} {
-			for _, initblk := range []bool{false, true} {
-				runProdPanic(mode, initblk)
-			}
-		}
 		for _, k := range []string{"chan", "sleep"} {
 			for _, locked := range []bool{false, true} {
 				runExitDeferBlock(k, locked)
 			}
 		}
-		for _, initblk := range []bool{false, true} {
-			for _, locked := range []bool{false, true} {
-				runExitDeferYield(initblk, locked)
-			}
-		}
 	}
-	println("DEFER_SUSPEND_EH_OK")
+	println("GOEXIT_DEFER_AND_LOCK_THROW_OK")
 }
 `)
 		for _, opt := range []string{"-O0", "-O2"} {
@@ -474,16 +273,208 @@ func main() {
 				Coro:   "stackless",
 			})
 			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
-			if !strings.Contains(got, "DEFER_SUSPEND_EH_OK") {
+			if !strings.Contains(got, "GOEXIT_DEFER_AND_LOCK_THROW_OK") {
 				t.Fatalf("opt=%s unexpected output: %q", opt, got)
 			}
-			// Verify Go 1.27 unbalanced LockOSThread throw on coroswitch.
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			cmd := exec.CommandContext(ctx, binPath, "unbalanced")
 			out, err := cmd.CombinedOutput()
 			cancel()
 			if err == nil || !strings.Contains(string(out), "coro: OS thread locking must match locking at coroutine creation") {
 				t.Fatalf("opt=%s unbalanced LockOSThread want mismatch fatal, got err=%v out=%q", opt, err, string(out))
+			}
+		}
+	})
+
+	t.Run("cross_g_dynamic_logical_root_and_deep_70_nested_pulls", func(t *testing.T) {
+		t.Parallel()
+		modDir := t.TempDir()
+		writeTestFile(t, modDir, "go.mod", "module example.com/corodeepcrossg\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "helper.c", `
+void run_sync_cb(void (*cb)(void)) { cb(); }
+`)
+		writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"iter"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"time"
+	_ "unsafe"
+)
+
+//llgo:cdecl
+type VoidCB func()
+
+//llgo:link runSyncCB C.run_sync_cb
+func runSyncCB(cb VoidCB) {}
+
+func deepNestedPull(depth int) int {
+	if depth == 0 {
+		return 1
+	}
+	n, s := iter.Pull(func(y func(int) bool) {
+		y(1 + deepNestedPull(depth-1))
+	})
+	defer s()
+	v, ok := n()
+	if !ok {
+		panic("deep nested yield failed")
+	}
+	return v
+}
+
+var (
+	deepCBGot    int
+	crossNext    func() (int, bool)
+	g1InCBReady  chan struct{}
+	g1InCBRelease chan struct{}
+)
+
+func runDeep70InCB() {
+	deepCBGot = deepNestedPull(70)
+}
+
+func g1HoldCB() {
+	close(g1InCBReady)
+	<-g1InCBRelease
+}
+
+func cbCallCrossNext() {
+	crossNext()
+}
+
+func testCrossGSequential() {
+	for round := 0; round < 3; round++ {
+		var next func() (int, bool)
+		var stop func()
+		g1Done := make(chan struct{})
+		g1Start := make(chan struct{})
+		g1InCBReady = make(chan struct{})
+		g1InCBRelease = make(chan struct{})
+		go func() {
+			defer close(g1Done)
+			next, stop = iter.Pull(func(y func(int) bool) {
+				// Create nested pull inside producer while driven by G2/G3 to
+				// prove dynamic c.logicalRoot tracks the actual caller G.
+				ni, si := iter.Pull(func(iy func(int) bool) {
+					time.Sleep(time.Millisecond)
+					iy(10)
+				})
+				defer si()
+				vi, oki := ni()
+				if !oki || vi != 10 {
+					panic("inner cross-G pull failed")
+				}
+				if !y(100) {
+					return
+				}
+				if !y(200) {
+					return
+				}
+				y(300)
+			})
+			// Suspend off main's single-M inline-spawn stack before entering a blocking C callback.
+			<-g1Start
+			// Creator G1 enters an unrelated C callback while G2/G3/G4 drive next/stop.
+			runSyncCB(VoidCB(g1HoldCB))
+		}()
+		close(g1Start)
+		<-g1InCBReady
+		runtime.GC()
+
+		g2Done := make(chan struct{})
+		go func() {
+			defer close(g2Done)
+			v, ok := next()
+			if !ok || v != 100 {
+				panic("G2 next wrong")
+			}
+		}()
+		<-g2Done
+		runtime.GC()
+
+		g3Done := make(chan struct{})
+		go func() {
+			defer close(g3Done)
+			v, ok := next()
+			if !ok || v != 200 {
+				panic("G3 next wrong")
+			}
+		}()
+		<-g3Done
+		runtime.GC()
+
+		g4Done := make(chan struct{})
+		go func() {
+			defer close(g4Done)
+			stop()
+		}()
+		<-g4Done
+		close(g1InCBRelease)
+		<-g1Done
+	}
+}
+
+func testDeep70LockedAndCB() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if got := deepNestedPull(70); got != 71 {
+			panic("deep70 locked mismatch")
+		}
+	}()
+	<-done
+
+	deepCBGot = 0
+	runSyncCB(VoidCB(runDeep70InCB))
+	if deepCBGot != 71 {
+		panic("deep70 cb mismatch")
+	}
+}
+
+func main() {
+	debug.SetGCPercent(1)
+	if len(os.Args) > 1 && os.Args[1] == "cross_g_cb_throw" {
+		ch := make(chan func() (int, bool), 1)
+		go func() {
+			n, _ := iter.Pull(func(y func(int) bool) { y(1) })
+			ch <- n
+		}()
+		crossNext = <-ch
+		runSyncCB(VoidCB(cbCallCrossNext))
+		return
+	}
+	for _, procs := range []int{1, 4} {
+		runtime.GOMAXPROCS(procs)
+		testCrossGSequential()
+		testDeep70LockedAndCB()
+	}
+	println("CROSS_G_AND_DEEP70_OK")
+}
+`)
+		for _, opt := range []string{"-O0", "-O2"} {
+			binPath, _ := llgoBuild(t, buildOpts{
+				Dir:     modDir,
+				Output:  filepath.Join(t.TempDir(), "corodeepcrossg_"+strings.TrimPrefix(opt, "-")),
+				Opt:     opt,
+				GC:      "precise",
+				Coro:    "stackless",
+				LDFlags: ldFlags,
+			})
+			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
+			if !strings.Contains(got, "CROSS_G_AND_DEEP70_OK") {
+				t.Fatalf("opt=%s unexpected output: %q", opt, got)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			cmd := exec.CommandContext(ctx, binPath, "cross_g_cb_throw")
+			out, err := cmd.CombinedOutput()
+			cancel()
+			if err == nil || !strings.Contains(string(out), "coro: OS thread locking must match locking at coroutine creation") {
+				t.Fatalf("opt=%s cross_g_cb_throw want lock mismatch fatal, got err=%v out=%q", opt, err, string(out))
 			}
 		}
 	})

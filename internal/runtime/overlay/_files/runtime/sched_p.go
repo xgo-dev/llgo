@@ -150,6 +150,13 @@ func rtTryAcquirePSlot(idx int32) *pState {
 				}
 			}
 			rtAtomicOr64(&rtActivePMask, bit)
+			if rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) != 0 {
+				rtAtomicXadd32(&rtPWaitersSeq, 1)
+				if rtSchedStatsOn {
+					rtSchedStatIncFutexWake()
+				}
+				osFutexWake(&rtPWaitersSeq, 2)
+			}
 			if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 				rtSysmonWake()
 			}
@@ -224,14 +231,14 @@ func rtAttachP(mp *mState, pp *pState) {
 	rtSetMP(mp, pp)
 }
 
-// rtReleasePCommon releases pp to idle, drains retired Ps (id >= GOMAXPROCS)
-// to the global runqueue, updates rtActivePMask/rtRunningPMask, wakes any
-// syscall/main M waiting in rtPWaiters, and reports whether runnable work
+// rtReleasePCommonMode releases pp to idle, drains retired Ps (id >= GOMAXPROCS)
+// to the global runqueue, updates rtActivePMask/rtRunningPMask, optionally wakes
+// the oldest FIFO waiter in rtPWaiters, and reports whether runnable work
 // remains (calling rtWakeP directly when wakeOnWork is true).
 //
 //go:nosplit
 //go:nowritebarrierrec
-func rtReleasePCommon(mp *mState, pp *pState, clearHandoffs, wakeOnWork bool) bool {
+func rtReleasePCommonMode(mp *mState, pp *pState, clearHandoffs, wakeOnWork, wakePWaiters bool) bool {
 	if pp == nil {
 		return false
 	}
@@ -265,14 +272,10 @@ func rtReleasePCommon(mp *mState, pp *pState, clearHandoffs, wakeOnWork bool) bo
 		rtAtomicAnd64(&rtActivePMask, ^bit)
 	}
 	rtAtomicAnd64(&rtRunningPMask, ^bit)
-	if pid < np {
+	if wakePWaiters && pid < np {
 		rtAtomicFence()
 		if rtAtomicLoadSeq32(&rtPWaiters) > 0 {
-			rtAtomicXadd32(&rtPIdleSeq, 1)
-			if rtSchedStatsOn {
-				rtSchedStatIncFutexWake()
-			}
-			osFutexWake(&rtPIdleSeq, 1)
+			rtWakeOnePWaiter()
 		}
 	}
 	needWake := drained || hasWork ||
@@ -282,6 +285,12 @@ func rtReleasePCommon(mp *mState, pp *pState, clearHandoffs, wakeOnWork bool) bo
 		rtWakeP()
 	}
 	return needWake
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtReleasePCommon(mp *mState, pp *pState, clearHandoffs, wakeOnWork bool) bool {
+	return rtReleasePCommonMode(mp, pp, clearHandoffs, wakeOnWork, true)
 }
 
 //go:nosplit
@@ -337,77 +346,6 @@ func rtTryClaimPYieldTicket() bool {
 	}
 }
 
-// rtTryYieldPForWaiter yields mp's P when a P waiter posted a yield ticket.
-//
-//go:nosplit
-//go:nowritebarrier
-func rtTryYieldPForWaiter(mp *mState) bool {
-	if rtAtomicLoadRelaxed32(&rtPYieldTickets) == 0 || !rtTryClaimPYieldTicket() {
-		return false
-	}
-	wseq := rtAtomicLoad32(&rtPWaitersSeq)
-	rtReleasePIdle(mp)
-	if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtHasIdleP() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
-		prevPanic := mp.activePanic
-		if prevPanic == nil {
-			mp.activePanic = ehActivePanicPtr()
-		}
-		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-		rtAtomicFence()
-		if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtHasIdleP() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
-			osFutexWait(&rtPWaitersSeq, wseq, 250_000)
-		}
-		rtExitIdleM(mp)
-		mp.activePanic = prevPanic
-	} else {
-		osYield()
-	}
-	return true
-}
-
-// rtWaitForIdlePLoop blocks in mCStateIdle until a valid P (< GOMAXPROCS) is reserved.
-//
-//go:nosplit
-func rtWaitForIdlePLoop(prefer *pState) *pState {
-	rtAtomicXadd32(&rtPWaiters, 1)
-	rtEnsurePYieldTicket()
-	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
-		rtSysmonWake()
-	}
-	if rtAtomicLoadSeq64(&rtExtWaiters) != 0 {
-		rtWakeExtPoller()
-	}
-	var got *pState
-	for spins := 0; ; spins++ {
-		seq := rtAtomicLoad32(&rtPIdleSeq)
-		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-			stwSeq := rtAtomicLoad32(&gcSTWSeq)
-			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-				gcSTWWait(stwSeq)
-			}
-			continue
-		}
-		got = rtAcquireIdleP(prefer)
-		if got != nil {
-			break
-		}
-		if spins < 16 {
-			rtProcPause()
-		} else {
-			rtEnsurePYieldTicket()
-			osFutexWait(&rtPIdleSeq, seq, 250_000)
-		}
-	}
-	rtAtomicXadd32(&rtPWaiters, -1)
-	rtTrimPYieldTickets()
-	rtAtomicXadd32(&rtPWaitersSeq, 1)
-	if rtSchedStatsOn {
-		rtSchedStatIncFutexWake()
-	}
-	osFutexWake(&rtPWaitersSeq, 2)
-	return got
-}
-
 // rtReacquirePFromSyscall reacquires a P for an M in mCStateIdle / DetachedSTW,
 // returning in mCStateGo with a valid P (< GOMAXPROCS) whenever rtNeedsPForGo holds.
 //
@@ -434,7 +372,9 @@ func rtReacquirePFromSyscall(mp *mState) {
 			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 			continue
 		}
-		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
+			rtAtomicLoadRelaxed32(&rtPWaitCount) == 0 &&
+			rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) == 0 {
 			if pp := rtAcquireIdleP((*pState)(mp.oldP)); pp != nil {
 				// Keep mp.p == nil (pp reserved in rtRunningPMask) until
 				// rtExitIdleM transitions mp.cState to mCStateGo so sysmon
@@ -714,34 +654,4 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	rtReacquirePFromSyscall(mp)
 	rtClearSTWFrame(mp)
 	mp.activePanic = prevActivePanic
-}
-
-// rtLockedMYield releases mp's P for Gosched() without migrating a locked G.
-//
-//go:noinline
-//go:nosplit
-//go:nowritebarrier
-func rtLockedMYield(mp *mState) {
-	if mp == nil || rtMultiM == 0 {
-		osYield()
-		return
-	}
-	counted := mp.id >= 0
-	if counted {
-		rtAtomicXadd32(&rtLockedMs, 1)
-	}
-	if pp := rtClearMP(mp); pp != nil {
-		rtReleasePCommon(mp, pp, true, true)
-	}
-	prevPanic := mp.activePanic
-	if prevPanic == nil {
-		mp.activePanic = ehActivePanicPtr()
-	}
-	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-	osYield()
-	if counted {
-		rtAtomicXadd32(&rtLockedMs, -1)
-	}
-	rtReacquirePFromSyscall(mp)
-	mp.activePanic = prevPanic
 }

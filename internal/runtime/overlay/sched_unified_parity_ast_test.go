@@ -340,8 +340,9 @@ func hasForeignTLSGatePinSpan(fn *ast.FuncDecl, opFn, field, arg1 string) bool {
 }
 
 // coroPreemptBranchHasBothChecks verifies fn contains `if gp.isCoro { ... }`
-// whose body services both multi-M P-yield tickets (`rtTryYieldPForWaiter`)
-// and single-M cooperative scheduling (`rtScheduleStep`).
+// whose body promotes multi-M via rtEnableMultiMForce, routes multi-M yields
+// through unified fair rtLockedMYield (never bypassing runq via rtTryYieldPForWaiter),
+// and keeps the non-threaded rtScheduleStep fallback.
 func coroPreemptBranchHasBothChecks(fn *ast.FuncDecl) bool {
 	okBranch := false
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -349,7 +350,10 @@ func coroPreemptBranchHasBothChecks(fn *ast.FuncDecl) bool {
 		if !ok || !isSelector(ifs.Cond, "gp", "isCoro") {
 			return true
 		}
-		if astHasCall(ifs.Body, "rtEnableMultiMForce") && astHasCall(ifs.Body, "rtTryYieldPForWaiter") && astHasCall(ifs.Body, "rtScheduleStep") {
+		if astHasCall(ifs.Body, "rtEnableMultiMForce") &&
+			astHasCall(ifs.Body, "rtLockedMYield") &&
+			!astHasCall(ifs.Body, "rtTryYieldPForWaiter") &&
+			astHasCall(ifs.Body, "rtScheduleStep") {
 			okBranch = true
 			return false
 		}

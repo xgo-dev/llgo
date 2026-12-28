@@ -378,15 +378,11 @@ func rtPreemptCheck() bool {
 			rtEnableMultiMForce()
 		}
 		if rtMultiM != 0 {
-			if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
-				rtEnsurePForGo(mp)
-			} else {
-				if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-					rtTimersPoll(osNanotime())
-				}
-				rtLockedMYield(mp)
+			if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
+				rtTimersPoll(osNanotime())
 			}
-		} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {
+			rtLockedMYield(mp)
+		} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {
 			if rtPollWaiterCount() > 0 || rtTimerCount() > 0 {
 				mp.schedPollTicks |= 63
 			}
@@ -427,11 +423,7 @@ func rtPreemptCheck() bool {
 	if mp.id < 0 {
 		if rtMultiM != 0 && rtAtomicLoadPtr(&mp.p) != nil {
 			if rtNeedsPForGo(mp) {
-				if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
-					rtEnsurePForGo(mp)
-				} else {
-					rtLockedMYield(mp)
-				}
+				rtLockedMYield(mp)
 			} else {
 				rtReleasePIdle(mp)
 			}
@@ -470,11 +462,7 @@ func preemptPoll() {
 	if mp.id < 0 {
 		if rtMultiM != 0 && rtAtomicLoadPtr(&mp.p) != nil {
 			if rtNeedsPForGo(mp) {
-				if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
-					rtEnsurePForGo(mp)
-				} else {
-					rtLockedMYield(mp)
-				}
+				rtLockedMYield(mp)
 			} else {
 				rtReleasePIdle(mp)
 			}
@@ -486,15 +474,11 @@ func preemptPoll() {
 			rtEnableMultiMForce()
 		}
 		if rtMultiM != 0 {
-			if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
-				rtEnsurePForGo(mp)
-			} else {
-				if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-					rtTimersPoll(osNanotime())
-				}
-				rtLockedMYield(mp)
+			if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
+				rtTimersPoll(osNanotime())
 			}
-		} else if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {
+			rtLockedMYield(mp)
+		} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {
 			if rtPollWaiterCount() > 0 || rtTimerCount() > 0 {
 				mp.schedPollTicks |= 63
 			}

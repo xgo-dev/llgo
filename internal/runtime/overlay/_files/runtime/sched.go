@@ -173,16 +173,15 @@ const (
 	coroUnwind    int32 = 2
 
 	// CoroFrameHeader.Flags bits matching internal/coro/coro.go.
-	cframeFlagHasDefer      uint32  = 1 << 1
-	cframeFlagCursorOK      uint32  = 1 << 2
-	cframeFlagLeaf          uint32  = 1 << 3
-	cframeFlagLeafAux       uint32  = 1 << 4 // chanrecvGo: hasOk; netpoll: mode == 'w'
-	cframeLeafSizeShift             = 5
-	cframeLeafSizeMask      uint32  = 0x7F << cframeLeafSizeShift // 0..127 B inline elemSize
-	cframeFlagCursorBarrier uint32  = 1 << 12                     // rtAdvanceCursor must not skip past this frame
-	cframeRetSizeShift              = 16
-	cframeRetSizeMask       uint32  = 0xFFFF << cframeRetSizeShift
-	cframeRetBufBytes       uintptr = 64
+	cframeFlagHasDefer  uint32  = 1 << 1
+	cframeFlagCursorOK  uint32  = 1 << 2
+	cframeFlagLeaf      uint32  = 1 << 3
+	cframeFlagLeafAux   uint32  = 1 << 4 // chanrecvGo: hasOk; netpoll: mode == 'w'
+	cframeLeafSizeShift         = 5
+	cframeLeafSizeMask  uint32  = 0x7F << cframeLeafSizeShift // 0..127 B inline elemSize
+	cframeRetSizeShift          = 16
+	cframeRetSizeMask   uint32  = 0xFFFF << cframeRetSizeShift
+	cframeRetBufBytes   uintptr = 64
 
 	gIdle     uint8 = 0
 	gRunnable uint8 = 1
