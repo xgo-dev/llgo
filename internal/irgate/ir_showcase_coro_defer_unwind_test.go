@@ -445,6 +445,86 @@ func TestCoroDeferUnwindWin64SEHVerify(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, dir, "go.mod", "module example.com/corodeferunwindwin64\n\ngo 1.24\n")
 	writeTestFile(t, dir, "main.go", coroDeferUnwindShowcaseSrc)
+	writeTestFile(t, dir, "round3_win64.go", `package main
+
+import (
+	"runtime"
+	"sync"
+)
+
+func r3WinSeqOne(yield func(int) bool) { yield(1) }
+
+//go:noinline
+func r3NormalChildRangeDefer(ch <-chan struct{}, mu *sync.Mutex, log *[]string) {
+	for range r3WinSeqOne {
+		defer func() {
+			_ = recover()
+			mu.Lock()
+			*log = append(*log, "rec")
+			mu.Unlock()
+		}()
+		defer func() {
+			<-ch
+			panic("B")
+		}()
+	}
+}
+
+//go:noinline
+func r3PoppedHostResumedChainPanics(ch <-chan struct{}, mu *sync.Mutex, log *[]string) {
+	defer recover()
+	for range r3WinSeqOne {
+		defer func() {
+			_ = recover()
+			mu.Lock()
+			*log = append(*log, "rec")
+			mu.Unlock()
+		}()
+	}
+	defer func() {
+		<-ch
+		panic("B")
+	}()
+	panic("H")
+}
+
+var r3WinCallersPCs [16]uintptr
+
+//go:noinline
+func r3RangeCallersRec() {
+	_ = runtime.Callers(1, r3WinCallersPCs[:])
+	_ = recover()
+}
+
+//go:noinline
+func r3RangeCallersHost() {
+	for range r3WinSeqOne {
+		defer r3RangeCallersRec()
+	}
+	panic("callers")
+}
+
+//go:noinline
+func r3WinPinAndRound3Entry(ch <-chan struct{}) {
+	var p runtime.Pinner
+	buf := make([]byte, 64)
+	p.Pin(&buf[0])
+	defer p.Unpin()
+	var mu sync.Mutex
+	var log []string
+	if sink < -10 {
+		r3NormalChildRangeDefer(ch, &mu, &log)
+		r3PoppedHostResumedChainPanics(ch, &mu, &log)
+		r3RangeCallersHost()
+	}
+}
+
+func init() {
+	if sink < -100 {
+		r3WinPinAndRound3Entry(make(chan struct{}))
+	}
+}
+`)
 	arts, _, err := env.drv.InspectPackages(context.Background(), build.Config{
 		Dir:      dir,
 		Target:   winSpec,
@@ -468,11 +548,14 @@ func TestCoroDeferUnwindWin64SEHVerify(t *testing.T) {
 		"runtime.ehClearDeferChainWrapHost",
 		"runtime.ehSupersedePanicDeferChild",
 		"runtime.ehSupersedePanicDeferNative",
+		"runtime.ehDirectHostMatchesOwnerFP",
 		"runtime.panicDeferResume",
 		"runtime.goexitDeferResume",
 		"runtime.ehDrivePanicDeferChild",
 		"runtime.ehWinRecoverDirect",
 		"runtime.gorecoverDefer",
+		"runtime.gcPinEnsureCapacityLocked",
+		"runtime.gcPinFreeBufs",
 	} {
 		if !strings.Contains(rtIR, sym) {
 			t.Fatalf("Win64 runtime IR missing %s", sym)
@@ -484,6 +567,10 @@ func TestCoroDeferUnwindWin64SEHVerify(t *testing.T) {
 		"main.$deferChain$resumeUnwind",
 		"runtime.ehSupersedePanicDeferChild",
 		"runtime.ehSupersedePanicDeferNative",
+		"main.r3NormalChildRangeDefer",
+		"main.r3PoppedHostResumedChainPanics",
+		"main.r3RangeCallersHost",
+		"main.r3RangeCallersRec",
 	} {
 		if !strings.Contains(mainIR, sym) {
 			t.Fatalf("Win64 main IR missing %s", sym)
