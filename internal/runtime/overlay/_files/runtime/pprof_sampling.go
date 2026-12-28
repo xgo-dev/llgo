@@ -368,6 +368,7 @@ func gcMProfHashSlot(b uintptr) *int32 {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcMProfInitLocked() {
 	if gcMProfInited {
 		return
@@ -430,6 +431,7 @@ func gcMProfGrowBufLocked(cur unsafe.Pointer, length, curCap, curOSB, entrySz ui
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcMProfEnsureBucketCapLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 	var ptr unsafe.Pointer
 	ptr, oldBuf, gcMProfBucketCap, gcMProfBucketOSB, oldBytes = gcMProfGrowBufLocked(
@@ -439,6 +441,7 @@ func gcMProfEnsureBucketCapLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcMProfEnsureObjCapLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 	var ptr unsafe.Pointer
 	ptr, oldBuf, gcMProfObjCap, gcMProfObjOSB, oldBytes = gcMProfGrowBufLocked(
@@ -453,6 +456,7 @@ func gcMProfEnsureObjCapLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate int) {
 	if mp != nil {
 		mp.mprofRate = rate

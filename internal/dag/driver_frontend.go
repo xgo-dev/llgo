@@ -94,6 +94,7 @@ type preparedBuild struct {
 	l1ByPkg          map[string]*l1Entry
 	l2ByPkg          map[string]*l2Entry
 	transDepsByPkg   map[string][]string
+	planOpts         ipa.PlanOptions
 	facts            *ipa.ProgramFacts
 	reachableOrder   []string
 	ldSpec           build.LDFlagsSpec
@@ -444,7 +445,11 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		if err := runBoundedTasks(ctx, sched.maxWorkers, tasks); err != nil {
 			return nil, err
 		}
-		facts = ipa.Analyze(summaries, planOpts)
+		var ipaErr error
+		facts, ipaErr = ipa.AnalyzeChecked(summaries, planOpts)
+		if ipaErr != nil {
+			return nil, fmt.Errorf("dag: ipa verify: %w", ipaErr)
+		}
 		d.planCache.Put(planKey, facts)
 		saveDiskPlan(diskCache, planKey, facts)
 	}
@@ -467,6 +472,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		}
 	}
 
+	prep.planOpts = planOpts
 	prep.facts = facts
 	prep.reachableOrder = reachableOrder
 	if err := d.maybePruneRuntimeMemProfile(ctx, cfg, spec, prep, diskCache, effectiveTags, trace); err != nil {
@@ -714,35 +720,4 @@ func (d *Driver) loadExportGoIR(ctx context.Context, cfg build.Config, prep *pre
 		return p, nil
 	}
 	return d.materializeGoIR(ctx, cfg, prep, pkgPath, diskCache)
-}
-
-func (d *Driver) loadRawSummary(ctx context.Context, cfg build.Config, prep *preparedBuild, pkgPath string, diskCache *DiskCache) (*goir.RawSummary, error) {
-	l2 := prep.l2ByPkg[pkgPath]
-	if l2 == nil {
-		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)
-	}
-	l2.pkgMu.Lock()
-	rs := l2.rawSummary
-	l2.rawSummary = nil
-	l2.pkgMu.Unlock()
-	if rs != nil {
-		return rs, nil
-	}
-	if decoded, ok, err := decodeDiskL2Summary(diskCache, l2.l2Key); ok {
-		if err != nil {
-			return nil, fmt.Errorf("dag: decode raw summary %s: %w", pkgPath, err)
-		}
-		return decoded, nil
-	}
-	if _, err := d.materializeGoIR(ctx, cfg, prep, pkgPath, diskCache); err != nil {
-		return nil, err
-	}
-	l2.pkgMu.Lock()
-	rs = l2.rawSummary
-	l2.rawSummary = nil
-	l2.pkgMu.Unlock()
-	if rs == nil {
-		return nil, fmt.Errorf("dag: missing raw summary for %s", pkgPath)
-	}
-	return rs, nil
 }

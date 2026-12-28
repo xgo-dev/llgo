@@ -29,7 +29,7 @@ func PlanKey(deps map[string][32]byte, entry [32]byte, opts PlanOptions) [32]byt
 	slices.Sort(keep)
 	keep = slices.Compact(keep)
 	h := sha256.New()
-	h.Write([]byte("llgo-ipa-plan-v3\x00"))
+	h.Write([]byte("llgo-ipa-plan-v4\x00"))
 	h.Write(opts.BuildConfigSalt[:])
 	if opts.PluginHostOpenWorld {
 		h.Write([]byte{1})

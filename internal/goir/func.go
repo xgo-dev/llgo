@@ -128,10 +128,16 @@ func (f Func) IsNoInline() bool           { return f.rec.policy&PolicyNoInline !
 func (f Func) IsNoSplit() bool            { return f.rec.policy&PolicyNoSplit != 0 }
 func (f Func) IsNoInterface() bool        { return f.rec != nil && f.rec.policy&PolicyNoInterface != 0 }
 func (f Func) IsNoWriteBarrier() bool     { return f.rec.policy&PolicyNoWriteBarrier != 0 }
-func (f Func) HasUintptrEscapes() bool    { return f.rec.policy&PolicyUintptrEscapes != 0 }
-func (f Func) SuppressLoopPreempt() bool  { return f.rec.policy&PolicyNoLoopPreempt != 0 }
-func (f Func) SkipCrossPkgInline() bool   { return f.rec.policy&PolicySkipCrossInl != 0 }
-func (f Func) IsExported() bool           { return f.rec.policy&PolicyExported != 0 }
+func (f Func) IsNoWriteBarrierRec() bool {
+	return f.rec != nil && f.rec.policy&PolicyNoWriteBarrierRec != 0
+}
+func (f Func) IsYesWriteBarrierRec() bool {
+	return f.rec != nil && f.rec.policy&PolicyYesWriteBarrierRec != 0
+}
+func (f Func) HasUintptrEscapes() bool   { return f.rec.policy&PolicyUintptrEscapes != 0 }
+func (f Func) SuppressLoopPreempt() bool { return f.rec.policy&PolicyNoLoopPreempt != 0 }
+func (f Func) SkipCrossPkgInline() bool  { return f.rec.policy&PolicySkipCrossInl != 0 }
+func (f Func) IsExported() bool          { return f.rec.policy&PolicyExported != 0 }
 
 // Features returns the op-family bitmask for f, lazily computed in one linear
 // pass over f's value arena and cached lock-free once f is committed.

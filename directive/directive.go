@@ -422,3 +422,12 @@ func IsNoCFenceC(sym string) bool {
 	_, ok := noCFenceC[sym]
 	return ok
 }
+
+// IsKnownBlockingOrReentrantC reports whether sym targets a known blocking,
+// waiting, lock-acquiring, or callback-reentrant OS/libc API (such as read,
+// write, poll, select, kevent, epoll_wait, sleep, nanosleep, pthread_join,
+// qsort, bsearch, WaitForSingleObject, Sleep, GetQueuedCompletionStatusEx)
+// that MUST NOT be annotated with //llgo:nonblocking in ordinary code.
+func IsKnownBlockingOrReentrantC(sym string) bool {
+	return isKnownBlockingOrReentrantC(sym)
+}

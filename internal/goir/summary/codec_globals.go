@@ -1,5 +1,35 @@
 package summary
 
+func (w *sumWriter) ifaceImpls(impls []IfaceImpl) {
+	w.WriteCount(len(impls))
+	for i := range impls {
+		w.WriteInternedString(impls[i].SlotKey)
+		w.WriteInternedString(impls[i].ConcreteMethod)
+		w.WriteInternedString(impls[i].Receiver)
+		w.WriteInternedString(impls[i].EmbeddedSlot)
+	}
+}
+
+func (r *sumReader) ifaceImpls() []IfaceImpl {
+	n := r.ReadCountMin(4)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]IfaceImpl, n)
+	for i := range n {
+		out[i] = IfaceImpl{
+			SlotKey:        r.ReadInternedString(),
+			ConcreteMethod: r.ReadInternedString(),
+			Receiver:       r.ReadInternedString(),
+			EmbeddedSlot:   r.ReadInternedString(),
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
 func (w *sumWriter) immutableGlobals(gs []ImmutableGlobalBinding) {
 	w.WriteCount(len(gs))
 	for i := range gs {

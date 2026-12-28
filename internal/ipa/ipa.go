@@ -162,8 +162,10 @@ type FuncFacts struct {
 	maySuspend        bool
 	maySafepoint      bool
 	mayPanic          bool
+	mayAlloc          bool
 	noNormalSafepoint bool
 	baseMaySuspend    bool   // MaySuspend excluding calls to own callback parameters (paramSuspendMask)
+	paramCount        uint8  // Signature parameter count (capped at 255)
 	paramSuspendMask  uint64 // Bitmask of function-typed parameters whose invocation can cause suspension
 	escape            EscapeSummary
 }
@@ -172,8 +174,10 @@ func (f FuncFacts) Reachable() bool          { return f.reachable }
 func (f FuncFacts) MaySuspend() bool         { return f.maySuspend }
 func (f FuncFacts) MaySafepoint() bool       { return f.maySafepoint }
 func (f FuncFacts) MayPanic() bool           { return f.mayPanic }
+func (f FuncFacts) MayAlloc() bool           { return f.mayAlloc }
 func (f FuncFacts) IsPureLeaf() bool         { return f.noNormalSafepoint }
 func (f FuncFacts) BaseMaySuspend() bool     { return f.baseMaySuspend }
+func (f FuncFacts) ParamCount() int          { return int(f.paramCount) }
 func (f FuncFacts) ParamSuspendMask() uint64 { return f.paramSuspendMask }
 func (f FuncFacts) Escape() EscapeSummary    { return f.escape }
 
@@ -245,6 +249,7 @@ var unknownFuncFacts = FuncFacts{
 	maySuspend:     true,
 	maySafepoint:   true,
 	mayPanic:       true,
+	mayAlloc:       true,
 	baseMaySuspend: true,
 }
 
@@ -274,6 +279,19 @@ func (p *ProgramFacts) HasFunc(sym string) bool {
 	}
 	_, ok := p.funcs[sym]
 	return ok
+}
+
+// FuncSyms returns the sorted list of all function symbols indexed in p.
+func (p *ProgramFacts) FuncSyms() []string {
+	if p == nil || len(p.funcs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(p.funcs))
+	for sym := range p.funcs {
+		out = append(out, sym)
+	}
+	slices.Sort(out)
+	return out
 }
 func (p *ProgramFacts) IfaceSlot(slotKey string) IfaceSlotFacts { return p.ifaceSlots[slotKey] }
 func (p *ProgramFacts) HasCCallback() bool                      { return p.hasCCallback }

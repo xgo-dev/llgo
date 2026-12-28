@@ -200,7 +200,7 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 				byteLen = fl.lirFn.AddValue(bCopy, lir.OpIMul, fl.tl.wordT, 0, "", otherLen, elemSzVal)
 			}
 			needWB := fl.pl.opts.GCCaps.NeedsWriteBarrier && elemT.HasPointers() &&
-				!fl.goFn.IsNoWriteBarrier()
+				!fl.suppressWriteBarrier()
 			if needWB {
 				wbPre := fl.lirFn.AddValue(bCopy, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, byteLen)
 				fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
@@ -309,7 +309,7 @@ func (fl *funcLowerer) lowerSliceCopy(v goir.Value) error {
 		byteLen = fl.lirFn.AddValue(bCopy, lir.OpIMul, fl.tl.wordT, 0, "", minLen, elemSzVal)
 	}
 	needWB := elemHasPtrs && fl.pl.opts.GCCaps.NeedsWriteBarrier &&
-		!fl.goFn.IsNoWriteBarrier()
+		!fl.suppressWriteBarrier()
 	if needWB {
 		wbPre := fl.lirFn.AddValue(bCopy, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, byteLen)
 		fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
@@ -373,7 +373,7 @@ func (fl *funcLowerer) lowerSliceClear(v goir.Value) error {
 		byteLen = fl.lirFn.AddValue(bClear, lir.OpIMul, fl.tl.wordT, 0, "", slLen, elemSzVal)
 	}
 	needWB := elemT.HasPointers() && fl.pl.opts.GCCaps.NeedsWriteBarrier &&
-		!fl.goFn.IsNoWriteBarrier()
+		!fl.suppressWriteBarrier()
 	if needWB {
 		wbPre := fl.lirFn.AddValue(bClear, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", slPtr, byteLen)
 		fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)

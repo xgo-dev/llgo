@@ -199,3 +199,109 @@ func TestSymAttrInvariants(t *testing.T) {
 		}
 	}
 }
+
+func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
+	all := rtcontract.AllRuntimeContracts()
+	if got := rtcontract.RuntimeContractCount(); got < 2000 || got != len(all) {
+		t.Fatalf("unexpected closed-world runtime registry count: got %d (all=%d)", got, len(all))
+	}
+
+	var (
+		leafInitiators int
+		exemptCount    int
+		nonSuspIndir   int
+		pureLeafCount  int
+	)
+	for _, c := range all {
+		if c.Sym == "" {
+			t.Fatal("empty symbol in runtime contract registry")
+		}
+		// Verify lookup round-trips identically.
+		got, ok := rtcontract.LookupRuntimeContract(c.Sym)
+		if !ok || got != c {
+			t.Fatalf("LookupRuntimeContract(%q) mismatch: ok=%v got=%+v want=%+v", c.Sym, ok, got, c)
+		}
+		if c.Suspend == rtcontract.SuspendLeafInitiator {
+			leafInitiators++
+			if !rtcontract.HasAttr(c.Sym, rtcontract.AttrLeafSuspendInitiator) {
+				t.Errorf("%q is SuspendLeafInitiator but missing AttrLeafSuspendInitiator", c.Sym)
+			}
+			if !rtcontract.IsRuntimeLeafSuspendInitiator(c.Sym) || !rtcontract.AllowsRuntimeNoSplitSuspend(c.Sym) {
+				t.Errorf("%q leaf initiator query helpers disagree", c.Sym)
+			}
+		}
+		if c.Suspend == rtcontract.SuspendNonSuspendingIndirect {
+			nonSuspIndir++
+			if !c.IsNoSuspend() {
+				t.Errorf("%q is SuspendNonSuspendingIndirect but IsNoSuspend() is false", c.Sym)
+			}
+			if !rtcontract.IsNonSuspendingRuntimeIndirect("runtime", c.Sym) {
+				t.Errorf("%q is SuspendNonSuspendingIndirect but IsNonSuspendingRuntimeIndirect is false", c.Sym)
+			}
+		}
+		if c.Intrinsic == rtcontract.IntrinsicClassPureLeaf {
+			pureLeafCount++
+			if !c.IsNoSuspend() || c.Alloc != rtcontract.AllocNone || c.Safepoint != rtcontract.SafepointNone {
+				t.Errorf("%q is PureLeaf but violates no-suspend/no-alloc/no-safepoint: %+v", c.Sym, c)
+			}
+		}
+		if c.Boundary.Has(rtcontract.BoundaryNonBlockingExempt) {
+			exemptCount++
+			if !rtcontract.IsRuntimeNonBlockingExempt(c.Sym) {
+				t.Errorf("%q has BoundaryNonBlockingExempt but IsRuntimeNonBlockingExempt is false", c.Sym)
+			}
+		}
+		// Ensure all 9 dimension String() methods return non-empty names.
+		for _, s := range []string{
+			c.Suspend.String(), c.Alloc.String(), c.Safepoint.String(),
+			c.Escape.String(), c.Panic.String(), c.MemEffect.String(),
+			c.Inline.String(), c.Intrinsic.String(),
+		} {
+			if s == "" {
+				t.Errorf("%q produced empty dimension String()", c.Sym)
+			}
+		}
+	}
+	if leafInitiators < 20 {
+		t.Errorf("expected >= 20 leaf suspend initiators, got %d", leafInitiators)
+	}
+	if exemptCount != 13 {
+		t.Errorf("expected exactly 13 audited nonblocking runtime exemptions, got %d", exemptCount)
+	}
+	if nonSuspIndir < 15 {
+		t.Errorf("expected >= 15 non-suspending indirect runtime contracts, got %d", nonSuspIndir)
+	}
+	if pureLeafCount < 150 {
+		t.Errorf("expected >= 150 pure-leaf runtime contracts, got %d", pureLeafCount)
+	}
+
+	// Verify non-exempt blocking/callback OS symbols are NOT exempted.
+	for _, sym := range []string{"qsort", "bsearch", "recv", "poll", "select", "WaitForSingleObject", "EnumWindows"} {
+		if rtcontract.IsRuntimeNonBlockingExempt(sym) {
+			t.Errorf("unexpected runtime nonblocking exemption for %q", sym)
+		}
+	}
+	// Verify Darwin $-suffixed exempt symbol still resolves via base name.
+	if !rtcontract.IsRuntimeNonBlockingExempt("nanosleep$UNIX2003") {
+		t.Error("expected nanosleep$UNIX2003 to match audited runtime exemption for nanosleep")
+	}
+
+	// Verify synthetic symbol and generic base name helpers.
+	for _, sym := range []string{
+		"runtime.init", "runtime.init#1", "runtime.gcFinalizerLoop$resume",
+		"runtime.foo$func1", "runtime.bar$thunk", "__llgo.inline.gcWriteBarrier",
+	} {
+		if !rtcontract.IsSyntheticRuntimeSym(sym) {
+			t.Errorf("expected %q to be classified synthetic", sym)
+		}
+	}
+	if rtcontract.IsSyntheticRuntimeSym("runtime.rtPublishLeafFrame") {
+		t.Error("runtime.rtPublishLeafFrame must not be synthetic")
+	}
+	if got := rtcontract.CanonicalRuntimeBaseSym("runtime.AddCleanup[int, string]"); got != "runtime.AddCleanup" {
+		t.Errorf("CanonicalRuntimeBaseSym generic func = %q", got)
+	}
+	if got := rtcontract.CanonicalRuntimeBaseSym("(*runtime.atomicPointer[runtime.m]).Load"); got != "(*runtime.atomicPointer).Load" {
+		t.Errorf("CanonicalRuntimeBaseSym generic method = %q", got)
+	}
+}
