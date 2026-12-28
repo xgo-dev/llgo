@@ -94,6 +94,15 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		doneWork: [3]bool{true, false, false}, runSeq: [3]uint8{1, 1, 1},
 		activeWorkers: 2, workerCap: 4, lockedMs: 2, qLen: 1, q: [3]uint8{1, 0, 0},
 	}
+	// Fast-path stale pre-check TOCTOU: slot 2 reads genuine rtPWaitActive==0 at T0
+	// while slot 0 holds P, pauses while slot 1 pushes and gets granted P, then
+	// resumes rtAcquireIdleP -> RCsc post-acquire check rolls back and wakes slot 1.
+	fastStalePreCheckInit := spFairState{
+		mode: spModeFastPathStalePreCheck, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1,
+		prod:     [3]uint8{spProdRunning, spProdArriving, spProdSyscallReturn},
+		doneWork: [3]bool{true, false, false}, runSeq: [3]uint8{1, 1, 1},
+		activeWorkers: 2, workerCap: 4, lockedMs: 2,
+	}
 
 	for _, cfg := range []struct {
 		name string
@@ -113,6 +122,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"11b_LockedSpinnersWithDueTimerPreYieldPoll", lockedSpinnersDuePreYieldInit},
 		{"12_WorkerHandoffTimeoutFallback", workerHandoffTimeoutInit},
 		{"13_PackedPWaitActiveIndivisibleSyscallAdmission", syscallSplitInit},
+		{"14_FastPathStalePreCheckCommitAndRollback", fastStalePreCheckInit},
 	} {
 		n, viol, dl, cyc := exploreNoProgressCycles(cfg.init, spMutantNone)
 		if viol != "" || dl || cyc {
@@ -147,6 +157,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_OverflowNoSlotWakeLosesAdmission", ringOverflowInit, spMutantOverflowNoSlotWake, "LOST_OVERFLOW_WAKE: qLen=0 cap=1 overflow=1", false, false},
 		{"Mutant_STWOmitsClearGrant", stwClearGrantInit, spMutantSTWOmitsClearGrant, "STW_PARKED_GRANT: grant=0 parked in STW", false, false},
 		{"Mutant_WorkerTimeoutOmitsWakeWaiter", workerHandoffTimeoutInit, spMutantWorkerTimeoutOmitsWakeWaiter, "", true, false},
+		{"Mutant_FastPathOmitsPostAcquireWaiterRecheck", fastStalePreCheckInit, spMutantFastPathOmitsPostAcquireWaiterRecheck, "FIFO_BARGE: grant=1 owner=2", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc := exploreNoProgressCycles(tc.init, tc.mut)

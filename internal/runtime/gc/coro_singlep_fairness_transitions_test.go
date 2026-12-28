@@ -77,6 +77,19 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 		})
 	}
 
+	// 0a2. Fast-path M_X reading genuine rtPWaitActive==0 at T0 while P is busy,
+	// then pausing before rtAcquireIdleP (prior to M_A pushing and getting grant).
+	if s.mode == spModeFastPathStalePreCheck && s.pOwner >= 0 && s.qLen == 0 && s.grantM < 0 && s.overflowCount == 0 {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdSyscallReturn {
+				emit(fmt.Sprintf("SyscallReturn%d:preCheckActiveZeroAtT0", i), func(ns *spFairState) {
+					ns.prod[i] = spProdFastPreChecked
+				})
+				return out
+			}
+		}
+	}
+
 	// 0b. Arriving M calling rtPWaitPush (exercises genuine full-ring capacity rejection).
 	for i := uint8(0); i < 3; i++ {
 		if s.prod[i] == spProdArriving {
@@ -118,10 +131,31 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 	}
 
 	// 0e. Syscall-return M entering rtReacquirePFromSyscall fast-path admission check
-	// right at the P-release window (pOwner == -1): packed rtPWaitActive is 0 iff
-	// qLen == 0 && grantM < 0 && overflowCount == 0 (except wakeSplitWindow mutant!).
+	// right at the P-release window (pOwner == -1):
+	//   - spProdSyscallReturn: checks packed rtPWaitActive (unless wakeSplitWindow mutant).
+	//   - spProdFastPreChecked: already saw genuine active==0 at T0, now executes
+	//     rtAcquireIdleP and RCsc post-acquire recheck+rollback (unless mutant omits recheck).
 	if s.pOwner == -1 {
 		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdFastPreChecked {
+				postActiveNonZero := s.qLen > 0 || s.grantM >= 0 || s.overflowCount > 0 || s.handTarget == spHandWorker
+				if mut == spMutantFastPathOmitsPostAcquireWaiterRecheck || !postActiveNonZero {
+					emit(fmt.Sprintf("FastPreChecked%d:acquireIdlePWithoutRollback", i), func(ns *spFairState) {
+						ns.pOwner = int8(i)
+						ns.prod[i] = spProdRunning
+						spOnPAcquired(ns, i, mut)
+					})
+				} else {
+					emit(fmt.Sprintf("FastPreChecked%d:postRecheckRollback+reWakeWaiter+enqueue", i), func(ns *spFairState) {
+						ns.prod[i] = spProdWaitingP
+						spQueuePush(ns, i, mut)
+						if spWakeOnePWaiter(ns, mut) {
+							ns.handTarget = spHandWaiter
+						}
+					})
+				}
+				return out
+			}
 			if s.prod[i] == spProdSyscallReturn {
 				fastActiveZero := (s.qLen == 0 && s.grantM < 0 && s.overflowCount == 0) || s.wakeSplitWindow
 				if s.handTarget != spHandWorker && fastActiveZero {
@@ -172,7 +206,8 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 							ns.barrierCount() >= target ||
 							(ns.mode == spModeWorkerCapSaturation && cur == 0) ||
 							(ns.mode == spModeRingOverflowFallback && cur == 0) ||
-							(ns.mode == spModeSyscallSplitGrantWindow && cur == 0)
+							(ns.mode == spModeSyscallSplitGrantWindow && cur == 0) ||
+							(ns.mode == spModeFastPathStalePreCheck && cur == 0)
 						if canExitNow {
 							ns.prod[cur] = spProdDone
 							ns.pOwner = -1
@@ -183,7 +218,8 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 				}
 				if s.barrierCount() >= target ||
 					(s.mode == spModeRingOverflowFallback && cur == 0) ||
-					(s.mode == spModeSyscallSplitGrantWindow && cur == 0) {
+					(s.mode == spModeSyscallSplitGrantWindow && cur == 0) ||
+					(s.mode == spModeFastPathStalePreCheck && cur == 0) {
 					emit(fmt.Sprintf("Prod%d:seeBarrierDone->exit", cur), func(ns *spFairState) {
 						ns.prod[cur] = spProdDone
 						ns.pOwner = -1

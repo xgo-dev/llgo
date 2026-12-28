@@ -30,6 +30,7 @@ const (
 	spMutantOverflowNoSlotWake
 	spMutantSTWOmitsClearGrant
 	spMutantWorkerTimeoutOmitsWakeWaiter
+	spMutantFastPathOmitsPostAcquireWaiterRecheck
 )
 
 const (
@@ -45,22 +46,24 @@ const (
 	spModeLockedSpinnersTimer     uint8 = 9
 	spModeWorkerHandoffTimeout    uint8 = 10
 	spModeSyscallSplitGrantWindow uint8 = 11
+	spModeFastPathStalePreCheck   uint8 = 12
 )
 
 const (
-	spProdQueued        uint8 = 0  // Sitting in runq waiting for a worker M to dispatch it
-	spProdRunning       uint8 = 1  // Bound to an M currently holding a valid P
-	spProdYielding      uint8 = 2  // Released procA, waiting for target M to claim procA before queueing
-	spProdWaitingP      uint8 = 3  // Queued in rtPWaitRing waiting for procA
-	spProdWokenP        uint8 = 4  // Popped as rtPWaitGrantM, between wake and acquireP
-	spProdPinned        uint8 = 5  // Pinned under recursive rtScheduleStep on M0 (mutant)
-	spProdDone          uint8 = 6  // Finished execution (and freed its M in worker-cap mode)
-	spProdOverflowWait  uint8 = 7  // Registered in rtPWaitOverflow, sleeping on rtPIdleSeq
-	spProdClaimChecked  uint8 = 8  // Split TOCTOU mutant: passed rtPWaitCanClaim, unlocked before acquireP
-	spProdSTWParked     uint8 = 9  // Parked inside gcSTWWait during an active STW interval
-	spProdArriving      uint8 = 10 // About to call rtPWaitPush on a genuinely full ring
-	spProdOverflowUnreg uint8 = 11 // Mutant: rtPWaitPush unlocked on full ring before rtPWaitOverflow++
-	spProdSyscallReturn uint8 = 12 // Returning from exitsyscall into rtReacquirePFromSyscall fast path
+	spProdQueued         uint8 = 0  // Sitting in runq waiting for a worker M to dispatch it
+	spProdRunning        uint8 = 1  // Bound to an M currently holding a valid P
+	spProdYielding       uint8 = 2  // Released procA, waiting for target M to claim procA before queueing
+	spProdWaitingP       uint8 = 3  // Queued in rtPWaitRing waiting for procA
+	spProdWokenP         uint8 = 4  // Popped as rtPWaitGrantM, between wake and acquireP
+	spProdPinned         uint8 = 5  // Pinned under recursive rtScheduleStep on M0 (mutant)
+	spProdDone           uint8 = 6  // Finished execution (and freed its M in worker-cap mode)
+	spProdOverflowWait   uint8 = 7  // Registered in rtPWaitOverflow, sleeping on rtPIdleSeq
+	spProdClaimChecked   uint8 = 8  // Split TOCTOU mutant: passed rtPWaitCanClaim, unlocked before acquireP
+	spProdSTWParked      uint8 = 9  // Parked inside gcSTWWait during an active STW interval
+	spProdArriving       uint8 = 10 // About to call rtPWaitPush on a genuinely full ring
+	spProdOverflowUnreg  uint8 = 11 // Mutant: rtPWaitPush unlocked on full ring before rtPWaitOverflow++
+	spProdSyscallReturn  uint8 = 12 // Returning from exitsyscall into rtReacquirePFromSyscall fast path
+	spProdFastPreChecked uint8 = 13 // Read genuine rtPWaitActive==0 at T0, paused before rtAcquireIdleP
 )
 
 const (
