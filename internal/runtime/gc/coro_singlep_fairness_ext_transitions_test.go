@@ -26,22 +26,46 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 			})
 		case 2:
 			emit("HeadB:rtPWaitTryClaimP(checkGrantIdleMask)", func(ns *spFairState) {
-				if mut == spMutantOmitGrantIdleMaskOnFastRelease {
-					// Without grantIdleMask, B sees stale grantClockExpired && curIdle!=0 and revokes A!
+				if mut != spMutantOmitGrantIdleMaskOnFastRelease && (ns.curIdleMask&ns.grantIdleMask) == 0 {
+					ns.grantIdleMask = ns.curIdleMask
+					if mut != spMutantFastReleaseTryClaimOmitsClockReset {
+						ns.grantClockExpired = false
+					}
+				}
+				if ns.grantClockExpired && (mut == spMutantOmitGrantIdleMaskOnFastRelease || (ns.curIdleMask&ns.grantIdleMask) != 0) {
 					ns.grantM = -1
 					ns.pOwner = 1
 					ns.prod[1] = spProdRunning
 					ns.extStep = 9
 					return
 				}
-				// curIdleMask ({procA}) & grantIdleMask ({procB}) == 0 -> resets clock, B returns nil!
+				ns.extStep = 3
+			})
+		case 3:
+			// Allow B to repoll before A runs so omitting grantClockExpired=false
+			// in Step 2 fails organically via PREMATURE_GRANT_REVOKE!
+			emit("HeadB:repollBeforeA", func(ns *spFairState) {
 				if (ns.curIdleMask & ns.grantIdleMask) == 0 {
 					ns.grantIdleMask = ns.curIdleMask
 					ns.grantClockExpired = false
 				}
-				ns.extStep = 3
+				if ns.grantClockExpired && (ns.curIdleMask&ns.grantIdleMask) != 0 {
+					ns.grantM = -1
+					ns.pOwner = 1
+					ns.prod[1] = spProdRunning
+					ns.extStep = 9
+					return
+				}
+				ns.extStep = 4
 			})
-		case 3:
+			emit("GranteeA:claimProcA->done", func(ns *spFairState) {
+				ns.pOwner = 0
+				ns.prod[0] = spProdDone
+				ns.doneWork[0] = true
+				ns.grantM = -1
+				ns.extStep = 9
+			})
+		case 4:
 			emit("GranteeA:claimProcA->done", func(ns *spFairState) {
 				ns.pOwner = 0
 				ns.prod[0] = spProdDone
@@ -146,6 +170,10 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 		case 3:
 			emit("Worker:commitRolledBackP->ackY0", func(ns *spFairState) {
 				ns.pOwner = 3
+				ns.freeWorker = spWorkerHasP
+				ns.workerCommits++
+				ns.handoffAcks++
+				ns.handCount = 0
 				ns.prod[0] = spProdDone
 				ns.handTarget = spHandNone
 				ns.extStep = 9
@@ -180,23 +208,23 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 			})
 		case 2:
 			emit("W2:unifiedLockDecision(handCount==0,grantM==0)", func(ns *spFairState) {
-				if mut == spMutantTwoWorkersSkipGrantCheckAfterPop {
-					ns.w2KeptGrantP = true
-					ns.extStep = 9
-					return
+				if mut != spMutantTwoWorkersSkipGrantCheckAfterPop {
+					// W2 rolls back procB and wakes granted A(0).
+					ns.procBOwner = -1
+					ns.curIdleMask = 1 << 1
 				}
-				// W2 rolls back procB and wakes granted A(0).
-				ns.procBOwner = -1
-				ns.curIdleMask = 1 << 1
 				ns.extStep = 3
 			})
 		case 3:
-			emit("GranteeA:claimRolledBackProcB->done", func(ns *spFairState) {
-				ns.grantM = -1
-				ns.pOwner = 0
-				ns.prod[0] = spProdDone
-				ns.extStep = 9
-			})
+			if s.procBOwner == -1 {
+				emit("GranteeA:claimRolledBackProcB->done", func(ns *spFairState) {
+					ns.grantM = -1
+					ns.procBOwner = 0
+					ns.curIdleMask = 0
+					ns.prod[0] = spProdDone
+					ns.extStep = 9
+				})
+			}
 		}
 		return nil, true
 
@@ -339,6 +367,132 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 				ns.handTarget = spHandNone
 				ns.prod[0] = spProdDone
 				ns.extStep = 9
+			})
+		}
+		return nil, true
+
+	case spModeGrowPreIdleBusyGap:
+		// Step 0: Grow acquires rtPWaitLock while procB (bit 1) is idle
+		// (grantIdleMask={procB}); buggy mutant snapshots preIdle={procB} BEFORE
+		// storing rtMaxProcsVal.
+		// Step 1: Speculative acquirer takes procB (curIdleMask=0) and >= 500us
+		// elapses BEFORE grow stores rtMaxProcsVal=3.
+		// Step 2: Grow stores rtMaxProcsVal=3 (curIdleMask={procC}) and checks
+		// continuity:
+		//   Clean: checks postIdle ({procC}) & grantIdleMask ({procB}) == 0 ->
+		//     resets grantIdleMask={procC} and grantClockExpired=false!
+		//   Mutant: checks stale preIdle ({procB}) & grantIdleMask ({procB}) != 0 ->
+		//     unions procC while preserving grantClockExpired=true -> caught by
+		//     EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK!
+		// Step 3: Head B(1) calls rtPWaitTryClaimP; Step 4: Grantee A(0) claims procC.
+		switch s.extStep {
+		case 0:
+			emit("Grow:lockPWaitLock(procBIdle)", func(ns *spFairState) {
+				ns.preIdleSnap = ns.curIdleMask
+				ns.extStep = 1
+			})
+		case 1:
+			emit("SpecAcquirer:takeProcB+500usBeforeStore", func(ns *spFairState) {
+				ns.curIdleMask = 0
+				ns.grantClockExpired = true
+				ns.extStep = 2
+			})
+		case 2:
+			emit("Grow:storeMaxProcs3+refreshGrant", func(ns *spFairState) {
+				ns.curIdleMask = 1 << 2
+				postIdle := ns.curIdleMask
+				if mut == spMutantGrowUsesPreIdleBeforeStore {
+					if (ns.preIdleSnap & ns.grantIdleMask) != 0 {
+						ns.grantIdleMask = (ns.grantIdleMask & ns.preIdleSnap) | postIdle
+					} else {
+						ns.grantIdleMask = postIdle
+						ns.grantClockExpired = false
+					}
+				} else {
+					if (postIdle & ns.grantIdleMask) != 0 {
+						ns.grantIdleMask = postIdle
+					} else {
+						ns.grantIdleMask = postIdle
+						ns.grantClockExpired = false
+					}
+				}
+				ns.extStep = 3
+			})
+		case 3:
+			emit("HeadB:rtPWaitTryClaimP(afterGrowBusyGap)", func(ns *spFairState) {
+				if ns.grantClockExpired && (ns.curIdleMask&ns.grantIdleMask) != 0 {
+					ns.grantM = -1
+					ns.pOwner = 1
+					ns.prod[1] = spProdRunning
+					ns.extStep = 9
+					return
+				}
+				ns.extStep = 4
+			})
+		case 4:
+			emit("GranteeA:claimProcC->done", func(ns *spFairState) {
+				ns.pOwner = 0
+				ns.prod[0] = spProdDone
+				ns.doneWork[0] = true
+				ns.grantM = -1
+				ns.extStep = 9
+			})
+		}
+		return nil, true
+
+	case spModeFastReleaseSpanningGrant:
+		// Fast-path 1 -> 2 -> 1 release spanning grant creation with stalled A(0):
+		// Releaser R read rtPWaitActive==0 while holding procA (bit 0); A(0) is then
+		// granted with procB (bit 1) idle (grantIdleMask={procB}, grantClockExpired=true).
+		// Step 0: R atomically clears bit 0 while procB is still idle (1 -> 2 overlap!)
+		//   and calls rtPWaitOnFastRelease(bit0, oldRunning, np):
+		//   Clean: sees (preIdleAtClear & grantIdleMask) != 0 && (curIdle & bit0) != 0 ->
+		//     unions bit0 into grantIdleMask ({procA, procB}), keeping clock expired!
+		//   Mutant: skips 1 -> 2 fast-release reconciliation -> grantIdleMask stays {procB}.
+		// Step 1: Worker takes procB (2 -> 1, curIdleMask={procA}).
+		// Step 2: Head B(1) calls rtPWaitTryClaimP:
+		//   Clean: {procA} & {procA, procB} != 0 && grantClockExpired -> B promotes!
+		//   Mutant: {procA} & {procB} == 0 -> resets clock -> loops back (starvation cycle!).
+		switch s.extStep {
+		case 0:
+			emit("FastReleaserR:clearBit0+rtPWaitOnFastRelease(1->2)", func(ns *spFairState) {
+				preIdleAtClear := ns.curIdleMask
+				otherBit := uint8((1<<0)|(1<<1)) ^ preIdleAtClear
+				ns.curIdleMask = preIdleAtClear | otherBit
+				if mut != spMutantFastReleaseOmitsOneToTwoUnion {
+					if (preIdleAtClear&ns.grantIdleMask) != 0 && (ns.curIdleMask&otherBit) != 0 {
+						ns.grantIdleMask |= otherBit
+					}
+				}
+				ns.extStep = 1
+			})
+		case 1:
+			emit("Worker:takeOldIdleP(2->1)", func(ns *spFairState) {
+				if (ns.grantIdleMask & (1 << 1)) != 0 {
+					ns.curIdleMask = 1 << 0
+				} else {
+					ns.curIdleMask = 1 << 1
+				}
+				ns.extStep = 2
+			})
+		case 2:
+			emit("HeadB:rtPWaitTryClaimP(afterFastRelease1To2)", func(ns *spFairState) {
+				if (ns.curIdleMask & ns.grantIdleMask) == 0 {
+					ns.grantIdleMask = ns.curIdleMask
+					ns.grantClockExpired = false
+					ns.extStep = 0
+					return
+				}
+				ns.grantIdleMask &= ns.curIdleMask
+				if ns.grantClockExpired {
+					ns.grantM = -1
+					ns.pOwner = 1
+					ns.prod[1] = spProdDone
+					ns.extStep = 9
+					return
+				}
+				ns.grantClockExpired = true
+				ns.extStep = 0
 			})
 		}
 		return nil, true

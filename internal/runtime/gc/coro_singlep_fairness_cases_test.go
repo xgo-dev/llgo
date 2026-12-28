@@ -205,6 +205,22 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		prod:       [3]uint8{spProdYielding, spProdQueued, spProdFastPreChecked},
 		handTarget: spHandWorker, handCount: 1, activeWorkers: 1, workerCap: 1, freeWorker: spWorkerWaking,
 	}
+	// Speculative acquirer steals last idle procB AFTER rtPublishMaxProcsGrow
+	// locks rtPWaitLock and BEFORE rtAtomicStoreSeq32(&rtMaxProcsVal, 3):
+	// post-store postIdle & grantIdleMask == 0 resets the clock!
+	growPreIdleBusyGapInit := spFairState{
+		mode: spModeGrowPreIdleBusyGap, multiM: true, np: 2, pOwner: -1, procBOwner: -1,
+		grantM: 0, grantIdleMask: 1 << 1, curIdleMask: 1 << 1,
+		prod: [3]uint8{spProdWokenP, spProdWaitingP, spProdDone}, qLen: 1, q: [3]uint8{1, 0, 0},
+	}
+	// Fast-path 1 -> 2 -> 1 release spanning grant creation with stalled A(0):
+	// rtPWaitOnFastRelease unions bit into grantIdleMask so B promotes on first poll.
+	fastReleaseSpanningGrantInit := spFairState{
+		mode: spModeFastReleaseSpanningGrant, multiM: true, np: 2, pOwner: -1, procBOwner: -1,
+		grantM: 0, grantStalled: true, grantClockExpired: true,
+		grantIdleMask: 1 << 1, curIdleMask: 1 << 1,
+		prod: [3]uint8{spProdWokenP, spProdWaitingP, spProdDone}, qLen: 1, q: [3]uint8{1, 0, 0},
+	}
 
 	for _, cfg := range []struct {
 		name string
@@ -237,6 +253,8 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"22_IneligibleMainNetpollOwnerNoStall", ineligibleMainNetpollInit},
 		{"23_RotatingIdlePIdentity1To2To1StalledA", rotatingIdlePStalledInit},
 		{"24_WakingWorkerInFlightAtCap", wakingWorkerAtCapInit},
+		{"25_GrowBusyGapBetweenLockAndStore", growPreIdleBusyGapInit},
+		{"26_FastReleaseSpanningGrant1To2To1", fastReleaseSpanningGrantInit},
 	} {
 		n, viol, dl, cyc, timedRec := exploreNoProgressCycles(cfg.init, spMutantNone)
 		if viol != "" || dl || cyc || timedRec {
@@ -291,6 +309,9 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_FairYieldPreservesIneligibleMainNetpollOwner", ineligibleMainNetpollInit, spMutantFairYieldPreservesIneligibleMainNetpollOwner, "INELIGIBLE_MAIN_HANDOFF_STALL: yielder stalled waiting for ineligible main netpoll owner", false, false, false},
 		{"Mutant_OmitUnionOnOneToTwoRelease", rotatingIdlePStalledInit, spMutantOmitUnionOnOneToTwoRelease, "", false, true, false},
 		{"Mutant_FairYieldIgnoresWakingWorkerAtCap", wakingWorkerAtCapInit, spMutantFairYieldIgnoresWakingWorker, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
+		{"Mutant_GrowUsesPreIdleBeforeStore", growPreIdleBusyGapInit, spMutantGrowUsesPreIdleBeforeStore, "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: grow 0->1 left grantClockExpired=true", false, false, false},
+		{"Mutant_FastReleaseOmitsOneToTwoUnion", fastReleaseSpanningGrantInit, spMutantFastReleaseOmitsOneToTwoUnion, "", false, true, false},
+		{"Mutant_FastReleaseTryClaimOmitsClockReset", grantIdleMaskFastRelInit, spMutantFastReleaseTryClaimOmitsClockReset, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc, timedRec := exploreNoProgressCycles(tc.init, tc.mut)

@@ -51,6 +51,9 @@ const (
 	spMutantOmitGrantClockResetOnZeroToOne
 	spMutantWorkerAcksY0WithoutAcquiringProcB
 	spMutantFairYieldIgnoresWakingWorker
+	spMutantGrowUsesPreIdleBeforeStore
+	spMutantFastReleaseOmitsOneToTwoUnion
+	spMutantFastReleaseTryClaimOmitsClockReset
 )
 
 const (
@@ -77,6 +80,8 @@ const (
 	spModeIneligibleMainNetpollOwner uint8 = 20
 	spModeRotatingIdlePStalledGrant  uint8 = 21
 	spModeWakingWorkerCapReached     uint8 = 22
+	spModeGrowPreIdleBusyGap         uint8 = 23
+	spModeFastReleaseSpanningGrant   uint8 = 24
 )
 
 const (
@@ -134,8 +139,8 @@ type spFairState struct {
 	fifoSeqBumped     bool     // unrelated FIFO waiter completion advanced rtPWaitersSeq
 	grantIdleMask     uint8    // bitmask of Ps observed idle when rtPWaitGrantSince started (bits 0..2)
 	curIdleMask       uint8    // current bitmask of idle Ps in multi-P grant/grow/2-worker modes
+	preIdleSnap       uint8    // mutant-only pre-store idle snapshot in grow busy-gap mode
 	extStep           uint8    // deterministic sub-step in grant-mask / grow / 2-worker / wakeP modes
-	w2KeptGrantP      bool     // derived state: second worker kept sole P needed by active grantM
 	workerCommits     uint8    // count of real idle-P acquisitions committed by workers
 	handoffAcks       uint8    // count of worker-handoff acks delivered to yielders
 	stwStep           uint8    // 0=none, 1=STW requested, 2=waiter parked in gcSTWWait
@@ -246,14 +251,15 @@ func (s spFairState) checkSafety() string {
 	// 5. Non-tautological busy-window / fast-release / grow grant invariant:
 	// head B(1) must never revoke responsive grantee A(0) when no single P
 	// stayed continuously idle across >= 500us.
-	if (s.mode == spModeBusyWindowGrant || s.mode == spModeGrantIdleMaskFastRelease || s.mode == spModeGrowMaxProcsBusyRefresh) &&
+	if (s.mode == spModeBusyWindowGrant || s.mode == spModeGrantIdleMaskFastRelease ||
+		s.mode == spModeGrowMaxProcsBusyRefresh || s.mode == spModeGrowPreIdleBusyGap) &&
 		!s.grantStalled && s.pOwner == 1 && !s.doneWork[0] {
 		return "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P"
 	}
-	// 6. Non-tautological 2-worker single-handoff invariant: when 2 workers
-	// acquire the only 2 Ps while handCount==1 and grantM==0, the second worker
-	// must roll back so grantee A(0) is not deprived of its sole P.
-	if s.mode == spModeTwoWorkersOneHandoffGrantA && s.w2KeptGrantP && s.grantM == 0 && s.curIdleMask == 0 {
+	// 6. Non-tautological 2-worker single-handoff invariant derived purely from
+	// real procB ownership (zero mutant-only flags): after W2 completes its
+	// unified rtPWaitLock decision (extStep==3), procB must be rolled back for A(0).
+	if s.mode == spModeTwoWorkersOneHandoffGrantA && s.extStep == 3 && s.grantM == 0 && s.procBOwner == 3 && s.curIdleMask == 0 {
 		return "WORKER_STOLE_GRANTED_P: second worker kept sole P needed by grant=0"
 	}
 	// 7. Non-tautological ineligible main netpoll owner invariant: Yielder must
@@ -263,9 +269,13 @@ func (s spFairState) checkSafety() string {
 		return "INELIGIBLE_MAIN_HANDOFF_STALL: yielder stalled waiting for ineligible main netpoll owner"
 	}
 	// 8. Non-tautological 1:1 ack-to-commit invariant: every worker handoff ack
-	// MUST correspond to an actual idle-P acquisition committed by a worker.
+	// MUST correspond to an actual idle-P acquisition committed by a worker, and
+	// no terminal state may leave an unacknowledged worker handoff entry behind.
 	if s.handoffAcks > s.workerCommits {
 		return fmt.Sprintf("HANDOFF_ACK_WITHOUT_COMMIT: acks=%d commits=%d", s.handoffAcks, s.workerCommits)
+	}
+	if s.isTerminal() && s.handCount > 0 {
+		return fmt.Sprintf("UNRESOLVED_HANDOFF_AT_TERMINAL: handCount=%d", s.handCount)
 	}
 	procAHolders := 0
 	for i := 0; i < 3; i++ {
@@ -301,7 +311,8 @@ func (s spFairState) isTerminal() bool {
 	if s.mode == spModeGrantIdleMaskFastRelease || s.mode == spModeGrowMaxProcsBusyRefresh ||
 		s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeTwoWorkersOneHandoffGrantA ||
 		s.mode == spModeIneligibleMainNetpollOwner || s.mode == spModeRotatingIdlePStalledGrant ||
-		s.mode == spModeWakingWorkerCapReached {
+		s.mode == spModeWakingWorkerCapReached || s.mode == spModeGrowPreIdleBusyGap ||
+		s.mode == spModeFastReleaseSpanningGrant {
 		return s.extStep == 9
 	}
 	return s.np == 1 && s.finishedCount() == 3
@@ -453,7 +464,8 @@ func checkTransitionEdge(prev, next spFairState, label string) string {
 				return "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: 0->1 release left grantClockExpired=true"
 			}
 		}
-		if prev.mode == spModeGrowMaxProcsBusyRefresh && prev.curIdleMask == 0 && next.curIdleMask != 0 {
+		if (prev.mode == spModeGrowMaxProcsBusyRefresh || prev.mode == spModeGrowPreIdleBusyGap) &&
+			prev.curIdleMask == 0 && next.curIdleMask != 0 {
 			if next.grantClockExpired {
 				return "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: grow 0->1 left grantClockExpired=true"
 			}
