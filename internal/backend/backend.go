@@ -45,6 +45,7 @@ type Options struct {
 	LLVMPGO           string // -llvmpgo: "off" | "generate" | indexed .profdata path
 	FloatToUint32Sat  bool   // Saturating float->uint conversion (-gcflags -d=converthash=qy)
 	DisableShrinkWrap bool   // Disable LLVM shrink-wrapping (Darwin SetPanicOnFault compact-unwind honesty)
+	AsyncUnwind       bool   // Emit uwtable(async) on all defined functions (SetPanicOnFault)
 }
 
 // CompileOutput holds emitted machine code / bitcode / textual IR for one CGU.

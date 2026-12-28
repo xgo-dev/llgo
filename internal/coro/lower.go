@@ -30,6 +30,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 	localMaySusp := computePostOptLocalMaySuspend(work, facts, liveSet)
 	var helpers *coroHelpers
 	var pendingUnwinds []string
+	reservedResumeSyms := make(map[string]bool)
 
 	for fi := range origCount {
 		fn := work.FuncAt(fi)
@@ -114,11 +115,12 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		}
 		_, framePtrTID, slotTIDs := helpers.buildFrameStructType(fn, plan)
 
-		if applySingleBodyLayout(work, fn, plan) {
+		if applySingleBodyLayout(work, reservedResumeSyms, fn, plan) {
 			if err := lowerSingleBodyFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
 				return fmt.Errorf("coro: lower single-body %s: %w", fn.Sym(), err)
 			}
 		} else {
+			plan.layout.resumeSym = allocateResumeSym(work, reservedResumeSyms, fn.Sym(), false)
 			if err := lowerInitialFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
 				return fmt.Errorf("coro: lower initial %s: %w", fn.Sym(), err)
 			}
@@ -155,6 +157,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 			helpers = newCoroHelpers(work)
 		}
 		_, framePtrTID, slotTIDs := helpers.buildFrameStructType(ufn, plan)
+		plan.layout.resumeSym = allocateResumeSym(work, reservedResumeSyms, ufn.Sym(), false)
 		if err := lowerInitialFunc(work, ufn, plan, helpers, framePtrTID, slotTIDs); err != nil {
 			return fmt.Errorf("coro: lower initial %s: %w", ufn.Sym(), err)
 		}
@@ -615,7 +618,7 @@ func computeInitialFrameFlags(fn goir.Func, plan *funcPlan, h *coroHelpers) uint
 			flags |= FrameHeaderFlagHasDefer
 		}
 	}
-	if isSelfUnwindSym(fn.Sym()) {
+	if isSelfUnwindFunc(fn) {
 		flags |= FrameHeaderFlagDeferUnwind
 	}
 	sig := fn.Sig()

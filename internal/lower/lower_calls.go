@@ -193,8 +193,10 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 		if isNoUnwindRuntimeCall(sym) || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && !fl.pl.facts.Func(sym).MayPanic()) {
 			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		}
-		if fl.isResumeFn && sym == trimResumeSuffix(fl.goFn.Sym()) {
-			fl.lirFn.Value(callID).AddFlags(lir.FlagNoInline)
+		if fl.isResumeFn {
+			if origSym, _, ok := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym()); ok && sym == origSym {
+				fl.lirFn.Value(callID).AddFlags(lir.FlagNoInline)
+			}
 		}
 	} else if op == lir.OpCallIndirect && fl.pl.facts != nil {
 		pkgPath := fl.pl.pkg.PkgPath()
@@ -210,7 +212,7 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 				}
 			} else if v.HasFlag(goir.FlagDirectCall) {
 				if fl.isResumeFn {
-					baseSym := trimResumeSuffix(fl.goFn.Sym())
+					baseSym, _, _ := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym())
 					if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
 						fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 					}

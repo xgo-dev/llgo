@@ -1,6 +1,7 @@
 package coro
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -29,15 +30,47 @@ const (
 	singleBodyMaxHotLoopSites = 3
 )
 
+// allocateResumeSym chooses a non-colliding companion resume symbol for
+// ownerSym, checking both existing package symbols and reserved names so e.g.
+// single-body "main.F" and dual-body "main.F$sb" never collide in AddFunc.
+func allocateResumeSym(pkg *goir.Package, reserved map[string]bool, ownerSym string, singleBody bool) string {
+	suffix := ResumeSymSuffix
+	if singleBody {
+		suffix = SingleBodyResumeSymSuffix
+	}
+	cand := ownerSym + suffix
+	collides := func(sym string) bool {
+		if reserved[sym] {
+			return true
+		}
+		if pkg != nil && pkg.Func(sym).Valid() {
+			return true
+		}
+		if singleBody && pkg != nil {
+			if dualOwner, ok := strings.CutSuffix(sym, ResumeSymSuffix); ok && pkg.Func(dualOwner).Valid() {
+				return true
+			}
+		}
+		return false
+	}
+	for idx := 1; collides(cand); idx++ {
+		cand = fmt.Sprintf("%s$c%d%s", ownerSym, idx, suffix)
+	}
+	if reserved != nil {
+		reserved[cand] = true
+	}
+	return cand
+}
+
 // applySingleBodyLayout checks whether fn should use single-body lowering and,
-// when selected, marks plan.layout as single-body with its "$sb$resume" symbol.
-// Shared by read-only FrameAnalyzer.Analyze and LowerInto for exact parity.
-func applySingleBodyLayout(pkg *goir.Package, fn goir.Func, plan *funcPlan) bool {
+// when selected, marks plan.layout as single-body with a non-colliding
+// "$sb$resume" symbol. Shared by FrameAnalyzer.Analyze and LowerInto.
+func applySingleBodyLayout(pkg *goir.Package, reserved map[string]bool, fn goir.Func, plan *funcPlan) bool {
 	if !shouldUseSingleBody(pkg, fn, plan) {
 		return false
 	}
 	plan.layout.isSingleBody = true
-	plan.layout.resumeSym = fn.Sym() + SingleBodyResumeSymSuffix
+	plan.layout.resumeSym = allocateResumeSym(pkg, reserved, fn.Sym(), true)
 	return true
 }
 

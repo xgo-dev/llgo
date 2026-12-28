@@ -45,11 +45,12 @@ func ehResolveFaultLP(exClass uint64, ex unsafe.Pointer, actions int32, fallback
 
 //go:noinline
 //go:nosplit
-func ehRaiseFaultVal(ef efaceWord) {
+func ehRaiseFaultVal(ef efaceWord, faultLeafPC uintptr) {
 	ex := (*llgoUnwindException)(rtAllocZeroed(unsafe.Sizeof(llgoUnwindException{})))
 	ex.exceptionClass = llgoExceptionClass
 	ex.panicVal = ef
 	ex.isFault = 1
+	ex.faultLeafPC = faultLeafPC
 	ehLinkInFlight(ex)
 
 	_ = unwindForcedUnwind(unsafe.Pointer(ex), ehStopCodePtr(), nil)
@@ -64,14 +65,17 @@ var rtFaultNoTailGuard uint32
 //
 //go:noinline
 func rtPanicFault(addr, faultPC uintptr) {
-	if GOARCH == "arm64" {
-		rtArm64PatchFaultLR(faultPC, uintptr(ehLLVMFrameAddress(0)))
+	var framelessPC uintptr
+	if GOARCH == "arm64" && faultPC >= ehMinValidAddr && (faultPC&3) == 0 {
+		if !rtArm64PatchFaultLR(faultPC, uintptr(ehLLVMFrameAddress(0))) {
+			framelessPC = faultPC + 4
+		}
 	}
 	var e any = errorAddressString{
 		msg:  "invalid memory address or nil pointer dereference",
 		addr: addr,
 	}
-	ehRaiseFaultVal(*(*efaceWord)(unsafe.Pointer(&e)))
+	ehRaiseFaultVal(*(*efaceWord)(unsafe.Pointer(&e)), framelessPC)
 	rtAtomicStoreRelaxed32(&rtFaultNoTailGuard, 1)
 }
 
@@ -302,18 +306,12 @@ func ehIsCoroDeferUnwindName(p *byte, n int) bool {
 
 //go:nosplit
 func ehIsReflectWrapperName(p *byte, n int) bool {
-	n = ehStripResumeSuffix(p, n)
-	return ehCStrEquals(p, n, "reflect.callReflect") ||
-		ehCStrEquals(p, n, "reflect.makeFuncStub") ||
-		ehCStrEquals(p, n, "reflect.methodValueCall") ||
-		ehCStrEquals(p, n, "reflect.callMethod") ||
-		ehCStrEquals(p, n, "reflect.Value.call") ||
-		ehCStrEquals(p, n, "(reflect.Value).call") ||
-		ehCStrEquals(p, n, "runtime.reflectcall") ||
-		ehCStrEquals(p, n, "runtime.rtReflectCallDispatch") ||
-		ehCStrEquals(p, n, "runtime.rtReflectMakeFuncCall") ||
-		ehCStrEquals(p, n, "runtime.rtReflectMakeFuncResume") ||
-		ehCStrEquals(p, n, "runtime.rtCallRawFn4")
+	// Compiler-lowered reflect/runtime bridges (reflect.callReflect,
+	// reflect.callMethod, reflect.Value.call, runtime.reflectcall,
+	// runtime.rtReflectCallDispatch, rtReflectMakeFuncCall/Resume, rtCallRawFn4)
+	// push verified ehEnterWrap marks; only raw plan9asm stubs use name match.
+	return ehCStrEquals(p, n, "reflect.makeFuncStub") ||
+		ehCStrEquals(p, n, "reflect.methodValueCall")
 }
 
 // ehRttiThunkMatchesCallee checks whether wName (`rtti.thunk.<target>`) wraps
@@ -452,15 +450,12 @@ func ehIsTransparentWrapper(wName *byte, wn int, cName *byte, cn int) bool {
 		// exclusive callers of runtime.rtReflectMakeFuncCall.
 		return ehCStrEquals(cName, cn, "runtime.rtReflectMakeFuncCall")
 	}
-	// Compiler-synthesized $deferUnwind/$resumeUnwind/$deferChain helpers always
-	// push ehWrapKindDeferUnwind (checked via ehIsMarkedTransparent before this
-	// symbol fallback), so never match them by suffix alone (an unmarked user
-	// function //go:linkname'd with a "$resumeUnwind" suffix must remain opaque).
-	if ehIsDeferThunkName(wName, wn) ||
-		ehIsDeferChainWrapName(wName, wn) ||
-		ehIsMethodValueThunkName(wName, wn) ||
-		ehIsReflectWrapperName(wName, wn) ||
-		ehCStrHasPrefix(wName, wn, "rtti.promoted.") {
+	// Compiler-synthesized wrappers ($defer, $dwrap, $mval, $expr, $deferUnwind,
+	// $resumeUnwind, .$deferChain, rtti.promoted.*) carry positive compiler
+	// provenance (mp.ehWrap via ehEnterWrap and PCLN FlagWrapper) checked
+	// before this fallback. Only raw asm reflect stubs and RTTI method thunks
+	// use name fallback.
+	if ehIsReflectWrapperName(wName, wn) {
 		return true
 	}
 	if ehRttiThunkMatchesCallee(wName, wn, cName, cn) {

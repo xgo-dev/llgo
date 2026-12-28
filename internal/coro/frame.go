@@ -59,6 +59,7 @@ type FrameAnalyzer struct {
 	scratch          *goir.Package
 	helpers          *coroHelpers
 	prepared         map[string]goir.Func
+	reserved         map[string]bool
 	localMaySusp     map[string]bool
 	localMaySuspInit bool
 	facts            *ipa.ProgramFacts
@@ -75,11 +76,9 @@ func NewFrameAnalyzer(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) 
 	}
 }
 
-// Analyze runs read-only Stage 5 suspend-site, loop, alloca-promotion,
-// pre-split compression, liveness, rematerialization, interference-coloring,
-// and pointer-first frame layout analysis on fn using the cached package
-// scratch view when defer desugaring or compression is required. Returns
-// (nil, nil) if fn does not need splitting.
+// Analyze runs read-only Stage 5 frame layout analysis on fn using the cached
+// package scratch view when defer desugaring or compression is required.
+// Returns (nil, nil) if fn does not need splitting.
 func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 	if a == nil || a.src == nil || !fn.Valid() || !fn.IsDefined() {
 		return nil, nil
@@ -158,7 +157,12 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 	if err != nil || plan == nil || plan.tailPassthrough {
 		return nil, err
 	}
-	applySingleBodyLayout(pkgView, fnView, plan)
+	if a.reserved == nil {
+		a.reserved = make(map[string]bool)
+	}
+	if !applySingleBodyLayout(pkgView, a.reserved, fnView, plan) {
+		plan.layout.resumeSym = allocateResumeSym(pkgView, a.reserved, fnView.Sym(), false)
+	}
 	return plan.layout, nil
 }
 
@@ -225,8 +229,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// Compute raw per-site live sets (before conditional rematerialization) and
 	// detect whether each suspend call's results have any post-suspend uses.
 	wantUnwindSym := fn.Sym() + DeferUnwindSymSuffix
-	isSelfUnwind := isSelfUnwindSym(fn.Sym())
-	isDeferUnwindHelper := strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix)
+	isSelfUnwind := isSelfUnwindFunc(fn)
+	isDeferUnwindHelper := fn.IsWrapper() && strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix)
 	rawLive := make([]bitvec.BitVec, len(sites))
 	for si := range sites {
 		s := &sites[si]
@@ -664,14 +668,8 @@ func isSingleWordGCPtr(t goir.Type, wordSize int64) bool {
 	return false
 }
 
-// markTypePtrWords marks every word index (relative to frame offset 0, stride
-// wordSize) that holds a GC-scannable pointer inside a value of type t placed
-// at byte offset baseOffset.
-// coroDeferMayRecover reports whether any deferred function invoked by the
-// synthesized $deferUnwind helper could directly call recover(). Per the Go
-// spec, recover() only intercepts a panic when invoked directly inside a
-// deferred function, so inspecting each direct intra-package defer target for
-// OpRecover is strictly sound (indirect or external callees return true).
+// coroDeferMayRecover reports whether any deferred call in deferUnwindSym may
+// directly invoke recover() (indirect or external callees return true).
 func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
 	if pkg == nil || deferUnwindSym == "" {
 		return true

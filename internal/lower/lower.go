@@ -277,14 +277,18 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// Honor per-package -gcflags=-N and -gcflags=-l through LLVM optimization/LTO.
 	applyDisableOptAndInlineAttrs(cgu, opts.DisableOpt, opts.DisableInline)
 
-	// Stage 6.5a: Target-aware DWARF debug metadata.
+	if facts != nil && facts.HasPanicOnFault() {
+		for _, fn := range cgu.Funcs {
+			if fn != nil && fn.NumBlocks() > 0 {
+				fn.Spec.Attr |= lir.AttrUWTableAsync
+			}
+		}
+	}
 	if opts.DebugInfo {
 		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target, LineTablesOnly: opts.LineTablesOnly}); err != nil {
 			return nil, fmt.Errorf("lower dwarfgen: %w", err)
 		}
 	}
-
-	// Stage 6.5b: Final structural & large-aggregate verification gates, then freeze.
 	if err := cgu.VerifyAndFreeze(); err != nil {
 		return nil, fmt.Errorf("lower verify: %w", err)
 	}

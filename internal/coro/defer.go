@@ -66,10 +66,14 @@ func isSelfUnwindSym(sym string) bool {
 	return strings.HasSuffix(sym, DeferUnwindSymSuffix) || strings.HasSuffix(sym, ".$deferChain")
 }
 
+func isSelfUnwindFunc(fn goir.Func) bool {
+	return fn.IsWrapper() && isSelfUnwindSym(fn.Sym())
+}
+
 func isAlreadyDesugaredUnwindPush(fn goir.Func, scan funcSuspendScan) bool {
 	if len(scan.deferPushes) == 1 && !scan.hasDeferRun {
 		sym := fn.Value(scan.deferPushes[0].val).SymName()
-		if sym == fn.Sym()+DeferUnwindSymSuffix || (isSelfUnwindSym(fn.Sym()) && sym == fn.Sym()) {
+		if sym == fn.Sym()+DeferUnwindSymSuffix || (isSelfUnwindFunc(fn) && sym == fn.Sym()) {
 			return true
 		}
 	}
@@ -252,7 +256,7 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 		return fn, false, false, nil
 	}
 	unwindSym := fn.Sym() + DeferUnwindSymSuffix
-	if len(pushes) == 1 && !hasDeferRun && (pushes[0].symName == unwindSym || (isSelfUnwindSym(fn.Sym()) && pushes[0].symName == fn.Sym())) {
+	if len(pushes) == 1 && !hasDeferRun && (pushes[0].symName == unwindSym || (isSelfUnwindFunc(fn) && pushes[0].symName == fn.Sym())) {
 		return fn, false, false, nil
 	}
 

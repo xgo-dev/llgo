@@ -2,13 +2,7 @@ package irgate_test
 
 import (
 	"context"
-	"debug/elf"
-	"debug/macho"
-	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -17,188 +11,6 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 )
-
-// verifyLinuxELFEHFrameFDE confirms via nm + llvm-dwarfdump/readelf/objdump
-// that symName in an unstripped Linux ELF binary has a real .eh_frame FDE
-// (strictly inside the .eh_frame section, never .debug_frame) covering
-// symAddr.
-func verifyLinuxELFEHFrameFDE(t *testing.T, binPath, symName string) {
-	t.Helper()
-	if runtime.GOOS != "linux" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
-		return
-	}
-	nmBin, err := exec.LookPath("nm")
-	if err != nil {
-		return
-	}
-	nmOut, err := exec.Command(nmBin, "-n", binPath).CombinedOutput()
-	if err != nil {
-		t.Fatalf("nm %s: %v\n%s", binPath, err, nmOut)
-	}
-	var symAddr uint64
-	foundSym := false
-	for _, line := range strings.Split(string(nmOut), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 3 && fields[2] == symName {
-			if addr, perr := strconv.ParseUint(fields[0], 16, 64); perr == nil {
-				symAddr = addr
-				foundSym = true
-				break
-			}
-		}
-	}
-	if !foundSym {
-		t.Fatalf("symbol %q not found in %s", symName, binPath)
-	}
-
-	if dumpBin, err := exec.LookPath("llvm-dwarfdump"); err == nil {
-		frameOut, err := exec.Command(dumpBin, "--eh-frame", binPath).CombinedOutput()
-		if err != nil {
-			t.Fatalf("llvm-dwarfdump --eh-frame %s: %v\n%s", binPath, err, frameOut)
-		}
-		// llvm-dwarfdump --eh-frame prints both ".debug_frame contents:" and
-		// ".eh_frame contents:"; slice strictly to ".eh_frame contents:" so
-		// .debug_frame entries can never satisfy this check.
-		const ehHeader = ".eh_frame contents:"
-		text := string(frameOut)
-		ehIdx := strings.Index(text, ehHeader)
-		if ehIdx < 0 {
-			t.Fatalf("%s: missing %q in llvm-dwarfdump --eh-frame output for %s", symName, ehHeader, binPath)
-		}
-		ehSection := text[ehIdx+len(ehHeader):]
-		if nextSec := strings.Index(ehSection, " contents:"); nextSec >= 0 {
-			ehSection = ehSection[:nextSec]
-		}
-		rePC := regexp.MustCompile(`pc=([0-9a-fA-F]+)\.\.\.?([0-9a-fA-F]+)`)
-		for _, m := range rePC.FindAllStringSubmatch(ehSection, -1) {
-			lo, err1 := strconv.ParseUint(m[1], 16, 64)
-			hi, err2 := strconv.ParseUint(m[2], 16, 64)
-			if err1 == nil && err2 == nil && lo <= symAddr && symAddr < hi {
-				return
-			}
-		}
-		t.Fatalf("%s (%#x): no .eh_frame FDE covers first instruction in %s (llvm-dwarfdump --eh-frame)", symName, symAddr, binPath)
-	}
-
-	var frameOut []byte
-	if readelfBin, err := exec.LookPath("readelf"); err == nil {
-		frameOut, err = exec.Command(readelfBin, "--debug-dump=frames", binPath).CombinedOutput()
-		if err != nil {
-			t.Fatalf("readelf --debug-dump=frames %s: %v\n%s", binPath, err, frameOut)
-		}
-	} else if objdumpBin, err := exec.LookPath("objdump"); err == nil {
-		frameOut, err = exec.Command(objdumpBin, "--dwarf=frames", binPath).CombinedOutput()
-		if err != nil {
-			t.Fatalf("objdump --dwarf=frames %s: %v\n%s", binPath, err, frameOut)
-		}
-	} else {
-		return
-	}
-
-	const ehHeader = "Contents of the .eh_frame section:"
-	text := string(frameOut)
-	ehIdx := strings.Index(text, ehHeader)
-	if ehIdx < 0 {
-		t.Fatalf("%s: missing %q in frame dump for %s", symName, ehHeader, binPath)
-	}
-	ehSection := text[ehIdx+len(ehHeader):]
-	if nextSec := strings.Index(ehSection, "Contents of the "); nextSec >= 0 {
-		ehSection = ehSection[:nextSec]
-	}
-	rePC := regexp.MustCompile(`pc=([0-9a-fA-F]+)\.\.([0-9a-fA-F]+)`)
-	for _, m := range rePC.FindAllStringSubmatch(ehSection, -1) {
-		lo, err1 := strconv.ParseUint(m[1], 16, 64)
-		hi, err2 := strconv.ParseUint(m[2], 16, 64)
-		if err1 == nil && err2 == nil && lo <= symAddr && symAddr < hi {
-			return
-		}
-	}
-	t.Fatalf("%s (%#x): no .eh_frame FDE covers first instruction in %s", symName, symAddr, binPath)
-}
-
-// readBinaryFuncSizes returns the byte size of each requested symbol from an
-// unstripped Mach-O or ELF executable so framed-fault offsets are validated
-// against exact emitted function ranges without basic-block layout assumptions.
-func readBinaryFuncSizes(t *testing.T, binPath string, wantSyms []string) map[string]uint64 {
-	t.Helper()
-	want := make(map[string]bool, len(wantSyms))
-	for _, s := range wantSyms {
-		want[s] = true
-	}
-	out := make(map[string]uint64, len(wantSyms))
-	switch runtime.GOOS {
-	case "darwin":
-		mf, err := macho.Open(binPath)
-		if err != nil {
-			t.Fatalf("macho.Open(%s): %v", binPath, err)
-		}
-		defer mf.Close()
-		sec := mf.Section("__text")
-		if sec == nil || mf.Symtab == nil {
-			t.Fatalf("missing __text or symtab in %s", binPath)
-		}
-		textLo, textHi := sec.Addr, sec.Addr+sec.Size
-		type symEnt struct {
-			name string
-			addr uint64
-		}
-		var syms []symEnt
-		for _, s := range mf.Symtab.Syms {
-			if s.Value >= textLo && s.Value < textHi && s.Type&0xe0 == 0 {
-				syms = append(syms, symEnt{name: strings.TrimPrefix(s.Name, "_"), addr: s.Value})
-			}
-		}
-		slices.SortFunc(syms, func(a, b symEnt) int {
-			if a.addr < b.addr {
-				return -1
-			}
-			if a.addr > b.addr {
-				return 1
-			}
-			return 0
-		})
-		for i, s := range syms {
-			if !want[s.name] {
-				continue
-			}
-			hi := textHi
-			for j := i + 1; j < len(syms); j++ {
-				if syms[j].addr > s.addr {
-					hi = syms[j].addr
-					break
-				}
-			}
-			out[s.name] = hi - s.addr
-		}
-	case "linux":
-		ef, err := elf.Open(binPath)
-		if err != nil {
-			t.Fatalf("elf.Open(%s): %v", binPath, err)
-		}
-		defer ef.Close()
-		syms, err := ef.Symbols()
-		if err != nil {
-			t.Fatalf("elf.Symbols(%s): %v", binPath, err)
-		}
-		for _, s := range syms {
-			if want[s.Name] && s.Size > 0 {
-				out[s.Name] = s.Size
-			}
-		}
-	}
-	return out
-}
-
-func darwinThinLTOLDFlags(clangPath string) []string {
-	if clangPath == "" {
-		return nil
-	}
-	libLTO := filepath.Join(filepath.Dir(filepath.Dir(clangPath)), "lib", "libLTO.dylib")
-	if _, err := os.Stat(libLTO); err == nil {
-		return []string{fmt.Sprintf("-extldflags=%q", "-Wl,-lto_library,"+libLTO)}
-	}
-	return nil
-}
 
 // TestE2E_EHFaultClobberAndLinknameProvenance verifies in all 6 modes
 // (-O0/-O2 x default / -pclntab=none / -pclntab=none -ldflags="-s -w") plus
@@ -220,6 +32,10 @@ func TestE2E_EHFaultClobberAndLinknameProvenance(t *testing.T) {
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/ehprov\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "frameless_leaf.c", `#include <stdint.h>
+unsigned char llgo_test_frameless_leaf(const unsigned char *p) { return *p; }
+uintptr_t llgo_test_frameless_leaf_addr(void) { return (uintptr_t)&llgo_test_frameless_leaf; }
+`)
 	writeTestFile(t, modDir, "main.go", `package main
 
 import (
@@ -231,12 +47,20 @@ import (
 	"unsafe"
 )
 
+//go:linkname cFramelessLeaf C.llgo_test_frameless_leaf
+func cFramelessLeaf(p *byte) byte
+
+//go:linkname cFramelessLeafAddr C.llgo_test_frameless_leaf_addr
+func cFramelessLeafAddr() uintptr
+
 var (
 	clobberMask uintptr = 0x55aa55aa
 	clobberZero uintptr = 0
 	faultOut    byte
 	callSink    uint64
 	switchSel   int = 7
+	eqBufA      = [24]byte{1, 2, 3, 4, 5}
+	eqBufB      = [24]byte{1, 2, 3, 4, 5}
 )
 
 //go:noinline
@@ -533,7 +357,49 @@ func testRecursiveLeafFault() {
 	fmt.Printf("FRAMED_OFF main.recursiveLeafDispatch %x\n", pcs[runStart]-recEntry)
 }
 
+//go:noinline
+func framelessCLeafCaller(outAnchor *uintptr) byte {
+	pc, _, _, _ := runtime.Caller(0)
+	*outAnchor = pc
+	v := cFramelessLeaf((*byte)(unsafe.Pointer(uintptr(0x2c00))))
+	faultOut ^= v
+	return v + 1
+}
+
+func testFramelessCLeafFault() {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return
+	}
+	leafEntry := cFramelessLeafAddr()
+	var anchor uintptr
+	var rec any
+	var pcs [32]uintptr
+	var n int
+	func() {
+		defer func() {
+			n = runtime.Callers(1, pcs[:])
+			rec = recover()
+		}()
+		faultOut = framelessCLeafCaller(&anchor)
+	}()
+	assertFaultError("frameless-c-leaf", rec)
+	foundOff := uintptr(0)
+	for i := 0; i < n; i++ {
+		if pcs[i] >= leafEntry && pcs[i] <= leafEntry+0x200 {
+			foundOff = pcs[i] - leafEntry
+			break
+		}
+	}
+	if foundOff == 0 {
+		panic(fmt.Sprintf("frameless-c-leaf: fault PC missing from Callers (leafEntry=%#x pcs=%x)", leafEntry, pcs[:n]))
+	}
+	fmt.Printf("FRAMED_OFF llgo_test_frameless_leaf %x\n", foundOff)
+}
+
 func testIndirectClobberLeafFaults() {
+	if eqBufA != eqBufB {
+		panic("memequal mismatch")
+	}
 	if !supportsHardwareFault() {
 		return
 	}
@@ -554,6 +420,7 @@ func testIndirectClobberLeafFaults() {
 	recursiveDispatchFn = recursiveLeafDispatch
 	indirectFramedRecursive = framedRecursiveAfterCallFault
 	testRecursiveLeafFault()
+	testFramelessCLeafFault()
 
 	runFramedAfterCallCheck("framed-early-ret", "framedAfterCallEarlyRetFault",
 		reflect.ValueOf(framedAfterCallEarlyRetFault).Pointer(), 0, 0)
@@ -578,6 +445,7 @@ func main() {
 		"main.framedRecursiveAfterCallFault",
 		"main.leafPureNoCallSameSig",
 		"main.recursiveLeafDispatch",
+		"llgo_test_frameless_leaf",
 	}
 
 	type modeCase struct {
@@ -606,11 +474,13 @@ func main() {
 			ldFlags:   darwinThinLTOLDFlags(be.ClangPath()),
 		})
 	}
-	refSizes := make(map[build.OptLevel]map[string]uint64)
+	checkUnixFaultBounds := (runtime.GOOS == "darwin" || runtime.GOOS == "linux") &&
+		(runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64")
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			outBin := filepath.Join(t.TempDir(), "eh_prov_"+tc.name)
+			outDir := t.TempDir()
+			outBin := filepath.Join(outDir, "eh_prov_"+tc.name)
 			if spec.IsWindows() {
 				outBin += ".exe"
 			}
@@ -631,19 +501,30 @@ func main() {
 			if err != nil {
 				t.Fatalf("Build(%s): %v", tc.name, err)
 			}
-			if runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") && len(tc.ldFlags) == 0 && tc.opt == build.OptO2 {
-				verifyLinuxELFEHFrameFDE(t, res.OutputPath, "main.leafFirstInsnFault")
-				verifyLinuxELFEHFrameFDE(t, res.OutputPath, "main.leafPureNoCallFault")
-			}
 			var symSizes map[string]uint64
-			isStripped := slices.Contains(tc.ldFlags, "-s")
-			if !isStripped && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
-				symSizes = readBinaryFuncSizes(t, res.OutputPath, wantBoundSyms)
-				if tc.lto == "" && refSizes[tc.opt] == nil {
-					refSizes[tc.opt] = symSizes
+			symBinPath := res.OutputPath
+			if checkUnixFaultBounds {
+				if slices.Contains(tc.ldFlags, "-s") {
+					// Build an unstripped twin with identical codegen/debug settings
+					// so stripped subtests run standalone with exact symbol sizes.
+					unstrippedCfg := cfg
+					unstrippedCfg.OutputPath = filepath.Join(outDir, "eh_prov_"+tc.name+"_syms")
+					unstrippedCfg.LDFlags = nil
+					ures, uerr := drv.Build(context.Background(), unstrippedCfg, ".")
+					if uerr != nil {
+						t.Fatalf("Build(%s unstripped twin): %v", tc.name, uerr)
+					}
+					symBinPath = ures.OutputPath
 				}
-			} else if isStripped {
-				symSizes = refSizes[tc.opt]
+				symSizes = readBinaryFuncSizes(t, symBinPath, wantBoundSyms)
+				if runtime.GOARCH == "arm64" {
+					verifyArm64FramelessLeaf(t, symBinPath, "llgo_test_frameless_leaf", symSizes["llgo_test_frameless_leaf"])
+				}
+				if runtime.GOOS == "linux" && tc.opt == build.OptO2 && !slices.Contains(tc.ldFlags, "-s") {
+					verifyLinuxELFEHFrameFDE(t, symBinPath, "main.leafFirstInsnFault")
+					verifyLinuxELFEHFrameFDE(t, symBinPath, "main.leafPureNoCallFault")
+					verifyLinuxELFEHFrameFDE(t, symBinPath, "runtime.memequal")
+				}
 			}
 			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
 			if gotErr != "" {
@@ -653,7 +534,7 @@ func main() {
 			if len(lines) == 0 || lines[len(lines)-1] != "FAULT_PROVENANCE_OK" {
 				t.Fatalf("%s: stdout=%q missing FAULT_PROVENANCE_OK", tc.name, gotOut)
 			}
-			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+			if checkUnixFaultBounds {
 				checked := 0
 				for _, line := range lines[:len(lines)-1] {
 					if !strings.HasPrefix(line, "FRAMED_OFF ") {
@@ -672,8 +553,6 @@ func main() {
 					if sz == 0 {
 						t.Fatalf("%s: missing binary symbol size for %s (sizes=%v)", tc.name, sym, symSizes)
 					}
-					// Note: on arm64 a fault on the last instruction pushes faultPC+4 == sz,
-					// so allow off <= sz (strictly < sz for non-last insns, <= sz if fault is final insn).
 					if off == 0 || off > sz {
 						t.Fatalf("%s: %s fault offset %#x outside emitted function size %#x", tc.name, sym, off, sz)
 					}

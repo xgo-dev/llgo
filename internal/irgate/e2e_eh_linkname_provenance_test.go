@@ -66,6 +66,36 @@ func userFakeExprMatch(out *any) {
 	*out = helperIndirectRecover()
 }
 
+//go:linkname userFakeReflect reflect.callMethod$sb$resume
+//go:noinline
+func userFakeReflect(out *any) {
+	*out = helperIndirectRecover()
+}
+
+//go:linkname userFakeMval main.Fake$mval1
+//go:noinline
+func userFakeMval(out *any) {
+	*out = helperIndirectRecover()
+}
+
+//go:linkname userFakeMvalSB main.Fake$mval1$sb$resume
+//go:noinline
+func userFakeMvalSB(out *any) {
+	*out = helperIndirectRecover()
+}
+
+//go:linkname userFakeDefer main.Fake$defer1
+//go:noinline
+func userFakeDefer(out *any) {
+	*out = helperIndirectRecover()
+}
+
+//go:linkname userFakeDwrap main.Fake$dwrap1
+//go:noinline
+func userFakeDwrap(out *any) {
+	*out = helperIndirectRecover()
+}
+
 type exprRecv struct{ got *any }
 
 //go:noinline
@@ -94,6 +124,11 @@ func testOpaqueFakeWrappersAndRealExpr() {
 	checkOpaque("resumeUnwind", userFakeResumeUnwind)
 	checkOpaque("fakeExpr", userFakeExpr)
 	checkOpaque("fakeExprMatch", userFakeExprMatch)
+	checkOpaque("fakeReflectBridge", userFakeReflect)
+	checkOpaque("fakeMval", userFakeMval)
+	checkOpaque("fakeMvalSB", userFakeMvalSB)
+	checkOpaque("fakeDefer", userFakeDefer)
+	checkOpaque("fakeDwrap", userFakeDwrap)
 
 	// Positive control: genuine compiler-synthesized method-expression wrapper
 	// carries goir.PolicyWrapper and MUST allow direct recover().
@@ -107,23 +142,27 @@ func testOpaqueFakeWrappersAndRealExpr() {
 	}
 }
 
-//go:linkname userSuspendingDollarSB main.F$sb
+// Non-panicking sibling main.F alongside panicking suspending main.F$sb:
+// verifies CoroFrameMetaByResume resolves main.F$sb (not main.F) for both
+// child-resume BlockInvoke preservation and PCLN GoName formatting.
+//go:linkname plainNonPanickingF main.F
 //go:noinline
-func userSuspendingDollarSB(delta int, callersOut *int) (out int, tag string) {
-	out = 42
-	tag = "kept-named"
-	defer func() {
-		_ = recover()
-	}()
-	time.Sleep(2 * time.Millisecond)
-	out += delta
-	var pcs [32]uintptr
-	*callersOut = runtime.Callers(1, pcs[:])
-	panic("boom-in-F$sb")
+func plainNonPanickingF(x int) int {
+	return x + 1
 }
 
 //go:noinline
-func userSuspendingPlainControl(delta int, callersOut *int) (out int, tag string) {
+func suspendingChildPanic(delta int) int {
+	time.Sleep(2 * time.Millisecond)
+	if delta > 0 {
+		panic("child-boom")
+	}
+	return delta
+}
+
+//go:linkname userSuspendingDollarSB main.F$sb
+//go:noinline
+func userSuspendingDollarSB(delta int, callersOut *int, frameNameOut *string) (out int, tag string) {
 	out = 42
 	tag = "kept-named"
 	defer func() {
@@ -133,13 +172,41 @@ func userSuspendingPlainControl(delta int, callersOut *int) (out int, tag string
 	out += delta
 	var pcs [32]uintptr
 	*callersOut = runtime.Callers(1, pcs[:])
-	panic("boom-in-plain")
+	if *callersOut > 0 {
+		fr, _ := runtime.CallersFrames(pcs[:1]).Next()
+		*frameNameOut = fr.Function
+	}
+	_ = suspendingChildPanic(delta)
+	return
+}
+
+//go:noinline
+func userSuspendingPlainControl(delta int, callersOut *int, frameNameOut *string) (out int, tag string) {
+	out = 42
+	tag = "kept-named"
+	defer func() {
+		_ = recover()
+	}()
+	time.Sleep(2 * time.Millisecond)
+	out += delta
+	var pcs [32]uintptr
+	*callersOut = runtime.Callers(1, pcs[:])
+	if *callersOut > 0 {
+		fr, _ := runtime.CallersFrames(pcs[:1]).Next()
+		*frameNameOut = fr.Function
+	}
+	_ = suspendingChildPanic(delta)
+	return
 }
 
 func testSuspendingDollarSBNamedRecover() {
+	if plainNonPanickingF(6) != 7 {
+		panic("main.F mismatch")
+	}
 	var plainN, gotN int
-	plainOut, plainTag := userSuspendingPlainControl(10, &plainN)
-	gotOut, gotTag := userSuspendingDollarSB(10, &gotN)
+	var plainName, gotName string
+	plainOut, plainTag := userSuspendingPlainControl(10, &plainN, &plainName)
+	gotOut, gotTag := userSuspendingDollarSB(10, &gotN, &gotName)
 	if plainOut != 52 || plainTag != "kept-named" {
 		panic(fmt.Sprintf("plain control recovered named results = (%d, %q), want (52, \"kept-named\")", plainOut, plainTag))
 	}
@@ -148,6 +215,11 @@ func testSuspendingDollarSBNamedRecover() {
 	}
 	if gotN != plainN {
 		panic(fmt.Sprintf("main.F$sb$resume wrongly skipped in Callers: got=%d != plain=%d", gotN, plainN))
+	}
+	// When PCLN symbols are present (plainName formatted as "main.userSuspendingPlainControl"),
+	// main.F$sb$resume must format as "main.F$sb" (never suffix-trimmed "main.F").
+	if plainName == "main.userSuspendingPlainControl" && gotName != "main.F$sb" {
+		panic(fmt.Sprintf("main.F$sb$resume formatted as %q, want \"main.F$sb\" (plain=%q)", gotName, plainName))
 	}
 }
 

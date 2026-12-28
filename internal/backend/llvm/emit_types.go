@@ -248,7 +248,7 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	// Functions carrying AttrUWTableAsync (SetPanicOnFault) emit uwtable(async)
 	// so unwind tables remain accurate at arbitrary faulting instructions.
 	if isDef && e.opts.Target != nil {
-		if spec.HasAttr(lir.AttrUWTableAsync) && (e.opts.Target.UsesDwarfEH() || e.opts.Target.IsWindows()) {
+		if (spec.HasAttr(lir.AttrUWTableAsync) || e.opts.AsyncUnwind) && (e.opts.Target.UsesDwarfEH() || e.opts.Target.IsWindows()) {
 			attrs = append(attrs, "uwtable(async)")
 		} else if e.opts.Target.IsWindows() || (!spec.HasAttr(lir.AttrNoUnwind) && e.opts.Target.UsesDwarfEH()) {
 			attrs = append(attrs, "uwtable(sync)")

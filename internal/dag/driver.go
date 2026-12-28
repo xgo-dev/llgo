@@ -360,9 +360,9 @@ func (d *Driver) buildWithGraph(
 	}
 	disableShrinkWrap := shouldDisableShrinkWrap(prepared)
 	ltoEnabled = effectiveLTOForShrinkWrap(cfg, ltoEnabled, disableShrinkWrap)
-	baseCodegenCfg := mixCodegenDisableShrinkWrap(computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest), disableShrinkWrap)
+	baseCodegenCfg := mixCodegenFaultOpts(computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest), disableShrinkWrap, shouldEnableAsyncUnwind(prepared))
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, false, true)
-	backendOpts.DisableShrinkWrap = disableShrinkWrap
+	applyPreparedFaultBackendOpts(&backendOpts, prepared)
 
 	// Share a single codegen semaphore between package shards and the concurrent runtime unit.
 	codegenSem := newPrioritySem(max(sched.maxWorkers, 1))
@@ -429,7 +429,7 @@ func (d *Driver) buildWithGraph(
 			cgoLibs = append(cgoLibs, ldLibs...)
 			cgoExtraFlags = append(cgoExtraFlags, ldExtra...)
 			if len(cm.companionC) > 0 {
-				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(cfg, disableShrinkWrap))
+				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap))
 				if cerr != nil {
 					return nil, metrics, cerr
 				}
@@ -439,7 +439,7 @@ func (d *Driver) buildWithGraph(
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
 			hasNativeOrCgo = true
-			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(cfg, disableShrinkWrap))
+			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap))
 			if nerr != nil {
 				return nil, metrics, nerr
 			}

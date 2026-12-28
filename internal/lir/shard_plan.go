@@ -205,19 +205,19 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		funcWeights[fi] = w
 		return w
 	}
-	// Longest suffixes first; if the longest textual suffix has no defined
-	// parent in this CGU, continue trying shorter suffixes so e.g.
-	// (F$deferUnwind, F$deferUnwind$resume) still co-locate without F.
+	// Longest suffixes first; skip unmatched parents to try shorter suffixes.
 	companionSuffixes := [6]string{
-		"$deferUnwind$resumeUnwind",
-		"$deferUnwind$resume",
-		"$sb$resume",
-		"$deferUnwind",
-		"$resumeUnwind",
-		"$resume",
+		"$deferUnwind$resumeUnwind", "$deferUnwind$resume", "$sb$resume",
+		"$deferUnwind", "$resumeUnwind", "$resume",
 	}
 	directParentIdx := func(fi int) (int, bool) {
-		sym := fc.FuncAt(fi).Sym()
+		ff := fc.FuncAt(fi)
+		if owner := ff.OwnerSym(); owner != "" {
+			if pIdx, hasParent := defFuncIdxBySym[owner]; hasParent && pIdx != fi {
+				return pIdx, true
+			}
+		}
+		sym := ff.Sym()
 		for _, sfx := range companionSuffixes {
 			if base, ok := strings.CutSuffix(sym, sfx); ok {
 				if pIdx, hasParent := defFuncIdxBySym[base]; hasParent && pIdx != fi {

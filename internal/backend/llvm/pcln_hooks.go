@@ -51,17 +51,11 @@ func objectFormatForTarget(rt resolvedTarget) objpcln.ObjectFormat {
 // sections (PCLNEmbedded) or returns a cached per-CGU PCLN unit blob while
 // keeping the object clean (PCLNExternal), stripping DWARF when !opts.DebugInfo.
 func (b *Backend) compileObjectWithPCLN(irText string, cgu *lir.CGU, rt resolvedTarget, opts backend.Options) ([]byte, []byte, error) {
-	obj, _, err := b.compileWithClang(irText, rt, backend.Options{
-		Target:            opts.Target,
-		OptLevel:          opts.OptLevel,
-		EmitObject:        true,
-		DebugInfo:         opts.DebugInfo,
-		Race:              opts.Race,
-		ASan:              opts.ASan,
-		MSan:              opts.MSan,
-		LLVMPGO:           opts.LLVMPGO,
-		DisableShrinkWrap: opts.DisableShrinkWrap,
-	})
+	objOpts := opts
+	objOpts.EmitObject = true
+	objOpts.EmitBitcode = false
+	objOpts.EmitIR = false
+	obj, _, err := b.compileWithClang(irText, rt, objOpts)
 	if err != nil {
 		return nil, nil, err
 	}

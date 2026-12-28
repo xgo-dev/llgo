@@ -160,6 +160,7 @@ func (c *CGU) ComputeHash() [32]byte {
 	bh.writeU64(uint64(len(c.Funcs)))
 	for _, f := range c.Funcs {
 		bh.writeStr(f.Spec.Sym)
+		bh.writeStr(f.Spec.OwnerSym)
 		bh.writeU64(uint64(f.Spec.Linkage))
 		bh.writeU64(uint64(f.Spec.Vis))
 		bh.writeU64(uint64(f.Spec.Attr))

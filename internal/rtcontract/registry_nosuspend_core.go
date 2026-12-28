@@ -273,6 +273,7 @@ func init() {
 		"runtime.ehIsCoroRecoverWrapName",
 		"runtime.ehIsDeferChainWrapName",
 		"runtime.ehIsDeferThunkName",
+		"runtime.ehFaultLeafPC",
 		"runtime.ehIsFaultException",
 		"runtime.ehIsGoException",
 		"runtime.ehIsMethodValueThunkName",

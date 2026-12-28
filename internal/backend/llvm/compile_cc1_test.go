@@ -584,8 +584,9 @@ func TestDisableShrinkWrapClangArgsAndDarwinArm64Object(t *testing.T) {
 }
 
 func TestUWTableAsyncAndThinLTOBitcodeSummary(t *testing.T) {
-	// 1. AttrUWTableAsync emits uwtable(async) (never uwtable(sync)) on DWARF-EH
-	//    and Windows targets.
+	// 1. AttrUWTableAsync and backend.Options.AsyncUnwind emit uwtable(async)
+	//    (never uwtable(sync)) on DWARF-EH and Windows targets, even on
+	//    AttrNoUnwind runtime helpers such as runtime.memequal.
 	cgu := lir.NewCGU("example.com/uwasync", 8)
 	i64T := cgu.AddType(lir.PhysI64, 8, 8)
 	fn := cgu.AddFunc(lir.FuncSpec{
@@ -597,18 +598,40 @@ func TestUWTableAsyncAndThinLTOBitcodeSummary(t *testing.T) {
 	b0 := fn.AddBlock()
 	p0 := fn.AddValue(b0, lir.OpParam, i64T, 0, "x")
 	fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{p0}, nil)
+	fnRT := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.memequal",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrNoInline | lir.AttrNoUnwind,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	br0 := fnRT.AddBlock()
+	pr0 := fnRT.AddValue(br0, lir.OpParam, i64T, 0, "x")
+	fnRT.SetBlock(br0, lir.BlockRet, []ssa.ValueID{pr0}, nil)
+	cgu.Debug = &lir.DebugInfo{
+		Producer:     "LLGo",
+		UnitName:     "uwasync",
+		AddrSize:     8,
+		DWARFVersion: 5,
+		Files:        []string{"uw.go"},
+		Subprograms: []lir.DebugSubprogram{
+			{Sym: "example.com/uwasync.Load", LinkageName: "example.com/uwasync.Load", Line: 5, IsDefined: true, Loc: lir.SrcLoc{FileIdx: 1, Line: 5}},
+		},
+	}
 
 	for _, tgt := range [][2]string{{"linux", "arm64"}, {"linux", "amd64"}, {"darwin", "arm64"}, {"windows", "amd64"}} {
 		spec, err := target.Resolve(tgt[0], tgt[1], "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		ir, err := EmitIR(cgu, backend.Options{Target: spec})
+		ir, err := EmitIR(cgu, backend.Options{Target: spec, AsyncUnwind: true})
 		if err != nil {
 			t.Fatalf("%v EmitIR: %v", tgt, err)
 		}
 		if !strings.Contains(ir, "uwtable(async)") || strings.Contains(ir, "uwtable(sync)") {
 			t.Fatalf("%v expected uwtable(async) without uwtable(sync):\n%s", tgt, ir)
+		}
+		if !strings.Contains(ir, "nounwind uwtable(async)") {
+			t.Fatalf("%v expected AttrNoUnwind runtime.memequal to retain nounwind + uwtable(async):\n%s", tgt, ir)
 		}
 	}
 
@@ -669,5 +692,23 @@ func TestUWTableAsyncAndThinLTOBitcodeSummary(t *testing.T) {
 	}
 	if strings.Contains(fullDis, "^0 = module:") {
 		t.Fatalf("LTOThin=false bitcode unexpectedly contains ThinLTO module summary")
+	}
+
+	// 3. Combined EmitObject + EmitBitcode + LTOThin + PCLNEmbedded (exercises
+	//    the wantPCLN bitcode leg in CompileCGU) must emit BOTH embedded PCLN
+	//    on the object AND ThinLTO summary on the bitcode.
+	outBoth, err := b.CompileCGU(cgu, backend.Options{
+		Target:      spec,
+		OptLevel:    backend.OptO2,
+		EmitObject:  true,
+		EmitBitcode: true,
+		LTOThin:     true,
+		PCLNMode:    backend.PCLNEmbedded,
+	})
+	if err != nil {
+		t.Fatalf("CompileCGU(EmitObject+EmitBitcode+LTOThin+PCLNEmbedded): %v", err)
+	}
+	if len(outBoth.Object) == 0 || !strings.Contains(disText(outBoth.Bitcode), "^0 = module:") {
+		t.Fatalf("wantPCLN bitcode leg dropped LTOThin (obj=%d B, missing ^0 = module:)", len(outBoth.Object))
 	}
 }

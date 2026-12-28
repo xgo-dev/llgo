@@ -68,10 +68,14 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 				(fn.DebugMeta == nil || fn.DebugMeta.Loc.Line == 0)) {
 			flags |= FlagWrapper
 		}
+		goName := FormatGoFuncName(cgu.ID, sym)
+		if fn.Spec.OwnerSym != "" {
+			goName = FormatGoFuncName(cgu.ID, fn.Spec.OwnerSym)
+		}
 		meta := cguFuncMeta{
 			sym:    sym,
 			asmSym: asmSym,
-			goName: FormatGoFuncName(cgu.ID, sym),
+			goName: goName,
 			flags:  flags,
 		}
 		m[asmSym] = meta

@@ -57,6 +57,11 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		return
 	}
 	baseSym, meta, hasMeta := resolveCoroOwnerMeta(pkg, sym)
+	if hasMeta && meta.OrigSym != "" {
+		spec.OwnerSym = meta.OrigSym
+	} else {
+		spec.OwnerSym = baseSym
+	}
 	parentSym := strings.TrimSuffix(baseSym, "$deferUnwind")
 	if isParentLinkOnce(pkg, fn, parentSym) {
 		spec.Linkage = lir.LinkWeakODR
@@ -277,39 +282,42 @@ const (
 	ehWrapKindTransparent = 4
 )
 
-func isReflectTransparentBridgeSym(sym string) bool {
-	switch trimResumeSuffix(sym) {
-	case "reflect.callReflect", "reflect.callMethod",
-		"reflect.Value.call", "(reflect.Value).call",
-		"runtime.reflectcall", "runtime.rtReflectCallDispatch":
-		return true
+func isReflectTransparentBridgeSym(pkgPath, sym string) bool {
+	switch pkgPath {
+	case "reflect":
+		return sym == "reflect.callReflect" || sym == "reflect.callMethod" ||
+			sym == "reflect.Value.call" || sym == "(reflect.Value).call"
+	case "runtime":
+		return sym == "runtime.reflectcall" || sym == "runtime.rtReflectCallDispatch"
 	}
 	return false
 }
 
 // ehWrapKind returns the runtime.ehEnterWrap kind for compiler-synthesized
 // transparent EH wrappers (carried via goir.PolicyWrapper -> lir.AttrWrapper),
-// reflection dispatch bridges (initial and resumed), and single-body $sb$resume
-// trampolines so direct-defer recover(), ehDirectHostMatchesOwnerFP, and active
-// physical Callers work identically under -pclntab=none and stripped (-s -w)
-// builds without symbols or PCLN.
+// genuine reflect/runtime dispatch bridges (initial and synthesized resumes),
+// and single-body $sb$resume trampolines so direct-defer recover() and active
+// physical Callers work identically without symbols or PCLN.
 func (fl *funcLowerer) ehWrapKind() int64 {
 	if fl.pl.opts.Target != nil && (fl.pl.opts.Target.IsWasm() || fl.pl.opts.Target.IsBareMetal()) {
 		return 0
 	}
+	pkgPath := fl.pl.pkg.PkgPath()
 	sym := fl.goFn.Sym()
 	ownerSym := sym
 	if fl.isResumeFn {
 		origSym, meta, hasMeta := resolveCoroOwnerMeta(fl.pl.pkg, sym)
-		ownerSym = origSym
-		if hasMeta && meta.IsSingleBody && fl.pl.pkg.PkgPath() != "runtime" {
-			return ehWrapKindSingleBody
+		if hasMeta {
+			ownerSym = origSym
+			if meta.IsSingleBody && pkgPath != "runtime" {
+				return ehWrapKindSingleBody
+			}
 		}
 	}
-	if isReflectTransparentBridgeSym(ownerSym) {
+	if isReflectTransparentBridgeSym(pkgPath, ownerSym) {
 		return ehWrapKindTransparent
 	}
-	if fl.pl.pkg.PkgPath() == "runtime" {
+	if pkgPath == "runtime" {
 		return 0
 	}
 	if isCoroDeferUnwindFunc(fl.goFn) {
@@ -672,20 +680,18 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 }
 
 // applyFuncNoUnwindAttr marks fn with lir.AttrNoUnwind when it has no defers
-// and every call in its finalized LIR is proven non-unwinding (zero
-// BlockInvoke, zero OpLandingPad/OpResume, zero non-FlagNoUnwind calls),
-// letting LLVM omit uwtable(sync) and .eh_frame unwind metadata soundly.
-// When runtime/debug.SetPanicOnFault is reachable (facts.HasPanicOnFault()),
-// non-runtime user functions retain uwtable(sync) / .eh_frame FDEs so
-// _Unwind_FindEnclosingFunction and _Unwind_ForcedUnwind can unwind any
-// faulting instruction on Linux without PCLN.
+// and every call in its finalized LIR is proven non-unwinding. When
+// facts.HasPanicOnFault() is true, all defined functions receive AttrUWTableAsync
+// and non-runtime functions omit AttrNoUnwind so calls remain unwindable.
 func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts) {
 	if fn == nil || fn.NumBlocks() == 0 {
 		return
 	}
-	if facts != nil && facts.HasPanicOnFault() && (pkg == nil || !pkg.Policy().IsRuntimePkg()) {
+	if facts != nil && facts.HasPanicOnFault() {
 		fn.Spec.Attr |= lir.AttrUWTableAsync
-		return
+		if pkg == nil || !pkg.Policy().IsRuntimePkg() {
+			return
+		}
 	}
 	if meta == nil || meta.hasDefer {
 		return
@@ -713,13 +719,7 @@ func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta
 	fn.Spec.Attr |= lir.AttrNoUnwind
 }
 
-// applyDisableOptAndInlineAttrs propagates per-package `-gcflags=-N` and
-// `-gcflags=-l` through LLVM optimization and LTO:
-//   - disableOpt stamps AttrOptNone | AttrNoInline (clearing optsize/minsize/
-//     alwaysinline/inlinehint) so functions remain unoptimized even under LTO.
-//   - disableInline stamps AttrNoInline on package definitions AND FlagNoInline
-//     on call sites inside those definitions so LLVM/LTO cannot inline callees
-//     from other packages into a `-l` caller.
+// applyDisableOptAndInlineAttrs propagates per-package -gcflags=-N/-l through LLVM/LTO.
 func applyDisableOptAndInlineAttrs(cgu *lir.CGU, disableOpt, disableInline bool) {
 	if cgu == nil || (!disableOpt && !disableInline) {
 		return

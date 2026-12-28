@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -401,4 +402,123 @@ func PureLeaf(x int) int {
 	t.Run("SetPanicOnFaultReachable_NamedReturnVolatile", func(t *testing.T) {
 		inspectFaultCopy(t, factsWithFault, true)
 	})
+}
+
+func TestDualBodyDollarSBResumeUsesOwnerMayPanicAndRuntimeUWTableAsync(t *testing.T) {
+	spec, err := target.Resolve("linux", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Dual-body main.F$sb$resume must resolve owner "main.F$sb" (MayPanic=true),
+	//    NOT "main.F" (MayPanic=false), keeping BlockInvoke on its child resume call.
+	pkg := goir.NewPackage("main", 8, 8)
+	i32T := pkg.AddBasicType(goir.TypeInt32)
+	uptrT := pkg.AddBasicType(goir.TypeUnsafePtr)
+	voidSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	resSig := pkg.AddFuncType([]goir.TypeID{uptrT, uptrT, uptrT}, []goir.TypeID{i32T}, directive.CallConvGo, false)
+	fnPtrT := pkg.AddFuncType([]goir.TypeID{uptrT, uptrT, uptrT}, []goir.TypeID{i32T}, directive.CallConvGo, false)
+
+	// Non-panicking main.F alongside panicking main.F$sb + main.F$sb$resume.
+	fbF := pkg.NewFuncBuilder("main.F", voidSig)
+	fbF.NewBlock().Set(goir.Ret())
+	pkg.AddFunc(fbF)
+
+	fbFSB := pkg.NewFuncBuilder("main.F$sb", voidSig)
+	fbFSB.NewBlock().Set(goir.Ret())
+	pkg.AddFunc(fbFSB)
+
+	cleanupSym := pkg.AddSymbol("main.cleanup")
+	fbClean := pkg.NewFuncBuilder("main.cleanup", voidSig)
+	fbClean.NewBlock().Set(goir.Ret())
+	pkg.AddFunc(fbClean)
+
+	fbRes := pkg.NewFuncBuilder("main.F$sb$resume", resSig)
+	fbRes.SetPolicy(goir.PolicyCoroResume)
+	b0 := fbRes.NewBlock()
+	_, m1 := b0.AddMemOp(goir.OpDeferPush, fbRes.InitMem(), 0, cleanupSym, 0, nil)
+	fnVal := b0.AddOp(goir.OpConvert, fnPtrT, ssa.NoValue, 0, 0, fnPtrT, fbRes.Param(0)).ID()
+	callRes, m2 := b0.AddMemOp(goir.OpCallIndirect, m1.ID(), 0, 0, 0, []goir.TypeID{i32T}, fnVal, fbRes.Param(0), fbRes.Param(1), fbRes.Param(2))
+	callRes[0].AddFlags(goir.FlagDirectCall)
+	_, _ = b0.AddMemOp(goir.OpDeferRun, m2.ID(), 0, 0, 0, nil)
+	b0.Set(goir.Ret(callRes[0].ID()))
+	pkg.AddFunc(fbRes)
+	pkg.SetCoroFrameMeta("main.F$sb", goir.CoroFrameMeta{OrigSym: "main.F$sb", ResumeSym: "main.F$sb$resume", Size: 64})
+	pkg.Freeze()
+
+	sum := &goir.RawSummary{
+		PkgPath: "main",
+		Funcs: []goir.FuncSummary{
+			{Sym: "main.main", DirectCalls: []string{"main.F", "main.F$sb", "main.F$sb$resume"}},
+			{Sym: "main.F"},
+			{Sym: "main.F$sb", LocalMayPanic: true, LocalSuspend: true},
+			{Sym: "main.F$sb$resume", LocalMayPanic: true, DirectCalls: []string{"main.cleanup"}},
+			{Sym: "main.cleanup"},
+		},
+		Reach: &goir.ReachSummary{},
+	}
+	facts := ipa.Analyze([]*goir.RawSummary{sum}, ipa.PlanOptions{EntryID: "main", KeepAllSafeStd: []string{"main"}})
+	if facts.Func("main.F").MayPanic() || !facts.Func("main.F$sb").MayPanic() {
+		t.Fatalf("unexpected MayPanic facts: F=%v F$sb=%v", facts.Func("main.F").MayPanic(), facts.Func("main.F$sb").MayPanic())
+	}
+
+	cgu, err := lower.Run(pkg, facts, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	resLIR := cgu.Func("main.F$sb$resume")
+	if resLIR == nil {
+		t.Fatal("missing main.F$sb$resume in LIR")
+	}
+	if resLIR.Spec.OwnerSym != "main.F$sb" {
+		t.Fatalf("main.F$sb$resume OwnerSym = %q, want main.F$sb", resLIR.Spec.OwnerSym)
+	}
+	sawInvoke := false
+	for bi := range resLIR.NumBlocks() {
+		b := resLIR.Block(ssa.BlockID(bi))
+		if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
+			cv := resLIR.Value(b.Control(0))
+			if cv.Op == lir.OpCallIndirect {
+				if cv.HasFlag(lir.FlagNoUnwind) {
+					t.Fatal("main.F$sb$resume child-resume OpCallIndirect wrongly stamped FlagNoUnwind from main.F")
+				}
+				sawInvoke = true
+			}
+		}
+	}
+	if !sawInvoke {
+		t.Fatal("main.F$sb$resume missing BlockInvoke on panicking child-resume OpCallIndirect")
+	}
+
+	// 2. Runtime helpers (e.g. runtime.memequal) MUST also get AttrUWTableAsync
+	//    and emit uwtable(async) when facts.HasPanicOnFault() is true.
+	rtPkg := goir.NewPackage("runtime", 8, 8)
+	rtUptrT := rtPkg.AddBasicType(goir.TypeUnsafePtr)
+	boolT := rtPkg.AddBasicType(goir.TypeBool)
+	eqSig := rtPkg.AddFuncType([]goir.TypeID{rtUptrT, rtUptrT, rtUptrT}, []goir.TypeID{boolT}, directive.CallConvGo, false)
+	fbEq := rtPkg.NewFuncBuilder("runtime.memequal", eqSig)
+	be := fbEq.NewBlock()
+	be.Set(goir.Ret(be.AddConstInt(boolT, 1).ID()))
+	rtPkg.AddFunc(fbEq)
+	rtPkg.Freeze()
+
+	faultFacts := ipa.Analyze([]*goir.RawSummary{
+		{PkgPath: "main", Funcs: []goir.FuncSummary{{Sym: "main.main", DirectCalls: []string{"runtime/debug.SetPanicOnFault", "runtime.memequal"}}}, Reach: &goir.ReachSummary{Imports: []string{"runtime/debug"}}},
+		{PkgPath: "runtime", Funcs: []goir.FuncSummary{{Sym: "runtime.memequal"}}},
+	}, ipa.PlanOptions{EntryID: "main"})
+	rtCGU, err := lower.Run(rtPkg, faultFacts, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(runtime): %v", err)
+	}
+	eqLIR := rtCGU.Func("runtime.memequal")
+	if eqLIR == nil || !eqLIR.Spec.HasAttr(lir.AttrUWTableAsync) {
+		t.Fatalf("runtime.memequal missing AttrUWTableAsync under HasPanicOnFault: %v", eqLIR)
+	}
+	rtIR, err := llvm.EmitIR(rtCGU, backend.Options{Target: spec})
+	if err != nil {
+		t.Fatalf("llvm.EmitIR(runtime): %v", err)
+	}
+	if !strings.Contains(rtIR, "uwtable(async)") {
+		t.Fatalf("runtime.memequal IR missing uwtable(async):\n%s", rtIR)
+	}
 }

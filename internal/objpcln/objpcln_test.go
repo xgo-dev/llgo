@@ -86,8 +86,15 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 	addFn("example.com/pkg.DualBody$resume", 10, 0)
 	addFn("(*example.com/pkg.Wrap).UserMethod", 42, 0)
 	addFn("(*example.com/pkg.Wrap).UserMethod$func1", 0, 0)
+	// Dual-body resume of user linknamed "example.com/pkg.F$sb": OwnerSym
+	// preserves "example.com/pkg.F$sb" instead of suffix-guessing "example.com/pkg.F".
+	fnSB := cgu.AddFunc(lir.FuncSpec{Sym: "example.com/pkg.F$sb$resume", OwnerSym: "example.com/pkg.F$sb", Sig: voidSig})
+	fnSB.SetBlock(fnSB.AddBlock(), lir.BlockRet, nil, nil)
 
 	m := buildCGUFuncMap(FormatMachO, 8, cgu)
+	if meta, ok := m["_example.com/pkg.F$sb$resume"]; !ok || meta.goName != "example.com/pkg.F$sb" || meta.flags&(FlagWrapper|FlagSkip) != 0 {
+		t.Fatalf("F$sb$resume meta = (%+v, ok=%v), want goName=example.com/pkg.F$sb without FlagWrapper/FlagSkip", meta, ok)
+	}
 	for _, sym := range []string{"_rtti.promoted.example.com/pkg.Wrap.Catch", "_(*example.com/pkg.Wrap).Catch", "_example.com/pkg.SingleBody$sb$resume", "_example.com/pkg.WrapThunk$mval1$resume"} {
 		meta, ok := m[sym]
 		if !ok {

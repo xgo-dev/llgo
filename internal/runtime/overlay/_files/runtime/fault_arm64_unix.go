@@ -54,23 +54,25 @@ func rtArm64FaultProbeCodePtr() unsafe.Pointer {
 
 //go:noinline
 //go:nosplit
-func rtArm64ProbeAndPatchLR(lrAddr, origLR, faultPC uintptr) {
+func rtArm64ProbeAndPatchLR(lrAddr, origLR, faultPC uintptr) bool {
 	faultIP := faultPC + 4
 	*(*uintptr)(unsafe.Pointer(lrAddr)) = faultIP
 	st := rtArm64FaultProbeState{faultIP: faultIP}
 	_ = unwindBacktrace(rtArm64FaultProbeCodePtr(), unsafe.Pointer(&st))
 	if !st.framed {
 		*(*uintptr)(unsafe.Pointer(lrAddr)) = origLR
+		return false
 	}
+	return true
 }
 
 //go:noinline
 //go:nosplit
-func rtArm64PatchFaultLR(faultPC, myFP uintptr) {
+func rtArm64PatchFaultLR(faultPC, myFP uintptr) bool {
 	if faultPC < ehMinValidAddr || (faultPC&3) != 0 || myFP < ehMinValidAddr || (myFP&7) != 0 {
-		return
+		return true
 	}
 	lrAddr := myFP + 8
 	origLR := *(*uintptr)(unsafe.Pointer(lrAddr))
-	rtArm64ProbeAndPatchLR(lrAddr, origLR, faultPC)
+	return rtArm64ProbeAndPatchLR(lrAddr, origLR, faultPC)
 }

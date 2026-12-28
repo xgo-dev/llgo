@@ -209,3 +209,141 @@ func TestSingleBodyNamedResultDeferRecovery(t *testing.T) {
 		t.Fatalf("NamedDefer$sb$resume missing self resumePC check")
 	}
 }
+
+func TestSingleBodyAndDualBodyDollarSBCollisionDisambiguation(t *testing.T) {
+	for _, fFirst := range []bool{true, false} {
+		name := "F_then_F$sb"
+		if !fFirst {
+			name = "F$sb_then_F"
+		}
+		t.Run(name, func(t *testing.T) {
+			pkg := goir.NewPackage("example.com/col", 8, 8)
+			i64T := pkg.AddBasicType(goir.TypeInt64)
+			sigVoid := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+			sigOne := pkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+			yieldSym := pkg.AddSymbol("example.com/col.yield")
+			pkg.AddFunc(pkg.NewFuncBuilder("example.com/col.yield", sigVoid))
+
+			addBigF := func() {
+				fb := pkg.NewFuncBuilder("example.com/col.F", sigOne)
+				b := fb.NewBlock()
+				acc := fb.Param(0)
+				for i := range 40 {
+					c := b.AddConstInt(i64T, int64(i+1))
+					acc = b.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, acc, c.ID()).ID()
+				}
+				_, _ = b.AddCall(fb.InitMem(), yieldSym, nil)
+				b.Set(goir.Ret(acc))
+				pkg.AddFunc(fb)
+			}
+			addTinyFSB := func() {
+				fb := pkg.NewFuncBuilder("example.com/col.F$sb", sigOne)
+				b := fb.NewBlock()
+				_, _ = b.AddCall(fb.InitMem(), yieldSym, nil)
+				b.Set(goir.Ret(fb.Param(0)))
+				pkg.AddFunc(fb)
+			}
+			if fFirst {
+				addBigF()
+				addTinyFSB()
+			} else {
+				addTinyFSB()
+				addBigF()
+			}
+			pkg.Freeze()
+
+			facts := makeFacts("example.com/col",
+				goir.FuncSummary{Sym: "example.com/col.yield", LocalSuspend: true},
+				goir.FuncSummary{Sym: "example.com/col.F", LocalSuspend: true},
+				goir.FuncSummary{Sym: "example.com/col.F$sb", LocalSuspend: true},
+			)
+			layouts := make(map[string]*coro.FrameLayout)
+			out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless, Layouts: layouts})
+			if err != nil {
+				t.Fatalf("coro.Lower collision failed: %v", err)
+			}
+			loF := layouts["example.com/col.F"]
+			loFSB := layouts["example.com/col.F$sb"]
+			if loF == nil || loFSB == nil || loF.ResumeSym() == loFSB.ResumeSym() {
+				t.Fatalf("expected distinct non-nil resume syms: F=%v F$sb=%v", loF, loFSB)
+			}
+			if !loF.IsSingleBody() || loFSB.IsSingleBody() {
+				t.Fatalf("unexpected single-body flags: F=%v F$sb=%v", loF.IsSingleBody(), loFSB.IsSingleBody())
+			}
+			mF, okF := out.CoroFrameMetaByResume(loF.ResumeSym())
+			mSB, okSB := out.CoroFrameMetaByResume(loFSB.ResumeSym())
+			if !okF || mF.OrigSym != "example.com/col.F" || !mF.IsSingleBody {
+				t.Fatalf("CoroFrameMetaByResume(%q) = (%+v, %v)", loF.ResumeSym(), mF, okF)
+			}
+			if !okSB || mSB.OrigSym != "example.com/col.F$sb" || mSB.IsSingleBody {
+				t.Fatalf("CoroFrameMetaByResume(%q) = (%+v, %v)", loFSB.ResumeSym(), mSB, okSB)
+			}
+			for _, sym := range []string{"example.com/col.F", "example.com/col.F$sb"} {
+				ro, err := coro.AnalyzeFrame(pkg, pkg.Func(sym), facts, coro.Options{Mode: coro.ModeStackless})
+				if err != nil || ro == nil || ro.ResumeSym() != layouts[sym].ResumeSym() || ro.IsSingleBody() != layouts[sym].IsSingleBody() {
+					t.Fatalf("AnalyzeFrame(%s) mismatch: ro=%+v lower=%+v err=%v", sym, ro, layouts[sym], err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnmarkedUserDeferUnwindOmitsDeferUnwindFrameFlag(t *testing.T) {
+	pkg := goir.NewPackage("example.com/unwflag", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	sigVoid := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	sigOne := pkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	yieldSym := pkg.AddSymbol("example.com/unwflag.yield")
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/unwflag.yield", sigVoid))
+
+	addSusp := func(sym string, pol goir.FuncPolicy) {
+		fb := pkg.NewFuncBuilder(sym, sigOne)
+		if pol != 0 {
+			fb.SetPolicy(pol)
+		}
+		b := fb.NewBlock()
+		_, _ = b.AddCall(fb.InitMem(), yieldSym, nil)
+		c1 := b.AddConstInt(i64T, 1)
+		sum := b.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, fb.Param(0), c1.ID()).ID()
+		b.Set(goir.Ret(sum))
+		pkg.AddFunc(fb)
+	}
+	// Unmarked user function linknamed with "$deferUnwind" suffix (no PolicyWrapper).
+	addSusp("example.com/unwflag.User$deferUnwind", 0)
+	// Genuine compiler-synthesized deferUnwind helper (carries PolicyWrapper).
+	addSusp("example.com/unwflag.Real$deferUnwind", goir.PolicyWrapper|goir.PolicyNoInline)
+	pkg.Freeze()
+
+	facts := makeFacts("example.com/unwflag",
+		goir.FuncSummary{Sym: "example.com/unwflag.yield", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/unwflag.User$deferUnwind", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/unwflag.Real$deferUnwind", LocalSuspend: true},
+	)
+	out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil {
+		t.Fatalf("coro.Lower: %v", err)
+	}
+	hasDeferUnwindFlag := func(sym string) bool {
+		fn := out.Func(sym)
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op() == goir.OpStore && v.NumArgs() >= 2 {
+					dst, val := v.Arg(0), v.Arg(1)
+					if dst.Op() == goir.OpFieldAddr && dst.AuxInt() == 3 && val.Op() == goir.OpConstInt &&
+						(uint32(val.AuxInt())&coro.FrameHeaderFlagDeferUnwind) != 0 {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if hasDeferUnwindFlag("example.com/unwflag.User$deferUnwind") {
+		t.Fatal("unmarked user User$deferUnwind must NOT receive FrameHeaderFlagDeferUnwind")
+	}
+	if !hasDeferUnwindFlag("example.com/unwflag.Real$deferUnwind") {
+		t.Fatal("synthesized PolicyWrapper Real$deferUnwind must receive FrameHeaderFlagDeferUnwind")
+	}
+}

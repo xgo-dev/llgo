@@ -412,6 +412,12 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 	if mixCodegenDisableShrinkWrap(baseCfg, true) == mixCodegenDisableShrinkWrap(baseCfg, false) {
 		t.Fatal("mixCodegenDisableShrinkWrap must change cache digest when DisableShrinkWrap flips")
 	}
+	if mixCodegenFaultOpts(baseCfg, false, true) == mixCodegenFaultOpts(baseCfg, false, false) {
+		t.Fatal("mixCodegenFaultOpts must change cache digest when AsyncUnwind flips")
+	}
+	if !shouldEnableAsyncUnwind(&preparedBuild{spec: linuxSpec, facts: factsFault}) || shouldEnableAsyncUnwind(&preparedBuild{spec: linuxSpec, facts: factsPlain}) {
+		t.Fatal("shouldEnableAsyncUnwind must track facts.HasPanicOnFault() on Linux too")
+	}
 
 	// Darwin c-archive + LTO + DisableShrinkWrap must disable LTO so the archive
 	// contains shrink-wrap-safe native .o files rather than bitcode.
@@ -429,11 +435,11 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 	}
 
 	// Native/CGo companion shrink-wrap & -fno-lto flags + cache key separation.
-	if !shouldForceNativeNoLTO(build.Config{Mode: build.ModeCArchive}, true) {
-		t.Fatal("shouldForceNativeNoLTO must be true for c-archive + DisableShrinkWrap")
+	if !shouldForceNativeNoLTO(false, true) {
+		t.Fatal("shouldForceNativeNoLTO(ltoEnabled=false, disableShrinkWrap=true) must be true (covers both exe with LTO off and c-archive)")
 	}
-	if shouldForceNativeNoLTO(build.Config{Mode: build.ModeExe}, true) || shouldForceNativeNoLTO(build.Config{Mode: build.ModeCArchive}, false) {
-		t.Fatal("shouldForceNativeNoLTO unexpectedly true outside c-archive + DisableShrinkWrap")
+	if shouldForceNativeNoLTO(true, true) || shouldForceNativeNoLTO(false, false) {
+		t.Fatal("shouldForceNativeNoLTO unexpectedly true when LTO is active or DisableShrinkWrap is false")
 	}
 	if got := nativeDisableShrinkWrapFlags("helper.c", true, false); !slices.Equal(got, []string{"-mllvm", "-enable-shrink-wrap=false"}) {
 		t.Fatalf("nativeDisableShrinkWrapFlags(helper.c, true, false) = %v", got)
@@ -463,12 +469,16 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 	}
 
 	optsFault, err := pkgBackendOptions(backend.Options{Target: darwinSpec}, build.Config{}, &preparedBuild{spec: darwinSpec, facts: factsFault}, "example.com/fault")
-	if err != nil || !optsFault.DisableShrinkWrap {
-		t.Fatalf("pkgBackendOptions(darwin, HasPanicOnFault) = (%+v, %v), want DisableShrinkWrap=true", optsFault, err)
+	if err != nil || !optsFault.DisableShrinkWrap || !optsFault.AsyncUnwind {
+		t.Fatalf("pkgBackendOptions(darwin, HasPanicOnFault) = (%+v, %v), want DisableShrinkWrap=true AsyncUnwind=true", optsFault, err)
+	}
+	optsLinFault, err := pkgBackendOptions(backend.Options{Target: linuxSpec}, build.Config{}, &preparedBuild{spec: linuxSpec, facts: factsFault}, "example.com/fault")
+	if err != nil || optsLinFault.DisableShrinkWrap || !optsLinFault.AsyncUnwind {
+		t.Fatalf("pkgBackendOptions(linux, HasPanicOnFault) = (%+v, %v), want DisableShrinkWrap=false AsyncUnwind=true", optsLinFault, err)
 	}
 	optsPlain, err := pkgBackendOptions(backend.Options{Target: darwinSpec}, build.Config{}, &preparedBuild{spec: darwinSpec, facts: factsPlain}, "example.com/plain")
-	if err != nil || optsPlain.DisableShrinkWrap {
-		t.Fatalf("pkgBackendOptions(darwin, plain) = (%+v, %v), want DisableShrinkWrap=false", optsPlain, err)
+	if err != nil || optsPlain.DisableShrinkWrap || optsPlain.AsyncUnwind {
+		t.Fatalf("pkgBackendOptions(darwin, plain) = (%+v, %v), want DisableShrinkWrap=false AsyncUnwind=false", optsPlain, err)
 	}
 
 	// Production Driver.Build() end-to-end check on Darwin: verify ALL compiled

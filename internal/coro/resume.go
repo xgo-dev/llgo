@@ -429,8 +429,8 @@ func buildResumeUnwindFunc(
 	statePtrTID goir.TypeID,
 ) goir.SymID {
 	resUnwindSym := fn.Sym() + ResumeUnwindSymSuffix
-	isDeferUnwind := isSelfUnwindSym(fn.Sym())
-	isDeferChain := strings.HasSuffix(fn.Sym(), ".$deferChain")
+	isDeferUnwind := isSelfUnwindFunc(fn)
+	isDeferChain := fn.IsWrapper() && strings.HasSuffix(fn.Sym(), ".$deferChain")
 	sigTID := work.AddFuncType([]goir.TypeID{h.uptrTID, h.uptrTID, statePtrTID}, nil, 0, false)
 	symResUnwind := h.internSym(resUnwindSym)
 	symDeferUnwind := h.internSym(deferUnwindSym)

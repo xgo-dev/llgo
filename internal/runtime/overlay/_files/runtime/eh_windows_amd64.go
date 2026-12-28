@@ -242,6 +242,9 @@ func ehIsFaultException(raw unsafe.Pointer) bool {
 }
 
 //go:nosplit
+func ehFaultLeafPC(raw unsafe.Pointer) uintptr { _ = raw; return 0 }
+
+//go:nosplit
 func ehScanPanicPtr(raw unsafe.Pointer) {
 	if !ehIsGoException(raw) {
 		return

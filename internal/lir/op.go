@@ -139,6 +139,7 @@ type PlatformAttr struct {
 // FuncSpec is the slim, backend-agnostic function contract.
 type FuncSpec struct {
 	Sym      string
+	OwnerSym string // Compiler-recorded owner symbol for synthesized coroutine companions
 	Sig      FuncSig
 	Linkage  Linkage
 	Vis      Visibility

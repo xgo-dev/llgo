@@ -90,13 +90,25 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 		fpPtr = &curFPs[0]
 	}
 	// Skip ehBacktraceWithFP (0) and ehInitPanicChainAndTrace (1).
-	curN := ehBacktraceWithFP(2, &curPCs[0], &curEntries[0], fpPtr, ehMaxTraceFrames, ehMaxTraceFrames)
-	if curN > ehMaxTraceFrames {
-		curN = ehMaxTraceFrames
+	prefix := 0
+	if leafPC := ehFaultLeafPC(unsafe.Pointer(ex)); leafPC != 0 {
+		curPCs[0] = leafPC
+		curEntries[0] = 0
+		prefix = 1
 	}
-	if fpPtr != nil && curN > 0 {
-		curN = ehFilterSingleBodyPCs(mp, &curPCs[0], &curEntries[0], fpPtr, curN)
+	var curFPDst *uintptr
+	if fpPtr != nil {
+		curFPDst = &curFPs[prefix]
 	}
+	curCap := ehMaxTraceFrames - prefix
+	curN := ehBacktraceWithFP(2, &curPCs[prefix], &curEntries[prefix], curFPDst, curCap, curCap)
+	if curN > curCap {
+		curN = curCap
+	}
+	if curFPDst != nil && curN > 0 {
+		curN = ehFilterSingleBodyPCs(mp, &curPCs[prefix], &curEntries[prefix], curFPDst, curN)
+	}
+	curN += prefix
 	if prevEx == nil || prevEx.trace == nil || prevEx.trace.n <= 0 {
 		for i := 0; i < curN; i++ {
 			tr.pcs[i] = curPCs[i]

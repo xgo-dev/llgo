@@ -71,12 +71,27 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 	if ehIsFaultException(ex) {
 		skip = 4
 	}
-	rawN := ehBacktraceWithFP(skip, pcsPtr, entPtr, inlineFPPtr, rtPanicInlineFrames, rtPanicInlineFrames)
+	leafPC := ehFaultLeafPC(ex)
+	prefix := 0
+	if leafPC != 0 {
+		slot.pcs[0] = leafPC
+		slot.entries[0] = 0
+		prefix = 1
+	}
+	pcsDst := (*uintptr)(unsafe.Add(unsafe.Pointer(pcsPtr), uintptr(prefix)*unsafe.Sizeof(uintptr(0))))
+	entDst := (*uintptr)(unsafe.Add(unsafe.Pointer(entPtr), uintptr(prefix)*unsafe.Sizeof(uintptr(0))))
+	var fpDst *uintptr
+	if inlineFPPtr != nil {
+		fpDst = (*uintptr)(unsafe.Add(unsafe.Pointer(inlineFPPtr), uintptr(prefix)*unsafe.Sizeof(uintptr(0))))
+	}
+	inlineCap := rtPanicInlineFrames - prefix
+	rawN := ehBacktraceWithFP(skip, pcsDst, entDst, fpDst, inlineCap, inlineCap)
 	n := rawN
 	if wantFPs && n > 0 {
-		n = ehFilterSingleBodyPCs(mp, pcsPtr, entPtr, inlineFPPtr, n)
+		n = ehFilterSingleBodyPCs(mp, pcsDst, entDst, fpDst, n)
 	}
-	if rawN == rtPanicInlineFrames {
+	n += prefix
+	if rawN == inlineCap {
 		ovSeq := rtAtomicXadd32(&rtPanicOverflowSeq, 1) - 1
 		ovIdx := uintptr(ovSeq) & (rtPanicOverflowSize - 1)
 		ov := (*rtPanicOverflowTrace)(unsafe.Add(unsafe.Pointer(&rtPanicOverflowRing[0]), ovIdx*unsafe.Sizeof(rtPanicOverflowTrace{})))
@@ -87,10 +102,22 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 		if wantFPs {
 			ovFPPtr = (*uintptr)(unsafe.Pointer(&rtPanicOverflowFPs[ovIdx][0]))
 		}
-		ovN := ehBacktraceWithFP(skip, ovPCs, ovEnt, ovFPPtr, rtPanicMaxFrames, rtPanicMaxFrames)
-		if wantFPs && ovN > 0 {
-			ovN = ehFilterSingleBodyPCs(mp, ovPCs, ovEnt, ovFPPtr, ovN)
+		if prefix != 0 {
+			ov.pcs[0] = leafPC
+			ov.entries[0] = 0
 		}
+		ovPCsDst := (*uintptr)(unsafe.Add(unsafe.Pointer(ovPCs), uintptr(prefix)*unsafe.Sizeof(uintptr(0))))
+		ovEntDst := (*uintptr)(unsafe.Add(unsafe.Pointer(ovEnt), uintptr(prefix)*unsafe.Sizeof(uintptr(0))))
+		var ovFPDst *uintptr
+		if ovFPPtr != nil {
+			ovFPDst = (*uintptr)(unsafe.Add(unsafe.Pointer(ovFPPtr), uintptr(prefix)*unsafe.Sizeof(uintptr(0))))
+		}
+		ovCap := rtPanicMaxFrames - prefix
+		ovN := ehBacktraceWithFP(skip, ovPCsDst, ovEntDst, ovFPDst, ovCap, ovCap)
+		if wantFPs && ovN > 0 {
+			ovN = ehFilterSingleBodyPCs(mp, ovPCsDst, ovEntDst, ovFPDst, ovN)
+		}
+		ovN += prefix
 		if ovN > 0 {
 			rtAtomicStore32((*uint32)(unsafe.Pointer(&ov.n)), uint32(ovN))
 			rtAtomicStorePtr(&ov.ex, ex)
