@@ -1,15 +1,10 @@
 package gc_test
 
-import (
-	"fmt"
-)
+import "fmt"
 
 // Model E2: Exhaustive BFS + zero-progress-subgraph Tarjan SCC verification of
-// single-P (GOMAXPROCS=1) fair FIFO P-handoff across 7 contention scenarios:
-// 3-producer barrier, reverse waiter starvation, blocking-C return, shrink 2->1,
-// worker-cap fallback, 3-M FIFO order, and A/B/C non-barging timeout grant.
-// Grounded in real preempt consumption (rtPreemptClearM before yield), 2-step
-// sysmon runSeq observation (rtAttachP bumps runSeq), and single rtPWaitGrantM.
+// single-P fair FIFO P-handoff across 12 contention scenarios, grounded in real
+// preempt consumption, 2-step sysmon runSeq observation, and atomic rtPWaitTryClaimP.
 
 type singlePPreemptMutant uint8
 
@@ -25,6 +20,7 @@ const (
 	spMutantWorkerCapNoFallbackToWaiter
 	spMutantTimeoutWaiterBargesAheadOfHead
 	spMutantIgnoreTimerNetpollNeedWake
+	spMutantSplitCanClaimAndAcquirePTOCTOU
 )
 
 const (
@@ -50,6 +46,7 @@ const (
 	spProdPinned       uint8 = 5 // Pinned under recursive rtScheduleStep on M0 (mutant)
 	spProdDone         uint8 = 6 // Finished execution (and freed its M in worker-cap mode)
 	spProdOverflowWait uint8 = 7 // Overflowed rtPWaitRing, sleeping on rtPIdleSeq fallback
+	spProdClaimChecked uint8 = 8 // Split TOCTOU mutant only: passed rtPWaitCanClaim, unlocked before acquireP
 )
 
 const (
@@ -104,8 +101,8 @@ func (s spFairState) targetBarrier() uint8 {
 
 func (s spFairState) countState(st uint8) uint8 {
 	var n uint8
-	for i := 0; i < 3; i++ {
-		if s.prod[i] == st {
+	for _, p := range s.prod {
+		if p == st {
 			n++
 		}
 	}
@@ -114,8 +111,8 @@ func (s spFairState) countState(st uint8) uint8 {
 
 func (s spFairState) barrierCount() uint8 {
 	var n uint8
-	for i := 0; i < 3; i++ {
-		if s.doneWork[i] {
+	for _, d := range s.doneWork {
+		if d {
 			n++
 		}
 	}
@@ -125,23 +122,15 @@ func (s spFairState) barrierCount() uint8 {
 func (s spFairState) finishedCount() uint8   { return s.countState(spProdDone) }
 func (s spFairState) queuedProdCount() uint8 { return s.countState(spProdQueued) }
 func (s spFairState) hasRunqWork() bool      { return s.queuedProdCount() > 0 || s.runqOrdActive }
-
 func (s spFairState) hasWorkerWork(mut singlePPreemptMutant) bool {
-	if s.hasRunqWork() {
-		return true
-	}
-	if mut == spMutantIgnoreTimerNetpollNeedWake {
-		return false
-	}
-	return s.pendingTimer
+	return s.hasRunqWork() || (mut != spMutantIgnoreTimerNetpollNeedWake && s.pendingTimer)
 }
 
 func (s spFairState) progressKey() uint32 {
-	shrunk := uint32(0)
+	var shrunk, timerDone uint32
 	if s.np == 1 {
 		shrunk = 1
 	}
-	timerDone := uint32(0)
 	if !s.pendingTimer {
 		timerDone = 1
 	}
@@ -547,15 +536,33 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 		}
 	}
 
-	// 4. Step 2 of 3 (acquireP for granted P-waiter): rtPWaitGrantM claims procA.
-	if s.pOwner == -1 && s.handTarget != spHandWorker && s.grantM >= 0 && s.prod[s.grantM] == spProdWokenP {
+	// 4. Step 2 of 3 (acquireP for granted P-waiter): atomic rtPWaitTryClaimP.
+	if s.pOwner == -1 && s.handTarget != spHandWorker && s.grantM >= 0 &&
+		(s.prod[s.grantM] == spProdWokenP || s.prod[s.grantM] == spProdClaimChecked) {
 		if s.grantStalled && s.qLen > 0 {
-			// Bounded grant expiration (~500us / 2 timeouts): ring head atomically
-			// expires stalled grantM, promotes itself to grantM, and claims procA;
-			// previously-stalled M cleanly re-enqueues when it later wakes.
 			oldG := uint8(s.grantM)
 			head := s.q[0]
-			emit(fmt.Sprintf("Head%d:expireStalledGrant(%d)->claimP", head, oldG), func(ns *spFairState) {
+			if mut == spMutantSplitCanClaimAndAcquirePTOCTOU && s.prod[oldG] == spProdWokenP {
+				// Split mutant step 1: oldG passes rtPWaitCanClaim and unlocks BEFORE acquireP.
+				emit(fmt.Sprintf("Prod%d:splitCanClaimUnlocked", oldG), func(ns *spFairState) {
+					ns.prod[oldG] = spProdClaimChecked
+				})
+				return out
+			}
+			if mut == spMutantSplitCanClaimAndAcquirePTOCTOU && s.prod[oldG] == spProdClaimChecked {
+				// Split mutant step 2: while oldG is paused unlocked, head promotes itself to grantM=head
+				// (holding grantM=head before acquiring P).
+				emit(fmt.Sprintf("Head%d:promoteGrantWhileOldGPaused", head), func(ns *spFairState) {
+					spQueueRemove(ns, head)
+					ns.grantM = int8(head)
+					ns.grantStalled = false
+					ns.prod[head] = spProdWokenP
+				})
+				return out
+			}
+			// Clean atomic rtPWaitTryClaimP: head promotes grant AND reserves procA
+			// under ONE rtPWaitLock critical section.
+			emit(fmt.Sprintf("Head%d:atomicExpireStalledGrant(%d)+claimP", head, oldG), func(ns *spFairState) {
 				spQueueRemove(ns, head)
 				ns.grantM = -1
 				ns.grantStalled = false
@@ -568,7 +575,7 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 			})
 		} else {
 			g := uint8(s.grantM)
-			emit(fmt.Sprintf("Prod%d:acquireP(fromGrantWake)", g), func(ns *spFairState) {
+			emit(fmt.Sprintf("Prod%d:atomicTryClaimP(fromGrantWake)", g), func(ns *spFairState) {
 				ns.pOwner = int8(g)
 				ns.prod[g] = spProdRunning
 				ns.grantM = -1
@@ -584,6 +591,20 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 					}
 				}
 			})
+		}
+	}
+
+	// 4a. Split TOCTOU mutant step 3: paused oldG resumes and calls unlocked
+	// rtAcquireIdleP after grantM was already transferred to head -> caught by
+	// real FIFO_BARGE invariant (grant=1 owner=0), zero synthetic flags!
+	if mut == spMutantSplitCanClaimAndAcquirePTOCTOU && s.pOwner == -1 && s.handTarget != spHandWorker {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdClaimChecked && s.grantM >= 0 && int8(i) != s.grantM {
+				emit(fmt.Sprintf("Prod%d:unlockedAcquirePAfterRevokedGrant", i), func(ns *spFairState) {
+					ns.pOwner = int8(i)
+					ns.prod[i] = spProdRunning
+				})
+			}
 		}
 	}
 

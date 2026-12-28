@@ -119,6 +119,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_WorkerCapNoFallbackToWaiter", workerCapSatInit, spMutantWorkerCapNoFallbackToWaiter, "", true, false},
 		{"Mutant_TimeoutWaiterBargesAheadOfHead", fifoNonBargeInit, spMutantTimeoutWaiterBargesAheadOfHead, "FIFO_BARGE: grant=0 owner=1", false, false},
 		{"Mutant_ReleasePFairYieldIgnoresTimerNetpollNeedWake", lockedSpinnersTimerInit, spMutantIgnoreTimerNetpollNeedWake, "", false, true},
+		{"Mutant_SplitCanClaimAndAcquirePTOCTOU", grantExpireInit, spMutantSplitCanClaimAndAcquirePTOCTOU, "FIFO_BARGE: grant=1 owner=0", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc := exploreNoProgressCycles(tc.init, tc.mut)
