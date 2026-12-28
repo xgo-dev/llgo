@@ -146,35 +146,143 @@ type FuncSigTarget struct {
 	TargetSym string // Concrete function or closure body symbol
 }
 
+// ParamSig records the canonical Go function signature of one directly invoked
+// function-typed parameter (bit ParamIdx of FuncSummary.ParamCallMask).
+type ParamSig struct {
+	ParamIdx uint8
+	SigKey   string
+}
+
+// ParamStaticArg records a statically known function symbol (OpFuncAddr or
+// OpMakeClosure) passed as argument ParamIdx at a direct call site. When
+// IsFactoryRet is true, TargetSym names a zero-func-param closure factory whose
+// returned FactoryClosureSym is passed at ParamIdx.
+type ParamStaticArg struct {
+	ParamIdx     uint8
+	TargetSym    string
+	IsFactoryRet bool
+}
+
+// ParamForward records caller parameter CallerParam forwarded directly into
+// callee parameter CalleeParam at a direct call site.
+type ParamForward struct {
+	CallerParam uint8
+	CalleeParam uint8
+}
+
+// ParamIfaceCall records an OpIfaceCall directly on interface-typed
+// OpParam(ParamIdx) (or on an OpTypeAssert of OpParam(ParamIdx) when
+// ViaTypeAssert is true, e.g. `if sw, ok := w.(io.StringWriter); ok`).
+type ParamIfaceCall struct {
+	ParamIdx      uint8
+	SlotKey       string
+	ViaTypeAssert bool
+}
+
+// ParamIfaceArg records a statically known concrete receiver type or narrower
+// multi-method interface qualifier passed as interface argument ParamIdx at a
+// direct call site. When both ConcreteRecv and IfaceSetHash are empty, the
+// argument is a literal nil interface.
+type ParamIfaceArg struct {
+	ParamIdx     uint8
+	ConcreteRecv string
+	IfaceSetHash string
+}
+
+// ParamCallEdge summarizes one direct call site to Callee that accepts at least
+// one function-typed or interface-typed argument (or one invocation of an
+// immutable unexported package-level global initialized by closure factory Callee).
+// Any parameter index absent from StaticArgs, IfaceArgs, and ForwardParams
+// represents an unresolved dynamic argument at that call site.
+type ParamCallEdge struct {
+	Callee        string
+	StaticArgs    []ParamStaticArg
+	ForwardParams []ParamForward
+	IfaceArgs     []ParamIfaceArg
+}
+
+// Clone returns a deep copy of e.
+func (e ParamCallEdge) Clone() ParamCallEdge {
+	e.StaticArgs = slices.Clone(e.StaticArgs)
+	e.ForwardParams = slices.Clone(e.ForwardParams)
+	e.IfaceArgs = slices.Clone(e.IfaceArgs)
+	return e
+}
+
+// FactoryCallSite records an invocation of the closure returned by a call to
+// FactoryEdge.Callee (either directly as F(fArgs...)(cArgs...) or via an
+// immutable unexported package-global func variable g = F(fArgs...); g(cArgs...)).
+// CallArgs.Callee holds the canonical indirect-call signature key for fallback
+// when FactoryEdge.Callee is not a single-closure factory.
+type FactoryCallSite struct {
+	FactoryEdge ParamCallEdge
+	CallArgs    ParamCallEdge
+}
+
+// Clone returns a deep copy of fc.
+func (fc FactoryCallSite) Clone() FactoryCallSite {
+	fc.FactoryEdge = fc.FactoryEdge.Clone()
+	fc.CallArgs = fc.CallArgs.Clone()
+	return fc
+}
+
+// ScopedFuncSigTarget records an OpFuncAddr or OpMakeClosure whose only use in
+// the enclosing function is as argument ParamIdx of a direct call to Callee
+// (or, when ViaFactoryRet is true, of an indirect call to the closure returned
+// by Callee). IPA promotes it into the global SigKey indirect-call partition
+// only if the target may escape ParamIdx.
+type ScopedFuncSigTarget struct {
+	SigKey        string
+	TargetSym     string
+	Callee        string
+	ParamIdx      uint8
+	ViaFactoryRet bool
+}
+
 // FuncSummary captures local per-function facts needed by pure-metadata IPA.
 type FuncSummary struct {
 	ReachUses
-	Sym                 string
-	MethodSlotKey       string          // Signature-qualified method key (MethodSlotKey) for defined concrete methods
-	DataRefs            []string        // Referenced global, method-table and address-taken symbols
-	DirectCalls         []string        // Direct static call targets
-	IfaceCallSlots      []string        // Canonical interface slot keys invoked dynamically
-	IfaceMethodNames    []string        // Canonical interface method keys from calls, type asserts, and conversions
-	BoxedImpls          []IfaceImpl     // Concrete types boxed into interfaces inside this function
-	BoxedTypes          []string        // Canonical keys of concrete types boxed via OpMakeIface
-	TypeAssertTypes     []string        // Canonical keys of concrete comma-ok OpTypeAssert targets
-	FuncValSigs         []FuncSigTarget // Address-taken functions and closures keyed by canonical signature
-	IndirectCallSigs    []string        // Canonical Go function signatures invoked via typed OpCallIndirect
-	HasIndirectCall     bool            // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
-	LocalSuspend        bool            // Contains direct suspend site (chan/select/park/yield)
-	LocalSafepoint      bool            // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
-	LocalMayPanic       bool            // Function body can locally initiate a Go panic / runtime unwind
-	HasLoop             bool            // Contains a CFG cycle
-	LoopsNoSuspend      bool            // Every loop in this function is small-bounded or eligible for non-suspending STW+step polling
-	SuppressLoopPreempt bool            // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, or runtime pkg)
-	IsRoot              bool            // Entrypoint / init / exported symbol / runtime bridge
-	IsDecl              bool            // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
-	NoInterface         bool            // //go:nointerface method omitted from runtime RTTI method tables and itabs
-	Escape              LocalEscape     // Local parameter & closure-env escape masks
-	FactoryReturnType   string          // Concrete type returned via interface (e.g. "*sha256.digest")
-	InlineCost          int32           // Estimated instruction cost for inlining
-	InlineCandidate     bool            // Small body eligible for cross-package inlining
-	InlineBodyHash      [32]byte        // Canonical digest of inline candidate body
+	Sym                          string
+	MethodSlotKey                string                // Signature-qualified method key (MethodSlotKey) for defined concrete methods
+	DataRefs                     []string              // Referenced global, method-table and address-taken symbols
+	DirectCalls                  []string              // Direct static call targets
+	IfaceCallSlots               []string              // Canonical interface slot keys invoked dynamically
+	IfaceMethodNames             []string              // Canonical interface method keys from calls, type asserts, and conversions
+	BoxedImpls                   []IfaceImpl           // Concrete types boxed into interfaces inside this function
+	BoxedTypes                   []string              // Canonical keys of concrete types boxed via OpMakeIface
+	TypeAssertTypes              []string              // Canonical keys of concrete comma-ok OpTypeAssert targets
+	FuncValSigs                  []FuncSigTarget       // Escaping address-taken functions and closures keyed by canonical signature
+	ScopedFuncValSigs            []ScopedFuncSigTarget // Func values only passed to a single direct callee param (promoted iff callee escapes param)
+	IndirectCallSigs             []string              // Canonical Go function signatures invoked via typed OpCallIndirect
+	ParamCallMask                uint64                // Bit k: function directly invokes OpParam(k) via OpCallIndirect/OpDeferPush
+	ParamCallSigs                []ParamSig            // Canonical signatures for ParamCallMask bits
+	ParamIfaceCalls              []ParamIfaceCall      // OpIfaceCall invocations directly on interface-typed OpParam(k)
+	ParamCallEdges               []ParamCallEdge       // Direct call sites passing function-typed or interface-typed arguments
+	FactoryClosureSym            string                // Single closure symbol returned by a closure factory (e.g. sync.OnceFunc$func1)
+	FactoryClosureParamMask      uint64                // Factory params captured and invoked as callbacks by FactoryClosureSym
+	FactoryClosureCalls          []FactoryCallSite     // Invocations of closures returned by direct calls or immutable package-global func vars
+	FactoryOwnerSym              string                // Enclosing closure factory symbol for a factory-owned closure body
+	FactoryOwnerParamMask        uint64                // Owner factory params invoked as callbacks inside this closure body
+	HasIndirectCall              bool                  // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
+	LocalSuspend                 bool                  // Contains direct suspend site (chan/select/park/yield)
+	LocalSafepoint               bool                  // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
+	LocalMayPanic                bool                  // Function body can locally initiate a Go panic / runtime unwind
+	HasLoop                      bool                  // Contains a CFG cycle
+	LoopsNoSuspend               bool                  // Every loop in this function is small-bounded or eligible for non-suspending STW+step polling
+	LoopsNoSuspendIfNoAtomicCall bool                  // Non-elided loops are non-suspending provided exit-controlling calls do not transitively use atomics
+	LoopExitDynamic              bool                  // Under LoopsNoSuspendIfNoAtomicCall, a loop exit depends on a dynamic/interface/indirect/foreign call
+	LoopExitDirectCalls          []string              // Direct calls controlling loop exits under LoopsNoSuspendIfNoAtomicCall
+	LoopExitParamMask            uint64                // Bit k: under LoopsNoSuspendIfNoAtomicCall, loop exit invokes OpParam(k)
+	HasAtomicOp                  bool                  // Directly executes OpAtomic or calls sync/atomic / internal/runtime/atomic
+	SuppressLoopPreempt          bool                  // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, or runtime pkg)
+	IsRoot                       bool                  // Entrypoint / init / exported symbol / runtime bridge
+	IsDecl                       bool                  // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
+	NoInterface                  bool                  // //go:nointerface method omitted from runtime RTTI method tables and itabs
+	Escape                       LocalEscape           // Local parameter & closure-env escape masks
+	FactoryReturnType            string                // Concrete type returned via interface (e.g. "*sha256.digest")
+	InlineCost                   int32                 // Estimated instruction cost for inlining
+	InlineCandidate              bool                  // Small body eligible for cross-package inlining
+	InlineBodyHash               [32]byte              // Canonical digest of inline candidate body
 }
 
 // IsLocallyPureLeaf reports whether f has no local suspend sites, safepoints,
@@ -182,7 +290,9 @@ type FuncSummary struct {
 func (f FuncSummary) IsLocallyPureLeaf() bool {
 	return !f.LocalSuspend && !f.LocalSafepoint && !f.HasLoop &&
 		!f.HasIndirectCall && len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0 &&
-		len(f.IndirectCallSigs) == 0 && f.RuntimeInit&UsesPanic == 0
+		len(f.IndirectCallSigs) == 0 && f.ParamCallMask == 0 && len(f.ParamIfaceCalls) == 0 &&
+		len(f.FactoryClosureCalls) == 0 && f.FactoryOwnerParamMask == 0 &&
+		f.RuntimeInit&UsesPanic == 0
 }
 
 // Clone returns a deep copy of f.
@@ -195,16 +305,37 @@ func (f FuncSummary) Clone() FuncSummary {
 	f.BoxedTypes = slices.Clone(f.BoxedTypes)
 	f.TypeAssertTypes = slices.Clone(f.TypeAssertTypes)
 	f.FuncValSigs = slices.Clone(f.FuncValSigs)
+	f.ScopedFuncValSigs = slices.Clone(f.ScopedFuncValSigs)
 	f.IndirectCallSigs = slices.Clone(f.IndirectCallSigs)
+	f.ParamCallSigs = slices.Clone(f.ParamCallSigs)
+	f.ParamIfaceCalls = slices.Clone(f.ParamIfaceCalls)
+	if len(f.ParamCallEdges) > 0 {
+		edges := make([]ParamCallEdge, len(f.ParamCallEdges))
+		for i, e := range f.ParamCallEdges {
+			edges[i] = e.Clone()
+		}
+		f.ParamCallEdges = edges
+	}
+	if len(f.FactoryClosureCalls) > 0 {
+		edges := make([]FactoryCallSite, len(f.FactoryClosureCalls))
+		for i, e := range f.FactoryClosureCalls {
+			edges[i] = e.Clone()
+		}
+		f.FactoryClosureCalls = edges
+	}
+	f.LoopExitDirectCalls = slices.Clone(f.LoopExitDirectCalls)
 	f.Escape = f.Escape.Clone()
 	return f
 }
 
 // IfaceImpl records one concrete type boxed into an interface slot within the package.
+// When EmbeddedSlot is non-empty (and ConcreteMethod is empty), Receiver promotes
+// SlotKey from an embedded interface whose canonical slot key is EmbeddedSlot.
 type IfaceImpl struct {
 	SlotKey        string // Canonical structural interface method slot key
-	ConcreteMethod string // Concrete implementing method symbol
+	ConcreteMethod string // Concrete implementing method symbol (empty for embedded-interface delegation)
 	Receiver       string // Optional canonical concrete boxed receiver type name
+	EmbeddedSlot   string // Optional embedded interface method slot delegated by Receiver
 }
 
 // MethodTypeEdge records the non-receiver parameter and result canonical type

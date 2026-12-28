@@ -112,14 +112,72 @@ func buildPureLoopPkg(pkgPath, fnName string, pol goir.FuncPolicy) *goir.Package
 	return p
 }
 
+func buildSpinLoopPkg(pkgPath, fnName string) *goir.Package {
+	p := goir.NewPackage(pkgPath, 8, 8)
+	i64T := p.AddBasicType(goir.TypeInt64)
+	boolT := p.AddBasicType(goir.TypeBool)
+	ptrI64 := p.AddPointerType(i64T)
+	sig := p.AddFuncType([]goir.TypeID{ptrI64}, nil, 0, false)
+
+	fb := p.NewFuncBuilder(pkgPath+"."+fnName, sig)
+	b0 := fb.AddBlock()
+	bHdr := fb.AddBlock()
+	bBody := fb.AddBlock()
+	bExit := fb.AddBlock()
+
+	initMem := fb.InitMem()
+	flagPtr := fb.Param(0)
+	c0 := fb.AddConstInt(b0, i64T, 0)
+	fb.SetBlock(b0, goir.Plain(bHdr))
+
+	mPhi := fb.AddPhi(bHdr, p.MemType(), initMem)
+	val := fb.Block(bHdr).AddOp(goir.OpLoad, i64T, mPhi, 0, 0, 0, flagPtr)
+	cond := fb.Block(bHdr).AddOp(goir.OpCmpEQ, boolT, ssa.NoValue, 0, 0, 0, val.ID(), c0)
+	fb.SetBlock(bHdr, goir.If(cond.ID(), bBody, bExit))
+
+	fb.SetBlock(bBody, goir.Plain(bHdr, goir.PhiIncoming{Phi: mPhi, Value: mPhi}))
+	fb.SetBlock(bExit, goir.Ret())
+	p.AddFunc(fb)
+	p.SetSummary(goir.ComputeSummary(p))
+	p.Freeze()
+	return p
+}
+
 func TestPreemptPureLoopAndFullLowerPipeline(t *testing.T) {
-	src := buildPureLoopPkg("example.com/compute", "Sum", 0)
+	// 1. Finite counted pure loop stays MaySuspend == false using FlagNonBlock
+	//    preemptPoll and produces zero $resume coroutine split.
+	finiteSrc := buildPureLoopPkg("example.com/compute", "Sum", 0)
+	finiteFacts := buildActiveLoopPreemptFacts(finiteSrc)
+	if !finiteFacts.LoopPreemptActive() {
+		t.Fatal("expected LoopPreemptActive == true")
+	}
+	if finiteFacts.Func("example.com/compute.Sum").MaySuspend() {
+		t.Fatal("expected IPA to keep finite counted loop Sum MaySuspend == false")
+	}
+	wFinite := finiteSrc.Derive()
+	if err := opt.RunOn(wFinite, finiteFacts, opt.Options{CheckIR: true}); err != nil {
+		t.Fatalf("opt.RunOn(finite): %v", err)
+	}
+	if err := coro.LowerInto(wFinite, finiteFacts, coro.Options{Mode: coro.ModeStackless}); err != nil {
+		t.Fatalf("coro.LowerInto(finite): %v", err)
+	}
+	if err := wFinite.VerifyAndFreeze(); err != nil {
+		t.Fatalf("post-coro VerifyAndFreeze(finite): %v", err)
+	}
+	if wFinite.Func("example.com/compute.Sum$resume").Valid() {
+		t.Fatal("finite counted loop Sum must not synthesize Sum$resume")
+	}
+
+	// 2. External spin-wait loop (`for *flag == 0 {}`) requires MaySuspend == true,
+	//    suspending OpPreemptCheck, $resume synthesis, llvm.expect.i1, and
+	//    runtime.preemptCheck with AttrCold|AttrNoUnwind.
+	src := buildSpinLoopPkg("example.com/compute", "Spin")
 	facts := buildActiveLoopPreemptFacts(src)
 	if !facts.LoopPreemptActive() {
 		t.Fatal("expected LoopPreemptActive == true")
 	}
-	if !facts.Func("example.com/compute.Sum").MaySuspend() {
-		t.Fatal("expected IPA to mark loop function MaySuspend == true")
+	if !facts.Func("example.com/compute.Spin").MaySuspend() {
+		t.Fatal("expected IPA to mark spin loop function MaySuspend == true")
 	}
 
 	var diag bytes.Buffer
@@ -130,7 +188,7 @@ func TestPreemptPureLoopAndFullLowerPipeline(t *testing.T) {
 	if !strings.Contains(diag.String(), "inserted 1 cooperative loop preemption poll") {
 		t.Fatalf("unexpected debug diagnostic: %q", diag.String())
 	}
-	fn := work.Func("example.com/compute.Sum")
+	fn := work.Func("example.com/compute.Spin")
 	if got := countPreemptChecks(fn); got != 1 {
 		t.Fatalf("expected 1 OpPreemptCheck, got %d:\n%s", got, fn)
 	}
@@ -145,7 +203,7 @@ func TestPreemptPureLoopAndFullLowerPipeline(t *testing.T) {
 	if err := preempt.Run(work, facts, preempt.Options{}); err != nil {
 		t.Fatalf("second preempt.Run: %v", err)
 	}
-	if got := countPreemptChecks(work.Func("example.com/compute.Sum")); got != 1 {
+	if got := countPreemptChecks(work.Func("example.com/compute.Spin")); got != 1 {
 		t.Fatalf("expected idempotent 1 OpPreemptCheck, got %d", got)
 	}
 
@@ -163,8 +221,8 @@ func TestPreemptPureLoopAndFullLowerPipeline(t *testing.T) {
 	if err := work2.VerifyAndFreeze(); err != nil {
 		t.Fatalf("post-coro VerifyAndFreeze: %v", err)
 	}
-	if !work2.Func("example.com/compute.Sum$resume").Valid() {
-		t.Fatal("expected coro lowering to synthesize Sum$resume")
+	if !work2.Func("example.com/compute.Spin$resume").Valid() {
+		t.Fatal("expected coro lowering to synthesize Spin$resume")
 	}
 	spec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
@@ -177,9 +235,9 @@ func TestPreemptPureLoopAndFullLowerPipeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lower.Run: %v", err)
 	}
-	mainFn := cgu.Func("example.com/compute.Sum")
+	mainFn := cgu.Func("example.com/compute.Spin")
 	if mainFn == nil {
-		t.Fatal("missing lowered Sum LIR function")
+		t.Fatal("missing lowered Spin LIR function")
 	}
 	hasExpect := false
 	hasFlagLoad := false
@@ -196,7 +254,7 @@ func TestPreemptPureLoopAndFullLowerPipeline(t *testing.T) {
 		}
 	}
 	if !hasExpect || !hasFlagLoad {
-		t.Fatalf("expected llvm.expect.i1 (%v) and runtime.rtPreemptFlag load (%v) in lowered Sum", hasExpect, hasFlagLoad)
+		t.Fatalf("expected llvm.expect.i1 (%v) and runtime.rtPreemptFlag load (%v) in lowered Spin", hasExpect, hasFlagLoad)
 	}
 	pcDecl := cgu.Func("runtime.preemptCheck")
 	if pcDecl == nil {

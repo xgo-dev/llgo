@@ -28,6 +28,35 @@ func canPollFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, specF
 	return true
 }
 
+func funcAllowsSuspendLoopPoll(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, specFacts map[string]ipa.FuncFacts) bool {
+	sym := fn.Sym()
+	if specFacts != nil {
+		if ff, ok := specFacts[sym]; ok {
+			if !ff.MaySuspend() {
+				return false
+			}
+			if !ff.BaseMaySuspend() && ff.ParamSuspendMask() != 0 {
+				return false
+			}
+			return true
+		}
+	}
+	if df, ok := pkg.DerivedFuncFacts(sym); ok {
+		return df.MaySuspend
+	}
+	ff := facts.Func(sym)
+	if !ff.MaySuspend() {
+		return false
+	}
+	// Pure parametric helpers and short-mutex callback wrappers (baseMaySuspend==false)
+	// may be invoked from non-suspending callers with pure callbacks, so their own
+	// loops must use non-suspending polls (preemptPoll).
+	if !ff.BaseMaySuspend() && (ff.ParamSuspendMask() != 0 || ff.ShortMutexParamWrap()) {
+		return false
+	}
+	return true
+}
+
 func funcAllowsSuspendPoll(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, specFacts map[string]ipa.FuncFacts) bool {
 	sym := fn.Sym()
 	if specFacts != nil {
@@ -87,10 +116,27 @@ type stridedPollPlan struct {
 	ivTID goir.TypeID
 }
 
+func loopHasAtomicOrSync(fn goir.Func, L *ssa.Loop) bool {
+	for _, bid := range L.Blocks {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpAtomic {
+				return true
+			}
+			if v.Op() == goir.OpCall && goir.IsAtomicOrSyncCall(v.SymName()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // selectStridedPolls identifies polled non-strip-mined natural loops that have
 // a unit-stride integer induction variable Phi at the header (for i := 0; ...;
 // i++), allowing the header preemption check to execute only every 1024
-// iterations (`(iv & 1023) == 0`).
+// iterations (`(iv & 1023) == 0`). Atomic/spin loops are excluded so waiting
+// spinners observe preemption flags promptly on every outer iteration.
 func selectStridedPolls(
 	pkg *goir.Package,
 	fn goir.Func,
@@ -106,6 +152,9 @@ func selectStridedPolls(
 	for _, L := range loops {
 		h := L.Header
 		if polled[h] == pollNone || stripPlans[h] != nil || irred[h] || len(L.Latches) != 1 {
+			continue
+		}
+		if loopHasAtomicOrSync(fn, L) {
 			continue
 		}
 		ivID, ivTID, ok := findUnitStrideHeaderIV(pkg, fn, L)
@@ -173,12 +222,9 @@ func selectPollTargets(
 	// nested child loops; top-level loops must also be call/sync-safe).
 	skipLoop := goir.FindSmallBoundedLoops(fn, loops, irred)
 
-	allowSuspend := funcAllowsSuspendPoll(pkg, fn, facts, specFacts)
-	var hasPressure bool
+	allowSuspend := funcAllowsSuspendLoopPoll(pkg, fn, facts, specFacts)
 	var maySuspendCall func(goir.Value) bool
 	if allowSuspend {
-		esc := lookupLocalEscape(pkg, fn, facts, specFacts)
-		hasPressure = goir.FuncHasStackAllocPressure(fn, esc)
 		maySuspendCall = func(v goir.Value) bool {
 			return ipa.ValueMaySuspend(pkg, fn, v, facts, func(sym string) bool {
 				if specFacts != nil {
@@ -206,7 +252,7 @@ func selectPollTargets(
 			continue
 		}
 		mode := pollSuspend
-		if !allowSuspend || (hasPressure && !goir.LoopMaySpinOrBlock(fn, dt, L, loops, irred, maySuspendCall)) {
+		if !allowSuspend || !goir.LoopMaySpinOrBlock(fn, dt, L, loops, irred, maySuspendCall) {
 			mode = pollNoSuspend
 		}
 		polled[L.Header] = mode
@@ -316,8 +362,18 @@ func loopAlreadyPolled(fn goir.Func, dt *ssa.DomTree, L *ssa.Loop) bool {
 	hb := fn.Block(L.Header)
 	for si := range hb.NumSuccs() {
 		s := hb.Succ(si)
-		if L.Contains(s) && headerAlreadyPolled(fn, s) {
+		if !L.Contains(s) {
+			continue
+		}
+		if headerAlreadyPolled(fn, s) {
 			return true
+		}
+		sb := fn.Block(s)
+		for ssi := range sb.NumSuccs() {
+			ss := sb.Succ(ssi)
+			if L.Contains(ss) && headerAlreadyPolled(fn, ss) {
+				return true
+			}
 		}
 	}
 	if L.Parent != nil {

@@ -352,6 +352,13 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		if rtcontract.IsLoweredBuiltin(sym, opts.Target) {
 			return goir.Func{}, -1, false, false, false, false, false
 		}
+		if facts != nil && facts.HasFunc(sym) {
+			if ff := facts.Func(sym); ff.ShortMutexParamWrap() && !ff.MaySuspend() {
+				// Keep mixed-mode short-mutex closure factories un-inlined so
+				// preempt lowering rewrites non-suspending call sites to F$nosuspend.
+				return goir.Func{}, -1, false, false, false, false, false
+			}
+		}
 		if local := pkg.Func(sym); local.Valid() {
 			if local.IsNoInline() || local.HasUintptrEscapes() {
 				return goir.Func{}, -1, false, false, false, false, false

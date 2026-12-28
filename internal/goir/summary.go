@@ -12,17 +12,25 @@ import (
 // classifiers from internal/goir/summary so existing callers keep using goir.*
 // seamlessly while IPA and cache consumers can depend on the leaf package.
 type (
-	RuntimeInitFlags = summary.RuntimeInitFlags
-	ReachUses        = summary.ReachUses
-	InitStmtSummary  = summary.InitStmtSummary
-	ReachSummary     = summary.ReachSummary
-	EscapeCallEdge   = summary.EscapeCallEdge
-	LocalEscape      = summary.LocalEscape
-	FuncSigTarget    = summary.FuncSigTarget
-	FuncSummary      = summary.FuncSummary
-	IfaceImpl        = summary.IfaceImpl
-	MethodTypeEdge   = summary.MethodTypeEdge
-	RawSummary       = summary.RawSummary
+	RuntimeInitFlags    = summary.RuntimeInitFlags
+	ReachUses           = summary.ReachUses
+	InitStmtSummary     = summary.InitStmtSummary
+	ReachSummary        = summary.ReachSummary
+	EscapeCallEdge      = summary.EscapeCallEdge
+	LocalEscape         = summary.LocalEscape
+	FuncSigTarget       = summary.FuncSigTarget
+	ParamSig            = summary.ParamSig
+	ParamStaticArg      = summary.ParamStaticArg
+	ParamForward        = summary.ParamForward
+	ParamIfaceCall      = summary.ParamIfaceCall
+	ParamIfaceArg       = summary.ParamIfaceArg
+	ParamCallEdge       = summary.ParamCallEdge
+	FactoryCallSite     = summary.FactoryCallSite
+	ScopedFuncSigTarget = summary.ScopedFuncSigTarget
+	FuncSummary         = summary.FuncSummary
+	IfaceImpl           = summary.IfaceImpl
+	MethodTypeEdge      = summary.MethodTypeEdge
+	RawSummary          = summary.RawSummary
 )
 
 const (

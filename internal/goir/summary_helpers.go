@@ -9,8 +9,6 @@ import (
 	gotypes "go/types"
 	"slices"
 	"strings"
-
-	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 // MethodSlotKey returns the canonical signature-qualified method key
@@ -203,19 +201,7 @@ func IfaceCallSlotKey(v Value) string {
 	return slot
 }
 
-func ifaceCallSlotInfo(v Value) (string, []string) {
-	base := v.SymName()
-	if base == "" || v.NumArgs() == 0 {
-		return base, nil
-	}
-	ifcT := v.Arg(0).Type()
-	if !ifcT.Valid() || ifcT.Kind() != TypeInterface || ifcT.NumMethods() <= 1 {
-		return base, nil
-	}
-	reqSlots := IfaceMethodSlots(ifcT)
-	if len(reqSlots) <= 1 || !slices.Contains(reqSlots, base) {
-		return base, nil
-	}
+func hashReqSlots(reqSlots []string) string {
 	h := sha256.New()
 	for i, s := range reqSlots {
 		if i > 0 {
@@ -225,7 +211,55 @@ func ifaceCallSlotInfo(v Value) (string, []string) {
 	}
 	var sum [32]byte
 	h.Sum(sum[:0])
-	return base + "#" + hex.EncodeToString(sum[:4]), reqSlots
+	return hex.EncodeToString(sum[:4])
+}
+
+func ifaceMethodSetHash(ifcT Type) (string, []string) {
+	if !ifcT.Valid() || ifcT.Kind() != TypeInterface || ifcT.NumMethods() <= 1 {
+		return "", nil
+	}
+	reqSlots := IfaceMethodSlots(ifcT)
+	if len(reqSlots) <= 1 {
+		return "", nil
+	}
+	return hashReqSlots(reqSlots), reqSlots
+}
+
+func ifaceCallSlotInfo(v Value) (string, []string) {
+	base := v.SymName()
+	if base == "" || v.NumArgs() == 0 {
+		return base, nil
+	}
+	recv := v.Arg(0)
+	reqSlots := IfaceMethodSlots(recv.Type())
+	// If the receiver comes from an interface type assertion `y, ok := x.(I2)`
+	// where x has non-empty static interface type I1 (e.g. `s.(io.ByteWriter)`
+	// on `s fmt.State`), any concrete value reaching this call MUST implement
+	// all methods of both I1 and I2.
+	for cur := recv; cur.Valid(); {
+		if cur.Op() == OpSelectN && !cur.IsMemory() && cur.AuxInt() == 0 && cur.NumArgs() == 1 && cur.Arg(0).Op() == OpTypeAssert {
+			cur = cur.Arg(0)
+		}
+		if cur.Op() == OpTypeAssert && cur.NumArgs() >= 1 {
+			src := cur.Arg(0)
+			if srcT := src.Type(); srcT.Valid() && srcT.Kind() == TypeInterface && srcT.NumMethods() > 0 {
+				if extra := IfaceMethodSlots(srcT); len(extra) > 0 {
+					reqSlots = append(reqSlots, extra...)
+				}
+			}
+			cur = src
+			continue
+		}
+		break
+	}
+	if len(reqSlots) > 1 {
+		slices.Sort(reqSlots)
+		reqSlots = slices.Compact(reqSlots)
+	}
+	if len(reqSlots) <= 1 || !slices.Contains(reqSlots, base) {
+		return base, nil
+	}
+	return base + "#" + hashReqSlots(reqSlots), reqSlots
 }
 
 // collectDirectIfaceMethodNames adds the signature-qualified method keys of
@@ -299,97 +333,44 @@ func ifaceCallMethodKey(v Value) string {
 	return namePart
 }
 
-// collectNonEscapingSpawnOrDeferVals identifies OpFuncAddr and OpMakeClosure
-// values whose ONLY non-memory uses in f are arg 0 of OpGoSpawn or OpDeferPush
-// carrying the exact same static target symbol. Excluding them from FuncValSigs
-// prevents `go func() { ... }()` and `defer func() { ... }()` closures from
-// polluting closed-world indirect-call signature partitions.
-func collectNonEscapingSpawnOrDeferVals(f Func) map[ssa.ValueID]bool {
-	// Map OpSelectN(0) of OpMakeClosure back to the OpMakeClosure ValueID.
-	originOf := make(map[ssa.ValueID]ssa.ValueID)
-	candSym := make(map[ssa.ValueID]string)
-	for bi := range f.NumBlocks() {
-		blk := f.BlockAt(bi)
-		for vi := range blk.NumValues() {
-			v := f.Value(blk.ValueID(vi))
-			switch v.Op() {
-			case OpFuncAddr, OpMakeClosure:
-				if sym := v.SymName(); sym != "" {
-					candSym[v.ID()] = sym
-				}
-			case OpSelectN:
-				if !v.IsMemory() && v.AuxInt() == 0 && v.NumArgs() == 1 {
-					src := v.Arg(0)
-					if src.Op() == OpMakeClosure {
-						originOf[v.ID()] = src.ID()
-					}
-				}
-			}
+// qualifiedIfaceSlotFromGoType returns the canonical IPA interface-slot key
+// matching ifaceCallSlotInfo for an embedded *gotypes.Interface receiver.
+func qualifiedIfaceSlotFromGoType(base string, ifc *gotypes.Interface, localNames map[*gotypes.TypeName]string) (string, []string) {
+	if base == "" || ifc == nil || ifc.NumMethods() <= 1 {
+		return base, nil
+	}
+	reqSlots := make([]string, 0, ifc.NumMethods())
+	for i := range ifc.NumMethods() {
+		if m := ifc.Method(i); m != nil {
+			reqSlots = append(reqSlots, canonicalIfaceSlotKey(m, localNames))
 		}
 	}
-	if len(candSym) == 0 {
-		return nil
+	slices.Sort(reqSlots)
+	reqSlots = slices.Compact(reqSlots)
+	if len(reqSlots) <= 1 || !slices.Contains(reqSlots, base) {
+		return base, nil
 	}
-	escaped := make(map[ssa.ValueID]bool)
-	usedStatic := make(map[ssa.ValueID]bool)
-	markUse := func(uid ssa.ValueID, consumer Value, argIdx int) {
-		orig := uid
-		if o, ok := originOf[uid]; ok {
-			orig = o
+	h := sha256.New()
+	for i, s := range reqSlots {
+		if i > 0 {
+			h.Write([]byte{0})
 		}
-		sym, ok := candSym[orig]
-		if !ok {
-			return
-		}
-		if consumer.Op() == OpSelectN && consumer.ArgID(0) == orig {
-			if consumer.IsMemory() || consumer.AuxInt() == 0 {
-				return
-			}
-			escaped[orig] = true
-			return
-		}
-		if (consumer.Op() == OpGoSpawn || consumer.Op() == OpDeferPush) &&
-			argIdx == 0 && consumer.SymName() == sym {
-			usedStatic[orig] = true
-			return
-		}
-		escaped[orig] = true
+		h.Write([]byte(s))
 	}
-	for bi := range f.NumBlocks() {
-		blk := f.BlockAt(bi)
-		for vi := range blk.NumValues() {
-			v := f.Value(blk.ValueID(vi))
-			for ai := range v.NumArgs() {
-				markUse(v.ArgID(ai), v, ai)
-			}
-		}
-		for ci := range blk.NumControls() {
-			cid := blk.Control(ci)
-			if o, ok := originOf[cid]; ok {
-				cid = o
-			}
-			if _, ok := candSym[cid]; ok {
-				escaped[cid] = true
-			}
-		}
-	}
-	var out map[ssa.ValueID]bool
-	for id := range candSym {
-		if usedStatic[id] && !escaped[id] {
-			if out == nil {
-				out = make(map[ssa.ValueID]bool)
-			}
-			out[id] = true
-		}
-	}
-	return out
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return base + "#" + hex.EncodeToString(sum[:4]), reqSlots
 }
 
 // collectFuncBoxedImpls builds per-function BoxedImpls from the concrete Go
 // types boxed by OpMakeIface inside fnSym, including reachable component types
 // (struct fields, pointer/slice/array/map/chan elements) for reflect.Value.Interface
 // soundness. Uses implCache to compute each concrete type's method set once.
-func (b *pkgBuilder) collectFuncBoxedImpls(fnSym string, directCache, compCache map[gotypes.Type][]IfaceImpl) []IfaceImpl {
+func (b *pkgBuilder) collectFuncBoxedImpls(
+	fnSym string,
+	directCache, compCache map[gotypes.Type][]IfaceImpl,
+	embIfaceSets map[string][]string,
+) []IfaceImpl {
 	roots := b.funcBoxedConcretes[fnSym]
 	if len(roots) == 0 {
 		return nil
@@ -406,7 +387,7 @@ func (b *pkgBuilder) collectFuncBoxedImpls(fnSym string, directCache, compCache 
 		}
 		impls, cached := cache[t]
 		if !cached {
-			impls = b.computeTypeBoxedImpls(t, isDirect)
+			impls = b.computeTypeBoxedImpls(t, isDirect, embIfaceSets)
 			cache[t] = impls
 		}
 		out = append(out, impls...)
@@ -462,13 +443,14 @@ func (b *pkgBuilder) collectFuncBoxedImpls(fnSym string, directCache, compCache 
 		return cmp.Or(
 			cmp.Compare(a.SlotKey, c.SlotKey),
 			cmp.Compare(a.ConcreteMethod, c.ConcreteMethod),
+			cmp.Compare(a.EmbeddedSlot, c.EmbeddedSlot),
 			cmp.Compare(a.Receiver, c.Receiver),
 		)
 	})
 	return slices.Compact(out)
 }
 
-func (b *pkgBuilder) computeTypeBoxedImpls(concreteGoT gotypes.Type, isDirect bool) []IfaceImpl {
+func (b *pkgBuilder) computeTypeBoxedImpls(concreteGoT gotypes.Type, isDirect bool, embIfaceSets map[string][]string) []IfaceImpl {
 	if concreteGoT == nil || containsUninstantiatedTypeParam(concreteGoT, nil) {
 		return nil
 	}
@@ -484,22 +466,48 @@ func (b *pkgBuilder) computeTypeBoxedImpls(concreteGoT gotypes.Type, isDirect bo
 		if !ok || fn == nil || b.isNoInterfaceFunc(fn) {
 			continue
 		}
-		if len(sel.Index()) > 1 && !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
+		slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
+		foreignUnexp := len(sel.Index()) > 1 && !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg
+		if len(sel.Index()) > 1 {
+			fnSig, _ := fn.Type().(*gotypes.Signature)
+			if fnSig != nil && fnSig.Recv() != nil {
+				if recvIface, isIface := gotypes.Unalias(fnSig.Recv().Type()).Underlying().(*gotypes.Interface); isIface {
+					wrapSym := "(" + recvName + ")." + fn.Name()
+					if !foreignUnexp && b.pkg.Func(wrapSym).IsDefined() {
+						out = append(out, IfaceImpl{
+							SlotKey:        slotKey,
+							ConcreteMethod: wrapSym,
+							Receiver:       recvName,
+						})
+					} else {
+						embSlot, reqSlots := qualifiedIfaceSlotFromGoType(slotKey, recvIface, b.localNamedScope)
+						if embIfaceSets != nil && len(reqSlots) > 1 {
+							if _, exists := embIfaceSets[embSlot]; !exists {
+								embIfaceSets[embSlot] = reqSlots
+							}
+						}
+						out = append(out, IfaceImpl{
+							SlotKey:      slotKey,
+							EmbeddedSlot: embSlot,
+							Receiver:     recvName,
+						})
+					}
+					continue
+				}
+			}
+		}
+		if foreignUnexp {
 			fnSig, _ := fn.Type().(*gotypes.Signature)
 			if fnSig == nil || fnSig.Recv() == nil {
 				continue
 			}
-			if _, isIface := gotypes.Unalias(fnSig.Recv().Type()).Underlying().(*gotypes.Interface); isIface {
-				continue
-			}
 			out = append(out, IfaceImpl{
-				SlotKey:        canonicalIfaceSlotKey(fn, b.localNamedScope),
+				SlotKey:        slotKey,
 				ConcreteMethod: b.funcSym(fn),
 				Receiver:       recvName,
 			})
 			continue
 		}
-		slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
 		var concreteSym string
 		if isDirect {
 			concreteSym = b.boxedMethodSym(concreteGoT, sel, fn)
@@ -520,4 +528,107 @@ func (b *pkgBuilder) computeTypeBoxedImpls(concreteGoT gotypes.Type, isDirect bo
 		})
 	}
 	return out
+}
+
+func compareParamCallEdge(a, b ParamCallEdge) int {
+	if c := cmp.Compare(a.Callee, b.Callee); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(len(a.StaticArgs), len(b.StaticArgs)); c != 0 {
+		return c
+	}
+	for i := range a.StaticArgs {
+		if c := cmp.Or(
+			cmp.Compare(a.StaticArgs[i].ParamIdx, b.StaticArgs[i].ParamIdx),
+			cmp.Compare(a.StaticArgs[i].TargetSym, b.StaticArgs[i].TargetSym),
+		); c != 0 {
+			return c
+		}
+		if a.StaticArgs[i].IsFactoryRet != b.StaticArgs[i].IsFactoryRet {
+			if !a.StaticArgs[i].IsFactoryRet {
+				return -1
+			}
+			return 1
+		}
+	}
+	if c := cmp.Compare(len(a.ForwardParams), len(b.ForwardParams)); c != 0 {
+		return c
+	}
+	for i := range a.ForwardParams {
+		if c := cmp.Or(
+			cmp.Compare(a.ForwardParams[i].CallerParam, b.ForwardParams[i].CallerParam),
+			cmp.Compare(a.ForwardParams[i].CalleeParam, b.ForwardParams[i].CalleeParam),
+		); c != 0 {
+			return c
+		}
+	}
+	if c := cmp.Compare(len(a.IfaceArgs), len(b.IfaceArgs)); c != 0 {
+		return c
+	}
+	for i := range a.IfaceArgs {
+		if c := cmp.Or(
+			cmp.Compare(a.IfaceArgs[i].ParamIdx, b.IfaceArgs[i].ParamIdx),
+			cmp.Compare(a.IfaceArgs[i].ConcreteRecv, b.IfaceArgs[i].ConcreteRecv),
+			cmp.Compare(a.IfaceArgs[i].IfaceSetHash, b.IfaceArgs[i].IfaceSetHash),
+		); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+func sortAndCompactParamCallEdges(edges []ParamCallEdge) []ParamCallEdge {
+	if len(edges) == 0 {
+		return nil
+	}
+	slices.SortFunc(edges, compareParamCallEdge)
+	return slices.CompactFunc(edges, func(a, b ParamCallEdge) bool {
+		return compareParamCallEdge(a, b) == 0
+	})
+}
+
+func compareFactoryCallSite(a, b FactoryCallSite) int {
+	if c := compareParamCallEdge(a.FactoryEdge, b.FactoryEdge); c != 0 {
+		return c
+	}
+	return compareParamCallEdge(a.CallArgs, b.CallArgs)
+}
+
+func sortAndCompactFactoryCallSites(sites []FactoryCallSite) []FactoryCallSite {
+	if len(sites) == 0 {
+		return nil
+	}
+	slices.SortFunc(sites, compareFactoryCallSite)
+	return slices.CompactFunc(sites, func(a, b FactoryCallSite) bool {
+		return compareFactoryCallSite(a, b) == 0
+	})
+}
+
+func sortAndCompactParamSigs(ps []ParamSig) []ParamSig {
+	if len(ps) == 0 {
+		return nil
+	}
+	slices.SortFunc(ps, func(a, b ParamSig) int {
+		return cmp.Or(cmp.Compare(a.ParamIdx, b.ParamIdx), cmp.Compare(a.SigKey, b.SigKey))
+	})
+	return slices.Compact(ps)
+}
+
+func sortAndCompactParamIfaceCalls(items []ParamIfaceCall) []ParamIfaceCall {
+	if len(items) == 0 {
+		return nil
+	}
+	slices.SortFunc(items, func(a, b ParamIfaceCall) int {
+		if c := cmp.Or(cmp.Compare(a.ParamIdx, b.ParamIdx), cmp.Compare(a.SlotKey, b.SlotKey)); c != 0 {
+			return c
+		}
+		if a.ViaTypeAssert == b.ViaTypeAssert {
+			return 0
+		}
+		if !a.ViaTypeAssert {
+			return -1
+		}
+		return 1
+	})
+	return slices.Compact(items)
 }

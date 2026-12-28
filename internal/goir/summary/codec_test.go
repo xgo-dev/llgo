@@ -74,23 +74,65 @@ func buildRichRawSummary() *RawSummary {
 				IfaceMethodNames: []string{"Process"},
 				BoxedImpls: []IfaceImpl{
 					{SlotKey: "Process(int)error", ConcreteMethod: repeatedSym, Receiver: repeatedType},
+					{SlotKey: "Close()error", Receiver: repeatedType, EmbeddedSlot: "Close()error"},
 				},
 				BoxedTypes:      []string{repeatedType, "string"},
 				TypeAssertTypes: []string{repeatedType},
 				FuncValSigs: []FuncSigTarget{
 					{SigKey: "func(int)->(error)", TargetSym: repeatedSym},
 				},
-				IndirectCallSigs:    []string{"func(int)->(error)"},
-				HasIndirectCall:     true,
-				LocalSuspend:        true,
-				LocalSafepoint:      true,
-				LocalMayPanic:       true,
-				HasLoop:             true,
-				SuppressLoopPreempt: true,
-				LoopsNoSuspend:      true,
-				IsRoot:              true,
-				IsDecl:              false,
-				NoInterface:         true,
+				ScopedFuncValSigs: []ScopedFuncSigTarget{
+					{SigKey: "func()->()", TargetSym: "example.com/pkg.cb", Callee: "example.com/pkg.withCB", ParamIdx: 1},
+					{SigKey: "func(string)->(bool)", TargetSym: "example.com/pkg.yield", Callee: "example.com/pkg.iter", ParamIdx: 0, ViaFactoryRet: true},
+				},
+				IndirectCallSigs: []string{"func(int)->(error)"},
+				ParamCallMask:    0b10,
+				ParamCallSigs:    []ParamSig{{ParamIdx: 1, SigKey: "func()->()"}},
+				ParamIfaceCalls: []ParamIfaceCall{
+					{ParamIdx: 2, SlotKey: "Write([]uint8)(int,error)"},
+					{ParamIdx: 2, SlotKey: "WriteString(string)(int,error)", ViaTypeAssert: true},
+				},
+				ParamCallEdges: []ParamCallEdge{{
+					Callee: "example.com/pkg.withCB",
+					StaticArgs: []ParamStaticArg{
+						{ParamIdx: 1, TargetSym: "example.com/pkg.cb"},
+						{ParamIdx: 2, TargetSym: "example.com/pkg.iter", IsFactoryRet: true},
+					},
+					ForwardParams: []ParamForward{{CallerParam: 0, CalleeParam: 0}},
+					IfaceArgs: []ParamIfaceArg{
+						{ParamIdx: 3, ConcreteRecv: "*bytes.Buffer"},
+						{ParamIdx: 4, IfaceSetHash: "12345678"},
+					},
+				}},
+				FactoryClosureSym:       "example.com/pkg.make$func1",
+				FactoryClosureParamMask: 0b01,
+				FactoryClosureCalls: []FactoryCallSite{{
+					FactoryEdge: ParamCallEdge{
+						Callee:     "example.com/pkg.make",
+						StaticArgs: []ParamStaticArg{{ParamIdx: 0, TargetSym: "example.com/pkg.cb"}},
+					},
+					CallArgs: ParamCallEdge{
+						Callee:     "func(func(string)->(bool))->()",
+						StaticArgs: []ParamStaticArg{{ParamIdx: 0, TargetSym: "example.com/pkg.yield"}},
+					},
+				}},
+				FactoryOwnerSym:              "example.com/pkg.make",
+				FactoryOwnerParamMask:        0b01,
+				HasIndirectCall:              true,
+				LocalSuspend:                 true,
+				LocalSafepoint:               true,
+				LocalMayPanic:                true,
+				HasLoop:                      true,
+				SuppressLoopPreempt:          true,
+				LoopsNoSuspend:               true,
+				LoopsNoSuspendIfNoAtomicCall: true,
+				LoopExitDynamic:              true,
+				LoopExitDirectCalls:          []string{"example.com/pkg.helper"},
+				LoopExitParamMask:            0b10,
+				HasAtomicOp:                  true,
+				IsRoot:                       true,
+				IsDecl:                       false,
+				NoInterface:                  true,
 				Escape: LocalEscape{
 					NoEscapeParamMask:    0b101,
 					ReadOnlyParamMask:    0b001,
@@ -171,8 +213,8 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 7 {
 		t.Fatalf("ReachSummary field count changed (%d != 7); update codec.go", got)
 	}
-	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 27 {
-		t.Fatalf("FuncSummary field count changed (%d != 27); update codec.go", got)
+	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 42 {
+		t.Fatalf("FuncSummary field count changed (%d != 42); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 8 {
 		t.Fatalf("ReachUses field count changed (%d != 8); update codec.go", got)
@@ -344,7 +386,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 		t.Fatal("expected error on out-of-range string ID")
 	}
 
-	// Invalid FuncSummary flags (bit 11 set beyond 0x7ff) must fail.
+	// Invalid FuncSummary flags (bit 17 set beyond 0x1ffff) must fail.
 	var badFF []byte
 	badFF = append(badFF, rawSummaryCodecMagic[:]...)
 	badFF = binary.LittleEndian.AppendUint32(badFF, rawSummaryCodecVersion)
@@ -355,7 +397,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	badFF = append(badFF, 0)               // topFlags = 0 (no Reach)
 	badFF = binary.AppendUvarint(badFF, 1) // 1 FuncSummary
 	badFF = append(badFF, 0, 0)            // reachUses, runtimeInit
-	badFF = binary.AppendUvarint(badFF, 1<<11)
+	badFF = binary.AppendUvarint(badFF, 1<<17)
 	badFF = append(badFF, make([]byte, 20)...)
 	if _, err := Decode(badFF); err == nil {
 		t.Fatal("expected error on invalid FuncSummary flags")

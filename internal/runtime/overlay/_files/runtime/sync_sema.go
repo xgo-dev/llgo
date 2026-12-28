@@ -131,6 +131,30 @@ func leafSemaResume(tls, frame, retOut unsafe.Pointer) int32 {
 	return coroDone
 }
 
+// rtNoSuspendEnter temporarily suppresses stackless coroutine suspension on the
+// current goroutine across short-mutex lockSlow contention so non-coroutine
+// callers route semaphore waits through rtMainWaitFlag without publishing a
+// leaf suspend frame.
+//
+//go:noinline
+//go:nosplit
+func rtNoSuspendEnter() {
+	if gp := rtCurrentG(); gp != nil {
+		gp.lockedCount++
+	}
+}
+
+// rtNoSuspendExit restores stackless coroutine suspension eligibility paired
+// with rtNoSuspendEnter.
+//
+//go:noinline
+//go:nosplit
+func rtNoSuspendExit() {
+	if gp := rtCurrentG(); gp != nil && gp.lockedCount > 0 {
+		gp.lockedCount--
+	}
+}
+
 //go:nosplit
 func rtSemaAcquire(s *uint32, lifo bool) {
 	if s == nil {

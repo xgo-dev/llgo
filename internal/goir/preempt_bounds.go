@@ -243,6 +243,22 @@ func checkUnsignedLoopBound(
 				return ssa.NoValue, 0, 0, 0, false
 			}
 			return iv, int64(initLo), int64(bound), int64(trips), true
+		case OpCmpNE:
+			if initLo != initHi || initLo > bound || bound > maxU-(step-1) {
+				return ssa.NoValue, 0, 0, 0, false
+			}
+			span := bound - initLo
+			if span%step != 0 {
+				return ssa.NoValue, 0, 0, 0, false
+			}
+			trips := span / step
+			if trips == 0 {
+				return iv, int64(initLo), int64(initHi), 1, true
+			}
+			if trips > uint64(MaxUnpolledSmallLoopTrips) {
+				return ssa.NoValue, 0, 0, 0, false
+			}
+			return iv, int64(initLo), int64(bound - step), int64(trips), true
 		}
 	case stride < 0:
 		if stride == math.MinInt64 {
@@ -274,6 +290,22 @@ func checkUnsignedLoopBound(
 				return ssa.NoValue, 0, 0, 0, false
 			}
 			return iv, int64(bound), int64(initHi), int64(trips), true
+		case OpCmpNE:
+			if initLo != initHi || initHi < bound || bound < step-1 {
+				return ssa.NoValue, 0, 0, 0, false
+			}
+			span := initHi - bound
+			if span%step != 0 {
+				return ssa.NoValue, 0, 0, 0, false
+			}
+			trips := span / step
+			if trips == 0 {
+				return iv, int64(initLo), int64(initHi), 1, true
+			}
+			if trips > uint64(MaxUnpolledSmallLoopTrips) {
+				return ssa.NoValue, 0, 0, 0, false
+			}
+			return iv, int64(bound + step), int64(initHi), int64(trips), true
 		}
 	}
 	return ssa.NoValue, 0, 0, 0, false

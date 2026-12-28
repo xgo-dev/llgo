@@ -15,7 +15,7 @@ var (
 	errCorruptPlan = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 12
+const planCodecVersion uint32 = 16
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a compact, versioned binary representation with a deduplicated string table
@@ -65,13 +65,20 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	for _, k := range fnKeys {
 		ff := p.funcs[k]
 		w.WriteInternedString(k)
-		w.WriteUint8(bincodec.PackBits8(
+		w.WriteUvarint(bincodec.PackBits(
 			ff.reachable,
 			ff.maySuspend,
 			ff.maySafepoint,
 			ff.mayPanic,
 			ff.noNormalSafepoint,
+			ff.baseMaySuspend,
+			ff.shortMutexNoSuspend,
+			ff.shortMutexParamWrap,
+			ff.paramSuspendMask != 0,
 		))
+		if ff.paramSuspendMask != 0 {
+			w.WriteUvarint(ff.paramSuspendMask)
+		}
 		w.escapeSummary(ff.escape)
 	}
 
@@ -199,17 +206,25 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		p.funcs = make(map[string]FuncFacts, nFuncs)
 		for range nFuncs {
 			k := r.ReadInternedString()
-			ffFlags := r.ReadUint8()
-			if r.Err() == nil && ffFlags & ^uint8(0x1f) != 0 {
+			ffFlags := r.ReadUvarint()
+			if r.Err() == nil && ffFlags & ^uint64(0x1ff) != 0 {
 				r.Failf("invalid FuncFacts flags 0x%x", ffFlags)
 			}
+			var psm uint64
+			if ffFlags&(1<<8) != 0 {
+				psm = r.ReadUvarint()
+			}
 			ff := FuncFacts{
-				reachable:         ffFlags&(1<<0) != 0,
-				maySuspend:        ffFlags&(1<<1) != 0,
-				maySafepoint:      ffFlags&(1<<2) != 0,
-				mayPanic:          ffFlags&(1<<3) != 0,
-				noNormalSafepoint: ffFlags&(1<<4) != 0,
-				escape:            r.escapeSummary(),
+				reachable:           ffFlags&(1<<0) != 0,
+				maySuspend:          ffFlags&(1<<1) != 0,
+				maySafepoint:        ffFlags&(1<<2) != 0,
+				mayPanic:            ffFlags&(1<<3) != 0,
+				noNormalSafepoint:   ffFlags&(1<<4) != 0,
+				baseMaySuspend:      ffFlags&(1<<5) != 0,
+				shortMutexNoSuspend: ffFlags&(1<<6) != 0,
+				shortMutexParamWrap: ffFlags&(1<<7) != 0,
+				paramSuspendMask:    psm,
+				escape:              r.escapeSummary(),
 			}
 			if r.Err() != nil {
 				break

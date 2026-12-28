@@ -96,8 +96,10 @@ func (a *analyzeState) indexPkgMethodKeys(pkgPath string, s *goir.RawSummary) {
 		slices.Sort(cp)
 		cp = slices.Compact(cp)
 		a.ifaceMethodSets[qualSlot] = cp
-		for _, req := range cp {
-			a.qualSlotsByBare[req] = append(a.qualSlotsByBare[req], qualSlot)
+		if !strings.HasPrefix(qualSlot, "#") {
+			for _, req := range cp {
+				a.qualSlotsByBare[req] = append(a.qualSlotsByBare[req], qualSlot)
+			}
 		}
 	}
 }
@@ -167,8 +169,9 @@ func (a *analyzeState) indexLiveBoxedMethodKey(key, concreteMethod string) {
 }
 
 type recvSlotTarget struct {
-	method    string
-	delegated bool
+	method       string
+	embeddedSlot string
+	delegated    bool
 }
 
 // isDelegatedPromotedImpl reports whether bi records an embedded concrete
@@ -218,18 +221,44 @@ func (a *analyzeState) addBoxedSlotTarget(slotKey, concreteMethod string, delega
 	}
 }
 
-func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
-	if bi.SlotKey == "" || bi.ConcreteMethod == "" {
+func (a *analyzeState) addBoxedSlotDelegation(dstSlot, embSlot string) {
+	if dstSlot == "" || embSlot == "" {
 		return
 	}
-	delegated := isDelegatedPromotedImpl(bi)
-	a.addBoxedSlotTarget(bi.SlotKey, bi.ConcreteMethod, delegated)
+	a.slotNoDevirt[dstSlot] = true
+	a.slotHasEmbeddedDeleg[dstSlot] = true
+	if embSlot == dstSlot {
+		return
+	}
+	dset := a.slotDelegations[dstSlot]
+	if dset == nil {
+		dset = make(map[string]struct{})
+		a.slotDelegations[dstSlot] = dset
+	}
+	if _, exists := dset[embSlot]; !exists {
+		dset[embSlot] = struct{}{}
+		if a.slotCalled[dstSlot] {
+			a.markSlotCalled(embSlot)
+		}
+	}
+}
 
-	if len(a.qualSlotsByBare) == 0 {
+func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
+	if bi.SlotKey == "" || (bi.ConcreteMethod == "" && bi.EmbeddedSlot == "") {
 		return
 	}
+	var target recvSlotTarget
+	if bi.ConcreteMethod != "" {
+		delegated := isDelegatedPromotedImpl(bi)
+		a.addBoxedSlotTarget(bi.SlotKey, bi.ConcreteMethod, delegated)
+		target = recvSlotTarget{method: bi.ConcreteMethod, delegated: delegated}
+	} else {
+		a.addBoxedSlotDelegation(bi.SlotKey, bi.EmbeddedSlot)
+		target = recvSlotTarget{embeddedSlot: bi.EmbeddedSlot, delegated: true}
+	}
+
 	recv := bi.Receiver
-	if recv == "" {
+	if recv == "" && bi.ConcreteMethod != "" {
 		recv, _, _ = parseMethodReceiver(bi.ConcreteMethod)
 	}
 	if recv == "" {
@@ -243,7 +272,11 @@ func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
 	if _, dup := rmap[bi.SlotKey]; dup {
 		return
 	}
-	rmap[bi.SlotKey] = recvSlotTarget{method: bi.ConcreteMethod, delegated: delegated}
+	rmap[bi.SlotKey] = target
+
+	if len(a.qualSlotsByBare) == 0 {
+		return
+	}
 
 	for _, qualSlot := range a.qualSlotsByBare[bi.SlotKey] {
 		reqSlots := a.ifaceMethodSets[qualSlot]
@@ -261,8 +294,10 @@ func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
 			continue
 		}
 		bare := bareSlotKeyOf(qualSlot)
-		if target := rmap[bare]; target.method != "" {
-			a.addBoxedSlotTarget(qualSlot, target.method, target.delegated)
+		if t := rmap[bare]; t.method != "" {
+			a.addBoxedSlotTarget(qualSlot, t.method, t.delegated)
+		} else if t.embeddedSlot != "" {
+			a.addBoxedSlotDelegation(qualSlot, t.embeddedSlot)
 		}
 	}
 }

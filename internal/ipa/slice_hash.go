@@ -60,6 +60,10 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(ff.maySafepoint)
 		writeBool(ff.mayPanic)
 		writeBool(ff.noNormalSafepoint)
+		writeBool(ff.baseMaySuspend)
+		writeU64(ff.paramSuspendMask)
+		writeBool(ff.shortMutexNoSuspend)
+		writeBool(ff.shortMutexParamWrap)
 		writeEscape(ff.escape)
 	}
 
@@ -149,21 +153,56 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		typeAssertSet[tk] = struct{}{}
 	}
 
-	for i := range pkg.Funcs {
-		fs := &pkg.Funcs[i]
-		ownSyms = append(ownSyms, fs.Sym)
+	addSummaryDeps := func(fs *goir.FuncSummary) {
 		for _, c := range fs.DirectCalls {
 			addCallee(c)
 		}
 		for _, sl := range fs.IfaceCallSlots {
 			addSlot(sl)
 		}
+		for _, pic := range fs.ParamIfaceCalls {
+			addSlot(pic.SlotKey)
+		}
 		for _, sk := range fs.IndirectCallSigs {
 			addIndirectSig(sk)
+		}
+		for _, ps := range fs.ParamCallSigs {
+			addIndirectSig(ps.SigKey)
+		}
+		for _, sv := range fs.ScopedFuncValSigs {
+			addCallee(sv.TargetSym)
+			addIndirectSig(sv.SigKey)
+		}
+		for _, e := range fs.ParamCallEdges {
+			addCallee(e.Callee)
+			for _, sa := range e.StaticArgs {
+				addCallee(sa.TargetSym)
+			}
+		}
+		addCallee(fs.FactoryClosureSym)
+		addCallee(fs.FactoryOwnerSym)
+		for _, fc := range fs.FactoryClosureCalls {
+			addCallee(fc.FactoryEdge.Callee)
+			for _, sa := range fc.FactoryEdge.StaticArgs {
+				addCallee(sa.TargetSym)
+			}
+			addIndirectSig(fc.CallArgs.Callee)
+			for _, sa := range fc.CallArgs.StaticArgs {
+				addCallee(sa.TargetSym)
+			}
+		}
+		for _, c := range fs.LoopExitDirectCalls {
+			addCallee(c)
 		}
 		for _, tk := range fs.TypeAssertTypes {
 			addTypeAssert(tk)
 		}
+	}
+
+	for i := range pkg.Funcs {
+		fs := &pkg.Funcs[i]
+		ownSyms = append(ownSyms, fs.Sym)
+		addSummaryDeps(fs)
 	}
 	var pkgBoxedBySlot map[string][]string
 	if !sharedStd && len(pkg.BoxedImpls) > 0 {
@@ -171,6 +210,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		for _, bi := range pkg.BoxedImpls {
 			if bi.SlotKey != "" && bi.ConcreteMethod != "" {
 				pkgBoxedBySlot[bi.SlotKey] = append(pkgBoxedBySlot[bi.SlotKey], bi.ConcreteMethod)
+			}
+			if bi.EmbeddedSlot != "" {
+				addSlot(bi.EmbeddedSlot)
 			}
 		}
 	}
@@ -196,18 +238,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			if !expandedInline[c] {
 				if inl, ok := p.inlineSummaries[c]; ok && inl.InlineCandidate {
 					expandedInline[c] = true
-					for _, sub := range inl.DirectCalls {
-						addCallee(sub)
-					}
-					for _, sl := range inl.IfaceCallSlots {
-						addSlot(sl)
-					}
-					for _, sk := range inl.IndirectCallSigs {
-						addIndirectSig(sk)
-					}
-					for _, tk := range inl.TypeAssertTypes {
-						addTypeAssert(tk)
-					}
+					addSummaryDeps(&inl)
 				}
 			}
 			if edges := byCall[c]; len(edges) > 0 && len(slotSet) > 0 {
@@ -551,7 +582,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 					liveMethodSet[mk] = true
 				}
 			}
-			unresolvedIface := len(fs.IfaceCallSlots) > 0 &&
+			unresolvedIface := (len(fs.IfaceCallSlots) > 0 || len(fs.ParamIfaceCalls) > 0) &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
 			hasUnknownIndirectSusp := false
 			for _, sk := range fs.IndirectCallSigs {
@@ -579,21 +610,11 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 				maySafepoint:      maySP,
 				mayPanic:          mayPan,
 				noNormalSafepoint: !maySP && (fs.IsLocallyPureLeaf() || pureIntrinsic),
+				baseMaySuspend:    maySusp,
 				escape:            escapeSummaryFromLocal(fs.Escape),
 			}
 			if fs.InlineCandidate {
-				cp := fs
-				cp.DataRefs = slices.Clone(fs.DataRefs)
-				cp.DirectCalls = slices.Clone(fs.DirectCalls)
-				cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
-				cp.IfaceMethodNames = slices.Clone(fs.IfaceMethodNames)
-				cp.BoxedImpls = slices.Clone(fs.BoxedImpls)
-				cp.BoxedTypes = slices.Clone(fs.BoxedTypes)
-				cp.TypeAssertTypes = slices.Clone(fs.TypeAssertTypes)
-				cp.FuncValSigs = slices.Clone(fs.FuncValSigs)
-				cp.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
-				cp.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)
-				pf.inlineSummaries[fs.Sym] = cp
+				pf.inlineSummaries[fs.Sym] = fs.Clone()
 			}
 		}
 	}

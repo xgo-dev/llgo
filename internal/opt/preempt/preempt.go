@@ -53,7 +53,13 @@ func Run(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	if work.IsFrozen() {
 		return fmt.Errorf("preempt: expected mutable working package")
 	}
-	if facts == nil || !facts.LoopPreemptActive() {
+	if facts == nil {
+		return nil
+	}
+	if err := rewriteShortMutexNoSuspend(work, facts, opts); err != nil {
+		return err
+	}
+	if !facts.LoopPreemptActive() {
 		return nil
 	}
 	if work.Policy().SuppressLoopPreempt() {
@@ -293,16 +299,17 @@ func rewriteFuncWithPolls(
 				}
 			} else {
 				st = &stripMineState{
-					plan:       pl,
-					pollBlk:    fb.AddBlock(),
-					preemptBlk: fb.AddBlock(),
-					stripInit:  fb.AddBlock(),
-					addSpanBlk: fb.AddBlock(),
-					satJoin:    fb.AddBlock(),
-					useSatBlk:  fb.AddBlock(),
-					stripJoin:  fb.AddBlock(),
-					innerHdr:   fb.AddBlock(),
-					outerToIn:  make(map[ssa.ValueID]ssa.ValueID),
+					plan:         pl,
+					checkBackBlk: fb.AddBlock(),
+					pollBlk:      fb.AddBlock(),
+					preemptBlk:   fb.AddBlock(),
+					stripInit:    fb.AddBlock(),
+					addSpanBlk:   fb.AddBlock(),
+					satJoin:      fb.AddBlock(),
+					useSatBlk:    fb.AddBlock(),
+					stripJoin:    fb.AddBlock(),
+					innerHdr:     fb.AddBlock(),
+					outerToIn:    make(map[ssa.ValueID]ssa.ValueID),
 				}
 			}
 			stripStates[ob] = st
@@ -429,6 +436,13 @@ func rewriteFuncWithPolls(
 				outMem[ob] = st.innerMemOut
 			} else {
 				outMem[ob] = curMem
+				wp := wiredOrigPreds[ob]
+				cFalse := fb.AddConstInt(0, pt.boolTID, 0)
+				bArgs := make([]ssa.ValueID, len(wp))
+				for k := range wp {
+					bArgs[k] = cFalse
+				}
+				st.backPhi = fb.AddPhi(hb, pt.boolTID, bArgs...)
 				emitStripMinedHeader(
 					fb, fn, st.plan, hb, curMem, dataPhisOf[ob], valMap, lookup, pt, st,
 					headBlk, visited, wiredOrigPreds, memPhiOf, dataPhisOf,
@@ -544,6 +558,10 @@ func rewriteFuncWithPolls(
 			var outerPhis []goir.PhiIncoming
 			if mp := memPhiOf[hdrOrig]; mp != ssa.NoValue {
 				outerPhis = append(outerPhis, goir.PhiIncoming{Phi: mp, Value: curMem})
+			}
+			if owner.backPhi != ssa.NoValue {
+				cTrue := fb.AddConstInt(tb, pt.boolTID, 1)
+				outerPhis = append(outerPhis, goir.PhiIncoming{Phi: owner.backPhi, Value: cTrue})
 			}
 			for _, dp := range dataPhisOf[hdrOrig] {
 				origPhi := fn.Value(dp.origID)

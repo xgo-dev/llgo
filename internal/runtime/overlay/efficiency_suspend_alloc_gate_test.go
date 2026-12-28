@@ -644,8 +644,9 @@ func runEffSuspendAndAllocChecks(
 			}
 		}
 
-		// Non-blocking select with default must remain strictly non-suspending.
-		for _, sym := range []string{"main.NonBlockingSelect1", "main.NonBlockingSelect2"} {
+		// Non-blocking select with default and short paired-mutex leaves must remain
+		// strictly non-suspending (0 suspend sites, 0 $resume).
+		for _, sym := range []string{"main.NonBlockingSelect1", "main.NonBlockingSelect2", "main.MutexLockUnlock"} {
 			assertEffZeroSuspend(t, measureEffFunc(userOut, sym), 1)
 		}
 	})
@@ -665,7 +666,6 @@ func runEffSuspendAndAllocChecks(
 			{"main.PostSuspendStackSlice", effSuspendExpect{sites: 1, maxEntryGCPush: 1}},
 			// Unbounded atomic spin loop retains 1 cooperative preempt site.
 			{"main.UnboundedAtomicSpin", effSuspendExpect{sites: 1, maxEntryGCPush: 1, maxResGCPush: 1}},
-			{"main.MutexLockUnlock", effSuspendExpect{sites: 2, maxEntryGCPush: 1}},
 		}
 		for _, tc := range cases {
 			assertEffSuspending(t, measureEffFunc(userOut, tc.sym), tc.want)
@@ -683,9 +683,8 @@ func runEffSuspendAndAllocChecks(
 		assertEffSuspending(t, lockM, effSuspendExpect{sites: 1})
 		assertEffEntryBlockClean(t, lockM)
 
-		unlockM := measureEffFunc(syncOut, "(*sync.Mutex).Unlock")
-		assertEffSuspending(t, unlockM, effSuspendExpect{sites: 1})
-		assertEffEntryBlockClean(t, unlockM)
+		// Unlock only releases a semaphore or calls no-return fatal, so it never suspends.
+		assertEffZeroSuspend(t, measureEffFunc(syncOut, "(*sync.Mutex).Unlock"), 0)
 
 		if intSync := stdOuts["internal/sync"]; intSync != nil {
 			assertEffZeroSuspend(t, measureEffFunc(intSync, "(*internal/sync.Mutex).TryLock"), 0)
@@ -697,12 +696,8 @@ func runEffSuspendAndAllocChecks(
 			assertEffSuspending(t, measureEffFunc(intSync, "(*internal/sync.Mutex).lockSlow"),
 				effSuspendExpect{sites: 2, maxEntryGCPush: lockSlowEntryGP, maxResGCPush: lockSlowResGP})
 
-			iUnlock := measureEffFunc(intSync, "(*internal/sync.Mutex).Unlock")
-			assertEffSuspending(t, iUnlock, effSuspendExpect{sites: 1})
-			assertEffEntryBlockClean(t, iUnlock)
-
-			assertEffSuspending(t, measureEffFunc(intSync, "(*internal/sync.Mutex).unlockSlow"),
-				effSuspendExpect{sites: 1, maxEntryGCPush: 2, maxResGCPush: 1})
+			assertEffZeroSuspend(t, measureEffFunc(intSync, "(*internal/sync.Mutex).Unlock"), 0)
+			assertEffZeroSuspend(t, measureEffFunc(intSync, "(*internal/sync.Mutex).unlockSlow"), 0)
 		}
 	})
 
