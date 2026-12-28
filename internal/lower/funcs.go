@@ -272,6 +272,7 @@ type funcLowerer struct {
 	deferByGoIRVal  map[ssa.ValueID]int
 	deferMask       ssa.ValueID
 	ehSlot          ssa.ValueID
+	ehWrapTok       ssa.ValueID
 	exRootSlot      ssa.ValueID
 	sharedDeferLPad ssa.BlockID
 	unwindDrainBlk  ssa.BlockID
@@ -428,6 +429,7 @@ func (fl *funcLowerer) run() error {
 		zero64 := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.i64T, 0, "")
 		_ = fl.lirFn.AddValue(b0, lir.OpStore, fl.tl.voidT, fl.tl.i64Align, "", fl.deferMask, zero64)
 	}
+	fl.emitEHWrapEnter(b0)
 
 	// 3. Lower reachable blocks in reverse postorder (RPO) so every dominating
 	// definition is lowered into fl.valMap before any dominated use. Unreachable
@@ -498,6 +500,7 @@ func (fl *funcLowerer) run() error {
 		}
 		fl.lirFn.SetValueArgs(pp.lirPhi, args...)
 	}
+	fl.emitEHWrapLeaves()
 
 	fl.populateFuncDebugMeta()
 	return nil

@@ -207,16 +207,26 @@ type rtRecoverWrapFrame struct {
 //
 //go:nosplit
 func rtRecoverWrapResume(tls, frame, retOut unsafe.Pointer) int32 {
+	wrapTok := ehWrapNoTok
+	if mp := gTLS.m; mp != nil && mp.ehSlot != nil {
+		wrapTok = ehEnterWrap(ehWrapKindCoroRecoverWrap)
+	}
 	wrap := (*rtRecoverWrapFrame)(frame)
 	if wrap.hdr.child != nil {
 		chdr := (*coroFrameHeader)(wrap.hdr.child)
 		status := rtCallResume(chdr.resume, tls, wrap.hdr.child, nil)
 		if status != coroDone {
+			if wrapTok != ehWrapNoTok {
+				ehLeaveWrap(wrapTok)
+			}
 			return coroSuspended
 		}
 		child := wrap.hdr.child
 		wrap.hdr.child = nil
 		rtFreeCoroChain(child)
+	}
+	if wrapTok != ehWrapNoTok {
+		ehLeaveWrap(wrapTok)
 	}
 	if retOut != nil && wrap.retSz > 0 {
 		rtMemclrHasPointers(retOut, wrap.retSz)
@@ -241,16 +251,26 @@ func rtRecoverWrapResume(tls, frame, retOut unsafe.Pointer) int32 {
 //
 //go:nosplit
 func rtForwardWrapResume(tls, frame, retOut unsafe.Pointer) int32 {
+	wrapTok := ehWrapNoTok
+	if mp := gTLS.m; mp != nil && mp.ehSlot != nil {
+		wrapTok = ehEnterWrap(ehWrapKindCoroRecoverWrap)
+	}
 	hdr := (*coroFrameHeader)(frame)
 	if hdr.child != nil {
 		chdr := (*coroFrameHeader)(hdr.child)
 		status := rtCallResume(chdr.resume, tls, hdr.child, retOut)
 		if status != coroDone {
+			if wrapTok != ehWrapNoTok {
+				ehLeaveWrap(wrapTok)
+			}
 			return coroSuspended
 		}
 		child := hdr.child
 		hdr.child = nil
 		rtFreeCoroChain(child)
+	}
+	if wrapTok != ehWrapNoTok {
+		ehLeaveWrap(wrapTok)
 	}
 	return coroDone
 }
@@ -577,6 +597,7 @@ func coroswitch(c *coro) {
 	prevSusp := t.suspFrame
 	prevActive := mp.activeLoop
 	prevPanic, prevSlot := ehSaveAndClear()
+	prevWrapFence := ehWrapSaveFence(mp)
 	prevPendingEx := mp.pendingUnwindEx
 	prevStatus := mp.scratchResumeStatus
 	mp.pendingUnwindEx = nil
@@ -654,6 +675,7 @@ func coroswitch(c *coro) {
 
 	mp.scratchResumeStatus = prevStatus
 	mp.pendingUnwindEx = prevPendingEx
+	ehWrapRestoreFence(mp, prevWrapFence)
 	ehRestore(prevPanic, prevSlot)
 	mp.activeLoop = prevActive
 	if prevG != nil {

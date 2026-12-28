@@ -416,7 +416,19 @@ func ehWinIsCoroRecoverWrap(p *byte, n int) bool {
 }
 
 //go:noinline
+//go:nosplit
+//go:nowritebarrier
+func ehEnterWrap(kind uint32) uint32 {
+	mp := gTLS.m
+	if mp == nil || mp.ehSlot == nil {
+		return ehWrapNoTok
+	}
+	return ehWrapPushFP(mp, ehWinCallerEstablisher(), kind)
+}
+
+//go:noinline
 func ehDirectHostMatchesOwnerFP(wantFP uintptr) bool {
+	mp := gTLS.m
 	if wantFP == 0 {
 		return false
 	}
@@ -457,9 +469,11 @@ func ehDirectHostMatchesOwnerFP(wantFP uintptr) bool {
 		if fr.fp == wantFP {
 			return true
 		}
-		fn, fl := ehWinFrameSym(fr)
-		if !ehWinIsCoroDeferUnwind(fn, fl) {
-			return false
+		if !ehIsMarkedDeferUnwind(mp, fr.fp) {
+			fn, fl := ehWinFrameSym(fr)
+			if !ehWinIsCoroDeferUnwind(fn, fl) {
+				return false
+			}
 		}
 	}
 	return false
@@ -548,7 +562,13 @@ func ehWinRecoverDirect(fromDeferThunk bool) any {
 					slot = slot.prevSlot
 				}
 			}
-			hn, hl := ehWinFrameSym(*ehWinRecoverFrameAt(&st, hostIdx))
+			hf := *ehWinRecoverFrameAt(&st, hostIdx)
+			if ehIsMarkedDeferUnwind(mp, hf.fp) ||
+				(needHostAfterChain && ehIsMarkedCoroRecoverWrap(mp, hf.fp)) {
+				hostIdx++
+				continue
+			}
+			hn, hl := ehWinFrameSym(hf)
 			if ehWinIsCoroDeferUnwind(hn, hl) ||
 				(needHostAfterChain && ehWinIsCoroRecoverWrap(hn, hl)) {
 				hostIdx++
@@ -573,6 +593,11 @@ func ehWinRecoverDirect(fromDeferThunk bool) any {
 		prevName, prevLen := ehWinFrameSym(*ehWinRecoverFrameAt(&st, hostIdx))
 		for k := hostIdx + 1; k < ownerIdx; k++ {
 			kf := *ehWinRecoverFrameAt(&st, k)
+			if ehIsMarkedTransparent(mp, kf.fp) ||
+				(poppedRecoveredSlot && ehIsMarkedCoroRecoverWrap(mp, kf.fp)) {
+				prevName, prevLen = nil, 0
+				continue
+			}
 			kn, kl := ehWinFrameSym(kf)
 			if !rtPCLNIsWrapperPC(kf.ip) && !ehWinIsTransparent(kn, kl, prevName, prevLen) &&
 				!(poppedRecoveredSlot && ehWinIsCoroRecoverWrap(kn, kl)) {
@@ -595,6 +620,10 @@ func ehWinRecoverDirect(fromDeferThunk bool) any {
 	prevName, prevLen := callerName, callerLen
 	for k := callerIdx + 1; k < ownerIdx; k++ {
 		kf := *ehWinRecoverFrameAt(&st, k)
+		if ehIsMarkedTransparent(mp, kf.fp) {
+			prevName, prevLen = nil, 0
+			continue
+		}
 		kn, kl := ehWinFrameSym(kf)
 		if !rtPCLNIsWrapperPC(kf.ip) && !ehWinIsTransparent(kn, kl, prevName, prevLen) {
 			return nil

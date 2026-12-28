@@ -122,11 +122,11 @@ type mState struct {
 	gcWorkBuf    unsafe.Pointer
 	gcAssistDebt int64
 
-	// Per-M STW stack-dump frame pointer (valid strictly while parked for STW).
-	stwFP uintptr
-
-	// Prevent cross-M false sharing across cache lines while keeping mState <= 1976 B.
-	_padEnd [80]byte
+	// Per-M STW stack-dump FP (valid strictly while parked for STW), transparent
+	// EH wrapper FP stack (56 B), and tail padding keeping mState <= 1976 B.
+	stwFP   uintptr
+	ehWrap  ehWrapState
+	_padEnd [24]byte
 }
 
 // tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache

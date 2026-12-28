@@ -948,22 +948,25 @@ bb55:
 
 define internal i32 @"main.AsyncReflectCall$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = getelementptr inbounds i8, ptr %arg0, i64 8
-  store ptr %arg1, ptr %v0, align 8
-  %v1 = call i64 @"main.AsyncReflectCall"(ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
-  %v2 = getelementptr inbounds i8, ptr %arg1, i64 0
-  %v3 = load ptr, ptr %v2, align 8
-  %v4 = icmp ne ptr %v3, null
-  br i1 %v4, label %bb1, label %bb2
+  %v0 = call i32 @"runtime.ehEnterWrap"(i32 4, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v1 = getelementptr inbounds i8, ptr %arg0, i64 8
+  store ptr %arg1, ptr %v1, align 8
+  %v2 = call i64 @"main.AsyncReflectCall"(ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+  %v3 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v4 = load ptr, ptr %v3, align 8
+  %v5 = icmp ne ptr %v4, null
+  br i1 %v5, label %bb1, label %bb2
 bb1:
+  call void @"runtime.ehLeaveWrap"(i32 %v0, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret i32 1
 bb2:
-  %v5 = icmp ne ptr %arg2, null
-  br i1 %v5, label %bb3, label %bb4
+  %v6 = icmp ne ptr %arg2, null
+  br i1 %v6, label %bb3, label %bb4
 bb3:
-  store i64 %v1, ptr %arg2, align 8
+  store i64 %v2, ptr %arg2, align 8
   br label %bb4
 bb4:
+  call void @"runtime.ehLeaveWrap"(i32 %v0, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret i32 0
 }
 
@@ -1802,22 +1805,25 @@ bb67:
 
 define internal i32 @"main.AsyncReflectMethodByName$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = getelementptr inbounds i8, ptr %arg0, i64 8
-  store ptr %arg1, ptr %v0, align 8
-  %v1 = call i64 @"main.AsyncReflectMethodByName"(ptr null, ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
-  %v2 = getelementptr inbounds i8, ptr %arg1, i64 0
-  %v3 = load ptr, ptr %v2, align 8
-  %v4 = icmp ne ptr %v3, null
-  br i1 %v4, label %bb1, label %bb2
+  %v0 = call i32 @"runtime.ehEnterWrap"(i32 4, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v1 = getelementptr inbounds i8, ptr %arg0, i64 8
+  store ptr %arg1, ptr %v1, align 8
+  %v2 = call i64 @"main.AsyncReflectMethodByName"(ptr null, ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+  %v3 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v4 = load ptr, ptr %v3, align 8
+  %v5 = icmp ne ptr %v4, null
+  br i1 %v5, label %bb1, label %bb2
 bb1:
+  call void @"runtime.ehLeaveWrap"(i32 %v0, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret i32 1
 bb2:
-  %v5 = icmp ne ptr %arg2, null
-  br i1 %v5, label %bb3, label %bb4
+  %v6 = icmp ne ptr %arg2, null
+  br i1 %v6, label %bb3, label %bb4
 bb3:
-  store i64 %v1, ptr %arg2, align 8
+  store i64 %v2, ptr %arg2, align 8
   br label %bb4
 bb4:
+  call void @"runtime.ehLeaveWrap"(i32 %v0, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret i32 0
 }
 

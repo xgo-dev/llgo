@@ -477,157 +477,163 @@ func Callers(skip int, pc []uintptr) int {
 		skip = 0
 	}
 	activePanic := ehActivePanicPtr() != nil
-	want := rtMaxUnwindFrames
+	capN := rtMaxUnwindFrames
 	if !activePanic && skip < rtMaxUnwindFrames && len(pc) < rtMaxUnwindFrames {
-		if sum := skip + len(pc) + 8; sum < want {
-			want = sum
+		if sum := skip + len(pc) + 8; sum < capN {
+			capN = sum
 		}
 	}
 
-	limit := want
-	if limit > rtSmallUnwindFrames {
-		limit = rtSmallUnwindFrames
-	}
 	var smallPCs [rtSmallUnwindFrames]uintptr
 	var smallEntries [rtSmallUnwindFrames]uintptr
-	// Skip 1 frame for ehBacktrace itself so rawPCs[0] begins at runtime.Callers.
-	rawN := ehBacktrace(1, &smallPCs[0], &smallEntries[0], limit, limit)
-	if rawN == 0 {
-		return 0
-	}
-	physPCs := smallPCs[:rawN]
-	physEntries := smallEntries[:rawN]
-	if rawN == limit && want > limit {
-		capN := want
-		if activePanic && capN > 256 {
-			capN = 256
-		}
-		for {
-			bigPCs := make([]uintptr, capN)
-			bigEntries := make([]uintptr, capN)
-			rawN = ehBacktrace(1, &bigPCs[0], &bigEntries[0], capN, capN)
+	var logical [rtMaxInlineDepth]rtLogicalFrame
+
+	for {
+		var physPCs, physEntries []uintptr
+		var rawN int
+		if capN <= rtSmallUnwindFrames {
+			// Skip 1 frame for ehBacktrace itself so rawPCs[0] begins at runtime.Callers.
+			rawN = ehBacktrace(1, &smallPCs[0], &smallEntries[0], capN, capN)
 			if rawN == 0 {
 				return 0
 			}
-			physPCs = bigPCs[:rawN]
-			physEntries = bigEntries[:rawN]
-			if rawN < capN || capN >= want {
-				break
+			physPCs = smallPCs[:rawN]
+			physEntries = smallEntries[:rawN]
+		} else {
+			curCap := capN
+			if activePanic && curCap > 256 {
+				curCap = 256
 			}
-			capN *= 4
-			if capN > want {
-				capN = want
-			}
-		}
-	}
-	if activePanic {
-		physPCs, physEntries = rtSplicePanicStack(physPCs, physEntries)
-	}
-
-	remSkip := skip
-	written := 0
-	prevFallbackName := ""
-
-	var logical [rtMaxInlineDepth]rtLogicalFrame
-	for i := 0; i < len(physPCs) && written < len(pc); i++ {
-		retPC := physPCs[i]
-		entry := physEntries[i]
-		if retPC == 0 {
-			continue
-		}
-		queryPC := retPC
-		if queryPC > 1 {
-			queryPC--
-		}
-		pe := rtPCLNFindEntry(queryPC)
-		if pe != nil {
-			nLog := rtPCLNExpandAt(pe, queryPC, &logical)
-			if nLog > 1 {
-				stop := false
-				for k := 0; k < nLog; k++ {
-					if rtIsCoroBoundaryFunc(logical[k].name) {
-						stop = true
-						break
-					}
-					if rtIsSkipLogicalFunc(logical[k].name) {
-						continue
-					}
-					vPC := rtInternVirtFrame(queryPC, uint32(k), logical[k])
-					if !rtAppendCallerPC(pc, &remSkip, &written, vPC+1, 0) {
-						return written
-					}
+			for {
+				bigPCs := make([]uintptr, curCap)
+				bigEntries := make([]uintptr, curCap)
+				rawN = ehBacktrace(1, &bigPCs[0], &bigEntries[0], curCap, curCap)
+				if rawN == 0 {
+					return 0
 				}
-				if stop {
+				physPCs = bigPCs[:rawN]
+				physEntries = bigEntries[:rawN]
+				if rawN < curCap || curCap >= capN {
 					break
 				}
-			} else {
-				var name string
-				if nLog == 1 {
-					name = logical[0].name
-				} else {
-					name = rtPCLNEntryName(pe)
+				curCap *= 4
+				if curCap > capN {
+					curCap = capN
 				}
-				if rtIsCoroBoundaryFunc(name) {
-					break
-				}
-				if pe.flags&pclnFlagSkip == 0 {
-					if rtIsSkipLogicalFunc(name) {
-						if pe.flags&pclnFlagMainEntry != 0 {
-							_ = rtAppendCallerPC(pc, &remSkip, &written, rtGoexitVirtPC()+1, 0)
+			}
+		}
+		if activePanic {
+			physPCs, physEntries = rtSplicePanicStack(physPCs, physEntries)
+		}
+
+		remSkip := skip
+		written := 0
+		hitStop := false
+
+		for i := 0; i < len(physPCs) && written < len(pc); i++ {
+			retPC := physPCs[i]
+			entry := physEntries[i]
+			if retPC == 0 {
+				continue
+			}
+			queryPC := retPC
+			if queryPC > 1 {
+				queryPC--
+			}
+			pe := rtPCLNFindEntry(queryPC)
+			if pe != nil {
+				nLog := rtPCLNExpandAt(pe, queryPC, &logical)
+				if nLog > 1 {
+					for k := 0; k < nLog; k++ {
+						if rtIsCoroBoundaryFunc(logical[k].name) {
+							hitStop = true
 							break
 						}
-						continue
-					}
-					if remSkip == 0 && nLog == 1 {
-						rtStorePCFileLine(queryPC, pe.fnAddr, logical[0].file, logical[0].line)
-						if !rtAppendCallerPC(pc, &remSkip, &written, retPC, 0) {
+						if rtIsSkipLogicalFunc(logical[k].name) {
+							continue
+						}
+						vPC := rtInternVirtFrame(queryPC, uint32(k), logical[k])
+						if !rtAppendCallerPC(pc, &remSkip, &written, vPC+1, 0) {
 							return written
 						}
-					} else if !rtAppendCallerPC(pc, &remSkip, &written, retPC, pe.fnAddr) {
-						return written
+					}
+					if hitStop {
+						break
+					}
+				} else {
+					var name string
+					if nLog == 1 {
+						name = logical[0].name
+					} else {
+						name = rtPCLNEntryName(pe)
+					}
+					if rtIsCoroBoundaryFunc(name) {
+						hitStop = true
+						break
+					}
+					if pe.flags&pclnFlagSkip == 0 {
+						if rtIsSkipLogicalFunc(name) {
+							if pe.flags&pclnFlagMainEntry != 0 {
+								_ = rtAppendCallerPC(pc, &remSkip, &written, rtGoexitVirtPC()+1, 0)
+								hitStop = true
+								break
+							}
+							continue
+						}
+						if remSkip == 0 && nLog == 1 {
+							rtStorePCFileLine(queryPC, pe.fnAddr, logical[0].file, logical[0].line)
+							if !rtAppendCallerPC(pc, &remSkip, &written, retPC, 0) {
+								return written
+							}
+						} else if !rtAppendCallerPC(pc, &remSkip, &written, retPC, pe.fnAddr) {
+							return written
+						}
 					}
 				}
+				if pe.flags&pclnFlagMainEntry != 0 {
+					_ = rtAppendCallerPC(pc, &remSkip, &written, rtGoexitVirtPC()+1, 0)
+					hitStop = true
+					break
+				}
+				continue
 			}
-			if pe.flags&pclnFlagMainEntry != 0 {
-				_ = rtAppendCallerPC(pc, &remSkip, &written, rtGoexitVirtPC()+1, 0)
+			// Fallback when PCLN is absent (-pclntab=none): rtCoroRunInitial and
+			// rtCoroRunResume invoke the producer directly (zero bridge frame) and
+			// carry defer ehCatchGoexit() LSDAs (unique unwind entries that never
+			// merge with frameless trampolines like rtCallRawFn1), so matching their
+			// exact entry PC is layout-independent and boundary-exact at all depths.
+			if entry != 0 && (entry == rtCoroRunInitialPC || entry == rtCoroRunResumePC) {
+				hitStop = true
 				break
 			}
-			continue
-		}
-		// Fallback when PCLN is absent (-pclntab=none): rtCoroRunInitial and
-		// rtCoroRunResume invoke the producer directly (zero bridge frame) and
-		// carry defer ehCatchGoexit() LSDAs (unique unwind entries that never
-		// merge with frameless trampolines like rtCallRawFn1), so matching their
-		// exact entry PC is layout-independent and boundary-exact at all depths.
-		if entry != 0 && (entry == rtCoroRunInitialPC || entry == rtCoroRunResumePC) {
-			break
-		}
-		var fallbackName string
-		if fr, _, hit := rtLookupResolvedPC(queryPC, false); hit {
-			fallbackName = fr.Function
-		} else {
-			symName, symEntry := osSymbolForPC(queryPC)
-			if symEntry != 0 && (entry == 0 || (symEntry >= entry && symEntry <= queryPC)) {
-				fallbackName = symName
+			var fallbackName string
+			if fr, _, hit := rtLookupResolvedPC(queryPC, false); hit {
+				fallbackName = fr.Function
+			} else {
+				symName, symEntry := osSymbolForPC(queryPC)
+				if symEntry != 0 && (entry == 0 || (symEntry >= entry && symEntry <= queryPC)) {
+					fallbackName = symName
+				}
+			}
+			if rtIsCoroBoundaryFunc(fallbackName) {
+				hitStop = true
+				break
+			}
+			if rtIsSkipLogicalFunc(fallbackName) {
+				continue
+			}
+			if !rtAppendCallerPC(pc, &remSkip, &written, retPC, entry) {
+				return written
 			}
 		}
-		if rtIsCoroBoundaryFunc(fallbackName) {
-			break
-		}
-		if rtIsSkipLogicalFunc(fallbackName) {
-			continue
-		}
-		if prevFallbackName != "" && len(fallbackName) == len(prevFallbackName)+7 &&
-			fallbackName[len(fallbackName)-7:] == "$resume" &&
-			fallbackName[:len(prevFallbackName)] == prevFallbackName {
-			continue
-		}
-		prevFallbackName = fallbackName
-		if !rtAppendCallerPC(pc, &remSkip, &written, retPC, entry) {
+		if written >= len(pc) || hitStop || activePanic || rawN < capN || capN >= rtMaxUnwindFrames {
 			return written
 		}
+		capN *= 2
+		if capN > rtMaxUnwindFrames {
+			capN = rtMaxUnwindFrames
+		}
 	}
-	return written
 }
 
 //go:noinline

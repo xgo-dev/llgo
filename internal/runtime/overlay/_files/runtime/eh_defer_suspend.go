@@ -260,6 +260,10 @@ func ehLeavePanicDeferSlot(w *panicDeferWrapFrame) {
 //go:noinline
 //go:nosplit
 func ehDrivePanicDeferChild(w *panicDeferWrapFrame, tls unsafe.Pointer) {
+	wrapTok := ehWrapNoTok
+	if mp := gTLS.m; mp != nil && mp.ehSlot != nil {
+		wrapTok = ehEnterWrap(ehWrapKindCoroRecoverWrap)
+	}
 	w.hdr.state = coroDone
 	if w.ex != nil {
 		ehEnterLpad(unsafe.Pointer(&w.slot), unsafe.Pointer(w.ex))
@@ -271,21 +275,34 @@ func ehDrivePanicDeferChild(w *panicDeferWrapFrame, tls unsafe.Pointer) {
 	fvp := unsafe.Pointer(&chdr.resume)
 	f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32)(unsafe.Pointer(&fvp))
 	w.hdr.state = f(tls, w.hdr.child, nil)
+	if wrapTok != ehWrapNoTok {
+		ehLeaveWrap(wrapTok)
+	}
 }
 
 //go:noinline
 //go:nosplit
 func panicDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_ = retOut
+	wrapTok := ehWrapNoTok
+	if mp := gTLS.m; mp != nil && mp.ehSlot != nil {
+		wrapTok = ehEnterWrap(ehWrapKindCoroRecoverWrap)
+	}
 	w := (*panicDeferWrapFrame)(frame)
 	if w.hdr.child != nil {
 		ehDrivePanicDeferChild(w, tls)
 		if w.hdr.state != coroDone {
+			if wrapTok != ehWrapNoTok {
+				ehLeaveWrap(wrapTok)
+			}
 			return coroSuspended
 		}
 		child := w.hdr.child
 		w.hdr.child = nil
 		rtFreeCoroChain(child)
+	}
+	if wrapTok != ehWrapNoTok {
+		ehLeaveWrap(wrapTok)
 	}
 	ex := w.ex
 	w.ex = nil

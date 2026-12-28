@@ -172,6 +172,111 @@ func isDeferChainWrapSym(sym string) bool {
 	return strings.HasSuffix(sym[:i+1], "$dwrap")
 }
 
+func isAnyDeferChainWrapSym(sym string) bool {
+	sym = strings.TrimSuffix(sym, "$resume")
+	i := len(sym) - 1
+	for i >= 0 && ((sym[i] >= '0' && sym[i] <= '9') || sym[i] == '_') {
+		i--
+	}
+	return i < len(sym)-1 && strings.HasSuffix(sym[:i+1], "$dwrap")
+}
+
+func isMethodValueThunkSym(sym string) bool {
+	sym = strings.TrimSuffix(sym, "$resume")
+	i := len(sym) - 1
+	if i < 5 || sym[i] < '0' || sym[i] > '9' {
+		return false
+	}
+	for i >= 0 && sym[i] >= '0' && sym[i] <= '9' {
+		i--
+	}
+	return strings.HasSuffix(sym[:i+1], "$mval")
+}
+
+func isCoroDeferUnwindSym(sym string) bool {
+	return strings.HasSuffix(sym, "$deferUnwind") ||
+		strings.HasSuffix(sym, "$deferUnwind$resume") ||
+		strings.HasSuffix(sym, "$resumeUnwind") ||
+		strings.HasSuffix(sym, ".$deferChain") ||
+		strings.HasSuffix(sym, ".$deferChain$resume")
+}
+
+func isRecoverOnlyDeferThunk(fn goir.Func) bool {
+	if !fn.Valid() || !fn.IsDefined() || fn.NumBlocks() != 1 {
+		return false
+	}
+	b := fn.BlockAt(0)
+	sawRecover := false
+	for vi := range b.NumValues() {
+		switch b.Value(vi).Op() {
+		case goir.OpRecover:
+			sawRecover = true
+		case goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall, goir.OpDeferPush, goir.OpPanic:
+			return false
+		}
+	}
+	return sawRecover
+}
+
+const (
+	ehWrapKindDeferUnwind = 1 << 0
+	ehWrapKindTransparent = 1 << 2
+)
+
+// ehWrapKind returns the runtime.ehEnterWrap bitmask for compiler-synthesized
+// transparent EH wrappers so direct-defer recover() and ehDirectHostMatchesOwnerFP
+// work identically under -pclntab=none and stripped (-s -w) builds without
+// symbols or PCLN metadata.
+func (fl *funcLowerer) ehWrapKind() int64 {
+	if fl.pl.pkg.PkgPath() == "runtime" {
+		return 0
+	}
+	if fl.pl.opts.Target != nil && (fl.pl.opts.Target.IsWasm() || fl.pl.opts.Target.IsBareMetal()) {
+		return 0
+	}
+	sym := fl.goFn.Sym()
+	if isCoroDeferUnwindSym(sym) {
+		return ehWrapKindDeferUnwind
+	}
+	baseSym := strings.TrimSuffix(sym, "$resume")
+	if isDeferThunkSym(baseSym) || isAnyDeferChainWrapSym(sym) {
+		if isRecoverOnlyDeferThunk(fl.goFn) {
+			return 0
+		}
+		return ehWrapKindTransparent
+	}
+	if fl.lirFn.Spec.HasAttr(lir.AttrWrapper) || isMethodValueThunkSym(sym) || strings.HasPrefix(sym, "rtti.promoted.") {
+		if fl.pl.mayRecover == nil || fl.pl.mayRecover[sym] {
+			return ehWrapKindTransparent
+		}
+	}
+	return 0
+}
+
+func (fl *funcLowerer) emitEHWrapEnter(b0 ssa.BlockID) {
+	kind := fl.ehWrapKind()
+	if kind == 0 {
+		return
+	}
+	kVal := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.i32T, kind, "")
+	tok := fl.lirFn.AddValue(b0, lir.OpCall, fl.tl.i32T, 0, "runtime.ehEnterWrap", kVal)
+	fl.lirFn.Value(tok).AddFlags(lir.FlagNoUnwind)
+	fl.ehWrapTok = tok
+}
+
+func (fl *funcLowerer) emitEHWrapLeaves() {
+	if fl.ehWrapTok == ssa.NoValue {
+		return
+	}
+	for bi := range fl.lirFn.NumBlocks() {
+		bid := ssa.BlockID(bi)
+		if fl.lirFn.Block(bid).Kind() == lir.BlockRet {
+			leave := fl.lirFn.AddValue(bid, lir.OpCall, fl.tl.voidT, 0, "runtime.ehLeaveWrap", fl.ehWrapTok)
+			fl.lirFn.Value(leave).AddFlags(lir.FlagNoUnwind)
+		}
+	}
+}
+
 func isRuntimeRecoverFrameSym(sym string) bool {
 	switch sym {
 	case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
@@ -238,8 +343,8 @@ func computePkgMayRecover(pkg *goir.Package) map[string]bool {
 		sym := fn.Sym()
 		if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
 			strings.HasSuffix(sym, "$deferUnwind$resume") ||
-			strings.HasSuffix(sym, ".$deferChain") ||
-			isDeferThunkSym(sym) || isDeferChainWrapSym(sym) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
+			strings.HasSuffix(sym, ".$deferChain") || strings.HasSuffix(sym, ".$deferChain$resume") ||
+			isDeferThunkSym(sym) || isAnyDeferChainWrapSym(sym) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
 			mark(sym)
 		}
 		for bi := range fn.NumBlocks() {

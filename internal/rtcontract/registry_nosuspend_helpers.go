@@ -343,6 +343,22 @@ func init() {
 		"runtime.rtPCLNAnchor",
 	)
 	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Boundary: BoundaryNoSplit},
+		"runtime.ehWrapRelease",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Inline: InlineNever, Boundary: BoundaryNoSplit},
+		"runtime.ehWrapGrow",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemNoWB, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
+		"runtime.ehEnterWrap",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
+		"runtime.ehWrapPushFP",
+	)
+	registerRuntimeGroup(
 		ContractProfile{MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
 		"runtime.initInlineYieldLeaf",
 		"runtime.leafYieldResume",
@@ -350,6 +366,16 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
 		"runtime.darwinSyscallRawNWithM",
+		"runtime.ehIsMarkedCoroRecoverWrap",
+		"runtime.ehIsMarkedDeferUnwind",
+		"runtime.ehIsMarkedTransparent",
+		"runtime.ehLeaveWrap",
+		"runtime.ehWrapEntryAt",
+		"runtime.ehWrapLookupKind",
+		"runtime.ehWrapPruneBelow",
+		"runtime.ehWrapReset",
+		"runtime.ehWrapRestoreFence",
+		"runtime.ehWrapSaveFence",
 		"runtime.ehBufAppendBytes",
 		"runtime.ehBufAppendCStr",
 		"runtime.ehBufEquals",

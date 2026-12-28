@@ -91,6 +91,49 @@ func makeDeferStopProducer(v1, v2 int, preC, preS, postC, postS, stopC, stopS *i
 	}
 }
 
+//go:noinline
+func recurseSingleBodyYield(yield func(int) bool, depth int, callersN *int, callerOK *[]bool, callerPast *bool) {
+	defer func() {}()
+	if depth <= 0 {
+		if !yield(1) {
+			return
+		}
+		pcs := make([]uintptr, 128)
+		n := runtime.Callers(1, pcs)
+		*callersN = n
+		oks := make([]bool, n)
+		for skip := 0; skip < n; skip++ {
+			_, _, _, oks[skip] = runtime.Caller(skip)
+		}
+		*callerOK = oks
+		_, _, _, *callerPast = runtime.Caller(n)
+		if !yield(2) {
+			return
+		}
+		return
+	}
+	if !yield(depth + 100) {
+		return
+	}
+	recurseSingleBodyYield(yield, depth-1, callersN, callerOK, callerPast)
+	runtime.KeepAlive(depth)
+}
+
+//go:noinline
+func recurseDualBodyResume(yield func(int) bool, depth int, pre1N, post0N *int, post0Names *[]string) {
+	if depth == 1 {
+		*pre1N, _, _ = captureRawCallersAndSkip(32)
+		if !yield(1) {
+			return
+		}
+		recurseDualBodyResume(yield, 0, pre1N, post0N, post0Names)
+		runtime.KeepAlive(depth)
+		return
+	}
+	*post0N, _, *post0Names = captureRawCallersAndSkip(32)
+	runtime.KeepAlive(depth)
+}
+
 func hasFramePastRtCallRawFn1(names []string) bool {
 	for _, fn := range names {
 		if strings.Contains(fn, "runtime.rtStepGRunInitial") ||
@@ -181,6 +224,9 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 			sPreC, sPreS, sPostC, sPostS, nsPreC, nsPreS, nsPostC, nsPostS,
 			preC, preS, postC, postS, stopC, stopS, nPreC, nPostC, nStopC, directC)
 
+		_, callerFile, _, _ := runtime.Caller(0)
+		hasPCLN := callerFile != ""
+
 		if sPreC == 0 || sPreC != sPostC || sPreS != sPostS {
 			t.Fatalf("single-yield pre/post PC count mismatch: pre=(%d,%d) post=(%d,%d)",
 				sPreC, sPreS, sPostC, sPostS)
@@ -189,9 +235,9 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 			t.Fatalf("nested single-yield pre/post PC count mismatch: nestedPre=(%d,%d) nestedPost=(%d,%d) singlePre=(%d,%d)",
 				nsPreC, nsPreS, nsPostC, nsPostS, sPreC, sPreS)
 		}
-		if len(postNames) > 0 && postNames[0] != "" {
+		if hasPCLN {
 			if preC != postC || preS != postS {
-				t.Fatalf("2-yield pre/post PC count mismatch (duplicate single-body $resume frame?): pre=(%d,%d) post=(%d,%d) postNames=%v",
+				t.Fatalf("2-yield pre/post PC count mismatch under PCLN (duplicate single-body $resume frame?): pre=(%d,%d) post=(%d,%d) postNames=%v",
 					preC, preS, postC, postS, postNames)
 			}
 			for i := 1; i < len(postNames); i++ {
@@ -200,7 +246,7 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 				}
 			}
 		} else if postC > preC+1 || postS > preS+1 {
-			t.Fatalf("stripped 2-yield post leaked bridge PC: pre=(%d,%d) post=(%d,%d)", preC, preS, postC, postS)
+			t.Fatalf("-pclntab=none 2-yield post leaked bridge PC: pre=(%d,%d) post=(%d,%d)", preC, preS, postC, postS)
 		}
 		if stopC != postC+1 || stopS != postS+1 {
 			t.Fatalf("stop-defer PC count mismatch: stop=(%d,%d), want (%d,%d)",
@@ -256,6 +302,59 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 				t.Fatalf("depth=%d Caller boundary at skip=%d/%d: okLast=%v okPast=%v, want true/false",
 					tc.depth, postS-1, postS, okLast, okPast)
 			}
+		}
+	})
+
+	// Codex P2 #1: 20-deep recursive single-body coroutine producer with FlagSkip
+	// $resume frames must grow raw unwind capture when skipped frames exhaust
+	// initial want = skip + len(pc) + 8 so Caller(skip) matches every frame in
+	// Callers(1, largeBuf).
+	t.Run("DeepSingleBodySkippedWrappersCallerParity", func(t *testing.T) {
+		const depth = 20
+		var callersN int
+		var callerOK []bool
+		var callerPast bool
+		next, stop := iter.Pull(func(yield func(int) bool) {
+			recurseSingleBodyYield(yield, depth, &callersN, &callerOK, &callerPast)
+		})
+		for i := 0; i < depth+2; i++ {
+			if _, ok := consumerMarkerStep(next); !ok {
+				t.Fatalf("step %d unexpectedly stopped", i)
+			}
+		}
+		consumerMarkerStop(stop)
+		if callersN < depth+3 {
+			t.Fatalf("deep single-body Callers(1) = %d, want >= %d", callersN, depth+3)
+		}
+		for skip, ok := range callerOK {
+			if !ok {
+				t.Fatalf("Caller(%d) returned ok=false with callersN=%d (skipped $resume wrappers exhausted initial capture?)",
+					skip, callersN)
+			}
+		}
+		if callerPast {
+			t.Fatalf("Caller(%d) returned ok=true past producer boundary (callersN=%d)", callersN, callersN)
+		}
+	})
+
+	// Codex P2 #2: recursive dual-body F$resume -> F must preserve BOTH
+	// recursive frames in default PCLN AND -pclntab=none (no name-heuristic drop).
+	t.Run("RecursiveDualBodyResumePreservesBothFrames", func(t *testing.T) {
+		var pre1N, post0N int
+		var post0Names []string
+		next, stop := iter.Pull(func(yield func(int) bool) {
+			recurseDualBodyResume(yield, 1, &pre1N, &post0N, &post0Names)
+		})
+		if v, ok := consumerMarkerStep(next); !ok || v != 1 {
+			t.Fatalf("next 1 = (%d,%v), want (1,true)", v, ok)
+		}
+		if _, ok := consumerMarkerStep(next); ok {
+			t.Fatalf("next 2 unexpectedly ok")
+		}
+		consumerMarkerStop(stop)
+		if pre1N == 0 || post0N != pre1N+1 {
+			t.Fatalf("recursive dual-body F$resume -> F dropped a frame: pre1N=%d post0N=%d (want %d) names=%v",
+				pre1N, post0N, pre1N+1, post0Names)
 		}
 	})
 

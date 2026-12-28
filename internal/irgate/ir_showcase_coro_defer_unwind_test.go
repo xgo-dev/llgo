@@ -329,11 +329,21 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 	rtDriveChild := rtMod.funcs["runtime.ehDrivePanicDeferChild"]
 	rtSupersede := rtMod.funcs["runtime.ehSupersedePanicDeferChild"]
 	rtSupersedeNative := rtMod.funcs["runtime.ehSupersedePanicDeferNative"]
+	rtEnterWrap := rtMod.funcs["runtime.ehEnterWrap"]
+	rtLeaveWrap := rtMod.funcs["runtime.ehLeaveWrap"]
 	add("coro_defer_unwind:runtime_unwind_helpers_present",
 		rtEndCatch != nil && rtWrapPanic != nil && rtPanicResume != nil &&
-			rtGoexitResume != nil && rtDriveChild != nil && rtSupersede != nil && rtSupersedeNative != nil,
-		fmt.Sprintf("runtime helpers present: endCatch=%v wrapPanic=%v panicResume=%v goexitResume=%v driveChild=%v supersede=%v supersedeNative=%v",
-			rtEndCatch != nil, rtWrapPanic != nil, rtPanicResume != nil, rtGoexitResume != nil, rtDriveChild != nil, rtSupersede != nil, rtSupersedeNative != nil))
+			rtGoexitResume != nil && rtDriveChild != nil && rtSupersede != nil &&
+			rtSupersedeNative != nil && rtEnterWrap != nil && rtLeaveWrap != nil,
+		fmt.Sprintf("runtime helpers present: endCatch=%v wrapPanic=%v panicResume=%v goexitResume=%v driveChild=%v supersede=%v supersedeNative=%v enterWrap=%v leaveWrap=%v",
+			rtEndCatch != nil, rtWrapPanic != nil, rtPanicResume != nil, rtGoexitResume != nil, rtDriveChild != nil, rtSupersede != nil, rtSupersedeNative != nil, rtEnterWrap != nil, rtLeaveWrap != nil))
+	add("coro_defer_unwind:symbol_independent_eh_wrap_guards",
+		recUnw != nil && recUnwRes != nil && chainFn != nil && chainRes != nil &&
+			strings.Contains(recUnw.raw, "runtime.ehEnterWrap") && strings.Contains(recUnw.raw, "runtime.ehLeaveWrap") &&
+			strings.Contains(recUnwRes.raw, "runtime.ehEnterWrap") && strings.Contains(recUnwRes.raw, "runtime.ehLeaveWrap") &&
+			strings.Contains(chainFn.raw, "runtime.ehEnterWrap") && strings.Contains(chainFn.raw, "runtime.ehLeaveWrap") &&
+			strings.Contains(chainRes.raw, "runtime.ehEnterWrap") && strings.Contains(chainRes.raw, "runtime.ehLeaveWrap"),
+		"deferUnwind and deferChain helpers must bracket execution with runtime.ehEnterWrap/ehLeaveWrap for symbol-independent recover()")
 	add("coro_defer_unwind:goexit_defer_resume_zero_panic_stack_capture",
 		rtGoexitResume != nil && !strings.Contains(rtGoexitResume.raw, "__llgo_rt_capture_panic_stack"),
 		"runtime.goexitDeferResume must not capture panic stack on Goexit resume")
@@ -344,6 +354,8 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 		{"__llgo_eh_end_catch", rtEndCatch},
 		{"runtime.ehWrapSuspendedPanicDefer", rtWrapPanic},
 		{"runtime.ehSupersedePanicDeferChild", rtSupersede},
+		{"runtime.ehEnterWrap", rtEnterWrap},
+		{"runtime.ehLeaveWrap", rtLeaveWrap},
 	} {
 		add("coro_defer_unwind:nosplit_zero_gcpush_gcalloc_"+item.name,
 			item.fn != nil &&

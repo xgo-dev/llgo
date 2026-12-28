@@ -457,6 +457,7 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 	e := (*llgoUnwindException)(ex)
 	if curSlot != s {
 		ownerFP := ehWinCallerEstablisher()
+		ehWrapPruneBelow(mp, ownerFP)
 		s.prevSlot, s.prevPanic = curSlot, curPanic
 		s.ex, s.savedGoexit, s.panicWrap, s.ownerFP, s.goexitActive, s.superseded, s.fromDeferChain = e, nil, nil, ownerFP, 0, 0, 0
 		if e != nil && (e.isGoexit != 0 || e.goexitCarry != 0) {
@@ -465,6 +466,7 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 		mp.ehSlot, mp.ehPanic = slot, ex
 		return
 	}
+	ehWrapPruneBelow(mp, s.ownerFP)
 	oldEx := s.ex
 	s.superseded, s.fromDeferChain = 0, 0
 	if e != nil && (e.isGoexit != 0 || e.goexitCarry != 0) {

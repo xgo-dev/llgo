@@ -668,6 +668,14 @@ func ehRecoverDirect(fromDeferThunk bool) any {
 					slot = slot.prevSlot
 				}
 			}
+			if ehIsMarkedDeferUnwind(mp, host.fp) || (needHostAfterChain && ehIsMarkedCoroRecoverWrap(mp, host.fp)) {
+				next, okN := ehStepFP(host.fp, sp, stopFP)
+				if !okN {
+					return nil
+				}
+				host = next
+				continue
+			}
 			hostName, hostLen = ehFrameSymCStr(host)
 			if ehIsCoroDeferUnwindName(hostName, hostLen) ||
 				(needHostAfterChain && ehIsCoroRecoverWrapName(hostName, hostLen)) {
@@ -698,6 +706,10 @@ func ehRecoverDirect(fromDeferThunk bool) any {
 				ex.recovered = 1
 				return *(*any)(unsafe.Pointer(&ex.panicVal))
 			}
+			if ehIsMarkedTransparent(mp, fr.fp) || (poppedRecoveredSlot && ehIsMarkedCoroRecoverWrap(mp, fr.fp)) {
+				prevName, prevLen, walkFP = nil, 0, fr.fp
+				continue
+			}
 			var transparent bool
 			transparent, prevName, prevLen = ehIsTransparentFrame(fr, prevName, prevLen)
 			if !transparent && !(poppedRecoveredSlot && ehIsCoroRecoverWrapName(prevName, prevLen)) {
@@ -722,6 +734,10 @@ func ehRecoverDirect(fromDeferThunk bool) any {
 		if fr.fp == slot.ownerFP {
 			ex.recovered = 1
 			return *(*any)(unsafe.Pointer(&ex.panicVal))
+		}
+		if ehIsMarkedTransparent(mp, fr.fp) {
+			prevName, prevLen, walkFP = nil, 0, fr.fp
+			continue
 		}
 		var transparent bool
 		transparent, prevName, prevLen = ehIsTransparentFrame(fr, prevName, prevLen)

@@ -17,12 +17,33 @@ func ehIsCoroRecoverWrapName(p *byte, n int) bool {
 		ehCStrEquals(p, n, "runtime.ehDrivePanicDeferChild")
 }
 
+// ehEnterWrap records its caller's canonical Unix FP into mp.ehWrap when an
+// unwind slot is active (mp.ehSlot != nil). Fast path when mp.ehSlot == nil
+// takes zero allocations and zero unwind lookups.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func ehEnterWrap(kind uint32) uint32 {
+	mp := gTLS.m
+	if mp == nil || mp.ehSlot == nil {
+		return ehWrapNoTok
+	}
+	myFP := uintptr(ehLLVMFrameAddress(0))
+	if myFP == 0 {
+		return ehWrapNoTok
+	}
+	callerFP := *(*uintptr)(unsafe.Pointer(myFP))
+	return ehWrapPushFP(mp, callerFP, kind)
+}
+
 // ehDirectHostMatchesOwnerFP reports whether the native caller of
 // ehSupersedePanicDeferChild(nil, ...) is directly hosted by wantFP (skipping
 // only transparent $deferUnwind/.$deferChain frames).
 //
 //go:noinline
 func ehDirectHostMatchesOwnerFP(wantFP uintptr) bool {
+	mp := gTLS.m
 	ptrSz := unsafe.Sizeof(uintptr(0))
 	curFP := uintptr(ehLLVMFrameAddress(0))
 	if wantFP == 0 || curFP < ehMinValidAddr || (curFP&(ptrSz-1)) != 0 ||
@@ -42,9 +63,11 @@ func ehDirectHostMatchesOwnerFP(wantFP uintptr) bool {
 		if fr.fp == wantFP {
 			return true
 		}
-		fn, fl := ehFrameSymCStr(fr)
-		if !ehIsCoroDeferUnwindName(fn, fl) {
-			return false
+		if !ehIsMarkedDeferUnwind(mp, fr.fp) {
+			fn, fl := ehFrameSymCStr(fr)
+			if !ehIsCoroDeferUnwindName(fn, fl) {
+				return false
+			}
 		}
 		next, okN := ehStepFP(fr.fp, curFP, wantFP)
 		if !okN {

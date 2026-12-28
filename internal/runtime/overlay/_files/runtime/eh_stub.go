@@ -118,6 +118,39 @@ func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) { _, _ = fra
 //go:nosplit
 func ehSaveAndClear() (unsafe.Pointer, unsafe.Pointer) { return nil, nil }
 
+const (
+	ehWrapNoTok               uint32 = ^uint32(0)
+	ehWrapKindDeferUnwind     uint32 = 1 << 0
+	ehWrapKindCoroRecoverWrap uint32 = 1 << 1
+	ehWrapKindTransparent     uint32 = 1 << 2
+)
+
+type ehWrapState struct{}
+
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func ehEnterWrap(kind uint32) uint32 { _ = kind; return ehWrapNoTok }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehLeaveWrap(tok uint32) { _ = tok }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapSaveFence(mp *mState) uint64 { _ = mp; return 0 }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapRestoreFence(mp *mState, fence uint64) { _, _ = mp, fence }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapReset(mp *mState) { _ = mp }
+
+//go:nosplit
+func ehWrapRelease(mp *mState) { _ = mp }
+
 //go:nosplit
 func ehRestore(prevPanic, prevSlot unsafe.Pointer) { _, _ = prevPanic, prevSlot }
 

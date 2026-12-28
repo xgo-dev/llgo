@@ -145,8 +145,8 @@ func main() {
 		"_runtime.rtCallCoroFn\n" +
 		"_runtime.rtCoroRunInitial\n" +
 		"_iter.Pull[int]$func1\n" +
-		"_runtime.rtCallResume\n" +
 		"_runtime.rtCoroRunResume\n" +
+		"_runtime.rtCallResume\n" +
 		"_iter.Pull[int]$func1$resume\n"
 	if err := os.WriteFile(orderFile, []byte(orderContent), 0o644); err != nil {
 		t.Fatalf("write order file: %v", err)
@@ -206,17 +206,16 @@ func main() {
 					t.Fatalf("%s: -sectorder failed to place iter.Pull[int]$func1$resume adjacent to runtime.rtCoroRunResume (delta=%d)",
 						tc.name, int64(pullResAddr-resAddr))
 				}
-				if callResAddr, okCR := machoSymAddr(t, res.OutputPath, "runtime.rtCallResume"); okCR {
-					if pullResAddr <= callResAddr || pullResAddr-callResAddr >= 1024 {
-						t.Fatalf("%s: -sectorder failed to place iter.Pull[int]$func1$resume within 1024B of runtime.rtCallResume (delta=%d)",
-							tc.name, int64(pullResAddr-callResAddr))
-					}
-					t.Logf("%s layout verified: pull-init=%dB pullRes-res=%dB pullRes-rtCallResume=%dB",
-						tc.name, pullAddr-initAddr, pullResAddr-resAddr, pullResAddr-callResAddr)
-				} else {
-					t.Logf("%s layout verified: pull-init=%dB pullRes-res=%dB",
-						tc.name, pullAddr-initAddr, pullResAddr-resAddr)
+				callResAddr, okCR := machoSymAddr(t, res.OutputPath, "runtime.rtCallResume")
+				if !okCR {
+					t.Fatalf("%s: expected addressable runtime.rtCallResume symbol to verify layout adjacency", tc.name)
 				}
+				if pullResAddr <= callResAddr || pullResAddr-callResAddr >= 1024 {
+					t.Fatalf("%s: -sectorder failed to place iter.Pull[int]$func1$resume within 1024B of runtime.rtCallResume (delta=%d)",
+						tc.name, int64(pullResAddr-callResAddr))
+				}
+				t.Logf("%s layout verified: pull-init=%dB pullRes-res=%dB pullRes-rtCallResume=%dB",
+					tc.name, pullAddr-initAddr, pullResAddr-resAddr, pullResAddr-callResAddr)
 			}
 
 			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
