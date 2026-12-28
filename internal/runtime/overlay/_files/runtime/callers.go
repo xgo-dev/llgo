@@ -595,10 +595,25 @@ func Callers(skip int, pc []uintptr) int {
 		}
 		// Fallback when PCLN is absent (-pclntab=none): match ONLY the LSDA-bearing
 		// rtCoroRunInitial / rtCoroRunResume entry PCs (which never merge with
-		// frameless trampolines like rtCallRawFn1 in compact-unwind tables), plus
-		// OS symbol lookup when symbols are present.
+		// frameless trampolines like rtCallRawFn1 in compact-unwind tables). Also
+		// look ahead one physical frame to omit an uninlined rtCallResume /
+		// rtCallCoroFn bridge directly beneath the coroutine boundary for both
+		// Callers and Caller(skip) without ever touching ordinary goroutines.
 		if entry != 0 && (entry == rtCoroRunInitialPC || entry == rtCoroRunResumePC) {
 			break
+		}
+		if i+1 < len(physEntries) {
+			nextEntry := physEntries[i+1]
+			if nextEntry != 0 {
+				if nextEntry == rtCoroRunResumePC && rtCallResumePC != 0 &&
+					queryPC >= rtCallResumePC && queryPC < rtCallResumePC+1024 {
+					break
+				}
+				if nextEntry == rtCoroRunInitialPC && rtCallCoroFnPC != 0 &&
+					queryPC >= rtCallCoroFnPC && queryPC < rtCallCoroFnPC+1024 {
+					break
+				}
+			}
 		}
 		var fallbackName string
 		if fr, _, hit := rtLookupResolvedPC(queryPC, false); hit {
