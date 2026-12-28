@@ -400,10 +400,13 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 					}
 					// Non-read-only calls receiving a local address may mutate
 					// both that slot and any local slot transitively reachable
-					// through pointer edges stored inside it.
+					// through pointer edges stored inside it, unless the passed
+					// address is strictly a scalar field/element pointer (e.g.
+					// &s.n of type *int), which cannot overwrite sibling pointer
+					// fields of the enclosing struct/array.
 					for k := range v.NumArgs() {
 						a := v.ArgID(k)
-						if st.isLocalPtr[a] && st.markSlotMutatedByCall(st.rootOf[a]) {
+						if st.isLocalPtr[a] && argCanMutatePointers(p, f.Value(a)) && st.markSlotMutatedByCall(st.rootOf[a]) {
 							changed = true
 						}
 					}

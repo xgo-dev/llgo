@@ -337,3 +337,48 @@ func (s *allocSummaryState) copySlotEdges(dstRoot, srcRoot ssa.ValueID) bool {
 	}
 	return changed
 }
+
+// argCanMutatePointers reports whether passing v to a mutable call could write
+// a pointer value into v's root slot or into a sibling pointer field reachable
+// through slotPointsTo[root]. Strictly scalar OpFieldAddr/OpIndexAddr/OpAlloc
+// pointers (e.g. &s.n of *int) return false so mutating s.n does not taint
+// sibling pointer fields in s.
+func argCanMutatePointers(p *Package, v Value) bool {
+	if !v.Valid() {
+		return true
+	}
+	switch v.Op() {
+	case OpFieldAddr, OpIndexAddr, OpAlloc:
+		pt := v.Type()
+		if !pt.Valid() || pt.Kind() != TypePointer {
+			return true
+		}
+		return typeMayHoldPointer(p, pt.Elem(), 0)
+	default:
+		return true
+	}
+}
+
+func typeMayHoldPointer(p *Package, t Type, depth int) bool {
+	if !t.Valid() || depth > 8 {
+		return true
+	}
+	if t.HasPointers() {
+		return true
+	}
+	switch t.Kind() {
+	case TypeUintptr, TypeUnsafePtr, TypePointer, TypeInterface, TypeFunc, TypeMap, TypeChan, TypeSlice, TypeString:
+		return true
+	case TypeArray:
+		return typeMayHoldPointer(p, t.Elem(), depth+1)
+	case TypeStruct:
+		for i := range t.NumFields() {
+			if typeMayHoldPointer(p, p.Type(t.Field(i).TypeID), depth+1) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}

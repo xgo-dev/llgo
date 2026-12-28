@@ -23,7 +23,7 @@ func TestWindowsPprofUnwindFrameChainAndEpilog(t *testing.T) {
 	cgu := compileNonFreestandingRuntimeCGU(t, spec)
 	for _, sym := range []string{
 		"runtime.winProfValidateEpilog",
-		"runtime.winProfTargetIsTailCall",
+		"runtime.winProfClassifyJumpTarget",
 		"runtime.winProfValidateUnwindFrame",
 		"runtime.winProfUnwindContext",
 	} {
@@ -47,8 +47,15 @@ func TestWindowsPprofUnwindFrameChainAndEpilog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read production unwind source: %v", err)
 	}
-	prodSrc := strings.Replace(string(prodSrcBytes), "//go:build llgo && !freestanding && windows && amd64\n", "", 1)
-	prodSrc = strings.ReplaceAll(prodSrc, "//go:nosplit\n", "")
+	prodSrcLF := stripGoBuildAndNoSplit(string(prodSrcBytes))
+	prodSrcCRLF := stripGoBuildAndNoSplit(strings.ReplaceAll(strings.ReplaceAll(string(prodSrcBytes), "\r\n", "\n"), "\n", "\r\n"))
+	if prodSrcLF != prodSrcCRLF {
+		t.Fatal("stripGoBuildAndNoSplit must normalize CRLF and LF identically")
+	}
+	if strings.Contains(prodSrcLF, "//go:build") || strings.Contains(prodSrcLF, "//go:nosplit") {
+		t.Fatal("stripGoBuildAndNoSplit left build or nosplit directive behind")
+	}
+	prodSrc := prodSrcLF
 
 	tmpDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module winunwindtest\n\ngo 1.24\n"), 0o644); err != nil {
@@ -68,6 +75,20 @@ func TestWindowsPprofUnwindFrameChainAndEpilog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("real production pprof_unwind_windows_amd64.go tests failed: %v\n%s", err, out)
 	}
+}
+
+func stripGoBuildAndNoSplit(src string) string {
+	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "//go:build") || strings.HasPrefix(trim, "// +build") || trim == "//go:nosplit" {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
 }
 
 const winProfRealUnwindHarnessSrc = `package runtime
@@ -233,6 +254,18 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 		v2End   = uint32(0x1860)
 		v2UI    = uint32(0x3600)
 		v2RFOff = uint32(0x40e0)
+
+		// FrameReg=RBX function with SAVE_NONVOL @ RBX+0x80 to test mov rsp, rbx rejection vs lea rsp, [rbx+0]
+		rbxFPStart = uint32(0x1900)
+		rbxFPEnd   = uint32(0x1960)
+		rbxFPUI    = uint32(0x3700)
+		rbxFPRFOff = uint32(0x4100)
+
+		// Jump target with unreadable/corrupt UNWIND_INFO (ver=3) -> winProfJumpUnknown
+		badTgtStart = uint32(0x1a00)
+		badTgtEnd   = uint32(0x1a40)
+		badTgtUI    = uint32(0x3800)
+		badTgtRFOff = uint32(0x4120)
 	)
 
 	// Primary body + epilogues + jumps:
@@ -243,14 +276,21 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 	// +0x40: jmp rel32 -> otherStart (real tail call to another function)
 	img[primStart+0x40] = 0xE9
 	binary.LittleEndian.PutUint32(img[primStart+0x41:], uint32(int32(otherStart)-int32(primStart+0x45)))
-	// +0x50: 48 FF E0 (REX.W jmp rax)
+	// +0x48: jmp rel32 -> badTgtStart (target has corrupt UNWIND_INFO -> MUST stop sample!)
+	img[primStart+0x48] = 0xE9
+	binary.LittleEndian.PutUint32(img[primStart+0x49:], uint32(int32(badTgtStart)-int32(primStart+0x4d)))
+	// +0x50: 48 FF E0 (REX.W jmp rax -> valid Win64 v1 tail call)
 	copy(img[primStart+0x50:], []byte{0x48, 0xFF, 0xE0})
-	// +0x58: FF E0 (jmp rax)
+	// +0x58: FF E0 (bare jmp rax -> NOT a Win64 v1 tail call!)
 	copy(img[primStart+0x58:], []byte{0xFF, 0xE0})
-	// +0x60: 41 FF E0 (jmp r8)
+	// +0x60: 41 FF E0 (REX.B-only jmp r8 -> NOT a Win64 v1 tail call!)
 	copy(img[primStart+0x60:], []byte{0x41, 0xFF, 0xE0})
-	// +0x68: 48 FF 25 00 00 00 00 (REX.W jmp [rip+0])
+	// +0x64: 49 FF E0 (REX.WB jmp r8 -> valid Win64 v1 tail call)
+	copy(img[primStart+0x64:], []byte{0x49, 0xFF, 0xE0})
+	// +0x68: 48 FF 25 00 00 00 00 (REX.W jmp [rip+0] -> valid Win64 v1 tail call)
 	copy(img[primStart+0x68:], []byte{0x48, 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00})
+	// +0x70: FF 25 00 00 00 00 (jmp [rip+0] -> valid IAT tail call)
+	copy(img[primStart+0x70:], []byte{0xFF, 0x25, 0x00, 0x00, 0x00, 0x00})
 	// +0x80: lea rsp, [rbp+0]; pop rbp; ret (valid for FrameReg=5)
 	copy(img[primStart+0x80:], []byte{0x48, 0x8D, 0x65, 0x00, 0x5D, 0xC3})
 	// +0x90: lea rsp, [rbx+0]; pop rbp; ret (wrong reg rbx != rbp)
@@ -338,6 +378,22 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 	binary.LittleEndian.PutUint16(img[v2UI+6:], uint16(4)|(1<<8)|(0<<12))   // ALLOC_LARGE 0x200
 	binary.LittleEndian.PutUint16(img[v2UI+8:], 64)
 
+	// FrameReg=RBX function: +0x20 has mov rsp, rbx; pop rbx; ret (MUST NOT match v1 epilogue!),
+	// +0x30 has lea rsp, [rbx+0]; pop rbx; ret (MUST match v1 epilogue!).
+	copy(img[rbxFPStart+0x20:], []byte{0x48, 0x89, 0xDC, 0x5B, 0xC3})
+	copy(img[rbxFPStart+0x30:], []byte{0x48, 0x8D, 0x63, 0x00, 0x5B, 0xC3})
+	img[rbxFPUI+0] = 0x01
+	img[rbxFPUI+1] = 0x10
+	img[rbxFPUI+2] = 4
+	img[rbxFPUI+3] = 0x03 // FrameReg=3(RBX), FrameOff=0
+	binary.LittleEndian.PutUint16(img[rbxFPUI+4:], uint16(12)|(4<<8)|(7<<12)) // SAVE_NONVOL rdi @ 16*8=0x80
+	binary.LittleEndian.PutUint16(img[rbxFPUI+6:], 16)
+	binary.LittleEndian.PutUint16(img[rbxFPUI+8:], uint16(8)|(3<<8))          // SET_FPREG
+	binary.LittleEndian.PutUint16(img[rbxFPUI+10:], uint16(4)|(0<<8)|(3<<12)) // PUSH_NONVOL rbx
+
+	// Corrupt jump target UNWIND_INFO (ver=3)
+	img[badTgtUI+0] = 0x03
+
 	primRF := putRF(img, primRFOff, primStart, primEnd, primUI)
 	childRF := putRF(img, childRFOff, childStart, childEnd, childUI)
 	badChildRF := putRF(img, badChildRFOff, badChildStart, badChildEnd, badChildUI)
@@ -346,6 +402,8 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 	noFPRF := putRF(img, noFPRFOff, noFPStart, noFPEnd, noFPUI)
 	badVerRF := putRF(img, badVerRFOff, badVerStart, badVerEnd, badVerUI)
 	v2RF := putRF(img, v2RFOff, v2Start, v2End, v2UI)
+	rbxFPRF := putRF(img, rbxFPRFOff, rbxFPStart, rbxFPEnd, rbxFPUI)
+	badTgtRF := putRF(img, badTgtRFOff, badTgtStart, badTgtEnd, badTgtUI)
 
 	mockFns = []mockFnEntry{
 		{imgBase + uintptr(primStart), imgBase + uintptr(primEnd), primRF},
@@ -356,6 +414,8 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 		{imgBase + uintptr(noFPStart), imgBase + uintptr(noFPEnd), noFPRF},
 		{imgBase + uintptr(badVerStart), imgBase + uintptr(badVerEnd), badVerRF},
 		{imgBase + uintptr(v2Start), imgBase + uintptr(v2End), v2RF},
+		{imgBase + uintptr(rbxFPStart), imgBase + uintptr(rbxFPEnd), rbxFPRF},
+		{imgBase + uintptr(badTgtStart), imgBase + uintptr(badTgtEnd), badTgtRF},
 	}
 
 	run := func(regions []mockMemRegion, pc uintptr, rf *winRuntimeFunction, ctx winContext) (bool, []uintptr) {
@@ -411,6 +471,18 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 		t.Fatal("lea rsp, [rbp+0]; pop rbp; ret with FrameReg=0 must NOT be accepted as epilogue")
 	}
 
+	// 4b. mov rsp, rbx; pop rbx; ret MUST NOT be accepted as Win64 v1 epilogue
+	// (only lea rsp, [rbx+0]; pop rbx; ret is accepted). With [RBX, RBX+16)
+	// mapped and [RBX+0x80] unmapped, lea takes the epilogue shortcut (-> true),
+	// whereas mov falls back to Pass 2 prologue SAVE_NONVOL @ RBX+0x80 (-> false).
+	ctxRBX := winContext{rsp: 0x70000fe0, rbx: 0x70000ff0}
+	if ok, _ := run(tinyStack, imgBase+uintptr(rbxFPStart+0x30), rbxFPRF, ctxRBX); !ok {
+		t.Fatal("lea rsp, [rbx+0]; pop rbx; ret with FrameReg=RBX must be accepted")
+	}
+	if ok, _ := run(tinyStack, imgBase+uintptr(rbxFPStart+0x20), rbxFPRF, ctxRBX); ok {
+		t.Fatal("mov rsp, rbx; pop rbx; ret must NOT be accepted as Win64 v1 epilogue")
+	}
+
 	// 5. v2 UWOP_EPILOG: ret inside declared [v2End-6, v2End) passes; bare ret outside fails with tiny stack.
 	if ok, _ := run(tinyStack, imgBase+uintptr(v2End-1), v2RF, ctxTop); !ok {
 		t.Fatal("v2 UWOP_EPILOG ret inside declared epilogue must succeed")
@@ -419,26 +491,35 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 		t.Fatal("v2 bare ret outside declared UWOP_EPILOG must NOT take epilogue fast path")
 	}
 
-	// 6. Chained-fragment jmp rel32 vs genuine tail-call jmp rel32.
+	// 6. Chained-fragment jmp rel32 vs genuine tail-call jmp rel32 vs unknown/corrupt target.
 	if ok, _ := run(tinyStack, imgBase+uintptr(primStart+0x30), primRF, ctxTop); ok {
 		t.Fatal("jmp rel32 to chained cold fragment of same primary must NOT be treated as tail call")
 	}
 	if ok, _ := run(tinyStack, imgBase+uintptr(primStart+0x40), primRF, ctxTop); !ok {
 		t.Fatal("jmp rel32 to distinct function must be treated as valid tail-call epilogue")
 	}
+	// Even with a fully mapped stack (where Pass 2 body unwind WOULD succeed),
+	// jumping to a target with corrupt/unreadable UNWIND_INFO MUST stop the sample.
+	if ok, _ := run(fullStack, imgBase+uintptr(primStart+0x48), primRF, ctxChain); ok {
+		t.Fatal("jmp rel32 to target with corrupt UNWIND_INFO must stop sample immediately (not fall back to Pass 2)")
+	}
 
-	// 7. Indirect tail-call encodings (48 FF E0, FF E0, 41 FF E0, 48 FF 25).
+	// 7. Indirect tail-call encodings: REX.W-marked (48 FF E0, 49 FF E0, 48 FF 25)
+	// and IAT (FF 25) are accepted; bare FF E0 and REX.B-only 41 FF E0 are rejected.
 	for _, tc := range []struct {
 		name string
 		off  uint32
+		want bool
 	}{
-		{"rex_w_jmp_rax", 0x50},
-		{"jmp_rax", 0x58},
-		{"rex_b_jmp_r8", 0x60},
-		{"rex_w_jmp_rip_ind", 0x68},
+		{"rex_w_jmp_rax", 0x50, true},
+		{"bare_jmp_rax_rejected", 0x58, false},
+		{"rex_b_only_jmp_r8_rejected", 0x60, false},
+		{"rex_wb_jmp_r8", 0x64, true},
+		{"rex_w_jmp_rip_ind", 0x68, true},
+		{"iat_jmp_rip_ind", 0x70, true},
 	} {
-		if ok, _ := run(tinyStack, imgBase+uintptr(primStart+tc.off), primRF, ctxTop); !ok {
-			t.Fatalf("indirect tail-call epilogue %s unexpectedly rejected", tc.name)
+		if ok, _ := run(tinyStack, imgBase+uintptr(primStart+tc.off), primRF, ctxTop); ok != tc.want {
+			t.Fatalf("indirect jump %s = %v, want %v", tc.name, ok, tc.want)
 		}
 	}
 

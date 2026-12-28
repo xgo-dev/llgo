@@ -348,6 +348,23 @@ func TestLowerDisableTLS(t *testing.T) {
 		t.Fatalf("main linkname runtime.gTLS (native) = %+v, want ExternDecl+LinkExternal+TLSInitialExec", gMainNative)
 	}
 
+	// Static relocations targeting runtime.gTLS must be rejected even on slice
+	// header globals (before emitSliceGlobal early returns).
+	badSlicePkg := goir.NewPackage("main", 8, 8)
+	u8T := badSlicePkg.AddBasicType(goir.TypeUint8)
+	slT := badSlicePkg.AddSliceType(u8T)
+	gSl := goir.Global{Sym: "main.badSlice", TypeID: slT}
+	gSl.SetData(make([]byte, 24))
+	gSl.SetRelocs([]goir.GlobalReloc{{Offset: 0, Sym: "runtime.gTLS"}})
+	badSlicePkg.AddGlobal(gSl)
+	badSlicePkg.Freeze()
+	cguBadSlice := lir.NewCGU("main", 8)
+	if err := staticdata.Lower(badSlicePkg, cguBadSlice, staticdata.Options{DisableTLS: false}); err == nil {
+		t.Fatal("staticdata.Lower must reject slice global with static runtime.gTLS reloc")
+	} else if !bytes.Contains([]byte(err.Error()), []byte("runtime.gTLS")) {
+		t.Fatalf("unexpected error for slice runtime.gTLS reloc: %v", err)
+	}
+
 	cguMainNoTLS := lir.NewCGU("main", 8)
 	if err := staticdata.Lower(mainPkg, cguMainNoTLS, staticdata.Options{DisableTLS: true}); err != nil {
 		t.Fatalf("Lower(main, DisableTLS=true): %v", err)

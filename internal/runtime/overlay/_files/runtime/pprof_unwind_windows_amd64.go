@@ -102,68 +102,79 @@ type winProfChainBlock struct {
 	flags     byte
 }
 
-// winProfTargetIsTailCall distinguishes genuine tail calls from jumps to
-// another block/fragment belonging to the same Win64 primary function chain.
+const (
+	winProfJumpSameFn  = 0
+	winProfJumpTail    = 1
+	winProfJumpUnknown = 2
+)
+
+// winProfClassifyJumpTarget distinguishes genuine tail calls from jumps to
+// another block/fragment belonging to the same Win64 primary function chain,
+// returning winProfJumpUnknown whenever target metadata is unreadable,
+// unsupported, or depth-limited so the sampler stops cleanly.
 //
 //go:nosplit
-func winProfTargetIsTailCall(proc, imageBase, tgt, primaryStart, primaryEnd uintptr, chain *[winUnwMaxChainDepth]winProfChainBlock, nBlocks int) bool {
+func winProfClassifyJumpTarget(proc, imageBase, tgt, primaryStart, primaryEnd uintptr, chain *[winUnwMaxChainDepth]winProfChainBlock, nBlocks int) int {
 	for i := 0; i < nBlocks; i++ {
 		if chain[i].endAddr > chain[i].beginAddr && tgt >= chain[i].beginAddr && tgt < chain[i].endAddr {
-			return false
+			return winProfJumpSameFn
 		}
 	}
 	var tgtBase uintptr
 	tgtFn := winProfLookupFn(tgt, &tgtBase)
 	if tgtFn == nil || tgtBase != imageBase {
-		return true
+		return winProfJumpTail
 	}
 	var curFn winRuntimeFunction
 	if !winProfReadBytes(proc, uintptr(unsafe.Pointer(tgtFn)), unsafe.Pointer(&curFn), unsafe.Sizeof(curFn)) {
-		return false
+		return winProfJumpUnknown
 	}
 	for depth := 0; depth < winUnwMaxChainDepth; depth++ {
 		hops := 0
 		for (curFn.unwindData & 1) != 0 {
 			if hops >= winUnwMaxChainDepth {
-				return false
+				return winProfJumpUnknown
 			}
 			hops++
 			nextAddr := tgtBase + uintptr(curFn.unwindData&^uint32(1))
 			if !winProfReadBytes(proc, nextAddr, unsafe.Pointer(&curFn), unsafe.Sizeof(curFn)) {
-				return false
+				return winProfJumpUnknown
 			}
 		}
 		if curFn.unwindData == 0 {
-			return false
+			return winProfJumpUnknown
 		}
 		uinfo := tgtBase + uintptr(curFn.unwindData)
 		var hdr [4]byte
 		if !winProfReadBytes(proc, uinfo, unsafe.Pointer(&hdr[0]), 4) {
-			return false
+			return winProfJumpUnknown
 		}
 		ver := hdr[0] & 0x07
 		flags := hdr[0] >> 3
 		if ver != 1 && ver != 2 {
-			return false
+			return winProfJumpUnknown
 		}
 		count := int(hdr[2])
 		if (flags & winUnwFlagChainInfo) == 0 {
 			rootStart := tgtBase + uintptr(curFn.beginAddress)
 			rootEnd := tgtBase + uintptr(curFn.endAddress)
-			return rootStart != primaryStart || rootEnd != primaryEnd
+			if rootStart == primaryStart && rootEnd == primaryEnd {
+				return winProfJumpSameFn
+			}
+			return winProfJumpTail
 		}
 		alignedCodes := (count + 1) &^ 1
 		chainAddr := uinfo + 4 + uintptr(alignedCodes)*2
 		if !winProfReadBytes(proc, chainAddr, unsafe.Pointer(&curFn), unsafe.Sizeof(curFn)) {
-			return false
+			return winProfJumpUnknown
 		}
 	}
-	return false
+	return winProfJumpUnknown
 }
 
 // winProfValidateEpilog recognizes canonical Win64 x64 epilogues starting at
-// curPC (optional add/lea/mov rsp matching the validated UNWIND_INFO frame
-// register, zero or more pops, and terminating ret or tail-call jmp) and
+// curPC (optional add rsp or lea rsp matching the validated UNWIND_INFO frame
+// register, zero or more pops, and terminating ret or Win64 tail-call jmp) and
 // validates ONLY the remaining stack/return reads performed by
 // RtlVirtualUnwind, so a sample at `ret` after `add rsp, N` does not demand
 // unmapped bytes beyond the popped frame.
@@ -229,32 +240,6 @@ func winProfValidateEpilog(proc, imageBase, curPC uintptr, chain *[winUnwMaxChai
 		}
 		simRSP += uintptr(imm)
 		pos = 8
-	} else if avail >= 3 && (ins[0] == 0x48 || ins[0] == 0x4C) && ins[1] == 0x89 && (ins[2]&0xC7) == 0xC4 {
-		// mov rsp, reg (89 /r: mod=3, rm=4(RSP), reg=srcReg)
-		srcReg := ((ins[2] >> 3) & 7) | (((ins[0] >> 2) & 1) << 3)
-		if frameReg == 0 || srcReg != frameReg {
-			return false, false
-		}
-		newRSP, ok := winProfCtxIntReg(ctx, srcReg)
-		if !ok || (newRSP&7) != 0 || newRSP < origRSP || newRSP-origRSP > winProfMaxFPStride {
-			allOK = false
-		} else {
-			simRSP = newRSP
-		}
-		pos = 3
-	} else if avail >= 3 && (ins[0] == 0x48 || ins[0] == 0x49) && ins[1] == 0x8B && (ins[2]&0xF8) == 0xE0 {
-		// mov rsp, reg (8B /r: mod=3, reg=4(RSP), rm=srcReg)
-		srcReg := (ins[2] & 7) | ((ins[0] & 1) << 3)
-		if frameReg == 0 || srcReg != frameReg {
-			return false, false
-		}
-		newRSP, ok := winProfCtxIntReg(ctx, srcReg)
-		if !ok || (newRSP&7) != 0 || newRSP < origRSP || newRSP-origRSP > winProfMaxFPStride {
-			allOK = false
-		} else {
-			simRSP = newRSP
-		}
-		pos = 3
 	} else if avail >= 3 && (ins[0] == 0x48 || ins[0] == 0x49) && ins[1] == 0x8D {
 		// lea rsp, [frameReg + disp0/disp8/disp32]
 		modrm := ins[2]
@@ -338,32 +323,36 @@ func winProfValidateEpilog(proc, imageBase, curPC uintptr, chain *[winUnwMaxChai
 			terminated = true
 		}
 	case 0xEB: // jmp rel8 (tail call only if leaving primary function chain)
-		if pos+2 <= avail {
+		if pos+2 <= avail && fnEnd > fnStart {
 			tgt := curPC + uintptr(pos+2) + uintptr(int64(int8(ins[pos+1])))
-			if fnEnd > fnStart && winProfTargetIsTailCall(proc, imageBase, tgt, primaryStart, primaryEnd, chain, nBlocks) {
+			switch winProfClassifyJumpTarget(proc, imageBase, tgt, primaryStart, primaryEnd, chain, nBlocks) {
+			case winProfJumpTail:
 				terminated = true
+			case winProfJumpUnknown:
+				return true, false
 			}
 		}
 	case 0xE9: // jmp rel32 (tail call only if leaving primary function chain)
-		if pos+5 <= avail {
+		if pos+5 <= avail && fnEnd > fnStart {
 			tgt := curPC + uintptr(pos+5) + uintptr(int64(int32(winProfReadLE32(&ins, pos+1))))
-			if fnEnd > fnStart && winProfTargetIsTailCall(proc, imageBase, tgt, primaryStart, primaryEnd, chain, nBlocks) {
+			switch winProfClassifyJumpTarget(proc, imageBase, tgt, primaryStart, primaryEnd, chain, nBlocks) {
+			case winProfJumpTail:
 				terminated = true
+			case winProfJumpUnknown:
+				return true, false
 			}
 		}
-	case 0xFF: // jmp [rip+disp32] or jmp r64 (rax..rdi)
+	case 0xFF: // jmp [rip+disp32] (IAT tail call; bare FF E0..E7 is NOT a Win64 v1 tail call)
 		if pos+6 <= avail && ins[pos+1] == 0x25 {
 			terminated = true
-		} else if pos+2 <= avail && ins[pos+1] >= 0xE0 && ins[pos+1] <= 0xE7 {
-			terminated = true
 		}
-	case 0x48: // REX.W jmp [rip+disp32] or REX.W jmp r64
+	case 0x48: // REX.W jmp [rip+disp32] or REX.W jmp r64 (rax..rdi)
 		if pos+7 <= avail && ins[pos+1] == 0xFF && ins[pos+2] == 0x25 {
 			terminated = true
 		} else if pos+3 <= avail && ins[pos+1] == 0xFF && ins[pos+2] >= 0xE0 && ins[pos+2] <= 0xE7 {
 			terminated = true
 		}
-	case 0x41, 0x49: // REX.B / REX.WB jmp r8..r15
+	case 0x49: // REX.WB jmp r8..r15 (REX.W-marked indirect register tail call)
 		if pos+3 <= avail && ins[pos+1] == 0xFF && ins[pos+2] >= 0xE0 && ins[pos+2] <= 0xE7 {
 			terminated = true
 		}

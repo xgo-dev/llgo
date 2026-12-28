@@ -256,6 +256,13 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	if g.ElemCount < 0 {
 		return fmt.Errorf("staticdata: global %q has negative ElemCount %d", g.Sym, g.ElemCount)
 	}
+	if !b.disableTLS {
+		for i := range g.RelocsLen() {
+			if rel := g.Reloc(i); rel.Sym == "runtime.gTLS" {
+				return fmt.Errorf("staticdata: global %q cannot hold static relocation to thread-local symbol %q", g.Sym, rel.Sym)
+			}
+		}
+	}
 	if overrideVal, ok := overrides[g.Sym]; ok {
 		if goType.Kind() != goir.TypeString || g.ElemCount > 0 {
 			return fmt.Errorf("staticdata: -X string override for %q requires string global, got %s", g.Sym, goType.Kind())
@@ -285,13 +292,6 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	pt := b.cgu.Type(physTID)
 	data := g.DataCopy()
 	relocs := b.toLIRRelocs(g.RelocsCopy())
-	if !b.disableTLS {
-		for _, rel := range relocs {
-			if rel.Sym == "runtime.gTLS" {
-				return fmt.Errorf("staticdata: global %q cannot hold static relocation to thread-local symbol %q", g.Sym, rel.Sym)
-			}
-		}
-	}
 	if int64(len(data)) > pt.Size() {
 		return fmt.Errorf("staticdata: global %q data len %d exceeds type size %d", g.Sym, len(data), pt.Size())
 	}

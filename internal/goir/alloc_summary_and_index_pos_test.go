@@ -159,6 +159,26 @@ func indirectAliasCallMutation(cond bool) {
 	*p = &x
 }
 
+type mixedScalarPtrStruct struct {
+	n   int
+	ptr ***int
+}
+
+//go:noinline
+func incScalarField(p *int) {
+	*p++
+}
+
+func scalarFieldCallDoesNotTaintSiblingPtr() int {
+	var tmp *int
+	p := &tmp
+	s := mixedScalarPtrStruct{n: 1, ptr: &p}
+	incScalarField(&s.n)
+	x := 11
+	**s.ptr = &x
+	return s.n + *tmp
+}
+
 func swappedLoopLocalPtrs() int {
 	var a, b int
 	p, q := &a, &b
@@ -181,6 +201,7 @@ func main() {
 	callResultNonParamOrigin(false)
 	indirectAliasCallMutation(false)
 	_ = localStructFieldAddr()
+	_ = scalarFieldCallDoesNotTaintSiblingPtr()
 	_ = swappedLoopLocalPtrs()
 }
 `
@@ -213,6 +234,7 @@ func main() {
 	for _, sym := range []string{
 		"main.stackOnly",
 		"main.localStructFieldAddr",
+		"main.scalarFieldCallDoesNotTaintSiblingPtr",
 		"main.swappedLoopLocalPtrs",
 	} {
 		fs, ok := bySym[sym]

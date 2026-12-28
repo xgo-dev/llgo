@@ -3,6 +3,7 @@ package dag
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -608,5 +609,124 @@ func main() {
 	}
 	if mainCfgOn == mainCfgRtL {
 		t.Fatal("computePkgCodegenConfig must distinguish runtime=-l for non-runtime packages")
+	}
+}
+
+func TestGCFlagsDepIndexIsDeclGenericSymAndLinearChain(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseCfg := computeCodegenConfigDigest(spec, build.Config{OptLevel: build.OptO2}, "precise", coro.ModeStackless)
+
+	// 1. Bodyless IsDecl (//go:linkname) in later-sorting z/bridge must NOT
+	// overwrite symOwner of a/dep's defined function a/dep.Conv.
+	aDepSum := &goir.RawSummary{
+		PkgPath: "a/dep",
+		Funcs:   []goir.FuncSummary{{Sym: "a/dep.Conv"}},
+	}
+	zBridgeSum := &goir.RawSummary{
+		PkgPath: "z/bridge",
+		Funcs: []goir.FuncSummary{
+			{Sym: "a/dep.Conv", IsDecl: true},
+			{Sym: "z/bridge.Bridge", DirectCalls: []string{"a/dep.Conv"}},
+		},
+	}
+	factsDecl := ipa.Analyze([]*goir.RawSummary{zBridgeSum, aDepSum}, ipa.PlanOptions{EntryID: "z/bridge"})
+	prepDecl := &preparedBuild{
+		spec:           spec,
+		entryPkgPath:   "z/bridge",
+		reachableOrder: []string{"a/dep", "z/bridge"},
+		l2ByPkg: map[string]*l2Entry{
+			"a/dep":    {pkgPath: "a/dep", rawSummary: aDepSum},
+			"z/bridge": {pkgPath: "z/bridge", rawSummary: zBridgeSum},
+		},
+		facts: factsDecl,
+	}
+	if cands := inlineCandidateCalleePkgs(prepDecl, nil, "z/bridge"); !containsStr(cands, "a/dep") {
+		t.Fatalf("z/bridge with bodyless linkname decl must depend on a/dep, got %v", cands)
+	}
+	kPlain, err := computePkgCodegenConfig(baseCfg, build.Config{OptLevel: build.OptO2}, prepDecl, nil, "z/bridge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kConv, err := computePkgCodegenConfig(baseCfg, build.Config{
+		OptLevel: build.OptO2,
+		GCFlags:  []string{"a/dep=-d=converthash=qy"},
+	}, prepDecl, nil, "z/bridge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kPlain == kConv {
+		t.Fatal("z/bridge pkgCfg must change when a/dep=-d=converthash=qy")
+	}
+
+	// 2. resolveSymOwnerPkg strips generic [...] type arguments (even containing
+	// '/' or 'func()') before scanning '/' and '.'.
+	pkgSet := map[string]bool{
+		"dep":               true,
+		"example.com/a/dep": true,
+		"example.com/other": true,
+	}
+	for _, tc := range []struct {
+		sym  string
+		want string
+	}{
+		{"dep.F[example.com/other.T]", "dep"},
+		{"(*dep.Box[example.com/other.T]).M", "dep"},
+		{"(dep.Box[example.com/other.T]).M", "dep"},
+		{"(*example.com/a/dep.Box[func(example.com/other.T)]).M", "example.com/a/dep"},
+		{"example.com/a/dep.F[map[string]example.com/other.T].func1", "example.com/a/dep"},
+	} {
+		got, ok := resolveSymOwnerPkg(tc.sym, nil, pkgSet)
+		if !ok || got != tc.want {
+			t.Fatalf("resolveSymOwnerPkg(%q) = (%q, %v), want (%q, true)", tc.sym, got, ok, tc.want)
+		}
+	}
+
+	// 3. Direct-import adjacency builds O(P) edges on a 200-package chain
+	// (instead of O(P^2) from transDepsByPkg) and projects through pruned nodes.
+	const chainLen = 200
+	nodes := make(map[string]*packages.GraphNode, chainLen+1)
+	l2Map := make(map[string]*l2Entry, chainLen)
+	reach := make([]string, chainLen)
+	for i := range chainLen {
+		p := fmt.Sprintf("example.com/chain/p%03d", i)
+		reach[i] = p
+		var imps []string
+		if i+1 < chainLen {
+			if i == 0 {
+				imps = []string{"example.com/chain/pruned"}
+			} else {
+				imps = []string{fmt.Sprintf("example.com/chain/p%03d", i+1)}
+			}
+		}
+		nodes[p] = &packages.GraphNode{PkgPath: p, Imports: imps}
+		l2Map[p] = &l2Entry{pkgPath: p, rawSummary: &goir.RawSummary{
+			PkgPath: p,
+			Funcs:   []goir.FuncSummary{{Sym: p + ".F"}},
+		}}
+	}
+	nodes["example.com/chain/pruned"] = &packages.GraphNode{
+		PkgPath: "example.com/chain/pruned",
+		Imports: []string{"example.com/chain/p001"},
+	}
+	prepChain := &preparedBuild{
+		spec:           spec,
+		entryPkgPath:   reach[0],
+		reachableOrder: reach,
+		nodeByPkg:      nodes,
+		l2ByPkg:        l2Map,
+	}
+	depIdx := buildGCFlagsDepIndex(prepChain, nil)
+	totalEdges := 0
+	for _, es := range depIdx.adj {
+		totalEdges += len(es)
+	}
+	if totalEdges != chainLen-1 {
+		t.Fatalf("200-package chain total adjacency edges = %d, want %d (linear O(P))", totalEdges, chainLen-1)
+	}
+	if !containsStr(depIdx.adj[reach[0]], reach[1]) || containsStr(depIdx.adj[reach[0]], "example.com/chain/pruned") {
+		t.Fatalf("p000 direct projected edges = %v, want [%s] without pruned intermediate", depIdx.adj[reach[0]], reach[1])
 	}
 }
