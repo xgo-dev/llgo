@@ -35,6 +35,7 @@ const (
 	pinMutantNoHysteresisBootShrink
 	pinMutantSameBytesShrinkAlloc
 	pinMutantSkipDenseIdxUpdate
+	pinMutantSkipInteriorDenseIdxUpdate
 )
 
 const (
@@ -55,21 +56,8 @@ type pinTierConfig struct {
 }
 
 var (
-	pinCfgMultiTier = pinTierConfig{
-		maxObjs:      5,
-		hashEntrySz:  2,
-		hashPageSize: 16, // 4 -> 8 (16B) -> 16 (32B)
-		livePtrSz:    2,
-		livePageSize: 8, // 2 -> 4 (8B) -> 8 (16B)
-	}
-	pinCfgPageFloorBoundary = pinTierConfig{
-		maxObjs:      4,
-		hashEntrySz:  1,
-		hashPageSize: 16, // 4 -> 16 (16B)
-		livePtrSz:    2,
-		livePageSize: 16, // 2 -> 8 (16B)
-		boundaryOnly: true,
-	}
+	pinCfgMultiTier         = pinTierConfig{maxObjs: 5, hashEntrySz: 2, hashPageSize: 16, livePtrSz: 2, livePageSize: 8}
+	pinCfgPageFloorBoundary = pinTierConfig{maxObjs: 4, hashEntrySz: 1, hashPageSize: 16, livePtrSz: 2, livePageSize: 16, boundaryOnly: true}
 )
 
 type pinModelStats struct {
@@ -78,6 +66,7 @@ type pinModelStats struct {
 	shrinkHashLockDrops  int
 	shrinkLiveLockDrops  int
 	quiescentZeroAfterOS int
+	interiorUnpins       int
 }
 
 type pinThreadPC uint8
@@ -156,12 +145,7 @@ func pinLivePlan(cfg pinTierConfig, pinLen, curCap uint8) (capOut, bytesOut uint
 }
 
 func pinAllThreadsIdle(s pinModelState) bool {
-	for i := 0; i < pinThreads; i++ {
-		if s.threads[i].pc != pinPCIdle {
-			return false
-		}
-	}
-	return true
+	return s.threads[0].pc == pinPCIdle && s.threads[1].pc == pinPCIdle
 }
 
 func pinCheckInvariants(s pinModelState, cfg pinTierConfig) string {
@@ -375,7 +359,8 @@ func pinDoUnpinSwapRemove(s *pinModelState, obj uint8, mut pinMutant) string {
 	if deadIdx != lastIdx {
 		moved := s.liveArr[lastIdx]
 		s.liveArr[deadIdx] = moved
-		if mut != pinMutantSkipDenseIdxUpdate {
+		skipUpdate := mut == pinMutantSkipDenseIdxUpdate || (mut == pinMutantSkipInteriorDenseIdxUpdate && deadIdx == 1)
+		if !skipUpdate {
 			s.denseIdx[moved-1] = deadIdx
 		}
 	}
@@ -480,39 +465,48 @@ func explorePinnerResizeModel(cfg pinTierConfig, mut pinMutant) (stats pinModelS
 				if cur.pinLen == 0 {
 					continue
 				}
-				targetObj := cur.liveArr[0]
+				var targets [2]uint8
+				nTargets := 0
 				if cfg.boundaryOnly {
-					targetObj = 0
-					for i := uint8(0); i < cur.pinLen && targetObj == 0; i++ {
+					for i := uint8(0); i < cur.pinLen && nTargets == 0; i++ {
 						if cur.liveArr[i] >= 3 {
-							targetObj = cur.liveArr[i]
+							targets[0], nTargets = cur.liveArr[i], 1
 						}
 					}
+				} else {
+					targets[0], nTargets = cur.liveArr[0], 1
+					if cur.pinLen >= 3 {
+						targets[1], nTargets = cur.liveArr[1], 2
+					}
 				}
-				if targetObj == 0 {
-					continue
-				}
-				ns := cur
-				ns.lockOwner = int8(tid)
-				if cfg.boundaryOnly {
-					ns.oscSteps++
-				}
-				if v := pinDoUnpinSwapRemove(&ns, targetObj, mut); v != "" {
-					return fail(qIdx, v, fmt.Sprintf("T%d:Unpin(obj=%d)", tid, targetObj))
-				}
-				v, needsAlloc := pinApplyShrinkAndUnlock(&ns, tid, cfg, mut)
-				if v != "" {
-					return fail(qIdx, v, fmt.Sprintf("T%d:Unpin(obj=%d)", tid, targetObj))
-				}
-				if !needsAlloc {
-					pinReleaseToIdle(&ns, tid)
-				} else if ns.threads[tid].pc == pinPCUnpinShrinkHashUnlocked {
-					stats.shrinkHashLockDrops++
-				} else if ns.threads[tid].pc == pinPCUnpinShrinkLiveUnlocked {
-					stats.shrinkLiveLockDrops++
-				}
-				if v := push(qIdx, ns, fmt.Sprintf("T%d:Unpin(obj=%d,len->%d)", tid, targetObj, ns.pinLen)); v != "" {
-					return fail(qIdx, v, lastAct)
+				for ti := 0; ti < nTargets; ti++ {
+					targetObj := targets[ti]
+					deadIdx := cur.denseIdx[targetObj-1]
+					if deadIdx > 0 && deadIdx < cur.pinLen-1 {
+						stats.interiorUnpins++
+					}
+					ns := cur
+					ns.lockOwner = int8(tid)
+					if cfg.boundaryOnly {
+						ns.oscSteps++
+					}
+					if v := pinDoUnpinSwapRemove(&ns, targetObj, mut); v != "" {
+						return fail(qIdx, v, fmt.Sprintf("T%d:Unpin(obj=%d)", tid, targetObj))
+					}
+					v, needsAlloc := pinApplyShrinkAndUnlock(&ns, tid, cfg, mut)
+					if v != "" {
+						return fail(qIdx, v, fmt.Sprintf("T%d:Unpin(obj=%d)", tid, targetObj))
+					}
+					if !needsAlloc {
+						pinReleaseToIdle(&ns, tid)
+					} else if ns.threads[tid].pc == pinPCUnpinShrinkHashUnlocked {
+						stats.shrinkHashLockDrops++
+					} else if ns.threads[tid].pc == pinPCUnpinShrinkLiveUnlocked {
+						stats.shrinkLiveLockDrops++
+					}
+					if v := push(qIdx, ns, fmt.Sprintf("T%d:Unpin(obj=%d,len->%d)", tid, targetObj, ns.pinLen)); v != "" {
+						return fail(qIdx, v, lastAct)
+					}
 				}
 
 			case pinPCPinLoop:
@@ -703,23 +697,17 @@ func TestFormalPinnerConcurrentResizeModel(t *testing.T) {
 	if violMulti != "" {
 		t.Fatalf("fixed multi-tier model violated %s after %d states:\n%s", violMulti, stMulti.states, strings.Join(trMulti, " -> "))
 	}
-	if stMulti.postAllocRetries == 0 {
-		t.Fatalf("multi-tier model failed to exercise post-alloc capacity retries (got 0)")
+	if stMulti.postAllocRetries == 0 || stMulti.shrinkHashLockDrops == 0 ||
+		stMulti.shrinkLiveLockDrops == 0 || stMulti.quiescentZeroAfterOS == 0 || stMulti.interiorUnpins == 0 {
+		t.Fatalf("multi-tier reachability gap: retries=%d shrinkHash=%d shrinkLive=%d zeroAfterOS=%d interiorUnpins=%d",
+			stMulti.postAllocRetries, stMulti.shrinkHashLockDrops, stMulti.shrinkLiveLockDrops, stMulti.quiescentZeroAfterOS, stMulti.interiorUnpins)
 	}
-	if stMulti.shrinkHashLockDrops == 0 || stMulti.shrinkLiveLockDrops == 0 {
-		t.Fatalf("multi-tier model failed to exercise OS-to-OS shrink lock-drop windows: hash=%d live=%d",
-			stMulti.shrinkHashLockDrops, stMulti.shrinkLiveLockDrops)
-	}
-	if stMulti.quiescentZeroAfterOS == 0 {
-		t.Fatalf("multi-tier model failed to reach quiescent zero-pin state after OS growth")
-	}
-
 	stBound, violBound, trBound := explorePinnerResizeModel(pinCfgPageFloorBoundary, pinMutantNone)
 	if violBound != "" {
 		t.Fatalf("fixed boundary oscillation model violated %s after %d states:\n%s", violBound, stBound.states, strings.Join(trBound, " -> "))
 	}
-	t.Logf("BFS Pinner Model GREEN: multiTier=%d states (retries=%d shrinkHashDrops=%d shrinkLiveDrops=%d zeroAfterOS=%d), boundary=%d states, 0 violations",
-		stMulti.states, stMulti.postAllocRetries, stMulti.shrinkHashLockDrops, stMulti.shrinkLiveLockDrops, stMulti.quiescentZeroAfterOS, stBound.states)
+	t.Logf("BFS Pinner Model GREEN: multiTier=%d states (retries=%d shrinkHash=%d shrinkLive=%d zeroAfterOS=%d interiorUnpins=%d), boundary=%d states, 0 violations",
+		stMulti.states, stMulti.postAllocRetries, stMulti.shrinkHashLockDrops, stMulti.shrinkLiveLockDrops, stMulti.quiescentZeroAfterOS, stMulti.interiorUnpins, stBound.states)
 
 	mutants := []struct {
 		name       string
@@ -732,6 +720,7 @@ func TestFormalPinnerConcurrentResizeModel(t *testing.T) {
 		{"Mutant3_NoHysteresisBootShrink", pinCfgPageFloorBoundary, pinMutantNoHysteresisBootShrink, "BOUNDARY_THRASH"},
 		{"Mutant4_SameBytesShrinkAlloc", pinCfgPageFloorBoundary, pinMutantSameBytesShrinkAlloc, "WASTED_SHRINK_ALLOC"},
 		{"Mutant5_SkipDenseIdxUpdate", pinCfgMultiTier, pinMutantSkipDenseIdxUpdate, "BIJECTION_VIOLATION"},
+		{"Mutant6_SkipInteriorDenseIdxUpdate", pinCfgMultiTier, pinMutantSkipInteriorDenseIdxUpdate, "BIJECTION_VIOLATION"},
 	}
 	for _, tc := range mutants {
 		t.Run(tc.name, func(t *testing.T) {

@@ -95,6 +95,10 @@ func gcCollectSchedStackObjs() {}
 func gcScanSchedRoots() {}
 
 //go:nosplit
+//go:nowritebarrierrec
+func rtFreeCoroChain(frame unsafe.Pointer) { _ = frame }
+
+//go:nosplit
 func keepAlive(p unsafe.Pointer) { _ = p }
 
 func makeClosure(fnAddr unsafe.Pointer, envSize uintptr) unsafe.Pointer {

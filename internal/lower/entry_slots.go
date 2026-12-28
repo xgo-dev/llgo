@@ -145,7 +145,7 @@ func collectTransientResumeRetSlots(pkg *goir.Package, fn goir.Func, rpo []ssa.B
 				goir.OpSelectN, goir.OpFieldAddr, goir.OpConvert, goir.OpLoad, goir.OpStore,
 				goir.OpMemZero, goir.OpPhi, goir.OpParam, goir.OpAlloc:
 			case goir.OpCall:
-				if v.SymName() != "runtime.coroFreeFrame" {
+				if v.SymName() != "runtime.coroFreeFrame" && v.SymName() != "runtime.rtFreeCoroChain" {
 					seenSafepoint = true
 				}
 			default:

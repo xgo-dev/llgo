@@ -417,7 +417,8 @@ func buildResumeFunc(
 // via OpDeferPush in pkg.F$resume's entry block so LIR lowering emits unwind
 // landingpads around child.ResumeFn and all post-suspend calls/panics:
 //  1. If frame.Child != nil: unlinks frame.Child = nil FIRST, then calls
-//     runtime.coroFreeFrame(child) SECOND (Holder-Unlinks-Before-Free).
+//     runtime.rtFreeCoroChain(child) SECOND (Holder-Unlinks-Before-Free),
+//     freeing child and any defer-free descendant frames beneath it.
 //  2. Clears tls.suspFrame = nil.
 //  3. Calls pkg.F$deferUnwind(st) to drain all remaining active defers LIFO.
 func buildResumeUnwindFunc(
@@ -470,10 +471,11 @@ func buildResumeUnwindFunc(
 	hasChild := fb.Block(b0).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, childVal, nilUptr).ID()
 	fb.SetBlock(b0, goir.If(hasChild, bFree, bDrain))
 
-	// Holder-Unlinks-Before-Free: store frame.Child = nil FIRST, free SECOND.
+	// Holder-Unlinks-Before-Free: store frame.Child = nil FIRST, free entire
+	// unwinding descendant chain SECOND (covers defer-free intermediate frames).
 	nilChild := fb.AddConstNil(bFree, h.uptrTID)
 	_, mUnlink := fb.Block(bFree).AddMemOp(goir.OpStore, m0Out, 0, 0, 0, nil, childField, nilChild)
-	_, mFree := fb.Block(bFree).AddCall(mUnlink.ID(), h.symCoroFreeFrame, nil, childVal)
+	_, mFree := fb.Block(bFree).AddCall(mUnlink.ID(), h.symFreeCoroChain, nil, childVal)
 	fb.SetBlock(bFree, goir.Plain(bDrain))
 
 	// bDrain: clear tls.suspFrame = nil and drain remaining active defers.

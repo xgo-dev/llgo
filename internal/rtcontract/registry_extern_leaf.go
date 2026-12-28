@@ -392,6 +392,7 @@ func init() {
 		"runtime.rtFinUsesHiddenSRet",
 		"runtime.rtGoexitVirtPC",
 		"runtime.rtGoroutineStatusStr",
+		"runtime.rtIsCoroBoundaryFunc",
 		"runtime.rtIsSTWParkLeadFunc",
 		"runtime.rtIsSchedBoundaryFunc",
 		"runtime.rtPCHash",

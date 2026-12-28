@@ -90,6 +90,7 @@ var symTable = map[string]SymAttr{
 	"runtime.cgocallbackExit":   AttrNoPanic | AttrNoSafepoint,
 	"runtime.cgocallbackUnwind": AttrNoPanic | AttrNoSafepoint,
 	"runtime.coroFreeFrame":     AttrNoPanic | AttrNoSafepoint,
+	"runtime.rtFreeCoroChain":   AttrNoPanic | AttrNoSafepoint,
 	"runtime.coroAllocFrame":    AttrNoPanic,
 	"runtime.coroSuspend":       AttrNoPanic,
 

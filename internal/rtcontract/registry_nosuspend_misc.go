@@ -369,7 +369,6 @@ func init() {
 		"runtime.rtFinishGOnM",
 		"runtime.rtFlushMCFrameCache",
 		"runtime.rtForwardWrapResume",
-		"runtime.rtFreeCoroChain",
 		"runtime.rtFreeG",
 		"runtime.rtFreeGOnM",
 		"runtime.rtFreeGOnP",

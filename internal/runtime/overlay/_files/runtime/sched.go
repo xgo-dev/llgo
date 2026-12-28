@@ -525,6 +525,7 @@ func rtPublishLeafFrame(frame unsafe.Pointer, resumePC uintptr) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtFreeCoroChain(frame unsafe.Pointer) {
 	for frame != nil {
 		hdr := (*coroFrameHeader)(frame)

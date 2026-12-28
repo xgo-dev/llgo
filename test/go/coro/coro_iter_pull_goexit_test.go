@@ -496,3 +496,147 @@ func TestCoroIterPullGoexitAndDeferPanic(t *testing.T) {
 		})
 	})
 }
+
+//go:noinline
+func captureProducerStack() (callersNames, callerSkipNames []string) {
+	var pcs [32]uintptr
+	n := runtime.Callers(1, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		fr, more := frames.Next()
+		callersNames = append(callersNames, fr.Function)
+		if !more {
+			break
+		}
+	}
+	for skip := 0; skip < 32; skip++ {
+		pc, _, _, ok := runtime.Caller(skip)
+		if !ok {
+			break
+		}
+		name := ""
+		if fn := runtime.FuncForPC(pc); fn != nil {
+			name = fn.Name()
+		}
+		callerSkipNames = append(callerSkipNames, name)
+	}
+	return callersNames, callerSkipNames
+}
+
+func assertNoConsumerOrCoroBridgeLeak(t *testing.T, label string, names []string, forbidden ...string) {
+	t.Helper()
+	if len(names) == 0 {
+		t.Fatalf("%s: empty stack", label)
+	}
+	for _, fn := range names {
+		for _, bad := range forbidden {
+			if strings.Contains(fn, bad) {
+				t.Fatalf("%s: leaked forbidden frame %q (matched %q) in stack %v", label, fn, bad, names)
+			}
+		}
+	}
+}
+
+//go:noinline
+func consumerMarkerStep(next func() (int, bool)) (int, bool) {
+	return next()
+}
+
+//go:noinline
+func consumerMarkerStop(stop func()) {
+	stop()
+}
+
+//go:noinline
+func outerPullProducerMarker(innerNext func() (int, bool), yield func(int) bool) {
+	for {
+		v, ok := innerNext()
+		if !ok || !yield(v) {
+			return
+		}
+	}
+}
+
+//go:noinline
+func makeCallersProducer(v1, v2 int, preC, preS, postC, postS, stopC, stopS *[]string) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		defer func() {
+			*stopC, *stopS = captureProducerStack()
+		}()
+		*preC, *preS = captureProducerStack()
+		if !yield(v1) {
+			return
+		}
+		*postC, *postS = captureProducerStack()
+		if !yield(v2) {
+			return
+		}
+	}
+}
+
+func TestCoroIterPullCallersBoundary(t *testing.T) {
+	baseForbidden := []string{
+		"runtime.rtCoroRunInitial",
+		"runtime.rtCoroRunResume",
+		"runtime.rtCallCoroFn",
+		"runtime.rtCallResume",
+		"runtime.coroswitch",
+		"consumerMarkerStep",
+		"consumerMarkerStop",
+		"TestCoroIterPullCallersBoundary",
+		"testing.tRunner",
+	}
+
+	t.Run("PreYieldPostYieldAndStopDefer", func(t *testing.T) {
+		var preCallers, preSkip []string
+		var postCallers, postSkip []string
+		var stopCallers, stopSkip []string
+
+		next, stop := iter.Pull(makeCallersProducer(1, 2, &preCallers, &preSkip, &postCallers, &postSkip, &stopCallers, &stopSkip))
+
+		if v, ok := consumerMarkerStep(next); !ok || v != 1 {
+			t.Fatalf("first next = (%d,%v), want (1,true)", v, ok)
+		}
+		if v, ok := consumerMarkerStep(next); !ok || v != 2 {
+			t.Fatalf("second next = (%d,%v), want (2,true)", v, ok)
+		}
+		consumerMarkerStop(stop)
+
+		assertNoConsumerOrCoroBridgeLeak(t, "pre-yield Callers", preCallers, baseForbidden...)
+		assertNoConsumerOrCoroBridgeLeak(t, "pre-yield Caller(skip)", preSkip, baseForbidden...)
+		assertNoConsumerOrCoroBridgeLeak(t, "post-yield Callers", postCallers, baseForbidden...)
+		assertNoConsumerOrCoroBridgeLeak(t, "post-yield Caller(skip)", postSkip, baseForbidden...)
+		assertNoConsumerOrCoroBridgeLeak(t, "stop-defer Callers", stopCallers, baseForbidden...)
+		assertNoConsumerOrCoroBridgeLeak(t, "stop-defer Caller(skip)", stopSkip, baseForbidden...)
+	})
+
+	t.Run("NestedIterPullIsolation", func(t *testing.T) {
+		var innerPreCallers, innerPreSkip []string
+		var innerPostCallers, innerPostSkip []string
+		var innerStopCallers, innerStopSkip []string
+
+		innerSeq := makeCallersProducer(10, 20, &innerPreCallers, &innerPreSkip, &innerPostCallers, &innerPostSkip, &innerStopCallers, &innerStopSkip)
+		outerSeq := func(yield func(int) bool) {
+			innerNext, innerStop := iter.Pull(innerSeq)
+			defer innerStop()
+			outerPullProducerMarker(innerNext, yield)
+		}
+
+		next, stop := iter.Pull(outerSeq)
+		if v, ok := consumerMarkerStep(next); !ok || v != 10 {
+			t.Fatalf("nested next 1 = (%d,%v), want (10,true)", v, ok)
+		}
+		if v, ok := consumerMarkerStep(next); !ok || v != 20 {
+			t.Fatalf("nested next 2 = (%d,%v), want (20,true)", v, ok)
+		}
+		consumerMarkerStop(stop)
+
+		nestedForbidden := append(append([]string{}, baseForbidden...), "outerPullProducerMarker")
+		assertNoConsumerOrCoroBridgeLeak(t, "nested pre-yield Callers", innerPreCallers, nestedForbidden...)
+		assertNoConsumerOrCoroBridgeLeak(t, "nested pre-yield Caller(skip)", innerPreSkip, nestedForbidden...)
+		assertNoConsumerOrCoroBridgeLeak(t, "nested post-yield Callers", innerPostCallers, nestedForbidden...)
+		assertNoConsumerOrCoroBridgeLeak(t, "nested post-yield Caller(skip)", innerPostSkip, nestedForbidden...)
+		assertNoConsumerOrCoroBridgeLeak(t, "nested stop-defer Callers", innerStopCallers, nestedForbidden...)
+		assertNoConsumerOrCoroBridgeLeak(t, "nested stop-defer Caller(skip)", innerStopSkip, nestedForbidden...)
+	})
+}

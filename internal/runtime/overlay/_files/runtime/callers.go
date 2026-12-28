@@ -446,6 +446,12 @@ func (ci *Frames) Next() (frame Frame, more bool) {
 	return rtResolveFrame(rawPC, true), ci.idx < len(ci.pcs)
 }
 
+func rtIsCoroBoundaryFunc(name string) bool {
+	return name == "runtime.rtCoroRunInitial" ||
+		name == "runtime.rtCoroRunResume" ||
+		name == "runtime.rtCallCoroFn"
+}
+
 func rtAppendCallerPC(pc []uintptr, remSkip, written *int, retPC, entry uintptr) bool {
 	if *remSkip > 0 {
 		*remSkip--
@@ -536,7 +542,12 @@ func Callers(skip int, pc []uintptr) int {
 		if pe != nil {
 			nLog := rtPCLNExpandAt(pe, queryPC, &logical)
 			if nLog > 1 {
+				stop := false
 				for k := 0; k < nLog; k++ {
+					if rtIsCoroBoundaryFunc(logical[k].name) {
+						stop = true
+						break
+					}
 					if rtIsSkipLogicalFunc(logical[k].name) {
 						continue
 					}
@@ -545,21 +556,35 @@ func Callers(skip int, pc []uintptr) int {
 						return written
 					}
 				}
-			} else if pe.flags&pclnFlagSkip == 0 {
-				if nLog == 1 && rtIsSkipLogicalFunc(logical[0].name) {
-					if pe.flags&pclnFlagMainEntry != 0 {
-						_ = rtAppendCallerPC(pc, &remSkip, &written, rtGoexitVirtPC()+1, 0)
-						break
-					}
-					continue
+				if stop {
+					break
 				}
-				if remSkip == 0 && nLog == 1 {
-					rtStorePCFileLine(queryPC, pe.fnAddr, logical[0].file, logical[0].line)
-					if !rtAppendCallerPC(pc, &remSkip, &written, retPC, 0) {
+			} else {
+				var name string
+				if nLog == 1 {
+					name = logical[0].name
+				} else {
+					name = rtPCLNEntryName(pe)
+				}
+				if rtIsCoroBoundaryFunc(name) {
+					break
+				}
+				if pe.flags&pclnFlagSkip == 0 {
+					if rtIsSkipLogicalFunc(name) {
+						if pe.flags&pclnFlagMainEntry != 0 {
+							_ = rtAppendCallerPC(pc, &remSkip, &written, rtGoexitVirtPC()+1, 0)
+							break
+						}
+						continue
+					}
+					if remSkip == 0 && nLog == 1 {
+						rtStorePCFileLine(queryPC, pe.fnAddr, logical[0].file, logical[0].line)
+						if !rtAppendCallerPC(pc, &remSkip, &written, retPC, 0) {
+							return written
+						}
+					} else if !rtAppendCallerPC(pc, &remSkip, &written, retPC, pe.fnAddr) {
 						return written
 					}
-				} else if !rtAppendCallerPC(pc, &remSkip, &written, retPC, pe.fnAddr) {
-					return written
 				}
 			}
 			if pe.flags&pclnFlagMainEntry != 0 {

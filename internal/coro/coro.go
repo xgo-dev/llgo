@@ -119,6 +119,7 @@ const (
 	// Canonical runtime symbols referenced by Stage 5 lowered GoIR.
 	SymRuntimeTLSPtr                     = "runtime.tlsPtr"
 	SymRuntimeCoroFreeFrame              = "runtime.coroFreeFrame"
+	SymRuntimeFreeCoroChain              = "runtime.rtFreeCoroChain"
 	SymRuntimeEHSupersedePanicDeferChild = "runtime.ehSupersedePanicDeferChild"
 )
 
