@@ -416,7 +416,7 @@ func coroFreePoolFrameSlow(mp *mState, frame unsafe.Pointer, hdr *cframeHeader) 
 //go:nosplit
 //go:nowritebarrierrec
 func coroFreeFrame(frame unsafe.Pointer) {
-	if frame == nil {
+	if frame == nil || cframeIsInline(frame) {
 		return
 	}
 	if cframeInSlabFast(uintptr(frame)) {
@@ -436,9 +436,6 @@ func coroFreeFrame(frame unsafe.Pointer) {
 			return
 		}
 		coroFreePoolFrameSlow(mp, frame, hdr)
-		return
-	}
-	if cframeIsInline(frame) {
 		return
 	}
 	coroFreeFrameSlow(frame)

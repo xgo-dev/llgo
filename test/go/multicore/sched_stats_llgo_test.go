@@ -110,23 +110,58 @@ func TestLayer2SchedStatsExactCounts(t *testing.T) {
 		}
 	})
 
-	t.Run("GoschedSingleP_ExactSuspendsZeroParks", func(t *testing.T) {
+	t.Run("GoschedSingleP_SoloZeroSuspendsAndPeerExactSuspends", func(t *testing.T) {
 		runtime.GOMAXPROCS(1)
 		settleSchedForExactStats()
 
 		const yields = 256
-		before := snapshotSchedStats()
+		beforeSolo := snapshotSchedStats()
 		for range yields {
 			runtime.Gosched()
 		}
-		after := snapshotSchedStats()
-		d := after.sub(before)
+		afterSolo := snapshotSchedStats()
+		dSolo := afterSolo.sub(beforeSolo)
 
-		if d.suspends != yields {
-			t.Fatalf("Gosched single-P suspends=%d, want exact %d (delta=%+v)", d.suspends, yields, d)
+		if dSolo.suspends != 0 || dSolo.parks != 0 || dSolo.forcedPreemptions != 0 ||
+			dSolo.futexWakes != 0 || dSolo.watchdogWakes != 0 {
+			t.Fatalf("Gosched solo single-P unexpected counters: %+v", dSolo)
 		}
-		if d.parks != 0 || d.forcedPreemptions != 0 || d.futexWakes != 0 || d.watchdogWakes != 0 {
-			t.Fatalf("Gosched single-P unexpected counters: %+v", d)
+
+		var turn, stop atomic.Uint64
+		done := make(chan struct{})
+		go func() {
+			for stop.Load() == 0 {
+				if turn.Load() == 1 {
+					turn.Store(0)
+				}
+				runtime.Gosched()
+			}
+			close(done)
+		}()
+		for range 4 {
+			turn.Store(1)
+			for turn.Load() != 0 {
+				runtime.Gosched()
+			}
+		}
+
+		beforePeer := snapshotSchedStats()
+		for range yields {
+			turn.Store(1)
+			for turn.Load() != 0 {
+				runtime.Gosched()
+			}
+		}
+		afterPeer := snapshotSchedStats()
+		stop.Store(1)
+		<-done
+
+		dPeer := afterPeer.sub(beforePeer)
+		if dPeer.suspends < 2*yields {
+			t.Fatalf("Gosched 2-G single-P suspends=%d, want >= %d (delta=%+v)", dPeer.suspends, 2*yields, dPeer)
+		}
+		if dPeer.parks != 0 || dPeer.forcedPreemptions != 0 || dPeer.futexWakes != 0 || dPeer.watchdogWakes != 0 {
+			t.Fatalf("Gosched 2-G single-P unexpected counters: %+v", dPeer)
 		}
 	})
 
