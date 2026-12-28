@@ -177,6 +177,59 @@ func isAddrOfField(expr ast.Expr, recv, field string) bool {
 	return ok && u.Op == token.AND && isSelector(u.X, recv, field)
 }
 
+// hasForeignTLSGateSpan verifies fn acquires node.tlsGate (CAS 1->2), loads
+// mp.tls, performs opFn(&t.<field>, <arg1>), and only afterward releases
+// node.tlsGate (StoreSeq32 1) in pre-order execution sequence.
+func hasForeignTLSGateSpan(fn *ast.FuncDecl, opFn, field, arg1 string) bool {
+	isGateCAS := func(expr ast.Expr) bool {
+		ce, ok := unwrapParen(expr).(*ast.CallExpr)
+		return ok && isIdent(ce.Fun, "rtAtomicCas32") && len(ce.Args) == 3 &&
+			isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1") && isIntLit(ce.Args[2], "2")
+	}
+	isGateReleaseCall := func(ce *ast.CallExpr) bool {
+		return isIdent(ce.Fun, "rtAtomicStoreSeq32") && len(ce.Args) == 2 &&
+			isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1")
+	}
+	isTargetOp := func(ce *ast.CallExpr) bool {
+		return isIdent(ce.Fun, opFn) && len(ce.Args) == 2 &&
+			isAddrOfField(ce.Args[0], "t", field) && isIdent(ce.Args[1], arg1)
+	}
+	validSpan := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		ifs, ok := n.(*ast.IfStmt)
+		if !ok || !isGateCAS(ifs.Cond) {
+			return true
+		}
+		step := 0
+		posTLS, posOp, posRel := -1, -1, -1
+		ast.Inspect(ifs.Body, func(bn ast.Node) bool {
+			if bn == nil {
+				return false
+			}
+			step++
+			switch x := bn.(type) {
+			case *ast.SelectorExpr:
+				if isSelector(x, "mp", "tls") && posTLS < 0 {
+					posTLS = step
+				}
+			case *ast.CallExpr:
+				if isTargetOp(x) && posOp < 0 {
+					posOp = step
+				}
+				if isGateReleaseCall(x) && posRel < 0 {
+					posRel = step
+				}
+			}
+			return true
+		})
+		if posTLS >= 0 && posOp >= 0 && posRel >= 0 && posTLS < posOp && posOp < posRel {
+			validSpan = true
+		}
+		return true
+	})
+	return validSpan
+}
+
 func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []string {
 	var errs []string
 	modelConsts, err := parseConstIntMap(modelSrc)
@@ -394,77 +447,28 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			errs = append(errs, "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with positive mp.id >= 0")
 		}
 	})
-	checkFunc("rtClearMP", func(idents, sels, calls map[string]bool) {
-		if !sels["tlsGate"] {
-			errs = append(errs, "rtClearMP must pin gcExtThreadNode.tlsGate around remote foreign mp.tls.p clear")
-		}
-	})
-	for _, fnName := range []string{"rtPreemptArmM", "rtPreemptClearM"} {
-		checkFunc(fnName, func(idents, sels, calls map[string]bool) {
-			if !sels["tlsGate"] {
-				errs = append(errs, fmt.Sprintf("%s must pin gcExtThreadNode.tlsGate around remote foreign mp.tls write", fnName))
+	type foreignTLSGateSpec struct {
+		fnName string
+		opFn   string
+		field  string
+		arg1   string
+	}
+	for _, spec := range []foreignTLSGateSpec{
+		{"rtClearMP", "rtAtomicStorePtr", "p", "nil"},
+		{"rtPreemptSetSTW", "rtAtomicOrBit32", "preemptFlag", "rtPreemptBitSTW"},
+		{"rtPreemptClearSTW", "rtAtomicAndNotBit32", "preemptFlag", "rtPreemptBitSTW"},
+		{"rtPreemptArmM", "rtAtomicOrBit32", "preemptFlag", "rtPreemptSchedInc"},
+		{"rtPreemptClearM", "rtAtomicAndNotBit32", "preemptFlag", "rtPreemptSchedInc"},
+	} {
+		checkFunc(spec.fnName, func(idents, sels, calls map[string]bool) {
+			if !hasForeignTLSGateSpan(funcs[spec.fnName], spec.opFn, spec.field, spec.arg1) {
+				errs = append(errs, fmt.Sprintf(
+					"%s must load mp.tls and call %s(&t.%s, %s) strictly inside node.tlsGate",
+					spec.fnName, spec.opFn, spec.field, spec.arg1,
+				))
 			}
 		})
 	}
-	checkFunc("rtPreemptClearSTW", func(idents, sels, calls map[string]bool) {
-		fn := funcs["rtPreemptClearSTW"]
-		isGateCAS := func(expr ast.Expr) bool {
-			ce, ok := unwrapParen(expr).(*ast.CallExpr)
-			return ok && isIdent(ce.Fun, "rtAtomicCas32") && len(ce.Args) == 3 &&
-				isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1") && isIntLit(ce.Args[2], "2")
-		}
-		isGateRelease := func(st ast.Stmt) bool {
-			es, ok := st.(*ast.ExprStmt)
-			if !ok {
-				return false
-			}
-			ce, ok := unwrapParen(es.X).(*ast.CallExpr)
-			return ok && isIdent(ce.Fun, "rtAtomicStoreSeq32") && len(ce.Args) == 2 &&
-				isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1")
-		}
-		isClearBitSTW := func(node ast.Node) bool {
-			found := false
-			ast.Inspect(node, func(n ast.Node) bool {
-				ce, ok := n.(*ast.CallExpr)
-				if ok && isIdent(ce.Fun, "rtAtomicAndNotBit32") && len(ce.Args) == 2 &&
-					isAddrOfField(ce.Args[0], "t", "preemptFlag") && isIdent(ce.Args[1], "rtPreemptBitSTW") {
-					found = true
-					return false
-				}
-				return true
-			})
-			return found
-		}
-		validSpan := false
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			ifs, ok := n.(*ast.IfStmt)
-			if !ok || !isGateCAS(ifs.Cond) {
-				return true
-			}
-			idxTLS, idxClrBit, idxRel := -1, -1, -1
-			for i, st := range ifs.Body.List {
-				if isGateRelease(st) && idxRel < 0 {
-					idxRel = i
-				}
-				if isClearBitSTW(st) && idxClrBit < 0 {
-					idxClrBit = i
-				}
-				ast.Inspect(st, func(sn ast.Node) bool {
-					if se, ok := sn.(*ast.SelectorExpr); ok && se.Sel.Name == "tls" && idxTLS < 0 {
-						idxTLS = i
-					}
-					return true
-				})
-			}
-			if idxTLS >= 0 && idxClrBit >= 0 && idxRel >= 0 && idxTLS < idxRel && idxClrBit < idxRel {
-				validSpan = true
-			}
-			return true
-		})
-		if !validSpan {
-			errs = append(errs, "rtPreemptClearSTW must load mp.tls and call rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW) strictly inside node.tlsGate")
-		}
-	})
 	checkFunc("rtSysmonScanMs", func(idents, sels, calls map[string]bool) {
 		fn := funcs["rtSysmonScanMs"]
 		skipsForeign := false
@@ -590,65 +594,6 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	checkFunc("rtExtCallbackCleanupBeforeIdle", func(idents, sels, calls map[string]bool) {
 		if !calls["rtExtClearTLS"] || !calls["rtPreemptClearM"] {
 			errs = append(errs, "rtExtCallbackCleanupBeforeIdle must clear preemption and detach mp.tls via rtExtClearTLS before mCStateIdle")
-		}
-	})
-	checkFunc("rtPreemptSetSTW", func(idents, sels, calls map[string]bool) {
-		fn := funcs["rtPreemptSetSTW"]
-		isGateCAS := func(expr ast.Expr) bool {
-			ce, ok := unwrapParen(expr).(*ast.CallExpr)
-			return ok && isIdent(ce.Fun, "rtAtomicCas32") && len(ce.Args) == 3 &&
-				isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1") && isIntLit(ce.Args[2], "2")
-		}
-		isGateRelease := func(st ast.Stmt) bool {
-			es, ok := st.(*ast.ExprStmt)
-			if !ok {
-				return false
-			}
-			ce, ok := unwrapParen(es.X).(*ast.CallExpr)
-			return ok && isIdent(ce.Fun, "rtAtomicStoreSeq32") && len(ce.Args) == 2 &&
-				isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1")
-		}
-		isOrBitSTW := func(node ast.Node) bool {
-			found := false
-			ast.Inspect(node, func(n ast.Node) bool {
-				ce, ok := n.(*ast.CallExpr)
-				if ok && isIdent(ce.Fun, "rtAtomicOrBit32") && len(ce.Args) == 2 &&
-					isAddrOfField(ce.Args[0], "t", "preemptFlag") && isIdent(ce.Args[1], "rtPreemptBitSTW") {
-					found = true
-					return false
-				}
-				return true
-			})
-			return found
-		}
-		validSpan := false
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			ifs, ok := n.(*ast.IfStmt)
-			if !ok || !isGateCAS(ifs.Cond) {
-				return true
-			}
-			idxTLS, idxSetBit, idxRel := -1, -1, -1
-			for i, st := range ifs.Body.List {
-				if isGateRelease(st) && idxRel < 0 {
-					idxRel = i
-				}
-				if isOrBitSTW(st) && idxSetBit < 0 {
-					idxSetBit = i
-				}
-				ast.Inspect(st, func(sn ast.Node) bool {
-					if se, ok := sn.(*ast.SelectorExpr); ok && se.Sel.Name == "tls" && idxTLS < 0 {
-						idxTLS = i
-					}
-					return true
-				})
-			}
-			if idxTLS >= 0 && idxSetBit >= 0 && idxRel >= 0 && idxTLS < idxRel && idxSetBit < idxRel {
-				validSpan = true
-			}
-			return true
-		})
-		if !validSpan {
-			errs = append(errs, "rtPreemptSetSTW must load mp.tls and call rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW) strictly before releasing node.tlsGate")
 		}
 	})
 	return errs

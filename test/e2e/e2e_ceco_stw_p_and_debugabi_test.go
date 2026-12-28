@@ -639,18 +639,15 @@ func currentMID() int32 {
 }
 
 var (
-	foreignHits atomic.Int32
-	g1DoneFlag  atomic.Int32
-	g2SawProc1  atomic.Int32
-	g2Shrunk    atomic.Int32
-	g2NilPObs   atomic.Int32
-	g2Done      chan struct{}
+	foreignRetakeHits atomic.Int32
+	g1DoneFlag        atomic.Int32
+	g2SawProc1        atomic.Int32
+	g2Shrunk          atomic.Int32
+	g2NilPObs         atomic.Int32
+	g2Done            chan struct{}
 )
 
 func runG1() {
-	if currentMID() < 0 && currentProcID() == 0 {
-		foreignHits.Add(1)
-	}
 	runtime.GOMAXPROCS(2)
 	go func() {
 		defer close(g2Done)
@@ -671,7 +668,11 @@ func runG1() {
 	}
 	runtime.GOMAXPROCS(1)
 	g2Shrunk.Store(1)
+	heldBefore := currentMID() < 0 && currentProcID() == 0
 	waitAckC()
+	if heldBefore && currentMID() < 0 && currentProcID() < 0 {
+		foreignRetakeHits.Add(1)
+	}
 	g1DoneFlag.Store(1)
 }
 
@@ -683,7 +684,7 @@ func foreignStepCB() {
 }
 
 func main() {
-	for round := 0; round < 40 && (round < 10 || foreignHits.Load() < 3); round++ {
+	for round := 0; round < 40 && (round < 10 || foreignRetakeHits.Load() < 3); round++ {
 		runtime.GOMAXPROCS(1)
 		resetAckC()
 		g1DoneFlag.Store(0)
@@ -699,8 +700,8 @@ func main() {
 	if g2NilPObs.Load() != 0 {
 		panic("G2 observed nil P after shrink")
 	}
-	if foreignHits.Load() == 0 {
-		panic("foreign stepped child never ran G1 on borrowed proc 0")
+	if foreignRetakeHits.Load() == 0 {
+		panic("foreign stepped child never held borrowed proc 0 across blocking C retake")
 	}
 	if atomic.LoadUint32(&rtDetachedMs) != 0 {
 		panic("rtDetachedMs leaked after foreign M retake")

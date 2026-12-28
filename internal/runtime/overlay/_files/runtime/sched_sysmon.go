@@ -610,7 +610,7 @@ haveStateGo:
 	if mp.id >= 0 && rtMultiM != 0 {
 		rtEnsurePForGo(mp)
 	} else if mp.id < 0 && rtAtomicLoadPtr(&mp.p) == nil {
-		gTLS.p = nil
+		rtAtomicStorePtr(&gTLS.p, nil)
 	}
 	mp.activePanic = nil
 	mp.cbUnwindRoot = nil

@@ -179,7 +179,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 					"if rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\trtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)\n\t\t\t\t\t}\n\t\t\t\t\tbreak\n\t\t\t\t}")
 				return model, f
 			},
-			wantMatch: "rtPreemptSetSTW must load mp.tls and call rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW) strictly before releasing node.tlsGate",
+			wantMatch: "rtPreemptSetSTW must load mp.tls and call rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW) strictly inside node.tlsGate",
 		},
 		{
 			name: "Mutant_PreemptSetSTWClearsInsteadOfSets",
@@ -190,7 +190,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 					"rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)")
 				return model, f
 			},
-			wantMatch: "rtPreemptSetSTW must load mp.tls and call rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW) strictly before releasing node.tlsGate",
+			wantMatch: "rtPreemptSetSTW must load mp.tls and call rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW) strictly inside node.tlsGate",
 		},
 		{
 			name: "Mutant_STWParkOmitsEnsureP",
@@ -289,7 +289,40 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 					"func rtClearMP(mp *mState) *pState {\n\tpp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))")
 				return model, f
 			},
-			wantMatch: "rtClearMP must pin gcExtThreadNode.tlsGate",
+			wantMatch: "rtClearMP must load mp.tls and call rtAtomicStorePtr(&t.p, nil) strictly inside node.tlsGate",
+		},
+		{
+			name: "Mutant_ClearMPReleasesGateBeforeTLSLoad",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"\t\t\t\tif rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\trtAtomicStorePtr(&t.p, nil)\n\t\t\t\t\t}\n\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\tbreak\n\t\t\t\t}",
+					"\t\t\t\tif rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\trtAtomicStorePtr(&t.p, nil)\n\t\t\t\t\t}\n\t\t\t\t\tbreak\n\t\t\t\t}")
+				return model, f
+			},
+			wantMatch: "rtClearMP must load mp.tls and call rtAtomicStorePtr(&t.p, nil) strictly inside node.tlsGate",
+		},
+		{
+			name: "Mutant_PreemptArmMReleasesGateBeforeTLSLoad",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"\t\t\t\t\tif rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\t\trtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)\n\t\t\t\t\t\t}\n\t\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\t\tbreak\n\t\t\t\t\t}",
+					"\t\t\t\t\tif rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\t\trtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)\n\t\t\t\t\t\t}\n\t\t\t\t\t\tbreak\n\t\t\t\t\t}")
+				return model, f
+			},
+			wantMatch: "rtPreemptArmM must load mp.tls and call rtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc) strictly inside node.tlsGate",
+		},
+		{
+			name: "Mutant_PreemptClearMReleasesGateBeforeTLSLoad",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"\t\t\t\t\tif rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\t\trtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)\n\t\t\t\t\t\t}\n\t\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\t\tbreak\n\t\t\t\t\t}",
+					"\t\t\t\t\tif rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\t\trtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)\n\t\t\t\t\t\t}\n\t\t\t\t\t\tbreak\n\t\t\t\t\t}")
+				return model, f
+			},
+			wantMatch: "rtPreemptClearM must load mp.tls and call rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc) strictly inside node.tlsGate",
 		},
 		{
 			name: "Mutant_PreemptClearSTWOmitsForeignTLSGate",
