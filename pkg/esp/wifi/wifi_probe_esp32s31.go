@@ -306,14 +306,8 @@ func DescResetFlag() int32 { return descResetFlag() }
 //go:linkname ppsig6 C.llgo_wifi_ppsig6
 func ppsig6() int32
 
-//go:linkname ppsigClear C.llgo_wifi_ppsig_clear
-func ppsigClear() int32
-
 // PpSig6 reads the pp_post pending-counter byte for signal 6 (RX path).
 func PpSig6() int32 { return ppsig6() }
-
-// PpSigClear zeroes the pp_post pending counters (wedge recovery probe).
-func PpSigClear() { ppsigClear() }
 
 //go:linkname rxpolArm C.llgo_wifi_rxpol_arm
 func rxpolArm(on int32) int32

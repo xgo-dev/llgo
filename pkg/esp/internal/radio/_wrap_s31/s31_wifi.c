@@ -1661,9 +1661,10 @@ int32_t llgo_wifi_kick_timer(void) {
         info = (void *)0;
     }
     /* Bypass the pp task entirely: posting (7, info) merges out almost
-     * always (the blind PpSigClear can drop the pending counter under
-     * an in-flight item, wrapping it to 255 = merge-forever). The timer
-     * processing is what services the TX queues - call it directly. */
+     * always (the pp_sig_cnt byte is 1 while an item is in flight, and a
+     * blind clear of the byte under that item makes the task's decrement
+     * wrap to 255 = merge-forever). The timer processing is what services
+     * the TX queues - call it directly. */
     /* sig8 (not sig7) is the TXQ-service signal: the ppTask dispatch
      * calls tbl[89] = pp_timer_do_process with the item param - the
      * parked-frame retry lives in there. Call it directly. */
@@ -2808,15 +2809,6 @@ int32_t llgo_wifi_ppsig6(void) {
     volatile uint8_t *sig = llgo_pp_sig();
     return sig ? (int32_t)sig[6] : -1;
 }
-int32_t llgo_wifi_ppsig_clear(void) {
-    volatile uint8_t *sig = llgo_pp_sig();
-    if (!sig) return -1;
-    for (int i = 0; i < 36; i++) {
-        sig[i] = 0;
-    }
-    return 0;
-}
-
 int32_t llgo_wifi_txstate_dump(void) {
     extern int ets_printf(const char *, ...);
     extern uint32_t pp_wdev_funcs;   /* 2f07ff48 table ptr */
