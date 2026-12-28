@@ -553,8 +553,18 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		if !idents["rtExtWaiters"] || !calls["rtWakeExtPoller"] {
 			errs = append(errs, "rtWaitForIdlePLoop must check rtExtWaiters and wake external poller via rtWakeExtPoller")
 		}
-		if !calls["rtPWaitPush"] || !calls["rtPWaitRemove"] {
-			errs = append(errs, "rtWaitForIdlePLoop must enqueue and remove mp in strict FIFO rtPWaitRing")
+		if !calls["rtPWaitPush"] || !calls["rtPWaitCanClaim"] || !calls["rtPWaitFinish"] {
+			errs = append(errs, "rtWaitForIdlePLoop must gate P claims via non-barging FIFO rtPWaitCanClaim/rtPWaitPush/rtPWaitFinish")
+		}
+	})
+	checkFunc("rtWakeOnePWaiter", func(idents, sels, calls map[string]bool) {
+		if !idents["rtPWaitGrantM"] || !idents["rtPWaitGrantEpoch"] || !idents["rtPWaitGranted"] {
+			errs = append(errs, "rtWakeOnePWaiter must maintain single wake-to-claim grant rtPWaitGrantM/rtPWaitGrantEpoch/rtPWaitGranted")
+		}
+	})
+	checkFunc("rtAttachP", func(idents, sels, calls map[string]bool) {
+		if !sels["preemptRunSeq"] {
+			errs = append(errs, "rtAttachP must bump mp.preemptRunSeq so 2-step sysmon observes a fresh slice before arming")
 		}
 	})
 	checkFunc("rtReleasePCommonMode", func(idents, sels, calls map[string]bool) {
@@ -562,9 +572,30 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			errs = append(errs, "rtReleasePCommonMode must wake FIFO P-waiters via rtWakeOnePWaiter")
 		}
 	})
+	checkFunc("rtPWaitPush", func(idents, sels, calls map[string]bool) {
+		fn := funcs["rtPWaitPush"]
+		idxLoop, idxCap := -1, -1
+		for i, st := range fn.Body.List {
+			if _, isFor := st.(*ast.ForStmt); isFor && idxLoop < 0 {
+				idxLoop = i
+			}
+			if ifs, isIf := st.(*ast.IfStmt); isIf && idxCap < 0 {
+				ast.Inspect(ifs.Cond, func(n ast.Node) bool {
+					if id, ok := n.(*ast.Ident); ok && id.Name == "rtPWaitRingSize" {
+						idxCap = i
+						return false
+					}
+					return true
+				})
+			}
+		}
+		if idxLoop < 0 || idxCap < 0 || idxLoop >= idxCap {
+			errs = append(errs, "rtPWaitPush must scan existing membership before checking rtPWaitRingSize capacity")
+		}
+	})
 	checkFunc("rtReleasePFairYield", func(idents, sels, calls map[string]bool) {
-		if !idents["rtPReleaseTurn"] || !calls["rtPreemptAnyRunnable"] || !calls["rtWakeP"] || !calls["rtWakeOnePWaiter"] || !calls["rtWorkerHasPendingWake"] {
-			errs = append(errs, "rtReleasePFairYield must alternate rtPReleaseTurn between rtWakeP and FIFO rtWakeOnePWaiter with rtWorkerHasPendingWake cap fallback")
+		if !idents["rtPReleaseTurn"] || !calls["rtPreemptAnyRunnable"] || !calls["rtPollWaiterCount"] || !idents["rtTimerActiveMask"] || !calls["rtNextTimerDeadlinePeekNs"] || !calls["rtWakeP"] || !calls["rtWakeOnePWaiter"] || !calls["rtWorkerHasPendingWake"] {
+			errs = append(errs, "rtReleasePFairYield must alternate rtPReleaseTurn between worker work (runq/netpoll/timers) and FIFO rtWakeOnePWaiter with rtWorkerHasPendingWake cap fallback")
 		}
 	})
 	checkFunc("rtLockedMYield", func(idents, sels, calls map[string]bool) {

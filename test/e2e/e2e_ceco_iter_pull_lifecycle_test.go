@@ -478,4 +478,140 @@ func main() {
 			}
 		}
 	})
+
+	t.Run("fifo_pwaiter_non_barging_abc_replay", func(t *testing.T) {
+		t.Parallel()
+		modDir := t.TempDir()
+		writeTestFile(t, modDir, "go.mod", "module example.com/fifononbarge\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"runtime"
+	"unsafe"
+)
+
+//go:linkname rtPWaitPush runtime.rtPWaitPush
+func rtPWaitPush(mp unsafe.Pointer) (uint32, bool)
+
+//go:linkname rtPWaitCanClaim runtime.rtPWaitCanClaim
+func rtPWaitCanClaim(mp unsafe.Pointer, staleEpoch, staleTicks *uint32) bool
+
+//go:linkname rtPWaitFinish runtime.rtPWaitFinish
+func rtPWaitFinish(mp unsafe.Pointer, chainWake bool)
+
+//go:linkname rtWakeOnePWaiter runtime.rtWakeOnePWaiter
+func rtWakeOnePWaiter()
+
+func main() {
+	runtime.GOMAXPROCS(2)
+	var fakeA, fakeB, fakeC [512]uint64
+	pA := unsafe.Pointer(&fakeA[0])
+	pB := unsafe.Pointer(&fakeB[0])
+	pC := unsafe.Pointer(&fakeC[0])
+
+	if _, ok := rtPWaitPush(pA); !ok {
+		panic("push A failed")
+	}
+	if _, ok := rtPWaitPush(pB); !ok {
+		panic("push B failed")
+	}
+	if _, ok := rtPWaitPush(pC); !ok {
+		panic("push C failed")
+	}
+
+	rtWakeOnePWaiter()
+	var epA, tkA, epB, tkB, epC, tkC uint32
+
+	// Replay C's 250us futex timeout repeatedly while A holds grant: MUST NOT barge.
+	for i := 0; i < 5; i++ {
+		if rtPWaitCanClaim(pC, &epC, &tkC) {
+			panic("C barged ahead of granted A / head B on timeout")
+		}
+	}
+	if rtPWaitCanClaim(pB, &epB, &tkB) {
+		panic("B barged ahead of active grant A on first timeout")
+	}
+	if !rtPWaitCanClaim(pA, &epA, &tkA) {
+		panic("granted A denied claim")
+	}
+	rtPWaitFinish(pA, false)
+
+	rtWakeOnePWaiter()
+	if rtPWaitCanClaim(pC, &epC, &tkC) {
+		panic("C barged ahead of granted B")
+	}
+	if !rtPWaitCanClaim(pB, &epB, &tkB) {
+		panic("granted B denied claim")
+	}
+	rtPWaitFinish(pB, false)
+
+	rtWakeOnePWaiter()
+	if !rtPWaitCanClaim(pC, &epC, &tkC) {
+		panic("granted C denied claim")
+	}
+	rtPWaitFinish(pC, false)
+
+	// Bounded stalled-grant fallback on ring head B across 2 timeouts.
+	if _, ok := rtPWaitPush(pA); !ok {
+		panic("push A2 failed")
+	}
+	if _, ok := rtPWaitPush(pB); !ok {
+		panic("push B2 failed")
+	}
+	rtWakeOnePWaiter()
+	epB, tkB = 0, 0
+	if rtPWaitCanClaim(pB, &epB, &tkB) {
+		panic("B promoted too early on first timeout")
+	}
+	if !rtPWaitCanClaim(pB, &epB, &tkB) {
+		panic("B failed bounded stalled-grant fallback on second timeout")
+	}
+	rtPWaitFinish(pB, false)
+	rtPWaitFinish(pA, false)
+
+	// Full-ring membership check BEFORE capacity rejection + overflow non-barging.
+	var ringBufs [130][512]uint64
+	pushed := 0
+	for i := 0; i < len(ringBufs); i++ {
+		if _, ok := rtPWaitPush(unsafe.Pointer(&ringBufs[i][0])); ok {
+			pushed++
+		} else {
+			break
+		}
+	}
+	if pushed == 0 || pushed >= len(ringBufs) {
+		panic("unexpected ring overflow threshold")
+	}
+	if _, ok := rtPWaitPush(unsafe.Pointer(&ringBufs[0][0])); !ok {
+		panic("already-enqueued M rejected on full ring")
+	}
+	pOver := unsafe.Pointer(&ringBufs[pushed][0])
+	var epO, tkO uint32
+	if rtPWaitCanClaim(pOver, &epO, &tkO) {
+		panic("overflow waiter barged while ring non-empty")
+	}
+	for i := 0; i < pushed; i++ {
+		rtPWaitFinish(unsafe.Pointer(&ringBufs[i][0]), false)
+	}
+	if !rtPWaitCanClaim(pOver, &epO, &tkO) {
+		panic("overflow waiter denied claim after ring drained")
+	}
+
+	println("FIFO_NON_BARGING_ABC_OK")
+}
+`)
+		for _, opt := range []string{"-O0", "-O2"} {
+			binPath, _ := llgoBuild(t, buildOpts{
+				Dir:    modDir,
+				Output: filepath.Join(t.TempDir(), "fifononbarge_"+strings.TrimPrefix(opt, "-")),
+				Opt:    opt,
+				GC:     "precise",
+				Coro:   "stackless",
+			})
+			got := runNativeBinaryBounded(t, binPath, 15*time.Second)
+			if !strings.Contains(got, "FIFO_NON_BARGING_ABC_OK") {
+				t.Fatalf("opt=%s unexpected output: %q", opt, got)
+			}
+		}
+	})
 }

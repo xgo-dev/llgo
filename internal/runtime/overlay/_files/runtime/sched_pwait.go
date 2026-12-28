@@ -4,8 +4,9 @@ package runtime
 
 import "unsafe"
 
-// Fair FIFO P-waiter queue, balanced P-release handoff between queued runq
-// work and waiting Ms, and extended-quota rtLockedMYield.
+// Fair non-barging FIFO P-waiter queue with explicit wake-to-claim grant
+// ownership, balanced P-release handoff between queued runq work and waiting
+// Ms, and extended-quota rtLockedMYield.
 
 const rtPWaitRingSize = rtMaxP * 2
 
@@ -15,6 +16,10 @@ var (
 	rtPWaitHead        uint32
 	rtPWaitTail        uint32
 	rtPWaitCount       uint32
+	rtPWaitGrantM      uintptr // *mState popped & granted P ownership (strictly under rtPWaitLock)
+	rtPWaitGrantEpoch  uint32  // monotonic grant counter (strictly under rtPWaitLock)
+	rtPWaitGranted     uint32  // atomic 0/1 shadow of rtPWaitGrantM != 0 for lock-free fast paths
+	rtPWaitOverflow    uint32  // atomic count of overflow waiters sleeping on rtPIdleSeq
 	rtPReleaseTurn     uint32
 	rtPWorkHandWaiters uint32
 )
@@ -27,6 +32,11 @@ func rtWorkerHasPendingWake() bool {
 		(rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) != 0
 }
 
+// rtPWaitPush enqueues mp at the tail of the FIFO ring (preserving front
+// ownership if mp already holds rtPWaitGrantM, and scanning existing membership
+// BEFORE checking ring capacity so an already-enqueued M retrying after a
+// timeout is never misrouted onto rtPIdleSeq) and returns mp's parkFutex seq.
+//
 //go:nosplit
 //go:nowritebarrierrec
 func rtPWaitPush(mp *mState) (uint32, bool) {
@@ -35,11 +45,12 @@ func rtPWaitPush(mp *mState) (uint32, bool) {
 	}
 	want := uintptr(unsafe.Pointer(mp))
 	rtPWaitLock.lock()
-	cnt := rtAtomicLoadRelaxed32(&rtPWaitCount)
-	if cnt >= rtPWaitRingSize {
+	if rtPWaitGrantM == want {
+		seq := rtAtomicLoad32(&mp.parkFutex)
 		rtPWaitLock.unlock()
-		return 0, false
+		return seq, true
 	}
+	cnt := rtAtomicLoadRelaxed32(&rtPWaitCount)
 	for i := uint32(0); i < cnt; i++ {
 		idx := (rtPWaitHead + i) % rtPWaitRingSize
 		if rtPWaitRing[idx] == want {
@@ -47,6 +58,10 @@ func rtPWaitPush(mp *mState) (uint32, bool) {
 			rtPWaitLock.unlock()
 			return seq, true
 		}
+	}
+	if cnt >= rtPWaitRingSize {
+		rtPWaitLock.unlock()
+		return 0, false
 	}
 	seq := rtAtomicLoad32(&mp.parkFutex)
 	rtPWaitRing[rtPWaitTail] = want
@@ -56,26 +71,74 @@ func rtPWaitPush(mp *mState) (uint32, bool) {
 	return seq, true
 }
 
+// rtPWaitCanClaim enforces strict non-barging FIFO wake-to-claim ownership:
+//   - Returns false while a worker-turn handoff is active (rtPWorkHandWaiters > 0).
+//   - Returns true iff mp holds rtPWaitGrantM, OR (no grant is active and mp is
+//     either the FIFO ring head or the ring is empty).
+//   - A non-head waiter whose 250us futex timeout expires NEVER barges ahead of
+//     rtPWaitGrantM or the ring head.
+//   - Bounded fallback: if the ring head sees an unchanged grant epoch across
+//     >= 2 consecutive 250us timeouts while an idle P remains unclaimed, it
+//     promotes itself to rtPWaitGrantM so an OS-descheduled waiter cannot stall
+//     the queue.
+//
 //go:nosplit
 //go:nowritebarrierrec
-func rtPWaitIsHead(mp *mState) bool {
-	if mp == nil {
+func rtPWaitCanClaim(mp *mState, staleEpoch, staleTicks *uint32) bool {
+	if mp == nil || rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) != 0 {
 		return false
 	}
 	want := uintptr(unsafe.Pointer(mp))
 	rtPWaitLock.lock()
-	isHead := rtAtomicLoadRelaxed32(&rtPWaitCount) > 0 && rtPWaitRing[rtPWaitHead] == want
+	grant := rtPWaitGrantM
+	if grant == want {
+		rtPWaitLock.unlock()
+		return true
+	}
+	cnt := rtAtomicLoadRelaxed32(&rtPWaitCount)
+	if grant == 0 {
+		allowed := cnt == 0 || rtPWaitRing[rtPWaitHead] == want
+		rtPWaitLock.unlock()
+		return allowed
+	}
+	if cnt > 0 && rtPWaitRing[rtPWaitHead] == want && staleEpoch != nil && staleTicks != nil && rtHasIdleP() {
+		ep := rtPWaitGrantEpoch
+		if *staleTicks > 0 && *staleEpoch == ep {
+			*staleTicks++
+			if *staleTicks >= 2 {
+				rtPWaitRing[rtPWaitHead] = 0
+				rtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize
+				rtAtomicStoreRelaxed32(&rtPWaitCount, cnt-1)
+				rtPWaitGrantM = want
+				rtPWaitGrantEpoch++
+				rtAtomicStoreRelaxed32(&rtPWaitGranted, 1)
+				*staleTicks = 0
+				rtPWaitLock.unlock()
+				return true
+			}
+		} else {
+			*staleEpoch = ep
+			*staleTicks = 1
+		}
+	} else if staleTicks != nil {
+		*staleTicks = 0
+	}
 	rtPWaitLock.unlock()
-	return isHead
+	return false
 }
 
+// rtPWaitFinish removes mp from rtPWaitRing, releases rtPWaitGrantM if held by
+// mp, and (when chainWake is true and another idle P remains) immediately
+// grants and wakes the next FIFO head for multi-P progress.
+//
 //go:nosplit
 //go:nowritebarrierrec
-func rtPWaitRemove(mp *mState) {
+func rtPWaitFinish(mp *mState, chainWake bool) {
 	if mp == nil {
 		return
 	}
 	want := uintptr(unsafe.Pointer(mp))
+	var nextRaw uintptr
 	rtPWaitLock.lock()
 	cnt := rtAtomicLoadRelaxed32(&rtPWaitCount)
 	for i := uint32(0); i < cnt; i++ {
@@ -93,23 +156,74 @@ func rtPWaitRemove(mp *mState) {
 			break
 		}
 	}
+	if rtPWaitGrantM == want {
+		rtPWaitGrantM = 0
+		rtAtomicStoreRelaxed32(&rtPWaitGranted, 0)
+	}
+	wakeOverflow := false
+	if chainWake && rtPWaitGrantM == 0 && rtHasIdleP() {
+		if cnt > 0 {
+			nextRaw = rtPWaitRing[rtPWaitHead]
+			rtPWaitRing[rtPWaitHead] = 0
+			rtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize
+			cnt--
+			rtAtomicStoreRelaxed32(&rtPWaitCount, cnt)
+			rtPWaitGrantM = nextRaw
+			rtPWaitGrantEpoch++
+			rtAtomicStoreRelaxed32(&rtPWaitGranted, 1)
+		} else if rtAtomicLoadSeq32(&rtPWaiters) > 1 {
+			wakeOverflow = true
+		}
+	}
+	if cnt < rtPWaitRingSize && rtAtomicLoadRelaxed32(&rtPWaitOverflow) > 0 {
+		wakeOverflow = true
+	}
 	rtPWaitLock.unlock()
+	if nextRaw != 0 {
+		target := (*mState)(unsafe.Pointer(nextRaw))
+		rtAtomicXadd32(&target.parkFutex, 1)
+		if rtSchedStatsOn {
+			rtSchedStatIncFutexWake()
+		}
+		osFutexWake(&target.parkFutex, 1)
+	}
+	if wakeOverflow {
+		rtAtomicXadd32(&rtPIdleSeq, 1)
+		if rtSchedStatsOn {
+			rtSchedStatIncFutexWake()
+		}
+		osFutexWake(&rtPIdleSeq, 1)
+	}
 }
 
-// rtWakeOnePWaiter pops the oldest waiter from the FIFO rtPWaitRing and wakes
-// its per-M parkFutex, falling back to rtPIdleSeq for overflow waiters.
+// rtWakeOnePWaiter grants P ownership to the oldest waiter in the FIFO ring
+// (or re-wakes an already-granted rtPWaitGrantM) and wakes its per-M parkFutex,
+// admitting an overflow waiter whenever a ring slot opens and falling back to
+// rtPIdleSeq when the ring is empty.
 //
 //go:nosplit
 //go:nowritebarrierrec
 func rtWakeOnePWaiter() {
 	var raw uintptr
+	admitOverflow := false
 	rtPWaitLock.lock()
-	cnt := rtAtomicLoadRelaxed32(&rtPWaitCount)
-	if cnt > 0 {
-		raw = rtPWaitRing[rtPWaitHead]
-		rtPWaitRing[rtPWaitHead] = 0
-		rtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize
-		rtAtomicStoreRelaxed32(&rtPWaitCount, cnt-1)
+	if rtPWaitGrantM != 0 {
+		raw = rtPWaitGrantM
+	} else {
+		cnt := rtAtomicLoadRelaxed32(&rtPWaitCount)
+		if cnt > 0 {
+			raw = rtPWaitRing[rtPWaitHead]
+			rtPWaitRing[rtPWaitHead] = 0
+			rtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize
+			cnt--
+			rtAtomicStoreRelaxed32(&rtPWaitCount, cnt)
+			rtPWaitGrantM = raw
+			rtPWaitGrantEpoch++
+			rtAtomicStoreRelaxed32(&rtPWaitGranted, 1)
+			if cnt < rtPWaitRingSize && rtAtomicLoadRelaxed32(&rtPWaitOverflow) > 0 {
+				admitOverflow = true
+			}
+		}
 	}
 	rtPWaitLock.unlock()
 	if raw != 0 {
@@ -119,6 +233,13 @@ func rtWakeOnePWaiter() {
 			rtSchedStatIncFutexWake()
 		}
 		osFutexWake(&target.parkFutex, 1)
+		if admitOverflow {
+			rtAtomicXadd32(&rtPIdleSeq, 1)
+			if rtSchedStatsOn {
+				rtSchedStatIncFutexWake()
+			}
+			osFutexWake(&rtPIdleSeq, 1)
+		}
 		return
 	}
 	rtAtomicXadd32(&rtPIdleSeq, 1)
@@ -129,8 +250,9 @@ func rtWakeOnePWaiter() {
 }
 
 // rtReleasePFairYield releases pp during rtLockedMYield and alternates turns
-// fairly between queued runq work (idle/spawned workers) and FIFO rtPWaiters,
-// falling back immediately to FIFO rtPWaiters if worker spawning hits cap.
+// fairly between worker work (queued runq, unpolled netpoll, or due/unpolled
+// timers) and FIFO rtPWaiters, falling back immediately to FIFO rtPWaiters if
+// worker spawning hits cap.
 //
 //go:nosplit
 //go:nowritebarrier
@@ -144,13 +266,23 @@ func rtReleasePFairYield(mp *mState, pp *pState) bool {
 	}
 	rtAtomicFence()
 	hasWaiters := rtAtomicLoadSeq32(&rtPWaiters) > 0
-	hasRunq := rtPreemptAnyRunnable()
+	hasWorkerWork := rtPreemptAnyRunnable()
+	if !hasWorkerWork && rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
+		hasWorkerWork = true
+	}
+	if !hasWorkerWork && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
+		if next := rtNextTimerDeadlinePeekNs(); next > 0 && next <= osNanotime() {
+			hasWorkerWork = true
+		} else if rtAtomicLoadSeq32(&rtTimedParkers) == 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
+			hasWorkerWork = true
+		}
+	}
 	chooseWorker := false
-	if hasRunq && hasWaiters {
+	if hasWorkerWork && hasWaiters {
 		turn := rtAtomicXadd32(&rtPReleaseTurn, 1)
 		chooseWorker = (turn & 1) == 1
 	} else {
-		chooseWorker = hasRunq
+		chooseWorker = hasWorkerWork
 	}
 	if chooseWorker {
 		mainWasParked := rtAtomicLoadSeq32(&rtMainParked) != 0
@@ -201,8 +333,8 @@ func rtTryYieldPForWaiter(mp *mState) bool {
 	return true
 }
 
-// rtWaitForIdlePLoop blocks in mCStateIdle in strict FIFO order until a valid
-// P (< GOMAXPROCS) is reserved.
+// rtWaitForIdlePLoop blocks in mCStateIdle in strict non-barging FIFO order
+// until a valid P (< GOMAXPROCS) is reserved.
 //
 //go:nosplit
 func rtWaitForIdlePLoop(prefer *pState) *pState {
@@ -216,27 +348,29 @@ func rtWaitForIdlePLoop(prefer *pState) *pState {
 	}
 	mp := gTLS.m
 	queued := false
+	var staleEpoch, staleTicks uint32
 	var got *pState
 	for spins := 0; ; spins++ {
 		seq := rtAtomicLoad32(&rtPIdleSeq)
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-			if queued {
-				rtPWaitRemove(mp)
-				queued = false
-			}
+			rtPWaitFinish(mp, false)
+			queued = false
+			staleTicks = 0
 			stwSeq := rtAtomicLoad32(&gcSTWSeq)
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 				gcSTWWait(stwSeq)
 			}
 			continue
 		}
-		if rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) == 0 && (queued || rtAtomicLoadRelaxed32(&rtPWaitCount) == 0) {
+		if rtPWaitCanClaim(mp, &staleEpoch, &staleTicks) {
 			got = rtAcquireIdleP(prefer)
 			if got != nil {
 				break
 			}
 		}
-		if !queued && spins < 16 && rtAtomicLoadRelaxed32(&rtPWaitCount) == 0 &&
+		if !queued && spins < 16 &&
+			rtAtomicLoadRelaxed32(&rtPWaitCount) == 0 &&
+			rtAtomicLoadRelaxed32(&rtPWaitGranted) == 0 &&
 			rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) == 0 {
 			rtProcPause()
 			continue
@@ -244,19 +378,19 @@ func rtWaitForIdlePLoop(prefer *pState) *pState {
 		rtEnsurePYieldTicket()
 		if pseq, ok := rtPWaitPush(mp); ok {
 			queued = true
-			if rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) == 0 && rtPWaitIsHead(mp) {
+			if rtPWaitCanClaim(mp, nil, nil) {
 				if got = rtAcquireIdleP(prefer); got != nil {
 					break
 				}
 			}
 			osFutexWait(&mp.parkFutex, pseq, 250_000)
 		} else {
+			rtAtomicXadd32(&rtPWaitOverflow, 1)
 			osFutexWait(&rtPIdleSeq, seq, 250_000)
+			rtAtomicXadd32(&rtPWaitOverflow, -1)
 		}
 	}
-	if queued {
-		rtPWaitRemove(mp)
-	}
+	rtPWaitFinish(mp, true)
 	rtAtomicXadd32(&rtPWaiters, -1)
 	rtTrimPYieldTickets()
 	rtAtomicXadd32(&rtPWaitersSeq, 1)
@@ -271,7 +405,7 @@ func rtWaitForIdlePLoop(prefer *pState) *pState {
 // Keeps rtLockedMs held across the entire yield + P reacquisition window so
 // rtSpawnWorkerMIfAllowed always has quota for replacement workers, alternates
 // turns fairly between queued runq work and FIFO rtPWaiters, and resets mp's
-// preemption quantum upon reacquiring P.
+// preemption state upon reacquiring P.
 //
 //go:noinline
 //go:nosplit
@@ -317,7 +451,7 @@ func rtLockedMYield(mp *mState) {
 	if counted {
 		rtAtomicXadd32(&rtLockedMs, -1)
 	}
-	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, mp.preemptRunSeq+1)
+	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, rtAtomicLoadRelaxed32(&mp.preemptRunSeq)+1)
 	rtPreemptClearM(mp)
 	mp.activePanic = prevPanic
 }

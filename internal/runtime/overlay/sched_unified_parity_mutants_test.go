@@ -423,7 +423,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "preempt.go",
-					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
+					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\tif rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {\n\t\t\t\tnetpollPoll(0)\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
 					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\trtLockedMYield(mp)\n\t\t}\n\t\treturn\n\t}")
 				return model, f
 			},
@@ -434,8 +434,8 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "preempt.go",
-					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
-					"\tif gp.isCoro {\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}")
+					"\tif gp.isCoro {\n\t\tif rtMultiM == 0 && osSupportsThreads() {\n\t\t\trtEnableMultiMForce()\n\t\t}\n\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\tif rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {\n\t\t\t\tnetpollPoll(0)\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
+					"\tif gp.isCoro {\n\t\tif rtMultiM != 0 {\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}")
 				return model, f
 			},
 			wantMatch: "preemptPoll must promote multi-M via rtEnableMultiMForce",
@@ -445,7 +445,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "preempt.go",
-					"\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
+					"\t\tif rtMultiM != 0 {\n\t\t\tif rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\t\t\trtTimersPoll(osNanotime())\n\t\t\t}\n\t\t\tif rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {\n\t\t\t\tnetpollPoll(0)\n\t\t\t}\n\t\t\trtLockedMYield(mp)\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tif rtPollWaiterCount() > 0 || rtTimerCount() > 0 {\n\t\t\t\tmp.schedPollTicks |= 63\n\t\t\t}\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}",
 					"\t\tif rtMultiM != 0 {\n\t\t\tif rtTryYieldPForWaiter(mp) {\n\t\t\t\trtEnsurePForGo(mp)\n\t\t\t} else {\n\t\t\t\trtLockedMYield(mp)\n\t\t\t}\n\t\t} else if mp.preemptStepDepth < 1 && mp.completedRetSize == 0 {\n\t\t\tmp.preemptStepDepth++\n\t\t\trtScheduleStep(false)\n\t\t\tmp.preemptStepDepth--\n\t\t}\n\t\treturn\n\t}")
 				return model, f
 			},
@@ -490,6 +490,64 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 				return model, f
 			},
 			wantMatch: "rtReleasePCommonMode must wake FIFO P-waiters via rtWakeOnePWaiter",
+		},
+		{
+			name: "Mutant_WaitIdlePOmitsNonBargingCanClaim",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pwait.go",
+					"\t\tif rtPWaitCanClaim(mp, &staleEpoch, &staleTicks) {",
+					"\t\tif queued || rtAtomicLoadRelaxed32(&rtPWaitCount) == 0 {")
+				replaceOnce(t, f, "sched_pwait.go",
+					"\t\t\tif rtPWaitCanClaim(mp, nil, nil) {",
+					"\t\t\tif true {")
+				return model, f
+			},
+			wantMatch: "rtWaitForIdlePLoop must gate P claims via non-barging FIFO rtPWaitCanClaim",
+		},
+		{
+			name: "Mutant_WakeOnePWaiterOmitsGrantM",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pwait.go",
+					"\tif rtPWaitGrantM != 0 {\n\t\traw = rtPWaitGrantM\n\t} else {\n\t\tcnt := rtAtomicLoadRelaxed32(&rtPWaitCount)\n\t\tif cnt > 0 {\n\t\t\traw = rtPWaitRing[rtPWaitHead]\n\t\t\trtPWaitRing[rtPWaitHead] = 0\n\t\t\trtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize\n\t\t\tcnt--\n\t\t\trtAtomicStoreRelaxed32(&rtPWaitCount, cnt)\n\t\t\trtPWaitGrantM = raw\n\t\t\trtPWaitGrantEpoch++\n\t\t\trtAtomicStoreRelaxed32(&rtPWaitGranted, 1)\n\t\t\tif cnt < rtPWaitRingSize && rtAtomicLoadRelaxed32(&rtPWaitOverflow) > 0 {\n\t\t\t\tadmitOverflow = true\n\t\t\t}\n\t\t}\n\t}",
+					"\tcnt := rtAtomicLoadRelaxed32(&rtPWaitCount)\n\tif cnt > 0 {\n\t\traw = rtPWaitRing[rtPWaitHead]\n\t\trtPWaitRing[rtPWaitHead] = 0\n\t\trtPWaitHead = (rtPWaitHead + 1) % rtPWaitRingSize\n\t\trtAtomicStoreRelaxed32(&rtPWaitCount, cnt-1)\n\t}")
+				return model, f
+			},
+			wantMatch: "rtWakeOnePWaiter must maintain single wake-to-claim grant rtPWaitGrantM",
+		},
+		{
+			name: "Mutant_AttachPOmitsPreemptRunSeqBump",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_p.go",
+					"\trtAtomicStoreRelaxed32(&mp.preemptRunSeq, rtAtomicLoadRelaxed32(&mp.preemptRunSeq)+1)\n",
+					"")
+				return model, f
+			},
+			wantMatch: "rtAttachP must bump mp.preemptRunSeq",
+		},
+		{
+			name: "Mutant_PWaitPushRejectsFullBeforeMembershipScan",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pwait.go",
+					"\tcnt := rtAtomicLoadRelaxed32(&rtPWaitCount)\n\tfor i := uint32(0); i < cnt; i++ {\n\t\tidx := (rtPWaitHead + i) % rtPWaitRingSize\n\t\tif rtPWaitRing[idx] == want {\n\t\t\tseq := rtAtomicLoad32(&mp.parkFutex)\n\t\t\trtPWaitLock.unlock()\n\t\t\treturn seq, true\n\t\t}\n\t}\n\tif cnt >= rtPWaitRingSize {\n\t\trtPWaitLock.unlock()\n\t\treturn 0, false\n\t}",
+					"\tcnt := rtAtomicLoadRelaxed32(&rtPWaitCount)\n\tif cnt >= rtPWaitRingSize {\n\t\trtPWaitLock.unlock()\n\t\treturn 0, false\n\t}\n\tfor i := uint32(0); i < cnt; i++ {\n\t\tidx := (rtPWaitHead + i) % rtPWaitRingSize\n\t\tif rtPWaitRing[idx] == want {\n\t\t\tseq := rtAtomicLoad32(&mp.parkFutex)\n\t\t\trtPWaitLock.unlock()\n\t\t\treturn seq, true\n\t\t}\n\t}")
+				return model, f
+			},
+			wantMatch: "rtPWaitPush must scan existing membership before checking rtPWaitRingSize capacity",
+		},
+		{
+			name: "Mutant_ReleasePFairYieldIgnoresTimerNetpoll",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_pwait.go",
+					"\tif !hasWorkerWork && rtPollWaiterCount() > 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {\n\t\thasWorkerWork = true\n\t}\n\tif !hasWorkerWork && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {\n\t\tif next := rtNextTimerDeadlinePeekNs(); next > 0 && next <= osNanotime() {\n\t\t\thasWorkerWork = true\n\t\t} else if rtAtomicLoadSeq32(&rtTimedParkers) == 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {\n\t\t\thasWorkerWork = true\n\t\t}\n\t}",
+					"")
+				return model, f
+			},
+			wantMatch: "rtReleasePFairYield must alternate rtPReleaseTurn between worker work (runq/netpoll/timers)",
 		},
 		{
 			name: "Mutant_CoroLogicalRootUsesLoop",

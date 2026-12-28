@@ -229,6 +229,7 @@ func rtAttachP(mp *mState, pp *pState) {
 	mp.oldP = unsafe.Pointer(pp)
 	rtAtomicStorePtr(&pp.m, unsafe.Pointer(mp))
 	rtSetMP(mp, pp)
+	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, rtAtomicLoadRelaxed32(&mp.preemptRunSeq)+1)
 }
 
 // rtReleasePCommonMode releases pp to idle, drains retired Ps (id >= GOMAXPROCS)
@@ -374,6 +375,7 @@ func rtReacquirePFromSyscall(mp *mState) {
 		}
 		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
 			rtAtomicLoadRelaxed32(&rtPWaitCount) == 0 &&
+			rtAtomicLoadRelaxed32(&rtPWaitGranted) == 0 &&
 			rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) == 0 {
 			if pp := rtAcquireIdleP((*pState)(mp.oldP)); pp != nil {
 				// Keep mp.p == nil (pp reserved in rtRunningPMask) until

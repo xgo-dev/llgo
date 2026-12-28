@@ -163,6 +163,7 @@ void short_c_sleep_us(int us) { usleep((useconds_t)us); }
 
 import (
 	"iter"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -273,9 +274,58 @@ func testShrink4To1WithSpinningProducersAndBlockingC() {
 	}
 }
 
+func testLockedSpinnersTimerAndNetpoll() {
+	runtime.GOMAXPROCS(1)
+	// Exact Codex repro: 2 LockOSThread() spinners on GOMAXPROCS(1) must NOT
+	// starve main's time.Sleep(100ms) or a netpoll pipe reader.
+	var stop atomic.Bool
+	var ready atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			ready.Add(1)
+			for !stop.Load() {
+			}
+		}()
+	}
+	for ready.Load() < 2 {
+		runtime.Gosched()
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		panic(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+	pipeDone := make(chan struct{})
+	go func() {
+		defer close(pipeDone)
+		var buf [1]byte
+		if n, rerr := pr.Read(buf[:]); rerr != nil || n != 1 || buf[0] != 'X' {
+			panic("pipe read failed under locked spinners")
+		}
+	}()
+	start := time.Now()
+	time.Sleep(100 * time.Millisecond)
+	if _, werr := pw.Write([]byte{'X'}); werr != nil {
+		panic(werr)
+	}
+	<-pipeDone
+	stop.Store(true)
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		panic("locked spinners starved timer/netpoll")
+	}
+}
+
 func main() {
 	debug.SetGCPercent(1)
 	testReverseWaiterStarvation()
+	testLockedSpinnersTimerAndNetpoll()
 	testShrink4To1WithSpinningProducersAndBlockingC()
 	println("FAIR_CONTENTION_SHRINK_OK")
 }

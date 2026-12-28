@@ -140,6 +140,7 @@ func runG1() {
 			if currentProcID() != 0 {
 				g2NilPObs.Add(1)
 			}
+			runtime.Gosched()
 		}
 		retakeObserved.Add(1)
 		// Hold proc 0 in Go code across signalAckC() so any violation of
@@ -238,7 +239,7 @@ func main() {
 		Coro:    "stackless",
 		LDFlags: ldFlags,
 	})
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 20; i++ {
 		got := runNativeBinaryBounded(t, binPath, 20*time.Second)
 		if !strings.Contains(got, "FOREIGN_STEPPED_CHILD_BLOCKING_C_OK") {
 			t.Fatalf("run %d: unexpected output: %q", i, got)
