@@ -101,8 +101,6 @@ func rtFreeCoroChain(frame unsafe.Pointer) { _ = frame }
 var (
 	rtCoroRunInitialPC uintptr
 	rtCoroRunResumePC  uintptr
-	rtCallCoroFnPC     uintptr
-	rtCallResumePC     uintptr
 )
 
 //go:nosplit

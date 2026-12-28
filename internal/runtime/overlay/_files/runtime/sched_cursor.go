@@ -453,8 +453,6 @@ var (
 	rtGoexitDeferResumePC    uintptr
 	rtCoroRunInitialPC       uintptr
 	rtCoroRunResumePC        uintptr
-	rtCallCoroFnPC           uintptr
-	rtCallResumePC           uintptr
 	rtLeafYieldResumePC      uintptr
 	rtLeafSemaResumePC       uintptr
 	rtLeafSelectResumePC     uintptr
@@ -477,14 +475,6 @@ func rtInitCursorTrampolines() {
 	fnCoroRes := rtCoroRunResume
 	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCoroRes)); fv != nil {
 		rtCoroRunResumePC = *(*uintptr)(fv)
-	}
-	fnCallCoro := rtCallCoroFn
-	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCallCoro)); fv != nil {
-		rtCallCoroFnPC = *(*uintptr)(fv)
-	}
-	fnCallRes := rtCallResume
-	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCallRes)); fv != nil {
-		rtCallResumePC = *(*uintptr)(fv)
 	}
 	rtLeafYieldResumePC = rtResumeCodePtr(leafYieldResume)
 	rtLeafChanNilResumePC = rtResumeCodePtr(leafChanNilResume)
@@ -524,23 +514,25 @@ func leafCoroSwitchResume(tls, frame, retOut unsafe.Pointer) int32 {
 	return coroDone
 }
 
-// rtCoroRunInitial runs an iter.Pull producer entry function inside an
-// independent EH catch boundary so producer runtime.Goexit() (and any defer
-// panic carrying goexitCarry after iter.Pull's recover) terminates only c.gp
-// without escaping past coroswitch into the consumer.
+// rtCoroRunInitial runs an iter.Pull producer entry function directly inside an
+// independent EH catch boundary (zero intermediate bridge frame at -O0/-O2) so
+// producer runtime.Goexit() terminates only c.gp and Callers/Caller stops
+// exactly at rtCoroRunInitialPC under every optimization and symbol mode.
 //
 //go:noinline
 //go:nosplit
 //go:nowritebarrier
 func rtCoroRunInitial(c *coro) {
 	defer ehCatchGoexit()
-	rtCallCoroFn(c.fn, c)
+	if fn := c.fn; fn != nil {
+		fn(c)
+	}
 }
 
-// rtCoroRunResume resumes a yielded iter.Pull producer root frame inside an
-// independent EH catch boundary. Uses mp.scratchResumeStatus instead of a
-// return value so defer does not heap-allocate an unrooted return cell inside
-// //go:nosplit.
+// rtCoroRunResume resumes a yielded iter.Pull producer root frame directly
+// inside an independent EH catch boundary (zero rtCallResume bridge frame at
+// -O0/-O2). Uses mp.scratchResumeStatus instead of a return value so defer does
+// not heap-allocate an unrooted return cell inside //go:nosplit.
 //
 //go:noinline
 //go:nosplit
@@ -548,8 +540,14 @@ func rtCoroRunInitial(c *coro) {
 func rtCoroRunResume(mp *mState, t *tlsState, gp *g) {
 	mp.scratchResumeStatus = coroDone
 	defer ehCatchGoexit()
-	hdr := (*coroFrameHeader)(gp.rootFrame)
-	mp.scratchResumeStatus = rtCallResume(hdr.resume, unsafe.Pointer(t), gp.rootFrame, nil)
+	root := gp.rootFrame
+	hdr := (*coroFrameHeader)(root)
+	if hdr.resume == 0 {
+		return
+	}
+	fvp := unsafe.Pointer(&hdr.resume)
+	f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32)(unsafe.Pointer(&fvp))
+	mp.scratchResumeStatus = f(unsafe.Pointer(t), root, nil)
 }
 
 //go:nosplit

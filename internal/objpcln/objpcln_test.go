@@ -75,6 +75,9 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 		if meta.flags&FlagWrapper == 0 {
 			t.Fatalf("%s flags = %#x, want FlagWrapper set", sym, meta.flags)
 		}
+		if strings.HasSuffix(sym, "$resume") && meta.flags&FlagSkip == 0 {
+			t.Fatalf("%s flags = %#x, want FlagSkip set for single-body resume trampoline", sym, meta.flags)
+		}
 	}
 	for _, sym := range []string{"_(*example.com/pkg.Wrap).UserMethod", "_(*example.com/pkg.Wrap).UserMethod$func1", "_example.com/pkg.DualBody$resume"} {
 		meta, ok := m[sym]
@@ -83,6 +86,9 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 		}
 		if meta.flags&FlagWrapper != 0 {
 			t.Fatalf("%s flags = %#x, want FlagWrapper clear", sym, meta.flags)
+		}
+		if meta.flags&FlagSkip != 0 {
+			t.Fatalf("%s flags = %#x, want FlagSkip clear", sym, meta.flags)
 		}
 	}
 }

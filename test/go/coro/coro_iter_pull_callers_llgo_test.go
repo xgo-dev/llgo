@@ -7,12 +7,13 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 //go:noinline
-func captureRawCallersAndSkip() (callersN, callerSkipN int, names []string) {
-	var pcs [32]uintptr
-	callersN = runtime.Callers(1, pcs[:])
+func captureRawCallersAndSkip(maxFrames int) (callersN, callerSkipN int, names []string) {
+	pcs := make([]uintptr, maxFrames)
+	callersN = runtime.Callers(1, pcs)
 	frames := runtime.CallersFrames(pcs[:callersN])
 	for {
 		fr, more := frames.Next()
@@ -21,7 +22,7 @@ func captureRawCallersAndSkip() (callersN, callerSkipN int, names []string) {
 			break
 		}
 	}
-	for skip := 0; skip < 32; skip++ {
+	for skip := 0; skip < maxFrames; skip++ {
 		if _, _, _, ok := runtime.Caller(skip); !ok {
 			break
 		}
@@ -31,27 +32,59 @@ func captureRawCallersAndSkip() (callersN, callerSkipN int, names []string) {
 }
 
 //go:noinline
-func makeSingleYieldParityProducer(v1 int, preC, preS, postC, postS *int) iter.Seq[int] {
+func recurseAndCapture(depth, maxFrames int) (int, int, []string) {
+	if depth <= 0 {
+		c, s, n := captureRawCallersAndSkip(maxFrames)
+		runtime.KeepAlive(depth)
+		return c, s, n
+	}
+	c, s, n := recurseAndCapture(depth-1, maxFrames)
+	// Prevent tail-call optimization so every recursive frame stays on stack.
+	runtime.KeepAlive(depth)
+	return c, s, n
+}
+
+//go:noinline
+func checkCallerBoundaryLeaf(lastSkip int) (okLast, okPast bool) {
+	_, _, _, okLast = runtime.Caller(lastSkip)
+	_, _, _, okPast = runtime.Caller(lastSkip + 1)
+	return okLast, okPast
+}
+
+//go:noinline
+func recurseAndCheckBoundary(depth, lastSkip int) (bool, bool) {
+	if depth <= 0 {
+		okLast, okPast := checkCallerBoundaryLeaf(lastSkip)
+		runtime.KeepAlive(depth)
+		return okLast, okPast
+	}
+	okLast, okPast := recurseAndCheckBoundary(depth-1, lastSkip)
+	runtime.KeepAlive(depth)
+	return okLast, okPast
+}
+
+//go:noinline
+func makeSingleYieldParityProducer(v1, depth, maxFrames int, preC, preS, postC, postS *int) iter.Seq[int] {
 	return func(yield func(int) bool) {
-		*preC, *preS, _ = captureRawCallersAndSkip()
+		*preC, *preS, _ = recurseAndCapture(depth, maxFrames)
 		if !yield(v1) {
 			return
 		}
-		*postC, *postS, _ = captureRawCallersAndSkip()
+		*postC, *postS, _ = recurseAndCapture(depth, maxFrames)
 	}
 }
 
 //go:noinline
-func makeDeferStopProducer(v1, v2 int, preC, preS, postC, postS, stopC, stopS *int) iter.Seq[int] {
+func makeDeferStopProducer(v1, v2 int, preC, preS, postC, postS, stopC, stopS *int, postNames *[]string) iter.Seq[int] {
 	return func(yield func(int) bool) {
 		defer func() {
-			*stopC, *stopS, _ = captureRawCallersAndSkip()
+			*stopC, *stopS, _ = captureRawCallersAndSkip(32)
 		}()
-		*preC, *preS, _ = captureRawCallersAndSkip()
+		*preC, *preS, _ = captureRawCallersAndSkip(32)
 		if !yield(v1) {
 			return
 		}
-		*postC, *postS, _ = captureRawCallersAndSkip()
+		*postC, *postS, *postNames = captureRawCallersAndSkip(32)
 		if !yield(v2) {
 			return
 		}
@@ -73,22 +106,22 @@ func hasFramePastRtCallRawFn1(names []string) bool {
 	return false
 }
 
-// TestCoroIterPullCallersLLGoParityAndNoTruncation verifies two LLGo-specific
-// guarantees across default, -pclntab=none, and stripped -pclntab=none builds:
-//  1. Pre-yield (initial) and post-yield (resumed) iter.Pull producers return
-//     the exact same PC count for both Callers and Caller(skip) (zero leaked
-//     rtCallResume / rtCallCoroFn bridge PCs), and stop-defer adds exactly +1
-//     above post-yield.
+// TestCoroIterPullCallersLLGoParityAndNoTruncation verifies LLGo-specific
+// Callers/Caller guarantees across default, -pclntab=none, and stripped builds:
+//  1. Pre-yield (initial) and post-yield (resumed) iter.Pull producers match
+//     PC counts cleanly (including across the rtSmallUnwindFrames lookahead
+//     boundary and single-body 2-yield-with-defer producers with zero duplicate
+//     wrapper frames).
 //  2. Ordinary non-iter.Pull goroutines walk past runtime.rtCallRawFn1 without
 //     premature truncation from compact-unwind entry aliasing.
 func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 	t.Run("PreYieldPostYieldAndStopDeferParity", func(t *testing.T) {
-		directC, _, _ := captureRawCallersAndSkip()
+		directC, _, _ := captureRawCallersAndSkip(32)
 
 		// 1. Single-yield producer (dual-body $resume): pre and post MUST match
 		// exact PC count 1:1 across default, -pclntab=none, and stripped builds.
 		var sPreC, sPreS, sPostC, sPostS int
-		sNext, sStop := iter.Pull(makeSingleYieldParityProducer(1, &sPreC, &sPreS, &sPostC, &sPostS))
+		sNext, sStop := iter.Pull(makeSingleYieldParityProducer(1, 0, 32, &sPreC, &sPreS, &sPostC, &sPostS))
 		if v, ok := consumerMarkerStep(sNext); !ok || v != 1 {
 			t.Fatalf("single-yield next 1 = (%d,%v), want (1,true)", v, ok)
 		}
@@ -97,9 +130,8 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 		}
 		consumerMarkerStop(sStop)
 
-		// Nested single-yield iter.Pull: inner pre and post MUST match single-yield.
 		var nsPreC, nsPreS, nsPostC, nsPostS int
-		nInner := makeSingleYieldParityProducer(10, &nsPreC, &nsPreS, &nsPostC, &nsPostS)
+		nInner := makeSingleYieldParityProducer(10, 0, 32, &nsPreC, &nsPreS, &nsPostC, &nsPostS)
 		nOuter := func(yield func(int) bool) {
 			innerNext, innerStop := iter.Pull(nInner)
 			defer innerStop()
@@ -114,10 +146,12 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 		}
 		consumerMarkerStop(nsStop)
 
-		// 2. Two-yield producer with stop-triggered defer: stop adds +1 over post
-		// (zero leaked rtCallResume bridge PCs) and matches nested producer.
+		// 2. Two-yield producer with stop-triggered defer (single-body):
+		// FlagSkip on single-body $resume eliminates duplicate producer frames
+		// so pre == post and stop == post + 1 whenever PCLN or symbols exist.
 		var preC, preS, postC, postS, stopC, stopS int
-		next, stop := iter.Pull(makeDeferStopProducer(1, 2, &preC, &preS, &postC, &postS, &stopC, &stopS))
+		var postNames []string
+		next, stop := iter.Pull(makeDeferStopProducer(1, 2, &preC, &preS, &postC, &postS, &stopC, &stopS, &postNames))
 		if v, ok := consumerMarkerStep(next); !ok || v != 1 {
 			t.Fatalf("first next = (%d,%v), want (1,true)", v, ok)
 		}
@@ -127,7 +161,8 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 		consumerMarkerStop(stop)
 
 		var nPreC, nPreS, nPostC, nPostS, nStopC, nStopS int
-		innerSeq := makeDeferStopProducer(10, 20, &nPreC, &nPreS, &nPostC, &nPostS, &nStopC, &nStopS)
+		var nPostNames []string
+		innerSeq := makeDeferStopProducer(10, 20, &nPreC, &nPreS, &nPostC, &nPostS, &nStopC, &nStopS, &nPostNames)
 		outerSeq := func(yield func(int) bool) {
 			innerNext, innerStop := iter.Pull(innerSeq)
 			defer innerStop()
@@ -147,12 +182,25 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 			preC, preS, postC, postS, stopC, stopS, nPreC, nPostC, nStopC, directC)
 
 		if sPreC == 0 || sPreC != sPostC || sPreS != sPostS {
-			t.Fatalf("single-yield pre/post PC count mismatch (leaked rtCallResume bridge PC?): pre=(%d,%d) post=(%d,%d)",
+			t.Fatalf("single-yield pre/post PC count mismatch: pre=(%d,%d) post=(%d,%d)",
 				sPreC, sPreS, sPostC, sPostS)
 		}
 		if nsPreC != nsPostC || nsPreS != nsPostS || nsPreC != sPreC || nsPreS != sPreS {
 			t.Fatalf("nested single-yield pre/post PC count mismatch: nestedPre=(%d,%d) nestedPost=(%d,%d) singlePre=(%d,%d)",
 				nsPreC, nsPreS, nsPostC, nsPostS, sPreC, sPreS)
+		}
+		if len(postNames) > 0 && postNames[0] != "" {
+			if preC != postC || preS != postS {
+				t.Fatalf("2-yield pre/post PC count mismatch (duplicate single-body $resume frame?): pre=(%d,%d) post=(%d,%d) postNames=%v",
+					preC, preS, postC, postS, postNames)
+			}
+			for i := 1; i < len(postNames); i++ {
+				if postNames[i] == postNames[i-1] && postNames[i] != "" {
+					t.Fatalf("duplicate consecutive frame %q in resumed 2-yield producer stack: %v", postNames[i], postNames)
+				}
+			}
+		} else if postC > preC+1 || postS > preS+1 {
+			t.Fatalf("stripped 2-yield post leaked bridge PC: pre=(%d,%d) post=(%d,%d)", preC, preS, postC, postS)
 		}
 		if stopC != postC+1 || stopS != postS+1 {
 			t.Fatalf("stop-defer PC count mismatch: stop=(%d,%d), want (%d,%d)",
@@ -167,8 +215,52 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 		}
 	})
 
+	// Exercise deep recursion spanning rtSmallUnwindFrames (32) and exact
+	// len(pc) / Caller(skip) boundary limits across both small and heap buffers.
+	t.Run("DeepBoundaryParity", func(t *testing.T) {
+		for _, tc := range []struct {
+			depth, maxFrames int
+		}{
+			{depth: 26, maxFrames: 32},
+			{depth: 28, maxFrames: 32},
+			{depth: 30, maxFrames: 64},
+			{depth: 34, maxFrames: 64},
+		} {
+			var preC, preS, postC, postS int
+			next, stop := iter.Pull(makeSingleYieldParityProducer(7, tc.depth, tc.maxFrames, &preC, &preS, &postC, &postS))
+			if v, ok := consumerMarkerStep(next); !ok || v != 7 {
+				t.Fatalf("depth=%d next 1 = (%d,%v), want (7,true)", tc.depth, v, ok)
+			}
+			if _, ok := consumerMarkerStep(next); ok {
+				t.Fatalf("depth=%d next 2 unexpectedly ok", tc.depth)
+			}
+			consumerMarkerStop(stop)
+			if preC != postC || preS != postS || preC < tc.depth+3 {
+				t.Fatalf("depth=%d max=%d lookahead boundary mismatch: pre=(%d,%d) post=(%d,%d)",
+					tc.depth, tc.maxFrames, preC, preS, postC, postS)
+			}
+			// Exact boundary Caller(skip) test right at last producer frame & next.
+			// Uses matching //go:noinline helpers so physical and logical frame
+			// depths match postS-1 / postS identically across PCLN and -pclntab=none.
+			var okLast, okPast bool
+			bNext, bStop := iter.Pull(func(yield func(int) bool) {
+				if !yield(1) {
+					return
+				}
+				okLast, okPast = recurseAndCheckBoundary(tc.depth, postS-1)
+			})
+			_, _ = consumerMarkerStep(bNext)
+			_, _ = consumerMarkerStep(bNext)
+			consumerMarkerStop(bStop)
+			if !okLast || okPast {
+				t.Fatalf("depth=%d Caller boundary at skip=%d/%d: okLast=%v okPast=%v, want true/false",
+					tc.depth, postS-1, postS, okLast, okPast)
+			}
+		}
+	})
+
 	t.Run("OrdinaryGoroutineReachesPastRtCallRawFn1", func(t *testing.T) {
-		directN, directSkipN, directNames := captureRawCallersAndSkip()
+		directN, directSkipN, directNames := captureRawCallersAndSkip(32)
 		if directN < 6 || directSkipN < 6 {
 			t.Fatalf("direct goroutine Callers truncated (at rtCallRawFn1?): n=%d skipN=%d names=%v",
 				directN, directSkipN, directNames)
@@ -184,7 +276,7 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 		ch := make(chan res, 1)
 		var leaf, mid func()
 		leaf = func() {
-			n, skipN, names := captureRawCallersAndSkip()
+			n, skipN, names := captureRawCallersAndSkip(32)
 			ch <- res{n: n, skipN: skipN, names: names}
 		}
 		mid = func() { leaf() }
@@ -200,4 +292,30 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 			t.Fatalf("spawned goroutine Callers missing frame past rtCallRawFn1: names=%v", got.names)
 		}
 	})
+}
+
+// TestCoroDeferSuspendRecoverSingleProc verifies that a recovering defer that
+// parks on a channel under GOMAXPROCS=1 still recovers the exact panic value
+// after a 20ms delay before unblocking.
+func TestCoroDeferSuspendRecoverSingleProc(t *testing.T) {
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+
+	entered := make(chan struct{})
+	ch := make(chan struct{})
+	got := make(chan any, 1)
+	go func() {
+		defer func() {
+			close(entered)
+			<-ch
+			got <- recover()
+		}()
+		panic(42)
+	}()
+	<-entered
+	time.Sleep(20 * time.Millisecond)
+	close(ch)
+	if v := <-got; v != 42 {
+		t.Fatalf("recover() = %v, want 42", v)
+	}
 }

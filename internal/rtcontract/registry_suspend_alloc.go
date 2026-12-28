@@ -141,6 +141,11 @@ func init() {
 		"runtime.rtTimersPoll",
 	)
 	registerRuntimeGroup(
+		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Safepoint: SafepointLocal, Panic: PanicDirect, MemEffect: MemNoWB, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
+		"runtime.rtCoroRunInitial",
+		"runtime.rtCoroRunResume",
+	)
+	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Safepoint: SafepointLocal, Panic: PanicMay, Boundary: BoundaryNoSplit},
 		"runtime.gcCollect",
 	)

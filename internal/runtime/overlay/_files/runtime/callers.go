@@ -526,6 +526,7 @@ func Callers(skip int, pc []uintptr) int {
 
 	remSkip := skip
 	written := 0
+	prevFallbackName := ""
 
 	var logical [rtMaxInlineDepth]rtLogicalFrame
 	for i := 0; i < len(physPCs) && written < len(pc); i++ {
@@ -593,27 +594,13 @@ func Callers(skip int, pc []uintptr) int {
 			}
 			continue
 		}
-		// Fallback when PCLN is absent (-pclntab=none): match ONLY the LSDA-bearing
-		// rtCoroRunInitial / rtCoroRunResume entry PCs (which never merge with
-		// frameless trampolines like rtCallRawFn1 in compact-unwind tables). Also
-		// look ahead one physical frame to omit an uninlined rtCallResume /
-		// rtCallCoroFn bridge directly beneath the coroutine boundary for both
-		// Callers and Caller(skip) without ever touching ordinary goroutines.
+		// Fallback when PCLN is absent (-pclntab=none): rtCoroRunInitial and
+		// rtCoroRunResume invoke the producer directly (zero bridge frame) and
+		// carry defer ehCatchGoexit() LSDAs (unique unwind entries that never
+		// merge with frameless trampolines like rtCallRawFn1), so matching their
+		// exact entry PC is layout-independent and boundary-exact at all depths.
 		if entry != 0 && (entry == rtCoroRunInitialPC || entry == rtCoroRunResumePC) {
 			break
-		}
-		if i+1 < len(physEntries) {
-			nextEntry := physEntries[i+1]
-			if nextEntry != 0 {
-				if nextEntry == rtCoroRunResumePC && rtCallResumePC != 0 &&
-					queryPC >= rtCallResumePC && queryPC < rtCallResumePC+1024 {
-					break
-				}
-				if nextEntry == rtCoroRunInitialPC && rtCallCoroFnPC != 0 &&
-					queryPC >= rtCallCoroFnPC && queryPC < rtCallCoroFnPC+1024 {
-					break
-				}
-			}
 		}
 		var fallbackName string
 		if fr, _, hit := rtLookupResolvedPC(queryPC, false); hit {
@@ -630,6 +617,12 @@ func Callers(skip int, pc []uintptr) int {
 		if rtIsSkipLogicalFunc(fallbackName) {
 			continue
 		}
+		if prevFallbackName != "" && len(fallbackName) == len(prevFallbackName)+7 &&
+			fallbackName[len(fallbackName)-7:] == "$resume" &&
+			fallbackName[:len(prevFallbackName)] == prevFallbackName {
+			continue
+		}
+		prevFallbackName = fallbackName
 		if !rtAppendCallerPC(pc, &remSkip, &written, retPC, entry) {
 			return written
 		}

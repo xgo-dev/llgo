@@ -54,8 +54,16 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 		if fmvDispatchers[sym] {
 			flags |= FlagSkip
 		}
-		if fn.Spec.HasAttr(lir.AttrWrapper) ||
-			strings.HasPrefix(sym, "rtti.promoted.") ||
+		if fn.Spec.HasAttr(lir.AttrWrapper) {
+			flags |= FlagWrapper
+			if strings.HasSuffix(sym, "$resume") {
+				// Single-body $resume trampolines invoke pkg.F directly; mark
+				// FlagSkip so active-stack Callers/panic traces do not emit
+				// duplicate pkg.F frames while suspended coro chains still
+				// resolve GoName via CallersFrames.
+				flags |= FlagSkip
+			}
+		} else if strings.HasPrefix(sym, "rtti.promoted.") ||
 			(cgu.Debug != nil && strings.HasPrefix(sym, "(") && !strings.Contains(sym, "$") &&
 				(fn.DebugMeta == nil || fn.DebugMeta.Loc.Line == 0)) {
 			flags |= FlagWrapper

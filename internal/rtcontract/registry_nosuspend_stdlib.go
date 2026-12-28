@@ -390,8 +390,6 @@ func init() {
 		"runtime.exitsyscallSlow",
 		"runtime.rtAcquirePForForeignPin",
 		"runtime.rtChainCommitAndPopMultiM",
-		"runtime.rtCoroRunInitial",
-		"runtime.rtCoroRunResume",
 		"runtime.rtLockedMParkPoll",
 		"runtime.rtLockedMParkWaitFlag",
 		"runtime.rtLockedMYield",

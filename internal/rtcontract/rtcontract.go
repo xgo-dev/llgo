@@ -256,6 +256,8 @@ var symTable = map[string]SymAttr{
 	"runtime.rtCallFuncVal0":         AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 	"runtime.rtCallResume":           AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 	"runtime.ehDrivePanicDeferChild": AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCoroRunInitial":       AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCoroRunResume":        AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 	"runtime.rtCallCoroFn":           AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 	"runtime.rtCallTimerFunc":        AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 	"runtime.rtTimersPoll":           AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
