@@ -53,8 +53,10 @@ const (
 	spMutantOneToTwoReleaseResetsClock
 	spMutantTwoToOneAcquireClearsClock
 	spMutantOmitGrantClockResetOnZeroToOne
+	spMutantOmitGrantClockStartOnZeroToOne
 	spMutantWorkerAcksY0WithoutAcquiringProcB
 	spMutantSplitParkWakingScanMissesTransition
+	spMutantWorkerSleepsDuringActiveHandoff
 )
 
 const (
@@ -140,6 +142,10 @@ type spFairState struct {
 	fifoSeqBumped     bool     // unrelated FIFO waiter completion advanced rtPWaitersSeq
 	curIdleMask       uint8    // current bitmask of idle Ps in multi-P unified-lock modes
 	extStep           uint8    // deterministic sub-step in unified-lock multi-P / admission modes
+	wParkState        uint8    // 0=waking, 1=parked(canSleep check), 2=sleeping, 3=exitedPark/retrying
+	wParkTok          bool     // wake token published in rtWorkerPark
+	yWakeDone         bool     // Yielder0 completed rtWakePForHandoff decision
+	ySplitStep        uint8    // mutant only: split scan saw rtWorkerPark empty before checking rtWorkerWaking
 	workerCommits     uint8    // count of real idle-P acquisitions committed by workers
 	handoffAcks       uint8    // count of worker-handoff acks delivered to yielders
 	stwStep           uint8    // 0=none, 1=STW requested, 2=waiter parked in gcSTWWait
@@ -308,8 +314,11 @@ func (s spFairState) isTerminal() bool {
 	if s.mode == spModeUnifiedZeroToOneRelease || s.mode == spModeUnifiedShrink2To1To2 ||
 		s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeTwoWorkersOneHandoffGrantA ||
 		s.mode == spModeIneligibleMainNetpollOwner || s.mode == spModeRotatingIdlePStalledGrant ||
-		s.mode == spModeUnifiedAtomicParkWaking || s.mode == spModeUnifiedGrow1To2To1 {
+		s.mode == spModeUnifiedGrow1To2To1 {
 		return s.extStep == 9
+	}
+	if s.mode == spModeUnifiedAtomicParkWaking {
+		return s.prod[0] == spProdDone
 	}
 	return s.np == 1 && s.finishedCount() == 3
 }
@@ -465,8 +474,13 @@ func checkTransitionEdge(prev, next spFairState, label string) string {
 			if prev.curIdleMask != 0 && next.curIdleMask == 0 && next.grantClockActive {
 				return "EDGE_ONE_TO_ZERO_ACTIVE_GRANT_CLOCK: 1->0 left grantClockActive=true"
 			}
-			if prev.curIdleMask == 0 && next.curIdleMask != 0 && next.grantClockExpired {
-				return "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: 0->1 left grantClockExpired=true"
+			if prev.curIdleMask == 0 && next.curIdleMask != 0 {
+				if !next.grantClockActive {
+					return "EDGE_ZERO_TO_ONE_INACTIVE_GRANT_CLOCK: 0->1 left grantClockActive=false"
+				}
+				if next.grantClockExpired {
+					return "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: 0->1 left grantClockExpired=true"
+				}
 			}
 		}
 	}

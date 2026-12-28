@@ -291,6 +291,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_SplitZeroToOneReleaseAndGrantRefresh", busyWindowGrantInit, spMutantSplitZeroToOneReleaseAndGrantRefresh, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
 		{"Mutant_FairYieldIgnoresNetpollOwner", lockedSpinnersNetpollOwnerInit, spMutantFairYieldIgnoresNetpollOwner, "", false, true, false},
 		{"Mutant_AcquireOneToZeroOmitsClearClock", unifiedZeroToOneInit, spMutantAcquireOneToZeroOmitsClearClock, "EDGE_ONE_TO_ZERO_ACTIVE_GRANT_CLOCK: 1->0 left grantClockActive=true", false, false, false},
+		{"Mutant_OmitGrantClockStartOnZeroToOne", unifiedZeroToOneInit, spMutantOmitGrantClockStartOnZeroToOne, "EDGE_ZERO_TO_ONE_INACTIVE_GRANT_CLOCK: 0->1 left grantClockActive=false", false, false, false},
 		{"Mutant_ZeroToOneReleaseOmitsClockReset", unifiedZeroToOneInit, spMutantZeroToOneReleaseOmitsClockReset, "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: 0->1 left grantClockExpired=true", false, false, false},
 		{"Mutant_TryClaimRepollSeesStaleClock", unifiedZeroToOneInit, spMutantTryClaimRepollSeesStaleClock, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
 		{"Mutant_Shrink2To1OmitsClearClock", unifiedShrink2To1To2Init, spMutantShrink2To1OmitsClearClock, "EDGE_ONE_TO_ZERO_ACTIVE_GRANT_CLOCK: 1->0 left grantClockActive=true", false, false, false},
@@ -301,6 +302,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_OneToTwoReleaseResetsClock", rotatingIdlePStalledInit, spMutantOneToTwoReleaseResetsClock, "", false, true, false},
 		{"Mutant_TwoToOneAcquireClearsClock", rotatingIdlePStalledInit, spMutantTwoToOneAcquireClearsClock, "", false, true, false},
 		{"Mutant_SplitParkWakingScanMissesTransition", atomicParkWakingInit, spMutantSplitParkWakingScanMissesTransition, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
+		{"Mutant_WorkerSleepsDuringActiveHandoff", atomicParkWakingInit, spMutantWorkerSleepsDuringActiveHandoff, "", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc, timedRec := exploreNoProgressCycles(tc.init, tc.mut)

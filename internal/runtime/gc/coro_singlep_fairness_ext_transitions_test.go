@@ -33,7 +33,9 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 		case 1:
 			emit("Release:restoreIdleP(0->1)_underLock", func(ns *spFairState) {
 				ns.curIdleMask = 1 << 0
-				ns.grantClockActive = true
+				if mut != spMutantOmitGrantClockStartOnZeroToOne {
+					ns.grantClockActive = true
+				}
 				if mut == spMutantZeroToOneReleaseOmitsClockReset {
 					ns.grantClockExpired = true
 				} else {
@@ -333,32 +335,89 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 		return nil, true
 
 	case spModeUnifiedAtomicParkWaking:
-		// Worker transitioning waking <-> parked under rtWorkerWakeLock at cap:
-		// Step 0: Yielder0 enters rtWakePForHandoff under rtWorkerWakeLock:
-		//   Clean: single atomic snapshot sees either parked or waking -> preserves handoff!
-		//   Mutant_SplitParkWakingScanMissesTransition: split scan misses transition -> aborts handoff!
-		// Step 1: Speculative X(2) tries rtAcquireIdlePUncontended under rtPWaitLock.
-		// Step 2: Waking/woken worker commits procA and acks Y0.
-		switch s.extStep {
-		case 0:
-			emit("Yielder0:rtWakePForHandoff_underWorkerWakeLock", func(ns *spFairState) {
-				if mut == spMutantSplitParkWakingScanMissesTransition {
-					ns.handTarget = spHandNone
-				}
-				ns.extStep = 1
+		// Organic interleaving of W transitioning waking(0) -> parked(1) ->
+		// canSleep/sleeping(2) or exitedPark(3), Y executing rtWakePForHandoff
+		// under rtWorkerWakeLock, and speculative X attempting acquire:
+		//   - Clean: (rtWorkerPark, rtWorkerWaking) atomic snapshot + post-park
+		//     rtPWorkHandWaiters==0 check before sleeping => 0 steals, 0 stalls!
+		//   - Mutant_WorkerSleepsDuringActiveHandoff: W ignores rtPWorkHandWaiters
+		//     in canSleep after Y observed waking(0) => W sleeps forever (deadlock!).
+		//   - Mutant_SplitParkWakingScanMissesTransition: Y splits park/waking scan
+		//     around W's 0->1 transition => cancels handoff => X steals procA!
+		if s.wParkState == 0 {
+			emit("Worker:rtWorkerParkEnterFromWaking(0->1)", func(ns *spFairState) {
+				ns.wParkState = 1
 			})
-		case 1:
+		}
+		if s.wParkState == 1 {
+			emit("Worker:canSleepCheckAfterParkEnter", func(ns *spFairState) {
+				hasHandoff := ns.handCount > 0 && ns.pOwner == -1
+				if ns.wParkTok || (mut != spMutantWorkerSleepsDuringActiveHandoff && hasHandoff) {
+					// Aborts sleep, exits park via rtWorkerParkExitToWaking.
+					ns.wParkTok = false
+					ns.wParkState = 3
+				} else {
+					// Enters osFutexWait sleeping state.
+					ns.wParkState = 2
+				}
+			})
+		}
+		if !s.yWakeDone {
+			if mut == spMutantSplitParkWakingScanMissesTransition {
+				if s.ySplitStep == 0 {
+					emit("Yielder0:splitScan_checkParkOnly", func(ns *spFairState) {
+						if ns.wParkState == 1 || ns.wParkState == 2 {
+							ns.wParkTok = true
+							if ns.wParkState == 2 {
+								ns.wParkState = 3
+								ns.wParkTok = false
+							}
+							ns.yWakeDone = true
+						} else {
+							ns.ySplitStep = 1
+						}
+					})
+				} else {
+					emit("Yielder0:splitScan_checkWakingOnly", func(ns *spFairState) {
+						if ns.wParkState == 0 || ns.wParkState == 3 {
+							ns.handTarget = spHandWorker
+						} else {
+							// Missed W moving 0->1 between scans -> cancels handoff!
+							ns.handTarget = spHandNone
+						}
+						ns.yWakeDone = true
+					})
+				}
+			} else {
+				emit("Yielder0:rtWakePForHandoff_underWorkerWakeLock", func(ns *spFairState) {
+					switch ns.wParkState {
+					case 1:
+						ns.wParkTok = true
+						ns.handTarget = spHandWorker
+					case 2:
+						ns.wParkTok = false
+						ns.wParkState = 3
+						ns.handTarget = spHandWorker
+					case 0, 3:
+						ns.handTarget = spHandWorker
+					default:
+						ns.handTarget = spHandNone
+					}
+					ns.yWakeDone = true
+				})
+			}
+		}
+		if s.yWakeDone && s.prod[2] == spProdFastPreChecked && s.pOwner == -1 {
 			emit("SpeculativeX:rtAcquireIdlePUncontended_underLock", func(ns *spFairState) {
 				if ns.handTarget == spHandWorker {
 					ns.prod[2] = spProdWaitingP
-					ns.extStep = 2
 				} else {
 					ns.pOwner = 2
 					ns.prod[2] = spProdRunning
-					ns.extStep = 9
 				}
 			})
-		case 2:
+		}
+		if s.yWakeDone && s.pOwner == -1 && s.wParkState == 3 {
 			emit("Worker:acquireProcA->commitAndAckY0", func(ns *spFairState) {
 				ns.pOwner = 3
 				ns.freeWorker = spWorkerHasP
@@ -367,7 +426,6 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 				ns.handCount = 0
 				ns.handTarget = spHandNone
 				ns.prod[0] = spProdDone
-				ns.extStep = 9
 			})
 		}
 		return nil, true
