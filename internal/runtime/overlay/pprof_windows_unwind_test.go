@@ -1,22 +1,32 @@
 package overlay_test
 
 import (
-	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
 // TestWindowsPprofUnwindFrameChainAndEpilog verifies both:
-//  1. The compiled windows/amd64 runtime overlay emits winProfValidateEpilog
-//     and winProfValidateUnwindFrame with guarded ReadProcessMemory checks.
-//  2. The 2-pass Win64 UNWIND_INFO + epilogue validation logic resolves the
-//     parent/primary establisher frame base BEFORE validating child
-//     UNW_FLAG_CHAININFO SAVE_NONVOL offsets, and validates only the remaining
-//     stack/return reads when curPC is inside an x64 epilogue.
+//  1. The compiled windows/amd64 runtime overlay emits winProfValidateEpilog,
+//     winProfTargetIsTailCall, and winProfValidateUnwindFrame with guarded
+//     ReadProcessMemory probes.
+//  2. The REAL production _files/runtime/pprof_unwind_windows_amd64.go source
+//     passes host-executed unit tests for UNW_FLAG_CHAININFO consistency,
+//     inherited FP establisher base, metadata-before-epilogue ordering,
+//     frameReg-gated lea/mov rsp, v2 UWOP_EPILOG, chained-fragment vs tail-call
+//     jumps, and REX.W/register indirect tail calls.
 func TestWindowsPprofUnwindFrameChainAndEpilog(t *testing.T) {
 	spec := resolveSpec(t, "windows", "amd64")
 	cgu := compileNonFreestandingRuntimeCGU(t, spec)
-	for _, sym := range []string{"runtime.winProfValidateEpilog", "runtime.winProfValidateUnwindFrame", "runtime.winProfUnwindContext"} {
+	for _, sym := range []string{
+		"runtime.winProfValidateEpilog",
+		"runtime.winProfTargetIsTailCall",
+		"runtime.winProfValidateUnwindFrame",
+		"runtime.winProfUnwindContext",
+	} {
 		fn := cgu.Func(sym)
 		if fn == nil {
 			t.Fatalf("windows/amd64 runtime CGU missing %s", sym)
@@ -28,258 +38,419 @@ func TestWindowsPprofUnwindFrameChainAndEpilog(t *testing.T) {
 					t.Fatalf("%s missing call to %s: %v", sym, want, calls)
 				}
 			}
-		} else if !slices.Contains(calls, "runtime.winProfValidateRange") && !slices.Contains(calls, "runtime.winProfReadBytes") {
+		} else if !slices.Contains(calls, "runtime.winProfValidateRange") && !slices.Contains(calls, "runtime.winProfReadBytes") && !slices.Contains(calls, "ReadProcessMemory") {
 			t.Fatalf("%s missing guarded memory probe calls: %v", sym, calls)
 		}
 	}
 
-	const (
-		imgBase     = uint64(0x140000000)
-		fnStart     = uint64(0x1000)
-		fnEnd       = uint64(0x1080)
-		secondaryUI = uint64(0x2000) // child block (FrameRegister=0, UNW_FLAG_CHAININFO)
-		primaryUI   = uint64(0x2100) // parent block (FrameRegister=RBP, UWOP_SET_FPREG)
-		rfSecondary = uint64(0x2800)
-	)
-	type memRegion struct {
-		lo   uint64
-		data []byte
+	prodSrcBytes, err := os.ReadFile(filepath.Join("_files", "runtime", "pprof_unwind_windows_amd64.go"))
+	if err != nil {
+		t.Fatalf("read production unwind source: %v", err)
 	}
-	readMem := func(regions []memRegion, addr, size uint64) ([]byte, bool) {
-		for _, r := range regions {
-			if addr >= r.lo && addr+size <= r.lo+uint64(len(r.data)) && addr+size >= addr {
-				off := addr - r.lo
-				return r.data[off : off+size], true
-			}
-		}
-		return nil, false
+	prodSrc := strings.Replace(string(prodSrcBytes), "//go:build llgo && !freestanding && windows && amd64\n", "", 1)
+	prodSrc = strings.ReplaceAll(prodSrc, "//go:nosplit\n", "")
+
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module winunwindtest\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "pprof_unwind_prod.go"), []byte(prodSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "unwind_real_test.go"), []byte(winProfRealUnwindHarnessSrc), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	// Build a PE32+ image blob matching real child -> parent UNW_FLAG_CHAININFO:
-	// - Secondary child block at secondaryUI (FrameRegister=0, UNW_FLAG_CHAININFO):
-	//     SAVE_NONVOL rbx, offset 10*8=80 -> MUST probe [RBP+80], NOT [RSP+80]!
-	//     chained RUNTIME_FUNCTION points to primaryUI.
-	// - Primary parent block at primaryUI (FrameRegister=5(RBP), FrameOffset=0):
-	//     UWOP_SET_FPREG + UWOP_PUSH_NONVOL rbp -> simRSP = RBP, pops [RBP],
-	//     then final return PC at [RBP+8].
-	img := make([]byte, 0x3000)
-	img[fnStart+0x20] = 0xB8
-	img[fnStart+0x21] = 0x01
-	// Epilogue at fnStart+0x60: add rsp, 40 (48 83 C4 28); pop rbp (5D); ret (C3)
-	copy(img[fnStart+0x60:], []byte{0x48, 0x83, 0xC4, 0x28, 0x5D, 0xC3})
-
-	// Secondary (child) UNWIND_INFO: ver=1, flags=UNW_FLAG_CHAININFO(4), FrameReg=0.
-	img[secondaryUI+0] = 0x21
-	img[secondaryUI+1] = 0x08
-	img[secondaryUI+2] = 2 // 2 slots for SAVE_NONVOL
-	img[secondaryUI+3] = 0x00
-	// code[0..1]: off=4, op=SAVE_NONVOL(4), reg=3(RBX), scaledOff=10 (80 bytes)
-	binary.LittleEndian.PutUint16(img[secondaryUI+4:], uint16(4)|(4<<8)|(3<<12))
-	binary.LittleEndian.PutUint16(img[secondaryUI+6:], 10)
-	// Chained RUNTIME_FUNCTION -> primaryUI
-	binary.LittleEndian.PutUint32(img[secondaryUI+8:], uint32(fnStart))
-	binary.LittleEndian.PutUint32(img[secondaryUI+12:], uint32(fnEnd))
-	binary.LittleEndian.PutUint32(img[secondaryUI+16:], uint32(primaryUI))
-
-	// Primary (parent) UNWIND_INFO: ver=1, flags=0, FrameReg=5(RBP), FrameOff=0.
-	img[primaryUI+0] = 0x01
-	img[primaryUI+1] = 0x10
-	img[primaryUI+2] = 2
-	img[primaryUI+3] = 0x05
-	// code[0]: off=8, op=SET_FPREG(3)
-	binary.LittleEndian.PutUint16(img[primaryUI+4:], uint16(8)|(3<<8))
-	// code[1]: off=4, op=PUSH_NONVOL(0), reg=5(RBP)
-	binary.LittleEndian.PutUint16(img[primaryUI+6:], uint16(4)|(0<<8)|(5<<12))
-
-	// Secondary RUNTIME_FUNCTION entry at rfSecondary.
-	binary.LittleEndian.PutUint32(img[rfSecondary+0:], uint32(fnStart))
-	binary.LittleEndian.PutUint32(img[rfSecondary+4:], uint32(fnEnd))
-	binary.LittleEndian.PutUint32(img[rfSecondary+8:], uint32(secondaryUI))
-
-	// Mirror the exact 2-pass winProfValidateUnwindFrame + winProfValidateEpilog state machine.
-	validate := func(regions []memRegion, curPC, rsp, rbp uint64) (bool, []uint64) {
-		var probed []uint64
-		probeRange := func(lo, sz uint64) bool {
-			probed = append(probed, lo)
-			if lo == 0 || sz == 0 || sz > (1<<20) || lo+sz <= lo {
-				return false
-			}
-			for addr := lo; ; {
-				if _, ok := readMem(regions, addr, 1); !ok {
-					return false
-				}
-				next := (addr &^ 4095) + 4096
-				if next <= addr || next >= lo+sz {
-					break
-				}
-				addr = next
-			}
-			_, ok := readMem(regions, lo+sz-1, 1)
-			return ok
-		}
-
-		// Epilogue check first (matching winProfValidateEpilog).
-		avail := uint64(32)
-		if imgBase+fnEnd > curPC && imgBase+fnEnd-curPC < avail {
-			avail = imgBase + fnEnd - curPC
-		}
-		ins, ok := readMem(regions, curPC, avail)
-		if !ok {
-			return false, probed
-		}
-		simRSP := rsp
-		epiOK := true
-		pos := uint64(0)
-		if avail >= 4 && ins[0] == 0x48 && ins[1] == 0x83 && ins[2] == 0xC4 {
-			simRSP += uint64(int8(ins[3]))
-			pos = 4
-		}
-		for pos < avail && ins[pos] >= 0x58 && ins[pos] <= 0x5F {
-			if !probeRange(simRSP, 8) {
-				epiOK = false
-			}
-			simRSP += 8
-			pos++
-		}
-		if pos < avail && ins[pos] == 0xC3 {
-			return epiOK && probeRange(simRSP, 8), probed
-		}
-
-		// Pass 1: collect child -> parent chain and resolve establisherBase.
-		type blockMeta struct {
-			uiOff uint64
-			cnt   int
-			freg  byte
-			foff  uint64
-		}
-		var chain []blockMeta
-		curRF, ok := readMem(regions, imgBase+rfSecondary, 12)
-		if !ok {
-			return false, probed
-		}
-		hasFP := false
-		estBase := rsp
-		chainDone := false
-		for depth := 0; depth < 8; depth++ {
-			uiOff := uint64(binary.LittleEndian.Uint32(curRF[8:12]))
-			hdr, ok := readMem(regions, imgBase+uiOff, 4)
-			if !ok {
-				return false, probed
-			}
-			flags := hdr[0] >> 3
-			cnt := int(hdr[2])
-			freg := hdr[3] & 0x0F
-			foff := uint64(hdr[3]>>4) * 16
-			chain = append(chain, blockMeta{uiOff: uiOff, cnt: cnt, freg: freg, foff: foff})
-			if freg == 5 && !hasFP {
-				fpBase := rbp - foff
-				if fpBase < rsp || (fpBase&7) != 0 {
-					return false, probed
-				}
-				hasFP = true
-				estBase = fpBase
-			}
-			if flags&0x04 == 0 {
-				chainDone = true
-				break
-			}
-			aligned := (cnt + 1) &^ 1
-			curRF, ok = readMem(regions, imgBase+uiOff+4+uint64(aligned)*2, 12)
-			if !ok {
-				return false, probed
-			}
-		}
-		if !chainDone {
-			return false, probed
-		}
-
-		// Pass 2: validate child -> parent using resolved establisherBase.
-		simRSP = rsp
-		for _, blk := range chain {
-			codeBytes, ok := readMem(regions, imgBase+blk.uiOff+4, uint64(blk.cnt)*2)
-			if !ok {
-				return false, probed
-			}
-			codes := make([]uint16, blk.cnt)
-			for i := range blk.cnt {
-				codes[i] = binary.LittleEndian.Uint16(codeBytes[i*2:])
-			}
-			saveBase := simRSP
-			if hasFP {
-				saveBase = estBase
-			}
-			for i := 0; i < blk.cnt; {
-				op := byte(codes[i]>>8) & 0x0F
-				switch op {
-				case 0: // PUSH_NONVOL
-					if !probeRange(simRSP, 8) {
-						return false, probed
-					}
-					simRSP += 8
-					i++
-				case 3: // SET_FPREG
-					hasFP = true
-					estBase = rbp - blk.foff
-					simRSP = estBase
-					saveBase = estBase
-					i++
-				case 4: // SAVE_NONVOL
-					off := uint64(codes[i+1]) * 8
-					if !probeRange(saveBase+off, 8) {
-						return false, probed
-					}
-					i += 2
-				default:
-					return false, probed
-				}
-			}
-		}
-		return probeRange(simRSP, 8), probed
-	}
-
-	// Child -> Parent UNW_FLAG_CHAININFO test:
-	// RSP = 0x8000, RBP = 0x8040.
-	// Child secondary block (FrameRegister=0) has SAVE_NONVOL rbx, offset 80:
-	// MUST probe RBP+80 = 0x8090, NOT RSP+80 = 0x8050!
-	const (
-		rsp = uint64(0x8000)
-		rbp = uint64(0x8040)
-	)
-	// Subcase A: [0x8000..0x8080) mapped (so RSP+80=0x8050 IS mapped, RBP+80=0x8090 is UNMAPPED) -> MUST FAIL!
-	regionsUnmappedRBP80 := []memRegion{
-		{imgBase, img},
-		{0x8000, make([]byte, 0x80)},
-	}
-	if ok, probed := validate(regionsUnmappedRBP80, imgBase+fnStart+0x20, rsp, rbp); ok {
-		t.Fatalf("child SAVE_NONVOL failed to reject unmapped RBP+80 (0x8090); probed=%#x", probed)
-	} else if !slices.Contains(probed, 0x8090) || slices.Contains(probed, 0x8050) {
-		t.Fatalf("child SAVE_NONVOL probed %#x, want 0x8090 (RBP+80) and NOT 0x8050 (RSP+80)", probed)
-	}
-
-	// Subcase B: [0x8040..0x8050) (saved RBP + retPC) AND [0x8090..0x8098) (RBP+80)
-	// mapped while RSP+80=0x8050 is UNMAPPED -> MUST PASS!
-	regionsMappedRBP80 := []memRegion{
-		{imgBase, img},
-		{0x8000, make([]byte, 0x50)}, // 0x8000..0x8050 (excludes 0x8050!)
-		{0x8090, make([]byte, 0x10)}, // 0x8090..0x80a0
-	}
-	if ok, probed := validate(regionsMappedRBP80, imgBase+fnStart+0x20, rsp, rbp); !ok {
-		t.Fatalf("child SAVE_NONVOL rejected valid RBP+80 (0x8090); probed=%#x", probed)
-	} else if !slices.Contains(probed, 0x8090) || slices.Contains(probed, 0x8050) {
-		t.Fatalf("child SAVE_NONVOL probed %#x, want 0x8090 and NOT 0x8050", probed)
-	}
-
-	// Epilogue cases: sample at `ret` (fnStart+0x65) when only [RSP, RSP+8) is mapped -> MUST PASS!
-	stackPage := uint64(0x70000000)
-	regionsEpi := []memRegion{{imgBase, img}, {stackPage, make([]byte, 4096)}}
-	if ok, _ := validate(regionsEpi, imgBase+fnStart+0x65, stackPage+4096-8, 0x1000); !ok {
-		t.Fatal("epilogue at `ret` wrongly demanded unmapped bytes beyond popped frame")
-	}
-	// Sample at `add rsp, 40; pop rbp; ret` (fnStart+0x60) when [RSP+48] is unmapped -> MUST FAIL!
-	if ok, _ := validate(regionsEpi, imgBase+fnStart+0x60, stackPage+4096-8, 0x1000); ok {
-		t.Fatal("epilogue at `add rsp, 40; pop rbp; ret` failed to reject unmapped [RSP+48]")
-	}
-	if ok, _ := validate(regionsEpi, imgBase+fnStart+0x60, stackPage+64, 0x1000); !ok {
-		t.Fatal("epilogue at `add rsp, 40; pop rbp; ret` with mapped stack unexpectedly failed")
+	cmd := exec.Command("go", "test", "-v", "-count=1", ".")
+	cmd.Dir = tmpDir
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("real production pprof_unwind_windows_amd64.go tests failed: %v\n%s", err, out)
 	}
 }
+
+const winProfRealUnwindHarnessSrc = `package runtime
+
+import (
+	"encoding/binary"
+	"slices"
+	"testing"
+	"unsafe"
+)
+
+const winProfMaxFPStride = uintptr(1 << 20)
+
+type winRuntimeFunction struct {
+	beginAddress uint32
+	endAddress   uint32
+	unwindData   uint32
+}
+
+type winContext struct {
+	rax uint64
+	rcx uint64
+	rdx uint64
+	rbx uint64
+	rsp uint64
+	rbp uint64
+	rsi uint64
+	rdi uint64
+	r8  uint64
+	r9  uint64
+	r10 uint64
+	r11 uint64
+	r12 uint64
+	r13 uint64
+	r14 uint64
+	r15 uint64
+	rip uint64
+}
+
+type mockMemRegion struct {
+	lo   uintptr
+	data []byte
+}
+
+type mockFnEntry struct {
+	begin uintptr
+	end   uintptr
+	rf    *winRuntimeFunction
+}
+
+var (
+	mockRegions []mockMemRegion
+	mockImageLo uintptr
+	mockFns     []mockFnEntry
+	mockProbed  []uintptr
+)
+
+func winProfReadBytes(_ uintptr, addr uintptr, dst unsafe.Pointer, size uintptr) bool {
+	if addr == 0 || dst == nil || size == 0 {
+		return false
+	}
+	for _, r := range mockRegions {
+		if addr >= r.lo && addr+size >= addr && addr+size <= r.lo+uintptr(len(r.data)) {
+			off := addr - r.lo
+			copy(unsafe.Slice((*byte)(dst), size), r.data[off:off+size])
+			return true
+		}
+	}
+	return false
+}
+
+func winProfValidateRange(proc, lo, size uintptr) bool {
+	mockProbed = append(mockProbed, lo)
+	if lo == 0 || size == 0 || size > winProfMaxFPStride {
+		return false
+	}
+	hi := lo + size
+	if hi <= lo {
+		return false
+	}
+	var b byte
+	addr := lo
+	for {
+		if !winProfReadBytes(proc, addr, unsafe.Pointer(&b), 1) {
+			return false
+		}
+		next := (addr &^ uintptr(4095)) + 4096
+		if next <= addr || next >= hi {
+			break
+		}
+		addr = next
+	}
+	return winProfReadBytes(proc, hi-1, unsafe.Pointer(&b), 1)
+}
+
+func winProfLookupFn(pc uintptr, imageBase *uintptr) *winRuntimeFunction {
+	for _, e := range mockFns {
+		if pc >= e.begin && pc < e.end {
+			*imageBase = mockImageLo
+			return e.rf
+		}
+	}
+	return nil
+}
+
+func putRF(img []byte, off, begin, end, udata uint32) *winRuntimeFunction {
+	binary.LittleEndian.PutUint32(img[off+0:], begin)
+	binary.LittleEndian.PutUint32(img[off+4:], end)
+	binary.LittleEndian.PutUint32(img[off+8:], udata)
+	return (*winRuntimeFunction)(unsafe.Pointer(&img[off]))
+}
+
+func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
+	img := make([]byte, 0x6000)
+	imgBase := uintptr(unsafe.Pointer(&img[0]))
+	mockImageLo = imgBase
+
+	const (
+		// Primary function (FrameRegister=RBP, FrameOffset=0, AllocLarge 0x200 + PUSH RBP + SET_FPREG)
+		primStart = uint32(0x1000)
+		primEnd   = uint32(0x10c0)
+		primUI    = uint32(0x3000)
+		primRFOff = uint32(0x4000)
+
+		// Consistent chained child (FrameRegister=RBP, FrameOffset=0, SAVE_NONVOL rbx @ 80)
+		childStart = uint32(0x1200)
+		childEnd   = uint32(0x1280)
+		childUI    = uint32(0x3100)
+		childRFOff = uint32(0x4020)
+
+		// Inconsistent chained child (FrameRegister=0 -> MUST BE REJECTED)
+		badChildStart = uint32(0x1300)
+		badChildEnd   = uint32(0x1340)
+		badChildUI    = uint32(0x3200)
+		badChildRFOff = uint32(0x4040)
+
+		// Inconsistent chained child (FrameRegister=RBP, FrameOffset=16 != 0 -> MUST BE REJECTED)
+		badOffStart = uint32(0x1380)
+		badOffEnd   = uint32(0x13c0)
+		badOffUI    = uint32(0x3280)
+		badOffRFOff = uint32(0x4060)
+
+		// Unrelated target function for genuine tail calls
+		otherStart = uint32(0x1500)
+		otherEnd   = uint32(0x1540)
+		otherUI    = uint32(0x3300)
+		otherRFOff = uint32(0x4080)
+
+		// Non-FP function (FrameRegister=0, AllocLarge 0x200)
+		noFPStart = uint32(0x1600)
+		noFPEnd   = uint32(0x1680)
+		noFPUI    = uint32(0x3400)
+		noFPRFOff = uint32(0x40a0)
+
+		// Invalid UNWIND_INFO version=3 at ret
+		badVerStart = uint32(0x1700)
+		badVerEnd   = uint32(0x1720)
+		badVerUI    = uint32(0x3500)
+		badVerRFOff = uint32(0x40c0)
+
+		// v2 UNWIND_INFO with UWOP_EPILOG only at [v2End-6, v2End)
+		v2Start = uint32(0x1800)
+		v2End   = uint32(0x1860)
+		v2UI    = uint32(0x3600)
+		v2RFOff = uint32(0x40e0)
+	)
+
+	// Primary body + epilogues + jumps:
+	img[primStart+0x20] = 0x90 // nop (body)
+	// +0x30: jmp rel32 -> childStart (chained cold fragment of same primary)
+	img[primStart+0x30] = 0xE9
+	binary.LittleEndian.PutUint32(img[primStart+0x31:], uint32(int32(childStart)-int32(primStart+0x35)))
+	// +0x40: jmp rel32 -> otherStart (real tail call to another function)
+	img[primStart+0x40] = 0xE9
+	binary.LittleEndian.PutUint32(img[primStart+0x41:], uint32(int32(otherStart)-int32(primStart+0x45)))
+	// +0x50: 48 FF E0 (REX.W jmp rax)
+	copy(img[primStart+0x50:], []byte{0x48, 0xFF, 0xE0})
+	// +0x58: FF E0 (jmp rax)
+	copy(img[primStart+0x58:], []byte{0xFF, 0xE0})
+	// +0x60: 41 FF E0 (jmp r8)
+	copy(img[primStart+0x60:], []byte{0x41, 0xFF, 0xE0})
+	// +0x68: 48 FF 25 00 00 00 00 (REX.W jmp [rip+0])
+	copy(img[primStart+0x68:], []byte{0x48, 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00})
+	// +0x80: lea rsp, [rbp+0]; pop rbp; ret (valid for FrameReg=5)
+	copy(img[primStart+0x80:], []byte{0x48, 0x8D, 0x65, 0x00, 0x5D, 0xC3})
+	// +0x90: lea rsp, [rbx+0]; pop rbp; ret (wrong reg rbx != rbp)
+	copy(img[primStart+0x90:], []byte{0x48, 0x8D, 0x63, 0x00, 0x5D, 0xC3})
+	// +0xa0: add rsp, 40; pop rbp; ret
+	copy(img[primStart+0xa0:], []byte{0x48, 0x83, 0xC4, 0x28, 0x5D, 0xC3})
+
+	// Primary UNWIND_INFO: ver=1, flags=0, prologSize=0x10, count=4, FrameReg=5(RBP), FrameOff=0
+	img[primUI+0] = 0x01
+	img[primUI+1] = 0x10
+	img[primUI+2] = 4
+	img[primUI+3] = 0x05
+	binary.LittleEndian.PutUint16(img[primUI+4:], uint16(12)|(1<<8)|(0<<12)) // ALLOC_LARGE (64*8=0x200)
+	binary.LittleEndian.PutUint16(img[primUI+6:], 64)
+	binary.LittleEndian.PutUint16(img[primUI+8:], uint16(8)|(3<<8))           // SET_FPREG
+	binary.LittleEndian.PutUint16(img[primUI+10:], uint16(4)|(0<<8)|(5<<12))  // PUSH_NONVOL rbp
+
+	// Consistent child UNWIND_INFO: ver=1, flags=CHAININFO(4), FrameReg=5(RBP), FrameOff=0
+	img[childStart+0x20] = 0x90
+	img[childUI+0] = 0x21
+	img[childUI+1] = 0x08
+	img[childUI+2] = 2
+	img[childUI+3] = 0x05
+	binary.LittleEndian.PutUint16(img[childUI+4:], uint16(4)|(4<<8)|(3<<12)) // SAVE_NONVOL rbx @ 10*8=80
+	binary.LittleEndian.PutUint16(img[childUI+6:], 10)
+	binary.LittleEndian.PutUint32(img[childUI+8:], primStart)
+	binary.LittleEndian.PutUint32(img[childUI+12:], primEnd)
+	binary.LittleEndian.PutUint32(img[childUI+16:], primUI)
+
+	// Inconsistent child UNWIND_INFO: FrameReg=0 chained to FrameReg=5 primary
+	img[badChildStart+0x20] = 0x90
+	img[badChildUI+0] = 0x21
+	img[badChildUI+1] = 0x08
+	img[badChildUI+2] = 2
+	img[badChildUI+3] = 0x00
+	binary.LittleEndian.PutUint16(img[badChildUI+4:], uint16(4)|(4<<8)|(3<<12))
+	binary.LittleEndian.PutUint16(img[badChildUI+6:], 10)
+	binary.LittleEndian.PutUint32(img[badChildUI+8:], primStart)
+	binary.LittleEndian.PutUint32(img[badChildUI+12:], primEnd)
+	binary.LittleEndian.PutUint32(img[badChildUI+16:], primUI)
+
+	// Inconsistent child UNWIND_INFO: FrameReg=5, FrameOff=16 chained to FrameOff=0 primary
+	img[badOffStart+0x20] = 0x90
+	img[badOffUI+0] = 0x21
+	img[badOffUI+1] = 0x08
+	img[badOffUI+2] = 2
+	img[badOffUI+3] = 0x15
+	binary.LittleEndian.PutUint16(img[badOffUI+4:], uint16(4)|(4<<8)|(3<<12))
+	binary.LittleEndian.PutUint16(img[badOffUI+6:], 10)
+	binary.LittleEndian.PutUint32(img[badOffUI+8:], primStart)
+	binary.LittleEndian.PutUint32(img[badOffUI+12:], primEnd)
+	binary.LittleEndian.PutUint32(img[badOffUI+16:], primUI)
+
+	// Unrelated target function UNWIND_INFO
+	img[otherUI+0] = 0x01
+	img[otherUI+1] = 0x04
+	img[otherUI+2] = 1
+	img[otherUI+3] = 0x00
+	binary.LittleEndian.PutUint16(img[otherUI+4:], uint16(4)|(2<<8)|(4<<12)) // ALLOC_SMALL 40
+
+	// Non-FP function with lea rsp, [rbp+0]; pop rbp; ret (must NOT match epilogue since FrameReg=0)
+	copy(img[noFPStart+0x20:], []byte{0x48, 0x8D, 0x65, 0x00, 0x5D, 0xC3})
+	img[noFPUI+0] = 0x01
+	img[noFPUI+1] = 0x08
+	img[noFPUI+2] = 2
+	img[noFPUI+3] = 0x00
+	binary.LittleEndian.PutUint16(img[noFPUI+4:], uint16(4)|(1<<8)|(0<<12)) // ALLOC_LARGE 0x200
+	binary.LittleEndian.PutUint16(img[noFPUI+6:], 64)
+
+	// Invalid UNWIND_INFO version=3 at ret (metadata MUST fail before epilogue fast path)
+	img[badVerStart+0x10] = 0xC3
+	img[badVerUI+0] = 0x03 // version 3 (invalid)
+	img[badVerUI+1] = 0x00
+	img[badVerUI+2] = 0
+	img[badVerUI+3] = 0
+
+	// v2 UNWIND_INFO with UWOP_EPILOG declaring ONLY [v2End-6, v2End)
+	img[v2Start+0x20] = 0xC3 // bare ret OUTSIDE declared v2 epilogue
+	copy(img[v2End-6:], []byte{0x48, 0x83, 0xC4, 0x28, 0x5D, 0xC3})
+	img[v2UI+0] = 0x02 // ver=2
+	img[v2UI+1] = 0x08
+	img[v2UI+2] = 3 // 1 UWOP_EPILOG + 2 ALLOC_LARGE
+	img[v2UI+3] = 0x00
+	binary.LittleEndian.PutUint16(img[v2UI+4:], uint16(6)|(6<<8)|(1<<12))   // UWOP_EPILOG size=6, end=1
+	binary.LittleEndian.PutUint16(img[v2UI+6:], uint16(4)|(1<<8)|(0<<12))   // ALLOC_LARGE 0x200
+	binary.LittleEndian.PutUint16(img[v2UI+8:], 64)
+
+	primRF := putRF(img, primRFOff, primStart, primEnd, primUI)
+	childRF := putRF(img, childRFOff, childStart, childEnd, childUI)
+	badChildRF := putRF(img, badChildRFOff, badChildStart, badChildEnd, badChildUI)
+	badOffRF := putRF(img, badOffRFOff, badOffStart, badOffEnd, badOffUI)
+	otherRF := putRF(img, otherRFOff, otherStart, otherEnd, otherUI)
+	noFPRF := putRF(img, noFPRFOff, noFPStart, noFPEnd, noFPUI)
+	badVerRF := putRF(img, badVerRFOff, badVerStart, badVerEnd, badVerUI)
+	v2RF := putRF(img, v2RFOff, v2Start, v2End, v2UI)
+
+	mockFns = []mockFnEntry{
+		{imgBase + uintptr(primStart), imgBase + uintptr(primEnd), primRF},
+		{imgBase + uintptr(childStart), imgBase + uintptr(childEnd), childRF},
+		{imgBase + uintptr(badChildStart), imgBase + uintptr(badChildEnd), badChildRF},
+		{imgBase + uintptr(badOffStart), imgBase + uintptr(badOffEnd), badOffRF},
+		{imgBase + uintptr(otherStart), imgBase + uintptr(otherEnd), otherRF},
+		{imgBase + uintptr(noFPStart), imgBase + uintptr(noFPEnd), noFPRF},
+		{imgBase + uintptr(badVerStart), imgBase + uintptr(badVerEnd), badVerRF},
+		{imgBase + uintptr(v2Start), imgBase + uintptr(v2End), v2RF},
+	}
+
+	run := func(regions []mockMemRegion, pc uintptr, rf *winRuntimeFunction, ctx winContext) (bool, []uintptr) {
+		mockRegions = append([]mockMemRegion{{lo: imgBase, data: img}}, regions...)
+		mockProbed = nil
+		ok := winProfValidateUnwindFrame(1, imgBase, pc, rf, &ctx)
+		out := append([]uintptr(nil), mockProbed...)
+		return ok, out
+	}
+
+	// 1. Consistent UNW_FLAG_CHAININFO: child SAVE_NONVOL rbx@80 MUST probe RBP+80 (0x8090), NOT RSP+80 (0x8050).
+	ctxChain := winContext{rsp: 0x8000, rbp: 0x8040}
+	if ok, probed := run([]mockMemRegion{{0x8000, make([]byte, 0x80)}}, imgBase+uintptr(childStart+0x20), childRF, ctxChain); ok {
+		t.Fatalf("consistent chain failed to reject unmapped RBP+80 (0x8090); probed=%#x", probed)
+	} else if !slices.Contains(probed, 0x8090) || slices.Contains(probed, 0x8050) {
+		t.Fatalf("consistent chain probed %#x, want 0x8090 and NOT 0x8050", probed)
+	}
+	if ok, probed := run([]mockMemRegion{{0x8000, make([]byte, 0x50)}, {0x8090, make([]byte, 0x10)}}, imgBase+uintptr(childStart+0x20), childRF, ctxChain); !ok {
+		t.Fatalf("consistent chain rejected valid RBP+80 (0x8090); probed=%#x", probed)
+	} else if !slices.Contains(probed, 0x8090) || slices.Contains(probed, 0x8050) {
+		t.Fatalf("consistent chain probed %#x, want 0x8090 and NOT 0x8050", probed)
+	}
+
+	// 2. Inconsistent UNW_FLAG_CHAININFO (child FrameReg=0 or mismatched FrameOff) MUST BE REJECTED.
+	fullStack := []mockMemRegion{{0x8000, make([]byte, 0x400)}}
+	if ok, _ := run(fullStack, imgBase+uintptr(badChildStart+0x20), badChildRF, ctxChain); ok {
+		t.Fatal("inconsistent chain (child FrameReg=0, parent FrameReg=RBP) must be rejected")
+	}
+	if ok, _ := run(fullStack, imgBase+uintptr(badOffStart+0x20), badOffRF, ctxChain); ok {
+		t.Fatal("inconsistent chain (child FrameOff=16, parent FrameOff=0) must be rejected")
+	}
+
+	// 3. Invalid UNWIND_INFO version MUST fail BEFORE epilogue fast path.
+	tinyStack := []mockMemRegion{{0x70000000, make([]byte, 4096)}}
+	ctxTop := winContext{rsp: 0x70000ff8, rbp: 0x1000}
+	if ok, _ := run(tinyStack, imgBase+uintptr(badVerStart+0x10), badVerRF, ctxTop); ok {
+		t.Fatal("invalid UNWIND_INFO version=3 must fail before epilogue fast path")
+	}
+
+	// 4. lea rsp, [reg+0] only accepted when FrameReg != 0 && reg == FrameReg.
+	ctxFP := winContext{rsp: 0x70000fe0, rbp: 0x70000ff0, rbx: 0x70000ff0}
+	if ok, _ := run(tinyStack, imgBase+uintptr(primStart+0x80), primRF, ctxFP); !ok {
+		t.Fatal("lea rsp, [rbp+0]; pop rbp; ret with FrameReg=RBP must be accepted")
+	}
+	// With rbp unmapped (0x1000) and rbx mapped (0x70000ff0), lea rsp, [rbx+0]
+	// would wrongly succeed if accepted as an epilogue; rejecting it falls back
+	// to Pass 2 prologue unwinding which checks rbp and returns false.
+	ctxBadReg := winContext{rsp: 0x70000fe0, rbp: 0x1000, rbx: 0x70000ff0}
+	if ok, _ := run(tinyStack, imgBase+uintptr(primStart+0x90), primRF, ctxBadReg); ok {
+		t.Fatal("lea rsp, [rbx+0]; pop rbp; ret with FrameReg=RBP must NOT be accepted as epilogue")
+	}
+	if ok, _ := run(tinyStack, imgBase+uintptr(noFPStart+0x20), noFPRF, ctxFP); ok {
+		t.Fatal("lea rsp, [rbp+0]; pop rbp; ret with FrameReg=0 must NOT be accepted as epilogue")
+	}
+
+	// 5. v2 UWOP_EPILOG: ret inside declared [v2End-6, v2End) passes; bare ret outside fails with tiny stack.
+	if ok, _ := run(tinyStack, imgBase+uintptr(v2End-1), v2RF, ctxTop); !ok {
+		t.Fatal("v2 UWOP_EPILOG ret inside declared epilogue must succeed")
+	}
+	if ok, _ := run(tinyStack, imgBase+uintptr(v2Start+0x20), v2RF, ctxTop); ok {
+		t.Fatal("v2 bare ret outside declared UWOP_EPILOG must NOT take epilogue fast path")
+	}
+
+	// 6. Chained-fragment jmp rel32 vs genuine tail-call jmp rel32.
+	if ok, _ := run(tinyStack, imgBase+uintptr(primStart+0x30), primRF, ctxTop); ok {
+		t.Fatal("jmp rel32 to chained cold fragment of same primary must NOT be treated as tail call")
+	}
+	if ok, _ := run(tinyStack, imgBase+uintptr(primStart+0x40), primRF, ctxTop); !ok {
+		t.Fatal("jmp rel32 to distinct function must be treated as valid tail-call epilogue")
+	}
+
+	// 7. Indirect tail-call encodings (48 FF E0, FF E0, 41 FF E0, 48 FF 25).
+	for _, tc := range []struct {
+		name string
+		off  uint32
+	}{
+		{"rex_w_jmp_rax", 0x50},
+		{"jmp_rax", 0x58},
+		{"rex_b_jmp_r8", 0x60},
+		{"rex_w_jmp_rip_ind", 0x68},
+	} {
+		if ok, _ := run(tinyStack, imgBase+uintptr(primStart+tc.off), primRF, ctxTop); !ok {
+			t.Fatalf("indirect tail-call epilogue %s unexpectedly rejected", tc.name)
+		}
+	}
+
+	// 8. Classic add rsp, 40; pop rbp; ret vs ret at page end.
+	if ok, _ := run(tinyStack, imgBase+uintptr(primStart+0xa5), primRF, ctxTop); !ok {
+		t.Fatal("epilogue at ret with mapped [RSP, RSP+8) must succeed even with caller RBP=0x1000")
+	}
+	if ok, _ := run(tinyStack, imgBase+uintptr(primStart+0xa0), primRF, ctxTop); ok {
+		t.Fatal("epilogue at add rsp, 40; pop rbp; ret with unmapped [RSP+48] must fail")
+	}
+	if ok, _ := run(tinyStack, imgBase+uintptr(primStart+0xa0), primRF, winContext{rsp: 0x70000040, rbp: 0x1000}); !ok {
+		t.Fatal("epilogue at add rsp, 40; pop rbp; ret with mapped stack must succeed")
+	}
+}
+`

@@ -36,6 +36,11 @@ func winResumeThread(h uintptr) uint32
 //go:linkname winGetThreadContext stdcall.GetThreadContext
 func winGetThreadContext(h uintptr, ctx *winContext) int32
 
+//go:nosplit
+func winProfLookupFn(pc uintptr, imageBase *uintptr) *winRuntimeFunction {
+	return winRtlLookupFunctionEntry(pc, imageBase, nil)
+}
+
 // winProfUnwindContext walks up to winProfMaxStack frames from a suspended
 // Win64 CONTEXT using SEH RtlLookupFunctionEntry + RtlVirtualUnwind while
 // validating every unwind-accessed stack and frame-register address via

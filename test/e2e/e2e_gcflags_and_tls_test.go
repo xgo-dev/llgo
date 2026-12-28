@@ -14,7 +14,7 @@ func TestE2E_LinknameCalleeConverthashWarmCacheInvalidation(t *testing.T) {
 	t.Parallel()
 
 	workDir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	writeTestFile(t, workDir, "go.mod", "module example.com/linkcase\n\ngo 1.24\n")
 	writeTestFile(t, workDir, "dep/dep.go", `package dep
 
@@ -140,10 +140,14 @@ import _ "unsafe"
 //go:linkname gtlsWords runtime.gTLS
 var gtlsWords [8]uintptr
 
+var gtlsPtr = &gtlsWords
+
 func main() {
-	// Zero-panic main reading runtime.gTLS directly (word 2 = m, word 6 = mcache).
-	// With real runtime.init + &runtime.gTLS both are non-zero; with dummy stack TLS both are 0.
-	println("GTLS", gtlsWords[2] != 0, gtlsWords[6] != 0)
+	// Zero-panic main reading runtime.gTLS directly and via package-level pointer
+	// (word 2 = m, word 6 = mcache). With real runtime.init + &runtime.gTLS both
+	// are non-zero and gtlsPtr is materialized at runtime in init(), never folded
+	// into a static ELF TLS relocation.
+	println("GTLS", gtlsWords[2] != 0, gtlsWords[6] != 0, gtlsPtr != nil && gtlsPtr[2] != 0 && gtlsPtr[6] != 0)
 }
 `)
 				binName := "prog"
@@ -153,8 +157,8 @@ func main() {
 				binPath := filepath.Join(workDir, binName)
 				llgoBuild(t, buildOpts{Dir: workDir, Output: binPath, Opt: opt})
 				out, errOut := runNativeBinaryStreams(t, binPath)
-				if !strings.Contains(out+errOut, "GTLS true true") {
-					t.Fatalf("%s expected initialized runtime.gTLS (m!=0, mcache!=0), got out=%q err=%q", opt, out, errOut)
+				if !strings.Contains(out+errOut, "GTLS true true true") {
+					t.Fatalf("%s expected initialized runtime.gTLS (m!=0, mcache!=0, ptr!=nil), got out=%q err=%q", opt, out, errOut)
 				}
 			})
 		}
@@ -262,13 +266,23 @@ func main() {
 		t.Fatalf("runtime selective converthash missing diagnostic: out=%s err=%s", out, errOut)
 	}
 
-	// 5. `-O2 -gcflags=-l` stamps noinline in LLVM IR on package-defined functions.
+	// 5. `-O2 -gcflags=-l` stamps function noinline AND call-site noinline in LLVM IR.
 	irOut, irErr, err := runLLGOCommand(t, workDir, nil,
 		"ir", "-O2", "-cache-dir="+sharedE2ECache(), "-gcflags=-l", "./app")
 	if err != nil {
 		t.Fatalf("llgo ir -O2 -gcflags=-l failed: %v\nstdout=%s\nstderr=%s", err, irOut, irErr)
 	}
-	if !strings.Contains(irOut, "noinline") {
-		t.Fatalf("llgo ir -O2 -gcflags=-l missing noinline attribute:\n%s", irOut)
+	if !strings.Contains(irOut, "noinline") || !strings.Contains(irOut, ") noinline") {
+		t.Fatalf("llgo ir -O2 -gcflags=-l missing function/call-site noinline:\n%s", irOut)
+	}
+
+	// 6. `-O2 -gcflags=-N` stamps noinline optnone in LLVM IR so LTO preserves -N.
+	irNOut, irNErr, err := runLLGOCommand(t, workDir, nil,
+		"ir", "-O2", "-cache-dir="+sharedE2ECache(), "-gcflags=-N", "./app")
+	if err != nil {
+		t.Fatalf("llgo ir -O2 -gcflags=-N failed: %v\nstdout=%s\nstderr=%s", err, irNOut, irNErr)
+	}
+	if !strings.Contains(irNOut, "noinline optnone") {
+		t.Fatalf("llgo ir -O2 -gcflags=-N missing noinline optnone:\n%s", irNOut)
 	}
 }

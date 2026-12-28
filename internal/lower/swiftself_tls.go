@@ -197,7 +197,8 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec) {
 	cgu.Funcs = keptFuncs
 
 	// Keep ExternDecl runtime.gTLS iff a non-runtime CGU actually reloads TLS
-	// (e.g. a C-to-Go //export wrapper); prune unused declarations otherwise.
+	// (e.g. a C-to-Go //export wrapper) or still references it in static global
+	// relocations; prune unused declarations otherwise.
 	hasDefinedGTLS := false
 	hasExternGTLS := false
 	for i := range cgu.Globals {
@@ -206,6 +207,11 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec) {
 				hasExternGTLS = true
 			} else {
 				hasDefinedGTLS = true
+			}
+		}
+		for _, rel := range cgu.Globals[i].Relocs {
+			if rel.Sym == "runtime.gTLS" {
+				needGTLSDecl = true
 			}
 		}
 	}

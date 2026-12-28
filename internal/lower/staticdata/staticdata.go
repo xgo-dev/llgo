@@ -285,6 +285,13 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	pt := b.cgu.Type(physTID)
 	data := g.DataCopy()
 	relocs := b.toLIRRelocs(g.RelocsCopy())
+	if !b.disableTLS {
+		for _, rel := range relocs {
+			if rel.Sym == "runtime.gTLS" {
+				return fmt.Errorf("staticdata: global %q cannot hold static relocation to thread-local symbol %q", g.Sym, rel.Sym)
+			}
+		}
+	}
 	if int64(len(data)) > pt.Size() {
 		return fmt.Errorf("staticdata: global %q data len %d exceeds type size %d", g.Sym, len(data), pt.Size())
 	}

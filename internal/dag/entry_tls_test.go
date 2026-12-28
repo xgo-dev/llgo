@@ -2,6 +2,7 @@ package dag
 
 import (
 	"context"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"strings"
@@ -251,7 +252,11 @@ func TestPerPackageConverthashCacheKeyAndScoping(t *testing.T) {
 		spec:           spec,
 		entryPkgPath:   "main",
 		reachableOrder: []string{"main", "example.com/lib"},
-		facts:          facts,
+		l2ByPkg: map[string]*l2Entry{
+			"main":            {pkgPath: "main", rawSummary: mainSum},
+			"example.com/lib": {pkgPath: "example.com/lib", rawSummary: libSum},
+		},
+		facts: facts,
 	}
 	baseCfg := computeCodegenConfigDigest(spec, build.Config{OptLevel: build.OptO2}, "precise", coro.ModeStackless)
 
@@ -399,7 +404,209 @@ func TestInspectPackagesPerPackageDisableOpt(t *testing.T) {
 	if strings.Contains(libArt.IR, "minsize") {
 		t.Fatalf("example.com/inspn/lib with -gcflags=...=-N must NOT emit minsize:\n%s", libArt.IR)
 	}
+	if !strings.Contains(libArt.IR, "optnone") {
+		t.Fatalf("example.com/inspn/lib with -gcflags=...=-N must emit optnone for LTO preservation:\n%s", libArt.IR)
+	}
 	if !strings.Contains(mainArt.IR, "minsize") {
 		t.Fatalf("main under OptOz without -N must retain minsize:\n%s", mainArt.IR)
+	}
+}
+
+func TestGCFlagsDepIndexFailClosedSharedStdIsolationRuntimeHooksAndDirWhitespace(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Trailing whitespace in Config.Dir must be preserved (never TrimSpace'd).
+	wsDir := filepath.Join(t.TempDir(), "dir with trailing space ")
+	if got := resolveGCFlagsWorkDir(build.Config{Dir: wsDir}); got != wsDir {
+		t.Fatalf("resolveGCFlagsWorkDir(%q) = %q, want trailing space preserved", wsDir, got)
+	}
+
+	// 2. Missing l2sum sidecar must fail closed in inlineCandidateCalleePkgs so
+	// stale caller objects (e.g. bridge.o calling dep via linkname) are NOT reused.
+	depSum := &goir.RawSummary{
+		PkgPath: "example.com/dep",
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/dep.Conv"}},
+	}
+	bridgeSum := &goir.RawSummary{
+		PkgPath: "example.com/bridge",
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/bridge.Call"}},
+	}
+	factsMissing := ipa.Analyze([]*goir.RawSummary{bridgeSum, depSum}, ipa.PlanOptions{EntryID: "example.com/bridge"})
+	prepMissing := &preparedBuild{
+		spec:           spec,
+		entryPkgPath:   "example.com/bridge",
+		reachableOrder: []string{"example.com/bridge", "example.com/dep"},
+		l2ByPkg: map[string]*l2Entry{
+			"example.com/bridge": {pkgPath: "example.com/bridge", rawSummary: nil}, // simulates evicted l2sum
+			"example.com/dep":    {pkgPath: "example.com/dep", rawSummary: depSum},
+		},
+		facts: factsMissing,
+	}
+	cands := inlineCandidateCalleePkgs(prepMissing, nil, "example.com/bridge")
+	if !containsStr(cands, "example.com/dep") {
+		t.Fatalf("missing l2sum must fail closed and include example.com/dep, got %v", cands)
+	}
+	baseCfg := computeCodegenConfigDigest(spec, build.Config{OptLevel: build.OptO2}, "precise", coro.ModeStackless)
+	k1, err := computePkgCodegenConfig(baseCfg, build.Config{OptLevel: build.OptO2}, prepMissing, nil, "example.com/bridge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := computePkgCodegenConfig(baseCfg, build.Config{
+		OptLevel: build.OptO2,
+		GCFlags:  []string{"example.com/dep=-d=converthash=qy"},
+	}, prepMissing, nil, "example.com/bridge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k1 == k2 {
+		t.Fatal("missing l2sum fail-closed path must invalidate bridge pkgCfg when dep converthash changes")
+	}
+
+	// 3. Shared stdlib package cache key must use package-scoped IfaceSlotForPkg
+	// so an app-only implementation built with -l does NOT pollute shared stdlib.
+	const testSlot = "io.Reader.Read"
+	sharedSum := &goir.RawSummary{
+		PkgPath: "fmt",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs: []goir.FuncSummary{{
+			Sym:            "fmt.Use",
+			IfaceCallSlots: []string{testSlot},
+		}},
+	}
+	appImplSum := &goir.RawSummary{
+		PkgPath: "example.com/app",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/app.main", IsRoot: true, DirectCalls: []string{"fmt.Use"}},
+			{Sym: "example.com/app.T.Read"},
+		},
+		BoxedImpls: []goir.IfaceImpl{{
+			SlotKey:        testSlot,
+			ConcreteMethod: "example.com/app.T.Read",
+		}},
+	}
+	factsShared := ipa.Analyze([]*goir.RawSummary{sharedSum, appImplSum}, ipa.PlanOptions{
+		EntryID:         "example.com/app",
+		KeepAllSafeStd:  []string{"fmt"},
+		BuildConfigSalt: sha256.Sum256([]byte("test-shared-std")),
+	})
+	if !factsShared.IsSharedStdPkg("fmt") {
+		t.Fatal("expected fmt to be classified as shared stdlib package")
+	}
+	prepShared := &preparedBuild{
+		spec:           spec,
+		entryPkgPath:   "example.com/app",
+		reachableOrder: []string{"fmt", "example.com/app"},
+		l2ByPkg: map[string]*l2Entry{
+			"fmt":             {pkgPath: "fmt", rawSummary: sharedSum},
+			"example.com/app": {pkgPath: "example.com/app", rawSummary: appImplSum},
+		},
+		facts: factsShared,
+	}
+	if fmtCands := inlineCandidateCalleePkgs(prepShared, nil, "fmt"); containsStr(fmtCands, "example.com/app") {
+		t.Fatalf("shared stdlib fmt must not depend on app-only interface impl, got %v", fmtCands)
+	}
+	fmtPlain, err := computePkgCodegenConfig(baseCfg, build.Config{OptLevel: build.OptO2}, prepShared, nil, "fmt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmtAppL, err := computePkgCodegenConfig(baseCfg, build.Config{
+		OptLevel: build.OptO2,
+		GCFlags:  []string{"example.com/app=-l"},
+	}, prepShared, nil, "fmt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmtPlain != fmtAppL {
+		t.Fatal("app-only -l must not pollute shared stdlib fmt pkgCfg")
+	}
+
+	// 4. runtime=-l must disable lowering inline runtime hooks (available_externally
+	// runtime.gcPush*) and invalidate caller pkgCfg.
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/rthook\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const hookMain = `package main
+
+var sink *int
+
+//go:noinline
+func alloc(v int) *int {
+	p := new(int)
+	*p = v
+	return p
+}
+
+//go:noinline
+func work(x int) int {
+	a := alloc(x)
+	b := alloc(x + 1)
+	sink = b
+	return *a + *b
+}
+
+func main() {
+	println(work(7))
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(hookMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	drv, err := NewDriver(DriverConfig{
+		Backend:  be,
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	defer drv.Close()
+
+	artsOn, _, err := drv.InspectPackages(context.Background(), build.Config{
+		Dir:      modDir,
+		Target:   spec,
+		OptLevel: build.OptO2,
+	}, false, ".")
+	if err != nil {
+		t.Fatalf("InspectPackages(default): %v", err)
+	}
+	artsRtL, _, err := drv.InspectPackages(context.Background(), build.Config{
+		Dir:      modDir,
+		Target:   spec,
+		OptLevel: build.OptO2,
+		GCFlags:  []string{"runtime=-l"},
+	}, false, ".")
+	if err != nil {
+		t.Fatalf("InspectPackages(runtime=-l): %v", err)
+	}
+	irOn := artsOn["main"].IR
+	irRtL := artsRtL["main"].IR
+	if !strings.Contains(irOn, "available_externally") || !strings.Contains(irOn, "runtime.gcPush") {
+		t.Fatalf("expected default -O2 IR to attach available_externally runtime.gcPush hook:\n%s", irOn)
+	}
+	if strings.Contains(irRtL, `define available_externally`) && strings.Contains(irRtL, "runtime.gcPush") {
+		t.Fatalf("-gcflags=runtime=-l must suppress available_externally runtime.gcPush inline hooks:\n%s", irRtL)
+	}
+	// Also confirm computePkgCodegenConfig distinguishes runtime=-l.
+	mainCfgOn, err := computePkgCodegenConfig(baseCfg, build.Config{OptLevel: build.OptO2}, prepShared, nil, "example.com/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainCfgRtL, err := computePkgCodegenConfig(baseCfg, build.Config{
+		OptLevel: build.OptO2,
+		GCFlags:  []string{"runtime=-l"},
+	}, prepShared, nil, "example.com/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mainCfgOn == mainCfgRtL {
+		t.Fatal("computePkgCodegenConfig must distinguish runtime=-l for non-runtime packages")
 	}
 }

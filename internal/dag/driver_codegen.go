@@ -74,7 +74,7 @@ func (d *Driver) lowerPackageToCGU(
 	}
 	pkgOptO0 := cfg.OptLevel == build.OptO0 || pkgGC.DisableOpt
 	var readFn, readRuntimeFn func(string) (goir.Func, bool)
-	if br != nil && !pkgGC.DisableInline {
+	if br != nil && !pkgGC.DisableInline && !pkgGC.DisableOpt {
 		readFn = wrapCrossPkgBodyReader(cfg, prep, pkgPath, pkgGC, br.read)
 		if !pkgOptO0 && pkgUsesRuntimeInlineHelpers(prep, pkgPath) {
 			readRuntimeFn = wrapRuntimeBodyReader(cfg, prep, pkgGC, br.readRuntime)
@@ -84,7 +84,7 @@ func (d *Driver) lowerPackageToCGU(
 		Target:          prep.spec,
 		ReadBody:        readFn,
 		ReadRuntimeBody: readRuntimeFn,
-		DisableInline:   pkgGC.DisableInline,
+		DisableInline:   pkgGC.DisableInline || pkgGC.DisableOpt,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 4 opt %s: %w", pkgPath, err)
 	}
@@ -113,11 +113,20 @@ func (d *Driver) lowerPackageToCGU(
 		abiGoVersion = prep.goTC.Version
 	}
 	effDbg := effectiveBuildDebugInfo(prep.spec, cfg, prep.ldSpec, isIR)
+	rtHooksDisabled := false
+	if !pkgOptO0 && !pkgGC.DisableInline && pkgPath != "runtime" && len(cfg.GCFlags) > 0 {
+		var rtErr error
+		rtHooksDisabled, rtErr = resolveRuntimeHooksDisabled(cfg, prep)
+		if rtErr != nil {
+			return nil, midDur, 0, rtErr
+		}
+	}
 	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
 	lowerOpts.SaturatingFloatToInt = pkgGC.SaturatingFloatToInt
 	lowerOpts.DisableInline = pkgGC.DisableInline
+	lowerOpts.DisableOpt = pkgGC.DisableOpt
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
-	lowerOpts.InlineRuntimeHooks = !pkgOptO0 && !pkgGC.DisableInline && pkgPath != "runtime"
+	lowerOpts.InlineRuntimeHooks = !pkgOptO0 && !pkgGC.DisableInline && !rtHooksDisabled && pkgPath != "runtime"
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||
 		coroMode != coro.ModeStackless ||
 		(cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground)

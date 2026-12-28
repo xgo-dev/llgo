@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -211,8 +212,10 @@ func cleanTestMainDir(dir string) string {
 	return clean
 }
 
+// resolveGCFlagsWorkDir returns the absolute working directory matching the
+// package loader, preserving significant leading/trailing whitespace in cfg.Dir.
 func resolveGCFlagsWorkDir(cfg build.Config) string {
-	workDir := strings.TrimSpace(cfg.Dir)
+	workDir := cfg.Dir
 	if workDir == "" {
 		if wd, err := os.Getwd(); err == nil {
 			workDir = wd
@@ -294,6 +297,31 @@ func resolveRuntimeUnitGCFlags(cfg build.Config, goTC *toolchain.GoToolchain) (b
 	})
 }
 
+func resolveEffectiveRuntimeGCFlags(cfg build.Config, prep *preparedBuild) (build.GCFlagsPkgOptions, error) {
+	if prep != nil && prep.nodeByPkg["runtime"] != nil {
+		return resolvePkgGCFlags(cfg, prep, "runtime")
+	}
+	var goTC *toolchain.GoToolchain
+	if prep != nil {
+		goTC = prep.goTC
+	}
+	return resolveRuntimeUnitGCFlags(cfg, goTC)
+}
+
+func resolveRuntimeHooksDisabled(cfg build.Config, prep *preparedBuild) (bool, error) {
+	if len(cfg.GCFlags) == 0 {
+		return false, nil
+	}
+	rtGC, err := resolveEffectiveRuntimeGCFlags(cfg, prep)
+	if err != nil {
+		if prep != nil && slices.Contains(prep.reachableOrder, "runtime") {
+			return false, err
+		}
+		return false, nil
+	}
+	return rtGC.DisableInline || rtGC.DisableOpt, nil
+}
+
 func resolvePkgSaturatingFloatToInt(cfg build.Config, prep *preparedBuild, pkgPath string) (bool, error) {
 	opts, err := resolvePkgGCFlags(cfg, prep, pkgPath)
 	if err != nil {
@@ -340,26 +368,15 @@ func wrapCrossPkgBodyReader(
 	if baseRead == nil || len(cfg.GCFlags) == 0 || prep == nil {
 		return baseRead
 	}
-	pkgPaths := make([]string, 0, len(prep.l2ByPkg))
+	pkgSet := make(map[string]bool, len(prep.l2ByPkg))
 	for p := range prep.l2ByPkg {
-		pkgPaths = append(pkgPaths, p)
+		pkgSet[p] = true
 	}
-	slices.SortFunc(pkgPaths, func(a, b string) int {
-		if len(a) != len(b) {
-			return len(b) - len(a)
-		}
-		return strings.Compare(a, b)
-	})
 	return func(sym string) (goir.Func, bool) {
-		for _, p := range pkgPaths {
-			if isPkgOwnSym(sym, p) {
-				if p != callerPkg {
-					calleeGC, err := resolvePkgGCFlags(cfg, prep, p)
-					if err != nil || calleeGC.DisableInline || calleeGC.SaturatingFloatToInt != callerGC.SaturatingFloatToInt {
-						return goir.Func{}, false
-					}
-				}
-				break
+		if p, ok := resolveSymOwnerPkg(sym, nil, pkgSet); ok && p != callerPkg {
+			calleeGC, err := resolvePkgGCFlags(cfg, prep, p)
+			if err != nil || calleeGC.DisableInline || calleeGC.DisableOpt || calleeGC.SaturatingFloatToInt != callerGC.SaturatingFloatToInt {
+				return goir.Func{}, false
 			}
 		}
 		return baseRead(sym)
@@ -377,100 +394,205 @@ func wrapRuntimeBodyReader(
 	if baseRead == nil || len(cfg.GCFlags) == 0 || prep == nil {
 		return baseRead
 	}
-	rtGC, err := resolvePkgGCFlags(cfg, prep, "runtime")
-	if err != nil || rtGC.DisableInline || rtGC.SaturatingFloatToInt != callerGC.SaturatingFloatToInt {
+	rtGC, err := resolveEffectiveRuntimeGCFlags(cfg, prep)
+	if err != nil || rtGC.DisableInline || rtGC.DisableOpt || rtGC.SaturatingFloatToInt != callerGC.SaturatingFloatToInt {
 		return nil
 	}
 	return baseRead
 }
 
-// inlineCandidateCalleePkgs collects every reachable codegen package whose
-// bodies can be read into pPath during midend devirtualization/inlining:
-// reachable transitive imports, //go:linkname / direct-call / devirtualized
-// callee packages (transitively closed), and "runtime" when ReadRuntimeBody
-// is enabled. Unrelated callers (e.g. main when compiling lib) and pruned
-// type-only packages outside reachableOrder are excluded.
-func inlineCandidateCalleePkgs(prep *preparedBuild, diskCache *DiskCache, pPath string) []string {
+// resolveSymOwnerPkg maps an LLGo symbol to its owning package in O(1) expected
+// time using the prebuilt symbol table and right-to-left dot prefix probes.
+func resolveSymOwnerPkg(sym string, symOwner map[string]string, pkgSet map[string]bool) (string, bool) {
+	if sym == "" {
+		return "", false
+	}
+	if symOwner != nil {
+		if p, ok := symOwner[sym]; ok {
+			return p, true
+		}
+	}
+	s := sym
+	if strings.HasPrefix(s, "(*") {
+		if closeIdx := strings.IndexByte(s, ')'); closeIdx > 2 {
+			s = s[2:closeIdx]
+		}
+	} else if strings.HasPrefix(s, "(") {
+		if closeIdx := strings.IndexByte(s, ')'); closeIdx > 1 {
+			s = s[1:closeIdx]
+		}
+	}
+	slashIdx := strings.LastIndexByte(s, '/')
+	for idx := strings.LastIndexByte(s, '.'); idx > slashIdx && idx > 0; idx = strings.LastIndexByte(s[:idx], '.') {
+		cand := s[:idx]
+		if pkgSet[cand] {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// gcFlagsDepIndex precomputes O(P+S) cross-package inline dependency adjacency
+// once per preparedBuild so computePkgCodegenConfig never rescans all packages
+// per caller. When any reachable package's L2 summary is missing/unreadable on
+// disk (warm IPA-plan hit with evicted l2sum sidecar), queries fail closed by
+// keying on all reachable packages.
+type gcFlagsDepIndex struct {
+	allReachable []string
+	adj          map[string][]string
+	missingSum   map[string]bool
+	mu           sync.Mutex
+	closureCache map[string][]string
+}
+
+func buildGCFlagsDepIndex(prep *preparedBuild, diskCache *DiskCache) *gcFlagsDepIndex {
+	idx := &gcFlagsDepIndex{
+		adj:          make(map[string][]string, len(prep.reachableOrder)),
+		missingSum:   make(map[string]bool),
+		closureCache: make(map[string][]string, len(prep.reachableOrder)),
+	}
 	if prep == nil {
-		return nil
+		return idx
 	}
-	reachableSet := make(map[string]bool, len(prep.reachableOrder))
-	reachPkgs := make([]string, 0, len(prep.reachableOrder))
+	reachSet := make(map[string]bool, len(prep.reachableOrder))
 	for _, rp := range prep.reachableOrder {
-		if !reachableSet[rp] {
-			reachableSet[rp] = true
-			reachPkgs = append(reachPkgs, rp)
+		if !reachSet[rp] {
+			reachSet[rp] = true
+			idx.allReachable = append(idx.allReachable, rp)
 		}
 	}
-	slices.SortFunc(reachPkgs, func(a, b string) int {
-		if len(a) != len(b) {
-			return len(b) - len(a)
-		}
-		return strings.Compare(a, b)
-	})
+	slices.Sort(idx.allReachable)
 
-	seen := map[string]bool{pPath: true}
-	var out []string
-	queue := []string{pPath}
-	addPkg := func(dep string) {
-		if dep == "" || seen[dep] || !reachableSet[dep] {
-			return
-		}
-		seen[dep] = true
-		out = append(out, dep)
-		queue = append(queue, dep)
-	}
-	addSym := func(sym string) {
-		if sym == "" {
-			return
-		}
-		for _, rp := range reachPkgs {
-			if isPkgOwnSym(sym, rp) {
-				addPkg(rp)
-				return
-			}
-		}
-	}
-
-	if pkgUsesRuntimeInlineHelpers(prep, pPath) {
-		addPkg("runtime")
-	}
-
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, dep := range prep.transDepsByPkg[cur] {
-			addPkg(dep)
-		}
-		sum := loadL2RawSummary(prep.l2ByPkg[cur], diskCache)
+	// Pass 1: load each reachable package's summary once and index defined syms.
+	sums := make(map[string]*goir.RawSummary, len(idx.allReachable))
+	symOwner := make(map[string]string, len(idx.allReachable)*16)
+	for _, rp := range idx.allReachable {
+		sum := loadL2RawSummary(prep.l2ByPkg[rp], diskCache)
 		if sum == nil {
+			idx.missingSum[rp] = true
 			continue
 		}
+		sums[rp] = sum
 		for i := range sum.Funcs {
-			fs := &sum.Funcs[i]
-			for _, sym := range fs.DirectCalls {
-				addSym(sym)
+			if sym := sum.Funcs[i].Sym; sym != "" {
+				symOwner[sym] = rp
 			}
-			for _, sym := range fs.DataRefs {
-				addSym(sym)
+		}
+	}
+
+	// Pass 2: build direct package adjacency using O(1) owner lookup and
+	// package-scoped IfaceSlotForPkg (preventing shared stdlib cache pollution).
+	for _, rp := range idx.allReachable {
+		edgeSet := make(map[string]bool)
+		var edges []string
+		addEdge := func(dep string) {
+			if dep == "" || dep == rp || !reachSet[dep] || edgeSet[dep] {
+				return
 			}
-			if prep.facts != nil {
-				for _, slot := range fs.IfaceCallSlots {
-					sf := prep.facts.IfaceSlot(slot)
-					if mono, ok := sf.MonomorphicTarget(); ok {
-						addSym(mono)
+			edgeSet[dep] = true
+			edges = append(edges, dep)
+		}
+		for _, dep := range prep.transDepsByPkg[rp] {
+			addEdge(dep)
+		}
+		if pkgUsesRuntimeInlineHelpers(prep, rp) {
+			addEdge("runtime")
+		}
+		sum := sums[rp]
+		if sum != nil {
+			for i := range sum.Funcs {
+				fs := &sum.Funcs[i]
+				for _, sym := range fs.DirectCalls {
+					if dep, ok := resolveSymOwnerPkg(sym, symOwner, reachSet); ok {
+						addEdge(dep)
 					}
-					if bi, ok := sf.BimorphicTargets(); ok {
-						addSym(bi[0])
-						addSym(bi[1])
+				}
+				for _, sym := range fs.DataRefs {
+					if dep, ok := resolveSymOwnerPkg(sym, symOwner, reachSet); ok {
+						addEdge(dep)
+					}
+				}
+				if prep.facts != nil {
+					for _, slot := range fs.IfaceCallSlots {
+						sf := prep.facts.IfaceSlotForPkg(rp, slot)
+						if mono, ok := sf.MonomorphicTarget(); ok {
+							if dep, ok := resolveSymOwnerPkg(mono, symOwner, reachSet); ok {
+								addEdge(dep)
+							}
+						}
+						if bi, ok := sf.BimorphicTargets(); ok {
+							if dep, ok := resolveSymOwnerPkg(bi[0], symOwner, reachSet); ok {
+								addEdge(dep)
+							}
+							if dep, ok := resolveSymOwnerPkg(bi[1], symOwner, reachSet); ok {
+								addEdge(dep)
+							}
+						}
 					}
 				}
 			}
 		}
+		idx.adj[rp] = edges
+	}
+	return idx
+}
+
+func (idx *gcFlagsDepIndex) candidatesFor(pPath string) []string {
+	idx.mu.Lock()
+	if cached, ok := idx.closureCache[pPath]; ok {
+		idx.mu.Unlock()
+		return cached
+	}
+	idx.mu.Unlock()
+
+	seen := map[string]bool{pPath: true}
+	var out []string
+	queue := []string{pPath}
+	failClosed := false
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if idx.missingSum[cur] {
+			failClosed = true
+			break
+		}
+		for _, dep := range idx.adj[cur] {
+			if !seen[dep] {
+				seen[dep] = true
+				out = append(out, dep)
+				queue = append(queue, dep)
+			}
+		}
+	}
+	if failClosed {
+		out = make([]string, 0, len(idx.allReachable))
+		for _, rp := range idx.allReachable {
+			if rp != pPath {
+				out = append(out, rp)
+			}
+		}
+	} else {
+		slices.Sort(out)
 	}
 
-	slices.Sort(out)
+	idx.mu.Lock()
+	idx.closureCache[pPath] = out
+	idx.mu.Unlock()
 	return out
+}
+
+func (p *preparedBuild) getGCFlagsDepIndex(diskCache *DiskCache) *gcFlagsDepIndex {
+	p.gcDepIdxOnce.Do(func() {
+		p.gcDepIdx = buildGCFlagsDepIndex(p, diskCache)
+	})
+	return p.gcDepIdx
+}
+
+func inlineCandidateCalleePkgs(prep *preparedBuild, diskCache *DiskCache, pPath string) []string {
+	if prep == nil {
+		return nil
+	}
+	return prep.getGCFlagsDepIndex(diskCache).candidatesFor(pPath)
 }
 
 func computePkgCodegenConfig(baseCodegenCfg [32]byte, cfg build.Config, prep *preparedBuild, diskCache *DiskCache, pPath string) ([32]byte, error) {
@@ -478,6 +600,13 @@ func computePkgCodegenConfig(baseCodegenCfg [32]byte, cfg build.Config, prep *pr
 	pkgGC, err := resolvePkgGCFlags(cfg, prep, pPath)
 	if err != nil {
 		return [32]byte{}, err
+	}
+	rtHooksDisabled := false
+	if len(cfg.GCFlags) > 0 && pPath != "runtime" && cfg.OptLevel != build.OptO0 && !pkgGC.DisableOpt && !pkgGC.DisableInline {
+		rtHooksDisabled, err = resolveRuntimeHooksDisabled(cfg, prep)
+		if err != nil {
+			return [32]byte{}, err
+		}
 	}
 	var depChanges []string
 	var depBytes []byte
@@ -487,17 +616,21 @@ func computePkgCodegenConfig(baseCodegenCfg [32]byte, cfg build.Config, prep *pr
 			if depErr != nil {
 				return [32]byte{}, depErr
 			}
-			if depGC.DisableInline || depGC.SaturatingFloatToInt != pkgGC.SaturatingFloatToInt {
+			if depGC.DisableInline || depGC.DisableOpt || depGC.SaturatingFloatToInt != pkgGC.SaturatingFloatToInt {
 				depChanges = append(depChanges, dep)
 				depBytes = append(depBytes, gcFlagsOptionsByte(depGC))
 			}
 		}
 	}
-	if pkgGC.SaturatingFloatToInt || pkgGC.DisableInline || pkgGC.DisableOpt || len(depChanges) > 0 {
+	if pkgGC.SaturatingFloatToInt || pkgGC.DisableInline || pkgGC.DisableOpt || rtHooksDisabled || len(depChanges) > 0 {
 		h := sha256.New()
-		h.Write([]byte("llgo-pkg-gcflags-v2\x00"))
+		h.Write([]byte("llgo-pkg-gcflags-v3\x00"))
 		h.Write(pkgCfg[:])
-		h.Write([]byte{gcFlagsOptionsByte(pkgGC)})
+		var extra byte
+		if rtHooksDisabled {
+			extra = 1
+		}
+		h.Write([]byte{gcFlagsOptionsByte(pkgGC), extra})
 		for i, dep := range depChanges {
 			h.Write([]byte(dep))
 			h.Write([]byte{0, depBytes[i]})
@@ -510,7 +643,7 @@ func computePkgCodegenConfig(baseCodegenCfg [32]byte, cfg build.Config, prep *pr
 	if pPath == prep.entryPkgPath {
 		pkgCfg = StartupConfig(pkgCfg, prep.facts.ProgramCaps().RuntimeInitFlags)
 	}
-	if cfg.OptLevel != build.OptO0 && !pkgGC.DisableOpt && !pkgGC.DisableInline && pkgUsesRuntimeInlineHelpers(prep, pPath) {
+	if cfg.OptLevel != build.OptO0 && !pkgGC.DisableOpt && !pkgGC.DisableInline && !rtHooksDisabled && pkgUsesRuntimeInlineHelpers(prep, pPath) {
 		pkgCfg = runtimeInlineConfig(pkgCfg, prep.l2ByPkg["runtime"].l2Key)
 	}
 	return pkgCfg, nil

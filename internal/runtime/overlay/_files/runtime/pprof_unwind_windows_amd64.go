@@ -90,14 +90,95 @@ func winProfReadLE32(b *[32]byte, off int) uint32 {
 	return uint32(b[off]) | uint32(b[off+1])<<8 | uint32(b[off+2])<<16 | uint32(b[off+3])<<24
 }
 
+type winProfChainBlock struct {
+	beginAddr uintptr
+	endAddr   uintptr
+	uinfo     uintptr
+	prologOff uintptr
+	count     int
+	ver       byte
+	frameReg  byte
+	frameOff  uintptr
+	flags     byte
+}
+
+// winProfTargetIsTailCall distinguishes genuine tail calls from jumps to
+// another block/fragment belonging to the same Win64 primary function chain.
+//
+//go:nosplit
+func winProfTargetIsTailCall(proc, imageBase, tgt, primaryStart, primaryEnd uintptr, chain *[winUnwMaxChainDepth]winProfChainBlock, nBlocks int) bool {
+	for i := 0; i < nBlocks; i++ {
+		if chain[i].endAddr > chain[i].beginAddr && tgt >= chain[i].beginAddr && tgt < chain[i].endAddr {
+			return false
+		}
+	}
+	var tgtBase uintptr
+	tgtFn := winProfLookupFn(tgt, &tgtBase)
+	if tgtFn == nil || tgtBase != imageBase {
+		return true
+	}
+	var curFn winRuntimeFunction
+	if !winProfReadBytes(proc, uintptr(unsafe.Pointer(tgtFn)), unsafe.Pointer(&curFn), unsafe.Sizeof(curFn)) {
+		return false
+	}
+	for depth := 0; depth < winUnwMaxChainDepth; depth++ {
+		hops := 0
+		for (curFn.unwindData & 1) != 0 {
+			if hops >= winUnwMaxChainDepth {
+				return false
+			}
+			hops++
+			nextAddr := tgtBase + uintptr(curFn.unwindData&^uint32(1))
+			if !winProfReadBytes(proc, nextAddr, unsafe.Pointer(&curFn), unsafe.Sizeof(curFn)) {
+				return false
+			}
+		}
+		if curFn.unwindData == 0 {
+			return false
+		}
+		uinfo := tgtBase + uintptr(curFn.unwindData)
+		var hdr [4]byte
+		if !winProfReadBytes(proc, uinfo, unsafe.Pointer(&hdr[0]), 4) {
+			return false
+		}
+		ver := hdr[0] & 0x07
+		flags := hdr[0] >> 3
+		if ver != 1 && ver != 2 {
+			return false
+		}
+		count := int(hdr[2])
+		if (flags & winUnwFlagChainInfo) == 0 {
+			rootStart := tgtBase + uintptr(curFn.beginAddress)
+			rootEnd := tgtBase + uintptr(curFn.endAddress)
+			return rootStart != primaryStart || rootEnd != primaryEnd
+		}
+		alignedCodes := (count + 1) &^ 1
+		chainAddr := uinfo + 4 + uintptr(alignedCodes)*2
+		if !winProfReadBytes(proc, chainAddr, unsafe.Pointer(&curFn), unsafe.Sizeof(curFn)) {
+			return false
+		}
+	}
+	return false
+}
+
 // winProfValidateEpilog recognizes canonical Win64 x64 epilogues starting at
-// curPC (optional add/lea/mov rsp, zero or more pops, and terminating ret or
-// tail-call jmp) and validates ONLY the remaining stack/return reads performed
-// by RtlVirtualUnwind, so a sample at `ret` after `add rsp, N` does not demand
+// curPC (optional add/lea/mov rsp matching the validated UNWIND_INFO frame
+// register, zero or more pops, and terminating ret or tail-call jmp) and
+// validates ONLY the remaining stack/return reads performed by
+// RtlVirtualUnwind, so a sample at `ret` after `add rsp, N` does not demand
 // unmapped bytes beyond the popped frame.
 //
 //go:nosplit
-func winProfValidateEpilog(proc, curPC, fnStart, fnEnd uintptr, ctx *winContext) (isEpilog, valid bool) {
+func winProfValidateEpilog(proc, imageBase, curPC uintptr, chain *[winUnwMaxChainDepth]winProfChainBlock, nBlocks int, ctx *winContext) (isEpilog, valid bool) {
+	if nBlocks <= 0 {
+		return false, false
+	}
+	blk0 := chain[0]
+	fnStart := blk0.beginAddr
+	fnEnd := blk0.endAddr
+	frameReg := blk0.frameReg
+	primaryStart := chain[nBlocks-1].beginAddr
+	primaryEnd := chain[nBlocks-1].endAddr
 	if curPC < fnStart || (fnEnd > fnStart && curPC >= fnEnd) {
 		return false, false
 	}
@@ -148,10 +229,27 @@ func winProfValidateEpilog(proc, curPC, fnStart, fnEnd uintptr, ctx *winContext)
 		}
 		simRSP += uintptr(imm)
 		pos = 8
-	} else if avail >= 3 && ins[0] == 0x48 && ((ins[1] == 0x89 && ins[2] == 0xEC) || (ins[1] == 0x8B && ins[2] == 0xE5)) {
-		// mov rsp, rbp
-		newRSP := uintptr(ctx.rbp)
-		if (newRSP&7) != 0 || newRSP < origRSP || newRSP-origRSP > winProfMaxFPStride {
+	} else if avail >= 3 && (ins[0] == 0x48 || ins[0] == 0x4C) && ins[1] == 0x89 && (ins[2]&0xC7) == 0xC4 {
+		// mov rsp, reg (89 /r: mod=3, rm=4(RSP), reg=srcReg)
+		srcReg := ((ins[2] >> 3) & 7) | (((ins[0] >> 2) & 1) << 3)
+		if frameReg == 0 || srcReg != frameReg {
+			return false, false
+		}
+		newRSP, ok := winProfCtxIntReg(ctx, srcReg)
+		if !ok || (newRSP&7) != 0 || newRSP < origRSP || newRSP-origRSP > winProfMaxFPStride {
+			allOK = false
+		} else {
+			simRSP = newRSP
+		}
+		pos = 3
+	} else if avail >= 3 && (ins[0] == 0x48 || ins[0] == 0x49) && ins[1] == 0x8B && (ins[2]&0xF8) == 0xE0 {
+		// mov rsp, reg (8B /r: mod=3, reg=4(RSP), rm=srcReg)
+		srcReg := (ins[2] & 7) | ((ins[0] & 1) << 3)
+		if frameReg == 0 || srcReg != frameReg {
+			return false, false
+		}
+		newRSP, ok := winProfCtxIntReg(ctx, srcReg)
+		if !ok || (newRSP&7) != 0 || newRSP < origRSP || newRSP-origRSP > winProfMaxFPStride {
 			allOK = false
 		} else {
 			simRSP = newRSP
@@ -165,6 +263,9 @@ func winProfValidateEpilog(proc, curPC, fnStart, fnEnd uintptr, ctx *winContext)
 		rm := modrm & 7
 		if regField == 4 && rm != 4 && mod <= 2 && !(mod == 0 && rm == 5) {
 			srcReg := rm | ((ins[0] & 1) << 3)
+			if frameReg == 0 || srcReg != frameReg {
+				return false, false
+			}
 			base, ok := winProfCtxIntReg(ctx, srcReg)
 			var disp int64
 			step := 3
@@ -191,10 +292,10 @@ func winProfValidateEpilog(proc, curPC, fnStart, fnEnd uintptr, ctx *winContext)
 		}
 	}
 
-	// Zero or more pop reg instructions.
+	// Zero or more pop reg instructions (excluding pop rsp).
 	for pos < avail {
 		b := ins[pos]
-		if b >= 0x58 && b <= 0x5F {
+		if b >= 0x58 && b <= 0x5F && b != 0x5C {
 			if !winProfValidateRange(proc, simRSP, 8) {
 				allOK = false
 			}
@@ -236,26 +337,34 @@ func winProfValidateEpilog(proc, curPC, fnStart, fnEnd uintptr, ctx *winContext)
 		if pos+3 <= avail {
 			terminated = true
 		}
-	case 0xEB: // jmp rel8 (tail call if outside function bounds)
+	case 0xEB: // jmp rel8 (tail call only if leaving primary function chain)
 		if pos+2 <= avail {
 			tgt := curPC + uintptr(pos+2) + uintptr(int64(int8(ins[pos+1])))
-			if fnEnd > fnStart && (tgt < fnStart || tgt >= fnEnd) {
+			if fnEnd > fnStart && winProfTargetIsTailCall(proc, imageBase, tgt, primaryStart, primaryEnd, chain, nBlocks) {
 				terminated = true
 			}
 		}
-	case 0xE9: // jmp rel32 (tail call if outside function bounds)
+	case 0xE9: // jmp rel32 (tail call only if leaving primary function chain)
 		if pos+5 <= avail {
 			tgt := curPC + uintptr(pos+5) + uintptr(int64(int32(winProfReadLE32(&ins, pos+1))))
-			if fnEnd > fnStart && (tgt < fnStart || tgt >= fnEnd) {
+			if fnEnd > fnStart && winProfTargetIsTailCall(proc, imageBase, tgt, primaryStart, primaryEnd, chain, nBlocks) {
 				terminated = true
 			}
 		}
-	case 0xFF: // jmp [rip+disp32]
+	case 0xFF: // jmp [rip+disp32] or jmp r64 (rax..rdi)
 		if pos+6 <= avail && ins[pos+1] == 0x25 {
 			terminated = true
+		} else if pos+2 <= avail && ins[pos+1] >= 0xE0 && ins[pos+1] <= 0xE7 {
+			terminated = true
 		}
-	case 0x48: // REX.W jmp [rip+disp32]
+	case 0x48: // REX.W jmp [rip+disp32] or REX.W jmp r64
 		if pos+7 <= avail && ins[pos+1] == 0xFF && ins[pos+2] == 0x25 {
+			terminated = true
+		} else if pos+3 <= avail && ins[pos+1] == 0xFF && ins[pos+2] >= 0xE0 && ins[pos+2] <= 0xE7 {
+			terminated = true
+		}
+	case 0x41, 0x49: // REX.B / REX.WB jmp r8..r15
+		if pos+3 <= avail && ins[pos+1] == 0xFF && ins[pos+2] >= 0xE0 && ins[pos+2] <= 0xE7 {
 			terminated = true
 		}
 	}
@@ -268,24 +377,15 @@ func winProfValidateEpilog(proc, curPC, fnStart, fnEnd uintptr, ctx *winContext)
 	return true, winProfValidateRange(proc, simRSP, 8)
 }
 
-type winProfChainBlock struct {
-	uinfo     uintptr
-	prologOff uintptr
-	count     int
-	frameReg  byte
-	frameOff  uintptr
-	flags     byte
-}
-
 // winProfValidateUnwindFrame parses fn's PE32+ UNWIND_INFO (including chained
 // RUNTIME_FUNCTION blocks and x64 epilogues) via ReadProcessMemory and probes
 // every stack and frame-register slot that RtlVirtualUnwind can dereference so
 // a corrupted or partially unmapped non-leaf frame never faults the sampler.
 //
-// Pass 1 collects the child->parent UNW_FLAG_CHAININFO chain (up to
-// winUnwMaxChainDepth blocks, stack-allocated) and resolves any inherited
-// establisher frame base from the parent/primary record before Pass 2 validates
-// child SAVE_NONVOL/SAVE_XMM128 offsets against that establisher base.
+// Pass 1 collects and validates the child->parent UNW_FLAG_CHAININFO chain
+// (requiring consistent FrameRegister/FrameOffset across chained records and
+// inspecting v2 UWOP_EPILOG metadata) BEFORE running the epilogue validator or
+// Pass 2 prologue stack probes.
 //
 //go:nosplit
 func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFunction, ctx *winContext) bool {
@@ -300,20 +400,17 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 	if !winProfReadBytes(proc, uintptr(unsafe.Pointer(fn)), unsafe.Pointer(&curFn), unsafe.Sizeof(curFn)) {
 		return false
 	}
-	primaryStart := imageBase + uintptr(curFn.beginAddress)
-	primaryEnd := imageBase + uintptr(curFn.endAddress)
-	if isEpi, ok := winProfValidateEpilog(proc, curPC, primaryStart, primaryEnd, ctx); isEpi {
-		return ok
-	}
 
 	var chain [winUnwMaxChainDepth]winProfChainBlock
 	var codes [256]uint16
 	nBlocks := 0
-	hasFPBase := false
-	establisherBase := origRSP
 	chainDone := false
+	sawSetFP := false
+	setFPActive := false
+	v2HasEpilogCodes := false
+	v2InEpilogRange := false
 
-	// Pass 1: walk child -> parent chain and resolve effective establisher base.
+	// Pass 1: walk child -> parent chain and validate static UNWIND_INFO headers.
 	for depth := 0; depth < winUnwMaxChainDepth; depth++ {
 		hops := 0
 		for (curFn.unwindData & 1) != 0 {
@@ -327,6 +424,11 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 			}
 		}
 		if curFn.unwindData == 0 {
+			return false
+		}
+		blkStart := imageBase + uintptr(curFn.beginAddress)
+		blkEnd := imageBase + uintptr(curFn.endAddress)
+		if depth == 0 && (curPC < blkStart || (blkEnd > blkStart && curPC >= blkEnd)) {
 			return false
 		}
 		uinfo := imageBase + uintptr(curFn.unwindData)
@@ -344,60 +446,78 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 		frameReg := hdr[3] & 0x0F
 		frameOff := uintptr(hdr[3]>>4) * 16
 
+		// Per Win64 ABI, every chained block must agree with the primary record's
+		// FrameRegister and FrameOffset.
+		if depth > 0 && (frameReg != chain[0].frameReg || frameOff != chain[0].frameOff) {
+			return false
+		}
+
 		prologOff := ^uintptr(0)
-		if depth == 0 {
-			fnStart := imageBase + uintptr(curFn.beginAddress)
-			if curPC < fnStart {
-				return false
-			}
-			if curPC < fnStart+prologSize {
-				prologOff = curPC - fnStart
-			}
+		if depth == 0 && curPC < blkStart+prologSize {
+			prologOff = curPC - blkStart
 		}
 		chain[nBlocks] = winProfChainBlock{
+			beginAddr: blkStart,
+			endAddr:   blkEnd,
 			uinfo:     uinfo,
 			prologOff: prologOff,
 			count:     count,
+			ver:       ver,
 			frameReg:  frameReg,
 			frameOff:  frameOff,
 			flags:     flags,
 		}
 		nBlocks++
 
-		if frameReg != 0 && !hasFPBase {
-			if count > 0 {
-				if !winProfReadBytes(proc, uinfo+4, unsafe.Pointer(&codes[0]), uintptr(count)*2) {
-					return false
-				}
+		if count > 0 {
+			if !winProfReadBytes(proc, uinfo+4, unsafe.Pointer(&codes[0]), uintptr(count)*2) {
+				return false
 			}
-			setFPActive := false
-			for i := 0; i < count; {
-				c := codes[i]
-				cOff := uintptr(byte(c))
-				op := byte(c>>8) & 0x0F
-				info := byte(c>>12) & 0x0F
-				step := winProfUnwindCodeSlots(op, info)
-				if step == 0 || i+step > count {
-					return false
-				}
-				if op == winUnwOpSetFPReg && prologOff >= cOff {
+		}
+		var v2EpiSize uintptr
+		for i := 0; i < count; {
+			c := codes[i]
+			cOff := uintptr(byte(c))
+			op := byte(c>>8) & 0x0F
+			info := byte(c>>12) & 0x0F
+			step := winProfUnwindCodeSlots(op, info)
+			if step == 0 || i+step > count {
+				return false
+			}
+			if op == winUnwOpEpilog && ver < 2 {
+				return false
+			}
+			if op == winUnwOpSetFPReg {
+				sawSetFP = true
+				if prologOff >= cOff {
 					setFPActive = true
-					break
 				}
-				i += step
 			}
-			if setFPActive || (depth > 0 && prologOff == ^uintptr(0)) {
-				fpVal, ok := winProfCtxIntReg(ctx, frameReg)
-				if !ok || fpVal < frameOff {
-					return false
+			if depth == 0 && ver == 2 && op == winUnwOpEpilog {
+				if !v2HasEpilogCodes {
+					v2HasEpilogCodes = true
+					v2EpiSize = cOff
+					if (info&1) != 0 && v2EpiSize > 0 && blkEnd > blkStart && v2EpiSize <= blkEnd-blkStart {
+						epiStart := blkEnd - v2EpiSize
+						if curPC >= epiStart && curPC < blkEnd {
+							v2InEpilogRange = true
+						}
+					}
+				} else if v2EpiSize > 0 {
+					offFromEnd := cOff | (uintptr(info) << 8)
+					if offFromEnd > 0 && blkEnd > blkStart && offFromEnd <= blkEnd-blkStart {
+						epiStart := blkEnd - offFromEnd
+						epiEnd := epiStart + v2EpiSize
+						if epiEnd > blkEnd || epiEnd < epiStart {
+							epiEnd = blkEnd
+						}
+						if curPC >= epiStart && curPC < epiEnd {
+							v2InEpilogRange = true
+						}
+					}
 				}
-				fpBase := fpVal - frameOff
-				if (fpBase&7) != 0 || fpBase < origRSP || fpBase-origRSP > winProfMaxFPStride {
-					return false
-				}
-				hasFPBase = true
-				establisherBase = fpBase
 			}
+			i += step
 		}
 
 		if (flags & winUnwFlagChainInfo) == 0 {
@@ -412,6 +532,34 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 	}
 	if !chainDone || nBlocks == 0 {
 		return false
+	}
+	if chain[0].frameReg != 0 && !sawSetFP {
+		return false
+	}
+
+	// Check x64 epilogue AFTER validating UNWIND_INFO headers/chain (and only
+	// outside the prologue, honoring v2 UWOP_EPILOG declarations when present).
+	if chain[0].prologOff == ^uintptr(0) && (!v2HasEpilogCodes || v2InEpilogRange) {
+		if isEpi, ok := winProfValidateEpilog(proc, imageBase, curPC, &chain, nBlocks, ctx); isEpi {
+			return ok
+		} else if v2HasEpilogCodes && v2InEpilogRange {
+			return false
+		}
+	}
+
+	hasFPBase := false
+	establisherBase := origRSP
+	if chain[0].frameReg != 0 && setFPActive {
+		fpVal, ok := winProfCtxIntReg(ctx, chain[0].frameReg)
+		if !ok || fpVal < chain[0].frameOff {
+			return false
+		}
+		fpBase := fpVal - chain[0].frameOff
+		if (fpBase&7) != 0 || fpBase < origRSP || fpBase-origRSP > winProfMaxFPStride {
+			return false
+		}
+		hasFPBase = true
+		establisherBase = fpBase
 	}
 
 	// Pass 2: validate every unwind-accessed stack/frame slot child -> parent.

@@ -135,7 +135,7 @@ func (d *Driver) buildRuntimeUnitCGU(
 	work := goPkg.Derive()
 	if err := opt.RunOn(work, facts, opt.Options{
 		Target:        spec,
-		DisableInline: rtGC.DisableInline,
+		DisableInline: rtGC.DisableInline || rtGC.DisableOpt,
 	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 4 opt pure-Go runtime: %w", err)
 	}
@@ -162,6 +162,7 @@ func (d *Driver) buildRuntimeUnitCGU(
 		DisableSingleThreadCCallElision: true,
 		SaturatingFloatToInt:            rtGC.SaturatingFloatToInt,
 		DisableInline:                   rtGC.DisableInline,
+		DisableOpt:                      rtGC.DisableOpt,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("dag: stage 6 lower pure-Go runtime: %w", err)

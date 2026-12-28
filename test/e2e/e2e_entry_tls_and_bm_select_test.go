@@ -161,6 +161,36 @@ func main() {
 }
 `
 
+	const indirectAliasMutSrc = `package main
+
+var gEsc *int
+
+//go:noinline
+func mutate(a ****int) {
+	**a = &gEsc
+}
+
+//go:noinline
+func runMut(cond bool) {
+	var tmp *int
+	p := &tmp
+	q := &p
+	if cond {
+		mutate(&q)
+	}
+	x := 19
+	*p = &x
+}
+
+func main() {
+	runMut(true)
+	if gEsc == nil || *gEsc != 19 {
+		panic("bad indirect alias escape")
+	}
+	println("ZERO_IMPORT_INDIRECT_MUT_OK")
+}
+`
+
 	cases := []struct {
 		name string
 		src  string
@@ -170,6 +200,7 @@ func main() {
 		{"loop_carried_addr", loopCarriedSrc, "ZERO_IMPORT_LOOP_OK"},
 		{"ptr_phi_ambiguous_store", ptrPhiSrc, "ZERO_IMPORT_PHI_OK"},
 		{"mixed_local_nonlocal_phi", mixedPhiSrc, "ZERO_IMPORT_MIXED_PHI_OK"},
+		{"indirect_alias_call_mutation", indirectAliasMutSrc, "ZERO_IMPORT_INDIRECT_MUT_OK"},
 	}
 
 	for _, tc := range cases {

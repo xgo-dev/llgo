@@ -8,6 +8,8 @@ import (
 	gotypes "go/types"
 	"math"
 	"strconv"
+
+	"github.com/xgo-dev/llgo/types"
 )
 
 type staticInitEncoder struct {
@@ -403,6 +405,14 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		}
 		if v != nil && isPackageVar(v) {
 			sym := b.globalSym(v)
+			// Thread-local addresses vary per thread and cannot be encoded as
+			// absolute static relocations; fall back to runtime init().
+			if sym == "runtime.gTLS" {
+				return nil, nil, false
+			}
+			if obj := b.tpkg.Object(v); obj != nil && obj.StorageClass() == types.StorageTLS {
+				return nil, nil, false
+			}
 			return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
 		}
 	}

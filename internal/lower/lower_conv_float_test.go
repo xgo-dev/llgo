@@ -11,6 +11,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -347,28 +348,92 @@ func TestFloatToIntAMD64SaturatingEmitIRAndNaNParity(t *testing.T) {
 	}
 }
 
-func TestLowerDisableInlineStampsNoInlineAttr(t *testing.T) {
+func TestLowerDisableInlineAndDisableOptAttrs(t *testing.T) {
 	amd64Spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
 		t.Fatalf("resolve amd64: %v", err)
 	}
-	pkg := buildFloatConvPkg(t, goir.TypeFloat64, goir.TypeUint32)
-	cgu, err := lower.Run(pkg, nil, lower.Options{
-		Target:        amd64Spec,
-		DisableInline: true,
+	const src = `package caller
+
+func Add(x int64) int64 { return x + 1 }
+
+func Call(x int64) int64 { return Add(x) }
+`
+	pkg, _ := buildLowerFromGoSrc(t, "example.com/caller", src, gc.ProfilePrecise)
+
+	t.Run("disable_inline_stamps_func_and_call_site", func(t *testing.T) {
+		cgu, err := lower.Run(pkg, nil, lower.Options{
+			Target:        amd64Spec,
+			DisableInline: true,
+		})
+		if err != nil {
+			t.Fatalf("lower.Run: %v", err)
+		}
+		fn := cgu.Func("example.com/caller.Call")
+		if fn == nil || !fn.Spec.HasAttr(lir.AttrNoInline) {
+			t.Fatalf("DisableInline must stamp lir.AttrNoInline on package-defined func, got %v", fn)
+		}
+		foundCall := false
+		for bi := range fn.NumBlocks() {
+			b := fn.Block(ssa.BlockID(bi))
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op == lir.OpCall && v.AuxSym == "example.com/caller.Add" {
+					foundCall = true
+					if !v.HasFlag(lir.FlagNoInline) {
+						t.Fatal("DisableInline must stamp lir.FlagNoInline on call site in caller")
+					}
+				}
+			}
+		}
+		if !foundCall {
+			t.Fatal("missing call to example.com/caller.Add")
+		}
+		ir, err := llvm.EmitIR(cgu, backend.Options{Target: amd64Spec, OptLevel: backend.OptO2})
+		if err != nil {
+			t.Fatalf("llvm.EmitIR: %v", err)
+		}
+		if !strings.Contains(ir, ") noinline") {
+			t.Fatalf("DisableInline LLVM IR missing call-site noinline:\n%s", ir)
+		}
 	})
-	if err != nil {
-		t.Fatalf("lower.Run: %v", err)
-	}
-	fn := cgu.Func("example.com/fconv.Conv")
-	if fn == nil || !fn.Spec.HasAttr(lir.AttrNoInline) {
-		t.Fatalf("DisableInline must stamp lir.AttrNoInline on package-defined func, got %v", fn)
-	}
-	ir, err := llvm.EmitIR(cgu, backend.Options{Target: amd64Spec})
-	if err != nil {
-		t.Fatalf("llvm.EmitIR: %v", err)
-	}
-	if !strings.Contains(ir, "noinline") {
-		t.Fatalf("DisableInline LLVM IR missing noinline attribute:\n%s", ir)
-	}
+
+	t.Run("disable_opt_stamps_optnone_noinline_and_suppresses_minsize", func(t *testing.T) {
+		cgu, err := lower.Run(pkg, nil, lower.Options{
+			Target:     amd64Spec,
+			DisableOpt: true,
+		})
+		if err != nil {
+			t.Fatalf("lower.Run: %v", err)
+		}
+		fn := cgu.Func("example.com/caller.Call")
+		if fn == nil || !fn.Spec.HasAttr(lir.AttrOptNone) || !fn.Spec.HasAttr(lir.AttrNoInline) {
+			t.Fatalf("DisableOpt must stamp AttrOptNone|AttrNoInline, got %v", fn)
+		}
+		ir, err := llvm.EmitIR(cgu, backend.Options{Target: amd64Spec, OptLevel: backend.OptOz})
+		if err != nil {
+			t.Fatalf("llvm.EmitIR: %v", err)
+		}
+		if !strings.Contains(ir, "noinline optnone") {
+			t.Fatalf("DisableOpt LLVM IR missing noinline optnone:\n%s", ir)
+		}
+		if strings.Contains(ir, "minsize") || strings.Contains(ir, "optsize") {
+			t.Fatalf("DisableOpt LLVM IR must suppress minsize/optsize under OptOz:\n%s", ir)
+		}
+	})
+
+	t.Run("staticdata_rejects_static_runtime_gtls_reloc", func(t *testing.T) {
+		badPkg := goir.NewPackage("example.com/badtls", 8, 8)
+		ptrT := badPkg.AddBasicType(goir.TypeUnsafePtr)
+		g := goir.Global{Sym: "example.com/badtls.ptr", TypeID: ptrT}
+		g.SetData(make([]byte, 8))
+		g.SetRelocs([]goir.GlobalReloc{{Offset: 0, Sym: "runtime.gTLS"}})
+		badPkg.AddGlobal(g)
+		badPkg.Freeze()
+		if _, err := lower.Run(badPkg, nil, lower.Options{Target: amd64Spec}); err == nil {
+			t.Fatal("lower.Run must reject static global relocation targeting thread_local runtime.gTLS")
+		} else if !strings.Contains(err.Error(), "runtime.gTLS") {
+			t.Fatalf("unexpected error for static runtime.gTLS reloc: %v", err)
+		}
+	})
 }

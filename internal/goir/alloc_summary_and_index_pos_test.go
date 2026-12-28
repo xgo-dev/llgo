@@ -143,6 +143,22 @@ func localStructFieldAddr() int {
 	return *p
 }
 
+//go:noinline
+func mutateIndirectAlias(a ****int) {
+	**a = &globalEscapeTarget
+}
+
+func indirectAliasCallMutation(cond bool) {
+	var tmp *int
+	p := &tmp
+	q := &p
+	if cond {
+		mutateIndirectAlias(&q)
+	}
+	x := 9
+	*p = &x
+}
+
 func swappedLoopLocalPtrs() int {
 	var a, b int
 	p, q := &a, &b
@@ -163,6 +179,7 @@ func main() {
 	var out *int
 	mixedLocalNonLocalPhi(&out, false)
 	callResultNonParamOrigin(false)
+	indirectAliasCallMutation(false)
 	_ = localStructFieldAddr()
 	_ = swappedLoopLocalPtrs()
 }
@@ -181,6 +198,7 @@ func main() {
 		"main.ptrPhiAmbiguousStore",
 		"main.mixedLocalNonLocalPhi",
 		"main.callResultNonParamOrigin",
+		"main.indirectAliasCallMutation",
 	} {
 		fs, ok := bySym[sym]
 		if !ok {
@@ -263,5 +281,76 @@ func writePtrArray(b *box, i int) {
 		if !found {
 			t.Fatalf("%s missing OpBoundsCheck", sym)
 		}
+	}
+}
+
+func TestStaticInitDoesNotFoldRuntimeGTLSReloc(t *testing.T) {
+	const src = `package main
+
+import _ "unsafe"
+
+//go:linkname gtlsWords runtime.gTLS
+var gtlsWords [8]uintptr
+
+var gtlsPtr = &gtlsWords
+
+func main() {
+	if gtlsPtr == nil {
+		panic("nil")
+	}
+}
+`
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	fset := token.NewFileSet()
+	pf, err := parser.ParseFile(fset, "p.go", []byte(src), spec.GOOS, spec.GOARCH, directive.ScopeUser)
+	if err != nil {
+		t.Fatalf("parser.ParseFile: %v", err)
+	}
+	info := &gotypes.Info{
+		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
+		Instances:  make(map[*ast.Ident]gotypes.Instance),
+		Defs:       make(map[*ast.Ident]gotypes.Object),
+		Uses:       make(map[*ast.Ident]gotypes.Object),
+		Implicits:  make(map[ast.Node]gotypes.Object),
+		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:     make(map[ast.Node]*gotypes.Scope),
+	}
+	tcfg := &types.Config{
+		Target:    spec,
+		Scope:     directive.ScopeUser,
+		GoVersion: "go1.24",
+		Importer:  types.ImporterFromExportData(nil, nil),
+	}
+	tpkg, err := tcfg.Check(fset, "main", []*ast.File{pf.AST}, []*directive.FileDirectives{pf.Directives}, info)
+	if err != nil {
+		t.Fatalf("types.Check: %v", err)
+	}
+	pkg, err := goir.BuildPackage(goir.BuildConfig{
+		Dirs:         []*directive.FileDirectives{pf.Directives},
+		GOOS:         spec.GOOS,
+		GOARCH:       spec.GOARCH,
+		Scope:        directive.ScopeUser,
+		GoWordSize:   spec.WordSize(),
+		PhysAddrSize: spec.PtrSize(),
+	}, tpkg, fset, []*ast.File{pf.AST}, info)
+	if err != nil {
+		t.Fatalf("goir.BuildPackage: %v", err)
+	}
+	found := false
+	for i := range pkg.NumGlobals() {
+		g := pkg.Global(i)
+		if g.Sym != "main.gtlsPtr" {
+			continue
+		}
+		found = true
+		if g.RelocsLen() != 0 {
+			t.Fatalf("main.gtlsPtr must not fold &runtime.gTLS into static relocs, got %d relocs", g.RelocsLen())
+		}
+	}
+	if !found {
+		t.Fatal("missing main.gtlsPtr global")
 	}
 }

@@ -104,6 +104,8 @@ type preparedBuild struct {
 	pgoUnbind          func()
 	diags              []diag.Diagnostic
 	cguRequiresRuntime bool
+	gcDepIdxOnce       sync.Once
+	gcDepIdx           *gcFlagsDepIndex
 }
 
 func (p *preparedBuild) depExportsFor(pkgPath string) map[string][]byte {
