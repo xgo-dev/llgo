@@ -437,10 +437,8 @@ func gcFinalizerLoop() {
 	}
 }
 
-// gcScheduleFinalizers enqueues the dedicated asynchronous finalizer/cleanup
-// worker goroutine onto the scheduler runqueue when pending entries exist after
-// sweep completes (never executing user finalizers/cleanups inline on the
-// collecting goroutine, matching doc/design/04-precise-gc.md).
+// gcScheduleFinalizers enqueues the asynchronous finalizer/cleanup worker onto
+// the runqueue after sweep (never running user finalizers inline on GC).
 //
 //go:nosplit
 func gcScheduleFinalizers() {
@@ -469,9 +467,7 @@ func gcScheduleFinalizers() {
 	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchFn0))
 	mp.scratchFn0 = nil
 	gp := rtAllocG()
-	gp.fn = fnPtr
-	gp.isFuncVal = true
-	gp.status = gRunnable
+	gp.fn, gp.isFuncVal, gp.status = fnPtr, true, gRunnable
 	rtIncNumG()
 	gcFinLock.lock()
 	gcFinG = gp

@@ -371,6 +371,7 @@ func init() {
 		"runtime.netpollInit",
 		"runtime.netpollOpen",
 		"runtime.netpollPollDispatch",
+		"runtime.osAsymBarrier",
 		"runtime.rtEnsurePForGo",
 		"runtime.rtFreeUnstartedWorkerM",
 		"runtime.rtGCBeginMarkLocked",
