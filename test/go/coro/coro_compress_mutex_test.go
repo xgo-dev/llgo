@@ -160,6 +160,8 @@ func TestContendedMutexAndCompressedFrameGCStress(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
+			var sendWG sync.WaitGroup
+			defer sendWG.Wait()
 			for it := range iters {
 				heapInt := new(int64)
 				*heapInt = int64(id*100 + it + 7)
@@ -174,7 +176,9 @@ func TestContendedMutexAndCompressedFrameGCStress(t *testing.T) {
 				sl[0] = int64(id + it)
 
 				ch := make(chan int64)
+				sendWG.Add(1)
 				go func(val int64) {
+					defer sendWG.Done()
 					runtime.Gosched()
 					runtime.GC()
 					ch <- val
@@ -195,7 +199,9 @@ func TestContendedMutexAndCompressedFrameGCStress(t *testing.T) {
 
 				// Tail-suspend passthrough with stack local address.
 				chTail := make(chan int64)
+				sendWG.Add(1)
 				go func(v int64) {
+					defer sendWG.Done()
 					runtime.Gosched()
 					runtime.GC()
 					chTail <- v
@@ -207,7 +213,9 @@ func TestContendedMutexAndCompressedFrameGCStress(t *testing.T) {
 
 				// Multi-return defer mu.Unlock() merged return blocks.
 				chDef := make(chan int64)
+				sendWG.Add(1)
 				go func(v int64) {
+					defer sendWG.Done()
 					runtime.Gosched()
 					chDef <- v
 				}(int64(id + it))
@@ -236,7 +244,10 @@ func TestContendedMutexAndCompressedFrameGCStress(t *testing.T) {
 	target := new(int64)
 	*target = 0x12345678
 	chU := make(chan int64)
+	var uWG sync.WaitGroup
+	uWG.Add(1)
 	go func() {
+		defer uWG.Done()
 		runtime.Gosched()
 		runtime.GC()
 		chU <- 42
@@ -244,5 +255,6 @@ func TestContendedMutexAndCompressedFrameGCStress(t *testing.T) {
 	if got := uintptrEscapesAcrossSuspend(uintptr(unsafe.Pointer(target)), chU); got != 0x12345678+42 {
 		t.Fatalf("uintptrEscapesAcrossSuspend = %d, want %d", got, int64(0x12345678+42))
 	}
+	uWG.Wait()
 	runtime.KeepAlive(target)
 }

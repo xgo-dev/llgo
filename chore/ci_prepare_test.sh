@@ -166,6 +166,10 @@ want_pr_types = {"opened", "synchronize", "reopened"}
 assert pr_types == want_pr_types, f"pull_request.types={sorted(pr_types)} want={sorted(want_pr_types)}"
 assert "ready_for_review" not in pr_types, "pull_request.types must not re-trigger CI on ready_for_review"
 print(f"PASS [ci.yml pull_request.types]: {sorted(pr_types)}")
+assert (ci_data.get("concurrency") or {}).get("cancel-in-progress") is True, (
+    "ci.yml concurrency.cancel-in-progress must be true so superseded dev pushes do not pile up on macOS runners"
+)
+print("PASS [ci.yml concurrency]: cancel-in-progress=true")
 
 jobs = ci_data.get("jobs", {})
 gate_needs = set(jobs.get("ci-gate", {}).get("needs", []))

@@ -19,9 +19,19 @@ func ParseCPreamble(src string) *PreambleDecls {
 
 	cleaned := stripCCommentsAndJoinLines(src)
 	var declLines []string
+	condDepth := 0
 	for _, line := range strings.Split(cleaned, "\n") {
 		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "#") {
-			parsePreprocessorLine(trimmed, out)
+			dir, _ := splitDirectiveHead(strings.TrimSpace(trimmed[1:]))
+			switch dir {
+			case "if", "ifdef", "ifndef":
+				condDepth++
+			case "endif":
+				if condDepth > 0 {
+					condDepth--
+				}
+			}
+			parsePreprocessorLine(trimmed, condDepth, out)
 		} else {
 			declLines = append(declLines, line)
 		}
@@ -79,16 +89,16 @@ func stripCCommentsAndJoinLines(src string) string {
 	return b.String()
 }
 
-func parsePreprocessorLine(line string, out *PreambleDecls) {
-	rest := strings.TrimSpace(line[1:])
-	if inc, ok := strings.CutPrefix(rest, "include"); ok {
-		if inc = strings.TrimSpace(inc); inc != "" && !slices.Contains(out.Includes, inc) {
-			out.Includes = append(out.Includes, inc)
+func parsePreprocessorLine(line string, condDepth int, out *PreambleDecls) {
+	dir, tail := splitDirectiveHead(strings.TrimSpace(line[1:]))
+	if dir == "include" {
+		if condDepth == 0 && tail != "" && !slices.Contains(out.Includes, tail) {
+			out.Includes = append(out.Includes, tail)
 		}
 		return
 	}
-	if body, ok := strings.CutPrefix(rest, "define"); ok {
-		body = strings.TrimSpace(body)
+	if dir == "define" {
+		body := tail
 		i := 0
 		for i < len(body) && isCIdentPart(body[i]) {
 			i++

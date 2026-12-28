@@ -2,17 +2,40 @@
 
 package coro
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+	"time"
+)
 
 func TestUncontendedMutexZeroCFrameAlloc(t *testing.T) {
+	origProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(origProcs)
+
 	var c lockedCounter
 	// Warm up any one-time initialization.
 	_ = c.incDirect(1)
 	_ = c.incDefer(1)
 	_ = c.readRLock()
 
+	// Wait briefly for exiting goroutines from earlier tests to finish returning
+	// their cframes before capturing the strict zero-delta baseline.
 	var inUse0, free0, reused0, os0 uint64
 	readCFrameStats(&inUse0, &free0, &reused0, &os0)
+	deadline := time.Now().Add(2 * time.Second)
+	for i := 0; time.Now().Before(deadline); i++ {
+		if i < 64 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+		var inUseN, freeN, reusedN, osN uint64
+		readCFrameStats(&inUseN, &freeN, &reusedN, &osN)
+		if inUseN == inUse0 && freeN == free0 && reusedN == reused0 && osN == os0 {
+			break
+		}
+		inUse0, free0, reused0, os0 = inUseN, freeN, reusedN, osN
+	}
 
 	var sink int64
 	for range 1000 {

@@ -69,22 +69,13 @@ func (p *ClangHeaderProbe) Probe(ctx context.Context, req HeaderProbeRequest) (*
 	args = append(append(append(args, req.CPPFLAGS...), req.CFLAGS...), "-")
 
 	if _, isExec := runner.(ExecCommandRunner); isExec {
-		var src strings.Builder
-		for _, inc := range req.Includes {
-			fmt.Fprintf(&src, "#include %s\n", inc)
-		}
-		if req.Preamble != "" {
-			fmt.Fprintf(&src, "typedef int %s;\n", preambleProbeSentinel)
-			src.WriteString(req.Preamble)
-			src.WriteString("\n")
-		}
 		f, err := os.CreateTemp("", "llgo-cgo-probe-*.c")
 		if err != nil {
 			return nil, fmt.Errorf("clang header probe temp file: %w", err)
 		}
 		tmpPath := f.Name()
 		defer os.Remove(tmpPath)
-		if _, err := f.WriteString(src.String()); err != nil {
+		if _, err := f.WriteString(buildProbeSource(req)); err != nil {
 			f.Close()
 			return nil, err
 		}
@@ -103,6 +94,171 @@ func (p *ClangHeaderProbe) Probe(ctx context.Context, req HeaderProbeRequest) (*
 		return nil, fmt.Errorf("clang header probe failed: %s", msg)
 	}
 	return &HeaderProbeResult{PreprocessedSource: string(stdout)}, nil
+}
+
+// buildProbeSource constructs the C translation unit fed to `clang -E -P -dD`.
+// When req.Preamble is present, #include directives already inside req.Preamble
+// remain in place under their original #if/#ifdef/#ifndef guards instead of
+// being hoisted unconditionally above them. preambleProbeSentinel is inserted
+// at conditional depth 0 right after the leading preprocessor-only prefix so
+// system/local header expansions precede the sentinel while user C declarations
+// and guarded code blocks follow it.
+func buildProbeSource(req HeaderProbeRequest) string {
+	var src strings.Builder
+	if req.Preamble == "" {
+		for _, inc := range req.Includes {
+			fmt.Fprintf(&src, "#include %s\n", inc)
+		}
+		return src.String()
+	}
+
+	inPreamble := collectPreambleIncludes(req.Preamble)
+	for _, inc := range req.Includes {
+		trimmed := strings.TrimSpace(inc)
+		if trimmed != "" && !inPreamble[trimmed] {
+			fmt.Fprintf(&src, "#include %s\n", trimmed)
+		}
+	}
+
+	splitAt := findPreambleSentinelOffset(req.Preamble)
+	prefix := req.Preamble[:splitAt]
+	rest := req.Preamble[splitAt:]
+	if prefix != "" {
+		src.WriteString(prefix)
+		if !strings.HasSuffix(prefix, "\n") {
+			src.WriteByte('\n')
+		}
+	}
+	fmt.Fprintf(&src, "typedef int %s;\n", preambleProbeSentinel)
+	src.WriteString(rest)
+	if !strings.HasSuffix(rest, "\n") {
+		src.WriteByte('\n')
+	}
+	return src.String()
+}
+
+func collectPreambleIncludes(preamble string) map[string]bool {
+	out := make(map[string]bool)
+	cleaned := stripCCommentsAndJoinLines(preamble)
+	for _, line := range strings.Split(cleaned, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		dir, tail := splitDirectiveHead(strings.TrimSpace(trimmed[1:]))
+		if (dir == "include" || dir == "include_next") && tail != "" {
+			out[tail] = true
+		}
+	}
+	return out
+}
+
+func findPreambleSentinelOffset(preamble string) int {
+	safeOffset := 0
+	condDepth := 0
+	inBlock := false
+	inLineCont := false
+
+	for pos := 0; pos < len(preamble); {
+		nl := strings.IndexByte(preamble[pos:], '\n')
+		lineEnd := len(preamble)
+		if nl >= 0 {
+			lineEnd = pos + nl + 1
+		}
+		rawLine := preamble[pos:lineEnd]
+		pos = lineEnd
+
+		stripped, nextInBlock, nextLineCont := stripProbeLineComments(rawLine, inBlock)
+		inBlock = nextInBlock
+		if inLineCont {
+			inLineCont = nextLineCont
+			if condDepth == 0 && !inBlock && !inLineCont {
+				safeOffset = lineEnd
+			}
+			continue
+		}
+
+		trimmed := strings.TrimSpace(stripped)
+		if trimmed == "" {
+			inLineCont = nextLineCont
+			if condDepth == 0 && !inBlock && !inLineCont {
+				safeOffset = lineEnd
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			dir, _ := splitDirectiveHead(strings.TrimSpace(trimmed[1:]))
+			switch dir {
+			case "if", "ifdef", "ifndef":
+				condDepth++
+			case "endif":
+				if condDepth == 0 {
+					return safeOffset
+				}
+				condDepth--
+			case "elif", "else":
+				if condDepth == 0 {
+					return safeOffset
+				}
+			}
+			inLineCont = nextLineCont
+			if condDepth == 0 && !inBlock && !inLineCont {
+				safeOffset = lineEnd
+			}
+			continue
+		}
+		return safeOffset
+	}
+	return safeOffset
+}
+
+func stripProbeLineComments(line string, inBlock bool) (string, bool, bool) {
+	trimmedEOL := strings.TrimRight(line, "\r\n")
+	endsWithCont := strings.HasSuffix(trimmedEOL, "\\")
+	var b strings.Builder
+	var quote byte
+	for i := 0; i < len(trimmedEOL); {
+		ch := trimmedEOL[i]
+		if inBlock {
+			if ch == '*' && i+1 < len(trimmedEOL) && trimmedEOL[i+1] == '/' {
+				inBlock = false
+				b.WriteByte(' ')
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if quote != 0 {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < len(trimmedEOL) {
+				i++
+				b.WriteByte(trimmedEOL[i])
+			} else if ch == quote {
+				quote = 0
+			}
+			i++
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '/' && i+1 < len(trimmedEOL) && trimmedEOL[i+1] == '/' {
+			break
+		}
+		if ch == '/' && i+1 < len(trimmedEOL) && trimmedEOL[i+1] == '*' {
+			inBlock = true
+			b.WriteByte(' ')
+			i += 2
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String(), inBlock, endsWithCont
 }
 
 // splitPreprocessedPreamble separates probed header declarations from the
@@ -130,7 +286,7 @@ func parseProbedPreprocessed(src string, wanted []string) *PreambleDecls {
 	var declLines []string
 	for _, line := range strings.Split(cleaned, "\n") {
 		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "#") {
-			parsePreprocessorLine(trimmed, all)
+			parsePreprocessorLine(trimmed, 0, all)
 		} else {
 			declLines = append(declLines, line)
 		}
