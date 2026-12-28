@@ -368,7 +368,12 @@ func rtStopSpinning(mp *mState, foundWork bool) {
 	}
 	mp.spinning = false
 	if rtAtomicXadd32(&rtSpinningMs, -1) == 0 && foundWork {
-		rtWakeP()
+		if rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 ||
+			!pRunqEmpty((*pState)(mp.p)) ||
+			rtAnyPNonEmpty() ||
+			rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 {
+			rtWakeP()
+		}
 	}
 }
 
@@ -479,17 +484,16 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				cachesFlushed = false
 				continue
 			}
+			hasPollWaiters := rtPollWaiterCount() > 0
+			wantNetpollBlock := hasPollWaiters && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0
 			selfBit := uint64(1) << uint32(curP.id)
-			canSpin := (rtAtomicLoad64(&rtRunningPMask)&^selfBit) != 0 ||
-				rtAtomicLoadRelaxed32(&rtDetachedMs) != 0 ||
-				rtAtomicLoadRelaxed32(&rtRunnableExtCallbacks) != 0
+			canSpin := !wantNetpollBlock &&
+				((rtAtomicLoad64(&rtRunningPMask)&^selfBit) != 0 ||
+					rtAtomicLoadRelaxed32(&rtDetachedMs) != 0 ||
+					rtAtomicLoadRelaxed32(&rtRunnableExtCallbacks) != 0)
 			if canSpin && !mp.spinning {
 				maxSpin := rtMaxSpinningMs(rtNumProcs())
-				for {
-					s := rtAtomicLoadRelaxed32(&rtSpinningMs)
-					if s >= maxSpin {
-						break
-					}
+				for s := rtAtomicLoadRelaxed32(&rtSpinningMs); s < maxSpin; s = rtAtomicLoadRelaxed32(&rtSpinningMs) {
 					if rtAtomicCas32(&rtSpinningMs, s, s+1) {
 						mp.spinning = true
 						break
@@ -502,15 +506,14 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				var seenG unsafe.Pointer
 				var seenGen uint32
 				for spin := 0; spin < 48; spin++ {
-					if done != nil && rtAtomicLoadRelaxed32(done) != 0 {
-						break
-					}
-					gcSTWCheck()
-					if (*pState)(mp.p) != curP || rtAtomicLoadRelaxed32(&rtPYieldTickets) > 0 || curP.id >= rtNumProcs() {
-						break
-					}
-					if gp = pRunqGet(curP); gp != nil {
-						break
+					if (spin & 7) == 0 {
+						if done != nil && rtAtomicLoadRelaxed32(done) != 0 {
+							break
+						}
+						gcSTWCheck()
+						if (*pState)(mp.p) != curP || rtAtomicLoadRelaxed32(&rtPYieldTickets) > 0 || curP.id >= rtNumProcs() {
+							break
+						}
 					}
 					if rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 {
 						if gp = globRunqPop(curP, rtLocalQSize/2); gp != nil {
@@ -518,26 +521,22 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 						}
 					}
 					if (spin & 15) == 15 {
-						if gp = netpollPollNonBlock(mp); gp != nil {
-							break
-						}
-						if spin == 47 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
+						isLast := spin == 47
+						if isLast && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
 							rtTimersPoll(osNanotime())
 							if gp = pRunqGet(curP); gp != nil {
 								break
 							}
 						}
-						if gp = rtStealWorkHysteresis(mp, spin == 47, &seenP, &seenG, &seenGen); gp != nil {
+						if gp = rtStealWorkHysteresis(mp, isLast, &seenP, &seenG, &seenGen); gp != nil {
 							break
 						}
 					}
 					rtProcPause()
 				}
 				if gp != nil {
-					cachesFlushed = false
+					cachesFlushed, rechecked, wokenFromPark = false, false, false
 					rtStopSpinning(mp, true)
-					rechecked = false
-					wokenFromPark = false
 					if !dispTracked {
 						dispTracked = rtPreemptEnterDispatch(mp)
 					}
