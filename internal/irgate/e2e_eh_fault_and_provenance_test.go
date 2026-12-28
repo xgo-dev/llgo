@@ -13,13 +13,13 @@ import (
 	"github.com/xgo-dev/llgo/build"
 )
 
-// verifyLinuxELFEHFrameFDE confirms via nm + readelf/objdump that symName in
-// an unstripped Linux ELF binary has a real .eh_frame FDE covering symAddr
-// (proving HasPanicOnFault() preserved uwtable(sync) / .eh_frame even on
-// pure call-free leaf functions).
+// verifyLinuxELFEHFrameFDE confirms via nm + llvm-dwarfdump/readelf/objdump
+// that symName in an unstripped Linux ELF binary has a real .eh_frame FDE
+// (strictly inside the .eh_frame section, never .debug_frame) covering
+// symAddr.
 func verifyLinuxELFEHFrameFDE(t *testing.T, binPath, symName string) {
 	t.Helper()
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS != "linux" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
 		return
 	}
 	nmBin, err := exec.LookPath("nm")
@@ -46,6 +46,22 @@ func verifyLinuxELFEHFrameFDE(t *testing.T, binPath, symName string) {
 		t.Fatalf("symbol %q not found in %s", symName, binPath)
 	}
 
+	if dumpBin, err := exec.LookPath("llvm-dwarfdump"); err == nil {
+		frameOut, err := exec.Command(dumpBin, "--eh-frame", binPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("llvm-dwarfdump --eh-frame %s: %v\n%s", binPath, err, frameOut)
+		}
+		rePC := regexp.MustCompile(`pc=([0-9a-fA-F]+)\.\.\.?([0-9a-fA-F]+)`)
+		for _, m := range rePC.FindAllStringSubmatch(string(frameOut), -1) {
+			lo, err1 := strconv.ParseUint(m[1], 16, 64)
+			hi, err2 := strconv.ParseUint(m[2], 16, 64)
+			if err1 == nil && err2 == nil && lo <= symAddr && symAddr < hi {
+				return
+			}
+		}
+		t.Fatalf("%s (%#x): no .eh_frame FDE covers first instruction in %s (llvm-dwarfdump --eh-frame)", symName, symAddr, binPath)
+	}
+
 	var frameOut []byte
 	if readelfBin, err := exec.LookPath("readelf"); err == nil {
 		frameOut, err = exec.Command(readelfBin, "--debug-dump=frames", binPath).CombinedOutput()
@@ -61,8 +77,20 @@ func verifyLinuxELFEHFrameFDE(t *testing.T, binPath, symName string) {
 		return
 	}
 
+	// Restrict strictly to the .eh_frame section (never match .debug_frame).
+	const ehHeader = "Contents of the .eh_frame section:"
+	text := string(frameOut)
+	ehIdx := strings.Index(text, ehHeader)
+	if ehIdx < 0 {
+		t.Fatalf("%s: missing %q in frame dump for %s", symName, ehHeader, binPath)
+	}
+	ehSection := text[ehIdx+len(ehHeader):]
+	if nextSec := strings.Index(ehSection, "Contents of the "); nextSec >= 0 {
+		ehSection = ehSection[:nextSec]
+	}
+
 	rePC := regexp.MustCompile(`pc=([0-9a-fA-F]+)\.\.([0-9a-fA-F]+)`)
-	for _, m := range rePC.FindAllStringSubmatch(string(frameOut), -1) {
+	for _, m := range rePC.FindAllStringSubmatch(ehSection, -1) {
 		lo, err1 := strconv.ParseUint(m[1], 16, 64)
 		hi, err2 := strconv.ParseUint(m[2], 16, 64)
 		if err1 == nil && err2 == nil && lo <= symAddr && symAddr < hi {
@@ -73,16 +101,19 @@ func verifyLinuxELFEHFrameFDE(t *testing.T, binPath, symName string) {
 }
 
 // TestE2E_EHFaultClobberAndLinknameProvenance verifies in all 6 modes
-// (-O0/-O2 x default / -pclntab=none / -pclntab=none -ldflags="-s -w"):
+// (-O0/-O2 x default / -pclntab=none / -pclntab=none -ldflags="-s -w") plus
+// Darwin -O2 -lto=thin:
 //  1. Unwinder-authoritative ARM64/AMD64 hardware fault recovery across:
 //     - indirect (blr) frameless leaf clobbering x8,
 //     - pure call-free leaf (Darwin MODE_FRAMELESS + Linux .eh_frame FDE),
 //     - shrink-wrapped leaf with cold checkNil,
+//     - self-recursive indirect caller invoking pure leaf at same call site,
 //     - framed function after a prior bl call with early return,
 //     - framed function after a prior bl call with dense switch jump table,
 //     - framed function after a prior bl call with >4 KiB stack frame,
-//     asserting in all framed-after-call cases that the recovered fault PC
-//     sits strictly after the prior call site (not stuck at origLR).
+//     - self-recursive framed function faulting after a prior bl call,
+//     asserting that the specific framed faulting frame sits immediately below
+//     the caller wrapper with fault PC strictly after the prior call site.
 //  2. Positive compiler provenance for runtime frame classification:
 //     - Unmarked user "main.UserFake$resumeUnwind" stays opaque (recover()==nil).
 //     - Unmarked user "main.UserFake$sb$resume" / "main.UserFakeSpin$sb$resume"
@@ -100,6 +131,7 @@ func TestE2E_EHFaultClobberAndLinknameProvenance(t *testing.T) {
 
 import (
 	"fmt"
+	"reflect"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -203,14 +235,41 @@ func framedLargeFrameAfterCallFault(p *byte, outCallPC *uintptr) byte {
 	return buf[0] ^ buf[5119]
 }
 
+//go:noinline
+func framedRecursiveAfterCallFault(depth int, p *byte, outCallPC *uintptr) byte {
+	if depth > 0 {
+		v := framedRecursiveAfterCallFault(depth-1, p, outCallPC)
+		runtime.KeepAlive(depth)
+		return v + 1
+	}
+	_ = priorCallHelper(uint64(uintptr(unsafe.Pointer(p))), outCallPC)
+	v := *p
+	return byte(callSink) ^ v
+}
+
 var (
-	indirectClobberFn    func(uintptr, uintptr) byte          = leafClobberIndirectFault
-	indirectFirstInsnFn  func(*byte) byte                     = leafFirstInsnFault
-	indirectPureNoCallFn func(*byte) byte                     = leafPureNoCallFault
-	indirectFramedEarly  func(bool, *byte, *uintptr) byte     = framedAfterCallEarlyRetFault
-	indirectFramedSwitch func(int, *byte, *uintptr) byte      = framedSwitchAfterCallFault
-	indirectFramedLarge  func(*byte, *uintptr) byte           = framedLargeFrameAfterCallFault
+	indirectClobberFn       func(uintptr, uintptr) byte           = leafClobberIndirectFault
+	indirectFirstInsnFn     func(*byte) byte                      = leafFirstInsnFault
+	indirectPureNoCallFn    func(*byte) byte                      = leafPureNoCallFault
+	indirectFramedEarly     func(bool, *byte, *uintptr) byte      = framedAfterCallEarlyRetFault
+	indirectFramedSwitch    func(int, *byte, *uintptr) byte       = framedSwitchAfterCallFault
+	indirectFramedLarge     func(*byte, *uintptr) byte            = framedLargeFrameAfterCallFault
+	indirectFramedRecursive func(int, *byte, *uintptr) byte       = framedRecursiveAfterCallFault
+	recursiveDispatchFn     func(int, *byte) byte
 )
+
+//go:noinline
+func recursiveLeafDispatch(depth int, p *byte) byte {
+	// Self-recursive indirect call site that recurses via recursiveDispatchFn
+	// and at depth==0 calls indirectPureNoCallFn through the SAME indirect call
+	// shape (testing that recursion never fools leaf/framed classification).
+	if depth > 0 {
+		v := recursiveDispatchFn(depth-1, p)
+		runtime.KeepAlive(depth)
+		return v + 1
+	}
+	return indirectPureNoCallFn(p)
+}
 
 func supportsHardwareFault() bool {
 	if runtime.GOOS == "windows" {
@@ -222,8 +281,17 @@ func supportsHardwareFault() bool {
 	return false
 }
 
-func runFramedAfterCallCheck(label string, fn func(*uintptr) byte) {
-	var callPC uintptr
+//go:noinline
+func framedFaultCaller(invoke func(*uintptr) byte, callPC *uintptr, outCallerPC *uintptr) byte {
+	pc, _, _, _ := runtime.Caller(0)
+	*outCallerPC = pc
+	v := invoke(callPC)
+	runtime.KeepAlive(outCallerPC)
+	return v + 1
+}
+
+func runFramedAfterCallCheck(label, wantFuncName string, fnEntryPC uintptr, invoke func(*uintptr) byte) {
+	var callPC, callerAnchorPC uintptr
 	var rec any
 	var pcs [32]uintptr
 	var n int
@@ -232,28 +300,71 @@ func runFramedAfterCallCheck(label string, fn func(*uintptr) byte) {
 			n = runtime.Callers(1, pcs[:])
 			rec = recover()
 		}()
-		faultOut = fn(&callPC)
+		faultOut = framedFaultCaller(invoke, &callPC, &callerAnchorPC)
 	}()
 	if rec == nil {
 		panic(label + ": fault was not recovered")
 	}
-	if callPC == 0 {
-		panic(label + ": missing priorCallHelper callPC")
+	if callPC == 0 || fnEntryPC == 0 || callerAnchorPC == 0 {
+		panic(fmt.Sprintf("%s: missing PCs callPC=%#x fnEntry=%#x callerAnchor=%#x", label, callPC, fnEntryPC, callerAnchorPC))
 	}
-	// Verify the recovered fault trace contains a frame strictly AFTER
-	// priorCallHelper's call site (and NOT equal to callPC+1), proving arm64
-	// [myFP+8] was genuinely patched to faultPC+4 rather than left at origLR.
-	sawAfter := false
 	for i := 0; i < n; i++ {
 		if pcs[i] == callPC+1 {
 			panic(fmt.Sprintf("%s: panic trace stuck at priorCallHelper return PC %#x (pcs=%x)", label, pcs[i], pcs[:n]))
 		}
-		if pcs[i] > callPC+1 && pcs[i] < callPC+0x8000 {
-			sawAfter = true
+	}
+
+	// 1. Symbolized check (default PCLN / unstripped -pclntab=none): only
+	//    require local symbol names when local main functions (like
+	//    runFramedAfterCallCheck) are symbolized (stripped Mach-O still
+	//    retains external "main" / dyld symbols via dladdr). Match the FIRST
+	//    (innermost faulting) frame for wantFuncName and assert PC > callPC.
+	hasLocalSyms := false
+	sawNamedAfter := false
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		fr, more := frames.Next()
+		if strings.Contains(fr.Function, "runFramedAfterCallCheck") {
+			hasLocalSyms = true
+		}
+		if !sawNamedAfter && strings.Contains(fr.Function, wantFuncName) {
+			if fr.PC <= callPC || fr.PC == callPC+1 {
+				panic(fmt.Sprintf("%s: innermost %q had PC=%#x <= callPC=%#x", label, fr.Function, fr.PC, callPC))
+			}
+			sawNamedAfter = true
+		}
+		if !more {
+			break
 		}
 	}
-	if !sawAfter {
-		panic(fmt.Sprintf("%s: no fault PC strictly after callPC=%#x in pcs=%x", label, callPC, pcs[:n]))
+	if hasLocalSyms && !sawNamedAfter {
+		panic(fmt.Sprintf("%s: symbolized panic trace missing faulting func %q after callPC=%#x (pcs=%x)", label, wantFuncName, callPC, pcs[:n]))
+	}
+
+	// 2. Symbol-independent check (covers stripped -pclntab=none -s -w too):
+	//    Locate framedFaultCaller in pcs[:n] and verify the frame immediately
+	//    below it (skipping extra recursive copies if self-recursive) sits in
+	//    [fnEntryPC, fnEntryPC+0x8000) AND strictly after callPC+1.
+	callerIdx := -1
+	for i := 0; i < n; i++ {
+		if pcs[i] > callerAnchorPC && pcs[i] < callerAnchorPC+0x1000 {
+			callerIdx = i
+			break
+		}
+	}
+	if callerIdx < 1 {
+		panic(fmt.Sprintf("%s: framedFaultCaller (anchor=%#x) not found with callee below it in pcs=%x", label, callerAnchorPC, pcs[:n]))
+	}
+	sawTargetBelowCaller := false
+	for i := 0; i < callerIdx; i++ {
+		if pcs[i] >= fnEntryPC && pcs[i] < fnEntryPC+0x8000 && pcs[i] > callPC+1 {
+			sawTargetBelowCaller = true
+			break
+		}
+	}
+	if !sawTargetBelowCaller {
+		panic(fmt.Sprintf("%s: no frame in [%#x,%#x) after callPC=%#x below framedFaultCaller (idx=%d, pcs=%x)",
+			label, fnEntryPC, fnEntryPC+0x8000, callPC, callerIdx, pcs[:n]))
 	}
 }
 
@@ -291,15 +402,36 @@ func testIndirectClobberLeafFaults() {
 		panic("indirect pure no-call leaf fault was not recovered")
 	}
 
-	runFramedAfterCallCheck("framed-early-ret", func(callPC *uintptr) byte {
-		return indirectFramedEarly(false, (*byte)(unsafe.Pointer(uintptr(0x3000))), callPC)
-	})
-	runFramedAfterCallCheck("framed-switch", func(callPC *uintptr) byte {
-		return indirectFramedSwitch(switchSel, (*byte)(unsafe.Pointer(uintptr(0x3400))), callPC)
-	})
-	runFramedAfterCallCheck("framed-large-5k", func(callPC *uintptr) byte {
-		return indirectFramedLarge((*byte)(unsafe.Pointer(uintptr(0x3800))), callPC)
-	})
+	recursiveDispatchFn = recursiveLeafDispatch
+	var recLeafRec any
+	func() {
+		defer func() { recLeafRec = recover() }()
+		faultOut = recursiveLeafDispatch(3, (*byte)(unsafe.Pointer(uintptr(0x2800))))
+	}()
+	if recLeafRec == nil {
+		panic("self-recursive indirect pure leaf fault was not recovered")
+	}
+
+	runFramedAfterCallCheck("framed-early-ret", "framedAfterCallEarlyRetFault",
+		reflect.ValueOf(framedAfterCallEarlyRetFault).Pointer(),
+		func(callPC *uintptr) byte {
+			return indirectFramedEarly(false, (*byte)(unsafe.Pointer(uintptr(0x3000))), callPC)
+		})
+	runFramedAfterCallCheck("framed-switch", "framedSwitchAfterCallFault",
+		reflect.ValueOf(framedSwitchAfterCallFault).Pointer(),
+		func(callPC *uintptr) byte {
+			return indirectFramedSwitch(switchSel, (*byte)(unsafe.Pointer(uintptr(0x3400))), callPC)
+		})
+	runFramedAfterCallCheck("framed-large-5k", "framedLargeFrameAfterCallFault",
+		reflect.ValueOf(framedLargeFrameAfterCallFault).Pointer(),
+		func(callPC *uintptr) byte {
+			return indirectFramedLarge((*byte)(unsafe.Pointer(uintptr(0x3800))), callPC)
+		})
+	runFramedAfterCallCheck("framed-recursive", "framedRecursiveAfterCallFault",
+		reflect.ValueOf(framedRecursiveAfterCallFault).Pointer(),
+		func(callPC *uintptr) byte {
+			return indirectFramedRecursive(3, (*byte)(unsafe.Pointer(uintptr(0x3c00))), callPC)
+		})
 }
 
 //go:noinline
@@ -535,20 +667,23 @@ func main() {
 }
 `)
 
-	for _, tc := range []struct {
+	type modeCase struct {
 		name      string
 		opt       build.OptLevel
 		pcln      build.PCLNMode
+		lto       string
 		debugInfo bool
 		ldFlags   []string
-	}{
+	}
+	cases := []modeCase{
 		{name: "O0_default", opt: build.OptO0, pcln: build.PCLNEmbedded, debugInfo: true},
 		{name: "O0_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: true},
 		{name: "O0_stripped_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
 		{name: "O2_default", opt: build.OptO2, pcln: build.PCLNEmbedded, debugInfo: true},
 		{name: "O2_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: true},
 		{name: "O2_stripped_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
-	} {
+	}
+	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			outBin := filepath.Join(t.TempDir(), "eh_prov_"+tc.name)
@@ -564,6 +699,7 @@ func main() {
 				GCProfile:  "precise",
 				CoroMode:   "stackless",
 				PCLNMode:   tc.pcln,
+				LTO:        tc.lto,
 				DebugInfo:  tc.debugInfo,
 				LDFlags:    tc.ldFlags,
 			}
@@ -571,7 +707,7 @@ func main() {
 			if err != nil {
 				t.Fatalf("Build(%s): %v", tc.name, err)
 			}
-			if runtime.GOOS == "linux" && len(tc.ldFlags) == 0 && tc.opt == build.OptO2 {
+			if runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") && len(tc.ldFlags) == 0 && tc.opt == build.OptO2 {
 				verifyLinuxELFEHFrameFDE(t, res.OutputPath, "main.leafFirstInsnFault")
 				verifyLinuxELFEHFrameFDE(t, res.OutputPath, "main.leafPureNoCallFault")
 			}

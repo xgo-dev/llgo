@@ -12,13 +12,11 @@ import "unsafe"
 // dereferences, zero function-size limits, and zero extra C symbols.
 
 type rtArm64FaultProbeState struct {
-	faultIP    uintptr
-	faultX30   uintptr
-	faultStart uintptr
-	nextIP     uintptr
-	depth      int32
-	sawFault   bool
-	framed     bool
+	faultIP  uintptr
+	faultX30 uintptr
+	depth    int32
+	sawFault bool
+	framed   bool
 }
 
 //go:nosplit
@@ -32,9 +30,6 @@ func rtArm64FaultProbeCB(ctx, arg unsafe.Pointer) int32 {
 		if st.depth > 0 && ip == st.faultIP {
 			st.sawFault = true
 			st.faultX30 = unwindGetGR(ctx, 30)
-			if GOOS == "darwin" {
-				st.faultStart = unwindGetRegionStart(ctx)
-			}
 		}
 		st.depth++
 		if st.depth > 12 {
@@ -42,7 +37,6 @@ func rtArm64FaultProbeCB(ctx, arg unsafe.Pointer) int32 {
 		}
 		return urcNoReason
 	}
-	st.nextIP = ip
 	if ip != 0 && ip != st.faultIP && ip != st.faultX30 {
 		st.framed = true
 	}
@@ -65,20 +59,6 @@ func rtArm64ProbeAndPatchLR(lrAddr, origLR, faultPC uintptr) {
 	*(*uintptr)(unsafe.Pointer(lrAddr)) = faultIP
 	st := rtArm64FaultProbeState{faultIP: faultIP}
 	_ = unwindBacktrace(rtArm64FaultProbeCodePtr(), unsafe.Pointer(&st))
-	if st.framed && GOOS == "darwin" && st.nextIP != origLR {
-		// On Darwin, compact unwind carries a single encoding per function.
-		// A framed function after a prior bl/blr has origLR in the same unwind
-		// region as faultIP; an external shrink-wrapped leaf with MODE_FRAME
-		// has origLR in its caller's region.
-		*(*uintptr)(unsafe.Pointer(lrAddr)) = origLR
-		st2 := rtArm64FaultProbeState{faultIP: origLR}
-		_ = unwindBacktrace(rtArm64FaultProbeCodePtr(), unsafe.Pointer(&st2))
-		if !st2.sawFault || st2.faultStart != st.faultStart {
-			st.framed = false
-		} else {
-			*(*uintptr)(unsafe.Pointer(lrAddr)) = faultIP
-		}
-	}
 	if !st.framed {
 		*(*uintptr)(unsafe.Pointer(lrAddr)) = origLR
 	}

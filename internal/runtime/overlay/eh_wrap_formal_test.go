@@ -619,26 +619,42 @@ func TestFaultPanicStackRealignX86_64(t *testing.T) {
 			if fnIdx < 0 {
 				t.Fatalf("%s/%s: missing runtime.rtPanicFault label in ASM", tc.goos, tc.goarch)
 			}
-			// Bound rtPanicFault strictly to its own function body (stopping at
-			// .size, .globl, .p2align, next non-local symbol label, or .cfi_endproc)
-			// so missing CFI in rtPanicFault can never match a later function.
+			// Bound rtPanicFault strictly to its own function body: strip
+			// inline comments (# or //), never stop on .p2align, and terminate
+			// at the next non-local function symbol label (or after ELF
+			// .size runtime.rtPanicFault + its trailing .cfi_endproc).
 			rest := asm[fnIdx:]
 			lines := strings.Split(rest, "\n")
 			var bodyLines []string
+			sawSize := false
 			for li, line := range lines {
+				if li > 0 {
+					code := line
+					if ci := strings.IndexByte(code, '#'); ci >= 0 {
+						code = code[:ci]
+					}
+					if ci := strings.Index(code, "//"); ci >= 0 {
+						code = code[:ci]
+					}
+					trim := strings.TrimSpace(code)
+					if sawSize {
+						if trim == ".cfi_endproc" {
+							bodyLines = append(bodyLines, line)
+						}
+						break
+					}
+					if strings.HasSuffix(trim, ":") && !strings.HasPrefix(trim, ".") && !strings.HasPrefix(trim, "L") {
+						break
+					}
+					if strings.HasPrefix(trim, ".size") && strings.Contains(trim, "runtime.rtPanicFault") {
+						sawSize = true
+					}
+				}
 				bodyLines = append(bodyLines, line)
-				if li == 0 {
-					continue
-				}
-				trim := strings.TrimSpace(line)
-				if trim == ".cfi_endproc" || strings.HasPrefix(trim, ".globl") ||
-					strings.HasPrefix(trim, ".p2align") ||
-					(strings.HasSuffix(trim, ":") && !strings.HasPrefix(trim, ".") && !strings.HasPrefix(trim, "L")) {
-					break
-				}
 			}
 			body := strings.Join(bodyLines, "\n")
-			if !strings.Contains(body, ".cfi_endproc") {
+			endIdx := strings.Index(body, ".cfi_endproc")
+			if endIdx < 0 {
 				t.Fatalf("%s/%s: runtime.rtPanicFault ASM missing its own .cfi_endproc:\n%s", tc.goos, tc.goarch, body)
 			}
 			offIdx := strings.Index(body, ".cfi_def_cfa_offset 16")
@@ -656,9 +672,9 @@ func TestFaultPanicStackRealignX86_64(t *testing.T) {
 			if andIdx < 0 {
 				t.Fatalf("%s/%s: rtPanicFault ASM missing stack realignment (andq $-16, %%rsp):\n%s", tc.goos, tc.goarch, body)
 			}
-			if !(offIdx < regIdx && regIdx < andIdx) {
-				t.Fatalf("%s/%s: expected .cfi_def_cfa_offset 16 (%d) < .cfi_def_cfa_register %%rbp (%d) < andq $-16, %%rsp (%d):\n%s",
-					tc.goos, tc.goarch, offIdx, regIdx, andIdx, body)
+			if !(offIdx < regIdx && regIdx < andIdx && andIdx < endIdx) {
+				t.Fatalf("%s/%s: expected .cfi_def_cfa_offset 16 (%d) < .cfi_def_cfa_register %%rbp (%d) < andq $-16, %%rsp (%d) < .cfi_endproc (%d):\n%s",
+					tc.goos, tc.goarch, offIdx, regIdx, andIdx, endIdx, body)
 			}
 		})
 	}

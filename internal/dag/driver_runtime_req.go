@@ -328,6 +328,18 @@ func resolvePkgSaturatingFloatToInt(cfg build.Config, prep *preparedBuild, pkgPa
 	return opts.SaturatingFloatToInt, nil
 }
 
+func shouldDisableShrinkWrap(prep *preparedBuild) bool {
+	return prep != nil && prep.spec != nil && prep.spec.IsDarwin() &&
+		prep.facts != nil && prep.facts.HasPanicOnFault()
+}
+
+func mixCodegenDisableShrinkWrap(base [32]byte, disable bool) [32]byte {
+	if !disable {
+		return base
+	}
+	return deriveDiskKey("llgo-no-shrink-wrap-v1", base)
+}
+
 func pkgBackendOptions(base backend.Options, cfg build.Config, prep *preparedBuild, pkgPath string) (backend.Options, error) {
 	pkgGC, err := resolvePkgGCFlags(cfg, prep, pkgPath)
 	if err != nil {
@@ -336,7 +348,7 @@ func pkgBackendOptions(base backend.Options, cfg build.Config, prep *preparedBui
 	if pkgGC.DisableOpt {
 		base.OptLevel = backend.OptO0
 	}
-	if prep != nil && prep.spec != nil && prep.spec.IsDarwin() && prep.facts != nil && prep.facts.HasPanicOnFault() {
+	if shouldDisableShrinkWrap(prep) {
 		base.DisableShrinkWrap = true
 	}
 	return base, nil

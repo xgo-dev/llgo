@@ -8,12 +8,15 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/target"
@@ -361,4 +364,137 @@ func main() {
 	if got := strings.TrimSpace(string(out)); got != "true:false:0" {
 		t.Fatalf("none output = %q, want %q", got, "true:false:0")
 	}
+}
+
+func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
+	darwinSpec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxSpec, err := target.Resolve("linux", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plainSum := &goir.RawSummary{
+		PkgPath: "example.com/plain",
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/plain.main"}},
+		Reach:   &goir.ReachSummary{},
+	}
+	faultSum := &goir.RawSummary{
+		PkgPath: "example.com/fault",
+		Funcs: []goir.FuncSummary{{
+			Sym:         "example.com/fault.main",
+			DirectCalls: []string{"runtime/debug.SetPanicOnFault"},
+		}},
+		Reach: &goir.ReachSummary{Imports: []string{"runtime/debug"}},
+	}
+	factsPlain := ipa.Analyze([]*goir.RawSummary{plainSum}, ipa.PlanOptions{EntryID: "example.com/plain"})
+	factsFault := ipa.Analyze([]*goir.RawSummary{faultSum}, ipa.PlanOptions{EntryID: "example.com/fault"})
+	if factsPlain.HasPanicOnFault() || !factsFault.HasPanicOnFault() {
+		t.Fatalf("unexpected HasPanicOnFault: plain=%v fault=%v", factsPlain.HasPanicOnFault(), factsFault.HasPanicOnFault())
+	}
+
+	if !shouldDisableShrinkWrap(&preparedBuild{spec: darwinSpec, facts: factsFault}) {
+		t.Fatal("shouldDisableShrinkWrap must be true on Darwin when HasPanicOnFault=true")
+	}
+	if shouldDisableShrinkWrap(&preparedBuild{spec: darwinSpec, facts: factsPlain}) {
+		t.Fatal("shouldDisableShrinkWrap must be false on Darwin when HasPanicOnFault=false")
+	}
+	if shouldDisableShrinkWrap(&preparedBuild{spec: linuxSpec, facts: factsFault}) {
+		t.Fatal("shouldDisableShrinkWrap must be false on Linux even when HasPanicOnFault=true")
+	}
+
+	baseCfg := computeCodegenConfigDigest(darwinSpec, build.Config{OptLevel: build.OptO2}, "precise", coro.ModeStackless)
+	if mixCodegenDisableShrinkWrap(baseCfg, true) == mixCodegenDisableShrinkWrap(baseCfg, false) {
+		t.Fatal("mixCodegenDisableShrinkWrap must change cache digest when DisableShrinkWrap flips")
+	}
+
+	optsFault, err := pkgBackendOptions(backend.Options{Target: darwinSpec}, build.Config{}, &preparedBuild{spec: darwinSpec, facts: factsFault}, "example.com/fault")
+	if err != nil || !optsFault.DisableShrinkWrap {
+		t.Fatalf("pkgBackendOptions(darwin, HasPanicOnFault) = (%+v, %v), want DisableShrinkWrap=true", optsFault, err)
+	}
+	optsPlain, err := pkgBackendOptions(backend.Options{Target: darwinSpec}, build.Config{}, &preparedBuild{spec: darwinSpec, facts: factsPlain}, "example.com/plain")
+	if err != nil || optsPlain.DisableShrinkWrap {
+		t.Fatalf("pkgBackendOptions(darwin, plain) = (%+v, %v), want DisableShrinkWrap=false", optsPlain, err)
+	}
+
+	// Production Driver.Build() end-to-end check on Darwin: verify ALL compiled
+	// CGUs receive DisableShrinkWrap=true when SetPanicOnFault is reachable and
+	// DisableShrinkWrap=false when it is unreachable.
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	realBe, err := llvm.New(llvm.Config{})
+	if err != nil || realBe.ClangPath() == "" {
+		return
+	}
+	t.Cleanup(func() { _ = realBe.Close() })
+
+	runBuildCheck := func(name, mainSrc string, wantDisable bool) {
+		t.Helper()
+		rec := &shrinkWrapRecBackend{inner: realBe}
+		drv, err := NewDriver(DriverConfig{Backend: rec, CacheDir: filepath.Join(t.TempDir(), "cache")})
+		if err != nil {
+			t.Fatalf("%s NewDriver: %v", name, err)
+		}
+		t.Cleanup(func() { _ = drv.Close() })
+		modDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/"+name+"\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(mainSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = drv.Build(context.Background(), build.Config{
+			Dir:        modDir,
+			OutputPath: filepath.Join(t.TempDir(), name),
+			Target:     darwinSpec,
+			Mode:       build.ModeExe,
+			OptLevel:   build.OptO2,
+			GCProfile:  "precise",
+			CoroMode:   "stackless",
+			PCLNMode:   build.PCLNEmbedded,
+		}, ".")
+		if err != nil {
+			t.Fatalf("%s Build: %v", name, err)
+		}
+		nTrue := rec.disableTrue.Load()
+		nFalse := rec.disableFalse.Load()
+		if wantDisable && (nTrue == 0 || nFalse != 0) {
+			t.Fatalf("%s Build: got DisableShrinkWrap true=%d false=%d, want all true", name, nTrue, nFalse)
+		}
+		if !wantDisable && (nFalse == 0 || nTrue != 0) {
+			t.Fatalf("%s Build: got DisableShrinkWrap true=%d false=%d, want all false", name, nTrue, nFalse)
+		}
+	}
+	runBuildCheck("swplain", "package main\nfunc main() {}\n", false)
+	runBuildCheck("swfault", "package main\nimport \"runtime/debug\"\nfunc main() { debug.SetPanicOnFault(true) }\n", true)
+}
+
+type shrinkWrapRecBackend struct {
+	inner        *llvm.Backend
+	disableTrue  atomic.Int64
+	disableFalse atomic.Int64
+}
+
+func (r *shrinkWrapRecBackend) ID() string            { return r.inner.ID() }
+func (r *shrinkWrapRecBackend) Fingerprint() [32]byte { return r.inner.Fingerprint() }
+func (r *shrinkWrapRecBackend) ClangPath() string     { return r.inner.ClangPath() }
+func (r *shrinkWrapRecBackend) Close() error          { return nil }
+func (r *shrinkWrapRecBackend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.CompileOutput, error) {
+	if opts.DisableShrinkWrap {
+		r.disableTrue.Add(1)
+	} else {
+		r.disableFalse.Add(1)
+	}
+	return r.inner.CompileCGU(cgu, opts)
+}
+func (r *shrinkWrapRecBackend) CompileIR(irText string, opts backend.Options) (*backend.CompileOutput, error) {
+	if opts.DisableShrinkWrap {
+		r.disableTrue.Add(1)
+	} else {
+		r.disableFalse.Add(1)
+	}
+	return r.inner.CompileIR(irText, opts)
 }

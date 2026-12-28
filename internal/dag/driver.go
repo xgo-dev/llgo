@@ -358,8 +358,10 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
-	baseCodegenCfg := computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest)
+	disableShrinkWrap := shouldDisableShrinkWrap(prepared)
+	baseCodegenCfg := mixCodegenDisableShrinkWrap(computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest), disableShrinkWrap)
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, false, true)
+	backendOpts.DisableShrinkWrap = disableShrinkWrap
 
 	// Share a single codegen semaphore between package shards and the concurrent runtime unit.
 	codegenSem := newPrioritySem(max(sched.maxWorkers, 1))
@@ -544,34 +546,35 @@ func (d *Driver) buildWithGraph(
 
 	wasmDeferStrip := prepared.spec.IsWasm() && cfg.PCLNMode == build.PCLNExternal
 	linkCfg := linker.Config{
-		Target:           prepared.spec,
-		Tools:            nativeTC,
-		Output:           outPath,
-		WorkDir:          cfg.Dir,
-		BuildMode:        toLinkerBuildMode(cfg.Mode),
-		CRTMode:          linkerCRT,
-		WindowsCRT:       linkerWinCRT,
-		HasCInterop:      hasCInterop,
-		LTOMode:          toLinkerLTOMode(cfg.LTO),
-		LTOCacheDir:      ltoCacheDir,
-		Inputs:           inputs,
-		Frameworks:       cgoFrameworks,
-		LibDirs:          cgoLibDirs,
-		Libs:             cgoLibs,
-		LinkerScript:     prepared.spec.LinkerScript,
-		Strip:            prepared.ldSpec.Strip && !wasmDeferStrip,
-		StripDebug:       !effDbg && !wasmDeferStrip && (prepared.ldSpec.EffectiveStripDebug() || (prepared.spec.IsDarwin() && cfg.Mode == build.ModeCShared)),
-		PreserveDebug:    effDbg && prepared.ldSpec.Strip && !wasmDeferStrip,
-		CompressDWARF:    effectiveLinkCompressDWARF(prepared.spec, cfg, effDbg),
-		FastLink:         cfg.OptLevel == build.OptO0,
-		Race:             cfg.Race,
-		ASan:             cfg.ASan,
-		MSan:             cfg.MSan,
-		PthreadStackSize: cfg.PthreadStackSize,
-		ExtraFlags:       extraLinkFlags,
-		ExtLD:            prepared.ldSpec.ExtLD,
-		ExtLDFlags:       prepared.ldSpec.ExtLDFlags,
-		NoDefaultLibs:    noDefaultLibs,
+		Target:            prepared.spec,
+		Tools:             nativeTC,
+		Output:            outPath,
+		WorkDir:           cfg.Dir,
+		BuildMode:         toLinkerBuildMode(cfg.Mode),
+		CRTMode:           linkerCRT,
+		WindowsCRT:        linkerWinCRT,
+		HasCInterop:       hasCInterop,
+		LTOMode:           toLinkerLTOMode(cfg.LTO),
+		LTOCacheDir:       ltoCacheDir,
+		DisableShrinkWrap: disableShrinkWrap,
+		Inputs:            inputs,
+		Frameworks:        cgoFrameworks,
+		LibDirs:           cgoLibDirs,
+		Libs:              cgoLibs,
+		LinkerScript:      prepared.spec.LinkerScript,
+		Strip:             prepared.ldSpec.Strip && !wasmDeferStrip,
+		StripDebug:        !effDbg && !wasmDeferStrip && (prepared.ldSpec.EffectiveStripDebug() || (prepared.spec.IsDarwin() && cfg.Mode == build.ModeCShared)),
+		PreserveDebug:     effDbg && prepared.ldSpec.Strip && !wasmDeferStrip,
+		CompressDWARF:     effectiveLinkCompressDWARF(prepared.spec, cfg, effDbg),
+		FastLink:          cfg.OptLevel == build.OptO0,
+		Race:              cfg.Race,
+		ASan:              cfg.ASan,
+		MSan:              cfg.MSan,
+		PthreadStackSize:  cfg.PthreadStackSize,
+		ExtraFlags:        extraLinkFlags,
+		ExtLD:             prepared.ldSpec.ExtLD,
+		ExtLDFlags:        prepared.ldSpec.ExtLDFlags,
+		NoDefaultLibs:     noDefaultLibs,
 	}
 	linkPlan, err := linker.PlanLink(linkCfg)
 	if err != nil {

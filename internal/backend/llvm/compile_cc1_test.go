@@ -3,9 +3,12 @@ package llvm
 import (
 	"bytes"
 	"context"
+	"debug/macho"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -409,5 +412,156 @@ func TestCompileIRToAsm(t *testing.T) {
 	}
 	if _, _, err := b.CompileIRToAsm(ctx, "define i64 @llgo_test_zero() { ret i64 0 }\n", backend.Options{OptLevel: backend.OptO2}); err == nil {
 		t.Fatal("expected error when calling CompileIRToAsm on closed backend")
+	}
+}
+
+func TestDisableShrinkWrapClangArgsAndDarwinArm64Object(t *testing.T) {
+	b, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := resolveTarget(spec, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. buildClangBaseArgs & canUseDirectCC1 must wire DisableShrinkWrap cleanly.
+	argsOn, err := b.buildClangBaseArgs(rt, backend.Options{Target: spec, OptLevel: backend.OptO2, DisableShrinkWrap: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasDisableFlag := false
+	for i := 0; i+1 < len(argsOn); i++ {
+		if argsOn[i] == "-mllvm" && argsOn[i+1] == "-enable-shrink-wrap=false" {
+			hasDisableFlag = true
+			break
+		}
+	}
+	if !hasDisableFlag {
+		t.Fatalf("DisableShrinkWrap=true missing -mllvm -enable-shrink-wrap=false in %v", argsOn)
+	}
+	if b.canUseDirectCC1(backend.Options{Target: spec, OptLevel: backend.OptO2, DisableShrinkWrap: true}) {
+		t.Fatal("canUseDirectCC1 must be false when DisableShrinkWrap=true")
+	}
+	argsOff, err := b.buildClangBaseArgs(rt, backend.Options{Target: spec, OptLevel: backend.OptO2, DisableShrinkWrap: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(argsOff, "-enable-shrink-wrap=false") {
+		t.Fatalf("DisableShrinkWrap=false unexpectedly emitted -enable-shrink-wrap=false in %v", argsOff)
+	}
+
+	if b.ClangPath() == "" || !b.SupportsIR21Clang() {
+		return
+	}
+
+	// 2. Build a darwin/arm64 CGU with a shrink-wrappable checkNil + load leaf
+	//    and compile through BOTH PCLNNone and PCLNEmbedded (compileObjectWithPCLN).
+	cgu := lir.NewCGU("example.com/noshrink", 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i8T := cgu.AddType(lir.PhysI8, 1, 1)
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.checkNil",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrNoReturn | lir.AttrCold,
+		Sig:     lir.FuncSig{},
+	})
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "leafFirstInsn",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrNoInline | lir.AttrPreserveFP,
+		Sig: lir.FuncSig{
+			Params:  []lir.ParamSpec{{TypeID: ptrT}},
+			Results: []lir.TypeID{i8T},
+		},
+	})
+	bEntry := fn.AddBlock()
+	bNil := fn.AddBlock()
+	bOK := fn.AddBlock()
+	p0 := fn.AddValue(bEntry, lir.OpParam, ptrT, 0, "p0")
+	nullP := fn.AddValue(bEntry, lir.OpConstNull, ptrT, 0, "")
+	isNil := fn.AddValue(bEntry, lir.OpICmp, i1T, lir.ICmpEQ, "", p0, nullP)
+	fn.SetBlock(bEntry, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bNil, bOK})
+	_ = fn.AddValue(bNil, lir.OpCall, voidT, 0, "runtime.checkNil")
+	fn.SetBlock(bNil, lir.BlockUnreachable, nil, nil)
+	ld := fn.AddValue(bOK, lir.OpLoad, i8T, 1, "", p0)
+	fn.SetBlock(bOK, lir.BlockRet, []ssa.ValueID{ld}, nil)
+
+	firstInsnOf := func(objBytes []byte) uint32 {
+		t.Helper()
+		mf, err := macho.NewFile(bytes.NewReader(objBytes))
+		if err != nil {
+			t.Fatalf("macho.NewFile: %v", err)
+		}
+		sec := mf.Section("__text")
+		if sec == nil {
+			t.Fatal("missing __text section")
+		}
+		data, err := sec.Data()
+		if err != nil {
+			t.Fatalf("read __text: %v", err)
+		}
+		for _, sym := range mf.Symtab.Syms {
+			if sym.Name == "_leafFirstInsn" {
+				off := sym.Value - sec.Addr
+				if int(off)+4 > len(data) {
+					t.Fatalf("symbol _leafFirstInsn offset %d out of range %d", off, len(data))
+				}
+				return binary.LittleEndian.Uint32(data[off : off+4])
+			}
+		}
+		t.Fatal("_leafFirstInsn symbol not found in Mach-O object")
+		return 0
+	}
+
+	isArm64FrameStore := func(w uint32) bool {
+		return (w & 0xff407c1f) == 0xa900781d
+	}
+
+	for _, pm := range []struct {
+		name string
+		mode backend.PCLNMode
+	}{
+		{"PCLNNone", backend.PCLNNone},
+		{"PCLNEmbedded", backend.PCLNEmbedded},
+	} {
+		outOn, err := b.CompileCGU(cgu, backend.Options{
+			Target:            spec,
+			OptLevel:          backend.OptO2,
+			EmitObject:        true,
+			PCLNMode:          pm.mode,
+			DisableShrinkWrap: true,
+		})
+		if err != nil {
+			t.Fatalf("%s DisableShrinkWrap=true CompileCGU: %v", pm.name, err)
+		}
+		wOn := firstInsnOf(outOn.Object)
+		if !isArm64FrameStore(wOn) {
+			t.Fatalf("%s DisableShrinkWrap=true: first insn %#08x is not stp x29, x30 (shrink-wrap remained enabled!)", pm.name, wOn)
+		}
+	}
+
+	// Negative control: with DisableShrinkWrap=false on the exact same CGU,
+	// LLVM shrink-wraps the prologue past cbz/ldrb.
+	outOff, err := b.CompileCGU(cgu, backend.Options{
+		Target:            spec,
+		OptLevel:          backend.OptO2,
+		EmitObject:        true,
+		PCLNMode:          backend.PCLNNone,
+		DisableShrinkWrap: false,
+	})
+	if err != nil {
+		t.Fatalf("DisableShrinkWrap=false CompileCGU: %v", err)
+	}
+	if wOff := firstInsnOf(outOff.Object); isArm64FrameStore(wOff) {
+		t.Fatalf("negative control: expected DisableShrinkWrap=false to shrink-wrap past entry, got stp %#08x", wOff)
 	}
 }

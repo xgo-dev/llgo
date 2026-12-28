@@ -100,6 +100,7 @@ type Config struct {
 	HasCInterop           bool       // Program uses CGo or links external C libraries/objects requiring libc
 	LTOMode               LTOMode
 	LTOCacheDir           string
+	DisableShrinkWrap     bool // Disable LTO shrink-wrapping (Darwin SetPanicOnFault compact-unwind honesty)
 	Inputs                []Input
 	Frameworks            []string
 	LibDirs               []string
