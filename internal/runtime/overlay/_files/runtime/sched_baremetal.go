@@ -98,6 +98,13 @@ func gcScanSchedRoots() {}
 //go:nowritebarrierrec
 func rtFreeCoroChain(frame unsafe.Pointer) { _ = frame }
 
+var (
+	rtCoroRunInitialPC uintptr
+	rtCoroRunResumePC  uintptr
+	rtCallCoroFnPC     uintptr
+	rtCallResumePC     uintptr
+)
+
 //go:nosplit
 func keepAlive(p unsafe.Pointer) { _ = p }
 

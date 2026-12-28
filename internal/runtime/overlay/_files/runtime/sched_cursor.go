@@ -451,6 +451,10 @@ var (
 	rtRethrowChildResumePC   uintptr
 	rtPanicDeferResumePC     uintptr
 	rtGoexitDeferResumePC    uintptr
+	rtCoroRunInitialPC       uintptr
+	rtCoroRunResumePC        uintptr
+	rtCallCoroFnPC           uintptr
+	rtCallResumePC           uintptr
 	rtLeafYieldResumePC      uintptr
 	rtLeafSemaResumePC       uintptr
 	rtLeafSelectResumePC     uintptr
@@ -466,6 +470,22 @@ func rtInitCursorTrampolines() {
 	rtRethrowChildResumePC = rtResumeCodePtr(rtRethrowChildResume)
 	rtPanicDeferResumePC = rtResumeCodePtr(panicDeferResume)
 	rtGoexitDeferResumePC = rtResumeCodePtr(goexitDeferResume)
+	fnCoroInit := rtCoroRunInitial
+	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCoroInit)); fv != nil {
+		rtCoroRunInitialPC = *(*uintptr)(fv)
+	}
+	fnCoroRes := rtCoroRunResume
+	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCoroRes)); fv != nil {
+		rtCoroRunResumePC = *(*uintptr)(fv)
+	}
+	fnCallCoro := rtCallCoroFn
+	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCallCoro)); fv != nil {
+		rtCallCoroFnPC = *(*uintptr)(fv)
+	}
+	fnCallRes := rtCallResume
+	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCallRes)); fv != nil {
+		rtCallResumePC = *(*uintptr)(fv)
+	}
 	rtLeafYieldResumePC = rtResumeCodePtr(leafYieldResume)
 	rtLeafChanNilResumePC = rtResumeCodePtr(leafChanNilResume)
 	rtLeafChanSendResumePC = rtResumeCodePtr(leafChanSendResume)

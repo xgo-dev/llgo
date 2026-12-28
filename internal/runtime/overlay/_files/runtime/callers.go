@@ -593,6 +593,33 @@ func Callers(skip int, pc []uintptr) int {
 			}
 			continue
 		}
+		// Fallback when PCLN is absent (-pclntab=none): match recorded entry PCs
+		// (cross-platform, works even on stripped Linux/Windows binaries) and
+		// fall back to OS symbol lookup so Callers/Caller stops cleanly at the
+		// iter.Pull coroutine boundary and skips internal resume trampolines.
+		if entry != 0 {
+			if entry == rtCoroRunInitialPC || entry == rtCoroRunResumePC || entry == rtCallCoroFnPC {
+				break
+			}
+			if entry == rtCallResumePC {
+				continue
+			}
+		}
+		var fallbackName string
+		if fr, _, hit := rtLookupResolvedPC(queryPC, false); hit {
+			fallbackName = fr.Function
+		} else {
+			symName, symEntry := osSymbolForPC(queryPC)
+			if symEntry != 0 && (entry == 0 || (symEntry >= entry && symEntry <= queryPC)) {
+				fallbackName = symName
+			}
+		}
+		if rtIsCoroBoundaryFunc(fallbackName) {
+			break
+		}
+		if rtIsSkipLogicalFunc(fallbackName) {
+			continue
+		}
 		if !rtAppendCallerPC(pc, &remSkip, &written, retPC, entry) {
 			return written
 		}

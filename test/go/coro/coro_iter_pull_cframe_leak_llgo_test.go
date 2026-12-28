@@ -137,19 +137,42 @@ func TestCoroResumeUnwindCFrameZeroLeak(t *testing.T) {
 		runDirectDeferFreeChainUnwind()
 	}
 
-	// Warm up 1 full pass so slab caches stabilize, then run 5 sustained passes.
-	runPass()
-	inUseBefore, osBytesBefore := readCFrameUsage()
-	for i := 0; i < 5; i++ {
+	// Warm up enough passes across GOMAXPROCS workers so all per-M cframe slab
+	// caches are populated and quiescent before recording the baseline.
+	baseG := runtime.NumGoroutine()
+	for i := 0; i < 4; i++ {
 		runPass()
 	}
-	inUseAfter, osBytesAfter := readCFrameUsage()
+	waitQuiescent := func(wantMaxInUse uint64, checkInUse bool) (uint64, uint64) {
+		var u, osB uint64
+		deadline := time.Now().Add(2 * time.Second)
+		for i := 0; ; i++ {
+			u, osB = readCFrameUsage()
+			if runtime.NumGoroutine() <= baseG && (!checkInUse || u <= wantMaxInUse) {
+				return u, osB
+			}
+			if !time.Now().Before(deadline) {
+				return u, osB
+			}
+			if i < 64 {
+				runtime.Gosched()
+			} else {
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}
+
+	inUseBefore, osBytesBefore := waitQuiescent(0, false)
+	for i := 0; i < 8; i++ {
+		runPass()
+	}
+	inUseAfter, osBytesAfter := waitQuiescent(inUseBefore, true)
 	if inUseAfter > inUseBefore {
-		t.Fatalf("cframe leak across 5 unwind-suspend passes: inUse %d -> %d (+%d), osBytes %d -> %d",
+		t.Fatalf("cframe leak across 8 unwind-suspend passes: inUse %d -> %d (+%d), osBytes %d -> %d",
 			inUseBefore, inUseAfter, inUseAfter-inUseBefore, osBytesBefore, osBytesAfter)
 	}
 	if osBytesAfter > osBytesBefore {
-		t.Fatalf("cframe OS slab growth across 5 passes: osBytes %d -> %d (inUse %d -> %d)",
+		t.Fatalf("cframe OS slab growth across 8 passes after warmup: osBytes %d -> %d (inUse %d -> %d)",
 			osBytesBefore, osBytesAfter, inUseBefore, inUseAfter)
 	}
 }
