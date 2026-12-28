@@ -7,7 +7,7 @@ const schema = require('../debugabi/schema_v1.json');
 require('./goroutines.js');
 require('./plugin.js');
 
-const layoutV3 = schema.runtime_layouts['3'];
+const layoutV4 = schema.runtime_layouts['4'];
 
 function addrExpr(addr, pointerSize) {
   const buf = new Uint8Array(1 + pointerSize);
@@ -19,7 +19,7 @@ function addrExpr(addr, pointerSize) {
 }
 
 function stacklessFixture(pointerSize) {
-  const offs = pointerSize === 8 ? layoutV3.goroutine.offsets_64 : layoutV3.goroutine.offsets_32;
+  const offs = pointerSize === 8 ? layoutV4.goroutine.offsets_64 : layoutV4.goroutine.offsets_32;
   const memory = new Uint8Array(32768);
   const view = new DataView(memory.buffer);
   const u8 = (at, v) => { memory[at] = v & 0xff; };
@@ -58,7 +58,8 @@ function stacklessFixture(pointerSize) {
   u64(mainG + offs.goid, 1);
   u8(mainG + offs.status, 2); // running
   u8(mainG + offs.wait_reason, 0);
-  u8(mainG + offs.is_main, 1);
+  u8(mainG + offs.role, 1);
+  u32(mainG + offs.exec_kind, 1);
   ptr(mainG + offs.m, mAddr);
   i32(mAddr + offs.m_id, 0);
 
@@ -72,7 +73,8 @@ function stacklessFixture(pointerSize) {
   u64(g2Addr + offs.goid, 2);
   u8(g2Addr + offs.status, 3); // waiting
   u8(g2Addr + offs.wait_reason, 2); // chan receive
-  u8(g2Addr + offs.is_main, 0);
+  u8(g2Addr + offs.role, 0);
+  u32(g2Addr + offs.exec_kind, 1);
   u8(g2Addr + offs.is_func_val, 1);
   u8(g2Addr + offs.is_coro, 1);
   ptr(g2Addr + offs.fn, funcValAddr);
@@ -109,7 +111,7 @@ function stacklessFixture(pointerSize) {
     record: {pointer_size: pointerSize},
     types,
     typesByName: new Map([...types.values()].map(t => [t.name, t])),
-    layout: layoutV3,
+    layout: layoutV4,
     functionValues: new Map([
       ['11', {index: 11, name: '__llgo_stub.main.worker$1'}],
       ['12', {index: 12, name: 'main.outer$coro'}],

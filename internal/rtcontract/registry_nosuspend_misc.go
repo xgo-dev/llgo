@@ -225,6 +225,7 @@ func init() {
 		"runtime.gcCollectShadowStackObjs",
 		"runtime.gcConcPostSTW1",
 		"runtime.gcConcWaitSTWWindow",
+		"runtime.gcConcYield",
 		"runtime.gcDrainStackObjects",
 		"runtime.gcExtDrainMCaches",
 		"runtime.gcExtEnableMultiM",

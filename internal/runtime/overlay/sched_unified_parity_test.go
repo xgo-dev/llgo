@@ -245,43 +245,88 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		}
 	})
 	checkFunc("rtNetpollReleaseOwner", func(idents, sels, calls map[string]bool) {
-		if !calls["rtExtTimerWaiterCount"] || !calls["rtWakeExtPoller"] {
+		if !idents["rtExtWaiters"] || !calls["rtWakeExtPoller"] {
 			errs = append(errs, "rtNetpollReleaseOwner must hand off pending external timer waiters via rtWakeExtPoller")
 		}
 		fn := funcs["rtNetpollReleaseOwner"]
 		extInElse := false
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			ifs, ok := n.(*ast.IfStmt)
-			if !ok || ifs.Else == nil {
-				return true
-			}
-			ast.Inspect(ifs.Else, func(en ast.Node) bool {
-				if id, ok := en.(*ast.Ident); ok && id.Name == "rtExtTimerWaiterCount" {
-					extInElse = true
+		extMaskedByPollCond := false
+		hasCall := func(node ast.Node, callee string) bool {
+			found := false
+			ast.Inspect(node, func(n ast.Node) bool {
+				if ce, ok := n.(*ast.CallExpr); ok {
+					if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == callee {
+						found = true
+						return false
+					}
 				}
 				return true
 			})
-			return true
-		})
-		if extInElse {
-			errs = append(errs, "rtNetpollReleaseOwner must check external timer waiters independently of rtPollWaiterCount else branch")
+			return found
+		}
+		var walkIfs func(n ast.Node, inElse, condHasPoll bool)
+		walkIfs = func(n ast.Node, inElse, condHasPoll bool) {
+			if n == nil {
+				return
+			}
+			switch x := n.(type) {
+			case *ast.IfStmt:
+				cPoll := condHasPoll || hasCall(x.Cond, "rtPollWaiterCount")
+				if hasCall(x.Body, "rtWakeExtPoller") {
+					if inElse {
+						extInElse = true
+					}
+					if cPoll {
+						extMaskedByPollCond = true
+					}
+				}
+				walkIfs(x.Body, inElse, cPoll)
+				if x.Else != nil {
+					walkIfs(x.Else, true, cPoll)
+				}
+			case *ast.BlockStmt:
+				for _, st := range x.List {
+					walkIfs(st, inElse, condHasPoll)
+				}
+			}
+		}
+		walkIfs(fn.Body, false, false)
+		if extInElse || extMaskedByPollCond {
+			errs = append(errs, "rtNetpollReleaseOwner must check external timer waiters independently of rtPollWaiterCount")
 		}
 	})
 	checkFunc("rtShrinkDetachRetiredPsSTW", func(idents, sels, calls map[string]bool) {
 		fn := funcs["rtShrinkDetachRetiredPsSTW"]
+		isExactMPIDGeqZero := func(expr ast.Expr) bool {
+			found := false
+			ast.Inspect(expr, func(n ast.Node) bool {
+				be, ok := n.(*ast.BinaryExpr)
+				if !ok || be.Op != token.GEQ {
+					return true
+				}
+				se, ok := be.X.(*ast.SelectorExpr)
+				if !ok || se.Sel.Name != "id" {
+					return true
+				}
+				recv, ok := se.X.(*ast.Ident)
+				if !ok || recv.Name != "mp" {
+					return true
+				}
+				lit, ok := be.Y.(*ast.BasicLit)
+				if ok && lit.Kind == token.INT && lit.Value == "0" {
+					found = true
+					return false
+				}
+				return true
+			})
+			return found
+		}
 		guarded := false
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			ifs, ok := n.(*ast.IfStmt)
 			if !ok {
 				return true
 			}
-			condHasMPID := false
-			ast.Inspect(ifs.Cond, func(cn ast.Node) bool {
-				if se, ok := cn.(*ast.SelectorExpr); ok && se.Sel.Name == "id" {
-					condHasMPID = true
-				}
-				return true
-			})
 			bodyHasDetached := false
 			ast.Inspect(ifs.Body, func(bn ast.Node) bool {
 				if id, ok := bn.(*ast.Ident); ok && id.Name == "rtDetachedMs" {
@@ -289,13 +334,13 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 				}
 				return true
 			})
-			if condHasMPID && bodyHasDetached {
+			if bodyHasDetached && isExactMPIDGeqZero(ifs.Cond) {
 				guarded = true
 			}
 			return true
 		})
 		if !guarded {
-			errs = append(errs, "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with mp.id >= 0")
+			errs = append(errs, "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with exact mp.id >= 0")
 		}
 	})
 	for _, fnName := range []string{"rtSysmonNeedsPoller", "rtSysmonPollerStalled"} {
@@ -308,9 +353,68 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			}
 		})
 	}
+	checkFunc("rtSysmonTick", func(idents, sels, calls map[string]bool) {
+		fn := funcs["rtSysmonTick"]
+		condHasFalseLit := func(expr ast.Expr) bool {
+			bad := false
+			ast.Inspect(expr, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name == "false" {
+					bad = true
+					return false
+				}
+				return true
+			})
+			return bad
+		}
+		reachableWakeExt := false
+		var walkSysmon func(n ast.Node, dead bool)
+		walkSysmon = func(n ast.Node, dead bool) {
+			if n == nil || dead {
+				return
+			}
+			switch x := n.(type) {
+			case *ast.IfStmt:
+				if condHasFalseLit(x.Cond) {
+					walkSysmon(x.Else, dead)
+					return
+				}
+				walkSysmon(x.Body, dead)
+				walkSysmon(x.Else, dead)
+			case *ast.BlockStmt:
+				for _, st := range x.List {
+					walkSysmon(st, dead)
+				}
+			case *ast.ExprStmt:
+				if ce, ok := x.X.(*ast.CallExpr); ok {
+					if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == "rtWakeExtPoller" {
+						reachableWakeExt = true
+					}
+				}
+			}
+		}
+		walkSysmon(fn.Body, false)
+		if !calls["rtSysmonNeedsPoller"] || !reachableWakeExt {
+			errs = append(errs, "rtSysmonTick must invoke reachable rtWakeExtPoller guarded by rtSysmonNeedsPoller")
+		}
+	})
 	checkFunc("rtWorkerLoop", func(idents, sels, calls map[string]bool) {
 		if !idents["rtTimedParkers"] {
 			errs = append(errs, "rtWorkerLoop must maintain rtTimedParkers around timed osFutexWait")
+		}
+	})
+	checkFunc("gcSTWPark", func(idents, sels, calls map[string]bool) {
+		if !calls["rtEnsurePForGo"] || !sels["curG"] {
+			errs = append(errs, "gcSTWPark must reacquire a valid P via rtEnsurePForGo for running user Go detached during STW")
+		}
+	})
+	checkFunc("rtWaitForIdlePLoop", func(idents, sels, calls map[string]bool) {
+		if !idents["rtExtWaiters"] || !calls["rtWakeExtPoller"] {
+			errs = append(errs, "rtWaitForIdlePLoop must check rtExtWaiters and wake external poller via rtWakeExtPoller")
+		}
+	})
+	checkFunc("rtPreemptArmDetachedGoM", func(idents, sels, calls map[string]bool) {
+		if !idents["mCStateSTWParked"] {
+			errs = append(errs, "rtPreemptArmDetachedGoM must cover mCStateSTWParked mutators detached during STW shrink")
 		}
 	})
 	checkFunc("rtExtCallbackCleanupBeforeIdle", func(idents, sels, calls map[string]bool) {
@@ -319,8 +423,82 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 		}
 	})
 	checkFunc("rtPreemptSetSTW", func(idents, sels, calls map[string]bool) {
-		if !sels["tlsGate"] {
-			errs = append(errs, "rtPreemptSetSTW must pin gcExtThreadNode.tlsGate around foreign mp.tls write")
+		fn := funcs["rtPreemptSetSTW"]
+		isGateCAS := func(expr ast.Expr) bool {
+			ce, ok := expr.(*ast.CallExpr)
+			if !ok {
+				return false
+			}
+			id, ok := ce.Fun.(*ast.Ident)
+			if !ok || id.Name != "rtAtomicCas32" || len(ce.Args) != 3 {
+				return false
+			}
+			hasGate := false
+			ast.Inspect(ce.Args[0], func(n ast.Node) bool {
+				if se, ok := n.(*ast.SelectorExpr); ok && se.Sel.Name == "tlsGate" {
+					hasGate = true
+				}
+				return true
+			})
+			lit1, ok1 := ce.Args[1].(*ast.BasicLit)
+			lit2, ok2 := ce.Args[2].(*ast.BasicLit)
+			return hasGate && ok1 && lit1.Value == "1" && ok2 && lit2.Value == "2"
+		}
+		isGateRelease := func(st ast.Stmt) bool {
+			es, ok := st.(*ast.ExprStmt)
+			if !ok {
+				return false
+			}
+			ce, ok := es.X.(*ast.CallExpr)
+			if !ok {
+				return false
+			}
+			id, ok := ce.Fun.(*ast.Ident)
+			if !ok || id.Name != "rtAtomicStoreSeq32" || len(ce.Args) != 2 {
+				return false
+			}
+			hasGate := false
+			ast.Inspect(ce.Args[0], func(n ast.Node) bool {
+				if se, ok := n.(*ast.SelectorExpr); ok && se.Sel.Name == "tlsGate" {
+					hasGate = true
+				}
+				return true
+			})
+			lit1, ok1 := ce.Args[1].(*ast.BasicLit)
+			return hasGate && ok1 && lit1.Value == "1"
+		}
+		validSpan := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			ifs, ok := n.(*ast.IfStmt)
+			if !ok || !isGateCAS(ifs.Cond) {
+				return true
+			}
+			idxTLS, idxBit, idxRel := -1, -1, -1
+			for i, st := range ifs.Body.List {
+				if isGateRelease(st) && idxRel < 0 {
+					idxRel = i
+				}
+				ast.Inspect(st, func(sn ast.Node) bool {
+					switch x := sn.(type) {
+					case *ast.SelectorExpr:
+						if x.Sel.Name == "tls" && idxTLS < 0 {
+							idxTLS = i
+						}
+					case *ast.Ident:
+						if x.Name == "rtPreemptBitSTW" && idxBit < 0 {
+							idxBit = i
+						}
+					}
+					return true
+				})
+			}
+			if idxTLS >= 0 && idxBit >= 0 && idxRel >= 0 && idxTLS < idxRel && idxBit < idxRel {
+				validSpan = true
+			}
+			return true
+		})
+		if !validSpan {
+			errs = append(errs, "rtPreemptSetSTW must load mp.tls and set rtPreemptBitSTW strictly before releasing node.tlsGate")
 		}
 	})
 	return errs
@@ -406,8 +584,19 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "sched_main.go",
-					"\tif rtPollWaiterCount() > 0 {\n\t\trtWakeP()\n\t}\n\tif rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0) {\n\t\trtWakeExtPoller()\n\t}",
-					"\tif rtPollWaiterCount() > 0 {\n\t\trtWakeP()\n\t} else if rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0 {\n\t\trtWakeExtPoller()\n\t}")
+					"\tif rtPollWaiterCount() > 0 {\n\t\trtWakeP()\n\t}\n\tif ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 {",
+					"\tif rtPollWaiterCount() > 0 {\n\t\trtWakeP()\n\t} else if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 {")
+				return model, f
+			},
+			wantMatch: "rtNetpollReleaseOwner must check external timer waiters independently",
+		},
+		{
+			name: "Mutant_NetpollReleaseMaskedByBoolCheck",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_main.go",
+					"if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 {",
+					"if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); rtPollWaiterCount() == 0 && ext != 0 {")
 				return model, f
 			},
 			wantMatch: "rtNetpollReleaseOwner must check external timer waiters independently",
@@ -419,7 +608,56 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 				replaceOnce(t, f, "sched_procs.go", "if mp.id >= 0 {", "if true {")
 				return model, f
 			},
-			wantMatch: "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with mp.id >= 0",
+			wantMatch: "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with exact mp.id >= 0",
+		},
+		{
+			name: "Mutant_ShrinkDetachedMsInvertedIdGuard",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go", "if mp.id >= 0 {", "if mp.id < 0 {")
+				return model, f
+			},
+			wantMatch: "rtShrinkDetachRetiredPsSTW must guard rtDetachedMs accounting with exact mp.id >= 0",
+		},
+		{
+			name: "Mutant_SysmonTickDisablesWakeExtPoller",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_sysmon.go", "if needExt {", "if false && needExt {")
+				return model, f
+			},
+			wantMatch: "rtSysmonTick must invoke reachable rtWakeExtPoller",
+		},
+		{
+			name: "Mutant_PreemptSetSTWReleasesGateBeforeTLSLoad",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"if rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\trtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)\n\t\t\t\t\t}\n\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\tbreak\n\t\t\t\t}",
+					"if rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\trtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)\n\t\t\t\t\t}\n\t\t\t\t\tbreak\n\t\t\t\t}")
+				return model, f
+			},
+			wantMatch: "rtPreemptSetSTW must load mp.tls and set rtPreemptBitSTW strictly before releasing node.tlsGate",
+		},
+		{
+			name: "Mutant_STWParkOmitsEnsureP",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "gc_stw.go", "rtEnsurePForGo(mp)", "_ = mp")
+				return model, f
+			},
+			wantMatch: "gcSTWPark must reacquire a valid P via rtEnsurePForGo",
+		},
+		{
+			name: "Mutant_WaitIdlePOmitsExtWake",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_p.go",
+					"\tif rtAtomicLoadSeq64(&rtExtWaiters) != 0 {\n\t\trtWakeExtPoller()\n\t}",
+					"")
+				return model, f
+			},
+			wantMatch: "rtWaitForIdlePLoop must check rtExtWaiters and wake external poller",
 		},
 		{
 			name: "Mutant_DuplicatedActiveLoopLockedPredicate",

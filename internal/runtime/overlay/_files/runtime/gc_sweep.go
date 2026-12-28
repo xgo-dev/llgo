@@ -630,7 +630,7 @@ func gcCollectImpl(fromExplicit bool) {
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 				gcSTWPark()
 			} else {
-				osYield()
+				gcConcYield(self)
 			}
 		}
 		startNs := osNanotime()
@@ -741,7 +741,7 @@ func rtRunGC() {
 	gcCollectImpl(true)
 	for rtAtomicLoadSeq32(&gcScavengeInFlight) != 0 {
 		gcSTWCheck()
-		osYield()
+		gcConcYield(rtCurrentM())
 	}
 	gcWaitFinalizersAfterGC(prevQueued)
 }

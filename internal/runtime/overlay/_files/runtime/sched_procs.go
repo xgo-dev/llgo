@@ -171,7 +171,11 @@ func GOMAXPROCS(n int) int {
 
 	for !rtAtomicCas32(&rtProcsUpdating, 0, 1) {
 		gcSTWCheck()
-		osYield()
+		if mp := gTLS.m; mp != nil && mp.id >= 0 && mp.locks == 0 && rtTryYieldPForWaiter(mp) {
+			rtEnsurePForGo(mp)
+		} else {
+			osYield()
+		}
 	}
 
 	prev := int(rtAtomicLoad32(&rtMaxProcsVal))

@@ -238,6 +238,7 @@ func gcSTWPark() {
 	if mp == nil || unsafe.Pointer(mp) == rtAtomicLoadPtr(&gcCollectorM) {
 		return
 	}
+	hadP := mp.id >= 0 && t.curG != nil && rtAtomicLoadPtr(&mp.p) != nil
 	mp.activePanic = ehActivePanicPtr()
 	for {
 		rtSaveSTWFrame(mp)
@@ -257,6 +258,9 @@ func gcSTWPark() {
 	}
 	rtClearSTWFrame(mp)
 	mp.activePanic = nil
+	if hadP && mp.locks == 0 && rtAtomicLoadPtr(&mp.p) == nil {
+		rtEnsurePForGo(mp)
+	}
 }
 
 // gcHasWakingMutators reports whether any M other than self is still waking

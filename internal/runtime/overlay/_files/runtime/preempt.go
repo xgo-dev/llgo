@@ -430,7 +430,8 @@ func rtPreemptArmDetachedGoM(mp *mState) {
 	if mp == nil || mp.id < 0 || !mp.activeLoop {
 		return
 	}
-	if int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState)))) == mCStateGo {
+	st := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
+	if st == mCStateGo || st == mCStateSTWParked {
 		rtPreemptArmM(mp)
 	}
 }

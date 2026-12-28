@@ -365,8 +365,7 @@ func rtTryYieldPForWaiter(mp *mState) bool {
 }
 
 // rtWaitForIdlePLoop blocks in mCStateIdle on rtPIdleSeq until an idle P in
-// [0, GOMAXPROCS) is reserved in rtRunningPMask, cooperating with STW GC and
-// posting a single yield ticket per waiter.
+// [0, GOMAXPROCS) is reserved in rtRunningPMask, cooperating with STW GC.
 //
 //go:nosplit
 func rtWaitForIdlePLoop(prefer *pState) *pState {
@@ -374,6 +373,9 @@ func rtWaitForIdlePLoop(prefer *pState) *pState {
 	rtEnsurePYieldTicket()
 	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
 		rtSysmonWake()
+	}
+	if rtAtomicLoadSeq64(&rtExtWaiters) != 0 {
+		rtWakeExtPoller()
 	}
 	var got *pState
 	for spins := 0; ; spins++ {

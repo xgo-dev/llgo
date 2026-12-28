@@ -1,7 +1,7 @@
 {
   "contract": "llgo.debugger",
   "schema_version": 1,
-  "runtime_layout_version": 3,
+  "runtime_layout_version": 4,
   "llgo_abi_version": 1,
   "record": {
     "version": 1,
@@ -58,7 +58,7 @@
     "2": "big"
   },
   "runtime_layouts": {
-    "3": {
+    "4": {
       "string": {
         "type_name": "string",
         "data": "data",
@@ -379,9 +379,10 @@
         "sched_next": "schedNext",
         "flags": "flags",
         "allg_idx": "allGIdx",
+        "exec_kind": "execKind",
         "status": "status",
         "wait_reason": "waitReason",
-        "is_main": "isMain",
+        "role": "role",
         "is_func_val": "isFuncVal",
         "is_coro": "isCoro",
         "m_type": "runtime.mState",
@@ -402,7 +403,7 @@
           "fn": 40,
           "sched_next": 48,
           "prof_labels": 56,
-          "is_main_coro": 64,
+          "exec_kind": 64,
           "park_state": 68,
           "locked_parked": 72,
           "m_park_futex": 76,
@@ -411,7 +412,7 @@
           "locked_count": 88,
           "status": 90,
           "wait_reason": 91,
-          "is_main": 92,
+          "role": 92,
           "is_func_val": 93,
           "is_coro": 94,
           "panic_on_fault": 95,
@@ -438,7 +439,7 @@
           "fn": 24,
           "sched_next": 28,
           "prof_labels": 32,
-          "is_main_coro": 36,
+          "exec_kind": 36,
           "park_state": 40,
           "locked_parked": 44,
           "m_park_futex": 48,
@@ -447,7 +448,7 @@
           "locked_count": 60,
           "status": 62,
           "wait_reason": 63,
-          "is_main": 64,
+          "role": 64,
           "is_func_val": 65,
           "is_coro": 66,
           "panic_on_fault": 67,
@@ -482,6 +483,16 @@
           "7": "IO wait",
           "8": "coroutine",
           "9": "gosched"
+        },
+        "role_names": {
+          "0": "normal",
+          "1": "main",
+          "2": "foreign"
+        },
+        "exec_kind_names": {
+          "0": "direct",
+          "1": "stackless",
+          "2": "stackful"
         }
       },
       "wasm_memory": {

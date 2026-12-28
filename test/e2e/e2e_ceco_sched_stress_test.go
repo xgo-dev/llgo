@@ -274,6 +274,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	_ "unsafe"
 )
 
 //llgo:cdecl
@@ -287,6 +288,15 @@ func joinCB(slot int32) {}
 
 //llgo:link cSleepMs C.c_sleep_ms
 func cSleepMs(ms int32) {}
+
+//go:linkname rtPollWaiterCount runtime.rtPollWaiterCount
+func rtPollWaiterCount() int
+
+//go:linkname rtReadExtTimerWaiterCount runtime.rtReadExtTimerWaiterCount
+func rtReadExtTimerWaiterCount() uint32
+
+//go:linkname rtReadExtPollState runtime.rtReadExtPollState
+func rtReadExtPollState(owner, waiters *uint32)
 
 var (
 	stopBusy  atomic.Int32
@@ -310,17 +320,26 @@ func makePipe() (*os.File, int) {
 }
 
 func foreignTimerCB() {
-	// Wait briefly until netpoll owner is woken by the ordinary Go pipe while
-	// rOrd keeps rtPollWaiterCount() > 0, then sleep on a foreign timer.
-	cSleepMs(5)
-	time.Sleep(15 * time.Millisecond)
-	cbDone.Store(1)
+	time.Sleep(25 * time.Millisecond)
+	cbDone.Add(1)
 }
 
 //go:nosplit
-func spinForCB() {
-	for cbDone.Load() == 0 {
+func spinForCB(target int32) {
+	for cbDone.Load() < target {
 	}
+}
+
+func waitPollReady(wantWaiters int, wantExtTimers uint32) {
+	for i := 0; i < 2000; i++ {
+		var owner, extPoll uint32
+		rtReadExtPollState(&owner, &extPoll)
+		if owner != 0 && rtPollWaiterCount() >= wantWaiters && rtReadExtTimerWaiterCount() >= wantExtTimers {
+			return
+		}
+		cSleepMs(1)
+	}
+	panic("timed out waiting for synchronized netpoll/foreign-timer preconditions")
 }
 
 func main() {
@@ -332,12 +351,15 @@ func main() {
 	defer rWake.Close()
 	defer syscall.Close(wWake)
 
-	// Ordinary Go pipe reader keeps rtPollWaiterCount() > 0 throughout.
+	// Ordinary Go pipe reader keeps rtPollWaiterCount() > 0 throughout both
+	// handoff rounds.
 	go func() {
 		var buf [4]byte
 		_, _ = rOrd.Read(buf[:])
 	}()
-	// Second Go pipe reader wakes worker M1 out of netpoll to occupy proc 1.
+
+	// Round 1: rWake wakes worker M1 out of OS poll with firstG != nil while
+	// rOrd remains parked and foreignTimerCB is already registered in rtExtWaiters.
 	go func() {
 		var buf [4]byte
 		if _, err := rWake.Read(buf[:]); err != nil {
@@ -347,19 +369,46 @@ func main() {
 		for stopBusy.Load() == 0 {
 		}
 	}()
-	cSleepMs(10)
+	waitPollReady(2, 0)
 	if startCB(0, VoidCB(foreignTimerCB)) != 0 {
 		panic("pthread_create failed")
 	}
+	waitPollReady(2, 1)
+	// Confirm netpoll owner is stably parked with both pipes + foreign timer
+	// before waking rWake.
+	cSleepMs(2)
+	waitPollReady(2, 1)
 	if _, err := syscall.Write(wWake, []byte("x")); err != nil {
 		panic(err)
 	}
 	for busyReady.Load() == 0 {
 		runtime.Gosched()
 	}
-	// Both Ps are now occupied (mainG spinning + busy Go goroutine) while rOrd
-	// keeps rtPollWaiterCount() > 0; foreignTimerCB must still finish cleanly.
-	spinForCB()
+	spinForCB(1)
+	stopBusy.Store(1)
+	joinCB(0)
+
+	// Round 2: spawn a runnable goroutine while rOrd keeps rtPollWaiterCount() == 1,
+	// owner != 0, and foreignTimerCB is registered, exercising rtNetpollReleaseOwner(true)
+	// with ordinary poll waiters present alongside a foreign timer waiter.
+	stopBusy.Store(0)
+	busyReady.Store(0)
+	waitPollReady(1, 0)
+	if startCB(0, VoidCB(foreignTimerCB)) != 0 {
+		panic("pthread_create round 2 failed")
+	}
+	waitPollReady(1, 1)
+	cSleepMs(2)
+	waitPollReady(1, 1)
+	go func() {
+		busyReady.Store(1)
+		for stopBusy.Load() == 0 {
+		}
+	}()
+	for busyReady.Load() == 0 {
+		runtime.Gosched()
+	}
+	spinForCB(2)
 	stopBusy.Store(1)
 	_, _ = syscall.Write(wOrd, []byte("y"))
 	joinCB(0)
@@ -367,7 +416,7 @@ func main() {
 }
 `)
 		for i := 0; i < 3; i++ {
-			got := runNativeBinaryBounded(t, binPath, 15*time.Second)
+			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
 			if !strings.Contains(got, "MIXED_ORDINARY_POLL_FOREIGN_TIMER_OK") {
 				t.Fatalf("run %d: unexpected output: %q", i, got)
 			}

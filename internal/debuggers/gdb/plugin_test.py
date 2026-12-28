@@ -159,7 +159,7 @@ class PluginTests(unittest.TestCase):
     def setUp(self):
         plugin._invalidate_caches()
         self.mem = FakeMemory()
-        self.record = b"LLGODBG\0" + bytes([1, 1, 3, 1, 0, 8, 1, 0])
+        self.record = b"LLGODBG\0" + bytes([1, 1, 4, 1, 0, 8, 1, 0])
         self.mem.put(0x1000, self.record)
         self.inferior = SimpleNamespace(
             num=1, pid=2,
@@ -195,17 +195,17 @@ class PluginTests(unittest.TestCase):
 
         gdb.execute.side_effect = fake_execute
         self.info = plugin.TargetInfo(
-            schema_version=1, runtime_layout_version=3, llgo_abi_version=1,
+            schema_version=1, runtime_layout_version=4, llgo_abi_version=1,
             architecture="aarch64", pointer_size=8, byte_order="little",
             record_version=1,
         )
-        self.layout = plugin.LLGO_RUNTIME_LAYOUTS[3]
+        self.layout = plugin.LLGO_RUNTIME_LAYOUTS[4]
 
     def test_record_discovery_and_validation(self):
         info = plugin.inspect_target()
         self.assertTrue(info.supported)
-        self.assertEqual(info.runtime_layout_version, 3)
-        self.assertIn("runtime layout v3", plugin.target_status(info))
+        self.assertEqual(info.runtime_layout_version, 4)
+        self.assertIn("runtime layout v4", plugin.target_status(info))
 
         # Reject outdated v2 layout record.
         plugin._invalidate_caches()
@@ -392,13 +392,14 @@ class PluginTests(unittest.TestCase):
         self.mem.put(0x9900, struct.pack("<QQiI", 0x9940, 0xA200, 1, 0))
         self.mem.put(0x9940, struct.pack("<QQiI", 0, 0xA300, 1, 0))
 
-        # mainG at 0x9000 (goid=1, status=2 running, isMain=1, m=0x9800, fn=0xA000) + mainInited=1 at +232
+        # mainG at 0x9000 (goid=1, status=2 running, role=1 main, execKind=1 stackless, m=0x9800, fn=0xA000) + mainInited=1 at +232
         sched = bytearray(240)
         struct.pack_into("<Q", sched, 24, 0x9800)  # m
         struct.pack_into("<Q", sched, 32, 1)       # goid
         struct.pack_into("<Q", sched, 40, 0xA000)  # fn
+        struct.pack_into("<I", sched, 64, 1)       # execKind = gExecStackless
         sched[90] = 2                              # gRunning
-        sched[92] = 1                              # isMain
+        sched[92] = 1                              # role = gRoleMain
         sched[232] = 1                             # mainInited
         self.mem.put(0x9000, sched)
 
@@ -409,8 +410,10 @@ class PluginTests(unittest.TestCase):
         struct.pack_into("<Q", g2, 16, 0x9940)  # activeFrame
         struct.pack_into("<Q", g2, 32, 2)       # goid
         struct.pack_into("<Q", g2, 40, 0x9A00)  # fn (funcval)
+        struct.pack_into("<I", g2, 64, 1)       # execKind = gExecStackless
         g2[90] = 3                              # gWaiting
         g2[91] = 2                              # waitReasonChanRecv
+        g2[92] = 0                              # role = gRoleNormal
         g2[93] = 1                              # isFuncVal
         self.mem.put(0x9200, g2)
 
@@ -430,6 +433,11 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(live[0]["status_name"], "running")
         self.assertEqual(live[0]["m_id"], 3)
         self.assertTrue(live[0]["is_main"])
+        self.assertEqual(live[0]["role"], 1)
+        self.assertEqual(live[0]["exec_kind"], 1)
+        self.assertFalse(live[1]["is_main"])
+        self.assertEqual(live[1]["role"], 0)
+        self.assertEqual(live[1]["exec_kind"], 1)
         self.assertEqual(live[1]["status_name"], "waiting")
         self.assertEqual(live[1]["wait_reason_name"], "chan receive")
         self.assertEqual(live[1]["fn_name"], "main.worker")

@@ -525,6 +525,11 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 		return false
 	}
 	gcSTWCheck()
+	if mp != nil && mp.id >= 0 && rtMultiM != 0 && rtAtomicLoadPtr(&mp.p) == nil {
+		globRunqPush(gp)
+		rtWakeP()
+		return false
+	}
 
 	var t *tlsState
 	if mp != nil && mp.tls != nil {

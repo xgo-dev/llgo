@@ -299,8 +299,10 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 		} else {
 			rtWakeP()
 		}
-		if rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0) {
-			rtWakeExtPoller()
+		if ext := rtAtomicLoadSeq64(&rtExtWaiters); ext != 0 {
+			if uint32(ext>>32) > 0 || (uint32(ext) > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
+				rtWakeExtPoller()
+			}
 		}
 	} else if firstG != nil {
 		if exitingMain {
@@ -311,8 +313,10 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 			// owner and miss handoff.
 			rtAtomicStore32(&rtNetpollOwner, 0)
 			rtAtomicFence()
-			if rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0) {
-				rtWakeExtPoller()
+			if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 {
+				if uint32(ext>>32) > 0 || (uint32(ext) > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
+					rtWakeExtPoller()
+				}
 			}
 		}
 	} else {

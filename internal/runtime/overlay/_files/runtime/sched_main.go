@@ -637,8 +637,10 @@ func rtNetpollReleaseOwner(handoff bool) {
 	if rtPollWaiterCount() > 0 {
 		rtWakeP()
 	}
-	if rtExtPollWaiterCount() > 0 || (rtExtTimerWaiterCount() > 0 && rtAtomicLoad64(&rtTimerActiveMask) != 0) {
-		rtWakeExtPoller()
+	if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 {
+		if uint32(ext>>32) > 0 || (uint32(ext) > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
+			rtWakeExtPoller()
+		}
 	}
 }
 
@@ -694,7 +696,8 @@ func rtWakeExtPoller() {
 	maxWorkers := (np - 1) +
 		int32(rtAtomicLoadRelaxed32(&rtDetachedMs)) +
 		int32(rtAtomicLoadRelaxed32(&rtLockedMs)) +
-		int32(rtAtomicLoadRelaxed32(&rtNeedWorkerMs)) + 1
+		int32(rtAtomicLoadRelaxed32(&rtNeedWorkerMs)) +
+		int32(rtAtomicLoadRelaxed32(&rtPWaiters)) + 1
 	if maxWorkers > rtMaxM-1 {
 		maxWorkers = rtMaxM - 1
 	}

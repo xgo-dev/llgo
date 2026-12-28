@@ -776,7 +776,8 @@ def _read_one_g(target: lldb.SBTarget, process: lldb.SBProcess, g_addr: int,
     goid = _read_uint(process, g_addr + offs["goid"], 8, bo)
     status = _read_uint(process, g_addr + offs["status"], 1, bo)
     wait_reason = _read_uint(process, g_addr + offs["wait_reason"], 1, bo)
-    is_main = _read_uint(process, g_addr + offs["is_main"], 1, bo)
+    role_off = offs.get("role", offs.get("is_main"))
+    role = _read_uint(process, g_addr + role_off, 1, bo) if role_off is not None else 0
     is_func_val = _read_uint(process, g_addr + offs["is_func_val"], 1, bo)
     is_coro = _read_uint(process, g_addr + offs["is_coro"], 1, bo)
     fn_ptr = _read_pointer(process, g_addr + offs["fn"], ps, bo)
@@ -801,7 +802,7 @@ def _read_one_g(target: lldb.SBTarget, process: lldb.SBProcess, g_addr: int,
         status_name=status_names.get(status, f"status-{status}"),
         wait_reason=wait_reason if wait_reason is not None else 0,
         wait_reason_name=wait_reasons.get(wait_reason or 0, ""),
-        is_main=(is_main == 1),
+        is_main=(role == 1),
         is_func_val=bool(is_func_val),
         is_coro=bool(is_coro),
         fn_pc=fn_pc,

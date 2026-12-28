@@ -190,13 +190,13 @@ const (
 	gDead     uint8 = 4
 
 	// Explicit goroutine execution mode (atomic g.execKind @64 on 64-bit / @36 on 32-bit).
-	// Binary- and value-compatible with debugabi layout v3 is_main_coro (0=direct, 1=stackless).
+	// Matches debugabi layout v4 exec_kind (0=direct, 1=stackless, 2=stackful).
 	gExecDirectThread uint32 = 0
 	gExecStackless    uint32 = 1
 	gExecStackful     uint32 = 2
 
 	// Immutable goroutine role (g.role @92 on 64-bit / @64 on 32-bit).
-	// Binary-compatible with debugabi layout v3 is_main (normal=0, main=1).
+	// Matches debugabi layout v4 role (normal=0, main=1, foreign_ext=2).
 	gRoleNormal     uint8 = 0
 	gRoleMain       uint8 = 1
 	gRoleForeignExt uint8 = 2
@@ -285,7 +285,7 @@ type g struct {
 
 // rtGAlloc appends creator metadata strictly inside the unused tail of g's
 // GC size class (248B <= 256B on 64-bit; 176B <= 192B on 32-bit), preserving
-// sizeof(g) and debugabi layout v3 with zero extra allocation cost.
+// sizeof(g) and debugabi layout v4 with zero extra allocation cost.
 type rtGAlloc struct {
 	base        g
 	creatorPC   uintptr
@@ -624,7 +624,8 @@ func goreadyMode(gp *g, next bool) {
 				}
 				gp.clearFlag(gFlagParked)
 				gp.waitReason, gp.status = waitReasonZero, gRunnable
-				pp := (*pState)(gTLS.p)
+				t := &gTLS
+				pp := (*pState)(t.p)
 				if pp == nil {
 					globRunqPush(gp)
 					rtWakeP()

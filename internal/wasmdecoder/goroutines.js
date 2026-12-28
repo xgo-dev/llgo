@@ -158,7 +158,11 @@
         continue;
       }
       const waitReason = Number(readUint(gBytes, offs.wait_reason, 1));
-      const isMain = gBytes[offs.is_main] !== 0;
+      const roleOff = offs.role ?? offs.is_main;
+      const role = roleOff !== undefined ? gBytes[roleOff] : 0;
+      const isMain = role === 1;
+      const execOff = offs.exec_kind ?? offs.is_main_coro;
+      const execKind = execOff !== undefined ? Number(readUint(gBytes, execOff, 4)) : 0;
       const isFuncVal = gBytes[offs.is_func_val] !== 0;
       const isCoro = gBytes[offs.is_coro] !== 0;
       const fnPtr = readUint(gBytes, offs.fn, pointerSize);
@@ -182,6 +186,8 @@
         state: statusNames[String(status)] || `unknown(${status})`,
         waitReason: waitReasonNames[String(waitReason)] || '',
         main: isMain,
+        role,
+        execKind,
         coro: isCoro,
         m: mId,
         fn: resolveSymbol(module, fnPC) || (isMain ? 'main' : ''),

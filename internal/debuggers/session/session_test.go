@@ -79,7 +79,7 @@ func TestBackendRoutingAndTargetClassification(t *testing.T) {
 	if err := (Options{Backend: "unknown"}).Validate(); err == nil {
 		t.Fatal("unknown backend was accepted")
 	}
-	if schema, err := SchemaInfo(); err != nil || schema.RuntimeLayoutVersion != 3 {
+	if schema, err := SchemaInfo(); err != nil || schema.RuntimeLayoutVersion != 4 {
 		t.Fatalf("SchemaInfo() = (%+v, %v)", schema, err)
 	}
 }
