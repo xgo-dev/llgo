@@ -48,7 +48,7 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 	}
 	spec.Vis = lir.VisHidden
 	if meta, ok := pkg.CoroFrameMeta(baseSym); ok {
-		if !meta.HasLoopSuspend || meta.NumSites >= 3 ||
+		if !meta.HasLoopSuspend || meta.NumSites >= 3 || fn.IsNoInline() ||
 			(pkg.PkgPath() != "main" && !pkg.Policy().IsRuntimePkg() && fn.NumBlocks() >= 10) {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
 		}
@@ -83,7 +83,19 @@ func classifyNormalFuncSizeAttr(pkg *goir.Package, fn goir.Func) lir.FuncAttr {
 	if strings.HasSuffix(sym, ").Error") {
 		return lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize
 	}
+	if !goFuncHasAnyReturn(fn) && !goFuncHasLoop(fn) {
+		return lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize
+	}
 	return 0
+}
+
+func goFuncHasAnyReturn(fn goir.Func) bool {
+	for bi := range fn.NumBlocks() {
+		if fn.BlockAt(bi).Kind() == goir.BlockRet {
+			return true
+		}
+	}
+	return false
 }
 
 // goFuncHasLoop reports whether fn contains a CFG back-edge (natural loop).

@@ -162,13 +162,9 @@ func (fl *funcLowerer) emitMakeSliceTrapGuard(v goir.Value, elemT goir.Type, con
 	fl.markSafepoint(pCall, nil)
 	if fl.hasDefer {
 		bNorm := fl.lirFn.AddBlock()
-		bLPad := fl.lirFn.AddBlock()
+		bLPad := fl.getSharedDeferLPad()
 		fl.lirFn.SetBlock(bTrap, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
 		fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
-		ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		fl.routeUnwindToDeferDrain(bLPad, ex)
 	} else {
 		fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
 	}

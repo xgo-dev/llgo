@@ -248,35 +248,6 @@ func (b *typeDescBuilder) addIndirOff(sym string) int32 {
 	return off
 }
 
-// structPkgPath returns the package path stored in abi.StructType.PkgPath:
-// non-empty when at least one unexported struct field carries a package path
-// (or belongs to a named struct with a declaring package), and empty when all
-// fields are exported (matching cmd/compile/internal/reflectdata/reflect.go so
-// reflect.Type.AssignableTo succeeds between named and identical unnamed
-// exported-field structs).
-func structPkgPath(t goir.Type) string {
-	for i := range t.NumFields() {
-		f := t.Field(i)
-		if !isExportedName(f.Name) {
-			if f.PkgPath != "" {
-				return f.PkgPath
-			}
-			return typeDeclPkgPath(t)
-		}
-	}
-	return ""
-}
-
-// interfacePkgPath returns the package path stored in abi.InterfaceType.PkgPath
-// (the declaring package of a named non-predeclared interface, empty otherwise).
-func interfacePkgPath(t goir.Type) string {
-	if name := t.Name(); name != "" && name != "error" {
-		pkgPath, _ := parseNamedTypeIdentity(name)
-		return pkgPath
-	}
-	return ""
-}
-
 func (b *typeDescBuilder) addNameOff(name, tag string, exported, embedded bool) int32 {
 	return b.addNameOffWithPkg(name, tag, "", exported, embedded)
 }
@@ -408,8 +379,6 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	e.emittedTypes = append(e.emittedTypes, t)
 
 	ws, cs := e.wordSize, e.abiTypeSize
-	nameText := formatGoTypeString(t, e.pkgNames, nil)
-	e.recordTypeForTypelinks(t, sym, nameText)
 	ptrData := e.ptrBytes(t)
 
 	var gcDataSym string
@@ -419,6 +388,21 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		e.markGCBitmap(t, 0, bitmap)
 		gcDataSym = e.internGCData(bitmap)
 	}
+
+	// Compiler-synthesized coroutine defer state/node structs are only passed to
+	// runtime.gcAlloc for GC bitmap scanning (never compared, hashed, or
+	// observed by reflect): emit a minimal GC-only descriptor with zero eq/hash,
+	// zero $fields, and zero typelinks overhead.
+	if isInternalCoroAuxType(t) {
+		b := newTypeDescBuilder(e, cs)
+		align := uint8(max(t.Align(), 1))
+		b.writeABITypeHeader(t.Size(), ptrData, typeHash32(desc), 0, align, align, e.abiKind(t), "", gcDataSym, "", false)
+		b.finishWithLinkage(sym, lir.LinkInternal, lir.VisHidden)
+		return nil
+	}
+
+	nameText := formatGoTypeString(t, e.pkgNames, nil)
+	e.recordTypeForTypelinks(t, sym, nameText)
 
 	var eqValSym string
 	if isComparable(t) {
@@ -441,9 +425,20 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	keepMethods := typeObservable || (t.Name() == "" && t.Kind() != goir.TypePointer && !e.shouldDropStructFields(t))
 	var methods []concreteMethod
 	if t.Kind() != goir.TypeInterface && keepMethods {
-		if !e.opts.PruneMethodTables || e.opts.KeepMethodMetadata {
+		if !e.opts.PruneMethodTables {
 			if ms := e.concreteMethodsFor(t); len(ms) > 0 {
 				methods = ms
+			}
+		} else if e.opts.KeepMethodMetadata {
+			// Under Level 1 (PruneMethodTables + KeepMethodMetadata), reflect
+			// only observes exported methods on concrete types (ExportedMethods)
+			// and live interface methods (Implements/assertions in LiveMethodNames).
+			if ms := e.concreteMethodsFor(t); len(ms) > 0 {
+				for _, m := range ms {
+					if isExportedName(m.name) || e.isLiveConcreteMethod(m) {
+						methods = append(methods, m)
+					}
+				}
 			}
 		} else if len(e.opts.LiveMethodNames) > 0 {
 			if ms := e.concreteMethodsFor(t); len(ms) > 0 {
@@ -613,14 +608,11 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 		binary.LittleEndian.PutUint32(b.buf[uncommonOff+8:uncommonOff+12], uint32(methodsOff-uncommonOff))
 	}
 
+	// Emit all 8-byte aligned pointer indirection slots before 1-byte abi.Name
+	// payloads so descriptor buffers incur zero inter-method alignment padding.
 	for i, m := range methods {
 		mOff := methodsOff + int64(i)*16
 		exported := isExportedName(m.name)
-		var namePkg string
-		if !exported && m.pkgPath != "" && m.pkgPath != pkgPath {
-			namePkg = m.pkgPath
-		}
-		nameOff := b.addNameOffWithPkg(m.name, "", namePkg, exported, false)
 		recordMtyp := e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil ||
 			(!e.opts.PruneMethodTables && ownerVisible && exported)
 		var mtypSym string
@@ -638,18 +630,24 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 			ifnSym := e.methodIfaceCallSym(concreteT, m)
 			ifnOff = b.addIndirOff(ifnSym)
 			tfnSym := m.sym
-			// Pointer types (*T) and synthetic *T descriptors (!concreteT.Valid())
-			// pass *T as receiver 0 in reflect.Type.Method(i).Func.Call, so promoted
-			// value-receiver methods must dispatch through the *T -> T unwrap thunk.
 			if m.isValRecv && (!concreteT.Valid() || concreteT.Kind() == goir.TypePointer) {
 				tfnSym = ifnSym
 			}
 			tfnOff = b.addIndirOff(tfnSym)
 		}
-		binary.LittleEndian.PutUint32(b.buf[mOff:mOff+4], uint32(nameOff))
 		binary.LittleEndian.PutUint32(b.buf[mOff+4:mOff+8], uint32(mtypOff))
 		binary.LittleEndian.PutUint32(b.buf[mOff+8:mOff+12], uint32(ifnOff))
 		binary.LittleEndian.PutUint32(b.buf[mOff+12:mOff+16], uint32(tfnOff))
+	}
+	for i, m := range methods {
+		mOff := methodsOff + int64(i)*16
+		exported := isExportedName(m.name)
+		var namePkg string
+		if !exported && m.pkgPath != "" && m.pkgPath != pkgPath {
+			namePkg = m.pkgPath
+		}
+		nameOff := b.addNameOffWithPkg(m.name, "", namePkg, exported, false)
+		binary.LittleEndian.PutUint32(b.buf[mOff:mOff+4], uint32(nameOff))
 	}
 }
 
@@ -716,6 +714,11 @@ func (e *emitter) emitInterfaceMethods(typeSym string, t goir.Type, b *typeDescB
 	ifacePkg := interfacePkgPath(t)
 	data := make([]byte, int64(n)*e.imethodSz)
 	for i := range n {
+		base := int64(i) * e.imethodSz
+		typOff := b.addIndirOff(e.typeSym(t.MethodSig(i)))
+		binary.LittleEndian.PutUint32(data[base+4:base+8], uint32(typOff))
+	}
+	for i := range n {
 		m := t.Method(i)
 		base := int64(i) * e.imethodSz
 		exported := isExportedName(m.Name)
@@ -724,9 +727,7 @@ func (e *emitter) emitInterfaceMethods(typeSym string, t goir.Type, b *typeDescB
 			namePkg = m.PkgPath
 		}
 		nameOff := b.addNameOffWithPkg(m.Name, "", namePkg, exported, false)
-		typOff := b.addIndirOff(e.typeSym(t.MethodSig(i)))
 		binary.LittleEndian.PutUint32(data[base:base+4], uint32(nameOff))
-		binary.LittleEndian.PutUint32(data[base+4:base+8], uint32(typOff))
 	}
 	e.addGlobalIfNew(lir.Global{
 		Sym: imSym, TypeID: e.cgu.AddArrayType(e.imethodT, int64(n)),

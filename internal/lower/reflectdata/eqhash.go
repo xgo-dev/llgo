@@ -68,6 +68,9 @@ func (e *emitter) synthesizeEq(t goir.Type) string {
 	if !algMayPanic(t) {
 		fnAttr = lir.AttrNoUnwind
 	}
+	if !isRegularMemory(t) && (t.Kind() == goir.TypeStruct || t.Kind() == goir.TypeArray || t.Kind() == goir.TypeVector) {
+		fnAttr |= lir.AttrOptSize
+	}
 	roPtr := lir.ParamSpec{TypeID: e.ptrT, Attr: lir.ParamNoCapture | lir.ParamReadOnly}
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym:     sym,
@@ -265,6 +268,9 @@ func (e *emitter) synthesizeHash(t goir.Type) string {
 	var fnAttr lir.FuncAttr
 	if !algMayPanic(t) {
 		fnAttr = lir.AttrNoUnwind
+	}
+	if !isRegularMemory(t) && (t.Kind() == goir.TypeStruct || t.Kind() == goir.TypeArray || t.Kind() == goir.TypeVector) {
+		fnAttr |= lir.AttrOptSize
 	}
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym: sym,

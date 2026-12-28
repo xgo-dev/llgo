@@ -348,6 +348,10 @@ func (p *resumeSSAPlan) globalAbsVal(origID ssa.ValueID) absVal {
 //     cascading nested/irreducible collapses) before any GoIR OpPhi is emitted;
 //   - Eliminates dead original OpPhis automatically (never demanded).
 func planResumeSSA(fn goir.Func, plan *funcPlan, g *resumeGraph) (*resumeSSAPlan, error) {
+	return planResumeSSAImpl(fn, plan, g, false)
+}
+
+func planResumeSSAImpl(fn goir.Func, plan *funcPlan, g *resumeGraph, singleBody bool) (*resumeSSAPlan, error) {
 	fl := plan.layout
 	nodes := g.nodes
 	nNodes := len(nodes)
@@ -379,6 +383,15 @@ func planResumeSSA(fn goir.Func, plan *funcPlan, g *resumeGraph) (*resumeSSAPlan
 	for _, nid := range g.rpoNodes {
 		n := nodes[nid]
 		switch n.kind {
+		case rnEntry:
+			seedMem(nid)
+			ob0 := fn.Block(0)
+			for pos := range ob0.NumValues() {
+				vid := ob0.ValueID(pos)
+				if fn.Value(vid).Op() == goir.OpParam {
+					seedDef(nid, vid)
+				}
+			}
 		case rnDispatch:
 			seedMem(nid)
 		case rnChildDone:
@@ -499,8 +512,12 @@ func planResumeSSA(fn goir.Func, plan *funcPlan, g *resumeGraph) (*resumeSSAPlan
 
 	// 2.5. Compute exact frame-resident values and already-nil pointer slots
 	// across the post-suspend CFG so Step 3 avoids demanding or creating Phis
-	// solely for redundant re-spills at re-suspend sites.
-	computeFrameResident(fn, plan, g, p)
+	// solely for redundant re-spills at re-suspend sites. Single-body functions
+	// can also reach suspend sites on initial entry (frame == nil), so they
+	// skip frame-resident spill elision.
+	if !singleBody {
+		computeFrameResident(fn, plan, g, p)
+	}
 
 	// 3. Demand every value actually used by reachable nodes in RPO order.
 	var rootDemanded []absVal
@@ -540,7 +557,7 @@ func planResumeSSA(fn goir.Func, plan *funcPlan, g *resumeGraph) (*resumeSSAPlan
 		}
 		if n.endSiteIdx >= 0 {
 			for _, lv := range fl.Sites[n.endSiteIdx].LiveAcross {
-				if (plan.deferStateInline && lv == plan.deferStateVal) || p.alreadyInFrame(nid, lv) {
+				if !singleBody && ((plan.deferStateInline && lv == plan.deferStateVal) || p.alreadyInFrame(nid, lv)) {
 					continue
 				}
 				if err := demandVal(lv, nid); err != nil {

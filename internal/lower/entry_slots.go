@@ -12,22 +12,38 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// collectTransientResumeRetSlots identifies b0 OpAlloc values in a $resume
-// function that serve exclusively as transient child-resume retSlots whose
-// values are loaded immediately after non-safepoint runtime.coroFreeFrame and
-// never escape or survive across any safepoint. Skipping ShadowFrame.Ranges
-// for these slots avoids N entry memsets, N range descriptors, and enables
-// dynamic NSlots packing.
-func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.ValueID]bool {
-	if !strings.HasSuffix(fn.Sym(), "$resume") || fn.NumBlocks() == 0 {
+// collectTransientResumeRetSlots identifies OpAlloc values in a $resume entry
+// block (or a single-body coroutine's dispatch block) that serve exclusively as
+// transient child-resume retSlots whose values are loaded immediately after
+// non-safepoint runtime.coroFreeFrame and never escape or survive across any
+// safepoint. Skipping ShadowFrame.Ranges for these slots avoids N entry
+// memsets, N range descriptors, and enables dynamic NSlots packing.
+func collectTransientResumeRetSlots(pkg *goir.Package, fn goir.Func, rpo []ssa.BlockID) map[ssa.ValueID]bool {
+	if fn.NumBlocks() == 0 {
 		return nil
 	}
-	b0 := fn.BlockAt(0)
+	isResume := strings.HasSuffix(fn.Sym(), "$resume")
+	requireDirectCall := false
+	var scanBlk goir.Block
+	if isResume {
+		scanBlk = fn.BlockAt(0)
+	} else if pkg != nil {
+		if _, hasMeta := pkg.CoroFrameMeta(fn.Sym()); hasMeta {
+			b0 := fn.BlockAt(0)
+			if b0.Kind() == goir.BlockIf && b0.NumSuccs() == 2 {
+				scanBlk = fn.Block(b0.Succ(0))
+				requireDirectCall = true
+			}
+		}
+	}
+	if !scanBlk.Valid() {
+		return nil
+	}
 	// Map OpAlloc tuple ID -> its data projection OpSelectN(0) ID.
 	allocToPtr := make(map[ssa.ValueID]ssa.ValueID)
 	ptrToAlloc := make(map[ssa.ValueID]ssa.ValueID)
-	for vi := range b0.NumValues() {
-		v := b0.Value(vi)
+	for vi := range scanBlk.NumValues() {
+		v := scanBlk.Value(vi)
 		if v.Op() == goir.OpAlloc {
 			allocToPtr[v.ID()] = ssa.NoValue
 		} else if v.Op() == goir.OpSelectN && v.AuxInt() == 0 && v.NumArgs() > 0 {
@@ -41,7 +57,7 @@ func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.Val
 	if len(ptrToAlloc) == 0 {
 		return nil
 	}
-	// Map derived values (OpConvert / OpFieldAddr / OpPhi) back to their root b0 OpAlloc(s).
+	// Map derived values (OpConvert / OpFieldAddr / OpPhi) back to their root OpAlloc(s).
 	valOwners := make(map[ssa.ValueID][]ssa.ValueID, len(ptrToAlloc)*2)
 	for ptrID, allocID := range ptrToAlloc {
 		valOwners[ptrID] = []ssa.ValueID{allocID}
@@ -63,13 +79,14 @@ func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.Val
 		valOwners[dst] = cur
 	}
 	disqualified := make(map[ssa.ValueID]bool)
+	sawDirectCallUse := make(map[ssa.ValueID]bool)
 	for _, bid := range rpo {
 		gb := fn.BlockAt(int(bid))
 		seenSafepoint := false
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
 			op := v.Op()
-			// Check if any operand derives from candidate b0 OpAlloc(s).
+			// Check if any operand derives from candidate OpAlloc(s).
 			for ai := range v.NumArgs() {
 				owners := valOwners[v.ArgID(ai)]
 				if len(owners) == 0 {
@@ -96,6 +113,10 @@ func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.Val
 					if !v.HasFlag(goir.FlagDirectCall) {
 						for _, owner := range owners {
 							disqualified[owner] = true
+						}
+					} else {
+						for _, owner := range owners {
+							sawDirectCallUse[owner] = true
 						}
 					}
 				case goir.OpLoad:
@@ -139,7 +160,7 @@ func collectTransientResumeRetSlots(fn goir.Func, rpo []ssa.BlockID) map[ssa.Val
 	}
 	out := make(map[ssa.ValueID]bool, len(ptrToAlloc))
 	for allocID, ptrID := range allocToPtr {
-		if ptrID != ssa.NoValue && !disqualified[allocID] {
+		if ptrID != ssa.NoValue && !disqualified[allocID] && (!requireDirectCall || sawDirectCallUse[allocID]) {
 			out[allocID] = true
 		}
 	}
@@ -176,8 +197,10 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 	var maxSharedCmp int64
 	var maxSharedCmpAlign int64
 
-	transientRetSlots := collectTransientResumeRetSlots(fl.goFn, rpo)
+	transientRetSlots := collectTransientResumeRetSlots(fl.pl.pkg, fl.goFn, rpo)
 	fl.transientRetSlots = transientRetSlots
+	coalescedAggLoad := fl.planSingleBodyAggSlotCoalesce(rpo)
+	var deferredAggLoads []goir.Value
 
 	for _, bid := range rpo {
 		gb := fl.goFn.BlockAt(int(bid))
@@ -203,13 +226,17 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 				if allocT.Size() > 0 && allocT.Size() <= maxStackSlotBytes {
 					slot := allocSlot(allocT.Size(), allocT.Align(), fmt.Sprintf("local_%d", v.ID()))
 					fl.preAllocSlot[v.ID()] = slot
-					if isLargeAggregate(allocT) || !transientRetSlots[v.ID()] {
+					if !transientRetSlots[v.ID()] {
 						fl.registerStackRange(slot, 0, allocT)
 					}
 				}
 			case goir.OpLoad, goir.OpConstZero, goir.OpUndef:
 				resTypes := fl.dataResultTypes(v)
 				if len(resTypes) == 1 && isLargeAggregate(resTypes[0]) && resTypes[0].Size() <= maxStackSlotBytes {
+					if v.Op() == goir.OpLoad && coalescedAggLoad[v.ID()] != ssa.NoValue {
+						deferredAggLoads = append(deferredAggLoads, v)
+						continue
+					}
 					slot := allocSlot(resTypes[0].Size(), resTypes[0].Align(), fmt.Sprintf("agg_%d", v.ID()))
 					fl.preAllocSlot[v.ID()] = slot
 					fl.registerStackRange(slot, 0, resTypes[0])
@@ -408,6 +435,8 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 		}
 	}
 
+	fl.finishSingleBodyAggSlotCoalesce(deferredAggLoads, coalescedAggLoad, allocSlot)
+
 	if sharedSRet != ssa.NoValue && maxSharedSRet > 0 {
 		fl.lirFn.Value(sharedSRet).AuxInt = maxSharedSRet
 		if maxSharedSRetAlign > 1 {
@@ -478,9 +507,14 @@ func (fl *funcLowerer) isUnmanagedCoroPtrLoad(v goir.Value) bool {
 		base = base.Arg(0)
 	}
 
-	// Case 1: frame.Child at offset CoroFrameABI.ChildOffset (0) of p1 in $resume/$resumeUnwind.
-	if (fl.isResumeFn || fl.isResumeUnwindFn) && fl.resumeFrmGoParam != ssa.NoValue &&
-		base.ID() == fl.resumeFrmGoParam && addr.AuxInt() == 0 {
+	// Case 1: frame.Child at offset CoroFrameABI.ChildOffset (0) of param 1 in
+	// $resume/$resumeUnwind, or of *pkg.F$frame in a single-body coroutine.
+	isSingleBodyFrame := false
+	if !fl.isResumeFn && !fl.isResumeUnwindFn && isCoroFramePtrType(origBase.Type()) {
+		_, isSingleBodyFrame = fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym())
+	}
+	if (((fl.isResumeFn || fl.isResumeUnwindFn) && fl.resumeFrmGoParam != ssa.NoValue &&
+		base.ID() == fl.resumeFrmGoParam) || isSingleBodyFrame) && addr.AuxInt() == 0 {
 		if origT := origBase.Type(); origT.Kind() == goir.TypePointer {
 			if elem := origT.Elem(); elem.Kind() == goir.TypeStruct && elem.NumFields() > 0 {
 				abi := gc.CoroFrameABIForTarget(fl.tl.wordSize, fl.tl.addrSize)

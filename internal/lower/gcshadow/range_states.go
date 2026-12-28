@@ -24,15 +24,17 @@ func meetRangeState(a, b rangeState) rangeState {
 func initRegionRangePlans(
 	preFn *lir.Func,
 	rpo []ssa.BlockID,
+	reachable []bool,
 	in *Input,
 	sp *shadowPlan,
 	rplan *rangeLivenessPlan,
-) [][]rangeState {
+) ([][]rangeState, [][]rangeSyncOp) {
 	if rplan == nil || sp.maxRangeCount == 0 {
-		return nil
+		return nil, nil
 	}
 	nBlocks := preFn.NumBlocks()
 	inState := make([][]rangeState, nBlocks)
+	outState := make([][]rangeState, nBlocks)
 	for i := range sp.regions {
 		r := &sp.regions[i]
 		nr := len(r.ranges)
@@ -104,81 +106,107 @@ func initRegionRangePlans(
 		for _, bid := range rpo {
 			if sp.regionOf[bid] == r.id {
 				inState[bid] = make([]rangeState, nr)
+				outState[bid] = make([]rangeState, nr)
 			}
 		}
 	}
 
-	queue := make([]ssa.BlockID, 0, len(rpo))
-	inQueue := make([]bool, nBlocks)
-	enqueue := func(b ssa.BlockID) {
-		if !inQueue[b] {
-			inQueue[b] = true
-			queue = append(queue, b)
-		}
-	}
-	for i := range sp.regions {
-		r := &sp.regions[i]
-		if len(r.ranges) == 0 {
-			continue
-		}
-		copy(inState[r.pushBlock], r.rangeInit)
-		enqueue(r.pushBlock)
-	}
-	if in.HasDefer && in.DeferDrainBlk != 0 && int(in.DeferDrainBlk) < nBlocks && len(inState[in.DeferDrainBlk]) > 0 {
-		for ri := range inState[in.DeferDrainBlk] {
-			inState[in.DeferDrainBlk][ri] = rangeUnknown
-		}
-		enqueue(in.DeferDrainBlk)
-	}
-
+	var rangeSyncs [][]rangeSyncOp
 	cur := make([]rangeState, sp.maxRangeCount)
-	for head := 0; head < len(queue); head++ {
-		bid := queue[head]
-		inQueue[bid] = false
-		rid := sp.regionOf[bid]
-		if rid == 0 {
-			continue
+	for round := range 2 {
+		for _, bid := range rpo {
+			if len(inState[bid]) > 0 {
+				clear(inState[bid])
+				clear(outState[bid])
+			}
 		}
-		r := &sp.regions[rid-1]
-		nr := len(r.ranges)
-		if nr == 0 {
-			continue
+		queue := make([]ssa.BlockID, 0, len(rpo))
+		inQueue := make([]bool, nBlocks)
+		enqueue := func(b ssa.BlockID) {
+			if !inQueue[b] {
+				inQueue[b] = true
+				queue = append(queue, b)
+			}
 		}
-		copy(cur[:nr], inState[bid])
-		ob := preFn.Block(bid)
-		invokeCtrlID := ssa.NoValue
-		if ob.Kind() == lir.BlockInvoke && ob.NumControls() > 0 {
-			invokeCtrlID = ob.Control(0)
-		}
-		for vi := range ob.NumValues() {
-			pv := ob.Value(vi)
-			prePopTrap := !in.HasDefer && ob.Kind() == lir.BlockUnreachable &&
-				vi == ob.NumValues()-1 && pv.ID != invokeCtrlID && isPrePopTrapCall(pv)
-			if prePopTrap || !in.RootInput.Safepoints[pv.ID] {
+		for i := range sp.regions {
+			r := &sp.regions[i]
+			if len(r.ranges) == 0 {
 				continue
 			}
-			for ri, sr := range r.ranges {
-				cur[ri] = rplan.stateAt(pv.ID, sr)
-			}
+			copy(inState[r.pushBlock], r.rangeInit)
+			enqueue(r.pushBlock)
 		}
-		for si := range ob.NumSuccs() {
-			succ := ob.Succ(si)
-			if sp.regionOf[succ] != rid {
+		if in.HasDefer && in.DeferDrainBlk != 0 && int(in.DeferDrainBlk) < nBlocks && len(inState[in.DeferDrainBlk]) > 0 {
+			for ri := range inState[in.DeferDrainBlk] {
+				inState[in.DeferDrainBlk][ri] = rangeUnknown
+			}
+			enqueue(in.DeferDrainBlk)
+		}
+
+		for head := 0; head < len(queue); head++ {
+			bid := queue[head]
+			inQueue[bid] = false
+			rid := sp.regionOf[bid]
+			if rid == 0 {
 				continue
 			}
-			dst := inState[succ]
-			changed := false
-			for ri := range nr {
-				m := meetRangeState(dst[ri], cur[ri])
-				if m != dst[ri] {
-					dst[ri] = m
-					changed = true
+			r := &sp.regions[rid-1]
+			nr := len(r.ranges)
+			if nr == 0 {
+				continue
+			}
+			copy(cur[:nr], inState[bid])
+			ob := preFn.Block(bid)
+			invokeCtrlID := ssa.NoValue
+			if ob.Kind() == lir.BlockInvoke && ob.NumControls() > 0 {
+				invokeCtrlID = ob.Control(0)
+			}
+			for vi := range ob.NumValues() {
+				pv := ob.Value(vi)
+				prePopTrap := !in.HasDefer && ob.Kind() == lir.BlockUnreachable &&
+					vi == ob.NumValues()-1 && pv.ID != invokeCtrlID && isPrePopTrapCall(pv)
+				if prePopTrap || !in.RootInput.Safepoints[pv.ID] {
+					continue
+				}
+				for ri, sr := range r.ranges {
+					cur[ri] = rplan.stateAt(pv.ID, sr)
 				}
 			}
-			if changed {
-				enqueue(succ)
+			if rangeSyncs != nil && int(bid) < len(rangeSyncs) {
+				for _, op := range rangeSyncs[bid] {
+					if op.ri < nr {
+						cur[op.ri] = op.want
+					}
+				}
+			}
+			copy(outState[bid], cur[:nr])
+			for si := range ob.NumSuccs() {
+				succ := ob.Succ(si)
+				if sp.regionOf[succ] != rid {
+					continue
+				}
+				dst := inState[succ]
+				changed := false
+				for ri := range nr {
+					m := meetRangeState(dst[ri], cur[ri])
+					if m != dst[ri] {
+						dst[ri] = m
+						changed = true
+					}
+				}
+				if changed {
+					enqueue(succ)
+				}
 			}
 		}
+		if round == 1 {
+			break
+		}
+		var added int
+		rangeSyncs, added = planColdEdgeRangeSyncs(preFn, rpo, reachable, in, sp, inState, outState, rangeSyncs)
+		if added == 0 {
+			break
+		}
 	}
-	return inState
+	return inState, rangeSyncs
 }

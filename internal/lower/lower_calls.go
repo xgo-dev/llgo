@@ -194,6 +194,9 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 		if isNoUnwindRuntimeCall(sym) || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && !fl.pl.facts.Func(sym).MayPanic()) {
 			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		}
+		if fl.isResumeFn && sym == strings.TrimSuffix(fl.goFn.Sym(), "$resume") {
+			fl.lirFn.Value(callID).AddFlags(lir.FlagNoInline)
+		}
 	} else if op == lir.OpCallIndirect && fl.pl.facts != nil {
 		pkgPath := fl.pl.pkg.PkgPath()
 		switch v.Op() {
@@ -206,10 +209,16 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 				if pkgPath != "runtime" && !fl.pl.facts.FuncSigMayPanicForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type())) {
 					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 				}
-			} else if v.HasFlag(goir.FlagDirectCall) && strings.HasSuffix(fl.goFn.Sym(), "$resume") {
-				baseSym := strings.TrimSuffix(fl.goFn.Sym(), "$resume")
-				if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
-					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+			} else if v.HasFlag(goir.FlagDirectCall) {
+				if strings.HasSuffix(fl.goFn.Sym(), "$resume") {
+					baseSym := strings.TrimSuffix(fl.goFn.Sym(), "$resume")
+					if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
+						fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+					}
+				} else if _, hasMeta := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym()); hasMeta {
+					if cf := fl.pl.facts.Func(fl.goFn.Sym()); cf.Reachable() && !cf.MayPanic() {
+						fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+					}
 				}
 			}
 		}
@@ -231,14 +240,8 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 			fl.markSafepoint(callID, keepAlives)
 		}
 		bNorm := fl.lirFn.AddBlock()
-		bLPad := fl.lirFn.AddBlock()
+		bLPad := fl.getSharedDeferLPad()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})
-
-		ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		fl.routeUnwindToDeferDrain(bLPad, ex)
-
 		fl.curBlk = bNorm
 	}
 
@@ -319,6 +322,16 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		}
 		return fl.emitGoCall(v, "", lir.OpCallIndirect, codePtr, []ssa.ValueID{sretBuf, argVal}, ls, ssa.NoValue, []ssa.ValueID{sretBuf}, true)
 	}
+	if sym == "__llgo.coro.ensureFrame" && v.NumArgs() == 2 {
+		inFrame := fl.getVal(v.ArgID(0))
+		szVal := fl.getVal(v.ArgID(1))
+		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "__llgo.coro.ensureFrame", inFrame, szVal)
+		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind | lir.FlagCold)
+		fl.noWBSet[callID] = true
+		fl.pl.needEnsureCoroFrame = true
+		fl.bindSingleOrTuple(v, callID)
+		return nil
+	}
 	if sym == "crypto/internal/constanttime.boolToUint8" && v.NumArgs() == 1 {
 		b := fl.getVal(v.ArgID(0))
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.i8T, 0, "", b)
@@ -367,6 +380,38 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	return fl.emitGoCall(v, sym, lir.OpCall, ssa.NoValue, callArgs, ls, sretSlot, ka, fl.isCalleeMaySafepoint(origSym))
 }
 
+func (pl *pkgLowerer) emitCoroEnsureFrameHelper() {
+	if !pl.needEnsureCoroFrame || pl.seenFuncs["__llgo.coro.ensureFrame"] {
+		return
+	}
+	pl.seenFuncs["__llgo.coro.ensureFrame"] = true
+	fn := pl.cgu.AddFunc(lir.FuncSpec{
+		Sym:     "__llgo.coro.ensureFrame",
+		Linkage: lir.LinkOnceODR,
+		Vis:     lir.VisHidden,
+		Attr:    lir.AttrNoInline | lir.AttrNoUnwind | lir.AttrCold,
+		Sig: lir.FuncSig{
+			CallConv: lir.CCGo,
+			Params:   []lir.ParamSpec{{TypeID: pl.tl.ptrT}, {TypeID: pl.tl.wordT}},
+			Results:  []lir.TypeID{pl.tl.ptrT},
+		},
+	})
+	b0 := fn.AddBlock()
+	bAlloc := fn.AddBlock()
+	bRet := fn.AddBlock()
+	inFrame := fn.AddValue(b0, lir.OpParam, pl.tl.ptrT, 0, "inFrame")
+	sz := fn.AddValue(b0, lir.OpParam, pl.tl.wordT, 1, "sz")
+	nullP := fn.AddValue(b0, lir.OpConstNull, pl.tl.ptrT, 0, "")
+	nonNil := fn.AddValue(b0, lir.OpICmp, pl.tl.i1T, lir.ICmpNE, "", inFrame, nullP)
+	fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{nonNil}, []ssa.BlockID{bRet, bAlloc})
+
+	allocCall := fn.AddValue(bAlloc, lir.OpCall, pl.tl.ptrT, 0, "runtime.coroAllocFrame", sz)
+	fn.Value(allocCall).AddFlags(lir.FlagTail | lir.FlagNoUnwind)
+	fn.SetBlock(bAlloc, lir.BlockRet, []ssa.ValueID{allocCall}, nil)
+
+	fn.SetBlock(bRet, lir.BlockRet, []ssa.ValueID{inFrame}, nil)
+}
+
 func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
 	fnVal := fl.getVal(v.ArgID(0))
 	fnType := v.Arg(0).Type()
@@ -403,7 +448,7 @@ func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
 	// function pointers) invoke fnVal directly without closure context or *funcval load.
 	codePtr := fnVal
 	if !v.HasFlag(goir.FlagDirectCall) && !isNative && !cc.IsNative() {
-		if !v.HasFlag(goir.FlagNonNil) {
+		if !v.HasFlag(goir.FlagNonNil) && !fl.elidedNilCheck[v.ID()] {
 			fl.emitNilCheckPtr(fnVal, v)
 		}
 		setCtx := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", fnVal)
@@ -461,6 +506,46 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
 		fl.markSafepoint(clo, nil)
 	}
+	freshHeapClo := fl.pl.opts.GCCaps.NeedsWriteBarrier && !fl.goFn.IsNoWriteBarrier() &&
+		!fl.stackAllocSet[clo] && !fl.noWBSet[clo] && hasPtrs
+	var (
+		heapCapCount  int
+		heapCapSingle bool
+		minPtrOff     int64
+		maxPtrEnd     int64
+	)
+	if freshHeapClo {
+		for i := range v.NumArgs() {
+			argGo := v.Arg(i)
+			ft := argGo.Type()
+			if ft.Size() == 0 || !ft.HasPointers() || fl.isStaticNonHeapGoIRValue(argGo, nil) {
+				continue
+			}
+			pLo, pHi := fieldOffs[i], fieldOffs[i]+ft.Size()
+			single := isSingleGoPtrKind(ft)
+			if !single && !isLargeAggregate(ft) {
+				if leafOff, _, ok := fl.tl.singlePtrLeaf(ft); ok {
+					single = true
+					pLo = fieldOffs[i] + leafOff
+					pHi = pLo + fl.tl.wordSize
+				}
+			}
+			if heapCapCount == 0 {
+				minPtrOff, maxPtrEnd = pLo, pHi
+				heapCapSingle = single
+			} else {
+				if pLo < minPtrOff {
+					minPtrOff = pLo
+				}
+				if pHi > maxPtrEnd {
+					maxPtrEnd = pHi
+				}
+				heapCapSingle = false
+			}
+			heapCapCount++
+		}
+	}
+	coalesceRange := freshHeapClo && (heapCapCount >= 2 || (heapCapCount == 1 && !heapCapSingle))
 	for i := range v.NumArgs() {
 		argGo := v.Arg(i)
 		argVal := fl.getVal(v.ArgID(i))
@@ -476,7 +561,19 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		if fl.noWBSet[clo] {
 			fl.noWBSet[fp] = true
 		}
+		if freshHeapClo && (coalesceRange || !ft.HasPointers() || fl.isStaticNonHeapGoIRValue(argGo, nil)) {
+			if isLargeAggregate(ft) {
+				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, ft.Size(), "")
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(ft.Align(), 1), "", fp, argVal, sz)
+			} else {
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(ft.Align(), 1), "", fp, argVal)
+			}
+			continue
+		}
 		fl.emitHeapStoreWithBarrier(fp, argVal, ft, max(ft.Align(), 1))
+	}
+	if coalesceRange {
+		fl.emitFreshRangeWB(clo, minPtrOff, maxPtrEnd-minPtrOff)
 	}
 	resTypes := fl.dataResultTypes(v)
 	if len(resTypes) > 0 {

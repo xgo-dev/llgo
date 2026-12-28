@@ -41,27 +41,65 @@ func TypeSymbolForReceiver(recv string) string {
 	return "rtti.type." + sanitizeHint(recv) + "." + hex.EncodeToString(sum[:12])
 }
 
+func sharedAlgKey(t goir.Type) string {
+	if !t.Valid() {
+		return ""
+	}
+	if t.Size() == 0 {
+		return "mem0"
+	}
+	if isRegularMemory(t) {
+		return "mem" + strconv.FormatInt(t.Size(), 10)
+	}
+	switch t.Kind() {
+	case goir.TypeString:
+		return "str"
+	case goir.TypeFloat32:
+		return "f32"
+	case goir.TypeFloat64:
+		return "f64"
+	case goir.TypeComplex64:
+		return "c64"
+	case goir.TypeComplex128:
+		return "c128"
+	case goir.TypeInterface:
+		if t.IsEmptyInterface() {
+			return "nilinter"
+		}
+		return "inter"
+	}
+	return ""
+}
+
 // EqSymbol returns the deterministic canonical synthesized equality helper symbol for t.
 func EqSymbol(pkgPath string, t goir.Type) string {
-	if isRegularMemory(t) {
-		return "rtti.eq.mem" + strconv.FormatInt(t.Size(), 10)
+	if k := sharedAlgKey(t); k != "" {
+		return "rtti.eq." + k
 	}
 	return "rtti.eq." + canonicalTypeKey(t)
 }
 
 // HashSymbol returns the deterministic canonical synthesized hash helper symbol for t.
-func HashSymbol(pkgPath string, t goir.Type) string { return "rtti.hash." + canonicalTypeKey(t) }
+func HashSymbol(pkgPath string, t goir.Type) string {
+	if k := sharedAlgKey(t); k != "" {
+		return "rtti.hash." + k
+	}
+	return "rtti.hash." + canonicalTypeKey(t)
+}
 
 // EqValSymbol returns the canonical 1-word *funcval global wrapping EqSymbol(pkgPath, t).
 func EqValSymbol(pkgPath string, t goir.Type) string {
-	if isRegularMemory(t) {
-		return "rtti.eqval.mem" + strconv.FormatInt(t.Size(), 10)
+	if k := sharedAlgKey(t); k != "" {
+		return "rtti.eqval." + k
 	}
 	return "rtti.eqval." + canonicalTypeKey(t)
 }
 
 // HashValSymbol returns the canonical 1-word *funcval global wrapping HashSymbol(pkgPath, t).
 func HashValSymbol(pkgPath string, t goir.Type) string {
+	if k := sharedAlgKey(t); k != "" {
+		return "rtti.hashval." + k
+	}
 	return "rtti.hashval." + canonicalTypeKey(t)
 }
 
@@ -157,6 +195,65 @@ func typeHash32(desc string) uint32 {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(desc))
 	return h.Sum32()
+}
+
+func isCoroFrameType(t goir.Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	if t.Kind() == goir.TypeStruct && strings.HasSuffix(t.Name(), "$frame") {
+		return true
+	}
+	if t.Kind() == goir.TypePointer && t.Name() == "" {
+		elem := t.Elem()
+		return elem.Valid() && elem.Kind() == goir.TypeStruct && strings.HasSuffix(elem.Name(), "$frame")
+	}
+	return false
+}
+
+func isInternalCoroAuxType(t goir.Type) bool {
+	if !t.Valid() || t.Kind() != goir.TypeStruct {
+		return false
+	}
+	name := t.Name()
+	return strings.HasSuffix(name, "$deferState") || strings.Contains(name, "$deferNode")
+}
+
+func isDataType(t goir.Type) bool {
+	if !t.Valid() || !t.IsComplete() || isCoroFrameType(t) {
+		return false
+	}
+	k := t.Kind()
+	return k != goir.TypeVoid && k != goir.TypeMem && k != goir.TypeTuple
+}
+
+// structPkgPath returns the package path stored in abi.StructType.PkgPath:
+// non-empty when at least one unexported struct field carries a package path
+// (or belongs to a named struct with a declaring package), and empty when all
+// fields are exported (matching cmd/compile/internal/reflectdata/reflect.go so
+// reflect.Type.AssignableTo succeeds between named and identical unnamed
+// exported-field structs).
+func structPkgPath(t goir.Type) string {
+	for i := range t.NumFields() {
+		f := t.Field(i)
+		if !isExportedName(f.Name) {
+			if f.PkgPath != "" {
+				return f.PkgPath
+			}
+			return typeDeclPkgPath(t)
+		}
+	}
+	return ""
+}
+
+// interfacePkgPath returns the package path stored in abi.InterfaceType.PkgPath
+// (the declaring package of a named non-predeclared interface, empty otherwise).
+func interfacePkgPath(t goir.Type) string {
+	if name := t.Name(); name != "" && name != "error" {
+		pkgPath, _ := parseNamedTypeIdentity(name)
+		return pkgPath
+	}
+	return ""
 }
 
 func alignUp(v, align int64) int64 {

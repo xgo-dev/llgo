@@ -63,6 +63,7 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 	//    the parent immediately unlinks and frees this frame upon return, so
 	//    clearing pointer slots here is provably dead.
 	needClearPtrs := e.nodeReachesSafepoint[nid]
+	var clearPtrCount int
 	for _, origV := range site.LiveAcross {
 		slotIdx := e.plan.valToSlot[origV]
 		if e.ssa.isValDemanded(nid, origV) {
@@ -78,7 +79,47 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 		}
 		if needClearPtrs && slotIdx >= 0 && slotIdx < len(e.plan.layout.Slots) &&
 			e.plan.layout.Slots[slotIdx].hasPtr && !e.plan.isPreservedPtrSlot(slotIdx) {
-			m = emitZeroSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx])
+			clearPtrCount++
+		}
+	}
+	if clearPtrCount > 0 {
+		// In single-body mode (zero frame-resident slots), all clearable pointer
+		// slots form one contiguous byte span right after preserved slots; clear
+		// wide frames with a single OpMemZero instead of N per-slot zero stores.
+		usedBulk := false
+		if e.singleBody && clearPtrCount >= 4 {
+			fl := e.plan.layout
+			firstClear, lastClear := -1, -1
+			for si, sl := range fl.Slots {
+				if !sl.hasPtr {
+					break
+				}
+				if e.plan.isPreservedPtrSlot(si) {
+					continue
+				}
+				if firstClear < 0 {
+					firstClear = si
+				}
+				lastClear = si
+			}
+			if firstClear >= 0 && lastClear >= firstClear {
+				span := fl.Slots[lastClear].Offset + fl.Slots[lastClear].Size - fl.Slots[firstClear].Offset
+				if span > 0 {
+					dst := b.AddOp(goir.OpFieldAddr, h.ptrTo(e.slotTIDs[firstClear]), ssa.NoValue, int64(4+firstClear), 0, 0, e.framePtr).ID()
+					_, mZero := b.AddMemOp(goir.OpMemZero, m, span, 0, 0, nil, dst)
+					m = mZero.ID()
+					usedBulk = true
+				}
+			}
+		}
+		if !usedBulk {
+			for _, origV := range site.LiveAcross {
+				slotIdx := e.plan.valToSlot[origV]
+				if slotIdx >= 0 && slotIdx < len(e.plan.layout.Slots) &&
+					e.plan.layout.Slots[slotIdx].hasPtr && !e.plan.isPreservedPtrSlot(slotIdx) {
+					m = emitZeroSlot(h, e.fb, blk, m, e.framePtr, slotIdx, e.slotTIDs[slotIdx])
+				}
+			}
 		}
 	}
 
@@ -154,6 +195,11 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 
 	// Emit segment instructions (promoting unsafe OpAlloc -> OpHeapAlloc).
 	var segTuples map[ssa.ValueID]ssa.ValueID
+	type pendingResStore struct {
+		cellSlot ssa.ValueID
+		val      ssa.ValueID
+	}
+	var pendingRes map[ssa.ValueID]pendingResStore
 	for pos := n.startPos; pos <= n.endPos && pos < ob.NumValues(); pos++ {
 		vid := ob.ValueID(pos)
 		v := e.fn.Value(vid)
@@ -173,6 +219,24 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 			segTuples[vid] = newID
 		} else {
 			e.bindLocal(nid, vid, newID)
+			if cellSlot, ok := e.namedResCellSlots[vid]; ok && nid == e.g.entrySegID {
+				if v.Op() == goir.OpSelectN && v.NumArgs() > 0 && v.Arg(0).Type().IsTuple() {
+					if pendingRes == nil {
+						pendingRes = make(map[ssa.ValueID]pendingResStore)
+					}
+					pendingRes[v.ArgID(0)] = pendingResStore{cellSlot: cellSlot, val: newID}
+				} else {
+					_, mSt := b.AddMemOp(goir.OpStore, nextMem, 0, 0, 0, nil, cellSlot, newID)
+					nextMem = mSt.ID()
+				}
+			}
+			if pendingRes != nil && v.IsMemory() && v.Op() == goir.OpSelectN && v.NumArgs() > 0 {
+				if ps, ok := pendingRes[v.ArgID(0)]; ok {
+					delete(pendingRes, v.ArgID(0))
+					_, mSt := b.AddMemOp(goir.OpStore, nextMem, 0, 0, 0, nil, ps.cellSlot, ps.val)
+					nextMem = mSt.ID()
+				}
+			}
 		}
 		curMem = nextMem
 	}
@@ -268,6 +332,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 //  5. Zeroes all site.DeadPtrSlot pointer slots.
 //  6. Emits OpCoroSuspend and returns CoroSuspended (1) without writing *retOut or freeing frame.
 func (e *resumeEmitter) emitResumeResuspend(bResusp ssa.BlockID, curMem, newChildVal ssa.ValueID, si, nid int, segTuples map[ssa.ValueID]ssa.ValueID) error {
+	if e.sbSave != nil {
+		return e.sbSave.addEdge(e, bResusp, curMem, newChildVal, si, nid, segTuples)
+	}
 	if e.sharedResusp != nil {
 		return e.sharedResusp.addEdge(e, bResusp, curMem, newChildVal, si, nid, segTuples)
 	}
@@ -327,6 +394,22 @@ func (e *resumeEmitter) emitResumeResuspend(bResusp ssa.BlockID, curMem, newChil
 func (e *resumeEmitter) emitResumeReturn(blk ssa.BlockID, curMem ssa.ValueID, ob goir.Block, nid int, segTuples map[ssa.ValueID]ssa.ValueID) error {
 	sig := e.fn.Sig()
 	nRes := sig.NumResults()
+	if e.singleBody {
+		var rets []ssa.ValueID
+		if nRes > 0 {
+			rets = make([]ssa.ValueID, nRes)
+			for i := range nRes {
+				v, err := e.lookupAt(nid, segTuples, ob.Control(i))
+				if err != nil {
+					return err
+				}
+				rets[i] = v
+			}
+		}
+		e.fb.SetBlock(blk, goir.Ret(rets...))
+		e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
+		return nil
+	}
 	h := e.h
 	if nRes == 0 {
 		cDone := e.fb.AddConstInt(blk, h.i32TID, int64(CoroDone))
@@ -627,58 +710,4 @@ func isNonDeferSuspendOp(pkg *goir.Package, pkgPath string, fn goir.Func, v goir
 	return ipa.ValueMaySuspend(pkg, fn, v, facts, func(sym string) bool {
 		return lookupLocalOrFactMaySuspend(pkg, facts, localMaySusp, sym)
 	}, false)
-}
-
-func computePostSuspendBlocks(fn goir.Func, sites []siteInfo, reachable []bool) map[ssa.BlockID]bool {
-	post := make(map[ssa.BlockID]bool)
-	var queue []ssa.BlockID
-	enqueueSuccs := func(bid ssa.BlockID) {
-		b := fn.Block(bid)
-		for i := range b.NumSuccs() {
-			if succ := b.Succ(i); int(succ) < len(reachable) && reachable[succ] && !post[succ] {
-				post[succ] = true
-				queue = append(queue, succ)
-			}
-		}
-	}
-	for _, s := range sites {
-		enqueueSuccs(s.block)
-	}
-	for head := 0; head < len(queue); head++ {
-		enqueueSuccs(queue[head])
-	}
-	return post
-}
-
-func isPlumbingOp(op goir.Op) bool {
-	switch op {
-	case goir.OpInvalid, goir.OpInitMem, goir.OpParam, goir.OpPhi, goir.OpSelectN:
-		return true
-	}
-	return false
-}
-
-func countPostSuspendInsts(fn goir.Func, sites []siteInfo, sitesByBlock map[ssa.BlockID][]int, postSuspendBlocks map[ssa.BlockID]bool) int {
-	count := 0
-	for bid := range postSuspendBlocks {
-		b := fn.Block(bid)
-		for i := range b.NumValues() {
-			if !isPlumbingOp(fn.Value(b.ValueID(i)).Op()) {
-				count++
-			}
-		}
-	}
-	for bid, siteIdxs := range sitesByBlock {
-		if postSuspendBlocks[bid] || len(siteIdxs) == 0 {
-			continue
-		}
-		startPos := sites[siteIdxs[0]].splitEndPos + 1
-		b := fn.Block(bid)
-		for i := startPos; i < b.NumValues(); i++ {
-			if !isPlumbingOp(fn.Value(b.ValueID(i)).Op()) {
-				count++
-			}
-		}
-	}
-	return count
 }

@@ -58,6 +58,19 @@ func (fl *funcLowerer) routeUnwindToDeferDrain(fromBlk ssa.BlockID, exVal ssa.Va
 	fl.unwindDrainExIn = append(fl.unwindDrainExIn, exVal)
 }
 
+func (fl *funcLowerer) getSharedDeferLPad() ssa.BlockID {
+	if fl.sharedDeferLPad != 0 {
+		return fl.sharedDeferLPad
+	}
+	bLPad := fl.lirFn.AddBlock()
+	ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+	ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+	fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+	fl.routeUnwindToDeferDrain(bLPad, ex)
+	fl.sharedDeferLPad = bLPad
+	return bLPad
+}
+
 // emitDeferDrain emits LIFO open-coded defer execution with BlockInvoke unwind
 // protection around every deferred call so a panicking defer still runs earlier
 // defers (and updates the active exception value when already unwinding).
@@ -280,6 +293,9 @@ func (fl *funcLowerer) recordDeferCapturedStackSlots() {
 
 func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	fl.applyExplicitDeferRetSlots()
+	if fl.singleBodyFrameLIR != ssa.NoValue {
+		fl.detectSingleBodyNamedResultSlots()
+	}
 
 	bDrain := fl.unwindDrainBlk
 	exPhi := fl.lirFn.AddValue(bDrain, lir.OpPhi, fl.tl.ptrT, 0, "", fl.unwindDrainExIn...)
@@ -289,6 +305,11 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	fl.meta.deferDrainExPhi = exPhi
 	fl.meta.deferMaskSlot = fl.deferMask
 	for _, slot := range fl.deferRetSlots {
+		if slot != ssa.NoValue && fl.stackAllocSet[slot] {
+			fl.meta.deferLiveSlots = append(fl.meta.deferLiveSlots, slot)
+		}
+	}
+	for _, slot := range fl.singleBodyResPtrSlots {
 		if slot != ssa.NoValue && fl.stackAllocSet[slot] {
 			fl.meta.deferLiveSlots = append(fl.meta.deferLiveSlots, slot)
 		}
@@ -337,22 +358,34 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	// wrap gTLS.suspFrame in rtRecoverWrapFrame with all named results so the
 	// suspending caller's retSlot receives exact named/zero values on resume.
 	if !fl.isResumeFn && !fl.isResumeUnwindFn && fl.pl.pkg.PkgPath() != "runtime" {
-		if retSz, offsets := goir.MultiResultLayout(sig); retSz > 0 {
+		retSz, offsets := goir.MultiResultLayout(sig)
+		if retSz > 0 || fl.singleBodyFrameLIR != ssa.NoValue {
 			_, hasCoro := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym())
 			if hasCoro || (fl.pl.facts != nil && fl.pl.facts.Func(fl.goFn.Sym()).MaySuspend()) {
 				nilPtr := fl.lirFn.AddValue(bRecRet, lir.OpConstNull, fl.tl.ptrT, 0, "")
+				frameArg := nilPtr
+				if fl.singleBodyFrameLIR != ssa.NoValue {
+					frameArg = fl.singleBodyFrameLIR
+				}
 				szVal := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, retSz, "")
-				wrap := fl.lirFn.AddValue(bRecRet, lir.OpCall, fl.tl.ptrT, 0, "runtime.rtWrapRecoveredSuspend", nilPtr, szVal, nilPtr)
+				wrap := fl.lirFn.AddValue(bRecRet, lir.OpCall, fl.tl.ptrT, 0, "runtime.rtWrapRecoveredSuspend", frameArg, szVal, nilPtr)
 				fl.lirFn.Value(wrap).AddFlags(lir.FlagNoUnwind)
 				for ri := range sig.NumResults() {
 					rt := sig.Result(ri)
-					if rt.Size() == 0 || ri >= len(fl.deferRetSlots) || fl.deferRetSlots[ri] == ssa.NoValue {
+					if rt.Size() == 0 {
 						continue
 					}
-					slot := fl.deferRetSlots[ri]
+					var slot ssa.ValueID
 					var copyNow int64
-					if fl.stackAllocSet[slot] {
-						copyNow = 1
+					if ri < len(fl.deferRetSlots) && fl.deferRetSlots[ri] != ssa.NoValue {
+						slot = fl.deferRetSlots[ri]
+						if fl.stackAllocSet[slot] {
+							copyNow = 1
+						}
+					} else if ri < len(fl.singleBodyResPtrSlots) && fl.singleBodyResPtrSlots[ri] != ssa.NoValue {
+						slot = fl.lirFn.AddValue(bRecRet, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", fl.singleBodyResPtrSlots[ri])
+					} else {
+						continue
 					}
 					dstOff := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, offsets[ri], "")
 					rSz := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
@@ -363,6 +396,7 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 			}
 		}
 	}
+	curRetBlk := bRecRet
 	if fl.lsig.hasSRet {
 		for i := range sig.NumResults() {
 			rt := sig.Result(i)
@@ -371,31 +405,44 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 			}
 			dst := fl.sretParam
 			if off := fl.lsig.sretResultOffset[i]; off > 0 {
-				dst = fl.lirFn.AddValue(bRecRet, lir.OpFieldPtr, fl.tl.ptrT, off, "", fl.sretParam)
+				dst = fl.lirFn.AddValue(curRetBlk, lir.OpFieldPtr, fl.tl.ptrT, off, "", fl.sretParam)
 			}
 			var slot ssa.ValueID
 			if i < len(fl.deferRetSlots) {
 				slot = fl.deferRetSlots[i]
 			}
+			var ptrSlot ssa.ValueID
+			if slot == ssa.NoValue && i < len(fl.singleBodyResPtrSlots) {
+				ptrSlot = fl.singleBodyResPtrSlots[i]
+			}
 			if slot != ssa.NoValue {
-				if isLargeAggregate(rt) {
-					sz := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
-					_ = fl.lirFn.AddValue(bRecRet, lir.OpMemmove, fl.tl.voidT, max(rt.Align(), 1), "", dst, slot, sz)
-				} else {
-					physT, err := fl.tl.lowerSSAType(rt.ID())
-					if err != nil {
-						return err
-					}
-					val := fl.lirFn.AddValue(bRecRet, lir.OpLoad, physT, max(rt.Align(), 1), "", slot)
-					_ = fl.lirFn.AddValue(bRecRet, lir.OpStore, fl.tl.voidT, max(rt.Align(), 1), "", dst, val)
+				if err := fl.emitCopyNamedRetToSRet(curRetBlk, dst, slot, rt); err != nil {
+					return err
 				}
+			} else if ptrSlot != ssa.NoValue {
+				srcPtr := fl.lirFn.AddValue(curRetBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", ptrSlot)
+				nullP := fl.lirFn.AddValue(curRetBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+				hasSrc := fl.lirFn.AddValue(curRetBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", srcPtr, nullP)
+				bCopy := fl.lirFn.AddBlock()
+				bZero := fl.lirFn.AddBlock()
+				bJoin := fl.lirFn.AddBlock()
+				fl.lirFn.SetBlock(curRetBlk, lir.BlockIf, []ssa.ValueID{hasSrc}, []ssa.BlockID{bCopy, bZero})
+				if err := fl.emitCopyNamedRetToSRet(bCopy, dst, srcPtr, rt); err != nil {
+					return err
+				}
+				fl.lirFn.SetBlock(bCopy, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+				zeroB := fl.lirFn.AddValue(bZero, lir.OpConstInt, fl.tl.i8T, 0, "")
+				sz := fl.lirFn.AddValue(bZero, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
+				_ = fl.lirFn.AddValue(bZero, lir.OpMemset, fl.tl.voidT, max(rt.Align(), 1), "", dst, zeroB, sz)
+				fl.lirFn.SetBlock(bZero, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+				curRetBlk = bJoin
 			} else {
-				zeroB := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.i8T, 0, "")
-				sz := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
-				_ = fl.lirFn.AddValue(bRecRet, lir.OpMemset, fl.tl.voidT, max(rt.Align(), 1), "", dst, zeroB, sz)
+				zeroB := fl.lirFn.AddValue(curRetBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
+				sz := fl.lirFn.AddValue(curRetBlk, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
+				_ = fl.lirFn.AddValue(curRetBlk, lir.OpMemset, fl.tl.voidT, max(rt.Align(), 1), "", dst, zeroB, sz)
 			}
 		}
-		fl.lirFn.SetBlock(bRecRet, lir.BlockRet, nil, nil)
+		fl.lirFn.SetBlock(curRetBlk, lir.BlockRet, nil, nil)
 	} else {
 		retControls := make([]ssa.ValueID, len(fl.lsig.sig.Results))
 		for i, rt := range fl.lsig.sig.Results {
@@ -403,15 +450,38 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 			if i < len(fl.deferRetSlots) {
 				slot = fl.deferRetSlots[i]
 			}
+			var ptrSlot ssa.ValueID
+			if slot == ssa.NoValue && i < len(fl.singleBodyResPtrSlots) {
+				ptrSlot = fl.singleBodyResPtrSlots[i]
+			}
 			if slot != ssa.NoValue && sig.Result(i).Size() > 0 {
-				retControls[i] = fl.lirFn.AddValue(bRecRet, lir.OpLoad, rt, max(sig.Result(i).Align(), 1), "", slot)
+				retControls[i] = fl.lirFn.AddValue(curRetBlk, lir.OpLoad, rt, max(sig.Result(i).Align(), 1), "", slot)
+			} else if ptrSlot != ssa.NoValue && sig.Result(i).Size() > 0 {
+				srcPtr := fl.lirFn.AddValue(curRetBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", ptrSlot)
+				nullP := fl.lirFn.AddValue(curRetBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+				hasSrc := fl.lirFn.AddValue(curRetBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", srcPtr, nullP)
+				bLoad := fl.lirFn.AddBlock()
+				bZero := fl.lirFn.AddBlock()
+				bJoin := fl.lirFn.AddBlock()
+				fl.lirFn.SetBlock(curRetBlk, lir.BlockIf, []ssa.ValueID{hasSrc}, []ssa.BlockID{bLoad, bZero})
+				loaded := fl.lirFn.AddValue(bLoad, lir.OpLoad, rt, max(sig.Result(i).Align(), 1), "", srcPtr)
+				fl.lirFn.SetBlock(bLoad, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+				var zeroV ssa.ValueID
+				if fl.tl.cgu.Type(rt).Kind() == lir.PhysPtr {
+					zeroV = fl.lirFn.AddValue(bZero, lir.OpConstNull, rt, 0, "")
+				} else {
+					zeroV = fl.lirFn.AddValue(bZero, lir.OpConstZero, rt, 0, "")
+				}
+				fl.lirFn.SetBlock(bZero, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+				retControls[i] = fl.lirFn.AddValue(bJoin, lir.OpPhi, rt, 0, "", loaded, zeroV)
+				curRetBlk = bJoin
 			} else if fl.tl.cgu.Type(rt).Kind() == lir.PhysPtr {
-				retControls[i] = fl.lirFn.AddValue(bRecRet, lir.OpConstNull, rt, 0, "")
+				retControls[i] = fl.lirFn.AddValue(curRetBlk, lir.OpConstNull, rt, 0, "")
 			} else {
-				retControls[i] = fl.lirFn.AddValue(bRecRet, lir.OpConstZero, rt, 0, "")
+				retControls[i] = fl.lirFn.AddValue(curRetBlk, lir.OpConstZero, rt, 0, "")
 			}
 		}
-		fl.lirFn.SetBlock(bRecRet, lir.BlockRet, retControls, nil)
+		fl.lirFn.SetBlock(curRetBlk, lir.BlockRet, retControls, nil)
 	}
 
 	// Uncaught exception path: re-propagate the latest active exception via OpResume.
@@ -509,4 +579,129 @@ func (fl *funcLowerer) emitResumeRecoverReturn(bRecRet ssa.BlockID) error {
 	doneZero := fl.lirFn.AddValue(cur, lir.OpConstInt, fl.tl.i32T, 0, "")
 	fl.lirFn.SetBlock(cur, lir.BlockRet, []ssa.ValueID{doneZero}, nil)
 	return nil
+}
+
+// detectSingleBodyFrameLoadGo returns the entry-block OpLoad ValueID for
+// `inFrameRaw := tls.suspFrame` in a single-body coroutine function, or
+// ssa.NoValue otherwise.
+func detectSingleBodyFrameLoadGo(pkg *goir.Package, fn goir.Func) ssa.ValueID {
+	if pkg == nil || fn.NumBlocks() < 2 {
+		return ssa.NoValue
+	}
+	if _, hasMeta := pkg.CoroFrameMeta(fn.Sym()); !hasMeta {
+		return ssa.NoValue
+	}
+	b0 := fn.BlockAt(0)
+	if b0.Kind() != goir.BlockIf || b0.NumControls() == 0 {
+		return ssa.NoValue
+	}
+	cond := fn.Value(b0.Control(0))
+	if cond.Op() != goir.OpCmpNE || cond.NumArgs() < 2 || cond.Arg(1).Op() != goir.OpConstNil {
+		return ssa.NoValue
+	}
+	loadVal := cond.Arg(0)
+	if loadVal.Op() == goir.OpSelectN && loadVal.AuxInt() == 0 && loadVal.NumArgs() > 0 {
+		loadVal = loadVal.Arg(0)
+	}
+	if loadVal.Op() != goir.OpLoad || loadVal.BlockID() != 0 {
+		return ssa.NoValue
+	}
+	for vi := range b0.NumValues() {
+		v := b0.Value(vi)
+		if v.ID() == loadVal.ID() {
+			return loadVal.ID()
+		}
+		if v.Op() == goir.OpCall && v.SymName() != "runtime.tlsPtr" {
+			return ssa.NoValue
+		}
+		if v.Op() == goir.OpCallIndirect || v.Op() == goir.OpIfaceCall || v.Op() == goir.OpDeferPush {
+			return ssa.NoValue
+		}
+	}
+	return ssa.NoValue
+}
+
+func (fl *funcLowerer) emitCopyNamedRetToSRet(blk ssa.BlockID, dst, slot ssa.ValueID, rt goir.Type) error {
+	if isLargeAggregate(rt) {
+		sz := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
+		_ = fl.lirFn.AddValue(blk, lir.OpMemmove, fl.tl.voidT, max(rt.Align(), 1), "", dst, slot, sz)
+		return nil
+	}
+	physT, err := fl.tl.lowerSSAType(rt.ID())
+	if err != nil {
+		return err
+	}
+	val := fl.lirFn.AddValue(blk, lir.OpLoad, physT, max(rt.Align(), 1), "", slot)
+	_ = fl.lirFn.AddValue(blk, lir.OpStore, fl.tl.voidT, max(rt.Align(), 1), "", dst, val)
+	return nil
+}
+
+// detectSingleBodyNamedResultSlots locates the entry-block OpAlloc pointer
+// cells populated in bDisp from frame ResultSlotOffsets for a single-body
+// recovering defer-bearing function.
+func (fl *funcLowerer) detectSingleBodyNamedResultSlots() {
+	meta, ok := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym())
+	if !ok || len(meta.ResultSlotOffsets) == 0 {
+		return
+	}
+	b0 := fl.goFn.BlockAt(0)
+	if b0.NumSuccs() < 1 {
+		return
+	}
+	bDisp := fl.goFn.Block(b0.Succ(0))
+	nRes := fl.goFn.Sig().NumResults()
+	if nRes == 0 {
+		return
+	}
+	var slots []ssa.ValueID
+	for vi := range bDisp.NumValues() {
+		v := bDisp.Value(vi)
+		if v.Op() != goir.OpStore || v.NumArgs() < 2 {
+			continue
+		}
+		dst := v.Arg(0)
+		if dst.Op() == goir.OpSelectN && dst.AuxInt() == 0 && dst.NumArgs() > 0 {
+			dst = dst.Arg(0)
+		}
+		if dst.Op() != goir.OpAlloc || dst.BlockID() != 0 {
+			continue
+		}
+		lirSlot, ok := fl.preAllocSlot[dst.ID()]
+		if !ok || lirSlot == ssa.NoValue {
+			continue
+		}
+		src := v.Arg(1)
+		if src.Op() == goir.OpConvert && src.NumArgs() > 0 {
+			src = src.Arg(0)
+		}
+		if src.Op() == goir.OpSelectN && src.AuxInt() == 0 && src.NumArgs() > 0 {
+			src = src.Arg(0)
+		}
+		if src.Op() != goir.OpLoad || src.NumArgs() == 0 {
+			continue
+		}
+		fa := src.Arg(0)
+		if fa.Op() != goir.OpFieldAddr || fa.NumArgs() == 0 {
+			continue
+		}
+		base := fa.Arg(0)
+		if !isCoroFramePtrType(base.Type()) {
+			continue
+		}
+		elem := base.Type().Elem()
+		fIdx := int(fa.AuxInt())
+		if elem.Kind() != goir.TypeStruct || fIdx < 4 || fIdx >= elem.NumFields() {
+			continue
+		}
+		fieldOff := elem.Field(fIdx).Offset
+		for ri := range min(len(meta.ResultSlotOffsets), nRes) {
+			if meta.ResultSlotOffsets[ri] == fieldOff {
+				if slots == nil {
+					slots = make([]ssa.ValueID, nRes)
+				}
+				slots[ri] = lirSlot
+			}
+		}
+	}
+	fl.singleBodyResPtrSlots = slots
 }

@@ -267,25 +267,28 @@ func (e *emitter) ensureValueRecvThunk(methodSym, methName string, recvT, sig go
 
 	switch len(results) {
 	case 0:
-		cid := bOK.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...).ID
+		cv := bOK.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
+		cv.AddFlags(lir.FlagNoInline)
 		if needCallSig {
-			fn.SetCallSig(cid, calleeSig)
+			fn.SetCallSig(cv.ID, calleeSig)
 		}
 		bOK.Set(lir.BlockRet, nil, nil)
 	case 1:
-		rv := bOK.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...).ID
+		rv := bOK.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
+		rv.AddFlags(lir.FlagNoInline)
 		if needCallSig {
-			fn.SetCallSig(rv, calleeSig)
+			fn.SetCallSig(rv.ID, calleeSig)
 		}
-		bOK.Set(lir.BlockRet, []lir.ValueID{rv}, nil)
+		bOK.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
 	default:
-		tup := bOK.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...).ID
+		tup := bOK.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
+		tup.AddFlags(lir.FlagNoInline)
 		if needCallSig {
-			fn.SetCallSig(tup, calleeSig)
+			fn.SetCallSig(tup.ID, calleeSig)
 		}
 		rets := make([]lir.ValueID, len(results))
 		for ri, rt := range results {
-			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(ri), "", tup).ID
+			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(ri), "", tup.ID).ID
 		}
 		bOK.Set(lir.BlockRet, rets, nil)
 	}

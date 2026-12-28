@@ -1,0 +1,287 @@
+package lower_test
+
+import (
+	"testing"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/opt"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/target"
+)
+
+func TestFreshAllocAndMapLiteralWriteBarrierOpt(t *testing.T) {
+	const src = `package wbsize
+
+type Node struct {
+	A, B *int
+	S    string
+}
+
+var StaticMap = map[string]string{
+	"alpha": "one",
+	"beta":  "two",
+	"gamma": "three",
+}
+
+//go:noinline
+func NewStaticNode() *Node {
+	return &Node{S: "literal"}
+}
+
+//go:noinline
+func NewDynamicNode(a, b *int) *Node {
+	return &Node{A: a, B: b, S: "tag"}
+}
+`
+	_, cgu := buildLowerFromGoSrc(t, "example.com/wbsize", src, gc.ProfilePrecise)
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	initFn := cgu.Func("example.com/wbsize.init")
+	if initFn == nil {
+		t.Fatal("missing wbsize.init")
+	}
+	// Static string values inserted into fresh StaticMap must elide write barriers.
+	if wb := countCallSym(initFn, "runtime.gcWriteBarrier") + countCallSym(initFn, "__llgo.inline.gcWriteBarrier"); wb > 1 {
+		t.Fatalf("wbsize.init emitted %d single-ptr write barriers, want <= 1 (map literal stores should elide WBs)", wb)
+	}
+
+	staticNode := cgu.Func("example.com/wbsize.NewStaticNode")
+	if staticNode == nil {
+		t.Fatal("missing NewStaticNode")
+	}
+	if wb := countCallSym(staticNode, "runtime.gcWriteBarrier") + countCallSym(staticNode, "__llgo.inline.gcWriteBarrier") +
+		countCallSym(staticNode, "runtime.gcWriteBarrierRange") + countCallSym(staticNode, "__llgo.inline.gcWriteBarrierRange"); wb != 0 {
+		t.Fatalf("NewStaticNode emitted %d write barriers for static literal store into fresh heap object, want 0", wb)
+	}
+
+	dynNode := cgu.Func("example.com/wbsize.NewDynamicNode")
+	if dynNode == nil {
+		t.Fatal("missing NewDynamicNode")
+	}
+	// Two dynamic pointer fields in fresh *Node coalesce into ONE trailing gcWriteBarrierRange.
+	singleWBs := countCallSym(dynNode, "runtime.gcWriteBarrier") + countCallSym(dynNode, "__llgo.inline.gcWriteBarrier")
+	rangeWBs := countCallSym(dynNode, "runtime.gcWriteBarrierRange") + countCallSym(dynNode, "__llgo.inline.gcWriteBarrierRange")
+	if singleWBs != 0 || rangeWBs != 1 {
+		t.Fatalf("NewDynamicNode WBs = (single=%d, range=%d), want (0, 1)", singleWBs, rangeWBs)
+	}
+}
+
+func TestPostCoroDominatorNilCheckEliminationAndSharedDeferLPad(t *testing.T) {
+	const src = `package nilelim
+
+type Box struct {
+	X, Y int
+}
+
+//go:noinline
+func sink(v int) int { return v + 1 }
+
+//go:noinline
+func MultiDeref(p *Box, cond bool) int {
+	a := p.X
+	if cond {
+		a += p.Y
+	}
+	return a + p.X
+}
+
+//go:noinline
+func MultiInvokeDefer(a, b, c int) int {
+	defer func() { _ = sink(a) }()
+	x := sink(a)
+	y := sink(b)
+	z := sink(c)
+	return x + y + z
+}
+`
+	_, cgu := buildLowerFromGoSrc(t, "example.com/nilelim", src, gc.ProfilePrecise)
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	fnNil := cgu.Func("example.com/nilelim.MultiDeref")
+	if fnNil == nil {
+		t.Fatal("missing MultiDeref")
+	}
+	if n := countCallSym(fnNil, "runtime.checkNil"); n > 1 {
+		t.Fatalf("MultiDeref emitted %d runtime.checkNil calls, want <= 1", n)
+	}
+}
+
+func TestPromotedNilEmbeddedFieldRetainsSecondNilCheck(t *testing.T) {
+	const src = `package promnil
+
+type E int
+func (E) value() int { return 11 }
+type Outer struct { *E }
+
+func Run() {
+	var outer Outer
+	f := func() { _ = (&outer).value() }
+	f()
+}
+`
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpkg, _ := buildLowerFromGoSrc(t, "example.com/promnil", src, gc.ProfilePrecise)
+	work, err := opt.Run(gpkg, nil, opt.Options{Target: spec})
+	if err != nil {
+		t.Fatalf("opt.Run: %v", err)
+	}
+	cgu, err := lower.Run(work, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps(), InlineRuntimeHooks: true})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	fn := cgu.Func("example.com/promnil.Run$func1")
+	if fn == nil {
+		t.Fatal("missing Run$func1")
+	}
+	if got := countCallSym(fn, "runtime.checkNil"); got < 2 {
+		t.Fatalf("Run$func1 emitted %d runtime.checkNil calls, want >= 2 (receiver + embedded *E)", got)
+	}
+}
+
+func TestSharedDeferLPadCheck(t *testing.T) {
+	const src = `package sharedlp
+
+//go:noinline
+func sink(v int) int { return v + 1 }
+
+//go:noinline
+func MultiInvokeDefer(a, b, c int) int {
+	defer func() { _ = sink(a) }()
+	x := sink(a)
+	y := sink(b)
+	z := sink(c)
+	return x + y + z
+}
+`
+	_, cgu := buildLowerFromGoSrc(t, "example.com/sharedlp", src, gc.ProfilePrecise)
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	fnDef := cgu.Func("example.com/sharedlp.MultiInvokeDefer")
+	if fnDef == nil {
+		t.Fatal("missing MultiInvokeDefer")
+	}
+	// Multiple normal invokes share ONE defer landingpad entry.
+	lpadCount := 0
+	for bi := range fnDef.NumBlocks() {
+		b := fnDef.Block(ssa.BlockID(bi))
+		if b.NumValues() > 0 && b.Value(0).Op == lir.OpLandingPad {
+			lpadCount++
+		}
+	}
+	// 1 shared lpad for body invokes + 1 OpDeferRun lpad + 1 nested drain lpad
+	// (3 calls in body do NOT create 3 separate body landingpads).
+	if lpadCount > 3 {
+		t.Fatalf("MultiInvokeDefer emitted %d landingpads, want <= 3 (shared body lpad)", lpadCount)
+	}
+}
+
+func TestSingleBodyEnsureFrameAndNamedResultDeferLowering(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := goir.NewPackage("example.com/sblower", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	ptrI64T := pkg.AddPointerType(i64T)
+	sigVoid := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+
+	yieldSym := pkg.AddSymbol("example.com/sblower.yield")
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/sblower.yield", sigVoid))
+
+	extDefSym := pkg.AddSymbol("example.com/ext.Recoverable")
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/ext.Recoverable", sigVoid))
+
+	// Wide multi-site named-result defer function exercises BOTH
+	// __llgo.coro.ensureFrame helper synthesis AND single-body named-result recover.
+	params := make([]goir.TypeID, 20)
+	for i := range params {
+		params[i] = i64T
+	}
+	sigWide := pkg.AddFuncType(params, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("example.com/sblower.WideDefer", sigWide)
+	b0 := fb.NewBlock()
+	resAlloc, m := b0.AddMemOp(goir.OpAlloc, fb.InitMem(), 0, 0, i64T, []goir.TypeID{ptrI64T})
+	fb.SetResultSlots([]ssa.ValueID{resAlloc[0].ID()})
+	_, m = b0.AddMemOp(goir.OpDeferPush, m.ID(), 0, extDefSym, 0, nil)
+	vals := make([]ssa.ValueID, len(params))
+	for i := range vals {
+		vals[i] = fb.Param(i)
+	}
+	for s := range 3 {
+		for i := range vals {
+			c := b0.AddConstInt(i64T, int64(s+i+1))
+			vals[i] = b0.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, vals[i], c.ID()).ID()
+		}
+		_, m = b0.AddCall(m.ID(), yieldSym, nil)
+	}
+	sum := vals[0]
+	for i := 1; i < len(vals); i++ {
+		sum = b0.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, sum, vals[i]).ID()
+	}
+	_, m = b0.AddMemOp(goir.OpStore, m.ID(), 0, 0, 0, nil, resAlloc[0].ID(), sum)
+	_, m = b0.AddMemOp(goir.OpDeferRun, m.ID(), 0, 0, 0, nil)
+	loaded, _ := b0.AddMemOp(goir.OpLoad, m.ID(), 0, 0, 0, []goir.TypeID{i64T}, resAlloc[0].ID())
+	b0.Set(goir.Ret(loaded[0].ID()))
+	pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{{
+		PkgPath: "example.com/sblower",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/sblower.yield", LocalSuspend: true},
+			{Sym: "example.com/sblower.WideDefer", LocalSuspend: true},
+		},
+	}}, [32]byte{1})
+	coroPkg, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil {
+		t.Fatalf("coro.Lower: %v", err)
+	}
+
+	cgu, err := lower.Run(coroPkg, facts, lower.Options{
+		Target:             spec,
+		GCCaps:             gc.ProfilePrecise.Caps(),
+		InlineRuntimeHooks: true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	helper := cgu.Func("__llgo.coro.ensureFrame")
+	if helper == nil || helper.NumBlocks() == 0 {
+		t.Fatal("missing synthesized __llgo.coro.ensureFrame helper")
+	}
+	if helper.Spec.Linkage != lir.LinkOnceODR || helper.Spec.Vis != lir.VisHidden {
+		t.Fatalf("__llgo.coro.ensureFrame linkage/vis = (%v,%v), want (LinkOnceODR,VisHidden)", helper.Spec.Linkage, helper.Spec.Vis)
+	}
+	wd := cgu.Func("example.com/sblower.WideDefer")
+	if wd == nil {
+		t.Fatal("missing lowered WideDefer")
+	}
+	// 3 yield calls + 1 desugared $deferUnwind call = 4 suspend sites.
+	if got := countCallSym(wd, "__llgo.coro.ensureFrame"); got != 4 {
+		t.Fatalf("WideDefer __llgo.coro.ensureFrame calls = %d, want 4", got)
+	}
+	if got := countCallSym(wd, "runtime.rtWrapAddNamedResult"); got != 1 {
+		t.Fatalf("WideDefer runtime.rtWrapAddNamedResult calls = %d, want 1", got)
+	}
+}

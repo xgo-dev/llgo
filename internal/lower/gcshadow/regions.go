@@ -247,23 +247,32 @@ func tryMultiRegionPlan(
 		return shadowPlan{}, false
 	}
 
-	// Forward reachability from entry 0 avoiding safepoint blocks.
+	// Forward reachability from entry 0 avoiding safepoint blocks and cold
+	// FlagUnlikely taken branches (e.g., single-body coroutine resume dispatch).
+	isUnlikelyEdge := func(p, succ ssa.BlockID) bool {
+		pb := preFn.Block(p)
+		return pb.Kind() == lir.BlockIf && pb.NumSuccs() == 2 &&
+			pb.Succ(0) == succ && pb.Succ(1) != succ &&
+			pb.NumControls() > 0 && preFn.Value(pb.Control(0)).HasFlag(lir.FlagUnlikely)
+	}
 	fwdFree := make([]bool, nBlocks)
 	fwdFree[0] = true
 	q := make([]ssa.BlockID, 0, len(rpo))
 	q = append(q, 0)
 	for head := 0; head < len(q); head++ {
-		b := preFn.Block(q[head])
+		cur := q[head]
+		b := preFn.Block(cur)
 		for si := range b.NumSuccs() {
 			s := b.Succ(si)
-			if reachable[s] && !isSPBlk[s] && !fwdFree[s] {
+			if reachable[s] && !isSPBlk[s] && !fwdFree[s] && !isUnlikelyEdge(cur, s) {
 				fwdFree[s] = true
 				q = append(q, s)
 			}
 		}
 	}
 
-	// Backward reachability from BlockRet avoiding safepoint blocks.
+	// Backward reachability from BlockRet avoiding safepoint blocks and cold
+	// FlagUnlikely taken branches.
 	bwdFree := make([]bool, nBlocks)
 	q = q[:0]
 	for _, bid := range rpo {
@@ -273,10 +282,11 @@ func tryMultiRegionPlan(
 		}
 	}
 	for head := 0; head < len(q); head++ {
-		b := preFn.Block(q[head])
+		cur := q[head]
+		b := preFn.Block(cur)
 		for pi := range b.NumPreds() {
 			p := b.Pred(pi)
-			if reachable[p] && !isSPBlk[p] && !bwdFree[p] {
+			if reachable[p] && !isSPBlk[p] && !bwdFree[p] && !isUnlikelyEdge(p, cur) {
 				bwdFree[p] = true
 				q = append(q, p)
 			}
@@ -313,7 +323,7 @@ func tryMultiRegionPlan(
 			headers = append(headers, bid)
 		}
 	}
-	if len(headers) == 0 {
+	if len(headers) == 0 || len(headers) > 4 {
 		return shadowPlan{}, false
 	}
 

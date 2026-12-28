@@ -335,12 +335,8 @@ func (fl *funcLowerer) lowerInterfaceCompare(v goir.Value, argT goir.Type, x, y 
 	if fl.hasDefer {
 		fl.markSafepoint(slowEq, nil)
 		bNorm := fl.lirFn.AddBlock()
-		bLPad := fl.lirFn.AddBlock()
+		bLPad := fl.getSharedDeferLPad()
 		fl.lirFn.SetBlock(bCall, lir.BlockInvoke, []ssa.ValueID{slowEq}, []ssa.BlockID{bNorm, bLPad})
-		ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		fl.routeUnwindToDeferDrain(bLPad, ex)
 		fl.lirFn.SetBlock(bNorm, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
 	} else {
 		fl.lirFn.SetBlock(bCall, lir.BlockPlain, nil, []ssa.BlockID{bMerge})

@@ -2,6 +2,7 @@ package coro
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/bitvec"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -417,8 +418,16 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		threshold = DefaultSmallBodyThreshold
 	}
 	if fl.HasLoopSuspend() {
-		// Loop-suspending functions run steady-state iterations in $resume: ALWAYS hot.
-		fl.resumeOpt = ResumeOptHot
+		// Keep runtime primitives and compact hot coro loops (channel/select/mutex)
+		// hot; mark larger loop $resume continuations Cold+MinSize so dual-body
+		// loop functions keep reducible hot sync loops without duplicating -O2
+		// unrolling/inlining into cold resume paths.
+		if pkg.PkgPath() == "runtime" || isEffGateMutexSym(fn.Sym()) ||
+			(countReachableNonPlumbingInsts(fn, dt.RPO()) <= singleBodyMaxHotLoopInsts && len(sites) <= singleBodyMaxHotLoopSites) {
+			fl.resumeOpt = ResumeOptHot
+		} else {
+			fl.resumeOpt = ResumeOptColdMinSize
+		}
 	} else if opts.OptimizeSize {
 		// Explicit -Oz on acyclic function: Cold + MinSize.
 		fl.resumeOpt = ResumeOptColdMinSize
@@ -672,7 +681,7 @@ func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
 				return true
 			case goir.OpCall:
 				sym := v.SymName()
-				if sym == deferUnwindSym {
+				if sym == deferUnwindSym || isKnownNoRecoverDeferSym(sym) {
 					continue
 				}
 				callee := pkg.Func(sym)
@@ -681,6 +690,29 @@ func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
 				}
 			}
 		}
+	}
+	return false
+}
+
+func isKnownNoRecoverDeferSym(sym string) bool {
+	if strings.HasPrefix(sym, "runtime.") {
+		switch sym {
+		case "runtime.gorecover", "runtime.ehRecoverDirect",
+			"runtime.reflectcall", "runtime.reflectcall$resume",
+			"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
+			"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",
+			"runtime.rtCallRawFn4":
+			return false
+		}
+		return true
+	}
+	if strings.HasPrefix(sym, "sync.") || strings.HasPrefix(sym, "(*sync.") {
+		return strings.HasSuffix(sym, ").Lock") || strings.HasSuffix(sym, ").Unlock") ||
+			strings.HasSuffix(sym, ").RLock") || strings.HasSuffix(sym, ").RUnlock") ||
+			strings.HasSuffix(sym, ").Add") || strings.HasSuffix(sym, ").Done")
+	}
+	if strings.HasPrefix(sym, "sync/atomic.") || strings.HasPrefix(sym, "(*sync/atomic.") {
+		return true
 	}
 	return false
 }

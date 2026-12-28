@@ -218,18 +218,18 @@ func TestKeepMethodMetadataEmitsCountsWithNullIfnTfnForUncalledMethods(t *testin
 		return nil
 	}
 
-	// Value type Pair: 3 methods total (Alpha, Beta, hidden), 2 exported.
-	// Only Beta is callable; Alpha and hidden must have Ifn=0, Tfn=0 and NO thunk/reloc.
+	// Value type Pair: exported methods Alpha (dead) and Beta (live) are kept;
+	// dead unexported method hidden is omitted under Level 1 metadata pruning.
 	valDesc := findG(reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(valT)))
 	if valDesc == nil || valDesc.Data[20]&1 == 0 {
 		t.Fatalf("Pair missing tflagUncommon")
 	}
 	// StructType extension ends at 48+32 = 80; UncommonType at 80, methods at 96.
-	if mc, xc := binary.LittleEndian.Uint16(valDesc.Data[84:86]), binary.LittleEndian.Uint16(valDesc.Data[86:88]); mc != 3 || xc != 2 {
-		t.Fatalf("Pair UncommonType mcount=%d xcount=%d, want 3, 2", mc, xc)
+	if mc, xc := binary.LittleEndian.Uint16(valDesc.Data[84:86]), binary.LittleEndian.Uint16(valDesc.Data[86:88]); mc != 2 || xc != 2 {
+		t.Fatalf("Pair UncommonType mcount=%d xcount=%d, want 2, 2", mc, xc)
 	}
-	// Methods sorted exported-first: [0]=Alpha (dead), [1]=Beta (live), [2]=hidden (dead).
-	for idx, wantCallable := range []bool{false, true, false} {
+	// Methods sorted exported-first: [0]=Alpha (dead), [1]=Beta (live).
+	for idx, wantCallable := range []bool{false, true} {
 		off := 96 + idx*16
 		nameOff := binary.LittleEndian.Uint32(valDesc.Data[off : off+4])
 		mtypOff := binary.LittleEndian.Uint32(valDesc.Data[off+4 : off+8])
@@ -254,14 +254,14 @@ func TestKeepMethodMetadataEmitsCountsWithNullIfnTfnForUncalledMethods(t *testin
 		t.Fatal("metadata-only value-receiver method Alpha must NOT synthesize a wrapper thunk")
 	}
 
-	// Pointer type *Pair: 4 methods total (Alpha, Beta, PtrOnly, hidden), 3 exported.
+	// Pointer type *Pair: 3 exported methods (Alpha, Beta, PtrOnly); dead hidden pruned.
 	ptrDesc := findG(reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(ptrT)))
 	if ptrDesc == nil || ptrDesc.Data[20]&1 == 0 {
 		t.Fatal("*Pair missing tflagUncommon")
 	}
 	// PtrType extension ends at 48+8 = 56; UncommonType at 56.
-	if mc, xc := binary.LittleEndian.Uint16(ptrDesc.Data[60:62]), binary.LittleEndian.Uint16(ptrDesc.Data[62:64]); mc != 4 || xc != 3 {
-		t.Fatalf("*Pair UncommonType mcount=%d xcount=%d, want 4, 3", mc, xc)
+	if mc, xc := binary.LittleEndian.Uint16(ptrDesc.Data[60:62]), binary.LittleEndian.Uint16(ptrDesc.Data[62:64]); mc != 3 || xc != 3 {
+		t.Fatalf("*Pair UncommonType mcount=%d xcount=%d, want 3, 3", mc, xc)
 	}
 	for _, rel := range ptrDesc.Relocs {
 		if strings.Contains(rel.Sym, "PtrOnly") || strings.Contains(rel.Sym, "Alpha") || strings.Contains(rel.Sym, "hidden") {

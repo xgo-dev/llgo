@@ -71,6 +71,8 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 			}
 		}
 		skipAllWB := skipInlineWBForFunc(fn)
+		var fnWBCalls []*lir.Value
+		var fnWBBlks []ssa.BlockID
 		for bi := range fn.NumBlocks() {
 			bid := ssa.BlockID(bi)
 			b := fn.Block(bid)
@@ -83,15 +85,28 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 					continue
 				}
 				if v.AuxSym == "runtime.gcWriteBarrier" || v.AuxSym == "runtime.gcWriteBarrierRange" {
-					if !skipAllWB {
-						wbCalls = append(wbCalls, v)
-						wantHooks[v.AuxSym] = true
+					if !skipAllWB && !v.HasFlag(lir.FlagCold) {
+						fnWBCalls = append(fnWBCalls, v)
+						fnWBBlks = append(fnWBBlks, bid)
 					}
 					continue
 				}
 				if defined[v.AuxSym] {
 					continue
 				}
+				wantHooks[v.AuxSym] = true
+			}
+		}
+		if len(fnWBCalls) > 0 {
+			var loopBlks []bool
+			if len(fnWBCalls) >= 12 && fn.NumBlocks() >= 16 && shouldOutlineHighWBNonLoopFunc(fn) {
+				loopBlks = computeLIRLoopBlocks(fn)
+			}
+			for i, v := range fnWBCalls {
+				if loopBlks != nil && !loopBlks[fnWBBlks[i]] {
+					continue
+				}
+				wbCalls = append(wbCalls, v)
 				wantHooks[v.AuxSym] = true
 			}
 		}
@@ -414,10 +429,37 @@ func isInlineableRuntimeHookCall(v *lir.Value, wordSize int64) bool {
 }
 
 func skipInlineWBForFunc(fn *lir.Func) bool {
-	if fn.Spec.Attr&lir.AttrCold != 0 {
+	if fn.Spec.Attr&(lir.AttrCold|lir.AttrMinSize|lir.AttrOptSize) != 0 {
 		return true
 	}
 	sym := fn.Spec.Sym
 	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
 		strings.HasSuffix(sym, "$resumeUnwind")
+}
+
+func shouldOutlineHighWBNonLoopFunc(fn *lir.Func) bool {
+	sym := fn.Spec.Sym
+	if strings.HasPrefix(sym, "main.") || strings.HasPrefix(sym, "(*main.") || strings.HasPrefix(sym, "(main.") ||
+		strings.HasPrefix(sym, "runtime.") || strings.HasPrefix(sym, "(*runtime.") || strings.HasPrefix(sym, "(runtime.") ||
+		strings.HasPrefix(sym, "sync.") || strings.HasPrefix(sym, "(*sync.") ||
+		strings.HasPrefix(sym, "internal/sync.") || strings.HasPrefix(sym, "(*internal/sync.") ||
+		strings.HasPrefix(sym, "internal/runtime/") || strings.HasPrefix(sym, "(*internal/runtime/") {
+		return false
+	}
+	return strings.ContainsRune(sym, '.')
+}
+
+func computeLIRLoopBlocks(fn *lir.Func) []bool {
+	n := fn.NumBlocks()
+	inLoop := make([]bool, n)
+	if n <= 1 {
+		return inLoop
+	}
+	dt := ssa.BuildDomTree(fn)
+	for _, lp := range dt.Loops(fn) {
+		for _, b := range lp.Blocks {
+			inLoop[b] = true
+		}
+	}
+	return inLoop
 }

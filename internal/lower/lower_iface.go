@@ -217,12 +217,8 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 			fl.markSafepoint(outTab, nil)
 			if fl.hasDefer {
 				bNorm := fl.lirFn.AddBlock()
-				bLPad := fl.lirFn.AddBlock()
+				bLPad := fl.getSharedDeferLPad()
 				fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{outTab}, []ssa.BlockID{bNorm, bLPad})
-				ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-				ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-				fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-				fl.routeUnwindToDeferDrain(bLPad, ex)
 				fl.curBlk = bNorm
 			}
 			nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
@@ -421,7 +417,7 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 	itab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", ifc)
 	recv := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", ifc)
 	fl.registerBaseOf(recv, ifc)
-	if !v.HasFlag(goir.FlagNonNil) {
+	if !v.HasFlag(goir.FlagNonNil) && !fl.elidedNilCheck[v.ID()] {
 		fl.emitNilCheckPtr(itab, v)
 	}
 	methodIdx := int64(0)

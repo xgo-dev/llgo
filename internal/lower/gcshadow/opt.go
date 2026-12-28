@@ -39,18 +39,56 @@ func meetShadowSlot(a, b shadowSlotState) shadowSlotState {
 
 func killBlockRedefs(preFn *lir.Func, bid ssa.BlockID, state []shadowSlotState) {
 	for i := range state {
-		if state[i].kind == slotBound && preFn.ValueBlock(state[i].preVal) == bid {
+		if state[i].kind == slotBound && preFn.ValueBlock(state[i].preVal) == bid && preFn.Value(state[i].preVal).Op != lir.OpPhi {
 			state[i] = shadowSlotState{kind: slotUnknown}
 		}
 	}
 }
 
+const (
+	nSlotsUninit  int32 = -2
+	nSlotsUnknown int32 = -1
+)
+
+func meetNSlots(a, b int32) int32 {
+	if a == nSlotsUninit {
+		return b
+	}
+	if b == nSlotsUninit {
+		return a
+	}
+	if a == b {
+		return a
+	}
+	return nSlotsUnknown
+}
+
+func extractPathResultIsPhysPtr(cgu *lir.CGU, tid lir.TypeID, path []int) bool {
+	cur := cgu.Type(tid)
+	for _, idx := range path {
+		switch cur.Kind() {
+		case lir.PhysStruct:
+			if idx < 0 || idx >= cur.NumFields() {
+				return false
+			}
+			cur = cgu.Type(cur.FieldID(idx))
+		case lir.PhysArray:
+			cur = cur.Elem()
+		default:
+			return false
+		}
+	}
+	return cur.Kind() == lir.PhysPtr
+}
+
 // computeShadowSlotInStates runs a fast forward dataflow analysis over the
 // shrink-wrapped shadow-frame region to determine, at entry to every block,
 // which physical slots are guaranteed to hold null or an unchanged SSA root
-// value. Callers use this to elide redundant stores and repeated null-zeroing
-// at safepoints without altering the ShadowFrame ABI.
+// value (and, under dynamicNSlots, the known incoming frame.nSlots count).
+// Callers use this to elide redundant stores, repeated null-zeroing, and
+// redundant frame.nSlots writes across basic blocks without altering the ABI.
 func computeShadowSlotInStates(
+	cgu *lir.CGU,
 	preFn *lir.Func,
 	rpo []ssa.BlockID,
 	regionOf []int,
@@ -60,12 +98,24 @@ func computeShadowSlotInStates(
 	physSlots int32,
 	logicalBaseSlot []int32,
 	getExtractPaths func(ssa.ValueID) [][]int,
-) [][]shadowSlotState {
+	dynamicNSlots bool,
+	phiIdx *phiEdgeIndex,
+	edgeSyncs [][]slotSyncOp,
+) ([][]shadowSlotState, [][]shadowSlotState, []int32) {
 	nBlocks := preFn.NumBlocks()
 	inState := make([][]shadowSlotState, nBlocks)
+	outState := make([][]shadowSlotState, nBlocks)
+	var inNSlots []int32
+	if dynamicNSlots {
+		inNSlots = make([]int32, nBlocks)
+		for i := range inNSlots {
+			inNSlots[i] = nSlotsUninit
+		}
+	}
 	for _, b := range rpo {
 		if regionOf[b] > 0 {
 			inState[b] = make([]shadowSlotState, physSlots)
+			outState[b] = make([]shadowSlotState, physSlots)
 		}
 	}
 	queue := make([]ssa.BlockID, 0, len(rpo))
@@ -78,8 +128,13 @@ func computeShadowSlotInStates(
 	}
 	for i := range regions {
 		pb := regions[i].pushBlock
+		initKind := slotNull
+		if dynamicNSlots {
+			initKind = slotUnknown
+			inNSlots[pb] = 0
+		}
 		for s := range physSlots {
-			inState[pb][s] = shadowSlotState{kind: slotNull}
+			inState[pb][s] = shadowSlotState{kind: initKind}
 		}
 		enqueue(pb)
 	}
@@ -87,16 +142,24 @@ func computeShadowSlotInStates(
 		for s := range physSlots {
 			inState[in.DeferDrainBlk][s] = shadowSlotState{kind: slotUnknown}
 		}
+		if dynamicNSlots {
+			inNSlots[in.DeferDrainBlk] = nSlotsUnknown
+		}
 		enqueue(in.DeferDrainBlk)
 	}
 
 	cur := make([]shadowSlotState, physSlots)
+	edgeOut := make([]shadowSlotState, physSlots)
 	bound := make([]bool, physSlots)
 	for head := 0; head < len(queue); head++ {
 		bid := queue[head]
 		inQueue[bid] = false
 		copy(cur, inState[bid])
 		killBlockRedefs(preFn, bid, cur)
+		curNS := nSlotsUnknown
+		if dynamicNSlots {
+			curNS = inNSlots[bid]
+		}
 
 		ob := preFn.Block(bid)
 		invokeCtrlID := ssa.NoValue
@@ -115,36 +178,64 @@ func computeShadowSlotInStates(
 				continue
 			}
 			clear(bound)
+			var maxNeed int32
 			for _, bd := range sm.Bindings {
 				baseSlot := logicalBaseSlot[bd.Slot]
-				nPaths := len(getExtractPaths(bd.Value))
-				if nPaths == 0 {
-					nPaths = 1
+				paths := getExtractPaths(bd.Value)
+				if len(paths) == 0 {
+					paths = directPtrPath
 				}
-				for pi := range nPaths {
+				valTID := preFn.Value(bd.Value).TypeID
+				for pi, path := range paths {
+					if !extractPathResultIsPhysPtr(cgu, valTID, path) {
+						continue
+					}
 					pSlot := baseSlot + int32(pi)
 					cur[pSlot] = shadowSlotState{kind: slotBound, preVal: bd.Value, pathIdx: int32(pi)}
 					bound[pSlot] = true
+					if pSlot+1 > maxNeed {
+						maxNeed = pSlot + 1
+					}
 				}
 			}
-			for s := range physSlots {
+			limit := physSlots
+			if dynamicNSlots {
+				limit = maxNeed
+				curNS = maxNeed
+			}
+			for s := range limit {
 				if !bound[s] {
 					cur[s] = shadowSlotState{kind: slotNull}
 				}
 			}
 		}
 
+		if edgeSyncs != nil && int(bid) < len(edgeSyncs) {
+			for _, op := range edgeSyncs[bid] {
+				cur[op.pSlot] = shadowSlotState{kind: slotBound, preVal: op.preVal, pathIdx: op.pathIdx}
+			}
+		}
+		copy(outState[bid], cur)
+
 		for si := range ob.NumSuccs() {
 			succ := ob.Succ(si)
 			if regionOf[succ] != regionOf[bid] {
 				continue
 			}
+			translateSlotsForEdge(preFn, phiIdx, bid, succ, cur, edgeOut)
 			dst := inState[succ]
 			changed := false
 			for s := range physSlots {
-				m := meetShadowSlot(dst[s], cur[s])
+				m := meetShadowSlot(dst[s], edgeOut[s])
 				if m != dst[s] {
 					dst[s] = m
+					changed = true
+				}
+			}
+			if dynamicNSlots {
+				mNS := meetNSlots(inNSlots[succ], curNS)
+				if mNS != inNSlots[succ] {
+					inNSlots[succ] = mNS
 					changed = true
 				}
 			}
@@ -153,7 +244,7 @@ func computeShadowSlotInStates(
 			}
 		}
 	}
-	return inState
+	return inState, outState, inNSlots
 }
 
 // shrinkShadowRegionExit tightens inRegion (initially dom(pushBlock)) by
@@ -253,14 +344,16 @@ type shadowFrameEmitter struct {
 	getExtractPaths func(ssa.ValueID) [][]int
 	dynamicNSlots   bool
 	slotInStates    [][]shadowSlotState
+	dynNSlotsIn     []int32
 	boundPhys       []bool
 	curSlotState    []shadowSlotState
-	dynSlotState    []shadowSlotState
 	dynNSlots       int32
 	curReg          *shadowRegion
 	rangePlan       *rangeLivenessPlan
 	rangeInStates   [][]rangeState
 	curRangeState   []rangeState
+	edgeSlotSyncs   [][]slotSyncOp
+	edgeRangeSyncs  [][]rangeSyncOp
 }
 
 func newShadowFrameEmitter(
@@ -275,9 +368,12 @@ func newShadowFrameEmitter(
 	getExtractPaths func(ssa.ValueID) [][]int,
 	dynamicNSlots bool,
 	slotInStates [][]shadowSlotState,
+	dynNSlotsIn []int32,
 	rangePlan *rangeLivenessPlan,
 	rangeInStates [][]rangeState,
 	maxRangeCount int,
+	edgeSlotSyncs [][]slotSyncOp,
+	edgeRangeSyncs [][]rangeSyncOp,
 ) *shadowFrameEmitter {
 	e := &shadowFrameEmitter{
 		cgu:             cgu,
@@ -292,17 +388,16 @@ func newShadowFrameEmitter(
 		getExtractPaths: getExtractPaths,
 		dynamicNSlots:   dynamicNSlots,
 		slotInStates:    slotInStates,
-		dynNSlots:       -1,
+		dynNSlotsIn:     dynNSlotsIn,
+		dynNSlots:       nSlotsUnknown,
 		rangePlan:       rangePlan,
 		rangeInStates:   rangeInStates,
+		edgeSlotSyncs:   edgeSlotSyncs,
+		edgeRangeSyncs:  edgeRangeSyncs,
 	}
 	if physSlots > 0 {
-		if dynamicNSlots {
-			e.dynSlotState = make([]shadowSlotState, physSlots)
-		} else {
-			e.boundPhys = make([]bool, physSlots)
-			e.curSlotState = make([]shadowSlotState, physSlots)
-		}
+		e.boundPhys = make([]bool, physSlots)
+		e.curSlotState = make([]shadowSlotState, physSlots)
 	}
 	if maxRangeCount > 0 {
 		e.curRangeState = make([]rangeState, maxRangeCount)
@@ -312,16 +407,14 @@ func newShadowFrameEmitter(
 
 func (e *shadowFrameEmitter) enterBlock(origBID ssa.BlockID, isFreshRegionEntry bool) {
 	if e.physSlots > 0 {
+		copy(e.curSlotState, e.slotInStates[origBID])
+		killBlockRedefs(e.preFn, origBID, e.curSlotState)
 		if e.dynamicNSlots {
-			clear(e.dynSlotState)
 			if isFreshRegionEntry {
 				e.dynNSlots = 0
 			} else {
-				e.dynNSlots = -1
+				e.dynNSlots = e.dynNSlotsIn[origBID]
 			}
-		} else {
-			copy(e.curSlotState, e.slotInStates[origBID])
-			killBlockRedefs(e.preFn, origBID, e.curSlotState)
 		}
 	}
 	if e.rangeInStates != nil && len(e.rangeInStates[origBID]) > 0 {
@@ -472,37 +565,8 @@ func (e *shadowFrameEmitter) emitZeroRange(blk ssa.BlockID, startSlot, count int
 func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.StackMap) {
 	ty := e.types
 	postFn := e.postFn
-	if e.dynamicNSlots {
-		var k int32
-		for _, bd := range sm.Bindings {
-			mappedVal := e.valMap[bd.Value]
-			paths := e.getExtractPaths(bd.Value)
-			if len(paths) == 0 {
-				paths = directPtrPath
-			}
-			for pi, path := range paths {
-				want := shadowSlotState{kind: slotBound, preVal: bd.Value, pathIdx: int32(pi)}
-				if e.dynSlotState[k] != want {
-					ptrVal := e.extractPtr(blk, mappedVal, path)
-					if e.cgu.Type(postFn.Value(ptrVal).TypeID).Kind() != lir.PhysPtr {
-						continue
-					}
-					sp := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.SlotOffset(k), "", e.frameVal)
-					_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.WordSize, "", sp, ptrVal)
-					e.dynSlotState[k] = want
-				}
-				k++
-			}
-		}
-		if e.dynNSlots != k {
-			nsVal := postFn.AddValue(blk, lir.OpConstInt, ty.I32T, int64(k), "")
-			nsPtr := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.NSlotsOffset, "shadow.nSlots", e.frameVal)
-			_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, 4, "", nsPtr, nsVal)
-			e.dynNSlots = k
-		}
-		return
-	}
 	clear(e.boundPhys)
+	var maxNeed int32
 	for _, bd := range sm.Bindings {
 		mappedVal := e.valMap[bd.Value]
 		baseSlot := e.logicalBaseSlot[bd.Slot]
@@ -510,24 +574,32 @@ func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.St
 		if len(paths) == 0 {
 			paths = directPtrPath
 		}
+		valTID := e.preFn.Value(bd.Value).TypeID
 		for pi, path := range paths {
+			if !extractPathResultIsPhysPtr(e.cgu, valTID, path) {
+				continue
+			}
 			pSlot := baseSlot + int32(pi)
 			want := shadowSlotState{kind: slotBound, preVal: bd.Value, pathIdx: int32(pi)}
 			if e.curSlotState[pSlot] != want {
 				ptrVal := e.extractPtr(blk, mappedVal, path)
-				if e.cgu.Type(postFn.Value(ptrVal).TypeID).Kind() != lir.PhysPtr {
-					continue
-				}
 				sp := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.SlotOffset(pSlot), "", e.frameVal)
 				_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.WordSize, "", sp, ptrVal)
 				e.curSlotState[pSlot] = want
 			}
 			e.boundPhys[pSlot] = true
+			if pSlot+1 > maxNeed {
+				maxNeed = pSlot + 1
+			}
 		}
+	}
+	limit := e.physSlots
+	if e.dynamicNSlots {
+		limit = maxNeed
 	}
 	var nullPtr ssa.ValueID
 	runStart := int32(-1)
-	for s := range e.physSlots {
+	for s := range limit {
 		if !e.boundPhys[s] && e.curSlotState[s].kind != slotNull {
 			e.curSlotState[s] = shadowSlotState{kind: slotNull}
 			if runStart < 0 {
@@ -539,7 +611,13 @@ func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.St
 		}
 	}
 	if runStart >= 0 {
-		e.emitZeroRange(blk, runStart, e.physSlots-runStart, &nullPtr)
+		e.emitZeroRange(blk, runStart, limit-runStart, &nullPtr)
+	}
+	if e.dynamicNSlots && e.dynNSlots != maxNeed {
+		nsVal := postFn.AddValue(blk, lir.OpConstInt, ty.I32T, int64(maxNeed), "")
+		nsPtr := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.NSlotsOffset, "shadow.nSlots", e.frameVal)
+		_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, 4, "", nsPtr, nsVal)
+		e.dynNSlots = maxNeed
 	}
 }
 

@@ -30,7 +30,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		fl.setValDebug(lid, v)
 		fl.valMap[v.ID()] = lid
 		fl.pendingPhis = append(fl.pendingPhis, pendingPhi{goirPhi: v, lirPhi: lid, toGB: v.BlockID()})
-		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) {
+		if isCoroFramePtrType(v.Type()) {
+			fl.noWBSet[lid] = true
+		} else if v.Type().HasPointers() && !isLargeAggregate(v.Type()) {
 			fl.registerGCRoot(lid, v.TypeID())
 		}
 		return nil
@@ -252,6 +254,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		if elemT.HasPointers() {
 			if fl.isUnmanagedCoroPtrLoad(v) {
 				fl.noWBSet[lid] = true
+				if fl.singleBodyFrameGo != ssa.NoValue && v.ID() == fl.singleBodyFrameGo {
+					fl.singleBodyFrameLIR = lid
+				}
 			} else {
 				fl.registerGCRoot(lid, elemT.ID())
 			}
@@ -287,7 +292,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 				}
 			}
 		}
-		fl.emitHeapStoreWithBarrier(dstPtr, srcVal, valT, max(valT.Align(), 1))
+		fl.emitLoweredStore(v, dstPtr, srcVal, valT, max(valT.Align(), 1))
 		return nil
 
 	case goir.OpFieldAddr:
@@ -434,7 +439,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return fl.lowerSliceBoundsCheck(v)
 
 	case goir.OpNilCheck:
-		if v.HasFlag(goir.FlagNonNil) ||
+		if v.HasFlag(goir.FlagNonNil) || fl.elidedNilCheck[v.ID()] ||
 			(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit()) ||
 			(fl.pl.pkg.PkgPath() == "internal/runtime/maps" && rtcontract.IsNoAllocMapsLookupSym(fl.goFn.Sym())) {
 			return nil
