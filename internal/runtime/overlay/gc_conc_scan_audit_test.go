@@ -1,12 +1,11 @@
 package overlay_test
 
 import (
-	"bytes"
 	"fmt"
 	"go/ast"
-	"go/format"
 	"go/parser"
 	"go/token"
+	"strings"
 	"testing"
 )
 
@@ -16,6 +15,12 @@ var concScanForbiddenSTWCalls = map[string]bool{
 	"gcConcTryMarkTerm":         true,
 	"gcFinishConcurrentMarkSTW": true,
 	"gcStopTheWorld":            true,
+}
+
+var bgWorkersReadCalls = map[string]bool{
+	"rtAtomicLoad32":        true,
+	"rtAtomicLoadSeq32":     true,
+	"rtAtomicLoadRelaxed32": true,
 }
 
 func astCallName(expr ast.Expr) string {
@@ -59,25 +64,18 @@ func isIntLitOne(expr ast.Expr) bool {
 	return ok && lit.Kind == token.INT && lit.Value == "1"
 }
 
-func astExprEqual(a, b ast.Expr) bool {
-	fset := token.NewFileSet()
-	var ba, bb bytes.Buffer
-	if err := format.Node(&ba, fset, ast.Unparen(a)); err != nil {
-		return false
-	}
-	if err := format.Node(&bb, fset, ast.Unparen(b)); err != nil {
-		return false
-	}
-	return ba.String() == bb.String()
+func isIdentName(expr ast.Expr, name string) bool {
+	id, ok := ast.Unparen(expr).(*ast.Ident)
+	return ok && id.Name == name
 }
 
-func isExprPlusOne(newExpr, oldExpr ast.Expr) bool {
+func isIdentPlusOne(newExpr ast.Expr, oldName string) bool {
 	be, ok := ast.Unparen(newExpr).(*ast.BinaryExpr)
 	if !ok || be.Op != token.ADD {
 		return false
 	}
-	return (astExprEqual(be.X, oldExpr) && isIntLitOne(be.Y)) ||
-		(isIntLitOne(be.X) && astExprEqual(be.Y, oldExpr))
+	return (isIdentName(be.X, oldName) && isIntLitOne(be.Y)) ||
+		(isIntLitOne(be.X) && isIdentName(be.Y, oldName))
 }
 
 func isBgWorkersDecCall(ce *ast.CallExpr) bool {
@@ -91,11 +89,17 @@ func isBgWorkersDecCall(ce *ast.CallExpr) bool {
 	return ok && delta.Op == token.SUB && isIntLitOne(delta.X)
 }
 
+// isBgWorkersCasCall requires the expected value (arg 1) to be a captured local
+// *ast.Ident and the new value (arg 2) to be strictly that identifier + 1.
 func isBgWorkersCasCall(ce *ast.CallExpr) bool {
-	return astCallName(ce.Fun) == "rtAtomicCas32" &&
-		len(ce.Args) == 3 &&
-		isAddrOfIdent(ce.Args[0], "gcConcBgWorkers") &&
-		isExprPlusOne(ce.Args[2], ce.Args[1])
+	if astCallName(ce.Fun) != "rtAtomicCas32" || len(ce.Args) != 3 {
+		return false
+	}
+	if !isAddrOfIdent(ce.Args[0], "gcConcBgWorkers") {
+		return false
+	}
+	oldID, ok := ast.Unparen(ce.Args[1]).(*ast.Ident)
+	return ok && isIdentPlusOne(ce.Args[2], oldID.Name)
 }
 
 func exprContainsAnyBgWorkersCas(expr ast.Expr) bool {
@@ -146,11 +150,15 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 	sawClaim := false
 	sawScan := false
 
-	checkExprCalls := func(n ast.Node, bgHeld bool) {
+	checkExprCalls := func(n ast.Node, bgHeld, allowCasClaim bool) {
 		if n == nil {
 			return
 		}
 		ast.Inspect(n, func(cur ast.Node) bool {
+			if _, isLit := cur.(*ast.FuncLit); isLit {
+				errs = append(errs, fmt.Sprintf("%s must not contain closure literal", fn.Name.Name))
+				return false
+			}
 			ce, ok := cur.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -161,8 +169,19 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 				if !bgHeld {
 					errs = append(errs, fmt.Sprintf("%s calls gcConcScanSlice without holding gcConcBgWorkers", fn.Name.Name))
 				}
-			} else if bgHeld && concScanForbiddenSTWCalls[cn] {
+				return true
+			}
+			if bgHeld && concScanForbiddenSTWCalls[cn] {
 				errs = append(errs, fmt.Sprintf("%s calls %s while holding gcConcBgWorkers (before unconditional rtAtomicXadd32(&gcConcBgWorkers, -1))", fn.Name.Name, cn))
+			}
+			if len(ce.Args) >= 1 && isAddrOfIdent(ce.Args[0], "gcConcBgWorkers") {
+				if bgWorkersReadCalls[cn] {
+					return true
+				}
+				if allowCasClaim && isBgWorkersCasCall(ce) {
+					return true
+				}
+				errs = append(errs, fmt.Sprintf("%s performs unrecognized gcConcBgWorkers mutation via %s", fn.Name.Name, cn))
 			}
 			return true
 		})
@@ -176,10 +195,13 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 			switch s := st.(type) {
 			case *ast.ExprStmt:
 				if ce, ok := ast.Unparen(s.X).(*ast.CallExpr); ok && isBgWorkersDecCall(ce) {
+					if !bgHeld {
+						errs = append(errs, fmt.Sprintf("%s decrements gcConcBgWorkers without active claim (double/extra decrement)", fn.Name.Name))
+					}
 					bgHeld = false
 					continue
 				}
-				checkExprCalls(s.X, bgHeld)
+				checkExprCalls(s.X, bgHeld, false)
 			case *ast.BranchStmt:
 				if bgHeld {
 					errs = append(errs, fmt.Sprintf("%s executes %s while holding gcConcBgWorkers (may skip unconditional decrement)", fn.Name.Name, s.Tok))
@@ -187,7 +209,7 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 				return bgHeld, false
 			case *ast.ReturnStmt:
 				for _, r := range s.Results {
-					checkExprCalls(r, bgHeld)
+					checkExprCalls(r, bgHeld, false)
 				}
 				if bgHeld {
 					errs = append(errs, fmt.Sprintf("%s returns while holding gcConcBgWorkers without unconditional rtAtomicXadd32(&gcConcBgWorkers, -1)", fn.Name.Name))
@@ -207,13 +229,17 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 						bgHeld = h
 					}
 				}
-				checkExprCalls(s.Cond, bgHeld)
 				negClaim := exprNegatedBgWorkersClaim(s.Cond)
 				posClaim := exprPositiveBgWorkersClaim(s.Cond)
-				if exprContainsAnyBgWorkersCas(s.Cond) && !negClaim && !posClaim {
-					errs = append(errs, fmt.Sprintf("%s uses unsupported gcConcBgWorkers CAS condition form (trailing operand or non-+1 delta)", fn.Name.Name))
+				validClaim := negClaim || posClaim
+				checkExprCalls(s.Cond, bgHeld, validClaim)
+				if exprContainsAnyBgWorkersCas(s.Cond) && !validClaim {
+					errs = append(errs, fmt.Sprintf("%s uses unsupported gcConcBgWorkers CAS condition form (trailing operand or non-ident +1 delta)", fn.Name.Name))
 				}
-				if negClaim || posClaim {
+				if validClaim {
+					if bgHeld {
+						errs = append(errs, fmt.Sprintf("%s claims gcConcBgWorkers while already held (double claim)", fn.Name.Name))
+					}
 					sawClaim = true
 				}
 				bodyIn, elseIn := bgHeld, bgHeld
@@ -228,6 +254,9 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 					if negClaim && bodyRet {
 						bgHeld = true
 					} else if !bodyRet {
+						if bodyHeld != elseIn {
+							errs = append(errs, fmt.Sprintf("%s has disagreeing gcConcBgWorkers hold state across if branch join", fn.Name.Name))
+						}
 						bgHeld = elseIn || bodyHeld
 					} else {
 						bgHeld = elseIn
@@ -249,6 +278,9 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 				case elseRet:
 					bgHeld = bodyHeld
 				default:
+					if bodyHeld != elseHeld {
+						errs = append(errs, fmt.Sprintf("%s has disagreeing gcConcBgWorkers hold state across if/else branch join", fn.Name.Name))
+					}
 					bgHeld = bodyHeld || elseHeld
 				}
 			case *ast.ForStmt:
@@ -259,7 +291,7 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 						bgHeld = h
 					}
 				}
-				checkExprCalls(s.Cond, bgHeld)
+				checkExprCalls(s.Cond, bgHeld, false)
 				bodyHeld, _ := walkStmts(s.Body.List, bgHeld)
 				if s.Post != nil {
 					_, _ = walkStmts([]ast.Stmt{s.Post}, bodyHeld)
@@ -273,19 +305,25 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 						bgHeld = h
 					}
 				}
-				checkExprCalls(s.Tag, bgHeld)
-				hasDefault, allRet, anyFallHeld := false, true, false
+				checkExprCalls(s.Tag, bgHeld, false)
+				hasDefault, allRet := false, true
+				haveFall, firstFallHeld, anyFallHeld := false, false, false
 				for _, c := range s.Body.List {
 					cc := c.(*ast.CaseClause)
 					if len(cc.List) == 0 {
 						hasDefault = true
 					}
 					for _, e := range cc.List {
-						checkExprCalls(e, bgHeld)
+						checkExprCalls(e, bgHeld, false)
 					}
 					ch, cr := walkStmts(cc.Body, bgHeld)
 					if !cr {
 						allRet = false
+						if !haveFall {
+							haveFall, firstFallHeld = true, ch
+						} else if ch != firstFallHeld {
+							errs = append(errs, fmt.Sprintf("%s has disagreeing gcConcBgWorkers hold state across switch branch join", fn.Name.Name))
+						}
 						anyFallHeld = anyFallHeld || ch
 					}
 				}
@@ -293,16 +331,19 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 					return false, true
 				}
 				if !hasDefault {
+					if haveFall && bgHeld != firstFallHeld {
+						errs = append(errs, fmt.Sprintf("%s has disagreeing gcConcBgWorkers hold state across switch fallthrough join", fn.Name.Name))
+					}
 					anyFallHeld = anyFallHeld || bgHeld
 				}
 				bgHeld = anyFallHeld
 			case *ast.AssignStmt, *ast.DeclStmt, *ast.IncDecStmt, *ast.EmptyStmt, *ast.SendStmt:
-				checkExprCalls(st, bgHeld)
+				checkExprCalls(st, bgHeld, false)
 			default:
 				if bgHeld {
 					errs = append(errs, fmt.Sprintf("%s uses unsupported statement %T while holding gcConcBgWorkers", fn.Name.Name, st))
 				}
-				checkExprCalls(st, bgHeld)
+				checkExprCalls(st, bgHeld, false)
 			}
 		}
 		return bgHeld, false
@@ -320,9 +361,9 @@ func auditDedicatedMarkBgWorkersOrder(fn *ast.FuncDecl) []string {
 
 // TestConcurrentGCMarkAuditHelpersRejectBadPatterns verifies that the AST audit
 // helpers reject forbidden STW/termination calls (including parenthesized calls)
-// in gcConcScanSlice as well as pre-scan STW calls, wrong-sign/delta, trailing
-// CAS guard operands, unsupported statements, conditional/jump-bypassed, or
-// out-of-order gcConcBgWorkers decrements in gcWorkerRunDedicatedMark.
+// in gcConcScanSlice as well as pre-scan STW calls, disagreeing branch joins,
+// unbound CAS operands, closures, unrecognized mutations, unsupported
+// statements, and conditional/jump-bypassed/late gcConcBgWorkers decrements.
 func TestConcurrentGCMarkAuditHelpersRejectBadPatterns(t *testing.T) {
 	t.Parallel()
 	parseFunc := func(t *testing.T, body string) *ast.FuncDecl {
@@ -354,6 +395,7 @@ func TestConcurrentGCMarkAuditHelpersRejectBadPatterns(t *testing.T) {
 	t.Run("DedicatedMarkBgWorkersOrder", func(t *testing.T) {
 		good := parseFunc(t, `func gcWorkerRunDedicatedMark() bool {
 			if termWanted != 0 { gcConcTryMarkTerm(mp); return true }
+			cur := rtAtomicLoadRelaxed32(&gcConcBgWorkers)
 			if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 			scanned, wantTerm, hitSTW := gcConcScanSlice()
 			if scanned > 0 { x() }
@@ -367,90 +409,119 @@ func TestConcurrentGCMarkAuditHelpersRejectBadPatterns(t *testing.T) {
 		}
 
 		badCases := []struct {
-			name string
-			src  string
+			name    string
+			wantSub string
+			src     string
 		}{
-			{"DecrementBeforeScan", `func gcWorkerRunDedicatedMark() bool {
+			{"DecrementBeforeScan", "without holding gcConcBgWorkers", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				rtAtomicXadd32(&gcConcBgWorkers, -1)
 				_, _, _ = gcConcScanSlice()
 				return false
 			}`},
-			{"TrailingOperandAfterCas", `func gcWorkerRunDedicatedMark() bool {
+			{"DisagreeingIfBranchBeforeScan", "disagreeing gcConcBgWorkers hold state", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				if cond { rtAtomicXadd32(&gcConcBgWorkers, -1) }
+				_, _, _ = gcConcScanSlice()
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				return false
+			}`},
+			{"DisagreeingSwitchBranch", "disagreeing gcConcBgWorkers hold state", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				switch mode {
+				case 1:
+					rtAtomicXadd32(&gcConcBgWorkers, -1)
+				default:
+				}
+				_, _, _ = gcConcScanSlice()
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				return false
+			}`},
+			{"UnboundCasExpectedExpr", "unsupported gcConcBgWorkers CAS condition", `func gcWorkerRunDedicatedMark() bool {
+				if !rtAtomicCas32(&gcConcBgWorkers, load(), load()+1) { return false }
+				_, _, _ = gcConcScanSlice()
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				return false
+			}`},
+			{"ClosureHidesScan", "closure literal", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				_ = func() { gcConcScanSlice() }
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				return false
+			}`},
+			{"AssignedDecrementMutation", "unrecognized gcConcBgWorkers mutation", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				_, _, _ = gcConcScanSlice()
+				_ = rtAtomicXadd32(&gcConcBgWorkers, -1)
+				return false
+			}`},
+			{"StoreMutationRejected", "unrecognized gcConcBgWorkers mutation", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				_, _, _ = gcConcScanSlice()
+				rtAtomicStore32(&gcConcBgWorkers, 0)
+				return false
+			}`},
+			{"TrailingOperandAfterCas", "unsupported gcConcBgWorkers CAS condition", `func gcWorkerRunDedicatedMark() bool {
 				if !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) || gcConcTryMarkTerm(mp) { return false }
 				_, _, _ = gcConcScanSlice()
 				rtAtomicXadd32(&gcConcBgWorkers, -1)
 				return false
 			}`},
-			{"NoOpCasNotClaim", `func gcWorkerRunDedicatedMark() bool {
+			{"NoOpCasNotClaim", "unsupported gcConcBgWorkers CAS condition", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur) { return false }
 				_, _, _ = gcConcScanSlice()
 				rtAtomicXadd32(&gcConcBgWorkers, -1)
 				return false
 			}`},
-			{"WrongCasDelta", `func gcWorkerRunDedicatedMark() bool {
+			{"WrongCasDelta", "unsupported gcConcBgWorkers CAS condition", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+2) { return false }
 				_, _, _ = gcConcScanSlice()
 				rtAtomicXadd32(&gcConcBgWorkers, -1)
 				return false
 			}`},
-			{"UnsupportedRangeWhileHeld", `func gcWorkerRunDedicatedMark() bool {
+			{"UnsupportedRangeWhileHeld", "unsupported statement", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
-				for range items { gcSTWCheck() }
+				for range items {}
 				_, _, _ = gcConcScanSlice()
 				rtAtomicXadd32(&gcConcBgWorkers, -1)
 				return false
 			}`},
-			{"UnsupportedSelectWhileHeld", `func gcWorkerRunDedicatedMark() bool {
+			{"UnsupportedSelectWhileHeld", "unsupported statement", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				select { default: }
 				_, _, _ = gcConcScanSlice()
 				rtAtomicXadd32(&gcConcBgWorkers, -1)
 				return false
 			}`},
-			{"STWBetweenClaimAndScan", `func gcWorkerRunDedicatedMark() bool {
+			{"STWBetweenClaimAndScan", "while holding gcConcBgWorkers", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				gcSTWCheck()
 				_, _, _ = gcConcScanSlice()
 				rtAtomicXadd32(&gcConcBgWorkers, -1)
 				return false
 			}`},
-			{"ParenthesizedSTWBeforeDecrement", `func gcWorkerRunDedicatedMark() bool {
+			{"ParenthesizedSTWBeforeDecrement", "while holding gcConcBgWorkers", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				_, _, hitSTW := gcConcScanSlice()
 				if hitSTW { (gcSTWCheck)() }
 				rtAtomicXadd32(&gcConcBgWorkers, -1)
 				return false
 			}`},
-			{"WrongSignPlusOne", `func gcWorkerRunDedicatedMark() bool {
+			{"WrongSignPlusOne", "unrecognized gcConcBgWorkers mutation", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				_, _, hitSTW := gcConcScanSlice()
 				rtAtomicXadd32(&gcConcBgWorkers, +1)
 				if hitSTW { gcSTWCheck(); return true }
 				return false
 			}`},
-			{"UnsignedOne", `func gcWorkerRunDedicatedMark() bool {
-				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
-				_, _, hitSTW := gcConcScanSlice()
-				rtAtomicXadd32(&gcConcBgWorkers, 1)
-				if hitSTW { gcSTWCheck(); return true }
-				return false
-			}`},
-			{"ConditionalDecrement", `func gcWorkerRunDedicatedMark() bool {
+			{"ConditionalDecrement", "disagreeing gcConcBgWorkers hold state", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				scanned, _, hitSTW := gcConcScanSlice()
 				if scanned > 0 { rtAtomicXadd32(&gcConcBgWorkers, -1) }
 				if hitSTW { gcSTWCheck(); return true }
 				return false
 			}`},
-			{"OneBranchElseDecrement", `func gcWorkerRunDedicatedMark() bool {
-				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
-				scanned, _, hitSTW := gcConcScanSlice()
-				if scanned > 0 { rtAtomicXadd32(&gcConcBgWorkers, -1) } else { x() }
-				if hitSTW { gcSTWCheck(); return true }
-				return false
-			}`},
-			{"GotoSkipsDecrement", `func gcWorkerRunDedicatedMark() bool {
+			{"GotoSkipsDecrement", "executes goto", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				_, _, hitSTW := gcConcScanSlice()
 				if hitSTW { goto post }
@@ -458,7 +529,7 @@ func TestConcurrentGCMarkAuditHelpersRejectBadPatterns(t *testing.T) {
 			post:
 				return true
 			}`},
-			{"BreakSkipsDecrement", `func gcWorkerRunDedicatedMark() bool {
+			{"BreakSkipsDecrement", "executes break", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				for {
 					_, _, hitSTW := gcConcScanSlice()
@@ -468,10 +539,35 @@ func TestConcurrentGCMarkAuditHelpersRejectBadPatterns(t *testing.T) {
 				}
 				return true
 			}`},
-			{"EarlyReturnBeforeDecrement", `func gcWorkerRunDedicatedMark() bool {
+			{"EarlyReturnBeforeDecrement", "returns while holding gcConcBgWorkers", `func gcWorkerRunDedicatedMark() bool {
 				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
 				_, _, hitSTW := gcConcScanSlice()
 				if hitSTW { return true }
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				return false
+			}`},
+			{"DoubleDecrement", "without active claim", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				_, _, _ = gcConcScanSlice()
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				return false
+			}`},
+			{"ExtraDecrementOnHitSTW", "without active claim", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				_, _, hitSTW := gcConcScanSlice()
+				rtAtomicXadd32(&gcConcBgWorkers, -1)
+				if hitSTW {
+					rtAtomicXadd32(&gcConcBgWorkers, -1)
+					gcSTWCheck()
+					return true
+				}
+				return false
+			}`},
+			{"DoubleClaim", "while already held", `func gcWorkerRunDedicatedMark() bool {
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) { return false }
+				_, _, _ = gcConcScanSlice()
 				rtAtomicXadd32(&gcConcBgWorkers, -1)
 				return false
 			}`},
@@ -479,8 +575,13 @@ func TestConcurrentGCMarkAuditHelpersRejectBadPatterns(t *testing.T) {
 		for _, bc := range badCases {
 			t.Run(bc.name, func(t *testing.T) {
 				fn := parseFunc(t, bc.src)
-				if errs := auditDedicatedMarkBgWorkersOrder(fn); len(errs) == 0 {
-					t.Errorf("expected auditDedicatedMarkBgWorkersOrder to reject %s", bc.name)
+				errs := auditDedicatedMarkBgWorkersOrder(fn)
+				if len(errs) == 0 {
+					t.Fatalf("expected auditDedicatedMarkBgWorkersOrder to reject %s", bc.name)
+				}
+				joined := strings.Join(errs, "; ")
+				if !strings.Contains(joined, bc.wantSub) {
+					t.Errorf("%s errors = %q, want substring %q", bc.name, joined, bc.wantSub)
 				}
 			})
 		}
