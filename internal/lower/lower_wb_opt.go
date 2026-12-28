@@ -5,6 +5,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -100,11 +101,14 @@ func (fl *funcLowerer) isStaticNonHeapWithAllocs(v goir.Value, untouchedInitGlob
 		if dt.Kind() == goir.TypeInterface {
 			return fl.isStaticNonHeapWithAllocs(v.Arg(0), untouchedInitGlobals, staticAllocs, depth+1)
 		}
-		if dt.Size() == 0 || v.HasFlag(goir.FlagDStack) {
+		if dt.Size() == 0 {
 			return true
 		}
 		if goir.IsDirectIface(dt) {
 			return fl.isStaticNonHeapWithAllocs(v.Arg(0), untouchedInitGlobals, staticAllocs, depth+1)
+		}
+		if v.HasFlag(goir.FlagDStack) {
+			return true
 		}
 		return false
 	case goir.OpLoad:
@@ -226,7 +230,19 @@ func (fl *funcLowerer) isPureNoSafepointBeforeWB(w goir.Value) bool {
 		if !dt.Valid() {
 			return false
 		}
-		return dt.Kind() == goir.TypeInterface || dt.Size() == 0 || goir.IsDirectIface(dt) || w.HasFlag(goir.FlagDStack)
+		var dstT goir.Type
+		if resTypes := fl.dataResultTypes(w); len(resTypes) > 0 {
+			dstT = resTypes[0]
+		}
+		if dt.Kind() == goir.TypeInterface {
+			return !dstT.Valid() || dstT.Kind() != goir.TypeInterface || dstT.IsEmptyInterface() || dt.Identical(dstT)
+		}
+		if dstT.Valid() && dstT.Kind() == goir.TypeInterface && !dstT.IsEmptyInterface() {
+			if !fl.pl.seenGlobals[reflectdata.ITabSymbol(dstT, dt)] {
+				return false
+			}
+		}
+		return dt.Size() == 0 || goir.IsDirectIface(dt) || w.HasFlag(goir.FlagDStack)
 	case goir.OpConvert:
 		if w.NumArgs() == 0 {
 			return false

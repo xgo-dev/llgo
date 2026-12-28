@@ -274,9 +274,7 @@ func (e *emitter) prescanModule() error {
 			})
 		}
 	}
-	// Pre-populate type strings and detect auto-declared direct calls so variadic
-	// undeclared calls are known before emitting any function body. Also estimate
-	// textual IR size and pre-size e.out to minimize strings.Builder reallocations.
+	// Pre-populate type strings, auto-declared calls, and initial buffer size.
 	for i := 0; i < e.cgu.NumTypes(); i++ {
 		if _, err := e.llvmType(lir.TypeID(i)); err != nil {
 			return err
@@ -328,6 +326,7 @@ func (e *emitter) prescanModule() error {
 			bid++
 		}
 	}
+	e.prescanGlobalFuncRelocs()
 	if estBytes > 0 {
 		e.out.Grow(int(estBytes))
 	}

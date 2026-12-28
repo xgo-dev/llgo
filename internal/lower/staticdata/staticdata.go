@@ -40,7 +40,7 @@ func NewFuncValGlobal(sym, targetSym string, ptrMemT lir.TypeID, wordSize int64)
 		UnnamedAddr: true,
 		Align:       int32(wordSize),
 		Data:        make([]byte, wordSize),
-		Relocs:      []lir.Reloc{{Offset: 0, Sym: targetSym, Kind: lir.RelocAbsPtr}},
+		Relocs:      []lir.Reloc{{Offset: 0, Sym: targetSym, Kind: lir.RelocAbsFuncPtr}},
 	}
 }
 
@@ -448,12 +448,12 @@ func (b *builder) lowerInitTask(skipInit bool, prunedStmts []uint32) error {
 	tm := b.ensureTypes()
 	n := int64(len(retained))
 	taskSize := 8 + n*b.wordSize
-	taskT := tm.InternStructType(taskSize, tm.WordAlign, false, tm.I32T, tm.I32T, tm.InternArrayType(tm.GoPtrMemT, n))
+	taskT := tm.InternStructType(taskSize, tm.GoPtrAlign, false, tm.I32T, tm.I32T, tm.InternArrayType(tm.GoPtrMemT, n))
 	data := make([]byte, taskSize)
 	binary.LittleEndian.PutUint32(data[4:8], uint32(len(retained)))
 	relocs := make([]lir.Reloc, len(retained))
 	for i, sym := range retained {
-		relocs[i] = lir.Reloc{Offset: 8 + int64(i)*b.wordSize, Sym: sym, Kind: lir.RelocAbsPtr}
+		relocs[i] = lir.Reloc{Offset: 8 + int64(i)*b.wordSize, Sym: sym, Kind: lir.RelocAbsFuncPtr}
 	}
 	taskSym := b.pkg.PkgPath() + "..inittask"
 	if b.seenSyms[taskSym] {
@@ -461,6 +461,6 @@ func (b *builder) lowerInitTask(skipInit bool, prunedStmts []uint32) error {
 	}
 	return b.addGlobal(lir.Global{
 		Sym: taskSym, TypeID: taskT,
-		Linkage: lir.LinkExternal, Vis: b.symVis(), Align: int32(tm.WordAlign), Data: data, Relocs: relocs,
+		Linkage: lir.LinkExternal, Vis: b.symVis(), Align: int32(tm.GoPtrAlign), Data: data, Relocs: relocs,
 	})
 }

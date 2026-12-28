@@ -584,6 +584,15 @@ func ClassifyVariadicArgWithRegistry(reg *Registry, t Target, cc lir.CallConv, c
 	pt := cgu.Type(tid)
 	switch pt.Kind() {
 	case lir.PhysF32:
+		// On AVR, C double is 32-bit IEEE float (matching Clang default AVR ABI).
+		if t.Family == FamilyAVR {
+			return ParamPlan{
+				LIRParamIdx: -1,
+				Kind:        PassDirect,
+				Size:        4,
+				Align:       1,
+			}, nil
+		}
 		// Fallback ISO C default promotion if an unpromoted f32 reaches Stage 7.
 		return ParamPlan{
 			LIRParamIdx: -1,
@@ -593,6 +602,16 @@ func ClassifyVariadicArgWithRegistry(reg *Registry, t Target, cc lir.CallConv, c
 			PromotedTo:  CoerceF64,
 		}, nil
 	case lir.PhysI1:
+		if t.Family == FamilyAVR {
+			return ParamPlan{
+				LIRParamIdx: -1,
+				Kind:        PassDirect,
+				Ext:         clf.ScalarExt(t, lir.PhysI16, lir.SignUnsigned),
+				Size:        2,
+				Align:       1,
+				PromotedTo:  CoerceI16,
+			}, nil
+		}
 		return ParamPlan{
 			LIRParamIdx: -1,
 			Kind:        PassDirect,

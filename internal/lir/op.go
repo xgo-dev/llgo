@@ -277,8 +277,9 @@ const (
 
 // Relocation kinds stored in Reloc.Kind.
 const (
-	RelocAbsPtr uint8 = 1
-	RelocRel32  uint8 = 2
+	RelocAbsPtr     uint8 = 1
+	RelocRel32      uint8 = 2
+	RelocAbsFuncPtr uint8 = 3 // Absolute code-address pointer to a function symbol (addrspace(1) on AVR)
 )
 
 // BlockKind classifies physical basic-block terminators (mirroring cmd/compile/internal/ssa.BlockKind).

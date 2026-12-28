@@ -420,14 +420,84 @@ func (avrClassifier) ClassifyReturn(_ Target, ty Type) RetPlan {
 
 func (avrClassifier) NewState(_ Target, _ bool) CallState { return nil }
 
+func avrFieldCoerce(ty Type) CoerceType {
+	switch ty.Kind {
+	case KindInt:
+		return CoerceInt(ty.Size)
+	case KindFloat:
+		if ty.PhysKind == lir.PhysF32 {
+			return CoerceType{Kind: CoerceF32}
+		}
+		return CoerceType{Kind: CoerceF64}
+	case KindPtr:
+		return CoerceType{Kind: CoercePtr}
+	case KindArray:
+		if ty.Elem != nil && ty.Length > 0 {
+			switch ty.Elem.Kind {
+			case KindInt:
+				return CoerceArrayOf(CoerceInt(ty.Elem.Size).Kind, ty.Length)
+			case KindFloat:
+				if ty.Elem.PhysKind == lir.PhysF32 {
+					return CoerceArrayOf(CoerceF32, ty.Length)
+				}
+				return CoerceArrayOf(CoerceF64, ty.Length)
+			case KindPtr:
+				return CoerceArrayOf(CoercePtr, ty.Length)
+			}
+		}
+		return CoerceArrayOf(CoerceI8, ty.Size)
+	case KindStruct:
+		if len(ty.Fields) == 1 && ty.Fields[0].Offset == 0 && ty.Fields[0].Type.Size == ty.Size {
+			return avrFieldCoerce(ty.Fields[0].Type)
+		}
+		if len(ty.Fields) > 1 {
+			first := avrFieldCoerce(ty.Fields[0].Type)
+			if first.Kind != CoerceArray {
+				same := true
+				elemSz := ty.Fields[0].Type.Size
+				for i, f := range ty.Fields {
+					if f.Offset != int64(i)*elemSz || avrFieldCoerce(f.Type) != first {
+						same = false
+						break
+					}
+				}
+				if same && int64(len(ty.Fields))*elemSz == ty.Size {
+					return CoerceArrayOf(first.Kind, int64(len(ty.Fields)))
+				}
+			}
+		}
+		return CoerceArrayOf(CoerceI8, ty.Size)
+	default:
+		return CoerceArrayOf(CoerceI8, ty.Size)
+	}
+}
+
 func (avrClassifier) ClassifyParam(_ Target, ty Type, _ CallState) ParamPlan {
 	base := ParamPlan{Size: ty.Size, Align: max(ty.Align, 1)}
-	if ty.Size <= 8 {
+	// Clang's AVR ABI (DefaultABIInfo) never emits byval and has no 8-byte
+	// parameter cutoff: top-level struct fields are expanded one level and
+	// arrays are passed directly as [N x elem].
+	if ty.Kind == KindStruct && len(ty.Fields) > 0 {
+		tys := make([]CoerceType, 0, len(ty.Fields))
+		offs := make([]int64, 0, len(ty.Fields))
+		for _, f := range ty.Fields {
+			if f.Type.Size == 0 {
+				continue
+			}
+			tys = append(tys, avrFieldCoerce(f.Type))
+			offs = append(offs, f.Offset)
+		}
+		if len(tys) == 0 {
+			base.Kind = PassIgnore
+			return base
+		}
 		base.Kind = PassCoerce
-		base.CoerceTypes = []CoerceType{avrSmallCoerce(ty.Size)}
-		base.CoerceOffsets = []int64{0}
+		base.CoerceTypes = tys
+		base.CoerceOffsets = offs
 		return base
 	}
-	base.Kind = PassByVal
+	base.Kind = PassCoerce
+	base.CoerceTypes = []CoerceType{avrFieldCoerce(ty)}
+	base.CoerceOffsets = []int64{0}
 	return base
 }

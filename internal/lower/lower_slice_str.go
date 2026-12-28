@@ -596,8 +596,12 @@ func (fl *funcLowerer) lowerUnsafeLenCheck(v goir.Value, ptrVal ssa.ValueID, ele
 		return l
 	}
 
-	// 3. Check mem = len * elemSz <= -uintptr(ptr) without overflow.
-	negPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", zeroW, pInt)
+	// 3. Check mem = len * elemSz <= addrSpaceLimit - uintptr(ptr) without overflow.
+	limitW := zeroW
+	if fl.tl.addrSize < fl.tl.wordSize {
+		limitW = fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, int64(1)<<uint(fl.tl.addrSize*8), "")
+	}
+	negPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", limitW, pInt)
 	if elemSz == 1 {
 		overAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", l, negPtr)
 		fl.emitPanicGuard(overAddr, panicLenSym, v)

@@ -51,7 +51,7 @@ func TestIsDirectIfaceAggregatesAndDirectThunk(t *testing.T) {
 		{"[0]*byte", tArr0Ptr, false},
 		{"[2]*byte", tArr2Ptr, false},
 		{"struct{P *byte}", tStructPtr, true},
-		{"struct{_ [0]int; X [1]*byte}", tStructLeadZero, true},
+		{"struct{_ [0]int; X [1]*byte}", tStructLeadZero, false},
 		{"struct{P *byte; _ [0]int}", tStructTrailZero, false},
 		{"struct{P *byte; N int}", tStructTwoWords, false},
 		{"GoFunc", tGoFunc, true},
@@ -64,14 +64,16 @@ func TestIsDirectIfaceAggregatesAndDirectThunk(t *testing.T) {
 	}
 
 	// Verify a value-receiver method on a direct-iface aggregate emits
-	// DirectThunkSymbol with no nil-receiver panicwrap check, and closed-world
-	// typelinks retain named function types for reflectcall lookup.
+	// DirectThunkSymbol (rtti.thunk.<method>) with no nil-receiver panicwrap
+	// check, while boxing *OnePtr emits PtrDirectThunkSymbol with nil check +
+	// tail call, and closed-world typelinks retain named function types.
 	_ = pkg.AddInterfaceType("main.Getter", []goir.MethodDesc{
 		{Name: "Get", SigID: pkg.AddFuncType(nil, []goir.TypeID{tInt}, directive.CallConvGo, false)},
 	})
+	_ = pkg.AddPointerType(tStructPtr)
 
-	mSig := pkg.AddFuncType([]goir.TypeID{tStructLeadZero}, []goir.TypeID{tInt}, directive.CallConvGo, false)
-	fb := pkg.NewFuncBuilder("(main.LeadZeroOnePtr).Get", mSig)
+	mSig := pkg.AddFuncType([]goir.TypeID{tStructPtr}, []goir.TypeID{tInt}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("(main.OnePtr).Get", mSig)
 	b0 := fb.AddBlock()
 	c0 := fb.AddConstInt(b0, tInt, 1)
 	fb.SetBlock(b0, goir.Ret(c0))
@@ -91,7 +93,10 @@ func TestIsDirectIfaceAggregatesAndDirectThunk(t *testing.T) {
 		t.Fatalf("cgu.Verify: %v", err)
 	}
 
-	dthunkSym := reflectdata.DirectThunkSymbol("(main.LeadZeroOnePtr).Get")
+	dthunkSym := reflectdata.DirectThunkSymbol("(main.OnePtr).Get")
+	if dthunkSym != reflectdata.ThunkSymbol("(main.OnePtr).Get") {
+		t.Fatalf("DirectThunkSymbol = %q, want %q for recover() transparency", dthunkSym, reflectdata.ThunkSymbol("(main.OnePtr).Get"))
+	}
 	dthunk := cgu.Func(dthunkSym)
 	if dthunk == nil {
 		t.Fatalf("expected direct-iface thunk %q in CGU", dthunkSym)
@@ -100,6 +105,23 @@ func TestIsDirectIfaceAggregatesAndDirectThunk(t *testing.T) {
 		if sym == "runtime.rtPanicWrap" {
 			t.Fatalf("direct-iface value-receiver thunk must not call runtime.rtPanicWrap")
 		}
+	}
+	pthunkSym := reflectdata.PtrDirectThunkSymbol("(main.OnePtr).Get")
+	pthunk := cgu.Func(pthunkSym)
+	if pthunk == nil {
+		t.Fatalf("expected pointer-to-direct-iface thunk %q in CGU", pthunkSym)
+	}
+	hasPanicWrap, hasTailToDirect := false, false
+	for _, sym := range collectFuncCallSyms(pthunk) {
+		if sym == "runtime.rtPanicWrap" {
+			hasPanicWrap = true
+		}
+		if sym == dthunkSym {
+			hasTailToDirect = true
+		}
+	}
+	if !hasPanicWrap || !hasTailToDirect {
+		t.Fatalf("%s must check nil (hasPanicWrap=%v) and forward to %s (hasTailToDirect=%v)", pthunkSym, hasPanicWrap, dthunkSym, hasTailToDirect)
 	}
 
 	// Check ABI descriptor direct-iface bit: TFlag (offset 20) on Go 1.26+, Kind_ (offset 23) on Go 1.25.
@@ -124,7 +146,8 @@ func TestIsDirectIfaceAggregatesAndDirectThunk(t *testing.T) {
 		}
 	}
 	checkDirectFlag(cgu, 20, tArr1Ptr, true)
-	checkDirectFlag(cgu, 20, tStructLeadZero, true)
+	checkDirectFlag(cgu, 20, tStructPtr, true)
+	checkDirectFlag(cgu, 20, tStructLeadZero, false)
 	checkDirectFlag(cgu, 20, tStructTrailZero, false)
 
 	cgu125 := lir.NewCGU("main", 8)
@@ -132,7 +155,8 @@ func TestIsDirectIfaceAggregatesAndDirectThunk(t *testing.T) {
 		t.Fatalf("reflectdata.Lower go1.25: %v", err)
 	}
 	checkDirectFlag(cgu125, 23, tArr1Ptr, true)
-	checkDirectFlag(cgu125, 23, tStructLeadZero, true)
+	checkDirectFlag(cgu125, 23, tStructPtr, true)
+	checkDirectFlag(cgu125, 23, tStructLeadZero, false)
 	checkDirectFlag(cgu125, 23, tStructTrailZero, false)
 
 	// Closed-world typelinks must retain named TypeFunc descriptors (GoFn and CFn).

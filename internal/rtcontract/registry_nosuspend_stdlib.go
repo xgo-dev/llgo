@@ -3,8 +3,17 @@ package rtcontract
 // Closed-world contracts for non-suspending runtime and stdlib-linkname functions (part 4).
 func init() {
 	registerRuntimeGroup(
+		ContractProfile{Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay},
+		"runtime.linuxCallCred1",
+		"runtime.linuxCallCred2",
+		"runtime.linuxCallCred3",
+		"runtime.linuxCallCredGroups",
+		"runtime.linuxCredErrno",
+		"runtime.rtExitSyscallIfNotExited",
+	)
+	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Boundary: BoundaryNoSplit},
-		"runtime.linuxCredResult",
+		"runtime.rtReflectFuncConvMismatch",
 		"runtime.rtRestoreLibcErrno",
 		"runtime.rtSaveLibcErrno",
 		"runtime.rtSynctestIsInBubble",

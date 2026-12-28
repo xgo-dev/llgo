@@ -41,6 +41,7 @@ type targetSizes struct {
 	physPtrSize  int64
 	maxAlign     int64
 	wordAlign    int64
+	goPtrAlign   int64
 	physPtrAlign int64
 	hostI64Align int64
 	callConvs    map[typeKey]directive.CallConv
@@ -128,6 +129,7 @@ func newTargetSizes(
 		physPtrSize:  physPtrSize,
 		maxAlign:     maxAlign,
 		wordAlign:    wordAlign,
+		goPtrAlign:   wordSize,
 		physPtrAlign: physPtrAlign,
 		hostI64Align: hostI64Align,
 		callConvs:    maps.Clone(callConvs),
@@ -145,6 +147,7 @@ func (s *targetSizes) freeze(finalCallConvs map[typeKey]directive.CallConv) *tar
 		physPtrSize:  s.physPtrSize,
 		maxAlign:     s.maxAlign,
 		wordAlign:    s.wordAlign,
+		goPtrAlign:   s.goPtrAlign,
 		physPtrAlign: s.physPtrAlign,
 		hostI64Align: s.hostI64Align,
 		callConvs:    maps.Clone(finalCallConvs),
@@ -470,14 +473,17 @@ func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Typ
 		return s.structLayout(t, seen, cyclic).Align
 
 	case *gotypes.Slice, *gotypes.Interface:
-		return max(s.wordAlign, 1)
+		return max(s.goPtrAlign, 1)
 
 	case *gotypes.Basic:
 		if t.Info()&gotypes.IsString != 0 {
-			return max(s.wordAlign, 1)
+			return max(s.goPtrAlign, 1)
 		}
 		k := t.Kind()
-		if k == gotypes.Int || k == gotypes.Uint || k == gotypes.Uintptr || k == gotypes.UnsafePointer {
+		if k == gotypes.UnsafePointer {
+			return max(s.goPtrAlign, 1)
+		}
+		if k == gotypes.Int || k == gotypes.Uint || k == gotypes.Uintptr {
 			return max(s.wordAlign, 1)
 		}
 		a := s.sizeof(u, seen, cyclic)
@@ -497,10 +503,10 @@ func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Typ
 		return a
 
 	case *gotypes.Signature:
-		return max(s.wordAlign, 1)
+		return max(s.goPtrAlign, 1)
 
 	case *gotypes.Pointer, *gotypes.Map, *gotypes.Chan:
-		return max(s.wordAlign, 1)
+		return max(s.goPtrAlign, 1)
 
 	default:
 		return 1

@@ -46,13 +46,21 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 		return nil, err
 	}
 
+	isAVR := strings.HasPrefix(strings.ToLower(rt.triple), "avr")
+	if isAVR && optFlag == "-O0" {
+		// LLVM's AVR RegAllocFast (-O0) exhausts AVR's 3 pointer pairs (X/Y/Z)
+		// on standard Go indirect funcval/interface calls; use -O1 so LLVM's
+		// greedy register allocator handles double-indirection icalls cleanly.
+		optFlag = "-O1"
+	}
+
 	args := []string{
 		"-x", "ir",
 		optFlag,
 		"-target", rt.triple,
 		"-Wno-override-module",
 	}
-	if strings.HasPrefix(strings.ToLower(rt.triple), "avr") && rt.cpu != "" && rt.cpu != "generic" {
+	if isAVR && rt.cpu != "" && rt.cpu != "generic" {
 		args = append(args, "-mmcu="+rt.cpu)
 	}
 

@@ -245,6 +245,16 @@ func (p *Package) maxAlign() int64 {
 	return ws
 }
 
+// ptrAlign returns the alignment of Go pointer-bearing storage slots (*T,
+// unsafe.Pointer, string, slice, interface, map, chan, Go funcval). Keeping
+// Go pointer slots aligned to wordSize ensures every pointer field lands at an
+// exact word boundary for goir.VisitPtrWords and GC pointer bitmaps, even on
+// AVR where scalar alignment (maxAlign) is 1 byte.
+func (p *Package) ptrAlign() int64 {
+	ws, _ := p.layoutWidths()
+	return ws
+}
+
 func (p *Package) PkgPath() string { return p.pkgPath }
 
 // SetPkgShortName records a declared Go package name for pkgPath when it

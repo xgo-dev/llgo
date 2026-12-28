@@ -148,6 +148,9 @@ func resolveTriple(spec *target.Spec, addrSize int64) (string, error) {
 		goarch = strings.ToLower(strings.TrimSpace(spec.GOARCH))
 	}
 	if goos == "" && goarch == "" {
+		if addrSize == 2 {
+			return "avr", nil
+		}
 		hostPtr := int64(^uintptr(0)>>63)*4 + 4
 		if hostPtr == addrSize {
 			hostSpec := &target.Spec{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}

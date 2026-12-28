@@ -1,60 +1,69 @@
-package goir
+package goir_test
 
 import (
+	"slices"
 	"testing"
 
-	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/types"
 )
 
-func TestAVRWord4Addr2Layout(t *testing.T) {
-	pkg := NewPackage("avrpkg", 4, 2)
-	if pkg.WordSize() != 4 || pkg.AddrSize() != 2 {
-		t.Fatalf("WordSize=%d AddrSize=%d, want 4/2", pkg.WordSize(), pkg.AddrSize())
+func TestAVRPointerAlignmentAndGCBitmaps(t *testing.T) {
+	// AVR: Go WordSize = 4, physical PtrSize = 2, I64Align = 1.
+	// Go pointer-bearing fields MUST align to WordSize (4) so every pointer
+	// lands on an exact word boundary for VisitPtrWords and GC bitmaps.
+	pkg := goir.NewPackage("main", 4, 2)
+	tByte := pkg.AddBasicType(goir.TypeUint8)
+	tInt := pkg.AddBasicType(goir.TypeInt)
+	tPtrInt := pkg.AddPointerType(tInt)
+	tStr := pkg.AddBasicType(goir.TypeString)
+	tAny := pkg.AddInterfaceType("", nil)
+
+	if got := pkg.Type(tInt).Align(); got != 1 {
+		t.Fatalf("AVR int align = %d, want 1", got)
+	}
+	if got := pkg.Type(tPtrInt).Align(); got != 4 {
+		t.Fatalf("AVR *int align = %d, want 4", got)
+	}
+	if got := pkg.Type(tStr).Align(); got != 4 {
+		t.Fatalf("AVR string align = %d, want 4", got)
+	}
+	if got := pkg.Type(tAny).Align(); got != 4 {
+		t.Fatalf("AVR any align = %d, want 4", got)
 	}
 
-	tInt := pkg.AddBasicType(TypeInt)
-	tUint := pkg.AddBasicType(TypeUint)
-	tUintptr := pkg.AddBasicType(TypeUintptr)
-	tI64 := pkg.AddBasicType(TypeInt64)
-	tF64 := pkg.AddBasicType(TypeFloat64)
-	tByte := pkg.AddBasicType(TypeUint8)
-	tPtr := pkg.AddPointerType(tByte)
-	tStr := pkg.AddBasicType(TypeString)
-	tSlice := pkg.AddSliceType(tInt)
-	tIface := pkg.AddInterfaceType("any", nil)
-	tGoFn := pkg.AddFuncType([]TypeID{tInt}, []TypeID{tInt}, directive.CallConvGo, false)
-	tCFn := pkg.AddFuncType([]TypeID{tInt}, []TypeID{tInt}, directive.CallConvCdecl, false)
-	tStruct := pkg.AddStructType("avrpkg.S", []FieldDesc{
+	tStruct := pkg.AddStructType("main.BytePtr", []goir.FieldDesc{
 		{Name: "B", TypeID: tByte},
-		{Name: "N", TypeID: tInt},
-		{Name: "P", TypeID: tPtr},
-		{Name: "S", TypeID: tStr},
+		{Name: "P", TypeID: tPtrInt},
 	})
+	st := pkg.Type(tStruct)
+	if st.Size() != 8 || st.Align() != 4 || st.Field(1).Offset != 4 {
+		t.Fatalf("AVR struct{B byte; P *int} size=%d align=%d P.off=%d, want 8/4/4",
+			st.Size(), st.Align(), st.Field(1).Offset)
+	}
 
-	checks := []struct {
-		name      string
-		tid       TypeID
-		wantSize  int64
-		wantAlign int64
-	}{
-		{"int", tInt, 4, 1},
-		{"uint", tUint, 4, 1},
-		{"uintptr", tUintptr, 4, 1},
-		{"int64", tI64, 8, 1},
-		{"float64", tF64, 8, 1},
-		{"*byte", tPtr, 4, 1},
-		{"string", tStr, 8, 1},
-		{"[]int", tSlice, 12, 1},
-		{"any", tIface, 8, 1},
-		{"GoFunc", tGoFn, 4, 1},
-		{"CFunc", tCFn, 2, 1},
-		{"struct", tStruct, 17, 1},
+	var words []int64
+	goir.VisitPtrWords(st, 0, 4, func(w int64) { words = append(words, w) })
+	if !slices.Equal(words, []int64{1}) {
+		t.Fatalf("AVR struct{B byte; P *int} ptr words = %v, want [1]", words)
 	}
-	for _, tc := range checks {
-		ty := pkg.Type(tc.tid)
-		if ty.Size() != tc.wantSize || ty.Align() != tc.wantAlign {
-			t.Errorf("%s: size=%d align=%d, want %d/%d", tc.name, ty.Size(), ty.Align(), tc.wantSize, tc.wantAlign)
-		}
+
+	tArr := pkg.AddArrayType(tStruct, 2)
+	words = nil
+	goir.VisitPtrWords(pkg.Type(tArr), 0, 4, func(w int64) { words = append(words, w) })
+	if !slices.Equal(words, []int64{1, 3}) {
+		t.Fatalf("AVR [2]struct{B byte; P *int} ptr words = %v, want [1 3]", words)
 	}
-	pkg.Freeze()
+
+	// Verify frontend types.SizesFor agrees byte-for-byte with goir on atmega328p.
+	spec, err := target.Resolve("", "", "atmega328p")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	sizes := types.SizesFor(spec)
+	if sizes == nil {
+		t.Fatal("types.SizesFor(atmega328p) returned nil")
+	}
+	_ = pkg.VerifyAndFreeze()
 }

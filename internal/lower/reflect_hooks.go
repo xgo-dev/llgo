@@ -1,0 +1,87 @@
+package lower
+
+import (
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+// emitReflectEntryHook injects target-ABI guards into unmodified GOROOT
+// reflect functions so native //llgo:cdecl / //llgo:stdcall function pointer
+// descriptors (PtrBytes == 0) cannot be treated as identical/assignable to Go
+// closure funcvals (PtrBytes > 0) by reflect.Type.AssignableTo / Value.Set.
+func (fl *funcLowerer) emitReflectEntryHook(gb goir.Block) {
+	if fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.haveIdenticalUnderlyingType" {
+		return
+	}
+	if fl.pl.opts.Target != nil && fl.pl.opts.Target.IsBareMetal() {
+		return
+	}
+	if fl.lsig.hasSRet || len(fl.lsig.sig.Results) != 1 || fl.lsig.sig.Results[0] != fl.tl.i1T {
+		return
+	}
+	lhs, rhs, ok := fl.findTwoGoParamLIRs(gb)
+	if !ok {
+		return
+	}
+	mismatch := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, 0, "runtime.rtReflectFuncConvMismatch", lhs, rhs)
+	fl.lirFn.Value(mismatch).AddFlags(lir.FlagNoUnwind)
+	bReject := fl.lirFn.AddBlock()
+	bCont := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{mismatch}, []ssa.BlockID{bReject, bCont})
+	falseV := fl.lirFn.AddValue(bReject, lir.OpConstInt, fl.tl.i1T, 0, "")
+	fl.lirFn.SetBlock(bReject, lir.BlockRet, []ssa.ValueID{falseV}, nil)
+	fl.curBlk = bCont
+}
+
+// emitReflectRetHook records the exact (frametype -> *abi.FuncType) mapping at
+// every return of unmodified GOROOT reflect.funcLayout so runtime.reflectcall
+// resolves the callee's exact descriptor identity rather than matching display
+// names across packages.
+func (fl *funcLowerer) emitReflectRetHook(gb goir.Block) {
+	if fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.funcLayout" {
+		return
+	}
+	if fl.pl.opts.Target != nil && fl.pl.opts.Target.IsBareMetal() {
+		return
+	}
+	if gb.NumControls() < 1 {
+		return
+	}
+	ftParam, ok := fl.findGoParamLIR(fl.goFn.BlockAt(0), 0)
+	if !ok {
+		return
+	}
+	frameType := fl.getVal(gb.Control(0))
+	if frameType == ssa.NoValue {
+		return
+	}
+	cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.rtRecordReflectFuncLayout", frameType, ftParam)
+	keepAlives := make([]ssa.ValueID, 0, gb.NumControls()+1)
+	keepAlives = append(keepAlives, ftParam)
+	for i := range gb.NumControls() {
+		if rv := fl.getVal(gb.Control(i)); rv != ssa.NoValue {
+			keepAlives = append(keepAlives, rv)
+		}
+	}
+	fl.markSafepoint(cid, keepAlives)
+	fl.wrapDeferInvokeIfNeeded(cid)
+}
+
+func (fl *funcLowerer) findGoParamLIR(gb0 goir.Block, idx int) (ssa.ValueID, bool) {
+	for vi := range gb0.NumValues() {
+		v := gb0.Value(vi)
+		if v.Op() == goir.OpParam && int(v.AuxInt()) == idx {
+			if lid, ok := fl.valMap[v.ID()]; ok && lid != ssa.NoValue {
+				return lid, true
+			}
+		}
+	}
+	return ssa.NoValue, false
+}
+
+func (fl *funcLowerer) findTwoGoParamLIRs(gb0 goir.Block) (ssa.ValueID, ssa.ValueID, bool) {
+	lhs, ok0 := fl.findGoParamLIR(gb0, 0)
+	rhs, ok1 := fl.findGoParamLIR(gb0, 1)
+	return lhs, rhs, ok0 && ok1
+}

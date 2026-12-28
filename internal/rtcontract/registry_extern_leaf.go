@@ -90,6 +90,10 @@ func init() {
 		"pthread_setspecific",
 		"raise",
 		"sched_yield",
+		"sysconf",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemPure, Boundary: BoundaryExternC | BoundaryNoTLS},
 		"setegid",
 		"seteuid",
 		"setgid",
@@ -98,7 +102,10 @@ func init() {
 		"setresuid",
 		"setreuid",
 		"setuid",
-		"sysconf",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Escape: EscapeNoEscape, Panic: PanicMay, MemEffect: MemPure, Boundary: BoundaryExternC | BoundaryNoTLS},
+		"setgroups",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemPure, Boundary: BoundaryExternC | BoundaryNonBlocking | BoundaryNonBlockingExempt | BoundaryNoTLS},
@@ -128,7 +135,6 @@ func init() {
 		"GetProcAddress",
 		"GetSystemDirectoryA",
 		"GetSystemInfo",
-		"setgroups",
 		"GetSystemTimeAsFileTime",
 		"GetThreadContext",
 		"LoadLibraryExW",

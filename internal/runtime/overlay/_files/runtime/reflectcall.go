@@ -24,6 +24,7 @@ const (
 type rtReflectSigInfo struct {
 	ftyp          *rtABIFuncType
 	isMethod      bool
+	nativeC       bool
 	sigParsed     bool
 	argIntWords   int
 	argFloatWords int
@@ -60,8 +61,13 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 		// Native //llgo:cdecl / //llgo:stdcall function descriptors have
 		// PtrBytes == 0 (non-direct-iface), so unmodified GOROOT reflect.Value.call
 		// dereferences the slot and passes the raw C code pointer as fn rather
-		// than a *rtFuncVal. Wrap it in a stack-local rtFuncVal so
-		// rtReflectCallDispatch invokes the code pointer directly.
+		// than a *rtFuncVal. Validate platform C ABI compatibility and fail
+		// closed on mismatched aggregate shapes before dispatch.
+		nativeShape, ok := rtReflectPlanNativeC(&info)
+		if !ok {
+			gopanic(plainError("runtime.reflectcall: unsupported native C ABI signature for reflection call"))
+		}
+		shape = nativeShape
 		nativeFV.fn = uintptr(fn)
 		fn = unsafe.Pointer(&nativeFV)
 		entersyscall()
@@ -368,14 +374,22 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 		return rtReflectSigInfo{}
 	}
 	s := rtTypeName((*rtABIType)(unsafe.Pointer(stackArgsType)))
+	var isMethod bool
+	if rtStrHasPrefix(s, "methodargs(") {
+		isMethod = true
+	}
+	// Resolve exact *rtABIFuncType recorded by reflect.funcLayout first so
+	// named function types across packages with identical short package names
+	// (including //llgo:cdecl vs Go funcs) never collide by display name.
+	if ftyp := rtLookupReflectFuncLayout(stackArgsType); ftyp != nil {
+		return rtReflectPopulateFromFuncType(ftyp, isMethod)
+	}
 	if len(s) == 0 {
 		return rtReflectSigInfo{}
 	}
-	var isMethod bool
 	if rtStrHasPrefix(s, "funcargs(") && s[len(s)-1] == ')' {
 		s = s[len("funcargs(") : len(s)-1]
-	} else if rtStrHasPrefix(s, "methodargs(") && s[len(s)-1] == ')' {
-		isMethod = true
+	} else if isMethod && s[len(s)-1] == ')' {
 		idx := rtFindMatchingClose(s, len("methodargs(")-1, '(', ')')
 		if idx < 0 || idx+2 >= len(s) || s[idx+1] != '(' {
 			return rtReflectSigInfo{}
@@ -386,43 +400,6 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 	}
 	var info rtReflectSigInfo
 	info.isMethod = isMethod
-
-	// Look up the exact compiled *rtABIFuncType in typelinks first so named
-	// function types (including named //llgo:cdecl / //llgo:stdcall native
-	// function pointers whose funcLayout string is "funcargs(pkg.NamedFn)")
-	// resolve their ABI signature and native-func metadata directly.
-	if ft := rtLookupTypelinkByName(s, abiKindFunc); ft != nil {
-		ftyp := (*rtABIFuncType)(unsafe.Pointer(ft))
-		info.ftyp = ftyp
-		info.sigParsed = true
-		info.retKnown = true
-		if isMethod {
-			info.argIntWords = 1
-		}
-		base := rtReflectFuncParamBase(ftyp)
-		numIn := int(ftyp.inCount)
-		numOut := int(ftyp.outCount & ((1 << 15) - 1))
-		for i := 0; i < numIn; i++ {
-			ai, af, _, _, _ := rtReflectClassifyABIType(rtReflectFuncParamAt(base, i))
-			info.argIntWords += ai
-			info.argFloatWords += af
-		}
-		var maxAlign uintptr = 1
-		for i := 0; i < numOut; i++ {
-			ri, rf, sz, al, rp := rtReflectClassifyABIType(rtReflectFuncParamAt(base, numIn+i))
-			if al > maxAlign {
-				maxAlign = al
-			}
-			info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, al) + sz
-			info.retIntWords += ri
-			info.retFloatWords += rf
-			if rp {
-				info.retHasPad = true
-			}
-		}
-		info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, maxAlign)
-		return info
-	}
 
 	if !rtStrHasPrefix(s, "func(") {
 		return rtReflectSigInfo{}

@@ -389,7 +389,7 @@ func (e *emitter) ensureTypes() {
 	e.abiTypeSize = 4*ws + 16
 	// abi.StructField: { Name (*byte), Typ (*Type), Offset (uintptr) } = 3*ws.
 	e.fieldEntrySz = 3 * ws
-	e.fieldEntryT = tm.InternStructType(e.fieldEntrySz, tm.WordAlign, false, e.goPtrMemT, e.goPtrMemT, e.wordT)
+	e.fieldEntryT = tm.InternStructType(e.fieldEntrySz, tm.GoPtrAlign, false, e.goPtrMemT, e.goPtrMemT, e.wordT)
 	// abi.Imethod: { Name (NameOff int32), Typ (TypeOff int32) } = 8 B.
 	e.imethodSz = 8
 	e.imethodT = tm.InternStructType(e.imethodSz, min(4, tm.I64Align), false, e.i32T, e.i32T)
@@ -434,9 +434,9 @@ func (e *emitter) emitFuncValGlobal(valSym, fnSym string) string {
 			Linkage: lir.LinkOnceODR,
 			Vis:     lir.VisHidden,
 			Const:   true,
-			Align:   int32(e.tm.WordAlign),
+			Align:   int32(e.tm.GoPtrAlign),
 			Data:    make([]byte, e.wordSize),
-			Relocs:  []lir.Reloc{{Offset: 0, Sym: fnSym, Kind: lir.RelocAbsPtr}},
+			Relocs:  []lir.Reloc{{Offset: 0, Sym: fnSym, Kind: lir.RelocAbsFuncPtr}},
 		})
 	}
 	return valSym

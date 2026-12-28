@@ -8,6 +8,11 @@ import "unsafe"
 // When libc is linked (dynamic builds and CGo binaries), init wires
 // syscall.cgo_libc_* so POSIX credential calls synchronize across libc threads
 // while pure-Go zero-libc binaries keep zero libc symbol requirements.
+//
+// Multithreaded glibc/musl set*id/setgroups synchronize across pthreads and
+// can block; they are declared weak without //llgo:nonblocking and invoked
+// through bare CCC indirect hooks inside a single entersyscall/exitsyscall
+// boundary that captures errno before exitsyscall runs.
 
 //llgo:cdecl
 type linuxErrnoLocFn func() *int32
@@ -24,9 +29,6 @@ type linuxSetID3Fn func(uint32, uint32, uint32) int32
 //llgo:cdecl
 type linuxSetGroupsFn func(uintptr, unsafe.Pointer) int32
 
-//llgo:cdecl
-type linuxCgoArgsetFn func(*rtLinuxCgoArgset)
-
 type rtLinuxCgoArgset struct {
 	args   unsafe.Pointer
 	retval uintptr
@@ -38,50 +40,76 @@ type rtLinuxCgoArgset struct {
 func linuxWeakErrnoLoc() *int32
 
 //llgointernal:weak
-//llgo:nonblocking
 //go:linkname linuxWeakSetuid C.setuid
 func linuxWeakSetuid(uid uint32) int32
 
 //llgointernal:weak
-//llgo:nonblocking
 //go:linkname linuxWeakSeteuid C.seteuid
 func linuxWeakSeteuid(euid uint32) int32
 
 //llgointernal:weak
-//llgo:nonblocking
 //go:linkname linuxWeakSetgid C.setgid
 func linuxWeakSetgid(gid uint32) int32
 
 //llgointernal:weak
-//llgo:nonblocking
 //go:linkname linuxWeakSetegid C.setegid
 func linuxWeakSetegid(egid uint32) int32
 
 //llgointernal:weak
-//llgo:nonblocking
 //go:linkname linuxWeakSetreuid C.setreuid
 func linuxWeakSetreuid(ruid, euid uint32) int32
 
 //llgointernal:weak
-//llgo:nonblocking
 //go:linkname linuxWeakSetregid C.setregid
 func linuxWeakSetregid(rgid, egid uint32) int32
 
 //llgointernal:weak
-//llgo:nonblocking
 //go:linkname linuxWeakSetresuid C.setresuid
 func linuxWeakSetresuid(ruid, euid, suid uint32) int32
 
 //llgointernal:weak
-//llgo:nonblocking
 //go:linkname linuxWeakSetresgid C.setresgid
 func linuxWeakSetresgid(rgid, egid, sgid uint32) int32
 
 //go:noescape
 //llgointernal:weak
-//llgo:nonblocking
 //go:linkname linuxWeakSetgroups C.setgroups
 func linuxWeakSetgroups(size uintptr, list unsafe.Pointer) int32
+
+// Lowered directly by internal/lower/cgo_funcval.go into bare CCC
+// indirect calls inside a single entersyscall/exitsyscall boundary.
+//
+//go:noinline
+//go:nosplit
+func rtRawCCallPtrVoid(fn, arg unsafe.Pointer) { _, _ = fn, arg }
+
+//go:noinline
+//go:nosplit
+func rtRawCCallCred1(fn unsafe.Pointer, a0 uint32) int32 {
+	_, _ = fn, a0
+	return 0
+}
+
+//go:noinline
+//go:nosplit
+func rtRawCCallCred2(fn unsafe.Pointer, a0, a1 uint32) int32 {
+	_, _, _ = fn, a0, a1
+	return 0
+}
+
+//go:noinline
+//go:nosplit
+func rtRawCCallCred3(fn unsafe.Pointer, a0, a1, a2 uint32) int32 {
+	_, _, _, _ = fn, a0, a1, a2
+	return 0
+}
+
+//go:noinline
+//go:nosplit
+func rtRawCCallCredGroups(fn unsafe.Pointer, size uintptr, list unsafe.Pointer) int32 {
+	_, _, _ = fn, size, list
+	return 0
+}
 
 var (
 	linuxWeakErrnoLocRef  linuxErrnoLocFn  = linuxWeakErrnoLoc
@@ -189,15 +217,62 @@ func rtRestoreLibcErrno(val int32) {
 	}
 }
 
-//go:nosplit
-func linuxCredResult(rc int32) uintptr {
+func linuxCredErrno(rc, saved int32, hasErr bool) uintptr {
 	if rc == 0 {
 		return 0
 	}
-	if errVal, ok := rtSaveLibcErrno(); ok && errVal > 0 {
-		return uintptr(errVal)
+	if hasErr && saved > 0 {
+		return uintptr(saved)
 	}
 	return linuxENOTSUP
+}
+
+func linuxCallCred1(fn linuxSetID1Fn, a0 uint32) uintptr {
+	p := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
+	if p == nil {
+		return linuxENOTSUP
+	}
+	entersyscall()
+	rc := rtRawCCallCred1(p, a0)
+	saved, ok := rtSaveLibcErrno()
+	exitsyscall()
+	return linuxCredErrno(rc, saved, ok)
+}
+
+func linuxCallCred2(fn linuxSetID2Fn, a0, a1 uint32) uintptr {
+	p := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
+	if p == nil {
+		return linuxENOTSUP
+	}
+	entersyscall()
+	rc := rtRawCCallCred2(p, a0, a1)
+	saved, ok := rtSaveLibcErrno()
+	exitsyscall()
+	return linuxCredErrno(rc, saved, ok)
+}
+
+func linuxCallCred3(fn linuxSetID3Fn, a0, a1, a2 uint32) uintptr {
+	p := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
+	if p == nil {
+		return linuxENOTSUP
+	}
+	entersyscall()
+	rc := rtRawCCallCred3(p, a0, a1, a2)
+	saved, ok := rtSaveLibcErrno()
+	exitsyscall()
+	return linuxCredErrno(rc, saved, ok)
+}
+
+func linuxCallCredGroups(fn linuxSetGroupsFn, size uintptr, list unsafe.Pointer) uintptr {
+	p := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
+	if p == nil {
+		return linuxENOTSUP
+	}
+	entersyscall()
+	rc := rtRawCCallCredGroups(p, size, list)
+	saved, ok := rtSaveLibcErrno()
+	exitsyscall()
+	return linuxCredErrno(rc, saved, ok)
 }
 
 //go:linkname syscallCgoCaller syscall.cgocaller
@@ -208,58 +283,60 @@ func syscallCgoCaller(fn unsafe.Pointer, args ...uintptr) uintptr {
 	}
 	switch fn {
 	case unsafe.Pointer(&linuxCredTokSetuid):
-		if linuxWeakSetuidRef == nil || len(args) < 1 {
+		if len(args) < 1 {
 			return linuxENOTSUP
 		}
-		return linuxCredResult(linuxWeakSetuid(uint32(args[0])))
+		return linuxCallCred1(linuxWeakSetuidRef, uint32(args[0]))
 	case unsafe.Pointer(&linuxCredTokSeteuid):
-		if linuxWeakSeteuidRef == nil || len(args) < 1 {
+		if len(args) < 1 {
 			return linuxENOTSUP
 		}
-		return linuxCredResult(linuxWeakSeteuid(uint32(args[0])))
+		return linuxCallCred1(linuxWeakSeteuidRef, uint32(args[0]))
 	case unsafe.Pointer(&linuxCredTokSetgid):
-		if linuxWeakSetgidRef == nil || len(args) < 1 {
+		if len(args) < 1 {
 			return linuxENOTSUP
 		}
-		return linuxCredResult(linuxWeakSetgid(uint32(args[0])))
+		return linuxCallCred1(linuxWeakSetgidRef, uint32(args[0]))
 	case unsafe.Pointer(&linuxCredTokSetegid):
-		if linuxWeakSetegidRef == nil || len(args) < 1 {
+		if len(args) < 1 {
 			return linuxENOTSUP
 		}
-		return linuxCredResult(linuxWeakSetegid(uint32(args[0])))
+		return linuxCallCred1(linuxWeakSetegidRef, uint32(args[0]))
 	case unsafe.Pointer(&linuxCredTokSetreuid):
-		if linuxWeakSetreuidRef == nil || len(args) < 2 {
+		if len(args) < 2 {
 			return linuxENOTSUP
 		}
-		return linuxCredResult(linuxWeakSetreuid(uint32(args[0]), uint32(args[1])))
+		return linuxCallCred2(linuxWeakSetreuidRef, uint32(args[0]), uint32(args[1]))
 	case unsafe.Pointer(&linuxCredTokSetregid):
-		if linuxWeakSetregidRef == nil || len(args) < 2 {
+		if len(args) < 2 {
 			return linuxENOTSUP
 		}
-		return linuxCredResult(linuxWeakSetregid(uint32(args[0]), uint32(args[1])))
+		return linuxCallCred2(linuxWeakSetregidRef, uint32(args[0]), uint32(args[1]))
 	case unsafe.Pointer(&linuxCredTokSetresuid):
-		if linuxWeakSetresuidRef == nil || len(args) < 3 {
+		if len(args) < 3 {
 			return linuxENOTSUP
 		}
-		return linuxCredResult(linuxWeakSetresuid(uint32(args[0]), uint32(args[1]), uint32(args[2])))
+		return linuxCallCred3(linuxWeakSetresuidRef, uint32(args[0]), uint32(args[1]), uint32(args[2]))
 	case unsafe.Pointer(&linuxCredTokSetresgid):
-		if linuxWeakSetresgidRef == nil || len(args) < 3 {
+		if len(args) < 3 {
 			return linuxENOTSUP
 		}
-		return linuxCredResult(linuxWeakSetresgid(uint32(args[0]), uint32(args[1]), uint32(args[2])))
+		return linuxCallCred3(linuxWeakSetresgidRef, uint32(args[0]), uint32(args[1]), uint32(args[2]))
 	case unsafe.Pointer(&linuxCredTokSetgroups):
-		if linuxWeakSetgroupsRef == nil || len(args) < 2 {
+		if len(args) < 2 {
 			return linuxENOTSUP
 		}
-		return linuxCredResult(linuxWeakSetgroups(args[0], *(*unsafe.Pointer)(unsafe.Pointer(&args[1]))))
+		return linuxCallCredGroups(linuxWeakSetgroupsRef, args[0], *(*unsafe.Pointer)(unsafe.Pointer(&args[1])))
 	}
 	var as rtLinuxCgoArgset
 	if len(args) > 0 {
 		as.args = unsafe.Pointer(&args[0])
 	}
-	call := *(*linuxCgoArgsetFn)(unsafe.Pointer(&fn))
+	exited := false
 	entersyscall()
-	call(&as)
+	defer rtExitSyscallIfNotExited(&exited)
+	rtRawCCallPtrVoid(fn, unsafe.Pointer(&as))
+	exited = true
 	exitsyscall()
 	return as.retval
 }

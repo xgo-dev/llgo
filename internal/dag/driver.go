@@ -531,6 +531,9 @@ func (d *Driver) buildWithGraph(
 				pclnRefs = append(pclnRefs, entryRef)
 			}
 		}
+		if err := d.appendTargetExtraObjects(ctx, diskCache, prepared.spec, nativeTC, cfg, effDbg, &inputs, &inputDigests); err != nil {
+			return nil, metrics, err
+		}
 	}
 
 	ltoCacheDir := ""

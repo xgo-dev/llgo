@@ -18,6 +18,31 @@ func (e *emitter) isFuncSym(sym string) bool {
 	return ok
 }
 
+// prescanGlobalFuncRelocs declares external function symbols referenced solely
+// by global RelocAbsFuncPtr entries (such as cross-package $fval globals or
+// itab method slots) so Harvard architectures (AVR, addrspace(1)) emit program-
+// memory code relocations instead of data-space external globals.
+func (e *emitter) prescanGlobalFuncRelocs() {
+	for i := range e.cgu.Globals {
+		for _, rel := range e.cgu.Globals[i].Relocs {
+			if rel.Kind != RelocAbsFuncPtr || rel.Sym == "" {
+				continue
+			}
+			if _, ok := e.definedFuncs[rel.Sym]; ok {
+				continue
+			}
+			if _, ok := e.autoFuncs[rel.Sym]; ok {
+				continue
+			}
+			e.autoFuncs[rel.Sym] = &autoFuncDecl{
+				retTy:    "void",
+				callConv: lir.CCGo,
+				variadic: true,
+			}
+		}
+	}
+}
+
 func (e *emitter) funcPtrType() string {
 	if e.rt.progAddrSpace != 0 {
 		return fmt.Sprintf("ptr addrspace(%d)", e.rt.progAddrSpace)
@@ -285,7 +310,7 @@ func (e *emitter) formatGlobalInit(g *lir.Global) (string, error) {
 	for ri, rel := range relocs {
 		var relWidth int64
 		switch rel.Kind {
-		case RelocAbsPtr:
+		case RelocAbsPtr, RelocAbsFuncPtr:
 			relWidth = e.rt.addrSize
 		case RelocRel32:
 			relWidth = 4
@@ -304,7 +329,7 @@ func (e *emitter) formatGlobalInit(g *lir.Global) (string, error) {
 		}
 
 		switch rel.Kind {
-		case RelocAbsPtr:
+		case RelocAbsPtr, RelocAbsFuncPtr:
 			parts = append(parts, part{
 				ty:  "ptr",
 				val: "ptr " + targetExpr,

@@ -57,13 +57,14 @@ type arrayKey struct {
 // while deduplicating array and struct records so staticdata, reflectdata, and
 // lower share identical lir.TypeIDs.
 type Mapper struct {
-	Pkg       *goir.Package
-	CGU       *lir.CGU
-	WordSize  int64
-	AddrSize  int64
-	I64Align  int64
-	WordAlign int64
-	PtrAlign  int64
+	Pkg        *goir.Package
+	CGU        *lir.CGU
+	WordSize   int64
+	AddrSize   int64
+	I64Align   int64
+	WordAlign  int64
+	GoPtrAlign int64
+	PtrAlign   int64
 
 	VoidT          lir.TypeID
 	I1T            lir.TypeID
@@ -117,6 +118,7 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 		AddrSize:           as,
 		I64Align:           i64Align,
 		WordAlign:          wordAlign,
+		GoPtrAlign:         ws,
 		PtrAlign:           ptrAlign,
 		memCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
 		ssaCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
@@ -153,14 +155,14 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 		m.SliceCapFieldIdx = 2
 	case ws == 4 && as == 2:
 		// 16-bit AVR with Go-spec 32-bit int/uint/word (ws=4, as=2, i64Align=1):
-		// Go pointer slots occupy 4 bytes ({ptr, i16}) so memory layouts and
-		// runtime headers match Go's 32-bit word size while preserving 16-bit
-		// physical addresses.
-		m.GoPtrMemT = cgu.AddStructType(4, wordAlign, false, m.PtrT, m.I16T)
-		m.IfaceHdrT = cgu.AddStructType(8, wordAlign, false, m.PtrT, m.I16T, m.PtrT, m.I16T)
+		// Go pointer-bearing slots occupy 4 bytes ({ptr, i16}) and align to ws=4
+		// so every pointer field lands on an exact word boundary for GC bitmaps
+		// while preserving 16-bit physical addresses and 1-byte scalar alignment.
+		m.GoPtrMemT = cgu.AddStructType(4, ws, false, m.PtrT, m.I16T)
+		m.IfaceHdrT = cgu.AddStructType(8, ws, false, m.PtrT, m.I16T, m.PtrT, m.I16T)
 		m.IfaceDataFieldIdx = 2
-		m.StrHdrT = cgu.AddStructType(8, wordAlign, false, m.PtrT, m.I16T, m.WordT)
-		m.SliceHdrT = cgu.AddStructType(12, wordAlign, false, m.PtrT, m.I16T, m.WordT, m.WordT)
+		m.StrHdrT = cgu.AddStructType(8, ws, false, m.PtrT, m.I16T, m.WordT)
+		m.SliceHdrT = cgu.AddStructType(12, ws, false, m.PtrT, m.I16T, m.WordT, m.WordT)
 		m.StrLenFieldIdx = 2
 		m.SliceLenFieldIdx = 2
 		m.SliceCapFieldIdx = 3
@@ -298,35 +300,32 @@ func (m *Mapper) DirectIfaceLeafPath(t goir.Type) ([]int, bool) {
 		copy(path[1:], sub)
 		return path, true
 	case goir.TypeStruct:
+		if t.NumFields() != 1 {
+			return nil, false
+		}
 		if _, err := m.LowerMemType(t.ID()); err != nil {
 			return nil, false
 		}
 		physIdx := m.StructPhysFieldIndices(t.ID())
-		for i := range t.NumFields() {
-			ft := t.FieldType(i)
-			if ft.Size() == 0 {
-				continue
-			}
-			fPhys := i
-			if i < len(physIdx) {
-				fPhys = physIdx[i]
-			}
-			if goir.IsSingleGoPtrKind(ft) {
-				if m.GoPtrMemT != m.PtrT {
-					return []int{fPhys, 0}, true
-				}
-				return []int{fPhys}, true
-			}
-			sub, ok := m.DirectIfaceLeafPath(ft)
-			if !ok {
-				return nil, false
-			}
-			path := make([]int, 1+len(sub))
-			path[0] = fPhys
-			copy(path[1:], sub)
-			return path, true
+		ft := t.FieldType(0)
+		fPhys := 0
+		if len(physIdx) > 0 {
+			fPhys = physIdx[0]
 		}
-		return nil, false
+		if goir.IsSingleGoPtrKind(ft) {
+			if m.GoPtrMemT != m.PtrT {
+				return []int{fPhys, 0}, true
+			}
+			return []int{fPhys}, true
+		}
+		sub, ok := m.DirectIfaceLeafPath(ft)
+		if !ok {
+			return nil, false
+		}
+		path := make([]int, 1+len(sub))
+		path[0] = fPhys
+		copy(path[1:], sub)
+		return path, true
 	default:
 		return nil, false
 	}

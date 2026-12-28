@@ -445,6 +445,9 @@ func (fl *funcLowerer) run() error {
 		fl.curBlk = fl.entryBlk[bi]
 		fl.inColdBlock = bi < len(fl.coldBlocks) && fl.coldBlocks[bi]
 		fl.planBlockFreshAllocWBs(bid, gb)
+		if bi == 0 {
+			fl.emitReflectEntryHook(gb)
+		}
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
 			beforeVals := fl.lirFn.NumValues()
@@ -699,6 +702,7 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockSwitch, []ssa.ValueID{tag}, succs, cases...)
 
 	case goir.BlockRet:
+		fl.emitReflectRetHook(gb)
 		if fl.hasDefer {
 			fl.recordDeferRetSlots(gb)
 		}

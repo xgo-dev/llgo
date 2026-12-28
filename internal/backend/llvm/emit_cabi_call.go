@@ -105,6 +105,20 @@ func (e *emitter) marshalCABIArg(fs *funcState, vid, argIdx int, t cabi.Target, 
 			*callArgs = append(*callArgs, "double "+tmp)
 			return nil
 		}
+		if pp.PromotedTo == cabi.CoerceI16 {
+			tmp := fs.nextTmp("cabi.va")
+			e.out.WriteString("  ")
+			e.out.WriteString(tmp)
+			e.out.WriteString(" = zext i1 ")
+			e.out.WriteString(valStr)
+			e.out.WriteString(" to i16\n")
+			if ext := pp.Ext.LLVMString(); ext != "" {
+				*callArgs = append(*callArgs, "i16 "+ext+" "+tmp)
+			} else {
+				*callArgs = append(*callArgs, "i16 "+tmp)
+			}
+			return nil
+		}
 		if pp.PromotedTo == cabi.CoerceI32 {
 			tmp := fs.nextTmp("cabi.va")
 			e.out.WriteString("  ")

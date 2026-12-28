@@ -140,7 +140,7 @@ func computeNativeUnitCacheKey(
 	trimPath bool,
 ) [32]byte {
 	h := sha256.New()
-	writeLenStr(h, "llgo-native-unit-v5")
+	writeLenStr(h, "llgo-native-unit-v6")
 	writeLenStr(h, compilerPath)
 	h.Write([]byte{boolByte(isCXX), boolByte(debugInfo), boolByte(trimPath)})
 	if trimPath {
@@ -324,6 +324,20 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 	return refs, nil
 }
 
+func avrMMCUFlag(spec *target.Spec) string {
+	if spec == nil {
+		return ""
+	}
+	cpu := strings.TrimSpace(spec.CPU)
+	if cpu == "" || strings.EqualFold(cpu, "generic") {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Triple)), "avr") {
+		return "-mmcu=" + cpu
+	}
+	return ""
+}
+
 func buildNativeUnitClangArgs(
 	spec *target.Spec,
 	native *toolchain.NativeToolchain,
@@ -332,11 +346,16 @@ func buildNativeUnitClangArgs(
 	extraFlags []string,
 	debugInfo bool,
 ) []string {
-	args := []string{"-O2", "-c", "-o", objPath}
+	isAsm := strings.EqualFold(filepath.Ext(srcPath), ".s")
+	args := make([]string, 0, 16+len(extraFlags))
+	if !isAsm {
+		args = append(args, "-O2")
+	}
+	args = append(args, "-c", "-o", objPath)
 	if debugInfo {
 		args = append(args, "-g")
 	}
-	if spec != nil && spec.UsesDwarfEH() {
+	if !isAsm && spec != nil && spec.UsesDwarfEH() {
 		// Emit unwind tables so Go panics raised in C callbacks cleanly unwind
 		// through native C frames back to outer Go recover() handlers.
 		args = append(args, "-funwind-tables")
@@ -344,14 +363,18 @@ func buildNativeUnitClangArgs(
 	if spec != nil && spec.Triple != "" {
 		args = append(args, "--target="+spec.Triple)
 	}
+	if mmcu := avrMMCUFlag(spec); mmcu != "" {
+		args = append(args, mmcu)
+	}
 	if spec != nil && spec.IsBareMetal() {
-		args = append(args, "-ffunction-sections", "-fdata-sections")
+		if !isAsm {
+			args = append(args, "-ffreestanding", "-ffunction-sections", "-fdata-sections")
+		}
 		if abi := strings.TrimSpace(spec.TargetABI); abi != "" {
 			args = append(args, "-mabi="+abi)
 		}
 	}
 	if spec != nil && len(spec.CFlags) > 0 {
-		isAsm := filepath.Ext(srcPath) == ".S"
 		for _, f := range spec.CFlags {
 			if isAsm && strings.HasPrefix(f, "-fsanitize=") {
 				continue

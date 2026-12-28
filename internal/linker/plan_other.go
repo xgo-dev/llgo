@@ -263,25 +263,69 @@ func collectScriptPathsFromFlags(flags []string) []string {
 	return scripts
 }
 
-func hasDefsymFlag(cfg Config, sym string) bool {
-	prefix := "--defsym=" + sym + "="
-	match := func(f string) bool {
-		f = strings.TrimSpace(f)
-		f = strings.TrimPrefix(f, "-Wl,")
-		return strings.HasPrefix(f, prefix)
+func flagsHaveDefsym(flags []string, sym string) bool {
+	eqPrefix := "--defsym=" + sym + "="
+	valPrefix := sym + "="
+	for i := 0; i < len(flags); i++ {
+		raw := strings.TrimSpace(flags[i])
+		if raw == "--defsym" && i+1 < len(flags) {
+			if strings.HasPrefix(strings.TrimSpace(flags[i+1]), valPrefix) {
+				return true
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(raw, eqPrefix) {
+			return true
+		}
+		if strings.HasPrefix(raw, "-Wl,") {
+			parts := strings.Split(strings.TrimPrefix(raw, "-Wl,"), ",")
+			for j := 0; j < len(parts); j++ {
+				p := strings.TrimSpace(parts[j])
+				if strings.HasPrefix(p, eqPrefix) {
+					return true
+				}
+				if p == "--defsym" && j+1 < len(parts) && strings.HasPrefix(strings.TrimSpace(parts[j+1]), valPrefix) {
+					return true
+				}
+			}
+		}
 	}
-	if cfg.Target != nil && slices.ContainsFunc(cfg.Target.LDFlags, match) {
-		return true
-	}
-	return slices.ContainsFunc(cfg.ExtraFlags, match) || slices.ContainsFunc(cfg.ExtLDFlags, match)
+	return false
 }
 
-func scriptNeedsSymbol(scripts []string, sym string) bool {
+func hasDefsymFlag(cfg Config, sym string) bool {
+	if cfg.Target != nil && flagsHaveDefsym(cfg.Target.LDFlags, sym) {
+		return true
+	}
+	return flagsHaveDefsym(cfg.ExtraFlags, sym) || flagsHaveDefsym(cfg.ExtLDFlags, sym)
+}
+
+func lineDefinesLinkerSym(line, sym string) bool {
+	t := strings.TrimSpace(line)
+	for _, kw := range []string{"PROVIDE_HIDDEN", "PROVIDE"} {
+		if strings.HasPrefix(t, kw) {
+			rest := strings.TrimSpace(strings.TrimPrefix(t, kw))
+			if strings.HasPrefix(rest, "(") {
+				t = strings.TrimSpace(rest[1:])
+			}
+		}
+	}
+	if !strings.HasPrefix(t, sym) {
+		return false
+	}
+	rest := strings.TrimSpace(t[len(sym):])
+	return strings.HasPrefix(rest, "=") && !strings.HasPrefix(rest, "==")
+}
+
+func scriptNeedsSymbol(scripts []string, workDir, sym string) bool {
 	referenced := false
-	assignPrefix := sym + " ="
-	assignTight := sym + "="
 	for _, p := range scripts {
-		raw, err := os.ReadFile(p)
+		readPath := p
+		if !filepath.IsAbs(readPath) && workDir != "" {
+			readPath = filepath.Join(workDir, readPath)
+		}
+		raw, err := os.ReadFile(readPath)
 		if err != nil {
 			continue
 		}
@@ -291,8 +335,7 @@ func scriptNeedsSymbol(scripts []string, sym string) bool {
 		}
 		referenced = true
 		for _, line := range strings.Split(text, "\n") {
-			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, assignPrefix) || strings.HasPrefix(t, assignTight) {
+			if lineDefinesLinkerSym(line, sym) {
 				return false
 			}
 		}
@@ -304,10 +347,10 @@ func appendEmbeddedScriptDefaults(args []string, cfg Config, scripts []string, l
 	if len(scripts) == 0 || cfg.Target == nil {
 		return args
 	}
-	if cfg.Target.DefaultStackSize > 0 && !hasDefsymFlag(cfg, "_stack_size") && scriptNeedsSymbol(scripts, "_stack_size") {
+	if cfg.Target.DefaultStackSize > 0 && !hasDefsymFlag(cfg, "_stack_size") && scriptNeedsSymbol(scripts, cfg.WorkDir, "_stack_size") {
 		args = append(args, ldFlag(fmt.Sprintf("--defsym=_stack_size=%d", cfg.Target.DefaultStackSize)))
 	}
-	if !hasDefsymFlag(cfg, "_bootloader_size") && scriptNeedsSymbol(scripts, "_bootloader_size") {
+	if !hasDefsymFlag(cfg, "_bootloader_size") && scriptNeedsSymbol(scripts, cfg.WorkDir, "_bootloader_size") {
 		args = append(args, ldFlag("--defsym=_bootloader_size=0"))
 	}
 	return args

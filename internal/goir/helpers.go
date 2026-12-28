@@ -34,8 +34,7 @@ func IsSingleGoPtrKind(t Type) bool {
 // in the single-word data field of an interface value (matching Go's
 // cmd/compile/internal/types.IsDirectIface and reflect.ArrayOf/StructOf:
 // single-pointer types, non-native Go functions, 1-element arrays thereof,
-// and structs whose sole non-zero-sized field at offset 0 is direct-iface
-// with identical total size).
+// and single-field structs whose sole field is direct-iface).
 func IsDirectIface(t Type) bool {
 	for t.Valid() {
 		switch t.Kind() {
@@ -49,23 +48,14 @@ func IsDirectIface(t Type) bool {
 			}
 			t = t.Elem()
 		case TypeStruct:
-			var sole Type
-			found := false
-			for i := range t.NumFields() {
-				ft := t.FieldType(i)
-				if ft.Size() == 0 {
-					continue
-				}
-				if found || t.Field(i).Offset != 0 {
-					return false
-				}
-				sole = ft
-				found = true
-			}
-			if !found || t.Size() != sole.Size() {
+			if t.NumFields() != 1 || t.Field(0).Offset != 0 {
 				return false
 			}
-			t = sole
+			ft := t.FieldType(0)
+			if t.Size() != ft.Size() {
+				return false
+			}
+			t = ft
 		default:
 			return false
 		}

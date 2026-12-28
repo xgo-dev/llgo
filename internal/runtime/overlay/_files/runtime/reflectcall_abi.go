@@ -35,6 +35,7 @@ type rtReflectPackedArgs struct {
 	maxFloatRegs  int
 	winFloatMask  uint8
 	win64         bool
+	nativeC       bool
 	darwinARM64   bool
 	overflow      bool
 }
@@ -629,12 +630,13 @@ func (p *rtReflectPackedArgs) packOneABIType(t *rtABIType, goCur *rtReflectGoCur
 	if t == nil || t.size == 0 {
 		return true
 	}
+	isIndirect := rtReflectIsLargeCCGoAggregate(t) || (p.win64 && p.nativeC && t.size > 8)
 	if onStack {
 		if stackArgs == nil || stkOff+t.size > uintptr(stackRetOffset) {
 			return false
 		}
 		src := unsafe.Add(stackArgs, stkOff)
-		if rtReflectIsLargeCCGoAggregate(t) {
+		if isIndirect {
 			p.pushByVal(src, t.size)
 		} else {
 			p.emitABITypeFromMem(t, src)
@@ -642,7 +644,7 @@ func (p *rtReflectPackedArgs) packOneABIType(t *rtABIType, goCur *rtReflectGoCur
 		return true
 	}
 	ir, fr := startIReg, startFReg
-	if rtReflectIsLargeCCGoAggregate(t) {
+	if isIndirect {
 		if p.win64 {
 			off := rtReflectAlignUp(p.winScratchOff, 8)
 			if off+t.size > uintptr(len(p.winScratch)) {

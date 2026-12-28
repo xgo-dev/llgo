@@ -296,7 +296,7 @@ func (e *emitter) emitTypelinks() {
 	})
 
 	ws := e.wordSize
-	wordAlign := e.tm.WordAlign
+	wordAlign := e.tm.GoPtrAlign
 	tableT := e.cgu.AddArrayType(e.goPtrMemT, int64(len(refs)))
 	tableData := make([]byte, int64(len(refs))*ws)
 	tableRelocs := make([]lir.Reloc, len(refs))

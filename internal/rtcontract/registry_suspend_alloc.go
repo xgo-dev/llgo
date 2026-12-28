@@ -327,6 +327,19 @@ func init() {
 		ContractProfile{MemEffect: MemPure, Inline: InlineNever, Intrinsic: IntrinsicClassPureLeaf, Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},
 		"runtime.rtCallCSetenv",
 		"runtime.rtCallCUnsetenv",
+		"runtime.rtRawCCallCred1",
+		"runtime.rtRawCCallCred2",
+		"runtime.rtRawCCallCred3",
+		"runtime.rtRawCCallCredGroups",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},
+		"runtime.rtRawCCallPtrInt32",
+		"runtime.rtRawCCallPtrVoid",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay},
+		"runtime.rtRecordReflectFuncLayout",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Alloc: AllocRoot, Safepoint: SafepointLocal, Panic: PanicAuditedNoUnwind, Boundary: BoundaryNoSplit},

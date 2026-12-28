@@ -546,6 +546,11 @@ func finalizeSpec(spec *Spec) {
 		default:
 			spec.GC = "precise"
 		}
+	} else if ptrSize == 2 && caps.Has(CapEmbedded) && strings.EqualFold(strings.TrimSpace(spec.GC), "conservative") {
+		// 16-bit bare-metal MCUs (AVR) cannot host the multi-P M:N scheduler
+		// tables (>64 KiB) pulled in by conservative/compact GC; normalize
+		// legacy board JSONs to the bump-allocator bare-metal runtime.
+		spec.GC = "none"
 	}
 	if strings.EqualFold(strings.TrimSpace(spec.GC), "bdwgc") && !slices.Contains(spec.BuildTags, "llgo_bdwgc") {
 		spec.BuildTags = append(spec.BuildTags, "llgo_bdwgc")

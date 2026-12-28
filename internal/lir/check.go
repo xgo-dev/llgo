@@ -173,7 +173,7 @@ func (c *CGU) Verify() error {
 			}
 			var relSize int64
 			switch rel.Kind {
-			case RelocAbsPtr:
+			case RelocAbsPtr, RelocAbsFuncPtr:
 				relSize = ptrSize
 			case RelocRel32:
 				relSize = 4
