@@ -158,6 +158,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_STWOmitsClearGrant", stwClearGrantInit, spMutantSTWOmitsClearGrant, "STW_PARKED_GRANT: grant=0 parked in STW", false, false},
 		{"Mutant_WorkerTimeoutOmitsWakeWaiter", workerHandoffTimeoutInit, spMutantWorkerTimeoutOmitsWakeWaiter, "", true, false},
 		{"Mutant_FastPathOmitsPostAcquireWaiterRecheck", fastStalePreCheckInit, spMutantFastPathOmitsPostAcquireWaiterRecheck, "FIFO_BARGE: grant=1 owner=2", false, false},
+		{"Mutant_RollbackOmitsReWakeGranted", fastStalePreCheckInit, spMutantRollbackOmitsReWakeGranted, "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc := exploreNoProgressCycles(tc.init, tc.mut)

@@ -31,6 +31,7 @@ const (
 	spMutantSTWOmitsClearGrant
 	spMutantWorkerTimeoutOmitsWakeWaiter
 	spMutantFastPathOmitsPostAcquireWaiterRecheck
+	spMutantRollbackOmitsReWakeGranted
 )
 
 const (
@@ -64,6 +65,7 @@ const (
 	spProdOverflowUnreg  uint8 = 11 // Mutant: rtPWaitPush unlocked on full ring before rtPWaitOverflow++
 	spProdSyscallReturn  uint8 = 12 // Returning from exitsyscall into rtReacquirePFromSyscall fast path
 	spProdFastPreChecked uint8 = 13 // Read genuine rtPWaitActive==0 at T0, paused before rtAcquireIdleP
+	spProdFastTempHold   uint8 = 14 // Temporarily reserved idle P via CAS prior to rtAcquireIdlePPostCheck
 )
 
 const (

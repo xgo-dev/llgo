@@ -130,30 +130,58 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 		}
 	}
 
-	// 0e. Syscall-return M entering rtReacquirePFromSyscall fast-path admission check
-	// right at the P-release window (pOwner == -1):
-	//   - spProdSyscallReturn: checks packed rtPWaitActive (unless wakeSplitWindow mutant).
-	//   - spProdFastPreChecked: already saw genuine active==0 at T0, now executes
-	//     rtAcquireIdleP and RCsc post-acquire recheck+rollback (unless mutant omits recheck).
-	if s.pOwner == -1 {
+	// 0e1. Fast-path M_X temporarily holds idle P via CAS (pOwner == 4, NOT yet
+	// attached via rtAttachP):
+	//   - Step 2: granted M_A wakes once, sees P busy, and re-sleeps (spProdWaitingP)
+	//     while retaining grantM.
+	//   - Step 3: M_X executes rtAcquireIdlePPostCheck (rolls P back + re-wakes M_A
+	//     unless mutant omits post-check or omits re-waking granted M_A).
+	if s.pOwner == 4 {
 		for i := uint8(0); i < 3; i++ {
-			if s.prod[i] == spProdFastPreChecked {
+			if s.prod[i] == spProdFastTempHold {
+				if s.grantM >= 0 && s.prod[s.grantM] == spProdWokenP {
+					g := uint8(s.grantM)
+					emit(fmt.Sprintf("Granted%d:wakeOnceSeeTempBusy->reSleepOnFutex", g), func(ns *spFairState) {
+						ns.prod[g] = spProdWaitingP
+					})
+					return out
+				}
 				postActiveNonZero := s.qLen > 0 || s.grantM >= 0 || s.overflowCount > 0 || s.handTarget == spHandWorker
 				if mut == spMutantFastPathOmitsPostAcquireWaiterRecheck || !postActiveNonZero {
-					emit(fmt.Sprintf("FastPreChecked%d:acquireIdlePWithoutRollback", i), func(ns *spFairState) {
+					emit(fmt.Sprintf("FastTempHold%d:attachPWithoutRollback", i), func(ns *spFairState) {
 						ns.pOwner = int8(i)
 						ns.prod[i] = spProdRunning
 						spOnPAcquired(ns, i, mut)
 					})
 				} else {
-					emit(fmt.Sprintf("FastPreChecked%d:postRecheckRollback+reWakeWaiter+enqueue", i), func(ns *spFairState) {
+					emit(fmt.Sprintf("FastTempHold%d:postCheckRollback+reWakeGranted+enqueue", i), func(ns *spFairState) {
+						ns.pOwner = -1
 						ns.prod[i] = spProdWaitingP
 						spQueuePush(ns, i, mut)
-						if spWakeOnePWaiter(ns, mut) {
-							ns.handTarget = spHandWaiter
+						if mut != spMutantRollbackOmitsReWakeGranted {
+							if spWakeOnePWaiter(ns, mut) {
+								ns.handTarget = spHandWaiter
+							}
 						}
 					})
 				}
+				return out
+			}
+		}
+	}
+
+	// 0e. Syscall-return M entering rtReacquirePFromSyscall fast-path admission check
+	// right at the P-release window (pOwner == -1):
+	//   - spProdFastPreChecked: already saw genuine active==0 at T0, now performs
+	//     raw rtAcquireIdleP CAS into spProdFastTempHold (pOwner == 4).
+	//   - spProdSyscallReturn: checks packed rtPWaitActive (unless wakeSplitWindow mutant).
+	if s.pOwner == -1 {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdFastPreChecked {
+				emit(fmt.Sprintf("FastPreChecked%d:tempReserveIdlePCAS", i), func(ns *spFairState) {
+					ns.pOwner = 4
+					ns.prod[i] = spProdFastTempHold
+				})
 				return out
 			}
 			if s.prod[i] == spProdSyscallReturn {
