@@ -1,14 +1,17 @@
 package goir_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/parser"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/types"
 )
@@ -348,7 +351,7 @@ func main() {
 }
 `
 	pkg := buildTestGoIRPkg(t, "main", src)
-	raw := pkg.Summary()
+	raw := goir.ComputeSummary(pkg)
 	bySym := make(map[string]goir.FuncSummary, len(raw.Funcs))
 	for _, fs := range raw.Funcs {
 		bySym[fs.Sym] = fs
@@ -523,5 +526,104 @@ func main() {
 	}
 	if !found {
 		t.Fatal("missing main.gtlsPtr global")
+	}
+}
+
+func TestNoUnsafeParamMaskTypeBudgetAndDirectOpSelectN(t *testing.T) {
+	// 1. Exponential empty-struct DAG (T0 -> T1 -> ... -> T8, 16 fields each =
+	// 16^8 paths) must stay bounded by typeMayHoldPointer's work budget and
+	// finish instantaneously instead of hanging in exponential traversal.
+	dagPkg := goir.NewPackage("example.com/typedag", 8, 8)
+	curT := dagPkg.AddStructType("example.com/typedag.T0", nil)
+	for lvl := 1; lvl <= 8; lvl++ {
+		fields := make([]goir.FieldDesc, 16)
+		for fi := range fields {
+			fields[fi] = goir.FieldDesc{Name: fmt.Sprintf("F%d", fi), TypeID: curT}
+		}
+		curT = dagPkg.AddStructType(fmt.Sprintf("example.com/typedag.T%d", lvl), fields)
+	}
+	ptrT8 := dagPkg.AddPointerType(curT)
+	sigDAG := dagPkg.AddFuncType([]goir.TypeID{ptrT8}, nil, directive.CallConvGo, false)
+	fbDAG := dagPkg.NewFuncBuilder("example.com/typedag.Use", sigDAG)
+	bDAG := fbDAG.NewBlock()
+	bDAG.Set(goir.Ret())
+	dagPkg.AddFunc(fbDAG)
+	dagPkg.Freeze()
+
+	start := time.Now()
+	if sum := goir.ComputeSummary(dagPkg); sum == nil || len(sum.Funcs) != 1 {
+		t.Fatalf("unexpected ComputeSummary(dagPkg): %+v", sum)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("ComputeSummary() on 16^8 empty-struct DAG took %v, want bounded (< 200ms)", elapsed)
+	}
+
+	// 2. Direct GoIR test where OpSelectN from a tainted tuple is the SOLE path
+	// from param p to an unsafe callee (no OpFieldAddr or OpStore in viaSelectN).
+	pkg := goir.NewPackage("example.com/seln", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	pi64T := pkg.AddPointerType(i64T)
+	ppi64T := pkg.AddPointerType(pi64T)
+	pppi64T := pkg.AddPointerType(ppi64T)
+	uptrT := pkg.AddBasicType(goir.TypeUnsafePtr)
+	memT := pkg.MemType()
+	sT := pkg.AddStructType("example.com/seln.S", []goir.FieldDesc{
+		{Name: "n", TypeID: i64T, Offset: 0},
+		{Name: "p", TypeID: ppi64T, Offset: 8},
+	})
+	psT := pkg.AddPointerType(sT)
+	sigMut := pkg.AddFuncType([]goir.TypeID{pi64T}, nil, directive.CallConvGo, false)
+	sigVoid := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+
+	// mutate(p *int64) converts p to unsafe.Pointer -> noUnsafeMask = 0.
+	fbMut := pkg.NewFuncBuilder("example.com/seln.mutate", sigMut)
+	bMut := fbMut.NewBlock()
+	_ = bMut.AddOp(goir.OpConvert, uptrT, ssa.NoValue, 0, 0, 0, fbMut.Param(0))
+	bMut.Set(goir.Ret())
+	pkg.AddFunc(fbMut)
+
+	// viaSelectN(p *int64): ONLY OpMakeTuple + OpSelectN + OpCall(mutate, q).
+	mutSym := pkg.InternSymbol("example.com/seln.mutate")
+	fbSel := pkg.NewFuncBuilder("example.com/seln.viaSelectN", sigMut)
+	bSel := fbSel.NewBlock()
+	c0 := bSel.AddConstInt(i64T, 0)
+	tupRes, selMem := bSel.AddMemOp(goir.OpMakeTuple, fbSel.InitMem(), 0, 0, 0, []goir.TypeID{pi64T, i64T}, fbSel.Param(0), c0.ID())
+	_, _ = bSel.AddMemOp(goir.OpCall, selMem.ID(), 0, mutSym, 0, nil, tupRes[0].ID())
+	bSel.Set(goir.Ret())
+	pkg.AddFunc(fbSel)
+
+	// caller(): s := S{p: &tmp}; viaSelectN(&s.n); *s.p = &x -> MUST report alloc/safepoint.
+	selSym := pkg.InternSymbol("example.com/seln.viaSelectN")
+	fbCall := pkg.NewFuncBuilder("example.com/seln.caller", sigVoid)
+	bCall := fbCall.NewBlock()
+	aS, m1 := bCall.AddMemOp(goir.OpAlloc, fbCall.InitMem(), 0, 0, sT, []goir.TypeID{psT})
+	aTmp, m2 := bCall.AddMemOp(goir.OpAlloc, m1.ID(), 0, 0, pi64T, []goir.TypeID{ppi64T})
+	spAddr := bCall.AddOp(goir.OpFieldAddr, pppi64T, ssa.NoValue, 1, 0, 0, aS[0].ID())
+	m3 := bCall.AddOp(goir.OpStore, memT, m2.ID(), 0, 0, 0, spAddr.ID(), aTmp[0].ID())
+	snAddr := bCall.AddOp(goir.OpFieldAddr, pi64T, ssa.NoValue, 0, 0, 0, aS[0].ID())
+	_, m4 := bCall.AddMemOp(goir.OpCall, m3.ID(), 0, selSym, 0, nil, snAddr.ID())
+	aX, m5 := bCall.AddMemOp(goir.OpAlloc, m4.ID(), 0, 0, i64T, []goir.TypeID{pi64T})
+	ldP := bCall.AddOp(goir.OpLoad, ppi64T, m5.ID(), 0, 0, 0, spAddr.ID())
+	_ = bCall.AddOp(goir.OpStore, memT, m5.ID(), 0, 0, 0, ldP.ID(), aX[0].ID())
+	bCall.Set(goir.Ret())
+	pkg.AddFunc(fbCall)
+	if err := pkg.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze: %v", err)
+	}
+
+	raw := goir.ComputeSummary(pkg)
+	foundCaller := false
+	for _, fs := range raw.Funcs {
+		if fs.Sym != "example.com/seln.caller" {
+			continue
+		}
+		foundCaller = true
+		if fs.RuntimeInit&goir.UsesAlloc == 0 || !fs.LocalAlloc || !fs.LocalSafepoint {
+			t.Fatalf("caller via direct OpSelectN taint = (UsesAlloc=%v, LocalAlloc=%v, LocalSafepoint=%v), want all true",
+				fs.RuntimeInit&goir.UsesAlloc != 0, fs.LocalAlloc, fs.LocalSafepoint)
+		}
+	}
+	if !foundCaller {
+		t.Fatal("missing summary for example.com/seln.caller")
 	}
 }

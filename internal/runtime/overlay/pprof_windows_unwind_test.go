@@ -278,6 +278,12 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 		v2TailR8End   = uint32(0x1c40)
 		v2TailR8UI    = uint32(0x3a00)
 		v2TailR8RFOff = uint32(0x4160)
+
+		// v2 UNWIND_INFO with nonterminal UWOP_EPILOG (end=0, offFromEnd=0x20, size=7)
+		v2NonTermStart = uint32(0x1d00)
+		v2NonTermEnd   = uint32(0x1d40)
+		v2NonTermUI    = uint32(0x3b00)
+		v2NonTermRFOff = uint32(0x4180)
 	)
 
 	// Primary body + epilogues + jumps:
@@ -427,6 +433,19 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 	binary.LittleEndian.PutUint16(img[v2TailR8UI+4:], uint16(7)|(6<<8)|(1<<12)) // UWOP_EPILOG size=7, end=1
 	binary.LittleEndian.PutUint16(img[v2TailR8UI+6:], uint16(4)|(2<<8)|(4<<12)) // ALLOC_SMALL (4*8+8 = 40)
 
+	// Dedicated v2 UNWIND_INFO with nonterminal UWOP_EPILOG (end=0, offFromEnd=0x20, size=7):
+	// [v2NonTermEnd-0x20, v2NonTermEnd-0x20+7): add rsp, 40 (48 83 C4 28); jmp r8 (41 FF E0)
+	// Also place 41 FF E0 at [v2NonTermEnd-3, v2NonTermEnd) to verify end=0 does NOT accept function end.
+	copy(img[v2NonTermEnd-0x20:], []byte{0x48, 0x83, 0xC4, 0x28, 0x41, 0xFF, 0xE0})
+	copy(img[v2NonTermEnd-3:], []byte{0x41, 0xFF, 0xE0})
+	img[v2NonTermUI+0] = 0x02 // ver=2
+	img[v2NonTermUI+1] = 0x04
+	img[v2NonTermUI+2] = 3 // 2 UWOP_EPILOG + 1 ALLOC_SMALL
+	img[v2NonTermUI+3] = 0x00
+	binary.LittleEndian.PutUint16(img[v2NonTermUI+4:], uint16(7)|(6<<8)|(0<<12))    // UWOP_EPILOG size=7, end=0
+	binary.LittleEndian.PutUint16(img[v2NonTermUI+6:], uint16(0x20)|(6<<8)|(0<<12)) // UWOP_EPILOG offFromEnd=0x20
+	binary.LittleEndian.PutUint16(img[v2NonTermUI+8:], uint16(4)|(2<<8)|(4<<12))    // ALLOC_SMALL 40
+
 	primRF := putRF(img, primRFOff, primStart, primEnd, primUI)
 	childRF := putRF(img, childRFOff, childStart, childEnd, childUI)
 	badChildRF := putRF(img, badChildRFOff, badChildStart, badChildEnd, badChildUI)
@@ -439,6 +458,7 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 	badTgtRF := putRF(img, badTgtRFOff, badTgtStart, badTgtEnd, badTgtUI)
 	v2TailRF := putRF(img, v2TailRFOff, v2TailStart, v2TailEnd, v2TailUI)
 	v2TailR8RF := putRF(img, v2TailR8RFOff, v2TailR8Start, v2TailR8End, v2TailR8UI)
+	v2NonTermRF := putRF(img, v2NonTermRFOff, v2NonTermStart, v2NonTermEnd, v2NonTermUI)
 
 	mockFns = []mockFnEntry{
 		{imgBase + uintptr(primStart), imgBase + uintptr(primEnd), primRF},
@@ -453,6 +473,7 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 		{imgBase + uintptr(badTgtStart), imgBase + uintptr(badTgtEnd), badTgtRF},
 		{imgBase + uintptr(v2TailStart), imgBase + uintptr(v2TailEnd), v2TailRF},
 		{imgBase + uintptr(v2TailR8Start), imgBase + uintptr(v2TailR8End), v2TailR8RF},
+		{imgBase + uintptr(v2NonTermStart), imgBase + uintptr(v2NonTermEnd), v2NonTermRF},
 	}
 
 	run := func(regions []mockMemRegion, pc uintptr, rf *winRuntimeFunction, ctx winContext) (bool, []uintptr) {
@@ -540,6 +561,16 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 	}
 	if ok, _ := run(tinyStack, imgBase+uintptr(v2TailR8End-3), v2TailR8RF, ctxTop); !ok {
 		t.Fatal("v2 declared UWOP_EPILOG at 41 FF E0 (jmp r8) with only [RSP, RSP+8) mapped must succeed")
+	}
+	// Nonterminal v2 UWOP_EPILOG (end=0, offFromEnd=0x20, size=7):
+	if ok, _ := run(tinyStack, imgBase+uintptr(v2NonTermEnd-0x20), v2NonTermRF, winContext{rsp: 0x70000100}); !ok {
+		t.Fatal("v2 nonterminal UWOP_EPILOG add rsp, 40; jmp r8 must succeed")
+	}
+	if ok, _ := run(tinyStack, imgBase+uintptr(v2NonTermEnd-0x20+4), v2NonTermRF, ctxTop); !ok {
+		t.Fatal("v2 nonterminal UWOP_EPILOG at 41 FF E0 with only [RSP, RSP+8) mapped must succeed")
+	}
+	if ok, _ := run(tinyStack, imgBase+uintptr(v2NonTermEnd-3), v2NonTermRF, ctxTop); ok {
+		t.Fatal("v2 nonterminal UWOP_EPILOG (end=0) must NOT treat function-end 41 FF E0 as epilogue")
 	}
 
 	// 6. Chained-fragment jmp rel32 vs genuine tail-call jmp rel32 vs unknown/corrupt target.

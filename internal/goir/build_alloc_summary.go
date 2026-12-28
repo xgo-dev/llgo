@@ -353,16 +353,22 @@ func argCanMutatePointers(p *Package, v Value) bool {
 		if !pt.Valid() || pt.Kind() != TypePointer {
 			return true
 		}
-		return typeMayHoldPointer(p, pt.Elem(), 0)
+		return typeMayHoldPointer(p, pt.Elem())
 	default:
 		return true
 	}
 }
 
-func typeMayHoldPointer(p *Package, t Type, depth int) bool {
-	if !t.Valid() || depth > 8 {
+func typeMayHoldPointer(p *Package, t Type) bool {
+	budget := 64
+	return typeMayHoldPointerWalk(p, t, 0, &budget)
+}
+
+func typeMayHoldPointerWalk(p *Package, t Type, depth int, budget *int) bool {
+	if !t.Valid() || depth > 8 || *budget <= 0 {
 		return true
 	}
+	*budget--
 	if t.HasPointers() {
 		return true
 	}
@@ -370,10 +376,10 @@ func typeMayHoldPointer(p *Package, t Type, depth int) bool {
 	case TypeUintptr, TypeUnsafePtr, TypePointer, TypeInterface, TypeFunc, TypeMap, TypeChan, TypeSlice, TypeString:
 		return true
 	case TypeArray:
-		return typeMayHoldPointer(p, t.Elem(), depth+1)
+		return typeMayHoldPointerWalk(p, t.Elem(), depth+1, budget)
 	case TypeStruct:
 		for i := range t.NumFields() {
-			if typeMayHoldPointer(p, p.Type(t.Field(i).TypeID), depth+1) {
+			if typeMayHoldPointerWalk(p, p.Type(t.Field(i).TypeID), depth+1, budget) {
 				return true
 			}
 		}
@@ -393,7 +399,7 @@ func callResultMayHoldPointer(p *Package, t Type) bool {
 			if !et.Valid() || et.Kind() == TypeMem || et.Kind() == TypeVoid {
 				continue
 			}
-			if typeMayHoldPointer(p, et, 0) {
+			if typeMayHoldPointer(p, et) {
 				return true
 			}
 		}
@@ -402,7 +408,7 @@ func callResultMayHoldPointer(p *Package, t Type) bool {
 	if t.Kind() == TypeMem || t.Kind() == TypeVoid {
 		return false
 	}
-	return typeMayHoldPointer(p, t, 0)
+	return typeMayHoldPointer(p, t)
 }
 
 // computeNoUnsafeParamMask returns a bitmask of scalar-pointer parameters of f
@@ -420,7 +426,7 @@ func computeNoUnsafeParamMask(p *Package, f Func, noUnsafeCallee map[string]uint
 	var candidateMask uint64
 	for idx := range nParams {
 		pt := sig.Param(idx)
-		if pt.Valid() && pt.Kind() == TypePointer && !typeMayHoldPointer(p, pt.Elem(), 0) {
+		if pt.Valid() && pt.Kind() == TypePointer && !typeMayHoldPointer(p, pt.Elem()) {
 			candidateMask |= uint64(1) << idx
 		}
 	}
@@ -511,7 +517,7 @@ func computeNoUnsafeParamMask(p *Package, f Func, noUnsafeCallee map[string]uint
 						compromiseSlot(a)
 					}
 				case OpCmpEQ, OpCmpNE:
-					if typeMayHoldPointer(p, v.Type(), 0) {
+					if typeMayHoldPointer(p, v.Type()) {
 						failAllArgs(v)
 						continue
 					}
@@ -528,7 +534,7 @@ func computeNoUnsafeParamMask(p *Package, f Func, noUnsafeCallee map[string]uint
 							failParam(slotTaint[r])
 						}
 						taintVal(vid, slotTaint[r])
-					} else if typeMayHoldPointer(p, v.Type(), 0) {
+					} else if typeMayHoldPointer(p, v.Type()) {
 						// Loading a pointer or pointer-bearing aggregate through a
 						// non-local/parameter pointer fails closed on that param.
 						failParam(paramTaint[a0])
@@ -560,7 +566,7 @@ func computeNoUnsafeParamMask(p *Package, f Func, noUnsafeCallee map[string]uint
 						continue
 					}
 					// Writing a plain untainted non-pointer scalar into *p is allowed.
-					if !typeMayHoldPointer(p, f.Value(val).Type(), 0) && paramTaint[val] == 0 {
+					if !typeMayHoldPointer(p, f.Value(val).Type()) && paramTaint[val] == 0 {
 						continue
 					}
 					failParam(paramTaint[dst] | paramTaint[val])
