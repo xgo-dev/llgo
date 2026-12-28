@@ -93,7 +93,7 @@ func (d *Driver) lowerPackageToCGU(
 	}
 	if err := coro.LowerInto(work, prep.facts, coro.Options{
 		Mode:         coroMode,
-		OptimizeSize: cfg.OptLevel == build.OptOz,
+		OptimizeSize: cfg.OptLevel == build.OptOz && !pkgGC.DisableOpt,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 5 coro %s: %w", pkgPath, err)
 	}

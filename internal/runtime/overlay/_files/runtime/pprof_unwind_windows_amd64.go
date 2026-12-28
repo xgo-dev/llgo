@@ -268,10 +268,24 @@ func winProfValidateEpilog(proc, curPC, fnStart, fnEnd uintptr, ctx *winContext)
 	return true, winProfValidateRange(proc, simRSP, 8)
 }
 
+type winProfChainBlock struct {
+	uinfo     uintptr
+	prologOff uintptr
+	count     int
+	frameReg  byte
+	frameOff  uintptr
+	flags     byte
+}
+
 // winProfValidateUnwindFrame parses fn's PE32+ UNWIND_INFO (including chained
 // RUNTIME_FUNCTION blocks and x64 epilogues) via ReadProcessMemory and probes
 // every stack and frame-register slot that RtlVirtualUnwind can dereference so
 // a corrupted or partially unmapped non-leaf frame never faults the sampler.
+//
+// Pass 1 collects the child->parent UNW_FLAG_CHAININFO chain (up to
+// winUnwMaxChainDepth blocks, stack-allocated) and resolves any inherited
+// establisher frame base from the parent/primary record before Pass 2 validates
+// child SAVE_NONVOL/SAVE_XMM128 offsets against that establisher base.
 //
 //go:nosplit
 func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFunction, ctx *winContext) bool {
@@ -282,7 +296,6 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 	if origRSP == 0 || (origRSP&7) != 0 {
 		return false
 	}
-	simRSP := origRSP
 	var curFn winRuntimeFunction
 	if !winProfReadBytes(proc, uintptr(unsafe.Pointer(fn)), unsafe.Pointer(&curFn), unsafe.Sizeof(curFn)) {
 		return false
@@ -293,10 +306,14 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 		return ok
 	}
 
-	firstBlock := true
-	machFrame := false
+	var chain [winUnwMaxChainDepth]winProfChainBlock
+	var codes [256]uint16
+	nBlocks := 0
 	hasFPBase := false
 	establisherBase := origRSP
+	chainDone := false
+
+	// Pass 1: walk child -> parent chain and resolve effective establisher base.
 	for depth := 0; depth < winUnwMaxChainDepth; depth++ {
 		hops := 0
 		for (curFn.unwindData & 1) != 0 {
@@ -328,7 +345,7 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 		frameOff := uintptr(hdr[3]>>4) * 16
 
 		prologOff := ^uintptr(0)
-		if firstBlock {
+		if depth == 0 {
 			fnStart := imageBase + uintptr(curFn.beginAddress)
 			if curPC < fnStart {
 				return false
@@ -337,17 +354,22 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 				prologOff = curPC - fnStart
 			}
 		}
-		firstBlock = false
-
-		var codes [256]uint16
-		if count > 0 {
-			if !winProfReadBytes(proc, uinfo+4, unsafe.Pointer(&codes[0]), uintptr(count)*2) {
-				return false
-			}
+		chain[nBlocks] = winProfChainBlock{
+			uinfo:     uinfo,
+			prologOff: prologOff,
+			count:     count,
+			frameReg:  frameReg,
+			frameOff:  frameOff,
+			flags:     flags,
 		}
+		nBlocks++
 
-		// Carry establisher frame base across UNW_FLAG_CHAININFO blocks.
 		if frameReg != 0 && !hasFPBase {
+			if count > 0 {
+				if !winProfReadBytes(proc, uinfo+4, unsafe.Pointer(&codes[0]), uintptr(count)*2) {
+					return false
+				}
+			}
 			setFPActive := false
 			for i := 0; i < count; {
 				c := codes[i]
@@ -377,21 +399,45 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 				establisherBase = fpBase
 			}
 		}
+
+		if (flags & winUnwFlagChainInfo) == 0 {
+			chainDone = true
+			break
+		}
+		alignedCodes := (count + 1) &^ 1
+		chainAddr := uinfo + 4 + uintptr(alignedCodes)*2
+		if !winProfReadBytes(proc, chainAddr, unsafe.Pointer(&curFn), unsafe.Sizeof(curFn)) {
+			return false
+		}
+	}
+	if !chainDone || nBlocks == 0 {
+		return false
+	}
+
+	// Pass 2: validate every unwind-accessed stack/frame slot child -> parent.
+	simRSP := origRSP
+	machFrame := false
+	for bi := 0; bi < nBlocks; bi++ {
+		blk := chain[bi]
+		if blk.count > 0 {
+			if !winProfReadBytes(proc, blk.uinfo+4, unsafe.Pointer(&codes[0]), uintptr(blk.count)*2) {
+				return false
+			}
+		}
 		saveBase := simRSP
 		if hasFPBase {
 			saveBase = establisherBase
 		}
-
-		for i := 0; i < count; {
+		for i := 0; i < blk.count; {
 			c := codes[i]
 			cOff := uintptr(byte(c))
 			op := byte(c>>8) & 0x0F
 			info := byte(c>>12) & 0x0F
 			step := winProfUnwindCodeSlots(op, info)
-			if step == 0 || i+step > count {
+			if step == 0 || i+step > blk.count {
 				return false
 			}
-			if prologOff < cOff {
+			if blk.prologOff < cOff {
 				i += step
 				continue
 			}
@@ -422,14 +468,14 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 				}
 				simRSP += sz
 			case winUnwOpSetFPReg:
-				if frameReg == 0 {
+				if blk.frameReg == 0 {
 					return false
 				}
-				fpVal, ok := winProfCtxIntReg(ctx, frameReg)
-				if !ok || fpVal < frameOff {
+				fpVal, ok := winProfCtxIntReg(ctx, blk.frameReg)
+				if !ok || fpVal < blk.frameOff {
 					return false
 				}
-				fpBase := fpVal - frameOff
+				fpBase := fpVal - blk.frameOff
 				if (fpBase&7) != 0 || fpBase < origRSP || fpBase-origRSP > winProfMaxFPStride {
 					return false
 				}
@@ -477,26 +523,9 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 			}
 			i += step
 		}
-
-		if (flags & winUnwFlagChainInfo) == 0 {
-			if !machFrame {
-				if !winProfValidateRange(proc, simRSP, 8) {
-					return false
-				}
-				if simRSP >= origRSP && !winProfValidateRange(proc, origRSP, (simRSP-origRSP)+8) {
-					return false
-				}
-			} else if simRSP > origRSP && !winProfValidateRange(proc, origRSP, simRSP-origRSP) {
-				return false
-			}
-			return true
-		}
-
-		alignedCodes := (count + 1) &^ 1
-		chainAddr := uinfo + 4 + uintptr(alignedCodes)*2
-		if !winProfReadBytes(proc, chainAddr, unsafe.Pointer(&curFn), unsafe.Sizeof(curFn)) {
-			return false
-		}
 	}
-	return false
+	if !machFrame {
+		return winProfValidateRange(proc, simRSP, 8)
+	}
+	return true
 }

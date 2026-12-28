@@ -215,7 +215,18 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 		section = ".llgo.gls"
 	}
 
-	if g.External {
+	isExternal := g.External
+	if g.Sym == "runtime.gTLS" && b.pkg.PkgPath() != "runtime" {
+		// Cross-package //go:linkname aliases to runtime.gTLS always refer to
+		// runtime's thread-local definition; emit an external TLS declaration
+		// so ELF linkers never reject a non-TLS weak definition mismatch and
+		// swiftself rewriting can prune unused declarations cleanly.
+		isExternal = true
+		if !b.disableTLS {
+			tlsModel = lir.TLSInitialExec
+		}
+	}
+	if isExternal {
 		physTID, err := b.ensureTypes().LowerMemType(g.TypeID)
 		if err != nil {
 			return fmt.Errorf("staticdata: extern global %q: %w", g.Sym, err)

@@ -8,9 +8,9 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
@@ -60,75 +60,6 @@ func requiresRuntimeSym(sym string) bool {
 		return true
 	}
 	return strings.HasPrefix(sym, "runtime.") && !isMinimalFreestandingRuntimeSym(sym)
-}
-
-func callHasSwiftSelfParam(v *lir.Value, caller *lir.Func, allFuncs map[string]*lir.Func) bool {
-	if sig, ok := caller.CallSig(v.ID); ok && len(sig.Params) > 0 {
-		return sig.Params[len(sig.Params)-1].Attr&lir.ParamSwiftSelf != 0
-	}
-	if v.Op == lir.OpCall {
-		if callee := allFuncs[v.AuxSym]; callee != nil && len(callee.Spec.Sig.Params) > 0 {
-			return callee.Spec.Sig.Params[len(callee.Spec.Sig.Params)-1].Attr&lir.ParamSwiftSelf != 0
-		}
-	}
-	return false
-}
-
-// funcUsesSwiftSelfNonPassthrough reports whether fn accesses its hidden
-// swiftself TLS parameter for anything other than forwarding it untouched as
-// the hidden swiftself argument of a Go-ABI call (for example, loading from or
-// taking the address of a //go:linkname runtime.gTLS symbol after
-// rewriteFuncWithSwiftSelfTLS rewrote OpSymAddr("runtime.gTLS") to OpParam).
-func funcUsesSwiftSelfNonPassthrough(fn *lir.Func, allFuncs map[string]*lir.Func) bool {
-	tlsIdx := -1
-	for i, p := range fn.Spec.Sig.Params {
-		if p.Attr&lir.ParamSwiftSelf != 0 {
-			tlsIdx = i
-			break
-		}
-	}
-	if tlsIdx < 0 {
-		return false
-	}
-	var tlsVals map[ssa.ValueID]bool
-	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			if v.Op == lir.OpParam && v.AuxInt == int64(tlsIdx) {
-				if tlsVals == nil {
-					tlsVals = make(map[ssa.ValueID]bool, 2)
-				}
-				tlsVals[v.ID] = true
-			}
-		}
-	}
-	if len(tlsVals) == 0 {
-		return false
-	}
-	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			nArgs := v.NumArgs()
-			for k := range nArgs {
-				if !tlsVals[fn.ValueArg(v.ID, k)] {
-					continue
-				}
-				if (v.Op == lir.OpCall || v.Op == lir.OpCallIndirect) &&
-					k == nArgs-1 && callHasSwiftSelfParam(v, fn, allFuncs) {
-					continue
-				}
-				return true
-			}
-		}
-		for c := range b.NumControls() {
-			if tlsVals[b.Control(c)] {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // cguRequiresRuntimeStartup reports whether any executable/reachable function
@@ -201,7 +132,7 @@ func cguRequiresRuntimeStartup(cgu *lir.CGU) bool {
 		for len(funcQueue) > 0 {
 			fn := funcQueue[0]
 			funcQueue = funcQueue[1:]
-			if funcUsesSwiftSelfNonPassthrough(fn, allFuncs) {
+			if fn.UsesSwiftSelfNonPassthrough(allFuncs) {
 				return true
 			}
 			for bi := range fn.NumBlocks() {
@@ -369,6 +300,17 @@ func resolvePkgSaturatingFloatToInt(cfg build.Config, prep *preparedBuild, pkgPa
 		return false, err
 	}
 	return opts.SaturatingFloatToInt, nil
+}
+
+func pkgBackendOptions(base backend.Options, cfg build.Config, prep *preparedBuild, pkgPath string) (backend.Options, error) {
+	pkgGC, err := resolvePkgGCFlags(cfg, prep, pkgPath)
+	if err != nil {
+		return backend.Options{}, err
+	}
+	if pkgGC.DisableOpt {
+		base.OptLevel = backend.OptO0
+	}
+	return base, nil
 }
 
 func gcFlagsOptionsByte(opts build.GCFlagsPkgOptions) byte {

@@ -1,6 +1,7 @@
 package dag
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -346,5 +347,59 @@ func TestPerPackageConverthashCacheKeyAndScoping(t *testing.T) {
 	}
 	if rtGC, err := resolveRuntimeUnitGCFlags(build.Config{GCFlags: []string{"std=-l -N -d=converthash=qy"}}, nil); err != nil || !rtGC.SaturatingFloatToInt || !rtGC.DisableInline || !rtGC.DisableOpt {
 		t.Fatalf("resolveRuntimeUnitGCFlags(std=-l -N -d=converthash=qy) = (%+v, %v)", rtGC, err)
+	}
+}
+
+func TestInspectPackagesPerPackageDisableOpt(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/inspn\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(modDir, "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "lib", "lib.go"), []byte("package lib\n\n//go:noinline\nfunc Add(a, b int) int { return a + b }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte("package main\n\nimport \"example.com/inspn/lib\"\n\n//go:noinline\nfunc compute(x int) int { return lib.Add(x, 1) }\n\nfunc main() { println(compute(41)) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	drv, err := NewDriver(DriverConfig{
+		Backend:  be,
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	defer drv.Close()
+
+	arts, _, err := drv.InspectPackages(context.Background(), build.Config{
+		Dir:      modDir,
+		Target:   spec,
+		OptLevel: build.OptOz,
+		GCFlags:  []string{"example.com/inspn/lib=-N"},
+	}, false, ".")
+	if err != nil {
+		t.Fatalf("InspectPackages: %v", err)
+	}
+	libArt := arts["example.com/inspn/lib"]
+	mainArt := arts["main"]
+	if libArt == nil || mainArt == nil {
+		t.Fatalf("missing artifacts: lib=%v main=%v", libArt != nil, mainArt != nil)
+	}
+	if strings.Contains(libArt.IR, "minsize") {
+		t.Fatalf("example.com/inspn/lib with -gcflags=...=-N must NOT emit minsize:\n%s", libArt.IR)
+	}
+	if !strings.Contains(mainArt.IR, "minsize") {
+		t.Fatalf("main under OptOz without -N must retain minsize:\n%s", mainArt.IR)
 	}
 }
