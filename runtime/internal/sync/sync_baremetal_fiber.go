@@ -56,8 +56,8 @@ func (o *Once) Do(f OnceFunc) c.Int {
 	return 0
 }
 
-func pthreadCondInit(_ *Cond, _ *CondAttr) c.Int      { return 0 }
-func pthreadCondDestroy(_ *Cond) c.Int                { return 0 }
-func pthreadCondSignal(_ *Cond) c.Int                 { return 0 }
-func pthreadCondBroadcast(_ *Cond) c.Int              { return 0 }
-func pthreadCondWait(_ *Cond, _ *Mutex) c.Int         { return 0 }
+func pthreadCondInit(_ *Cond, _ *CondAttr) c.Int { return 0 }
+func pthreadCondDestroy(_ *Cond) c.Int           { return 0 }
+func pthreadCondSignal(_ *Cond) c.Int            { return 0 }
+func pthreadCondBroadcast(_ *Cond) c.Int         { return 0 }
+func pthreadCondWait(_ *Cond, _ *Mutex) c.Int    { return 0 }

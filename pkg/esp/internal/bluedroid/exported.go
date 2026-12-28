@@ -318,7 +318,7 @@ func osalQueueSendToFront(h, item uintptr, tickMs uint32) int32 {
 // first word = the pp sig). The wifi pp task's stream should mirror what
 // pp_post increments; signals absent here never reach any consumer.
 var (
-	sigHistGo   [24]uint32
+	sigHistGo    [24]uint32
 	sigHistOther uint32
 )
 
@@ -487,7 +487,7 @@ func cPoolReset(off uint32)
 // PoolMark/PoolReset expose the SRAM scratch watermark: everything the
 // radio allocated before the mark is permanent; the ladder resets to it
 // before each round to reclaim the per-scan buffers the blob abandons.
-func PoolMark() uint32    { return cPoolMark() }
+func PoolMark() uint32     { return cPoolMark() }
 func PoolReset(off uint32) { cPoolReset(off) }
 func SramHistReset()       { cSramHistReset() }
 

@@ -661,14 +661,14 @@ func (c *TCPConn) writeTo(w io.Writer) (int64, error) {
 	return genericWriteTo(c, w)
 }
 
-func setNoDelay(fd *netFD, noDelay bool) error           { return nil }
-func setKeepAlive(fd *netFD, keepalive bool) error       { return nil }
-func setKeepAliveIdle(fd *netFD, d time.Duration) error  { return nil }
+func setNoDelay(fd *netFD, noDelay bool) error              { return nil }
+func setKeepAlive(fd *netFD, keepalive bool) error          { return nil }
+func setKeepAliveIdle(fd *netFD, d time.Duration) error     { return nil }
 func setKeepAliveInterval(fd *netFD, d time.Duration) error { return nil }
-func setKeepAliveCount(fd *netFD, n int) error           { return nil }
-func setReadBuffer(fd *netFD, bytes int) error           { return nil }
-func setWriteBuffer(fd *netFD, bytes int) error          { return nil }
-func setLinger(fd *netFD, sec int) error                 { return nil }
+func setKeepAliveCount(fd *netFD, n int) error              { return nil }
+func setReadBuffer(fd *netFD, bytes int) error              { return nil }
+func setWriteBuffer(fd *netFD, bytes int) error             { return nil }
+func setLinger(fd *netFD, sec int) error                    { return nil }
 
 func (r *Resolver) lookupIP(ctx context.Context, network, host string) ([]IPAddr, error) {
 	_ = network

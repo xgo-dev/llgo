@@ -264,6 +264,7 @@ func Fflush(fp FilePtr) Int
 // Setbuf with a nil buffer switches the stream unbuffered (ISO C:
 // setbuf(fp, NULL) == setvbuf(fp, NULL, _IONBF, BUFSIZ), without having
 // to spell the libc-specific mode constant).
+//
 //go:linkname Setbuf C.setbuf
 func Setbuf(fp FilePtr, buf Pointer)
 

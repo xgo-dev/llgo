@@ -320,7 +320,7 @@ func (s *Subscription) Next(timeoutMs int32) (Event, error) {
 		gosched()
 		vTaskDelay(pollQuantumMs / tickMs)
 	}
- select {
+	select {
 	case ev := <-s.ch:
 		return ev, nil
 	default:

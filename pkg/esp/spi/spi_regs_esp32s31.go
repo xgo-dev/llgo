@@ -41,14 +41,14 @@ const (
 	// spi_clock_reg_t). clkcnt_l [5:0], clkcnt_h [11:6], clkcnt_n [17:12],
 	// clkdiv_pre [21:18], clk_edge_sel bit 22, clk_equ_sysclk bit 31.
 	// SPI_LL_MAX_PRE_DIV_NUM = SPI_CLKDIV_PRE+1 = 16 (spi_ll.h:49).
-	spiClkCntLShift           = 0
-	spiClkCntHShift           = 6
-	spiClkCntNShift           = 12
-	spiClkDivPreShift         = 18
-	spiClkCntLMask     uint32 = 0x3F
-	spiClkCntHMask     uint32 = 0x3F
-	spiClkCntNMask     uint32 = 0x3F
-	spiClkDivPreMask   uint32 = 0x0F
+	spiClkCntLShift          = 0
+	spiClkCntHShift          = 6
+	spiClkCntNShift          = 12
+	spiClkDivPreShift        = 18
+	spiClkCntLMask    uint32 = 0x3F
+	spiClkCntHMask    uint32 = 0x3F
+	spiClkCntNMask    uint32 = 0x3F
+	spiClkDivPreMask  uint32 = 0x0F
 
 	// USER fields (spi_reg.h SPI_USER_REG; spi_struct.h spi_user_reg_t).
 	spiUserDoutdin     uint32 = 1 << 0  // full duplex: MISO sampled while MOSI clocks
