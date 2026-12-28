@@ -545,15 +545,17 @@ typedef int (*local_cb_t)(int);
 	src := `package probeinfer
 
 /*
-#cgo CPPFLAGS: -I` + dir + `
+#cgo CPPFLAGS: -I` + filepath.ToSlash(dir) + `
 #include <string.h>
 #include <math.h>
 #include <errno.h>
-#include <unistd.h>
+#include <stdlib.h>
 #include "local_test.h"
 
+extern int c_blocking_ext(int x);
+
 #define PRE_ADD(a, b) ((a) + (b))
-#define PRE_SLEEP(n) sleep(n)
+#define PRE_BLOCK(n) c_blocking_ext(n)
 
 static inline size_t p_strlen(const char *s) { return strlen(s); }
 static inline void *p_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
@@ -565,7 +567,7 @@ static inline int p_errno(int x) {
 static inline int p_macro_add(int a, int b) { return PRE_ADD(a, b); }
 static inline int p_local_add(int a, int b) { return LOCAL_ADD(a, b); }
 
-static inline int p_macro_sleep(int x) { PRE_SLEEP(1); return x; }
+static inline int p_macro_block(int x) { return PRE_BLOCK(x); }
 static inline int p_local_spin(int x) { LOCAL_SPIN; return x; }
 static inline int p_local_cb_param(local_cb_t cb, int x) { (void)cb; return x + 1; }
 */
@@ -579,7 +581,7 @@ func Use(s *C.char, dst, src unsafe.Pointer, x C.int) {
 	_, _ = C.p_errno(x)
 	_ = C.p_macro_add(x, 1)
 	_ = C.p_local_add(x, 1)
-	_ = C.p_macro_sleep(x)
+	_ = C.p_macro_block(x)
 	_ = C.p_local_spin(x)
 	_ = C.p_local_cb_param(dst, x)
 }
@@ -591,7 +593,25 @@ func Use(s *C.char, dst, src unsafe.Pointer, x C.int) {
 	for _, fn := range []string{"p_strlen", "p_memcpy", "p_sin", "p_errno", "p_macro_add", "p_local_add"} {
 		assertNonBlockingState(t, res, fn, true, true)
 	}
-	for _, fn := range []string{"p_macro_sleep", "p_local_spin", "p_local_cb_param"} {
+	for _, fn := range []string{"p_macro_block", "p_local_spin", "p_local_cb_param"} {
 		assertNonBlockingState(t, res, fn, false, false)
+	}
+}
+
+func TestScanMSVCFuncPtrTypedefs(t *testing.T) {
+	hdr := `
+typedef int (__cdecl *win_cb_t)(int);
+typedef void (__stdcall *win_proc_t)(void *);
+typedef win_cb_t win_cb_alias_t;
+`
+	got := make(map[string]bool)
+	scanFuncPtrTypedefsFromHeader(hdr, got)
+	for _, want := range []string{"win_cb_t", "win_proc_t", "win_cb_alias_t"} {
+		if !got[want] {
+			t.Errorf("expected %q in funcPtrTypedefs, got %v", want, got)
+		}
+	}
+	if got["__cdecl"] || got["__stdcall"] {
+		t.Errorf("calling convention leaked as typedef name: %v", got)
 	}
 }

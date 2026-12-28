@@ -378,10 +378,11 @@ func (p *inferParser) parseTopDecl() {
 		case "static":
 			isStatic = true
 			p.next()
-		case "inline", "__inline", "__inline__":
+		case "inline", "__inline", "__inline__", "__forceinline":
 			isInline = true
 			p.next()
-		case "register", "auto", "__extension__", "_Noreturn", "noreturn":
+		case "register", "auto", "__extension__", "_Noreturn", "noreturn",
+			"__cdecl", "_cdecl", "__stdcall", "_stdcall", "__fastcall", "_fastcall", "__vectorcall", "__thiscall":
 			p.next()
 		case "_Atomic":
 			hasAtomic = true
@@ -407,7 +408,7 @@ doneSpec:
 	baseIsFP := p.unit.funcPtrTypedefs[baseName]
 
 	for !p.eof() {
-		for p.peek().text == "*" || isCTypeQualifier(p.peek().text) || p.peek().text == "_Atomic" {
+		for p.peek().text == "*" || isCTypeQualifier(p.peek().text) || isMSCallConvOrPtrMod(p.peek().text) || p.peek().text == "_Atomic" {
 			if p.next().text == "_Atomic" {
 				hasAtomic = true
 			}
@@ -622,43 +623,38 @@ func (p *inferParser) parseInferParamList() (paramNames map[string]bool, variadi
 }
 
 func inspectInferParam(seg []cTok, funcPtrTypedefs map[string]bool) (name string, isFP, hasAtomic bool) {
+	firstParen := -1
 	for idx, t := range seg {
 		if t.text == "_Atomic" {
 			hasAtomic = true
-		}
-		if t.kind == cTokIdent && funcPtrTypedefs[t.text] {
+		} else if t.kind == cTokIdent && funcPtrTypedefs[t.text] {
 			isFP = true
-		}
-		if t.text == "(" && (idx == 0 || !isDeclAttrIntro(seg[idx-1].text)) {
+		} else if t.text == "(" && (idx == 0 || !isDeclAttrIntro(seg[idx-1].text)) {
 			isFP = true
+			if firstParen < 0 {
+				firstParen = idx
+			}
 		}
 	}
-	if isFP {
-		for idx := 0; idx < len(seg); idx++ {
-			if seg[idx].text == "(" && (idx == 0 || !isDeclAttrIntro(seg[idx-1].text)) {
-				if closeIdx := findMatchingParen(seg, idx); closeIdx > idx {
-					if id := extractDeclaratorIdentToks(seg[idx+1 : closeIdx]); id != "" {
-						return id, true, hasAtomic
-					}
-				}
-				if idx > 0 && seg[idx-1].kind == cTokIdent && !isCTypeKeywordOrQual(seg[idx-1].text) {
-					return seg[idx-1].text, true, hasAtomic
-				}
-				break
+	if firstParen >= 0 {
+		if closeIdx := findMatchingParen(seg, firstParen); closeIdx > firstParen {
+			if id := extractDeclaratorIdentToks(seg[firstParen+1 : closeIdx]); id != "" {
+				return id, true, hasAtomic
 			}
+		}
+		if firstParen > 0 && seg[firstParen-1].kind == cTokIdent && !isCTypeKeywordOrQual(seg[firstParen-1].text) {
+			return seg[firstParen-1].text, true, hasAtomic
 		}
 	}
 	for idx := len(seg) - 1; idx >= 0; idx-- {
 		if seg[idx].text == "]" {
-			depth := 1
-			for idx--; idx >= 0 && depth > 0; idx-- {
-				if seg[idx].text == "]" {
+			for depth := 1; idx > 0 && depth > 0; {
+				if idx--; seg[idx].text == "]" {
 					depth++
 				} else if seg[idx].text == "[" {
 					depth--
 				}
 			}
-			idx++
 			continue
 		}
 		if seg[idx].kind == cTokIdent && !isCTypeKeywordOrQual(seg[idx].text) && !funcPtrTypedefs[seg[idx].text] {
@@ -672,8 +668,7 @@ func inspectInferParam(seg []cTok, funcPtrTypedefs map[string]bool) (name string
 }
 
 func findMatchingParen(toks []cTok, openIdx int) int {
-	depth := 1
-	for i := openIdx + 1; i < len(toks); i++ {
+	for i, depth := openIdx+1, 1; i < len(toks); i++ {
 		if toks[i].text == "(" {
 			depth++
 		} else if toks[i].text == ")" {
@@ -691,11 +686,9 @@ func extractDeclaratorIdentToks(toks []cTok) string {
 		if t.kind != cTokIdent {
 			continue
 		}
-		if isDeclAttrIntro(t.text) {
-			if i+1 < len(toks) && toks[i+1].text == "(" {
-				if end := findMatchingParen(toks, i+1); end > i {
-					i = end
-				}
+		if isDeclAttrIntro(t.text) && i+1 < len(toks) && toks[i+1].text == "(" {
+			if end := findMatchingParen(toks, i+1); end > i {
+				i = end
 			}
 			continue
 		}
@@ -732,12 +725,21 @@ func isCPrimTypeWord(s string) bool {
 	return false
 }
 
+func isMSCallConvOrPtrMod(s string) bool {
+	switch s {
+	case "__cdecl", "_cdecl", "__stdcall", "_stdcall", "__fastcall", "_fastcall",
+		"__vectorcall", "__thiscall", "__unaligned", "__ptr32", "__ptr64":
+		return true
+	}
+	return false
+}
+
 func isCTypeKeywordOrQual(s string) bool {
-	if isCPrimTypeWord(s) || isCTypeQualifier(s) {
+	if isCPrimTypeWord(s) || isCTypeQualifier(s) || isMSCallConvOrPtrMod(s) {
 		return true
 	}
 	switch s {
-	case "struct", "union", "enum", "static", "extern", "typedef", "inline", "__inline", "__inline__", "register", "auto", "_Atomic":
+	case "struct", "union", "enum", "static", "extern", "typedef", "inline", "__inline", "__inline__", "__forceinline", "register", "auto", "_Atomic":
 		return true
 	}
 	return false
