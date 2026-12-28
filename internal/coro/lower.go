@@ -116,7 +116,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		_, framePtrTID, slotTIDs := helpers.buildFrameStructType(fn, plan)
 
 		if applySingleBodyLayout(work, baseOccupied, fn, plan) {
-			if err := lowerSingleBodyFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
+			if err := lowerSingleBodyFunc(work, fn, plan, helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
 				return fmt.Errorf("coro: lower single-body %s: %w", fn.Sym(), err)
 			}
 		} else {
@@ -124,7 +124,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 			if err := lowerInitialFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
 				return fmt.Errorf("coro: lower initial %s: %w", fn.Sym(), err)
 			}
-			if err := buildResumeFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
+			if err := buildResumeFunc(work, fn, plan, helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
 				return fmt.Errorf("coro: build resume %s: %w", fn.Sym(), err)
 			}
 		}
@@ -161,7 +161,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		if err := lowerInitialFunc(work, ufn, plan, helpers, framePtrTID, slotTIDs); err != nil {
 			return fmt.Errorf("coro: lower initial %s: %w", ufn.Sym(), err)
 		}
-		if err := buildResumeFunc(work, ufn, plan, helpers, framePtrTID, slotTIDs); err != nil {
+		if err := buildResumeFunc(work, ufn, plan, helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
 			return fmt.Errorf("coro: build resume %s: %w", ufn.Sym(), err)
 		}
 		work.SetCoroFrameMeta(ufn.Sym(), plan.layout.toGoIRMeta(ufn.Sym()))

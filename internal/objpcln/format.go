@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	FlagSkip      uint32 = 1 << 0
-	FlagMainEntry uint32 = 1 << 1
-	FlagCompact   uint32 = 1 << 2 // payload uses v2 compact format
-	FlagPCShift2  uint32 = 1 << 3 // all PC offsets & inline ranges are 4-byte aligned (shifted >> 2)
-	FlagWrapper   uint32 = 1 << 4 // compiler-synthesized wrapper transparent to direct-defer recover()
+	FlagSkip         uint32 = 1 << 0
+	FlagMainEntry    uint32 = 1 << 1
+	FlagCompact      uint32 = 1 << 2 // payload uses v2 compact format
+	FlagPCShift2     uint32 = 1 << 3 // all PC offsets & inline ranges are 4-byte aligned (shifted >> 2)
+	FlagWrapper      uint32 = 1 << 4 // compiler-synthesized wrapper transparent to direct-defer recover()
+	FlagCoroBoundary uint32 = 1 << 5 // runtime coroutine entry boundary (rtCoroRunInitial / rtCoroRunResume)
 )
 
 // ObjectFormat identifies the native relocatable object container format.
@@ -253,9 +254,9 @@ func ClassifyFlags(cguID, sym string) uint32 {
 	if sym == "main" && cguID == "llgo.entry.main" {
 		return FlagMainEntry
 	}
-	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
-		strings.HasSuffix(sym, "$deferUnwind$resume") {
-		return FlagSkip
+	if (cguID == "runtime" || strings.HasPrefix(cguID, "runtime#")) &&
+		(sym == "runtime.rtCoroRunInitial" || sym == "runtime.rtCoroRunResume") {
+		return FlagCoroBoundary
 	}
 	switch sym {
 	case "runtime.rtRuntimeErrorPanic",

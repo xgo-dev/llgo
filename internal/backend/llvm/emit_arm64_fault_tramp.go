@@ -11,13 +11,20 @@ import "strings"
 //   - x2 = runtime.rtPanicFault code address
 //   - x19..x30, d8..d15, sp = exact register state at the faulting instruction.
 //
-// By using x16 as the DWARF return column (.cfi_return_column 16) while saving
-// x30 in its own register slot (.cfi_offset 30, ...), Apple libunwind and Linux
-// libgcc_s restore SP, callee-saved registers, and the faulting leaf's live LR
-// (x30) natively when stepping out of this frame into faultPC+4. That handles
-// genuinely frameless leaves, stack-allocating/callee-saving leaves without x30
-// spills, framed leaves, shrink-wrapped leaves, and SP-relative native callers
-// uniformly with zero runtime probing or heuristics.
+// Stack layout (304 bytes = 176-byte save area + untouched 128-byte Darwin
+// arm64 red zone at [orig_sp - 128, orig_sp) = [sp + 176, sp + 304)):
+//   - Leaving [orig_sp - 128, orig_sp) completely untouched guarantees that a
+//     Darwin arm64 leaf spilling callee-saved registers into its red zone is
+//     unwound cleanly with exact register restoration.
+//   - Using x16 as the DWARF return column (.cfi_return_column 16) while saving
+//     x30 in its own register slot (.cfi_offset 30, -216) lets Apple libunwind
+//     and Linux libgcc_s restore SP, callee-saved registers, and the faulting
+//     leaf's live LR (x30) natively when stepping into faultPC+4.
+//   - runtime.rtArm64FaultTrampolineRetOff returns the exact assembler-computed
+//     byte offset from rtArm64FaultTrampoline to the return site right after
+//     `blr x2` via a 2-instruction pure-immediate leaf function (avoiding
+//     Mach-O .subsections_via_symbols atom splitting, avoiding .bss collisions,
+//     and avoiding any magic byte window in runtime PC filtering).
 func (e *emitter) emitArm64FaultTrampoline() {
 	pf := e.definedFuncs["runtime.rtPanicFault"]
 	if pf == nil || pf.NumBlocks() == 0 {
@@ -28,21 +35,28 @@ func (e *emitter) emitArm64FaultTrampoline() {
 		return
 	}
 	var lines []string
+	var retLabel, startSym, offSym string
 	switch {
 	case e.rt.isMachO:
+		startSym = "_runtime.rtArm64FaultTrampoline"
+		retLabel = "LrtArm64FaultTrampRet"
+		offSym = "_runtime.rtArm64FaultTrampolineRetOff"
 		lines = []string{
 			".section __TEXT,__text,regular,pure_instructions",
 			".p2align 2",
-			".globl _runtime.rtArm64FaultTrampoline",
-			"_runtime.rtArm64FaultTrampoline:",
+			".globl " + startSym,
+			startSym + ":",
 		}
 	case e.rt.isELF && strings.Contains(e.rt.triple, "linux"):
+		startSym = "runtime.rtArm64FaultTrampoline"
+		retLabel = ".LrtArm64FaultTrampRet"
+		offSym = "runtime.rtArm64FaultTrampolineRetOff"
 		lines = []string{
 			`.section .text,"ax",@progbits`,
 			".p2align 2",
-			".globl runtime.rtArm64FaultTrampoline",
-			".type runtime.rtArm64FaultTrampoline,@function",
-			"runtime.rtArm64FaultTrampoline:",
+			".globl " + startSym,
+			".type " + startSym + ",@function",
+			startSym + ":",
 		}
 	default:
 		return
@@ -51,38 +65,39 @@ func (e *emitter) emitArm64FaultTrampoline() {
 	lines = append(lines,
 		".cfi_startproc",
 		".cfi_return_column 16",
-		"sub sp, sp, #192",
-		".cfi_def_cfa_offset 192",
+		// Reserve 176B trampoline save area + 128B untouched red zone = 304B.
+		"sub sp, sp, #304",
+		".cfi_def_cfa_offset 304",
 		"stp x19, x20, [sp, #0]",
-		".cfi_offset 19, -192",
-		".cfi_offset 20, -184",
+		".cfi_offset 19, -304",
+		".cfi_offset 20, -296",
 		"stp x21, x22, [sp, #16]",
-		".cfi_offset 21, -176",
-		".cfi_offset 22, -168",
+		".cfi_offset 21, -288",
+		".cfi_offset 22, -280",
 		"stp x23, x24, [sp, #32]",
-		".cfi_offset 23, -160",
-		".cfi_offset 24, -152",
+		".cfi_offset 23, -272",
+		".cfi_offset 24, -264",
 		"stp x25, x26, [sp, #48]",
-		".cfi_offset 25, -144",
-		".cfi_offset 26, -136",
+		".cfi_offset 25, -256",
+		".cfi_offset 26, -248",
 		"stp x27, x28, [sp, #64]",
-		".cfi_offset 27, -128",
-		".cfi_offset 28, -120",
+		".cfi_offset 27, -240",
+		".cfi_offset 28, -232",
 		"stp x29, x30, [sp, #80]",
-		".cfi_offset 29, -112",
-		".cfi_offset 30, -104",
+		".cfi_offset 29, -224",
+		".cfi_offset 30, -216",
 		"stp d8, d9, [sp, #96]",
-		".cfi_offset 72, -96",
-		".cfi_offset 73, -88",
+		".cfi_offset 72, -208",
+		".cfi_offset 73, -200",
 		"stp d10, d11, [sp, #112]",
-		".cfi_offset 74, -80",
-		".cfi_offset 75, -72",
+		".cfi_offset 74, -192",
+		".cfi_offset 75, -184",
 		"stp d12, d13, [sp, #128]",
-		".cfi_offset 76, -64",
-		".cfi_offset 77, -56",
+		".cfi_offset 76, -176",
+		".cfi_offset 77, -168",
 		"stp d14, d15, [sp, #144]",
-		".cfi_offset 78, -48",
-		".cfi_offset 79, -40",
+		".cfi_offset 78, -160",
+		".cfi_offset 79, -152",
 		// Guard nil/unaligned jump targets (e.g. calling a nil function pointer):
 		// fall back to x30 (caller return address) instead of faultPC+4.
 		"cmp x1, #4096",
@@ -95,14 +110,32 @@ func (e *emitter) emitArm64FaultTrampoline() {
 		"mov x16, x30",
 		"2:",
 		"str x16, [sp, #160]",
-		".cfi_offset 16, -32",
+		".cfi_offset 16, -144",
 		"add x29, sp, #80",
 		"blr x2",
+		retLabel+":",
 		"brk #1",
 		".cfi_endproc",
 	)
 	if e.rt.isELF {
-		lines = append(lines, ".size runtime.rtArm64FaultTrampoline, . - runtime.rtArm64FaultTrampoline")
+		lines = append(lines, ".size "+startSym+", . - "+startSym)
+	}
+	lines = append(lines,
+		".p2align 2",
+		".globl "+offSym,
+	)
+	if e.rt.isELF {
+		lines = append(lines, ".type "+offSym+",@function")
+	}
+	lines = append(lines,
+		offSym+":",
+		".cfi_startproc",
+		"mov x0, #("+retLabel+" - "+startSym+")",
+		"ret",
+		".cfi_endproc",
+	)
+	if e.rt.isELF {
+		lines = append(lines, ".size "+offSym+", . - "+offSym)
 	}
 
 	e.out.WriteByte('\n')

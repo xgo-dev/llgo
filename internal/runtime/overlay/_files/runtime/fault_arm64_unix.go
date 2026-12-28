@@ -15,6 +15,11 @@ import "unsafe"
 func rtArm64FaultTrampoline()
 
 //go:nosplit
+//go:nowritebarrierrec
+//go:linkname rtArm64FaultTrampolineRetOff runtime.rtArm64FaultTrampolineRetOff
+func rtArm64FaultTrampolineRetOff() uintptr
+
+//go:nosplit
 func rtFaultArm64TrampolineCodePtr() uintptr {
 	fn := rtArm64FaultTrampoline
 	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
@@ -26,10 +31,21 @@ func rtFaultArm64TrampolineCodePtr() uintptr {
 
 //go:nosplit
 //go:nowritebarrierrec
+func rtFaultArm64TrampolineRetPC() uintptr {
+	tramp := rtFaultArm64TrampolineCodePtr()
+	if tramp == 0 {
+		return 0
+	}
+	return tramp + rtArm64FaultTrampolineRetOff()
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func rtIsFaultTrampolinePC(retPC, entry uintptr) bool {
 	tramp := rtFaultArm64TrampolineCodePtr()
 	if tramp == 0 {
 		return false
 	}
-	return entry == tramp || (retPC > tramp && retPC <= tramp+128)
+	wantRet := tramp + rtArm64FaultTrampolineRetOff()
+	return retPC == wantRet || (entry == tramp && retPC >= tramp && retPC <= wantRet)
 }

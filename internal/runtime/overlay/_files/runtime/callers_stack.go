@@ -673,7 +673,9 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 							q--
 						}
 						symName, _ := osSymbolNameViewForPC(q)
-						if symName == "" || rtIsSingleBodyResumeFunc(symName) {
+						if symName == "" ||
+							(gFlags[j] == byte(ehWrapKindSingleBody) && rtIsSingleBodyResumeFunc(symName)) ||
+							(gFlags[j] == byte(ehWrapKindDeferUnwind) && rtIsDeferUnwindSymName(symName)) {
 							continue
 						}
 					}

@@ -39,7 +39,7 @@ func buildKnownWasmSyms(funcNames map[uint32]string) map[string]bool {
 	return m
 }
 
-func extractDWARFPclntabEntries(module []byte, info *WasmCodeInfo, funcNames map[uint32]string) []PclntabEntry {
+func extractDWARFPclntabEntries(module []byte, info *WasmCodeInfo, funcNames map[uint32]string, origOwners map[string]string) []PclntabEntry {
 	d, codeOff, err := openWasmDWARF(module)
 	if err != nil || d == nil || codeOff < 0 {
 		return nil
@@ -89,11 +89,11 @@ func extractDWARFPclntabEntries(module []byte, info *WasmCodeInfo, funcNames map
 	}
 	subprogName := make(map[dwarf.Offset]string, len(subprogRaw))
 	for off, raw := range subprogRaw {
-		subprogName[off] = formatWasmGoFuncName(raw, knownSyms)
+		subprogName[off] = formatWasmGoFuncName(raw, knownSyms, origOwners)
 	}
 	for i := range funcs {
 		if funcs[i].FuncName != "" {
-			funcs[i].FuncName = formatWasmGoFuncName(funcs[i].FuncName, knownSyms)
+			funcs[i].FuncName = formatWasmGoFuncName(funcs[i].FuncName, knownSyms, origOwners)
 		}
 	}
 
@@ -107,7 +107,7 @@ func extractDWARFPclntabEntries(module []byte, info *WasmCodeInfo, funcNames map
 			if byPC[body.CodeOffset] {
 				continue
 			}
-			nm := formatWasmGoFuncName(funcNames[body.FuncIndex], knownSyms)
+			nm := formatWasmGoFuncName(funcNames[body.FuncIndex], knownSyms, origOwners)
 			if nm == "" {
 				continue
 			}
@@ -257,7 +257,7 @@ func extractDWARFPclntabEntries(module []byte, info *WasmCodeInfo, funcNames map
 			}
 			if calleeName == "" {
 				if n, ok := e.Val(dwarf.AttrName).(string); ok && n != "" {
-					calleeName = formatWasmGoFuncName(n, knownSyms)
+					calleeName = formatWasmGoFuncName(n, knownSyms, origOwners)
 				}
 			}
 			callFile := ""
@@ -344,12 +344,12 @@ func extractDWARFPclntabEntries(module []byte, info *WasmCodeInfo, funcNames map
 	return funcs
 }
 
-func extractCodeAndNameEntries(info *WasmCodeInfo, funcNames map[uint32]string) []PclntabEntry {
+func extractCodeAndNameEntries(info *WasmCodeInfo, funcNames map[uint32]string, origOwners map[string]string) []PclntabEntry {
 	knownSyms := buildKnownWasmSyms(funcNames)
 	if info != nil && len(info.Bodies) > 0 {
 		out := make([]PclntabEntry, 0, len(info.Bodies))
 		for _, b := range info.Bodies {
-			if name := formatWasmGoFuncName(funcNames[b.FuncIndex], knownSyms); name != "" {
+			if name := formatWasmGoFuncName(funcNames[b.FuncIndex], knownSyms, origOwners); name != "" {
 				out = append(out, PclntabEntry{PC: b.CodeOffset, FnSize: b.Size, FuncName: name})
 			}
 		}
@@ -367,7 +367,7 @@ func extractCodeAndNameEntries(info *WasmCodeInfo, funcNames map[uint32]string) 
 	slices.Sort(idxs)
 	out := make([]PclntabEntry, 0, len(idxs))
 	for _, idx := range idxs {
-		out = append(out, PclntabEntry{PC: uint64(idx), FuncName: formatWasmGoFuncName(funcNames[idx], knownSyms)})
+		out = append(out, PclntabEntry{PC: uint64(idx), FuncName: formatWasmGoFuncName(funcNames[idx], knownSyms, origOwners)})
 	}
 	return out
 }
@@ -660,8 +660,12 @@ func cleanPCLNFile(path string) string {
 	return path
 }
 
-func formatWasmGoFuncName(sym string, knownSyms map[string]bool) string {
+func formatWasmGoFuncName(sym string, knownSyms map[string]bool, origOwners map[string]string) string {
 	s := sym
+	if owner := origOwners[sym]; owner != "" {
+		s = owner
+		goto doneCoro
+	}
 	for {
 		switch {
 		case strings.HasSuffix(s, "$rescoro"):

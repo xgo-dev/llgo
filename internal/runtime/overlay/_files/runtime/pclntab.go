@@ -429,6 +429,21 @@ func rtIsSingleBodyResumeFunc(name string) bool {
 	return n > 10 && name[n-10:] == "$sb$resume"
 }
 
+func rtIsDeferUnwindSymName(name string) bool {
+	n := len(name)
+	if (n > 12 && name[n-12:] == "$deferUnwind") ||
+		(n > 13 && name[n-13:] == "$resumeUnwind") ||
+		(n > 12 && name[n-12:] == ".$deferChain") {
+		return true
+	}
+	for i := 0; i+13 <= n; i++ {
+		if name[i:i+13] == "$deferUnwind$" || name[i:i+13] == ".$deferChain$" {
+			return true
+		}
+	}
+	return false
+}
+
 func rtIsSkipLogicalFunc(name string) bool {
 	switch name {
 	case "runtime.rtRuntimeErrorPanic", "runtime.rtRangeFuncPanic", "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds", "runtime.panicdivide", "runtime.panicshift",
@@ -438,10 +453,7 @@ func rtIsSkipLogicalFunc(name string) bool {
 		"runtime.rtCallResume":
 		return true
 	}
-	n := len(name)
-	return (n > 12 && name[n-12:] == "$deferUnwind") ||
-		(n > 13 && name[n-13:] == "$resumeUnwind") ||
-		(n > 19 && name[n-19:] == "$deferUnwind$resume")
+	return false
 }
 
 func rtPCLNFileLineForPC(pc uintptr) (file string, line int) {

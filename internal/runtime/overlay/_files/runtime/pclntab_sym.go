@@ -10,11 +10,12 @@ import "unsafe"
 // programs that do not import package runtime.
 
 const (
-	pclnFlagSkip      uint32 = 1 << 0
-	pclnFlagMainEntry uint32 = 1 << 1
-	pclnFlagCompact   uint32 = 1 << 2
-	pclnFlagPCShift2  uint32 = 1 << 3
-	pclnFlagWrapper   uint32 = 1 << 4
+	pclnFlagSkip         uint32 = 1 << 0
+	pclnFlagMainEntry    uint32 = 1 << 1
+	pclnFlagCompact      uint32 = 1 << 2
+	pclnFlagPCShift2     uint32 = 1 << 3
+	pclnFlagWrapper      uint32 = 1 << 4
+	pclnFlagCoroBoundary uint32 = 1 << 5
 
 	pclnLoadPolicyLazy       uint32 = 0
 	pclnLoadPolicyRequired   uint32 = 1

@@ -32,87 +32,7 @@ func TestE2E_EHFaultClobberAndLinknameProvenance(t *testing.T) {
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/ehprov\n\ngo 1.24\n")
-	writeTestFile(t, modDir, "frameless_leaf.c", `#include <stdint.h>
-unsigned char llgo_test_frameless_leaf(const unsigned char *p) { return *p; }
-uintptr_t llgo_test_frameless_leaf_addr(void) { return (uintptr_t)&llgo_test_frameless_leaf; }
-
-#if defined(__aarch64__)
-#if defined(__APPLE__)
-#define LLGO_ASM_SYM(x) "_" #x
-#define LLGO_ASM_TYPE(x) ""
-#define LLGO_ASM_SIZE(x) ""
-#else
-#define LLGO_ASM_SYM(x) #x
-#define LLGO_ASM_TYPE(x) ".type " #x ",@function\n"
-#define LLGO_ASM_SIZE(x) ".size " #x ", . - " #x "\n"
-#endif
-
-// Stack-allocating, callee-saved-spilling arm64 leaf WITHOUT spilling x30:
-// adjusts SP by 64B, spills and clobbers x19/x20, keeps return address in x30.
-__asm__(
-	".text\n"
-	".p2align 2\n"
-	".globl " LLGO_ASM_SYM(llgo_test_stack_alloc_leaf) "\n"
-	LLGO_ASM_TYPE(llgo_test_stack_alloc_leaf)
-	LLGO_ASM_SYM(llgo_test_stack_alloc_leaf) ":\n"
-	".cfi_startproc\n"
-	"sub sp, sp, #64\n"
-	".cfi_def_cfa_offset 64\n"
-	"stp x19, x20, [sp, #48]\n"
-	".cfi_offset 19, -16\n"
-	".cfi_offset 20, -8\n"
-	"mov x19, #0xdead\n"
-	"mov x20, #0xbeef\n"
-	"ldrb w0, [x0]\n"
-	"ldp x19, x20, [sp, #48]\n"
-	"add sp, sp, #64\n"
-	"ret\n"
-	".cfi_endproc\n"
-	LLGO_ASM_SIZE(llgo_test_stack_alloc_leaf)
-);
-
-// SP-relative native caller (-fomit-frame-pointer style: does NOT set up x29,
-// saves x30 strictly relative to SP, and calls fn(p) indirectly).
-__asm__(
-	".text\n"
-	".p2align 2\n"
-	".globl " LLGO_ASM_SYM(llgo_test_sp_rel_caller) "\n"
-	LLGO_ASM_TYPE(llgo_test_sp_rel_caller)
-	LLGO_ASM_SYM(llgo_test_sp_rel_caller) ":\n"
-	".cfi_startproc\n"
-	"sub sp, sp, #32\n"
-	".cfi_def_cfa_offset 32\n"
-	"str x30, [sp, #24]\n"
-	".cfi_offset 30, -8\n"
-	"mov x9, x0\n"
-	"mov x0, x1\n"
-	"blr x9\n"
-	"ldr x30, [sp, #24]\n"
-	"add sp, sp, #32\n"
-	"ret\n"
-	".cfi_endproc\n"
-	LLGO_ASM_SIZE(llgo_test_sp_rel_caller)
-);
-
-extern unsigned char llgo_test_stack_alloc_leaf(const unsigned char *p);
-extern unsigned char llgo_test_sp_rel_caller(unsigned char (*fn)(const unsigned char *), const unsigned char *p);
-#else
-__attribute__((noinline)) unsigned char llgo_test_stack_alloc_leaf(const unsigned char *p) {
-	volatile unsigned char buf[64];
-	buf[0] = 0x5a;
-	return buf[0] ^ *p;
-}
-__attribute__((noinline)) unsigned char llgo_test_sp_rel_caller(unsigned char (*fn)(const unsigned char *), const unsigned char *p) {
-	return fn(p);
-}
-#endif
-
-unsigned char llgo_test_call_stack_alloc_leaf(const unsigned char *p) {
-	return llgo_test_sp_rel_caller(&llgo_test_stack_alloc_leaf, p);
-}
-uintptr_t llgo_test_stack_alloc_leaf_addr(void) { return (uintptr_t)&llgo_test_stack_alloc_leaf; }
-uintptr_t llgo_test_sp_rel_caller_addr(void) { return (uintptr_t)&llgo_test_sp_rel_caller; }
-`)
+	writeTestFile(t, modDir, "frameless_leaf.c", ehFaultNativeFixturesC)
 	writeTestFile(t, modDir, "main.go", `package main
 
 import (
@@ -138,6 +58,46 @@ func cStackAllocLeafAddr() uintptr
 
 //go:linkname cSPRelCallerAddr C.llgo_test_sp_rel_caller_addr
 func cSPRelCallerAddr() uintptr
+
+//go:linkname cCallRedzoneLeaf C.llgo_test_call_redzone_leaf
+func cCallRedzoneLeaf(p *byte) byte
+
+//go:linkname cRedzoneLeafAddr C.llgo_test_redzone_leaf_addr
+func cRedzoneLeafAddr() uintptr
+
+//go:linkname cRunWithSentinels C.llgo_test_run_with_sentinels
+func cRunWithSentinels(mode int32) uint64
+
+//go:linkname rtFaultTrampPtr runtime.rtFaultArm64TrampolineCodePtr
+func rtFaultTrampPtr() uintptr
+
+//go:linkname rtFaultTrampRetPC runtime.rtFaultArm64TrampolineRetPC
+func rtFaultTrampRetPC() uintptr
+
+//go:linkname rtIsFaultTrampPC runtime.rtIsFaultTrampolinePC
+func rtIsFaultTrampPC(retPC, entry uintptr) bool
+
+var (
+	sentinelRec any
+	sentinelPCs [32]uintptr
+	sentinelN   int
+)
+
+//go:linkname goFaultCatchCB C.llgo_test_go_catch_cb
+//go:noinline
+func goFaultCatchCB(mode int32) {
+	sentinelRec = nil
+	sentinelN = 0
+	defer func() {
+		sentinelN = runtime.Callers(1, sentinelPCs[:])
+		sentinelRec = recover()
+	}()
+	if mode == 1 {
+		faultOut = cCallRedzoneLeaf((*byte)(unsafe.Pointer(uintptr(0x4800))))
+	} else {
+		faultOut = cCallStackAllocLeaf((*byte)(unsafe.Pointer(uintptr(0x4400))))
+	}
+}
 
 var (
 	clobberMask uintptr = 0x55aa55aa
@@ -488,38 +448,55 @@ func testStackAllocLeafThroughSPRelCaller() {
 	}
 	leafEntry := cStackAllocLeafAddr()
 	callerEntry := cSPRelCallerAddr()
-	var rec any
-	var pcs [32]uintptr
-	var n int
-	k1 := uint64(0x1122334455667788) ^ uint64(leafEntry)
-	k2 := uint64(0x99aabbccddeeff00) ^ uint64(callerEntry)
-	var recoveredCheck uint64
-	func() {
-		defer func() {
-			n = runtime.Callers(1, pcs[:])
-			rec = recover()
-			recoveredCheck = k1 ^ k2
-		}()
-		faultOut = cCallStackAllocLeaf((*byte)(unsafe.Pointer(uintptr(0x4400))))
-	}()
-	assertFaultError("stack-alloc-sp-rel-leaf", rec)
-	if recoveredCheck != (k1 ^ k2) {
-		panic(fmt.Sprintf("stack-alloc-sp-rel-leaf: callee-saved state corrupted: got=%#x want=%#x", recoveredCheck, k1^k2))
+	if badMask := cRunWithSentinels(0); badMask != 0 {
+		panic(fmt.Sprintf("stack-alloc-sp-rel-leaf: callee-saved hardware regs corrupted (mask=%#x)", badMask))
 	}
+	assertFaultError("stack-alloc-sp-rel-leaf", sentinelRec)
 	leafOff, callerOff := uintptr(0), uintptr(0)
-	for i := 0; i < n; i++ {
-		if leafOff == 0 && pcs[i] >= leafEntry && pcs[i] <= leafEntry+0x200 {
-			leafOff = pcs[i] - leafEntry
+	for i := 0; i < sentinelN; i++ {
+		if leafOff == 0 && sentinelPCs[i] >= leafEntry && sentinelPCs[i] <= leafEntry+0x200 {
+			leafOff = sentinelPCs[i] - leafEntry
 		}
-		if callerOff == 0 && pcs[i] >= callerEntry && pcs[i] <= callerEntry+0x200 {
-			callerOff = pcs[i] - callerEntry
+		if callerOff == 0 && sentinelPCs[i] >= callerEntry && sentinelPCs[i] <= callerEntry+0x200 {
+			callerOff = sentinelPCs[i] - callerEntry
 		}
 	}
 	if leafOff == 0 || callerOff == 0 {
-		panic(fmt.Sprintf("stack-alloc-sp-rel-leaf: missing leaf(%#x) or sp_rel_caller(%#x) in Callers pcs=%x", leafEntry, callerEntry, pcs[:n]))
+		panic(fmt.Sprintf("stack-alloc-sp-rel-leaf: missing leaf(%#x) or sp_rel_caller(%#x) in Callers pcs=%x", leafEntry, callerEntry, sentinelPCs[:sentinelN]))
 	}
 	fmt.Printf("FRAMED_OFF llgo_test_stack_alloc_leaf %x\n", leafOff)
 	fmt.Printf("FRAMED_OFF llgo_test_sp_rel_caller %x\n", callerOff)
+
+	if runtime.GOARCH == "arm64" && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
+		tramp := rtFaultTrampPtr()
+		retPC := rtFaultTrampRetPC()
+		if tramp == 0 || retPC <= tramp || retPC-tramp > 0x70 {
+			panic(fmt.Sprintf("bad arm64 fault trampoline range: tramp=%#x retPC=%#x", tramp, retPC))
+		}
+		if !rtIsFaultTrampPC(retPC, tramp) || !rtIsFaultTrampPC(retPC, 0) {
+			panic("rtIsFaultTrampolinePC failed to match exact return site")
+		}
+		if rtIsFaultTrampPC(retPC+4, retPC+4) || rtIsFaultTrampPC(retPC+8, retPC+8) || rtIsFaultTrampPC(retPC+8, 0) {
+			panic("rtIsFaultTrampolinePC wrongly matched PC after trampoline end")
+		}
+	}
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		rzEntry := cRedzoneLeafAddr()
+		if badMask := cRunWithSentinels(1); badMask != 0 {
+			panic(fmt.Sprintf("darwin-redzone-leaf: callee-saved hardware regs corrupted (mask=%#x)", badMask))
+		}
+		assertFaultError("darwin-redzone-leaf", sentinelRec)
+		rzOff := uintptr(0)
+		for i := 0; i < sentinelN; i++ {
+			if sentinelPCs[i] >= rzEntry && sentinelPCs[i] <= rzEntry+0x200 {
+				rzOff = sentinelPCs[i] - rzEntry
+				break
+			}
+		}
+		if rzOff == 0 {
+			panic(fmt.Sprintf("darwin-redzone-leaf: missing redzone leaf(%#x) in Callers pcs=%x", rzEntry, sentinelPCs[:sentinelN]))
+		}
+	}
 }
 
 func testIndirectClobberLeafFaults() {

@@ -139,4 +139,62 @@ func TestWasmPclntabPreservesDualBodyDollarSBOwner(t *testing.T) {
 			t.Errorf("entry[%d] (%s) FuncName = %q, want %q", i, names[i], sc.Entries[i].FuncName, w)
 		}
 	}
+
+	// Verify renamed collision resumes ($c1$resume and $c1$sb$resume) in
+	// name-only Wasm PCLN resolve to their exact recorded owner via both the
+	// embedded "llgo.coro_owners" custom section and explicit origOwners map.
+	var wasmRen []byte
+	wasmRen = append(wasmRen, 0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00)
+	wasmRen = append(wasmRen, 10, 16, 3,
+		4, 0, 0x41, 0x01, 0x0b,
+		4, 0, 0x41, 0x02, 0x0b,
+		4, 0, 0x41, 0x03, 0x0b,
+	)
+	renNames := []string{"main.F$c1$resume", "main.G$c1$sb$resume", "main.H$sb$resume"}
+	var rsub []byte
+	rsub = append(rsub, byte(len(renNames)))
+	for i, nm := range renNames {
+		rsub = append(rsub, byte(i), byte(len(nm)))
+		rsub = append(rsub, nm...)
+	}
+	wasmRen = wasmpack.AppendCustomSection(wasmRen, "name", append([]byte{1, byte(len(rsub))}, rsub...))
+	var ownerPayload []byte
+	for _, p := range [][2]string{
+		{"main.F$c1$resume", "main.F"},
+		{"main.G$c1$sb$resume", "main.G"},
+		{"main.H$sb$resume", "main.H$sb"},
+	} {
+		ownerPayload = append(ownerPayload, p[0]...)
+		ownerPayload = append(ownerPayload, 0)
+		ownerPayload = append(ownerPayload, p[1]...)
+		ownerPayload = append(ownerPayload, 0)
+	}
+	wasmWithOwners := wasmpack.AppendCustomSection(wasmRen, wasmpack.CoroOwnersCustomSection, ownerPayload)
+
+	scEmb, err := wasmpack.BuildPclntabSidecar(wasmWithOwners, "lazy")
+	if err != nil {
+		t.Fatalf("BuildPclntabSidecar(llgo.coro_owners): %v", err)
+	}
+	scArg, err := wasmpack.BuildPclntabSidecarWithOwners(wasmRen, "lazy", map[string]string{
+		"main.F$c1$resume":    "main.F",
+		"main.G$c1$sb$resume": "main.G",
+		"main.H$sb$resume":    "main.H$sb",
+	})
+	if err != nil {
+		t.Fatalf("BuildPclntabSidecarWithOwners: %v", err)
+	}
+	wantRen := []string{"main.F", "main.G", "main.H$sb"}
+	for _, pair := range []struct {
+		label string
+		sc    *wasmpack.PclntabSidecar
+	}{{"embedded", scEmb}, {"explicit", scArg}} {
+		if len(pair.sc.Entries) != 3 {
+			t.Fatalf("%s: expected 3 entries, got %d", pair.label, len(pair.sc.Entries))
+		}
+		for i, w := range wantRen {
+			if pair.sc.Entries[i].FuncName != w {
+				t.Errorf("%s entry[%d] (%s) FuncName = %q, want %q", pair.label, i, renNames[i], pair.sc.Entries[i].FuncName, w)
+			}
+		}
+	}
 }

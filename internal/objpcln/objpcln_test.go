@@ -41,8 +41,6 @@ func TestFormatGoFuncNameAndClassifyFlags(t *testing.T) {
 	}
 	for _, skipSym := range []string{
 		"runtime.ehRaisePanicVal",
-		"main.f$deferUnwind",
-		"main.g$resumeUnwind",
 		"runtime.rtCallRawFn0",
 		"runtime.rtCallRawFn1",
 		"runtime.rtCallFuncVal0",
@@ -57,10 +55,24 @@ func TestFormatGoFuncNameAndClassifyFlags(t *testing.T) {
 			t.Fatalf("ClassifyFlags(%q) = %#x, want FlagSkip", skipSym, got)
 		}
 	}
-	for _, nonSkipSym := range []string{"runtime.rtWorkerLoop", "runtime.rtWorkerEntry", "main.worker.$deferChain", "main.worker.$deferChain$resume"} {
+	for _, nonSkipSym := range []string{
+		"runtime.rtWorkerLoop",
+		"runtime.rtWorkerEntry",
+		"main.worker.$deferChain",
+		"main.worker.$deferChain$resume",
+		"main.f$deferUnwind",
+		"main.g$resumeUnwind",
+		"main.f$deferUnwind$resume",
+	} {
 		if got := ClassifyFlags("runtime", nonSkipSym); got&FlagSkip != 0 {
 			t.Fatalf("ClassifyFlags(%q) = %#x, must not set FlagSkip", nonSkipSym, got)
 		}
+	}
+	if got := ClassifyFlags("runtime", "runtime.rtCoroRunInitial"); got != FlagCoroBoundary {
+		t.Fatalf("ClassifyFlags(runtime, rtCoroRunInitial) = %#x, want FlagCoroBoundary", got)
+	}
+	if got := ClassifyFlags("main", "runtime.rtCoroRunInitial$sb$resume"); got&FlagCoroBoundary != 0 {
+		t.Fatalf("ClassifyFlags(main, runtime.rtCoroRunInitial$sb$resume) = %#x, must not set FlagCoroBoundary", got)
 	}
 }
 
@@ -84,6 +96,8 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 	addFn("example.com/pkg.WrapThunk$mval1$resume", 10, lir.AttrWrapper)
 	addFn("example.com/pkg.Real.$deferChain", 0, lir.AttrWrapper)
 	addFn("example.com/pkg.Fake.$deferChain", 10, 0)
+	addFn("example.com/pkg.Real$deferUnwind$resume", 0, lir.AttrWrapper)
+	addFn("example.com/pkg.Fake$deferUnwind$resume", 10, 0)
 	addFn("example.com/pkg.DualBody$resume", 10, 0)
 	addFn("(*example.com/pkg.Wrap).UserMethod", 42, 0)
 	addFn("(*example.com/pkg.Wrap).UserMethod$func1", 0, 0)
@@ -107,6 +121,12 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 	}
 	if meta, ok := m["_example.com/pkg.Fake.$deferChain"]; !ok || meta.flags&(FlagWrapper|FlagSkip) != 0 {
 		t.Fatalf("unmarked Fake.$deferChain meta = (%+v, ok=%v), must not set FlagWrapper or FlagSkip", meta, ok)
+	}
+	if meta, ok := m["_example.com/pkg.Real$deferUnwind$resume"]; !ok || meta.flags&(FlagWrapper|FlagSkip) != (FlagWrapper|FlagSkip) {
+		t.Fatalf("compiler Real$deferUnwind$resume meta = (%+v, ok=%v), want FlagWrapper|FlagSkip", meta, ok)
+	}
+	if meta, ok := m["_example.com/pkg.Fake$deferUnwind$resume"]; !ok || meta.flags&(FlagWrapper|FlagSkip) != 0 {
+		t.Fatalf("unmarked Fake$deferUnwind$resume meta = (%+v, ok=%v), must not set FlagWrapper or FlagSkip", meta, ok)
 	}
 	if meta, ok := m["_example.com/pkg.F$deferUnwind$c1$resume"]; !ok || meta.flags&(FlagWrapper|FlagSkip) != (FlagWrapper|FlagSkip) {
 		t.Fatalf("renamed F$deferUnwind$c1$resume meta = (%+v, ok=%v), want FlagWrapper|FlagSkip", meta, ok)

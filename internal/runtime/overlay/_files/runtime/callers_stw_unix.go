@@ -120,11 +120,14 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked
 			// PCLN is authoritative for savedLR's actual function: never drop a
 			// non-skip frameless helper that inherited a marked outer wrapper FP.
 			skipFrame = (pe.flags & pclnFlagSkip) != 0
-		} else if nextFP != 0 && ehWrapCursorKind(mp, &wrapCur, nextFP) == ehWrapKindSingleBody {
-			if dropMarked || fbase == nil {
-				skipFrame = true
-			} else {
-				flag = 1
+		} else if nextFP != 0 {
+			wk := ehWrapCursorKind(mp, &wrapCur, nextFP)
+			if wk == ehWrapKindSingleBody || wk == ehWrapKindDeferUnwind {
+				if dropMarked || fbase == nil {
+					skipFrame = true
+				} else {
+					flag = byte(wk)
+				}
 			}
 		}
 		if !skipFrame {

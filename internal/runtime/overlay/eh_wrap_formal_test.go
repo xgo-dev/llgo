@@ -517,17 +517,21 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 					t.Fatalf("%s/%s: EmitIR: %v", tc.goos, tc.goarch, err)
 				}
 				wantTrampSym := "runtime.rtArm64FaultTrampoline:"
+				wantOffSym := "runtime.rtArm64FaultTrampolineRetOff:"
 				if tc.goos == "darwin" {
 					wantTrampSym = "_runtime.rtArm64FaultTrampoline:"
+					wantOffSym = "_runtime.rtArm64FaultTrampolineRetOff:"
 				}
 				for _, need := range []string{
 					`module asm "` + wantTrampSym + `"`,
 					`module asm ".cfi_startproc"`,
 					`module asm ".cfi_return_column 16"`,
-					`module asm ".cfi_def_cfa_offset 192"`,
-					`module asm ".cfi_offset 30, -104"`,
-					`module asm ".cfi_offset 16, -32"`,
+					`module asm "sub sp, sp, #304"`,
+					`module asm ".cfi_def_cfa_offset 304"`,
+					`module asm ".cfi_offset 30, -216"`,
+					`module asm ".cfi_offset 16, -144"`,
 					`module asm "blr x2"`,
+					`module asm "` + wantOffSym + `"`,
 					`module asm ".cfi_endproc"`,
 				} {
 					if !strings.Contains(ir, need) {

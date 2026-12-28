@@ -446,10 +446,11 @@ func (ci *Frames) Next() (frame Frame, more bool) {
 	return rtResolveFrame(rawPC, true), ci.idx < len(ci.pcs)
 }
 
-func rtIsCoroBoundaryFunc(name string) bool {
-	return name == "runtime.rtCoroRunInitial" ||
-		name == "runtime.rtCoroRunResume" ||
-		name == "runtime.rtCallCoroFn"
+func rtIsCoroBoundaryEntry(fnAddr uintptr, flags uint32) bool {
+	if flags&pclnFlagCoroBoundary != 0 {
+		return true
+	}
+	return fnAddr != 0 && (fnAddr == rtCoroRunInitialPC || fnAddr == rtCoroRunResumePC)
 }
 
 func rtAppendCallerPC(pc []uintptr, remSkip, written *int, retPC, entry uintptr) bool {
@@ -586,13 +587,13 @@ func Callers(skip int, pc []uintptr) int {
 			}
 			pe := rtPCLNFindEntry(queryPC)
 			if pe != nil {
+				if rtIsCoroBoundaryEntry(pe.fnAddr, pe.flags) {
+					hitStop = true
+					break
+				}
 				nLog := rtPCLNExpandAt(pe, queryPC, &logical)
 				if nLog > 1 {
 					for k := 0; k < nLog; k++ {
-						if rtIsCoroBoundaryFunc(logical[k].name) {
-							hitStop = true
-							break
-						}
 						if rtIsSkipLogicalFunc(logical[k].name) {
 							continue
 						}
@@ -601,19 +602,12 @@ func Callers(skip int, pc []uintptr) int {
 							return written
 						}
 					}
-					if hitStop {
-						break
-					}
 				} else {
 					var name string
 					if nLog == 1 {
 						name = logical[0].name
 					} else {
 						name = rtPCLNEntryName(pe)
-					}
-					if rtIsCoroBoundaryFunc(name) {
-						hitStop = true
-						break
 					}
 					if pe.flags&pclnFlagSkip == 0 {
 						if rtIsSkipLogicalFunc(name) {
@@ -651,7 +645,7 @@ func Callers(skip int, pc []uintptr) int {
 			// carry defer ehCatchGoexit() LSDAs (unique unwind entries that never
 			// merge with frameless trampolines like rtCallRawFn1), so matching their
 			// exact entry PC is layout-independent and boundary-exact at all depths.
-			if entry != 0 && (entry == rtCoroRunInitialPC || entry == rtCoroRunResumePC) {
+			if rtIsCoroBoundaryEntry(entry, 0) {
 				hitStop = true
 				break
 			}
@@ -666,15 +660,18 @@ func Callers(skip int, pc []uintptr) int {
 				}
 			}
 			var fallbackName string
+			var symEntry uintptr
 			if fr, _, hit := rtLookupResolvedPC(queryPC, false); hit {
 				fallbackName = fr.Function
+				symEntry = fr.Entry
 			} else {
-				symName, symEntry := osSymbolNameViewForPC(queryPC)
+				var symName string
+				symName, symEntry = osSymbolNameViewForPC(queryPC)
 				if symEntry != 0 && (entry == 0 || (symEntry >= entry && symEntry <= queryPC)) {
 					fallbackName = symName
 				}
 			}
-			if rtIsCoroBoundaryFunc(fallbackName) {
+			if rtIsCoroBoundaryEntry(symEntry, 0) {
 				hitStop = true
 				break
 			}

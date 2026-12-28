@@ -210,6 +210,7 @@ func buildResumeFunc(
 	h *coroHelpers,
 	framePtrTID goir.TypeID,
 	slotTIDs []goir.TypeID,
+	baseOccupied map[string]bool,
 ) error {
 	fl := plan.layout
 	nSites := len(plan.sites)
@@ -273,7 +274,7 @@ func buildResumeFunc(
 	if plan.deferUnwindSym != "" && plan.deferStateVal != ssa.NoValue {
 		if stSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
 			stTID := fn.Value(plan.deferStateVal).TypeID()
-			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID)
+			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID, baseOccupied)
 			var stVal ssa.ValueID
 			if plan.deferStateInline {
 				stVal = fb.Block(b0).AddOp(goir.OpFieldAddr, stTID, ssa.NoValue, int64(4+stSlot), 0, 0, framePtr).ID()
@@ -427,8 +428,9 @@ func buildResumeUnwindFunc(
 	h *coroHelpers,
 	deferUnwindSym string,
 	statePtrTID goir.TypeID,
+	baseOccupied map[string]bool,
 ) goir.SymID {
-	resUnwindSym := fn.Sym() + ResumeUnwindSymSuffix
+	resUnwindSym := allocateResumeUnwindSym(baseOccupied, fn.Sym())
 	isDeferUnwind := isSelfUnwindFunc(fn)
 	isDeferChain := fn.IsWrapper() && strings.HasSuffix(fn.Sym(), ".$deferChain")
 	sigTID := work.AddFuncType([]goir.TypeID{h.uptrTID, h.uptrTID, statePtrTID}, nil, 0, false)
@@ -498,11 +500,7 @@ func buildResumeUnwindFunc(
 		fb.SetBlock(bDrain, goir.Ret())
 	}
 
-	if work.Func(resUnwindSym).Valid() {
-		work.ReplaceFunc(fb)
-	} else {
-		work.AddFunc(fb)
-	}
+	work.AddFunc(fb)
 	return symResUnwind
 }
 

@@ -220,11 +220,6 @@ func ehBufHasSuffix(buf *[ehStrBufCap]byte, n int, suffix string) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
-	if ehBufHasSuffix(buf, n, "$sb$resume") ||
-		ehBufHasSuffix(buf, n, "$deferUnwind") || ehBufHasSuffix(buf, n, "$resumeUnwind") ||
-		ehBufHasSuffix(buf, n, "$deferUnwind$resume") {
-		return true
-	}
 	if printed == 0 && ehBufEquals(buf, n, "runtime.gopanic") {
 		return true
 	}

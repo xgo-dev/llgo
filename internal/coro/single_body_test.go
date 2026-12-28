@@ -470,4 +470,54 @@ func TestAllocateResumeSymDeterministicIdempotentAndGlobalSafe(t *testing.T) {
 			t.Fatalf("Lower mismatch for %s: meta=(%+v, ok=%v), want ResumeSym=%q", want.owner, meta, ok, want.res)
 		}
 	}
+
+	// Verify colliding user function occupying F$deferUnwind$resumeUnwind is
+	// preserved untouched and coro.Lower allocates F$deferUnwind$c1$resumeUnwind.
+	pkgRU := goir.NewPackage("example.com/rucoll", 8, 8)
+	ruVoidSig := pkgRU.AddFuncType(nil, nil, directive.CallConvGo, false)
+	ruI64T := pkgRU.AddBasicType(goir.TypeInt64)
+	ruSentinelSig := pkgRU.AddFuncType(nil, []goir.TypeID{ruI64T}, directive.CallConvGo, false)
+	ruParkSym := pkgRU.AddSymbol("example.com/rucoll.park")
+	pkgRU.AddFunc(pkgRU.NewFuncBuilder("example.com/rucoll.park", ruVoidSig))
+	ruCleanSym := pkgRU.AddSymbol("example.com/rucoll.clean")
+	fbClean := pkgRU.NewFuncBuilder("example.com/rucoll.clean", ruVoidSig)
+	cb := fbClean.NewBlock()
+	_, _ = cb.AddMemOp(goir.OpCall, fbClean.InitMem(), 0, ruParkSym, 0, nil)
+	cb.Set(goir.Ret())
+	pkgRU.AddFunc(fbClean)
+
+	// User-defined function with colliding name "example.com/rucoll.F$deferUnwind$resumeUnwind".
+	fbUserRU := pkgRU.NewFuncBuilder("example.com/rucoll.F$deferUnwind$resumeUnwind", ruSentinelSig)
+	ubUser := fbUserRU.NewBlock()
+	ubUser.Set(goir.Ret(ubUser.AddConstInt(ruI64T, 0x55aa).ID()))
+	pkgRU.AddFunc(fbUserRU)
+
+	fbF := pkgRU.NewFuncBuilder("example.com/rucoll.F", ruVoidSig)
+	bf := fbF.NewBlock()
+	_, mf1 := bf.AddMemOp(goir.OpDeferPush, fbF.InitMem(), 0, ruCleanSym, 0, nil)
+	_, mf2 := bf.AddMemOp(goir.OpDeferPush, mf1.ID(), 0, ruCleanSym, 0, nil)
+	_, mf3 := bf.AddMemOp(goir.OpCall, mf2.ID(), 0, ruParkSym, 0, nil)
+	_, _ = bf.AddMemOp(goir.OpDeferRun, mf3.ID(), 0, 0, 0, nil)
+	bf.Set(goir.Ret())
+	pkgRU.AddFunc(fbF)
+	pkgRU.Freeze()
+
+	ruFacts := makeFacts("example.com/rucoll",
+		goir.FuncSummary{Sym: "example.com/rucoll.park", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/rucoll.clean", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/rucoll.F", LocalSuspend: true},
+	)
+	outRU, err := coro.Lower(pkgRU, ruFacts, opts)
+	if err != nil {
+		t.Fatalf("coro.Lower(rucoll): %v", err)
+	}
+	keptUser := outRU.Func("example.com/rucoll.F$deferUnwind$resumeUnwind")
+	if !keptUser.Valid() || keptUser.IsCoroResumeUnwind() || keptUser.Sig().NumResults() != 1 {
+		t.Fatalf("user F$deferUnwind$resumeUnwind was clobbered: valid=%v isCoroRU=%v numRes=%d",
+			keptUser.Valid(), keptUser.IsCoroResumeUnwind(), keptUser.Sig().NumResults())
+	}
+	renRU := outRU.Func("example.com/rucoll.F$deferUnwind$c1$resumeUnwind")
+	if !renRU.Valid() || !renRU.IsCoroResumeUnwind() {
+		t.Fatalf("expected renamed example.com/rucoll.F$deferUnwind$c1$resumeUnwind with PolicyCoroResumeUnwind, got valid=%v", renRU.Valid())
+	}
 }

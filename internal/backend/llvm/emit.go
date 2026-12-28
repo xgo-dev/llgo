@@ -180,6 +180,7 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, leg
 		}
 	}
 	e.emitArm64FaultTrampoline()
+	e.emitWasmCoroOwners()
 	// Auto-declared external globals (deterministic sorted order) as unsized
 	// [0 x i8] so LLVM AA/InstCombine never treats cross-module GEPs as poison.
 	extGlobals := e.collectExternalGlobals()

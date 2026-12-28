@@ -128,6 +128,28 @@ func userFakeDeferChain(callersOut *int, nameOut *string) int {
 	return n + 2
 }
 
+//go:linkname userFakeDeferUnwindResume main.F$deferUnwind$resume
+//go:noinline
+func userFakeDeferUnwindResume(callersOut *int, nameOut *string) int {
+	var pcs [32]uintptr
+	n := runtime.Callers(1, pcs[:])
+	*callersOut = n
+	if n > 0 {
+		fr, _ := runtime.CallersFrames(pcs[:1]).Next()
+		*nameOut = fr.Function
+	}
+	return n + 3
+}
+
+//go:linkname userFakeCoroBoundary runtime.rtCoroRunInitial$sb$resume
+//go:noinline
+func userFakeCoroBoundary(callersOut *int) int {
+	var pcs [32]uintptr
+	n := runtime.Callers(1, pcs[:])
+	*callersOut = n
+	return n + 4
+}
+
 //go:noinline
 func userPlainDeferChainControl(callersOut *int, nameOut *string) int {
 	var pcs [32]uintptr
@@ -246,6 +268,24 @@ func testDeferChainProvenance() {
 	}
 	if plainName == "main.userPlainDeferChainControl" && fakeName != "main.worker.$deferChain" {
 		panic(fmt.Sprintf("unmarked main.worker.$deferChain name = %q, want main.worker.$deferChain", fakeName))
+	}
+	// Unmarked non-wrapper user function linknamed "main.F$deferUnwind$resume"
+	// MUST stay visible in runtime.Callers (never skipped by suffix).
+	var unwN int
+	var unwName string
+	_ = userFakeDeferUnwindResume(&unwN, &unwName)
+	if unwN != plainN {
+		panic(fmt.Sprintf("unmarked main.F$deferUnwind$resume dropped from Callers: got=%d != plain=%d", unwN, plainN))
+	}
+	if plainName == "main.userPlainDeferChainControl" && unwName != "main.F$deferUnwind$resume" && unwName != "main.F$deferUnwind" {
+		panic(fmt.Sprintf("unmarked main.F$deferUnwind$resume name = %q, want main.F$deferUnwind[$resume]", unwName))
+	}
+	// Unmarked user function linknamed "runtime.rtCoroRunInitial$sb$resume"
+	// MUST NOT truncate runtime.Callers via normalized display name.
+	var coroFakeN int
+	_ = userFakeCoroBoundary(&coroFakeN)
+	if coroFakeN != plainN {
+		panic(fmt.Sprintf("unmarked runtime.rtCoroRunInitial$sb$resume truncated Callers: got=%d != plain=%d", coroFakeN, plainN))
 	}
 	// Positive control: compiler-synthesized range-over-func .$deferChain MUST
 	// remain hidden from runtime.Callers (same frame count as plain defer).
@@ -515,6 +555,82 @@ func captureOtherMSpinDepth(useFake bool) int {
 	return liveFrames
 }
 
+var (
+	stwDeferReady *atomic.Int32
+	stwDeferStop  *atomic.Bool
+	stwDeferSink  *atomic.Uint64
+)
+
+//go:noinline
+func stwDeferSpinPlain() {
+	_ = spinUntilStop(stwDeferReady, stwDeferStop, stwDeferSink)
+}
+
+//go:noinline
+func stwDeferSpinRange() {
+	_ = spinUntilStop(stwDeferReady, stwDeferStop, stwDeferSink)
+}
+
+//go:noinline
+func stwPlainDeferSpinHost() {
+	defer stwDeferSpinPlain()
+}
+
+//go:noinline
+func stwRangeDeferSpinHost() {
+	for range rangeOne {
+		defer stwDeferSpinRange()
+	}
+}
+
+func captureOtherMDeferChainSpinDepth(useRange bool) int {
+	prev := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prev)
+	release := make(chan struct{})
+	var ready atomic.Int32
+	var stop atomic.Bool
+	var sink atomic.Uint64
+	stwDeferReady, stwDeferStop, stwDeferSink = &ready, &stop, &sink
+	goidCh := make(chan uint64, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		goidCh <- currentGoroutineID()
+		<-release
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if useRange {
+			stwRangeDeferSpinHost()
+		} else {
+			stwPlainDeferSpinHost()
+		}
+	}()
+	goid := <-goidCh
+	buf := make([]byte, 65536)
+	for tries := 0; tries < 2000; tries++ {
+		n := runtime.Stack(buf, true)
+		if blk, ok := extractGoidBlock(string(buf[:n]), goid); ok && strings.Contains(blk, "[chan receive") {
+			break
+		}
+		runtime.Gosched()
+	}
+	close(release)
+	for ready.Load() == 0 {
+		runtime.Gosched()
+	}
+	n := runtime.Stack(buf, true)
+	blk, ok := extractGoidBlock(string(buf[:n]), goid)
+	stop.Store(true)
+	<-done
+	if !ok {
+		panic(fmt.Sprintf("live defer-chain worker %d missing from Stack(true)", goid))
+	}
+	if strings.Contains(blk, "$deferChain") {
+		panic(fmt.Sprintf("Unix STW Stack(true) leaked .$deferChain:\n%s", blk))
+	}
+	return countFramesInBlock(blk)
+}
+
 func testUserFakeSBResumePreserved() {
 	var cPlain, sPlain, cFake, sFake int
 	_ = userPlainSBControl(&cPlain, &sPlain)
@@ -530,6 +646,11 @@ func testUserFakeSBResumePreserved() {
 		otherFake := captureOtherMSpinDepth(true)
 		if otherFake != otherPlain {
 			panic(fmt.Sprintf("unmarked main.UserFakeSpin$sb$resume Stack(true)=%d != plain=%d", otherFake, otherPlain))
+		}
+		stwPlainDefer := captureOtherMDeferChainSpinDepth(false)
+		stwRangeDefer := captureOtherMDeferChainSpinDepth(true)
+		if stwRangeDefer != stwPlainDefer {
+			panic(fmt.Sprintf("Unix STW Stack(true) defer-chain frame mismatch: range=%d != plain=%d", stwRangeDefer, stwPlainDefer))
 		}
 	}
 }
