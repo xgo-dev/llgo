@@ -102,6 +102,12 @@ var rtPWorkHandWaiters uint32
 //go:linkname rtPWaiters runtime.rtPWaiters
 var rtPWaiters uint32
 
+//go:linkname rtPReleaseTurn runtime.rtPReleaseTurn
+var rtPReleaseTurn uint32
+
+//go:linkname rtPWaitGrantM runtime.rtPWaitGrantM
+var rtPWaitGrantM uintptr
+
 //go:linkname rtWorkerPark runtime.rtWorkerPark
 var rtWorkerPark uint64
 
@@ -160,31 +166,58 @@ func main() {
 			runDone.Add(1)
 		}()
 		// 1a. Ineligible main netpoll owner (2 with rtNeedWorkerMs==1):
+		// Keep rtPWaiters == 1, force worker turn (rtPReleaseTurn=0 -> Xadd=1),
+		// and verify rtReleasePFairYield falls back to rtWakeOnePWaiter() so pB
+		// receives rtPWaitGrantM and claims the released P immediately!
 		rtAtomicStoreSeq32(&rtNetpollOwner, 2)
 		rtAtomicStorePtr(&rtNetpollOwnerM, mMain)
 		if rtHasEligibleNetpollOwner(pW) {
 			releaseRealP(ppY)
 			panic("ineligible main netpoll owner (rtNeedWorkerMs==1) reported eligible")
 		}
-		rtAtomicStoreSeq32(&rtPWaiters, 0)
+		rtAtomicStoreSeq32(&rtPWaiters, 1)
+		rtAtomicStoreSeq32(&rtPReleaseTurn, 0)
 		handInelig := rtReleasePFairYield(pW, ppY)
 		if handInelig || rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 {
 			rtPWaitEndWorkerHandoff(pW)
+			rtAtomicStoreSeq32(&rtPWaiters, 0)
 			panic("ineligible main netpoll owner (rtNeedWorkerMs==1) falsely preserved worker handoff")
 		}
-		// 1b. Eligible worker netpoll owner (1, distinct M):
+		if rtPWaitGrantM != uintptr(pB) {
+			rtAtomicStoreSeq32(&rtPWaiters, 0)
+			rtPWaitFinish(pB, false)
+			panic("ineligible main netpoll fallback failed to grant queued waiter B via rtWakeOnePWaiter")
+		}
+		ppB := rtPWaitTryClaimP(pB, nil)
+		if ppB == nil {
+			rtAtomicStoreSeq32(&rtPWaiters, 0)
+			rtPWaitFinish(pB, false)
+			panic("granted waiter B failed to claim fallback P immediately after ineligible netpoll cancel")
+		}
+		releaseRealP(ppB)
+		rtPWaitFinish(pB, false)
+		// 1b. Eligible worker netpoll owner (1, distinct M) with rtPWaiters==1 and
+		// forced worker turn (rtPReleaseTurn=0 -> Xadd=1):
+		if _, ok := rtPWaitPush(pB); !ok {
+			rtAtomicStoreSeq32(&rtPWaiters, 0)
+			panic("push B for 1b failed")
+		}
 		ppY2 := rtAcquireIdleP(nil)
 		if ppY2 == nil {
+			rtAtomicStoreSeq32(&rtPWaiters, 0)
 			panic("expected ppY2 in eligible worker netpoll owner test")
 		}
 		rtAtomicStoreSeq32(&rtNetpollOwner, 1)
 		rtAtomicStorePtr(&rtNetpollOwnerM, pOther)
 		if !rtHasEligibleNetpollOwner(pW) {
 			releaseRealP(ppY2)
+			rtAtomicStoreSeq32(&rtPWaiters, 0)
 			panic("eligible worker netpoll owner (1, distinct M) reported ineligible")
 		}
+		rtAtomicStoreSeq32(&rtPReleaseTurn, 0)
 		handElig := rtReleasePFairYield(pW, ppY2)
 		rtPWaitEndWorkerHandoff(pW)
+		rtAtomicStoreSeq32(&rtPWaiters, 0)
 		if !handElig {
 			panic("eligible worker netpoll owner (1) failed to preserve worker handoff")
 		}
@@ -334,7 +367,7 @@ func main() {
 	runtime.GOMAXPROCS(3) // main(1) + X(1) + 1 spare P = 3
 	armCh := make(chan int32, 1)
 	var xReadyRound, xStartSpin, xSpinning, yReturned, xDone, exitX atomic.Int32
-	var xStole, run2 atomic.Int32
+	var xStole, xRolledBack, run2 atomic.Int32
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
@@ -353,13 +386,15 @@ func main() {
 				if kept := rtAcquireIdlePPostCheck(pp); kept != nil {
 					xStole.Add(1)
 					releaseRealP(kept)
+				} else {
+					xRolledBack.Add(1)
 				}
 			}
 			xDone.Store(r)
 		}
 		exitX.Store(1)
 	}()
-	for round := int32(1); round <= 20; round++ {
+	for round := int32(1); round <= 40 && (round <= 20 || xRolledBack.Load() < 3); round++ {
 		// Wait for at least one real idle worker to park in rtWorkerPark.
 		for (rtAtomicLoad64(&rtWorkerPark) >> 32) == 0 {
 		}
@@ -406,6 +441,9 @@ func main() {
 	}
 	close(armCh)
 	for exitX.Load() == 0 {
+	}
+	if xRolledBack.Load() == 0 {
+		panic("speculative X never intercepted and rolled back sole P across rtReleasePFairYield")
 	}
 
 	runtime.UnlockOSThread()

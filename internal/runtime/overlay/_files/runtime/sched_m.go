@@ -400,6 +400,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 	}
 
 	rechecked, wokenFromPark, cachesFlushed, workerWaking := false, false, false, false
+	firstSpawnTurn := !mp.isMain && mp.p != nil
 	for {
 		if done != nil && rtAtomicLoadRelaxed32(done) != 0 {
 			rtWorkerWakingClear(&workerWaking)
@@ -419,11 +420,12 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			curP = nil
 		}
 
-		if curP != nil && rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 &&
+		if curP != nil && !firstSpawnTurn && rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 &&
 			(done == nil || rtAtomicLoadSeq32(done) == 0) && rtTryYieldPForWaiter(mp) {
 			curP = nil
 			continue
 		}
+		firstSpawnTurn = false
 
 		if curP == nil && (!mp.isMain || rtAtomicLoadRelaxed32(&rtNeedWorkerMs) == 0) {
 			curP = rtAcquireIdlePForWorker((*pState)(mp.oldP))
@@ -590,6 +592,11 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		hasPollers := rtPollWaiterCount() > 0
 		if hasPollers && rtAtomicCas32(&rtNetpollOwner, 0, ownerID) {
 			rtWorkerWakingClear(&workerWaking)
+			if !mp.isMain && rtAtomicLoadSeq32(&rtPWorkHandWaiters) != 0 && rtHasIdleP() {
+				rtWorkerWakingMark(&workerWaking)
+				rtNetpollReleaseOwner(false)
+				continue
+			}
 			rtPreemptLeaveDispatch(mp, dispTracked)
 			firstG, clearFlushed := rtWorkerNetpollBlock(mp, done)
 			if clearFlushed {

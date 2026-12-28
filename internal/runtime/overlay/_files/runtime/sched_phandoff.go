@@ -255,11 +255,48 @@ func rtAcquireIdlePForWorker(prefer *pState) *pState {
 	return pp
 }
 
-// rtMWorkHandAckWait blocks the calling OS thread on mp.workHandAck while 0.
+// rtMWorkHandAckWait blocks the calling OS thread on mp.workHandAck while 0,
+// looping against an absolute deadline so Linux EINTR never mimics an ack.
 //
 //go:nosplit
 func rtMWorkHandAckWait(mp *mState, timeoutNs int64) {
-	osFutexWait(&mp.workHandAck, 0, timeoutNs)
+	if mp == nil {
+		return
+	}
+	deadline := osNanotime() + timeoutNs
+	for rtAtomicLoadSeq32(&mp.workHandAck) == 0 {
+		rem := deadline - osNanotime()
+		if rem <= 0 {
+			return
+		}
+		osFutexWait(&mp.workHandAck, 0, rem)
+	}
+}
+
+// rtWakeOneParkedWorkerForHandoff attempts to issue a wake token to one parked
+// worker in rtWorkerPark and reports (wokeOrCovered, hadPendingTok).
+//
+//go:nosplit
+func rtWakeOneParkedWorkerForHandoff() (bool, bool) {
+	for {
+		st := rtAtomicLoad64(&rtWorkerPark)
+		w := st >> 32
+		tok := st & 0xFFFFFFFF
+		if tok > 0 && uint64(rtAtomicLoadRelaxed32(&rtSched.globLen)) <= tok {
+			return true, true
+		}
+		if w <= tok {
+			return false, tok > 0
+		}
+		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|(tok+1)) {
+			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+			if rtSchedStatsOn {
+				rtSchedStatIncFutexWake()
+			}
+			osFutexWake(&rtWorkerWakeSeq, 1)
+			return true, true
+		}
+	}
 }
 
 // rtWaitWorkerHandoffCommit waits up to 2ms for a committed worker acquisition
@@ -316,31 +353,21 @@ func rtWakePForHandoff(mp *mState) bool {
 		rtWakeMainM()
 		return true
 	}
-	var hadTok bool
-	for {
-		st := rtAtomicLoad64(&rtWorkerPark)
-		w := st >> 32
-		tok := st & 0xFFFFFFFF
-		if tok > 0 && uint64(rtAtomicLoadRelaxed32(&rtSched.globLen)) <= tok {
-			return true
-		}
-		if w <= tok {
-			hadTok = tok > 0
-			break
-		}
-		if rtAtomicCas64(&rtWorkerPark, st, (w<<32)|(tok+1)) {
-			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
-			if rtSchedStatsOn {
-				rtSchedStatIncFutexWake()
-			}
-			osFutexWake(&rtWorkerWakeSeq, 1)
-			return true
-		}
+	woke, hadTok := rtWakeOneParkedWorkerForHandoff()
+	if woke {
+		return true
 	}
 	if rtSpawnWorkerMIfAllowedReport(np - rtPopcount64(running)) {
 		return true
 	}
 	if hadTok || rtAtomicLoadSeq32(&rtWorkerWaking) > 0 || rtAtomicLoad32(&rtSpawningMs) > 0 {
+		return true
+	}
+	// Dekker recheck after observing rtWorkerWaking == 0: a worker that ran
+	// rtWorkerParkEnter() -> rtWorkerWakingClear() after our first scan is now
+	// guaranteed visible in rtWorkerPark.
+	rtAtomicFence()
+	if woke2, hadTok2 := rtWakeOneParkedWorkerForHandoff(); woke2 || hadTok2 {
 		return true
 	}
 	if mainEligible {

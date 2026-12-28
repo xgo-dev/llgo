@@ -76,6 +76,15 @@ var rtRunningPMask uint64
 //go:linkname rtAtomicAnd64 runtime.rtAtomicAnd64
 func rtAtomicAnd64(addr *uint64, mask uint64)
 
+//go:linkname rtAtomicAnd64Old runtime.rtAtomicAnd64Old
+func rtAtomicAnd64Old(addr *uint64, mask uint64) uint64
+
+//go:linkname rtPWaitOnFastRelease runtime.rtPWaitOnFastRelease
+func rtPWaitOnFastRelease(bit, oldRunning uint64, np int32)
+
+//go:linkname rtPublishMaxProcsGrow runtime.rtPublishMaxProcsGrow
+func rtPublishMaxProcsGrow(n uint32)
+
 //go:linkname rtPIdleSeq runtime.rtPIdleSeq
 var rtPIdleSeq uint32
 
@@ -458,6 +467,49 @@ func main() {
 		runtime.GOMAXPROCS(2)
 	}
 
+	// 5b. 20/20 split-step rtPublishMaxProcsGrow busy-gap replay:
+	// Speculative acquirer steals last idle procB BEFORE rtPublishMaxProcsGrow(3)
+	// stores rtMaxProcsVal=3; post-store postIdle & grantIdleMask == 0 resets the
+	// clock to {procC} so B cannot revoke responsive A!
+	runtime.GOMAXPROCS(2)
+	for round := 0; round < 20; round++ {
+		if _, ok := rtPWaitPush(pA); !ok {
+			panic("push A5b failed")
+		}
+		if _, ok := rtPWaitPush(pB); !ok {
+			panic("push B5b failed")
+		}
+		rtWakeOnePWaiter()
+		ppOpp := rtAcquireIdleP(nil)
+		if ppOpp == nil {
+			panic("expected speculative acquirer to steal procB in 5b")
+		}
+		staleTS := osNanotime() - 2_000_000
+		rtPWaitGrantSince = staleTS
+		rtPublishMaxProcsGrow(3)
+		if rtPWaitGrantSince <= staleTS {
+			releaseRealP(ppOpp)
+			runtime.GOMAXPROCS(2)
+			panic("rtPublishMaxProcsGrow failed to refresh grant clock via post-store postIdle")
+		}
+		if pp := rtPWaitTryClaimP(pB, nil); pp != nil {
+			releaseRealP(pp)
+			releaseRealP(ppOpp)
+			runtime.GOMAXPROCS(2)
+			panic("B revoked responsive A on grow busy-gap replay")
+		}
+		ppA := rtPWaitTryClaimP(pA, nil)
+		if ppA == nil {
+			releaseRealP(ppOpp)
+			runtime.GOMAXPROCS(2)
+			panic("responsive A denied newly exposed procC in 5b")
+		}
+		releaseRealP(ppA)
+		releaseRealP(ppOpp)
+		rtPWaitFinish(pB, false)
+		runtime.GOMAXPROCS(2)
+	}
+
 	// 6. Stalled A + Fixed idle P (real >= 600us wall-clock wait):
 	// B MUST promote and claim the idle P on its VERY FIRST attempt!
 	runtime.GOMAXPROCS(2)
@@ -539,6 +591,56 @@ func main() {
 			releaseRealP(ppHold)
 			rtPWaitFinish(pA, false)
 		}
+	}
+
+	// 8. 10/10 fast-path 1 -> 2 -> 1 release spanning grant creation:
+	// R read rtPWaitActive==0 while holding ppR; A is then granted while ppIdle
+	// is idle (grantIdleMask={ppIdle}). R clears ppR via rtAtomicAnd64Old while
+	// ppIdle is still idle (1 -> 2 overlap!) and calls rtPWaitOnFastRelease, then
+	// worker takes ppIdle (leaving only ppR idle). After 1ms B MUST promote on
+	// its VERY FIRST poll!
+	runtime.GOMAXPROCS(3)
+	for round := 0; round < 10; round++ {
+		ppR := rtAcquireIdleP(nil)
+		ppIdle := rtAcquireIdleP(nil)
+		if ppR == nil || ppIdle == nil {
+			releaseRealP(ppR)
+			releaseRealP(ppIdle)
+			panic("expected 2 spare Ps in subcase 8")
+		}
+		releaseRealP(ppIdle)
+		if _, ok := rtPWaitPush(pA); !ok {
+			releaseRealP(ppR)
+			panic("push A8 failed")
+		}
+		if _, ok := rtPWaitPush(pB); !ok {
+			releaseRealP(ppR)
+			panic("push B8 failed")
+		}
+		rtWakeOnePWaiter() // grants A with grantIdleMask={ppIdle}
+		bitR := uint64(1) << uint32(*(*int32)(ppR))
+		oldRunning := rtAtomicAnd64Old(&rtRunningPMask, ^bitR)
+		rtPWaitOnFastRelease(bitR, oldRunning, 3)
+		gotIdle := rtAcquireIdleP(ppIdle)
+		if gotIdle != ppIdle {
+			releaseRealP(gotIdle)
+			rtPWaitFinish(pA, false)
+			rtPWaitFinish(pB, false)
+			panic("expected worker to acquire ppIdle in subcase 8")
+		}
+		until := osNanotime() + 1_000_000
+		for osNanotime() < until {
+		}
+		ppB := rtPWaitTryClaimP(pB, nil)
+		if ppB == nil {
+			releaseRealP(gotIdle)
+			rtPWaitFinish(pA, false)
+			rtPWaitFinish(pB, false)
+			panic("B failed on first poll at 1ms after fast-path 1->2->1 release spanning grant creation")
+		}
+		releaseRealP(ppB)
+		releaseRealP(gotIdle)
+		rtPWaitFinish(pA, false)
 	}
 
 	println("FIFO_NON_BARGING_ABC_OK")

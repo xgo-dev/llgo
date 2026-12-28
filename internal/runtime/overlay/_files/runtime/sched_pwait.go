@@ -113,31 +113,41 @@ func rtPWaitLeaveOverflow() {
 	rtPWaitLock.unlock()
 }
 
-// rtPWaitRefreshGrant resets rtPWaitGrantIdleMask and rtPWaitGrantSince when
-// idle P availability restarts so time spent with zero available idle Ps never
-// counts toward the 500us stall expiration of a responsive grantee.
+// rtPWaitOnFastRelease reconciles a lock-free fast-path P release that spanned
+// grant creation: on a 0 -> 1 idle transition it refreshes rtPWaitGrantIdleMask
+// and rtPWaitGrantSince if needed, and on a 1 -> 2 overlap (where a tracked P
+// was still idle at the exact atomic clear and bit remains idle now) it unions
+// bit into rtPWaitGrantIdleMask without resetting the stall clock.
 //
 //go:nosplit
 //go:nowritebarrierrec
-func rtPWaitRefreshGrant() {
+func rtPWaitOnFastRelease(bit, oldRunning uint64, np int32) {
 	rtPWaitLock.lock()
 	if rtPWaitGrantM != 0 {
-		postIdle := rtIdlePMaskSnapshot()
-		rtPWaitGrantIdleMask = postIdle
-		if postIdle != 0 {
-			rtPWaitGrantSince = osNanotime()
-		} else {
-			rtPWaitGrantSince = 0
+		curIdle := rtIdlePMaskSnapshot()
+		valid := rtValidPMask(np)
+		preIdleAtClear := valid &^ oldRunning
+		if (oldRunning & valid) == valid {
+			if rtPWaitGrantSince == 0 || (curIdle&rtPWaitGrantIdleMask) == 0 {
+				rtPWaitGrantIdleMask = curIdle
+				if curIdle != 0 {
+					rtPWaitGrantSince = osNanotime()
+				} else {
+					rtPWaitGrantSince = 0
+				}
+			}
+		} else if rtPWaitGrantSince != 0 && (preIdleAtClear&rtPWaitGrantIdleMask) != 0 && (curIdle&bit) != 0 {
+			rtPWaitGrantIdleMask |= bit
 		}
 	}
 	rtPWaitLock.unlock()
 }
 
 // rtReleaseRunningBitWithGrantRefresh clears bit in rtRunningPMask. On the
-// uncontended fast path (rtPWaitGrantedBit == 0) it runs lock-free and
-// rtPWaitGrantIdleMask guarantees no fast-released P can match a grant created
-// before the clear; when a grant is active it narrows rtPWaitGrantIdleMask and
-// refreshes rtPWaitGrantSince indivisibly under rtPWaitLock.
+// uncontended fast path (rtPWaitGrantedBit == 0) it runs lock-free (0 locks),
+// reconciling any concurrent grant creation via rtPWaitOnFastRelease; when a
+// grant is already active it updates rtPWaitGrantIdleMask and rtPWaitGrantSince
+// indivisibly under rtPWaitLock.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -165,27 +175,26 @@ func rtReleaseRunningBitWithGrantRefresh(bit uint64, pid, np int32) {
 		rtPWaitLock.unlock()
 		return
 	}
-	valid := rtValidPMask(np)
 	oldRunning := rtAtomicAnd64Old(&rtRunningPMask, ^bit)
-	if pid < np && (oldRunning&valid) == valid && (rtAtomicLoadSeq32(&rtPWaitActive)&rtPWaitGrantedBit) != 0 {
-		rtPWaitRefreshGrant()
+	if pid < np && (rtAtomicLoadSeq32(&rtPWaitActive)&rtPWaitGrantedBit) != 0 {
+		rtPWaitOnFastRelease(bit, oldRunning, np)
 	}
 }
 
 // rtPublishMaxProcsGrow widens rtMaxProcsVal unconditionally under rtPWaitLock
-// so preserving 1 -> 2 idle continuity or refreshing 0 -> 1 grant clocks is
-// indivisible with rtPWaitTryClaimP.
+// BEFORE snapshotting postIdle so any speculative acquisition of an old tracked
+// P before rtMaxProcsVal becomes visible is observed in postIdle (closing the
+// busy-gap window cleanly).
 //
 //go:nosplit
 //go:nowritebarrierrec
 func rtPublishMaxProcsGrow(n uint32) {
 	rtPWaitLock.lock()
-	preIdle := rtIdlePMaskSnapshot()
 	rtAtomicStoreSeq32(&rtMaxProcsVal, n)
 	if rtPWaitGrantM != 0 {
 		postIdle := rtIdlePMaskSnapshot()
-		if rtPWaitGrantSince != 0 && (preIdle&rtPWaitGrantIdleMask) != 0 {
-			rtPWaitGrantIdleMask = (rtPWaitGrantIdleMask & preIdle) | postIdle
+		if rtPWaitGrantSince != 0 && (postIdle&rtPWaitGrantIdleMask) != 0 {
+			rtPWaitGrantIdleMask = postIdle
 		} else if postIdle != 0 {
 			rtPWaitGrantIdleMask = postIdle
 			rtPWaitGrantSince = osNanotime()
