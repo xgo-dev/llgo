@@ -18,6 +18,9 @@ func resetState() {
 	timerDur = 0
 	gpioMask = 0
 	gpioLevel = 0
+	touchArmed = false
+	touchChan = 0
+	touchThresh = 0
 	lightSlept = false
 }
 
@@ -88,6 +91,41 @@ func TestEnableGPIOValidation(t *testing.T) {
 	}
 }
 
+func TestEnableTouchValidation(t *testing.T) {
+	resetState()
+	for _, ch := range []int{-1, MinTouchChannel - 1, MaxTouchChannel + 1, 100} {
+		err := EnableTouch(ch, 100)
+		if !errors.Is(err, ErrInvalidTouchChannel) || esperr.Code(err) != errInvalidTouchCh {
+			t.Fatalf("EnableTouch(%d) = %v code=%#x, want ErrInvalidTouchChannel", ch, err, esperr.Code(err))
+		}
+		if touchArmed {
+			t.Fatalf("EnableTouch(%d) armed touch after refusal", ch)
+		}
+	}
+	for _, th := range []uint32{0, 0x10000, 0xFFFFFFFF} {
+		err := EnableTouch(2, th)
+		if !errors.Is(err, ErrInvalidTouchThreshold) || esperr.Code(err) != errInvalidThresh {
+			t.Fatalf("EnableTouch(2, %#x) = %v code=%#x, want ErrInvalidTouchThreshold", th, err, esperr.Code(err))
+		}
+		if touchArmed {
+			t.Fatalf("EnableTouch(2, %#x) armed touch after refusal", th)
+		}
+	}
+	if err := EnableTouch(MinTouchChannel, 1); err != nil {
+		t.Fatalf("EnableTouch(min) = %v", err)
+	}
+	if !touchArmed || touchChan != 0 || touchThresh != 1 {
+		t.Fatalf("EnableTouch(min) state armed=%v chan=%d thresh=%d", touchArmed, touchChan, touchThresh)
+	}
+	if err := EnableTouch(MaxTouchChannel, 0xFFFF); err != nil || touchChan != MaxTouchChannel || touchThresh != 0xFFFF {
+		t.Fatalf("EnableTouch(max) = %v chan=%d thresh=%d", err, touchChan, touchThresh)
+	}
+	DisableTouch()
+	if touchArmed || touchChan != 0 || touchThresh != 0 {
+		t.Fatalf("DisableTouch left armed=%v chan=%d thresh=%d", touchArmed, touchChan, touchThresh)
+	}
+}
+
 func TestDisableAllAndWakeMask(t *testing.T) {
 	resetState()
 	if wakeMask() != 0 {
@@ -101,9 +139,15 @@ func TestDisableAllAndWakeMask(t *testing.T) {
 	if wakeMask() != uint32(CauseTimer|CauseGPIO) {
 		t.Fatalf("timer+gpio wakeMask = %#x", wakeMask())
 	}
+	if err := EnableTouch(4, 100); err != nil {
+		t.Fatalf("EnableTouch = %v", err)
+	}
+	if wakeMask() != uint32(CauseTimer|CauseGPIO|CauseTouch) {
+		t.Fatalf("timer+gpio+touch wakeMask = %#x", wakeMask())
+	}
 	DisableAll()
-	if wakeMask() != 0 || gpioMask != 0 || timerArmed {
-		t.Fatalf("DisableAll left wakeMask=%#x gpio=%#x armed=%v", wakeMask(), gpioMask, timerArmed)
+	if wakeMask() != 0 || gpioMask != 0 || timerArmed || touchArmed {
+		t.Fatalf("DisableAll left wakeMask=%#x gpio=%#x armed=%v touch=%v", wakeMask(), gpioMask, timerArmed, touchArmed)
 	}
 }
 
@@ -139,8 +183,8 @@ func TestTimerTicks(t *testing.T) {
 }
 
 func TestCauseHas(t *testing.T) {
-	c := CauseTimer | CauseGPIO
-	if !c.Has(CauseTimer) || !c.Has(CauseGPIO) || !c.Has(CauseTimer|CauseGPIO) {
+	c := CauseTimer | CauseGPIO | CauseTouch
+	if !c.Has(CauseTimer) || !c.Has(CauseGPIO) || !c.Has(CauseTouch) || !c.Has(CauseTimer|CauseTouch) {
 		t.Fatalf("Has failed on %#x", c)
 	}
 	if CauseTimer.Has(CauseGPIO) || CauseNone.Has(CauseTimer) {
@@ -159,8 +203,11 @@ func TestWakeCause(t *testing.T) {
 		t.Fatalf("deep sleep gpio WakeCause = %#x", got)
 	}
 	// Stale status bits from other sources are masked out.
-	if got := wakeCause(resetCauseDeepSleep, uint32(CauseTimer|CauseGPIO)|1<<2|1<<11, false); got != CauseTimer|CauseGPIO {
+	if got := wakeCause(resetCauseDeepSleep, uint32(CauseTimer|CauseGPIO)|1<<2|1<<9, false); got != CauseTimer|CauseGPIO {
 		t.Fatalf("masked WakeCause = %#x", got)
+	}
+	if got := wakeCause(resetCauseDeepSleep, uint32(CauseTouch), false); got != CauseTouch {
+		t.Fatalf("deep sleep touch WakeCause = %#x", got)
 	}
 	// A light sleep wake makes the status meaningful without a reset.
 	if got := wakeCause(0x01, uint32(CauseTimer), true); got != CauseTimer {
@@ -184,6 +231,8 @@ func TestErrOf(t *testing.T) {
 		{errInvalidPin, ErrInvalidPin},
 		{errInvalidLevel, ErrInvalidLevel},
 		{errSleepRejected, ErrSleepRejected},
+		{errInvalidTouchCh, ErrInvalidTouchChannel},
+		{errInvalidThresh, ErrInvalidTouchThreshold},
 	}
 	for _, c := range cases {
 		err := errOf(c.code)
@@ -196,14 +245,15 @@ func TestErrOf(t *testing.T) {
 	if err == nil || esperr.Code(err) != 0x102 {
 		t.Fatalf("errOf(0x102) = %v code=%#x", err, esperr.Code(err))
 	}
-	if ErrInvalidDuration == nil || ErrInvalidPin == nil || ErrInvalidLevel == nil || ErrSleepRejected == nil {
+	if ErrInvalidDuration == nil || ErrInvalidPin == nil || ErrInvalidLevel == nil ||
+		ErrSleepRejected == nil || ErrInvalidTouchChannel == nil || ErrInvalidTouchThreshold == nil {
 		t.Fatalf("sentinels not built")
 	}
 }
 
 func TestDefaultStubBindings(t *testing.T) {
 	resetState()
-	if code := hwEnter(true, 0, 0, 0, 0); code != errUnsupported {
+	if code := hwEnter(sleepReq{deep: true}); code != errUnsupported {
 		t.Fatalf("hwEnter default = %#x", code)
 	}
 	if hwWakeupStatus() != 0 || hwResetCause() != 0 || hwSlowClockHz() != 0 || hwTicks() != 0 {
@@ -232,27 +282,22 @@ func TestDefaultStubBindings(t *testing.T) {
 	if got := WakeCause(); got != CauseNone {
 		t.Fatalf("WakeCause stub = %#x", got)
 	}
+	if got := Retention(); got != nil {
+		t.Fatalf("Retention stub = %v, want nil", got)
+	}
 }
 
 func TestBackendCalls(t *testing.T) {
 	resetState()
 	var (
-		gotDeep      bool
-		gotMask      uint32
-		gotTicks     uint64
-		gotGPIOMask  uint32
-		gotGPIOLevel uint32
-		calls        int
+		got   sleepReq
+		calls int
 	)
 	override(t, &hwSlowClockHz, func() uint32 { return 136000 })
-	override(t, &hwEnter, func(deep bool, wakeMask uint32, timerTicks uint64, gpioMask, gpioLevel uint32) int32 {
+	override(t, &hwEnter, func(req sleepReq) int32 {
 		calls++
-		gotDeep = deep
-		gotMask = wakeMask
-		gotTicks = timerTicks
-		gotGPIOMask = gpioMask
-		gotGPIOLevel = gpioLevel
-		if deep {
+		got = req
+		if req.deep {
 			return errSleepRejected
 		}
 		return 0
@@ -261,13 +306,17 @@ func TestBackendCalls(t *testing.T) {
 	if err := EnableGPIO(4, LevelHigh); err != nil {
 		t.Fatalf("EnableGPIO = %v", err)
 	}
+	if err := EnableTouch(3, 150); err != nil {
+		t.Fatalf("EnableTouch = %v", err)
+	}
 	if err := LightSleep(); err != nil {
 		t.Fatalf("LightSleep = %v", err)
 	}
-	if calls != 1 || gotDeep || gotMask != uint32(CauseTimer|CauseGPIO) ||
-		gotTicks != 2*136000 || gotGPIOMask != 1<<4 || gotGPIOLevel != 1<<4 {
-		t.Fatalf("LightSleep args deep=%v mask=%#x ticks=%d gpio=%#x/%#x",
-			gotDeep, gotMask, gotTicks, gotGPIOMask, gotGPIOLevel)
+	if calls != 1 || got.deep || got.wakeMask != uint32(CauseTimer|CauseGPIO|CauseTouch) ||
+		got.timerTicks != 2*136000 || got.gpioMask != 1<<4 || got.gpioLevel != 1<<4 ||
+		got.touchChan != 3 || got.touchThresh != 150 {
+		t.Fatalf("LightSleep req deep=%v mask=%#x ticks=%d gpio=%#x/%#x touch=%d/%d",
+			got.deep, got.wakeMask, got.timerTicks, got.gpioMask, got.gpioLevel, got.touchChan, got.touchThresh)
 	}
 	if !lightSlept {
 		t.Fatalf("successful LightSleep did not mark the light wake")
@@ -277,19 +326,26 @@ func TestBackendCalls(t *testing.T) {
 	if err := DeepSleep(); !errors.Is(err, ErrSleepRejected) {
 		t.Fatalf("DeepSleep = %v, want ErrSleepRejected", err)
 	}
-	if calls != 2 || !gotDeep {
-		t.Fatalf("DeepSleep args calls=%d deep=%v", calls, gotDeep)
+	if calls != 2 || !got.deep {
+		t.Fatalf("DeepSleep args calls=%d deep=%v", calls, got.deep)
 	}
 
 	// A light sleep rejected by the PMU returns the sentinel and does not
 	// mark a wake.
 	lightSlept = false
-	override(t, &hwEnter, func(bool, uint32, uint64, uint32, uint32) int32 { return errSleepRejected })
+	override(t, &hwEnter, func(sleepReq) int32 { return errSleepRejected })
 	if err := LightSleep(); !errors.Is(err, ErrSleepRejected) {
 		t.Fatalf("rejected LightSleep = %v", err)
 	}
 	if lightSlept {
 		t.Fatalf("rejected light sleep marked lightSlept")
+	}
+
+	// Retention forwards the backend slice unchanged.
+	want := make([]byte, 16)
+	override(t, &hwRetention, func() []byte { return want })
+	if got := Retention(); len(got) != len(want) || &got[0] != &want[0] {
+		t.Fatalf("Retention did not return the backend slice")
 	}
 
 	// Getter forwarding with a scripted backend.

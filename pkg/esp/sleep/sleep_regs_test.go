@@ -21,6 +21,9 @@ func TestSleepRegisterBases(t *testing.T) {
 		{"LP_IO_MUX", slLpIOmuxBase, 0x20712000},
 		{"LP_GPIO", slLpGpioBase, 0x20713000},
 		{"RTC_TIMER", slRtcTimerBase, 0x20800000},
+		{"LP_RAM", slLpRamBase, 0x2E000000},
+		{"TOUCH_AON", slTouchAonBase, 0x20705000},
+		{"TOUCH_SENS", slTouchSensBase, 0x20816000},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -129,7 +132,10 @@ func TestSleepWakeSourceBits(t *testing.T) {
 	if CauseTimer != 1<<13 {
 		t.Fatalf("CauseTimer = %#x, want BIT(13)", CauseTimer)
 	}
-	if validCauseMask != (1<<12)|(1<<13) {
+	if CauseTouch != 1<<11 { // PMU_TOUCH_WAKEUP_EN BIT(11)
+		t.Fatalf("CauseTouch = %#x, want BIT(11)", CauseTouch)
+	}
+	if validCauseMask != (1<<11)|(1<<12)|(1<<13) {
 		t.Fatalf("validCauseMask = %#x", validCauseMask)
 	}
 }
@@ -175,5 +181,32 @@ func TestSleepLowPowerRegisters(t *testing.T) {
 	}
 	if slLpAonResetCauseSh != 1 || slLpAonResetCauseMsk != 0x3F<<1 {
 		t.Fatalf("reset cause field drifted")
+	}
+}
+
+func TestLpRamSize(t *testing.T) {
+	// SOC_RTC_DATA_LOW/HIGH (soc.h): 0x2E000000..0x2E008000.
+	if got := slLpRamBase + uintptr(slLpRamSize); got != 0x2E008000 {
+		t.Fatalf("LP RAM end = %#x, want 0x2E008000", got)
+	}
+}
+
+func TestTouchSleepRegs(t *testing.T) {
+	if slTouchSlp0Off != 0x20 || slTouchSlp1Off != 0x24 {
+		t.Fatalf("TOUCH_AON slp offsets = %#x/%#x, want 0x20/0x24", slTouchSlp0Off, slTouchSlp1Off)
+	}
+	if slTouchSlpThMsk != 0xFFFF || slTouchSlpClr != 1<<16 || slTouchSlpPadSh != 17 || slTouchSlpPadMsk != 0xF<<17 {
+		t.Fatalf("TOUCH_AON slp0 fields = %#x/%#x/%d/%#x",
+			slTouchSlpThMsk, slTouchSlpClr, slTouchSlpPadSh, slTouchSlpPadMsk)
+	}
+	if slPmuTouchPwrCtrlOff != 0x204 || slTouchWaitSh != 21 || slTouchWaitMsk != 0x1FF<<21 || slTouchWaitMax != 0x1FF {
+		t.Fatalf("PMU TOUCH_PWR_CTRL fields = %#x/%d/%#x/%#x",
+			slPmuTouchPwrCtrlOff, slTouchWaitSh, slTouchWaitMsk, slTouchWaitMax)
+	}
+	if slLpPeriTouchCtrlOff != 0x2C || slTouchClkEn != 1<<30 {
+		t.Fatalf("LP_PERICLKRST TOUCH_CTRL = %#x/%#x", slLpPeriTouchCtrlOff, slTouchClkEn)
+	}
+	if slTouchIntClrOff != 0x0C || slTouchIntAllMsk != 0x7F {
+		t.Fatalf("TOUCH_SENS INT_CLR = %#x/%#x", slTouchIntClrOff, slTouchIntAllMsk)
 	}
 }

@@ -249,6 +249,47 @@ const (
 	slMinSlpCycleFloor  = 10    // PMU_HP/LP_SLEEP_MIN_SLOW_CLK_CYCLES
 )
 
+// Touch sleep channel (touch_aon_reg.h / touch_aon_struct.h /
+// touch_sensor_ll.h): the touch block is in the LP domain and its sweep
+// channel wakes the PMU through wakeup bit 11.
+//
+//	touch_aon_reg.h:336,362  TOUCH_AON_SLP0 +0x20, TOUCH_AON_SLP1 +0x24
+//	touch_aon_struct.h:254-291  slp_th0 [15:0], slp_channel_clr [16],
+//	    slp_pad [20:17]; slp_th2 [15:0], slp_th1 [31:16]
+//	pmu_reg.h:4188-4212  TOUCH_PWR_CTRL +0x204: wait_cycles [29:21]
+//	lp_peri_clkrst_reg.h:245-248  TOUCH_CTRL +0x2c: clk_en b30
+//	esp_hal_touch_sens/esp32s31/include/hal/touch_sensor_ll.h:905-960
+const (
+	slTouchAonBase  uintptr = 0x20705000 // DR_REG_TOUCH_AON_BASE
+	slTouchSensBase uintptr = 0x20816000 // DR_REG_TOUCH_SENS_BASE
+
+	slTouchSlp0Off   uintptr = 0x20 // TOUCH_AON_SLP0
+	slTouchSlp1Off   uintptr = 0x24 // TOUCH_AON_SLP1
+	slTouchSlpThMsk  uint32  = 0xFFFF
+	slTouchSlpClr    uint32  = 1 << 16
+	slTouchSlpPadSh  uint    = 17
+	slTouchSlpPadMsk uint32  = 0xF << 17
+
+	slPmuTouchPwrCtrlOff uintptr = 0x204 // PMU_TOUCH_PWR_CTRL
+	slTouchWaitSh        uint    = 21    // wait_cycles [29:21]
+	slTouchWaitMsk       uint32  = 0x1FF << 21
+	slTouchWaitMax       uint32  = 0x1FF
+
+	slLpPeriTouchCtrlOff uintptr = 0x2C // LP_PERICLKRST.TOUCH_CTRL
+	slTouchClkEn         uint32  = 1 << 30
+
+	slTouchIntClrOff uintptr = 0x0C // TOUCH_SENS INT_CLR
+	slTouchIntAllMsk uint32  = 0x7F
+)
+
+// LP RAM (SOC_RTC_DATA_LOW/HIGH, soc.h:158-159): the retention memory the
+// LP domain keeps powered through deep sleep; LP core programs also run
+// out of it.
+const (
+	slLpRamBase uintptr = 0x2E000000
+	slLpRamSize uint32  = 0x8000
+)
+
 // LP_SYS (LP_SYSTEM_REG_*) registers.
 const (
 	slLpSysStore8Off   uintptr = 0x4c  // LP_SYSTEM_REG_LP_STORE8_REG; RTC_SLEEP_MODE_REG (rom/rtc.h)

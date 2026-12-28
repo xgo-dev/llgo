@@ -28,6 +28,22 @@
 //     reaches the requested level; the pad's pull resistor is configured
 //     against that level (wake-low gets a pull-up, wake-high a pull-down).
 //     It works in both modes.
+//   - EnableTouch arms the PMU touch wakeup on one touch channel
+//     (channel 0..13, the touch sensor pads). The sleep channel and its
+//     threshold are programmed into the touch block; the touch source
+//     needs the touch sensor to have been configured first with
+//     pkg/esp/touch (Init + Config). The PMU samples it through the LP
+//     domain in both sleep modes.
+//
+// # Retention memory
+//
+// Retention returns the chip's retention memory as a byte slice: the LP
+// RAM on the S31 (32 KiB), kept powered while the HP domain is down. Its
+// contents survive a deep sleep (and any other reset); the caller stores
+// its own validity marker because a cold boot leaves the bytes undefined.
+//
+//	s := sleep.Retention() // nil on a host build
+//	if len(s) >= 8 && binary.LittleEndian.Uint32(s) == magic { ... }
 //
 // # Usage
 //
@@ -56,6 +72,8 @@ const (
 	errInvalidPin      = 0x7502
 	errInvalidLevel    = 0x7503
 	errSleepRejected   = 0x7504
+	errInvalidTouchCh  = 0x7505
+	errInvalidThresh   = 0x7506
 
 	// errUnsupported is the honest-stub answer on builds without an S31
 	// register backend (see sleep_stub.go).
@@ -77,6 +95,12 @@ var (
 	// ErrSleepRejected reports that the PMU refused the sleep request (a
 	// wakeup source was already asserted when a light sleep started).
 	ErrSleepRejected error
+	// ErrInvalidTouchChannel reports a touch channel outside
+	// [MinTouchChannel, MaxTouchChannel].
+	ErrInvalidTouchChannel error
+	// ErrInvalidTouchThreshold reports a sleep-channel threshold of zero
+	// or one that does not fit the 16-bit comparator field.
+	ErrInvalidTouchThreshold error
 )
 
 func initSentinels() {
@@ -87,6 +111,8 @@ func initSentinels() {
 	ErrInvalidPin = esperr.NewSentinel("esp/sleep: invalid wakeup pin", errInvalidPin, "")
 	ErrInvalidLevel = esperr.NewSentinel("esp/sleep: invalid wakeup level", errInvalidLevel, "")
 	ErrSleepRejected = esperr.NewSentinel("esp/sleep: sleep request rejected", errSleepRejected, "")
+	ErrInvalidTouchChannel = esperr.NewSentinel("esp/sleep: invalid touch channel", errInvalidTouchCh, "")
+	ErrInvalidTouchThreshold = esperr.NewSentinel("esp/sleep: invalid touch threshold", errInvalidThresh, "")
 }
 
 // errOf maps a backend result code to the package's error value (nil for
@@ -106,6 +132,10 @@ func errOf(code int32) error {
 		return ErrInvalidLevel
 	case errSleepRejected:
 		return ErrSleepRejected
+	case errInvalidTouchCh:
+		return ErrInvalidTouchChannel
+	case errInvalidThresh:
+		return ErrInvalidTouchThreshold
 	}
 	return esperr.Coded(code, "")
 }
@@ -125,6 +155,13 @@ const (
 	MaxGPIOPin = 7
 )
 
+// Touch wakeup channel bounds: the S31 touch sensor has 14 channels
+// (SOC_TOUCH_MIN_CHAN_ID..SOC_TOUCH_MAX_CHAN_ID).
+const (
+	MinTouchChannel = 0
+	MaxTouchChannel = 13
+)
+
 // Level selects the pad level that triggers a GPIO wakeup.
 type Level uint8
 
@@ -142,10 +179,11 @@ const (
 	CauseNone  Cause = 0
 	CauseTimer Cause = 1 << 13 // PMU_RTC_TIMER_WAKEUP_EN
 	CauseGPIO  Cause = 1 << 12 // PMU_EXT1_WAKEUP_EN
+	CauseTouch Cause = 1 << 11 // PMU_TOUCH_WAKEUP_EN
 )
 
 // validCauseMask is the set of sources this package can arm and report.
-const validCauseMask = uint32(CauseTimer | CauseGPIO)
+const validCauseMask = uint32(CauseTimer | CauseGPIO | CauseTouch)
 
 // Has reports whether the wakeup set contains s.
 func (c Cause) Has(s Cause) bool { return c&s != 0 }
@@ -161,11 +199,14 @@ const maxTimerTicks = uint64(1)<<48 - 1
 // source configuration stays armed until the caller disables it, so the
 // package can be called again without re-describing the same request.
 var (
-	timerArmed bool
-	timerDur   time.Duration
-	gpioMask   uint32
-	gpioLevel  uint32
-	lightSlept bool // the most recent sleep that ran was a light sleep
+	timerArmed  bool
+	timerDur    time.Duration
+	gpioMask    uint32
+	gpioLevel   uint32
+	touchArmed  bool
+	touchChan   uint32
+	touchThresh uint32
+	lightSlept  bool // the most recent sleep that ran was a light sleep
 )
 
 // EnableTimer arms the LP timer comparator 0 to end the next sleep after
@@ -218,10 +259,39 @@ func DisableGPIO() {
 	gpioLevel = 0
 }
 
+// EnableTouch arms the touch sensor sleep-channel wakeup on channel ch
+// (0..13) with threshold, the delta over the sleep-channel benchmark
+// that wakes the chip. The threshold is in channel-data units and fills
+// the 16-bit sleep comparator (1..0xFFFF). The touch sensor itself must
+// already be configured (pkg/esp/touch Init + Config, and Start so the
+// touch FSM and its measurement timer are running); this call only
+// programs the sleep channel and enables the PMU touch wakeup bit.
+func EnableTouch(ch int, threshold uint32) error {
+	initSentinels()
+	if ch < MinTouchChannel || ch > MaxTouchChannel {
+		return errOf(errInvalidTouchCh)
+	}
+	if threshold == 0 || threshold > 0xFFFF {
+		return errOf(errInvalidThresh)
+	}
+	touchArmed = true
+	touchChan = uint32(ch)
+	touchThresh = threshold
+	return nil
+}
+
+// DisableTouch disarms the touch wakeup source.
+func DisableTouch() {
+	touchArmed = false
+	touchChan = 0
+	touchThresh = 0
+}
+
 // DisableAll disarms every wakeup source.
 func DisableAll() {
 	DisableTimer()
 	DisableGPIO()
+	DisableTouch()
 }
 
 // wakeMask is the hardware wakeup-enable mask for the armed sources.
@@ -232,6 +302,9 @@ func wakeMask() uint32 {
 	}
 	if gpioMask != 0 {
 		m |= uint32(CauseGPIO)
+	}
+	if touchArmed {
+		m |= uint32(CauseTouch)
 	}
 	return m
 }
@@ -256,6 +329,19 @@ func timerTicks(hz uint32) uint64 {
 	return ticks
 }
 
+// sleepReq is one sleep request handed to the backend: the mode, the
+// wakeup-enable mask and the per-source configuration the armed sources
+// carry.
+type sleepReq struct {
+	deep        bool
+	wakeMask    uint32
+	timerTicks  uint64
+	gpioMask    uint32
+	gpioLevel   uint32
+	touchChan   uint32
+	touchThresh uint32
+}
+
 // DeepSleep enters deep sleep with the armed wakeup sources. On success
 // the chip powers down and the call never returns: waking resets the HP
 // core and the program boots again. It returns only when the hardware
@@ -263,7 +349,8 @@ func timerTicks(hz uint32) uint64 {
 func DeepSleep() error {
 	initSentinels()
 	hz := hwSlowClockHz()
-	code := hwEnter(true, wakeMask(), timerTicks(hz), gpioMask, gpioLevel)
+	code := hwEnter(sleepReq{deep: true, wakeMask: wakeMask(), timerTicks: timerTicks(hz),
+		gpioMask: gpioMask, gpioLevel: gpioLevel, touchChan: touchChan, touchThresh: touchThresh})
 	if code == 0 {
 		// A deep sleep that returned without a reset cannot happen on
 		// hardware; treat it as a refusal so callers do not continue
@@ -280,7 +367,8 @@ func DeepSleep() error {
 func LightSleep() error {
 	initSentinels()
 	hz := hwSlowClockHz()
-	code := hwEnter(false, wakeMask(), timerTicks(hz), gpioMask, gpioLevel)
+	code := hwEnter(sleepReq{deep: false, wakeMask: wakeMask(), timerTicks: timerTicks(hz),
+		gpioMask: gpioMask, gpioLevel: gpioLevel, touchChan: touchChan, touchThresh: touchThresh})
 	if code == 0 {
 		lightSlept = true
 		return nil
@@ -328,4 +416,13 @@ func Ticks() uint64 {
 // allows.
 func SlowClockHz() uint32 {
 	return hwSlowClockHz()
+}
+
+// Retention returns the chip's retention memory, a byte slice whose
+// contents survive a deep sleep: the LP RAM on the S31 (32 KiB). The
+// first bytes of a cold boot are undefined, so a caller that keeps state
+// there stores a validity marker of its own. On a host build (no
+// retention memory behind the binding) it returns nil.
+func Retention() []byte {
+	return hwRetention()
 }

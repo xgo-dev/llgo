@@ -36,6 +36,8 @@ func main() {
 	cause := sleep.WakeCause()
 	println("boot: reset_cause=" + hex(sleep.ResetCause()) +
 		" wake_cause=" + hex(uint32(cause)) + " (" + causeName(cause) + ")")
+	boots := bumpRetentionCount()
+	println("retention: boots=" + dec(int(boots)) + " of " + dec(len(sleep.Retention())) + " bytes")
 	hz := sleep.SlowClockHz()
 	println("lp: slow_hz=" + dec(int(hz)) + " ticks=" + dec64(sleep.Ticks()))
 
@@ -102,6 +104,38 @@ func checkLightSleep(hz uint32) {
 	}
 	println("CHECK light sleep ok")
 	time.Sleep(30 * time.Millisecond)
+}
+
+// The retention memory (LP RAM on the S31) is kept powered through deep
+// sleep, so the boot counter written before DeepSleep survives the wake
+// reset. A cold boot leaves it undefined: the magic word decides whether
+// the counter is valid or has to start again.
+const retentionMagic = uint32(0x534c5031) // "SLP1"
+
+func bumpRetentionCount() uint32 {
+	s := sleep.Retention()
+	if len(s) < 8 {
+		return 0
+	}
+	n := uint32(0)
+	if get32(s, 0) == retentionMagic {
+		n = get32(s, 4)
+	}
+	n++
+	put32(s, 0, retentionMagic)
+	put32(s, 4, n)
+	return n
+}
+
+func get32(s []byte, off int) uint32 {
+	return uint32(s[off]) | uint32(s[off+1])<<8 | uint32(s[off+2])<<16 | uint32(s[off+3])<<24
+}
+
+func put32(s []byte, off int, v uint32) {
+	s[off] = byte(v)
+	s[off+1] = byte(v >> 8)
+	s[off+2] = byte(v >> 16)
+	s[off+3] = byte(v >> 24)
 }
 
 func causeName(c sleep.Cause) string {

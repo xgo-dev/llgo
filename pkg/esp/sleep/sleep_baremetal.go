@@ -72,6 +72,7 @@ package sleep
 
 import (
 	"time"
+	"unsafe"
 
 	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 )
@@ -89,6 +90,14 @@ func rtcTimerNow() uint64 {
 }
 
 func hwTicks() uint64 { return rtcTimerNow() }
+
+// hwRetention exposes the LP RAM (0x2E000000..0x2E008000, 32 KiB) as a
+// byte slice. It is the RTC data memory (SOC_RTC_DATA_LOW/HIGH, soc.h):
+// the LP domain keeps it powered through deep sleep, so a value written
+// before DeepSleep is read back after the wake reset.
+func hwRetention() []byte {
+	return unsafe.Slice((*byte)(unsafe.Pointer(slLpRamBase)), slLpRamSize)
+}
 
 // hwSlowClockHz calibrates the LP slow clock once and caches it. The
 // runtime clock (SYSTIMER, calibrated against the ROM delay at boot)
@@ -444,6 +453,43 @@ func disarmEXT1(mask uint32) {
 	}
 }
 
+// armTouch programs the touch sensor sleep channel so the touch sensor
+// can wake the chip while the HP domain is down: the sleep pad, the
+// sleep-channel thresholds (all three sample configs), the PMU wait
+// ticks (max, part of touch_ll_sleep_set_measure_wait_ticks) and a
+// benchmark reset plus interrupt clear so a stale state cannot fire the
+// wakeup. The active touch configuration (charge times, clock div, the
+// sample analog shape) comes from pkg/esp/touch, which must have
+// configured the sensor before sleeping.
+func armTouch(ch, thresh uint32) {
+	// Touch block clock gate: LP_PERICLKRST.TOUCH_CTRL.clk_en b30.
+	mmio.Set32(slLpPeriClk+slLpPeriTouchCtrlOff, slTouchClkEn)
+
+	// TOUCH_AON.SLP0: sleep threshold [15:0], channel clear (WT) b16,
+	// sleep pad [20:17] (touch_ll_sleep_set_threshold / _set_channel_num /
+	// _reset_benchmark).
+	v := mmio.Read32(slTouchAonBase + slTouchSlp0Off)
+	v &^= slTouchSlpThMsk | slTouchSlpPadMsk
+	v |= thresh&slTouchSlpThMsk | (ch<<slTouchSlpPadSh)&slTouchSlpPadMsk | slTouchSlpClr
+	mmio.Write32(slTouchAonBase+slTouchSlp0Off, v)
+
+	// TOUCH_AON.SLP1: the sample-config 1 (b31:16) and 2 (b15:0)
+	// sleep thresholds.
+	mmio.Write32(slTouchAonBase+slTouchSlp1Off, thresh<<16|thresh)
+
+	// PMU.TOUCH_PWR_CTRL.wait_cycles = max: the PMU needs the wait to
+	// bring the touch sensor's clock and power up after each wake timer
+	// tick (touch_ll_sleep_set_measure_wait_ticks max 0x1FF; a small
+	// value makes the touch measurement fail during sleep).
+	v = mmio.Read32(slPmuBase + slPmuTouchPwrCtrlOff)
+	v &^= slTouchWaitMsk
+	v |= slTouchWaitMax << slTouchWaitSh
+	mmio.Write32(slPmuBase+slPmuTouchPwrCtrlOff, v)
+
+	// Drop stale touch interrupt flags (touch_hal_prepare_deep_sleep).
+	mmio.Write32(slTouchSensBase+slTouchIntClrOff, slTouchIntAllMsk)
+}
+
 // hwEnter runs the full sleep sequence: program the wakeup source
 // hardware, latch the sleep state config, set the wakeup and reject
 // masks, then request the transition and wait for the PMU to answer.
@@ -451,7 +497,13 @@ func disarmEXT1(mask uint32) {
 // Return codes: 0 = the sleep completed and the CPU woke up (light sleep
 // only; deep sleep resets before reaching here), errSleepRejected = the
 // PMU refused the request or a deep-sleep request unexpectedly returned.
-func hwEnter(deep bool, wakeMask uint32, timerTicks uint64, gpioMask, gpioLevel uint32) int32 {
+func hwEnter(req sleepReq) int32 {
+	deep := req.deep
+	wakeMask := req.wakeMask
+	timerTicks := req.timerTicks
+	gpioMask := req.gpioMask
+	gpioLevel := req.gpioLevel
+
 	selectFastClockRC()
 	hz := hwSlowClockHz()
 	fastHz := fastClockHz()
@@ -466,6 +518,9 @@ func hwEnter(deep bool, wakeMask uint32, timerTicks uint64, gpioMask, gpioLevel 
 	}
 	if wakeMask&uint32(CauseGPIO) != 0 {
 		armEXT1(gpioMask, gpioLevel, deep)
+	}
+	if wakeMask&uint32(CauseTouch) != 0 {
+		armTouch(req.touchChan, req.touchThresh)
 	}
 
 	programSleepState(deep)

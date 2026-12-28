@@ -148,8 +148,11 @@ func init_(chargeTimes, divNum, powerOnWaitUs, measIntervalUs, maxMeasTimeUs, ou
 	}
 	mmio.Write32(bmAon(aonScanCtrl2), w)
 	// Sample configuration 0: charge count, clock division, out mode, and
-	// the analog defaults the driver ships (RC filter 1/1, drivers off,
-	// bias 5 - touch_version_specific.c's TOUCH_SENSOR_V3 defaults).
+	// the analog shape the S31 touch example uses
+	// (TOUCH_SENSOR_V3_DEFAULT_SAMPLE_CONFIG2(3, 29, 8, 3): dres 3,
+	// dcap 29, drv_ls 3, drv_hs 8, dbias 5). The S31 sensor never
+	// completes a measurement with drivers 0/0 and the minimal RC filter
+	// (the dcap/dres/drv fields tune the pad oscillator for the board).
 	w = mmio.Read32(bmAon(aonWork))
 	w &^= aonDivNum0Msk | aonOutSel
 	w |= (uint32(divNum-1) << aonDivNum0Sh) & aonDivNum0Msk
@@ -161,7 +164,8 @@ func init_(chargeTimes, divNum, powerOnWaitUs, measIntervalUs, maxMeasTimeUs, ou
 	mmio.Write32(bmAon(aonWorkMeasN), w)
 	w = mmio.Read32(bmAon(aonFreq0Para))
 	w = (w &^ (aonDcapMsk | aonDresMsk | aonDrvLsMsk | aonDrvHsMsk | aonDbiasMsk)) |
-		1 | (1 << aonDresSh) | (5<<aonDbiasSh)&aonDbiasMsk
+		29 | (3 << aonDresSh) | (3<<aonDrvLsSh)&aonDrvLsMsk |
+		(8<<aonDrvHsSh)&aonDrvHsMsk | (5<<aonDbiasSh)&aonDbiasMsk
 	mmio.Write32(bmAon(aonFreq0Para), w)
 	// FSM off until Start; the mux idles on sample config 0.
 	w = mmio.Read32(bmAon(aonMux0))

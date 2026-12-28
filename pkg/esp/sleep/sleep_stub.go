@@ -10,12 +10,13 @@ package sleep
 // substitute a scripted backend and exercise the state layer in sleep.go.
 // The default bodies are the honest stub.
 var (
-	hwEnter = func(deep bool, wakeMask uint32, timerTicks uint64, gpioMask, gpioLevel uint32) int32 {
-		_, _, _, _, _ = deep, wakeMask, timerTicks, gpioMask, gpioLevel
+	hwEnter = func(req sleepReq) int32 {
+		_ = req
 		return errUnsupported
 	}
 	hwWakeupStatus = func() uint32 { return 0 }
 	hwResetCause   = func() uint32 { return 0 }
 	hwSlowClockHz  = func() uint32 { return 0 }
 	hwTicks        = func() uint64 { return 0 }
+	hwRetention    = func() []byte { return nil }
 )
