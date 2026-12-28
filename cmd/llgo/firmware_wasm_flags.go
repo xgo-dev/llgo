@@ -21,6 +21,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/flash"
 	"github.com/xgo-dev/llgo/internal/sizereport"
 	"github.com/xgo-dev/llgo/internal/wasmdebug"
+	"github.com/xgo-dev/llgo/internal/wasmpack"
 	"github.com/xgo-dev/llgo/internal/wasmworkers"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -335,6 +336,11 @@ func finalizePostLinkArtifacts(
 		}
 		if werr := writeFileAtomic(modPath, stripped, mode); werr != nil {
 			return nil, werr
+		}
+		if cfg.PCLNMode == build.PCLNExternal {
+			if rerr := wasmpack.RebindPclntabFile(modPath+".pclntab", stripped); rerr != nil {
+				return nil, fmt.Errorf("rebind WebAssembly pclntab fingerprint after strip: %w", rerr)
+			}
 		}
 	}
 

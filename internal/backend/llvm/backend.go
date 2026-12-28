@@ -461,9 +461,10 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 
 	legacyNoCapture := (opts.EmitObject || opts.EmitBitcode) && b.useLegacyNoCapture()
 	wantPCLN := opts.EmitObject && shouldProcessPCLN(rt, cgu, opts.PCLNMode)
+	wantWasmLineTables := rt.isWasm && opts.EmitObject && !opts.DebugInfo && opts.PCLNMode == backend.PCLNExternal && cgu.Debug != nil
 
 	var irText string
-	if opts.EmitIR || opts.EmitBitcode || (opts.EmitObject && (!wantPCLN || opts.DebugInfo || cgu.Debug == nil)) {
+	if opts.EmitIR || opts.EmitBitcode || (opts.EmitObject && (!wantPCLN || opts.DebugInfo || cgu.Debug == nil) && !wantWasmLineTables) {
 		irText, err = emitModuleIR(cgu, rt, opts, legacyNoCapture, nil)
 		if err != nil {
 			return nil, err
@@ -489,6 +490,41 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 		}
 		out.Object = obj
 		out.PCLN = pclnUnit
+		if opts.EmitBitcode {
+			_, bc, err := b.compileWithClang(irText, rt, backend.Options{
+				Target:      opts.Target,
+				OptLevel:    opts.OptLevel,
+				EmitBitcode: true,
+				DebugInfo:   opts.DebugInfo,
+				Race:        opts.Race,
+				ASan:        opts.ASan,
+				MSan:        opts.MSan,
+				LLVMPGO:     opts.LLVMPGO,
+			})
+			if err != nil {
+				return nil, err
+			}
+			out.Bitcode = bc
+		}
+	} else if wantWasmLineTables {
+		objIR, err := emitModuleIRLineTables(cgu, rt, opts, legacyNoCapture)
+		if err != nil {
+			return nil, err
+		}
+		obj, _, err := b.compileWithClang(objIR, rt, backend.Options{
+			Target:     opts.Target,
+			OptLevel:   opts.OptLevel,
+			EmitObject: true,
+			DebugInfo:  false,
+			Race:       opts.Race,
+			ASan:       opts.ASan,
+			MSan:       opts.MSan,
+			LLVMPGO:    opts.LLVMPGO,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out.Object = obj
 		if opts.EmitBitcode {
 			_, bc, err := b.compileWithClang(irText, rt, backend.Options{
 				Target:      opts.Target,

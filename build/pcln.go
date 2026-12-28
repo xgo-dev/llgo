@@ -154,7 +154,12 @@ func ValidatePCLNConfig(spec *target.Spec, mode BuildMode, pclnMode PCLNMode, lo
 		return fmt.Errorf("build: external PCLN metadata requires a resolved target")
 	}
 	if spec.IsWasm() {
-		return fmt.Errorf("build: external PCLN metadata is not yet supported for Wasm target GOOS=%s", spec.GOOS)
+		switch spec.GOOS {
+		case "wasip1", "js":
+			return nil
+		default:
+			return fmt.Errorf("build: external PCLN metadata is not supported for Wasm target GOOS=%s", spec.GOOS)
+		}
 	}
 	if spec.IsBareMetal() || spec.IsEmbedded() || isNamedTarget(spec) {
 		return fmt.Errorf("build: external PCLN metadata is not supported for target %q", spec.Name)

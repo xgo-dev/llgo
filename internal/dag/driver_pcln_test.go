@@ -12,6 +12,8 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/linker"
+	"github.com/xgo-dev/llgo/internal/objpcln"
+	"github.com/xgo-dev/llgo/internal/wasmpack"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -151,5 +153,132 @@ func TestPCLNLinkRejectsLTOAndEnsureLinuxBuildID(t *testing.T) {
 	preserved := ensureLinuxExternalBuildIDFlag(linuxSpec, build.PCLNExternal, []string{"-Wl,--build-id=none"})
 	if slices.Contains(preserved, "-Wl,--build-id=sha1") {
 		t.Fatalf("must preserve explicit --build-id flag, got %v", preserved)
+	}
+}
+
+func TestWasmLinkFinalizeDebugArtifactAndExternalPCLN(t *testing.T) {
+	// Minimal Wasm binary with code section, name section, and dummy DWARF.
+	var wasm []byte
+	wasm = append(wasm, 0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00)
+	wasm = append(wasm, 10, 6, 1, 4, 0, 0x41, 0x01, 0x0b)
+	nameSub := []byte{1, 0, byte(len("main.main"))}
+	nameSub = append(nameSub, "main.main"...)
+	nameSec := []byte{1, byte(len(nameSub))}
+	nameSec = append(nameSec, nameSub...)
+	wasm = wasmpack.AppendCustomSection(wasm, "name", nameSec)
+	wasm = wasmpack.AppendCustomSection(wasm, ".debug_info", []byte{1, 2, 3, 4})
+	wasm = wasmpack.AppendCustomSection(wasm, ".debug_line", []byte{5, 6, 7, 8})
+
+	dir := t.TempDir()
+	wasmPath := filepath.Join(dir, "app.wasm")
+	debugPath := wasmDebugSidecarPath(wasmPath)
+	pclnPath := wasmPath + ".pclntab"
+	pclnJSPath := pclnPath + ".js"
+
+	// 1. External DWARF + external PCLN together.
+	if err := os.WriteFile(wasmPath, wasm, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pclnData, debugData, err := finalizeWasmBinaryOnDisk(
+		wasmPath, debugPath, pclnPath, pclnJSPath,
+		build.Config{
+			DebugArtifact: build.DebugArtifactExternal,
+			PCLNMode:      build.PCLNExternal,
+			PCLNLoad:      build.PCLNLoadBackground,
+		},
+		true, false,
+	)
+	if err != nil {
+		t.Fatalf("finalizeWasmBinaryOnDisk(external+pcln): %v", err)
+	}
+	deployed, err := os.ReadFile(wasmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wasmpack.VerifyExternalDebug(deployed, debugData); err != nil {
+		t.Fatalf("VerifyExternalDebug: %v", err)
+	}
+	if _, _, _, err := objpcln.ParseAndVerifyExternalPCLN(pclnData, deployed); err != nil {
+		t.Fatalf("objpcln.ParseAndVerifyExternalPCLN: %v", err)
+	}
+	jsRaw, err := os.ReadFile(pclnJSPath)
+	if err != nil || !strings.Contains(string(jsRaw), `LLGO_PCLNTAB_LOAD = "background"`) {
+		t.Fatalf("unexpected pclntab js loader: err=%v content=%q", err, string(jsRaw))
+	}
+
+	// 2. DebugArtifactNone strips DWARF and cleans up stale sidecars.
+	if err := os.WriteFile(wasmPath, wasm, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := finalizeWasmBinaryOnDisk(
+		wasmPath, debugPath, pclnPath, pclnJSPath,
+		build.Config{
+			DebugArtifact: build.DebugArtifactNone,
+			PCLNMode:      build.PCLNNone,
+		},
+		false, false,
+	); err != nil {
+		t.Fatalf("finalizeWasmBinaryOnDisk(none): %v", err)
+	}
+	stripped, err := os.ReadFile(wasmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := wasmpack.HasDWARF(stripped); has {
+		t.Fatal("DebugArtifactNone left DWARF sections in wasm")
+	}
+	for _, stale := range []string{debugPath, pclnPath, pclnJSPath} {
+		if _, err := os.Stat(stale); !os.IsNotExist(err) {
+			t.Fatalf("expected stale sidecar %s removed, stat err=%v", stale, err)
+		}
+	}
+
+	// 3. L4 cache hit restores wasm, external debug sidecar, pclntab, and JS loader.
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wasiSpec := &target.Spec{Name: "wasi", GOOS: "wasip1", GOARCH: "wasm", Triple: "wasm32-unknown-wasip1"}
+	wasiSpec.Finalize()
+	linkKey := sha256.Sum256([]byte("warm-wasm-link"))
+	if _, err := dc.PutBytes(linkKey, deployed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dc.PutBytes(wasmDebugSidecarKey(linkKey), debugData); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dc.PutBytes(pclnLinkSidecarKey(linkKey), pclnData); err != nil {
+		t.Fatal(err)
+	}
+	restoreDir := t.TempDir()
+	restoreWasm := filepath.Join(restoreDir, "app.wasm")
+	relinked, sz, err := linkAndFinalizeArtifact(
+		context.Background(), dc, wasiSpec,
+		build.Config{
+			DebugArtifact: build.DebugArtifactExternal,
+			PCLNMode:      build.PCLNExternal,
+			PCLNLoad:      build.PCLNLoadRequired,
+		},
+		nil,
+		linker.Config{Output: restoreWasm},
+		nil,
+		linkKey,
+		true,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("Wasm L4 cache hit failed: %v", err)
+	}
+	if relinked || sz != int64(len(deployed)) {
+		t.Fatalf("relinked=%v sz=%d, want false/%d", relinked, sz, len(deployed))
+	}
+	if _, err := os.Stat(wasmDebugSidecarPath(restoreWasm)); err != nil {
+		t.Fatalf("restored debug sidecar missing: %v", err)
+	}
+	if _, err := os.Stat(restoreWasm + ".pclntab"); err != nil {
+		t.Fatalf("restored pclntab missing: %v", err)
+	}
+	if rawJS, err := os.ReadFile(restoreWasm + ".pclntab.js"); err != nil || !strings.Contains(string(rawJS), `"required"`) {
+		t.Fatalf("restored pclntab js loader invalid: err=%v content=%q", err, string(rawJS))
 	}
 }
