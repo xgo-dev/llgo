@@ -613,7 +613,7 @@ volatile uint32_t llgo_osal_alloc_max;
  * The measured watermark after Start + a 16-AP Scan is ~33.5 KiB, and the
  * WPA 4-way handshake adds another frame's worth of buffers on top: 60 KiB
  * covers association + handshake without starving the coex SRAM window. */
-#define WIFI_SRAM_SIZE (60u * 1024u)
+#define WIFI_SRAM_SIZE (120u * 1024u)
 /* Two slot size classes so tiny objects cannot starve the 1 KiB class the
  * per-channel scan buffers need: 16 x 256 B for the small control
  * allocations, 8 x 1 KiB for the scan buffers themselves. Anything larger
@@ -713,7 +713,12 @@ static void *osal_sram_malloc(size_t req) {
                 return s_wifi_big[i];
             }
         }
-        ets_printf("[sram] big slots full ra=%p\n", __builtin_return_address(0));
+        {
+            static unsigned s_bigfull;
+            if (++s_bigfull <= 3u || (s_bigfull & 0x3ffu) == 0u)
+                ets_printf("[sram] big slots full n=%u ra=%p\n",
+                    (s_bigfull), __builtin_return_address(0));
+        }
     }
     if (req <= 2048u) {
         void *hit = osal_rec_take((uint32_t)req);

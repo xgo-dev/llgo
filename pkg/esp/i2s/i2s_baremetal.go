@@ -58,6 +58,9 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 )
 
+// ForceIntMclkDiv forces an integer mclk divider (bring-up experiment).
+var ForceIntMclkDiv bool
+
 // esp_err codes this backend returns (the values the IDF glue reports for
 // the same misuse), kept local per the family's dependency-free rule.
 const (
@@ -287,6 +290,11 @@ func bmSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
 	d, ok := calcMclkDiv(i2sClkSrcXTALHz, mclkHz)
 	if !ok {
 		return erInvalidArg
+	}
+	// experiment knob: drop the fractional part so the mclk divider is an
+	// integer (steady clock, wrong rate) - isolates divider dithering.
+	if ForceIntMclkDiv {
+		d.numer, d.denom = 0, 0
 	}
 	x, y, z, yn1 := packMclkDiv(d)
 	// mst_clk_sel: S31 routes the mclk signal from TX or RX (i2s_ll.h:238).

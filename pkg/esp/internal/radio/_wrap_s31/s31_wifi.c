@@ -49,6 +49,11 @@ extern esp_err_t esp_supplicant_init(void);
 static int s31_hot_trace;
 void s31_hot_trace_set(int on) { s31_hot_trace = on; }
 
+/* Gated trace: every ets_printf call site in this file goes through S31LOG
+ * so the per-packet shims stay silent in normal runs (they flooded the
+ * 115200 console and starved the cooperative loop). */
+#define S31LOG(...) do { if (s31_hot_trace) ets_printf(__VA_ARGS__); } while (0)
+
 /* ---- Shared S31 OSAL / Coex / Interrupt symbols from pkg/esp/internal/bluedroid ---- */
 extern wifi_osi_funcs_t g_wifi_osi_funcs;
 extern coex_adapter_funcs_t g_coex_adapter_funcs;
@@ -306,7 +311,7 @@ void llgo_rf_snapshot(void) {
         for (uint32_t off = 0; off < 0x200u; off += 4u) {
             uint32_t v = *(volatile uint32_t *)(uintptr_t)(win[w].base + off);
             if (v != 0) {
-                ets_printf("[rf:%s+%03x]=%08x\n", win[w].tag,
+                S31LOG("[rf:%s+%03x]=%08x\n", win[w].tag,
                            (unsigned)off, (unsigned)v);
             }
         }
@@ -321,7 +326,7 @@ int32_t espradio_s31_wifi_init(void) {
          * 0x0f brown-out, 0x1a CPU lockup, 0x03 software...). */
         extern int ets_printf(const char *, ...);
         uint32_t rc = *(volatile uint32_t *)(uintptr_t)0x20701030u;
-        ets_printf("[rstcause] raw=%08x cause=0x%02x\n", (unsigned)rc,
+        S31LOG("[rstcause] raw=%08x cause=0x%02x\n", (unsigned)rc,
                    (unsigned)((rc >> 1) & 0x3fu));
     }
     printf("s31-wifi: init enter\n");
@@ -412,7 +417,7 @@ int32_t espradio_s31_wifi_init(void) {
         printf("s31-wifi: esp_wifi_init_internal failed=%d\n", (int)rc);
         return (int32_t)rc;
     }
-    (void)esp_wifi_internal_set_log_level(WIFI_LOG_VERBOSE);
+    (void)esp_wifi_internal_set_log_level(WIFI_LOG_ERROR);
     (void)esp_wifi_internal_set_log_mod(WIFI_LOG_MODULE_WIFI,
                                         0xffffffffu, true);
     /* the phy submodule prints the cal/dco/rx-bias messages the deaf
@@ -550,7 +555,7 @@ int32_t llgo_wifi_set_sweep_dwell(int32_t ms) {
     extern uint8_t app_scan_params[];
     *(volatile uint32_t *)(uintptr_t)(app_scan_params + 0) = (uint32_t)ms;
     *(volatile uint32_t *)(uintptr_t)(app_scan_params + 4) = (uint32_t)ms;
-    ets_printf("[sweep] dwell=%d\n", ms);
+    S31LOG("[sweep] dwell=%d\n", ms);
     return 0;
 }
 
@@ -561,10 +566,10 @@ int32_t llgo_pm_force_awake(int32_t on) {
      * state and report pm_is_sleeping before/after. */
     extern int32_t pm_is_sleeping(void);
     extern void pm_mac_force_disable_modem_state(int32_t disable);
-    ets_printf("[pm] sleeping-before=%d\n", (int)pm_is_sleeping());
+    S31LOG("[pm] sleeping-before=%d\n", (int)pm_is_sleeping());
     if (on) {
         pm_mac_force_disable_modem_state(on);
-        ets_printf("[pm] force-disable=%d sleeping-after=%d\n",
+        S31LOG("[pm] force-disable=%d sleeping-after=%d\n",
                    (int)on, (int)pm_is_sleeping());
     }
     return 0;
@@ -623,10 +628,10 @@ int32_t llgo_txframe_hook(void) {
                     s_txframe_orig = v;
                     *cell = (uint32_t)(uintptr_t)llgo_txframe_thunk;
                     hooked = (int32_t)i;
-                    ets_printf("[txfh] hooked tbl[%u]=%08x\n",
+                    S31LOG("[txfh] hooked tbl[%u]=%08x\n",
                                (unsigned)i, (unsigned)v);
                 } else {
-                    ets_printf("[txfh] also tbl[%u]=%08x\n",
+                    S31LOG("[txfh] also tbl[%u]=%08x\n",
                                (unsigned)i, (unsigned)v);
                 }
             }
@@ -638,7 +643,7 @@ int32_t llgo_txframe_hook(void) {
         for (uint32_t i = 0; i < 400u; i++) {
             uint32_t v = *(volatile uint32_t *)(uintptr_t)(tbl + i * 4u);
             if (v >= 0x2f800000u && v < 0x2f840000u) {
-                ets_printf("[txfh] romslot tbl[%u]=%08x\n", (unsigned)i, (unsigned)v);
+                S31LOG("[txfh] romslot tbl[%u]=%08x\n", (unsigned)i, (unsigned)v);
             }
         }
     }
@@ -696,9 +701,9 @@ extern int32_t llgo_code_dump(uint32_t addr, uint32_t words);
 
 static void s31_eb_dump(const char *tag, volatile uint32_t *e) {
     if (!s31_hot_trace) return;
-    ets_printf("[ebdump] %s eb=%08x\n", tag, (unsigned)(uintptr_t)e);
+    S31LOG("[ebdump] %s eb=%08x\n", tag, (unsigned)(uintptr_t)e);
     for (uint32_t w = 0; w < 96u; w += 4u) {
-        ets_printf("[ebd+%02u] %08x %08x %08x %08x\n", (unsigned)(w * 4u),
+        S31LOG("[ebd+%02u] %08x %08x %08x %08x\n", (unsigned)(w * 4u),
                    (unsigned)e[w], (unsigned)e[w + 1u], (unsigned)e[w + 2u],
                    (unsigned)e[w + 3u]);
     }
@@ -710,9 +715,9 @@ static void s31_macstat_dump(const char *tag) {
         0x20, 0x24, 0x28, 0x2c, 0x80, 0x84, 0x88, 0x8c,
         0xa0, 0xa4, 0xa8, 0xac, 0xc0, 0xc4, 0xc8, 0xcc,
         0xd0, 0xd4, 0xd8, 0xdc, 0xe0, 0xe4, 0xe8, 0xec};
-    ets_printf("[mstat] %s\n", tag);
+    S31LOG("[mstat] %s\n", tag);
     for (uint32_t i = 0; i < 24u; i += 4u) {
-        ets_printf("[mstat] %02x:%08x %02x:%08x %02x:%08x %02x:%08x\n",
+        S31LOG("[mstat] %02x:%08x %02x:%08x %02x:%08x %02x:%08x\n",
                    (unsigned)offs[i], (unsigned)*(volatile uint32_t *)(uintptr_t)(0x20104000u + offs[i]),
                    (unsigned)offs[i+1u], (unsigned)*(volatile uint32_t *)(uintptr_t)(0x20104000u + offs[i+1u]),
                    (unsigned)offs[i+2u], (unsigned)*(volatile uint32_t *)(uintptr_t)(0x20104000u + offs[i+2u]),
@@ -726,24 +731,24 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     uint32_t rec = *(volatile uint32_t *)(uintptr_t)(g_ic + 312u);
     uint32_t found = 0;
     extern uint16_t scannum;
-    ets_printf("[bsscap] head=%08x node=%08x scannum=%u want=%02x:%02x:%02x:%02x:%02x:%02x ch=%d\n",
+    S31LOG("[bsscap] head=%08x node=%08x scannum=%u want=%02x:%02x:%02x:%02x:%02x:%02x ch=%d\n",
                (unsigned)rec, (unsigned)node, (unsigned)scannum,
                bssid6[0], bssid6[1], bssid6[2], bssid6[3], bssid6[4], bssid6[5],
                (int)channel);
     if (!bss_addr_ok(node)) return -4;
     for (uint32_t i = 0; i < 32u && rec; i++) {
-        if (!bss_addr_ok(rec)) { ets_printf("[bsscap] bad rec=%08x\n", (unsigned)rec); return -2; }
+        if (!bss_addr_ok(rec)) { S31LOG("[bsscap] bad rec=%08x\n", (unsigned)rec); return -2; }
         volatile uint8_t *r = (volatile uint8_t *)(uintptr_t)rec;
         if (memcmp((const void *)(r + 4u), bssid6, 6) == 0) { found = rec; break; }
-        ets_printf("[bsscap] rec[%u]=%08x bssid=%02x:%02x:%02x:%02x:%02x:%02x rssi=%d meta=42:%02x 43:%02x 44:%02x 46:%02x ssid=",
+        S31LOG("[bsscap] rec[%u]=%08x bssid=%02x:%02x:%02x:%02x:%02x:%02x rssi=%d meta=42:%02x 43:%02x 44:%02x 46:%02x ssid=",
                    (unsigned)i, (unsigned)rec, r[4], r[5], r[6], r[7], r[8], r[9],
                    (int)(int8_t)r[45], r[42], r[43], r[44], r[46]);
         for (uint32_t k = 0; k < 12u; k++) {
             uint8_t c = r[10 + k];
             if (!c) break;
-            ets_printf("%c", (c >= 32 && c < 127) ? c : '.');
+            S31LOG("%c", (c >= 32 && c < 127) ? c : '.');
         }
-        ets_printf("\n");
+        S31LOG("\n");
         rec = *(volatile uint32_t *)(uintptr_t)rec;
     }
     if (!found) return -1;
@@ -779,12 +784,12 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     }
     {
         volatile uint8_t *rr = (volatile uint8_t *)(uintptr_t)found;
-        ets_printf("[rates] rec73=%u rec70=%02x%02x%02x%02x snap73=%u\n",
+        S31LOG("[rates] rec73=%u rec70=%02x%02x%02x%02x snap73=%u\n",
                    (unsigned)rr[0x73], rr[0x70], rr[0x71], rr[0x72], rr[0x74],
                    (unsigned)s_bss_snap[slot][0x73]);
-        ets_printf("[rates] rec70w:");
-        for (uint32_t i = 0x70u; i < 0x84u; i++) ets_printf(" %02x", rr[i]);
-        ets_printf("\n");
+        S31LOG("[rates] rec70w:");
+        for (uint32_t i = 0x70u; i < 0x84u; i++) S31LOG(" %02x", rr[i]);
+        S31LOG("\n");
         {
             /* ieee80211_setup_rates copies from the node's list at
              * +0x155 (count) / +0x156 (rates) - probe it to tell an
@@ -792,14 +797,14 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
             uint32_t nd = *(volatile uint32_t *)(uintptr_t)found;
             if (bss_addr_ok(nd)) {
                 volatile uint8_t *nb = (volatile uint8_t *)(uintptr_t)nd;
-                ets_printf("[nodert] node=%08x cnt155=%u r156:",
+                S31LOG("[nodert] node=%08x cnt155=%u r156:",
                            (unsigned)nd, (unsigned)nb[0x155]);
-                for (uint32_t i = 0; i < 8u; i++) ets_printf(" %02x", nb[0x156 + i]);
-                ets_printf("\n");
+                for (uint32_t i = 0; i < 8u; i++) S31LOG(" %02x", nb[0x156 + i]);
+                S31LOG("\n");
             }
         }
     }
-    ets_printf("[bsscap] snap slot=%u from=%08x size=256 w0=%08x->%08x ch=%d rssi=%d\n",
+    S31LOG("[bsscap] snap slot=%u from=%08x size=256 w0=%08x->%08x ch=%d rssi=%d\n",
                (unsigned)slot, (unsigned)found,
                (unsigned)old0, (unsigned)node, (int)channel,
                (int)(int8_t)s_bss_snap[slot][45]);
@@ -829,7 +834,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     for (uint32_t i = 0; i < 6u && instbase; i++) {
         volatile uint32_t *ent =
             (volatile uint32_t *)(uintptr_t)(instbase + 56u * i);
-        ets_printf("[txqreg] q%u w0=%08x w52=%08x\n", (unsigned)i,
+        S31LOG("[txqreg] q%u w0=%08x w52=%08x\n", (unsigned)i,
                    (unsigned)ent[0],
                    (unsigned)*(volatile uint32_t *)(uintptr_t)((uint8_t *)ent + 52u));
     }
@@ -839,7 +844,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     extern void *chm_get_current_channel(void);
     phy_change_channel((uint8_t)channel, 0u, 0u);
     chm_set_current_channel(chm_get_chan_info((uint8_t)channel));
-    ets_printf("[dc] pre-csa ch=%d cur=%d\n", (int)channel,
+    S31LOG("[dc] pre-csa ch=%d cur=%d\n", (int)channel,
                (int)*(volatile uint8_t *)chm_get_current_channel());
     extern void cnx_csa_fn_process(void);
     extern uint8_t g_cnxMgr[];
@@ -869,7 +874,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                                           0x0c, 0x12, 0x18, 0x24};
         uint32_t auth = (uint32_t)*(volatile uint8_t *)(uintptr_t)(found + 0x98u);
         cbss = cnx_bss_alloc((const void *)(uintptr_t)(found + 4u), 0, auth);
-        ets_printf("[cnxr] bss=%08x\n", (unsigned)cbss);
+        S31LOG("[cnxr] bss=%08x\n", (unsigned)cbss);
         if (cbss >= 0x2f000000u && cbss < 0x2f080000u) {
             volatile uint8_t *b = (volatile uint8_t *)(uintptr_t)cbss;
             volatile uint8_t *r = (volatile uint8_t *)(uintptr_t)found;
@@ -882,7 +887,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
             for (uint32_t i = 0; i < 8u; i++) b[0x74u + i] = rates8[i];
             b[0xab] = (uint8_t)channel;
             b[0xac] = 0u;
-            ets_printf("[cnxr] init+fill ok +0=%08x +4=%08x +0xc=%08x +0x28=%u +0x73=%u ch=%u\n",
+            S31LOG("[cnxr] init+fill ok +0=%08x +4=%08x +0xc=%08x +0x28=%u +0x73=%u ch=%u\n",
                        (unsigned)*(volatile uint32_t *)(uintptr_t)cbss,
                        (unsigned)*(volatile uint32_t *)(uintptr_t)(cbss + 4u),
                        (unsigned)*(volatile uint32_t *)(uintptr_t)(cbss + 0xcu),
@@ -899,21 +904,21 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                 uint32_t rsn52 = *(volatile uint32_t *)(uintptr_t)(g_ic + 52u);
                 uint32_t x64 = *(volatile uint32_t *)(uintptr_t)(g_ic + 64u);
                 int32_t iswpa = esp_wifi_sta_prof_is_wpa_internal();
-                ets_printf("[rsnp] iswpa=%d rsn52=%08x x64=%08x\n",
+                S31LOG("[rsnp] iswpa=%d rsn52=%08x x64=%08x\n",
                            (int)iswpa, (unsigned)rsn52, (unsigned)x64);
                 if (rsn52 >= 0x2f000000u && rsn52 < 0x2f080000u) {
                     volatile uint8_t *rb = (volatile uint8_t *)(uintptr_t)rsn52;
-                    ets_printf("[rsnp] ie:");
+                    S31LOG("[rsnp] ie:");
                     for (int i = 0; i < 24; i++)
-                        ets_printf(" %02x", (unsigned)rb[i]);
-                    ets_printf("\n");
+                        S31LOG(" %02x", (unsigned)rb[i]);
+                    S31LOG("\n");
                 }
                 {
                     volatile uint8_t *r2 = (volatile uint8_t *)(uintptr_t)found;
-                    ets_printf("[rec256]");
+                    S31LOG("[rec256]");
                     for (int i = 0; i < 256; i++)
-                        ets_printf(" %02x", (unsigned)r2[i]);
-                    ets_printf("\n");
+                        S31LOG(" %02x", (unsigned)r2[i]);
+                    S31LOG("\n");
                 }
             }
         }
@@ -923,10 +928,10 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                   : (uint32_t)(uintptr_t)s_bss_snap[slot];
     llgo_txchain_report();
     llgo_authpath_report();
-    ets_printf("[icx] pre 208=%u 209=%u\n",
+    S31LOG("[icx] pre 208=%u 209=%u\n",
                (unsigned)(uint8_t)g_ic[0x208], (unsigned)(uint8_t)g_ic[0x209]);
     cnx_csa_fn_process();
-    ets_printf("[icx] post 208=%u 209=%u\n",
+    S31LOG("[icx] post 208=%u 209=%u\n",
                (unsigned)(uint8_t)g_ic[0x208], (unsigned)(uint8_t)g_ic[0x209]);
     if ((uint8_t)g_ic[0x208] == 0u && (uint8_t)g_ic[0x209] == 0u) {
         /* scan_reset_cipher_and_akm() seeds this word to 0x0101 on the
@@ -936,7 +941,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
          * cnx_auth_done (the only poster of WIFI_EVENT_STA_CONNECTED). */
         g_ic[0x208] = 1u;
         g_ic[0x209] = 1u;
-        ets_printf("[icx] set 208=1 209=1\n");
+        S31LOG("[icx] set 208=1 209=1\n");
     }
     {
         /* WPA2 assoc: the assoc-request constructor (ieee80211_assoc_req_construct,
@@ -992,11 +997,11 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
              * just copying an uninitialised stored PMK. */
             g_ic[0x20e] = 1u;
             wpa_set_passphrase((const char *)pw, 0, 0);
-            ets_printf("[wpa] profile rc=%d pw=%p\n", (int)rc, pw);
+            S31LOG("[wpa] profile rc=%d pw=%p\n", (int)rc, pw);
         }
         *(volatile uint16_t *)(uintptr_t)(g_ic + 528u) = 0u;
         *(volatile uint32_t *)(uintptr_t)(g_ic + 52u) = (uint32_t)(uintptr_t)s_rsn_h;
-        ets_printf("[wpa2] 209=%u rsn52=%08x\n",
+        S31LOG("[wpa2] 209=%u rsn52=%08x\n",
                    (unsigned)(uint8_t)g_ic[0x209],
                    (unsigned)*(volatile uint32_t *)(uintptr_t)(g_ic + 52u));
         /* The beacon security-level check (4016b830) compares the parsed
@@ -1023,11 +1028,11 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
             b[1145] = 22u;
             for (int i = 0; i < 22; i++) b[1146 + i] = s_rsn_bss[i];
             *(volatile uint32_t *)(uintptr_t)(cbss + 1140u) = 0u;
-            ets_printf("[rsnb] bss+1145=%u +1146=%02x%02x +1140=%08x\n",
+            S31LOG("[rsnb] bss+1145=%u +1146=%02x%02x +1140=%08x\n",
                        (unsigned)b[1145], (unsigned)b[1146], (unsigned)b[1147],
                        (unsigned)*(volatile uint32_t *)(uintptr_t)(cbss + 1140u));
         }
-        ets_printf("[secp] ic: 20a=%u 20c=%u 212=%u 2a4=%u 2a5=%u | bss: 2e=%u 2f=%u 2e8=%u 2ea=%u 2ec=%u 2f6=%u 2fc=%u 4ba=%u 4bb=%u\n",
+        S31LOG("[secp] ic: 20a=%u 20c=%u 212=%u 2a4=%u 2a5=%u | bss: 2e=%u 2f=%u 2e8=%u 2ea=%u 2ec=%u 2f6=%u 2fc=%u 4ba=%u 4bb=%u\n",
                    (unsigned)(uint8_t)g_ic[0x20a], (unsigned)(uint8_t)g_ic[0x20c],
                    (unsigned)(uint8_t)g_ic[0x212], (unsigned)(uint8_t)g_ic[0x2a4],
                    (unsigned)(uint8_t)g_ic[0x2a5],
@@ -1056,14 +1061,14 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                 (node >= 0x50f00000u && node < 0x51000000u))
                 flags = *(volatile uint32_t *)(uintptr_t)(node + 0xcu);
         }
-        ets_printf("[nf] p1=%08x node=%08x flags=%08x\n",
+        S31LOG("[nf] p1=%08x node=%08x flags=%08x\n",
                    (unsigned)p1, (unsigned)node, (unsigned)flags);
         {
             extern uint8_t g_cnxMgr[];
             uint32_t cb = (uint32_t)(uintptr_t)g_cnxMgr;
             for (uint32_t ii = 0; ii < 4u; ii++) {
                 uint32_t b = cb + ii * 0x510u;
-                ets_printf("[cnxb %u] %08x %08x %08x %08x %08x %08x\n",
+                S31LOG("[cnxb %u] %08x %08x %08x %08x %08x %08x\n",
                            (unsigned)ii,
                            (unsigned)*(volatile uint32_t *)(uintptr_t)b,
                            (unsigned)*(volatile uint32_t *)(uintptr_t)(b + 4u),
@@ -1075,7 +1080,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         }
     }
     uint32_t left = *anchor;
-    ets_printf("[bsscap] done anchor=%08x txf=%u txfret=%08x\n",
+    S31LOG("[bsscap] done anchor=%08x txf=%u txfret=%08x\n",
                (unsigned)left, (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
     llgo_txchain_report();
     llgo_authpath_report();
@@ -1104,26 +1109,32 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         if (ptx >= 0x2f000000u && ptx < 0x2f080000u) {
             head = *(volatile uint32_t *)(uintptr_t)(ptx + ac * 52u + 36u);
         }
-        ets_printf("[waitq] ac=%u head=%08x\n", (unsigned)ac, (unsigned)head);
+        S31LOG("[waitq] ac=%u head=%08x\n", (unsigned)ac, (unsigned)head);
     }
-    ets_printf("[waitq] ptx=%08x ac-chooser=%u\n", (unsigned)ptx, (unsigned)acv);
+    S31LOG("[waitq] ptx=%08x ac-chooser=%u\n", (unsigned)ptx, (unsigned)acv);
     /* dump the parked eb and its tx desc BEFORE the kick - ppProcessTxQ
      * rc=0 pulls the frame into lmacTxFrame but txf stays 0, so the
      * frame dies on one of lmacTxFrame's desc gates (attr bit16 /
      * offchan / P[16]&0xC00000 != 0x800000). The dump shows which. */
     uint32_t node0 = *(volatile uint32_t *)(uintptr_t)(ptx + 36u);
-    if (bss_addr_ok(node0)) {
+    /* An empty per-AC wait list points at the list's own head node inside
+     * the pTxRx block (observed at the fastretry: node0 == ptx+32 after the
+     * previous auth attempt was torn down). Walking that node as an eb and
+     * patching its "desc" (d[0] |= 0x408) writes straight into the txq head
+     * field; the next ppGetTxframe dereferences the 0x408 and faults at
+     * 0x438 (ppGetTxframe+0x70). Skip anything inside the pTxRx block. */
+    if (bss_addr_ok(node0) && !(node0 >= ptx && node0 < ptx + 512u)) {
         volatile uint32_t *e =
             (volatile uint32_t *)(uintptr_t)(node0 - 48u);
         uint32_t P = e[13];
-        ets_printf("[eb] w0=%08x w11=%08x w12=%08x P=%08x\n",
+        S31LOG("[eb] w0=%08x w11=%08x w12=%08x P=%08x\n",
                    (unsigned)e[0], (unsigned)e[11], (unsigned)e[12],
                    (unsigned)P);
         s31_eb_dump("auth", e);
         if (bss_addr_ok(P)) {
             volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)P;
             for (uint32_t w = 0; w < 16u; w += 4u) {
-                ets_printf("[dsc+%02u] %08x %08x %08x %08x\n", (unsigned)w,
+                S31LOG("[dsc+%02u] %08x %08x %08x %08x\n", (unsigned)w,
                            (unsigned)d[w], (unsigned)d[w + 1u],
                            (unsigned)d[w + 2u], (unsigned)d[w + 3u]);
             }
@@ -1133,13 +1144,13 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
              * bit - with it the frame drains without ever radiating. */
             d[0] |= 0x408u;
             d[4] = (d[4] & ~0xc00000u) | 0x800000u;
-            ets_printf("[patch] P0=%08x P4=%08x\n", (unsigned)d[0],
+            S31LOG("[patch] P0=%08x P4=%08x\n", (unsigned)d[0],
                        (unsigned)d[4]);
             {
                 extern int32_t wDev_isNANPktInValidSlot(void *);
                 extern uint32_t g_wdev_is_nan_pkt_in_valid_slot_cb[];
                 int32_t nr = wDev_isNANPktInValidSlot((void *)(uintptr_t)node0 - 48);
-                ets_printf("[nanchk] auth eb=%08x cb=%08x ret=%d\n",
+                S31LOG("[nanchk] auth eb=%08x cb=%08x ret=%d\n",
                            (unsigned)(node0 - 48u),
                            (unsigned)*(volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb,
                            (int)nr);
@@ -1159,10 +1170,10 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         volatile uint32_t *txop = (volatile uint32_t *)(uintptr_t)(0x20104d70u - q * 16u);
         uint32_t before = *txop;
         *txop = before | 0xc0000000u;
-        ets_printf("[arm] q%u %08x -> %08x\n", (unsigned)q,
+        S31LOG("[arm] q%u %08x -> %08x\n", (unsigned)q,
                    (unsigned)before, (unsigned)*txop);
     }
-    ets_printf("[arm] q3/q5 txop bits set, kicking ppProcessTxQ\n");
+    S31LOG("[arm] q3/q5 txop bits set, kicking ppProcessTxQ\n");
     /* nobody posts the TXQ service in this bare-metal boot (sig6 =
      * ioctl, sig7 = timer - neither drains the parked frame). Kick the
      * ROM ppProcessTxQ for every queue by hand: it pulls the frame via
@@ -1182,7 +1193,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
          * (the ride's reset-between-attempts is the correct model), so
          * the byte stays untouched. */
         int32_t rc = ppProcessTxQ((int32_t)q);
-        ets_printf("[kick] q%u rc=%d txf=%u waitq0=%08x\n", (unsigned)q,
+        S31LOG("[kick] q%u rc=%d txf=%u waitq0=%08x\n", (unsigned)q,
                    (int)rc, (unsigned)s_txframe_cnt,
                    (unsigned)*(volatile uint32_t *)(uintptr_t)(ptx + 36u));
     }
@@ -1202,7 +1213,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         if (ptx >= 0x2f000000u && ptx < 0x2f080000u) {
             head = *(volatile uint32_t *)(uintptr_t)(ptx + ac * 52u + 36u);
         }
-        ets_printf("[waitq2] ac=%u head=%08x\n", (unsigned)ac, (unsigned)head);
+        S31LOG("[waitq2] ac=%u head=%08x\n", (unsigned)ac, (unsigned)head);
     }
     ets_delay_us(700 * 1000u);
     for (uint32_t q = 0; q < 5u; q++) {
@@ -1222,7 +1233,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         d[0] |= 0x408u;
         d[4] = (d[4] & ~0xc00000u) | 0x800000u;
         int32_t rc = ppProcessTxQ((int32_t)q);
-        ets_printf("[kick2] q%u rc=%d P0=%08x\n", (unsigned)q, (int)rc,
+        S31LOG("[kick2] q%u rc=%d P0=%08x\n", (unsigned)q, (int)rc,
                    (unsigned)d[0]);
     }
     /* RX kick: the auth response DOES arrive - boots show rxqHead set
@@ -1238,7 +1249,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
             *cnt17 = 0;
             extern void pp_post(int32_t, int32_t);
             pp_post(17, 0);
-            ets_printf("[rxkick] sig17 cleared and re-posted\n");
+            S31LOG("[rxkick] sig17 cleared and re-posted\n");
         }
     }
     /* the ROM's own sig7 timer processor (tbl[89], byte 356): the pp
@@ -1255,14 +1266,14 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                 int32_t (*timer_proc)(uint32_t) =
                     (int32_t (*)(uint32_t))(uintptr_t)f89;
                 int32_t rc = timer_proc(0u);
-                ets_printf("[t89] rc=%d f55=%08x\n", (int)rc,
+                S31LOG("[t89] rc=%d f55=%08x\n", (int)rc,
                            (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl2 + 220u));
             } else {
-                ets_printf("[t89] f89=%08x bad\n", (unsigned)f89);
+                S31LOG("[t89] f89=%08x bad\n", (unsigned)f89);
             }
         }
     }
-    ets_printf("[arm] after wait txf=%u txfret=%08x\n",
+    S31LOG("[arm] after wait txf=%u txfret=%08x\n",
                (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
     return (left == 0) ? 0 : -3;
 }
@@ -1296,7 +1307,7 @@ int32_t llgo_pp_inst_fill(void) {
         *(volatile uint32_t *)(uintptr_t)(base + 216u + 4u * i) = ip + 56u * i;
     }
     s_done = 1;
-    ets_printf("[tblfill] pp instance table wired\n");
+    S31LOG("[tblfill] pp instance table wired\n");
     llgo_txframe_hook();
     return 0;
 }
@@ -1308,19 +1319,19 @@ int32_t llgo_txq_probe(void) {
      * - zero = the alloc path). */
     uint32_t base = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
     extern int32_t llgo_wifi_lmac_idle(void);
-    ets_printf("[txq2] idle=%d pTxRx=%08x txf=%u txfret=%08x\n",
+    S31LOG("[txq2] idle=%d pTxRx=%08x txf=%u txfret=%08x\n",
                (int)llgo_wifi_lmac_idle(), (unsigned)base,
                (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
     {
         extern uint8_t g_wifi_nvs[];
         volatile uint8_t *nvs = (volatile uint8_t *)g_wifi_nvs;
         uint32_t slen = *(volatile uint32_t *)(uintptr_t)(nvs + 4);
-        ets_printf("[nvs] len=%u ssid=", (unsigned)slen);
+        S31LOG("[nvs] len=%u ssid=", (unsigned)slen);
         for (uint32_t i = 0; i < slen && i < 32; i++) {
-            ets_printf("%c", nvs[8 + i] >= 32 && nvs[8 + i] < 127
+            S31LOG("%c", nvs[8 + i] >= 32 && nvs[8 + i] < 127
                                  ? nvs[8 + i] : '?');
         }
-        ets_printf(" lock=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+        S31LOG(" lock=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
                    (unsigned)nvs[146], (unsigned)nvs[147],
                    (unsigned)nvs[148], (unsigned)nvs[149],
                    (unsigned)nvs[150], (unsigned)nvs[151],
@@ -1332,7 +1343,7 @@ int32_t llgo_txq_probe(void) {
     /* The 56-byte instance array lives behind our_instances_ptr
      * (2f84ffe0); pTxRx+216+4i should hold base+56*i entries. */
     uint32_t ip = *(volatile uint32_t *)(uintptr_t)0x2f84ffe0u;
-    ets_printf("  our_instances_ptr=%08x\n", (unsigned)ip);
+    S31LOG("  our_instances_ptr=%08x\n", (unsigned)ip);
     /* THE FIX: the pp TX machinery reads its per-queue instances from
      * pTxRx+216+4*i - the blob's own init never fills the table with
      * the 56-byte instance array entries, so every TX lookup lands on
@@ -1343,7 +1354,7 @@ int32_t llgo_txq_probe(void) {
             uint32_t want = ip + 56u * i;
             if (*(volatile uint32_t *)(uintptr_t)slot != want) {
                 *(volatile uint32_t *)(uintptr_t)slot = want;
-                ets_printf("  tbl[%u] <- %08x (was 0)\n", (unsigned)i,
+                S31LOG("  tbl[%u] <- %08x (was 0)\n", (unsigned)i,
                            (unsigned)want);
             }
         }
@@ -1359,7 +1370,7 @@ int32_t llgo_txq_probe(void) {
             f52 = *(volatile uint32_t *)(uintptr_t)(src + 52u);
             f4 = *(volatile uint32_t *)(uintptr_t)(src + 4u);
         }
-        ets_printf("  tbl[%u]=%08x arr=%08x f4=%08x f41=%02x f52=%08x\n",
+        S31LOG("  tbl[%u]=%08x arr=%08x f4=%08x f41=%02x f52=%08x\n",
                    (unsigned)i, (unsigned)rec, (unsigned)src,
                    (unsigned)f4, (unsigned)f41, (unsigned)f52);
     }
@@ -1370,13 +1381,13 @@ int32_t llgo_code_dump(uint32_t addr, uint32_t words) {
     /* Dump runtime RAM code (the blob's relocated ROM functions: the
      * flash image holds placeholder .data there; the boot copy-table
      * overwrites it with real code). 8 words per line, hex. */
-    ets_printf("[code] %08x+%u\n", (unsigned)addr, (unsigned)words);
+    S31LOG("[code] %08x+%u\n", (unsigned)addr, (unsigned)words);
     for (uint32_t i = 0; i < words; i += 8) {
         for (uint32_t j = 0; j < 8 && i + j < words; j++) {
-            ets_printf("%08x ",
+            S31LOG("%08x ",
                        *(volatile uint32_t *)(uintptr_t)(addr + 4u * (i + j)));
         }
-        ets_printf("\n");
+        S31LOG("\n");
     }
     return 0;
 }
@@ -1394,7 +1405,7 @@ int32_t llgo_phy_pwctrl_probe(int32_t run) {
     if (run) {
         phy_tx_pwctrl_init();
     }
-    ets_printf("[pwctl] fe1c=%08x fe24=%08x fe28=%08x fe2c=%08x fe34=%08x\n",
+    S31LOG("[pwctl] fe1c=%08x fe24=%08x fe28=%08x fe2c=%08x fe34=%08x\n",
                (unsigned)fe[7], (unsigned)fe[9], (unsigned)fe[10],
                (unsigned)fe[11], (unsigned)fe[13]);
     return 0;
@@ -1515,7 +1526,7 @@ int32_t llgo_wifi_scan_fill(int32_t blocking) {
     uint16_t num = 0;
     if (esp_wifi_scan_get_ap_num(&num) == 0) {
         s_fill_apnum = num;
-        ets_printf("[fill] apnum=%u\n", num);
+        S31LOG("[fill] apnum=%u\n", num);
     } else {
         s_fill_apnum = 0;
     }
@@ -1673,15 +1684,15 @@ void llgo_wifi_slot_dump(void) {
         extern uint8_t g_ic[];
         uint32_t gic = (uint32_t)(uintptr_t)g_ic;
         uint32_t icp = *(volatile uint32_t *)(uintptr_t)(gic + 52u);
-        ets_printf("[txst] g_ic=%08x ic+52=%08x", (unsigned)gic, (unsigned)icp);
+        S31LOG("[txst] g_ic=%08x ic+52=%08x", (unsigned)gic, (unsigned)icp);
         if (icp > 0x2f000000u && icp < 0x2f080000u) {
-            ets_printf(" P[0]=%08x",
+            S31LOG(" P[0]=%08x",
                        (unsigned)*(volatile uint32_t *)(uintptr_t)icp);
         }
-        ets_printf("\n");
+        S31LOG("\n");
         uint32_t pm = *(volatile uint32_t *)(uintptr_t)0x2f07fee8u;
         if (pm > 0x2f000000u && pm < 0x2f080000u) {
-            ets_printf("[txst] pm=%08x st656=%02x st657=%02x st658=%02x pm664=%08x pm668=%08x\n",
+            S31LOG("[txst] pm=%08x st656=%02x st657=%02x st658=%02x pm664=%08x pm668=%08x\n",
                        (unsigned)pm,
                        (unsigned)*(volatile uint8_t *)(uintptr_t)(pm + 656u),
                        (unsigned)*(volatile uint8_t *)(uintptr_t)(pm + 657u),
@@ -1691,11 +1702,11 @@ void llgo_wifi_slot_dump(void) {
         }
         extern uint8_t wDevCtrl[];
         uint32_t wc = (uint32_t)(uintptr_t)wDevCtrl;
-        ets_printf("[txst] wDevCtrl=%08x:", (unsigned)wc);
+        S31LOG("[txst] wDevCtrl=%08x:", (unsigned)wc);
         for (uint32_t o = 0u; o < 64u; o += 4u) {
-            ets_printf(" %08x", (unsigned)*(volatile uint32_t *)(uintptr_t)(wc + o));
+            S31LOG(" %08x", (unsigned)*(volatile uint32_t *)(uintptr_t)(wc + o));
         }
-        ets_printf("\n");
+        S31LOG("\n");
     }
     /* Live TX-queue state via the blob's own accessors: lmacGetTxFrame
      * returns the queued frame (0 = empty) and the txop status bytes
@@ -1704,28 +1715,28 @@ void llgo_wifi_slot_dump(void) {
     {
         extern int32_t lmacGetTxFrame(int32_t q);
         extern uint8_t g_txop_queue_status[];
-        ets_printf("[txq] frames:");
+        S31LOG("[txq] frames:");
         for (int q = 0; q < 6; q++) {
-            ets_printf(" q%d=%08x", q, (unsigned)lmacGetTxFrame(q));
+            S31LOG(" q%d=%08x", q, (unsigned)lmacGetTxFrame(q));
         }
-        ets_printf(" txop:");
+        S31LOG(" txop:");
         for (int q = 0; q < 5; q++) {
-            ets_printf(" %d", (int)g_txop_queue_status[q]);
+            S31LOG(" %d", (int)g_txop_queue_status[q]);
         }
-        ets_printf("\n");
+        S31LOG("\n");
     }
     uint32_t inst = *(volatile uint32_t *)(uintptr_t)0x2f84ffe0u;
     if (inst < 0x2f000000u || inst >= 0x2f080000u) return;
     for (int qi = 0; qi < 6; qi++) {
         uint32_t slot = inst + (uint32_t)qi * 56u;
-        ets_printf("[slot] q%d @%08x:", qi, (unsigned)slot);
+        S31LOG("[slot] q%d @%08x:", qi, (unsigned)slot);
         for (int i = 0; i < 56; i += 4) {
             uint32_t v = *(volatile uint32_t *)(uintptr_t)(slot + (uint32_t)i);
-            ets_printf(" %02x%02x%02x%02x",
+            S31LOG(" %02x%02x%02x%02x",
                        (unsigned)((v >> 24) & 0xffu), (unsigned)((v >> 16) & 0xffu),
                        (unsigned)((v >> 8) & 0xffu), (unsigned)(v & 0xffu));
         }
-        ets_printf("\n");
+        S31LOG("\n");
     }
 }
 
@@ -2040,8 +2051,14 @@ static uint8_t llgo_pm_tx_data_guard(uint32_t inst) {
 /* Board restart: the rx-config activation is a per-boot lottery
  * (~50%); a deaf boot reboots itself and draws again. */
 int32_t llgo_wifi_reboot(void) {
-    esp_restart();
-    return 0;
+    /* esp_restart's baremetal stub only halts ("btdm: esp_restart called -
+     * halting"), so trip the HP core 0 software reset directly:
+     * LP_AONCLKRST.hpcore0_reset_ctrl.hpcore0_sw_reset (bit 20), the same
+     * write esp_cpu_reset(0) does on this chip (cpu_utility_ll.h). The core
+     * restarts from the boot ROM and the bootloader re-runs the app. */
+    *(volatile uint32_t *)(uintptr_t)0x2070103Cu |= (1u << 20);
+    for (;;) {
+    }
 }
 
 /* Kick the ROM's rx config into the proper BSS mode: our bare bring-up
@@ -2127,7 +2144,7 @@ int32_t llgo_wifi_tx_probe(void) {
  * one connect attempt pinpoints exactly which precondition fails. */
 static void s31_dump_word(const char *tag, uint32_t a) {
     volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)a;
-    ets_printf("[txst] %s=%08x %08x %08x %08x\n", tag,
+    S31LOG("[txst] %s=%08x %08x %08x %08x\n", tag,
                (unsigned)p[0], (unsigned)p[1], (unsigned)p[2], (unsigned)p[3]);
 }
 
@@ -2175,7 +2192,7 @@ int32_t llgo_wifi_iface_bytes(void) {
  * linked static at 2f01bfe8). */
 int32_t llgo_wifi_config_func(void) {
     uint32_t cf = *(volatile uint32_t *)(uintptr_t)0x2f07fec0u;
-    ets_printf("[cfgf] g_config_func=%08x\n", (unsigned)cf);
+    S31LOG("[cfgf] g_config_func=%08x\n", (unsigned)cf);
     uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
     uint32_t f89 = 0, scp = 0;
     if (tbl >= 0x2f000000u && tbl < 0x2f080000u) {
@@ -2193,19 +2210,19 @@ int32_t llgo_wifi_config_func(void) {
         uint32_t f179 = *(volatile uint32_t *)(uintptr_t)(tbl + 716u);
         uint32_t f90 = *(volatile uint32_t *)(uintptr_t)(tbl + 360u);
         f126 = *(volatile uint32_t *)(uintptr_t)(tbl + 504u);
-        ets_printf("[cfgf] cfgf=%08x t126=%08x t116=%08x t261=%08x t208=%08x t179=%08x t90=%08x\n",
+        S31LOG("[cfgf] cfgf=%08x t126=%08x t116=%08x t261=%08x t208=%08x t179=%08x t90=%08x\n",
                    (unsigned)cf, (unsigned)f126, (unsigned)f116, (unsigned)f261,
                    (unsigned)f208, (unsigned)f179, (unsigned)f90);
     }
     uint32_t tinf = *(volatile uint32_t *)(uintptr_t)0x2f07fc7cu;
-    ets_printf("[tinfo] ptr=%08x\n", (unsigned)tinf);
+    S31LOG("[tinfo] ptr=%08x\n", (unsigned)tinf);
     if (tinf >= 0x2f000000u && tinf < 0x2f080000u) {
         volatile uint8_t *ti = (volatile uint8_t *)(uintptr_t)tinf;
         for (int i = 0; i < 16; i++) {
             uint32_t id = ti[i * 8u];
             uint32_t fn = *(volatile uint32_t *)(uintptr_t)(tinf + i * 8u + 4u);
             if (id || fn) {
-                ets_printf("[tinfo] slot%d id=%u fn=%08x\n", i,
+                S31LOG("[tinfo] slot%d id=%u fn=%08x\n", i,
                            (unsigned)id, (unsigned)fn);
             }
         }
@@ -2230,7 +2247,7 @@ int32_t llgo_wifi_indicate_gates(void) {
     /* slots 300-308: tbl[304] (byte 1216) is the ROM's "want this
      * frame?" gate - its verdict (s9) skips the whole IndicateFrame
      * delivery and DiscardFrames everything back into the DMA ring */
-    ets_printf("[tbl] 300=%08x 302=%08x 303=%08x 304=%08x 305=%08x 306=%08x 307=%08x 308=%08x\n",
+    S31LOG("[tbl] 300=%08x 302=%08x 303=%08x 304=%08x 305=%08x 306=%08x 307=%08x 308=%08x\n",
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1200u),
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1208u),
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1212u),
@@ -2241,11 +2258,11 @@ int32_t llgo_wifi_indicate_gates(void) {
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1232u));
     /* byte 1216: the s9 gate fn read by ProcessRxSucData 0x2f8397e2
      * (bnez s9 -> DiscardFrame tail). */
-    ets_printf("[tbl] b1216=%08x\n",
+    S31LOG("[tbl] b1216=%08x\n",
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1216u));
     /* sig13 handler = tbl[92] (byte 368), sig17 = tbl[90] (byte 360) -
      * the ROM ppTask dispatch jumps through these; dump the neighborhood */
-    ets_printf("[tbl] 88=%08x 89=%08x 90=%08x 91=%08x 92=%08x 93=%08x 94=%08x 95=%08x\n",
+    S31LOG("[tbl] 88=%08x 89=%08x 90=%08x 91=%08x 92=%08x 93=%08x 94=%08x 95=%08x\n",
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 352u),
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 356u),
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 360u),
@@ -2255,7 +2272,7 @@ int32_t llgo_wifi_indicate_gates(void) {
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 376u),
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 380u));
     /* ppRxPkt's main processor = tbl[102] (byte 408); the tail region */
-    ets_printf("[tbl] 100=%08x 101=%08x 102=%08x 103=%08x 104=%08x 105=%08x 106=%08x\n",
+    S31LOG("[tbl] 100=%08x 101=%08x 102=%08x 103=%08x 104=%08x 105=%08x 106=%08x\n",
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 400u),
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 404u),
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 408u),
@@ -2266,7 +2283,7 @@ int32_t llgo_wifi_indicate_gates(void) {
     uint32_t f111 = *(volatile uint32_t *)(uintptr_t)(tbl + 444u);
     int32_t (*fn116)(uint32_t) = (int32_t (*)(uint32_t))(uintptr_t)f116;
     uint32_t len = (uint32_t)fn116(arg);
-    ets_printf("[gate] tbl116=%08x tbl119=%08x tbl111=%08x wc4=%08x len=%u\n",
+    S31LOG("[gate] tbl116=%08x tbl119=%08x tbl111=%08x wc4=%08x len=%u\n",
                (unsigned)f116, (unsigned)f119, (unsigned)f111,
                (unsigned)arg, (unsigned)len);
     /* live rx-list + pp_post pending-counter state: the ROM enqueues rx
@@ -2283,7 +2300,7 @@ int32_t llgo_wifi_indicate_gates(void) {
             volatile uint8_t *cc = (volatile uint8_t *)(uintptr_t)pscp;
             c6 = cc[6]; c7 = cc[7]; c17 = cc[17];
         }
-        ets_printf("[rxq] head=%08x tail=%08x sig6=%u sig7=%u sig17=%u\n",
+        S31LOG("[rxq] head=%08x tail=%08x sig6=%u sig7=%u sig17=%u\n",
                    (unsigned)head, (unsigned)tail,
                    (unsigned)c6, (unsigned)c7, (unsigned)c17);
     }
@@ -2329,20 +2346,20 @@ static void shim_rxdone(uint32_t eb) {
     llgo_rx_rxdone_calls++;
     if (!s_eb_probed && eb >= 0x2f000000u && eb < 0x2f080000u) {
         s_eb_probed = 1;
-        ets_printf("[ebprobe]");
+        S31LOG("[ebprobe]");
         for (int i = 0; i < 16; i++) {
-            ets_printf(" %08x",
+            S31LOG(" %08x",
                        (unsigned)*(volatile uint32_t *)(uintptr_t)(eb + 4u * (unsigned)i));
         }
-        ets_printf("\n");
+        S31LOG("\n");
         uint32_t d = *(volatile uint32_t *)(uintptr_t)(eb + 16u);
         if (d >= 0x2f000000u && d < 0x2f080000u) {
-            ets_printf("[descprobe] @%08x:", (unsigned)d);
+            S31LOG("[descprobe] @%08x:", (unsigned)d);
             for (int i = 0; i < 12; i++) {
-                ets_printf(" %08x",
+                S31LOG(" %08x",
                            (unsigned)*(volatile uint32_t *)(uintptr_t)(d + 4u * (unsigned)i));
             }
-            ets_printf("\n");
+            S31LOG("\n");
         }
     }
     if (eb >= 0x2f000000u && eb < 0x2f080000u) {
@@ -2361,9 +2378,9 @@ static void shim_rxdone(uint32_t eb) {
                 /* management frame that is not a beacon: auth (0xb0),
                  * assoc resp (0x10), deauth (0xc0), probe resp (0x50)...
                  * dump it so the assoc response handoff is visible. */
-                ets_printf("[rxmg] fc=%02x%02x", (unsigned)pl[0], (unsigned)pl[1]);
-                for (int i = 2; i < 48; i++) ets_printf(" %02x", (unsigned)pl[i]);
-                ets_printf("\n");
+                S31LOG("[rxmg] fc=%02x%02x", (unsigned)pl[0], (unsigned)pl[1]);
+                for (int i = 2; i < 48; i++) S31LOG(" %02x", (unsigned)pl[i]);
+                S31LOG("\n");
             } else if ((pl[0] & 0x0cu) == 0x08u) {
                 /* data frame: look for a server-port-67 UDP datagram
                  * (the DHCP offer path). Header is 24 bytes, +2 for
@@ -2373,7 +2390,7 @@ static void shim_rxdone(uint32_t eb) {
                     pl[h + 6u] == 0x88u && pl[h + 7u] == 0x8eu) {
                     /* EAPOL (802.1X) frame: 4-way handshake M1/M3 from the AP. */
                     uint32_t e = h + 8u;
-                    ets_printf("[rxeap] type=%u len=%u\n",
+                    S31LOG("[rxeap] type=%u len=%u\n",
                                (unsigned)pl[e + 1u], (unsigned)pl[e + 2u]);
                 }
                 if (pl[h] == 0xaau && pl[h + 1u] == 0xaau && pl[h + 2u] == 0x03u &&
@@ -2385,7 +2402,7 @@ static void shim_rxdone(uint32_t eb) {
                         uint32_t sp = ((uint32_t)pl[u] << 8) | pl[u + 1u];
                         uint32_t dp = ((uint32_t)pl[u + 2u] << 8) | pl[u + 3u];
                         if (sp == 67u || dp == 67u) {
-                            ets_printf("[rxdhcp] sp=%u dp=%u len=%u\n",
+                            S31LOG("[rxdhcp] sp=%u dp=%u len=%u\n",
                                        (unsigned)sp, (unsigned)dp,
                                        (unsigned)pl[ip + 2u] << 8 | pl[ip + 3u]);
                         }
@@ -2411,13 +2428,13 @@ static int32_t shim_post(int32_t sig, void *param) {
  * (low half = sig5+sig13, high = sig6+sig8), full 40-entry histogram
  * printed via the [posth] line. */
 void llgo_post_hist_dump(void) {
-    ets_printf("[posth] ");
+    S31LOG("[posth] ");
     for (int i = 0; i < 40; i++) {
         if (llgo_post_hist[i]) {
-            ets_printf("%d=%u ", i, (unsigned)llgo_post_hist[i]);
+            S31LOG("%d=%u ", i, (unsigned)llgo_post_hist[i]);
         }
     }
-    ets_printf("tot=%u\n", (unsigned)llgo_post_total);
+    S31LOG("tot=%u\n", (unsigned)llgo_post_total);
 }
 int32_t llgo_wifi_post5(void) {
     return (int32_t)((llgo_post_hist[5] & 0xffffu) | ((llgo_post_total & 0xffffu) << 16));
@@ -2446,14 +2463,14 @@ static void shim_txcomplete(void) {
     uint32_t a = *(volatile uint32_t *)(uintptr_t)0x20104cbcu;
     if (a != s_txc_last_in) {
         s_txc_last_in = a;
-        ets_printf("[txci] cbc=%08x n=%u\n", (unsigned)a,
+        S31LOG("[txci] cbc=%08x n=%u\n", (unsigned)a,
                    (unsigned)llgo_txcomplete_calls);
     }
     llgo_txcomplete_calls++;
     ((void (*)(void))(uintptr_t)s_orig_tbl94)();
     uint32_t b = *(volatile uint32_t *)(uintptr_t)0x20104cbcu;
     if (b != a) {
-        ets_printf("[txco] cbc=%08x->%08x n=%u\n", (unsigned)a, (unsigned)b,
+        S31LOG("[txco] cbc=%08x->%08x n=%u\n", (unsigned)a, (unsigned)b,
                    (unsigned)llgo_txcomplete_calls);
     }
 }
@@ -2470,45 +2487,45 @@ static uint32_t s_orig_rxeap;
 static uint32_t s_orig_smrx;
 static uint32_t s_orig_staconn;
 static int32_t shim_wpa_sta_connect(uint32_t a0, uint32_t a1) {
-    ets_printf("[wstaconn] a0=%08x a1=%08x\n", (unsigned)a0, (unsigned)a1);
+    S31LOG("[wstaconn] a0=%08x a1=%08x\n", (unsigned)a0, (unsigned)a1);
     return ((int32_t (*)(uint32_t, uint32_t))(uintptr_t)s_orig_staconn)(a0, a1);
 }
 static int32_t shim_wpa_sm_rx_eapol(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     int32_t r = ((int32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))(uintptr_t)s_orig_smrx)(a0, a1, a2, a3);
-    ets_printf("[smrx] a0=%08x a1=%08x a2=%08x a3=%08x ret=%d\n",
+    S31LOG("[smrx] a0=%08x a1=%08x a2=%08x a3=%08x ret=%d\n",
                (unsigned)a0, (unsigned)a1, (unsigned)a2, (unsigned)a3, (int)r);
     if (a1 >= 0x2f000000u && a1 < 0x2f080000u) {
         volatile uint8_t *b1 = (volatile uint8_t *)(uintptr_t)a1;
-        ets_printf("[smrxa1]");
-        for (int i = 0; i < 80; i++) ets_printf(" %02x", (unsigned)b1[i]);
-        ets_printf("\n");
+        S31LOG("[smrxa1]");
+        for (int i = 0; i < 80; i++) S31LOG(" %02x", (unsigned)b1[i]);
+        S31LOG("\n");
     }
     {
         extern uint8_t gWpaSm[];
         volatile uint8_t *smb = (volatile uint8_t *)(uintptr_t)gWpaSm;
-        ets_printf("[smb] 548:");
-        for (int i = 0; i < 6; i++) ets_printf(" %02x", (unsigned)smb[548 + i]);
-        ets_printf(" 554:");
-        for (int i = 0; i < 6; i++) ets_printf(" %02x", (unsigned)smb[554 + i]);
-        ets_printf(" ptk:");
-        for (int i = 0; i < 48; i++) ets_printf(" %02x", (unsigned)smb[172 + i]);
-        ets_printf(" 260=%08x\n", (unsigned)*(volatile uint32_t *)(uintptr_t)(gWpaSm + 260));
+        S31LOG("[smb] 548:");
+        for (int i = 0; i < 6; i++) S31LOG(" %02x", (unsigned)smb[548 + i]);
+        S31LOG(" 554:");
+        for (int i = 0; i < 6; i++) S31LOG(" %02x", (unsigned)smb[554 + i]);
+        S31LOG(" ptk:");
+        for (int i = 0; i < 48; i++) S31LOG(" %02x", (unsigned)smb[172 + i]);
+        S31LOG(" 260=%08x\n", (unsigned)*(volatile uint32_t *)(uintptr_t)(gWpaSm + 260));
     }
     return r;
 }
 static int32_t shim_sta_rx_eapol(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
-    ets_printf("[rxeap2] a0=%08x a1=%08x a2=%08x a3=%08x\n",
+    S31LOG("[rxeap2] a0=%08x a1=%08x a2=%08x a3=%08x\n",
                (unsigned)a0, (unsigned)a1, (unsigned)a2, (unsigned)a3);
     if (a2 >= 0x2f000000u && a2 < 0x2f080000u) {
         uint32_t p1 = *(volatile uint32_t *)(uintptr_t)(a2 + 4u);
         if (p1 >= 0x2f000000u && p1 < 0x2f080000u) {
             uint32_t p2 = *(volatile uint32_t *)(uintptr_t)(p1 + 4u);
-            ets_printf("[rxeap2b] p1=%08x p2=%08x:", (unsigned)p1, (unsigned)p2);
+            S31LOG("[rxeap2b] p1=%08x p2=%08x:", (unsigned)p1, (unsigned)p2);
             if (p2 >= 0x2f000000u && p2 < 0x2f080000u) {
                 volatile uint8_t *f = (volatile uint8_t *)(uintptr_t)p2;
-                for (int i = 0; i < 40; i++) ets_printf(" %02x", (unsigned)f[i]);
+                for (int i = 0; i < 40; i++) S31LOG(" %02x", (unsigned)f[i]);
             }
-            ets_printf("\n");
+            S31LOG("\n");
         }
     }
     return ((int32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))(uintptr_t)s_orig_rxeap)(a0, a1, a2, a3);
@@ -2519,15 +2536,15 @@ static int32_t shim_sta_recv_mgmt(uint32_t ctx, uint32_t desc, int32_t sub,
     s_last_ctx = ctx;
     uint32_t st = (ctx >= 0x2f000000u && ctx < 0x2f080000u)
                       ? *(volatile uint32_t *)(uintptr_t)(ctx + 152u) : 0xffffffffu;
-    ets_printf("[srm] sub=%d state=%u\n", (int)sub, (unsigned)st);
+    S31LOG("[srm] sub=%d state=%u\n", (int)sub, (unsigned)st);
     if (sub == 176 && st == 2u) {
         if (desc >= 0x2f000000u && desc < 0x2f080000u) {
-            ets_printf("[srmd] desc=%08x:", (unsigned)desc);
+            S31LOG("[srmd] desc=%08x:", (unsigned)desc);
             for (int i = 0; i < 16; i++)
-                ets_printf(" %08x", (unsigned)*(volatile uint32_t *)(uintptr_t)(desc + 4u * (unsigned)i));
-            ets_printf("\n");
+                S31LOG(" %08x", (unsigned)*(volatile uint32_t *)(uintptr_t)(desc + 4u * (unsigned)i));
+            S31LOG("\n");
         }
-        ets_printf("[srm] pre-assoc rxpol %08x %08x %08x %08x %08x %08x\n",
+        S31LOG("[srm] pre-assoc rxpol %08x %08x %08x %08x %08x %08x\n",
                    (unsigned)*(volatile uint32_t *)0x20104004u,
                    (unsigned)*(volatile uint32_t *)0x2010400cu,
                    (unsigned)*(volatile uint32_t *)0x20104014u,
@@ -2547,10 +2564,10 @@ static int32_t shim_sta_recv_mgmt(uint32_t ctx, uint32_t desc, int32_t sub,
                     if (bb[16] == 0x00 && bb[17] == 0xe0 && bb[18] == 0x4c &&
                         bb[19] == 0x81 && bb[20] == 0x96 && bb[21] == 0xd2) {
                         s_bcn_dumped = 1;
-                        ets_printf("[bcnh]");
+                        S31LOG("[bcnh]");
                         for (int i = 0; i < 160; i++)
-                            ets_printf(" %02x", (unsigned)bb[i]);
-                        ets_printf("\n");
+                            S31LOG(" %02x", (unsigned)bb[i]);
+                        S31LOG("\n");
                     }
                 }
             }
@@ -2561,13 +2578,13 @@ static int32_t shim_sta_recv_mgmt(uint32_t ctx, uint32_t desc, int32_t sub,
         if (p1 >= 0x2f000000u && p1 < 0x2f080000u) {
             uint32_t p2 = *(volatile uint32_t *)(uintptr_t)(p1 + 4u);
             uint32_t len = *(volatile uint16_t *)(uintptr_t)(desc + 22u);
-            ets_printf("[srmf] p1=%08x p2=%08x len=%u:", (unsigned)p1,
+            S31LOG("[srmf] p1=%08x p2=%08x len=%u:", (unsigned)p1,
                        (unsigned)p2, (unsigned)len);
             if (p2 >= 0x2f000000u && p2 < 0x2f080000u) {
                 volatile uint8_t *b = (volatile uint8_t *)(uintptr_t)p2;
-                for (int i = 0; i < 40; i++) ets_printf(" %02x", (unsigned)b[i]);
+                for (int i = 0; i < 40; i++) S31LOG(" %02x", (unsigned)b[i]);
             }
-            ets_printf("\n");
+            S31LOG("\n");
         }
     }
     int32_t rv = ((int32_t (*)(uint32_t, uint32_t, int32_t, int32_t, int32_t))
@@ -2580,7 +2597,7 @@ static int32_t shim_sta_recv_mgmt(uint32_t ctx, uint32_t desc, int32_t sub,
     if (sub == 176 && st == 2u) {
         uint32_t st2 = (ctx >= 0x2f000000u && ctx < 0x2f080000u)
                            ? *(volatile uint32_t *)(uintptr_t)(ctx + 152u) : 0xffffffffu;
-        ets_printf("[srm] auth accepted -> state=%u, rxpol %08x %08x %08x %08x %08x %08x\n",
+        S31LOG("[srm] auth accepted -> state=%u, rxpol %08x %08x %08x %08x %08x %08x\n",
                    (unsigned)st2,
                    (unsigned)*(volatile uint32_t *)0x20104004u,
                    (unsigned)*(volatile uint32_t *)0x2010400cu,
@@ -2806,7 +2823,7 @@ int32_t llgo_wifi_txstate_dump(void) {
     {
         uint32_t wf2 = *(volatile uint32_t *)(uintptr_t)0x2f07ff44u;
         if (wf2 >= 0x2f000000u && wf2 < 0x2f080000u) {
-            ets_printf("[wf2] b0=%08x 54=%08x 58=%08x 158=%08x\n",
+            S31LOG("[wf2] b0=%08x 54=%08x 58=%08x 158=%08x\n",
                 (unsigned)*(volatile uint32_t *)(uintptr_t)(wf2 + 0xb0u),
                 (unsigned)*(volatile uint32_t *)(uintptr_t)(wf2 + 0x54u),
                 (unsigned)*(volatile uint32_t *)(uintptr_t)(wf2 + 0x58u),
@@ -2816,7 +2833,7 @@ int32_t llgo_wifi_txstate_dump(void) {
     {
         uint32_t wf = pp_wdev_funcs;
         if (wf >= 0x2f000000u && wf < 0x2f080000u) {
-            ets_printf("[wf] b0=%08x 54=%08x 58=%08x 158=%08x\n",
+            S31LOG("[wf] b0=%08x 54=%08x 58=%08x 158=%08x\n",
                 (unsigned)*(volatile uint32_t *)(uintptr_t)(wf + 0xb0u),
                 (unsigned)*(volatile uint32_t *)(uintptr_t)(wf + 0x54u),
                 (unsigned)*(volatile uint32_t *)(uintptr_t)(wf + 0x58u),
@@ -2825,13 +2842,13 @@ int32_t llgo_wifi_txstate_dump(void) {
     }
     uint32_t xq = *(volatile uint32_t *)(uintptr_t)0x2f07ff0cu;
     uint32_t staged = llgo_osal_isr_ring_count(xq & 0x0FFFFFFFu);
-    ets_printf("[evp] xphyQueue=%08x staged=%u put_fail=%u\n",
+    S31LOG("[evp] xphyQueue=%08x staged=%u put_fail=%u\n",
                (unsigned)xq, (unsigned)staged,
                (unsigned)llgo_osal_ring_put_fail);
     {
         volatile uint8_t *sig = llgo_pp_sig();
         if (!sig) sig = (volatile uint8_t *)(uintptr_t)0x2f01bfe8u;
-        ets_printf("[evp] sig region %02x %02x %02x %02x %02x %02x %02x %02x\n",
+        S31LOG("[evp] sig region %02x %02x %02x %02x %02x %02x %02x %02x\n",
                    (unsigned)sig[0], (unsigned)sig[1], (unsigned)sig[2],
                    (unsigned)sig[3], (unsigned)sig[4], (unsigned)sig[5],
                    (unsigned)sig[6], (unsigned)sig[7]);
@@ -2843,36 +2860,36 @@ int32_t llgo_wifi_txstate_dump(void) {
     }
     uint32_t tbl = pp_wdev_funcs;
     if (tbl < 0x2f000000u || tbl >= 0x2f080000u) {
-        ets_printf("[txst] pp_wdev_funcs=%08x BAD\n", (unsigned)tbl);
+        S31LOG("[txst] pp_wdev_funcs=%08x BAD\n", (unsigned)tbl);
         return -1;
     }
     volatile uint32_t *t = (volatile uint32_t *)(uintptr_t)tbl;
-    ets_printf("[txst] tbl[0]=%08x [8]=%08x [16]=%08x [32]=%08x\n",
+    S31LOG("[txst] tbl[0]=%08x [8]=%08x [16]=%08x [32]=%08x\n",
                (unsigned)t[0], (unsigned)t[8], (unsigned)t[16], (unsigned)t[32]);
-    ets_printf("[txst] tbl[41]=%08x [61]=%08x [62]=%08x [63]=%08x\n",
+    S31LOG("[txst] tbl[41]=%08x [61]=%08x [62]=%08x [63]=%08x\n",
                (unsigned)t[41], (unsigned)t[61], (unsigned)t[62], (unsigned)t[63]);
-    ets_printf("[txst] tbl[136]=%08x [176]=%08x [202]=%08x [232]=%08x\n",
+    S31LOG("[txst] tbl[136]=%08x [176]=%08x [202]=%08x [232]=%08x\n",
                (unsigned)t[136], (unsigned)t[176], (unsigned)t[202], (unsigned)t[232]);
-    ets_printf("[txst] tbl[317]=%08x [334]=%08x [350]=%08x [369]=%08x\n",
+    S31LOG("[txst] tbl[317]=%08x [334]=%08x [350]=%08x [369]=%08x\n",
                (unsigned)t[317], (unsigned)t[334], (unsigned)t[350], (unsigned)t[369]);
     uint32_t instp = our_instances_ptr;
-    ets_printf("[txst] instances_ptr=%08x\n", (unsigned)instp);
+    S31LOG("[txst] instances_ptr=%08x\n", (unsigned)instp);
     if (instp >= 0x2f000000u && instp < 0x2f080000u) {
         volatile uint32_t *inst = (volatile uint32_t *)(uintptr_t)instp;
         for (uint32_t q = 0; q < 6; q++) {
             volatile uint32_t *e = inst + (q * 56u / 4u);
             uint32_t d = e[13];   /* entry+52 = desc chain P */
-            ets_printf("[txst] q%u w0=%08x b8=%02x w16=%08x P=%08x\n",
+            S31LOG("[txst] q%u w0=%08x b8=%02x w16=%08x P=%08x\n",
                        (unsigned)q, (unsigned)e[0],
                        *(volatile uint8_t *)(uintptr_t)((uint32_t)e + 8u),
                        (unsigned)e[4], (unsigned)d);
             if (d >= 0x2f000000u && d < 0x2f080000u) {
                 volatile uint32_t *P = (volatile uint32_t *)(uintptr_t)d;
-                ets_printf("[txst] q%u P0=%08x P1=%08x P2=%08x P4=%08x b18=%02x\n",
+                S31LOG("[txst] q%u P0=%08x P1=%08x P2=%08x P4=%08x b18=%02x\n",
                            (unsigned)q, (unsigned)P[0], (unsigned)P[1],
                            (unsigned)P[2], (unsigned)P[4],
                            *(volatile uint8_t *)(uintptr_t)(d + 18u));
-                ets_printf("[txst] q%u P6=%08x P8=%08x P16=%08x P24=%08x\n",
+                S31LOG("[txst] q%u P6=%08x P8=%08x P16=%08x P24=%08x\n",
                            (unsigned)q, (unsigned)P[6], (unsigned)P[8],
                            (unsigned)P[16], (unsigned)P[24]);
             }
@@ -2883,7 +2900,7 @@ int32_t llgo_wifi_txstate_dump(void) {
      * dropped before ever reaching the pp queues - exactly the observed
      * "queues always empty" state */
     uint32_t ebl = *(volatile uint32_t *)(uintptr_t)0x2f07ff30u;
-    ets_printf("[txst] eb_list=%08x menucfg=%08x\n", (unsigned)ebl,
+    S31LOG("[txst] eb_list=%08x menucfg=%08x\n", (unsigned)ebl,
                (unsigned)*(volatile uint32_t *)(uintptr_t)0x2f07fef0u);
     if (ebl >= 0x2f000000u && ebl < 0x2f080000u) {
         /* per-type free lists: g_eb_list_desc + t*20 {head,flag,..},
@@ -2900,51 +2917,51 @@ int32_t llgo_wifi_txstate_dump(void) {
                 cur = *(volatile uint32_t *)(uintptr_t)(cur + 48u);
                 n++;
             }
-            ets_printf("[txst] ty%u head=%08x free=%u cnt=%u ex=%u\n",
+            S31LOG("[txst] ty%u head=%08x free=%u cnt=%u ex=%u\n",
                        (unsigned)ty, (unsigned)head, (unsigned)n,
                        (unsigned)lc[ty * 3u], (unsigned)lc[ty * 3u + 1u]);
         }
     } else if (ebl != 0) {
-        ets_printf("[txst] eb_list OUT OF RAM RANGE\n");
+        S31LOG("[txst] eb_list OUT OF RAM RANGE\n");
     } else {
-        ets_printf("[txst] eb_list EMPTY ptr\n");
+        S31LOG("[txst] eb_list EMPTY ptr\n");
     }
     /* g_wifi_menuconfig: the esp_wifi_init cfg lands here and sizes the
      * eb pools; zeroed buffer fields = empty pools = TX dead */
     {
         extern uint8_t g_wifi_menuconfig[];
         volatile uint32_t *mc = (volatile uint32_t *)(uintptr_t)g_wifi_menuconfig;
-        ets_printf("[txst] mc00=%08x %08x %08x %08x\n",
+        S31LOG("[txst] mc00=%08x %08x %08x %08x\n",
                    (unsigned)mc[0], (unsigned)mc[1], (unsigned)mc[2], (unsigned)mc[3]);
-        ets_printf("[txst] mc04=%08x %08x %08x %08x\n",
+        S31LOG("[txst] mc04=%08x %08x %08x %08x\n",
                    (unsigned)mc[4], (unsigned)mc[5], (unsigned)mc[6], (unsigned)mc[7]);
-        ets_printf("[txst] mc08=%08x %08x %08x %08x\n",
+        S31LOG("[txst] mc08=%08x %08x %08x %08x\n",
                    (unsigned)mc[8], (unsigned)mc[9], (unsigned)mc[10], (unsigned)mc[11]);
-        ets_printf("[txst] mc12=%08x %08x %08x %08x\n",
+        S31LOG("[txst] mc12=%08x %08x %08x %08x\n",
                    (unsigned)mc[12], (unsigned)mc[13], (unsigned)mc[14], (unsigned)mc[15]);
     }
     uint32_t lmac_cnt = *(volatile uint32_t *)(uintptr_t)0x2f07ff38u;
     if (lmac_cnt >= 0x2f000000u && lmac_cnt < 0x2f080000u) {
         volatile uint32_t *c = (volatile uint32_t *)(uintptr_t)lmac_cnt;
-        ets_printf("[txst] lmac_cnt=%08x %08x %08x %08x %08x %08x\n",
+        S31LOG("[txst] lmac_cnt=%08x %08x %08x %08x %08x %08x\n",
                    (unsigned)c[0], (unsigned)c[1], (unsigned)c[2],
                    (unsigned)c[3], (unsigned)c[4], (unsigned)c[5]);
     }
     uint32_t web = our_wait_eb;
-    ets_printf("[txst] wait_eb=%08x\n", (unsigned)web);
+    S31LOG("[txst] wait_eb=%08x\n", (unsigned)web);
     if (web >= 0x2f000000u && web < 0x2f080000u) {
         volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)web;
         uint32_t s44 = w[11];    /* +44 */
         uint32_t d = w[13];      /* +52 */
-        ets_printf("[txst] eb w0=%08x s44=%08x next=%08x P=%08x\n",
+        S31LOG("[txst] eb w0=%08x s44=%08x next=%08x P=%08x\n",
                    (unsigned)w[0], (unsigned)s44, (unsigned)w[12], (unsigned)d);
         if (s44 >= 0x2f000000u && s44 < 0x2f080000u) {
-            ets_printf("[txst] eb s44[134]=%02x\n",
+            S31LOG("[txst] eb s44[134]=%02x\n",
                        *(volatile uint8_t *)(uintptr_t)(s44 + 134u));
         }
         if (d >= 0x2f000000u && d < 0x2f080000u) {
             volatile uint32_t *P = (volatile uint32_t *)(uintptr_t)d;
-            ets_printf("[txst] ebP0=%08x P4=%08x P8=%08x P16=%08x\n",
+            S31LOG("[txst] ebP0=%08x P4=%08x P8=%08x P16=%08x\n",
                        (unsigned)P[0], (unsigned)P[4], (unsigned)P[8], (unsigned)P[16]);
         }
     }
@@ -2965,7 +2982,7 @@ static void s31_rate_config_cb(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a
     extern int ets_printf(const char *, ...);
     uint32_t n = s_ratecb_n++;
     if (n < 8) {
-        ets_printf("[ratecb] n=%u a0=%08x a1=%08x a2=%08x m=%02x %02x %02x %02x %02x\n",
+        S31LOG("[ratecb] n=%u a0=%08x a1=%08x a2=%08x m=%02x %02x %02x %02x %02x\n",
                    (unsigned)n, (unsigned)a0, (unsigned)a1, (unsigned)a2,
                    *(volatile uint8_t *)a0, *(volatile uint8_t *)(a0 + 1),
                    *(volatile uint8_t *)(a0 + 4), *(volatile uint8_t *)(a0 + 5),
@@ -2992,7 +3009,7 @@ static void s31_txdone_cb(uint32_t a0, uint32_t a1) {
     uint32_t n = s_txdone_n++;
     if (n < 8) {
         extern int ets_printf(const char *, ...);
-        ets_printf("[txdone] n=%u a0=%08x a1=%08x\n",
+        S31LOG("[txdone] n=%u a0=%08x a1=%08x\n",
                    (unsigned)n, (unsigned)a0, (unsigned)a1);
     }
 }
@@ -3070,7 +3087,7 @@ int32_t llgo_wifi_fiq_poll(void) {
         uint32_t mid23 = llgo_cnt23_now();
         if (mid23 != s_mid_last) {
             s_mid_last = mid23;
-            ets_printf("[b23] mid=%u calls=%u\n", (unsigned)mid23,
+            S31LOG("[b23] mid=%u calls=%u\n", (unsigned)mid23,
                        (unsigned)(calls + 1u));
         }
     }
@@ -3096,7 +3113,7 @@ int32_t llgo_wifi_fiq_poll(void) {
         static uint32_t lastg = 0xffffffffu;
         if (g2 != lastg) {
             lastg = g2;
-            ets_printf("[inst] inst0_18=%u calls=%u\n", (unsigned)g2, (unsigned)calls + 1u);
+            S31LOG("[inst] inst0_18=%u calls=%u\n", (unsigned)g2, (unsigned)calls + 1u);
         }
     }
     in_fiq = 0;
@@ -3114,12 +3131,12 @@ int32_t llgo_wifi_fiq_poll(void) {
             uint32_t wf = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
             uint32_t e1 = (wf >= 0x2f000000u && wf < 0x2f080000u)
                               ? *(volatile uint32_t *)(uintptr_t)(wf + 4u) : 0u;
-            ets_printf("[sigp] wdev1=%08x sig16..25:", (unsigned)e1);
+            S31LOG("[sigp] wdev1=%08x sig16..25:", (unsigned)e1);
             if (sg) {
                 for (int i = 16; i < 26; i++)
-                    ets_printf(" %02x", (unsigned)sg[i]);
+                    S31LOG(" %02x", (unsigned)sg[i]);
             }
-            ets_printf("\n");
+            S31LOG("\n");
             {
                 uint32_t f217 = (wf >= 0x2f000000u && wf < 0x2f080000u)
                                     ? *(volatile uint32_t *)(uintptr_t)(wf + 868u) : 0u;
@@ -3128,7 +3145,7 @@ int32_t llgo_wifi_fiq_poll(void) {
                                    ? *(volatile uint32_t *)(uintptr_t)(wf + 376u) : 0u;
                 uint32_t f220 = (wf >= 0x2f000000u && wf < 0x2f080000u)
                                     ? *(volatile uint32_t *)(uintptr_t)(wf + 880u) : 0u;
-                ets_printf("[wdf] f217=%08x h23=%08x f94=%08x f220=%08x\n",
+                S31LOG("[wdf] f217=%08x h23=%08x f94=%08x f220=%08x\n",
                            (unsigned)f217, (unsigned)h23, (unsigned)f94,
                            (unsigned)f220);
             }
@@ -3137,20 +3154,20 @@ int32_t llgo_wifi_fiq_poll(void) {
             static uint32_t lt0, lt1;
             if (t0 != lt0 || t1 != lt1) {
                 lt0 = t0; lt1 = t1;
-                ets_printf("[txq] cbc=%08x cb4=%08x calls=%u\n",
+                S31LOG("[txq] cbc=%08x cb4=%08x calls=%u\n",
                            (unsigned)t0, (unsigned)t1, (unsigned)calls);
             }
         }
         if (sg && (uint32_t)sg[23] != s_sig23) {
             s_sig23 = sg[23];
-            ets_printf("[sigp] sig23=%u calls=%u\n",
+            S31LOG("[sigp] sig23=%u calls=%u\n",
                        (unsigned)sg[23], (unsigned)calls);
         }
         {
             static uint32_t s_pre23_last = 0xffffffffu;
             if (pre23 != s_pre23_last) {
                 s_pre23_last = pre23;
-                ets_printf("[sigpre] pre23=%u calls=%u\n",
+                S31LOG("[sigpre] pre23=%u calls=%u\n",
                            (unsigned)pre23, (unsigned)calls);
             }
         }
@@ -3159,7 +3176,7 @@ int32_t llgo_wifi_fiq_poll(void) {
         static uint32_t lastclr;
         if (r4 != lastclr) {
             lastclr = r4;
-            ets_printf("[clrm] clr=%08x calls=%u\n", (unsigned)r4, (unsigned)calls);
+            S31LOG("[clrm] clr=%08x calls=%u\n", (unsigned)r4, (unsigned)calls);
         }
     }
     if ((calls & 255u) == 1u) {
@@ -3167,7 +3184,7 @@ int32_t llgo_wifi_fiq_poll(void) {
         uint32_t ib = our_instances_ptr;
         uint32_t g = (ib >= 0x2f000000u && ib < 0x2f080000u)
                          ? *(volatile uint8_t *)(uintptr_t)(ib + 18u) : 0xffu;
-        ets_printf("[fiq] calls=%u i208=%u i209=%u inst0_18=%u st=%08x,%08x,%08x en=%08x clr=%08x pwr=%08x acc=%08x,%08x,%08x,%08x,%08x,%08x cb=%08x\n",
+        S31LOG("[fiq] calls=%u i208=%u i209=%u inst0_18=%u st=%08x,%08x,%08x en=%08x clr=%08x pwr=%08x acc=%08x,%08x,%08x,%08x,%08x,%08x cb=%08x\n",
                    (unsigned)calls,
                    (unsigned)(uint8_t)g_ic[0x208], (unsigned)(uint8_t)g_ic[0x209],
                    (unsigned)g, (unsigned)r0, (unsigned)r1,
@@ -3182,7 +3199,7 @@ int32_t llgo_wifi_fiq_poll(void) {
         uint32_t ib4 = our_instances_ptr;
         uint32_t g4 = (ib4 >= 0x2f000000u && ib4 < 0x2f080000u)
                           ? *(volatile uint8_t *)(uintptr_t)(ib4 + 18u) : 0xffu;
-        ets_printf("[txp] calls=%u post=%u txc=%u qr=%u qrok=%u qr23=%u cnt23=%u post23=%u g=%u cbc=%08x\n",
+        S31LOG("[txp] calls=%u post=%u txc=%u qr=%u qrok=%u qr23=%u cnt23=%u post23=%u g=%u cbc=%08x\n",
                    (unsigned)calls, (unsigned)s_lmacpost_calls,
                    (unsigned)llgo_txcomplete_calls,
                    (unsigned)llgo_qrecv_calls, (unsigned)llgo_qrecv_ok,
@@ -3193,17 +3210,17 @@ int32_t llgo_wifi_fiq_poll(void) {
                    (unsigned)*(volatile uint32_t *)(uintptr_t)0x20104cbcu);
         {
             extern volatile uint32_t llgo_rxcb_calls, llgo_rxcb_ebs, llgo_rxcb_freed;
-            ets_printf("[rxcb] calls=%u ebs=%u freed=%u\n",
+            S31LOG("[rxcb] calls=%u ebs=%u freed=%u\n",
                        (unsigned)llgo_rxcb_calls, (unsigned)llgo_rxcb_ebs,
                        (unsigned)llgo_rxcb_freed);
             {
                 extern volatile uint32_t llgo_discardframe_calls;
-                ets_printf("[df] calls=%u orig=%08x\n", (unsigned)llgo_discardframe_calls,
+                S31LOG("[df] calls=%u orig=%08x\n", (unsigned)llgo_discardframe_calls,
                            (unsigned)s_orig_tbl110);
             }
             extern volatile uint32_t llgo_sz1848_req, llgo_sz1848_fail,
                 llgo_sz1014_req, llgo_sz1014_fail;
-            ets_printf("[szc] r1848=%u f1848=%u r1014=%u f1014=%u\n",
+            S31LOG("[szc] r1848=%u f1848=%u r1014=%u f1014=%u\n",
                        (unsigned)llgo_sz1848_req, (unsigned)llgo_sz1848_fail,
                        (unsigned)llgo_sz1014_req, (unsigned)llgo_sz1014_fail);
             {
@@ -3211,7 +3228,7 @@ int32_t llgo_wifi_fiq_poll(void) {
                 if (lcp >= 0x2f000000u && lcp < 0x2f080000u) {
                     volatile uint8_t *b = (volatile uint8_t *)(uintptr_t)lcp;
                     volatile uint32_t *lc = (volatile uint32_t *)(uintptr_t)lcp;
-                    ets_printf("[lmac] ty7 a=%u r=%u e=%u | ty8 a=%u r=%u e=%u | ty1 a=%u r=%u e=%u\n",
+                    S31LOG("[lmac] ty7 a=%u r=%u e=%u | ty8 a=%u r=%u e=%u | ty1 a=%u r=%u e=%u\n",
                                (unsigned)lc[7*3], (unsigned)lc[7*3+1],
                                (unsigned)*(volatile uint16_t *)(uintptr_t)(b + 7*12 + 10),
                                (unsigned)lc[8*3], (unsigned)lc[8*3+1],
@@ -3221,7 +3238,7 @@ int32_t llgo_wifi_fiq_poll(void) {
                     uint32_t ebl = *(volatile uint32_t *)(uintptr_t)0x2f07ff30u;
                     if (ebl >= 0x2f000000u && ebl < 0x2f080000u) {
                         volatile uint8_t *eb = (volatile uint8_t *)(uintptr_t)ebl;
-                        ets_printf("[ebl] ty7 d8=%u d10=%u d12=%u d14=%u d16=%u | ty8 d8=%u d10=%u d12=%u d14=%u d16=%u | ty1 d14=%u d16=%u\n",
+                        S31LOG("[ebl] ty7 d8=%u d10=%u d12=%u d14=%u d16=%u | ty8 d8=%u d10=%u d12=%u d14=%u d16=%u | ty1 d14=%u d16=%u\n",
                                    (unsigned)eb[7*20+8], (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+7*20+10),
                                    (unsigned)eb[7*20+12], (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+7*20+14),
                                    (unsigned)*(volatile uint16_t *)(uintptr_t)(eb+7*20+16),
@@ -3238,7 +3255,7 @@ int32_t llgo_wifi_fiq_poll(void) {
                 uint32_t tb = pp_wdev_funcs;
                 if (tb >= 0x2f000000u && tb < 0x2f080000u) {
                     volatile uint32_t *tp = (volatile uint32_t *)(uintptr_t)tb;
-                    ets_printf("[wvt] 76=%08x 98=%08x 110=%08x 111=%08x 115=%08x 119=%08x\n",
+                    S31LOG("[wvt] 76=%08x 98=%08x 110=%08x 111=%08x 115=%08x 119=%08x\n",
                                (unsigned)tp[76], (unsigned)tp[98], (unsigned)tp[110],
                                (unsigned)tp[111], (unsigned)tp[115], (unsigned)tp[119]);
                 }
@@ -3270,7 +3287,7 @@ static void rxstate_probe(void) {
             sm[560u / 4u] != s560 || sm[564u / 4u] != s16) {
             s468 = sm[468u / 4u]; s472 = sm[472u / 4u]; s476 = sm[476u / 4u];
             s560 = sm[560u / 4u]; s16 = sm[564u / 4u];
-            ets_printf("[smp] wstate=%u 468=%u 472=%u 476=%08x 560=%u 496=%08x 280=%u 592=%u 348=%u 276=%08x\n",
+            S31LOG("[smp] wstate=%u 468=%u 472=%u 476=%08x 560=%u 496=%08x 280=%u 592=%u 348=%u 276=%08x\n",
                        (unsigned)s16, (unsigned)s468, (unsigned)s472,
                        (unsigned)s476, (unsigned)s560,
                        (unsigned)sm[496u / 4u], (unsigned)sm[280u / 4u],
@@ -3284,7 +3301,7 @@ static void rxstate_probe(void) {
     }
     if (st != (uint32_t)s_printed_state) {
         s_printed_state = (int)st;
-        ets_printf("[rxst] state=%u rxdone=%u disc=%u p17=%u\n", (unsigned)st,
+        S31LOG("[rxst] state=%u rxdone=%u disc=%u p17=%u\n", (unsigned)st,
                    (unsigned)llgo_rx_rxdone_calls,
                    (unsigned)llgo_rx_discard_calls,
                    (unsigned)llgo_rx_post17_calls);
@@ -3301,11 +3318,11 @@ static void rxstate_probe(void) {
         s_discprev = llgo_rx_discard_calls;
         s_p17prev = llgo_rx_post17_calls;
         s_have = 1;
-        ets_printf("[rxst] state3 snap t=%u rxdone=%u\n", (unsigned)now,
+        S31LOG("[rxst] state3 snap t=%u rxdone=%u\n", (unsigned)now,
                    (unsigned)llgo_rx_rxdone_calls);
         return;
     }
-    ets_printf("[rxst] state3 t=%u rxdone=%u(+%u) disc=%u(+%u) p17=%u(+%u)\n",
+    S31LOG("[rxst] state3 t=%u rxdone=%u(+%u) disc=%u(+%u) p17=%u(+%u)\n",
                (unsigned)now, (unsigned)llgo_rx_rxdone_calls,
                (unsigned)(llgo_rx_rxdone_calls - s_rxprev),
                (unsigned)llgo_rx_discard_calls,
@@ -3318,7 +3335,7 @@ static void rxstate_probe(void) {
     for (uint32_t i = 0; i < 128u; i++) {
         uint32_t v = *(volatile uint32_t *)(uintptr_t)(0x20104000u + 4u * i);
         if (v != s_snap[i]) {
-            ets_printf("[rxst] +%03x %08x -> %08x\n", (unsigned)(4u * i),
+            S31LOG("[rxst] +%03x %08x -> %08x\n", (unsigned)(4u * i),
                        (unsigned)s_snap[i], (unsigned)v);
             s_snap[i] = v;
         }
@@ -3363,7 +3380,7 @@ int32_t llgo_txq_pump_poll(void) {
             uint32_t tx3 = *(volatile uint32_t *)(uintptr_t)0x20104d40u;
             uint32_t tx4 = *(volatile uint32_t *)(uintptr_t)0x20104d30u;
             if (s31_hot_trace)
-                ets_printf("[pumpprobe] q%u head=%08x txop=%08x,%08x,%08x,%08x,%08x\n",
+                S31LOG("[pumpprobe] q%u head=%08x txop=%08x,%08x,%08x,%08x,%08x\n",
                            (unsigned)q, (unsigned)head, (unsigned)tx0, (unsigned)tx1,
                            (unsigned)tx2, (unsigned)tx3, (unsigned)tx4);
         }
@@ -3377,11 +3394,11 @@ int32_t llgo_txq_pump_poll(void) {
             continue;
         }
         if (s31_hot_trace) {
-            ets_printf("[pumpdesc] q%u e0=%08x e11=%08x e12=%08x P=%08x\n",
+            S31LOG("[pumpdesc] q%u e0=%08x e11=%08x e12=%08x P=%08x\n",
                        (unsigned)q, (unsigned)e[0], (unsigned)e[11],
                        (unsigned)e[12], (unsigned)P);
             for (uint32_t w = 0; w < 16u; w += 4u) {
-                ets_printf("[pumpdsc+%02u] %08x %08x %08x %08x\n", (unsigned)w,
+                S31LOG("[pumpdsc+%02u] %08x %08x %08x %08x\n", (unsigned)w,
                            (unsigned)d[w], (unsigned)d[w + 1u],
                            (unsigned)d[w + 2u], (unsigned)d[w + 3u]);
             }
@@ -3399,7 +3416,7 @@ int32_t llgo_txq_pump_poll(void) {
             if (eapol) {
                 extern uint8_t gWpaSm[];
             volatile uint32_t *sm = (volatile uint32_t *)(uintptr_t)gWpaSm;
-                ets_printf("[eapols] sm468=%u sm472=%u sm476=%08x sm480=%08x sm560=%u pmk0=%08x %08x\n",
+                S31LOG("[eapols] sm468=%u sm472=%u sm476=%08x sm480=%08x sm560=%u pmk0=%08x %08x\n",
                            (unsigned)sm[468u / 4u], (unsigned)sm[472u / 4u],
                            (unsigned)sm[476u / 4u], (unsigned)sm[480u / 4u],
                            (unsigned)sm[560u / 4u],
@@ -3409,14 +3426,14 @@ int32_t llgo_txq_pump_poll(void) {
                     for (uint32_t i = 0; i + 1u < 384u; i++) {
                         if (eb8[i] == 0x88u && eb8[i + 1u] == 0x8eu) { i0 = i; break; }
                     }
-                    ets_printf("[eapolf] i=%u v=%02x t=%02x len=%02x%02x dt=%02x ki=%02x%02x kl=%02x%02x\n",
+                    S31LOG("[eapolf] i=%u v=%02x t=%02x len=%02x%02x dt=%02x ki=%02x%02x kl=%02x%02x\n",
                                (unsigned)i0, (unsigned)eb8[i0 + 2u], (unsigned)eb8[i0 + 3u],
                                (unsigned)eb8[i0 + 4u], (unsigned)eb8[i0 + 5u],
                                (unsigned)eb8[i0 + 6u], (unsigned)eb8[i0 + 7u],
                                (unsigned)eb8[i0 + 8u], (unsigned)eb8[i0 + 9u],
                                (unsigned)eb8[i0 + 10u]);
                     for (uint32_t w = i0 >= 24u ? i0 - 24u : 0u; w < i0 + 176u; w += 16u) {
-                        ets_printf("[eapolh] %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                        S31LOG("[eapolh] %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
                                    (unsigned)eb8[w], (unsigned)eb8[w+1], (unsigned)eb8[w+2], (unsigned)eb8[w+3],
                                    (unsigned)eb8[w+4], (unsigned)eb8[w+5], (unsigned)eb8[w+6], (unsigned)eb8[w+7],
                                    (unsigned)eb8[w+8], (unsigned)eb8[w+9], (unsigned)eb8[w+10], (unsigned)eb8[w+11],
@@ -3431,7 +3448,7 @@ int32_t llgo_txq_pump_poll(void) {
             void *ebp = (void *)(uintptr_t)(head - 48u);
             int32_t pre = wDev_isNANPktInValidSlot(ebp);
             if (s31_hot_trace)
-                ets_printf("[nanchk] q%u d4=%08x cb=%08x pre=%d\n", (unsigned)q,
+                S31LOG("[nanchk] q%u d4=%08x cb=%08x pre=%d\n", (unsigned)q,
                            (unsigned)d[4],
                            (unsigned)*(volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb,
                            (int)pre);
@@ -3440,7 +3457,7 @@ int32_t llgo_txq_pump_poll(void) {
          * 0x408/0x800000 patch was tuned for the auth frame; the
          * assoc frame the blob builds may already be right). */
         if (s31_hot_trace)
-            ets_printf("[nopatch] q%u d0=%08x d4=%08x\n", (unsigned)q,
+            S31LOG("[nopatch] q%u d0=%08x d4=%08x\n", (unsigned)q,
                        (unsigned)d[0], (unsigned)d[4]);
         /* arm the txop grant bits (30:31) of the queue being pulled:
          * the DirectConnect kick only armed q3/q4, no grant on q0 means
@@ -3451,7 +3468,7 @@ int32_t llgo_txq_pump_poll(void) {
             uint32_t before = *txop;
             *txop = before | 0xc0000000u;
             if (s31_hot_trace)
-                ets_printf("[pump_arm] q%u %08x -> %08x\n", (unsigned)q,
+                S31LOG("[pump_arm] q%u %08x -> %08x\n", (unsigned)q,
                            (unsigned)before, (unsigned)*txop);
             /* The successful assoc boots had q4's txop still armed
              * (0x20104d30 = 0xc0000000) when the assoc frame was pulled;
@@ -3463,7 +3480,7 @@ int32_t llgo_txq_pump_poll(void) {
                 uint32_t b4 = *t4;
                 *t4 = b4 | 0xc0000000u;
                 if (s31_hot_trace)
-                    ets_printf("[pump_arm4] %08x -> %08x\n", (unsigned)b4,
+                    S31LOG("[pump_arm4] %08x -> %08x\n", (unsigned)b4,
                                (unsigned)*t4);
             }
         }
@@ -3478,7 +3495,7 @@ int32_t llgo_txq_pump_poll(void) {
 #define S31_QB(p, o) ((unsigned)*(volatile uint8_t *)(uintptr_t)((p) + (o)))
 #define S31_QW(p, o) ((unsigned)*(volatile uint32_t *)(uintptr_t)((p) + (o)))
                 s_q4cnt++;
-                ets_printf("[q4st] rc=%d h2=%08x h4=%08x ac=%u,%u,%u,%u bm0=%08x bm=%08x,%08x,%08x,%08x | q2=[%u %u %u %u %u] q4=[%u %u %u %u %u]\n",
+                S31LOG("[q4st] rc=%d h2=%08x h4=%08x ac=%u,%u,%u,%u bm0=%08x bm=%08x,%08x,%08x,%08x | q2=[%u %u %u %u %u] q4=[%u %u %u %u %u]\n",
                            (int)rc, h2, h4,
                            S31_QB(ptx, 24u), S31_QB(ptx, 25u), S31_QB(ptx, 26u), S31_QB(ptx, 27u),
                            S31_QW(ptx, 0u),
@@ -3486,7 +3503,7 @@ int32_t llgo_txq_pump_poll(void) {
                            S31_QB(base2, 44u), S31_QB(base2, 45u), S31_QB(base2, 46u), S31_QB(base2, 48u), S31_QB(base2, 49u),
                            S31_QB(base4, 44u), S31_QB(base4, 45u), S31_QB(base4, 46u), S31_QB(base4, 48u), S31_QB(base4, 49u));
                 if (h4) {
-                    ets_printf("[q4h] h4=%08x w0=%08x w4=%08x w16=%08x w44=%08x w48=%08x w52=%08x\n",
+                    S31LOG("[q4h] h4=%08x w0=%08x w4=%08x w16=%08x w44=%08x w48=%08x w52=%08x\n",
                                h4, S31_QW(h4, 0u), S31_QW(h4, 4u), S31_QW(h4, 16u),
                                S31_QW(h4, 44u), S31_QW(h4, 48u), S31_QW(h4, 52u));
                 }
@@ -3498,12 +3515,12 @@ int32_t llgo_txq_pump_poll(void) {
         static int32_t s_last_rc[5u];
         if (rc != s_last_rc[q]) {
             s_last_rc[q] = rc;
-            ets_printf("[pumprc] q%u rc=%d drains=%u\n", (unsigned)q,
+            S31LOG("[pumprc] q%u rc=%d drains=%u\n", (unsigned)q,
                        (int)rc, (unsigned)s_pump_drains);
         }
         kicked++;
         if ((s_pump_drains & 31u) == 0u) {
-            ets_printf("[pumppull] q%u drains=%u\n", (unsigned)q,
+            S31LOG("[pumppull] q%u drains=%u\n", (unsigned)q,
                        (unsigned)s_pump_drains);
         }
     }
@@ -3519,7 +3536,7 @@ int32_t llgo_txq_pump_poll(void) {
         int32_t rc0 = ppProcessTxQ(0);
         if (rc0 != s_last_rc0) {
             s_last_rc0 = rc0;
-            ets_printf("[ppq0] class0 rc=%d\n", (int)rc0);
+            S31LOG("[ppq0] class0 rc=%d\n", (int)rc0);
         }
     }
     /* No sig17 re-post here: the pump runs from the very first poll
@@ -3543,7 +3560,7 @@ int32_t llgo_txq_pump_poll(void) {
         if (tdhead >= 0x2f000000u && tdhead < 0x2f080000u) {
             if (tdhead != s_td_last) {
                 s_td_last = tdhead;
-                ets_printf("[txd] head=%08x calls=%u\n",
+                S31LOG("[txd] head=%08x calls=%u\n",
                            (unsigned)tdhead, (unsigned)s_td_calls);
             }
             extern void ppProcTxDone(void);
@@ -3556,7 +3573,7 @@ int32_t llgo_txq_pump_poll(void) {
                                 : 0xffu;
             if (gate != s_td_gate_last) {
                 s_td_gate_last = gate;
-                ets_printf("[txd] proc=%u inst0_18=%u\n",
+                S31LOG("[txd] proc=%u inst0_18=%u\n",
                            (unsigned)s_td_calls, (unsigned)gate);
             }
         }
@@ -3567,7 +3584,7 @@ int32_t llgo_txq_pump_poll(void) {
         static uint32_t lb0 = 0xffffffffu, lb1 = 0xffffffffu, lb2 = 0xffffffffu, lb3 = 0xffffffffu;
         if (b0 != lb0 || b1 != lb1 || b2 != lb2 || b3 != lb3) {
             lb0 = b0; lb1 = b1; lb2 = b2; lb3 = b3;
-            ets_printf("[b23] top=%u afterfiq=%u afterpump=%u end=%u\n",
+            S31LOG("[b23] top=%u afterfiq=%u afterpump=%u end=%u\n",
                        (unsigned)b0, (unsigned)b1, (unsigned)b2, (unsigned)b3);
         }
     }

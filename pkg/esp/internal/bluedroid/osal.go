@@ -1492,15 +1492,23 @@ func timerArm(h uintptr, ms uint32, repeat bool) {
 	// full arm trace: the state-3 RX stop has no config write, so check
 	// whether the blob arms any short timer/callback right after the
 	// auth->assoc transition.
-	println("[tarm] ms=", int(ms), "fn=", int(fn), "rep=", repeat)
+	if timerTrace {
+		println("[tarm] ms=", int(ms), "fn=", int(fn), "rep=", repeat)
+	}
 	if ms == 1000 {
-		println("[tarm1000] h=", int(h), "fn=", int(fn))
+		if timerTrace {
+			println("[tarm1000] h=", int(h), "fn=", int(fn))
+		}
 		if fn == assocTimeoutAddr {
-			println("[tarm1000] assoc timeout: stretch 1000->10000")
+			if timerTrace {
+				println("[tarm1000] assoc timeout: stretch 1000->10000")
+			}
 			ms = 10000
 		}
 		if fn == authTimeoutAddr && authTimerStretch {
-			println("[tarm1000] auth timeout: stretch 1000->10000")
+			if timerTrace {
+				println("[tarm1000] auth timeout: stretch 1000->10000")
+			}
 			ms = 10000
 		}
 	}
