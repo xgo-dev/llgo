@@ -370,7 +370,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpPtrAdd:
 		basePtr := fl.getVal(v.ArgID(0))
-		offVal := fl.getVal(v.ArgID(1))
+		offVal := fl.coerceToWord(v.Arg(1), fl.getVal(v.ArgID(1)))
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, 1, "", basePtr, offVal)
 		fl.registerBaseOf(lid, basePtr)
 		if fl.stackAllocSet[basePtr] {

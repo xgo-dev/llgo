@@ -17,10 +17,12 @@ type extGenericDecl struct {
 }
 
 type extGenericUnit struct {
-	pkgPath string
-	fset    *token.FileSet
-	info    *gotypes.Info
-	decls   map[string]extGenericDecl
+	pkgPath       string
+	goVersion     string
+	fset          *token.FileSet
+	info          *gotypes.Info
+	fileByTokFile map[*token.File]*ast.File
+	decls         map[string]extGenericDecl
 }
 
 type pkgMapImporter struct {
@@ -143,18 +145,18 @@ func genericDeclKey(fn *gotypes.Func) string {
 	return "func:" + orig.Name()
 }
 
-func (b *pkgBuilder) resolveExternalGenericDecl(orig *gotypes.Func) (*gotypes.Func, *ast.FuncDecl, *gotypes.Info, *token.FileSet, bool) {
+func (b *pkgBuilder) resolveExternalGenericDecl(orig *gotypes.Func) (*gotypes.Func, *ast.FuncDecl, *extGenericUnit, bool) {
 	if orig == nil || orig.Pkg() == nil {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, false
 	}
 	pkgPath := orig.Pkg().Path()
 	if pkgPath == "" {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, false
 	}
 	unit, ok := b.extGenericUnits[pkgPath]
 	if !ok {
 		if b.extGenericFailed[pkgPath] {
-			return nil, nil, nil, nil, false
+			return nil, nil, nil, false
 		}
 		var gp *types.GenericPackage
 		if b.cfg.GenericSourceProvider != nil {
@@ -169,7 +171,7 @@ func (b *pkgBuilder) resolveExternalGenericDecl(orig *gotypes.Func) (*gotypes.Fu
 		}
 		if gp == nil {
 			b.extGenericFailed[pkgPath] = true
-			return nil, nil, nil, nil, false
+			return nil, nil, nil, false
 		}
 		loaded, err := b.loadExternalGenericUnit(gp)
 		if err != nil {
@@ -177,40 +179,54 @@ func (b *pkgBuilder) resolveExternalGenericDecl(orig *gotypes.Func) (*gotypes.Fu
 			if b.extGenericErr == nil {
 				b.extGenericErr = err
 			}
-			return nil, nil, nil, nil, false
+			return nil, nil, nil, false
 		}
 		unit = loaded
 		b.extGenericUnits[pkgPath] = unit
 	}
 	ed, found := unit.decls[genericDeclKey(orig)]
 	if !found || ed.decl == nil || ed.decl.Body == nil {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, false
 	}
-	return ed.fn, ed.decl, unit.info, unit.fset, true
+	return ed.fn, ed.decl, unit, true
 }
 
 func (b *pkgBuilder) loadExternalGenericUnit(gp *types.GenericPackage) (*extGenericUnit, error) {
 	fset := token.NewFileSet()
 	parsedFiles := make([]*ast.File, 0, len(gp.Files))
+	fileByTokFile := make(map[*token.File]*ast.File, len(gp.Files))
 	for _, gf := range gp.Files {
-		f, err := parser.ParseFile(fset, gf.Name, gf.Source, 0)
+		f, err := parser.ParseFile(fset, gf.Name, gf.Source, parser.ParseComments)
 		if err != nil {
 			return nil, fmt.Errorf("goir: parse generic body for %q (%s): %w", gp.PkgPath, gf.Name, err)
 		}
 		parsedFiles = append(parsedFiles, f)
+		if f.Pos().IsValid() {
+			if tf := fset.File(f.Pos()); tf != nil {
+				fileByTokFile[tf] = f
+			}
+		}
 	}
 	info := &gotypes.Info{
-		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-		Instances:  make(map[*ast.Ident]gotypes.Instance),
-		Defs:       make(map[*ast.Ident]gotypes.Object),
-		Uses:       make(map[*ast.Ident]gotypes.Object),
-		Implicits:  make(map[ast.Node]gotypes.Object),
-		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:     make(map[ast.Node]*gotypes.Scope),
+		Types:        make(map[ast.Expr]gotypes.TypeAndValue),
+		Instances:    make(map[*ast.Ident]gotypes.Instance),
+		Defs:         make(map[*ast.Ident]gotypes.Object),
+		Uses:         make(map[*ast.Ident]gotypes.Object),
+		Implicits:    make(map[ast.Node]gotypes.Object),
+		Selections:   make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:       make(map[ast.Node]*gotypes.Scope),
+		FileVersions: make(map[*ast.File]string, len(parsedFiles)),
+	}
+	goVer := gp.GoVersion
+	if goVer == "" {
+		if impPkg := b.importedPkgs[gp.PkgPath]; impPkg != nil {
+			goVer = impPkg.GoVersion()
+		}
 	}
 	conf := gotypes.Config{
-		Importer: &pkgMapImporter{pkgs: b.importedPkgs},
-		Sizes:    b.tpkg.Sizes(),
+		Importer:  &pkgMapImporter{pkgs: b.importedPkgs},
+		Sizes:     b.tpkg.Sizes(),
+		GoVersion: goVer,
 	}
 	if _, err := conf.Check(gp.PkgPath, fset, parsedFiles, info); err != nil {
 		return nil, fmt.Errorf("goir: type-check generic body for %q: %w", gp.PkgPath, err)
@@ -270,10 +286,12 @@ func (b *pkgBuilder) loadExternalGenericUnit(gp *types.GenericPackage) (*extGene
 		}
 	}
 	return &extGenericUnit{
-		pkgPath: gp.PkgPath,
-		fset:    fset,
-		info:    info,
-		decls:   decls,
+		pkgPath:       gp.PkgPath,
+		goVersion:     goVer,
+		fset:          fset,
+		info:          info,
+		fileByTokFile: fileByTokFile,
+		decls:         decls,
 	}, nil
 }
 
@@ -287,10 +305,10 @@ func (b *pkgBuilder) enqueueGenericFuncOrExternal(orig *gotypes.Func, targs []go
 		}
 	}
 	if decl := b.genericDecls[orig]; decl != nil {
-		return b.enqueueGenericInst(orig, decl, nil, nil, targs, sig, true), true
+		return b.enqueueGenericInst(orig, decl, nil, targs, sig, true), true
 	}
-	if extFn, extDecl, extInfo, extFSet, ok := b.resolveExternalGenericDecl(orig); ok {
-		return b.enqueueGenericInst(extFn, extDecl, extInfo, extFSet, targs, sig, true), true
+	if extFn, extDecl, unit, ok := b.resolveExternalGenericDecl(orig); ok {
+		return b.enqueueGenericInst(extFn, extDecl, unit, targs, sig, true), true
 	}
 	return b.instantiatedFuncSym(orig, targs), false
 }
@@ -298,8 +316,7 @@ func (b *pkgBuilder) enqueueGenericFuncOrExternal(orig *gotypes.Func, targs []go
 func (b *pkgBuilder) enqueueGenericInst(
 	orig *gotypes.Func,
 	decl *ast.FuncDecl,
-	info *gotypes.Info,
-	fset *token.FileSet,
+	unit *extGenericUnit,
 	targs []gotypes.Type,
 	sig *gotypes.Signature,
 	linkOnce bool,
@@ -307,16 +324,22 @@ func (b *pkgBuilder) enqueueGenericInst(
 	sym := b.instantiatedFuncSym(orig, targs)
 	if !b.instQueued[sym] {
 		b.instQueued[sym] = true
-		b.instQueue = append(b.instQueue, pendingInst{
+		pi := pendingInst{
 			sym:      sym,
 			origFunc: orig,
 			decl:     decl,
-			info:     info,
-			fset:     fset,
 			typeArgs: slices.Clone(targs),
 			sig:      sig,
 			linkOnce: linkOnce,
-		})
+		}
+		if unit != nil {
+			pi.info = unit.info
+			pi.fset = unit.fset
+			pi.fileByTokFile = unit.fileByTokFile
+			pi.goVersion = unit.goVersion
+			pi.isExternal = true
+		}
+		b.instQueue = append(b.instQueue, pi)
 	}
 	return sym
 }

@@ -448,7 +448,7 @@ func (fl *funcLowerer) lowerTypeSwitchStmt(s *ast.TypeSwitchStmt, label string) 
 		}
 		if len(cc.List) == 1 {
 			tExpr := cc.List[0]
-			if id, ok := ast.Unparen(tExpr).(*ast.Ident); ok && id.Name == "nil" {
+			if fl.isTypeSwitchNilCase(tExpr) {
 				nilV := fl.emitConstNil(ifaceTID)
 				cmp := fl.emit(irVal{op: OpCmpEQ, typeID: boolTID, args: []int{ifaceVal, nilV}, pos: tExpr.Pos(), slotID: -1})
 				nextTest := fl.newBlock()
@@ -471,7 +471,7 @@ func (fl *funcLowerer) lowerTypeSwitchStmt(s *ast.TypeSwitchStmt, label string) 
 		caseExtracted[i] = ifaceVal
 		for _, tExpr := range cc.List {
 			var cond int
-			if id, ok := ast.Unparen(tExpr).(*ast.Ident); ok && id.Name == "nil" {
+			if fl.isTypeSwitchNilCase(tExpr) {
 				nilV := fl.emitConstNil(ifaceTID)
 				cond = fl.emit(irVal{op: OpCmpEQ, typeID: boolTID, args: []int{ifaceVal, nilV}, pos: tExpr.Pos(), slotID: -1})
 			} else {
@@ -499,7 +499,7 @@ func (fl *funcLowerer) lowerTypeSwitchStmt(s *ast.TypeSwitchStmt, label string) 
 				val = ifaceVal
 			}
 			srcT := ifaceGoT
-			if len(cc.List) == 1 && !isNilIdent(cc.List[0]) {
+			if len(cc.List) == 1 && !fl.isTypeSwitchNilCase(cc.List[0]) {
 				srcT = fl.exprConcreteType(cc.List[0])
 			}
 			val = fl.emitAssignConvert(val, srcT, vt, cc.Pos())
@@ -516,9 +516,14 @@ func (fl *funcLowerer) lowerTypeSwitchStmt(s *ast.TypeSwitchStmt, label string) 
 	fl.curBlk = doneBlk
 }
 
-func isNilIdent(e ast.Expr) bool {
-	id, ok := ast.Unparen(e).(*ast.Ident)
-	return ok && id.Name == "nil"
+func (fl *funcLowerer) isTypeSwitchNilCase(e ast.Expr) bool {
+	if tv, ok := fl.b.info.Types[e]; ok && tv.IsNil() {
+		return true
+	}
+	if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+		return fl.b.info.Uses[id] == gotypes.Universe.Lookup("nil")
+	}
+	return false
 }
 
 func (fl *funcLowerer) lowerReturnStmt(s *ast.ReturnStmt) {

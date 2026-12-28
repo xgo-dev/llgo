@@ -190,14 +190,17 @@ type boxedPair struct {
 }
 
 type pendingInst struct {
-	sym      string
-	origFunc *gotypes.Func
-	decl     *ast.FuncDecl
-	info     *gotypes.Info  // nil => b.info (same-package generic)
-	fset     *token.FileSet // nil => b.fset (same-package generic)
-	typeArgs []gotypes.Type
-	sig      *gotypes.Signature
-	linkOnce bool
+	sym           string
+	origFunc      *gotypes.Func
+	decl          *ast.FuncDecl
+	info          *gotypes.Info             // nil => b.info (same-package generic)
+	fset          *token.FileSet            // nil => b.fset (same-package generic)
+	fileByTokFile map[*token.File]*ast.File // nil => b.fileByTokFile (same-package generic)
+	goVersion     string
+	isExternal    bool
+	typeArgs      []gotypes.Type
+	sig           *gotypes.Signature
+	linkOnce      bool
 }
 
 type pkgBuilder struct {
@@ -256,6 +259,8 @@ type pkgBuilder struct {
 	curGenScope       *gotypes.Scope
 	curGenTypeArgs    []gotypes.Type
 	fileByTokFile     map[*token.File]*ast.File
+	inExternalGeneric bool
+	curGoVersion      string
 	selectCaseTID     TypeID
 	mapIterBufTID     TypeID
 

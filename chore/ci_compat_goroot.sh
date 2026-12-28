@@ -114,10 +114,6 @@ emit_merged_xfail_yaml() {
   local overlay_file="$1"
   cat > "$overlay_file" <<'YAML'
   # --- dev-branch compat xfail overlay (audited against GOROOT/test) ---
-  # 1 empirically verified run failure on dev:
-  - directive: run
-    case: fixedbugs/bug491.go
-    reason: dev builtin argument evaluation ordering differs on cap/complex/imag/len/real
   # 1 amd64 run -race case (skipped by directive-mode ci; executed here in coverage mode):
   - directive: run
     case: fixedbugs/issue20780b.go

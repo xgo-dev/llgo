@@ -173,6 +173,9 @@ func (b *pkgBuilder) buildFuncDeclWithPolicy(
 func (b *pkgBuilder) buildGenericInst(inst pendingInst) error {
 	prevInfo := b.info
 	prevFSet := b.fset
+	prevFileByTok := b.fileByTokFile
+	prevInExt := b.inExternalGeneric
+	prevGoVer := b.curGoVersion
 	prevGenScope := b.curGenScope
 	prevGenArgs := b.curGenTypeArgs
 	if inst.info != nil {
@@ -181,6 +184,11 @@ func (b *pkgBuilder) buildGenericInst(inst pendingInst) error {
 	if inst.fset != nil {
 		b.fset = inst.fset
 	}
+	if inst.fileByTokFile != nil {
+		b.fileByTokFile = inst.fileByTokFile
+	}
+	b.inExternalGeneric = inst.isExternal
+	b.curGoVersion = inst.goVersion
 	var genScope *gotypes.Scope
 	if inst.decl != nil {
 		if inst.decl.Type != nil {
@@ -195,6 +203,9 @@ func (b *pkgBuilder) buildGenericInst(inst pendingInst) error {
 	defer func() {
 		b.info = prevInfo
 		b.fset = prevFSet
+		b.fileByTokFile = prevFileByTok
+		b.inExternalGeneric = prevInExt
+		b.curGoVersion = prevGoVer
 		b.curGenScope = prevGenScope
 		b.curGenTypeArgs = prevGenArgs
 	}()
