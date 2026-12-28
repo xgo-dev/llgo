@@ -1,0 +1,500 @@
+package gc_test
+
+import "fmt"
+
+// spFairNextStates defines the 1:1 scheduler transitions for Model E2.
+func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairState] {
+	if s.isTerminal() {
+		return nil
+	}
+	var out []bfsEdge[spFairState]
+	emit := func(label string, fn func(*spFairState)) {
+		ns := s
+		fn(&ns)
+		out = append(out, bfsEdge[spFairState]{label, ns})
+	}
+	target := s.targetBarrier()
+
+	// 0. Explicit 2-step STW parked interval:
+	//    stwStep==1: waiter sees gcSTWRequested, clears grantM (unless mutant), parks in gcSTWWait.
+	//    stwStep==2: STW finishes, shrinks procs, wakes parked waiter to re-enqueue.
+	if s.stwStep == 1 {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdWokenP {
+				emit(fmt.Sprintf("Waiter%d:enterSTWPark(clearGrant)", i), func(ns *spFairState) {
+					if mut != spMutantSTWOmitsClearGrant && ns.grantM == int8(i) {
+						ns.grantM = -1
+					}
+					ns.prod[i] = spProdSTWParked
+					ns.stwStep = 2
+				})
+				return out
+			}
+		}
+	}
+	if s.stwStep == 2 {
+		emit("STW:shrinkAndExitSTW", func(ns *spFairState) {
+			ns.stwStep = 0
+			for i := uint8(0); i < 3; i++ {
+				if ns.prod[i] == spProdSTWParked {
+					ns.prod[i] = spProdWaitingP
+					spQueuePush(ns, i, mut)
+				}
+			}
+			if ns.np > 1 {
+				ns.np = 1
+				if ns.procBOwner >= 0 {
+					b := uint8(ns.procBOwner)
+					ns.procBOwner = -1
+					ns.prod[b] = spProdWaitingP
+					ns.lockedMs++
+					spQueuePush(ns, b, mut)
+				}
+			}
+			if ns.pOwner == -1 && spWakeOnePWaiter(ns, mut) {
+				ns.handTarget = spHandWaiter
+			}
+		})
+		return out
+	}
+	if s.mode == spModeShrink2To1Contention && s.np == 2 && s.procBOwner >= 0 {
+		procBSlot := uint8(s.procBOwner)
+		emit("STW:GOMAXPROCS(2->1)+detachProcBToPWaiters", func(ns *spFairState) {
+			ns.np = 1
+			ns.procBOwner = -1
+			ns.prod[procBSlot] = spProdWaitingP
+			ns.lockedMs++
+			spQueuePush(ns, procBSlot, mut)
+		})
+		return out
+	}
+
+	// 0a. Split 2-store mutant completion (rtPWaitCount=0 written before rtPWaitGranted=1):
+	// allow either completing the second store OR an exitsyscall M racing the gap.
+	if s.wakeSplitWindow {
+		emit("WakeOnePWaiter:finishSecondStoreGranted=1", func(ns *spFairState) {
+			ns.wakeSplitWindow = false
+		})
+	}
+
+	// 0b. Arriving M calling rtPWaitPush (exercises genuine full-ring capacity rejection).
+	for i := uint8(0); i < 3; i++ {
+		if s.prod[i] == spProdArriving {
+			emit(fmt.Sprintf("Arriving%d:rtPWaitPush", i), func(ns *spFairState) {
+				if spQueuePush(ns, i, mut) {
+					ns.prod[i] = spProdWaitingP
+				}
+			})
+			return out
+		}
+	}
+
+	// 0c. Mutant-only late overflow registration after rtPWaitPush unlocked on full ring.
+	for i := uint8(0); i < 3; i++ {
+		if s.prod[i] == spProdOverflowUnreg {
+			emit(fmt.Sprintf("Overflow%d:registerOverflowLateAfterUnlock", i), func(ns *spFairState) {
+				ns.prod[i] = spProdOverflowWait
+				ns.overflowCount++
+				ns.overflowWoken = false
+			})
+		}
+	}
+
+	// 0d. Overflow waiter woken by rtPIdleSeq bump re-enters freed ring slot.
+	if s.qLen < s.capLimit() && s.overflowWoken {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdOverflowWait {
+				emit(fmt.Sprintf("OverflowWaiter%d:leaveOverflow+retryPush", i), func(ns *spFairState) {
+					if ns.overflowCount > 0 {
+						ns.overflowCount--
+					}
+					ns.overflowWoken = false
+					ns.prod[i] = spProdWaitingP
+					spQueuePush(ns, i, mut)
+				})
+				return out
+			}
+		}
+	}
+
+	// 0e. Syscall-return M entering rtReacquirePFromSyscall fast-path admission check
+	// right at the P-release window (pOwner == -1): packed rtPWaitActive is 0 iff
+	// qLen == 0 && grantM < 0 && overflowCount == 0 (except wakeSplitWindow mutant!).
+	if s.pOwner == -1 {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdSyscallReturn {
+				fastActiveZero := (s.qLen == 0 && s.grantM < 0 && s.overflowCount == 0) || s.wakeSplitWindow
+				if s.handTarget != spHandWorker && fastActiveZero {
+					emit(fmt.Sprintf("SyscallReturn%d:fastAcquireIdleP(active==0)", i), func(ns *spFairState) {
+						ns.pOwner = int8(i)
+						ns.prod[i] = spProdRunning
+						spOnPAcquired(ns, i, mut)
+					})
+				}
+				if !s.wakeSplitWindow {
+					emit(fmt.Sprintf("SyscallReturn%d:activeNonZero->enqueuePWaitRing", i), func(ns *spFairState) {
+						ns.prod[i] = spProdWaitingP
+						spQueuePush(ns, i, mut)
+					})
+				}
+				return out
+			}
+		}
+	}
+
+	// 1. Running slot on procA.
+	if s.pOwner >= 0 && s.pOwner < 3 {
+		cur := uint8(s.pOwner)
+		if s.prod[cur] == spProdRunning {
+			if !s.preemptArmed[cur] {
+				if s.obsSeq[cur] != s.runSeq[cur] {
+					emit(fmt.Sprintf("SysmonStep1:observeRunSeq(Prod%d)", cur), func(ns *spFairState) {
+						ns.obsSeq[cur] = ns.runSeq[cur]
+						ns.obsQuantumReady[cur] = false
+					})
+					return out
+				}
+				if s.obsQuantumReady[cur] {
+					emit(fmt.Sprintf("SysmonStep2:armPreempt(Prod%d)", cur), func(ns *spFairState) {
+						ns.preemptArmed[cur] = true
+					})
+					return out
+				}
+				if !s.doneWork[cur] {
+					emit(fmt.Sprintf("Prod%d:doBoundedWork->incBarrier", cur), func(ns *spFairState) {
+						ns.doneWork[cur] = true
+						// In worker-handoff-timeout mode, OS schedules the delayed
+						// worker only after FIFO waiter Prod1 makes real progress.
+						if ns.mode == spModeWorkerHandoffTimeout && cur == 1 {
+							ns.workerDelayed = false
+						}
+						canExitNow := ns.mode == spModeReverseWaiterStarve ||
+							ns.barrierCount() >= target ||
+							(ns.mode == spModeWorkerCapSaturation && cur == 0) ||
+							(ns.mode == spModeRingOverflowFallback && cur == 0) ||
+							(ns.mode == spModeSyscallSplitGrantWindow && cur == 0)
+						if canExitNow {
+							ns.prod[cur] = spProdDone
+							ns.pOwner = -1
+							spNextWakeOnFinish(ns, mut, ns.mode == spModeWorkerCapSaturation && cur == 0)
+						}
+					})
+					return out
+				}
+				if s.barrierCount() >= target ||
+					(s.mode == spModeRingOverflowFallback && cur == 0) ||
+					(s.mode == spModeSyscallSplitGrantWindow && cur == 0) {
+					emit(fmt.Sprintf("Prod%d:seeBarrierDone->exit", cur), func(ns *spFairState) {
+						ns.prod[cur] = spProdDone
+						ns.pOwner = -1
+						spNextWakeOnFinish(ns, mut, ns.mode == spModeWorkerCapSaturation)
+					})
+					return out
+				}
+				emit(fmt.Sprintf("Prod%d:spinQuantumElapsed", cur), func(ns *spFairState) {
+					ns.obsQuantumReady[cur] = true
+				})
+				return out
+			}
+
+			// preemptArmed[cur] == true -> consume preemptArmed[cur] = false FIRST.
+			if !s.multiM {
+				if mut == spMutantRecursiveSingleMCoro {
+					emit(fmt.Sprintf("Prod%d:mutantRecursiveScheduleStep(pinsA)", cur), func(ns *spFairState) {
+						ns.preemptArmed[cur] = false
+						ns.prod[cur] = spProdPinned
+						for j := uint8(0); j < 3; j++ {
+							if ns.prod[j] == spProdQueued {
+								ns.prod[j] = spProdRunning
+								ns.pOwner = int8(j)
+								break
+							}
+						}
+					})
+					return out
+				}
+				emit(fmt.Sprintf("Prod%d:rtPreemptClear+rtEnableMultiMForce", cur), func(ns *spFairState) {
+					ns.multiM = true
+				})
+				return out
+			}
+
+			// In blocking-C-return mode, slot 1 yields via rtTryYieldPForWaiter +
+			// rtEnsurePForGo (reacquiring P via rtAttachP ONLY, NOT rtLockedMYield!),
+			// proving rtAttachP's own runSeq bump is necessary.
+			if s.mode == spModeBlockingCReturn && cur == 1 {
+				emit("Prod1:consumePreempt+rtReleasePIdle+rtEnsurePForGo", func(ns *spFairState) {
+					ns.preemptArmed[cur] = false
+					ns.pOwner = -1
+					ns.prod[cur] = spProdWaitingP
+					ns.fromYield[cur] = false
+					spQueuePush(ns, cur, mut)
+					if spWakeOnePWaiter(ns, mut) {
+						ns.handTarget = spHandWaiter
+					} else {
+						ns.handTarget = spHandNone
+					}
+				})
+				return out
+			}
+
+			emit(fmt.Sprintf("Prod%d:consumePreempt+preYieldPoll+rtLockedMYield", cur), func(ns *spFairState) {
+				ns.preemptArmed[cur] = false
+				// Pre-yield cold-path timer/netpoll poll (preempt.go): fires ALREADY-DUE
+				// timers onto runq; does NOT fire spTimerNotYetDue future timers/fds.
+				if ns.timerState == spTimerDuePreYield {
+					ns.timerState = spTimerNone
+					ns.prod[2] = spProdQueued
+				}
+				ns.pOwner = -1
+				ns.prod[cur] = spProdYielding
+				ns.fromYield[cur] = true
+				ns.lockedMs++
+
+				hasWork := ns.hasWorkerWork(mut)
+				hasWaiters := ns.qLen > 0 || ns.grantM >= 0
+				chooseWorker := false
+
+				switch mut {
+				case spMutantPingPongWaiterWithRunq, spMutantUnfairWaiterAlwaysWins:
+					chooseWorker = hasWork && !hasWaiters
+				case spMutantUnfairWorkerAlwaysWins:
+					chooseWorker = hasWork
+				default:
+					if hasWork && hasWaiters {
+						ns.turnParity ^= 1
+						chooseWorker = ns.turnParity == 1
+					} else {
+						chooseWorker = hasWork
+					}
+				}
+
+				if chooseWorker {
+					if ns.freeWorker == spWorkerNone && ns.activeWorkers < ns.lockedMs && ns.activeWorkers < ns.workerCap {
+						ns.activeWorkers++
+						ns.freeWorker = spWorkerSpawning
+					}
+					if ns.freeWorker == spWorkerSpawning || ns.freeWorker == spWorkerIdle {
+						ns.handTarget = spHandWorker
+					} else if mut == spMutantWorkerCapNoFallbackToWaiter {
+						ns.handTarget = spHandWorker
+					} else if spWakeOnePWaiter(ns, mut) {
+						ns.handTarget = spHandWaiter
+					} else {
+						ns.handTarget = spHandNone
+					}
+				} else if spWakeOnePWaiter(ns, mut) {
+					ns.handTarget = spHandWaiter
+				} else {
+					ns.handTarget = spHandNone
+				}
+
+				if mut == spMutantEarlyLockedMsDecrement && ns.lockedMs > 0 {
+					ns.lockedMs--
+				}
+			})
+		}
+	}
+
+	// 2. Worker acquireP OR bounded 2ms rtPWorkHandWaiters timeout fallback.
+	// Note: timeout keeps workerDelayed=true so fallback MUST wake a FIFO waiter.
+	if s.pOwner == -1 && (s.freeWorker == spWorkerSpawning || s.freeWorker == spWorkerIdle) &&
+		(s.handTarget == spHandWorker || s.handTarget == spHandNone) {
+		if s.workerDelayed && s.handTarget == spHandWorker {
+			emit("Yielder:workerHandoffTimeout->fallbackWakeWaiter", func(ns *spFairState) {
+				ns.handTarget = spHandNone
+				for i := uint8(0); i < 3; i++ {
+					if ns.prod[i] == spProdYielding {
+						ns.prod[i] = spProdWaitingP
+						spQueuePush(ns, i, mut)
+					}
+				}
+				if mut != spMutantWorkerTimeoutOmitsWakeWaiter {
+					if spWakeOnePWaiter(ns, mut) {
+						ns.handTarget = spHandWaiter
+					}
+				}
+			})
+		} else if !s.workerDelayed {
+			emit("Worker:acquireP(procA)", func(ns *spFairState) {
+				ns.pOwner = 3
+				ns.freeWorker = spWorkerHasP
+				ns.handTarget = spHandNone
+				for i := uint8(0); i < 3; i++ {
+					if ns.prod[i] == spProdYielding {
+						ns.prod[i] = spProdWaitingP
+						spQueuePush(ns, i, mut)
+					}
+				}
+			})
+		}
+	}
+
+	// 3. Worker dispatchRunq / pollTimersAndNetpoll.
+	if s.pOwner == 3 && s.freeWorker == spWorkerHasP {
+		if s.queuedProdCount() > 0 {
+			for i := uint8(0); i < 3; i++ {
+				if s.prod[i] == spProdQueued {
+					emit(fmt.Sprintf("Worker:dispatchRunq(Prod%d)", i), func(ns *spFairState) {
+						ns.prod[i] = spProdRunning
+						ns.pOwner = int8(i)
+						ns.freeWorker = spWorkerNone
+						spOnPAcquired(ns, i, mut)
+					})
+					break
+				}
+			}
+		} else if s.timerState != spTimerNone {
+			emit("Worker:pollTimersAndNetpoll->wakeTimerG", func(ns *spFairState) {
+				ns.timerState = spTimerNone
+				ns.doneWork[2] = true
+				ns.prod[2] = spProdDone
+				ns.pOwner = -1
+				ns.freeWorker = spWorkerIdle
+				if spWakeOnePWaiter(ns, mut) {
+					ns.handTarget = spHandWaiter
+				} else {
+					ns.handTarget = spHandNone
+				}
+			})
+		} else if s.runqOrdActive {
+			emit("Worker:dispatchRunq(OrdinaryG)->rtWorkerLoopYield", func(ns *spFairState) {
+				if ns.ordRuns < 3 {
+					ns.ordRuns++
+				}
+				ns.pOwner = -1
+				ns.freeWorker = spWorkerIdle
+				if mut == spMutantUnfairWorkerAlwaysWins {
+					ns.handTarget = spHandWorker
+					return
+				}
+				if spWakeOnePWaiter(ns, mut) {
+					ns.handTarget = spHandWaiter
+				} else {
+					ns.handTarget = spHandNone
+				}
+			})
+		}
+	}
+
+	// 4. Granted P-waiter claim OR stalled-grant expiration (>= 500us elapsed).
+	if s.pOwner == -1 && s.handTarget != spHandWorker && s.grantM >= 0 && !s.wakeSplitWindow &&
+		(s.prod[s.grantM] == spProdWokenP || s.prod[s.grantM] == spProdClaimChecked) {
+		if s.grantStalled && s.qLen > 0 {
+			if mut != spMutantDisableStalledGrantExpire {
+				oldG := uint8(s.grantM)
+				head := s.q[0]
+				if mut == spMutantSplitCanClaimAndAcquirePTOCTOU && s.prod[oldG] == spProdWokenP {
+					emit(fmt.Sprintf("Prod%d:splitCanClaimUnlocked", oldG), func(ns *spFairState) {
+						ns.prod[oldG] = spProdClaimChecked
+					})
+					return out
+				}
+				if mut == spMutantSplitCanClaimAndAcquirePTOCTOU && s.prod[oldG] == spProdClaimChecked {
+					emit(fmt.Sprintf("Head%d:promoteGrantWhileOldGPaused", head), func(ns *spFairState) {
+						spQueueRemove(ns, head, mut)
+						ns.grantM = int8(head)
+						ns.grantStalled = false
+						ns.prod[head] = spProdWokenP
+					})
+					return out
+				}
+				emit(fmt.Sprintf("Head%d:atomicExpireStalledGrant(%d)+claimP", head, oldG), func(ns *spFairState) {
+					spQueueRemove(ns, head, mut)
+					ns.grantM = -1
+					ns.grantStalled = false
+					ns.pOwner = int8(head)
+					ns.prod[head] = spProdRunning
+					ns.handTarget = spHandNone
+					spOnPAcquired(ns, head, mut)
+					ns.prod[oldG] = spProdWaitingP
+					spQueuePush(ns, oldG, mut)
+				})
+			}
+		} else {
+			g := uint8(s.grantM)
+			emit(fmt.Sprintf("Prod%d:atomicTryClaimP(fromGrantWake)", g), func(ns *spFairState) {
+				ns.pOwner = int8(g)
+				ns.prod[g] = spProdRunning
+				ns.grantM = -1
+				ns.handTarget = spHandNone
+				spOnPAcquired(ns, g, mut)
+				if mut != spMutantEarlyLockedMsDecrement && ns.lockedMs > 0 {
+					ns.lockedMs--
+				}
+				for j := uint8(0); j < 3; j++ {
+					if ns.prod[j] == spProdYielding {
+						ns.prod[j] = spProdWaitingP
+						spQueuePush(ns, j, mut)
+					}
+				}
+			})
+		}
+	}
+
+	// 4a. Split TOCTOU mutant: paused oldG resumes and calls unlocked rtAcquireIdleP
+	// after grantM transferred to head -> caught by FIFO_BARGE (grant=1 owner=0).
+	if mut == spMutantSplitCanClaimAndAcquirePTOCTOU && s.pOwner == -1 && s.handTarget != spHandWorker {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdClaimChecked && s.grantM >= 0 && int8(i) != s.grantM {
+				emit(fmt.Sprintf("Prod%d:unlockedAcquirePAfterRevokedGrant", i), func(ns *spFairState) {
+					ns.pOwner = int8(i)
+					ns.prod[i] = spProdRunning
+				})
+			}
+		}
+	}
+
+	// 4b. Queued non-grant waiter timeout barging mutant (old `queued || count == 0`).
+	if s.pOwner == -1 && s.handTarget != spHandWorker && s.qLen > 0 && s.grantM >= 0 && !s.grantStalled {
+		if mut == spMutantTimeoutWaiterBargesAheadOfHead {
+			for qi := uint8(0); qi < s.qLen; qi++ {
+				cand := s.q[qi]
+				if s.prod[cand] != spProdWaitingP {
+					continue
+				}
+				emit(fmt.Sprintf("Waiter%d:250usTimeout->acquireP(oldQueuedGuard)", cand), func(ns *spFairState) {
+					spQueueRemove(ns, cand, mut)
+					ns.pOwner = int8(cand)
+					ns.prod[cand] = spProdRunning
+				})
+			}
+		}
+	}
+
+	// 4c. Overflow waiter fallback when ring is empty and no grant is active.
+	if s.pOwner == -1 && s.handTarget != spHandWorker && s.grantM < 0 && s.qLen == 0 {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdOverflowWait && s.overflowWoken {
+				emit(fmt.Sprintf("OverflowWaiter%d:acquireP(rtPIdleSeqFallback)", i), func(ns *spFairState) {
+					if ns.overflowCount > 0 {
+						ns.overflowCount--
+					}
+					ns.overflowWoken = false
+					ns.pOwner = int8(i)
+					ns.prod[i] = spProdRunning
+					ns.handTarget = spHandNone
+					spOnPAcquired(ns, i, mut)
+				})
+			}
+		}
+	}
+
+	// 5. Fallback if yielder released procA when no other M claimed it.
+	if s.pOwner == -1 && s.handTarget == spHandNone {
+		for i := uint8(0); i < 3; i++ {
+			if s.prod[i] == spProdYielding {
+				emit(fmt.Sprintf("Prod%d:reacquireOwnP(noOtherTaker)", i), func(ns *spFairState) {
+					ns.pOwner = int8(i)
+					ns.prod[i] = spProdRunning
+					spOnPAcquired(ns, i, mut)
+					if mut != spMutantEarlyLockedMsDecrement && ns.lockedMs > 0 {
+						ns.lockedMs--
+					}
+				})
+			}
+		}
+	}
+
+	return out
+}

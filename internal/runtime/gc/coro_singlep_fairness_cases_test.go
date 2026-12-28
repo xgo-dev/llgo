@@ -12,29 +12,25 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		prod: [3]uint8{spProdWaitingP, spProdDone, spProdDone}, activeWorkers: 1, workerCap: 4,
 		lockedMs: 1, freeWorker: spWorkerHasP, runqOrdActive: true, qLen: 1, q: [3]uint8{0, 0, 0},
 	}
+	// Slot 1 returns from exitsyscall/rtEnsurePForGo (fromYield[1]==false) with a
+	// stale quantum observation (obsSeq[1]==runSeq[1] && obsQuantumReady[1]==true),
+	// proving rtAttachP's own runSeq bump is necessary independent of rtLockedMYield.
 	blockingCReturnInit := spFairState{
 		mode: spModeBlockingCReturn, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1,
 		prod: [3]uint8{spProdRunning, spProdWaitingP, spProdQueued}, doneWork: [3]bool{true, false, false},
-		runSeq: [3]uint8{1, 0, 0}, activeWorkers: 1, workerCap: 4, lockedMs: 1, qLen: 1, q: [3]uint8{1, 0, 0},
+		runSeq: [3]uint8{1, 1, 0}, obsSeq: [3]uint8{0, 1, 0}, obsQuantumReady: [3]bool{false, true, false},
+		activeWorkers: 1, workerCap: 4, lockedMs: 1, qLen: 1, q: [3]uint8{1, 0, 0},
 	}
 	shrink2To1Init := spFairState{
 		mode: spModeShrink2To1Contention, multiM: true, np: 2, pOwner: 0, procBOwner: 1, grantM: -1,
 		prod: [3]uint8{spProdRunning, spProdRunning, spProdQueued}, doneWork: [3]bool{true, false, false},
 		runSeq: [3]uint8{1, 1, 0}, activeWorkers: 1, workerCap: 4,
 	}
-	// Note on Worker-Cap Saturation: if workerCap < K mutually-dependent
-	// non-suspendable native C stacks exist (Go maxmcount physical thread limit),
-	// OS threads are physically exhausted. This scenario verifies that whenever
-	// cap is reached and a bound waiter (slot 0) can finish and free its M,
-	// rtReleasePFairYield falls back to FIFO rtWakeOnePWaiter instead of hanging.
 	workerCapSatInit := spFairState{
 		mode: spModeWorkerCapSaturation, multiM: true, np: 1, pOwner: 1, procBOwner: -1, grantM: -1,
 		prod: [3]uint8{spProdWaitingP, spProdRunning, spProdQueued}, doneWork: [3]bool{false, true, false},
 		runSeq: [3]uint8{0, 1, 0}, activeWorkers: 1, workerCap: 1, lockedMs: 1, qLen: 1, q: [3]uint8{0, 0, 0},
 	}
-	// Three spinning Ms bound; A(0) had a previous quantum expire (obsSeq==runSeq,
-	// obsQuantumReady==true) before yielding, so omitting runSeq bump on acquireP
-	// allows immediate Step 2 sysmon re-arm before A runs doBoundedWork.
 	threeSpinningInit := spFairState{
 		mode: spModeThreeProducerBarrier, multiM: true, np: 1, pOwner: 1, procBOwner: -1, grantM: -1,
 		prod: [3]uint8{spProdWaitingP, spProdRunning, spProdWaitingP}, doneWork: [3]bool{false, true, true},
@@ -51,30 +47,52 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		prod: [3]uint8{spProdWokenP, spProdWaitingP, spProdWaitingP}, runSeq: [3]uint8{1, 1, 1},
 		activeWorkers: 2, workerCap: 4, lockedMs: 3, handTarget: spHandWaiter, qLen: 2, q: [3]uint8{1, 2, 0},
 	}
+	// Explicit 2-step STW parked interval: stwStep=1 parks grantM=0 into spProdSTWParked
+	// before STW shrinks and finishes (stwStep=2).
 	stwClearGrantInit := spFairState{
-		mode: spModeSTWClearsGrant, multiM: true, np: 2, pOwner: -1, procBOwner: 2, grantM: 0, stwPending: true,
+		mode: spModeSTWClearsGrant, multiM: true, np: 2, pOwner: -1, procBOwner: 2, grantM: 0, stwStep: 1,
 		prod: [3]uint8{spProdWokenP, spProdWaitingP, spProdRunning}, runSeq: [3]uint8{1, 1, 1},
 		activeWorkers: 2, workerCap: 4, lockedMs: 2, handTarget: spHandWaiter, qLen: 1, q: [3]uint8{1, 0, 0},
 	}
+	// Genuinely full ring (qLen == ringCap == 1) + arriving slot 2 that hits
+	// capacity rejection in spQueuePush, registers rtPWaitOverflow inside lock,
+	// wakes when slot 0 exits and pops slot 1, and enters the freed ring slot.
 	ringOverflowInit := spFairState{
-		mode: spModeRingOverflowFallback, multiM: true, np: 1, pOwner: -1, procBOwner: -1, grantM: 0, ringCap: 2,
-		prod: [3]uint8{spProdWokenP, spProdWaitingP, spProdOverflowWait}, runSeq: [3]uint8{1, 1, 1},
-		activeWorkers: 2, workerCap: 4, lockedMs: 3, handTarget: spHandWaiter, qLen: 1, q: [3]uint8{1, 0, 0},
+		mode: spModeRingOverflowFallback, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1, ringCap: 1,
+		prod: [3]uint8{spProdRunning, spProdWaitingP, spProdArriving}, runSeq: [3]uint8{1, 1, 1},
+		activeWorkers: 2, workerCap: 4, lockedMs: 2, qLen: 1, q: [3]uint8{1, 0, 0},
 	}
-	// Two locked spinners contending on procA with empty runq while a timer/netpoll
-	// waiter (slot 2) waits for a worker turn to poll timers and set barrier.
+	// Two locked spinners with empty runq and an armed future timer / blocked netpoll fd
+	// (spTimerNotYetDue: pre-yield poll sees nothing ready, requiring a worker turn).
 	lockedSpinnersTimerInit := spFairState{
 		mode: spModeLockedSpinnersTimer, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1,
-		pendingTimer: true, prod: [3]uint8{spProdRunning, spProdWaitingP, spProdWaitingP},
+		timerState: spTimerNotYetDue, prod: [3]uint8{spProdRunning, spProdWaitingP, spProdWaitingP},
 		doneWork: [3]bool{true, true, false}, runSeq: [3]uint8{1, 1, 0},
 		activeWorkers: 1, workerCap: 4, lockedMs: 1, qLen: 1, q: [3]uint8{1, 0, 0},
 	}
-	// Worker handoff timeout: woken worker delays past bounded 2ms rtPWorkHandWaiters
-	// window; yielder falls back to FIFO waiter without deadlock or cycle.
+	// Two locked spinners with an already-due timer (spTimerDuePreYield: fired by
+	// pre-yield rtTimersPoll onto runq).
+	lockedSpinnersDuePreYieldInit := spFairState{
+		mode: spModeLockedSpinnersTimer, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1,
+		timerState: spTimerDuePreYield, prod: [3]uint8{spProdRunning, spProdWaitingP, spProdWaitingP},
+		doneWork: [3]bool{true, true, false}, runSeq: [3]uint8{1, 1, 0},
+		activeWorkers: 1, workerCap: 4, lockedMs: 1, qLen: 1, q: [3]uint8{1, 0, 0},
+	}
+	// Worker handoff timeout with an already-queued FIFO waiter (slot 1) and worker
+	// unavailable independently of timeout so fallback MUST call spWakeOnePWaiter.
 	workerHandoffTimeoutInit := spFairState{
 		mode: spModeWorkerHandoffTimeout, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1,
-		workerDelayed: true, prod: [3]uint8{spProdRunning, spProdQueued, spProdQueued},
-		runSeq: [3]uint8{1, 0, 0}, workerCap: 4,
+		workerDelayed: true, prod: [3]uint8{spProdRunning, spProdWaitingP, spProdQueued},
+		doneWork: [3]bool{true, false, false}, runSeq: [3]uint8{1, 1, 0},
+		activeWorkers: 1, workerCap: 4, lockedMs: 1, freeWorker: spWorkerIdle, qLen: 1, q: [3]uint8{1, 0, 0},
+	}
+	// Indivisible packed rtPWaitActive vs split 2-store (rtPWaitCount=0 before rtPWaitGranted=1)
+	// raced by an exitsyscall M entering rtReacquirePFromSyscall.
+	syscallSplitInit := spFairState{
+		mode: spModeSyscallSplitGrantWindow, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1,
+		prod:     [3]uint8{spProdRunning, spProdWaitingP, spProdSyscallReturn},
+		doneWork: [3]bool{true, false, false}, runSeq: [3]uint8{1, 1, 1},
+		activeWorkers: 2, workerCap: 4, lockedMs: 2, qLen: 1, q: [3]uint8{1, 0, 0},
 	}
 
 	for _, cfg := range []struct {
@@ -91,8 +109,10 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"8_GrantExpirationOnStalledOwner", grantExpireInit},
 		{"9_STWAndShrinkClearActiveGrant", stwClearGrantInit},
 		{"10_RingOverflowFallbackNoDeadlock", ringOverflowInit},
-		{"11_LockedSpinnersWithPendingTimerAndNetpoll", lockedSpinnersTimerInit},
+		{"11a_LockedSpinnersWithFutureTimerAndNetpoll", lockedSpinnersTimerInit},
+		{"11b_LockedSpinnersWithDueTimerPreYieldPoll", lockedSpinnersDuePreYieldInit},
 		{"12_WorkerHandoffTimeoutFallback", workerHandoffTimeoutInit},
+		{"13_PackedPWaitActiveIndivisibleSyscallAdmission", syscallSplitInit},
 	} {
 		n, viol, dl, cyc := exploreNoProgressCycles(cfg.init, spMutantNone)
 		if viol != "" || dl || cyc {
@@ -116,10 +136,17 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_PreemptPollRecursesSingleMCoro", threeProdInit, spMutantRecursiveSingleMCoro, "", true, false},
 		{"Mutant_PWaitQueueLIFOStarvesThirdM", threeSpinningInit, spMutantLIFOPWaitQueue, "", false, true},
 		{"Mutant_OmitBumpRunSeqOnPAcquire", threeSpinningInit, spMutantOmitBumpRunSeqOnPAcquire, "", false, true},
+		{"Mutant_OmitAttachPRunSeqBumpOnSyscallReturn", blockingCReturnInit, spMutantOmitAttachPRunSeqBump, "", false, true},
 		{"Mutant_WorkerCapNoFallbackToWaiter", workerCapSatInit, spMutantWorkerCapNoFallbackToWaiter, "", true, false},
 		{"Mutant_TimeoutWaiterBargesAheadOfHead", fifoNonBargeInit, spMutantTimeoutWaiterBargesAheadOfHead, "FIFO_BARGE: grant=0 owner=1", false, false},
 		{"Mutant_ReleasePFairYieldIgnoresTimerNetpollNeedWake", lockedSpinnersTimerInit, spMutantIgnoreTimerNetpollNeedWake, "", false, true},
 		{"Mutant_SplitCanClaimAndAcquirePTOCTOU", grantExpireInit, spMutantSplitCanClaimAndAcquirePTOCTOU, "FIFO_BARGE: grant=1 owner=0", false, false},
+		{"Mutant_DisableStalledGrantExpire", grantExpireInit, spMutantDisableStalledGrantExpire, "", true, false},
+		{"Mutant_SplitCountAndGrantedSyscallSteal", syscallSplitInit, spMutantSplitCountAndGrantedSyscallSteal, "FIFO_BARGE: grant=1 owner=2", false, false},
+		{"Mutant_OverflowRegisterOutsideLockLosesWake", ringOverflowInit, spMutantOverflowRegisterOutsideLock, "LOST_OVERFLOW_WAKE: qLen=0 cap=1 overflow=1", false, false},
+		{"Mutant_OverflowNoSlotWakeLosesAdmission", ringOverflowInit, spMutantOverflowNoSlotWake, "LOST_OVERFLOW_WAKE: qLen=0 cap=1 overflow=1", false, false},
+		{"Mutant_STWOmitsClearGrant", stwClearGrantInit, spMutantSTWOmitsClearGrant, "STW_PARKED_GRANT: grant=0 parked in STW", false, false},
+		{"Mutant_WorkerTimeoutOmitsWakeWaiter", workerHandoffTimeoutInit, spMutantWorkerTimeoutOmitsWakeWaiter, "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc := exploreNoProgressCycles(tc.init, tc.mut)
