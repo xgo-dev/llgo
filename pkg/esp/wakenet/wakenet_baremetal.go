@@ -5,6 +5,7 @@ package wakenet
 import (
 	"unsafe"
 
+	"github.com/xgo-dev/llgo/pkg/esp/core1"
 	"github.com/xgo-dev/llgo/pkg/esp/internal/espsr"
 	"github.com/xgo-dev/llgo/pkg/esp/internal/flash"
 )
@@ -15,9 +16,6 @@ const (
 )
 
 var _ = espsr.EnsureLinked
-
-//go:linkname cBootCPU1 C.llgo_wn_boot_cpu1
-func cBootCPU1() int32
 
 //go:linkname cModelInit C.llgo_wn_model_init
 func cModelInit(root *byte, name *uint8, nameLen int32) int32
@@ -34,11 +32,27 @@ func cChunkSamples() int32
 //go:linkname cSampleRate C.llgo_wn_sample_rate
 func cSampleRate() int32
 
-//go:linkname cDetect C.llgo_wn_detect
-func cDetect(pcm *int16) int32
+//go:linkname cDetectPCM C.llgo_wn_detect_pcm
+func cDetectPCM(pcm *int16)
 
-//go:linkname cEngineClose C.llgo_wn_engine_close
-func cEngineClose() int32
+//go:linkname cDetectState C.llgo_wn_detect_state
+func cDetectState() int32
+
+// The three engine calls run on HP core 1, where the PIE kernels and the
+// engine's AI state live; core1.Run hands each job body over.
+//
+//go:linkname cJobCreate C.llgo_wn_job_create
+func cJobCreate()
+
+//go:linkname cJobDetect C.llgo_wn_job_detect
+func cJobDetect()
+
+//go:linkname cJobDestroy C.llgo_wn_job_destroy
+func cJobDestroy()
+
+func wnCreateJob()  { cJobCreate() }
+func wnDetectJob()  { cJobDetect() }
+func wnDestroyJob() { cJobDestroy() }
 
 var (
 	opened   bool
@@ -69,7 +83,7 @@ func Init(cfg Config) error {
 		return ErrNotFound
 	}
 
-	if cBootCPU1() != 0 {
+	if !core1.Ensure() {
 		return ErrCore1
 	}
 
@@ -93,6 +107,9 @@ func Init(cfg Config) error {
 	// keep the container reachable for the engine's lifetime
 	modelBuf = buf
 
+	if !core1.Run(wnCreateJob) {
+		return ErrCore1
+	}
 	if code := cEngineOpen(cfg.ThresholdMilli); code != 0 {
 		return wrapCode(code)
 	}
@@ -127,7 +144,11 @@ func Detect(pcm []int16) (int32, error) {
 	if len(pcm) < int(chunkN) {
 		return 0, ErrBadValue
 	}
-	code := cDetect((*int16)(unsafe.Pointer(&pcm[0])))
+	cDetectPCM((*int16)(unsafe.Pointer(&pcm[0])))
+	if !core1.Run(wnDetectJob) {
+		return 0, ErrCore1
+	}
+	code := cDetectState()
 	if code < StateChannelVerified {
 		return 0, wrapCode(code)
 	}
@@ -141,8 +162,10 @@ func Close() error {
 	if !opened {
 		return ErrNotReady
 	}
-	code := cEngineClose()
+	if !core1.Run(wnDestroyJob) {
+		return ErrCore1
+	}
 	opened = false
 	chunkN, rateHz, model, modelBuf = 0, 0, "", nil
-	return wrapCode(code)
+	return nil
 }

@@ -19,11 +19,11 @@ import (
 // The BT-only S31 build links pkg/esp/internal/bluedroid without the WiFi
 // stack, so every C symbol the bluedroid Go linknames and _wrap/*.c files
 // reference must be provided by bluedroid itself (its C sources, Go exports,
-// the bluedroid LLGoPackage archives), the shared runtime/target C, the ROM
-// or newlib. A reference that only the radio glue or a WiFi blob provides is
-// a link error in a BT-only program, which host unit tests do not see. This
-// test scans the sources and fails on any reference outside that provider
-// set.
+// the bluedroid LLGoPackage archives), the shared runtime/target C, the
+// pkg/esp/core1 core-1 runtime package bluedroid imports, the ROM or newlib.
+// A reference that only the radio glue or a WiFi blob provides is a link
+// error in a BT-only program, which host unit tests do not see. This test
+// scans the sources and fails on any reference outside that provider set.
 
 // bluedroidBlobArchives are the LLGoPackage archives bluedroid links.
 var bluedroidBlobArchives = []string{
@@ -320,10 +320,12 @@ func TestBTOnlySymbolBoundary(t *testing.T) {
 	for name := range sharedDefs {
 		provided[name] = true
 	}
-	// Runtime Go exports (llgo_gc_*, llgo_early_*).
+	// Runtime Go exports (llgo_gc_*, llgo_early_*) and the HP-core-1 runtime
+	// package bluedroid imports for its core-1 bring-up (llgo_core1_*).
 	for _, pattern := range []string{
 		filepath.Join(root, "runtime", "internal", "runtime", "*.go"),
 		filepath.Join(root, "runtime", "internal", "runtime", "tinygogc", "*.go"),
+		filepath.Join(root, "pkg", "esp", "core1", "*.go"),
 	} {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {

@@ -5,8 +5,8 @@
 // pack_model.py) is mapped into the flash MMU window in place - no copy -
 // and the closed-source engine resolves its coefficients through esp-sr's
 // own container parser (compiled into pkg/esp/internal/espsr). Engine
-// calls (create/detect/destroy) execute on core 1 through the glue's work
-// slot; the Go side posts a job and spins until core 1 acknowledges.
+// calls (create/detect/destroy) execute on core 1 through pkg/esp/core1's
+// work slot; the Go side posts the job and waits for the acknowledgement.
 //
 // The pump shape is deliberately explicit: the caller feeds 16 kHz 16-bit
 // mono chunks - one Detect call per chunk (512 samples = 32 ms, ~1.5 ms

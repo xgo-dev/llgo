@@ -2,11 +2,9 @@
  * engine (esp-sr 2.6.2, pure WakeNet path: no AFE, no MultiNet).
  *
  * The engine's compute path runs the S31's PIE coprocessor, which exists on
- * core 1 only. The bare-metal runtime has no FreeRTOS task to pin, so this
- * glue brings core 1 up itself and exposes a work slot: the Go side posts a
- * job (create/detect/destroy) and spins until core 1 acknowledges. Engine
- * calls are milliseconds long and strictly serialized - one poster, one
- * runner - so a flag plus release/acquire ordering is the whole protocol.
+ * core 1 only. Core 1 itself is owned by pkg/esp/core1 (the single core-1
+ * boot and work slot); this glue exposes the engine calls as three C job
+ * bodies that the Go side hands to core1.Run on core 1.
  *
  * Model data: the caller reads srmodels.bin into a RAM buffer (the Go
  * side allocates it, so the container lives wherever the runtime puts
@@ -28,116 +26,6 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
-
-/* ---- core 1 bring-up (mirrors IDF start_other_core; see bluedroid
- * cpu1.c for the register map notes) ---- */
-
-#define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
-
-#define HP_SYS_CLKRST_HPCORE1_CTRL0   0x20587020u
-#define HP_SYS_REG_CORE1_CLIC_CLK_EN  (1u << 0)
-#define HP_SYS_REG_CORE1_CPU_CLK_EN   (1u << 1)
-#define HP_SYS_REG_CORE1_GLOBAL_RST_EN (1u << 2)
-
-#define PMU_CPU_STALL_SW              0x207041ECu
-#define PMU_HPCORE1_SW_STALL_CODE_S   16
-#define PMU_HPCORE1_SW_STALL_CODE_M   (0xFFu << PMU_HPCORE1_SW_STALL_CODE_S)
-
-#define HP_SYS_CPU_CORESTALLED_ST     0x20586064u
-#define HP_SYS_REG_CORE1_CORESTALLED_ST (1u << 1)
-
-extern void ets_set_appcpu_boot_addr(uint32_t addr);
-
-void wn_cpu1_entry(void);
-
-uint32_t s_wn_cpu1_stack[4096] __attribute__((aligned(16), section(".data")));
-
-/* The work slot. s_job_fn is written by core 0, read by core 1; the
- * sequence counters hand the baton (0 = idle). */
-void (*s_job_fn)(void);
-volatile uint32_t s_job_seq;   /* core 0 increments after posting */
-volatile uint32_t s_job_done;  /* core 1 increments after running */
-volatile uint32_t s_cpu1_up;
-
-__asm__(
-    ".section .data,\"aw\",@progbits\n"
-    ".globl wn_cpu1_entry\n"
-    ".type wn_cpu1_entry,@function\n"
-    "wn_cpu1_entry:\n"
-    "  la gp, __global_pointer$\n"
-    /* Core 1 starts with a reset PMA table (the boot ROM only programs core
-     * 0), so the PSRAM window must be opened here: entry 0 = NAPOT over
-     * 0x50000000..0x54000000 (64 MiB), RWX, unlocked. */
-    "  li t0, 0x147fffff\n"
-    "  csrw 0xbd0, t0\n"
-    "  li t0, 0xc000001d\n"
-    "  csrw 0xbc0, t0\n"
-    "  la sp, s_wn_cpu1_stack\n"
-    "  li t0, 16384\n"
-    "  add sp, sp, t0\n"
-    "  csrsi mstatus, 8\n"
-    "1:\n"
-    "  la a4, s_job_seq\n"
-    "  lw a4, 0(a4)\n"
-    "  la a5, s_job_done\n"
-    "  lw a5, 0(a5)\n"
-    "  beq a4, a5, 1b\n"
-    "  fence iorw, iorw\n"
-    "  la a5, s_job_fn\n"
-    "  lw a5, 0(a5)\n"
-    "  jalr a5\n"
-    "  fence iorw, iorw\n"
-    "  la a6, s_job_done\n"
-    "  lw a7, 0(a6)\n"
-    "  addi a7, a7, 1\n"
-    "  sw a7, 0(a6)\n"
-    "  j 1b\n"
-    ".size wn_cpu1_entry, . - wn_cpu1_entry\n"
-    ".previous\n");
-
-int32_t llgo_wn_boot_cpu1(void) {
-    if (s_cpu1_up) {
-        return 0;
-    }
-    uint32_t v = REG32(PMU_CPU_STALL_SW);
-    v = (v & ~PMU_HPCORE1_SW_STALL_CODE_M) | (0xFFu << PMU_HPCORE1_SW_STALL_CODE_S);
-    REG32(PMU_CPU_STALL_SW) = v;
-    while (REG32(HP_SYS_CPU_CORESTALLED_ST) & HP_SYS_REG_CORE1_CORESTALLED_ST) {
-    }
-    v = REG32(HP_SYS_CLKRST_HPCORE1_CTRL0);
-    v |= HP_SYS_REG_CORE1_CPU_CLK_EN | HP_SYS_REG_CORE1_CLIC_CLK_EN;
-    v &= ~HP_SYS_REG_CORE1_GLOBAL_RST_EN;
-    REG32(HP_SYS_CLKRST_HPCORE1_CTRL0) = v;
-    ets_set_appcpu_boot_addr((uint32_t)wn_cpu1_entry);
-    s_cpu1_up = 1;
-    return 0;
-}
-
-/* Run fn through the core-1 work slot. The PIE coprocessor (the wakenet
- * kernels' AI instructions) exists on core 1 only - CSR 0x7F2 reads back
- * 0 and the instructions trap as illegal on core 0 - so every engine
- * call is posted to core 1. */
-static int32_t wn_run_on_core1_slot(void (*fn)(void)) {
-    if (!s_cpu1_up) {
-        return -1;
-    }
-    s_job_fn = fn;
-    __asm__ volatile ("fence iorw, iorw" ::: "memory");
-    uint32_t seq = s_job_seq + 1;
-    s_job_seq = seq;
-    uint32_t spins = 0;
-    while ((volatile uint32_t)s_job_done != seq) {
-        spins++;
-        if (spins > 800000000u) { /* ~10 s at 400 MHz: engine wedged */
-            return -2;
-        }
-    }
-    return 0;
-}
-
-static int32_t wn_run_on_core1(void (*fn)(void)) {
-    return wn_run_on_core1_slot(fn);
-}
 
 /* ---- model list + engine ---- */
 
@@ -162,7 +50,10 @@ static int32_t s_create_rc;
  * state CSRs are enabled - the same helper esp-dl's AI targets call. */
 void dl_esp32p4_sr_enable_ai_ins(void);
 
-static void wn_job_create(void) {
+/* The three job bodies core1.Run executes on core 1 (the PIE coprocessor
+ * and the engine's AI state live on that core only: CSR 0x7F2 reads back 0
+ * and the kernels trap as illegal on core 0). */
+void llgo_wn_job_create(void) {
     dl_esp32p4_sr_enable_ai_ins();
     printf("wn: create begin model=%s\n", s_model_name);
     s_engine = s_iface->create(s_model_name, DET_MODE_90);
@@ -173,12 +64,12 @@ static void wn_job_create(void) {
 static int16_t *s_det_pcm;
 static wakenet_state_t s_det_state;
 
-static void wn_job_detect(void) {
+void llgo_wn_job_detect(void) {
     dl_esp32p4_sr_enable_ai_ins();
     s_det_state = s_iface->detect(s_engine, s_det_pcm);
 }
 
-static void wn_job_destroy(void) {
+void llgo_wn_job_destroy(void) {
     s_iface->destroy(s_engine);
     s_engine = NULL;
 }
@@ -235,11 +126,11 @@ int32_t llgo_wn_model_name(uint8_t *out, int32_t cap) {
     return n;
 }
 
-/* Create the engine on core 1 (PIE context). */
+/* Post-create finish: runs on core 0 after the create job (llgo_wn_job_create
+ * on core 1) returned. */
 int32_t llgo_wn_engine_open(int32_t threshold_milli) {
-    int32_t rc = wn_run_on_core1(wn_job_create);
-    if (rc != 0 || s_engine == NULL) {
-        return (rc != 0) ? rc : s_create_rc;
+    if (s_engine == NULL) {
+        return s_create_rc;
     }
     /* optional manual threshold: wn9 ships 0.5/0.7 per mode; a milli-unit
      * override keeps tuning out of the C surface */
@@ -257,22 +148,15 @@ int32_t llgo_wn_sample_rate(void) {
     return s_iface->get_samp_rate(s_engine);
 }
 
-/* One detect call: chunk (typically 512 x int16 = 32 ms @ 16 kHz) in, wake
- * state out. Runs on core 1; the caller spins the usual slot wait. */
-int32_t llgo_wn_detect(int16_t *pcm) {
+/* One detect call: the chunk (typically 512 x int16 = 32 ms @ 16 kHz) is
+ * published here, llgo_wn_job_detect runs it on core 1, and the Go side reads
+ * the wake state back through llgo_wn_detect_state. */
+void llgo_wn_detect_pcm(int16_t *pcm) {
     s_det_pcm = pcm;
-    int32_t rc = wn_run_on_core1(wn_job_detect);
-    if (rc != 0) {
-        return rc;
-    }
-    return (int32_t)s_det_state;
 }
 
-int32_t llgo_wn_engine_close(void) {
-    if (s_engine == NULL) {
-        return 0;
-    }
-    return wn_run_on_core1(wn_job_destroy);
+int32_t llgo_wn_detect_state(void) {
+    return (int32_t)s_det_state;
 }
 
 void llgo_wn_model_deinit(void) {

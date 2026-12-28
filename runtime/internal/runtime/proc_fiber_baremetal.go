@@ -463,6 +463,7 @@ func baremetalMainStart(arg unsafe.Pointer) unsafe.Pointer {
 }
 
 func newprocBackend(fn goroutineFunc, arg unsafe.Pointer, stackSize uintptr, callergp *g) {
+	baremetalRequireCore0("runtime: go statement on core 1")
 	newprocCount++
 	gp := newproc1(fn, arg, callergp)
 	if !initBaremetalFiber(gp, fiberGStartAddr(), unsafe.Pointer(gp), stackSize) {
@@ -496,6 +497,7 @@ func GcSetDisabled() {
 }
 
 func goschedBackend() {
+	baremetalRequireCore0("runtime: Gosched on core 1")
 	gp := getg()
 	casgstatus(gp, _Grunning, _Grunnable)
 	runqLock()
@@ -509,6 +511,7 @@ func goschedBackend() {
 }
 
 func gopark() {
+	baremetalRequireCore0("runtime: blocking call on core 1")
 	gp := getg()
 	casgstatus(gp, _Grunning, _Gwaiting)
 	fiberSwap(&gp.context.platform.context, &baremetalSched.system)
@@ -536,6 +539,7 @@ func goready(gp *g) {
 }
 
 func goexitBackend(gp *g) {
+	baremetalRequireCore0("runtime: Goexit on core 1")
 	releaseStartArg(gp)
 	casgstatus(gp, _Grunning, _Gdead)
 	releaseGAndCheckDeadlock()
@@ -669,7 +673,7 @@ func scanBaremetalStackRoots(mark func(start, end uintptr)) {
 	if lo < hi {
 		mark(lo, hi)
 	}
-	running := currentG
+	running := currentGRaw()
 	if running != nil && running != &baremetalSched.systemG && running.context != nil {
 		ctx := &running.context.platform.context
 		if sp := uintptr(baremetalGetSP()); ctx.stackLo < sp && sp < ctx.stackHi {

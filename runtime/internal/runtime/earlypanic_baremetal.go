@@ -305,7 +305,7 @@ func earlyPanicReport(arg any) {
 		return
 	}
 	earlyReporting = true
-	gp := currentG
+	gp := currentGRaw()
 	ep := uintptr(baremetalGetSP())
 	earlyPuts("llgo panic: ")
 	earlyPanicValue(arg)
@@ -360,7 +360,7 @@ func llgoEarlyFaultReport(cap unsafe.Pointer) unsafe.Pointer {
 		earlyPuts(" sp=")
 		earlyPutHex(uintptr(rec.sp))
 		earlyPuts("\n")
-		gp := currentG
+		gp := currentGRaw()
 		if gp != nil {
 			earlyGoroutineLine(gp)
 		}

@@ -668,11 +668,20 @@ func GC() uintptr {
 	return freeBytes
 }
 
+// CollectBlocked, when set, reports that another hart owns the heap right now
+// (HP core 1 running a posted job). The collector cannot stop that hart, so no
+// cycle may start while it reports true. Nil means never blocked; only targets
+// that run Go code on a second hart install it.
+var CollectBlocked func() bool
+
 // runGC performs a garbage collection cycle. It is the internal implementation
 // of the runtime.GC() function. The difference is that it returns the number of
 // free bytes in the heap after the GC is finished.
 func gc() (freeBytes uintptr) {
 	if gcDeferred {
+		return 0
+	}
+	if CollectBlocked != nil && CollectBlocked() {
 		return 0
 	}
 	lazyInit()
