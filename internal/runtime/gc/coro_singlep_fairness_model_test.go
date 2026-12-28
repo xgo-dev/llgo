@@ -47,6 +47,9 @@ const (
 	spMutantFairYieldAbortsWhenSpeculativeXHoldsP
 	spMutantTwoWorkersSkipGrantCheckAfterPop
 	spMutantFairYieldPreservesIneligibleMainNetpollOwner
+	spMutantOmitUnionOnOneToTwoRelease
+	spMutantOmitGrantClockResetOnZeroToOne
+	spMutantWorkerAcksY0WithoutAcquiringProcB
 )
 
 const (
@@ -71,6 +74,7 @@ const (
 	spModeSpeculativeXSuppressWakeP  uint8 = 18
 	spModeTwoWorkersOneHandoffGrantA uint8 = 19
 	spModeIneligibleMainNetpollOwner uint8 = 20
+	spModeRotatingIdlePStalledGrant  uint8 = 21
 )
 
 const (
@@ -293,7 +297,7 @@ func (s spFairState) isTerminal() bool {
 	}
 	if s.mode == spModeGrantIdleMaskFastRelease || s.mode == spModeGrowMaxProcsBusyRefresh ||
 		s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeTwoWorkersOneHandoffGrantA ||
-		s.mode == spModeIneligibleMainNetpollOwner {
+		s.mode == spModeIneligibleMainNetpollOwner || s.mode == spModeRotatingIdlePStalledGrant {
 		return s.extStep == 9
 	}
 	return s.np == 1 && s.finishedCount() == 3
@@ -407,6 +411,53 @@ func spOnPAcquired(ns *spFairState, id uint8, mut singlePPreemptMutant) {
 	}
 }
 
+// checkTransitionEdge enforces direct (prev -> next) transition invariants on
+// every explored edge:
+//  1. Worker handoff ack ownership transition: every non-timeout handoff pop
+//     (next.handCount < prev.handCount) must correspond to strictly ONE valid
+//     P (id < np) transitioning idle (-1) -> worker (3) and strictly ONE
+//     acknowledged yielder (leaving sibling yielders in spProdYielding).
+//  2. Grant-clock 0 -> 1 reset invariant: every 0 -> 1 idle-P transition while
+//     an active grant persists must reset grantClockExpired to false (unless
+//     explicitly modeling the fast-release pre-refresh race caught by mask).
+func checkTransitionEdge(prev, next spFairState, label string) string {
+	// Edge invariant 1: worker handoff ack ownership transition.
+	if next.handCount < prev.handCount &&
+		!strings.Contains(label, "Timeout") &&
+		!strings.Contains(label, "STW") {
+		popped := prev.handCount - next.handCount
+		pAcquiredByWorker := 0
+		if prev.pOwner == -1 && next.pOwner == 3 {
+			pAcquiredByWorker++
+		}
+		if prev.np >= 2 && prev.procBOwner == -1 && next.procBOwner == 3 {
+			pAcquiredByWorker++
+		}
+		if popped != 1 || pAcquiredByWorker != 1 {
+			return fmt.Sprintf("EDGE_ACK_WITHOUT_IDLE_TO_WORKER_P: popped=%d workerPAcq=%d label=%s", popped, pAcquiredByWorker, label)
+		}
+		prevYielding := prev.countState(spProdYielding)
+		nextYielding := next.countState(spProdYielding)
+		if prevYielding > 0 && prevYielding-nextYielding != 1 {
+			return fmt.Sprintf("EDGE_ACK_MULTI_YIELDER: prevYielding=%d nextYielding=%d", prevYielding, nextYielding)
+		}
+	}
+	// Edge invariant 2: 0 -> 1 idle-P transition with active grant MUST reset grantClockExpired.
+	if prev.grantM >= 0 && next.grantM == prev.grantM {
+		if prev.mode == spModeBusyWindowGrant && prev.pOwner == 3 && next.pOwner == -1 && !next.pendingGrantRefr {
+			if next.grantClockExpired {
+				return "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: 0->1 release left grantClockExpired=true"
+			}
+		}
+		if prev.mode == spModeGrowMaxProcsBusyRefresh && prev.curIdleMask == 0 && next.curIdleMask != 0 {
+			if next.grantClockExpired {
+				return "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: grow 0->1 left grantClockExpired=true"
+			}
+		}
+	}
+	return ""
+}
+
 // exploreNoProgressCycles performs exhaustive BFS and runs Tarjan SCC on the
 // strict zero-progress subgraph (edges u -> v with progressKey(v) == progressKey(u)),
 // catching ANY starvation cycle even when it has exiting edges.
@@ -430,6 +481,9 @@ func exploreNoProgressCycles(init spFairState, mut singlePPreemptMutant) (states
 		}
 		curKey := cur.progressKey()
 		for _, e := range edges {
+			if ev := checkTransitionEdge(cur, e.next, e.label); ev != "" {
+				return states, ev, false, false, usedTimedRecovery
+			}
 			if strings.HasSuffix(e.label, ":timedRetry250us") {
 				usedTimedRecovery = true
 			}

@@ -189,6 +189,14 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		prod: [3]uint8{spProdRunning, spProdWaitingP, spProdDone}, qLen: 1, q: [3]uint8{1, 0, 0},
 		freeWorker: spWorkerMainNetpollInelig, activeWorkers: 2, workerCap: 2, lockedMs: 2,
 	}
+	// Stalled A(0) while two Ps rotate being idle (1 -> 2 -> 1): unioning the
+	// newly released P into grantIdleMask preserves continuity so B promotes.
+	rotatingIdlePStalledInit := spFairState{
+		mode: spModeRotatingIdlePStalledGrant, multiM: true, np: 2, pOwner: -1, procBOwner: -1,
+		grantM: 0, grantStalled: true, grantClockExpired: true,
+		grantIdleMask: 1 << 0, curIdleMask: 1 << 0,
+		prod: [3]uint8{spProdWokenP, spProdWaitingP, spProdDone}, qLen: 1, q: [3]uint8{1, 0, 0},
+	}
 
 	for _, cfg := range []struct {
 		name string
@@ -219,6 +227,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"20_SpeculativeXSuppressesWakeP", specSuppressWakePInit},
 		{"21_TwoWorkersOneHandoffWithGrantedA", twoWorkersOneHandoffInit},
 		{"22_IneligibleMainNetpollOwnerNoStall", ineligibleMainNetpollInit},
+		{"23_RotatingIdlePIdentity1To2To1StalledA", rotatingIdlePStalledInit},
 	} {
 		n, viol, dl, cyc, timedRec := exploreNoProgressCycles(cfg.init, spMutantNone)
 		if viol != "" || dl || cyc || timedRec {
@@ -259,16 +268,19 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_SpeculativeAcquireAcksWorkerHandoff", speculativeHandoffAckInit, spMutantSpeculativeAcquireAcksWorkerHandoff, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 		{"Mutant_YielderBreaksWorkerHandoffOnNoIdleP", speculativeHandoffAckInit, spMutantYielderBreaksWorkerHandoffOnNoIdleP, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 		{"Mutant_WorkerHandoffSharesWaitersSeq", speculativeHandoffAckInit, spMutantWorkerHandoffSharesWaitersSeq, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
-		{"Mutant_GlobalWorkHandSeqWakesBothYielders_TwoP", twoYielderTwoPInit, spMutantGlobalWorkHandSeqWakesBothYielders, "HANDOFF_ACK_WITHOUT_COMMIT: acks=2 commits=1", false, false, false},
-		{"Mutant_GlobalWorkHandSeqWakesBothYielders_SingleP", twoYielderSinglePInit, spMutantGlobalWorkHandSeqWakesBothYielders, "HANDOFF_ACK_WITHOUT_COMMIT: acks=2 commits=1", false, false, false},
-		{"Mutant_BusyZeroIdleTimeExpiresGrant", busyWindowGrantInit, spMutantBusyZeroIdleTimeExpiresGrant, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
+		{"Mutant_GlobalWorkHandSeqWakesBothYielders_TwoP", twoYielderTwoPInit, spMutantGlobalWorkHandSeqWakesBothYielders, "EDGE_ACK_WITHOUT_IDLE_TO_WORKER_P: popped=2 workerPAcq=1 label=Worker1:acquireIdleProcB->ackOnlyY0", false, false, false},
+		{"Mutant_GlobalWorkHandSeqWakesBothYielders_SingleP", twoYielderSinglePInit, spMutantGlobalWorkHandSeqWakesBothYielders, "EDGE_ACK_WITHOUT_IDLE_TO_WORKER_P: popped=2 workerPAcq=1 label=Worker:acquireP(procA)", false, false, false},
+		{"Mutant_WorkerAcksY0WithoutAcquiringProcB", twoYielderTwoPInit, spMutantWorkerAcksY0WithoutAcquiringProcB, "EDGE_ACK_WITHOUT_IDLE_TO_WORKER_P: popped=1 workerPAcq=0 label=Worker1:acquireIdleProcB->ackOnlyY0", false, false, false},
+		{"Mutant_BusyZeroIdleTimeExpiresGrant", busyWindowGrantInit, spMutantBusyZeroIdleTimeExpiresGrant, "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: 0->1 release left grantClockExpired=true", false, false, false},
+		{"Mutant_OmitGrantClockResetOnZeroToOne", busyWindowGrantInit, spMutantOmitGrantClockResetOnZeroToOne, "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: 0->1 release left grantClockExpired=true", false, false, false},
 		{"Mutant_SplitZeroToOneReleaseAndGrantRefresh", busyWindowGrantInit, spMutantSplitZeroToOneReleaseAndGrantRefresh, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
 		{"Mutant_FairYieldIgnoresNetpollOwner", lockedSpinnersNetpollOwnerInit, spMutantFairYieldIgnoresNetpollOwner, "", false, true, false},
 		{"Mutant_OmitGrantIdleMaskOnFastRelease", grantIdleMaskFastRelInit, spMutantOmitGrantIdleMaskOnFastRelease, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
-		{"Mutant_GrowSnapshotBeforeLockStaleHadIdle", growBusyRefreshInit, spMutantGrowSnapshotBeforeLockStaleHadIdle, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
+		{"Mutant_GrowSnapshotBeforeLockStaleHadIdle", growBusyRefreshInit, spMutantGrowSnapshotBeforeLockStaleHadIdle, "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: grow 0->1 left grantClockExpired=true", false, false, false},
 		{"Mutant_FairYieldAbortsWhenSpeculativeXHoldsP", specSuppressWakePInit, spMutantFairYieldAbortsWhenSpeculativeXHoldsP, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 		{"Mutant_TwoWorkersSkipGrantCheckAfterPop", twoWorkersOneHandoffInit, spMutantTwoWorkersSkipGrantCheckAfterPop, "WORKER_STOLE_GRANTED_P: second worker kept sole P needed by grant=0", false, false, false},
 		{"Mutant_FairYieldPreservesIneligibleMainNetpollOwner", ineligibleMainNetpollInit, spMutantFairYieldPreservesIneligibleMainNetpollOwner, "INELIGIBLE_MAIN_HANDOFF_STALL: yielder stalled waiting for ineligible main netpoll owner", false, false, false},
+		{"Mutant_OmitUnionOnOneToTwoRelease", rotatingIdlePStalledInit, spMutantOmitUnionOnOneToTwoRelease, "", false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc, timedRec := exploreNoProgressCycles(tc.init, tc.mut)

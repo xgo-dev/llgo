@@ -185,7 +185,9 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 		// exists while X holds procA, so no worker can ack until X rolls back.
 		if s.mode == spModeTwoYielderPerRoundAck && s.handCount == 2 && s.np == 2 && s.procBOwner == -1 {
 			emit("Worker1:acquireIdleProcB->ackOnlyY0", func(ns *spFairState) {
-				ns.procBOwner = 3
+				if mut != spMutantWorkerAcksY0WithoutAcquiringProcB {
+					ns.procBOwner = 3
+				}
 				ns.workerCommits++
 				ns.prod[0] = spProdDone
 				if mut == spMutantGlobalWorkHandSeqWakesBothYielders {
@@ -539,7 +541,7 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 				if ns.grantM >= 0 {
 					if mut == spMutantSplitZeroToOneReleaseAndGrantRefresh {
 						ns.pendingGrantRefr = true
-					} else if mut != spMutantBusyZeroIdleTimeExpiresGrant {
+					} else if mut != spMutantBusyZeroIdleTimeExpiresGrant && mut != spMutantOmitGrantClockResetOnZeroToOne {
 						ns.grantClockExpired = false
 					}
 				}

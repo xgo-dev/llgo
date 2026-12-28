@@ -155,21 +155,27 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 
 	case spModeTwoWorkersOneHandoffGrantA:
 		// Two idle Ps (procA, procB), 1 active worker handoff (handCount==1), granted A(0).
-		// Step 0: W1 and W2 both pass precheck and take procA and procB (curIdleMask=0).
-		// Step 1: W1 acquires rtPWaitLock, pops sole handoff (handCount: 1->0), keeps procA.
+		// Step 0: W1 acquires procA (pOwner: -1 -> 3) and pops the sole handoff
+		// under rtPWaitLock (handCount: 1 -> 0).
+		// Step 1: W2 acquires procB (procBOwner: -1 -> 3, curIdleMask=0).
 		// Step 2: W2 acquires rtPWaitLock, sees handCount==0 && grantM==0 && curIdleMask==0.
 		// Clean: unified lock decision sets needRollback -> W2 rolls back procB & wakes A(0).
 		// Mutant: W2 skipped rollback because precheck saw handCount==1 -> keeps procB -> WORKER_STOLE_GRANTED_P!
 		switch s.extStep {
 		case 0:
-			emit("W1+W2:bothAcquireIdlePs(curIdleMask=0)", func(ns *spFairState) {
-				ns.curIdleMask = 0
+			emit("W1:acquireProcA+popSoleHandoff", func(ns *spFairState) {
+				ns.pOwner = 3
+				ns.curIdleMask = 1 << 1
+				ns.workerCommits++
+				ns.handoffAcks++
+				ns.handCount = 0
+				ns.handTarget = spHandNone
 				ns.extStep = 1
 			})
 		case 1:
-			emit("W1:popSoleHandoffUnderLock(handCount=0)", func(ns *spFairState) {
-				ns.handCount = 0
-				ns.handTarget = spHandNone
+			emit("W2:acquireProcB(curIdleMask=0)", func(ns *spFairState) {
+				ns.procBOwner = 3
+				ns.curIdleMask = 0
 				ns.extStep = 2
 			})
 		case 2:
@@ -180,6 +186,7 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 					return
 				}
 				// W2 rolls back procB and wakes granted A(0).
+				ns.procBOwner = -1
 				ns.curIdleMask = 1 << 1
 				ns.extStep = 3
 			})
@@ -218,6 +225,75 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 				ns.pOwner = 1
 				ns.prod[1] = spProdDone
 				ns.extStep = 9
+			})
+		}
+		return nil, true
+
+	case spModeRotatingIdlePStalledGrant:
+		// Stalled A(0) with rotating idle-P identities (1 -> 2 -> 1):
+		// At least 1 P is ALWAYS idle across every step, rotating between procA
+		// (bit 0) and procB (bit 1).
+		// Step 0: Other P is released (1 -> 2 idle): clean unions newly released P
+		// into grantIdleMask without resetting grantClockExpired; mutant omits union.
+		// Step 1: Worker takes the previously idle P (2 -> 1, rotating idle identity!).
+		// Step 2: Head B(1) calls rtPWaitTryClaimP:
+		//   - Clean: (curIdleMask & grantIdleMask) != 0 && grantClockExpired -> B promotes!
+		//   - Mutant: (curIdleMask & grantIdleMask) == 0 -> resets clock -> loops back to
+		//     Step 0 with swapped bit -> zero-progress starvation cycle!
+		switch s.extStep {
+		case 0:
+			emit("Releaser:releaseOtherP(1->2_unionContinuity)", func(ns *spFairState) {
+				preIdle := ns.curIdleMask
+				otherBit := uint8((1<<0)|(1<<1)) ^ preIdle
+				postIdle := preIdle | otherBit
+				ns.curIdleMask = postIdle
+				if (preIdle & ns.grantIdleMask) != 0 {
+					if mut == spMutantOmitUnionOnOneToTwoRelease {
+						// Buggy mutant: narrows without unioning otherBit!
+						ns.grantIdleMask = ns.grantIdleMask & preIdle
+					} else {
+						// Clean: preserves continuity and unions newly released otherBit!
+						ns.grantIdleMask = (ns.grantIdleMask & preIdle) | (postIdle & otherBit)
+					}
+				} else {
+					ns.grantIdleMask = postIdle
+					ns.grantClockExpired = false
+				}
+				ns.extStep = 1
+			})
+		case 1:
+			emit("Worker:takeOldIdleP(2->1_rotateIdentity)", func(ns *spFairState) {
+				// Take whichever bit was idle at start of cycle so only the rotated bit remains.
+				if (ns.curIdleMask & (1 << 0)) != 0 {
+					if (ns.grantIdleMask & (1 << 0)) != 0 {
+						ns.curIdleMask = 1 << 1
+					} else {
+						ns.curIdleMask = 1 << 0
+					}
+				} else {
+					ns.curIdleMask = 1 << 0
+				}
+				ns.extStep = 2
+			})
+		case 2:
+			emit("HeadB:rtPWaitTryClaimP(afterRotation)", func(ns *spFairState) {
+				if (ns.curIdleMask & ns.grantIdleMask) == 0 {
+					// Continuity lost -> clock resets and another rotation starts (cycle!).
+					ns.grantIdleMask = ns.curIdleMask
+					ns.grantClockExpired = false
+					ns.extStep = 0
+					return
+				}
+				ns.grantIdleMask &= ns.curIdleMask
+				if ns.grantClockExpired {
+					ns.grantM = -1
+					ns.pOwner = 1
+					ns.prod[1] = spProdDone
+					ns.extStep = 9
+					return
+				}
+				ns.grantClockExpired = true
+				ns.extStep = 0
 			})
 		}
 		return nil, true
