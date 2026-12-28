@@ -49,7 +49,8 @@ const (
 	wsOpPong         byte = 0xa
 
 	wsDefaultReadLimit int64 = 32768
-	wsMaxControlSize         = 125
+
+	wsMaxControlSize = 125
 )
 
 // wsCloseError represents an RFC 6455 close frame received from the peer.

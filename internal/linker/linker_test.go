@@ -280,7 +280,7 @@ func TestInspectArchiveMembers(t *testing.T) {
 
 	// Malformed & truncated archives must return an error.
 	hdr := func(name, size, trailer string) []byte {
-		return []byte(fmt.Sprintf("!<arch>\n%-16s%-12d%-6d%-6d%-8o%-10s%s", name, 0, 0, 0, 0o644, size, trailer))
+		return fmt.Appendf(nil, "!<arch>\n%-16s%-12d%-6d%-6d%-8o%-10s%s", name, 0, 0, 0, 0o644, size, trailer)
 	}
 	for _, tc := range []struct {
 		name string
@@ -296,7 +296,7 @@ func TestInspectArchiveMembers(t *testing.T) {
 		{"bsd_len_zero", append(hdr("#1/0", "4", "`\n"), "abcd"...)},
 		{"bsd_len_gt_body", append(hdr("#1/20", "4", "`\n"), "abcd"...)},
 		{"gnu_no_table", hdr("/0", "0", "`\n")},
-		{"gnu_bad_offset", append(append(hdr("//", "4", "`\n"), "a.o\n"...), []byte(fmt.Sprintf("%-16s%-12d%-6d%-6d%-8o%-10d`\n", "/99", 0, 0, 0, 0o644, 0))...)},
+		{"gnu_bad_offset", append(append(hdr("//", "4", "`\n"), "a.o\n"...), fmt.Appendf(nil, "%-16s%-12d%-6d%-6d%-8o%-10d`\n", "/99", 0, 0, 0, 0o644, 0)...)},
 	} {
 		p := filepath.Join(dir, tc.name+".a")
 		if err := os.WriteFile(p, tc.data, 0o644); err != nil {

@@ -628,10 +628,7 @@ func isLLVMTypeOverloadSuffix(seg string) bool {
 		return j == len(seg) || isLLVMTypeOverloadSuffix(seg[j:])
 	}
 	// Vector overload: v4i32, v2f64, nxv4i32, ...
-	s := seg
-	if strings.HasPrefix(s, "nx") {
-		s = s[2:]
-	}
+	s := strings.TrimPrefix(seg, "nx")
 	if len(s) > 2 && (s[0] == 'v' || s[0] == 'a') && s[1] >= '0' && s[1] <= '9' {
 		j := 1
 		for j < len(s) && s[j] >= '0' && s[j] <= '9' {

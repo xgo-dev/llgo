@@ -330,11 +330,14 @@ func (ct CType) CString() string {
 	}
 	switch {
 	case ct.IsStruct:
-		b.WriteString("struct " + ct.Tag)
+		b.WriteString("struct ")
+		b.WriteString(ct.Tag)
 	case ct.IsUnion:
-		b.WriteString("union " + ct.Tag)
+		b.WriteString("union ")
+		b.WriteString(ct.Tag)
 	case ct.IsEnum:
-		b.WriteString("enum " + ct.Tag)
+		b.WriteString("enum ")
+		b.WriteString(ct.Tag)
 	default:
 		b.WriteString(ct.Base)
 	}
