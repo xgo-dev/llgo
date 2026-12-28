@@ -158,6 +158,11 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 						ns.pOwner = -1
 						ns.prod[i] = spProdWaitingP
 						spQueuePush(ns, i, mut)
+						if ns.handTarget == spHandWorker {
+							// Worker handoff still active: leave handTarget=spHandWorker
+							// and wake worker (rtWakeP) after releasing P.
+							return
+						}
 						if mut != spMutantRollbackOmitsReWakeGranted {
 							if spWakeOnePWaiter(ns, mut) {
 								ns.handTarget = spHandWaiter
@@ -181,6 +186,10 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 				emit(fmt.Sprintf("FastPreChecked%d:tempReserveIdlePCAS", i), func(ns *spFairState) {
 					ns.pOwner = 4
 					ns.prod[i] = spProdFastTempHold
+					if mut == spMutantSpeculativeAcquireAcksWorkerHandoff && ns.handTarget == spHandWorker {
+						// Buggy old rtTryAcquirePSlot: speculatively clears worker handoff!
+						ns.handTarget = spHandNone
+					}
 				})
 				return out
 			}
@@ -394,8 +403,15 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 		}
 	}
 
-	// 3. Worker dispatchRunq / pollTimersAndNetpoll.
+	// 3. Worker dispatchRunq / pollTimersAndNetpoll / busy-window release.
 	if s.pOwner == 3 && s.freeWorker == spWorkerHasP {
+		if s.mode == spModeBusyWindowGrant && !s.busyElapsed {
+			emit("BusyWindow:500usElapsedWithZeroIdleP", func(ns *spFairState) {
+				ns.busyElapsed = true
+				ns.grantClockExpired = true
+			})
+			return out
+		}
 		if s.queuedProdCount() > 0 {
 			for i := uint8(0); i < 3; i++ {
 				if s.prod[i] == spProdQueued {
@@ -428,6 +444,10 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 				}
 				ns.pOwner = -1
 				ns.freeWorker = spWorkerIdle
+				// 0->1 beganIdle P release refreshes rtPWaitGrantSince for active grant.
+				if ns.grantM >= 0 && mut != spMutantBusyZeroIdleTimeExpiresGrant {
+					ns.grantClockExpired = false
+				}
 				if mut == spMutantUnfairWorkerAlwaysWins {
 					ns.handTarget = spHandWorker
 					return
@@ -441,58 +461,69 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 		}
 	}
 
-	// 4. Granted P-waiter claim OR stalled-grant expiration (>= 500us elapsed).
-	if s.pOwner == -1 && s.handTarget != spHandWorker && s.grantM >= 0 && !s.wakeSplitWindow &&
-		(s.prod[s.grantM] == spProdWokenP || s.prod[s.grantM] == spProdClaimChecked) {
-		if s.grantStalled && s.qLen > 0 {
-			if mut != spMutantDisableStalledGrantExpire {
-				oldG := uint8(s.grantM)
-				head := s.q[0]
-				if mut == spMutantSplitCanClaimAndAcquirePTOCTOU && s.prod[oldG] == spProdWokenP {
-					emit(fmt.Sprintf("Prod%d:splitCanClaimUnlocked", oldG), func(ns *spFairState) {
-						ns.prod[oldG] = spProdClaimChecked
-					})
-					return out
-				}
-				if mut == spMutantSplitCanClaimAndAcquirePTOCTOU && s.prod[oldG] == spProdClaimChecked {
-					emit(fmt.Sprintf("Head%d:promoteGrantWhileOldGPaused", head), func(ns *spFairState) {
+	// 4. Granted P-waiter claim, timed-retry recovery (250us osFutexWait), OR
+	// stalled-grant expiration (>= 500us elapsed with idle P available).
+	if s.pOwner == -1 && s.handTarget != spHandWorker && s.grantM >= 0 && !s.wakeSplitWindow {
+		if s.prod[s.grantM] == spProdWaitingP {
+			g := uint8(s.grantM)
+			emit(fmt.Sprintf("Granted%d:timedRetry250us", g), func(ns *spFairState) {
+				ns.prod[g] = spProdWokenP
+			})
+		}
+		if s.prod[s.grantM] == spProdWokenP || s.prod[s.grantM] == spProdClaimChecked {
+			if (s.grantStalled || s.grantClockExpired) && s.qLen > 0 {
+				if mut != spMutantDisableStalledGrantExpire {
+					oldG := uint8(s.grantM)
+					head := s.q[0]
+					if mut == spMutantSplitCanClaimAndAcquirePTOCTOU && s.prod[oldG] == spProdWokenP {
+						emit(fmt.Sprintf("Prod%d:splitCanClaimUnlocked", oldG), func(ns *spFairState) {
+							ns.prod[oldG] = spProdClaimChecked
+						})
+						return out
+					}
+					if mut == spMutantSplitCanClaimAndAcquirePTOCTOU && s.prod[oldG] == spProdClaimChecked {
+						emit(fmt.Sprintf("Head%d:promoteGrantWhileOldGPaused", head), func(ns *spFairState) {
+							spQueueRemove(ns, head, mut)
+							ns.grantM = int8(head)
+							ns.grantStalled = false
+							ns.grantClockExpired = false
+							ns.prod[head] = spProdWokenP
+						})
+						return out
+					}
+					emit(fmt.Sprintf("Head%d:atomicExpireStalledGrant(%d)+claimP", head, oldG), func(ns *spFairState) {
 						spQueueRemove(ns, head, mut)
-						ns.grantM = int8(head)
+						ns.grantM = -1
 						ns.grantStalled = false
-						ns.prod[head] = spProdWokenP
+						ns.grantClockExpired = false
+						ns.pOwner = int8(head)
+						ns.prod[head] = spProdRunning
+						ns.handTarget = spHandNone
+						spOnPAcquired(ns, head, mut)
+						ns.prod[oldG] = spProdWaitingP
+						spQueuePush(ns, oldG, mut)
 					})
-					return out
 				}
-				emit(fmt.Sprintf("Head%d:atomicExpireStalledGrant(%d)+claimP", head, oldG), func(ns *spFairState) {
-					spQueueRemove(ns, head, mut)
+			} else {
+				g := uint8(s.grantM)
+				emit(fmt.Sprintf("Prod%d:atomicTryClaimP(fromGrantWake)", g), func(ns *spFairState) {
+					ns.pOwner = int8(g)
+					ns.prod[g] = spProdRunning
 					ns.grantM = -1
-					ns.grantStalled = false
-					ns.pOwner = int8(head)
-					ns.prod[head] = spProdRunning
+					ns.grantClockExpired = false
 					ns.handTarget = spHandNone
-					spOnPAcquired(ns, head, mut)
-					ns.prod[oldG] = spProdWaitingP
-					spQueuePush(ns, oldG, mut)
+					spOnPAcquired(ns, g, mut)
+					if mut != spMutantEarlyLockedMsDecrement && ns.lockedMs > 0 {
+						ns.lockedMs--
+					}
+					for j := uint8(0); j < 3; j++ {
+						if ns.prod[j] == spProdYielding {
+							ns.prod[j] = spProdWaitingP
+							spQueuePush(ns, j, mut)
+						}
+					}
 				})
 			}
-		} else {
-			g := uint8(s.grantM)
-			emit(fmt.Sprintf("Prod%d:atomicTryClaimP(fromGrantWake)", g), func(ns *spFairState) {
-				ns.pOwner = int8(g)
-				ns.prod[g] = spProdRunning
-				ns.grantM = -1
-				ns.handTarget = spHandNone
-				spOnPAcquired(ns, g, mut)
-				if mut != spMutantEarlyLockedMsDecrement && ns.lockedMs > 0 {
-					ns.lockedMs--
-				}
-				for j := uint8(0); j < 3; j++ {
-					if ns.prod[j] == spProdYielding {
-						ns.prod[j] = spProdWaitingP
-						spQueuePush(ns, j, mut)
-					}
-				}
-			})
 		}
 	}
 

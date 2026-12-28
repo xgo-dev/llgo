@@ -103,6 +103,25 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		doneWork: [3]bool{true, false, false}, runSeq: [3]uint8{1, 1, 1},
 		activeWorkers: 2, workerCap: 4, lockedMs: 2,
 	}
+	// Speculative non-worker M2 passed T0 precheck before Yielder0 started a
+	// worker-turn handoff; M2's speculative CAS must NOT acknowledge/clear
+	// rtPWorkHandWaiters (ack belongs strictly to committed rtAcquireIdlePForWorker).
+	speculativeHandoffAckInit := spFairState{
+		mode: spModeSpeculativeHandoffAck, multiM: true, np: 1, pOwner: -1, procBOwner: -1, grantM: -1,
+		prod:     [3]uint8{spProdYielding, spProdQueued, spProdFastPreChecked},
+		doneWork: [3]bool{true, false, false}, runSeq: [3]uint8{1, 0, 1},
+		activeWorkers: 1, workerCap: 4, lockedMs: 1, freeWorker: spWorkerIdle, handTarget: spHandWorker,
+	}
+	// 0-idle-P busy window across >= 500us while responsive A(0) holds grantM=0
+	// and B(1) is ring head: 0->1 beganIdle P release refreshes rtPWaitGrantSince
+	// so B(1) never overtakes responsive A(0).
+	busyWindowGrantInit := spFairState{
+		mode: spModeBusyWindowGrant, multiM: true, np: 1, pOwner: 3, procBOwner: -1, grantM: 0,
+		prod:     [3]uint8{spProdWokenP, spProdWaitingP, spProdDone},
+		doneWork: [3]bool{false, false, true}, runSeq: [3]uint8{1, 1, 1},
+		activeWorkers: 2, workerCap: 4, lockedMs: 2, freeWorker: spWorkerHasP,
+		runqOrdActive: true, qLen: 1, q: [3]uint8{1, 0, 0},
+	}
 
 	for _, cfg := range []struct {
 		name string
@@ -123,55 +142,63 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"12_WorkerHandoffTimeoutFallback", workerHandoffTimeoutInit},
 		{"13_PackedPWaitActiveIndivisibleSyscallAdmission", syscallSplitInit},
 		{"14_FastPathStalePreCheckCommitAndRollback", fastStalePreCheckInit},
+		{"15_SpeculativeNonWorkerMustNotAckWorkerHandoff", speculativeHandoffAckInit},
+		{"16_BusyZeroIdleWindowDoesNotExpireResponsiveGrant", busyWindowGrantInit},
 	} {
-		n, viol, dl, cyc := exploreNoProgressCycles(cfg.init, spMutantNone)
-		if viol != "" || dl || cyc {
-			t.Fatalf("%s failed: states=%d viol=%q dl=%v noProgressCycle=%v", cfg.name, n, viol, dl, cyc)
+		n, viol, dl, cyc, timedRec := exploreNoProgressCycles(cfg.init, spMutantNone)
+		if viol != "" || dl || cyc || timedRec {
+			t.Fatalf("%s failed: states=%d viol=%q dl=%v noProgressCycle=%v timedRecovery=%v", cfg.name, n, viol, dl, cyc, timedRec)
 		}
-		t.Logf("Model E2 (%s): %d states, 0 violations, 0 deadlocks, 0 zero-progress cycles", cfg.name, n)
+		t.Logf("Model E2 (%s): %d states, 0 violations, 0 deadlocks, 0 zero-progress cycles, 0 timed recoveries", cfg.name, n)
 	}
 
 	for _, tc := range []struct {
-		name      string
-		init      spFairState
-		mut       singlePPreemptMutant
-		wantViol  string
-		wantDL    bool
-		wantCycle bool
+		name         string
+		init         spFairState
+		mut          singlePPreemptMutant
+		wantViol     string
+		wantDL       bool
+		wantCycle    bool
+		wantTimedRec bool
 	}{
-		{"Mutant_CoroPreemptPingPongsWaiterWithQueuedRunq", threeProdInit, spMutantPingPongWaiterWithRunq, "", false, true},
-		{"Mutant_EarlyLockedMsDecrementStarvesSpawn", threeProdInit, spMutantEarlyLockedMsDecrement, "", false, true},
-		{"Mutant_UnfairWaiterAlwaysWinsStarvesRunq", threeProdInit, spMutantUnfairWaiterAlwaysWins, "", false, true},
-		{"Mutant_UnfairWorkerAlwaysWinsStarvesPWaiter", reverseStarveInit, spMutantUnfairWorkerAlwaysWins, "", false, true},
-		{"Mutant_PreemptPollRecursesSingleMCoro", threeProdInit, spMutantRecursiveSingleMCoro, "", true, false},
-		{"Mutant_PWaitQueueLIFOStarvesThirdM", threeSpinningInit, spMutantLIFOPWaitQueue, "", false, true},
-		{"Mutant_OmitBumpRunSeqOnPAcquire", threeSpinningInit, spMutantOmitBumpRunSeqOnPAcquire, "", false, true},
-		{"Mutant_OmitAttachPRunSeqBumpOnSyscallReturn", blockingCReturnInit, spMutantOmitAttachPRunSeqBump, "", false, true},
-		{"Mutant_WorkerCapNoFallbackToWaiter", workerCapSatInit, spMutantWorkerCapNoFallbackToWaiter, "", true, false},
-		{"Mutant_TimeoutWaiterBargesAheadOfHead", fifoNonBargeInit, spMutantTimeoutWaiterBargesAheadOfHead, "FIFO_BARGE: grant=0 owner=1", false, false},
-		{"Mutant_ReleasePFairYieldIgnoresTimerNetpollNeedWake", lockedSpinnersTimerInit, spMutantIgnoreTimerNetpollNeedWake, "", false, true},
-		{"Mutant_SplitCanClaimAndAcquirePTOCTOU", grantExpireInit, spMutantSplitCanClaimAndAcquirePTOCTOU, "FIFO_BARGE: grant=1 owner=0", false, false},
-		{"Mutant_DisableStalledGrantExpire", grantExpireInit, spMutantDisableStalledGrantExpire, "", true, false},
-		{"Mutant_SplitCountAndGrantedSyscallSteal", syscallSplitInit, spMutantSplitCountAndGrantedSyscallSteal, "FIFO_BARGE: grant=1 owner=2", false, false},
-		{"Mutant_OverflowRegisterOutsideLockLosesWake", ringOverflowInit, spMutantOverflowRegisterOutsideLock, "LOST_OVERFLOW_WAKE: qLen=0 cap=1 overflow=1", false, false},
-		{"Mutant_OverflowNoSlotWakeLosesAdmission", ringOverflowInit, spMutantOverflowNoSlotWake, "LOST_OVERFLOW_WAKE: qLen=0 cap=1 overflow=1", false, false},
-		{"Mutant_STWOmitsClearGrant", stwClearGrantInit, spMutantSTWOmitsClearGrant, "STW_PARKED_GRANT: grant=0 parked in STW", false, false},
-		{"Mutant_WorkerTimeoutOmitsWakeWaiter", workerHandoffTimeoutInit, spMutantWorkerTimeoutOmitsWakeWaiter, "", true, false},
-		{"Mutant_FastPathOmitsPostAcquireWaiterRecheck", fastStalePreCheckInit, spMutantFastPathOmitsPostAcquireWaiterRecheck, "FIFO_BARGE: grant=1 owner=2", false, false},
-		{"Mutant_RollbackOmitsReWakeGranted", fastStalePreCheckInit, spMutantRollbackOmitsReWakeGranted, "", true, false},
+		{"Mutant_CoroPreemptPingPongsWaiterWithQueuedRunq", threeProdInit, spMutantPingPongWaiterWithRunq, "", false, true, false},
+		{"Mutant_EarlyLockedMsDecrementStarvesSpawn", threeProdInit, spMutantEarlyLockedMsDecrement, "", false, true, false},
+		{"Mutant_UnfairWaiterAlwaysWinsStarvesRunq", threeProdInit, spMutantUnfairWaiterAlwaysWins, "", false, true, false},
+		{"Mutant_UnfairWorkerAlwaysWinsStarvesPWaiter", reverseStarveInit, spMutantUnfairWorkerAlwaysWins, "", false, true, false},
+		{"Mutant_PreemptPollRecursesSingleMCoro", threeProdInit, spMutantRecursiveSingleMCoro, "", true, false, false},
+		{"Mutant_PWaitQueueLIFOStarvesThirdM", threeSpinningInit, spMutantLIFOPWaitQueue, "", false, true, false},
+		{"Mutant_OmitBumpRunSeqOnPAcquire", threeSpinningInit, spMutantOmitBumpRunSeqOnPAcquire, "", false, true, false},
+		{"Mutant_OmitAttachPRunSeqBumpOnSyscallReturn", blockingCReturnInit, spMutantOmitAttachPRunSeqBump, "", false, true, false},
+		{"Mutant_WorkerCapNoFallbackToWaiter", workerCapSatInit, spMutantWorkerCapNoFallbackToWaiter, "", true, false, false},
+		{"Mutant_TimeoutWaiterBargesAheadOfHead", fifoNonBargeInit, spMutantTimeoutWaiterBargesAheadOfHead, "FIFO_BARGE: grant=0 owner=1", false, false, false},
+		{"Mutant_ReleasePFairYieldIgnoresTimerNetpollNeedWake", lockedSpinnersTimerInit, spMutantIgnoreTimerNetpollNeedWake, "", false, true, false},
+		{"Mutant_SplitCanClaimAndAcquirePTOCTOU", grantExpireInit, spMutantSplitCanClaimAndAcquirePTOCTOU, "FIFO_BARGE: grant=1 owner=0", false, false, false},
+		{"Mutant_DisableStalledGrantExpire", grantExpireInit, spMutantDisableStalledGrantExpire, "", true, false, false},
+		{"Mutant_SplitCountAndGrantedSyscallSteal", syscallSplitInit, spMutantSplitCountAndGrantedSyscallSteal, "FIFO_BARGE: grant=1 owner=2", false, false, false},
+		{"Mutant_OverflowRegisterOutsideLockLosesWake", ringOverflowInit, spMutantOverflowRegisterOutsideLock, "LOST_OVERFLOW_WAKE: qLen=0 cap=1 overflow=1", false, false, false},
+		{"Mutant_OverflowNoSlotWakeLosesAdmission", ringOverflowInit, spMutantOverflowNoSlotWake, "LOST_OVERFLOW_WAKE: qLen=0 cap=1 overflow=1", false, false, false},
+		{"Mutant_STWOmitsClearGrant", stwClearGrantInit, spMutantSTWOmitsClearGrant, "STW_PARKED_GRANT: grant=0 parked in STW", false, false, false},
+		{"Mutant_WorkerTimeoutOmitsWakeWaiter", workerHandoffTimeoutInit, spMutantWorkerTimeoutOmitsWakeWaiter, "", true, false, false},
+		{"Mutant_FastPathOmitsPostAcquireWaiterRecheck", fastStalePreCheckInit, spMutantFastPathOmitsPostAcquireWaiterRecheck, "FIFO_BARGE: grant=1 owner=2", false, false, false},
+		{"Mutant_RollbackOmitsReWakeGranted", fastStalePreCheckInit, spMutantRollbackOmitsReWakeGranted, "", false, false, true},
+		{"Mutant_SpeculativeAcquireAcksWorkerHandoff", speculativeHandoffAckInit, spMutantSpeculativeAcquireAcksWorkerHandoff, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
+		{"Mutant_BusyZeroIdleTimeExpiresGrant", busyWindowGrantInit, spMutantBusyZeroIdleTimeExpiresGrant, "PREMATURE_GRANT_REVOKE: head B(1) overtook responsive A(0) after 0-idle busy window", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			n, viol, dl, cyc := exploreNoProgressCycles(tc.init, tc.mut)
+			n, viol, dl, cyc, timedRec := exploreNoProgressCycles(tc.init, tc.mut)
 			if tc.wantViol != "" && viol != tc.wantViol {
-				t.Fatalf("%s: expected safety violation %q, got %q (states=%d dl=%v cyc=%v)", tc.name, tc.wantViol, viol, n, dl, cyc)
+				t.Fatalf("%s: expected safety violation %q, got %q (states=%d dl=%v cyc=%v timedRec=%v)", tc.name, tc.wantViol, viol, n, dl, cyc, timedRec)
 			}
 			if tc.wantDL && !dl {
-				t.Fatalf("%s: expected deadlock, got states=%d viol=%q dl=%v cyc=%v", tc.name, n, viol, dl, cyc)
+				t.Fatalf("%s: expected deadlock, got states=%d viol=%q dl=%v cyc=%v timedRec=%v", tc.name, n, viol, dl, cyc, timedRec)
 			}
 			if tc.wantCycle && !cyc {
-				t.Fatalf("%s: expected zero-progress starvation cycle, got states=%d viol=%q dl=%v cyc=%v", tc.name, n, viol, dl, cyc)
+				t.Fatalf("%s: expected zero-progress starvation cycle, got states=%d viol=%q dl=%v cyc=%v timedRec=%v", tc.name, n, viol, dl, cyc, timedRec)
 			}
-			t.Logf("%s caught cleanly: states=%d viol=%q dl=%v noProgressCycle=%v", tc.name, n, viol, dl, cyc)
+			if tc.wantTimedRec && !timedRec {
+				t.Fatalf("%s: expected missed prompt rollback wake (250us timed recovery), got states=%d viol=%q dl=%v cyc=%v timedRec=%v", tc.name, n, viol, dl, cyc, timedRec)
+			}
+			t.Logf("%s caught cleanly: states=%d viol=%q dl=%v noProgressCycle=%v timedRecovery=%v", tc.name, n, viol, dl, cyc, timedRec)
 		})
 	}
 }

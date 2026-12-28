@@ -1,6 +1,9 @@
 package gc_test
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // Model E2: Exhaustive BFS + zero-progress-subgraph Tarjan SCC verification of
 // single-P fair FIFO P-handoff across 13 contention scenarios, grounded in real
@@ -32,6 +35,8 @@ const (
 	spMutantWorkerTimeoutOmitsWakeWaiter
 	spMutantFastPathOmitsPostAcquireWaiterRecheck
 	spMutantRollbackOmitsReWakeGranted
+	spMutantSpeculativeAcquireAcksWorkerHandoff
+	spMutantBusyZeroIdleTimeExpiresGrant
 )
 
 const (
@@ -48,6 +53,8 @@ const (
 	spModeWorkerHandoffTimeout    uint8 = 10
 	spModeSyscallSplitGrantWindow uint8 = 11
 	spModeFastPathStalePreCheck   uint8 = 12
+	spModeSpeculativeHandoffAck   uint8 = 13
+	spModeBusyWindowGrant         uint8 = 14
 )
 
 const (
@@ -88,37 +95,39 @@ const (
 )
 
 type spFairState struct {
-	mode            uint8
-	multiM          bool
-	np              uint8    // GOMAXPROCS (1 or 2 -> shrinks to 1 in shrink mode)
-	pOwner          int8     // -1=idle, 0..2=slot holding procA, 3=free worker holding procA
-	procBOwner      int8     // -1=none/retired, 0..2=slot holding procB before shrink
-	grantM          int8     // -1=none, 0..2=rtPWaitGrantM popped FIFO head permitted to claim procA
-	grantStalled    bool     // true in grant-expiration mode: OS descheduled grantM >= 500us
-	stwStep         uint8    // 0=none, 1=STW requested, 2=waiter parked in gcSTWWait
-	ringCap         uint8    // bounded rtPWaitRing capacity (0 means default 3; 1 exercises full-ring overflow)
-	overflowCount   uint8    // rtPWaitOverflow count of overflow waiters registered on rtPIdleSeq
-	overflowWoken   bool     // true once rtPIdleSeq advanced past overflow waiter's captured seq
-	wakeSplitWindow bool     // mutant only: rtPWaitCount=0 written before rtPWaitGranted=1
-	timerState      uint8    // spTimer* state of pending timer/netpoll waiter
-	workerDelayed   bool     // true in worker-handoff-timeout mode while worker is OS-delayed
-	prod            [3]uint8 // spProd* for slots 0, 1, 2
-	doneWork        [3]bool  // slot completed its pre-barrier work
-	fromYield       [3]bool  // true iff slot released P via rtLockedMYield (vs exitsyscall/rtEnsurePForGo)
-	preemptArmed    [3]bool  // real M preemptFlag bit (consumed by rtPreemptCheck BEFORE yielding)
-	runSeq          [3]uint8 // mod-4 mp.preemptRunSeq bumped on rtAttachP / rtLockedMYield
-	obsSeq          [3]uint8 // sysmon mp.preemptLastSeq
-	obsQuantumReady [3]bool  // true once sysmon observed runSeq AND quantum elapsed while spinning
-	activeWorkers   uint8    // spawned worker Ms (excluding gMainM)
-	workerCap       uint8    // max workers allowed by OS/rtMaxM-1
-	lockedMs        uint8    // Go-managed Ms holding rtLockedMs quota
-	freeWorker      uint8    // spWorker* state of free/spawning worker
-	runqOrdActive   bool     // true in reverse-starve mode: ordinary Gs continuously refill runq
-	ordRuns         uint8    // bounded ordinary G slices run in reverse-starve mode
-	handTarget      uint8    // spHand* for current procA release handoff
-	turnParity      uint8    // 0/1 fair alternation between Worker turn and FIFO P-waiter turn
-	qLen            uint8    // entries currently in rtPWaitRing
-	q               [3]uint8 // FIFO/LIFO queue of waiting slots
+	mode              uint8
+	multiM            bool
+	np                uint8    // GOMAXPROCS (1 or 2 -> shrinks to 1 in shrink mode)
+	pOwner            int8     // -1=idle, 0..2=slot holding procA, 3=free worker holding procA
+	procBOwner        int8     // -1=none/retired, 0..2=slot holding procB before shrink
+	grantM            int8     // -1=none, 0..2=rtPWaitGrantM popped FIFO head permitted to claim procA
+	grantStalled      bool     // true in grant-expiration mode: OS descheduled grantM >= 500us
+	busyElapsed       bool     // true in busy-window mode once >= 500us elapsed with 0 idle Ps
+	grantClockExpired bool     // true when rtPWaitGrantSince age >= 500us (reset on 0->1 beganIdle)
+	stwStep           uint8    // 0=none, 1=STW requested, 2=waiter parked in gcSTWWait
+	ringCap           uint8    // bounded rtPWaitRing capacity (0 means default 3; 1 exercises full-ring overflow)
+	overflowCount     uint8    // rtPWaitOverflow count of overflow waiters registered on rtPIdleSeq
+	overflowWoken     bool     // true once rtPIdleSeq advanced past overflow waiter's captured seq
+	wakeSplitWindow   bool     // mutant only: rtPWaitCount=0 written before rtPWaitGranted=1
+	timerState        uint8    // spTimer* state of pending timer/netpoll waiter
+	workerDelayed     bool     // true in worker-handoff-timeout mode while worker is OS-delayed
+	prod              [3]uint8 // spProd* for slots 0, 1, 2
+	doneWork          [3]bool  // slot completed its pre-barrier work
+	fromYield         [3]bool  // true iff slot released P via rtLockedMYield (vs exitsyscall/rtEnsurePForGo)
+	preemptArmed      [3]bool  // real M preemptFlag bit (consumed by rtPreemptCheck BEFORE yielding)
+	runSeq            [3]uint8 // mod-4 mp.preemptRunSeq bumped on rtAttachP / rtLockedMYield
+	obsSeq            [3]uint8 // sysmon mp.preemptLastSeq
+	obsQuantumReady   [3]bool  // true once sysmon observed runSeq AND quantum elapsed while spinning
+	activeWorkers     uint8    // spawned worker Ms (excluding gMainM)
+	workerCap         uint8    // max workers allowed by OS/rtMaxM-1
+	lockedMs          uint8    // Go-managed Ms holding rtLockedMs quota
+	freeWorker        uint8    // spWorker* state of free/spawning worker
+	runqOrdActive     bool     // true in reverse-starve mode: ordinary Gs continuously refill runq
+	ordRuns           uint8    // bounded ordinary G slices run in reverse-starve mode
+	handTarget        uint8    // spHand* for current procA release handoff
+	turnParity        uint8    // 0/1 fair alternation between Worker turn and FIFO P-waiter turn
+	qLen              uint8    // entries currently in rtPWaitRing
+	q                 [3]uint8 // FIFO/LIFO queue of waiting slots
 }
 
 func (s spFairState) capLimit() uint8 {
@@ -190,6 +199,17 @@ func (s spFairState) checkSafety() string {
 	// MUST have advanced (overflowWoken == true) so the admission wakeup is never lost.
 	if s.qLen < s.capLimit() && s.overflowCount > 0 && !s.overflowWoken {
 		return fmt.Sprintf("LOST_OVERFLOW_WAKE: qLen=%d cap=%d overflow=%d", s.qLen, s.capLimit(), s.overflowCount)
+	}
+	// 4. Non-tautological worker-handoff invariant: a speculative non-worker M2
+	// must never acknowledge rtPWorkHandWaiters and steal P while Yielder0 still
+	// awaits worker dispatch.
+	if s.mode == spModeSpeculativeHandoffAck && s.prod[0] == spProdYielding && s.pOwner == 2 {
+		return "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0"
+	}
+	// 5. Non-tautological busy-window grant invariant: time spent with 0 idle Ps
+	// must never cause head B(1) to revoke a responsive grantee A(0).
+	if s.mode == spModeBusyWindowGrant && !s.grantStalled && s.pOwner == 1 && !s.doneWork[0] {
+		return "PREMATURE_GRANT_REVOKE: head B(1) overtook responsive A(0) after 0-idle busy window"
 	}
 	procAHolders := 0
 	for i := 0; i < 3; i++ {
@@ -333,7 +353,7 @@ func spOnPAcquired(ns *spFairState, id uint8, mut singlePPreemptMutant) {
 // exploreNoProgressCycles performs exhaustive BFS and runs Tarjan SCC on the
 // strict zero-progress subgraph (edges u -> v with progressKey(v) == progressKey(u)),
 // catching ANY starvation cycle even when it has exiting edges.
-func exploreNoProgressCycles(init spFairState, mut singlePPreemptMutant) (states int, viol string, dl bool, cycleFound bool) {
+func exploreNoProgressCycles(init spFairState, mut singlePPreemptMutant) (states int, viol string, dl bool, cycleFound bool, usedTimedRecovery bool) {
 	adj := make(map[spFairState][]spFairState)
 	queue := []spFairState{init}
 	seen := map[spFairState]bool{init: true}
@@ -342,17 +362,20 @@ func exploreNoProgressCycles(init spFairState, mut singlePPreemptMutant) (states
 		queue = queue[1:]
 		states++
 		if v := cur.checkSafety(); v != "" {
-			return states, v, false, false
+			return states, v, false, false, usedTimedRecovery
 		}
 		if cur.isTerminal() {
 			continue
 		}
 		edges := spFairNextStates(cur, mut)
 		if len(edges) == 0 {
-			return states, "", true, false
+			return states, "", true, false, usedTimedRecovery
 		}
 		curKey := cur.progressKey()
 		for _, e := range edges {
+			if strings.HasSuffix(e.label, ":timedRetry250us") {
+				usedTimedRecovery = true
+			}
 			if e.next.progressKey() == curKey {
 				adj[cur] = append(adj[cur], e.next)
 			}
@@ -408,5 +431,5 @@ func exploreNoProgressCycles(init spFairState, mut singlePPreemptMutant) (states
 			dfs(v)
 		}
 	}
-	return states, "", false, cycleFound
+	return states, "", false, cycleFound, usedTimedRecovery
 }
