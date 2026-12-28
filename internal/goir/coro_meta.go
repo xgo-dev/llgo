@@ -76,11 +76,20 @@ func (p *Package) SetCoroFrameMeta(origSym string, meta CoroFrameMeta) {
 	if p.coroFrames == nil {
 		p.coroFrames = make(map[string]CoroFrameMeta)
 	}
+	if prev, ok := p.coroFrames[origSym]; ok && prev.ResumeSym != "" && p.coroByResume != nil {
+		delete(p.coroByResume, prev.ResumeSym)
+	}
 	cp := meta.Clone()
 	if cp.OrigSym == "" {
 		cp.OrigSym = origSym
 	}
 	p.coroFrames[origSym] = cp
+	if cp.ResumeSym != "" {
+		if p.coroByResume == nil {
+			p.coroByResume = make(map[string]string)
+		}
+		p.coroByResume[cp.ResumeSym] = origSym
+	}
 }
 
 // CoroFrameMeta returns a defensive copy of the attached coroutine frame
@@ -94,6 +103,19 @@ func (p *Package) CoroFrameMeta(origSym string) (CoroFrameMeta, bool) {
 		return CoroFrameMeta{}, false
 	}
 	return m.Clone(), true
+}
+
+// CoroFrameMetaByResume returns a defensive copy of the attached coroutine
+// frame metadata whose synthesized ResumeSym equals resumeSym.
+func (p *Package) CoroFrameMetaByResume(resumeSym string) (CoroFrameMeta, bool) {
+	if p == nil || resumeSym == "" || len(p.coroByResume) == 0 {
+		return CoroFrameMeta{}, false
+	}
+	origSym, ok := p.coroByResume[resumeSym]
+	if !ok {
+		return CoroFrameMeta{}, false
+	}
+	return p.CoroFrameMeta(origSym)
 }
 
 // NumCoroFrames reports the number of lowered stackless coroutine frames

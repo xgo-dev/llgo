@@ -466,31 +466,6 @@ func ehIsTransparentWrapper(wName *byte, wn int, cName *byte, cn int) bool {
 	if ehRttiThunkMatchesCallee(wName, wn, cName, cn) {
 		return true
 	}
-	const exprSuffix = "$expr"
-	if ehCStrHasSuffix(wName, wn, exprSuffix) {
-		if cName == nil || cn == 0 {
-			return false
-		}
-		end := wn - len(exprSuffix)
-		dot := end - 1
-		for dot >= 0 && ehCStrByte(wName, dot) != '.' {
-			dot--
-		}
-		if dot < 0 {
-			return false
-		}
-		methLen := end - dot
-		if cn < methLen {
-			return false
-		}
-		cOff := cn - methLen
-		for i := 0; i < methLen; i++ {
-			if ehCStrByte(wName, dot+i) != ehCStrByte(cName, cOff+i) {
-				return false
-			}
-		}
-		return true
-	}
 	return false
 }
 

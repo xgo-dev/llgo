@@ -208,6 +208,7 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 	debugInfo bool,
 	trimPath bool,
 	disableShrinkWrap bool,
+	forceNoLTO bool,
 ) ([]ArtifactRef, error) {
 	if node == nil || node.IsStd() || node.Scope() != directive.ScopeUser {
 		return nil, nil
@@ -284,10 +285,10 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 		if isCXX {
 			compilerPath = clangXXPath
 		}
-		key := mixCodegenDisableShrinkWrap(computeNativeUnitCacheKey(
+		key := mixNativeShrinkWrapAndNoLTO(computeNativeUnitCacheKey(
 			compilerPath, spec, native, node.PkgPath, node.Dir, filepath.Base(srcPath),
 			srcData, hdrDigest, cm, cxxFlags, isCXX, debugInfo, trimPath,
-		), disableShrinkWrap)
+		), disableShrinkWrap, forceNoLTO)
 
 		ref, _, err := diskCache.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
 			localSrc := filepath.Join(workDir, filepath.Base(srcPath))
@@ -315,7 +316,7 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 				extra = append(extra, cppFlags...)
 				extra = append(extra, langFlags...)
 			}
-			extra = append(extra, nativeDisableShrinkWrapFlags(srcPath, disableShrinkWrap)...)
+			extra = append(extra, nativeDisableShrinkWrapFlags(srcPath, disableShrinkWrap, forceNoLTO)...)
 			return compileNativeUnitToObject(ctx, compilerPath, spec, native, localSrc, extra, debugInfo, workDir, out)
 		})
 		if err != nil {

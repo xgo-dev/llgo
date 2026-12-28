@@ -34,6 +34,7 @@ type Options struct {
 	Target            *target.Spec
 	OptLevel          OptLevel
 	EmitBitcode       bool // true for ThinLTO / FullLTO / C/C++/Go LTO
+	LTOThin           bool // emit ThinLTO bitcode with module summary (-flto=thin) when EmitBitcode is true
 	EmitObject        bool
 	EmitIR            bool // for `llgo ir`
 	DebugInfo         bool

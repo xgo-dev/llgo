@@ -158,14 +158,12 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 	if err != nil || plan == nil || plan.tailPassthrough {
 		return nil, err
 	}
+	applySingleBodyLayout(pkgView, fnView, plan)
 	return plan.layout, nil
 }
 
-// AnalyzeFrame runs read-only Stage 5 suspend-site, loop, alloca-promotion,
-// liveness, rematerialization, interference-coloring, and pointer-first frame
-// layout analysis on fn without mutating or freezing pkg. Returns (nil, nil) if
-// fn does not need stackless splitting. For analyzing multiple functions in the
-// same package, prefer NewFrameAnalyzer to share one derived scratch package.
+// AnalyzeFrame runs read-only Stage 5 frame layout analysis on fn without
+// mutating or freezing pkg. Returns (nil, nil) if fn does not need splitting.
 func AnalyzeFrame(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) (*FrameLayout, error) {
 	return NewFrameAnalyzer(pkg, facts, opts).Analyze(fn)
 }

@@ -53,14 +53,14 @@ func TestGenericDeferUnwindLinkWeakODRAndCOFFComdat(t *testing.T) {
 
 	genBase := "sync.OnceValue[bool]$func1$func1"
 	addRetVoid(genBase, voidSig, 0)
-	addRetVoid(genBase+"$deferUnwind", unwSig, 0)
-	addRetVoid(genBase+"$resumeUnwind", unwSig, goir.PolicyCoroResumeUnwind)
+	addRetVoid(genBase+"$deferUnwind", unwSig, goir.PolicyWrapper)
+	addRetVoid(genBase+"$resumeUnwind", unwSig, goir.PolicyWrapper|goir.PolicyCoroResumeUnwind)
 	addRetZero(genBase+"$resume", resSig, goir.PolicyCoroResume)
 
 	plainBase := "demo.Plain"
 	addRetVoid(plainBase, voidSig, 0)
-	addRetVoid(plainBase+"$deferUnwind", unwSig, 0)
-	addRetVoid(plainBase+"$resumeUnwind", unwSig, goir.PolicyCoroResumeUnwind)
+	addRetVoid(plainBase+"$deferUnwind", unwSig, goir.PolicyWrapper)
+	addRetVoid(plainBase+"$resumeUnwind", unwSig, goir.PolicyWrapper|goir.PolicyCoroResumeUnwind)
 	addRetZero(plainBase+"$resume", resSig, goir.PolicyCoroResume)
 	pkg.Freeze()
 

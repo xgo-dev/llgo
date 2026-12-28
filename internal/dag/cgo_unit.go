@@ -439,13 +439,14 @@ func (d *Driver) getOrBuildCgoPreambleObject(
 	cm *cgoPkgMeta,
 	trimPath bool,
 	disableShrinkWrap bool,
+	forceNoLTO bool,
 ) (ArtifactRef, error) {
 	clangPath, err := d.resolveClangPath(native)
 	if err != nil {
 		return ArtifactRef{}, err
 	}
 
-	key := mixCodegenDisableShrinkWrap(computeCgoPreambleCacheKey(clangPath, spec, native, pkgPath, cm, trimPath), disableShrinkWrap)
+	key := mixNativeShrinkWrapAndNoLTO(computeCgoPreambleCacheKey(clangPath, spec, native, pkgPath, cm, trimPath), disableShrinkWrap, forceNoLTO)
 
 	if diskCache == nil {
 		diskCache = d.diskCache
@@ -464,7 +465,7 @@ func (d *Driver) getOrBuildCgoPreambleObject(
 		}
 		extra = append(extra, cm.cppFlags...)
 		extra = append(extra, cm.cFlags...)
-		extra = append(extra, nativeDisableShrinkWrapFlags("cgo_preamble.c", disableShrinkWrap)...)
+		extra = append(extra, nativeDisableShrinkWrapFlags("cgo_preamble.c", disableShrinkWrap, forceNoLTO)...)
 		return compileCgoSourceToObject(ctx, clangPath, spec, native, cm.companionC, extra, workDir, out)
 	})
 	return ref, err

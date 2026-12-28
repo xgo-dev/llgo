@@ -429,7 +429,7 @@ func (d *Driver) buildWithGraph(
 			cgoLibs = append(cgoLibs, ldLibs...)
 			cgoExtraFlags = append(cgoExtraFlags, ldExtra...)
 			if len(cm.companionC) > 0 {
-				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap)
+				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(cfg, disableShrinkWrap))
 				if cerr != nil {
 					return nil, metrics, cerr
 				}
@@ -439,7 +439,7 @@ func (d *Driver) buildWithGraph(
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
 			hasNativeOrCgo = true
-			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath, disableShrinkWrap)
+			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(cfg, disableShrinkWrap))
 			if nerr != nil {
 				return nil, metrics, nerr
 			}

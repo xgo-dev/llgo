@@ -416,6 +416,7 @@ func TestAnalyzeFrameMutableVsFrozenAndFrameAnalyzer(t *testing.T) {
 	assertLayoutsEqual := func(label string, a, b *coro.FrameLayout) {
 		t.Helper()
 		if a.Size != b.Size || a.Align != b.Align || a.PtrData != b.PtrData ||
+			a.ResumeSym() != b.ResumeSym() || a.IsSingleBody() != b.IsSingleBody() ||
 			!slices.Equal(a.PtrBitmap, b.PtrBitmap) ||
 			len(a.Slots) != len(b.Slots) || len(a.Sites) != len(b.Sites) ||
 			len(a.PtrSlots()) != len(b.PtrSlots()) {

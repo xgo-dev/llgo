@@ -80,9 +80,21 @@ func TestSingleBodyLoweringSingleAcyclicAndMultiSite(t *testing.T) {
 		goir.FuncSummary{Sym: "example.com/sbtest.WideMulti", LocalSuspend: true},
 		goir.FuncSummary{Sym: "example.com/sbtest.Tiny", LocalSuspend: true},
 	)
-	out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
+	layouts := make(map[string]*coro.FrameLayout)
+	out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless, Layouts: layouts})
 	if err != nil {
 		t.Fatalf("coro.Lower: %v", err)
+	}
+	for _, sym := range []string{"example.com/sbtest.SingleAcyclic", "example.com/sbtest.WideMulti", "example.com/sbtest.Tiny"} {
+		ro, err := coro.AnalyzeFrame(pkg, pkg.Func(sym), facts, coro.Options{Mode: coro.ModeStackless})
+		if err != nil || ro == nil {
+			t.Fatalf("AnalyzeFrame(%s): fl=%v err=%v", sym, ro, err)
+		}
+		lo := layouts[sym]
+		if lo == nil || ro.ResumeSym() != lo.ResumeSym() || ro.IsSingleBody() != lo.IsSingleBody() {
+			t.Fatalf("AnalyzeFrame(%s) parity mismatch: ro=(%q, sb=%v) lower=(%q, sb=%v)",
+				sym, ro.ResumeSym(), ro.IsSingleBody(), lo.ResumeSym(), lo.IsSingleBody())
+		}
 	}
 
 	// SingleAcyclic: single-body trampoline calling SingleAcyclic, direct OpCoroAllocFrame.
@@ -151,9 +163,21 @@ func TestSingleBodyNamedResultDeferRecovery(t *testing.T) {
 		goir.FuncSummary{Sym: "example.com/sbdefer.yield", LocalSuspend: true},
 		goir.FuncSummary{Sym: "example.com/sbdefer.NamedDefer", LocalSuspend: true},
 	)
-	out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
+	layouts := make(map[string]*coro.FrameLayout)
+	out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless, Layouts: layouts})
 	if err != nil {
 		t.Fatalf("coro.Lower: %v", err)
+	}
+	for _, sym := range []string{"example.com/sbdefer.NamedDefer"} {
+		ro, err := coro.AnalyzeFrame(pkg, pkg.Func(sym), facts, coro.Options{Mode: coro.ModeStackless})
+		if err != nil || ro == nil {
+			t.Fatalf("AnalyzeFrame(%s): fl=%v err=%v", sym, ro, err)
+		}
+		lo := layouts[sym]
+		if lo == nil || ro.ResumeSym() != lo.ResumeSym() || ro.IsSingleBody() != lo.IsSingleBody() {
+			t.Fatalf("AnalyzeFrame(%s) parity mismatch: ro=(%q, sb=%v) lower=(%q, sb=%v)",
+				sym, ro.ResumeSym(), ro.IsSingleBody(), lo.ResumeSym(), lo.IsSingleBody())
+		}
 	}
 
 	fn := out.Func("example.com/sbdefer.NamedDefer")

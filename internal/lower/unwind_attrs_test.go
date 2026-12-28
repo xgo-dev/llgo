@@ -287,11 +287,14 @@ func PureLeaf(x int) int {
 			t.Fatalf("missing functions: fault=%v plain=%v leaf=%v", faultFn != nil, plainFn != nil, leafFn != nil)
 		}
 		if wantNamedVolatile {
-			if leafFn.Spec.HasAttr(lir.AttrNoUnwind) {
-				t.Fatalf("PureLeaf must omit AttrNoUnwind when HasPanicOnFault() == true so Linux retains .eh_frame FDEs")
+			if leafFn.Spec.HasAttr(lir.AttrNoUnwind) || !leafFn.Spec.HasAttr(lir.AttrUWTableAsync) {
+				t.Fatalf("PureLeaf must omit AttrNoUnwind and set AttrUWTableAsync when HasPanicOnFault() == true, got attr=%v", leafFn.Spec.Attr)
 			}
-		} else if !leafFn.Spec.HasAttr(lir.AttrNoUnwind) {
-			t.Fatalf("PureLeaf must retain AttrNoUnwind when HasPanicOnFault() == false")
+			if !faultFn.Spec.HasAttr(lir.AttrUWTableAsync) {
+				t.Fatalf("FaultCopy (defer-bearing) must also set AttrUWTableAsync when HasPanicOnFault() == true, got attr=%v", faultFn.Spec.Attr)
+			}
+		} else if !leafFn.Spec.HasAttr(lir.AttrNoUnwind) || leafFn.Spec.HasAttr(lir.AttrUWTableAsync) {
+			t.Fatalf("PureLeaf must retain AttrNoUnwind without AttrUWTableAsync when HasPanicOnFault() == false, got attr=%v", leafFn.Spec.Attr)
 		}
 
 		// Locate exact defer_mask slot and the named-return `n` slot (first
@@ -358,7 +361,7 @@ func PureLeaf(x int) int {
 		}
 
 		// Verify emitted LLVM IR reflects volatile vs non-volatile lowering
-		// AND uwtable(sync) retention on PureLeaf when HasPanicOnFault() == true.
+		// AND uwtable(async) retention on PureLeaf when HasPanicOnFault() == true.
 		ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec})
 		if err != nil {
 			t.Fatalf("llvm.EmitIR: %v", err)
@@ -384,11 +387,11 @@ func PureLeaf(x int) int {
 		aEnd := strings.IndexByte(ir[aIdx:], '\n')
 		attrLine := ir[aIdx : aIdx+aEnd]
 		if wantNamedVolatile {
-			if !strings.Contains(attrLine, "uwtable(sync)") || strings.Contains(attrLine, "nounwind") {
-				t.Fatalf("PureLeaf attrs with HasPanicOnFault=true must carry uwtable(sync) without nounwind, got: %s", attrLine)
+			if !strings.Contains(attrLine, "uwtable(async)") || strings.Contains(attrLine, "uwtable(sync)") || strings.Contains(attrLine, "nounwind") {
+				t.Fatalf("PureLeaf attrs with HasPanicOnFault=true must carry uwtable(async) without uwtable(sync)/nounwind, got: %s", attrLine)
 			}
-		} else if !strings.Contains(attrLine, "nounwind") {
-			t.Fatalf("PureLeaf attrs with HasPanicOnFault=false must carry nounwind, got: %s", attrLine)
+		} else if !strings.Contains(attrLine, "nounwind") || strings.Contains(attrLine, "uwtable(async)") {
+			t.Fatalf("PureLeaf attrs with HasPanicOnFault=false must carry nounwind without uwtable(async), got: %s", attrLine)
 		}
 	}
 

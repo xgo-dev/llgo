@@ -576,6 +576,9 @@ func TestFuncAttrsNoMinSizeOnHotStdlibAndResume(t *testing.T) {
 	voidSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
 	for _, sym := range []string{"text/template.init", "text/template.foo$deferUnwind"} {
 		fb := pkg.NewFuncBuilder(sym, voidSig)
+		if strings.HasSuffix(sym, "$deferUnwind") {
+			fb.SetPolicy(goir.PolicyWrapper)
+		}
 		fb.NewBlock().Set(goir.Ret())
 		pkg.AddFunc(fb)
 	}

@@ -338,28 +338,6 @@ func ehWinIsTransparent(wName *byte, wn int, cName *byte, cn int) bool {
 	if ehWinRttiThunkMatches(wName, wn, cName, cn) {
 		return true
 	}
-	const exprSuffix = "$expr"
-	if ehWinHasSuffix(wName, wn, exprSuffix) && cName != nil && cn > 0 {
-		end := wn - len(exprSuffix)
-		dot := end - 1
-		for dot >= 0 && ehWinByte(wName, dot) != '.' {
-			dot--
-		}
-		if dot < 0 {
-			return false
-		}
-		methLen := end - dot
-		if cn < methLen {
-			return false
-		}
-		cOff := cn - methLen
-		for i := 0; i < methLen; i++ {
-			if ehWinByte(wName, dot+i) != ehWinByte(cName, cOff+i) {
-				return false
-			}
-		}
-		return true
-	}
 	return false
 }
 

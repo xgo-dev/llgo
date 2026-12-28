@@ -2,12 +2,15 @@ package irgate_test
 
 import (
 	"context"
+	"debug/elf"
+	"debug/macho"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -92,7 +95,6 @@ func verifyLinuxELFEHFrameFDE(t *testing.T, binPath, symName string) {
 		return
 	}
 
-	// Restrict strictly to the .eh_frame section (never match .debug_frame).
 	const ehHeader = "Contents of the .eh_frame section:"
 	text := string(frameOut)
 	ehIdx := strings.Index(text, ehHeader)
@@ -103,7 +105,6 @@ func verifyLinuxELFEHFrameFDE(t *testing.T, binPath, symName string) {
 	if nextSec := strings.Index(ehSection, "Contents of the "); nextSec >= 0 {
 		ehSection = ehSection[:nextSec]
 	}
-
 	rePC := regexp.MustCompile(`pc=([0-9a-fA-F]+)\.\.([0-9a-fA-F]+)`)
 	for _, m := range rePC.FindAllStringSubmatch(ehSection, -1) {
 		lo, err1 := strconv.ParseUint(m[1], 16, 64)
@@ -115,26 +116,103 @@ func verifyLinuxELFEHFrameFDE(t *testing.T, binPath, symName string) {
 	t.Fatalf("%s (%#x): no .eh_frame FDE covers first instruction in %s", symName, symAddr, binPath)
 }
 
+// readBinaryFuncSizes returns the byte size of each requested symbol from an
+// unstripped Mach-O or ELF executable so framed-fault offsets are validated
+// against exact emitted function ranges without basic-block layout assumptions.
+func readBinaryFuncSizes(t *testing.T, binPath string, wantSyms []string) map[string]uint64 {
+	t.Helper()
+	want := make(map[string]bool, len(wantSyms))
+	for _, s := range wantSyms {
+		want[s] = true
+	}
+	out := make(map[string]uint64, len(wantSyms))
+	switch runtime.GOOS {
+	case "darwin":
+		mf, err := macho.Open(binPath)
+		if err != nil {
+			t.Fatalf("macho.Open(%s): %v", binPath, err)
+		}
+		defer mf.Close()
+		sec := mf.Section("__text")
+		if sec == nil || mf.Symtab == nil {
+			t.Fatalf("missing __text or symtab in %s", binPath)
+		}
+		textLo, textHi := sec.Addr, sec.Addr+sec.Size
+		type symEnt struct {
+			name string
+			addr uint64
+		}
+		var syms []symEnt
+		for _, s := range mf.Symtab.Syms {
+			if s.Value >= textLo && s.Value < textHi && s.Type&0xe0 == 0 {
+				syms = append(syms, symEnt{name: strings.TrimPrefix(s.Name, "_"), addr: s.Value})
+			}
+		}
+		slices.SortFunc(syms, func(a, b symEnt) int {
+			if a.addr < b.addr {
+				return -1
+			}
+			if a.addr > b.addr {
+				return 1
+			}
+			return 0
+		})
+		for i, s := range syms {
+			if !want[s.name] {
+				continue
+			}
+			hi := textHi
+			for j := i + 1; j < len(syms); j++ {
+				if syms[j].addr > s.addr {
+					hi = syms[j].addr
+					break
+				}
+			}
+			out[s.name] = hi - s.addr
+		}
+	case "linux":
+		ef, err := elf.Open(binPath)
+		if err != nil {
+			t.Fatalf("elf.Open(%s): %v", binPath, err)
+		}
+		defer ef.Close()
+		syms, err := ef.Symbols()
+		if err != nil {
+			t.Fatalf("elf.Symbols(%s): %v", binPath, err)
+		}
+		for _, s := range syms {
+			if want[s.Name] && s.Size > 0 {
+				out[s.Name] = s.Size
+			}
+		}
+	}
+	return out
+}
+
+func darwinThinLTOLDFlags(clangPath string) []string {
+	if clangPath == "" {
+		return nil
+	}
+	libLTO := filepath.Join(filepath.Dir(filepath.Dir(clangPath)), "lib", "libLTO.dylib")
+	if _, err := os.Stat(libLTO); err == nil {
+		return []string{fmt.Sprintf("-extldflags=%q", "-Wl,-lto_library,"+libLTO)}
+	}
+	return nil
+}
+
 // TestE2E_EHFaultClobberAndLinknameProvenance verifies in all 6 modes
 // (-O0/-O2 x default / -pclntab=none / -pclntab=none -ldflags="-s -w") plus
-// Darwin -O2 -lto=thin:
+// Darwin -O2 -lto=thin (real ThinLTO summary bitcode):
 //  1. Unwinder-authoritative ARM64/AMD64 hardware fault recovery across:
 //     - indirect (blr) frameless leaf clobbering x8,
-//     - pure call-free leaf (Darwin MODE_FRAMELESS + Linux .eh_frame FDE),
+//     - pure call-free leaf (Darwin MODE_FRAMELESS + Linux uwtable(async) .eh_frame FDE),
 //     - shrink-wrapped leaf with cold checkNil,
-//     - self-recursive indirect caller invoking pure leaf at same call site,
-//     - framed function after a prior bl call with early return,
-//     - framed function after a prior bl call with dense switch jump table,
-//     - framed function after a prior bl call with >4 KiB stack frame,
-//     - self-recursive framed function faulting after a prior bl call,
-//     asserting that the specific framed faulting frame sits immediately below
-//     the caller wrapper with fault PC strictly after the prior call site.
-//  2. Positive compiler provenance for runtime frame classification:
-//     - Unmarked user "main.UserFake$resumeUnwind" stays opaque (recover()==nil).
-//     - Unmarked user "main.UserFake$sb$resume" / "main.UserFakeSpin$sb$resume"
-//     are preserved identically to normal functions in Callers, Stack(false),
-//     and live cross-M STW Stack(true) (excluding created-by lines and
-//     asserting live depth >= parkedDepth + 2).
+//     - self-recursive single-call-site indirect caller invoking pure leaf
+//     (asserting recovered fault error + exact 4 recursive frames + leaf frame),
+//     - framed functions faulting after a prior bl call (early return, switch
+//     jump table, >4 KiB frame, and self-recursion), validating exact
+//     callerIdx/targetIdx and emitted symbol-size bounds with zero basic-block
+//     layout ordering assumptions.
 func TestE2E_EHFaultClobberAndLinknameProvenance(t *testing.T) {
 	t.Parallel()
 	spec, be := requireNativeToolchain(t)
@@ -149,9 +227,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
-	"strconv"
 	"strings"
-	"sync/atomic"
 	"unsafe"
 )
 
@@ -165,8 +241,6 @@ var (
 
 //go:noinline
 func leafClobberIndirectFault(base uintptr, salt uintptr) byte {
-	// Load mutable globals to clobber scratch registers (including arm64 x8
-	// used by indirect blr x8) before dereferencing the faulting address.
 	m := clobberMask
 	z := clobberZero
 	addr := (((base ^ salt) ^ m) ^ (salt ^ m)) + z
@@ -180,8 +254,6 @@ func leafFirstInsnFault(p *byte) byte {
 
 //go:noinline
 func leafPureNoCallFault(p *byte) byte {
-	// Pure call-free leaf: emits UNWIND_ARM64_MODE_FRAMELESS on Darwin and
-	// relies on HasPanicOnFault() keeping Linux .eh_frame FDEs.
 	if p == nil {
 		return 0
 	}
@@ -295,6 +367,29 @@ func supportsHardwareFault() bool {
 		(runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64")
 }
 
+func assertFaultError(label string, rec any) {
+	if rec == nil {
+		panic(label + ": fault was not recovered")
+	}
+	err, ok := rec.(error)
+	if !ok || !strings.Contains(err.Error(), "invalid memory address") {
+		panic(fmt.Sprintf("%s: unexpected recovered value %T (%v)", label, rec, rec))
+	}
+}
+
+func hasLocalSymbol(pcs []uintptr, want string) bool {
+	frames := runtime.CallersFrames(pcs)
+	for {
+		fr, more := frames.Next()
+		if strings.Contains(fr.Function, want) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
 //go:noinline
 func framedFaultCaller(kind int, callPC, wantCallerPC *uintptr) byte {
 	var v byte
@@ -326,9 +421,7 @@ func runFramedAfterCallCheck(label, wantFuncName string, fnEntryPC uintptr, kind
 		}()
 		faultOut = framedFaultCaller(kind, &callPC, &wantCallerPC)
 	}()
-	if rec == nil {
-		panic(label + ": fault was not recovered")
-	}
+	assertFaultError(label, rec)
 	if callPC == 0 || fnEntryPC == 0 || wantCallerPC == 0 {
 		panic(fmt.Sprintf("%s: missing PCs callPC=%#x fnEntry=%#x wantCallerPC=%#x", label, callPC, fnEntryPC, wantCallerPC))
 	}
@@ -338,8 +431,8 @@ func runFramedAfterCallCheck(label, wantFuncName string, fnEntryPC uintptr, kind
 		}
 	}
 
-	// Match framedFaultCaller by exact return PC (wantCallerPC+1 captured by
-	// priorCallHelper before the fault) and inspect targetIdx = callerIdx - 1 - extraDepth.
+	// Match framedFaultCaller by exact return PC (wantCallerPC+1) and inspect
+	// targetIdx = callerIdx - 1 - extraDepth without basic-block layout ordering assumptions.
 	callerIdx := -1
 	for i := 0; i < n; i++ {
 		if pcs[i] == wantCallerPC+1 {
@@ -352,8 +445,8 @@ func runFramedAfterCallCheck(label, wantFuncName string, fnEntryPC uintptr, kind
 		panic(fmt.Sprintf("%s: bad callerIdx=%d targetIdx=%d wantCaller=%#x pcs=%x", label, callerIdx, targetIdx, wantCallerPC+1, pcs[:n]))
 	}
 	targetPC := pcs[targetIdx]
-	if targetPC < fnEntryPC || targetPC <= callPC+1 || targetPC-callPC >= 0x400 {
-		panic(fmt.Sprintf("%s: targetPC=%#x (idx=%d) out of expected range for fnEntry=%#x callPC=%#x (pcs=%x)",
+	if targetPC < fnEntryPC || targetPC == callPC+1 {
+		panic(fmt.Sprintf("%s: targetPC=%#x (idx=%d) invalid for fnEntry=%#x callPC=%#x (pcs=%x)",
 			label, targetPC, targetIdx, fnEntryPC, callPC, pcs[:n]))
 	}
 	for k := 1; k <= extraDepth; k++ {
@@ -364,24 +457,7 @@ func runFramedAfterCallCheck(label, wantFuncName string, fnEntryPC uintptr, kind
 		}
 	}
 
-	// Symbolized check (default PCLN / unstripped -pclntab=none): verify the
-	// exact frames at callerIdx and targetIdx. CallersFrames.Next() already
-	// subtracts 1, so fr.PC == callPC+1 is valid on amd64 when the faulting
-	// load sits immediately after the call instruction; only fr.PC <= callPC
-	// indicates a stale call site.
-	hasLocalSyms := false
-	frames := runtime.CallersFrames(pcs[:n])
-	for {
-		fr, more := frames.Next()
-		if strings.Contains(fr.Function, "runFramedAfterCallCheck") {
-			hasLocalSyms = true
-			break
-		}
-		if !more {
-			break
-		}
-	}
-	if hasLocalSyms {
+	if hasLocalSymbol(pcs[:n], "runFramedAfterCallCheck") {
 		cfr, _ := runtime.CallersFrames(pcs[callerIdx : callerIdx+1]).Next()
 		if !strings.Contains(cfr.Function, "framedFaultCaller") {
 			panic(fmt.Sprintf("%s: callerIdx=%d resolved to %q, want framedFaultCaller", label, callerIdx, cfr.Function))
@@ -390,10 +466,71 @@ func runFramedAfterCallCheck(label, wantFuncName string, fnEntryPC uintptr, kind
 		if !strings.Contains(tfr.Function, wantFuncName) {
 			panic(fmt.Sprintf("%s: targetIdx=%d resolved to %q, want %q", label, targetIdx, tfr.Function, wantFuncName))
 		}
-		if tfr.PC <= callPC {
-			panic(fmt.Sprintf("%s: target frame %q had PC=%#x <= callPC=%#x", label, tfr.Function, tfr.PC, callPC))
+		if tfr.Entry != fnEntryPC {
+			panic(fmt.Sprintf("%s: target frame Entry=%#x != fnEntryPC=%#x", label, tfr.Entry, fnEntryPC))
+		}
+		if fn := runtime.FuncForPC(tfr.PC); fn == nil || fn.Entry() != fnEntryPC {
+			panic(fmt.Sprintf("%s: FuncForPC(%#x) entry mismatch want=%#x", label, tfr.PC, fnEntryPC))
+		}
+		if tfr.PC == callPC {
+			panic(fmt.Sprintf("%s: target frame %q stuck at callPC=%#x", label, tfr.Function, callPC))
 		}
 	}
+	fmt.Printf("FRAMED_OFF main.%s %x\n", wantFuncName, targetPC-fnEntryPC)
+}
+
+func testRecursiveLeafFault() {
+	const wantDepth = 3
+	const wantRun = wantDepth + 1 // depth 3, 2, 1, 0 at the single indirect call site
+	recEntry := reflect.ValueOf(recursiveLeafDispatch).Pointer()
+	leafEntry := reflect.ValueOf(leafPureNoCallSameSig).Pointer()
+	var rec any
+	var pcs [32]uintptr
+	var n int
+	func() {
+		defer func() {
+			n = runtime.Callers(1, pcs[:])
+			rec = recover()
+		}()
+		faultOut = recursiveLeafDispatch(wantDepth, (*byte)(unsafe.Pointer(uintptr(0x2800))))
+	}()
+	assertFaultError("self-recursive-pure-leaf", rec)
+
+	// Locate the consecutive run of repeated return PCs from recursiveLeafDispatch.
+	runStart, runLen := -1, 0
+	for i := 0; i < n; {
+		j := i + 1
+		for j < n && pcs[j] == pcs[i] {
+			j++
+		}
+		if j-i >= 2 && pcs[i] >= recEntry {
+			runStart, runLen = i, j-i
+			break
+		}
+		i = j
+	}
+	if runLen != wantRun || runStart < 1 {
+		panic(fmt.Sprintf("self-recursive-pure-leaf: got repeated runLen=%d start=%d (want len=%d, start>=1) pcs=%x",
+			runLen, runStart, wantRun, pcs[:n]))
+	}
+	leafPC := pcs[runStart-1]
+	if leafPC < leafEntry {
+		panic(fmt.Sprintf("self-recursive-pure-leaf: leaf frame PC=%#x < leafEntry=%#x (pcs=%x)", leafPC, leafEntry, pcs[:n]))
+	}
+	if hasLocalSymbol(pcs[:n], "testRecursiveLeafFault") {
+		lfr, _ := runtime.CallersFrames(pcs[runStart-1 : runStart]).Next()
+		if !strings.Contains(lfr.Function, "leafPureNoCallSameSig") {
+			panic(fmt.Sprintf("self-recursive-pure-leaf: leaf frame=%q, want leafPureNoCallSameSig", lfr.Function))
+		}
+		for k := 0; k < wantRun; k++ {
+			rfr, _ := runtime.CallersFrames(pcs[runStart+k : runStart+k+1]).Next()
+			if !strings.Contains(rfr.Function, "recursiveLeafDispatch") {
+				panic(fmt.Sprintf("self-recursive-pure-leaf: frame[%d]=%q, want recursiveLeafDispatch", k, rfr.Function))
+			}
+		}
+	}
+	fmt.Printf("FRAMED_OFF main.leafPureNoCallSameSig %x\n", leafPC-leafEntry)
+	fmt.Printf("FRAMED_OFF main.recursiveLeafDispatch %x\n", pcs[runStart]-recEntry)
 }
 
 func testIndirectClobberLeafFaults() {
@@ -409,16 +546,14 @@ func testIndirectClobberLeafFaults() {
 			defer func() { rec = recover() }()
 			fn()
 		}()
-		if rec == nil {
-			panic(label + ": fault was not recovered")
-		}
+		assertFaultError(label, rec)
 	}
 	recoverCall("indirect-clobber", func() { faultOut = indirectClobberFn(0x1000, 0xdeadbeef) })
 	recoverCall("indirect-first-insn", func() { faultOut = indirectFirstInsnFn((*byte)(unsafe.Pointer(uintptr(0x2000)))) })
 	recoverCall("indirect-pure-nocall", func() { faultOut = indirectPureNoCallFn((*byte)(unsafe.Pointer(uintptr(0x2400)))) })
 	recursiveDispatchFn = recursiveLeafDispatch
 	indirectFramedRecursive = framedRecursiveAfterCallFault
-	recoverCall("self-recursive-pure-leaf", func() { faultOut = recursiveLeafDispatch(3, (*byte)(unsafe.Pointer(uintptr(0x2800)))) })
+	testRecursiveLeafFault()
 
 	runFramedAfterCallCheck("framed-early-ret", "framedAfterCallEarlyRetFault",
 		reflect.ValueOf(framedAfterCallEarlyRetFault).Pointer(), 0, 0)
@@ -430,238 +565,20 @@ func testIndirectClobberLeafFaults() {
 		reflect.ValueOf(framedRecursiveAfterCallFault).Pointer(), 3, 3)
 }
 
-//go:noinline
-func helperIndirectRecover() any {
-	return recover()
-}
-
-//go:linkname userFakeResumeUnwind main.UserFake$resumeUnwind
-//go:noinline
-func userFakeResumeUnwind(out *any) {
-	*out = helperIndirectRecover()
-}
-
-func testUserFakeResumeUnwindIsOpaque() {
-	var innerGot any = "sentinel"
-	var outerGot any
-	func() {
-		defer func() { outerGot = recover() }()
-		func() {
-			defer userFakeResumeUnwind(&innerGot)
-			panic("must-propagate")
-		}()
-	}()
-	if innerGot != nil {
-		panic(fmt.Sprintf("unmarked main.UserFake$resumeUnwind leaked recover=%v, want nil", innerGot))
-	}
-	if outerGot != "must-propagate" {
-		panic(fmt.Sprintf("outer recover got %v, want must-propagate", outerGot))
-	}
-}
-
-//go:noinline
-func captureCallerAndSelfStack(callersOut *int, stackFramesOut *int) int {
-	var pcs [64]uintptr
-	*callersOut = runtime.Callers(1, pcs[:])
-	buf := make([]byte, 16384)
-	n := runtime.Stack(buf, false)
-	*stackFramesOut = countFramesInBlock(string(buf[:n]))
-	return *callersOut + 1
-}
-
-func countFramesInBlock(block string) int {
-	cnt := 0
-	for _, line := range strings.Split(block, "\n") {
-		if strings.HasPrefix(line, "created by ") {
-			break
-		}
-		if strings.HasPrefix(line, "\t") {
-			cnt++
-		}
-	}
-	return cnt
-}
-
-//go:linkname userFakeSBResume main.UserFake$sb$resume
-//go:noinline
-func userFakeSBResume(callersOut, stackFramesOut *int) int {
-	n := captureCallerAndSelfStack(callersOut, stackFramesOut)
-	runtime.KeepAlive(callersOut)
-	return n + 1
-}
-
-//go:noinline
-func userPlainSBControl(callersOut, stackFramesOut *int) int {
-	n := captureCallerAndSelfStack(callersOut, stackFramesOut)
-	runtime.KeepAlive(callersOut)
-	return n + 1
-}
-
-//go:noinline
-func spinUntilStop(ready *atomic.Int32, stop *atomic.Bool, sink *atomic.Uint64) uint64 {
-	ready.Store(1)
-	var acc uint64
-	for !stop.Load() {
-		acc = acc*31 + 1
-	}
-	sink.Store(acc)
-	return acc
-}
-
-//go:noinline
-func spinDepth1(ready *atomic.Int32, stop *atomic.Bool, sink *atomic.Uint64) uint64 {
-	v := spinUntilStop(ready, stop, sink)
-	runtime.KeepAlive(sink)
-	return v + 1
-}
-
-//go:noinline
-func spinDepth2(ready *atomic.Int32, stop *atomic.Bool, sink *atomic.Uint64) uint64 {
-	v := spinDepth1(ready, stop, sink)
-	runtime.KeepAlive(sink)
-	return v + 1
-}
-
-//go:linkname userFakeSBResumeSpin main.UserFakeSpin$sb$resume
-//go:noinline
-func userFakeSBResumeSpin(ready *atomic.Int32, stop *atomic.Bool, sink *atomic.Uint64) uint64 {
-	v := spinDepth2(ready, stop, sink)
-	runtime.KeepAlive(sink)
-	return v + 1
-}
-
-//go:noinline
-func userPlainSBSpinControl(ready *atomic.Int32, stop *atomic.Bool, sink *atomic.Uint64) uint64 {
-	v := spinDepth2(ready, stop, sink)
-	runtime.KeepAlive(sink)
-	return v + 1
-}
-
-func currentGoroutineID() uint64 {
-	var buf [128]byte
-	n := runtime.Stack(buf[:], false)
-	s := string(buf[:n])
-	const pfx = "goroutine "
-	if !strings.HasPrefix(s, pfx) {
-		return 0
-	}
-	rest := s[len(pfx):]
-	sp := strings.IndexByte(rest, ' ')
-	if sp <= 0 {
-		return 0
-	}
-	id, err := strconv.ParseUint(rest[:sp], 10, 64)
-	if err != nil {
-		return 0
-	}
-	return id
-}
-
-func extractGoidBlock(dump string, goid uint64) (string, bool) {
-	hdr := fmt.Sprintf("goroutine %d [", goid)
-	idx := strings.Index(dump, hdr)
-	if idx < 0 {
-		return "", false
-	}
-	block := dump[idx:]
-	if sep := strings.Index(block, "\n\n"); sep >= 0 {
-		block = block[:sep]
-	}
-	return block, true
-}
-
-func captureOtherMSpinDepth(useFake bool) int {
-	prev := runtime.GOMAXPROCS(2)
-	defer runtime.GOMAXPROCS(prev)
-
-	release := make(chan struct{})
-	var ready atomic.Int32
-	var stop atomic.Bool
-	var sink atomic.Uint64
-	goidCh := make(chan uint64, 1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		goidCh <- currentGoroutineID()
-		<-release
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		if useFake {
-			_ = userFakeSBResumeSpin(&ready, &stop, &sink)
-		} else {
-			_ = userPlainSBSpinControl(&ready, &stop, &sink)
-		}
-	}()
-	goid := <-goidCh
-
-	buf := make([]byte, 65536)
-	parkedFrames := -1
-	for tries := 0; tries < 2000; tries++ {
-		n := runtime.Stack(buf, true)
-		if blk, ok := extractGoidBlock(string(buf[:n]), goid); ok && strings.Contains(blk, "[chan receive") {
-			parkedFrames = countFramesInBlock(blk)
-			break
-		}
-		runtime.Gosched()
-	}
-	if parkedFrames < 1 {
-		panic(fmt.Sprintf("failed to observe parked worker goroutine %d", goid))
-	}
-
-	close(release)
-	for ready.Load() == 0 {
-		runtime.Gosched()
-	}
-
-	n := runtime.Stack(buf, true)
-	blk, ok := extractGoidBlock(string(buf[:n]), goid)
-	stop.Store(true)
-	<-done
-	if !ok {
-		panic(fmt.Sprintf("live worker goroutine %d missing from Stack(true)", goid))
-	}
-	liveFrames := countFramesInBlock(blk)
-	if liveFrames < parkedFrames+2 {
-		panic(fmt.Sprintf("live STW stack did not advance past parked state: live=%d parked=%d\n%s", liveFrames, parkedFrames, blk))
-	}
-	if !strings.Contains(blk, "unknown()") {
-		wantName := "userPlainSBSpinControl"
-		if useFake {
-			wantName = "UserFakeSpin"
-		}
-		if !strings.Contains(blk, wantName) || !strings.Contains(blk, "spinUntilStop") {
-			panic(fmt.Sprintf("symbolized live STW block missing %q or spinUntilStop:\n%s", wantName, blk))
-		}
-	}
-	return liveFrames
-}
-
-func testUserFakeSBResumePreserved() {
-	var cPlain, sPlain, cFake, sFake int
-	_ = userPlainSBControl(&cPlain, &sPlain)
-	_ = userFakeSBResume(&cFake, &sFake)
-	if cFake != cPlain {
-		panic(fmt.Sprintf("unmarked main.UserFake$sb$resume Callers=%d != plain=%d", cFake, cPlain))
-	}
-	if sFake != sPlain {
-		panic(fmt.Sprintf("unmarked main.UserFake$sb$resume Stack(false)=%d != plain=%d", sFake, sPlain))
-	}
-	if (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64") {
-		otherPlain := captureOtherMSpinDepth(false)
-		otherFake := captureOtherMSpinDepth(true)
-		if otherFake != otherPlain {
-			panic(fmt.Sprintf("unmarked main.UserFakeSpin$sb$resume Stack(true)=%d != plain=%d", otherFake, otherPlain))
-		}
-	}
-}
-
 func main() {
 	testIndirectClobberLeafFaults()
-	testUserFakeResumeUnwindIsOpaque()
-	testUserFakeSBResumePreserved()
 	fmt.Println("FAULT_PROVENANCE_OK")
 }
 `)
+
+	wantBoundSyms := []string{
+		"main.framedAfterCallEarlyRetFault",
+		"main.framedSwitchAfterCallFault",
+		"main.framedLargeFrameAfterCallFault",
+		"main.framedRecursiveAfterCallFault",
+		"main.leafPureNoCallSameSig",
+		"main.recursiveLeafDispatch",
+	}
 
 	type modeCase struct {
 		name      string
@@ -680,22 +597,16 @@ func main() {
 		{name: "O2_stripped_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
 	}
 	if runtime.GOOS == "darwin" && spec.IsDarwin() {
-		var ltoLDFlags []string
-		if cp := be.ClangPath(); cp != "" {
-			libLTO := filepath.Join(filepath.Dir(filepath.Dir(cp)), "lib", "libLTO.dylib")
-			if _, err := os.Stat(libLTO); err == nil {
-				ltoLDFlags = []string{fmt.Sprintf("-extldflags=%q", "-Wl,-lto_library,"+libLTO)}
-			}
-		}
 		cases = append(cases, modeCase{
 			name:      "O2_thinlto",
 			opt:       build.OptO2,
 			pcln:      build.PCLNEmbedded,
 			lto:       "thin",
 			debugInfo: true,
-			ldFlags:   ltoLDFlags,
+			ldFlags:   darwinThinLTOLDFlags(be.ClangPath()),
 		})
 	}
+	refSizes := make(map[build.OptLevel]map[string]uint64)
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -724,9 +635,53 @@ func main() {
 				verifyLinuxELFEHFrameFDE(t, res.OutputPath, "main.leafFirstInsnFault")
 				verifyLinuxELFEHFrameFDE(t, res.OutputPath, "main.leafPureNoCallFault")
 			}
+			var symSizes map[string]uint64
+			isStripped := slices.Contains(tc.ldFlags, "-s")
+			if !isStripped && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
+				symSizes = readBinaryFuncSizes(t, res.OutputPath, wantBoundSyms)
+				if tc.lto == "" && refSizes[tc.opt] == nil {
+					refSizes[tc.opt] = symSizes
+				}
+			} else if isStripped {
+				symSizes = refSizes[tc.opt]
+			}
 			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
-			if strings.TrimSpace(gotOut) != "FAULT_PROVENANCE_OK" || gotErr != "" {
-				t.Fatalf("%s: stdout=%q stderr=%q, want FAULT_PROVENANCE_OK", tc.name, gotOut, gotErr)
+			if gotErr != "" {
+				t.Fatalf("%s: unexpected stderr=%q stdout=%q", tc.name, gotErr, gotOut)
+			}
+			lines := strings.Split(strings.TrimSpace(gotOut), "\n")
+			if len(lines) == 0 || lines[len(lines)-1] != "FAULT_PROVENANCE_OK" {
+				t.Fatalf("%s: stdout=%q missing FAULT_PROVENANCE_OK", tc.name, gotOut)
+			}
+			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+				checked := 0
+				for _, line := range lines[:len(lines)-1] {
+					if !strings.HasPrefix(line, "FRAMED_OFF ") {
+						continue
+					}
+					parts := strings.Fields(line)
+					if len(parts) != 3 {
+						t.Fatalf("%s: malformed FRAMED_OFF line %q", tc.name, line)
+					}
+					sym := parts[1]
+					off, perr := strconv.ParseUint(parts[2], 16, 64)
+					if perr != nil {
+						t.Fatalf("%s: parse offset %q: %v", tc.name, line, perr)
+					}
+					sz := symSizes[sym]
+					if sz == 0 {
+						t.Fatalf("%s: missing binary symbol size for %s (sizes=%v)", tc.name, sym, symSizes)
+					}
+					// Note: on arm64 a fault on the last instruction pushes faultPC+4 == sz,
+					// so allow off <= sz (strictly < sz for non-last insns, <= sz if fault is final insn).
+					if off == 0 || off > sz {
+						t.Fatalf("%s: %s fault offset %#x outside emitted function size %#x", tc.name, sym, off, sz)
+					}
+					checked++
+				}
+				if checked != len(wantBoundSyms) {
+					t.Fatalf("%s: verified %d/%d FRAMED_OFF bounds in stdout:\n%s", tc.name, checked, len(wantBoundSyms), gotOut)
+				}
 			}
 		})
 	}

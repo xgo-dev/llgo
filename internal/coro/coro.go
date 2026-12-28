@@ -262,6 +262,9 @@ func (fl *FrameLayout) PtrSlots() []FrameSlot {
 // ResumeSym returns the package-private symbol name of the lowered resume function.
 func (fl *FrameLayout) ResumeSym() string { return fl.resumeSym }
 
+// IsSingleBody reports whether this function uses single-body lowering.
+func (fl *FrameLayout) IsSingleBody() bool { return fl.isSingleBody }
+
 // FrameTypeID returns the GoIR struct TypeID generated for this frame inside the lowered Package.
 func (fl *FrameLayout) FrameTypeID() goir.TypeID { return fl.frameTypeID }
 

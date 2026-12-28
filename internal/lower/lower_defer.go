@@ -511,7 +511,7 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 // and direct completion into *retOut (zeroing unnamed results while copying any
 // named result slots preserved in the coroutine frame).
 func (fl *funcLowerer) emitResumeRecoverReturn(bRecRet ssa.BlockID) error {
-	origSym := trimResumeSuffix(fl.goFn.Sym())
+	origSym, meta, hasMeta := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym())
 	origFn := fl.pl.pkg.Func(origSym)
 	var retSz int64
 	var offsets []int64
@@ -520,7 +520,6 @@ func (fl *funcLowerer) emitResumeRecoverReturn(bRecRet ssa.BlockID) error {
 		origSig = origFn.Sig()
 		retSz, offsets = goir.MultiResultLayout(origSig)
 	}
-	meta, hasMeta := fl.pl.pkg.CoroFrameMeta(origSym)
 
 	szVal := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, retSz, "")
 	wrap := fl.lirFn.AddValue(bRecRet, lir.OpCall, fl.tl.ptrT, 0, "runtime.rtWrapRecoveredSuspend",

@@ -637,7 +637,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpRecover:
 		sym := "runtime.gorecover"
-		if isDeferThunkSym(fl.goFn.Sym()) || isDeferChainWrapSym(fl.goFn.Sym()) {
+		if fl.goFn.IsWrapper() && (isDeferThunkSym(fl.goFn.Sym()) || isDeferChainWrapSym(fl.goFn.Sym())) {
 			sym = "runtime.gorecoverDefer"
 		}
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ifaceHdrT, 0, sym)

@@ -29,6 +29,18 @@ const (
 	singleBodyMaxHotLoopSites = 3
 )
 
+// applySingleBodyLayout checks whether fn should use single-body lowering and,
+// when selected, marks plan.layout as single-body with its "$sb$resume" symbol.
+// Shared by read-only FrameAnalyzer.Analyze and LowerInto for exact parity.
+func applySingleBodyLayout(pkg *goir.Package, fn goir.Func, plan *funcPlan) bool {
+	if !shouldUseSingleBody(pkg, fn, plan) {
+		return false
+	}
+	plan.layout.isSingleBody = true
+	plan.layout.resumeSym = fn.Sym() + SingleBodyResumeSymSuffix
+	return true
+}
+
 func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan) bool {
 	if work == nil || plan == nil || plan.layout == nil || len(plan.sites) == 0 {
 		return false

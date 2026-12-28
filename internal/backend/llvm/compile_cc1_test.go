@@ -6,6 +6,7 @@ import (
 	"debug/macho"
 	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -142,18 +143,18 @@ func TestDirectCC1MatchesClangDriverByteForByteAndCachesOnDisk(t *testing.T) {
 
 			// Probe synchronously and store so compileArtifact takes the direct -cc1 path.
 			if tc.opts.EmitObject {
-				tmpl := b.probeCC1Template(baseArgs, false)
+				tmpl := b.probeCC1Template(baseArgs, false, false)
 				if !tmpl.Valid {
 					t.Fatalf("probeCC1Template(obj) failed for %s", tc.name)
 				}
-				b.storeCC1Template(cc1CacheKey(baseArgs, false), tmpl)
+				b.storeCC1Template(cc1CacheKey(baseArgs, false, false), tmpl)
 			}
 			if tc.opts.EmitBitcode {
-				tmpl := b.probeCC1Template(baseArgs, true)
+				tmpl := b.probeCC1Template(baseArgs, true, tc.opts.LTOThin)
 				if !tmpl.Valid {
 					t.Fatalf("probeCC1Template(bc) failed for %s", tc.name)
 				}
-				b.storeCC1Template(cc1CacheKey(baseArgs, true), tmpl)
+				b.storeCC1Template(cc1CacheKey(baseArgs, true, tc.opts.LTOThin), tmpl)
 			}
 
 			outCC1, err := b.CompileCGU(cgu, tc.opts)
@@ -165,7 +166,7 @@ func TestDirectCC1MatchesClangDriverByteForByteAndCachesOnDisk(t *testing.T) {
 			outDir := t.TempDir()
 			if tc.opts.EmitObject {
 				drvObjPath := filepath.Join(outDir, "drv.o")
-				if err := b.runCommand(b.clangPath, driverArgsForArtifact(baseArgs, false, drvObjPath), irText); err != nil {
+				if err := b.runCommand(b.clangPath, driverArgsForArtifact(baseArgs, false, false, drvObjPath), irText); err != nil {
 					t.Fatalf("driver obj compile: %v", err)
 				}
 				drvObj, err := os.ReadFile(drvObjPath)
@@ -178,7 +179,7 @@ func TestDirectCC1MatchesClangDriverByteForByteAndCachesOnDisk(t *testing.T) {
 			}
 			if tc.opts.EmitBitcode {
 				drvBCPath := filepath.Join(outDir, "drv.bc")
-				if err := b.runCommand(b.clangPath, driverArgsForArtifact(baseArgs, true, drvBCPath), irText); err != nil {
+				if err := b.runCommand(b.clangPath, driverArgsForArtifact(baseArgs, true, tc.opts.LTOThin, drvBCPath), irText); err != nil {
 					t.Fatalf("driver bc compile: %v", err)
 				}
 				drvBC, err := os.ReadFile(drvBCPath)
@@ -246,7 +247,7 @@ func TestDirectCC1MatchesClangDriverByteForByteAndCachesOnDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := cc1CacheKey(baseArgs, false)
+	key := cc1CacheKey(baseArgs, false, false)
 	b2.storeCC1Template(key, cc1Template{
 		Exe:         "/nonexistent/missing-cc1-bin",
 		Args:        []string{"-cc1", "-o", cc1OutSentinel, "-x", "ir", "-"},
@@ -269,7 +270,7 @@ func TestDirectCC1MatchesClangDriverByteForByteAndCachesOnDisk(t *testing.T) {
 		tempDir:      tmpDir,
 	}
 	defer bApple.Close()
-	if tmpl, ok := bApple.lookupOrProbeCC1(baseArgs, false); !ok || !tmpl.Valid {
+	if tmpl, ok := bApple.lookupOrProbeCC1(baseArgs, false, false); !ok || !tmpl.Valid {
 		t.Fatalf("expected synchronous probe to succeed, got ok=%v tmpl=%+v", ok, tmpl)
 	}
 }
@@ -579,5 +580,94 @@ func TestDisableShrinkWrapClangArgsAndDarwinArm64Object(t *testing.T) {
 	}
 	if wOff, _ := inspectObj(outOff.Object); isArm64FrameStore(wOff) {
 		t.Fatalf("negative control: expected DisableShrinkWrap=false to shrink-wrap past entry, got stp %#08x", wOff)
+	}
+}
+
+func TestUWTableAsyncAndThinLTOBitcodeSummary(t *testing.T) {
+	// 1. AttrUWTableAsync emits uwtable(async) (never uwtable(sync)) on DWARF-EH
+	//    and Windows targets.
+	cgu := lir.NewCGU("example.com/uwasync", 8)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/uwasync.Load",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrNoInline | lir.AttrPreserveFP | lir.AttrUWTableAsync,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	b0 := fn.AddBlock()
+	p0 := fn.AddValue(b0, lir.OpParam, i64T, 0, "x")
+	fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{p0}, nil)
+
+	for _, tgt := range [][2]string{{"linux", "arm64"}, {"linux", "amd64"}, {"darwin", "arm64"}, {"windows", "amd64"}} {
+		spec, err := target.Resolve(tgt[0], tgt[1], "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ir, err := EmitIR(cgu, backend.Options{Target: spec})
+		if err != nil {
+			t.Fatalf("%v EmitIR: %v", tgt, err)
+		}
+		if !strings.Contains(ir, "uwtable(async)") || strings.Contains(ir, "uwtable(sync)") {
+			t.Fatalf("%v expected uwtable(async) without uwtable(sync):\n%s", tgt, ir)
+		}
+	}
+
+	// 2. ThinLTO bitcode args & actual ThinLTO module summary emission.
+	thinArgs := driverArgsForArtifact([]string{"-x", "ir", "-O2"}, true, true, "out.bc")
+	if !slices.Contains(thinArgs, "-flto=thin") || slices.Contains(thinArgs, "-emit-llvm") {
+		t.Fatalf("driverArgsForArtifact(thin) = %v, want -flto=thin without -emit-llvm", thinArgs)
+	}
+	fullArgs := driverArgsForArtifact([]string{"-x", "ir", "-O2"}, true, false, "out.bc")
+	if !slices.Contains(fullArgs, "-emit-llvm") || slices.Contains(fullArgs, "-flto=thin") {
+		t.Fatalf("driverArgsForArtifact(full) = %v, want -emit-llvm without -flto=thin", fullArgs)
+	}
+	if cc1CacheKey([]string{"-O2"}, true, true) == cc1CacheKey([]string{"-O2"}, true, false) {
+		t.Fatal("cc1CacheKey must distinguish thin vs full bitcode")
+	}
+
+	b, err := New(Config{})
+	if err != nil || b.ClangPath() == "" || !b.SupportsIR21Clang() {
+		return
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outThin, err := b.CompileCGU(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2, EmitBitcode: true, LTOThin: true})
+	if err != nil {
+		t.Fatalf("CompileCGU(LTOThin=true): %v", err)
+	}
+	outFull, err := b.CompileCGU(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2, EmitBitcode: true, LTOThin: false})
+	if err != nil {
+		t.Fatalf("CompileCGU(LTOThin=false): %v", err)
+	}
+	if len(outThin.Bitcode) < 4 || len(outFull.Bitcode) < 4 {
+		t.Fatalf("empty bitcode: thin=%d full=%d", len(outThin.Bitcode), len(outFull.Bitcode))
+	}
+	disBin, err := exec.LookPath("llvm-dis")
+	if err != nil {
+		disBin = filepath.Join(filepath.Dir(b.ClangPath()), "llvm-dis")
+		if _, stErr := os.Stat(disBin); stErr != nil {
+			return
+		}
+	}
+	disText := func(bc []byte) string {
+		t.Helper()
+		cmd := exec.Command(disBin, "-", "-o", "-")
+		cmd.Stdin = bytes.NewReader(bc)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("llvm-dis: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	thinDis := disText(outThin.Bitcode)
+	fullDis := disText(outFull.Bitcode)
+	if !strings.Contains(thinDis, "^0 = module:") {
+		t.Fatalf("LTOThin=true bitcode missing ThinLTO module summary (^0 = module:)")
+	}
+	if strings.Contains(fullDis, "^0 = module:") {
+		t.Fatalf("LTOThin=false bitcode unexpectedly contains ThinLTO module summary")
 	}
 }

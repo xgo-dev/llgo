@@ -351,15 +351,30 @@ func effectiveLinkerLTOMode(cfg build.Config, ltoEnabled bool) linker.LTOMode {
 	return toLinkerLTOMode(cfg.LTO)
 }
 
-func nativeDisableShrinkWrapFlags(srcPath string, disable bool) []string {
-	if !disable {
+// shouldForceNativeNoLTO reports whether native C/C++ companion objects must
+// append -fno-lto (overriding any -flto in Spec.CFlags/CGO_CFLAGS) so Darwin
+// c-archive builds with DisableShrinkWrap ship native Mach-O objects rather
+// than bitcode.
+func shouldForceNativeNoLTO(cfg build.Config, disableShrinkWrap bool) bool {
+	return disableShrinkWrap && cfg.Mode == build.ModeCArchive
+}
+
+func nativeDisableShrinkWrapFlags(srcPath string, disableShrinkWrap, forceNoLTO bool) []string {
+	if !disableShrinkWrap && !forceNoLTO {
 		return nil
 	}
 	ext := strings.ToLower(filepath.Ext(srcPath))
 	if ext == ".s" {
 		return nil
 	}
-	return []string{"-mllvm", "-enable-shrink-wrap=false"}
+	var flags []string
+	if forceNoLTO {
+		flags = append(flags, "-fno-lto")
+	}
+	if disableShrinkWrap {
+		flags = append(flags, "-mllvm", "-enable-shrink-wrap=false")
+	}
+	return flags
 }
 
 func mixCodegenDisableShrinkWrap(base [32]byte, disable bool) [32]byte {
@@ -367,6 +382,14 @@ func mixCodegenDisableShrinkWrap(base [32]byte, disable bool) [32]byte {
 		return base
 	}
 	return deriveDiskKey("llgo-no-shrink-wrap-v1", base)
+}
+
+func mixNativeShrinkWrapAndNoLTO(base [32]byte, disableShrinkWrap, forceNoLTO bool) [32]byte {
+	key := mixCodegenDisableShrinkWrap(base, disableShrinkWrap)
+	if forceNoLTO {
+		key = deriveDiskKey("llgo-native-no-lto-v1", key)
+	}
+	return key
 }
 
 func pkgBackendOptions(base backend.Options, cfg build.Config, prep *preparedBuild, pkgPath string) (backend.Options, error) {

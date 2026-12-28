@@ -1,0 +1,413 @@
+package irgate_test
+
+import (
+	"context"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo/build"
+)
+
+// TestE2E_EHLinknameProvenanceAndCoroOwner verifies positive compiler
+// provenance across all 6 modes (-O0/-O2 x default / -pclntab=none /
+// -pclntab=none -ldflags="-s -w") plus Darwin -O2 -lto=thin:
+//  1. Unmarked //go:linkname "main.UserFake$resumeUnwind", "main.Fake$expr",
+//     and "main.Fake.helperIndirectRecover$expr" remain opaque (indirect
+//     recover() returns nil, while genuine compiler-synthesized method-expr
+//     `defer (ExprRecv).Rec(r)` recovers normally).
+//  2. A suspending //go:linkname "main.F$sb" (whose dual-body resume is
+//     "main.F$sb$resume") preserves exact owner metadata (OrigSym="main.F$sb",
+//     IsSingleBody=false), returning recovered named results intact and
+//     keeping "main.F$sb$resume" visible in stack traces.
+//  3. Unmarked "main.UserFake$sb$resume" / "main.UserFakeSpin$sb$resume" are
+//     preserved identically to normal functions in Callers, Stack(false), and
+//     live cross-M STW Stack(true).
+func TestE2E_EHLinknameProvenanceAndCoroOwner(t *testing.T) {
+	t.Parallel()
+	spec, be := requireNativeToolchain(t)
+	drv := newTestDriver(t, be, sharedE2ECache(t))
+
+	modDir := t.TempDir()
+	writeTestFile(t, modDir, "go.mod", "module example.com/ehlinkprov\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"fmt"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+	_ "unsafe"
+)
+
+//go:noinline
+func helperIndirectRecover() any {
+	return recover()
+}
+
+//go:linkname userFakeResumeUnwind main.UserFake$resumeUnwind
+//go:noinline
+func userFakeResumeUnwind(out *any) {
+	*out = helperIndirectRecover()
+}
+
+//go:linkname userFakeExpr main.Fake$expr
+//go:noinline
+func userFakeExpr(out *any) {
+	*out = helperIndirectRecover()
+}
+
+//go:linkname userFakeExprMatch main.Fake.helperIndirectRecover$expr
+//go:noinline
+func userFakeExprMatch(out *any) {
+	*out = helperIndirectRecover()
+}
+
+type exprRecv struct{ got *any }
+
+//go:noinline
+func (e exprRecv) Rec() {
+	*e.got = recover()
+}
+
+func testOpaqueFakeWrappersAndRealExpr() {
+	checkOpaque := func(label string, fn func(*any)) {
+		var innerGot any = "sentinel"
+		var outerGot any
+		func() {
+			defer func() { outerGot = recover() }()
+			func() {
+				defer fn(&innerGot)
+				panic("must-propagate-" + label)
+			}()
+		}()
+		if innerGot != nil {
+			panic(fmt.Sprintf("%s leaked recover=%v, want nil", label, innerGot))
+		}
+		if outerGot != "must-propagate-"+label {
+			panic(fmt.Sprintf("%s outer recover got %v, want must-propagate-%s", label, outerGot, label))
+		}
+	}
+	checkOpaque("resumeUnwind", userFakeResumeUnwind)
+	checkOpaque("fakeExpr", userFakeExpr)
+	checkOpaque("fakeExprMatch", userFakeExprMatch)
+
+	// Positive control: genuine compiler-synthesized method-expression wrapper
+	// carries goir.PolicyWrapper and MUST allow direct recover().
+	var realGot any
+	func() {
+		defer (exprRecv).Rec(exprRecv{got: &realGot})
+		panic("real-expr-ok")
+	}()
+	if realGot != "real-expr-ok" {
+		panic(fmt.Sprintf("real method-expression defer recover got %v, want real-expr-ok", realGot))
+	}
+}
+
+//go:linkname userSuspendingDollarSB main.F$sb
+//go:noinline
+func userSuspendingDollarSB(delta int, callersOut *int) (out int, tag string) {
+	out = 42
+	tag = "kept-named"
+	defer func() {
+		_ = recover()
+	}()
+	time.Sleep(2 * time.Millisecond)
+	out += delta
+	var pcs [32]uintptr
+	*callersOut = runtime.Callers(1, pcs[:])
+	panic("boom-in-F$sb")
+}
+
+//go:noinline
+func userSuspendingPlainControl(delta int, callersOut *int) (out int, tag string) {
+	out = 42
+	tag = "kept-named"
+	defer func() {
+		_ = recover()
+	}()
+	time.Sleep(2 * time.Millisecond)
+	out += delta
+	var pcs [32]uintptr
+	*callersOut = runtime.Callers(1, pcs[:])
+	panic("boom-in-plain")
+}
+
+func testSuspendingDollarSBNamedRecover() {
+	var plainN, gotN int
+	plainOut, plainTag := userSuspendingPlainControl(10, &plainN)
+	gotOut, gotTag := userSuspendingDollarSB(10, &gotN)
+	if plainOut != 52 || plainTag != "kept-named" {
+		panic(fmt.Sprintf("plain control recovered named results = (%d, %q), want (52, \"kept-named\")", plainOut, plainTag))
+	}
+	if gotOut != 52 || gotTag != "kept-named" {
+		panic(fmt.Sprintf("main.F$sb recovered named results = (%d, %q), want (52, \"kept-named\")", gotOut, gotTag))
+	}
+	if gotN != plainN {
+		panic(fmt.Sprintf("main.F$sb$resume wrongly skipped in Callers: got=%d != plain=%d", gotN, plainN))
+	}
+}
+
+//go:noinline
+func captureCallerAndSelfStack(callersOut *int, stackFramesOut *int) int {
+	var pcs [64]uintptr
+	*callersOut = runtime.Callers(1, pcs[:])
+	buf := make([]byte, 16384)
+	n := runtime.Stack(buf, false)
+	*stackFramesOut = countFramesInBlock(string(buf[:n]))
+	return *callersOut + 1
+}
+
+func countFramesInBlock(block string) int {
+	cnt := 0
+	for _, line := range strings.Split(block, "\n") {
+		if strings.HasPrefix(line, "created by ") {
+			break
+		}
+		if strings.HasPrefix(line, "\t") {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+//go:linkname userFakeSBResume main.UserFake$sb$resume
+//go:noinline
+func userFakeSBResume(callersOut, stackFramesOut *int) int {
+	n := captureCallerAndSelfStack(callersOut, stackFramesOut)
+	runtime.KeepAlive(callersOut)
+	return n + 1
+}
+
+//go:noinline
+func userPlainSBControl(callersOut, stackFramesOut *int) int {
+	n := captureCallerAndSelfStack(callersOut, stackFramesOut)
+	runtime.KeepAlive(callersOut)
+	return n + 1
+}
+
+//go:noinline
+func spinUntilStop(ready *atomic.Int32, stop *atomic.Bool, sink *atomic.Uint64) uint64 {
+	ready.Store(1)
+	var acc uint64
+	for !stop.Load() {
+		acc = acc*31 + 1
+	}
+	sink.Store(acc)
+	return acc
+}
+
+//go:noinline
+func spinDepth1(ready *atomic.Int32, stop *atomic.Bool, sink *atomic.Uint64) uint64 {
+	v := spinUntilStop(ready, stop, sink)
+	runtime.KeepAlive(sink)
+	return v + 1
+}
+
+//go:noinline
+func spinDepth2(ready *atomic.Int32, stop *atomic.Bool, sink *atomic.Uint64) uint64 {
+	v := spinDepth1(ready, stop, sink)
+	runtime.KeepAlive(sink)
+	return v + 1
+}
+
+//go:linkname userFakeSBResumeSpin main.UserFakeSpin$sb$resume
+//go:noinline
+func userFakeSBResumeSpin(ready *atomic.Int32, stop *atomic.Bool, sink *atomic.Uint64) uint64 {
+	v := spinDepth2(ready, stop, sink)
+	runtime.KeepAlive(sink)
+	return v + 1
+}
+
+//go:noinline
+func userPlainSBSpinControl(ready *atomic.Int32, stop *atomic.Bool, sink *atomic.Uint64) uint64 {
+	v := spinDepth2(ready, stop, sink)
+	runtime.KeepAlive(sink)
+	return v + 1
+}
+
+func currentGoroutineID() uint64 {
+	var buf [128]byte
+	n := runtime.Stack(buf[:], false)
+	s := string(buf[:n])
+	const pfx = "goroutine "
+	if !strings.HasPrefix(s, pfx) {
+		return 0
+	}
+	rest := s[len(pfx):]
+	sp := strings.IndexByte(rest, ' ')
+	if sp <= 0 {
+		return 0
+	}
+	id, err := strconv.ParseUint(rest[:sp], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
+
+func extractGoidBlock(dump string, goid uint64) (string, bool) {
+	hdr := fmt.Sprintf("goroutine %d [", goid)
+	idx := strings.Index(dump, hdr)
+	if idx < 0 {
+		return "", false
+	}
+	block := dump[idx:]
+	if sep := strings.Index(block, "\n\n"); sep >= 0 {
+		block = block[:sep]
+	}
+	return block, true
+}
+
+func captureOtherMSpinDepth(useFake bool) int {
+	prev := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prev)
+
+	release := make(chan struct{})
+	var ready atomic.Int32
+	var stop atomic.Bool
+	var sink atomic.Uint64
+	goidCh := make(chan uint64, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		goidCh <- currentGoroutineID()
+		<-release
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if useFake {
+			_ = userFakeSBResumeSpin(&ready, &stop, &sink)
+		} else {
+			_ = userPlainSBSpinControl(&ready, &stop, &sink)
+		}
+	}()
+	goid := <-goidCh
+
+	buf := make([]byte, 65536)
+	parkedFrames := -1
+	for tries := 0; tries < 2000; tries++ {
+		n := runtime.Stack(buf, true)
+		if blk, ok := extractGoidBlock(string(buf[:n]), goid); ok && strings.Contains(blk, "[chan receive") {
+			parkedFrames = countFramesInBlock(blk)
+			break
+		}
+		runtime.Gosched()
+	}
+	if parkedFrames < 1 {
+		panic(fmt.Sprintf("failed to observe parked worker goroutine %d", goid))
+	}
+
+	close(release)
+	for ready.Load() == 0 {
+		runtime.Gosched()
+	}
+
+	n := runtime.Stack(buf, true)
+	blk, ok := extractGoidBlock(string(buf[:n]), goid)
+	stop.Store(true)
+	<-done
+	if !ok {
+		panic(fmt.Sprintf("live worker goroutine %d missing from Stack(true)", goid))
+	}
+	liveFrames := countFramesInBlock(blk)
+	if liveFrames < parkedFrames+2 {
+		panic(fmt.Sprintf("live STW stack did not advance past parked state: live=%d parked=%d\n%s", liveFrames, parkedFrames, blk))
+	}
+	if !strings.Contains(blk, "unknown()") {
+		wantName := "userPlainSBSpinControl"
+		if useFake {
+			wantName = "UserFakeSpin"
+		}
+		if !strings.Contains(blk, wantName) || !strings.Contains(blk, "spinUntilStop") {
+			panic(fmt.Sprintf("symbolized live STW block missing %q or spinUntilStop:\n%s", wantName, blk))
+		}
+	}
+	return liveFrames
+}
+
+func testUserFakeSBResumePreserved() {
+	var cPlain, sPlain, cFake, sFake int
+	_ = userPlainSBControl(&cPlain, &sPlain)
+	_ = userFakeSBResume(&cFake, &sFake)
+	if cFake != cPlain {
+		panic(fmt.Sprintf("unmarked main.UserFake$sb$resume Callers=%d != plain=%d", cFake, cPlain))
+	}
+	if sFake != sPlain {
+		panic(fmt.Sprintf("unmarked main.UserFake$sb$resume Stack(false)=%d != plain=%d", sFake, sPlain))
+	}
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64") {
+		otherPlain := captureOtherMSpinDepth(false)
+		otherFake := captureOtherMSpinDepth(true)
+		if otherFake != otherPlain {
+			panic(fmt.Sprintf("unmarked main.UserFakeSpin$sb$resume Stack(true)=%d != plain=%d", otherFake, otherPlain))
+		}
+	}
+}
+
+func main() {
+	testOpaqueFakeWrappersAndRealExpr()
+	testSuspendingDollarSBNamedRecover()
+	testUserFakeSBResumePreserved()
+	fmt.Println("LINKNAME_PROVENANCE_OK")
+}
+`)
+
+	type modeCase struct {
+		name      string
+		opt       build.OptLevel
+		pcln      build.PCLNMode
+		lto       string
+		debugInfo bool
+		ldFlags   []string
+	}
+	cases := []modeCase{
+		{name: "O0_default", opt: build.OptO0, pcln: build.PCLNEmbedded, debugInfo: true},
+		{name: "O0_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: true},
+		{name: "O0_stripped_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
+		{name: "O2_default", opt: build.OptO2, pcln: build.PCLNEmbedded, debugInfo: true},
+		{name: "O2_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: true},
+		{name: "O2_stripped_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
+	}
+	if runtime.GOOS == "darwin" && spec.IsDarwin() {
+		cases = append(cases, modeCase{
+			name:      "O2_thinlto",
+			opt:       build.OptO2,
+			pcln:      build.PCLNEmbedded,
+			lto:       "thin",
+			debugInfo: true,
+			ldFlags:   darwinThinLTOLDFlags(be.ClangPath()),
+		})
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			outBin := filepath.Join(t.TempDir(), "eh_linkprov_"+tc.name)
+			if spec.IsWindows() {
+				outBin += ".exe"
+			}
+			res, err := drv.Build(context.Background(), build.Config{
+				Dir:        modDir,
+				OutputPath: outBin,
+				Target:     spec,
+				Mode:       build.ModeExe,
+				OptLevel:   tc.opt,
+				GCProfile:  "precise",
+				CoroMode:   "stackless",
+				PCLNMode:   tc.pcln,
+				LTO:        tc.lto,
+				DebugInfo:  tc.debugInfo,
+				LDFlags:    tc.ldFlags,
+			}, ".")
+			if err != nil {
+				t.Fatalf("Build(%s): %v", tc.name, err)
+			}
+			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
+			if strings.TrimSpace(gotOut) != "LINKNAME_PROVENANCE_OK" || gotErr != "" {
+				t.Fatalf("%s: stdout=%q stderr=%q, want LINKNAME_PROVENANCE_OK", tc.name, gotOut, gotErr)
+			}
+		})
+	}
+}
