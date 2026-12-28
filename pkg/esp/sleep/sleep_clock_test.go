@@ -114,3 +114,109 @@ func TestClockTreeUpdateTimeout(t *testing.T) {
 		t.Fatalf("update pulsed %d times, want 1", r.updates)
 	}
 }
+
+// orderedRegs records every register write in order in front of fakeRegs so
+// tests can pin the sequence of accesses, not just the final word values.
+type orderedRegs struct {
+	*fakeRegs
+	writes []uintptr
+}
+
+func (r *orderedRegs) write(addr uintptr, v uint32) {
+	r.writes = append(r.writes, addr)
+	r.fakeRegs.write(addr, v)
+}
+
+// fakeMspi is a scripted mspiSpeedSync: it records when the CPU clock switch
+// asked it to enter and leave the low speed mode.
+type fakeMspi struct {
+	log    *[]string
+	slowed bool
+}
+
+func (m *fakeMspi) enterLowSpeed(reg regAccess) {
+	*m.log = append(*m.log, "mspi-enter")
+	m.slowed = true
+}
+
+func (m *fakeMspi) exitLowSpeed(reg regAccess) {
+	*m.log = append(*m.log, "mspi-exit")
+	m.slowed = false
+}
+
+// logRegs appends a marker for every access so a test can interleave register
+// accesses and mspiSpeedSync calls in one ordered log.
+type logRegs struct {
+	regAccess
+	log *[]string
+}
+
+func (r logRegs) write(addr uintptr, v uint32) {
+	*r.log = append(*r.log, "write")
+	r.regAccess.write(addr, v)
+}
+
+// TestClockTreeMspiSyncOrder pins the MSPI speed-mode sync around the CPU
+// clock park: the sync lowers the PSRAM speed before the tree is switched to
+// the XTAL, and restores it only after the saved tree is committed (the IDF
+// esp_clk_utils_mspi_speed_mode_sync_{before,after}_cpu_freq_switching order).
+func TestClockTreeMspiSyncOrder(t *testing.T) {
+	r := newFakeRegs(regUpdate)
+	load320MHz(r)
+	tree := testClockTree(regUpdate)
+	var log []string
+	m := &fakeMspi{log: &log}
+	tree.mspi = m
+	reg := logRegs{regAccess: r, log: &log}
+
+	sel, div := tree.saveAndPark(reg)
+	if !m.slowed {
+		t.Fatal("saveAndPark did not run the MSPI low-speed sync")
+	}
+	// The sync entry is the first event, followed by the park's five tree
+	// writes (select + four dividers) and its update pulse.
+	if len(log) != 7 || log[0] != "mspi-enter" {
+		t.Fatalf("park events = %v, want mspi-enter before the 5 tree writes and the update pulse", log)
+	}
+	for i := 1; i < len(log); i++ {
+		if log[i] != "write" {
+			t.Fatalf("park event %d = %q, want a register write", i, log[i])
+		}
+	}
+
+	log = log[:0]
+	tree.restore(reg, sel, div)
+	if m.slowed {
+		t.Fatal("restore did not undo the MSPI low-speed sync")
+	}
+	// The restore writes the select and four dividers (5) plus the update
+	// pulse (1), then asks the sync to raise the speed again.
+	if len(log) != 7 || log[len(log)-1] != "mspi-exit" {
+		t.Fatalf("restore events = %v, want 6 writes then mspi-exit", log)
+	}
+	for i := 0; i < len(log)-1; i++ {
+		if log[i] != "write" {
+			t.Fatalf("restore event %d = %q, want a register write", i, log[i])
+		}
+	}
+	if r.words[regSel] != 1 || r.words[regMemDiv] != 1 {
+		t.Fatalf("restore lost the saved tree after the sync: sel=%d mem=%d",
+			r.words[regSel], r.words[regMemDiv])
+	}
+}
+
+// TestClockTreeNoMspiSync keeps the nil-sync path: a tree without an MSPI
+// speed mode still parks and restores exactly as before.
+func TestClockTreeNoMspiSync(t *testing.T) {
+	r := newFakeRegs(regUpdate)
+	load320MHz(r)
+	tree := testClockTree(regUpdate)
+	sel, div := tree.saveAndPark(r)
+	if r.words[regSel]&tree.selMask != 0 || sel != 1 || div != [4]uint32{0, 1, 2, 1} {
+		t.Fatalf("nil-sync park changed the tree: sel=%#x div=%v", r.words[regSel], div)
+	}
+	tree.restore(r, sel, div)
+	if r.words[regSel] != 1 || r.words[regSysDiv] != 2 {
+		t.Fatalf("nil-sync restore = sel %d sys %d", r.words[regSel], r.words[regSysDiv])
+	}
+}
