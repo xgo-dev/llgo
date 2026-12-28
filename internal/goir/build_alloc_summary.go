@@ -383,21 +383,60 @@ func typeMayHoldPointer(p *Package, t Type, depth int) bool {
 	}
 }
 
-// computeNoUnsafeParamMask returns a bitmask of pointer parameters of f that
-// are provably never subjected to unsafe.Pointer/uintptr conversion, pointer
-// arithmetic (OpPtrAdd), foreign/indirect/unknown calls, or non-local storage.
-// Only parameters with their bit set may rely on scalar-field non-aliasing
-// (e.g. inc(&s.n) not tainting sibling pointer fields of s).
+func callResultMayHoldPointer(p *Package, t Type) bool {
+	if !t.Valid() {
+		return true
+	}
+	if t.IsTuple() {
+		for i := range t.NumTupleElems() {
+			et := t.TupleElem(i)
+			if !et.Valid() || et.Kind() == TypeMem || et.Kind() == TypeVoid {
+				continue
+			}
+			if typeMayHoldPointer(p, et, 0) {
+				return true
+			}
+		}
+		return false
+	}
+	if t.Kind() == TypeMem || t.Kind() == TypeVoid {
+		return false
+	}
+	return typeMayHoldPointer(p, t, 0)
+}
+
+// computeNoUnsafeParamMask returns a bitmask of scalar-pointer parameters of f
+// proven by a strict fail-closed allowlist to never undergo unsafe/uintptr
+// conversion, pointer arithmetic, address-taken local-slot aliasing, unknown
+// calls (including internal/abi.NoEscape), aggregate/pointer extraction leaks,
+// or escape. Any unrecognized op or compromised local slot clears the mask.
 func computeNoUnsafeParamMask(p *Package, f Func, noUnsafeCallee map[string]uint64) uint64 {
-	nVals := f.NumValues()
-	nParams := min(f.Sig().NumParams(), 64)
-	if nParams == 0 || nVals == 0 {
+	sig := f.Sig()
+	nParams := min(sig.NumParams(), 64)
+	if nParams == 0 {
 		return 0
 	}
-	var safeMask uint64
+	// Fast pre-check on parameter types before allocating per-value slices.
+	var candidateMask uint64
+	for idx := range nParams {
+		pt := sig.Param(idx)
+		if pt.Valid() && pt.Kind() == TypePointer && !typeMayHoldPointer(p, pt.Elem(), 0) {
+			candidateMask |= uint64(1) << idx
+		}
+	}
+	if candidateMask == 0 {
+		return 0
+	}
+	nVals := f.NumValues()
+	if nVals == 0 {
+		return 0
+	}
+
+	safeMask := candidateMask
 	paramTaint := make([]uint64, nVals)
 	localRoot := make([]ssa.ValueID, nVals)
-	slotTaint := make(map[ssa.ValueID]uint64)
+	slotTaint := make([]uint64, nVals)
+	badSlot := make([]bool, nVals)
 
 	for bi := range f.NumBlocks() {
 		blk := f.BlockAt(bi)
@@ -406,10 +445,11 @@ func computeNoUnsafeParamMask(p *Package, f Func, noUnsafeCallee map[string]uint
 			v := f.Value(vid)
 			switch v.Op() {
 			case OpParam:
-				if idx := int(v.AuxInt()); idx >= 0 && idx < nParams && v.Type().Kind() == TypePointer {
+				if idx := int(v.AuxInt()); idx >= 0 && idx < nParams {
 					bit := uint64(1) << idx
-					safeMask |= bit
-					paramTaint[vid] = bit
+					if candidateMask&bit != 0 {
+						paramTaint[vid] = bit
+					}
 				}
 			case OpSelectN:
 				if v.AuxInt() == 0 && v.Arg(0).Op() == OpAlloc {
@@ -418,20 +458,38 @@ func computeNoUnsafeParamMask(p *Package, f Func, noUnsafeCallee map[string]uint
 			}
 		}
 	}
-	if safeMask == 0 {
-		return 0
-	}
-
-	valMask := func(id ssa.ValueID) uint64 {
-		m := paramTaint[id]
-		if r := localRoot[id]; r != ssa.NoValue {
-			m |= slotTaint[r]
-		}
-		return m
-	}
 
 	for {
 		changed := false
+		failParam := func(m uint64) {
+			if m != 0 && safeMask&m != 0 {
+				safeMask &^= m
+				changed = true
+			}
+		}
+		compromiseSlot := func(id ssa.ValueID) {
+			if r := localRoot[id]; r != ssa.NoValue {
+				if !badSlot[r] {
+					badSlot[r] = true
+					changed = true
+				}
+				failParam(slotTaint[r])
+			}
+		}
+		taintVal := func(vid ssa.ValueID, m uint64) {
+			if m & ^paramTaint[vid] != 0 {
+				paramTaint[vid] |= m
+				changed = true
+			}
+		}
+		failAllArgs := func(v Value) {
+			for k := range v.NumArgs() {
+				a := v.ArgID(k)
+				failParam(paramTaint[a])
+				compromiseSlot(a)
+			}
+		}
+
 		for bi := range f.NumBlocks() {
 			blk := f.BlockAt(bi)
 			for vi := range blk.NumValues() {
@@ -441,116 +499,123 @@ func computeNoUnsafeParamMask(p *Package, f Func, noUnsafeCallee map[string]uint
 				case OpParam, OpInitMem, OpAlloc, OpConstNil, OpConstZero,
 					OpConstInt, OpConstFloat, OpConstString, OpUndef, OpGlobalAddr, OpFuncAddr, OpClosureEnv:
 					continue
-				case OpNilCheck, OpFieldAddr, OpIndexAddr:
+				case OpNilCheck:
 					if v.NumArgs() > 0 {
 						a0 := v.ArgID(0)
-						if m := paramTaint[a0]; m & ^paramTaint[vid] != 0 {
-							paramTaint[vid] |= m
-							changed = true
-						}
-						if r := localRoot[a0]; r != ssa.NoValue && localRoot[vid] == ssa.NoValue {
-							localRoot[vid] = r
-							changed = true
-						}
+						compromiseSlot(a0)
+						taintVal(vid, paramTaint[a0])
+					}
+					for k := 1; k < v.NumArgs(); k++ {
+						a := v.ArgID(k)
+						failParam(paramTaint[a])
+						compromiseSlot(a)
 					}
 				case OpCmpEQ, OpCmpNE:
-					// Equality checks against nil/pointers do not perform pointer arithmetic.
+					if typeMayHoldPointer(p, v.Type(), 0) {
+						failAllArgs(v)
+						continue
+					}
+					for k := range v.NumArgs() {
+						compromiseSlot(v.ArgID(k))
+					}
 				case OpLoad:
-					if v.NumArgs() > 0 {
-						if r := localRoot[v.ArgID(0)]; r != ssa.NoValue {
-							if m := slotTaint[r]; m & ^paramTaint[vid] != 0 {
-								paramTaint[vid] |= m
-								changed = true
-							}
+					if v.NumArgs() == 0 {
+						continue
+					}
+					a0 := v.ArgID(0)
+					if r := localRoot[a0]; r != ssa.NoValue {
+						if badSlot[r] {
+							failParam(slotTaint[r])
 						}
+						taintVal(vid, slotTaint[r])
+					} else if typeMayHoldPointer(p, v.Type(), 0) {
+						// Loading a pointer or pointer-bearing aggregate through a
+						// non-local/parameter pointer fails closed on that param.
+						failParam(paramTaint[a0])
+						taintVal(vid, paramTaint[a0])
 					}
 				case OpStore:
-					if v.NumArgs() >= 2 {
-						dst := v.ArgID(0)
-						valM := valMask(v.ArgID(1))
-						if valM != 0 {
-							if r := localRoot[dst]; r != ssa.NoValue {
-								if valM & ^slotTaint[r] != 0 {
-									slotTaint[r] |= valM
-									changed = true
-								}
-							} else if safeMask&valM != 0 {
-								safeMask &^= valM
+					if v.NumArgs() < 2 {
+						failAllArgs(v)
+						continue
+					}
+					dst := v.ArgID(0)
+					val := v.ArgID(1)
+					if localRoot[val] != ssa.NoValue {
+						// Taking and storing a local slot's address compromises it.
+						compromiseSlot(val)
+						compromiseSlot(dst)
+						failParam(paramTaint[dst] | paramTaint[val])
+						continue
+					}
+					if r := localRoot[dst]; r != ssa.NoValue {
+						if m := paramTaint[val]; m != 0 {
+							if badSlot[r] {
+								failParam(m)
+							} else if m & ^slotTaint[r] != 0 {
+								slotTaint[r] |= m
 								changed = true
 							}
 						}
+						continue
 					}
+					// Writing a plain untainted non-pointer scalar into *p is allowed.
+					if !typeMayHoldPointer(p, f.Value(val).Type(), 0) && paramTaint[val] == 0 {
+						continue
+					}
+					failParam(paramTaint[dst] | paramTaint[val])
 				case OpPhi:
-					var m uint64
 					for k := range v.NumArgs() {
-						m |= paramTaint[v.ArgID(k)]
-					}
-					if m & ^paramTaint[vid] != 0 {
-						paramTaint[vid] |= m
-						changed = true
+						a := v.ArgID(k)
+						compromiseSlot(a)
+						taintVal(vid, paramTaint[a])
 					}
 				case OpMakeTuple:
-					var m uint64
 					for k := range v.NumArgs() {
-						m |= valMask(v.ArgID(k))
-					}
-					if m & ^paramTaint[vid] != 0 {
-						paramTaint[vid] |= m
-						changed = true
+						a := v.ArgID(k)
+						compromiseSlot(a)
+						taintVal(vid, paramTaint[a])
 					}
 				case OpSelectN:
 					if v.IsMemory() || v.NumArgs() == 0 {
 						continue
 					}
 					src := v.Arg(0)
-					if src.Op() == OpMakeTuple {
-						if idx := int(v.AuxInt()); idx >= 0 && idx < src.NumArgs() {
-							a := src.ArgID(idx)
-							if m := valMask(a); m & ^paramTaint[vid] != 0 {
-								paramTaint[vid] |= m
-								changed = true
-							}
-						}
-					}
-				case OpCall:
-					sym := v.SymName()
-					if sym == "internal/abi.NoEscape" || isReadOnlyNoEscapeDecl(sym) {
+					if src.Op() == OpAlloc && v.AuxInt() == 0 {
 						continue
 					}
-					calleeSafe, ok := noUnsafeCallee[sym]
-					for k := range v.NumArgs() {
-						m := valMask(v.ArgID(k))
-						if m == 0 {
+					compromiseSlot(src.ID())
+					if src.Op() == OpMakeTuple {
+						if idx := int(v.AuxInt()); idx >= 0 && idx < src.NumArgs() {
+							taintVal(vid, paramTaint[src.ArgID(idx)])
 							continue
 						}
-						if !ok || k >= 64 || calleeSafe&(1<<k) == 0 {
-							if safeMask&m != 0 {
-								safeMask &^= m
-								changed = true
+					}
+					taintVal(vid, paramTaint[src.ID()])
+				case OpCall:
+					// Strict allowlist: never exempt internal/abi.NoEscape or
+					// unknown/external callees, never allow calls returning
+					// pointers to take tainted params, and compromise any
+					// local slot passed by address.
+					calleeSafe, ok := noUnsafeCallee[v.SymName()]
+					hasPtrRet := callResultMayHoldPointer(p, v.Type())
+					for k := range v.NumArgs() {
+						a := v.ArgID(k)
+						compromiseSlot(a)
+						if m := paramTaint[a]; m != 0 {
+							if !ok || hasPtrRet || k >= 64 || calleeSafe&(1<<k) == 0 {
+								failParam(m)
 							}
 						}
 					}
 				default:
-					// Any OpConvert (e.g. unsafe.Pointer/uintptr), OpPtrAdd,
-					// OpIntrinsic, OpForeignCall, OpCallIndirect, OpIfaceCall,
-					// OpMemCopy, etc. conservatively clears safeMask for any
-					// parameter reaching its operands.
-					for k := range v.NumArgs() {
-						if m := valMask(v.ArgID(k)); m != 0 && safeMask&m != 0 {
-							safeMask &^= m
-							changed = true
-						}
-					}
+					failAllArgs(v)
 				}
 			}
-			if blk.Kind() == BlockRet || blk.Kind() == BlockExit {
-				for r := range blk.NumControls() {
-					if ctrl := blk.Control(r); int(ctrl) < nVals {
-						if m := valMask(ctrl); m != 0 && safeMask&m != 0 {
-							safeMask &^= m
-							changed = true
-						}
-					}
+			for r := range blk.NumControls() {
+				if ctrl := blk.Control(r); int(ctrl) < nVals {
+					failParam(paramTaint[ctrl])
+					compromiseSlot(ctrl)
 				}
 			}
 		}

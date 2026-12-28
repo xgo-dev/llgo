@@ -171,12 +171,29 @@ func incScalarField(p *int) {
 	*p++
 }
 
+//go:noinline
+func incScalarFieldWrap(p *int) {
+	if p != nil {
+		incScalarField(p)
+	}
+}
+
 func scalarFieldCallDoesNotTaintSiblingPtr() int {
 	var tmp *int
 	p := &tmp
 	s := mixedScalarPtrStruct{n: 1, ptr: &p}
 	incScalarField(&s.n)
 	x := 11
+	**s.ptr = &x
+	return s.n + *tmp
+}
+
+func scalarFieldWrapCallDoesNotTaintSiblingPtr() int {
+	var tmp *int
+	p := &tmp
+	s := mixedScalarPtrStruct{n: 1, ptr: &p}
+	incScalarFieldWrap(&s.n)
+	x := 12
 	**s.ptr = &x
 	return s.n + *tmp
 }
@@ -197,6 +214,102 @@ func unsafeScalarFieldCallMutatesSiblingPtr() int {
 	s := unsafeSiblingStruct{n: 1, p: &tmp}
 	mutateSiblingViaUnsafe(&s.n)
 	x := 17
+	*s.p = &x
+	return s.n + *tmp
+}
+
+//go:noinline
+func helperDerefPtrPtr(q **int) {
+	mutateSiblingViaUnsafe(*q)
+}
+
+//go:noinline
+func passLocalSlotAddrToHelper(p *int) {
+	lp := p
+	helperDerefPtrPtr(&lp)
+}
+
+func unsafeViaPtrToPtrHelper() int {
+	var tmp *int
+	s := unsafeSiblingStruct{n: 1, p: &tmp}
+	passLocalSlotAddrToHelper(&s.n)
+	x := 21
+	*s.p = &x
+	return s.n + *tmp
+}
+
+//go:noinline
+func twoLevelLocalSlotMutate(p *int) {
+	s1 := p
+	s2 := &s1
+	s3 := &s2
+	mutateSiblingViaUnsafe(**s3)
+}
+
+func unsafeViaTwoLevelLocalSlot() int {
+	var tmp *int
+	s := unsafeSiblingStruct{n: 1, p: &tmp}
+	twoLevelLocalSlotMutate(&s.n)
+	x := 22
+	*s.p = &x
+	return s.n + *tmp
+}
+
+//go:noinline
+func phiLocalSlotMutate(p *int, b bool) {
+	var a, c *int
+	dst := &a
+	if b {
+		dst = &c
+	}
+	*dst = p
+	mutateSiblingViaUnsafe(*dst)
+}
+
+func unsafeViaPhiLocalSlots(b bool) int {
+	var tmp *int
+	s := unsafeSiblingStruct{n: 1, p: &tmp}
+	phiLocalSlotMutate(&s.n, b)
+	x := 23
+	*s.p = &x
+	return s.n + *tmp
+}
+
+type ptrHolder struct {
+	p *int
+}
+
+//go:noinline
+func structCopySelectMutate(p *int) {
+	var b ptrHolder
+	b.p = p
+	q := b
+	mutateSiblingViaUnsafe(q.p)
+}
+
+func unsafeViaStructCopySelect() int {
+	var tmp *int
+	s := unsafeSiblingStruct{n: 1, p: &tmp}
+	structCopySelectMutate(&s.n)
+	x := 24
+	*s.p = &x
+	return s.n + *tmp
+}
+
+//go:linkname abiNoEscapePtr internal/abi.NoEscape
+func abiNoEscapePtr(p *int) *int
+
+//go:noinline
+func abiNoEscapeMutate(p *int) {
+	q := abiNoEscapePtr(p)
+	mutateSiblingViaUnsafe(q)
+}
+
+func unsafeViaABINoEscapeAlias() int {
+	var tmp *int
+	s := unsafeSiblingStruct{n: 1, p: &tmp}
+	abiNoEscapeMutate(&s.n)
+	x := 25
 	*s.p = &x
 	return s.n + *tmp
 }
@@ -224,7 +337,13 @@ func main() {
 	indirectAliasCallMutation(false)
 	_ = localStructFieldAddr()
 	_ = scalarFieldCallDoesNotTaintSiblingPtr()
+	_ = scalarFieldWrapCallDoesNotTaintSiblingPtr()
 	_ = unsafeScalarFieldCallMutatesSiblingPtr()
+	_ = unsafeViaPtrToPtrHelper()
+	_ = unsafeViaTwoLevelLocalSlot()
+	_ = unsafeViaPhiLocalSlots(false)
+	_ = unsafeViaStructCopySelect()
+	_ = unsafeViaABINoEscapeAlias()
 	_ = swappedLoopLocalPtrs()
 }
 `
@@ -244,6 +363,11 @@ func main() {
 		"main.callResultNonParamOrigin",
 		"main.indirectAliasCallMutation",
 		"main.unsafeScalarFieldCallMutatesSiblingPtr",
+		"main.unsafeViaPtrToPtrHelper",
+		"main.unsafeViaTwoLevelLocalSlot",
+		"main.unsafeViaPhiLocalSlots",
+		"main.unsafeViaStructCopySelect",
+		"main.unsafeViaABINoEscapeAlias",
 	} {
 		fs, ok := bySym[sym]
 		if !ok {
@@ -259,6 +383,7 @@ func main() {
 		"main.stackOnly",
 		"main.localStructFieldAddr",
 		"main.scalarFieldCallDoesNotTaintSiblingPtr",
+		"main.scalarFieldWrapCallDoesNotTaintSiblingPtr",
 		"main.swappedLoopLocalPtrs",
 	} {
 		fs, ok := bySym[sym]

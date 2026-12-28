@@ -272,6 +272,12 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 		v2TailEnd   = uint32(0x1b40)
 		v2TailUI    = uint32(0x3900)
 		v2TailRFOff = uint32(0x4140)
+
+		// Dedicated v2 UNWIND_INFO with 40-byte UWOP_ALLOC_SMALL + exact 7-byte epilogue add rsp, 40; jmp r8 (41 FF E0)
+		v2TailR8Start = uint32(0x1c00)
+		v2TailR8End   = uint32(0x1c40)
+		v2TailR8UI    = uint32(0x3a00)
+		v2TailR8RFOff = uint32(0x4160)
 	)
 
 	// Primary body + epilogues + jumps:
@@ -400,20 +406,26 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 	// Corrupt jump target UNWIND_INFO (ver=3)
 	img[badTgtUI+0] = 0x03
 
-	// v2 UNWIND_INFO with declared UWOP_EPILOG ending in bare jmp rax (FF E0)
-	// and a second declared epilogue ending in 41 FF E0 (jmp r8).
+	// v2 UNWIND_INFO with declared 9-byte UWOP_EPILOG matching ALLOC_LARGE 0x200:
 	// [v2TailEnd-9, v2TailEnd): add rsp, 0x200 (48 81 C4 00 02 00 00); jmp rax (FF E0)
 	copy(img[v2TailEnd-9:], []byte{0x48, 0x81, 0xC4, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xE0})
-	// [v2TailEnd-0x20, v2TailEnd-0x20+9): add rsp, 40 (48 83 C4 28); jmp r8 (41 FF E0)
-	copy(img[v2TailEnd-0x20:], []byte{0x48, 0x83, 0xC4, 0x28, 0x41, 0xFF, 0xE0})
 	img[v2TailUI+0] = 0x02 // ver=2
 	img[v2TailUI+1] = 0x08
-	img[v2TailUI+2] = 4 // 2 UWOP_EPILOG + 2 ALLOC_LARGE
+	img[v2TailUI+2] = 3 // 1 UWOP_EPILOG + 2 ALLOC_LARGE
 	img[v2TailUI+3] = 0x00
-	binary.LittleEndian.PutUint16(img[v2TailUI+4:], uint16(9)|(6<<8)|(1<<12))    // UWOP_EPILOG size=9, end=1
-	binary.LittleEndian.PutUint16(img[v2TailUI+6:], uint16(0x20)|(6<<8)|(0<<12)) // UWOP_EPILOG offFromEnd=0x20
-	binary.LittleEndian.PutUint16(img[v2TailUI+8:], uint16(4)|(1<<8)|(0<<12))    // ALLOC_LARGE 0x200
-	binary.LittleEndian.PutUint16(img[v2TailUI+10:], 64)
+	binary.LittleEndian.PutUint16(img[v2TailUI+4:], uint16(9)|(6<<8)|(1<<12)) // UWOP_EPILOG size=9, end=1
+	binary.LittleEndian.PutUint16(img[v2TailUI+6:], uint16(4)|(1<<8)|(0<<12)) // ALLOC_LARGE 0x200
+	binary.LittleEndian.PutUint16(img[v2TailUI+8:], 64)
+
+	// Dedicated v2 UNWIND_INFO with 40-byte ALLOC_SMALL and exact 7-byte epilogue:
+	// [v2TailR8End-7, v2TailR8End): add rsp, 40 (48 83 C4 28); jmp r8 (41 FF E0)
+	copy(img[v2TailR8End-7:], []byte{0x48, 0x83, 0xC4, 0x28, 0x41, 0xFF, 0xE0})
+	img[v2TailR8UI+0] = 0x02 // ver=2
+	img[v2TailR8UI+1] = 0x04
+	img[v2TailR8UI+2] = 2 // 1 UWOP_EPILOG + 1 ALLOC_SMALL
+	img[v2TailR8UI+3] = 0x00
+	binary.LittleEndian.PutUint16(img[v2TailR8UI+4:], uint16(7)|(6<<8)|(1<<12)) // UWOP_EPILOG size=7, end=1
+	binary.LittleEndian.PutUint16(img[v2TailR8UI+6:], uint16(4)|(2<<8)|(4<<12)) // ALLOC_SMALL (4*8+8 = 40)
 
 	primRF := putRF(img, primRFOff, primStart, primEnd, primUI)
 	childRF := putRF(img, childRFOff, childStart, childEnd, childUI)
@@ -426,6 +438,7 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 	rbxFPRF := putRF(img, rbxFPRFOff, rbxFPStart, rbxFPEnd, rbxFPUI)
 	badTgtRF := putRF(img, badTgtRFOff, badTgtStart, badTgtEnd, badTgtUI)
 	v2TailRF := putRF(img, v2TailRFOff, v2TailStart, v2TailEnd, v2TailUI)
+	v2TailR8RF := putRF(img, v2TailR8RFOff, v2TailR8Start, v2TailR8End, v2TailR8UI)
 
 	mockFns = []mockFnEntry{
 		{imgBase + uintptr(primStart), imgBase + uintptr(primEnd), primRF},
@@ -439,6 +452,7 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 		{imgBase + uintptr(rbxFPStart), imgBase + uintptr(rbxFPEnd), rbxFPRF},
 		{imgBase + uintptr(badTgtStart), imgBase + uintptr(badTgtEnd), badTgtRF},
 		{imgBase + uintptr(v2TailStart), imgBase + uintptr(v2TailEnd), v2TailRF},
+		{imgBase + uintptr(v2TailR8Start), imgBase + uintptr(v2TailR8End), v2TailR8RF},
 	}
 
 	run := func(regions []mockMemRegion, pc uintptr, rf *winRuntimeFunction, ctx winContext) (bool, []uintptr) {
@@ -521,7 +535,10 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 	if ok, _ := run(tinyStack, imgBase+uintptr(v2TailEnd-2), v2TailRF, ctxTop); !ok {
 		t.Fatal("v2 declared UWOP_EPILOG at jmp rax (FF E0) with only [RSP, RSP+8) mapped must succeed")
 	}
-	if ok, _ := run(tinyStack, imgBase+uintptr(v2TailEnd-0x20+4), v2TailRF, ctxTop); !ok {
+	if ok, _ := run(tinyStack, imgBase+uintptr(v2TailR8End-7), v2TailR8RF, winContext{rsp: 0x70000100}); !ok {
+		t.Fatal("v2 declared UWOP_EPILOG add rsp, 40; jmp r8 (41 FF E0) must succeed")
+	}
+	if ok, _ := run(tinyStack, imgBase+uintptr(v2TailR8End-3), v2TailR8RF, ctxTop); !ok {
 		t.Fatal("v2 declared UWOP_EPILOG at 41 FF E0 (jmp r8) with only [RSP, RSP+8) mapped must succeed")
 	}
 
