@@ -23,6 +23,26 @@ type rangeLivenessPlan struct {
 	demandEligible []bool
 	spDirect       map[ssa.ValueID][]uint64
 	spEsc          map[ssa.ValueID][]uint64
+	skipEntryZero  map[ssa.ValueID]bool
+}
+
+func (p *rangeLivenessPlan) pruneRedundantZeroSlots(sp *shadowPlan) {
+	if p == nil || len(p.skipEntryZero) == 0 || sp == nil {
+		return
+	}
+	filter := func(in []ssa.ValueID) []ssa.ValueID {
+		out := in[:0]
+		for _, s := range in {
+			if !p.skipEntryZero[s] {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	sp.entryZero = filter(sp.entryZero)
+	for i := range sp.regions {
+		sp.regions[i].zeroSlots = filter(sp.regions[i].zeroSlots)
+	}
 }
 
 func (p *rangeLivenessPlan) stateAt(sp ssa.ValueID, sr StackRange) rangeState {
@@ -322,6 +342,8 @@ func analyzeStackRangeLiveness(
 		directIn[bid] = make([]uint64, words)
 	}
 	spDirect := make(map[ssa.ValueID][]uint64, len(in.RootInput.Safepoints))
+	chanRecvKilled := make([]bool, numSlots)
+	fullOverwriteSeen := make([]bool, numSlots)
 	cur := make([]uint64, words)
 	spTmp := make([]uint64, words)
 
@@ -392,6 +414,7 @@ func analyzeStackRangeLiveness(
 			if isChanRecvOutCall(v) {
 				if k, ok := slotIdx[v.ArgID(1)]; ok {
 					bitsClear(cur, k)
+					chanRecvKilled[k] = true
 				}
 				for ai := range v.NumArgs() {
 					if ai == 1 {
@@ -409,6 +432,7 @@ func analyzeStackRangeLiveness(
 				if v.NumArgs() == 2 {
 					if k, ok := slotIdx[v.ArgID(0)]; ok && isFullOverwrite(v, v.ArgID(0), k) {
 						bitsClear(cur, k)
+						fullOverwriteSeen[k] = true
 					}
 					val := v.ArgID(1)
 					if int(val) < nVals && valSlots[val] != nil {
@@ -419,12 +443,14 @@ func analyzeStackRangeLiveness(
 				if v.NumArgs() == 3 {
 					if k, ok := slotIdx[v.ArgID(0)]; ok && isFullOverwrite(v, v.ArgID(0), k) {
 						bitsClear(cur, k)
+						fullOverwriteSeen[k] = true
 					}
 				}
 			case lir.OpMemcpy, lir.OpMemmove:
 				if v.NumArgs() == 3 {
 					if k, ok := slotIdx[v.ArgID(0)]; ok && isFullOverwrite(v, v.ArgID(0), k) {
 						bitsClear(cur, k)
+						fullOverwriteSeen[k] = true
 					}
 					for ai := 1; ai < 3; ai++ {
 						a := v.ArgID(ai)
@@ -584,10 +610,25 @@ func analyzeStackRangeLiveness(
 		runForwardBlock(bid, true)
 	}
 
+	// Any slot that has a full-size overwrite (OpStore/OpMemset/OpMemcpy/OpMemmove,
+	// not chan-recv out-param) and is dead at function entry (directIn[0] == 0)
+	// cannot be read, escaped, or observed live at any safepoint before every
+	// byte has been overwritten, so prologue entry zeroing is redundant.
+	var skipEntryZero map[ssa.ValueID]bool
+	for sIdx, sid := range slotIDs {
+		if fullOverwriteSeen[sIdx] && !chanRecvKilled[sIdx] && !bitsHas(directIn[0], sIdx) {
+			if skipEntryZero == nil {
+				skipEntryZero = make(map[ssa.ValueID]bool)
+			}
+			skipEntryZero[sid] = true
+		}
+	}
+
 	return &rangeLivenessPlan{
 		slotIdx:        slotIdx,
 		demandEligible: demandEligible,
 		spDirect:       spDirect,
 		spEsc:          spEsc,
+		skipEntryZero:  skipEntryZero,
 	}
 }

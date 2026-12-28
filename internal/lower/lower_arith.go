@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"strings"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -181,13 +183,9 @@ func (fl *funcLowerer) finishPanicBlock(bPanic ssa.BlockID, pCall ssa.ValueID, s
 	if fl.hasDefer {
 		fl.markSafepoint(pCall, nil)
 		bNorm := fl.lirFn.AddBlock()
-		bLPad := fl.lirFn.AddBlock()
+		bLPad := fl.getSharedDeferLPad()
 		fl.lirFn.SetBlock(bPanic, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
 		fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
-		ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		fl.routeUnwindToDeferDrain(bLPad, ex)
 	} else {
 		fl.lirFn.SetBlock(bPanic, lir.BlockUnreachable, nil, nil)
 	}
@@ -556,6 +554,9 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 
 	// Pointer <-> Pointer (same PhysPtr).
 	if srcPhys == fl.tl.ptrT && dstPhys == fl.tl.ptrT {
+		if isCoroFramePtrType(dstT) {
+			fl.noWBSet[src] = true
+		}
 		fl.valMap[v.ID()] = src
 		return nil
 	}
@@ -681,4 +682,18 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	}
 	fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpBitCast, dstPhys, 0, "", src)
 	return nil
+}
+
+// isCoroFramePtrType reports whether t is a pointer to an unmanaged coroutine
+// frame struct (*pkg.F$frame or *runtime.coroFrameHeader).
+func isCoroFramePtrType(t goir.Type) bool {
+	if !t.Valid() || t.Kind() != goir.TypePointer {
+		return false
+	}
+	elem := t.Elem()
+	if !elem.Valid() || elem.Kind() != goir.TypeStruct {
+		return false
+	}
+	name := elem.Name()
+	return strings.HasSuffix(name, "$frame") || name == "runtime.coroFrameHeader"
 }

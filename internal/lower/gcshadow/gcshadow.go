@@ -361,26 +361,31 @@ func Apply(
 		postPredSources[toOrig] = append(postPredSources[toOrig], phiPredSource{prePredIdx: 0})
 	}
 
-	// Dynamic NSlots packing: when no stack ranges follow the pointer slots and
-	// physSlots >= 5 (gcPushN), pack only the K live pointers into slots 0..K-1
-	// and update frame.nSlots = K, eliminating all per-safepoint dead-slot zeroing.
+	// Dynamic NSlots tracking: when no stack ranges follow the pointer slots and
+	// physSlots >= 5 (gcPushN), keep live roots pinned at their colored slots
+	// and track frame.nSlots = maxActiveSlot+1 via cross-block forward dataflow,
+	// avoiding prologue zeroing, trailing dead-slot zeroing, and cross-block
+	// redundant root/nSlots re-stores.
 	dynamicNSlots := needSlots && sp.maxRangeCount == 0 && physSlots >= 5
 	var slotInStates [][]shadowSlotState
-	if needSlots && !dynamicNSlots {
-		slotInStates = computeShadowSlotInStates(
-			preFn, rpo, sp.regionOf, sp.regions, &in, plan, physSlots, logicalBaseSlot, getExtractPaths,
+	var dynNSlotsIn []int32
+	var edgeSlotSyncs [][]slotSyncOp
+	if needSlots {
+		slotInStates, dynNSlotsIn, edgeSlotSyncs = computeShadowSlotsWithColdSyncs(
+			cgu, preFn, rpo, reachable, sp.regionOf, sp.regions, &in, plan, physSlots, logicalBaseSlot, getExtractPaths, dynamicNSlots,
 		)
 	}
 	var rangePlan *rangeLivenessPlan
 	var rangeInStates [][]rangeState
+	var edgeRangeSyncs [][]rangeSyncOp
 	if needShadow && sp.maxRangeCount > 0 {
 		rangePlan = analyzeStackRangeLiveness(cgu, preFn, rpo, reachable, &in, activeRanges)
-		rangeInStates = initRegionRangePlans(preFn, rpo, &in, &sp, rangePlan)
+		rangePlan.pruneRedundantZeroSlots(&sp)
+		rangeInStates, edgeRangeSyncs = initRegionRangePlans(preFn, rpo, reachable, &in, &sp, rangePlan)
 	}
 	shadowEmit := newShadowFrameEmitter(
-		cgu, preFn, postFn, types, sfLayout, valMap,
-		physSlots, activeRanges, logicalBaseSlot, getExtractPaths,
-		dynamicNSlots, slotInStates, rangePlan, rangeInStates, sp.maxRangeCount,
+		cgu, preFn, postFn, types, sfLayout, valMap, physSlots, activeRanges, logicalBaseSlot, getExtractPaths,
+		dynamicNSlots, slotInStates, dynNSlotsIn, rangePlan, rangeInStates, sp.maxRangeCount, edgeSlotSyncs, edgeRangeSyncs,
 	)
 
 	var preheaderByEdge map[blockEdge]int
@@ -690,6 +695,9 @@ func Apply(
 				postFn.SetBlock(tr.bPop, lir.BlockPlain, nil, []ssa.BlockID{newBlk[tr.origSucc]})
 			}
 		} else {
+			if curReg != nil && ob.Kind() == lir.BlockPlain {
+				shadowEmit.emitEdgeSyncs(curBlk, origBID)
+			}
 			var preheaders []struct {
 				regIdx   int
 				origSucc ssa.BlockID

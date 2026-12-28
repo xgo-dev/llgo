@@ -22,7 +22,8 @@ type resumeEdge struct {
 type resumeNodeKind uint8
 
 const (
-	rnDispatch resumeNodeKind = iota
+	rnEntry resumeNodeKind = iota
+	rnDispatch
 	rnDefault
 	rnChildDone
 	rnSeg
@@ -44,6 +45,8 @@ type resumeNode struct {
 
 type resumeGraph struct {
 	nodes        []*resumeNode
+	entryID      int // >= 0 only in single-body mode
+	entrySegID   int // >= 0 only in single-body mode
 	dispatchID   int
 	defaultID    int // -1 when nSites == 1
 	childDoneIDs []int
@@ -91,6 +94,9 @@ type resumeEmitter struct {
 
 	nodeReachesSafepoint []bool
 	sharedResusp         *sharedResuspCollector
+	singleBody           bool
+	sbSave               *singleBodySaveCollector
+	namedResCellSlots    map[ssa.ValueID]ssa.ValueID
 }
 
 func (e *resumeEmitter) getGlobalRemat(origID ssa.ValueID) (ssa.ValueID, bool, error) {
@@ -278,92 +284,8 @@ func buildResumeFunc(
 		}
 	}
 
-	// Share a single transient small (<= 64B) pointer-free stack retSlot buffer
-	// across distinct small pointer-free used return types (eliminating per-type
-	// OpAllocs and pre-drive BlockSwitches across scalar results). Keep typed
-	// per-type OpAllocs whenever a result type contains pointers (so GC scanning
-	// stays accurate even if transient-slot elision does not apply) or exceeds
-	// 64B (for ShadowFrame.Ranges + OpMemZero), and pass nil retOut for void and
-	// discarded suspend sites (so leaf resumes such as leafChanSendResume never
-	// write into a shared buffer).
-	siteRetSlotPtr := make([]ssa.ValueID, nSites)
-	siteRetSlotType := make([]goir.TypeID, nSites)
-	siteRetSlotAllocType := make([]goir.TypeID, nSites)
-
-	u64TID := h.findOrAddBasic(goir.TypeUint64)
-	u64Align := work.Type(u64TID).Align()
-	isSmallScalarUsed := make([]bool, nSites)
-	var (
-		maxSmallSize    int64
-		singleSmallTID  goir.TypeID
-		multiSmallTypes bool
-	)
-	for si := range nSites {
-		s := &plan.sites[si]
-		if len(s.resultTypes) == 0 || !s.resultsUsed {
-			continue
-		}
-		var slotTID goir.TypeID
-		if len(s.resultTypes) == 1 {
-			slotTID = s.resultTypes[0]
-		} else {
-			slotTID = h.multiRetStructType(s.resultTypes)
-		}
-		siteRetSlotType[si] = slotTID
-		st := work.Type(slotTID)
-		if !st.HasPointers() {
-			if sz := st.Size(); sz > 0 && sz <= CoroCursorMaxRetBytes && st.Align() <= u64Align {
-				isSmallScalarUsed[si] = true
-				if sz > maxSmallSize {
-					maxSmallSize = sz
-				}
-				if singleSmallTID == 0 {
-					singleSmallTID = slotTID
-				} else if !work.Type(singleSmallTID).Identical(st) {
-					multiSmallTypes = true
-				}
-			}
-		}
-	}
-
-	var (
-		smallBufPtr      ssa.ValueID
-		smallBufAllocTID goir.TypeID
-	)
-	if singleSmallTID != 0 {
-		if !multiSmallTypes {
-			smallBufAllocTID = singleSmallTID
-		} else {
-			nWords := (maxSmallSize + 7) / 8
-			smallBufAllocTID = work.AddArrayType(u64TID, nWords)
-		}
-		slotRes, mSlot := fb.Block(b0).AddMemOp(goir.OpAlloc, mCur, 0, 0, smallBufAllocTID, []goir.TypeID{h.ptrTo(smallBufAllocTID)})
-		mCur = mSlot.ID()
-		smallBufPtr = slotRes[0].ID()
-	}
-
-	retSlotByType := make(map[goir.TypeID]ssa.ValueID)
-	for si := range nSites {
-		s := &plan.sites[si]
-		if len(s.resultTypes) == 0 || !s.resultsUsed {
-			continue
-		}
-		if isSmallScalarUsed[si] {
-			siteRetSlotPtr[si] = smallBufPtr
-			siteRetSlotAllocType[si] = smallBufAllocTID
-			continue
-		}
-		slotTID := siteRetSlotType[si]
-		slotPtr, exists := retSlotByType[slotTID]
-		if !exists {
-			slotRes, mSlot := fb.Block(b0).AddMemOp(goir.OpAlloc, mCur, 0, 0, slotTID, []goir.TypeID{h.ptrTo(slotTID)})
-			mCur = mSlot.ID()
-			slotPtr = slotRes[0].ID()
-			retSlotByType[slotTID] = slotPtr
-		}
-		siteRetSlotPtr[si] = slotPtr
-		siteRetSlotAllocType[si] = slotTID
-	}
+	siteRetSlotPtr, siteRetSlotType, siteRetSlotAllocType, mAfterSlots := allocResumeRetSlots(work, fb, b0, mCur, plan, h)
+	mCur = mAfterSlots
 
 	var stateVal ssa.ValueID
 	if nSites > 1 {
@@ -381,55 +303,7 @@ func buildResumeFunc(
 	// ONCE before dispatching on frame.State to each site's reload/continuation.
 	// This avoids duplicating N invokes, N coroFreeFrame calls, and 2N safepoints
 	// across multi-site $resume state machines.
-	groupOfSite := make([]int, nSites)
-	var groupSlots []ssa.ValueID
-	groupIndex := make(map[ssa.ValueID]int)
-	for si := range nSites {
-		slot := siteRetSlotPtr[si]
-		gi, ok := groupIndex[slot]
-		if !ok {
-			gi = len(groupSlots)
-			groupIndex[slot] = gi
-			groupSlots = append(groupSlots, slot)
-		}
-		groupOfSite[si] = gi
-	}
-
-	var bDrive ssa.BlockID
-	var retSlotArg ssa.ValueID
-	if len(groupSlots) == 1 {
-		bDrive = b0
-		if groupSlots[0] == ssa.NoValue {
-			retSlotArg = fb.AddConstNil(b0, h.uptrTID)
-		} else {
-			retSlotArg = fb.Block(b0).AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, groupSlots[0]).ID()
-		}
-	} else {
-		bDrive = fb.AddBlock()
-		pickBlks := make([]ssa.BlockID, len(groupSlots))
-		pickArgs := make([]ssa.ValueID, len(groupSlots))
-		for gi, slot := range groupSlots {
-			pb := fb.AddBlock()
-			pickBlks[gi] = pb
-			if slot == ssa.NoValue {
-				pickArgs[gi] = fb.AddConstNil(pb, h.uptrTID)
-			} else {
-				pickArgs[gi] = fb.Block(pb).AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, slot).ID()
-			}
-		}
-		preCases := make([]goir.SwitchCase, nSites)
-		for si := range nSites {
-			preCases[si] = goir.SwitchCase{
-				Value:  int64(fl.Sites[si].StateID),
-				Target: pickBlks[groupOfSite[si]],
-			}
-		}
-		fb.SetBlock(b0, goir.Switch(stateVal, g.nodes[g.defaultID].fbBlock, preCases...))
-		for _, pb := range pickBlks {
-			fb.SetBlock(pb, goir.Plain(bDrive))
-		}
-		retSlotArg = fb.AddPhi(bDrive, h.uptrTID, pickArgs...)
-	}
+	bDrive, retSlotArg := emitRetSlotPreDriveSwitch(fb, b0, g, fl, stateVal, siteRetSlotPtr, h)
 
 	// Single hoisted child.ResumeFn(tls, child, retSlotArg) call + status check.
 	bd := fb.Block(bDrive)
@@ -693,6 +567,8 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 
 	return &resumeGraph{
 		nodes:        nodes,
+		entryID:      -1,
+		entrySegID:   -1,
 		dispatchID:   dispatchID,
 		defaultID:    defaultID,
 		childDoneIDs: childDoneIDs,

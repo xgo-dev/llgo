@@ -33,7 +33,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -185,28 +184,6 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	return nil
 }
 
-func isCoroFrameType(t goir.Type) bool {
-	if !t.Valid() {
-		return false
-	}
-	if t.Kind() == goir.TypeStruct && strings.HasSuffix(t.Name(), "$frame") {
-		return true
-	}
-	if t.Kind() == goir.TypePointer && t.Name() == "" {
-		elem := t.Elem()
-		return elem.Valid() && elem.Kind() == goir.TypeStruct && strings.HasSuffix(elem.Name(), "$frame")
-	}
-	return false
-}
-
-func isDataType(t goir.Type) bool {
-	if !t.Valid() || !t.IsComplete() || isCoroFrameType(t) {
-		return false
-	}
-	k := t.Kind()
-	return k != goir.TypeVoid && k != goir.TypeMem && k != goir.TypeTuple
-}
-
 func (e *emitter) symVis() lir.Visibility {
 	if e.opts.HideInternalSymbols {
 		return lir.VisHidden
@@ -355,19 +332,29 @@ func (e *emitter) typeKey(t goir.Type) string {
 
 func (e *emitter) typeSym(t goir.Type) string { return "rtti.type." + e.typeKey(t) }
 func (e *emitter) eqSym(t goir.Type) string {
-	if isRegularMemory(t) {
-		return "rtti.eq.mem" + strconv.FormatInt(t.Size(), 10)
+	if k := sharedAlgKey(t); k != "" {
+		return "rtti.eq." + k
 	}
 	return "rtti.eq." + e.typeKey(t)
 }
-func (e *emitter) hashSym(t goir.Type) string { return "rtti.hash." + e.typeKey(t) }
+func (e *emitter) hashSym(t goir.Type) string {
+	if k := sharedAlgKey(t); k != "" {
+		return "rtti.hash." + k
+	}
+	return "rtti.hash." + e.typeKey(t)
+}
 func (e *emitter) eqValSym(t goir.Type) string {
-	if isRegularMemory(t) {
-		return "rtti.eqval.mem" + strconv.FormatInt(t.Size(), 10)
+	if k := sharedAlgKey(t); k != "" {
+		return "rtti.eqval." + k
 	}
 	return "rtti.eqval." + e.typeKey(t)
 }
-func (e *emitter) hashValSym(t goir.Type) string { return "rtti.hashval." + e.typeKey(t) }
+func (e *emitter) hashValSym(t goir.Type) string {
+	if k := sharedAlgKey(t); k != "" {
+		return "rtti.hashval." + k
+	}
+	return "rtti.hashval." + e.typeKey(t)
+}
 
 func (e *emitter) ensureTypes() {
 	if e.hasTypes {

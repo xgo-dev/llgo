@@ -248,6 +248,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		return nil, fmt.Errorf("lower gcroots: %w", err)
 	}
 
+	// Synthesize shared 4-insn cold helper __llgo.coro.ensureFrame
+	// when any wide-frame single-body coroutine references it.
+	pl.emitCoroEnsureFrameHelper()
+
 	// Stage 6.4c: Attach external declarations with cold/noreturn or readonly/nounwind
 	// attributes for called runtime helpers so LLVM can shrink-wrap and hoist loads.
 	attachRuntimeDeclAttrs(cgu, pl)

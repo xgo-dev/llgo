@@ -25,14 +25,17 @@ func phiOrSingle(fb *goir.FuncBuilder, blk ssa.BlockID, tid goir.TypeID, vals []
 	return fb.AddPhi(blk, tid, vals...)
 }
 
-// sharedSuspCollector merges K >= 3 cold suspend blocks in pkg.F into ONE
-// shared bCommon block (hoisting OpCoroAllocFrame, header stores, optional
-// deferState promotion, spills, TLS publish, OpCoroSuspend, and undef Ret).
-// Caller gates construction on canUseSharedSuspendBlock(plan) so wide frames
-// with excessive dead-pointer zero-init traffic keep direct per-site spills.
+// sharedSuspCollector merges K >= 2 cold suspend blocks in pkg.F into ONE
+// shared bCommon block. When fullMerge is true (narrow/medium frames with >= 3
+// sites), OpCoroAllocFrame and all frame spills are hoisted into bCommon; when
+// fullMerge is false (wide frames with >= 2 sites), each edge allocates its
+// frame and spills its live values before jumping to ONE shared header+publish
+// +suspend+return epilogue in bCommon.
 type sharedSuspCollector struct {
 	bCommon           ssa.BlockID
+	fullMerge         bool
 	inMem             []ssa.ValueID
+	inFramePtr        []ssa.ValueID
 	inSuspSlot        []ssa.ValueID
 	inChild           []ssa.ValueID
 	inState           []ssa.ValueID
@@ -45,14 +48,17 @@ type sharedSuspCollector struct {
 	slotInVals        [][]ssa.ValueID
 }
 
-func newSharedSuspCollector(fb *goir.FuncBuilder, fn goir.Func, plan *funcPlan) *sharedSuspCollector {
+func newSharedSuspCollector(fb *goir.FuncBuilder, fn goir.Func, plan *funcPlan, fullMerge bool) *sharedSuspCollector {
 	nSlots := len(plan.layout.Slots)
 	c := &sharedSuspCollector{
 		bCommon:           fb.AddBlock(),
+		fullMerge:         fullMerge,
 		deferStateSlot:    -1,
 		deferStateOrigVal: plan.deferStateVal,
 		deferStateAllLive: true,
-		slotInVals:        make([][]ssa.ValueID, nSlots),
+	}
+	if fullMerge {
+		c.slotInVals = make([][]ssa.ValueID, nSlots)
 	}
 	if plan.deferStateVal != ssa.NoValue {
 		if dsSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
@@ -77,10 +83,74 @@ func (c *sharedSuspCollector) addEdge(
 	slotTIDs []goir.TypeID,
 	valMap []ssa.ValueID,
 ) error {
-	_ = framePtrTID
 	fl := plan.layout
 	site := &fl.Sites[si]
 	b := fb.Block(bEdge)
+
+	if !c.fullMerge {
+		allocRes, mAlloc := b.AddMemOp(goir.OpCoroAllocFrame, curMem, fl.Size, 0, 0, []goir.TypeID{framePtrTID})
+		m := mAlloc.ID()
+		framePtr := allocRes[0].ID()
+
+		var heapDeferState ssa.ValueID
+		hasDS := false
+		if c.deferStateSlot >= 0 {
+			for _, origV := range site.LiveAcross {
+				if origV == c.deferStateOrigVal {
+					hasDS = true
+					break
+				}
+			}
+			if hasDS && !plan.deferStateInline {
+				stOrig := fn.Value(c.deferStateOrigVal)
+				if stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc {
+					stTID := stOrig.Arg(0).AuxType()
+					stPtrTID := stOrig.TypeID()
+					stSz := h.pkg.Type(stTID).Size()
+					heapRes, mHeap := b.AddMemOp(goir.OpHeapAlloc, m, 0, 0, stTID, []goir.TypeID{stPtrTID})
+					if stTID != 0 && !h.pkg.Type(stTID).HasPointers() {
+						heapRes[0].Arg(0).AddFlags(goir.FlagNoScan)
+					}
+					heapDeferState = heapRes[0].ID()
+					_, mCopy := b.AddMemOp(goir.OpMemCopy, mHeap.ID(), stSz, 0, 0, nil, heapDeferState, valMap[c.deferStateOrigVal])
+					m = mCopy.ID()
+				}
+			}
+		}
+		var skipSpill func(ssa.ValueID) bool
+		if plan.deferStateInline {
+			skipSpill = func(origV ssa.ValueID) bool { return origV == plan.deferStateVal }
+		}
+		var err error
+		m, err = emitSpillAndZeroDead(h, fb, bEdge, m, framePtr, site, plan, slotTIDs, skipSpill, func(int32) bool { return true }, func(origV ssa.ValueID) (ssa.ValueID, error) {
+			if origV == plan.deferStateVal && heapDeferState != ssa.NoValue {
+				return heapDeferState, nil
+			}
+			if int(origV) >= len(valMap) || valMap[origV] == ssa.NoValue {
+				return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for live spill %s", fn.Sym(), origV)
+			}
+			return valMap[origV], nil
+		})
+		if err != nil {
+			return err
+		}
+		if c.deferStateSlot >= 0 && plan.deferStateInline {
+			if hasDS {
+				c.inDeferState = append(c.inDeferState, valMap[c.deferStateOrigVal])
+				c.deferStateAnyLive = true
+			} else {
+				c.inDeferState = append(c.inDeferState, fb.AddConstNil(bEdge, c.deferStatePtrTID))
+				c.deferStateAllLive = false
+			}
+		}
+		c.inMem = append(c.inMem, m)
+		c.inFramePtr = append(c.inFramePtr, framePtr)
+		c.inSuspSlot = append(c.inSuspSlot, suspSlot)
+		c.inChild = append(c.inChild, childVal)
+		c.inState = append(c.inState, fb.AddConstInt(bEdge, h.i32TID, int64(site.StateID)))
+		fb.SetBlock(bEdge, goir.Plain(c.bCommon))
+		return nil
+	}
 
 	c.inMem = append(c.inMem, curMem)
 	c.inSuspSlot = append(c.inSuspSlot, suspSlot)
@@ -162,21 +232,30 @@ func (c *sharedSuspCollector) finalize(
 	if c.deferStateSlot >= 0 && c.deferStateAnyLive {
 		deferStVal = phiOrSingle(fb, bCommon, c.deferStatePtrTID, c.inDeferState)
 	}
-	nSlots := len(fl.Slots)
-	slotVals := make([]ssa.ValueID, nSlots)
-	for slotIdx := range nSlots {
-		if slotIdx == c.deferStateSlot {
-			continue
+	var framePtr ssa.ValueID
+	if !c.fullMerge {
+		framePtr = phiOrSingle(fb, bCommon, framePtrTID, c.inFramePtr)
+	}
+	var slotVals []ssa.ValueID
+	if c.fullMerge {
+		nSlots := len(fl.Slots)
+		slotVals = make([]ssa.ValueID, nSlots)
+		for slotIdx := range nSlots {
+			if slotIdx == c.deferStateSlot {
+				continue
+			}
+			slotVals[slotIdx] = phiOrSingle(fb, bCommon, slotTIDs[slotIdx], c.slotInVals[slotIdx])
 		}
-		slotVals[slotIdx] = phiOrSingle(fb, bCommon, slotTIDs[slotIdx], c.slotInVals[slotIdx])
 	}
 
 	b := fb.Block(bCommon)
 
-	// 1. Single OpCoroAllocFrame with tls.suspFrame == childVal still GC-rooted.
-	allocRes, mAlloc := b.AddMemOp(goir.OpCoroAllocFrame, m, fl.Size, 0, 0, []goir.TypeID{framePtrTID})
-	m = mAlloc.ID()
-	framePtr := allocRes[0].ID()
+	// 1. Single OpCoroAllocFrame (in fullMerge mode) with tls.suspFrame == childVal still GC-rooted.
+	if c.fullMerge {
+		allocRes, mAlloc := b.AddMemOp(goir.OpCoroAllocFrame, m, fl.Size, 0, 0, []goir.TypeID{framePtrTID})
+		m = mAlloc.ID()
+		framePtr = allocRes[0].ID()
+	}
 
 	// 2. Initialize CoroFrameHeader: Child @0, Resume @ws, State @2*ws, Flags @2*ws+4.
 	childField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 0, 0, 0, framePtr)
@@ -244,12 +323,14 @@ func (c *sharedSuspCollector) finalize(
 		}
 	}
 
-	// 4. Spill every non-deferState frame slot ONCE.
-	for slotIdx := range len(fl.Slots) {
-		if slotIdx == c.deferStateSlot {
-			continue
+	// 4. Spill every non-deferState frame slot ONCE (in fullMerge mode).
+	if c.fullMerge {
+		for slotIdx := range len(fl.Slots) {
+			if slotIdx == c.deferStateSlot {
+				continue
+			}
+			m = emitStoreSlot(h, fb, curBlk, m, framePtr, slotIdx, slotTIDs[slotIdx], slotVals[slotIdx], slotCastNone)
 		}
-		m = emitStoreSlot(h, fb, curBlk, m, framePtr, slotIdx, slotTIDs[slotIdx], slotVals[slotIdx], slotCastNone)
 	}
 
 	// 5. Publish tls.suspFrame = frame STRICTLY AFTER frame.Child = childVal & spills.

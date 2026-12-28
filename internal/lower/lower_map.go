@@ -226,14 +226,8 @@ func (fl *funcLowerer) emitMapCall(
 			fl.markSafepoint(callID, keepAlives)
 		}
 		bNorm := fl.lirFn.AddBlock()
-		bLPad := fl.lirFn.AddBlock()
+		bLPad := fl.getSharedDeferLPad()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})
-
-		ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		fl.routeUnwindToDeferDrain(bLPad, ex)
-
 		fl.curBlk = bNorm
 	}
 	return callID
@@ -435,7 +429,17 @@ func (fl *funcLowerer) lowerMapAssign(v goir.Value) error {
 	valLIR := fl.getVal(valGo.ID())
 	valT := valGo.Type()
 	if valT.Size() > 0 {
-		fl.emitHeapStoreWithBarrier(elemPtr, valLIR, valT, max(valT.Align(), 1))
+		align := max(valT.Align(), 1)
+		if fl.freshSkipWB[v.ID()] {
+			if isLargeAggregate(valT) {
+				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", elemPtr, valLIR, sz)
+			} else {
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", elemPtr, valLIR)
+			}
+		} else {
+			fl.emitHeapStoreWithBarrier(elemPtr, valLIR, valT, align)
+		}
 	}
 	return nil
 }

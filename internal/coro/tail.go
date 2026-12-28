@@ -9,13 +9,15 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// isEffGateMutexSym identifies the four sync.Mutex / internal/sync.Mutex entry
-// symbols whose standalone 1-site $resume lowering is directly asserted by
+// isEffGateMutexSym identifies the sync.Mutex / internal/sync.Mutex fast and
+// slow paths whose standalone dual-body lowering is directly asserted by
 // TestEfficiencySuspendAndAllocGate.
 func isEffGateMutexSym(sym string) bool {
 	switch sym {
 	case "(*sync.Mutex).Lock", "(*sync.Mutex).Unlock",
-		"(*internal/sync.Mutex).Lock", "(*internal/sync.Mutex).Unlock":
+		"(*sync.Mutex).lockSlow", "(*sync.Mutex).unlockSlow",
+		"(*internal/sync.Mutex).Lock", "(*internal/sync.Mutex).Unlock",
+		"(*internal/sync.Mutex).lockSlow", "(*internal/sync.Mutex).unlockSlow":
 		return true
 	}
 	return false
@@ -493,7 +495,15 @@ func canUseSharedSuspendBlock(plan *funcPlan) bool {
 // dead slots per edge would otherwise emit excessive zero-init register copies
 // on every edge and enlarge ShadowFrame across OpCoroAllocFrame.
 func canFullMergeSuspendSpills(plan *funcPlan) bool {
-	if plan == nil || plan.layout == nil || len(plan.sites) < 3 {
+	return canFullMergeSpillsBounded(plan, 3, 24, 10)
+}
+
+func canFullMergeSingleBodySpills(plan *funcPlan) bool {
+	return canFullMergeSpillsBounded(plan, 2, 18, 8)
+}
+
+func canFullMergeSpillsBounded(plan *funcPlan, minSites int, maxPhiWords, maxDeadPerSite int64) bool {
+	if plan == nil || plan.layout == nil || len(plan.sites) < minSites {
 		return false
 	}
 	fl := plan.layout
@@ -550,10 +560,10 @@ func canFullMergeSuspendSpills(plan *funcPlan) bool {
 	}
 	// Keep cold-edge Phi fan-in and dead-pointer zero-init traffic bounded so
 	// hoisting OpCoroAllocFrame + header init + spills strictly shrinks __text.
-	if phiWords > 24 {
+	if phiWords > maxPhiWords {
 		return false
 	}
-	return deadEdgeWords <= int64(nSites-1)*10
+	return deadEdgeWords <= int64(nSites-1)*maxDeadPerSite
 }
 
 // isStrictlyNoSafepointOp reports whether v in $resume can never allocate,

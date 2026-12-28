@@ -22,21 +22,22 @@ func isGenericInstSym(sym string) bool {
 }
 
 type pkgLowerer struct {
-	pkg             *goir.Package
-	cgu             *lir.CGU
-	facts           *ipa.ProgramFacts
-	opts            Options
-	tl              *typeLowerer
-	seenGlobals     map[string]bool
-	seenFuncs       map[string]bool
-	strLitSyms      map[string]string
-	funcValSyms     map[string]string
-	trampolineSyms  map[string]string
-	srcFileMap      map[uint32]uint32
-	debugTypeMap    map[goir.TypeID]lir.DebugTypeID
-	synthDebugTypes map[string]lir.DebugTypeID
-	mayRecover      map[string]bool
-	cfenceSiteCount int
+	pkg                 *goir.Package
+	cgu                 *lir.CGU
+	facts               *ipa.ProgramFacts
+	opts                Options
+	tl                  *typeLowerer
+	seenGlobals         map[string]bool
+	seenFuncs           map[string]bool
+	strLitSyms          map[string]string
+	funcValSyms         map[string]string
+	trampolineSyms      map[string]string
+	srcFileMap          map[uint32]uint32
+	debugTypeMap        map[goir.TypeID]lir.DebugTypeID
+	synthDebugTypes     map[string]lir.DebugTypeID
+	mayRecover          map[string]bool
+	cfenceSiteCount     int
+	needEnsureCoroFrame bool
 }
 
 func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opts Options, tl *typeLowerer) *pkgLowerer {
@@ -228,13 +229,16 @@ type funcLowerer struct {
 	noWBSet       map[ssa.ValueID]bool // Known non-Go-heap addresses (stack, TLS, cframe, $resume retOut)
 
 	// Stage 5 coroutine lowering provenance (proven unmanaged pointers / transient retSlots).
-	isResumeFn        bool
-	isResumeUnwindFn  bool
-	resumeTLSGoParam  ssa.ValueID
-	resumeFrmGoParam  ssa.ValueID
-	resumeFrameLIR    ssa.ValueID
-	resumeRetOutLIR   ssa.ValueID
-	transientRetSlots map[ssa.ValueID]bool
+	isResumeFn            bool
+	isResumeUnwindFn      bool
+	resumeTLSGoParam      ssa.ValueID
+	resumeFrmGoParam      ssa.ValueID
+	resumeFrameLIR        ssa.ValueID
+	resumeRetOutLIR       ssa.ValueID
+	singleBodyFrameGo     ssa.ValueID
+	singleBodyFrameLIR    ssa.ValueID
+	singleBodyResPtrSlots []ssa.ValueID
+	transientRetSlots     map[ssa.ValueID]bool
 
 	// Pre-allocated b0 slots keyed by GoIR ValueID
 	preAllocSlot    map[ssa.ValueID]ssa.ValueID
@@ -248,12 +252,17 @@ type funcLowerer struct {
 	fusedAppendMake map[ssa.ValueID]ssa.ValueID
 	nextGoWrap      int
 	blockTLS        map[ssa.BlockID]ssa.ValueID
-	uintptrBaseOf   map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
-	slicePtrCache   map[ssa.ValueID]ssa.ValueID // slice LIR value -> canonical dominating data-ptr OpSelectN
-	goUseCounts     []int                       // Lazy per-value use counts for single-use FMA contraction
-	goNoInBounds    []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
-	coldBlocks      []bool                      // Reachable GoIR blocks terminating strictly in panic/trap/unreachable
-	inColdBlock     bool                        // True while lowering a block in coldBlocks
+	uintptrBaseOf   map[ssa.ValueID]ssa.ValueID  // uintptr SSA value -> originating Go pointer LIR value
+	slicePtrCache   map[ssa.ValueID]ssa.ValueID  // slice LIR value -> canonical dominating data-ptr OpSelectN
+	goUseCounts     []int                        // Lazy per-value use counts for single-use FMA contraction
+	goNoInBounds    []bool                       // GoIR values whose derived GEPs must omit LLVM inbounds
+	coldBlocks      []bool                       // Reachable GoIR blocks terminating strictly in panic/trap/unreachable
+	inColdBlock     bool                         // True while lowering a block in coldBlocks
+	constGlobals    map[string]bool              // Package Const globals for static non-heap WB elision
+	freshSkipWB     map[ssa.ValueID]bool         // OpStore IDs skipping WB (static/coalesced fresh alloc)
+	freshPostOnlyWB map[ssa.ValueID]bool         // OpStore IDs needing only post-store Dijkstra range WB
+	freshRangeFlush map[ssa.ValueID]freshRangeWB // OpStore IDs emitting a coalesced trailing range WB
+	elidedNilCheck  map[ssa.ValueID]bool         // Dominator-proved non-nil checks/calls
 
 	// Defer / EH state
 	hasDefer        bool
@@ -263,6 +272,7 @@ type funcLowerer struct {
 	deferMask       ssa.ValueID
 	ehSlot          ssa.ValueID
 	exRootSlot      ssa.ValueID
+	sharedDeferLPad ssa.BlockID
 	unwindDrainBlk  ssa.BlockID
 	unwindDrainExIn []ssa.ValueID
 	deferRetSlots   []ssa.ValueID // Entry-block return slots preserved across recover()
@@ -370,6 +380,9 @@ func (fl *funcLowerer) run() error {
 	fnSym := fl.goFn.Sym()
 	fl.isResumeFn = strings.HasSuffix(fnSym, "$resume")
 	fl.isResumeUnwindFn = strings.HasSuffix(fnSym, "$resumeUnwind")
+	if !fl.isResumeFn && !fl.isResumeUnwindFn {
+		fl.singleBodyFrameGo = detectSingleBodyFrameLoadGo(fl.pl.pkg, fl.goFn)
+	}
 	for vi := range gb0.NumValues() {
 		v := gb0.Value(vi)
 		if v.Op() != goir.OpParam {
@@ -404,6 +417,7 @@ func (fl *funcLowerer) run() error {
 	// perform a single linear pass over reachable blocks (RPO) to discover
 	// defers/blocking C calls and emit entry-block OpStackAlloc slots.
 	fl.scanFusedAppendMakes(rpo)
+	fl.elidedNilCheck = fl.computeElidedNilChecks(rpo)
 	if err := fl.scanAndAllocEntrySlots(b0, rpo); err != nil {
 		return err
 	}
@@ -429,6 +443,7 @@ func (fl *funcLowerer) run() error {
 		gb := fl.goFn.BlockAt(bi)
 		fl.curBlk = fl.entryBlk[bi]
 		fl.inColdBlock = bi < len(fl.coldBlocks) && fl.coldBlocks[bi]
+		fl.planBlockFreshAllocWBs(bid, gb)
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
 			beforeVals := fl.lirFn.NumValues()

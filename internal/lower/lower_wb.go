@@ -183,7 +183,7 @@ func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT
 }
 
 func (fl *funcLowerer) skipInlineRangeWBGuard() bool {
-	if fl.lirFn.Spec.Attr&lir.AttrCold != 0 {
+	if fl.lirFn.Spec.Attr&(lir.AttrCold|lir.AttrMinSize|lir.AttrOptSize) != 0 || fl.inColdBlock {
 		return true
 	}
 	sym := fl.lirFn.Spec.Sym

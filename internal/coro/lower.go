@@ -111,11 +111,17 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		}
 		_, framePtrTID, slotTIDs := helpers.buildFrameStructType(fn, plan)
 
-		if err := lowerInitialFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
-			return fmt.Errorf("coro: lower initial %s: %w", fn.Sym(), err)
-		}
-		if err := buildResumeFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
-			return fmt.Errorf("coro: build resume %s: %w", fn.Sym(), err)
+		if shouldUseSingleBody(work, fn, plan) {
+			if err := lowerSingleBodyFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
+				return fmt.Errorf("coro: lower single-body %s: %w", fn.Sym(), err)
+			}
+		} else {
+			if err := lowerInitialFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
+				return fmt.Errorf("coro: lower initial %s: %w", fn.Sym(), err)
+			}
+			if err := buildResumeFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
+				return fmt.Errorf("coro: build resume %s: %w", fn.Sym(), err)
+			}
 		}
 
 		work.SetCoroFrameMeta(fn.Sym(), plan.layout.toGoIRMeta(fn.Sym()))
@@ -204,7 +210,9 @@ func lowerInitialFunc(
 	symResume := h.internSym(plan.layout.resumeSym)
 	var sharedSusp *sharedSuspCollector
 	if canUseSharedSuspendBlock(plan) {
-		sharedSusp = newSharedSuspCollector(fb, fn, plan)
+		sharedSusp = newSharedSuspCollector(fb, fn, plan, true)
+	} else if len(plan.sites) >= 3 {
+		sharedSusp = newSharedSuspCollector(fb, fn, plan, false)
 	}
 	valMap := make([]ssa.ValueID, fn.NumValues())
 	visited := make([]bool, nOrigBlocks)
