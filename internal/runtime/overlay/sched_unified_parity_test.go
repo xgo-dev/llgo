@@ -399,6 +399,72 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			errs = append(errs, "rtClearMP must pin gcExtThreadNode.tlsGate around remote foreign mp.tls.p clear")
 		}
 	})
+	for _, fnName := range []string{"rtPreemptArmM", "rtPreemptClearM"} {
+		checkFunc(fnName, func(idents, sels, calls map[string]bool) {
+			if !sels["tlsGate"] {
+				errs = append(errs, fmt.Sprintf("%s must pin gcExtThreadNode.tlsGate around remote foreign mp.tls write", fnName))
+			}
+		})
+	}
+	checkFunc("rtPreemptClearSTW", func(idents, sels, calls map[string]bool) {
+		fn := funcs["rtPreemptClearSTW"]
+		isGateCAS := func(expr ast.Expr) bool {
+			ce, ok := unwrapParen(expr).(*ast.CallExpr)
+			return ok && isIdent(ce.Fun, "rtAtomicCas32") && len(ce.Args) == 3 &&
+				isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1") && isIntLit(ce.Args[2], "2")
+		}
+		isGateRelease := func(st ast.Stmt) bool {
+			es, ok := st.(*ast.ExprStmt)
+			if !ok {
+				return false
+			}
+			ce, ok := unwrapParen(es.X).(*ast.CallExpr)
+			return ok && isIdent(ce.Fun, "rtAtomicStoreSeq32") && len(ce.Args) == 2 &&
+				isAddrOfField(ce.Args[0], "node", "tlsGate") && isIntLit(ce.Args[1], "1")
+		}
+		isClearBitSTW := func(node ast.Node) bool {
+			found := false
+			ast.Inspect(node, func(n ast.Node) bool {
+				ce, ok := n.(*ast.CallExpr)
+				if ok && isIdent(ce.Fun, "rtAtomicAndNotBit32") && len(ce.Args) == 2 &&
+					isAddrOfField(ce.Args[0], "t", "preemptFlag") && isIdent(ce.Args[1], "rtPreemptBitSTW") {
+					found = true
+					return false
+				}
+				return true
+			})
+			return found
+		}
+		validSpan := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			ifs, ok := n.(*ast.IfStmt)
+			if !ok || !isGateCAS(ifs.Cond) {
+				return true
+			}
+			idxTLS, idxClrBit, idxRel := -1, -1, -1
+			for i, st := range ifs.Body.List {
+				if isGateRelease(st) && idxRel < 0 {
+					idxRel = i
+				}
+				if isClearBitSTW(st) && idxClrBit < 0 {
+					idxClrBit = i
+				}
+				ast.Inspect(st, func(sn ast.Node) bool {
+					if se, ok := sn.(*ast.SelectorExpr); ok && se.Sel.Name == "tls" && idxTLS < 0 {
+						idxTLS = i
+					}
+					return true
+				})
+			}
+			if idxTLS >= 0 && idxClrBit >= 0 && idxRel >= 0 && idxTLS < idxRel && idxClrBit < idxRel {
+				validSpan = true
+			}
+			return true
+		})
+		if !validSpan {
+			errs = append(errs, "rtPreemptClearSTW must load mp.tls and call rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW) strictly inside node.tlsGate")
+		}
+	})
 	checkFunc("rtSysmonScanMs", func(idents, sels, calls map[string]bool) {
 		fn := funcs["rtSysmonScanMs"]
 		skipsForeign := false

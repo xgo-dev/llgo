@@ -272,7 +272,7 @@ type SchemaField struct {
 	Size   int    `json:"size"`
 }
 
-// RuntimeLayout captures the typed layout description for runtime layout v3.
+// RuntimeLayout captures the typed layout description for runtime layout v4.
 type RuntimeLayout struct {
 	String      StringLayout      `json:"string"`
 	Slice       SliceLayout       `json:"slice"`
@@ -524,7 +524,7 @@ func MarshalSchemaJSON(schema Schema) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-// DefaultRuntimeLayout parses and returns the current runtime layout (v3)
+// DefaultRuntimeLayout parses and returns the current runtime layout (v4)
 // from the embedded canonical schema.
 func DefaultRuntimeLayout() (RuntimeLayout, error) {
 	schema, err := ParseSchemaV1()

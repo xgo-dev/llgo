@@ -142,7 +142,31 @@ func rtPreemptClearSTW() {
 		}
 	}
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
+		if mp.id < 0 {
+			if mp.extNode == nil {
+				continue
+			}
+			node := (*gcExtThreadNode)(mp.extNode)
+			for {
+				st := rtAtomicLoadSeq32(&node.tlsGate)
+				if st == 0 {
+					break
+				}
+				if st == 2 {
+					rtProcPause()
+					continue
+				}
+				if rtAtomicCas32(&node.tlsGate, 1, 2) {
+					if t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {
+						rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)
+					}
+					rtAtomicStoreSeq32(&node.tlsGate, 1)
+					break
+				}
+			}
+			continue
+		}
+		if t := mp.tls; t != nil {
 			rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)
 		}
 	}

@@ -291,6 +291,17 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			},
 			wantMatch: "rtClearMP must pin gcExtThreadNode.tlsGate",
 		},
+		{
+			name: "Mutant_PreemptClearSTWOmitsForeignTLSGate",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "preempt.go",
+					"\t\t\t\tif rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\trtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)\n\t\t\t\t\t}\n\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\tbreak\n\t\t\t\t}",
+					"\t\t\t\tif rtAtomicCas32(&node.tlsGate, 1, 2) {\n\t\t\t\t\trtAtomicStoreSeq32(&node.tlsGate, 1)\n\t\t\t\t\tif t := (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))); t != nil {\n\t\t\t\t\t\trtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)\n\t\t\t\t\t}\n\t\t\t\t\tbreak\n\t\t\t\t}")
+				return model, f
+			},
+			wantMatch: "rtPreemptClearSTW must load mp.tls and call rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW) strictly inside node.tlsGate",
+		},
 	}
 
 	// Verify CRLF checkouts (e.g. Windows core.autocrlf) normalize cleanly so

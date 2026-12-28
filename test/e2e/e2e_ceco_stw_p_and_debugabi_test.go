@@ -683,7 +683,7 @@ func foreignStepCB() {
 }
 
 func main() {
-	for round := 0; round < 10; round++ {
+	for round := 0; round < 40 && (round < 10 || foreignHits.Load() < 3); round++ {
 		runtime.GOMAXPROCS(1)
 		resetAckC()
 		g1DoneFlag.Store(0)
@@ -696,8 +696,11 @@ func main() {
 		joinCB(0)
 		<-g2Done
 	}
-	if foreignHits.Load() == 0 || g2NilPObs.Load() != 0 {
-		panic("foreign stepped child blocking C check failed")
+	if g2NilPObs.Load() != 0 {
+		panic("G2 observed nil P after shrink")
+	}
+	if foreignHits.Load() == 0 {
+		panic("foreign stepped child never ran G1 on borrowed proc 0")
 	}
 	if atomic.LoadUint32(&rtDetachedMs) != 0 {
 		panic("rtDetachedMs leaked after foreign M retake")
