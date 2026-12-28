@@ -164,6 +164,7 @@ func init() {
 		},
 		flashCommand(),
 		monitorCommand(),
+		wasmpackCommand(),
 		debugCommand(),
 		gdbCommand(),
 		lldbCommand(),

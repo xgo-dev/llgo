@@ -144,7 +144,8 @@ func (d *Driver) buildRuntimeUnitCGU(
 
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	effDbg := effectiveBuildDebugInfo(spec, cfg, ldSpec, false)
-	needLineTables := !effDbg && cfg.PCLNMode != build.PCLNNone && spec != nil && !spec.IsBareMetal() && !spec.IsWasm()
+	needLineTables := !effDbg && spec != nil && !spec.IsBareMetal() &&
+		((!spec.IsWasm() && cfg.PCLNMode != build.PCLNNone) || (spec.IsWasm() && cfg.PCLNMode == build.PCLNExternal))
 	cgu, err := lower.Run(work, facts, lower.Options{
 		Target:                          spec,
 		GoVersion:                       ps.GoVersion,
@@ -239,7 +240,7 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	if diskCache == nil {
 		diskCache = d.diskCache
 	}
-	needPCLN := backendOpts.PCLNMode == backend.PCLNExternal && backendOpts.EmitObject
+	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	manifestKey := deriveDiskKey("llgo-rt-shards-v1", key)
 	metaKey := deriveDiskKey("llgo-rt-meta-v1", key)
 	if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, manifestKey, false, needPCLN); hit {
