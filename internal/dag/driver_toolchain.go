@@ -408,7 +408,8 @@ func makeLowerOptions(
 	pclnMode build.PCLNMode,
 	overrides map[string]string,
 ) lower.Options {
-	needLineTables := !debugInfo && pclnMode != build.PCLNNone && spec != nil && !spec.IsBareMetal() && !spec.IsWasm()
+	needLineTables := !debugInfo && spec != nil && !spec.IsBareMetal() &&
+		((!spec.IsWasm() && pclnMode != build.PCLNNone) || (spec.IsWasm() && pclnMode == build.PCLNExternal))
 	return lower.Options{
 		Target:          spec,
 		GoVersion:       goVersion,

@@ -201,10 +201,10 @@ import "C"
 	}
 	assertNoErrors(t, res.Diagnostics)
 
-	if !slices.Contains(res.Flags.CFLAGS, "-I/opt/sqlite/include") || !slices.Contains(res.Flags.CFLAGS, "-I/llvm/include") {
-		t.Fatalf("unexpected CFLAGS: %v", res.Flags.CFLAGS)
+	if !slices.Contains(res.Flags.CFLAGS, "-I/llvm/include") || slices.Contains(res.Flags.CFLAGS, "-I/opt/sqlite/include") {
+		t.Fatalf("unexpected CFLAGS (pkg-config --cflags must feed CPPFLAGS, not CFLAGS): %v", res.Flags.CFLAGS)
 	}
-	if !slices.Contains(res.Flags.CPPFLAGS, "-D__STDC_CONSTANT_MACROS") {
+	if !slices.Contains(res.Flags.CPPFLAGS, "-I/opt/sqlite/include") || !slices.Contains(res.Flags.CPPFLAGS, "-D__STDC_CONSTANT_MACROS") {
 		t.Fatalf("unexpected CPPFLAGS: %v", res.Flags.CPPFLAGS)
 	}
 	if !slices.Contains(res.Flags.CXXFLAGS, "-std=c++17") {
@@ -479,5 +479,56 @@ func TestFlagDiagnosticsSourceSpansAndInlinePkgConfigSanitization(t *testing.T) 
 		if slices.Contains(call, "--bad-opt") || slices.Contains(call, "zlib") {
 			t.Fatalf("unsafe inline ${pkg-config} reached resolver: %v", call)
 		}
+	}
+}
+
+func TestPkgConfigCFlagsFeedCPPFLAGSNotCFLAGS(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+
+	src := `package inih
+
+// #cgo CPPFLAGS: -DFROM_CPP=1
+// #cgo CFLAGS: -std=c11
+// #cgo CXXFLAGS: -std=c++17
+// #cgo pkg-config: INIReader
+import "C"
+`
+	fset, files, sources := parsePackageForTest(t, spec, map[string]string{"inih.go": src})
+	resolver := &mockFlagResolver{
+		pkgHandler: func(args []string) ([]string, error) {
+			if slices.Contains(args, "--cflags") {
+				return []string{"-I/opt/inih/include", "-DINIH_MAGIC=7"}, nil
+			}
+			return []string{"-L/opt/inih/lib", "-lINIReader"}, nil
+		},
+	}
+
+	res, err := Process(context.Background(), files, Options{
+		PkgPath:      "example.com/inih",
+		Target:       spec,
+		Fset:         fset,
+		Sources:      sources,
+		FlagResolver: resolver,
+	})
+	if err != nil {
+		t.Fatalf("Process failed: %v", err)
+	}
+	assertNoErrors(t, res.Diagnostics)
+
+	wantCPP := []string{"-DFROM_CPP=1", "-I/opt/inih/include", "-DINIH_MAGIC=7"}
+	if !slices.Equal(res.Flags.CPPFLAGS, wantCPP) {
+		t.Fatalf("CPPFLAGS = %v, want %v", res.Flags.CPPFLAGS, wantCPP)
+	}
+	if !slices.Equal(res.Flags.CFLAGS, []string{"-std=c11"}) {
+		t.Fatalf("CFLAGS = %v, want [-std=c11]", res.Flags.CFLAGS)
+	}
+	if !slices.Equal(res.Flags.CXXFLAGS, []string{"-std=c++17"}) {
+		t.Fatalf("CXXFLAGS = %v, want [-std=c++17]", res.Flags.CXXFLAGS)
+	}
+	if !slices.Equal(res.Flags.LDFLAGS, []string{"-L/opt/inih/lib", "-lINIReader"}) {
+		t.Fatalf("LDFLAGS = %v, want [-L/opt/inih/lib -lINIReader]", res.Flags.LDFLAGS)
 	}
 }

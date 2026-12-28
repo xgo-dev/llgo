@@ -12,11 +12,16 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/objpcln"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
+
+func needsPerCGUPCLNUnits(opts backend.Options) bool {
+	return opts.PCLNMode == backend.PCLNExternal && opts.EmitObject && (opts.Target == nil || !opts.Target.IsWasm())
+}
 
 func pclnUnitKey(objKey [32]byte) [32]byte {
 	return deriveDiskKey("llgo-pcln-unit-v1", objKey)
@@ -137,13 +142,7 @@ func derivePCLNLinkConfig(baseDigest [32]byte, mode build.PCLNMode, load build.P
 
 func externalSidecarPath(spec *target.Spec, outPath string) string {
 	if spec != nil && spec.IsWasm() {
-		low := strings.ToLower(outPath)
-		switch {
-		case strings.HasSuffix(low, ".mjs"):
-			return outPath[:len(outPath)-4] + ".wasm.pclntab"
-		case strings.HasSuffix(low, ".js"):
-			return outPath[:len(outPath)-3] + ".wasm.pclntab"
-		}
+		return wasmModuleOutputPath(outPath) + ".pclntab"
 	}
 	return outPath + ".pclntab"
 }
@@ -186,6 +185,9 @@ func linkAndFinalizeArtifact(
 	linkCacheable bool,
 	pclnRefs []ArtifactRef,
 ) (relinked bool, artifactSize int64, err error) {
+	if spec != nil && spec.IsWasm() {
+		return linkAndFinalizeWasmArtifact(ctx, diskCache, spec, cfg, linkCfg, linkPlan, linkKey, linkCacheable)
+	}
 	outPath := linkCfg.Output
 	sidecarPath := externalSidecarPath(spec, outPath)
 	isExternal := cfg.PCLNMode == build.PCLNExternal

@@ -96,7 +96,7 @@ func (d *Driver) computeNodeSourceDigest(
 		writeLenStr(h, tag)
 	}
 
-	for _, envKey := range []string{"CGO_ENABLED", "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"} {
+	for _, envKey := range []string{"CGO_ENABLED", "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS", "PKG_CONFIG", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"} {
 		writeLenStr(h, envKey)
 		writeLenStr(h, os.Getenv(envKey))
 	}

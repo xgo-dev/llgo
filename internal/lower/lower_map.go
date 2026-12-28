@@ -302,7 +302,7 @@ func (fl *funcLowerer) lowerMapMake(v goir.Value) error {
 	rttiPtr := fl.mapTypeDescPtr(fl.mapTypeOf(v))
 	var hintWord ssa.ValueID
 	if v.NumArgs() >= 1 {
-		hintWord = fl.coerceToWord(v.Arg(0), fl.getVal(v.ArgID(0)))
+		hintWord = fl.coerceMakeSizeToWord(v.Arg(0), fl.getVal(v.ArgID(0)), 0)
 	} else {
 		hintWord = fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
 	}

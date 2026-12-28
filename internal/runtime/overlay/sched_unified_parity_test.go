@@ -568,11 +568,6 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			}
 		})
 	}
-	checkFunc("gcWorkerRunDedicatedMark", func(idents, sels, calls map[string]bool) {
-		if !idents["gcConcCycleSeq"] || !calls["rtAtomicCas32"] {
-			errs = append(errs, "gcWorkerRunDedicatedMark must guard gcConcBgWorkers release by gcConcCycleSeq CAS")
-		}
-	})
 	checkFunc("rtExtCallbackCleanupBeforeIdle", func(idents, sels, calls map[string]bool) {
 		if !calls["rtExtClearTLS"] || !calls["rtPreemptClearM"] {
 			errs = append(errs, "rtExtCallbackCleanupBeforeIdle must clear preemption and detach mp.tls via rtExtClearTLS before mCStateIdle")

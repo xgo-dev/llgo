@@ -301,6 +301,16 @@ func TestConcurrentGCMarkStaticInvariants(t *testing.T) {
 					}
 					return true
 				})
+				if fn.Name.Name == "gcConcScanSlice" {
+					for _, msg := range auditConcScanSliceNoSTW(fn) {
+						t.Errorf("%s: %s", file, msg)
+					}
+				}
+				if fn.Name.Name == "gcWorkerRunDedicatedMark" {
+					for _, msg := range auditDedicatedMarkBgWorkersOrder(fn) {
+						t.Errorf("%s: %s", file, msg)
+					}
+				}
 			}
 		}
 

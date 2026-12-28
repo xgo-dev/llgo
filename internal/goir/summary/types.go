@@ -288,6 +288,43 @@ type GlobalIfaceCall struct {
 	SlotKey   string
 }
 
+// MakeFuncGeneralBit marks a direct call to reflect.MakeFunc whose first
+// argument is not a statically recognized realRType.In(constK) expression.
+// Bits 0..62 of FuncSummary.MakeFuncInParamMask record observed constant
+// parameter indices k passed to realRType.In(k).
+const MakeFuncGeneralBit uint64 = 1 << 63
+
+// FuncTypeMeta records the canonical Go function signature (CanonicalFuncSigKey)
+// and any function-typed parameter signatures of one Go function type node
+// (named or unnamed) present in a package's type graph.
+type FuncTypeMeta struct {
+	TypeKey   string     // CanonicalTypeKey of this func type
+	SigKey    string     // CanonicalFuncSigKey of this func type
+	ParamSigs []ParamSig // Non-variadic parameters of Kind == TypeFunc
+}
+
+// Clone returns a deep copy of m.
+func (m FuncTypeMeta) Clone() FuncTypeMeta {
+	m.ParamSigs = slices.Clone(m.ParamSigs)
+	return m
+}
+
+// MethodFuncSig records the canonical Go function signatures of one exported
+// concrete method so IPA can scope reflect.MakeFunc over reflect-visible types.
+type MethodFuncSig struct {
+	Receiver     string     // CanonicalTypeKey of receiver type (Param(0))
+	NoRecvSigKey string     // CanonicalFuncSigKey of receiverless method type (Value.Method(i).Type())
+	RecvSigKey   string     // CanonicalFuncSigKey of receiver-prepended method type (Type.Method(i).Type)
+	RecvFuncSig  string     // Non-empty iff Receiver has Kind == TypeFunc (CanonicalFuncSigKey of Receiver)
+	ParamSigs    []ParamSig // Receiverless non-variadic parameters of Kind == TypeFunc
+}
+
+// Clone returns a deep copy of m.
+func (m MethodFuncSig) Clone() MethodFuncSig {
+	m.ParamSigs = slices.Clone(m.ParamSigs)
+	return m
+}
+
 // FuncSummary captures local per-function facts needed by pure-metadata IPA.
 type FuncSummary struct {
 	ReachUses
@@ -315,6 +352,7 @@ type FuncSummary struct {
 	WrittenUnexportedGlobals     []string              // Unexported globals written or address-escaped by this function
 	GlobalFuncCalls              []GlobalFuncCall      // OpCallIndirect sites loaded from unexported func globals
 	GlobalIfaceCalls             []GlobalIfaceCall     // OpIfaceCall sites loaded from unexported interface globals
+	MakeFuncInParamMask          uint64                // Bits 0..62: reflect.MakeFunc(realRType.In(k), ...); bit 63: general MakeFunc call
 	HasIndirectCall              bool                  // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
 	LocalSuspend                 bool                  // Contains direct suspend site (chan/select/park/yield)
 	LocalSafepoint               bool                  // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
@@ -425,6 +463,8 @@ type RawSummary struct {
 	IfaceMethodSets    map[string][]string      // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
 	TypeChildren       map[string][]string      // Canonical type key -> sorted direct structural child type keys
 	MethodTypeChildren []MethodTypeEdge         // Defined concrete method signature param/result type edges
+	FuncTypes          []FuncTypeMeta           // Canonical signature and func-param metadata for func types in the type graph
+	ExportedMethodSigs []MethodFuncSig          // Canonical signature metadata for exported concrete methods in this package
 	StructTypes        []string                 // Canonical keys of named field-bearing structs in this package
 	TypelinkLeafTypes  []string                 // Canonical keys of non-basic typelink leaf types (named + non-empty unnamed iface)
 	ImmutableGlobals   []ImmutableGlobalBinding // Candidate immutable unexported func/iface globals defined in this package
@@ -462,6 +502,20 @@ func (s *RawSummary) Clone() *RawSummary {
 			}
 		}
 	}
+	var funcTypes []FuncTypeMeta
+	if len(s.FuncTypes) > 0 {
+		funcTypes = make([]FuncTypeMeta, len(s.FuncTypes))
+		for i, ft := range s.FuncTypes {
+			funcTypes[i] = ft.Clone()
+		}
+	}
+	var expMethods []MethodFuncSig
+	if len(s.ExportedMethodSigs) > 0 {
+		expMethods = make([]MethodFuncSig, len(s.ExportedMethodSigs))
+		for i, em := range s.ExportedMethodSigs {
+			expMethods[i] = em.Clone()
+		}
+	}
 	var immGlobs []ImmutableGlobalBinding
 	if len(s.ImmutableGlobals) > 0 {
 		immGlobs = make([]ImmutableGlobalBinding, len(s.ImmutableGlobals))
@@ -479,6 +533,8 @@ func (s *RawSummary) Clone() *RawSummary {
 		IfaceMethodSets:    ims,
 		TypeChildren:       tc,
 		MethodTypeChildren: mtc,
+		FuncTypes:          funcTypes,
+		ExportedMethodSigs: expMethods,
 		StructTypes:        slices.Clone(s.StructTypes),
 		TypelinkLeafTypes:  slices.Clone(s.TypelinkLeafTypes),
 		ImmutableGlobals:   immGlobs,

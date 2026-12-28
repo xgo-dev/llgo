@@ -16,6 +16,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/dwarfcompress"
 	"github.com/xgo-dev/llgo/internal/sizereport"
 	"github.com/xgo-dev/llgo/internal/wasmdebug"
+	"github.com/xgo-dev/llgo/internal/wasmpack"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -127,8 +128,12 @@ func finalizeWasmDebugArtifact(
 ) ([]sizereport.Artifact, error) {
 	modulePath := debugWasmModulePath(spec, outPath)
 	sidecar := dwarfSidecarPath(modulePath)
+	defaultDebugWasm := filepath.Join(filepath.Dir(modulePath), wasmpack.DefaultDebugWasmName(modulePath))
 	if cfg.DebugArtifact != build.DebugArtifactExternal {
 		_ = os.Remove(sidecar)
+		if defaultDebugWasm != sidecar {
+			_ = os.Remove(defaultDebugWasm)
+		}
 		if cfg.DebugArtifact != build.DebugArtifactEmbedded {
 			return nil, nil
 		}
@@ -158,6 +163,11 @@ func finalizeWasmDebugArtifact(
 		if err := writeFileAtomic(modulePath, raw, info.Mode()); err != nil {
 			return nil, err
 		}
+		if cfg.PCLNMode == build.PCLNExternal {
+			if err := wasmpack.RebindPclntabFile(modulePath+".pclntab", raw); err != nil {
+				return nil, fmt.Errorf("rebind WebAssembly pclntab fingerprint: %w", err)
+			}
+		}
 		return nil, nil
 	}
 
@@ -165,15 +175,39 @@ func finalizeWasmDebugArtifact(
 	if err != nil {
 		return nil, err
 	}
-	raw, err = wasmdebug.SetDebuggerRecord(raw, wasmDebuggerRecordForSpec(spec))
+	hasDWARF, err := wasmdebug.HasDWARF(raw)
+	if err != nil {
+		return nil, fmt.Errorf("read WebAssembly DWARF state: %w", err)
+	}
+	extRef, hasExtRef, err := wasmdebug.ExternalURL(raw)
+	if err != nil {
+		return nil, fmt.Errorf("read WebAssembly external_debug_info: %w", err)
+	}
+
+	symbolsRaw := raw
+	if !hasDWARF && hasExtRef {
+		decodedRef, uerr := url.PathUnescape(extRef)
+		if uerr != nil || decodedRef == "" || !filepath.IsLocal(filepath.FromSlash(decodedRef)) {
+			return nil, fmt.Errorf("invalid existing external WebAssembly DWARF URL %q", extRef)
+		}
+		sidecar = filepath.Join(filepath.Dir(modulePath), filepath.FromSlash(decodedRef))
+		symbolsRaw, err = os.ReadFile(sidecar)
+		if err != nil {
+			return nil, fmt.Errorf("read existing external WebAssembly DWARF %q: %w", sidecar, err)
+		}
+	} else {
+		extRef = url.PathEscape(filepath.Base(sidecar))
+	}
+
+	symbolsRaw, err = wasmdebug.SetDebuggerRecord(symbolsRaw, wasmDebuggerRecordForSpec(spec))
 	if err != nil {
 		return nil, fmt.Errorf("add WebAssembly debugger ABI record: %w", err)
 	}
-	raw, _, err = wasmdebug.RefreshBuildID(raw)
+	symbolsRaw, _, err = wasmdebug.RefreshBuildID(symbolsRaw)
 	if err != nil {
 		return nil, fmt.Errorf("add WebAssembly build ID: %w", err)
 	}
-	mainMod, err := wasmdebug.Externalize(raw, url.PathEscape(filepath.Base(sidecar)))
+	mainMod, err := wasmdebug.Externalize(symbolsRaw, extRef)
 	if err != nil {
 		return nil, fmt.Errorf("externalize WebAssembly DWARF: %w", err)
 	}
@@ -181,21 +215,26 @@ func finalizeWasmDebugArtifact(
 	if err != nil {
 		return nil, err
 	}
-	if err := writeFileAtomic(sidecar, raw, info.Mode()); err != nil {
+	if err := writeFileAtomic(sidecar, symbolsRaw, info.Mode()); err != nil {
 		return nil, err
 	}
 	if err := writeFileAtomic(modulePath, mainMod, info.Mode()); err != nil {
 		_ = os.Remove(sidecar)
 		return nil, err
 	}
+	if cfg.PCLNMode == build.PCLNExternal {
+		if err := wasmpack.RebindPclntabFile(modulePath+".pclntab", mainMod); err != nil {
+			return nil, fmt.Errorf("rebind WebAssembly pclntab fingerprint: %w", err)
+		}
+	}
 	if verbose && stderr != nil {
-		fmt.Fprintf(stderr, "llgo: external DWARF: %d bytes -> %s\n", len(raw), sidecar)
+		fmt.Fprintf(stderr, "llgo: external DWARF: %d bytes -> %s\n", len(symbolsRaw), sidecar)
 	}
 	return []sizereport.Artifact{{
 		Path:   sidecar,
 		Format: "wasm-dwarf",
 		Role:   "debug",
-		Size:   int64(len(raw)),
+		Size:   int64(len(symbolsRaw)),
 	}}, nil
 }
 

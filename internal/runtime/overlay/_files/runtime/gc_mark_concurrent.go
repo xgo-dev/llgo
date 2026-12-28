@@ -49,8 +49,7 @@ var (
 //
 //go:nosplit
 func gcCanRunConcurrentMark() bool {
-	return gcIsNativeOS() && osSupportsThreads() &&
-		rtAtomicLoadSeq32(&rtMultiM) != 0 && rtNumProcs() > 1
+	return gcIsNativeOS() && osSupportsThreads() && rtAtomicLoadSeq32(&rtMultiM) != 0 && rtNumProcs() > 1
 }
 
 // gcHasPendingMarkWork reports whether concurrent marking has pending work.
@@ -134,7 +133,7 @@ func gcConcSetupMarkSTW(self *mState, stw1Start int64, forced bool) *gcMarkChunk
 	extraMarks := gcMarkDetachExtraChunks()
 
 	np := rtNumProcs()
-	targetW := min(max(min(max(np>>2, 1), np-1), 1), gcMaxDedicatedWorker)
+	targetW := min(max(min(np>>2, np-1), 1), gcMaxDedicatedWorker)
 	rtAtomicStore32(&gcConcTargetWorkers, uint32(targetW))
 	rtAtomicStore64(&gcConcAssistRatio, gcConcComputeAssistRatio())
 	gcConcCycleStartNs = stw1Start
@@ -166,19 +165,25 @@ func gcWakeMarkWorkers() {
 	if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) == 0 {
 		return
 	}
-	want := max(int(rtNumProcs())-1, 1)
-	rtWakePN(want)
+	rtWakePN(max(int(rtNumProcs())-1, 1))
 }
 
 // --- Concurrent Object Scanner ---
 
-// gcConcScanSlice drains grey objects on mp, returning (scannedBytes, drainedAll).
+// gcConcScanSlice drains up to maxBytes (if > 0) or maxObjs (if > 0) of grey
+// objects on mp. Never parks for STW while holding curBuf or gcConcWorkersActive;
+// callers release any caller-held counters before invoking gcSTWCheck on hitSTW.
+// Returns (scannedBytes, wantTerm, hitSTW).
 //
 //go:nosplit
 //go:nowritebarrierrec
-func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32, deadlineNs int64, checkYield bool, done *uint32) (uintptr, bool) {
+func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32, deadlineNs int64, checkYield bool, done *uint32) (uintptr, bool, bool) {
 	if rtAtomicLoadSeq32(&gcConcState) != gcConcMarking {
-		return 0, false
+		return 0, false, rtAtomicLoadRelaxed32(&gcSTWRequested) != 0
+	}
+	if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 {
+		gcWorkFlushLocal(mp)
+		return 0, false, true
 	}
 	// Flush private wbBuf before bumping gcConcWorkersActive when global queues
 	// are empty so non-heap pointers never pin gcConcWorkersActive > 0.
@@ -189,59 +194,59 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 			hasLocal = mp.gcWorkBuf != nil && (*gcWorkBuf)(mp.gcWorkBuf).count > 0
 		}
 		if !hasLocal && rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 {
+			if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 {
+				gcWorkFlushLocal(mp)
+				return 0, false, true
+			}
 			if (rtAtomicLoadSeq32(&gcConcWorkersActive) == 0 || rtAtomicLoadRelaxed32(&gcMarkNewSpanCount) >= 256) &&
 				rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 &&
 				rtAtomicLoadSeq32(&gcConcState) == gcConcMarking {
 				rtAtomicStoreSeq32(&gcConcTermWanted, 1)
-				return 0, true
+				return 0, true, false
 			}
-			return 0, false
+			return 0, false, false
 		}
 	}
 	rtAtomicXadd32(&gcConcWorkersActive, 1)
-	if rtAtomicLoadSeq32(&gcConcState) != gcConcMarking {
+	if rtAtomicLoadSeq32(&gcConcState) != gcConcMarking || rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 {
+		hitSTW := rtAtomicLoadRelaxed32(&gcSTWRequested) != 0
+		if hitSTW {
+			gcWorkFlushLocal(mp)
+		}
 		rtAtomicXadd32(&gcConcWorkersActive, -1)
-		return 0, false
+		return 0, false, hitSTW
 	}
 
 	var scannedBytes uintptr
 	var scannedObjs uint32
 	var curBuf *gcWorkBuf
 	drained := false
-	stwHit := false
+	hitSTW := false
 
 	for {
 		if done != nil && rtAtomicLoadRelaxed32(done) != 0 {
 			break
 		}
 		if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 {
-			stwHit = true
+			hitSTW = true
 			break
 		}
 		if rtAtomicLoadRelaxed32(&gcConcState) != gcConcMarking {
+			hitSTW = rtAtomicLoadRelaxed32(&gcSTWRequested) != 0
 			break
 		}
-		if maxBytes > 0 && scannedBytes >= maxBytes {
-			break
-		}
-		if maxObjs > 0 && scannedObjs >= maxObjs {
+		if (maxBytes > 0 && scannedBytes >= maxBytes) || (maxObjs > 0 && scannedObjs >= maxObjs) {
 			break
 		}
 		if checkYield && (scannedObjs&(gcIdleCheckInterval-1)) == 0 {
-			if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 {
-				break
-			}
-			if curP != nil && (curP.id >= rtNumProcs() || !pRunqEmpty(curP)) {
-				break
-			}
-			if rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 {
+			if rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 ||
+				(curP != nil && (curP.id >= rtNumProcs() || !pRunqEmpty(curP))) ||
+				rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 {
 				break
 			}
 		}
-		if deadlineNs > 0 && (scannedObjs&(gcIdleCheckInterval-1)) == 0 && scannedObjs > 0 {
-			if osNanotime() >= deadlineNs {
-				break
-			}
+		if deadlineNs > 0 && (scannedObjs&(gcIdleCheckInterval-1)) == 0 && scannedObjs > 0 && osNanotime() >= deadlineNs {
+			break
 		}
 
 		if curBuf == nil || curBuf.count == 0 {
@@ -250,8 +255,7 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 				curBuf = nil
 			}
 			if mp != nil && mp.gcWorkBuf != nil {
-				lb := (*gcWorkBuf)(mp.gcWorkBuf)
-				if lb.count > 0 {
+				if lb := (*gcWorkBuf)(mp.gcWorkBuf); lb.count > 0 {
 					mp.gcWorkBuf = nil
 					curBuf = lb
 				}
@@ -260,7 +264,6 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 				curBuf = gcWorkPopGlobal()
 			}
 			if curBuf == nil {
-				// Also flush mp's own write-barrier buffer if it holds pointers.
 				if mp != nil && mp.wbBuf != nil && (*gcWBBuf)(mp.wbBuf).count > 0 {
 					gcWBFlushM(mp)
 					if mp.gcWorkBuf != nil && (*gcWorkBuf)(mp.gcWorkBuf).count > 0 {
@@ -283,6 +286,8 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 		scannedObjs++
 	}
 
+	// Unified cleanup exit: release curBuf and mp.gcWorkBuf and decrement
+	// gcConcWorkersActive strictly before any caller invokes gcSTWCheck.
 	if curBuf != nil {
 		if curBuf.count > 0 {
 			gcWorkPushFull(curBuf)
@@ -290,17 +295,23 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 		} else {
 			gcWorkPutEmpty(curBuf)
 		}
+		curBuf = nil
 	}
-	if mp != nil && mp.gcWorkBuf != nil {
-		lb := (*gcWorkBuf)(mp.gcWorkBuf)
-		if lb.count > 0 && (drained || rtAtomicLoadRelaxed32(&gcWorkFullCnt) == 0) {
-			mp.gcWorkBuf = nil
-			gcWorkPushFull(lb)
-			drained = false
+	if hitSTW {
+		gcWorkFlushLocal(mp)
+		drained = false
+	} else {
+		if mp != nil && mp.gcWorkBuf != nil {
+			lb := (*gcWorkBuf)(mp.gcWorkBuf)
+			if lb.count > 0 && (drained || rtAtomicLoadRelaxed32(&gcWorkFullCnt) == 0) {
+				mp.gcWorkBuf = nil
+				gcWorkPushFull(lb)
+				drained = false
+			}
 		}
-	}
-	if !drained && (mp == nil || mp.gcWorkBuf == nil || (*gcWorkBuf)(mp.gcWorkBuf).count == 0) && rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 {
-		drained = true
+		if !drained && (mp == nil || mp.gcWorkBuf == nil || (*gcWorkBuf)(mp.gcWorkBuf).count == 0) && rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 {
+			drained = true
+		}
 	}
 
 	rem := rtAtomicXadd32(&gcConcWorkersActive, -1)
@@ -308,15 +319,12 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 	if scannedBytes > 0 {
 		rtAtomicXadd64(&gcConcMarkedBytes, int64(scannedBytes))
 	}
-	if stwHit {
-		return scannedBytes, false
-	}
 	wantTerm := false
-	if drained && rem == 0 && rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 && rtAtomicLoadSeq32(&gcConcState) == gcConcMarking {
+	if !hitSTW && drained && rem == 0 && rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 && rtAtomicLoadSeq32(&gcConcState) == gcConcMarking {
 		rtAtomicStoreSeq32(&gcConcTermWanted, 1)
 		wantTerm = true
 	}
-	return scannedBytes, wantTerm
+	return scannedBytes, wantTerm, hitSTW
 }
 
 // --- Background Mark Workers (invoked from rtWorkerLoop) ---
@@ -339,40 +347,26 @@ func gcWorkerRunDedicatedMark(mp *mState, curP *pState, done *uint32) bool {
 	if rtAtomicLoadRelaxed32(&gcWorkFullCnt) == 0 && mp.gcWorkBuf == nil {
 		return false
 	}
-	myCycle := rtAtomicLoadSeq32(&gcConcCycleSeq)
 	target := rtAtomicLoadRelaxed32(&gcConcTargetWorkers)
 	cur := rtAtomicLoadRelaxed32(&gcConcBgWorkers)
 	if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) {
 		return false
 	}
-	var scanned uintptr
-	var wantTerm bool
-	hasMutators := false
-	if rtAtomicLoadSeq32(&gcConcCycleSeq) == myCycle && rtAtomicLoadSeq32(&gcConcState) == gcConcMarking {
-		hasMutators = (curP != nil && !pRunqEmpty(curP)) || rtAtomicLoadRelaxed32(&rtSched.globLen) != 0
-		var maxObjs uint32
-		var deadline int64
-		if hasMutators {
-			maxObjs = gcDedicatedMaxObjs
-			deadline = osNanotime() + gcDedicatedSliceNs
-		}
-		scanned, wantTerm = gcConcScanSlice(mp, curP, 0, maxObjs, deadline, false, done)
-		if scanned > 0 {
-			rtAtomicXadd64(&gcConcBgMarkBytes, int64(scanned))
-		}
+	hasMutators := (curP != nil && !pRunqEmpty(curP)) || rtAtomicLoadRelaxed32(&rtSched.globLen) != 0
+	var maxObjs uint32
+	var deadline int64
+	if hasMutators {
+		maxObjs = gcDedicatedMaxObjs
+		deadline = osNanotime() + gcDedicatedSliceNs
 	}
-	for {
-		c := rtAtomicLoadRelaxed32(&gcConcBgWorkers)
-		if c == 0 || rtAtomicLoadSeq32(&gcConcCycleSeq) != myCycle {
-			break
-		}
-		if rtAtomicCas32(&gcConcBgWorkers, c, c-1) {
-			break
-		}
+	scanned, wantTerm, hitSTW := gcConcScanSlice(mp, curP, 0, maxObjs, deadline, false, done)
+	if scanned > 0 {
+		rtAtomicXadd64(&gcConcBgMarkBytes, int64(scanned))
 	}
-	if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 {
+	rtAtomicXadd32(&gcConcBgWorkers, -1)
+	if hitSTW {
 		gcSTWCheck()
-		return false
+		return true
 	}
 	if wantTerm || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
 		gcConcTryMarkTerm(mp)
@@ -402,20 +396,21 @@ func gcWorkerRunIdleMark(mp *mState, curP *pState, done *uint32) bool {
 		gcConcTryMarkTerm(mp)
 		return true
 	}
-	if rtAtomicLoadRelaxed32(&gcWorkFullCnt) == 0 && mp.gcWorkBuf == nil {
+	if rtAtomicLoadRelaxed32(&gcWorkFullCnt) == 0 && mp.gcWorkBuf == nil &&
+		(mp.wbBuf == nil || (*gcWBBuf)(mp.wbBuf).count == 0) {
 		if rtAtomicLoadSeq32(&gcConcWorkersActive) == 0 && rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 {
 			gcConcTryMarkTerm(mp)
 			return true
 		}
 		return false
 	}
-	scanned, wantTerm := gcConcScanSlice(mp, curP, 0, 0, 0, true, done)
+	scanned, wantTerm, hitSTW := gcConcScanSlice(mp, curP, 0, 0, 0, true, done)
 	if scanned > 0 {
 		rtAtomicXadd64(&gcConcBgMarkBytes, int64(scanned))
 	}
-	if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 {
+	if hitSTW {
 		gcSTWCheck()
-		return false
+		return true
 	}
 	if wantTerm || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
 		gcConcTryMarkTerm(mp)
@@ -478,14 +473,14 @@ func gcMutatorAssist(mp *mState) {
 		if want > gcAssistMaxChunk {
 			want = gcAssistMaxChunk
 		}
-		scanned, wantTerm := gcConcScanSlice(mp, nil, want, 0, 0, false, nil)
+		scanned, wantTerm, hitSTW := gcConcScanSlice(mp, nil, want, 0, 0, false, nil)
 		if scanned > 0 {
 			rtAtomicXadd64(&gcConcAssistBytes, int64(scanned))
-			if int64(scanned) >= mp.gcAssistDebt {
-				mp.gcAssistDebt = 0
-			} else {
-				mp.gcAssistDebt -= int64(scanned)
-			}
+			mp.gcAssistDebt = max(mp.gcAssistDebt-int64(scanned), 0)
+		}
+		if hitSTW {
+			gcSTWCheck()
+			continue
 		}
 		if wantTerm || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
 			if gcConcTryMarkTerm(mp) {
@@ -657,10 +652,7 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	if markWall > 0 && gcCPUNs > markWall {
 		gcCPUNs = markWall
 	}
-	effStart := stw2End - int64(gcCPUNs)
-	if effStart < gcConcCycleStartNs {
-		effStart = gcConcCycleStartNs
-	}
+	effStart := max(stw2End-int64(gcCPUNs), gcConcCycleStartNs)
 	gcLimiterRecordCycle(effStart, stw2End, gcNumCycles, forced)
 	gcUpdateTrigger()
 
@@ -718,9 +710,13 @@ func gcDriveAndWaitConcurrentCycle(self *mState, startSeq uint32) {
 			break
 		}
 		if st == gcConcMarking {
-			scanned, wantTerm := gcConcScanSlice(self, nil, gcAssistMaxChunk, 0, 0, false, nil)
+			scanned, wantTerm, hitSTW := gcConcScanSlice(self, nil, gcAssistMaxChunk, 0, 0, false, nil)
 			if scanned > 0 {
 				rtAtomicXadd64(&gcConcAssistBytes, int64(scanned))
+			}
+			if hitSTW {
+				gcSTWCheck()
+				continue
 			}
 			if wantTerm || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
 				gcConcTryMarkTerm(self)

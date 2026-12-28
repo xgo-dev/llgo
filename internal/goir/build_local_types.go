@@ -1,10 +1,26 @@
 package goir
 
 import (
+	"go/token"
 	gotypes "go/types"
 	"strconv"
 	"strings"
 )
+
+func embeddedFieldMatchesTypeName(f *gotypes.Var) bool {
+	ft := gotypes.Unalias(f.Type())
+	if ptr, ok := ft.(*gotypes.Pointer); ok {
+		ft = gotypes.Unalias(ptr.Elem())
+	}
+	named, ok := ft.(*gotypes.Named)
+	if !ok || named.Obj() == nil || named.Obj().Name() != f.Name() {
+		return false
+	}
+	if token.IsExported(f.Name()) {
+		return true
+	}
+	return named.Obj().Pkg() != nil && f.Pkg() != nil && named.Obj().Pkg().Path() == f.Pkg().Path()
+}
 
 const localTypeVargenSep = "\u00b7"
 

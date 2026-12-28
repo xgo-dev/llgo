@@ -23,7 +23,7 @@ func TestCLIPCLNAndDWARFFlags(t *testing.T) {
 		{"build", "-pclntab=none", "-pclntab-load=none", "."},
 		{"build", "-pclntab=external", "-lto=thin", "."},
 		{"build", "-pclntab=external", "-lto=full", "."},
-		{"build", "-target=wasi", "-pclntab=external", "."},
+		{"build", "-target=wasi", "-pclntab=external", "-lto=thin", "."},
 		{"build", "-buildmode=c-archive", "-pclntab=external", "."},
 		{"build", "-buildmode=c-shared", "-pclntab=external", "."},
 		{"build", "-asan", "-race", "."},

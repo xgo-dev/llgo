@@ -55,20 +55,25 @@ func (fl *funcLowerer) exprHasOrderedEffect(e ast.Expr) bool {
 			// Constructing a closure does not execute its body.
 			return false
 		case *ast.CallExpr:
-			if tv, ok := fl.b.info.Types[x.Fun]; ok && tv.IsType() {
+			if tv, ok := fl.b.info.Types[ast.Unparen(x.Fun)]; ok && tv.IsType() {
 				// Pure type conversion T(v): only its argument may have ordered effects.
 				return true
 			}
-			if id, ok := ast.Unparen(x.Fun).(*ast.Ident); ok {
-				if bi, isBI := fl.b.info.Uses[id].(*gotypes.Builtin); isBI && bi != nil {
-					switch bi.Name() {
-					case "len", "cap", "real", "imag", "complex", "min", "max":
-						return true
-					}
-				}
+			if tv, ok := fl.b.info.Types[x]; ok && tv.Value != nil {
+				// Compile-time constant builtin call (e.g. len(arr), unsafe.Sizeof):
+				// not a runtime call itself, though nested non-constant calls still count.
+				return true
 			}
 			found = true
 			return false
+		case *ast.BinaryExpr:
+			if x.Op == token.LAND || x.Op == token.LOR {
+				if tv, ok := fl.b.info.Types[x]; ok && tv.Value != nil {
+					return true
+				}
+				found = true
+				return false
+			}
 		case *ast.UnaryExpr:
 			if x.Op == token.ARROW {
 				found = true

@@ -40,16 +40,30 @@ func sortedFuncSigTargets(m map[FuncSigTarget]struct{}) []FuncSigTarget {
 // conversions (e.g. http.HandlerFunc <-> func(ResponseWriter, *Request)) share
 // one indirect-call partition. Returns "" for invalid or non-Go-function types.
 func CanonicalFuncSigKey(t Type) string {
+	return canonicalFuncSigKeyFrom(t, false)
+}
+
+// CanonicalFuncSigKeySkipRecv returns the canonical signature key for a
+// concrete method signature with its receiver parameter (Param(0)) omitted,
+// matching the receiverless method value signature returned by reflect.Value.Method(i).Type().
+func CanonicalFuncSigKeySkipRecv(t Type) string {
+	return canonicalFuncSigKeyFrom(t, true)
+}
+
+func canonicalFuncSigKeyFrom(t Type, skipRecv bool) string {
 	if !t.Valid() || t.Kind() != TypeFunc || t.IsNativeFunc() {
+		return ""
+	}
+	if skipRecv && t.NumParams() < 1 {
 		return ""
 	}
 	var sb strings.Builder
 	var active []TypeID
 	var writeType func(ct Type)
-	writeFuncBody := func(ft Type) {
+	writeFuncBody := func(ft Type, startParam int) {
 		sb.WriteString("func(")
-		for i := range ft.NumParams() {
-			if i > 0 {
+		for i := startParam; i < ft.NumParams(); i++ {
+			if i > startParam {
 				sb.WriteByte(',')
 			}
 			if ft.IsVariadic() && i == ft.NumParams()-1 {
@@ -154,14 +168,14 @@ func CanonicalFuncSigKey(t Type) string {
 					sb.WriteByte('.')
 				}
 				sb.WriteString(m.Name)
-				writeFuncBody(ct.MethodSig(i))
+				writeFuncBody(ct.MethodSig(i), 0)
 			}
 			sb.WriteByte('}')
 		case TypeFunc:
 			if ct.IsNativeFunc() {
 				fmt.Fprintf(&sb, "cfunc(%d)", ct.CallConv())
 			}
-			writeFuncBody(ct)
+			writeFuncBody(ct, 0)
 		case TypeVector:
 			fmt.Fprintf(&sb, "vec<%d,", ct.ArrayLen())
 			writeType(ct.Elem())
@@ -170,7 +184,11 @@ func CanonicalFuncSigKey(t Type) string {
 			sb.WriteString(ct.Kind().String())
 		}
 	}
-	writeFuncBody(t)
+	startParam := 0
+	if skipRecv {
+		startParam = 1
+	}
+	writeFuncBody(t, startParam)
 	return sb.String()
 }
 

@@ -2,6 +2,10 @@ package types
 
 import (
 	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	gotypes "go/types"
 	"strings"
 	"testing"
 
@@ -232,5 +236,115 @@ func Use() (genmethlib.List[int64], uint16) {
 	})
 	if err != nil {
 		t.Fatalf("check genmethapp via export data: %v (diags: %v)", err, appPkg.Diagnostics())
+	}
+}
+
+func TestExportDataGenericGoVersionAndFileOverrides(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkVer := func(goVer, pkgPath string, files map[string]string, imp *exportImporter) *Package {
+		fset := token.NewFileSet()
+		var astFiles []*ast.File
+		for name, src := range files {
+			f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+			if err != nil {
+				t.Fatalf("parse %s: %v", name, err)
+			}
+			astFiles = append(astFiles, f)
+		}
+		var importer gotypes.Importer
+		if imp != nil {
+			importer = imp
+		}
+		pkg, err := (&Config{
+			Target:    spec,
+			GoVersion: goVer,
+			Scope:     directive.ScopeUser,
+			Importer:  importer,
+		}).Check(fset, pkgPath, astFiles, nil, nil)
+		if err != nil {
+			t.Fatalf("check %s: %v", pkgPath, err)
+		}
+		return pkg
+	}
+
+	libPkg := checkVer("go1.21", "example.com/verlib", map[string]string{
+		"a.go": `package verlib
+func A[T any](x T) T { return x }
+`,
+		"b.go": `//go:build go1.22
+
+package verlib
+func B[T any](x T) T { return x }
+`,
+	}, nil)
+
+	imp := ImporterFromExportData(map[string][]byte{"example.com/verlib": libPkg.ExportData()}, nil).(*exportImporter)
+	appPkg := checkVer("go1.27", "example.com/verapp", map[string]string{
+		"app.go": `package verapp
+import "example.com/verlib"
+func Use() (int, int) { return verlib.A(1), verlib.B(2) }
+`,
+	}, imp)
+
+	gp, ok := appPkg.GenericPackage("example.com/verlib")
+	if !ok || gp == nil {
+		t.Fatal("missing GenericPackage for example.com/verlib")
+	}
+	if gp.GoVersion != "go1.21" {
+		t.Fatalf("gp.GoVersion = %q, want go1.21", gp.GoVersion)
+	}
+	sawPlainA := false
+	sawBuild122B := false
+	for _, gf := range gp.Files {
+		if strings.Contains(gf.Source, "func A[") && !strings.Contains(gf.Source, "//go:build") {
+			sawPlainA = true
+		}
+		if strings.Contains(gf.Source, "func B[") && strings.HasPrefix(gf.Source, "//go:build go1.22\n\n") {
+			sawBuild122B = true
+		}
+	}
+	if !sawPlainA || !sawBuild122B {
+		t.Fatalf("unexpected generic files (plainA=%v build122B=%v): %+v", sawPlainA, sawBuild122B, gp.Files)
+	}
+
+	// go 1.17 module with //go:build go1.18 generic file + untagged var synthesized with Box[int].
+	// Note: go/types clamps explicit //go:build go1.xx file versions to max(v, go1.21).
+	dep117 := checkVer("go1.17", "example.com/dep117", map[string]string{
+		"gen.go": `//go:build go1.18
+
+package dep117
+type Box[T any] struct{ V T }
+func makeBox() Box[int] { return Box[int]{V: 42} }
+func Read[T any](x T) (T, int) { return x, cached.V }
+`,
+		"cache.go": `package dep117
+var cached = makeBox()
+`,
+	}, nil)
+	gp117, ok := dep117.GenericPackage("example.com/dep117")
+	if !ok || gp117 == nil || len(gp117.Files) != 2 {
+		t.Fatalf("dep117 GenericPackage = (%+v, %v), want 2 files", gp117, ok)
+	}
+	if gp117.GoVersion != "go1.17" {
+		t.Fatalf("gp117.GoVersion = %q, want go1.17", gp117.GoVersion)
+	}
+	reFset := token.NewFileSet()
+	var reFiles []*ast.File
+	for _, gf := range gp117.Files {
+		if !strings.HasPrefix(gf.Source, "//go:build go1.21\n\n") {
+			t.Fatalf("dep117 extracted file %s missing //go:build go1.21 header:\n%s", gf.Name, gf.Source)
+		}
+		rf, err := parser.ParseFile(reFset, gf.Name, gf.Source, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("re-parse %s: %v", gf.Name, err)
+		}
+		reFiles = append(reFiles, rf)
+	}
+	reInfo := &gotypes.Info{FileVersions: make(map[*ast.File]string)}
+	if _, err := (&gotypes.Config{GoVersion: gp117.GoVersion}).Check(gp117.PkgPath, reFset, reFiles, reInfo); err != nil {
+		t.Fatalf("re-typecheck dep117 extracted files at %s failed: %v", gp117.GoVersion, err)
 	}
 }

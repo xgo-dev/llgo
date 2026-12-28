@@ -1,16 +1,21 @@
 package dag
 
 import (
+	"context"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
+	"github.com/xgo-dev/llgo/internal/cgo"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
@@ -252,5 +257,113 @@ func TestNativeUnit_CXXFlagsIsolationCacheAndCompilerResolution(t *testing.T) {
 	}
 	if !isClangXXBinary(fakeClangXX) || isClangXXBinary(fakeClang) {
 		t.Fatalf("isClangXXBinary mismatch: clang++=%v clang=%v", isClangXXBinary(fakeClangXX), isClangXXBinary(fakeClang))
+	}
+}
+
+type stubPkgConfigResolver struct {
+	cflags []string
+	libs   []string
+}
+
+func (r stubPkgConfigResolver) PkgConfig(_ context.Context, args []string) ([]string, error) {
+	if slices.Contains(args, "--cflags") {
+		return slices.Clone(r.cflags), nil
+	}
+	return slices.Clone(r.libs), nil
+}
+
+func (r stubPkgConfigResolver) LLVMConfig(_ context.Context, _ []string) ([]string, error) {
+	return nil, nil
+}
+
+func TestNativeUnit_PkgConfigCFlagsForwardToCXXWithoutLeakingCOnlyFlags(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `package inih
+
+// #cgo CPPFLAGS: -DFROM_CPP=1
+// #cgo CFLAGS: -std=c11
+// #cgo CXXFLAGS: -std=c++17
+// #cgo pkg-config: INIReader
+import "C"
+`
+	fset := token.NewFileSet()
+	pf, err := parser.ParseFile(fset, "inih.go", []byte(src), spec.GOOS, spec.GOARCH, directive.ScopeUser)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	cgoRes, err := cgo.Process(context.Background(), []*parser.ParsedFile{pf}, cgo.Options{
+		PkgPath: "example.com/inih",
+		PkgDir:  "/tmp/inih",
+		Target:  spec,
+		Fset:    fset,
+		Sources: map[string][]byte{"inih.go": []byte(src)},
+		FlagResolver: stubPkgConfigResolver{
+			cflags: []string{"-I/opt/inih/include", "-DINIH_PKG=1"},
+			libs:   []string{"-L/opt/inih/lib", "-lINIReader"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("cgo.Process: %v", err)
+	}
+	for _, d := range cgoRes.Diagnostics {
+		if d.IsError() {
+			t.Fatalf("unexpected cgo diagnostic: %s", d.Error())
+		}
+	}
+
+	cm := &cgoPkgMeta{
+		pkgDir:   "/tmp/inih",
+		cgoHash:  cgoRes.CgoHash,
+		cppFlags: slices.Clone(cgoRes.Flags.CPPFLAGS),
+		cFlags:   slices.Clone(cgoRes.Flags.CFLAGS),
+		cxxFlags: slices.Clone(cgoRes.Flags.CXXFLAGS),
+		ldFlags:  slices.Clone(cgoRes.Flags.LDFLAGS),
+	}
+
+	// Simulate warm L2 disk reload: cppFlags/cFlags round-trip via diskCgoMeta,
+	// cxxFlags reloads via sidecar cache keyed by cgoHash.
+	reloaded := fromDiskCgoMeta(toDiskCgoMeta(cm))
+	wantCPP := []string{"-DFROM_CPP=1", "-I/opt/inih/include", "-DINIH_PKG=1"}
+
+	for _, name := range []string{"reader.cpp", "reader.cc", "reader.cxx", "reader.mm"} {
+		if !isClangCXXSource(name) {
+			t.Fatalf("isClangCXXSource(%q) = false", name)
+		}
+		cppFlags, langFlags := nativeUnitCgoFlags(reloaded, true, cm.cxxFlags)
+		if !slices.Equal(cppFlags, wantCPP) {
+			t.Fatalf("%s cppFlags = %v, want %v", name, cppFlags, wantCPP)
+		}
+		if !slices.Equal(langFlags, []string{"-std=c++17"}) {
+			t.Fatalf("%s langFlags = %v, want [-std=c++17]", name, langFlags)
+		}
+		if slices.Contains(cppFlags, "-std=c11") || slices.Contains(langFlags, "-std=c11") {
+			t.Fatalf("%s unexpectedly received C-only -std=c11: cpp=%v lang=%v", name, cppFlags, langFlags)
+		}
+	}
+
+	cCPP, cLang := nativeUnitCgoFlags(reloaded, false, cm.cxxFlags)
+	if !slices.Equal(cCPP, wantCPP) || !slices.Equal(cLang, []string{"-std=c11"}) {
+		t.Fatalf("helper.c flags = (%v, %v), want (%v, [-std=c11])", cCPP, cLang, wantCPP)
+	}
+
+	// Cache keys for BOTH .cpp and .c must change when pkg-config --cflags changes.
+	natTC := &toolchain.NativeToolchain{Clang: "/fake/bin/clang", ClangXX: "/fake/bin/clang++", SDKPath: "/fake/sdk"}
+	var hdr [32]byte
+	body := []byte("int f() { return 1; }\n")
+	kCpp1 := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/inih", cm.pkgDir, "reader.cpp", body, hdr, cm, cm.cxxFlags, true, false, false)
+	kC1 := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/inih", cm.pkgDir, "helper.c", body, hdr, cm, cm.cxxFlags, false, false, false)
+
+	cmAltPC := *cm
+	cmAltPC.cppFlags = []string{"-DFROM_CPP=1", "-I/opt/inih-v2/include", "-DINIH_PKG=2"}
+	kCpp2 := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/inih", cm.pkgDir, "reader.cpp", body, hdr, &cmAltPC, cmAltPC.cxxFlags, true, false, false)
+	kC2 := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/inih", cm.pkgDir, "helper.c", body, hdr, &cmAltPC, cmAltPC.cxxFlags, false, false, false)
+	if kCpp1 == kCpp2 {
+		t.Fatal(".cpp cache key must change when pkg-config --cflags changes")
+	}
+	if kC1 == kC2 {
+		t.Fatal(".c cache key must change when pkg-config --cflags changes")
 	}
 }
