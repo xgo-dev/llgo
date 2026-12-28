@@ -72,3 +72,8 @@ go.work*
 *.img
 *.zip
 *.stamp
+
+# Build intermediates
+*.o
+*.obj
+pkg/esp/internal/espsr/scripts/obj/
