@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/packages"
 )
 
@@ -622,21 +623,14 @@ func defaultImportName(importPath string) string {
 }
 
 func scanLinknameBlockers(f *ast.File, blocked map[string]bool) {
-	for _, cg := range f.Comments {
-		for _, cm := range cg.List {
-			txt := cm.Text
-			if !strings.HasPrefix(txt, "//go:linkname ") && !strings.HasPrefix(txt, "//llgo:link ") {
-				continue
-			}
-			fields := strings.Fields(txt)
-			if len(fields) < 3 {
-				continue
-			}
-			targetSym := fields[len(fields)-1]
-			for _, p := range []string{pkgPathFmt, pkgPathBinary, pkgPathJSON} {
-				if strings.HasPrefix(targetSym, p+".") {
-					blocked[p] = true
-				}
+	fd := directive.ParseFile(nil, f, "", "", directive.ScopeUser)
+	for _, d := range fd.All() {
+		if !d.IsLink() || d.LinkOrigin != directive.LinkOriginGo {
+			continue
+		}
+		for _, p := range []string{pkgPathFmt, pkgPathBinary, pkgPathJSON} {
+			if strings.HasPrefix(d.LinkTarget, p+".") {
+				blocked[p] = true
 			}
 		}
 	}

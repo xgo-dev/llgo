@@ -179,20 +179,24 @@ const (
 	KindLLGoInternalWeak // //llgointernal:weak (weak symbol definition / extern_weak; runtime/stdlib only)
 
 	// Standard Go directives honored by LLGo
-	KindGoLinkname         // //go:linkname local [target] (C./stdcall./llvm./llgo.*/llgointernal.*)
-	KindGoExport           // //export <name>
-	KindGoWasmExport       // //go:wasmexport <name>
-	KindGoWasmImport       // //go:wasmimport <module> <name>
-	KindGoEmbed            // //go:embed <pattern...>
-	KindGoNoInline         // //go:noinline
-	KindGoNoEscape         // //go:noescape
-	KindGoNoSplit          // //go:nosplit
-	KindGoNoInterface      // //go:nointerface
-	KindGoUintptrEscapes   // //go:uintptrescapes
-	KindGoUintptrKeepAlive // //go:uintptrkeepalive
-	KindGoCgoImportDyn     // //go:cgo_import_dynamic
-	KindGoCgoImportStatic  // //go:cgo_import_static
-	KindGoCgoLDFlag        // //go:cgo_ldflag
+	KindGoLinkname           // //go:linkname local [target] (C./stdcall./llvm./llgo.*/llgointernal.*)
+	KindGoExport             // //export <name>
+	KindGoWasmExport         // //go:wasmexport <name>
+	KindGoWasmImport         // //go:wasmimport <module> <name>
+	KindGoEmbed              // //go:embed <pattern...>
+	KindGoNoInline           // //go:noinline
+	KindGoNoEscape           // //go:noescape
+	KindGoNoSplit            // //go:nosplit
+	KindGoNoInterface        // //go:nointerface
+	KindGoNoWriteBarrier     // //go:nowritebarrier
+	KindGoNoWriteBarrierRec  // //go:nowritebarrierrec
+	KindGoYesWriteBarrierRec // //go:yeswritebarrierrec
+	KindGoSystemStack        // //go:systemstack
+	KindGoUintptrEscapes     // //go:uintptrescapes
+	KindGoUintptrKeepAlive   // //go:uintptrkeepalive
+	KindGoCgoImportDyn       // //go:cgo_import_dynamic
+	KindGoCgoImportStatic    // //go:cgo_import_static
+	KindGoCgoLDFlag          // //go:cgo_ldflag
 
 	// Explicitly retired legacy directives (emit migration diag naming the #3337 replacement)
 	KindDeprecated // //llgo:export, //llgo:skip, //llgo:skipall, //llgo:env, //llgo:type, LLGoPackage, LLGoFiles

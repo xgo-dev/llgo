@@ -147,6 +147,34 @@ func parseDirectiveFixture(src, goos, goarch string, scope directive.PackageScop
 	return fd, codes
 }
 
+// verifyFuncPragmaAttachment checks positive attachment, detached-comment
+// tolerance, and LLGO0102 rejection on non-func declarations and inside func
+// bodies for a function-scoped //go:<name> directive.
+func verifyFuncPragmaAttachment(name string, posFD *directive.FileDirectives, wantKind directive.Kind) bool {
+	all := posFD.All()
+	if len(all) != 1 || all[0].Kind != wantKind || all[0].Target == nil || all[0].LocalName != "f" {
+		return false
+	}
+	detFD, detCodes := parseDirectiveFixture(
+		fmt.Sprintf("package p\n//go:%s\n\nfunc detached() {}\n", name),
+		"linux", "amd64", directive.ScopeUser,
+	)
+	if len(detCodes) != 0 || len(detFD.All()) != 0 {
+		return false
+	}
+	for _, badSrc := range []string{
+		fmt.Sprintf("package p\n//go:%s\nvar x int\n", name),
+		fmt.Sprintf("package p\n//go:%s\ntype T struct{}\n", name),
+		fmt.Sprintf("package p\nfunc f() {\n//go:%s\n}\n", name),
+	} {
+		_, codes := parseDirectiveFixture(badSrc, "linux", "amd64", directive.ScopeUser)
+		if len(codes) != 1 || codes[0] != "LLGO0102" {
+			return false
+		}
+	}
+	return true
+}
+
 // directiveGapManifest tracks any directive currently missing full coverage.
 var directiveGapManifest = []directiveGap{}
 
@@ -296,6 +324,50 @@ func TestDirectiveCoverageRatchet(t *testing.T) {
 			scope:    directive.ScopeUser,
 			src:      "package p\ntype T struct{}\n//go:nointerface\nfunc (T) m() {}\n",
 			wantKind: directive.KindGoNoInterface,
+		},
+		{
+			id:       "kind:KindGoNoWriteBarrier",
+			goos:     "linux",
+			goarch:   "amd64",
+			scope:    directive.ScopeUser,
+			src:      "package p\n//go:nowritebarrier // trailing comment\nfunc f() {}\n",
+			wantKind: directive.KindGoNoWriteBarrier,
+			verify: func(fd *directive.FileDirectives) bool {
+				return verifyFuncPragmaAttachment("nowritebarrier", fd, directive.KindGoNoWriteBarrier)
+			},
+		},
+		{
+			id:       "kind:KindGoNoWriteBarrierRec",
+			goos:     "linux",
+			goarch:   "amd64",
+			scope:    directive.ScopeUser,
+			src:      "package p\n//go:nowritebarrierrec // trailing comment\nfunc f() {}\n",
+			wantKind: directive.KindGoNoWriteBarrierRec,
+			verify: func(fd *directive.FileDirectives) bool {
+				return verifyFuncPragmaAttachment("nowritebarrierrec", fd, directive.KindGoNoWriteBarrierRec)
+			},
+		},
+		{
+			id:       "kind:KindGoYesWriteBarrierRec",
+			goos:     "linux",
+			goarch:   "amd64",
+			scope:    directive.ScopeUser,
+			src:      "package p\n//go:yeswritebarrierrec // trailing comment\nfunc f() {}\n",
+			wantKind: directive.KindGoYesWriteBarrierRec,
+			verify: func(fd *directive.FileDirectives) bool {
+				return verifyFuncPragmaAttachment("yeswritebarrierrec", fd, directive.KindGoYesWriteBarrierRec)
+			},
+		},
+		{
+			id:       "kind:KindGoSystemStack",
+			goos:     "linux",
+			goarch:   "amd64",
+			scope:    directive.ScopeUser,
+			src:      "package p\n//go:systemstack // trailing comment\nfunc f() {}\n",
+			wantKind: directive.KindGoSystemStack,
+			verify: func(fd *directive.FileDirectives) bool {
+				return verifyFuncPragmaAttachment("systemstack", fd, directive.KindGoSystemStack)
+			},
 		},
 		{
 			id:       "kind:KindGoUintptrEscapes",
