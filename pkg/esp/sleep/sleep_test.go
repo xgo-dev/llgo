@@ -21,6 +21,7 @@ func resetState() {
 	touchArmed = false
 	touchChan = 0
 	touchThresh = 0
+	lpCoreArmed = false
 	lightSlept = false
 }
 
@@ -151,6 +152,33 @@ func TestDisableAllAndWakeMask(t *testing.T) {
 	}
 }
 
+func TestEnableLPCore(t *testing.T) {
+	resetState()
+	if CauseLPCore != 1<<0 {
+		t.Fatalf("CauseLPCore = %#x, want BIT(0) (PMU_LP_CORE_WAKEUP_HP_EN)", CauseLPCore)
+	}
+	if validCauseMask&uint32(CauseLPCore) == 0 {
+		t.Fatalf("validCauseMask = %#x lacks CauseLPCore", validCauseMask)
+	}
+	EnableLPCore()
+	if !lpCoreArmed || wakeMask() != uint32(CauseLPCore) {
+		t.Fatalf("EnableLPCore armed=%v mask=%#x", lpCoreArmed, wakeMask())
+	}
+	_ = EnableTimer(time.Second)
+	if wakeMask() != uint32(CauseLPCore|CauseTimer) {
+		t.Fatalf("lp core+timer wakeMask = %#x", wakeMask())
+	}
+	DisableLPCore()
+	if lpCoreArmed || wakeMask() != uint32(CauseTimer) {
+		t.Fatalf("DisableLPCore left armed=%v mask=%#x", lpCoreArmed, wakeMask())
+	}
+	EnableLPCore()
+	DisableAll()
+	if lpCoreArmed || wakeMask() != 0 {
+		t.Fatalf("DisableAll left lp core armed=%v mask=%#x", lpCoreArmed, wakeMask())
+	}
+}
+
 func TestTimerTicks(t *testing.T) {
 	resetState()
 	if got := timerTicks(136000); got != 0 {
@@ -208,6 +236,9 @@ func TestWakeCause(t *testing.T) {
 	}
 	if got := wakeCause(resetCauseDeepSleep, uint32(CauseTouch), false); got != CauseTouch {
 		t.Fatalf("deep sleep touch WakeCause = %#x", got)
+	}
+	if got := wakeCause(resetCauseDeepSleep, uint32(CauseLPCore), false); got != CauseLPCore {
+		t.Fatalf("deep sleep lp core WakeCause = %#x", got)
 	}
 	// A light sleep wake makes the status meaningful without a reset.
 	if got := wakeCause(0x01, uint32(CauseTimer), true); got != CauseTimer {

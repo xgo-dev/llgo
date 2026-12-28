@@ -35,6 +35,11 @@
 //     needs the touch sensor to have been configured first with
 //     pkg/esp/touch (Init + Config). The PMU samples it through the LP
 //     domain in both sleep modes.
+//   - EnableLPCore arms the LP core wakeup (PMU_LP_CORE_WAKEUP_HP_EN): the
+//     LP peripheral domain and its fast clock stay powered during a deep
+//     sleep so an LP core program (pkg/esp/lpcore) can keep running and
+//     wake the HP core through PMU_HP_LP_CPU_COMM.lp_trigger_hp. It is a
+//     deep-sleep source.
 //
 // # Retention memory
 //
@@ -194,14 +199,15 @@ const (
 type Cause uint32
 
 const (
-	CauseNone  Cause = 0
-	CauseTimer Cause = 1 << 13 // PMU_RTC_TIMER_WAKEUP_EN
-	CauseGPIO  Cause = 1 << 12 // PMU_EXT1_WAKEUP_EN
-	CauseTouch Cause = 1 << 11 // PMU_TOUCH_WAKEUP_EN
+	CauseNone   Cause = 0
+	CauseLPCore Cause = 1 << 0  // PMU_LP_CORE_WAKEUP_HP_EN
+	CauseTimer  Cause = 1 << 13 // PMU_RTC_TIMER_WAKEUP_EN
+	CauseGPIO   Cause = 1 << 12 // PMU_EXT1_WAKEUP_EN
+	CauseTouch  Cause = 1 << 11 // PMU_TOUCH_WAKEUP_EN
 )
 
 // validCauseMask is the set of sources this package can arm and report.
-const validCauseMask = uint32(CauseTimer | CauseGPIO | CauseTouch)
+const validCauseMask = uint32(CauseLPCore | CauseTimer | CauseGPIO | CauseTouch)
 
 // Has reports whether the wakeup set contains s.
 func (c Cause) Has(s Cause) bool { return c&s != 0 }
@@ -224,6 +230,7 @@ var (
 	touchArmed  bool
 	touchChan   uint32
 	touchThresh uint32
+	lpCoreArmed bool // the LP core may wake the HP core
 	lightSlept  bool // the most recent sleep that ran was a light sleep
 )
 
@@ -305,11 +312,27 @@ func DisableTouch() {
 	touchThresh = 0
 }
 
+// EnableLPCore arms the LP core wakeup: the LP peripheral domain and its
+// fast clock stay powered while the HP core sleeps, so the LP core keeps
+// running and its PMU_HP_LP_CPU_COMM.lp_trigger_hp pulse wakes the HP
+// core. The LP core program itself is loaded and started with
+// pkg/esp/lpcore. Only the S31 has an LP core; the C3 backend reports an
+// unsupported error.
+func EnableLPCore() {
+	lpCoreArmed = true
+}
+
+// DisableLPCore disarms the LP core wakeup source.
+func DisableLPCore() {
+	lpCoreArmed = false
+}
+
 // DisableAll disarms every wakeup source.
 func DisableAll() {
 	DisableTimer()
 	DisableGPIO()
 	DisableTouch()
+	DisableLPCore()
 }
 
 // wakeMask is the hardware wakeup-enable mask for the armed sources.
@@ -323,6 +346,9 @@ func wakeMask() uint32 {
 	}
 	if touchArmed {
 		m |= uint32(CauseTouch)
+	}
+	if lpCoreArmed {
+		m |= uint32(CauseLPCore)
 	}
 	return m
 }

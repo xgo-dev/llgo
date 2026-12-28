@@ -157,9 +157,16 @@ func hwResetCause() uint32 {
 }
 
 // hwWakeupStatus reads the PMU wakeup cause word (opaque bitmask whose
-// bit positions are the wakeup-enable mask bits).
+// bit positions are the wakeup-enable mask bits). The PMU clears its
+// wakeup cause word when an LP core program requests sleep, so an LP core
+// wake falls back to the copy the program saved in LP_SYS LP_STORE9
+// (lp_sys_ll_load_wakeup_cause, SOC_LP_CORE_HW_AUTO_CLRWAKEUPCAUSE).
 func hwWakeupStatus() uint32 {
-	return mmio.Read32(slPmuBase + slPmuSlpWakeupStatusOff)
+	status := mmio.Read32(slPmuBase + slPmuSlpWakeupStatusOff)
+	if status != 0 {
+		return status
+	}
+	return mmio.Read32(slLpSysBase + slLpSysStore9Off)
 }
 
 // releaseDomainForces clears the six force bits of every PMU power-domain
@@ -239,7 +246,11 @@ func pick(cond bool, a, b uint32) uint32 {
 // one sleep: power domains, ICG clocks, analog regulators and the memory
 // keep-on mask. deep selects the deep-sleep (everything off) shape; the
 // light-sleep shape keeps the crystal, memory and LP domain powered.
-func programSleepState(deep bool) {
+// lpCore keeps the LP peripheral domain and its RC_FAST/FOSC clock up so
+// an LP core program keeps running during a deep sleep (IDF clears
+// PD_LP_PERIPH and PD_RC_FAST in sleep_flags when the LP core wakeup is
+// armed).
+func programSleepState(deep, lpCore bool) {
 	useXtal32k := slowClockIsXtal32k()
 
 	mmio.Write32(slPmuBase+slPmuHpSleepDigPowerOff, pick(deep, slHpSleepDigPowerDeep, slHpSleepDigPowerLight))
@@ -250,7 +261,14 @@ func programSleepState(deep bool) {
 	mmio.Write32(slPmuBase+slPmuHpSleepIcgFunc1Off, 0)
 	mmio.Write32(slPmuBase+slPmuHpSleepIcgApb1Off, 0)
 	mmio.Write32(slPmuBase+slPmuHpSleepIcgModemOff, 0)
-	mmio.Write32(slPmuBase+slPmuHpSleepSysCntlOff, pick(deep, slHpSleepSysCntlDeep, slHpSleepSysCntlLight))
+	sysCntl := pick(deep, slHpSleepSysCntlDeep, slHpSleepSysCntlLight)
+	if deep && lpCore {
+		// PMU_SLEEP_DIGITAL_DSLP_CONFIG_DEFAULT ties lp_pad_hold_all to
+		// PD_LP_PERIPH: a powered LP peripheral domain means the LP pads
+		// are not held.
+		sysCntl &^= slSysCntlLpHoldAll
+	}
+	mmio.Write32(slPmuBase+slPmuHpSleepSysCntlOff, sysCntl)
 	mmio.Write32(slPmuBase+slPmuHpSleepClkPowerOff, slHpSleepClkPower)
 	mmio.Write32(slPmuBase+slPmuHpSleepSysclkOff, slHpSleepSysClk)
 	mmio.Write32(slPmuBase+slPmuHpSleepBiasOff, pick(deep, slHpSleepBiasDeep, slHpSleepBiasLight))
@@ -271,6 +289,13 @@ func programSleepState(deep bool) {
 		lpSlpClk = 0
 		lpDig = slLpSleepDigPowerDeep
 		lpXtal = slLpSleepXtalDeep
+		if lpCore {
+			// The LP core runs through the deep sleep: the LP peripheral
+			// domain (LP_SLEEP peri_pd_en) and the RC_FAST/FOSC clock
+			// (LP_SLEEP xpd_fosc) stay powered.
+			lpSlpClk = slLpClkFosc
+			lpDig = 0
+		}
 		if useXtal32k {
 			lpActClk |= slLpClkXtal32k
 			lpSlpClk |= slLpClkXtal32k
@@ -527,7 +552,7 @@ func hwEnter(req sleepReq) int32 {
 		armTouch(req.touchChan, req.touchThresh)
 	}
 
-	programSleepState(deep)
+	programSleepState(deep, wakeMask&uint32(CauseLPCore) != 0)
 	programSleepParams(deep, hz, fastHz)
 
 	// Tell the ROM which sleep kind this is (LP_SYS STORE8 bit 0, read by

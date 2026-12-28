@@ -135,7 +135,10 @@ func TestSleepWakeSourceBits(t *testing.T) {
 	if CauseTouch != 1<<11 { // PMU_TOUCH_WAKEUP_EN BIT(11)
 		t.Fatalf("CauseTouch = %#x, want BIT(11)", CauseTouch)
 	}
-	if validCauseMask != (1<<11)|(1<<12)|(1<<13) {
+	if CauseLPCore != 1<<0 { // PMU_LP_CORE_WAKEUP_HP_EN BIT(0)
+		t.Fatalf("CauseLPCore = %#x, want BIT(0)", CauseLPCore)
+	}
+	if validCauseMask != (1<<0)|(1<<11)|(1<<12)|(1<<13) {
 		t.Fatalf("validCauseMask = %#x", validCauseMask)
 	}
 }

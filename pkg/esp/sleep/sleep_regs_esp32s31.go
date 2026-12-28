@@ -293,6 +293,7 @@ const (
 // LP_SYS (LP_SYSTEM_REG_*) registers.
 const (
 	slLpSysStore8Off   uintptr = 0x4c  // LP_SYSTEM_REG_LP_STORE8_REG; RTC_SLEEP_MODE_REG (rom/rtc.h)
+	slLpSysStore9Off   uintptr = 0x50  // LP_SYSTEM_REG_LP_STORE9_REG: LP core saved wakeup cause
 	slLpSysPadctrlOff  uintptr = 0x1c4 // LP_SYSTEM_REG_PADCTRL_REG
 	slLpSysPadMuxSel   uint32  = 0xFF  // pad_mux_sel [7:0]: 1 = pad controlled by LP iomux
 	slLpSysPadHoldBase uint    = 8     // pad_hold [15:8] bit p
