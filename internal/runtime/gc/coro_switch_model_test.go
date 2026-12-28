@@ -27,15 +27,25 @@ const (
 	coroMutantCoroDriveSuspendsDuringNativeUnwind
 	coroMutantLockOSThreadMigratesCoroG
 	coroMutantPreemptPollSkipsSingleMCoro
+	coroMutantSingleMStepOmitsDone
+	coroMutantWakeDirectOmitsExtAndLockedResult
+	coroMutantRecoverOmitsDeferUnwindHostSlot
+	coroMutantCoroStepKillsGoexitPendingWithLiveSusp
+	coroMutantEndCatchDropsPanicOnDeferSuspend
 )
 
 const (
-	csModeNormalBlock   uint8 = 0 // Producer blocks on <-ch/Sleep then yield(7)
-	csModeYield         uint8 = 1 // Producer calls Gosched then yield(7)
-	csModeCCallbackPark uint8 = 2 // Producer enters C->Go callback and direct-parks on <-ch
-	csModeGoexitAfter   uint8 = 3 // Producer blocks on <-ch then calls runtime.Goexit()
-	csModeStopInPanic   uint8 = 4 // Consumer panicking (ehInUnwind) calls defer stop(); prod defer blocks on <-ch
-	csModeLockOSThread  uint8 = 5 // Producer on gMainM calls LockOSThread -> Sleep -> UnlockOSThread -> yield(7)
+	csModeNormalBlock         uint8 = 0  // Producer blocks on <-ch/Sleep then yield(7)
+	csModeYield               uint8 = 1  // Producer calls Gosched then yield(7)
+	csModeCCallbackPark       uint8 = 2  // Producer enters C->Go callback and direct-parks on <-ch
+	csModeGoexitAfter         uint8 = 3  // Producer blocks on <-ch then calls runtime.Goexit()
+	csModeStopInPanic         uint8 = 4  // Consumer panicking (ehInUnwind) calls defer stop(); prod defer blocks on <-ch
+	csModeLockOSThread        uint8 = 5  // Producer on gMainM calls LockOSThread -> Sleep -> UnlockOSThread -> yield(7)
+	csModeSingleMLongSibling  uint8 = 6  // Single-M direct coro wait with sibling 1-hour timer armed
+	csModeForeignNestedDirect uint8 = 7  // Foreign M (mp.id<0) nested iter.Pull outer.gp direct-parked on inner.waitDone
+	csModeDeferUnwindReplace  uint8 = 8  // Coro-split $deferUnwind replacement panic recovered by consumer defer
+	csModeGoexitDeferSuspend  uint8 = 9  // Producer Goexit defer suspends on Sleep/yield via goexitDeferResume
+	csModePanicDeferSuspend   uint8 = 10 // Producer panic defer suspends on Sleep/yield via panicDeferResume then recovers
 )
 
 const (
@@ -88,6 +98,15 @@ type coroSwitchState struct {
 	migratedCoroLivelk bool
 	prodDeferDone      bool
 	callerGoexited     bool
+	// Fields for single-M long sibling timer, foreign nested direct wake,
+	// $deferUnwind panic replacement, and Goexit/panic defer suspension.
+	foreignExtWait     bool // caller direct-parked on foreign M (rtLockedMs==0, extParked==true)
+	sleptOnLongSibling bool // rtStepSingleMSlow slept on sibling 1-hour timer after *done!=0
+	hostSlotRecovered  bool // enclosing host slot marked recovered when $deferUnwind recovered
+	outerPanicLeaked   bool // host ehEndCatch re-threw replaced outer panic
+	goexitDeferDropped bool // rtCoroStepOnce killed gp on gFlagGoexitPending despite live susp
+	panicWrapped       bool // ehEndCatch wrapped suspended defer in rtPanicDeferFrame{ex}
+	prodPanicLost      bool // resumed defer recover() returned nil because panic was lost
 }
 
 func (s coroSwitchState) checkSafety() string {
@@ -109,15 +128,31 @@ func (s coroSwitchState) checkSafety() string {
 	if s.migratedCoroLivelk {
 		return "CoroLockOSThreadMigration Violation: LockOSThread set gFlagNeedWorkerM on gp.isCoro causing livelock"
 	}
+	if s.sleptOnLongSibling {
+		return "LongSiblingSleep Violation: rtStepSingleMSlow ignored *done!=0 and slept on sibling long timer"
+	}
+	if s.outerPanicLeaked {
+		return "OuterPanicLeaked Violation: $deferUnwind recovery failed to mark replaced host slot recovered"
+	}
+	if s.goexitDeferDropped {
+		return "GoexitDeferDropped Violation: rtCoroStepOnce destroyed live goexitDeferResume suspFrame on gFlagGoexitPending"
+	}
+	if s.prodPanicLost {
+		return "ProducerPanicLost Violation: ehEndCatch dropped active panic when defer suspended before recover()"
+	}
 	if s.callerPC == csCallerDone {
 		switch s.mode {
-		case csModeGoexitAfter:
-			if !s.callerGoexited {
-				return "MissedGoexitPropagation Violation: consumer did not propagate producer Goexit"
+		case csModeGoexitAfter, csModeGoexitDeferSuspend:
+			if !s.callerGoexited || (s.mode == csModeGoexitDeferSuspend && !s.prodDeferDone) {
+				return "MissedGoexitPropagation Violation: consumer did not propagate producer Goexit after defer"
 			}
-		case csModeStopInPanic:
+		case csModeStopInPanic, csModeSingleMLongSibling, csModeForeignNestedDirect:
 			if !s.prodDeferDone || !s.consumerPanicAlive {
 				return fmt.Sprintf("StopInPanic Violation: prodDeferDone=%v consumerPanicAlive=%v", s.prodDeferDone, s.consumerPanicAlive)
+			}
+		case csModeDeferUnwindReplace:
+			if !s.prodDeferDone || !s.hostSlotRecovered {
+				return "OuterPanicLeaked Violation: replacement panic recovery did not clear host panic slot"
 			}
 		default:
 			if !s.switched || s.yieldedVal != 7 {
@@ -137,19 +172,33 @@ func (s coroSwitchState) isTerminal() bool {
 		return s.prodPC == csProdYielded && s.switched && s.yieldedVal == 7
 	case csModeGoexitAfter:
 		return s.prodPC == csProdGoexited && s.wakerPC == csWakerFinished && s.callerGoexited
-	case csModeStopInPanic:
+	case csModeGoexitDeferSuspend:
+		return s.prodPC == csProdGoexited && s.wakerPC == csWakerFinished && s.prodDeferDone && s.callerGoexited
+	case csModeStopInPanic, csModeSingleMLongSibling, csModeForeignNestedDirect:
 		return s.prodDeferDone && s.consumerPanicAlive && s.wakerPC == csWakerFinished
+	case csModeDeferUnwindReplace:
+		return s.prodDeferDone && s.hostSlotRecovered
 	default:
 		return s.prodPC == csProdYielded && s.wakerPC == csWakerFinished && s.switched && s.yieldedVal == 7
 	}
 }
 
-func wakeCallerFromCoro(ns *coroSwitchState) {
+func wakeCallerFromCoro(ns *coroSwitchState, mut coroSwitchMutant) {
 	ns.waitDone = true
 	ns.coroWaitActive = false
-	if ns.callerDirect || ns.mode == csModeStopInPanic {
+	if ns.callerDirect || ns.mode == csModeStopInPanic || ns.mode == csModeSingleMLongSibling || ns.mode == csModeForeignNestedDirect {
+		// In csModeForeignNestedDirect, outer.gp has role=Normal, execKind=Stackless,
+		// and rtLockedMs==0 (mp.id < 0). rtWakeDirectParkedG MUST wake via
+		// wokeLocked (rtLockedWorkerWake) || rtExtWaiters!=0.
+		if ns.foreignExtWait && mut == coroMutantWakeDirectOmitsExtAndLockedResult {
+			return
+		}
 		ns.futexSeq++
 		if ns.callerPC == csCallerParked {
+			if ns.mode == csModeSingleMLongSibling && mut == coroMutantSingleMStepOmitsDone {
+				ns.sleptOnLongSibling = true
+				return
+			}
 			ns.callerPC = csCallerRunnable
 		}
 		return
@@ -173,7 +222,7 @@ func coroSwitchNextStates(s coroSwitchState, mut coroSwitchMutant) []bfsEdge[cor
 		out = append(out, bfsEdge[coroSwitchState]{l, ns})
 	}
 
-	inUnwind := s.mode == csModeStopInPanic && s.consumerPanicAlive
+	inUnwind := (s.mode == csModeStopInPanic || s.mode == csModeSingleMLongSibling || s.mode == csModeForeignNestedDirect) && s.consumerPanicAlive
 	canSuspCaller := !s.callerDirect && !inUnwind
 
 	switch s.callerPC {
@@ -181,6 +230,41 @@ func coroSwitchNextStates(s coroSwitchState, mut coroSwitchMutant) []bfsEdge[cor
 		switch s.prodPC {
 		case csProdRunningPreBlock:
 			switch s.mode {
+			case csModeDeferUnwindReplace:
+				// Consumer host F panicked "outer" -> F$deferUnwind runs defer stop()
+				// which panics "prod-err" -> F$deferUnwind catches "prod-err" and runs
+				// consumer's recover() defer -> F runs ehEndCatch(&hostSlot).
+				emit("DeferUnwind:replacePanic+recover->endCatchHost", func(ns *coroSwitchState) {
+					ns.prodDeferDone = true
+					if mut == coroMutantRecoverOmitsDeferUnwindHostSlot {
+						ns.hostSlotRecovered = false
+						ns.outerPanicLeaked = true
+					} else {
+						ns.hostSlotRecovered = true
+					}
+					ns.callerPC = csCallerDone
+				})
+			case csModeGoexitDeferSuspend:
+				if mut == coroMutantCoroStepKillsGoexitPendingWithLiveSusp {
+					emit("Prod:Goexit->deferSuspends->mutantCoroStepKillsLiveSusp", func(ns *coroSwitchState) {
+						ns.goexitDeferDropped = true
+					})
+				} else {
+					emit("Prod:Goexit->deferSuspends(goexitDeferResume)->CoroDrive", func(ns *coroSwitchState) {
+						ns.switched, ns.gpParked = false, true
+						ns.gpParkState = uint8(modelGParkParking)
+						ns.prodPC, ns.wakerPC = csProdBlocked, csWakerReady
+						ns.callerPC = csCallerPrepCaller
+					})
+				}
+			case csModePanicDeferSuspend:
+				emit("Prod:panic->deferSuspends(panicDeferResume)->CoroDrive", func(ns *coroSwitchState) {
+					ns.switched, ns.gpParked = false, true
+					ns.gpParkState = uint8(modelGParkParking)
+					ns.panicWrapped = mut != coroMutantEndCatchDropsPanicOnDeferSuspend
+					ns.prodPC, ns.wakerPC = csProdBlocked, csWakerReady
+					ns.callerPC = csCallerPrepCaller
+				})
 			case csModeYield:
 				emit("Prod:Gosched(nonParked)->suspendToCoroswitch", func(ns *coroSwitchState) {
 					ns.switched, ns.gpParked, ns.gpParkState = false, false, uint8(modelGParkNone)
@@ -249,7 +333,23 @@ func coroSwitchNextStates(s coroSwitchState, mut coroSwitchMutant) []bfsEdge[cor
 						ns.prodPC, ns.callerGoexited, ns.callerPC = csProdGoexited, true, csCallerDone
 					})
 				}
-			case csModeStopInPanic:
+			case csModeGoexitDeferSuspend:
+				emit("Prod:goexitDeferResume->finished+ehRaiseGoexit->propagateOnCaller", func(ns *coroSwitchState) {
+					ns.prodDeferDone, ns.prodPC, ns.callerGoexited, ns.callerPC = true, csProdGoexited, true, csCallerDone
+				})
+			case csModePanicDeferSuspend:
+				if !s.panicWrapped {
+					emit("Prod:resumedDefer->recoverNil(lostProducerPanic)", func(ns *coroSwitchState) {
+						ns.prodPanicLost = true
+					})
+				} else {
+					emit("Prod:panicDeferResume->recover('producer')+yield(7)", func(ns *coroSwitchState) {
+						ns.switched, ns.yieldedVal = true, 7
+						ns.gpParked, ns.gpParkState = true, uint8(modelGParkNone)
+						ns.prodPC, ns.callerPC = csProdYielded, csCallerDone
+					})
+				}
+			case csModeStopInPanic, csModeSingleMLongSibling, csModeForeignNestedDirect:
 				if mut == coroMutantCoroStepOmitsEHIsolation {
 					emit("Prod:deferRecover->mutantStealsConsumerPanic", func(ns *coroSwitchState) {
 						ns.consumerPanicAlive, ns.panicStolen = false, true
@@ -366,7 +466,7 @@ func coroSwitchNextStates(s coroSwitchState, mut coroSwitchMutant) []bfsEdge[cor
 				emit("Waker:goreadyMode(gp,Waiting->None)->rtGoreadyCoro(caller)", func(ns *coroSwitchState) {
 					ns.gpParkState, ns.gpParked = uint8(modelGParkNone), false
 					ns.wakerPC = csWakerFinished
-					wakeCallerFromCoro(ns)
+					wakeCallerFromCoro(ns, mut)
 				})
 			}
 		case uint8(modelGParkNone):
@@ -401,6 +501,11 @@ func TestFormalCoroSwitchBlockingProtocol(t *testing.T) {
 		{"StacklessCaller_ProdGoexitAfterBlock", coroSwitchState{mode: csModeGoexitAfter}},
 		{"ConsumerPanic_DeferStopBlockingProdDefer", coroSwitchState{mode: csModeStopInPanic, consumerPanicAlive: true}},
 		{"SingleP_ProdLockOSThreadOnMainM", coroSwitchState{mode: csModeLockOSThread}},
+		{"SingleM_DirectWaitWithLongSiblingTimer", coroSwitchState{mode: csModeSingleMLongSibling, consumerPanicAlive: true}},
+		{"ForeignM_NestedCoroDirectParkWake", coroSwitchState{mode: csModeForeignNestedDirect, consumerPanicAlive: true, foreignExtWait: true}},
+		{"DeferUnwind_ReplacementPanicRecoveryClearsHostSlot", coroSwitchState{mode: csModeDeferUnwindReplace}},
+		{"ProdGoexit_DeferSuspendsOnSleepOrYield", coroSwitchState{mode: csModeGoexitDeferSuspend}},
+		{"ProdPanic_DeferSuspendsAndRecovers", coroSwitchState{mode: csModePanicDeferSuspend}},
 	}
 	total := 0
 	for _, cfg := range configs {
@@ -429,6 +534,11 @@ func TestFormalCoroSwitchBlockingProtocol(t *testing.T) {
 		{"Mutant_CoroStepOmitsEHIsolation", coroSwitchState{mode: csModeStopInPanic, consumerPanicAlive: true}, coroMutantCoroStepOmitsEHIsolation, false, "ConsumerPanicStolen"},
 		{"Mutant_CoroDriveSuspendsDuringNativeUnwind", coroSwitchState{mode: csModeStopInPanic, consumerPanicAlive: true}, coroMutantCoroDriveSuspendsDuringNativeUnwind, false, "NativeUnwindDroppedCoroDefer"},
 		{"Mutant_LockOSThreadMigratesCoroG", coroSwitchState{mode: csModeLockOSThread}, coroMutantLockOSThreadMigratesCoroG, false, "CoroLockOSThreadMigration"},
+		{"Mutant_SingleMStepOmitsDone", coroSwitchState{mode: csModeSingleMLongSibling, consumerPanicAlive: true}, coroMutantSingleMStepOmitsDone, false, "LongSiblingSleep"},
+		{"Mutant_WakeDirectOmitsExtAndLockedResult", coroSwitchState{mode: csModeForeignNestedDirect, consumerPanicAlive: true, foreignExtWait: true}, coroMutantWakeDirectOmitsExtAndLockedResult, true, ""},
+		{"Mutant_RecoverOmitsDeferUnwindHostSlot", coroSwitchState{mode: csModeDeferUnwindReplace}, coroMutantRecoverOmitsDeferUnwindHostSlot, false, "OuterPanicLeaked"},
+		{"Mutant_CoroStepKillsGoexitPendingWithLiveSusp", coroSwitchState{mode: csModeGoexitDeferSuspend}, coroMutantCoroStepKillsGoexitPendingWithLiveSusp, false, "GoexitDeferDropped"},
+		{"Mutant_EndCatchDropsPanicOnDeferSuspend", coroSwitchState{mode: csModePanicDeferSuspend}, coroMutantEndCatchDropsPanicOnDeferSuspend, false, "ProducerPanicLost"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, tr := exploreBFS(tc.init, coroSwitchState.checkSafety, coroSwitchState.isTerminal,
