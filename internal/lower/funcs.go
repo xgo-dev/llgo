@@ -32,6 +32,7 @@ type pkgLowerer struct {
 	strLitSyms          map[string]string
 	funcValSyms         map[string]string
 	trampolineSyms      map[string]string
+	pendingTrampolines  []pendingCCallbackTrampoline
 	srcFileMap          map[uint32]uint32
 	debugTypeMap        map[goir.TypeID]lir.DebugTypeID
 	synthDebugTypes     map[string]lir.DebugTypeID

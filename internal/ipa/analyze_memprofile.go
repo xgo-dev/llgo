@@ -18,12 +18,19 @@ func isMemProfileSym(sym string) bool {
 	return strings.HasPrefix(sym, "runtime.gcMProf")
 }
 
+func isPanicOnFaultSym(sym string) bool {
+	return sym == "runtime/debug.SetPanicOnFault" || sym == "runtime/debug.setPanicOnFault"
+}
+
 func (a *analyzeState) noteNonRuntimeSymRef(pkgPath, sym string) {
 	if pkgPath == "runtime" || sym == "" {
 		return
 	}
 	if isMemProfileSym(sym) {
 		a.pf.usesMemProfile = true
+	}
+	if isPanicOnFaultSym(sym) {
+		a.pf.hasPanicOnFault = true
 	}
 }
 

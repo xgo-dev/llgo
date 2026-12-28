@@ -365,9 +365,14 @@ func (a *analyzeState) finalizePackagesAndCaps() {
 		a.pf.caps.RuntimeInitFlags |= goir.UsesPanic | goir.UsesAlloc
 	}
 
+	nonRuntimeSetPanicOnFault := false
+	if a.funcReachable["runtime/debug.setPanicOnFault"] {
+		if rec, ok := a.funcBySym["runtime/debug.setPanicOnFault"]; ok && rec.pkgPath != "runtime" {
+			nonRuntimeSetPanicOnFault = true
+		}
+	}
 	a.pf.hasPanicOnFault = a.pf.hasPanicOnFault || a.pf.caps.PluginHostOpenWorld || a.anyMissingReach ||
-		a.funcReachable["runtime/debug.SetPanicOnFault"] ||
-		a.funcReachable["runtime/debug.setPanicOnFault"]
+		a.funcReachable["runtime/debug.SetPanicOnFault"] || nonRuntimeSetPanicOnFault
 	a.finalizeMemProfileReach()
 
 	if !a.pf.caps.NeedsAllMethodTables() && len(a.liveMethodNames) > 0 {
