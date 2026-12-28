@@ -407,3 +407,123 @@ func TestFormalUnifiedSchedulerCore(t *testing.T) {
 		}
 	})
 }
+
+// Model D: Exhaustive BFS verification of gcConcBgWorkers cycle-epoch safety
+// across STW shrink + rtEnsurePForGo + mark termination + next cycle STW1.
+type bgWorkerMutant uint8
+
+const (
+	bgWorkerMutantNone bgWorkerMutant = iota
+	bgWorkerMutantHeldAcrossSTWUncheckedDec
+)
+
+type bgWorkerState struct {
+	cycleSeq        uint8 // 0 -> 1 -> 2
+	gcState         uint8 // 0=idle, 1=marking
+	bgWorkers       int8  // must never underflow (< 0)
+	workerPC        uint8 // 0=idle, 1=acquired, 3=parkedSTW, 4=done
+	workerCycle     uint8
+	workerHoldSlot  bool
+	secondStarted   bool
+	secondCompleted bool
+}
+
+func (s bgWorkerState) checkSafety() string {
+	if s.bgWorkers < 0 {
+		return fmt.Sprintf("gcConcBgWorkers UNDERFLOW: bgWorkers=%d (unsigned 0xFFFFFFFF blocks next cycle)", s.bgWorkers)
+	}
+	if s.bgWorkers > 1 {
+		return fmt.Sprintf("gcConcBgWorkers OVERFLOW: bgWorkers=%d > target=1", s.bgWorkers)
+	}
+	return ""
+}
+
+func (s bgWorkerState) isTerminal() bool {
+	return s.cycleSeq == 2 && s.gcState == 0 && s.workerPC == 4 && s.bgWorkers == 0 && s.secondCompleted
+}
+
+func runBgWorkerModel(mut bgWorkerMutant) (int, string, bool, []string) {
+	init := bgWorkerState{cycleSeq: 0, gcState: 1}
+	return exploreBFS(init, bgWorkerState.checkSafety, bgWorkerState.isTerminal, func(s bgWorkerState) []bfsEdge[bgWorkerState] {
+		var out []bfsEdge[bgWorkerState]
+		emit := func(l string, f func(*bgWorkerState)) {
+			ns := s
+			f(&ns)
+			out = append(out, bfsEdge[bgWorkerState]{l, ns})
+		}
+		switch s.workerPC {
+		case 0:
+			if s.gcState == 1 && s.bgWorkers < 1 {
+				emit("W1:acquireBgWorkerSlot", func(ns *bgWorkerState) {
+					ns.bgWorkers++
+					ns.workerCycle = s.cycleSeq
+					ns.workerHoldSlot = true
+					ns.workerPC = 1
+				})
+			}
+		case 1:
+			if mut == bgWorkerMutantHeldAcrossSTWUncheckedDec {
+				emit("W1:mutantParkInSTWWhileHoldingBgSlot", func(ns *bgWorkerState) {
+					ns.workerPC = 3
+				})
+			} else {
+				emit("W1:releaseBgSlotBeforeSTWPark", func(ns *bgWorkerState) {
+					if ns.workerHoldSlot && ns.bgWorkers > 0 && ns.cycleSeq == ns.workerCycle {
+						ns.bgWorkers--
+					}
+					ns.workerHoldSlot = false
+					ns.workerPC = 3
+				})
+			}
+		case 3:
+			emit("W1:exitSTWPark+finish", func(ns *bgWorkerState) {
+				if ns.workerHoldSlot {
+					if mut == bgWorkerMutantHeldAcrossSTWUncheckedDec {
+						ns.bgWorkers--
+					} else if ns.bgWorkers > 0 && ns.cycleSeq == ns.workerCycle {
+						ns.bgWorkers--
+					}
+					ns.workerHoldSlot = false
+				}
+				ns.workerPC = 4
+			})
+		}
+		if s.cycleSeq == 0 && s.gcState == 1 && (s.workerPC == 3 || s.workerPC == 4) {
+			emit("GC:STW2_finishCycle0", func(ns *bgWorkerState) {
+				ns.cycleSeq = 1
+				ns.gcState = 0
+			})
+		}
+		if s.cycleSeq == 1 && s.gcState == 0 {
+			emit("GC:STW1_startCycle1(resetBgWorkers=0)", func(ns *bgWorkerState) {
+				ns.bgWorkers = 0
+				ns.gcState = 1
+			})
+		}
+		if s.cycleSeq == 1 && s.gcState == 1 && !s.secondStarted && s.bgWorkers < 1 {
+			emit("W2:runCycle1DedicatedMark", func(ns *bgWorkerState) {
+				ns.secondStarted = true
+				ns.secondCompleted = true
+			})
+		}
+		if s.cycleSeq == 1 && s.gcState == 1 && s.secondCompleted {
+			emit("GC:STW2_finishCycle1", func(ns *bgWorkerState) {
+				ns.cycleSeq = 2
+				ns.gcState = 0
+			})
+		}
+		return out
+	})
+}
+
+func TestFormalGCConcBgWorkersCycleEpoch(t *testing.T) {
+	n, viol, dl, tr := runBgWorkerModel(bgWorkerMutantNone)
+	if viol != "" || dl {
+		t.Fatalf("clean bgWorkers model failed: viol=%q dl=%v trace=%v", viol, dl, tr)
+	}
+	t.Logf("Model D (GCConcBgWorkersCycleEpoch): %d states, 0 violations, 100%% progress", n)
+	t.Run("Mutant_BgWorkersHeldAcrossSTWUncheckedDec", func(t *testing.T) {
+		n, viol, dl, tr := runBgWorkerModel(bgWorkerMutantHeldAcrossSTWUncheckedDec)
+		assertMutantCaught(t, "Mutant_BgWorkersHeldAcrossSTWUncheckedDec", n, viol, dl, tr, false, "UNDERFLOW")
+	})
+}

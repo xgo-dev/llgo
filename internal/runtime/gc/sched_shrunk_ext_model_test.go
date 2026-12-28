@@ -26,6 +26,12 @@ const (
 	shrinkExtMutantNetpollCheckExtBeforeRelease
 	shrinkExtMutantNetpollReleaseMaskedByOrdinaryPoll
 	shrinkExtMutantWakeExtOmitsPWaitersBudget
+	shrinkExtMutantCoroHolderSkipsPYield
+	shrinkExtMutantForeignHolderSkipsPYield
+)
+
+const (
+	seRunKindNormal, seRunKindCoroSpin, seRunKindForeignPBorrow uint8 = 0, 1, 2
 )
 
 const (
@@ -44,8 +50,10 @@ type shrinkExtState struct {
 	activeWorkers, workerParkW, workerParkTok          uint8
 	workerWakeSig, mainFutexSig, peerSeenSeq           uint8
 	runPC, peerPC, extPC                               uint8
+	runKind                                            uint8
 	timedParkers, extTimerWaiters                      int8
 	stwRequested, stwConfirmed, mainParked             bool
+	runPreemptArmed, runYieldTicket                    bool
 	netpollBroken, timerArmed, timerDue, timerFired    bool
 	cbDone, peerInGo, peerResumeGo, peerHadP           bool
 	peerRunningUserG, peerUserGDone                    bool
@@ -204,10 +212,18 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 		})
 	case seRunPostSTW:
 		if s.peerUserGMode {
-			// Runner yields procA (e.g. parks waiting for Peer's user G).
-			if s.procAOwner == 1 {
-				emit("Runner:yieldProcAForPeerUserG", func(ns *shrinkExtState) {
-					ns.procAOwner, ns.runPC = 0, seRunYielded
+			if s.runKind == seRunKindNormal {
+				// Normal runner yields procA (e.g. parks waiting for Peer's user G).
+				if s.procAOwner == 1 {
+					emit("Runner:yieldProcAForPeerUserG", func(ns *shrinkExtState) {
+						ns.procAOwner, ns.runPC = 0, seRunYielded
+					})
+				}
+			} else if s.procAOwner == 1 {
+				// Non-suspending procA owner (isCoro or foreign P-borrower) spins
+				// waiting for Peer's user G ack without voluntarily suspending.
+				emit("Runner:nonSuspendingSpinForPeerAck", func(ns *shrinkExtState) {
+					ns.runPC = seRunSpinning
 				})
 			}
 		} else if s.procAOwner == 1 {
@@ -220,7 +236,30 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 			emit("Runner:peerUserGDone->done", func(ns *shrinkExtState) { ns.runPC = seRunDone })
 		}
 	case seRunSpinning:
-		if s.cbDone {
+		if s.peerUserGMode {
+			if s.peerUserGDone {
+				emit("Runner:peerAckObserved->done", func(ns *shrinkExtState) {
+					if ns.procAOwner == 1 {
+						ns.procAOwner = 0
+					}
+					ns.runPreemptArmed, ns.runPC = false, seRunDone
+				})
+			} else if s.runPreemptArmed && s.procAOwner == 1 && !s.stwRequested {
+				// Loop backedge preemptCheck/preemptPoll services rtPYieldTickets
+				// even for gp.isCoro (yield+reacquire P) and mp.id<0 (release P).
+				if s.runKind == seRunKindCoroSpin && mut != shrinkExtMutantCoroHolderSkipsPYield && s.runYieldTicket {
+					emit("Runner(isCoro):preemptCheck->rtTryYieldPForWaiter", func(ns *shrinkExtState) {
+						ns.runPreemptArmed, ns.runYieldTicket = false, false
+						ns.procAOwner, ns.runPC = 0, seRunYielded
+					})
+				} else if s.runKind == seRunKindForeignPBorrow && mut != shrinkExtMutantForeignHolderSkipsPYield && s.runYieldTicket {
+					emit("Runner(foreignM):preemptCheck->rtReleasePIdle", func(ns *shrinkExtState) {
+						ns.runPreemptArmed, ns.runYieldTicket = false, false
+						ns.procAOwner = 0
+					})
+				}
+			}
+		} else if s.cbDone {
 			emit("Runner:cbDone->done", func(ns *shrinkExtState) { ns.procAOwner, ns.runPC = 0, seRunDone })
 		}
 	}
@@ -283,7 +322,7 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 				})
 			} else {
 				ns := s
-				ns.peerInGo, ns.pWaiters, ns.peerPC = false, s.pWaiters+1, sePeerReacquireP
+				ns.peerInGo, ns.pWaiters, ns.runYieldTicket, ns.peerPC = false, s.pWaiters+1, true, sePeerReacquireP
 				// Dekker pair with rtLockedMPark*: after publishing pWaiters++,
 				// if foreign ext waiters are already parked, call rtWakeExtPoller!
 				tag := "noExt"
@@ -441,6 +480,13 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 	if s.timerArmed && !s.timerDue {
 		emit("Clock:timerDue", func(ns *shrinkExtState) { ns.timerDue = true })
 	}
+	if s.sysmonOn && s.peerUserGMode && s.pWaiters > 0 && s.procAOwner == 1 && s.runPC == seRunSpinning && !s.runPreemptArmed && !s.stwRequested {
+		if s.runKind == seRunKindCoroSpin {
+			emit("Sysmon:armPreemptOnCoroProcAOwner", func(ns *shrinkExtState) { ns.runPreemptArmed = true })
+		} else if s.runKind == seRunKindForeignPBorrow && mut != shrinkExtMutantForeignHolderSkipsPYield {
+			emit("Sysmon:armPreemptOnForeignProcAOwner(tlsGate)", func(ns *shrinkExtState) { ns.runPreemptArmed = true })
+		}
+	}
 	if s.sysmonOn && s.extTimerWaiters > 0 && s.timerArmed && !s.stwRequested {
 		needsPoller := (s.timedParkers == 0 && s.netpollOwner == 0) || s.timerDue
 		if mut == shrinkExtMutantCecoShrinkSleepBug || mut == shrinkExtMutantSysmonBlindToInfiniteIdle {
@@ -472,10 +518,10 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 			extPC: seExtNotStarted,
 		}
 	}
-	userGShrinkInit := func() shrinkExtState {
+	userGShrinkInit := func(runKind uint8) shrinkExtState {
 		return shrinkExtState{
-			peerUserGMode: true,
-			maxProcs:      2, procAOwner: 1, procBOwner: 2, activeWorkers: 1,
+			peerUserGMode: true, sysmonOn: runKind != seRunKindNormal, runKind: runKind,
+			maxProcs: 2, procAOwner: 1, procBOwner: 2, activeWorkers: 1,
 			runPC: seRunInit, peerPC: sePeerRunning, peerInGo: true, peerRunningUserG: true,
 		}
 	}
@@ -508,7 +554,9 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 		{"MainOnM1_NoSysmon", baseInit(true, false)},
 		{"MainOnM0_WithSysmon", baseInit(false, true)},
 		{"MainOnM0_NoSysmon", baseInit(false, false)},
-		{"UserGoOnProcB_ShrinkTo1_ReacquireValidP", userGShrinkInit()},
+		{"UserGoOnProcB_ShrinkTo1_ReacquireValidP", userGShrinkInit(seRunKindNormal)},
+		{"CoroProcAHolderSpin_ShrinkTo1_YieldViaPreempt", userGShrinkInit(seRunKindCoroSpin)},
+		{"ForeignProcABorrowerSpin_ShrinkTo1_ReleaseViaPreempt", userGShrinkInit(seRunKindForeignPBorrow)},
 		{"SysmonRescue_InfiniteIdlePeer", sysmonRescueInit(true)},
 		{"NetpollOwnerExit_ExtTimerHandoff_2P", netpollInit(2, 0, false)},
 		{"NetpollOwnerExit_ExtTimerHandoff_1P", netpollInit(1, 0, false)},
@@ -537,8 +585,10 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 		{"Mutant_ShrunkWarmedWorkerExtTimerLostWake", baseInit(true, true), shrinkExtMutantCecoShrinkSleepBug, true, ""},
 		{"Mutant_WakeExtPollerOmitsMainM_NoSysmon", baseInit(true, false), shrinkExtMutantWakeExtOmitsMainM, true, ""},
 		{"Mutant_SysmonBlindToInfiniteIdleWorker", sysmonRescueInit(true), shrinkExtMutantSysmonBlindToInfiniteIdle, true, ""},
-		{"Mutant_STWShrinkAllowsStaleP", userGShrinkInit(), shrinkExtMutantStalePExec, false, "Stale-P"},
-		{"Mutant_STWParkReturnsNilPToGo", userGShrinkInit(), shrinkExtMutantSTWParkReturnsNilPToGo, false, "Nil-P"},
+		{"Mutant_STWShrinkAllowsStaleP", userGShrinkInit(seRunKindNormal), shrinkExtMutantStalePExec, false, "Stale-P"},
+		{"Mutant_STWParkReturnsNilPToGo", userGShrinkInit(seRunKindNormal), shrinkExtMutantSTWParkReturnsNilPToGo, false, "Nil-P"},
+		{"Mutant_CoroHolderSkipsPYield", userGShrinkInit(seRunKindCoroSpin), shrinkExtMutantCoroHolderSkipsPYield, true, ""},
+		{"Mutant_ForeignHolderSkipsPYield", userGShrinkInit(seRunKindForeignPBorrow), shrinkExtMutantForeignHolderSkipsPYield, true, ""},
 		{"Mutant_WakeExtOmitsPWaitersBudget", baseInit(false, true), shrinkExtMutantWakeExtOmitsPWaitersBudget, true, ""},
 		{"Mutant_STWOverlapGoExecution", baseInit(false, false), shrinkExtMutantSTWOverlap, false, "STW Safety"},
 		{"Mutant_NetpollReleaseOmitsExtTimerHandoff", netpollInit(2, 0, true), shrinkExtMutantNetpollReleaseOmitsExtTimer, true, ""},
