@@ -109,6 +109,11 @@ func resolveClangXXFromConfig(configuredClang, resolvedClang string, native *too
 	return resolvedClang
 }
 
+// nativeUnitCgoFlags returns (cppFlags, langFlags) for a sibling native source,
+// matching cmd/go (cmd/go/internal/work/exec.go): cm.cppFlags carries both
+// #cgo CPPFLAGS and #cgo pkg-config --cflags so both C and C++ (.cc/.cpp/.cxx/.mm)
+// compilations receive shared preprocessor/include/pkg-config flags without
+// leaking C-only #cgo CFLAGS (such as -std=c11) into C++ units.
 func nativeUnitCgoFlags(cm *cgoPkgMeta, isCXX bool, cxxFlags []string) (cppFlags, langFlags []string) {
 	if cm == nil {
 		return nil, nil

@@ -69,7 +69,7 @@ func isSafeInlinePkgConfigFlag(flag string) bool {
 	return false
 }
 
-func resolvePkgConfigList(ctx context.Context, resolver FlagToolResolver, raw []sourcedFlag, srcDir string, cflagsOut, ldflagsOut *[]sourcedFlag, bag *diag.Bag) {
+func resolvePkgConfigList(ctx context.Context, resolver FlagToolResolver, raw []sourcedFlag, srcDir string, cppflagsOut, ldflagsOut *[]sourcedFlag, bag *diag.Bag) {
 	var pcFlags, pcPkgs []string
 	var firstSpan diag.Span
 	seen := make(map[string]bool)
@@ -112,7 +112,7 @@ func resolvePkgConfigList(ctx context.Context, resolver FlagToolResolver, raw []
 			*dst = append(*dst, sourcedFlag{tok: strings.ReplaceAll(f, "${SRCDIR}", srcDir), span: firstSpan})
 		}
 	}
-	runMode("--cflags", cflagsOut)
+	runMode("--cflags", cppflagsOut)
 	runMode("--libs", ldflagsOut)
 }
 
