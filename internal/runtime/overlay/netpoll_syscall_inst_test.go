@@ -209,8 +209,40 @@ func TestNetpollAndSyscallFastPathGate(t *testing.T) {
 			if !sawMany {
 				t.Errorf("[%s] netpollPollDispatch missing out-of-line large-batch call %s", tc.triple, tc.manyHelper)
 			}
-			t.Logf("[%s] entersyscall fast=%d insts, exitsyscall fast=%d insts, netpollPollDispatch calls=%v",
-				tc.triple, enterFast, exitFast, ws.directCalls)
+
+			tryParkFn, err := art.index.parseFunc("runtime.rtPollTryPark")
+			if err != nil {
+				t.Fatalf("[%s] %v", tc.triple, err)
+			}
+			tpStats := tryParkFn.wholeStats()
+			if tpStats.barriers != 0 {
+				t.Errorf("[%s] rtPollTryPark emitted %d explicit memory barrier(s), want 0 (SC CASAL -> LDAR ordering)",
+					tc.triple, tpStats.barriers)
+			}
+
+			if tc.goos == "darwin" {
+				for _, sym := range []string{"syscall.syscalln", "syscall.rawsyscalln"} {
+					fn, ferr := art.index.parseFunc(sym)
+					if ferr != nil {
+						t.Fatalf("[%s] %v", tc.triple, ferr)
+					}
+					st := fn.wholeStats()
+					sawSlow := false
+					for _, c := range append(append([]string(nil), st.directCalls...), st.tailCalls...) {
+						if c == "runtime.darwinSyscallRawNSlow" {
+							sawSlow = true
+						}
+						if c == "runtime.gcWriteBarrier" || c == "runtime.gcAlloc" || c == "runtime.gcAllocObject" {
+							t.Errorf("[%s] %s calls forbidden %s on syscall hot path", tc.triple, sym, c)
+						}
+					}
+					if !sawSlow {
+						t.Errorf("[%s] %s missing out-of-line cold helper runtime.darwinSyscallRawNSlow", tc.triple, sym)
+					}
+				}
+			}
+			t.Logf("[%s] entersyscall fast=%d insts, exitsyscall fast=%d insts, rtPollTryPark barriers=%d, netpollPollDispatch calls=%v",
+				tc.triple, enterFast, exitFast, tpStats.barriers, ws.directCalls)
 		})
 	}
 }

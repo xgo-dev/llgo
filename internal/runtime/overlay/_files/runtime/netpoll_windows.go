@@ -45,7 +45,7 @@ type winOverlappedEntry struct {
 var (
 	winIOCP           uint64
 	winNetpollWakeSig uint32
-	winPollEntries    [64]winOverlappedEntry
+	winPollEntries    [128]winOverlappedEntry
 	rtWinSigWaitG     unsafe.Pointer
 	winCancelSeq      uint32
 	winCancelWaiters  uint32
@@ -102,7 +102,7 @@ func netpollWaitCanceled(ctx uintptr, mode int) {
 			if rtAtomicCasPtr(gpp, readyPtr, nil) {
 				return
 			}
-		} else if spins > 0 || rtAtomicLoadSeq32(&rtNetpollBusy) == 0 {
+		} else if spins > 0 || rtAtomicLoadSeq32(&rtNetpollBusyPad.busy) == 0 {
 			// Ensure forward progress when an active netpoll owner is not
 			// currently inside GetQueuedCompletionStatusEx.
 			netpollPoll(rtNetpollZeroOwned)
@@ -210,15 +210,35 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 	if delayNs == 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) != 0 {
 		return nil, 0, 0
 	}
-	if !rtAtomicCas32(&rtNetpollBusy, 0, 1) {
-		return nil, 0, 0
+	nonBlocking := delayNs == 0 || delayNs == rtNetpollZeroOwned
+	if nonBlocking {
+		if rtAtomicLoadRelaxed32(&rtNetpollBusyPad.busy) != 0 || !rtAtomicCas32(&rtNetpollBusyPad.busy, 0, 1) {
+			return nil, 0, 0
+		}
+	} else if !rtAtomicCas32(&rtNetpollBusyPad.busy, 0, 1) {
+		for {
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 ||
+				rtPollWaiterCount() == 0 ||
+				(rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 && rtHasIdleP()) {
+				return nil, 0, 0
+			}
+			if rtAtomicLoadRelaxed32(&rtNetpollBusyPad.busy) == 0 &&
+				rtAtomicCas32(&rtNetpollBusyPad.busy, 0, 1) {
+				break
+			}
+			rtProcPause()
+		}
+		if rtPollWaiterCount() == 0 ||
+			(rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 && rtHasIdleP()) {
+			rtAtomicStore32(&rtNetpollBusyPad.busy, 0)
+			return nil, 0, 0
+		}
 	}
 	if delayNs == 0 && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 {
-		rtAtomicStore32(&rtNetpollBusy, 0)
+		rtAtomicStore32(&rtNetpollBusyPad.busy, 0)
 		return nil, 0, 0
 	}
 	rtAtomicStoreRelaxed32(&rtNetpollGen, rtAtomicLoadRelaxed32(&rtNetpollGen)+1)
-	nonBlocking := delayNs == 0 || delayNs == rtNetpollZeroOwned
 	var timeoutMs uint32
 	if nonBlocking {
 		timeoutMs = 0
@@ -237,8 +257,8 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 			hadP = true
 			rtReleasePIdle(mp)
 		}
-		if p := ehActivePanicPtr(); p != nil {
-			mp.activePanic = p
+		if mp.ehPanic != nil {
+			mp.activePanic = mp.ehPanic
 		}
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	}
@@ -258,14 +278,14 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		}
 	}
 	if ok == 0 || removed == 0 {
-		rtAtomicStore32(&rtNetpollBusy, 0)
+		rtAtomicStore32(&rtNetpollBusyPad.busy, 0)
 		if hadP {
 			rtEnsurePForGo(mp)
 		}
 		return nil, 0, 0
 	}
-	var readyPDs [64]*pollDesc
-	var readyModes [64]int
+	var readyPDs [128]*pollDesc
+	var readyModes [128]int
 	n := int(removed)
 	if n > len(winPollEntries) {
 		n = len(winPollEntries)
@@ -303,12 +323,12 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		readyModes[evCount] = mode
 		evCount++
 	}
-	rtAtomicStore32(&rtNetpollBusy, 0)
+	rtAtomicStore32(&rtNetpollBusyPad.busy, 0)
 	if gotBreak && nonBlocking && rtAtomicLoadSeq32(&rtNetpollOwner) != 0 &&
 		(delayNs != rtNetpollZeroOwned || rtAtomicLoadPtr(&rtNetpollOwnerM) != unsafe.Pointer(callerM)) {
 		netpollBreak()
 	}
-	var readyGs [129]*g
+	var readyGs [257]*g
 	nReady := 0
 	var delta int32
 	for i := 0; i < evCount; i++ {
@@ -352,6 +372,20 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		}
 	}
 	canClaim := returnFirst && dispM != nil && dispM.p != nil
+	if nReady == 1 {
+		var firstG *g
+		wakeN := 0
+		if canClaim && rtPollTryClaimDirect(dispM, readyGs[0]) {
+			firstG = readyGs[0]
+		} else if goreadyNoWake(readyGs[0], false) {
+			wakeN = 1
+		}
+		rtPollAdjustWaiters(delta)
+		if hadP {
+			rtEnsurePForGo(mp)
+		}
+		return firstG, wakeN, 1
+	}
 	globBudget := rtPollBatchGlobBudget(nReady)
 	var firstG, globHead, globTail *g
 	var globN uint32

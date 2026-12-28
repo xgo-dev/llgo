@@ -42,7 +42,6 @@ type darwinPthreadAttr struct {
 
 var (
 	darwinBootFV    rtFuncVal
-	darwinBootPtr   unsafe.Pointer
 	darwinSpawnLock rtMutex
 	darwinSpawnAttr darwinPthreadAttr
 	darwinSpawnTID  uintptr
@@ -350,47 +349,58 @@ func osThreadStackBounds(curFP uintptr) (lo, hi uintptr) {
 // --- Unmodified GOROOT syscall Darwin libSystem dispatchers ---
 
 //go:nosplit
+//go:nowritebarrierrec
 func darwinRawCall9(mp *mState, fn, a0, a1, a2, a3, a4, a5, a6, a7, stack0 uintptr) uintptr {
 	fv := &darwinBootFV.fn
-	pp := &darwinBootPtr
 	if mp != nil {
 		fv = &mp.scratchFV
-		pp = &mp.scratchPtr
 	}
 	*fv = fn
-	*pp = unsafe.Pointer(fv)
-	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) uintptr)(unsafe.Pointer(pp))
-	*pp = nil
+	fvp := unsafe.Pointer(fv)
+	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) uintptr)(unsafe.Pointer(&fvp))
 	return f(a0, a1, a2, a3, a4, a5, a6, a7, stack0)
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
+func darwinSyscallRawNSlow(mp *mState, fn uintptr, args []uintptr) (r1, r2, err uintptr) {
+	var a [8]uintptr
+	n := len(args)
+	if n > len(a) {
+		n = len(a)
+	}
+	for i := 0; i < n; i++ {
+		a[i] = args[i]
+	}
+	var stack0 uintptr
+	switch len(args) {
+	case 4, 6:
+		stack0 = a[3]
+	}
+	r1 = darwinRawCall9(mp, fn, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], stack0)
+	if r1 == ^uintptr(0) {
+		if ep := darwinErrnoPtr(); ep != nil && *ep != 0 {
+			err = uintptr(*ep)
+		}
+	}
+	return r1, 0, err
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func darwinSyscallRawNWithM(mp *mState, fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 	if fn == 0 {
 		return ^uintptr(0), 0, 22 // EINVAL
 	}
-	n := len(args)
-	if n == 3 {
-		// Hot path for read/write/fcntl/ioctl/connect/accept/close:
-		// zero 64B stack array initialization and copy loop. Apple arm64
-		// variadic 3-arg libc calls (open/fcntl/ioctl) read arg 3 at 0(SP).
-		a2 := args[2]
-		r1 = darwinRawCall9(mp, fn, args[0], args[1], a2, 0, 0, 0, 0, 0, a2)
-	} else {
-		var a [8]uintptr
-		if n > len(a) {
-			n = len(a)
-		}
-		for i := 0; i < n; i++ {
-			a[i] = args[i]
-		}
-		var stack0 uintptr
-		switch len(args) {
-		case 4, 6:
-			stack0 = a[3]
-		}
-		r1 = darwinRawCall9(mp, fn, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], stack0)
+	if len(args) != 3 {
+		return darwinSyscallRawNSlow(mp, fn, args)
 	}
+	// Fast path for 3-arg calls (read/write/fcntl/ioctl/connect/accept/close):
+	// zero stack array setup and compact register footprint. Apple arm64
+	// variadic 3-arg libc calls (open/fcntl/ioctl) read arg 3 at 0(SP).
+	a2 := args[2]
+	r1 = darwinRawCall9(mp, fn, args[0], args[1], a2, 0, 0, 0, 0, 0, a2)
 	if r1 == ^uintptr(0) {
 		if ep := darwinErrnoPtr(); ep != nil && *ep != 0 {
 			err = uintptr(*ep)
@@ -401,6 +411,7 @@ func darwinSyscallRawNWithM(mp *mState, fn uintptr, args ...uintptr) (r1, r2, er
 
 //go:linkname darwinSyscallRawN syscall.rawsyscalln
 //go:nosplit
+//go:nowritebarrierrec
 func darwinSyscallRawN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 	return darwinSyscallRawNWithM(gTLS.m, fn, args...)
 }
@@ -409,7 +420,7 @@ func darwinSyscallRawN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 //go:nosplit
 func darwinSyscallN(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 	entersyscall()
-	r1, r2, err = darwinSyscallRawN(fn, args...)
+	r1, r2, err = darwinSyscallRawNWithM(gTLS.m, fn, args...)
 	exitsyscall()
 	return r1, r2, err
 }
@@ -422,15 +433,12 @@ func darwinX509Syscall(fn, a1, a2, a3, a4, a5 uintptr, f1 float64) uintptr {
 	}
 	entersyscall()
 	fv := &darwinBootFV.fn
-	pp := &darwinBootPtr
 	if mp := gTLS.m; mp != nil {
 		fv = &mp.scratchFV
-		pp = &mp.scratchPtr
 	}
 	*fv = fn
-	*pp = unsafe.Pointer(fv)
-	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, float64) uintptr)(unsafe.Pointer(pp))
-	*pp = nil
+	fvp := unsafe.Pointer(fv)
+	f := *(*func(uintptr, uintptr, uintptr, uintptr, uintptr, float64) uintptr)(unsafe.Pointer(&fvp))
 	r := f(a1, a2, a3, a4, a5, f1)
 	exitsyscall()
 	return r
