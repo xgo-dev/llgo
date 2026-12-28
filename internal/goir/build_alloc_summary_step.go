@@ -13,7 +13,7 @@ import (
 //     return/exit of local address, or store of local address into non-local
 //     memory); safe for LocalAlloc and LocalSafepoint without false positives
 //     on cross-package no-escape calls.
-func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalEscape) (mayPromote, mustPromote bool) {
+func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalEscape, noUnsafeCallee map[string]uint64) (mayPromote, mustPromote bool) {
 	nVals := f.NumValues()
 	if nVals == 0 {
 		return false, false
@@ -400,13 +400,19 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 					}
 					// Non-read-only calls receiving a local address may mutate
 					// both that slot and any local slot transitively reachable
-					// through pointer edges stored inside it, unless the passed
-					// address is strictly a scalar field/element pointer (e.g.
-					// &s.n of type *int), which cannot overwrite sibling pointer
-					// fields of the enclosing struct/array.
+					// through pointer edges stored inside it. We only skip
+					// tainting sibling pointer fields when BOTH the argument is
+					// strictly a scalar field/element pointer (e.g. &s.n of *int)
+					// AND the callee is proven not to perform unsafe.Pointer /
+					// pointer-arithmetic conversions on that parameter.
+					calleeNoUnsafe := noUnsafeCallee[sym]
 					for k := range v.NumArgs() {
 						a := v.ArgID(k)
-						if st.isLocalPtr[a] && argCanMutatePointers(p, f.Value(a)) && st.markSlotMutatedByCall(st.rootOf[a]) {
+						if !st.isLocalPtr[a] {
+							continue
+						}
+						scalarSafe := !argCanMutatePointers(p, f.Value(a)) && k < 64 && calleeNoUnsafe&(1<<k) != 0
+						if !scalarSafe && st.markSlotMutatedByCall(st.rootOf[a]) {
 							changed = true
 						}
 					}

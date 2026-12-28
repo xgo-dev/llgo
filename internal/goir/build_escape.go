@@ -690,6 +690,7 @@ func refinePkgLocalEscapes(p *Package, funcs []FuncSummary) {
 		}
 	}
 
+	noUnsafeCallee := make(map[string]uint64, len(funcs))
 	for _, i := range order {
 		f := p.FuncAt(i)
 		if !f.Valid() {
@@ -708,7 +709,7 @@ func refinePkgLocalEscapes(p *Package, funcs []FuncSummary) {
 			}
 			if p.PkgPath() != "runtime" &&
 				(funcs[i].RuntimeInit&UsesAlloc == 0 || !funcs[i].LocalAlloc || !funcs[i].LocalSafepoint) {
-				mayPromote, mustPromote := funcHeapPromoteAllocClass(p, f, known)
+				mayPromote, mustPromote := funcHeapPromoteAllocClass(p, f, known, noUnsafeCallee)
 				if mayPromote {
 					funcs[i].RuntimeInit |= UsesAlloc
 				}
@@ -716,6 +717,9 @@ func refinePkgLocalEscapes(p *Package, funcs []FuncSummary) {
 					funcs[i].LocalAlloc = true
 					funcs[i].LocalSafepoint = true
 				}
+			}
+			if funcs[i].Sym != "" {
+				noUnsafeCallee[funcs[i].Sym] = computeNoUnsafeParamMask(p, f, noUnsafeCallee)
 			}
 		}
 		if funcs[i].Sym != "" && len(funcs[i].Escape.CallEdges) == 0 {

@@ -4,11 +4,73 @@ import (
 	"crypto/sha256"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/goir"
 )
+
+// stripGenericTypeArgs removes balanced [...] generic type argument lists from
+// an LLGo symbol while ignoring brackets inside double-quoted or backtick-quoted
+// struct tags (e.g. `(*dep.Box[struct{X int "["}]).M`).
+func stripGenericTypeArgs(s string) string {
+	if strings.IndexByte(s, '[') < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	depth := 0
+	inDoubleQuote := false
+	inBacktick := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inDoubleQuote {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDoubleQuote = false
+			}
+			if depth == 0 {
+				b.WriteByte(c)
+			}
+			continue
+		}
+		if inBacktick {
+			if c == '`' {
+				inBacktick = false
+			}
+			if depth == 0 {
+				b.WriteByte(c)
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDoubleQuote = true
+			if depth == 0 {
+				b.WriteByte(c)
+			}
+		case '`':
+			inBacktick = true
+			if depth == 0 {
+				b.WriteByte(c)
+			}
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 {
+				b.WriteByte(c)
+			}
+		}
+	}
+	return b.String()
+}
 
 // resolveSymOwnerPkg maps an LLGo symbol to its owning package in O(1) expected
 // time using the prebuilt symbol table and right-to-left dot prefix probes.
@@ -21,27 +83,7 @@ func resolveSymOwnerPkg(sym string, symOwner map[string]string, pkgSet map[strin
 			return p, true
 		}
 	}
-	s := sym
-	if strings.IndexByte(s, '[') >= 0 {
-		var b strings.Builder
-		b.Grow(len(s))
-		depth := 0
-		for i := 0; i < len(s); i++ {
-			switch s[i] {
-			case '[':
-				depth++
-			case ']':
-				if depth > 0 {
-					depth--
-				}
-			default:
-				if depth == 0 {
-					b.WriteByte(s[i])
-				}
-			}
-		}
-		s = b.String()
-	}
+	s := stripGenericTypeArgs(sym)
 	if strings.HasPrefix(s, "(*") {
 		if closeIdx := strings.IndexByte(s, ')'); closeIdx > 2 {
 			s = s[2:closeIdx]
@@ -61,32 +103,35 @@ func resolveSymOwnerPkg(sym string, symOwner map[string]string, pkgSet map[strin
 	return "", false
 }
 
-// gcFlagsDepIndex precomputes O(P+E+S) cross-package inline dependency
-// adjacency once per preparedBuild so computePkgCodegenConfig never rescans all
-// packages per caller. When any reachable package's L2 summary is missing or
-// unreadable on disk (warm IPA-plan hit with evicted l2sum sidecar), queries
-// fail closed by keying on all reachable packages.
+// gcFlagsDepIndex precomputes an immutable O(P+E+S) cross-package inline
+// dependency graph once per preparedBuild. Pruned non-codegen intermediate
+// packages remain shared traversal nodes in adj (avoiding fan-in/fan-out
+// flattening blowup) and are filtered out when yielding reachable candidates.
+// Closures are computed on demand without caching O(P^2) transitive lists.
+// When any visited reachable package's L2 summary is missing or unreadable on
+// disk (warm IPA-plan hit with evicted l2sum sidecar), queries fail closed by
+// keying on all reachable packages.
 type gcFlagsDepIndex struct {
 	allReachable []string
+	reachSet     map[string]bool
 	adj          map[string][]string
 	missingSum   map[string]bool
-	mu           sync.Mutex
-	closureCache map[string][]string
 }
 
 func buildGCFlagsDepIndex(prep *preparedBuild, diskCache *DiskCache) *gcFlagsDepIndex {
 	idx := &gcFlagsDepIndex{
-		adj:          make(map[string][]string, len(prep.reachableOrder)),
-		missingSum:   make(map[string]bool),
-		closureCache: make(map[string][]string, len(prep.reachableOrder)),
+		reachSet:   make(map[string]bool),
+		adj:        make(map[string][]string),
+		missingSum: make(map[string]bool),
 	}
 	if prep == nil {
 		return idx
 	}
-	reachSet := make(map[string]bool, len(prep.reachableOrder))
+	idx.reachSet = make(map[string]bool, len(prep.reachableOrder))
+	idx.adj = make(map[string][]string, len(prep.reachableOrder))
 	for _, rp := range prep.reachableOrder {
-		if !reachSet[rp] {
-			reachSet[rp] = true
+		if !idx.reachSet[rp] {
+			idx.reachSet[rp] = true
 			idx.allReachable = append(idx.allReachable, rp)
 		}
 	}
@@ -112,48 +157,19 @@ func buildGCFlagsDepIndex(prep *preparedBuild, diskCache *DiskCache) *gcFlagsDep
 		}
 	}
 
-	// Project direct import edges through pruned non-codegen intermediates once
-	// so idx.adj stays O(P + E + S) instead of O(P^2).
-	prunedCache := make(map[string][]string)
-	var directReachableImports func(pkg string, visiting map[string]bool) []string
-	directReachableImports = func(pkg string, visiting map[string]bool) []string {
-		if cached, ok := prunedCache[pkg]; ok {
-			return cached
+	// Queue pruned non-codegen intermediates so each shared intermediate node is
+	// added to idx.adj at most once (keeping total graph edges O(P+E+S)).
+	prunedQueued := make(map[string]bool)
+	var prunedQueue []string
+	enqueuePruned := func(pkg string) {
+		if pkg == "" || idx.reachSet[pkg] || prunedQueued[pkg] {
+			return
 		}
-		if visiting[pkg] {
-			return nil
+		if prep.nodeByPkg[pkg] == nil {
+			return
 		}
-		visiting[pkg] = true
-		node := prep.nodeByPkg[pkg]
-		if node == nil {
-			delete(visiting, pkg)
-			return nil
-		}
-		var out []string
-		seen := make(map[string]bool)
-		for _, imp := range node.Imports {
-			if imp == "" || imp == pkg {
-				continue
-			}
-			if reachSet[imp] {
-				if !seen[imp] {
-					seen[imp] = true
-					out = append(out, imp)
-				}
-				continue
-			}
-			for _, sub := range directReachableImports(imp, visiting) {
-				if !seen[sub] {
-					seen[sub] = true
-					out = append(out, sub)
-				}
-			}
-		}
-		delete(visiting, pkg)
-		if !reachSet[pkg] {
-			prunedCache[pkg] = out
-		}
-		return out
+		prunedQueued[pkg] = true
+		prunedQueue = append(prunedQueue, pkg)
 	}
 
 	// Pass 2: build direct package adjacency using O(1) owner lookup and
@@ -162,22 +178,30 @@ func buildGCFlagsDepIndex(prep *preparedBuild, diskCache *DiskCache) *gcFlagsDep
 		edgeSet := make(map[string]bool)
 		var edges []string
 		addEdge := func(dep string) {
-			if dep == "" || dep == rp || !reachSet[dep] || edgeSet[dep] {
+			if dep == "" || dep == rp || edgeSet[dep] {
 				return
+			}
+			if !idx.reachSet[dep] {
+				if prep.nodeByPkg[dep] == nil {
+					return
+				}
+				enqueuePruned(dep)
 			}
 			edgeSet[dep] = true
 			edges = append(edges, dep)
 		}
-		if prep.nodeByPkg[rp] != nil {
-			for _, dep := range directReachableImports(rp, make(map[string]bool)) {
+		if node := prep.nodeByPkg[rp]; node != nil {
+			for _, dep := range node.Imports {
 				addEdge(dep)
 			}
 		} else if len(prep.nodeByPkg) == 0 {
 			for _, dep := range prep.transDepsByPkg[rp] {
-				addEdge(dep)
+				if idx.reachSet[dep] {
+					addEdge(dep)
+				}
 			}
 		}
-		if pkgUsesRuntimeInlineHelpers(prep, rp) {
+		if pkgUsesRuntimeInlineHelpers(prep, rp) && idx.reachSet["runtime"] {
 			addEdge("runtime")
 		}
 		sum := sums[rp]
@@ -185,12 +209,12 @@ func buildGCFlagsDepIndex(prep *preparedBuild, diskCache *DiskCache) *gcFlagsDep
 			for i := range sum.Funcs {
 				fs := &sum.Funcs[i]
 				for _, sym := range fs.DirectCalls {
-					if dep, ok := resolveSymOwnerPkg(sym, symOwner, reachSet); ok {
+					if dep, ok := resolveSymOwnerPkg(sym, symOwner, idx.reachSet); ok {
 						addEdge(dep)
 					}
 				}
 				for _, sym := range fs.DataRefs {
-					if dep, ok := resolveSymOwnerPkg(sym, symOwner, reachSet); ok {
+					if dep, ok := resolveSymOwnerPkg(sym, symOwner, idx.reachSet); ok {
 						addEdge(dep)
 					}
 				}
@@ -198,15 +222,15 @@ func buildGCFlagsDepIndex(prep *preparedBuild, diskCache *DiskCache) *gcFlagsDep
 					for _, slot := range fs.IfaceCallSlots {
 						sf := prep.facts.IfaceSlotForPkg(rp, slot)
 						if mono, ok := sf.MonomorphicTarget(); ok {
-							if dep, ok := resolveSymOwnerPkg(mono, symOwner, reachSet); ok {
+							if dep, ok := resolveSymOwnerPkg(mono, symOwner, idx.reachSet); ok {
 								addEdge(dep)
 							}
 						}
 						if bi, ok := sf.BimorphicTargets(); ok {
-							if dep, ok := resolveSymOwnerPkg(bi[0], symOwner, reachSet); ok {
+							if dep, ok := resolveSymOwnerPkg(bi[0], symOwner, idx.reachSet); ok {
 								addEdge(dep)
 							}
-							if dep, ok := resolveSymOwnerPkg(bi[1], symOwner, reachSet); ok {
+							if dep, ok := resolveSymOwnerPkg(bi[1], symOwner, idx.reachSet); ok {
 								addEdge(dep)
 							}
 						}
@@ -216,17 +240,36 @@ func buildGCFlagsDepIndex(prep *preparedBuild, diskCache *DiskCache) *gcFlagsDep
 		}
 		idx.adj[rp] = edges
 	}
+
+	// Populate direct import edges for shared pruned intermediate nodes once.
+	for len(prunedQueue) > 0 {
+		cur := prunedQueue[0]
+		prunedQueue = prunedQueue[1:]
+		node := prep.nodeByPkg[cur]
+		if node == nil {
+			continue
+		}
+		edgeSet := make(map[string]bool, len(node.Imports))
+		var edges []string
+		for _, dep := range node.Imports {
+			if dep == "" || dep == cur || edgeSet[dep] {
+				continue
+			}
+			if !idx.reachSet[dep] {
+				if prep.nodeByPkg[dep] == nil {
+					continue
+				}
+				enqueuePruned(dep)
+			}
+			edgeSet[dep] = true
+			edges = append(edges, dep)
+		}
+		idx.adj[cur] = edges
+	}
 	return idx
 }
 
 func (idx *gcFlagsDepIndex) candidatesFor(pPath string) []string {
-	idx.mu.Lock()
-	if cached, ok := idx.closureCache[pPath]; ok {
-		idx.mu.Unlock()
-		return cached
-	}
-	idx.mu.Unlock()
-
 	seen := map[string]bool{pPath: true}
 	var out []string
 	queue := []string{pPath}
@@ -241,7 +284,9 @@ func (idx *gcFlagsDepIndex) candidatesFor(pPath string) []string {
 		for _, dep := range idx.adj[cur] {
 			if !seen[dep] {
 				seen[dep] = true
-				out = append(out, dep)
+				if idx.reachSet[dep] {
+					out = append(out, dep)
+				}
 				queue = append(queue, dep)
 			}
 		}
@@ -253,13 +298,9 @@ func (idx *gcFlagsDepIndex) candidatesFor(pPath string) []string {
 				out = append(out, rp)
 			}
 		}
-	} else {
-		slices.Sort(out)
+		return out
 	}
-
-	idx.mu.Lock()
-	idx.closureCache[pPath] = out
-	idx.mu.Unlock()
+	slices.Sort(out)
 	return out
 }
 

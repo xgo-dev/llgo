@@ -60,6 +60,8 @@ func buildTestGoIRPkg(t *testing.T, pkgPath, src string) *goir.Package {
 func TestAllocSummaryEscapingAndOversizedOpAlloc(t *testing.T) {
 	const src = `package main
 
+import "unsafe"
+
 type T struct {
 	a, b, c int64
 }
@@ -179,6 +181,26 @@ func scalarFieldCallDoesNotTaintSiblingPtr() int {
 	return s.n + *tmp
 }
 
+type unsafeSiblingStruct struct {
+	n int
+	p **int
+}
+
+//go:noinline
+func mutateSiblingViaUnsafe(p *int) {
+	sibling := (***int)(unsafe.Add(unsafe.Pointer(p), unsafe.Offsetof(unsafeSiblingStruct{}.p)))
+	*sibling = &globalEscapeTarget
+}
+
+func unsafeScalarFieldCallMutatesSiblingPtr() int {
+	var tmp *int
+	s := unsafeSiblingStruct{n: 1, p: &tmp}
+	mutateSiblingViaUnsafe(&s.n)
+	x := 17
+	*s.p = &x
+	return s.n + *tmp
+}
+
 func swappedLoopLocalPtrs() int {
 	var a, b int
 	p, q := &a, &b
@@ -202,6 +224,7 @@ func main() {
 	indirectAliasCallMutation(false)
 	_ = localStructFieldAddr()
 	_ = scalarFieldCallDoesNotTaintSiblingPtr()
+	_ = unsafeScalarFieldCallMutatesSiblingPtr()
 	_ = swappedLoopLocalPtrs()
 }
 `
@@ -220,6 +243,7 @@ func main() {
 		"main.mixedLocalNonLocalPhi",
 		"main.callResultNonParamOrigin",
 		"main.indirectAliasCallMutation",
+		"main.unsafeScalarFieldCallMutatesSiblingPtr",
 	} {
 		fs, ok := bySym[sym]
 		if !ok {

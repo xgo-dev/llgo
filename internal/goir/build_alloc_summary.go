@@ -382,3 +382,181 @@ func typeMayHoldPointer(p *Package, t Type, depth int) bool {
 		return false
 	}
 }
+
+// computeNoUnsafeParamMask returns a bitmask of pointer parameters of f that
+// are provably never subjected to unsafe.Pointer/uintptr conversion, pointer
+// arithmetic (OpPtrAdd), foreign/indirect/unknown calls, or non-local storage.
+// Only parameters with their bit set may rely on scalar-field non-aliasing
+// (e.g. inc(&s.n) not tainting sibling pointer fields of s).
+func computeNoUnsafeParamMask(p *Package, f Func, noUnsafeCallee map[string]uint64) uint64 {
+	nVals := f.NumValues()
+	nParams := min(f.Sig().NumParams(), 64)
+	if nParams == 0 || nVals == 0 {
+		return 0
+	}
+	var safeMask uint64
+	paramTaint := make([]uint64, nVals)
+	localRoot := make([]ssa.ValueID, nVals)
+	slotTaint := make(map[ssa.ValueID]uint64)
+
+	for bi := range f.NumBlocks() {
+		blk := f.BlockAt(bi)
+		for vi := range blk.NumValues() {
+			vid := blk.ValueID(vi)
+			v := f.Value(vid)
+			switch v.Op() {
+			case OpParam:
+				if idx := int(v.AuxInt()); idx >= 0 && idx < nParams && v.Type().Kind() == TypePointer {
+					bit := uint64(1) << idx
+					safeMask |= bit
+					paramTaint[vid] = bit
+				}
+			case OpSelectN:
+				if v.AuxInt() == 0 && v.Arg(0).Op() == OpAlloc {
+					localRoot[vid] = vid
+				}
+			}
+		}
+	}
+	if safeMask == 0 {
+		return 0
+	}
+
+	valMask := func(id ssa.ValueID) uint64 {
+		m := paramTaint[id]
+		if r := localRoot[id]; r != ssa.NoValue {
+			m |= slotTaint[r]
+		}
+		return m
+	}
+
+	for {
+		changed := false
+		for bi := range f.NumBlocks() {
+			blk := f.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				vid := blk.ValueID(vi)
+				v := f.Value(vid)
+				switch v.Op() {
+				case OpParam, OpInitMem, OpAlloc, OpConstNil, OpConstZero,
+					OpConstInt, OpConstFloat, OpConstString, OpUndef, OpGlobalAddr, OpFuncAddr, OpClosureEnv:
+					continue
+				case OpNilCheck, OpFieldAddr, OpIndexAddr:
+					if v.NumArgs() > 0 {
+						a0 := v.ArgID(0)
+						if m := paramTaint[a0]; m & ^paramTaint[vid] != 0 {
+							paramTaint[vid] |= m
+							changed = true
+						}
+						if r := localRoot[a0]; r != ssa.NoValue && localRoot[vid] == ssa.NoValue {
+							localRoot[vid] = r
+							changed = true
+						}
+					}
+				case OpCmpEQ, OpCmpNE:
+					// Equality checks against nil/pointers do not perform pointer arithmetic.
+				case OpLoad:
+					if v.NumArgs() > 0 {
+						if r := localRoot[v.ArgID(0)]; r != ssa.NoValue {
+							if m := slotTaint[r]; m & ^paramTaint[vid] != 0 {
+								paramTaint[vid] |= m
+								changed = true
+							}
+						}
+					}
+				case OpStore:
+					if v.NumArgs() >= 2 {
+						dst := v.ArgID(0)
+						valM := valMask(v.ArgID(1))
+						if valM != 0 {
+							if r := localRoot[dst]; r != ssa.NoValue {
+								if valM & ^slotTaint[r] != 0 {
+									slotTaint[r] |= valM
+									changed = true
+								}
+							} else if safeMask&valM != 0 {
+								safeMask &^= valM
+								changed = true
+							}
+						}
+					}
+				case OpPhi:
+					var m uint64
+					for k := range v.NumArgs() {
+						m |= paramTaint[v.ArgID(k)]
+					}
+					if m & ^paramTaint[vid] != 0 {
+						paramTaint[vid] |= m
+						changed = true
+					}
+				case OpMakeTuple:
+					var m uint64
+					for k := range v.NumArgs() {
+						m |= valMask(v.ArgID(k))
+					}
+					if m & ^paramTaint[vid] != 0 {
+						paramTaint[vid] |= m
+						changed = true
+					}
+				case OpSelectN:
+					if v.IsMemory() || v.NumArgs() == 0 {
+						continue
+					}
+					src := v.Arg(0)
+					if src.Op() == OpMakeTuple {
+						if idx := int(v.AuxInt()); idx >= 0 && idx < src.NumArgs() {
+							a := src.ArgID(idx)
+							if m := valMask(a); m & ^paramTaint[vid] != 0 {
+								paramTaint[vid] |= m
+								changed = true
+							}
+						}
+					}
+				case OpCall:
+					sym := v.SymName()
+					if sym == "internal/abi.NoEscape" || isReadOnlyNoEscapeDecl(sym) {
+						continue
+					}
+					calleeSafe, ok := noUnsafeCallee[sym]
+					for k := range v.NumArgs() {
+						m := valMask(v.ArgID(k))
+						if m == 0 {
+							continue
+						}
+						if !ok || k >= 64 || calleeSafe&(1<<k) == 0 {
+							if safeMask&m != 0 {
+								safeMask &^= m
+								changed = true
+							}
+						}
+					}
+				default:
+					// Any OpConvert (e.g. unsafe.Pointer/uintptr), OpPtrAdd,
+					// OpIntrinsic, OpForeignCall, OpCallIndirect, OpIfaceCall,
+					// OpMemCopy, etc. conservatively clears safeMask for any
+					// parameter reaching its operands.
+					for k := range v.NumArgs() {
+						if m := valMask(v.ArgID(k)); m != 0 && safeMask&m != 0 {
+							safeMask &^= m
+							changed = true
+						}
+					}
+				}
+			}
+			if blk.Kind() == BlockRet || blk.Kind() == BlockExit {
+				for r := range blk.NumControls() {
+					if ctrl := blk.Control(r); int(ctrl) < nVals {
+						if m := valMask(ctrl); m != 0 && safeMask&m != 0 {
+							safeMask &^= m
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		if !changed || safeMask == 0 {
+			break
+		}
+	}
+	return safeMask
+}

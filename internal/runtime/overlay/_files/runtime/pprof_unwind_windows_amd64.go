@@ -180,7 +180,7 @@ func winProfClassifyJumpTarget(proc, imageBase, tgt, primaryStart, primaryEnd ui
 // unmapped bytes beyond the popped frame.
 //
 //go:nosplit
-func winProfValidateEpilog(proc, imageBase, curPC uintptr, chain *[winUnwMaxChainDepth]winProfChainBlock, nBlocks int, ctx *winContext) (isEpilog, valid bool) {
+func winProfValidateEpilog(proc, imageBase, curPC uintptr, chain *[winUnwMaxChainDepth]winProfChainBlock, nBlocks int, ctx *winContext, inDeclaredV2Epilog bool) (isEpilog, valid bool) {
 	if nBlocks <= 0 {
 		return false, false
 	}
@@ -342,8 +342,14 @@ func winProfValidateEpilog(proc, imageBase, curPC uintptr, chain *[winUnwMaxChai
 				return true, false
 			}
 		}
-	case 0xFF: // jmp [rip+disp32] (IAT tail call; bare FF E0..E7 is NOT a Win64 v1 tail call)
+	case 0xFF: // jmp [rip+disp32], or bare jmp r64 inside metadata-declared v2 UWOP_EPILOG
 		if pos+6 <= avail && ins[pos+1] == 0x25 {
+			terminated = true
+		} else if inDeclaredV2Epilog && pos+2 <= avail && ins[pos+1] >= 0xE0 && ins[pos+1] <= 0xE7 {
+			terminated = true
+		}
+	case 0x41: // REX.B jmp r8..r15 only inside metadata-declared v2 UWOP_EPILOG
+		if inDeclaredV2Epilog && pos+3 <= avail && ins[pos+1] == 0xFF && ins[pos+2] >= 0xE0 && ins[pos+2] <= 0xE7 {
 			terminated = true
 		}
 	case 0x48: // REX.W jmp [rip+disp32] or REX.W jmp r64 (rax..rdi)
@@ -529,7 +535,7 @@ func winProfValidateUnwindFrame(proc, imageBase, curPC uintptr, fn *winRuntimeFu
 	// Check x64 epilogue AFTER validating UNWIND_INFO headers/chain (and only
 	// outside the prologue, honoring v2 UWOP_EPILOG declarations when present).
 	if chain[0].prologOff == ^uintptr(0) && (!v2HasEpilogCodes || v2InEpilogRange) {
-		if isEpi, ok := winProfValidateEpilog(proc, imageBase, curPC, &chain, nBlocks, ctx); isEpi {
+		if isEpi, ok := winProfValidateEpilog(proc, imageBase, curPC, &chain, nBlocks, ctx, v2HasEpilogCodes && v2InEpilogRange); isEpi {
 			return ok
 		} else if v2HasEpilogCodes && v2InEpilogRange {
 			return false
