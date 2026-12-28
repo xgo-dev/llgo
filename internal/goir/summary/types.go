@@ -319,6 +319,7 @@ type FuncSummary struct {
 	LocalSuspend                 bool                  // Contains direct suspend site (chan/select/park/yield)
 	LocalSafepoint               bool                  // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
 	LocalMayPanic                bool                  // Function body can locally initiate a Go panic / runtime unwind
+	LocalRecover                 bool                  // Function body directly executes OpRecover / runtime.gorecover
 	LocalAlloc                   bool                  // Function body directly allocates on the Go heap (distinct from startup RuntimeInit UsesAlloc)
 	HasLoop                      bool                  // Contains a CFG cycle
 	LoopsNoSuspend               bool                  // Every loop in this function is small-bounded or eligible for non-suspending STW+step polling

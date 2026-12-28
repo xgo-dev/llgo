@@ -226,13 +226,16 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	// Compute raw per-site live sets (before conditional rematerialization) and
 	// detect whether each suspend call's results have any post-suspend uses.
+	wantUnwindSym := fn.Sym() + DeferUnwindSymSuffix
+	isSelfUnwind := strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix)
 	rawLive := make([]bitvec.BitVec, len(sites))
 	for si := range sites {
 		s := &sites[si]
 		live := computeLiveAfterSite(fn, lv, s, isTracked)
-		// Preserve tracked operands of dominating OpDeferPush across every
-		// dominated suspend site so both post-suspend normal returns and
-		// post-suspend panic/unwind drains have live defer state in the frame.
+		// Preserve tracked operands of dominating OpDeferPush across dominated
+		// suspend sites so post-suspend returns/unwinds have live defer state.
+		// For F$deferUnwind's self-defer (OpDeferPush(F$deferUnwind, st)), skip
+		// forcing st live on dead final static defers (resumeUnwind guards nil).
 		if len(deferPushes) > 0 {
 			for _, dp := range deferPushes {
 				if !dt.Dominates(dp.block, s.block) {
@@ -242,6 +245,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					continue
 				}
 				dpv := fn.Value(dp.val)
+				if isSelfUnwind && dp.block == 0 && dpv.NumArgs() == 1 && dpv.SymName() == fn.Sym() {
+					continue
+				}
 				for ai := range dpv.NumArgs() {
 					arg := dpv.ArgID(ai)
 					if isTracked(arg) {
@@ -260,8 +266,6 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	var deferUnwindSym string
 	var deferStateVal ssa.ValueID
 	var deferStateByParam bool
-	wantUnwindSym := fn.Sym() + DeferUnwindSymSuffix
-	isSelfUnwind := strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix)
 	for _, dp := range deferPushes {
 		if dp.block != 0 {
 			continue
@@ -702,7 +706,7 @@ func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
 func isKnownNoRecoverDeferSym(sym string) bool {
 	if strings.HasPrefix(sym, "runtime.") {
 		switch sym {
-		case "runtime.gorecover", "runtime.ehRecoverDirect",
+		case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
 			"runtime.reflectcall", "runtime.reflectcall$resume",
 			"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
 			"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",

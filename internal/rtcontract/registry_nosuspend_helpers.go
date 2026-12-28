@@ -12,6 +12,7 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicAuditedNoUnwind, Inline: InlineNever},
 		"runtime.gorecover",
+		"runtime.gorecoverDefer",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicAuditedNoUnwind, MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},

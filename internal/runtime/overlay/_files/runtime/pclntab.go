@@ -428,7 +428,8 @@ func rtIsSkipLogicalFunc(name string) bool {
 	switch name {
 	case "runtime.rtRuntimeErrorPanic", "runtime.rtRangeFuncPanic", "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds", "runtime.panicdivide", "runtime.panicshift",
 		"runtime.panicSliceConvert", "runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr", "runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr",
-		"runtime.ehBacktrace", "runtime.ehBacktraceCallback", "runtime.ehRaisePanicVal", "runtime.ehRaiseFaultVal", "runtime.rtPanicFault", "runtime.rtCapturePanicStack", "__llgo_rt_capture_panic_stack":
+		"runtime.ehBacktrace", "runtime.ehBacktraceCallback", "runtime.ehRaisePanicVal", "runtime.ehRaiseFaultVal", "runtime.rtPanicFault", "runtime.rtCapturePanicStack", "__llgo_rt_capture_panic_stack",
+		"runtime.panicDeferResume", "runtime.ehDrivePanicDeferChild", "runtime.goexitDeferResume":
 		return true
 	}
 	n := len(name)

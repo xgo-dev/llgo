@@ -203,6 +203,7 @@ var symTable = map[string]SymAttr{
 	"runtime.getClosureCtx":              AttrNoPanic,
 	"runtime.setClosureCtx":              AttrNoPanic,
 	"runtime.gorecover":                  AttrNoPanic,
+	"runtime.gorecoverDefer":             AttrNoPanic,
 	"runtime.chanrecvGo":                 AttrNoPanic,
 	"runtime.chanlen":                    AttrNoPanic,
 	"runtime.chancap":                    AttrNoPanic,

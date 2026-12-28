@@ -448,6 +448,7 @@ var (
 	rtRecoverWrapResumePC    uintptr
 	rtRethrowChildResumePC   uintptr
 	rtPanicDeferResumePC     uintptr
+	rtGoexitDeferResumePC    uintptr
 	rtLeafYieldResumePC      uintptr
 	rtLeafSemaResumePC       uintptr
 	rtLeafSelectResumePC     uintptr
@@ -462,6 +463,7 @@ func rtInitCursorTrampolines() {
 	rtRecoverWrapResumePC = rtResumeCodePtr(rtRecoverWrapResume)
 	rtRethrowChildResumePC = rtResumeCodePtr(rtRethrowChildResume)
 	rtPanicDeferResumePC = rtResumeCodePtr(panicDeferResume)
+	rtGoexitDeferResumePC = rtResumeCodePtr(goexitDeferResume)
 	rtLeafYieldResumePC = rtResumeCodePtr(leafYieldResume)
 	rtLeafChanNilResumePC = rtResumeCodePtr(leafChanNilResume)
 	rtLeafChanSendResumePC = rtResumeCodePtr(leafChanSendResume)

@@ -719,6 +719,10 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 		runAsyncColoringShowcase(t, env)
 	})
 
+	t.Run("coro_defer_unwind", func(t *testing.T) {
+		runCoroDeferUnwindShowcase(t, env)
+	})
+
 	t.Run("simd_archsimd", func(t *testing.T) {
 		runSIMDShowcase(t, env)
 	})

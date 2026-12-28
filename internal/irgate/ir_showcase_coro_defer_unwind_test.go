@@ -1,0 +1,385 @@
+package irgate_test
+
+import (
+	"bytes"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const coroDeferUnwindShowcaseSrc = `package main
+
+import "runtime"
+
+var sink int
+
+//go:noinline
+func suspCleanup(ch chan int, tag int) {
+	sink += <-ch + tag
+}
+
+//go:noinline
+func pureCleanup(tag int) {
+	sink += tag
+}
+
+// 1. Multi-defer suspending function (normal suspend + two suspending defers).
+//go:noinline
+func MultiDeferSuspend(ch chan int) int {
+	defer suspCleanup(ch, 1)
+	defer suspCleanup(ch, 2)
+	return <-ch
+}
+
+// 2. Panic-only multi-defer suspending function (zero normal suspend ops in body).
+//go:noinline
+func PanicOnlyMultiDeferSuspend(ch chan int) {
+	defer suspCleanup(ch, 10)
+	defer suspCleanup(ch, 20)
+	panic("boom")
+}
+
+// 3. Self-recursive user function with loop-resident suspending defer.
+//go:noinline
+func SelfLoopDeferSuspend(ch chan int, n int) {
+	if n == 0 {
+		sink += <-ch
+		return
+	}
+	for i := 0; i < n; i++ {
+		defer SelfLoopDeferSuspend(ch, 0)
+	}
+	panic("self")
+}
+
+// 4. Multi-defer suspending recover with named result.
+//go:noinline
+func DeferSuspendRecover(ch chan int) (res int) {
+	defer func() {
+		sink += <-ch
+		if r := recover(); r != nil {
+			res = 99
+		}
+	}()
+	defer func() {
+		sink += <-ch
+		sink++
+		if sink == 12345 {
+			panic("inner")
+		}
+	}()
+	panic("rec")
+}
+
+// 5a. Indirect tail-call defer whose callee may recover (MUST NOT tail-elide).
+//go:noinline
+func parkedRecover(ch chan int) {
+	sink += <-ch
+	if recover() != nil {
+		sink += 100
+	}
+}
+
+//go:noinline
+func tailMayRecover(ch chan int) {
+	parkedRecover(ch)
+}
+
+//go:noinline
+func TailDeferMayRecover(ch chan int) {
+	defer tailMayRecover(ch)
+	panic("outer")
+}
+
+// 5b. Indirect tail-call defer whose callee never recovers (tail-elided control).
+//go:noinline
+func parkedNoRecover(ch chan int) {
+	sink += <-ch
+}
+
+//go:noinline
+func tailNoRecover(ch chan int) {
+	parkedNoRecover(ch)
+}
+
+//go:noinline
+func TailDeferNoRecover(ch chan int) {
+	defer tailNoRecover(ch)
+	panic("outer")
+}
+
+// 6. Direct defer recover() thunk (MUST call runtime.gorecoverDefer so
+//    linker ICF cannot fold it with normal defer func() { recover() }()).
+//go:noinline
+func DeferRecoverBuiltin(ch chan int) {
+	defer recover()
+	defer suspCleanup(ch, 30)
+	panic("builtin-rec")
+}
+
+// 7. Pure non-suspending multi-defer control (zero coro/unwind-split overhead).
+//go:noinline
+func MultiDeferPure(x int) int {
+	defer pureCleanup(1)
+	defer pureCleanup(2)
+	return x + 1
+}
+
+func main() {
+	ch := make(chan int, 8)
+	ch <- 1
+	ch <- 2
+	ch <- 3
+	_ = MultiDeferSuspend(ch)
+	_ = DeferSuspendRecover(ch)
+	_ = MultiDeferPure(7)
+	if sink < 0 {
+		PanicOnlyMultiDeferSuspend(ch)
+		SelfLoopDeferSuspend(ch, 2)
+		TailDeferMayRecover(ch)
+		TailDeferNoRecover(ch)
+		DeferRecoverBuiltin(ch)
+		runtime.Goexit()
+	}
+}
+`
+
+func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
+	t.Helper()
+
+	dir := t.TempDir()
+	writeTestFile(t, dir, "go.mod", "module example.com/corodeferunwind\n\ngo 1.24\n")
+	writeTestFile(t, dir, "main.go", coroDeferUnwindShowcaseSrc)
+	arts := env.inspectO2(t, dir)
+	verifyErr := verifyArtifactsParallel(env.clangPath, arts)
+	if arts["main"] == nil || arts["runtime"] == nil {
+		t.Fatalf("missing expected artifacts: main=%v runtime=%v", arts["main"] != nil, arts["runtime"] != nil)
+	}
+	mainMod := parseIRModule(arts["main"].IR)
+	rtMod := parseIRModule(arts["runtime"].IR)
+	poisonErrs := checkPoisonAndNonCoroUndef(map[string]*parsedIRModule{
+		"main":    mainMod,
+		"runtime": rtMod,
+	})
+
+	var checks []irCheckResult
+	add := func(id string, passed bool, detail string) {
+		checks = append(checks, irCheckResult{id: id, passed: passed, detail: detail})
+	}
+	add("coro_defer_unwind:opt_verify_O2_all_modules", verifyErr == nil, fmt.Sprintf("%v", verifyErr))
+	add("coro_defer_unwind:zero_poison_and_noncoro_undef", len(poisonErrs) == 0, strings.Join(poisonErrs, "; "))
+
+	// 1. MultiDeferSuspend: dual-body $deferUnwind split, lazy gcAlloc ONLY on D1
+	//    cold suspend (NOT on final defer D0 where $deferState is dead), cold+minsize+noinline $resume,
+	//    and $deferUnwind$resumeUnwind calling ehSupersedePanicDeferChild + nil-guarded drain.
+	multiUnw := mainMod.funcs["main.MultiDeferSuspend$deferUnwind"]
+	multiUnwRes := mainMod.funcs["main.MultiDeferSuspend$deferUnwind$resume"]
+	multiUnwResUnw := mainMod.funcs["main.MultiDeferSuspend$deferUnwind$resumeUnwind"]
+	gcAllocInMultiUnw := 0
+	if multiUnw != nil {
+		for _, c := range multiUnw.calls {
+			if c == "runtime.gcAlloc" || c == "runtime.gcAllocNoScan" {
+				gcAllocInMultiUnw++
+			}
+		}
+	}
+	multiUnwNorm := ""
+	if multiUnw != nil {
+		multiUnwNorm = normalizeFuncBodyIR(multiUnw.raw)
+	}
+	multiUnwResUnwNorm := ""
+	if multiUnwResUnw != nil {
+		multiUnwResUnwNorm = normalizeFuncBodyIR(multiUnwResUnw.raw)
+	}
+	add("coro_defer_unwind:multi_defer_unwind_lazy_single_alloc",
+		multiUnw != nil && strings.Contains(multiUnwNorm, "getelementptr inbounds i8, ptr %arg1, i64 8") &&
+			strings.Contains(multiUnwNorm, "llvm.expect.i1") &&
+			gcAllocInMultiUnw == 1 &&
+			strings.Contains(multiUnwNorm, "runtime.coroAllocFrame"),
+		fmt.Sprintf("MultiDeferSuspend$deferUnwind must check swiftself tls.suspFrame and emit exactly 1 lazy gcAlloc (D1 only, 0 on dead final D0), got gcAlloc=%d", gcAllocInMultiUnw))
+	add("coro_defer_unwind:multi_defer_unwind_resume_dual_cold",
+		multiUnwRes != nil &&
+			!strings.Contains(multiUnwRes.raw, `@"main.MultiDeferSuspend$deferUnwind"(`) &&
+			strings.Contains(multiUnwRes.raw, "landingpad") &&
+			strings.Contains(multiUnwRes.raw, "MultiDeferSuspend$deferUnwind$resumeUnwind"),
+		"MultiDeferSuspend$deferUnwind$resume must be dual-body with landingpad calling $resumeUnwind")
+	add("coro_defer_unwind:multi_defer_unwind_resunwind_supersede_and_nil_guard",
+		multiUnwResUnw != nil &&
+			strings.Contains(multiUnwResUnwNorm, "runtime.ehSupersedePanicDeferChild") &&
+			strings.Contains(multiUnwResUnwNorm, "icmp ne ptr %arg2, null") &&
+			strings.Contains(multiUnwResUnwNorm, "MultiDeferSuspend$deferUnwind"),
+		"MultiDeferSuspend$deferUnwind$resumeUnwind must call ehSupersedePanicDeferChild and guard nil state")
+
+	// 2. PanicOnlyMultiDeferSuspend: NO F$resume, YES $deferUnwind$resume.
+	add("coro_defer_unwind:panic_only_splits_only_defer_unwind",
+		mainMod.funcs["main.PanicOnlyMultiDeferSuspend"] != nil &&
+			mainMod.funcs["main.PanicOnlyMultiDeferSuspend$resume"] == nil &&
+			mainMod.funcs["main.PanicOnlyMultiDeferSuspend$deferUnwind"] != nil &&
+			mainMod.funcs["main.PanicOnlyMultiDeferSuspend$deferUnwind$resume"] != nil,
+		"PanicOnlyMultiDeferSuspend must omit F$resume while emitting $deferUnwind$resume")
+
+	// 3. SelfLoopDeferSuspend: recursive user function loop-defer MUST emit $deferUnwind$resume.
+	add("coro_defer_unwind:self_loop_defer_emits_unwind_resume",
+		mainMod.funcs["main.SelfLoopDeferSuspend"] != nil &&
+			mainMod.funcs["main.SelfLoopDeferSuspend$deferUnwind"] != nil &&
+			mainMod.funcs["main.SelfLoopDeferSuspend$deferUnwind$resume"] != nil,
+		"SelfLoopDeferSuspend must desugar loop-resident self-defer and emit $deferUnwind$resume")
+
+	// 4. DeferSuspendRecover: landingpad + __llgo_eh_end_catch + runtime.gorecover + non-inlined defer calls.
+	recFn := mainMod.funcs["main.DeferSuspendRecover"]
+	recUnw := mainMod.funcs["main.DeferSuspendRecover$deferUnwind"]
+	recUnwRes := mainMod.funcs["main.DeferSuspendRecover$deferUnwind$resume"]
+	recClos0 := mainMod.funcs["main.DeferSuspendRecover$func1"]
+	add("coro_defer_unwind:recover_preserves_lpad_endcatch_gorecover",
+		recFn != nil && recUnw != nil && recUnwRes != nil &&
+			strings.Contains(recFn.raw, "landingpad") &&
+			strings.Contains(recFn.raw, "__llgo_eh_end_catch") &&
+			strings.Contains(recUnwRes.raw, "landingpad") &&
+			strings.Contains(recUnwRes.raw, "__llgo_eh_end_catch") &&
+			recClos0 != nil && strings.Contains(recClos0.raw, "runtime.gorecover") &&
+			!strings.Contains(recUnwRes.raw, "runtime.gorecover"),
+		"DeferSuspendRecover must preserve landingpad, __llgo_eh_end_catch, and un-inlined gorecover defer")
+
+	// 5. TailDeferMayRecover vs TailDeferNoRecover: recover-capable tail callee MUST retain $resume;
+	//    non-recovering control MUST stay tail-elided (no $resume).
+	add("coro_defer_unwind:tail_may_recover_retains_resume",
+		mainMod.funcs["main.tailMayRecover"] != nil &&
+			mainMod.funcs["main.tailMayRecover$resume"] != nil,
+		"tailMayRecover must NOT be tail-elided so parkedRecover keeps indirect recover() depth")
+	add("coro_defer_unwind:tail_no_recover_stays_elided",
+		mainMod.funcs["main.tailNoRecover"] != nil &&
+			mainMod.funcs["main.tailNoRecover$resume"] == nil,
+		"tailNoRecover control must remain tail-elided with zero $resume")
+
+	// 6. Direct `defer recover()` thunk calls dedicated runtime.gorecoverDefer
+	//    (distinct from runtime.gorecover used by normal closures so linker ICF
+	//    on Linux --icf=safe and Windows /OPT:ICF can never merge them).
+	builtinRecThunk := mainMod.funcs["main.DeferRecoverBuiltin$defer1"]
+	add("coro_defer_unwind:defer_recover_builtin_uses_gorecoverDefer",
+		builtinRecThunk != nil &&
+			strings.Contains(builtinRecThunk.raw, "runtime.gorecoverDefer") &&
+			!strings.Contains(builtinRecThunk.raw, `@"runtime.gorecover"(`),
+		"DeferRecoverBuiltin$defer1 must call runtime.gorecoverDefer instead of runtime.gorecover")
+
+	// 7. MultiDeferPure control: ZERO $deferUnwind$resume, ZERO coroAllocFrame, ZERO gcAlloc.
+	pureFn := mainMod.funcs["main.MultiDeferPure"]
+	add("coro_defer_unwind:pure_multi_defer_zero_coro_overhead",
+		pureFn != nil &&
+			mainMod.funcs["main.MultiDeferPure$resume"] == nil &&
+			mainMod.funcs["main.MultiDeferPure$deferUnwind$resume"] == nil &&
+			!strings.Contains(pureFn.raw, "coroAllocFrame") &&
+			!strings.Contains(pureFn.raw, "gcAlloc"),
+		"MultiDeferPure must emit zero $resume, zero coroAllocFrame, zero gcAlloc")
+
+	// 8. Core runtime unwind-wrap IR from arts["runtime"]:
+	//    __llgo_eh_end_catch, runtime.ehWrapSuspendedPanicDefer, runtime.panicDeferResume,
+	//    runtime.goexitDeferResume, runtime.ehDrivePanicDeferChild, runtime.ehSupersedePanicDeferChild.
+	rtEndCatch := rtMod.funcs["__llgo_eh_end_catch"]
+	rtWrapPanic := rtMod.funcs["runtime.ehWrapSuspendedPanicDefer"]
+	rtPanicResume := rtMod.funcs["runtime.panicDeferResume"]
+	rtGoexitResume := rtMod.funcs["runtime.goexitDeferResume"]
+	rtDriveChild := rtMod.funcs["runtime.ehDrivePanicDeferChild"]
+	rtSupersede := rtMod.funcs["runtime.ehSupersedePanicDeferChild"]
+	add("coro_defer_unwind:runtime_unwind_helpers_present",
+		rtEndCatch != nil && rtWrapPanic != nil && rtPanicResume != nil &&
+			rtGoexitResume != nil && rtDriveChild != nil && rtSupersede != nil,
+		fmt.Sprintf("runtime helpers present: endCatch=%v wrapPanic=%v panicResume=%v goexitResume=%v driveChild=%v supersede=%v",
+			rtEndCatch != nil, rtWrapPanic != nil, rtPanicResume != nil, rtGoexitResume != nil, rtDriveChild != nil, rtSupersede != nil))
+	add("coro_defer_unwind:goexit_defer_resume_zero_panic_stack_capture",
+		rtGoexitResume != nil && !strings.Contains(rtGoexitResume.raw, "__llgo_rt_capture_panic_stack"),
+		"runtime.goexitDeferResume must not capture panic stack on Goexit resume")
+	for _, item := range []struct {
+		name string
+		fn   *parsedIRFunc
+	}{
+		{"__llgo_eh_end_catch", rtEndCatch},
+		{"runtime.ehWrapSuspendedPanicDefer", rtWrapPanic},
+		{"runtime.ehSupersedePanicDeferChild", rtSupersede},
+	} {
+		add("coro_defer_unwind:nosplit_zero_gcpush_gcalloc_"+item.name,
+			item.fn != nil &&
+				!strings.Contains(item.fn.raw, "runtime.gcPush") &&
+				!strings.Contains(item.fn.raw, "runtime.gcAlloc"),
+			fmt.Sprintf("%s must emit zero gcPush and zero gcAlloc", item.name))
+	}
+
+	// 8. Post-LLVM-opt -O2 IR cleanliness audit on linux/amd64:
+	//    Verify LLVM -O2 eliminates all dead defer/eh_slot allocas on nounwind
+	//    MultiDeferSuspend$deferUnwind while preserving exact 1 lazy gcAlloc
+	//    on D1 cold suspend and 0 gcAlloc on final defer D0 and fast path.
+	cmd := exec.Command(env.clangPath, "-target", "x86_64-unknown-linux-gnu", "-x", "ir", "-O2", "-S", "-emit-llvm", "-Wno-override-module", "-", "-o", "-")
+	cmd.Stdin = strings.NewReader(arts["main"].IR)
+	var optOut, optErr bytes.Buffer
+	cmd.Stdout = &optOut
+	cmd.Stderr = &optErr
+	o2RunErr := cmd.Run()
+	add("coro_defer_unwind:post_opt_O2_compiles_clean",
+		o2RunErr == nil && optOut.Len() > 0,
+		fmt.Sprintf("clang -O2 err=%v stderr=%s", o2RunErr, optErr.String()))
+	if o2RunErr == nil {
+		optMod := parseIRModule(optOut.String())
+		optMultiUnw := optMod.funcs["main.MultiDeferSuspend$deferUnwind"]
+		optRecUnw := optMod.funcs["main.DeferSuspendRecover$deferUnwind"]
+		optMultiAlloc := 0
+		if optMultiUnw != nil {
+			for _, c := range optMultiUnw.calls {
+				if c == "runtime.gcAlloc" || c == "runtime.gcAllocNoScan" {
+					optMultiAlloc++
+				}
+			}
+		}
+		optRecAlloc := 0
+		if optRecUnw != nil {
+			for _, c := range optRecUnw.calls {
+				if c == "runtime.gcAlloc" || c == "runtime.gcAllocNoScan" {
+					optRecAlloc++
+				}
+			}
+		}
+		add("coro_defer_unwind:post_opt_O2_nounwind_defer_unwind_zero_dead_allocas",
+			optMultiUnw != nil &&
+				!strings.Contains(optMultiUnw.raw, "alloca [64 x i8]") &&
+				!strings.Contains(optMultiUnw.raw, "alloca [8 x i8]") &&
+				!strings.Contains(optMultiUnw.raw, "landingpad") &&
+				optMultiAlloc == 1,
+			fmt.Sprintf("post-O2 MultiDeferSuspend$deferUnwind must eliminate dead eh_slot/mask allocas and keep 1 lazy gcAlloc (got gcAlloc=%d)", optMultiAlloc))
+		add("coro_defer_unwind:post_opt_O2_maypanic_defer_unwind_single_lazy_alloc",
+			optRecUnw != nil &&
+				strings.Contains(optRecUnw.raw, "landingpad") &&
+				strings.Contains(optRecUnw.raw, "runtime.ehSupersedePanicDeferChild") &&
+				optRecAlloc == 1,
+			fmt.Sprintf("post-O2 DeferSuspendRecover$deferUnwind must keep landingpad+supersede and 1 lazy gcAlloc (got gcAlloc=%d)", optRecAlloc))
+	}
+
+	snap := buildFullIRSnapshot(mainMod, []string{
+		"main.MultiDeferSuspend",
+		"main.MultiDeferSuspend$deferUnwind",
+		"main.MultiDeferSuspend$deferUnwind$resume",
+		"main.MultiDeferSuspend$deferUnwind$resumeUnwind",
+		"main.PanicOnlyMultiDeferSuspend",
+		"main.PanicOnlyMultiDeferSuspend$deferUnwind",
+		"main.PanicOnlyMultiDeferSuspend$deferUnwind$resume",
+		"main.SelfLoopDeferSuspend",
+		"main.SelfLoopDeferSuspend$deferUnwind",
+		"main.SelfLoopDeferSuspend$deferUnwind$resume",
+		"main.DeferSuspendRecover",
+		"main.DeferSuspendRecover$deferUnwind",
+		"main.DeferSuspendRecover$deferUnwind$resume",
+		"main.tailMayRecover",
+		"main.tailMayRecover$resume",
+		"main.tailNoRecover",
+		"main.DeferRecoverBuiltin$defer1",
+		"main.MultiDeferPure",
+	}) +
+		"; --- Core Runtime Panic-Defer Suspension & Supersession Helpers (package runtime) ---\n\n" +
+		normalizeFuncBodyIR(rtEndCatch.raw) + "\n\n" +
+		normalizeFuncBodyIR(rtWrapPanic.raw) + "\n\n" +
+		normalizeFuncBodyIR(rtPanicResume.raw) + "\n\n" +
+		normalizeFuncBodyIR(rtDriveChild.raw) + "\n\n" +
+		normalizeFuncBodyIR(rtSupersede.raw) + "\n"
+
+	assertOrUpdateIRSnapshot(t, filepath.Join("testdata", "ir_snapshots", "coro_defer_unwind.ir.snap"), snap)
+	enforceIRRatchet(t, "IR Showcase: coro_defer_unwind", checks, nil)
+}

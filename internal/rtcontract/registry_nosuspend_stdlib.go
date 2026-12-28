@@ -320,6 +320,7 @@ func init() {
 		"runtime.ehPrintKnownError",
 		"runtime.ehPrintOneFrame",
 		"runtime.ehPrintPanicVal",
+		"runtime.ehSupersedePanicDeferChild",
 		"runtime.ehUnlinkInFlight",
 		"runtime.ehWriteBytes",
 		"runtime.ehWriteComplex128",

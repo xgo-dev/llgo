@@ -237,7 +237,7 @@ func ClassifyFlags(cguID, sym string) uint32 {
 	if sym == "main" && cguID == "llgo.entry.main" {
 		return FlagMainEntry
 	}
-	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") {
+	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") || strings.HasSuffix(sym, "$deferUnwind$resume") {
 		return FlagSkip
 	}
 	switch sym {
@@ -256,6 +256,9 @@ func ClassifyFlags(cguID, sym string) uint32 {
 		"runtime.ehBacktrace",
 		"runtime.ehBacktraceCallback",
 		"runtime.ehRaisePanicVal",
+		"runtime.panicDeferResume",
+		"runtime.ehDrivePanicDeferChild",
+		"runtime.goexitDeferResume",
 		"__llgo_rt_capture_panic_stack",
 		"runtime.rtCapturePanicStack":
 		return FlagSkip

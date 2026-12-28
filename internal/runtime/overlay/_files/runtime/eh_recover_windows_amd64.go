@@ -365,8 +365,11 @@ func ehWinIsTransparent(wName *byte, wn int, cName *byte, cn int) bool {
 }
 
 //go:nosplit
-func ehWinGorecoverCodePtr() uintptr {
+func ehWinGorecoverCodePtr(fromDeferThunk bool) uintptr {
 	fn := gorecover
+	if fromDeferThunk {
+		fn = gorecoverDefer
+	}
 	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn)); fv != nil {
 		return *(*uintptr)(fv)
 	}
@@ -404,7 +407,7 @@ func ehWinFindSlotFrame(st *ehWinRecoverState, startIdx int, slot *llgoEHSlot) i
 }
 
 //go:noinline
-func ehWinRecoverDirect() any {
+func ehWinRecoverDirect(fromDeferThunk bool) any {
 	mp := gTLS.m
 	if mp == nil || mp.ehSlot == nil {
 		return nil
@@ -456,7 +459,7 @@ func ehWinRecoverDirect() any {
 	}
 
 	callerIdx := 1
-	gorecEntry := ehWinGorecoverCodePtr()
+	gorecEntry := ehWinGorecoverCodePtr(fromDeferThunk)
 	f1 := ehWinRecoverFrameAt(&st, 1)
 	if gorecEntry != 0 && f1.ip > gorecEntry && f1.ip-gorecEntry < ehWinMaxGorecoverSize {
 		callerIdx = 2
@@ -466,7 +469,7 @@ func ehWinRecoverDirect() any {
 	}
 
 	callerName, callerLen := ehWinFrameSym(*ehWinRecoverFrameAt(&st, callerIdx))
-	if ehWinIsDeferThunk(callerName, callerLen) {
+	if fromDeferThunk {
 		hostIdx := callerIdx + 1
 		for hostIdx < st.count {
 			hn, hl := ehWinFrameSym(*ehWinRecoverFrameAt(&st, hostIdx))

@@ -59,6 +59,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(ff.maySuspend)
 		writeBool(ff.maySafepoint)
 		writeBool(ff.mayPanic)
+		writeBool(ff.mayRecover)
 		writeBool(ff.noNormalSafepoint)
 		writeBool(ff.baseMaySuspend)
 		writeU64(ff.paramSuspendMask)
@@ -341,6 +342,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		}
 		writeBool(sf.noSuspend)
 		writeBool(sf.noPanic)
+		writeBool(sf.noRecover)
 		writeEscape(sf.escape)
 		// Both branches iterate matching factory edges in identical ascending CallSym
 		// order (bySlot[sl] is pre-sorted by call; callees is already sorted), while
@@ -476,11 +478,12 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 				if !known {
 					cf = p.Func(callee)
 					ff := p.funcs[fs.Sym]
-					origSusp, origSP, origPan := ff.maySuspend, ff.maySafepoint, ff.mayPanic
+					origSusp, origSP, origPan, origRec := ff.maySuspend, ff.maySafepoint, ff.mayPanic, ff.mayRecover
 					ff.maySuspend = ff.maySuspend || cf.maySuspend
 					ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
 					ff.mayPanic = ff.mayPanic || cf.mayPanic
-					if ff.maySuspend != origSusp || ff.maySafepoint != origSP || ff.mayPanic != origPan || ff.noNormalSafepoint {
+					ff.mayRecover = ff.mayRecover || cf.mayRecover
+					if ff.maySuspend != origSusp || ff.maySafepoint != origSP || ff.mayPanic != origPan || ff.mayRecover != origRec || ff.noNormalSafepoint {
 						ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[fs.Sym]
 						p.funcs[fs.Sym] = ff
 						anyChanged = true
@@ -488,11 +491,11 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 					continue
 				}
 				callersOf[callee] = append(callersOf[callee], fs.Sym)
-				if cf.maySuspend || cf.maySafepoint || cf.mayPanic {
+				if cf.maySuspend || cf.maySafepoint || cf.mayPanic || cf.mayRecover {
 					enqueue(callee)
 				}
 			}
-			if ff := p.funcs[fs.Sym]; ff.maySuspend || ff.maySafepoint || ff.mayPanic {
+			if ff := p.funcs[fs.Sym]; ff.maySuspend || ff.maySafepoint || ff.mayPanic || ff.mayRecover {
 				enqueue(fs.Sym)
 			}
 		}
@@ -507,11 +510,12 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 		cf := p.funcs[callee]
 		for _, caller := range callersOf[callee] {
 			ff := p.funcs[caller]
-			origSusp, origSP, origPan := ff.maySuspend, ff.maySafepoint, ff.mayPanic
+			origSusp, origSP, origPan, origRec := ff.maySuspend, ff.maySafepoint, ff.mayPanic, ff.mayRecover
 			ff.maySuspend = ff.maySuspend || cf.maySuspend
 			ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
 			ff.mayPanic = ff.mayPanic || cf.mayPanic
-			if ff.maySuspend != origSusp || ff.maySafepoint != origSP || ff.mayPanic != origPan {
+			ff.mayRecover = ff.mayRecover || cf.mayRecover
+			if ff.maySuspend != origSusp || ff.maySafepoint != origSP || ff.mayPanic != origPan || ff.mayRecover != origRec {
 				ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[caller]
 				p.funcs[caller] = ff
 				anyChanged = true
@@ -605,17 +609,20 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect
 			maySP := fs.LocalSafepoint || maySusp || unresolvedIndirectAny
 			mayPan := fs.LocalMayPanic || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny || s.Reach == nil
+			mayRec := fs.LocalRecover || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny
 			pureIntrinsic := isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym))
 			if pureIntrinsic {
 				maySusp = false
 				maySP = false
 				mayPan = false
+				mayRec = false
 			}
 			pf.funcs[fs.Sym] = FuncFacts{
 				reachable:         true,
 				maySuspend:        maySusp,
 				maySafepoint:      maySP,
 				mayPanic:          mayPan,
+				mayRecover:        mayRec,
 				noNormalSafepoint: !maySP && (fs.IsLocallyPureLeaf() || pureIntrinsic),
 				baseMaySuspend:    maySusp,
 				escape:            escapeSummaryFromLocal(fs.Escape),

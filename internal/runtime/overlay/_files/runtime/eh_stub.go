@@ -55,6 +55,8 @@ func gopanic(e any) {
 
 func gorecover() any { return nil }
 
+func gorecoverDefer() any { return nil }
+
 //go:nosplit
 func ehIsGoException(raw unsafe.Pointer) bool { _ = raw; return false }
 
@@ -89,10 +91,20 @@ func ehRethrow(exRaw unsafe.Pointer) { _ = exRaw }
 func ehFinishOrCrashUnwind(exRaw unsafe.Pointer) { _ = exRaw }
 
 //go:nosplit
+func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
+	_, _, _ = tls, frame, retOut
+	return 0
+}
+
+//go:nosplit
 func panicDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_, _, _ = tls, frame, retOut
 	return 0
 }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehSupersedePanicDeferChild(frame unsafe.Pointer) { _ = frame }
 
 //go:nosplit
 func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) { _, _ = frame, resumePC }

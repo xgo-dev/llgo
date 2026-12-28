@@ -115,8 +115,9 @@ const (
 	ResumeUnwindSymSuffix = "$resumeUnwind"
 
 	// Canonical runtime symbols referenced by Stage 5 lowered GoIR.
-	SymRuntimeTLSPtr        = "runtime.tlsPtr"
-	SymRuntimeCoroFreeFrame = "runtime.coroFreeFrame"
+	SymRuntimeTLSPtr                     = "runtime.tlsPtr"
+	SymRuntimeCoroFreeFrame              = "runtime.coroFreeFrame"
+	SymRuntimeEHSupersedePanicDeferChild = "runtime.ehSupersedePanicDeferChild"
 )
 
 // Options configures Stage 5 concurrency lowering.

@@ -244,6 +244,7 @@ func (e *emitter) emitPanicTraceBeforeUnwindCall(fs *funcState, v *lir.Value) {
 	}
 	if (v.AuxSym != "_Unwind_ForcedUnwind" && v.AuxSym != "runtime.ehWinUnwind") ||
 		fs.fn.Spec.Sym == "runtime.ehRaiseGoexit" ||
+		fs.fn.Spec.Sym == "runtime.goexitDeferResume" ||
 		fs.fn.Spec.Sym == "runtime.ehRethrow" ||
 		fs.fn.Spec.Sym == "runtime.ehUnwindResume" {
 		return

@@ -220,7 +220,9 @@ func rtIsInternalCoroResume(resumePC uintptr, flags uint32) bool {
 	return resumePC == rtCompletedChildResumePC ||
 		resumePC == rtForwardWrapResumePC ||
 		resumePC == rtRecoverWrapResumePC ||
-		resumePC == rtRethrowChildResumePC
+		resumePC == rtRethrowChildResumePC ||
+		resumePC == rtPanicDeferResumePC ||
+		resumePC == rtGoexitDeferResumePC
 }
 
 // rtCollectCoroChainPCs walks [root, stopAt) along coroFrameHeader.child,
@@ -319,6 +321,12 @@ func rtAppendGoroutineStack(
 		frames := CallersFrames(coroPCs)
 		for {
 			fr, more := frames.Next()
+			if rtIsSkipLogicalFunc(fr.Function) {
+				if !more {
+					break
+				}
+				continue
+			}
 			if total < rtStackEdge {
 				out = rtAppendStackFrame(out, fr)
 				if len(out) >= maxLen {

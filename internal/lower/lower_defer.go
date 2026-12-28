@@ -323,6 +323,17 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	}
 	fl.recordDeferCapturedStackSlots()
 
+	if strings.HasSuffix(fl.goFn.Sym(), "$deferUnwind") {
+		// A nested panic/Goexit caught by F$deferUnwind's own landingpad
+		// supersedes F's outer panic on the enclosing eh_slot (matching
+		// same-slot overwrite in non-desugared functions) so recovering the
+		// nested panic or suspending a later defer never resurrects the outer
+		// panic when F$deferUnwind returns to F's landingpad.
+		nilFrame := fl.lirFn.AddValue(bDrain, lir.OpConstNull, fl.tl.ptrT, 0, "")
+		sup := fl.lirFn.AddValue(bDrain, lir.OpCall, fl.tl.voidT, 0, "runtime.ehSupersedePanicDeferChild", nilFrame)
+		fl.lirFn.Value(sup).AddFlags(lir.FlagNoUnwind)
+	}
+
 	afterDrain, finalEx, err := fl.emitDeferDrain(bDrain, exPhi)
 	if err != nil {
 		return err

@@ -227,6 +227,7 @@ func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 		ehBufEquals(buf, n, "runtime.ehRaiseFaultVal") ||
 		ehBufEquals(buf, n, "runtime.panicDeferResume") ||
 		ehBufEquals(buf, n, "runtime.ehDrivePanicDeferChild") ||
+		ehBufEquals(buf, n, "runtime.goexitDeferResume") ||
 		ehBufEquals(buf, n, "runtime.rtPanicFault") ||
 		ehBufEquals(buf, n, "runtime.rtCapturePanicStack") ||
 		ehBufEquals(buf, n, "__llgo_rt_capture_panic_stack") ||

@@ -160,7 +160,7 @@ func isDeferThunkSym(sym string) bool {
 
 func isRuntimeRecoverFrameSym(sym string) bool {
 	switch sym {
-	case "runtime.gorecover", "runtime.ehRecoverDirect",
+	case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
 		"runtime.reflectcall", "runtime.reflectcall$resume",
 		"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
 		"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",

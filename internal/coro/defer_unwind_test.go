@@ -566,6 +566,13 @@ func TestLowerDeferUnwindCoroutineSplitAndHeapPromote(t *testing.T) {
 			t.Fatalf("%s missing lazy OpHeapAlloc+OpMemCopy promotion of *stParam on cold suspend:\n%s",
 				unwSym, unwFn.String())
 		}
+		if countCallsTo(unwResUnw, coro.SymRuntimeEHSupersedePanicDeferChild) != 1 {
+			t.Fatalf("%s$resumeUnwind must call %s once:\n%s", unwSym, coro.SymRuntimeEHSupersedePanicDeferChild, unwResUnw.String())
+		}
+		if base == "demo.MultiSuspUnwind" && countOp(unwFn, goir.OpHeapAlloc) != 1 {
+			t.Fatalf("%s should emit exactly 1 lazy OpHeapAlloc (skip dead final defer), got %d:\n%s",
+				unwSym, countOp(unwFn, goir.OpHeapAlloc), unwFn.String())
+		}
 		verifyUnlinkBeforeFree(t, unwResUnw)
 		if _, hasMeta := out.CoroFrameMeta(unwSym); !hasMeta {
 			t.Fatalf("%s missing CoroFrameMeta", unwSym)
@@ -605,5 +612,93 @@ func TestLowerDeferUnwindCoroutineSplitAndHeapPromote(t *testing.T) {
 			t.Fatalf("%s missing AttrCold|AttrNoInline: %#x", unwResSym, lf.Spec.Attr)
 		}
 		assertLIRFuncHasUnwindDeferHandler(t, cgu, unwResSym, base+"$deferUnwind$resumeUnwind")
+	}
+}
+
+// TestSelfRecursiveLoopDeferAndTailRecoverDepth verifies:
+//  1. A self-recursive user function with a loop-resident `defer Self(0)` and
+//     no OpDeferRun (panic-only) is NOT mistaken for an already-desugared
+//     $deferUnwind and properly splits Self$deferUnwind + $deferUnwind$resume.
+//  2. Tail-passthrough is disabled when the tail callee may transitively call
+//     recover() (preserving direct-defer recover depth), while non-recovering
+//     tail callees still elide $resume.
+func TestSelfRecursiveLoopDeferAndTailRecoverDepth(t *testing.T) {
+	pkg := goir.NewPackage("demo", 8, 8)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+	anyT := pkg.AddInterfaceType("", nil)
+
+	// 1. Self-recursive panic-only loop defer:
+	//    func SelfLoop(ch unsafe.Pointer, n int64, p any) {
+	//        if n == 0 { <-ch; panic(p) }
+	//        for i := 0; i < n; i++ { defer SelfLoop(ch, 0, p) }
+	//        panic(p)
+	//    }
+	selfSig := pkg.AddFuncType([]goir.TypeID{uptr, i64, anyT}, nil, directive.CallConvGo, false)
+	symSelf := pkg.AddSymbol("demo.SelfLoop")
+	fbSelf := pkg.NewFuncBuilder("demo.SelfLoop", selfSig)
+	sb0, sbLeaf, sbHead, sbBody, sbExit := fbSelf.NewBlock(), fbSelf.NewBlock(), fbSelf.NewBlock(), fbSelf.NewBlock(), fbSelf.NewBlock()
+	c0 := sb0.AddConstInt(i64, 0)
+	c1 := sb0.AddConstInt(i64, 1)
+	isZero := sb0.AddOp(goir.OpCmpEQ, boolT, ssa.NoValue, 0, 0, 0, fbSelf.Param(1), c0.ID())
+	sb0.Set(goir.If(isZero.ID(), sbLeaf.BlockID(), sbHead.BlockID()))
+	_, _ = sbLeaf.AddMemOp(goir.OpChanRecv, fbSelf.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fbSelf.Param(0))
+	sbLeaf.Set(goir.Exit(fbSelf.Param(2)))
+	smPhi := sbHead.AddPhi(pkg.MemType(), fbSelf.InitMem())
+	siPhi := sbHead.AddPhi(i64, c0.ID())
+	scmp := sbHead.AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, siPhi.ID(), fbSelf.Param(1))
+	sbHead.Set(goir.If(scmp.ID(), sbBody.BlockID(), sbExit.BlockID()))
+	_, smPush := sbBody.AddMemOp(goir.OpDeferPush, smPhi.ID(), 0, symSelf, 0, nil, fbSelf.Param(0), c0.ID(), fbSelf.Param(2))
+	siNext := sbBody.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, siPhi.ID(), c1.ID())
+	sbBody.Set(goir.Plain(sbHead.BlockID(),
+		goir.PhiIncoming{Phi: smPhi.ID(), Value: smPush.ID()},
+		goir.PhiIncoming{Phi: siPhi.ID(), Value: siNext.ID()},
+	))
+	sbExit.Set(goir.Exit(fbSelf.Param(2)))
+	pkg.AddFunc(fbSelf)
+
+	// 2. Tail callee with recover() vs without recover().
+	voidSig := pkg.AddFuncType([]goir.TypeID{uptr}, nil, directive.CallConvGo, false)
+	pkg.NewFunc("demo.ParkedRecover", voidSig)
+	pkg.NewFunc("demo.ParkedNoRecover", voidSig)
+	symParkRec := pkg.AddSymbol("demo.ParkedRecover")
+	symParkNoRec := pkg.AddSymbol("demo.ParkedNoRecover")
+
+	fbTailRec := pkg.NewFuncBuilder("demo.TailMayRecover", voidSig)
+	tb1 := fbTailRec.NewBlock()
+	_, _ = tb1.AddCall(fbTailRec.InitMem(), symParkRec, nil, fbTailRec.Param(0))
+	tb1.Set(goir.Ret())
+	pkg.AddFunc(fbTailRec)
+
+	fbTailNoRec := pkg.NewFuncBuilder("demo.TailNoRecover", voidSig)
+	tb2 := fbTailNoRec.NewBlock()
+	_, _ = tb2.AddCall(fbTailNoRec.InitMem(), symParkNoRec, nil, fbTailNoRec.Param(0))
+	tb2.Set(goir.Ret())
+	pkg.AddFunc(fbTailNoRec)
+
+	facts := makeFacts("demo",
+		goir.FuncSummary{Sym: "demo.SelfLoop", LocalSuspend: true, DirectCalls: []string{"demo.SelfLoop"}},
+		goir.FuncSummary{Sym: "demo.ParkedRecover", LocalSuspend: true, LocalRecover: true},
+		goir.FuncSummary{Sym: "demo.ParkedNoRecover", LocalSuspend: true},
+		goir.FuncSummary{Sym: "demo.TailMayRecover", DirectCalls: []string{"demo.ParkedRecover"}},
+		goir.FuncSummary{Sym: "demo.TailNoRecover", DirectCalls: []string{"demo.ParkedNoRecover"}},
+	)
+
+	out, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil {
+		t.Fatalf("coro.Lower failed: %v", err)
+	}
+	if err := out.Verify(); err != nil {
+		t.Fatalf("post-coro Verify failed: %v", err)
+	}
+	if !out.Func("demo.SelfLoop$deferUnwind").Valid() || !out.Func("demo.SelfLoop$deferUnwind$resume").Valid() {
+		t.Fatal("SelfLoop must desugar loop-resident self-defer and emit SelfLoop$deferUnwind$resume")
+	}
+	if !out.Func("demo.TailMayRecover$resume").Valid() {
+		t.Fatal("TailMayRecover calling LocalRecover callee must NOT be tail-elided (must emit $resume)")
+	}
+	if out.Func("demo.TailNoRecover$resume").Valid() {
+		t.Fatal("TailNoRecover calling non-recovering callee should remain tail-elided (zero $resume)")
 	}
 }

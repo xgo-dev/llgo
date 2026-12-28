@@ -546,6 +546,13 @@ func Callers(skip int, pc []uintptr) int {
 					}
 				}
 			} else if pe.flags&pclnFlagSkip == 0 {
+				if nLog == 1 && rtIsSkipLogicalFunc(logical[0].name) {
+					if pe.flags&pclnFlagMainEntry != 0 {
+						_ = rtAppendCallerPC(pc, &remSkip, &written, rtGoexitVirtPC()+1, 0)
+						break
+					}
+					continue
+				}
 				if remSkip == 0 && nLog == 1 {
 					rtStorePCFileLine(queryPC, pe.fnAddr, logical[0].file, logical[0].line)
 					if !rtAppendCallerPC(pc, &remSkip, &written, retPC, 0) {

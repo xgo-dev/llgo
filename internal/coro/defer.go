@@ -65,7 +65,7 @@ type deferStateLayout struct {
 func isAlreadyDesugaredUnwindPush(fn goir.Func, scan funcSuspendScan) bool {
 	if len(scan.deferPushes) == 1 && !scan.hasDeferRun {
 		sym := fn.Value(scan.deferPushes[0].val).SymName()
-		if sym == fn.Sym()+DeferUnwindSymSuffix || sym == fn.Sym() {
+		if sym == fn.Sym()+DeferUnwindSymSuffix || (strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix) && sym == fn.Sym()) {
 			return true
 		}
 	}
@@ -248,7 +248,7 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 		return fn, false, false, nil
 	}
 	unwindSym := fn.Sym() + DeferUnwindSymSuffix
-	if len(pushes) == 1 && !hasDeferRun && (pushes[0].symName == unwindSym || pushes[0].symName == fn.Sym()) {
+	if len(pushes) == 1 && !hasDeferRun && (pushes[0].symName == unwindSym || (strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix) && pushes[0].symName == fn.Sym())) {
 		return fn, false, false, nil
 	}
 

@@ -634,7 +634,11 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return fl.emitGoCall(v, "runtime.gopanic", lir.OpCall, ssa.NoValue, args, ls, ssa.NoValue, nil, true)
 
 	case goir.OpRecover:
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ifaceHdrT, 0, "runtime.gorecover")
+		sym := "runtime.gorecover"
+		if isDeferThunkSym(fl.goFn.Sym()) {
+			sym = "runtime.gorecoverDefer"
+		}
+		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ifaceHdrT, 0, sym)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		resTypes := fl.dataResultTypes(v)
 		if len(resTypes) > 0 {

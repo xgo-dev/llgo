@@ -132,6 +132,7 @@ func buildRichRawSummary() *RawSummary {
 				LocalSuspend:                 true,
 				LocalSafepoint:               true,
 				LocalMayPanic:                true,
+				LocalRecover:                 true,
 				LocalAlloc:                   true,
 				HasLoop:                      true,
 				SuppressLoopPreempt:          true,
@@ -240,8 +241,8 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 7 {
 		t.Fatalf("ReachSummary field count changed (%d != 7); update codec.go", got)
 	}
-	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 50 {
-		t.Fatalf("FuncSummary field count changed (%d != 50); update codec.go", got)
+	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 51 {
+		t.Fatalf("FuncSummary field count changed (%d != 51); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 8 {
 		t.Fatalf("ReachUses field count changed (%d != 8); update codec.go", got)

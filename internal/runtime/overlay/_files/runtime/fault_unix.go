@@ -167,8 +167,11 @@ type ehRecoverFrame struct {
 }
 
 //go:nosplit
-func ehGorecoverCodePtr() uintptr {
+func ehGorecoverCodePtr(fromDeferThunk bool) uintptr {
 	fn := gorecover
+	if fromDeferThunk {
+		fn = gorecoverDefer
+	}
 	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
 	if fv == nil {
 		return 0
@@ -597,7 +600,7 @@ func ehIsTransparentFrame(f ehRecoverFrame, cName *byte, cn int) (bool, *byte, i
 // functions without DWARF FDE lookups or dynamic allocations.
 //
 //go:noinline
-func ehRecoverDirect() any {
+func ehRecoverDirect(fromDeferThunk bool) any {
 	mp := gTLS.m
 	if mp == nil || mp.ehSlot == nil {
 		return nil
@@ -632,7 +635,7 @@ func ehRecoverDirect() any {
 		return nil
 	}
 	caller := f1
-	gorecEntry := ehGorecoverCodePtr()
+	gorecEntry := ehGorecoverCodePtr(fromDeferThunk)
 	if gorecEntry != 0 && f1.ip > gorecEntry && f1.ip-gorecEntry < ehMaxGorecoverCodeSize {
 		f2, ok2 := ehStepFP(f1.fp, sp, stopFP)
 		if !ok2 {
@@ -642,7 +645,7 @@ func ehRecoverDirect() any {
 	}
 
 	callerName, callerLen := ehFrameSymCStr(caller)
-	if ehIsDeferThunkName(callerName, callerLen) {
+	if fromDeferThunk {
 		// `defer recover()` thunk: find host function H that ran `defer recover()`.
 		host, okH := ehStepFP(caller.fp, sp, stopFP)
 		if !okH {
