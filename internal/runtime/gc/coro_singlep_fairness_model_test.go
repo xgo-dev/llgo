@@ -42,25 +42,35 @@ const (
 	spMutantGlobalWorkHandSeqWakesBothYielders
 	spMutantSplitZeroToOneReleaseAndGrantRefresh
 	spMutantFairYieldIgnoresNetpollOwner
+	spMutantOmitGrantIdleMaskOnFastRelease
+	spMutantGrowSnapshotBeforeLockStaleHadIdle
+	spMutantFairYieldAbortsWhenSpeculativeXHoldsP
+	spMutantTwoWorkersSkipGrantCheckAfterPop
+	spMutantFairYieldPreservesIneligibleMainNetpollOwner
 )
 
 const (
-	spModeThreeProducerBarrier    uint8 = 0
-	spModeReverseWaiterStarve     uint8 = 1
-	spModeBlockingCReturn         uint8 = 2
-	spModeShrink2To1Contention    uint8 = 3
-	spModeWorkerCapSaturation     uint8 = 4
-	spModeFIFONonBargingABC       uint8 = 5
-	spModeGrantExpiration         uint8 = 6
-	spModeSTWClearsGrant          uint8 = 7
-	spModeRingOverflowFallback    uint8 = 8
-	spModeLockedSpinnersTimer     uint8 = 9
-	spModeWorkerHandoffTimeout    uint8 = 10
-	spModeSyscallSplitGrantWindow uint8 = 11
-	spModeFastPathStalePreCheck   uint8 = 12
-	spModeSpeculativeHandoffAck   uint8 = 13
-	spModeBusyWindowGrant         uint8 = 14
-	spModeTwoYielderPerRoundAck   uint8 = 15
+	spModeThreeProducerBarrier       uint8 = 0
+	spModeReverseWaiterStarve        uint8 = 1
+	spModeBlockingCReturn            uint8 = 2
+	spModeShrink2To1Contention       uint8 = 3
+	spModeWorkerCapSaturation        uint8 = 4
+	spModeFIFONonBargingABC          uint8 = 5
+	spModeGrantExpiration            uint8 = 6
+	spModeSTWClearsGrant             uint8 = 7
+	spModeRingOverflowFallback       uint8 = 8
+	spModeLockedSpinnersTimer        uint8 = 9
+	spModeWorkerHandoffTimeout       uint8 = 10
+	spModeSyscallSplitGrantWindow    uint8 = 11
+	spModeFastPathStalePreCheck      uint8 = 12
+	spModeSpeculativeHandoffAck      uint8 = 13
+	spModeBusyWindowGrant            uint8 = 14
+	spModeTwoYielderPerRoundAck      uint8 = 15
+	spModeGrantIdleMaskFastRelease   uint8 = 16
+	spModeGrowMaxProcsBusyRefresh    uint8 = 17
+	spModeSpeculativeXSuppressWakeP  uint8 = 18
+	spModeTwoWorkersOneHandoffGrantA uint8 = 19
+	spModeIneligibleMainNetpollOwner uint8 = 20
 )
 
 const (
@@ -85,8 +95,9 @@ const (
 	spWorkerNone     uint8 = 0 // No free worker available yet
 	spWorkerSpawning uint8 = 1 // Spawned via rtSpawnWorkerMIfAllowed, not yet calling acquireP
 	spWorkerIdle     uint8 = 2 // Idle worker woken and ready to call acquireP
-	spWorkerHasP     uint8 = 3 // Worker acquired procA, ready to call dispatchRunq
-	spWorkerNetpoll  uint8 = 4 // Active netpoll owner (rtNetpollOwner != 0, broken by rtWakeP)
+	spWorkerHasP              uint8 = 3 // Worker acquired procA, ready to call dispatchRunq
+	spWorkerNetpoll           uint8 = 4 // Eligible netpoll owner (owner==1 or eligible main owner==2)
+	spWorkerMainNetpollInelig uint8 = 5 // Ineligible main netpoll owner (owner==2 with rtNeedWorkerMs!=0)
 )
 
 const (
@@ -113,6 +124,11 @@ type spFairState struct {
 	grantClockExpired bool     // true when rtPWaitGrantSince age >= 500us (reset indivisibly on 0->1)
 	pendingGrantRefr  bool     // split mutant only: P released to idle before rtPWaitLock refresh
 	yCheckedNoIdle    bool     // reference model: Yielder observed pOwner==4 and checked workHandAck==0
+	fifoSeqBumped     bool     // unrelated FIFO waiter completion advanced rtPWaitersSeq
+	grantIdleMask     uint8    // bitmask of Ps observed idle when rtPWaitGrantSince started (bits 0..2)
+	curIdleMask       uint8    // current bitmask of idle Ps in multi-P grant/grow/2-worker modes
+	extStep           uint8    // deterministic sub-step in grant-mask / grow / 2-worker / wakeP modes
+	w2KeptGrantP      bool     // derived state: second worker kept sole P needed by active grantM
 	stwStep           uint8    // 0=none, 1=STW requested, 2=waiter parked in gcSTWWait
 	ringCap           uint8    // bounded rtPWaitRing capacity (0 means default 3; 1 exercises full-ring overflow)
 	overflowCount     uint8    // rtPWaitOverflow count of overflow waiters registered on rtPIdleSeq
@@ -212,16 +228,30 @@ func (s spFairState) checkSafety() string {
 	}
 	// 4. Non-tautological worker-handoff invariant: a speculative non-worker M2
 	// must never steal a worker-handoff P while any yielder awaits worker commit.
-	if s.mode == spModeSpeculativeHandoffAck && s.prod[0] == spProdYielding && s.pOwner == 2 {
+	if (s.mode == spModeSpeculativeHandoffAck || s.mode == spModeSpeculativeXSuppressWakeP) && s.prod[0] == spProdYielding && s.pOwner == 2 {
 		return "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0"
 	}
 	if s.mode == spModeTwoYielderPerRoundAck && s.prod[1] == spProdYielding && s.pOwner == 2 {
 		return "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder1"
 	}
-	// 5. Non-tautological busy-window grant invariant: time spent with 0 idle Ps
-	// must never cause head B(1) to revoke a responsive grantee A(0).
-	if s.mode == spModeBusyWindowGrant && !s.grantStalled && s.pOwner == 1 && !s.doneWork[0] {
-		return "PREMATURE_GRANT_REVOKE: head B(1) overtook responsive A(0) after 0-idle busy window"
+	// 5. Non-tautological busy-window / fast-release / grow grant invariant:
+	// head B(1) must never revoke responsive grantee A(0) when no single P
+	// stayed continuously idle across >= 500us.
+	if (s.mode == spModeBusyWindowGrant || s.mode == spModeGrantIdleMaskFastRelease || s.mode == spModeGrowMaxProcsBusyRefresh) &&
+		!s.grantStalled && s.pOwner == 1 && !s.doneWork[0] {
+		return "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P"
+	}
+	// 6. Non-tautological 2-worker single-handoff invariant: when 2 workers
+	// acquire the only 2 Ps while handCount==1 and grantM==0, the second worker
+	// must roll back so grantee A(0) is not deprived of its sole P.
+	if s.mode == spModeTwoWorkersOneHandoffGrantA && s.w2KeptGrantP && s.grantM == 0 && s.curIdleMask == 0 {
+		return "WORKER_STOLE_GRANTED_P: second worker kept sole P needed by grant=0"
+	}
+	// 7. Non-tautological ineligible main netpoll owner invariant: Yielder must
+	// not keep handTarget==spHandWorker when only an ineligible main netpoll
+	// owner exists and spawning is capped.
+	if s.mode == spModeIneligibleMainNetpollOwner && s.handTarget == spHandWorker && s.freeWorker == spWorkerMainNetpollInelig {
+		return "INELIGIBLE_MAIN_HANDOFF_STALL: yielder stalled waiting for ineligible main netpoll owner"
 	}
 	procAHolders := 0
 	for i := 0; i < 3; i++ {
@@ -250,6 +280,11 @@ func (s spFairState) checkSafety() string {
 func (s spFairState) isTerminal() bool {
 	if s.mode == spModeReverseWaiterStarve {
 		return s.prod[0] == spProdDone
+	}
+	if s.mode == spModeGrantIdleMaskFastRelease || s.mode == spModeGrowMaxProcsBusyRefresh ||
+		s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeTwoWorkersOneHandoffGrantA ||
+		s.mode == spModeIneligibleMainNetpollOwner {
+		return s.extStep == 9
 	}
 	return s.np == 1 && s.finishedCount() == 3
 }

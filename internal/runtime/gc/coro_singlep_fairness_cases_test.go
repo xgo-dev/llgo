@@ -143,6 +143,42 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		activeWorkers: 2, workerCap: 4, lockedMs: 2, freeWorker: spWorkerIdle,
 		runqOrdActive: true, handTarget: spHandWorker, handCount: 2,
 	}
+	// Fast-path release vs grant creation: procB was idle when A(0) was granted
+	// (grantIdleMask={procB}), worker took procB, >= 500us elapsed, then fast releaser
+	// cleared procA before rtPWaitRefreshGrant -> curIdle({procA}) & grantIdleMask({procB}) == 0.
+	grantIdleMaskFastRelInit := spFairState{
+		mode: spModeGrantIdleMaskFastRelease, multiM: true, np: 2, pOwner: -1, procBOwner: -1,
+		grantM: 0, grantIdleMask: 1 << 1, curIdleMask: 1 << 1,
+		prod: [3]uint8{spProdWokenP, spProdWaitingP, spProdDone}, qLen: 1, q: [3]uint8{1, 0, 0},
+	}
+	// GOMAXPROCS 2->3 grow while worker steals last idle procB: unconditional
+	// rtPWaitLock narrows grantIdleMask &= curIdle (0) and refreshes to {procC}.
+	growBusyRefreshInit := spFairState{
+		mode: spModeGrowMaxProcsBusyRefresh, multiM: true, np: 2, pOwner: -1, procBOwner: -1,
+		grantM: 0, grantIdleMask: 1 << 1, curIdleMask: 1 << 1,
+		prod: [3]uint8{spProdWokenP, spProdWaitingP, spProdDone}, qLen: 1, q: [3]uint8{1, 0, 0},
+	}
+	// Speculative X reserves sole idle P BEFORE Yielder0 runs rtWakeP():
+	// !rtHasIdleP() preserves handoff so X rolls back and wakes a worker.
+	specSuppressWakePInit := spFairState{
+		mode: spModeSpeculativeXSuppressWakeP, multiM: true, np: 1, pOwner: -1, procBOwner: -1, grantM: -1,
+		prod:       [3]uint8{spProdYielding, spProdQueued, spProdFastPreChecked},
+		handTarget: spHandWorker, handCount: 1,
+	}
+	// Two workers W1+W2 both acquire the only 2 idle Ps while handCount==1 and
+	// A(0) holds grant: unified rtPWaitLock decision rolls back W2 for A(0).
+	twoWorkersOneHandoffInit := spFairState{
+		mode: spModeTwoWorkersOneHandoffGrantA, multiM: true, np: 2, pOwner: -1, procBOwner: -1,
+		grantM: 0, curIdleMask: (1 << 0) | (1 << 1), handTarget: spHandWorker, handCount: 1,
+		prod: [3]uint8{spProdWokenP, spProdDone, spProdDone},
+	}
+	// Ineligible main netpoll owner (rtNetpollOwner==2 with rtNeedWorkerMs!=0)
+	// at worker cap: rtReleasePFairYield must fall back immediately to B(1).
+	ineligibleMainNetpollInit := spFairState{
+		mode: spModeIneligibleMainNetpollOwner, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1,
+		prod: [3]uint8{spProdRunning, spProdWaitingP, spProdDone}, qLen: 1, q: [3]uint8{1, 0, 0},
+		freeWorker: spWorkerMainNetpollInelig, activeWorkers: 2, workerCap: 2, lockedMs: 2,
+	}
 
 	for _, cfg := range []struct {
 		name string
@@ -167,6 +203,11 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"15_SpeculativeNonWorkerMustNotAckWorkerHandoff", speculativeHandoffAckInit},
 		{"16_BusyZeroIdleWindowDoesNotExpireResponsiveGrant", busyWindowGrantInit},
 		{"17_TwoConcurrentYieldersPerRoundAckIsolation", twoYielderPerRoundInit},
+		{"18_GrantIdleMaskReleaseFastPathRace", grantIdleMaskFastRelInit},
+		{"19_GrowMaxProcsBusyWindowRefresh", growBusyRefreshInit},
+		{"20_SpeculativeXSuppressesWakeP", specSuppressWakePInit},
+		{"21_TwoWorkersOneHandoffWithGrantedA", twoWorkersOneHandoffInit},
+		{"22_IneligibleMainNetpollOwnerNoStall", ineligibleMainNetpollInit},
 	} {
 		n, viol, dl, cyc, timedRec := exploreNoProgressCycles(cfg.init, spMutantNone)
 		if viol != "" || dl || cyc || timedRec {
@@ -208,9 +249,14 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_YielderBreaksWorkerHandoffOnNoIdleP", speculativeHandoffAckInit, spMutantYielderBreaksWorkerHandoffOnNoIdleP, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 		{"Mutant_WorkerHandoffSharesWaitersSeq", speculativeHandoffAckInit, spMutantWorkerHandoffSharesWaitersSeq, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 		{"Mutant_GlobalWorkHandSeqWakesBothYielders", twoYielderPerRoundInit, spMutantGlobalWorkHandSeqWakesBothYielders, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder1", false, false, false},
-		{"Mutant_BusyZeroIdleTimeExpiresGrant", busyWindowGrantInit, spMutantBusyZeroIdleTimeExpiresGrant, "PREMATURE_GRANT_REVOKE: head B(1) overtook responsive A(0) after 0-idle busy window", false, false, false},
-		{"Mutant_SplitZeroToOneReleaseAndGrantRefresh", busyWindowGrantInit, spMutantSplitZeroToOneReleaseAndGrantRefresh, "PREMATURE_GRANT_REVOKE: head B(1) overtook responsive A(0) after 0-idle busy window", false, false, false},
+		{"Mutant_BusyZeroIdleTimeExpiresGrant", busyWindowGrantInit, spMutantBusyZeroIdleTimeExpiresGrant, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
+		{"Mutant_SplitZeroToOneReleaseAndGrantRefresh", busyWindowGrantInit, spMutantSplitZeroToOneReleaseAndGrantRefresh, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
 		{"Mutant_FairYieldIgnoresNetpollOwner", lockedSpinnersNetpollOwnerInit, spMutantFairYieldIgnoresNetpollOwner, "", false, true, false},
+		{"Mutant_OmitGrantIdleMaskOnFastRelease", grantIdleMaskFastRelInit, spMutantOmitGrantIdleMaskOnFastRelease, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
+		{"Mutant_GrowSnapshotBeforeLockStaleHadIdle", growBusyRefreshInit, spMutantGrowSnapshotBeforeLockStaleHadIdle, "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P", false, false, false},
+		{"Mutant_FairYieldAbortsWhenSpeculativeXHoldsP", specSuppressWakePInit, spMutantFairYieldAbortsWhenSpeculativeXHoldsP, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
+		{"Mutant_TwoWorkersSkipGrantCheckAfterPop", twoWorkersOneHandoffInit, spMutantTwoWorkersSkipGrantCheckAfterPop, "WORKER_STOLE_GRANTED_P: second worker kept sole P needed by grant=0", false, false, false},
+		{"Mutant_FairYieldPreservesIneligibleMainNetpollOwner", ineligibleMainNetpollInit, spMutantFairYieldPreservesIneligibleMainNetpollOwner, "INELIGIBLE_MAIN_HANDOFF_STALL: yielder stalled waiting for ineligible main netpoll owner", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc, timedRec := exploreNoProgressCycles(tc.init, tc.mut)

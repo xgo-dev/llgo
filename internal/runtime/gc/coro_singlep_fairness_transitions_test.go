@@ -14,6 +14,9 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 		out = append(out, bfsEdge[spFairState]{label, ns})
 	}
 	target := s.targetBarrier()
+	if _, handled := spFairExtNextStates(s, mut, emit); handled {
+		return out
+	}
 
 	// 0. Explicit 2-step STW parked interval:
 	//    stwStep==1: waiter sees gcSTWRequested, clears grantM (unless mutant), parks in gcSTWWait.
@@ -149,11 +152,13 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 		// Yielder's own wait-entry decision while speculative X transiently holds P
 		// (pOwner == 4, !rtHasIdleP()):
 		//   - Clean reference model: checks mp.workHandAck == 0 (NOT !rtHasIdleP())
-		//     and stays waiting (keeping handTarget = spHandWorker).
-		//   - Broken mutants: exit handoff early on !rtHasIdleP() or rtPWaitersSeq!
+		//     and ignores unrelated FIFO waiter rtPWaitersSeq bumps.
+		//   - spMutantYielderBreaksWorkerHandoffOnNoIdleP: exits early on !rtHasIdleP().
+		//   - spMutantWorkerHandoffSharesWaitersSeq: exits early ONLY on the distinct
+		//     unrelated FIFO waiter completion event bumping rtPWaitersSeq.
 		if s.handTarget == spHandWorker && !s.yCheckedNoIdle {
-			if mut == spMutantYielderBreaksWorkerHandoffOnNoIdleP || mut == spMutantWorkerHandoffSharesWaitersSeq {
-				emit("Yielder:mutantExitHandoffEarly", func(ns *spFairState) {
+			if mut == spMutantYielderBreaksWorkerHandoffOnNoIdleP {
+				emit("Yielder:mutantExitHandoffOnNoIdleP", func(ns *spFairState) {
 					ns.yCheckedNoIdle = true
 					ns.handTarget = spHandNone
 				})
@@ -162,6 +167,15 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 					ns.yCheckedNoIdle = true
 				})
 			}
+		}
+		if s.mode == spModeSpeculativeHandoffAck && s.handTarget == spHandWorker && !s.fifoSeqBumped {
+			emit("UnrelatedFifoWaiter:complete->bumpWaitersSeq", func(ns *spFairState) {
+				ns.fifoSeqBumped = true
+				if mut == spMutantWorkerHandoffSharesWaitersSeq {
+					// Shared rtPWaitersSeq falsely wakes Yielder on unrelated FIFO completion!
+					ns.handTarget = spHandNone
+				}
+			})
 		}
 		// Two concurrent yielders Y0, Y1 active (handCount==2): ONE worker commits
 		// an unrelated P and acknowledges ONLY Y0 (handCount: 2->1, keeping
@@ -437,16 +451,27 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 				ns.pOwner = 3
 				ns.freeWorker = spWorkerHasP
 				if ns.handCount > 1 {
-					ns.handCount--
+					if mut == spMutantGlobalWorkHandSeqWakesBothYielders {
+						ns.handCount = 0
+						ns.handTarget = spHandNone
+					} else {
+						ns.handCount--
+					}
 				} else {
 					ns.handCount = 0
 					ns.handTarget = spHandNone
 					ns.yCheckedNoIdle = false
 				}
+				// Ordinary worker commit pops/acks strictly ONE yielding producer
+				// (leaving sibling yielding producers in spProdYielding unless the
+				// global-seq mutant wakes all yielders at once).
 				for i := uint8(0); i < 3; i++ {
 					if ns.prod[i] == spProdYielding {
 						ns.prod[i] = spProdWaitingP
 						spQueuePush(ns, i, mut)
+						if mut != spMutantGlobalWorkHandSeqWakesBothYielders {
+							break
+						}
 					}
 				}
 			})
