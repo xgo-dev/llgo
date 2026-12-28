@@ -354,13 +354,14 @@ type CParam struct {
 }
 
 type CFuncDecl struct {
-	Name     string
-	Return   CType
-	Params   []CParam
-	Variadic bool
-	IsStatic bool
-	HasBody  bool
-	IsVoid   bool
+	Name                string
+	Return              CType
+	Params              []CParam
+	Variadic            bool
+	IsStatic            bool
+	HasBody             bool
+	IsVoid              bool
+	InferredNonBlocking bool
 }
 
 type CVarDecl struct {

@@ -11,6 +11,8 @@ import (
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
+const preambleProbeSentinel = "__llgo_cgo_preamble_begin__"
+
 // HeaderProbeRequest describes a request to resolve system or local C headers.
 type HeaderProbeRequest struct {
 	Target   *target.Spec
@@ -72,6 +74,7 @@ func (p *ClangHeaderProbe) Probe(ctx context.Context, req HeaderProbeRequest) (*
 			fmt.Fprintf(&src, "#include %s\n", inc)
 		}
 		if req.Preamble != "" {
+			fmt.Fprintf(&src, "typedef int %s;\n", preambleProbeSentinel)
 			src.WriteString(req.Preamble)
 			src.WriteString("\n")
 		}
@@ -100,6 +103,20 @@ func (p *ClangHeaderProbe) Probe(ctx context.Context, req HeaderProbeRequest) (*
 		return nil, fmt.Errorf("clang header probe failed: %s", msg)
 	}
 	return &HeaderProbeResult{PreprocessedSource: string(stdout)}, nil
+}
+
+// splitPreprocessedPreamble separates probed header declarations from the
+// preprocessed user preamble emitted after preambleProbeSentinel.
+func splitPreprocessedPreamble(src string) (headers, preamble string, ok bool) {
+	idx := strings.LastIndex(src, preambleProbeSentinel)
+	if idx < 0 {
+		return src, "", false
+	}
+	semi := strings.IndexByte(src[idx:], ';')
+	if semi < 0 {
+		return src, "", false
+	}
+	return src[:idx], src[idx+semi+1:], true
 }
 
 // parseProbedPreprocessed parses preprocessed header output returned by a

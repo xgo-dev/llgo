@@ -123,7 +123,18 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 		}
 	}
 
-	if opts.HeaderProbe != nil && (len(pa.Preamble.Includes) > 0 || hasUnresolvedSymbol(pa.Refs, pa.Preamble, opts.Target)) {
+	preambleDefined := make(map[string]bool)
+	for name, fn := range pa.Preamble.Funcs {
+		if fn != nil && fn.HasBody {
+			preambleDefined[name] = true
+		}
+	}
+
+	var probedPreprocessed string
+	needProbe := len(pa.Preamble.Includes) > 0 ||
+		hasUnresolvedSymbol(pa.Refs, pa.Preamble, opts.Target) ||
+		(len(preambleDefined) > 0 && preambleNeedsPreprocessing(pa.Preamble.RawPreamble, pa.Preamble.Consts))
+	if opts.HeaderProbe != nil && needProbe {
 		seen := make(map[string]bool)
 		var syms []string
 		for _, r := range pa.Refs {
@@ -144,6 +155,7 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 			bag.Add(diag.Diagnostic{Code: "LLGO0154", Severity: diag.SeverityError, Span: preambleSpan, Message: fmt.Sprintf("header probe failed: %v", err)})
 		} else if res != nil {
 			if res.PreprocessedSource != "" {
+				probedPreprocessed = res.PreprocessedSource
 				probed := parseProbedPreprocessed(res.PreprocessedSource, syms)
 				pa.Preamble.merge(probed)
 			}
@@ -171,6 +183,9 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 				validateExportDirective(pf.Filename, d, pf.Directives, opts.Target, opts.Fset, pa.Preamble, seenExports, &pa.Exports, &bag)
 			}
 		}
+	}
+	if len(preambleDefined) > 0 {
+		inferInlineNonBlocking(pa, opts.Flags, preambleDefined, probedPreprocessed)
 	}
 	return pa, bag.All()
 }

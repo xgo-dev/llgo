@@ -304,6 +304,8 @@ func (p *cDeclParser) parseTopDecl() {
 			p.next()
 		case "inline", "__inline", "__inline__", "register", "auto", "__extension__":
 			p.next()
+		case "__attribute__", "__attribute", "__declspec":
+			p.skipAttributes()
 		default:
 			goto doneSpec
 		}
@@ -353,9 +355,11 @@ doneSpec:
 				p.next()
 			}
 			if !isTypedef {
-				p.out.Funcs[name] = &CFuncDecl{
-					Name: name, Return: ct, Params: params, Variadic: variadic,
-					IsStatic: isStatic, HasBody: hasBody, IsVoid: ct.Base == "void" && ct.Pointer == 0,
+				if prev, ok := p.out.Funcs[name]; !ok || !prev.HasBody || hasBody {
+					p.out.Funcs[name] = &CFuncDecl{
+						Name: name, Return: ct, Params: params, Variadic: variadic,
+						IsStatic: isStatic, HasBody: hasBody, IsVoid: ct.Base == "void" && ct.Pointer == 0,
+					}
 				}
 			}
 			return
