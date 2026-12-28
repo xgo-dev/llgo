@@ -28,6 +28,7 @@ type gcFinEntry struct {
 	kind         uint8          // gcFinKindFinalizer or gcFinKindCleanup
 	argMode      uint8          // 0 = direct pointer arg, 1 = empty interface (any), 2 = non-empty interface
 	outHasPtrs   bool           // true when finalizer sret return layout contains GC pointers
+	isNativeCABI bool           // true for //llgo:cdecl / //llgo:stdcall native finalizer functions
 	outSRetBytes uintptr        // aligned sret return size in bytes (0 if finalizer does not use sret)
 }
 
@@ -322,6 +323,7 @@ func gcInvokeFinalizer(e gcFinEntry) {
 		f()
 		return
 	}
+	win64NativeByPtr := e.isNativeCABI && GOOS == "windows" && GOARCH == "amd64"
 	if e.outSRetBytes > 0 {
 		// Allocate exact-size GC-managed sret buffer: scannable (noscan=false)
 		// whenever any return type contains pointers so objects stored into
@@ -334,14 +336,24 @@ func gcInvokeFinalizer(e gcFinEntry) {
 				typ:  unsafe.Pointer(e.objTyp),
 				data: e.objPtr,
 			}
-			gcCallFinalizerSRetIface(e.fn, buf, arg)
+			if win64NativeByPtr {
+				gcCallFinalizerSRetPtr(e.fn, buf, unsafe.Pointer(&arg))
+				KeepAlive(&arg)
+			} else {
+				gcCallFinalizerSRetIface(e.fn, buf, arg)
+			}
 		case gcFinArgIface:
 			var arg any
 			*(*ifaceWord)(unsafe.Pointer(&arg)) = ifaceWord{
 				tab:  e.fnArgIface,
 				data: e.objPtr,
 			}
-			gcCallFinalizerSRetIface(e.fn, buf, arg)
+			if win64NativeByPtr {
+				gcCallFinalizerSRetPtr(e.fn, buf, unsafe.Pointer(&arg))
+				KeepAlive(&arg)
+			} else {
+				gcCallFinalizerSRetIface(e.fn, buf, arg)
+			}
 		default:
 			gcCallFinalizerSRetPtr(e.fn, buf, e.objPtr)
 		}
@@ -355,14 +367,28 @@ func gcInvokeFinalizer(e gcFinEntry) {
 			typ:  unsafe.Pointer(e.objTyp),
 			data: e.objPtr,
 		}
-		var f func(any)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-		f(arg)
+		if win64NativeByPtr {
+			var f func(unsafe.Pointer)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
+			f(unsafe.Pointer(&arg))
+			KeepAlive(&arg)
+		} else {
+			var f func(any)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
+			f(arg)
+		}
 	case gcFinArgIface:
 		iv := ifaceWord{tab: e.fnArgIface, data: e.objPtr}
-		var f func(ifaceWord)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-		f(iv)
+		if win64NativeByPtr {
+			var f func(unsafe.Pointer)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
+			f(unsafe.Pointer(&iv))
+			KeepAlive(&iv)
+		} else {
+			var f func(ifaceWord)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
+			f(iv)
+		}
 	default:
 		var f func(unsafe.Pointer)
 		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
@@ -462,7 +488,7 @@ func rtFuncTypeParam0(ft *rtABIFuncType) *rtABIType {
 // pointer buffer (matching lowerCallSig: any single aggregate > 64 B or
 // multi-return tuple > 64 B), the total aligned return buffer size, and whether
 // any return value contains GC pointers.
-func rtFuncTypeResultInfo(ft *rtABIFuncType) (useSRet bool, totalBytes uintptr, hasPtrs bool) {
+func rtFuncTypeResultInfo(ft *rtABIFuncType, isNativeCABI bool) (useSRet bool, totalBytes uintptr, hasPtrs bool) {
 	if ft == nil {
 		return false, 0, false
 	}
@@ -511,6 +537,9 @@ func rtFuncTypeResultInfo(ft *rtABIFuncType) (useSRet bool, totalBytes uintptr, 
 		useSRet = true
 	}
 	if !useSRet && rtFinUsesHiddenSRet(totalInts, totalFloats) {
+		useSRet = true
+	}
+	if !useSRet && isNativeCABI && totalBytes > 0 && rtFinNativeCABIUsesSRet(nOut, totalBytes, totalInts, totalFloats) {
 		useSRet = true
 	}
 	return useSRet, totalBytes, hasPtrs
@@ -604,7 +633,8 @@ func SetFinalizer(obj any, finalizer any) {
 		}
 	}
 
-	outSRet, outBytes, outHasPtrs := rtFuncTypeResultInfo(funcT)
+	isNativeCABI := ft.ptrBytes == 0
+	outSRet, outBytes, outHasPtrs := rtFuncTypeResultInfo(funcT, isNativeCABI)
 	var outSRetBytes uintptr
 	if outSRet {
 		outSRetBytes = outBytes
@@ -622,6 +652,7 @@ func SetFinalizer(obj any, finalizer any) {
 		kind:         gcFinKindFinalizer,
 		argMode:      argMode,
 		outHasPtrs:   outHasPtrs,
+		isNativeCABI: isNativeCABI,
 		outSRetBytes: outSRetBytes,
 	}
 	gcFinLock.lock()

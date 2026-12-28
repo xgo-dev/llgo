@@ -63,3 +63,8 @@ func linuxEpollPwaitCall(epfd, evPtr, maxEv, timeout uintptr) uintptr {
 	// keeping linux/386 within its 5-data-arg int 0x80 inline syscall limit.
 	return rawSyscall5(sysNrEpollPwait, epfd, evPtr, maxEv, timeout, 0)
 }
+
+//go:nosplit
+func linuxAllThreadsDirectSyscall(_, _, _, _, _, _, _ uintptr) (r1, r2, err uintptr) {
+	return ^uintptr(0), ^uintptr(0), linuxENOTSUP
+}

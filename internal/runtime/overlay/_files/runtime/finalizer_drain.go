@@ -233,3 +233,17 @@ func rtFinUsesHiddenSRet(nInt, nFloat int) bool {
 		return nInt > 2 || nFloat > 2
 	}
 }
+
+func rtFinNativeCABIUsesSRet(nOut int, totalBytes uintptr, nInt, nFloat int) bool {
+	switch GOARCH {
+	case "amd64":
+		if GOOS == "windows" {
+			return nOut >= 2 || (totalBytes != 1 && totalBytes != 2 && totalBytes != 4 && totalBytes != 8)
+		}
+		return totalBytes > 16
+	case "arm64":
+		return totalBytes > 16 && (nInt > 0 || nFloat > 4)
+	default:
+		return totalBytes > 8
+	}
+}

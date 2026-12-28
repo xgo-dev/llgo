@@ -206,6 +206,11 @@ func linuxCloneStart(fn, arg unsafe.Pointer) bool {
 }
 
 //go:nosplit
+func linuxUsesLibcPthread() bool {
+	return linuxWeakPthreadCreateRef != nil
+}
+
+//go:nosplit
 func osThreadStart(fn, arg unsafe.Pointer) bool {
 	if fn == nil || unsafe.Sizeof(uintptr(0)) < 8 {
 		return false
