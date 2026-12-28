@@ -45,6 +45,12 @@ func cEspWiFiStart() int32
 //go:linkname cSetPSNone C.espradio_c3_wifi_set_ps_none
 func cSetPSNone() int32
 
+//go:linkname cSetPS C.espradio_c3_wifi_set_ps
+func cSetPS(ps int32) int32
+
+//go:linkname cGetPS C.espradio_c3_wifi_get_ps
+func cGetPS(out *int32) int32
+
 //go:linkname cWiFiStop C.espradio_c3_wifi_stop
 func cWiFiStop() int32
 

@@ -141,6 +141,18 @@ int espradio_c3_wifi_set_ps_none(void) {
     return (int)esp_wifi_set_ps(WIFI_PS_NONE);
 }
 
+int espradio_c3_wifi_set_ps(int32_t ps) {
+    return (int)esp_wifi_set_ps((wifi_ps_type_t)ps);
+}
+
+int espradio_c3_wifi_get_ps(int32_t *out) {
+    wifi_ps_type_t t = WIFI_PS_NONE;
+    if (out == 0) return ESP_ERR_INVALID_ARG;
+    int rc = (int)esp_wifi_get_ps(&t);
+    *out = (int32_t)t;
+    return rc;
+}
+
 int espradio_c3_wifi_set_max_tx_power(int qdbm) {
     return (int)esp_wifi_set_max_tx_power((int8_t)qdbm);
 }

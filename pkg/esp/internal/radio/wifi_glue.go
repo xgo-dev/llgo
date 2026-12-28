@@ -402,15 +402,16 @@ func llgo_wifi_set_ps(ps int32) int32 {
 	if ps < 0 || ps > 2 {
 		return espErrInvalidArg
 	}
-	return cSetPSNone()
+	return cSetPS(ps)
 }
 
 //export llgo_wifi_get_ps
 func llgo_wifi_get_ps(ps *int32) int32 {
-	if ps != nil {
-		*ps = 0
+	if ps == nil {
+		return espErrInvalidArg
 	}
-	return 0
+	*ps = 0
+	return cGetPS(ps)
 }
 
 // cSetMaxTxPower caps the PA output: qdbm is in 0.25 dBm units (valid
