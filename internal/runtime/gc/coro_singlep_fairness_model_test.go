@@ -42,18 +42,19 @@ const (
 	spMutantGlobalWorkHandSeqWakesBothYielders
 	spMutantSplitZeroToOneReleaseAndGrantRefresh
 	spMutantFairYieldIgnoresNetpollOwner
-	spMutantOmitGrantIdleMaskOnFastRelease
-	spMutantGrowSnapshotBeforeLockStaleHadIdle
-	spMutantFairYieldAbortsWhenSpeculativeXHoldsP
+	spMutantAcquireOneToZeroOmitsClearClock
+	spMutantZeroToOneReleaseOmitsClockReset
+	spMutantTryClaimRepollSeesStaleClock
+	spMutantShrink2To1OmitsClearClock
+	spMutantGrow1To2ResetsClock
+	spMutantUncontendedAcquireIgnoresHandoffUnderLock
 	spMutantTwoWorkersSkipGrantCheckAfterPop
 	spMutantFairYieldPreservesIneligibleMainNetpollOwner
-	spMutantOmitUnionOnOneToTwoRelease
+	spMutantOneToTwoReleaseResetsClock
+	spMutantTwoToOneAcquireClearsClock
 	spMutantOmitGrantClockResetOnZeroToOne
 	spMutantWorkerAcksY0WithoutAcquiringProcB
-	spMutantFairYieldIgnoresWakingWorker
-	spMutantGrowUsesPreIdleBeforeStore
-	spMutantFastReleaseOmitsOneToTwoUnion
-	spMutantFastReleaseTryClaimOmitsClockReset
+	spMutantSplitParkWakingScanMissesTransition
 )
 
 const (
@@ -73,15 +74,14 @@ const (
 	spModeSpeculativeHandoffAck      uint8 = 13
 	spModeBusyWindowGrant            uint8 = 14
 	spModeTwoYielderPerRoundAck      uint8 = 15
-	spModeGrantIdleMaskFastRelease   uint8 = 16
-	spModeGrowMaxProcsBusyRefresh    uint8 = 17
+	spModeUnifiedZeroToOneRelease    uint8 = 16
+	spModeUnifiedShrink2To1To2       uint8 = 17
 	spModeSpeculativeXSuppressWakeP  uint8 = 18
 	spModeTwoWorkersOneHandoffGrantA uint8 = 19
 	spModeIneligibleMainNetpollOwner uint8 = 20
 	spModeRotatingIdlePStalledGrant  uint8 = 21
-	spModeWakingWorkerCapReached     uint8 = 22
-	spModeGrowPreIdleBusyGap         uint8 = 23
-	spModeFastReleaseSpanningGrant   uint8 = 24
+	spModeUnifiedAtomicParkWaking    uint8 = 22
+	spModeUnifiedGrow1To2To1         uint8 = 23
 )
 
 const (
@@ -133,14 +133,13 @@ type spFairState struct {
 	grantM            int8     // -1=none, 0..2=rtPWaitGrantM popped FIFO head permitted to claim procA
 	grantStalled      bool     // true in grant-expiration mode: OS descheduled grantM >= 500us
 	busyElapsed       bool     // true in busy-window mode once >= 500us elapsed with 0 idle Ps
-	grantClockExpired bool     // true when rtPWaitGrantSince age >= 500us (reset indivisibly on 0->1)
+	grantClockActive  bool     // true iff rtPWaitGrantSince != 0 (invariant: active <=> idle >= 1)
+	grantClockExpired bool     // true when active rtPWaitGrantSince age >= 500us
 	pendingGrantRefr  bool     // split mutant only: P released to idle before rtPWaitLock refresh
 	yCheckedNoIdle    bool     // reference model: Yielder observed pOwner==4 and checked workHandAck==0
 	fifoSeqBumped     bool     // unrelated FIFO waiter completion advanced rtPWaitersSeq
-	grantIdleMask     uint8    // bitmask of Ps observed idle when rtPWaitGrantSince started (bits 0..2)
-	curIdleMask       uint8    // current bitmask of idle Ps in multi-P grant/grow/2-worker modes
-	preIdleSnap       uint8    // mutant-only pre-store idle snapshot in grow busy-gap mode
-	extStep           uint8    // deterministic sub-step in grant-mask / grow / 2-worker / wakeP modes
+	curIdleMask       uint8    // current bitmask of idle Ps in multi-P unified-lock modes
+	extStep           uint8    // deterministic sub-step in unified-lock multi-P / admission modes
 	workerCommits     uint8    // count of real idle-P acquisitions committed by workers
 	handoffAcks       uint8    // count of worker-handoff acks delivered to yielders
 	stwStep           uint8    // 0=none, 1=STW requested, 2=waiter parked in gcSTWWait
@@ -242,24 +241,22 @@ func (s spFairState) checkSafety() string {
 	}
 	// 4. Non-tautological worker-handoff invariant: a speculative non-worker M2
 	// must never steal a worker-handoff P while any yielder awaits worker commit.
-	if (s.mode == spModeSpeculativeHandoffAck || s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeWakingWorkerCapReached) && s.prod[0] == spProdYielding && s.pOwner == 2 {
+	if (s.mode == spModeSpeculativeHandoffAck || s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeUnifiedAtomicParkWaking) && s.prod[0] == spProdYielding && s.pOwner == 2 {
 		return "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0"
 	}
 	if s.mode == spModeTwoYielderPerRoundAck && s.prod[1] == spProdYielding && s.pOwner == 2 {
 		return "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder1"
 	}
-	// 5. Non-tautological busy-window / fast-release / grow grant invariant:
-	// head B(1) must never revoke responsive grantee A(0) when no single P
-	// stayed continuously idle across >= 500us.
-	if (s.mode == spModeBusyWindowGrant || s.mode == spModeGrantIdleMaskFastRelease ||
-		s.mode == spModeGrowMaxProcsBusyRefresh || s.mode == spModeGrowPreIdleBusyGap) &&
+	// 5. Non-tautological grant-clock invariant: head B(1) must never revoke
+	// responsive grantee A(0) when idle dropped to 0 before >= 500us elapsed.
+	if (s.mode == spModeBusyWindowGrant || s.mode == spModeUnifiedZeroToOneRelease || s.mode == spModeUnifiedShrink2To1To2) &&
 		!s.grantStalled && s.pOwner == 1 && !s.doneWork[0] {
 		return "PREMATURE_GRANT_REVOKE: head B(1) revoked responsive A(0) without continuous idle P"
 	}
 	// 6. Non-tautological 2-worker single-handoff invariant derived purely from
 	// real procB ownership (zero mutant-only flags): after W2 completes its
-	// unified rtPWaitLock decision (extStep==3), procB must be rolled back for A(0).
-	if s.mode == spModeTwoWorkersOneHandoffGrantA && s.extStep == 3 && s.grantM == 0 && s.procBOwner == 3 && s.curIdleMask == 0 {
+	// unified rtPWaitLock decision (extStep==2), procB must stay idle for A(0).
+	if s.mode == spModeTwoWorkersOneHandoffGrantA && s.extStep == 2 && s.grantM == 0 && s.procBOwner == 3 && s.curIdleMask == 0 {
 		return "WORKER_STOLE_GRANTED_P: second worker kept sole P needed by grant=0"
 	}
 	// 7. Non-tautological ineligible main netpoll owner invariant: Yielder must
@@ -308,11 +305,10 @@ func (s spFairState) isTerminal() bool {
 	if s.mode == spModeTwoYielderPerRoundAck {
 		return s.finishedCount() == 3
 	}
-	if s.mode == spModeGrantIdleMaskFastRelease || s.mode == spModeGrowMaxProcsBusyRefresh ||
+	if s.mode == spModeUnifiedZeroToOneRelease || s.mode == spModeUnifiedShrink2To1To2 ||
 		s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeTwoWorkersOneHandoffGrantA ||
 		s.mode == spModeIneligibleMainNetpollOwner || s.mode == spModeRotatingIdlePStalledGrant ||
-		s.mode == spModeWakingWorkerCapReached || s.mode == spModeGrowPreIdleBusyGap ||
-		s.mode == spModeFastReleaseSpanningGrant {
+		s.mode == spModeUnifiedAtomicParkWaking || s.mode == spModeUnifiedGrow1To2To1 {
 		return s.extStep == 9
 	}
 	return s.np == 1 && s.finishedCount() == 3
@@ -457,17 +453,20 @@ func checkTransitionEdge(prev, next spFairState, label string) string {
 			return fmt.Sprintf("EDGE_ACK_MULTI_YIELDER: prevYielding=%d nextYielding=%d", prevYielding, nextYielding)
 		}
 	}
-	// Edge invariant 2: 0 -> 1 idle-P transition with active grant MUST reset grantClockExpired.
+	// Edge invariant 2: 0 -> 1 idle-P transition with active grant MUST reset grantClockExpired,
+	// and 1 -> 0 idle-P transition with active grant MUST clear grantClockActive.
 	if prev.grantM >= 0 && next.grantM == prev.grantM {
 		if prev.mode == spModeBusyWindowGrant && prev.pOwner == 3 && next.pOwner == -1 && !next.pendingGrantRefr {
 			if next.grantClockExpired {
 				return "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: 0->1 release left grantClockExpired=true"
 			}
 		}
-		if (prev.mode == spModeGrowMaxProcsBusyRefresh || prev.mode == spModeGrowPreIdleBusyGap) &&
-			prev.curIdleMask == 0 && next.curIdleMask != 0 {
-			if next.grantClockExpired {
-				return "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: grow 0->1 left grantClockExpired=true"
+		if prev.mode == spModeUnifiedZeroToOneRelease || prev.mode == spModeUnifiedShrink2To1To2 {
+			if prev.curIdleMask != 0 && next.curIdleMask == 0 && next.grantClockActive {
+				return "EDGE_ONE_TO_ZERO_ACTIVE_GRANT_CLOCK: 1->0 left grantClockActive=true"
+			}
+			if prev.curIdleMask == 0 && next.curIdleMask != 0 && next.grantClockExpired {
+				return "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: 0->1 left grantClockExpired=true"
 			}
 		}
 	}
