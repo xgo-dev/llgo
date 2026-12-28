@@ -640,3 +640,82 @@ func TestFormalGroup2_DeterministicHybridCGUSharding(t *testing.T) {
 		}
 	})
 }
+
+// TestShardMultiLevelAndMissingRootCompanionClosure verifies two companion
+// closure guarantees in production PlanShards:
+//  1. When a CGU defines (p.F$deferUnwind, p.F$deferUnwind$resume) without p.F,
+//     PlanShards tries shorter suffixes after missing p.F so the pair stays in
+//     1 shard even with SoloFuncWeight: 1.
+//  2. Arbitrarily deep transitive companion chains (9+ levels of $resume)
+//     resolve to a single root unit without a fixed depth cutoff and land in 1
+//     shard even with SoloFuncWeight: 1.
+func TestShardMultiLevelAndMissingRootCompanionClosure(t *testing.T) {
+	t.Parallel()
+
+	addLeaf := func(cgu *lir.CGU, pT lir.TypeID, sym, refSym string) {
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym:     sym,
+			Linkage: lir.LinkExternal,
+			Sig:     lir.FuncSig{Results: []lir.TypeID{pT}},
+		})
+		b := f.AddBlock()
+		var v ssa.ValueID
+		if refSym != "" {
+			v = f.AddValue(b, lir.OpSymAddr, pT, 0, refSym)
+		} else {
+			v = f.AddValue(b, lir.OpConstNull, pT, 0, "")
+		}
+		f.SetBlock(b, lir.BlockRet, []ssa.ValueID{v}, nil)
+	}
+
+	opts := lir.ShardOptions{
+		TargetShardWeight: 1,
+		SoloFuncWeight:    1,
+		MinFuncsToShard:   1,
+		MaxShards:         4,
+	}
+
+	t.Run("MissingRootDeferUnwindPair", func(t *testing.T) {
+		cgu := lir.NewCGU("example.com/missingroot", 8)
+		pT := cgu.AddType(lir.PhysPtr, 8, 8)
+		addLeaf(cgu, pT, "p.F$deferUnwind", "p.F$deferUnwind$resume")
+		addLeaf(cgu, pT, "p.F$deferUnwind$resume", "")
+		shards, err := lir.ShardCGU(cgu, opts)
+		if err != nil {
+			t.Fatalf("ShardCGU: %v", err)
+		}
+		if len(shards) != 1 {
+			t.Fatalf("got %d shards, want 1 co-located shard for (p.F$deferUnwind, p.F$deferUnwind$resume)", len(shards))
+		}
+		if err := verifyShardPartitionIndependently(cgu, shards, 64); err != nil {
+			t.Fatalf("verifyShardPartitionIndependently: %v", err)
+		}
+	})
+
+	t.Run("NineLevelResumeChain", func(t *testing.T) {
+		cgu := lir.NewCGU("example.com/deepchain", 8)
+		pT := cgu.AddType(lir.PhysPtr, 8, 8)
+		syms := make([]string, 10)
+		syms[0] = "p.F"
+		for i := 1; i < len(syms); i++ {
+			syms[i] = syms[i-1] + "$resume"
+		}
+		for i := range syms {
+			ref := ""
+			if i+1 < len(syms) {
+				ref = syms[i+1]
+			}
+			addLeaf(cgu, pT, syms[i], ref)
+		}
+		shards, err := lir.ShardCGU(cgu, opts)
+		if err != nil {
+			t.Fatalf("ShardCGU: %v", err)
+		}
+		if len(shards) != 1 {
+			t.Fatalf("got %d shards, want 1 co-located shard for 9-level $resume chain", len(shards))
+		}
+		if err := verifyShardPartitionIndependently(cgu, shards, 64); err != nil {
+			t.Fatalf("verifyShardPartitionIndependently: %v", err)
+		}
+	})
+}

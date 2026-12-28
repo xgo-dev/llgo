@@ -237,6 +237,11 @@ func ehIsGoException(raw unsafe.Pointer) bool {
 }
 
 //go:nosplit
+func ehIsFaultException(raw unsafe.Pointer) bool {
+	return ehIsGoException(raw) && (*llgoUnwindException)(raw).isFault != 0
+}
+
+//go:nosplit
 func ehScanPanicPtr(raw unsafe.Pointer) {
 	if !ehIsGoException(raw) {
 		return

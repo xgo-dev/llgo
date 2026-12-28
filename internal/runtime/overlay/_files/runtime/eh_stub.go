@@ -61,6 +61,9 @@ func gorecoverDefer() any { return nil }
 func ehIsGoException(raw unsafe.Pointer) bool { _ = raw; return false }
 
 //go:nosplit
+func ehIsFaultException(raw unsafe.Pointer) bool { _ = raw; return false }
+
+//go:nosplit
 func ehUnlinkAndCrashUncaught(raw unsafe.Pointer) { _ = raw; osExit(2) }
 
 //go:nosplit
@@ -143,6 +146,13 @@ func ehLeaveWrap(tok uint32) { _ = tok }
 //go:nosplit
 //go:nowritebarrierrec
 func ehWrapCursorKind(mp *mState, cursor *uint32, fp uintptr) uint32 {
+	_, _, _ = mp, cursor, fp
+	return 0
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapCursorKindDesc(mp *mState, cursor *uint32, fp uintptr) uint32 {
 	_, _, _ = mp, cursor, fp
 	return 0
 }

@@ -63,9 +63,15 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 		inlineFPPtr = &inlineFPs[0]
 	}
 	// Skip ehBacktraceWithFP (0), rtCapturePanicStack (1), and the //go:noinline
-	// ehRaisePanicVal / ehRaiseFaultVal wrapper (2) so pcs[0] begins cleanly at
-	// runtime.gopanic (or fault site) identically with and without PCLN/symbols.
-	rawN := ehBacktraceWithFP(3, pcsPtr, entPtr, inlineFPPtr, rtPanicInlineFrames, rtPanicInlineFrames)
+	// ehRaisePanicVal / ehRaiseFaultVal wrapper (2). Hardware faults also have
+	// the non-tail-called //go:noinline rtPanicFault trampoline at frame (3),
+	// so skip=4 starts pcs[0] cleanly at the faulting frame identically across
+	// PCLN, -pclntab=none, and stripped -s -w builds at both -O0 and -O2.
+	skip := 3
+	if ehIsFaultException(ex) {
+		skip = 4
+	}
+	rawN := ehBacktraceWithFP(skip, pcsPtr, entPtr, inlineFPPtr, rtPanicInlineFrames, rtPanicInlineFrames)
 	n := rawN
 	if wantFPs && n > 0 {
 		n = ehFilterSingleBodyPCs(mp, pcsPtr, entPtr, inlineFPPtr, n)
@@ -81,7 +87,7 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 		if wantFPs {
 			ovFPPtr = (*uintptr)(unsafe.Pointer(&rtPanicOverflowFPs[ovIdx][0]))
 		}
-		ovN := ehBacktraceWithFP(3, ovPCs, ovEnt, ovFPPtr, rtPanicMaxFrames, rtPanicMaxFrames)
+		ovN := ehBacktraceWithFP(skip, ovPCs, ovEnt, ovFPPtr, rtPanicMaxFrames, rtPanicMaxFrames)
 		if wantFPs && ovN > 0 {
 			ovN = ehFilterSingleBodyPCs(mp, ovPCs, ovEnt, ovFPPtr, ovN)
 		}
@@ -239,9 +245,14 @@ func rtSplicePanicStack(curPCs, curEntries, curFPs []uintptr) ([]uintptr, []uint
 	}
 
 	// Strip immediately preceding $deferUnwind / $resumeUnwind helper frames
-	// and scheduler trampoline frames so runtime.Stack does not truncate at a
-	// scheduler boundary before reaching the spliced panic origin.
+	// and scheduler trampoline frames in O(N + M) total time so runtime.Stack
+	// does not truncate at a scheduler boundary before reaching the spliced
+	// panic origin.
 	mp := gTLS.m
+	var trimCur uint32
+	if mp != nil {
+		trimCur = mp.ehWrap.base
+	}
 	for prefixEnd > 0 {
 		q := curPCs[prefixEnd-1]
 		if q > 1 {
@@ -252,8 +263,8 @@ func rtSplicePanicStack(curPCs, curEntries, curFPs []uintptr) ([]uintptr, []uint
 			continue
 		}
 		if prefixEnd-1 < len(curFPs) {
-			fp := curFPs[prefixEnd-1]
-			if ehIsMarkedDeferUnwind(mp, fp) || ehIsMarkedCoroRecoverWrap(mp, fp) {
+			k := ehWrapCursorKindDesc(mp, &trimCur, curFPs[prefixEnd-1])
+			if k == ehWrapKindDeferUnwind || k == ehWrapKindCoroRecoverWrap {
 				prefixEnd--
 				continue
 			}

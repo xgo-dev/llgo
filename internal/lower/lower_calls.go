@@ -2,7 +2,6 @@ package lower
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -210,7 +209,7 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 				}
 			} else if v.HasFlag(goir.FlagDirectCall) {
-				if strings.HasSuffix(fl.goFn.Sym(), "$resume") {
+				if fl.isResumeFn {
 					baseSym := trimResumeSuffix(fl.goFn.Sym())
 					if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
 						fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)

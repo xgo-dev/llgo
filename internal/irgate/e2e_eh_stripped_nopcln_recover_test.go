@@ -30,7 +30,10 @@ import (
 	"iter"
 	"reflect"
 	"runtime"
+	"runtime/debug"
+	"strings"
 	"time"
+	"unsafe"
 )
 
 //go:noinline
@@ -573,6 +576,56 @@ func testZeroArgDwrapAndPromotedWrappers() {
 	}
 }
 
+//go:noinline
+func triggerHardwareFaultLoad(addr uintptr) byte {
+	return *(*byte)(unsafe.Pointer(addr))
+}
+
+var faultSink byte
+
+// 8. Hardware fault defer-before-recover trace inside iter.Pull must drop
+//    runtime.rtPanicFault identically in default PCLN, unstripped -pclntab=none,
+//    and stripped -s -w (matching exact bounded producer frame count).
+func testHardwareFaultDeferCallers() int {
+	var n int
+	var recovered any
+	next, stop := iter.Pull(func(yield func(int) bool) {
+		old := debug.SetPanicOnFault(true)
+		defer debug.SetPanicOnFault(old)
+		defer func() {
+			var pcs [64]uintptr
+			n = runtime.Callers(1, pcs[:])
+			frames := runtime.CallersFrames(pcs[:n])
+			for {
+				fr, more := frames.Next()
+				if strings.Contains(fr.Function, "rtPanicFault") || strings.Contains(fr.Function, "ehRaiseFaultVal") {
+					panic(fmt.Sprintf("8 fault trace leaked internal trampoline %q", fr.Function))
+				}
+				if !more {
+					break
+				}
+			}
+			recovered = recover()
+		}()
+		if !yield(1) {
+			return
+		}
+		badAddr := uintptr(0x1000)
+		faultSink = triggerHardwareFaultLoad(badAddr)
+	})
+	if v, ok := next(); !ok || v != 1 {
+		panic(fmt.Sprintf("8 iter.Pull first yield got (%d,%v)", v, ok))
+	}
+	if _, ok := next(); ok {
+		panic("8 iter.Pull unexpectedly continued after recovered fault")
+	}
+	stop()
+	if recovered == nil || n < 3 {
+		panic(fmt.Sprintf("8 hardware fault defer got recovered=%v n=%d", recovered, n))
+	}
+	return n
+}
+
 func main() {
 	testIterPullGoexitDeferPanic()
 	testSuspendedDirectRecover()
@@ -581,10 +634,12 @@ func main() {
 	testNegativeBoundaryControls()
 	testZeroArgDwrapAndPromotedWrappers()
 	testReflectMakeFuncAndMethodByNameRecover()
-	fmt.Println("STRIPPED_NOPCLN_EH_OK")
+	faultN := testHardwareFaultDeferCallers()
+	fmt.Printf("STRIPPED_NOPCLN_EH_OK FAULT_CALLERS=%d\n", faultN)
 }
 `)
 
+	wantFaultN := make(map[build.OptLevel]string, 2)
 	for _, tc := range []struct {
 		name      string
 		opt       build.OptLevel
@@ -622,8 +677,14 @@ func main() {
 				t.Fatalf("Build(%s): %v", tc.name, err)
 			}
 			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
-			if strings.TrimSpace(gotOut) != "STRIPPED_NOPCLN_EH_OK" || gotErr != "" {
-				t.Fatalf("%s: stdout=%q stderr=%q, want STRIPPED_NOPCLN_EH_OK / \"\"", tc.name, gotOut, gotErr)
+			line := strings.TrimSpace(gotOut)
+			if !strings.HasPrefix(line, "STRIPPED_NOPCLN_EH_OK FAULT_CALLERS=") || gotErr != "" {
+				t.Fatalf("%s: stdout=%q stderr=%q, want STRIPPED_NOPCLN_EH_OK FAULT_CALLERS=<n> / \"\"", tc.name, gotOut, gotErr)
+			}
+			if tc.pcln == build.PCLNEmbedded {
+				wantFaultN[tc.opt] = line
+			} else if want := wantFaultN[tc.opt]; want != "" && line != want {
+				t.Fatalf("%s: fault Callers count diverged from default PCLN (rtPanicFault leaked?): got %q, want %q", tc.name, line, want)
 			}
 		})
 	}

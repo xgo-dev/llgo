@@ -383,9 +383,8 @@ func (fl *funcLowerer) run() error {
 		fl.sretParam = fl.lirFn.AddValue(b0, lir.OpParam, fl.tl.ptrT, 0, "sret")
 	}
 	gb0 := fl.goFn.BlockAt(0)
-	fnSym := fl.goFn.Sym()
-	fl.isResumeFn = strings.HasSuffix(fnSym, "$resume")
-	fl.isResumeUnwindFn = strings.HasSuffix(fnSym, "$resumeUnwind")
+	fl.isResumeFn = isCoroResumeFunc(fl.pl.pkg, fl.goFn)
+	fl.isResumeUnwindFn = isCoroResumeUnwindFunc(fl.pl.pkg, fl.goFn)
 	if !fl.isResumeFn && !fl.isResumeUnwindFn {
 		fl.singleBodyFrameGo = detectSingleBodyFrameLoadGo(fl.pl.pkg, fl.goFn)
 	}

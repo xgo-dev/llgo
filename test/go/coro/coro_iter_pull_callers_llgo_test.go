@@ -6,7 +6,6 @@ import (
 	"iter"
 	"runtime"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -169,84 +168,6 @@ func recurseSingleBodyDeepCapture(yield func(int) bool, depth int, callersN *int
 		return acc
 	}
 	acc += recurseSingleBodyDeepCapture(yield, depth-1, callersN, okLast, okPast)
-	runtime.KeepAlive(acc)
-	return acc
-}
-
-//go:noinline
-func recurseSingleBodyPanic(yield func(int) bool, depth int) int {
-	a := depth + 1
-	b := a * 2
-	c := b + 3
-	d := c * 4
-	e := d + 5
-	f := e * 6
-	g := f + 7
-	h := g * 8
-	acc := a + b + c + d + e + f + g + h
-	if acc < 0 {
-		acc = -acc
-	}
-	if depth == 0 {
-		if !yield(1) {
-			return acc
-		}
-		panic("splice-single-body-boom")
-	}
-	if !yield(depth + 100) {
-		return acc
-	}
-	acc += recurseSingleBodyPanic(yield, depth-1)
-	runtime.KeepAlive(acc)
-	return acc
-}
-
-//go:noinline
-func liveOtherMSingleBody(ready chan struct{}, stop *atomic.Bool, release chan struct{}) int {
-	a := 1
-	b := 2
-	c := 3
-	d := 4
-	e := 5
-	f := 6
-	g := 7
-	h := 8
-	acc := a + b + c + d + e + f + g + h
-	if acc < 0 {
-		acc = -acc
-	}
-	<-release
-	close(ready)
-	for !stop.Load() {
-		acc += a
-		if acc > 1000000 {
-			acc = 1
-		}
-	}
-	runtime.Gosched()
-	acc += a*2 + b*3 + c*4 + d*5 + e*6 + f*7 + g*8 + h*9
-	runtime.KeepAlive(acc)
-	return acc
-}
-
-//go:noinline
-func parkedSingleBodyCoroutine(ready, release chan struct{}) int {
-	a := 1
-	b := 2
-	c := 3
-	d := 4
-	e := 5
-	f := 6
-	g := 7
-	h := 8
-	acc := a + b + c + d + e + f + g + h
-	if acc < 0 {
-		acc = -acc
-	}
-	close(ready)
-	<-release
-	runtime.Gosched()
-	acc += a*2 + b*3 + c*4 + d*5 + e*6 + f*7 + g*8 + h*9
 	runtime.KeepAlive(acc)
 	return acc
 }
@@ -478,137 +399,9 @@ func TestCoroIterPullCallersLLGoParityAndNoTruncation(t *testing.T) {
 		}
 	})
 
-	// Codex P2 #1: parked single-body coroutine frames MUST remain visible in
-	// runtime.Stack(buf, true) (only active physical $sb$resume trampolines are
-	// skipped, never suspended coroPCs where hdr.resume is the sole PC).
-	t.Run("SuspendedSingleBodyStackRetained", func(t *testing.T) {
-		_, _, probeNames := captureRawCallersAndSkip(8)
-		hasSymbols := len(probeNames) > 0 && probeNames[0] != ""
-
-		ready := make(chan struct{})
-		release := make(chan struct{})
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			parkedSingleBodyCoroutine(ready, release)
-		}()
-		<-ready
-		time.Sleep(2 * time.Millisecond)
-
-		buf := make([]byte, 64<<10)
-		n := runtime.Stack(buf, true)
-		stackText := string(buf[:n])
-		close(release)
-		<-done
-
-		if hasSymbols && !strings.Contains(stackText, "parkedSingleBodyCoroutine") {
-			t.Fatalf("runtime.Stack(buf, true) dropped suspended single-body frame:\n%s", stackText)
-		}
-	})
-
-	// Codex P2 #1: runtime.Callers inside a defer BEFORE recover() during an
-	// active panic on depth-20 single-body recursion must filter $sb$resume
-	// frames from BOTH the active defer half and the captured panic-origin half
-	// across ALL 6 modes (including stripped -pclntab=none -ldflags="-s -w").
-	t.Run("DeferBeforeRecoverSplicedSingleBodyNoDuplicate", func(t *testing.T) {
-		const depth = 20
-		var splicedN int
-		var splicedNames []string
-		var recovered any
-		next, stop := iter.Pull(func(yield func(int) bool) {
-			defer func() {
-				pcs := make([]uintptr, 128)
-				splicedN = runtime.Callers(1, pcs)
-				frames := runtime.CallersFrames(pcs[:splicedN])
-				for {
-					fr, more := frames.Next()
-					splicedNames = append(splicedNames, fr.Function)
-					if !more {
-						break
-					}
-				}
-				recovered = recover()
-			}()
-			recurseSingleBodyPanic(yield, depth)
-		})
-		for i := 0; i < depth+1; i++ {
-			if _, ok := consumerMarkerStep(next); !ok {
-				t.Fatalf("step %d unexpectedly stopped", i)
-			}
-		}
-		if _, ok := consumerMarkerStep(next); ok {
-			t.Fatal("expected producer completion after recovered panic")
-		}
-		consumerMarkerStop(stop)
-		if recovered != "splice-single-body-boom" {
-			t.Fatalf("recovered = %v, want splice-single-body-boom", recovered)
-		}
-		// Filtered spliced stack must match default PCLN exact count (25:
-		// defer + gopanic + 21 recurseSingleBodyPanic + producer + iter.Pull)
-		// across ALL 6 modes including stripped -pclntab=none -ldflags="-s -w"
-		// (neither $sb$resume trampolines nor runtime.ehRaisePanicVal may leak).
-		wantSpliced := depth + 5
-		t.Logf("spliced defer-before-recover Callers(1) = %d (want %d)", splicedN, wantSpliced)
-		if splicedN != wantSpliced {
-			t.Fatalf("spliced defer-before-recover Callers(1) = %d, want exact %d (leaked $sb$resume or ehRaisePanicVal?), names=%v",
-				splicedN, wantSpliced, splicedNames)
-		}
-		for _, fn := range splicedNames {
-			if strings.HasSuffix(fn, "$sb$resume") {
-				t.Fatalf("spliced stack leaked $sb$resume frame %q: %v", fn, splicedNames)
-			}
-		}
-	})
-
-	// Codex P2 #3: runtime.Stack(buf, true) while another M is actively running
-	// inside a resumed single-body function must filter that other M's live
-	// $sb$resume trampoline so liveOtherMSingleBody is never duplicated.
-	t.Run("LiveOtherMSingleBodyStackNoDuplicate", func(t *testing.T) {
-		prev := runtime.GOMAXPROCS(2)
-		defer runtime.GOMAXPROCS(prev)
-		_, _, probeNames := captureRawCallersAndSkip(8)
-		hasSymbols := len(probeNames) > 0 && probeNames[0] != ""
-
-		ready := make(chan struct{})
-		release := make(chan struct{})
-		done := make(chan struct{})
-		var stopFlag atomic.Bool
-		go func() {
-			defer close(done)
-			liveOtherMSingleBody(ready, &stopFlag, release)
-		}()
-		time.Sleep(time.Millisecond)
-		close(release)
-		<-ready
-
-		buf := make([]byte, 64<<10)
-		var sawLive bool
-		for attempt := 0; attempt < 10; attempt++ {
-			n := runtime.Stack(buf, true)
-			stackText := string(buf[:n])
-			for _, block := range strings.Split(stackText, "\n\n") {
-				if !strings.Contains(block, "liveOtherMSingleBody") {
-					continue
-				}
-				sawLive = true
-				cnt := strings.Count(block, "liveOtherMSingleBody(") + strings.Count(block, "liveOtherMSingleBody$sb$resume(")
-				if cnt > 1 {
-					stopFlag.Store(true)
-					<-done
-					t.Fatalf("other-M live single-body stack duplicated frame (%d occurrences):\n%s", cnt, block)
-				}
-			}
-			if sawLive {
-				break
-			}
-			time.Sleep(time.Millisecond)
-		}
-		stopFlag.Store(true)
-		<-done
-		if hasSymbols && !sawLive {
-			t.Log("note: worker goroutine was not observed inside liveOtherMSingleBody during STW samples")
-		}
-	})
+	t.Run("SuspendedSingleBodyStackRetained", runSuspendedSingleBodyStackRetained)
+	t.Run("DeferBeforeRecoverSplicedSingleBodyNoDuplicate", runDeferBeforeRecoverSplicedSingleBodyNoDuplicate)
+	t.Run("LiveOtherMSingleBodyStackNoDuplicate", runLiveOtherMSingleBodyStackNoDuplicate)
 
 	// Codex P2 #2 & P2 #4: recursive dual-body F$resume -> F must preserve ALL
 	// d+1 recursive frames across depths 1, 2, 5, 17 in default PCLN, unstripped

@@ -48,31 +48,72 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 		return pcs, fps
 	}
 
+	binarySearch := func(marksDesc []uintptr, lo, hi int, fp uintptr) (bool, int, int) {
+		steps := 0
+		for lo < hi {
+			steps++
+			mid := lo + (hi-lo)/2
+			efp := marksDesc[mid]
+			if efp == fp {
+				return true, mid, steps
+			}
+			if efp > fp {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return false, lo, steps
+	}
+
 	filterLinear := func(pcs, fps []uintptr, marksDesc []uintptr) (kept []uintptr, steps int) {
-		// marksDesc stores marked FPs in ehWrap order: largest FP at index 0
-		// (base), smallest FP at index len-1 (n-1).
+		// Mirror ehWrapCursorKind 1:1: marksDesc stores largest FP at 0,
+		// smallest FP at len-1. Out-of-range FPs return false in O(1);
+		// out-of-order FPs recover via O(log M) binary search without
+		// discarding any valid mark.
+		if len(marksDesc) == 0 {
+			return append([]uintptr(nil), pcs...), 0
+		}
+		maxFP := marksDesc[0]
+		minFP := marksDesc[len(marksDesc)-1]
 		cur := len(marksDesc)
 		for i, fp := range fps {
 			marked := false
-			if fp != 0 {
+			if fp >= minFP && fp <= maxFP {
 				idx := cur
-				for idx > 0 {
-					steps++
-					efp := marksDesc[idx-1]
-					if efp < fp {
-						idx--
-						continue
+				if idx < len(marksDesc) && fp <= marksDesc[idx] {
+					var bSteps int
+					marked, cur, bSteps = binarySearch(marksDesc, idx, len(marksDesc), fp)
+					steps += bSteps
+				} else {
+					scanSteps := 0
+					for idx > 0 {
+						steps++
+						efp := marksDesc[idx-1]
+						if efp < fp {
+							idx--
+							scanSteps++
+							if scanSteps >= 8 && idx > 0 {
+								var bSteps int
+								marked, cur, bSteps = binarySearch(marksDesc, 0, idx, fp)
+								steps += bSteps
+								idx = -1
+								break
+							}
+							continue
+						}
+						if efp == fp {
+							cur = idx - 1
+							marked = true
+						} else {
+							cur = idx
+						}
+						idx = -1
+						break
 					}
-					if efp == fp {
-						cur = idx - 1
-						marked = true
-					} else {
-						cur = idx
+					if idx == 0 {
+						cur = 0
 					}
-					break
-				}
-				if idx == 0 {
-					cur = 0
 				}
 			}
 			if !marked {
@@ -80,6 +121,71 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 			}
 		}
 		return kept, steps
+	}
+
+	trimDescLinear := func(fpsDesc []uintptr, marksDesc []uintptr) (trimmed int, steps int) {
+		// Mirror ehWrapCursorKindDesc 1:1 for rtSplicePanicStack prefix trim.
+		if len(marksDesc) == 0 {
+			return 0, 0
+		}
+		maxFP := marksDesc[0]
+		minFP := marksDesc[len(marksDesc)-1]
+		cur := 0
+		for _, fp := range fpsDesc {
+			marked := false
+			if fp >= minFP && fp <= maxFP {
+				idx := cur
+				if idx > 0 && fp >= marksDesc[idx-1] {
+					var pos, bSteps int
+					marked, pos, bSteps = binarySearch(marksDesc, 0, idx, fp)
+					steps += bSteps
+					if marked {
+						cur = pos + 1
+					} else {
+						cur = pos
+					}
+				} else {
+					scanSteps := 0
+					for idx < len(marksDesc) {
+						steps++
+						efp := marksDesc[idx]
+						if efp > fp {
+							idx++
+							scanSteps++
+							if scanSteps >= 8 && idx < len(marksDesc) {
+								var pos, bSteps int
+								marked, pos, bSteps = binarySearch(marksDesc, idx, len(marksDesc), fp)
+								steps += bSteps
+								if marked {
+									cur = pos + 1
+								} else {
+									cur = pos
+								}
+								idx = -1
+								break
+							}
+							continue
+						}
+						if efp == fp {
+							cur = idx + 1
+							marked = true
+						} else {
+							cur = idx
+						}
+						idx = -1
+						break
+					}
+					if idx == len(marksDesc) {
+						cur = len(marksDesc)
+					}
+				}
+			}
+			if !marked {
+				break
+			}
+			trimmed++
+		}
+		return trimmed, steps
 	}
 
 	// 1. Minimal 3-frame frameless helper case:
@@ -143,6 +249,36 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 		t.Fatalf("negative mutant unexpectedly matched clean output: %x", mKept)
 	}
 
+	// 1d. Out-of-order / non-stack GP-register FP values (e.g. amd64 frameless
+	//     helper reusing RBP as a GP register) must NEVER discard valid marks:
+	//     - High out-of-range FP (0x7000) above maxMarkFP (0x2000) -> 0x2000 still filtered.
+	//     - Mid-range out-of-order FP (0x2500) between [0x2000, 0x3000] -> both 0x2000 and 0x3000 still filtered.
+	ooStack1 := []rawFrame{
+		{pc: 0x201, fp: 0x1100},
+		{pc: 0x202, fp: 0x7000},
+		{pc: 0x203, fp: 0x2000},
+		{pc: 0x204, fp: 0x3000},
+	}
+	ooPCs1, ooFPs1 := captureAndDisambig(ooStack1, 8, true)
+	ooKept1, _ := filterLinear(ooPCs1, ooFPs1, []uintptr{0x2000})
+	wantOO1 := []uintptr{0x201, 0x202, 0x204}
+	if len(ooKept1) != len(wantOO1) || ooKept1[0] != 0x201 || ooKept1[1] != 0x202 || ooKept1[2] != 0x204 {
+		t.Fatalf("high out-of-order FP discarded mark 0x2000: kept=%x, want %x", ooKept1, wantOO1)
+	}
+
+	ooStack2 := []rawFrame{
+		{pc: 0x301, fp: 0x1100},
+		{pc: 0x302, fp: 0x2500},
+		{pc: 0x303, fp: 0x2000},
+		{pc: 0x304, fp: 0x3000},
+	}
+	ooPCs2, ooFPs2 := captureAndDisambig(ooStack2, 8, true)
+	ooKept2, _ := filterLinear(ooPCs2, ooFPs2, []uintptr{0x3000, 0x2000})
+	wantOO2 := []uintptr{0x301, 0x302}
+	if len(ooKept2) != len(wantOO2) || ooKept2[0] != 0x301 || ooKept2[1] != 0x302 {
+		t.Fatalf("mid-range out-of-order FP discarded marks: kept=%x, want %x", ooKept2, wantOO2)
+	}
+
 	// 2. O(N + M) linear cursor verification at N=4096, M=2048.
 	const (
 		nFrames = 4096
@@ -167,10 +303,29 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 	if steps > nFrames+mMarks {
 		t.Fatalf("cursor took %d steps (> N+M=%d); expected strict O(N+M) linear scan", steps, nFrames+mMarks)
 	}
+
+	// 2b. O(N + M) descending cursor verification for rtSplicePanicStack prefix
+	//     trimming over 1024 consecutive defer-unwind/recover-wrap marks.
+	const spliceMarks = 1024
+	descMarks := make([]uintptr, spliceMarks)
+	for i := range spliceMarks {
+		descMarks[i] = uintptr((spliceMarks - i) * 0x40)
+	}
+	descFPs := make([]uintptr, spliceMarks+1)
+	copy(descFPs, descMarks)
+	descFPs[spliceMarks] = 0x20 // stops trim cleanly
+	trimmed, descSteps := trimDescLinear(descFPs, descMarks)
+	if trimmed != spliceMarks {
+		t.Fatalf("descending splice trim stopped at %d, want %d", trimmed, spliceMarks)
+	}
+	if descSteps > 2*spliceMarks {
+		t.Fatalf("descending splice trim took %d steps (> %d); expected O(N+M)", descSteps, 2*spliceMarks)
+	}
 	_ = kindSingleBody
 
-	// 3. LIR audit: verify real Unix runtime uses _Unwind_GetGR in ehBacktraceCallback
-	//    and linear ehWrapCursorKind (not O(N^2) ehWrapLookupKind) in ehFilterSingleBodyPCs.
+	// 3. LIR audit: verify real Unix runtime uses _Unwind_GetGR in ehBacktraceCallback,
+	//    linear ehWrapCursorKind in ehFilterSingleBodyPCs, and linear ehWrapCursorKindDesc
+	//    in rtSplicePanicStack (no O(N^2) ehWrapLookupKind).
 	for _, tc := range []struct{ goos, goarch string }{
 		{"darwin", "arm64"},
 		{"linux", "amd64"},
@@ -178,7 +333,7 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 	} {
 		t.Run("LIR_"+tc.goos+"_"+tc.goarch, func(t *testing.T) {
 			t.Parallel()
-			cgu := compileRuntimeOverlayCGU(t, resolveSpec(t, tc.goos, tc.goarch))
+			cgu := getSharedRuntimePipeline(t, resolveSpec(t, tc.goos, tc.goarch), fullClosedO2Config()).cgu
 			cb := cgu.Func("runtime.ehBacktraceCallback")
 			if cb == nil {
 				t.Fatal("missing runtime.ehBacktraceCallback")
@@ -216,6 +371,29 @@ func TestFormalEHWrapFramelessDisambigAndLinearCursor(t *testing.T) {
 			}
 			if !hasCursor {
 				t.Fatalf("%s/%s: runtime.ehFilterSingleBodyPCs missing call to runtime.ehWrapCursorKind", tc.goos, tc.goarch)
+			}
+
+			splice := cgu.Func("runtime.rtSplicePanicStack")
+			if splice == nil {
+				t.Fatal("missing runtime.rtSplicePanicStack")
+			}
+			hasDescCursor := false
+			for bi := range splice.NumBlocks() {
+				b := splice.Block(ssa.BlockID(bi))
+				for vi := range b.NumValues() {
+					v := b.Value(vi)
+					if v.Op == lir.OpCall && v.AuxSym == "runtime.ehWrapCursorKindDesc" {
+						hasDescCursor = true
+					}
+					if v.Op == lir.OpCall && (v.AuxSym == "runtime.ehWrapLookupKind" ||
+						v.AuxSym == "runtime.ehIsMarkedDeferUnwind" ||
+						v.AuxSym == "runtime.ehIsMarkedCoroRecoverWrap") {
+						t.Fatalf("%s/%s: runtime.rtSplicePanicStack must use O(N+M) ehWrapCursorKindDesc, not %s", tc.goos, tc.goarch, v.AuxSym)
+					}
+				}
+			}
+			if !hasDescCursor {
+				t.Fatalf("%s/%s: runtime.rtSplicePanicStack missing call to runtime.ehWrapCursorKindDesc", tc.goos, tc.goarch)
 			}
 		})
 	}

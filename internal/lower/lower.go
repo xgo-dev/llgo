@@ -460,12 +460,17 @@ func applyShadowAndTLS(
 	prePaths map[goir.TypeID][][]int,
 ) error {
 	var typePaths map[goir.TypeID][][]int
+	disableResumeTLS := false
+	if goFn := tl.pkg.Func(cgu.Funcs[fnIdx].Spec.Sym); goFn.Valid() {
+		disableResumeTLS = !isCoroResumeFunc(tl.pkg, goFn)
+	}
 	in := gcshadow.Input{
 		RootInput:              meta.rootInput,
 		TLSCalls:               meta.tlsCalls,
 		StackRanges:            meta.stackRanges,
 		HasDefer:               meta.hasDefer,
 		RestoreShadowTopOnLPad: restoreLPad,
+		DisableResumeTLSParam:  disableResumeTLS,
 		EHSlot:                 meta.ehSlot,
 		DeferDrainBlk:          meta.deferDrainBlk,
 		DeferDrainExPhi:        meta.deferDrainExPhi,

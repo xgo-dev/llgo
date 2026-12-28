@@ -34,13 +34,14 @@ func TestSummaryOnlyFactsParamCallMayRecoverConservative(t *testing.T) {
 }
 
 // TestSummaryOnlyFactsPrefersDefinitionOverDecl verifies that a bodyless
-// declaration (e.g. //go:linkname) never overwrites a defined function's facts
-// (MaySuspend, MaySafepoint, MayPanic, MayRecover), direct caller propagation,
-// or ComputeSliceHash across all 3 summary orderings: def-only, decl-before-def,
-// and def-before-decl.
+// declaration (e.g. //go:linkname in a 3rd package) never overwrites a defined
+// function's facts (MaySuspend, MaySafepoint, MayPanic, MayRecover), direct
+// caller propagation, or stored pf.SliceHash(callerPkg) / ComputeSliceHash
+// across all 3 summary orderings: def-only, decl-before-def, and def-before-decl.
 func TestSummaryOnlyFactsPrefersDefinitionOverDecl(t *testing.T) {
 	const (
 		targetSym = "(example.com/defpkg.T).M"
+		callerPkg = "example.com/callerpkg"
 		callerSym = "example.com/callerpkg.Run"
 	)
 	defSum := &goir.RawSummary{
@@ -53,27 +54,21 @@ func TestSummaryOnlyFactsPrefersDefinitionOverDecl(t *testing.T) {
 			ParamCallMask: 1 << 1,
 		}},
 	}
-	callerDefOnly := &goir.RawSummary{
-		PkgPath: "example.com/callerpkg",
+	declSum := &goir.RawSummary{
+		PkgPath: "example.com/declpkg",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs: []goir.FuncSummary{{
+			Sym:    targetSym,
+			IsDecl: true,
+		}},
+	}
+	callerSum := &goir.RawSummary{
+		PkgPath: callerPkg,
 		Reach:   &goir.ReachSummary{InitPure: true},
 		Funcs: []goir.FuncSummary{{
 			Sym:         callerSym,
 			DirectCalls: []string{targetSym},
 		}},
-	}
-	callerWithDecl := &goir.RawSummary{
-		PkgPath: "example.com/callerpkg",
-		Reach:   &goir.ReachSummary{InitPure: true},
-		Funcs: []goir.FuncSummary{
-			{
-				Sym:         callerSym,
-				DirectCalls: []string{targetSym},
-			},
-			{
-				Sym:    targetSym,
-				IsDecl: true,
-			},
-		},
 	}
 
 	type fourFacts struct {
@@ -90,22 +85,28 @@ func TestSummaryOnlyFactsPrefersDefinitionOverDecl(t *testing.T) {
 	}
 
 	salt := [32]byte{1, 2, 3, 4}
-	pfDefOnly := ipa.NewFactsFromSummaries([]*goir.RawSummary{defSum, callerDefOnly}, salt)
-	pfDeclBeforeDef := ipa.NewFactsFromSummaries([]*goir.RawSummary{callerWithDecl, defSum}, salt)
-	pfDefBeforeDecl := ipa.NewFactsFromSummaries([]*goir.RawSummary{defSum, callerWithDecl}, salt)
+	pfDefOnly := ipa.NewFactsFromSummaries([]*goir.RawSummary{defSum, callerSum}, salt)
+	pfDeclBeforeDef := ipa.NewFactsFromSummaries([]*goir.RawSummary{declSum, defSum, callerSum}, salt)
+	pfDefBeforeDecl := ipa.NewFactsFromSummaries([]*goir.RawSummary{defSum, declSum, callerSum}, salt)
 
 	wantTarget := fourFacts{susp: true, sp: true, pan: true, rec: true}
 	wantCaller := fourFacts{susp: true, sp: true, pan: true, rec: true}
-	baseHash := pfDefOnly.ComputeSliceHash(callerDefOnly, salt)
+	baseStoredHash := pfDefOnly.SliceHash(callerPkg)
+	baseComputedHash := pfDefOnly.ComputeSliceHash(callerSum, salt)
+	if baseStoredHash == ([32]byte{}) {
+		t.Fatal("def_only SliceHash(callerpkg) is unexpectedly zero")
+	}
+	if baseStoredHash != baseComputedHash {
+		t.Fatalf("def_only SliceHash %x != ComputeSliceHash %x", baseStoredHash, baseComputedHash)
+	}
 
 	for _, tc := range []struct {
-		name      string
-		pf        *ipa.ProgramFacts
-		callerSum *goir.RawSummary
+		name string
+		pf   *ipa.ProgramFacts
 	}{
-		{"def_only", pfDefOnly, callerDefOnly},
-		{"decl_before_def", pfDeclBeforeDef, callerDefOnly},
-		{"def_before_decl", pfDefBeforeDecl, callerDefOnly},
+		{"def_only", pfDefOnly},
+		{"decl_before_def", pfDeclBeforeDef},
+		{"def_before_decl", pfDefBeforeDecl},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := readFacts(tc.pf, targetSym); got != wantTarget {
@@ -114,8 +115,11 @@ func TestSummaryOnlyFactsPrefersDefinitionOverDecl(t *testing.T) {
 			if got := readFacts(tc.pf, callerSym); got != wantCaller {
 				t.Fatalf("%s caller facts = %+v, want %+v", tc.name, got, wantCaller)
 			}
-			if gotHash := tc.pf.ComputeSliceHash(tc.callerSum, salt); gotHash != baseHash {
-				t.Fatalf("%s caller ComputeSliceHash diverged: got %x, want %x", tc.name, gotHash, baseHash)
+			if gotStored := tc.pf.SliceHash(callerPkg); gotStored != baseStoredHash {
+				t.Fatalf("%s caller SliceHash diverged: got %x, want %x", tc.name, gotStored, baseStoredHash)
+			}
+			if gotHash := tc.pf.ComputeSliceHash(callerSum, salt); gotHash != baseComputedHash {
+				t.Fatalf("%s caller ComputeSliceHash diverged: got %x, want %x", tc.name, gotHash, baseComputedHash)
 			}
 		})
 	}

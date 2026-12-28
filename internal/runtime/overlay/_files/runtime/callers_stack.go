@@ -445,7 +445,7 @@ func rtFindRunningMForG(gp *g, self *mState) *mState {
 func rtSnapRecordG(
 	gp *g, self *mState,
 	recsBase unsafe.Pointer, recCount *int,
-	pcsBase unsafe.Pointer, pcUsed *int,
+	pcsBase unsafe.Pointer, flagsBase unsafe.Pointer, pcUsed *int,
 ) {
 	if gp == nil || *recCount >= rtStackSnapMaxG {
 		return
@@ -481,7 +481,11 @@ func rtSnapRecordG(
 			cSt := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
 			if cSt == mCStateSTWParked && rem > 0 {
 				dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
-				n := rtWalkSTWMStack(mp, dst, rem)
+				var flg *byte
+				if flagsBase != nil {
+					flg = (*byte)(unsafe.Add(flagsBase, uintptr(*pcUsed)))
+				}
+				n := rtWalkSTWMStack(mp, dst, flg, rem)
 				rec.liveLen = uint32(n)
 				*pcUsed += n
 				rem -= n
@@ -505,7 +509,11 @@ func rtSnapRecordG(
 		if (gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0)) && rem > 0 {
 			if mp := rtFindRunningMForG(gp, self); mp != nil && mp.stwFP != 0 {
 				dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
-				n := rtWalkSTWMStack(mp, dst, rem)
+				var flg *byte
+				if flagsBase != nil {
+					flg = (*byte)(unsafe.Add(flagsBase, uintptr(*pcUsed)))
+				}
+				n := rtWalkSTWMStack(mp, dst, flg, rem)
 				rec.liveLen = uint32(n)
 				*pcUsed += n
 				rem -= n
@@ -545,11 +553,11 @@ func rtSnapRecordG(
 
 //go:nosplit
 //go:nowritebarrierrec
-func rtSnapshotAllGSTW(self *mState, selfG *g, recsBase, pcsBase unsafe.Pointer) int {
+func rtSnapshotAllGSTW(self *mState, selfG *g, recsBase, pcsBase, flagsBase unsafe.Pointer) int {
 	recCount := 0
 	pcUsed := 0
 	if rtSched.mainInited && &rtSched.mainG != selfG {
-		rtSnapRecordG(&rtSched.mainG, self, recsBase, &recCount, pcsBase, &pcUsed)
+		rtSnapRecordG(&rtSched.mainG, self, recsBase, &recCount, pcsBase, flagsBase, &pcUsed)
 	}
 	if rtAllGPtr != nil {
 		nAll := rtAllGLen
@@ -558,7 +566,7 @@ func rtSnapshotAllGSTW(self *mState, selfG *g, recsBase, pcsBase unsafe.Pointer)
 			if gp == nil || gp == selfG || gp == &rtSched.mainG {
 				continue
 			}
-			rtSnapRecordG(gp, self, recsBase, &recCount, pcsBase, &pcUsed)
+			rtSnapRecordG(gp, self, recsBase, &recCount, pcsBase, flagsBase, &pcUsed)
 		}
 	}
 	return recCount
@@ -590,7 +598,8 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 
 	recsBytes := uintptr(rtStackSnapMaxG) * unsafe.Sizeof(rtStackSnapRec{})
 	pcsBytes := uintptr(rtStackSnapMaxPCs) * unsafe.Sizeof(uintptr(0))
-	totalBytes, ok := rtAlignUp(recsBytes+pcsBytes, 4096)
+	flagsBytes := uintptr(rtStackSnapMaxPCs)
+	totalBytes, ok := rtAlignUp(recsBytes+pcsBytes+flagsBytes, 4096)
 	var snapRaw unsafe.Pointer
 	if ok {
 		snapRaw = osAllocPages(totalBytes)
@@ -601,6 +610,7 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 	}
 	recsBase := snapRaw
 	pcsBase := unsafe.Add(snapRaw, recsBytes)
+	flagsBase := unsafe.Add(pcsBase, pcsBytes)
 
 	// Acquire STW exclusion cooperating cleanly with GC and GOMAXPROCS shrink.
 	for !rtAtomicCas32(&gcInProgress, 0, 1) {
@@ -618,7 +628,7 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 	}
 	gcStopTheWorld(self)
 
-	recCount := rtSnapshotAllGSTW(self, selfG, recsBase, pcsBase)
+	recCount := rtSnapshotAllGSTW(self, selfG, recsBase, pcsBase, flagsBase)
 
 	gcStartTheWorld(self)
 	if self != nil {
@@ -629,7 +639,22 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 
 	// Format calling goroutine first, then every snapshotted goroutine outside STW.
 	out = rtAppendGoroutineStack(out, maxLen, selfGoid, "running", livePCs, selfCoroPCs, false, selfCreatorPC, selfCreatorGoid)
+	// Probe whether osSymbolNameViewForPC can resolve package-private local
+	// symbols accurately (false in stripped -s -w binaries and ELF binaries
+	// without local dynsyms, where dladdr would otherwise alias a distant
+	// exported symbol like "main" onto a $sb$resume trampoline).
+	hasLocalSyms := false
+	{
+		fn := rtFormatStackAll
+		if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn)); fv != nil {
+			if probePC := *(*uintptr)(fv); probePC != 0 {
+				sName, sEnt := osSymbolNameViewForPC(probePC)
+				hasLocalSyms = sEnt == probePC && sName == "runtime.rtFormatStackAll"
+			}
+		}
+	}
 	allPCs := unsafe.Slice((*uintptr)(pcsBase), rtStackSnapMaxPCs)
+	allFlags := unsafe.Slice((*byte)(flagsBase), rtStackSnapMaxPCs)
 	for i := 0; i < recCount && len(out) < maxLen; i++ {
 		rec := (*rtStackSnapRec)(unsafe.Add(recsBase, uintptr(i)*unsafe.Sizeof(rtStackSnapRec{})))
 		out = rtAppendStr(out, "\n")
@@ -639,6 +664,26 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 		var gLive, gCoro []uintptr
 		if rec.liveLen > 0 {
 			gLive = allPCs[rec.liveOff : rec.liveOff+rec.liveLen]
+			gFlags := allFlags[rec.liveOff : rec.liveOff+rec.liveLen]
+			w := 0
+			for j := 0; j < len(gLive); j++ {
+				if gFlags[j] != 0 {
+					if !hasLocalSyms {
+						continue
+					}
+					q := gLive[j]
+					if q > 1 {
+						q--
+					}
+					symName, _ := osSymbolNameViewForPC(q)
+					if symName == "" || rtIsSingleBodyResumeFunc(symName) {
+						continue
+					}
+				}
+				gLive[w] = gLive[j]
+				w++
+			}
+			gLive = gLive[:w]
 		}
 		if rec.coroLen > 0 {
 			gCoro = allPCs[rec.coroOff : rec.coroOff+rec.coroLen]

@@ -205,9 +205,9 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		funcWeights[fi] = w
 		return w
 	}
-	// Longest suffixes first so multi-level companions (e.g. F$resume$sb$resume
-	// -> F$resume -> F, or F$deferUnwind$resume -> F$deferUnwind -> F) resolve
-	// transitively to a single root function unit without dropping any symbol.
+	// Longest suffixes first; if the longest textual suffix has no defined
+	// parent in this CGU, continue trying shorter suffixes so e.g.
+	// (F$deferUnwind, F$deferUnwind$resume) still co-locate without F.
 	companionSuffixes := [6]string{
 		"$deferUnwind$resumeUnwind",
 		"$deferUnwind$resume",
@@ -223,25 +223,33 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 				if pIdx, hasParent := defFuncIdxBySym[base]; hasParent && pIdx != fi {
 					return pIdx, true
 				}
-				break
 			}
 		}
 		return -1, false
 	}
 	rootOf := make(map[int]int, len(defFuncIdxs))
+	var chainPath []int
 	resolveRoot := func(fi int) int {
 		if r, ok := rootOf[fi]; ok {
 			return r
 		}
+		chainPath = chainPath[:0]
 		cur := fi
-		for range 8 {
+		for {
+			if r, ok := rootOf[cur]; ok {
+				cur = r
+				break
+			}
+			chainPath = append(chainPath, cur)
 			pIdx, ok := directParentIdx(cur)
 			if !ok {
 				break
 			}
 			cur = pIdx
 		}
-		rootOf[fi] = cur
+		for _, idx := range chainPath {
+			rootOf[idx] = cur
+		}
 		return cur
 	}
 	unitByRoot := make(map[int]int, len(defFuncIdxs))

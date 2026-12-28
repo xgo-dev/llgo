@@ -14,6 +14,50 @@ import (
 // chain walked when checking whether a memory op targets a defer-live slot.
 const maxSlotDeriveDepth = 8
 
+func isPtrOrUnsafePtrKind(k goir.TypeKind) bool {
+	return k == goir.TypeUnsafePtr || k == goir.TypePointer
+}
+
+// isCoroResumeFunc reports whether fn is a Stage 5 compiler-generated
+// $resume(tls, frame, retOut unsafe.Pointer) int32 companion (excluding user
+// functions that happen to be //go:linkname'd with a "$resume" suffix).
+func isCoroResumeFunc(pkg *goir.Package, fn goir.Func) bool {
+	sym := fn.Sym()
+	if !strings.HasSuffix(sym, "$resume") {
+		return false
+	}
+	if pkg != nil {
+		if _, hasOwnMeta := pkg.CoroFrameMeta(sym); hasOwnMeta {
+			return false
+		}
+	}
+	sig := fn.Sig()
+	return sig.NumParams() == 3 &&
+		isPtrOrUnsafePtrKind(sig.Param(0).Kind()) &&
+		isPtrOrUnsafePtrKind(sig.Param(1).Kind()) &&
+		isPtrOrUnsafePtrKind(sig.Param(2).Kind()) &&
+		sig.NumResults() == 1 &&
+		sig.Result(0).Kind() == goir.TypeInt32
+}
+
+// isCoroResumeUnwindFunc reports whether fn is a Stage 5 compiler-generated
+// $resumeUnwind companion (excluding user functions linknamed "$resumeUnwind").
+func isCoroResumeUnwindFunc(pkg *goir.Package, fn goir.Func) bool {
+	sym := fn.Sym()
+	if !strings.HasSuffix(sym, "$resumeUnwind") {
+		return false
+	}
+	if pkg != nil {
+		if _, hasOwnMeta := pkg.CoroFrameMeta(sym); hasOwnMeta {
+			return false
+		}
+	}
+	sig := fn.Sig()
+	return sig.NumParams() >= 1 &&
+		isPtrOrUnsafePtrKind(sig.Param(0).Kind()) &&
+		sig.NumResults() == 0
+}
+
 // applyResumeFuncAttrs configures linkage, visibility, and cold/size
 // optimization attributes for init functions, synthesized coroutine helpers
 // ($resume, $deferUnwind, $resumeUnwind), and cold normal functions.
@@ -25,7 +69,7 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		}
 		return
 	}
-	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") {
+	if strings.HasSuffix(sym, "$deferUnwind") || (strings.HasSuffix(sym, "$resumeUnwind") && isCoroResumeUnwindFunc(pkg, fn)) {
 		baseSym := strings.TrimSuffix(strings.TrimSuffix(sym, "$resumeUnwind"), "$deferUnwind")
 		if isParentLinkOnce(pkg, fn, baseSym) {
 			spec.Linkage = lir.LinkWeakODR
@@ -36,7 +80,7 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
 		return
 	}
-	if !strings.HasSuffix(sym, "$resume") {
+	if !strings.HasSuffix(sym, "$resume") || !isCoroResumeFunc(pkg, fn) {
 		spec.Attr |= classifyNormalFuncSizeAttr(pkg, fn)
 		return
 	}

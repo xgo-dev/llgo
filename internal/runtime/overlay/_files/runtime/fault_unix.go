@@ -57,6 +57,8 @@ func ehRaiseFaultVal(ef efaceWord) {
 	ehPrintUncaughtAndExit(ex)
 }
 
+var rtFaultNoTailGuard uint32
+
 // rtPanicFault is the ucontext redirection target for synchronous SIGSEGV and
 // SIGBUS faults when the current goroutine has panicOnFault enabled.
 //
@@ -67,6 +69,7 @@ func rtPanicFault(addr uintptr) {
 		addr: addr,
 	}
 	ehRaiseFaultVal(*(*efaceWord)(unsafe.Pointer(&e)))
+	rtAtomicStoreRelaxed32(&rtFaultNoTailGuard, 1)
 }
 
 //go:nosplit

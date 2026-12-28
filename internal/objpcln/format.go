@@ -260,6 +260,8 @@ func ClassifyFlags(cguID, sym string) uint32 {
 		"runtime.ehBacktrace",
 		"runtime.ehBacktraceCallback",
 		"runtime.ehRaisePanicVal",
+		"runtime.ehRaiseFaultVal",
+		"runtime.rtPanicFault",
 		"runtime.panicDeferResume",
 		"runtime.ehDrivePanicDeferChild",
 		"runtime.goexitDeferResume",

@@ -140,9 +140,36 @@ func ehWrapLookupKind(mp *mState, fp uintptr) uint32 {
 	return 0
 }
 
+// ehWrapBinarySearch looks up fp inside mp.ehWrap[lo:hi] (sorted strictly
+// descending by FP: largest FP at lo, smallest at hi-1). Returns (kind, idx)
+// where idx is the matching index (if kind != 0) or the insertion index where
+// entry[idx-1] > fp > entry[idx].
+//
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapBinarySearch(mp *mState, lo, hi uint32, fp uintptr) (uint32, uint32) {
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		w := *ehWrapEntryAt(mp, mid)
+		efp := w &^ ehWrapKindMask
+		if efp == fp {
+			return uint32(w & ehWrapKindMask), mid
+		}
+		if efp > fp {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return 0, lo
+}
+
 // ehWrapCursorKind advances *cursor monotonically downward through mp.ehWrap
 // (from innermost/smallest FP toward base/largest FP) in O(N + M) total time
-// across an ascending sequence of physical frame pointers.
+// across an ascending sequence of physical frame pointers. Out-of-range FPs
+// return 0 in O(1) without mutating *cursor; an out-of-order FP inside
+// [minFP, maxFP] (e.g. a frameless helper reusing RBP as a GP register) recovers
+// via O(log M) binary search without discarding any valid mark.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -152,15 +179,43 @@ func ehWrapCursorKind(mp *mState, cursor *uint32, fp uintptr) uint32 {
 	}
 	s := &mp.ehWrap
 	base := s.base
-	idx := *cursor
-	if idx > s.n {
-		idx = s.n
+	n := s.n
+	if n <= base {
+		return 0
 	}
+	maxFP := (*ehWrapEntryAt(mp, base)) &^ ehWrapKindMask
+	minFP := (*ehWrapEntryAt(mp, n-1)) &^ ehWrapKindMask
+	if fp < minFP || fp > maxFP {
+		return 0
+	}
+	idx := *cursor
+	if idx > n {
+		idx = n
+	} else if idx < base {
+		idx = base
+	}
+	if idx < n {
+		prevFP := (*ehWrapEntryAt(mp, idx)) &^ ehWrapKindMask
+		if fp <= prevFP {
+			// Out-of-order FP relative to *cursor: recover via binary search in
+			// [idx, n) and resync *cursor so subsequent ascending frames stay O(1).
+			kind, pos := ehWrapBinarySearch(mp, idx, n, fp)
+			*cursor = pos
+			return kind
+		}
+	}
+	steps := 0
 	for idx > base {
 		w := *ehWrapEntryAt(mp, idx-1)
 		efp := w &^ ehWrapKindMask
 		if efp < fp {
 			idx--
+			steps++
+			if steps >= 8 && idx > base {
+				kind, pos := ehWrapBinarySearch(mp, base, idx, fp)
+				*cursor = pos
+				return kind
+			}
 			continue
 		}
 		if efp == fp {
@@ -171,6 +226,76 @@ func ehWrapCursorKind(mp *mState, cursor *uint32, fp uintptr) uint32 {
 		return 0
 	}
 	*cursor = base
+	return 0
+}
+
+// ehWrapCursorKindDesc advances *cursor monotonically upward through mp.ehWrap
+// (from base/largest FP toward n/smallest FP) in O(N + M) total time across a
+// descending sequence of physical frame pointers (used by rtSplicePanicStack
+// prefix trimming). Out-of-range FPs return 0 in O(1) without mutating *cursor;
+// out-of-order FPs recover via O(log M) binary search.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapCursorKindDesc(mp *mState, cursor *uint32, fp uintptr) uint32 {
+	if mp == nil || cursor == nil || fp == 0 || (fp&ehWrapKindMask) != 0 {
+		return 0
+	}
+	s := &mp.ehWrap
+	base := s.base
+	n := s.n
+	if n <= base {
+		return 0
+	}
+	maxFP := (*ehWrapEntryAt(mp, base)) &^ ehWrapKindMask
+	minFP := (*ehWrapEntryAt(mp, n-1)) &^ ehWrapKindMask
+	if fp < minFP || fp > maxFP {
+		return 0
+	}
+	idx := *cursor
+	if idx < base {
+		idx = base
+	} else if idx > n {
+		idx = n
+	}
+	if idx > base {
+		prevFP := (*ehWrapEntryAt(mp, idx-1)) &^ ehWrapKindMask
+		if fp >= prevFP {
+			kind, pos := ehWrapBinarySearch(mp, base, idx, fp)
+			if kind != 0 {
+				*cursor = pos + 1
+			} else {
+				*cursor = pos
+			}
+			return kind
+		}
+	}
+	steps := 0
+	for idx < n {
+		w := *ehWrapEntryAt(mp, idx)
+		efp := w &^ ehWrapKindMask
+		if efp > fp {
+			idx++
+			steps++
+			if steps >= 8 && idx < n {
+				kind, pos := ehWrapBinarySearch(mp, idx, n, fp)
+				if kind != 0 {
+					*cursor = pos + 1
+				} else {
+					*cursor = pos
+				}
+				return kind
+			}
+			continue
+		}
+		if efp == fp {
+			*cursor = idx + 1
+			return uint32(w & ehWrapKindMask)
+		}
+		*cursor = idx
+		return 0
+	}
+	*cursor = n
 	return 0
 }
 

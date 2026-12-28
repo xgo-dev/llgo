@@ -2,7 +2,6 @@ package lower
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -22,7 +21,7 @@ func collectTransientResumeRetSlots(pkg *goir.Package, fn goir.Func, rpo []ssa.B
 	if fn.NumBlocks() == 0 {
 		return nil
 	}
-	isResume := strings.HasSuffix(fn.Sym(), "$resume")
+	isResume := isCoroResumeFunc(pkg, fn)
 	requireDirectCall := false
 	var scanBlk goir.Block
 	if isResume {
