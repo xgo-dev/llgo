@@ -149,18 +149,25 @@ alongside Unix installer unit tests (`test/installer/install_sh_test.sh` and
 
 `verify-archives` runs native archive smoke tests on Linux (`amd64`), macOS
 (`arm64`), and Windows (`amd64` and WOW64 `386`), plus Windows installer unit
-tests (`test/installer/install_ps1_test.ps1`). `verify-linux-packages` installs
-the DEB and RPM packages in clean Ubuntu and Fedora containers via
+tests (`test/installer/install_ps1_test.ps1`). Draft PRs skip the macOS leg to
+conserve hosted macOS runner capacity, matching `ci.yml`. `verify-linux-packages`
+installs the DEB and RPM packages in clean Ubuntu and Fedora containers via
 `.github/linux/test-packages.sh` and builds/runs the `Dockerfile` image. These
 verification jobs gate tag publishing and require no `FURY_TOKEN`.
 
 On `v*` tag pushes in `xgo-dev/llgo`, `publish-release` publishes the GitHub
-Release assets and pushes multi-arch (`linux/amd64`, `linux/arm64`) container
-images to GHCR using `GITHUB_TOKEN` with `packages: write`. Stable `vX.Y.Z`
-tags also upload DEB/RPM packages to Gemfury via a `chmod 600` `curl --config`
-file using `FURY_TOKEN` (account `goplus` by default, overridable with
-`FURY_ACCOUNT`). Prerelease tags publish GitHub assets and versioned container
-tags without uploading to Gemfury.
+Release assets (uploading with `--clobber` if the release was already created
+via the GitHub Releases UI, or creating a new release/prerelease otherwise) and
+pushes multi-arch (`linux/amd64`, `linux/arm64`) container images to GHCR using
+`GITHUB_TOKEN` with `packages: write`. Stable `vX.Y.Z` tags also upload DEB/RPM
+packages to Gemfury via a `chmod 600` `curl --config` file using `FURY_TOKEN`
+(account `goplus` by default, overridable with `FURY_ACCOUNT`). Prerelease tags
+publish GitHub assets and versioned container tags without uploading to Gemfury.
+
+For manual recovery or re-packaging of an existing tag from `dev`, dispatch
+`.github/workflows/release.yml` via `workflow_dispatch` with `tag=<vX.Y.Z...>`
+and `publish=true` (with optional `skip_macos_verify=true` if GitHub-hosted
+macOS arm64 runners are experiencing a capacity outage).
 
 ## Validation
 
