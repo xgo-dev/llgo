@@ -139,3 +139,186 @@ func (r *sumReader) globalIfaceCalls() []GlobalIfaceCall {
 	}
 	return out
 }
+
+func (w *sumWriter) scopedFuncSigTargets(fvts []ScopedFuncSigTarget) {
+	w.WriteCount(len(fvts))
+	for i := range fvts {
+		w.WriteInternedString(fvts[i].SigKey)
+		w.WriteInternedString(fvts[i].TargetSym)
+		w.WriteInternedString(fvts[i].Callee)
+		pb := fvts[i].ParamIdx
+		if fvts[i].ViaFactoryRet {
+			pb |= 0x80
+		}
+		w.WriteUint8(pb)
+	}
+}
+
+func (r *sumReader) scopedFuncSigTargets() []ScopedFuncSigTarget {
+	n := r.ReadCountMin(4)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]ScopedFuncSigTarget, n)
+	for i := range n {
+		sigKey := r.ReadInternedString()
+		targetSym := r.ReadInternedString()
+		callee := r.ReadInternedString()
+		pb := r.ReadUint8()
+		out[i] = ScopedFuncSigTarget{
+			SigKey:        sigKey,
+			TargetSym:     targetSym,
+			Callee:        callee,
+			ParamIdx:      pb & 0x7f,
+			ViaFactoryRet: pb&0x80 != 0,
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
+func (w *sumWriter) paramSigs(items []ParamSig) {
+	w.WriteCount(len(items))
+	for i := range items {
+		w.WriteUint8(items[i].ParamIdx)
+		w.WriteInternedString(items[i].SigKey)
+	}
+}
+
+func (r *sumReader) paramSigs() []ParamSig {
+	n := r.ReadCountMin(2)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]ParamSig, n)
+	for i := range n {
+		out[i] = ParamSig{
+			ParamIdx: r.ReadUint8(),
+			SigKey:   r.ReadInternedString(),
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
+func (w *sumWriter) paramIfaceCalls(items []ParamIfaceCall) {
+	w.WriteCount(len(items))
+	for i := range items {
+		pb := items[i].ParamIdx
+		if items[i].ViaTypeAssert {
+			pb |= 0x80
+		}
+		w.WriteUint8(pb)
+		w.WriteInternedString(items[i].SlotKey)
+	}
+}
+
+func (r *sumReader) paramIfaceCalls() []ParamIfaceCall {
+	n := r.ReadCountMin(2)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]ParamIfaceCall, n)
+	for i := range n {
+		pb := r.ReadUint8()
+		out[i] = ParamIfaceCall{
+			ParamIdx:      pb & 0x7f,
+			SlotKey:       r.ReadInternedString(),
+			ViaTypeAssert: pb&0x80 != 0,
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
+func (w *sumWriter) funcSigTargets(fvts []FuncSigTarget) {
+	w.WriteCount(len(fvts))
+	for i := range fvts {
+		w.WriteInternedString(fvts[i].SigKey)
+		w.WriteInternedString(fvts[i].TargetSym)
+	}
+}
+
+func (r *sumReader) funcSigTargets() []FuncSigTarget {
+	n := r.ReadCountMin(2)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]FuncSigTarget, n)
+	for i := range n {
+		out[i] = FuncSigTarget{
+			SigKey:    r.ReadInternedString(),
+			TargetSym: r.ReadInternedString(),
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
+func (w *sumWriter) funcTypes(fts []FuncTypeMeta) {
+	w.WriteCount(len(fts))
+	for i := range fts {
+		w.WriteInternedString(fts[i].TypeKey)
+		w.WriteInternedString(fts[i].SigKey)
+		w.paramSigs(fts[i].ParamSigs)
+	}
+}
+
+func (r *sumReader) funcTypes() []FuncTypeMeta {
+	n := r.ReadCountMin(3)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]FuncTypeMeta, n)
+	for i := range n {
+		out[i] = FuncTypeMeta{
+			TypeKey:   r.ReadInternedString(),
+			SigKey:    r.ReadInternedString(),
+			ParamSigs: r.paramSigs(),
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
+func (w *sumWriter) exportedMethodSigs(ms []MethodFuncSig) {
+	w.WriteCount(len(ms))
+	for i := range ms {
+		w.WriteInternedString(ms[i].Receiver)
+		w.WriteInternedString(ms[i].NoRecvSigKey)
+		w.WriteInternedString(ms[i].RecvSigKey)
+		w.WriteInternedString(ms[i].RecvFuncSig)
+		w.paramSigs(ms[i].ParamSigs)
+	}
+}
+
+func (r *sumReader) exportedMethodSigs() []MethodFuncSig {
+	n := r.ReadCountMin(5)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]MethodFuncSig, n)
+	for i := range n {
+		out[i] = MethodFuncSig{
+			Receiver:     r.ReadInternedString(),
+			NoRecvSigKey: r.ReadInternedString(),
+			RecvSigKey:   r.ReadInternedString(),
+			RecvFuncSig:  r.ReadInternedString(),
+			ParamSigs:    r.paramSigs(),
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}

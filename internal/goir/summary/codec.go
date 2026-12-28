@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 9
+const rawSummaryCodecVersion uint32 = 10
 
 func packReachUses(u ReachUses, extraBit7 bool) uint8 {
 	return bincodec.PackBits8(
@@ -52,7 +52,15 @@ func Encode(s *RawSummary) ([]byte, error) {
 	w := sumWriter{Encoder: bincodec.NewInternedEncoder(4096, 256)}
 	w.WriteInternedString(s.PkgPath)
 	w.WriteRaw(s.Hash[:])
-	w.WriteUint8(bincodec.PackBits8(s.Reach != nil, s.HasFuncBoxedImpls, s.HasCCallback, s.HasTypelinks, len(s.ImmutableGlobals) > 0))
+	w.WriteUint8(bincodec.PackBits8(
+		s.Reach != nil,
+		s.HasFuncBoxedImpls,
+		s.HasCCallback,
+		s.HasTypelinks,
+		len(s.ImmutableGlobals) > 0,
+		len(s.FuncTypes) > 0,
+		len(s.ExportedMethodSigs) > 0,
+	))
 
 	if s.Reach != nil {
 		w.reachSummary(s.Reach)
@@ -80,6 +88,12 @@ func Encode(s *RawSummary) ([]byte, error) {
 	if len(s.ImmutableGlobals) > 0 {
 		w.immutableGlobals(s.ImmutableGlobals)
 	}
+	if len(s.FuncTypes) > 0 {
+		w.funcTypes(s.FuncTypes)
+	}
+	if len(s.ExportedMethodSigs) > 0 {
+		w.exportedMethodSigs(s.ExportedMethodSigs)
+	}
 	return w.FinishEnvelope(rawSummaryCodecMagic[:], rawSummaryCodecVersion)
 }
 
@@ -97,13 +111,15 @@ func Decode(data []byte) (*RawSummary, error) {
 	}
 
 	topFlags := r.ReadUint8()
-	if r.Err() == nil && topFlags & ^uint8(0x1f) != 0 {
+	if r.Err() == nil && topFlags & ^uint8(0x7f) != 0 {
 		r.Failf("invalid top flags 0x%x", topFlags)
 	}
 	s.HasFuncBoxedImpls = topFlags&(1<<1) != 0
 	s.HasCCallback = topFlags&(1<<2) != 0
 	s.HasTypelinks = topFlags&(1<<3) != 0
 	hasImmGlobals := topFlags&(1<<4) != 0
+	hasFuncTypes := topFlags&(1<<5) != 0
+	hasExportedMethodSigs := topFlags&(1<<6) != 0
 
 	if r.Err() == nil && topFlags&(1<<0) != 0 {
 		s.Reach = r.reachSummary()
@@ -143,6 +159,12 @@ func Decode(data []byte) (*RawSummary, error) {
 	if hasImmGlobals {
 		s.ImmutableGlobals = r.immutableGlobals()
 	}
+	if hasFuncTypes {
+		s.FuncTypes = r.funcTypes()
+	}
+	if hasExportedMethodSigs {
+		s.ExportedMethodSigs = r.exportedMethodSigs()
+	}
 	if err := r.ExpectEOF(); err != nil {
 		return nil, err
 	}
@@ -151,40 +173,6 @@ func Decode(data []byte) (*RawSummary, error) {
 
 type sumWriter struct {
 	*bincodec.Encoder
-}
-
-func (w *sumWriter) scopedFuncSigTargets(fvts []ScopedFuncSigTarget) {
-	w.WriteCount(len(fvts))
-	for i := range fvts {
-		w.WriteInternedString(fvts[i].SigKey)
-		w.WriteInternedString(fvts[i].TargetSym)
-		w.WriteInternedString(fvts[i].Callee)
-		pb := fvts[i].ParamIdx
-		if fvts[i].ViaFactoryRet {
-			pb |= 0x80
-		}
-		w.WriteUint8(pb)
-	}
-}
-
-func (w *sumWriter) paramSigs(items []ParamSig) {
-	w.WriteCount(len(items))
-	for i := range items {
-		w.WriteUint8(items[i].ParamIdx)
-		w.WriteInternedString(items[i].SigKey)
-	}
-}
-
-func (w *sumWriter) paramIfaceCalls(items []ParamIfaceCall) {
-	w.WriteCount(len(items))
-	for i := range items {
-		pb := items[i].ParamIdx
-		if items[i].ViaTypeAssert {
-			pb |= 0x80
-		}
-		w.WriteUint8(pb)
-		w.WriteInternedString(items[i].SlotKey)
-	}
 }
 
 func (w *sumWriter) paramCallEdge(e *ParamCallEdge) {
@@ -223,14 +211,6 @@ func (w *sumWriter) factoryCallSites(sites []FactoryCallSite) {
 	for i := range sites {
 		w.paramCallEdge(&sites[i].FactoryEdge)
 		w.paramCallEdge(&sites[i].CallArgs)
-	}
-}
-
-func (w *sumWriter) funcSigTargets(fvts []FuncSigTarget) {
-	w.WriteCount(len(fvts))
-	for i := range fvts {
-		w.WriteInternedString(fvts[i].SigKey)
-		w.WriteInternedString(fvts[i].TargetSym)
 	}
 }
 
@@ -341,9 +321,13 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		fs.IsNoWriteBarrierRec,
 		fs.ParamCount > 0,
 		fs.LocalAlloc,
+		fs.MakeFuncInParamMask != 0,
 	))
 	if fs.ParamCount > 0 {
 		w.WriteUint8(fs.ParamCount)
+	}
+	if fs.MakeFuncInParamMask != 0 {
+		w.WriteUvarint(fs.MakeFuncInParamMask)
 	}
 
 	w.WriteInternedString(fs.Sym)
@@ -390,69 +374,6 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 
 type sumReader struct {
 	*bincodec.Decoder
-}
-
-func (r *sumReader) scopedFuncSigTargets() []ScopedFuncSigTarget {
-	n := r.ReadCountMin(4)
-	if r.Err() != nil || n == 0 {
-		return nil
-	}
-	out := make([]ScopedFuncSigTarget, n)
-	for i := range n {
-		sigKey := r.ReadInternedString()
-		targetSym := r.ReadInternedString()
-		callee := r.ReadInternedString()
-		pb := r.ReadUint8()
-		out[i] = ScopedFuncSigTarget{
-			SigKey:        sigKey,
-			TargetSym:     targetSym,
-			Callee:        callee,
-			ParamIdx:      pb & 0x7f,
-			ViaFactoryRet: pb&0x80 != 0,
-		}
-		if r.Err() != nil {
-			return nil
-		}
-	}
-	return out
-}
-
-func (r *sumReader) paramSigs() []ParamSig {
-	n := r.ReadCountMin(2)
-	if r.Err() != nil || n == 0 {
-		return nil
-	}
-	out := make([]ParamSig, n)
-	for i := range n {
-		out[i] = ParamSig{
-			ParamIdx: r.ReadUint8(),
-			SigKey:   r.ReadInternedString(),
-		}
-		if r.Err() != nil {
-			return nil
-		}
-	}
-	return out
-}
-
-func (r *sumReader) paramIfaceCalls() []ParamIfaceCall {
-	n := r.ReadCountMin(2)
-	if r.Err() != nil || n == 0 {
-		return nil
-	}
-	out := make([]ParamIfaceCall, n)
-	for i := range n {
-		pb := r.ReadUint8()
-		out[i] = ParamIfaceCall{
-			ParamIdx:      pb & 0x7f,
-			SlotKey:       r.ReadInternedString(),
-			ViaTypeAssert: pb&0x80 != 0,
-		}
-		if r.Err() != nil {
-			return nil
-		}
-	}
-	return out
 }
 
 func (r *sumReader) paramCallEdge() ParamCallEdge {
@@ -524,24 +445,6 @@ func (r *sumReader) factoryCallSites() []FactoryCallSite {
 		out[i] = FactoryCallSite{
 			FactoryEdge: r.paramCallEdge(),
 			CallArgs:    r.paramCallEdge(),
-		}
-		if r.Err() != nil {
-			return nil
-		}
-	}
-	return out
-}
-
-func (r *sumReader) funcSigTargets() []FuncSigTarget {
-	n := r.ReadCountMin(2)
-	if r.Err() != nil || n == 0 {
-		return nil
-	}
-	out := make([]FuncSigTarget, n)
-	for i := range n {
-		out[i] = FuncSigTarget{
-			SigKey:    r.ReadInternedString(),
-			TargetSym: r.ReadInternedString(),
 		}
 		if r.Err() != nil {
 			return nil
@@ -647,7 +550,7 @@ func (r *sumReader) localEscape() LocalEscape {
 func (r *sumReader) funcSummary(fs *FuncSummary) {
 	b, rt := r.ReadUint8(), r.ReadUint8()
 	flags := r.ReadUvarint()
-	if r.Err() == nil && flags & ^uint64(0x7fffff) != 0 {
+	if r.Err() == nil && flags & ^uint64(0xffffff) != 0 {
 		r.Failf("invalid func summary flags 0x%x", flags)
 		return
 	}
@@ -678,6 +581,9 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 		fs.ParamCount = r.ReadUint8()
 	}
 	fs.LocalAlloc = flags&(1<<22) != 0
+	if flags&(1<<23) != 0 {
+		fs.MakeFuncInParamMask = r.ReadUvarint()
+	}
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()

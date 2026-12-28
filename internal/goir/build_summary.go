@@ -87,7 +87,14 @@ func finalizeRawSummary(
 		raw.Funcs = append(raw.Funcs, fs)
 	}
 	raw.IfaceMethodSets = ifaceMethodSets
-	raw.TypeChildren, raw.MethodTypeChildren, raw.StructTypes, raw.TypelinkLeafTypes, raw.HasTypelinks = collectPkgTypeGraph(p, imports)
+	tg := collectPkgTypeGraph(p, imports)
+	raw.TypeChildren = tg.typeChildren
+	raw.MethodTypeChildren = tg.methodEdges
+	raw.FuncTypes = tg.funcTypes
+	raw.ExportedMethodSigs = tg.exportedMethodSigs
+	raw.StructTypes = tg.structTypes
+	raw.TypelinkLeafTypes = tg.typelinkLeafTypes
+	raw.HasTypelinks = tg.hasTypelinks
 	refinePkgLocalEscapes(p, raw.Funcs)
 	refinePkgParamAndFactories(p, raw)
 	raw.Hash = raw.Digest()
@@ -713,6 +720,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 	fs.GlobalIfaceCalls = sortAndCompactGlobalIfaceCalls(globalIfaceCalls)
 	fs.ParamCallEdges = sortAndCompactParamCallEdges(paramCallEdges)
 	fs.FactoryClosureCalls = sortAndCompactFactoryCallSites(factoryClosureCalls)
+	if _, callsMF := directCalls["reflect.MakeFunc"]; callsMF {
+		fs.MakeFuncInParamMask = classifyMakeFuncCalls(f)
+	}
 	fs.Escape = analyzeLocalEscape(p, f, nil)
 	if fs.HasLoop && !fs.SuppressLoopPreempt {
 		fs.LoopsNoSuspend, fs.LoopsNoSuspendIfNoAtomicCall, fs.LoopExitDynamic, fs.LoopExitDirectCalls, fs.LoopExitParamMask = AnalyzeFuncLoops(f, nil)

@@ -444,7 +444,8 @@ func (a *analyzeState) computeParamArgMayAtomic(
 	}
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
-		if fs.IsRoot || fs.IsDecl || a.effectiveSharedStd[rec.pkgPath] || a.opts.PluginHostOpenWorld || a.anyMissingReach {
+		if fs.IsRoot || fs.IsDecl || a.effectiveSharedStd[rec.pkgPath] || a.opts.PluginHostOpenWorld || a.anyMissingReach ||
+			(a.allMTActivated && a.isReflectCallableMethod(fs)) {
 			dynCalled[uid] = true
 		}
 		if len(fs.ParamCallSigs) > 0 {

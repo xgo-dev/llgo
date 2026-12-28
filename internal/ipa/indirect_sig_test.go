@@ -211,10 +211,11 @@ func TestReflectMakeFuncScopedIndirectSigPartitioning(t *testing.T) {
 		return []*goir.RawSummary{mainSum, syncSum, reflectSum}
 	}
 
-	// 1. Even when reflect.MakeFunc is reachable in a closed type domain,
-	//    internal/sync's compiler-synthesized keyHash/valEqual hooks stay
-	//    MaySuspend == false while user indirect calls conservatively flip to
-	//    MaySuspend == true (sound for named func types and bound method values).
+	// 1. When reflect.MakeFunc is reachable in a closed type domain without
+	//    boxing sigUser or calling user reflect.FuncOf, neither sigUser nor
+	//    internal/sync's compiler-synthesized keyHash/valEqual hooks can be
+	//    produced by MakeFunc, so both stay MaySuspend == false while remaining
+	//    MaySafepoint == true.
 	pf := Analyze(build(false, false), PlanOptions{EntryID: "main", BuildConfigSalt: salt})
 	if pf.Func("internal/sync.HashTrieLoad").MaySuspend() {
 		t.Fatal("HashTrieLoad must stay MaySuspend == false for compiler-synthesized keyHash/valEqual")
@@ -222,14 +223,18 @@ func TestReflectMakeFuncScopedIndirectSigPartitioning(t *testing.T) {
 	if !pf.Func("internal/sync.HashTrieLoad").MaySafepoint() {
 		t.Fatal("HashTrieLoad must remain MaySafepoint == true")
 	}
-	if !pf.Func("main.callUser").MaySuspend() || !pf.FuncSigMaySuspendForPkg("main", sigUser) {
-		t.Fatal("reachable reflect.MakeFunc must conservatively mark main.callUser MaySuspend == true")
+	if pf.Func("main.callUser").MaySuspend() || pf.FuncSigMaySuspendForPkg("main", sigUser) {
+		t.Fatal("unboxed sigUser without user FuncOf must stay MaySuspend == false when MakeFunc is scoped")
+	}
+	if !pf.Func("main.callUser").MaySafepoint() {
+		t.Fatal("main.callUser must remain MaySafepoint == true")
 	}
 
-	// 2. Boxing sigUser or calling user reflect.FuncOf preserves the same invariant.
+	// 2. Boxing sigUser or calling user reflect.FuncOf flips main.callUser to
+	//    MaySuspend == true while internal/sync hooks remain non-suspending.
 	pfBoxUser := Analyze(build(true, false), PlanOptions{EntryID: "main", BuildConfigSalt: salt})
 	if !pfBoxUser.Func("main.callUser").MaySuspend() || !pfBoxUser.FuncSigMaySuspendForPkg("main", sigUser) {
-		t.Fatal("visible sigUser must stay MaySuspend == true when reflect.MakeFunc is reachable")
+		t.Fatal("visible sigUser must flip to MaySuspend == true when reflect.MakeFunc is reachable")
 	}
 	if pfBoxUser.Func("internal/sync.HashTrieLoad").MaySuspend() {
 		t.Fatal("HashTrieLoad must stay MaySuspend == false when sigUser is visible")
