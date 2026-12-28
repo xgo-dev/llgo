@@ -17,7 +17,7 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []spEdge {
 		emitKind(spEventNormal, label, fn)
 	}
 	target := s.targetBarrier()
-	if _, handled := spFairExtNextStates(s, mut, emit); handled {
+	if _, handled := spFairExtNextStates(s, mut, emit, emitKind); handled {
 		return out
 	}
 
@@ -445,6 +445,10 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []spEdge {
 		(s.handTarget == spHandWorker || s.handTarget == spHandNone) {
 		if s.workerDelayed && s.handTarget == spHandWorker {
 			emitKind(spEventHandoffTimeout, "Yielder:workerHandoffTimeout->fallbackWakeWaiter", func(ns *spFairState) {
+				if mut == spMutantTimeoutCancelForgesCommitAndAck {
+					ns.workerCommits++
+					ns.handoffAcks++
+				}
 				ns.handTarget = spHandNone
 				for i := uint8(0); i < 3; i++ {
 					if ns.prod[i] == spProdYielding {
@@ -545,6 +549,7 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []spEdge {
 					if mut == spMutantSplitZeroToOneReleaseAndGrantRefresh {
 						ns.pendingGrantRefr = true
 					} else if mut != spMutantBusyZeroIdleTimeExpiresGrant && mut != spMutantOmitGrantClockResetOnZeroToOne {
+						ns.grantClockActive = true
 						ns.grantClockExpired = false
 					}
 				}

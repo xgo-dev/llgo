@@ -55,6 +55,7 @@ const (
 	spMutantSplitParkWakingScanMissesTransition
 	spMutantWorkerSleepsDuringActiveHandoff
 	spMutantBoundedRingOverflowLaterArrivalBarges
+	spMutantTimeoutCancelForgesCommitAndAck
 )
 
 // spEventKind classifies transition edges structurally so edge invariants NEVER
@@ -65,6 +66,7 @@ const (
 	spEventNormal spEventKind = iota
 	spEventHandoffTimeout
 	spEventSTWCancel
+	spEventHandoffCancel
 	spEventTimedRetry250us
 )
 
@@ -461,10 +463,19 @@ func spOnPAcquired(ns *spFairState, id uint8, mut singlePPreemptMutant) {
 //     ONE acknowledged yielder (leaving sibling yielders in spProdYielding).
 //  2. Grant-clock 1 -> 0 clear and 0 -> 1 active+fresh start invariant.
 func checkTransitionEdge(prev, next spFairState, kind spEventKind, label string) string {
-	// Edge invariant 1: worker handoff ack ownership transition.
+	// Edge invariant 1a: timeout/STW/cancel edges MUST NOT forge worker commits
+	// or handoff acks (zero counter change without a real P acquisition).
+	if kind == spEventHandoffTimeout || kind == spEventSTWCancel || kind == spEventHandoffCancel {
+		if next.workerCommits != prev.workerCommits || next.handoffAcks != prev.handoffAcks {
+			return fmt.Sprintf("EDGE_CANCEL_FORGED_COMMIT: commits %d->%d acks %d->%d label=%s",
+				prev.workerCommits, next.workerCommits, prev.handoffAcks, next.handoffAcks, label)
+		}
+	}
+	// Edge invariant 1b: worker handoff ack ownership transition.
 	if next.handCount < prev.handCount &&
 		kind != spEventHandoffTimeout &&
-		kind != spEventSTWCancel {
+		kind != spEventSTWCancel &&
+		kind != spEventHandoffCancel {
 		popped := prev.handCount - next.handCount
 		pAcquiredByWorker := 0
 		if prev.pOwner == -1 && next.pOwner == 3 {
@@ -488,6 +499,9 @@ func checkTransitionEdge(prev, next spFairState, kind spEventKind, label string)
 		if prev.mode == spModeBusyWindowGrant && prev.pOwner == 3 && next.pOwner == -1 && !next.pendingGrantRefr {
 			if next.grantClockExpired {
 				return "EDGE_ZERO_TO_ONE_STALE_GRANT_CLOCK: 0->1 release left grantClockExpired=true"
+			}
+			if !next.grantClockActive {
+				return "EDGE_ZERO_TO_ONE_INACTIVE_GRANT_CLOCK: 0->1 left grantClockActive=false"
 			}
 		}
 		if prev.mode == spModeUnifiedZeroToOneRelease || prev.mode == spModeUnifiedShrink2To1To2 {

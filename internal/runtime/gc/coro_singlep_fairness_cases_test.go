@@ -208,10 +208,12 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 	}
 	// Worker cap reached: atomic (rtWorkerPark, rtWorkerWaking) snapshot under
 	// rtWorkerWakeLock prevents split-scan miss across waking <-> parked transitions.
+	// Starts before Y publishes handoff so BOTH sleeping->token-wake (wParkState==2)
+	// and no-token park-abort (wParkState==1 -> 3 with !wParkTok) are reachable.
 	atomicParkWakingInit := spFairState{
-		mode: spModeUnifiedAtomicParkWaking, multiM: true, np: 1, pOwner: -1, procBOwner: -1, grantM: -1,
-		prod:       [3]uint8{spProdYielding, spProdQueued, spProdFastPreChecked},
-		handTarget: spHandWorker, handCount: 1, activeWorkers: 1, workerCap: 1, freeWorker: spWorkerWaking,
+		mode: spModeUnifiedAtomicParkWaking, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1,
+		prod:          [3]uint8{spProdRunning, spProdQueued, spProdFastPreChecked},
+		activeWorkers: 1, workerCap: 1, freeWorker: spWorkerWaking,
 	}
 	// Unbounded intrusive doubly-linked FIFO queue on mState: arrival 1 at
 	// old cap=1 always enqueues in arrival order ahead of later arrival 2.
@@ -314,6 +316,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_SplitParkWakingScanMissesTransition", atomicParkWakingInit, spMutantSplitParkWakingScanMissesTransition, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 		{"Mutant_WorkerSleepsDuringActiveHandoff", atomicParkWakingInit, spMutantWorkerSleepsDuringActiveHandoff, "", true, false, false},
 		{"Mutant_BoundedRingOverflowLaterArrivalBarges", unboundedIntrusiveFIFOInit, spMutantBoundedRingOverflowLaterArrivalBarges, "FIFO_ORDER_VIOLATION: later=2 served before earlier=1", false, false, false},
+		{"Mutant_TimeoutCancelForgesCommitAndAck", workerHandoffTimeoutInit, spMutantTimeoutCancelForgesCommitAndAck, "EDGE_CANCEL_FORGED_COMMIT: commits 0->1 acks 0->1 label=Yielder:workerHandoffTimeout->fallbackWakeWaiter", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc, timedRec := exploreNoProgressCycles(tc.init, tc.mut)
@@ -355,11 +358,43 @@ func TestFormalSinglePCoroEdgeInvariantRejectsLabelBypass(t *testing.T) {
 	for _, trickyLabel := range []string{
 		"Worker1:ackBeforeSTWCheck",
 		"Worker1:ackBeforeTimeoutSTWCheck",
+		"Worker1:ackBeforeHandoffCancel",
 		"STWTimeoutFakeAck",
 	} {
 		viol := checkTransitionEdge(prev, next, spEventNormal, trickyLabel)
 		if viol != fmt.Sprintf("EDGE_ACK_WITHOUT_IDLE_TO_WORKER_P: popped=1 workerPAcq=0 label=%s", trickyLabel) {
 			t.Fatalf("label %q bypassed edge invariant: got %q", trickyLabel, viol)
 		}
+	}
+
+	// Prove atomicParkWakingInit clean BFS visits BOTH the sleeping->token-wake
+	// path (wParkState==2 -> 3) AND the no-token post-park abort path
+	// (wParkState==1 && !wParkTok -> 3).
+	init := spFairState{
+		mode: spModeUnifiedAtomicParkWaking, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1,
+		prod:          [3]uint8{spProdRunning, spProdQueued, spProdFastPreChecked},
+		activeWorkers: 1, workerCap: 1, freeWorker: spWorkerWaking,
+	}
+	queue := []spFairState{init}
+	seen := map[spFairState]bool{init: true}
+	var sawSleepTokenWake, sawNoTokenAbort bool
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, e := range spFairNextStates(cur, spMutantNone) {
+			if cur.wParkState == 2 && e.next.wParkState == 3 {
+				sawSleepTokenWake = true
+			}
+			if cur.wParkState == 1 && !cur.wParkTok && e.next.wParkState == 3 {
+				sawNoTokenAbort = true
+			}
+			if !seen[e.next] {
+				seen[e.next] = true
+				queue = append(queue, e.next)
+			}
+		}
+	}
+	if !sawSleepTokenWake || !sawNoTokenAbort {
+		t.Fatalf("atomicParkWaking clean BFS must visit both paths: sawSleepTokenWake=%v sawNoTokenAbort=%v", sawSleepTokenWake, sawNoTokenAbort)
 	}
 }
