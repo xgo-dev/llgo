@@ -197,6 +197,14 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		grantIdleMask: 1 << 0, curIdleMask: 1 << 0,
 		prod: [3]uint8{spProdWokenP, spProdWaitingP, spProdDone}, qLen: 1, q: [3]uint8{1, 0, 0},
 	}
+	// Worker cap reached, rtWorkerPark w==0, but an already-woken worker is
+	// in-flight between rtWorkerParkExit() and rtAcquireIdlePForWorker()
+	// (rtWorkerWaking > 0): rtWakePForHandoff preserves handoff so X rolls back.
+	wakingWorkerAtCapInit := spFairState{
+		mode: spModeWakingWorkerCapReached, multiM: true, np: 1, pOwner: -1, procBOwner: -1, grantM: -1,
+		prod:       [3]uint8{spProdYielding, spProdQueued, spProdFastPreChecked},
+		handTarget: spHandWorker, handCount: 1, activeWorkers: 1, workerCap: 1, freeWorker: spWorkerWaking,
+	}
 
 	for _, cfg := range []struct {
 		name string
@@ -228,6 +236,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"21_TwoWorkersOneHandoffWithGrantedA", twoWorkersOneHandoffInit},
 		{"22_IneligibleMainNetpollOwnerNoStall", ineligibleMainNetpollInit},
 		{"23_RotatingIdlePIdentity1To2To1StalledA", rotatingIdlePStalledInit},
+		{"24_WakingWorkerInFlightAtCap", wakingWorkerAtCapInit},
 	} {
 		n, viol, dl, cyc, timedRec := exploreNoProgressCycles(cfg.init, spMutantNone)
 		if viol != "" || dl || cyc || timedRec {
@@ -281,6 +290,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_TwoWorkersSkipGrantCheckAfterPop", twoWorkersOneHandoffInit, spMutantTwoWorkersSkipGrantCheckAfterPop, "WORKER_STOLE_GRANTED_P: second worker kept sole P needed by grant=0", false, false, false},
 		{"Mutant_FairYieldPreservesIneligibleMainNetpollOwner", ineligibleMainNetpollInit, spMutantFairYieldPreservesIneligibleMainNetpollOwner, "INELIGIBLE_MAIN_HANDOFF_STALL: yielder stalled waiting for ineligible main netpoll owner", false, false, false},
 		{"Mutant_OmitUnionOnOneToTwoRelease", rotatingIdlePStalledInit, spMutantOmitUnionOnOneToTwoRelease, "", false, true, false},
+		{"Mutant_FairYieldIgnoresWakingWorkerAtCap", wakingWorkerAtCapInit, spMutantFairYieldIgnoresWakingWorker, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc, timedRec := exploreNoProgressCycles(tc.init, tc.mut)

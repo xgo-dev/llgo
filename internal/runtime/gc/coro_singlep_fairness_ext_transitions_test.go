@@ -297,6 +297,51 @@ func spFairExtNextStates(s spFairState, mut singlePPreemptMutant, emit func(stri
 			})
 		}
 		return nil, true
+
+	case spModeWakingWorkerCapReached:
+		// Worker cap reached (activeWorkers == workerCap), rtWorkerPark w==0,
+		// but a worker is already awake in-flight between rtWorkerParkExit() and
+		// rtAcquireIdlePForWorker() (freeWorker==spWorkerWaking, rtWorkerWaking > 0).
+		// Step 0: Yielder0 runs rtWakePForHandoff after releasing procA:
+		//   Clean: observes rtWorkerWaking > 0 and preserves handTarget=spHandWorker.
+		//   Mutant: ignores rtWorkerWaking, sees w==0 && cap reached, aborts handoff!
+		// Step 1: Speculative X(2) reserves procA and runs rtAcquireIdlePPostCheck:
+		//   Clean: sees handTarget==spHandWorker -> rolls back procA!
+		//   Mutant: sees handTarget==spHandNone -> keeps procA -> HANDOFF_STEAL!
+		// Step 2: Waking worker completes rtAcquireIdlePForWorker (idle->worker) & acks Y0.
+		switch s.extStep {
+		case 0:
+			emit("Yielder0:rtWakePForHandoff(wakingWorkerAtCap)", func(ns *spFairState) {
+				if mut == spMutantFairYieldIgnoresWakingWorker {
+					ns.handTarget = spHandNone
+				}
+				ns.extStep = 1
+			})
+		case 1:
+			emit("SpeculativeX:reserveAndPostCheck(procA)", func(ns *spFairState) {
+				if ns.handTarget == spHandWorker {
+					ns.pOwner = -1
+					ns.prod[2] = spProdWaitingP
+					ns.extStep = 2
+				} else {
+					ns.pOwner = 2
+					ns.prod[2] = spProdRunning
+					ns.extStep = 9
+				}
+			})
+		case 2:
+			emit("WakingWorker:acquireProcA->commitAndAckY0", func(ns *spFairState) {
+				ns.pOwner = 3
+				ns.freeWorker = spWorkerHasP
+				ns.workerCommits++
+				ns.handoffAcks++
+				ns.handCount = 0
+				ns.handTarget = spHandNone
+				ns.prod[0] = spProdDone
+				ns.extStep = 9
+			})
+		}
+		return nil, true
 	}
 	return nil, false
 }

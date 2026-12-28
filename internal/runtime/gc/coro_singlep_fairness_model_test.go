@@ -50,6 +50,7 @@ const (
 	spMutantOmitUnionOnOneToTwoRelease
 	spMutantOmitGrantClockResetOnZeroToOne
 	spMutantWorkerAcksY0WithoutAcquiringProcB
+	spMutantFairYieldIgnoresWakingWorker
 )
 
 const (
@@ -75,6 +76,7 @@ const (
 	spModeTwoWorkersOneHandoffGrantA uint8 = 19
 	spModeIneligibleMainNetpollOwner uint8 = 20
 	spModeRotatingIdlePStalledGrant  uint8 = 21
+	spModeWakingWorkerCapReached     uint8 = 22
 )
 
 const (
@@ -102,6 +104,7 @@ const (
 	spWorkerHasP              uint8 = 3 // Worker acquired procA, ready to call dispatchRunq
 	spWorkerNetpoll           uint8 = 4 // Eligible netpoll owner (owner==1 or eligible main owner==2)
 	spWorkerMainNetpollInelig uint8 = 5 // Ineligible main netpoll owner (owner==2 with rtNeedWorkerMs!=0)
+	spWorkerWaking            uint8 = 6 // Worker between rtWorkerParkExit and rtAcquireIdlePForWorker (rtWorkerWaking > 0)
 )
 
 const (
@@ -234,7 +237,7 @@ func (s spFairState) checkSafety() string {
 	}
 	// 4. Non-tautological worker-handoff invariant: a speculative non-worker M2
 	// must never steal a worker-handoff P while any yielder awaits worker commit.
-	if (s.mode == spModeSpeculativeHandoffAck || s.mode == spModeSpeculativeXSuppressWakeP) && s.prod[0] == spProdYielding && s.pOwner == 2 {
+	if (s.mode == spModeSpeculativeHandoffAck || s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeWakingWorkerCapReached) && s.prod[0] == spProdYielding && s.pOwner == 2 {
 		return "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder0"
 	}
 	if s.mode == spModeTwoYielderPerRoundAck && s.prod[1] == spProdYielding && s.pOwner == 2 {
@@ -297,7 +300,8 @@ func (s spFairState) isTerminal() bool {
 	}
 	if s.mode == spModeGrantIdleMaskFastRelease || s.mode == spModeGrowMaxProcsBusyRefresh ||
 		s.mode == spModeSpeculativeXSuppressWakeP || s.mode == spModeTwoWorkersOneHandoffGrantA ||
-		s.mode == spModeIneligibleMainNetpollOwner || s.mode == spModeRotatingIdlePStalledGrant {
+		s.mode == spModeIneligibleMainNetpollOwner || s.mode == spModeRotatingIdlePStalledGrant ||
+		s.mode == spModeWakingWorkerCapReached {
 		return s.extStep == 9
 	}
 	return s.np == 1 && s.finishedCount() == 3
