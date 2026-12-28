@@ -47,6 +47,10 @@ func (p *r2Parker) park() {
 	if !p.delay {
 		return
 	}
+	// Positive-duration sleep directly inside the deferred worker forces genuine
+	// coroutine suspension even under GOMAXPROCS>1; follow with the channel
+	// rendezvous so both timer-park and channel-park unwind paths are exercised.
+	time.Sleep(200 * time.Microsecond)
 	ch := make(chan struct{})
 	p.req <- ch
 	<-ch

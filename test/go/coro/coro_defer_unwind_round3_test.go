@@ -47,14 +47,16 @@ func r3PoppedHostIndirectWrapper(p *r2Parker, log *[]string, mu *sync.Mutex) {
 	r3PoppedHostResumedChainPanics(p, log, mu)
 }
 
+var r3CallersOut []string
+
 //go:noinline
-func r3RangeCallersRec(out *[]string) {
+func r3RangeCallersRec() {
 	var pcs [32]uintptr
 	n := runtime.Callers(1, pcs[:])
 	frames := runtime.CallersFrames(pcs[:n])
 	for {
 		fr, more := frames.Next()
-		*out = append(*out, fr.Function)
+		r3CallersOut = append(r3CallersOut, fr.Function)
 		if !more {
 			break
 		}
@@ -63,9 +65,9 @@ func r3RangeCallersRec(out *[]string) {
 }
 
 //go:noinline
-func r3RangeCallersHost(out *[]string) {
+func r3RangeCallersHost() {
 	for range r2SeqOne {
-		defer r3RangeCallersRec(out)
+		defer r3RangeCallersRec()
 	}
 	panic("callers-boom")
 }
@@ -107,7 +109,9 @@ func TestCoroDeferUnwindRound3Regressions(t *testing.T) {
 			var log1, log2, log3 []string
 
 			rangeDirect := make(chan any, 1)
+			rangeDone := make(chan struct{})
 			go func() {
+				defer close(rangeDone)
 				defer close(rangeDirect)
 				func() {
 					defer func() { rangeDirect <- recover() }()
@@ -117,12 +121,19 @@ func TestCoroDeferUnwindRound3Regressions(t *testing.T) {
 					panic("F-range")
 				}()
 			}()
-			if got := <-rangeDirect; got != nil {
-				t.Fatalf("direct range-deferred popped host failed test6: F.next=%v, want nil (log=%v)", got, log1)
+			got1, ok1 := <-rangeDirect
+			<-rangeDone
+			if !ok1 || got1 != nil {
+				t.Fatalf("direct range-deferred popped host failed test6: ok=%v F.next=%v, want ok=true nil (log=%v)", ok1, got1, log1)
+			}
+			if gotLog := strings.Join(log1, ","); gotLog != "H.rec:B" {
+				t.Fatalf("direct range-deferred popped host log = %q, want H.rec:B", gotLog)
 			}
 
 			plainDirect := make(chan any, 1)
+			plainDone := make(chan struct{})
 			go func() {
+				defer close(plainDone)
 				defer close(plainDirect)
 				func() {
 					defer func() { plainDirect <- recover() }()
@@ -130,12 +141,19 @@ func TestCoroDeferUnwindRound3Regressions(t *testing.T) {
 					panic("F-plain")
 				}()
 			}()
-			if got := <-plainDirect; got != nil {
-				t.Fatalf("direct plain-deferred popped host failed test6: F.next=%v, want nil (log=%v)", got, log2)
+			got2, ok2 := <-plainDirect
+			<-plainDone
+			if !ok2 || got2 != nil {
+				t.Fatalf("direct plain-deferred popped host failed test6: ok=%v F.next=%v, want ok=true nil (log=%v)", ok2, got2, log2)
+			}
+			if gotLog := strings.Join(log2, ","); gotLog != "H.rec:B" {
+				t.Fatalf("direct plain-deferred popped host log = %q, want H.rec:B", gotLog)
 			}
 
 			indirectCh := make(chan any, 1)
+			indirectDone := make(chan struct{})
 			go func() {
+				defer close(indirectDone)
 				defer close(indirectCh)
 				func() {
 					defer func() { indirectCh <- recover() }()
@@ -143,28 +161,34 @@ func TestCoroDeferUnwindRound3Regressions(t *testing.T) {
 					panic("F-indirect")
 				}()
 			}()
-			if got := <-indirectCh; got != "F-indirect" {
-				t.Fatalf("indirect M->H popped host illegally stole F-indirect: F.next=%v, want F-indirect (log=%v)", got, log3)
+			got3, ok3 := <-indirectCh
+			<-indirectDone
+			if !ok3 || got3 != "F-indirect" {
+				t.Fatalf("indirect M->H popped host illegally stole F-indirect: ok=%v F.next=%v, want ok=true F-indirect (log=%v)", ok3, got3, log3)
+			}
+			if gotLog := strings.Join(log3, ","); gotLog != "H.rec:B" {
+				t.Fatalf("indirect M->H popped host log = %q, want H.rec:B", gotLog)
 			}
 		})
 	}
 
-	// Round-3 P2 #3: runtime.Callers inside a range-over-func deferred panic handler
-	// MUST hide internal .$deferChain / .$deferChain$resume frames.
+	// Round-3 P2 #3: runtime.Callers inside a no-arg range-over-func deferred panic
+	// handler MUST hide internal .$deferChain / .$deferChain$resume frames and report
+	// r3RangeCallersRec immediately followed by runtime.gopanic (matching stock Go).
 	t.Run("r3_p2_3_callers_hides_deferChain", func(t *testing.T) {
-		var funcs []string
-		r3RangeCallersHost(&funcs)
-		sawRec := false
-		for _, fn := range funcs {
+		r3CallersOut = nil
+		r3RangeCallersHost()
+		recIdx := -1
+		for i, fn := range r3CallersOut {
 			if strings.Contains(fn, "$deferChain") || strings.Contains(fn, "$deferUnwind") || strings.Contains(fn, "$resumeUnwind") {
-				t.Fatalf("runtime.Callers leaked internal defer frame %q in %v", fn, funcs)
+				t.Fatalf("runtime.Callers leaked internal defer frame %q in %v", fn, r3CallersOut)
 			}
-			if strings.HasSuffix(fn, "r3RangeCallersRec") {
-				sawRec = true
+			if recIdx < 0 && strings.HasSuffix(fn, ".r3RangeCallersRec") {
+				recIdx = i
 			}
 		}
-		if !sawRec {
-			t.Fatalf("runtime.Callers missing r3RangeCallersRec in %v", funcs)
+		if recIdx < 0 || recIdx+1 >= len(r3CallersOut) || r3CallersOut[recIdx+1] != "runtime.gopanic" {
+			t.Fatalf("expected adjacent r3RangeCallersRec -> runtime.gopanic, got recIdx=%d frames=%v", recIdx, r3CallersOut)
 		}
 	})
 }
