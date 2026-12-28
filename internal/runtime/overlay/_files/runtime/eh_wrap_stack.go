@@ -25,31 +25,19 @@ const (
 	ehWrapKindTransparent     uint32 = 1 << 2
 )
 
-// ehWrapState holds active transparent wrapper FPs for one M.
-// Each word packs (fp &^ 7) | kind with fp strictly decreasing from base..n-1.
-// Stored unmanaged (no GC pointers, no pointers into native stack frames) so
-// exceptional unwinding across frames can never create dangling stack pointers.
-type ehWrapState struct {
-	inline   [ehWrapInlineCap]uintptr
-	overflow uintptr
-	n        uint32
-	cap      uint32
-	base     uint32
-	_pad     uint32
-}
-
 //go:nosplit
 //go:nowritebarrierrec
-func ehWrapEntryAt(s *ehWrapState, idx uint32) *uintptr {
+func ehWrapEntryAt(mp *mState, idx uint32) *uintptr {
 	if idx < ehWrapInlineCap {
-		return &s.inline[idx]
+		return &mp.ehWrap.inline[idx]
 	}
-	return (*uintptr)(unsafe.Pointer(s.overflow + uintptr(idx-ehWrapInlineCap)*unsafe.Sizeof(uintptr(0))))
+	return (*uintptr)(unsafe.Pointer(mp.ehWrap.overflow + uintptr(idx-ehWrapInlineCap)*unsafe.Sizeof(uintptr(0))))
 }
 
 //go:noinline
 //go:nosplit
-func ehWrapGrow(s *ehWrapState) bool {
+func ehWrapGrow(mp *mState) bool {
+	s := &mp.ehWrap
 	wordSz := unsafe.Sizeof(uintptr(0))
 	oldCap := s.cap
 	newCap := uint32(4096 / wordSz)
@@ -83,7 +71,7 @@ func ehWrapPushFP(mp *mState, fp uintptr, kind uint32) uint32 {
 	s := &mp.ehWrap
 	n := s.n
 	for n > s.base {
-		w := *ehWrapEntryAt(s, n-1)
+		w := *ehWrapEntryAt(mp, n-1)
 		if (w &^ ehWrapKindMask) <= fp {
 			n--
 			continue
@@ -91,12 +79,12 @@ func ehWrapPushFP(mp *mState, fp uintptr, kind uint32) uint32 {
 		break
 	}
 	if n >= ehWrapInlineCap+s.cap {
-		if !ehWrapGrow(s) {
+		if !ehWrapGrow(mp) {
 			s.n = n
 			return ehWrapNoTok
 		}
 	}
-	*ehWrapEntryAt(s, n) = fp | uintptr(kind)
+	*ehWrapEntryAt(mp, n) = fp | uintptr(kind)
 	s.n = n + 1
 	return n
 }
@@ -121,7 +109,7 @@ func ehWrapPruneBelow(mp *mState, ownerFP uintptr) {
 	s := &mp.ehWrap
 	n := s.n
 	for n > s.base {
-		w := *ehWrapEntryAt(s, n-1)
+		w := *ehWrapEntryAt(mp, n-1)
 		if (w &^ ehWrapKindMask) < ownerFP {
 			n--
 			continue
@@ -139,7 +127,7 @@ func ehWrapLookupKind(mp *mState, fp uintptr) uint32 {
 	}
 	s := &mp.ehWrap
 	for i := s.n; i > s.base; i-- {
-		w := *ehWrapEntryAt(s, i-1)
+		w := *ehWrapEntryAt(mp, i-1)
 		efp := w &^ ehWrapKindMask
 		if efp == fp {
 			return uint32(w & ehWrapKindMask)

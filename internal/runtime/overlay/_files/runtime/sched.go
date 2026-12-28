@@ -113,19 +113,19 @@ type mState struct {
 	mainWaitRoot unsafe.Pointer
 	firingTimer  unsafe.Pointer
 
-	// External C thread node and nested C-to-Go callback reentry stack (unmanaged).
-	extNode unsafe.Pointer
-	cbStack unsafe.Pointer
-
-	// Per-M concurrent GC write-barrier buffer, local grey workbuf, and assist debt.
+	// External C thread node, callback stack, concurrent GC WB/mark state, STW FP,
+	// transparent EH wrapper FP stack (56 B), and tail padding (mState <= 1976 B).
+	extNode      unsafe.Pointer
+	cbStack      unsafe.Pointer
 	wbBuf        unsafe.Pointer
 	gcWorkBuf    unsafe.Pointer
 	gcAssistDebt int64
-
-	// Per-M STW stack-dump FP (valid strictly while parked for STW), transparent
-	// EH wrapper FP stack (56 B), and tail padding keeping mState <= 1976 B.
-	stwFP   uintptr
-	ehWrap  ehWrapState
+	stwFP        uintptr
+	ehWrap       struct {
+		inline             [4]uintptr
+		overflow           uintptr
+		n, cap, base, _pad uint32
+	}
 	_padEnd [24]byte
 }
 

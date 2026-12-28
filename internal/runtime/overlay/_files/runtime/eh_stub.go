@@ -125,8 +125,6 @@ const (
 	ehWrapKindTransparent     uint32 = 1 << 2
 )
 
-type ehWrapState struct{}
-
 //go:noinline
 //go:nosplit
 //go:nowritebarrier
