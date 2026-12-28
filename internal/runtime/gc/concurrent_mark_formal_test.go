@@ -25,6 +25,8 @@
 //  3. Quiescent Termination: Sweep/Done is entered only when globalGray == 0,
 //     workerLocal == [0, 0], and wbBuf == 0.
 //  4. Zero Deadlocks: 100% of reachable states can reach Done (reverse BFS).
+//  5. Scavenge-Before-Return: an explicit runtime.GC() waiter never observes
+//     cycle completion while unlocked OS page free/scavenge is still pending.
 //
 // Fault-injection mutants (all verified CAUGHT with concrete counterexamples):
 //  1. cmMutantDropYuasaOldShade:      omits Yuasa deletion (old-slot) WB shade.
@@ -34,6 +36,7 @@
 //  5. cmMutantSkipSpawnedGStackScan:  skips STW2 rescan of spawned G1 stack.
 //  6. cmMutantSkipFinalizerRedrain:   resurrects finalizer target without re-draining children.
 //  7. cmMutantIgnoreWorkerLocalGray:  enters STW2/Sweep dropping worker 1's local grey work.
+//  8. cmMutantReturnBeforeScavenge:   publishes cycleSeq++ before unlocked OS scavenge finishes.
 package gc_test
 
 import (
@@ -59,6 +62,7 @@ const (
 	cmSTW2Flush
 	cmSTW2Finalizer
 	cmSweep
+	cmScavenge
 	cmDone
 )
 
@@ -75,6 +79,7 @@ const (
 	cmMutantSkipSpawnedGStackScan
 	cmMutantSkipFinalizerRedrain
 	cmMutantIgnoreWorkerLocalGray
+	cmMutantReturnBeforeScavenge
 )
 
 type cmScenario uint8
@@ -114,6 +119,11 @@ type cmState struct {
 	// Lock-free global grey queue and 2 independent concurrent worker buffers.
 	globalGrayMask uint8
 	workerLocal    [2]uint8
+
+	// Post-STW2 unlocked OS page free/scavenge & explicit runtime.GC() waiter sync.
+	scavPending    bool
+	cycleSeqDone   bool
+	waiterReturned bool
 }
 
 func (s cmState) reachableMask() uint8 {
@@ -138,7 +148,10 @@ func (s cmState) reachableMask() uint8 {
 }
 
 func (s cmState) checkInvariants() string {
-	if s.cycle == cmSweep || s.cycle == cmDone {
+	if s.waiterReturned && s.scavPending {
+		return "Invariant 5 (Premature GC Return): explicit runtime.GC() waiter returned while unlocked OS free/scavenge was still pending"
+	}
+	if s.cycle == cmSweep || s.cycle == cmScavenge || s.cycle == cmDone {
 		// Invariant 3: Quiescent termination.
 		if s.globalGrayMask != 0 || s.workerLocal[0] != 0 || s.workerLocal[1] != 0 || s.wbBufMask != 0 {
 			return fmt.Sprintf("Invariant 3 (Quiescent Termination): cycle=%d with residual work (global=%04b w0=%04b w1=%04b wb=%04b)",
@@ -469,8 +482,38 @@ func cmNextStates(s cmState, scen cmScenario, mut cmMutant) []cmEdge {
 				ns.swept[i] = true
 			}
 		}
-		ns.cycle = cmDone
-		add("Sweep:reclaimWhite->Done", ns)
+		ns.scavPending = true
+		if mut == cmMutantReturnBeforeScavenge {
+			// BUG: advance cycleSeq before unlocked OS free/scavenge runs.
+			ns.cycleSeqDone = true
+		}
+		ns.cycle = cmScavenge
+		add("Sweep:reclaimWhite_resumeWorld->Scavenge", ns)
+
+	case cmScavenge:
+		// Explicit runtime.GC() waiter polls cycleSeqDone while world runs.
+		if s.cycleSeqDone && !s.waiterReturned {
+			ns := s
+			ns.waiterReturned = true
+			add("Waiter:observeCycleSeq->returnGC", ns)
+		}
+		if s.scavPending {
+			ns := s
+			ns.scavPending = false
+			ns.cycleSeqDone = true
+			add("GC:finishUnlockedScavenge->publishCycleSeq", ns)
+			return out
+		}
+		if !s.waiterReturned {
+			ns := s
+			ns.waiterReturned = true
+			ns.cycle = cmDone
+			add("Waiter:observeCycleSeqAfterScavenge->Done", ns)
+		} else {
+			ns := s
+			ns.cycle = cmDone
+			add("Scavenge:complete->Done", ns)
+		}
 	}
 
 	return out
@@ -626,6 +669,7 @@ func TestFormalConcurrentGCMarkSafety(t *testing.T) {
 		{"Mutant5_SkipSpawnedGStackScan", cmScenHybridRewireAndSpawn, initHybridRewire, cmMutantSkipSpawnedGStackScan, "Invariant 1"},
 		{"Mutant6_SkipFinalizerRedrain", cmScenFinalizerResurrect, initFinalizer, cmMutantSkipFinalizerRedrain, "Invariant 1"},
 		{"Mutant7_IgnoreWorkerLocalGray", cmScenHybridRewireAndSpawn, initHybridRewire, cmMutantIgnoreWorkerLocalGray, "Invariant 3"},
+		{"Mutant8_ReturnBeforeScavenge", cmScenFinalizerResurrect, initFinalizer, cmMutantReturnBeforeScavenge, "Invariant 5"},
 	}
 	for _, tc := range mutants {
 		t.Run(tc.name, func(t *testing.T) {

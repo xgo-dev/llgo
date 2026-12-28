@@ -118,20 +118,50 @@ def read_until(needles, timeout=25.0):
             break
     raise TimeoutError(f"timeout waiting for {needles!r}; got:\n{buf.decode('utf-8', errors='replace')}")
 
+def read_until_soft(needles, timeout=0.5):
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    needle_bs = [n.encode("utf-8") for n in needles]
+    while time.monotonic() < deadline:
+        rem = max(0.05, deadline - time.monotonic())
+        r, _, _ = select.select([master], [], [], min(0.1, rem))
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            for nb in needle_bs:
+                if nb in buf:
+                    return buf.decode("utf-8", errors="replace"), True
+        elif proc.poll() is not None:
+            break
+    return buf.decode("utf-8", errors="replace"), False
+
 def send_sync(cmd, timeout=25.0):
     os.write(master, (cmd + "\n").encode("utf-8"))
-    out = read_until([PROMPT], timeout=timeout)
     if cmd.strip() in ("run", "c", "continue"):
-        # Wait until process stops at a breakpoint or exits cleanly.
-        if "stopped." not in out and "exited with status" not in out:
-            out += read_until(["stopped.", "exited with status"], timeout=timeout)
-            # Drain until prompt returns after stop/exit message.
-            if not out.rstrip().endswith(PROMPT.rstrip()):
-                try:
-                    out += read_until([PROMPT], timeout=5.0)
-                except TimeoutError:
-                    pass
-    return out
+        # Wait for the inferior to stop or exit before looking for PROMPT: in
+        # interactive PTY mode, LLDB's async event printer can emit
+        # "exited with status" without redrawing the prompt.
+        out = read_until(["stopped.", "exited with status"], timeout=timeout)
+        if "exited with status" in out:
+            tail, _ = read_until_soft([PROMPT], timeout=0.5)
+            out += tail
+            return out
+        stop_idx = out.rfind("stopped.")
+        if out.rfind(PROMPT) < stop_idx:
+            tail, got_prompt = read_until_soft([PROMPT], timeout=3.0)
+            out += tail
+            if not got_prompt:
+                # Async stop printer suppressed prompt redraw; send a no-op
+                # LLDB comment (never a blank newline, which repeats continue).
+                os.write(master, b"# sync\n")
+                out += read_until([PROMPT], timeout=5.0)
+        return out
+    return read_until([PROMPT], timeout=timeout)
 
 transcript = []
 try:

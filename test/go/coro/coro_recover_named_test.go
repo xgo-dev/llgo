@@ -689,9 +689,12 @@ func coroSuspendedLargeNamedRecover(ch chan int) (res coroLargePtrStruct) {
 func TestCoroSuspendedNamedResultRecover(t *testing.T) {
 	// Force a real suspension before each channel send so $resume executes and
 	// emitResumeRecoverReturn must load the named-result slot(s) from the frame.
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	{
 		ch, done := make(chan int), make(chan int, 1)
-		go func() { done <- coroSuspendedSingleNamedRecover(ch) }()
+		wg.Add(1)
+		go func() { defer wg.Done(); done <- coroSuspendedSingleNamedRecover(ch) }()
 		time.Sleep(5 * time.Millisecond)
 		ch <- 1
 		if got := <-done; got != 77 {
@@ -706,7 +709,9 @@ func TestCoroSuspendedNamedResultRecover(t *testing.T) {
 			err error
 		}
 		done := make(chan resT, 1)
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			n, tag, err := coroSuspendedMultiNamedRecover(ch)
 			done <- resT{n, tag, err}
 		}()
@@ -719,7 +724,8 @@ func TestCoroSuspendedNamedResultRecover(t *testing.T) {
 	}
 	{
 		ch, done := make(chan int), make(chan coroLargePtrStruct, 1)
-		go func() { done <- coroSuspendedLargeNamedRecover(ch) }()
+		wg.Add(1)
+		go func() { defer wg.Done(); done <- coroSuspendedLargeNamedRecover(ch) }()
 		time.Sleep(5 * time.Millisecond)
 		ch <- 7
 		got := <-done

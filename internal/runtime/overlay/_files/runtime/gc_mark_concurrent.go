@@ -3,17 +3,15 @@
 package runtime
 
 // Short-STW Concurrent Tri-Color Mark Cycle for multi-core hosted targets:
-// STW1 setup (flush TLABs, clear marks, enable hybrid WB + allocate-black,
-// seed roots) -> concurrent marking (~25% GOMAXPROCS dedicated workers, idle P
-// helpers, proportional mutator assist) -> STW2 termination (merge new spans,
-// flush TLABs/WBs, rescan roots, drain grey + finalizer graphs, sweep, release
-// detached OS pages unlocked).
+// STW1 setup -> concurrent marking (dedicated workers, idle Ps, mutator assist)
+// -> STW2 termination -> unlocked OS page free/scavenge.
 
 const (
-	gcConcIdle     uint32 = 0
-	gcConcSetup    uint32 = 1
-	gcConcMarking  uint32 = 2
-	gcConcMarkTerm uint32 = 3
+	gcConcIdle       uint32 = 0
+	gcConcSetup      uint32 = 1
+	gcConcMarking    uint32 = 2
+	gcConcMarkTerm   uint32 = 3
+	gcConcScavenging uint32 = 4
 
 	gcAssistMinWork      int64   = 4096    // Amortize assist checks to 4 KiB chunks
 	gcAssistMaxChunk     uintptr = 65536   // Cap single assist call to 64 KiB scanned
@@ -24,7 +22,7 @@ const (
 )
 
 var (
-	gcConcState         uint32 // Atomic: gcConcIdle / Setup / Marking / MarkTerm
+	gcConcState         uint32 // Atomic: gcConcIdle / Setup / Marking / MarkTerm / Scavenging
 	gcConcMarkingFlag   uint32 // Atomic: 1 strictly during concurrent mark window (world running)
 	gcConcCycleSeq      uint32 // Atomic: incremented on every completed concurrent cycle (futex word)
 	gcConcWorkersActive uint32 // Atomic: count of workers/assists currently scanning a workbuf
@@ -585,11 +583,9 @@ func gcConcTryMarkTerm(self *mState) bool {
 	return true
 }
 
-// gcFinishConcurrentMarkSTW executes the brief STW2 mark-termination stop:
-// merges spans mapped during concurrent mark, flushes TLABs and per-M WB
-// buffers, re-scans live roots, drains any residual grey work and finalizer
-// resurrections to quiescence, sweeps spans, updates pacer targets, resumes
-// mutators, and frees detached OS pages strictly outside STW.
+// gcFinishConcurrentMarkSTW executes STW2 mark termination: merges new spans,
+// flushes TLABs/WBs, rescans roots, drains residual grey and finalizer graphs,
+// sweeps spans, resumes mutators, and frees detached OS pages outside STW.
 //
 //go:noinline
 //go:nosplit
@@ -678,14 +674,13 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	rtAtomicStore32(&gcConcTermWanted, 0)
 	rtAtomicStore32(&gcConcTargetWorkers, 0)
 	rtAtomicStore32(&gcConcCycleForced, 0)
-	rtAtomicStoreSeq32(&gcConcState, gcConcIdle)
-	rtAtomicXadd32(&gcConcCycleSeq, 1)
+	rtAtomicStoreSeq32(&gcConcState, gcConcScavenging)
 
 	gcStartTheWorld(self)
 	self.activePanic = prevPanic
-	rtAtomicStoreSeq32(&gcInProgress, 0)
 
-	// Return detached OS pages strictly OUTSIDE STW and locks.
+	// Release detached OS pages outside STW while holding gcConcScavenging and
+	// gcInProgress so explicit runtime.GC() waits for munmap/madvise to finish.
 	if oldIdxBuf != nil && oldIdxBytes > 0 {
 		osFreePages(oldIdxBuf, oldIdxBytes)
 	}
@@ -694,6 +689,9 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	rtAllGFreeDetachedOS(allGPtr, allGOSB)
 	gcFreeDetachedSpansUnlocked(deadList)
 	gcScavengeDetachedSpansUnlocked(scavList)
+	rtAtomicXadd32(&gcConcCycleSeq, 1)
+	rtAtomicStoreSeq32(&gcConcState, gcConcIdle)
+	rtAtomicStoreSeq32(&gcInProgress, 0)
 	gcScheduleFinalizers()
 }
 
