@@ -547,7 +547,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				fs.RuntimeInit |= UsesAlloc
 				fs.LocalAlloc = true
 			case OpMakeIface:
-				if !isZeroSizedConcreteMakeIface(v) {
+				if !IsStaticBoxedConcreteMakeIface(v) {
 					fs.RuntimeInit |= UsesAlloc
 					fs.LocalAlloc = true
 				}

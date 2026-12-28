@@ -195,6 +195,8 @@ var symTable = map[string]SymAttr{
 	"runtime.godebugNotify":              AttrNonSuspendingIndirect,
 	"runtime.rtReadGodebugMetric":        AttrNonSuspendingIndirect,
 	"runtime.darwinRawCall9":             AttrNonSuspendingIndirect,
+	"runtime.vdsoCallClockGettime":       AttrNonSuspendingIndirect,
+	"runtime.vdsoCallGetrandom":          AttrNonSuspendingIndirect,
 	"runtime.rtDarwinChainOldHandler":    AttrNonSuspendingIndirect,
 	"runtime.rtLinuxChainOldHandler":     AttrNonSuspendingIndirect,
 	"runtime.winSyscallCallN":            AttrNonSuspendingIndirect,

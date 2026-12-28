@@ -125,8 +125,11 @@ type mState struct {
 	// Per-M STW stack-dump frame pointer (valid strictly while parked for STW).
 	stwFP uintptr
 
+	// Per-M Linux vDSO getrandom opaque state pointer (unmanaged mmap page).
+	vgetrandomState uintptr
+
 	// Prevent cross-M false sharing across cache lines while keeping mState <= 1976 B.
-	_padEnd [80]byte
+	_padEnd [72]byte
 }
 
 // tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache

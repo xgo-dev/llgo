@@ -30,6 +30,7 @@ type pkgLowerer struct {
 	seenGlobals         map[string]bool
 	seenFuncs           map[string]bool
 	strLitSyms          map[string]string
+	constBoxSyms        map[string]string
 	funcValSyms         map[string]string
 	trampolineSyms      map[string]string
 	pendingTrampolines  []pendingCCallbackTrampoline
@@ -59,6 +60,7 @@ func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opt
 		seenGlobals:     sg,
 		seenFuncs:       sf,
 		strLitSyms:      make(map[string]string),
+		constBoxSyms:    make(map[string]string),
 		funcValSyms:     make(map[string]string),
 		trampolineSyms:  make(map[string]string),
 		srcFileMap:      make(map[uint32]uint32),

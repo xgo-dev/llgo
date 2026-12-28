@@ -21,6 +21,9 @@ const DefaultMaxCost int32 = 80
 const (
 	maxInlinesPerCaller     = 64
 	maxCallerValueLimit     = 4096
+	tinyLeafMaxCost         = 20
+	maxTinyLeafInlines      = 256
+	maxTinyLeafCallerValues = 16384
 	loopDepthBonusStep      = 20
 	maxLoopDepthBonus       = 60
 	thinWrapperMaxOps       = 10
@@ -542,9 +545,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				depth := loopDepth[bid]
 				for vi := range b.NumValues() {
 					v := caller.Value(b.ValueID(vi))
-					if inlinedTotal+len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit {
+					if inlinedTotal+len(sites) >= maxTinyLeafInlines || estValues >= maxTinyLeafCallerValues {
 						break
 					}
+					overNormalCap := inlinedTotal+len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit
 					if v.Op() == goir.OpCallIndirect {
 						sym, caps, matched := resolveIndirectClosureCall(caller, v)
 						if !matched {
@@ -552,6 +556,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						}
 						callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, calleeHasDefer, ok := resolveCallee(sym)
 						if !ok || crossPkg || isRuntimeHelper {
+							continue
+						}
+						if overNormalCap && (cost > tinyLeafMaxCost || callee.HasLoops() || calleeHasDefer) {
 							continue
 						}
 						if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
@@ -583,6 +590,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					}
 					callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, calleeHasDefer, ok := resolveCallee(v.SymName())
 					if !ok {
+						continue
+					}
+					if overNormalCap && (cost > tinyLeafMaxCost || callee.HasLoops() || calleeHasDefer) {
 						continue
 					}
 					if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
