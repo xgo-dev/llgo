@@ -368,7 +368,10 @@ func ResolveFlags(ctx context.Context, files []*parser.ParsedFile, opts FlagOpti
 	}
 
 	if len(rawPC) > 0 {
-		resolvePkgConfigList(ctx, resolver, rawPC, srcDir, &rawC, &rawLD, &bag)
+		// Match cmd/go (cmd/go/internal/work/exec.go): pkg-config --cflags feeds
+		// CPPFLAGS so both C and C++ compilations receive pkg-config flags
+		// without leaking C-only #cgo CFLAGS to C++.
+		resolvePkgConfigList(ctx, resolver, rawPC, srcDir, &rawCPP, &rawLD, &bag)
 	}
 	res.DarwinFrameworks = dedupSingleTokens(rawFW)
 	if isDarwin {
