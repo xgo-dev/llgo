@@ -76,8 +76,27 @@ func noWBRecLoop(n int) int {
 	return s
 }
 
+//go:yeswritebarrierrec // trailing comment accepted by gc
+func yesWBRecLoop(n int) int {
+	s := 0
+	for i := 0; i < n; i++ {
+		s += i
+	}
+	return s
+}
+
 //go:systemstack // trailing comment accepted by gc
 func sysStackLoop(n int) int {
+	s := 0
+	for i := 0; i < n; i++ {
+		s += i
+	}
+	return s
+}
+
+//go:nowritebarrier
+
+func detachedNoWBLoop(n int) int {
 	s := 0
 	for i := 0; i < n; i++ {
 		s += i
@@ -132,29 +151,62 @@ func normalLoop(n int) int {
 
 	sum := pkg.Summary()
 	for _, tc := range []struct {
-		sym  string
-		want bool
+		sym       string
+		noPreempt bool
+		noWB      bool
+		noWBRec   bool
+		yesWBRec  bool
 	}{
-		{"example.com/p.noSplitLoop", true},
-		{"example.com/p.noWBLoop", true},
-		{"example.com/p.noWBRecLoop", true},
-		{"example.com/p.sysStackLoop", true},
-		{"example.com/p.normalLoop", false},
+		{"example.com/p.noSplitLoop", true, false, false, false},
+		{"example.com/p.noWBLoop", true, true, false, false},
+		{"example.com/p.noWBRecLoop", true, true, true, false},
+		{"example.com/p.yesWBRecLoop", false, false, false, true},
+		{"example.com/p.sysStackLoop", true, false, false, false},
+		{"example.com/p.detachedNoWBLoop", false, false, false, false},
+		{"example.com/p.normalLoop", false, false, false, false},
 	} {
 		fn := pkg.Func(tc.sym)
 		if !fn.Valid() {
 			t.Fatalf("missing func %s", tc.sym)
 		}
-		if fn.SuppressLoopPreempt() != tc.want {
-			t.Errorf("%s: Func.SuppressLoopPreempt() = %v, want %v", tc.sym, fn.SuppressLoopPreempt(), tc.want)
+		if fn.SuppressLoopPreempt() != tc.noPreempt ||
+			fn.IsNoWriteBarrier() != tc.noWB ||
+			fn.IsNoWriteBarrierRec() != tc.noWBRec ||
+			fn.IsYesWriteBarrierRec() != tc.yesWBRec {
+			t.Errorf("%s: policy = (noPreempt=%v noWB=%v noWBRec=%v yesWBRec=%v), want (%v %v %v %v)",
+				tc.sym, fn.SuppressLoopPreempt(), fn.IsNoWriteBarrier(), fn.IsNoWriteBarrierRec(), fn.IsYesWriteBarrierRec(),
+				tc.noPreempt, tc.noWB, tc.noWBRec, tc.yesWBRec)
 		}
 		fs, ok := sum.Func(tc.sym)
 		if !ok {
 			t.Fatalf("missing FuncSummary %s", tc.sym)
 		}
-		if fs.SuppressLoopPreempt != tc.want {
-			t.Errorf("%s: FuncSummary.SuppressLoopPreempt = %v, want %v", tc.sym, fs.SuppressLoopPreempt, tc.want)
+		if fs.SuppressLoopPreempt != tc.noPreempt ||
+			fs.IsNoWriteBarrier != tc.noWB ||
+			fs.IsNoWriteBarrierRec != tc.noWBRec {
+			t.Errorf("%s: FuncSummary = (noPreempt=%v noWB=%v noWBRec=%v), want (%v %v %v)",
+				tc.sym, fs.SuppressLoopPreempt, fs.IsNoWriteBarrier, fs.IsNoWriteBarrierRec,
+				tc.noPreempt, tc.noWB, tc.noWBRec)
 		}
+	}
+
+	// Verify BuildPackage with nil Dirs auto-parses directives identically.
+	autoPkg, err := goir.BuildPackage(goir.BuildConfig{
+		GOOS:   spec.GOOS,
+		GOARCH: spec.GOARCH,
+		Scope:  directive.ScopeRuntime,
+	}, tpkg, fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatalf("BuildPackage(nil Dirs): %v", err)
+	}
+	if fn := autoPkg.Func("example.com/p.noWBRecLoop"); !fn.Valid() || !fn.IsNoWriteBarrier() || !fn.IsNoWriteBarrierRec() || !fn.SuppressLoopPreempt() {
+		t.Fatalf("BuildPackage(nil Dirs) lost //go:nowritebarrierrec policy on noWBRecLoop")
+	}
+	if fn := autoPkg.Func("example.com/p.yesWBRecLoop"); !fn.Valid() || !fn.IsYesWriteBarrierRec() || fn.SuppressLoopPreempt() {
+		t.Fatalf("BuildPackage(nil Dirs) wrong policy on yesWBRecLoop")
+	}
+	if fn := autoPkg.Func("example.com/p.sysStackLoop"); !fn.Valid() || !fn.SuppressLoopPreempt() {
+		t.Fatalf("BuildPackage(nil Dirs) lost //go:systemstack policy on sysStackLoop")
 	}
 
 	// Verify OpPreemptCheck sets LocalSuspend=true and runtime.newproc sets UsesGoSpawn in ComputeSummary.

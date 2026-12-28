@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
-	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/types"
@@ -518,6 +517,14 @@ func (b *pkgBuilder) indexDeclarations() {
 						if d.Recv != nil {
 							pol |= PolicyNoInterface
 						}
+					case directive.KindGoNoWriteBarrier:
+						pol |= PolicyNoWriteBarrier | PolicyNoLoopPreempt
+					case directive.KindGoNoWriteBarrierRec:
+						pol |= PolicyNoWriteBarrier | PolicyNoWriteBarrierRec | PolicyNoLoopPreempt
+					case directive.KindGoYesWriteBarrierRec:
+						pol |= PolicyYesWriteBarrierRec
+					case directive.KindGoSystemStack:
+						pol |= PolicyNoLoopPreempt
 					}
 				}
 				if obj := b.tpkg.Object(fn); obj != nil {
@@ -537,10 +544,6 @@ func (b *pkgBuilder) indexDeclarations() {
 						pol |= PolicyNoInterface
 					}
 				}
-				if hasNoPreemptComment(d.Doc) {
-					pol |= PolicyNoLoopPreempt
-				}
-				pol |= writeBarrierPolicyFromDoc(d.Doc)
 				if pol&PolicyExported != 0 {
 					b.hasCCallback = true
 				}
@@ -626,53 +629,6 @@ func (b *pkgBuilder) indexLocalNamedTypesNode(root ast.Node, funcSym string, see
 		}
 		return true
 	})
-}
-
-func hasNoPreemptComment(doc *ast.CommentGroup) bool {
-	if doc == nil {
-		return false
-	}
-	for _, c := range doc.List {
-		t := strings.TrimSpace(c.Text)
-		if !strings.HasPrefix(t, "//go:") {
-			continue
-		}
-		tok := t
-		if i := strings.IndexAny(t, " \t"); i >= 0 {
-			tok = t[:i]
-		}
-		switch tok {
-		case "//go:nowritebarrier", "//go:nowritebarrierrec", "//go:systemstack":
-			return true
-		}
-	}
-	return false
-}
-
-func writeBarrierPolicyFromDoc(doc *ast.CommentGroup) FuncPolicy {
-	if doc == nil {
-		return 0
-	}
-	var pol FuncPolicy
-	for _, c := range doc.List {
-		t := strings.TrimSpace(c.Text)
-		if !strings.HasPrefix(t, "//go:") {
-			continue
-		}
-		tok := t
-		if i := strings.IndexAny(t, " \t"); i >= 0 {
-			tok = t[:i]
-		}
-		switch tok {
-		case "//go:nowritebarrier":
-			pol |= PolicyNoWriteBarrier
-		case "//go:nowritebarrierrec":
-			pol |= PolicyNoWriteBarrier | PolicyNoWriteBarrierRec
-		case "//go:yeswritebarrierrec":
-			pol |= PolicyYesWriteBarrierRec
-		}
-	}
-	return pol
 }
 
 func isGenericFuncDecl(fn *gotypes.Func, decl *ast.FuncDecl) bool {

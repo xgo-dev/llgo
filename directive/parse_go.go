@@ -203,7 +203,9 @@ func parseGoDirective(
 		}
 		add(d)
 
-	case "noinline", "noescape", "nosplit", "nointerface", "uintptrescapes", "uintptrkeepalive":
+	case "noinline", "noescape", "nosplit", "nointerface",
+		"nowritebarrier", "nowritebarrierrec", "yeswritebarrierrec", "systemstack",
+		"uintptrescapes", "uintptrkeepalive":
 		var kind Kind
 		switch name {
 		case "noinline":
@@ -214,6 +216,14 @@ func parseGoDirective(
 			kind = KindGoNoSplit
 		case "nointerface":
 			kind = KindGoNoInterface
+		case "nowritebarrier":
+			kind = KindGoNoWriteBarrier
+		case "nowritebarrierrec":
+			kind = KindGoNoWriteBarrierRec
+		case "yeswritebarrierrec":
+			kind = KindGoYesWriteBarrierRec
+		case "systemstack":
+			kind = KindGoSystemStack
 		case "uintptrescapes":
 			kind = KindGoUintptrEscapes
 		case "uintptrkeepalive":
@@ -233,9 +243,9 @@ func parseGoDirective(
 			}
 			add(d)
 		} else if !isAttached && !inBody {
-			// Match Go's cmd/compile (e.g. GOROOT runtime/mfinal.go): a //go:noinline,
-			// //go:nosplit, //go:noescape, or //go:uintptrescapes comment separated
-			// from declarations by a blank line is ignored rather than rejected.
+			// Match Go's cmd/compile (e.g. GOROOT runtime/mfinal.go): a function
+			// pragma comment separated from declarations by a blank line is
+			// ignored rather than rejected.
 			return
 		} else {
 			bag.Add(diag.Diagnostic{

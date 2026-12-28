@@ -478,7 +478,7 @@ func runtimeHelper(p uintptr) {}
 		t.Fatalf("assets dirs = %+v", embDirs)
 	}
 	rtDirs := fd.ForNode(findDeclNode(t, file, "runtimeHelper"))
-	if len(rtDirs) != 4 || rtDirs[0].Kind != KindGoNoInline || rtDirs[1].Kind != KindGoNoEscape || rtDirs[2].Kind != KindGoNoSplit || rtDirs[3].Kind != KindGoUintptrEscapes {
+	if len(rtDirs) != 5 || rtDirs[0].Kind != KindGoNoInline || rtDirs[1].Kind != KindGoNoEscape || rtDirs[2].Kind != KindGoNoSplit || rtDirs[3].Kind != KindGoUintptrEscapes || rtDirs[4].Kind != KindGoNoWriteBarrierRec {
 		t.Fatalf("runtimeHelper dirs = %+v", rtDirs)
 	}
 

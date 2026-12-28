@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -358,20 +357,11 @@ func buildRuntimeOverlayAST(cfg overlay.Config) (*rtASTIndex, error) {
 					info.noSplit = true
 				case directive.KindGoNoInline:
 					info.noInline = true
+				case directive.KindGoNoWriteBarrier, directive.KindGoNoWriteBarrierRec:
+					info.noWB = true
 				case directive.KindGoLinkname:
 					if d.LinkTarget != "" && d.LinkOrigin == directive.LinkOriginGo {
 						info.lirSym = d.LinkTarget
-					}
-				}
-			}
-			if fn.Doc != nil {
-				for _, c := range fn.Doc.List {
-					txt := strings.TrimSpace(c.Text)
-					if i := strings.IndexAny(txt, " \t"); i >= 0 {
-						txt = txt[:i]
-					}
-					if txt == "//go:nowritebarrier" || txt == "//go:nowritebarrierrec" {
-						info.noWB = true
 					}
 				}
 			}
