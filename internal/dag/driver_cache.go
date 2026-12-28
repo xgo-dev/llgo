@@ -318,7 +318,7 @@ func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcNa
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	effDbg := effectiveBuildDebugInfoWithArtifact(spec, cfg, ldSpec, false)
 	h := sha256.New()
-	writeLenStr(h, "llgo-codegen-cfg-v9")
+	writeLenStr(h, "llgo-codegen-cfg-v10")
 	writeCompilerRevision(h)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)

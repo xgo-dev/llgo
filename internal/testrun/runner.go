@@ -272,6 +272,23 @@ func runSinglePackageTest(
 	buildCfg.Mode = build.ModeExe
 	buildCfg.OutputPath = outPath
 	buildCfg.LDFlags = withTestBinaryLDFlags(cfg.LDFlags)
+	cmdPkgs := make([]string, 0, 4)
+	addCmdPkg := func(p string) {
+		if p != "" && !slices.Contains(cmdPkgs, p) {
+			cmdPkgs = append(cmdPkgs, p)
+		}
+	}
+	addCmdPkg(tgt.pkgPath)
+	if tgt.internalNode != nil {
+		addCmdPkg(tgt.internalNode.PkgPath)
+	}
+	if tgt.externalNode != nil {
+		addCmdPkg(tgt.externalNode.PkgPath)
+	}
+	if len(testGraph.Roots) > 0 && testGraph.Roots[0] != nil {
+		addCmdPkg(testGraph.Roots[0].PkgPath)
+	}
+	buildCfg.CmdLinePkgs = cmdPkgs
 	if needCover {
 		buildCfg.Cover = true
 		buildCfg.CoverMode = string(covState.mode)

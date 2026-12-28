@@ -2,7 +2,6 @@ package dag
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -68,9 +67,13 @@ func (d *Driver) lowerPackageToCGU(
 		return nil, 0, 0, fmt.Errorf("dag: materialize goir %s: %w", pkgPath, err)
 	}
 	work := gpkg.Derive()
+	pkgGC, gcErr := resolvePkgGCFlags(cfg, prep, pkgPath)
+	if gcErr != nil {
+		return nil, 0, 0, gcErr
+	}
 	var readFn, readRuntimeFn func(string) (goir.Func, bool)
-	if br != nil {
-		readFn = br.read
+	if br != nil && !pkgGC.DisableInline {
+		readFn = wrapCrossPkgBodyReader(cfg, prep, pkgPath, pkgGC, br.read)
 		if cfg.OptLevel != build.OptO0 && pkgUsesRuntimeInlineHelpers(prep, pkgPath) {
 			readRuntimeFn = br.readRuntime
 		}
@@ -79,6 +82,7 @@ func (d *Driver) lowerPackageToCGU(
 		Target:          prep.spec,
 		ReadBody:        readFn,
 		ReadRuntimeBody: readRuntimeFn,
+		DisableInline:   pkgGC.DisableInline,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 4 opt %s: %w", pkgPath, err)
 	}
@@ -107,12 +111,8 @@ func (d *Driver) lowerPackageToCGU(
 		abiGoVersion = prep.goTC.Version
 	}
 	effDbg := effectiveBuildDebugInfo(prep.spec, cfg, prep.ldSpec, isIR)
-	satConv, scErr := resolvePkgSaturatingFloatToInt(cfg, prep, pkgPath)
-	if scErr != nil {
-		return nil, midDur, 0, scErr
-	}
 	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
-	lowerOpts.SaturatingFloatToInt = satConv
+	lowerOpts.SaturatingFloatToInt = pkgGC.SaturatingFloatToInt
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = cfg.OptLevel != build.OptO0 && pkgPath != "runtime"
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||
@@ -308,11 +308,15 @@ func (d *Driver) buildReachableCodegenActions(
 				if ref, hit := getCachedObjectRef(diskCache, pl.preObjKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
 					pl.goReady = []ArtifactRef{ref}
-					pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
+					if pPath != "runtime" {
+						pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
+					}
 				} else if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, pl.manifestKey, false, needPCLN); hit {
 					counters.cacheHitCnt.Add(int64(len(refs)))
 					pl.goReady = refs
-					pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
+					if pPath != "runtime" {
+						pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
+					}
 				} else {
 					releaseMid, aerr := midSem.Acquire(runCtx, estBytes)
 					if aerr != nil {
@@ -338,8 +342,10 @@ func (d *Driver) buildReachableCodegenActions(
 						maybeReclaimGiantPkgMemory(estBytes)
 					}
 
-					pl.needsRuntimeStartup = cguRequiresRuntimeStartup(cgu)
-					saveCGURuntimeReq(diskCache, pl.preObjKey, pl.needsRuntimeStartup)
+					if pPath != "runtime" {
+						pl.needsRuntimeStartup = cguRequiresRuntimeStartup(cgu)
+						saveCGURuntimeReq(diskCache, pl.preObjKey, pl.needsRuntimeStartup)
+					}
 					err = d.planPackageShards(cgu, pkgShardOpts, pl, diskCache, needPCLN, counters)
 					cgu = nil
 					releaseMid()
@@ -577,35 +583,6 @@ type bodyReader struct {
 	firstErr    error
 	read        func(sym string) (goir.Func, bool)
 	readRuntime func(sym string) (goir.Func, bool)
-}
-
-func pkgUsesRuntimeInlineHelpers(prep *preparedBuild, pkgPath string) bool {
-	if prep == nil || pkgPath == "" || pkgPath == "runtime" || prep.l2ByPkg["runtime"] == nil {
-		return false
-	}
-	switch pkgPath {
-	case "sync", "sync/atomic", "reflect", "internal/abi", "crypto/subtle", "internal/runtime/sys":
-		return true
-	}
-	if node := prep.nodeByPkg[pkgPath]; node != nil {
-		for _, imp := range node.Imports {
-			switch imp {
-			case "runtime", "internal/abi", "internal/runtime/sys":
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func runtimeInlineConfig(config [32]byte, rtL2Key [32]byte) [32]byte {
-	h := sha256.New()
-	h.Write([]byte("llgo-rt-inline-v1\x00"))
-	h.Write(config[:])
-	h.Write(rtL2Key[:])
-	var out [32]byte
-	h.Sum(out[:0])
-	return out
 }
 
 func (b *bodyReader) err() error {

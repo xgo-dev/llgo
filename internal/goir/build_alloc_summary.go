@@ -134,6 +134,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 	}
 
 	isLocalPtr := make([]bool, nVals)
+	mayBeNonLocal := make([]bool, nVals)
 	rootOf := make([]ssa.ValueID, nVals)
 	rootLoops := make([][]*ssa.Loop, nVals)
 	slotHoldsLocal := make([]bool, nVals)
@@ -141,6 +142,16 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 	allSlotsMayHoldLocal := false
 	allSlotsMayHoldLoopVal := false
 	anyLoopLocalAlloc := false
+
+	isNonLocalInput := func(a ssa.ValueID) bool {
+		if a == ssa.NoValue || int(a) >= nVals {
+			return false
+		}
+		if isLocalPtr[a] {
+			return mayBeNonLocal[a]
+		}
+		return f.Value(a).Op() != OpConstNil
+	}
 
 	mergeRoot := func(cur, add ssa.ValueID) ssa.ValueID {
 		if add == ssa.NoValue {
@@ -241,7 +252,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 	}
 
 	var users [][]ssa.ValueID
-	markLocal := func(vid, root ssa.ValueID) bool {
+	markLocal := func(vid, root ssa.ValueID, nonLocal bool) bool {
 		changed := false
 		if !isLocalPtr[vid] {
 			isLocalPtr[vid] = true
@@ -250,6 +261,10 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 		nr := mergeRoot(rootOf[vid], root)
 		if nr != rootOf[vid] {
 			rootOf[vid] = nr
+			changed = true
+		}
+		if nonLocal && !mayBeNonLocal[vid] {
+			mayBeNonLocal[vid] = true
 			changed = true
 		}
 		return changed
@@ -304,7 +319,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 				case OpLoad:
 					ptr := v.ArgID(0)
 					if isLocalPtr[ptr] && v.Type().HasPointers() && slotMayHoldLocal(rootOf[ptr]) {
-						if markLocal(vid, multiRoot) {
+						if markLocal(vid, multiRoot, true) {
 							changed = true
 						}
 					}
@@ -312,7 +327,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 					if v.NumArgs() >= 2 && isLocalPtr[v.ArgID(1)] {
 						dst := v.ArgID(0)
 						val := v.ArgID(1)
-						if !isLocalPtr[dst] {
+						if !isLocalPtr[dst] || mayBeNonLocal[dst] {
 							return true, true
 						}
 						if loopEscapesToStoreDst(val, dst) {
@@ -327,7 +342,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 					if v.NumArgs() >= 2 && isLocalPtr[v.ArgID(1)] && slotMayHoldLocal(rootOf[v.ArgID(1)]) {
 						dst := v.ArgID(0)
 						src := v.ArgID(1)
-						if !isLocalPtr[dst] {
+						if !isLocalPtr[dst] || mayBeNonLocal[dst] {
 							return true, true
 						}
 						srcRoot := rootOf[src]
@@ -349,7 +364,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 							mayPromote = true
 						}
 					}
-					if markLocal(vid, rootOf[v.ArgID(0)]) {
+					if markLocal(vid, rootOf[v.ArgID(0)], mayBeNonLocal[v.ArgID(0)]) {
 						changed = true
 					}
 				case OpSliceMake:
@@ -362,7 +377,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 							mayPromote = true
 						}
 					}
-					if markLocal(vid, rootOf[v.ArgID(0)]) {
+					if markLocal(vid, rootOf[v.ArgID(0)], mayBeNonLocal[v.ArgID(0)]) {
 						changed = true
 					}
 				case OpConvert:
@@ -374,7 +389,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 							mayPromote = true
 						}
 					} else if v.Type().HasPointers() {
-						if markLocal(vid, rootOf[v.ArgID(0)]) {
+						if markLocal(vid, rootOf[v.ArgID(0)], mayBeNonLocal[v.ArgID(0)]) {
 							changed = true
 						}
 					} else {
@@ -383,28 +398,41 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 				case OpPhi:
 					if !v.IsMemory() {
 						r := ssa.NoValue
+						nonLocal := false
 						for k := range v.NumArgs() {
 							a := v.ArgID(k)
+							if a == vid {
+								continue
+							}
 							if isLocalPtr[a] {
 								if loopEscapesToHeader(a, bid) {
 									return true, true
 								}
 								r = mergeRoot(r, rootOf[a])
+								if mayBeNonLocal[a] {
+									nonLocal = true
+								}
+							} else if isNonLocalInput(a) {
+								nonLocal = true
 							}
 						}
-						if markLocal(vid, r) {
+						if markLocal(vid, r, nonLocal) {
 							changed = true
 						}
 					}
 				case OpMakeTuple:
 					r := ssa.NoValue
+					nonLocal := false
 					for k := range v.NumArgs() {
 						a := v.ArgID(k)
 						if isLocalPtr[a] {
 							r = mergeRoot(r, rootOf[a])
+							if mayBeNonLocal[a] {
+								nonLocal = true
+							}
 						}
 					}
-					if markLocal(vid, r) {
+					if markLocal(vid, r, nonLocal) {
 						changed = true
 					}
 				case OpSelectN:
@@ -416,7 +444,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 					case OpMakeTuple:
 						idx := int(v.AuxInt())
 						if idx >= 0 && idx < src.NumArgs() && isLocalPtr[src.ArgID(idx)] {
-							if markLocal(vid, rootOf[src.ArgID(idx)]) {
+							if markLocal(vid, rootOf[src.ArgID(idx)], mayBeNonLocal[src.ArgID(idx)]) {
 								changed = true
 							}
 						}
@@ -436,19 +464,29 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 							}
 							r := ssa.NoValue
 							hit := false
+							nonLocal := false
 							for k := range src.NumArgs() {
-								if k < 64 && mask&(1<<k) != 0 && isLocalPtr[src.ArgID(k)] {
+								if k >= 64 || mask&(1<<k) == 0 {
+									continue
+								}
+								a := src.ArgID(k)
+								if isLocalPtr[a] {
 									hit = true
-									r = mergeRoot(r, rootOf[src.ArgID(k)])
+									r = mergeRoot(r, rootOf[a])
+									if mayBeNonLocal[a] {
+										nonLocal = true
+									}
+								} else if isNonLocalInput(a) {
+									nonLocal = true
 								}
 							}
-							if hit && markLocal(vid, r) {
+							if hit && markLocal(vid, r, nonLocal) {
 								changed = true
 							}
 						}
 					default:
 						if v.Type().HasPointers() {
-							if markLocal(vid, rootOf[src.ID()]) {
+							if markLocal(vid, rootOf[src.ID()], mayBeNonLocal[src.ID()]) {
 								changed = true
 							}
 						}
@@ -474,9 +512,13 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 					}
 					retRoot := ssa.NoValue
 					retAliases := false
+					retNonLocal := false
 					for k := range v.NumArgs() {
 						a := v.ArgID(k)
 						if !isLocalPtr[a] {
+							if k < 64 && ce.RetAliasParamMask&(1<<k) != 0 && isNonLocalInput(a) {
+								retNonLocal = true
+							}
 							continue
 						}
 						if k >= 64 || ce.NoEscapeParamMask&(1<<k) == 0 {
@@ -486,9 +528,12 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 						if ce.RetAliasParamMask&(1<<k) != 0 {
 							retAliases = true
 							retRoot = mergeRoot(retRoot, rootOf[a])
+							if mayBeNonLocal[a] {
+								retNonLocal = true
+							}
 						}
 					}
-					if retAliases && markLocal(vid, retRoot) {
+					if retAliases && markLocal(vid, retRoot, retNonLocal) {
 						changed = true
 					}
 				case OpIntrinsic:
@@ -497,7 +542,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 						continue
 					}
 					if (name == "unsafe.String" || name == "unsafe.Slice") && v.NumArgs() > 0 && isLocalPtr[v.ArgID(0)] {
-						if markLocal(vid, rootOf[v.ArgID(0)]) {
+						if markLocal(vid, rootOf[v.ArgID(0)], mayBeNonLocal[v.ArgID(0)]) {
 							changed = true
 						}
 						continue

@@ -112,6 +112,7 @@ type Config struct {
 	GCProfile            string // precise | linear | tiny | nogc (bdwgc, arena not yet implemented)
 	BuildTags            []string
 	GCFlags              []string          // Per-package Go compiler flags (e.g. "-d=converthash=qy", "all=-d=converthash=qy")
+	CmdLinePkgs          []string          // Explicit command-line target packages for unscoped -gcflags (e.g. packages under test)
 	LDFlags              []string          // Linker flags (e.g. "-X example.com/pkg.Version=1.0")
 	PCLNMode             PCLNMode          // PCLN metadata mode: embedded (default) | external | none
 	PCLNLoad             PCLNLoadPolicy    // Wasm external PCLN loading policy: lazy (default) | required | background | none

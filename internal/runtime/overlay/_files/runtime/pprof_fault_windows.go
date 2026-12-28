@@ -19,14 +19,46 @@ const (
 func winReadProcessMemory(proc uintptr, addr uintptr, buf unsafe.Pointer, size uintptr, read *uintptr) int32
 
 //go:nosplit
+func winProfReadBytes(proc, addr uintptr, dst unsafe.Pointer, size uintptr) bool {
+	if addr == 0 || dst == nil || size == 0 {
+		return false
+	}
+	var read uintptr
+	return winReadProcessMemory(proc, addr, dst, size, &read) != 0 && read == size
+}
+
+//go:nosplit
+func winProfValidateRange(proc, lo, size uintptr) bool {
+	if lo == 0 || size == 0 || size > winProfMaxFPStride {
+		return false
+	}
+	hi := lo + size
+	if hi <= lo {
+		return false
+	}
+	var probe byte
+	addr := lo
+	for {
+		if !winProfReadBytes(proc, addr, unsafe.Pointer(&probe), 1) {
+			return false
+		}
+		nextPage := (addr &^ uintptr(4095)) + 4096
+		if nextPage <= addr || nextPage >= hi {
+			break
+		}
+		addr = nextPage
+	}
+	return winProfReadBytes(proc, hi-1, unsafe.Pointer(&probe), 1)
+}
+
+//go:nosplit
 func winProfReadUintptr(proc, addr uintptr) (uintptr, bool) {
 	wordSz := unsafe.Sizeof(uintptr(0))
 	if addr == 0 || (addr&(wordSz-1)) != 0 {
 		return 0, false
 	}
 	var word uintptr
-	var read uintptr
-	if winReadProcessMemory(proc, addr, unsafe.Pointer(&word), wordSz, &read) == 0 || read != wordSz {
+	if !winProfReadBytes(proc, addr, unsafe.Pointer(&word), wordSz) {
 		return 0, false
 	}
 	return word, true

@@ -3,6 +3,7 @@ package build
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -12,8 +13,17 @@ type GCFlagsPkgTarget struct {
 	ImportPath string
 	Dir        string
 	WorkDir    string
+	IsCmdLine  bool
 	IsMain     bool
 	IsStd      bool
+}
+
+// GCFlagsPkgOptions captures the resolved per-package compiler flags from
+// `-gcflags` after applying Go's last-matching-entry-replaces-earlier rule.
+type GCFlagsPkgOptions struct {
+	SaturatingFloatToInt bool
+	DisableInline        bool
+	DisableOpt           bool
 }
 
 type bisectCond struct {
@@ -27,85 +37,125 @@ type parsedBisect struct {
 	list   []bisectCond
 }
 
-// ValidateGCFlags validates `-lang` and `-d=converthash=<pattern>` settings
-// across all `-gcflags` entries so malformed or unsupported selective bisect
-// patterns are diagnosed explicitly instead of being silently disabled.
+type gcFlagsTokenState struct {
+	nCount             int
+	lCount             int
+	hasConverthash     bool
+	converthashPattern string
+	converthashBisect  parsedBisect
+}
+
+// ValidateGCFlags validates `-lang`, flag-list quoting, and `-d=converthash`
+// bisect pattern syntax across all `-gcflags` entries. Unsupported selective
+// bisect patterns are only diagnosed when they actually take effect on a
+// compiled package during ResolveGCFlagsPkg / ResolveGCFlagsConverthash.
 func ValidateGCFlags(entries []string) error {
 	if _, err := ParseGCFlagsLang(entries); err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		_, payload, ok := splitGCFlagsEntry(entry)
-		if !ok {
-			continue
-		}
+		_, payload := splitGCFlagsEntry(entry)
 		tokens, err := SplitFlagString(payload)
 		if err != nil {
 			return fmt.Errorf("build: invalid -gcflags %q: %w", entry, err)
 		}
-		if _, err := parseTokensConverthash(tokens); err != nil {
+		if _, err := parseTokensPkgState(tokens); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// ResolveGCFlagsConverthash resolves whether `-d=converthash=<pattern>` enables
-// saturating float-to-integer lowering for target. Following Go's `-gcflags`
-// precedence, the LAST matching `-gcflags` entry replaces earlier matching
-// entries for that package (for example, a later `-gcflags=-l` overrides an
-// earlier `-gcflags=-d=converthash=qy` for the main package).
-func ResolveGCFlagsConverthash(entries []string, target GCFlagsPkgTarget) (bool, error) {
-	enabled := false
+// ResolveGCFlagsPkg resolves per-package `-gcflags` options for target.
+// Following Go's `-gcflags` precedence, the LAST matching `-gcflags` entry
+// (including an explicit empty `-gcflags=` or `-gcflags=pat=`) replaces earlier
+// matching entries for that package. Unsupported selective `-d=converthash`
+// patterns are rejected only when the winning entry is selective.
+func ResolveGCFlagsPkg(entries []string, target GCFlagsPkgTarget) (GCFlagsPkgOptions, error) {
+	var (
+		opts           GCFlagsPkgOptions
+		hasConverthash bool
+		winPattern     string
+		winBisect      parsedBisect
+	)
 	for _, entry := range entries {
-		pattern, payload, ok := splitGCFlagsEntry(entry)
-		if !ok {
-			continue
-		}
+		pattern, payload := splitGCFlagsEntry(entry)
 		if !gcFlagsPatternMatches(pattern, target) {
 			continue
 		}
 		tokens, err := SplitFlagString(payload)
 		if err != nil {
-			return false, fmt.Errorf("build: invalid -gcflags %q: %w", entry, err)
+			return GCFlagsPkgOptions{}, fmt.Errorf("build: invalid -gcflags %q: %w", entry, err)
 		}
-		curEnabled, err := parseTokensConverthash(tokens)
+		st, err := parseTokensPkgState(tokens)
 		if err != nil {
-			return false, err
+			return GCFlagsPkgOptions{}, err
 		}
-		enabled = curEnabled
+		opts.DisableInline = st.lCount == 1
+		opts.DisableOpt = st.nCount != 0
+		hasConverthash = st.hasConverthash
+		winPattern = st.converthashPattern
+		winBisect = st.converthashBisect
 	}
-	return enabled, nil
+	if hasConverthash {
+		allTrue, allFalse := classifyBisectAll(winBisect)
+		switch {
+		case allTrue:
+			opts.SaturatingFloatToInt = true
+		case allFalse:
+			opts.SaturatingFloatToInt = false
+		default:
+			pkgLabel := target.ImportPath
+			if pkgLabel == "" {
+				pkgLabel = "main"
+			}
+			return GCFlagsPkgOptions{}, fmt.Errorf("build: selective -gcflags -d=converthash=%q is not supported for package %s; use a global bisect pattern such as qy or qn", winPattern, pkgLabel)
+		}
+	}
+	return opts, nil
+}
+
+// ResolveGCFlagsConverthash resolves whether `-d=converthash=<pattern>` enables
+// saturating float-to-integer lowering for target.
+func ResolveGCFlagsConverthash(entries []string, target GCFlagsPkgTarget) (bool, error) {
+	opts, err := ResolveGCFlagsPkg(entries, target)
+	if err != nil {
+		return false, err
+	}
+	return opts.SaturatingFloatToInt, nil
 }
 
 // ParseGCFlagsConverthash is a convenience helper resolving `-d=converthash`
-// for the main package (returning false on invalid/selective patterns).
+// for the command-line main package (returning false on invalid/selective patterns).
 func ParseGCFlagsConverthash(entries []string) bool {
-	ok, err := ResolveGCFlagsConverthash(entries, GCFlagsPkgTarget{IsMain: true})
+	ok, err := ResolveGCFlagsConverthash(entries, GCFlagsPkgTarget{IsCmdLine: true, IsMain: true})
 	if err != nil {
 		return false
 	}
 	return ok
 }
 
-func splitGCFlagsEntry(entry string) (pattern, payload string, ok bool) {
+func splitGCFlagsEntry(entry string) (pattern, payload string) {
 	s := strings.TrimSpace(entry)
 	if s == "" {
-		return "", "", false
+		return "", ""
 	}
 	if eq := strings.IndexByte(s, '='); eq > 0 && !strings.HasPrefix(s, "-") {
 		prefix := s[:eq]
 		if !strings.ContainsAny(prefix, " \t") {
-			return prefix, strings.TrimSpace(s[eq+1:]), true
+			return prefix, strings.TrimSpace(s[eq+1:])
 		}
 	}
-	return "", s, true
+	return "", s
 }
 
 func gcFlagsPatternMatches(pattern string, target GCFlagsPkgTarget) bool {
 	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return target.IsCmdLine || target.IsMain
+	}
 	switch pattern {
-	case "", ".", "main":
+	case "main":
 		return target.IsMain || target.ImportPath == "main"
 	case "all", "...":
 		return true
@@ -113,37 +163,56 @@ func gcFlagsPatternMatches(pattern string, target GCFlagsPkgTarget) bool {
 		return target.IsStd
 	case "cmd":
 		return target.ImportPath == "cmd" || strings.HasPrefix(target.ImportPath, "cmd/")
-	case "./...":
-		if target.IsMain {
-			return true
-		}
-		if target.Dir != "" && target.WorkDir != "" {
-			rel, err := filepath.Rel(filepath.Clean(target.WorkDir), filepath.Clean(target.Dir))
-			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return true
-			}
-		}
+	}
+	normPat := filepath.ToSlash(pattern)
+	if normPat == "." || normPat == ".." || strings.HasPrefix(normPat, "./") || strings.HasPrefix(normPat, "../") {
+		return matchRelDirPattern(normPat, target.Dir, target.WorkDir)
+	}
+	return matchDotPattern(normPat, target.ImportPath)
+}
+
+func matchRelDirPattern(normPat, pkgDir, workDir string) bool {
+	if pkgDir == "" || workDir == "" {
 		return false
 	}
-	if strings.HasPrefix(pattern, "./") {
-		if target.Dir != "" && target.WorkDir != "" {
-			wantDir := filepath.Clean(filepath.Join(target.WorkDir, filepath.FromSlash(pattern)))
-			if strings.HasSuffix(pattern, "/...") {
-				base := filepath.Clean(filepath.Join(target.WorkDir, filepath.FromSlash(strings.TrimSuffix(pattern, "/..."))))
-				rel, err := filepath.Rel(base, filepath.Clean(target.Dir))
-				return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-			}
-			return filepath.Clean(target.Dir) == wantDir
-		}
+	cleanPkg := filepath.Clean(pkgDir)
+	cleanWork := filepath.Clean(workDir)
+	if !strings.Contains(normPat, "...") {
+		wantDir := filepath.Clean(filepath.Join(cleanWork, filepath.FromSlash(normPat)))
+		return cleanPkg == wantDir
+	}
+	anchor := cleanWork
+	rest := normPat
+	for strings.HasPrefix(rest, "../") {
+		anchor = filepath.Dir(anchor)
+		rest = strings.TrimPrefix(rest, "../")
+	}
+	rest = strings.TrimPrefix(rest, "./")
+	rel, err := filepath.Rel(anchor, cleanPkg)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == "." {
+		relSlash = ""
+	}
+	if rest == "..." {
+		return true
+	}
+	return matchDotPattern(rest, relSlash)
+}
+
+func matchDotPattern(pattern, s string) bool {
+	if !strings.Contains(pattern, "...") {
+		return pattern == s
+	}
+	if matchWildcardDots(pattern, s) {
+		return true
 	}
 	if strings.HasSuffix(pattern, "/...") {
-		prefix := strings.TrimSuffix(pattern, "/...")
-		return target.ImportPath == prefix || strings.HasPrefix(target.ImportPath, prefix+"/")
+		return matchWildcardDots(strings.TrimSuffix(pattern, "/..."), s)
 	}
-	if strings.Contains(pattern, "...") {
-		return matchWildcardDots(pattern, target.ImportPath)
-	}
-	return target.ImportPath == pattern
+	return false
 }
 
 func matchWildcardDots(pattern, s string) bool {
@@ -165,8 +234,24 @@ func matchWildcardDots(pattern, s string) bool {
 	return strings.HasSuffix(rem, parts[len(parts)-1])
 }
 
-func parseTokensConverthash(tokens []string) (bool, error) {
-	enabled := false
+func applyGCFlagsCount(cur int, val string, hasEq bool) int {
+	if !hasEq {
+		return cur + 1
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+		return n
+	}
+	if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil {
+		if b {
+			return cur + 1
+		}
+		return 0
+	}
+	return cur
+}
+
+func parseTokensPkgState(tokens []string) (gcFlagsTokenState, error) {
+	var st gcFlagsTokenState
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 		if !strings.HasPrefix(tok, "-") || tok == "-" {
@@ -175,7 +260,15 @@ func parseTokensConverthash(tokens []string) (bool, error) {
 		trimmed := strings.TrimPrefix(tok, "-")
 		trimmed = strings.TrimPrefix(trimmed, "-")
 		name, val, hasEq := strings.Cut(trimmed, "=")
-		if name != "d" {
+		switch name {
+		case "N":
+			st.nCount = applyGCFlagsCount(st.nCount, val, hasEq)
+			continue
+		case "l":
+			st.lCount = applyGCFlagsCount(st.lCount, val, hasEq)
+			continue
+		case "d":
+		default:
 			continue
 		}
 		if !hasEq {
@@ -193,36 +286,23 @@ func parseTokensConverthash(tokens []string) (bool, error) {
 			if !ok {
 				v = "1"
 			}
-			en, err := evalGlobalBisectPattern(strings.TrimSpace(v))
-			if err != nil {
-				return false, err
+			pat := strings.TrimSpace(v)
+			if pat == "" {
+				st.hasConverthash = false
+				st.converthashPattern = ""
+				st.converthashBisect = parsedBisect{}
+				continue
 			}
-			enabled = en
+			pb, err := parseBisectPattern(pat)
+			if err != nil {
+				return gcFlagsTokenState{}, err
+			}
+			st.hasConverthash = true
+			st.converthashPattern = pat
+			st.converthashBisect = pb
 		}
 	}
-	return enabled, nil
-}
-
-// evalGlobalBisectPattern parses Go's internal/bisect pattern grammar and
-// classifies whether the pattern enables every hash (true), disables every hash
-// (false), or is selective/invalid (error).
-func evalGlobalBisectPattern(pattern string) (bool, error) {
-	if pattern == "" {
-		// Empty pattern disables hash override (matches cmd/compile default).
-		return false, nil
-	}
-	pb, err := parseBisectPattern(pattern)
-	if err != nil {
-		return false, err
-	}
-	allTrue, allFalse := classifyBisectAll(pb)
-	if allTrue {
-		return true, nil
-	}
-	if allFalse {
-		return false, nil
-	}
-	return false, fmt.Errorf("build: selective -gcflags -d=converthash=%q is not supported; use a global bisect pattern such as qy or qn", pattern)
+	return st, nil
 }
 
 func parseBisectPattern(pattern string) (parsedBisect, error) {
@@ -331,11 +411,9 @@ func classifyBisectAll(pb parsedBisect) (allTrue, allFalse bool) {
 		}
 		for i := len(pb.list) - 1; i >= 0; i-- {
 			c := pb.list[i]
-			// Incompatible with known bits: skip condition.
 			if (knownMask & c.mask & (knownBits ^ c.bits)) != 0 {
 				continue
 			}
-			// Fully satisfied by known bits: decisive for this entire subtree.
 			if (knownMask & c.mask) == c.mask {
 				if c.result == pb.enable {
 					seenTrue = true
@@ -344,14 +422,12 @@ func classifyBisectAll(pb parsedBisect) (allTrue, allFalse bool) {
 				}
 				return
 			}
-			// Split on the lowest undecided bit required by this highest-priority condition.
 			undecided := c.mask &^ knownMask
 			bit := undecided & -undecided
 			walk(knownMask|bit, knownBits)
 			walk(knownMask|bit, knownBits|bit)
 			return
 		}
-		// No condition matched: default matchResult is false.
 		if !pb.enable {
 			seenTrue = true
 		} else {

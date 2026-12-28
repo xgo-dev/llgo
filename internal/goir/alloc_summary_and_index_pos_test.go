@@ -105,12 +105,23 @@ func ptrPhiAmbiguousStore(choose bool) *int {
 	return p
 }
 
+func mixedLocalNonLocalPhi(dst **int, b bool) {
+	var tmp *int
+	if b {
+		dst = &tmp
+	}
+	x := 3
+	*dst = &x
+}
+
 func main() {
 	_ = escapeRet()
 	_ = oversizedLocal()
 	_ = stackOnly()
 	_ = loopCarriedAddr()
 	_ = ptrPhiAmbiguousStore(false)
+	var out *int
+	mixedLocalNonLocalPhi(&out, false)
 }
 `
 	pkg := buildTestGoIRPkg(t, "main", src)
@@ -125,6 +136,7 @@ func main() {
 		"main.oversizedLocal",
 		"main.loopCarriedAddr",
 		"main.ptrPhiAmbiguousStore",
+		"main.mixedLocalNonLocalPhi",
 	} {
 		fs, ok := bySym[sym]
 		if !ok {

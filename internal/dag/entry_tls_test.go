@@ -116,6 +116,48 @@ func TestCGURuntimeStartupDefenseInDepth(t *testing.T) {
 		t.Fatal("runtime.gcAllocNoScan must force runtime startup")
 	}
 
+	// Unreferenced discardable RTTI helper (e.g. rtti.hash.str calling
+	// runtime.strhash) must NOT force runtime startup, while a referenced RTTI
+	// descriptor reaching rtti.hash.str MUST force runtime startup.
+	makeRTTICGU := func(refFromMain bool) *lir.CGU {
+		cgu := lir.NewCGU("main", 8)
+		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+		cgu.Globals = append(cgu.Globals,
+			lir.Global{
+				Sym:     "rtti.hashval.str",
+				TypeID:  ptrT,
+				Linkage: lir.LinkOnceODR,
+				Relocs:  []lir.Reloc{{Offset: 0, Sym: "rtti.hash.str"}},
+			},
+			lir.Global{
+				Sym:     "rtti.type.string",
+				TypeID:  ptrT,
+				Linkage: lir.LinkOnceODR,
+				Relocs:  []lir.Reloc{{Offset: 0, Sym: "rtti.hashval.str"}},
+			},
+		)
+		hashFn := cgu.AddFunc(lir.FuncSpec{Sym: "rtti.hash.str", Sig: lir.FuncSig{CallConv: lir.CCGo}, Linkage: lir.LinkOnceODR})
+		hb := hashFn.NewBlock()
+		hb.AddValue(lir.OpCall, voidT, 0, "runtime.strhash")
+		hb.Set(lir.BlockRet, nil, nil)
+
+		mainFn := cgu.AddFunc(lir.FuncSpec{Sym: "main.main", Sig: lir.FuncSig{CallConv: lir.CCGo}})
+		mb := mainFn.NewBlock()
+		mb.AddValue(lir.OpCall, voidT, 0, "runtime.printstring")
+		if refFromMain {
+			mb.AddValue(lir.OpSymAddr, ptrT, 0, "rtti.type.string")
+		}
+		mb.Set(lir.BlockRet, nil, nil)
+		return cgu
+	}
+	if cguRequiresRuntimeStartup(makeRTTICGU(false)) {
+		t.Fatal("unreferenced rtti.hash.str must not force runtime startup")
+	}
+	if !cguRequiresRuntimeStartup(makeRTTICGU(true)) {
+		t.Fatal("reachable rtti.hash.str via rtti.type.string must force runtime startup")
+	}
+
 	zeroSum := &goir.RawSummary{
 		PkgPath: "main",
 		Reach:   &goir.ReachSummary{InitPure: true},
@@ -186,13 +228,28 @@ func TestPerPackageConverthashCacheKeyAndScoping(t *testing.T) {
 		t.Fatal("main-only -gcflags=-d=converthash=qy must not bleed into example.com/lib")
 	}
 
-	// A later matching -gcflags=-l replaces earlier -gcflags=-d=converthash=qy.
+	// A later matching -gcflags=-l replaces earlier -gcflags=-d=converthash=qy
+	// (matching plain -l, not converthash=qy), and an explicit empty -gcflags=
+	// clears both back to plain.
 	cfgOverridden := build.Config{OptLevel: build.OptO2, GCFlags: []string{"-d=converthash=qy", "-l"}}
+	cfgOnlyL := build.Config{OptLevel: build.OptO2, GCFlags: []string{"-l"}}
+	cfgCleared := build.Config{OptLevel: build.OptO2, GCFlags: []string{"-d=converthash=qy", ""}}
 	mainOverridden, err := computePkgCodegenConfig(baseCfg, cfgOverridden, prep, "main")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mainOverridden != mainPlain {
-		t.Fatal("later matching -gcflags=-l must override earlier -gcflags=-d=converthash=qy")
+	mainOnlyL, err := computePkgCodegenConfig(baseCfg, cfgOnlyL, prep, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainCleared, err := computePkgCodegenConfig(baseCfg, cfgCleared, prep, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mainOverridden != mainOnlyL {
+		t.Fatal("later matching -gcflags=-l must replace earlier -gcflags=-d=converthash=qy")
+	}
+	if mainCleared != mainPlain {
+		t.Fatal("explicit empty -gcflags= must clear earlier -gcflags=-d=converthash=qy back to plain")
 	}
 }
