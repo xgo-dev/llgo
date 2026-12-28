@@ -155,11 +155,19 @@ func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int
 	seen := 0
 	count := 0
 	ptrSz := unsafe.Sizeof(uintptr(0))
-	for step := 0; step < 4096 && count < maxFrames; step++ {
+	maxSteps := skip + maxFrames + 16
+	if maxSteps < 4096 {
+		maxSteps = 4096
+	}
+	if maxSteps > 16448 {
+		maxSteps = 16448
+	}
+	for step := 0; step < maxSteps && count < maxFrames; step++ {
 		pc := uintptr(ctx.rip)
 		if pc == 0 {
 			break
 		}
+		prevRSP := ctx.rsp
 		var imageBase uintptr
 		fn := winRtlLookupFunctionEntry(pc, &imageBase, nil)
 		var entry uintptr
@@ -190,6 +198,9 @@ func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int
 		var handlerData unsafe.Pointer
 		var establisher uintptr
 		winRtlVirtualUnwind(winUnwFlagNHandler, imageBase, pc, fn, ctx, &handlerData, &establisher, nil)
+		if ctx.rsp < prevRSP || (ctx.rsp == prevRSP && uintptr(ctx.rip) == pc) {
+			break
+		}
 	}
 	winReleaseContext(slot, page)
 	return count
