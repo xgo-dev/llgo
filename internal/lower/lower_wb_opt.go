@@ -260,7 +260,7 @@ func (fl *funcLowerer) isPureNoSafepointBeforeWB(w goir.Value) bool {
 //  4. In pkg.init b0 (before the first call/safepoint), elide write barriers
 //     when storing static/nil values into still-unwritten package globals.
 func (fl *funcLowerer) planBlockFreshAllocWBs(bid ssa.BlockID, gb goir.Block) {
-	if !fl.pl.opts.GCCaps.NeedsWriteBarrier || fl.goFn.IsNoWriteBarrier() {
+	if !fl.pl.opts.GCCaps.NeedsWriteBarrier || fl.suppressWriteBarrier() {
 		return
 	}
 	nVals := gb.NumValues()

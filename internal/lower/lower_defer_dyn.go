@@ -127,7 +127,7 @@ func (fl *funcLowerer) deferRecLayout(idx int) (argOffs []int64, totalSize int64
 func (fl *funcLowerer) emitPtrFieldStoreWithBarrier(blk ssa.BlockID, dstPtr, ptrVal ssa.ValueID) {
 	if fl.pl.opts.GCCaps.NeedsWriteBarrier &&
 		!fl.noWBSet[dstPtr] && !fl.stackAllocSet[dstPtr] &&
-		!fl.goFn.IsNoWriteBarrier() {
+		!fl.suppressWriteBarrier() {
 		wb := fl.lirFn.AddValue(blk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrier", dstPtr, ptrVal)
 		fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
 	}

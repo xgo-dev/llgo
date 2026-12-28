@@ -70,19 +70,39 @@ func (pl *pkgLowerer) lowerNativeDefinedFunc(fn goir.Func, esc ipa.EscapeSummary
 		vis = lir.VisDefault
 		extraAttr |= lir.AttrNoInline
 	}
-	// Never skip the C-to-Go runtime guard for user packages (even when marked
-	// //go:nosplit or //llgo:nonblocking): only compiler-owned runtime wrappers
-	// or freestanding/Wasm/non-shadow-GC targets omit the entry guard.
+	// Scenario 1 (Exported C-ABI: //export, //go:linkname ... C.* with body,
+	// //llgo:cdecl defined func):
+	//   - Always keeps C-to-Go runtime entry/exit/unwind guards for user
+	//     packages (even when marked //go:nosplit or //llgo:nonblocking),
+	//     because external C callers (including c-archive/c-shared ctors or
+	//     unattached threads) may invoke exported C symbols before Go main or
+	//     directly from Go code.
+	//   - Passes expectInC=0 to runtime.cgocallbackEnter so direct Go calls to
+	//     an exported C-ABI function (m.cState == mCStateGo) remain legal.
+	// Only compiler-owned runtime wrappers or freestanding/non-shadow-GC
+	// targets omit the entry guard.
 	noGuard := pl.opts.Target.IsFreestanding() || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"
-	if err := pl.emitCToGoWrapper(cSym, implSym, &fn, fn.Sig(), fn.Sig().CallConv(), linkage, vis, extraAttr, noGuard); err != nil {
+	if err := pl.emitCToGoWrapper(cSym, implSym, &fn, fn.Sig(), fn.Sig().CallConv(), linkage, vis, extraAttr, noGuard, false, false); err != nil {
 		return -1, nil, fmt.Errorf("lower %s C export wrapper: %w", cSym, err)
 	}
 	return implIdx, meta, nil
 }
 
-// internCCallbackTrampoline returns the symbol of a deduplicated C-callable
-// trampoline wrapping Go-ABI function targetSym with calling convention cc
-// (cdecl or stdcall) and runtime C-to-Go entry/exit/unwind guards.
+// pendingCCallbackTrampoline records a Scenario-2 internal Go->C callback
+// trampoline ($ctram.cdecl / $ctram.stdcall) whose body is synthesized after
+// all package functions have finalized post-shadow LIR so pure-leaf zero-guard
+// classification inspects the exact lowered callee graph.
+type pendingCCallbackTrampoline struct {
+	wrapSym   string
+	targetSym string
+	goSigType goir.Type
+	cc        directive.CallConv
+}
+
+// internCCallbackTrampoline reserves and returns the symbol of a deduplicated
+// Scenario-2 C-callable trampoline wrapping Go-ABI function targetSym with
+// calling convention cc (cdecl or stdcall). Emission is deferred to
+// emitPendingCCallbackTrampolines after package function lowering completes.
 func (pl *pkgLowerer) internCCallbackTrampoline(targetSym string, goSigType goir.Type, cc directive.CallConv) (string, error) {
 	key := fmt.Sprintf("%s\x00%d\x00%d", targetSym, cc, goSigType.ID())
 	if sym, ok := pl.trampolineSyms[key]; ok {
@@ -93,11 +113,14 @@ func (pl *pkgLowerer) internCCallbackTrampoline(targetSym string, goSigType goir
 	for n := 1; pl.seenFuncs[sym]; n++ {
 		sym = fmt.Sprintf("%s.%d", base, n)
 	}
-	noGuard := pl.opts.Target.IsFreestanding() || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"
-	if err := pl.emitCToGoWrapper(sym, targetSym, nil, goSigType, cc, lir.LinkInternal, lir.VisHidden, 0, noGuard); err != nil {
-		return "", err
-	}
+	pl.seenFuncs[sym] = true
 	pl.trampolineSyms[key] = sym
+	pl.pendingTrampolines = append(pl.pendingTrampolines, pendingCCallbackTrampoline{
+		wrapSym:   sym,
+		targetSym: targetSym,
+		goSigType: goSigType,
+		cc:        cc,
+	})
 	return sym, nil
 }
 
@@ -141,6 +164,8 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 	vis lir.Visibility,
 	extraAttr lir.FuncAttr,
 	noGuard bool,
+	expectInC bool,
+	pureLeafDirect bool,
 ) error {
 	if pl.seenFuncs[wrapSym] {
 		return nil
@@ -164,7 +189,7 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 	}
 
 	wrapAttr := lir.AttrPreserveFP | extraAttr
-	if pl.opts.Target != nil && pl.opts.Target.IsBareMetal() {
+	if pureLeafDirect || (pl.opts.Target != nil && pl.opts.Target.IsBareMetal()) {
 		wrapAttr &^= lir.AttrPreserveFP
 		wrapAttr |= lir.AttrNoUnwind
 	}
@@ -235,7 +260,12 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 	// 2. Runtime C-to-Go entry guard via pure-Go //go:nosplit helper.
 	var savedTok, tlsVal, savedGCFrame ssa.ValueID
 	if !noGuard {
-		savedTok = fn.AddValue(b0, lir.OpCall, pl.tl.i32T, 0, "runtime.cgocallbackEnter")
+		var expectArg int64
+		if expectInC {
+			expectArg = 1
+		}
+		expectVal := fn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, expectArg, "")
+		savedTok = fn.AddValue(b0, lir.OpCall, pl.tl.i32T, 0, "runtime.cgocallbackEnter", expectVal)
 		fn.Value(savedTok).AddFlags(lir.FlagNoUnwind)
 	}
 
@@ -282,6 +312,9 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 		}
 	}
 	goCallID := fn.AddValue(b0, lir.OpCall, goRetType, int64(goSig.sig.CallConv), goTargetSym, cParams...)
+	if pureLeafDirect {
+		fn.Value(goCallID).AddFlags(lir.FlagNoUnwind)
+	}
 	if srcFn != nil && pl.opts.DebugInfo {
 		if loc := pl.mapLoc(srcFn.Loc()); loc.FileIdx != 0 || loc.Line != 0 || loc.Col != 0 {
 			fn.Value(goCallID).SetLoc(loc)

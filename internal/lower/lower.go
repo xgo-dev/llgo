@@ -243,35 +243,29 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 	}
 
-	// Stage 6.4b: Emit static global GC root table and O(1) registration helper
-	// for packages with mutable pointer-bearing globals under precise-shadow GC.
+	// Emit deferred Scenario-2 C callback trampolines after post-shadow LIR.
+	if err := pl.emitPendingCCallbackTrampolines(); err != nil {
+		return nil, fmt.Errorf("lower c callbacks: %w", err)
+	}
 	if err := emitGlobalGCRoots(pkg, cgu, pl, tl, opts.GCCaps, prunedGlobals); err != nil {
 		return nil, fmt.Errorf("lower gcroots: %w", err)
 	}
-
-	// Synthesize shared 4-insn cold helper __llgo.coro.ensureFrame
-	// when any wide-frame single-body coroutine references it.
 	pl.emitCoroEnsureFrameHelper()
-
-	// Stage 6.4c: Attach external declarations with cold/noreturn or readonly/nounwind
-	// attributes for called runtime helpers so LLVM can shrink-wrap and hoist loads.
 	attachRuntimeDeclAttrs(cgu, pl)
 
-	// Stage 6.4d: Attach Stage 6 alwaysinline runtime GC/TLS hooks before
-	// finalizing and freezing the package CGU (lir.ShardCGU replicates them on
-	// demand into each referencing shard without mutating frozen CGUs).
-	// For package runtime itself, defined symbols (tlsPtr, gcPush*, etc.) are
-	// untouched while runtime.gcWriteBarrier* calls still receive the inline
-	// gcPhase == 1 fast-path guard.
+	// Attach alwaysinline runtime GC/TLS hooks before freezing CGU (ShardCGU
+	// replicates them on demand into referencing shards).
 	if opts.InlineRuntimeHooks {
 		if err := AttachRuntimeInlineHooksForTarget(cgu, pkg.WordSize(), opts.Target); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}
 	}
 
-	// Stage 6.4e: Pin &runtime.gTLS in `ptr swiftself nonnull dereferenceable(64)`
-	// across Go and runtime functions on 64-bit native-TLS targets (ARM64 x20,
-	// AMD64 r13), reloading OS TLS strictly at C-to-Go entry boundaries.
+	if err := verifyNoWriteBarrierContracts(pkg, cgu, opts); err != nil {
+		return nil, err
+	}
+
+	// Pin &runtime.gTLS in swiftself register on 64-bit native-TLS targets.
 	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target)
 
 	// Stage 6.5a: Target-aware DWARF debug metadata.
@@ -289,20 +283,6 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		return nil, fmt.Errorf("lower aggregate limit: %w", err)
 	}
 	return cgu, nil
-}
-
-// targetHasNoReturnTrap reports whether the runtime overlay's osExit/panic
-// path on spec is guaranteed never to return normally. Targets using
-// os_freestanding_other.go (no-op osExit) must not mark trap decls noreturn.
-func targetHasNoReturnTrap(spec *target.Spec) bool {
-	if spec == nil {
-		return false
-	}
-	switch spec.GOOS {
-	case "darwin", "linux", "windows", "wasip1":
-		return true
-	}
-	return false
 }
 
 func runtimeDeclAttrs(sym string, spec *target.Spec) (lir.FuncAttr, bool) {

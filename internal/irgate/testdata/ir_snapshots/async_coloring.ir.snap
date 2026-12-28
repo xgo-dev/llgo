@@ -453,7 +453,7 @@ define i32 @async_callback_reentry(i32 %arg0) personality ptr @__llgo_eh_persona
 bb0:
   %v0 = alloca [24 x i8], align 8
   %v1 = call ptr @"llvm.threadlocal.address.p0"(ptr @"runtime.gTLS")
-  %v2 = call i32 @"runtime.cgocallbackEnter"(ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  %v2 = call i32 @"runtime.cgocallbackEnter"(i32 0, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
   %v3 = load ptr, ptr %v1, align 8
   %v4 = invoke i32 @"async_callback_reentry$go"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %v1)
           to label %bb1 unwind label %bb2
@@ -541,7 +541,7 @@ define i32 @pure_callback_reentry(i32 %arg0) personality ptr @__llgo_eh_personal
 bb0:
   %v0 = alloca [24 x i8], align 8
   %v1 = call ptr @"llvm.threadlocal.address.p0"(ptr @"runtime.gTLS")
-  %v2 = call i32 @"runtime.cgocallbackEnter"(ptr swiftself nonnull dereferenceable(64) %v1) nounwind
+  %v2 = call i32 @"runtime.cgocallbackEnter"(i32 0, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
   %v3 = load ptr, ptr %v1, align 8
   %v4 = invoke i32 @"pure_callback_reentry$go"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %v1)
           to label %bb1 unwind label %bb2

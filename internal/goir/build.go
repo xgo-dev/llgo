@@ -356,9 +356,12 @@ func (b *pkgBuilder) internSym(s string) SymID {
 
 func (b *pkgBuilder) build() error {
 	// 1. Index package declarations, directives, and package-level policies,
-	// and validate standalone //export declarations (LLGO0160-LLGO0165).
+	// and validate standalone //export and directive misannotations.
 	b.indexDeclarations()
 	if err := b.validateDirectExports(); err != nil {
+		return err
+	}
+	if err := b.validateMisannotations(); err != nil {
 		return err
 	}
 
@@ -429,6 +432,11 @@ func (b *pkgBuilder) build() error {
 	// fields, then drain any remaining forward-declared types queued by lowerFuncSig.
 	b.synthesizeBoxedPromotedMethods()
 	b.types.drainPending()
+
+	// 6.6. Validate direct //go:nosplit blocking/suspend prohibitions.
+	if err := b.validateDirectNoSplitSuspend(); err != nil {
+		return err
+	}
 
 	// 7. Compute real canonical RawSummary and attach it to Package.
 	summary := b.buildRawSummary()
@@ -532,9 +540,7 @@ func (b *pkgBuilder) indexDeclarations() {
 				if hasNoPreemptComment(d.Doc) {
 					pol |= PolicyNoLoopPreempt
 				}
-				if hasNoWriteBarrierComment(d.Doc) {
-					pol |= PolicyNoWriteBarrier
-				}
+				pol |= writeBarrierPolicyFromDoc(d.Doc)
 				if pol&PolicyExported != 0 {
 					b.hasCCallback = true
 				}
@@ -643,10 +649,11 @@ func hasNoPreemptComment(doc *ast.CommentGroup) bool {
 	return false
 }
 
-func hasNoWriteBarrierComment(doc *ast.CommentGroup) bool {
+func writeBarrierPolicyFromDoc(doc *ast.CommentGroup) FuncPolicy {
 	if doc == nil {
-		return false
+		return 0
 	}
+	var pol FuncPolicy
 	for _, c := range doc.List {
 		t := strings.TrimSpace(c.Text)
 		if !strings.HasPrefix(t, "//go:") {
@@ -657,11 +664,15 @@ func hasNoWriteBarrierComment(doc *ast.CommentGroup) bool {
 			tok = t[:i]
 		}
 		switch tok {
-		case "//go:nowritebarrier", "//go:nowritebarrierrec":
-			return true
+		case "//go:nowritebarrier":
+			pol |= PolicyNoWriteBarrier
+		case "//go:nowritebarrierrec":
+			pol |= PolicyNoWriteBarrier | PolicyNoWriteBarrierRec
+		case "//go:yeswritebarrierrec":
+			pol |= PolicyYesWriteBarrierRec
 		}
 	}
-	return false
+	return pol
 }
 
 func isGenericFuncDecl(fn *gotypes.Func, decl *ast.FuncDecl) bool {

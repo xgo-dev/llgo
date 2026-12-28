@@ -506,7 +506,7 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
 		fl.markSafepoint(clo, nil)
 	}
-	freshHeapClo := fl.pl.opts.GCCaps.NeedsWriteBarrier && !fl.goFn.IsNoWriteBarrier() &&
+	freshHeapClo := fl.pl.opts.GCCaps.NeedsWriteBarrier && !fl.suppressWriteBarrier() &&
 		!fl.stackAllocSet[clo] && !fl.noWBSet[clo] && hasPtrs
 	var (
 		heapCapCount  int

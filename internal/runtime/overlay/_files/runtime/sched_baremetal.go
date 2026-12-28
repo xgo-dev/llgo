@@ -128,7 +128,8 @@ func entersyscallblock() {}
 func exitsyscall() {}
 
 //go:nosplit
-func cgocallbackEnter() int32 {
+func cgocallbackEnter(expectInC int32) int32 {
+	_ = expectInC
 	if gTLS.m == nil {
 		gTLS.m = &gMainM
 	}

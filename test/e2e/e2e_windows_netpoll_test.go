@@ -62,7 +62,6 @@ func winGetLastError() uint32 { panic("llgo:link") }
 func winCancelIoEx(h uintptr, ov unsafe.Pointer) int32 { panic("llgo:link") }
 
 //llgo:link winSleepMs stdcall.Sleep
-//llgo:nonblocking
 func winSleepMs(ms uint32) { panic("llgo:link") }
 
 //llgo:stdcall

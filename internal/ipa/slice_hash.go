@@ -576,11 +576,11 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		}
 		for i := range s.Funcs {
 			fs := s.Funcs[i]
-			if fs.Sym == "runtime/debug.SetPanicOnFault" || fs.Sym == "runtime/debug.setPanicOnFault" ||
+			if s.PkgPath != "runtime" && (fs.Sym == "runtime/debug.SetPanicOnFault" || fs.Sym == "runtime/debug.setPanicOnFault" ||
 				slices.Contains(fs.DirectCalls, "runtime/debug.SetPanicOnFault") ||
 				slices.Contains(fs.DirectCalls, "runtime/debug.setPanicOnFault") ||
 				slices.Contains(fs.DataRefs, "runtime/debug.SetPanicOnFault") ||
-				slices.Contains(fs.DataRefs, "runtime/debug.setPanicOnFault") {
+				slices.Contains(fs.DataRefs, "runtime/debug.setPanicOnFault")) {
 				pf.hasPanicOnFault = true
 			}
 			pf.caps.includeFunc(fs.ReachUses, len(fs.IfaceMethodNames) > 0)

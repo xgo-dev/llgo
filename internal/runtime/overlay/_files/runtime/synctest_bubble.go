@@ -176,6 +176,7 @@ func gcSynctestEnsureCap(ptr **gcSynctestObjEntry, length, capVal, osBytes *uint
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcSynctestSweepTable(ptr *gcSynctestObjEntry, length *uintptr) {
 	n := *length
 	if n == 0 || ptr == nil {
@@ -208,6 +209,7 @@ func gcSynctestSweepTable(ptr *gcSynctestObjEntry, length *uintptr) {
 // gcSynctestSweep runs during STW after mark drain (called from weakSweepClear).
 //
 //go:nosplit
+//go:nowritebarrierrec
 func gcSynctestSweep() {
 	if rtAtomicLoadRelaxed32(&rtSynctestHooksOn) == 0 {
 		return

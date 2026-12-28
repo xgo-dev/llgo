@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 8
+const rawSummaryCodecVersion uint32 = 9
 
 func packReachUses(u ReachUses, extraBit7 bool) uint8 {
 	return bincodec.PackBits8(
@@ -151,16 +151,6 @@ func Decode(data []byte) (*RawSummary, error) {
 
 type sumWriter struct {
 	*bincodec.Encoder
-}
-
-func (w *sumWriter) ifaceImpls(impls []IfaceImpl) {
-	w.WriteCount(len(impls))
-	for i := range impls {
-		w.WriteInternedString(impls[i].SlotKey)
-		w.WriteInternedString(impls[i].ConcreteMethod)
-		w.WriteInternedString(impls[i].Receiver)
-		w.WriteInternedString(impls[i].EmbeddedSlot)
-	}
 }
 
 func (w *sumWriter) scopedFuncSigTargets(fvts []ScopedFuncSigTarget) {
@@ -346,7 +336,15 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		hasFactoryInfo,
 		hasLoopExitInfo,
 		hasGlobalInfo,
+		fs.IsNoSplit,
+		fs.IsNoWriteBarrier,
+		fs.IsNoWriteBarrierRec,
+		fs.ParamCount > 0,
+		fs.LocalAlloc,
 	))
+	if fs.ParamCount > 0 {
+		w.WriteUint8(fs.ParamCount)
+	}
 
 	w.WriteInternedString(fs.Sym)
 	w.WriteInternedString(fs.MethodSlotKey)
@@ -392,26 +390,6 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 
 type sumReader struct {
 	*bincodec.Decoder
-}
-
-func (r *sumReader) ifaceImpls() []IfaceImpl {
-	n := r.ReadCountMin(4)
-	if r.Err() != nil || n == 0 {
-		return nil
-	}
-	out := make([]IfaceImpl, n)
-	for i := range n {
-		out[i] = IfaceImpl{
-			SlotKey:        r.ReadInternedString(),
-			ConcreteMethod: r.ReadInternedString(),
-			Receiver:       r.ReadInternedString(),
-			EmbeddedSlot:   r.ReadInternedString(),
-		}
-		if r.Err() != nil {
-			return nil
-		}
-	}
-	return out
 }
 
 func (r *sumReader) scopedFuncSigTargets() []ScopedFuncSigTarget {
@@ -669,7 +647,7 @@ func (r *sumReader) localEscape() LocalEscape {
 func (r *sumReader) funcSummary(fs *FuncSummary) {
 	b, rt := r.ReadUint8(), r.ReadUint8()
 	flags := r.ReadUvarint()
-	if r.Err() == nil && flags & ^uint64(0x3ffff) != 0 {
+	if r.Err() == nil && flags & ^uint64(0x7fffff) != 0 {
 		r.Failf("invalid func summary flags 0x%x", flags)
 		return
 	}
@@ -693,6 +671,13 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	hasFactoryInfo := flags&(1<<15) != 0
 	hasLoopExitCalls := flags&(1<<16) != 0
 	hasGlobalInfo := flags&(1<<17) != 0
+	fs.IsNoSplit = flags&(1<<18) != 0
+	fs.IsNoWriteBarrier = flags&(1<<19) != 0
+	fs.IsNoWriteBarrierRec = flags&(1<<20) != 0
+	if flags&(1<<21) != 0 {
+		fs.ParamCount = r.ReadUint8()
+	}
+	fs.LocalAlloc = flags&(1<<22) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()
