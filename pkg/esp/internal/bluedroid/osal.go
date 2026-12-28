@@ -317,7 +317,7 @@ type armReq struct {
 func semByHandle(h uintptr) *semaphore {
 	semMu.Lock()
 	defer semMu.Unlock()
-	if h&handleTagS == 0 {
+	if h&handleTagMask != handleTagS {
 		return nil
 	}
 	h = h & handleIdx
@@ -328,7 +328,7 @@ func semByHandle(h uintptr) *semaphore {
 }
 
 func freeSem(h uintptr) {
-	if h&handleTagS == 0 {
+	if h&handleTagMask != handleTagS {
 		return
 	}
 	idx := h & handleIdx
@@ -468,7 +468,7 @@ func allocMutex() uintptr {
 func mutexByHandle(h uintptr) *mutex {
 	mutexMu.Lock()
 	defer mutexMu.Unlock()
-	if h&handleTagM == 0 {
+	if h&handleTagMask != handleTagM {
 		return nil
 	}
 	h = h & handleIdx
@@ -479,7 +479,7 @@ func mutexByHandle(h uintptr) *mutex {
 }
 
 func freeMutex(h uintptr) {
-	if h&handleTagM == 0 {
+	if h&handleTagMask != handleTagM {
 		return
 	}
 	idx := h & handleIdx
@@ -583,6 +583,12 @@ const (
 	handleTagS = 0x20000000
 	handleTagM = 0x30000000
 	handleIdx  = 0x0FFFFFFF
+	// handleTagMask extracts the handle-kind nibble. A tag test must
+	// compare the whole nibble (h&handleTagMask == handleTagX): the mutex
+	// tag 0x3 shares bits with the queue (0x1) and semaphore (0x2) tags,
+	// so a bit test lets a foreign handle kind through (vQueueDelete on a
+	// xQueueCreateMutex handle marked a queue dead).
+	handleTagMask = 0xF0000000
 )
 
 func allocQueue(len_, itemSize uint32) uintptr {
@@ -610,7 +616,7 @@ func allocQueue(len_, itemSize uint32) uintptr {
 func queueByHandle(h uintptr) *queue {
 	queueMu.Lock()
 	defer queueMu.Unlock()
-	if h&handleTagQ == 0 {
+	if h&handleTagMask != handleTagQ {
 		return nil
 	}
 	h = h & handleIdx
@@ -621,7 +627,7 @@ func queueByHandle(h uintptr) *queue {
 }
 
 func freeQueue(h uintptr) {
-	if h&handleTagQ == 0 {
+	if h&handleTagMask != handleTagQ {
 		return
 	}
 	idx := h & handleIdx

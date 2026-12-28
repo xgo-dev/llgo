@@ -561,7 +561,16 @@ void vTaskSetThreadLocalStoragePointerAndDelCallback(TaskHandle_t h, int idx, vo
 QueueHandle_t xQueueCreate(UBaseType_t len, UBaseType_t itemSize) {
     return (void *)llgo_osal_queue_create((uint32_t)len, (uint32_t)itemSize);
 }
-void vQueueDelete(QueueHandle_t q) { llgo_osal_queue_delete((uintptr_t)(uintptr_t)q); }
+void vQueueDelete(QueueHandle_t q) {
+    /* xQueueCreateMutex and xQueueCreateCountingSemaphore hand out raw
+     * tagged handles (no frt_sem wrapper), and callers delete them through
+     * vQueueDelete - route by the handle kind like the send/take paths. */
+    switch ((uintptr_t)q & 0xF0000000u) {
+    case 0x20000000u: llgo_osal_semphr_delete((uintptr_t)q); return;
+    case 0x30000000u: llgo_osal_mutex_delete((uintptr_t)q); return;
+    default: llgo_osal_queue_delete((uintptr_t)q); return;
+    }
+}
 BaseType_t xQueueSend(QueueHandle_t q, const void *item, TickType_t ticks) {
     return llgo_osal_queue_send((uintptr_t)q, (uintptr_t)item, (uint32_t)ticks);
 }
