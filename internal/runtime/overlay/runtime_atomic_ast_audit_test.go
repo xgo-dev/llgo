@@ -80,7 +80,7 @@ var auditedStructFields = []structFieldRule{
 // never be read or written without an atomic or futex helper.
 var auditedGlobals = []string{
 	"gcSTWRequested", "gcSTWSeq", "gcSTWWaiters", "gcForkState", "gcForkWaiters",
-	"gcConcState", "gcConcMarkingFlag", "gcConcCycleSeq", "gcConcWorkersActive",
+	"gcConcState", "gcConcMarkingFlag", "gcConcCycleSeq", "gcConcWorkersActive", "gcScavengeInFlight",
 	"gcConcBgWorkers", "gcConcTargetWorkers", "gcConcTermWanted",
 	"gcWorkFullTop", "gcWorkFreeTop", "gcWorkFullCnt", "gcMarkOverflowFlag", "gcMarkNewSpans",
 	"rtSysmonStarted", "rtSysmonParked", "rtSysmonInRetake",

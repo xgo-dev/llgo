@@ -190,9 +190,7 @@ func gcDetachDeadSpansLocked() *gcSpan {
 	return deadList
 }
 
-// gcFreeDetachedSpansUnlocked returns detached dead spans to the OS strictly
-// OUTSIDE gcHeapLock and OUTSIDE STW, then splices the freed gcSpan headers
-// back onto gcFreeSpanHdrs under a brief gcHeapLock acquisition.
+// gcFreeDetachedSpansUnlocked returns dead spans to the OS outside gcHeapLock/STW.
 //
 //go:noinline
 //go:nosplit
@@ -215,11 +213,8 @@ func gcFreeDetachedSpansUnlocked(deadList *gcSpan) {
 	gcHeapLock.unlock()
 }
 
-// gcScavengeDetachedSpansUnlocked issues OS madvise/MEM_RESET reclamation on
-// idle spans strictly OUTSIDE gcHeapLock and OUTSIDE STW, then returns them to
-// gcIdleSmall16K/gcIdleSmall64K under a brief gcHeapLock acquisition. Does not
-// park for STW while spans are detached so no subsequent STW/FreeOSMemory can
-// observe missing idle spans.
+// gcScavengeDetachedSpansUnlocked runs madvise/MEM_RESET outside gcHeapLock/STW
+// without parking for STW so idle spans return before any subsequent STW/FreeOSMemory.
 //
 //go:noinline
 //go:nosplit
@@ -725,6 +720,7 @@ func gcCollectImpl(fromExplicit bool) {
 	}
 	gcLimiterRecordCycle(startNs, osNanotime(), gcNumCycles, fromExplicit)
 	gcUpdateTrigger()
+	rtAtomicXadd32(&gcScavengeInFlight, 1)
 	gcStartTheWorld(self)
 	self.activePanic = nil
 	rtAtomicStore32(&gcInProgress, 0)
@@ -732,6 +728,7 @@ func gcCollectImpl(fromExplicit bool) {
 	rtAllGFreeDetachedOS(allGPtr, allGOSB)
 	gcFreeDetachedSpansUnlocked(deadList)
 	gcScavengeDetachedSpansUnlocked(scavList)
+	rtAtomicXadd32(&gcScavengeInFlight, -1)
 	gcScheduleFinalizers()
 }
 
@@ -742,5 +739,9 @@ func gcCollect() { gcCollectImpl(false) }
 func rtRunGC() {
 	prevQueued := gcFinQueuedSnapshot()
 	gcCollectImpl(true)
+	for rtAtomicLoadSeq32(&gcScavengeInFlight) != 0 {
+		gcSTWCheck()
+		osYield()
+	}
 	gcWaitFinalizersAfterGC(prevQueued)
 }

@@ -26,7 +26,9 @@
 //     workerLocal == [0, 0], and wbBuf == 0.
 //  4. Zero Deadlocks: 100% of reachable states can reach Done (reverse BFS).
 //  5. Scavenge-Before-Return: an explicit runtime.GC() waiter never observes
-//     cycle completion while unlocked OS page free/scavenge is still pending.
+//     cycle completion while unlocked OS page free/scavenge is still in flight.
+//  6. Non-Blocking Auto-GC: automatic GOMEMLIMIT/GOGC triggers are never blocked
+//     while a previous cycle's detached OS spans are still scavenging unlocked.
 //
 // Fault-injection mutants (all verified CAUGHT with concrete counterexamples):
 //  1. cmMutantDropYuasaOldShade:      omits Yuasa deletion (old-slot) WB shade.
@@ -36,7 +38,8 @@
 //  5. cmMutantSkipSpawnedGStackScan:  skips STW2 rescan of spawned G1 stack.
 //  6. cmMutantSkipFinalizerRedrain:   resurrects finalizer target without re-draining children.
 //  7. cmMutantIgnoreWorkerLocalGray:  enters STW2/Sweep dropping worker 1's local grey work.
-//  8. cmMutantReturnBeforeScavenge:   publishes cycleSeq++ before unlocked OS scavenge finishes.
+//  8. cmMutantReturnBeforeScavenge:   explicit runtime.GC() ignores gcScavengeInFlight.
+//  9. cmMutantBlockAutoGCWhileScav:   holds gcInProgress/gcConcState across unlocked scavenge.
 package gc_test
 
 import (
@@ -80,6 +83,7 @@ const (
 	cmMutantSkipFinalizerRedrain
 	cmMutantIgnoreWorkerLocalGray
 	cmMutantReturnBeforeScavenge
+	cmMutantBlockAutoGCWhileScav
 )
 
 type cmScenario uint8
@@ -120,9 +124,12 @@ type cmState struct {
 	globalGrayMask uint8
 	workerLocal    [2]uint8
 
-	// Post-STW2 unlocked OS page free/scavenge & explicit runtime.GC() waiter sync.
-	scavPending    bool
-	cycleSeqDone   bool
+	// Post-STW2 unlocked OS page free/scavenge, explicit runtime.GC() waiter,
+	// and overlapping automatic GOMEMLIMIT/GOGC trigger state.
+	scavInFlight   uint8
+	gcLockHeld     bool
+	autoGCStarted  bool
+	autoGCBlocked  bool
 	waiterReturned bool
 }
 
@@ -148,8 +155,11 @@ func (s cmState) reachableMask() uint8 {
 }
 
 func (s cmState) checkInvariants() string {
-	if s.waiterReturned && s.scavPending {
-		return "Invariant 5 (Premature GC Return): explicit runtime.GC() waiter returned while unlocked OS free/scavenge was still pending"
+	if s.waiterReturned && s.scavInFlight > 0 {
+		return "Invariant 5 (Premature GC Return): explicit runtime.GC() waiter returned while gcScavengeInFlight > 0"
+	}
+	if s.autoGCBlocked {
+		return "Invariant 6 (Auto-GC Starvation): automatic GOMEMLIMIT/GOGC trigger blocked while unlocked OS scavenge was in flight"
 	}
 	if s.cycle == cmSweep || s.cycle == cmScavenge || s.cycle == cmDone {
 		// Invariant 3: Quiescent termination.
@@ -482,38 +492,42 @@ func cmNextStates(s cmState, scen cmScenario, mut cmMutant) []cmEdge {
 				ns.swept[i] = true
 			}
 		}
-		ns.scavPending = true
-		if mut == cmMutantReturnBeforeScavenge {
-			// BUG: advance cycleSeq before unlocked OS free/scavenge runs.
-			ns.cycleSeqDone = true
-		}
+		// Increment gcScavengeInFlight before releasing gcConcState/gcInProgress
+		// and resuming the world; only Mutant9 holds gcLockHeld across scavenge.
+		ns.scavInFlight = 1
+		ns.gcLockHeld = (mut == cmMutantBlockAutoGCWhileScav)
 		ns.cycle = cmScavenge
-		add("Sweep:reclaimWhite_resumeWorld->Scavenge", ns)
+		add("Sweep:reclaimWhite_incScavInFlight_resumeWorld->Scavenge", ns)
 
 	case cmScavenge:
-		// Explicit runtime.GC() waiter polls cycleSeqDone while world runs.
-		if s.cycleSeqDone && !s.waiterReturned {
+		// Automatic GOMEMLIMIT/GOGC trigger arriving while unlocked OS scavenge runs.
+		if s.scavInFlight > 0 && !s.autoGCStarted && !s.autoGCBlocked {
+			ns := s
+			if s.gcLockHeld {
+				ns.autoGCBlocked = true
+				add("AutoGC:blockedByHeldGCLockDuringScavenge", ns)
+			} else {
+				ns.autoGCStarted = true
+				add("AutoGC:startNextCycleDuringScavenge", ns)
+			}
+		}
+		// Explicit runtime.GC() waiter polling completion.
+		if s.scavInFlight > 0 && !s.waiterReturned && mut == cmMutantReturnBeforeScavenge {
 			ns := s
 			ns.waiterReturned = true
-			add("Waiter:observeCycleSeq->returnGC", ns)
+			add("Waiter:ignoreScavInFlight->returnGC", ns)
 		}
-		if s.scavPending {
+		if s.scavInFlight > 0 {
 			ns := s
-			ns.scavPending = false
-			ns.cycleSeqDone = true
-			add("GC:finishUnlockedScavenge->publishCycleSeq", ns)
+			ns.scavInFlight = 0
+			ns.gcLockHeld = false
+			add("GC:finishUnlockedScavenge->decScavInFlight", ns)
 			return out
 		}
-		if !s.waiterReturned {
-			ns := s
-			ns.waiterReturned = true
-			ns.cycle = cmDone
-			add("Waiter:observeCycleSeqAfterScavenge->Done", ns)
-		} else {
-			ns := s
-			ns.cycle = cmDone
-			add("Scavenge:complete->Done", ns)
-		}
+		ns := s
+		ns.waiterReturned = true
+		ns.cycle = cmDone
+		add("Waiter:observeScavInFlightZero->Done", ns)
 	}
 
 	return out
@@ -670,6 +684,7 @@ func TestFormalConcurrentGCMarkSafety(t *testing.T) {
 		{"Mutant6_SkipFinalizerRedrain", cmScenFinalizerResurrect, initFinalizer, cmMutantSkipFinalizerRedrain, "Invariant 1"},
 		{"Mutant7_IgnoreWorkerLocalGray", cmScenHybridRewireAndSpawn, initHybridRewire, cmMutantIgnoreWorkerLocalGray, "Invariant 3"},
 		{"Mutant8_ReturnBeforeScavenge", cmScenFinalizerResurrect, initFinalizer, cmMutantReturnBeforeScavenge, "Invariant 5"},
+		{"Mutant9_BlockAutoGCWhileScav", cmScenFinalizerResurrect, initFinalizer, cmMutantBlockAutoGCWhileScav, "Invariant 6"},
 	}
 	for _, tc := range mutants {
 		t.Run(tc.name, func(t *testing.T) {

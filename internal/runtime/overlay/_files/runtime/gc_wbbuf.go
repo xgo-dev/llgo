@@ -357,6 +357,7 @@ func rtReadGCConcStats(cycles, markedBytes, bgBytes, assistBytes, lastSTW1Ns, la
 func gcConcResetAfterCOWFork() {
 	rtAtomicStoreSeq32(&gcConcState, gcConcIdle)
 	rtAtomicStoreSeq32(&gcConcMarkingFlag, 0)
+	rtAtomicStoreSeq32(&gcScavengeInFlight, 0)
 	rtAtomicStoreSeq32(&gcConcWorkersActive, 0)
 	rtAtomicStoreSeq32(&gcConcBgWorkers, 0)
 	rtAtomicStoreSeq32(&gcConcTargetWorkers, 0)

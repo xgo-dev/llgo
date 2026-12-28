@@ -7,11 +7,10 @@ package runtime
 // -> STW2 termination -> unlocked OS page free/scavenge.
 
 const (
-	gcConcIdle       uint32 = 0
-	gcConcSetup      uint32 = 1
-	gcConcMarking    uint32 = 2
-	gcConcMarkTerm   uint32 = 3
-	gcConcScavenging uint32 = 4
+	gcConcIdle     uint32 = 0
+	gcConcSetup    uint32 = 1
+	gcConcMarking  uint32 = 2
+	gcConcMarkTerm uint32 = 3
 
 	gcAssistMinWork      int64   = 4096    // Amortize assist checks to 4 KiB chunks
 	gcAssistMaxChunk     uintptr = 65536   // Cap single assist call to 64 KiB scanned
@@ -22,9 +21,10 @@ const (
 )
 
 var (
-	gcConcState         uint32 // Atomic: gcConcIdle / Setup / Marking / MarkTerm / Scavenging
+	gcConcState         uint32 // Atomic: gcConcIdle / Setup / Marking / MarkTerm
 	gcConcMarkingFlag   uint32 // Atomic: 1 strictly during concurrent mark window (world running)
 	gcConcCycleSeq      uint32 // Atomic: incremented on every completed concurrent cycle (futex word)
+	gcScavengeInFlight  uint32 // Atomic: active unlocked OS page free/scavenge count
 	gcConcWorkersActive uint32 // Atomic: count of workers/assists currently scanning a workbuf
 	gcConcBgWorkers     uint32 // Atomic: count of dedicated background mark workers currently running
 	gcConcTargetWorkers uint32 // Atomic: dedicated background worker target (~25% GOMAXPROCS)
@@ -537,9 +537,7 @@ func gcMutatorAssist(mp *mState) {
 
 // --- STW2 Mark Termination & Concurrent Cycle Wait ---
 
-// gcConcWaitSTWWindow parks or yields mutators arriving while another M has
-// already claimed STW1 (gcConcSetup) or STW2 (gcConcMarkTerm), preventing
-// multi-goroutine allocation bursts from overshooting GOMEMLIMIT before STW.
+// gcConcWaitSTWWindow yields mutators while another M holds STW1/STW2 setup.
 //
 //go:nosplit
 func gcConcWaitSTWWindow() {
@@ -583,9 +581,8 @@ func gcConcTryMarkTerm(self *mState) bool {
 	return true
 }
 
-// gcFinishConcurrentMarkSTW executes STW2 mark termination: merges new spans,
-// flushes TLABs/WBs, rescans roots, drains residual grey and finalizer graphs,
-// sweeps spans, resumes mutators, and frees detached OS pages outside STW.
+// gcFinishConcurrentMarkSTW runs STW2 mark termination, sweeps, resumes mutators,
+// and releases detached OS pages unlocked.
 //
 //go:noinline
 //go:nosplit
@@ -674,13 +671,16 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	rtAtomicStore32(&gcConcTermWanted, 0)
 	rtAtomicStore32(&gcConcTargetWorkers, 0)
 	rtAtomicStore32(&gcConcCycleForced, 0)
-	rtAtomicStoreSeq32(&gcConcState, gcConcScavenging)
+	rtAtomicXadd32(&gcScavengeInFlight, 1)
+	rtAtomicXadd32(&gcConcCycleSeq, 1)
+	rtAtomicStoreSeq32(&gcConcState, gcConcIdle)
 
 	gcStartTheWorld(self)
 	self.activePanic = prevPanic
+	rtAtomicStoreSeq32(&gcInProgress, 0)
 
-	// Release detached OS pages outside STW while holding gcConcScavenging and
-	// gcInProgress so explicit runtime.GC() waits for munmap/madvise to finish.
+	// Return detached OS pages outside STW so automatic GC cycles can start
+	// immediately while explicit runtime.GC() waits on gcScavengeInFlight.
 	if oldIdxBuf != nil && oldIdxBytes > 0 {
 		osFreePages(oldIdxBuf, oldIdxBytes)
 	}
@@ -689,15 +689,12 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	rtAllGFreeDetachedOS(allGPtr, allGOSB)
 	gcFreeDetachedSpansUnlocked(deadList)
 	gcScavengeDetachedSpansUnlocked(scavList)
-	rtAtomicXadd32(&gcConcCycleSeq, 1)
-	rtAtomicStoreSeq32(&gcConcState, gcConcIdle)
-	rtAtomicStoreSeq32(&gcInProgress, 0)
+	rtAtomicXadd32(&gcScavengeInFlight, -1)
 	gcScheduleFinalizers()
 }
 
-// gcConcPostSTW1 runs immediately after STW1 resumes mutators: frees detached
-// STW1 mark chunks, triggers STW2 immediately if root scan produced zero grey
-// objects, otherwise wakes background mark workers (and waits if explicit).
+// gcConcPostSTW1 frees detached STW1 chunks, triggers STW2 or wakes workers,
+// and waits if invoked from explicit runtime.GC().
 //
 //go:nosplit
 func gcConcPostSTW1(self *mState, extraMarks *gcMarkChunk, cycleSeq uint32, fromExplicit bool) {
@@ -712,8 +709,8 @@ func gcConcPostSTW1(self *mState, extraMarks *gcMarkChunk, cycleSeq uint32, from
 	}
 }
 
-// gcDriveAndWaitConcurrentCycle participates in an active concurrent mark cycle
-// until gcConcCycleSeq advances past startSeq (used by explicit runtime.GC()).
+// gcDriveAndWaitConcurrentCycle drives an active concurrent mark cycle until
+// gcConcCycleSeq advances past startSeq and unlocked OS page release completes.
 //
 //go:noinline
 //go:nosplit
@@ -721,11 +718,11 @@ func gcDriveAndWaitConcurrentCycle(self *mState, startSeq uint32) {
 	for rtAtomicLoadSeq32(&gcConcCycleSeq) == startSeq {
 		gcSTWCheck()
 		if rtAtomicLoadSeq32(&gcConcCycleSeq) != startSeq {
-			return
+			break
 		}
 		st := rtAtomicLoadSeq32(&gcConcState)
 		if st == gcConcIdle {
-			return
+			break
 		}
 		if st == gcConcMarking {
 			scanned, wantTerm := gcConcScanSlice(self, nil, gcAssistMaxChunk, 0, 0, false, nil)
@@ -743,6 +740,10 @@ func gcDriveAndWaitConcurrentCycle(self *mState, startSeq uint32) {
 			}
 			continue
 		}
+		osYield()
+	}
+	for rtAtomicLoadSeq32(&gcScavengeInFlight) != 0 {
+		gcSTWCheck()
 		osYield()
 	}
 }
