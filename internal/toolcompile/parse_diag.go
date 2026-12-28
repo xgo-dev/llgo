@@ -3,6 +3,7 @@ package toolcompile
 import (
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/scanner"
 	"go/token"
 	"strings"
@@ -43,24 +44,84 @@ func normalizeContinuableParseDiagnostics(diags []Diagnostic) []Diagnostic {
 
 // mergeContinuableParseDiagnostics merges AST-intact parse diagnostics with
 // subsequent typechecker diagnostics, suppressing redundant range-clause count
-// errors when go/types already reported a stricter single-variable channel range.
-func mergeContinuableParseDiagnostics(parseDiags, typeDiags []Diagnostic) []Diagnostic {
-	chanRangeLines := make(map[fileLineKey]bool)
+// errors only when go/types already reported a stricter single-variable range
+// error within the same range statement span.
+func mergeContinuableParseDiagnostics(
+	fset *token.FileSet,
+	files []*ast.File,
+	parseDiags, typeDiags []Diagnostic,
+) []Diagnostic {
+	type stmtSpan struct {
+		file  string
+		start token.Position
+		end   token.Position
+	}
+	var chanRangeSpans []stmtSpan
 	for _, d := range typeDiags {
 		if strings.HasPrefix(d.Message, "range over ") && strings.HasSuffix(d.Message, " permits only one iteration variable") {
-			chanRangeLines[fileLineKey{file: d.File, line: d.Line}] = true
+			if start, end, ok := findRangeStmtSpanAt(fset, files, d.File, d.Line, d.Col); ok {
+				chanRangeSpans = append(chanRangeSpans, stmtSpan{file: d.File, start: start, end: end})
+			}
 		}
 	}
 	out := make([]Diagnostic, 0, len(parseDiags)+len(typeDiags))
 	for _, d := range parseDiags {
-		if d.Message == "range clause permits at most two iteration variables" &&
-			chanRangeLines[fileLineKey{file: d.File, line: d.Line}] {
-			continue
+		if d.Message == "range clause permits at most two iteration variables" {
+			suppressed := false
+			for _, sp := range chanRangeSpans {
+				if sp.file == d.File && posInSpan(d.Line, d.Col, sp.start, sp.end) {
+					suppressed = true
+					break
+				}
+			}
+			if suppressed {
+				continue
+			}
 		}
 		out = append(out, d)
 	}
 	out = append(out, typeDiags...)
 	return out
+}
+
+func findRangeStmtSpanAt(
+	fset *token.FileSet,
+	files []*ast.File,
+	file string,
+	line, col int,
+) (token.Position, token.Position, bool) {
+	if fset == nil {
+		return token.Position{}, token.Position{}, false
+	}
+	var bestStart, bestEnd token.Position
+	var bestWidth int
+	found := false
+	for _, af := range files {
+		if af == nil {
+			continue
+		}
+		ast.Inspect(af, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			switch x := n.(type) {
+			case *ast.RangeStmt, *ast.BadStmt:
+				start := fset.Position(x.Pos())
+				end := fset.Position(x.End())
+				if start.Filename == file && posInSpan(line, col, start, end) {
+					width := int(x.End() - x.Pos())
+					if !found || width < bestWidth {
+						bestStart = start
+						bestEnd = end
+						bestWidth = width
+						found = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	return bestStart, bestEnd, found
 }
 
 type fileLineKey struct {
@@ -109,6 +170,7 @@ func refineScannerErrorList(src []byte, rawErrs scanner.ErrorList) []Diagnostic 
 	seen := make(map[dedupKey]bool, len(rawErrs))
 	lexicalLines := make(map[fileLineKey]bool)
 	unterminatedLitLines := make(map[fileLineKey]bool)
+	hasEOFUnterminated := false
 	entries := make([]entry, 0, len(rawErrs))
 
 	for _, e := range rawErrs {
@@ -127,6 +189,9 @@ func refineScannerErrorList(src []byte, rawErrs scanner.ErrorList) []Diagnostic 
 			lexicalLines[fl] = true
 			if isUnterminatedLiteralError(e.Msg) {
 				unterminatedLitLines[fl] = true
+				if e.Msg == "raw string literal not terminated" || e.Msg == "comment not terminated" {
+					hasEOFUnterminated = true
+				}
 			}
 		}
 		entries = append(entries, entry{
@@ -167,7 +232,7 @@ func refineScannerErrorList(src []byte, rawErrs scanner.ErrorList) []Diagnostic 
 		}
 		filtered = kept
 	} else {
-		suppressBalancedIllegalEOF := droppedIllegal && !hasUnclosedDelimiter(src)
+		suppressBalancedIllegalEOF := hasEOFUnterminated || (droppedIllegal && !hasUnclosedDelimiter(src))
 		var nonEOF []scanner.Error
 		var eofErrs []scanner.Error
 		for _, e := range filtered {
@@ -256,6 +321,7 @@ func refineLexicalError(src []byte, offset int, msg string) (string, bool) {
 	case msg == "string literal not terminated",
 		msg == "rune literal not terminated",
 		msg == "raw string literal not terminated",
+		msg == "comment not terminated",
 		strings.Contains(msg, " in escape sequence"),
 		strings.HasPrefix(msg, "unknown escape"),
 		strings.HasPrefix(msg, "escape sequence is invalid Unicode code point"),

@@ -228,7 +228,7 @@ func parseFile(fset *token.FileSet, file *ast.File, goos, goarch string, scope P
 			case strings.HasPrefix(text, "//llgointernal:"):
 				parseLLGoInternalDirective(fset, c.Pos(), text, att, isAttached, inBody, scope, addDirective, &bag)
 			case strings.HasPrefix(text, "//go:"):
-				parseGoDirective(fset, c.Pos(), text, att, isAttached, inBody, cgoGenerated, declByName, scope, ensureCgo, addDirective, &bag)
+				parseGoDirective(fset, file, c.Pos(), text, att, isAttached, inBody, cgoGenerated, declByName, scope, ensureCgo, addDirective, &bag)
 			case text == "//export" || strings.HasPrefix(text, "//export ") || strings.HasPrefix(text, "//export\t"):
 				parseExportDirective(fset, c.Pos(), text, att, isAttached, inBody, addDirective, &bag)
 			default:
@@ -254,6 +254,34 @@ func parseFile(fset *token.FileSet, file *ast.File, goos, goarch string, scope P
 	fd.cgo = cgoFlags
 	fd.diags = bag.All()
 	return fd
+}
+
+func nextTopLevelFuncForComment(fset *token.FileSet, file *ast.File, pos token.Pos) *ast.FuncDecl {
+	if fset == nil || file == nil || pos < file.Package {
+		return nil
+	}
+	cLine := fset.Position(pos).Line
+	if cLine == fset.Position(file.Package).Line || (file.Name != nil && cLine == fset.Position(file.Name.End()).Line) {
+		return nil
+	}
+	for _, decl := range file.Decls {
+		if pos >= decl.Pos() && pos <= decl.End() {
+			return nil
+		}
+		if decl.End() < pos {
+			if fset.Position(decl.End()).Line == cLine {
+				// Inline trailing comment on the same line as a previous declaration.
+				return nil
+			}
+			continue
+		}
+		fn, ok := decl.(*ast.FuncDecl)
+		if ok {
+			return fn
+		}
+		return nil
+	}
+	return nil
 }
 
 func isCgoGeneratedFile(file *ast.File) bool {

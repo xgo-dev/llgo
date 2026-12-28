@@ -220,7 +220,7 @@ func (imp *importer) checkSourceFiles(
 	if err != nil {
 		return nil, err
 	}
-	if postDiags := runPackagePostChecks(fset, astFiles, fileContents, fileDirs, "", scope, fieldtrack, tpkg, info, imp.spec); len(postDiags) > 0 {
+	if postDiags := runPackagePostChecks(fset, astFiles, fileContents, fileDirs, "", scope, fieldtrack, tpkg, info, imp.spec, imp.metaImp); len(postDiags) > 0 {
 		d := postDiags[0]
 		if d.File != "" && d.Line > 0 {
 			return nil, fmt.Errorf("%s:%d:%d: %s", d.File, d.Line, d.Col, d.Message)

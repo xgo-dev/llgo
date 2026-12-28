@@ -4,9 +4,10 @@ import (
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
-	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/types"
 )
 
 const (
@@ -42,15 +43,16 @@ type typeSizeOutcome struct {
 
 // checkCompileTypeLimits enforces Go compile-time channel element size (< 64 KiB),
 // map key/element size (< 2 GiB), and architecture-specific MaxWidth array/type
-// bounds across declarations, expressions, and concrete generic instantiations
-// (including nested component types within instantiated structs, signatures,
-// interfaces, and composite types).
+// bounds across reachable non-generic code and reachable concrete generic
+// instantiations (including nested component types and generic function bodies).
 func checkCompileTypeLimits(
 	fset *token.FileSet,
 	files []*ast.File,
+	tpkg *types.Package,
 	info *gotypes.Info,
 	sizes gotypes.Sizes,
 	spec *target.Spec,
+	fallbackImp gotypes.Importer,
 ) []Diagnostic {
 	if info == nil || sizes == nil {
 		return nil
@@ -99,7 +101,12 @@ func checkCompileTypeLimits(
 		}
 	}
 
-	checkShallow := func(pos token.Pos, t gotypes.Type) {
+	var walker *genericReachWalker
+	checkShallow := func(pos token.Pos, t gotypes.Type, subst map[*gotypes.TypeParam]gotypes.Type) {
+		if t == nil {
+			return
+		}
+		t = substituteType(walker.ctxt, t, subst, nil)
 		if t == nil || containsTypeParam(t, nil) {
 			return
 		}
@@ -161,67 +168,64 @@ func checkCompileTypeLimits(
 		}
 	}
 
-	for _, af := range files {
-		ast.Inspect(af, func(n ast.Node) bool {
+	pkgMayContainLimits := func(gp *types.GenericPackage) bool {
+		if gp == nil {
+			return false
+		}
+		for _, gf := range gp.Files {
+			if strings.Contains(gf.Source, "chan") || strings.Contains(gf.Source, "map[") {
+				return true
+			}
+		}
+		return false
+	}
+
+	walker = makeGenericReachWalker(fset, files, tpkg, info, fallbackImp, pkgMayContainLimits,
+		func(n ast.Node, curInfo *gotypes.Info, subst map[*gotypes.TypeParam]gotypes.Type, reportPos token.Pos, isLocal bool) {
 			switch x := n.(type) {
 			case *ast.ValueSpec:
 				for _, name := range x.Names {
-					if obj := info.Defs[name]; obj != nil {
-						checkShallow(x.Pos(), obj.Type())
+					if obj := curInfo.Defs[name]; obj != nil {
+						checkShallow(reportPos, obj.Type(), subst)
 					}
 				}
 			case *ast.TypeSpec:
-				if obj := info.Defs[x.Name]; obj != nil {
-					checkShallow(x.Pos(), obj.Type())
+				if obj := curInfo.Defs[x.Name]; obj != nil {
+					checkShallow(reportPos, obj.Type(), subst)
 				}
 			case *ast.Field:
 				if x.Type != nil {
-					if tv, ok := info.Types[x.Type]; ok && tv.Type != nil {
-						checkShallow(x.Type.Pos(), tv.Type)
+					if tv, ok := curInfo.Types[x.Type]; ok && tv.Type != nil {
+						pos := reportPos
+						if isLocal {
+							pos = x.Type.Pos()
+						}
+						checkShallow(pos, tv.Type, subst)
 					}
 				}
 			case *ast.ChanType:
-				if tv, ok := info.Types[x]; ok && tv.Type != nil {
-					checkShallow(x.Pos(), tv.Type)
+				if tv, ok := curInfo.Types[x]; ok && tv.Type != nil {
+					checkShallow(reportPos, tv.Type, subst)
 				}
 			case *ast.MapType:
-				if tv, ok := info.Types[x]; ok && tv.Type != nil {
-					checkShallow(x.Pos(), tv.Type)
+				if tv, ok := curInfo.Types[x]; ok && tv.Type != nil {
+					checkShallow(reportPos, tv.Type, subst)
 				}
 			case *ast.ArrayType:
 				if x.Len != nil {
-					if tv, ok := info.Types[x]; ok && tv.Type != nil {
-						checkShallow(x.Pos(), tv.Type)
+					if tv, ok := curInfo.Types[x]; ok && tv.Type != nil {
+						checkShallow(reportPos, tv.Type, subst)
 					}
 				}
+			case *ast.Ident:
+				if inst, ok := curInfo.Instances[x]; ok && inst.Type != nil {
+					sub := substituteType(walker.ctxt, inst.Type, subst, nil)
+					checkDeep(reportPos, sub, make(map[gotypes.Type]bool))
+				}
 			}
-			return true
-		})
-	}
-	if len(info.Instances) > 0 {
-		type instItem struct {
-			pos token.Pos
-			typ gotypes.Type
-		}
-		items := make([]instItem, 0, len(info.Instances))
-		for id, inst := range info.Instances {
-			if id != nil && inst.Type != nil {
-				items = append(items, instItem{pos: id.Pos(), typ: inst.Type})
-			}
-		}
-		slices.SortFunc(items, func(a, b instItem) int {
-			if a.pos < b.pos {
-				return -1
-			}
-			if a.pos > b.pos {
-				return 1
-			}
-			return 0
-		})
-		for _, item := range items {
-			checkDeep(item.pos, item.typ, make(map[gotypes.Type]bool))
-		}
-	}
+		},
+	)
+	walker.run()
 	return diags
 }
 

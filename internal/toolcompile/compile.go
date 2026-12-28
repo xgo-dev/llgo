@@ -268,11 +268,11 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 
 	diags = append(diags, checkCompileDirectives(fset, astFiles, fileSrcs, fileDirs, explicitLang, scope, fieldtrack)...)
 	if len(contParseDiags) > 0 {
-		diags = mergeContinuableParseDiagnostics(contParseDiags, diags)
+		diags = mergeContinuableParseDiagnostics(fset, astFiles, contParseDiags, diags)
 		refineMultiVarRangeDiagnostics(fset, astFiles, fileSrcs, info, tpkg, diags)
 	}
 	if tpkg != nil && len(diags) == 0 {
-		diags = append(diags, runTypePostChecks(fset, astFiles, tpkg, info, spec, fieldtrack)...)
+		diags = append(diags, runTypePostChecks(fset, astFiles, tpkg, info, spec, fieldtrack, imp.metaImp)...)
 	}
 
 	if opts.Complete {
@@ -341,6 +341,7 @@ func runTypePostChecks(
 	info *gotypes.Info,
 	spec *target.Spec,
 	fieldtrack bool,
+	fallbackImp gotypes.Importer,
 ) []Diagnostic {
 	if tpkg == nil || info == nil {
 		return nil
@@ -348,11 +349,11 @@ func runTypePostChecks(
 	var diags []Diagnostic
 	diags = append(diags, checkAnonymousInterfaceCycles(fset, files, info)...)
 	diags = append(diags, checkNotInHeapTypeArgs(fset, tpkg, info)...)
-	diags = append(diags, checkPrintBuiltinArgs(fset, files, info)...)
+	diags = append(diags, checkPrintBuiltinArgs(fset, files, tpkg, info, fallbackImp)...)
 	if fieldtrack {
 		diags = append(diags, checkNoInterfaceFieldtrack(fset, files, tpkg, info)...)
 	}
-	diags = append(diags, checkCompileTypeLimits(fset, files, info, tpkg.Sizes(), spec)...)
+	diags = append(diags, checkCompileTypeLimits(fset, files, tpkg, info, tpkg.Sizes(), spec, fallbackImp)...)
 	return diags
 }
 
@@ -367,12 +368,13 @@ func runPackagePostChecks(
 	tpkg *types.Package,
 	info *gotypes.Info,
 	spec *target.Spec,
+	fallbackImp gotypes.Importer,
 ) []Diagnostic {
 	diags := checkCompileDirectives(fset, files, fileSrcs, fileDirs, lang, scope, fieldtrack)
 	if len(diags) > 0 {
 		return diags
 	}
-	return runTypePostChecks(fset, files, tpkg, info, spec, fieldtrack)
+	return runTypePostChecks(fset, files, tpkg, info, spec, fieldtrack, fallbackImp)
 }
 
 func compileScope(pkgPath string, std, compilingRT bool) directive.PackageScope {

@@ -53,7 +53,7 @@ func (T) DetachedVisible() {}
 	checkHasNoInterface("(*T).PtrHidden", true)
 	checkHasNoInterface("G.GenHidden", true)
 	checkHasNoInterface("topLevel", true)
-	checkHasNoInterface("T.DetachedVisible", false)
+	checkHasNoInterface("T.DetachedVisible", true)
 
 	// Invalid attachments must emit LLGO0102.
 	for _, tc := range []struct {
@@ -121,5 +121,14 @@ func TestFilterDiagnosticsAndGoDirectiveParsingEdgeCases(t *testing.T) {
 	}
 	if all := nbspFD.All(); len(all) != 0 {
 		t.Fatalf("expected 0 parsed directives for NBSP comments, got %+v", all)
+	}
+
+	// Tab immediately after pragma name (`//go:noinline\textra`) is not a
+	// recognized pragma in Go's cmd/compile (only ASCII space terminates the name).
+	if name, ok := ParseGoCommentDirective("//go:noinline\textra"); !ok || name != "noinline\textra" || IsGoFuncPragma(name, true) {
+		t.Fatalf("expected //go:noinline\\textra not to match noinline pragma, got name=%q ok=%v", name, ok)
+	}
+	if !IsGoFuncPragma("nocheckptr", false) || !IsGoFuncPragma("registerparams", false) {
+		t.Fatal("expected nocheckptr and registerparams to be recognized Go function pragmas")
 	}
 }

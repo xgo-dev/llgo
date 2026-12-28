@@ -177,12 +177,23 @@ func checkNoInterfaceFieldtrack(
 				}
 			case *ast.IndexExpr:
 				if xTV, ok := info.Types[x.X]; ok && xTV.Type != nil {
-					if mp, ok := gotypes.Unalias(xTV.Type).Underlying().(*gotypes.Map); ok {
+					if mp, ok := coreContainerType(xTV.Type).(*gotypes.Map); ok {
 						if kTV, ok := info.Types[x.Index]; ok {
 							checkConv(x.Index.Pos(), kTV.Type, mp.Key())
 						}
 					}
 				}
+			case *ast.BinaryExpr:
+				if x.Op == token.EQL || x.Op == token.NEQ {
+					ltv, lok := info.Types[x.X]
+					rtv, rok := info.Types[x.Y]
+					if lok && rok && ltv.Type != nil && rtv.Type != nil {
+						checkConv(x.Y.Pos(), rtv.Type, ltv.Type)
+						checkConv(x.X.Pos(), ltv.Type, rtv.Type)
+					}
+				}
+			case *ast.SwitchStmt:
+				checkExprSwitchNoInterface(x, info, checkConv)
 			case *ast.RangeStmt:
 				checkRangeNoInterface(x, info, checkConv)
 			case *ast.AssignStmt:
@@ -207,7 +218,7 @@ func checkNoInterfaceFieldtrack(
 				checkTypeSwitchNoInterface(x, info, checkConv)
 			case *ast.SendStmt:
 				if chTV, ok := info.Types[x.Chan]; ok && chTV.Type != nil {
-					if ch, ok := gotypes.Unalias(chTV.Type).Underlying().(*gotypes.Chan); ok {
+					if ch, ok := coreContainerType(chTV.Type).(*gotypes.Chan); ok {
 						if vtv, ok := info.Types[x.Value]; ok {
 							checkConv(x.Value.Pos(), vtv.Type, ch.Elem())
 						}
@@ -340,7 +351,7 @@ func checkCompositeLitNoInterface(
 	if !ok || litTV.Type == nil {
 		return
 	}
-	switch u := gotypes.Unalias(litTV.Type).Underlying().(type) {
+	switch u := coreContainerType(litTV.Type).(type) {
 	case *gotypes.Slice:
 		for _, elt := range x.Elts {
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
@@ -439,31 +450,52 @@ func checkTypeSwitchNoInterface(
 	}
 }
 
+func checkExprSwitchNoInterface(
+	x *ast.SwitchStmt,
+	info *gotypes.Info,
+	checkConv func(pos token.Pos, src, dst gotypes.Type),
+) {
+	if x.Tag == nil || x.Body == nil {
+		return
+	}
+	tagTV, ok := info.Types[x.Tag]
+	if !ok || tagTV.Type == nil {
+		return
+	}
+	for _, stmt := range x.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		for _, expr := range cc.List {
+			if etv, ok := info.Types[expr]; ok && etv.Type != nil {
+				checkConv(expr.Pos(), etv.Type, tagTV.Type)
+				checkConv(expr.Pos(), tagTV.Type, etv.Type)
+			}
+		}
+	}
+}
+
 func checkBuiltinArgsNoInterface(
 	call *ast.CallExpr,
 	name string,
 	info *gotypes.Info,
 	checkConv func(pos token.Pos, src, dst gotypes.Type),
 ) {
+	args := expandCallArgs(call, info)
 	switch name {
 	case "delete":
-		if len(call.Args) == 2 {
-			if mTV, ok := info.Types[call.Args[0]]; ok && mTV.Type != nil {
-				if mp, ok := gotypes.Unalias(mTV.Type).Underlying().(*gotypes.Map); ok {
-					if kTV, ok := info.Types[call.Args[1]]; ok {
-						checkConv(call.Args[1].Pos(), kTV.Type, mp.Key())
-					}
-				}
+		if len(args) == 2 && args[0].typ != nil && args[1].typ != nil {
+			if mp, ok := coreContainerType(args[0].typ).(*gotypes.Map); ok {
+				checkConv(args[1].pos, args[1].typ, mp.Key())
 			}
 		}
 	case "append":
-		if len(call.Args) >= 2 && !call.Ellipsis.IsValid() {
-			if sTV, ok := info.Types[call.Args[0]]; ok && sTV.Type != nil {
-				if sl, ok := gotypes.Unalias(sTV.Type).Underlying().(*gotypes.Slice); ok {
-					for _, arg := range call.Args[1:] {
-						if aTV, ok := info.Types[arg]; ok {
-							checkConv(arg.Pos(), aTV.Type, sl.Elem())
-						}
+		if len(args) >= 2 && !call.Ellipsis.IsValid() && args[0].typ != nil {
+			if sl, ok := coreContainerType(args[0].typ).(*gotypes.Slice); ok {
+				for _, arg := range args[1:] {
+					if arg.typ != nil {
+						checkConv(arg.pos, arg.typ, sl.Elem())
 					}
 				}
 			}
@@ -508,46 +540,6 @@ func checkRangeNoInterface(
 	}
 }
 
-func rangeElemTypes(t gotypes.Type) (keyType, valType gotypes.Type) {
-	if t == nil {
-		return nil, nil
-	}
-	switch r := gotypes.Unalias(t).Underlying().(type) {
-	case *gotypes.Slice:
-		return gotypes.Typ[gotypes.Int], r.Elem()
-	case *gotypes.Array:
-		return gotypes.Typ[gotypes.Int], r.Elem()
-	case *gotypes.Pointer:
-		if arr, ok := gotypes.Unalias(r.Elem()).Underlying().(*gotypes.Array); ok {
-			return gotypes.Typ[gotypes.Int], arr.Elem()
-		}
-	case *gotypes.Map:
-		return r.Key(), r.Elem()
-	case *gotypes.Chan:
-		return r.Elem(), nil
-	case *gotypes.Basic:
-		if r.Info()&gotypes.IsString != 0 {
-			return gotypes.Typ[gotypes.Int], gotypes.Universe.Lookup("rune").Type()
-		}
-		if r.Info()&gotypes.IsInteger != 0 {
-			return t, nil
-		}
-	case *gotypes.Signature:
-		if r.Params() != nil && r.Params().Len() == 1 {
-			if yieldSig, ok := gotypes.Unalias(r.Params().At(0).Type()).Underlying().(*gotypes.Signature); ok && yieldSig.Params() != nil {
-				if yieldSig.Params().Len() >= 1 {
-					keyType = yieldSig.Params().At(0).Type()
-				}
-				if yieldSig.Params().Len() >= 2 {
-					valType = yieldSig.Params().At(1).Type()
-				}
-				return keyType, valType
-			}
-		}
-	}
-	return nil, nil
-}
-
 func checkCallArgsNoInterface(
 	call *ast.CallExpr,
 	sig *gotypes.Signature,
@@ -558,30 +550,7 @@ func checkCallArgsNoInterface(
 	if params == nil || params.Len() == 0 {
 		return
 	}
-	type argCheck struct {
-		pos token.Pos
-		typ gotypes.Type
-	}
-	var args []argCheck
-	if len(call.Args) == 1 {
-		if tv, ok := info.Types[call.Args[0]]; ok && tv.Type != nil {
-			if tup, ok := tv.Type.(*gotypes.Tuple); ok {
-				args = make([]argCheck, tup.Len())
-				for i := range tup.Len() {
-					args[i] = argCheck{pos: call.Args[0].Pos(), typ: tup.At(i).Type()}
-				}
-			} else {
-				args = []argCheck{{pos: call.Args[0].Pos(), typ: tv.Type}}
-			}
-		}
-	} else {
-		args = make([]argCheck, len(call.Args))
-		for i, arg := range call.Args {
-			if tv, ok := info.Types[arg]; ok && tv.Type != nil {
-				args[i] = argCheck{pos: arg.Pos(), typ: tv.Type}
-			}
-		}
-	}
+	args := expandCallArgs(call, info)
 	for i, arg := range args {
 		if arg.typ == nil {
 			continue
@@ -601,51 +570,4 @@ func checkCallArgsNoInterface(
 			checkConv(arg.pos, arg.typ, paramType)
 		}
 	}
-}
-
-func instanceTypeParams(obj gotypes.Object) *gotypes.TypeParamList {
-	if obj == nil {
-		return nil
-	}
-	switch o := obj.(type) {
-	case *gotypes.Func:
-		if sig, ok := o.Type().(*gotypes.Signature); ok {
-			return sig.TypeParams()
-		}
-	case *gotypes.TypeName:
-		// Check *gotypes.Alias before unaliasing so generic aliases retain their
-		// own type parameter list and constraint order.
-		if alias, ok := o.Type().(*gotypes.Alias); ok {
-			return alias.TypeParams()
-		}
-		if named, ok := o.Type().(*gotypes.Named); ok {
-			return named.TypeParams()
-		}
-	}
-	return nil
-}
-
-func findNoInterfaceMethod(tpkg *types.Package, concrete gotypes.Type, iface *gotypes.Interface) string {
-	if concrete == nil || iface == nil || iface.Empty() {
-		return ""
-	}
-	un := gotypes.Unalias(concrete)
-	if _, ok := un.(*gotypes.TypeParam); ok {
-		return ""
-	}
-	if _, ok := un.Underlying().(*gotypes.Interface); ok {
-		return ""
-	}
-	mset := gotypes.NewMethodSet(concrete)
-	for i := range iface.NumMethods() {
-		m := iface.Method(i)
-		sel := mset.Lookup(m.Pkg(), m.Name())
-		if sel == nil {
-			continue
-		}
-		if obj := tpkg.Object(sel.Obj()); obj != nil && obj.IsNoInterface() {
-			return m.Name()
-		}
-	}
-	return ""
 }

@@ -84,7 +84,7 @@ import "C"
 	})
 
 	t.Run("goroot_compat_detached_go_pragma_and_trailing_quote", func(t *testing.T) {
-		// Detached //go:noinline separated by a blank line is ignored (matching cmd/compile).
+		// //go:noinline separated by a blank line binds to the following func (matching cmd/compile).
 		src := `package p
 
 //go:noinline
@@ -95,12 +95,15 @@ func detached() {}
 `
 		_, fd := parseTestSource(t, src, "darwin", "arm64", ScopeStdPatch)
 		if ds := fd.Diagnostics(); len(ds) != 0 {
-			t.Fatalf("expected zero diagnostics for GOROOT-compatible detached pragma and trailing quote, got %v", ds)
+			t.Fatalf("expected zero diagnostics for GOROOT-compatible blank-line pragma and trailing quote, got %v", ds)
 		}
 		var foundNoInline, foundDyn int
 		for _, d := range fd.All() {
 			if d.Kind == KindGoNoInline {
 				foundNoInline++
+				if d.LocalName != "detached" || d.Target == nil {
+					t.Fatalf("expected blank-line //go:noinline to bind to detached, got %+v", d)
+				}
 			}
 			if d.Kind == KindGoCgoImportDyn {
 				foundDyn++
@@ -109,8 +112,8 @@ func detached() {}
 				}
 			}
 		}
-		if foundNoInline != 0 {
-			t.Fatalf("expected detached //go:noinline to be ignored, got %d", foundNoInline)
+		if foundNoInline != 1 {
+			t.Fatalf("expected blank-line //go:noinline to bind to detached, got %d", foundNoInline)
 		}
 		if foundDyn != 1 {
 			t.Fatalf("expected 1 cgo_import_dynamic directive, got %d", foundDyn)

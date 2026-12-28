@@ -14,8 +14,9 @@ import (
 )
 
 // ParseGoCommentDirective extracts the directive name from a raw `//go:<name>`
-// comment line, requiring the name to begin immediately after `//go:` with no
-// intervening ASCII or Unicode whitespace.
+// comment line matching Go's cmd/compile pragma boundaries: the name must begin
+// immediately after `//go:` with no intervening whitespace and terminates only
+// at ASCII space `' '` or end of line (so `//go:noinline\textra` is ignored).
 func ParseGoCommentDirective(commentText string) (string, bool) {
 	body, ok := strings.CutPrefix(commentText, "//go:")
 	if !ok || body == "" {
@@ -24,11 +25,14 @@ func ParseGoCommentDirective(commentText string) (string, bool) {
 	if r, _ := utf8.DecodeRuneInString(body); r == utf8.RuneError || unicode.IsSpace(r) {
 		return "", false
 	}
-	fields := strings.Fields(body)
-	if len(fields) == 0 {
+	name := body
+	if i := strings.IndexByte(body, ' '); i >= 0 {
+		name = body[:i]
+	}
+	if name == "" {
 		return "", false
 	}
-	return fields[0], true
+	return name, true
 }
 
 // IsGoFuncPragma reports whether name is a Go function-level compiler pragma.
@@ -37,7 +41,7 @@ func IsGoFuncPragma(name string, fieldtrack bool) bool {
 	switch name {
 	case "nointerface":
 		return fieldtrack
-	case "noinline", "noescape", "nosplit", "norace",
+	case "noinline", "noescape", "nosplit", "norace", "nocheckptr", "registerparams",
 		"nowritebarrier", "nowritebarrierrec", "yeswritebarrierrec",
 		"systemstack", "uintptrescapes", "uintptrkeepalive":
 		return true
@@ -83,6 +87,7 @@ func IsUndeclaredLinknameDiag(d diag.Diagnostic) bool {
 
 func parseGoDirective(
 	fset *token.FileSet,
+	file *ast.File,
 	pos token.Pos,
 	raw string,
 	att docAttachment,
@@ -100,7 +105,7 @@ func parseGoDirective(
 		return
 	}
 	body := strings.TrimPrefix(raw, "//go:")
-	args := strings.Fields(body)[1:]
+	args := strings.Fields(body[len(name):])
 
 	switch name {
 	case "linkname", "linknamestd":
@@ -312,9 +317,17 @@ func parseGoDirective(
 			}
 			add(d)
 		} else if !isAttached && !inBody {
-			// Match Go's cmd/compile (e.g. GOROOT runtime/mfinal.go): a function
-			// pragma comment separated from declarations by a blank line is
-			// ignored rather than rejected.
+			// Match Go's cmd/compile (e.g. GOROOT runtime/mfinal.go and
+			// test/directive2.go): a top-level function pragma on its own line
+			// separated by blank lines or comments still binds to the following
+			// function declaration.
+			if fn := nextTopLevelFuncForComment(fset, file, pos); fn != nil {
+				d.Target = fn
+				if fn.Name != nil {
+					d.LocalName = fn.Name.Name
+				}
+				add(d)
+			}
 			return
 		} else {
 			bag.Add(diag.Diagnostic{
