@@ -389,7 +389,9 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 						ns.activeWorkers++
 						ns.freeWorker = spWorkerSpawning
 					}
-					if ns.freeWorker == spWorkerSpawning || ns.freeWorker == spWorkerIdle {
+					workerWoken := ns.freeWorker == spWorkerSpawning || ns.freeWorker == spWorkerIdle ||
+						(mut != spMutantFairYieldIgnoresNetpollOwner && ns.freeWorker == spWorkerNetpoll)
+					if workerWoken {
 						ns.handTarget = spHandWorker
 					} else if mut == spMutantWorkerCapNoFallbackToWaiter {
 						ns.handTarget = spHandWorker
@@ -413,7 +415,7 @@ func spFairNextStates(s spFairState, mut singlePPreemptMutant) []bfsEdge[spFairS
 
 	// 2. Worker acquireP OR bounded 2ms rtPWorkHandWaiters timeout fallback.
 	// Note: timeout keeps workerDelayed=true so fallback MUST wake a FIFO waiter.
-	if s.pOwner == -1 && (s.freeWorker == spWorkerSpawning || s.freeWorker == spWorkerIdle) &&
+	if s.pOwner == -1 && (s.freeWorker == spWorkerSpawning || s.freeWorker == spWorkerIdle || s.freeWorker == spWorkerNetpoll) &&
 		(s.handTarget == spHandWorker || s.handTarget == spHandNone) {
 		if s.workerDelayed && s.handTarget == spHandWorker {
 			emit("Yielder:workerHandoffTimeout->fallbackWakeWaiter", func(ns *spFairState) {

@@ -41,6 +41,7 @@ const (
 	spMutantWorkerHandoffSharesWaitersSeq
 	spMutantGlobalWorkHandSeqWakesBothYielders
 	spMutantSplitZeroToOneReleaseAndGrantRefresh
+	spMutantFairYieldIgnoresNetpollOwner
 )
 
 const (
@@ -85,6 +86,7 @@ const (
 	spWorkerSpawning uint8 = 1 // Spawned via rtSpawnWorkerMIfAllowed, not yet calling acquireP
 	spWorkerIdle     uint8 = 2 // Idle worker woken and ready to call acquireP
 	spWorkerHasP     uint8 = 3 // Worker acquired procA, ready to call dispatchRunq
+	spWorkerNetpoll  uint8 = 4 // Active netpoll owner (rtNetpollOwner != 0, broken by rtWakeP)
 )
 
 const (

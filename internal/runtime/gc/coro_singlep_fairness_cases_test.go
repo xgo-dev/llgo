@@ -70,6 +70,17 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		doneWork: [3]bool{true, true, false}, runSeq: [3]uint8{1, 1, 0},
 		activeWorkers: 1, workerCap: 4, lockedMs: 1, qLen: 1, q: [3]uint8{1, 0, 0},
 	}
+	// Two locked spinners at worker cap where the sole unlocked worker is
+	// currently the active netpoll owner (rtNetpollOwner != 0, not parked in
+	// rtWorkerPark): rtReleasePFairYield must preserve the worker handoff
+	// when rtWakeP() breaks the netpoll owner instead of aborting back to S2.
+	lockedSpinnersNetpollOwnerInit := spFairState{
+		mode: spModeLockedSpinnersTimer, multiM: true, np: 1, pOwner: 0, procBOwner: -1, grantM: -1,
+		timerState: spTimerNotYetDue, prod: [3]uint8{spProdRunning, spProdWaitingP, spProdWaitingP},
+		doneWork: [3]bool{true, true, false}, runSeq: [3]uint8{1, 1, 0},
+		activeWorkers: 2, workerCap: 2, lockedMs: 2, freeWorker: spWorkerNetpoll,
+		qLen: 1, q: [3]uint8{1, 0, 0},
+	}
 	// Two locked spinners with an already-due timer (spTimerDuePreYield: fired by
 	// pre-yield rtTimersPoll onto runq).
 	lockedSpinnersDuePreYieldInit := spFairState{
@@ -149,6 +160,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"10_RingOverflowFallbackNoDeadlock", ringOverflowInit},
 		{"11a_LockedSpinnersWithFutureTimerAndNetpoll", lockedSpinnersTimerInit},
 		{"11b_LockedSpinnersWithDueTimerPreYieldPoll", lockedSpinnersDuePreYieldInit},
+		{"11c_LockedSpinnersWithNetpollOwnerWorker", lockedSpinnersNetpollOwnerInit},
 		{"12_WorkerHandoffTimeoutFallback", workerHandoffTimeoutInit},
 		{"13_PackedPWaitActiveIndivisibleSyscallAdmission", syscallSplitInit},
 		{"14_FastPathStalePreCheckCommitAndRollback", fastStalePreCheckInit},
@@ -198,6 +210,7 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 		{"Mutant_GlobalWorkHandSeqWakesBothYielders", twoYielderPerRoundInit, spMutantGlobalWorkHandSeqWakesBothYielders, "HANDOFF_STEAL: speculative M2 stole worker-handoff P from Yielder1", false, false, false},
 		{"Mutant_BusyZeroIdleTimeExpiresGrant", busyWindowGrantInit, spMutantBusyZeroIdleTimeExpiresGrant, "PREMATURE_GRANT_REVOKE: head B(1) overtook responsive A(0) after 0-idle busy window", false, false, false},
 		{"Mutant_SplitZeroToOneReleaseAndGrantRefresh", busyWindowGrantInit, spMutantSplitZeroToOneReleaseAndGrantRefresh, "PREMATURE_GRANT_REVOKE: head B(1) overtook responsive A(0) after 0-idle busy window", false, false, false},
+		{"Mutant_FairYieldIgnoresNetpollOwner", lockedSpinnersNetpollOwnerInit, spMutantFairYieldIgnoresNetpollOwner, "", false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, cyc, timedRec := exploreNoProgressCycles(tc.init, tc.mut)
