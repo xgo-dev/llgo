@@ -44,12 +44,15 @@ func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
 type GlobalRelocKind uint8
 
 const (
-	// GlobalRelocAddr relocates directly to the address of Sym (global variable,
-	// synthetic static backing table, or native //llgo:cdecl function symbol).
+	// GlobalRelocAddr relocates directly to the address of Sym (global variable
+	// or synthetic static backing table).
 	GlobalRelocAddr GlobalRelocKind = iota
 	// GlobalRelocFuncVal relocates to the read-only Go *funcval descriptor
 	// (`<Sym>$fval`, or `<Sym>$go$fval` for defined native Go funcs) pointing to Sym.
 	GlobalRelocFuncVal
+	// GlobalRelocFuncAddr relocates directly to the code address of function Sym
+	// (e.g. a native //llgo:cdecl or //llgo:stdcall function pointer initializer).
+	GlobalRelocFuncAddr
 )
 
 // GlobalReloc records one static pointer relocation inside Global.data

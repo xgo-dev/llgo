@@ -454,9 +454,19 @@ func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 	var natOff, maxFA int64 = 0, 1
 	for i := range t.NumFields() {
 		f := t.Field(i)
-		ftID, err := m.LowerMemType(f.TypeID)
-		if err != nil {
-			return 0, err
+		var ftID lir.TypeID
+		var err error
+		if t.HasHostLayout() && m.AddrSize == 2 {
+			ftGo := m.Pkg.Type(f.TypeID)
+			if ftGo.Kind() == goir.TypePointer || ftGo.Kind() == goir.TypeUnsafePtr {
+				ftID = m.PtrT
+			}
+		}
+		if ftID == 0 {
+			ftID, err = m.LowerMemType(f.TypeID)
+			if err != nil {
+				return 0, err
+			}
 		}
 		fields[i] = ftID
 		physIdx[i] = i

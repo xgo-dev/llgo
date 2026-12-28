@@ -2,10 +2,12 @@ package dag
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
@@ -13,6 +15,102 @@ import (
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
+
+func extractLocalIncludes(srcData []byte) []string {
+	var incs []string
+	for _, rawLine := range strings.Split(string(srcData), "\n") {
+		line := strings.TrimSpace(rawLine)
+		var rest string
+		switch {
+		case strings.HasPrefix(line, "#"):
+			after := strings.TrimSpace(line[1:])
+			if !strings.HasPrefix(after, "include") {
+				continue
+			}
+			after = after[len("include"):]
+			if len(after) > 0 && after[0] != ' ' && after[0] != '\t' && after[0] != '"' {
+				continue
+			}
+			rest = strings.TrimSpace(after)
+		case strings.HasPrefix(line, ".include"):
+			after := line[len(".include"):]
+			if len(after) > 0 && after[0] != ' ' && after[0] != '\t' && after[0] != '"' {
+				continue
+			}
+			rest = strings.TrimSpace(after)
+		default:
+			continue
+		}
+		if len(rest) >= 2 && rest[0] == '"' {
+			if end := strings.IndexByte(rest[1:], '"'); end > 0 {
+				incs = append(incs, rest[1:1+end])
+			}
+		}
+	}
+	return incs
+}
+
+// digestTargetExtraIncludes recursively hashes local #include "..." and
+// .include "..." files referenced by a target extra-file (for example
+// pico-boot-stage2.S including rp2040-boot-stage2.S) so edits to included
+// files invalidate the DiskCache object entry.
+func digestTargetExtraIncludes(srcPath string, srcData []byte, rootDir string) [32]byte {
+	visited := make(map[string]bool)
+	entries := make(map[string][32]byte)
+	var walk func(curPath string, data []byte)
+	walk = func(curPath string, data []byte) {
+		curDir := filepath.Dir(curPath)
+		for _, inc := range extractLocalIncludes(data) {
+			var cand string
+			if filepath.IsAbs(inc) {
+				cand = inc
+			} else {
+				tryPaths := []string{filepath.Join(curDir, inc)}
+				if rootDir != "" {
+					tryPaths = append(tryPaths, filepath.Join(rootDir, inc))
+				}
+				for _, tp := range tryPaths {
+					if _, err := os.Stat(tp); err == nil {
+						cand = tp
+						break
+					}
+				}
+			}
+			if cand == "" {
+				continue
+			}
+			clean := filepath.Clean(cand)
+			if visited[clean] {
+				continue
+			}
+			visited[clean] = true
+			incData, err := os.ReadFile(clean)
+			if err != nil {
+				continue
+			}
+			entries[clean] = sha256.Sum256(incData)
+			walk(clean, incData)
+		}
+	}
+	walk(srcPath, srcData)
+	if len(entries) == 0 {
+		return [32]byte{}
+	}
+	keys := make([]string, 0, len(entries))
+	for k := range entries {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		writeLenStr(h, k)
+		sum := entries[k]
+		h.Write(sum[:])
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
 
 func resolveTargetExtraFile(rel, workDir string) (string, error) {
 	rel = strings.TrimSpace(rel)
@@ -82,10 +180,10 @@ func (d *Driver) appendTargetExtraObjects(
 		if isCXX {
 			compilerPath = resolveClangXXFromConfig(d.clangPath, clangPath, native)
 		}
-		var zeroHdr [32]byte
+		incDigest := digestTargetExtraIncludes(srcPath, srcData, target.ResolveLLGORoot())
 		key := computeNativeUnitCacheKey(
 			compilerPath, spec, native, "target.extra", filepath.Dir(srcPath), filepath.Base(srcPath),
-			srcData, zeroHdr, nil, nil, isCXX, debugInfo, false,
+			srcData, incDigest, nil, nil, isCXX, debugInfo, false,
 		)
 		ref, _, err := diskCache.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
 			localSrc := filepath.Join(workDir, filepath.Base(srcPath))

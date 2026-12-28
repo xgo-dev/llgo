@@ -322,6 +322,9 @@ func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
 		baseGo = "_Ctype_union_" + cur.Tag
 	case cur.IsEnum:
 		baseGo = "int32"
+		if DataModelForTarget(spec) == DataModelLP32 {
+			baseGo = "int16"
+		}
 		if cur.Tag != "" {
 			baseGo = "_Ctype_enum_" + cur.Tag
 		}

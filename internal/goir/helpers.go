@@ -343,7 +343,11 @@ func VisitPtrWords(t Type, baseOffset, wordSize int64, visit func(wordIdx int64)
 			if !ft.HasPointers() {
 				continue
 			}
-			VisitPtrWords(ft, baseOffset+t.Field(i).Offset, wordSize, visit)
+			off := baseOffset + t.Field(i).Offset
+			if t.HasHostLayout() && off%wordSize != 0 {
+				continue
+			}
+			VisitPtrWords(ft, off, wordSize, visit)
 		}
 	}
 }

@@ -56,25 +56,22 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 	shape := rtChooseReflectRetShape(info, stackRetBytes, regArgs)
 
 	prevCtx := gTLS.closureCtx
-	var nativeFV rtFuncVal
 	if info.ftyp != nil && info.ftyp.ptrBytes == 0 {
 		// Native //llgo:cdecl / //llgo:stdcall function descriptors have
 		// PtrBytes == 0 (non-direct-iface), so unmodified GOROOT reflect.Value.call
 		// dereferences the slot and passes the raw C code pointer as fn rather
-		// than a *rtFuncVal. Validate platform C ABI compatibility and fail
-		// closed on mismatched aggregate shapes before dispatch.
-		nativeShape, ok := rtReflectPlanNativeC(&info)
+		// than a *rtFuncVal. Validate platform C ABI compatibility and dispatch
+		// through native //llgo:cdecl trampolines so packing/unpacking stay in
+		// Go state while lowerCCall brackets strictly the foreign C call.
+		nativeRetKind, ok := rtReflectPlanNativeC(&info)
 		if !ok {
 			gopanic(plainError("runtime.reflectcall: unsupported native C ABI signature for reflection call"))
 		}
-		shape = nativeShape
-		nativeFV.fn = uintptr(fn)
-		fn = unsafe.Pointer(&nativeFV)
-		entersyscall()
-		defer exitsyscall()
+		rtReflectCallNativeC(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, nativeRetKind)
+	} else {
+		rtReflectCallDispatch(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape)
+		gTLS.closureCtx = prevCtx
 	}
-	rtReflectCallDispatch(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape)
-	gTLS.closureCtx = prevCtx
 
 	// Mirror returned integer registers that hold Go pointers into regArgs.Ptrs,
 	// because unmodified GOROOT reflect.Value.call reads regArgs.Ptrs[ireg] for

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -239,184 +238,12 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 	args = appendUnixInputsAndLibs(args, cfg, false)
 	targetLDFlags := resolveTargetLDFlagScripts(cfg.Target.LDFlags, cfg.WorkDir)
 	resolvedScripts = append(resolvedScripts, collectScriptPathsFromFlags(targetLDFlags)...)
+	args = appendEmbeddedScriptSearchDirs(args, resolvedScripts)
 	args = appendTargetLDFlags(args, targetLDFlags, direct, true)
 	args = appendExtraFlags(args, cfg.ExtraFlags, direct)
 	args = appendExtraFlags(args, cfg.ExtLDFlags, direct)
 	args = appendEmbeddedScriptDefaults(args, cfg, resolvedScripts, ldFlag)
 	return newDirectPlan(tool, args, outIdx, "")
-}
-
-func collectScriptPathsFromFlags(flags []string) []string {
-	var scripts []string
-	for i := 0; i < len(flags); i++ {
-		f := flags[i]
-		switch {
-		case (f == "-T" || f == "--script") && i+1 < len(flags):
-			scripts = append(scripts, flags[i+1])
-			i++
-		case strings.HasPrefix(f, "-T") && len(f) > 2:
-			scripts = append(scripts, f[2:])
-		case strings.HasPrefix(f, "--script="):
-			scripts = append(scripts, strings.TrimPrefix(f, "--script="))
-		}
-	}
-	return scripts
-}
-
-func flagsHaveDefsym(flags []string, sym string) bool {
-	eqPrefix := "--defsym=" + sym + "="
-	valPrefix := sym + "="
-	for i := 0; i < len(flags); i++ {
-		raw := strings.TrimSpace(flags[i])
-		if raw == "--defsym" && i+1 < len(flags) {
-			if strings.HasPrefix(strings.TrimSpace(flags[i+1]), valPrefix) {
-				return true
-			}
-			i++
-			continue
-		}
-		if strings.HasPrefix(raw, eqPrefix) {
-			return true
-		}
-		if strings.HasPrefix(raw, "-Wl,") {
-			parts := strings.Split(strings.TrimPrefix(raw, "-Wl,"), ",")
-			for j := 0; j < len(parts); j++ {
-				p := strings.TrimSpace(parts[j])
-				if strings.HasPrefix(p, eqPrefix) {
-					return true
-				}
-				if p == "--defsym" && j+1 < len(parts) && strings.HasPrefix(strings.TrimSpace(parts[j+1]), valPrefix) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func hasDefsymFlag(cfg Config, sym string) bool {
-	if cfg.Target != nil && flagsHaveDefsym(cfg.Target.LDFlags, sym) {
-		return true
-	}
-	return flagsHaveDefsym(cfg.ExtraFlags, sym) || flagsHaveDefsym(cfg.ExtLDFlags, sym)
-}
-
-func lineDefinesLinkerSym(line, sym string) bool {
-	t := strings.TrimSpace(line)
-	for _, kw := range []string{"PROVIDE_HIDDEN", "PROVIDE"} {
-		if strings.HasPrefix(t, kw) {
-			rest := strings.TrimSpace(strings.TrimPrefix(t, kw))
-			if strings.HasPrefix(rest, "(") {
-				t = strings.TrimSpace(rest[1:])
-			}
-		}
-	}
-	if !strings.HasPrefix(t, sym) {
-		return false
-	}
-	rest := strings.TrimSpace(t[len(sym):])
-	return strings.HasPrefix(rest, "=") && !strings.HasPrefix(rest, "==")
-}
-
-func scriptNeedsSymbol(scripts []string, workDir, sym string) bool {
-	referenced := false
-	for _, p := range scripts {
-		readPath := p
-		if !filepath.IsAbs(readPath) && workDir != "" {
-			readPath = filepath.Join(workDir, readPath)
-		}
-		raw, err := os.ReadFile(readPath)
-		if err != nil {
-			continue
-		}
-		text := string(raw)
-		if !strings.Contains(text, sym) {
-			continue
-		}
-		referenced = true
-		for _, line := range strings.Split(text, "\n") {
-			if lineDefinesLinkerSym(line, sym) {
-				return false
-			}
-		}
-	}
-	return referenced
-}
-
-func appendEmbeddedScriptDefaults(args []string, cfg Config, scripts []string, ldFlag func(string) string) []string {
-	if len(scripts) == 0 || cfg.Target == nil {
-		return args
-	}
-	if cfg.Target.DefaultStackSize > 0 && !hasDefsymFlag(cfg, "_stack_size") && scriptNeedsSymbol(scripts, cfg.WorkDir, "_stack_size") {
-		args = append(args, ldFlag(fmt.Sprintf("--defsym=_stack_size=%d", cfg.Target.DefaultStackSize)))
-	}
-	if !hasDefsymFlag(cfg, "_bootloader_size") && scriptNeedsSymbol(scripts, cfg.WorkDir, "_bootloader_size") {
-		args = append(args, ldFlag("--defsym=_bootloader_size=0"))
-	}
-	return args
-}
-
-func resolveEmbeddedScriptPath(script, workDir string) string {
-	script = strings.TrimSpace(script)
-	if script == "" || filepath.IsAbs(script) {
-		return script
-	}
-	local := script
-	if workDir != "" {
-		local = filepath.Join(workDir, script)
-	}
-	if _, err := os.Stat(local); err == nil {
-		return script
-	}
-	if root := target.ResolveLLGORoot(); root != "" {
-		cand := filepath.Join(root, script)
-		if _, err := os.Stat(cand); err == nil {
-			return cand
-		}
-	}
-	return script
-}
-
-func resolveTargetLDFlagScripts(flags []string, workDir string) []string {
-	if len(flags) == 0 {
-		return flags
-	}
-	var out []string
-	for i := 0; i < len(flags); i++ {
-		f := flags[i]
-		switch {
-		case (f == "-T" || f == "--script") && i+1 < len(flags):
-			resolved := resolveEmbeddedScriptPath(flags[i+1], workDir)
-			if resolved != flags[i+1] {
-				if out == nil {
-					out = slices.Clone(flags)
-				}
-				out[i+1] = resolved
-			}
-			i++
-		case strings.HasPrefix(f, "-T") && len(f) > 2:
-			resolved := resolveEmbeddedScriptPath(f[2:], workDir)
-			if resolved != f[2:] {
-				if out == nil {
-					out = slices.Clone(flags)
-				}
-				out[i] = "-T" + resolved
-			}
-		case strings.HasPrefix(f, "--script="):
-			val := strings.TrimPrefix(f, "--script=")
-			resolved := resolveEmbeddedScriptPath(val, workDir)
-			if resolved != val {
-				if out == nil {
-					out = slices.Clone(flags)
-				}
-				out[i] = "--script=" + resolved
-			}
-		}
-	}
-	if out != nil {
-		return out
-	}
-	return flags
 }
 
 func resolveEmbeddedTool(cfg Config, tools toolchain.NativeToolchain) (string, bool) {

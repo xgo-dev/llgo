@@ -14,7 +14,7 @@ func (fl *funcLowerer) emitReflectEntryHook(gb goir.Block) {
 	if fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.haveIdenticalUnderlyingType" {
 		return
 	}
-	if fl.pl.opts.Target != nil && fl.pl.opts.Target.IsBareMetal() {
+	if fl.pl.opts.Target != nil && fl.pl.opts.Target.IsFreestanding() {
 		return
 	}
 	if fl.lsig.hasSRet || len(fl.lsig.sig.Results) != 1 || fl.lsig.sig.Results[0] != fl.tl.i1T {
@@ -42,7 +42,7 @@ func (fl *funcLowerer) emitReflectRetHook(gb goir.Block) {
 	if fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.funcLayout" {
 		return
 	}
-	if fl.pl.opts.Target != nil && fl.pl.opts.Target.IsBareMetal() {
+	if fl.pl.opts.Target != nil && fl.pl.opts.Target.IsFreestanding() {
 		return
 	}
 	if gb.NumControls() < 1 {

@@ -111,6 +111,7 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay},
 		"runtime.asmcgocall",
+		"runtime.rtReflectCallNativeC",
 		"runtime.fsKeyEqual",
 		"runtime.ifaceEq",
 		"runtime.ifaceHashValue",

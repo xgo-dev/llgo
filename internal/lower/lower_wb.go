@@ -28,7 +28,8 @@ func (tl *typeLowerer) singlePtrLeaf(t goir.Type) (int64, []int, bool) {
 	case goir.TypeInterface:
 		return tl.wordSize, []int{tl.ifaceDataFieldIdx}, true
 	case goir.TypeStruct:
-		if _, err := tl.lowerMemType(t.ID()); err != nil {
+		memTID, err := tl.lowerMemType(t.ID())
+		if err != nil {
 			return 0, nil, false
 		}
 		physIdx := tl.tm.StructPhysFieldIndices(t.ID())
@@ -48,7 +49,7 @@ func (tl *typeLowerer) singlePtrLeaf(t goir.Type) (int64, []int, bool) {
 				fPhys = physIdx[i]
 			}
 			fOff := t.Field(i).Offset
-			if tl.isWrappedGoPtrField(ft) {
+			if tl.fieldIsWrappedGoPtr(memTID, fPhys) {
 				outOff = fOff
 				outPath = []int{fPhys, 0}
 				found = true

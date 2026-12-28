@@ -390,7 +390,7 @@ func (s *targetSizes) structLayout(st *gotypes.Struct, seen map[gotypes.Type]boo
 			}
 			continue
 		}
-		d := s.sizeof(ft, seen, cPtr)
+		d := s.fieldSizeof(ft, host, seen, cPtr)
 		if i == n-1 {
 			lastSize = d
 		}
@@ -481,6 +481,9 @@ func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Typ
 		}
 		k := t.Kind()
 		if k == gotypes.UnsafePointer {
+			if hostCtx && s.physPtrSize == 2 {
+				return max(s.physPtrAlign, 1)
+			}
 			return max(s.goPtrAlign, 1)
 		}
 		if k == gotypes.Int || k == gotypes.Uint || k == gotypes.Uintptr {
@@ -505,7 +508,13 @@ func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Typ
 	case *gotypes.Signature:
 		return max(s.goPtrAlign, 1)
 
-	case *gotypes.Pointer, *gotypes.Map, *gotypes.Chan:
+	case *gotypes.Pointer:
+		if hostCtx && s.physPtrSize == 2 {
+			return max(s.physPtrAlign, 1)
+		}
+		return max(s.goPtrAlign, 1)
+
+	case *gotypes.Map, *gotypes.Chan:
 		return max(s.goPtrAlign, 1)
 
 	default:
@@ -531,7 +540,7 @@ func (s *targetSizes) offsetsof(fields []*gotypes.Var, hostLayout bool, seen map
 		if offs < 0 {
 			continue
 		}
-		d := s.sizeof(f.Type(), seen, cyclic)
+		d := s.fieldSizeof(f.Type(), hostLayout, seen, cyclic)
 		if d < 0 || d > math.MaxInt64-offs {
 			offs = -1
 		} else {
@@ -543,6 +552,21 @@ func (s *targetSizes) offsetsof(fields []*gotypes.Var, hostLayout bool, seen map
 
 func (s *targetSizes) Sizeof(T gotypes.Type) int64 {
 	return s.sizeof(T, nil, nil)
+}
+
+func (s *targetSizes) fieldSizeof(T gotypes.Type, hostCtx bool, seen map[gotypes.Type]bool, cyclic *bool) int64 {
+	if hostCtx && s.physPtrSize == 2 && T != nil {
+		u := gotypes.Unalias(T).Underlying()
+		switch t := u.(type) {
+		case *gotypes.Pointer:
+			return s.physPtrSize
+		case *gotypes.Basic:
+			if t.Kind() == gotypes.UnsafePointer {
+				return s.physPtrSize
+			}
+		}
+	}
+	return s.sizeof(T, seen, cyclic)
 }
 
 func (s *targetSizes) sizeof(T gotypes.Type, seen map[gotypes.Type]bool, cyclic *bool) int64 {

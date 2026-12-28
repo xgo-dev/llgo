@@ -15,9 +15,10 @@ func DirectThunkSymbol(methodSym string) string { return ThunkSymbol(methodSym) 
 
 // PtrDirectThunkSymbol returns the distinct wrapper thunk symbol used when a
 // pointer *T to a direct-interface aggregate T invokes a promoted value-receiver
-// method (pkg.T).M. It nil-checks *T, loads the leaf pointer at offset 0, and
-// tail-calls DirectThunkSymbol(methodSym).
-func PtrDirectThunkSymbol(methodSym string) string { return "rtti.ptrthunk." + methodSym }
+// method (pkg.T).M. It uses the rtti.promoted.* prefix so runtime recover()
+// frame walkers and .llgo_pcln wrapper classification treat it transparently
+// without requiring backend musttail support.
+func PtrDirectThunkSymbol(methodSym string) string { return "rtti.promoted.ptr." + methodSym }
 
 func (e *emitter) isDirectIfaceAggregate(t goir.Type) bool {
 	return goir.IsDirectIface(t) && !goir.IsSingleGoPtrKind(t)
@@ -26,7 +27,7 @@ func (e *emitter) isDirectIfaceAggregate(t goir.Type) bool {
 // ensurePromotedPtrValueRecvThunk selects the right *T -> T value-receiver
 // wrapper thunk for concrete pointer type *T calling value-receiver methodSym:
 // when T is a direct-interface aggregate, emit PtrDirectThunkSymbol (nil-check
-// + load leaf + musttail to DirectThunkSymbol) so T and *T never collide on
+// + load leaf + wrap + call methodSym) so T and *T never collide on
 // rtti.thunk.<methodSym> while keeping defer i.M() recover() transparent.
 func (e *emitter) ensurePromotedPtrValueRecvThunk(methodSym, methName string, recvT, sig goir.Type, sigIncludesRecv bool) string {
 	if e.isDirectIfaceAggregate(recvT) {
@@ -35,14 +36,12 @@ func (e *emitter) ensurePromotedPtrValueRecvThunk(methodSym, methName string, re
 	return e.ensureValueRecvThunk(methodSym, methName, recvT, sig, sigIncludesRecv)
 }
 
-// ensurePtrToDirectIfaceValueRecvThunk synthesizes `rtti.ptrthunk.<methodSym>`
-// for a boxed *T (where T is a direct-interface aggregate) invoking promoted
-// value-receiver methodSym. It checks *T != nil (calling runtime.rtPanicWrap on
-// nil), loads the sole pointer leaf at offset 0, and tail-calls
-// `rtti.thunk.<methodSym>` so recover() inside defer i.M() sees only the
-// matching rtti.thunk frame.
+// ensurePtrToDirectIfaceValueRecvThunk synthesizes
+// `rtti.promoted.ptr.<methodSym>` for a boxed *T (where T is a direct-interface
+// aggregate) invoking promoted value-receiver methodSym. It checks *T != nil
+// (calling runtime.rtPanicWrap on nil), loads the sole pointer leaf at offset 0,
+// wraps it into T's physical aggregate type, and calls methodSym directly.
 func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName string, recvT, sig goir.Type, sigIncludesRecv bool) string {
-	directSym := e.ensureDirectIfaceValueRecvThunk(methodSym, recvT, sig, sigIncludesRecv)
 	thunkSym := PtrDirectThunkSymbol(methodSym)
 	if e.seenFuncs[thunkSym] {
 		return thunkSym
@@ -70,13 +69,22 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 	}
 
 	thunkParams := make([]lir.ParamSpec, 0, 1+len(explicitTypes)+len(resTypes))
+	calleeParams := make([]lir.ParamSpec, 0, 1+len(explicitTypes)+len(resTypes))
+
 	thunkParams = append(thunkParams, lir.ParamSpec{TypeID: e.ptrT})
+	recvSpec, _, err := e.tm.ParamSpecFor(recvT)
+	if err != nil {
+		recvSpec = lir.ParamSpec{TypeID: e.lowerSSAType(recvT)}
+	}
+	calleeParams = append(calleeParams, recvSpec)
+
 	for _, pt := range explicitTypes {
 		ps, _, err := e.tm.ParamSpecFor(pt)
 		if err != nil {
 			ps = lir.ParamSpec{TypeID: e.lowerSSAType(pt)}
 		}
 		thunkParams = append(thunkParams, ps)
+		calleeParams = append(calleeParams, ps)
 	}
 
 	rl, err := e.tm.PlanResultLayout(resTypes)
@@ -89,13 +97,24 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 	paramOffset := 0
 	if hasSRet {
 		thunkParams = append([]lir.ParamSpec{rl.SRetSpec}, thunkParams...)
+		calleeParams = append([]lir.ParamSpec{rl.SRetSpec}, calleeParams...)
 		paramOffset = 1
 	}
 
-	thunkSig := lir.FuncSig{CallConv: cc, Params: thunkParams, Results: results}
+	calleeSig := lir.FuncSig{CallConv: cc, Params: calleeParams, Results: results}
+	if !e.seenFuncs[methodSym] && !e.pkg.Func(methodSym).Valid() {
+		e.seenFuncs[methodSym] = true
+		e.cgu.AddFunc(lir.FuncSpec{
+			Sym:     methodSym,
+			Sig:     calleeSig,
+			Linkage: lir.LinkExternal,
+			Vis:     e.symVis(),
+		})
+	}
+
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym:     thunkSym,
-		Sig:     thunkSig,
+		Sig:     lir.FuncSig{CallConv: cc, Params: thunkParams, Results: results},
 		Linkage: lir.LinkOnceODR,
 		Vis:     lir.VisHidden,
 	})
@@ -131,59 +150,47 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 	bTrap.AddValue(lir.OpCall, e.voidT, int64(lir.CCGo), "runtime.rtPanicWrap", recvRTTI, methPtr, methLen)
 	bTrap.Set(lir.BlockUnreachable, nil, nil)
 
-	// Load the sole pointer leaf at byte offset 0 of *T and forward to directSym.
+	// Load the sole pointer leaf at byte offset 0 of *T, wrap it into T's
+	// physical aggregate representation, and call methodSym directly.
 	leafPtr := bOK.AddValue(lir.OpLoad, e.ptrT, e.tm.PtrAlign, "", recvPtr).ID
-	callArgs := make([]lir.ValueID, 0, len(thunkParams))
+	recvPhys := e.lowerSSAType(recvT)
+	wrappedRecv := e.wrapDirectIfaceLeaf(bOK, recvT, recvPhys, leafPtr)
+
+	callArgs := make([]lir.ValueID, 0, len(calleeParams))
 	if hasSRet {
 		callArgs = append(callArgs, sretArg)
 	}
-	callArgs = append(callArgs, leafPtr)
+	callArgs = append(callArgs, wrappedRecv)
 	callArgs = append(callArgs, explicitArgs...)
 
 	needCallSig := hasSRet || cc.Spec().RequiresExplicitCallSig
-	for _, p := range thunkParams {
+	for _, p := range calleeParams {
 		if p.Attr != 0 {
 			needCallSig = true
 			break
 		}
 	}
-	// Use musttail on native EH platforms (AddrSize > 2, CCGo) so rtti.ptrthunk
-	// pops its frame before directSym runs, leaving only rtti.thunk.<methodSym>
-	// above the method for recover().
-	useMustTail := e.tm.AddrSize > 2 && cc == lir.CCGo
 
 	switch len(results) {
 	case 0:
-		cv := bOK.AddValue(lir.OpCall, e.voidT, int64(cc), directSym, callArgs...)
-		if useMustTail {
-			cv.AddFlags(lir.FlagMustTail)
-		} else {
-			cv.AddFlags(lir.FlagNoInline)
-		}
+		cv := bOK.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
+		cv.AddFlags(lir.FlagNoInline)
 		if needCallSig {
-			fn.SetCallSig(cv.ID, thunkSig)
+			fn.SetCallSig(cv.ID, calleeSig)
 		}
 		bOK.Set(lir.BlockRet, nil, nil)
 	case 1:
-		rv := bOK.AddValue(lir.OpCall, results[0], int64(cc), directSym, callArgs...)
-		if useMustTail {
-			rv.AddFlags(lir.FlagMustTail)
-		} else {
-			rv.AddFlags(lir.FlagNoInline)
-		}
+		rv := bOK.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
+		rv.AddFlags(lir.FlagNoInline)
 		if needCallSig {
-			fn.SetCallSig(rv.ID, thunkSig)
+			fn.SetCallSig(rv.ID, calleeSig)
 		}
 		bOK.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
 	default:
-		tup := bOK.AddValue(lir.OpCall, multiRetStruct, int64(cc), directSym, callArgs...)
-		if useMustTail {
-			tup.AddFlags(lir.FlagMustTail)
-		} else {
-			tup.AddFlags(lir.FlagNoInline)
-		}
+		tup := bOK.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
+		tup.AddFlags(lir.FlagNoInline)
 		if needCallSig {
-			fn.SetCallSig(tup.ID, thunkSig)
+			fn.SetCallSig(tup.ID, calleeSig)
 		}
 		rets := make([]lir.ValueID, len(results))
 		for ri, rt := range results {

@@ -125,12 +125,27 @@ func rtReflectIsNativeTwoWordHdr(t *rtABIType) bool {
 	return k == abi.String || k == abi.Interface
 }
 
+const (
+	rtNativeRetVoid    uint8 = 0
+	rtNativeRetInt1    uint8 = 1
+	rtNativeRetInt2    uint8 = 2
+	rtNativeRetFloat32 uint8 = 3
+	rtNativeRetFloat64 uint8 = 4
+	rtNativeRetSRet16  uint8 = 5
+)
+
+//go:nosplit
+func rtReflectFloat32ToBits(v float32) uint64 {
+	return uint64(*(*uint32)(unsafe.Pointer(&v)))
+}
+
 // rtReflectPlanNativeC validates that a native //llgo:cdecl / //llgo:stdcall
 // function signature matches the platform C ABI supported by
-// rtReflectCallDispatch and returns (shape, ok). Signatures whose C ABI
-// differs from CCGo (such as aggregate structs like struct{ a, b int32 },
-// arrays, slices, complex values, variadic calls, or stack-spilled args)
-// return (_, false) so reflectcall fails closed instead of corrupting registers.
+// rtReflectCallNativeC and returns (retKind, ok). Signatures whose C ABI
+// differs from the supported register/16B-return forms (such as aggregate
+// structs like struct{ a, b int32 }, arrays, slices, complex values, variadic
+// calls, or stack-spilled args) return (_, false) so reflectcall fails closed
+// instead of corrupting registers.
 func rtReflectPlanNativeC(info *rtReflectSigInfo) (uint8, bool) {
 	ftyp := info.ftyp
 	if ftyp == nil || info.isMethod {
@@ -151,21 +166,29 @@ func rtReflectPlanNativeC(info *rtReflectSigInfo) (uint8, bool) {
 	numOut := int(ftyp.outCount & ((1 << 15) - 1))
 
 	// 1. Validate return shape and determine whether platform C ABI uses sret.
-	shape := rtRetShapeDefault
+	retKind := rtNativeRetVoid
 	usesSRet := false
 	switch numOut {
 	case 0:
-		// void
+		retKind = rtNativeRetVoid
 	case 1:
 		rt := rtReflectFuncParamAt(base, numIn)
 		switch {
-		case rtReflectIsNativeIntOrPtr(rt), rtReflectIsNativeFloat(rt):
-			// Single scalar register return (rax/xmm0 or x0/d0).
+		case rtReflectIsNativeIntOrPtr(rt):
+			retKind = rtNativeRetInt1
+		case rtReflectIsNativeFloat(rt):
+			if abi.Kind(rt.kind&abiKindMask) == abi.Float32 {
+				retKind = rtNativeRetFloat32
+			} else {
+				retKind = rtNativeRetFloat64
+			}
 		case rtReflectIsNativeTwoWordHdr(rt):
 			// 16-byte string/interface: 2 int regs on SysV64/ARM64; hidden sret on Win64.
 			if isWin64 {
-				shape = rtRetShapeSRet
+				retKind = rtNativeRetSRet16
 				usesSRet = true
+			} else {
+				retKind = rtNativeRetInt2
 			}
 		default:
 			return 0, false
@@ -182,14 +205,16 @@ func rtReflectPlanNativeC(info *rtReflectSigInfo) (uint8, bool) {
 		}
 		off1 := rtReflectAlignUp(r0.size, al1)
 		// Require field 0 in word 0 and field 1 in word 1 (16B total) so
-		// platform C ABI matches CCGo's 2-register return (e.g. (bool, int),
+		// platform C ABI matches a 2-word register/sret return (e.g. (bool, int),
 		// (int, int)) and rejects sub-word packed pairs like (int32, int32).
 		if off1 != 8 || r1.size > 8 {
 			return 0, false
 		}
 		if isWin64 {
-			shape = rtRetShapeSRet
+			retKind = rtNativeRetSRet16
 			usesSRet = true
+		} else {
+			retKind = rtNativeRetInt2
 		}
 	default:
 		return 0, false
@@ -246,5 +271,5 @@ func rtReflectPlanNativeC(info *rtReflectSigInfo) (uint8, bool) {
 	}
 
 	info.nativeC = true
-	return shape, true
+	return retKind, true
 }

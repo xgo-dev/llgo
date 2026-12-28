@@ -248,7 +248,11 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		if ord, ok := fl.runtimeAtomicLoadOrder(v, elemT, fl.pl.cgu.Type(physT).Kind()); ok {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicLoad, physT, ord, "", srcPtr)
 		} else {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(elemT.Align(), 1), "", srcPtr)
+			loadAlign := max(elemT.Align(), 1)
+			if fl.tl.addrSize == 2 {
+				loadAlign = min(loadAlign, max(fl.tl.i64Align, 1))
+			}
+			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, loadAlign, "", srcPtr)
 		}
 		fl.setValDebug(lid, v)
 		if elemT.HasPointers() {
@@ -292,7 +296,11 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 				}
 			}
 		}
-		fl.emitLoweredStore(v, dstPtr, srcVal, valT, max(valT.Align(), 1))
+		storeAlign := max(valT.Align(), 1)
+		if fl.tl.addrSize == 2 {
+			storeAlign = min(storeAlign, max(fl.tl.i64Align, 1))
+		}
+		fl.emitLoweredStore(v, dstPtr, srcVal, valT, storeAlign)
 		return nil
 
 	case goir.OpFieldAddr:

@@ -428,15 +428,11 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 	}
 
 	// 3. Emit remaining instructions in block order.
-	mtCall, _ := mustTailMultiRetCall(fs.fn, b)
 	terminated := false
 	for vi := 0; vi < b.NumValues(); vi++ {
 		v := fs.fn.Value(b.ValueID(vi))
 		idx := int(v.ID)
 		if v.Op == lir.OpPhi || fs.isInlineVal[idx] || fs.isHoistedAlloca[idx] || fs.isInvokeCtrl[idx] {
-			continue
-		}
-		if mtCall != nil && v.Op == lir.OpSelectN && v.NumArgs() == 1 && v.Arg(0).ID == mtCall.ID {
 			continue
 		}
 		locID := e.debugLocForValue(fs, v)
@@ -698,7 +694,39 @@ func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
 			e.out.WriteByte('\n')
 			return nil
 		default:
-			return e.emitMultiRet(fs, b)
+			retTy, err := e.funcReturnType(fs.fn.Spec.Sig)
+			if err != nil {
+				return err
+			}
+			agg := "poison"
+			for i := 0; i < n; i++ {
+				rv := fs.fn.Value(b.Control(i))
+				rTy, err := e.llvmType(rv.TypeID)
+				if err != nil {
+					return err
+				}
+				next := fs.nextTmp("ret")
+				e.out.WriteString("  ")
+				e.out.WriteString(next)
+				e.out.WriteString(" = insertvalue ")
+				e.out.WriteString(retTy)
+				e.out.WriteByte(' ')
+				e.out.WriteString(agg)
+				e.out.WriteString(", ")
+				e.out.WriteString(rTy)
+				e.out.WriteByte(' ')
+				e.out.WriteString(fs.valExpr[int(rv.ID)])
+				e.out.WriteString(", ")
+				e.out.WriteString(strconv.Itoa(i))
+				e.out.WriteByte('\n')
+				agg = next
+			}
+			e.out.WriteString("  ret ")
+			e.out.WriteString(retTy)
+			e.out.WriteByte(' ')
+			e.out.WriteString(agg)
+			e.out.WriteByte('\n')
+			return nil
 		}
 
 	case lir.BlockUnreachable:

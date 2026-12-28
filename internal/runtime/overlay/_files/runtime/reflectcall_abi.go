@@ -464,9 +464,29 @@ func (p *rtReflectPackedArgs) emitABITypeFromRegs(t *rtABIType, regArgs *abi.Reg
 	}
 	ws := unsafe.Sizeof(uintptr(0))
 	switch abi.Kind(t.kind & abiKindMask) {
+	case abi.Bool:
+		p.pushInt(rtReflectGetIntReg(regArgs, *ireg)&1, 1)
+		*ireg++
+	case abi.Int8:
+		p.pushInt(uintptr(int(int8(rtReflectGetIntReg(regArgs, *ireg)))), 1)
+		*ireg++
+	case abi.Uint8:
+		p.pushInt(uintptr(uint8(rtReflectGetIntReg(regArgs, *ireg))), 1)
+		*ireg++
+	case abi.Int16:
+		p.pushInt(uintptr(int(int16(rtReflectGetIntReg(regArgs, *ireg)))), 2)
+		*ireg++
+	case abi.Uint16:
+		p.pushInt(uintptr(uint16(rtReflectGetIntReg(regArgs, *ireg))), 2)
+		*ireg++
+	case abi.Int32:
+		p.pushInt(uintptr(int(int32(rtReflectGetIntReg(regArgs, *ireg)))), 4)
+		*ireg++
+	case abi.Uint32:
+		p.pushInt(uintptr(uint32(rtReflectGetIntReg(regArgs, *ireg))), 4)
+		*ireg++
 	case abi.UnsafePointer, abi.Pointer, abi.Chan, abi.Map, abi.Func,
-		abi.Bool, abi.Int, abi.Uint, abi.Int8, abi.Uint8,
-		abi.Int16, abi.Uint16, abi.Int32, abi.Uint32, abi.Uintptr:
+		abi.Int, abi.Uint, abi.Uintptr:
 		p.pushInt(rtReflectGetIntReg(regArgs, *ireg), t.size)
 		*ireg++
 	case abi.Int64, abi.Uint64:

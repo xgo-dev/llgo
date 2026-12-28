@@ -619,6 +619,12 @@ func buildCgoPreambleClangArgs(
 	if mmcu := avrMMCUFlag(spec); mmcu != "" {
 		args = append(args, mmcu)
 	}
+	if spec != nil && spec.IsBareMetal() {
+		args = append(args, "-ffreestanding")
+		if abi := strings.TrimSpace(spec.TargetABI); abi != "" {
+			args = append(args, "-mabi="+abi)
+		}
+	}
 	if spec != nil && len(spec.CFlags) > 0 {
 		args = append(args, spec.CFlags...)
 	}

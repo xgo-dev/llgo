@@ -2,7 +2,6 @@ package llvm
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -469,76 +468,6 @@ func (e *emitter) emitResume(fs *funcState, v *lir.Value) error {
 	e.out.WriteString(argTy)
 	e.out.WriteByte(' ')
 	e.out.WriteString(fs.valExpr[argIdx])
-	e.out.WriteByte('\n')
-	return nil
-}
-
-// mustTailMultiRetCall reports whether b returns the exact elements of a
-// multi-return FlagMustTail OpCall via passthrough OpSelectN(call, 0..n-1).
-func mustTailMultiRetCall(fn *lir.Func, b *lir.Block) (*lir.Value, bool) {
-	if b.Kind() != lir.BlockRet || b.NumControls() < 2 {
-		return nil, false
-	}
-	var callV *lir.Value
-	for i := 0; i < b.NumControls(); i++ {
-		rv := fn.Value(b.Control(i))
-		if rv.Op != lir.OpSelectN || rv.AuxInt != int64(i) || rv.NumArgs() != 1 {
-			return nil, false
-		}
-		src := rv.Arg(0)
-		if src.Op != lir.OpCall || src.Flags&FlagMustTail == 0 {
-			return nil, false
-		}
-		if callV == nil {
-			callV = src
-		} else if callV.ID != src.ID {
-			return nil, false
-		}
-	}
-	return callV, callV != nil
-}
-
-func (e *emitter) emitMultiRet(fs *funcState, b *lir.Block) error {
-	retTy, err := e.funcReturnType(fs.fn.Spec.Sig)
-	if err != nil {
-		return err
-	}
-	if mtCall, ok := mustTailMultiRetCall(fs.fn, b); ok {
-		e.out.WriteString("  ret ")
-		e.out.WriteString(retTy)
-		e.out.WriteByte(' ')
-		e.out.WriteString(fs.valExpr[int(mtCall.ID)])
-		e.out.WriteByte('\n')
-		return nil
-	}
-	n := b.NumControls()
-	agg := "poison"
-	for i := 0; i < n; i++ {
-		rv := fs.fn.Value(b.Control(i))
-		rTy, err := e.llvmType(rv.TypeID)
-		if err != nil {
-			return err
-		}
-		next := fs.nextTmp("ret")
-		e.out.WriteString("  ")
-		e.out.WriteString(next)
-		e.out.WriteString(" = insertvalue ")
-		e.out.WriteString(retTy)
-		e.out.WriteByte(' ')
-		e.out.WriteString(agg)
-		e.out.WriteString(", ")
-		e.out.WriteString(rTy)
-		e.out.WriteByte(' ')
-		e.out.WriteString(fs.valExpr[int(rv.ID)])
-		e.out.WriteString(", ")
-		e.out.WriteString(strconv.Itoa(i))
-		e.out.WriteByte('\n')
-		agg = next
-	}
-	e.out.WriteString("  ret ")
-	e.out.WriteString(retTy)
-	e.out.WriteByte(' ')
-	e.out.WriteString(agg)
 	e.out.WriteByte('\n')
 	return nil
 }

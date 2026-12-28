@@ -56,4 +56,38 @@ SECTIONS { .stack : { . += _stack_size; } }
 			}
 		})
 	}
+
+	// 3. Inline PROVIDE / assignment anywhere on a line suppresses defaults,
+	//    while comments containing PROVIDE or symbol names are ignored.
+	inlineScript := `
+/* _bootloader_size = 0; PROVIDE(_stack_size = 999); */
+// _stack_size = 999;
+SECTIONS { PROVIDE(_bootloader_size = 512); .stack : { . += _stack_size; } }
+`
+	if err := os.WriteFile(filepath.Join(dir, "inline.ld"), []byte(inlineScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inlineArgs := appendEmbeddedScriptDefaults(nil, Config{Target: spec, WorkDir: dir}, []string{"inline.ld"}, ldFlag)
+	inlineJoined := strings.Join(inlineArgs, " ")
+	if !strings.Contains(inlineJoined, "--defsym=_stack_size=256") {
+		t.Fatalf("expected _stack_size default when only commented out, got %q", inlineJoined)
+	}
+	if strings.Contains(inlineJoined, "_bootloader_size") {
+		t.Fatalf("inline PROVIDE(_bootloader_size = 512) must not be overridden, got %q", inlineJoined)
+	}
+
+	commentOnlyScript := `/* _stack_size _bootloader_size */`
+	if err := os.WriteFile(filepath.Join(dir, "comment.ld"), []byte(commentOnlyScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := appendEmbeddedScriptDefaults(nil, Config{Target: spec, WorkDir: dir}, []string{"comment.ld"}, ldFlag); len(got) != 0 {
+		t.Fatalf("comment-only symbol mentions must not trigger defaults, got %v", got)
+	}
+
+	// 4. Split ["--defsym", "k=v"] pairs must forward together through Clang driver as "-Wl,--defsym,k=v".
+	gotDriver := appendTargetLDFlags(nil, []string{"--defsym", "_stack_size=256", "--defsym=_bootloader_size=0"}, false, true)
+	wantDriver := []string{"-Wl,--defsym,_stack_size=256", "-Wl,--defsym=_bootloader_size=0"}
+	if strings.Join(gotDriver, "|") != strings.Join(wantDriver, "|") {
+		t.Fatalf("appendTargetLDFlags(driver) = %v, want %v", gotDriver, wantDriver)
+	}
 }

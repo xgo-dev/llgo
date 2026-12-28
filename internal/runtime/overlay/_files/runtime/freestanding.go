@@ -107,8 +107,6 @@ type fsMapIter struct {
 	idx  int
 }
 
-var fsZeroVal [128]byte
-
 func fsZeroElem(elemSize uintptr) unsafe.Pointer {
 	if elemSize <= uintptr(len(fsZeroVal)) {
 		return unsafe.Pointer(&fsZeroVal[0])

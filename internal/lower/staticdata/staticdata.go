@@ -172,10 +172,14 @@ func (b *builder) toLIRRelocs(rs []goir.GlobalReloc) []lir.Reloc {
 	out := make([]lir.Reloc, len(rs))
 	for i, r := range rs {
 		sym := r.Sym
-		if r.Kind == goir.GlobalRelocFuncVal {
+		kind := lir.RelocAbsPtr
+		switch r.Kind {
+		case goir.GlobalRelocFuncVal:
 			sym = b.internFuncVal(r.Sym)
+		case goir.GlobalRelocFuncAddr:
+			kind = lir.RelocAbsFuncPtr
 		}
-		out[i] = lir.Reloc{Offset: r.Offset, Sym: sym, Addend: r.Addend, Kind: lir.RelocAbsPtr}
+		out[i] = lir.Reloc{Offset: r.Offset, Sym: sym, Addend: r.Addend, Kind: kind}
 	}
 	return out
 }

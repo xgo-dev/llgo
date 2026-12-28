@@ -1,6 +1,7 @@
 package reflectdata_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -107,21 +108,29 @@ func TestIsDirectIfaceAggregatesAndDirectThunk(t *testing.T) {
 		}
 	}
 	pthunkSym := reflectdata.PtrDirectThunkSymbol("(main.OnePtr).Get")
+	if !strings.HasPrefix(pthunkSym, "rtti.promoted.") {
+		t.Fatalf("PtrDirectThunkSymbol = %q, want rtti.promoted.* prefix for recover() transparency", pthunkSym)
+	}
 	pthunk := cgu.Func(pthunkSym)
 	if pthunk == nil {
 		t.Fatalf("expected pointer-to-direct-iface thunk %q in CGU", pthunkSym)
 	}
-	hasPanicWrap, hasTailToDirect := false, false
+	hasPanicWrap, hasMethodCall := false, false
 	for _, sym := range collectFuncCallSyms(pthunk) {
 		if sym == "runtime.rtPanicWrap" {
 			hasPanicWrap = true
 		}
-		if sym == dthunkSym {
-			hasTailToDirect = true
+		if sym == "(main.OnePtr).Get" {
+			hasMethodCall = true
 		}
 	}
-	if !hasPanicWrap || !hasTailToDirect {
-		t.Fatalf("%s must check nil (hasPanicWrap=%v) and forward to %s (hasTailToDirect=%v)", pthunkSym, hasPanicWrap, dthunkSym, hasTailToDirect)
+	if !hasPanicWrap || !hasMethodCall {
+		t.Fatalf("%s must check nil (hasPanicWrap=%v) and call (main.OnePtr).Get directly (hasMethodCall=%v)", pthunkSym, hasPanicWrap, hasMethodCall)
+	}
+	for vi := range pthunk.NumValues() {
+		if pthunk.Value(lir.ValueID(vi)).Flags&lir.FlagMustTail != 0 {
+			t.Fatalf("%s must not emit FlagMustTail (breaks x86_64 -O0 and Wasm)", pthunkSym)
+		}
 	}
 
 	// Check ABI descriptor direct-iface bit: TFlag (offset 20) on Go 1.26+, Kind_ (offset 23) on Go 1.25.

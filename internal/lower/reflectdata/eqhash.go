@@ -209,17 +209,17 @@ func (e *emitter) ensureChildHelpers(t goir.Type, eq bool) {
 func (e *emitter) emitValueEq(blk *lir.Block, t goir.Type, pa, pb lir.ValueID) lir.ValueID {
 	switch t.Kind() {
 	case goir.TypeFloat32, goir.TypeFloat64:
-		ft, align := e.f32T, int64(4)
+		ft, align := e.f32T, min(int64(4), max(e.i64Align, 1))
 		if t.Kind() == goir.TypeFloat64 {
-			ft, align = e.f64T, e.i64Align
+			ft, align = e.f64T, max(e.i64Align, 1)
 		}
 		va := blk.AddValue(lir.OpLoad, ft, align, "", pa).ID
 		vb := blk.AddValue(lir.OpLoad, ft, align, "", pb).ID
 		return blk.AddValue(lir.OpFCmp, e.i1T, lir.FCmpOEQ, "", va, vb).ID
 	case goir.TypeComplex64, goir.TypeComplex128:
-		ft, align, step := e.f32T, int64(4), int64(4)
+		ft, align, step := e.f32T, min(int64(4), max(e.i64Align, 1)), int64(4)
 		if t.Kind() == goir.TypeComplex128 {
-			ft, align, step = e.f64T, e.i64Align, 8
+			ft, align, step = e.f64T, max(e.i64Align, 1), 8
 		}
 		eqR := blk.AddValue(lir.OpFCmp, e.i1T, lir.FCmpOEQ, "",
 			blk.AddValue(lir.OpLoad, ft, align, "", pa).ID,
@@ -246,6 +246,9 @@ func (e *emitter) emitValueEq(blk *lir.Block, t goir.Type, pa, pb lir.ValueID) l
 	default:
 		pt := e.scalarPhysType(t)
 		align := max(t.Align(), 1)
+		if e.tm.AddrSize == 2 {
+			align = min(align, max(e.i64Align, 1))
+		}
 		return blk.AddValue(lir.OpICmp, e.i1T, lir.ICmpEQ, "",
 			blk.AddValue(lir.OpLoad, pt, align, "", pa).ID,
 			blk.AddValue(lir.OpLoad, pt, align, "", pb).ID).ID
@@ -302,7 +305,12 @@ func (e *emitter) synthesizeHash(t goir.Type) string {
 			if f.Name == "_" || ft.Size() == 0 {
 				continue
 			}
-			h = e.emitValueHash(b0, ft, b0.AddValue(lir.OpFieldPtr, e.ptrT, f.Offset, "", p).ID, h)
+			fp := b0.AddValue(lir.OpFieldPtr, e.ptrT, f.Offset, "", p).ID
+			if t.HasHostLayout() && e.tm.AddrSize == 2 && (ft.Kind() == goir.TypePointer || ft.Kind() == goir.TypeUnsafePtr) {
+				h = e.emitMemHash(b0, e.tm.AddrSize, fp, h)
+				continue
+			}
+			h = e.emitValueHash(b0, ft, fp, h)
 		}
 		b0.Set(lir.BlockRet, []lir.ValueID{h}, nil)
 

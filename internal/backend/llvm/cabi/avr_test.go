@@ -131,3 +131,57 @@ func TestAVRAggregateParamReturnAndVariadicABI(t *testing.T) {
 		t.Fatalf("AVR variadic i16 = %+v, want unpromoted PassDirect i16", vaI16)
 	}
 }
+
+func TestAVRReducedTinyReturnCutoff(t *testing.T) {
+	tinySpec := &target.Spec{
+		Name:      "attiny10",
+		Triple:    "avr-unknown-unknown",
+		CPU:       "attiny10",
+		BuildTags: []string{"avr", "avrtiny", "baremetal"},
+	}
+	tinySpec.Finalize()
+	tinyCT := ResolveTarget(tinySpec, 2)
+	if tinyCT.Family != FamilyAVR || !tinyCT.AVRReducedTiny {
+		t.Fatalf("attiny10 cabi.Target = %+v, want FamilyAVR + AVRReducedTiny=true", tinyCT)
+	}
+
+	megaSpec, err := target.Resolve("", "", "atmega328p")
+	if err != nil {
+		t.Fatalf("target.Resolve(atmega328p): %v", err)
+	}
+	megaCT := ResolveTarget(megaSpec, 2)
+	if megaCT.AVRReducedTiny {
+		t.Fatalf("atmega328p must not set AVRReducedTiny")
+	}
+
+	cgu := lir.NewCGU("avrtiny_cabi", 2)
+	i8T := cgu.AddType(lir.PhysI8, 1, 1)
+	s4 := cgu.AddStructType(4, 1, false, cgu.AddArrayType(i8T, 4))
+	s5 := cgu.AddStructType(5, 1, false, cgu.AddArrayType(i8T, 5))
+
+	// attiny10 (avrtiny): <= 4B returned in registers, >= 5B returned via sret.
+	plan4, err := ComputePlan(tinyCT, cgu, lir.FuncSig{CallConv: lir.CCC, Results: []lir.TypeID{s4}}, false)
+	if err != nil {
+		t.Fatalf("ComputePlan(attiny10, s4): %v", err)
+	}
+	if plan4.Ret.Kind != RetCoerce || plan4.Ret.HiddenSRet {
+		t.Fatalf("attiny10 4B return = %+v, want RetCoerce in regs", plan4.Ret)
+	}
+
+	plan5, err := ComputePlan(tinyCT, cgu, lir.FuncSig{CallConv: lir.CCC, Results: []lir.TypeID{s5}}, false)
+	if err != nil {
+		t.Fatalf("ComputePlan(attiny10, s5): %v", err)
+	}
+	if plan5.Ret.Kind != RetSRet || !plan5.Ret.HiddenSRet {
+		t.Fatalf("attiny10 5B return = %+v, want RetSRet", plan5.Ret)
+	}
+
+	// Standard AVR (atmega328p): 5B still returns in registers.
+	megaPlan5, err := ComputePlan(megaCT, cgu, lir.FuncSig{CallConv: lir.CCC, Results: []lir.TypeID{s5}}, false)
+	if err != nil {
+		t.Fatalf("ComputePlan(atmega328p, s5): %v", err)
+	}
+	if megaPlan5.Ret.Kind != RetCoerce || megaPlan5.Ret.HiddenSRet {
+		t.Fatalf("atmega328p 5B return = %+v, want RetCoerce in regs", megaPlan5.Ret)
+	}
+}

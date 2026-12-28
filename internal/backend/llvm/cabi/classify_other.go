@@ -406,9 +406,13 @@ func avrSmallCoerce(sz int64) CoerceType {
 	}
 }
 
-func (avrClassifier) ClassifyReturn(_ Target, ty Type) RetPlan {
+func (avrClassifier) ClassifyReturn(t Target, ty Type) RetPlan {
 	base := RetPlan{Size: ty.Size, Align: max(ty.Align, 1)}
-	if ty.Size <= 8 {
+	maxRetBytes := int64(8)
+	if t.AVRReducedTiny {
+		maxRetBytes = 4
+	}
+	if ty.Size <= maxRetBytes {
 		base.Kind = RetCoerce
 		base.CoerceTypes = []CoerceType{avrSmallCoerce(ty.Size)}
 		base.CoerceOffsets = []int64{0}

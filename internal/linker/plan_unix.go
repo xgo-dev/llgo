@@ -372,7 +372,7 @@ func appendTargetLDFlags(args, flags []string, direct, hasGCSections bool) []str
 				i++
 				args = append(args, flags[i])
 			}
-		case "-z", "-u", "-Map", "-rpath", "-soname", "-m":
+		case "-z", "-u", "-Map", "-rpath", "-soname", "-m", "--defsym", "--script":
 			if i+1 < len(flags) {
 				i++
 				args = append(args, "-Wl,"+f+","+flags[i])

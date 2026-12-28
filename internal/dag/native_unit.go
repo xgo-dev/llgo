@@ -338,6 +338,19 @@ func avrMMCUFlag(spec *target.Spec) string {
 	return ""
 }
 
+func isAsmAllowedTargetCFlag(f string) bool {
+	if f == "" {
+		return false
+	}
+	if strings.HasPrefix(f, "-f") || strings.HasPrefix(f, "-std=") || strings.HasPrefix(f, "-O") {
+		return false
+	}
+	if strings.HasPrefix(f, "-W") && !strings.HasPrefix(f, "-Wa,") {
+		return false
+	}
+	return true
+}
+
 func buildNativeUnitClangArgs(
 	spec *target.Spec,
 	native *toolchain.NativeToolchain,
@@ -376,7 +389,7 @@ func buildNativeUnitClangArgs(
 	}
 	if spec != nil && len(spec.CFlags) > 0 {
 		for _, f := range spec.CFlags {
-			if isAsm && strings.HasPrefix(f, "-fsanitize=") {
+			if isAsm && !isAsmAllowedTargetCFlag(f) {
 				continue
 			}
 			args = append(args, f)

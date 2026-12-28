@@ -193,6 +193,7 @@ var symTable = map[string]SymAttr{
 	"runtime.ifaceHashValue":             AttrNonSuspendingIndirect,
 	"runtime.fsKeyEqual":                 AttrNonSuspendingIndirect,
 	"runtime.asmcgocall":                 AttrNonSuspendingIndirect,
+	"runtime.rtReflectCallNativeC":       AttrNonSuspendingIndirect,
 	"runtime.libcCall":                   AttrNonSuspendingIndirect,
 	"syscall.cgocaller":                  AttrNonSuspendingIndirect,
 	"runtime.godebugNotify":              AttrNonSuspendingIndirect,

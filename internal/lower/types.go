@@ -332,7 +332,8 @@ func (tl *typeLowerer) ptrExtractPaths(t goir.Type) [][]int {
 		return [][]int{{tl.ifaceDataFieldIdx}}
 	case goir.TypeStruct:
 		// Ensure memType is lowered so structPhysFieldIdx is populated.
-		if _, err := tl.lowerMemType(t.ID()); err != nil {
+		memTID, err := tl.lowerMemType(t.ID())
+		if err != nil {
 			return nil
 		}
 		physIdx := tl.tm.StructPhysFieldIndices(t.ID())
@@ -346,9 +347,10 @@ func (tl *typeLowerer) ptrExtractPaths(t goir.Type) [][]int {
 			if i < len(physIdx) {
 				fPhys = physIdx[i]
 			}
-			// On Wasm32, a pointer field inside a struct has memType GoPtrMemT
-			// ({ptr, i32}), so extracting field 0 yields PhysPtr.
-			if tl.isWrappedGoPtrField(ft) {
+			// On Wasm32/AVR, an ordinary Go pointer field inside a struct has
+			// memType GoPtrMemT ({ptr, i32}/{ptr, i16}), whereas an AVR
+			// HostLayout C pointer field is bare PhysPtr.
+			if tl.fieldIsWrappedGoPtr(memTID, fPhys) {
 				out = append(out, []int{fPhys, 0})
 				continue
 			}

@@ -210,6 +210,13 @@ func MultiResultLayout(sig Type) (totalSize int64, offsets []int64) {
 	return alignUpChecked(offset, maxAlign), offsets
 }
 
+func (p *Package) hostFieldSize(ft *typeRecord) int64 {
+	if p.addrSize == 2 && (ft.kind == TypePointer || ft.kind == TypeUnsafePtr) {
+		return p.addrSize
+	}
+	return ft.size
+}
+
 func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int64, fields []FieldDesc) typeRecord {
 	if size < 0 {
 		panic("goir: AddHostStructType size must be non-negative")
@@ -230,16 +237,17 @@ func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int6
 			f.PkgPath = normalizeIdentPkg(f.Name, f.PkgPath, p.pkgPath)
 		}
 		ft := &p.types[f.TypeID]
+		fsz := p.hostFieldSize(ft)
 		if f.Offset < 0 {
 			panic("goir: AddHostStructType field offset must be non-negative")
 		}
 		if i > 0 && f.Offset < prevEnd {
 			panic("goir: AddHostStructType field overlaps previous field")
 		}
-		if ft.size > math.MaxInt64-f.Offset || f.Offset+ft.size > size {
+		if fsz > math.MaxInt64-f.Offset || f.Offset+fsz > size {
 			panic("goir: AddHostStructType field exceeds struct size")
 		}
-		prevEnd = f.Offset + ft.size
+		prevEnd = f.Offset + fsz
 		if ft.hasPtrs {
 			hasPtrs = true
 		}
