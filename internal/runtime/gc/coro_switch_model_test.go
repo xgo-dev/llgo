@@ -32,20 +32,28 @@ const (
 	coroMutantRecoverOmitsDeferUnwindHostSlot
 	coroMutantCoroStepKillsGoexitPendingWithLiveSusp
 	coroMutantEndCatchDropsPanicOnDeferSuspend
+	coroMutantPreemptPollRecursesSingleMCoro
+	coroMutantSuspendRecoverLeaksOuterPanic
+	coroMutantEndCatchWrapsPreexistingEntrySusp
+	coroMutantCoroExitSubtractsDonatedLock
+	coroMutantCoroCheckOmitsCBDepth
 )
 
 const (
-	csModeNormalBlock         uint8 = 0  // Producer blocks on <-ch/Sleep then yield(7)
-	csModeYield               uint8 = 1  // Producer calls Gosched then yield(7)
-	csModeCCallbackPark       uint8 = 2  // Producer enters C->Go callback and direct-parks on <-ch
-	csModeGoexitAfter         uint8 = 3  // Producer blocks on <-ch then calls runtime.Goexit()
-	csModeStopInPanic         uint8 = 4  // Consumer panicking (ehInUnwind) calls defer stop(); prod defer blocks on <-ch
-	csModeLockOSThread        uint8 = 5  // Producer on gMainM calls LockOSThread -> Sleep -> UnlockOSThread -> yield(7)
-	csModeSingleMLongSibling  uint8 = 6  // Single-M direct coro wait with sibling 1-hour timer armed
-	csModeForeignNestedDirect uint8 = 7  // Foreign M (mp.id<0) nested iter.Pull outer.gp direct-parked on inner.waitDone
-	csModeDeferUnwindReplace  uint8 = 8  // Coro-split $deferUnwind replacement panic recovered by consumer defer
-	csModeGoexitDeferSuspend  uint8 = 9  // Producer Goexit defer suspends on Sleep/yield via goexitDeferResume
-	csModePanicDeferSuspend   uint8 = 10 // Producer panic defer suspends on Sleep/yield via panicDeferResume then recovers
+	csModeNormalBlock           uint8 = 0  // Producer blocks on <-ch/Sleep then yield(7)
+	csModeYield                 uint8 = 1  // Producer calls Gosched then yield(7)
+	csModeCCallbackPark         uint8 = 2  // Producer enters C->Go callback and direct-parks on <-ch
+	csModeGoexitAfter           uint8 = 3  // Producer blocks on <-ch then calls runtime.Goexit()
+	csModeStopInPanic           uint8 = 4  // Consumer panicking (ehInUnwind) calls defer stop(); prod defer blocks on <-ch
+	csModeLockOSThread          uint8 = 5  // Producer on gMainM calls LockOSThread -> Sleep -> UnlockOSThread -> yield(7)
+	csModeSingleMLongSibling    uint8 = 6  // Single-M direct coro wait with sibling 1-hour timer armed
+	csModeForeignNestedDirect   uint8 = 7  // Foreign M (mp.id<0) nested iter.Pull outer.gp direct-parked on inner.waitDone
+	csModeDeferUnwindReplace    uint8 = 8  // Coro-split $deferUnwind replacement panic recovered by consumer defer
+	csModeGoexitDeferSuspend    uint8 = 9  // Producer Goexit defer suspends on Sleep/yield via goexitDeferResume
+	csModePanicDeferSuspend     uint8 = 10 // Producer panic defer suspends on Sleep/yield via panicDeferResume then recovers
+	csModeSuspendReplaceRecover uint8 = 11 // Suspending recovering defer clears replaced host panic via catchPC/ownerFP
+	csModeEntrySuspGuard        uint8 = 12 // Pre-existing gTLS.suspFrame on ehEnterLpad is not wrapped by inner panic
+	csModeCoroLockDonatedAndCB  uint8 = 13 // Donated LockOSThread preserved on exit + C-callback depth mismatch caught
 )
 
 const (
@@ -107,6 +115,9 @@ type coroSwitchState struct {
 	goexitDeferDropped bool // rtCoroStepOnce killed gp on gFlagGoexitPending despite live susp
 	panicWrapped       bool // ehEndCatch wrapped suspended defer in rtPanicDeferFrame{ex}
 	prodPanicLost      bool // resumed defer recover() returned nil because panic was lost
+	staleSuspWrapped   bool // ehEndCatch falsely wrapped pre-existing entrySusp on inner panic
+	donatedLockClobb   bool // rtCoroStepOnce subtracted doneGP.lockedCount from caller's mp.lockedThread
+	cbDepthBypassed    bool // rtCoroCheckLock allowed next() from Go->C->Go callback with cbDepth!=lockInt
 }
 
 func (s coroSwitchState) checkSafety() string {
@@ -140,19 +151,32 @@ func (s coroSwitchState) checkSafety() string {
 	if s.prodPanicLost {
 		return "ProducerPanicLost Violation: ehEndCatch dropped active panic when defer suspended before recover()"
 	}
+	if s.staleSuspWrapped {
+		return "StaleEntrySuspWrapped Violation: ehEndCatch wrapped pre-existing entrySusp from an earlier defer"
+	}
+	if s.donatedLockClobb {
+		return "DonatedLockClobbered Violation: rtCoroStepOnce subtracted doneGP.lockedCount from caller's donated mp.lockedThread"
+	}
+	if s.cbDepthBypassed {
+		return "CBDepthMismatchBypassed Violation: rtCoroCheckLock ignored mp.cbStack.depth != c.lockInt"
+	}
 	if s.callerPC == csCallerDone {
 		switch s.mode {
-		case csModeGoexitAfter, csModeGoexitDeferSuspend:
-			if !s.callerGoexited || (s.mode == csModeGoexitDeferSuspend && !s.prodDeferDone) {
+		case csModeGoexitAfter, csModeGoexitDeferSuspend, csModeEntrySuspGuard:
+			if !s.callerGoexited || ((s.mode == csModeGoexitDeferSuspend || s.mode == csModeEntrySuspGuard) && !s.prodDeferDone) {
 				return "MissedGoexitPropagation Violation: consumer did not propagate producer Goexit after defer"
 			}
 		case csModeStopInPanic, csModeSingleMLongSibling, csModeForeignNestedDirect:
 			if !s.prodDeferDone || !s.consumerPanicAlive {
 				return fmt.Sprintf("StopInPanic Violation: prodDeferDone=%v consumerPanicAlive=%v", s.prodDeferDone, s.consumerPanicAlive)
 			}
-		case csModeDeferUnwindReplace:
+		case csModeDeferUnwindReplace, csModeSuspendReplaceRecover:
 			if !s.prodDeferDone || !s.hostSlotRecovered {
 				return "OuterPanicLeaked Violation: replacement panic recovery did not clear host panic slot"
+			}
+		case csModeCoroLockDonatedAndCB:
+			if !s.prodDeferDone {
+				return "CoroLockProtocol Violation: donated lock / cbDepth check incomplete"
 			}
 		default:
 			if !s.switched || s.yieldedVal != 7 {
@@ -172,12 +196,14 @@ func (s coroSwitchState) isTerminal() bool {
 		return s.prodPC == csProdYielded && s.switched && s.yieldedVal == 7
 	case csModeGoexitAfter:
 		return s.prodPC == csProdGoexited && s.wakerPC == csWakerFinished && s.callerGoexited
-	case csModeGoexitDeferSuspend:
+	case csModeGoexitDeferSuspend, csModeEntrySuspGuard:
 		return s.prodPC == csProdGoexited && s.wakerPC == csWakerFinished && s.prodDeferDone && s.callerGoexited
 	case csModeStopInPanic, csModeSingleMLongSibling, csModeForeignNestedDirect:
 		return s.prodDeferDone && s.consumerPanicAlive && s.wakerPC == csWakerFinished
-	case csModeDeferUnwindReplace:
+	case csModeDeferUnwindReplace, csModeSuspendReplaceRecover:
 		return s.prodDeferDone && s.hostSlotRecovered
+	case csModeCoroLockDonatedAndCB:
+		return s.prodDeferDone
 	default:
 		return s.prodPC == csProdYielded && s.wakerPC == csWakerFinished && s.switched && s.yieldedVal == 7
 	}
@@ -243,6 +269,44 @@ func coroSwitchNextStates(s coroSwitchState, mut coroSwitchMutant) []bfsEdge[cor
 						ns.hostSlotRecovered = true
 					}
 					ns.callerPC = csCallerDone
+				})
+			case csModeSuspendReplaceRecover:
+				// Host F panicked "outer" -> defer1 panicked "inner" -> defer2 sleeps then
+				// recovers "inner" inside panicDeferRunChild (outerWrap -> innerWrap).
+				emit("DeferUnwind:suspendReplace+recover->clearOuterWrap", func(ns *coroSwitchState) {
+					ns.prodDeferDone = true
+					if mut == coroMutantSuspendRecoverLeaksOuterPanic {
+						ns.hostSlotRecovered = false
+						ns.outerPanicLeaked = true
+					} else {
+						ns.hostSlotRecovered = true
+					}
+					ns.callerPC = csCallerDone
+				})
+			case csModeEntrySuspGuard:
+				// Goexit defer1 suspended (gTLS.suspFrame=d1) before defer2 panicked;
+				// inner ehEndCatch sees gTLS.suspFrame == entrySusp so it must not wrap d1.
+				emit("Goexit:d1Suspended+d2Panics->entrySuspGuard->goexitDeferResume", func(ns *coroSwitchState) {
+					if mut == coroMutantEndCatchWrapsPreexistingEntrySusp {
+						ns.staleSuspWrapped = true
+						return
+					}
+					ns.prodDeferDone, ns.prodPC, ns.wakerPC = true, csProdGoexited, csWakerFinished
+					ns.callerGoexited, ns.callerPC = true, csCallerDone
+				})
+			case csModeCoroLockDonatedAndCB:
+				// Locked consumer creates pullA+pullB; pullB unlocks+relocks+yields+exits while
+				// preserving mp.lockedThread; callback next() checks mp.cbStack.depth.
+				emit("CoroLock:preserveDonatedLockOnExit+checkCBDepth", func(ns *coroSwitchState) {
+					if mut == coroMutantCoroExitSubtractsDonatedLock {
+						ns.donatedLockClobb = true
+						return
+					}
+					if mut == coroMutantCoroCheckOmitsCBDepth {
+						ns.cbDepthBypassed = true
+						return
+					}
+					ns.prodDeferDone, ns.callerPC = true, csCallerDone
 				})
 			case csModeGoexitDeferSuspend:
 				if mut == coroMutantCoroStepKillsGoexitPendingWithLiveSusp {
@@ -506,6 +570,9 @@ func TestFormalCoroSwitchBlockingProtocol(t *testing.T) {
 		{"DeferUnwind_ReplacementPanicRecoveryClearsHostSlot", coroSwitchState{mode: csModeDeferUnwindReplace}},
 		{"ProdGoexit_DeferSuspendsOnSleepOrYield", coroSwitchState{mode: csModeGoexitDeferSuspend}},
 		{"ProdPanic_DeferSuspendsAndRecovers", coroSwitchState{mode: csModePanicDeferSuspend}},
+		{"DeferUnwind_SuspendingRecoveringDeferClearsReplacedHost", coroSwitchState{mode: csModeSuspendReplaceRecover}},
+		{"Goexit_DoubleDeferStaleEntrySuspNotWrapped", coroSwitchState{mode: csModeEntrySuspGuard}},
+		{"CoroLock_DonatedLockPreservedAndCBDepthChecked", coroSwitchState{mode: csModeCoroLockDonatedAndCB}},
 	}
 	total := 0
 	for _, cfg := range configs {
@@ -539,6 +606,10 @@ func TestFormalCoroSwitchBlockingProtocol(t *testing.T) {
 		{"Mutant_RecoverOmitsDeferUnwindHostSlot", coroSwitchState{mode: csModeDeferUnwindReplace}, coroMutantRecoverOmitsDeferUnwindHostSlot, false, "OuterPanicLeaked"},
 		{"Mutant_CoroStepKillsGoexitPendingWithLiveSusp", coroSwitchState{mode: csModeGoexitDeferSuspend}, coroMutantCoroStepKillsGoexitPendingWithLiveSusp, false, "GoexitDeferDropped"},
 		{"Mutant_EndCatchDropsPanicOnDeferSuspend", coroSwitchState{mode: csModePanicDeferSuspend}, coroMutantEndCatchDropsPanicOnDeferSuspend, false, "ProducerPanicLost"},
+		{"Mutant_SuspendRecoverLeaksOuterPanic", coroSwitchState{mode: csModeSuspendReplaceRecover}, coroMutantSuspendRecoverLeaksOuterPanic, false, "OuterPanicLeaked"},
+		{"Mutant_EndCatchWrapsPreexistingEntrySusp", coroSwitchState{mode: csModeEntrySuspGuard}, coroMutantEndCatchWrapsPreexistingEntrySusp, false, "StaleEntrySuspWrapped"},
+		{"Mutant_CoroExitSubtractsDonatedLock", coroSwitchState{mode: csModeCoroLockDonatedAndCB}, coroMutantCoroExitSubtractsDonatedLock, false, "DonatedLockClobbered"},
+		{"Mutant_CoroCheckOmitsCBDepth", coroSwitchState{mode: csModeCoroLockDonatedAndCB}, coroMutantCoroCheckOmitsCBDepth, false, "CBDepthMismatchBypassed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, viol, dl, tr := exploreBFS(tc.init, coroSwitchState.checkSafety, coroSwitchState.isTerminal,
@@ -548,18 +619,25 @@ func TestFormalCoroSwitchBlockingProtocol(t *testing.T) {
 	}
 }
 
-// Model E2: Single-P (rtMultiM == 0) spinning iter.Pull producer preemptPoll
-// liveness while G2 waits on a timer to set the exit flag.
+// Model E2: Single-P (GOMAXPROCS=1) iter.Pull mutual-dependency preemption:
+// Producer A wakes sibling Producer B and needs one more CPU quantum before
+// setting flag=true, while B spins `for !flag {}`. Non-recursive P-handoff
+// (rtEnableMultiMForce + rtLockedMYield/rtTryYieldPForWaiter) preserves strict
+// GOMAXPROCS=1 mutual exclusion and guarantees both A and B finish; recursive
+// rtScheduleStep(false) traps A underneath B's stack and deadlocks!
 type singlePCoroPreemptState struct {
-	timerDue       bool
-	timerFired     bool
-	g2FlagSet      bool
-	preemptArmed   bool
-	prodExitedLoop bool
+	multiM        bool
+	procOwner     uint8 // 0=A (M0), 1=B (M1)
+	bNestedUnderA bool  // recursive rtScheduleStep(false) ran B on A's stack
+	aWorkLeft     uint8 // 1 -> 0 -> flagSet
+	flagSet       bool
+	preemptArmed  bool
+	aDone         bool
+	bDone         bool
 }
 
 func (s singlePCoroPreemptState) checkSafety() string { return "" }
-func (s singlePCoroPreemptState) isTerminal() bool    { return s.prodExitedLoop && s.g2FlagSet }
+func (s singlePCoroPreemptState) isTerminal() bool    { return s.aDone && s.bDone && s.flagSet }
 
 func singlePCoroPreemptNext(s singlePCoroPreemptState, mut coroSwitchMutant) []bfsEdge[singlePCoroPreemptState] {
 	var out []bfsEdge[singlePCoroPreemptState]
@@ -568,35 +646,67 @@ func singlePCoroPreemptNext(s singlePCoroPreemptState, mut coroSwitchMutant) []b
 		f(&ns)
 		out = append(out, bfsEdge[singlePCoroPreemptState]{l, ns})
 	}
-	if !s.timerDue {
-		emit("Clock:g2TimerDue", func(ns *singlePCoroPreemptState) { ns.timerDue = true })
+	if !s.preemptArmed && (!s.aDone || !s.bDone) {
+		emit("Sysmon:rtPreemptArmM(owner)", func(ns *singlePCoroPreemptState) { ns.preemptArmed = true })
 	}
-	if s.timerDue && !s.timerFired && !s.preemptArmed && !s.prodExitedLoop {
-		emit("Sysmon:rtPreemptArmM(gMainM)", func(ns *singlePCoroPreemptState) { ns.preemptArmed = true })
-	}
-	if s.preemptArmed && !s.prodExitedLoop {
-		if mut == coroMutantPreemptPollSkipsSingleMCoro {
-			emit("Prod:mutantPreemptPollSkipsSingleMCoro", func(ns *singlePCoroPreemptState) {
-				ns.preemptArmed = false
-			})
-		} else {
-			emit("Prod:preemptPoll->rtScheduleStep(false)+rtTimersPoll", func(ns *singlePCoroPreemptState) {
-				ns.preemptArmed = false
-				if ns.timerDue && !ns.timerFired {
-					ns.timerFired = true
-					ns.g2FlagSet = true
+	if s.procOwner == 0 && !s.aDone && !s.bNestedUnderA {
+		if s.preemptArmed {
+			switch mut {
+			case coroMutantPreemptPollSkipsSingleMCoro:
+				emit("A:mutantSkipsSingleMCoroPreempt", func(ns *singlePCoroPreemptState) { ns.preemptArmed = false })
+			case coroMutantPreemptPollRecursesSingleMCoro:
+				emit("A:mutantRecursesRtScheduleStep->BRunsOnAStack", func(ns *singlePCoroPreemptState) {
+					ns.preemptArmed = false
+					ns.bNestedUnderA = true
+					ns.procOwner = 1
+				})
+			default:
+				emit("A:rtEnableMultiMForce+rtLockedMYield->handProcToB", func(ns *singlePCoroPreemptState) {
+					ns.preemptArmed = false
+					ns.multiM = true
+					if !ns.bDone {
+						ns.procOwner = 1
+					}
+				})
+			}
+		} else if s.aWorkLeft > 0 && s.multiM {
+			emit("A:finishCPUWork+setFlag+yieldProc", func(ns *singlePCoroPreemptState) {
+				ns.aWorkLeft, ns.flagSet, ns.aDone = 0, true, true
+				if !ns.bDone {
+					ns.procOwner = 1
 				}
 			})
 		}
 	}
-	if s.g2FlagSet && !s.prodExitedLoop {
-		emit("Prod:sawFlag->yield(1)", func(ns *singlePCoroPreemptState) { ns.prodExitedLoop = true })
+	if s.procOwner == 1 && !s.bDone {
+		if s.flagSet {
+			emit("B:sawFlag->done", func(ns *singlePCoroPreemptState) {
+				ns.bDone = true
+				ns.bNestedUnderA = false
+				if !ns.aDone {
+					ns.procOwner = 0
+				}
+			})
+		} else if s.preemptArmed {
+			if s.bNestedUnderA {
+				// B sits on top of A's native stack: A cannot resume until B returns!
+				emit("B:nestedPreemptCannotResumeA", func(ns *singlePCoroPreemptState) {
+					ns.preemptArmed = false
+				})
+			} else {
+				emit("B:rtTryYieldPForWaiter->handProcBackToA", func(ns *singlePCoroPreemptState) {
+					ns.preemptArmed = false
+					ns.procOwner = 0
+				})
+			}
+		}
 	}
 	return out
 }
 
 func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
-	n, viol, dl, tr := exploreBFS(singlePCoroPreemptState{}, singlePCoroPreemptState.checkSafety,
+	init := singlePCoroPreemptState{aWorkLeft: 1}
+	n, viol, dl, tr := exploreBFS(init, singlePCoroPreemptState.checkSafety,
 		singlePCoroPreemptState.isTerminal,
 		func(s singlePCoroPreemptState) []bfsEdge[singlePCoroPreemptState] {
 			return singlePCoroPreemptNext(s, coroMutantNone)
@@ -606,12 +716,20 @@ func TestFormalSinglePCoroPreemptProtocol(t *testing.T) {
 	}
 	t.Logf("Model E2 (SinglePCoroPreempt): %d states, 0 violations, 100%% progress", n)
 
-	t.Run("Mutant_PreemptPollSkipsSingleMCoro", func(t *testing.T) {
-		mn, mviol, mdl, mtr := exploreBFS(singlePCoroPreemptState{}, singlePCoroPreemptState.checkSafety,
-			singlePCoroPreemptState.isTerminal,
-			func(s singlePCoroPreemptState) []bfsEdge[singlePCoroPreemptState] {
-				return singlePCoroPreemptNext(s, coroMutantPreemptPollSkipsSingleMCoro)
-			})
-		assertMutantCaught(t, "Mutant_PreemptPollSkipsSingleMCoro", mn, mviol, mdl, mtr, true, "")
-	})
+	for _, tc := range []struct {
+		name string
+		mut  coroSwitchMutant
+	}{
+		{"Mutant_PreemptPollSkipsSingleMCoro", coroMutantPreemptPollSkipsSingleMCoro},
+		{"Mutant_PreemptPollRecursesSingleMCoro", coroMutantPreemptPollRecursesSingleMCoro},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mn, mviol, mdl, mtr := exploreBFS(init, singlePCoroPreemptState.checkSafety,
+				singlePCoroPreemptState.isTerminal,
+				func(s singlePCoroPreemptState) []bfsEdge[singlePCoroPreemptState] {
+					return singlePCoroPreemptNext(s, tc.mut)
+				})
+			assertMutantCaught(t, tc.name, mn, mviol, mdl, mtr, true, "")
+		})
+	}
 }
