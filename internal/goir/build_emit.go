@@ -311,8 +311,12 @@ func (fl *funcLowerer) perIterLoopVars(pos token.Pos) bool {
 			}
 		}
 	}
-	if ver == "" && fl.b.tpkg != nil {
-		ver = fl.b.tpkg.GoVersion()
+	if ver == "" {
+		if fl.b.inExternalGeneric {
+			ver = fl.b.curGoVersion
+		} else if fl.b.tpkg != nil {
+			ver = fl.b.tpkg.GoVersion()
+		}
 	}
 	if ver == "" || !version.IsValid(ver) {
 		return true
