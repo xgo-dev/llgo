@@ -7,48 +7,10 @@ bb0:
   ret i32 %v0
 }
 
-define hidden i32 @"main.ShowcaseCGoBlockingNoCallback"(i32 %arg0, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) personality ptr @__llgo_eh_personality {
+define hidden i32 @"main.ShowcaseCGoBlockingNoCallback"(i32 %arg0, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
-  %v0 = alloca [24 x i8], align 8
-  %v1 = load ptr, ptr %arg2, align 8
-  %v2 = getelementptr i8, ptr %arg2, i64 16
-  %v3 = load ptr, ptr %v2, align 8
-  %v4 = getelementptr i8, ptr %v3, i64 0
-  store atomic i32 1, ptr %v4 seq_cst, align 4
-  %v5 = invoke i32 @_llgo_cgo_static_c_add(i32 %arg0, i32 %arg1)
-          to label %bb2 unwind label %bb3
-bb1:
-  ret i32 %v5
-bb2:
-  %v6 = cmpxchg ptr %v4, i32 1, i32 0 seq_cst seq_cst, align 4
-  %v7 = extractvalue { i32, i1 } %v6, 1
-  %v8 = call i1 @"llvm.expect.i1"(i1 %v7, i1 true)
-  br i1 %v8, label %bb1, label %bb4
-bb3:
-  %v9 = landingpad { ptr, i32 }
-          cleanup
-          catch ptr null
-  %v10 = extractvalue { ptr, i32 } %v9, 0
-  store ptr %v1, ptr %arg2, align 8
-  %v11 = call ptr @"runtime.ehPayloadData"(ptr %v10, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  %v12 = getelementptr i8, ptr %v0, i64 16
-  store ptr %v11, ptr %v12, align 8
-  call void @"runtime.gcPush1"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  %v13 = cmpxchg ptr %v4, i32 1, i32 0 seq_cst seq_cst, align 4
-  %v14 = extractvalue { i32, i1 } %v13, 1
-  %v15 = call i1 @"llvm.expect.i1"(i1 %v14, i1 true)
-  br i1 %v15, label %bb5, label %bb6
-bb4:
-  call void @"runtime.exitsyscall"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  br label %bb1
-bb5:
-  %v16 = getelementptr i8, ptr %arg2, i64 8
-  store ptr null, ptr %v16, align 8
-  call void @"runtime.gcPop"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  resume { ptr, i32 } %v9
-bb6:
-  call void @"runtime.exitsyscall"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  br label %bb5
+  %v0 = call i32 @_llgo_cgo_static_c_add(i32 %arg0, i32 %arg1) nounwind
+  ret i32 %v0
 }
 
 define hidden i32 @"main.ShowcaseLinkMethodDirect"(ptr %arg0, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
@@ -874,128 +836,69 @@ define hidden i32 @"main.ShowcaseCGoBlockingWithCallback"(i32 %arg0, i32 %arg1, 
 bb0:
   %v0 = alloca [24 x i8], align 8
   %v1 = load ptr, ptr %arg2, align 8
-  %v2 = getelementptr i8, ptr %arg2, i64 16
-  %v3 = load ptr, ptr %v2, align 8
-  %v4 = getelementptr i8, ptr %v3, i64 0
-  %v5 = load atomic i32, ptr @"main.ShowcaseCGoBlockingWithCallback._llgo_cgo_static_c_add_cb.1$site" seq_cst, align 4
-  %v6 = load atomic i32, ptr @__llgo_cfence_safe_token seq_cst, align 4
-  %v7 = icmp ne i32 %v6, -1
-  %v8 = icmp eq i32 %v5, %v6
-  %v9 = and i1 %v7, %v8
-  %v10 = call i1 @"llvm.expect.i1"(i1 %v9, i1 true)
-  br i1 %v10, label %bb2, label %bb3
+  %v2 = call i32 @_llgo_cgo_static_c_add_cb(i32 %arg0, i32 %arg1) nounwind
+  %v3 = getelementptr i8, ptr %arg2, i64 16
+  %v4 = load ptr, ptr %v3, align 8
+  %v5 = getelementptr i8, ptr %v4, i64 0
+  %v6 = load atomic i32, ptr @"main.ShowcaseCGoBlockingWithCallback.indirect.1$site" seq_cst, align 4
+  %v7 = load atomic i32, ptr @__llgo_cfence_safe_token seq_cst, align 4
+  %v8 = icmp ne i32 %v7, -1
+  %v9 = icmp eq i32 %v6, %v7
+  %v10 = and i1 %v8, %v9
+  %v11 = call i1 @"llvm.expect.i1"(i1 %v10, i1 true)
+  br i1 %v11, label %bb2, label %bb3
 bb1:
-  %v11 = phi i32 [ %v12, %bb4 ], [ %v12, %bb6 ], [ %v13, %bb9 ]
-  %v14 = getelementptr i8, ptr %arg2, i64 16
-  %v15 = load ptr, ptr %v14, align 8
-  %v16 = getelementptr i8, ptr %v15, i64 0
-  %v17 = load atomic i32, ptr @"main.ShowcaseCGoBlockingWithCallback.indirect.2$site" seq_cst, align 4
-  %v18 = load atomic i32, ptr @__llgo_cfence_safe_token seq_cst, align 4
-  %v19 = icmp ne i32 %v18, -1
-  %v20 = icmp eq i32 %v17, %v18
-  %v21 = and i1 %v19, %v20
-  %v22 = call i1 @"llvm.expect.i1"(i1 %v21, i1 true)
-  br i1 %v22, label %bb12, label %bb13
+  %v12 = phi i32 [ %v13, %bb4 ], [ %v13, %bb6 ], [ %v14, %bb9 ]
+  %v15 = add i32 %v2, %v12
+  ret i32 %v15
 bb2:
-  store atomic i32 1, ptr %v4 seq_cst, align 4
-  %v12 = invoke i32 @_llgo_cgo_static_c_add_cb(i32 %arg0, i32 %arg1)
+  store atomic i32 1, ptr %v5 seq_cst, align 4
+  %v13 = invoke i32 (i32) @showcase_cdecl_inc(i32 %arg0)
           to label %bb4 unwind label %bb5
 bb3:
-  %v13 = invoke i32 @"main.ShowcaseCGoBlockingWithCallback._llgo_cgo_static_c_add_cb.1$cfence"(i32 %arg0, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v14 = invoke i32 @"main.ShowcaseCGoBlockingWithCallback.indirect.1$cfence"(ptr @showcase_cdecl_inc, i32 %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
           to label %bb9 unwind label %bb10
 bb4:
-  %v23 = cmpxchg ptr %v4, i32 1, i32 0 seq_cst seq_cst, align 4
-  %v24 = extractvalue { i32, i1 } %v23, 1
-  %v25 = call i1 @"llvm.expect.i1"(i1 %v24, i1 true)
-  br i1 %v25, label %bb1, label %bb6
+  %v16 = cmpxchg ptr %v5, i32 1, i32 0 seq_cst seq_cst, align 4
+  %v17 = extractvalue { i32, i1 } %v16, 1
+  %v18 = call i1 @"llvm.expect.i1"(i1 %v17, i1 true)
+  br i1 %v18, label %bb1, label %bb6
 bb5:
-  %v26 = landingpad { ptr, i32 }
+  %v19 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v27 = extractvalue { ptr, i32 } %v26, 0
+  %v20 = extractvalue { ptr, i32 } %v19, 0
   store ptr %v1, ptr %arg2, align 8
-  %v28 = call ptr @"runtime.ehPayloadData"(ptr %v27, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  %v29 = getelementptr i8, ptr %v0, i64 16
-  store ptr %v28, ptr %v29, align 8
+  %v21 = call ptr @"runtime.ehPayloadData"(ptr %v20, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v22 = getelementptr i8, ptr %v0, i64 16
+  store ptr %v21, ptr %v22, align 8
   call void @"runtime.gcPush1"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  %v30 = cmpxchg ptr %v4, i32 1, i32 0 seq_cst seq_cst, align 4
-  %v31 = extractvalue { i32, i1 } %v30, 1
-  %v32 = call i1 @"llvm.expect.i1"(i1 %v31, i1 true)
-  br i1 %v32, label %bb7, label %bb8
+  %v23 = cmpxchg ptr %v5, i32 1, i32 0 seq_cst seq_cst, align 4
+  %v24 = extractvalue { i32, i1 } %v23, 1
+  %v25 = call i1 @"llvm.expect.i1"(i1 %v24, i1 true)
+  br i1 %v25, label %bb7, label %bb8
 bb6:
   call void @"runtime.exitsyscall"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   br label %bb1
 bb7:
-  %v33 = getelementptr i8, ptr %arg2, i64 8
-  store ptr null, ptr %v33, align 8
+  %v26 = getelementptr i8, ptr %arg2, i64 8
+  store ptr null, ptr %v26, align 8
   call void @"runtime.gcPop"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  resume { ptr, i32 } %v26
+  resume { ptr, i32 } %v19
 bb8:
   call void @"runtime.exitsyscall"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   br label %bb7
 bb9:
   br label %bb1
 bb10:
-  %v34 = landingpad { ptr, i32 }
+  %v27 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v35 = extractvalue { ptr, i32 } %v34, 0
+  %v28 = extractvalue { ptr, i32 } %v27, 0
   store ptr %v1, ptr %arg2, align 8
-  %v36 = getelementptr i8, ptr %arg2, i64 8
-  store ptr null, ptr %v36, align 8
-  resume { ptr, i32 } %v34
-bb11:
-  %v37 = phi i32 [ %v38, %bb14 ], [ %v38, %bb16 ], [ %v39, %bb19 ]
-  %v40 = add i32 %v11, %v37
-  ret i32 %v40
-bb12:
-  store atomic i32 1, ptr %v16 seq_cst, align 4
-  %v38 = invoke i32 (i32) @showcase_cdecl_inc(i32 %arg0)
-          to label %bb14 unwind label %bb15
-bb13:
-  %v39 = invoke i32 @"main.ShowcaseCGoBlockingWithCallback.indirect.2$cfence"(ptr @showcase_cdecl_inc, i32 %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
-          to label %bb19 unwind label %bb20
-bb14:
-  %v41 = cmpxchg ptr %v16, i32 1, i32 0 seq_cst seq_cst, align 4
-  %v42 = extractvalue { i32, i1 } %v41, 1
-  %v43 = call i1 @"llvm.expect.i1"(i1 %v42, i1 true)
-  br i1 %v43, label %bb11, label %bb16
-bb15:
-  %v44 = landingpad { ptr, i32 }
-          cleanup
-          catch ptr null
-  %v45 = extractvalue { ptr, i32 } %v44, 0
-  store ptr %v1, ptr %arg2, align 8
-  %v46 = call ptr @"runtime.ehPayloadData"(ptr %v45, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  %v47 = getelementptr i8, ptr %v0, i64 16
-  store ptr %v46, ptr %v47, align 8
-  call void @"runtime.gcPush1"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  %v48 = cmpxchg ptr %v16, i32 1, i32 0 seq_cst seq_cst, align 4
-  %v49 = extractvalue { i32, i1 } %v48, 1
-  %v50 = call i1 @"llvm.expect.i1"(i1 %v49, i1 true)
-  br i1 %v50, label %bb17, label %bb18
-bb16:
-  call void @"runtime.exitsyscall"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  br label %bb11
-bb17:
-  %v51 = getelementptr i8, ptr %arg2, i64 8
-  store ptr null, ptr %v51, align 8
-  call void @"runtime.gcPop"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  resume { ptr, i32 } %v44
-bb18:
-  call void @"runtime.exitsyscall"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  br label %bb17
-bb19:
-  br label %bb11
-bb20:
-  %v52 = landingpad { ptr, i32 }
-          cleanup
-          catch ptr null
-  %v53 = extractvalue { ptr, i32 } %v52, 0
-  store ptr %v1, ptr %arg2, align 8
-  %v54 = getelementptr i8, ptr %arg2, i64 8
-  store ptr null, ptr %v54, align 8
-  resume { ptr, i32 } %v52
+  %v29 = getelementptr i8, ptr %arg2, i64 8
+  store ptr null, ptr %v29, align 8
+  resume { ptr, i32 } %v27
 }
 
 define i32 @ShowcaseCGoExportAdd(i32 %arg0, i32 %arg1) personality ptr @__llgo_eh_personality {

@@ -49,6 +49,7 @@ type LinkBinding struct {
 	NoEscape               bool
 	NoCallback             bool
 	AllowlistedNonBlocking bool
+	InferredNonBlocking    bool
 	NoCFence               bool
 	UsesErrno              bool
 	Variadic               bool
