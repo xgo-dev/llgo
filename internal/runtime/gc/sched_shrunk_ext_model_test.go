@@ -28,10 +28,12 @@ const (
 	shrinkExtMutantWakeExtOmitsPWaitersBudget
 	shrinkExtMutantCoroHolderSkipsPYield
 	shrinkExtMutantForeignHolderSkipsPYield
+	shrinkExtMutantSysmonSkipsForeignInC
+	shrinkExtMutantForeignRetakeLeaksDetachedMs
 )
 
 const (
-	seRunKindNormal, seRunKindCoroSpin, seRunKindForeignPBorrow uint8 = 0, 1, 2
+	seRunKindNormal, seRunKindCoroSpin, seRunKindForeignPBorrow, seRunKindForeignInC uint8 = 0, 1, 2, 3
 )
 
 const (
@@ -51,9 +53,9 @@ type shrinkExtState struct {
 	workerWakeSig, mainFutexSig, peerSeenSeq           uint8
 	runPC, peerPC, extPC                               uint8
 	runKind                                            uint8
-	timedParkers, extTimerWaiters                      int8
+	timedParkers, extTimerWaiters, detachedMs          int8
 	stwRequested, stwConfirmed, mainParked             bool
-	runPreemptArmed, runYieldTicket                    bool
+	runPreemptArmed, runYieldTicket, runInC            bool
 	netpollBroken, timerArmed, timerDue, timerFired    bool
 	cbDone, peerInGo, peerResumeGo, peerHadP           bool
 	peerRunningUserG, peerUserGDone                    bool
@@ -89,8 +91,11 @@ func (s shrinkExtState) checkSafety() string {
 	if s.workerParkTok > s.workerParkW {
 		return fmt.Sprintf("WorkerPark Invariant: tok=%d > w=%d", s.workerParkTok, s.workerParkW)
 	}
-	if s.timedParkers < 0 || s.extTimerWaiters < 0 {
-		return fmt.Sprintf("Counter Underflow: timedParkers=%d extTimerWaiters=%d", s.timedParkers, s.extTimerWaiters)
+	if s.timedParkers < 0 || s.extTimerWaiters < 0 || s.detachedMs < 0 {
+		return fmt.Sprintf("Counter Underflow: timedParkers=%d extTimerWaiters=%d detachedMs=%d", s.timedParkers, s.extTimerWaiters, s.detachedMs)
+	}
+	if s.runPC == seRunDone && s.detachedMs != 0 {
+		return fmt.Sprintf("rtDetachedMs Leak Violation: detachedMs=%d after foreign M completed", s.detachedMs)
 	}
 	return ""
 }
@@ -220,11 +225,18 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 					})
 				}
 			} else if s.procAOwner == 1 {
-				// Non-suspending procA owner (isCoro or foreign P-borrower) spins
-				// waiting for Peer's user G ack without voluntarily suspending.
-				emit("Runner:nonSuspendingSpinForPeerAck", func(ns *shrinkExtState) {
-					ns.runPC = seRunSpinning
-				})
+				if s.runKind == seRunKindForeignInC {
+					// Foreign M holding borrowed procA enters blocking C waiting for Peer ack.
+					emit("Runner(foreignM):enterBlockingC(holdingProcA)", func(ns *shrinkExtState) {
+						ns.runInC, ns.runPC = true, seRunSpinning
+					})
+				} else {
+					// Non-suspending procA owner (isCoro or foreign P-borrower) spins
+					// waiting for Peer's user G ack without voluntarily suspending.
+					emit("Runner:nonSuspendingSpinForPeerAck", func(ns *shrinkExtState) {
+						ns.runPC = seRunSpinning
+					})
+				}
 			}
 		} else if s.procAOwner == 1 {
 			emit("Runner:startCB+nosplitSpin", func(ns *shrinkExtState) {
@@ -242,7 +254,7 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 					if ns.procAOwner == 1 {
 						ns.procAOwner = 0
 					}
-					ns.runPreemptArmed, ns.runPC = false, seRunDone
+					ns.runPreemptArmed, ns.runInC, ns.runPC = false, false, seRunDone
 				})
 			} else if s.runPreemptArmed && s.procAOwner == 1 && !s.stwRequested {
 				// Loop backedge preemptCheck/preemptPoll services rtPYieldTickets
@@ -480,11 +492,22 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 	if s.timerArmed && !s.timerDue {
 		emit("Clock:timerDue", func(ns *shrinkExtState) { ns.timerDue = true })
 	}
-	if s.sysmonOn && s.peerUserGMode && s.pWaiters > 0 && s.procAOwner == 1 && s.runPC == seRunSpinning && !s.runPreemptArmed && !s.stwRequested {
-		if s.runKind == seRunKindCoroSpin {
-			emit("Sysmon:armPreemptOnCoroProcAOwner", func(ns *shrinkExtState) { ns.runPreemptArmed = true })
-		} else if s.runKind == seRunKindForeignPBorrow && mut != shrinkExtMutantForeignHolderSkipsPYield {
-			emit("Sysmon:armPreemptOnForeignProcAOwner(tlsGate)", func(ns *shrinkExtState) { ns.runPreemptArmed = true })
+	if s.sysmonOn && s.peerUserGMode && s.pWaiters > 0 && s.procAOwner == 1 && s.runPC == seRunSpinning && !s.stwRequested {
+		if s.runKind == seRunKindForeignInC && s.runInC {
+			if mut != shrinkExtMutantSysmonSkipsForeignInC {
+				emit("Sysmon:rtSysmonRetakeOne(foreignM_InC)", func(ns *shrinkExtState) {
+					ns.procAOwner = 0
+					if mut == shrinkExtMutantForeignRetakeLeaksDetachedMs {
+						ns.detachedMs++
+					}
+				})
+			}
+		} else if !s.runPreemptArmed {
+			if s.runKind == seRunKindCoroSpin {
+				emit("Sysmon:armPreemptOnCoroProcAOwner", func(ns *shrinkExtState) { ns.runPreemptArmed = true })
+			} else if s.runKind == seRunKindForeignPBorrow && mut != shrinkExtMutantForeignHolderSkipsPYield {
+				emit("Sysmon:armPreemptOnForeignProcAOwner(tlsGate)", func(ns *shrinkExtState) { ns.runPreemptArmed = true })
+			}
 		}
 	}
 	if s.sysmonOn && s.extTimerWaiters > 0 && s.timerArmed && !s.stwRequested {
@@ -557,6 +580,7 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 		{"UserGoOnProcB_ShrinkTo1_ReacquireValidP", userGShrinkInit(seRunKindNormal)},
 		{"CoroProcAHolderSpin_ShrinkTo1_YieldViaPreempt", userGShrinkInit(seRunKindCoroSpin)},
 		{"ForeignProcABorrowerSpin_ShrinkTo1_ReleaseViaPreempt", userGShrinkInit(seRunKindForeignPBorrow)},
+		{"ForeignMInCWithBorrowedProcA_ShrinkTo1_SysmonRetakes", userGShrinkInit(seRunKindForeignInC)},
 		{"SysmonRescue_InfiniteIdlePeer", sysmonRescueInit(true)},
 		{"NetpollOwnerExit_ExtTimerHandoff_2P", netpollInit(2, 0, false)},
 		{"NetpollOwnerExit_ExtTimerHandoff_1P", netpollInit(1, 0, false)},
@@ -589,6 +613,8 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 		{"Mutant_STWParkReturnsNilPToGo", userGShrinkInit(seRunKindNormal), shrinkExtMutantSTWParkReturnsNilPToGo, false, "Nil-P"},
 		{"Mutant_CoroHolderSkipsPYield", userGShrinkInit(seRunKindCoroSpin), shrinkExtMutantCoroHolderSkipsPYield, true, ""},
 		{"Mutant_ForeignHolderSkipsPYield", userGShrinkInit(seRunKindForeignPBorrow), shrinkExtMutantForeignHolderSkipsPYield, true, ""},
+		{"Mutant_SysmonSkipsForeignInCRetake", userGShrinkInit(seRunKindForeignInC), shrinkExtMutantSysmonSkipsForeignInC, true, ""},
+		{"Mutant_ForeignRetakeLeaksDetachedMs", userGShrinkInit(seRunKindForeignInC), shrinkExtMutantForeignRetakeLeaksDetachedMs, false, "rtDetachedMs Leak"},
 		{"Mutant_WakeExtOmitsPWaitersBudget", baseInit(false, true), shrinkExtMutantWakeExtOmitsPWaitersBudget, true, ""},
 		{"Mutant_STWOverlapGoExecution", baseInit(false, false), shrinkExtMutantSTWOverlap, false, "STW Safety"},
 		{"Mutant_NetpollReleaseOmitsExtTimerHandoff", netpollInit(2, 0, true), shrinkExtMutantNetpollReleaseOmitsExtTimer, true, ""},
