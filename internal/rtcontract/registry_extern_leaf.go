@@ -34,6 +34,7 @@ func init() {
 		"__multi3",
 		"__nedf2",
 		"__nesf2",
+		"llgo_cpu_profile_test_fault_recovery",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryExternC | BoundaryNoTLS},
@@ -122,6 +123,7 @@ func init() {
 		"LoadLibraryExW",
 		"QueryPerformanceCounter",
 		"QueryPerformanceFrequency",
+		"ReadProcessMemory",
 		"ReleaseSRWLockExclusive",
 		"RtlCaptureContext",
 		"RtlLookupFunctionEntry",

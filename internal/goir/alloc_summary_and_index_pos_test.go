@@ -1,0 +1,174 @@
+package goir_test
+
+import (
+	"go/ast"
+	"go/token"
+	gotypes "go/types"
+	"testing"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/parser"
+	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/types"
+)
+
+func buildTestGoIRPkg(t *testing.T, pkgPath, src string) *goir.Package {
+	t.Helper()
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	fset := token.NewFileSet()
+	pf, err := parser.ParseFile(fset, "p.go", []byte(src), spec.GOOS, spec.GOARCH, directive.ScopeUser)
+	if err != nil {
+		t.Fatalf("parser.ParseFile: %v", err)
+	}
+	info := &gotypes.Info{
+		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
+		Instances:  make(map[*ast.Ident]gotypes.Instance),
+		Defs:       make(map[*ast.Ident]gotypes.Object),
+		Uses:       make(map[*ast.Ident]gotypes.Object),
+		Implicits:  make(map[ast.Node]gotypes.Object),
+		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:     make(map[ast.Node]*gotypes.Scope),
+	}
+	tcfg := &types.Config{
+		Target:    spec,
+		Scope:     directive.ScopeUser,
+		GoVersion: "go1.24",
+		Importer:  types.ImporterFromExportData(nil, nil),
+	}
+	tpkg, err := tcfg.Check(fset, pkgPath, []*ast.File{pf.AST}, []*directive.FileDirectives{pf.Directives}, info)
+	if err != nil {
+		t.Fatalf("types.Check: %v", err)
+	}
+	pkg, err := goir.BuildPackage(goir.BuildConfig{
+		Dirs:         []*directive.FileDirectives{pf.Directives},
+		GOOS:         spec.GOOS,
+		GOARCH:       spec.GOARCH,
+		Scope:        directive.ScopeUser,
+		GoWordSize:   spec.WordSize(),
+		PhysAddrSize: spec.PtrSize(),
+	}, tpkg, fset, []*ast.File{pf.AST}, info)
+	if err != nil {
+		t.Fatalf("goir.BuildPackage: %v", err)
+	}
+	return pkg
+}
+
+func TestAllocSummaryEscapingAndOversizedOpAlloc(t *testing.T) {
+	const src = `package main
+
+type T struct {
+	a, b, c int64
+}
+
+func escapeRet() *T {
+	t := T{a: 1, b: 2, c: 3}
+	return &t
+}
+
+func oversizedLocal() byte {
+	var buf [70000]byte
+	buf[0] = 7
+	return buf[0]
+}
+
+func stackOnly() int64 {
+	var x int64
+	p := &x
+	*p = 42
+	return *p
+}
+
+func main() {
+	_ = escapeRet()
+	_ = oversizedLocal()
+	_ = stackOnly()
+}
+`
+	pkg := buildTestGoIRPkg(t, "main", src)
+	raw := pkg.Summary()
+	bySym := make(map[string]goir.FuncSummary, len(raw.Funcs))
+	for _, fs := range raw.Funcs {
+		bySym[fs.Sym] = fs
+	}
+
+	for _, sym := range []string{"main.escapeRet", "main.oversizedLocal"} {
+		fs, ok := bySym[sym]
+		if !ok {
+			t.Fatalf("missing summary for %s", sym)
+		}
+		if fs.RuntimeInit&goir.UsesAlloc == 0 || !fs.LocalAlloc || !fs.LocalSafepoint {
+			t.Fatalf("%s summary = (UsesAlloc=%v, LocalAlloc=%v, LocalSafepoint=%v), want all true",
+				sym, fs.RuntimeInit&goir.UsesAlloc != 0, fs.LocalAlloc, fs.LocalSafepoint)
+		}
+	}
+
+	stackFS, ok := bySym["main.stackOnly"]
+	if !ok {
+		t.Fatal("missing summary for main.stackOnly")
+	}
+	if stackFS.RuntimeInit&goir.UsesAlloc != 0 {
+		t.Fatalf("stackOnly must not set UsesAlloc, got RuntimeInit=%#x", stackFS.RuntimeInit)
+	}
+}
+
+func TestIndexAssignBoundsCheckUsesLbrackPos(t *testing.T) {
+	const testSrc = `package main
+
+type box struct {
+	s []int
+	a [2]int
+	p *[2]int
+}
+
+func writeSlice(b *box, i int) {
+	b.
+		s[
+		i] = 1
+}
+
+func writeArray(b *box, i int) {
+	b.
+		a[
+		i] = 2
+}
+
+func writePtrArray(b *box, i int) {
+	b.
+		p[
+		i] = 3
+}
+`
+	pkg := buildTestGoIRPkg(t, "main", testSrc)
+	wantLines := map[string]uint32{
+		"main.writeSlice":    11,
+		"main.writeArray":    17,
+		"main.writePtrArray": 23,
+	}
+	for sym, wantLine := range wantLines {
+		fn := pkg.Func(sym)
+		if !fn.Valid() {
+			t.Fatalf("missing func %s", sym)
+		}
+		found := false
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := fn.Value(blk.ValueID(vi))
+				if v.Op() == goir.OpBoundsCheck {
+					found = true
+					gotLine := v.Loc().Line
+					if gotLine != wantLine {
+						t.Errorf("%s OpBoundsCheck line = %d, want %d (Lbrack)", sym, gotLine, wantLine)
+					}
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s missing OpBoundsCheck", sym)
+		}
+	}
+}

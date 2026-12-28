@@ -342,6 +342,7 @@ func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcNa
 		boolByte(cfg.ASan),
 		boolByte(cfg.MSan),
 		boolByte(spec.IsBareMetal()),
+		boolByte(cfg.SaturatingFloatToInt),
 	})
 	var out [32]byte
 	h.Sum(out[:0])

@@ -94,12 +94,12 @@ func TestToolSubcommandDispatchAndFlags(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI([]string{"tool", "compile", "-V"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), llgoVersion) {
+	if code := runCLI([]string{"tool", "compile", "-V"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), resolvedLLGoVersion()) {
 		t.Fatalf("tool compile -V = (%d, %q, %q)", code, out.String(), errBuf.String())
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI([]string{"tool", "compile", "-V=full"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), llgoVersion) {
+	if code := runCLI([]string{"tool", "compile", "-V=full"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), resolvedLLGoVersion()) {
 		t.Fatalf("tool compile -V=full = (%d, %q, %q)", code, out.String(), errBuf.String())
 	}
 	out.Reset()

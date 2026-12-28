@@ -107,6 +107,7 @@ func (d *Driver) lowerPackageToCGU(
 	}
 	effDbg := effectiveBuildDebugInfo(prep.spec, cfg, prep.ldSpec, isIR)
 	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
+	lowerOpts.SaturatingFloatToInt = cfg.SaturatingFloatToInt
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = cfg.OptLevel != build.OptO0 && pkgPath != "runtime"
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||

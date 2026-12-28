@@ -155,3 +155,83 @@ func ParseGCFlagsLang(entries []string) (string, error) {
 	}
 	return lang, nil
 }
+
+// ParseGCFlagsConverthash reports whether the last global `-gcflags` entry
+// enables saturating float-to-integer conversions via `-d=converthash=<pattern>`
+// (matching Go's internal/bisect global-enable patterns such as `qy` or `y`).
+func ParseGCFlagsConverthash(entries []string) bool {
+	enabled := false
+	hasSetting := false
+	for _, entry := range entries {
+		payload := strings.TrimSpace(entry)
+		if payload == "" {
+			continue
+		}
+		if eq := strings.IndexByte(payload, '='); eq > 0 && !strings.HasPrefix(payload, "-") {
+			prefix := payload[:eq]
+			if !strings.ContainsAny(prefix, " \t") {
+				if prefix != "all" {
+					continue
+				}
+				payload = strings.TrimSpace(payload[eq+1:])
+			}
+		}
+		tokens, err := SplitFlagString(payload)
+		if err != nil {
+			continue
+		}
+		for i := 0; i < len(tokens); i++ {
+			tok := tokens[i]
+			if !strings.HasPrefix(tok, "-") || tok == "-" {
+				continue
+			}
+			trimmed := strings.TrimPrefix(tok, "-")
+			trimmed = strings.TrimPrefix(trimmed, "-")
+			name, val, hasEq := strings.Cut(trimmed, "=")
+			if name != "d" {
+				continue
+			}
+			if !hasEq {
+				if i+1 >= len(tokens) {
+					break
+				}
+				i++
+				val = tokens[i]
+			}
+			for _, setting := range strings.Split(val, ",") {
+				k, v, ok := strings.Cut(strings.TrimSpace(setting), "=")
+				if k != "converthash" {
+					continue
+				}
+				if !ok {
+					v = "1"
+				}
+				enabled = bisectPatternAlwaysEnabled(strings.TrimSpace(v))
+				hasSetting = true
+			}
+		}
+	}
+	if !hasSetting {
+		return false
+	}
+	return enabled
+}
+
+func bisectPatternAlwaysEnabled(pattern string) bool {
+	if strings.HasPrefix(pattern, "q") {
+		pattern = pattern[1:]
+	}
+	for strings.HasPrefix(pattern, "v") {
+		pattern = pattern[1:]
+	}
+	enable := true
+	for strings.HasPrefix(pattern, "!") {
+		enable = !enable
+		pattern = pattern[1:]
+	}
+	if pattern == "n" {
+		enable = !enable
+		pattern = "y"
+	}
+	return enable && pattern == "y"
+}

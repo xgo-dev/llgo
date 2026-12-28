@@ -394,8 +394,16 @@ func rewriteFuncWithSwiftSelfTLS(
 		tlsIdx := int64(len(postFn.Spec.Sig.Params) - 1)
 		tlsVal = postFn.AddValue(b0, lir.OpParam, ptrT, tlsIdx, "tls")
 	} else if !needsRealTLSReload {
+		i8T := findOrAddScalarType(cgu, lir.PhysI8, 1, 1)
+		wordT := findOrAddScalarType(cgu, lir.PhysI32, 4, 4)
+		if cgu.AddrSize == 8 {
+			wordT = findOrAddScalarType(cgu, lir.PhysI64, 8, 8)
+		}
 		tlsVal = postFn.AddValue(b0, lir.OpStackAlloc, ptrT, tlsLayout.Size, "local_dummy_tls")
 		postFn.Value(tlsVal).AddFlags(lir.EncodeAlignFlag(tlsLayout.Align))
+		zeroB := postFn.AddValue(b0, lir.OpConstInt, i8T, 0, "")
+		szVal := postFn.AddValue(b0, lir.OpConstInt, wordT, tlsLayout.Size, "")
+		postFn.AddValue(b0, lir.OpMemset, voidT, tlsLayout.Align, "", tlsVal, zeroB, szVal)
 	} else {
 		tlsVal = postFn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")
 		reloadedGTLS = true

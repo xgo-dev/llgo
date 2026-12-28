@@ -119,3 +119,55 @@ func TestFloatToIntLoweringAMD64VsARM64(t *testing.T) {
 		})
 	}
 }
+
+func TestFloatToIntSaturatingModeAMD64AndARM64(t *testing.T) {
+	amd64Spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("resolve amd64: %v", err)
+	}
+	arm64Spec, err := target.Resolve("linux", "arm64", "")
+	if err != nil {
+		t.Fatalf("resolve arm64: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		src    goir.TypeKind
+		dst    goir.TypeKind
+		intrin lir.HWIntrinsic
+	}{
+		{"f64_to_u32", goir.TypeFloat64, goir.TypeUint32, lir.HWFPToUISat},
+		{"f32_to_u32", goir.TypeFloat32, goir.TypeUint32, lir.HWFPToUISat},
+		{"f64_to_u64", goir.TypeFloat64, goir.TypeUint64, lir.HWFPToUISat},
+		{"f64_to_i32", goir.TypeFloat64, goir.TypeInt32, lir.HWFPToSISat},
+		{"f64_to_u8", goir.TypeFloat64, goir.TypeUint8, lir.HWFPToSISat},
+	}
+
+	for _, spec := range []*target.Spec{amd64Spec, arm64Spec} {
+		for _, tc := range cases {
+			t.Run(spec.GOARCH+"_"+tc.name, func(t *testing.T) {
+				pkg := buildFloatConvPkg(t, tc.src, tc.dst)
+				cgu, err := lower.Run(pkg, nil, lower.Options{
+					Target:               spec,
+					SaturatingFloatToInt: true,
+				})
+				if err != nil {
+					t.Fatalf("lower.Run(%s): %v", spec.GOARCH, err)
+				}
+				if err := cgu.Verify(); err != nil {
+					t.Fatalf("cgu.Verify(%s): %v", spec.GOARCH, err)
+				}
+				fn := cgu.Func("example.com/fconv.Conv")
+				if fn == nil {
+					t.Fatal("missing lowered func")
+				}
+				if got := countLIRHWIntrinsic(fn, tc.intrin); got == 0 {
+					t.Errorf("%s saturating mode missing expected intrinsic %d", spec.GOARCH, tc.intrin)
+				}
+				if got := countLIROp(fn, lir.OpFPToSI); got != 0 {
+					t.Errorf("%s saturating mode unexpectedly emitted %d OpFPToSI", spec.GOARCH, got)
+				}
+			})
+		}
+	}
+}

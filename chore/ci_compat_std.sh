@@ -111,9 +111,6 @@ export GOWORK=off
 #   ./std/simd/internal/pkg        - internal helper under ./std/simd (GOEXPERIMENT=simd)
 #   ./std/simd/internal/simd       - internal helper under ./std/simd (GOEXPERIMENT=simd)
 #   ./go/escape                    - uses retired public builtin link target llgo.noescape (LLGO0106)
-#
-# WINDOWS_EXCLUDED_PKGS (excluded only on windows):
-#   ./std/runtime/pprof            - pprof_windows_llgo_test.go links C.llgo_cpu_profile_test_fault_recovery, not yet defined in dev runtime
 is_excluded_pkg() {
   local pkg="$1"
   case "$pkg" in
@@ -126,13 +123,6 @@ is_excluded_pkg() {
       return 0
       ;;
   esac
-  if [[ "$MODE" == "windows" ]]; then
-    case "$pkg" in
-      ./std/runtime/pprof)
-        return 0
-        ;;
-    esac
-  fi
   return 1
 }
 

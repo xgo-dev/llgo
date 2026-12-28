@@ -39,9 +39,27 @@ func TestFormatGoFuncNameAndClassifyFlags(t *testing.T) {
 	if got := ClassifyFlags("llgo.entry.main", "main"); got != FlagMainEntry {
 		t.Fatalf("ClassifyFlags(main entry) = %#x, want %#x", got, FlagMainEntry)
 	}
-	for _, skipSym := range []string{"runtime.ehRaisePanicVal", "main.f$deferUnwind", "main.g$resumeUnwind"} {
+	for _, skipSym := range []string{
+		"runtime.ehRaisePanicVal",
+		"main.f$deferUnwind",
+		"main.g$resumeUnwind",
+		"runtime.rtCallRawFn0",
+		"runtime.rtCallRawFn1",
+		"runtime.rtCallFuncVal0",
+		"runtime.rtCallResume",
+		"runtime.rtStepGRunInitial",
+		"runtime.rtStepGResume",
+		"runtime.rtRunCoroChain",
+		"runtime.rtStepG",
+		"runtime.rtRunMain",
+	} {
 		if got := ClassifyFlags("pkg", skipSym); got != FlagSkip {
 			t.Fatalf("ClassifyFlags(%q) = %#x, want FlagSkip", skipSym, got)
+		}
+	}
+	for _, nonSkipSym := range []string{"runtime.rtWorkerLoop", "runtime.rtWorkerEntry"} {
+		if got := ClassifyFlags("runtime", nonSkipSym); got&FlagSkip != 0 {
+			t.Fatalf("ClassifyFlags(%q) = %#x, must not set FlagSkip", nonSkipSym, got)
 		}
 	}
 }

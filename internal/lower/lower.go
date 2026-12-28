@@ -53,6 +53,7 @@ type Options struct {
 	HideInternalSymbols             bool
 	InlineRuntimeHooks              bool // Attach alwaysinline GC/TLS hooks before Verify/ShardCGU
 	DisableSingleThreadCCallElision bool // Force full m.cState isolation even when !UsesGoSpawn
+	SaturatingFloatToInt            bool // Use saturating float-to-int lowering (-gcflags=-d=converthash=qy)
 }
 
 // MaxScalarAggregateBytes is the Stage 6 scalar-SROA ceiling above which

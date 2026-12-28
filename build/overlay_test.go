@@ -117,3 +117,44 @@ func TestParseGCFlagsLang(t *testing.T) {
 		}
 	}
 }
+
+func TestParseGCFlagsConverthash(t *testing.T) {
+	cases := []struct {
+		name    string
+		entries []string
+		want    bool
+	}{
+		{"empty", nil, false},
+		{"qy", []string{"-d=converthash=qy"}, true},
+		{"y", []string{"-d=converthash=y"}, true},
+		{"vy", []string{"-d=converthash=vy"}, true},
+		{"q_not_n", []string{"-d=converthash=q!n"}, true},
+		{"qn", []string{"-d=converthash=qn"}, false},
+		{"n", []string{"-d=converthash=n"}, false},
+		{"not_y", []string{"-d=converthash=!y"}, false},
+		{"space_form", []string{"-d converthash=qy"}, true},
+		{"comma_list", []string{"-d=foo=1,converthash=qy,bar=2"}, true},
+		{"all_prefix", []string{"all=-d=converthash=qy"}, true},
+		{"pkg_prefix_ignored", []string{"example.com/pkg=-d=converthash=qy"}, false},
+		{"last_wins_off", []string{"-d=converthash=qy", "-d=converthash=qn"}, false},
+		{"last_wins_on", []string{"-d=converthash=qn", "-d=converthash=qy"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ParseGCFlagsConverthash(tc.entries); got != tc.want {
+				t.Fatalf("ParseGCFlagsConverthash(%q) = %v, want %v", tc.entries, got, tc.want)
+			}
+		})
+	}
+	args := buildExecArgs("build", Config{SaturatingFloatToInt: true}, []string{"."})
+	found := false
+	for _, a := range args {
+		if a == "-gcflags=-d=converthash=qy" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("buildExecArgs missing -gcflags=-d=converthash=qy: %v", args)
+	}
+}

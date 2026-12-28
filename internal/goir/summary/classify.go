@@ -89,7 +89,14 @@ func IsReflectTypeLinksSym(sym string) bool {
 		"reflect.New",
 		"reflect.NewAt",
 		"(reflect.Value).Addr",
-		"(*reflect.Value).Addr":
+		"(*reflect.Value).Addr",
+		"(reflect.Value).Call",
+		"(*reflect.Value).Call",
+		"(reflect.Value).CallSlice",
+		"(*reflect.Value).CallSlice",
+		"(reflect.Value).call",
+		"(*reflect.Value).call",
+		"runtime.reflectcall":
 		return true
 	}
 	return false

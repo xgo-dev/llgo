@@ -376,3 +376,30 @@ not_applicable:
   - directive: runindir
     case: fixedbugs/issue11656.go
     reason: "not applicable: this case intentionally jumps to an artificial JIT-mapped bad PC with no unwind metadata and explicitly excludes gccgo and GoLLVM; LLGo relies on LLVM and native unwind tables, so unwinding from unannotated JIT code is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: known_bits.go
+    reason: "not applicable: this case asserts gc SSA known_bits diagnostics (-d=ssa/known_bits/debug=1); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: buildrundir
+    case: fixedbugs/issue37513.go
+    reason: "not applicable: this case builds Go Plan9 assembly (sigill_amd64.s) outside LLGo's LLVM and C build pipeline; supporting this toolchain-specific Go assembler case is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: checkbce.go
+    reason: "not applicable: this case asserts gc SSA bounds-check-elimination diagnostics (-d=ssa/check_bce/debug=3); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: inline_math_bits_rotate.go
+    reason: "not applicable: this case asserts cmd/compile-specific -m inlining diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: loopbce.go
+    reason: "not applicable: this case asserts gc SSA prove bounds-check diagnostics (-d=ssa/prove/debug=1); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: opt_branchlikely.go
+    reason: "not applicable: this case asserts gc SSA likelyadjust diagnostics (-d=ssa/likelyadjust/debug=1); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: fixedbugs/bug385_64.go
+    reason: "not applicable: this case asserts a cmd/compile-specific stack-frame size diagnostic; LLGo delegates stack layout to LLVM and does not reproduce gc stack-frame limit diagnostics; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: fixedbugs/issue20529.go
+    reason: "not applicable: this case asserts a cmd/compile-specific stack-frame size diagnostic; LLGo delegates stack layout to LLVM and does not reproduce gc stack-frame limit diagnostics; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: fixedbugs/issue24651a.go
+    reason: "not applicable: this case asserts cmd/compile-specific -race -m escape and inlining diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"

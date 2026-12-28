@@ -171,6 +171,51 @@ func init() {
 	}
 }
 
+func TestLogicalRuntimeCallerTailSuspendingMain(t *testing.T) {
+	dir := t.TempDir()
+	const mainSource = `package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+)
+
+func main() {
+	want := []string{"main.main", "runtime.main", "runtime.goexit"}
+	for skip, name := range want {
+		pc, _, _, ok := runtime.Caller(skip)
+		got := "<missing>"
+		if ok {
+			got = runtime.FuncForPC(pc).Name()
+		}
+		if got != name {
+			panic("bad suspending runtime caller tail: got " + got + ", want " + name)
+		}
+	}
+	var buf [4096]byte
+	stack := string(buf[:runtime.Stack(buf[:], false)])
+	if !strings.Contains(stack, "main.main()") {
+		panic("runtime.Stack missing main.main():\n" + stack)
+	}
+	for _, forbid := range []string{"runtime.rtCallRawFn0", "runtime.rtRunMain", "runtime.main("} {
+		if strings.Contains(stack, forbid) {
+			panic("runtime.Stack leaked " + forbid + ":\n" + stack)
+		}
+	}
+	fmt.Println("SUSP_CALLER_TAIL_OK")
+}
+`
+	writeCommandTestFiles(t, dir, map[string]string{
+		"main.go": mainSource,
+		"go.mod":  "module susp-caller-tail\n\ngo 1.21\n",
+	})
+	output, err := runCompiler(t, dir, "run", ".")
+	if err != nil || !strings.Contains(output, "SUSP_CALLER_TAIL_OK") {
+		t.Fatalf("%s suspending caller-tail probe failed: %v\n%s", toolCompilerName, err, output)
+	}
+}
+
 func writeCommandTestFiles(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
 	for name, content := range files {

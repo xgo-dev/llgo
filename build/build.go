@@ -98,48 +98,49 @@ type TestOptions struct {
 
 // Config configures a programmatic build or test session.
 type Config struct {
-	Dir              string
-	OutputPath       string
-	Target           *target.Spec
-	Toolchain        *toolchain.Set
-	Driver           Driver // Explicit in-process driver or ExecDriver(llgoBin)
-	Mode             BuildMode
-	CRTMode          CRTMode // auto | system | none | host-owned
-	WindowsCRT       string  // "" / auto | static (/MT) | dynamic (/MD)
-	OptLevel         OptLevel
-	LTO              string // off | thin | full
-	CoroMode         string // stackless | none (stackful, pthread not yet implemented)
-	GCProfile        string // precise | linear | tiny | nogc (bdwgc, arena not yet implemented)
-	BuildTags        []string
-	LDFlags          []string          // Linker flags (e.g. "-X example.com/pkg.Version=1.0")
-	PCLNMode         PCLNMode          // PCLN metadata mode: embedded (default) | external | none
-	PCLNLoad         PCLNLoadPolicy    // Wasm external PCLN loading policy: lazy (default) | required | background | none
-	CacheDir         string            // Optional on-disk artifact cache directory
-	ForceRebuild     bool              // -a: force rebuild bypassing cache reads while still writing fresh entries
-	ModMode          string            // -mod: "" | "readonly" | "vendor" | "mod"
-	ModFile          string            // -modfile: alternate go.mod file path
-	ModCacheRW       bool              // -modcacherw: leave newly-created module cache directories writable
-	OverlayFile      string            // -overlay: JSON file mapping source path replacements
-	Overlay          map[string][]byte // Virtual in-memory source files
-	GoVersion        string            // Explicit frontend Go language version override (e.g. from -gcflags=-lang=go1.XX)
-	CompressDWARF    bool              // Parsed -ldflags -compressdwarf preference (when CompressDWARFSet is true)
-	CompressDWARFSet bool              // True when -compressdwarf was explicitly set
-	DebugArtifact    DebugArtifactMode // DWARF packaging mode: default | embedded | external | host | none
-	TrimPath         bool              // Strip local filesystem path prefixes (like go build -trimpath)
-	DebugInfo        bool
-	Race             bool
-	ASan             bool
-	MSan             bool
-	Cover            bool
-	CoverMode        string   // Coverage counter mode: "" (default set, atomic with -race) | set | count | atomic
-	CoverPkg         []string // Package patterns to instrument for coverage (-coverpkg)
-	PGOProfile       string   // Go pprof CPU profile (-pgo=auto|off|<path>, inlining)
-	LLVMPGO          string   // LLVM IR PGO (-llvmpgo=off|generate|<indexed.profdata>)
-	PthreadStackSize int64    // Custom worker thread / Wasm stack size in bytes (0 uses platform default)
-	ForceEspClang    bool     // Force using Espressif Clang toolchain (-force-esp-clang)
-	DebugTrace       string   // Optional Chrome/Perfetto JSON build trace path
-	Jobs             int
-	Test             TestOptions // Test flags and streaming outputs for Session.Test / Driver.Test
+	Dir                  string
+	OutputPath           string
+	Target               *target.Spec
+	Toolchain            *toolchain.Set
+	Driver               Driver // Explicit in-process driver or ExecDriver(llgoBin)
+	Mode                 BuildMode
+	CRTMode              CRTMode // auto | system | none | host-owned
+	WindowsCRT           string  // "" / auto | static (/MT) | dynamic (/MD)
+	OptLevel             OptLevel
+	LTO                  string // off | thin | full
+	CoroMode             string // stackless | none (stackful, pthread not yet implemented)
+	GCProfile            string // precise | linear | tiny | nogc (bdwgc, arena not yet implemented)
+	BuildTags            []string
+	LDFlags              []string          // Linker flags (e.g. "-X example.com/pkg.Version=1.0")
+	PCLNMode             PCLNMode          // PCLN metadata mode: embedded (default) | external | none
+	PCLNLoad             PCLNLoadPolicy    // Wasm external PCLN loading policy: lazy (default) | required | background | none
+	CacheDir             string            // Optional on-disk artifact cache directory
+	ForceRebuild         bool              // -a: force rebuild bypassing cache reads while still writing fresh entries
+	ModMode              string            // -mod: "" | "readonly" | "vendor" | "mod"
+	ModFile              string            // -modfile: alternate go.mod file path
+	ModCacheRW           bool              // -modcacherw: leave newly-created module cache directories writable
+	OverlayFile          string            // -overlay: JSON file mapping source path replacements
+	Overlay              map[string][]byte // Virtual in-memory source files
+	GoVersion            string            // Explicit frontend Go language version override (e.g. from -gcflags=-lang=go1.XX)
+	SaturatingFloatToInt bool              // Enable saturating float-to-int lowering (e.g. from -gcflags=-d=converthash=qy)
+	CompressDWARF        bool              // Parsed -ldflags -compressdwarf preference (when CompressDWARFSet is true)
+	CompressDWARFSet     bool              // True when -compressdwarf was explicitly set
+	DebugArtifact        DebugArtifactMode // DWARF packaging mode: default | embedded | external | host | none
+	TrimPath             bool              // Strip local filesystem path prefixes (like go build -trimpath)
+	DebugInfo            bool
+	Race                 bool
+	ASan                 bool
+	MSan                 bool
+	Cover                bool
+	CoverMode            string   // Coverage counter mode: "" (default set, atomic with -race) | set | count | atomic
+	CoverPkg             []string // Package patterns to instrument for coverage (-coverpkg)
+	PGOProfile           string   // Go pprof CPU profile (-pgo=auto|off|<path>, inlining)
+	LLVMPGO              string   // LLVM IR PGO (-llvmpgo=off|generate|<indexed.profdata>)
+	PthreadStackSize     int64    // Custom worker thread / Wasm stack size in bytes (0 uses platform default)
+	ForceEspClang        bool     // Force using Espressif Clang toolchain (-force-esp-clang)
+	DebugTrace           string   // Optional Chrome/Perfetto JSON build trace path
+	Jobs                 int
+	Test                 TestOptions // Test flags and streaming outputs for Session.Test / Driver.Test
 }
 
 // SizeItem reports section/module/package byte size in a SizeReport.

@@ -20,7 +20,8 @@ import (
 // (llvm.fptosi.sat / llvm.fptoui.sat) match Go's arm64/portable semantics.
 func (fl *funcLowerer) lowerFloatToInt(v goir.Value, sk, dk goir.TypeKind, src ssa.ValueID, dstPhys lir.TypeID) {
 	dw := intBitWidth(dk, fl.tl.wordSize)
-	if fl.pl.opts.Target != nil && fl.pl.opts.Target.GOARCH == "amd64" {
+	saturating := fl.pl.opts.SaturatingFloatToInt
+	if !saturating && fl.pl.opts.Target != nil && fl.pl.opts.Target.GOARCH == "amd64" {
 		fl.valMap[v.ID()] = fl.lowerFloatToIntAMD64(sk, dk, src, dstPhys, dw)
 		return
 	}
@@ -42,7 +43,7 @@ func (fl *funcLowerer) lowerFloatToInt(v goir.Value, sk, dk goir.TypeKind, src s
 		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, dstPhys, 0, "", sat32)
 		return
 	}
-	if dw < 64 {
+	if dw < 64 && !saturating {
 		sat64 := fl.lirFn.AddValue(fl.curBlk, lir.OpHWIntrinsic, fl.tl.i64T, int64(lir.HWFPToSISat), "fptosi.sat", src)
 		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, dstPhys, 0, "", sat64)
 		return

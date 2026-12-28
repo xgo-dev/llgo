@@ -337,10 +337,11 @@ func printToolCompileVersion(w io.Writer, mode string) {
 	if goexp != "" {
 		extra += " X:" + goexp
 	}
+	ver := resolvedLLGoVersion()
 	if mode == "full" {
-		extra += " buildID=" + llgoVersion
+		extra += " buildID=" + ver
 	}
-	fmt.Fprintf(w, "compile version %s (%s/%s)%s\n", llgoVersion, runtime.GOOS, runtime.GOARCH, extra)
+	fmt.Fprintf(w, "compile version %s (%s/%s)%s\n", ver, runtime.GOOS, runtime.GOARCH, extra)
 }
 
 func writeToolCompileDiagnostics(

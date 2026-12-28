@@ -148,6 +148,16 @@ func TestLowerSwiftSelfTLS_AllCategoriesAndTargets(t *testing.T) {
 				if hasSymAddr(sigFn, "runtime.gTLS") {
 					t.Fatal("async-signal-safe rtSigHandler must NOT reference runtime.gTLS")
 				}
+				sawZeroDummy := false
+				for vi := range sigFn.BlockAt(0).NumValues() {
+					v := sigFn.BlockAt(0).Value(vi)
+					if v.Op == lir.OpMemset {
+						sawZeroDummy = true
+					}
+				}
+				if !sawZeroDummy {
+					t.Fatal("async-signal-safe rtSigHandler must zero-initialize local_dummy_tls via OpMemset")
+				}
 
 				// Synthetic __llgo_simd_* decl and call must NOT receive swiftself.
 				simdDecl := cgu.Func("__llgo_simd_vzeroupper")

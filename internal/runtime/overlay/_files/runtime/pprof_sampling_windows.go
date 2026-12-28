@@ -9,6 +9,7 @@ import "unsafe"
 
 const (
 	winContextControl    = uint32(0x00100001)
+	winContextInteger    = uint32(0x00100002)
 	winSuspendFailed     = uint32(0xFFFFFFFF)
 	winProfMinIntervalMs = uint32(1)
 )
@@ -72,19 +73,23 @@ func winProfThreadEntry(arg unsafe.Pointer) unsafe.Pointer {
 			if winSuspendThread(h) == winSuspendFailed {
 				continue
 			}
-			ctx.contextFlags = winContextControl
+			ctx.contextFlags = winContextControl | winContextInteger
 			ok := winGetThreadContext(h, ctx)
-			pc := uintptr(ctx.rip)
+			var stk [winProfMaxStack]uintptr
+			n := 0
+			if ok != 0 {
+				pc := uintptr(ctx.rip)
+				fp := uintptr(ctx.rbp)
+				if pc != 0 && (textHi <= textLo || (pc >= textLo && pc < textHi)) {
+					stk[0] = pc + 1
+					n = winProfWalkFrames(&stk, 1, fp)
+				}
+			}
 			_ = winResumeThread(h)
-			if ok == 0 || pc == 0 {
+			if n == 0 {
 				continue
 			}
-			if textHi > textLo && (pc < textLo || pc >= textHi) {
-				continue
-			}
-			var stk [1]uintptr
-			stk[0] = pc + 1
-			rtProfRecordSample(&stk[0], 1, nil)
+			rtProfRecordSample(&stk[0], n, nil)
 		}
 	}
 

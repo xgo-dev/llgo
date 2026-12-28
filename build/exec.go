@@ -158,6 +158,9 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 	if cfg.CacheDir != "" {
 		args = append(args, "-cache-dir="+cfg.CacheDir)
 	}
+	if cfg.SaturatingFloatToInt {
+		args = append(args, "-gcflags=-d=converthash=qy")
+	}
 	if cfg.ForceRebuild {
 		args = append(args, "-a")
 	}
