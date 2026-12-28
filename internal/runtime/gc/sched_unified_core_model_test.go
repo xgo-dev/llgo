@@ -10,8 +10,8 @@ import (
 // minimal scheduler core:
 //   - Immutable g.role (gRoleNormal=0, gRoleMain=1, gRoleForeignExt=2) and
 //     explicit atomic g.execKind (gExecDirectThread=0, gExecStackless=1,
-//     reserved gExecStackful=2), preserving debugabi layout v3 is_main_coro
-//     value encoding (0 = direct OS thread, 1 = stackless coroutine).
+//     reserved gExecStackful=2), published as debugabi layout v4
+//     (0 = direct OS thread, 1 = stackless coroutine, 2 = stackful).
 //   - Single suspendability predicate:
 //       canSuspendOn(mp, gp) = mp.activeLoop && gp.execKind == gExecStackless && gp.lockedCount == 0
 //     exact complement needsDirectMPark(mp, gp) = !canSuspendOn(mp, gp), and

@@ -6,11 +6,11 @@ import (
 )
 
 // Model B: Exhaustive BFS verification of GOMAXPROCS shrink (2->1) under STW
-// GC, organic post-STW resume of interrupted Go execution, warmed idle workers,
-// mainG migration onto worker M1 (gMainM parked), nosplit spin on procA,
-// foreign timer wait, netpoll release/handoff races (including mixed ordinary
-// poll + foreign timer waiters), and standalone sysmon rescue of an
-// indefinitely parked peer.
+// GC, post-STW gcSTWPark P-reacquisition (ensuring user Go code never resumes
+// with p == nil or a retired P), warmed idle workers, mainG migration onto
+// worker M1 (gMainM parked), nosplit spin on procA, foreign timer wait,
+// rtWakeExtPoller rtPWaiters budget, netpoll release/handoff races (including
+// mixed ordinary poll + foreign timer waiters), and standalone sysmon rescue.
 
 type shrinkExtMutant uint8
 
@@ -20,34 +20,37 @@ const (
 	shrinkExtMutantWakeExtOmitsMainM
 	shrinkExtMutantSysmonBlindToInfiniteIdle
 	shrinkExtMutantStalePExec
+	shrinkExtMutantSTWParkReturnsNilPToGo
 	shrinkExtMutantSTWOverlap
 	shrinkExtMutantNetpollReleaseOmitsExtTimer
 	shrinkExtMutantNetpollCheckExtBeforeRelease
 	shrinkExtMutantNetpollReleaseMaskedByOrdinaryPoll
+	shrinkExtMutantWakeExtOmitsPWaitersBudget
 )
 
 const (
-	seRunInit, seRunSTWReq, seRunSTWCommit, seRunPostSTW, seRunSpinning, seRunDone uint8 = 0, 1, 2, 3, 4, 5
-	seExtNotStarted, seExtArmedTimer, seExtNotified, seExtWaiting, seExtDone       uint8 = 0, 1, 2, 3, 4
-	sePeerRunning, sePeerSTWParked, sePeerPostSTWResume                            uint8 = 0, 1, 2
-	sePeerNetpollOwned, sePeerNetpollPreCheck, sePeerNetpollReleased               uint8 = 3, 4, 5
-	sePeerLoopTop, sePeerParkEntered, sePeerParkChecked                            uint8 = 6, 7, 8
-	sePeerSleeping, sePeerWoken, sePeerDone                                        uint8 = 9, 10, 11
+	seRunInit, seRunSTWReq, seRunSTWCommit, seRunPostSTW, seRunSpinning, seRunYielded, seRunDone uint8 = 0, 1, 2, 3, 4, 5, 6
+	seExtNotStarted, seExtArmedTimer, seExtNotified, seExtWaiting, seExtDone                     uint8 = 0, 1, 2, 3, 4
+	sePeerRunning, sePeerSTWParked, sePeerPostSTWResume, sePeerReacquireP                        uint8 = 0, 1, 2, 3
+	sePeerNetpollOwned, sePeerNetpollPreCheck, sePeerNetpollReleased                             uint8 = 4, 5, 6
+	sePeerLoopTop, sePeerParkEntered, sePeerParkChecked                                          uint8 = 7, 8, 9
+	sePeerSleeping, sePeerWoken, sePeerDone                                                      uint8 = 10, 11, 12
 )
 
 type shrinkExtState struct {
-	mainOnWorker, sysmonOn, withNetpoll             bool
-	maxProcs, procAOwner, procBOwner, netpollOwner  uint8
-	ordinaryPollWaiters                             uint8
-	activeWorkers, workerParkW, workerParkTok       uint8
-	workerWakeSig, mainFutexSig, peerSeenSeq        uint8
-	runPC, peerPC, extPC                            uint8
-	timedParkers, extTimerWaiters                   int8
-	stwRequested, stwConfirmed, mainParked          bool
-	netpollBroken, timerArmed, timerDue, timerFired bool
-	cbDone, peerInGo, peerResumeGo                  bool
-	peerTimedSleep, peerSawTimed                    bool
-	peerSawExtPreRelease, peerHelperReady           bool
+	mainOnWorker, sysmonOn, withNetpoll, peerUserGMode bool
+	maxProcs, procAOwner, procBOwner, netpollOwner     uint8
+	ordinaryPollWaiters, pWaiters                      uint8
+	activeWorkers, workerParkW, workerParkTok          uint8
+	workerWakeSig, mainFutexSig, peerSeenSeq           uint8
+	runPC, peerPC, extPC                               uint8
+	timedParkers, extTimerWaiters                      int8
+	stwRequested, stwConfirmed, mainParked             bool
+	netpollBroken, timerArmed, timerDue, timerFired    bool
+	cbDone, peerInGo, peerResumeGo, peerHadP           bool
+	peerRunningUserG, peerUserGDone                    bool
+	peerTimedSleep, peerSawTimed                       bool
+	peerSawExtPreRelease, peerHelperReady              bool
 }
 
 func (s shrinkExtState) hasIdleP() bool {
@@ -55,6 +58,10 @@ func (s shrinkExtState) hasIdleP() bool {
 		return s.procAOwner == 0
 	}
 	return s.procAOwner == 0 || s.procBOwner == 0
+}
+
+func (s shrinkExtState) peerHasOwnedP() bool {
+	return s.procAOwner == 2 || s.procBOwner == 2
 }
 
 func (s shrinkExtState) peerCapturedSeq() bool {
@@ -68,6 +75,9 @@ func (s shrinkExtState) checkSafety() string {
 	if s.maxProcs == 1 && s.peerInGo && s.procBOwner == 2 {
 		return "Stale-P Safety Violation: peer M executed Go on retired procB under maxProcs=1"
 	}
+	if s.peerInGo && s.peerRunningUserG && !s.peerHasOwnedP() {
+		return "Nil-P Safety Violation: peer M executed user Go code with p == nil after STW shrink"
+	}
 	if s.workerParkTok > s.workerParkW {
 		return fmt.Sprintf("WorkerPark Invariant: tok=%d > w=%d", s.workerParkTok, s.workerParkW)
 	}
@@ -78,6 +88,9 @@ func (s shrinkExtState) checkSafety() string {
 }
 
 func (s shrinkExtState) isTerminal() bool {
+	if s.peerUserGMode {
+		return s.runPC == seRunDone && s.peerUserGDone && !s.stwRequested && s.pWaiters == 0
+	}
 	return s.runPC == seRunDone && s.extPC == seExtDone && s.cbDone &&
 		s.timerFired && !s.timerArmed && s.extTimerWaiters == 0 &&
 		s.timedParkers == 0 && !s.stwRequested
@@ -112,7 +125,11 @@ func wakePeerForExt(ns *shrinkExtState, mut shrinkExtMutant) string {
 	if hadTok {
 		return "hadTokReturn"
 	}
-	if ns.activeWorkers < ns.maxProcs {
+	maxWorkers := ns.maxProcs
+	if mut != shrinkExtMutantWakeExtOmitsPWaitersBudget {
+		maxWorkers += ns.pWaiters
+	}
+	if ns.activeWorkers < maxWorkers {
 		ns.activeWorkers++
 		ns.peerHelperReady = true
 		return "spawnHelper"
@@ -121,14 +138,11 @@ func wakePeerForExt(ns *shrinkExtState, mut shrinkExtMutant) string {
 }
 
 func releaseNetpollHandoff(ns *shrinkExtState, mut shrinkExtMutant) string {
-	// Models rtNetpollReleaseOwner(true) AFTER clearing rtNetpollOwner=0 + Fence.
 	if mut == shrinkExtMutantNetpollReleaseOmitsExtTimer {
 		return "omitExtTimer"
 	}
 	if mut == shrinkExtMutantNetpollReleaseMaskedByOrdinaryPoll {
 		if ns.ordinaryPollWaiters > 0 {
-			// Buggy else-if: ordinary socket waiter only calls rtWakeP()
-			// (a no-op when all Ps are owned), masking extTimerWaiters!
 			if ns.hasIdleP() && ns.mainParked {
 				bumpPeerFutex(ns, true)
 				return "wakeP_main"
@@ -170,7 +184,6 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 			emit("Runner:STW_commitMaxProcs1", func(ns *shrinkExtState) {
 				ns.stwConfirmed, ns.maxProcs, ns.runPC = true, 1, seRunSTWCommit
 				if mut != shrinkExtMutantStalePExec {
-					// rtShrinkDetachRetiredPsSTW detaches retired procB from peer M.
 					ns.procBOwner = 0
 				}
 			})
@@ -190,10 +203,21 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 			}
 		})
 	case seRunPostSTW:
-		if s.procAOwner == 1 {
+		if s.peerUserGMode {
+			// Runner yields procA (e.g. parks waiting for Peer's user G).
+			if s.procAOwner == 1 {
+				emit("Runner:yieldProcAForPeerUserG", func(ns *shrinkExtState) {
+					ns.procAOwner, ns.runPC = 0, seRunYielded
+				})
+			}
+		} else if s.procAOwner == 1 {
 			emit("Runner:startCB+nosplitSpin", func(ns *shrinkExtState) {
 				ns.extPC, ns.timerArmed, ns.runPC = seExtArmedTimer, true, seRunSpinning
 			})
+		}
+	case seRunYielded:
+		if s.peerUserGDone && s.procAOwner == 0 {
+			emit("Runner:peerUserGDone->done", func(ns *shrinkExtState) { ns.runPC = seRunDone })
 		}
 	case seRunSpinning:
 		if s.cbDone {
@@ -205,9 +229,21 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 	case sePeerRunning:
 		if s.stwRequested {
 			// Peer parks inside Go code at gcSTWPark, retaining its interrupted
-			// return point (peerResumeGo=true) and current P binding across STW.
+			// return point, user-G flag, and hadP snapshot across STW.
 			emit("Peer:gcSTWPark(fromGo)", func(ns *shrinkExtState) {
+				ns.peerHadP = s.peerRunningUserG && s.peerHasOwnedP()
 				ns.peerInGo, ns.peerResumeGo, ns.peerPC = false, true, sePeerSTWParked
+			})
+		} else if s.peerUserGMode {
+			// User G completes work cleanly on its owned valid P, then releases P.
+			emit("Peer:userGComplete+releaseP", func(ns *shrinkExtState) {
+				if ns.procBOwner == 2 {
+					ns.procBOwner = 0
+				}
+				if ns.procAOwner == 2 {
+					ns.procAOwner = 0
+				}
+				ns.peerInGo, ns.peerRunningUserG, ns.peerUserGDone, ns.peerPC = false, false, true, sePeerDone
 			})
 		} else {
 			emit("Peer:releaseP->workerLoop", func(ns *shrinkExtState) {
@@ -217,7 +253,7 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 				if ns.procAOwner == 2 {
 					ns.procAOwner = 0
 				}
-				ns.peerInGo, ns.peerResumeGo, ns.peerPC = false, false, sePeerLoopTop
+				ns.peerInGo, ns.peerRunningUserG, ns.peerResumeGo, ns.peerPC = false, false, false, sePeerLoopTop
 			})
 		}
 	case sePeerSTWParked:
@@ -229,30 +265,55 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 			}
 		}
 	case sePeerPostSTWResume:
-		// Returning from gcSTWPark into interrupted Go code: if STW shrink
-		// detached procB (procBOwner==0), peer must yield to workerLoop; if
-		// procBOwner stayed attached (mutant), resuming Go organically violates
-		// checkSafety() (maxProcs==1 && peerInGo && procBOwner==2).
-		if s.procBOwner == 2 {
+		// Models return from gcSTWPark() back to interrupted Go code:
+		// - If P was NOT detached (e.g. Mutant_STWShrinkAllowsStaleP), resuming
+		//   Go organically violates Stale-P Safety.
+		// - If P was detached while running user Go (peerHadP && !peerHasOwnedP):
+		//   clean gcSTWPark calls rtEnsurePForGo (sePeerReacquireP); mutant
+		//   Mutant_STWParkReturnsNilPToGo returns straight into Go with p==nil,
+		//   organically violating Nil-P Safety!
+		if s.peerHasOwnedP() {
 			emit("Peer:resumeGoWithOwnedP", func(ns *shrinkExtState) {
-				ns.peerInGo, ns.peerResumeGo, ns.peerPC = true, false, sePeerRunning
+				ns.peerInGo, ns.peerResumeGo, ns.peerHadP, ns.peerPC = true, false, false, sePeerRunning
 			})
+		} else if s.peerHadP {
+			if mut == shrinkExtMutantSTWParkReturnsNilPToGo {
+				emit("Peer:mutantReturnNilPToUserGo", func(ns *shrinkExtState) {
+					ns.peerInGo, ns.peerResumeGo, ns.peerHadP, ns.peerPC = true, false, false, sePeerRunning
+				})
+			} else {
+				ns := s
+				ns.peerInGo, ns.pWaiters, ns.peerPC = false, s.pWaiters+1, sePeerReacquireP
+				// Dekker pair with rtLockedMPark*: after publishing pWaiters++,
+				// if foreign ext waiters are already parked, call rtWakeExtPoller!
+				tag := "noExt"
+				if ns.extTimerWaiters > 0 {
+					tag = wakePeerForExt(&ns, mut)
+				}
+				out = append(out, bfsEdge[shrinkExtState]{"Peer:gcSTWPark->rtEnsurePForGo(" + tag + ")", ns})
+			}
 		} else {
-			emit("Peer:detachedAfterSTW->workerLoop", func(ns *shrinkExtState) {
+			emit("Peer:detachedIdle->workerLoop", func(ns *shrinkExtState) {
 				ns.peerInGo, ns.peerResumeGo, ns.peerPC = false, false, sePeerLoopTop
 			})
 		}
+	case sePeerReacquireP:
+		// Parked in mCStateIdle inside rtReacquirePFromSyscall / rtWaitForIdlePLoop
+		// until a valid P (< maxProcs) is available.
+		if !s.stwRequested && s.procAOwner == 0 {
+			emit("Peer:rtEnsurePForGo(acquiredProcA)->resumeGo", func(ns *shrinkExtState) {
+				ns.procAOwner = 2
+				ns.pWaiters--
+				ns.peerInGo, ns.peerResumeGo, ns.peerHadP, ns.peerPC = true, false, false, sePeerRunning
+			})
+		}
 	case sePeerNetpollOwned:
-		// Models rtWorkerNetpollBlock returning a ready firstG (wakeN==0, firstG!=nil)
-		// and leaving netpoll ownership to execute firstG.
 		if mut == shrinkExtMutantNetpollCheckExtBeforeRelease {
-			// Buggy ordering: reads hasExtWait BEFORE clearing rtNetpollOwner!
 			emit("Peer:netpollCheckExtBeforeRelease", func(ns *shrinkExtState) {
 				ns.peerSawExtPreRelease = ns.extTimerWaiters > 0 && ns.timerArmed
 				ns.peerPC = sePeerNetpollPreCheck
 			})
 		} else {
-			// Clean ordering: clear rtNetpollOwner=0 + Fence FIRST, then check ext waiters!
 			emit("Peer:netpollClearOwner", func(ns *shrinkExtState) {
 				ns.netpollOwner, ns.netpollBroken = 0, false
 				if ns.maxProcs >= 2 && ns.procBOwner == 0 {
@@ -263,12 +324,9 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 		}
 	case sePeerNetpollPreCheck:
 		ns := s
-		ns.netpollOwner, ns.netpollBroken = 0, false
+		ns.netpollOwner, ns.netpollBroken, ns.peerPC = 0, false, sePeerDone
 		if ns.maxProcs >= 2 && ns.procBOwner == 0 {
 			ns.procBOwner = 2
-			ns.peerPC = sePeerDone
-		} else {
-			ns.peerPC = sePeerDone
 		}
 		if ns.peerSawExtPreRelease {
 			tag := releaseNetpollHandoff(&ns, mut)
@@ -289,7 +347,7 @@ func shrinkExtNextStates(s shrinkExtState, mut shrinkExtMutant) []bfsEdge[shrink
 		if s.runPC == seRunDone && s.extPC == seExtDone {
 			emit("Peer:allWorkDone", func(ns *shrinkExtState) { ns.peerPC = sePeerDone })
 		} else if s.stwRequested {
-			emit("Peer:stwCheck->park", func(ns *shrinkExtState) { ns.peerResumeGo, ns.peerPC = false, sePeerSTWParked })
+			emit("Peer:stwCheck->park", func(ns *shrinkExtState) { ns.peerResumeGo, ns.peerHadP, ns.peerPC = false, false, sePeerSTWParked })
 		} else if s.mainOnWorker {
 			emit("Peer(gMainM):parkEnter", func(ns *shrinkExtState) {
 				ns.peerSeenSeq, ns.mainParked, ns.peerPC = s.mainFutexSig, true, sePeerParkEntered
@@ -410,7 +468,15 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 		return shrinkExtState{
 			mainOnWorker: mainOnWorker, sysmonOn: sysmonOn,
 			maxProcs: 2, procAOwner: 1, procBOwner: 2, activeWorkers: 1,
-			runPC: seRunInit, peerPC: sePeerRunning, peerInGo: true, extPC: seExtNotStarted,
+			runPC: seRunInit, peerPC: sePeerRunning, peerInGo: true, peerRunningUserG: true,
+			extPC: seExtNotStarted,
+		}
+	}
+	userGShrinkInit := func() shrinkExtState {
+		return shrinkExtState{
+			peerUserGMode: true,
+			maxProcs:      2, procAOwner: 1, procBOwner: 2, activeWorkers: 1,
+			runPC: seRunInit, peerPC: sePeerRunning, peerInGo: true, peerRunningUserG: true,
 		}
 	}
 	netpollInit := func(maxProcs, ordPolls uint8, preWait bool) shrinkExtState {
@@ -425,9 +491,6 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 		}
 		return st
 	}
-	// Standalone sysmon-rescue initial state: Runner holds procA spinning on M1,
-	// gMainM is already parked with infinite timeout (timedParkers==0), and
-	// ForeignF already entered seExtWaiting (direct wake already completed).
 	sysmonRescueInit := func(sysmonOn bool) shrinkExtState {
 		return shrinkExtState{
 			mainOnWorker: true, sysmonOn: sysmonOn,
@@ -445,6 +508,7 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 		{"MainOnM1_NoSysmon", baseInit(true, false)},
 		{"MainOnM0_WithSysmon", baseInit(false, true)},
 		{"MainOnM0_NoSysmon", baseInit(false, false)},
+		{"UserGoOnProcB_ShrinkTo1_ReacquireValidP", userGShrinkInit()},
 		{"SysmonRescue_InfiniteIdlePeer", sysmonRescueInit(true)},
 		{"NetpollOwnerExit_ExtTimerHandoff_2P", netpollInit(2, 0, false)},
 		{"NetpollOwnerExit_ExtTimerHandoff_1P", netpollInit(1, 0, false)},
@@ -458,11 +522,10 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 		}
 		total += n
 	}
-	// Prove sysmon is strictly necessary for SysmonRescue_InfiniteIdlePeer!
 	if n, viol, dl, _ := runShrunkExtModel(sysmonRescueInit(false), shrinkExtMutantNone); viol != "" || !dl {
 		t.Fatalf("SysmonRescue_InfiniteIdlePeer without sysmon must deadlock (viol=%q dl=%v states=%d)", viol, dl, n)
 	}
-	t.Logf("Model B (ShrunkSinglePForeignTimerAndSTW): %d states across %d configs, 0 violations, 100%% progress (sysmon necessity proven)", total, len(configs))
+	t.Logf("Model B (ShrunkSinglePForeignTimerAndSTW): %d states across %d configs, 0 violations, 100%% progress", total, len(configs))
 
 	for _, tc := range []struct {
 		name      string
@@ -474,7 +537,9 @@ func TestFormalShrunkSinglePForeignTimerModel(t *testing.T) {
 		{"Mutant_ShrunkWarmedWorkerExtTimerLostWake", baseInit(true, true), shrinkExtMutantCecoShrinkSleepBug, true, ""},
 		{"Mutant_WakeExtPollerOmitsMainM_NoSysmon", baseInit(true, false), shrinkExtMutantWakeExtOmitsMainM, true, ""},
 		{"Mutant_SysmonBlindToInfiniteIdleWorker", sysmonRescueInit(true), shrinkExtMutantSysmonBlindToInfiniteIdle, true, ""},
-		{"Mutant_STWShrinkAllowsStaleP", baseInit(false, false), shrinkExtMutantStalePExec, false, "Stale-P"},
+		{"Mutant_STWShrinkAllowsStaleP", userGShrinkInit(), shrinkExtMutantStalePExec, false, "Stale-P"},
+		{"Mutant_STWParkReturnsNilPToGo", userGShrinkInit(), shrinkExtMutantSTWParkReturnsNilPToGo, false, "Nil-P"},
+		{"Mutant_WakeExtOmitsPWaitersBudget", baseInit(false, true), shrinkExtMutantWakeExtOmitsPWaitersBudget, true, ""},
 		{"Mutant_STWOverlapGoExecution", baseInit(false, false), shrinkExtMutantSTWOverlap, false, "STW Safety"},
 		{"Mutant_NetpollReleaseOmitsExtTimerHandoff", netpollInit(2, 0, true), shrinkExtMutantNetpollReleaseOmitsExtTimer, true, ""},
 		{"Mutant_NetpollCheckExtBeforeRelease", netpollInit(2, 0, false), shrinkExtMutantNetpollCheckExtBeforeRelease, true, ""},
