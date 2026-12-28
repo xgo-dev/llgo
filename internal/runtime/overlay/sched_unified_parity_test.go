@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -269,6 +270,8 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read formal model: %v", err)
 	}
+	normalizeLF := func(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+	modelSrc := normalizeLF(string(modelBytes))
 	rtDir := filepath.Join("_files", "runtime")
 	entries, err := os.ReadDir(rtDir)
 	if err != nil {
@@ -283,10 +286,10 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 		if rerr != nil {
 			t.Fatalf("read %s: %v", ent.Name(), rerr)
 		}
-		rtFiles[ent.Name()] = string(b)
+		rtFiles[ent.Name()] = normalizeLF(string(b))
 	}
 
-	if errs := auditSchedCoreZeroBrainSplit(string(modelBytes), rtFiles); len(errs) != 0 {
+	if errs := auditSchedCoreZeroBrainSplit(modelSrc, rtFiles); len(errs) != 0 {
 		t.Fatalf("zero-brain-split parity check failed:\n  %s", strings.Join(errs, "\n  "))
 	}
 	t.Logf("Zero-brain-split parity audit PASSED across %d runtime files (10 constants, 0 duplicated predicates, 1:1 poller/park transitions)", len(rtFiles))
@@ -298,24 +301,35 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 		}
 		return out
 	}
+	replaceOnce := func(t *testing.T, files map[string]string, name, oldStr, newStr string) {
+		t.Helper()
+		src, ok := files[name]
+		if !ok {
+			t.Fatalf("missing runtime file %s", name)
+		}
+		if !strings.Contains(src, oldStr) {
+			t.Fatalf("mutant needle not found in %s: %q", name, oldStr)
+		}
+		files[name] = strings.Replace(src, oldStr, newStr, 1)
+	}
 
 	mutants := []struct {
 		name      string
-		mutate    func(model string, files map[string]string) (string, map[string]string)
+		mutate    func(t *testing.T, model string, files map[string]string) (string, map[string]string)
 		wantMatch string
 	}{
 		{
 			name: "Mutant_ConstantDrift",
-			mutate: func(model string, files map[string]string) (string, map[string]string) {
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
-				f["sched.go"] = strings.Replace(f["sched.go"], "gExecDirectThread uint32 = 1", "gExecDirectThread uint32 = 9", 1)
+				replaceOnce(t, f, "sched.go", "gExecDirectThread uint32 = 1", "gExecDirectThread uint32 = 9")
 				return model, f
 			},
 			wantMatch: "constant drift",
 		},
 		{
 			name: "Mutant_DuplicatedActiveLoopLockedPredicate",
-			mutate: func(model string, files map[string]string) (string, map[string]string) {
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				f["select.go"] += "\nfunc badSelectCheck(mp *mState, gp *g) bool { return mp.activeLoop && gp.lockedCount == 0 }\n"
 				return model, f
@@ -324,7 +338,7 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 		},
 		{
 			name: "Mutant_LegacyIsMainCoroReintroduced",
-			mutate: func(model string, files map[string]string) (string, map[string]string) {
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				f["netpoll.go"] += "\nfunc badLegacy(gp *g) bool { return gp.isMainCoro != 0 }\n"
 				return model, f
@@ -333,37 +347,48 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 		},
 		{
 			name: "Mutant_WakeExtPollerOmitsMainM",
-			mutate: func(model string, files map[string]string) (string, map[string]string) {
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				const needle = "if rtAtomicLoadSeq32(&rtMainParked) != 0 {\n\t\trtWakeMainM()\n\t\treturn\n\t}"
-				f["sched_main.go"] = strings.Replace(f["sched_main.go"], needle, "", 1)
+				replaceOnce(t, f, "sched_main.go", needle, "")
 				return model, f
 			},
 			wantMatch: "rtWakeExtPoller must wake parked gMainM",
 		},
 		{
 			name: "Mutant_SysmonRevertsToIdleWorkerHeuristic",
-			mutate: func(model string, files map[string]string) (string, map[string]string) {
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
-				f["sched_sysmon.go"] = strings.Replace(f["sched_sysmon.go"], "rtAtomicLoadSeq32(&rtTimedParkers) == 0", "rtIdleWorkerCount() == 0", 1)
+				replaceOnce(t, f, "sched_sysmon.go", "rtAtomicLoadSeq32(&rtTimedParkers) == 0", "rtIdleWorkerCount() == 0")
 				return model, f
 			},
 			wantMatch: "rtSysmonNeedsPoller must check rtTimedParkers",
 		},
 		{
 			name: "Mutant_ExtIdleOmitsClearTLS",
-			mutate: func(model string, files map[string]string) (string, map[string]string) {
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
-				f["cgo_ext_thread.go"] = strings.Replace(f["cgo_ext_thread.go"], "rtExtClearTLS(mp)", "_ = mp", 1)
+				replaceOnce(t, f, "cgo_ext_thread.go", "rtExtClearTLS(mp)", "_ = mp")
 				return model, f
 			},
 			wantMatch: "rtExtCallbackCleanupBeforeIdle must detach mp.tls",
 		},
 	}
 
+	// Verify CRLF checkouts (e.g. Windows core.autocrlf) normalize cleanly so
+	// every mutant mutates the source and gets rejected identically.
+	crlfModel := normalizeLF(strings.ReplaceAll(modelSrc, "\n", "\r\n"))
+	crlfFiles := make(map[string]string, len(rtFiles))
+	for k, v := range rtFiles {
+		crlfFiles[k] = normalizeLF(strings.ReplaceAll(v, "\n", "\r\n"))
+	}
+
 	for _, tc := range mutants {
 		t.Run(tc.name, func(t *testing.T) {
-			m, f := tc.mutate(string(modelBytes), rtFiles)
+			m, f := tc.mutate(t, crlfModel, crlfFiles)
+			if m == crlfModel && maps.Equal(f, crlfFiles) {
+				t.Fatalf("mutant %s was a no-op", tc.name)
+			}
 			errs := auditSchedCoreZeroBrainSplit(m, f)
 			for _, e := range errs {
 				if strings.Contains(e, tc.wantMatch) {
