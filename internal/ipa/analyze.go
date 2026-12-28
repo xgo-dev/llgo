@@ -418,7 +418,7 @@ func (a *analyzeState) markSymReachable(sym string) {
 	if sym == "" || a.symReachable[sym] {
 		return
 	}
-	if sym == "runtime/debug.SetPanicOnFault" || sym == "runtime/debug.setPanicOnFault" {
+	if sym == "runtime/debug.SetPanicOnFault" {
 		a.pf.hasPanicOnFault = true
 	}
 	a.symReachable[sym] = true
@@ -429,7 +429,7 @@ func (a *analyzeState) markFuncReachable(sym string) {
 	if sym == "" || a.funcReachable[sym] {
 		return
 	}
-	if sym == "runtime/debug.SetPanicOnFault" || sym == "runtime/debug.setPanicOnFault" {
+	if sym == "runtime/debug.SetPanicOnFault" {
 		a.pf.hasPanicOnFault = true
 	}
 	if _, ok := a.funcBySym[sym]; !ok {

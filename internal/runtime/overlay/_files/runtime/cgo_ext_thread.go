@@ -369,31 +369,30 @@ func rtExtCallbackEnd(mp *mState) {
 }
 
 // cgocallbackEnter is the pure-Go entry guard for C-to-Go //export functions
-// and //llgo:cdecl / //llgo:stdcall callback trampolines. Marked //go:nosplit
-// so AttachRuntimeInlineHooks never strips lazy external-thread attachment.
-// Saves the caller's complete per-M scheduler/shadow-stack/EH frame onto
-// mp.cbStack and returns an opaque token encoding the restored cState and
-// activeLoop flag for nested Go->C->Go->C->Go reentry.
+// (expectInC == 0) and $ctram C callback trampolines (expectInC != 0).
+// Marked //go:nosplit so AttachRuntimeInlineHooks never strips lazy external
+// thread attachment. On Go threads (mp.id >= 0), entering a $ctram trampoline
+// while m.cState == mCStateGo fails fast (outer C call wrongly //llgo:nonblocking).
 //
 //go:nosplit
-func cgocallbackEnter() int32 {
+func cgocallbackEnter(expectInC int32) int32 {
 	mp := gTLS.m
 	if mp == nil {
 		mp = rtAttachForeignM()
 		mp.cbUnwindRoot = nil
 		if mp.id < 0 {
-			cbStackPush(mp, cbSavedFrame{
-				cState: mCStateIdle,
-				curG:   gTLS.curG,
-			})
+			cbStackPush(mp, cbSavedFrame{cState: mCStateIdle, curG: gTLS.curG})
 			return mCStateIdle
 		}
-		cbStackPush(mp, cbSavedFrame{
-			cState:    mCStateGo,
-			shadowTop: gTLS.gcFrame,
-			curG:      gTLS.curG,
-		})
+		cbStackPush(mp, cbSavedFrame{cState: mCStateGo, shadowTop: gTLS.gcFrame, curG: gTLS.curG})
 		return mCStateGo
+	}
+
+	savedUnwindRoot := mp.cbUnwindRoot
+	prev := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
+	if expectInC != 0 && mp.id >= 0 && prev == mCStateGo {
+		rtFatalWrite("fatal error: llgo: C callback entered Go while m.cState==Go (outer C call was wrongly marked //llgo:nonblocking)\n")
+		osExit(2)
 	}
 
 	savedActiveLoop := mp.activeLoop
@@ -403,8 +402,6 @@ func cgocallbackEnter() int32 {
 		mp.activeLoop = false
 	}
 
-	savedUnwindRoot := mp.cbUnwindRoot
-	prev := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
 	hasOuterCB := mp.cbStack != nil && (*rtCBStack)(mp.cbStack).depth > 0
 	restoreState := mCStateGo
 	if prev != mCStateGo {
