@@ -164,7 +164,7 @@ func emitRetSlotPreDriveSwitch(
 //     an allocated-or-reused frame and jumps into ONE shared bEpilogue block
 //     (hoisting header stores, tls.suspFrame publish/clear, and undef return).
 type singleBodySaveCollector struct {
-	fullMerge         bool
+	coldSuspendMergeState
 	fb                *goir.FuncBuilder
 	fn                goir.Func
 	plan              *funcPlan
@@ -176,23 +176,9 @@ type singleBodySaveCollector struct {
 	suspSlot          ssa.ValueID
 	inFrameRaw        ssa.ValueID
 	inFramePtr        ssa.ValueID
-	deferStateSlot    int
-	deferStateOrigVal ssa.ValueID
-	deferStatePtrTID  goir.TypeID
 	deferStateIsStack bool
-
-	// Shared target block (bCommon when fullMerge, bEpilogue otherwise).
-	bTarget ssa.BlockID
-	inMem   []ssa.ValueID
-	inFrame []ssa.ValueID // used only when !fullMerge
-	inChild []ssa.ValueID
-	inState []ssa.ValueID
-
-	// Full-merge slot inputs.
-	inDeferState      []ssa.ValueID
-	deferStateAnyLive bool
-	deferStateAllLive bool
-	slotInVals        [][]ssa.ValueID
+	deferStateTID     goir.TypeID
+	inFrame           []ssa.ValueID // used only when !fullMerge
 }
 
 func newSingleBodySaveCollector(
@@ -209,32 +195,23 @@ func newSingleBodySaveCollector(
 ) *singleBodySaveCollector {
 	fullMerge := len(plan.sites) >= 2 && canFullMergeSingleBodySpills(plan)
 	c := &singleBodySaveCollector{
-		fullMerge:         fullMerge,
-		fb:                fb,
-		fn:                fn,
-		plan:              plan,
-		h:                 h,
-		framePtrTID:       framePtrTID,
-		slotTIDs:          slotTIDs,
-		symResume:         symResume,
-		symEnsureFrame:    h.internSym("__llgo.coro.ensureFrame"),
-		suspSlot:          suspSlot,
-		inFrameRaw:        inFrameRaw,
-		inFramePtr:        inFramePtr,
-		deferStateSlot:    -1,
-		deferStateOrigVal: plan.deferStateVal,
-		deferStateAllLive: true,
-		bTarget:           fb.AddBlock(),
+		coldSuspendMergeState: initColdSuspendMergeState(fb, fn, plan, fullMerge),
+		fb:                    fb,
+		fn:                    fn,
+		plan:                  plan,
+		h:                     h,
+		framePtrTID:           framePtrTID,
+		slotTIDs:              slotTIDs,
+		symResume:             symResume,
+		symEnsureFrame:        h.internSym("__llgo.coro.ensureFrame"),
+		suspSlot:              suspSlot,
+		inFrameRaw:            inFrameRaw,
+		inFramePtr:            inFramePtr,
 	}
-	if fullMerge {
-		c.slotInVals = make([][]ssa.ValueID, len(plan.layout.Slots))
-	}
-	if plan.deferStateVal != ssa.NoValue {
-		if dsSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
-			c.deferStateSlot = dsSlot
-			c.deferStatePtrTID = fn.Value(plan.deferStateVal).TypeID()
-			stOrig := fn.Value(plan.deferStateVal)
-			c.deferStateIsStack = stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc
+	if c.deferStateSlot >= 0 {
+		if stTID, _, ok := deferStatePromoteInfo(h.pkg, fn, plan); ok {
+			c.deferStateIsStack = true
+			c.deferStateTID = stTID
 		}
 	}
 	return c
@@ -249,74 +226,25 @@ func (c *singleBodySaveCollector) addEdge(
 	nid int,
 	segTuples map[ssa.ValueID]ssa.ValueID,
 ) error {
+	lookupVal := func(origV ssa.ValueID) (ssa.ValueID, error) {
+		return e.lookupAt(nid, segTuples, origV)
+	}
+	if c.fullMerge {
+		return c.addFullMergeEdge(c.fb, bEdge, curMem, newChildVal, si, c.plan, c.h, c.slotTIDs, lookupVal)
+	}
+
 	fl := c.plan.layout
 	site := &fl.Sites[si]
 	h := c.h
 
-	if c.fullMerge {
-		b := c.fb.Block(bEdge)
-		c.inMem = append(c.inMem, curMem)
-		c.inChild = append(c.inChild, newChildVal)
-		c.inState = append(c.inState, c.fb.AddConstInt(bEdge, h.i32TID, int64(site.StateID)))
-
-		nSlots := len(fl.Slots)
-		liveBySlot := make([]ssa.ValueID, nSlots)
-		for i := range liveBySlot {
-			liveBySlot[i] = ssa.NoValue
-		}
-		for _, origV := range site.LiveAcross {
-			liveBySlot[c.plan.valToSlot[origV]] = origV
-		}
-
-		if c.deferStateSlot >= 0 {
-			origDS := liveBySlot[c.deferStateSlot]
-			if origDS == c.deferStateOrigVal && origDS != ssa.NoValue {
-				v, err := e.lookupAt(nid, segTuples, origDS)
-				if err != nil {
-					return err
-				}
-				c.inDeferState = append(c.inDeferState, v)
-				c.deferStateAnyLive = true
-			} else {
-				c.inDeferState = append(c.inDeferState, c.fb.AddConstNil(bEdge, c.deferStatePtrTID))
-				c.deferStateAllLive = false
-			}
-		}
-
-		for slotIdx := range nSlots {
-			if slotIdx == c.deferStateSlot {
-				continue
-			}
-			origV := liveBySlot[slotIdx]
-			tid := c.slotTIDs[slotIdx]
-			if origV != ssa.NoValue {
-				v, err := e.lookupAt(nid, segTuples, origV)
-				if err != nil {
-					return err
-				}
-				if !c.fb.Value(v).Type().Identical(h.pkg.Type(tid)) {
-					v = b.AddOp(goir.OpConvert, tid, ssa.NoValue, 0, 0, tid, v).ID()
-				}
-				c.slotInVals[slotIdx] = append(c.slotInVals[slotIdx], v)
-			} else if fl.Slots[slotIdx].hasPtr {
-				c.slotInVals[slotIdx] = append(c.slotInVals[slotIdx], emitTypedZero(h.pkg, c.fb, bEdge, tid))
-			} else {
-				c.slotInVals[slotIdx] = append(c.slotInVals[slotIdx], c.fb.AddUndef(bEdge, tid))
-			}
-		}
-
-		c.fb.SetBlock(bEdge, goir.Plain(c.bTarget))
-		return nil
-	}
-
 	// Wide-frame mode: obtain reused-or-allocated frame, spill only this site's
 	// live slots (skipping dead-ptr zeroing since coroAllocFrame returns zeroed
-	// memory and rnChildDone clears clearable pointer slots), then jump to bTarget.
+	// memory and rnChildDone clears clearable pointer slots), then jump to bCommon.
 	var dsLiveVal ssa.ValueID
 	if c.deferStateSlot >= 0 {
 		for _, origV := range site.LiveAcross {
 			if origV == c.deferStateOrigVal {
-				v, err := e.lookupAt(nid, segTuples, origV)
+				v, err := lookupVal(origV)
 				if err != nil {
 					return err
 				}
@@ -341,8 +269,8 @@ func (c *singleBodySaveCollector) addEdge(
 		allocRes, mAlloc := c.fb.Block(bEdge).AddMemOp(goir.OpCoroAllocFrame, curMem, fl.Size, 0, 0, []goir.TypeID{c.framePtrTID})
 		fPtr = allocRes[0].ID()
 		mSpill = mAlloc.ID()
-		if dsLiveVal != ssa.NoValue {
-			mSpill = c.emitDeferStateOnInitialAlloc(bEdge, mSpill, fPtr, dsLiveVal)
+		if dsLiveVal != ssa.NoValue && c.deferStateIsStack {
+			_, mSpill = emitDeferStatePromote(c.fb, bEdge, mSpill, fPtr, dsLiveVal, c.deferStateTID, c.deferStatePtrTID, c.deferStateSlot, c.slotTIDs, c.plan, h, true)
 		}
 	} else if useEnsureHelper {
 		bSpill = bEdge
@@ -370,8 +298,8 @@ func (c *singleBodySaveCollector) addEdge(
 		allocRes, mAlloc := c.fb.Block(bAlloc).AddMemOp(goir.OpCoroAllocFrame, curMem, fl.Size, 0, 0, []goir.TypeID{c.framePtrTID})
 		newFrame := allocRes[0].ID()
 		mAfterAlloc := mAlloc.ID()
-		if dsLiveVal != ssa.NoValue {
-			mAfterAlloc = c.emitDeferStateOnInitialAlloc(bAlloc, mAfterAlloc, newFrame, dsLiveVal)
+		if dsLiveVal != ssa.NoValue && c.deferStateIsStack {
+			_, mAfterAlloc = emitDeferStatePromote(c.fb, bAlloc, mAfterAlloc, newFrame, dsLiveVal, c.deferStateTID, c.deferStatePtrTID, c.deferStateSlot, c.slotTIDs, c.plan, h, true)
 		}
 		c.fb.SetBlock(bAlloc, goir.Plain(bSpill))
 
@@ -386,9 +314,7 @@ func (c *singleBodySaveCollector) addEdge(
 		h, c.fb, bSpill, mSpill, fPtr, site, c.plan, c.slotTIDs,
 		skipDefer,
 		func(int32) bool { return true },
-		func(origV ssa.ValueID) (ssa.ValueID, error) {
-			return e.lookupAt(nid, segTuples, origV)
-		},
+		lookupVal,
 	)
 	if err != nil {
 		return err
@@ -398,47 +324,18 @@ func (c *singleBodySaveCollector) addEdge(
 	c.inFrame = append(c.inFrame, fPtr)
 	c.inChild = append(c.inChild, newChildVal)
 	c.inState = append(c.inState, c.fb.AddConstInt(bSpill, h.i32TID, int64(site.StateID)))
-	c.fb.SetBlock(bSpill, goir.Plain(c.bTarget))
+	c.fb.SetBlock(bSpill, goir.Plain(c.bCommon))
 	return nil
-}
-
-func (c *singleBodySaveCollector) emitDeferStateOnInitialAlloc(
-	blk ssa.BlockID,
-	curMem ssa.ValueID,
-	newFrame ssa.ValueID,
-	deferStVal ssa.ValueID,
-) ssa.ValueID {
-	stOrig := c.fn.Value(c.deferStateOrigVal)
-	isStackAlloc := stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc
-	if !isStackAlloc {
-		return curMem
-	}
-	stTID := stOrig.Arg(0).AuxType()
-	stPtrTID := stOrig.TypeID()
-	stSz := c.h.pkg.Type(stTID).Size()
-	pb := c.fb.Block(blk)
-	if c.plan.deferStateInline {
-		dstPtr := pb.AddOp(goir.OpFieldAddr, stPtrTID, ssa.NoValue, int64(4+c.deferStateSlot), 0, 0, newFrame).ID()
-		_, mCopy := pb.AddMemOp(goir.OpMemCopy, curMem, stSz, 0, 0, nil, dstPtr, deferStVal)
-		return mCopy.ID()
-	}
-	heapRes, mHeap := pb.AddMemOp(goir.OpHeapAlloc, curMem, 0, 0, stTID, []goir.TypeID{stPtrTID})
-	if stTID != 0 && !c.h.pkg.Type(stTID).HasPointers() {
-		heapRes[0].Arg(0).AddFlags(goir.FlagNoScan)
-	}
-	heapSt := heapRes[0].ID()
-	_, mCopy := pb.AddMemOp(goir.OpMemCopy, mHeap.ID(), stSz, 0, 0, nil, heapSt, deferStVal)
-	return emitStoreSlot(c.h, c.fb, blk, mCopy.ID(), newFrame, c.deferStateSlot, c.slotTIDs[c.deferStateSlot], heapSt, c.plan.slotCast[c.deferStateSlot])
 }
 
 func (c *singleBodySaveCollector) finalize(e *resumeEmitter) error {
 	if len(c.inMem) == 0 {
-		c.fb.SetBlock(c.bTarget, goir.Unreachable())
+		c.fb.SetBlock(c.bCommon, goir.Unreachable())
 		return nil
 	}
 	h := c.h
 	fl := c.plan.layout
-	blk := c.bTarget
+	blk := c.bCommon
 
 	m := phiOrSingle(c.fb, blk, h.memTID, c.inMem)
 	childVal := phiOrSingle(c.fb, blk, h.uptrTID, c.inChild)
@@ -474,24 +371,8 @@ func (c *singleBodySaveCollector) finalize(e *resumeEmitter) error {
 		allocRes, mAlloc := c.fb.Block(bAlloc).AddMemOp(goir.OpCoroAllocFrame, m, fl.Size, 0, 0, []goir.TypeID{c.framePtrTID})
 		newFrame := allocRes[0].ID()
 		mAllocEnd := mAlloc.ID()
-		if c.deferStateSlot >= 0 && c.deferStateAnyLive {
-			stOrig := c.fn.Value(c.deferStateOrigVal)
-			isStackAlloc := stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc
-			if isStackAlloc {
-				if c.deferStateAllLive {
-					mAllocEnd = c.emitDeferStateOnInitialAlloc(bAlloc, mAllocEnd, newFrame, deferStVal)
-				} else {
-					nilSt := c.fb.AddConstNil(bAlloc, c.deferStatePtrTID)
-					hasDS := c.fb.Block(bAlloc).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, deferStVal, nilSt).ID()
-					bPromo := c.fb.AddBlock()
-					bAfterP := c.fb.AddBlock()
-					c.fb.SetBlock(bAlloc, goir.If(hasDS, bPromo, bAfterP))
-					mPromo := c.emitDeferStateOnInitialAlloc(bPromo, mAllocEnd, newFrame, deferStVal)
-					c.fb.SetBlock(bPromo, goir.Plain(bAfterP))
-					mAllocEnd = c.fb.AddPhi(bAfterP, h.memTID, mAllocEnd, mPromo)
-					bAlloc = bAfterP
-				}
-			}
+		if c.deferStateSlot >= 0 && c.deferStateAnyLive && c.deferStateIsStack {
+			bAlloc, mAllocEnd = emitCondDeferStatePromote(c.fb, bAlloc, mAllocEnd, newFrame, deferStVal, c.deferStateAllLive, c.deferStateTID, c.deferStatePtrTID, c.deferStateSlot, c.slotTIDs, c.plan, h)
 		}
 		c.fb.SetBlock(bAlloc, goir.Plain(bStore))
 
@@ -500,12 +381,8 @@ func (c *singleBodySaveCollector) finalize(e *resumeEmitter) error {
 		curBlk = bStore
 
 		// Store heap-allocated dynamic deferState pointer (if any) + all slots.
-		if c.deferStateSlot >= 0 && c.deferStateAnyLive {
-			stOrig := c.fn.Value(c.deferStateOrigVal)
-			isStackAlloc := stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc
-			if !isStackAlloc {
-				m = emitStoreSlot(h, c.fb, curBlk, m, framePtr, c.deferStateSlot, c.slotTIDs[c.deferStateSlot], deferStVal, c.plan.slotCast[c.deferStateSlot])
-			}
+		if c.deferStateSlot >= 0 && c.deferStateAnyLive && !c.deferStateIsStack {
+			m = emitStoreSlot(h, c.fb, curBlk, m, framePtr, c.deferStateSlot, c.slotTIDs[c.deferStateSlot], deferStVal, c.plan.slotCast[c.deferStateSlot])
 		}
 		for slotIdx := range nSlots {
 			if slotIdx == c.deferStateSlot {
@@ -533,83 +410,36 @@ func (c *singleBodySaveCollector) finalize(e *resumeEmitter) error {
 	_, mState := cb.AddMemOp(goir.OpStore, mChild.ID(), 0, 0, 0, nil, stateField, stateVal)
 	m = mState.ID()
 
-	singleAcyclic := len(fl.Sites) == 1 && !fl.HasLoopSuspend()
-	var (
-		bInitPub ssa.BlockID
-		bRet     ssa.BlockID
-		mInit    ssa.ValueID
-	)
-	if singleAcyclic {
-		bInitPub = curBlk
-		mInit = m
-	} else {
-		nilChk := c.fb.AddConstNil(curBlk, h.uptrTID)
-		isInitSusp := cb.AddOp(goir.OpCmpEQ, h.boolTID, ssa.NoValue, 0, 0, 0, c.inFrameRaw, nilChk).ID()
-		bInitPub = c.fb.AddBlock()
-		bResuspClr := c.fb.AddBlock()
-		bRet = c.fb.AddBlock()
-		c.fb.SetBlock(curBlk, goir.If(isInitSusp, bInitPub, bResuspClr))
-
-		nilPub := c.fb.AddConstNil(bResuspClr, h.uptrTID)
-		_, mClr := c.fb.Block(bResuspClr).AddMemOp(goir.OpStore, m, 0, 0, 0, nil, c.suspSlot, nilPub)
-		c.fb.SetBlock(bResuspClr, goir.Plain(bRet))
-
-		mInit = m
-		if wideInlineDeferSt != ssa.NoValue {
-			if c.deferStateAllLive {
-				mInit = c.emitDeferStateOnInitialAlloc(bInitPub, mInit, framePtr, wideInlineDeferSt)
-			} else {
-				nilSt := c.fb.AddConstNil(bInitPub, c.deferStatePtrTID)
-				hasDS := c.fb.Block(bInitPub).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, wideInlineDeferSt, nilSt).ID()
-				bCopy := c.fb.AddBlock()
-				bAfterCopy := c.fb.AddBlock()
-				c.fb.SetBlock(bInitPub, goir.If(hasDS, bCopy, bAfterCopy))
-				mCopy := c.emitDeferStateOnInitialAlloc(bCopy, mInit, framePtr, wideInlineDeferSt)
-				c.fb.SetBlock(bCopy, goir.Plain(bAfterCopy))
-				mInit = c.fb.AddPhi(bAfterCopy, h.memTID, mInit, mCopy)
-				bInitPub = bAfterCopy
-			}
-		}
-		bi := c.fb.Block(bInitPub)
-		resumeFnAddr := bi.AddOp(goir.OpFuncAddr, h.resumeSigTID, ssa.NoValue, 0, c.symResume, 0)
-		resumePC := bi.AddOp(goir.OpConvert, h.uintptrTID, ssa.NoValue, 0, 0, h.uintptrTID, resumeFnAddr.ID())
-		resumeField := bi.AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, framePtr)
-		_, mResume := bi.AddMemOp(goir.OpStore, mInit, 0, 0, 0, nil, resumeField.ID(), resumePC.ID())
-		mInit = mResume.ID()
-		frameFlags := computeInitialFrameFlags(c.fn, c.plan, h)
-		if frameFlags != 0 {
-			flagsConst := c.fb.AddConstInt(bInitPub, h.u32TID, int64(frameFlags))
-			flagsField := bi.AddOp(goir.OpFieldAddr, h.ptrTo(h.u32TID), ssa.NoValue, 3, 0, 0, framePtr)
-			_, mFlags := bi.AddMemOp(goir.OpStore, mInit, 0, 0, 0, nil, flagsField.ID(), flagsConst)
-			mInit = mFlags.ID()
-		}
-		frameRawInit := bi.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, framePtr).ID()
-		_, mPub := bi.AddMemOp(goir.OpStore, mInit, 0, 0, 0, nil, c.suspSlot, frameRawInit)
-		c.fb.SetBlock(bInitPub, goir.Plain(bRet))
-
-		mRet := c.fb.AddPhi(bRet, h.memTID, mClr.ID(), mPub.ID())
-		frameRawRet := c.fb.Block(bRet).AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, framePtr).ID()
-		_, _ = c.fb.Block(bRet).AddMemOp(goir.OpCoroSuspend, mRet, 0, 0, 0, nil, frameRawRet)
-		emitUndefRet(c.fb, bRet, c.fn.Sig())
+	if len(fl.Sites) == 1 && !fl.HasLoopSuspend() {
+		m = emitFrameHeaderResumeAndFlags(c.fb, curBlk, m, framePtr, ssa.NoValue, 0, false, c.symResume, c.fn, c.plan, h)
+		emitPublishAndSuspend(c.fb, curBlk, m, framePtr, c.suspSlot, 0, c.fn.Sig(), h)
 		return nil
 	}
 
-	bi := c.fb.Block(bInitPub)
-	resumeFnAddr := bi.AddOp(goir.OpFuncAddr, h.resumeSigTID, ssa.NoValue, 0, c.symResume, 0)
-	resumePC := bi.AddOp(goir.OpConvert, h.uintptrTID, ssa.NoValue, 0, 0, h.uintptrTID, resumeFnAddr.ID())
-	resumeField := bi.AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, framePtr)
-	_, mResume := bi.AddMemOp(goir.OpStore, mInit, 0, 0, 0, nil, resumeField.ID(), resumePC.ID())
-	mInit = mResume.ID()
-	frameFlags := computeInitialFrameFlags(c.fn, c.plan, h)
-	if frameFlags != 0 {
-		flagsConst := c.fb.AddConstInt(bInitPub, h.u32TID, int64(frameFlags))
-		flagsField := bi.AddOp(goir.OpFieldAddr, h.ptrTo(h.u32TID), ssa.NoValue, 3, 0, 0, framePtr)
-		_, mFlags := bi.AddMemOp(goir.OpStore, mInit, 0, 0, 0, nil, flagsField.ID(), flagsConst)
-		mInit = mFlags.ID()
+	nilChk := c.fb.AddConstNil(curBlk, h.uptrTID)
+	isInitSusp := cb.AddOp(goir.OpCmpEQ, h.boolTID, ssa.NoValue, 0, 0, 0, c.inFrameRaw, nilChk).ID()
+	bInitPub := c.fb.AddBlock()
+	bResuspClr := c.fb.AddBlock()
+	bRet := c.fb.AddBlock()
+	c.fb.SetBlock(curBlk, goir.If(isInitSusp, bInitPub, bResuspClr))
+
+	nilPub := c.fb.AddConstNil(bResuspClr, h.uptrTID)
+	_, mClr := c.fb.Block(bResuspClr).AddMemOp(goir.OpStore, m, 0, 0, 0, nil, c.suspSlot, nilPub)
+	c.fb.SetBlock(bResuspClr, goir.Plain(bRet))
+
+	mInit := m
+	if wideInlineDeferSt != ssa.NoValue {
+		bInitPub, mInit = emitCondDeferStatePromote(c.fb, bInitPub, mInit, framePtr, wideInlineDeferSt, c.deferStateAllLive, c.deferStateTID, c.deferStatePtrTID, c.deferStateSlot, c.slotTIDs, c.plan, h)
 	}
+	mInit = emitFrameHeaderResumeAndFlags(c.fb, bInitPub, mInit, framePtr, ssa.NoValue, 0, false, c.symResume, c.fn, c.plan, h)
+	bi := c.fb.Block(bInitPub)
 	frameRawInit := bi.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, framePtr).ID()
 	_, mPub := bi.AddMemOp(goir.OpStore, mInit, 0, 0, 0, nil, c.suspSlot, frameRawInit)
-	_, _ = bi.AddMemOp(goir.OpCoroSuspend, mPub.ID(), 0, 0, 0, nil, frameRawInit)
-	emitUndefRet(c.fb, bInitPub, c.fn.Sig())
+	c.fb.SetBlock(bInitPub, goir.Plain(bRet))
+
+	mRet := c.fb.AddPhi(bRet, h.memTID, mClr.ID(), mPub.ID())
+	frameRawRet := c.fb.Block(bRet).AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, framePtr).ID()
+	_, _ = c.fb.Block(bRet).AddMemOp(goir.OpCoroSuspend, mRet, 0, 0, 0, nil, frameRawRet)
+	emitUndefRet(c.fb, bRet, c.fn.Sig())
 	return nil
 }

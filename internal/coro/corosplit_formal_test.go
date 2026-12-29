@@ -72,9 +72,9 @@ func buildParentFrameLayout(dropP2Bit, zeroPtrData bool) *coro.FrameLayout {
 	//   word 4 (offset 32): p2 (GC pointer)
 	//   word 5 (offset 40): savedC (non-pointer scalar)
 	fl.Slots = []coro.FrameSlot{
-		{Offset: 24, Size: 8, Align: 8, DWARFName: "p1"},
-		{Offset: 32, Size: 8, Align: 8, DWARFName: "p2"},
-		{Offset: 40, Size: 8, Align: 8, DWARFName: "savedC"},
+		{Offset: 24, Size: 8, Align: 8},
+		{Offset: 32, Size: 8, Align: 8},
+		{Offset: 40, Size: 8, Align: 8},
 	}
 	fl.Size = 48
 	fl.PtrData = 40 // covers words 0..4 (Child @0, p1 @24, p2 @32)
@@ -94,7 +94,7 @@ func buildChildFrameLayout() *coro.FrameLayout {
 	fl := coro.NewFrameLayout(8, 8)
 	// word 3 (offset 24): p1 (GC pointer)
 	fl.Slots = []coro.FrameSlot{
-		{Offset: 24, Size: 8, Align: 8, DWARFName: "p1"},
+		{Offset: 24, Size: 8, Align: 8},
 	}
 	fl.Size = 32
 	fl.PtrData = 32 // covers words 0..3

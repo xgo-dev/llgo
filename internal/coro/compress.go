@@ -174,35 +174,10 @@ func compressFuncRound(
 	}
 
 	// Build instruction position table and use lists across reachable blocks.
-	valPos := make([]int, nVals)
-	for i := range valPos {
-		valPos[i] = -1
-	}
-	users := make([][]ssa.ValueID, nVals)
-	termUsed := make([]bool, nVals)
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for pos := range b.NumValues() {
-			vid := b.ValueID(pos)
-			valPos[vid] = pos
-			v := fn.Value(vid)
-			for ai := range v.NumArgs() {
-				arg := v.ArgID(ai)
-				if int(arg) < nVals {
-					users[arg] = append(users[arg], vid)
-				}
-			}
-		}
-		for ci := range b.NumControls() {
-			c := b.Control(ci)
-			if int(c) < nVals {
-				termUsed[c] = true
-			}
-		}
-	}
+	useIdx := goir.BuildUseIndex(fn, rpo)
 
 	// 1. Plan safe non-address-taken alloca promotion.
-	ap := planSafeAllocaCompression(fn, dt, rpo, scan, valPos, users, termUsed)
+	ap := planSafeAllocaCompression(fn, dt, rpo, scan, useIdx.ValPos, useIdx.Users, useIdx.UsedInCtrl)
 
 	// 2. Plan frame-safe intra-segment pure CSE (never extending live ranges
 	//    across suspend sites or pointer live ranges across safepoints).
@@ -334,7 +309,7 @@ func compressFuncRound(
 	}
 
 	// 4. Rebuild fn cleanly in RPO order into work.
-	rebuilt, err := rebuildCompressedFunc(work, fn, rpo, reachable, ap, repl, live)
+	rebuilt, err := rebuildCompressedFunc(work, fn, rpo, ap, repl, live)
 	if err != nil {
 		return fn, false, err
 	}
@@ -355,12 +330,7 @@ func planSafeAllocaCompression(
 	}
 
 	// Protect ResultSlots and compiler-synthesized b0 *fn$deferState.
-	protected := make(map[ssa.ValueID]bool)
-	for ri := range fn.NumResultSlots() {
-		if rs := fn.ResultSlot(ri); rs != ssa.NoValue {
-			protected[rs] = true
-		}
-	}
+	protected := goir.ResultSlotExclusions(fn)
 	wantUnwind := fn.Sym() + DeferUnwindSymSuffix
 	for _, dp := range scan.deferPushes {
 		if dp.block == 0 {
@@ -399,13 +369,7 @@ func planSafeAllocaCompression(
 			// Locate pointer result of this OpAlloc.
 			ptrID := ssa.NoValue
 			if v.Type().IsTuple() {
-				for j := pos + 1; j < b.NumValues(); j++ {
-					pv := fn.Value(b.ValueID(j))
-					if pv.Op() == goir.OpSelectN && pv.ArgID(0) == vid && !pv.IsMemory() {
-						ptrID = pv.ID()
-						break
-					}
-				}
+				ptrID, _ = goir.FindAdjacentTupleProjs(b, pos, vid)
 			} else if !v.IsMemory() {
 				ptrID = vid
 			}
@@ -528,15 +492,7 @@ func planSafeAllocaCompression(
 				lv := fn.Value(lid)
 				dataID := ssa.NoValue
 				if lv.Type().IsTuple() {
-					lb := fn.Block(lv.BlockID())
-					lpos := valPos[lid]
-					for j := lpos + 1; j < lb.NumValues(); j++ {
-						pv := fn.Value(lb.ValueID(j))
-						if pv.Op() == goir.OpSelectN && pv.ArgID(0) == lid && !pv.IsMemory() {
-							dataID = pv.ID()
-							break
-						}
-					}
+					dataID, _ = goir.FindAdjacentTupleProjs(fn.Block(lv.BlockID()), valPos[lid], lid)
 				} else if !lv.IsMemory() {
 					dataID = lid
 				}

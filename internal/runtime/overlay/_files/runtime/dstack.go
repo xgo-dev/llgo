@@ -491,30 +491,11 @@ func dstackUnwindIncluding(target *dstackFrame) {
 	if ch == nil {
 		return
 	}
-	found := false
 	for probe := ch.top; probe != nil; probe = probe.prev {
 		if probe == target {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return
-	}
-	stop := target.prev
-	for cur := ch.top; cur != nil && cur != stop; {
-		if cur.chunkMark != 0 {
-			dstackPopSlow(unsafe.Pointer(cur))
-		} else {
-			ow := cur.owner
-			ow.top = cur.prev
-			ow.sp = uintptr(unsafe.Pointer(cur))
-		}
-		ch = rtGDStackGet(gp)
-		if ch == nil {
+			dstackUnwindTo(unsafe.Pointer(target.prev))
 			return
 		}
-		cur = ch.top
 	}
 }
 

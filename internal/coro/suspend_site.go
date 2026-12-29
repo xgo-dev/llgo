@@ -442,6 +442,50 @@ func (e *resumeEmitter) emitResumeReturn(blk ssa.BlockID, curMem ssa.ValueID, ob
 	return nil
 }
 
+// emitStoreRetOutAndDone checks pRetOut != nil, stores non-void Go return
+// values into *pRetOut when non-nil, and returns CoroDone (0) in the join block.
+func emitStoreRetOutAndDone(
+	fb *goir.FuncBuilder,
+	blk ssa.BlockID,
+	curMem, pRetOut ssa.ValueID,
+	sig goir.Type,
+	rets []ssa.ValueID,
+	h *coroHelpers,
+) ssa.BlockID {
+	nilPtr := fb.AddConstNil(blk, h.uptrTID)
+	hasRetOut := fb.Block(blk).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, pRetOut, nilPtr).ID()
+
+	bStore := fb.AddBlock()
+	bDone := fb.AddBlock()
+	fb.SetBlock(blk, goir.If(hasRetOut, bStore, bDone))
+
+	bs := fb.Block(bStore)
+	mStore := curMem
+	if len(rets) == 1 {
+		rPtrTID := h.ptrTo(sig.ResultID(0))
+		typedOut := bs.AddOp(goir.OpConvert, rPtrTID, ssa.NoValue, 0, 0, rPtrTID, pRetOut)
+		_, mNext := bs.AddMemOp(goir.OpStore, mStore, 0, 0, 0, nil, typedOut.ID(), rets[0])
+		mStore = mNext.ID()
+	} else {
+		resTypes := make([]goir.TypeID, len(rets))
+		for i := range rets {
+			resTypes[i] = sig.ResultID(i)
+		}
+		stTID := h.multiRetStructType(resTypes)
+		stPtrTID := h.ptrTo(stTID)
+		typedOut := bs.AddOp(goir.OpConvert, stPtrTID, ssa.NoValue, 0, 0, stPtrTID, pRetOut)
+		for i := range rets {
+			fPtr := bs.AddOp(goir.OpFieldAddr, h.ptrTo(resTypes[i]), ssa.NoValue, int64(i), 0, 0, typedOut.ID())
+			_, mNext := bs.AddMemOp(goir.OpStore, mStore, 0, 0, 0, nil, fPtr.ID(), rets[i])
+			mStore = mNext.ID()
+		}
+	}
+	fb.SetBlock(bStore, goir.Plain(bDone))
+	// bDone performs no memory operations, so no dead memory OpPhi is emitted.
+	fb.SetBlock(bDone, goir.Ret(fb.AddConstInt(bDone, h.i32TID, int64(CoroDone))))
+	return bDone
+}
+
 // finalizeResumeReturn emits a single shared return epilogue block checking
 // retOut != nil, writing *retOut, and returning CoroDone (0) across all
 // post-suspend BlockRet sites in pkg.F$resume.
@@ -468,39 +512,7 @@ func (e *resumeEmitter) finalizeResumeReturn() {
 		}
 	}
 
-	nilPtr := e.fb.AddConstNil(blk, h.uptrTID)
-	hasRetOut := e.fb.Block(blk).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, e.pRetOut, nilPtr).ID()
-
-	bStore := e.fb.AddBlock()
-	bDone := e.fb.AddBlock()
-	e.fb.SetBlock(blk, goir.If(hasRetOut, bStore, bDone))
-
-	bs := e.fb.Block(bStore)
-	mStore := curMem
-	if nRes == 1 {
-		rPtrTID := h.ptrTo(sig.ResultID(0))
-		typedOut := bs.AddOp(goir.OpConvert, rPtrTID, ssa.NoValue, 0, 0, rPtrTID, e.pRetOut)
-		_, mNext := bs.AddMemOp(goir.OpStore, mStore, 0, 0, 0, nil, typedOut.ID(), rets[0])
-		mStore = mNext.ID()
-	} else {
-		resTypes := make([]goir.TypeID, nRes)
-		for i := range nRes {
-			resTypes[i] = sig.ResultID(i)
-		}
-		stTID := h.multiRetStructType(resTypes)
-		stPtrTID := h.ptrTo(stTID)
-		typedOut := bs.AddOp(goir.OpConvert, stPtrTID, ssa.NoValue, 0, 0, stPtrTID, e.pRetOut)
-		for i := range nRes {
-			fPtr := bs.AddOp(goir.OpFieldAddr, h.ptrTo(resTypes[i]), ssa.NoValue, int64(i), 0, 0, typedOut.ID())
-			_, mNext := bs.AddMemOp(goir.OpStore, mStore, 0, 0, 0, nil, fPtr.ID(), rets[i])
-			mStore = mNext.ID()
-		}
-	}
-	e.fb.SetBlock(bStore, goir.Plain(bDone))
-
-	// bDone performs no memory operations, so no dead memory OpPhi is emitted.
-	cDone := e.fb.AddConstInt(bDone, h.i32TID, int64(CoroDone))
-	e.fb.SetBlock(bDone, goir.Ret(cDone))
+	bDone := emitStoreRetOutAndDone(e.fb, blk, curMem, e.pRetOut, sig, rets, h)
 	if len(e.retMergeInMem) == 1 {
 		e.fb.SetBlockLoc(bDone, e.retMergeLoc, e.retMergeInlSite)
 	}
@@ -598,13 +610,7 @@ func scanFuncSuspendInfoWithLocal(
 				}
 				var handle ssa.ValueID
 				if v.Type().IsTuple() {
-					for j := pos + 1; j < b.NumValues(); j++ {
-						pv := fn.Value(b.ValueID(j))
-						if pv.Op() == goir.OpSelectN && pv.ArgID(0) == vid && !pv.IsMemory() {
-							handle = pv.ID()
-							break
-						}
-					}
+					handle, _ = goir.FindAdjacentTupleProjs(b, pos, vid)
 				} else if !v.IsMemory() {
 					handle = vid
 				}

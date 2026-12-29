@@ -88,66 +88,8 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 			fn = compressed
 		}
 
-		// Lower eligible cross-suspend non-escaping allocations into a Per-G
-		// LIFO dstack frame (or emit an entry dstackTop anchor for defers).
-		if canUseDStack(work, opts) {
-			if helpers == nil {
-				helpers = newCoroHelpers(work)
-			}
-			if dfn, dchanged, err := lowerDStackForFunc(work, fn, helpers, facts, localMaySusp, opts); err != nil {
-				return fmt.Errorf("coro: dstack %s: %w", fn.Sym(), err)
-			} else if dchanged {
-				fn = dfn
-			}
-		}
-
-		plan, err := analyzeFunc(work, fn, facts, opts, localMaySusp)
-		if err != nil {
-			return fmt.Errorf("coro: analyze %s: %w", fn.Sym(), err)
-		}
-		if plan == nil {
-			continue
-		}
-		if plan.tailPassthrough {
-			// Whole-function pure tail-suspend passthrough: zero $resume and
-			// zero wrapper frame, while still promoting unsafe stack locals
-			// passed into the tail-suspending callee.
-			if len(plan.promotedAllocs) > 0 {
-				if err := promoteAllocsOnly(work, fn, plan.promotedAllocs); err != nil {
-					return fmt.Errorf("coro: promote tail allocs %s: %w", fn.Sym(), err)
-				}
-			}
-			continue
-		}
-		if len(plan.sites) == 0 {
-			continue
-		}
-
-		if helpers == nil {
-			helpers = newCoroHelpers(work)
-		}
-		_, framePtrTID, slotTIDs := helpers.buildFrameStructType(fn, plan)
-
-		if applySingleBodyLayout(work, baseOccupied, fn, plan, opts) {
-			if err := lowerSingleBodyFunc(work, fn, plan, helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
-				return fmt.Errorf("coro: lower single-body %s: %w", fn.Sym(), err)
-			}
-		} else {
-			plan.layout.resumeSym = allocateResumeSym(baseOccupied, fn.Sym(), false)
-			if err := lowerInitialFunc(work, fn, plan, helpers, framePtrTID, slotTIDs); err != nil {
-				return fmt.Errorf("coro: lower initial %s: %w", fn.Sym(), err)
-			}
-			if err := buildResumeFunc(work, fn, plan, helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
-				return fmt.Errorf("coro: build resume %s: %w", fn.Sym(), err)
-			}
-		}
-
-		work.SetCoroFrameMeta(fn.Sym(), plan.layout.toGoIRMeta(fn.Sym()))
-		if opts.Layouts != nil {
-			opts.Layouts[fn.Sym()] = plan.layout
-		}
-		if opts.RecordLayout != nil {
-			opts.RecordLayout(fn.Sym(), plan.layout)
+		if err := lowerPreparedFunc(work, fn, facts, localMaySusp, opts, &helpers, baseOccupied, true); err != nil {
+			return err
 		}
 	}
 
@@ -159,41 +101,82 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		if !ufn.Valid() || !ufn.IsDefined() {
 			continue
 		}
-		if canUseDStack(work, opts) {
-			if helpers == nil {
-				helpers = newCoroHelpers(work)
+		if err := lowerPreparedFunc(work, ufn, facts, localMaySusp, opts, &helpers, baseOccupied, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func lowerPreparedFunc(
+	work *goir.Package,
+	fn goir.Func,
+	facts *ipa.ProgramFacts,
+	localMaySusp map[string]bool,
+	opts Options,
+	helpers **coroHelpers,
+	baseOccupied map[string]bool,
+	allowSingleBody bool,
+) error {
+	// Lower eligible cross-suspend non-escaping allocations into a Per-G LIFO dstack frame.
+	if canUseDStack(work, opts) {
+		if *helpers == nil {
+			*helpers = newCoroHelpers(work)
+		}
+		if dfn, dchanged, err := lowerDStackForFunc(work, fn, *helpers, facts, localMaySusp, opts); err != nil {
+			return fmt.Errorf("coro: dstack %s: %w", fn.Sym(), err)
+		} else if dchanged {
+			fn = dfn
+		}
+	}
+
+	plan, err := analyzeFunc(work, fn, facts, opts, localMaySusp)
+	if err != nil {
+		return fmt.Errorf("coro: analyze %s: %w", fn.Sym(), err)
+	}
+	if plan == nil {
+		return nil
+	}
+	if plan.tailPassthrough {
+		// Whole-function pure tail-suspend passthrough: zero $resume and
+		// zero wrapper frame, while still promoting unsafe stack locals
+		// passed into the tail-suspending callee.
+		if allowSingleBody && len(plan.promotedAllocs) > 0 {
+			if err := promoteAllocsOnly(work, fn, plan.promotedAllocs); err != nil {
+				return fmt.Errorf("coro: promote tail allocs %s: %w", fn.Sym(), err)
 			}
-			if dfn, dchanged, err := lowerDStackForFunc(work, ufn, helpers, facts, localMaySusp, opts); err != nil {
-				return fmt.Errorf("coro: dstack %s: %w", ufn.Sym(), err)
-			} else if dchanged {
-				ufn = dfn
-			}
 		}
-		plan, err := analyzeFunc(work, ufn, facts, opts, localMaySusp)
-		if err != nil {
-			return fmt.Errorf("coro: analyze %s: %w", ufn.Sym(), err)
+		return nil
+	}
+	if len(plan.sites) == 0 {
+		return nil
+	}
+
+	if *helpers == nil {
+		*helpers = newCoroHelpers(work)
+	}
+	_, framePtrTID, slotTIDs := (*helpers).buildFrameStructType(fn, plan)
+
+	if allowSingleBody && applySingleBodyLayout(work, baseOccupied, fn, plan, opts) {
+		if err := lowerSingleBodyFunc(work, fn, plan, *helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
+			return fmt.Errorf("coro: lower single-body %s: %w", fn.Sym(), err)
 		}
-		if plan == nil || plan.tailPassthrough || len(plan.sites) == 0 {
-			continue
+	} else {
+		plan.layout.resumeSym = allocateResumeSym(baseOccupied, fn.Sym(), false)
+		if err := lowerInitialFunc(work, fn, plan, *helpers, framePtrTID, slotTIDs); err != nil {
+			return fmt.Errorf("coro: lower initial %s: %w", fn.Sym(), err)
 		}
-		if helpers == nil {
-			helpers = newCoroHelpers(work)
+		if err := buildResumeFunc(work, fn, plan, *helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
+			return fmt.Errorf("coro: build resume %s: %w", fn.Sym(), err)
 		}
-		_, framePtrTID, slotTIDs := helpers.buildFrameStructType(ufn, plan)
-		plan.layout.resumeSym = allocateResumeSym(baseOccupied, ufn.Sym(), false)
-		if err := lowerInitialFunc(work, ufn, plan, helpers, framePtrTID, slotTIDs); err != nil {
-			return fmt.Errorf("coro: lower initial %s: %w", ufn.Sym(), err)
-		}
-		if err := buildResumeFunc(work, ufn, plan, helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
-			return fmt.Errorf("coro: build resume %s: %w", ufn.Sym(), err)
-		}
-		work.SetCoroFrameMeta(ufn.Sym(), plan.layout.toGoIRMeta(ufn.Sym()))
-		if opts.Layouts != nil {
-			opts.Layouts[ufn.Sym()] = plan.layout
-		}
-		if opts.RecordLayout != nil {
-			opts.RecordLayout(ufn.Sym(), plan.layout)
-		}
+	}
+
+	work.SetCoroFrameMeta(fn.Sym(), plan.layout.toGoIRMeta(fn.Sym()))
+	if opts.Layouts != nil {
+		opts.Layouts[fn.Sym()] = plan.layout
+	}
+	if opts.RecordLayout != nil {
+		opts.RecordLayout(fn.Sym(), plan.layout)
 	}
 	return nil
 }
@@ -209,16 +192,6 @@ func lookupLocalOrFactMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, loc
 		}
 	}
 	return true
-}
-
-type predEdgeRef struct {
-	origPred    ssa.BlockID
-	origPredIdx int
-}
-
-type dataPhiBinding struct {
-	origPhi ssa.ValueID
-	newPhi  ssa.ValueID
 }
 
 // lowerInitialFunc rewrites public initial entry pkg.F(args...) -> R in place on
@@ -241,34 +214,8 @@ func lowerInitialFunc(
 ) error {
 	rpo := plan.dt.RPO()
 	nOrigBlocks := fn.NumBlocks()
-
-	// Precompute reachable incoming edges for every reachable original block.
-	reachPreds := make([][]predEdgeRef, nOrigBlocks)
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for pi := range b.NumPreds() {
-			pe := b.PredEdge(pi)
-			if plan.reachable[pe.Block()] {
-				reachPreds[bid] = append(reachPreds[bid], predEdgeRef{
-					origPred:    pe.Block(),
-					origPredIdx: pi,
-				})
-			}
-		}
-	}
-
-	fb := fn.CloneInto(work)
-	fb.ResetCFG()
-	fn.CopyInlSites(fb)
-
-	// Allocate entry segment BlockID for each reachable original block (b0 -> 0).
-	entrySeg := make([]ssa.BlockID, nOrigBlocks)
-	for i := range entrySeg {
-		entrySeg[i] = ssa.NoBlock
-	}
-	for _, bid := range rpo {
-		entrySeg[bid] = fb.AddBlock()
-	}
+	rw := newCoroCFGRewriter(work, fn, rpo)
+	fb := rw.fb()
 
 	symResume := h.internSym(plan.layout.resumeSym)
 	var sharedSusp *sharedSuspCollector
@@ -277,15 +224,8 @@ func lowerInitialFunc(
 	} else if len(plan.sites) >= 3 {
 		sharedSusp = newSharedSuspCollector(fb, fn, plan, false)
 	}
-	valMap := make([]ssa.ValueID, fn.NumValues())
-	visited := make([]bool, nOrigBlocks)
-	exitMem := make([]ssa.ValueID, nOrigBlocks)
 	tlsAtExit := make([]ssa.ValueID, nOrigBlocks)
 	suspSlotAtExit := make([]ssa.ValueID, nOrigBlocks)
-
-	memPhiOf := make([]ssa.ValueID, nOrigBlocks)
-	dataPhisOf := make([][]dataPhiBinding, nOrigBlocks)
-	wiredPreds := make([][]predEdgeRef, nOrigBlocks)
 
 	siteByEndPos := func(bid ssa.BlockID) map[int]int {
 		idxs := plan.sitesByBlock[bid]
@@ -301,69 +241,9 @@ func lowerInitialFunc(
 
 	for _, origB := range rpo {
 		ob := fn.Block(origB)
-		curBlk := entrySeg[origB]
-		var curMem ssa.ValueID
-
-		if origB == 0 {
-			curMem = fb.InitMem()
-			for pos := range ob.NumValues() {
-				vid := ob.ValueID(pos)
-				v := fn.Value(vid)
-				switch v.Op() {
-				case goir.OpInitMem:
-					valMap[vid] = curMem
-				case goir.OpParam:
-					valMap[vid] = fb.Param(int(v.AuxInt()))
-				}
-			}
-		} else if len(reachPreds[origB]) == 1 {
-			p := reachPreds[origB][0]
-			curMem = exitMem[p.origPred]
-			for pos := range ob.NumValues() {
-				vid := ob.ValueID(pos)
-				v := fn.Value(vid)
-				if v.Op() != goir.OpPhi {
-					break
-				}
-				if v.IsMemory() {
-					valMap[vid] = curMem
-				} else {
-					valMap[vid] = valMap[v.ArgID(p.origPredIdx)]
-				}
-			}
-		} else {
-			// Multi-pred block: create memory Phi and all original data Phis using
-			// already-wired forward predecessors (back-edges fill via WithEdgePhis).
-			wp := wiredPreds[origB]
-			memArgs := make([]ssa.ValueID, len(wp))
-			for i, ref := range wp {
-				memArgs[i] = exitMem[ref.origPred]
-			}
-			mPhi := fb.AddPhi(curBlk, h.memTID, memArgs...)
-			memPhiOf[origB] = mPhi
-			curMem = mPhi
-
-			for pos := range ob.NumValues() {
-				vid := ob.ValueID(pos)
-				v := fn.Value(vid)
-				if v.Op() != goir.OpPhi {
-					break
-				}
-				if v.IsMemory() {
-					valMap[vid] = mPhi
-					continue
-				}
-				args := make([]ssa.ValueID, len(wp))
-				for i, ref := range wp {
-					args[i] = valMap[v.ArgID(ref.origPredIdx)]
-				}
-				newPhi := fb.AddPhi(curBlk, v.TypeID(), args...)
-				valMap[vid] = newPhi
-				dataPhisOf[origB] = append(dataPhisOf[origB], dataPhiBinding{
-					origPhi: vid,
-					newPhi:  newPhi,
-				})
-			}
+		curBlk, curMem, err := rw.beginBlock(origB, nil)
+		if err != nil {
+			return err
 		}
 
 		// Reuse dominating %tls / &tls.suspFrame in O(1): because blocks are
@@ -386,17 +266,9 @@ func lowerInitialFunc(
 				continue
 			}
 
-			newID, nextMem, err := cloneInstruction(work, fb, curBlk, v, curMem, plan.promotedAllocs[vid], func(old ssa.ValueID) (ssa.ValueID, error) {
-				if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
-					return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for %s", fn.Sym(), old)
-				}
-				return valMap[old], nil
-			})
-			if err != nil {
+			if _, curMem, err = rw.clone(curBlk, v, curMem, plan.promotedAllocs[vid], nil); err != nil {
 				return err
 			}
-			valMap[vid] = newID
-			curMem = nextMem
 
 			if endMap != nil {
 				if si, ok := endMap[pos]; ok {
@@ -423,10 +295,10 @@ func lowerInitialFunc(
 					fb.SetBlock(curBlk, goir.If(isSusp, bSusp, bCont))
 
 					if sharedSusp != nil {
-						if err := sharedSusp.addEdge(fb, bSusp, curMem, curSuspSlot, childVal, si, fn, plan, h, framePtrTID, slotTIDs, valMap); err != nil {
+						if err := sharedSusp.addEdge(fb, bSusp, curMem, curSuspSlot, childVal, si, fn, plan, h, framePtrTID, slotTIDs, rw.lookup); err != nil {
 							return err
 						}
-					} else if err := emitInitialColdSuspend(fb, bSusp, curMem, curSuspSlot, childVal, si, fn, plan, h, framePtrTID, slotTIDs, symResume, valMap); err != nil {
+					} else if err := emitInitialColdSuspend(fb, bSusp, curMem, curSuspSlot, childVal, si, fn, plan, h, framePtrTID, slotTIDs, symResume, rw.lookup); err != nil {
 						return err
 					}
 
@@ -435,53 +307,12 @@ func lowerInitialFunc(
 			}
 		}
 
-		visited[origB] = true
-		exitMem[origB] = curMem
 		tlsAtExit[origB] = curTLS
 		suspSlotAtExit[origB] = curSuspSlot
 
-		// Translate original terminator onto curBlk, attaching WithEdgePhis for any
-		// already-visited successor blocks (loop back-edges / irreducible cross-edges).
-		spec, err := translateTerminator(ob, entrySeg, func(old ssa.ValueID) (ssa.ValueID, error) {
-			if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
-				return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for terminator control %s", fn.Sym(), old)
-			}
-			return valMap[old], nil
-		})
-		if err != nil {
+		if err := rw.finishBlock(origB, curBlk, curMem); err != nil {
 			return err
 		}
-		for edgeIdx := range ob.NumSuccs() {
-			se := ob.SuccEdge(edgeIdx)
-			tgt := se.Block()
-			origPredIdx := se.Index()
-			if visited[tgt] {
-				var incomings []goir.PhiIncoming
-				if memPhiOf[tgt] != ssa.NoValue {
-					incomings = append(incomings, goir.PhiIncoming{
-						Phi:   memPhiOf[tgt],
-						Value: curMem,
-					})
-				}
-				for _, bp := range dataPhisOf[tgt] {
-					origPhiVal := fn.Value(bp.origPhi)
-					incomings = append(incomings, goir.PhiIncoming{
-						Phi:   bp.newPhi,
-						Value: valMap[origPhiVal.ArgID(origPredIdx)],
-					})
-				}
-				if len(incomings) > 0 {
-					spec = spec.WithEdgePhis(edgeIdx, incomings...)
-				}
-			} else {
-				wiredPreds[tgt] = append(wiredPreds[tgt], predEdgeRef{
-					origPred:    origB,
-					origPredIdx: origPredIdx,
-				})
-			}
-		}
-		fb.SetBlock(curBlk, spec)
-		fb.SetBlockLoc(curBlk, ob.TermLoc(), ob.TermInlSite())
 	}
 
 	if sharedSusp != nil {
@@ -490,15 +321,7 @@ func lowerInitialFunc(
 		}
 	}
 
-	remap := func(id ssa.ValueID) ssa.ValueID {
-		if int(id) < len(valMap) {
-			return valMap[id]
-		}
-		return ssa.NoValue
-	}
-	fn.RemapResultSlots(fb, remap)
-	fn.RemapVars(fb, remap)
-	work.ReplaceFunc(fb)
+	rw.finish(nil)
 	return nil
 }
 
@@ -522,7 +345,7 @@ func emitInitialColdSuspend(
 	framePtrTID goir.TypeID,
 	slotTIDs []goir.TypeID,
 	symResume goir.SymID,
-	valMap []ssa.ValueID,
+	lookupVal func(ssa.ValueID) (ssa.ValueID, error),
 ) error {
 	fl := plan.layout
 	site := &fl.Sites[si]
@@ -536,26 +359,7 @@ func emitInitialColdSuspend(
 	// 2. Initialize CoroFrameHeader: Child @0, Resume @ws, State @2*ws, Flags @2*ws+4.
 	childField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 0, 0, 0, framePtr)
 	_, mChild := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, childField.ID(), childVal)
-	m = mChild.ID()
-
-	resumeFnAddr := b.AddOp(goir.OpFuncAddr, h.resumeSigTID, ssa.NoValue, 0, symResume, 0)
-	resumePC := b.AddOp(goir.OpConvert, h.uintptrTID, ssa.NoValue, 0, 0, h.uintptrTID, resumeFnAddr.ID())
-	resumeField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, framePtr)
-	_, mResume := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, resumeField.ID(), resumePC.ID())
-	m = mResume.ID()
-
-	stateConst := fb.AddConstInt(bSusp, h.i32TID, int64(site.StateID))
-	stateField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.i32TID), ssa.NoValue, 2, 0, 0, framePtr)
-	_, mState := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, stateField.ID(), stateConst)
-	m = mState.ID()
-
-	frameFlags := computeInitialFrameFlags(fn, plan, h)
-	if frameFlags != 0 {
-		flagsConst := fb.AddConstInt(bSusp, h.u32TID, int64(frameFlags))
-		flagsField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.u32TID), ssa.NoValue, 3, 0, 0, framePtr)
-		_, mFlags := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, flagsField.ID(), flagsConst)
-		m = mFlags.ID()
-	}
+	m = emitFrameHeaderResumeAndFlags(fb, bSusp, mChild.ID(), framePtr, ssa.NoValue, site.StateID, true, symResume, fn, plan, h)
 
 	// 3 & 4. Per-site direct spills of live values + dead pointer slot zeroing.
 	// If fn has a stack-allocated $deferState live across this suspend site,
@@ -568,21 +372,11 @@ func emitInitialColdSuspend(
 				continue
 			}
 			if stTID, stPtrTID, ok := deferStatePromoteInfo(h.pkg, fn, plan); ok {
-				stSz := h.pkg.Type(stTID).Size()
-				if plan.deferStateInline {
-					dsSlot := plan.valToSlot[origV]
-					dstPtr := b.AddOp(goir.OpFieldAddr, stPtrTID, ssa.NoValue, int64(4+dsSlot), 0, 0, framePtr).ID()
-					_, mCopy := b.AddMemOp(goir.OpMemCopy, m, stSz, 0, 0, nil, dstPtr, valMap[origV])
-					m = mCopy.ID()
-				} else {
-					heapRes, mHeap := b.AddMemOp(goir.OpHeapAlloc, m, 0, 0, stTID, []goir.TypeID{stPtrTID})
-					if stTID != 0 && !h.pkg.Type(stTID).HasPointers() {
-						heapRes[0].Arg(0).AddFlags(goir.FlagNoScan)
-					}
-					heapDeferState = heapRes[0].ID()
-					_, mCopy := b.AddMemOp(goir.OpMemCopy, mHeap.ID(), stSz, 0, 0, nil, heapDeferState, valMap[origV])
-					m = mCopy.ID()
+				dsVal, err := lookupVal(origV)
+				if err != nil {
+					return err
 				}
+				heapDeferState, m = emitDeferStatePromote(fb, bSusp, m, framePtr, dsVal, stTID, stPtrTID, plan.valToSlot[origV], slotTIDs, plan, h, false)
 			}
 			break
 		}
@@ -598,33 +392,14 @@ func emitInitialColdSuspend(
 		if origV == plan.deferStateVal && heapDeferState != ssa.NoValue {
 			return heapDeferState, nil
 		}
-		if int(origV) >= len(valMap) || valMap[origV] == ssa.NoValue {
-			return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for live spill %s", fn.Sym(), origV)
-		}
-		return valMap[origV], nil
+		return lookupVal(origV)
 	})
 	if err != nil {
 		return err
 	}
 
-	// 5. Atomically publish tls.suspFrame = frame (zero unrooted GC window!).
-	frameRaw := b.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, framePtr).ID()
-	_, mPub := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, suspSlot, frameRaw)
-	m = mPub.ID()
-
-	// 6. Stage 5 suspend handoff marker + immediate undef return.
-	_, _ = b.AddMemOp(goir.OpCoroSuspend, m, int64(site.StateID), 0, 0, nil, frameRaw)
-
-	sig := fn.Sig()
-	nRes := sig.NumResults()
-	var rets []ssa.ValueID
-	if nRes > 0 {
-		rets = make([]ssa.ValueID, nRes)
-		for ri := range nRes {
-			rets[ri] = fb.AddUndef(bSusp, sig.ResultID(ri))
-		}
-	}
-	fb.SetBlock(bSusp, goir.Ret(rets...))
+	// 5 & 6. Publish tls.suspFrame = frame, emit OpCoroSuspend, and return undef.
+	emitPublishAndSuspend(fb, bSusp, m, framePtr, suspSlot, int64(site.StateID), fn.Sig(), h)
 	return nil
 }
 
@@ -644,7 +419,7 @@ func computeInitialFrameFlags(fn goir.Func, plan *funcPlan, h *coroHelpers) uint
 	if isSelfUnwindFunc(fn) {
 		flags |= FrameHeaderFlagDeferUnwind
 	}
-	if plan.layout.hasDStackAnchor && plan.layout.dstackOwnsFrame {
+	if plan.layout.hasDStackAnchor {
 		wordOff := plan.layout.dstackAnchorOffset / plan.layout.ABI.WordSize
 		if wordOff > 0 && wordOff <= 127 {
 			flags |= FrameHeaderFlagHasDStack | (uint32(wordOff) << FrameHeaderDStackOffShift)
