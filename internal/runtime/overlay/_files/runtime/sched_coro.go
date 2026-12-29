@@ -68,7 +68,7 @@ func goschedSlow(mp *mState, gp *g) {
 	if rtMultiM == 0 && osSupportsThreads() && rtLiveGoroutines() > 1 {
 		rtEnableMultiMForce()
 	}
-	if rtMultiM != 0 {
+	if rtMultiM != 0 && (mp.id >= 0 || rtNeedsPForGo(mp)) {
 		rtLockedMYield(mp)
 		return
 	}

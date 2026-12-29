@@ -109,6 +109,14 @@ func gcWaitFinalizersAfterGC(prevQueued uint64) {
 				if osNanotime()-startNs >= maxWaitNs {
 					return
 				}
+				if multiP && rtHasIdleP() {
+					if !wokeP {
+						wokeP = true
+						rtWakeP()
+					}
+					osYield()
+					continue
+				}
 				rtLockedMYield(mp)
 				continue
 			}

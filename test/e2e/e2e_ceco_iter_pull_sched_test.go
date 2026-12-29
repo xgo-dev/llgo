@@ -64,6 +64,7 @@ func joinCB(slot int32) {}
 //llgo:link resetAckC C.reset_ack_c
 func resetAckC() {}
 
+//llgo:nonblocking
 //llgo:link signalAckC C.signal_ack_c
 func signalAckC() {}
 
@@ -111,6 +112,26 @@ var (
 	g2Done         chan struct{}
 )
 
+// holdProc0AcrossSignal holds proc 0 in Go code across signalAckC() without
+// cooperative loop preemption so inGoCount > 1 strictly detects a real
+// GOMAXPROCS(1) violation (G1 returning from blocking C with mp.p == nil),
+// never a legal 10ms sysmon preemption under -O0 load.
+//
+//go:noinline
+//go:nosplit
+func holdProc0AcrossSignal() {
+	if inGoCount.Add(1) > 1 {
+		overlapCount.Add(1)
+	}
+	signalAckC()
+	for i := 0; i < 400_000; i++ {
+		if inGoCount.Load() > 1 {
+			overlapCount.Add(1)
+		}
+	}
+	inGoCount.Add(-1)
+}
+
 func runG1() {
 	if currentMID() >= 0 || currentProcID() != 0 {
 		close(g2Done)
@@ -146,16 +167,7 @@ func runG1() {
 		// Hold proc 0 in Go code across signalAckC() so any violation of
 		// GOMAXPROCS(1) mutual exclusion by G1 returning with mp.p == nil
 		// immediately observes inGoCount > 1.
-		if inGoCount.Add(1) > 1 {
-			overlapCount.Add(1)
-		}
-		signalAckC()
-		for i := 0; i < 400_000; i++ {
-			if inGoCount.Load() > 1 {
-				overlapCount.Add(1)
-			}
-		}
-		inGoCount.Add(-1)
+		holdProc0AcrossSignal()
 	}()
 	for i := 0; i < 5_000_000 && g2SawProc1.Load() < 8; i++ {
 	}

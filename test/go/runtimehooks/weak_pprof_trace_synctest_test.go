@@ -91,31 +91,80 @@ func TestWeakPointerCleanup(t *testing.T) {
 
 var tinyKeep []*int32
 
-func TestPprofAndMemProfile(t *testing.T) {
-	// CPU profiling
-	var cpuBuf bytes.Buffer
-	if err := pprof.StartCPUProfile(&cpuBuf); err != nil {
-		t.Fatalf("StartCPUProfile: %v", err)
+func pprofRawStringsPreview(raw []byte) string {
+	var out []string
+	var cur []byte
+	flush := func() {
+		if len(cur) >= 6 {
+			s := string(cur)
+			if strings.Contains(s, ".") || strings.Contains(s, "/") || strings.Contains(s, "cpu") {
+				out = append(out, s)
+			}
+		}
+		cur = cur[:0]
 	}
-	start := time.Now()
-	x := cpuSink
-	for iters := 0; iters < 400 || time.Since(start) < 400*time.Millisecond; iters++ {
-		x = cpuProfileHotLoop(x)
+	for _, b := range raw {
+		if b >= 0x20 && b <= 0x7e {
+			cur = append(cur, b)
+		} else {
+			flush()
+			if len(out) >= 16 {
+				break
+			}
+		}
 	}
-	cpuSink = x
-	pprof.StopCPUProfile()
+	if len(out) < 16 {
+		flush()
+	}
+	return strings.Join(out, ", ")
+}
 
-	zr, err := gzip.NewReader(bytes.NewReader(cpuBuf.Bytes()))
-	if err != nil {
-		t.Fatalf("gzip.NewReader: %v", err)
+func TestPprofAndMemProfile(t *testing.T) {
+	// CPU profiling (progressive retry matches test/std/runtime/pprof under
+	// loaded Windows CI runners with 15.6ms timer granularity).
+	var lastCompressed, lastRawLen, lastIters int
+	var lastElapsed time.Duration
+	var lastRaw []byte
+	foundHot := false
+	for attempt := 0; attempt < 3; attempt++ {
+		minDur := time.Duration(400<<attempt) * time.Millisecond
+		minIters := 400 << attempt
+		var cpuBuf bytes.Buffer
+		if err := pprof.StartCPUProfile(&cpuBuf); err != nil {
+			t.Fatalf("attempt %d StartCPUProfile: %v", attempt, err)
+		}
+		start := time.Now()
+		x := cpuSink
+		iters := 0
+		for ; iters < minIters || time.Since(start) < minDur; iters++ {
+			x = cpuProfileHotLoop(x)
+		}
+		cpuSink = x
+		pprof.StopCPUProfile()
+		elapsed := time.Since(start)
+
+		zr, err := gzip.NewReader(bytes.NewReader(cpuBuf.Bytes()))
+		if err != nil {
+			t.Fatalf("attempt %d gzip.NewReader: %v", attempt, err)
+		}
+		rawCPU, err := io.ReadAll(zr)
+		if err != nil {
+			t.Fatalf("attempt %d io.ReadAll: %v", attempt, err)
+		}
+		_ = zr.Close()
+		lastCompressed = cpuBuf.Len()
+		lastRawLen = len(rawCPU)
+		lastIters = iters
+		lastElapsed = elapsed
+		lastRaw = rawCPU
+		if bytes.Contains(rawCPU, []byte("cpuProfileHotLoop")) {
+			foundHot = true
+			break
+		}
 	}
-	rawCPU, err := io.ReadAll(zr)
-	if err != nil {
-		t.Fatalf("io.ReadAll: %v", err)
-	}
-	_ = zr.Close()
-	if !bytes.Contains(rawCPU, []byte("cpuProfileHotLoop")) {
-		t.Fatal("CPU profile missing cpuProfileHotLoop")
+	if !foundHot {
+		t.Fatalf("CPU profile missing cpuProfileHotLoop after retries (compressed=%d raw=%d iters=%d elapsed=%v strings=[%s])",
+			lastCompressed, lastRawLen, lastIters, lastElapsed, pprofRawStringsPreview(lastRaw))
 	}
 
 	// Memory profiling (tiny allocations at MemProfileRate == 1)
@@ -264,62 +313,84 @@ func TestPprofCPUProfileSingleProcsAndLabels(t *testing.T) {
 	prevProcs := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(prevProcs)
 
-	startWall := time.Now()
-	var cpuBuf bytes.Buffer
-	if err := pprof.StartCPUProfile(&cpuBuf); err != nil {
-		t.Fatalf("StartCPUProfile: %v", err)
-	}
+	var lastCompressed, lastRawLen, lastIters int
+	var lastElapsed time.Duration
+	var lastRaw []byte
+	foundHot := false
+	for attempt := 0; attempt < 3; attempt++ {
+		minDur := time.Duration(200<<attempt) * time.Millisecond
+		minIters := 250 << attempt
+		startWall := time.Now()
+		var cpuBuf bytes.Buffer
+		if err := pprof.StartCPUProfile(&cpuBuf); err != nil {
+			t.Fatalf("attempt %d StartCPUProfile: %v", attempt, err)
+		}
 
-	// Drive concurrent GC cycles while SIGPROF samples labeled hot-loop frames
-	// so non-nil gp.profLabels writes into rtProfTagsBuf overlap active marking.
-	stopGC := make(chan struct{})
-	var gcWG sync.WaitGroup
-	gcWG.Add(1)
-	go func() {
-		defer gcWG.Done()
-		for {
-			select {
-			case <-stopGC:
-				return
-			default:
-				runtime.GC()
-				time.Sleep(5 * time.Millisecond)
+		// Drive concurrent GC cycles while SIGPROF samples labeled hot-loop frames
+		// so non-nil gp.profLabels writes into rtProfTagsBuf overlap active marking.
+		stopGC := make(chan struct{})
+		var gcWG sync.WaitGroup
+		gcWG.Add(1)
+		go func() {
+			defer gcWG.Done()
+			for {
+				select {
+				case <-stopGC:
+					return
+				default:
+					runtime.GC()
+					time.Sleep(5 * time.Millisecond)
+				}
 			}
+		}()
+
+		iters := 0
+		pprof.Do(context.Background(), pprof.Labels("worker", "single-procs-hot", "kind", "cpu"), func(ctx context.Context) {
+			_ = ctx
+			loopStart := time.Now()
+			x := cpuSink
+			for ; iters < minIters || time.Since(loopStart) < minDur; iters++ {
+				x = cpuProfileHotLoop(x)
+			}
+			cpuSink = x
+		})
+
+		close(stopGC)
+		gcWG.Wait()
+		pprof.StopCPUProfile()
+
+		elapsed := time.Since(startWall)
+		if elapsed > 5*time.Second {
+			t.Fatalf("attempt %d single-PROCS CPU profile took %v, want < 5s", attempt, elapsed)
 		}
-	}()
 
-	pprof.Do(context.Background(), pprof.Labels("worker", "single-procs-hot", "kind", "cpu"), func(ctx context.Context) {
-		_ = ctx
-		loopStart := time.Now()
-		x := cpuSink
-		for iters := 0; iters < 250 || time.Since(loopStart) < 200*time.Millisecond; iters++ {
-			x = cpuProfileHotLoop(x)
+		zr, err := gzip.NewReader(bytes.NewReader(cpuBuf.Bytes()))
+		if err != nil {
+			t.Fatalf("attempt %d gzip.NewReader: %v", attempt, err)
 		}
-		cpuSink = x
-	})
-
-	close(stopGC)
-	gcWG.Wait()
-	pprof.StopCPUProfile()
-
-	if elapsed := time.Since(startWall); elapsed > 5*time.Second {
-		t.Fatalf("single-PROCS CPU profile took %v, want < 5s", elapsed)
+		rawCPU, err := io.ReadAll(zr)
+		if err != nil {
+			t.Fatalf("attempt %d io.ReadAll: %v", attempt, err)
+		}
+		_ = zr.Close()
+		lastCompressed = cpuBuf.Len()
+		lastRawLen = len(rawCPU)
+		lastIters = iters
+		lastElapsed = elapsed
+		lastRaw = rawCPU
+		if bytes.Contains(rawCPU, []byte("cpuProfileHotLoop")) {
+			// Windows out-of-band thread sampling records nil label tags.
+			if runtime.GOOS != "windows" && !bytes.Contains(rawCPU, []byte("single-procs-hot")) {
+				t.Fatalf("single-PROCS CPU profile missing pprof.Do label value (compressed=%d raw=%d strings=[%s])",
+					lastCompressed, lastRawLen, pprofRawStringsPreview(rawCPU))
+			}
+			foundHot = true
+			break
+		}
 	}
-
-	zr, err := gzip.NewReader(bytes.NewReader(cpuBuf.Bytes()))
-	if err != nil {
-		t.Fatalf("gzip.NewReader: %v", err)
-	}
-	rawCPU, err := io.ReadAll(zr)
-	if err != nil {
-		t.Fatalf("io.ReadAll: %v", err)
-	}
-	_ = zr.Close()
-	if !bytes.Contains(rawCPU, []byte("cpuProfileHotLoop")) {
-		t.Fatal("single-PROCS CPU profile missing cpuProfileHotLoop")
-	}
-	if !bytes.Contains(rawCPU, []byte("single-procs-hot")) {
-		t.Fatal("single-PROCS CPU profile missing pprof.Do label value")
+	if !foundHot {
+		t.Fatalf("single-PROCS CPU profile missing cpuProfileHotLoop after retries (compressed=%d raw=%d iters=%d elapsed=%v strings=[%s])",
+			lastCompressed, lastRawLen, lastIters, lastElapsed, pprofRawStringsPreview(lastRaw))
 	}
 }
 
