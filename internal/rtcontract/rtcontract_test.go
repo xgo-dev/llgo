@@ -203,15 +203,26 @@ func TestSymAttrInvariants(t *testing.T) {
 
 func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	all := rtcontract.AllRuntimeContracts()
-	if got := rtcontract.RuntimeContractCount(); got < 2000 || got != len(all) {
-		t.Fatalf("unexpected closed-world runtime registry count: got %d (all=%d)", got, len(all))
+	if got := rtcontract.RuntimeContractCount(); got < 200 || got > 400 || got != len(all) {
+		t.Fatalf("unexpected slimmed runtime contract count: got %d (all=%d)", got, len(all))
 	}
 
 	var (
-		leafInitiators int
-		exemptCount    int
-		nonSuspIndir   int
-		pureLeafCount  int
+		leafInitiators  int
+		nosplitWrappers int
+		rawCallbacks    int
+		coroutines      int
+		expectsSuspend  int
+		nonSuspIndir    int
+		allocRoots      int
+		localSafepoints int
+		pureLeafCount   int
+		noAllocAnchor   int
+		exemptCount     int
+		noEscapeCount   int
+		yesWBRecCount   int
+		wbHelperCount   int
+		externDeclCount int
 	)
 	for _, c := range all {
 		if c.Sym == "" {
@@ -222,7 +233,8 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 		if !ok || got != c {
 			t.Fatalf("LookupRuntimeContract(%q) mismatch: ok=%v got=%+v want=%+v", c.Sym, ok, got, c)
 		}
-		if c.Suspend == rtcontract.SuspendLeafInitiator {
+		switch c.Suspend {
+		case rtcontract.SuspendLeafInitiator:
 			leafInitiators++
 			if !rtcontract.HasAttr(c.Sym, rtcontract.AttrLeafSuspendInitiator) {
 				t.Errorf("%q is SuspendLeafInitiator but missing AttrLeafSuspendInitiator", c.Sym)
@@ -230,8 +242,22 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 			if !rtcontract.IsRuntimeLeafSuspendInitiator(c.Sym) || !rtcontract.AllowsRuntimeNoSplitSuspend(c.Sym) {
 				t.Errorf("%q leaf initiator query helpers disagree", c.Sym)
 			}
-		}
-		if c.Suspend == rtcontract.SuspendNonSuspendingIndirect {
+		case rtcontract.SuspendNoSplitWrapper:
+			nosplitWrappers++
+			if !rtcontract.AllowsRuntimeNoSplitSuspend(c.Sym) {
+				t.Errorf("%q is SuspendNoSplitWrapper but AllowsRuntimeNoSplitSuspend is false", c.Sym)
+			}
+		case rtcontract.SuspendRawCallback:
+			rawCallbacks++
+			if !rtcontract.AllowsRuntimeNoSplitSuspend(c.Sym) {
+				t.Errorf("%q is SuspendRawCallback but AllowsRuntimeNoSplitSuspend is false", c.Sym)
+			}
+		case rtcontract.SuspendCoroutine:
+			coroutines++
+			if rtcontract.AllowsRuntimeNoSplitSuspend(c.Sym) {
+				t.Errorf("%q is SuspendCoroutine but AllowsRuntimeNoSplitSuspend is true", c.Sym)
+			}
+		case rtcontract.SuspendNonSuspendingIndirect:
 			nonSuspIndir++
 			if !c.IsNoSuspend() {
 				t.Errorf("%q is SuspendNonSuspendingIndirect but IsNoSuspend() is false", c.Sym)
@@ -240,40 +266,182 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 				t.Errorf("%q is SuspendNonSuspendingIndirect but IsNonSuspendingRuntimeIndirect is false", c.Sym)
 			}
 		}
-		if c.Intrinsic == rtcontract.IntrinsicClassPureLeaf {
+		if c.ExpectsSuspendWhenSchedActive() {
+			expectsSuspend++
+		}
+		if c.Alloc == rtcontract.AllocRoot {
+			allocRoots++
+			if !c.ExpectsSafepointWhenGCActive() {
+				t.Errorf("%q is AllocRoot but ExpectsSafepointWhenGCActive is false", c.Sym)
+			}
+		}
+		if c.Safepoint == rtcontract.SafepointLocal {
+			localSafepoints++
+			if !c.ExpectsSafepointWhenGCActive() {
+				t.Errorf("%q is SafepointLocal but ExpectsSafepointWhenGCActive is false", c.Sym)
+			}
+		}
+		if c.PureLeaf {
 			pureLeafCount++
 			if !c.IsNoSuspend() || c.Alloc != rtcontract.AllocNone || c.Safepoint != rtcontract.SafepointNone {
 				t.Errorf("%q is PureLeaf but violates no-suspend/no-alloc/no-safepoint: %+v", c.Sym, c)
 			}
 		}
-		if c.Boundary.Has(rtcontract.BoundaryNonBlockingExempt) {
+		if c.Alloc == rtcontract.AllocNone && c.Safepoint == rtcontract.SafepointNone && c.Panic == rtcontract.PanicNone {
+			noAllocAnchor++
+		}
+		if c.NonBlockingExempt {
 			exemptCount++
 			if !rtcontract.IsRuntimeNonBlockingExempt(c.Sym) {
-				t.Errorf("%q has BoundaryNonBlockingExempt but IsRuntimeNonBlockingExempt is false", c.Sym)
+				t.Errorf("%q has NonBlockingExempt but IsRuntimeNonBlockingExempt is false", c.Sym)
 			}
 		}
-		// Ensure all 9 dimension String() methods return non-empty names.
+		if c.NoEscape {
+			noEscapeCount++
+		}
+		if c.YesWBRecBoundary {
+			yesWBRecCount++
+			if !rtcontract.IsYesWriteBarrierRecBoundary(c.Sym) {
+				t.Errorf("%q has YesWBRecBoundary but IsYesWriteBarrierRecBoundary is false", c.Sym)
+			}
+		}
+		if c.WBHelper {
+			wbHelperCount++
+			if !rtcontract.IsWriteBarrierHelper(c.Sym) {
+				t.Errorf("%q has WBHelper but IsWriteBarrierHelper is false", c.Sym)
+			}
+		}
+		if c.ExternDecl {
+			externDeclCount++
+			if !rtcontract.IsKnownRuntimeDecl(c.Sym) {
+				t.Errorf("%q has ExternDecl but IsKnownRuntimeDecl is false", c.Sym)
+			}
+		}
+		// Ensure all enum String() methods return non-empty names.
 		for _, s := range []string{
-			c.Suspend.String(), c.Alloc.String(), c.Safepoint.String(),
-			c.Escape.String(), c.Panic.String(), c.MemEffect.String(),
-			c.Inline.String(), c.Intrinsic.String(),
+			c.Suspend.String(), c.Alloc.String(), c.Safepoint.String(), c.Panic.String(),
 		} {
 			if s == "" {
-				t.Errorf("%q produced empty dimension String()", c.Sym)
+				t.Errorf("%q produced empty enum String()", c.Sym)
 			}
 		}
 	}
-	if leafInitiators < 20 {
-		t.Errorf("expected >= 20 leaf suspend initiators, got %d", leafInitiators)
+	if leafInitiators != 26 {
+		t.Errorf("expected 26 leaf suspend initiators, got %d", leafInitiators)
+	}
+	if nosplitWrappers != 23 {
+		t.Errorf("expected 23 nosplit suspend wrappers, got %d", nosplitWrappers)
+	}
+	if rawCallbacks != 5 {
+		t.Errorf("expected 5 raw callback suspend trampolines, got %d", rawCallbacks)
+	}
+	if coroutines != 11 {
+		t.Errorf("expected 11 coroutine suspend functions, got %d", coroutines)
+	}
+	if expectsSuspend != 60 {
+		t.Errorf("expected 60 ExpectsSuspendWhenSchedActive contracts, got %d", expectsSuspend)
+	}
+	if nonSuspIndir != 48 {
+		t.Errorf("expected 48 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
+	}
+	if allocRoots != 8 {
+		t.Errorf("expected 8 AllocRoot contracts, got %d", allocRoots)
+	}
+	if localSafepoints != 24 {
+		t.Errorf("expected 24 SafepointLocal contracts, got %d", localSafepoints)
+	}
+	if pureLeafCount != 5 {
+		t.Errorf("expected 5 pinned Color-0 PureLeaf contracts, got %d", pureLeafCount)
+	}
+	if noAllocAnchor != 13 {
+		t.Errorf("expected 13 pinned Color-0 NoAlloc/NoSafepoint/NoPanic anchors, got %d", noAllocAnchor)
 	}
 	if exemptCount != 13 {
 		t.Errorf("expected exactly 13 audited nonblocking runtime exemptions, got %d", exemptCount)
 	}
-	if nonSuspIndir < 15 {
-		t.Errorf("expected >= 15 non-suspending indirect runtime contracts, got %d", nonSuspIndir)
+	if noEscapeCount != 53 {
+		t.Errorf("expected 53 NoEscape external declarations, got %d", noEscapeCount)
 	}
-	if pureLeafCount < 150 {
-		t.Errorf("expected >= 150 pure-leaf runtime contracts, got %d", pureLeafCount)
+	if yesWBRecCount != 32 {
+		t.Errorf("expected 32 YesWBRecBoundary contracts, got %d", yesWBRecCount)
+	}
+	if wbHelperCount != 5 {
+		t.Errorf("expected 5 WBHelper contracts, got %d", wbHelperCount)
+	}
+	if externDeclCount < 110 {
+		t.Errorf("expected >= 110 ExternDecl contracts, got %d", externDeclCount)
+	}
+
+	// Verify IsKnownRuntimeDecl covers both ExternDecl and symTable-owned decls
+	// (such as map_swiss.go linkname pulls) while rejecting unlisted decls.
+	for _, sym := range []string{
+		"mmap", "fstat", "fstat$INODE64", "_Unwind_ForcedUnwind", "_Unwind_Backtrace",
+		"runtime.rtArm64FaultTrampoline", "runtime.rtArm64FaultTrampolineRetOff",
+		"llvm.wasm.memory.grow.i32", "llvm.wasm.memory.grow.i64",
+		"wasi_snapshot_preview1.fd_write", "internal/abi.NoEscape",
+		"internal/cpu.doinit", "internal/cpu.processOptions",
+		"runtime.mapaccess1", "runtime.mapassign_faststr", "runtime.mapdelete_fast64",
+	} {
+		if !rtcontract.IsKnownRuntimeDecl(sym) {
+			t.Errorf("expected IsKnownRuntimeDecl(%q) == true", sym)
+		}
+	}
+	for _, sym := range []string{"runtime.unregisteredSecretDecl", "unknown_c_symbol"} {
+		if rtcontract.IsKnownRuntimeDecl(sym) {
+			t.Errorf("expected IsKnownRuntimeDecl(%q) == false", sym)
+		}
+	}
+
+	// Verify IsWriteBarrierHelper matches only the 5 audited WB helpers.
+	for _, sym := range []string{
+		"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange",
+		"runtime.rtAtomicStorePtrWB", "runtime.rtAtomicStoreRelaxedPtrWB",
+		"runtime.rtMemclrHasPointers",
+	} {
+		if !rtcontract.IsWriteBarrierHelper(sym) {
+			t.Errorf("expected IsWriteBarrierHelper(%q) == true", sym)
+		}
+	}
+	for _, sym := range []string{"runtime.gcAlloc", "runtime.tlsPtr", "runtime.unregistered"} {
+		if rtcontract.IsWriteBarrierHelper(sym) {
+			t.Errorf("expected IsWriteBarrierHelper(%q) == false", sym)
+		}
+	}
+
+	// Verify symTable-derived synthesis and soundness rules:
+	// - AttrAlloc -> AllocRoot, AttrLocalSafepoint -> SafepointLocal,
+	//   AttrNonSuspendingIndirect -> SuspendNonSuspendingIndirect.
+	// - AttrNoPanic / AttrNoSafepoint MUST NOT synthesize PanicNone / SafepointNone.
+	// - Zero-value Alloc/Safepoint/Panic MUST remain *Default (unchecked).
+	if c, ok := rtcontract.LookupRuntimeContract("runtime.gcAlloc"); !ok ||
+		c.Alloc != rtcontract.AllocRoot || c.Safepoint != rtcontract.SafepointLocal ||
+		c.Panic != rtcontract.PanicDefault || !c.IsNoSuspend() {
+		t.Errorf("unexpected synthesized contract for runtime.gcAlloc: ok=%v c=%+v", ok, c)
+	}
+	if c, ok := rtcontract.LookupRuntimeContract("runtime.ifaceEq"); !ok ||
+		c.Suspend != rtcontract.SuspendNonSuspendingIndirect ||
+		c.Alloc != rtcontract.AllocDefault || c.Safepoint != rtcontract.SafepointDefault ||
+		c.Panic != rtcontract.PanicDefault {
+		t.Errorf("unexpected synthesized contract for runtime.ifaceEq: ok=%v c=%+v", ok, c)
+	}
+	if c, ok := rtcontract.LookupRuntimeContract("runtime.ehDrivePanicDeferChild"); !ok ||
+		!c.YesWBRecBoundary || c.Safepoint != rtcontract.SafepointLocal ||
+		c.Suspend != rtcontract.SuspendNonSuspendingIndirect {
+		t.Errorf("unexpected merged contract for runtime.ehDrivePanicDeferChild: ok=%v c=%+v", ok, c)
+	}
+	if c, ok := rtcontract.LookupRuntimeContract("runtime.mapaccess1_fast64"); !ok ||
+		c.Suspend != rtcontract.SuspendNonSuspendingIndirect ||
+		c.Panic != rtcontract.PanicDefault || c.Safepoint != rtcontract.SafepointDefault {
+		t.Errorf("unexpected synthesized contract for runtime.mapaccess1_fast64: ok=%v c=%+v", ok, c)
+	}
+	if c, ok := rtcontract.LookupRuntimeContract("runtime.coroFreeFrame"); ok {
+		t.Errorf("runtime.coroFreeFrame must not synthesize a contract from AttrNoPanic/AttrNoSafepoint, got %+v", c)
+	}
+	if c, ok := rtcontract.LookupRuntimeContract("runtime.chansend"); !ok ||
+		c.Suspend != rtcontract.SuspendLeafInitiator ||
+		c.Alloc != rtcontract.AllocDefault || c.Safepoint != rtcontract.SafepointDefault ||
+		c.Panic != rtcontract.PanicDefault {
+		t.Errorf("unexpected contract for runtime.chansend (zero values must remain *Default): ok=%v c=%+v", ok, c)
 	}
 
 	// Verify non-exempt blocking/callback OS symbols are NOT exempted.

@@ -419,7 +419,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 					if callee := p.Func(sym); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 {
 						continue
 					}
-					if c, ok := rtcontract.LookupRuntimeContract(sym); ok && c.Escape == rtcontract.EscapeNoEscape {
+					if c, ok := rtcontract.LookupRuntimeContract(sym); ok && c.NoEscape {
 						continue
 					}
 					ce, ok := knownCallee[sym]
