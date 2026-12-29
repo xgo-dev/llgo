@@ -42,12 +42,13 @@ import (
 // return slot. Summaries constructed from a real goir.LocalEscape via
 // escapeSummaryFromLocal set known == true.
 type EscapeSummary struct {
-	known                bool
-	noEscapeParamMask    uint64
-	readOnlyParamMask    uint64
-	retAliasParamMask    uint64
-	retSlotParamMasks    []uint64
-	envFieldNoEscapeMask uint64
+	known                  bool
+	noEscapeParamMask      uint64
+	readOnlyParamMask      uint64
+	retAliasParamMask      uint64
+	retSlotParamMasks      []uint64
+	envFieldNoEscapeMask   uint64
+	contentEscapeParamMask uint64
 }
 
 func escapeSummaryFromLocal(e goir.LocalEscape) EscapeSummary {
@@ -60,12 +61,13 @@ func escapeSummaryFromLocal(e goir.LocalEscape) EscapeSummary {
 		slots = slices.Clone(e.RetSlotParamMasks[:end])
 	}
 	return EscapeSummary{
-		known:                true,
-		noEscapeParamMask:    e.NoEscapeParamMask,
-		readOnlyParamMask:    e.ReadOnlyParamMask,
-		retAliasParamMask:    e.RetAliasParamMask,
-		retSlotParamMasks:    slots,
-		envFieldNoEscapeMask: e.EnvFieldNoEscapeMask,
+		known:                  true,
+		noEscapeParamMask:      e.NoEscapeParamMask,
+		readOnlyParamMask:      e.ReadOnlyParamMask,
+		retAliasParamMask:      e.RetAliasParamMask,
+		retSlotParamMasks:      slots,
+		envFieldNoEscapeMask:   e.EnvFieldNoEscapeMask,
+		contentEscapeParamMask: e.ContentEscapeParamMask & e.NoEscapeParamMask,
 	}
 }
 
@@ -78,6 +80,12 @@ func (e EscapeSummary) ParamEscapes(idx int) bool {
 		return true
 	}
 	return e.noEscapeParamMask&(1<<idx) == 0
+}
+func (e EscapeSummary) ParamContentEscapes(idx int) bool {
+	if !e.known || idx < 0 || idx >= 64 {
+		return true
+	}
+	return e.noEscapeParamMask&(1<<idx) == 0 || e.contentEscapeParamMask&(1<<idx) != 0
 }
 func (e EscapeSummary) ParamReadOnly(idx int) bool {
 	if !e.known || idx < 0 || idx >= 64 {

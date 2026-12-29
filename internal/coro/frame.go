@@ -43,6 +43,7 @@ type funcPlan struct {
 	promotedAllocs    map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
 	uncondRemat       map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
 	deferUnwindSym    string                // synthesized fn$deferUnwind symbol when defers were desugared
+	deferMayRecover   bool                  // true when deferUnwindSym may invoke recover()
 	deferStateVal     ssa.ValueID
 	deferStateTID     goir.TypeID
 	deferStateInline  bool // true when small stack $deferState is embedded inline inside F$frame
@@ -300,7 +301,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// dominated suspend sites so findPromotedAllocs promotes it to heap and
 	// assigns it a dedicated frame slot readable from $resume's recover return.
 	var trackedNamedRes []ssa.ValueID
-	if deferUnwindSym != "" && fn.NumResultSlots() > 0 && coroDeferMayRecover(pkg, deferUnwindSym) {
+	deferMayRec := deferUnwindSym != "" && coroDeferMayRecover(pkg, facts, deferUnwindSym)
+	if deferMayRec && fn.NumResultSlots() > 0 {
 		sig := fn.Sig()
 		nRes := min(fn.NumResultSlots(), sig.NumResults())
 		trackedNamedRes = make([]ssa.ValueID, sig.NumResults())
@@ -322,7 +324,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	dstackAnchorVal := markDStackAnchorLive(fn, rawLive)
+	dstackAnchorVal := markDStackAnchorLive(fn, dt, rpo, sites, rawLive)
 
 	// 4. Analyze address-taken / self-referential / loop-crossing OpAllocs and
 	//    mark unsafe cross-suspend allocas for promotion before splitting.
@@ -570,6 +572,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		promotedAllocs:    promotedAllocs,
 		uncondRemat:       uncondRemat,
 		deferUnwindSym:    deferUnwindSym,
+		deferMayRecover:   deferMayRec,
 		deferStateVal:     deferStateVal,
 		deferStateTID:     deferStateTID,
 		deferStateInline:  deferStateInline,

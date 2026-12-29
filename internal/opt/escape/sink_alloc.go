@@ -66,7 +66,7 @@ func planColdEntryAllocSplits(
 	// Exclude explicit named-result slots when any defer could call recover()
 	// (or when no OpDeferPush is present, preserving synthetic ResultSlot tests).
 	var excluded map[ssa.ValueID]bool
-	hasDefer, deferMayRecover := funcDeferMayRecover(pkg, fn, rpo)
+	hasDefer, deferMayRecover := funcDeferMayRecover(pkg, fn, rpo, facts)
 	if !hasDefer || deferMayRecover {
 		excluded = goir.ResultSlotExclusions(fn)
 	}

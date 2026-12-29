@@ -282,6 +282,8 @@ func (w *sumWriter) localEscape(le *LocalEscape) {
 		le.BaseRetAliasMask != 0,
 		len(le.BaseRetSlotMasks) > 0,
 		len(le.CallEdges) > 0,
+		le.ContentEscapeParamMask != 0,
+		le.BaseContentEscapeMask != 0,
 	)
 	w.WriteUvarint(mask)
 	w.optUvar(le.NoEscapeParamMask)
@@ -299,10 +301,18 @@ func (w *sumWriter) localEscape(le *LocalEscape) {
 			ce := &le.CallEdges[i]
 			w.WriteInternedString(ce.Callee)
 			w.WriteUvarintSlice(ce.ArgParamMasks)
-			w.WriteUint8(bincodec.PackBits8(ce.RetEscapes, ce.RetMutated, ce.RetSlotMask != 0))
+			w.WriteUint8(bincodec.PackBits8(ce.RetEscapes, ce.RetMutated, ce.RetSlotMask != 0, len(ce.ArgDerefParamMasks) > 0, len(ce.ArgElemParamMasks) > 0))
 			w.optUvar(ce.RetSlotMask)
+			if len(ce.ArgDerefParamMasks) > 0 {
+				w.WriteUvarintSlice(ce.ArgDerefParamMasks)
+			}
+			if len(ce.ArgElemParamMasks) > 0 {
+				w.WriteUvarintSlice(ce.ArgElemParamMasks)
+			}
 		}
 	}
+	w.optUvar(le.ContentEscapeParamMask)
+	w.optUvar(le.BaseContentEscapeMask)
 }
 
 func (w *sumWriter) funcSummary(fs *FuncSummary) {
@@ -526,7 +536,7 @@ func (r *sumReader) localEscape() LocalEscape {
 	if r.Err() != nil {
 		return le
 	}
-	if mask & ^uint64(0x3ff) != 0 {
+	if mask & ^uint64(0xfff) != 0 {
 		r.Failf("invalid escape mask 0x%x", mask)
 		return le
 	}
@@ -547,19 +557,27 @@ func (r *sumReader) localEscape() LocalEscape {
 				ce.Callee = r.ReadInternedString()
 				ce.ArgParamMasks = r.ReadUvarintSlice()
 				cf := r.ReadUint8()
-				if r.Err() == nil && cf & ^uint8(0x07) != 0 {
+				if r.Err() == nil && cf & ^uint8(0x1f) != 0 {
 					r.Failf("invalid call edge flags 0x%x", cf)
 					return le
 				}
 				ce.RetEscapes = cf&(1<<0) != 0
 				ce.RetMutated = cf&(1<<1) != 0
 				ce.RetSlotMask = r.optUvar(uint64(cf), 2)
+				if cf&(1<<3) != 0 {
+					ce.ArgDerefParamMasks = r.ReadUvarintSlice()
+				}
+				if cf&(1<<4) != 0 {
+					ce.ArgElemParamMasks = r.ReadUvarintSlice()
+				}
 				if r.Err() != nil {
 					return le
 				}
 			}
 		}
 	}
+	le.ContentEscapeParamMask = r.optUvar(mask, 10)
+	le.BaseContentEscapeMask = r.optUvar(mask, 11)
 	return le
 }
 

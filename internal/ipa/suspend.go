@@ -54,7 +54,7 @@ func ValueMaySuspend(
 	case goir.OpCall:
 		sym := v.SymName()
 		if sym == "runtime.tlsPtr" || sym == "runtime.coroFreeFrame" ||
-			sym == "runtime.dstackPush" || sym == "runtime.dstackPop" ||
+			sym == "runtime.dstackPush" || sym == "runtime.dstackPushOff" || sym == "runtime.dstackPop" ||
 			sym == "runtime.dstackTop" || sym == "runtime.dstackUnwindTo" ||
 			sym == "runtime.dstackPopOnRecover" ||
 			isPureStdIntrinsic(sym) || isArchSIMDIntrinsic(sym) ||
