@@ -164,7 +164,6 @@ var symTable = map[string]SymAttr{
 	"runtime.rtInvokeOptionalHook":            AttrNonSuspendingIndirect,
 	"runtime.rtInvokeOptionalHookWB":          AttrNonSuspendingIndirect,
 	"runtime.rtInvokeOptionalBoolHook":        AttrNonSuspendingIndirect,
-	"runtime.rtInvokeSyncProcPinSlowHook":     AttrCold | AttrNonSuspendingIndirect,
 	"runtime.rtInvokeNetpollPollNonBlockHook": AttrNonSuspendingIndirect,
 	"runtime.rtInvokeNetpollPollDispatchHook": AttrNonSuspendingIndirect,
 	"runtime.rtInvokeTimersPollHook":          AttrNonSuspendingIndirect,
@@ -270,7 +269,8 @@ var symTable = map[string]SymAttr{
 	"runtime.exitsyscall":                  AttrNoPanic | AttrLocalSafepoint,
 	"runtime.preemptCheck":                 AttrNoPanic | AttrCold,
 	"runtime.preemptPoll":                  AttrNoPanic | AttrCold,
-	"runtime.rtSyncProcPinSlow":            AttrCold,
+	"runtime.rtSyncProcPinSlow":            AttrCold | AttrNonSuspendingIndirect,
+	"runtime.rtSyncProcPinSlowMultiM":      AttrCold,
 	"runtime.rtSyncProcUnpinSlow":          AttrCold | AttrNoSafepoint,
 
 	// Audited tiny hot runtime helpers eligible for selective cross-package inlining.

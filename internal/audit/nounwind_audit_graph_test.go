@@ -483,7 +483,7 @@ func isVerifiedNonPanicIndirectCall(callerSym, targetName string) bool {
 	case "runtime.rtInvokeOptionalHook",
 		"runtime.rtInvokeOptionalHookWB",
 		"runtime.rtInvokeOptionalBoolHook",
-		"runtime.rtInvokeSyncProcPinSlowHook",
+		"runtime.rtSyncProcPinSlow",
 		"runtime.rtInvokeNetpollPollNonBlockHook",
 		"runtime.rtInvokeNetpollPollDispatchHook",
 		"runtime.rtInvokeTimersPollHook",

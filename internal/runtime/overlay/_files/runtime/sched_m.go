@@ -140,10 +140,10 @@ func rtInitMainThread() {
 	gTLS.curG = unsafe.Pointer(&rtSched.mainG)
 }
 
-// rtEnableMultiMForceImpl enables multi-M atomically with single-M GC and starts sysmon.
+// rtEnableMultiMForce enables multi-M atomically with single-M GC and starts sysmon.
 //
 //go:nosplit
-func rtEnableMultiMForceImpl() {
+func rtEnableMultiMForce() {
 	if !osSupportsThreads() {
 		return
 	}

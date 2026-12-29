@@ -608,13 +608,19 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	}
 
 	// 8. gcMProfSweep must run AFTER gcProcessFinalizers and BEFORE gcSweepAll
-	// (not inside weakSweepClear) so finalizer-resurrected objects remain marked
-	// and markBits are still intact when gcMProfSweep checks them.
+	// (not inside weakSweepClear / weakSweepClearImpl) so finalizer-resurrected
+	// objects remain marked and markBits are still intact when gcMProfSweep checks them.
 	weakFuncs := parseFileFuncs("weak_ptr.go")
-	if fn := weakFuncs["weakSweepClear"]; fn == nil {
-		t.Fatal("weak_ptr.go missing weakSweepClear")
+	if fn := weakFuncs["weakSweepClearImpl"]; fn == nil {
+		t.Fatal("weak_ptr.go missing weakSweepClearImpl")
 	} else if hasIdent(fn, "gcMProfSweep") {
-		t.Error("weak_ptr.go:weakSweepClear must not call gcMProfSweep before gcProcessFinalizers")
+		t.Error("weak_ptr.go:weakSweepClearImpl must not call gcMProfSweep before gcProcessFinalizers")
+	}
+	hookFuncs := parseFileFuncs("hooks_demand.go")
+	if fn := hookFuncs["weakSweepClear"]; fn == nil {
+		t.Fatal("hooks_demand.go missing weakSweepClear")
+	} else if hasIdent(fn, "gcMProfSweep") {
+		t.Error("hooks_demand.go:weakSweepClear must not call gcMProfSweep before gcProcessFinalizers")
 	}
 	multiMFuncs := parseFileFuncs("gc_collect_multim.go")
 	for _, spec := range []struct {

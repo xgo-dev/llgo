@@ -389,12 +389,12 @@ func rtSyncProcPin() int {
 		gTLS.m.locks++
 		return int(pp.id)
 	}
-	return rtInvokeSyncProcPinSlowHook(gTLS.m)
+	return rtSyncProcPinSlow(gTLS.m)
 }
 
 //go:noinline
 //go:nosplit
-func rtSyncProcPinSlow(mp *mState) int {
+func rtSyncProcPinSlowMultiM(mp *mState) int {
 	if mp == nil {
 		mp = rtAttachForeignM()
 		if mp == nil {

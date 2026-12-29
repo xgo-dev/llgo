@@ -43,7 +43,7 @@ func rtFuncValWorkerLoopPtr(fn func(*mState, *uint32) bool) unsafe.Pointer {
 //go:nosplit
 //go:nowritebarrierrec
 func rtRegisterSyncProcPinSlowHook() {
-	rtSetOptionalHook(&gcHookSyncProcPinSlow, rtFuncValPinSlowPtr(rtSyncProcPinSlow))
+	rtSetOptionalHook(&gcHookSyncProcPinSlow, rtFuncValPinSlowPtr(rtSyncProcPinSlowMultiM))
 }
 
 //go:nosplit
@@ -87,7 +87,7 @@ func rtRegisterMultiMHooks() {
 	gcRegisterMultiMCollectHook()
 	rtRegisterSyncProcPinSlowHook()
 	rtRegisterWorkerLoopHook()
-	rtSetOptionalHook(&gcHookEnableMultiM, rtFuncVal0Ptr(rtEnableMultiMForceImpl))
+	rtSetOptionalHook(&gcHookEnableMultiM, rtFuncVal0Ptr(rtEnableMultiMForce))
 	rtSetOptionalHook(&gcHookChainCommitMultiM, rtFuncValChainCommitPtr(rtChainCommitAndPopMultiM))
 	rtSetOptionalHook(&gcHookLockedMParkWaitFlag, rtFuncValLockedMParkPtr(rtLockedMParkWaitFlag))
 	rtSetOptionalHook(&gcHookWaitForIdleP, rtFuncValWaitIdlePPtr(rtWaitForIdlePLoop))
@@ -128,11 +128,11 @@ func rtEnableMultiM() {
 	if rtAtomicLoadRelaxed32(&rtMaxProcsVal) <= 1 && rtAtomicLoadRelaxed32(&rtHasLockedThread) == 0 {
 		return
 	}
-	rtEnableMultiMForce()
+	rtEnableMultiMForceIfHooked()
 }
 
 //go:nosplit
-func rtEnableMultiMForce() {
+func rtEnableMultiMForceIfHooked() {
 	rtInvokeOptionalHook(&gcHookEnableMultiM)
 }
 
@@ -142,12 +142,12 @@ func rtEnableMultiMDirect() {
 	if rtAtomicLoadRelaxed32(&rtMaxProcsVal) <= 1 && rtAtomicLoadRelaxed32(&rtHasLockedThread) == 0 {
 		return
 	}
-	rtEnableMultiMForceImpl()
+	rtEnableMultiMForce()
 }
 
 //go:noinline
 //go:nosplit
-func rtInvokeSyncProcPinSlowHook(mp *mState) int {
+func rtSyncProcPinSlow(mp *mState) int {
 	fv := rtAtomicLoadPtr(&gcHookSyncProcPinSlow)
 	if fv != nil {
 		fn := *(*func(*mState) int)(unsafe.Pointer(&fv))

@@ -235,7 +235,7 @@ func LockOSThread() {
 		return
 	}
 	if rtLiveGoroutines() > 1 || gp.role != gRoleMain {
-		rtEnableMultiMForce()
+		rtEnableMultiMForceIfHooked()
 	} else {
 		rtAtomicStoreRelaxed32(&rtHasLockedThread, 1)
 	}
