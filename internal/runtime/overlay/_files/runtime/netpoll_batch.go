@@ -547,6 +547,7 @@ func netpollPoll(delayNs int64) int {
 func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 	rtAtomicStorePtr(&rtNetpollOwnerM, unsafe.Pointer(mp))
 	rtAtomicFence()
+	hasIdleP := rtHasIdleP()
 	var delayNs int64 = -1
 	var pollUntil uint64
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
@@ -556,12 +557,15 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 		}
 		delayNs = rtDelayUntil(nextDeadline)
 		if delayNs == 0 {
-			delayNs = rtNetpollZeroOwned
+			if !hasIdleP && rtAtomicLoadRelaxed64(&rtExtWaiters) == 0 {
+				delayNs = rtWatchdogTimeoutNs
+			} else {
+				delayNs = rtNetpollZeroOwned
+			}
 		}
 	}
 	var firstG *g
 	var wakeN int
-	hasIdleP := rtHasIdleP()
 	if (done == nil || rtAtomicLoadSeq32(done) == 0) &&
 		rtPollHasWaiters() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
 		(!hasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyIdlePHasWork() &&
