@@ -43,6 +43,7 @@ type analyzeState struct {
 	slotCalled           map[string]bool
 	liveBoxedBySlot      map[string]map[string]struct{}
 	liveBoxedByMethodKey map[string]map[string]struct{}
+	boxedNodesVisited    map[string][]bool
 	pkgMethodsByKey      map[string]map[string][]string
 	liveMethodNames      map[string]bool
 	ifaceMethodSets      map[string][]string
@@ -682,9 +683,7 @@ func (a *analyzeState) drainWorklists() {
 				a.addLiveMethodName(mk)
 			}
 			if s := a.pkgByPath[rec.pkgPath]; s != nil && s.HasFuncBoxedImpls {
-				for _, bi := range fs.BoxedImpls {
-					a.recordBoxedImpl(bi)
-				}
+				a.recordFuncBoxedImpls(rec.pkgPath, s, fs)
 			}
 			for _, callee := range fs.DirectCalls {
 				a.markSymReachableFrom(rec.pkgPath, callee)

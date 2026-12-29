@@ -33,6 +33,7 @@ type pkgCodegenPlan struct {
 	disableOpt          bool
 	goReady             []ArtifactRef
 	goShardPlan         *lir.ShardPlan
+	goNeedsManifest     bool
 	goShardCount        int
 	goShardKeys         [][32]byte
 	goShardRefs         []ArtifactRef
@@ -247,7 +248,7 @@ func (d *Driver) buildReachableCodegenActions(
 	if codegenSem == nil {
 		codegenSem = newPrioritySem(workerCap)
 	}
-	midSem := newPrioritySem(max(workerCap*3/4, 1))
+	midSem := newPrioritySem(midendWorkerCap(workerCap))
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	relTracker := newPkgReleaseTracker(prep)
 
@@ -303,11 +304,15 @@ func (d *Driver) buildReachableCodegenActions(
 					counters.lowerNS.Add(lowDur.Nanoseconds())
 
 					// Entry packages are never imported or cross-package inlined
-					// by other packages; release their GoIR and reclaim freed
-					// pages before shard planning and native clang codegen to
-					// cut peak RSS on giant generated files.
+					// by other packages; release their GoIR immediately. For
+					// non-entry packages whose compact export snapshot is already
+					// persisted on disk, release the full GoIR package now so
+					// importers lazily load only the tiny inline-body snapshot.
 					if pPath == prep.entryPkgPath {
 						l2.releasePkg()
+						maybeReclaimGiantPkgMemory(estBytes)
+					} else if l2.exportSaved.Load() {
+						l2.releaseFullPkg()
 						maybeReclaimGiantPkgMemory(estBytes)
 					}
 
@@ -470,7 +475,7 @@ func (d *Driver) buildReachableCodegenActions(
 						return err
 					}
 				}
-				if pl.goShardCount > 1 && pl.goShardPlan != nil {
+				if pl.goShardCount > 1 && pl.goNeedsManifest {
 					enqueueStoreKeyManifest(prep.diskWriter, diskCache, pl.manifestKey, pl.goShardKeys)
 				}
 				if l2.hasAsm && !pl.asmHit {
@@ -512,11 +517,10 @@ func (d *Driver) compileReachableCGUs(
 
 	if len(actions) > 0 {
 		// CPU concurrency across midend+lower and LLVM codegen is bounded by
-		// midSem and codegenSem. Cap the DAG container scheduler at 1.5x workers
-		// (minimum 16) so codegenSem always has a full LPT priority buffer while
-		// bounding how many uncompiled package ShardPlans can reside in Go heap
-		// simultaneously on large multi-hundred-package builds.
-		cgSched := NewScheduler(sched.budget, max(sched.maxWorkers+sched.maxWorkers/2, 16))
+		// midSem and codegenSem. Bound the DAG container scheduler so
+		// codegenSem keeps a compact LPT lookahead buffer without pinning
+		// excessive uncompiled ShardPlans in Go heap under low GOMAXPROCS.
+		cgSched := NewScheduler(sched.budget, codegenSchedulerWorkers(sched.maxWorkers))
 		if _, err := cgSched.Run(ctx, actions); err != nil {
 			return nil, err
 		}

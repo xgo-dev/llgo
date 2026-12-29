@@ -77,6 +77,7 @@ func buildRichRawSummary() *RawSummary {
 					{SlotKey: "Process(int)error", ConcreteMethod: repeatedSym, Receiver: repeatedType},
 					{SlotKey: "Close()error", Receiver: repeatedType, EmbeddedSlot: "Close()error"},
 				},
+				BoxedTypeRoots:  []uint32{0},
 				BoxedTypes:      []string{repeatedType, "string"},
 				TypeAssertTypes: []string{repeatedType},
 				FuncValSigs: []FuncSigTarget{
@@ -188,6 +189,15 @@ func buildRichRawSummary() *RawSummary {
 		BoxedImpls: []IfaceImpl{
 			{SlotKey: "Process(int)error", ConcreteMethod: repeatedSym, Receiver: repeatedType},
 		},
+		BoxedTypeNodes: []BoxedTypeNode{
+			{
+				Impls:    []IfaceImpl{{SlotKey: "Process(int)error", ConcreteMethod: repeatedSym, Receiver: repeatedType}},
+				Children: []uint32{1},
+			},
+			{
+				Impls: []IfaceImpl{{SlotKey: "Close()error", Receiver: repeatedType, EmbeddedSlot: "Close()error"}},
+			},
+		},
 		IfaceMethodSets: map[string][]string{
 			"iface{Process(int)error}": {"Process(int)error"},
 		},
@@ -248,14 +258,14 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	}
 	// Also verify nested FuncSummary, ReachSummary, and LocalEscape field counts
 	// stay in sync with codec.go.
-	if got := reflect.TypeOf(RawSummary{}).NumField(); got != 16 {
-		t.Fatalf("RawSummary field count changed (%d != 16); update codec.go", got)
+	if got := reflect.TypeOf(RawSummary{}).NumField(); got != 17 {
+		t.Fatalf("RawSummary field count changed (%d != 17); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 7 {
 		t.Fatalf("ReachSummary field count changed (%d != 7); update codec.go", got)
 	}
-	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 49 {
-		t.Fatalf("FuncSummary field count changed (%d != 49); update codec.go", got)
+	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 50 {
+		t.Fatalf("FuncSummary field count changed (%d != 50); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 9 {
 		t.Fatalf("ReachUses field count changed (%d != 9); update codec.go", got)
@@ -403,7 +413,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 		t.Fatal("expected error on zero-length string table entry")
 	}
 
-	// Invalid top flags bit (bit 7 set).
+	// Invalid top flags bit (bit 8 set beyond 0xff).
 	var badTop []byte
 	badTop = append(badTop, rawSummaryCodecMagic[:]...)
 	badTop = binary.LittleEndian.AppendUint32(badTop, rawSummaryCodecVersion)
@@ -411,7 +421,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	badTop = binary.AppendUvarint(badTop, 0) // 0 blob bytes
 	badTop = binary.AppendUvarint(badTop, 0) // PkgPath = ""
 	badTop = append(badTop, make([]byte, 32)...)
-	badTop = append(badTop, 0x80) // invalid top flag
+	badTop = binary.AppendUvarint(badTop, 1<<8) // invalid top flag
 	if _, err := Decode(badTop); err == nil {
 		t.Fatal("expected error on invalid top flags")
 	}
@@ -427,7 +437,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 		t.Fatal("expected error on out-of-range string ID")
 	}
 
-	// Invalid FuncSummary flags (bit 23 set beyond 0x7fffff) must fail.
+	// Invalid FuncSummary flags (bit 24 set beyond 0xffffff) must fail.
 	var badFF []byte
 	badFF = append(badFF, rawSummaryCodecMagic[:]...)
 	badFF = binary.LittleEndian.AppendUint32(badFF, rawSummaryCodecVersion)
@@ -438,7 +448,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	badFF = append(badFF, 0)               // topFlags = 0 (no Reach)
 	badFF = binary.AppendUvarint(badFF, 1) // 1 FuncSummary
 	badFF = append(badFF, 0, 0)            // reachUses, runtimeInit
-	badFF = binary.AppendUvarint(badFF, 1<<23)
+	badFF = binary.AppendUvarint(badFF, 1<<24)
 	badFF = append(badFF, make([]byte, 20)...)
 	if _, err := Decode(badFF); err == nil {
 		t.Fatal("expected error on invalid FuncSummary flags")

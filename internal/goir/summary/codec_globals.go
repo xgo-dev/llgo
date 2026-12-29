@@ -30,6 +30,59 @@ func (r *sumReader) ifaceImpls() []IfaceImpl {
 	return out
 }
 
+func (w *sumWriter) u32Slice(vals []uint32) {
+	w.WriteCount(len(vals))
+	for _, v := range vals {
+		w.WriteUvarint(uint64(v))
+	}
+}
+
+func (r *sumReader) u32Slice() []uint32 {
+	n := r.ReadCountMin(1)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]uint32, n)
+	for i := range n {
+		v := r.ReadUvarint()
+		if r.Err() != nil {
+			return nil
+		}
+		if v > uint64(^uint32(0)) {
+			r.Failf("u32 overflow %d", v)
+			return nil
+		}
+		out[i] = uint32(v)
+	}
+	return out
+}
+
+func (w *sumWriter) boxedTypeNodes(nodes []BoxedTypeNode) {
+	w.WriteCount(len(nodes))
+	for i := range nodes {
+		w.ifaceImpls(nodes[i].Impls)
+		w.u32Slice(nodes[i].Children)
+	}
+}
+
+func (r *sumReader) boxedTypeNodes() []BoxedTypeNode {
+	n := r.ReadCountMin(2)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]BoxedTypeNode, n)
+	for i := range n {
+		out[i] = BoxedTypeNode{
+			Impls:    r.ifaceImpls(),
+			Children: r.u32Slice(),
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
 func (w *sumWriter) immutableGlobals(gs []ImmutableGlobalBinding) {
 	w.WriteCount(len(gs))
 	for i := range gs {
