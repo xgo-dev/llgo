@@ -8,22 +8,113 @@ import (
 )
 
 // Wide-stack System V AMD64 dispatch for runtime.reflectcall (> 16 stack
-// words, up to 1024 words / 8 KiB).
+// words, up to 1024 words / 8 KiB). All three width tiers live inside a single
+// coroutine-split entrypoint so only one $resume helper is emitted.
 
-func rtReflectCallDispatchWideAMD64(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset uint32, regArgs *abi.RegArgs, info rtReflectSigInfo, shape uint8, packed *rtReflectPackedArgs) {
-	switch {
-	case packed.stkBytes <= 64*8:
-		var w [64]uintptr
-		memmove(unsafe.Pointer(&w[0]), unsafe.Pointer(&packed.stkDyn[0]), packed.stkBytes)
-		rtReflectCallWideAMD64_64(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, packed, &w)
-	case packed.stkBytes <= 256*8:
-		var w [256]uintptr
-		memmove(unsafe.Pointer(&w[0]), unsafe.Pointer(&packed.stkDyn[0]), packed.stkBytes)
-		rtReflectCallWideAMD64_256(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, packed, &w)
+func rtReflectCallDispatchWide(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset uint32, regArgs *abi.RegArgs, info rtReflectSigInfo, shape uint8, p *rtReflectPackedArgs) {
+	f0, f1, f2, f3 := rtReflectBitsToFloat64(p.floats[0]), rtReflectBitsToFloat64(p.floats[1]), rtReflectBitsToFloat64(p.floats[2]), rtReflectBitsToFloat64(p.floats[3])
+	f4, f5, f6, f7 := rtReflectBitsToFloat64(p.floats[4]), rtReflectBitsToFloat64(p.floats[5]), rtReflectBitsToFloat64(p.floats[6]), rtReflectBitsToFloat64(p.floats[7])
+	buf := unsafe.Pointer(&p.stkDyn[0])
+	switch len(p.stkDyn) {
+	case rtReflectWideTier64:
+		switch shape {
+		case rtRetShapeSRet:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) [32]uintptr
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			res := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *(*[64]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &res)
+		case rtRetShapeInt8:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) (uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, r3, r4, r5, r6, r7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *(*[64]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, r3, r4, r5, r6, r7, 0, 0, 0, 0, 0, 0, 0, 0, nil)
+		case rtRetShapeFloat3:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1, rf2 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *(*[64]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, 0, 0, 0, 0, 0, nil)
+		case rtRetShapeFloat4:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1, rf2, rf3 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *(*[64]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, 0, 0, 0, 0, nil)
+		case rtRetShapeFloat8:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) (float64, float64, float64, float64, float64, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *(*[64]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7, nil)
+		default:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) (uintptr, uintptr, uintptr, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *(*[64]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, 0, 0, 0, 0, 0, 0, nil)
+		}
+	case rtReflectWideTier256:
+		switch shape {
+		case rtRetShapeSRet:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) [32]uintptr
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			res := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *(*[256]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &res)
+		case rtRetShapeInt8:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) (uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, r3, r4, r5, r6, r7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *(*[256]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, r3, r4, r5, r6, r7, 0, 0, 0, 0, 0, 0, 0, 0, nil)
+		case rtRetShapeFloat3:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1, rf2 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *(*[256]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, 0, 0, 0, 0, 0, nil)
+		case rtRetShapeFloat4:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1, rf2, rf3 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *(*[256]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, 0, 0, 0, 0, nil)
+		case rtRetShapeFloat8:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) (float64, float64, float64, float64, float64, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *(*[256]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7, nil)
+		default:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) (uintptr, uintptr, uintptr, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *(*[256]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, 0, 0, 0, 0, 0, 0, nil)
+		}
 	default:
-		var w [1024]uintptr
-		memmove(unsafe.Pointer(&w[0]), unsafe.Pointer(&packed.stkDyn[0]), packed.stkBytes)
-		rtReflectCallWideAMD64_1024(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, packed, &w)
+		switch shape {
+		case rtRetShapeSRet:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) [32]uintptr
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			res := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *(*[1024]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &res)
+		case rtRetShapeInt8:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) (uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, r3, r4, r5, r6, r7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *(*[1024]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, r3, r4, r5, r6, r7, 0, 0, 0, 0, 0, 0, 0, 0, nil)
+		case rtRetShapeFloat3:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1, rf2 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *(*[1024]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, 0, 0, 0, 0, 0, nil)
+		case rtRetShapeFloat4:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1, rf2, rf3 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *(*[1024]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, 0, 0, 0, 0, nil)
+		case rtRetShapeFloat8:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) (float64, float64, float64, float64, float64, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *(*[1024]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7, nil)
+		default:
+			var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) (uintptr, uintptr, uintptr, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *(*[1024]uintptr)(buf))
+			rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, 0, 0, 0, 0, 0, 0, nil)
+		}
 	}
 }
 
@@ -106,116 +197,5 @@ func rtReflectFinishWideAMD64(
 				rtReflectStoreStackBytes(stackArgs, stackRetOffset, stackArgsSize, unsafe.Pointer(&intBuf[0]), unsafe.Sizeof(intBuf))
 			}
 		}
-	}
-}
-
-func rtReflectCallWideAMD64_64(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset uint32, regArgs *abi.RegArgs, info rtReflectSigInfo, shape uint8, p *rtReflectPackedArgs, w *[64]uintptr) {
-	f0, f1, f2, f3 := rtReflectBitsToFloat64(p.floats[0]), rtReflectBitsToFloat64(p.floats[1]), rtReflectBitsToFloat64(p.floats[2]), rtReflectBitsToFloat64(p.floats[3])
-	f4, f5, f6, f7 := rtReflectBitsToFloat64(p.floats[4]), rtReflectBitsToFloat64(p.floats[5]), rtReflectBitsToFloat64(p.floats[6]), rtReflectBitsToFloat64(p.floats[7])
-	switch shape {
-	case rtRetShapeSRet:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) [32]uintptr
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		res := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &res)
-	case rtRetShapeInt8:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) (uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, r3, r4, r5, r6, r7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, r3, r4, r5, r6, r7, 0, 0, 0, 0, 0, 0, 0, 0, nil)
-	case rtRetShapeFloat3:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, rf0, rf1, rf2 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, 0, 0, 0, 0, 0, nil)
-	case rtRetShapeFloat4:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, rf0, rf1, rf2, rf3 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, 0, 0, 0, 0, nil)
-	case rtRetShapeFloat8:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) (float64, float64, float64, float64, float64, float64, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7, nil)
-	default:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [64]uintptr) (uintptr, uintptr, uintptr, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, rf0, rf1 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, 0, 0, 0, 0, 0, 0, nil)
-	}
-}
-
-func rtReflectCallWideAMD64_256(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset uint32, regArgs *abi.RegArgs, info rtReflectSigInfo, shape uint8, p *rtReflectPackedArgs, w *[256]uintptr) {
-	f0, f1, f2, f3 := rtReflectBitsToFloat64(p.floats[0]), rtReflectBitsToFloat64(p.floats[1]), rtReflectBitsToFloat64(p.floats[2]), rtReflectBitsToFloat64(p.floats[3])
-	f4, f5, f6, f7 := rtReflectBitsToFloat64(p.floats[4]), rtReflectBitsToFloat64(p.floats[5]), rtReflectBitsToFloat64(p.floats[6]), rtReflectBitsToFloat64(p.floats[7])
-	switch shape {
-	case rtRetShapeSRet:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) [32]uintptr
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		res := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &res)
-	case rtRetShapeInt8:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) (uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, r3, r4, r5, r6, r7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, r3, r4, r5, r6, r7, 0, 0, 0, 0, 0, 0, 0, 0, nil)
-	case rtRetShapeFloat3:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, rf0, rf1, rf2 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, 0, 0, 0, 0, 0, nil)
-	case rtRetShapeFloat4:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, rf0, rf1, rf2, rf3 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, 0, 0, 0, 0, nil)
-	case rtRetShapeFloat8:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) (float64, float64, float64, float64, float64, float64, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7, nil)
-	default:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [256]uintptr) (uintptr, uintptr, uintptr, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, rf0, rf1 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, 0, 0, 0, 0, 0, 0, nil)
-	}
-}
-
-func rtReflectCallWideAMD64_1024(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset uint32, regArgs *abi.RegArgs, info rtReflectSigInfo, shape uint8, p *rtReflectPackedArgs, w *[1024]uintptr) {
-	f0, f1, f2, f3 := rtReflectBitsToFloat64(p.floats[0]), rtReflectBitsToFloat64(p.floats[1]), rtReflectBitsToFloat64(p.floats[2]), rtReflectBitsToFloat64(p.floats[3])
-	f4, f5, f6, f7 := rtReflectBitsToFloat64(p.floats[4]), rtReflectBitsToFloat64(p.floats[5]), rtReflectBitsToFloat64(p.floats[6]), rtReflectBitsToFloat64(p.floats[7])
-	switch shape {
-	case rtRetShapeSRet:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) [32]uintptr
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		res := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &res)
-	case rtRetShapeInt8:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) (uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, r3, r4, r5, r6, r7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, r3, r4, r5, r6, r7, 0, 0, 0, 0, 0, 0, 0, 0, nil)
-	case rtRetShapeFloat3:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, rf0, rf1, rf2 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, 0, 0, 0, 0, 0, nil)
-	case rtRetShapeFloat4:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, rf0, rf1, rf2, rf3 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, 0, 0, 0, 0, nil)
-	case rtRetShapeFloat8:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) (float64, float64, float64, float64, float64, float64, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, 0, 0, 0, 0, 0, 0, 0, 0, rf0, rf1, rf2, rf3, rf4, rf5, rf6, rf7, nil)
-	default:
-		var f func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64, float64, float64, float64, float64, [1024]uintptr) (uintptr, uintptr, uintptr, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, rf0, rf1 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], p.ints[4], p.ints[5], f0, f1, f2, f3, f4, f5, f6, f7, *w)
-		rtReflectFinishWideAMD64(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, r0, r1, r2, 0, 0, 0, 0, 0, rf0, rf1, 0, 0, 0, 0, 0, 0, nil)
 	}
 }

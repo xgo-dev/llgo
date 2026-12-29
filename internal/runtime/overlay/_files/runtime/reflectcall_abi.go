@@ -26,7 +26,7 @@ type rtReflectPackedArgs struct {
 	ints          [8]uintptr
 	floats        [8]uint64
 	stk           [16]uintptr
-	stkDyn        []byte
+	stkDyn        []uintptr
 	winScratch    [160]byte // backing storage for Win64 >64B register-assigned byval copy
 	winScratchOff uintptr
 	intIdx        int

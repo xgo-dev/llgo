@@ -8,7 +8,11 @@ import "unsafe"
 // arguments exceed the zero-allocation 16-word inline buffer (for example,
 // large byval structs like database/sql.DB or [4096]byte arrays).
 
-const rtReflectWideMaxWords = 1024
+const (
+	rtReflectWideTier64   = 64
+	rtReflectWideTier256  = 256
+	rtReflectWideMaxWords = 1024
+)
 
 func (p *rtReflectPackedArgs) stkAlloc(align, sz uintptr) unsafe.Pointer {
 	if sz == 0 {
@@ -25,32 +29,31 @@ func (p *rtReflectPackedArgs) stkAlloc(align, sz uintptr) unsafe.Pointer {
 		p.overflow = true
 		return nil
 	}
-	maxBytes := uintptr(rtReflectWideMaxWords) * unsafe.Sizeof(uintptr(0))
+	ws := unsafe.Sizeof(uintptr(0))
+	tier64Bytes := rtReflectWideTier64 * ws
+	tier256Bytes := rtReflectWideTier256 * ws
+	maxBytes := uintptr(rtReflectWideMaxWords) * ws
 	if end > maxBytes {
 		p.overflow = true
 		return nil
 	}
-	if uintptr(len(p.stkDyn)) < end {
-		newCap := uintptr(len(p.stkDyn)) * 2
-		if newCap < 512 {
-			newCap = 512
+	if uintptr(len(p.stkDyn))*ws < end {
+		newWords := rtReflectWideTier64
+		if end > tier256Bytes {
+			newWords = rtReflectWideMaxWords
+		} else if end > tier64Bytes {
+			newWords = rtReflectWideTier256
 		}
-		for newCap < end {
-			newCap *= 2
-		}
-		if newCap > maxBytes {
-			newCap = maxBytes
-		}
-		buf := make([]byte, newCap)
+		buf := make([]uintptr, newWords)
 		if len(p.stkDyn) > 0 {
-			copy(buf, p.stkDyn[:p.stkBytes])
+			copy(buf, p.stkDyn)
 		} else if p.stkBytes > 0 {
 			memmove(unsafe.Pointer(&buf[0]), unsafe.Pointer(&p.stk[0]), p.stkBytes)
 		}
 		p.stkDyn = buf
 	}
 	p.stkBytes = end
-	return unsafe.Pointer(&p.stkDyn[off])
+	return unsafe.Add(unsafe.Pointer(&p.stkDyn[0]), off)
 }
 
 func (p *rtReflectPackedArgs) pushStackBytes(src unsafe.Pointer, sz uintptr) {

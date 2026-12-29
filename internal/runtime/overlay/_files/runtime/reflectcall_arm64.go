@@ -30,7 +30,7 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 		return
 	}
 	if len(packed.stkDyn) > 0 {
-		rtReflectCallDispatchWideARM64(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, &packed)
+		rtReflectCallDispatchWide(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, &packed)
 		return
 	}
 

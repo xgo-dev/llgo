@@ -146,6 +146,22 @@ func TestReflectCallWideStack(t *testing.T) {
 	if got := mk(buf, 6); got != 60 {
 		t.Fatalf("wide MakeFunc([4096]byte) = %d, want 60", got)
 	}
+
+	// Suspending callee invoked across wide-stack reflect.Value.Call.
+	ch := make(chan int, 1)
+	suspFn := func(b [4096]byte, add int) int {
+		v := <-ch
+		return int(b[0]) + int(b[4095]) + add + v
+	}
+	go func() {
+		ch <- 100
+	}()
+	res = reflect.ValueOf(suspFn).Call([]reflect.Value{
+		reflect.ValueOf(buf), reflect.ValueOf(6),
+	})
+	if got := res[0].Int(); got != 160 {
+		t.Fatalf("wide suspending Call([4096]byte) = %d, want 160", got)
+	}
 }
 
 type boxedPromoBase struct {

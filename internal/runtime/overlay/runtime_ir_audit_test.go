@@ -327,6 +327,7 @@ func auditGate5ResumeAllowlistLIR(t *testing.T, label string, cgu *lir.CGU) {
 		"runtime.gcInvokeFinalizer$resume":           true,
 		"runtime.reflectcall$resume":                 true,
 		"runtime.rtReflectCallDispatch$resume":       true,
+		"runtime.rtReflectCallDispatchWide$resume":   true,
 		"runtime.rtWasmInvokeReflectCallback$resume": true,
 		"runtime.rtWasmMakeFuncCall$resume":          true,
 		"internal/synctest.Run$resume":               true,
