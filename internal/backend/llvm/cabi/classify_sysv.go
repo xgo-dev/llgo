@@ -83,10 +83,30 @@ func classifySysVAggregate(ty Type) ([]CoerceType, []int64, int, int, bool) {
 	onlyF32 := [2]bool{true, true}
 	var maxEnd [2]int64
 
+	var checkZeroSizedAlign func(cur Type, baseOff int64) bool
+	checkZeroSizedAlign = func(cur Type, baseOff int64) bool {
+		if cur.Align > 1 && baseOff%cur.Align != 0 {
+			return false
+		}
+		switch cur.Kind {
+		case KindArray:
+			if cur.Elem != nil {
+				return checkZeroSizedAlign(*cur.Elem, baseOff)
+			}
+		case KindStruct:
+			for _, f := range cur.Fields {
+				if !checkZeroSizedAlign(f.Type, baseOff+f.Offset) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
 	var walk func(cur Type, baseOff int64) bool
 	walk = func(cur Type, baseOff int64) bool {
 		if cur.Size == 0 {
-			return true
+			return checkZeroSizedAlign(cur, baseOff)
 		}
 		switch cur.Kind {
 		case KindInt, KindPtr:
@@ -136,9 +156,6 @@ func classifySysVAggregate(ty Type) ([]CoerceType, []int64, int, int, bool) {
 			return true
 		case KindStruct:
 			for _, f := range cur.Fields {
-				if f.Type.Size == 0 {
-					continue
-				}
 				if !walk(f.Type, baseOff+f.Offset) {
 					return false
 				}
@@ -219,6 +236,8 @@ func classifySysVAMD64Param(ty Type, regs *sysvRegState) ParamPlan {
 		}
 	}
 	base.Kind = PassByVal
+	// SysV AMD64 stack argument slots are always at least 8-byte aligned.
+	base.Align = max(ty.Align, 8)
 	return base
 }
 

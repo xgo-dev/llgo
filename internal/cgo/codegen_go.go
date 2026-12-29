@@ -71,7 +71,31 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 		bindings = append(bindings, LinkBinding{LocalSym: localSym, CSym: name, IsVar: true})
 	}
 
+	for _, name := range slices.Sorted(maps.Keys(pa.FuncPtrs)) {
+		localSym := "_Cfpvar_fp_" + name
+		cSym := "_llgo_cgo_fp_" + name
+		fmt.Fprintf(&body, "//llgo:link %s C.%s\nvar %s *[0]byte\n\n", localSym, cSym, localSym)
+		bindings = append(bindings, LinkBinding{LocalSym: localSym, CSym: cSym, IsVar: true})
+	}
+	for _, name := range slices.Sorted(maps.Keys(pa.Macros)) {
+		m := pa.Macros[name]
+		localSym := "_Cmacro_" + name
+		cSym := "_llgo_cgo_macro_" + name
+		if m.Type.UsesUnsafe(pa.Preamble.Typedefs) {
+			needUnsafe = true
+		}
+		retGo := m.Type.GoType(spec, pa.Preamble.Typedefs)
+		fmt.Fprintf(&body, "//llgo:link %s C.%s\nfunc %s() %s { panic(\"llgo:link\") }\n\n", localSym, cSym, localSym, retGo)
+		bindings = append(bindings, LinkBinding{LocalSym: localSym, CSym: cSym})
+	}
+
 	for _, name := range slices.Sorted(maps.Keys(pa.Funcs)) {
+		if len(pa.CalledFuncs) > 0 && !pa.CalledFuncs[name] {
+			continue
+		}
+		if len(pa.CalledFuncs) == 0 && pa.FuncPtrs[name] != nil {
+			continue
+		}
 		fn := pa.Funcs[name]
 		localSym, cSym := "_Cfunc_"+name, name
 		if fn.IsStatic && fn.HasBody {

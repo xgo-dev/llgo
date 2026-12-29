@@ -29,6 +29,7 @@ const (
 	CRefVar
 	CRefFunc
 	CRefSizeof
+	CRefMacro
 )
 
 // CRef records one unshadowed `C.<name>` reference in a Go AST.
@@ -61,19 +62,22 @@ type ExportFunc struct {
 
 // PackageAnalysis holds Stage 1.5 analysis of a package's CGo usage.
 type PackageAnalysis struct {
-	Mode       Mode
-	DataModel  DataModel
-	Target     *target.Spec
-	Preamble   *PreambleDecls
-	Refs       []CRef
-	Exports    []ExportFunc
-	Helpers    map[string]bool
-	Funcs      map[string]*CFuncDecl
-	ErrnoFuncs map[string]bool
-	Vars       map[string]*CVarDecl
-	Types      map[string]CRefKind
-	Consts     map[string]*CConstDecl
-	Sizeofs    map[string]string
+	Mode        Mode
+	DataModel   DataModel
+	Target      *target.Spec
+	Preamble    *PreambleDecls
+	Refs        []CRef
+	Exports     []ExportFunc
+	Helpers     map[string]bool
+	Funcs       map[string]*CFuncDecl
+	CalledFuncs map[string]bool
+	FuncPtrs    map[string]*CFuncDecl
+	ErrnoFuncs  map[string]bool
+	Vars        map[string]*CVarDecl
+	Types       map[string]CRefKind
+	Consts      map[string]*CConstDecl
+	Macros      map[string]*CMacroDecl
+	Sizeofs     map[string]string
 }
 
 type AnalyzeOptions struct {
@@ -90,9 +94,11 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 	pa := &PackageAnalysis{
 		Mode: Classify(files), DataModel: DataModelForTarget(opts.Target), Target: opts.Target,
 		Preamble: newPreambleDecls(), Helpers: make(map[string]bool),
-		Funcs: make(map[string]*CFuncDecl), ErrnoFuncs: make(map[string]bool),
+		Funcs: make(map[string]*CFuncDecl), CalledFuncs: make(map[string]bool),
+		FuncPtrs: make(map[string]*CFuncDecl), ErrnoFuncs: make(map[string]bool),
 		Vars: make(map[string]*CVarDecl), Types: make(map[string]CRefKind),
-		Consts: make(map[string]*CConstDecl), Sizeofs: make(map[string]string),
+		Consts: make(map[string]*CConstDecl), Macros: make(map[string]*CMacroDecl),
+		Sizeofs: make(map[string]string),
 	}
 	if len(files) == 0 {
 		return pa, nil
@@ -165,6 +171,8 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 			}
 		}
 	}
+
+	resolveObjectMacros(ctx, pa, opts, probedPreprocessed)
 
 	reportedUnknown := make(map[string]bool)
 	emittedTypes := make(map[string]bool)
@@ -292,6 +300,12 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 		registerFuncRef(ref, fn, pa, emitted, reportedArr, span, bag)
 		return
 	}
+	if ct, ok := pa.Preamble.ObjectMacroTypes[name]; ok {
+		ref.Kind = CRefMacro
+		pa.Macros[name] = &CMacroDecl{Name: name, Type: ct}
+		ensureCTypeEmitted(ct, pa, emitted, reportedArr, span, bag)
+		return
+	}
 
 	ref.Kind = CRefUnknown
 	if !reported[name] {
@@ -308,6 +322,11 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 func registerFuncRef(ref *CRef, fn *CFuncDecl, pa *PackageAnalysis, emitted, reportedArr map[string]bool, span diag.Span, bag *diag.Bag) {
 	ref.Kind = CRefFunc
 	pa.Funcs[ref.Name] = fn
+	if !ref.InCall {
+		pa.FuncPtrs[ref.Name] = fn
+		return
+	}
+	pa.CalledFuncs[ref.Name] = true
 	if !fn.IsVoid {
 		ensureCTypeEmitted(fn.Return, pa, emitted, reportedArr, span, bag)
 	}

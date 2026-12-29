@@ -82,3 +82,28 @@ func TestInterfaceCallPointerReceiverKeepsNilReceiver(t *testing.T) {
 		t.Fatalf("v.marker() = %d, want 31", got)
 	}
 }
+
+type methodThunkInner struct{ x int }
+type methodThunkOuter struct {
+	y int
+	methodThunkInner
+}
+
+func (*methodThunkInner) M() {}
+func (*methodThunkOuter) M() {}
+
+type methodThunkInnerInt struct{ X int }
+
+func (i *methodThunkInnerInt) M() int { return i.X }
+
+func TestMethodExpressionThunkIdentity(t *testing.T) {
+	var v1 any = (*methodThunkOuter).M
+	var v2 any = (*methodThunkInnerInt).M
+	f1, ok := v1.(func(*methodThunkOuter))
+	if !ok || f1 == nil {
+		t.Fatalf("expected (*methodThunkOuter).M to assert to func(*methodThunkOuter), got ok=%v", ok)
+	}
+	if _, ok := v2.(func(*methodThunkOuter)); ok {
+		t.Fatal("(*methodThunkInnerInt).M unexpectedly asserted to func(*methodThunkOuter)")
+	}
+}

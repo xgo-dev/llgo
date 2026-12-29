@@ -151,7 +151,9 @@ func Process(ctx context.Context, files []*parser.ParsedFile, opts Options) (*Re
 	if len(analysis.Exports) > 0 {
 		res.ExportHeader = &GeneratedFile{Filename: "_cgo_export.h", Content: emitExportHeader(opts.Target, analysis)}
 	}
-	if cSrc := emitCompanionCSource(analysis, res.ExportHeader != nil); len(cSrc) > 0 {
+	cSrc := emitCompanionCSource(analysis, res.ExportHeader != nil)
+	cSrc = appendMacroAndFuncPtrCompanionC(cSrc, analysis, res.ExportHeader != nil)
+	if len(cSrc) > 0 {
 		res.CompanionCSource = &GeneratedFile{Filename: "_llgo_cgo_preamble.c", Content: cSrc}
 	}
 	res.CgoHash = computeCgoHash(opts.PkgPath, opts.Target, res)
@@ -344,8 +346,21 @@ func rewriteCSymbol(name string, pos token.Pos, inCall bool, arity int, pa *Pack
 	if _, ok := pa.Vars[name]; ok {
 		return id("_Cvar_" + name)
 	}
-	if fn, ok := pa.Funcs[name]; ok && inCall && (arity == 2 || (arity == 1 && fn.IsVoid)) {
-		return id("_Cfunc_" + name + "_errno")
+	if _, ok := pa.Macros[name]; ok {
+		return &ast.CallExpr{
+			Fun:    id("_Cmacro_" + name),
+			Lparen: pos,
+			Rparen: pos,
+		}
+	}
+	if fn, ok := pa.Funcs[name]; ok {
+		if !inCall {
+			return id("_Cfpvar_fp_" + name)
+		}
+		if arity == 2 || (arity == 1 && fn.IsVoid) {
+			return id("_Cfunc_" + name + "_errno")
+		}
+		return id("_Cfunc_" + name)
 	}
 	return id("_Cfunc_" + name)
 }

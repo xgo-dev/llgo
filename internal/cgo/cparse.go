@@ -117,7 +117,9 @@ func parsePreprocessorLine(line string, condDepth int, out *PreambleDecls) {
 		}
 		if n, ok := evalCConstInt(lexCTokens(val), out.Consts); ok {
 			out.Consts[name] = &CConstDecl{Name: name, GoExpr: strconv.FormatInt(n, 10)}
+			return
 		}
+		out.ObjectMacros[name] = val
 	}
 }
 
@@ -340,6 +342,12 @@ doneSpec:
 		}
 		p.skipAttributes()
 		if p.peek() == "(" {
+			if matched, cont := p.handleTopFuncPtrDecl(isTypedef, isExtern); matched {
+				if cont {
+					continue
+				}
+				return
+			}
 			p.skipBalanced("(", ")")
 			p.skipBalanced("(", ")")
 			p.skipToSync()
@@ -371,6 +379,8 @@ doneSpec:
 						IsStatic: isStatic, HasBody: hasBody, IsVoid: ct.Base == "void" && ct.Pointer == 0,
 					}
 				}
+			} else if !hasBody {
+				p.out.Typedefs[name] = CType{IsFuncPtr: true}
 			}
 			return
 		}
@@ -554,7 +564,14 @@ func (p *cDeclParser) parseStructFields() []CField {
 					ft.Pointer++
 				}
 			}
-			if !p.eof() && isCIdentStart(p.peek()[0]) {
+			if p.peek() == "(" {
+				if fname, fp, ok := p.parseFuncPtrDeclarator(false, false); ok {
+					fields = append(fields, CField{Name: fname, Type: fp})
+				} else {
+					p.skipBalanced("(", ")")
+					p.skipBalanced("(", ")")
+				}
+			} else if !p.eof() && isCIdentStart(p.peek()[0]) {
 				fname := p.next()
 				if p.peek() == "[" {
 					ft.ArrayDims, ft.UnresolvedArrayExpr = p.parseArrayDims(fname, false)
@@ -689,9 +706,7 @@ func (p *cDeclParser) parseParamList() ([]CParam, bool) {
 		}
 		pname := ""
 		if p.peek() == "(" {
-			p.skipBalanced("(", ")")
-			p.skipBalanced("(", ")")
-			pt = CType{Base: "void", Pointer: 1}
+			pname, pt = p.parseParamFuncPtr()
 		} else if !p.eof() && p.peek() != "," && p.peek() != ")" && isCIdentStart(p.peek()[0]) {
 			pname = p.next()
 		}
