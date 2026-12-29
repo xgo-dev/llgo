@@ -31,11 +31,19 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 		rtReflectPackAMD64Fallback(regArgs, stackArgs, stackRetOffset, info, maxIntRegs, &packed)
 	}
 	if packed.overflow {
-		rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 1024-word buffer")
+		rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 16 KiB buffer")
 		return
 	}
-	if len(packed.stkDyn) > 0 {
-		rtReflectCallDispatchWide(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, &packed)
+	var sretKind uint8
+	if shape == rtRetShapeSRet {
+		sretKind = rtReflectClassifySRet(info, stackArgsSize, stackRetOffset)
+		if sretKind == rtReflectSRetKindOver {
+			rtRuntimeErrorPanic("runtime.reflectcall: stack return frame exceeds 16 KiB buffer")
+			return
+		}
+	}
+	if len(packed.stkDyn) > 0 || sretKind != rtReflectSRetKindInline {
+		rtReflectCallDispatchWide(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, sretKind, &packed)
 		return
 	}
 
