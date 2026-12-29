@@ -592,6 +592,7 @@ func (e *emitter) emitItables() {
 					matched, _ = e.matchInterfaceMethods(dstT, ic)
 				}
 				if matched == nil && recvKey != "" {
+					ic := concreteByRecv[recvKey]
 					cand := make([]string, 0, dstT.NumMethods())
 					okAll := true
 					for mi := range dstT.NumMethods() {
@@ -607,6 +608,12 @@ func (e *emitter) emitItables() {
 						if !e.isLiveIfaceMethod(dstT, mi) {
 							cand = append(cand, "")
 							continue
+						}
+						if ic != nil {
+							if cm, ok := ic.methods[methodKey(m.Name, mPkg)]; ok && cm.sig != 0 {
+								cand = append(cand, e.methodIfaceCallSym(srcT, cm))
+								continue
+							}
 						}
 						rawSym := boxedMethodsByRecv[recvKey][m.Name]
 						promotedFromVal := false

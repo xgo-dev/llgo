@@ -65,8 +65,10 @@ func chooseBucketCount(nRealUnits int, opts ShardOptions) int {
 		k = 2
 	case nRealUnits < 640:
 		k = 4
-	default:
+	case nRealUnits < 1280:
 		k = 8
+	default:
+		k = 16
 	}
 	if k > opts.MaxShards {
 		k = opts.MaxShards

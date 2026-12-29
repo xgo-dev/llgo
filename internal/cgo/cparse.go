@@ -242,33 +242,6 @@ func (p *cDeclParser) next() string {
 	return t
 }
 
-func (p *cDeclParser) skipBalanced(open, close string) {
-	if p.peek() != open {
-		return
-	}
-	p.next()
-	for depth := 1; !p.eof() && depth > 0; {
-		switch p.next() {
-		case open:
-			depth++
-		case close:
-			depth--
-		}
-	}
-}
-
-func (p *cDeclParser) skipAttributes() {
-	for !p.eof() {
-		switch p.peek() {
-		case "__attribute__", "__attribute", "__declspec", "__asm__", "__asm", "asm":
-			p.next()
-			p.skipBalanced("(", ")")
-		default:
-			return
-		}
-	}
-}
-
 func (p *cDeclParser) parseAll() {
 	for !p.eof() {
 		if p.peek() == ";" {
@@ -380,7 +353,7 @@ doneSpec:
 					}
 				}
 			} else if !hasBody {
-				p.out.Typedefs[name] = CType{IsFuncPtr: true}
+				p.out.Typedefs[name] = CType{Base: "void"}
 			}
 			return
 		}
@@ -565,8 +538,8 @@ func (p *cDeclParser) parseStructFields() []CField {
 				}
 			}
 			if p.peek() == "(" {
-				if fname, fp, ok := p.parseFuncPtrDeclarator(false, false); ok {
-					fields = append(fields, CField{Name: fname, Type: fp})
+				if fname, fpType, ok := p.parseFuncPtrDeclarator(false); ok && fname != "" {
+					fields = append(fields, CField{Name: fname, Type: fpType})
 				} else {
 					p.skipBalanced("(", ")")
 					p.skipBalanced("(", ")")
@@ -706,7 +679,13 @@ func (p *cDeclParser) parseParamList() ([]CParam, bool) {
 		}
 		pname := ""
 		if p.peek() == "(" {
-			pname, pt = p.parseParamFuncPtr()
+			if fnParam, fpType, ok := p.parseFuncPtrDeclarator(true); ok {
+				pname, pt = fnParam, fpType
+			} else {
+				p.skipBalanced("(", ")")
+				p.skipBalanced("(", ")")
+				pt = CType{IsFuncPtr: true}
+			}
 		} else if !p.eof() && p.peek() != "," && p.peek() != ")" && isCIdentStart(p.peek()[0]) {
 			pname = p.next()
 		}
@@ -729,17 +708,4 @@ func (p *cDeclParser) parseParamList() ([]CParam, bool) {
 		p.next()
 	}
 	return params, variadic
-}
-
-func (p *cDeclParser) skipToSync() {
-	for !p.eof() {
-		switch p.next() {
-		case ";":
-			return
-		case "{":
-			p.pos--
-			p.skipBalanced("{", "}")
-			return
-		}
-	}
 }

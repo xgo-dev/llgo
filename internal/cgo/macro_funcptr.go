@@ -28,131 +28,6 @@ type MacroTypeProber interface {
 	ProbeMacroTypes(ctx context.Context, req HeaderProbeRequest, macros []string) (map[string]CType, error)
 }
 
-func isFuncPtrCallConvToken(tok string) bool {
-	switch tok {
-	case "__cdecl", "_cdecl", "__stdcall", "_stdcall",
-		"__fastcall", "_fastcall", "__thiscall", "__vectorcall",
-		"WINAPI", "APIENTRY", "CALLBACK":
-		return true
-	}
-	return false
-}
-
-// parseFuncPtrDeclarator parses a C function-pointer declarator starting at `(`
-// such as `(*callback_t)(int)`, `(**cb_pp)(int)`, `(*cb_arr[4])(int)`, or an
-// unnamed parameter declarator `(*)(int)`. When allowUnnamed is false, a
-// declarator identifier is required.
-func (p *cDeclParser) parseFuncPtrDeclarator(allowUnnamed, isParam bool) (name string, ct CType, ok bool) {
-	if p.peek() != "(" {
-		return "", CType{}, false
-	}
-	save := p.pos
-	p.next() // '('
-
-	var ptrs int
-	for !p.eof() && p.peek() != ")" {
-		if p.peek() == "*" {
-			ptrs++
-			p.next()
-			continue
-		}
-		if isCTypeQualifier(p.peek()) || isFuncPtrCallConvToken(p.peek()) {
-			p.next()
-			continue
-		}
-		if p.peek() == "__attribute__" || p.peek() == "__attribute" || p.peek() == "__declspec" {
-			p.skipAttributes()
-			continue
-		}
-		break
-	}
-	if ptrs == 0 {
-		p.pos = save
-		return "", CType{}, false
-	}
-
-	if !p.eof() && p.peek() != ")" && p.peek() != "[" {
-		if !isCIdentStart(p.peek()[0]) {
-			p.pos = save
-			return "", CType{}, false
-		}
-		name = p.next()
-	}
-	if !allowUnnamed && name == "" {
-		p.pos = save
-		return "", CType{}, false
-	}
-
-	var dims []int64
-	var unresolved string
-	if p.peek() == "[" {
-		dims, unresolved = p.parseArrayDims(name, isParam)
-		if isParam {
-			dims = nil
-			ptrs++
-		}
-	}
-	p.skipAttributes()
-	if p.peek() != ")" {
-		p.pos = save
-		return "", CType{}, false
-	}
-	p.next() // ')'
-	if p.peek() != "(" {
-		p.pos = save
-		return "", CType{}, false
-	}
-	p.skipBalanced("(", ")")
-	p.skipAttributes()
-
-	return name, CType{
-		IsFuncPtr:           true,
-		Pointer:             ptrs,
-		ArrayDims:           dims,
-		UnresolvedArrayExpr: unresolved,
-	}, true
-}
-
-// handleTopFuncPtrDecl handles a top-level function-pointer typedef or variable
-// declarator starting at `(`. It returns (matched, continueCommaList).
-func (p *cDeclParser) handleTopFuncPtrDecl(isTypedef, isExtern bool) (bool, bool) {
-	name, fp, ok := p.parseFuncPtrDeclarator(false, false)
-	if !ok {
-		return false, false
-	}
-	if isTypedef {
-		p.out.Typedefs[name] = fp
-	} else {
-		if p.peek() == "=" {
-			p.out.HasNonTrivialCode = true
-			for !p.eof() && p.peek() != "," && p.peek() != ";" {
-				p.next()
-			}
-		}
-		if !isExtern {
-			p.out.HasNonTrivialCode = true
-		}
-		p.out.Vars[name] = &CVarDecl{Name: name, Type: fp, IsExtern: isExtern}
-	}
-	if p.peek() == "," {
-		p.next()
-		return true, true
-	}
-	if p.peek() == ";" {
-		p.next()
-	}
-	return true, false
-}
-
-func (p *cDeclParser) parseParamFuncPtr() (string, CType) {
-	if name, fp, ok := p.parseFuncPtrDeclarator(true, true); ok {
-		return name, fp
-	}
-	p.skipBalanced("(", ")")
-	p.skipBalanced("(", ")")
-	return "", CType{IsFuncPtr: true, Pointer: 1}
-}
-
 // parseCTypeString parses a standalone C type string (for example a Clang
 // desugaredQualType such as "int *", "const struct Foo *", "int (*)(int)", or
 // "int[4]") into a CType.
@@ -177,7 +52,7 @@ func parseCTypeString(typeStr string) (CType, bool) {
 		}
 	}
 	if p.peek() == "(" {
-		if _, fp, fpOK := p.parseFuncPtrDeclarator(true, false); fpOK {
+		if _, fp, fpOK := p.parseFuncPtrDeclarator(true); fpOK {
 			return fp, true
 		}
 	}
@@ -328,7 +203,7 @@ func inferObjectMacroType(expr string, p *PreambleDecls, depth int) (CType, bool
 			return ct, true
 		}
 		if _, ok := p.Funcs[inner]; ok {
-			return CType{IsFuncPtr: true, Pointer: 1}, true
+			return CType{IsFuncPtr: true}, true
 		}
 	}
 	if v, ok := p.Vars[s]; ok {
@@ -340,7 +215,7 @@ func inferObjectMacroType(expr string, p *PreambleDecls, depth int) (CType, bool
 		return ct, true
 	}
 	if _, ok := p.Funcs[s]; ok {
-		return CType{IsFuncPtr: true, Pointer: 1}, true
+		return CType{IsFuncPtr: true}, true
 	}
 	if next, ok := p.ObjectMacros[s]; ok {
 		return inferObjectMacroType(next, p, depth+1)
@@ -478,12 +353,10 @@ func isResolvedBeforeMacro(name string, pa *PackageAnalysis, spec *target.Spec) 
 	return false
 }
 
-// appendMacroAndFuncPtrCompanionC appends companion C definitions for C
-// function-pointer value references (`_llgo_cgo_fp_<name>`) and non-constant
-// object-like C macro getters (`_llgo_cgo_macro_<name>`) without modifying
-// export.go.
-func appendMacroAndFuncPtrCompanionC(base []byte, pa *PackageAnalysis, hasExportHeader bool) []byte {
-	if pa == nil || (len(pa.FuncPtrs) == 0 && len(pa.Macros) == 0) {
+// appendMacroCompanionC appends companion C getter definitions for referenced
+// non-constant object-like C macros (`_llgo_cgo_macro_<name>`).
+func appendMacroCompanionC(base []byte, pa *PackageAnalysis, hasExportHeader bool) []byte {
+	if pa == nil || len(pa.Macros) == 0 {
 		return base
 	}
 	var b strings.Builder
@@ -509,22 +382,11 @@ func appendMacroAndFuncPtrCompanionC(base []byte, pa *PackageAnalysis, hasExport
 			b.WriteByte('\n')
 		}
 		// emitCompanionCSource omits RawPreamble when HasNonTrivialCode is false
-		// (e.g. export-only header + #define macros or extern declarations).
+		// (e.g. export-only header + #define macros).
 		if pa.Preamble != nil && !pa.Preamble.HasNonTrivialCode && pa.Preamble.RawPreamble != "" {
 			b.WriteString(pa.Preamble.RawPreamble)
 			b.WriteString("\n\n")
 		}
-	}
-
-	if len(pa.FuncPtrs) > 0 {
-		b.WriteString("#include <stdint.h>\n")
-		for _, name := range slices.Sorted(maps.Keys(pa.FuncPtrs)) {
-			if pa.Preamble != nil && pa.Preamble.Funcs[name] == nil && len(pa.Preamble.Includes) == 0 {
-				fmt.Fprintf(&b, "extern void %s(void);\n", name)
-			}
-			fmt.Fprintf(&b, "void *const _llgo_cgo_fp_%s = (void *)(uintptr_t)%s;\n", name, name)
-		}
-		b.WriteByte('\n')
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(pa.Macros)) {

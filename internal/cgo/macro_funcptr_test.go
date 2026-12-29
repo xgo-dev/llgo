@@ -129,33 +129,20 @@ func run() C.int {
 	}
 	gotypes := string(res.GeneratedGoFile.Content)
 	for _, want := range []string{
-		"//llgo:link _Cfpvar_fp_GoCallback C._llgo_cgo_fp_GoCallback",
-		"var _Cfpvar_fp_GoCallback *[0]byte",
-		"//llgo:link _Cfpvar_fp_c_callback C._llgo_cgo_fp_c_callback",
-		"var _Cfpvar_fp_c_callback *[0]byte",
-		"//llgo:link _Cfpvar_fp_local_cb C._llgo_cgo_fp_local_cb",
-		"var _Cfpvar_fp_local_cb *[0]byte",
+		"type _Cfp_t_GoCallback func(",
+		"var _Cfpvar_fp_GoCallback = func() *[0]byte",
+		"type _Cfp_t_c_callback func(",
+		"var _Cfpvar_fp_c_callback = func() *[0]byte",
+		"type _Cfp_t_local_cb func(",
+		"var _Cfpvar_fp_local_cb = func() *[0]byte",
 		"func _Cfunc_local_cb(",
 	} {
 		if !strings.Contains(gotypes, want) {
 			t.Errorf("gotypes missing %q:\n%s", want, gotypes)
 		}
 	}
-	if strings.Contains(gotypes, "func _Cfunc_GoCallback(") {
-		t.Errorf("value-only C.GoCallback should not emit _Cfunc_GoCallback:\n%s", gotypes)
-	}
 	if res.CompanionCSource == nil {
 		t.Fatal("expected CompanionCSource")
-	}
-	csrc := string(res.CompanionCSource.Content)
-	for _, want := range []string{
-		"void *const _llgo_cgo_fp_GoCallback = (void *)(uintptr_t)GoCallback;",
-		"void *const _llgo_cgo_fp_c_callback = (void *)(uintptr_t)c_callback;",
-		"void *const _llgo_cgo_fp_local_cb = (void *)(uintptr_t)local_cb;",
-	} {
-		if !strings.Contains(csrc, want) {
-			t.Errorf("companion C missing %q:\n%s", want, csrc)
-		}
 	}
 }
 
@@ -256,7 +243,7 @@ static int arr[4] = { 1, 2, 3, 4 };
 	if ct := got["WRAPPED_PTR"]; ct.Base != "wrapped_t" || ct.Pointer != 1 {
 		t.Errorf("WRAPPED_PTR = %+v, want wrapped_t *", ct)
 	}
-	if ct := got["CB_MACRO"]; !ct.IsFuncPtr || ct.Pointer != 1 {
+	if ct := got["CB_MACRO"]; !ct.IsFuncPtr || ct.Pointer != 0 {
 		t.Errorf("CB_MACRO = %+v, want func ptr", ct)
 	}
 	if ct := got["ARR_MACRO"]; ct.Base != "int" || ct.Pointer != 1 || len(ct.ArrayDims) != 0 {

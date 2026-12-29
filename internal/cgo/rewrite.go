@@ -152,7 +152,7 @@ func Process(ctx context.Context, files []*parser.ParsedFile, opts Options) (*Re
 		res.ExportHeader = &GeneratedFile{Filename: "_cgo_export.h", Content: emitExportHeader(opts.Target, analysis)}
 	}
 	cSrc := emitCompanionCSource(analysis, res.ExportHeader != nil)
-	cSrc = appendMacroAndFuncPtrCompanionC(cSrc, analysis, res.ExportHeader != nil)
+	cSrc = appendMacroCompanionC(cSrc, analysis, res.ExportHeader != nil)
 	if len(cSrc) > 0 {
 		res.CompanionCSource = &GeneratedFile{Filename: "_llgo_cgo_preamble.c", Content: cSrc}
 	}
@@ -360,7 +360,6 @@ func rewriteCSymbol(name string, pos token.Pos, inCall bool, arity int, pa *Pack
 		if arity == 2 || (arity == 1 && fn.IsVoid) {
 			return id("_Cfunc_" + name + "_errno")
 		}
-		return id("_Cfunc_" + name)
 	}
 	return id("_Cfunc_" + name)
 }

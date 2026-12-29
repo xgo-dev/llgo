@@ -62,22 +62,21 @@ type ExportFunc struct {
 
 // PackageAnalysis holds Stage 1.5 analysis of a package's CGo usage.
 type PackageAnalysis struct {
-	Mode        Mode
-	DataModel   DataModel
-	Target      *target.Spec
-	Preamble    *PreambleDecls
-	Refs        []CRef
-	Exports     []ExportFunc
-	Helpers     map[string]bool
-	Funcs       map[string]*CFuncDecl
-	CalledFuncs map[string]bool
-	FuncPtrs    map[string]*CFuncDecl
-	ErrnoFuncs  map[string]bool
-	Vars        map[string]*CVarDecl
-	Types       map[string]CRefKind
-	Consts      map[string]*CConstDecl
-	Macros      map[string]*CMacroDecl
-	Sizeofs     map[string]string
+	Mode       Mode
+	DataModel  DataModel
+	Target     *target.Spec
+	Preamble   *PreambleDecls
+	Refs       []CRef
+	Exports    []ExportFunc
+	Helpers    map[string]bool
+	Funcs      map[string]*CFuncDecl
+	FuncPtrs   map[string]bool
+	ErrnoFuncs map[string]bool
+	Vars       map[string]*CVarDecl
+	Types      map[string]CRefKind
+	Consts     map[string]*CConstDecl
+	Macros     map[string]*CMacroDecl
+	Sizeofs    map[string]string
 }
 
 type AnalyzeOptions struct {
@@ -94,8 +93,7 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 	pa := &PackageAnalysis{
 		Mode: Classify(files), DataModel: DataModelForTarget(opts.Target), Target: opts.Target,
 		Preamble: newPreambleDecls(), Helpers: make(map[string]bool),
-		Funcs: make(map[string]*CFuncDecl), CalledFuncs: make(map[string]bool),
-		FuncPtrs: make(map[string]*CFuncDecl), ErrnoFuncs: make(map[string]bool),
+		Funcs: make(map[string]*CFuncDecl), FuncPtrs: make(map[string]bool), ErrnoFuncs: make(map[string]bool),
 		Vars: make(map[string]*CVarDecl), Types: make(map[string]CRefKind),
 		Consts: make(map[string]*CConstDecl), Macros: make(map[string]*CMacroDecl),
 		Sizeofs: make(map[string]string),
@@ -322,16 +320,14 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 func registerFuncRef(ref *CRef, fn *CFuncDecl, pa *PackageAnalysis, emitted, reportedArr map[string]bool, span diag.Span, bag *diag.Bag) {
 	ref.Kind = CRefFunc
 	pa.Funcs[ref.Name] = fn
-	if !ref.InCall {
-		pa.FuncPtrs[ref.Name] = fn
-		return
-	}
-	pa.CalledFuncs[ref.Name] = true
 	if !fn.IsVoid {
 		ensureCTypeEmitted(fn.Return, pa, emitted, reportedArr, span, bag)
 	}
 	for _, p := range fn.Params {
 		ensureCTypeEmitted(p.Type, pa, emitted, reportedArr, span, bag)
+	}
+	if !ref.InCall {
+		pa.FuncPtrs[ref.Name] = true
 	}
 	if fn.IsVoid && ref.InSingleAssign {
 		ref.UsesErrno = true

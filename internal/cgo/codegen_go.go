@@ -71,12 +71,6 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 		bindings = append(bindings, LinkBinding{LocalSym: localSym, CSym: name, IsVar: true})
 	}
 
-	for _, name := range slices.Sorted(maps.Keys(pa.FuncPtrs)) {
-		localSym := "_Cfpvar_fp_" + name
-		cSym := "_llgo_cgo_fp_" + name
-		fmt.Fprintf(&body, "//llgo:link %s C.%s\nvar %s *[0]byte\n\n", localSym, cSym, localSym)
-		bindings = append(bindings, LinkBinding{LocalSym: localSym, CSym: cSym, IsVar: true})
-	}
 	for _, name := range slices.Sorted(maps.Keys(pa.Macros)) {
 		m := pa.Macros[name]
 		localSym := "_Cmacro_" + name
@@ -90,12 +84,6 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(pa.Funcs)) {
-		if len(pa.CalledFuncs) > 0 && !pa.CalledFuncs[name] {
-			continue
-		}
-		if len(pa.CalledFuncs) == 0 && pa.FuncPtrs[name] != nil {
-			continue
-		}
 		fn := pa.Funcs[name]
 		localSym, cSym := "_Cfunc_"+name, name
 		if fn.IsStatic && fn.HasBody {
@@ -141,6 +129,13 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 			AllowlistedNonBlocking: allowNB, InferredNonBlocking: inferredNB,
 			NoCFence: noCF, UsesErrno: usesErrno, Variadic: fn.Variadic,
 		})
+		if pa.FuncPtrs[name] {
+			needUnsafe = true
+			fpType := "_Cfp_t_" + name
+			fmt.Fprintf(&body, "//llgo:cdecl\ntype %s func(%s)%s\n\n", fpType, paramsSig, retGo)
+			fmt.Fprintf(&body, "var _Cfpvar_fp_%s = func() *[0]byte {\n\tvar fn %s = %s\n\treturn (*[0]byte)(*(*unsafe.Pointer)(unsafe.Pointer(&fn)))\n}()\n\n",
+				name, fpType, localSym)
+		}
 	}
 
 	if len(pa.ErrnoFuncs) > 0 {
@@ -316,7 +311,7 @@ func cTypeSizeAlign(ct CType, spec *target.Spec, p *PreambleDecls, visiting map[
 			i64Align = a
 		}
 	}
-	if cur.Pointer > 0 {
+	if cur.Pointer > 0 || cur.IsFuncPtr {
 		return ptrSize, min(ptrSize, i64Align)
 	}
 

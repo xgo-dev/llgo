@@ -293,16 +293,17 @@ func canonicalizeCBaseType(base string) string {
 func resolveTypedefChain(ct CType, typedefs map[string]CType) CType {
 	cur := ct
 	cur.ArrayDims = slices.Clone(ct.ArrayDims)
-	for depth := 0; depth < 8 && !cur.IsStruct && !cur.IsUnion && !cur.IsEnum; depth++ {
+	for depth := 0; depth < 8 && !cur.IsStruct && !cur.IsUnion && !cur.IsEnum && !cur.IsFuncPtr; depth++ {
+		if _, isPrim := PrimitiveGoType(cur.Base, nil); isPrim {
+			break
+		}
 		td, ok := typedefs[cur.Base]
 		if !ok {
 			break
 		}
 		cur.Base, cur.Pointer = td.Base, cur.Pointer+td.Pointer
 		cur.IsStruct, cur.IsUnion, cur.IsEnum, cur.Tag = td.IsStruct, td.IsUnion, td.IsEnum, td.Tag
-		if td.IsFuncPtr {
-			cur.IsFuncPtr = true
-		}
+		cur.IsFuncPtr = cur.IsFuncPtr || td.IsFuncPtr
 		if len(td.ArrayDims) > 0 {
 			cur.ArrayDims = append(cur.ArrayDims, td.ArrayDims...)
 		}
@@ -338,7 +339,7 @@ func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
 	cur := resolveTypedefChain(ct, typedefs)
 	dimPrefix := formatArrayDimsPrefix(cur.ArrayDims)
 	if cur.IsFuncPtr {
-		return dimPrefix + strings.Repeat("*", cur.Pointer) + "[0]byte"
+		return dimPrefix + strings.Repeat("*", cur.Pointer) + "*[0]byte"
 	}
 	if cur.Base == "void" && cur.Pointer >= 1 {
 		return dimPrefix + strings.Repeat("*", cur.Pointer-1) + "unsafe.Pointer"
@@ -372,6 +373,9 @@ func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
 
 // CString formats a CType back into C syntax for header/wrapper generation.
 func (ct CType) CString() string {
+	if ct.IsFuncPtr {
+		return "void " + strings.Repeat("*", ct.Pointer+1)
+	}
 	var b strings.Builder
 	if ct.IsConst && ct.Pointer > 0 {
 		b.WriteString("const ")
@@ -386,8 +390,6 @@ func (ct CType) CString() string {
 	case ct.IsEnum:
 		b.WriteString("enum ")
 		b.WriteString(ct.Tag)
-	case ct.IsFuncPtr && ct.Base == "":
-		b.WriteString("void")
 	default:
 		b.WriteString(ct.Base)
 	}
