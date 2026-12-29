@@ -159,13 +159,12 @@ func (s *SuspendSite) NeedsLoopSplit() bool { return s.inLoop }
 // FrameSlot is one colored, interference-merged slot in a stackless coroutine frame.
 // All GC pointer slots are packed first to minimize PtrData and PtrBitmap size.
 type FrameSlot struct {
-	Offset    int64
-	Size      int64
-	Align     int64
-	Type      goir.Type
-	hasPtr    bool
-	Values    []ssa.ValueID // Non-overlapping SSA values colored into this slot
-	DWARFName string        // Debug slot label (currently deterministic SSA placeholder paramN/vN of Values[0] until GoIR carries source local names)
+	Offset int64
+	Size   int64
+	Align  int64
+	Type   goir.Type
+	hasPtr bool
+	Values []ssa.ValueID // Non-overlapping SSA values colored into this slot
 }
 
 func (s *FrameSlot) HasPointers() bool { return s.hasPtr }
@@ -198,7 +197,6 @@ type FrameLayout struct {
 	linearSlotFallback bool
 	hasDStackAnchor    bool
 	dstackAnchorOffset int64
-	dstackOwnsFrame    bool
 }
 
 // NewFrameLayout initializes a FrameLayout anchored to the target's Go word storage
@@ -318,7 +316,6 @@ func (fl *FrameLayout) toGoIRMeta(origSym string) goir.CoroFrameMeta {
 		NumSites:           len(fl.Sites),
 		HasDStackAnchor:    fl.hasDStackAnchor,
 		DStackAnchorOffset: fl.dstackAnchorOffset,
-		DStackOwnsFrame:    fl.dstackOwnsFrame,
 	}
 }
 

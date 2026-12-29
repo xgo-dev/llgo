@@ -448,52 +448,192 @@ func cloneInstruction(
 	return newV.ID(), nextMem, nil
 }
 
-func translateTerminator(
-	ob goir.Block,
-	targetOf []ssa.BlockID,
-	mapVal func(ssa.ValueID) (ssa.ValueID, error),
-) (goir.BlockSpec, error) {
-	switch ob.Kind() {
-	case goir.BlockPlain:
-		return goir.Plain(targetOf[ob.Succ(0)]), nil
-	case goir.BlockIf:
-		cond, err := mapVal(ob.Control(0))
-		if err != nil {
-			return goir.BlockSpec{}, err
-		}
-		return goir.If(cond, targetOf[ob.Succ(0)], targetOf[ob.Succ(1)]), nil
-	case goir.BlockSwitch:
-		tag, err := mapVal(ob.Control(0))
-		if err != nil {
-			return goir.BlockSpec{}, err
-		}
-		cases := make([]goir.SwitchCase, ob.NumSwitchCases())
-		for i := range cases {
-			cases[i] = goir.SwitchCase{
-				Value:  ob.SwitchCase(i),
-				Target: targetOf[ob.Succ(1+i)],
+// coroCFGRewriter wraps goir.CFGRewriter with coro's shared RPO rewrite
+// conventions: single-predecessor Phi folding, synthetic multi-predecessor
+// memory Phis, and error-checked SSA operand lookup.
+type coroCFGRewriter struct {
+	work         *goir.Package
+	rw           *goir.CFGRewriter
+	memTID       goir.TypeID
+	reachPredCnt []int
+	singlePred   []goir.WiredPredEdge
+	exitMem      []ssa.ValueID
+	memPhiOf     []ssa.ValueID
+	lookupFn     func(ssa.ValueID) (ssa.ValueID, error)
+	err          error
+}
+
+func newCoroCFGRewriter(work *goir.Package, fn goir.Func, rpo []ssa.BlockID) *coroCFGRewriter {
+	rw := goir.NewCFGRewriter(work, fn, rpo)
+	nBlocks := fn.NumBlocks()
+	reachPredCnt := make([]int, nBlocks)
+	singlePred := make([]goir.WiredPredEdge, nBlocks)
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for pi := range b.NumPreds() {
+			p := b.PredEdge(pi).Block()
+			if rw.Reachable(p) {
+				reachPredCnt[bid]++
+				singlePred[bid] = goir.WiredPredEdge{PredIdx: pi, SrcOldBlk: p}
 			}
 		}
-		return goir.Switch(tag, targetOf[ob.Succ(0)], cases...), nil
-	case goir.BlockRet:
-		rets := make([]ssa.ValueID, ob.NumControls())
-		for i := range rets {
-			v, err := mapVal(ob.Control(i))
-			if err != nil {
-				return goir.BlockSpec{}, err
-			}
-			rets[i] = v
-		}
-		return goir.Ret(rets...), nil
-	case goir.BlockExit:
-		payload, err := mapVal(ob.Control(0))
-		if err != nil {
-			return goir.BlockSpec{}, err
-		}
-		return goir.Exit(payload), nil
-	case goir.BlockUnreachable:
-		return goir.Unreachable(), nil
-	default:
-		return goir.BlockSpec{}, fmt.Errorf("coro: unsupported block kind %s in %s", ob.Kind(), ob)
 	}
+	return &coroCFGRewriter{
+		work:         work,
+		rw:           rw,
+		memTID:       work.MemType(),
+		reachPredCnt: reachPredCnt,
+		singlePred:   singlePred,
+		exitMem:      make([]ssa.ValueID, nBlocks),
+		memPhiOf:     make([]ssa.ValueID, nBlocks),
+	}
+}
+
+func (c *coroCFGRewriter) fb() *goir.FuncBuilder { return c.rw.Builder() }
+
+func (c *coroCFGRewriter) mapVal(oldID, newID ssa.ValueID) { c.rw.MapValue(oldID, newID) }
+
+func (c *coroCFGRewriter) lookup(old ssa.ValueID) (ssa.ValueID, error) {
+	if c.lookupFn != nil {
+		return c.lookupFn(old)
+	}
+	if old == ssa.NoValue {
+		return ssa.NoValue, nil
+	}
+	if v := c.rw.Lookup(old); v != ssa.NoValue {
+		return v, nil
+	}
+	return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for %s", c.rw.Src().Sym(), old)
+}
+
+func (c *coroCFGRewriter) beginBlock(origB ssa.BlockID, phiLive func(ssa.ValueID) bool) (ssa.BlockID, ssa.ValueID, error) {
+	fn := c.rw.Src()
+	fb := c.rw.Builder()
+	ob := fn.Block(origB)
+	curBlk := c.rw.Block(origB)
+	if origB == 0 {
+		curMem := fb.InitMem()
+		for pos := range ob.NumValues() {
+			vid := ob.ValueID(pos)
+			v := fn.Value(vid)
+			switch v.Op() {
+			case goir.OpInitMem:
+				c.rw.MapValue(vid, curMem)
+			case goir.OpParam:
+				c.rw.MapValue(vid, fb.Param(int(v.AuxInt())))
+			}
+		}
+		return curBlk, curMem, nil
+	}
+	if c.reachPredCnt[origB] == 1 {
+		p := c.singlePred[origB]
+		curMem := c.exitMem[p.SrcOldBlk]
+		for pos := range ob.NumValues() {
+			vid := ob.ValueID(pos)
+			v := fn.Value(vid)
+			if v.Op() != goir.OpPhi {
+				break
+			}
+			if v.IsMemory() {
+				c.rw.MapValue(vid, curMem)
+			} else if phiLive == nil || phiLive(vid) {
+				mv, err := c.lookup(v.ArgID(p.PredIdx))
+				if err != nil {
+					return curBlk, ssa.NoValue, err
+				}
+				c.rw.MapValue(vid, mv)
+			}
+		}
+		return curBlk, curMem, nil
+	}
+	wp := c.rw.WiredPreds(origB)
+	memArgs := make([]ssa.ValueID, len(wp))
+	for i, ref := range wp {
+		memArgs[i] = c.exitMem[ref.SrcOldBlk]
+	}
+	mPhi := fb.AddPhi(curBlk, c.memTID, memArgs...)
+	c.memPhiOf[origB] = mPhi
+	for pos := range ob.NumValues() {
+		vid := ob.ValueID(pos)
+		v := fn.Value(vid)
+		if v.Op() != goir.OpPhi {
+			break
+		}
+		if v.IsMemory() {
+			c.rw.MapValue(vid, mPhi)
+			continue
+		}
+		if phiLive != nil && !phiLive(vid) {
+			continue
+		}
+		args := make([]ssa.ValueID, len(wp))
+		for i, ref := range wp {
+			mv, err := c.lookup(v.ArgID(ref.PredIdx))
+			if err != nil {
+				return curBlk, ssa.NoValue, err
+			}
+			args[i] = mv
+		}
+		newPhi := fb.AddPhi(curBlk, v.TypeID(), args...)
+		c.rw.MapValue(vid, newPhi)
+		c.rw.RecordPhi(origB, vid, newPhi)
+	}
+	return curBlk, mPhi, nil
+}
+
+func (c *coroCFGRewriter) clone(
+	blk ssa.BlockID,
+	v goir.Value,
+	curMem ssa.ValueID,
+	promoteAlloc bool,
+	mapArg func(ssa.ValueID) (ssa.ValueID, error),
+) (ssa.ValueID, ssa.ValueID, error) {
+	if mapArg == nil {
+		mapArg = c.lookup
+	}
+	newID, nextMem, err := cloneInstruction(c.work, c.rw.Builder(), blk, v, curMem, promoteAlloc, mapArg)
+	if err != nil {
+		return ssa.NoValue, ssa.NoValue, err
+	}
+	c.rw.MapValue(v.ID(), newID)
+	return newID, nextMem, nil
+}
+
+func (c *coroCFGRewriter) finishBlock(origB, exitBlk ssa.BlockID, curMem ssa.ValueID) error {
+	ob := c.rw.Src().Block(origB)
+	switch ob.Kind() {
+	case goir.BlockPlain, goir.BlockIf, goir.BlockSwitch, goir.BlockRet, goir.BlockExit, goir.BlockUnreachable:
+	default:
+		return fmt.Errorf("coro: unsupported block kind %s in %s", ob.Kind(), ob)
+	}
+	c.exitMem[origB] = curMem
+	c.err = nil
+	c.rw.WireTerminatorWith(origB, exitBlk, goir.TermWireOpts{
+		Lookup: func(old ssa.ValueID) ssa.ValueID {
+			v, err := c.lookup(old)
+			if err != nil && c.err == nil {
+				c.err = err
+			}
+			return v
+		},
+		ExtraEdgePhis: func(tgtOld ssa.BlockID, dst []goir.PhiIncoming) []goir.PhiIncoming {
+			if mPhi := c.memPhiOf[tgtOld]; mPhi != ssa.NoValue {
+				dst = append(dst, goir.PhiIncoming{Phi: mPhi, Value: curMem})
+			}
+			return dst
+		},
+	})
+	return c.err
+}
+
+func (c *coroCFGRewriter) finish(customRemap func(ssa.ValueID) ssa.ValueID) {
+	if customRemap == nil {
+		c.rw.Finish(c.work, nil, "")
+		return
+	}
+	fn := c.rw.Src()
+	fb := c.rw.Builder()
+	fn.RemapResultSlots(fb, customRemap)
+	fn.RemapVars(fb, customRemap)
+	c.work.ReplaceFunc(fb)
 }

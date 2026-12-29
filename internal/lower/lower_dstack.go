@@ -31,7 +31,7 @@ func (fl *funcLowerer) initDStackEntry(b0 ssa.BlockID, rpo []ssa.BlockID) {
 	} else if fl.singleBodyFrameGo != ssa.NoValue {
 		meta, hasOwnerMeta = fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym())
 	}
-	ownsFromMeta := hasOwnerMeta && meta.HasDStackAnchor && meta.DStackOwnsFrame && meta.DStackAnchorOffset >= meta.HeaderBytes
+	ownsFromMeta := hasOwnerMeta && meta.HasDStackAnchor && meta.DStackAnchorOffset >= meta.HeaderBytes
 	if !hasPush && !ownsFromMeta {
 		return
 	}

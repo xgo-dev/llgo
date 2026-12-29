@@ -1,8 +1,6 @@
 package coro
 
 import (
-	"fmt"
-
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -43,18 +41,118 @@ func phiOrSingle(fb *goir.FuncBuilder, blk ssa.BlockID, tid goir.TypeID, vals []
 	return fb.AddPhi(blk, tid, vals...)
 }
 
-// sharedSuspCollector merges K >= 2 cold suspend blocks in pkg.F into ONE
-// shared bCommon block. When fullMerge is true (narrow/medium frames with >= 3
-// sites), OpCoroAllocFrame and all frame spills are hoisted into bCommon; when
-// fullMerge is false (wide frames with >= 2 sites), each edge allocates its
-// frame and spills its live values before jumping to ONE shared header+publish
-// +suspend+return epilogue in bCommon.
-type sharedSuspCollector struct {
+func emitFrameHeaderResumeAndFlags(
+	fb *goir.FuncBuilder,
+	blk ssa.BlockID,
+	m, framePtr ssa.ValueID,
+	stateVal ssa.ValueID,
+	stateID int32,
+	emitState bool,
+	symResume goir.SymID,
+	fn goir.Func,
+	plan *funcPlan,
+	h *coroHelpers,
+) ssa.ValueID {
+	b := fb.Block(blk)
+	resumeFnAddr := b.AddOp(goir.OpFuncAddr, h.resumeSigTID, ssa.NoValue, 0, symResume, 0)
+	resumePC := b.AddOp(goir.OpConvert, h.uintptrTID, ssa.NoValue, 0, 0, h.uintptrTID, resumeFnAddr.ID())
+	resumeField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, framePtr)
+	_, mResume := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, resumeField.ID(), resumePC.ID())
+	m = mResume.ID()
+	if emitState {
+		if stateVal == ssa.NoValue {
+			stateVal = fb.AddConstInt(blk, h.i32TID, int64(stateID))
+		}
+		stateField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.i32TID), ssa.NoValue, 2, 0, 0, framePtr)
+		_, mState := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, stateField.ID(), stateVal)
+		m = mState.ID()
+	}
+	if frameFlags := computeInitialFrameFlags(fn, plan, h); frameFlags != 0 {
+		flagsConst := fb.AddConstInt(blk, h.u32TID, int64(frameFlags))
+		flagsField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.u32TID), ssa.NoValue, 3, 0, 0, framePtr)
+		_, mFlags := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, flagsField.ID(), flagsConst)
+		m = mFlags.ID()
+	}
+	return m
+}
+
+func emitPublishAndSuspend(
+	fb *goir.FuncBuilder,
+	blk ssa.BlockID,
+	m, framePtr, suspSlot ssa.ValueID,
+	stateID int64,
+	sig goir.Type,
+	h *coroHelpers,
+) {
+	cb := fb.Block(blk)
+	frameRaw := cb.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, framePtr).ID()
+	_, mPub := cb.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, suspSlot, frameRaw)
+	_, _ = cb.AddMemOp(goir.OpCoroSuspend, mPub.ID(), stateID, 0, 0, nil, frameRaw)
+	emitUndefRet(fb, blk, sig)
+}
+
+func emitDeferStatePromote(
+	fb *goir.FuncBuilder,
+	blk ssa.BlockID,
+	curMem, framePtr, deferStVal ssa.ValueID,
+	stTID, stPtrTID goir.TypeID,
+	dsSlot int,
+	slotTIDs []goir.TypeID,
+	plan *funcPlan,
+	h *coroHelpers,
+	storeToSlot bool,
+) (heapSt, nextMem ssa.ValueID) {
+	stSz := h.pkg.Type(stTID).Size()
+	pb := fb.Block(blk)
+	if plan.deferStateInline {
+		dstPtr := pb.AddOp(goir.OpFieldAddr, stPtrTID, ssa.NoValue, int64(4+dsSlot), 0, 0, framePtr).ID()
+		_, mCopy := pb.AddMemOp(goir.OpMemCopy, curMem, stSz, 0, 0, nil, dstPtr, deferStVal)
+		return ssa.NoValue, mCopy.ID()
+	}
+	heapRes, mHeap := pb.AddMemOp(goir.OpHeapAlloc, curMem, 0, 0, stTID, []goir.TypeID{stPtrTID})
+	if stTID != 0 && !h.pkg.Type(stTID).HasPointers() {
+		heapRes[0].Arg(0).AddFlags(goir.FlagNoScan)
+	}
+	heapSt = heapRes[0].ID()
+	_, mCopy := pb.AddMemOp(goir.OpMemCopy, mHeap.ID(), stSz, 0, 0, nil, heapSt, deferStVal)
+	nextMem = mCopy.ID()
+	if storeToSlot {
+		nextMem = emitStoreSlot(h, fb, blk, nextMem, framePtr, dsSlot, slotTIDs[dsSlot], heapSt, plan.slotCast[dsSlot])
+	}
+	return heapSt, nextMem
+}
+
+func emitCondDeferStatePromote(
+	fb *goir.FuncBuilder,
+	curBlk ssa.BlockID,
+	curMem, framePtr, deferStVal ssa.ValueID,
+	allLive bool,
+	stTID, stPtrTID goir.TypeID,
+	dsSlot int,
+	slotTIDs []goir.TypeID,
+	plan *funcPlan,
+	h *coroHelpers,
+) (ssa.BlockID, ssa.ValueID) {
+	if allLive {
+		_, m := emitDeferStatePromote(fb, curBlk, curMem, framePtr, deferStVal, stTID, stPtrTID, dsSlot, slotTIDs, plan, h, true)
+		return curBlk, m
+	}
+	nilSt := fb.AddConstNil(curBlk, stPtrTID)
+	hasDS := fb.Block(curBlk).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, deferStVal, nilSt).ID()
+	bPromo := fb.AddBlock()
+	bAfter := fb.AddBlock()
+	fb.SetBlock(curBlk, goir.If(hasDS, bPromo, bAfter))
+	_, mPromo := emitDeferStatePromote(fb, bPromo, curMem, framePtr, deferStVal, stTID, stPtrTID, dsSlot, slotTIDs, plan, h, true)
+	fb.SetBlock(bPromo, goir.Plain(bAfter))
+	return bAfter, fb.AddPhi(bAfter, h.memTID, curMem, mPromo)
+}
+
+// coldSuspendMergeState holds the shared cold-suspend Phi collector state used
+// by both sharedSuspCollector (dual-body) and singleBodySaveCollector (single-body).
+type coldSuspendMergeState struct {
 	bCommon           ssa.BlockID
 	fullMerge         bool
 	inMem             []ssa.ValueID
-	inFramePtr        []ssa.ValueID
-	inSuspSlot        []ssa.ValueID
 	inChild           []ssa.ValueID
 	inState           []ssa.ValueID
 	deferStateSlot    int
@@ -66,9 +164,8 @@ type sharedSuspCollector struct {
 	slotInVals        [][]ssa.ValueID
 }
 
-func newSharedSuspCollector(fb *goir.FuncBuilder, fn goir.Func, plan *funcPlan, fullMerge bool) *sharedSuspCollector {
-	nSlots := len(plan.layout.Slots)
-	c := &sharedSuspCollector{
+func initColdSuspendMergeState(fb *goir.FuncBuilder, fn goir.Func, plan *funcPlan, fullMerge bool) coldSuspendMergeState {
+	m := coldSuspendMergeState{
 		bCommon:           fb.AddBlock(),
 		fullMerge:         fullMerge,
 		deferStateSlot:    -1,
@@ -76,15 +173,101 @@ func newSharedSuspCollector(fb *goir.FuncBuilder, fn goir.Func, plan *funcPlan, 
 		deferStateAllLive: true,
 	}
 	if fullMerge {
-		c.slotInVals = make([][]ssa.ValueID, nSlots)
+		m.slotInVals = make([][]ssa.ValueID, len(plan.layout.Slots))
 	}
 	if plan.deferStateVal != ssa.NoValue {
 		if dsSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
-			c.deferStateSlot = dsSlot
-			c.deferStatePtrTID = fn.Value(plan.deferStateVal).TypeID()
+			m.deferStateSlot = dsSlot
+			m.deferStatePtrTID = fn.Value(plan.deferStateVal).TypeID()
 		}
 	}
-	return c
+	return m
+}
+
+func (m *coldSuspendMergeState) addFullMergeEdge(
+	fb *goir.FuncBuilder,
+	bEdge ssa.BlockID,
+	curMem, childVal ssa.ValueID,
+	si int,
+	plan *funcPlan,
+	h *coroHelpers,
+	slotTIDs []goir.TypeID,
+	lookupVal func(ssa.ValueID) (ssa.ValueID, error),
+) error {
+	fl := plan.layout
+	site := &fl.Sites[si]
+	b := fb.Block(bEdge)
+
+	m.inMem = append(m.inMem, curMem)
+	m.inChild = append(m.inChild, childVal)
+	m.inState = append(m.inState, fb.AddConstInt(bEdge, h.i32TID, int64(site.StateID)))
+
+	nSlots := len(fl.Slots)
+	liveBySlot := make([]ssa.ValueID, nSlots)
+	for i := range liveBySlot {
+		liveBySlot[i] = ssa.NoValue
+	}
+	for _, origV := range site.LiveAcross {
+		liveBySlot[plan.valToSlot[origV]] = origV
+	}
+
+	if m.deferStateSlot >= 0 {
+		origDS := liveBySlot[m.deferStateSlot]
+		if origDS == m.deferStateOrigVal && origDS != ssa.NoValue {
+			dsVal, err := lookupVal(origDS)
+			if err != nil {
+				return err
+			}
+			m.inDeferState = append(m.inDeferState, dsVal)
+			m.deferStateAnyLive = true
+		} else {
+			m.inDeferState = append(m.inDeferState, fb.AddConstNil(bEdge, m.deferStatePtrTID))
+			m.deferStateAllLive = false
+		}
+	}
+
+	for slotIdx := range nSlots {
+		if slotIdx == m.deferStateSlot {
+			continue
+		}
+		origV := liveBySlot[slotIdx]
+		tid := slotTIDs[slotIdx]
+		if origV != ssa.NoValue {
+			v, err := lookupVal(origV)
+			if err != nil {
+				return err
+			}
+			if !fb.Value(v).Type().Identical(h.pkg.Type(tid)) {
+				v = b.AddOp(goir.OpConvert, tid, ssa.NoValue, 0, 0, tid, v).ID()
+			}
+			m.slotInVals[slotIdx] = append(m.slotInVals[slotIdx], v)
+		} else if fl.Slots[slotIdx].hasPtr {
+			m.slotInVals[slotIdx] = append(m.slotInVals[slotIdx], emitTypedZero(h.pkg, fb, bEdge, tid))
+		} else {
+			m.slotInVals[slotIdx] = append(m.slotInVals[slotIdx], fb.AddUndef(bEdge, tid))
+		}
+	}
+
+	fb.SetBlock(bEdge, goir.Plain(m.bCommon))
+	return nil
+}
+
+// sharedSuspCollector merges K >= 2 cold suspend blocks in pkg.F into ONE
+// shared bCommon block. When fullMerge is true (narrow/medium frames with >= 3
+// sites), OpCoroAllocFrame and all frame spills are hoisted into bCommon; when
+// fullMerge is false (wide frames with >= 2 sites), each edge allocates its
+// frame and spills its live values before jumping to ONE shared header+publish
+// +suspend+return epilogue in bCommon.
+type sharedSuspCollector struct {
+	coldSuspendMergeState
+	inFramePtr []ssa.ValueID
+	inSuspSlot []ssa.ValueID
+}
+
+func newSharedSuspCollector(fb *goir.FuncBuilder, fn goir.Func, plan *funcPlan, fullMerge bool) *sharedSuspCollector {
+	return &sharedSuspCollector{
+		coldSuspendMergeState: initColdSuspendMergeState(fb, fn, plan, fullMerge),
+	}
 }
 
 func (c *sharedSuspCollector) addEdge(
@@ -99,125 +282,72 @@ func (c *sharedSuspCollector) addEdge(
 	h *coroHelpers,
 	framePtrTID goir.TypeID,
 	slotTIDs []goir.TypeID,
-	valMap []ssa.ValueID,
+	lookupVal func(ssa.ValueID) (ssa.ValueID, error),
 ) error {
+	if c.fullMerge {
+		c.inSuspSlot = append(c.inSuspSlot, suspSlot)
+		return c.addFullMergeEdge(fb, bEdge, curMem, childVal, si, plan, h, slotTIDs, lookupVal)
+	}
+
 	fl := plan.layout
 	site := &fl.Sites[si]
 	b := fb.Block(bEdge)
 
-	if !c.fullMerge {
-		allocRes, mAlloc := b.AddMemOp(goir.OpCoroAllocFrame, curMem, fl.Size, 0, 0, []goir.TypeID{framePtrTID})
-		m := mAlloc.ID()
-		framePtr := allocRes[0].ID()
+	allocRes, mAlloc := b.AddMemOp(goir.OpCoroAllocFrame, curMem, fl.Size, 0, 0, []goir.TypeID{framePtrTID})
+	m := mAlloc.ID()
+	framePtr := allocRes[0].ID()
 
-		var heapDeferState ssa.ValueID
-		hasDS := false
-		if c.deferStateSlot >= 0 {
-			for _, origV := range site.LiveAcross {
-				if origV == c.deferStateOrigVal {
-					hasDS = true
-					break
-				}
-			}
-			if hasDS && !plan.deferStateInline {
-				if stTID, stPtrTID, ok := deferStatePromoteInfo(h.pkg, fn, plan); ok {
-					stSz := h.pkg.Type(stTID).Size()
-					heapRes, mHeap := b.AddMemOp(goir.OpHeapAlloc, m, 0, 0, stTID, []goir.TypeID{stPtrTID})
-					if stTID != 0 && !h.pkg.Type(stTID).HasPointers() {
-						heapRes[0].Arg(0).AddFlags(goir.FlagNoScan)
-					}
-					heapDeferState = heapRes[0].ID()
-					_, mCopy := b.AddMemOp(goir.OpMemCopy, mHeap.ID(), stSz, 0, 0, nil, heapDeferState, valMap[c.deferStateOrigVal])
-					m = mCopy.ID()
-				}
-			}
-		}
-		var skipSpill func(ssa.ValueID) bool
-		if plan.deferStateInline {
-			skipSpill = func(origV ssa.ValueID) bool { return origV == plan.deferStateVal }
-		}
-		var err error
-		m, err = emitSpillAndZeroDead(h, fb, bEdge, m, framePtr, site, plan, slotTIDs, skipSpill, func(int32) bool { return true }, func(origV ssa.ValueID) (ssa.ValueID, error) {
-			if origV == plan.deferStateVal && heapDeferState != ssa.NoValue {
-				return heapDeferState, nil
-			}
-			if int(origV) >= len(valMap) || valMap[origV] == ssa.NoValue {
-				return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for live spill %s", fn.Sym(), origV)
-			}
-			return valMap[origV], nil
-		})
-		if err != nil {
-			return err
-		}
-		if c.deferStateSlot >= 0 && plan.deferStateInline {
-			if hasDS {
-				c.inDeferState = append(c.inDeferState, valMap[c.deferStateOrigVal])
-				c.deferStateAnyLive = true
-			} else {
-				c.inDeferState = append(c.inDeferState, fb.AddConstNil(bEdge, c.deferStatePtrTID))
-				c.deferStateAllLive = false
-			}
-		}
-		c.inMem = append(c.inMem, m)
-		c.inFramePtr = append(c.inFramePtr, framePtr)
-		c.inSuspSlot = append(c.inSuspSlot, suspSlot)
-		c.inChild = append(c.inChild, childVal)
-		c.inState = append(c.inState, fb.AddConstInt(bEdge, h.i32TID, int64(site.StateID)))
-		fb.SetBlock(bEdge, goir.Plain(c.bCommon))
-		return nil
-	}
-
-	c.inMem = append(c.inMem, curMem)
-	c.inSuspSlot = append(c.inSuspSlot, suspSlot)
-	c.inChild = append(c.inChild, childVal)
-	c.inState = append(c.inState, fb.AddConstInt(bEdge, h.i32TID, int64(site.StateID)))
-
-	nSlots := len(fl.Slots)
-	liveBySlot := make([]ssa.ValueID, nSlots)
-	for i := range liveBySlot {
-		liveBySlot[i] = ssa.NoValue
-	}
-	for _, origV := range site.LiveAcross {
-		slotIdx := plan.valToSlot[origV]
-		liveBySlot[slotIdx] = origV
-	}
-
+	var heapDeferState ssa.ValueID
+	hasDS := false
 	if c.deferStateSlot >= 0 {
-		origDS := liveBySlot[c.deferStateSlot]
-		if origDS == c.deferStateOrigVal && origDS != ssa.NoValue {
-			if int(origDS) >= len(valMap) || valMap[origDS] == ssa.NoValue {
-				return fmt.Errorf("coro: %s missing SSA binding for deferState %s", fn.Sym(), origDS)
+		for _, origV := range site.LiveAcross {
+			if origV == c.deferStateOrigVal {
+				hasDS = true
+				break
 			}
-			c.inDeferState = append(c.inDeferState, valMap[origDS])
+		}
+		if hasDS && !plan.deferStateInline {
+			if stTID, stPtrTID, ok := deferStatePromoteInfo(h.pkg, fn, plan); ok {
+				dsVal, err := lookupVal(c.deferStateOrigVal)
+				if err != nil {
+					return err
+				}
+				heapDeferState, m = emitDeferStatePromote(fb, bEdge, m, framePtr, dsVal, stTID, stPtrTID, c.deferStateSlot, slotTIDs, plan, h, false)
+			}
+		}
+	}
+	var skipSpill func(ssa.ValueID) bool
+	if plan.deferStateInline {
+		skipSpill = func(origV ssa.ValueID) bool { return origV == plan.deferStateVal }
+	}
+	var err error
+	m, err = emitSpillAndZeroDead(h, fb, bEdge, m, framePtr, site, plan, slotTIDs, skipSpill, func(int32) bool { return true }, func(origV ssa.ValueID) (ssa.ValueID, error) {
+		if origV == plan.deferStateVal && heapDeferState != ssa.NoValue {
+			return heapDeferState, nil
+		}
+		return lookupVal(origV)
+	})
+	if err != nil {
+		return err
+	}
+	if c.deferStateSlot >= 0 && plan.deferStateInline {
+		if hasDS {
+			dsVal, err := lookupVal(c.deferStateOrigVal)
+			if err != nil {
+				return err
+			}
+			c.inDeferState = append(c.inDeferState, dsVal)
 			c.deferStateAnyLive = true
 		} else {
 			c.inDeferState = append(c.inDeferState, fb.AddConstNil(bEdge, c.deferStatePtrTID))
 			c.deferStateAllLive = false
 		}
 	}
-
-	for slotIdx := range nSlots {
-		if slotIdx == c.deferStateSlot {
-			continue
-		}
-		origV := liveBySlot[slotIdx]
-		tid := slotTIDs[slotIdx]
-		if origV != ssa.NoValue {
-			if int(origV) >= len(valMap) || valMap[origV] == ssa.NoValue {
-				return fmt.Errorf("coro: %s missing SSA binding for live spill %s", fn.Sym(), origV)
-			}
-			v := valMap[origV]
-			if !fb.Value(v).Type().Identical(h.pkg.Type(tid)) {
-				v = b.AddOp(goir.OpConvert, tid, ssa.NoValue, 0, 0, tid, v).ID()
-			}
-			c.slotInVals[slotIdx] = append(c.slotInVals[slotIdx], v)
-		} else if fl.Slots[slotIdx].hasPtr {
-			c.slotInVals[slotIdx] = append(c.slotInVals[slotIdx], emitTypedZero(h.pkg, fb, bEdge, tid))
-		} else {
-			c.slotInVals[slotIdx] = append(c.slotInVals[slotIdx], fb.AddUndef(bEdge, tid))
-		}
-	}
-
+	c.inMem = append(c.inMem, m)
+	c.inFramePtr = append(c.inFramePtr, framePtr)
+	c.inSuspSlot = append(c.inSuspSlot, suspSlot)
+	c.inChild = append(c.inChild, childVal)
+	c.inState = append(c.inState, fb.AddConstInt(bEdge, h.i32TID, int64(site.StateID)))
 	fb.SetBlock(bEdge, goir.Plain(c.bCommon))
 	return nil
 }
@@ -275,60 +405,14 @@ func (c *sharedSuspCollector) finalize(
 	// 2. Initialize CoroFrameHeader: Child @0, Resume @ws, State @2*ws, Flags @2*ws+4.
 	childField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 0, 0, 0, framePtr)
 	_, mChild := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, childField.ID(), childVal)
-	m = mChild.ID()
-
-	resumeFnAddr := b.AddOp(goir.OpFuncAddr, h.resumeSigTID, ssa.NoValue, 0, symResume, 0)
-	resumePC := b.AddOp(goir.OpConvert, h.uintptrTID, ssa.NoValue, 0, 0, h.uintptrTID, resumeFnAddr.ID())
-	resumeField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, framePtr)
-	_, mResume := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, resumeField.ID(), resumePC.ID())
-	m = mResume.ID()
-
-	stateField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.i32TID), ssa.NoValue, 2, 0, 0, framePtr)
-	_, mState := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, stateField.ID(), stateVal)
-	m = mState.ID()
-
-	frameFlags := computeInitialFrameFlags(fn, plan, h)
-	if frameFlags != 0 {
-		flagsConst := fb.AddConstInt(bCommon, h.u32TID, int64(frameFlags))
-		flagsField := b.AddOp(goir.OpFieldAddr, h.ptrTo(h.u32TID), ssa.NoValue, 3, 0, 0, framePtr)
-		_, mFlags := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, flagsField.ID(), flagsConst)
-		m = mFlags.ID()
-	}
+	m = emitFrameHeaderResumeAndFlags(fb, bCommon, mChild.ID(), framePtr, stateVal, 0, true, symResume, fn, plan, h)
 
 	curBlk := bCommon
 
 	// 3. Lazily promote stack/param $deferState once on the cold suspend path.
 	if c.deferStateSlot >= 0 && c.deferStateAnyLive {
 		if stTID, stPtrTID, needsPromo := deferStatePromoteInfo(h.pkg, fn, plan); needsPromo {
-			stSz := h.pkg.Type(stTID).Size()
-			emitPromo := func(blk ssa.BlockID, memIn ssa.ValueID) ssa.ValueID {
-				pb := fb.Block(blk)
-				if plan.deferStateInline {
-					dstPtr := pb.AddOp(goir.OpFieldAddr, stPtrTID, ssa.NoValue, int64(4+c.deferStateSlot), 0, 0, framePtr).ID()
-					_, mCopy := pb.AddMemOp(goir.OpMemCopy, memIn, stSz, 0, 0, nil, dstPtr, deferStVal)
-					return mCopy.ID()
-				}
-				heapRes, mHeap := pb.AddMemOp(goir.OpHeapAlloc, memIn, 0, 0, stTID, []goir.TypeID{stPtrTID})
-				if stTID != 0 && !h.pkg.Type(stTID).HasPointers() {
-					heapRes[0].Arg(0).AddFlags(goir.FlagNoScan)
-				}
-				heapSt := heapRes[0].ID()
-				_, mCopy := pb.AddMemOp(goir.OpMemCopy, mHeap.ID(), stSz, 0, 0, nil, heapSt, deferStVal)
-				return emitStoreSlot(h, fb, blk, mCopy.ID(), framePtr, c.deferStateSlot, slotTIDs[c.deferStateSlot], heapSt, plan.slotCast[c.deferStateSlot])
-			}
-			if c.deferStateAllLive {
-				m = emitPromo(curBlk, m)
-			} else {
-				nilSt := fb.AddConstNil(curBlk, stPtrTID)
-				hasDS := fb.Block(curBlk).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, deferStVal, nilSt).ID()
-				bPromo := fb.AddBlock()
-				bAfter := fb.AddBlock()
-				fb.SetBlock(curBlk, goir.If(hasDS, bPromo, bAfter))
-				mPromo := emitPromo(bPromo, m)
-				fb.SetBlock(bPromo, goir.Plain(bAfter))
-				m = fb.AddPhi(bAfter, h.memTID, m, mPromo)
-				curBlk = bAfter
-			}
+			curBlk, m = emitCondDeferStatePromote(fb, curBlk, m, framePtr, deferStVal, c.deferStateAllLive, stTID, stPtrTID, c.deferStateSlot, slotTIDs, plan, h)
 		} else {
 			m = emitStoreSlot(h, fb, curBlk, m, framePtr, c.deferStateSlot, slotTIDs[c.deferStateSlot], deferStVal, plan.slotCast[c.deferStateSlot])
 		}
@@ -344,25 +428,8 @@ func (c *sharedSuspCollector) finalize(
 		}
 	}
 
-	// 5. Publish tls.suspFrame = frame STRICTLY AFTER frame.Child = childVal & spills.
-	cb := fb.Block(curBlk)
-	frameRaw := cb.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, framePtr).ID()
-	_, mPub := cb.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, suspSlot, frameRaw)
-	m = mPub.ID()
-
-	// 6. Emit OpCoroSuspend marker and return undef results.
-	_, _ = cb.AddMemOp(goir.OpCoroSuspend, m, 0, 0, 0, nil, frameRaw)
-
-	sig := fn.Sig()
-	nRes := sig.NumResults()
-	var rets []ssa.ValueID
-	if nRes > 0 {
-		rets = make([]ssa.ValueID, nRes)
-		for ri := range nRes {
-			rets[ri] = fb.AddUndef(curBlk, sig.ResultID(ri))
-		}
-	}
-	fb.SetBlock(curBlk, goir.Ret(rets...))
+	// 5 & 6. Publish tls.suspFrame = frame, emit OpCoroSuspend, and return undef.
+	emitPublishAndSuspend(fb, curBlk, m, framePtr, suspSlot, 0, fn.Sig(), h)
 	return nil
 }
 

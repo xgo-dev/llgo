@@ -1,7 +1,6 @@
 package coro
 
 import (
-	"fmt"
 	"os"
 	"strings"
 
@@ -13,11 +12,8 @@ import (
 )
 
 const (
-	SymRuntimeDStackPush         = "runtime.dstackPush"
-	SymRuntimeDStackPop          = "runtime.dstackPop"
-	SymRuntimeDStackTop          = "runtime.dstackTop"
-	SymRuntimeDStackUnwindTo     = "runtime.dstackUnwindTo"
-	SymRuntimeDStackPopOnRecover = "runtime.dstackPopOnRecover"
+	SymRuntimeDStackPush = "runtime.dstackPush"
+	SymRuntimeDStackPop  = "runtime.dstackPop"
 )
 
 func canUseDStack(work *goir.Package, opts Options) bool {
@@ -71,7 +67,7 @@ func dstackMarkTypePtrs(t goir.Type, baseOff int64, uintptrEscapes bool, bm *uin
 
 func dstackResultDataType(v goir.Value) goir.Type {
 	t := v.Type()
-	if t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory() {
+	if goir.IsTupleWithTrailingMem(t) {
 		return t.TupleElem(0)
 	}
 	return t
@@ -133,19 +129,7 @@ func collectDStackItems(
 	rpo []ssa.BlockID,
 	h *coroHelpers,
 ) ([]dstackItem, map[ssa.ValueID]int, int64, uint64) {
-	resultSlotAllocs := make(map[ssa.ValueID]bool)
-	for ri := range fn.NumResultSlots() {
-		rs := fn.ResultSlot(ri)
-		if rs == ssa.NoValue {
-			continue
-		}
-		av := fn.Value(rs)
-		if av.Op() == goir.OpSelectN && av.NumArgs() == 1 && av.AuxInt() == 0 {
-			resultSlotAllocs[av.ArgID(0)] = true
-		} else {
-			resultSlotAllocs[rs] = true
-		}
-	}
+	resultSlotAllocs := goir.ResultSlotExclusions(fn)
 
 	uintptrEscapes := fn.HasUintptrEscapes()
 	var items []dstackItem
@@ -360,48 +344,12 @@ func lowerDStackForFunc(
 	}
 
 	inCycle := computeCycleBlocks(fn, rpo)
-	fb := fn.CloneInto(work)
-	fb.ResetCFG()
-	fn.CopyInlSites(fb)
-
-	nOrigBlocks := fn.NumBlocks()
-	blockMap := make([]ssa.BlockID, nOrigBlocks)
-	for i := range blockMap {
-		blockMap[i] = ssa.NoBlock
-	}
-	for _, bid := range rpo {
-		blockMap[bid] = fb.AddBlock()
-	}
-
+	rw := newCoroCFGRewriter(work, fn, rpo)
+	fb := rw.fb()
 	symPush := h.internSym(SymRuntimeDStackPush)
 	symPop := h.internSym(SymRuntimeDStackPop)
 	u64TID := h.findOrAddBasic(goir.TypeUint64)
-
-	valMap := make([]ssa.ValueID, fn.NumValues())
-	for i := range valMap {
-		valMap[i] = ssa.NoValue
-	}
-	visited := make([]bool, nOrigBlocks)
-	exitMem := make([]ssa.ValueID, nOrigBlocks)
-	wiredPreds := make([][]predEdgeRef, nOrigBlocks)
-	memPhiOf := make([]ssa.ValueID, nOrigBlocks)
-	for i := range memPhiOf {
-		memPhiOf[i] = ssa.NoValue
-	}
-	dataPhisOf := make([][]dataPhiBinding, nOrigBlocks)
-	replacedData := make(map[ssa.ValueID]ssa.ValueID)
-	replacedMem := make(map[ssa.ValueID]ssa.ValueID)
 	var dsFrame ssa.ValueID
-
-	mapArg := func(old ssa.ValueID) (ssa.ValueID, error) {
-		if old == ssa.NoValue {
-			return ssa.NoValue, nil
-		}
-		if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
-			return ssa.NoValue, fmt.Errorf("coro dstack: unmapped value %s in %s", old, fn.Sym())
-		}
-		return valMap[old], nil
-	}
 
 	copyDebug := func(dst, src goir.Value) {
 		if loc := src.Loc(); loc.FileIdx != 0 || loc.Line != 0 || loc.Col != 0 {
@@ -414,22 +362,12 @@ func lowerDStackForFunc(
 
 	for _, obid := range rpo {
 		ob := fn.Block(obid)
-		nbid := blockMap[obid]
+		nbid, curMem, err := rw.beginBlock(obid, nil)
+		if err != nil {
+			return fn, false, err
+		}
 		nb := fb.Block(nbid)
-		var curMem ssa.ValueID
-
 		if obid == 0 {
-			for vi := range ob.NumValues() {
-				vid := ob.ValueID(vi)
-				v := fn.Value(vid)
-				switch v.Op() {
-				case goir.OpInitMem:
-					valMap[vid] = fb.InitMem()
-					curMem = fb.InitMem()
-				case goir.OpParam:
-					valMap[vid] = fb.Param(int(v.AuxInt()))
-				}
-			}
 			szC := nb.AddConstInt(h.uintptrTID, payAligned)
 			bmC := nb.AddConstInt(u64TID, int64(bitmap))
 			res, mNext := nb.AddCall(curMem, symPush, []goir.TypeID{h.uptrTID}, szC.ID(), bmC.ID())
@@ -437,38 +375,6 @@ func lowerDStackForFunc(
 			// spilling it across suspend sites adds zero GC pointer slots.
 			dsFrame = nb.AddOp(goir.OpConvert, h.uintptrTID, ssa.NoValue, 0, 0, h.uintptrTID, res[0].ID()).ID()
 			curMem = mNext.ID()
-		} else {
-			wp := wiredPreds[obid]
-			memArgs := make([]ssa.ValueID, len(wp))
-			for i, ref := range wp {
-				memArgs[i] = exitMem[ref.origPred]
-			}
-			mPhi := fb.AddPhi(nbid, h.memTID, memArgs...)
-			memPhiOf[obid] = mPhi
-			curMem = mPhi
-
-			for vi := range ob.NumValues() {
-				vid := ob.ValueID(vi)
-				v := fn.Value(vid)
-				if v.Op() != goir.OpPhi {
-					break
-				}
-				if v.IsMemory() {
-					valMap[vid] = mPhi
-					continue
-				}
-				args := make([]ssa.ValueID, len(wp))
-				for i, ref := range wp {
-					mv, err := mapArg(v.ArgID(ref.origPredIdx))
-					if err != nil {
-						return fn, false, err
-					}
-					args[i] = mv
-				}
-				newPhi := fb.AddPhi(nbid, v.TypeID(), args...)
-				valMap[vid] = newPhi
-				dataPhisOf[obid] = append(dataPhisOf[obid], dataPhiBinding{origPhi: vid, newPhi: newPhi})
-			}
 		}
 
 		for vi := range ob.NumValues() {
@@ -478,18 +384,12 @@ func lowerDStackForFunc(
 			if op == goir.OpInitMem || op == goir.OpParam || op == goir.OpPhi {
 				continue
 			}
-			if op == goir.OpSelectN && ov.NumArgs() == 1 {
-				src := ov.ArgID(0)
-				if d, ok := replacedData[src]; ok {
-					if ov.IsMemory() {
-						m := replacedMem[src]
-						valMap[ovid] = m
-						curMem = m
-					} else {
-						valMap[ovid] = d
-					}
-					continue
+			if mapped, ok := rw.rw.ResolveSelectN(ov); ok {
+				rw.mapVal(ovid, mapped)
+				if ov.IsMemory() {
+					curMem = mapped
 				}
+				continue
 			}
 
 			if idx, packed := itemByVal[ovid]; packed {
@@ -509,10 +409,9 @@ func lowerDStackForFunc(
 						curMem = mClr.ID()
 					}
 					if ov.Type().IsTuple() {
-						replacedData[ovid] = typedPtr.ID()
-						replacedMem[ovid] = curMem
+						rw.rw.MapTuple(ovid, []ssa.ValueID{typedPtr.ID(), curMem})
 					} else {
-						valMap[ovid] = typedPtr.ID()
+						rw.mapVal(ovid, typedPtr.ID())
 					}
 					continue
 
@@ -524,32 +423,32 @@ func lowerDStackForFunc(
 							memIn = curMem
 						}
 					}
-					mLen, err := mapArg(it.lenArg)
+					mLen, err := rw.lookup(it.lenArg)
 					if err != nil {
 						return fn, false, err
 					}
-					mCap, err := mapArg(it.capArg)
+					mCap, err := rw.lookup(it.capArg)
 					if err != nil {
 						return fn, false, err
 					}
 					nv := nb.AddOp(goir.OpSliceMake, ov.TypeID(), memIn, ov.AuxInt(), ov.AuxSym(), ov.AuxType(), rawPtr.ID(), mLen, mCap)
 					nv.SetFlags(ov.Flags() | goir.FlagCrossSuspend)
 					copyDebug(nv, ov)
-					valMap[ovid] = nv.ID()
+					rw.mapVal(ovid, nv.ID())
 					if ov.IsMemory() {
 						curMem = nv.ID()
 					}
 					continue
 
 				case dstackItemIface, dstackItemConvert:
-					mSrc, err := mapArg(ov.ArgID(0))
+					mSrc, err := rw.lookup(ov.ArgID(0))
 					if err != nil {
 						return fn, false, err
 					}
 					nv := nb.AddOp(op, ov.TypeID(), memIn, ov.AuxInt(), ov.AuxSym(), ov.AuxType(), mSrc, rawPtr.ID())
 					nv.SetFlags(ov.Flags() | goir.FlagCrossSuspend)
 					copyDebug(nv, ov)
-					valMap[ovid] = nv.ID()
+					rw.mapVal(ovid, nv.ID())
 					if ov.IsMemory() {
 						curMem = nv.ID()
 					}
@@ -558,7 +457,7 @@ func lowerDStackForFunc(
 				case dstackItemClosure:
 					args := make([]ssa.ValueID, ov.NumArgs()+1)
 					for ai := range ov.NumArgs() {
-						ma, err := mapArg(ov.ArgID(ai))
+						ma, err := rw.lookup(ov.ArgID(ai))
 						if err != nil {
 							return fn, false, err
 						}
@@ -568,7 +467,7 @@ func lowerDStackForFunc(
 					nv := nb.AddOp(goir.OpMakeClosure, ov.TypeID(), memIn, ov.AuxInt(), ov.AuxSym(), ov.AuxType(), args...)
 					nv.SetFlags(ov.Flags() | goir.FlagCrossSuspend)
 					copyDebug(nv, ov)
-					valMap[ovid] = nv.ID()
+					rw.mapVal(ovid, nv.ID())
 					if ov.IsMemory() {
 						curMem = nv.ID()
 					}
@@ -576,12 +475,9 @@ func lowerDStackForFunc(
 				}
 			}
 
-			newID, nextMem, err := cloneInstruction(work, fb, nbid, ov, curMem, false, mapArg)
-			if err != nil {
+			if _, curMem, err = rw.clone(nbid, ov, curMem, false, nil); err != nil {
 				return fn, false, err
 			}
-			valMap[ovid] = newID
-			curMem = nextMem
 		}
 
 		if ob.Kind() == goir.BlockRet {
@@ -590,57 +486,20 @@ func lowerDStackForFunc(
 			curMem = mPop.ID()
 		}
 
-		visited[obid] = true
-		exitMem[obid] = curMem
-
-		spec, err := translateTerminator(ob, blockMap, mapArg)
-		if err != nil {
+		if err := rw.finishBlock(obid, nbid, curMem); err != nil {
 			return fn, false, err
 		}
-		for edgeIdx := range ob.NumSuccs() {
-			se := ob.SuccEdge(edgeIdx)
-			tgt := se.Block()
-			origPredIdx := se.Index()
-			if visited[tgt] {
-				var incomings []goir.PhiIncoming
-				if memPhiOf[tgt] != ssa.NoValue {
-					incomings = append(incomings, goir.PhiIncoming{Phi: memPhiOf[tgt], Value: curMem})
-				}
-				for _, bp := range dataPhisOf[tgt] {
-					mv, err := mapArg(fn.Value(bp.origPhi).ArgID(origPredIdx))
-					if err != nil {
-						return fn, false, err
-					}
-					incomings = append(incomings, goir.PhiIncoming{Phi: bp.newPhi, Value: mv})
-				}
-				if len(incomings) > 0 {
-					spec = spec.WithEdgePhis(edgeIdx, incomings...)
-				}
-			} else {
-				wiredPreds[tgt] = append(wiredPreds[tgt], predEdgeRef{origPred: obid, origPredIdx: origPredIdx})
-			}
-		}
-		fb.SetBlock(nbid, spec)
-		fb.SetBlockLoc(nbid, ob.TermLoc(), ob.TermInlSite())
 	}
 
-	remap := func(id ssa.ValueID) ssa.ValueID {
-		if int(id) < len(valMap) {
-			return valMap[id]
-		}
-		return ssa.NoValue
-	}
-	fn.RemapResultSlots(fb, remap)
-	fn.RemapVars(fb, remap)
-	work.ReplaceFunc(fb)
+	rw.finish(nil)
 	return work.Func(fn.Sym()), true, nil
 }
 
 // findDStackAnchorInEntry detects the entry-block runtime.dstackPush uintptr
 // anchor emitted by lowerDStackForFunc, returning its uintptr ValueID.
-func findDStackAnchorInEntry(fn goir.Func) (anchorVal ssa.ValueID, ownsFrame bool) {
+func findDStackAnchorInEntry(fn goir.Func) ssa.ValueID {
 	if !fn.Valid() || fn.NumBlocks() == 0 {
-		return ssa.NoValue, false
+		return ssa.NoValue
 	}
 	b0 := fn.Block(0)
 	for vi := range b0.NumValues() {
@@ -651,39 +510,30 @@ func findDStackAnchorInEntry(fn goir.Func) (anchorVal ssa.ValueID, ownsFrame boo
 		}
 		rawVal := vid
 		if v.Type().IsTuple() {
-			rawVal = ssa.NoValue
-			for j := vi + 1; j < b0.NumValues(); j++ {
-				pv := fn.Value(b0.ValueID(j))
-				if pv.Op() == goir.OpSelectN && pv.ArgID(0) == vid && !pv.IsMemory() {
-					rawVal = pv.ID()
-					break
-				}
-			}
+			rawVal, _ = goir.FindAdjacentTupleProjs(b0, vi, vid)
 		}
 		if rawVal == ssa.NoValue {
-			return ssa.NoValue, false
+			return ssa.NoValue
 		}
 		// Prefer the immediately following uintptr OpConvert emitted by lowerDStackForFunc.
 		for j := vi + 1; j < b0.NumValues(); j++ {
 			cv := fn.Value(b0.ValueID(j))
 			if cv.Op() == goir.OpConvert && cv.NumArgs() == 1 && cv.ArgID(0) == rawVal && cv.Type().Kind() == goir.TypeUintptr {
-				return cv.ID(), true
+				return cv.ID()
 			}
 		}
-		return rawVal, true
+		return rawVal
 	}
-	return ssa.NoValue, false
+	return ssa.NoValue
 }
 
-func markDStackAnchorLive(fn goir.Func, rawLive []bitvec.BitVec, hasDefer bool) (ssa.ValueID, bool) {
-	anchor, owns := findDStackAnchorInEntry(fn)
+func markDStackAnchorLive(fn goir.Func, rawLive []bitvec.BitVec) ssa.ValueID {
+	anchor := findDStackAnchorInEntry(fn)
 	if anchor == ssa.NoValue {
-		return ssa.NoValue, false
+		return ssa.NoValue
 	}
-	if hasDefer || owns {
-		for si := range rawLive {
-			rawLive[si].Set(int32(anchor))
-		}
+	for si := range rawLive {
+		rawLive[si].Set(int32(anchor))
 	}
-	return anchor, owns
+	return anchor
 }
