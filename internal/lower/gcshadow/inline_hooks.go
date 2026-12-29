@@ -141,7 +141,8 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	// When any attached inline hook directly references runtime.gTLS, emit an
 	// explicit external global declaration whose TLSModel matches staticdata
 	// (TLSInitialExec on native OS targets, plain global on Wasm/baremetal).
-	if wantHooks["runtime.tlsPtr"] || wantHooks["runtime.getClosureCtx"] || wantHooks["runtime.setClosureCtx"] || wantHooks["runtime.coroSuspend"] {
+	if wantHooks["runtime.tlsPtr"] || wantHooks["runtime.getClosureCtx"] || wantHooks["runtime.setClosureCtx"] ||
+		wantHooks["runtime.coroSuspend"] || wantHooks["runtime.dstackPush"] {
 		hasGTLS := false
 		for i := range cgu.Globals {
 			if cgu.Globals[i].Sym == "runtime.gTLS" {
@@ -190,6 +191,9 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	coroABI := gc.CoroFrameABIForTarget(wordSize, cgu.AddrSize)
 
 	for _, sym := range syms {
+		if attachDStackInlineHook(cgu, sym, getOrAddHookFunc, tlsLayout, voidT, ptrT, i1T, i8T, i32T, wordT) {
+			continue
+		}
 		switch sym {
 		case "runtime.tlsPtr":
 			fn := getOrAddHookFunc(lir.FuncSpec{
@@ -434,7 +438,7 @@ func isInlineableRuntimeHookCall(v *lir.Value, wordSize int64) bool {
 		k := v.Arg(1).Type().Kind()
 		return (wordSize == 8 && k == lir.PhysI64) || (wordSize == 4 && k == lir.PhysI32)
 	default:
-		return false
+		return isInlineableDStackHookCall(v, wordSize)
 	}
 }
 

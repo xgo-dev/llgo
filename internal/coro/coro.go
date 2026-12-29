@@ -93,6 +93,8 @@ const (
 	FrameHeaderFlagCursorOK    uint32 = 1 << 2
 	FrameHeaderFlagLeaf        uint32 = 1 << 3
 	FrameHeaderFlagDeferUnwind uint32 = 1 << 12
+	FrameHeaderFlagHasDStack   uint32 = 1 << 13
+	FrameHeaderDStackOffShift         = 5
 	FrameHeaderRetSizeShift           = 16
 	FrameHeaderRetSizeMask     uint32 = 0xFFFF << FrameHeaderRetSizeShift
 	CoroCursorMaxRetBytes      int64  = 64
@@ -131,6 +133,7 @@ type Options struct {
 	Mode                  Mode
 	Cache                 *ssa.Cache
 	OptimizeSize          bool // -Os/-Oz: single-body large loop-suspending funcs and Cold+MinSize acyclic $resume
+	DisableDStack         bool // Disable Per-G LIFO dstack lowering (e.g., freestanding, wasm, 32-bit, runtime)
 	SmallBodyThreshold    int  // Post-suspend instruction ceiling for Cold+MinSize (0 -> DefaultSmallBodyThreshold)
 	MaxInterferenceValues int  // Spill-set cap before linear slot fallback (0 -> DefaultMaxInterferenceValues)
 
@@ -193,6 +196,9 @@ type FrameLayout struct {
 	postSuspendInsts   int
 	promotedAllocs     []ssa.ValueID
 	linearSlotFallback bool
+	hasDStackAnchor    bool
+	dstackAnchorOffset int64
+	dstackOwnsFrame    bool
 }
 
 // NewFrameLayout initializes a FrameLayout anchored to the target's Go word storage
@@ -310,6 +316,9 @@ func (fl *FrameLayout) toGoIRMeta(origSym string) goir.CoroFrameMeta {
 		PostSuspendHasLoop: fl.postSuspendHasLoop,
 		PostSuspendInsts:   fl.postSuspendInsts,
 		NumSites:           len(fl.Sites),
+		HasDStackAnchor:    fl.hasDStackAnchor,
+		DStackAnchorOffset: fl.dstackAnchorOffset,
+		DStackOwnsFrame:    fl.dstackOwnsFrame,
 	}
 }
 

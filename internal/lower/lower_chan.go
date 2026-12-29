@@ -357,11 +357,11 @@ func (fl *funcLowerer) synthesizeGoSpawnThunk(sym string, isCapturingClosure boo
 }
 
 func (fl *funcLowerer) wrapDeferInvokeIfNeeded(callID ssa.ValueID) {
-	if !fl.hasDefer {
+	if !fl.hasDefer && !fl.ownsDStackFrame {
 		return
 	}
 	bNorm := fl.lirFn.AddBlock()
-	bLPad := fl.getSharedDeferLPad()
+	bLPad := fl.getUnwindLPad()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})
 	fl.curBlk = bNorm
 }

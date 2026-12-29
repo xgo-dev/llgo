@@ -175,7 +175,7 @@ func assignAllocPlacement(
 	dt *ssa.DomTree,
 	facts *ipa.ProgramFacts,
 	allocSites []ssa.ValueID,
-	escapes, mutated, noStackBuf []bool,
+	escapes, crossSusp, mutated, noStackBuf []bool,
 	opts Options,
 ) []valueEdit {
 	var funcStackUsed int64
@@ -184,17 +184,17 @@ func assignAllocPlacement(
 	for _, allocID := range allocSites {
 		v := fn.Value(allocID)
 		esc := escapes[allocID]
+		cs := crossSusp != nil && crossSusp[allocID]
 		mut := mutated[allocID]
 		origOp := v.Op()
 		origFlags := v.Flags()
 		newOp := origOp
-		newFlags := origFlags
+		newFlags := origFlags &^ goir.FlagCrossSuspend
 
 		switch origOp {
 		case goir.OpAlloc, goir.OpHeapAlloc:
 			objT := allocElemType(pkg, v)
 			if !objT.Valid() {
-				// Unknown element type/size: conservatively keep on heap and assume pointers.
 				newOp = goir.OpHeapAlloc
 				newFlags &^= goir.FlagNoScan | goir.FlagDStack
 				diagf(opts, "%s: %s escapes to heap (unknown element type)\n", fn.Sym(), allocID)
@@ -207,7 +207,7 @@ func assignAllocPlacement(
 				newFlags &^= goir.FlagNoScan
 			}
 
-			if !esc && objBytes >= 0 && objBytes <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-objBytes {
+			if !esc && !cs && objBytes >= 0 && objBytes <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-objBytes {
 				newOp = goir.OpAlloc
 				funcStackUsed += objBytes
 				if objBytes >= DStackMinBytes {
@@ -219,7 +219,12 @@ func assignAllocPlacement(
 			} else {
 				newOp = goir.OpHeapAlloc
 				newFlags &^= goir.FlagDStack
-				diagf(opts, "%s: %s escapes to heap (%dB)\n", fn.Sym(), allocID, objBytes)
+				if !esc && cs && objBytes > 0 && objBytes <= MaxCrossSuspendDStackBytes && objT.Align() <= 16 {
+					newFlags |= goir.FlagCrossSuspend
+					diagf(opts, "%s: %s cross-suspend non-escaping (dstack %dB)\n", fn.Sym(), allocID, objBytes)
+				} else {
+					diagf(opts, "%s: %s escapes to heap (%dB)\n", fn.Sym(), allocID, objBytes)
+				}
 			}
 
 		case goir.OpSliceMake:
@@ -242,7 +247,7 @@ func assignAllocPlacement(
 			}
 
 			promoted := false
-			if !esc && elemT.Valid() {
+			if !esc && !cs && elemT.Valid() {
 				if capN, ok := sliceMakeConstCap(fn, v); ok {
 					elemSize := elemT.Size()
 					if capN == 0 || elemSize == 0 || capN <= MaxStackObjBytes/elemSize {
@@ -258,7 +263,12 @@ func assignAllocPlacement(
 			}
 			if !promoted {
 				newFlags &^= goir.FlagDStack
-				diagf(opts, "%s: %s slice escapes to heap\n", fn.Sym(), allocID)
+				if !esc && cs && canCrossSuspendDStackSlice(fn, v, elemT) {
+					newFlags |= goir.FlagCrossSuspend
+					diagf(opts, "%s: %s slice cross-suspend non-escaping (dstack)\n", fn.Sym(), allocID)
+				} else {
+					diagf(opts, "%s: %s slice escapes to heap\n", fn.Sym(), allocID)
+				}
 			}
 
 		case goir.OpMapMake:
@@ -272,7 +282,7 @@ func assignAllocPlacement(
 				newFlags &^= goir.FlagNoScan
 			}
 			promoted := false
-			if !esc && mapT.Valid() && mapT.Kind() == goir.TypeMap && isSmallMapHint(fn, v) {
+			if !esc && !cs && mapT.Valid() && mapT.Kind() == goir.TypeMap && isSmallMapHint(fn, v) {
 				mapBytes := estimateStackMapBytes(pkg, mapT)
 				if mapBytes <= MaxStackMapBytes && funcStackUsed <= MaxFuncStackBytes-mapBytes {
 					funcStackUsed += mapBytes
@@ -304,11 +314,14 @@ func assignAllocPlacement(
 			} else {
 				newFlags &^= goir.FlagNoScan
 			}
-			if !esc && envBytes <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-envBytes {
+			if !esc && !cs && envBytes <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-envBytes {
 				funcStackUsed += envBytes
 				newFlags |= goir.FlagDStack
 			} else {
 				newFlags &^= goir.FlagDStack
+				if !esc && cs && envBytes > 0 && envBytes <= MaxCrossSuspendDStackBytes {
+					newFlags |= goir.FlagCrossSuspend
+				}
 			}
 
 		case goir.OpMakeIface:
@@ -324,23 +337,24 @@ func assignAllocPlacement(
 				newFlags &^= goir.FlagNoScan
 			}
 			if concT.Valid() && concT.Kind() != goir.TypeInterface && concT.Size() == 0 {
-				// Zero-sized concrete values box directly to static runtime.gcZeroBase
-				// without allocating stack or heap storage.
 				newFlags &^= goir.FlagDStack
-			} else if !esc && concT.Valid() && concT.Size() <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-concT.Size() {
+			} else if !esc && !cs && concT.Valid() && concT.Size() <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-concT.Size() {
 				funcStackUsed += concT.Size()
 				newFlags |= goir.FlagDStack
 			} else {
 				newFlags &^= goir.FlagDStack
+				if !esc && cs && concT.Valid() && concT.Kind() != goir.TypeInterface &&
+					concT.Size() > 0 && concT.Size() <= MaxCrossSuspendDStackBytes && concT.Align() <= 16 {
+					newFlags |= goir.FlagCrossSuspend
+				}
 			}
 
 		case goir.OpConvert:
 			newFlags |= goir.FlagNoScan
 			newFlags &^= goir.FlagDStack | goir.FlagStackBuf
 			canStackBuf := !esc && (noStackBuf == nil || !noStackBuf[allocID])
+			canCrossSuspBuf := !esc && noStackBuf != nil && noStackBuf[allocID] && canCrossSuspendDStackConvert(v)
 			if isStringToBytes(v) {
-				// string -> []byte conversion: zero-copy when non-escaping & read-only,
-				// otherwise stack tmpBuf when non-escaping and not crossing suspend.
 				if !esc && !mut {
 					newFlags |= goir.FlagDStack
 					diagf(opts, "%s: %s string-to-bytes does not escape (zero-copy read-only)\n", fn.Sym(), allocID)
@@ -354,13 +368,13 @@ func assignAllocPlacement(
 						newFlags |= goir.FlagStackBuf
 						diagf(opts, "%s: %s string-to-bytes does not escape (stack tmpBuf %dB)\n", fn.Sym(), allocID, bufBytes)
 					}
+				} else if canCrossSuspBuf {
+					newFlags |= goir.FlagCrossSuspend
+					diagf(opts, "%s: %s string-to-bytes cross-suspend (dstack tmpBuf)\n", fn.Sym(), allocID)
 				} else {
 					diagf(opts, "%s: %s string-to-bytes requires heap copy (esc=%v mut=%v)\n", fn.Sym(), allocID, esc, mut)
 				}
 			} else if isBytesToString(v) {
-				// []byte -> string conversion: zero-copy when non-escaping AND source slice
-				// cannot be mutated before all uses of the temporary string complete,
-				// otherwise stack tmpBuf when non-escaping and not crossing suspend.
 				if !esc && canZeroCopyBytesToString(pkg, fn, dt, facts, opts.SpecFacts, allocID, escapes, mutated) {
 					newFlags |= goir.FlagDStack
 					diagf(opts, "%s: %s bytes-to-string does not escape (zero-copy tmp)\n", fn.Sym(), allocID)
@@ -368,6 +382,9 @@ func assignAllocPlacement(
 					funcStackUsed += goir.StackTmpBufBytes
 					newFlags |= goir.FlagStackBuf
 					diagf(opts, "%s: %s bytes-to-string does not escape (stack tmpBuf %dB)\n", fn.Sym(), allocID, goir.StackTmpBufBytes)
+				} else if canCrossSuspBuf {
+					newFlags |= goir.FlagCrossSuspend
+					diagf(opts, "%s: %s bytes-to-string cross-suspend (dstack tmpBuf)\n", fn.Sym(), allocID)
 				}
 			}
 		}

@@ -321,7 +321,7 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 			case goir.OpMapMake, goir.OpMapLookup, goir.OpMapAssign, goir.OpMapDelete, goir.OpMapIterInit, goir.OpMapIterNext:
 				fl.allocMapEntrySlots(v, allocSlot)
 			case goir.OpMakeIface:
-				if v.NumArgs() >= 1 {
+				if v.NumArgs() >= 1 && !(v.HasFlag(goir.FlagCrossSuspend) && v.NumArgs() == 2) {
 					dt := fl.pl.pkg.Type(v.AuxType())
 					if v.AuxType() == 0 {
 						dt = v.Arg(0).Type()

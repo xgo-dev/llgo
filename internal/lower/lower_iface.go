@@ -122,6 +122,16 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 			if dataPtr == ssa.NoValue {
 				dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 			}
+		} else if v.HasFlag(goir.FlagCrossSuspend) && v.NumArgs() == 2 {
+			boxSlot := fl.getVal(v.ArgID(1))
+			if isLargeAggregate(argGo.Type()) {
+				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, argGo.Type().Size(), "")
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(argGo.Type().Align(), 1), "", boxSlot, argVal, sz)
+			} else if argGo.Type().Size() > 0 {
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(argGo.Type().Align(), 1), "", boxSlot, argVal)
+			}
+			fl.noWBSet[boxSlot] = true
+			dataPtr = boxSlot
 		} else if boxSlot, hasSlot := fl.preBoxSlot[v.ID()]; hasSlot {
 			if isLargeAggregate(argGo.Type()) {
 				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, argGo.Type().Size(), "")

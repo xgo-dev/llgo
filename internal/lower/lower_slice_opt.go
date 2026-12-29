@@ -303,8 +303,16 @@ func (fl *funcLowerer) lowerFusedAppendMake(v, mk goir.Value) error {
 // string literals or a 64B stack tmpBuf fast path with heap fallback for
 // dynamic lengths), keeping lower_arith.go untouched.
 func (fl *funcLowerer) tryLowerStackConvert(v goir.Value) bool {
-	if !v.HasFlag(goir.FlagStackBuf) || v.NumArgs() < 1 {
+	useDStack := v.HasFlag(goir.FlagCrossSuspend) && v.NumArgs() == 2
+	if (!v.HasFlag(goir.FlagStackBuf) && !useDStack) || v.NumArgs() < 1 {
 		return false
+	}
+	getBufSlot := func() (ssa.ValueID, bool) {
+		if useDStack {
+			return fl.getVal(v.ArgID(1)), true
+		}
+		slot, ok := fl.preAllocSlot[v.ID()]
+		return slot, ok
 	}
 	srcGo := v.Arg(0)
 	srcT := srcGo.Type()
@@ -328,7 +336,7 @@ func (fl *funcLowerer) tryLowerStackConvert(v goir.Value) bool {
 				fl.bindSingleOrTuple(v, s3)
 				return true
 			}
-			slot, ok := fl.preAllocSlot[v.ID()]
+			slot, ok := getBufSlot()
 			if !ok {
 				return false
 			}
@@ -345,7 +353,7 @@ func (fl *funcLowerer) tryLowerStackConvert(v goir.Value) bool {
 			return true
 		}
 
-		slot, ok := fl.preAllocSlot[v.ID()]
+		slot, ok := getBufSlot()
 		if !ok {
 			return false
 		}
@@ -365,7 +373,7 @@ func (fl *funcLowerer) tryLowerStackConvert(v goir.Value) bool {
 
 	// 2. Non-escaping []byte -> string when source slice may be mutated later.
 	if sk == goir.TypeSlice && srcT.Elem().Kind() == goir.TypeUint8 && dk == goir.TypeString {
-		slot, ok := fl.preAllocSlot[v.ID()]
+		slot, ok := getBufSlot()
 		if !ok {
 			return false
 		}

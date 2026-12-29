@@ -12,7 +12,26 @@ type panicDeferWrapFrame struct {
 	hdr            coroFrameHeader
 	ex             *llgoUnwindException
 	slot           llgoEHSlot
+	dstackPop      *dstackFrame
 	fromDeferChain uint16
+}
+
+// ehAttachDStackPopIf attaches a dstack frame onto susp when susp is an active
+// panicDeferWrapFrame or goexitDeferResume wrapper frame.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func ehAttachDStackPopIf(susp, frame unsafe.Pointer) bool {
+	if susp == nil || frame == nil {
+		return false
+	}
+	pc := (*coroFrameHeader)(susp).resume
+	if (rtPanicDeferResumePC != 0 && pc == rtPanicDeferResumePC) ||
+		(rtGoexitDeferResumePC != 0 && pc == rtGoexitDeferResumePC) {
+		(*panicDeferWrapFrame)(susp).dstackPop = (*dstackFrame)(frame)
+		return true
+	}
+	return false
 }
 
 //go:noinline
@@ -28,6 +47,10 @@ func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 		child := w.hdr.child
 		w.hdr.child = nil
 		rtFreeCoroChain(child)
+	}
+	if ds := w.dstackPop; ds != nil {
+		w.dstackPop = nil
+		dstackUnwindIncluding(ds)
 	}
 	ex := w.ex
 	w.ex = nil
@@ -103,6 +126,10 @@ func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) {
 		if w.ex != nil {
 			ehUnlinkInFlight(w.ex)
 			w.ex = nil
+		}
+		if ds := w.dstackPop; ds != nil {
+			w.dstackPop = nil
+			dstackUnwindIncluding(ds)
 		}
 	}
 }
@@ -245,6 +272,10 @@ func ehLeavePanicDeferSlot(w *panicDeferWrapFrame) {
 					w.hdr.child = nil
 					rtFreeCoroChain(ch)
 				}
+				if ds := w.dstackPop; ds != nil {
+					w.dstackPop = nil
+					dstackUnwindIncluding(ds)
+				}
 			}
 		}
 	}
@@ -303,6 +334,10 @@ func panicDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 	}
 	if wrapTok != ehWrapNoTok {
 		ehLeaveWrap(wrapTok)
+	}
+	if ds := w.dstackPop; ds != nil {
+		w.dstackPop = nil
+		dstackUnwindIncluding(ds)
 	}
 	ex := w.ex
 	w.ex = nil

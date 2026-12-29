@@ -94,6 +94,9 @@ func (d *Driver) lowerPackageToCGU(
 	if err := coro.LowerInto(work, prep.facts, coro.Options{
 		Mode:         coroMode,
 		OptimizeSize: (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !pkgGC.DisableOpt,
+		DisableDStack: prep.spec.IsFreestanding() || prep.spec.GOARCH == "wasm" ||
+			prep.spec.GOOS == "wasip1" || prep.spec.GOOS == "js" ||
+			prep.spec.WordSize() != 8 || prep.spec.PtrSize() != 8,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 5 coro %s: %w", pkgPath, err)
 	}

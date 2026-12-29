@@ -119,6 +119,10 @@ func ehDirectHostMatchesOwnerFP(wantFP uintptr) bool { _ = wantFP; return false 
 func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) { _, _ = frame, resumePC }
 
 //go:nosplit
+//go:nowritebarrierrec
+func ehAttachDStackPopIf(susp, frame unsafe.Pointer) bool { _, _ = susp, frame; return false }
+
+//go:nosplit
 func ehSaveAndClear() (unsafe.Pointer, unsafe.Pointer) { return nil, nil }
 
 const (
