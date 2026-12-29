@@ -11,6 +11,7 @@ import (
 
 const (
 	elfSHFLinkOrder   elf.SectionFlag = 0x80
+	elfSHFExclude     elf.SectionFlag = 0x80000000
 	elfSHTLLVMAddrSig elf.SectionType = 0x6fff4c03
 )
 
@@ -137,7 +138,7 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 
 	secMap := make([]int, len(ef.Sections))
 	newSecs := []secEntry{{typ: elf.SHT_NULL}}
-	oldSymtabIdx, newSymtabIdx, newShndxIdx, newShstrIdx := -1, -1, -1, -1
+	oldSymtabIdx, newSymtabIdx, newShndxIdx, newShstrIdx, addrSigIdx := -1, -1, -1, -1, -1
 
 	for i := 1; i < len(ef.Sections); i++ {
 		if drop[i] {
@@ -164,6 +165,10 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 			oldSymtabIdx, newSymtabIdx = i, ni
 		case elf.SHT_SYMTAB_SHNDX:
 			newShndxIdx = ni
+		case elfSHTLLVMAddrSig:
+			if addrSigIdx < 0 {
+				addrSigIdx = ni
+			}
 		}
 		if i == oldShstr {
 			newShstrIdx = ni
@@ -431,6 +436,7 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 		strSecSymIdx = writeLocalSecSym(0, strSecIdx)
 	}
 
+	var pclnAddrSigSyms []uint32
 	for i, f := range sortedFuncs {
 		cp := batch.Payloads[i]
 		funcSecNew := 0
@@ -501,6 +507,9 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 		if rerr != nil {
 			return nil, fmt.Errorf("objpcln: remap llgo_pcln func %q: %w", f.GoName, rerr)
 		}
+		if len(f.Lines) > 0 && fnSymIdx != 0 {
+			pclnAddrSigSyms = append(pclnAddrSigSyms, fnSymIdx)
+		}
 		relData := make([]byte, int(relEntSz)*2)
 		writeELFReloc(is64, bo, useRela, relData[0:relEntSz], 0, fnSymIdx, absRType)
 		writeELFReloc(is64, bo, useRela, relData[relEntSz:relEntSz*2], ptrSize, paySymIdx, absRType)
@@ -524,6 +533,29 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 			bo.PutUint32(members[nMem:nMem+4], uint32(relIdx))
 			nMem += 4
 			newSecs[grpSecNew].data = append(newSecs[grpSecNew].data, members[:nMem]...)
+		}
+	}
+
+	if len(pclnAddrSigSyms) > 0 {
+		// Record PCLN-lined Go functions in SHT_LLVM_ADDRSIG so --icf=safe
+		// preserves distinct function PCs for stack tracebacks while still
+		// folding identical line-less stubs and read-only data.
+		if addrSigIdx >= 0 && newSecs[addrSigIdx].link == uint32(newSymtabIdx) {
+			updated, aerr := appendELFAddrSigSyms(newSecs[addrSigIdx].data, pclnAddrSigSyms)
+			if aerr != nil {
+				return nil, fmt.Errorf("objpcln: update %q: %w", newSecs[addrSigIdx].name, aerr)
+			}
+			newSecs[addrSigIdx].data = updated
+		} else {
+			updated, aerr := appendELFAddrSigSyms(nil, pclnAddrSigSyms)
+			if aerr != nil {
+				return nil, fmt.Errorf("objpcln: encode .llvm_addrsig: %w", aerr)
+			}
+			newSecs = append(newSecs, secEntry{
+				name: ".llvm_addrsig", typ: elfSHTLLVMAddrSig,
+				flags: elfSHFExclude, link: uint32(newSymtabIdx),
+				addralign: 1, data: updated,
+			})
 		}
 	}
 
@@ -671,76 +703,4 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF, writablePCLN bool)
 	}
 	copy(raw[:ehdrSize], hbuf.Bytes())
 	return raw, nil
-}
-
-func remapELFAddrSigSyms(data []byte, symMap []uint32) ([]byte, error) {
-	if len(data) == 0 {
-		return data, nil
-	}
-	out := make([]byte, 0, len(data))
-	for pos := 0; pos < len(data); {
-		idx, n := binary.Uvarint(data[pos:])
-		if n <= 0 {
-			return nil, fmt.Errorf("invalid ULEB128 symbol index at offset %d", pos)
-		}
-		pos += n
-		if idx >= uint64(len(symMap)) {
-			return nil, fmt.Errorf("addrsig symbol index %d out of range [0,%d)", idx, len(symMap))
-		}
-		if mapped := symMap[idx]; mapped != 0 {
-			out = binary.AppendUvarint(out, uint64(mapped))
-		}
-	}
-	return out, nil
-}
-
-func remapELFRelocSyms(is64 bool, bo binary.ByteOrder, isRela bool, data []byte, remap func(uint32) (uint32, error)) error {
-	entSz := 8
-	if is64 {
-		if isRela {
-			entSz = 24
-		} else {
-			entSz = 16
-		}
-	} else if isRela {
-		entSz = 12
-	}
-	for off := 0; off+entSz <= len(data); off += entSz {
-		if is64 {
-			info := bo.Uint64(data[off+8 : off+16])
-			sym, err := remap(uint32(info >> 32))
-			if err != nil {
-				return err
-			}
-			bo.PutUint64(data[off+8:off+16], (uint64(sym)<<32)|(info&0xffffffff))
-		} else {
-			info := bo.Uint32(data[off+4 : off+8])
-			sym, err := remap(info >> 8)
-			if err != nil {
-				return err
-			}
-			bo.PutUint32(data[off+4:off+8], (sym<<8)|(info&0xff))
-		}
-	}
-	return nil
-}
-
-func writeELFReloc(is64 bool, bo binary.ByteOrder, isRela bool, dst []byte, rOff uint64, symIdx, rType uint32) {
-	writeELFRelocAddend(is64, bo, isRela, dst, rOff, symIdx, rType, 0)
-}
-
-func writeELFRelocAddend(is64 bool, bo binary.ByteOrder, isRela bool, dst []byte, rOff uint64, symIdx, rType uint32, addend int64) {
-	if is64 {
-		bo.PutUint64(dst[0:8], rOff)
-		bo.PutUint64(dst[8:16], (uint64(symIdx)<<32)|uint64(rType))
-		if isRela {
-			bo.PutUint64(dst[16:24], uint64(addend))
-		}
-	} else {
-		bo.PutUint32(dst[0:4], uint32(rOff))
-		bo.PutUint32(dst[4:8], (symIdx<<8)|(rType&0xff))
-		if isRela {
-			bo.PutUint32(dst[8:12], uint32(int32(addend)))
-		}
-	}
 }

@@ -182,6 +182,7 @@ func netpollClose(fd uintptr) int32 {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func netpollArm(pd *pollDesc, mode int) {
 	_, _ = pd, mode
 }
@@ -218,7 +219,7 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 	} else if !rtAtomicCas32(&rtNetpollBusyPad.busy, 0, 1) {
 		for {
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 ||
-				rtPollWaiterCount() == 0 ||
+				!rtPollHasWaiters() ||
 				(rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 && rtHasIdleP()) {
 				return nil, 0, 0
 			}
@@ -228,7 +229,7 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 			}
 			rtProcPause()
 		}
-		if rtPollWaiterCount() == 0 ||
+		if !rtPollHasWaiters() ||
 			(rtAtomicLoadRelaxed32(&rtSched.globLen) != 0 && rtHasIdleP()) {
 			rtAtomicStore32(&rtNetpollBusyPad.busy, 0)
 			return nil, 0, 0
@@ -329,8 +330,8 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		netpollBreak()
 	}
 	var readyGs [257]*g
+	var shardDeltas [rtPollWaiterShardCount]int32
 	nReady := 0
-	var delta int32
 	for i := 0; i < evCount; i++ {
 		rg, wg, d := rtPollCollectOne(readyPDs[i], readyModes[i])
 		if rg != nil && nReady < len(readyGs) {
@@ -341,7 +342,9 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 			readyGs[nReady] = wg
 			nReady++
 		}
-		delta += d
+		if d != 0 {
+			shardDeltas[rtPollShardFor(readyPDs[i])] += d
+		}
 	}
 	if evCount > 0 {
 		rtAtomicXadd32(&winCancelSeq, 1)
@@ -353,7 +356,7 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		if sg := (*g)(rtAtomicXchgPtr(&rtWinSigWaitG, nil)); sg != nil && nReady < len(readyGs) {
 			readyGs[nReady] = sg
 			nReady++
-			delta--
+			shardDeltas[0]--
 		}
 	}
 	if nReady == 0 {
@@ -380,7 +383,11 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		} else if goreadyNoWake(readyGs[0], false) {
 			wakeN = 1
 		}
-		rtPollAdjustWaiters(delta)
+		for s := uint32(0); s < rtPollWaiterShardCount; s++ {
+			if d := shardDeltas[s]; d != 0 {
+				rtPollAdjustWaitersShard(s, d)
+			}
+		}
 		if hadP {
 			rtEnsurePForGo(mp)
 		}
@@ -396,7 +403,11 @@ func netpollPollDispatch(delayNs int64, callerM *mState, returnFirst bool) (*g, 
 		wakeN += w
 	}
 	rtPollFlushGlobBatch(globHead, globTail, globN)
-	rtPollAdjustWaiters(delta)
+	for s := uint32(0); s < rtPollWaiterShardCount; s++ {
+		if d := shardDeltas[s]; d != 0 {
+			rtPollAdjustWaitersShard(s, d)
+		}
+	}
 	if hadP {
 		rtEnsurePForGo(mp)
 	}

@@ -53,7 +53,7 @@ func rtTimerNotifySchedSlow(w uint64) {
 			return
 		}
 		if rtAtomicCas64(&rtTimerNextWhen, cur, w) {
-			rtTimerNotifySched()
+			rtTimerNotifySched(w)
 			return
 		}
 	}
@@ -61,23 +61,33 @@ func rtTimerNotifySchedSlow(w uint64) {
 
 //go:noinline
 //go:nosplit
-func rtTimerNotifySched() {
-	rtSysmonWake()
+func rtTimerNotifySched(w uint64) {
+	if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
 	if rtMultiM == 0 {
 		return
 	}
 	rtAtomicFence()
-	if rtAtomicLoad32(&rtNetpollOwner) != 0 {
-		if rtSchedStatsOn {
-			rtSchedStatIncNetpollBreak()
+	owner := rtAtomicLoad32(&rtNetpollOwner)
+	if owner != 0 {
+		until := rtAtomicLoadRelaxed64(&rtNetpollBusyPad.pollUntil)
+		if until == 0 || w < until {
+			if rtSchedStatsOn {
+				rtSchedStatIncNetpollBreak()
+			}
+			netpollBreak()
 		}
-		netpollBreak()
 	}
-	if rtIdleWorkerCount() > 0 {
+	if owner == 0 && rtIdleWorkerCount() > 0 {
 		rtWakeP()
 	}
-	rtWakeExtPoller()
-	rtWakeMainM()
+	if rtAtomicLoadRelaxed64(&rtExtWaiters) != 0 {
+		rtWakeExtPoller()
+	}
+	if owner == 2 || (rtAtomicLoadRelaxed32(&rtMainParked) != 0 && rtAtomicLoadRelaxed32(&rtActiveWorkers) == 0) {
+		rtWakeMainM()
+	}
 }
 
 //go:nosplit
@@ -233,6 +243,7 @@ func rtTimersPoll(now int64) int {
 			}
 			var adjMin int64
 			batchWake := 0
+			locked := true
 			ts.mu.lockWithM(mp)
 			if ts.heapLen > 0 {
 				adjMin = ts.adjustLocked(mp, now, zombiesOnly)
@@ -240,7 +251,7 @@ func rtTimersPoll(now int64) int {
 					totalFired++
 					if item.wakeG != nil {
 						if item.f == nil && item.pollMode == rtTimerPollNone {
-							if goreadyNoWake(item.wakeG, ts.heapLen == 0) {
+							if goreadyNoWake(item.wakeG, rtAtomicLoadRelaxed32(&ts.len) == 0) {
 								batchWake++
 							}
 						} else {
@@ -276,16 +287,26 @@ func rtTimersPoll(now int64) int {
 						mp.firingTimer = nil
 					}
 					rtAtomicXadd32(&rtTimersRunning, -1)
+					if rtAtomicLoadRelaxed32(&ts.len) == 0 {
+						locked = false
+						break
+					}
 					now = osNanotime()
+					if nextW := ts.wakeTime(); (nextW == 0 || nextW > now) && !(isLocal && int(ts.zombieCount()) > int(rtAtomicLoadRelaxed32(&ts.len))/4) {
+						locked = false
+						break
+					}
 					ts.mu.lockWithM(mp)
 				}
-				if ts.heapLen > 0 && isLocal && int(ts.zombieCount()) > ts.heapLen/4 {
+				if locked && ts.heapLen > 0 && isLocal && int(ts.zombieCount()) > ts.heapLen/4 {
 					if m := ts.adjustLocked(mp, now, true); m > 0 && (adjMin == 0 || m < adjMin) {
 						adjMin = m
 					}
 				}
 			}
-			ts.unlockWithM(mp)
+			if locked {
+				ts.unlockWithM(mp)
+			}
 			if batchWake > 0 {
 				rtWakePN(batchWake)
 			}
@@ -393,7 +414,7 @@ func rtSleepArmTimer(mp *mState, gp *g, t *rtTimer, deadline int64, reused, park
 				goparkOnG(gp, waitReasonSleep)
 			}
 			ts.addHeapLocked(t)
-			rtAtomicStore32(&ts.len, uint32(ts.heapLen))
+			rtAtomicStoreRelaxed32(&ts.len, uint32(ts.heapLen))
 			t.unlockWithM(mp)
 			ts.mu.unlockWithM(mp)
 		}
@@ -404,10 +425,10 @@ func rtSleepArmTimer(mp *mState, gp *g, t *rtTimer, deadline int64, reused, park
 			goparkOnG(gp, waitReasonSleep)
 		}
 		t.state = timerHeaped
-		rtAtomicStore32(&t.astate, timerHeaped)
+		rtAtomicStoreRelaxed32(&t.astate, timerHeaped)
 		t.ts = ts
 		ts.addHeapLocked(t)
-		rtAtomicStore32(&ts.len, uint32(ts.heapLen))
+		rtAtomicStoreRelaxed32(&ts.len, uint32(ts.heapLen))
 		ts.mu.unlockWithM(mp)
 	}
 	if adjMin > 0 && adjMin < deadline {
@@ -458,7 +479,7 @@ func rtSleepNs(ns int64) {
 		rtPublishLeafFrame(frameRaw, pc)
 		return
 	}
-	if gp := rtCurrentG(); gp != nil && (rtMultiM != 0 || !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0) {
+	if gp := rtCurrentG(); gp != nil && (rtMultiM != 0 || !runqEmpty() || rtTimerCount() > 0 || rtPollHasWaiters()) {
 		mp := rtTimerCurM()
 		t := gp.timer
 		reused := true

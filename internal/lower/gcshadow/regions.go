@@ -323,7 +323,7 @@ func tryMultiRegionPlan(
 			headers = append(headers, bid)
 		}
 	}
-	if len(headers) == 0 || len(headers) > 4 {
+	if len(headers) == 0 || len(headers) > 16 {
 		return shadowPlan{}, false
 	}
 

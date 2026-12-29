@@ -248,7 +248,7 @@ func collectDStackItems(
 					srcT = v.Arg(0).Type()
 				}
 				if !srcT.Valid() || srcT.Kind() == goir.TypeInterface || srcT.Size() <= 0 ||
-					srcT.Align() > 16 || goir.IsDirectIface(srcT) {
+					srcT.Align() > 16 || goir.IsDirectIface(srcT) || goir.IsStaticBoxedConcreteMakeIface(v) {
 					continue
 				}
 				off := alignUp(payOff, max(srcT.Align(), 1))

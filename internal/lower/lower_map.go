@@ -6,6 +6,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -618,4 +619,25 @@ func (fl *funcLowerer) lowerMapIterNext(v goir.Value) error {
 	fl.curBlk = bJoin
 	fl.tupleResults[v.ID()] = out
 	return nil
+}
+
+// isReadOnlyMapsLookupSym reports whether sym is a read-only internal/runtime/maps
+// lookup helper that never allocates or resumes after a GC safepoint (panicking
+// key-hash/key-equal paths unwind strictly out without resuming the lookup frame).
+func isReadOnlyMapsLookupSym(sym string) bool {
+	if rtcontract.IsNoAllocMapsLookupSym(sym) {
+		return true
+	}
+	switch sym {
+	case "runtime.mapaccess1",
+		"runtime.mapaccess2",
+		"(*internal/runtime/maps.Map).getWithKey",
+		"(*internal/runtime/maps.Map).getWithKeySmall",
+		"(*internal/runtime/maps.Map).getWithoutKey",
+		"(*internal/runtime/maps.Map).getWithoutKeySmall",
+		"(*internal/runtime/maps.table).getWithKey",
+		"(*internal/runtime/maps.table).getWithoutKey":
+		return true
+	}
+	return false
 }

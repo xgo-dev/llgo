@@ -114,9 +114,8 @@ type mState struct {
 	mainWaitRoot unsafe.Pointer
 	firingTimer  unsafe.Pointer
 
-	// External C thread node, callback stack, concurrent GC WB/mark state, STW FP,
-	// transparent EH wrapper FP stack (56 B), intrusive FIFO P-waiter links (16 B),
-	// and tail padding (mState <= 1976 B).
+	// External thread, GC WB/mark, STW FP, EH wrap (56 B), P-waiter links (16 B),
+	// and Linux vDSO getrandom state (8 B) (mState == 1976 B).
 	extNode      unsafe.Pointer
 	cbStack      unsafe.Pointer
 	wbBuf        unsafe.Pointer
@@ -128,9 +127,9 @@ type mState struct {
 		overflow           uintptr
 		n, cap, base, _pad uint32
 	}
-	pWaitPrev uintptr
-	pWaitNext uintptr
-	_padEnd   [8]byte
+	pWaitPrev       uintptr
+	pWaitNext       uintptr
+	vgetrandomState uintptr
 }
 
 // tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache

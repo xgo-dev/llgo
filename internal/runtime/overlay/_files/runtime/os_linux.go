@@ -167,14 +167,18 @@ func osScavengePages(p unsafe.Pointer, size uintptr) {
 //go:nosplit
 func osNanotime() int64 {
 	ts := linuxTSPtr()
-	rawSyscall5(sysNrClockGettime, linuxClockMonotonic, uintptr(unsafe.Pointer(ts)), 0, 0, 0)
+	if !vdsoClockGettime(linuxClockMonotonic, ts) {
+		rawSyscall5(sysNrClockGettime, linuxClockMonotonic, uintptr(unsafe.Pointer(ts)), 0, 0, 0)
+	}
 	return int64(ts.sec)*1_000_000_000 + int64(ts.nsec)
 }
 
 //go:nosplit
 func osWalltimeNs() int64 {
 	ts := linuxTSPtr()
-	rawSyscall5(sysNrClockGettime, linuxClockRealtime, uintptr(unsafe.Pointer(ts)), 0, 0, 0)
+	if !vdsoClockGettime(linuxClockRealtime, ts) {
+		rawSyscall5(sysNrClockGettime, linuxClockRealtime, uintptr(unsafe.Pointer(ts)), 0, 0, 0)
+	}
 	return int64(ts.sec)*1_000_000_000 + int64(ts.nsec)
 }
 

@@ -569,6 +569,7 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 func gcExtDrainMCaches(mp *mState) {
 	gcFlushAndReleaseMCache(mp)
 	rtFlushMCFrameCache(mp)
+	vgetrandomDestroy(mp)
 	if mp.sudogCache != nil {
 		head := (*sudog)(mp.sudogCache)
 		tail := head

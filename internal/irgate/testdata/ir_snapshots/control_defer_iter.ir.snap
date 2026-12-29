@@ -277,175 +277,161 @@ bb45:
 define hidden i64 @"main.ShowcaseDeferRecover"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) personality ptr @__llgo_eh_personality {
 bb0:
   %v0 = alloca [8 x i8], align 8
-  %v1 = alloca [16 x i8], align 8
-  %v2 = alloca [8 x i8], align 8
-  %v3 = alloca [64 x i8], align 8
+  %v1 = alloca [8 x i8], align 8
+  %v2 = alloca [64 x i8], align 8
+  %v3 = alloca [8 x i8], align 8
   %v4 = alloca [8 x i8], align 8
-  %v5 = alloca [8 x i8], align 8
-  %v6 = alloca [56 x i8], align 8
-  %v7 = getelementptr i8, ptr %v6, i64 16
-  store ptr null, ptr %v7, align 8
-  %v8 = getelementptr i8, ptr %v6, i64 8
-  store i32 1, ptr %v8, align 4
-  %v9 = getelementptr i8, ptr %v6, i64 12
-  store i32 2, ptr %v9, align 4
-  %v10 = getelementptr i8, ptr %v6, i64 24
+  %v5 = alloca [48 x i8], align 8
+  %v6 = getelementptr i8, ptr %v5, i64 8
+  store i32 0, ptr %v6, align 4
+  %v7 = getelementptr i8, ptr %v5, i64 12
+  store i32 2, ptr %v7, align 4
+  %v8 = getelementptr i8, ptr %v5, i64 16
+  store ptr %v3, ptr %v8, align 8
+  %v9 = getelementptr i8, ptr %v5, i64 24
+  store ptr @"rtti.type.ptr.<hash>", ptr %v9, align 8
+  %v10 = getelementptr i8, ptr %v5, i64 32
   store ptr %v4, ptr %v10, align 8
-  %v11 = getelementptr i8, ptr %v6, i64 32
+  %v11 = getelementptr i8, ptr %v5, i64 40
   store ptr @"rtti.type.ptr.<hash>", ptr %v11, align 8
-  %v12 = getelementptr i8, ptr %v6, i64 40
-  store ptr %v5, ptr %v12, align 8
-  %v13 = getelementptr i8, ptr %v6, i64 48
-  store ptr @"rtti.type.ptr.<hash>", ptr %v13, align 8
-  call void @"runtime.gcPushN"(ptr %arg1, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  store volatile i64 0, ptr %v2, align 8
+  call void @"runtime.gcPushN"(ptr %arg1, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  store volatile i64 0, ptr %v1, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
   store i64 0, ptr %v0, align 8
+  store ptr %v0, ptr %v3, align 8
+  %v12 = load volatile i64, ptr %v1, align 8
+  %v13 = or i64 %v12, 1
+  store volatile i64 %v13, ptr %v1, align 8
   store ptr %v0, ptr %v4, align 8
-  %v14 = load volatile i64, ptr %v2, align 8
-  %v15 = or i64 %v14, 1
-  store volatile i64 %v15, ptr %v2, align 8
-  store ptr %v0, ptr %v5, align 8
-  %v16 = load volatile i64, ptr %v2, align 8
-  %v17 = or i64 %v16, 2
-  store volatile i64 %v17, ptr %v2, align 8
+  %v14 = load volatile i64, ptr %v1, align 8
+  %v15 = or i64 %v14, 2
+  store volatile i64 %v15, ptr %v1, align 8
   store i64 %arg0, ptr %v0, align 8
-  %v18 = icmp slt i64 %arg0, 0
-  %v19 = call i1 @"llvm.expect.i1"(i1 %v18, i1 false)
-  br i1 %v19, label %bb2, label %bb1
+  %v16 = icmp slt i64 %arg0, 0
+  %v17 = call i1 @"llvm.expect.i1"(i1 %v16, i1 false)
+  br i1 %v17, label %bb2, label %bb1
 bb1:
-  %v20 = load i64, ptr %v0, align 8
-  store i64 %v20, ptr %v0, align 8
-  %v21 = load volatile i64, ptr %v2, align 8
-  %v22 = and i64 %v21, 2
-  %v23 = icmp ne i64 %v22, 0
-  br i1 %v23, label %bb3, label %bb4
+  %v18 = load i64, ptr %v0, align 8
+  store i64 %v18, ptr %v0, align 8
+  %v19 = load volatile i64, ptr %v1, align 8
+  %v20 = and i64 %v19, 2
+  %v21 = icmp ne i64 %v20, 0
+  br i1 %v21, label %bb3, label %bb4
 bb2:
-  %v24 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
-  %v25 = insertvalue { ptr, i64 } %v24, i64 3, 1
-  store { ptr, i64 } %v25, ptr %v1, align 8
-  %v26 = call ptr @"runtime.convT"(ptr @"rtti.type.string.<hash>", ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
-  %v27 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.string.<hash>", 0
-  %v28 = insertvalue { ptr, ptr } %v27, ptr %v26, 1
-  %v29 = extractvalue { ptr, ptr } %v28, 1
-  %v30 = getelementptr i8, ptr %v6, i64 16
-  store ptr %v29, ptr %v30, align 8
-  invoke void @"runtime.gopanic"({ ptr, ptr } %v28, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  %v22 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
+  %v23 = insertvalue { ptr, i64 } %v22, i64 3, 1
+  %v24 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.string.<hash>", 0
+  %v25 = insertvalue { ptr, ptr } %v24, ptr @"main.$cbox.0", 1
+  invoke void @"runtime.gopanic"({ ptr, ptr } %v25, ptr swiftself nonnull dereferenceable(64) %arg1) cold
           to label %bb10 unwind label %bb11
 bb3:
-  %v31 = and i64 %v21, -3
-  store volatile i64 %v31, ptr %v2, align 8
-  %v32 = load ptr, ptr %v5, align 8
-  invoke void @"main.ShowcaseDeferRecover$func2"(ptr %v32, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  %v26 = and i64 %v19, -3
+  store volatile i64 %v26, ptr %v1, align 8
+  %v27 = load ptr, ptr %v4, align 8
+  invoke void @"main.ShowcaseDeferRecover$func2"(ptr %v27, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
           to label %bb4 unwind label %bb5
 bb4:
-  %v33 = load volatile i64, ptr %v2, align 8
-  %v34 = and i64 %v33, 1
-  %v35 = icmp ne i64 %v34, 0
-  br i1 %v35, label %bb7, label %bb8
+  %v28 = load volatile i64, ptr %v1, align 8
+  %v29 = and i64 %v28, 1
+  %v30 = icmp ne i64 %v29, 0
+  br i1 %v30, label %bb7, label %bb8
 bb5:
-  %v36 = landingpad { ptr, i32 }
+  %v31 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v37 = extractvalue { ptr, i32 } %v36, 0
-  store ptr %v6, ptr %arg1, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v3, ptr %v37, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v32 = extractvalue { ptr, i32 } %v31, 0
+  store ptr %v5, ptr %arg1, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v32, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb6
 bb6:
-  %v38 = phi ptr [ %v37, %bb5 ], [ %v39, %bb9 ], [ %v40, %bb11 ]
-  %v41 = load volatile i64, ptr %v2, align 8
-  %v42 = and i64 %v41, 2
-  %v43 = icmp ne i64 %v42, 0
-  br i1 %v43, label %bb12, label %bb13
+  %v33 = phi ptr [ %v32, %bb5 ], [ %v34, %bb9 ], [ %v35, %bb11 ]
+  %v36 = load volatile i64, ptr %v1, align 8
+  %v37 = and i64 %v36, 2
+  %v38 = icmp ne i64 %v37, 0
+  br i1 %v38, label %bb12, label %bb13
 bb7:
-  %v44 = and i64 %v33, -2
-  store volatile i64 %v44, ptr %v2, align 8
-  %v45 = load ptr, ptr %v4, align 8
-  invoke void @"main.ShowcaseDeferRecover$func1"(ptr %v45, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  %v39 = and i64 %v28, -2
+  store volatile i64 %v39, ptr %v1, align 8
+  %v40 = load ptr, ptr %v3, align 8
+  invoke void @"main.ShowcaseDeferRecover$func1"(ptr %v40, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
           to label %bb8 unwind label %bb9
 bb8:
-  %v46 = load i64, ptr %v0, align 8
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  ret i64 %v46
+  %v41 = load i64, ptr %v0, align 8
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 %v41
 bb9:
-  %v47 = landingpad { ptr, i32 }
+  %v42 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v39 = extractvalue { ptr, i32 } %v47, 0
-  store ptr %v6, ptr %arg1, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v3, ptr %v39, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v34 = extractvalue { ptr, i32 } %v42, 0
+  store ptr %v5, ptr %arg1, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v34, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb6
 bb10:
   unreachable
 bb11:
-  %v48 = landingpad { ptr, i32 }
+  %v43 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v40 = extractvalue { ptr, i32 } %v48, 0
-  store ptr %v6, ptr %arg1, align 8
-  %v49 = getelementptr i8, ptr %v6, i64 16
-  store ptr null, ptr %v49, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v3, ptr %v40, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v35 = extractvalue { ptr, i32 } %v43, 0
+  store ptr %v5, ptr %arg1, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v35, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   br label %bb6
 bb12:
-  %v50 = and i64 %v41, -3
-  store volatile i64 %v50, ptr %v2, align 8
-  %v51 = load ptr, ptr %v5, align 8
-  %v52 = getelementptr i8, ptr %v6, i64 16
-  store ptr null, ptr %v52, align 8
-  %v53 = getelementptr i8, ptr %v6, i64 24
-  store ptr %v4, ptr %v53, align 8
-  %v54 = getelementptr i8, ptr %v6, i64 40
-  store ptr %v5, ptr %v54, align 8
-  invoke void @"main.ShowcaseDeferRecover$func2"(ptr %v51, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  %v44 = and i64 %v36, -3
+  store volatile i64 %v44, ptr %v1, align 8
+  %v45 = load ptr, ptr %v4, align 8
+  %v46 = getelementptr i8, ptr %v5, i64 16
+  store ptr %v3, ptr %v46, align 8
+  %v47 = getelementptr i8, ptr %v5, i64 32
+  store ptr %v4, ptr %v47, align 8
+  invoke void @"main.ShowcaseDeferRecover$func2"(ptr %v45, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
           to label %bb13 unwind label %bb14
 bb13:
-  %v55 = phi ptr [ %v38, %bb6 ], [ %v38, %bb12 ], [ %v56, %bb14 ]
-  %v57 = load volatile i64, ptr %v2, align 8
-  %v58 = and i64 %v57, 1
-  %v59 = icmp ne i64 %v58, 0
-  br i1 %v59, label %bb15, label %bb16
+  %v48 = phi ptr [ %v33, %bb6 ], [ %v33, %bb12 ], [ %v49, %bb14 ]
+  %v50 = load volatile i64, ptr %v1, align 8
+  %v51 = and i64 %v50, 1
+  %v52 = icmp ne i64 %v51, 0
+  br i1 %v52, label %bb15, label %bb16
 bb14:
-  %v60 = landingpad { ptr, i32 }
+  %v53 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v56 = extractvalue { ptr, i32 } %v60, 0
-  store ptr %v6, ptr %arg1, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v3, ptr %v56, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v49 = extractvalue { ptr, i32 } %v53, 0
+  store ptr %v5, ptr %arg1, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v49, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb13
 bb15:
-  %v61 = and i64 %v57, -2
-  store volatile i64 %v61, ptr %v2, align 8
-  %v62 = load ptr, ptr %v4, align 8
-  %v63 = getelementptr i8, ptr %v6, i64 16
-  store ptr null, ptr %v63, align 8
-  %v64 = getelementptr i8, ptr %v6, i64 24
-  store ptr %v4, ptr %v64, align 8
-  %v65 = getelementptr i8, ptr %v6, i64 40
-  store ptr %v5, ptr %v65, align 8
-  invoke void @"main.ShowcaseDeferRecover$func1"(ptr %v62, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  %v54 = and i64 %v50, -2
+  store volatile i64 %v54, ptr %v1, align 8
+  %v55 = load ptr, ptr %v3, align 8
+  %v56 = getelementptr i8, ptr %v5, i64 16
+  store ptr %v3, ptr %v56, align 8
+  %v57 = getelementptr i8, ptr %v5, i64 32
+  store ptr %v4, ptr %v57, align 8
+  invoke void @"main.ShowcaseDeferRecover$func1"(ptr %v55, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
           to label %bb16 unwind label %bb17
 bb16:
-  %v66 = phi ptr [ %v55, %bb13 ], [ %v55, %bb15 ], [ %v67, %bb17 ]
-  %v68 = call i1 @__llgo_eh_end_catch(ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br i1 %v68, label %bb18, label %bb19
+  %v58 = phi ptr [ %v48, %bb13 ], [ %v48, %bb15 ], [ %v59, %bb17 ]
+  %v60 = call i1 @__llgo_eh_end_catch(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br i1 %v60, label %bb18, label %bb19
 bb17:
-  %v69 = landingpad { ptr, i32 }
+  %v61 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v67 = extractvalue { ptr, i32 } %v69, 0
-  store ptr %v6, ptr %arg1, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v3, ptr %v67, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v59 = extractvalue { ptr, i32 } %v61, 0
+  store ptr %v5, ptr %arg1, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v59, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb16
 bb18:
-  %v70 = load i64, ptr %v0, align 8
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  ret i64 %v70
+  %v62 = load i64, ptr %v0, align 8
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 %v62
 bb19:
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  %v71 = insertvalue { ptr, i32 } poison, ptr %v66, 0
-  %v72 = insertvalue { ptr, i32 } %v71, i32 0, 1
-  resume { ptr, i32 } %v72
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v63 = insertvalue { ptr, i32 } poison, ptr %v58, 0
+  %v64 = insertvalue { ptr, i32 } %v63, i32 0, 1
+  resume { ptr, i32 } %v64
 }
 
 define hidden void @"main.ShowcaseDeferRecover$func1"(ptr %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {

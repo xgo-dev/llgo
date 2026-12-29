@@ -344,7 +344,8 @@ func assignAllocPlacement(
 			} else {
 				newFlags &^= goir.FlagDStack
 				if !esc && cs && concT.Valid() && concT.Kind() != goir.TypeInterface &&
-					concT.Size() > 0 && concT.Size() <= MaxCrossSuspendDStackBytes && concT.Align() <= 16 {
+					concT.Size() > 0 && concT.Size() <= MaxCrossSuspendDStackBytes && concT.Align() <= 16 &&
+					!goir.IsStaticBoxedConcreteMakeIface(v) {
 					newFlags |= goir.FlagCrossSuspend
 				}
 			}

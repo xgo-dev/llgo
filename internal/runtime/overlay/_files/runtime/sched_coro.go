@@ -532,6 +532,13 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 		rtWakeP()
 		return false
 	}
+	if rtMultiM != 0 {
+		if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
+			if uint32(ext>>32) > 0 || (uint32(ext) > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
+				rtWakeExtPoller()
+			}
+		}
+	}
 
 	var t *tlsState
 	if mp != nil && mp.tls != nil {
