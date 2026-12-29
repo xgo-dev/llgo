@@ -396,6 +396,7 @@ func init() {
 		"runtime.gcWorkDrainAllToMarkStackSTW",
 		"runtime.gcWorkPushLocal",
 		"runtime.globRunqPop",
+		"runtime.netpollArm",
 		"runtime.netpollClose",
 		"runtime.netpollInit",
 		"runtime.netpollOpen",
@@ -472,6 +473,9 @@ func init() {
 		"runtime.gcWBAllocBuf",
 		"runtime.gcWBBufferSlow",
 		"runtime.gcWBFlushM",
+		"runtime.netpollArmLinuxWrite",
+		"runtime.netpollDisarmLinuxWriteOnce",
+		"runtime.netpollFinishLinuxLarge",
 		"runtime.netpollFinishLinuxMany",
 		"runtime.pRunqPutSlow",
 		"runtime.rtInitMainThread",
@@ -480,6 +484,8 @@ func init() {
 	)
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, MemEffect: MemNoWB, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
+		"runtime.netpollArmDarwinWrite",
+		"runtime.netpollFinishDarwinLarge",
 		"runtime.netpollFinishDarwinMany",
 	)
 }
