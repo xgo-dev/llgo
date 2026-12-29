@@ -1,6 +1,8 @@
 package reflectdata
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"slices"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -114,9 +116,6 @@ func (e *emitter) collectPromotedEmbeddedMethods() {
 		if !isDataType(t) || t.Kind() != goir.TypeStruct || t.NumFields() == 0 {
 			continue
 		}
-		if declPkg := typeDeclPkgPath(t); declPkg != "" && declPkg != e.pkg.PkgPath() {
-			continue
-		}
 		hasEmbed := false
 		for fi := range t.NumFields() {
 			if t.Field(fi).Embedded {
@@ -220,12 +219,27 @@ func (e *emitter) promoteStructMethods(
 	for _, cm := range existing {
 		haveKey[methodKey(cm.name, cm.pkgPath)] = true
 	}
+	if isNamed {
+		for _, cm := range e.callMethodsByTy[recvKey] {
+			haveKey[methodKey(cm.name, cm.pkgPath)] = true
+		}
+	}
 
-	// Stage 2 already emits promoted wrappers for exported and same-package
-	// methods; filter before allocating promotedMethodSpec or building symbols.
+	// IR build already emits promoted wrappers for boxed exported/same-package
+	// methods. Always promote missing foreign unexported methods; also promote
+	// missing exported/same-package methods when reflect typelinks are active
+	// and rootStruct is reflect-visible (e.g., declaring package of an embedded
+	// struct only inspected via composite reflect.TypeOf in a downstream package).
+	allowReflectPromoted := !e.opts.SkipTypelinks && e.isTypeReflectObservable(rootStruct)
 	wantForeignMethod := func(mname, mPkg string) (string, bool) {
-		if isExportedName(mname) || mPkg == "" || mPkg == e.pkg.PkgPath() {
-			return "", false
+		isForeignUnexp := !isExportedName(mname) && mPkg != "" && mPkg != e.pkg.PkgPath()
+		if !isForeignUnexp {
+			if !allowReflectPromoted {
+				return "", false
+			}
+			if !isExportedName(mname) && mPkg == "" {
+				return "", false
+			}
 		}
 		mk := methodKey(mname, mPkg)
 		if haveKey[mk] {
@@ -234,7 +248,16 @@ func (e *emitter) promoteStructMethods(
 		return mk, true
 	}
 
+	declPkg := typeDeclPkgPath(rootStruct)
+	isForeignStruct := isNamed && declPkg != "" && declPkg != e.pkg.PkgPath()
 	makeSym := func(mname, mPkg string) string {
+		disambig := func() string {
+			sum := sha256.Sum256([]byte(recvKey + "\x00" + anonKey + "\x00" + mPkg + "\x00" + mname))
+			return "rtti.promoted." + sanitizeHint(recvKey+anonKey) + "." + hex.EncodeToString(sum[:8]) + "." + mname
+		}
+		if isForeignStruct {
+			return disambig()
+		}
 		var base string
 		if isNamed {
 			base = "(" + recvKey + ")." + mname
@@ -242,10 +265,10 @@ func (e *emitter) promoteStructMethods(
 			base = "rtti.promoted." + anonKey + "." + mname
 		}
 		if e.pkg.Func(base).Valid() {
-			return "rtti.promoted." + sanitizeHint(recvKey+anonKey) + "." + sanitizeHint(mPkg) + "." + mname
+			return disambig()
 		}
 		if prev, exists := e.promotedBySym[base]; exists && prev.recvT.ID() != recvT.ID() {
-			return "rtti.promoted." + sanitizeHint(recvKey+anonKey) + "." + sanitizeHint(mPkg) + "." + mname
+			return disambig()
 		}
 		return base
 	}

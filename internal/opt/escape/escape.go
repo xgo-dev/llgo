@@ -137,6 +137,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	flowsFrom := make([][]ssa.ValueID, nVals)
 	// flowsTo[src] holds targets `dst` for forward reachability (loop-carried escape detection).
 	flowsTo := make([][]ssa.ValueID, nVals)
+	// aliasFrom[dst] holds deref-0 value/address provenance sources `src` (excluding
+	// store-into-container edges) so loads through aliased pointers find stored values.
+	aliasFrom := make([][]ssa.ValueID, nVals)
 
 	addFlow := func(src, dst ssa.ValueID) {
 		if src == ssa.NoValue || dst == ssa.NoValue || src == dst {
@@ -144,6 +147,15 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 		flowsFrom[dst] = append(flowsFrom[dst], src)
 		flowsTo[src] = append(flowsTo[src], dst)
+	}
+
+	addAlias := func(src, dst ssa.ValueID) {
+		if src == ssa.NoValue || dst == ssa.NoValue || src == dst {
+			return
+		}
+		flowsFrom[dst] = append(flowsFrom[dst], src)
+		flowsTo[src] = append(flowsTo[src], dst)
+		aliasFrom[dst] = append(aliasFrom[dst], src)
 	}
 
 	// Pre-index OpSelectN projections per call/tuple instruction by slot index.
@@ -172,7 +184,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		storeAdj = make([][]ssa.ValueID, nVals)
 	}
 	storedIntoRoot := make(map[ssa.ValueID][]ssa.ValueID)
-	loadedFromRoot := make(map[ssa.ValueID][]ssa.ValueID)
+	var loadSites []loadSite
 
 	recordStore := func(dst, val ssa.ValueID) {
 		mutated[dst] = true
@@ -191,13 +203,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	recordLoadFrom := func(ptr, loadedVal ssa.ValueID) {
-		if !fn.Value(loadedVal).Type().HasPointers() {
+		if ptr == ssa.NoValue || !fn.Value(loadedVal).Type().HasPointers() {
 			return
 		}
-		roots, _ := resolveStoreRoots(fn, ptr)
-		for _, r := range roots {
-			loadedFromRoot[r] = append(loadedFromRoot[r], loadedVal)
-		}
+		loadSites = append(loadSites, loadSite{ptr: ptr, loadedVal: loadedVal})
 	}
 
 	var lazyUsers [][]ssa.ValueID
@@ -228,14 +237,20 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect,
 						goir.OpForeignCall, goir.OpChanRecv:
 						// Call return-slot flow is handled by applyCallEscapeSummary.
-					case goir.OpLoad, goir.OpMapLookup:
+					case goir.OpLoad, goir.OpMapLookup, goir.OpMapIterNext, goir.OpAtomic:
 						// Reading through a pointer does not make the pointer itself escape,
 						// but a pointer loaded out of a local container aliases stored pointers.
 						if src.NumArgs() > 0 {
 							recordLoadFrom(src.ArgID(0), vid)
 						}
+					case goir.OpMakeTuple:
+						if idx := int(v.AuxInt()); idx >= 0 && idx < src.NumArgs() {
+							addAlias(src.ArgID(idx), vid)
+						} else {
+							addAlias(src.ID(), vid)
+						}
 					default:
-						addFlow(src.ID(), vid)
+						addAlias(src.ID(), vid)
 					}
 				}
 
@@ -246,9 +261,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 			case goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd,
 				goir.OpSliceSub, goir.OpSlicePtr, goir.OpStringPtr,
-				goir.OpIfaceData, goir.OpTypeAssert, goir.OpClosureEnv:
+				goir.OpIfaceData, goir.OpTypeAssert:
 				if v.NumArgs() > 0 {
-					addFlow(v.ArgID(0), vid)
+					addAlias(v.ArgID(0), vid)
 				}
 
 			case goir.OpConvert:
@@ -262,7 +277,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 						if !goir.IsPureAddressCompareUintptr(fn, vid, lazyUsers) {
 							if recons, ok := goir.IsPointerArithUintptr(fn, vid, lazyUsers); ok {
 								for _, rid := range recons {
-									addFlow(src.ID(), rid)
+									addAlias(src.ID(), rid)
 								}
 							} else if goir.IsNoEscapeCallOnlyUintptr(pkg, fn, vid, lazyUsers) {
 								mutated[src.ID()] = true
@@ -271,20 +286,30 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 							}
 						}
 					} else if !isStringToBytes(v) {
-						addFlow(src.ID(), vid)
+						addAlias(src.ID(), vid)
 					}
 				}
 
 			case goir.OpPhi:
 				if !v.IsMemory() {
 					for ai := range v.NumArgs() {
-						addFlow(v.ArgID(ai), vid)
+						addAlias(v.ArgID(ai), vid)
 					}
 				}
 
-			case goir.OpMakeTuple, goir.OpMakeIface:
+			case goir.OpMakeTuple:
 				for ai := range v.NumArgs() {
-					addFlow(v.ArgID(ai), vid)
+					addAlias(v.ArgID(ai), vid)
+				}
+
+			case goir.OpMakeIface:
+				for ai := range v.NumArgs() {
+					argID := v.ArgID(ai)
+					addAlias(argID, vid)
+					argT := v.Arg(ai).Type()
+					if argT.HasPointers() && !isDirectIfaceWordType(argT) {
+						storedIntoRoot[vid] = append(storedIntoRoot[vid], argID)
+					}
 				}
 
 			case goir.OpMakeClosure:
@@ -304,25 +329,27 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if v.NumArgs() >= 2 {
 					arg0K := v.Arg(0).Type().Kind()
 					if arg0K == goir.TypePointer || arg0K == goir.TypeUnsafePtr {
-						addFlow(v.ArgID(0), vid)
+						addAlias(v.ArgID(0), vid)
 					}
 				}
 
 			case goir.OpSliceAppend:
 				if v.NumArgs() > 0 {
 					mutated[v.ArgID(0)] = true
-					addFlow(v.ArgID(0), vid)
+					addAlias(v.ArgID(0), vid)
 					elemHasPtrs := true
 					if st := v.Arg(0).Type(); st.Kind() == goir.TypeSlice {
 						elemHasPtrs = st.Elem().HasPointers()
 					}
 					if elemHasPtrs {
-						dstRoots, _ := resolveStoreRoots(fn, v.ArgID(0))
+						baseOp := v.Arg(0).Op()
+						baseIsNil := baseOp == goir.OpConstNil || baseOp == goir.OpConstZero
 						for ai := 1; ai < v.NumArgs(); ai++ {
-							av := v.ArgID(ai)
-							addFlow(av, vid)
-							for _, r := range dstRoots {
-								storedIntoRoot[r] = append(storedIntoRoot[r], av)
+							elemID := v.ArgID(ai)
+							addFlow(elemID, vid)
+							storedIntoRoot[vid] = append(storedIntoRoot[vid], elemID)
+							if !baseIsNil {
+								recordStore(v.ArgID(0), elemID)
 							}
 						}
 					}
@@ -379,10 +406,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 			case goir.OpMapIterInit:
 				if v.NumArgs() >= 2 {
 					mutated[v.ArgID(1)] = true
-					addFlow(v.ArgID(1), vid)
+					addAlias(v.ArgID(1), vid)
 					recordStore(v.ArgID(1), v.ArgID(0))
 				} else if v.NumArgs() == 1 {
-					addFlow(v.ArgID(0), vid)
+					addAlias(v.ArgID(0), vid)
 				}
 
 			case goir.OpChanSend:
@@ -409,6 +436,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if v.NumArgs() >= 1 {
 					dst := v.ArgID(0)
 					mutated[dst] = true
+					if !v.Type().IsTuple() && !v.IsMemory() {
+						recordLoadFrom(dst, vid)
+					}
 					for ai := 1; ai < v.NumArgs(); ai++ {
 						if v.Arg(ai).Type().HasPointers() {
 							recordStore(dst, v.ArgID(ai))
@@ -458,11 +488,11 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 					continue
 				}
-				applyCallEscapeSummary(v, lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape(), callProjs[vid], escapes, mutated, &contentEscArgs, addFlow)
+				applyCallEscapeSummary(v, lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape(), callProjs[vid], escapes, mutated, &contentEscArgs, addAlias)
 
 			case goir.OpIfaceCall:
 				sf := facts.IfaceSlotForPkg(pkg.PkgPath(), goir.IfaceCallSlotKey(v))
-				applyCallEscapeSummary(v, sf.Escape(), callProjs[vid], escapes, mutated, &contentEscArgs, addFlow)
+				applyCallEscapeSummary(v, sf.Escape(), callProjs[vid], escapes, mutated, &contentEscArgs, addAlias)
 
 			case goir.OpIntrinsic:
 				name := v.SymName()
@@ -470,7 +500,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					continue
 				}
 				if (name == "unsafe.String" || name == "unsafe.Slice") && v.NumArgs() > 0 {
-					addFlow(v.ArgID(0), vid)
+					addAlias(v.ArgID(0), vid)
 					continue
 				}
 				noEsc := v.HasFlag(goir.FlagNoEscape)
@@ -496,7 +526,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 						callee := pkg.Func(calleeSym)
 						if !callee.Valid() || !callee.HasUintptrEscapes() {
 							es := lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape()
-							applyShiftedCallEscapeSummary(v, 1, es, callProjs[vid], escapes, mutated, &contentEscArgs, addFlow)
+							applyShiftedCallEscapeSummary(v, 1, es, callProjs[vid], escapes, mutated, &contentEscArgs, addAlias)
 							if cloID != ssa.NoValue {
 								cloV := fn.Value(cloID)
 								for ci := range cloV.NumArgs() {
@@ -512,7 +542,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 					mutated[v.ArgID(0)] = true
 					for _, p := range callProjs[vid] {
-						addFlow(v.ArgID(0), p.vid)
+						addAlias(v.ArgID(0), p.vid)
 					}
 				}
 				for ai := 1; ai < v.NumArgs(); ai++ {
@@ -536,14 +566,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// Connect stored pointer values to pointer values loaded back from the same local root.
-	for root, loads := range loadedFromRoot {
-		for _, storedVal := range storedIntoRoot[root] {
-			for _, loadedVal := range loads {
-				addFlow(storedVal, loadedVal)
-			}
-		}
-	}
+	// Connect stored pointer values to pointer values loaded back from any
+	// aliased local root (including across OpTypeAssert, OpMakeIface, and
+	// multi-level loads through local pointer containers).
+	connectAliasedLoads(nVals, loadSites, storedIntoRoot, aliasFrom, addAlias)
 	// Non-blocking OpChanSelect (default: present) does not park sudogs or
 	// retain its case descriptor array, so the local cas0 struct may stay on
 	// the stack, while external pointers stored into it (e.g. send payloads)
@@ -571,7 +597,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	if len(contentEscArgs) > 0 {
-		applyContentEscapeArgs(fn, contentEscArgs, storedIntoRoot, escapes)
+		applyContentEscapeArgs(fn, contentEscArgs, storedIntoRoot, aliasFrom, escapes)
 	}
 	// Reusable generation-stamped BFS scratch buffers shared by Pass 2 and Pass 2.5.
 	var visited []int32
@@ -669,22 +695,4 @@ func isNoEscapeCall(callee goir.Func, callVal goir.Value) bool {
 		return true
 	}
 	return callee.Valid() && callee.Policy()&goir.PolicyNoEscape != 0
-}
-
-func propagateBackward(marked []bool, flowsFrom [][]ssa.ValueID) {
-	queue := make([]ssa.ValueID, 0, 16)
-	for i, m := range marked {
-		if m {
-			queue = append(queue, ssa.ValueID(i))
-		}
-	}
-	for head := 0; head < len(queue); head++ {
-		dst := queue[head]
-		for _, src := range flowsFrom[dst] {
-			if !marked[src] {
-				marked[src] = true
-				queue = append(queue, src)
-			}
-		}
-	}
 }

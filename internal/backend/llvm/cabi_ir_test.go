@@ -361,7 +361,7 @@ func TestEmitCABIPaddedSignedLargeAndWin32StdcallASM(t *testing.T) {
 	}
 	for _, want := range []string{
 		`define x86_stdcallcc i32 @WinAddStd(i32 %p0, i32 %p1)`,
-		`define x86_stdcallcc i64 @WinEchoS8(i32 %p0, ptr byval([8 x i8]) align 4 %p1)`,
+		`define x86_stdcallcc i64 @WinEchoS8(i32 %p0, i32 %p1, i32 %p2)`,
 		`define x86_stdcallcc i32 @WinPadStd(i32 %p0, ptr byval([16 x i8]) align 4 %p1)`,
 		`define x86_stdcallcc void @WinEchoS24(ptr sret([24 x i8]) align 8 %p0, ptr byval([24 x i8]) align 4 %p1)`,
 	} {

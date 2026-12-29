@@ -212,6 +212,17 @@ func (p *pkgDirHeaderProbe) Probe(ctx context.Context, req cgo.HeaderProbeReques
 	return p.inner.Probe(ctx, req)
 }
 
+func (p *pkgDirHeaderProbe) ProbeMacroTypes(ctx context.Context, req cgo.HeaderProbeRequest, macros []string) (map[string]cgo.CType, error) {
+	mp, ok := p.inner.(cgo.MacroTypeProber)
+	if !ok {
+		return nil, nil
+	}
+	if p.dir != "" {
+		req.CPPFLAGS = append([]string{"-I", p.dir}, req.CPPFLAGS...)
+	}
+	return mp.ProbeMacroTypes(ctx, req, macros)
+}
+
 // gorootSourceImporter resolves synthetic stdlib imports (such as "structs"
 // emitted by Stage 1.5 CGo rewriting) strictly from GOROOT sources + runtime
 // overlay via packages.LoadGraph and types.Config.Check, never host .a files.

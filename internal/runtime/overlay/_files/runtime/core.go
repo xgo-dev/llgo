@@ -372,6 +372,7 @@ type rtMemSnapshot struct {
 	heapReleased uint64
 	sys          uint64
 	nextGC       uint64
+	lastGC       uint64
 	numGC        uint32
 	numForcedGC  uint32
 }
@@ -379,6 +380,7 @@ type rtMemSnapshot struct {
 func rtCollectMemSnapshot() rtMemSnapshot {
 	var live, totalAlloc, totalAllocs, cycles, forced, freed, osHeap, nextT, cframeOS uint64
 	rtReadGCAllStats(&live, &totalAlloc, &totalAllocs, &cycles, &forced, &freed)
+	lastGC := rtReadGCLastGC()
 	rtReadGCExtraStats(&osHeap, nil, nil, &nextT)
 	rtReadCFrameStats(nil, nil, nil, &cframeOS)
 	if forced > cycles {
@@ -401,6 +403,7 @@ func rtCollectMemSnapshot() rtMemSnapshot {
 		heapIdle:    heapIdle,
 		sys:         osHeap + cframeOS,
 		nextGC:      nextT,
+		lastGC:      lastGC,
 		numGC:       uint32(cycles),
 		numForcedGC: uint32(forced),
 	}
@@ -426,6 +429,7 @@ func ReadMemStats(m *MemStats) {
 	m.HeapReleased = snap.heapReleased
 	m.Sys = snap.sys
 	m.NextGC = snap.nextGC
+	m.LastGC = snap.lastGC
 	m.EnableGC = true
 }
 

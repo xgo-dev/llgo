@@ -166,6 +166,7 @@ type CType struct {
 	IsStruct            bool
 	IsUnion             bool
 	IsEnum              bool
+	IsFuncPtr           bool
 	Tag                 string
 }
 
@@ -292,13 +293,17 @@ func canonicalizeCBaseType(base string) string {
 func resolveTypedefChain(ct CType, typedefs map[string]CType) CType {
 	cur := ct
 	cur.ArrayDims = slices.Clone(ct.ArrayDims)
-	for depth := 0; depth < 8 && !cur.IsStruct && !cur.IsUnion && !cur.IsEnum; depth++ {
+	for depth := 0; depth < 8 && !cur.IsStruct && !cur.IsUnion && !cur.IsEnum && !cur.IsFuncPtr; depth++ {
+		if _, isPrim := PrimitiveGoType(cur.Base, nil); isPrim {
+			break
+		}
 		td, ok := typedefs[cur.Base]
 		if !ok {
 			break
 		}
 		cur.Base, cur.Pointer = td.Base, cur.Pointer+td.Pointer
 		cur.IsStruct, cur.IsUnion, cur.IsEnum, cur.Tag = td.IsStruct, td.IsUnion, td.IsEnum, td.Tag
+		cur.IsFuncPtr = cur.IsFuncPtr || td.IsFuncPtr
 		if len(td.ArrayDims) > 0 {
 			cur.ArrayDims = append(cur.ArrayDims, td.ArrayDims...)
 		}
@@ -323,6 +328,9 @@ func formatArrayDimsPrefix(dims []int64) string {
 // UsesUnsafe reports whether the Go representation of ct requires package unsafe.
 func (ct CType) UsesUnsafe(typedefs map[string]CType) bool {
 	cur := resolveTypedefChain(ct, typedefs)
+	if cur.IsFuncPtr {
+		return false
+	}
 	return cur.Base == "void" && cur.Pointer >= 1
 }
 
@@ -330,6 +338,9 @@ func (ct CType) UsesUnsafe(typedefs map[string]CType) bool {
 func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
 	cur := resolveTypedefChain(ct, typedefs)
 	dimPrefix := formatArrayDimsPrefix(cur.ArrayDims)
+	if cur.IsFuncPtr {
+		return dimPrefix + strings.Repeat("*", cur.Pointer) + "*[0]byte"
+	}
 	if cur.Base == "void" && cur.Pointer >= 1 {
 		return dimPrefix + strings.Repeat("*", cur.Pointer-1) + "unsafe.Pointer"
 	}
@@ -362,6 +373,9 @@ func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
 
 // CString formats a CType back into C syntax for header/wrapper generation.
 func (ct CType) CString() string {
+	if ct.IsFuncPtr {
+		return "void " + strings.Repeat("*", ct.Pointer+1)
+	}
 	var b strings.Builder
 	if ct.IsConst && ct.Pointer > 0 {
 		b.WriteString("const ")
@@ -443,6 +457,8 @@ type PreambleDecls struct {
 	Unions            map[string]*CStructDecl
 	Enums             map[string]*CEnumDecl
 	Consts            map[string]*CConstDecl
+	ObjectMacros      map[string]string
+	ObjectMacroTypes  map[string]CType
 	Errors            []string
 	HasNonTrivialCode bool
 }
@@ -452,7 +468,8 @@ func newPreambleDecls() *PreambleDecls {
 		Funcs: make(map[string]*CFuncDecl), Vars: make(map[string]*CVarDecl),
 		Typedefs: make(map[string]CType), Structs: make(map[string]*CStructDecl),
 		Unions: make(map[string]*CStructDecl), Enums: make(map[string]*CEnumDecl),
-		Consts: make(map[string]*CConstDecl),
+		Consts: make(map[string]*CConstDecl), ObjectMacros: make(map[string]string),
+		ObjectMacroTypes: make(map[string]CType),
 	}
 }
 
@@ -511,6 +528,14 @@ func (p *PreambleDecls) merge(other *PreambleDecls) {
 	for k, v := range other.Consts {
 		cp := *v
 		p.Consts[k] = &cp
+	}
+	for k, v := range other.ObjectMacros {
+		if _, exists := p.ObjectMacros[k]; !exists {
+			p.ObjectMacros[k] = v
+		}
+	}
+	for k, v := range other.ObjectMacroTypes {
+		p.ObjectMacroTypes[k] = v
 	}
 	p.Errors = append(p.Errors, other.Errors...)
 	p.HasNonTrivialCode = p.HasNonTrivialCode || other.HasNonTrivialCode

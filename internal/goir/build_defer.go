@@ -72,7 +72,7 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 					// Per Go spec (issue 15975), evaluating x.M on a nil interface
 					// panics immediately at the defer/go statement site.
 					fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, call.Pos(), recv)
-					slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
+					slotKey := fl.ifaceSlotKey(fn)
 					thunkSym := fl.synthesizeIfaceAsyncThunk(sig, fl.vals[recv].typeID, slotKey, op)
 					allArgs := append([]int{recv}, args...)
 					fl.emitMemTuple(op, 0, fl.b.internSym(thunkSym), 0, 0, nil, call.Pos(), allArgs...)
@@ -560,7 +560,7 @@ func (fl *funcLowerer) buildDeferChainClosure(call *ast.CallExpr, fn0TID TypeID)
 						args = fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 					}
 					fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, call.Pos(), recv)
-					slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
+					slotKey := fl.ifaceSlotKey(fn)
 					resTIDs := fl.sigResultTIDs(sig)
 					allArgs := append([]int{recv}, args...)
 					return fl.makeDeferChainThunk(fn0TID, allArgs, call.Pos(), func(sub *funcLowerer, caps []int) {
