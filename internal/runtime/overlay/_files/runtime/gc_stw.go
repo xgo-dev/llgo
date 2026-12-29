@@ -242,11 +242,11 @@ func gcSTWPark() {
 	mp.activePanic = ehActivePanicPtr()
 	for {
 		rtSaveSTWFrame(mp)
-		seq := rtAtomicLoad32(&gcSTWSeq)
+		seq := rtAtomicLoadSeq32(&gcSTWSeq)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateSTWParked))
 		for rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			gcSTWWait(seq)
-			seq = rtAtomicLoad32(&gcSTWSeq)
+			seq = rtAtomicLoadSeq32(&gcSTWSeq)
 		}
 		// Dekker re-check (SeqCst store + SeqCst load = STLR + LDAR on arm64):
 		// publish mCStateGo before re-reading gcSTWRequested so back-to-back
@@ -406,7 +406,9 @@ func gcStartTheWorld(self *mState) {
 	rtAtomicStoreSeq32(&gcSTWRequested, 0)
 	gcForkLeaveSTW()
 	rtAtomicXadd32(&gcSTWSeq, 1)
-	osFutexWake(&gcSTWSeq, 0x7fffffff)
+	if rtAtomicLoadSeq32(&gcSTWWaiters) != 0 {
+		osFutexWake(&gcSTWSeq, 0x7fffffff)
+	}
 }
 
 //go:nosplit

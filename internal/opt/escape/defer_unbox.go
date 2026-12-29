@@ -415,6 +415,9 @@ func recordUnboxedDeferDerivedFacts(
 			bit := uint64(1) << uint(dst)
 			if !oldEsc.ParamEscapes(pi) {
 				le.NoEscapeParamMask |= bit
+				if oldEsc.ParamContentEscapes(pi) {
+					le.ContentEscapeParamMask |= bit
+				}
 			}
 			if oldEsc.ParamReadOnly(pi) {
 				le.ReadOnlyParamMask |= bit

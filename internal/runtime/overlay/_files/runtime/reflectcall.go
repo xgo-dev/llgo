@@ -46,8 +46,8 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 	}
 	origFn := fn
 	fn = rtResolveReflectCallFn(fn)
-	var zeroRegs abi.RegArgs
 	if regArgs == nil {
+		var zeroRegs abi.RegArgs
 		regArgs = &zeroRegs
 	}
 

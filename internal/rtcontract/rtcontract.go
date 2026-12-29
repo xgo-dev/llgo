@@ -101,6 +101,7 @@ var symTable = map[string]SymAttr{
 	"runtime.coroAllocFrame":        AttrNoPanic,
 	"runtime.coroSuspend":           AttrNoPanic,
 	"runtime.dstackPush":            AttrNoPanic | AttrNoSafepoint,
+	"runtime.dstackPushOff":         AttrNoPanic | AttrNoSafepoint,
 	"runtime.dstackPushSlow":        AttrNoPanic | AttrNoSafepoint,
 	"runtime.dstackPop":             AttrNoPanic | AttrNoSafepoint,
 	"runtime.dstackPopSlow":         AttrNoPanic | AttrNoSafepoint,

@@ -16,6 +16,7 @@ func (w *binWriter) escapeSummary(es EscapeSummary) {
 		es.retAliasParamMask != 0,
 		es.envFieldNoEscapeMask != 0,
 		len(es.retSlotParamMasks) > 0,
+		es.contentEscapeParamMask != 0,
 	)
 	w.WriteUint8(mask)
 	if mask&(1<<1) != 0 {
@@ -32,6 +33,9 @@ func (w *binWriter) escapeSummary(es EscapeSummary) {
 	}
 	if mask&(1<<5) != 0 {
 		w.WriteUvarintSlice(es.retSlotParamMasks)
+	}
+	if mask&(1<<6) != 0 {
+		w.WriteUvarint(es.contentEscapeParamMask)
 	}
 }
 
@@ -57,7 +61,7 @@ func (r *binReader) escapeSummary() EscapeSummary {
 	if r.Err() != nil {
 		return es
 	}
-	if mask & ^uint8(0x3f) != 0 {
+	if mask & ^uint8(0x7f) != 0 {
 		r.Failf("invalid escape mask 0x%x", mask)
 		return es
 	}
@@ -76,6 +80,9 @@ func (r *binReader) escapeSummary() EscapeSummary {
 	}
 	if mask&(1<<5) != 0 {
 		es.retSlotParamMasks = r.ReadUvarintSlice()
+	}
+	if mask&(1<<6) != 0 {
+		es.contentEscapeParamMask = r.ReadUvarint()
 	}
 	return es
 }

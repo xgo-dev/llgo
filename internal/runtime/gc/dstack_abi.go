@@ -4,8 +4,9 @@ package gc
 // across compiler lowering (internal/coro, internal/lower, gcshadow inline
 // hooks) and runtime/overlay (_files/runtime/dstack.go & sched.go).
 const (
-	DStackFrameHeaderSize int64 = 32
-	DStackMaxPayloadBytes int64 = 512
+	DStackFrameHeaderSize    int64 = 32
+	DStackMaxPayloadBytes    int64 = 512
+	DStackMaxExtPayloadBytes int64 = 1024
 
 	// dstackFrame header offsets (32 B, followed by 16B-aligned payload):
 	DStackFramePrevOffset      int64 = 0

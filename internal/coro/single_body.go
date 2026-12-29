@@ -44,7 +44,7 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan, opts 
 	if coroFuncHasRecover(fn) {
 		return false
 	}
-	if plan.deferUnwindSym != "" && fn.NumResultSlots() > 0 && coroDeferMayRecover(work, plan.deferUnwindSym) {
+	if plan.deferMayRecover && fn.NumResultSlots() > 0 {
 		nRes := min(fn.NumResultSlots(), sig.NumResults())
 		for ri := range nRes {
 			rs := fn.ResultSlot(ri)
@@ -253,7 +253,7 @@ func lowerSingleBodyFunc(
 	}
 	var namedResCells []namedResCell
 	var namedResCellSlots map[ssa.ValueID]ssa.ValueID
-	if plan.deferUnwindSym != "" && fn.NumResultSlots() > 0 && coroDeferMayRecover(work, plan.deferUnwindSym) {
+	if plan.deferMayRecover && fn.NumResultSlots() > 0 {
 		sig := fn.Sig()
 		nRes := min(fn.NumResultSlots(), sig.NumResults())
 		namedResCellSlots = make(map[ssa.ValueID]ssa.ValueID, nRes)
@@ -483,7 +483,7 @@ func buildSingleBodyResumeTrampoline(
 	isSusp := fb.Block(b0).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, childRes[0].ID(), nilUptr).ID()
 	fb.SetBlock(b0, goir.If(isSusp, bSusp, bDone))
 
-	if plan.deferUnwindSym != "" && coroDeferMayRecover(work, plan.deferUnwindSym) {
+	if plan.deferMayRecover {
 		// If a deferred callee recovered during resume and rtWrapRecoveredSuspend
 		// rewrote frame.Resume = rtForwardWrapResumePC (wrapping a suspended
 		// post-recover defer or direct-unwind completion), return child.State

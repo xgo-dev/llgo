@@ -523,11 +523,11 @@ func exitsyscallSlow(mp *mState) {
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 				// Park directly on gcSTWSeq without mutating activePanic/stwFP
 				// because STW may already be scanning this M after observing InC.
-				seq := rtAtomicLoad32(&gcSTWSeq)
+				seq := rtAtomicLoadSeq32(&gcSTWSeq)
 				rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateSTWParked))
 				for rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 					gcSTWWait(seq)
-					seq = rtAtomicLoad32(&gcSTWSeq)
+					seq = rtAtomicLoadSeq32(&gcSTWSeq)
 				}
 				rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo))
 				continue
@@ -558,7 +558,7 @@ func exitsyscallSlow(mp *mState) {
 			break
 		}
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-			seq := rtAtomicLoad32(&gcSTWSeq)
+			seq := rtAtomicLoadSeq32(&gcSTWSeq)
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 				gcSTWWait(seq)
 			}
@@ -607,7 +607,7 @@ func exitsyscallSlow(mp *mState) {
 			}
 			goto haveStateGo
 		case mCStateSTWParked:
-			seq := rtAtomicLoad32(&gcSTWSeq)
+			seq := rtAtomicLoadSeq32(&gcSTWSeq)
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 				gcSTWWait(seq)
 			}

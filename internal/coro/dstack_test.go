@@ -410,3 +410,203 @@ func TestCoroDStackBitmapClearedAfterLastUse(t *testing.T) {
 		t.Fatalf("AlwaysLive emitted %d bitmap clear stores, want 0", liveZeroStores)
 	}
 }
+
+func TestCoroDStackSinksPastFastReturnAndAvoidsSwitchHoist(t *testing.T) {
+	p := goir.NewPackage("example.com/corosink", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	boolT := p.AddBasicType(goir.TypeBool)
+	ptrI64 := p.AddPointerType(i64)
+	useSig := p.AddFuncType([]goir.TypeID{ptrI64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	p.NewFunc("example.com/corosink.Use", useSig)
+	symUse := p.AddSymbol("example.com/corosink.Use")
+
+	// (1) FastReturn: entry checks fast condition and returns without touching
+	// any dstack item; slow branch allocates FlagCrossSuspend item and suspends.
+	// dstackPush MUST sink into the slow branch (zero dstack/coro in entry/fast).
+	fbFast := p.NewFuncBuilder("example.com/corosink.FastReturn", p.AddFuncType([]goir.TypeID{boolT, i64}, []goir.TypeID{i64}, directive.CallConvGo, false))
+	f0, fFast, fSlow := fbFast.NewBlock(), fbFast.NewBlock(), fbFast.NewBlock()
+	f0.Set(goir.If(fbFast.Param(0), fFast.BlockID(), fSlow.BlockID()))
+	fFast.Set(goir.Ret(fbFast.Param(1)))
+	fa, fm1 := fSlow.AddMemOp(goir.OpHeapAlloc, fbFast.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	fa[0].Arg(0).SetFlags(goir.FlagNoScan | goir.FlagCrossSuspend)
+	_, fm2 := fSlow.AddMemOp(goir.OpStore, fm1.ID(), 0, 0, 0, nil, fa[0].ID(), fbFast.Param(1))
+	fres, _ := fSlow.AddCall(fm2.ID(), symUse, []goir.TypeID{i64}, fa[0].ID())
+	fSlow.Set(goir.Ret(fres[0].ID()))
+	_ = p.AddFunc(fbFast)
+
+	// (2) SwitchDispatcher: entry branches to an item-free fast arm OR two cold
+	// arms with FlagCrossSuspend items. LCA is entry b0 which has an item-free
+	// path to BlockRet, so dstack MUST NOT hoist dstackPush into b0.
+	fbSw := p.NewFuncBuilder("example.com/corosink.SwitchDispatcher", p.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false))
+	s0, sHot, sColdA, sColdB := fbSw.NewBlock(), fbSw.NewBlock(), fbSw.NewBlock(), fbSw.NewBlock()
+	s0.Set(goir.Switch(fbSw.Param(0), sHot.BlockID(),
+		goir.SwitchCase{Value: 1, Target: sColdA.BlockID()},
+		goir.SwitchCase{Value: 2, Target: sColdB.BlockID()},
+	))
+	sHot.Set(goir.Ret(fbSw.Param(0)))
+	sa, sm1 := sColdA.AddMemOp(goir.OpHeapAlloc, fbSw.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	sa[0].Arg(0).SetFlags(goir.FlagNoScan | goir.FlagCrossSuspend)
+	saRes, _ := sColdA.AddCall(sm1.ID(), symUse, []goir.TypeID{i64}, sa[0].ID())
+	sColdA.Set(goir.Ret(saRes[0].ID()))
+	sb, sm2 := sColdB.AddMemOp(goir.OpHeapAlloc, fbSw.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	sb[0].Arg(0).SetFlags(goir.FlagNoScan | goir.FlagCrossSuspend)
+	sbRes, _ := sColdB.AddCall(sm2.ID(), symUse, []goir.TypeID{i64}, sb[0].ID())
+	sColdB.Set(goir.Ret(sbRes[0].ID()))
+	_ = p.AddFunc(fbSw)
+
+	// (3) LoopAlloc: a loop-resident FlagCrossSuspend item MUST still hoist
+	// dstackPush out of the cycle even though the 0-iteration edge skips the loop.
+	fbLoop := p.NewFuncBuilder("example.com/corosink.LoopAlloc", p.AddFuncType([]goir.TypeID{boolT}, nil, directive.CallConvGo, false))
+	l0, lHead, lBody, lExit := fbLoop.NewBlock(), fbLoop.NewBlock(), fbLoop.NewBlock(), fbLoop.NewBlock()
+	l0.Set(goir.Plain(lHead.BlockID()))
+	lmPhi := lHead.AddPhi(p.MemType(), fbLoop.InitMem())
+	lHead.Set(goir.If(fbLoop.Param(0), lBody.BlockID(), lExit.BlockID()))
+	la, lm1 := lBody.AddMemOp(goir.OpHeapAlloc, lmPhi.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	la[0].Arg(0).SetFlags(goir.FlagNoScan | goir.FlagCrossSuspend)
+	_, lm2 := lBody.AddCall(lm1.ID(), symUse, []goir.TypeID{i64}, la[0].ID())
+	lBody.Set(goir.Plain(lHead.BlockID(), goir.PhiIncoming{Phi: lmPhi.ID(), Value: lm2.ID()}))
+	lExit.Set(goir.Ret())
+	_ = p.AddFunc(fbLoop)
+	p.Freeze()
+
+	var salt [32]byte
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{{
+		PkgPath: "example.com/corosink",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/corosink.Yield", LocalSuspend: true},
+			{Sym: "example.com/corosink.Use", LocalSuspend: true, Escape: goir.LocalEscape{NoEscapeParamMask: 1}},
+			{Sym: "example.com/corosink.FastReturn", DirectCalls: []string{"example.com/corosink.Use"}},
+			{Sym: "example.com/corosink.SwitchDispatcher", DirectCalls: []string{"example.com/corosink.Use"}},
+			{Sym: "example.com/corosink.LoopAlloc", DirectCalls: []string{"example.com/corosink.Use"}},
+		},
+	}}, salt)
+
+	out, err := coro.Lower(p, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil {
+		t.Fatalf("coro.Lower: %v", err)
+	}
+	if err := out.Verify(); err != nil {
+		t.Fatalf("out.Verify: %v", err)
+	}
+
+	countDStackCallsInBlock := func(fn goir.Func, bid ssa.BlockID) (pushes, pops int) {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			v := fn.Value(b.ValueID(vi))
+			if v.Op() == goir.OpCall {
+				switch v.SymName() {
+				case coro.SymRuntimeDStackPush, coro.SymRuntimeDStackPushOff:
+					pushes++
+				case coro.SymRuntimeDStackPop:
+					pops++
+				}
+			}
+		}
+		return pushes, pops
+	}
+	countDStackTotal := func(fn goir.Func) (pushes, pops int) {
+		for bi := range fn.NumBlocks() {
+			pu, po := countDStackCallsInBlock(fn, ssa.BlockID(bi))
+			pushes += pu
+			pops += po
+		}
+		return pushes, pops
+	}
+
+	// FastReturn: 0 dstackPush in entry block b0; 1 push + 1 pop sunk into slow path.
+	fnFast := out.Func("example.com/corosink.FastReturn")
+	b0Push, b0Pop := countDStackCallsInBlock(fnFast, 0)
+	if b0Push != 0 || b0Pop != 0 {
+		t.Fatalf("FastReturn entry b0 had push=%d pop=%d, want 0/0", b0Push, b0Pop)
+	}
+	totPush, totPop := countDStackTotal(fnFast)
+	if totPush != 1 || totPop != 1 {
+		t.Fatalf("FastReturn total dstack push=%d pop=%d, want 1/1", totPush, totPop)
+	}
+
+	// SwitchDispatcher: 0 dstackPush anywhere (no hoist over item-free fast arm).
+	fnSw := out.Func("example.com/corosink.SwitchDispatcher")
+	swPush, swPop := countDStackTotal(fnSw)
+	if swPush != 0 || swPop != 0 {
+		t.Fatalf("SwitchDispatcher hoisted dstack push=%d pop=%d across item-free fast arm, want 0/0", swPush, swPop)
+	}
+
+	// LoopAlloc: still hoists 1 dstackPush to pre-loop entry block b0.
+	fnLoop := out.Func("example.com/corosink.LoopAlloc")
+	lpPush, lpPop := countDStackTotal(fnLoop)
+	if lpPush != 1 || lpPop != 1 {
+		t.Fatalf("LoopAlloc dstack push=%d pop=%d, want 1/1", lpPush, lpPop)
+	}
+}
+
+func TestCoroDStackExtendedWindowPushOff(t *testing.T) {
+	p := goir.NewPackage("example.com/coroext", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	ptrI64 := p.AddPointerType(i64)
+	// Struct resembling abi.RegArgs: 256B leading scalars + 128B pointers = 384B.
+	leadScalars := p.AddArrayType(i64, 32)
+	ptrArr := p.AddArrayType(ptrI64, 16)
+	regLikeT := p.AddStructType("example.com/coroext.RegLike", []goir.FieldDesc{
+		{Name: "ints", TypeID: leadScalars, Offset: 0},
+		{Name: "ptrs", TypeID: ptrArr, Offset: 256},
+	})
+	ptrReg := p.AddPointerType(regLikeT)
+	// Companion 256B struct with pointers -> total 640B (>512B, <=1024B) whose
+	// pointer words lie in [32..79], fitting within a single 64-word window!
+	compPtrs := p.AddArrayType(ptrI64, 32)
+	ptrComp := p.AddPointerType(compPtrs)
+
+	useSig := p.AddFuncType([]goir.TypeID{ptrReg, ptrComp}, nil, directive.CallConvGo, false)
+	p.NewFunc("example.com/coroext.Call", useSig)
+	symCall := p.AddSymbol("example.com/coroext.Call")
+
+	fb := p.NewFuncBuilder("example.com/coroext.Run", p.AddFuncType(nil, nil, directive.CallConvGo, false))
+	b0 := fb.NewBlock()
+	a1, m1 := b0.AddMemOp(goir.OpHeapAlloc, fb.InitMem(), 0, 0, regLikeT, []goir.TypeID{ptrReg})
+	a1[0].Arg(0).SetFlags(goir.FlagCrossSuspend)
+	a2, m2 := b0.AddMemOp(goir.OpHeapAlloc, m1.ID(), 0, 0, compPtrs, []goir.TypeID{ptrComp})
+	a2[0].Arg(0).SetFlags(goir.FlagCrossSuspend)
+	_, _ = b0.AddCall(m2.ID(), symCall, nil, a1[0].ID(), a2[0].ID())
+	b0.Set(goir.Ret())
+	_ = p.AddFunc(fb)
+	p.Freeze()
+
+	var salt [32]byte
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{{
+		PkgPath: "example.com/coroext",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/coroext.Call", LocalSuspend: true, Escape: goir.LocalEscape{NoEscapeParamMask: 0b11}},
+			{Sym: "example.com/coroext.Run", DirectCalls: []string{"example.com/coroext.Call"}},
+		},
+	}}, salt)
+
+	out, err := coro.Lower(p, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil {
+		t.Fatalf("coro.Lower: %v", err)
+	}
+	if err := out.Verify(); err != nil {
+		t.Fatalf("out.Verify: %v", err)
+	}
+	fn := out.Func("example.com/coroext.Run")
+	var pushOffs, heapLeft int
+	var gotBaseWord int64
+	for bi := range fn.NumBlocks() {
+		b := fn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := fn.Value(b.ValueID(vi))
+			if v.Op() == goir.OpHeapAlloc {
+				heapLeft++
+			}
+			if v.Op() == goir.OpCall && v.SymName() == coro.SymRuntimeDStackPushOff {
+				pushOffs++
+				if v.NumArgs() >= 3 && v.Arg(2).Op() == goir.OpConstInt {
+					gotBaseWord = v.Arg(2).AuxInt()
+				}
+			}
+		}
+	}
+	if pushOffs != 1 || heapLeft != 0 || gotBaseWord <= 0 {
+		t.Fatalf("expected 1 runtime.dstackPushOff with baseWord>0 and 0 remaining OpHeapAlloc, got pushOff=%d heap=%d baseWord=%d",
+			pushOffs, heapLeft, gotBaseWord)
+	}
+}

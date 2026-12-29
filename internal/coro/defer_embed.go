@@ -235,9 +235,21 @@ func estimateDeferStateSize(
 	return off
 }
 
+func isCrossPkgKnownNoRecover(pkg *goir.Package, facts *ipa.ProgramFacts, sym string) bool {
+	if pkg == nil || facts == nil || sym == "" {
+		return false
+	}
+	pp := pkg.PkgPath()
+	if pp != "" && (strings.HasPrefix(sym, pp+".") || strings.HasPrefix(sym, "("+pp+".") || strings.HasPrefix(sym, "(*"+pp+".")) {
+		return false
+	}
+	ff := facts.Func(sym)
+	return ff.Reachable() && !ff.MayRecover()
+}
+
 // coroDeferMayRecover reports whether any deferred call in deferUnwindSym may
-// directly invoke recover() (indirect or external callees return true).
-func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
+// directly invoke recover() (indirect or unknown external callees return true).
+func coroDeferMayRecover(pkg *goir.Package, facts *ipa.ProgramFacts, deferUnwindSym string) bool {
 	if pkg == nil || deferUnwindSym == "" {
 		return true
 	}
@@ -261,7 +273,13 @@ func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
 					return true
 				}
 				callee := pkg.Func(sym)
-				if !callee.Valid() || !callee.IsDefined() || coroFuncHasRecover(callee) || callee.HasFeature(goir.FeatHasDefer) {
+				if !callee.Valid() || !callee.IsDefined() {
+					if isCrossPkgKnownNoRecover(pkg, facts, sym) {
+						continue
+					}
+					return true
+				}
+				if coroFuncHasRecover(callee) || callee.HasFeature(goir.FeatHasDefer) {
 					return true
 				}
 			}

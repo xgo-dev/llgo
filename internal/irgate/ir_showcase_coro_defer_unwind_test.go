@@ -216,7 +216,7 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 		multiUnw != nil && strings.Contains(multiUnwNorm, "getelementptr inbounds i8, ptr %arg1, i64 8") &&
 			strings.Contains(multiUnwNorm, "llvm.expect.i1") &&
 			gcAllocInMultiUnw == 1 &&
-			strings.Contains(multiUnwNorm, "runtime.coroAllocFrame"),
+			(strings.Contains(multiUnwNorm, "runtime.coroAllocFrame") || strings.Contains(multiUnwNorm, "__llgo.pm.coroAllocFrame")),
 		fmt.Sprintf("MultiDeferSuspend$deferUnwind must check swiftself tls.suspFrame and emit exactly 1 lazy gcAlloc (D1 only, 0 on dead final D0), got gcAlloc=%d", gcAllocInMultiUnw))
 	add("coro_defer_unwind:multi_defer_unwind_resume_dual_cold",
 		multiUnwRes != nil &&

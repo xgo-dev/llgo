@@ -330,9 +330,10 @@ func init() {
 		t.Fatalf("lower.Run(-Os): %v", err)
 	}
 	linFn := cguOs.Func("example.com/wbopt.LinearStore")
-	if countCallSym(linFn, "__llgo.inline.gcWriteBarrier") != 0 || countCallSym(linFn, "runtime.gcWriteBarrier") == 0 {
-		t.Fatalf("LinearStore(-Os) expected outlined runtime.gcWriteBarrier, got inline=%d runtime=%d",
-			countCallSym(linFn, "__llgo.inline.gcWriteBarrier"), countCallSym(linFn, "runtime.gcWriteBarrier"))
+	linOutlined := countCallSym(linFn, "runtime.gcWriteBarrier") + countCallSym(linFn, "__llgo.pm.gcWriteBarrierCheck")
+	if countCallSym(linFn, "__llgo.inline.gcWriteBarrier") != 0 || linOutlined == 0 {
+		t.Fatalf("LinearStore(-Os) expected outlined WB call, got inline=%d outlined=%d",
+			countCallSym(linFn, "__llgo.inline.gcWriteBarrier"), linOutlined)
 	}
 	loopFn := cguOs.Func("example.com/wbopt.LoopStore")
 	if countCallSym(loopFn, "__llgo.inline.gcWriteBarrier") == 0 {
@@ -359,9 +360,10 @@ func init() {
 		t.Fatalf("lower.Run(-Oz): %v", err)
 	}
 	loopOz := cguOz.Func("example.com/wbopt.LoopStore")
-	if countCallSym(loopOz, "__llgo.inline.gcWriteBarrier") != 0 || countCallSym(loopOz, "runtime.gcWriteBarrier") == 0 {
-		t.Fatalf("LoopStore(-Oz) expected all WBs outlined, got inline=%d runtime=%d",
-			countCallSym(loopOz, "__llgo.inline.gcWriteBarrier"), countCallSym(loopOz, "runtime.gcWriteBarrier"))
+	loopOzOutlined := countCallSym(loopOz, "runtime.gcWriteBarrier") + countCallSym(loopOz, "__llgo.pm.gcWriteBarrierCheck")
+	if countCallSym(loopOz, "__llgo.inline.gcWriteBarrier") != 0 || loopOzOutlined == 0 {
+		t.Fatalf("LoopStore(-Oz) expected all WBs outlined, got inline=%d outlined=%d",
+			countCallSym(loopOz, "__llgo.inline.gcWriteBarrier"), loopOzOutlined)
 	}
 
 	// Normal Go functions receive AttrPreserveFPNonLeaf (not AttrPreserveFP).

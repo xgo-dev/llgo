@@ -150,22 +150,26 @@ func buildRichRawSummary() *RawSummary {
 				IsDecl:                       false,
 				NoInterface:                  true,
 				Escape: LocalEscape{
-					NoEscapeParamMask:    0b101,
-					ReadOnlyParamMask:    0b001,
-					RetAliasParamMask:    0b010,
-					RetSlotParamMasks:    []uint64{0b010, 0},
-					EnvFieldNoEscapeMask: 0b1111,
-					BaseNoEscapeMask:     0b111,
-					BaseReadOnlyMask:     0b011,
-					BaseRetAliasMask:     0b100,
-					BaseRetSlotMasks:     []uint64{0b100},
+					NoEscapeParamMask:      0b101,
+					ReadOnlyParamMask:      0b001,
+					RetAliasParamMask:      0b010,
+					RetSlotParamMasks:      []uint64{0b010, 0},
+					EnvFieldNoEscapeMask:   0b1111,
+					ContentEscapeParamMask: 0b001,
+					BaseNoEscapeMask:       0b111,
+					BaseReadOnlyMask:       0b011,
+					BaseRetAliasMask:       0b100,
+					BaseRetSlotMasks:       []uint64{0b100},
+					BaseContentEscapeMask:  0b010,
 					CallEdges: []EscapeCallEdge{
 						{
-							Callee:        "example.com/pkg.helper",
-							ArgParamMasks: []uint64{0b01, 0b10},
-							RetEscapes:    true,
-							RetMutated:    true,
-							RetSlotMask:   0b1,
+							Callee:             "example.com/pkg.helper",
+							ArgParamMasks:      []uint64{0b01, 0b10},
+							ArgDerefParamMasks: []uint64{0b10, 0},
+							ArgElemParamMasks:  []uint64{0b01},
+							RetEscapes:         true,
+							RetMutated:         true,
+							RetSlotMask:        0b1,
 						},
 						{
 							Callee:        repeatedSym,
@@ -260,8 +264,8 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 9 {
 		t.Fatalf("ReachUses field count changed (%d != 9); update codec.go", got)
 	}
-	if got := reflect.TypeOf(LocalEscape{}).NumField(); got != 10 {
-		t.Fatalf("LocalEscape field count changed (%d != 10); update codec.go", got)
+	if got := reflect.TypeOf(LocalEscape{}).NumField(); got != 12 {
+		t.Fatalf("LocalEscape field count changed (%d != 12); update codec.go", got)
 	}
 }
 
