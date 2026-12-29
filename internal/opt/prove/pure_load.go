@@ -40,9 +40,11 @@ func newPureLoadScope(fn goir.Func, hasUnsafe bool) *pureLoadScope {
 	return &pureLoadScope{
 		enabled: true,
 		fn:      fn,
-		byAddr:  make(map[pureLoadKey]ssa.ValueID, 8),
-		aliasOf: make(map[ssa.ValueID]ssa.ValueID, 8),
 	}
+}
+
+func (s *pureLoadScope) hasEntries() bool {
+	return s.enabled && len(s.byAddr) > 0
 }
 
 func (s *pureLoadScope) push() int {
@@ -74,12 +76,15 @@ func (s *pureLoadScope) clear() {
 		return
 	}
 	s.undo = append(s.undo, pureLoadUndo{isClear: true, savedMap: s.byAddr})
-	s.byAddr = make(map[pureLoadKey]ssa.ValueID, 4)
+	s.byAddr = nil
 }
 
 func (s *pureLoadScope) recordAlias(oldVal, canonVal ssa.ValueID) {
 	if !s.enabled || oldVal == ssa.NoValue || canonVal == ssa.NoValue || oldVal == canonVal {
 		return
+	}
+	if s.aliasOf == nil {
+		s.aliasOf = make(map[ssa.ValueID]ssa.ValueID, 4)
 	}
 	s.aliasOf[oldVal] = canonVal
 }
@@ -126,6 +131,9 @@ func (s *pureLoadScope) lookup(key pureLoadKey) (ssa.ValueID, bool) {
 func (s *pureLoadScope) set(key pureLoadKey, dataVal ssa.ValueID) {
 	if !s.enabled || dataVal == ssa.NoValue {
 		return
+	}
+	if s.byAddr == nil {
+		s.byAddr = make(map[pureLoadKey]ssa.ValueID, 8)
 	}
 	prev, had := s.byAddr[key]
 	s.undo = append(s.undo, pureLoadUndo{key: key, had: had, prev: prev})

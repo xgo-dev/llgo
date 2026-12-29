@@ -112,6 +112,22 @@ func ShortCircuitDiamondJoin(a, b *int) int {
 	return *b
 }
 
+// Regression test: nested short-circuit merge blocks where an inner
+// short-circuit inside dom(outer.fBlk) carries outer's collapsed memory Phi
+// across its own pBlk -> tBlk edge must preserve valid memory-SSA dominance.
+func NestedGroupedShortCircuitMemPhi(a, b *int, s []int, idx int) int {
+	out := 0
+	if a != nil && *a != 0 {
+		if b != nil && *b != 0 {
+			out = *a + *b
+		}
+		if idx >= 0 && idx < len(s) {
+			out += s[idx]
+		}
+	}
+	return out
+}
+
 //go:noinline
 func (iter *Iterator) Next() bool {
 	return iter.index >= 0
@@ -153,5 +169,9 @@ func LoopInlinedValue(iter *Iterator) {
 	loopFn := work.Func("main.LoopInlinedValue")
 	if got := countOp(loopFn, goir.OpBoundsCheck); got != 0 {
 		t.Fatalf("LoopInlinedValue: expected 0 OpBoundsCheck, got %d:\n%s", got, loopFn)
+	}
+	nestedFn := work.Func("main.NestedGroupedShortCircuitMemPhi")
+	if got := countOp(nestedFn, goir.OpBoundsCheck); got != 0 {
+		t.Fatalf("NestedGroupedShortCircuitMemPhi: expected 0 OpBoundsCheck, got %d:\n%s", got, nestedFn)
 	}
 }

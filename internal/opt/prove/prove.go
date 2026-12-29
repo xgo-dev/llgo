@@ -70,20 +70,23 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 
 	// Confirm at least one reachable block has an interesting op before Loops.
 	interesting := false
+	hasCheckOrIndex := false
 	for _, bid := range rpo {
 		b := fn.Block(bid)
 		for vi := range b.NumValues() {
 			switch fn.Value(b.ValueID(vi)).Op() {
 			case goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
-				goir.OpLoad, goir.OpStore, goir.OpIndexAddr, goir.OpStringIndex,
-				goir.OpIfaceCall, goir.OpCallIndirect:
+				goir.OpIndexAddr, goir.OpStringIndex:
+				interesting = true
+				hasCheckOrIndex = true
+			case goir.OpLoad, goir.OpStore, goir.OpIfaceCall, goir.OpCallIndirect:
 				interesting = true
 			}
-			if interesting {
+			if hasCheckOrIndex {
 				break
 			}
 		}
-		if interesting {
+		if hasCheckOrIndex {
 			break
 		}
 	}
@@ -91,12 +94,14 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 		return nil
 	}
 
-	if threaded, ok := threadShortCircuitBoolPhis(pkg, fn); ok {
-		fn = threaded
-		dt = fn.DomTree()
-		rpo = dt.RPO()
-		if len(rpo) == 0 {
-			return nil
+	if hasCheckOrIndex {
+		if threaded, nextDT, ok := threadShortCircuitBoolPhis(pkg, fn, dt); ok {
+			fn = threaded
+			dt = nextDT
+			rpo = dt.RPO()
+			if len(rpo) == 0 {
+				return nil
+			}
 		}
 	}
 
@@ -141,7 +146,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 				if !singlePred && !mergePreservesSliceHeaders(fn, dt, bid) {
 					slc.clear()
 				}
-				if !singlePred && !mergeIsStrictlyReadOnly(fn, dt, bid) {
+				if !singlePred && pls.hasEntries() && !mergeIsStrictlyReadOnly(fn, dt, bid) {
 					pls.clear()
 				}
 			}
