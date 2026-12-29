@@ -548,10 +548,7 @@ func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
 	extraMarks := gcMarkDetachExtraChunks()
 	allGPtr, allGOSB := rtAllGDetachOS()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
-	gcNumCycles++
-	if forced {
-		rtAtomicXadd64(&gcNumForcedCycles, 1)
-	}
+	gcRecordCycleEnd(forced)
 	if startNs > 0 {
 		gcLimiterRecordCycle(startNs, osNanotime(), gcNumCycles, forced)
 	}

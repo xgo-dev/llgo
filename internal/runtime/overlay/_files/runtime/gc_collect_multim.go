@@ -166,10 +166,7 @@ func gcCollectMultiM(fromExplicit bool) {
 	extraMarks := gcMarkDetachExtraChunks()
 	allGPtr, allGOSB := rtAllGDetachOS()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
-	gcNumCycles++
-	if fromExplicit {
-		rtAtomicXadd64(&gcNumForcedCycles, 1)
-	}
+	gcRecordCycleEnd(fromExplicit)
 	gcLimiterRecordCycle(startNs, osNanotime(), gcNumCycles, fromExplicit)
 	gcUpdateTrigger()
 	rtAtomicXadd32(&gcScavengeInFlight, 1)

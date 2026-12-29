@@ -29,6 +29,7 @@ const (
 	CRefVar
 	CRefFunc
 	CRefSizeof
+	CRefMacro
 )
 
 // CRef records one unshadowed `C.<name>` reference in a Go AST.
@@ -74,6 +75,7 @@ type PackageAnalysis struct {
 	Vars       map[string]*CVarDecl
 	Types      map[string]CRefKind
 	Consts     map[string]*CConstDecl
+	Macros     map[string]*CMacroDecl
 	Sizeofs    map[string]string
 }
 
@@ -93,7 +95,8 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 		Preamble: newPreambleDecls(), Helpers: make(map[string]bool),
 		Funcs: make(map[string]*CFuncDecl), FuncPtrs: make(map[string]bool), ErrnoFuncs: make(map[string]bool),
 		Vars: make(map[string]*CVarDecl), Types: make(map[string]CRefKind),
-		Consts: make(map[string]*CConstDecl), Sizeofs: make(map[string]string),
+		Consts: make(map[string]*CConstDecl), Macros: make(map[string]*CMacroDecl),
+		Sizeofs: make(map[string]string),
 	}
 	if len(files) == 0 {
 		return pa, nil
@@ -166,6 +169,8 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 			}
 		}
 	}
+
+	resolveObjectMacros(ctx, pa, opts, probedPreprocessed)
 
 	reportedUnknown := make(map[string]bool)
 	emittedTypes := make(map[string]bool)
@@ -291,6 +296,12 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 	}
 	if fn, ok := builtinStdlibFunc(name); ok {
 		registerFuncRef(ref, fn, pa, emitted, reportedArr, span, bag)
+		return
+	}
+	if ct, ok := pa.Preamble.ObjectMacroTypes[name]; ok {
+		ref.Kind = CRefMacro
+		pa.Macros[name] = &CMacroDecl{Name: name, Type: ct}
+		ensureCTypeEmitted(ct, pa, emitted, reportedArr, span, bag)
 		return
 	}
 

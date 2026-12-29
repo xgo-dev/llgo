@@ -15,6 +15,13 @@ import (
 
 func (b *pkgBuilder) registerGlobals() error {
 	precomputed := b.precomputeStaticGlobalInits()
+	var asmGlobals map[string]bool
+	if len(b.cfg.AsmGlobalDefs) > 0 {
+		asmGlobals = make(map[string]bool, len(b.cfg.AsmGlobalDefs))
+		for _, sym := range b.cfg.AsmGlobalDefs {
+			asmGlobals[sym] = true
+		}
+	}
 	for _, v := range b.varOrder {
 		if b.varBuiltin(v) != directive.BuiltinNone {
 			continue
@@ -31,6 +38,9 @@ func (b *pkgBuilder) registerGlobals() error {
 			if ls, ok := obj.LinkSpec(); ok && ls.IsForeign() {
 				external = true
 			}
+		}
+		if !external && asmGlobals[v.Name()] && b.varExprs[v] == nil && len(b.varEmbeds[v]) == 0 {
+			external = true
 		}
 		g := Global{
 			Sym:      sym,

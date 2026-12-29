@@ -617,6 +617,7 @@ func (d *Driver) compileStage12Package(
 		GoWordSize:    spec.WordSize(),
 		PhysAddrSize:  spec.PtrSize(),
 		EmbedFiles:    embeds,
+		AsmGlobalDefs: node.AsmGlobalDefs,
 		MaxInlineCost: inline.PGOInlineCostLimit(spec, pkgPath),
 		TrimPath:      d.buildNodeTrimPath(cfg.TrimPath, node, goTC),
 	}, tpkg, fset, astFiles, info)

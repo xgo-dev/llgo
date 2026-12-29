@@ -586,6 +586,7 @@ func extractAsmGlobalDefs(src []byte) []string {
 	for _, m := range matches {
 		sym := strings.TrimSpace(string(m[1]))
 		sym = strings.TrimPrefix(sym, "\u00b7")
+		sym = strings.TrimPrefix(sym, `"".`)
 		if sym != "" {
 			seen[sym] = true
 		}

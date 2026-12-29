@@ -45,6 +45,11 @@ type BuildConfig struct {
 	// to L1 ExportData generic bodies carried on tpkg).
 	GenericSourceProvider GenericSourceProvider
 
+	// Optional Plan 9 assembly GLOBL symbol names defined in sibling .s files.
+	// Uninitialized Go package-level stub vars matching these names are emitted
+	// as external declarations so the linker resolves them to the .s definitions.
+	AsmGlobalDefs []string
+
 	// Optional Go-style trimpath rules ("prefix=>replacement;prefix2=>replacement2")
 	// applied to recorded source paths (SrcLoc and llgo.file).
 	TrimPath string

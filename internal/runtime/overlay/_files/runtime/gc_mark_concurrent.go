@@ -623,12 +623,9 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	allGPtr, allGOSB := rtAllGDetachOS()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
 
-	gcNumCycles++
-	rtAtomicXadd64(&gcConcCycles, 1)
 	forced := rtAtomicLoadRelaxed32(&gcConcCycleForced) != 0
-	if forced {
-		rtAtomicXadd64(&gcNumForcedCycles, 1)
-	}
+	gcRecordCycleEnd(forced)
+	rtAtomicXadd64(&gcConcCycles, 1)
 
 	stw2End := osNanotime()
 	var stw2Dur uint64

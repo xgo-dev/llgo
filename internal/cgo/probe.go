@@ -415,6 +415,12 @@ func filterProbedDecls(all *PreambleDecls, wanted []string) *PreambleDecls {
 		cp := *c
 		out.Consts[name] = &cp
 	}
+	for name, expr := range all.ObjectMacros {
+		if len(want) > 0 && !want[name] {
+			continue
+		}
+		out.ObjectMacros[name] = expr
+	}
 	for name := range all.Typedefs {
 		if len(want) == 0 || want[name] {
 			keepType(CType{Base: name})
