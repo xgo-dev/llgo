@@ -7,6 +7,11 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 )
 
+type deferredUnexpEdge struct {
+	ownerPkg string
+	types    []string
+}
+
 func (a *analyzeState) isClosedReflectMT() bool {
 	return a.allMTActivated &&
 		!a.isOpenIfaceWorld() &&
@@ -23,6 +28,7 @@ func (a *analyzeState) ensureReflectTypeGraph() {
 	a.methodEdgesByRecv = make(map[string][]goir.MethodTypeEdge)
 	a.methodRecvPkg = make(map[string]string)
 	a.methodsByNamedRecv = make(map[string][]string)
+	a.visConcreteUnexpEdges = make(map[string][]deferredUnexpEdge)
 	for _, pkgPath := range a.sortedPkgPaths {
 		s := a.pkgByPath[pkgPath]
 		if s == nil {
@@ -151,7 +157,15 @@ func isExportedMethodKey(mk string) bool {
 	return token.IsExported(mk)
 }
 
+func bareMethodKey(mk string) string {
+	if idx := strings.IndexByte(mk, '('); idx > 0 {
+		return mk[:idx]
+	}
+	return mk
+}
+
 func (a *analyzeState) markVisUnexpMethodKey(mk string) {
+	mk = bareMethodKey(mk)
 	if mk == "" || a.visUnexpMethodKeys[mk] {
 		return
 	}
@@ -160,16 +174,40 @@ func (a *analyzeState) markVisUnexpMethodKey(mk string) {
 		a.markFuncReachable(mSym)
 	}
 	delete(a.visConcreteUnexpMethods, mk)
+	for _, de := range a.visConcreteUnexpEdges[mk] {
+		if de.ownerPkg != "" {
+			a.markPkgReachable(de.ownerPkg)
+		}
+		for _, mt := range de.types {
+			a.enqueueVisType(mt)
+		}
+	}
+	delete(a.visConcreteUnexpEdges, mk)
 }
 
 func (a *analyzeState) isUnexpMethodLive(mk, slotKey string) bool {
-	if a.visUnexpMethodKeys[mk] || a.liveMethodNames[mk] {
-		return true
+	if mk != "" {
+		bare := bareMethodKey(mk)
+		if a.visUnexpMethodKeys[mk] || a.visUnexpMethodKeys[bare] ||
+			a.liveMethodNames[mk] || a.liveMethodNames[bare] ||
+			a.slotCalled[mk] {
+			return true
+		}
 	}
 	if slotKey != "" && (a.liveMethodNames[slotKey] || a.slotCalled[slotKey]) {
 		return true
 	}
 	return false
+}
+
+func (a *analyzeState) isMethodEdgeObservable(edgeKey string, allMethodMeta bool) bool {
+	if edgeKey == "" {
+		return allMethodMeta
+	}
+	if isExportedMethodKey(edgeKey) {
+		return allMethodMeta || a.liveMethodNames[edgeKey] || a.liveMethodNames[bareMethodKey(edgeKey)]
+	}
+	return a.isUnexpMethodLive(edgeKey, edgeKey)
 }
 
 func (a *analyzeState) processVisType(tk string) {
@@ -211,7 +249,13 @@ func (a *analyzeState) processVisType(tk string) {
 			// Go reflect.Type.Method / MethodByName / NumMethod only expose
 			// exported methods on concrete types; unexported concrete methods
 			// are only observable when matched by an unexported interface method.
-			if edge.MethodKey != "" && !isExportedMethodKey(edge.MethodKey) && !a.isUnexpMethodLive(edge.MethodKey, "") {
+			if edge.MethodKey != "" && !isExportedMethodKey(edge.MethodKey) && !a.isUnexpMethodLive(edge.MethodKey, edge.MethodKey) {
+				if bare := bareMethodKey(edge.MethodKey); bare != "" && (len(edge.Types) > 0 || a.methodRecvPkg[recvKey] != "") {
+					a.visConcreteUnexpEdges[bare] = append(a.visConcreteUnexpEdges[bare], deferredUnexpEdge{
+						ownerPkg: a.methodRecvPkg[recvKey],
+						types:    edge.Types,
+					})
+				}
 				continue
 			}
 			if ownerPkg := a.methodRecvPkg[recvKey]; ownerPkg != "" {
@@ -325,7 +369,12 @@ func (a *analyzeState) analyzeTypeDomain() {
 	seedReachableBoxed()
 	for head := 0; ; {
 		for ; head < len(queue); head++ {
-			a.expandVisibleType(queue[head], allMethodMeta, canSynthesizePtr, enqueue, markMethodOwner)
+			tk := queue[head]
+			a.expandVisibleType(tk, allMethodMeta, canSynthesizePtr, enqueue, markMethodOwner)
+			if a.allMTActivated && !a.openMTActivated && !a.visTypeReachable[tk] {
+				a.enqueueVisType(tk)
+				discoveredNewPkg = true
+			}
 		}
 		if !discoveredNewPkg {
 			break
@@ -334,10 +383,26 @@ func (a *analyzeState) analyzeTypeDomain() {
 		a.drainWorklists()
 		a.finalizeSortedSlotTargets()
 		allMethodMeta = a.pf.caps.MethodMetadataObservable()
+		canSynthesizePtr = a.pf.caps.UsesReflectTypeSynth || a.pf.caps.NeedsTypeLinks
+		if a.allMTActivated && !a.openMTActivated {
+			for tk := range visible {
+				if !a.visTypeReachable[tk] {
+					a.enqueueVisType(tk)
+					discoveredNewPkg = true
+				}
+			}
+		}
 		seedReachableBoxed()
 	}
 
-	if !openWorld && len(visible) > 0 {
+	openWorld = a.isOpenIfaceWorld() || a.anyMissingReach
+	if openWorld {
+		a.pf.closedTypeDomain = false
+		a.pf.caps.NeedsTypeLinks = true
+		a.pf.caps.UsesDirectTypeLinks = true
+		a.pf.caps.UsesReflectTypeSynth = true
+		a.pf.visibleTypes = nil
+	} else if len(visible) > 0 {
 		a.pf.visibleTypes = visible
 	}
 }
@@ -350,7 +415,7 @@ func (a *analyzeState) expandVisibleType(tk string, allMethodMeta, canSynthesize
 		if strings.HasPrefix(edge.MethodKey, "iface:") {
 			continue
 		}
-		if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
+		if a.isMethodEdgeObservable(edge.MethodKey, allMethodMeta) {
 			if markMethodOwner != nil {
 				markMethodOwner(tk)
 			}
@@ -362,7 +427,10 @@ func (a *analyzeState) expandVisibleType(tk string, allMethodMeta, canSynthesize
 	if canSynthesizePtr && !strings.HasPrefix(tk, "*") {
 		ptrKey := "*" + tk
 		for _, edge := range a.methodEdgesByRecv[ptrKey] {
-			if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
+			if strings.HasPrefix(edge.MethodKey, "iface:") {
+				continue
+			}
+			if a.isMethodEdgeObservable(edge.MethodKey, allMethodMeta) {
 				if markMethodOwner != nil {
 					markMethodOwner(ptrKey)
 				}

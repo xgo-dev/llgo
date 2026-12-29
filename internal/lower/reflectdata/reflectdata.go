@@ -68,6 +68,10 @@ type Options struct {
 	// is reflect-visible so $typelinks retains only unnamed composite types
 	// constructible from reflect-visible types.
 	TypelinkVisible func(typeKey string) bool
+	// MethodCallable optionally reports whether a concrete method symbol sym is
+	// reachable in closed-world IPA so demand-driven UncommonType tables never
+	// emit references to IPA-pruned functions.
+	MethodCallable func(sym string) bool
 	// OpenWorldTypelinks retains all emitted data types in $typelinks (used for
 	// dynamic plugin hosts and direct external reflect.typelinks callers).
 	OpenWorldTypelinks bool
