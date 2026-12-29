@@ -129,7 +129,7 @@ func CallValueAndExpr(sw SingleWrap, pw PairWrap, bw BigWrap, fmt *byte, tr cvar
 			goarch: "arm64",
 			gcCaps: gc.ProfilePrecise.Caps(),
 			wantSubstrings: []string{
-				"i32 (i32, ptr, ...) @single_printf(",
+				"i32 (i64, ptr, ...) @single_printf(",
 				"i32 (i64, ptr, ...) @pair_printf(",
 				"i32 (ptr, ptr, ...) @pair_ptr_printf(",
 				"i32 (ptr, ptr, ...) @big_printf(",
@@ -207,7 +207,7 @@ func CallValueAndExpr(sw SingleWrap, pw PairWrap, bw BigWrap, fmt *byte, tr cvar
 			wantFreestand: true,
 			wantSubstrings: []string{
 				`target triple = "thumbv7em-none-eabi"`,
-				"call i32 (i32, ptr, ...) @single_printf(",
+				"call i32 ([1 x i32], ptr, ...) @single_printf(",
 				"call i32 ([2 x i32], ptr, ...) @pair_printf(",
 				"call i32 (ptr, ptr, ...) @big_printf(ptr byval([80 x i8])",
 				"fpext float ",
@@ -249,7 +249,7 @@ func CallValueAndExpr(sw SingleWrap, pw PairWrap, bw BigWrap, fmt *byte, tr cvar
 			wantFreestand: true,
 			wantSubstrings: []string{
 				`target triple = "aarch64-unknown-none-elf"`,
-				"call i32 (i32, ptr, ...) @single_printf(",
+				"call i32 (i64, ptr, ...) @single_printf(",
 				"call i32 (i64, ptr, ...) @pair_printf(",
 				"call i32 (ptr, ptr, ...) @big_printf(",
 				"fpext float ",

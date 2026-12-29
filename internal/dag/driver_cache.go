@@ -26,8 +26,8 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v48"
-	diskFrontendCacheVersion = 22
+	driverConfigRevision     = "llgo-driver-v49"
+	diskFrontendCacheVersion = 23
 )
 
 func writeLenStr(w io.Writer, s string) {

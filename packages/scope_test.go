@@ -94,11 +94,14 @@ func main() {}
 		}
 	}
 
-	// Explicitly verify //go:cgo_import_dynamic, //go:cgo_import_static, and //go:cgo_ldflag
-	// parse with 0 diagnostics under unmodified stdlib scope, while rejected under ScopeUser.
+	// Verify 3-arg //go:cgo_import_dynamic with a validated library parses cleanly
+	// in both stdlib and ScopeUser (matching cmd/compile for golang.org/x/sys/unix),
+	// while 2-arg //go:cgo_import_dynamic, //go:cgo_import_static, and //go:cgo_ldflag
+	// parse with 0 diagnostics under stdlib scope and emit LLGO0103 under ScopeUser.
 	cgoStdSrc := `package syscall
 
 //go:cgo_import_dynamic libc_open open "/usr/lib/libSystem.B.dylib"
+//go:cgo_import_dynamic libc_close close
 //go:cgo_import_static _cgo_stub
 //go:cgo_ldflag "-lm"
 func stub()
@@ -111,7 +114,7 @@ func stub()
 		t.Fatalf("expected 0 diagnostics for //go:cgo_* under unmodified stdlib scope, got: %v", diags)
 	}
 	if diags := directive.ParseFile(fset, af, "darwin", "arm64", userNode.Scope()).Diagnostics(); len(diags) != 3 {
-		t.Fatalf("expected 3 LLGO0103 diagnostics for //go:cgo_* under ScopeUser, got: %v", diags)
+		t.Fatalf("expected 3 LLGO0103 diagnostics for restricted //go:cgo_* under ScopeUser, got: %v", diags)
 	}
 }
 

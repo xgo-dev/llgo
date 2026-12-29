@@ -210,11 +210,15 @@ func canonicalSigString(sig *gotypes.Signature, localNames map[*gotypes.TypeName
 // canonicalIfaceSlotKey returns the structural interface method slot key shared
 // by OpIfaceCall, FuncSummary.IfaceCallSlots, and RawSummary.BoxedImpls.
 func canonicalIfaceSlotKey(m *gotypes.Func, localNames map[*gotypes.TypeName]string) string {
+	sig, _ := m.Type().(*gotypes.Signature)
+	return canonicalIfaceSlotKeyWithSig(m, sig, localNames)
+}
+
+func canonicalIfaceSlotKeyWithSig(m *gotypes.Func, sig *gotypes.Signature, localNames map[*gotypes.TypeName]string) string {
 	name := m.Name()
 	if !token.IsExported(name) && m.Pkg() != nil && m.Pkg().Path() != "" {
 		name = m.Pkg().Path() + "." + name
 	}
-	sig, _ := m.Type().(*gotypes.Signature)
 	return name + canonicalSigString(sig, localNames)
 }
 

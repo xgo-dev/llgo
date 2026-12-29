@@ -117,7 +117,9 @@ func parsePreprocessorLine(line string, condDepth int, out *PreambleDecls) {
 		}
 		if n, ok := evalCConstInt(lexCTokens(val), out.Consts); ok {
 			out.Consts[name] = &CConstDecl{Name: name, GoExpr: strconv.FormatInt(n, 10)}
+			return
 		}
+		out.ObjectMacros[name] = val
 	}
 }
 
@@ -313,19 +315,10 @@ doneSpec:
 		}
 		p.skipAttributes()
 		if p.peek() == "(" {
-			if name, fpType, ok := p.parseFuncPtrDeclarator(false); ok && name != "" {
-				if isTypedef {
-					p.out.Typedefs[name] = fpType
-				} else {
-					if p.peek() == "=" {
-						p.out.HasNonTrivialCode = true
-					}
-					if !isExtern {
-						p.out.HasNonTrivialCode = true
-					}
-					p.out.Vars[name] = &CVarDecl{Name: name, Type: fpType, IsExtern: isExtern}
+			if matched, cont := p.handleTopFuncPtrDecl(isTypedef, isExtern); matched {
+				if cont {
+					continue
 				}
-				p.skipToSync()
 				return
 			}
 			p.skipBalanced("(", ")")
@@ -359,6 +352,8 @@ doneSpec:
 						IsStatic: isStatic, HasBody: hasBody, IsVoid: ct.Base == "void" && ct.Pointer == 0,
 					}
 				}
+			} else if !hasBody {
+				p.out.Typedefs[name] = CType{Base: "void"}
 			}
 			return
 		}

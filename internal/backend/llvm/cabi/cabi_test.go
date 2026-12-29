@@ -2,6 +2,7 @@ package cabi_test
 
 import (
 	"bytes"
+	"fmt"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -151,12 +152,12 @@ func TestClassificationMatrixAcrossTargets(t *testing.T) {
 			addrSize: 8,
 			fx:       f64,
 			want: map[string]string{
-				"F2":    "[2 x float]([2 x float])",
+				"F2":    "[2 x float]([2 x float] alignstack(8))",
 				"I2":    "i64(i64)",
 				"SChar": "i8(i8)",
 				"UChar": "i8(i8)",
 				"Bool":  "i1(i1)",
-				"Vec3":  "[3 x float]([3 x float])",
+				"Vec3":  "[3 x float]([3 x float] alignstack(8))",
 				"S24":   "void(ptr sret([24 x i8]) align 8, ptr)",
 			},
 		},
@@ -209,13 +210,13 @@ func TestClassificationMatrixAcrossTargets(t *testing.T) {
 			addrSize: 4,
 			fx:       f32,
 			want: map[string]string{
-				"F2":      "i64(ptr byval([8 x i8]) align 4)",
-				"I2":      "i64(ptr byval([8 x i8]) align 4)",
+				"F2":      "i64(float, float)",
+				"I2":      "i64(i32, i32)",
 				"PadFD":   "void(ptr sret([16 x i8]) align 8, ptr byval([16 x i8]) align 4)",
 				"SChar":   "signext i8(i8 signext)",
 				"UChar":   "zeroext i8(i8 zeroext)",
 				"Bool":    "zeroext i1(i1 zeroext)",
-				"Vec3":    "void(ptr sret([12 x i8]) align 4, ptr byval([12 x i8]) align 4)",
+				"Vec3":    "void(ptr sret([12 x i8]) align 4, float, float, float)",
 				"S24":     "void(ptr sret([24 x i8]) align 8, ptr byval([24 x i8]) align 4)",
 				"S72":     "void(ptr sret([72 x i8]) align 8, ptr byval([72 x i8]) align 4)",
 				"Stdcall": "x86_stdcallcc i32(i32, i32)",
@@ -535,11 +536,7 @@ struct S72 fn_S72(struct S72 x) { return x; }
 				userParam := plan.Params[len(plan.Params)-1]
 				switch userParam.Kind {
 				case cabi.PassByVal:
-					// On i386-windows, Clang expands small flat field-only structs
-					// (e.g. F2 -> float, float; I2 -> i32, i32; Vec3 -> float, float, float)
-					// onto the 4-byte stack frame, which is ABI-identical to byval align 4.
-					isX86Expanded := tc.name == "i386-windows" && (fnName == "fn_F2" || fnName == "fn_I2" || fnName == "fn_Vec3")
-					if !isX86Expanded && !strings.Contains(paramsStr, "byval(") {
+					if !strings.Contains(paramsStr, "byval(") {
 						t.Errorf("%s/%s: plan expects byval, clang emitted: %s", tc.name, fnName, line)
 					}
 				case cabi.PassIndirect:
@@ -587,6 +584,120 @@ struct S72 fn_S72(struct S72 x) { return x; }
 					{TypeID: fx.ptr, LogicalType: fx.s72, Attr: lir.ParamByVal, ByValSize: 72},
 				},
 			})
+		})
+	}
+}
+
+func TestSysVAMD64PackedAndByValAlignment(t *testing.T) {
+	cgu := lir.NewCGU("cabi.sysv.packed", 8)
+	i8 := cgu.AddType(lir.PhysI8, 1, 1)
+	i32 := cgu.AddType(lir.PhysI32, 4, 4)
+	i64 := cgu.AddType(lir.PhysI64, 8, 8)
+	v4i32 := cgu.AddVecType(i32, 4)
+	arr0i64 := cgu.AddArrayType(i64, 0)
+	arr0v4i32 := cgu.AddArrayType(v4i32, 0)
+
+	packed := cgu.AddStructType(9, 1, true, i8, i64)
+	nested := cgu.AddStructType(9, 1, false, packed)
+	zero := func(n int64) lir.TypeID {
+		return cgu.AddStructType(n, 1, true, cgu.AddArrayType(i8, n), arr0i64)
+	}
+	stride := cgu.AddStructType(5, 1, true, i32, i8)
+	arrStruct := cgu.AddStructType(10, 1, false, cgu.AddArrayType(stride, 2))
+	aligned := cgu.AddStructType(16, 16, false, arr0v4i32, packed)
+	s17 := cgu.AddStructType(17, 1, false, cgu.AddArrayType(i8, 17))
+	s20 := cgu.AddStructType(20, 4, false, cgu.AddArrayType(i32, 5))
+
+	cases := []struct {
+		name string
+		tid  lir.TypeID
+		want string
+	}{
+		{"S17", s17, "void(ptr sret([17 x i8]), ptr byval([17 x i8]) align 8)"},
+		{"S20", s20, "void(ptr sret([20 x i8]) align 4, ptr byval([20 x i8]) align 8)"},
+		{"Packed", packed, "void(ptr sret([9 x i8]), ptr byval([9 x i8]) align 8)"},
+		{"Nested", nested, "void(ptr sret([9 x i8]), ptr byval([9 x i8]) align 8)"},
+		{"Zero1", zero(1), "void(ptr sret([1 x i8]), ptr byval([1 x i8]) align 8)"},
+		{"Zero2", zero(2), "void(ptr sret([2 x i8]), ptr byval([2 x i8]) align 8)"},
+		{"Zero8", zero(8), "i64(i64)"},
+		{"Array", arrStruct, "void(ptr sret([10 x i8]), ptr byval([10 x i8]) align 8)"},
+		{"Aligned", aligned, "void(ptr sret([16 x i8]) align 16, ptr byval([16 x i8]) align 16)"},
+	}
+
+	sysvTargets := []*target.Spec{
+		{GOOS: "linux", GOARCH: "amd64", Triple: "x86_64-unknown-linux-gnu"},
+		{GOOS: "darwin", GOARCH: "amd64", Triple: "x86_64-apple-darwin"},
+	}
+	for _, spec := range sysvTargets {
+		t.Run(spec.GOOS, func(t *testing.T) {
+			for _, tc := range cases {
+				sig := lir.FuncSig{CallConv: lir.CCC, Params: []lir.ParamSpec{{TypeID: tc.tid}}, Results: []lir.TypeID{tc.tid}}
+				got := formatPlanSig(planSignature(t, spec, 8, cgu, sig))
+				if got != tc.want {
+					t.Errorf("%s/%s:\n  got:  %s\n  want: %s", spec.GOOS, tc.name, got, tc.want)
+				}
+			}
+		})
+	}
+
+	clangPath, err := exec.LookPath("clang")
+	if err != nil {
+		return
+	}
+	const cSrc = `
+typedef struct { unsigned char a[17]; } S17;
+typedef struct { int a[5]; } S20;
+typedef struct __attribute__((packed)) { unsigned char tag; long long value; } Packed;
+typedef struct { Packed value; } Nested;
+typedef struct __attribute__((packed)) { unsigned char tag[1]; long long tail[0]; } Zero1;
+typedef struct __attribute__((packed)) { unsigned char tag[2]; long long tail[0]; } Zero2;
+typedef struct __attribute__((packed)) { unsigned char tag[8]; long long tail[0]; } Zero8;
+typedef struct __attribute__((packed)) { int value; unsigned char tag; } Stride;
+typedef struct { Stride values[2]; } Array;
+typedef struct __attribute__((aligned(16))) { Packed value; } Aligned;
+#define FN(T) T fn_##T(T x) { return x; }
+FN(S17) FN(S20) FN(Packed) FN(Nested) FN(Zero1) FN(Zero2) FN(Zero8) FN(Array) FN(Aligned)
+`
+	defRe := regexp.MustCompile(`(?m)^define\s+[^@]*@(fn_\w+)\((.*)\)\s*(?:#\d+\s*)?\{`)
+	for _, spec := range sysvTargets {
+		t.Run("clang-"+spec.GOOS, func(t *testing.T) {
+			cmd := exec.Command(clangPath, "--target="+spec.Triple, "-O0", "-S", "-emit-llvm", "-x", "c", "-", "-o", "-")
+			cmd.Stdin = strings.NewReader(cSrc)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Skipf("clang lacks target %s: %v (%s)", spec.Triple, err, stderr.String())
+			}
+			lines := map[string]string{}
+			for _, line := range strings.Split(stdout.String(), "\n") {
+				if m := defRe.FindStringSubmatch(line); m != nil {
+					lines[m[1]] = line
+				}
+			}
+			for _, tc := range cases {
+				line := lines["fn_"+tc.name]
+				if line == "" {
+					t.Fatalf("clang output missing fn_%s", tc.name)
+				}
+				sig := lir.FuncSig{CallConv: lir.CCC, Params: []lir.ParamSpec{{TypeID: tc.tid}}, Results: []lir.TypeID{tc.tid}}
+				plan := planSignature(t, spec, 8, cgu, sig)
+				if plan.Ret.Kind == cabi.RetSRet {
+					if !strings.Contains(line, "sret(") || !strings.Contains(line, "byval(") {
+						t.Errorf("%s/%s: expected sret+byval in clang IR: %s", spec.GOOS, tc.name, line)
+					}
+					wantSRetAlign := fmt.Sprintf("align %d", plan.Ret.Align)
+					if _, afterSRet, ok := strings.Cut(line, "sret("); !ok || !strings.Contains(strings.Split(afterSRet, ",")[0], wantSRetAlign) {
+						t.Errorf("%s/%s: expected sret %s in clang IR: %s", spec.GOOS, tc.name, wantSRetAlign, line)
+					}
+					wantByValAlign := fmt.Sprintf("align %d", plan.Params[0].Align)
+					if _, afterByVal, ok := strings.Cut(line, "byval("); !ok || !strings.Contains(afterByVal, wantByValAlign) {
+						t.Errorf("%s/%s: expected byval %s in clang IR: %s", spec.GOOS, tc.name, wantByValAlign, line)
+					}
+				} else if strings.Contains(line, "sret(") || strings.Contains(line, "byval(") {
+					t.Errorf("%s/%s: plan expects register coerce, clang emitted sret/byval: %s", spec.GOOS, tc.name, line)
+				}
+			}
 		})
 	}
 }

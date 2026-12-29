@@ -78,6 +78,11 @@ func (fl *funcLowerer) resolveSelectionMethod(sel *gotypes.Selection) (fn *gotyp
 	return fn, indices, isIface
 }
 
+func (fl *funcLowerer) ifaceSlotKey(m *gotypes.Func) string {
+	sig, _ := fl.substType(m.Type()).(*gotypes.Signature)
+	return canonicalIfaceSlotKeyWithSig(m, sig, fl.b.localNamedScope)
+}
+
 func (fl *funcLowerer) lowerMethodValue(x *ast.SelectorExpr, sel *gotypes.Selection) int {
 	return fl.lowerMethodValueForExpr(x, sel, x)
 }
@@ -99,7 +104,7 @@ func (fl *funcLowerer) lowerMethodValueForExpr(x *ast.SelectorExpr, sel *gotypes
 		}
 		fl.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, x.Pos(), recv)
 		recvTID := fl.vals[recv].typeID
-		slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
+		slotKey := fl.ifaceSlotKey(fn)
 		fl.synthesizeBoundIfaceMethodThunk(thunkSym, mvalSig, recvTID, slotKey)
 		res, _ := fl.emitMemTuple(OpMakeClosure, 0, fl.b.internSym(thunkSym), 0, 0, []TypeID{mvalTID}, x.Pos(), recv)
 		return res[0]
@@ -251,7 +256,7 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 	recvGoT := fl.substType(exprSig.Params().At(0).Type())
 
 	if _, isIface := gotypes.Unalias(recvGoT).Underlying().(*gotypes.Interface); isIface {
-		slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
+		slotKey := fl.ifaceSlotKey(fn)
 		res, _ := sub.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, sub.resTIDs, token.NoPos, params...)
 		sub.termRet(res...)
 		fl.setErr(sub.finish())
@@ -314,7 +319,7 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 	}
 
 	if fl.isInterfaceMethod(sel) {
-		slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
+		slotKey := fl.ifaceSlotKey(fn)
 		callArgs := append([]int{recvVal}, params[1:]...)
 		res, _ := sub.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, sub.resTIDs, token.NoPos, callArgs...)
 		sub.termRet(res...)

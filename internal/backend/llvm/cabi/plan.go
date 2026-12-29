@@ -58,6 +58,7 @@ type ParamPlan struct {
 	CoerceOffsets []int64      // Byte offset of each coerced piece inside aggregate
 	Size          int64
 	Align         int64
+	StackAlign    int64         // Optional LLVM alignstack(N) attribute for PassCoerce (AAPCS64 HFA/HVA)
 	LLVMStart     int           // First physical index in Plan.LLVMParams
 	LLVMCount     int           // Number of physical LLVM params (0, 1, or 2)
 	IsLIRPtr      bool          // True when LIR value is already PhysPtr (>64B ParamByVal)
@@ -242,8 +243,26 @@ func formatNonABIAttrs(attr lir.ParamAttr, legacyNoCapture bool) []string {
 	return parts
 }
 
+type emptyReturnClassifier interface {
+	ClassifyEmptyReturn(t Target, ty Type) RetPlan
+}
+
+type emptyParamClassifier interface {
+	ClassifyEmptyParam(t Target, ty Type, state CallState) ParamPlan
+}
+
+type vectorParamClassifier interface {
+	ClassifyVectorParam(t Target, ty Type, state CallState) (ParamPlan, bool)
+}
+
 func classifyReturnType(clf Classifier, t Target, ty Type) RetPlan {
-	if ty.Kind == KindVoid || ty.Size == 0 {
+	if ty.Kind == KindVoid {
+		return RetPlan{Kind: RetVoid, LLVMRetTypeStr: "void"}
+	}
+	if ty.Size == 0 {
+		if ec, ok := clf.(emptyReturnClassifier); ok {
+			return ec.ClassifyEmptyReturn(t, ty)
+		}
 		return RetPlan{Kind: RetVoid, LLVMRetTypeStr: "void"}
 	}
 	if ty.Kind == KindInt || ty.Kind == KindFloat || ty.Kind == KindPtr || ty.Kind == KindVector {
@@ -258,8 +277,21 @@ func classifyReturnType(clf Classifier, t Target, ty Type) RetPlan {
 }
 
 func classifyParamType(clf Classifier, t Target, ty Type, state CallState) ParamPlan {
-	if ty.Kind == KindVoid || ty.Size == 0 {
+	if ty.Kind == KindVoid {
 		return ParamPlan{Kind: PassIgnore}
+	}
+	if ty.Size == 0 {
+		if ec, ok := clf.(emptyParamClassifier); ok {
+			return ec.ClassifyEmptyParam(t, ty, state)
+		}
+		return ParamPlan{Kind: PassIgnore}
+	}
+	if ty.Kind == KindVector {
+		if vc, ok := clf.(vectorParamClassifier); ok {
+			if pp, handled := vc.ClassifyVectorParam(t, ty, state); handled {
+				return pp
+			}
+		}
 	}
 	if ty.Kind == KindInt || ty.Kind == KindFloat || ty.Kind == KindPtr || ty.Kind == KindVector {
 		if state != nil {
@@ -422,7 +454,12 @@ func ComputePlanWithRegistry(reg *Registry, t Target, cgu *lir.CGU, sig lir.Func
 		plan.Ret = rp
 	} else {
 		tupTy, offs := PackResultTuple(cgu, sig)
-		rp := classifyReturnType(clf, t, tupTy)
+		var rp RetPlan
+		if tupTy.Size == 0 {
+			rp = RetPlan{Kind: RetVoid, LLVMRetTypeStr: "void"}
+		} else {
+			rp = classifyReturnType(clf, t, tupTy)
+		}
 		rp.ResultOffsets = offs
 		switch rp.Kind {
 		case RetVoid:
@@ -476,7 +513,13 @@ func ComputePlanWithRegistry(reg *Registry, t Target, cgu *lir.CGU, sig lir.Func
 			ty = FromLIRType(cgu, ps.TypeID, ps.Sign)
 		}
 
-		pp := classifyParamType(clf, t, ty, callState)
+		// Dedicated register-pinned parameters (swiftself -> r13/x20) do not
+		// consume ordinary C ABI argument registers.
+		paramState := callState
+		if ps.IsSwiftSelf() {
+			paramState = nil
+		}
+		pp := classifyParamType(clf, t, ty, paramState)
 		pp.LIRParamIdx = i
 		pp.SourceArgIdx = userArgNum
 		pp.LLVMStart = len(plan.LLVMParams)
@@ -518,8 +561,13 @@ func ComputePlanWithRegistry(reg *Registry, t Target, cgu *lir.CGU, sig lir.Func
 				if bitSz < 0 {
 					bitSz = 0
 				}
+				var attrStr string
+				if ci == 0 && len(pp.CoerceTypes) == 1 && pp.StackAlign > 0 {
+					attrStr = fmt.Sprintf("alignstack(%d)", pp.StackAlign)
+				}
 				appendLLVMParam(LLVMParam{
 					TypeStr: ct.LLVMString(),
+					Attrs:   attrStr,
 					Piece: ParamPiece{
 						SourceArgIdx: userArgNum,
 						BitOffset:    off * 8,
