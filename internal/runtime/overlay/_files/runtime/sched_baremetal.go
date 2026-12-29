@@ -253,6 +253,9 @@ func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
 		if (ct.kind&abiKindMask) == abiKindChan && ct.elem != nil {
 			elemSize = ct.elem.size
 			elemHasPtr = ct.elem.ptrBytes > 0
+		} else if ct.size > 0 {
+			elemSize = ct.size
+			elemHasPtr = ct.ptrBytes > 0
 		}
 	}
 	ch := (*bmChan)(rtAllocZeroed(unsafe.Sizeof(bmChan{})))

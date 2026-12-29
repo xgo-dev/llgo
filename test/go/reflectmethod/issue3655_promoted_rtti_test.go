@@ -1,0 +1,144 @@
+package reflectmethod
+
+import (
+	"reflect"
+	"testing"
+
+	"github.com/xgo-dev/llgo/test/go/reflectmethod/embeddep"
+)
+
+type Point struct {
+	X, Y int
+}
+
+func (p Point) Sum() int        { return p.X + p.Y }
+func (p Point) Diff() int       { return p.X - p.Y }
+func (p Point) Scale(k int) int { return (p.X + p.Y) * k }
+func (p Point) Label() string   { return "point" }
+
+// MyPoint embeds Point with 4 value-receiver methods and is NEVER constructed
+// or called directly anywhere in this package (regression test for #3655).
+type MyPoint struct {
+	Point
+}
+
+type MyPointPtrWrap struct {
+	*embeddep.PtrBase
+}
+
+type MyPointCrossPkg struct {
+	embeddep.Base
+}
+
+type MyPointSliceElem struct {
+	Point
+}
+
+type MyPointMapVal struct {
+	Point
+}
+
+type MyPointChanElem struct {
+	Point
+}
+
+type MyPointStructField struct {
+	Point
+}
+
+type MyPointFuncParam struct {
+	Point
+}
+
+type MyPointTypeFor struct {
+	Point
+}
+
+type MyPointDoublePtr struct {
+	Point
+}
+
+func assertFourPointMethods(t *testing.T, label string, rt reflect.Type) {
+	t.Helper()
+	if got := rt.NumMethod(); got != 4 {
+		t.Fatalf("%s: NumMethod() = %d, want 4", label, got)
+	}
+	wantNames := []string{"Diff", "Label", "Scale", "Sum"}
+	for i, want := range wantNames {
+		m := rt.Method(i)
+		if m.Name != want {
+			t.Fatalf("%s: Method(%d).Name = %q, want %q", label, i, m.Name, want)
+		}
+		if _, ok := rt.MethodByName(want); !ok {
+			t.Fatalf("%s: MethodByName(%q) returned false", label, want)
+		}
+	}
+}
+
+func TestPromotedEmbeddedMethodsOnUnconstructedBoxedTypes(t *testing.T) {
+	// Exact #3655 case: (*MyPoint)(nil) boxed into any, MyPoint never constructed.
+	pt := reflect.TypeOf((*MyPoint)(nil)).Elem()
+	assertFourPointMethods(t, "(*MyPoint)(nil).Elem()", pt)
+	assertFourPointMethods(t, "(*MyPoint)(nil)", reflect.TypeOf((*MyPoint)(nil)))
+
+	// Verify promoted method can be invoked through reflect on a fresh reflect.New value.
+	inst := reflect.New(pt)
+	inst.Elem().Field(0).Field(0).SetInt(7)
+	inst.Elem().Field(0).Field(1).SetInt(3)
+	res := inst.Elem().MethodByName("Scale").Call([]reflect.Value{reflect.ValueOf(5)})
+	if got := res[0].Int(); got != 50 {
+		t.Fatalf("MyPoint.Scale(5) = %d, want 50", got)
+	}
+
+	// Composite wrappers carrying never-constructed named embedded types.
+	assertFourPointMethods(t, "(**MyPointDoublePtr)(nil)", reflect.TypeOf((**MyPointDoublePtr)(nil)).Elem().Elem())
+	assertFourPointMethods(t, "([]MyPointSliceElem)(nil)", reflect.TypeOf(([]MyPointSliceElem)(nil)).Elem())
+	assertFourPointMethods(t, "(map[int]MyPointMapVal)(nil)", reflect.TypeOf((map[int]MyPointMapVal)(nil)).Elem())
+	assertFourPointMethods(t, "(chan MyPointChanElem)(nil)", reflect.TypeOf((chan MyPointChanElem)(nil)).Elem())
+	assertFourPointMethods(t, "struct{ P MyPointStructField }", reflect.TypeOf((*struct{ P MyPointStructField })(nil)).Elem().Field(0).Type)
+	assertFourPointMethods(t, "func(MyPointFuncParam)", reflect.TypeOf((func(MyPointFuncParam))(nil)).In(0))
+	assertFourPointMethods(t, "reflect.TypeFor[MyPointTypeFor]()", reflect.TypeFor[MyPointTypeFor]())
+
+	// Cross-package embedded value-receiver struct never constructed directly.
+	cp := reflect.TypeOf((*MyPointCrossPkg)(nil)).Elem()
+	if got := cp.NumMethod(); got != 4 {
+		t.Fatalf("MyPointCrossPkg.NumMethod() = %d, want 4", got)
+	}
+	cpInst := reflect.New(cp)
+	cpInst.Elem().Field(0).Field(0).SetInt(10)
+	cpInst.Elem().Field(0).Field(1).SetInt(20)
+	m4 := cpInst.Elem().MethodByName("M4").Call([]reflect.Value{reflect.ValueOf(5)})
+	if got := m4[0].Int(); got != 35 {
+		t.Fatalf("MyPointCrossPkg.M4(5) = %d, want 35", got)
+	}
+
+	// Cross-package embedded pointer-receiver struct never constructed directly.
+	pw := reflect.TypeOf((*MyPointPtrWrap)(nil)).Elem()
+	if got := pw.NumMethod(); got != 2 {
+		t.Fatalf("MyPointPtrWrap.NumMethod() = %d, want 2", got)
+	}
+	if _, ok := pw.MethodByName("Inc"); !ok {
+		t.Fatal("MyPointPtrWrap missing promoted pointer-receiver method Inc")
+	}
+	if _, ok := pw.MethodByName("Val"); !ok {
+		t.Fatal("MyPointPtrWrap missing promoted pointer-receiver method Val")
+	}
+}
+
+type secretIface interface {
+	secretTag() int
+}
+
+type secretImpl struct {
+	v int
+}
+
+func (s secretImpl) secretTag() int { return s.v }
+
+func TestReflectImplementsUnexportedMethodInterface(t *testing.T) {
+	st := reflect.TypeOf(secretImpl{v: 9})
+	it := reflect.TypeOf((*secretIface)(nil)).Elem()
+	if !st.Implements(it) {
+		t.Fatal("secretImpl must implement secretIface via reflect.Type.Implements")
+	}
+}

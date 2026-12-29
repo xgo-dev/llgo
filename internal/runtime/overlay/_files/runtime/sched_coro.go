@@ -35,6 +35,7 @@ func goschedAllocFallback() (unsafe.Pointer, uintptr) {
 	pc := rtLeafYieldResumePC
 	if pc == 0 {
 		pc = rtResumeCodePtr(leafYieldResume)
+		rtLeafYieldResumePC = pc
 	}
 	return coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc
 }
@@ -240,10 +241,9 @@ func LockOSThread() {
 	if mp == nil || gp == nil {
 		return
 	}
+	rtAtomicStoreRelaxed32(&rtHasLockedThread, 1)
 	if rtLiveGoroutines() > 1 || gp.role != gRoleMain || osSupportsThreads() {
-		rtEnableMultiMForce()
-	} else {
-		rtAtomicStoreRelaxed32(&rtHasLockedThread, 1)
+		rtEnableMultiMForceIfHooked()
 	}
 	// A child goroutine executing on gMainM must migrate onto a worker M before
 	// locking so blocking while locked never traps gMainM or mainG. Pull-coro

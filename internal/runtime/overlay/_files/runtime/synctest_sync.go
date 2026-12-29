@@ -10,7 +10,7 @@ import "unsafe"
 // --- Time & Timer Hooks ---
 
 //go:nosplit
-func rtSynctestTimeNow() (sec int64, nsec int32, mono int64, bubbled bool) {
+func rtSynctestTimeNowImpl() (sec int64, nsec int32, mono int64, bubbled bool) {
 	b := rtSynctestCurBubble()
 	if b == nil {
 		return 0, 0, 0, false
@@ -24,7 +24,7 @@ func rtSynctestTimeNow() (sec int64, nsec int32, mono int64, bubbled bool) {
 }
 
 //go:nosplit
-func rtSynctestTimeNano() (int64, bool) {
+func rtSynctestTimeNanoImpl() (int64, bool) {
 	b := rtSynctestCurBubble()
 	if b == nil {
 		return 0, false
@@ -36,7 +36,7 @@ func rtSynctestTimeNano() (int64, bool) {
 }
 
 //go:nosplit
-func rtSynctestSleepNs(ns int64) {
+func rtSynctestSleepNsImpl(ns int64) {
 	b := rtSynctestCurBubble()
 	if b == nil {
 		rtSleepNs(ns)
@@ -68,7 +68,7 @@ func rtSynctestSleepNs(ns int64) {
 
 //go:noinline
 //go:nosplit
-func rtSynctestNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
+func rtSynctestNewTimerImpl(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
 	b := rtSynctestCurBubble()
 	if b == nil {
 		return rtTimerNewWithChan(when, period, f, arg, 0, cp)
@@ -125,7 +125,7 @@ func rtSynctestLookupTimer(p unsafe.Pointer) *rtSynctestTimer {
 
 //go:noinline
 //go:nosplit
-func rtSynctestStopTimer(p unsafe.Pointer) bool {
+func rtSynctestStopTimerImpl(p unsafe.Pointer) bool {
 	tm := rtSynctestLookupTimer(p)
 	if tm == nil {
 		return rtTimerStop(p)
@@ -144,7 +144,7 @@ func rtSynctestStopTimer(p unsafe.Pointer) bool {
 
 //go:noinline
 //go:nosplit
-func rtSynctestResetTimer(p unsafe.Pointer, when, period int64) bool {
+func rtSynctestResetTimerImpl(p unsafe.Pointer, when, period int64) bool {
 	tm := rtSynctestLookupTimer(p)
 	if tm == nil {
 		return rtTimerReset(p, when, period)
@@ -166,7 +166,7 @@ func rtSynctestResetTimer(p unsafe.Pointer, when, period int64) bool {
 // --- Channel & Select Hooks (called from chan_sync_time.go & select.go) ---
 
 //go:nosplit
-func rtSynctestOnMakeChan(ch unsafe.Pointer) {
+func rtSynctestOnMakeChanImpl(ch unsafe.Pointer) {
 	b := rtSynctestCurBubble()
 	if b == nil || ch == nil {
 		return
@@ -218,7 +218,7 @@ func rtSynctestCheckChanSlow(ch unsafe.Pointer) {
 }
 
 //go:nosplit
-func rtSynctestCheckChan(ch unsafe.Pointer) {
+func rtSynctestCheckChanImpl(ch unsafe.Pointer) {
 	if rtAtomicLoadRelaxed32(&rtSynctestHooksOn) != 0 {
 		rtSynctestCheckChanSlow(ch)
 	}
@@ -238,7 +238,7 @@ func rtSynctestChanBlockSlow(ch unsafe.Pointer, gp *g, doneFlag *uint32) {
 }
 
 //go:nosplit
-func rtSynctestChanBlock(ch unsafe.Pointer, gp *g, doneFlag *uint32) {
+func rtSynctestChanBlockImpl(ch unsafe.Pointer, gp *g, doneFlag *uint32) {
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestChanBlockSlow(ch, gp, doneFlag)
 	}
@@ -252,7 +252,7 @@ func rtSynctestWakeAndReadySlow(gp *g) {
 }
 
 //go:nosplit
-func rtSynctestWakeAndReady(gp *g) {
+func rtSynctestWakeAndReadyImpl(gp *g) {
 	if gp != nil {
 		if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 			rtSynctestWakeAndReadySlow(gp)
@@ -263,7 +263,7 @@ func rtSynctestWakeAndReady(gp *g) {
 }
 
 //go:nosplit
-func rtSynctestSelectBlock(cas0 unsafe.Pointer, ncases int, gp *g, doneFlag *uint32) {
+func rtSynctestSelectBlockImpl(cas0 unsafe.Pointer, ncases int, gp *g, doneFlag *uint32) {
 	b := rtSynctestCurBubble()
 	if b == nil {
 		return
@@ -364,7 +364,7 @@ func rtSynctestIsAssociated(p unsafe.Pointer) bool {
 // --- Durable WaitGroup Semaphore & Cond Hooks ---
 
 //go:nosplit
-func rtSynctestSemaAcquireWG(s *uint32, synctestDurable bool) {
+func rtSynctestSemaAcquireWGImpl(s *uint32, synctestDurable bool) {
 	if !synctestDurable || s == nil || rtAtomicLoadRelaxed32(&rtSynctestActive) == 0 {
 		rtSemaAcquire(s, false)
 		return
@@ -402,7 +402,7 @@ func rtSynctestSemaAcquireWG(s *uint32, synctestDurable bool) {
 	rtMainWaitFlag(&w.woken)
 }
 
-func rtSynctestSemaRelease(s *uint32, handoff bool) {
+func rtSynctestSemaReleaseImpl(s *uint32, handoff bool) {
 	if s == nil {
 		return
 	}
@@ -445,7 +445,7 @@ func rtSynctestSemaRelease(s *uint32, handoff bool) {
 }
 
 //go:nosplit
-func rtSynctestNotifyWait(l unsafe.Pointer, t uint32) {
+func rtSynctestNotifyWaitImpl(l unsafe.Pointer, t uint32) {
 	if l == nil {
 		return
 	}
@@ -484,7 +484,7 @@ func rtSynctestNotifyWait(l unsafe.Pointer, t uint32) {
 	rtMainWaitFlag(&w.woken)
 }
 
-func rtSynctestNotifyOne(l unsafe.Pointer) {
+func rtSynctestNotifyOneImpl(l unsafe.Pointer) {
 	if l == nil {
 		return
 	}
@@ -528,7 +528,7 @@ func rtSynctestNotifyOne(l unsafe.Pointer) {
 	rtNotifyOne(l)
 }
 
-func rtSynctestNotifyAll(l unsafe.Pointer) {
+func rtSynctestNotifyAllImpl(l unsafe.Pointer) {
 	if l == nil {
 		return
 	}
@@ -591,4 +591,47 @@ func rtSynctestNotifyAll(l unsafe.Pointer) {
 		rtSynctestCondLock.unlock()
 	}
 	rtNotifyAll(l)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtRegisterSynctestHooks() {
+	fTimeNow := rtSynctestTimeNowImpl
+	rtSetOptionalHook(&gcHookSynctestTimeNow, *(*unsafe.Pointer)(unsafe.Pointer(&fTimeNow)))
+	fTimeNano := rtSynctestTimeNanoImpl
+	rtSetOptionalHook(&gcHookSynctestTimeNano, *(*unsafe.Pointer)(unsafe.Pointer(&fTimeNano)))
+	fInBubble := rtSynctestIsInBubbleImpl
+	rtSetOptionalHook(&gcHookSynctestIsInBubble, *(*unsafe.Pointer)(unsafe.Pointer(&fInBubble)))
+	fSleep := rtSynctestSleepNsImpl
+	rtSetOptionalHook(&gcHookSynctestSleepNs, *(*unsafe.Pointer)(unsafe.Pointer(&fSleep)))
+	fNewTimer := rtSynctestNewTimerImpl
+	rtSetOptionalHook(&gcHookSynctestNewTimer, *(*unsafe.Pointer)(unsafe.Pointer(&fNewTimer)))
+	fStopTimer := rtSynctestStopTimerImpl
+	rtSetOptionalHook(&gcHookSynctestStopTimer, *(*unsafe.Pointer)(unsafe.Pointer(&fStopTimer)))
+	fResetTimer := rtSynctestResetTimerImpl
+	rtSetOptionalHook(&gcHookSynctestResetTimer, *(*unsafe.Pointer)(unsafe.Pointer(&fResetTimer)))
+	fNewG := rtSynctestOnNewGImpl
+	rtSetOptionalHook(&gcHookSynctestOnNewG, *(*unsafe.Pointer)(unsafe.Pointer(&fNewG)))
+	fExitG := rtSynctestOnExitGImpl
+	rtSetOptionalHook(&gcHookSynctestOnExitG, *(*unsafe.Pointer)(unsafe.Pointer(&fExitG)))
+	fMakeChan := rtSynctestOnMakeChanImpl
+	rtSetOptionalHook(&gcHookSynctestOnMakeChan, *(*unsafe.Pointer)(unsafe.Pointer(&fMakeChan)))
+	fCheckChan := rtSynctestCheckChanImpl
+	rtSetOptionalHook(&gcHookSynctestCheckChan, *(*unsafe.Pointer)(unsafe.Pointer(&fCheckChan)))
+	fChanBlock := rtSynctestChanBlockImpl
+	rtSetOptionalHook(&gcHookSynctestChanBlock, *(*unsafe.Pointer)(unsafe.Pointer(&fChanBlock)))
+	fSelBlock := rtSynctestSelectBlockImpl
+	rtSetOptionalHook(&gcHookSynctestSelectBlock, *(*unsafe.Pointer)(unsafe.Pointer(&fSelBlock)))
+	fWakeReady := rtSynctestWakeAndReadyImpl
+	rtSetOptionalHook(&gcHookSynctestWakeAndReady, *(*unsafe.Pointer)(unsafe.Pointer(&fWakeReady)))
+	fSemaAcq := rtSynctestSemaAcquireWGImpl
+	rtSetOptionalHook(&gcHookSynctestSemaAcquire, *(*unsafe.Pointer)(unsafe.Pointer(&fSemaAcq)))
+	fSemaRel := rtSynctestSemaReleaseImpl
+	rtSetOptionalHook(&gcHookSynctestSemaRelease, *(*unsafe.Pointer)(unsafe.Pointer(&fSemaRel)))
+	fNotWait := rtSynctestNotifyWaitImpl
+	rtSetOptionalHook(&gcHookSynctestNotifyWait, *(*unsafe.Pointer)(unsafe.Pointer(&fNotWait)))
+	fNotOne := rtSynctestNotifyOneImpl
+	rtSetOptionalHook(&gcHookSynctestNotifyOne, *(*unsafe.Pointer)(unsafe.Pointer(&fNotOne)))
+	fNotAll := rtSynctestNotifyAllImpl
+	rtSetOptionalHook(&gcHookSynctestNotifyAll, *(*unsafe.Pointer)(unsafe.Pointer(&fNotAll)))
 }

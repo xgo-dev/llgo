@@ -313,43 +313,6 @@ type indexedConcrete struct {
 	methods map[string]concreteMethod // keyed by methodKey(name, pkgPath)
 }
 
-func (e *emitter) recordNoInterfaceFunc(fn goir.Func) {
-	sym := fn.Sym()
-	if sym == "" {
-		return
-	}
-	if e.noInterfaceSyms == nil {
-		e.noInterfaceSyms = make(map[string]bool)
-	}
-	e.noInterfaceSyms[sym] = true
-	recv, mname, ok := parseMethodSym(sym)
-	if !ok {
-		return
-	}
-	mPkg := parseRecvPkgPath(recv, e.pkg.PkgPath())
-	mk := methodKey(mname, mPkg)
-	if e.noInterfaceByTy == nil {
-		e.noInterfaceByTy = make(map[string]map[string]bool)
-	}
-	mark := func(r string) {
-		if e.noInterfaceByTy[r] == nil {
-			e.noInterfaceByTy[r] = make(map[string]bool)
-		}
-		e.noInterfaceByTy[r][mk] = true
-	}
-	mark(recv)
-	if !strings.HasPrefix(recv, "*") {
-		mark("*" + recv)
-	}
-}
-
-func (e *emitter) isNoInterfaceMethod(recvKey, mname, mPkg string) bool {
-	if len(e.noInterfaceByTy) == 0 {
-		return false
-	}
-	return e.noInterfaceByTy[recvKey][methodKey(mname, mPkg)]
-}
-
 func (e *emitter) isCallableUncommonMethod(m concreteMethod) bool {
 	if !e.opts.PruneMethodTables {
 		return true
@@ -509,7 +472,7 @@ func (e *emitter) emitItables() {
 	// 1. Boxed implementations recorded by Stage 2 in pkg.Summary().BoxedImpls.
 	// Resolve BOTH interface and concrete descriptors against emitted pkg types
 	// so every RelocAbsPtr target is guaranteed to exist.
-	if e.summary != nil && len(e.summary.BoxedImpls) > 0 {
+	if !e.useDemandDriven() && e.summary != nil && len(e.summary.BoxedImpls) > 0 {
 		impls := slices.Clone(e.summary.BoxedImpls)
 		slices.SortFunc(impls, func(a, b goir.IfaceImpl) int {
 			return cmp.Or(cmp.Compare(a.SlotKey, b.SlotKey), cmp.Compare(a.ConcreteMethod, b.ConcreteMethod))
@@ -556,6 +519,9 @@ func (e *emitter) emitItables() {
 	for fi := range e.pkg.NumFuncs() {
 		fn := e.pkg.FuncAt(fi)
 		if !fn.IsDefined() {
+			continue
+		}
+		if e.liveFuncs != nil && !e.liveFuncs[fn.Sym()] {
 			continue
 		}
 		for bi := range fn.NumBlocks() {
@@ -701,7 +667,7 @@ func (e *emitter) emitItables() {
 	}
 
 	// 3. Full-table mode: matching (non-empty interface, concrete type) pairs in pkg.
-	if !e.opts.PruneMethodTables {
+	if !e.useDemandDriven() && !e.opts.PruneMethodTables {
 		for _, iface := range ifaces {
 			ifaceKey, ifaceSym := e.typeKey(iface), e.typeSym(iface)
 			for _, ic := range concretes {
@@ -736,7 +702,7 @@ func (e *emitter) emitItables() {
 			}
 		}
 		e.addGlobalIfNew(lir.Global{
-			Sym: r.sym, TypeID: itabT, Linkage: lir.LinkOnceODR,
+			Sym: r.sym, TypeID: itabT, Linkage: lir.LinkOnceODR, Vis: e.symVis(),
 			Const: true, Align: int32(e.tm.GoPtrAlign), Data: data, Relocs: relocs,
 		})
 	}

@@ -69,11 +69,13 @@ type emitter struct {
 
 	typeCache []string
 
-	definedGlobals map[string]bool
-	definedFuncs   map[string]*lir.Func
-	funcCABIPlans  map[string]*cabi.Plan
-	autoFuncs      map[string]*autoFuncDecl
-	refExtGlobals  map[string]bool
+	definedGlobals   map[string]bool
+	definedFuncs     map[string]*lir.Func
+	funcCABIPlans    map[string]*cabi.Plan
+	autoFuncs        map[string]*autoFuncDecl
+	refExtGlobals    map[string]bool
+	hiddenExtGlobals map[string]bool
+	hiddenExtFuncs   map[string]bool
 
 	attrGroups  []string
 	attrGroupID map[string]int
@@ -100,23 +102,25 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 		cabiReg = cabi.DefaultRegistry()
 	}
 	e := &emitter{
-		cgu:            cgu,
-		rt:             rt,
-		cabiTarget:     resolveCABITarget(opts.Target, rt),
-		cabiReg:        cabiReg,
-		opts:           opts,
-		compat:         compat,
-		lineTableOnly:  lineTableOnly,
-		typeCache:      make([]string, cgu.NumTypes()),
-		definedGlobals: make(map[string]bool, len(cgu.Globals)),
-		definedFuncs:   make(map[string]*lir.Func, len(cgu.Funcs)),
-		funcCABIPlans:  make(map[string]*cabi.Plan),
-		autoFuncs:      make(map[string]*autoFuncDecl),
-		refExtGlobals:  make(map[string]bool),
-		attrGroupID:    make(map[string]int),
-		profLikelyMD:   -1,
-		profUnlikelyMD: -1,
-		out:            irWriter{bw: bw},
+		cgu:              cgu,
+		rt:               rt,
+		cabiTarget:       resolveCABITarget(opts.Target, rt),
+		cabiReg:          cabiReg,
+		opts:             opts,
+		compat:           compat,
+		lineTableOnly:    lineTableOnly,
+		typeCache:        make([]string, cgu.NumTypes()),
+		definedGlobals:   make(map[string]bool, len(cgu.Globals)),
+		definedFuncs:     make(map[string]*lir.Func, len(cgu.Funcs)),
+		funcCABIPlans:    make(map[string]*cabi.Plan),
+		autoFuncs:        make(map[string]*autoFuncDecl),
+		refExtGlobals:    make(map[string]bool),
+		hiddenExtGlobals: make(map[string]bool),
+		hiddenExtFuncs:   make(map[string]bool),
+		attrGroupID:      make(map[string]int),
+		profLikelyMD:     -1,
+		profUnlikelyMD:   -1,
+		out:              irWriter{bw: bw},
 	}
 
 	if err := e.prescanModule(); err != nil {
@@ -177,15 +181,7 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 	e.emitWasmCoroOwners()
 	// Auto-declared external globals (deterministic sorted order) as unsized
 	// [0 x i8] so LLVM AA/InstCombine never treats cross-module GEPs as poison.
-	extGlobals := e.collectExternalGlobals()
-	if len(extGlobals) > 0 || e.pclnNeedELFStart || e.pclnNeedELFEnd || e.pclnNeedCOFFA || e.pclnNeedCOFFZ || e.pclnNeedAnchorDecl {
-		e.out.WriteByte('\n')
-		for _, sym := range extGlobals {
-			e.out.WriteString(quoteSym(sym))
-			e.out.WriteString(" = external global [0 x i8]\n")
-		}
-		e.emitPCLNSectionDecls()
-	}
+	e.emitExternalGlobals()
 
 	// Auto-declared external functions & LLVM intrinsics (deterministic sorted order).
 	if len(e.autoFuncs) > 0 {
@@ -521,6 +517,9 @@ func (e *emitter) emitAutoFuncDecl(sym string, decl *autoFuncDecl) error {
 		return fmt.Errorf("llvm: auto-declared func %q: %w", sym, err)
 	}
 	e.out.WriteString("declare ")
+	if e.isHiddenExtFunc(sym) {
+		e.out.WriteString("hidden ")
+	}
 	if cc != "" {
 		e.out.WriteString(cc)
 		e.out.WriteByte(' ')

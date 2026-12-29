@@ -30,17 +30,15 @@ const (
 	rtPreemptQuantumNs int64 = 10_000_000 // 10ms per-M cooperative time slice
 )
 
-// rtPreemptFlag is polled via a single relaxed atomic load at eligible loop
-// headers; the hot path branches over preemptCheck() whenever it is 0.
-// Surrounded by cache-line padding globals to avoid false sharing with
-// neighboring writable scheduler globals on loop back-edges.
+// rtPreemptFlag is polled via a relaxed atomic load at eligible loop headers;
+// padded to avoid false sharing with neighboring scheduler globals.
 var (
 	_rtPreemptFlagPadPre  [64]byte
 	rtPreemptFlag         uint32
 	_rtPreemptFlagPadPost [60]byte
 )
 
-var rtPreemptYieldResumePC uintptr
+var rtPreemptYieldResumePC uint64
 
 //go:nosplit
 func leafPreemptYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
@@ -51,13 +49,23 @@ func leafPreemptYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
 //go:nosplit
 //go:nowritebarrierrec
 func rtPreemptInitTrampoline() {
-	rtPreemptYieldResumePC = rtResumeCodePtr(leafPreemptYieldResume)
+	if rtAtomicLoad64(&rtPreemptYieldResumePC) != 0 {
+		return
+	}
+	if pc := rtResumeCodePtr(leafPreemptYieldResume); pc != 0 {
+		rtAtomicStore64(&rtPreemptYieldResumePC, uint64(pc))
+	}
 }
 
 //go:nosplit
 func preemptCheck() {
 	if rtPreemptCheck() {
-		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), rtPreemptYieldResumePC)
+		pc := uintptr(rtAtomicLoad64(&rtPreemptYieldResumePC))
+		if pc == 0 {
+			rtPreemptInitTrampoline()
+			pc = uintptr(rtAtomicLoad64(&rtPreemptYieldResumePC))
+		}
+		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc)
 	}
 }
 
@@ -88,9 +96,7 @@ func rtAtomicAndNotBit32(p *uint32, bit uint32) {
 }
 
 // rtExtTLSGateTryPin pins mp's foreign-thread tlsGate (CAS 1->2) so remote
-// writers can safely dereference mp.tls without racing against Darwin _tlv_exit
-// or rtExtClearTLS. When pinned is true, the caller MUST unconditionally call
-// rtExtTLSGateUnpin(mp) after updating *t.
+// writers can safely dereference mp.tls; caller must call rtExtTLSGateUnpin.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -114,8 +120,7 @@ func rtExtTLSGateTryPin(mp *mState) (*tlsState, bool) {
 	}
 }
 
-// rtExtTLSGateUnpin releases the foreign-thread tlsGate acquired by
-// rtExtTLSGateTryPin.
+// rtExtTLSGateUnpin releases the foreign-thread tlsGate.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -124,10 +129,8 @@ func rtExtTLSGateUnpin(mp *mState) {
 	rtAtomicStoreSeq32(&node.tlsGate, 1)
 }
 
-// rtWorkerTLSGateTryPin pins a dynamic worker M's (mp.id > 0) tlsGate
-// (CAS 1->2) so remote writers (sysmon, STW, GOMAXPROCS shrink) never race
-// against worker OS thread exit unmapping mp.tls. When pinned is true, the
-// caller MUST unconditionally call rtWorkerTLSGateUnpin(mp).
+// rtWorkerTLSGateTryPin pins a dynamic worker M's tlsGate (CAS 1->2) so
+// remote writers never race against worker thread exit; caller must unpin.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -150,7 +153,7 @@ func rtWorkerTLSGateTryPin(mp *mState) (*tlsState, bool) {
 	}
 }
 
-// rtWorkerTLSGateUnpin releases the worker tlsGate acquired by rtWorkerTLSGateTryPin.
+// rtWorkerTLSGateUnpin releases the worker tlsGate.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -472,8 +475,11 @@ func rtPreemptCheck() bool {
 		return false
 	}
 	if rtCanSuspend() && !ehInUnwind() {
-		if rtPreemptYieldResumePC == 0 {
-			return false
+		if rtAtomicLoad64(&rtPreemptYieldResumePC) == 0 {
+			rtPreemptInitTrampoline()
+			if rtAtomicLoad64(&rtPreemptYieldResumePC) == 0 {
+				return false
+			}
 		}
 		gp.clearFlag(gFlagParked)
 		gp.waitReason = waitReasonGosched

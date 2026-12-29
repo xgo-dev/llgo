@@ -608,9 +608,9 @@ func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
 	}
 	if (pp.schedTick & 63) == 63 {
 		if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-			rtTimersPoll(osNanotime())
+			rtInvokeTimersPollHook(osNanotime())
 		}
-		if gp := netpollPollNonBlock(mp); gp != nil {
+		if gp := rtInvokeNetpollPollNonBlockHook(mp); gp != nil {
 			return gp
 		}
 	}
@@ -618,11 +618,11 @@ func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
 		return gp
 	}
 	if pollSys {
-		if gp := netpollPollNonBlock(mp); gp != nil {
+		if gp := rtInvokeNetpollPollNonBlockHook(mp); gp != nil {
 			return gp
 		}
 		if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-			rtTimersPoll(osNanotime())
+			rtInvokeTimersPollHook(osNanotime())
 			if gp := pRunqGet(pp); gp != nil {
 				return gp
 			}

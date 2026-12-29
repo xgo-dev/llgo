@@ -7,10 +7,8 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
-	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
-	"github.com/xgo-dev/llgo/internal/lower/typelayout"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -684,65 +682,4 @@ func (fl *funcLowerer) wrapDirectIfaceLeaf(blk ssa.BlockID, targetT goir.Type, d
 		cur = fl.lirFn.AddValue(blk, lir.OpInsertValue, containerTypes[i], int64(path[i]), "", z, cur)
 	}
 	return cur
-}
-
-func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options, tm *typelayout.Mapper, mayRecover map[string]bool) reflectdata.Options {
-	pkgPath := pkg.PkgPath()
-	var liveMethodNames map[string]bool
-	var dropStructFields func(string) bool
-	var typelinkVisible func(string) bool
-	pruneMT := false
-	keepMethodMeta := false
-	skipTypelinks := false
-	openWorldTypelinks := false
-	if facts != nil {
-		keepMethodMeta = facts.MethodMetadataObservableForPkg(pkgPath)
-		if liveNames := facts.LiveMethodNamesForPkg(pkgPath); liveNames != nil {
-			pruneMT = true
-			liveMethodNames = make(map[string]bool, len(liveNames))
-			for _, mk := range liveNames {
-				liveMethodNames[mk] = true
-			}
-		}
-		caps := facts.ProgramCaps()
-		sharedStd := facts.IsSharedStdPkg(pkgPath)
-		closedDomain := facts.ClosedTypeDomain()
-		skipTypelinks = !sharedStd && closedDomain && !facts.NeedsTypeLinksForPkg(pkgPath)
-		openWorldTypelinks = sharedStd || caps.PluginHostOpenWorld || caps.UsesDirectTypeLinks || !closedDomain
-		if !sharedStd && closedDomain && !caps.UsesDirectTypeLinks {
-			dropStructFields = func(typeKey string) bool {
-				return facts.CanDropStructFieldsForPkg(pkgPath, typeKey)
-			}
-			typelinkVisible = func(typeKey string) bool {
-				return facts.IsReflectVisibleTypeForPkg(pkgPath, typeKey)
-			}
-		}
-	}
-	emitEHWrap := pkgPath != "runtime" && (opts.Target == nil || (!opts.Target.IsWasm() && !opts.Target.IsBareMetal()))
-	return reflectdata.Options{
-		PruneMethodTables:            pruneMT,
-		KeepMethodMetadata:           keepMethodMeta,
-		LiveMethodNames:              liveMethodNames,
-		DropStructFields:             dropStructFields,
-		SkipTypelinks:                skipTypelinks,
-		TypelinkVisible:              typelinkVisible,
-		OpenWorldTypelinks:           openWorldTypelinks,
-		Target:                       opts.Target,
-		GoVersion:                    opts.GoVersion,
-		CallConv:                     opts.CallConv,
-		HideInternalSymbols:          opts.HideInternalSymbols,
-		KeepAuthoritativeMethodTypes: facts != nil,
-		EmitEHWrap:                   emitEHWrap,
-		MayRecover: func(sym string) bool {
-			// Only consult IPA facts for package-defined targets whose FuncFacts
-			// are guaranteed hashed into pkg's ComputeSliceHash object key. For
-			// external boxed/promoted targets, fall back conservatively so object
-			// cache keys never collide across differing external MayRecover facts.
-			if pkg != nil && pkg.Func(sym).IsDefined() {
-				return symMayRecoverForPkg(pkg, facts, mayRecover, sym)
-			}
-			return !isKnownNoRecoverCall(sym)
-		},
-		Types: tm,
-	}
 }

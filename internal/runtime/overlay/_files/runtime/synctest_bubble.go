@@ -24,12 +24,6 @@ const (
 	rtSynctestMaxFireCount = 32
 )
 
-func init() {
-	if osExecutablePath == "" && len(rtArgs) > 0 {
-		osExecutablePath = rtArgs[0]
-	}
-}
-
 type rtSynctestTimer struct {
 	timerPtr unsafe.Pointer // *rtTimer (nil for time.Sleep timers)
 	bubble   *rtSynctestBubble
@@ -107,9 +101,6 @@ type rtSynctestFiredItem struct {
 }
 
 var (
-	rtSynctestActive  uint32 // count of currently running bubbles
-	rtSynctestHooksOn uint32 // 1 once any bubble has run (enables cross-bubble checks)
-
 	rtSynctestGLock rtMutex
 	rtSynctestGHead *rtSynctestGEntry
 
@@ -251,7 +242,7 @@ func rtSynctestCurBubble() *rtSynctestBubble {
 }
 
 //go:nosplit
-func rtSynctestIsInBubble() bool {
+func rtSynctestIsInBubbleImpl() bool {
 	return rtSynctestCurBubble() != nil
 }
 
@@ -532,7 +523,7 @@ func rtSynctestParkOnFlag(flag *uint32, reason uint8) {
 // --- Goroutine Spawn / Exit Hooks (called from sched.go) ---
 
 //go:nosplit
-func rtSynctestOnNewG(gp *g) {
+func rtSynctestOnNewGImpl(gp *g) {
 	b := rtSynctestCurBubble()
 	if b == nil || gp == nil {
 		return
@@ -545,7 +536,7 @@ func rtSynctestOnNewG(gp *g) {
 }
 
 //go:nosplit
-func rtSynctestOnExitG(gp *g) {
+func rtSynctestOnExitGImpl(gp *g) {
 	if gp == nil {
 		return
 	}
@@ -578,6 +569,7 @@ func rtSynctestOnExitG(gp *g) {
 // --- Bubble Lifecycle: Run, Wait, Acquire, Release, inBubble ---
 
 func rtSynctestStartBubble() *rtSynctestBubble {
+	rtRegisterSynctestHooks()
 	gp := rtCurrentG()
 	b := (*rtSynctestBubble)(rtAllocZeroed(unsafe.Sizeof(rtSynctestBubble{})))
 	b.now = rtSynctestEpochNs
@@ -717,5 +709,5 @@ func rtSynctestLeaveExisting(b *rtSynctestBubble) {
 	if b == nil {
 		return
 	}
-	rtSynctestOnExitG(rtCurrentG())
+	rtSynctestOnExitGImpl(rtCurrentG())
 }

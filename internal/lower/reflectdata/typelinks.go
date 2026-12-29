@@ -233,6 +233,9 @@ func (e *emitter) recordLocalTypeAssertTypelinks() {
 		if !fn.Valid() || !fn.IsDefined() {
 			continue
 		}
+		if e.liveFuncs != nil && !e.liveFuncs[fn.Sym()] {
+			continue
+		}
 		for bi := range fn.NumBlocks() {
 			blk := fn.BlockAt(bi)
 			for vi := range blk.NumValues() {
@@ -302,34 +305,58 @@ func (e *emitter) emitTypelinks() {
 
 	ws := e.wordSize
 	wordAlign := e.tm.GoPtrAlign
-	tableT := e.cgu.AddArrayType(e.goPtrMemT, int64(len(refs)))
-	tableData := make([]byte, int64(len(refs))*ws)
-	tableRelocs := make([]lir.Reloc, len(refs))
-	for i, r := range refs {
-		tableRelocs[i] = lir.Reloc{
-			Offset: int64(i) * ws,
-			Sym:    r.sym,
-			Kind:   lir.RelocAbsPtr,
-		}
-	}
-
 	tableSym := e.pkg.PkgPath() + ".$typelinks"
-	e.addGlobalIfNew(lir.Global{
-		Sym:     tableSym,
-		TypeID:  tableT,
-		Linkage: lir.LinkInternal,
-		Vis:     lir.VisHidden,
-		Const:   true,
-		Align:   int32(wordAlign),
-		Data:    tableData,
-		Relocs:  tableRelocs,
-	})
+	countWord := uint64(len(refs))
+	if e.useRel32RTTI() {
+		tableT := e.cgu.AddArrayType(e.i32T, int64(len(refs)))
+		tableData := make([]byte, int64(len(refs))*4)
+		tableRelocs := make([]lir.Reloc, len(refs))
+		for i, r := range refs {
+			tableRelocs[i] = lir.Reloc{
+				Offset: int64(i) * 4,
+				Sym:    r.sym,
+				Kind:   lir.RelocBaseRel32,
+			}
+		}
+		e.addGlobalIfNew(lir.Global{
+			Sym:     tableSym,
+			TypeID:  tableT,
+			Linkage: lir.LinkInternal,
+			Vis:     lir.VisHidden,
+			Const:   true,
+			Align:   4,
+			Data:    tableData,
+			Relocs:  tableRelocs,
+		})
+		countWord |= uint64(1) << (uint(ws)*8 - 1)
+	} else {
+		tableT := e.cgu.AddArrayType(e.goPtrMemT, int64(len(refs)))
+		tableData := make([]byte, int64(len(refs))*ws)
+		tableRelocs := make([]lir.Reloc, len(refs))
+		for i, r := range refs {
+			tableRelocs[i] = lir.Reloc{
+				Offset: int64(i) * ws,
+				Sym:    r.sym,
+				Kind:   lir.RelocAbsPtr,
+			}
+		}
+		e.addGlobalIfNew(lir.Global{
+			Sym:     tableSym,
+			TypeID:  tableT,
+			Linkage: lir.LinkInternal,
+			Vis:     lir.VisHidden,
+			Const:   true,
+			Align:   int32(wordAlign),
+			Data:    tableData,
+			Relocs:  tableRelocs,
+		})
+	}
 
 	// runtime.rtTypelinkNode = struct { next *rtTypelinkNode; types unsafe.Pointer; count uintptr; registered uintptr }
 	nodeSize := 4 * ws
 	nodeT := e.cgu.AddStructType(nodeSize, wordAlign, false, e.goPtrMemT, e.goPtrMemT, e.wordT, e.wordT)
 	nodeData := make([]byte, nodeSize)
-	e.putWord(nodeData[2*ws:3*ws], uint64(len(refs)))
+	e.putWord(nodeData[2*ws:3*ws], countWord)
 	nodeSym := e.pkg.PkgPath() + ".$typelinkNode"
 	e.addGlobalIfNew(lir.Global{
 		Sym:     nodeSym,

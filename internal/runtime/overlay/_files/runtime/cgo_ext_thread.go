@@ -208,6 +208,8 @@ func gcExtEnableMultiM() {
 		}
 		rtProcPause()
 	}
+	rtRegisterMultiMHooks()
+	rtSetOptionalHook(&gcHookScanExtThreadRoots, rtFuncVal0Ptr(gcScanExtThreadRootsImpl))
 	rtAtomicStoreSeq32(&rtSingleMainM, 0)
 	rtAtomicStoreSeq32(&rtMultiM, 1)
 	rtAtomicFence()
@@ -381,6 +383,8 @@ func rtExtCallbackEnd(mp *mState) {
 
 //go:nosplit
 func cgocallbackEnter(expectInC int32) int32 {
+	rtRegisterSyncProcPinSlowHook()
+	rtSetOptionalHook(&gcHookScanExtThreadRoots, rtFuncVal0Ptr(gcScanExtThreadRootsImpl))
 	mp := gTLS.m
 	if mp == nil {
 		mp = rtAttachForeignM()
@@ -656,7 +660,7 @@ func gcScanExtGAuxRoots(gp *g) {
 // goroutine roots during STW mark without re-walking chains scanned by gcScanOneM.
 //
 //go:nosplit
-func gcScanExtThreadRoots() {
+func gcScanExtThreadRootsImpl() {
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		t := mp.tls
 		var activeGC *shadowFrame

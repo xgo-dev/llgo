@@ -42,9 +42,21 @@ func (e *emitter) prescanGlobalFuncRelocs() {
 		}
 	}
 	for i := range e.cgu.Globals {
-		for _, rel := range e.cgu.Globals[i].Relocs {
-			if rel.Kind == RelocAbsFuncPtr {
+		g := &e.cgu.Globals[i]
+		markHidden := !e.rt.isCOFF && !e.rt.isWasm && g.Vis == lir.VisHidden
+		for _, rel := range g.Relocs {
+			switch rel.Kind {
+			case RelocAbsFuncPtr:
 				register(rel.Sym)
+			case RelocBaseRel32Func:
+				register(rel.Sym)
+				if markHidden {
+					e.hiddenExtFuncs[rel.Sym] = true
+				}
+			case RelocBaseRel32:
+				if markHidden {
+					e.hiddenExtGlobals[rel.Sym] = true
+				}
 			}
 		}
 	}
@@ -64,6 +76,27 @@ func (e *emitter) prescanGlobalFuncRelocs() {
 			bid++
 		}
 	}
+}
+
+func (e *emitter) isHiddenExtFunc(sym string) bool {
+	return e.hiddenExtFuncs[sym] && !strings.HasPrefix(sym, "llvm.")
+}
+
+func (e *emitter) emitExternalGlobals() {
+	extGlobals := e.collectExternalGlobals()
+	if len(extGlobals) == 0 && !e.pclnNeedELFStart && !e.pclnNeedELFEnd && !e.pclnNeedCOFFA && !e.pclnNeedCOFFZ && !e.pclnNeedAnchorDecl {
+		return
+	}
+	e.out.WriteByte('\n')
+	for _, sym := range extGlobals {
+		e.out.WriteString(quoteSym(sym))
+		if e.hiddenExtGlobals[sym] {
+			e.out.WriteString(" = external hidden global [0 x i8]\n")
+		} else {
+			e.out.WriteString(" = external global [0 x i8]\n")
+		}
+	}
+	e.emitPCLNSectionDecls()
 }
 
 func (e *emitter) funcPtrType() string {
@@ -335,7 +368,7 @@ func (e *emitter) formatGlobalInit(g *lir.Global) (string, error) {
 		switch rel.Kind {
 		case RelocAbsPtr, RelocAbsFuncPtr:
 			relWidth = e.rt.addrSize
-		case RelocRel32:
+		case RelocRel32, RelocBaseRel32, RelocBaseRel32Func:
 			relWidth = 4
 		default:
 			return "", fmt.Errorf("llvm: global %q reloc[%d] has unsupported kind %d", g.Sym, ri, rel.Kind)
@@ -357,9 +390,9 @@ func (e *emitter) formatGlobalInit(g *lir.Global) (string, error) {
 				ty:  "ptr",
 				val: "ptr " + targetExpr,
 			})
-		case RelocRel32:
+		case RelocRel32, RelocBaseRel32, RelocBaseRel32Func:
 			selfExpr := quoteSym(g.Sym)
-			if rel.Offset != 0 {
+			if rel.Kind == RelocRel32 && rel.Offset != 0 {
 				selfExpr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", selfExpr, e.rt.addrIntType, rel.Offset)
 			}
 			ai := e.rt.addrIntType

@@ -403,7 +403,7 @@ func rtSyncProcPin() int {
 
 //go:noinline
 //go:nosplit
-func rtSyncProcPinSlow(mp *mState) int {
+func rtSyncProcPinSlowMultiM(mp *mState) int {
 	if mp == nil {
 		mp = rtAttachForeignM()
 		if mp == nil {

@@ -62,7 +62,7 @@ func rtSysmonEnsureStarted() {
 		return
 	}
 	if rtAtomicCas32(&rtSysmonStarted, 0, 1) {
-		entry := rtSysmonEntryPC
+		entry := rtAtomicLoadPtr(&rtSysmonEntryPC)
 		if entry == nil || !osThreadStart(entry, nil) {
 			rtAtomicStoreSeq32(&rtSysmonStarted, 0)
 		}

@@ -37,6 +37,7 @@ func TestNoInterfaceMethodsExcludedFromMethodTableReachability(t *testing.T) {
 				IsRoot:           true,
 				DirectCalls:      []string{"(example.com/dep.T).DirectBad"},
 				IfaceMethodNames: []string{"UnusedBad()(int)", "Good()(int)"},
+				BoxedTypes:       []string{`N("example.com/dep.T")`},
 				ReachUses: goir.ReachUses{
 					UsesReflect:            true,
 					UsesDynamicIfaceAssert: true,

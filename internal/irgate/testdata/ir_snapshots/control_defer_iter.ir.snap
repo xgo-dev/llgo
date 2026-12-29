@@ -32,11 +32,11 @@ bb2:
   %v16 = getelementptr i8, ptr %v8, i64 24
   store ptr %v15, ptr %v16, align 8
   %v17 = getelementptr i8, ptr %v8, i64 32
-  store ptr @"rtti.type.ptr.<hash>", ptr %v17, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v17, align 8
   %v18 = getelementptr i8, ptr %v8, i64 40
   store ptr null, ptr %v18, align 8
   %v19 = getelementptr i8, ptr %v8, i64 48
-  store ptr @"rtti.type.func.<hash>", ptr %v19, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v19, align 8
   call void @"runtime.gcPushN"(ptr %arg1, ptr %v8, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v20 = extractvalue { ptr, i64 } %arg0, 1
   br label %bb3
@@ -289,11 +289,11 @@ bb0:
   %v8 = getelementptr i8, ptr %v5, i64 16
   store ptr %v3, ptr %v8, align 8
   %v9 = getelementptr i8, ptr %v5, i64 24
-  store ptr @"rtti.type.ptr.<hash>", ptr %v9, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v9, align 8
   %v10 = getelementptr i8, ptr %v5, i64 32
   store ptr %v4, ptr %v10, align 8
   %v11 = getelementptr i8, ptr %v5, i64 40
-  store ptr @"rtti.type.ptr.<hash>", ptr %v11, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v11, align 8
   call void @"runtime.gcPushN"(ptr %arg1, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store volatile i64 0, ptr %v1, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
@@ -483,10 +483,10 @@ bb0:
   %v4 = getelementptr i8, ptr %v1, i64 32
   store ptr null, ptr %v4, align 8
   call void @"runtime.gcPush3"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  %v5 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.type.chan.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v5 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v6 = getelementptr i8, ptr %v1, i64 16
   store ptr %v5, ptr %v6, align 8
-  %v7 = call ptr @"runtime.makechan"(ptr @"rtti.type.chan.<hash>", i64 1, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v7 = call ptr @"runtime.makechan"(ptr @"rtti.llgo.noscan.8", i64 1, ptr swiftself nonnull dereferenceable(64) %arg1)
   call void @"__llgo.inline.gcWriteBarrier"(ptr %v5, ptr %v7, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store ptr %v7, ptr %v5, align 8
   %v8 = call ptr @"runtime.gcAllocNoScan"(i64 8, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
@@ -514,7 +514,7 @@ bb0:
   %v19 = load ptr, ptr %v5, align 8
   %v20 = getelementptr i8, ptr %v1, i64 24
   store ptr %v19, ptr %v20, align 8
-  %v21 = call ptr @"runtime.gcAlloc"(i64 72, ptr @"rtti.type.struct.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v21 = call ptr @"runtime.gcAlloc"(i64 72, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   call void @"llvm.memset.p0.i64"(ptr align 1 %v21, i8 0, i64 72, i1 false)
   %v22 = getelementptr inbounds i8, ptr %v21, i64 0
   %v23 = getelementptr inbounds i8, ptr %v21, i64 64

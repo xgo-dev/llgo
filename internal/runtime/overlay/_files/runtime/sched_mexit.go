@@ -69,7 +69,7 @@ func rtStartWorkerMThread(entry unsafe.Pointer, mp *mState) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtDrainSpawnHandoffs() {
-	entry := rtWorkerEntryPC
+	entry := rtAtomicLoadPtr(&rtWorkerEntryPC)
 	for {
 		rtSpawnHandoffLock.lock()
 		head := rtSpawnHandoffHead

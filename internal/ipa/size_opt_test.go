@@ -19,6 +19,10 @@ func TestSignatureAwareMethodPruningAndReflectFallback(t *testing.T) {
 		if extraLiveKey != "" {
 			mainNames = append(mainNames, extraLiveKey)
 		}
+		var boxed []string
+		if callMethodByName {
+			boxed = []string{`*N("example.com/lib.Config")`}
+		}
 		mainSum := &goir.RawSummary{
 			PkgPath: "main",
 			Reach:   &goir.ReachSummary{InitPure: true, Imports: []string{"example.com/lib"}},
@@ -28,6 +32,7 @@ func TestSignatureAwareMethodPruningAndReflectFallback(t *testing.T) {
 					IsRoot:           true,
 					DirectCalls:      []string{"example.com/lib.Touch"},
 					IfaceMethodNames: mainNames,
+					BoxedTypes:       boxed,
 					ReachUses: goir.ReachUses{
 						UsesReflect:            callMethodByName,
 						UsesDynamicIfaceAssert: true,
@@ -55,6 +60,10 @@ func TestSignatureAwareMethodPruningAndReflectFallback(t *testing.T) {
 				{
 					Sym:           "(*example.com/lib.Config).Unused",
 					MethodSlotKey: "Unused()()",
+				},
+				{
+					Sym:           "(*example.com/lib.UnboxedOnly).Dead",
+					MethodSlotKey: "Dead()()",
 				},
 			},
 		}
@@ -126,7 +135,10 @@ func TestSignatureAwareMethodPruningAndReflectFallback(t *testing.T) {
 	}
 	if !pfReflect.Func("(*example.com/lib.Config).Clone").Reachable() ||
 		!pfReflect.Func("(*example.com/lib.Config).Unused").Reachable() {
-		t.Fatal("UsesReflect=true must retain all methods in reachable packages")
+		t.Fatal("UsesReflect=true must retain all methods of boxed types")
+	}
+	if pfReflect.Func("(*example.com/lib.UnboxedOnly).Dead").Reachable() {
+		t.Fatal("UsesReflect=true in closed type domain must prune unboxed types' methods")
 	}
 }
 

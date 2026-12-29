@@ -439,7 +439,7 @@ func gcAccountAssist(mp *mState, allocBytes uintptr) {
 	if mp.gcAssistDebt >= gcAssistMinWork ||
 		rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 ||
 		rtAtomicLoadRelaxed32(&gcConcState) == gcConcMarkTerm {
-		gcMutatorAssist(mp)
+		rtInvokeMutatorAssistHook(mp)
 	}
 }
 

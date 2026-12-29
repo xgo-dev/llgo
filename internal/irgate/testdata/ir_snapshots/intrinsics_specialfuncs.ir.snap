@@ -2331,15 +2331,15 @@ bb0:
   %v9 = getelementptr i8, ptr %v4, i64 32
   store ptr null, ptr %v9, align 8
   %v10 = getelementptr i8, ptr %v4, i64 40
-  store ptr @"rtti.type.main.wireMsg.<hash>", ptr %v10, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v10, align 8
   %v11 = getelementptr i8, ptr %v4, i64 48
   store ptr null, ptr %v11, align 8
   %v12 = getelementptr i8, ptr %v4, i64 56
-  store ptr @"rtti.type.main.wireMsg.<hash>", ptr %v12, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v12, align 8
   %v13 = getelementptr i8, ptr %v4, i64 64
   store ptr null, ptr %v13, align 8
   %v14 = getelementptr i8, ptr %v4, i64 72
-  store ptr @"rtti.type.main.wireMsg.<hash>", ptr %v14, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v14, align 8
   call void @"runtime.gcPushN"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   %v15 = extractvalue { ptr, i64 } %arg0, 0
   %v16 = getelementptr i8, ptr %v4, i64 16
@@ -2430,12 +2430,12 @@ bb0:
   %v86 = getelementptr i8, ptr %v4, i64 48
   store ptr %v2, ptr %v86, align 8
   %v87 = getelementptr i8, ptr %v4, i64 56
-  store ptr @"rtti.type.main.wireMsg.<hash>", ptr %v87, align 8
-  %v88 = call ptr @"runtime.makeslice"(ptr @"rtti.type.uint8.<hash>", i64 0, i64 64, ptr swiftself nonnull dereferenceable(64) %arg2)
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v87, align 8
+  %v88 = call ptr @"runtime.makeslice"(ptr @"rtti.llgo.noscan.1", i64 0, i64 64, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v89 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v88, 0
   %v90 = insertvalue { ptr, i64, i64 } %v89, i64 0, 1
   %v91 = insertvalue { ptr, i64, i64 } %v90, i64 64, 2
-  %v92 = getelementptr i8, ptr @"rtti.type.main.wireMsg.<hash>", i64 1
+  %v92 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v93 = getelementptr i8, ptr %v4, i64 56
   store ptr %v92, ptr %v93, align 8
   %v94 = call { ptr, i64, i64 } @"main.__llgo_spec_json_append_struct_wireMsg"({ ptr, i64, i64 } %v91, ptr captures(none) readonly %v2, ptr swiftself nonnull dereferenceable(64) %arg2)

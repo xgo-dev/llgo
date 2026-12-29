@@ -91,6 +91,9 @@ func (fl *funcLowerer) emitWasmMakeFuncReturnPatch(gb goir.Block) {
 	default:
 		return
 	}
+	if fl.pl.facts != nil && !fl.pl.facts.Func(cbSym).Reachable() {
+		return
+	}
 	rv := fl.getVal(gb.Control(0))
 	rt := fl.goFn.Sig().Result(0)
 	var typPtr, implPtr ssa.ValueID

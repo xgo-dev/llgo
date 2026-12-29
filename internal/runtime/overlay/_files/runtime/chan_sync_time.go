@@ -323,7 +323,7 @@ func chanParkNil(reason uint8) {
 	if rtCanSuspend() {
 		gopark(reason)
 		rtSynctestChanBlock(nil, rtCurrentG(), nil)
-		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), rtLeafChanNilResumePC)
+		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), rtGetLeafChanNilResumePC())
 		return
 	}
 	rtSynctestChanBlock(nil, rtCurrentG(), nil)
@@ -381,7 +381,7 @@ func chansendParkSlow(ch *rtChan, val unsafe.Pointer) bool {
 		goparkOnG(gp, waitReasonChanSend)
 		ch.lock.unlock()
 		rtSynctestChanBlock(unsafe.Pointer(ch), gp, &sg.completed)
-		rtPublishLeafFrame(frameRaw, rtLeafChanSendResumePC)
+		rtPublishLeafFrame(frameRaw, rtGetLeafChanSendResumePC())
 		return false
 	}
 	ch.lock.unlock()
@@ -454,7 +454,7 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 			frameRaw := chanParkInlineSuspend(gp, ch, elemPtr, true, waitReasonChanSend)
 			ch.lock.unlockWithM(mp)
 			rtSynctestChanBlock(chRaw, gp, &gp.inlineWait.completed)
-			rtPublishLeafFrame(frameRaw, rtLeafChanSendResumePC)
+			rtPublishLeafFrame(frameRaw, rtGetLeafChanSendResumePC())
 			(*coroFrameHeader)(frameRaw).flags |= uint32(ch.elemSize) << cframeLeafSizeShift
 			return false
 		}
@@ -512,12 +512,12 @@ func chanrecvParkSlow(ch *rtChan, dst unsafe.Pointer, hasOk, isGo bool) (selecte
 		ch.lock.unlock()
 		rtSynctestChanBlock(unsafe.Pointer(ch), gp, &sg.completed)
 		if isGo {
-			rtPublishLeafFrame(frameRaw, rtLeafChanRecvGoResumePC)
+			rtPublishLeafFrame(frameRaw, rtGetLeafChanRecvGoResumePC())
 			if hasOk {
 				(*coroFrameHeader)(frameRaw).flags |= cframeFlagLeafAux
 			}
 		} else {
-			rtPublishLeafFrame(frameRaw, rtLeafChanRecvResumePC)
+			rtPublishLeafFrame(frameRaw, rtGetLeafChanRecvResumePC())
 		}
 		return false, false
 	}
@@ -556,7 +556,7 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 			frameRaw := chanParkInlineSuspend(gp, ch, val, false, waitReasonChanRecv)
 			ch.lock.unlockWithM(mp)
 			rtSynctestChanBlock(chRaw, gp, &gp.inlineWait.completed)
-			rtPublishLeafFrame(frameRaw, rtLeafChanRecvResumePC)
+			rtPublishLeafFrame(frameRaw, rtGetLeafChanRecvResumePC())
 			return false, false
 		}
 		sg := initInlineSudog(gp, ch, val, false)
@@ -617,7 +617,7 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 			frameRaw := chanParkInlineSuspend(gp, ch, elemPtr, false, waitReasonChanRecv)
 			ch.lock.unlockWithM(mp)
 			rtSynctestChanBlock(chRaw, gp, &gp.inlineWait.completed)
-			rtPublishLeafFrame(frameRaw, rtLeafChanRecvGoResumePC)
+			rtPublishLeafFrame(frameRaw, rtGetLeafChanRecvGoResumePC())
 			extra := uint32(ch.elemSize) << cframeLeafSizeShift
 			if hasOk {
 				extra |= cframeFlagLeafAux
