@@ -105,6 +105,7 @@ type preparedBuild struct {
 	optLevel           build.OptLevel
 	diags              []diag.Diagnostic
 	cguRequiresRuntime bool
+	diskWriter         *asyncDiskWriter
 	gcDepIdxOnce       sync.Once
 	gcDepIdx           *gcFlagsDepIndex
 }
@@ -126,10 +127,10 @@ func (p *preparedBuild) depExportsFor(pkgPath string) map[string][]byte {
 const maxPreParsedBytes = 2 << 20
 
 func (d *Driver) prepareFrontendAndIPA(ctx context.Context, cfg build.Config, patterns []string, diskCache *DiskCache, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder) (*preparedBuild, error) {
-	return d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, nil, diskCache, sched, metrics, trace)
+	return d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, nil, diskCache, nil, sched, metrics, trace)
 }
 
-func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.Config, patterns []string, preloaded *packages.Graph, diskCache *DiskCache, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder) (*preparedBuild, error) {
+func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.Config, patterns []string, preloaded *packages.Graph, diskCache *DiskCache, diskWriter *asyncDiskWriter, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder) (*preparedBuild, error) {
 	spec, err := d.resolveTarget(cfg.Target)
 	if err != nil {
 		return nil, err
@@ -332,7 +333,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 					}
 				}
 
-				builtL1, builtL2, pkgDiags, s12Timings, err := d.compileStage12Package(runCtx, cfg, spec, goTC, diskCache, effectiveOverlay, overlayDigest, pkgNode, pkgPath, srcDigest, l2Key, depExports, localPreParsed, trace, 2+pkgIdx)
+				builtL1, builtL2, pkgDiags, s12Timings, err := d.compileStage12Package(runCtx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, overlayDigest, pkgNode, pkgPath, srcDigest, l2Key, depExports, localPreParsed, trace, 2+pkgIdx)
 				localPreParsed = nil
 				diagResults[pkgIdx] = pkgDiags
 				if err != nil {
@@ -346,9 +347,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				pkg := builtL2.pkg
 				d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
 				d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
-				saveDiskL1(diskCache, l1Key, builtL1)
-				saveDiskL2Index(diskCache, l2Key, builtL2)
-				saveDiskL2ExportIR(diskCache, l2Key, pkg)
+				enqueueSaveDiskL1L2(diskWriter, diskCache, l1Key, l2Key, builtL1, builtL2, pkg)
 				l1Results[pkgIdx] = builtL1
 				l2Results[pkgIdx] = builtL2
 				return nil
@@ -395,6 +394,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		ldSpec:           ldSpec,
 		optLevel:         cfg.OptLevel,
 		diags:            allDiags,
+		diskWriter:       diskWriter,
 	}
 
 	// Stage 3: Whole-program IPA PlanKey lookup -> in-memory or disk PlanCache hit, or Analyze on miss.
@@ -458,7 +458,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 			return nil, fmt.Errorf("dag: ipa verify: %w", ipaErr)
 		}
 		d.planCache.Put(planKey, facts)
-		saveDiskPlan(diskCache, planKey, facts)
+		enqueueSaveDiskPlan(diskWriter, diskCache, planKey, facts)
 	}
 	ipaEnd := time.Now()
 	metrics.StageDurations.IPA = ipaEnd.Sub(ipaStart)
@@ -499,7 +499,7 @@ type stage12Timings struct {
 }
 
 func (d *Driver) compileStage12Package(
-	ctx context.Context, cfg build.Config, spec *target.Spec, goTC *toolchain.GoToolchain, diskCache *DiskCache,
+	ctx context.Context, cfg build.Config, spec *target.Spec, goTC *toolchain.GoToolchain, diskCache *DiskCache, diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte, overlayDigest [32]byte, node *packages.GraphNode, pkgPath string,
 	srcDigest, l2Key [32]byte, depExports map[string][]byte, preParsed *parsedNodeFiles, trace *traceRecorder, tid int,
 ) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, error) {
@@ -631,7 +631,7 @@ func (d *Driver) compileStage12Package(
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: encode raw summary %s: %w", pkgPath, err)
 	}
-	saveDiskL2Summary(diskCache, l2Key, rawSumBytes)
+	enqueueSaveDiskL2Summary(diskWriter, diskCache, l2Key, rawSumBytes)
 	s2End := time.Now()
 	timings.goir = s2End.Sub(s2Start)
 	if trace != nil {
@@ -677,7 +677,7 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 		l2.pkgMu.Unlock()
 		return nil, fmt.Errorf("dag: missing graph node for %s", pkgPath)
 	}
-	_, builtL2, _, _, err := d.compileStage12Package(ctx, cfg, prep.spec, prep.goTC, diskCache, prep.effectiveOverlay, prep.overlayDigest, node, pkgPath, l2.srcDigest, l2.l2Key, prep.depExportsFor(pkgPath), nil, nil, 0)
+	_, builtL2, _, _, err := d.compileStage12Package(ctx, cfg, prep.spec, prep.goTC, diskCache, prep.diskWriter, prep.effectiveOverlay, prep.overlayDigest, node, pkgPath, l2.srcDigest, l2.l2Key, prep.depExportsFor(pkgPath), nil, nil, 0)
 	if err != nil {
 		l2.pkgMu.Unlock()
 		return nil, err
@@ -697,7 +697,7 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 	}
 	pkg, l2Key := l2.pkg, l2.l2Key
 	l2.pkgMu.Unlock()
-	saveDiskL2ExportIR(diskCache, l2Key, pkg)
+	enqueueSaveDiskL2ExportIR(prep.diskWriter, diskCache, l2Key, pkg)
 	return pkg, nil
 }
 

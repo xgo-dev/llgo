@@ -1,10 +1,14 @@
 package dag
 
 import (
+	"context"
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/packages"
@@ -73,4 +77,147 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 			t.Fatalf("heavy shards workerCap=1 = %d, want 1", got)
 		}
 	})
+
+	t.Run("CodegenShardSlotsForLimit", func(t *testing.T) {
+		if got := codegenShardSlotsForLimit(16, heavyShardWeightThreshold, 2<<30); got != 1 {
+			t.Fatalf("normal weight slots = %d, want 1", got)
+		}
+		if got := codegenShardSlotsForLimit(16, heavyShardWeightThreshold*2, 2<<30); got != 2 {
+			t.Fatalf("medium weight slots = %d, want 2", got)
+		}
+		if got := codegenShardSlotsForLimit(16, giantShardWeightThreshold, math.MaxInt64); got != 4 {
+			t.Fatalf("giant weight unlimited slots = %d, want 4", got)
+		}
+		if got := codegenShardSlotsForLimit(16, giantShardWeightThreshold, 2<<30); got != 8 {
+			t.Fatalf("giant weight 2GiB slots = %d, want 8", got)
+		}
+		if got := codegenShardSlotsForLimit(16, giantShardWeightThreshold, 1<<30); got != 16 {
+			t.Fatalf("giant weight 1GiB slots = %d, want 16", got)
+		}
+		if got := codegenShardSlotsForLimit(1, giantShardWeightThreshold, 1<<30); got != 1 {
+			t.Fatalf("workerCap=1 slots = %d, want 1", got)
+		}
+	})
+}
+
+func TestPrioritySemAcquireSlotsAndCancelUnblocks(t *testing.T) {
+	sem := newPrioritySem(4)
+
+	// Hold 2 slots so a 4-slot waiter must block at the head of waiters.
+	rel2, err := sem.AcquireSlots(context.Background(), 100, 2)
+	if err != nil {
+		t.Fatalf("AcquireSlots(2): %v", err)
+	}
+
+	cCtx, cancel := context.WithCancel(context.Background())
+	heavyDone := make(chan error, 1)
+	go func() {
+		rel, err := sem.AcquireSlots(cCtx, 1000, 4)
+		if rel != nil {
+			rel()
+		}
+		heavyDone <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sem.mu.Lock()
+		n := len(sem.waiters)
+		sem.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// A 1-slot waiter behind the blocked 4-slot head must wait (no starvation of heavy head).
+	smallAcquired := make(chan struct{})
+	go func() {
+		rel, err := sem.AcquireSlots(context.Background(), 10, 1)
+		if err != nil {
+			t.Errorf("AcquireSlots(1): %v", err)
+			return
+		}
+		close(smallAcquired)
+		rel()
+	}()
+
+	for time.Now().Before(deadline) {
+		sem.mu.Lock()
+		n := len(sem.waiters)
+		sem.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Cancelling the blocked 4-slot head must immediately unblock the 1-slot waiter behind it!
+	cancel()
+	if err := <-heavyDone; err == nil {
+		t.Fatal("expected cancelled 4-slot waiter to return error")
+	}
+	select {
+	case <-smallAcquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelling blocked head waiter failed to wake eligible waiter behind it")
+	}
+	rel2()
+
+	// Verify full capacity restored cleanly.
+	relAll, err := sem.AcquireSlots(context.Background(), 50, 99)
+	if err != nil {
+		t.Fatalf("AcquireSlots(clamped): %v", err)
+	}
+	relAll()
+}
+
+func TestAsyncDiskWriterBoundedFlushAndClose(t *testing.T) {
+	// Nil writer executes inline without panicking.
+	var nilW *asyncDiskWriter
+	var ran atomic.Bool
+	nilW.Go(func() { ran.Store(true) })
+	nilW.Flush()
+	nilW.Close()
+	if !ran.Load() {
+		t.Fatal("nil asyncDiskWriter.Go did not run inline")
+	}
+
+	w := newAsyncDiskWriter(2, 4)
+	var done atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.Go(func() {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(time.Millisecond)
+				inFlight.Add(-1)
+				done.Add(1)
+			})
+		}()
+	}
+	wg.Wait()
+	w.Flush()
+	if got := done.Load(); got != 16 {
+		t.Fatalf("after Flush done=%d, want 16", got)
+	}
+	if got := maxInFlight.Load(); got > 2 {
+		t.Fatalf("asyncDiskWriter exceeded worker cap: maxInFlight=%d, want <= 2", got)
+	}
+	w.Go(func() { done.Add(1) })
+	w.Close()
+	w.Close() // Idempotent close.
+	if got := done.Load(); got != 17 {
+		t.Fatalf("after Close done=%d, want 17", got)
+	}
 }

@@ -613,7 +613,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
 	} else {
 		_, builtL2, _, _, cerr := d.compileStage12Package(
-			ctx, cfg, spec, prep.goTC, diskCache, prunedOverlay, prunedDigest,
+			ctx, cfg, spec, prep.goTC, diskCache, prep.diskWriter, prunedOverlay, prunedDigest,
 			&rtNode, "runtime", srcDigest, prunedL2Key, prep.depExportsFor("runtime"), nil, trace, 2,
 		)
 		if cerr != nil {
@@ -621,8 +621,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		}
 		pkg := builtL2.pkg
 		d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(pkg)+4096)
-		saveDiskL2Index(diskCache, prunedL2Key, builtL2)
-		saveDiskL2ExportIR(diskCache, prunedL2Key, pkg)
+		enqueueSaveDiskL1L2(prep.diskWriter, diskCache, [32]byte{}, prunedL2Key, nil, builtL2, pkg)
 		prunedL2 = builtL2
 	}
 

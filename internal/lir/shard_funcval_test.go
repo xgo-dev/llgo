@@ -105,10 +105,11 @@ func TestShardCGU_FuncValStaysLocalLinkOnceODRUnnamedAddr(t *testing.T) {
 	}
 
 	opts := lir.ShardOptions{
-		TargetShardWeight: 1,
-		SoloFuncWeight:    1000,
-		MinFuncsToShard:   2,
-		FixedBuckets:      2,
+		TargetShardWeight:  1,
+		SoloFuncWeight:     1000,
+		MinFuncsToShard:    2,
+		FixedBuckets:       2,
+		MinDataShardWeight: 1,
 	}
 	shards, err := lir.ShardCGU(cgu, opts)
 	if err != nil {

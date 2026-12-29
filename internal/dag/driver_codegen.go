@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"runtime"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -215,42 +213,15 @@ func runBoundedTasks(ctx context.Context, maxParallel int, tasks []func(context.
 	return ctx.Err()
 }
 
-// runCodegenTasks executes per-package LLVM codegen tasks while isolating
-// giant heavyweight shards (weight >= heavyShardWeightThreshold) to run
-// serially with an explicit heap/OS-page reclaim between them. Running giant
-// shards one at a time prevents multiple simultaneous MaterializeShard + LLVM
-// IR buffers and multi-hundred-MiB clang -O2 processes from stacking peak RSS,
-// while normal shards still run in parallel.
+// runCodegenTasks executes per-package LLVM codegen tasks heaviest-first under
+// an RSS-aware parallelism cap. Heavyweight shards are further paced globally
+// across all packages by weighted slot reservations on codegenSem without a
+// serial barrier or forced runtime.GC() stall.
 func runCodegenTasks(ctx context.Context, workerCap int, tasks []weightedCodegenTask) error {
 	if len(tasks) == 0 {
 		return nil
 	}
-	var heavyTasks, normalTasks []weightedCodegenTask
-	for _, t := range tasks {
-		if t.weight >= heavyShardWeightThreshold {
-			heavyTasks = append(heavyTasks, t)
-		} else {
-			normalTasks = append(normalTasks, t)
-		}
-	}
-	if len(heavyTasks) == 0 {
-		return runBoundedTasks(ctx, codegenTaskParallelCap(workerCap, tasks), sortWeightedTasks(tasks))
-	}
-	for _, runHeavy := range sortWeightedTasks(heavyTasks) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := runHeavy(ctx); err != nil {
-			return err
-		}
-		runtime.GC()
-		debug.FreeOSMemory()
-	}
-	if len(normalTasks) == 0 {
-		return nil
-	}
-	normalCap := max(1, min(max(workerCap, 1), heavyShardMaxParallel))
-	return runBoundedTasks(ctx, normalCap, sortWeightedTasks(normalTasks))
+	return runBoundedTasks(ctx, codegenTaskParallelCap(workerCap, tasks), sortWeightedTasks(tasks))
 }
 
 func (d *Driver) buildReachableCodegenActions(
@@ -273,7 +244,7 @@ func (d *Driver) buildReachableCodegenActions(
 	if codegenSem == nil {
 		codegenSem = newPrioritySem(workerCap)
 	}
-	midSem := newPrioritySem(max(workerCap/2, 1))
+	midSem := newPrioritySem(max(workerCap*3/4, 1))
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	relTracker := newPkgReleaseTracker(prep)
 
@@ -308,24 +279,6 @@ func (d *Driver) buildReachableCodegenActions(
 				pl.pkgCfg = pkgCfg
 				pl.sliceHash = prep.facts.SliceHash(pPath)
 				pkgShardOpts := d.shardOpts
-				if pPath == prep.entryPkgPath && pkgShardOpts == (lir.ShardOptions{}) {
-					// Entry packages are edited on incremental builds; shard medium-sized
-					// entry packages into 4 stable buckets so single-function edits reuse
-					// sibling shards from the L3 disk cache while tiny entry packages still
-					// hit the small-package bypass. Giant generated entry packages use
-					// adaptive sharding (FixedBuckets=0) to bound per-shard clang RSS.
-					fixedBuckets := 4
-					if entrySourceBytes(prep.nodeByPkg[pPath], prep.effectiveOverlay) >= giantEntrySourceThreshold {
-						fixedBuckets = 0
-					}
-					pkgShardOpts = lir.ShardOptions{
-						TargetShardWeight: 8192,
-						SoloFuncWeight:    lir.DefaultSoloFuncWeight,
-						MaxShards:         lir.DefaultMaxShards,
-						MinFuncsToShard:   lir.DefaultMinFuncsToShard,
-						FixedBuckets:      fixedBuckets,
-					}
-				}
 				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
 				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 
@@ -512,10 +465,10 @@ func (d *Driver) buildReachableCodegenActions(
 					}
 				}
 				if pl.goShardCount > 1 && pl.goShardPlan != nil {
-					storeKeyManifest(diskCache, pl.manifestKey, pl.goShardKeys)
+					enqueueStoreKeyManifest(prep.diskWriter, diskCache, pl.manifestKey, pl.goShardKeys)
 				}
 				if l2.hasAsm && !pl.asmHit {
-					storeKeyManifest(diskCache, pl.asmManifestKey, pl.asmKeys)
+					enqueueStoreKeyManifest(prep.diskWriter, diskCache, pl.asmManifestKey, pl.asmKeys)
 				}
 				pl.goShardPlan = nil
 				pl.asmFiles = nil
@@ -552,12 +505,12 @@ func (d *Driver) compileReachableCGUs(
 	)
 
 	if len(actions) > 0 {
-		// CPU concurrency across midend+lower and LLVM codegen is strictly
-		// bounded to sched.maxWorkers by codegenSem. Give the DAG container
-		// scheduler enough slots so blocked codegen:<pkg> actions never starve
-		// remaining midend:<pkg> actions or delay heavy shards (e.g. io/fs)
-		// from entering codegenSem's global LPT priority queue.
-		cgSched := NewScheduler(sched.budget, max(sched.maxWorkers, len(prep.reachableOrder)))
+		// CPU concurrency across midend+lower and LLVM codegen is bounded by
+		// midSem and codegenSem. Cap the DAG container scheduler at 1.5x workers
+		// (minimum 16) so codegenSem always has a full LPT priority buffer while
+		// bounding how many uncompiled package ShardPlans can reside in Go heap
+		// simultaneously on large multi-hundred-package builds.
+		cgSched := NewScheduler(sched.budget, max(sched.maxWorkers+sched.maxWorkers/2, 16))
 		if _, err := cgSched.Run(ctx, actions); err != nil {
 			return nil, err
 		}

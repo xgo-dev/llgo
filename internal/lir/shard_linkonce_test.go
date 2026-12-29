@@ -145,10 +145,11 @@ func TestShardCGU_CrossShardLinkOnceODRPromotesToWeakODR(t *testing.T) {
 	}
 
 	opts := lir.ShardOptions{
-		TargetShardWeight: 1,
-		SoloFuncWeight:    1000,
-		MinFuncsToShard:   2,
-		FixedBuckets:      2,
+		TargetShardWeight:  1,
+		SoloFuncWeight:     1000,
+		MinFuncsToShard:    2,
+		FixedBuckets:       2,
+		MinDataShardWeight: 1,
 	}
 	shards, err := lir.ShardCGU(cgu, opts)
 	if err != nil {
@@ -370,10 +371,11 @@ func TestShardCGU_CrossShardTLSGlobalsAndRTTIBucketExclusion(t *testing.T) {
 	}
 
 	opts := lir.ShardOptions{
-		TargetShardWeight: 20,
-		SoloFuncWeight:    10000,
-		MaxShards:         8,
-		MinFuncsToShard:   8,
+		TargetShardWeight:  20,
+		SoloFuncWeight:     10000,
+		MaxShards:          8,
+		MinFuncsToShard:    8,
+		MinDataShardWeight: 1,
 	}
 	shards, err := lir.ShardCGU(cgu, opts)
 	if err != nil {

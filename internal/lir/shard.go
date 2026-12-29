@@ -9,22 +9,24 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// Default thresholds for deterministic hybrid CGU sharding (Proposal 07 section 4).
+// Default thresholds for deterministic hybrid CGU sharding.
 const (
-	DefaultTargetShardWeight = 32768 // Combined weighted codegen cost threshold per shard
-	DefaultSoloFuncWeight    = 5632  // Single-unit weighted cost threshold for dedicated solo shard
-	DefaultMaxShards         = 8     // Maximum hash-bucket shards (excluding data & solo shards)
-	DefaultMinFuncsToShard   = 48    // Small-package bypass when no oversized solo unit exists
+	DefaultTargetShardWeight  = 49152 // Combined weighted codegen cost threshold per shard
+	DefaultSoloFuncWeight     = 24576 // Single-unit weighted cost threshold for dedicated solo shard
+	DefaultMaxShards          = 4     // Maximum hash-bucket shards (excluding data & solo shards)
+	DefaultMinFuncsToShard    = 220   // Small/medium-package bypass when no oversized solo unit exists
+	DefaultMinDataShardWeight = 16384 // Minimum shared-global weight to emit a dedicated #data shard
 )
 
-// ShardOptions configures deterministic hybrid Stage 7 CGU sharding.
+// ShardOptions configures deterministic hybrid CGU sharding.
 // Zero fields use their corresponding Default* constants.
 type ShardOptions struct {
-	TargetShardWeight int
-	SoloFuncWeight    int
-	MaxShards         int
-	MinFuncsToShard   int
-	FixedBuckets      int // Optional explicit bucket count K (0 = stable tier by ordinary unit count)
+	TargetShardWeight  int
+	SoloFuncWeight     int
+	MaxShards          int
+	MinFuncsToShard    int
+	FixedBuckets       int // Optional explicit bucket count K (0 = stable tier by ordinary unit count)
+	MinDataShardWeight int // Minimum shared-global weight for a separate #data shard (0 = default)
 }
 
 func (o ShardOptions) normalize() ShardOptions {
@@ -39,6 +41,9 @@ func (o ShardOptions) normalize() ShardOptions {
 	}
 	if o.MinFuncsToShard <= 0 {
 		o.MinFuncsToShard = DefaultMinFuncsToShard
+	}
+	if o.MinDataShardWeight <= 0 {
+		o.MinDataShardWeight = DefaultMinDataShardWeight
 	}
 	return o
 }

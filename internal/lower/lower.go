@@ -303,8 +303,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	if err := cgu.VerifyAndFreeze(); err != nil {
 		return nil, fmt.Errorf("lower verify: %w", err)
 	}
-	if err := cgu.VerifyAggregateLimit(MaxScalarAggregateBytes); err != nil {
-		return nil, fmt.Errorf("lower aggregate limit: %w", err)
+	if lir.VerifyEnabled() {
+		if err := cgu.VerifyAggregateLimit(MaxScalarAggregateBytes); err != nil {
+			return nil, fmt.Errorf("lower aggregate limit: %w", err)
+		}
 	}
 	return cgu, nil
 }

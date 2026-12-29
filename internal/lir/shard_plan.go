@@ -274,17 +274,24 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 	// 2. Separate oversized solo units from ordinary units.
 	var soloUnits, ordinaryUnits []plannedUnit
 	totalCodeWeight := 0
+	nRealUnits := 0
 	for _, u := range units {
 		totalCodeWeight += u.weight
+		if !strings.HasPrefix(u.baseSym, "rtti.") {
+			nRealUnits++
+		}
 		if u.weight >= opts.SoloFuncWeight {
 			soloUnits = append(soloUnits, u)
 		} else {
 			ordinaryUnits = append(ordinaryUnits, u)
 		}
 	}
+	if nRealUnits == 0 {
+		nRealUnits = len(units)
+	}
 
-	// Small-package bypass.
-	if len(soloUnits) == 0 && (len(defFuncIdxs) < opts.MinFuncsToShard || totalCodeWeight <= opts.TargetShardWeight) {
+	// Small/medium-package bypass.
+	if len(soloUnits) == 0 && (nRealUnits < opts.MinFuncsToShard || totalCodeWeight <= opts.TargetShardWeight) {
 		return makeBypassPlan(cgu, fc)
 	}
 	if len(soloUnits) == 1 && len(ordinaryUnits) == 0 && fc.NumGlobals() == 0 {
@@ -314,15 +321,6 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 	}
 
 	if len(ordinaryUnits) > 0 {
-		nRealUnits := 0
-		for _, u := range units {
-			if !strings.HasPrefix(u.baseSym, "rtti.") {
-				nRealUnits++
-			}
-		}
-		if nRealUnits == 0 {
-			nRealUnits = len(units)
-		}
 		k := chooseBucketCount(nRealUnits, opts)
 		bucketIdxs := make([][]int, k)
 		for _, u := range ordinaryUnits {
@@ -403,17 +401,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		dataGlobals = append(dataGlobals, gi)
 	}
 
-	if len(dataGlobals) > 0 {
-		dataIdx := len(shards)
-		for _, gi := range dataGlobals {
-			globalToShard[fc.Global(gi).Sym()] = dataIdx
-		}
-		shards = append(shards, plannedRawShard{
-			id:       fc.ID() + "#data",
-			kind:     ShardData,
-			globIdxs: dataGlobals,
-		})
-	}
+	assignSharedDataGlobals(fc, &shards, dataGlobals, globalToShard, opts)
 
 	if len(shards) <= 1 {
 		return makeBypassPlan(cgu, fc)
@@ -674,10 +662,12 @@ func MaterializeShard(plan *ShardPlan, shardIdx int) (*CGU, error) {
 		compactShardSrcFiles(cgu, sc)
 	}
 
-	if err := sc.Verify(); err != nil {
-		return nil, fmt.Errorf("lir: shard %q failed Verify: %w", sc.ID, err)
+	if VerifyEnabled() {
+		if err := sc.Verify(); err != nil {
+			return nil, fmt.Errorf("lir: shard %q failed Verify: %w", sc.ID, err)
+		}
 	}
-	if VerifyMaterializedShardHash.Load() {
+	if VerifyMaterializedShardHash.Load() || ExplicitVerifyEnabled() {
 		got := sc.ComputeHash()
 		if got != entry.ContentHash {
 			return nil, fmt.Errorf("lir: shard %q materialized hash %x != planned hash %x",

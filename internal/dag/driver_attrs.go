@@ -37,14 +37,17 @@ func (d *Driver) InspectPackageAttrs(
 	if err != nil {
 		return nil, "", metrics, err
 	}
+	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
+	defer diskWriter.Close()
 	sched := d.newSessionScheduler(cfg.Jobs)
-	prep, err := d.prepareFrontendAndIPA(ctx, cfg, patterns, diskCache, sched, metrics, trace)
+	prep, err := d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, nil, diskCache, diskWriter, sched, metrics, trace)
 	if err != nil {
 		return nil, "", metrics, err
 	}
 	if prep.pgoUnbind != nil {
 		defer prep.pgoUnbind()
 	}
+	diskWriter.Flush()
 
 	summaries := make([]*goir.RawSummary, len(prep.topo))
 	tasks := make([]func(context.Context) error, len(prep.topo))
