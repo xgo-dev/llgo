@@ -249,7 +249,11 @@ func (e *emitter) marshalCABIArg(fs *funcState, vid, argIdx int, t cabi.Target, 
 			e.out.WriteString(", align ")
 			e.out.WriteString(strconv.FormatInt(al, 10))
 			e.out.WriteByte('\n')
-			*callArgs = append(*callArgs, ct.LLVMString()+" "+tmp)
+			if ci == 0 && len(pp.CoerceTypes) == 1 && llvmAttrs != "" {
+				*callArgs = append(*callArgs, ct.LLVMString()+" "+llvmAttrs+" "+tmp)
+			} else {
+				*callArgs = append(*callArgs, ct.LLVMString()+" "+tmp)
+			}
 		}
 		return nil
 

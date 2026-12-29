@@ -63,7 +63,9 @@ func (p *cDeclParser) parseFuncPtrDeclarator(isParam bool) (string, CType, bool)
 		if tok == "*" {
 			stars++
 			p.next()
-		} else if isCTypeQualifier(tok) || tok == "__cdecl" || tok == "__stdcall" || tok == "WINAPI" || tok == "APIENTRY" {
+		} else if isCTypeQualifier(tok) || tok == "__cdecl" || tok == "_cdecl" || tok == "__stdcall" || tok == "_stdcall" ||
+			tok == "__fastcall" || tok == "_fastcall" || tok == "__thiscall" || tok == "__vectorcall" ||
+			tok == "WINAPI" || tok == "APIENTRY" || tok == "CALLBACK" {
 			p.next()
 		} else if tok == "__attribute__" || tok == "__attribute" || tok == "__declspec" {
 			p.skipAttributes()
@@ -114,4 +116,33 @@ func (p *cDeclParser) parseFuncPtrDeclarator(isParam bool) (string, CType, bool)
 		ct.ArrayDims = nil
 	}
 	return name, ct, true
+}
+
+// handleTopFuncPtrDecl handles a top-level function-pointer typedef or variable
+// declarator starting at `(`. It returns (matched, continueCommaList).
+func (p *cDeclParser) handleTopFuncPtrDecl(isTypedef, isExtern bool) (bool, bool) {
+	name, fpType, ok := p.parseFuncPtrDeclarator(false)
+	if !ok || name == "" {
+		return false, false
+	}
+	if isTypedef {
+		p.out.Typedefs[name] = fpType
+	} else {
+		if p.peek() == "=" {
+			p.out.HasNonTrivialCode = true
+			for !p.eof() && p.peek() != "," && p.peek() != ";" {
+				p.next()
+			}
+		}
+		if !isExtern {
+			p.out.HasNonTrivialCode = true
+		}
+		p.out.Vars[name] = &CVarDecl{Name: name, Type: fpType, IsExtern: isExtern}
+	}
+	if p.peek() == "," {
+		p.next()
+		return true, true
+	}
+	p.skipToSync()
+	return true, false
 }

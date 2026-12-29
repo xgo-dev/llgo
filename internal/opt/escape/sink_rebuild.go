@@ -16,6 +16,7 @@ func computeSSALiveBlocks(
 	sites []allocMatSite,
 	ptrID ssa.ValueID,
 	elemT goir.Type,
+	fieldLoads map[ssa.ValueID]roFieldLoad,
 ) []bool {
 	nBlocks := fn.NumBlocks()
 	hasKillBeforeUse := make([]bool, nBlocks)
@@ -53,6 +54,10 @@ func computeSSALiveBlocks(
 		for vi := startPos; vi < stopPos; vi++ {
 			v := b.Value(vi)
 			if isWholeLoadFrom(v, ptrID, elemT) {
+				if !seenWrite {
+					markLive(bid)
+				}
+			} else if _, isFL := fieldLoads[v.ID()]; isFL {
 				if !seenWrite {
 					markLive(bid)
 				}
@@ -107,6 +112,8 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 	allocByID := make(map[ssa.ValueID]*planState, len(plans))
 	ptrByID := make(map[ssa.ValueID]*planState, len(plans))
 	memOutByID := make(map[ssa.ValueID]*planState, len(plans))
+	fieldAddrByID := make(map[ssa.ValueID]*planState)
+	fieldLoadByID := make(map[ssa.ValueID]*planState)
 	matByVal := make(map[ssa.ValueID][]*planState)
 	matAtEnd := make(map[ssa.BlockID][]*planState)
 	for i := range plans {
@@ -122,6 +129,12 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 		allocByID[p.allocID] = st
 		ptrByID[p.ptrID] = st
 		memOutByID[p.memOutID] = st
+		for fa := range p.fieldAddrs {
+			fieldAddrByID[fa] = st
+		}
+		for fl := range p.fieldLoads {
+			fieldLoadByID[fl] = st
+		}
 		for vid := range p.matByVal {
 			matByVal[vid] = append(matByVal[vid], st)
 		}
@@ -199,6 +212,21 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 			}
 			if _, ok := memOutByID[vid]; ok {
 				rw.BypassMem(vid, ssa.NoValue)
+				continue
+			}
+			if st, ok := fieldAddrByID[vid]; ok && st.inRegion == 0 {
+				continue
+			}
+			if st, ok := fieldLoadByID[vid]; ok && st.inRegion == 0 {
+				fl := st.plan.fieldLoads[vid]
+				cur := st.curVal
+				for step, fIdx := range fl.path {
+					nv := curBlk.AddOp(goir.OpSelectN, fl.types[step], ssa.NoValue, fIdx, 0, 0, cur)
+					nv.SetLoc(v.Loc())
+					nv.SetInlSite(v.InlSite())
+					cur = nv.ID()
+				}
+				rw.MapValue(vid, cur)
 				continue
 			}
 
@@ -300,6 +328,7 @@ func rebuildWithSplitAllocs(pkg *goir.Package, fn goir.Func, plans []allocSplitP
 	rw.Finish(pkg, func(id ssa.ValueID) bool {
 		_, dropA := allocByID[id]
 		_, dropP := ptrByID[id]
-		return dropA || dropP
+		_, dropFA := fieldAddrByID[id]
+		return dropA || dropP || dropFA
 	}, "escape")
 }

@@ -361,18 +361,18 @@ func parseGoDirective(
 		}
 
 	case "cgo_import_dynamic":
-		if !scope.AllowsInternal() && !cgoGenerated {
-			bag.Add(diag.Diagnostic{
-				Code:     "LLGO0103",
-				Severity: diag.SeverityError,
-				Span:     spanFromPos(fset, pos),
-				Message:  "//go:cgo_import_dynamic is only allowed in stdlib/runtime or cgo-generated files",
-			})
-			return
-		}
 		rest := strings.TrimSpace(strings.TrimPrefix(body, "cgo_import_dynamic"))
 		toks, err := parseQuotedFields(rest)
 		if err != nil || len(toks) < 1 || len(toks) > 3 {
+			if !scope.AllowsInternal() && !cgoGenerated {
+				bag.Add(diag.Diagnostic{
+					Code:     "LLGO0103",
+					Severity: diag.SeverityError,
+					Span:     spanFromPos(fset, pos),
+					Message:  "//go:cgo_import_dynamic is only allowed in stdlib/runtime or cgo-generated files",
+				})
+				return
+			}
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0101",
 				Severity: diag.SeverityError,
@@ -380,6 +380,32 @@ func parseGoDirective(
 				Message:  "invalid //go:cgo_import_dynamic directive: expected 1 to 3 arguments",
 			})
 			return
+		}
+		// Match Go's cmd/compile (noder.go): 3-argument
+		// `//go:cgo_import_dynamic local remote "library"` is permitted in
+		// general packages (e.g. golang.org/x/sys/unix, golang.org/x/sys/cpu)
+		// with a validated library name, whereas 1- and 2-argument forms
+		// remain restricted to stdlib/runtime or cgo-generated files.
+		if len(toks) < 3 && !scope.AllowsInternal() && !cgoGenerated {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0103",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  "//go:cgo_import_dynamic without library is only allowed in stdlib/runtime or cgo-generated files",
+			})
+			return
+		}
+		symEnd := min(len(toks), 2)
+		for _, symName := range toks[:symEnd] {
+			if strings.Contains(symName, ",") {
+				bag.Add(diag.Diagnostic{
+					Code:     "LLGO0101",
+					Severity: diag.SeverityError,
+					Span:     spanFromPos(fset, pos),
+					Message:  fmt.Sprintf("invalid symbol name %q in //go:cgo_import_dynamic", symName),
+				})
+				return
+			}
 		}
 		if len(toks) == 3 && !isValidCgoLibrary(toks[2]) {
 			bag.Add(diag.Diagnostic{

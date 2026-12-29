@@ -552,7 +552,7 @@ func (e *emitter) emitOptimizedParamDebugValue(
 			for _, pc := range pieces {
 				pExpr := "%p" + strconv.Itoa(pc.LLVMParamIdx)
 				if pc.Coerce.Kind == cabi.CoerceArray && pc.Coerce.Count > 1 {
-					elemCT := cabi.CoerceType{Kind: pc.Coerce.Elem}
+					elemCT := pc.Coerce.ElemType()
 					elemTyStr := elemCT.LLVMString()
 					elemBits := elemCT.Size(e.rt.addrSize) * 8
 					arrTyStr := pc.Coerce.LLVMString()
