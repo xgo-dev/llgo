@@ -4,6 +4,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+MBED_TARGET="${MBED_TARGET:-riscv32}"
+MBED_MCPU="${MBED_MCPU:-esp32s3}"
 IDF_DIR="${IDF_PATH:-$HOME/esp/esp-idf}"
 MBED_DIR="$IDF_DIR/components/mbedtls/mbedtls"
 PSA_DIR="$MBED_DIR/tf-psa-crypto"
@@ -51,10 +53,14 @@ for hdr in "$PSA_DIR/drivers/builtin/include/mbedtls/private/"*.h; do
     printf '#pragma once\n#include "mbedtls/private/%s"\n' "$base" > "$TMPDIR_BUILD/shim/mbedtls/$base"
 done
 
+if [[ "$MBED_TARGET" == xtensa ]]; then
+    TARGET_FLAGS=(--target=xtensa -mcpu="$MBED_MCPU")
+else
+    TARGET_FLAGS=(--target=riscv32-esp-elf -march="${MBED_MARCH:-rv32imc_zicsr}" -mabi="${MBED_MABI:-ilp32}")
+fi
+
 CFLAGS=(
-    --target=riscv32-esp-elf
-    -march="${MBED_MARCH:-rv32imc_zicsr}"
-    -mabi="${MBED_MABI:-ilp32}"
+    "${TARGET_FLAGS[@]}"
     -Os
     -ffunction-sections
     -fdata-sections
@@ -185,7 +191,7 @@ done
 rm -f "$OUT_LIB"
 "$AR" rcs "$OUT_LIB" "${OBJS[@]}"
 echo "$CFG_HASH" > "$STAMP"
-(cd "$SCRIPT_DIR" && for f in mbedtls_config_llgo.h crypto_config_llgo.h _lib/libmbedtls_llgo.a _lib-f/libmbedtls_llgo.a; do
+(cd "$SCRIPT_DIR" && for f in mbedtls_config_llgo.h crypto_config_llgo.h _lib/libmbedtls_llgo.a _lib-f/libmbedtls_llgo.a _lib-s3/libmbedtls_llgo.a; do
     [[ -f "$f" ]] && shasum -a 256 "$f"
 done > MANIFEST.sha256)
 ls -lh "$OUT_LIB"

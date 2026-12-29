@@ -104,6 +104,11 @@ SECTIONS
     _irom_start = .;
     KEEP(*(.text._start))
     KEEP(*(SORT_NONE(.init)))
+    /* newlib's crt1-boards.S calls exit with a windowed call4 (+-512 KiB).
+       Keep the wrapper and its literal pool beside _start so a large image
+       (e.g. with mbedTLS) cannot push it out of range. */
+    KEEP(*(.literal.__wrap_exit))
+    KEEP(*(.text.__wrap_exit))
     /* Xtensa l32r reaches a literal pool within +-256 KiB. Keep each input
        file's literal sections next to its code by listing the patterns in a
        single wildcard block: the linker walks input files/sections in order,

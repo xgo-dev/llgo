@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && linux && arm && !esp32c3 && !esp32s31
+//go:build llgo && baremetal && linux && arm && !esp32c3 && !esp32s31 && !esp32s3
 
 package runtime
 

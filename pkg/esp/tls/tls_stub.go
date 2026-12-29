@@ -1,4 +1,4 @@
-//go:build !(llgo && baremetal && (esp32c3 || esp32s31))
+//go:build !(llgo && baremetal && (esp32c3 || esp32s31 || esp32s3))
 
 // Host build (go build / go vet / gopls): the bare-metal mbedTLS stack only
 // links on supported ESP32 targets, so every binding is a package-level

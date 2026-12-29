@@ -14,6 +14,7 @@
 /* espradio OSAL primitives (radio/osal.go & radio/_wrap/osi.c) */
 extern uint64_t espradio_time_us_now(void);
 extern void espradio_task_yield_go(void);
+extern int32_t espradio_task_ms_to_tick(uint32_t ms);
 extern void *espradio_semphr_create(uint32_t max_count, uint32_t init_count);
 extern void espradio_semphr_delete(void *semphr);
 extern int32_t espradio_semphr_take(void *semphr, uint32_t block_time_tick);
@@ -114,7 +115,7 @@ sys_arch_sem_wait(sys_sem_t *sem, u32_t timeout)
     }
     rem = timeout - elapsed;
     slice = (rem > 1000u) ? 1000u : rem;
-    if (espradio_semphr_take(p, slice)) {
+    if (espradio_semphr_take(p, (u32_t)espradio_task_ms_to_tick(slice))) {
       return sys_now() - start;
     }
   }
