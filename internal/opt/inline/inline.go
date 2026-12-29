@@ -19,14 +19,17 @@ import (
 const DefaultMaxCost int32 = 80
 
 const (
-	maxInlinesPerCaller     = 64
-	maxCallerValueLimit     = 4096
-	loopDepthBonusStep      = 20
-	maxLoopDepthBonus       = 60
-	thinWrapperMaxOps       = 10
-	thinWrapperBudgetFactor = 15
-	thinWrapperMaxBudget    = 1200
-	thinWrapperMaxCallSites = 2
+	maxInlinesPerCaller      = 64
+	maxCallerValueLimit      = 4096
+	smallHelperMaxCost       = 45
+	maxSmallInlinesPerCaller = 512
+	maxSmallCallerValueLimit = 32768
+	loopDepthBonusStep       = 20
+	maxLoopDepthBonus        = 60
+	thinWrapperMaxOps        = 10
+	thinWrapperBudgetFactor  = 15
+	thinWrapperMaxBudget     = 1200
+	thinWrapperMaxCallSites  = 2
 )
 
 // BodyReader resolves a frozen cross-package callee function body by canonical
@@ -551,6 +554,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			if round == 0 {
 				wrapperCallID, isThinWrapper = thinWrapperCallTarget(caller, liveBlks)
 			}
+			// Count repeated non-loop direct calls per callee inside caller so
+			// panic-bearing error helpers called >= 3 times (e.g. switch error
+			// arms in a validator) are not multiplied across the caller and do
+			// not bloat the caller past DefaultMaxCost for its own callers.
+			nonLoopCallCounts := countNonLoopDirectCalls(caller, dt, liveBlks, loopDepth)
 			sites := make(map[ssa.ValueID]inlineTarget)
 			estValues := caller.NumValues()
 			callerHasDefer := caller.HasFeature(goir.FeatHasDefer)
@@ -562,9 +570,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				depth := loopDepth[bid]
 				for vi := range b.NumValues() {
 					v := caller.Value(b.ValueID(vi))
-					if inlinedTotal+len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit {
+					if inlinedTotal+len(sites) >= maxSmallInlinesPerCaller || estValues >= maxSmallCallerValueLimit {
 						break
 					}
+					overCap := inlinedTotal+len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit
 					if v.Op() == goir.OpCallIndirect {
 						sym, caps, matched := resolveIndirectClosureCall(caller, v)
 						if !matched {
@@ -572,6 +581,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						}
 						callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, calleeHasDefer, ok := resolveCallee(sym)
 						if !ok || crossPkg || isRuntimeHelper {
+							continue
+						}
+						if overCap && (cost > smallHelperMaxCost || callee.HasLoops() || calleeHasDefer) {
 							continue
 						}
 						if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
@@ -606,6 +618,12 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						continue
 					}
 					if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
+						continue
+					}
+					if overCap && (cost > smallHelperMaxCost || callee.HasLoops() || calleeHasDefer) {
+						continue
+					}
+					if depth == 0 && !isThinWrapper && nonLoopCallCounts[callee.Sym()] >= 3 && calleeHasExplicitPanic(callee) {
 						continue
 					}
 					if isRuntimeHelper && cost > 25 {
@@ -700,43 +718,4 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		}
 	}
 	return nil
-}
-
-// funcHasWriteBarrierOp reports whether fn contains any operation whose LIR
-// lowering depends on the enclosing function's //go:nowritebarrier* policy.
-func funcHasWriteBarrierOp(fn goir.Func) bool {
-	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		for vi := range b.NumValues() {
-			v := fn.Value(b.ValueID(vi))
-			switch v.Op() {
-			case goir.OpStore:
-				if v.NumArgs() >= 2 && v.Arg(1).Type().HasPointers() {
-					return true
-				}
-			case goir.OpSliceAppend, goir.OpSliceCopy:
-				if v.NumArgs() >= 1 {
-					if st := v.Arg(0).Type(); st.Kind() == goir.TypeSlice && st.Elem().HasPointers() {
-						return true
-					}
-				}
-			case goir.OpMemZero:
-				if v.NumArgs() >= 1 {
-					st := v.Arg(0).Type()
-					if (st.Kind() == goir.TypeSlice || st.Kind() == goir.TypePointer) && st.Elem().HasPointers() {
-						return true
-					}
-				}
-			case goir.OpDeferPush, goir.OpMapAssign, goir.OpMakeClosure, goir.OpMakeIface:
-				return true
-			case goir.OpCall:
-				switch v.SymName() {
-				case "runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange",
-					"runtime.rtMemclrHasPointers", "runtime.rtAtomicStorePtrWB", "runtime.rtAtomicStoreRelaxedPtrWB":
-					return true
-				}
-			}
-		}
-	}
-	return false
 }

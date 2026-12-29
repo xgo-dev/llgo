@@ -154,6 +154,9 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 		"runtime.gcPush":            true, "runtime.gcPush1": true, "runtime.gcPush2": true,
 		"runtime.gcPush3": true, "runtime.gcPush4": true, "runtime.gcPushN": true,
 		"runtime.gcPop": true, "runtime.checkNil": true,
+		"__llgo.inline.gcPush": true, "__llgo.inline.gcPush1": true, "__llgo.inline.gcPush2": true,
+		"__llgo.inline.gcPush3": true, "__llgo.inline.gcPush4": true, "__llgo.inline.gcPushN": true,
+		"__llgo.inline.gcPop": true,
 		"runtime.checkBounds": true,
 	}
 	forbiddenNoWB := map[string]bool{
@@ -161,6 +164,8 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 		"runtime.gcWriteBarrierRange":       true,
 		"__llgo.inline.gcWriteBarrier":      true,
 		"__llgo.inline.gcWriteBarrierRange": true,
+		"__llgo.pm.gcWriteBarrier":          true,
+		"__llgo.pm.gcWriteBarrierRange":     true,
 	}
 	for _, fn := range cgu.Funcs {
 		if fn == nil || fn.NumBlocks() == 0 || allocatorEntrypoints[fn.Spec.Sym] {

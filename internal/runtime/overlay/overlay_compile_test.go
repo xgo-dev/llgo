@@ -58,9 +58,14 @@ func TestGCNoSplitSuppressesRecursiveHooks(t *testing.T) {
 	}
 	forbidden := map[string]bool{
 		"runtime.gcWriteBarrier": true, "runtime.gcWriteBarrierRange": true,
+		"__llgo.inline.gcWriteBarrier": true, "__llgo.inline.gcWriteBarrierRange": true,
+		"__llgo.pm.gcWriteBarrier": true, "__llgo.pm.gcWriteBarrierRange": true,
 		"runtime.gcPush": true, "runtime.gcPush1": true, "runtime.gcPush2": true,
 		"runtime.gcPush3": true, "runtime.gcPush4": true, "runtime.gcPushN": true,
 		"runtime.gcPop": true, "runtime.tlsPtr": true, "runtime.checkNil": true,
+		"__llgo.inline.gcPush": true, "__llgo.inline.gcPush1": true, "__llgo.inline.gcPush2": true,
+		"__llgo.inline.gcPush3": true, "__llgo.inline.gcPush4": true, "__llgo.inline.gcPushN": true,
+		"__llgo.inline.gcPop": true,
 		"runtime.checkBounds": true,
 	}
 	for _, tc := range []struct{ goos, goarch string }{

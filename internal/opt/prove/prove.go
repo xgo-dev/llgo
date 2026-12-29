@@ -91,6 +91,15 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 		return nil
 	}
 
+	if threaded, ok := threadShortCircuitBoolPhis(pkg, fn); ok {
+		fn = threaded
+		dt = fn.DomTree()
+		rpo = dt.RPO()
+		if len(rpo) == 0 {
+			return nil
+		}
+	}
+
 	loops := fn.Loops()
 	ivFacts := findLoopIndVars(fn, dt, loops)
 	irred := goir.FindIrreducibleCycleEntries(fn, dt)
@@ -104,6 +113,10 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 
 	ft := newFactsTable(fn)
 	slc := newSliceLoadScope(fn, dt, loops, irred)
+	pls := newPureLoadScope(fn, !slc.enabled)
+	if pls.enabled {
+		ft.resolve = pls.resolve
+	}
 	eliminate := make(map[ssa.ValueID]bool)
 	replaceTupleData := make(map[ssa.ValueID]ssa.ValueID)
 	addFlags := make(map[ssa.ValueID]goir.ValueFlags)
@@ -114,14 +127,23 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 		defer ft.pop(mark)
 		slcMark := slc.push()
 		defer slc.pop(slcMark)
+		plsMark := pls.push()
+		defer pls.pop(plsMark)
 
 		if bid != fn.EntryBlock() {
 			if loopHeaders[bid] {
 				if !slc.safeLoop[bid] {
 					slc.clear()
 				}
-			} else if !hasSingleReachablePred(fn, dt, bid, dt.IDom(bid)) && !mergePreservesSliceHeaders(fn, dt, bid) {
-				slc.clear()
+				pls.clear()
+			} else {
+				singlePred := hasSingleReachablePred(fn, dt, bid, dt.IDom(bid))
+				if !singlePred && !mergePreservesSliceHeaders(fn, dt, bid) {
+					slc.clear()
+				}
+				if !singlePred && !mergeIsStrictlyReadOnly(fn, dt, bid) {
+					pls.clear()
+				}
 			}
 		}
 
@@ -230,12 +252,13 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 				}
 
 			case goir.OpFieldAddr, goir.OpIndexAddr:
-				if v.NumArgs() > 0 && ft.isNonNil(v.ArgID(0)) {
+				if v.NumArgs() > 0 && ft.isNonNil(pls.resolve(v.ArgID(0))) {
 					ft.markNonNil(vid)
 				}
 				if v.Op() == goir.OpIndexAddr && v.NumArgs() >= 2 {
-					s := slc.resolveSlice(v.ArgID(0))
-					if lenVal, ok := ft.sliceLenOf[s]; ok && ft.isInBounds(v.ArgID(1), lenVal) {
+					s := slc.resolveSlice(pls.resolve(v.ArgID(0)))
+					idx := pls.resolve(v.ArgID(1))
+					if lenVal, ok := ft.sliceLenOf[s]; ok && ft.isInBounds(idx, lenVal) {
 						if !v.HasFlag(goir.FlagInBounds) {
 							addFlags[vid] |= goir.FlagInBounds
 						}
@@ -244,8 +267,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 
 			case goir.OpStringIndex:
 				if v.NumArgs() >= 2 {
-					s := slc.resolveSlice(v.ArgID(0))
-					if lenVal, ok := ft.sliceLenOf[s]; ok && ft.isInBounds(v.ArgID(1), lenVal) {
+					s := slc.resolveSlice(pls.resolve(v.ArgID(0)))
+					idx := pls.resolve(v.ArgID(1))
+					if lenVal, ok := ft.sliceLenOf[s]; ok && ft.isInBounds(idx, lenVal) {
 						if !v.HasFlag(goir.FlagInBounds) {
 							addFlags[vid] |= goir.FlagInBounds
 						}
@@ -255,7 +279,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 			case goir.OpSliceLen:
 				ft.tightenRange(vid, 0, math.MaxInt64)
 				if v.NumArgs() >= 1 {
-					s := slc.resolveSlice(v.ArgID(0))
+					s := slc.resolveSlice(pls.resolve(v.ArgID(0)))
 					if prev, ok := ft.sliceLenOf[s]; ok {
 						if prev != vid {
 							ft.addRel(vid, prev, false, false)
@@ -273,7 +297,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 			case goir.OpSliceCap:
 				ft.tightenRange(vid, 0, math.MaxInt64)
 				if v.NumArgs() >= 1 {
-					s := slc.resolveSlice(v.ArgID(0))
+					s := slc.resolveSlice(pls.resolve(v.ArgID(0)))
 					if prev, ok := ft.sliceCapOf[s]; ok {
 						if prev != vid {
 							ft.addRel(vid, prev, false, false)
@@ -290,7 +314,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 			case goir.OpStringLen, goir.OpMapLen, goir.OpChanLen, goir.OpChanCap:
 				ft.tightenRange(vid, 0, math.MaxInt64)
 				if v.Op() == goir.OpStringLen && v.NumArgs() >= 1 {
-					s := slc.resolveSlice(v.ArgID(0))
+					s := slc.resolveSlice(pls.resolve(v.ArgID(0)))
 					if prev, ok := ft.sliceLenOf[s]; ok {
 						if prev != vid {
 							ft.addRel(vid, prev, false, false)
@@ -377,27 +401,46 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 			case goir.OpLoad:
 				if v.NumArgs() >= 1 {
 					ptr := v.ArgID(0)
-					if ft.isNonNil(ptr) {
+					resPtr := pls.resolve(ptr)
+					if ft.isNonNil(ptr) || ft.isNonNil(resPtr) {
 						if !v.HasFlag(goir.FlagNonNil) {
 							addFlags[vid] |= goir.FlagNonNil
 						}
 					} else {
 						// Dereferencing ptr proves it non-nil for all dominated uses.
 						ft.markNonNil(ptr)
-					}
-					if slc.enabled && isForwardableSliceLoad(fn, v) {
-						dataVal := vid
-						if isTupleWithTrailingMem(v.Type()) {
-							dataVal = findLoadDataSelectN(b, vi, vid)
+						if resPtr != ptr {
+							ft.markNonNil(resPtr)
 						}
-						if dataVal != ssa.NoValue {
-							if prevData, ok := slc.lookup(ptr); ok {
-								eliminate[vid] = true
-								replaceTupleData[vid] = prevData
-								slc.recordAlias(dataVal, prevData)
-							} else {
-								slc.set(ptr, dataVal)
-							}
+					}
+					dataVal := vid
+					elemT := v.Type()
+					if isTupleWithTrailingMem(elemT) {
+						elemT = elemT.TupleElem(0)
+						dataVal = findLoadDataSelectN(b, vi, vid)
+					}
+					forwarded := false
+					if slc.enabled && isForwardableSliceLoad(fn, v) && dataVal != ssa.NoValue {
+						if prevData, ok := slc.lookup(ptr); ok {
+							eliminate[vid] = true
+							replaceTupleData[vid] = prevData
+							slc.recordAlias(dataVal, prevData)
+							pls.recordAlias(dataVal, prevData)
+							forwarded = true
+						} else {
+							slc.set(ptr, dataVal)
+						}
+					}
+					if !forwarded && pls.enabled && dataVal != ssa.NoValue && elemT.Valid() {
+						key := pls.makeKey(ptr, elemT.ID())
+						if prevData, ok := pls.lookup(key); ok {
+							eliminate[vid] = true
+							replaceTupleData[vid] = prevData
+							pls.recordAlias(dataVal, prevData)
+							slc.recordAlias(dataVal, prevData)
+							propagateForwardedLoadFacts(ft, elemT, dataVal, prevData)
+						} else {
+							pls.set(key, dataVal)
 						}
 					}
 				}
@@ -432,7 +475,8 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 			case goir.OpNilCheck:
 				if v.NumArgs() >= 1 {
 					ptr := v.ArgID(0)
-					if ft.isNonNil(ptr) {
+					resPtr := pls.resolve(ptr)
+					if ft.isNonNil(ptr) || ft.isNonNil(resPtr) {
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant NilCheck %s on %s\n", fn.Sym(), vid, ptr)
@@ -440,12 +484,15 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 					} else {
 						// Surviving NilCheck proves ptr non-nil for subsequent dominated ops.
 						ft.markNonNil(ptr)
+						if resPtr != ptr {
+							ft.markNonNil(resPtr)
+						}
 					}
 				}
 
 			case goir.OpBoundsCheck:
 				if v.NumArgs() >= 2 {
-					idx, length := v.ArgID(0), v.ArgID(1)
+					idx, length := pls.resolve(v.ArgID(0)), pls.resolve(v.ArgID(1))
 					canonLen := ft.resolveCanon(length)
 					if ft.isInBounds(idx, length) || (canonLen != length && ft.isInBounds(idx, canonLen)) {
 						eliminate[vid] = true
@@ -544,6 +591,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 			// in the switch above can ever silently bypass invalidation.
 			if slc.enabled && !isSliceHeaderPreservingOp(v) {
 				slc.clear()
+			}
+			if pls.enabled && !isStrictlyReadOnlyOp(v) {
+				pls.clear()
 			}
 		}
 

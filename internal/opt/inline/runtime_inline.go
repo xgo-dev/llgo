@@ -356,3 +356,77 @@ func computeCalleeFrontiers(callee goir.Func, cdt *ssa.DomTree) [][]ssa.BlockID 
 	}
 	return df
 }
+
+// funcHasWriteBarrierOp reports whether fn contains any operation whose LIR
+// lowering depends on the enclosing function's //go:nowritebarrier* policy.
+func funcHasWriteBarrierOp(fn goir.Func) bool {
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := fn.Value(b.ValueID(vi))
+			switch v.Op() {
+			case goir.OpStore:
+				if v.NumArgs() >= 2 && v.Arg(1).Type().HasPointers() {
+					return true
+				}
+			case goir.OpSliceAppend, goir.OpSliceCopy:
+				if v.NumArgs() >= 1 {
+					if st := v.Arg(0).Type(); st.Kind() == goir.TypeSlice && st.Elem().HasPointers() {
+						return true
+					}
+				}
+			case goir.OpMemZero:
+				if v.NumArgs() >= 1 {
+					st := v.Arg(0).Type()
+					if (st.Kind() == goir.TypeSlice || st.Kind() == goir.TypePointer) && st.Elem().HasPointers() {
+						return true
+					}
+				}
+			case goir.OpDeferPush, goir.OpMapAssign, goir.OpMakeClosure, goir.OpMakeIface:
+				return true
+			case goir.OpCall:
+				switch v.SymName() {
+				case "runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange",
+					"runtime.rtMemclrHasPointers", "runtime.rtAtomicStorePtrWB", "runtime.rtAtomicStoreRelaxedPtrWB":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func countNonLoopDirectCalls(caller goir.Func, dt *ssa.DomTree, liveBlks []bool, loopDepth []int) map[string]int {
+	var counts map[string]int
+	for _, bid := range dt.RPO() {
+		if !liveBlks[bid] || loopDepth[bid] > 0 {
+			continue
+		}
+		b := caller.Block(bid)
+		for vi := range b.NumValues() {
+			v := caller.Value(b.ValueID(vi))
+			if v.Op() == goir.OpCall {
+				if counts == nil {
+					counts = make(map[string]int, 8)
+				}
+				counts[v.SymName()]++
+			}
+		}
+	}
+	return counts
+}
+
+func calleeHasExplicitPanic(fn goir.Func) bool {
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		if b.Kind() == goir.BlockExit {
+			return true
+		}
+		for vi := range b.NumValues() {
+			if fn.Value(b.ValueID(vi)).Op() == goir.OpPanic {
+				return true
+			}
+		}
+	}
+	return false
+}

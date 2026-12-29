@@ -122,6 +122,10 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.gcPush": true, "runtime.gcPush1": true, "runtime.gcPush2": true,
 		"runtime.gcPush3": true, "runtime.gcPush4": true, "runtime.gcPushN": true,
 		"runtime.gcPop": true, "runtime.gcWriteBarrier": true, "runtime.gcWriteBarrierRange": true,
+		"__llgo.inline.gcPush": true, "__llgo.inline.gcPush1": true, "__llgo.inline.gcPush2": true,
+		"__llgo.inline.gcPush3": true, "__llgo.inline.gcPush4": true, "__llgo.inline.gcPushN": true,
+		"__llgo.inline.gcPop": true, "__llgo.inline.gcWriteBarrier": true, "__llgo.inline.gcWriteBarrierRange": true,
+		"__llgo.pm.gcWriteBarrier": true, "__llgo.pm.gcWriteBarrierRange": true,
 	}
 	gcTriggerCalls := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,

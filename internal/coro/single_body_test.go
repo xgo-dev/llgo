@@ -521,3 +521,95 @@ func TestAllocateResumeSymDeterministicIdempotentAndGlobalSafe(t *testing.T) {
 		t.Fatalf("expected renamed example.com/rucoll.F$deferUnwind$c1$resumeUnwind with PolicyCoroResumeUnwind, got valid=%v", renRU.Valid())
 	}
 }
+
+func TestO2SuspendFreeFastPathAndLargeLoopResumePolicy(t *testing.T) {
+	pkg := goir.NewPackage("example.com/o2coro", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	sigVoid := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	sigFast := pkg.AddFuncType([]goir.TypeID{i64T, boolT}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	yieldSym := pkg.AddSymbol("example.com/o2coro.yield")
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/o2coro.yield", sigVoid))
+
+	// 1. Medium function (>= 32 insts) with a suspend-free entry->BlockRet fast path:
+	//    dual-body under -O2, single-body under -Os/-Oz.
+	fbFast := pkg.NewFuncBuilder("example.com/o2coro.FastOrSuspend", sigFast)
+	bf0 := fbFast.NewBlock()
+	bfFast := fbFast.NewBlock()
+	bfSlow := fbFast.NewBlock()
+	bf0.Set(goir.If(fbFast.Param(1), bfFast.BlockID(), bfSlow.BlockID()))
+	bfFast.Set(goir.Ret(fbFast.Param(0)))
+	acc := fbFast.Param(0)
+	for i := range 40 {
+		c := bfSlow.AddConstInt(i64T, int64(i+1))
+		acc = bfSlow.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, acc, c.ID()).ID()
+	}
+	_, _ = bfSlow.AddCall(fbFast.InitMem(), yieldSym, nil)
+	bfSlow.Set(goir.Ret(acc))
+	pkg.AddFunc(fbFast)
+
+	// 2. Large loop-suspending function (> 64 insts and > 3 sites):
+	//    dual-body + ResumeOptHot under -O2, single-body under -Os/-Oz.
+	fbLoop := pkg.NewFuncBuilder("example.com/o2coro.LargeLoop", sigFast)
+	bl0 := fbLoop.NewBlock()
+	blHdr := fbLoop.NewBlock()
+	blBody := fbLoop.NewBlock()
+	blExit := fbLoop.NewBlock()
+	c0 := bl0.AddConstInt(i64T, 0)
+	c1 := bl0.AddConstInt(i64T, 1)
+	bl0.Set(goir.Plain(blHdr.BlockID()))
+	mPhi := blHdr.AddPhi(pkg.MemType(), fbLoop.InitMem())
+	iPhi := blHdr.AddPhi(i64T, c0.ID())
+	cond := blHdr.AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, iPhi.ID(), fbLoop.Param(0))
+	blHdr.Set(goir.If(cond.ID(), blBody.BlockID(), blExit.BlockID()))
+	mCur := mPhi.ID()
+	cur := iPhi.ID()
+	for s := range 4 {
+		for j := range 20 {
+			c := blBody.AddConstInt(i64T, int64(s*20+j+1))
+			cur = blBody.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, cur, c.ID()).ID()
+		}
+		_, mNext := blBody.AddCall(mCur, yieldSym, nil)
+		mCur = mNext.ID()
+	}
+	iNext := blBody.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, iPhi.ID(), c1.ID())
+	blBody.Set(goir.Plain(blHdr.BlockID(),
+		goir.PhiIncoming{Phi: mPhi.ID(), Value: mCur},
+		goir.PhiIncoming{Phi: iPhi.ID(), Value: iNext.ID()},
+	))
+	blExit.Set(goir.Ret(iPhi.ID()))
+	pkg.AddFunc(fbLoop)
+	pkg.Freeze()
+
+	facts := makeFacts("example.com/o2coro",
+		goir.FuncSummary{Sym: "example.com/o2coro.yield", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/o2coro.FastOrSuspend", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/o2coro.LargeLoop", LocalSuspend: true},
+	)
+
+	layoutsO2 := make(map[string]*coro.FrameLayout)
+	if _, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless, OptimizeSize: false, Layouts: layoutsO2}); err != nil {
+		t.Fatalf("coro.Lower(-O2): %v", err)
+	}
+	if layoutsO2["example.com/o2coro.FastOrSuspend"].IsSingleBody() {
+		t.Fatal("-O2 suspend-free fast-path function must stay dual-body")
+	}
+	llO2 := layoutsO2["example.com/o2coro.LargeLoop"]
+	if llO2.IsSingleBody() {
+		t.Fatal("-O2 large loop-suspending function must stay dual-body")
+	}
+	if llO2.ResumeOpt() != coro.ResumeOptHot {
+		t.Fatalf("-O2 large loop-suspending $resume must be ResumeOptHot, got %s", llO2.ResumeOpt())
+	}
+
+	layoutsOs := make(map[string]*coro.FrameLayout)
+	if _, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless, OptimizeSize: true, Layouts: layoutsOs}); err != nil {
+		t.Fatalf("coro.Lower(-Os): %v", err)
+	}
+	if !layoutsOs["example.com/o2coro.FastOrSuspend"].IsSingleBody() {
+		t.Fatal("-Os suspend-free fast-path medium function must use single-body")
+	}
+	if !layoutsOs["example.com/o2coro.LargeLoop"].IsSingleBody() {
+		t.Fatal("-Os large loop-suspending function must use single-body")
+	}
+}

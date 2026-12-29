@@ -126,10 +126,12 @@ func rtABITypeDesc(t *rtABIType) string {
 	return "<unknown>"
 }
 
+//go:noinline
 func panicUncomparable(t *rtABIType) {
 	rtRuntimeErrorPanic("comparing uncomparable type " + rtABITypeDesc(t))
 }
 
+//go:noinline
 func panicUnhashable(t *rtABIType) {
 	rtRuntimeErrorPanic("hash of unhashable type " + rtABITypeDesc(t))
 }
@@ -141,6 +143,10 @@ func ifaceEq(ta *rtABIType, da unsafe.Pointer, tb *rtABIType, db unsafe.Pointer)
 	if ta == nil {
 		return true
 	}
+	kind := ta.kind & abiKindMask
+	if kind == abiKindPointer || kind == abiKindChan || kind == abiKindUnsafePtr {
+		return da == db
+	}
 	direct := rtypeIsDirectIface(ta)
 	if ta.equal != nil {
 		if direct {
@@ -148,12 +154,9 @@ func ifaceEq(ta *rtABIType, da unsafe.Pointer, tb *rtABIType, db unsafe.Pointer)
 		}
 		return ta.equal(da, db)
 	}
-	kind := ta.kind & abiKindMask
 	switch kind {
 	case abiKindSlice, abiKindMap, abiKindFunc, abiKindInvalid:
 		panicUncomparable(ta)
-	case abiKindPointer, abiKindChan, abiKindUnsafePtr:
-		return da == db
 	case abiKindFloat32:
 		return da != nil && db != nil && *(*float32)(da) == *(*float32)(db)
 	case abiKindFloat64:
@@ -201,7 +204,17 @@ func interequal(a, b unsafe.Pointer) bool {
 func nilinterequal(a, b unsafe.Pointer) bool {
 	x := (*ifaceWord)(a)
 	y := (*ifaceWord)(b)
-	return ifaceEq((*rtABIType)(x.tab), x.data, (*rtABIType)(y.tab), y.data)
+	if x.tab != y.tab {
+		return false
+	}
+	t := (*rtABIType)(x.tab)
+	if t == nil {
+		return true
+	}
+	if k := t.kind & abiKindMask; k == abiKindPointer || k == abiKindChan || k == abiKindUnsafePtr {
+		return x.data == y.data
+	}
+	return ifaceEq(t, x.data, t, y.data)
 }
 
 func interequalVal(xTab, xData, yTab, yData unsafe.Pointer) bool {
@@ -216,7 +229,17 @@ func interequalVal(xTab, xData, yTab, yData unsafe.Pointer) bool {
 }
 
 func nilinterequalVal(xTyp, xData, yTyp, yData unsafe.Pointer) bool {
-	return ifaceEq((*rtABIType)(xTyp), xData, (*rtABIType)(yTyp), yData)
+	if xTyp != yTyp {
+		return false
+	}
+	t := (*rtABIType)(xTyp)
+	if t == nil {
+		return true
+	}
+	if k := t.kind & abiKindMask; k == abiKindPointer || k == abiKindChan || k == abiKindUnsafePtr {
+		return xData == yData
+	}
+	return ifaceEq(t, xData, t, yData)
 }
 
 // --- Pure-Go Structural Type Hashing (wyHash-backed) ---
@@ -335,6 +358,10 @@ func ifaceHashValue(t *rtABIType, data unsafe.Pointer, seed uintptr) uintptr {
 		return seed
 	}
 	kind := t.kind & abiKindMask
+	if kind == abiKindPointer || kind == abiKindChan || kind == abiKindUnsafePtr {
+		u := uint64(uintptr(data))
+		return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
+	}
 	if kind == abiKindSlice || kind == abiKindMap || kind == abiKindFunc || kind == abiKindInvalid {
 		panicUnhashable(t)
 	}
@@ -347,9 +374,6 @@ func ifaceHashValue(t *rtABIType, data unsafe.Pointer, seed uintptr) uintptr {
 		// Direct-iface values are pointer-sized words; hash the word value directly
 		// without taking the address of a local (avoiding heap escape).
 		u := uint64(uintptr(data))
-		if unsafe.Sizeof(uintptr(0)) == 8 {
-			return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(s)^0xe7037ed1a0b428db))
-		}
 		return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(s)^0xe7037ed1a0b428db))
 	}
 	return rtTypeHash(t, data, s)
@@ -364,6 +388,13 @@ func interhash(p unsafe.Pointer, seed uintptr) uintptr {
 		return seed
 	}
 	t := (*rtABIITab)(a.tab).typ
+	if t == nil {
+		return seed
+	}
+	if k := t.kind & abiKindMask; k == abiKindPointer || k == abiKindChan || k == abiKindUnsafePtr {
+		u := uint64(uintptr(a.data))
+		return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
+	}
 	return ifaceHashValue(t, a.data, seed)
 }
 
@@ -373,8 +404,13 @@ func nilinterhash(p unsafe.Pointer, seed uintptr) uintptr {
 		return seed
 	}
 	a := (*ifaceWord)(p)
-	if a.tab == nil {
+	t := (*rtABIType)(a.tab)
+	if t == nil {
 		return seed
 	}
-	return ifaceHashValue((*rtABIType)(a.tab), a.data, seed)
+	if k := t.kind & abiKindMask; k == abiKindPointer || k == abiKindChan || k == abiKindUnsafePtr {
+		u := uint64(uintptr(a.data))
+		return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
+	}
+	return ifaceHashValue(t, a.data, seed)
 }

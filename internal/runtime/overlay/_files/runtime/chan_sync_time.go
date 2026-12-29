@@ -411,10 +411,28 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 		return false
 	}
 	rtSynctestCheckChan(chRaw)
+	ch := (*rtChan)(chRaw)
+	if !block && !chanCanSendHint(ch) {
+		return false
+	}
 	t := &gTLS
 	mp := t.m
-	ch := (*rtChan)(chRaw)
 	ch.lock.lockWithM(mp)
+	if !ch.closed && ch.recvq.head == nil && int(ch.qcount) < ch.cap {
+		if ch.buf != nil && val != nil && ch.elemSize > 0 {
+			if ch.elemSize == 8 && !ch.elemHasPtr && ((uintptr(ch.buf)|uintptr(val))&7) == 0 {
+				*(*uint64)(unsafe.Add(ch.buf, uintptr(ch.sendIdx)*8)) = *(*uint64)(val)
+			} else {
+				chanCopyElem(unsafe.Add(ch.buf, uintptr(ch.sendIdx)*ch.elemSize), val, ch.elemSize, ch.elemHasPtr)
+			}
+		}
+		if ch.sendIdx++; ch.sendIdx >= ch.cap {
+			ch.sendIdx = 0
+		}
+		chanIncQCount(ch, ch.qcount+1)
+		ch.lock.unlockWithM(mp)
+		return true
+	}
 	if sent, closed, wakeG := chansendTryLocked(ch, val); sent || closed {
 		ch.lock.unlockWithM(mp)
 		return chansendFinish(closed, wakeG)
@@ -517,8 +535,11 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 		return false, false
 	}
 	rtSynctestCheckChan(chRaw)
-	mp := gTLS.m
 	ch := (*rtChan)(chRaw)
+	if !block && !chanCanRecvHint(ch) {
+		return false, false
+	}
+	mp := gTLS.m
 	ch.lock.lockWithM(mp)
 	if sel, ok, wakeG := chanrecvTryLocked(ch, val); sel {
 		ch.lock.unlockWithM(mp)
@@ -558,6 +579,29 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 	mp := gTLS.m
 	ch := (*rtChan)(chRaw)
 	ch.lock.lockWithM(mp)
+	if ch.qcount > 0 && ch.sendq.head == nil {
+		if ch.buf != nil && ch.elemSize > 0 {
+			if ch.elemSize == 8 && !ch.elemHasPtr && (uintptr(ch.buf)&7) == 0 && (dst == nil || (uintptr(dst)&7) == 0) {
+				src := unsafe.Add(ch.buf, uintptr(ch.recvIdx)*8)
+				if dst != nil {
+					*(*uint64)(dst) = *(*uint64)(src)
+				}
+				*(*uint64)(src) = 0
+			} else {
+				src := unsafe.Add(ch.buf, uintptr(ch.recvIdx)*ch.elemSize)
+				if dst != nil {
+					chanCopyElem(dst, src, ch.elemSize, ch.elemHasPtr)
+				}
+				chanZeroElem(src, ch.elemSize, ch.elemHasPtr)
+			}
+		}
+		if ch.recvIdx++; ch.recvIdx >= ch.cap {
+			ch.recvIdx = 0
+		}
+		chanIncQCount(ch, ch.qcount-1)
+		ch.lock.unlockWithM(mp)
+		return true
+	}
 	if sel, ok, wakeG := chanrecvTryLocked(ch, dst); sel {
 		ch.lock.unlockWithM(mp)
 		return chanrecvFinish(ok, wakeG)

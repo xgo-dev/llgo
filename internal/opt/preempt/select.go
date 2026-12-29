@@ -111,9 +111,55 @@ func escapeSummaryToLocal(fn goir.Func, es ipa.EscapeSummary) goir.LocalEscape {
 // liveness while eliminating per-iteration flag loads and branch pressure.
 const pollStrideMask int64 = 1023
 
+type stridedPollKind uint8
+
+const (
+	stridedPollIV stridedPollKind = iota
+	stridedPollSynthCounter
+	stridedPollBackEdgeOnly
+)
+
 type stridedPollPlan struct {
-	ivPhi ssa.ValueID
-	ivTID goir.TypeID
+	kind         stridedPollKind
+	ivPhi        ssa.ValueID
+	ivTID        goir.TypeID
+	inLoop       map[ssa.BlockID]bool
+	synthPhi     ssa.ValueID
+	synthNextCnt ssa.ValueID
+}
+
+func loopHasCall(fn goir.Func, L *ssa.Loop) bool {
+	for _, bid := range L.Blocks {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			switch b.Value(vi).Op() {
+			case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func loopHasChanOrSelect(fn goir.Func, L *ssa.Loop) bool {
+	for _, bid := range L.Blocks {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			switch b.Value(vi).Op() {
+			case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func loopBlockSet(L *ssa.Loop) map[ssa.BlockID]bool {
+	m := make(map[ssa.BlockID]bool, len(L.Blocks))
+	for _, bid := range L.Blocks {
+		m[bid] = true
+	}
+	return m
 }
 
 func loopHasAtomicOrSync(fn goir.Func, L *ssa.Loop) bool {
@@ -132,11 +178,16 @@ func loopHasAtomicOrSync(fn goir.Func, L *ssa.Loop) bool {
 	return false
 }
 
-// selectStridedPolls identifies polled non-strip-mined natural loops that have
-// a unit-stride integer induction variable Phi at the header (for i := 0; ...;
-// i++), allowing the header preemption check to execute only every 1024
-// iterations (`(iv & 1023) == 0`). Atomic/spin loops are excluded so waiting
-// spinners observe preemption flags promptly on every outer iteration.
+// selectStridedPolls identifies polled non-strip-mined natural loops that can
+// gate header preemption flag loads:
+//  1. Unit-stride counted loops (`for i := 0; ...; i++`) reuse the existing IV
+//     for `(iv & 1023) == 0`.
+//  2. Other non-atomic/non-channel loops (iterators, tree/heap walks) use a
+//     synthetic counter Phi initialized to 1 so iteration 0 skips polling and
+//     subsequent iterations poll every 1024 trips.
+//  3. Non-channel atomic/sync loops (e.g., 1-trip HashTrieMap bucket scans or
+//     atomic spinners) gate polling on a back-edge bool Phi so iteration 0
+//     avoids loading rtPreemptFlag while every back-edge still polls promptly.
 func selectStridedPolls(
 	pkg *goir.Package,
 	fn goir.Func,
@@ -151,20 +202,44 @@ func selectStridedPolls(
 	var plans map[ssa.BlockID]*stridedPollPlan
 	for _, L := range loops {
 		h := L.Header
-		if polled[h] == pollNone || stripPlans[h] != nil || irred[h] || len(L.Latches) != 1 {
+		if polled[h] == pollNone || stripPlans[h] != nil || irred[h] {
 			continue
 		}
 		if loopHasAtomicOrSync(fn, L) {
+			if !loopHasChanOrSelect(fn, L) {
+				if plans == nil {
+					plans = make(map[ssa.BlockID]*stridedPollPlan)
+				}
+				plans[h] = &stridedPollPlan{
+					kind:   stridedPollBackEdgeOnly,
+					inLoop: loopBlockSet(L),
+				}
+			}
 			continue
 		}
-		ivID, ivTID, ok := findUnitStrideHeaderIV(pkg, fn, L)
-		if !ok {
+		if len(L.Latches) == 1 {
+			if ivID, ivTID, ok := findUnitStrideHeaderIV(pkg, fn, L); ok {
+				if plans == nil {
+					plans = make(map[ssa.BlockID]*stridedPollPlan)
+				}
+				plans[h] = &stridedPollPlan{
+					kind:  stridedPollIV,
+					ivPhi: ivID,
+					ivTID: ivTID,
+				}
+				continue
+			}
+		}
+		if loopHasChanOrSelect(fn, L) || !loopHasCall(fn, L) {
 			continue
 		}
 		if plans == nil {
 			plans = make(map[ssa.BlockID]*stridedPollPlan)
 		}
-		plans[h] = &stridedPollPlan{ivPhi: ivID, ivTID: ivTID}
+		plans[h] = &stridedPollPlan{
+			kind:   stridedPollSynthCounter,
+			inLoop: loopBlockSet(L),
+		}
 	}
 	return plans
 }

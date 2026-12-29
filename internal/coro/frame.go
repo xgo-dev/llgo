@@ -429,11 +429,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		threshold = DefaultSmallBodyThreshold
 	}
 	if fl.HasLoopSuspend() {
-		// Keep runtime primitives and compact hot coro loops (channel/select/mutex)
-		// hot; mark larger loop $resume continuations Cold+MinSize so dual-body
-		// loop functions keep reducible hot sync loops without duplicating -O2
-		// unrolling/inlining into cold resume paths.
-		if pkg.PkgPath() == "runtime" || isEffGateMutexSym(fn.Sym()) ||
+		// Under -O2 (!opts.OptimizeSize), keep loop-suspending $resume bodies hot:
+		// once a long-running loop suspends (e.g. on its first preemption tick),
+		// steady-state execution stays inside $resume for the remainder of the loop.
+		// Under -Os/-Oz, keep runtime primitives, mutex loops, and compact hot
+		// loops hot while marking larger loop $resume continuations Cold+MinSize.
+		if !opts.OptimizeSize || pkg.PkgPath() == "runtime" || isEffGateMutexSym(fn.Sym()) ||
 			(countReachableNonPlumbingInsts(fn, dt.RPO()) <= singleBodyMaxHotLoopInsts && len(sites) <= singleBodyMaxHotLoopSites) {
 			fl.resumeOpt = ResumeOptHot
 		} else {

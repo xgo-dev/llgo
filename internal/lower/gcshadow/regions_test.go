@@ -435,3 +435,112 @@ func TestApplyMultiRegionReenterableRangeKeepsEntryZero(t *testing.T) {
 		t.Fatalf("re-enterable region slot must remain zeroed in b0, got %d memsets", b0Memsets)
 	}
 }
+
+func TestApplyMultiRegionAboveFourColdBranches(t *testing.T) {
+	cgu := lir.NewCGU("example.com/manycold", 8)
+	ty := newTestCGUTypes(cgu, 8)
+	i32T := cgu.AddType(lir.PhysI32, 4, 4)
+
+	// Switch with 6 cold safepoint arms plus a safepoint-free default fast path.
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/manycold.Dispatch",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: i32T}}, Results: []lir.TypeID{ty.PtrT}},
+	})
+	b0 := fn.AddBlock()
+	bRet := fn.AddBlock()
+	root := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "root")
+	tag := fn.AddValue(b0, lir.OpParam, i32T, 1, "tag")
+
+	const nCold = 6
+	var switchSuccs []ssa.BlockID
+	var switchCases []int64
+	switchSuccs = append(switchSuccs, bRet) // default fast path
+	sps := make(map[ssa.ValueID]bool, nCold)
+	spSyms := make(map[string]bool, nCold)
+	for i := range nCold {
+		bc := fn.AddBlock()
+		switchCases = append(switchCases, int64(i+1))
+		switchSuccs = append(switchSuccs, bc)
+		sym := "pkg.ColdArm"
+		sp := fn.AddValue(bc, lir.OpCall, ty.VoidT, 0, sym, root)
+		fn.Value(sp).AddFlags(lir.FlagNoUnwind)
+		sps[sp] = true
+		spSyms[sym] = true
+		fn.SetBlock(bc, lir.BlockPlain, nil, []ssa.BlockID{bRet})
+	}
+	fn.SetBlock(b0, lir.BlockSwitch, []ssa.ValueID{tag}, switchSuccs, switchCases...)
+	fn.SetBlock(bRet, lir.BlockRet, []ssa.ValueID{root}, nil)
+
+	in := gcshadow.Input{
+		RootInput: liveness.RootInput{
+			GCRoots:    map[ssa.ValueID]bool{root: true},
+			Safepoints: sps,
+		},
+	}
+	if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
+		t.Fatalf("gcshadow.Apply: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	got := cgu.Funcs[0]
+	verifyShadowBalance(t, got, spSyms)
+	if n := countCallSym(got, "runtime.gcPush1"); n != nCold {
+		t.Fatalf("gcPush1 count = %d, want %d (shrink-wrapped per cold switch arm)", n, nCold)
+	}
+}
+
+func TestApplyMultiRegionRejectsCyclicCrossRegionTransition(t *testing.T) {
+	cgu := lir.NewCGU("example.com/cycliccross", 8)
+	ty := newTestCGUTypes(cgu, 8)
+	i32T := cgu.AddType(lir.PhysI32, 4, 4)
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+
+	// Irreducible resume-like switch where b0 jumps to bRet (fast exit), bA, or bB,
+	// and bA -> bB -> bA forms a cycle of consecutive safepoints. Multi-region must
+	// fall back to a single enclosing shadow frame rather than pushing/popping on
+	// every bA <-> bB loop iteration.
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/cycliccross.ResumeLoop",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: i32T}, {TypeID: i1T}}, Results: []lir.TypeID{ty.PtrT}},
+	})
+	b0 := fn.AddBlock()
+	bA := fn.AddBlock()
+	bB := fn.AddBlock()
+	bRet := fn.AddBlock()
+
+	root := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "root")
+	state := fn.AddValue(b0, lir.OpParam, i32T, 1, "state")
+	cont := fn.AddValue(b0, lir.OpParam, i1T, 2, "cont")
+	fn.SetBlock(b0, lir.BlockSwitch, []ssa.ValueID{state}, []ssa.BlockID{bRet, bA, bB}, 1, 2)
+
+	spA := fn.AddValue(bA, lir.OpCall, ty.VoidT, 0, "pkg.StepA", root)
+	fn.Value(spA).AddFlags(lir.FlagNoUnwind)
+	fn.SetBlock(bA, lir.BlockPlain, nil, []ssa.BlockID{bB})
+
+	spB := fn.AddValue(bB, lir.OpCall, ty.VoidT, 0, "pkg.StepB", root)
+	fn.Value(spB).AddFlags(lir.FlagNoUnwind)
+	fn.SetBlock(bB, lir.BlockIf, []ssa.ValueID{cont}, []ssa.BlockID{bA, bRet})
+
+	fn.SetBlock(bRet, lir.BlockRet, []ssa.ValueID{root}, nil)
+
+	in := gcshadow.Input{
+		RootInput: liveness.RootInput{
+			GCRoots:    map[ssa.ValueID]bool{root: true},
+			Safepoints: map[ssa.ValueID]bool{spA: true, spB: true},
+		},
+	}
+	if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
+		t.Fatalf("gcshadow.Apply: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	got := cgu.Funcs[0]
+	verifyShadowBalance(t, got, map[string]bool{"pkg.StepA": true, "pkg.StepB": true})
+	if n := countCallSym(got, "runtime.gcPush1"); n != 1 {
+		t.Fatalf("cyclic cross-region CFG emitted %d gcPush1 calls, want 1 (single-region fallback)", n)
+	}
+}

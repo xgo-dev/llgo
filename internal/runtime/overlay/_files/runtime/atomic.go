@@ -224,16 +224,29 @@ func (mu *rtMutex) lockWithM(mp *mState) {
 //go:noinline
 //go:nosplit
 func (mu *rtMutex) lockSlow() {
-	for spin := 0; spin < 40; spin++ {
-		if rtAtomicLoadRelaxed32(&mu.state) == 0 && rtAtomicCas32(&mu.state, 0, 1) {
-			return
-		}
-		rtProcPause()
+	// Adaptive spin matching Go's 3-state futex mutex: on multi-M workloads,
+	// spin actively in short rounds before falling back to Xchg(2)+futexWait.
+	// On single-M (rtMultiM == 0), skip active spinning so we yield immediately.
+	// Once we have slept (or seen a sleeping waiter), keep wait=2 so unlock
+	// always wakes any remaining sleepers.
+	wait := uint32(1)
+	spin := 0
+	if rtMultiM != 0 {
+		spin = 4
 	}
 	for {
+		for i := 0; i < spin; i++ {
+			for rtAtomicLoadRelaxed32(&mu.state) == 0 {
+				if rtAtomicCas32(&mu.state, 0, wait) {
+					return
+				}
+			}
+			rtSpinPause(30)
+		}
 		if rtAtomicXchg32(&mu.state, 2) == 0 {
 			return
 		}
+		wait = 2
 		osFutexWait(&mu.state, 2, -1)
 	}
 }

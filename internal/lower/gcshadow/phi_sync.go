@@ -162,14 +162,41 @@ func isSyncablePlainPred(
 	return true
 }
 
+func isHoistablePreheaderPred(
+	preFn *lir.Func,
+	dt *ssa.DomTree,
+	regionOf []int,
+	in *Input,
+	pred, succ ssa.BlockID,
+) bool {
+	if pred == succ || int(pred) >= len(regionOf) || int(succ) >= len(regionOf) {
+		return false
+	}
+	if regionOf[pred] <= 0 || regionOf[pred] != regionOf[succ] {
+		return false
+	}
+	if dt.Dominates(succ, pred) {
+		return false
+	}
+	if in.HasDefer && pred == in.DeferDrainBlk {
+		return false
+	}
+	pb := preFn.Block(pred)
+	return pb.Kind() == lir.BlockPlain && pb.NumSuccs() == 1 && pb.Succ(0) == succ
+}
+
 // computeShadowSlotsWithColdSyncs runs cross-block shadow-slot dataflow with
-// OpPhi edge translation and plans minimal cold-predecessor slot sync stores on
-// 0-safepoint BlockPlain predecessors (such as single-body coroutine bChildDone
-// blocks) whenever a sibling predecessor already holds the matching Phi value
-// in the same shadow slot.
+// OpPhi edge translation and plans minimal predecessor slot sync stores on
+// BlockPlain predecessors:
+//  1. 0-safepoint cold predecessors (e.g. single-body coroutine bChildDone)
+//     matching a sibling predecessor's OpPhi root slot; and
+//  2. loop preheader predecessors entering a loop header whose back-edge(s)
+//     already hold a loop-invariant root in that slot, hoisting the store out
+//     of the loop body.
 func computeShadowSlotsWithColdSyncs(
 	cgu *lir.CGU,
 	preFn *lir.Func,
+	dt *ssa.DomTree,
 	rpo []ssa.BlockID,
 	reachable []bool,
 	regionOf []int,
@@ -192,10 +219,10 @@ func computeShadowSlotsWithColdSyncs(
 	}
 
 	phiIdx := buildPhiEdgeIndex(cgu, preFn, rpo, plan, logicalBaseSlot, getExtractPaths)
-	hasPhiCandidates := false
+	hasMergeCandidates := false
 	for _, succ := range rpo {
-		if regionOf[succ] > 0 && len(phiIdx.byBlock[succ]) > 0 && preFn.Block(succ).NumPreds() >= 2 {
-			hasPhiCandidates = true
+		if regionOf[succ] > 0 && preFn.Block(succ).NumPreds() >= 2 {
+			hasMergeCandidates = true
 			break
 		}
 	}
@@ -209,17 +236,17 @@ func computeShadowSlotsWithColdSyncs(
 	edgeBuf := make([]shadowSlotState, physSlots)
 
 	for round := range 2 {
-		needOut := round == 0 && hasPhiCandidates
+		needOut := round == 0 && hasMergeCandidates
 		inState, outState, inNSlots = computeShadowSlotInStates(
 			cgu, preFn, rpo, regionOf, regions, in, plan,
 			physSlots, logicalBaseSlot, getExtractPaths, dynamicNSlots, phiIdx, syncs, needOut,
 		)
-		if round == 1 || !hasPhiCandidates {
+		if round == 1 || !hasMergeCandidates {
 			break
 		}
 		added := 0
 		for _, succ := range rpo {
-			if regionOf[succ] <= 0 || len(phiIdx.byBlock[succ]) == 0 {
+			if regionOf[succ] <= 0 {
 				continue
 			}
 			sb := preFn.Block(succ)
@@ -227,6 +254,7 @@ func computeShadowSlotsWithColdSyncs(
 				continue
 			}
 			allPredsInRegion := true
+			hasBackEdge := false
 			for pi := range sb.NumPreds() {
 				p := sb.Pred(pi)
 				if !reachable[p] {
@@ -235,6 +263,9 @@ func computeShadowSlotsWithColdSyncs(
 				if regionOf[p] != regionOf[succ] {
 					allPredsInRegion = false
 					break
+				}
+				if dt.Dominates(succ, p) {
+					hasBackEdge = true
 				}
 			}
 			if !allPredsInRegion {
@@ -304,6 +335,108 @@ func computeShadowSlotsWithColdSyncs(
 						preVal:  c.arg,
 						pathIdx: pe.pathIdx,
 						path:    pe.path,
+					})
+					added++
+				}
+			}
+
+			// Hoist loop-invariant root spills onto outside-loop BlockPlain preheaders
+			// when every back-edge arriving at loop header succ already holds the same
+			// dominating root in pSlot.
+			if !hasBackEdge {
+				continue
+			}
+			for pSlot := range physSlots {
+				if inState[succ][pSlot].kind == slotBound {
+					continue
+				}
+				var want shadowSlotState
+				hasWant := false
+				okHoist := true
+				var hoistPreds []ssa.BlockID
+				seenPred := make(map[ssa.BlockID]bool, sb.NumPreds())
+				for pi := range sb.NumPreds() {
+					pred := sb.Pred(pi)
+					if !reachable[pred] || seenPred[pred] {
+						continue
+					}
+					seenPred[pred] = true
+					if outState[pred] == nil {
+						okHoist = false
+						break
+					}
+					translateSlotsForEdge(preFn, phiIdx, pred, succ, outState[pred], edgeBuf)
+					st := edgeBuf[pSlot]
+					if dt.Dominates(succ, pred) {
+						if st.kind != slotBound {
+							okHoist = false
+							break
+						}
+						if !hasWant {
+							want = st
+							hasWant = true
+						} else if st != want {
+							okHoist = false
+							break
+						}
+					} else if st.kind == slotBound {
+						if !hasWant {
+							want = st
+							hasWant = true
+						} else if st != want {
+							okHoist = false
+							break
+						}
+					} else {
+						if !isHoistablePreheaderPred(preFn, dt, regionOf, in, pred, succ) {
+							okHoist = false
+							break
+						}
+						if usedSlot[pred] != nil && usedSlot[pred][pSlot] {
+							okHoist = false
+							break
+						}
+						hoistPreds = append(hoistPreds, pred)
+					}
+				}
+				if !okHoist || !hasWant || len(hoistPreds) == 0 {
+					continue
+				}
+				defBlk := preFn.ValueBlock(want.preVal)
+				if defBlk == succ || !dt.Dominates(defBlk, succ) || preFn.Value(want.preVal).Op == lir.OpUndef {
+					continue
+				}
+				paths := getExtractPaths(want.preVal)
+				if len(paths) == 0 {
+					paths = directPtrPath
+				}
+				if int(want.pathIdx) >= len(paths) || !extractPathResultIsPhysPtr(cgu, preFn.Value(want.preVal).TypeID, paths[want.pathIdx]) {
+					continue
+				}
+				path := paths[want.pathIdx]
+				allDefDom := true
+				for _, pred := range hoistPreds {
+					if !dt.Dominates(defBlk, pred) {
+						allDefDom = false
+						break
+					}
+				}
+				if !allDefDom {
+					continue
+				}
+				if syncs == nil {
+					syncs = make([][]slotSyncOp, nBlocks)
+				}
+				for _, pred := range hoistPreds {
+					if usedSlot[pred] == nil {
+						usedSlot[pred] = make(map[int32]bool)
+					}
+					usedSlot[pred][pSlot] = true
+					syncs[pred] = append(syncs[pred], slotSyncOp{
+						pSlot:   pSlot,
+						preVal:  want.preVal,
+						pathIdx: want.pathIdx,
+						path:    path,
 					})
 					added++
 				}
