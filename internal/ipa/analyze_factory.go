@@ -15,41 +15,8 @@ func normalizeReceiverType(receiverType string) string {
 	return typ
 }
 
-// parseMethodReceiver extracts the receiver type key and whether it is a
-// pointer receiver from a concrete Go/LLGo method symbol without allocating:
-//   - "(*pkg.T).M" -> (recv="*pkg.T", isPtr=true, ok=true)
-//   - "(pkg.T).M"  -> (recv="pkg.T", isPtr=false, ok=true)
-//   - "pkg.T.M"    -> (recv="pkg.T", isPtr=false, ok=true)
-func parseMethodReceiver(methodSym string) (recv string, isPtr bool, ok bool) {
-	if methodSym == "" {
-		return "", false, false
-	}
-	if methodSym[0] == '(' {
-		end := strings.LastIndex(methodSym, ").")
-		if end <= 1 {
-			return "", false, false
-		}
-		tail := methodSym[end+2:]
-		if tail == "" || strings.ContainsAny(tail, "./()") {
-			return "", false, false
-		}
-		recv = methodSym[1:end]
-		return recv, strings.HasPrefix(recv, "*"), true
-	}
-	lastDot := strings.LastIndexByte(methodSym, '.')
-	if lastDot <= 0 || lastDot+1 >= len(methodSym) {
-		return "", false, false
-	}
-	tail := methodSym[lastDot+1:]
-	if strings.ContainsAny(tail, "./()") {
-		return "", false, false
-	}
-	recv = methodSym[:lastDot]
-	return recv, false, true
-}
-
 func (a *analyzeState) buildFactoryMethods() {
-	if a.opts.PluginHostOpenWorld || len(a.sortedSlotTargets) == 0 {
+	if a.isOpenIfaceWorld() || len(a.sortedSlotTargets) == 0 {
 		return
 	}
 	byRetType := make(map[string][]string)
@@ -105,7 +72,7 @@ func (a *analyzeState) buildFactoryMethods() {
 	promotedByBase := make(map[string][]slotMatch, len(wantedPromotedBase))
 	for _, sl := range sortedSlots {
 		for _, m := range a.sortedSlotTargets[sl] {
-			recv, isPtr, ok := parseMethodReceiver(m)
+			recv, _, isPtr, _, ok := parseMethodSym(m)
 			if !ok {
 				continue
 			}

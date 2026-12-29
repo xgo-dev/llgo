@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"encoding/binary"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -11,6 +13,113 @@ import (
 	"github.com/xgo-dev/llgo/internal/lower/typelayout"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
+
+func (pl *pkgLowerer) internConstIfaceBox(srcT goir.Type, arg goir.Value) (string, bool) {
+	sz := srcT.Size()
+	if sz <= 0 || !arg.Valid() || arg.Type().Size() != sz {
+		return "", false
+	}
+	align := max(srcT.Align(), 1)
+	k := srcT.Kind()
+	var key string
+	var data []byte
+	var relocs []lir.Reloc
+	switch arg.Op() {
+	case goir.OpConstInt:
+		if k < goir.TypeBool || k > goir.TypeUintptr || (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
+			return "", false
+		}
+		bits := uint64(arg.AuxInt())
+		switch sz {
+		case 1:
+			bits &= 0xff
+		case 2:
+			bits &= 0xffff
+		case 4:
+			bits &= 0xffffffff
+		}
+		if bits == 0 {
+			key = "z:" + strconv.FormatInt(sz, 10) + ":" + strconv.FormatInt(align, 10)
+		} else {
+			key = "i:" + strconv.FormatInt(sz, 10) + ":" + strconv.FormatInt(align, 10) + ":" + strconv.FormatUint(bits, 16)
+			data = make([]byte, sz)
+			switch sz {
+			case 1:
+				data[0] = byte(bits)
+			case 2:
+				binary.LittleEndian.PutUint16(data, uint16(bits))
+			case 4:
+				binary.LittleEndian.PutUint32(data, uint32(bits))
+			case 8:
+				binary.LittleEndian.PutUint64(data, bits)
+			}
+		}
+	case goir.OpConstFloat:
+		if !((k == goir.TypeFloat32 && sz == 4) || (k == goir.TypeFloat64 && sz == 8)) {
+			return "", false
+		}
+		bits := uint64(arg.AuxInt())
+		if sz == 4 {
+			bits = uint64(uint32(bits))
+		}
+		if bits == 0 {
+			key = "z:" + strconv.FormatInt(sz, 10) + ":" + strconv.FormatInt(align, 10)
+		} else {
+			key = "f:" + strconv.FormatInt(sz, 10) + ":" + strconv.FormatInt(align, 10) + ":" + strconv.FormatUint(bits, 16)
+			data = make([]byte, sz)
+			if sz == 4 {
+				binary.LittleEndian.PutUint32(data, uint32(bits))
+			} else {
+				binary.LittleEndian.PutUint64(data, bits)
+			}
+		}
+	case goir.OpConstString:
+		ws := pl.tl.wordSize
+		if k != goir.TypeString || sz != 2*ws {
+			return "", false
+		}
+		s := arg.SymName()
+		if len(s) == 0 {
+			key = "z:" + strconv.FormatInt(sz, 10) + ":" + strconv.FormatInt(align, 10)
+		} else {
+			key = "s:" + strconv.FormatInt(align, 10) + ":" + s
+			strSym := pl.internStringLit(s)
+			data = make([]byte, sz)
+			if ws == 8 {
+				binary.LittleEndian.PutUint64(data[8:16], uint64(len(s)))
+			} else {
+				binary.LittleEndian.PutUint32(data[4:8], uint32(len(s)))
+			}
+			relocs = []lir.Reloc{{Offset: 0, Sym: strSym, Kind: lir.RelocAbsPtr}}
+		}
+	case goir.OpConstZero, goir.OpConstNil:
+		if sz > 64 {
+			return "", false
+		}
+		key = "z:" + strconv.FormatInt(sz, 10) + ":" + strconv.FormatInt(align, 10)
+	default:
+		return "", false
+	}
+	if sym, ok := pl.constBoxSyms[key]; ok {
+		return sym, true
+	}
+	if pl.constBoxSyms == nil {
+		pl.constBoxSyms = make(map[string]string)
+	}
+	sym := pl.addGlobal(lir.Global{
+		Sym:         pl.pkg.PkgPath() + ".$cbox." + strconv.Itoa(len(pl.constBoxSyms)),
+		TypeID:      pl.cgu.AddArrayType(pl.tl.i8T, sz),
+		Linkage:     lir.LinkPrivate,
+		Vis:         lir.VisHidden,
+		Const:       true,
+		UnnamedAddr: true,
+		Align:       int32(align),
+		Data:        data,
+		Relocs:      relocs,
+	})
+	pl.constBoxSyms[key] = sym
+	return sym, true
+}
 
 func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 	srcT := fl.pl.pkg.Type(v.AuxType())
@@ -99,7 +208,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 	}
 
 	var dataPtr ssa.ValueID
-	isZeroSized := false
+	isStaticBox := false
 	if v.NumArgs() == 0 {
 		dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 	} else {
@@ -110,7 +219,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 			// reuse static non-nil runtime.gcZeroBase with zero heap allocation,
 			// zero stack box slot, and zero runtime.convT call.
 			dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.gcZeroBase")
-			isZeroSized = true
+			isStaticBox = true
 		} else if isSingleGoPtrKind(argGo.Type()) {
 			dataPtr = argVal
 		} else if goir.IsDirectIface(argGo.Type()) {
@@ -122,6 +231,21 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 			if dataPtr == ssa.NoValue {
 				dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 			}
+		} else if cboxSym, ok := fl.pl.internConstIfaceBox(srcT, argGo); ok {
+			// Compile-time constant concrete value: box into deduplicated
+			// read-only rodata global with zero heap allocation and zero convT.
+			dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, cboxSym)
+			isStaticBox = true
+		} else if v.HasFlag(goir.FlagCrossSuspend) && v.NumArgs() == 2 {
+			boxSlot := fl.getVal(v.ArgID(1))
+			if isLargeAggregate(argGo.Type()) {
+				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, argGo.Type().Size(), "")
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(argGo.Type().Align(), 1), "", boxSlot, argVal, sz)
+			} else if argGo.Type().Size() > 0 {
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(argGo.Type().Align(), 1), "", boxSlot, argVal)
+			}
+			fl.noWBSet[boxSlot] = true
+			dataPtr = boxSlot
 		} else if boxSlot, hasSlot := fl.preBoxSlot[v.ID()]; hasSlot {
 			if isLargeAggregate(argGo.Type()) {
 				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, argGo.Type().Size(), "")
@@ -152,7 +276,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
 	i1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, 0, "", z, tabPtr)
 	i2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, int64(fl.tl.ifaceDataFieldIdx), "", i1, dataPtr)
-	if len(resTypes) > 0 && !isZeroSized {
+	if len(resTypes) > 0 && !isStaticBox {
 		fl.registerGCRoot(i2, resTypes[0].ID())
 	}
 	fl.bindSingleOrTuple(v, i2)
@@ -433,18 +557,24 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 		fl.emitNilCheckPtr(itab, v)
 	}
 	methodIdx := int64(0)
-	if ifcT := v.Arg(0).Type(); ifcT.Kind() == goir.TypeInterface && ifcT.NumMethods() > 1 {
-		want := v.SymName()
-		if paren := strings.IndexByte(want, '('); paren >= 0 {
-			want = want[:paren]
+	nMethods := int64(1)
+	if ifcT := v.Arg(0).Type(); ifcT.Kind() == goir.TypeInterface {
+		if nm := ifcT.NumMethods(); nm > 0 {
+			nMethods = int64(nm)
 		}
-		if dot := strings.LastIndexByte(want, '.'); dot >= 0 {
-			want = want[dot+1:]
-		}
-		for mi := range ifcT.NumMethods() {
-			if ifcT.Method(mi).Name == want {
-				methodIdx = int64(mi)
-				break
+		if ifcT.NumMethods() > 1 {
+			want := v.SymName()
+			if paren := strings.IndexByte(want, '('); paren >= 0 {
+				want = want[:paren]
+			}
+			if dot := strings.LastIndexByte(want, '.'); dot >= 0 {
+				want = want[dot+1:]
+			}
+			for mi := range ifcT.NumMethods() {
+				if ifcT.Method(mi).Name == want {
+					methodIdx = int64(mi)
+					break
+				}
 			}
 		}
 	}
@@ -472,7 +602,49 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 	for i := 1; i < v.NumArgs(); i++ {
 		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
 	}
+	if fl.pl.facts != nil && fl.pl.facts.UsesDynamicIfaceMethod() {
+		fl.emitDynamicIfaceClosureCtx(itab, nMethods, methodIdx)
+	}
 	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, true)
+}
+
+// emitDynamicIfaceClosureCtx propagates the closure context from a dynamic itab
+// into tls.closureCtx right before OpIfaceCall invocation. Emitted only when
+// whole-program IPA reports UsesDynamicIfaceMethod == true.
+func (fl *funcLowerer) emitDynamicIfaceClosureCtx(itab ssa.ValueID, nMethods, methodIdx int64) {
+	funOff := fl.tl.itabFunOffset()
+	flagsOff := 2*fl.tl.wordSize + 4
+	bDyn := fl.lirFn.AddBlock()
+	bCall := fl.lirFn.AddBlock()
+	cZero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i32T, 0, "")
+	if funOff >= flagsOff+4 {
+		flagsPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, flagsOff, "itab.flags", itab)
+		flags := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.i32T, 4, "", flagsPtr)
+		cOne := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i32T, 1, "")
+		masked := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i32T, 0, "", flags, cOne)
+		hasCtx := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", masked, cZero)
+		fl.lirFn.Value(hasCtx).AddFlags(lir.FlagUnlikely)
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{hasCtx}, []ssa.BlockID{bDyn, bCall})
+		ctxSlot := fl.lirFn.AddValue(bDyn, lir.OpFieldPtr, fl.tl.ptrT, funOff+(nMethods+methodIdx)*fl.tl.wordSize, "itab.ctx", itab)
+		ctxPtr := fl.lirFn.AddValue(bDyn, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", ctxSlot)
+		setCtx := fl.lirFn.AddValue(bDyn, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", ctxPtr)
+		fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
+		fl.lirFn.SetBlock(bDyn, lir.BlockPlain, nil, []ssa.BlockID{bCall})
+		fl.curBlk = bCall
+		return
+	}
+	cntAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.rtDynItabCount")
+	cnt := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.i32T, 4, "", cntAddr)
+	hasDyn := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", cnt, cZero)
+	fl.lirFn.Value(hasDyn).AddFlags(lir.FlagUnlikely)
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{hasDyn}, []ssa.BlockID{bDyn, bCall})
+	idxVal := fl.lirFn.AddValue(bDyn, lir.OpConstInt, fl.tl.wordT, methodIdx, "")
+	ctxPtr := fl.lirFn.AddValue(bDyn, lir.OpCall, fl.tl.ptrT, 0, "runtime.rtLookupDynItabCtx", itab, idxVal)
+	fl.lirFn.Value(ctxPtr).AddFlags(lir.FlagNoUnwind)
+	setCtx := fl.lirFn.AddValue(bDyn, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", ctxPtr)
+	fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
+	fl.lirFn.SetBlock(bDyn, lir.BlockPlain, nil, []ssa.BlockID{bCall})
+	fl.curBlk = bCall
 }
 
 func (fl *funcLowerer) lowerDirectIfaceData(v goir.Value, p ssa.ValueID) error {

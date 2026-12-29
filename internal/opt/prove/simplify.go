@@ -485,7 +485,7 @@ func hasSingleReachablePred(fn goir.Func, dt *ssa.DomTree, blk, expectedPred ssa
 }
 
 func isTupleWithTrailingMem(t goir.Type) bool {
-	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory()
+	return goir.IsTupleWithTrailingMem(t)
 }
 
 func rebuildFuncWithoutChecks(
@@ -496,61 +496,17 @@ func rebuildFuncWithoutChecks(
 	replaceTupleData map[ssa.ValueID]ssa.ValueID,
 	addFlags map[ssa.ValueID]goir.ValueFlags,
 ) {
-	rpo := dt.RPO()
-	nOldBlocks := fn.NumBlocks()
-
-	fb := fn.CloneInto(pkg)
-	fb.ResetCFG()
-	fn.CopyInlSites(fb)
-
-	oldToNew := make([]ssa.BlockID, nOldBlocks)
-	for _, oldBid := range rpo {
-		oldToNew[oldBid] = fb.AddBlock()
+	rw := goir.NewCFGRewriter(pkg, fn, dt.RPO())
+	fb := rw.Builder()
+	phiOpts := goir.PhiEmitOpts{
+		ExtraFlags: func(oldID ssa.ValueID) goir.ValueFlags { return addFlags[oldID] },
 	}
 
-	valMap := make(map[ssa.ValueID]ssa.ValueID, fn.NumValues())
-	tupleMap := make(map[ssa.ValueID][]ssa.ValueID)
-
-	type wiredEdge struct{ oldPredIdx int }
-	wiredPreds := make([][]wiredEdge, nOldBlocks)
-	emittedPhis := make([][]ssa.ValueID, nOldBlocks)
-	oldPhis := make([][]ssa.ValueID, nOldBlocks)
-
-	findOldPredIdx := func(oldSrc ssa.BlockID, oldSuccSlot int, oldTgt ssa.BlockID) int {
-		tb := fn.Block(oldTgt)
-		for pi := range tb.NumPreds() {
-			pe := tb.PredEdge(pi)
-			if pe.Block() == oldSrc && pe.Index() == oldSuccSlot {
-				return pi
-			}
-		}
-		return -1
-	}
-
-	for _, oldBid := range rpo {
+	for _, oldBid := range rw.RPO() {
 		ob := fn.Block(oldBid)
-		nb := oldToNew[oldBid]
+		nb := rw.Block(oldBid)
+		_, _, _ = rw.EmitPhisWith(oldBid, phiOpts)
 
-		// 1. Emit OpPhi nodes for oldBid using already-wired forward edges.
-		for vi := range ob.NumValues() {
-			oldID := ob.ValueID(vi)
-			v := fn.Value(oldID)
-			if v.Op() != goir.OpPhi {
-				break
-			}
-			preds := wiredPreds[oldBid]
-			phiArgs := make([]ssa.ValueID, len(preds))
-			for k, wp := range preds {
-				phiArgs[k] = valMap[v.ArgID(wp.oldPredIdx)]
-			}
-			newPhi := fb.AddPhi(nb, v.TypeID(), phiArgs...)
-			fb.Value(newPhi).SetFlags(v.Flags() | addFlags[oldID])
-			valMap[oldID] = newPhi
-			emittedPhis[oldBid] = append(emittedPhis[oldBid], newPhi)
-			oldPhis[oldBid] = append(oldPhis[oldBid], oldID)
-		}
-
-		// 2. Emit non-Phi instructions, omitting eliminated checks and rewiring tokens.
 		for vi := range ob.NumValues() {
 			oldID := ob.ValueID(vi)
 			v := fn.Value(oldID)
@@ -558,129 +514,44 @@ func rebuildFuncWithoutChecks(
 				continue
 			}
 
-			if v.Op() == goir.OpSelectN {
-				if elems, ok := tupleMap[v.ArgID(0)]; ok {
-					valMap[oldID] = elems[int(v.AuxInt())]
-					continue
-				}
+			if elem, ok := rw.ResolveSelectN(v); ok {
+				rw.MapValue(oldID, elem)
+				continue
 			}
 
 			if eliminate[oldID] {
 				if v.IsMemory() {
-					valMap[oldID] = valMap[v.MemoryArg()]
-				} else if isTupleWithTrailingMem(v.Type()) {
+					rw.MapValue(oldID, rw.Lookup(v.MemoryArg()))
+				} else if goir.IsTupleWithTrailingMem(v.Type()) {
 					// Tuple-returning check/load (e.g. (val, mem)): forward replacement or arg0 and incoming mem.
 					elems := make([]ssa.ValueID, v.Type().NumTupleElems())
 					if repl, ok := replaceTupleData[oldID]; ok {
-						elems[0] = valMap[repl]
+						elems[0] = rw.Lookup(repl)
 					} else {
 						for ri := range len(elems) - 1 {
 							if ri < v.NumArgs() {
-								elems[ri] = valMap[v.ArgID(ri)]
+								elems[ri] = rw.Lookup(v.ArgID(ri))
 							}
 						}
 					}
-					elems[len(elems)-1] = valMap[v.MemoryArg()]
-					tupleMap[oldID] = elems
+					elems[len(elems)-1] = rw.Lookup(v.MemoryArg())
+					rw.MapTuple(oldID, elems)
 				} else if repl, ok := replaceTupleData[oldID]; ok {
-					valMap[oldID] = valMap[repl]
+					rw.MapValue(oldID, rw.Lookup(repl))
 				} else if v.NumArgs() > 0 {
-					valMap[oldID] = valMap[v.ArgID(0)]
+					rw.MapValue(oldID, rw.Lookup(v.ArgID(0)))
 				}
 				continue
 			}
 
-			flags := v.Flags() | addFlags[oldID]
-			switch v.Op() {
-			case goir.OpInitMem:
-				valMap[oldID] = fb.InitMem()
-			case goir.OpParam:
-				valMap[oldID] = fb.Param(int(v.AuxInt()))
-			case goir.OpConstInt:
-				id := fb.AddConstInt(nb, v.TypeID(), v.AuxInt())
-				fb.Value(id).SetFlags(flags)
-				valMap[oldID] = id
-			case goir.OpConstNil:
-				id := fb.AddConstNil(nb, v.TypeID())
-				fb.Value(id).SetFlags(flags)
-				valMap[oldID] = id
-			case goir.OpConstString:
-				id := fb.AddConstString(nb, v.TypeID(), v.SymName())
-				fb.Value(id).SetFlags(flags)
-				valMap[oldID] = id
-			case goir.OpUndef:
-				id := fb.AddUndef(nb, v.TypeID())
-				fb.Value(id).SetFlags(flags)
-				valMap[oldID] = id
-			default:
-				args := make([]ssa.ValueID, v.NumArgs())
-				for ai := range v.NumArgs() {
-					args[ai] = valMap[v.ArgID(ai)]
-				}
-				memArg := ssa.NoValue
-				if !v.IsPure() {
-					memArg = valMap[v.MemoryArg()]
-				}
-				auxSym := goir.SymID(0)
-				if v.Op().UsesAuxSym() {
-					auxSym = v.AuxSym()
-				}
-				auxType := goir.TypeID(0)
-				if v.Op().UsesAuxType() {
-					auxType = v.AuxType()
-				}
-				nv := fb.Block(nb).AddOp(v.Op(), v.TypeID(), memArg, v.AuxInt(), auxSym, auxType, args...)
-				nv.SetFlags(flags)
-				nv.SetLoc(v.Loc())
-				nv.SetInlSite(v.InlSite())
-				valMap[oldID] = nv.ID()
+			newID := rw.CloneValue(nb, v)
+			if fl := addFlags[oldID]; fl != 0 && v.Op() != goir.OpInitMem && v.Op() != goir.OpParam {
+				fb.Value(newID).AddFlags(fl)
 			}
 		}
 
-		// 3. Wire block terminator.
-		nSuccs := ob.NumSuccs()
-		targets := make([]ssa.BlockID, nSuccs)
-		for si := range nSuccs {
-			targets[si] = oldToNew[ob.Succ(si)]
-		}
-		controls := make([]ssa.ValueID, ob.NumControls())
-		for ci := range ob.NumControls() {
-			controls[ci] = valMap[ob.Control(ci)]
-		}
-		var cases []int64
-		if ob.NumSwitchCases() > 0 {
-			cases = make([]int64, ob.NumSwitchCases())
-			for ci := range ob.NumSwitchCases() {
-				cases[ci] = ob.SwitchCase(ci)
-			}
-		}
-		spec := goir.BlockSpec{
-			Kind:     ob.Kind(),
-			Controls: controls,
-			Targets:  targets,
-			Cases:    cases,
-		}
-		for si := range nSuccs {
-			tgtOld := ob.Succ(si)
-			oldPredIdx := findOldPredIdx(oldBid, si, tgtOld)
-			wiredPreds[tgtOld] = append(wiredPreds[tgtOld], wiredEdge{oldPredIdx: oldPredIdx})
-			if len(emittedPhis[tgtOld]) > 0 {
-				incomings := make([]goir.PhiIncoming, len(emittedPhis[tgtOld]))
-				for pi, newPhi := range emittedPhis[tgtOld] {
-					oldPhi := fn.Value(oldPhis[tgtOld][pi])
-					incomings[pi] = goir.PhiIncoming{
-						Phi:   newPhi,
-						Value: valMap[oldPhi.ArgID(oldPredIdx)],
-					}
-				}
-				spec = spec.WithEdgePhis(si, incomings...)
-			}
-		}
-		fb.SetBlock(nb, spec)
-		fb.SetBlockLoc(nb, ob.TermLoc(), ob.TermInlSite())
+		rw.WireTerminator(oldBid, nb)
 	}
 
-	fn.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[id] })
-	fn.RemapVars(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[id] })
-	pkg.ReplaceFunc(fb)
+	rw.Finish(pkg, nil, "")
 }

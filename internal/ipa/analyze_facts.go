@@ -209,9 +209,10 @@ func meetEscape(a, b EscapeSummary) EscapeSummary {
 }
 
 func (a *analyzeState) buildIfaceSlots() {
-	if a.opts.PluginHostOpenWorld {
-		// Open-world plugin hosts forbid unconditional monomorphic/bimorphic
-		// devirtualization and closed-world interface escape specialization.
+	if a.isOpenIfaceWorld() {
+		// Open-world plugin hosts and dynamic interface method registrations
+		// forbid unconditional monomorphic/bimorphic devirtualization and
+		// closed-world interface escape specialization.
 		return
 	}
 	slotSet := make(map[string]struct{}, len(a.sortedSlotTargets)+len(a.slotHasEmbeddedDeleg)+len(a.slotCalled))

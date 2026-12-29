@@ -236,12 +236,12 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 	// and deferred functions can allocate and trigger GC before recover() returns;
 	// if no GC roots are live across the invoke, Stage 6.4's liveness planner allocates
 	// zero shadow slots and elides the shadow frame.
-	if fl.hasDefer && !fl.lirFn.Value(callID).HasFlag(lir.FlagNoUnwind) {
+	if (fl.hasDefer || fl.ownsDStackFrame) && !fl.lirFn.Value(callID).HasFlag(lir.FlagNoUnwind) {
 		if !safepoint {
 			fl.markSafepoint(callID, keepAlives)
 		}
 		bNorm := fl.lirFn.AddBlock()
-		bLPad := fl.getSharedDeferLPad()
+		bLPad := fl.getUnwindLPad()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})
 		fl.curBlk = bNorm
 	}
@@ -259,6 +259,9 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		tls := fl.emitTLSLoad(fl.curBlk)
 		fl.bindSingleOrTuple(v, tls)
 		return nil
+	}
+	if handled, err := fl.tryLowerDStackCall(v); handled || err != nil {
+		return err
 	}
 	if sym == "runtime.memclrNoHeapPointers" && v.NumArgs() == 2 && fl.goFn.Sym() != "runtime.memclrNoHeapPointers" {
 		ptr := fl.getVal(v.ArgID(0))
@@ -467,10 +470,17 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		return nil
 	}
 	fnAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, v.SymName())
+	fl.lirFn.Value(fnAddr).AddFlags(lir.FlagFuncSym)
+	nCaps := v.NumArgs()
+	dstackSlot := ssa.NoValue
+	if v.HasFlag(goir.FlagCrossSuspend) && nCaps >= 2 {
+		dstackSlot = fl.getVal(v.ArgID(nCaps - 1))
+		nCaps--
+	}
 	// Compute exact closure funcval layout: { codePtr @ 0, env fields @ alignUp(wordSize, envAlign)... }.
 	envAlign := int64(1)
 	hasPtrs := false
-	for i := range v.NumArgs() {
+	for i := range nCaps {
 		ft := v.Arg(i).Type()
 		if ft.HasPointers() {
 			hasPtrs = true
@@ -480,8 +490,8 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		}
 	}
 	off := alignUp(fl.tl.wordSize, envAlign)
-	fieldOffs := make([]int64, v.NumArgs())
-	for i := range v.NumArgs() {
+	fieldOffs := make([]int64, nCaps)
+	for i := range nCaps {
 		ft := v.Arg(i).Type()
 		off = alignUp(off, max(ft.Align(), 1))
 		fieldOffs[i] = off
@@ -489,7 +499,11 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 	}
 	totalSz := alignUp(off, max(fl.tl.wordSize, envAlign))
 	var clo ssa.ValueID
-	if slot, ok := fl.preAllocSlot[v.ID()]; ok {
+	if dstackSlot != ssa.NoValue {
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", dstackSlot, fnAddr)
+		fl.noWBSet[dstackSlot] = true
+		clo = dstackSlot
+	} else if slot, ok := fl.preAllocSlot[v.ID()]; ok {
 		// Non-escaping closure: allocate funcval directly on the stack.
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", slot, fnAddr)
 		clo = slot
@@ -516,7 +530,7 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		maxPtrEnd     int64
 	)
 	if freshHeapClo {
-		for i := range v.NumArgs() {
+		for i := range nCaps {
 			argGo := v.Arg(i)
 			ft := argGo.Type()
 			if ft.Size() == 0 || !ft.HasPointers() || fl.isStaticNonHeapGoIRValue(argGo, nil) {
@@ -547,7 +561,7 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		}
 	}
 	coalesceRange := freshHeapClo && (heapCapCount >= 2 || (heapCapCount == 1 && !heapCapSingle))
-	for i := range v.NumArgs() {
+	for i := range nCaps {
 		argGo := v.Arg(i)
 		argVal := fl.getVal(v.ArgID(i))
 		ft := argGo.Type()
@@ -655,7 +669,9 @@ func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
 		args = append(args, fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), t)))
 	}
 	if v.Op() == goir.OpGoSpawn {
-		args = append(args, fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, v.SymName()))
+		fnAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, v.SymName())
+		fl.lirFn.Value(fnAddr).AddFlags(lir.FlagFuncSym)
+		args = append(args, fnAddr)
 	}
 	if v.Op() == goir.OpChanMake && v.NumArgs() >= 1 {
 		args = append(args, fl.coerceMakeSizeToWord(v.Arg(0), fl.getVal(v.ArgID(0)), -1))

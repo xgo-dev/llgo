@@ -463,14 +463,6 @@ func (r *AttrReport) Format(pkgFilter map[string]bool, verbose bool) string {
 	return b.String()
 }
 
-type attrTraceKind uint8
-
-const (
-	attrTraceAlloc attrTraceKind = iota + 1
-	attrTraceSafepoint
-	attrTracePanic
-)
-
 type attrProvenance struct {
 	reason map[string]string
 	next   map[string]string
@@ -501,190 +493,99 @@ type attrTraceSet struct {
 	panic     *attrProvenance
 }
 
+func formatAttrReason(tag, detail string) string {
+	if detail == "" {
+		return tag
+	}
+	return tag + " " + detail
+}
+
+// recordAttrProvenance computes shortest-path provenance for MayAlloc,
+// MaySafepoint, and MayPanic in a single pass over the shared safepoint graph.
 func (a *analyzeState) recordAttrProvenance(
 	reachFuncs []funcRecord,
 	funcID map[string]int,
 	calledSlots []string,
+	slotID map[string]int,
+	slotDelegIDs [][]int,
 	funcSigIdx closedFuncSigIndex,
+	sigIdxByKey map[string]int,
 ) {
-	a.attrTrace.alloc = a.traceSafepointFamily(reachFuncs, funcID, calledSlots, funcSigIdx, attrTraceAlloc)
-	a.attrTrace.safepoint = a.traceSafepointFamily(reachFuncs, funcID, calledSlots, funcSigIdx, attrTraceSafepoint)
-	a.attrTrace.panic = a.traceSafepointFamily(reachFuncs, funcID, calledSlots, funcSigIdx, attrTracePanic)
-}
+	slotBase := len(reachFuncs)
+	sigBase := slotBase + len(calledSlots)
+	total := sigBase + len(funcSigIdx.sigs)
 
-// traceSafepointFamily computes exact shortest-path provenance for MayAlloc,
-// MaySafepoint, or MayPanic over the same call/slot/indirect graph used by
-// solveSafepointAndPanic.
-func (a *analyzeState) traceSafepointFamily(
-	reachFuncs []funcRecord,
-	funcID map[string]int,
-	calledSlots []string,
-	funcSigIdx closedFuncSigIndex,
-	kind attrTraceKind,
-) *attrProvenance {
-	facts := a.pf
-
-	prov := &attrProvenance{
-		reason: make(map[string]string),
-		next:   make(map[string]string),
+	type traceEdge struct {
+		parent int32
+		tag    string
+		detail string
 	}
-	type revEdge struct {
-		parent string
-		label  string
-	}
-	rev := make(map[string][]revEdge)
-	var queue []string
-	seed := func(node, why string) {
-		if _, ok := prov.reason[node]; !ok {
-			prov.reason[node] = why
-			queue = append(queue, node)
-		}
+	rev := make([][]traceEdge, total)
+	traceBits := [3]uint8{spBitAlloc, spBitSafepoint, spBitPanic}
+	var seedReason [3][]string
+	var queues [3][]int
+	for k := range 3 {
+		seedReason[k] = make([]string, total)
 	}
 
-	// Seed interface slots & record reverse edges.
-	for _, sl := range calledSlots {
-		snode := "slot:" + sl
-		targets := a.sortedSlotTargets[sl]
-		if a.slotHasEmbeddedDeleg[sl] {
-			seed(snode, "embedded interface delegation")
-		} else if len(targets) == 0 {
-			seed(snode, "no closed-world concrete target")
-		}
-		for _, tgt := range targets {
-			if _, ok := funcID[tgt]; ok {
-				rev["fn:"+tgt] = append(rev["fn:"+tgt], revEdge{parent: snode, label: "impl " + tgt})
-			} else {
-				seed(snode, "unresolved impl "+tgt)
-			}
-		}
-		for emb := range a.slotDelegations[sl] {
-			rev["slot:"+emb] = append(rev["slot:"+emb], revEdge{parent: snode, label: "delegates to " + emb})
-		}
-	}
-
-	// Seed indirect signatures & record reverse edges.
-	for _, sk := range funcSigIdx.sigs {
-		gnode := "sig:" + sk
-		if kind == attrTraceSafepoint {
-			seed(gnode, "indirect function call")
-		} else if funcSigIdx.unknown[sk] {
-			seed(gnode, "open indirect signature")
-		} else {
-			for _, tid := range funcSigIdx.targets[sk] {
-				tgt := reachFuncs[tid].fs.Sym
-				rev["fn:"+tgt] = append(rev["fn:"+tgt], revEdge{parent: gnode, label: "target " + tgt})
-			}
-		}
-	}
-
-	// Seed direct local causes & record function reverse edges.
-	for _, rec := range reachFuncs {
-		fs := rec.fs
-		fnode := "fn:" + fs.Sym
-		if isPureStdIntrinsic(fs.Sym) {
-			continue
-		}
-		if fs.IsDecl && isArchSIMDIntrinsic(fs.Sym) {
-			if kind == attrTracePanic && isArchSIMDMayPanic(fs.Sym) {
-				seed(fnode, "SIMD intrinsic trap")
-			}
-			continue
-		}
-		isShared := a.effectiveSharedStd[rec.pkgPath]
-		s := a.pkgByPath[rec.pkgPath]
-		switch kind {
-		case attrTraceAlloc:
-			if fs.LocalAlloc {
-				seed(fnode, "local heap allocation")
-			}
-		case attrTraceSafepoint:
-			if fs.LocalSafepoint {
-				seed(fnode, "local GC safepoint")
-			} else if fs.LocalSuspend {
-				seed(fnode, "local suspend point")
-			} else if facts.loopPreemptActive && !fs.IsDecl && fs.HasLoop &&
-				!fs.SuppressLoopPreempt && !a.pkgSuppressLoopPreempt[rec.pkgPath] {
-				seed(fnode, "loop preemption poll")
-			}
-		case attrTracePanic:
-			if fs.LocalMayPanic {
-				seed(fnode, "local panic/trap/check")
-			} else if s == nil || s.Reach == nil {
-				seed(fnode, "missing package reach summary")
-			}
-		}
-		if fs.HasIndirectCall {
-			seed(fnode, "unresolved indirect call")
-		} else if fs.ParamCallMask != 0 {
-			seed(fnode, "calls callback parameter")
-		} else if len(fs.ParamIfaceCalls) > 0 {
-			seed(fnode, "calls interface parameter")
-		} else if len(fs.FactoryClosureCalls) > 0 || fs.FactoryOwnerParamMask != 0 {
-			seed(fnode, "calls factory closure")
-		} else if len(fs.GlobalFuncCalls) > 0 {
-			seed(fnode, "calls mutable global func")
-		}
-
-		for _, c := range fs.DirectCalls {
-			if c == "" || isPureStdIntrinsic(c) {
-				continue
-			}
-			if goir.IsNoReturnTrapSym(c) {
-				if kind == attrTraceSafepoint {
-					seed(fnode, "trap call "+c)
-				} else if kind == attrTracePanic && goir.IsDirectPanicTrapSym(c) {
-					seed(fnode, "direct panic trap "+c)
+	a.walkSafepointGraph(
+		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey,
+		func(nid int, bits uint8, tag, detail string) {
+			for k, mask := range traceBits {
+				if bits&mask != 0 && seedReason[k][nid] == "" {
+					seedReason[k][nid] = formatAttrReason(tag, detail)
+					queues[k] = append(queues[k], nid)
 				}
-				continue
 			}
-			if _, ok := funcID[c]; ok {
-				rev["fn:"+c] = append(rev["fn:"+c], revEdge{parent: fnode, label: "calls " + c})
-			} else if isArchSIMDIntrinsic(c) {
-				if kind == attrTracePanic && isArchSIMDMayPanic(c) {
-					seed(fnode, "SIMD intrinsic trap "+c)
-				}
-			} else {
-				seed(fnode, "unresolved call "+c)
-			}
+		},
+		func(src, dst int, tag, detail string) {
+			rev[src] = append(rev[src], traceEdge{parent: int32(dst), tag: tag, detail: detail})
+		},
+	)
+
+	nodeName := func(nid int) string {
+		if nid < slotBase {
+			return "fn:" + reachFuncs[nid].fs.Sym
 		}
-		for _, sl := range fs.IfaceCallSlots {
-			if sl == "" {
-				continue
-			}
-			if a.opts.PluginHostOpenWorld || isShared {
-				seed(fnode, "open-world iface call "+sl)
-			} else {
-				rev["slot:"+sl] = append(rev["slot:"+sl], revEdge{parent: fnode, label: "iface call " + sl})
-			}
+		if nid < sigBase {
+			return "slot:" + calledSlots[nid-slotBase]
 		}
-		for _, sk := range fs.IndirectCallSigs {
-			if sk == "" {
-				continue
-			}
-			if isNonSuspendingRuntimeSig(fs.Sym, rec.pkgPath, sk) {
-				if kind != attrTraceAlloc {
-					seed(fnode, "runtime indirect hook "+sk)
-				}
-				continue
-			}
-			if !funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
-				seed(fnode, "open indirect call "+sk)
-			} else {
-				rev["sig:"+sk] = append(rev["sig:"+sk], revEdge{parent: fnode, label: "indirect call " + sk})
-			}
-		}
+		return "sig:" + funcSigIdx.sigs[nid-sigBase]
 	}
 
-	// Shortest-path BFS from local seeds outward to callers.
-	for head := 0; head < len(queue); head++ {
-		cur := queue[head]
-		for _, e := range rev[cur] {
-			if _, ok := prov.reason[e.parent]; !ok {
-				prov.reason[e.parent] = e.label
-				prov.next[e.parent] = cur
-				queue = append(queue, e.parent)
+	buildProv := func(k int) *attrProvenance {
+		reasons := seedReason[k]
+		nextID := make([]int32, total)
+		for i := range nextID {
+			nextID[i] = -1
+		}
+		q := queues[k]
+		for head := 0; head < len(q); head++ {
+			cur := q[head]
+			for _, e := range rev[cur] {
+				p := int(e.parent)
+				if reasons[p] == "" {
+					reasons[p] = formatAttrReason(e.tag, e.detail)
+					nextID[p] = int32(cur)
+					q = append(q, p)
+				}
 			}
 		}
+		prov := &attrProvenance{
+			reason: make(map[string]string, len(q)),
+			next:   make(map[string]string, len(q)),
+		}
+		for _, id := range q {
+			name := nodeName(id)
+			prov.reason[name] = reasons[id]
+			if nextID[id] >= 0 {
+				prov.next[name] = nodeName(int(nextID[id]))
+			}
+		}
+		return prov
 	}
-	return prov
+
+	a.attrTrace.alloc = buildProv(0)
+	a.attrTrace.safepoint = buildProv(1)
+	a.attrTrace.panic = buildProv(2)
 }

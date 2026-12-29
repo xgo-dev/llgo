@@ -1,7 +1,6 @@
 package coro
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -194,112 +193,6 @@ func countPostSuspendInsts(fn goir.Func, sites []siteInfo, sitesByBlock map[ssa.
 	return count
 }
 
-func buildSingleBodyGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
-	nSites := len(plan.sites)
-	var nodes []*resumeNode
-	addNode := func(n *resumeNode) int {
-		n.id = len(nodes)
-		nodes = append(nodes, n)
-		return n.id
-	}
-
-	entryID := addNode(&resumeNode{kind: rnEntry, endSiteIdx: -1})
-	dispatchID := addNode(&resumeNode{kind: rnDispatch, endSiteIdx: -1})
-	defaultID := -1
-	if nSites > 1 {
-		defaultID = addNode(&resumeNode{kind: rnDefault, endSiteIdx: -1})
-	}
-
-	childDoneIDs := make([]int, nSites)
-	for si := range nSites {
-		childDoneIDs[si] = addNode(&resumeNode{kind: rnChildDone, siteIdx: si, endSiteIdx: -1})
-	}
-
-	segNodeMap := make(map[segKey]int)
-	var segQueue []int
-	getOrAddSeg := func(origB ssa.BlockID, segIdx int) int {
-		k := segKey{origB: origB, segIdx: segIdx}
-		if id, ok := segNodeMap[k]; ok {
-			return id
-		}
-		ob := fn.Block(origB)
-		blockSites := plan.sitesByBlock[origB]
-		nBlockSites := len(blockSites)
-
-		startPos := 0
-		if segIdx > 0 {
-			startPos = plan.sites[blockSites[segIdx-1]].splitEndPos + 1
-		}
-		endPos := ob.NumValues() - 1
-		endSiteIdx := -1
-		if segIdx < nBlockSites {
-			endSiteIdx = blockSites[segIdx]
-			endPos = plan.sites[endSiteIdx].splitEndPos
-		}
-
-		id := addNode(&resumeNode{
-			kind:       rnSeg,
-			origB:      origB,
-			segIdx:     segIdx,
-			startPos:   startPos,
-			endPos:     endPos,
-			endSiteIdx: endSiteIdx,
-		})
-		segNodeMap[k] = id
-		segQueue = append(segQueue, id)
-		return id
-	}
-
-	link := func(from, to, origPredIdx int) {
-		succSlot := len(nodes[from].succs)
-		predSlot := len(nodes[to].preds)
-		nodes[from].succs = append(nodes[from].succs, resumeEdge{to: to, slot: predSlot, origPredIdx: origPredIdx})
-		nodes[to].preds = append(nodes[to].preds, resumeEdge{to: from, slot: succSlot, origPredIdx: origPredIdx})
-	}
-
-	entrySegID := getOrAddSeg(0, 0)
-	link(entryID, dispatchID, -1)
-	link(entryID, entrySegID, -1)
-
-	if defaultID >= 0 {
-		link(dispatchID, defaultID, -1)
-	}
-	for si := range nSites {
-		link(dispatchID, childDoneIDs[si], -1)
-
-		s := &plan.sites[si]
-		posInBlock := slices.Index(plan.sitesByBlock[s.block], si)
-		contID := getOrAddSeg(s.block, posInBlock+1)
-		link(childDoneIDs[si], contID, -1)
-	}
-
-	for head := 0; head < len(segQueue); head++ {
-		nid := segQueue[head]
-		n := nodes[nid]
-		if n.endSiteIdx >= 0 {
-			nextSeg := getOrAddSeg(n.origB, n.segIdx+1)
-			link(nid, nextSeg, -1)
-			continue
-		}
-		ob := fn.Block(n.origB)
-		for edgeIdx := range ob.NumSuccs() {
-			se := ob.SuccEdge(edgeIdx)
-			tgtSeg := getOrAddSeg(se.Block(), 0)
-			link(nid, tgtSeg, se.Index())
-		}
-	}
-
-	return &resumeGraph{
-		nodes:        nodes,
-		entryID:      entryID,
-		entrySegID:   entrySegID,
-		dispatchID:   dispatchID,
-		defaultID:    defaultID,
-		childDoneIDs: childDoneIDs,
-		rpoNodes:     computeAbstractRPO(nodes, entryID),
-	}
-}
-
 // lowerSingleBodyFunc lowers a suspending function into ONE shared body on
 // pkg.F (preserving the exact Go signature, zero sync-path allocations, and
 // exact sync-path stack depth) plus a tiny package-private pkg.F$resume
@@ -316,7 +209,7 @@ func lowerSingleBodyFunc(
 	fl := plan.layout
 	nSites := len(plan.sites)
 
-	g := buildSingleBodyGraph(fn, plan)
+	g := buildResumeGraph(fn, plan, true)
 	ssaPlan, err := planResumeSSAImpl(fn, plan, g, true)
 	if err != nil {
 		return err
@@ -407,77 +300,10 @@ func lowerSingleBodyFunc(
 		mCur = mSt.ID()
 	}
 
-	if plan.deferUnwindSym != "" && plan.deferStateVal != ssa.NoValue {
-		if stSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
-			stTID := fn.Value(plan.deferStateVal).TypeID()
-			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID, baseOccupied)
-			var stVal ssa.ValueID
-			if plan.deferStateInline {
-				stVal = fb.Block(bDisp).AddOp(goir.OpFieldAddr, stTID, ssa.NoValue, int64(4+stSlot), 0, 0, inFramePtr).ID()
-			} else {
-				stVal, mCur = emitLoadSlot(h, fb, bDisp, mCur, inFramePtr, stSlot, slotTIDs[stSlot], stTID, plan.slotCast[stSlot])
-			}
-			_, mPush := fb.Block(bDisp).AddMemOp(goir.OpDeferPush, mCur, 0, symResUnwind, 0, nil, tlsRaw, inFrameRaw, stVal)
-			mCur = mPush.ID()
-		}
-	}
-
-	// Allocate transient retSlot(s) inside bDisp so the sync fast path executes
-	// zero retSlot memset instructions.
-	siteRetSlotPtr, siteRetSlotType, siteRetSlotAllocType, mAfterSlots := allocResumeRetSlots(work, fb, bDisp, mCur, plan, h)
-	mCur = mAfterSlots
-
-	var stateVal ssa.ValueID
-	if nSites > 1 {
-		stateRes, mStateLoad := fb.Block(bDisp).AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
-		stateVal = stateRes[0].ID()
-		mCur = mStateLoad.ID()
-	}
-	if g.defaultID >= 0 {
-		fb.SetBlock(g.nodes[g.defaultID].fbBlock, goir.Unreachable())
-	}
-
-	bDrive, retSlotArg := emitRetSlotPreDriveSwitch(fb, bDisp, g, fl, stateVal, siteRetSlotPtr, h)
-	bd := fb.Block(bDrive)
-	childRes, mChildLoad := bd.AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.uptrTID}, childField)
-	childVal := childRes[0].ID()
-	childHdr := bd.AddOp(goir.OpConvert, h.hdrPtrTID, ssa.NoValue, 0, 0, h.hdrPtrTID, childVal)
-	childResumePtr := bd.AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, childHdr.ID())
-	childPCRes, mPCLoad := bd.AddMemOp(goir.OpLoad, mChildLoad.ID(), 0, 0, 0, []goir.TypeID{h.uintptrTID}, childResumePtr.ID())
-	childResumeFn := bd.AddOp(goir.OpConvert, h.resumeSigTID, ssa.NoValue, 0, 0, h.resumeSigTID, childPCRes[0].ID())
-
-	statusRes, mInv := bd.AddMemOp(goir.OpCallIndirect, mPCLoad.ID(), 0, 0, 0, []goir.TypeID{h.i32TID},
-		childResumeFn.ID(), tlsRaw, childVal, retSlotArg)
-	statusRes[0].Arg(0).AddFlags(goir.FlagDirectCall)
-	cDone := fb.AddConstInt(bDrive, h.i32TID, int64(CoroDone))
-	isResusp := bd.AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, statusRes[0].ID(), cDone).ID()
-
-	bResusp := fb.AddBlock()
-	bDoneCommon := fb.AddBlock()
-	fb.SetBlock(bDrive, goir.If(isResusp, bResusp, bDoneCommon))
-
-	// Child re-suspended (status != 0): inFramePtr.Child remains non-nil, so
-	// returning undef immediately signals CoroSuspended to F$resume.
-	emitUndefRet(fb, bResusp, fn.Sig())
-
-	// Holder-Unlinks-Before-Free: store inFramePtr.Child = nil FIRST, free SECOND.
-	nilChild := fb.AddConstNil(bDoneCommon, h.uptrTID)
-	_, mUnlink := fb.Block(bDoneCommon).AddMemOp(goir.OpStore, mInv.ID(), 0, 0, 0, nil, childField, nilChild)
-	_, mFree := fb.Block(bDoneCommon).AddCall(mUnlink.ID(), h.symCoroFreeFrame, nil, childVal)
-	mDispatch := mFree.ID()
-
-	if nSites == 1 {
-		fb.SetBlock(bDoneCommon, goir.Plain(g.nodes[g.childDoneIDs[0]].fbBlock))
-	} else {
-		swCases := make([]goir.SwitchCase, nSites)
-		for si := range nSites {
-			swCases[si] = goir.SwitchCase{
-				Value:  int64(fl.Sites[si].StateID),
-				Target: g.nodes[g.childDoneIDs[si]].fbBlock,
-			}
-		}
-		fb.SetBlock(bDoneCommon, goir.Switch(stateVal, g.nodes[g.defaultID].fbBlock, swCases...))
-	}
+	mCur = emitDeferUnwindPush(work, fn, plan, h, fb, bDisp, mCur, tlsRaw, inFrameRaw, inFramePtr, slotTIDs, baseOccupied)
+	siteRetSlotPtr, siteRetSlotType, siteRetSlotAllocType, mDispatch := emitHoistedChildDrive(
+		work, fn, plan, h, fb, g, bDisp, mCur, tlsRaw, childField, stateField, true,
+	)
 
 	nodeReachesSafepoint := computeResumeSafepointReach(fn, g)
 	symResume := h.internSym(fl.resumeSym)
@@ -681,31 +507,11 @@ func buildSingleBodyResumeTrampoline(
 	if nRes == 0 {
 		fb.SetBlock(bDone, goir.Ret(fb.AddConstInt(bDone, h.i32TID, int64(CoroDone))))
 	} else {
-		nilRet := fb.AddConstNil(bDone, h.uptrTID)
-		hasOut := fb.Block(bDone).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, pRetOut, nilRet).ID()
-		bStore := fb.AddBlock()
-		bRetDone := fb.AddBlock()
-		fb.SetBlock(bDone, goir.If(hasOut, bStore, bRetDone))
-
-		bs := fb.Block(bStore)
-		mSt := mChildLoad.ID()
-		if nRes == 1 {
-			rPtrTID := h.ptrTo(resTypes[0])
-			typedOut := bs.AddOp(goir.OpConvert, rPtrTID, ssa.NoValue, 0, 0, rPtrTID, pRetOut).ID()
-			_, mNext := bs.AddMemOp(goir.OpStore, mSt, 0, 0, 0, nil, typedOut, callRes[0].ID())
-			mSt = mNext.ID()
-		} else {
-			stTID := h.multiRetStructType(resTypes)
-			stPtrTID := h.ptrTo(stTID)
-			typedOut := bs.AddOp(goir.OpConvert, stPtrTID, ssa.NoValue, 0, 0, stPtrTID, pRetOut).ID()
-			for i := range nRes {
-				fPtr := bs.AddOp(goir.OpFieldAddr, h.ptrTo(resTypes[i]), ssa.NoValue, int64(i), 0, 0, typedOut).ID()
-				_, mNext := bs.AddMemOp(goir.OpStore, mSt, 0, 0, 0, nil, fPtr, callRes[i].ID())
-				mSt = mNext.ID()
-			}
+		rets := make([]ssa.ValueID, nRes)
+		for i := range nRes {
+			rets[i] = callRes[i].ID()
 		}
-		fb.SetBlock(bStore, goir.Plain(bRetDone))
-		fb.SetBlock(bRetDone, goir.Ret(fb.AddConstInt(bRetDone, h.i32TID, int64(CoroDone))))
+		emitStoreRetOutAndDone(fb, bDone, mChildLoad.ID(), pRetOut, sig, rets, h)
 	}
 
 	work.AddFunc(fb)

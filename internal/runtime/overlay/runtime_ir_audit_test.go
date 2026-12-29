@@ -328,15 +328,17 @@ func auditGate4ColdPathNoInline(t *testing.T, label string, idx *rtASTIndex, cgu
 func auditGate5ResumeAllowlistLIR(t *testing.T, label string, cgu *lir.CGU) {
 	t.Helper()
 	allowed := map[string]bool{
-		"runtime.gcFinalizerLoop$resume":       true,
-		"runtime.gcInvokeFinalizer$resume":     true,
-		"runtime.reflectcall$resume":           true,
-		"runtime.rtReflectCallDispatch$resume": true,
-		"internal/synctest.Run$resume":         true,
-		"internal/synctest.inBubble$resume":    true,
-		"reflect.chanrecv$resume":              true,
-		"reflect.chansend0$resume":             true,
-		"reflect.rselect$resume":               true,
+		"runtime.gcFinalizerLoop$resume":             true,
+		"runtime.gcInvokeFinalizer$resume":           true,
+		"runtime.reflectcall$resume":                 true,
+		"runtime.rtReflectCallDispatch$resume":       true,
+		"runtime.rtWasmInvokeReflectCallback$resume": true,
+		"runtime.rtWasmMakeFuncCall$resume":          true,
+		"internal/synctest.Run$resume":               true,
+		"internal/synctest.inBubble$resume":          true,
+		"reflect.chanrecv$resume":                    true,
+		"reflect.chansend0$resume":                   true,
+		"reflect.rselect$resume":                     true,
 	}
 	var unexpected []string
 	for _, fn := range cgu.Funcs {

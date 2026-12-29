@@ -1,6 +1,8 @@
 package coro
 
 import (
+	"strings"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -26,7 +28,6 @@ func collectDeferEmbeddedLocals(
 	work *goir.Package,
 	fn goir.Func,
 	rpo []ssa.BlockID,
-	succAdj [][]ssa.BlockID,
 	pushes []deferPushDesc,
 	pushByVal map[ssa.ValueID]int,
 	facts *ipa.ProgramFacts,
@@ -35,74 +36,13 @@ func collectDeferEmbeddedLocals(
 	if len(pushes) == 0 {
 		return nil
 	}
-	nBlocks := fn.NumBlocks()
-	nVals := fn.NumValues()
 	wordSize := work.WordSize()
 
 	// Exclude explicit named-result slots so recover() return-slot metadata stays exact.
-	excluded := make(map[ssa.ValueID]bool, fn.NumResultSlots()*2)
-	for ri := range fn.NumResultSlots() {
-		sid := fn.ResultSlot(ri)
-		if sid == ssa.NoValue {
-			continue
-		}
-		excluded[sid] = true
-		if sv := fn.Value(sid); sv.Op() == goir.OpSelectN && sv.NumArgs() == 1 {
-			excluded[sv.ArgID(0)] = true
-		}
-	}
-
-	users := make([][]ssa.ValueID, nVals)
-	usedInCtrl := make([]bool, nVals)
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for pos := range b.NumValues() {
-			vid := b.ValueID(pos)
-			v := fn.Value(vid)
-			for ai := range v.NumArgs() {
-				if arg := v.ArgID(ai); arg != ssa.NoValue {
-					users[arg] = append(users[arg], vid)
-				}
-			}
-		}
-		for ci := range b.NumControls() {
-			if ctrl := b.Control(ci); ctrl != ssa.NoValue {
-				usedInCtrl[ctrl] = true
-			}
-		}
-	}
-
-	// Precompute which reachable blocks lie on any CFG cycle (natural or irreducible).
-	inCycle := make([]bool, nBlocks)
-	visited := make([]bool, nBlocks)
-	queue := make([]ssa.BlockID, 0, 16)
-	for _, start := range rpo {
-		clear(visited)
-		queue = queue[:0]
-		for _, succ := range succAdj[start] {
-			if succ == start {
-				inCycle[start] = true
-				break
-			}
-			if !visited[succ] {
-				visited[succ] = true
-				queue = append(queue, succ)
-			}
-		}
-		for head := 0; head < len(queue) && !inCycle[start]; head++ {
-			cur := queue[head]
-			for _, succ := range succAdj[cur] {
-				if succ == start {
-					inCycle[start] = true
-					break
-				}
-				if !visited[succ] {
-					visited[succ] = true
-					queue = append(queue, succ)
-				}
-			}
-		}
-	}
+	excluded := goir.ResultSlotExclusions(fn)
+	useIdx := goir.BuildUseIndex(fn, rpo)
+	users, usedInCtrl := useIdx.Users, useIdx.UsedInCtrl
+	inCycle := computeCycleBlocks(fn, rpo)
 
 	// Precompute per-defer-push eligibility (direct, non-closure, non-suspending, known escape).
 	pushOK := make([]bool, len(pushes))
@@ -134,23 +74,11 @@ func collectDeferEmbeddedLocals(
 			if (v.Op() != goir.OpAlloc && v.Op() != goir.OpHeapAlloc) || !v.Type().IsTuple() || excluded[vid] || usedInCtrl[vid] {
 				continue
 			}
-			var ptrID, memID ssa.ValueID
-			var ptrTID goir.TypeID
-			for j := pos + 1; j < b.NumValues(); j++ {
-				sv := b.Value(j)
-				if sv.Op() != goir.OpSelectN || sv.NumArgs() != 1 || sv.ArgID(0) != vid {
-					break
-				}
-				if sv.IsMemory() {
-					memID = sv.ID()
-				} else if sv.AuxInt() == 0 {
-					ptrID = sv.ID()
-					ptrTID = sv.TypeID()
-				}
-			}
+			ptrID, memID := goir.FindAdjacentTupleProjs(b, pos, vid)
 			if ptrID == ssa.NoValue || memID == ssa.NoValue || excluded[ptrID] || usedInCtrl[ptrID] {
 				continue
 			}
+			ptrTID := fn.Value(ptrID).TypeID()
 			onlyProj := true
 			for _, uid := range users[vid] {
 				if uid != ptrID && uid != memID {
@@ -192,7 +120,7 @@ func collectDeferEmbeddedLocals(
 					}
 					loadT := uv.Type()
 					if loadT.IsTuple() {
-						if loadT.NumTupleElems() < 2 || !loadT.TupleElem(loadT.NumTupleElems()-1).IsMemory() {
+						if !goir.IsTupleWithTrailingMem(loadT) {
 							valid = false
 							break
 						}
@@ -305,4 +233,74 @@ func estimateDeferStateSize(
 		off = (off + maxAlign - 1) &^ (maxAlign - 1)
 	}
 	return off
+}
+
+// coroDeferMayRecover reports whether any deferred call in deferUnwindSym may
+// directly invoke recover() (indirect or external callees return true).
+func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
+	if pkg == nil || deferUnwindSym == "" {
+		return true
+	}
+	unw := pkg.Func(deferUnwindSym)
+	if !unw.Valid() || !unw.IsDefined() {
+		return true
+	}
+	for bi := range unw.NumBlocks() {
+		b := unw.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			switch v.Op() {
+			case goir.OpCallIndirect, goir.OpIfaceCall:
+				return true
+			case goir.OpCall:
+				sym := v.SymName()
+				if sym == deferUnwindSym || isKnownNoRecoverDeferSym(sym) {
+					continue
+				}
+				if strings.HasSuffix(sym, ".$deferChain") {
+					return true
+				}
+				callee := pkg.Func(sym)
+				if !callee.Valid() || !callee.IsDefined() || coroFuncHasRecover(callee) || callee.HasFeature(goir.FeatHasDefer) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isKnownNoRecoverDeferSym(sym string) bool {
+	if strings.HasPrefix(sym, "runtime.") {
+		switch sym {
+		case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
+			"runtime.reflectcall", "runtime.reflectcall$resume",
+			"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
+			"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",
+			"runtime.rtCallRawFn4":
+			return false
+		}
+		return true
+	}
+	if strings.HasPrefix(sym, "sync.") || strings.HasPrefix(sym, "(*sync.") {
+		return strings.HasSuffix(sym, ").Lock") || strings.HasSuffix(sym, ").Unlock") ||
+			strings.HasSuffix(sym, ").RLock") || strings.HasSuffix(sym, ").RUnlock") ||
+			strings.HasSuffix(sym, ").Add") || strings.HasSuffix(sym, ").Done")
+	}
+	if strings.HasPrefix(sym, "sync/atomic.") || strings.HasPrefix(sym, "(*sync/atomic.") {
+		return true
+	}
+	return false
+}
+
+func coroFuncHasRecover(fn goir.Func) bool {
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpRecover {
+				return true
+			}
+		}
+	}
+	return false
 }

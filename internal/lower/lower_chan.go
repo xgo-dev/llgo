@@ -156,6 +156,7 @@ func (fl *funcLowerer) lowerGoSpawn(v goir.Value) error {
 	// Fast path 1: direct 0-arg function `go f()`.
 	if sym != "" && nArgs == 0 {
 		fnPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, sym)
+		fl.lirFn.Value(fnPtr).AddFlags(lir.FlagFuncSym)
 		nilPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, int64(lir.CCGo), "runtime.newproc", fnPtr, nilPtr)
 		fl.setValDebug(callID, v)
@@ -232,6 +233,7 @@ func (fl *funcLowerer) lowerGoSpawn(v goir.Value) error {
 		return err
 	}
 	wrapPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, wrapSym)
+	fl.lirFn.Value(wrapPtr).AddFlags(lir.FlagFuncSym)
 	callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, int64(lir.CCGo), "runtime.newproc", wrapPtr, argsBuf)
 	fl.setValDebug(callID, v)
 	fl.markSafepoint(callID, nil)
@@ -357,11 +359,11 @@ func (fl *funcLowerer) synthesizeGoSpawnThunk(sym string, isCapturingClosure boo
 }
 
 func (fl *funcLowerer) wrapDeferInvokeIfNeeded(callID ssa.ValueID) {
-	if !fl.hasDefer {
+	if !fl.hasDefer && !fl.ownsDStackFrame {
 		return
 	}
 	bNorm := fl.lirFn.AddBlock()
-	bLPad := fl.getSharedDeferLPad()
+	bLPad := fl.getUnwindLPad()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})
 	fl.curBlk = bNorm
 }

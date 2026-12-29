@@ -17,7 +17,7 @@ const (
 	gcBitmapWords    = 32    // 32 * 64 = 2048 max slots per small span
 
 	gcPageCacheShift = 14   // 16 KiB page granularity
-	gcPageCacheSize  = 2048 // Power of two; covers 32 MiB working set
+	gcPageCacheSize  = 8192 // Power of two; covers 128 MiB working set
 
 	gcSpanSmall uint8 = 0
 	gcSpanLarge uint8 = 1
@@ -44,6 +44,14 @@ const (
 var gcClassSizeTab = [gcNumSizeClasses]uint16{
 	8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512,
 	768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768,
+}
+
+// Exact ceil(2^32 / gcClassSizeTab[cls]) reciprocal multipliers for division-free
+// off/elemSize across all off in [0, 65536) and all 24 small size classes.
+var gcClassDivMul = [gcNumSizeClasses]uint32{
+	0x20000000, 0x10000000, 0x0aaaaaab, 0x08000000, 0x05555556, 0x04000000, 0x02aaaaab, 0x02000000,
+	0x01555556, 0x01000000, 0x00aaaaab, 0x00800000, 0x00555556, 0x00400000, 0x002aaaab, 0x00200000,
+	0x00155556, 0x00100000, 0x000aaaab, 0x00080000, 0x00055556, 0x00040000, 0x0002aaab, 0x00020000,
 }
 
 // gcZeroBase is the stable non-nil 64-byte-aligned sentinel returned for zero-byte allocations.
@@ -392,10 +400,11 @@ func gcFindObject(ptr unsafe.Pointer) (sp *gcSpan, slot uint16, objBase unsafe.P
 	}
 	off := addr - sp.start
 	elemSize := sp.elemSize
-	if elemSize == 0 {
+	cls := sp.class
+	if elemSize == 0 || cls >= gcNumSizeClasses {
 		return nil, 0, nil, false
 	}
-	idx := off / elemSize
+	idx := uintptr((uint64(off) * uint64(gcClassDivMul[cls])) >> 32)
 	if idx >= uintptr(sp.nelems) {
 		return nil, 0, nil, false
 	}

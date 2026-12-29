@@ -4,8 +4,7 @@ package runtime
 
 import "unsafe"
 
-// Per-P goroutine freelist, bounded/reclaimable allG tracking, exact G root
-// scanning, sudog pool, inline leaf channel helpers, and fast element copy/zero.
+// Per-P G freelist, allG tracking, G root scanning, sudog pool, chan helpers.
 
 const rtAllGBootCap = 256
 
@@ -102,10 +101,7 @@ func rtUnregisterGLocked(gp *g) {
 	gp.allGIdx = 0
 }
 
-// rtTrimGPoolSTW trims excess cached dead Gs from per-P and global freelists
-// during STW GC (before stack-object collection and root shading), unregisters
-// them from rtAllG so GC reclaims peak-G memory, and shrinks an oversized
-// OS-backed rtAllG table back to rtAllGBoot when demand subsides.
+// rtTrimGPoolSTW trims excess cached dead Gs during STW GC and shrinks rtAllG.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -322,12 +318,13 @@ func gcScanOneG(gp *g) {
 	if gp.rootFrame != nil {
 		gcScanCoroFrameChain(gp.rootFrame)
 	}
+	if ch := rtGDStackGet(gp); ch != nil && ch.top != nil {
+		gcScanDStackFrames(ch.top)
+	}
 	gcScanGAuxRoots(gp)
 }
 
-// gcCollectSchedStackObjs trims excess pooled dead Gs, then pre-registers
-// demand-tagged stack objects from all scheduler-managed goroutines, external
-// CGo threads, and nested callback stacks before STW root shading begins.
+// gcCollectSchedStackObjs trims dead Gs and registers stack objects before STW mark.
 //
 //go:nosplit
 func gcCollectSchedStackObjs() {
@@ -442,6 +439,7 @@ func rtResetGInlineFields(gp *g) {
 	if gp.timer != nil {
 		rtDetachGTimer(gp)
 	}
+	rtDStackReleaseAll(gp)
 	gp.fn, gp.profLabels = nil, nil
 	gp.inlineLeaf.cframeRaw[1] = 0
 }
@@ -482,6 +480,7 @@ func rtFreeGOnP(pp *pState, gp *g) {
 	}
 	gp.gcFrame, gp.rootFrame, gp.activeFrame, gp.m = nil, nil, nil, nil
 	gp.fn, gp.profLabels = nil, nil
+	rtDStackReleaseAll(gp)
 	rtClearGAllocMeta(gp)
 	gp.parkState, gp.lockedParked, gp.mParkFutex, gp.flags = gParkNone, 0, 0, 0
 	gp.lockedCount, gp.status, gp.waitReason = 0, gDead, waitReasonZero

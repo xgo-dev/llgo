@@ -6,46 +6,25 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 )
 
 // isPureStdIntrinsic reports whether sym is lowered to a pure, non-allocating,
 // non-trapping, non-suspending hardware LLVM intrinsic or straight-line pure
-// IEEE-754/Plan9-asm leaf function across all targets (matching
-// internal/rtcontract/intrinsics.go and internal/lower/target/intrinsics.go).
+// IEEE-754/Plan9-asm leaf function across all targets (backed by
+// internal/rtcontract/intrinsics.go, excluding runtime memory/atomic helpers).
 func isPureStdIntrinsic(sym string) bool {
 	switch sym {
-	case "internal/abi.NoEscape", "runtime.gcTrailingZeros64",
-		"math.Sqrt", "math.Abs",
-		"math.Floor", "math.Ceil", "math.Trunc",
-		"math.Round", "math.RoundToEven", "math.FMA",
+	case "internal/abi.NoEscape", "runtime.gcTrailingZeros64", "internal/runtime/sys.OnesCount16",
 		"math.archSqrt", "math.archFloor", "math.archCeil", "math.archTrunc",
 		"math.archMax", "math.archMin", "math.archExp", "math.archExp2",
-		"math.archHypot", "math.archLog",
-		"math.Float64bits", "math.Float64frombits",
-		"math.Float32bits", "math.Float32frombits",
-		"math/bits.TrailingZeros", "math/bits.TrailingZeros64", "math/bits.TrailingZeros32",
-		"math/bits.TrailingZeros16", "math/bits.TrailingZeros8",
-		"internal/runtime/sys.TrailingZeros64", "internal/runtime/sys.TrailingZeros32",
-		"internal/runtime/sys.TrailingZeros8",
-		"math/bits.LeadingZeros", "math/bits.LeadingZeros64", "math/bits.LeadingZeros32",
-		"math/bits.LeadingZeros16", "math/bits.LeadingZeros8",
-		"internal/runtime/sys.LeadingZeros64", "internal/runtime/sys.LeadingZeros32",
-		"internal/runtime/sys.LeadingZeros8",
-		"math/bits.OnesCount", "math/bits.OnesCount64", "math/bits.OnesCount32",
-		"math/bits.OnesCount16", "math/bits.OnesCount8",
-		"internal/runtime/sys.OnesCount64", "internal/runtime/sys.OnesCount32",
-		"internal/runtime/sys.OnesCount16", "internal/runtime/sys.OnesCount8",
-		"math/bits.ReverseBytes", "math/bits.ReverseBytes64",
-		"math/bits.ReverseBytes32", "math/bits.ReverseBytes16",
-		"internal/runtime/sys.Bswap64", "internal/runtime/sys.Bswap32",
-		"math/bits.Reverse", "math/bits.Reverse64", "math/bits.Reverse32",
-		"math/bits.Reverse16", "math/bits.Reverse8",
-		"math/bits.RotateLeft", "math/bits.RotateLeft64", "math/bits.RotateLeft32",
-		"math/bits.RotateLeft16", "math/bits.RotateLeft8",
-		"math/bits.Mul", "math/bits.Mul64", "math/bits.Mul32":
+		"math.archHypot", "math.archLog":
 		return true
 	}
-	return false
+	return (strings.HasPrefix(sym, "math.") ||
+		strings.HasPrefix(sym, "math/bits.") ||
+		strings.HasPrefix(sym, "internal/runtime/sys.")) &&
+		rtcontract.HasHardwareIntrinsic(sym, nil)
 }
 
 // isArchSIMDIntrinsic reports whether sym names a hardware vector operation in
@@ -167,7 +146,7 @@ func isNonSuspendingRuntimeSig(sym, pkgPath, sigKey string) bool {
 // for a method symbol "(pkg.T).M" or "(*pkg.T).M". Returns ("", false) for
 // anonymous struct/interface receivers or non-method symbols.
 func methodRecvNamedKey(sym string) (string, bool) {
-	recv, _, ok := parseMethodReceiver(sym)
+	recv, _, _, _, ok := parseMethodSym(sym)
 	if !ok || recv == "" {
 		return "", false
 	}
@@ -246,12 +225,11 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 		symQ = append(symQ, sym)
 	}
 
-	// Build receiver -> reachable methods index and type-domain graph when
-	// allMTActivated is active inside a closed type domain.
+	// Build receiver -> reachable methods index when allMTActivated is active
+	// inside a closed type domain, reusing typeChildren and methodEdgesByRecv
+	// cached on analyzeState during analyzeTypeDomain.
 	closedReflectMT := a.allMTActivated && a.pf.closedTypeDomain && !a.pf.caps.UsesDirectTypeLinks
 	var methodsByNamedRecv map[string][]string
-	var typeChildren map[string][]string
-	var methodEdgesByRecv map[string][]goir.MethodTypeEdge
 	var activeVis map[string]bool
 	var visQ []string
 	allMethodMeta := a.pf.caps.MethodMetadataObservable()
@@ -267,25 +245,13 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 
 	if closedReflectMT {
 		methodsByNamedRecv = make(map[string][]string)
-		typeChildren = make(map[string][]string)
-		methodEdgesByRecv = make(map[string][]goir.MethodTypeEdge)
 		activeVis = make(map[string]bool)
 		for _, pkgPath := range a.sortedPkgPaths {
-			s := a.pkgByPath[pkgPath]
-			if s == nil {
+			if !a.pkgReachable[pkgPath] {
 				continue
 			}
-			for parent, children := range s.TypeChildren {
-				if len(children) > 0 {
-					typeChildren[parent] = append(typeChildren[parent], children...)
-				}
-			}
-			for _, edge := range s.MethodTypeChildren {
-				if edge.Receiver != "" && len(edge.Types) > 0 {
-					methodEdgesByRecv[edge.Receiver] = append(methodEdgesByRecv[edge.Receiver], edge)
-				}
-			}
-			if !a.pkgReachable[pkgPath] {
+			s := a.pkgByPath[pkgPath]
+			if s == nil {
 				continue
 			}
 			for i := range s.Funcs {
@@ -304,51 +270,7 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 	}
 
 	// 1. Seed entry roots (matching seedRoots).
-	entryPath := a.opts.EntryID
-	if entryPath == "" {
-		if _, ok := a.pkgByPath["main"]; ok {
-			entryPath = "main"
-		}
-	}
-	seedEntry := func(entry *goir.RawSummary) {
-		explicit := 0
-		for i := range entry.Funcs {
-			fs := &entry.Funcs[i]
-			if fs.Sym != "" && isEntryRootFunc(entry.PkgPath, fs) {
-				markFunc(fs.Sym)
-				explicit++
-			}
-		}
-		if explicit == 0 {
-			for i := range entry.Funcs {
-				fs := &entry.Funcs[i]
-				if fs.Sym != "" && !isInitFuncSym(entry.PkgPath, fs.Sym) {
-					markFunc(fs.Sym)
-				}
-			}
-		}
-	}
-	if entryPath != "" {
-		if entry := a.pkgByPath[entryPath]; entry != nil {
-			seedEntry(entry)
-		}
-	} else {
-		anyRoot := false
-		for _, pkgPath := range a.sortedPkgPaths {
-			s := a.pkgByPath[pkgPath]
-			for i := range s.Funcs {
-				if s.Funcs[i].IsRoot && s.Funcs[i].Sym != "" {
-					markFunc(s.Funcs[i].Sym)
-					anyRoot = true
-				}
-			}
-		}
-		if !anyRoot {
-			for _, pkgPath := range a.sortedPkgPaths {
-				seedEntry(a.pkgByPath[pkgPath])
-			}
-		}
-	}
+	a.forEachEntryRoot(nil, markFunc)
 
 	// 2. Seed reachable package initializers, live init refs, asm refs, and
 	//    explicit IsRoot (//export / //go:wasmexport / weak) entrypoints.
@@ -508,28 +430,19 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 			for _, m := range methodsByNamedRecv[baseKey] {
 				markFunc(m)
 			}
-			for _, ch := range typeChildren[tk] {
-				markVisType(ch)
-			}
-			for _, edge := range methodEdgesByRecv[tk] {
-				if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
-					for _, mt := range edge.Types {
-						markVisType(mt)
-					}
-				}
-			}
-			if canSynthesizePtr && !strings.HasPrefix(tk, "*") {
-				ptrKey := "*" + tk
-				for _, edge := range methodEdgesByRecv[ptrKey] {
-					if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
-						markVisType(ptrKey)
-						break
-					}
-				}
-			}
+			a.expandVisibleType(tk, allMethodMeta, canSynthesizePtr, markVisType)
 		}
 	}
 	return false
+}
+
+type closedFuncSigIndex struct {
+	enabled         bool
+	sigs            []string
+	nodeID          map[string]int
+	targets         map[string][]int
+	unknown         map[string]bool
+	makeFuncUnknown map[string]bool
 }
 
 // collectClosedFuncSigs indexes reachable typed OpCallIndirect signatures and
@@ -543,7 +456,7 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 // compiler-owned internal/sync HashTrieMap hash/equal hooks stay handled
 // independently by isNonSuspendingRuntimeSig.
 func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map[string]int, nodeBase int, noEsc []uint64) closedFuncSigIndex {
-	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
+	if a.isOpenIfaceWorld() || a.anyMissingReach {
 		return closedFuncSigIndex{}
 	}
 	sigSet := make(map[string]struct{})

@@ -151,46 +151,7 @@ func newPollTypes(pkg *goir.Package) *pollTypes {
 // headers), returning which reachable blocks require a memory OpPhi.
 func computeMemPhiBlocks(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, polled map[ssa.BlockID]pollMode) []bool {
 	n := fn.NumBlocks()
-	reachable := make([]bool, n)
-	for _, b := range rpo {
-		reachable[b] = true
-	}
-
-	// Build dominance frontier DF[x] for reachable blocks using the Cooper-Harvey-Kennedy
-	// runner algorithm with O(1) per-block stamp deduplication.
-	df := make([][]ssa.BlockID, n)
-	dfSeen := make([]int32, n)
-	for _, b := range rpo {
-		blk := fn.Block(b)
-		reachPreds := 0
-		for pi := range blk.NumPreds() {
-			if reachable[blk.Pred(pi)] {
-				reachPreds++
-			}
-		}
-		if reachPreds < 2 {
-			continue
-		}
-		idomB := dt.IDom(b)
-		stamp := int32(b) + 1
-		for pi := range blk.NumPreds() {
-			runner := blk.Pred(pi)
-			if !reachable[runner] {
-				continue
-			}
-			for runner != ssa.NoBlock && runner != idomB {
-				if dfSeen[runner] != stamp {
-					dfSeen[runner] = stamp
-					df[runner] = append(df[runner], b)
-				}
-				next := dt.IDom(runner)
-				if next == runner {
-					break
-				}
-				runner = next
-			}
-		}
-	}
+	dt.ComputeFrontiers(fn)
 
 	needsPhi := make([]bool, n)
 	inWork := make([]bool, n)
@@ -219,7 +180,7 @@ func computeMemPhiBlocks(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, polle
 
 	for head := 0; head < len(work); head++ {
 		x := work[head]
-		for _, y := range df[x] {
+		for _, y := range dt.Frontier(x) {
 			if y == 0 || needsPhi[y] {
 				continue
 			}
@@ -330,20 +291,11 @@ func rewriteFuncWithPolls(
 		}
 	}
 
-	valMap := make([]ssa.ValueID, fn.NumValues())
+	rw := goir.NewCFGRewriterWithBlocks(fb, fn, rpo, headBlk)
 	visited := make([]bool, nOld)
 	outMem := make([]ssa.ValueID, nOld)
 	memPhiOf := make([]ssa.ValueID, nOld)
-	dataPhisOf := make([][]clonedDataPhi, nOld)
-	wiredOrigPreds := make([][]int, nOld)
 	var synthOneU32, synthFalseBool, synthTrueBool ssa.ValueID
-
-	lookup := func(oldID ssa.ValueID) ssa.ValueID {
-		if oldID == ssa.NoValue || int(oldID) >= len(valMap) {
-			return ssa.NoValue
-		}
-		return valMap[oldID]
-	}
 
 	for _, ob := range rpo {
 		origBlk := fn.Block(ob)
@@ -352,13 +304,13 @@ func rewriteFuncWithPolls(
 
 		// Inside a strip-mined loop body, references to the header's OpPhis must
 		// resolve to the inner strip Phis rather than H_outer's Phis.
-		blockLookup := lookup
+		blockLookup := rw.Lookup
 		if owner != nil {
 			blockLookup = func(oldID ssa.ValueID) ssa.ValueID {
 				if mapped, ok := owner.outerToIn[oldID]; ok {
 					return mapped
 				}
-				return lookup(oldID)
+				return rw.Lookup(oldID)
 			}
 		}
 
@@ -370,19 +322,19 @@ func rewriteFuncWithPolls(
 				v := origBlk.Value(vi)
 				switch v.Op() {
 				case goir.OpInitMem:
-					valMap[v.ID()] = curMem
+					rw.MapValue(v.ID(), curMem)
 				case goir.OpParam:
 					pid := fb.Param(int(v.AuxInt()))
 					copyValMeta(fb.Value(pid), v)
-					valMap[v.ID()] = pid
+					rw.MapValue(v.ID(), pid)
 				}
 			}
 		} else {
-			wp := wiredOrigPreds[ob]
+			wp := rw.WiredPreds(ob)
 			if needsMemPhi[ob] {
 				mArgs := make([]ssa.ValueID, len(wp))
-				for k, origPredIdx := range wp {
-					pred := origBlk.Pred(origPredIdx)
+				for k, edge := range wp {
+					pred := origBlk.Pred(edge.PredIdx)
 					if owner != nil && pred == owner.plan.header {
 						mArgs[k] = owner.innerMemOut
 					} else {
@@ -401,24 +353,16 @@ func rewriteFuncWithPolls(
 				}
 			}
 
-			for vi := range origBlk.NumValues() {
-				v := origBlk.Value(vi)
-				if v.Op() != goir.OpPhi {
-					continue
-				}
-				if v.IsMemory() {
-					// Original memory Phis are superseded by minimal IDF memory Phis.
-					valMap[v.ID()] = curMem
-					continue
-				}
-				pArgs := make([]ssa.ValueID, len(wp))
-				for k, origPredIdx := range wp {
-					pArgs[k] = blockLookup(v.ArgID(origPredIdx))
-				}
-				newPhi := fb.AddPhi(hb, v.TypeID(), pArgs...)
-				copyValMeta(fb.Value(newPhi), v)
-				valMap[v.ID()] = newPhi
-				dataPhisOf[ob] = append(dataPhisOf[ob], clonedDataPhi{origID: v.ID(), newID: newPhi})
+			memOldID, _, _ := rw.EmitPhisWith(ob, goir.PhiEmitOpts{
+				SkipMemPhi: true,
+				CopyLoc:    true,
+				ResolveArg: func(_ goir.Value, arg ssa.ValueID, _ ssa.BlockID) ssa.ValueID {
+					return blockLookup(arg)
+				},
+			})
+			if memOldID != ssa.NoValue {
+				// Original memory Phis are superseded by minimal IDF memory Phis.
+				rw.MapValue(memOldID, curMem)
 			}
 		}
 
@@ -427,24 +371,18 @@ func rewriteFuncWithPolls(
 		if st := stripStates[ob]; st != nil {
 			visited[ob] = true
 			if st.plan.mode == stripModeCounter {
-				emitStripMinedCounterHeader(
-					fb, fn, st.plan, hb, curMem, dataPhisOf[ob], valMap, lookup, pt, st,
-					headBlk, visited, wiredOrigPreds, memPhiOf, dataPhisOf,
-				)
+				emitStripMinedCounterHeader(rw, fn, st.plan, hb, curMem, pt, st, visited, memPhiOf)
 				outMem[ob] = st.innerMemOut
 			} else {
 				outMem[ob] = curMem
-				wp := wiredOrigPreds[ob]
+				wp := rw.WiredPreds(ob)
 				cFalse := fb.AddConstInt(0, pt.boolTID, 0)
 				bArgs := make([]ssa.ValueID, len(wp))
 				for k := range wp {
 					bArgs[k] = cFalse
 				}
 				st.backPhi = fb.AddPhi(hb, pt.boolTID, bArgs...)
-				emitStripMinedHeader(
-					fb, fn, st.plan, hb, curMem, dataPhisOf[ob], valMap, lookup, pt, st,
-					headBlk, visited, wiredOrigPreds, memPhiOf, dataPhisOf,
-				)
+				emitStripMinedHeader(rw, fn, st.plan, hb, curMem, pt, st, visited, memPhiOf)
 			}
 			continue
 		}
@@ -461,7 +399,7 @@ func rewriteFuncWithPolls(
 				hBuilder := fb.Block(hb)
 				switch sp.kind {
 				case stridedPollIV:
-					ivNew := lookup(sp.ivPhi)
+					ivNew := rw.Lookup(sp.ivPhi)
 					cMask := fb.AddConstInt(hb, sp.ivTID, pollStrideMask)
 					cZeroIV := fb.AddConstInt(hb, sp.ivTID, 0)
 					rem := hBuilder.AddOp(goir.OpAnd, sp.ivTID, ssa.NoValue, 0, 0, 0, ivNew, cMask)
@@ -472,7 +410,7 @@ func rewriteFuncWithPolls(
 					if synthOneU32 == ssa.NoValue {
 						synthOneU32 = fb.AddConstInt(0, pt.u32TID, 1)
 					}
-					wp := wiredOrigPreds[ob]
+					wp := rw.WiredPreds(ob)
 					cArgs := make([]ssa.ValueID, len(wp))
 					for k := range wp {
 						cArgs[k] = synthOneU32
@@ -489,7 +427,7 @@ func rewriteFuncWithPolls(
 						synthFalseBool = fb.AddConstInt(0, pt.boolTID, 0)
 						synthTrueBool = fb.AddConstInt(0, pt.boolTID, 1)
 					}
-					wp := wiredOrigPreds[ob]
+					wp := rw.WiredPreds(ob)
 					bArgs := make([]ssa.ValueID, len(wp))
 					for k := range wp {
 						bArgs[k] = synthFalseBool
@@ -542,16 +480,13 @@ func rewriteFuncWithPolls(
 		}
 
 		// 3. Clone all non-Phi/non-Param/non-InitMem instructions of origBlk into bodyBlk.
-		dstBlk := fb.Block(bodyBlk)
 		for vi := range origBlk.NumValues() {
 			v := origBlk.Value(vi)
 			switch v.Op() {
 			case goir.OpInitMem, goir.OpParam, goir.OpPhi:
 				continue
 			}
-			newID, nextMem := cloneInstruction(dstBlk, fb, v, curMem, blockLookup)
-			valMap[v.ID()] = newID
-			curMem = nextMem
+			curMem = clonePreemptInst(rw, bodyBlk, v, curMem, blockLookup)
 		}
 
 		outMem[ob] = curMem
@@ -595,13 +530,7 @@ func rewriteFuncWithPolls(
 				cTrue := fb.AddConstInt(tb, pt.boolTID, 1)
 				outerPhis = append(outerPhis, goir.PhiIncoming{Phi: owner.backPhi, Value: cTrue})
 			}
-			for _, dp := range dataPhisOf[hdrOrig] {
-				origPhi := fn.Value(dp.origID)
-				outerPhis = append(outerPhis, goir.PhiIncoming{
-					Phi:   dp.newID,
-					Value: blockLookup(origPhi.ArgID(origPredIdx)),
-				})
-			}
+			outerPhis = rw.AppendEdgePhis(hdrOrig, origPredIdx, blockLookup, outerPhis)
 
 			spec := goir.If(cont.ID(), owner.innerHdr, headBlk[hdrOrig])
 			if len(innerPhis) > 0 {
@@ -617,111 +546,52 @@ func rewriteFuncWithPolls(
 
 		// 4b. Emit origBlk's terminator on tailBlk[ob], attaching NewEdgePhis for
 		//     any already-visited successor blocks (loop back-edges / cross-edges).
-		tb := tailBlk[ob]
-		var spec goir.BlockSpec
-		switch origBlk.Kind() {
-		case goir.BlockPlain:
-			spec = goir.Plain(headBlk[origBlk.Succ(0)])
-		case goir.BlockIf:
-			spec = goir.If(blockLookup(origBlk.Control(0)), headBlk[origBlk.Succ(0)], headBlk[origBlk.Succ(1)])
-		case goir.BlockSwitch:
-			cases := make([]goir.SwitchCase, origBlk.NumSwitchCases())
-			for ci := range cases {
-				cases[ci] = goir.SwitchCase{
-					Value:  origBlk.SwitchCase(ci),
-					Target: headBlk[origBlk.Succ(1+ci)],
-				}
-			}
-			spec = goir.Switch(blockLookup(origBlk.Control(0)), headBlk[origBlk.Succ(0)], cases...)
-		case goir.BlockRet:
-			rets := make([]ssa.ValueID, origBlk.NumControls())
-			for ci := range rets {
-				rets[ci] = blockLookup(origBlk.Control(ci))
-			}
-			spec = goir.Ret(rets...)
-		case goir.BlockExit:
-			spec = goir.Exit(blockLookup(origBlk.Control(0)))
-		case goir.BlockUnreachable:
-			spec = goir.Unreachable()
-		default:
-			return fmt.Errorf("unsupported block kind %s in %s", origBlk.Kind(), ob)
-		}
-
-		for ei := range origBlk.NumSuccs() {
-			se := origBlk.SuccEdge(ei)
-			succOrig := se.Block()
-			origPredIdx := se.Index()
-			if !visited[succOrig] {
-				wiredOrigPreds[succOrig] = append(wiredOrigPreds[succOrig], origPredIdx)
-				continue
-			}
-			var phis []goir.PhiIncoming
-			if mp := memPhiOf[succOrig]; mp != ssa.NoValue {
-				phis = append(phis, goir.PhiIncoming{Phi: mp, Value: curMem})
-			}
-			if sp := stridedPlans[succOrig]; sp != nil && sp.synthPhi != ssa.NoValue {
-				switch sp.kind {
-				case stridedPollSynthCounter:
-					val := synthOneU32
-					if sp.inLoop[ob] {
-						val = sp.synthNextCnt
+		rw.WireTerminatorWith(ob, tailBlk[ob], goir.TermWireOpts{
+			Lookup: blockLookup,
+			ExtraEdgePhis: func(tgtOld ssa.BlockID, dst []goir.PhiIncoming) []goir.PhiIncoming {
+				if visited[tgtOld] {
+					if mp := memPhiOf[tgtOld]; mp != ssa.NoValue {
+						dst = append(dst, goir.PhiIncoming{Phi: mp, Value: curMem})
 					}
-					phis = append(phis, goir.PhiIncoming{Phi: sp.synthPhi, Value: val})
-				case stridedPollBackEdgeOnly:
-					val := synthFalseBool
-					if sp.inLoop[ob] {
-						val = synthTrueBool
+					if sp := stridedPlans[tgtOld]; sp != nil && sp.synthPhi != ssa.NoValue {
+						switch sp.kind {
+						case stridedPollSynthCounter:
+							val := synthOneU32
+							if sp.inLoop[ob] {
+								val = sp.synthNextCnt
+							}
+							dst = append(dst, goir.PhiIncoming{Phi: sp.synthPhi, Value: val})
+						case stridedPollBackEdgeOnly:
+							val := synthFalseBool
+							if sp.inLoop[ob] {
+								val = synthTrueBool
+							}
+							dst = append(dst, goir.PhiIncoming{Phi: sp.synthPhi, Value: val})
+						}
 					}
-					phis = append(phis, goir.PhiIncoming{Phi: sp.synthPhi, Value: val})
 				}
-			}
-			for _, dp := range dataPhisOf[succOrig] {
-				origPhi := fn.Value(dp.origID)
-				phis = append(phis, goir.PhiIncoming{
-					Phi:   dp.newID,
-					Value: blockLookup(origPhi.ArgID(origPredIdx)),
-				})
-			}
-			if len(phis) > 0 {
-				spec = spec.WithEdgePhis(ei, phis...)
-			}
-		}
-
-		fb.SetBlock(tb, spec)
-		fb.SetBlockLoc(tb, origBlk.TermLoc(), origBlk.TermInlSite())
+				return dst
+			},
+		})
 	}
 
-	fn.RemapResultSlots(fb, lookup)
-	fn.RemapVars(fb, lookup)
-	work.ReplaceFunc(fb)
+	rw.Finish(work, nil, "")
 	return nil
 }
 
-func cloneInstruction(
-	dstBlk goir.Block,
-	fb *goir.FuncBuilder,
+func clonePreemptInst(
+	rw *goir.CFGRewriter,
+	dstBlk ssa.BlockID,
 	v goir.Value,
 	curMem ssa.ValueID,
 	lookup func(ssa.ValueID) ssa.ValueID,
-) (newID, nextMem ssa.ValueID) {
-	memIn := ssa.NoValue
-	if v.MemoryArg() != ssa.NoValue {
-		memIn = curMem
-	}
-	var args []ssa.ValueID
-	if n := v.NumArgs(); n > 0 {
-		args = make([]ssa.ValueID, n)
-		for i := range n {
-			args[i] = lookup(v.ArgID(i))
-		}
-	}
-	nv := dstBlk.AddOp(v.Op(), v.TypeID(), memIn, v.AuxInt(), v.AuxSym(), v.AuxType(), args...)
-	copyValMeta(nv, v)
-	nextMem = curMem
+) ssa.ValueID {
+	newID := rw.CloneValueWith(dstBlk, v, lookup, func(ssa.ValueID) ssa.ValueID { return curMem })
+	copyValMeta(rw.Builder().Value(newID), v)
 	if v.IsMemory() {
-		nextMem = nv.ID()
+		return newID
 	}
-	return nv.ID(), nextMem
+	return curMem
 }
 
 func copyValMeta(dst, src goir.Value) {

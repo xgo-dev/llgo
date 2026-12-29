@@ -29,10 +29,6 @@ func (s *RawSummary) Digest() [32]byte {
 			writeU8(0)
 		}
 	}
-	writeU32 := func(v uint32) {
-		binary.LittleEndian.PutUint32(buf[:4], v)
-		h.Write(buf[:4])
-	}
 	writeU64 := func(v uint64) {
 		binary.LittleEndian.PutUint64(buf[:8], v)
 		h.Write(buf[:8])
@@ -49,6 +45,7 @@ func (s *RawSummary) Digest() [32]byte {
 		writeBool(u.UsesStructOf)
 		writeBool(u.UsesDirectTypeLinks)
 		writeBool(u.UsesReflectTypeSynth)
+		writeBool(u.UsesDynamicIfaceMethod)
 		writeU8(uint8(u.RuntimeInit))
 	}
 	var scratch []string
@@ -316,7 +313,7 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v18\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v20\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -414,8 +411,6 @@ func (s *RawSummary) Digest() [32]byte {
 		writeBool(f.HasAtomicOp)
 		writeBool(f.SuppressLoopPreempt)
 		writeBool(f.IsNoSplit)
-		writeBool(f.IsNoWriteBarrier)
-		writeBool(f.IsNoWriteBarrierRec)
 		writeU8(f.ParamCount)
 		writeBool(f.IsRoot)
 		writeBool(f.IsDecl)
@@ -445,7 +440,6 @@ func (s *RawSummary) Digest() [32]byte {
 			writeU64(0)
 		}
 		writeStr(f.FactoryReturnType)
-		writeU32(uint32(f.InlineCost))
 		writeBool(f.InlineCandidate)
 		if f.InlineCandidate {
 			h.Write(f.InlineBodyHash[:])

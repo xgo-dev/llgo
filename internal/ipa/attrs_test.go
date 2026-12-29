@@ -278,3 +278,34 @@ func main() {
 		}
 	}
 }
+
+func TestExplainFuncAttrsIncludesParamIfaceCalls(t *testing.T) {
+	const src = `package main
+
+type doer interface{ Do() }
+type impl struct{}
+
+//go:noinline
+func (impl) Do() { _ = new(int) }
+
+//go:noinline
+func callDoer(d doer) { d.Do() }
+
+//go:noinline
+func wrapDoer(d doer) { callDoer(d) }
+
+func main() { wrapDoer(impl{}) }
+`
+	sum := buildAttrTestSummary(t, "main", src, directive.ScopeUser)
+	rep := ipa.ExplainFuncAttrs([]*goir.RawSummary{sum}, ipa.PlanOptions{EntryID: "main"})
+	fr := rep.Funcs["main.wrapDoer"]
+	if fr == nil || !fr.Reachable || fr.NoAlloc || fr.NoSafepoint || fr.NoPanic {
+		t.Fatalf("unexpected wrapDoer report: %+v", fr)
+	}
+	if !strings.Contains(fr.ExplainViolation(ipa.AttrNoAlloc), "main.callDoer") {
+		t.Fatalf("wrapDoer NoAlloc chain missing callDoer: %s", fr.ExplainViolation(ipa.AttrNoAlloc))
+	}
+	if !strings.Contains(fr.ExplainViolation(ipa.AttrNoSafepoint), "main.callDoer") {
+		t.Fatalf("wrapDoer NoSafepoint chain missing callDoer: %s", fr.ExplainViolation(ipa.AttrNoSafepoint))
+	}
+}

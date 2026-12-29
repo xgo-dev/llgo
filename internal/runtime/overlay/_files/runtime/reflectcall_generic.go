@@ -1,4 +1,4 @@
-//go:build llgo && !freestanding && !arm64 && !amd64
+//go:build llgo && !freestanding && !arm64 && !amd64 && !wasm
 
 package runtime
 

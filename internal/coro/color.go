@@ -2,7 +2,6 @@ package coro
 
 import (
 	"cmp"
-	"fmt"
 	"slices"
 
 	"github.com/xgo-dev/llgo/internal/bitvec"
@@ -277,6 +276,12 @@ func colorAndPackSlots(
 		return cmp.Compare(a.values[0], b.values[0])
 	})
 	slices.SortFunc(scalarSlots, func(a, b rawSlot) int {
+		if a.preserved != b.preserved {
+			if a.preserved {
+				return -1
+			}
+			return 1
+		}
 		if c := cmp.Compare(b.align, a.align); c != 0 {
 			return c
 		}
@@ -301,15 +306,13 @@ func colorAndPackSlots(
 			maxAlign = max(maxAlign, rs.align)
 			slotIdx := len(fl.Slots)
 
-			dwarfName := dwarfNameForValue(fn, rs.values[0])
 			fl.Slots = append(fl.Slots, FrameSlot{
-				Offset:    offset,
-				Size:      rs.size,
-				Align:     rs.align,
-				Type:      rs.typ,
-				hasPtr:    rs.hasPtr,
-				Values:    rs.values,
-				DWARFName: dwarfName,
+				Offset: offset,
+				Size:   rs.size,
+				Align:  rs.align,
+				Type:   rs.typ,
+				hasPtr: rs.hasPtr,
+				Values: rs.values,
 			})
 			slotCast = append(slotCast, rs.cast)
 
@@ -352,14 +355,4 @@ func colorAndPackSlots(
 
 	fl.useCFrame = fl.Size <= CFrameMaxSize && fl.PtrData <= CFrameMaxPtrData && fl.Align <= CFrameMaxAlign
 	return valToSlot, slotCast, useLinearFallback
-}
-
-// dwarfNameForValue returns a deterministic placeholder label for a slot's
-// primary SSA value ("paramN" or "vN") until GoIR carries source variable names.
-func dwarfNameForValue(fn goir.Func, vid ssa.ValueID) string {
-	v := fn.Value(vid)
-	if v.Op() == goir.OpParam {
-		return fmt.Sprintf("param%d", v.AuxInt())
-	}
-	return vid.String()
 }

@@ -200,7 +200,7 @@ func GOMAXPROCS(n int) int {
 
 	for !rtAtomicCas32(&rtProcsUpdating, 0, 1) {
 		gcSTWCheck()
-		if mp := gTLS.m; mp != nil && mp.id >= 0 && mp.locks == 0 && rtTryYieldPForWaiter(mp) {
+		if mp := gTLS.m; mp != nil && rtAtomicLoadPtr(&mp.p) != nil && mp.locks == 0 && rtTryYieldPForWaiter(mp) {
 			rtEnsurePForGo(mp)
 		} else {
 			osYield()
@@ -263,14 +263,14 @@ func GOMAXPROCS(n int) int {
 	gcStopTheWorld(self)
 
 	rtPublishMaxProcs(uint32(n))
-	drained := rtShrinkDetachRetiredPsSTW(self, prev, n)
 	needEnsureSelfP := false
-	if self != nil && self.id >= 0 {
+	if self != nil {
 		if sp := (*pState)(rtAtomicLoadPtr(&self.p)); sp != nil && sp.id >= int32(n) {
 			rtReleasePIdle(self)
 			needEnsureSelfP = true
 		}
 	}
+	drained := rtShrinkDetachRetiredPsSTW(self, prev, n)
 
 	gcStartTheWorld(self)
 	self.activePanic = prevPanic

@@ -1,7 +1,6 @@
 package coro
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -28,7 +27,7 @@ func isEffGateMutexSym(sym string) bool {
 // Stage 4 devirtualization/const-folding eliminated all suspend sites AND dead
 // reflection-retained methods whose IPA facts remain conservatively true).
 func computePostOptLocalMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, liveSet map[string]bool) map[string]bool {
-	if pkg == nil || facts == nil || facts.ProgramCaps().PluginHostOpenWorld {
+	if pkg == nil || facts == nil || facts.UsesDynamicIfaceMethod() {
 		return nil
 	}
 	pkgPath := pkg.PkgPath()
@@ -148,7 +147,7 @@ func tailCalleeMayRecover(pkg *goir.Package, cv goir.Value, facts *ipa.ProgramFa
 		}
 		return facts.Func(sym).MayRecover()
 	case goir.OpIfaceCall:
-		if facts == nil || facts.IsSharedStdPkg(pkg.PkgPath()) || facts.ProgramCaps().PluginHostOpenWorld {
+		if facts == nil || facts.IsSharedStdPkg(pkg.PkgPath()) || facts.UsesDynamicIfaceMethod() {
 			return true
 		}
 		return facts.IfaceSlotForPkg(pkg.PkgPath(), goir.IfaceCallSlotKey(cv)).MayRecover()
@@ -173,7 +172,7 @@ func isPureTailSuspendSite(pkg *goir.Package, fn goir.Func, s *siteInfo, facts *
 			return false
 		}
 	case goir.OpIfaceCall:
-		if facts == nil || facts.IsSharedStdPkg(pkg.PkgPath()) || facts.ProgramCaps().PluginHostOpenWorld {
+		if facts == nil || facts.IsSharedStdPkg(pkg.PkgPath()) || facts.UsesDynamicIfaceMethod() {
 			return false
 		}
 	default:
@@ -325,178 +324,27 @@ func promoteAllocsOnly(work *goir.Package, fn goir.Func, promoted map[ssa.ValueI
 	if len(promoted) == 0 {
 		return nil
 	}
-	dt := fn.DomTree()
-	rpo := dt.RPO()
-	nBlocks := fn.NumBlocks()
-	reachable := make([]bool, nBlocks)
-	for _, b := range rpo {
-		reachable[b] = true
-	}
-	reachPreds := make([][]predEdgeRef, nBlocks)
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for pi := range b.NumPreds() {
-			pe := b.PredEdge(pi)
-			if reachable[pe.Block()] {
-				reachPreds[bid] = append(reachPreds[bid], predEdgeRef{
-					origPred:    pe.Block(),
-					origPredIdx: pi,
-				})
-			}
-		}
-	}
-
-	fb := fn.CloneInto(work)
-	fb.ResetCFG()
-	fn.CopyInlSites(fb)
-	memTID := work.MemType()
-
-	blkMap := make([]ssa.BlockID, nBlocks)
-	for i := range blkMap {
-		blkMap[i] = ssa.NoBlock
-	}
-	for _, bid := range rpo {
-		blkMap[bid] = fb.AddBlock()
-	}
-
-	valMap := make([]ssa.ValueID, fn.NumValues())
-	visited := make([]bool, nBlocks)
-	exitMem := make([]ssa.ValueID, nBlocks)
-	memPhiOf := make([]ssa.ValueID, nBlocks)
-	dataPhisOf := make([][]dataPhiBinding, nBlocks)
-	wiredPreds := make([][]predEdgeRef, nBlocks)
-
-	for _, origB := range rpo {
+	rw := newCoroCFGRewriter(work, fn, fn.DomTree().RPO())
+	for _, origB := range rw.rw.RPO() {
 		ob := fn.Block(origB)
-		curBlk := blkMap[origB]
-		var curMem ssa.ValueID
-
-		if origB == 0 {
-			curMem = fb.InitMem()
-			for pos := range ob.NumValues() {
-				vid := ob.ValueID(pos)
-				v := fn.Value(vid)
-				switch v.Op() {
-				case goir.OpInitMem:
-					valMap[vid] = curMem
-				case goir.OpParam:
-					valMap[vid] = fb.Param(int(v.AuxInt()))
-				}
-			}
-		} else if len(reachPreds[origB]) == 1 {
-			p := reachPreds[origB][0]
-			curMem = exitMem[p.origPred]
-			for pos := range ob.NumValues() {
-				vid := ob.ValueID(pos)
-				v := fn.Value(vid)
-				if v.Op() != goir.OpPhi {
-					break
-				}
-				if v.IsMemory() {
-					valMap[vid] = curMem
-				} else {
-					valMap[vid] = valMap[v.ArgID(p.origPredIdx)]
-				}
-			}
-		} else {
-			wp := wiredPreds[origB]
-			memArgs := make([]ssa.ValueID, len(wp))
-			for i, ref := range wp {
-				memArgs[i] = exitMem[ref.origPred]
-			}
-			mPhi := fb.AddPhi(curBlk, memTID, memArgs...)
-			memPhiOf[origB] = mPhi
-			curMem = mPhi
-
-			for pos := range ob.NumValues() {
-				vid := ob.ValueID(pos)
-				v := fn.Value(vid)
-				if v.Op() != goir.OpPhi {
-					break
-				}
-				if v.IsMemory() {
-					valMap[vid] = mPhi
-					continue
-				}
-				args := make([]ssa.ValueID, len(wp))
-				for i, ref := range wp {
-					args[i] = valMap[v.ArgID(ref.origPredIdx)]
-				}
-				newPhi := fb.AddPhi(curBlk, v.TypeID(), args...)
-				valMap[vid] = newPhi
-				dataPhisOf[origB] = append(dataPhisOf[origB], dataPhiBinding{
-					origPhi: vid,
-					newPhi:  newPhi,
-				})
-			}
-		}
-
-		for pos := range ob.NumValues() {
-			vid := ob.ValueID(pos)
-			v := fn.Value(vid)
-			if v.Op() == goir.OpInitMem || v.Op() == goir.OpParam || v.Op() == goir.OpPhi {
-				continue
-			}
-			newID, nextMem, err := cloneInstruction(work, fb, curBlk, v, curMem, promoted[vid], func(old ssa.ValueID) (ssa.ValueID, error) {
-				if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
-					return ssa.NoValue, fmt.Errorf("coro: promoteAllocsOnly %s missing %s", fn.Sym(), old)
-				}
-				return valMap[old], nil
-			})
-			if err != nil {
-				return err
-			}
-			valMap[vid] = newID
-			curMem = nextMem
-		}
-
-		visited[origB] = true
-		exitMem[origB] = curMem
-
-		spec, err := translateTerminator(ob, blkMap, func(old ssa.ValueID) (ssa.ValueID, error) {
-			if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
-				return ssa.NoValue, fmt.Errorf("coro: promoteAllocsOnly %s missing control %s", fn.Sym(), old)
-			}
-			return valMap[old], nil
-		})
+		curBlk, curMem, err := rw.beginBlock(origB, nil)
 		if err != nil {
 			return err
 		}
-		for edgeIdx := range ob.NumSuccs() {
-			se := ob.SuccEdge(edgeIdx)
-			tgt := se.Block()
-			origPredIdx := se.Index()
-			if visited[tgt] {
-				var incomings []goir.PhiIncoming
-				if memPhiOf[tgt] != ssa.NoValue {
-					incomings = append(incomings, goir.PhiIncoming{Phi: memPhiOf[tgt], Value: curMem})
-				}
-				for _, bp := range dataPhisOf[tgt] {
-					incomings = append(incomings, goir.PhiIncoming{
-						Phi:   bp.newPhi,
-						Value: valMap[fn.Value(bp.origPhi).ArgID(origPredIdx)],
-					})
-				}
-				if len(incomings) > 0 {
-					spec = spec.WithEdgePhis(edgeIdx, incomings...)
-				}
-			} else {
-				wiredPreds[tgt] = append(wiredPreds[tgt], predEdgeRef{origPred: origB, origPredIdx: origPredIdx})
+		for pos := range ob.NumValues() {
+			v := fn.Value(ob.ValueID(pos))
+			if v.Op() == goir.OpInitMem || v.Op() == goir.OpParam || v.Op() == goir.OpPhi {
+				continue
+			}
+			if _, curMem, err = rw.clone(curBlk, v, curMem, promoted[v.ID()], nil); err != nil {
+				return err
 			}
 		}
-		fb.SetBlock(curBlk, spec)
-		fb.SetBlockLoc(curBlk, ob.TermLoc(), ob.TermInlSite())
-	}
-
-	remap := func(id ssa.ValueID) ssa.ValueID {
-		if int(id) < len(valMap) {
-			return valMap[id]
+		if err := rw.finishBlock(origB, curBlk, curMem); err != nil {
+			return err
 		}
-		return ssa.NoValue
 	}
-	fn.RemapResultSlots(fb, remap)
-	fn.RemapVars(fb, remap)
-	work.ReplaceFunc(fb)
+	rw.finish(nil)
 	return nil
 }
 

@@ -87,37 +87,6 @@ func (e *Emitter) intTypeForBits(bits int) (lir.TypeID, string, bool) {
 	}
 }
 
-func (e *Emitter) emitBitCountToWord(v goir.Value, prefix string, bits int, withUndefFlag bool) bool {
-	if v.NumArgs() != 1 {
-		return false
-	}
-	ty, suf, ok := e.intTypeForBits(bits)
-	if !ok {
-		return false
-	}
-	x := e.GetVal(v.ArgID(0))
-	if e.LIRFn.Value(x).TypeID != ty {
-		return false
-	}
-	sym := "llvm." + prefix + "." + suf
-	var res ssa.ValueID
-	if withUndefFlag {
-		cFalse := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.I1T, 0, "")
-		res = e.LIRFn.AddValue(e.CurBlk, lir.OpLLVMIntrinsic, ty, 0, sym, x, cFalse)
-	} else {
-		res = e.LIRFn.AddValue(e.CurBlk, lir.OpLLVMIntrinsic, ty, 0, sym, x)
-	}
-	wordBits := int(e.WordSize * 8)
-	switch {
-	case bits < wordBits:
-		res = e.LIRFn.AddValue(e.CurBlk, lir.OpZExt, e.WordT, 0, "", res)
-	case bits > wordBits:
-		res = e.LIRFn.AddValue(e.CurBlk, lir.OpTrunc, e.WordT, 0, "", res)
-	}
-	e.Bind(v, res)
-	return true
-}
-
 func (e *Emitter) emitUnaryIntIntrinsic(v goir.Value, prefix string, bits int) bool {
 	if v.NumArgs() != 1 {
 		return false
@@ -335,6 +304,17 @@ func (e *Emitter) TryLowerStdIntrinsic(v goir.Value, sym string) bool {
 	case "internal/runtime/sys.LeadingZeros8", "math/bits.LeadingZeros8":
 		return e.emitBitCountToWord(v, "ctlz", 8, true)
 
+	case "math/bits.Len":
+		return e.emitBitCountOrLenToWord(v, "ctlz", wordBits, true, true)
+	case "math/bits.Len64":
+		return e.emitBitCountOrLenToWord(v, "ctlz", 64, true, true)
+	case "math/bits.Len32":
+		return e.emitBitCountOrLenToWord(v, "ctlz", 32, true, true)
+	case "math/bits.Len16":
+		return e.emitBitCountOrLenToWord(v, "ctlz", 16, true, true)
+	case "math/bits.Len8":
+		return e.emitBitCountOrLenToWord(v, "ctlz", 8, true, true)
+
 	case "math/bits.OnesCount":
 		return e.emitBitCountToWord(v, "ctpop", wordBits, false)
 	case "internal/runtime/sys.OnesCount64", "math/bits.OnesCount64":
@@ -386,6 +366,18 @@ func (e *Emitter) TryLowerStdIntrinsic(v goir.Value, sym string) bool {
 		return e.emitUMulFull(v, 64)
 	case "math/bits.Mul32":
 		return e.emitUMulFull(v, 32)
+	case "math/bits.Add":
+		return e.emitAddSubCarry(v, wordBits, false)
+	case "math/bits.Add64":
+		return e.emitAddSubCarry(v, 64, false)
+	case "math/bits.Add32":
+		return e.emitAddSubCarry(v, 32, false)
+	case "math/bits.Sub":
+		return e.emitAddSubCarry(v, wordBits, true)
+	case "math/bits.Sub64":
+		return e.emitAddSubCarry(v, 64, true)
+	case "math/bits.Sub32":
+		return e.emitAddSubCarry(v, 32, true)
 	}
 	return e.tryLowerRuntimeAtomicIntrinsic(v, sym)
 }
@@ -586,6 +578,11 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 	case "sync/atomic.CompareAndSwapUintptr", "internal/runtime/atomic.Casuintptr":
 		return emitCas()
 
+	case "sync/atomic.LoadPointer", "internal/runtime/atomic.Loadp":
+		if e.Target != nil && e.Target.PtrSize() == e.WordSize {
+			return emitLoad(e.PtrT, lir.AtomicSeqCst, true)
+		}
+
 	case "runtime.rtAtomicLoadPtr":
 		return emitLoad(e.PtrT, lir.AtomicAcquire, true)
 	case "runtime.rtAtomicStorePtr":
@@ -625,6 +622,25 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 			fpPtr := e.LIRFn.AddValue(e.CurBlk, lir.OpLLVMIntrinsic, e.PtrT, 0, "llvm.frameaddress.p0", c0)
 			fpWord := e.LIRFn.AddValue(e.CurBlk, lir.OpPtrToInt, e.WordT, 0, "", fpPtr)
 			e.Bind(v, fpWord)
+			return true
+		}
+
+	case "runtime.rtWasmMemoryGrow":
+		if v.NumArgs() == 1 && e.Target != nil && e.Target.IsWasm() {
+			c0 := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.I32T, 0, "")
+			delta := e.GetVal(v.ArgID(0))
+			intr := "llvm.wasm.memory.grow.i32"
+			resT := e.I32T
+			if e.AddrSize == 8 {
+				intr = "llvm.wasm.memory.grow.i64"
+				resT = e.I64T
+				delta = e.LIRFn.AddValue(e.CurBlk, lir.OpSExt, e.I64T, 0, "", delta)
+			}
+			prev := e.LIRFn.AddValue(e.CurBlk, lir.OpLLVMIntrinsic, resT, 0, intr, c0, delta)
+			if e.AddrSize == 8 {
+				prev = e.LIRFn.AddValue(e.CurBlk, lir.OpTrunc, e.I32T, 0, "", prev)
+			}
+			e.Bind(v, prev)
 			return true
 		}
 

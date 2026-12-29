@@ -22,6 +22,7 @@ const (
 	MaxStackMapHint            int64 = 8        // Single-group SwissMap threshold for stack allocation
 	MaxStackMapBytes           int64 = 2048     // Cap combined stack maps.Map header + 8-slot group well under 4 KiB guard page
 	MaxStackMapDirectElemBytes int64 = 128      // Match abi.MapMaxKeyBytes / abi.MapMaxElemBytes direct-slot threshold
+	MaxCrossSuspendDStackBytes int64 = 512      // Per-G LIFO dstack payload ceiling for cross-suspend non-escaping allocs
 )
 
 // Options configures escape analysis diagnostics (-m / -m=2), optimizer
@@ -161,12 +162,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	// Build loop membership table for loop-carried and cross-suspend escape detection.
 	loops := fn.Loops()
-	blockLoops := make([][]*ssa.Loop, fn.NumBlocks())
-	for _, L := range loops {
-		for _, bid := range L.Blocks {
-			blockLoops[bid] = append(blockLoops[bid], L)
-		}
-	}
+	blockLoops := buildBlockLoops(fn.NumBlocks(), loops)
 
 	// Track per-source store destination roots (only needed for loop-carried escape)
 	// and per-root stored/loaded pointers so loading a pointer back out of a
@@ -629,28 +625,30 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// Pass 2.5: Cross-suspend allocation promotion.
-	// Any allocation whose address (or forward-reachable derived value) is live
-	// across a coroutine suspend site or passed into a suspending call cannot
-	// safely reside on the native OS stack.
-	noStackBuf := markCrossSuspendAllocs(pkg, fn, rpo, allocSites, flowsTo, facts, opts.SpecFacts, escapes, visited, &visitGen, bfsQueue)
-
-	// Pass 3: Backward fixed-point propagation for escapes and mutated.
+	// Pass 3: Backward fixed-point propagation for true heap escapes and mutated.
 	propagateBackward(escapes, flowsFrom)
 	propagateBackward(mutated, flowsFrom)
 
-	// Pass 3.5: If any entry-block OpAlloc was forced to escape (e.g. because
-	// its address is only taken in a cold or post-suspend branch), split its
-	// unaliased prefix to SSA values and materialize local slots only at the
-	// dominating cold/post-suspend sites, then re-analyze once.
+	// Pass 3.1: Cross-suspend allocation tagging.
+	// Separate true heap escape from non-escaping cross-suspend allocations so
+	// coroutine lowering can pack the latter into Per-G LIFO dstack frames while keeping
+	// inner non-escaping allocs stored into cross-suspend containers eligible.
+	crossSusp, noStackBuf := markCrossSuspendAllocs(pkg, fn, rpo, allocSites, flowsTo, facts, opts.SpecFacts, escapes, visited, &visitGen, bfsQueue)
+	if crossSusp != nil {
+		propagateBackward(crossSusp, flowsFrom)
+	}
+
+	// Pass 3.5: Split entry-block OpAllocs forced off native stack (escaping or
+	// cross-suspend) when only taken in cold/post-suspend branches.
 	if allowSplit {
-		if splitPlans := planColdEntryAllocSplits(pkg, fn, dt, blockLoops, allocSites, escapes, facts, opts); len(splitPlans) > 0 {
+		splitEsc := combineBoolSlices(escapes, crossSusp)
+		if splitPlans := planColdEntryAllocSplits(pkg, fn, dt, blockLoops, allocSites, splitEsc, facts, opts); len(splitPlans) > 0 {
 			return nil, splitPlans
 		}
 	}
 
 	// Pass 4: Assign final placement, stack caps, and allocation flags.
-	return assignAllocPlacement(pkg, fn, dt, facts, allocSites, escapes, mutated, noStackBuf, opts), nil
+	return assignAllocPlacement(pkg, fn, dt, facts, allocSites, escapes, crossSusp, mutated, noStackBuf, opts), nil
 }
 
 func isNoEscapeCall(callee goir.Func, callVal goir.Value) bool {

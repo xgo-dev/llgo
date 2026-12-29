@@ -22,23 +22,23 @@ func isGenericInstSym(sym string) bool {
 }
 
 type pkgLowerer struct {
-	pkg                 *goir.Package
-	cgu                 *lir.CGU
-	facts               *ipa.ProgramFacts
-	opts                Options
-	tl                  *typeLowerer
-	seenGlobals         map[string]bool
-	seenFuncs           map[string]bool
-	strLitSyms          map[string]string
-	funcValSyms         map[string]string
-	trampolineSyms      map[string]string
-	pendingTrampolines  []pendingCCallbackTrampoline
-	srcFileMap          map[uint32]uint32
-	debugTypeMap        map[goir.TypeID]lir.DebugTypeID
-	synthDebugTypes     map[string]lir.DebugTypeID
-	mayRecover          map[string]bool
-	cfenceSiteCount     int
-	needEnsureCoroFrame bool
+	pkg                      *goir.Package
+	cgu                      *lir.CGU
+	facts                    *ipa.ProgramFacts
+	opts                     Options
+	tl                       *typeLowerer
+	seenGlobals              map[string]bool
+	seenFuncs                map[string]bool
+	strLitSyms, constBoxSyms map[string]string
+	funcValSyms              map[string]string
+	trampolineSyms           map[string]string
+	pendingTrampolines       []pendingCCallbackTrampoline
+	srcFileMap               map[uint32]uint32
+	debugTypeMap             map[goir.TypeID]lir.DebugTypeID
+	synthDebugTypes          map[string]lir.DebugTypeID
+	mayRecover               map[string]bool
+	cfenceSiteCount          int
+	needEnsureCoroFrame      bool
 }
 
 func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opts Options, tl *typeLowerer) *pkgLowerer {
@@ -270,19 +270,23 @@ type funcLowerer struct {
 	elidedNilCheck    map[ssa.ValueID]bool         // Dominator-proved non-nil checks/calls
 
 	// Defer / EH state
-	hasDefer        bool
-	hasBlockingC    bool
-	defers          []deferEntry
-	deferByGoIRVal  map[ssa.ValueID]int
-	deferMask       ssa.ValueID
-	ehSlot          ssa.ValueID
-	ehWrapTok       ssa.ValueID
-	exRootSlot      ssa.ValueID
-	sharedDeferLPad ssa.BlockID
-	unwindDrainBlk  ssa.BlockID
-	unwindDrainExIn []ssa.ValueID
-	deferRetSlots   []ssa.ValueID // Entry-block return slots preserved across recover()
-	deferRetFromRet bool          // True once recorded from a reachable BlockRet after OpDeferRun
+	hasDefer             bool
+	hasBlockingC         bool
+	defers               []deferEntry
+	deferByGoIRVal       map[ssa.ValueID]int
+	deferMask            ssa.ValueID
+	ehSlot               ssa.ValueID
+	ehWrapTok            ssa.ValueID
+	exRootSlot           ssa.ValueID
+	sharedDeferLPad      ssa.BlockID
+	unwindDrainBlk       ssa.BlockID
+	unwindDrainExIn      []ssa.ValueID
+	deferRetSlots        []ssa.ValueID // Entry-block return slots preserved across recover()
+	deferRetFromRet      bool          // True once recorded from a reachable BlockRet after OpDeferRun
+	ownsDStackFrame      bool          // True when fn pushes or resumes an owned Per-G LIFO dstack frame
+	dstackFrameAnchorOff int64         // CoroFrameMeta.DStackAnchorOffset for single-body/$resume reload
+	dstackAnchorSlot     ssa.ValueID   // Entry-block OpStackAlloc holding current owned *dstackFrame
+	dstackCleanupLPad    ssa.BlockID   // Lazy LLVM cleanup landingpad for !hasDefer && ownsDStackFrame
 }
 
 func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
@@ -435,6 +439,7 @@ func (fl *funcLowerer) run() error {
 	if err := fl.scanAndAllocEntrySlots(b0, rpo); err != nil {
 		return err
 	}
+	fl.initDStackEntry(b0, rpo)
 
 	// Initialize defer bitmask to 0 in b0 if the function uses defers.
 	if fl.hasDefer {
@@ -460,6 +465,7 @@ func (fl *funcLowerer) run() error {
 		fl.curBlk = fl.entryBlk[bi]
 		fl.inColdBlock = bi < len(fl.coldBlocks) && fl.coldBlocks[bi]
 		fl.planBlockFreshAllocWBs(bid, gb)
+		fl.restoreSingleBodyDStackAnchor(bid)
 		fl.emitReflectEntryHook(bi, gb)
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
@@ -690,6 +696,7 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 
 	case goir.BlockRet:
 		fl.emitReflectRetHook(gb)
+		fl.emitWasmMakeFuncReturnPatch(gb)
 		if fl.hasDefer {
 			fl.recordDeferRetSlots(gb)
 		}

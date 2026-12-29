@@ -15,7 +15,6 @@ func TestNoInterfaceMethodsExcludedFromMethodTableReachability(t *testing.T) {
 			{
 				Sym:             "(example.com/dep.T).DirectBad",
 				NoInterface:     true,
-				InlineCost:      4,
 				InlineCandidate: true,
 				InlineBodyHash:  sha256.Sum256([]byte("DirectBad")),
 			},

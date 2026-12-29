@@ -114,9 +114,8 @@ type mState struct {
 	mainWaitRoot unsafe.Pointer
 	firingTimer  unsafe.Pointer
 
-	// External C thread node, callback stack, concurrent GC WB/mark state, STW FP,
-	// transparent EH wrapper FP stack (56 B), intrusive FIFO P-waiter links (16 B),
-	// and tail padding (mState <= 1976 B).
+	// External thread, GC WB/mark, STW FP, EH wrap (56 B), P-waiter links (16 B),
+	// and Linux vDSO getrandom state (8 B) (mState == 1976 B).
 	extNode      unsafe.Pointer
 	cbStack      unsafe.Pointer
 	wbBuf        unsafe.Pointer
@@ -128,9 +127,9 @@ type mState struct {
 		overflow           uintptr
 		n, cap, base, _pad uint32
 	}
-	pWaitPrev uintptr
-	pWaitNext uintptr
-	_padEnd   [8]byte
+	pWaitPrev       uintptr
+	pWaitNext       uintptr
+	vgetrandomState uintptr
 }
 
 // tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache
@@ -182,8 +181,9 @@ const (
 	cframeFlagLeaf        uint32  = 1 << 3
 	cframeFlagLeafAux     uint32  = 1 << 4 // chanrecvGo: hasOk; netpoll: mode == 'w'
 	cframeLeafSizeShift           = 5
-	cframeLeafSizeMask    uint32  = 0x7F << cframeLeafSizeShift // 0..127 B inline elemSize
+	cframeLeafSizeMask    uint32  = 0x7F << cframeLeafSizeShift // 0..127 B inline elemSize (when cframeFlagLeaf!=0)
 	cframeFlagDeferUnwind uint32  = 1 << 12                     // $deferUnwind / .$deferChain frame
+	cframeFlagHasDStack   uint32  = 1 << 13                     // user frame owns dstack frame at word offset bits 5..11
 	cframeRetSizeShift            = 16
 	cframeRetSizeMask     uint32  = 0xFFFF << cframeRetSizeShift
 	cframeRetBufBytes     uintptr = 64
@@ -520,6 +520,8 @@ func rtFreeCoroChain(frame unsafe.Pointer) {
 		child := hdr.child
 		hdr.child = nil
 		ehFreePanicDeferWrapIf(frame, hdr.resume)
+		rtFreeRecoverWrapIf(frame, hdr.resume)
+		rtUnwindCoroFrameDStackIf(frame, hdr.flags)
 		coroFreeFrame(frame)
 		frame = child
 	}

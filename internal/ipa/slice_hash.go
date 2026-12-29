@@ -70,6 +70,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	writeBool(p.hasCCallback)
 	writeBool(p.hasPanicOnFault)
 	writeBool(p.loopPreemptActive)
+	if p.UsesDynamicIfaceMethod() {
+		writeStr("llgo-dyn-iface-method-v1")
+	}
 	if pkg.PkgPath == "runtime" {
 		writeBool(p.usesMemProfile)
 	}
@@ -583,10 +586,10 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		if s.HasCCallback {
 			pf.hasCCallback = true
 		}
-		if summaryUsesMemProfile(s) {
+		if summaryRefsMatchingSym(s, isMemProfileSym) {
 			pf.usesMemProfile = true
 		}
-		if summaryUsesNumCgoCall(s) {
+		if summaryRefsMatchingSym(s, isNumCgoCallSym) {
 			pf.usesNumCgoCall = true
 		}
 		for i := range s.Funcs {

@@ -93,6 +93,8 @@ const (
 	FrameHeaderFlagCursorOK    uint32 = 1 << 2
 	FrameHeaderFlagLeaf        uint32 = 1 << 3
 	FrameHeaderFlagDeferUnwind uint32 = 1 << 12
+	FrameHeaderFlagHasDStack   uint32 = 1 << 13
+	FrameHeaderDStackOffShift         = 5
 	FrameHeaderRetSizeShift           = 16
 	FrameHeaderRetSizeMask     uint32 = 0xFFFF << FrameHeaderRetSizeShift
 	CoroCursorMaxRetBytes      int64  = 64
@@ -131,6 +133,7 @@ type Options struct {
 	Mode                  Mode
 	Cache                 *ssa.Cache
 	OptimizeSize          bool // -Os/-Oz: single-body large loop-suspending funcs and Cold+MinSize acyclic $resume
+	DisableDStack         bool // Disable Per-G LIFO dstack lowering (e.g., freestanding, wasm, 32-bit, runtime)
 	SmallBodyThreshold    int  // Post-suspend instruction ceiling for Cold+MinSize (0 -> DefaultSmallBodyThreshold)
 	MaxInterferenceValues int  // Spill-set cap before linear slot fallback (0 -> DefaultMaxInterferenceValues)
 
@@ -156,13 +159,12 @@ func (s *SuspendSite) NeedsLoopSplit() bool { return s.inLoop }
 // FrameSlot is one colored, interference-merged slot in a stackless coroutine frame.
 // All GC pointer slots are packed first to minimize PtrData and PtrBitmap size.
 type FrameSlot struct {
-	Offset    int64
-	Size      int64
-	Align     int64
-	Type      goir.Type
-	hasPtr    bool
-	Values    []ssa.ValueID // Non-overlapping SSA values colored into this slot
-	DWARFName string        // Debug slot label (currently deterministic SSA placeholder paramN/vN of Values[0] until GoIR carries source local names)
+	Offset int64
+	Size   int64
+	Align  int64
+	Type   goir.Type
+	hasPtr bool
+	Values []ssa.ValueID // Non-overlapping SSA values colored into this slot
 }
 
 func (s *FrameSlot) HasPointers() bool { return s.hasPtr }
@@ -193,6 +195,8 @@ type FrameLayout struct {
 	postSuspendInsts   int
 	promotedAllocs     []ssa.ValueID
 	linearSlotFallback bool
+	hasDStackAnchor    bool
+	dstackAnchorOffset int64
 }
 
 // NewFrameLayout initializes a FrameLayout anchored to the target's Go word storage
@@ -310,6 +314,8 @@ func (fl *FrameLayout) toGoIRMeta(origSym string) goir.CoroFrameMeta {
 		PostSuspendHasLoop: fl.postSuspendHasLoop,
 		PostSuspendInsts:   fl.postSuspendInsts,
 		NumSites:           len(fl.Sites),
+		HasDStackAnchor:    fl.hasDStackAnchor,
+		DStackAnchorOffset: fl.dstackAnchorOffset,
 	}
 }
 

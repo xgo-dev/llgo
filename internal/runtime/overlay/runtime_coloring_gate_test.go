@@ -267,15 +267,17 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 	}
 
 	allowedResume := map[string]bool{
-		"runtime.gcFinalizerLoop$resume":       true,
-		"runtime.gcInvokeFinalizer$resume":     true,
-		"runtime.reflectcall$resume":           true,
-		"runtime.rtReflectCallDispatch$resume": true,
-		"internal/synctest.Run$resume":         true,
-		"internal/synctest.inBubble$resume":    true,
-		"reflect.chanrecv$resume":              true,
-		"reflect.chansend0$resume":             true,
-		"reflect.rselect$resume":               true,
+		"runtime.gcFinalizerLoop$resume":             true,
+		"runtime.gcInvokeFinalizer$resume":           true,
+		"runtime.reflectcall$resume":                 true,
+		"runtime.rtReflectCallDispatch$resume":       true,
+		"runtime.rtWasmInvokeReflectCallback$resume": true,
+		"runtime.rtWasmMakeFuncCall$resume":          true,
+		"internal/synctest.Run$resume":               true,
+		"internal/synctest.inBubble$resume":          true,
+		"reflect.chanrecv$resume":                    true,
+		"reflect.chansend0$resume":                   true,
+		"reflect.rselect$resume":                     true,
 	}
 	foundResume := make(map[string]bool)
 	for _, fn := range out.cgu.Funcs {

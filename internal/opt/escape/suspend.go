@@ -6,13 +6,13 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// markCrossSuspendAllocs marks allocations in fn that must not be placed on the
-// native OS stack because their address (or a forward-reachable derived value)
-// is live across a coroutine suspend site or is passed to a suspending call.
-// Using exact SSA liveness keeps loop-local allocations whose live range is
-// dead at loop-header preemption polls on the stack, while running before
-// backward escape propagation ensures any inner allocation stored into a
-// cross-suspend container is also promoted to heap.
+// markCrossSuspendAllocs identifies non-escaping allocations in fn that must
+// not be placed on the native OS stack because their address (or a derived
+// value) is live across a coroutine suspend site or passed to a suspending
+// call. Returns crossSusp (for OpAlloc/OpHeapAlloc/OpMapMake/OpSliceMake/
+// OpMakeIface/OpMakeClosure) and noStackBuf (for OpConvert tmpBuf) without
+// mutating escapes so true heap escapes remain distinct from Per-G LIFO
+// dstack-eligible cross-suspend allocations.
 func markCrossSuspendAllocs(
 	pkg *goir.Package,
 	fn goir.Func,
@@ -25,18 +25,18 @@ func markCrossSuspendAllocs(
 	visited []int32,
 	visitGen *int32,
 	bfsQueue []ssa.ValueID,
-) []bool {
+) ([]bool, []bool) {
 	if facts == nil {
-		return nil
+		return nil, nil
 	}
 	if pkg != nil && pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
 		// Mirror coro/lower.go: //go:nosplit runtime primitives are
 		// never coroutine-split, so their stack locals never cross a coroutine
 		// frame suspension.
-		return nil
+		return nil, nil
 	}
 	if !lookupFuncFacts(pkg, facts, specFacts, fn.Sym()).MaySuspend() {
-		return nil
+		return nil, nil
 	}
 
 	anyDeferMaySuspend := false
@@ -76,7 +76,7 @@ func markCrossSuspendAllocs(
 		}
 	}
 	if len(suspendBlocks) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	// Compute exact non-memory SSA values live across or passed into any suspend site.
@@ -143,6 +143,7 @@ func markCrossSuspendAllocs(
 	// suspend site. OpConvert stack tmpBuf candidates are recorded separately in
 	// noStackBuf so zero-copy FlagDStack views remain eligible when their backing
 	// buffer does not live on the native stack.
+	var crossSusp []bool
 	var noStackBuf []bool
 	if len(visited) < nVals {
 		visited = make([]int32, nVals)
@@ -169,7 +170,10 @@ func markCrossSuspendAllocs(
 				}
 				noStackBuf[allocID] = true
 			} else {
-				escapes[allocID] = true
+				if crossSusp == nil {
+					crossSusp = make([]bool, nVals)
+				}
+				crossSusp[allocID] = true
 			}
 		}
 
@@ -192,7 +196,45 @@ func markCrossSuspendAllocs(
 			}
 		}
 	}
-	return noStackBuf
+	return crossSusp, noStackBuf
+}
+
+func combineBoolSlices(a, b []bool) []bool {
+	if b == nil {
+		return a
+	}
+	out := make([]bool, len(a))
+	for i := range a {
+		out[i] = a[i] || b[i]
+	}
+	return out
+}
+
+func canCrossSuspendDStackSlice(fn goir.Func, v goir.Value, elemT goir.Type) bool {
+	if !elemT.Valid() || elemT.Size() <= 0 || elemT.Align() > 16 {
+		return false
+	}
+	if v.NumArgs() == 3 {
+		return false
+	}
+	if v.NumArgs() == 2 {
+		k := v.Arg(0).Type().Kind()
+		if k == goir.TypePointer || k == goir.TypeUnsafePtr {
+			return false
+		}
+	}
+	capN, ok := sliceMakeConstCap(fn, v)
+	return ok && capN > 0 && capN <= MaxCrossSuspendDStackBytes/elemT.Size()
+}
+
+func canCrossSuspendDStackConvert(v goir.Value) bool {
+	if isStringToBytes(v) {
+		if src := v.Arg(0); src.Op() == goir.OpConstString {
+			return int64(len(src.SymName())) <= goir.MaxStackConstStringBytes
+		}
+		return true
+	}
+	return isBytesToString(v)
 }
 
 func isSuspendSite(

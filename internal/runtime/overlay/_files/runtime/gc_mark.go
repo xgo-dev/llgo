@@ -577,6 +577,7 @@ func gcScanAllRoots() {
 		if gTLS.closureCtx != nil {
 			gcShade(gTLS.closureCtx)
 		}
+		gcScanDStackMain()
 	}
 
 	// 2. All scheduler-managed goroutines (mainG, runnable, parked, pooled).
@@ -616,18 +617,7 @@ func gcScanAllRoots() {
 			gcShade(p)
 		}
 	}
-	if table := rtAtomicLoadPtr(&reflectOffPtrs); table != nil {
-		gcShade(table)
-		limit := int(rtAtomicLoad32(&reflectOffNext))
-		if limit > reflectOffCap {
-			limit = reflectOffCap
-		}
-		for i := 1; i < limit; i++ {
-			if p := *(*unsafe.Pointer)(unsafe.Add(table, uintptr(i)*unsafe.Sizeof(unsafe.Pointer(nil)))); p != nil {
-				gcShade(p)
-			}
-		}
-	}
+	gcScanDynIfaceRoots()
 	rtTimersCleanZombiesSTW()
 	for i := 0; i < rtMaxP; i++ {
 		if buf := rtAllP[i].timers.heapBuf; buf != nil {

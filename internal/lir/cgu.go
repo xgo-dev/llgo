@@ -234,11 +234,7 @@ func (c *CGU) ReplaceFunc(idx int, fn *Func) {
 // post-lowering LIR passes such as pure-Go Function Multi-Versioning.
 func (c *CGU) CloneMutable() *CGU {
 	dst := NewCGU(c.ID, c.AddrSize)
-	tr := &typeRemapper{
-		src: c,
-		dst: dst,
-		m:   make(map[TypeID]TypeID, len(c.types)),
-	}
+	tr := newTypeRemapper(c.types, &dst.types, false)
 	for i := range c.types {
 		tr.remap(TypeID(i))
 	}
@@ -254,8 +250,8 @@ func (c *CGU) CloneMutable() *CGU {
 	if len(c.Funcs) > 0 {
 		dst.Funcs = make([]*Func, 0, len(c.Funcs))
 		for _, fn := range c.Funcs {
-			spec := remapFuncSpec(fn.Spec, tr)
-			cloneFuncBody(dst, fn, spec, tr)
+			spec := remapFuncSpec(fn.Spec, &tr)
+			cloneFuncBody(dst, fn, spec, &tr)
 		}
 	}
 	if len(c.SrcFiles) > 0 {

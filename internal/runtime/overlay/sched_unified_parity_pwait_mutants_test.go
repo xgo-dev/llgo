@@ -177,8 +177,8 @@ func pwaitParityMutants(
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
 				replaceOnce(t, f, "sched_procs.go",
-					"\trtPublishMaxProcs(uint32(n))\n\tdrained := rtShrinkDetachRetiredPsSTW",
-					"\trtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))\n\tdrained := rtShrinkDetachRetiredPsSTW")
+					"\trtPublishMaxProcs(uint32(n))\n\tneedEnsureSelfP := false",
+					"\trtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))\n\tneedEnsureSelfP := false")
 				return model, f
 			},
 			wantMatch: "GOMAXPROCS must publish all post-boot rtMaxProcsVal updates via rtPublishMaxProcs",

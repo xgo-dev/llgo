@@ -190,7 +190,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			fnCaps := opts.GCCaps
 			if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
 				fnCaps.NeedsShadowRoots = false
-			} else if pkg.PkgPath() == "internal/runtime/maps" && rtcontract.IsNoAllocMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
+			} else if pkg.PkgPath() == "internal/runtime/maps" && isReadOnlyMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
 				fnCaps.NeedsShadowRoots = false
 				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP
 			}
@@ -259,6 +259,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		return nil, fmt.Errorf("lower gcroots: %w", err)
 	}
 	pl.emitCoroEnsureFrameHelper()
+	lowerFreestandingEH(cgu, pkg, facts, opts, pl.mayRecover)
 	attachRuntimeDeclAttrs(cgu, pl)
 
 	// Attach alwaysinline runtime GC/TLS hooks before freezing CGU (ShardCGU
@@ -274,7 +275,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 	}
 
-	if err := verifyNoWriteBarrierContracts(pkg, cgu, opts); err != nil {
+	if err := verifyNoWriteBarrierContracts(pkg, cgu); err != nil {
 		return nil, err
 	}
 
@@ -294,6 +295,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				fn.Spec.Attr |= lir.AttrUWTableAsync
 			}
 		}
+	}
+	if opts.Target != nil && opts.Target.IsWasm() {
+		finalizeWasmCGU(cgu, pkg, facts, pl)
 	}
 	if opts.DebugInfo {
 		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target, LineTablesOnly: opts.LineTablesOnly}); err != nil {

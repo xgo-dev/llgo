@@ -109,5 +109,38 @@ func pwaitParityExtraMutants(
 			},
 			wantMatch: "rtWorkerLoop must call rtWorkerWakingMarkIfWorker before curP = nil on every !rtRunCoroChain P-loss branch",
 		},
+		{
+			name: "Mutant_GOMAXPROCSShrinkSkipsForeignSelfP",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"\tif self != nil {\n\t\tif sp := (*pState)(rtAtomicLoadPtr(&self.p)); sp != nil && sp.id >= int32(n) {",
+					"\tif self != nil && self.id >= 0 {\n\t\tif sp := (*pState)(rtAtomicLoadPtr(&self.p)); sp != nil && sp.id >= int32(n) {")
+				return model, f
+			},
+			wantMatch: "GOMAXPROCS shrink must release self's retired P for any M",
+		},
+		{
+			name: "Mutant_GOMAXPROCSShrinkReleasesSelfPAfterDetach",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"\tneedEnsureSelfP := false\n\tif self != nil {\n\t\tif sp := (*pState)(rtAtomicLoadPtr(&self.p)); sp != nil && sp.id >= int32(n) {\n\t\t\trtReleasePIdle(self)\n\t\t\tneedEnsureSelfP = true\n\t\t}\n\t}\n\tdrained := rtShrinkDetachRetiredPsSTW(self, prev, n)",
+					"\tdrained := rtShrinkDetachRetiredPsSTW(self, prev, n)\n\tneedEnsureSelfP := false\n\tif self != nil {\n\t\tif sp := (*pState)(rtAtomicLoadPtr(&self.p)); sp != nil && sp.id >= int32(n) {\n\t\t\trtReleasePIdle(self)\n\t\t\tneedEnsureSelfP = true\n\t\t}\n\t}")
+				return model, f
+			},
+			wantMatch: "GOMAXPROCS shrink must release self's retired P for any M",
+		},
+		{
+			name: "Mutant_GOMAXPROCSShrinkReleasesSelfPBeforePublish",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_procs.go",
+					"\trtPublishMaxProcs(uint32(n))\n\tneedEnsureSelfP := false\n\tif self != nil {\n\t\tif sp := (*pState)(rtAtomicLoadPtr(&self.p)); sp != nil && sp.id >= int32(n) {\n\t\t\trtReleasePIdle(self)\n\t\t\tneedEnsureSelfP = true\n\t\t}\n\t}",
+					"\tneedEnsureSelfP := false\n\tif self != nil {\n\t\tif sp := (*pState)(rtAtomicLoadPtr(&self.p)); sp != nil && sp.id >= int32(n) {\n\t\t\trtReleasePIdle(self)\n\t\t\tneedEnsureSelfP = true\n\t\t}\n\t}\n\trtPublishMaxProcs(uint32(n))")
+				return model, f
+			},
+			wantMatch: "GOMAXPROCS shrink must release self's retired P for any M",
+		},
 	}
 }

@@ -193,12 +193,28 @@ type rtNamedCopy struct {
 }
 
 type rtRecoverWrapFrame struct {
-	hdr      coroFrameHeader
-	retSz    uintptr
-	extra    *rtNamedCopy
-	nNamed   int32
-	extraCap int32
-	named    [4]rtNamedCopy
+	hdr       coroFrameHeader
+	retSz     uintptr
+	extra     *rtNamedCopy
+	dstackPop *dstackFrame
+	nNamed    int32
+	extraCap  int32
+	named     [4]rtNamedCopy
+}
+
+// rtFreeRecoverWrapIf unwinds an owned dstack frame if a rtRecoverWrapFrame
+// is discarded before completion (e.g., Goexit force-kill or panic unwind).
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtFreeRecoverWrapIf(frame unsafe.Pointer, resumePC uintptr) {
+	if frame != nil && rtRecoverWrapResumePC != 0 && resumePC == rtRecoverWrapResumePC {
+		w := (*rtRecoverWrapFrame)(frame)
+		if ds := w.dstackPop; ds != nil {
+			w.dstackPop = nil
+			dstackUnwindIncluding(ds)
+		}
+	}
 }
 
 // rtRecoverWrapResume drives an optional suspended post-recover defer chain
@@ -241,6 +257,10 @@ func rtRecoverWrapResume(tls, frame, retOut unsafe.Pointer) int32 {
 				memmove(unsafe.Add(retOut, nc.dstOff), nc.srcPtr, nc.sz)
 			}
 		}
+	}
+	if ds := wrap.dstackPop; ds != nil {
+		wrap.dstackPop = nil
+		dstackUnwindIncluding(ds)
 	}
 	return coroDone
 }
@@ -406,6 +426,8 @@ func rtStepGHandleUnwind(mp *mState, gp *g, af unsafe.Pointer) bool {
 		(*coroFrameHeader)(parent).child = nil
 		gp.activeFrame = parent
 		ehFreePanicDeferWrapIf(child, (*coroFrameHeader)(child).resume)
+		rtFreeRecoverWrapIf(child, (*coroFrameHeader)(child).resume)
+		rtUnwindCoroFrameDStackIf(child, (*coroFrameHeader)(child).flags)
 		coroFreeFrame(child)
 		child = parent
 		parent = cframeGetParent(child)

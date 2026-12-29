@@ -321,12 +321,12 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 			case goir.OpMapMake, goir.OpMapLookup, goir.OpMapAssign, goir.OpMapDelete, goir.OpMapIterInit, goir.OpMapIterNext:
 				fl.allocMapEntrySlots(v, allocSlot)
 			case goir.OpMakeIface:
-				if v.NumArgs() >= 1 {
+				if v.NumArgs() >= 1 && !(v.HasFlag(goir.FlagCrossSuspend) && v.NumArgs() == 2) {
 					dt := fl.pl.pkg.Type(v.AuxType())
 					if v.AuxType() == 0 {
 						dt = v.Arg(0).Type()
 					}
-					if dt.Valid() && dt.Kind() != goir.TypeInterface && dt.Size() > 0 && !goir.IsDirectIface(dt) {
+					if dt.Valid() && dt.Kind() != goir.TypeInterface && dt.Size() > 0 && !goir.IsDirectIface(dt) && !goir.IsStaticBoxedConcreteMakeIface(v) {
 						if isLargeAggregate(dt) {
 							if v.HasFlag(goir.FlagDStack) && dt.Size() <= maxStackSlotBytes {
 								slot := allocSlot(max(dt.Size(), 1), dt.Align(), fmt.Sprintf("box_%d", v.ID()))
@@ -459,7 +459,7 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 
 	if fl.hasDefer {
 		fl.deferMask = allocSlot(8, 0, "defer_mask")
-		fl.ehSlot = allocSlot(64, 0, "eh_slot")
+		fl.ehSlot = allocSlot(ehSlotSizeForTarget(fl.pl.opts.Target, fl.tl.wordSize, fl.tl.addrSize), 0, "eh_slot")
 		if fl.useDynamicDefer() {
 			fl.registerRawStackRange(fl.deferMask, 0, fl.pl.internSinglePtrRTTI())
 		} else {

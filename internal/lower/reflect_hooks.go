@@ -14,7 +14,7 @@ func (fl *funcLowerer) emitReflectEntryHook(bi int, gb goir.Block) {
 	if bi != 0 || fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.haveIdenticalUnderlyingType" {
 		return
 	}
-	if fl.pl.opts.Target != nil && fl.pl.opts.Target.IsFreestanding() {
+	if fl.pl.opts.Target != nil && (fl.pl.opts.Target.IsFreestanding() || fl.pl.opts.Target.IsWasm()) {
 		return
 	}
 	if fl.lsig.hasSRet || len(fl.lsig.sig.Results) != 1 || fl.lsig.sig.Results[0] != fl.tl.i1T {
@@ -42,7 +42,7 @@ func (fl *funcLowerer) emitReflectRetHook(gb goir.Block) {
 	if fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.funcLayout" {
 		return
 	}
-	if fl.pl.opts.Target != nil && fl.pl.opts.Target.IsFreestanding() {
+	if fl.pl.opts.Target != nil && (fl.pl.opts.Target.IsFreestanding() || fl.pl.opts.Target.IsWasm()) {
 		return
 	}
 	if gb.NumControls() < 1 {

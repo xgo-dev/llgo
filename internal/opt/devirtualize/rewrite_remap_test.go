@@ -78,11 +78,10 @@ func TestRemapRebuiltValueRestrictsNoValueToPrunedOrElided(t *testing.T) {
 
 	// Direct negative test: an unmapped value in a LIVE block MUST panic loudly.
 	origFn := p.Func("example.com/remap.F")
-	inRPO := make([]bool, origFn.NumBlocks())
-	inRPO[0] = true
-	inRPO[int(bLive.BlockID())] = true
+	prunedRPO := []ssa.BlockID{0, bLive.BlockID()}
+	rw := goir.NewCFGRewriter(p.Derive(), origFn, prunedRPO)
 	// Pruned block value returns ssa.NoValue cleanly.
-	if got := remapRebuiltValue(origFn, deadVal.ID(), nil, inRPO, nil, nil); got != ssa.NoValue {
+	if got := rw.RemapValueStrict(deadVal.ID(), nil, "devirtualize"); got != ssa.NoValue {
 		t.Fatalf("pruned block value remapped to %v, want NoValue", got)
 	}
 	// Missing mapping for a live-block value MUST panic.
@@ -93,7 +92,7 @@ func TestRemapRebuiltValueRestrictsNoValueToPrunedOrElided(t *testing.T) {
 				panicMsg, _ = r.(string)
 			}
 		}()
-		_ = remapRebuiltValue(origFn, liveConst.ID(), nil, inRPO, nil, nil)
+		_ = rw.RemapValueStrict(liveConst.ID(), nil, "devirtualize")
 	}()
 	if !strings.Contains(panicMsg, "missing value remap for live value") {
 		t.Fatalf("expected panic on missing live-value remap, got %q", panicMsg)

@@ -39,9 +39,13 @@ const (
 //     outside standard reflect type-constructor helpers.
 //   - UsesReflectTypeSynth: dynamically derives or synthesizes composite types
 //     (New / Zero / Addr / PointerTo / SliceOf / MapOf / MakeSlice / etc.).
+//   - UsesDynamicIfaceMethod: registers dynamic method closures (abi.Method.Ifn)
+//     via runtime.rtReflectAddDynamicMethodOff, requiring OpIfaceCall closure
+//     context handoff and open-world interface dispatch assumptions.
 type ReachUses struct {
 	UsesReflect, UsesMethodMetadata, UsesDynamicIfaceAssert                bool
 	UsesTypeLinks, UsesStructOf, UsesDirectTypeLinks, UsesReflectTypeSynth bool
+	UsesDynamicIfaceMethod                                                 bool
 	RuntimeInit                                                            RuntimeInitFlags
 }
 
@@ -368,15 +372,12 @@ type FuncSummary struct {
 	HasAtomicOp                  bool                  // Directly executes OpAtomic or calls sync/atomic / internal/runtime/atomic
 	SuppressLoopPreempt          bool                  // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, or runtime pkg)
 	IsNoSplit                    bool                  // //go:nosplit function (prohibits coroutine suspension outside contracted runtime leaf initiators)
-	IsNoWriteBarrier             bool                  // //go:nowritebarrier or //go:nowritebarrierrec
-	IsNoWriteBarrierRec          bool                  // //go:nowritebarrierrec
 	ParamCount                   uint8                 // Signature parameter count (capped at 255) for exact escape attribute checks
 	IsRoot                       bool                  // Entrypoint / init / exported symbol / runtime bridge
 	IsDecl                       bool                  // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
 	NoInterface                  bool                  // //go:nointerface method omitted from runtime RTTI method tables and itabs
 	Escape                       LocalEscape           // Local parameter & closure-env escape masks
 	FactoryReturnType            string                // Concrete type returned via interface (e.g. "*sha256.digest")
-	InlineCost                   int32                 // Estimated instruction cost for inlining
 	InlineCandidate              bool                  // Small body eligible for cross-package inlining
 	InlineBodyHash               [32]byte              // Canonical digest of inline candidate body
 }

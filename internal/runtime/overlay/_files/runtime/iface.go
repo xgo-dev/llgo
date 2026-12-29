@@ -132,98 +132,6 @@ type ifaceWord struct{ tab, data unsafe.Pointer }
 
 type efaceWord struct{ typ, data unsafe.Pointer }
 
-// --- Reflect / RTTI offset resolution ---
-//
-// Offset encoding:
-//   - off == 0: nil
-//   - off > 0 && (off & (1<<30)) != 0: dynamic reflect offset registered via rtReflectAddOff
-//   - off > 0 && (off & (1<<29)) != 0: indirect pointer slot at base + (off & ((1<<29)-1))
-//   - otherwise: direct byte offset base + off (used for embedded abi.Name payloads)
-
-const (
-	reflectOffDynamicTag int32 = 1 << 30
-	reflectOffIndexMask  int32 = reflectOffDynamicTag - 1
-	reflectOffIndirTag   int32 = 1 << 29
-	reflectOffIndirMask  int32 = reflectOffIndirTag - 1
-)
-
-const (
-	reflectOffInitCap = 16
-	reflectOffCap     = 4096
-)
-
-var (
-	reflectOffLock rtMutex
-	reflectOffPtrs unsafe.Pointer // *unsafe.Pointer, atomically published on grow
-	reflectOffCapN int32
-	reflectOffNext uint32 = 1
-)
-
-func rtReflectAddOff(ptr unsafe.Pointer) int32 {
-	if ptr == nil {
-		return 0
-	}
-	reflectOffLock.lock()
-	id := int32(reflectOffNext)
-	if int(id) >= reflectOffCap {
-		reflectOffLock.unlock()
-		return 0
-	}
-	table := reflectOffPtrs
-	if int(id) >= int(reflectOffCapN) {
-		newCap := reflectOffCapN * 2
-		if newCap < reflectOffInitCap {
-			newCap = reflectOffInitCap
-		}
-		if newCap > reflectOffCap {
-			newCap = reflectOffCap
-		}
-		ptrSz := unsafe.Sizeof(unsafe.Pointer(nil))
-		newBuf := rtAllocZeroed(uintptr(newCap) * ptrSz)
-		if newBuf == nil {
-			reflectOffLock.unlock()
-			return 0
-		}
-		if table != nil && reflectOffNext > 1 {
-			memmove(newBuf, table, uintptr(reflectOffNext)*ptrSz)
-			if rtAtomicLoadRelaxed32(&gcPhase) == gcPhaseMark {
-				gcWriteBarrierRange(newBuf, uintptr(reflectOffNext)*ptrSz)
-			}
-		}
-		rtAtomicStorePtrWB(&reflectOffPtrs, newBuf)
-		reflectOffCapN = newCap
-		table = newBuf
-	}
-	*(*unsafe.Pointer)(unsafe.Add(table, uintptr(id)*unsafe.Sizeof(unsafe.Pointer(nil)))) = ptr
-	rtAtomicStore32(&reflectOffNext, uint32(id+1))
-	reflectOffLock.unlock()
-	return reflectOffDynamicTag | id
-}
-
-//go:nosplit
-func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer {
-	if off == 0 {
-		return nil
-	}
-	if off > 0 && (off&reflectOffDynamicTag) != 0 {
-		id := off & reflectOffIndexMask
-		limit := rtAtomicLoad32(&reflectOffNext)
-		table := rtAtomicLoadPtr(&reflectOffPtrs)
-		if table != nil && id > 0 && uint32(id) < limit {
-			return *(*unsafe.Pointer)(unsafe.Add(table, uintptr(id)*unsafe.Sizeof(unsafe.Pointer(nil))))
-		}
-		return nil
-	}
-	if base == nil {
-		return nil
-	}
-	if off > 0 && (off&reflectOffIndirTag) != 0 {
-		slotOff := off & reflectOffIndirMask
-		return *(*unsafe.Pointer)(unsafe.Add(base, int(slotOff)))
-	}
-	return unsafe.Add(base, int(off))
-}
-
 // --- abi.Name & type descriptor introspection ---
 
 //go:nosplit
@@ -347,18 +255,6 @@ func rtTypeUncommon(t *rtABIType) *rtABIUncommonType {
 	return (*rtABIUncommonType)(unsafe.Add(unsafe.Pointer(t), base))
 }
 
-func convT(rtti, src unsafe.Pointer) unsafe.Pointer {
-	var sz uintptr
-	if rtti != nil {
-		sz = (*rtABIType)(rtti).size
-	}
-	p := rtAllocZeroed(sz)
-	if sz > 0 && src != nil {
-		memmove(p, src, sz)
-	}
-	return p
-}
-
 //go:nosplit
 func itabType(tab unsafe.Pointer) unsafe.Pointer {
 	if tab == nil {
@@ -394,14 +290,10 @@ var (
 
 //go:nosplit
 func itabCacheSlot(wantInter *rtABIInterfaceType, actual *rtABIType) uintptr {
-	a := uint64(uintptr(unsafe.Pointer(wantInter)) >> 3)
-	b := uint64(uintptr(unsafe.Pointer(actual)) >> 3)
-	h := a*0x9e3779b97f4a7c15 ^ b*0xbf58476d1ce4e5b9
-	h ^= h >> 30
-	h *= 0x94d049bb133111eb
-	h ^= h >> 27
-	h ^= h >> 13
-	return uintptr(h) & (itabCacheSize - 1)
+	a := uintptr(unsafe.Pointer(wantInter)) >> 4
+	b := uintptr(unsafe.Pointer(actual)) >> 4
+	h := a*2654435761 ^ b
+	return (h ^ (h >> 10)) & (itabCacheSize - 1)
 }
 
 //go:nosplit
@@ -512,10 +404,10 @@ func methodSigMatches(imSig, cmSig *rtABIType) bool {
 		((imSig.hash == cmSig.hash && imName == cmName) || stripConcreteRecvSigStr(cmName, imName))
 }
 
-func findConcreteMethod(wantInter *rtABIInterfaceType, actual *rtABIType, ut *rtABIUncommonType, im *rtABIImethod) unsafe.Pointer {
+func findConcreteMethodFull(wantInter *rtABIInterfaceType, actual *rtABIType, ut *rtABIUncommonType, im *rtABIImethod) (fn, ctx unsafe.Pointer, isDyn bool) {
 	imName := rtABIName{bytes: (*byte)(rtReflectResolveOff(unsafe.Pointer(wantInter), im.name))}
 	if imName.bytes == nil {
-		return nil
+		return nil, nil, false
 	}
 	imNameStr := rtNameString(imName)
 	imExported := rtNameIsExported(imName)
@@ -550,9 +442,14 @@ func findConcreteMethod(wantInter *rtABIInterfaceType, actual *rtABIType, ut *rt
 		if !methodSigMatches(imSig, cmSig) {
 			continue
 		}
-		return rtReflectResolveOff(unsafe.Pointer(actual), cm.ifn)
+		return rtResolveDynMethod(unsafe.Pointer(actual), cm.ifn)
 	}
-	return nil
+	return nil, nil, false
+}
+
+func findConcreteMethod(wantInter *rtABIInterfaceType, actual *rtABIType, ut *rtABIUncommonType, im *rtABIImethod) unsafe.Pointer {
+	fn, _, _ := findConcreteMethodFull(wantInter, actual, ut, im)
+	return fn
 }
 
 func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer) unsafe.Pointer {
@@ -589,28 +486,50 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 	}
 
 	var stackFns [16]unsafe.Pointer
+	var stackCtxs [16]unsafe.Pointer
+	hasDyn := false
 	for i := 0; i < need; i++ {
-		fn := findConcreteMethod(wantInter, actual, ut, &wantInter.methods[i])
+		fn, ctx, isDyn := findConcreteMethodFull(wantInter, actual, ut, &wantInter.methods[i])
 		if fn == nil {
 			itabCacheStore(wantInter, actual, nil)
 			return nil
 		}
+		if isDyn {
+			hasDyn = true
+		}
 		if i < len(stackFns) {
 			stackFns[i] = fn
+			stackCtxs[i] = ctx
 		}
 	}
 	ptrSz, funOff := unsafe.Sizeof(uintptr(0)), unsafe.Offsetof(rtABIITab{}.fun)
-	outRaw := rtAllocZeroed(funOff + uintptr(need)*ptrSz)
+	allocSz := funOff + uintptr(need)*ptrSz
+	if hasDyn {
+		allocSz = funOff + 2*uintptr(need)*ptrSz
+	}
+	outRaw := rtAllocZeroed(allocSz)
 	out := (*rtABIITab)(outRaw)
 	out.inter, out.typ, out.hash = wantInter, actual, actual.hash
 	for i := 0; i < need; i++ {
-		var fn unsafe.Pointer
+		var fn, ctx unsafe.Pointer
 		if i < len(stackFns) {
-			fn = stackFns[i]
+			fn, ctx = stackFns[i], stackCtxs[i]
 		} else {
-			fn = findConcreteMethod(wantInter, actual, ut, &wantInter.methods[i])
+			fn, ctx, _ = findConcreteMethodFull(wantInter, actual, ut, &wantInter.methods[i])
 		}
 		*(*unsafe.Pointer)(unsafe.Add(outRaw, funOff+uintptr(i)*ptrSz)) = fn
+		if hasDyn {
+			*(*unsafe.Pointer)(unsafe.Add(outRaw, funOff+uintptr(need+i)*ptrSz)) = ctx
+		}
+	}
+	if hasDyn {
+		if rtItabHasInlineFlags {
+			*(*uint32)(unsafe.Add(outRaw, rtItabFlagsOffset)) = itabFlagHasCtx
+		}
+		if rtAtomicLoadRelaxed32(&gcPhase) == gcPhaseMark {
+			gcWriteBarrierRange(outRaw, allocSz)
+		}
+		rtRegisterDynItab(outRaw, need)
 	}
 	itabCacheStore(wantInter, actual, outRaw)
 	return outRaw

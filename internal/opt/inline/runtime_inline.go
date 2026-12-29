@@ -212,7 +212,7 @@ func tryCloneErasedRuntimeInst(
 	blk ssa.BlockID,
 	v goir.Value,
 	args []ssa.ValueID,
-	valMap map[ssa.ValueID]ssa.ValueID,
+	lookup func(ssa.ValueID) ssa.ValueID,
 	dbg *inlineDebugCtx,
 ) (ssa.ValueID, bool, error) {
 	switch v.Op() {
@@ -234,7 +234,7 @@ func tryCloneErasedRuntimeInst(
 			if err != nil {
 				return ssa.NoValue, true, err
 			}
-			ptrID := valMap[srcLoad.ArgID(0)]
+			ptrID := lookup(srcLoad.ArgID(0))
 			if fd.Offset != 0 {
 				offV := fb.AddConstInt(blk, uptrTID, fd.Offset)
 				p := fb.Block(blk).AddOp(goir.OpPtrAdd, unsafePtrTID, ssa.NoValue, 0, 0, 0, ptrID, offV)
@@ -244,7 +244,7 @@ func tryCloneErasedRuntimeInst(
 			ptrFldTID := typeIdx.FindOrAddPointerType(fldTID)
 			fldPtr := fb.Block(blk).AddOp(goir.OpConvert, ptrFldTID, ssa.NoValue, 0, 0, ptrFldTID, ptrID)
 			stampDebug(fb, fldPtr.ID(), v, dbg)
-			loaded := fb.Block(blk).AddOp(goir.OpLoad, fldTID, valMap[srcLoad.MemoryArg()], 0, 0, 0, fldPtr.ID())
+			loaded := fb.Block(blk).AddOp(goir.OpLoad, fldTID, lookup(srcLoad.MemoryArg()), 0, 0, 0, fldPtr.ID())
 			stampDebug(fb, loaded.ID(), v, dbg)
 			return loaded.ID(), true, nil
 		}

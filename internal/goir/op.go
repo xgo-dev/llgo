@@ -312,6 +312,7 @@ const (
 	FlagUnlikely                             // Hint to LIR lowering that BlockIf branch on this bool condition is cold (llvm.expect.i1(..., false))
 	FlagExternWeak                           // OpGlobalAddr / OpFuncAddr targets an extern_weak symbol that may link as NULL
 	FlagRelaxedAtomic                        // OpLoad performs a provenance-gated relaxed atomic read (stdlib internal/sync.Mutex.state spin-reads)
+	FlagCrossSuspend                         // Non-escaping allocation whose lifetime crosses a MaySuspend site (Per-G LIFO dstack candidate)
 )
 
 const (

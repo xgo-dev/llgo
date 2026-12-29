@@ -84,18 +84,10 @@ func findPromotedAllocs(
 	}
 
 	// Build use-list across all reachable blocks for fast derived-pointer tracing.
-	users := make(map[ssa.ValueID][]ssa.ValueID)
+	users := goir.BuildUseIndex(fn, rpo).Users
 	retControls := make(map[ssa.ValueID]bool)
 	for _, bid := range rpo {
 		b := fn.Block(bid)
-		for pos := range b.NumValues() {
-			vid := b.ValueID(pos)
-			v := fn.Value(vid)
-			for ai := range v.NumArgs() {
-				arg := v.ArgID(ai)
-				users[arg] = append(users[arg], vid)
-			}
-		}
 		if b.Kind() == goir.BlockRet || b.Kind() == goir.BlockExit {
 			for ci := range b.NumControls() {
 				retControls[b.Control(ci)] = true
@@ -138,13 +130,7 @@ func findPromotedAllocs(
 			// Find pointer result ValueID of this OpAlloc.
 			ptrID := ssa.NoValue
 			if v.Type().IsTuple() {
-				for j := pos + 1; j < b.NumValues(); j++ {
-					pv := fn.Value(b.ValueID(j))
-					if pv.Op() == goir.OpSelectN && pv.ArgID(0) == vid && !pv.IsMemory() {
-						ptrID = pv.ID()
-						break
-					}
-				}
+				ptrID, _ = goir.FindAdjacentTupleProjs(b, pos, vid)
 			} else if !v.IsMemory() {
 				ptrID = vid
 			}
@@ -301,7 +287,7 @@ func noEscapeCallSafeAcrossSuspends(
 	noEscCall goir.Value,
 	siteSet map[ssa.ValueID]bool,
 	rawLive []bitvec.BitVec,
-	users map[ssa.ValueID][]ssa.ValueID,
+	users [][]ssa.ValueID,
 	retControls map[ssa.ValueID]bool,
 ) bool {
 	callID := noEscCall.ID()
@@ -391,7 +377,7 @@ func selfNoEscapeStoreOnlyCompared(
 	allocPtrID ssa.ValueID,
 	dst ssa.ValueID,
 	storeID ssa.ValueID,
-	users map[ssa.ValueID][]ssa.ValueID,
+	users [][]ssa.ValueID,
 	retControls map[ssa.ValueID]bool,
 ) bool {
 	// Ensure the struct containing dst is never whole-loaded (which could copy

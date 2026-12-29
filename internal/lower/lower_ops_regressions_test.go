@@ -469,8 +469,14 @@ func RangeNoSuspend(m map[int]int) int {
 		}
 		fnSusp := cgu.Func("example.com/mapcoro.RangeSuspend")
 		inits := findCallsBySym(fnSusp, "runtime.mapiterinit")
-		if len(inits) != 1 || fnSusp.Value(inits[0].ArgID(2)).AuxSym != "runtime.gcAlloc" {
-			t.Fatalf("%s/%s RangeSuspend must heap-allocate maps.Iter via gcAlloc", tc.goos, tc.goarch)
+		if tc.goarch == "amd64" {
+			if len(inits) != 1 || countCallSym(fnSusp, "runtime.dstackPush") != 1 || countCallSym(fnSusp, "runtime.gcAlloc") != 0 {
+				t.Fatalf("%s/%s RangeSuspend should allocate maps.Iter via dstackPush with 0 gcAlloc", tc.goos, tc.goarch)
+			}
+		} else {
+			if len(inits) != 1 || fnSusp.Value(inits[0].ArgID(2)).AuxSym != "runtime.gcAlloc" {
+				t.Fatalf("%s/%s RangeSuspend must heap-allocate maps.Iter via gcAlloc on 32-bit", tc.goos, tc.goarch)
+			}
 		}
 		fnRes := cgu.Func("example.com/mapcoro.RangeSuspend$resume")
 		foundOff := false

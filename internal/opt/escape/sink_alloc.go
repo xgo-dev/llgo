@@ -58,7 +58,6 @@ func planColdEntryAllocSplits(
 		return nil
 	}
 	nBlocks := fn.NumBlocks()
-	nVals := fn.NumValues()
 	reachable := make([]bool, nBlocks)
 	for _, bid := range rpo {
 		reachable[bid] = true
@@ -66,19 +65,10 @@ func planColdEntryAllocSplits(
 
 	// Exclude explicit named-result slots when any defer could call recover()
 	// (or when no OpDeferPush is present, preserving synthetic ResultSlot tests).
-	excluded := make(map[ssa.ValueID]bool, fn.NumResultSlots()*2)
+	var excluded map[ssa.ValueID]bool
 	hasDefer, deferMayRecover := funcDeferMayRecover(pkg, fn, rpo)
 	if !hasDefer || deferMayRecover {
-		for ri := range fn.NumResultSlots() {
-			sid := fn.ResultSlot(ri)
-			if sid == ssa.NoValue {
-				continue
-			}
-			excluded[sid] = true
-			if sv := fn.Value(sid); sv.Op() == goir.OpSelectN && sv.NumArgs() == 1 {
-				excluded[sv.ArgID(0)] = true
-			}
-		}
+		excluded = goir.ResultSlotExclusions(fn)
 	}
 
 	type cand struct {
@@ -107,22 +97,11 @@ func planColdEntryAllocSplits(
 			continue
 		}
 		blk := fn.Block(allocBlk)
-		var ptrID, memOutID ssa.ValueID
-		var ptrTID goir.TypeID
-		for vi := range blk.NumValues() {
-			sv := blk.Value(vi)
-			if sv.Op() == goir.OpSelectN && sv.NumArgs() == 1 && sv.ArgID(0) == allocID {
-				if sv.IsMemory() {
-					memOutID = sv.ID()
-				} else if sv.AuxInt() == 0 {
-					ptrID = sv.ID()
-					ptrTID = sv.TypeID()
-				}
-			}
-		}
+		ptrID, memOutID := goir.FindTupleProjs(blk, allocID)
 		if ptrID == ssa.NoValue || memOutID == ssa.NoValue || excluded[ptrID] {
 			continue
 		}
+		ptrTID := fn.Value(ptrID).TypeID()
 		cands = append(cands, cand{
 			allocID:  allocID,
 			allocBlk: allocBlk,
@@ -136,42 +115,21 @@ func planColdEntryAllocSplits(
 		return nil
 	}
 
-	users := make([][]ssa.ValueID, nVals)
-	usedInCtrl := make([]bool, nVals)
-	valPos := make([]int, nVals)
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for vi := range b.NumValues() {
-			vid := b.ValueID(vi)
-			valPos[vid] = vi
-			v := fn.Value(vid)
-			for ai := range v.NumArgs() {
-				if arg := v.ArgID(ai); arg != ssa.NoValue {
-					users[arg] = append(users[arg], vid)
-				}
-			}
-		}
-		for ci := range b.NumControls() {
-			if ctrl := b.Control(ci); ctrl != ssa.NoValue {
-				usedInCtrl[ctrl] = true
-			}
-		}
-	}
-
-	origInMem := computeOrigBlockInMem(fn, rpo, reachable)
-	df := computeDomFrontiers(fn, dt, rpo, reachable)
+	useIdx := goir.BuildUseIndex(fn, rpo)
+	origInMem := goir.ComputeBlockInMem(fn, rpo)
+	dt.ComputeFrontiers(fn)
 
 	var plans []allocSplitPlan
 	usedPtrs := make(map[ssa.ValueID]bool, len(cands))
 	for _, c := range cands {
 		plan, ok := buildSingleAllocSplitPlan(
-			pkg, fn, dt, rpo, reachable, blockLoops, users, usedInCtrl, valPos, origInMem, df,
-			c.allocID, c.allocBlk, valPos[c.allocID], c.ptrID, c.memOutID, c.elemTID, c.ptrTID, facts, opts,
+			pkg, fn, dt, rpo, reachable, blockLoops, useIdx.Users, useIdx.UsedInCtrl, useIdx.ValPos, origInMem,
+			c.allocID, c.allocBlk, useIdx.ValPos[c.allocID], c.ptrID, c.memOutID, c.elemTID, c.ptrTID, facts, opts,
 		)
 		if !ok {
 			continue
 		}
-		if hasCrossPlanConflict(pkg, fn, reachable, plans, &plan, usedPtrs, c.ptrID, users) {
+		if hasCrossPlanConflict(pkg, fn, reachable, plans, &plan, usedPtrs, c.ptrID, useIdx.Users) {
 			continue
 		}
 		usedPtrs[c.ptrID] = true
@@ -290,7 +248,7 @@ func blockHasSurvivingMemOpFrom(
 	b := fn.Block(bid)
 	for vi := startPos; vi < b.NumValues(); vi++ {
 		v := b.Value(vi)
-		if !v.IsMemory() && !isTupleWithTrailingMem(v.Type()) {
+		if !v.IsMemory() && !goir.IsTupleWithTrailingMem(v.Type()) {
 			continue
 		}
 		vid := v.ID()
@@ -321,7 +279,6 @@ func buildSingleAllocSplitPlan(
 	usedInCtrl []bool,
 	valPos []int,
 	origInMem []ssa.ValueID,
-	df [][]ssa.BlockID,
 	allocID ssa.ValueID,
 	allocBlk ssa.BlockID,
 	allocPos int,
@@ -590,7 +547,7 @@ func buildSingleAllocSplitPlan(
 	work := append([]ssa.BlockID(nil), defBlocks...)
 	for head := 0; head < len(work); head++ {
 		d := work[head]
-		for _, y := range df[d] {
+		for _, y := range dt.Frontier(d) {
 			if y == allocBlk || !dt.Dominates(allocBlk, y) || inRegionEntry[y] > 0 || !liveInSSA[y] || phiBlocks[y] {
 				continue
 			}

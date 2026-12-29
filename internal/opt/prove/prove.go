@@ -370,6 +370,49 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 					}
 				}
 
+			case goir.OpConvert:
+				if v.NumArgs() == 1 {
+					srcID := v.ArgID(0)
+					srcT, dstT := v.Arg(0).Type(), v.Type()
+					sk, dk := srcT.Kind(), dstT.Kind()
+					switch {
+					case isSignedIntKind(sk) && isSignedIntKind(dk) && dstT.Size() >= srcT.Size():
+						if r, ok := ft.getRange(srcID); ok {
+							ft.tightenRange(vid, r.min, r.max)
+							if r.min >= 0 {
+								ft.tightenUintRange(vid, uint64(r.min), uint64(r.max))
+							}
+						}
+						ft.addRel(vid, srcID, false, false)
+						ft.addRel(srcID, vid, false, false)
+					case isUnsignedKind(sk) && isUnsignedKind(dk) && dstT.Size() >= srcT.Size():
+						if ur, ok := ft.getUintRange(srcID); ok {
+							ft.tightenUintRange(vid, ur.min, ur.max)
+							if ur.max <= math.MaxInt64 {
+								ft.tightenRange(vid, int64(ur.min), int64(ur.max))
+							}
+						}
+						ft.addRel(vid, srcID, false, true)
+						ft.addRel(srcID, vid, false, true)
+					case isUnsignedKind(sk) && isSignedIntKind(dk) && dstT.Size() > srcT.Size():
+						if ur, ok := ft.getUintRange(srcID); ok && ur.max <= math.MaxInt64 {
+							ft.tightenRange(vid, int64(ur.min), int64(ur.max))
+							ft.tightenUintRange(vid, ur.min, ur.max)
+						}
+						ft.addRel(vid, srcID, false, true)
+						ft.addRel(srcID, vid, false, true)
+						ft.addRel(vid, srcID, false, false)
+						ft.addRel(srcID, vid, false, false)
+					case isSignedIntKind(sk) && isUnsignedKind(dk) && dstT.Size() >= srcT.Size():
+						if r, ok := ft.getRange(srcID); ok && r.min >= 0 {
+							ft.tightenUintRange(vid, uint64(r.min), uint64(r.max))
+							ft.tightenRange(vid, r.min, r.max)
+							ft.addRel(vid, srcID, false, true)
+							ft.addRel(srcID, vid, false, true)
+						}
+					}
+				}
+
 			case goir.OpAdd:
 				if v.NumArgs() == 2 && isSignedIntKind(v.Type().Kind()) {
 					maxS := maxSignedForType(v.Type())
@@ -386,6 +429,23 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 							}
 						}
 					}
+				} else if v.NumArgs() == 2 && isUnsignedKind(v.Type().Kind()) {
+					if maxU, okT := typeUintRange(v.Type()); okT {
+						ua, okA := ft.getUintRange(v.ArgID(0))
+						ub, okB := ft.getUintRange(v.ArgID(1))
+						if okA && okB && ua.max <= maxU.max-ub.max {
+							ft.tightenUintRange(vid, ua.min+ub.min, ua.max+ub.max)
+							if ua.max+ub.max <= math.MaxInt64 {
+								ft.tightenRange(vid, int64(ua.min+ub.min), int64(ua.max+ub.max))
+							}
+							if ub.min > 0 {
+								ft.addRel(v.ArgID(0), vid, true, true)
+							}
+							if ua.min > 0 {
+								ft.addRel(v.ArgID(1), vid, true, true)
+							}
+						}
+					}
 				}
 
 			case goir.OpSub:
@@ -395,6 +455,16 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 					if okA && okB && rb.min >= 0 && ra.min >= rb.max {
 						ft.tightenRange(vid, ra.min-rb.max, ra.max-rb.min)
 						ft.addRel(vid, v.ArgID(0), rb.min > 0, false)
+					}
+				} else if v.NumArgs() == 2 && isUnsignedKind(v.Type().Kind()) {
+					ua, okA := ft.getUintRange(v.ArgID(0))
+					ub, okB := ft.getUintRange(v.ArgID(1))
+					if okA && okB && ua.min >= ub.max {
+						ft.tightenUintRange(vid, ua.min-ub.max, ua.max-ub.min)
+						if ua.max-ub.min <= math.MaxInt64 {
+							ft.tightenRange(vid, int64(ua.min-ub.max), int64(ua.max-ub.min))
+						}
+						ft.addRel(vid, v.ArgID(0), ub.min > 0, true)
 					}
 				}
 
@@ -514,8 +584,22 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 								}
 							}
 							ft.tightenRange(length, minLen, math.MaxInt64)
+							ft.tightenUintRange(length, uint64(minLen), math.MaxUint64)
 							if canonLen != length {
 								ft.tightenRange(canonLen, minLen, math.MaxInt64)
+								ft.tightenUintRange(canonLen, uint64(minLen), math.MaxUint64)
+							}
+						} else if uIdx, ok := ft.getUintRange(idx); ok && uIdx.min < math.MaxUint64 {
+							minLen := uIdx.min + 1
+							ft.tightenUintRange(length, minLen, math.MaxUint64)
+							if minLen <= math.MaxInt64 {
+								ft.tightenRange(length, int64(minLen), math.MaxInt64)
+							}
+							if canonLen != length {
+								ft.tightenUintRange(canonLen, minLen, math.MaxUint64)
+								if minLen <= math.MaxInt64 {
+									ft.tightenRange(canonLen, int64(minLen), math.MaxInt64)
+								}
 							}
 						}
 						ft.addRel(idx, length, true, unsigned)

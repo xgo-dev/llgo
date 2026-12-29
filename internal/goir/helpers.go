@@ -371,6 +371,161 @@ func BuildValueUsers(fn Func) [][]ssa.ValueID {
 	return users
 }
 
+// ValueUseIndex holds per-value direct data-argument users, block-control use
+// flags, and intra-block instruction positions computed in one pass over rpo.
+type ValueUseIndex struct {
+	Users      [][]ssa.ValueID
+	UsedInCtrl []bool
+	ValPos     []int
+}
+
+// BuildUseIndex indexes direct data-argument uses, block controls, and
+// intra-block value positions over rpo in one linear scan.
+func BuildUseIndex(fn Func, rpo []ssa.BlockID) ValueUseIndex {
+	nVals := fn.NumValues()
+	idx := ValueUseIndex{
+		Users:      make([][]ssa.ValueID, nVals),
+		UsedInCtrl: make([]bool, nVals),
+		ValPos:     make([]int, nVals),
+	}
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			vid := b.ValueID(vi)
+			idx.ValPos[vid] = vi
+			v := fn.Value(vid)
+			for ai := range v.NumArgs() {
+				if arg := v.ArgID(ai); arg != ssa.NoValue {
+					idx.Users[arg] = append(idx.Users[arg], vid)
+				}
+			}
+		}
+		for ci := range b.NumControls() {
+			if ctrl := b.Control(ci); ctrl != ssa.NoValue {
+				idx.UsedInCtrl[ctrl] = true
+			}
+		}
+	}
+	return idx
+}
+
+// FindAdjacentTupleProjs scans OpSelectN projections immediately following
+// defIdx in block b for tupleID, returning slot-0 data projection and trailing
+// memory projection ValueIDs (ssa.NoValue when absent).
+func FindAdjacentTupleProjs(b Block, defIdx int, tupleID ssa.ValueID) (valID, memID ssa.ValueID) {
+	for j := defIdx + 1; j < b.NumValues(); j++ {
+		sv := b.Value(j)
+		if sv.Op() != OpSelectN || sv.NumArgs() != 1 || sv.ArgID(0) != tupleID {
+			break
+		}
+		if sv.IsMemory() {
+			memID = sv.ID()
+		} else if sv.AuxInt() == 0 {
+			valID = sv.ID()
+		}
+	}
+	return valID, memID
+}
+
+// FindTupleProjs scans block b for OpSelectN projections of tupleID, returning
+// slot-0 data projection and trailing memory projection ValueIDs.
+func FindTupleProjs(b Block, tupleID ssa.ValueID) (valID, memID ssa.ValueID) {
+	for vi := range b.NumValues() {
+		sv := b.Value(vi)
+		if sv.Op() == OpSelectN && sv.NumArgs() == 1 && sv.ArgID(0) == tupleID {
+			if sv.IsMemory() {
+				memID = sv.ID()
+			} else if sv.AuxInt() == 0 {
+				valID = sv.ID()
+			}
+		}
+	}
+	return valID, memID
+}
+
+// ResultSlotExclusions returns the set of explicit named-result slot pointers
+// (and their underlying OpAlloc/OpHeapAlloc tuple producers) on fn.
+func ResultSlotExclusions(fn Func) map[ssa.ValueID]bool {
+	excluded := make(map[ssa.ValueID]bool, fn.NumResultSlots()*2)
+	for ri := range fn.NumResultSlots() {
+		sid := fn.ResultSlot(ri)
+		if sid == ssa.NoValue {
+			continue
+		}
+		excluded[sid] = true
+		if sv := fn.Value(sid); sv.Op() == OpSelectN && sv.NumArgs() == 1 {
+			excluded[sv.ArgID(0)] = true
+		}
+	}
+	return excluded
+}
+
+// ComputeBlockInMem computes the unique incoming TypeMem token at entry to
+// every reachable block in fn over rpo via forward fixed-point propagation.
+func ComputeBlockInMem(fn Func, rpo []ssa.BlockID) []ssa.ValueID {
+	nBlocks := fn.NumBlocks()
+	if nBlocks == 0 || len(rpo) == 0 {
+		return make([]ssa.ValueID, nBlocks)
+	}
+	reachable := make([]bool, nBlocks)
+	for _, bid := range rpo {
+		reachable[bid] = true
+	}
+	memPhi := make([]ssa.ValueID, nBlocks)
+	lastMem := make([]ssa.ValueID, nBlocks)
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == OpPhi && v.IsMemory() {
+				memPhi[bid] = v.ID()
+				lastMem[bid] = v.ID()
+			} else if v.IsMemory() {
+				lastMem[bid] = v.ID()
+			}
+		}
+	}
+	inMem := make([]ssa.ValueID, nBlocks)
+	outMem := make([]ssa.ValueID, nBlocks)
+	outMem[0] = lastMem[0]
+	for _, bid := range rpo[1:] {
+		if memPhi[bid] != ssa.NoValue {
+			inMem[bid] = memPhi[bid]
+			outMem[bid] = lastMem[bid]
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, bid := range rpo[1:] {
+			if memPhi[bid] != ssa.NoValue {
+				continue
+			}
+			blk := fn.Block(bid)
+			var m ssa.ValueID
+			for pi := range blk.NumPreds() {
+				p := blk.Pred(pi)
+				if reachable[p] && outMem[p] != ssa.NoValue {
+					m = outMem[p]
+					break
+				}
+			}
+			if m != inMem[bid] {
+				inMem[bid] = m
+				changed = true
+			}
+			nextOut := m
+			if lastMem[bid] != ssa.NoValue {
+				nextOut = lastMem[bid]
+			}
+			if nextOut != outMem[bid] {
+				outMem[bid] = nextOut
+				changed = true
+			}
+		}
+	}
+	return inMem
+}
+
 // IsPureAddressCompareUintptr reports whether a ptr->uintptr OpConvert vid
 // flows exclusively through integer arithmetic into pure comparisons (e.g.
 // slices.overlaps address-range checks) without ever escaping to a pointer

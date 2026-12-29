@@ -1,4 +1,4 @@
-//go:build llgo && !freestanding
+//go:build llgo && (!freestanding || wasm)
 
 package runtime
 
@@ -194,16 +194,6 @@ func reflectTypelinks() ([]unsafe.Pointer, [][]int32) {
 	entry := &rtTypelinkOffCache{gen: gen, sections: secs, offsets: offs}
 	atomicStorePointer(&rtTypelinkOffPtr, unsafe.Pointer(entry))
 	return secs, offs
-}
-
-//go:linkname reflectliteResolveNameOff internal/reflectlite.resolveNameOff
-func reflectliteResolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(ptrInModule, off)
-}
-
-//go:linkname reflectliteResolveTypeOff internal/reflectlite.resolveTypeOff
-func reflectliteResolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(rtype, off)
 }
 
 //go:linkname reflectResolveNameOff reflect.resolveNameOff
