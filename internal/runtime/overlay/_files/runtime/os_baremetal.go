@@ -26,14 +26,6 @@ var bmHeapStart byte
 //llgointernal:weak
 var bmHeapEnd byte
 
-//go:linkname bmStdHeapStart C._heap_start
-//llgointernal:weak
-var bmStdHeapStart byte
-
-//go:linkname bmStdHeapEnd C._heap_end
-//llgointernal:weak
-var bmStdHeapEnd byte
-
 var (
 	bmHeapCur    uintptr
 	bmHeapLimit  uintptr
@@ -84,10 +76,6 @@ func bmInitHeap() {
 	bmHeapInited = true
 	start := uintptr(unsafe.Pointer(&bmHeapStart))
 	end := uintptr(unsafe.Pointer(&bmHeapEnd))
-	if start == 0 || end <= start {
-		start = uintptr(unsafe.Pointer(&bmStdHeapStart))
-		end = uintptr(unsafe.Pointer(&bmStdHeapEnd))
-	}
 	if start != 0 && end > start {
 		bmHeapCur = (start + 7) &^ 7
 		bmHeapLimit = end &^ 7
