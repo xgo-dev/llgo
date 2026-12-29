@@ -89,3 +89,31 @@ func TestRecursiveNamedTypeLiterals(t *testing.T) {
 	t19s := &[10]recursiveNamedT19{}
 	_ = recursiveNamedT18(t19s)
 }
+
+type recursiveStateFn func(*recursiveCounter) recursiveStateFn
+
+type recursiveCounter struct {
+	value int
+	max   int
+	state recursiveStateFn
+}
+
+func recursiveCountState(c *recursiveCounter) recursiveStateFn {
+	c.value++
+	if c.value >= c.max {
+		return nil
+	}
+	return recursiveCountState
+}
+
+func TestRecursiveFuncAndStructStateMachine(t *testing.T) {
+	c := &recursiveCounter{max: 5, state: recursiveCountState}
+	steps := 0
+	for c.state != nil {
+		c.state = c.state(c)
+		steps++
+	}
+	if c.value != 5 || steps != 5 {
+		t.Fatalf("state machine value=%d steps=%d, want 5, 5", c.value, steps)
+	}
+}

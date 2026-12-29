@@ -3,6 +3,7 @@ package syntax_test
 import (
 	"slices"
 	"testing"
+	"unsafe"
 )
 
 type signedNum interface {
@@ -98,4 +99,70 @@ func TestGenericsConstraintsClosuresAndInterfaces(t *testing.T) {
 	if !slices.Equal(doubled, []int64{4, 8, 12}) {
 		t.Fatalf("mapSlice = %v", doubled)
 	}
+}
+
+type genericInteger interface {
+	~int | ~int32 | ~int64
+}
+
+func genericRecur1[T genericInteger](n T) T {
+	if n == 0 || n == 1 {
+		return T(1)
+	}
+	return n * genericRecur2(n-1)
+}
+
+func genericRecur2[T genericInteger](n T) T {
+	list := make([]T, n)
+	for i := range list {
+		list[i] = T(i + 1)
+	}
+	var sum T
+	for _, elt := range list {
+		sum += elt
+	}
+	return sum + genericRecur1(n-1)
+}
+
+func TestGenericMutualRecursionLocalType(t *testing.T) {
+	type localInt int
+	if got, want := genericRecur1[localInt](5), localInt(110); got != want {
+		t.Fatalf("genericRecur1[localInt](5) = %d, want %d", got, want)
+	}
+}
+
+type genericUnsafeInner[T any] struct {
+	n1 T
+	n2 T
+}
+
+type genericUnsafeOuter[T any] struct {
+	m0 T
+	m1 int32
+	m2 genericUnsafeInner[T]
+}
+
+func (m *genericUnsafeOuter[T]) checkLayout(t *testing.T, wantAlign, wantOff1, wantOff2 uintptr) {
+	t.Helper()
+	if got := unsafe.Alignof(m.m2); got != wantAlign {
+		t.Fatalf("unsafe.Alignof(m.m2) = %d, want %d", got, wantAlign)
+	}
+	if got := unsafe.Offsetof(m.m2); got != wantOff1 {
+		t.Fatalf("unsafe.Offsetof(m.m2) = %d, want %d", got, wantOff1)
+	}
+	if got := unsafe.Offsetof(m.m2.n2); got != wantOff2 {
+		t.Fatalf("unsafe.Offsetof(m.m2.n2) = %d, want %d", got, wantOff2)
+	}
+}
+
+func TestGenericUnsafeNestedAlignOffset(t *testing.T) {
+	m1 := genericUnsafeOuter[bool]{}
+	m1.checkLayout(t, 1, 8, 1)
+	m2 := genericUnsafeOuter[int64]{}
+	align64 := unsafe.Alignof(int64(0))
+	off1 := uintptr(12)
+	if align64 >= 8 {
+		off1 = 16
+	}
+	m2.checkLayout(t, align64, off1, 8)
 }
