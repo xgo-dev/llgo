@@ -393,7 +393,7 @@ func ehPrintTrace(tr *ehPanicTrace) {
 				break
 			}
 		}
-		nLog := ehPCLNExpandNoAlloc(&pe, q, &refs)
+		nLog := ehPCLNExpandNoAlloc(pe, q, &refs)
 		if nLog == 0 {
 			if pe.flags&pclnFlagCompact != 0 {
 				nLen := ehPCLNFormatV2FuncName(&nameBuf, uintptr(pe.payload))

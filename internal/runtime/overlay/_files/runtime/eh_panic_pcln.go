@@ -320,8 +320,8 @@ func ehPCLNReadV1Range(p uintptr, idx int32) ehPCLNInlNode {
 
 //go:nosplit
 //go:nowritebarrierrec
-func ehPCLNExpandNoAlloc(e *pclnRawEntry, queryPC uintptr, out *[ehMaxInlineDepth]ehPCLNFrameRef) int {
-	if e == nil || e.payload == nil || queryPC < e.fnAddr {
+func ehPCLNExpandNoAlloc(e pclnRawEntry, queryPC uintptr, out *[ehMaxInlineDepth]ehPCLNFrameRef) int {
+	if e.payload == nil || queryPC < e.fnAddr {
 		return 0
 	}
 	pcOff := uint64(queryPC - e.fnAddr)
