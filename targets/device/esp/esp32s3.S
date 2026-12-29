@@ -453,8 +453,68 @@ _handle_user_exc:
     bnei a0, 1, 2f
     j _xt_syscall_exc
 2:
-    rsr a0, EXCSAVE1
-    j _trap_halt
+    // Unhandled exception: print the cause and EPC over the USB-Serial/JTAG
+    // console, then halt. a0 still holds EXCCAUSE here.
+    rsr a2, EPC1
+    j _trap_report
+
+// Print "TRAP <cause> <epc>\n" without using the stack or rotating the
+// register window (call0 only), so it is safe with PS.EXCM set. Uses the
+// USB-Serial/JTAG EP1 FIFO directly: 0x60038000 EP1, 0x60038004 EP1_CONF.
+    .balign 4
+_trap_report:
+    mov a8, a0
+    mov a9, a2
+    // Build 0x60038000 (USB-Serial/JTAG EP1) without a literal load: the
+    // vector section lives in IRAM while literal pools live in flash.
+    movi a3, 0x600
+    slli a3, a3, 16
+    movi a4, 0x38
+    slli a4, a4, 12
+    or a3, a3, a4
+    addi a4, a3, 4
+    movi a5, 'T'
+    s8i a5, a3, 0
+    movi a5, 'R'
+    s8i a5, a3, 0
+    movi a5, 'A'
+    s8i a5, a3, 0
+    movi a5, 'P'
+    s8i a5, a3, 0
+    movi a5, ' '
+    s8i a5, a3, 0
+    mov a5, a8
+    call0 _trap_emit_hex
+    movi a5, ' '
+    s8i a5, a3, 0
+    mov a5, a9
+    call0 _trap_emit_hex
+    movi a5, '\n'
+    s8i a5, a3, 0
+    movi a5, 1
+    s32i a5, a4, 0
+    movi a6, 1
+    slli a6, a6, 20
+1:  addi a6, a6, -1
+    bnez a6, 1b
+    rsil a2, 15
+2:  waiti 0
+    j 2b
+
+// a5 = 32-bit value; clobbers a5, a6, a7.
+    .balign 4
+_trap_emit_hex:
+    movi a6, 8
+1:  extui a7, a5, 28, 4
+    slli a5, a5, 4
+    blti a7, 10, 2f
+    addi a7, a7, 0x57
+    j 3f
+2:  addi a7, a7, 0x30
+3:  s8i a7, a3, 0
+    addi a6, a6, -1
+    bnez a6, 1b
+    ret
 
 // MOVSP alloca exception (ported from ESP-IDF _xt_alloca_exc). On entry the
 // interruptee's a0 is in EXCSAVE1, and the registers of the window being

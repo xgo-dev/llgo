@@ -161,15 +161,21 @@ int __wrap_putchar(int c) {
     return c;
 }
 
+#ifdef __XTENSA__
+#define ESPRADIO_HALT_LOOP() __asm__ volatile("waiti 0")
+#else
+#define ESPRADIO_HALT_LOOP() __asm__ volatile("wfi")
+#endif
+
 void __wrap_abort(void) {
     const char msg[] = "\n*** ABORT ***\n";
     raw_emit(msg, sizeof(msg) - 1);
-    for (;;) { __asm__ volatile("wfi"); }
+    for (;;) { ESPRADIO_HALT_LOOP(); }
 }
 
 void __wrap__exit(int code) {
     __wrap_printf("\n*** EXIT %d ***\n", code);
-    for (;;) { __asm__ volatile("wfi"); }
+    for (;;) { ESPRADIO_HALT_LOOP(); }
 }
 
 void __wrap_exit(int code) {

@@ -29,6 +29,7 @@ SECTIONS
   {
     _data_start = .;
     *(.data .data.* .gnu.linkonce.d.*)
+    *(.dram1 .dram1.*)
     SORT(CONSTRUCTORS)
     *(.data1)
     /* Physical flash pages patched by the ESP image writer (see
@@ -58,6 +59,9 @@ SECTIONS
     *(.scommon)
     *(.dynbss)
     *(.bss .bss.* .gnu.linkonce.b.*)
+    /* lwIP and the WiFi glue park large static tables in .psram_bss.*; with
+       no PSRAM on this target they belong in .bss. */
+    *(.psram_bss .psram_bss.*)
     *(COMMON)
     . = ALIGN(16);
     _end = .; PROVIDE (end = .);
@@ -105,7 +109,12 @@ SECTIONS
        single wildcard block: the linker walks input files/sections in order,
        so .literal.<func> lands beside .text.<func>. Pooling every literal at
        the start of .text breaks once the image exceeds ~256 KiB. */
-    *(.literal .literal.* .literal1 .literal1.* .text .stub .text.* .gnu.linkonce.t.*)
+    *(.literal .literal.* .literal1 .literal1.* .text .stub .text.* .gnu.linkonce.t.*
+      .wifi0iram .wifi0iram.* .wifirxiram .wifirxiram.*
+      .wifislpiram .wifislpiram.* .wifiorslpiram .wifiorslpiram.*
+      .wifislprxiram .wifislprxiram.* .wifiextrairam .wifiextrairam.*
+      .coexiram .coexiram.* .coexsleepiram .coexsleepiram.*
+      .iram1 .iram1.*)
     *(.gnu.warning)
     KEEP(*(SORT_NONE(.fini)))
     . = ALIGN(4);
@@ -128,6 +137,7 @@ SECTIONS
   {
     _drom_start = .;
     *(.rodata .rodata.* .gnu.linkonce.r.*)
+    *(.rodata_wlog*)
     *(.rodata1)
     *(.sdata2 .sdata2.* .gnu.linkonce.s2.*)
     . = ALIGN(4);
