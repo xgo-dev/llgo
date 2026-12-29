@@ -386,8 +386,16 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 						fs.RuntimeInit |= UsesPanic | UsesAlloc
 					}
 					summary.RecordReflectMethodRef(name, isReflectImpl, isReflectMetaImpl, true, &fs)
+					if !v.HasFlag(FlagNonBlock) {
+						if callee := p.Func(name); callee.Valid() && callee.Sig().IsNativeFunc() && (!callee.IsDefined() || callee.IsWeak()) && isBlockingNativeCallSym(p, name) {
+							dataRefs["runtime.exitsyscall"] = struct{}{}
+						}
+					}
 				}
 			case OpCallIndirect:
+				if !v.HasFlag(FlagNonBlock) && v.NumArgs() > 0 && v.Arg(0).Type().Valid() && v.Arg(0).Type().IsNativeFunc() {
+					dataRefs["runtime.exitsyscall"] = struct{}{}
+				}
 				if !v.HasFlag(FlagDirectCall) && !v.HasFlag(FlagNonNil) && !(pkgPath == "runtime" && f.IsNoSplit()) {
 					fs.LocalMayPanic = true
 					fs.RuntimeInit |= UsesPanic
@@ -483,6 +491,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 			case OpFuncAddr:
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
+					if callee := p.Func(name); callee.Valid() && callee.IsDecl() && callee.Sig().IsNativeFunc() && isBlockingNativeCallSym(p, name) {
+						dataRefs["runtime.exitsyscall"] = struct{}{}
+					}
 					summary.RecordReflectTypeCapRef(sym, name, &fs)
 					summary.RecordReflectMethodRef(name, isReflectImpl, isReflectMetaImpl, false, &fs)
 					if pkgPath != "runtime" && summary.IsDynamicIfaceMethodSym(name) {
@@ -663,6 +674,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 			case OpForeignCall:
 				if v.SymName() == "" && !rtcontract.IsNonSuspendingRuntimeIndirect(pkgPath, sym) {
 					fs.HasIndirectCall = true
+				}
+				if !v.HasFlag(FlagNonBlock) && isBlockingNativeCallSym(p, v.SymName()) {
+					dataRefs["runtime.exitsyscall"] = struct{}{}
 				}
 			}
 		}

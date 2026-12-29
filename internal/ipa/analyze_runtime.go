@@ -145,6 +145,7 @@ func (a *analyzeState) seedDemandRuntimeRoots() {
 		a.seedRuntimeGroup("cgo_cb", rtCGoCallbackSyms)
 	}
 	if a.pkgReachable["syscall"] || a.pkgReachable["os"] || a.pf.hasCCallback ||
+		a.funcReachable["runtime.rtReflectCallNativeC"] ||
 		a.pf.caps.RuntimeInitFlags&(goir.UsesConcurrency|goir.UsesGoSpawn) != 0 {
 		a.seedRuntimeGroup("ccall", rtCCallSyms)
 	}
