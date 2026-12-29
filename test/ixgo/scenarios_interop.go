@@ -12,7 +12,9 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -49,6 +51,8 @@ func RunInteropScenarios(t Reporter) {
 	t.Logf("interop: reentrancy & multi-type isolation ok")
 	runGCSurvivalAndScale(t)
 	t.Logf("interop: GC survival & >5000 scale ok")
+	runRuntimeCompatNativeAndWasm(t)
+	t.Logf("interop: runtime compat (SetCgoTraceback/Stack/non-void defer) ok")
 }
 
 func newDynRWType(name string) reflect.Type {
@@ -560,5 +564,51 @@ func runGCSurvivalAndScale(t Reporter) {
 		if got := ev.Eval(round); got != 5200+round {
 			t.Fatalf("GC survival round %d: got %d, want %d", round, got, 5200+round)
 		}
+	}
+}
+
+func parseGoroutineIDFromStack(t Reporter) uint64 {
+	var buf [128]byte
+	n := runtime.Stack(buf[:], false)
+	s := string(buf[:n])
+	if !strings.HasPrefix(s, "goroutine ") {
+		t.Fatalf("runtime.Stack missing goroutine header: %q", s)
+	}
+	rest := s[len("goroutine "):]
+	sp := strings.IndexByte(rest, ' ')
+	if sp <= 0 {
+		t.Fatalf("runtime.Stack malformed goroutine header: %q", s)
+	}
+	id, err := strconv.ParseUint(rest[:sp], 10, 64)
+	if err != nil || id == 0 {
+		t.Fatalf("runtime.Stack invalid goroutine id in %q: err=%v id=%d", s, err, id)
+	}
+	return id
+}
+
+func runRuntimeCompatNativeAndWasm(t Reporter) {
+	// 1. runtime.SetCgoTraceback works on both native and Wasm.
+	runtime.SetCgoTraceback(0, nil, nil, nil)
+
+	// 2. runtime.Stack produces distinct goroutine ID headers across goroutines
+	//    on both native and freestanding/Wasm targets.
+	mainID := parseGoroutineIDFromStack(t)
+	idCh := make(chan uint64, 1)
+	var cnt atomic.Int32
+	cnt.Store(10)
+	go func() {
+		// 3. Non-void defer inside a suspending goroutine (signature_mismatch regression on Wasm).
+		defer cnt.Add(-4)
+		idCh <- parseGoroutineIDFromStack(t)
+	}()
+	childID := <-idCh
+	if childID == mainID {
+		t.Fatalf("expected distinct goroutine IDs, got main=%d child=%d", mainID, childID)
+	}
+	for i := 0; i < 100000 && cnt.Load() != 6; i++ {
+		runtime.Gosched()
+	}
+	if got := cnt.Load(); got != 6 {
+		t.Fatalf("non-void defer atomic.Int32.Add: got %d, want 6", got)
 	}
 }

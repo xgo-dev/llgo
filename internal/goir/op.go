@@ -261,7 +261,7 @@ var opAuxTable = [...]opAuxFlags{
 	OpTypeAssert:     opAuxType,
 	OpIfaceCall:      opAuxSym,
 	OpMakeClosure:    opAuxSym,
-	OpDeferPush:      opAuxSym,
+	OpDeferPush:      opAuxSym | opAuxType,
 	OpCall:           opAuxSym,
 	OpForeignCall:    opAuxSym,
 	OpAtomic:         opAuxInt,

@@ -271,3 +271,74 @@ func FloatToInts(f32 float32, f64 float64) (int8, int16, int32, int64, uint8, ui
 		t.Fatalf("expected HWFPToSISat and HWFPToUISat in FloatToInts (sawSI=%v sawUI=%v)", sawSI, sawUI)
 	}
 }
+
+func TestDeferAndGoNonVoidReturnLowering(t *testing.T) {
+	src := `package nv
+
+type Big struct {
+	A, B, C, D, E, F uint64
+}
+
+func addInt(x int32) int32 { return x + 1 }
+func makeBig(x uint64) Big { return Big{A: x, B: x + 1, C: x + 2, D: x + 3, E: x + 4, F: x + 5} }
+
+func DeferNonVoid(n int32, cond bool) {
+	defer addInt(n)
+	if cond {
+		defer makeBig(uint64(n))
+	}
+}
+
+func GoNonVoid(n int32, fn func(int32) int32) {
+	go addInt(n)
+	go func(v int32) int32 { return v * 2 }(n)
+	go fn(n)
+	go makeBig(uint64(n))
+}
+`
+	for _, targetPair := range [][2]string{{"wasip1", "wasm"}, {"darwin", "arm64"}} {
+		cgu := lowerSemanticsSource(t, targetPair[0], targetPair[1], "example.com/nv", src)
+		deferFn := findLIRFunc(t, cgu, "example.com/nv.DeferNonVoid")
+		sawAddInt, sawMakeBig := false, false
+		for bi := range deferFn.NumBlocks() {
+			b := deferFn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op != lir.OpCall {
+					continue
+				}
+				switch v.AuxSym {
+				case "example.com/nv.addInt":
+					sawAddInt = true
+					if v.Type().Kind() == lir.PhysVoid {
+						t.Fatalf("%s/%s: deferred call to addInt emitted PhysVoid instead of i32", targetPair[0], targetPair[1])
+					}
+				case "example.com/nv.makeBig":
+					sawMakeBig = true
+					callSig, hasSig := deferFn.CallSig(v.ID)
+					hasSRet := hasSig && len(callSig.Params) > 0 && callSig.Params[0].IsSRet()
+					if v.Type().Kind() == lir.PhysVoid && !hasSRet {
+						t.Fatalf("%s/%s: deferred call to makeBig emitted void without sret slot", targetPair[0], targetPair[1])
+					}
+				}
+			}
+		}
+		if !sawAddInt || !sawMakeBig {
+			t.Fatalf("%s/%s: missing deferred calls (sawAddInt=%v sawMakeBig=%v)", targetPair[0], targetPair[1], sawAddInt, sawMakeBig)
+		}
+
+		// Every $go wrapper emitted for GoNonVoid must have a void return signature.
+		goThunks := 0
+		for _, fn := range cgu.Funcs {
+			if strings.HasPrefix(fn.Spec.Sym, "example.com/nv.GoNonVoid$go") {
+				goThunks++
+				if len(fn.Spec.Sig.Results) != 0 {
+					t.Fatalf("%s/%s: %s has non-void results %v", targetPair[0], targetPair[1], fn.Spec.Sym, fn.Spec.Sig.Results)
+				}
+			}
+		}
+		if goThunks < 4 {
+			t.Fatalf("%s/%s: expected 4 void $go thunks for GoNonVoid, got %d", targetPair[0], targetPair[1], goThunks)
+		}
+	}
+}

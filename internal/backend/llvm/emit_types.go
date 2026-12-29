@@ -191,7 +191,7 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 		}
 	}
 	if p.IsNoCapture() {
-		if e.legacyNoCapture {
+		if e.compat.legacyNoCapture {
 			parts = append(parts, "nocapture")
 		} else {
 			parts = append(parts, "captures(none)")
@@ -283,7 +283,13 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 		// Clang AArch64 and at -Os/-Oz on upstream LLVM) from outlining call
 		// sequences into frame-pointerless OUTLINED_FUNCTION_* stubs whose
 		// call sites drop !dbg line numbers and DW_TAG_inlined_subroutine ranges.
-		attrs = append(attrs, "nooutline")
+		// Upstream LLVM 23 promoted nooutline to an unquoted enum attribute;
+		// LLVM <= 22 and Apple Clang require the quoted string attribute.
+		if e.compat.enumNoOutline {
+			attrs = append(attrs, "nooutline")
+		} else {
+			attrs = append(attrs, `"nooutline"`)
+		}
 	}
 	if isDef && e.rt.cpu != "" && e.rt.cpu != "generic" {
 		attrs = append(attrs, fmt.Sprintf(`"target-cpu"="%s"`, escapeLLVMString(e.rt.cpu)))

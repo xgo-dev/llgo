@@ -224,6 +224,13 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 					if nArgs >= 1 && work.Type(argTypes[0]).Kind() == goir.TypeFunc && sig.NumParams() == nArgs-1 {
 						isClosureCall = true
 					}
+				} else if v.AuxType() != 0 {
+					if ft := work.Type(v.AuxType()); ft.Kind() == goir.TypeFunc && ft.NumResults() > 0 {
+						resTypes = make([]goir.TypeID, ft.NumResults())
+						for ri := range resTypes {
+							resTypes[ri] = ft.ResultID(ri)
+						}
+					}
 				}
 				idx := len(pushes)
 				embedFields := make([]int, nArgs)

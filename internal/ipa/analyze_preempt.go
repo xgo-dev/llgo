@@ -430,7 +430,7 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 			for _, m := range methodsByNamedRecv[baseKey] {
 				markFunc(m)
 			}
-			a.expandVisibleType(tk, allMethodMeta, canSynthesizePtr, markVisType)
+			a.expandVisibleType(tk, allMethodMeta, canSynthesizePtr, markVisType, nil)
 		}
 	}
 	return false

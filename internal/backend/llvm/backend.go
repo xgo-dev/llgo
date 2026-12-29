@@ -432,6 +432,19 @@ func (b *Backend) useLegacyNoCapture() bool {
 	return b != nil && b.clangPath != "" && !b.SupportsIR21Clang()
 }
 
+// useEnumNoOutline reports whether the resolved clang requires the unquoted
+// enum attribute form `nooutline` introduced in upstream LLVM 23 (earlier
+// upstream LLVM <= 22 and Apple Clang parse `"nooutline"` as a string
+// attribute and reject the unquoted keyword).
+func (b *Backend) useEnumNoOutline() bool {
+	return b != nil && b.clangPath != "" && !b.clangIsApple && b.clangMajor >= 23
+}
+
+type irCompat struct {
+	legacyNoCapture bool
+	enumNoOutline   bool
+}
+
 // CompileCGU validates cgu via cgu.VerifyForRead() (O(1) fast path when
 // cgu.IsFrozen() holds; full CGU.Verify() otherwise), emits deterministic LLVM
 // textual IR, and compiles to object code (.o) and/or bitcode (.bc) as requested.
@@ -459,13 +472,16 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 		return nil, err
 	}
 
-	legacyNoCapture := (opts.EmitObject || opts.EmitBitcode) && b.useLegacyNoCapture()
+	compat := irCompat{
+		legacyNoCapture: (opts.EmitObject || opts.EmitBitcode) && b.useLegacyNoCapture(),
+		enumNoOutline:   (opts.EmitObject || opts.EmitBitcode) && b.useEnumNoOutline(),
+	}
 	wantPCLN := opts.EmitObject && shouldProcessPCLN(rt, cgu, opts.PCLNMode)
 	wantWasmLineTables := rt.isWasm && opts.EmitObject && !opts.DebugInfo && opts.PCLNMode == backend.PCLNExternal && cgu.Debug != nil
 
 	var irText string
 	if opts.EmitIR || opts.EmitBitcode || (opts.EmitObject && (!wantPCLN || opts.DebugInfo || cgu.Debug == nil) && !wantWasmLineTables) {
-		irText, err = emitModuleIR(cgu, rt, opts, legacyNoCapture, nil)
+		irText, err = emitModuleIR(cgu, rt, opts, compat, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -479,7 +495,7 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 	if wantPCLN {
 		objIR := irText
 		if !opts.DebugInfo && cgu.Debug != nil {
-			objIR, err = emitModuleIRLineTables(cgu, rt, opts, legacyNoCapture)
+			objIR, err = emitModuleIRLineTables(cgu, rt, opts, compat)
 			if err != nil {
 				return nil, err
 			}
@@ -502,7 +518,7 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 			out.Bitcode = bc
 		}
 	} else if wantWasmLineTables {
-		objIR, err := emitModuleIRLineTables(cgu, rt, opts, legacyNoCapture)
+		objIR, err := emitModuleIRLineTables(cgu, rt, opts, compat)
 		if err != nil {
 			return nil, err
 		}

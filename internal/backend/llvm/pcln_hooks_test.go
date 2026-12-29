@@ -319,15 +319,20 @@ func TestPCLNNoOutlinePreservesInlinedColdCalls(t *testing.T) {
 	} else if strings.Contains(irPlain, "nooutline") {
 		t.Fatalf("non-debug EmitIR must not force nooutline:\n%s", irPlain)
 	}
-	if irLT, err := emitModuleIRLineTables(cgu, rt, optsNoDbg, false); err != nil {
+	if irLT, err := emitModuleIRLineTables(cgu, rt, optsNoDbg, irCompat{}); err != nil {
 		t.Fatalf("emitModuleIRLineTables: %v", err)
-	} else if !strings.Contains(irLT, "nooutline") || strings.Contains(irLT, `"nooutline"`) {
-		t.Fatalf("line-table IR missing unquoted nooutline attribute:\n%s", irLT)
+	} else if !strings.Contains(irLT, `"nooutline"`) {
+		t.Fatalf("line-table IR (LLVM <= 22) missing quoted \"nooutline\" attribute:\n%s", irLT)
+	}
+	if irLT23, err := emitModuleIRLineTables(cgu, rt, optsNoDbg, irCompat{enumNoOutline: true}); err != nil {
+		t.Fatalf("emitModuleIRLineTables(llvm23): %v", err)
+	} else if !strings.Contains(irLT23, "nooutline") || strings.Contains(irLT23, `"nooutline"`) {
+		t.Fatalf("line-table IR (LLVM 23+) missing unquoted nooutline attribute:\n%s", irLT23)
 	}
 	if irDbg, err := EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2, DebugInfo: true}); err != nil {
 		t.Fatalf("EmitIR(-g): %v", err)
-	} else if !strings.Contains(irDbg, "nooutline") || strings.Contains(irDbg, `"nooutline"`) {
-		t.Fatalf("-g EmitIR missing unquoted nooutline attribute:\n%s", irDbg)
+	} else if !strings.Contains(irDbg, `"nooutline"`) {
+		t.Fatalf("-g EmitIR missing quoted \"nooutline\" attribute:\n%s", irDbg)
 	}
 
 	be, err := New(Config{})
@@ -626,7 +631,7 @@ func TestPCLNNoMergePreservesDistinctPanicCallLocationsAtOs(t *testing.T) {
 		t.Fatalf("non-debug EmitIR must not emit nomerge:\n%s", irPlain)
 	}
 
-	irLT, err := emitModuleIRLineTables(cgu, rt, backend.Options{Target: spec, OptLevel: backend.OptOs}, false)
+	irLT, err := emitModuleIRLineTables(cgu, rt, backend.Options{Target: spec, OptLevel: backend.OptOs}, irCompat{})
 	if err != nil {
 		t.Fatalf("emitModuleIRLineTables: %v", err)
 	}
@@ -660,5 +665,28 @@ func TestPCLNNoMergePreservesDistinctPanicCallLocationsAtOs(t *testing.T) {
 	}
 	if cnt := strings.Count(string(asmBytes), "runtime.gopanic"); cnt < 2 {
 		t.Fatalf("clang -Os merged distinct runtime.gopanic call sites (count=%d, want >= 2):\n%s", cnt, string(asmBytes))
+	}
+}
+
+func TestUseEnumNoOutlineMatrix(t *testing.T) {
+	cases := []struct {
+		name string
+		be   *Backend
+		want bool
+	}{
+		{"nil_backend", nil, false},
+		{"empty_clang", &Backend{clangMajor: 23}, false},
+		{"llvm18", &Backend{clangPath: "clang", clangMajor: 18}, false},
+		{"llvm21", &Backend{clangPath: "clang", clangMajor: 21}, false},
+		{"llvm22", &Backend{clangPath: "clang", clangMajor: 22}, false},
+		{"llvm23", &Backend{clangPath: "clang", clangMajor: 23}, true},
+		{"llvm24", &Backend{clangPath: "clang", clangMajor: 24}, true},
+		{"apple_clang21", &Backend{clangPath: "clang", clangMajor: 21, clangIsApple: true}, false},
+		{"apple_clang23", &Backend{clangPath: "clang", clangMajor: 23, clangIsApple: true}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.be.useEnumNoOutline(); got != tc.want {
+			t.Errorf("%s: useEnumNoOutline() = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
