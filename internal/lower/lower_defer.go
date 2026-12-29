@@ -98,7 +98,7 @@ func (fl *funcLowerer) emitDeferDrain(blk ssa.BlockID, activeEx ssa.ValueID) (ss
 		bNext := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(cur, lir.BlockIf, []ssa.ValueID{active}, []ssa.BlockID{bRun, bNext})
 
-		if isDeferChainEntry(d) {
+		if isDeferChainEntry(d) && !strings.HasSuffix(fl.goFn.Sym(), ".$deferChain") {
 			headPtr := fl.lirFn.AddValue(bRun, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", d.argSlots[0])
 			fl.meta.rootInput.GCRoots[headPtr] = true
 			doneEx, err := fl.emitDeferChainDrain(bRun, headPtr, d.bit, bNext, curEx)
@@ -323,6 +323,21 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	}
 	fl.recordDeferCapturedStackSlots()
 
+	isDeferUnw := strings.HasSuffix(fl.goFn.Sym(), "$deferUnwind")
+	isDeferChain := strings.HasSuffix(fl.goFn.Sym(), ".$deferChain")
+	if isDeferUnw || isDeferChain {
+		// A nested panic/Goexit caught by F$deferUnwind or pkg.$deferChain's
+		// landingpad supersedes F's outer panic (or carries Goexit) iff F is
+		// its direct host (verified by ehDirectHostMatchesOwnerFP).
+		chainBit := int64(0)
+		if isDeferChain {
+			chainBit = 1
+		}
+		isChainVal := fl.lirFn.AddValue(bDrain, lir.OpConstInt, fl.tl.i1T, chainBit, "")
+		sup := fl.lirFn.AddValue(bDrain, lir.OpCall, fl.tl.voidT, 0, "runtime.ehSupersedePanicDeferNative", isChainVal)
+		fl.lirFn.Value(sup).AddFlags(lir.FlagNoUnwind)
+	}
+
 	afterDrain, finalEx, err := fl.emitDeferDrain(bDrain, exPhi)
 	if err != nil {
 		return err
@@ -361,7 +376,8 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 		retSz, offsets := goir.MultiResultLayout(sig)
 		if retSz > 0 || fl.singleBodyFrameLIR != ssa.NoValue {
 			_, hasCoro := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym())
-			if hasCoro || (fl.pl.facts != nil && fl.pl.facts.Func(fl.goFn.Sym()).MaySuspend()) {
+			_, hasUnwCoro := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym() + "$deferUnwind")
+			if hasCoro || hasUnwCoro || (fl.pl.facts != nil && fl.pl.facts.Func(fl.goFn.Sym()).MaySuspend()) {
 				nilPtr := fl.lirFn.AddValue(bRecRet, lir.OpConstNull, fl.tl.ptrT, 0, "")
 				frameArg := nilPtr
 				if fl.singleBodyFrameLIR != ssa.NoValue {
@@ -495,7 +511,7 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 // and direct completion into *retOut (zeroing unnamed results while copying any
 // named result slots preserved in the coroutine frame).
 func (fl *funcLowerer) emitResumeRecoverReturn(bRecRet ssa.BlockID) error {
-	origSym := strings.TrimSuffix(fl.goFn.Sym(), "$resume")
+	origSym, meta, hasMeta := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym())
 	origFn := fl.pl.pkg.Func(origSym)
 	var retSz int64
 	var offsets []int64
@@ -504,7 +520,6 @@ func (fl *funcLowerer) emitResumeRecoverReturn(bRecRet ssa.BlockID) error {
 		origSig = origFn.Sig()
 		retSz, offsets = goir.MultiResultLayout(origSig)
 	}
-	meta, hasMeta := fl.pl.pkg.CoroFrameMeta(origSym)
 
 	szVal := fl.lirFn.AddValue(bRecRet, lir.OpConstInt, fl.tl.wordT, retSz, "")
 	wrap := fl.lirFn.AddValue(bRecRet, lir.OpCall, fl.tl.ptrT, 0, "runtime.rtWrapRecoveredSuspend",

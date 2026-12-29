@@ -106,19 +106,7 @@ func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) stri
 	// array type via rtti.thunk.<methodSym>. When called through *T
 	// (TypePointer), iface.data is *T and MUST still dereference via thunk.
 	if concreteT.Valid() && concreteT.Kind() != goir.TypePointer && e.isDirectIface(concreteT) {
-		if !e.isDirectIfaceAggregate(concreteT) {
-			return m.sym
-		}
-		recvT := concreteT
-		if m.promoted != nil && m.promoted.recvT.Valid() {
-			recvT = m.promoted.recvT
-		} else if sigHasRecv {
-			recvT = fnSig.Param(0)
-		}
-		if !recvT.Valid() {
-			return m.sym
-		}
-		return e.ensureDirectIfaceValueRecvThunk(m.sym, recvT, fnSig, sigHasRecv)
+		return e.resolveDirectIfaceMethodSym(concreteT, m, fnSig, sigHasRecv)
 	}
 	recvT := concreteT
 	if recvT.Valid() && recvT.Kind() == goir.TypePointer && recvT.Elem().Valid() {
@@ -217,11 +205,13 @@ func (e *emitter) ensureValueRecvThunk(methodSym, methName string, recvT, sig go
 		})
 	}
 
+	needEHWrap := e.opts.EmitEHWrap && (e.opts.MayRecover == nil || e.opts.MayRecover(methodSym))
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym:     thunkSym,
 		Sig:     lir.FuncSig{CallConv: cc, Params: thunkParams, Results: results},
 		Linkage: lir.LinkOnceODR,
 		Vis:     lir.VisHidden,
+		Attr:    e.ehWrapAttr(needEHWrap),
 	})
 	b0 := fn.NewBlock()
 
@@ -280,6 +270,8 @@ func (e *emitter) ensureValueRecvThunk(methodSym, methName string, recvT, sig go
 		}
 	}
 
+	wrapTok := e.emitEHWrapEnter(bOK, needEHWrap)
+
 	switch len(results) {
 	case 0:
 		cv := bOK.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
@@ -287,6 +279,7 @@ func (e *emitter) ensureValueRecvThunk(methodSym, methName string, recvT, sig go
 		if needCallSig {
 			fn.SetCallSig(cv.ID, calleeSig)
 		}
+		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
 		bOK.Set(lir.BlockRet, nil, nil)
 	case 1:
 		rv := bOK.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
@@ -294,6 +287,7 @@ func (e *emitter) ensureValueRecvThunk(methodSym, methName string, recvT, sig go
 		if needCallSig {
 			fn.SetCallSig(rv.ID, calleeSig)
 		}
+		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
 		bOK.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
 	default:
 		tup := bOK.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
@@ -305,6 +299,7 @@ func (e *emitter) ensureValueRecvThunk(methodSym, methName string, recvT, sig go
 		for ri, rt := range results {
 			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(ri), "", tup.ID).ID
 		}
+		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
 		bOK.Set(lir.BlockRet, rets, nil)
 	}
 	return thunkSym

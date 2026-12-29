@@ -599,6 +599,7 @@ func TestLowerWriteBarrierLeafTLSAndCoroFrameOpt(t *testing.T) {
 	pkg.AddFunc(fbP)
 
 	fbR := pkg.NewFuncBuilder("example.com/wbopt.CoroParent$resume", pkg.AddFuncType([]goir.TypeID{uptrT, uptrT, uptrT}, []goir.TypeID{i32T}, directive.CallConvGo, false))
+	fbR.SetPolicy(goir.PolicyCoroResume)
 	rb := fbR.NewBlock()
 	fPtr := rb.AddOp(goir.OpConvert, ptrFrame, 0, 0, 0, ptrFrame, fbR.Param(1))
 	rfS := rb.AddOp(goir.OpFieldAddr, pkg.AddPointerType(strT), 0, 1, 0, 0, fPtr.ID())

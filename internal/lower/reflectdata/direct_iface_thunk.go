@@ -20,6 +20,22 @@ func DirectThunkSymbol(methodSym string) string { return ThunkSymbol(methodSym) 
 // without requiring backend musttail support.
 func PtrDirectThunkSymbol(methodSym string) string { return "rtti.promoted.ptr." + methodSym }
 
+func (e *emitter) resolveDirectIfaceMethodSym(concreteT goir.Type, m concreteMethod, fnSig goir.Type, sigHasRecv bool) string {
+	if !e.isDirectIfaceAggregate(concreteT) {
+		return m.sym
+	}
+	recvT := concreteT
+	if m.promoted != nil && m.promoted.recvT.Valid() {
+		recvT = m.promoted.recvT
+	} else if sigHasRecv {
+		recvT = fnSig.Param(0)
+	}
+	if !recvT.Valid() {
+		return m.sym
+	}
+	return e.ensureDirectIfaceValueRecvThunk(m.sym, recvT, fnSig, sigHasRecv)
+}
+
 func (e *emitter) isDirectIfaceAggregate(t goir.Type) bool {
 	return goir.IsDirectIface(t) && !goir.IsSingleGoPtrKind(t)
 }
@@ -112,11 +128,13 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 		})
 	}
 
+	needEHWrap := e.opts.EmitEHWrap && (e.opts.MayRecover == nil || e.opts.MayRecover(methodSym))
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym:     thunkSym,
 		Sig:     lir.FuncSig{CallConv: cc, Params: thunkParams, Results: results},
 		Linkage: lir.LinkOnceODR,
 		Vis:     lir.VisHidden,
+		Attr:    e.ehWrapAttr(needEHWrap),
 	})
 	b0 := fn.NewBlock()
 
@@ -171,6 +189,8 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 		}
 	}
 
+	wrapTok := e.emitEHWrapEnter(bOK, needEHWrap)
+
 	switch len(results) {
 	case 0:
 		cv := bOK.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
@@ -178,6 +198,7 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 		if needCallSig {
 			fn.SetCallSig(cv.ID, calleeSig)
 		}
+		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
 		bOK.Set(lir.BlockRet, nil, nil)
 	case 1:
 		rv := bOK.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
@@ -185,6 +206,7 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 		if needCallSig {
 			fn.SetCallSig(rv.ID, calleeSig)
 		}
+		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
 		bOK.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
 	default:
 		tup := bOK.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
@@ -196,6 +218,7 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 		for ri, rt := range results {
 			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(ri), "", tup.ID).ID
 		}
+		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
 		bOK.Set(lir.BlockRet, rets, nil)
 	}
 	return thunkSym
@@ -277,11 +300,13 @@ func (e *emitter) ensureDirectIfaceValueRecvThunk(methodSym string, recvT, sig g
 		})
 	}
 
+	needEHWrap := e.opts.EmitEHWrap && (e.opts.MayRecover == nil || e.opts.MayRecover(methodSym))
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym:     thunkSym,
 		Sig:     lir.FuncSig{CallConv: cc, Params: thunkParams, Results: results},
 		Linkage: lir.LinkOnceODR,
 		Vis:     lir.VisHidden,
+		Attr:    e.ehWrapAttr(needEHWrap),
 	})
 	b0 := fn.NewBlock()
 
@@ -313,6 +338,8 @@ func (e *emitter) ensureDirectIfaceValueRecvThunk(methodSym string, recvT, sig g
 		}
 	}
 
+	wrapTok := e.emitEHWrapEnter(b0, needEHWrap)
+
 	switch len(results) {
 	case 0:
 		cv := b0.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
@@ -320,6 +347,7 @@ func (e *emitter) ensureDirectIfaceValueRecvThunk(methodSym string, recvT, sig g
 		if needCallSig {
 			fn.SetCallSig(cv.ID, calleeSig)
 		}
+		e.emitEHWrapLeave(b0, needEHWrap, wrapTok)
 		b0.Set(lir.BlockRet, nil, nil)
 	case 1:
 		rv := b0.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
@@ -327,6 +355,7 @@ func (e *emitter) ensureDirectIfaceValueRecvThunk(methodSym string, recvT, sig g
 		if needCallSig {
 			fn.SetCallSig(rv.ID, calleeSig)
 		}
+		e.emitEHWrapLeave(b0, needEHWrap, wrapTok)
 		b0.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
 	default:
 		tup := b0.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
@@ -338,6 +367,7 @@ func (e *emitter) ensureDirectIfaceValueRecvThunk(methodSym string, recvT, sig g
 		for ri, rt := range results {
 			rets[ri] = b0.AddValue(lir.OpSelectN, rt, int64(ri), "", tup.ID).ID
 		}
+		e.emitEHWrapLeave(b0, needEHWrap, wrapTok)
 		b0.Set(lir.BlockRet, rets, nil)
 	}
 	return thunkSym

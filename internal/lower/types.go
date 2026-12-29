@@ -387,6 +387,17 @@ func (tl *typeLowerer) ptrExtractPaths(t goir.Type) [][]int {
 	}
 }
 
+// memAlign returns the target-safe load/store alignment for Go type t,
+// clamping to i64Align on 16-bit targets (AVR) where HostLayout C pointer
+// fields reside at 1-byte alignment.
+func (tl *typeLowerer) memAlign(t goir.Type) int64 {
+	al := max(t.Align(), 1)
+	if tl.addrSize == 2 {
+		return min(al, max(tl.i64Align, 1))
+	}
+	return al
+}
+
 func isSingleGoPtrKind(t goir.Type) bool {
 	switch t.Kind() {
 	case goir.TypePointer, goir.TypeUnsafePtr, goir.TypeMap, goir.TypeChan:

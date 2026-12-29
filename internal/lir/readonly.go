@@ -273,6 +273,7 @@ type FrozenFunc struct {
 
 func (f FrozenFunc) Valid() bool                      { return f.fn != nil }
 func (f FrozenFunc) Sym() string                      { return f.fn.Spec.Sym }
+func (f FrozenFunc) OwnerSym() string                 { return f.fn.Spec.OwnerSym }
 func (f FrozenFunc) Linkage() Linkage                 { return f.fn.Spec.Linkage }
 func (f FrozenFunc) Vis() Visibility                  { return f.fn.Spec.Vis }
 func (f FrozenFunc) Attr() FuncAttr                   { return f.fn.Spec.Attr }

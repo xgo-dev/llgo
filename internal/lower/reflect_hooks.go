@@ -10,8 +10,8 @@ import (
 // reflect functions so native //llgo:cdecl / //llgo:stdcall function pointer
 // descriptors (PtrBytes == 0) cannot be treated as identical/assignable to Go
 // closure funcvals (PtrBytes > 0) by reflect.Type.AssignableTo / Value.Set.
-func (fl *funcLowerer) emitReflectEntryHook(gb goir.Block) {
-	if fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.haveIdenticalUnderlyingType" {
+func (fl *funcLowerer) emitReflectEntryHook(bi int, gb goir.Block) {
+	if bi != 0 || fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.haveIdenticalUnderlyingType" {
 		return
 	}
 	if fl.pl.opts.Target != nil && fl.pl.opts.Target.IsFreestanding() {

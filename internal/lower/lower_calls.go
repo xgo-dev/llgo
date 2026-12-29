@@ -2,7 +2,6 @@ package lower
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -194,8 +193,10 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 		if isNoUnwindRuntimeCall(sym) || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && !fl.pl.facts.Func(sym).MayPanic()) {
 			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		}
-		if fl.isResumeFn && sym == strings.TrimSuffix(fl.goFn.Sym(), "$resume") {
-			fl.lirFn.Value(callID).AddFlags(lir.FlagNoInline)
+		if fl.isResumeFn {
+			if origSym, _, ok := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym()); ok && sym == origSym {
+				fl.lirFn.Value(callID).AddFlags(lir.FlagNoInline)
+			}
 		}
 	} else if op == lir.OpCallIndirect && fl.pl.facts != nil {
 		pkgPath := fl.pl.pkg.PkgPath()
@@ -210,8 +211,8 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 				}
 			} else if v.HasFlag(goir.FlagDirectCall) {
-				if strings.HasSuffix(fl.goFn.Sym(), "$resume") {
-					baseSym := strings.TrimSuffix(fl.goFn.Sym(), "$resume")
+				if fl.isResumeFn {
+					baseSym, _, _ := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym())
 					if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
 						fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 					}

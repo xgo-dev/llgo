@@ -90,6 +90,8 @@ func ehRaiseFaultVal(ef efaceWord) {
 	ehWinUnwind(ex)
 }
 
+var rtFaultNoTailGuard uint32
+
 // rtPanicFault is the Win64 CONTEXT redirection target for synchronous
 // hardware faults intercepted by the Windows Vectored Exception Handler.
 //
@@ -110,6 +112,7 @@ func rtPanicFault(addr uintptr, kind uint32) {
 		e = errorString("invalid memory address or nil pointer dereference")
 	}
 	ehRaiseFaultVal(*(*efaceWord)(unsafe.Pointer(&e)))
+	rtAtomicStoreRelaxed32(&rtFaultNoTailGuard, 1)
 }
 
 //go:nosplit

@@ -75,9 +75,13 @@ func Emit(cgu *lir.CGU, opts Options) error {
 func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugSubprogram {
 	sym := fn.Spec.Sym
 	usesCoroFrame := strings.HasSuffix(sym, "$coro") || strings.HasSuffix(sym, "$resume") || strings.HasSuffix(sym, "$rescoro")
+	dispName := sym
+	if fn.Spec.OwnerSym != "" {
+		dispName = fn.Spec.OwnerSym
+	}
 	sp := lir.DebugSubprogram{
 		Sym:           sym,
-		Name:          sym,
+		Name:          dispName,
 		LinkageName:   sym,
 		IsDefined:     fn.NumBlocks() > 0,
 		UsesCoroFrame: usesCoroFrame,

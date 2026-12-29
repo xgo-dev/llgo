@@ -290,13 +290,27 @@ func bindLinkDirective(
 	ensureObj func(gotypes.Object) *Object,
 	bag *diag.Bag,
 ) {
-	rawObj, fnDecl, varSpec := idx.resolveLinkTarget(d, rawPkg)
-	if rawObj == nil {
+	if d.Kind == directive.KindGoLinkname && strings.Contains(d.LinkTarget, "[") && strings.Contains(d.LinkTarget, "]") {
 		bag.Add(diag.Diagnostic{
 			Code:     "LLGO0205",
 			Severity: diag.SeverityError,
 			Span:     spanFromPos(fset, d.Pos),
-			Message:  fmt.Sprintf("link directive references undeclared local symbol %q", d.LocalName),
+			Message:  "//go:linkname reference of an instantiation is not allowed",
+		})
+		return
+	}
+
+	rawObj, fnDecl, varSpec := idx.resolveLinkTarget(d, rawPkg)
+	if rawObj == nil {
+		msg := fmt.Sprintf("link directive references undeclared local symbol %q", d.LocalName)
+		if d.Kind == directive.KindGoLinkname {
+			msg = "//go:linkname must refer to declared function or variable"
+		}
+		bag.Add(diag.Diagnostic{
+			Code:     "LLGO0205",
+			Severity: diag.SeverityError,
+			Span:     spanFromPos(fset, d.Pos),
+			Message:  msg,
 		})
 		return
 	}
@@ -375,22 +389,30 @@ func bindLinkDirective(
 		}
 
 	default:
+		msg := fmt.Sprintf("link directive target %q must be a function, method, or package-level variable", d.LocalName)
+		if d.Kind == directive.KindGoLinkname {
+			msg = "//go:linkname must refer to declared function or variable"
+		}
 		bag.Add(diag.Diagnostic{
 			Code:     "LLGO0205",
 			Severity: diag.SeverityError,
 			Span:     spanFromPos(fset, d.Pos),
-			Message:  fmt.Sprintf("link directive target %q must be a function, method, or package-level variable", d.LocalName),
+			Message:  msg,
 		})
 		return
 	}
 
 	obj := ensureObj(rawObj)
 	if obj.hasLink {
+		msg := fmt.Sprintf("duplicate or conflicting link directive on %q", d.LocalName)
+		if d.Kind == directive.KindGoLinkname {
+			msg = fmt.Sprintf("duplicate //go:linkname for %s", d.LocalName)
+		}
 		bag.Add(diag.Diagnostic{
 			Code:     "LLGO0205",
 			Severity: diag.SeverityError,
 			Span:     spanFromPos(fset, d.Pos),
-			Message:  fmt.Sprintf("duplicate or conflicting link directive on %q", d.LocalName),
+			Message:  msg,
 		})
 		return
 	}

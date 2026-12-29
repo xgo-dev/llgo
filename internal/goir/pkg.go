@@ -155,6 +155,7 @@ type Package struct {
 	summary      *RawSummary
 	pkgNames     map[string]string // import path -> declared Go package name (pkg.Name())
 	coroFrames   map[string]CoroFrameMeta
+	coroByResume map[string]string
 	derivedFacts map[string]DerivedFuncFacts
 }
 
@@ -455,6 +456,7 @@ func (p *Package) DeriveScratch() *Package {
 		summary:      p.summary.Clone(),
 		pkgNames:     maps.Clone(p.pkgNames),
 		coroFrames:   cloneCoroFramesMap(p.coroFrames),
+		coroByResume: maps.Clone(p.coroByResume),
 		derivedFacts: cloneDerivedFactsMap(p.derivedFacts),
 	}
 }

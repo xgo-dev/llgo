@@ -132,6 +132,7 @@ func init() {
 	)
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Safepoint: SafepointLocal, Panic: PanicDirect, Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},
+		"runtime.ehDrivePanicDeferChild",
 		"runtime.rtCallCoroFn",
 		"runtime.rtCallFuncVal0",
 		"runtime.rtCallRawFn0",
@@ -142,6 +143,15 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Safepoint: SafepointLocal, Panic: PanicDirect, MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
 		"runtime.rtTimersPoll",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Safepoint: SafepointLocal, Panic: PanicDirect, MemEffect: MemNoWB, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
+		"runtime.rtCoroRunInitial",
+		"runtime.rtCoroRunResume",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Safepoint: SafepointLocal, Panic: PanicDirect, Inline: InlineNever, Boundary: BoundaryNoSplit},
+		"runtime.rtReflectMakeFuncResume",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Safepoint: SafepointLocal, Panic: PanicMay, Boundary: BoundaryNoSplit},
@@ -313,6 +323,7 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{Panic: PanicDirect, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNeedsUnwindTable},
 		"runtime.ehBacktrace",
+		"runtime.ehBacktraceWithFP",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},
@@ -360,17 +371,17 @@ func init() {
 		"runtime.makemap",
 	)
 	registerRuntimeGroup(
-		ContractProfile{Suspend: SuspendRawCallback, Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay, Boundary: BoundaryNoSplit},
-		"runtime.rtReflectMakeFuncCall",
-	)
-	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendRawCallback, Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay, Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},
 		"runtime.rtCallRawFn2",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Suspend: SuspendRawCallback, Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},
 		"runtime.rtCallRawFn4",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendRawCallback, Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay, Inline: InlineNever, Boundary: BoundaryNoSplit},
 		"runtime.gcCallFinalizerSRetIface",
 		"runtime.gcCallFinalizerSRetPtr",
+		"runtime.rtReflectMakeFuncCall",
 	)
 }

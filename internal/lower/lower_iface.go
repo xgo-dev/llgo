@@ -475,6 +475,21 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, true)
 }
 
+func (fl *funcLowerer) lowerDirectIfaceData(v goir.Value, p ssa.ValueID) error {
+	if vt := v.Type(); goir.IsDirectIface(vt) && !isSingleGoPtrKind(vt) {
+		dstPhys, err := fl.tl.lowerSSAType(vt.ID())
+		if err != nil {
+			return err
+		}
+		wrapped := fl.wrapDirectIfaceLeaf(fl.curBlk, vt, dstPhys, p)
+		fl.registerGCRoot(wrapped, vt.ID())
+		fl.valMap[v.ID()] = wrapped
+		return nil
+	}
+	fl.valMap[v.ID()] = p
+	return nil
+}
+
 func (fl *funcLowerer) wrapDirectIfaceLeaf(blk ssa.BlockID, targetT goir.Type, dstPhys lir.TypeID, leafPtr ssa.ValueID) ssa.ValueID {
 	path, ok := fl.tl.tm.DirectIfaceLeafPath(targetT)
 	if !ok || len(path) == 0 {
@@ -502,7 +517,8 @@ func (fl *funcLowerer) wrapDirectIfaceLeaf(blk ssa.BlockID, targetT goir.Type, d
 	return cur
 }
 
-func buildReflectDataOptions(pkgPath string, facts *ipa.ProgramFacts, opts Options, tm *typelayout.Mapper) reflectdata.Options {
+func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options, tm *typelayout.Mapper, mayRecover map[string]bool) reflectdata.Options {
+	pkgPath := pkg.PkgPath()
 	var liveMethodNames map[string]bool
 	var dropStructFields func(string) bool
 	var typelinkVisible func(string) bool
@@ -533,6 +549,7 @@ func buildReflectDataOptions(pkgPath string, facts *ipa.ProgramFacts, opts Optio
 			}
 		}
 	}
+	emitEHWrap := pkgPath != "runtime" && (opts.Target == nil || (!opts.Target.IsWasm() && !opts.Target.IsBareMetal()))
 	return reflectdata.Options{
 		PruneMethodTables:            pruneMT,
 		KeepMethodMetadata:           keepMethodMeta,
@@ -546,6 +563,17 @@ func buildReflectDataOptions(pkgPath string, facts *ipa.ProgramFacts, opts Optio
 		CallConv:                     opts.CallConv,
 		HideInternalSymbols:          opts.HideInternalSymbols,
 		KeepAuthoritativeMethodTypes: facts != nil,
-		Types:                        tm,
+		EmitEHWrap:                   emitEHWrap,
+		MayRecover: func(sym string) bool {
+			// Only consult IPA facts for package-defined targets whose FuncFacts
+			// are guaranteed hashed into pkg's ComputeSliceHash object key. For
+			// external boxed/promoted targets, fall back conservatively so object
+			// cache keys never collide across differing external MayRecover facts.
+			if pkg != nil && pkg.Func(sym).IsDefined() {
+				return symMayRecoverForPkg(pkg, facts, mayRecover, sym)
+			}
+			return !isKnownNoRecoverCall(sym)
+		},
+		Types: tm,
 	}
 }

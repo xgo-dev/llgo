@@ -28,6 +28,7 @@ type coroHelpers struct {
 
 	symTLSPtr        goir.SymID
 	symCoroFreeFrame goir.SymID
+	symFreeCoroChain goir.SymID
 
 	basicCache     map[goir.TypeKind]goir.TypeID
 	ptrCache       map[goir.TypeID]goir.TypeID
@@ -113,6 +114,7 @@ func newCoroHelpers(pkg *goir.Package) *coroHelpers {
 
 	h.symTLSPtr = h.internSym(SymRuntimeTLSPtr)
 	h.symCoroFreeFrame = h.internSym(SymRuntimeCoroFreeFrame)
+	h.symFreeCoroChain = h.internSym(SymRuntimeFreeCoroChain)
 	return h
 }
 

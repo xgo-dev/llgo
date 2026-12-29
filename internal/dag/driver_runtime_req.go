@@ -9,6 +9,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/toolchain"
 )
@@ -328,6 +329,90 @@ func resolvePkgSaturatingFloatToInt(cfg build.Config, prep *preparedBuild, pkgPa
 	return opts.SaturatingFloatToInt, nil
 }
 
+func shouldDisableShrinkWrap(prep *preparedBuild) bool {
+	return prep != nil && prep.spec != nil && prep.spec.IsDarwin() &&
+		prep.facts != nil && prep.facts.HasPanicOnFault()
+}
+
+func shouldEnableAsyncUnwind(prep *preparedBuild) bool {
+	return prep != nil && prep.facts != nil && prep.facts.HasPanicOnFault()
+}
+
+func applyPreparedFaultBackendOpts(opts *backend.Options, prep *preparedBuild) {
+	if shouldDisableShrinkWrap(prep) {
+		opts.DisableShrinkWrap = true
+	}
+	if shouldEnableAsyncUnwind(prep) {
+		opts.AsyncUnwind = true
+	}
+}
+
+// effectiveLTOForShrinkWrap disables LTO for Darwin c-archive builds when
+// DisableShrinkWrap is active so the resulting archive ships shrink-wrap-safe
+// native object files instead of bitcode linked without our LTO flags.
+func effectiveLTOForShrinkWrap(cfg build.Config, ltoEnabled, disableShrinkWrap bool) bool {
+	if disableShrinkWrap && cfg.Mode == build.ModeCArchive {
+		return false
+	}
+	return ltoEnabled
+}
+
+func effectiveLinkerLTOMode(cfg build.Config, ltoEnabled bool) linker.LTOMode {
+	if !ltoEnabled {
+		return linker.LTOOff
+	}
+	return toLinkerLTOMode(cfg.LTO)
+}
+
+// shouldForceNativeNoLTO reports whether native C/C++ companion objects must
+// append -fno-lto (overriding any -flto in Spec.CFlags/CGO_CFLAGS) so Darwin
+// builds with DisableShrinkWrap and Go LTO disabled never feed bitcode into a
+// link or c-archive that lacks LTO shrink-wrap disabling.
+func shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap bool) bool {
+	return disableShrinkWrap && !ltoEnabled
+}
+
+func nativeDisableShrinkWrapFlags(srcPath string, disableShrinkWrap, forceNoLTO bool) []string {
+	if !disableShrinkWrap && !forceNoLTO {
+		return nil
+	}
+	ext := strings.ToLower(filepath.Ext(srcPath))
+	if ext == ".s" {
+		return nil
+	}
+	var flags []string
+	if forceNoLTO {
+		flags = append(flags, "-fno-lto")
+	}
+	if disableShrinkWrap {
+		flags = append(flags, "-mllvm", "-enable-shrink-wrap=false")
+	}
+	return flags
+}
+
+func mixCodegenDisableShrinkWrap(base [32]byte, disable bool) [32]byte {
+	if !disable {
+		return base
+	}
+	return deriveDiskKey("llgo-no-shrink-wrap-v1", base)
+}
+
+func mixCodegenFaultOpts(base [32]byte, disableShrinkWrap, asyncUnwind bool) [32]byte {
+	key := mixCodegenDisableShrinkWrap(base, disableShrinkWrap)
+	if asyncUnwind {
+		key = deriveDiskKey("llgo-uwtable-async-v1", key)
+	}
+	return key
+}
+
+func mixNativeShrinkWrapAndNoLTO(base [32]byte, disableShrinkWrap, forceNoLTO bool) [32]byte {
+	key := mixCodegenDisableShrinkWrap(base, disableShrinkWrap)
+	if forceNoLTO {
+		key = deriveDiskKey("llgo-native-no-lto-v1", key)
+	}
+	return key
+}
+
 func pkgBackendOptions(base backend.Options, cfg build.Config, prep *preparedBuild, pkgPath string) (backend.Options, error) {
 	pkgGC, err := resolvePkgGCFlags(cfg, prep, pkgPath)
 	if err != nil {
@@ -336,6 +421,7 @@ func pkgBackendOptions(base backend.Options, cfg build.Config, prep *preparedBui
 	if pkgGC.DisableOpt {
 		base.OptLevel = backend.OptO0
 	}
+	applyPreparedFaultBackendOpts(&base, prep)
 	return base, nil
 }
 

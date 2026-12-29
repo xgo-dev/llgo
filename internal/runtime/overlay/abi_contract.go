@@ -20,6 +20,8 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "coroSuspend", Category: "coro_tls"},
 		{Name: "rtWrapRecoveredSuspend", Category: "coro_tls"},
 		{Name: "rtWrapAddNamedResult", Category: "coro_tls"},
+		{Name: "ehSupersedePanicDeferChild", Category: "coro_tls"},
+		{Name: "ehSupersedePanicDeferNative", Category: "coro_tls"},
 		{Name: "newproc", Category: "coro_tls"},
 		{Name: "newprocFunc", Category: "coro_tls"},
 		{Name: "preemptCheck", Category: "coro_tls"},
@@ -48,6 +50,7 @@ func CompilerABISymbols() []ABISymbol {
 		// Exception Handling, Panic/Recover & Runtime Checks
 		{Name: "gopanic", Category: "eh_checks"},
 		{Name: "gorecover", Category: "eh_checks"},
+		{Name: "gorecoverDefer", Category: "eh_checks"},
 		{Name: "ehPayloadData", Category: "eh_checks"},
 		{Name: "panicAssert", Category: "eh_checks"},
 		{Name: "rtPanicAssertIface", Category: "eh_checks"},

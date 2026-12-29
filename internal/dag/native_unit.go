@@ -207,6 +207,8 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 	overlay map[string][]byte,
 	debugInfo bool,
 	trimPath bool,
+	disableShrinkWrap bool,
+	forceNoLTO bool,
 ) ([]ArtifactRef, error) {
 	if node == nil || node.IsStd() || node.Scope() != directive.ScopeUser {
 		return nil, nil
@@ -283,10 +285,10 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 		if isCXX {
 			compilerPath = clangXXPath
 		}
-		key := computeNativeUnitCacheKey(
+		key := mixNativeShrinkWrapAndNoLTO(computeNativeUnitCacheKey(
 			compilerPath, spec, native, node.PkgPath, node.Dir, filepath.Base(srcPath),
 			srcData, hdrDigest, cm, cxxFlags, isCXX, debugInfo, trimPath,
-		)
+		), disableShrinkWrap, forceNoLTO)
 
 		ref, _, err := diskCache.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
 			localSrc := filepath.Join(workDir, filepath.Base(srcPath))
@@ -298,7 +300,7 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 					return fmt.Errorf("dag: stage overlay header %s: %w", oh.name, err)
 				}
 			}
-			extra := make([]string, 0, 12)
+			extra := make([]string, 0, 14)
 			extra = append(extra, "-I", workDir)
 			if node.Dir != "" {
 				extra = append(extra, "-I", node.Dir)
@@ -314,6 +316,7 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 				extra = append(extra, cppFlags...)
 				extra = append(extra, langFlags...)
 			}
+			extra = append(extra, nativeDisableShrinkWrapFlags(srcPath, disableShrinkWrap, forceNoLTO)...)
 			return compileNativeUnitToObject(ctx, compilerPath, spec, native, localSrc, extra, debugInfo, workDir, out)
 		})
 		if err != nil {

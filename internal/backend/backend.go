@@ -31,18 +31,21 @@ const (
 
 // Options configures compilation of one lir.CGU.
 type Options struct {
-	Target           *target.Spec
-	OptLevel         OptLevel
-	EmitBitcode      bool // true for ThinLTO / FullLTO / C/C++/Go LTO
-	EmitObject       bool
-	EmitIR           bool // for `llgo ir`
-	DebugInfo        bool
-	PCLNMode         PCLNMode
-	Race             bool   // LLVM ThreadSanitizer instrumentation
-	ASan             bool   // LLVM AddressSanitizer instrumentation
-	MSan             bool   // LLVM MemorySanitizer instrumentation
-	LLVMPGO          string // -llvmpgo: "off" | "generate" | indexed .profdata path
-	FloatToUint32Sat bool   // Saturating float->uint conversion (-gcflags -d=converthash=qy)
+	Target            *target.Spec
+	OptLevel          OptLevel
+	EmitBitcode       bool // true for ThinLTO / FullLTO / C/C++/Go LTO
+	LTOThin           bool // emit ThinLTO bitcode with module summary (-flto=thin) when EmitBitcode is true
+	EmitObject        bool
+	EmitIR            bool // for `llgo ir`
+	DebugInfo         bool
+	PCLNMode          PCLNMode
+	Race              bool   // LLVM ThreadSanitizer instrumentation
+	ASan              bool   // LLVM AddressSanitizer instrumentation
+	MSan              bool   // LLVM MemorySanitizer instrumentation
+	LLVMPGO           string // -llvmpgo: "off" | "generate" | indexed .profdata path
+	FloatToUint32Sat  bool   // Saturating float->uint conversion (-gcflags -d=converthash=qy)
+	DisableShrinkWrap bool   // Disable LLVM shrink-wrapping (Darwin SetPanicOnFault compact-unwind honesty)
+	AsyncUnwind       bool   // Emit uwtable(async) on all defined functions (SetPanicOnFault)
 }
 
 // CompileOutput holds emitted machine code / bitcode / textual IR for one CGU.

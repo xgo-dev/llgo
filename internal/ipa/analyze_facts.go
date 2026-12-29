@@ -229,8 +229,8 @@ func (a *analyzeState) buildIfaceSlots() {
 		hasDeleg := a.slotHasEmbeddedDeleg[sl]
 		if len(targets) == 0 && !hasDeleg {
 			if !a.anyMissingReach {
-				// Closed-world unimplemented slot traps on nil iface without suspending.
-				a.pf.ifaceSlots[sl] = IfaceSlotFacts{noSuspend: true}
+				// Closed-world unimplemented slot traps on nil iface without suspending or recovering.
+				a.pf.ifaceSlots[sl] = IfaceSlotFacts{noSuspend: true, noRecover: true}
 			}
 			continue
 		}
@@ -246,6 +246,7 @@ func (a *analyzeState) buildIfaceSlots() {
 		}
 		anySusp := a.slotMaySusp[sl]
 		anyPanic := a.slotNoDevirt[sl] || a.slotMayPanic[sl] || hasDeleg
+		anyRecover := a.slotNoDevirt[sl] || a.slotMayRecover[sl] || hasDeleg
 		for _, tgt := range targets {
 			tf := a.pf.Func(tgt)
 			if tf.MaySuspend() {
@@ -254,12 +255,16 @@ func (a *analyzeState) buildIfaceSlots() {
 			if tf.MayPanic() {
 				anyPanic = true
 			}
-			if anySusp && anyPanic {
+			if tf.MayRecover() {
+				anyRecover = true
+			}
+			if anySusp && anyPanic && anyRecover {
 				break
 			}
 		}
 		sf.noSuspend = !anySusp
 		sf.noPanic = !anyPanic
+		sf.noRecover = !anyRecover
 		if !hasDeleg && len(targets) > 0 {
 			esc := a.pf.Func(targets[0]).Escape()
 			for i := 1; i < len(targets) && esc.Known(); i++ {

@@ -177,8 +177,8 @@ func TestWindowsFaultVEHCompilerInvariants(t *testing.T) {
 		if ff := out.facts.Func(sym); ff.Reachable() && ff.MaySuspend() {
 			t.Errorf("%s must have MaySuspend==false", sym)
 		}
-		if out.cgu.Func(sym+"$resume") != nil {
-			t.Errorf("%s must not generate $resume", sym)
+		if out.cgu.Func(sym+"$resume") != nil || out.cgu.Func(sym+"$sb$resume") != nil {
+			t.Errorf("%s must not generate $resume/$sb$resume", sym)
 		}
 	}
 

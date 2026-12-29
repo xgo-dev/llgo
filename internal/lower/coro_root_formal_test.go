@@ -95,7 +95,7 @@ func isNonSafepointLIRCall(v *lir.Value) bool {
 		return false
 	}
 	switch v.AuxSym {
-	case "runtime.gcPop", "runtime.tlsPtr", "runtime.coroFreeFrame",
+	case "runtime.gcPop", "runtime.tlsPtr", "runtime.coroFreeFrame", "runtime.rtFreeCoroChain",
 		"runtime.keepAlive", "runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange":
 		return true
 	}

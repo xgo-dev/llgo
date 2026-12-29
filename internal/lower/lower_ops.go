@@ -155,8 +155,10 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpFuncAddr:
 		sym := v.SymName()
-		if v.Type().Kind() == goir.TypeFunc && !v.Type().IsNativeFunc() && !strings.HasSuffix(sym, "$resume") {
-			if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
+		callee := fl.pl.pkg.Func(sym)
+		isSynthResume := callee.Valid() && (callee.IsCoroResume() || callee.IsCoroResumeUnwind())
+		if v.Type().Kind() == goir.TypeFunc && !v.Type().IsNativeFunc() && !isSynthResume {
+			if callee.Valid() && callee.Sig().IsNativeFunc() {
 				if callee.IsDefined() {
 					sym = fl.pl.internFuncVal(sym + "$go")
 				} else {
@@ -248,11 +250,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		if ord, ok := fl.runtimeAtomicLoadOrder(v, elemT, fl.pl.cgu.Type(physT).Kind()); ok {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicLoad, physT, ord, "", srcPtr)
 		} else {
-			loadAlign := max(elemT.Align(), 1)
-			if fl.tl.addrSize == 2 {
-				loadAlign = min(loadAlign, max(fl.tl.i64Align, 1))
-			}
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, loadAlign, "", srcPtr)
+			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, fl.tl.memAlign(elemT), "", srcPtr)
 		}
 		fl.setValDebug(lid, v)
 		if elemT.HasPointers() {
@@ -296,11 +294,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 				}
 			}
 		}
-		storeAlign := max(valT.Align(), 1)
-		if fl.tl.addrSize == 2 {
-			storeAlign = min(storeAlign, max(fl.tl.i64Align, 1))
-		}
-		fl.emitLoweredStore(v, dstPtr, srcVal, valT, storeAlign)
+		fl.emitLoweredStore(v, dstPtr, srcVal, valT, fl.tl.memAlign(valT))
 		return nil
 
 	case goir.OpFieldAddr:
@@ -610,18 +604,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		ifc := fl.getVal(v.ArgID(0))
 		p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", ifc)
 		fl.registerBaseOf(p, ifc)
-		if vt := v.Type(); goir.IsDirectIface(vt) && !isSingleGoPtrKind(vt) {
-			dstPhys, err := fl.tl.lowerSSAType(vt.ID())
-			if err != nil {
-				return err
-			}
-			wrapped := fl.wrapDirectIfaceLeaf(fl.curBlk, vt, dstPhys, p)
-			fl.registerGCRoot(wrapped, vt.ID())
-			fl.valMap[v.ID()] = wrapped
-			return nil
-		}
-		fl.valMap[v.ID()] = p
-		return nil
+		return fl.lowerDirectIfaceData(v, p)
 
 	case goir.OpTypeAssert:
 		return fl.lowerTypeAssert(v)
@@ -652,7 +635,11 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return fl.emitGoCall(v, "runtime.gopanic", lir.OpCall, ssa.NoValue, args, ls, ssa.NoValue, nil, true)
 
 	case goir.OpRecover:
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ifaceHdrT, 0, "runtime.gorecover")
+		sym := "runtime.gorecover"
+		if fl.goFn.IsWrapper() && (isDeferThunkSym(fl.goFn.Sym()) || isDeferChainWrapSym(fl.goFn.Sym())) {
+			sym = "runtime.gorecoverDefer"
+		}
+		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ifaceHdrT, 0, sym)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		resTypes := fl.dataResultTypes(v)
 		if len(resTypes) > 0 {

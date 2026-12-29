@@ -178,6 +178,7 @@ type funcLowerMeta struct {
 	tlsCalls        []ssa.ValueID
 	stackRanges     []gcshadow.StackRange
 	hasDefer        bool
+	hasEHWrap       bool
 	ehSlot          ssa.ValueID
 	deferDrainBlk   ssa.BlockID
 	deferDrainExPhi ssa.ValueID
@@ -272,6 +273,7 @@ type funcLowerer struct {
 	deferByGoIRVal  map[ssa.ValueID]int
 	deferMask       ssa.ValueID
 	ehSlot          ssa.ValueID
+	ehWrapTok       ssa.ValueID
 	exRootSlot      ssa.ValueID
 	sharedDeferLPad ssa.BlockID
 	unwindDrainBlk  ssa.BlockID
@@ -322,6 +324,9 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	}
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
+	}
+	if fn.IsWrapper() {
+		spec.Attr |= lir.AttrWrapper
 	}
 	if isHugeLoopFreeInit(pl.pkg.PkgPath(), fn) {
 		spec.Attr |= lir.AttrNoInline | lir.AttrOptNone | lir.AttrCold
@@ -378,9 +383,8 @@ func (fl *funcLowerer) run() error {
 		fl.sretParam = fl.lirFn.AddValue(b0, lir.OpParam, fl.tl.ptrT, 0, "sret")
 	}
 	gb0 := fl.goFn.BlockAt(0)
-	fnSym := fl.goFn.Sym()
-	fl.isResumeFn = strings.HasSuffix(fnSym, "$resume")
-	fl.isResumeUnwindFn = strings.HasSuffix(fnSym, "$resumeUnwind")
+	fl.isResumeFn = isCoroResumeFunc(fl.pl.pkg, fl.goFn)
+	fl.isResumeUnwindFn = isCoroResumeUnwindFunc(fl.pl.pkg, fl.goFn)
 	if !fl.isResumeFn && !fl.isResumeUnwindFn {
 		fl.singleBodyFrameGo = detectSingleBodyFrameLoadGo(fl.pl.pkg, fl.goFn)
 	}
@@ -428,6 +432,7 @@ func (fl *funcLowerer) run() error {
 		zero64 := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.i64T, 0, "")
 		_ = fl.lirFn.AddValue(b0, lir.OpStore, fl.tl.voidT, fl.tl.i64Align, "", fl.deferMask, zero64)
 	}
+	fl.emitEHWrapEnter(b0)
 
 	// 3. Lower reachable blocks in reverse postorder (RPO) so every dominating
 	// definition is lowered into fl.valMap before any dominated use. Unreachable
@@ -445,9 +450,7 @@ func (fl *funcLowerer) run() error {
 		fl.curBlk = fl.entryBlk[bi]
 		fl.inColdBlock = bi < len(fl.coldBlocks) && fl.coldBlocks[bi]
 		fl.planBlockFreshAllocWBs(bid, gb)
-		if bi == 0 {
-			fl.emitReflectEntryHook(gb)
-		}
+		fl.emitReflectEntryHook(bi, gb)
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
 			beforeVals := fl.lirFn.NumValues()
@@ -501,6 +504,7 @@ func (fl *funcLowerer) run() error {
 		}
 		fl.lirFn.SetValueArgs(pp.lirPhi, args...)
 	}
+	fl.emitEHWrapLeaves()
 
 	fl.populateFuncDebugMeta()
 	return nil

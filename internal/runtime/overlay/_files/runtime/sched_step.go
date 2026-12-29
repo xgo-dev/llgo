@@ -79,6 +79,10 @@ func rtCallResume(resumePC uintptr, tls, frame, retOut unsafe.Pointer) int32 {
 	if resumePC == 0 {
 		return coroDone
 	}
+	wrapTok := ehWrapNoTok
+	if mp := gTLS.m; mp != nil && mp.ehSlot != nil {
+		wrapTok = ehEnterWrap(ehWrapKindCoroRecoverWrap)
+	}
 	var fvp unsafe.Pointer
 	if frame != nil && (*coroFrameHeader)(frame).resume == resumePC {
 		fvp = unsafe.Pointer(&(*coroFrameHeader)(frame).resume)
@@ -86,7 +90,11 @@ func rtCallResume(resumePC uintptr, tls, frame, retOut unsafe.Pointer) int32 {
 		fvp = rtResolveResumeFV(resumePC, tls)
 	}
 	f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32)(unsafe.Pointer(&fvp))
-	return f(tls, frame, retOut)
+	status := f(tls, frame, retOut)
+	if wrapTok != ehWrapNoTok {
+		ehLeaveWrap(wrapTok)
+	}
+	return status
 }
 
 //go:nosplit
@@ -394,15 +402,18 @@ func rtStepG(gp *g) {
 	mp := t.m
 	prevG, prevGC, prevClosureCtx, prevActive := t.curG, t.gcFrame, t.closureCtx, mp.activeLoop
 	var prevEHPanic, prevEHSlot unsafe.Pointer
+	var prevWrapFence uint64
 	var prevSavedGC *shadowFrame
 	if prevG != nil {
 		prevEHPanic, prevEHSlot = ehSaveAndClear()
+		prevWrapFence = ehWrapSaveFence(mp)
 		// Anchor the suspended caller's live shadow stack on prevG.gcFrame so
 		// any GC cycle triggered while gp runs still scans prevG's full stack.
 		prevSavedGC = (*g)(prevG).gcFrame
 		(*g)(prevG).gcFrame = prevGC
 	} else {
 		_, _ = ehSaveAndClear()
+		ehWrapReset(mp)
 	}
 	t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
 	mp.activeLoop = true
@@ -520,8 +531,10 @@ func rtStepG(gp *g) {
 	if prevG != nil {
 		(*g)(prevG).gcFrame = prevSavedGC
 		t.curG, t.gcFrame, t.closureCtx = prevG, prevGC, prevClosureCtx
+		ehWrapRestoreFence(mp, prevWrapFence)
 		ehRestore(prevEHPanic, prevEHSlot)
 	} else {
+		ehWrapReset(mp)
 		t.curG, t.gcFrame, t.closureCtx = nil, nil, nil
 	}
 

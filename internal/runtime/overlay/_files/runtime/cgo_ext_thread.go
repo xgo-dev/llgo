@@ -28,6 +28,7 @@ type cbSavedFrame struct {
 	closureCtx  unsafe.Pointer
 	activePanic unsafe.Pointer
 	ehSlot      unsafe.Pointer
+	ehWrapFence uint64
 	unwindRoot  unsafe.Pointer
 }
 
@@ -433,6 +434,7 @@ func cgocallbackEnter(expectInC int32) int32 {
 		closureCtx:  gTLS.closureCtx,
 		activePanic: prevPanic,
 		ehSlot:      prevSlot,
+		ehWrapFence: ehWrapSaveFence(mp),
 		unwindRoot:  savedUnwindRoot,
 	})
 	gTLS.suspFrame = nil
@@ -482,6 +484,7 @@ func cgocallbackExit(saved int32) {
 		gTLS.curG = frame.curG
 		gTLS.closureCtx = frame.closureCtx
 		mp.cbUnwindRoot = frame.unwindRoot
+		ehWrapRestoreFence(mp, frame.ehWrapFence)
 		ehRestore(frame.activePanic, frame.ehSlot)
 	} else if mp.tls == nil {
 		// Called during external thread teardown after mp.tls was detached.
@@ -526,6 +529,7 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 		gTLS.curG = frame.curG
 		gTLS.closureCtx = frame.closureCtx
 		savedUnwindRoot = frame.unwindRoot
+		ehWrapRestoreFence(mp, frame.ehWrapFence)
 		ehRestore(frame.activePanic, frame.ehSlot)
 	}
 	mp.activeLoop = activeLoop
@@ -607,6 +611,7 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	rtLockedWorkerLeave(&node.extG)
 	gcExtDrainMCaches(mp)
 	cbStackReset(&node.cbStack)
+	ehWrapRelease(mp)
 	node.extG.status = gIdle
 	node.extG.gcFrame = nil
 	rtResetGInlineFields(&node.extG)
