@@ -11,17 +11,7 @@ import (
 )
 
 func (e *emitter) isDirectIface(t goir.Type) bool {
-	if !t.Valid() {
-		return false
-	}
-	switch t.Kind() {
-	case goir.TypePointer, goir.TypeUnsafePtr, goir.TypeMap, goir.TypeChan:
-		return true
-	case goir.TypeFunc:
-		return !t.IsNativeFunc()
-	default:
-		return false
-	}
+	return goir.IsDirectIface(t)
 }
 
 func (e *emitter) abiKind(t goir.Type) uint8 {
@@ -229,6 +219,14 @@ func (b *typeDescBuilder) putPtr(off int64, sym string) {
 }
 
 func (b *typeDescBuilder) addIndirOff(sym string) int32 {
+	return b.addIndirOffKind(sym, lir.RelocAbsPtr)
+}
+
+func (b *typeDescBuilder) addIndirFuncOff(sym string) int32 {
+	return b.addIndirOffKind(sym, lir.RelocAbsFuncPtr)
+}
+
+func (b *typeDescBuilder) addIndirOffKind(sym string, kind uint8) int32 {
 	if sym == "" {
 		return 0
 	}
@@ -242,7 +240,7 @@ func (b *typeDescBuilder) addIndirOff(sym string) int32 {
 	}
 	slotOff := int64(len(b.buf))
 	b.buf = append(b.buf, make([]byte, ws)...)
-	b.relocs = append(b.relocs, lir.Reloc{Offset: slotOff, Sym: sym, Kind: lir.RelocAbsPtr})
+	b.relocs = append(b.relocs, lir.Reloc{Offset: slotOff, Sym: sym, Kind: kind})
 	off := reflectOffIndirTag | int32(slotOff)
 	b.ptrSlots[sym] = off
 	return off
@@ -628,12 +626,12 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 				e.ensurePromotedMethodWrapper(m)
 			}
 			ifnSym := e.methodIfaceCallSym(concreteT, m)
-			ifnOff = b.addIndirOff(ifnSym)
+			ifnOff = b.addIndirFuncOff(ifnSym)
 			tfnSym := m.sym
 			if m.isValRecv && (!concreteT.Valid() || concreteT.Kind() == goir.TypePointer) {
 				tfnSym = ifnSym
 			}
-			tfnOff = b.addIndirOff(tfnSym)
+			tfnOff = b.addIndirFuncOff(tfnSym)
 		}
 		binary.LittleEndian.PutUint32(b.buf[mOff+4:mOff+8], uint32(mtypOff))
 		binary.LittleEndian.PutUint32(b.buf[mOff+8:mOff+12], uint32(ifnOff))

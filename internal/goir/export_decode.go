@@ -27,7 +27,7 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 	if d.Err() != nil {
 		return nil, d.Err()
 	}
-	if (ws != 4 && ws != 8) || (as != 4 && as != 8) || as > ws {
+	if (ws != 4 && ws != 8) || (as != 2 && as != 4 && as != 8) || as > ws {
 		return nil, fmt.Errorf("goir: invalid exported IR widths (%d, %d)", ws, as)
 	}
 

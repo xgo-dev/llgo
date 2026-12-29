@@ -154,6 +154,7 @@ func init() {
 		"runtime.rtReflectClassifyABIType",
 		"runtime.rtReflectCopyABITypeFromRegs",
 		"runtime.rtReflectCopyABITypeToRegs",
+		"runtime.rtReflectFloat32ToBits",
 		"runtime.rtReflectFloat64ToBits",
 		"runtime.rtReflectGetFloatReg",
 		"runtime.rtReflectGetIntReg",

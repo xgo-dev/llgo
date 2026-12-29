@@ -155,6 +155,10 @@ func (e *emitter) recordTypeForTypelinks(t goir.Type, sym, str string) {
 		e.recordEmittedTypeSym(sym, str)
 		return
 	}
+	if t.Kind() == goir.TypeFunc && t.Name() != "" && (e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(t)) {
+		e.recordEmittedTypeSym(sym, str)
+		return
+	}
 	if !isTypelinkCompositeKind(t) {
 		return
 	}
@@ -294,6 +298,7 @@ func (e *emitter) emitTypelinks() {
 	})
 
 	ws := e.wordSize
+	wordAlign := e.tm.GoPtrAlign
 	tableT := e.cgu.AddArrayType(e.goPtrMemT, int64(len(refs)))
 	tableData := make([]byte, int64(len(refs))*ws)
 	tableRelocs := make([]lir.Reloc, len(refs))
@@ -312,14 +317,14 @@ func (e *emitter) emitTypelinks() {
 		Linkage: lir.LinkInternal,
 		Vis:     lir.VisHidden,
 		Const:   true,
-		Align:   int32(ws),
+		Align:   int32(wordAlign),
 		Data:    tableData,
 		Relocs:  tableRelocs,
 	})
 
 	// runtime.rtTypelinkNode = struct { next *rtTypelinkNode; types unsafe.Pointer; count uintptr; registered uintptr }
 	nodeSize := 4 * ws
-	nodeT := e.cgu.AddStructType(nodeSize, ws, false, e.goPtrMemT, e.goPtrMemT, e.wordT, e.wordT)
+	nodeT := e.cgu.AddStructType(nodeSize, wordAlign, false, e.goPtrMemT, e.goPtrMemT, e.wordT, e.wordT)
 	nodeData := make([]byte, nodeSize)
 	e.putWord(nodeData[2*ws:3*ws], uint64(len(refs)))
 	nodeSym := e.pkg.PkgPath() + ".$typelinkNode"
@@ -329,7 +334,7 @@ func (e *emitter) emitTypelinks() {
 		Linkage: lir.LinkInternal,
 		Vis:     lir.VisHidden,
 		Const:   false,
-		Align:   int32(ws),
+		Align:   int32(wordAlign),
 		Data:    nodeData,
 		Relocs: []lir.Reloc{{
 			Offset: ws,

@@ -44,7 +44,7 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 			sz, _ := cTypeSizeAlign(CType{IsUnion: true, Tag: tag}, spec, pa.Preamble, make(map[string]bool))
 			fmt.Fprintf(&body, "type _Ctype_union_%s [%d]byte\n", tag, max(sz, 1))
 		case CRefEnumType:
-			fmt.Fprintf(&body, "type _Ctype_%s = int32\n", name)
+			fmt.Fprintf(&body, "type _Ctype_%s = %s\n", name, intGo)
 		case CRefTypedef:
 			if td, ok := pa.Preamble.Typedefs[name]; ok {
 				if td.UsesUnsafe(pa.Preamble.Typedefs) {
@@ -283,12 +283,17 @@ func cTypeSizeAlign(ct CType, spec *target.Spec, p *PreambleDecls, visiting map[
 		return total, max(elemAlign, 1)
 	}
 
-	ptrSize := int64(8)
-	if spec != nil && spec.PtrSize() > 0 {
-		ptrSize = spec.PtrSize()
+	ptrSize, i64Align := int64(8), int64(8)
+	if spec != nil {
+		if ps := spec.PtrSize(); ps > 0 {
+			ptrSize = ps
+		}
+		if a := spec.Info().I64Align; a > 0 {
+			i64Align = a
+		}
 	}
 	if cur.Pointer > 0 {
-		return ptrSize, ptrSize
+		return ptrSize, min(ptrSize, i64Align)
 	}
 
 	switch {
@@ -337,7 +342,10 @@ func cTypeSizeAlign(ct CType, spec *target.Spec, p *PreambleDecls, visiting map[
 		return sz, maxAlign
 
 	case cur.IsEnum:
-		return 4, 4
+		if ptrSize == 2 {
+			return 2, min(2, i64Align)
+		}
+		return 4, min(4, i64Align)
 	}
 
 	mapped := canonicalizeCBaseType(cur.Base)
@@ -361,21 +369,21 @@ func goTypeAlign(goType string, spec *target.Spec) int64 {
 		}
 	}
 	if strings.HasPrefix(goType, "*") || goType == "unsafe.Pointer" || goType == "uintptr" {
-		return ptrSize
+		return min(ptrSize, i64Align)
 	}
 	switch goType {
 	case "bool", "int8", "uint8", "byte", "[0]byte":
 		return 1
 	case "int16", "uint16":
-		return 2
+		return min(2, i64Align)
 	case "int32", "uint32", "float32", "rune":
-		return 4
+		return min(4, i64Align)
 	case "int64", "uint64", "float64", "complex64", "complex128":
 		return i64Align
 	case "int", "uint":
-		return wordSize
+		return min(wordSize, i64Align)
 	default:
-		return ptrSize
+		return min(ptrSize, i64Align)
 	}
 }
 

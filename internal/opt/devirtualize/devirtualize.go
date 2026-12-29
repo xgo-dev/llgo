@@ -334,6 +334,7 @@ type monoRewrite struct {
 	recvType  goir.Type
 	crossPkg  bool
 	isFactory bool
+	derefRecv bool
 }
 
 type biRewrite struct {
@@ -402,6 +403,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 								recvType:  recvT,
 								crossPkg:  crossPkg,
 								isFactory: true,
+								derefRecv: concT.Kind() == goir.TypePointer && recvT.Kind() != goir.TypePointer,
 							}
 							matched = true
 							break
@@ -416,6 +418,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if factorySym, ok := receiverFactorySym(v.Arg(0)); ok {
 					if targetSym, found := facts.FactoryMethodForPkg(pkgPath, factorySym, slotKey); found {
 						if recvT, crossPkg, ok := resolveMethodTarget(pkg, v, targetSym, opts.ReadBody, tIdx); ok {
+							// Decline unguarded devirtualization for direct-iface value receivers:
+							// boxed T and boxed *T both map to (T).M but carry incompatible
+							// interface data words (T directly vs *T needing nil-check + load).
+							if recvT.Kind() != goir.TypePointer && isDirectIfaceReceiver(recvT) {
+								continue
+							}
 							if plan.monoSites == nil {
 								plan.monoSites = make(map[uint32]monoRewrite)
 							}
@@ -434,6 +442,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				sf := facts.IfaceSlotForPkg(pkgPath, slotKey)
 				if monoSym, ok := sf.MonomorphicTarget(); ok {
 					if recvT, crossPkg, ok := resolveMethodTarget(pkg, v, monoSym, opts.ReadBody, tIdx); ok {
+						if recvT.Kind() != goir.TypePointer && isDirectIfaceReceiver(recvT) {
+							continue
+						}
 						if plan.monoSites == nil {
 							plan.monoSites = make(map[uint32]monoRewrite)
 						}

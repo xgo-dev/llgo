@@ -231,6 +231,21 @@ func (e *staticInitEncoder) allocPrefixedSym(prefix string) string {
 	return sym
 }
 
+// isPureBlankFieldExpr probes whether a blank '_' struct field initializer is
+// side-effect-free and non-panicking on a scratch encoder copy so no aux
+// globals or thunks leak.
+func (e *staticInitEncoder) isPureBlankFieldExpr(valExpr ast.Expr, fGoT gotypes.Type) bool {
+	probe := *e
+	probe.pending = nil
+	probe.pendingCstr = nil
+	probe.funcValSigs = nil
+	probe.pendingFuncLits = nil
+	probe.pendingMethodThunks = nil
+	probe.pendingGenericInsts = nil
+	_, _, ok := probe.encode(valExpr, fGoT, false)
+	return ok
+}
+
 // tryLowerStaticStructOrArrayLit lowers a pure constant struct or array
 // composite literal to a read-only .rodata template global, avoiding
 // element-by-element store/write-barrier bloat in functions and pkg.init.

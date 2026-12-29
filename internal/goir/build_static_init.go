@@ -462,7 +462,7 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 				if ls, ok := obj.LinkSpec(); ok {
 					if srcCC, ok := directive.CallConvFromLinkOrigin(ls.Origin); ok && srcCC == t.CallConv() {
 						sym := b.funcSym(fn)
-						return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
+						return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym, Kind: GlobalRelocFuncAddr}}, true
 					}
 				}
 			}
@@ -707,23 +707,27 @@ func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotype
 			}
 			fDesc := t.Field(fi)
 			fGoT := stU.Field(fi).Type()
-			fSz := t.FieldType(fi).Size()
+			fType := t.FieldType(fi)
 			if fDesc.Name == "_" {
-				// Blank fields still evaluate their expressions for side effects and
-				// panics; probe purity on a scratch encoder copy without leaking globals.
-				probe := *e
-				probe.pending = nil
-				probe.pendingCstr = nil
-				probe.funcValSigs = nil
-				probe.pendingFuncLits = nil
-				probe.pendingMethodThunks = nil
-				probe.pendingGenericInsts = nil
-				if _, _, ok := probe.encode(valExpr, fGoT, false); !ok {
+				if !e.isPureBlankFieldExpr(valExpr, fGoT) {
 					return nil, nil, false
 				}
 				continue
 			}
+			fSz := fType.Size()
+			if t.HasHostLayout() && b.pkg.AddrSize() == 2 && (fType.Kind() == TypePointer || fType.Kind() == TypeUnsafePtr) {
+				fSz = b.pkg.AddrSize()
+			}
 			fb, fr, ok := e.encode(valExpr, fGoT, false)
+			if ok && int64(len(fb)) == fType.Size() && fSz < fType.Size() {
+				fb = fb[:fSz]
+				for _, r := range fr {
+					if r.Offset < 0 || r.Offset > fSz-b.pkg.AddrSize() {
+						ok = false
+						break
+					}
+				}
+			}
 			if !ok || int64(len(fb)) != fSz || fDesc.Offset+fSz > sz {
 				return nil, nil, false
 			}

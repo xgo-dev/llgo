@@ -155,13 +155,19 @@ func buildLibraryInitCGU(spec *target.Spec, mode build.BuildMode, initSyms []str
 	if spec != nil && spec.PtrSize() > 0 {
 		addrSize = spec.PtrSize()
 	}
+	ptrAlign := addrSize
+	i32Align := int64(4)
+	if addrSize == 2 {
+		ptrAlign = 1
+		i32Align = 1
+	}
 
 	cgu := lir.NewCGU("llgo.entry.cinit", addrSize)
 	tyVoid := cgu.AddType(lir.PhysVoid, 0, 1)
 	tyI1 := cgu.AddType(lir.PhysI1, 1, 1)
 	tyI8 := cgu.AddType(lir.PhysI8, 1, 1)
-	tyI32 := cgu.AddType(lir.PhysI32, 4, 4)
-	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
+	tyI32 := cgu.AddType(lir.PhysI32, 4, i32Align)
+	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, ptrAlign)
 
 	cgu.Globals = append(cgu.Globals,
 		lir.Global{

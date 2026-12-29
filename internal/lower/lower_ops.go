@@ -67,7 +67,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		lenVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, int64(len(s)), "")
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, ptrVal)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, lenVal)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, int64(fl.tl.strLenFieldIdx), "", s1, lenVal)
 		fl.valMap[v.ID()] = s2
 		return nil
 
@@ -250,7 +250,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		if ord, ok := fl.runtimeAtomicLoadOrder(v, elemT, fl.pl.cgu.Type(physT).Kind()); ok {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicLoad, physT, ord, "", srcPtr)
 		} else {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(elemT.Align(), 1), "", srcPtr)
+			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, fl.tl.memAlign(elemT), "", srcPtr)
 		}
 		fl.setValDebug(lid, v)
 		if elemT.HasPointers() {
@@ -294,7 +294,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 				}
 			}
 		}
-		fl.emitLoweredStore(v, dstPtr, srcVal, valT, max(valT.Align(), 1))
+		fl.emitLoweredStore(v, dstPtr, srcVal, valT, fl.tl.memAlign(valT))
 		return nil
 
 	case goir.OpFieldAddr:
@@ -461,12 +461,12 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpSliceLen:
 		s := fl.getVal(v.ArgID(0))
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", s)
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", s)
 		return nil
 
 	case goir.OpSliceCap:
 		s := fl.getVal(v.ArgID(0))
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 2, "", s)
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceCapFieldIdx), "", s)
 		return nil
 
 	case goir.OpSlicePtr:
@@ -482,7 +482,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpStringLen:
 		s := fl.getVal(v.ArgID(0))
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", s)
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", s)
 		return nil
 
 	case goir.OpStringPtr:
@@ -604,8 +604,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		ifc := fl.getVal(v.ArgID(0))
 		p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", ifc)
 		fl.registerBaseOf(p, ifc)
-		fl.valMap[v.ID()] = p
-		return nil
+		return fl.lowerDirectIfaceData(v, p)
 
 	case goir.OpTypeAssert:
 		return fl.lowerTypeAssert(v)

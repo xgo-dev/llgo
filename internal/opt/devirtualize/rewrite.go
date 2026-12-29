@@ -9,7 +9,7 @@ import (
 
 func anyMonoNeedsRebuild(pkg *goir.Package, fn goir.Func, monoSites map[uint32]monoRewrite) bool {
 	for key, mw := range monoSites {
-		if !isDirectIfaceReceiver(mw.recvType) {
+		if mw.derefRecv || !isDirectIfaceReceiver(mw.recvType) {
 			return true
 		}
 		v := fn.Value(ssa.ValueID(key))
@@ -26,11 +26,12 @@ func emitUnboxReceiver(
 	curMem goir.Value,
 	recvType goir.Type,
 	crossPkg bool,
+	forceDeref bool,
 	tIdx *goir.TypeMapper,
 	src goir.Value,
 ) (goir.Value, goir.Value) {
 	recvTID := mapReceiverTypeID(tIdx, recvType, crossPkg)
-	if isDirectIfaceReceiver(recvType) {
+	if !forceDeref && isDirectIfaceReceiver(recvType) {
 		return blk.AddOp(goir.OpIfaceData, recvTID, ssa.NoValue, 0, 0, 0, ifc.ID()), curMem
 	}
 	ptrRecvTID := tIdx.FindOrAddPointerType(recvTID)
@@ -311,7 +312,7 @@ func rebuildWithDevirtRewrites(
 				curBlk.Set(goir.If(cmp1.ID(), bFast1.BlockID(), bCheck2.BlockID()))
 
 				// Fast path 1: direct OpCall sym1 (unboxing value receivers via *T + OpLoad)
-				recv1, callMem1 := emitUnboxReceiver(bFast1, ifc, curMem, bw.recvTypes[0], bw.crossPkgs[0], tIdx, v)
+				recv1, callMem1 := emitUnboxReceiver(bFast1, ifc, curMem, bw.recvTypes[0], bw.crossPkgs[0], false, tIdx, v)
 				callArgs1 := makeSlice(noMem, 1+len(methodArgs))
 				callArgs1[0] = recv1.ID()
 				copy(callArgs1[1:], methodArgs)
@@ -325,7 +326,7 @@ func rebuildWithDevirtRewrites(
 				bCheck2.Set(goir.If(cmp2.ID(), bFast2.BlockID(), bFallback.BlockID()))
 
 				// Fast path 2: direct OpCall sym2 (unboxing value receivers via *T + OpLoad)
-				recv2, callMem2 := emitUnboxReceiver(bFast2, ifc, curMem, bw.recvTypes[1], bw.crossPkgs[1], tIdx, v)
+				recv2, callMem2 := emitUnboxReceiver(bFast2, ifc, curMem, bw.recvTypes[1], bw.crossPkgs[1], false, tIdx, v)
 				callArgs2 := makeSlice(noMem, 1+len(methodArgs))
 				callArgs2[0] = recv2.ID()
 				copy(callArgs2[1:], methodArgs)
@@ -378,7 +379,7 @@ func rebuildWithDevirtRewrites(
 					stampCallLoc(nilRes, nextMem, v)
 					curMem = nextMem
 				}
-				recv, callMem := emitUnboxReceiver(curBlk, ifc, curMem, mw.recvType, mw.crossPkg, tIdx, v)
+				recv, callMem := emitUnboxReceiver(curBlk, ifc, curMem, mw.recvType, mw.crossPkg, mw.derefRecv, tIdx, v)
 				callArgs := makeSlice(noMem, v.NumArgs())
 				callArgs[0] = recv.ID()
 				for ai := 1; ai < v.NumArgs(); ai++ {

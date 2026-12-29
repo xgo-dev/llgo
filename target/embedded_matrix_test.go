@@ -74,8 +74,8 @@ func TestEmbeddedTargetMatrix_AllCheckedInJSONs(t *testing.T) {
 		lt := strings.ToLower(spec.EffectiveTriple())
 		switch {
 		case strings.HasPrefix(lt, "avr"):
-			if spec.PtrSize() != 2 || spec.WordSize() != 2 || spec.Info().I64Align != 1 {
-				t.Errorf("%s (%s): AVR ptr/word/i64Align = %d/%d/%d, want 2/2/1",
+			if spec.PtrSize() != 2 || spec.WordSize() != 4 || spec.Info().I64Align != 1 {
+				t.Errorf("%s (%s): AVR ptr/word/i64Align = %d/%d/%d, want 2/4/1",
 					name, lt, spec.PtrSize(), spec.WordSize(), spec.Info().I64Align)
 			}
 		case strings.HasPrefix(lt, "riscv64"), strings.HasPrefix(lt, "aarch64"):
@@ -138,8 +138,9 @@ func TestEmbeddedTargetMatrix_KeyPresetsAndWasmProfiles(t *testing.T) {
 		{"k210", "riscv64-unknown-none", 8, 8, true, false, "picolibc", "k210"},
 		{"esp32c3", "riscv32-esp-elf", 4, 4, true, false, "newlib-esp32", "esp32c3"},
 		{"xiao-esp32c3", "riscv32-esp-elf", 4, 4, true, false, "newlib-esp32", "esp32c3"},
-		{"avr", "avr", 2, 2, true, false, "picolibc", "avr"},
-		{"atmega328p", "avr", 2, 2, true, false, "picolibc", "avr"},
+		{"avr", "avr", 2, 4, true, false, "picolibc", "avr"},
+		{"atmega328p", "avr", 2, 4, true, false, "picolibc", "avr"},
+		{"arduino", "avr", 2, 4, true, false, "picolibc", "arduino"},
 		{"esp32", "xtensa", 4, 4, true, false, "newlib-esp32", "esp32"},
 		{"nintendoswitch", "aarch64", 8, 8, true, false, "picolibc", "nintendoswitch"},
 		{"wasi", "wasm32-unknown-wasip1", 4, 8, false, true, "", "llgo.wasm.wasi"},

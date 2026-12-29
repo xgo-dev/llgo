@@ -258,7 +258,7 @@ func linkAndFinalizeArtifact(
 	}
 
 	ptrSize := int(spec.PtrSize())
-	if ptrSize != 4 && ptrSize != 8 {
+	if ptrSize != 2 && ptrSize != 4 && ptrSize != 8 {
 		ptrSize = 8
 	}
 	sidecarData, serr := objpcln.BuildExternalPCLN(outPath, linkedSyms, pclnUnits, objpcln.ExternalOptions{

@@ -409,7 +409,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	if sk == goir.TypeString && dk == goir.TypeSlice {
 		sPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
 		fl.registerBaseOf(sPtr, src)
-		sLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
+		sLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", src)
 		var newPtr, outLen ssa.ValueID
 		if dstT.Elem().Kind() == goir.TypeInt32 {
 			outLenPtr := fl.preWordSlot[v.ID()]
@@ -417,7 +417,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 			fl.setValDebug(newPtr, v)
 			fl.markSafepoint(newPtr, nil)
 			fl.wrapDeferInvokeIfNeeded(newPtr)
-			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
+			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordAlign, "", outLenPtr)
 		} else if v.HasFlag(goir.FlagDStack) {
 			// Zero-copy read-only string -> []byte view proved non-escaping & unmutated by escape.
 			// Preserve Go's non-nil invariant for []byte("") when the source string has a nil pointer.
@@ -434,8 +434,8 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		}
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, newPtr)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, outLen)
-		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, outLen)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceLenFieldIdx), "", s1, outLen)
+		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceCapFieldIdx), "", s2, outLen)
 		if v.HasFlag(goir.FlagDStack) && dstT.Elem().Kind() != goir.TypeInt32 {
 			fl.registerBaseOf(s3, src)
 		}
@@ -446,7 +446,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	if sk == goir.TypeSlice && dk == goir.TypeString {
 		bPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
 		fl.registerBaseOf(bPtr, src)
-		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
+		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", src)
 		var newPtr, outLen ssa.ValueID
 		if srcT.Elem().Kind() == goir.TypeInt32 {
 			outLenPtr := fl.preWordSlot[v.ID()]
@@ -454,7 +454,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 			fl.setValDebug(newPtr, v)
 			fl.markSafepoint(newPtr, nil)
 			fl.wrapDeferInvokeIfNeeded(newPtr)
-			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
+			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordAlign, "", outLenPtr)
 		} else if v.HasFlag(goir.FlagDStack) {
 			// Zero-copy temporary []byte -> string view proved safe by escape.
 			newPtr = bPtr
@@ -467,7 +467,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		}
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, newPtr)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, outLen)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, int64(fl.tl.strLenFieldIdx), "", s1, outLen)
 		if v.HasFlag(goir.FlagDStack) && srcT.Elem().Kind() != goir.TypeInt32 {
 			fl.registerBaseOf(s2, src)
 		}
@@ -481,10 +481,10 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.intstring", r64, outLenPtr)
 		fl.lirFn.Value(newPtr).AddFlags(lir.FlagNoUnwind)
 		fl.markSafepoint(newPtr, nil)
-		newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
+		newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordAlign, "", outLenPtr)
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, newPtr)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, newLen)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, int64(fl.tl.strLenFieldIdx), "", s1, newLen)
 		fl.registerGCRoot(s2, dstT.ID())
 		fl.bindSingleOrTuple(v, s2)
 		return nil
@@ -493,7 +493,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	// Go 1.17+ slice -> *[N]T and Go 1.20+ slice -> [N]T conversions.
 	if sk == goir.TypeSlice && dk == goir.TypePointer && dstT.Elem().Kind() == goir.TypeArray {
 		bPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
-		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
+		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", src)
 		if arrLen := dstT.Elem().ArrayLen(); arrLen > 0 {
 			need := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, arrLen, "")
 			oob := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpULT, "", bLen, need)
@@ -512,7 +512,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	if sk == goir.TypeSlice && dk == goir.TypeArray {
 		bPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
 		fl.registerBaseOf(bPtr, src)
-		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
+		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", src)
 		if arrLen := dstT.ArrayLen(); arrLen > 0 {
 			need := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, arrLen, "")
 			oob := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpULT, "", bLen, need)
@@ -564,9 +564,13 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	// Pointer -> Integer (uintptr): record pointer provenance for KeepAlive / uintptrescapes.
 	if srcPhys == fl.tl.ptrT && isIntTypeKind(dk) {
 		var lid ssa.ValueID
-		if fl.tl.wordSize == 8 && fl.tl.addrSize == 4 && intBitWidth(dk, fl.tl.wordSize) == 64 {
-			p32 := fl.lirFn.AddValue(fl.curBlk, lir.OpPtrToInt, fl.tl.i32T, 0, "", src)
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, dstPhys, 0, "", p32)
+		if fl.tl.addrSize < fl.tl.wordSize && intBitWidth(dk, fl.tl.wordSize) > fl.tl.addrSize*8 {
+			addrIntT := fl.tl.i32T
+			if fl.tl.addrSize == 2 {
+				addrIntT = fl.tl.i16T
+			}
+			pAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpPtrToInt, addrIntT, 0, "", src)
+			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, dstPhys, 0, "", pAddr)
 		} else {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpPtrToInt, dstPhys, 0, "", src)
 		}
@@ -582,8 +586,12 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	// Integer -> Pointer.
 	if isIntTypeKind(sk) && dstPhys == fl.tl.ptrT {
 		in := src
-		if fl.tl.wordSize == 8 && fl.tl.addrSize == 4 && intBitWidth(sk, fl.tl.wordSize) == 64 {
-			in = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.i32T, 0, "", src)
+		if fl.tl.addrSize < fl.tl.wordSize && intBitWidth(sk, fl.tl.wordSize) > fl.tl.addrSize*8 {
+			addrIntT := fl.tl.i32T
+			if fl.tl.addrSize == 2 {
+				addrIntT = fl.tl.i16T
+			}
+			in = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, addrIntT, 0, "", src)
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpIntToPtr, fl.tl.ptrT, 0, "", in)
 		if base, ok := fl.uintptrBaseOf[src]; ok {

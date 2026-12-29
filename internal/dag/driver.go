@@ -519,11 +519,7 @@ func (d *Driver) buildWithGraph(
 		hasNativeOrCgo = hasNativeOrCgo || len(cgoFrameworks) > 0 || len(cgoLibs) > 0
 		initSyms, entryOpts := planExeEntryMain(prepared, diskCache, cfg, gcProf, synthRuntimeHasInit, hasNativeOrCgo)
 		// Skip synthesizing C `main` if the entry package already exports its own C `main`.
-		entryDefinesCMain := false
-		if entryL2 := prepared.l2ByPkg[prepared.entryPkgPath]; entryL2 != nil {
-			entryDefinesCMain = entryL2.definesMain
-		}
-		if !entryDefinesCMain {
+		if entryL2 := prepared.l2ByPkg[prepared.entryPkgPath]; entryL2 == nil || !entryL2.definesMain {
 			entryRef, err := d.getOrBuildEntryMain(
 				diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", entryOpts, baseCodegenCfg, backendOpts,
 			)
@@ -535,6 +531,9 @@ func (d *Driver) buildWithGraph(
 			if entryRef.PCLNPath != "" {
 				pclnRefs = append(pclnRefs, entryRef)
 			}
+		}
+		if err := d.appendTargetExtraObjects(ctx, diskCache, prepared.spec, nativeTC, cfg, effDbg, &inputs, &inputDigests); err != nil {
+			return nil, metrics, err
 		}
 	}
 

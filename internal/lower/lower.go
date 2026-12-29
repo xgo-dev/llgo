@@ -102,8 +102,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		return nil, fmt.Errorf("lower: nil goir.Package")
 	}
 	addrSize := pkg.AddrSize()
-	if addrSize != 4 && addrSize != 8 {
-		return nil, fmt.Errorf("lower: unsupported package AddrSize %d (expected 4 or 8)", addrSize)
+	if addrSize != 2 && addrSize != 4 && addrSize != 8 {
+		return nil, fmt.Errorf("lower: unsupported package AddrSize %d (expected 2, 4, or 8)", addrSize)
 	}
 	if opts.Target != nil {
 		if ps := opts.Target.PtrSize(); ps != 0 && ps != addrSize {

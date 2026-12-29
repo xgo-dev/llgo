@@ -22,7 +22,7 @@ func findGlobal(cgu *lir.CGU, sym string) *lir.Global {
 
 func hasReloc(g *lir.Global, offset int64, sym string) bool {
 	for _, r := range g.Relocs {
-		if r.Offset == offset && r.Sym == sym && r.Kind == lir.RelocAbsPtr {
+		if r.Offset == offset && r.Sym == sym && (r.Kind == lir.RelocAbsPtr || r.Kind == lir.RelocAbsFuncPtr) {
 			return true
 		}
 	}
@@ -31,7 +31,7 @@ func hasReloc(g *lir.Global, offset int64, sym string) bool {
 
 func relocTargetAt(g *lir.Global, offset int64) string {
 	for _, r := range g.Relocs {
-		if r.Offset == offset && r.Kind == lir.RelocAbsPtr {
+		if r.Offset == offset && (r.Kind == lir.RelocAbsPtr || r.Kind == lir.RelocAbsFuncPtr) {
 			return r.Sym
 		}
 	}
