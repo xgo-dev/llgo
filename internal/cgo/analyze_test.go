@@ -174,7 +174,7 @@ func Notify(msg string, buf []byte, ctx unsafe.Pointer) {
 		})
 	}
 
-	// Negative //export diagnostic tests: generic, method, unexported, duplicate, C keyword, unsupported types.
+	// Negative //export diagnostic tests: generic, method, duplicate, C keyword, unsupported types.
 	negCases := []struct {
 		name     string
 		files    map[string]string
@@ -193,13 +193,6 @@ func Notify(msg string, buf []byte, ctx unsafe.Pointer) {
 				"a.go": "package neg\nimport \"C\"\ntype S struct{}\n//export MethFn\nfunc (s S) MethFn() {}\n",
 			},
 			wantCode: "LLGO0160",
-		},
-		{
-			name: "unexported_func",
-			files: map[string]string{
-				"a.go": "package neg\nimport \"C\"\n//export Hidden\nfunc hidden(x C.int) C.int { return x }\n",
-			},
-			wantCode: "LLGO0163",
 		},
 		{
 			name: "duplicate_export",

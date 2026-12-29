@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/packages"
 )
 
@@ -48,6 +49,34 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 		}
 	})
 
+	t.Run("ResolvePkgShardOpts", func(t *testing.T) {
+		dir := t.TempDir()
+		smallPath := filepath.Join(dir, "small.go")
+		giantPath := filepath.Join(dir, "giant.go")
+		smallNode := &packages.GraphNode{Dir: dir, GoFiles: []string{smallPath}}
+		giantNode := &packages.GraphNode{Dir: dir, GoFiles: []string{giantPath}}
+		overlay := map[string][]byte{
+			smallPath: make([]byte, giantEntrySourceThreshold-1),
+			giantPath: make([]byte, giantEntrySourceThreshold),
+		}
+
+		if got := resolvePkgShardOpts(lir.ShardOptions{}, "main", smallNode, overlay); got != (lir.ShardOptions{}) {
+			t.Fatalf("small package shard opts = %+v, want zero", got)
+		}
+		gotGiant := resolvePkgShardOpts(lir.ShardOptions{}, "main", giantNode, overlay)
+		if gotGiant.MaxShards != giantPkgMaxShards || gotGiant.FixedBuckets != 0 {
+			t.Fatalf("giant package shard opts = %+v, want MaxShards=%d FixedBuckets=0",
+				gotGiant, giantPkgMaxShards)
+		}
+		if got := resolvePkgShardOpts(lir.ShardOptions{}, "runtime", giantNode, overlay); got != (lir.ShardOptions{}) {
+			t.Fatalf("runtime package shard opts = %+v, want zero", got)
+		}
+		explicit := lir.ShardOptions{MaxShards: 2, FixedBuckets: 2}
+		if got := resolvePkgShardOpts(explicit, "main", giantNode, overlay); got != explicit {
+			t.Fatalf("explicit shard opts overridden: got %+v, want %+v", got, explicit)
+		}
+	})
+
 	t.Run("MaybeReclaimGiantPkgMemory", func(t *testing.T) {
 		maybeReclaimGiantPkgMemory(giantGoIRFreeThreshold - 1)
 		maybeReclaimGiantPkgMemory(giantGoIRFreeThreshold)
@@ -56,6 +85,7 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 	t.Run("CodegenTaskParallelCapForLimit", func(t *testing.T) {
 		normal := []weightedCodegenTask{{weight: 4096}, {weight: 8192}}
 		heavy := []weightedCodegenTask{{weight: heavyShardWeightThreshold}, {weight: heavyShardWeightThreshold * 2}}
+		giant := []weightedCodegenTask{{weight: giantShardWeightThreshold}, {weight: giantShardWeightThreshold}}
 		single := []weightedCodegenTask{{weight: heavyShardWeightThreshold * 4}}
 
 		if got := codegenTaskParallelCapForLimit(16, single, 1<<30); got != 16 {
@@ -67,8 +97,17 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 		if got := codegenTaskParallelCapForLimit(16, heavy, math.MaxInt64); got != heavyShardMaxParallel {
 			t.Fatalf("heavy shards unlimited cap = %d, want %d", got, heavyShardMaxParallel)
 		}
-		if got := codegenTaskParallelCapForLimit(16, heavy, 2<<30); got != 2 {
-			t.Fatalf("heavy shards 2GiB cap = %d, want 2", got)
+		if got := codegenTaskParallelCapForLimit(4, giant, 3<<30); got != 2 {
+			t.Fatalf("giant shards 3GiB workerCap=4 cap = %d, want 2", got)
+		}
+		if got := codegenTaskParallelCapForLimit(16, heavy, 3<<30); got != 2 {
+			t.Fatalf("heavy shards 3GiB cap = %d, want 2", got)
+		}
+		if got := codegenTaskParallelCapForLimit(16, heavy, 2<<30); got != 1 {
+			t.Fatalf("heavy shards 2GiB cap = %d, want 1", got)
+		}
+		if got := codegenTaskParallelCapForLimit(4, giant, 1536<<20); got != 1 {
+			t.Fatalf("giant shards 1536MiB workerCap=4 cap = %d, want 1", got)
 		}
 		if got := codegenTaskParallelCapForLimit(16, heavy, 1<<30); got != 1 {
 			t.Fatalf("heavy shards 1GiB cap = %d, want 1", got)
@@ -88,8 +127,20 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 		if got := codegenShardSlotsForLimit(16, giantShardWeightThreshold, math.MaxInt64); got != 4 {
 			t.Fatalf("giant weight unlimited slots = %d, want 4", got)
 		}
-		if got := codegenShardSlotsForLimit(16, giantShardWeightThreshold, 2<<30); got != 8 {
-			t.Fatalf("giant weight 2GiB slots = %d, want 8", got)
+		if got := codegenShardSlotsForLimit(4, giantShardWeightThreshold, 3<<30); got != 2 {
+			t.Fatalf("giant weight 3GiB workerCap=4 slots = %d, want 2", got)
+		}
+		if got := codegenShardSlotsForLimit(16, giantShardWeightThreshold, 3<<30); got != 8 {
+			t.Fatalf("giant weight 3GiB workerCap=16 slots = %d, want 8", got)
+		}
+		if got := codegenShardSlotsForLimit(4, giantShardWeightThreshold, 2<<30); got != 4 {
+			t.Fatalf("giant weight 2GiB workerCap=4 slots = %d, want 4", got)
+		}
+		if got := codegenShardSlotsForLimit(16, giantShardWeightThreshold, 2<<30); got != 16 {
+			t.Fatalf("giant weight 2GiB slots = %d, want 16", got)
+		}
+		if got := codegenShardSlotsForLimit(4, giantShardWeightThreshold, 1536<<20); got != 4 {
+			t.Fatalf("giant weight 1536MiB workerCap=4 slots = %d, want 4", got)
 		}
 		if got := codegenShardSlotsForLimit(16, giantShardWeightThreshold, 1<<30); got != 16 {
 			t.Fatalf("giant weight 1GiB slots = %d, want 16", got)

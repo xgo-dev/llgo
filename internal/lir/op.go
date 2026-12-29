@@ -36,10 +36,11 @@ const (
 	AttrReadOnly
 	AttrMinSize
 	AttrOptNone
-	AttrNoTailCalls  // Emit LLVM "disable-tail-calls"="true" to preserve Go call frames
-	AttrWrapper      // Compiler-synthesized transparent trampoline (sets objpcln FlagWrapper)
-	AttrStackRealign // Emit LLVM "stackrealign" for signal-redirected entrypoints (e.g. x86_64 rtPanicFault)
-	AttrUWTableAsync // Emit LLVM uwtable(async) for arbitrary-instruction fault unwinding (SetPanicOnFault)
+	AttrNoTailCalls       // Emit LLVM "disable-tail-calls"="true" to preserve Go call frames
+	AttrWrapper           // Compiler-synthesized transparent trampoline (sets objpcln FlagWrapper)
+	AttrStackRealign      // Emit LLVM "stackrealign" for signal-redirected entrypoints (e.g. x86_64 rtPanicFault)
+	AttrUWTableAsync      // Emit LLVM uwtable(async) for arbitrary-instruction fault unwinding (SetPanicOnFault)
+	AttrPreserveFPNonLeaf // Emit LLVM "frame-pointer"="non-leaf" (omit FP setup on leaf Go functions)
 )
 
 type ParamAttr uint16

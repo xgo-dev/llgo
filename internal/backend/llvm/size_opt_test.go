@@ -114,4 +114,176 @@ func TestEmitMinSizeUnnamedAddrAndELFSections(t *testing.T) {
 	if slices.Contains(darwinArgs, "-ffunction-sections") || slices.Contains(darwinArgs, "-fdata-sections") {
 		t.Fatalf("Darwin clang args should not include ELF section flags: %v", darwinArgs)
 	}
+	if slices.Contains(darwinArgs, "-enable-machine-outliner=always") {
+		t.Fatalf("Darwin -O2 args must not force MachineOutliner: %v", darwinArgs)
+	}
+	darwinOsArgs, err := be.buildClangBaseArgs(rtDarwin, backend.Options{Target: darwinSpec, OptLevel: backend.OptOs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(darwinOsArgs, "-enable-machine-outliner=always") {
+		t.Fatalf("Darwin arm64 -Os args missing -enable-machine-outliner=always: %v", darwinOsArgs)
+	}
+}
+
+func TestEmitFramePointerNonLeafSelectiveNoOutlineAndLineTableInlStrip(t *testing.T) {
+	darwinSpec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgu := lir.NewCGU("example.com/osir", 8)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	fMain := cgu.InternSrcFile("/work/main.go")
+	fHelp := cgu.InternSrcFile("/work/help.go")
+
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/osir.extCall",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.gcWriteBarrier",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}}},
+	})
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.gopanic",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}}},
+	})
+
+	// 1. Normal returning function with an inlined pure arithmetic op + inlined gcWriteBarrier
+	//    (neither should emit inlinedAt in lineTableOnly, and function should NOT force nooutline at -Os).
+	fnLeaf := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/osir.NormalLeaf",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrPreserveFPNonLeaf,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}, {TypeID: ptrT}}, Results: []lir.TypeID{i64T}},
+	})
+	b0 := fnLeaf.NewBlock()
+	argX := b0.AddValue(lir.OpParam, i64T, 0, "x")
+	argPtr := b0.AddValue(lir.OpParam, ptrT, 1, "p")
+	c1 := b0.AddValue(lir.OpConstInt, i64T, 1, "")
+	add := b0.AddValue(lir.OpIAdd, i64T, 0, "", argX.ID, c1.ID)
+	add.SetLoc(lir.SrcLoc{FileIdx: fHelp, Line: 7})
+	add.SetInlSite(1)
+	wb := b0.AddValue(lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", argPtr.ID, argPtr.ID)
+	wb.AddFlags(lir.FlagNoUnwind)
+	wb.SetLoc(lir.SrcLoc{FileIdx: fHelp, Line: 8})
+	wb.SetInlSite(1)
+	b0.Set(lir.BlockRet, []lir.ValueID{add.ID}, nil)
+
+	// 2. Function with an inlined real external call: MUST retain inlinedAt in lineTableOnly
+	//    and MUST keep nooutline at -Os to protect DW_TAG_inlined_subroutine ranges.
+	fnInlCall := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/osir.WithInlCall",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrPreserveFPNonLeaf,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	bc := fnInlCall.NewBlock()
+	px := bc.AddValue(lir.OpParam, i64T, 0, "x")
+	call := bc.AddValue(lir.OpCall, i64T, 0, "example.com/osir.extCall", px.ID)
+	call.SetLoc(lir.SrcLoc{FileIdx: fHelp, Line: 22})
+	call.SetInlSite(1)
+	bc.Set(lir.BlockRet, []lir.ValueID{call.ID}, nil)
+
+	// 3. Direct gopanic caller: MUST keep nooutline at -Os.
+	fnPanic := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/osir.DirectPanic",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrPreserveFP,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}}},
+	})
+	bp := fnPanic.NewBlock()
+	pp := bp.AddValue(lir.OpParam, ptrT, 0, "e")
+	pc := bp.AddValue(lir.OpCall, voidT, 0, "runtime.gopanic", pp.ID)
+	pc.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 44})
+	bp.Set(lir.BlockRet, nil, nil)
+
+	cgu.Debug = &lir.DebugInfo{
+		Producer: "LLGo", UnitName: cgu.ID, Triple: darwinSpec.Triple,
+		GOOS: "darwin", GOARCH: "arm64", AddrSize: 8, DWARFVersion: 4,
+		Files: []string{"/work/main.go", "/work/help.go"},
+		Subprograms: []lir.DebugSubprogram{
+			{
+				Sym: fnLeaf.Spec.Sym, Name: fnLeaf.Spec.Sym, IsDefined: true,
+				Loc: lir.SrcLoc{FileIdx: fMain, Line: 10}, Line: 10,
+				InlSites: []lir.DebugInlSite{{
+					CalleeSym: "example.com/osir.leafHelper",
+					CalleeLoc: lir.SrcLoc{FileIdx: fHelp, Line: 5},
+					CallLoc:   lir.SrcLoc{FileIdx: fMain, Line: 12},
+					Parent:    -1, Line: 12,
+				}},
+			},
+			{
+				Sym: fnInlCall.Spec.Sym, Name: fnInlCall.Spec.Sym, IsDefined: true,
+				Loc: lir.SrcLoc{FileIdx: fMain, Line: 20}, Line: 20,
+				InlSites: []lir.DebugInlSite{{
+					CalleeSym: "example.com/osir.callHelper",
+					CalleeLoc: lir.SrcLoc{FileIdx: fHelp, Line: 20},
+					CallLoc:   lir.SrcLoc{FileIdx: fMain, Line: 25},
+					Parent:    -1, Line: 25,
+				}},
+			},
+			{
+				Sym: fnPanic.Spec.Sym, Name: fnPanic.Spec.Sym, IsDefined: true,
+				Loc: lir.SrcLoc{FileIdx: fMain, Line: 40}, Line: 40,
+			},
+		},
+	}
+
+	rt, err := resolveTarget(darwinSpec, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	irLT, err := emitModuleIRLineTables(cgu, rt, backend.Options{Target: darwinSpec, OptLevel: backend.OptOs}, irCompat{enumNoOutline: true})
+	if err != nil {
+		t.Fatalf("emitModuleIRLineTables(-Os): %v", err)
+	}
+	if !strings.Contains(irLT, `"frame-pointer"="non-leaf"`) || !strings.Contains(irLT, `"frame-pointer"="all"`) {
+		t.Fatalf("expected both frame-pointer=non-leaf and frame-pointer=all:\n%s", irLT)
+	}
+	// Pure inlined leafHelper (add + gcWriteBarrier only) must not emit DISubprogram in lineTableOnly.
+	if strings.Contains(irLT, "example.com/osir.leafHelper") {
+		t.Fatalf("lineTableOnly unexpectedly emitted inlinedAt metadata for non-call leafHelper:\n%s", irLT)
+	}
+	// Inlined real external call must retain callHelper inlinedAt chain.
+	if !strings.Contains(irLT, "example.com/osir.callHelper") {
+		t.Fatalf("lineTableOnly missing inlinedAt metadata for real callHelper:\n%s", irLT)
+	}
+	// NormalLeaf must NOT get nooutline at -Os, while WithInlCall and DirectPanic MUST keep nooutline.
+	attrByID := make(map[string]string)
+	for _, line := range strings.Split(irLT, "\n") {
+		if strings.HasPrefix(line, "attributes #") {
+			if eq := strings.Index(line, " = "); eq > 0 {
+				attrByID[line[len("attributes "):eq]] = line[eq+3:]
+			}
+		}
+	}
+	checkNoOutline := func(sym string, want bool) {
+		for _, line := range strings.Split(irLT, "\n") {
+			if strings.HasPrefix(line, "define ") && strings.Contains(line, `"`+sym+`"`) {
+				idx := strings.Index(line, " #")
+				if idx < 0 {
+					t.Fatalf("missing attr group on %s: %s", sym, line)
+				}
+				rest := line[idx+1:]
+				if sp := strings.IndexByte(rest, ' '); sp > 0 {
+					rest = rest[:sp]
+				}
+				got := strings.Contains(attrByID[rest], "nooutline")
+				if got != want {
+					t.Fatalf("%s nooutline = %v, want %v (attrs %s = %s)", sym, got, want, rest, attrByID[rest])
+				}
+				return
+			}
+		}
+		t.Fatalf("missing definition for %s", sym)
+	}
+	checkNoOutline("example.com/osir.NormalLeaf", false)
+	checkNoOutline("example.com/osir.WithInlCall", true)
+	checkNoOutline("example.com/osir.DirectPanic", true)
 }

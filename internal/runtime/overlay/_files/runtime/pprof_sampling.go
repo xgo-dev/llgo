@@ -695,12 +695,7 @@ func rtPprofMemProfileInternal(p []profilerecord.MemProfileRecord, inuseZero boo
 				stk[j] = b.stack[j]
 			}
 		}
-		p[i] = profilerecord.MemProfileRecord{
-			ObjectSize:   b.objSize,
-			AllocObjects: b.allocObjects,
-			FreeObjects:  b.freeObjects,
-			Stack:        stk,
-		}
+		p[i] = rtMakePprofMemProfileRecord(b.objSize, b.allocObjects, b.freeObjects, stk)
 	}
 	osFreePages(snapBuf, snapBytes)
 	return actual, true

@@ -303,7 +303,7 @@ func (e *emitter) emitCABIPrologue(fs *funcState) error {
 					// Store element-wise when emitting debug info so the extracted
 					// scalar pieces have real executable uses and survive LLVM -O2 DCE
 					// for DW_OP_LLVM_fragment dbg.value tracking.
-					elemCT := cabi.CoerceType{Kind: ct.Elem}
+					elemCT := ct.ElemType()
 					elemTy := elemCT.LLVMString()
 					elemSz := elemCT.Size(e.rt.addrSize)
 					elemAl := elemCT.Align(t)

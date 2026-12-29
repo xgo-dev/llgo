@@ -238,6 +238,9 @@ func (e *emitter) isTypeReflectObservable(t goir.Type) bool {
 
 func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	e.ensureTypes()
+	if e.shouldSkipOptInjectedForeignType(t) {
+		return nil
+	}
 	desc := e.typeDesc(t)
 	sym := e.typeSym(t)
 	if prev, exists := e.symCanonical[sym]; exists {

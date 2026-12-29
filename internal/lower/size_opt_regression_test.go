@@ -9,6 +9,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/opt"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -361,5 +362,68 @@ func init() {
 	if countCallSym(loopOz, "__llgo.inline.gcWriteBarrier") != 0 || countCallSym(loopOz, "runtime.gcWriteBarrier") == 0 {
 		t.Fatalf("LoopStore(-Oz) expected all WBs outlined, got inline=%d runtime=%d",
 			countCallSym(loopOz, "__llgo.inline.gcWriteBarrier"), countCallSym(loopOz, "runtime.gcWriteBarrier"))
+	}
+
+	// Normal Go functions receive AttrPreserveFPNonLeaf (not AttrPreserveFP).
+	if !linFn.Spec.HasAttr(lir.AttrPreserveFPNonLeaf) || linFn.Spec.HasAttr(lir.AttrPreserveFP) {
+		t.Fatalf("LinearStore FP attrs = %v, want AttrPreserveFPNonLeaf without AttrPreserveFP", linFn.Spec.Attr)
+	}
+}
+
+func TestOptimizeSizeOutlinesHeavyCoroAndDStackRuntimeHooks(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildCGU := func(optSize bool) *lir.CGU {
+		cgu := lir.NewCGU("example.com/hooksz", 8)
+		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+		i32T := cgu.AddType(lir.PhysI32, 4, 4)
+		i64T := cgu.AddType(lir.PhysI64, 8, 8)
+		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     "example.com/hooksz.F",
+			Linkage: lir.LinkExternal,
+			Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}}},
+		})
+		b0 := fn.AddBlock()
+		tlsArg := fn.AddValue(b0, lir.OpParam, ptrT, 0, "tls")
+		frmArg := fn.AddValue(b0, lir.OpParam, ptrT, 1, "frm")
+		_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPush1", tlsArg, frmArg)
+		sz := fn.AddValue(b0, lir.OpConstInt, i64T, 16, "")
+		bm := fn.AddValue(b0, lir.OpConstInt, i64T, 1, "")
+		df := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.dstackPush", sz, bm)
+		st := fn.AddValue(b0, lir.OpConstInt, i32T, 1, "")
+		_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.coroSuspend", st, frmArg)
+		_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.dstackPop", df)
+		_ = fn.AddValue(b0, lir.OpCall, voidT, 0, "runtime.gcPop", tlsArg, frmArg)
+		fn.SetBlock(b0, lir.BlockRet, nil, nil)
+		if err := gcshadow.AttachRuntimeInlineHooksWithOptions(cgu, 8, gcshadow.InlineHookOptions{
+			UseNativeTLS: true,
+			OptimizeSize: optSize,
+		}); err != nil {
+			t.Fatalf("AttachRuntimeInlineHooksWithOptions(optSize=%v): %v", optSize, err)
+		}
+		_ = spec
+		return cgu
+	}
+
+	cguO2 := buildCGU(false)
+	for _, sym := range []string{"runtime.gcPush1", "runtime.gcPop", "runtime.dstackPush", "runtime.dstackPop", "runtime.coroSuspend"} {
+		if h := cguO2.Func(sym); h == nil || h.NumBlocks() == 0 {
+			t.Fatalf("-O2 missing inline hook body for %s", sym)
+		}
+	}
+
+	cguOs := buildCGU(true)
+	for _, sym := range []string{"runtime.gcPush1", "runtime.gcPop"} {
+		if h := cguOs.Func(sym); h == nil || h.NumBlocks() == 0 {
+			t.Fatalf("-Os expected compact gcPush/gcPop hook %s to remain inlined", sym)
+		}
+	}
+	for _, sym := range []string{"runtime.dstackPush", "runtime.dstackPop", "runtime.coroSuspend"} {
+		if h := cguOs.Func(sym); h != nil && h.NumBlocks() > 0 {
+			t.Fatalf("-Os must outline heavy hook %s instead of emitting alwaysinline body", sym)
+		}
 	}
 }

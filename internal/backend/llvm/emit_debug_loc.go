@@ -93,6 +93,36 @@ func (e *emitter) emitPhiParamReloadsForBlock(fs *funcState, bi int, locID int) 
 	}
 }
 
+func (e *emitter) ensureInlSite(fds *funcDebugState, idx, depth int) int {
+	if fds.inlCallLocIDs[idx] > 0 {
+		return fds.inlCallLocIDs[idx]
+	}
+	ds := e.dbg
+	sp := fds.sp
+	inl := sp.InlSites[idx]
+	if fds.inlScopeIDs[idx] == 0 {
+		fds.inlScopeIDs[idx] = ds.internInlinedSubprogram(inl.CalleeSym, inl.CalleeLoc)
+		fds.inlFileIDs[idx] = ds.mdFileForIdx(inl.CalleeLoc.FileIdx)
+	}
+	callLine := inl.CallLoc.Line
+	if callLine == 0 {
+		callLine = inl.Line
+	}
+	scope := fds.spID
+	baseFile := fds.fileID
+	inlinedAt := -1
+	if inl.Parent >= 0 && int(inl.Parent) < len(sp.InlSites) && depth < len(sp.InlSites) {
+		pIdx := int(inl.Parent)
+		inlinedAt = e.ensureInlSite(fds, pIdx, depth+1)
+		scope = fds.inlScopeIDs[pIdx]
+		baseFile = fds.inlFileIDs[pIdx]
+	}
+	scope = ds.internFileScope(scope, inl.CallLoc.FileIdx, baseFile)
+	locID := ds.internLoc(callLine, inl.CallLoc.Col, scope, inlinedAt)
+	fds.inlCallLocIDs[idx] = locID
+	return locID
+}
+
 func (e *emitter) debugLocFor(fs *funcState, loc lir.SrcLoc, inlSite int32) int {
 	if fs.dbg == nil {
 		return -1
@@ -102,9 +132,10 @@ func (e *emitter) debugLocFor(fs *funcState, loc lir.SrcLoc, inlSite int32) int 
 	baseFileID := fds.fileID
 	inlinedAt := -1
 	if inlSite > 0 && int(inlSite) <= len(fds.inlScopeIDs) {
-		scope = fds.inlScopeIDs[inlSite-1]
-		baseFileID = fds.inlFileIDs[inlSite-1]
-		inlinedAt = fds.inlCallLocIDs[inlSite-1]
+		idx := int(inlSite) - 1
+		inlinedAt = e.ensureInlSite(fds, idx, 0)
+		scope = fds.inlScopeIDs[idx]
+		baseFileID = fds.inlFileIDs[idx]
 	}
 	if !loc.IsValid() {
 		if inlinedAt >= 0 {
@@ -116,13 +147,58 @@ func (e *emitter) debugLocFor(fs *funcState, loc lir.SrcLoc, inlSite int32) int 
 	return e.dbg.internLoc(loc.Line, loc.Col, scope, inlinedAt)
 }
 
+// isNonStackRuntimeGlueSym reports whether sym is a low-level runtime GC/TLS/
+// coroutine glue helper that never unwinds or appears on user Go stack traces.
+func isNonStackRuntimeGlueSym(sym string) bool {
+	if strings.HasPrefix(sym, "__llgo.inline.") {
+		return true
+	}
+	switch sym {
+	case "runtime.tlsPtr", "runtime.getClosureCtx", "runtime.setClosureCtx",
+		"runtime.gcPush", "runtime.gcPush1", "runtime.gcPush2",
+		"runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN", "runtime.gcPop",
+		"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange",
+		"runtime.dstackPush", "runtime.dstackPop",
+		"runtime.coroAllocFrame", "runtime.coroFreeFrame", "runtime.coroSuspend",
+		"runtime.ehEnterWrap", "runtime.ehLeaveWrap", "runtime.keepAlive":
+		return true
+	}
+	return false
+}
+
+// valueNeedsLineTableInlChain reports whether v can appear on a runtime call
+// stack or synchronously trap, requiring !dbg / inlinedAt metadata in
+// lineTableOnly mode. Pure arithmetic, address calculations, non-stack runtime
+// glue, and non-faulting loads/stores omit !dbg metadata to slash .ll IR size,
+// clang parse time, and PCLN line/inline-range payload.
+func (e *emitter) valueNeedsLineTableInlChain(fs *funcState, v *lir.Value) bool {
+	switch v.Op {
+	case lir.OpCall:
+		if isNonStackRuntimeGlueSym(v.AuxSym) {
+			return false
+		}
+		return true
+	case lir.OpCallIndirect, lir.OpInlineAsm, lir.OpResume,
+		lir.OpSDiv, lir.OpUDiv, lir.OpSRem, lir.OpURem:
+		return true
+	case lir.OpLLVMIntrinsic:
+		return v.AuxSym == "llvm.trap" || v.AuxSym == "llvm.ubsantrap" || v.AuxSym == "llvm.debugtrap"
+	case lir.OpLoad, lir.OpStore, lir.OpAtomicLoad, lir.OpAtomicStore,
+		lir.OpAtomicRMW, lir.OpAtomicCmpXchg, lir.OpMemcpy, lir.OpMemmove, lir.OpMemset:
+		return e.opts.AsyncUnwind || fs.fn.Spec.HasAttr(lir.AttrUWTableAsync)
+	default:
+		return false
+	}
+}
+
 func (e *emitter) debugLocForValue(fs *funcState, v *lir.Value) int {
 	if fs.dbg == nil || v == nil {
 		return -1
 	}
-	if e.lineTableOnly && !v.Loc.IsValid() && v.InlSite == 0 &&
-		v.Op != lir.OpCall && v.Op != lir.OpCallIndirect {
-		return -1
+	if e.lineTableOnly {
+		if !e.valueNeedsLineTableInlChain(fs, v) {
+			return -1
+		}
 	}
 	return e.debugLocFor(fs, v.Loc, v.InlSite)
 }
@@ -134,7 +210,7 @@ func (e *emitter) debugLocForBlock(fs *funcState, b *lir.Block) int {
 	if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
 		return e.debugLocForValue(fs, fs.fn.Value(b.Control(0)))
 	}
-	if e.lineTableOnly && !b.TermLoc().IsValid() && b.TermInlSite() == 0 {
+	if e.lineTableOnly {
 		return -1
 	}
 	return e.debugLocFor(fs, b.TermLoc(), b.TermInlSite())

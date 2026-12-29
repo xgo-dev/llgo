@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/packages"
 )
@@ -220,10 +221,12 @@ func estimatePkgCodegenWorkBytes(node *packages.GraphNode, l2 *l2Entry, overlay 
 }
 
 const (
-	// giantEntrySourceThreshold selects adaptive sharding (FixedBuckets=0)
-	// for huge generated entry packages (e.g. 6 MiB rangegen.go) using a
-	// deterministic source-size predicate identical across cold and warm builds.
+	// giantEntrySourceThreshold selects wider adaptive sharding
+	// (MaxShards=giantPkgMaxShards, FixedBuckets=0) for huge generated
+	// packages (e.g. 6 MiB rangegen.go) using a deterministic source-size
+	// predicate identical across cold and warm builds.
 	giantEntrySourceThreshold int64 = 2 << 20
+	giantPkgMaxShards               = 16
 
 	// giantGoIRFreeThreshold gates explicit OS page release before native
 	// clang codegen invocations so normal builds incur zero overhead while
@@ -232,12 +235,67 @@ const (
 	giantGoIRFreeThreshold int64 = 64 << 20
 
 	// heavyShardWeightThreshold identifies unusually large LIR shards whose
-	// native clang -O2 processes each consume hundreds of MiB of C++ RSS.
+	// native clang -O2 processes each consume hundreds of MiB to >1 GiB of C++ RSS.
 	heavyShardWeightThreshold int64 = 65536
 	giantShardWeightThreshold int64 = 262144
-	heavyShardNativeEstBytes  int64 = 768 << 20
+	heavyShardNativeEstBytes  int64 = 1280 << 20
 	heavyShardMaxParallel           = 4
+	giantShardLowMemCap             = 2
+	giantShardLowMemLimit     int64 = 3 << 30
+	giantShardTightMemLimit   int64 = 2 << 30
 )
+
+func resolvePkgShardOpts(base lir.ShardOptions, pkgPath string, node *packages.GraphNode, overlay map[string][]byte) lir.ShardOptions {
+	if base != (lir.ShardOptions{}) || pkgPath == "runtime" {
+		return base
+	}
+	if entrySourceBytes(node, overlay) >= giantEntrySourceThreshold {
+		return lir.ShardOptions{
+			MaxShards: giantPkgMaxShards,
+		}
+	}
+	return base
+}
+
+func maybeReclaimBoundedShardMemory(weight int64) {
+	if weight < heavyShardWeightThreshold {
+		return
+	}
+	memLimit := debug.SetMemoryLimit(-1)
+	if memLimit <= 0 || memLimit == math.MaxInt64 {
+		return
+	}
+	runtime.GC()
+	debug.FreeOSMemory()
+}
+
+func maxWeightedTaskWeight(tasks []weightedCodegenTask) int64 {
+	var maxWeight int64
+	for _, t := range tasks {
+		if t.weight > maxWeight {
+			maxWeight = t.weight
+		}
+	}
+	return maxWeight
+}
+
+func boundedHeavyParallelCap(memLimit int64) int {
+	capLimit := heavyShardMaxParallel
+	if memLimit > 0 && memLimit < math.MaxInt64 {
+		switch {
+		case memLimit <= giantShardTightMemLimit:
+			return 1
+		case memLimit <= giantShardLowMemLimit:
+			return min(capLimit, giantShardLowMemCap)
+		default:
+			byLimit := max(int(memLimit/heavyShardNativeEstBytes), 1)
+			if byLimit < capLimit {
+				capLimit = byLimit
+			}
+		}
+	}
+	return capLimit
+}
 
 func entrySourceBytes(node *packages.GraphNode, overlay map[string][]byte) int64 {
 	if node == nil {
@@ -305,13 +363,7 @@ func codegenShardSlotsForLimit(workerCap int, weight, memLimit int64) int {
 		// gently bounding peak native clang memory.
 		return min(2, workerCap)
 	}
-	heavyCap := heavyShardMaxParallel
-	if memLimit > 0 && memLimit < math.MaxInt64 {
-		byLimit := max(int(memLimit/heavyShardNativeEstBytes), 1)
-		if byLimit < heavyCap {
-			heavyCap = byLimit
-		}
-	}
+	heavyCap := boundedHeavyParallelCap(memLimit)
 	slots := (workerCap + heavyCap - 1) / heavyCap
 	return max(1, min(slots, workerCap))
 }
@@ -329,21 +381,8 @@ func codegenTaskParallelCapForLimit(workerCap int, tasks []weightedCodegenTask, 
 	if len(tasks) <= 1 {
 		return workerCap
 	}
-	var maxWeight int64
-	for _, t := range tasks {
-		if t.weight > maxWeight {
-			maxWeight = t.weight
-		}
-	}
-	if maxWeight < heavyShardWeightThreshold {
+	if maxWeightedTaskWeight(tasks) < heavyShardWeightThreshold {
 		return workerCap
 	}
-	capLimit := heavyShardMaxParallel
-	if memLimit > 0 && memLimit < math.MaxInt64 {
-		byLimit := max(int(memLimit/heavyShardNativeEstBytes), 1)
-		if byLimit < capLimit {
-			capLimit = byLimit
-		}
-	}
-	return max(1, min(workerCap, capLimit))
+	return max(1, min(workerCap, boundedHeavyParallelCap(memLimit)))
 }

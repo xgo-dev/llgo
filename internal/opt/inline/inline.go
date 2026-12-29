@@ -47,6 +47,7 @@ type Options struct {
 	Target          *target.Spec
 	MaxCost         int32
 	HotMaxCost      int32             // Optional budget for PGO-hot call sites (defaults to 4*MaxCost)
+	OptimizeSize    bool              // -Os/-Oz: tighten inline budget and reject suspend/cold/alloc bloat
 	PGO             *pgo.Profile      // Optional parsed Go CPU pprof profile for hot-edge inlining
 	HotEdges        map[string]uint64 // Optional PGO hotness weights keyed by "callerSym->calleeSym"
 	ReadBody        BodyReader        // Resolves imported frozen callee bodies from L2 cache
@@ -273,9 +274,12 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 					}
 				case goir.OpCallIndirect:
 					if sym, _, ok := resolveIndirectClosureCall(f, v); ok {
-						if targetIdx, ok := idxBySym[sym]; ok && targetIdx != i && !seen[targetIdx] {
-							seen[targetIdx] = true
-							adj[i] = append(adj[i], targetIdx)
+						if targetIdx, ok := idxBySym[sym]; ok {
+							localCalls[sym]++
+							if targetIdx != i && !seen[targetIdx] {
+								seen[targetIdx] = true
+								adj[i] = append(adj[i], targetIdx)
+							}
 						}
 					}
 				}
@@ -326,31 +330,38 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	if pkg.IsFrozen() {
 		return fmt.Errorf("inline: expected mutable working package from opt.Run")
 	}
-	maxCost := opts.MaxCost
-	if maxCost <= 0 {
-		maxCost = DefaultMaxCost
+	if opts.OptimizeSize && pkg.Policy().IsRuntimePkg() {
+		opts.OptimizeSize = false
 	}
-	hotMaxCost := opts.HotMaxCost
-	if hotMaxCost <= 0 {
-		hotMaxCost = maxCost * 4
-	}
+	lim := resolveInlineLimits(opts)
 	pgoProf := opts.PGO
 	if pgoProf == nil && len(opts.HotEdges) == 0 {
 		pgoProf = lookupBoundPGO(opts.Target)
 	}
 
 	typeIdx := goir.NewTypeMapper(pkg)
+	order, localCallCount := bottomUpFuncOrder(pkg)
 
 	type crossPkgEntry struct {
 		fn                  goir.Func
 		cost                int32
+		sizeInfo            sizeCalleeInfo
 		eligible            bool
 		suppressLoopPreempt bool
 		runtimeHelper       bool
 	}
 	crossCache := make(map[string]crossPkgEntry)
 	localCostCache := make(map[string]int32)
+	localSizeInfoCache := make(map[string]sizeCalleeInfo)
 	localDeferCostCache := make(map[string]int32)
+
+	calleeCost := func(f goir.Func) (int32, sizeCalleeInfo) {
+		if !opts.OptimizeSize {
+			return ComputeCost(f), sizeCalleeInfo{}
+		}
+		info := analyzeSizeCallee(f, facts)
+		return info.cost, info
+	}
 
 	wrapperMayRecover := func(f goir.Func) bool {
 		if !f.Valid() || !f.IsWrapper() {
@@ -364,39 +375,45 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		return true
 	}
 
-	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg, suppressLoopPreempt, runtimeHelper, hasDefer, ok bool) {
+	resolveCallee := func(sym string) (callee goir.Func, cost int32, sizeInfo sizeCalleeInfo, crossPkg, suppressLoopPreempt, runtimeHelper, hasDefer, ok bool) {
 		if rtcontract.IsLoweredBuiltin(sym, opts.Target) {
-			return goir.Func{}, -1, false, false, false, false, false
+			return goir.Func{}, -1, sizeCalleeInfo{}, false, false, false, false, false
 		}
 		if local := pkg.Func(sym); local.Valid() {
 			if local.IsNoInline() || local.HasUintptrEscapes() || wrapperMayRecover(local) {
-				return goir.Func{}, -1, false, false, false, false, false
+				return goir.Func{}, -1, sizeCalleeInfo{}, false, false, false, false, false
 			}
 			if local.IsDefined() {
 				c, cached := localCostCache[sym]
+				var sinfo sizeCalleeInfo
 				if !cached {
-					c = ComputeCost(local)
+					c, sinfo = calleeCost(local)
 					localCostCache[sym] = c
+					if opts.OptimizeSize {
+						localSizeInfoCache[sym] = sinfo
+					}
+				} else if opts.OptimizeSize {
+					sinfo = localSizeInfoCache[sym]
 				}
 				sup := local.SuppressLoopPreempt() || local.IsNoSplit()
 				if c >= 0 {
-					return local, c, false, sup, false, false, true
+					return local, c, sinfo, false, sup, false, false, true
 				}
-				if local.HasFeature(goir.FeatHasDefer) {
+				if local.HasFeature(goir.FeatHasDefer) && (!opts.OptimizeSize || (localCallCount[sym] <= 1 && !local.IsExported())) {
 					dc, dcached := localDeferCostCache[sym]
 					if !dcached {
 						dc = computeLocalDeferInlineCost(pkg, local)
 						localDeferCostCache[sym] = dc
 					}
 					if dc >= 0 {
-						return local, dc, false, sup, false, true, true
+						return local, dc, sizeCalleeInfo{cost: dc}, false, sup, false, true, true
 					}
 				}
-				return goir.Func{}, -1, false, false, false, false, false
+				return goir.Func{}, -1, sizeCalleeInfo{}, false, false, false, false, false
 			}
 		}
 		if ent, cached := crossCache[sym]; cached {
-			return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
+			return ent.fn, ent.cost, ent.sizeInfo, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
 		}
 		if opts.ReadRuntimeBody != nil && pkg.PkgPath() != "runtime" && rtcontract.IsCrossPkgInlineRuntimeSym(sym) {
 			ent := crossPkgEntry{cost: -1}
@@ -404,10 +421,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				if f, found := opts.ReadRuntimeBody(sym); found && f.Valid() && f.IsDefined() {
 					if !f.IsNoInline() && !f.HasUintptrEscapes() && !f.HasLoops() &&
 						canInlineRuntimeHelper(typeIdx, f) {
-						if c := ComputeCost(f); c >= 0 {
+						if c, sinfo := calleeCost(f); c >= 0 {
 							ent = crossPkgEntry{
 								fn:                  f,
 								cost:                c,
+								sizeInfo:            sinfo,
 								eligible:            true,
 								suppressLoopPreempt: true,
 								runtimeHelper:       true,
@@ -417,10 +435,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				}
 			}
 			crossCache[sym] = ent
-			return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
+			return ent.fn, ent.cost, ent.sizeInfo, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
 		}
 		if opts.ReadBody == nil {
-			return goir.Func{}, -1, true, false, false, false, false
+			return goir.Func{}, -1, sizeCalleeInfo{}, true, false, false, false, false
 		}
 		// Cross-package inlining MUST consult the exact IPA InlineCandidate table
 		// hashed into ProgramFacts.SliceHash and verify the body digest matches.
@@ -430,31 +448,26 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			if f, found := opts.ReadBody(sym); found && f.Valid() && f.IsDefined() {
 				if !f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() && !wrapperMayRecover(f) &&
 					goir.FuncBodyHash(f) == cand.InlineBodyHash {
-					if c := ComputeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f) {
+					if c, sinfo := calleeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f) {
 						sup := cand.SuppressLoopPreempt || f.SuppressLoopPreempt() || f.IsNoSplit()
-						ent = crossPkgEntry{fn: f, cost: c, eligible: true, suppressLoopPreempt: sup}
+						ent = crossPkgEntry{fn: f, cost: c, sizeInfo: sinfo, eligible: true, suppressLoopPreempt: sup}
 					}
 				}
 			}
 		}
 		crossCache[sym] = ent
-		return ent.fn, ent.cost, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
+		return ent.fn, ent.cost, ent.sizeInfo, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
 	}
 
-	order, localCallCount := bottomUpFuncOrder(pkg)
-
 	budgetForSite := func(callerSym string, callLine int64, calleeSym string, loopDepth int, crossPkg, isThinWrapperCall bool) int32 {
-		budget := maxCost
-		if loopDepth > 0 {
-			bonus := int32(loopDepth) * loopDepthBonusStep
-			if bonus > maxLoopDepthBonus {
-				bonus = maxLoopDepthBonus
-			}
+		budget := lim.maxCost
+		if loopDepth > 0 && lim.loopDepthBonusStep > 0 {
+			bonus := min(int32(loopDepth)*lim.loopDepthBonusStep, lim.maxLoopDepthBonus)
 			budget += bonus
 		}
-		budget = applyPGOBudget(pgoProf, opts.HotEdges, callerSym, callLine, calleeSym, maxCost, hotMaxCost, budget)
-		if isThinWrapperCall && !crossPkg && localCallCount[calleeSym] <= thinWrapperMaxCallSites {
-			wrapperBudget := min(maxCost*thinWrapperBudgetFactor, thinWrapperMaxBudget)
+		budget = applyPGOBudget(pgoProf, opts.HotEdges, callerSym, callLine, calleeSym, lim.maxCost, lim.hotMaxCost, budget)
+		if isThinWrapperCall && !crossPkg && localCallCount[calleeSym] <= lim.thinWrapperMaxCallSites {
+			wrapperBudget := min(lim.maxCost*lim.thinWrapperBudgetFactor, lim.thinWrapperMaxBudget)
 			if wrapperBudget > budget {
 				budget = wrapperBudget
 			}
@@ -464,7 +477,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 
 	pkgSuppressLoopPreempt := pkg.Policy().SuppressLoopPreempt()
 
-	canInlineSite := func(caller goir.Func, callVal goir.Value, argOffset int, callee goir.Func, cost int32, loopDepth int, crossPkg, calleeSuppressLoopPreempt, isThinWrapperCall bool) bool {
+	canInlineSite := func(caller goir.Func, callVal goir.Value, argOffset int, callee goir.Func, cost int32, sizeInfo sizeCalleeInfo, loopDepth int, crossPkg, calleeSuppressLoopPreempt, isThinWrapperCall bool) bool {
 		if callee.Sym() == caller.Sym() {
 			return false
 		}
@@ -493,7 +506,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			return false
 		}
 		callLine := int64(callVal.Loc().Line)
-		if cost < 0 || cost > budgetForSite(caller.Sym(), callLine, callee.Sym(), loopDepth, crossPkg, isThinWrapperCall) {
+		budget := budgetForSite(caller.Sym(), callLine, callee.Sym(), loopDepth, crossPkg, isThinWrapperCall)
+		if opts.OptimizeSize {
+			budget = sizeInlineSiteBudget(caller, callVal, callee, sizeInfo, crossPkg, localCallCount[callee.Sym()], loopDepth, budget, facts)
+		}
+		if cost < 0 || cost > budget {
 			return false
 		}
 		sig := callee.Sig()
@@ -571,20 +588,20 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				depth := loopDepth[bid]
 				for vi := range b.NumValues() {
 					v := caller.Value(b.ValueID(vi))
-					if inlinedTotal+len(sites) >= maxSmallInlinesPerCaller || estValues >= maxSmallCallerValueLimit {
+					if inlinedTotal+len(sites) >= lim.maxTinyLeafInlines || estValues >= lim.maxTinyLeafCallerValues {
 						break
 					}
-					overCap := inlinedTotal+len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit
-					overCapCostLimit := int32(tinyLeafMaxCost)
+					overCap := inlinedTotal+len(sites) >= lim.maxInlinesPerCaller || estValues >= lim.maxCallerValueLimit
+					overCapCostLimit := lim.tinyLeafMaxCost
 					if depth > 0 {
-						overCapCostLimit = smallLoopHelperMaxCost
+						overCapCostLimit = lim.smallLoopHelperMaxCost
 					}
 					if v.Op() == goir.OpCallIndirect {
 						sym, caps, matched := resolveIndirectClosureCall(caller, v)
 						if !matched {
 							continue
 						}
-						callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, calleeHasDefer, ok := resolveCallee(sym)
+						callee, cost, sinfo, crossPkg, calleeSuppress, isRuntimeHelper, calleeHasDefer, ok := resolveCallee(sym)
 						if !ok || crossPkg || isRuntimeHelper {
 							continue
 						}
@@ -594,7 +611,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
 							continue
 						}
-						if !canInlineSite(caller, v, 1, callee, cost, depth, false, calleeSuppress, false) {
+						if !canInlineSite(caller, v, 1, callee, cost, sinfo, depth, false, calleeSuppress, false) {
 							continue
 						}
 						capTypes := make([]goir.Type, len(caps))
@@ -618,7 +635,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					if v.Op() != goir.OpCall {
 						continue
 					}
-					callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, calleeHasDefer, ok := resolveCallee(v.SymName())
+					callee, cost, sinfo, crossPkg, calleeSuppress, isRuntimeHelper, calleeHasDefer, ok := resolveCallee(v.SymName())
 					if !ok {
 						continue
 					}
@@ -631,16 +648,16 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					if depth == 0 && !isThinWrapper && nonLoopCallCounts[callee.Sym()] >= 3 && calleeHasExplicitPanic(callee) {
 						continue
 					}
-					if isRuntimeHelper && cost > 25 {
+					if isRuntimeHelper && cost > lim.runtimeHelperMaxCost {
 						continue
 					}
 					// Follow-up rounds expand only newly revealed thin cross-package wrappers
 					// (e.g. sha256.New -> fips140/sha256.New, bufio.ReadString -> Builder.String).
-					if round > 0 && (!crossPkg || cost > 25) {
+					if round > 0 && (!crossPkg || cost > lim.followUpRoundMaxCost) {
 						continue
 					}
 					isWrapperSite := isThinWrapper && v.ID() == wrapperCallID
-					if canInlineSite(caller, v, 0, callee, cost, depth, crossPkg, calleeSuppress, isWrapperSite) {
+					if canInlineSite(caller, v, 0, callee, cost, sinfo, depth, crossPkg, calleeSuppress, isWrapperSite) {
 						if calleeHasDefer {
 							callerHasDefer = true
 						}
@@ -665,6 +682,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 			// Invalidate cached cost of caller since its body just expanded for upstream callers.
 			delete(localCostCache, caller.Sym())
+			delete(localSizeInfoCache, caller.Sym())
 			delete(localDeferCostCache, caller.Sym())
 		}
 	}
@@ -694,14 +712,14 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						if v.Op() != goir.OpCall || !rtcontract.IsCrossPkgInlineRuntimeSym(v.SymName()) {
 							continue
 						}
-						if len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit {
+						if len(sites) >= lim.maxInlinesPerCaller || estValues >= lim.maxCallerValueLimit {
 							break
 						}
-						callee, cost, crossPkg, calleeSuppress, isRuntimeHelper, _, ok := resolveCallee(v.SymName())
+						callee, cost, sinfo, crossPkg, calleeSuppress, isRuntimeHelper, _, ok := resolveCallee(v.SymName())
 						if !ok || !isRuntimeHelper {
 							continue
 						}
-						if canInlineSite(caller, v, 0, callee, cost, 0, crossPkg, calleeSuppress, false) {
+						if canInlineSite(caller, v, 0, callee, cost, sinfo, 0, crossPkg, calleeSuppress, false) {
 							sites[v.ID()] = inlineTarget{callee: callee, crossPkg: crossPkg, runtimeHelper: true}
 							estValues += callee.NumValues()
 							if opts.Debug > 0 && opts.DiagWriter != nil {

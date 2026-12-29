@@ -25,6 +25,9 @@ func TestColdEntryAllocSplitSubcase5bValidationMatrix(t *testing.T) {
 	p.NewFunc("example.com/sub5b.ipaNoEsc", sigUptr)
 	symIPANoEsc := p.AddSymbol("example.com/sub5b.ipaNoEsc")
 
+	p.NewFunc("example.com/sub5b.ipaNoEscMutate", sigUptr)
+	symIPANoEscMutate := p.AddSymbol("example.com/sub5b.ipaNoEscMutate")
+
 	sigPtrPair := p.AddFuncType([]goir.TypeID{ptrValT, ptrValT}, nil, directive.CallConvGo, false)
 	p.NewFunc("example.com/sub5b.ipaNoEscPair", sigPtrPair)
 	symIPANoEscPair := p.AddSymbol("example.com/sub5b.ipaNoEscPair")
@@ -108,6 +111,15 @@ func TestColdEntryAllocSplitSubcase5bValidationMatrix(t *testing.T) {
 	buildDiamond("RejectMakeIface", false, func(b goir.Block, ptr, mem, _ goir.Value) goir.Value {
 		f := b.AddOp(goir.OpFieldAddr, ptrUptr, ssa.NoValue, 1, 0, 0, ptr.ID())
 		_, m1 := b.AddMemOp(goir.OpMakeIface, mem.ID(), 0, 0, ptrUptr, []goir.TypeID{anyT}, f.ID())
+		return m1
+	})
+
+	// 5b. Negative Subcase-5b: non-readonly NoEscape call (e.g. strings.Builder.copyCheck
+	//     storing abi.NoEscape(b) into b.addr) -> MUST reject!
+	buildDiamond("RejectIPANoEscMutate", false, func(b goir.Block, ptr, mem, _ goir.Value) goir.Value {
+		f := b.AddOp(goir.OpFieldAddr, ptrUptr, ssa.NoValue, 1, 0, 0, ptr.ID())
+		u := b.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, f.ID())
+		_, m1 := b.AddCall(mem.ID(), symIPANoEscMutate, nil, u.ID())
 		return m1
 	})
 
@@ -203,6 +215,7 @@ func TestColdEntryAllocSplitSubcase5bValidationMatrix(t *testing.T) {
 		Funcs: []goir.FuncSummary{
 			{Sym: "example.com/sub5b.susp", LocalSuspend: true},
 			{Sym: "example.com/sub5b.ipaNoEsc", Escape: goir.LocalEscape{NoEscapeParamMask: 1, ReadOnlyParamMask: 1}},
+			{Sym: "example.com/sub5b.ipaNoEscMutate", Escape: goir.LocalEscape{NoEscapeParamMask: 1, ReadOnlyParamMask: 0}},
 			{Sym: "example.com/sub5b.ipaNoEscPair", Escape: goir.LocalEscape{NoEscapeParamMask: 3, ReadOnlyParamMask: 3}},
 			{Sym: "example.com/sub5b.ipaRetAlias", Escape: goir.LocalEscape{NoEscapeParamMask: 1, RetAliasParamMask: 1}},
 			{Sym: "example.com/sub5b.ueCall"},
@@ -211,6 +224,7 @@ func TestColdEntryAllocSplitSubcase5bValidationMatrix(t *testing.T) {
 			{Sym: "example.com/sub5b.RejectUintptrEscapesCall", DirectCalls: []string{"example.com/sub5b.susp", "example.com/sub5b.ueCall"}},
 			{Sym: "example.com/sub5b.RejectIPARetAlias", DirectCalls: []string{"example.com/sub5b.susp", "example.com/sub5b.ipaRetAlias"}},
 			{Sym: "example.com/sub5b.RejectMakeIface", DirectCalls: []string{"example.com/sub5b.susp"}},
+			{Sym: "example.com/sub5b.RejectIPANoEscMutate", DirectCalls: []string{"example.com/sub5b.susp", "example.com/sub5b.ipaNoEscMutate"}},
 			{Sym: "example.com/sub5b.RejectMode2PureSucc", DirectCalls: []string{"example.com/sub5b.ueCall"}},
 			{Sym: "example.com/sub5b.Mode2ConflictGuard", DirectCalls: []string{"example.com/sub5b.susp", "example.com/sub5b.ipaNoEsc"}},
 			{Sym: "example.com/sub5b.Mode2SharedTerminalCallGuard", DirectCalls: []string{"example.com/sub5b.susp", "example.com/sub5b.ipaNoEscPair"}},
@@ -239,6 +253,7 @@ func TestColdEntryAllocSplitSubcase5bValidationMatrix(t *testing.T) {
 		"example.com/sub5b.RejectUintptrEscapesCall",
 		"example.com/sub5b.RejectIPARetAlias",
 		"example.com/sub5b.RejectMakeIface",
+		"example.com/sub5b.RejectIPANoEscMutate",
 		"example.com/sub5b.RejectMode2PureSucc",
 	} {
 		fn := work.Func(sym)

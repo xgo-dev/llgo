@@ -157,3 +157,41 @@ func TestShardBalanceDefaultThresholdsIsolateMediumPackagesAndSoloUnits(t *testi
 		}
 	}
 }
+
+func TestShardBalanceGiantPackageMaxShards16(t *testing.T) {
+	cgu := lir.NewCGU("example.com/giantpkg", 8)
+	i64 := cgu.AddType(lir.PhysI64, 8, 8)
+	for i := range 1300 {
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym:     fmt.Sprintf("example.com/giantpkg.Fn%04d", i),
+			Linkage: lir.LinkExternal,
+			Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64}}, Results: []lir.TypeID{i64}},
+		})
+		b := f.AddBlock()
+		v := f.AddValue(b, lir.OpParam, i64, 0, "")
+		c := f.AddValue(b, lir.OpConstInt, i64, int64(i+1), "")
+		for range 40 {
+			v = f.AddValue(b, lir.OpIAdd, i64, 0, "", v, c)
+		}
+		f.SetBlock(b, lir.BlockRet, []ssa.ValueID{v}, nil)
+	}
+	cgu.Freeze()
+
+	// Default options still cap at DefaultMaxShards=4.
+	planDefault, err := lir.PlanShards(cgu, lir.ShardOptions{})
+	if err != nil {
+		t.Fatalf("PlanShards(default): %v", err)
+	}
+	if got := planDefault.NumShards(); got != lir.DefaultMaxShards {
+		t.Fatalf("default NumShards = %d, want %d", got, lir.DefaultMaxShards)
+	}
+
+	// Giant-package options with MaxShards=16 and FixedBuckets=0 yield 16 buckets.
+	planGiant, err := lir.PlanShards(cgu, lir.ShardOptions{MaxShards: 16})
+	if err != nil {
+		t.Fatalf("PlanShards(MaxShards=16): %v", err)
+	}
+	if got := planGiant.NumShards(); got != 16 {
+		t.Fatalf("giant MaxShards=16 NumShards = %d, want 16", got)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/target"
 )
 
 func TestSummaryDigestStableAcrossBodyLocalUnnamedComposites(t *testing.T) {
@@ -109,5 +110,51 @@ func TestSummaryTypeGraphAvoidsDuplicatingImportedNamedTypes(t *testing.T) {
 	sliceKey := "[]" + bigKey
 	if !slices.Contains(appSum.TypeChildren[sliceKey], bigKey) {
 		t.Fatalf("importer must still emit edge %s -> %s for boxed slice: %v", sliceKey, bigKey, appSum.TypeChildren)
+	}
+}
+
+func TestSummaryTypeGraphIncludesUnloweredDeclaredStructs(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	// Pure model package: declares Model, Item, and Container structs without
+	// any package functions referencing them.
+	src := `package models
+
+type Base struct {
+	ID uint
+}
+
+type Item struct {
+	Base
+	Name string
+}
+
+type Container struct {
+	Base
+	Items []Item
+}
+`
+	pkg := buildFromSource(t, "example.com/models", src, spec, directive.ScopeUser, nil, nil)
+	sum := pkg.Summary()
+	if sum == nil {
+		t.Fatal("expected non-nil RawSummary")
+	}
+	contKey := `N("example.com/models.Container")`
+	baseKey := `N("example.com/models.Base")`
+	itemKey := `N("example.com/models.Item")`
+	sliceItemKey := `[]` + itemKey
+	if !slices.Contains(sum.TypeChildren[contKey], baseKey) {
+		t.Fatalf("Container missing child %s: %v", baseKey, sum.TypeChildren[contKey])
+	}
+	if !slices.Contains(sum.TypeChildren[contKey], sliceItemKey) {
+		t.Fatalf("Container missing child %s: %v", sliceItemKey, sum.TypeChildren[contKey])
+	}
+	if !slices.Contains(sum.TypeChildren[sliceItemKey], itemKey) {
+		t.Fatalf("[]Item missing child %s: %v", itemKey, sum.TypeChildren[sliceItemKey])
+	}
+	if !slices.Contains(sum.TypeChildren[itemKey], baseKey) {
+		t.Fatalf("Item missing child %s: %v", baseKey, sum.TypeChildren[itemKey])
 	}
 }

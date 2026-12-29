@@ -6,21 +6,63 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
+
+// funcFPAttr chooses frame-pointer preservation policy for a lowered Go
+// function: runtime stack walkers/EH/entry boundaries and transparent wrappers
+// keep "frame-pointer"="all" (AttrPreserveFP), while normal Go functions use
+// "frame-pointer"="non-leaf" (AttrPreserveFPNonLeaf) so pure leaf functions
+// omit frame-pointer prologue/epilogue overhead without breaking FP unwinding.
+func funcFPAttr(pkgPath string, fn goir.Func) lir.FuncAttr {
+	if pkgPath == "runtime" || fn.IsWrapper() || fn.Sym() == "main" || fn.Sym() == "main.main" {
+		return lir.AttrPreserveFP
+	}
+	return lir.AttrPreserveFPNonLeaf
+}
 
 // applyEmbeddedFuncSpec propagates runtime weak linkage (//llgointernal:weak)
 // and bare-metal freestanding codegen attributes (nounwind, no forced frame
 // pointer) onto spec.
 func applyEmbeddedFuncSpec(spec *lir.FuncSpec, fn goir.Func, tgt *target.Spec) {
 	if tgt != nil && tgt.IsBareMetal() {
-		spec.Attr &^= lir.AttrPreserveFP
+		spec.Attr &^= lir.AttrPreserveFP | lir.AttrPreserveFPNonLeaf
 		spec.Attr |= lir.AttrNoUnwind
 	}
 	if fn.IsWeak() {
 		spec.Linkage = lir.LinkWeak
 		spec.Vis = lir.VisDefault
 		spec.Attr |= lir.AttrNoInline
+	}
+}
+
+// applyDisableOptAndInlineAttrs propagates per-package -gcflags=-N/-l through LLVM/LTO.
+func applyDisableOptAndInlineAttrs(cgu *lir.CGU, disableOpt, disableInline bool) {
+	if cgu == nil || (!disableOpt && !disableInline) {
+		return
+	}
+	for _, fn := range cgu.Funcs {
+		if fn == nil || fn.NumBlocks() == 0 || fn.Spec.Linkage == lir.LinkAvailableExternally {
+			continue
+		}
+		if disableOpt {
+			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint | lir.AttrOptSize | lir.AttrMinSize)) |
+				lir.AttrOptNone | lir.AttrNoInline
+		}
+		if disableInline {
+			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint)) | lir.AttrNoInline
+			for bi := range fn.NumBlocks() {
+				b := fn.Block(ssa.BlockID(bi))
+				for vi := range b.NumValues() {
+					v := fn.Value(b.ValueID(vi))
+					if (v.Op == lir.OpCall || v.Op == lir.OpCallIndirect) &&
+						!strings.HasPrefix(v.AuxSym, "llvm.") {
+						v.AddFlags(lir.FlagNoInline)
+					}
+				}
+			}
+		}
 	}
 }
 

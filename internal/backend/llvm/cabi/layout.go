@@ -143,20 +143,26 @@ const (
 	CoerceNone CoerceKind = iota
 	CoerceI8
 	CoerceI16
+	CoerceI24
 	CoerceI32
+	CoerceI40
+	CoerceI48
+	CoerceI56
 	CoerceI64
 	CoerceF32
 	CoerceF64
 	CoercePtr
 	CoerceVec2F32
+	CoerceVector
 	CoerceArray
 )
 
 // CoerceType describes one LLVM physical coerced register chunk.
 type CoerceType struct {
-	Kind  CoerceKind
-	Elem  CoerceKind // Element kind when Kind == CoerceArray
-	Count int64      // Element count when Kind == CoerceArray
+	Kind   CoerceKind
+	Elem   CoerceKind // Element kind when Kind == CoerceArray or CoerceVector
+	Count  int64      // Element count when Kind == CoerceArray
+	VecLen int64      // Lane count when Kind == CoerceVector, or >0 for array of vectors
 }
 
 // CoerceInt returns the smallest power-of-two integer CoerceType holding sz bytes.
@@ -173,6 +179,28 @@ func CoerceInt(sz int64) CoerceType {
 	}
 }
 
+// CoerceExactInt returns the exact byte-width integer CoerceType (i8..i64) for sz bytes.
+func CoerceExactInt(sz int64) CoerceType {
+	switch {
+	case sz <= 1:
+		return CoerceType{Kind: CoerceI8}
+	case sz == 2:
+		return CoerceType{Kind: CoerceI16}
+	case sz == 3:
+		return CoerceType{Kind: CoerceI24}
+	case sz == 4:
+		return CoerceType{Kind: CoerceI32}
+	case sz == 5:
+		return CoerceType{Kind: CoerceI40}
+	case sz == 6:
+		return CoerceType{Kind: CoerceI48}
+	case sz == 7:
+		return CoerceType{Kind: CoerceI56}
+	default:
+		return CoerceType{Kind: CoerceI64}
+	}
+}
+
 // CoerceArrayOf returns an LLVM array CoerceType `[count x elem]`, or the
 // scalar element directly when count <= 1.
 func CoerceArrayOf(elem CoerceKind, count int64) CoerceType {
@@ -182,14 +210,56 @@ func CoerceArrayOf(elem CoerceKind, count int64) CoerceType {
 	return CoerceType{Kind: CoerceArray, Elem: elem, Count: count}
 }
 
+// CoerceExactArrayOf always returns an LLVM array CoerceType `[count x elem]`,
+// even when count == 1 (matching Clang's HFA and ARM32/Xtensa array coercions).
+func CoerceExactArrayOf(elem CoerceKind, count int64) CoerceType {
+	if count < 1 {
+		count = 1
+	}
+	return CoerceType{Kind: CoerceArray, Elem: elem, Count: count}
+}
+
+// CoerceVectorOf returns a vector CoerceType `<lanes x elem>`.
+func CoerceVectorOf(elem CoerceKind, lanes int64) CoerceType {
+	if elem == CoerceF32 && lanes == 2 {
+		return CoerceType{Kind: CoerceVec2F32}
+	}
+	return CoerceType{Kind: CoerceVector, Elem: elem, VecLen: lanes}
+}
+
+// CoerceVectorArrayOf returns an array-of-vectors CoerceType `[count x <lanes x elem>]`.
+func CoerceVectorArrayOf(elem CoerceKind, lanes, count int64) CoerceType {
+	if count < 1 {
+		count = 1
+	}
+	return CoerceType{Kind: CoerceArray, Elem: elem, Count: count, VecLen: lanes}
+}
+
+// ElemType returns the element CoerceType of a CoerceArray (either a scalar or
+// a vector when VecLen > 0).
+func (c CoerceType) ElemType() CoerceType {
+	if c.VecLen > 0 {
+		return CoerceVectorOf(c.Elem, c.VecLen)
+	}
+	return CoerceType{Kind: c.Elem}
+}
+
 func coerceKindLLVM(k CoerceKind) string {
 	switch k {
 	case CoerceI8:
 		return "i8"
 	case CoerceI16:
 		return "i16"
+	case CoerceI24:
+		return "i24"
 	case CoerceI32:
 		return "i32"
+	case CoerceI40:
+		return "i40"
+	case CoerceI48:
+		return "i48"
+	case CoerceI56:
+		return "i56"
 	case CoerceI64:
 		return "i64"
 	case CoerceF32:
@@ -207,10 +277,17 @@ func coerceKindLLVM(k CoerceKind) string {
 
 // LLVMString formats c as valid LLVM IR type syntax.
 func (c CoerceType) LLVMString() string {
-	if c.Kind == CoerceArray {
+	switch c.Kind {
+	case CoerceVector:
+		return fmt.Sprintf("<%d x %s>", c.VecLen, coerceKindLLVM(c.Elem))
+	case CoerceArray:
+		if c.VecLen > 0 {
+			return fmt.Sprintf("[%d x <%d x %s>]", c.Count, c.VecLen, coerceKindLLVM(c.Elem))
+		}
 		return fmt.Sprintf("[%d x %s]", c.Count, coerceKindLLVM(c.Elem))
+	default:
+		return coerceKindLLVM(c.Kind)
 	}
-	return coerceKindLLVM(c.Kind)
 }
 
 func coerceKindSize(k CoerceKind, addrSize int64) int64 {
@@ -219,9 +296,9 @@ func coerceKindSize(k CoerceKind, addrSize int64) int64 {
 		return 1
 	case CoerceI16:
 		return 2
-	case CoerceI32, CoerceF32:
+	case CoerceI24, CoerceI32, CoerceF32:
 		return 4
-	case CoerceI64, CoerceF64, CoerceVec2F32:
+	case CoerceI40, CoerceI48, CoerceI56, CoerceI64, CoerceF64, CoerceVec2F32:
 		return 8
 	case CoercePtr:
 		return addrSize
@@ -230,12 +307,19 @@ func coerceKindSize(k CoerceKind, addrSize int64) int64 {
 	}
 }
 
-// Size returns the byte size of c for a target with pointer width addrSize.
+// Size returns the LLVM alloc byte size of c for a target with pointer width addrSize.
 func (c CoerceType) Size(addrSize int64) int64 {
-	if c.Kind == CoerceArray {
+	switch c.Kind {
+	case CoerceVector:
+		return c.VecLen * coerceKindSize(c.Elem, addrSize)
+	case CoerceArray:
+		if c.VecLen > 0 {
+			return c.Count * c.VecLen * coerceKindSize(c.Elem, addrSize)
+		}
 		return c.Count * coerceKindSize(c.Elem, addrSize)
+	default:
+		return coerceKindSize(c.Kind, addrSize)
 	}
-	return coerceKindSize(c.Kind, addrSize)
 }
 
 func coerceKindAlign(k CoerceKind, addrSize, i64Align int64) int64 {
@@ -244,9 +328,9 @@ func coerceKindAlign(k CoerceKind, addrSize, i64Align int64) int64 {
 		return 1
 	case CoerceI16:
 		return 2
-	case CoerceI32, CoerceF32:
+	case CoerceI24, CoerceI32, CoerceF32:
 		return 4
-	case CoerceI64, CoerceF64:
+	case CoerceI40, CoerceI48, CoerceI56, CoerceI64, CoerceF64:
 		return max(i64Align, 1)
 	case CoerceVec2F32:
 		return 8
@@ -257,12 +341,33 @@ func coerceKindAlign(k CoerceKind, addrSize, i64Align int64) int64 {
 	}
 }
 
+func coerceVectorAlign(elem CoerceKind, lanes, addrSize int64) int64 {
+	sz := lanes * coerceKindSize(elem, addrSize)
+	if sz >= 16 {
+		return 16
+	}
+	if sz >= 8 {
+		return 8
+	}
+	if sz >= 4 {
+		return 4
+	}
+	return max(sz, 1)
+}
+
 // Align returns the ABI alignment of c on target t.
 func (c CoerceType) Align(t Target) int64 {
-	if c.Kind == CoerceArray {
+	switch c.Kind {
+	case CoerceVector:
+		return coerceVectorAlign(c.Elem, c.VecLen, t.AddrSize)
+	case CoerceArray:
+		if c.VecLen > 0 {
+			return coerceVectorAlign(c.Elem, c.VecLen, t.AddrSize)
+		}
 		return coerceKindAlign(c.Elem, t.AddrSize, t.I64Align)
+	default:
+		return coerceKindAlign(c.Kind, t.AddrSize, t.I64Align)
 	}
-	return coerceKindAlign(c.Kind, t.AddrSize, t.I64Align)
 }
 
 // CoerceBufferLayout returns the safe stack-slot (size, align) large enough to
@@ -353,4 +458,96 @@ func ClassifyHFA(ty Type, maxElems int) (CoerceKind, int, bool) {
 		return CoerceF32, count, true
 	}
 	return CoerceF64, count, true
+}
+
+func scalarCoerceKind(ty Type) (CoerceKind, bool) {
+	switch ty.Kind {
+	case KindInt:
+		switch ty.Size {
+		case 1:
+			return CoerceI8, true
+		case 2:
+			return CoerceI16, true
+		case 4:
+			return CoerceI32, true
+		case 8:
+			return CoerceI64, true
+		}
+	case KindFloat:
+		if ty.Size == 4 {
+			return CoerceF32, true
+		}
+		if ty.Size == 8 {
+			return CoerceF64, true
+		}
+	}
+	return CoerceNone, false
+}
+
+// ClassifyHVA reports whether ty is a Homogeneous Short-Vector Aggregate of
+// 1..maxElems contiguous identical 64-bit (8B) or 128-bit (16B) vector leaves
+// (AAPCS64 B.3 / AAPCS32).
+func ClassifyHVA(ty Type, maxElems int) (CoerceKind, int64, int, bool) {
+	if ty.Size <= 0 {
+		return CoerceNone, 0, 0, false
+	}
+	var baseElem CoerceKind
+	var baseLanes int64
+	var baseSize int64
+	count := 0
+	var expectedOff int64
+	var walk func(cur Type, baseOff int64) bool
+	walk = func(cur Type, baseOff int64) bool {
+		if cur.Size == 0 {
+			return true
+		}
+		switch cur.Kind {
+		case KindVector:
+			if baseOff != expectedOff || (cur.Size != 8 && cur.Size != 16) || cur.Elem == nil || cur.Length <= 0 {
+				return false
+			}
+			ek, ok := scalarCoerceKind(*cur.Elem)
+			if !ok {
+				return false
+			}
+			if baseSize == 0 {
+				baseElem = ek
+				baseLanes = cur.Length
+				baseSize = cur.Size
+			} else if baseSize != cur.Size {
+				// AAPCS64 B.3 matches HVA members by total vector bit width (64 or 128);
+				// keep the first vector's canonical LLVM element/lane representation.
+				return false
+			}
+			count++
+			expectedOff += cur.Size
+			return count <= maxElems
+		case KindArray:
+			if cur.Elem == nil || cur.Length <= 0 {
+				return true
+			}
+			for i := int64(0); i < cur.Length; i++ {
+				if !walk(*cur.Elem, baseOff+i*cur.Elem.Size) {
+					return false
+				}
+			}
+			return true
+		case KindStruct:
+			for _, f := range cur.Fields {
+				if f.Type.Size == 0 {
+					continue
+				}
+				if !walk(f.Type, baseOff+f.Offset) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if !walk(ty, 0) || baseSize == 0 || count == 0 || count > maxElems || expectedOff != ty.Size {
+		return CoerceNone, 0, 0, false
+	}
+	return baseElem, baseLanes, count, true
 }

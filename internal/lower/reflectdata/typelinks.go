@@ -151,6 +151,9 @@ func (e *emitter) recordTypeForTypelinks(t goir.Type, sym, str string) {
 	if e.opts.SkipTypelinks || sym == "" {
 		return
 	}
+	if e.isOptInjectedForeignNamed(t) {
+		return
+	}
 	if e.opts.OpenWorldTypelinks {
 		e.recordEmittedTypeSym(sym, str)
 		return
@@ -400,4 +403,171 @@ func (e *emitter) emitTypelinks() {
 		cid.AddFlags(lir.FlagNoUnwind)
 		b0.Set(lir.BlockRet, nil, nil)
 	}
+}
+
+// initOptInjectedFilter indexes the pre-optimization named types recorded in
+// pkg's RawSummary together with types directly referenced by local RTTI-using
+// operations. Cross-package devirtualization can inject downstream named
+// receiver types (and their pointer types) into upstream packages such as fmt;
+// because upstream object files are linked before downstream declaring
+// packages, emitting hollow Mcount=0 LinkOnceODR descriptors for those injected
+// foreign types would shadow the declaring package's authoritative LinkWeakODR
+// descriptor and lose concrete methods at runtime.
+func (e *emitter) initOptInjectedFilter() {
+	if e.summary == nil {
+		return
+	}
+	e.origLeafSet = make(map[string]bool, len(e.summary.TypelinkLeafTypes))
+	for _, k := range e.summary.TypelinkLeafTypes {
+		e.origLeafSet[k] = true
+	}
+	e.foreignHasDeclMethod = make(map[string]bool)
+	for fi := range e.pkg.NumFuncs() {
+		fn := e.pkg.FuncAt(fi)
+		if !fn.Valid() {
+			continue
+		}
+		recv, _, ok := parseMethodSym(fn.Sym())
+		if !ok {
+			continue
+		}
+		baseRecv := recv
+		if len(baseRecv) > 0 && baseRecv[0] == '*' {
+			baseRecv = baseRecv[1:]
+		}
+		e.foreignHasDeclMethod[baseRecv] = true
+	}
+
+	e.localRTTIUsed = make(map[string]bool)
+	seen := make(map[goir.TypeID]bool)
+	var mark func(t goir.Type)
+	mark = func(t goir.Type) {
+		if !isDataType(t) || seen[t.ID()] {
+			return
+		}
+		seen[t.ID()] = true
+		e.localRTTIUsed[e.typeDesc(t)] = true
+		switch t.Kind() {
+		case goir.TypePointer, goir.TypeSlice, goir.TypeArray, goir.TypeChan, goir.TypeVector:
+			mark(t.Elem())
+		case goir.TypeMap:
+			mark(t.Key())
+			mark(t.Elem())
+		case goir.TypeStruct:
+			for i := range t.NumFields() {
+				mark(t.FieldType(i))
+			}
+		case goir.TypeInterface:
+			for i := range t.NumMethods() {
+				mark(t.MethodSig(i))
+			}
+		case goir.TypeFunc:
+			for i := range t.NumParams() {
+				mark(t.Param(i))
+			}
+			for i := range t.NumResults() {
+				mark(t.Result(i))
+			}
+		}
+	}
+	markAux := func(tid goir.TypeID) {
+		if tid != 0 && uint64(tid) < uint64(e.pkg.NumTypes()) {
+			mark(e.pkg.Type(tid))
+		}
+	}
+	markResults := func(t goir.Type) {
+		if !t.Valid() {
+			return
+		}
+		if t.IsTuple() {
+			for i := range t.NumTupleElems() {
+				mark(t.TupleElem(i))
+			}
+			return
+		}
+		mark(t)
+	}
+	for fi := range e.pkg.NumFuncs() {
+		fn := e.pkg.FuncAt(fi)
+		if !fn.Valid() || !fn.IsDefined() {
+			continue
+		}
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := fn.Value(blk.ValueID(vi))
+				switch v.Op() {
+				case goir.OpMakeIface:
+					markAux(v.AuxType())
+					markResults(v.Type())
+					if v.NumArgs() >= 1 {
+						mark(v.Arg(0).Type())
+					}
+				case goir.OpTypeAssert:
+					markAux(v.AuxType())
+					markResults(v.Type())
+				case goir.OpAlloc, goir.OpHeapAlloc:
+					markAux(v.AuxType())
+					markResults(v.Type())
+				case goir.OpSliceMake, goir.OpSliceAppend, goir.OpChanMake:
+					markAux(v.AuxType())
+					markResults(v.Type())
+				case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
+					markResults(v.Type())
+					for ai := range v.NumArgs() {
+						mark(v.Arg(ai).Type())
+					}
+				case goir.OpMapMake, goir.OpMapLookup, goir.OpMapAssign, goir.OpMapDelete, goir.OpMapClear, goir.OpMapIterInit, goir.OpMapIterNext:
+					markAux(v.AuxType())
+					markResults(v.Type())
+					for ai := range v.NumArgs() {
+						mark(v.Arg(ai).Type())
+					}
+				case goir.OpMakeClosure, goir.OpDeferPush, goir.OpGoSpawn:
+					markResults(v.Type())
+					for ai := range v.NumArgs() {
+						mark(v.Arg(ai).Type())
+					}
+				case goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall:
+					markResults(v.Type())
+				case goir.OpPanic:
+					if v.NumArgs() >= 1 {
+						mark(v.Arg(0).Type())
+					}
+				}
+			}
+		}
+	}
+}
+
+func (e *emitter) isOptInjectedForeignNamed(t goir.Type) bool {
+	if e.summary == nil || !t.Valid() {
+		return false
+	}
+	base := t
+	if base.Kind() == goir.TypePointer {
+		base = base.Elem()
+	}
+	if !base.Valid() || base.Name() == "" {
+		return false
+	}
+	declPkg := typeDeclPkgPath(base)
+	if declPkg == "" || declPkg == e.pkg.PkgPath() {
+		return false
+	}
+	return !e.origLeafSet[e.typeDesc(base)]
+}
+
+func (e *emitter) shouldSkipOptInjectedForeignType(t goir.Type) bool {
+	if !e.isOptInjectedForeignNamed(t) {
+		return false
+	}
+	if !e.localRTTIUsed[e.typeDesc(t)] {
+		return true
+	}
+	base := t
+	if base.Kind() == goir.TypePointer {
+		base = base.Elem()
+	}
+	return e.foreignHasDeclMethod[base.Name()]
 }

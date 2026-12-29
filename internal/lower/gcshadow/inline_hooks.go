@@ -98,10 +98,14 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 					continue
 				}
 				if defined[v.AuxSym] {
-					if !opts.MinSize && !v.HasFlag(lir.FlagCold) && isLocalReplicableRuntimeHookSym(v.AuxSym) {
+					if !opts.MinSize && !v.HasFlag(lir.FlagCold) && isLocalReplicableRuntimeHookSym(v.AuxSym) &&
+						!(opts.OptimizeSize && shouldOutlineRuntimeHookForSize(v.AuxSym)) {
 						localHookCalls = append(localHookCalls, v)
 						wantLocalHooks[v.AuxSym] = true
 					}
+					continue
+				}
+				if opts.OptimizeSize && shouldOutlineRuntimeHookForSize(v.AuxSym) {
 					continue
 				}
 				wantHooks[v.AuxSym] = true
@@ -485,6 +489,14 @@ func isInlineableRuntimeHookCall(v *lir.Value, wordSize int64) bool {
 	default:
 		return isInlineableDStackHookCall(v, wordSize)
 	}
+}
+
+func shouldOutlineRuntimeHookForSize(sym string) bool {
+	switch sym {
+	case "runtime.dstackPush", "runtime.dstackPop", "runtime.coroSuspend":
+		return true
+	}
+	return false
 }
 
 func skipInlineWBForFunc(fn *lir.Func) bool {
