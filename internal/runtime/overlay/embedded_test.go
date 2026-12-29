@@ -37,8 +37,8 @@ func TestBareMetalRuntimeOverlayResolutionAndABIAudit(t *testing.T) {
 			name:        "compact_gc_cooperative",
 			gcProfile:   "compact",
 			scheduler:   "cooperative",
-			wantFiles:   []string{"os_baremetal.go", "alloc.go", "gc_heap.go", "gc_stw.go", "sched.go", "sched_m.go", "atomic.go", "eh_stub.go", "freestanding.go"},
-			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "alloc_bump.go", "sched_baremetal.go", "atomic_baremetal.go", "netpoll_linux.go", "netpoll_darwin.go"},
+			wantFiles:   []string{"os_baremetal.go", "alloc.go", "gc_heap.go", "gc_stw.go", "sched.go", "sched_m.go", "sched_maxp_single.go", "atomic.go", "eh_stub.go", "freestanding.go"},
+			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "alloc_bump.go", "sched_baremetal.go", "sched_maxp_multi.go", "atomic_baremetal.go", "netpoll_linux.go", "netpoll_darwin.go"},
 		},
 	}
 
@@ -125,5 +125,116 @@ func TestLegacyBoardJSONMasksHostOSTags(t *testing.T) {
 		case "os_linux.go", "netpoll_linux.go", "eh_dwarf.go", "core.go":
 			t.Fatalf("legacy bare-metal spec pulled in forbidden host OS file %q", sf.Name)
 		}
+	}
+}
+
+func TestSchedMaxPSingleTargetBSSShrink(t *testing.T) {
+	cases := []struct {
+		name     string
+		spec     func(t *testing.T) *target.Spec
+		tags     []string
+		wantFile string
+		wantMaxP int64
+		maxAllPB int64
+	}{
+		{
+			name: "cortex_m4_cooperative",
+			spec: func(t *testing.T) *target.Spec {
+				s, err := target.Resolve("", "", "cortex-m4")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			},
+			wantFile: "sched_maxp_single.go",
+			wantMaxP: 1,
+			maxAllPB: 2700,
+		},
+		{
+			name: "riscv32_cooperative",
+			spec: func(t *testing.T) *target.Spec {
+				s, err := target.Resolve("", "", "riscv32-none")
+				if err != nil {
+					t.Fatal(err)
+				}
+				clone := *s
+				clone.GC = "compact"
+				clone.Scheduler = "cooperative"
+				clone.Finalize()
+				return &clone
+			},
+			wantFile: "sched_maxp_single.go",
+			wantMaxP: 1,
+			maxAllPB: 2700,
+		},
+		{
+			name: "wasip1_wasm_single",
+			spec: func(t *testing.T) *target.Spec {
+				return resolveSpec(t, "wasip1", "wasm")
+			},
+			wantFile: "sched_maxp_single.go",
+			wantMaxP: 1,
+			maxAllPB: 2700,
+		},
+		{
+			name: "wasip1_wasm_workers",
+			spec: func(t *testing.T) *target.Spec {
+				return resolveSpec(t, "wasip1", "wasm")
+			},
+			tags:     []string{"llgo.wasm.workers"},
+			wantFile: "sched_maxp_multi.go",
+			wantMaxP: 64,
+			maxAllPB: 64 * 2700,
+		},
+		{
+			name: "darwin_arm64_multi",
+			spec: func(t *testing.T) *target.Spec {
+				return resolveSpec(t, "darwin", "arm64")
+			},
+			wantFile: "sched_maxp_multi.go",
+			wantMaxP: 64,
+			maxAllPB: 64 * 2700,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := tc.spec(t)
+			cfg := overlay.Config{
+				Target:       spec,
+				GoMinor:      27,
+				Freestanding: true,
+				GCProfile:    "compact",
+				Scheduler:    "cooperative",
+				BuildTags:    tc.tags,
+			}
+			ps, err := overlay.Resolve("runtime", cfg)
+			if err != nil {
+				t.Fatalf("overlay.Resolve: %v", err)
+			}
+			var found bool
+			for _, sf := range ps.Sources {
+				if sf.Name == tc.wantFile {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("missing expected %s", tc.wantFile)
+			}
+			if tc.name == "wasip1_wasm_workers" {
+				return
+			}
+			tpkg, _ := buildRuntimeGoIRForLayout(t, spec)
+			sizes := tpkg.Sizes()
+			obj := tpkg.GoPackage().Scope().Lookup("rtAllP")
+			if obj == nil {
+				t.Fatalf("missing runtime.rtAllP symbol")
+			}
+			allPBytes := sizes.Sizeof(obj.Type())
+			if allPBytes > tc.maxAllPB {
+				t.Fatalf("sizeof(rtAllP) = %d B, want <= %d B (rtMaxP=%d)", allPBytes, tc.maxAllPB, tc.wantMaxP)
+			}
+			t.Logf("%s: sizeof(rtAllP) = %d B (rtMaxP=%d)", tc.name, allPBytes, tc.wantMaxP)
+		})
 	}
 }

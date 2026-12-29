@@ -578,10 +578,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						if !ok || crossPkg || isRuntimeHelper {
 							continue
 						}
-						if overNormalCap && (cost > tinyLeafMaxCost || callee.HasLoops() || calleeHasDefer) {
-							continue
-						}
-						if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
+						if (overNormalCap && (cost > tinyLeafMaxCost || callee.HasLoops() || calleeHasDefer)) ||
+							(calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid))) {
 							continue
 						}
 						if !canInlineSite(caller, v, 1, callee, cost, depth, false, calleeSuppress, false) {
@@ -612,10 +610,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					if !ok {
 						continue
 					}
-					if overNormalCap && (cost > tinyLeafMaxCost || callee.HasLoops() || calleeHasDefer) {
-						continue
-					}
-					if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
+					if (overNormalCap && (cost > tinyLeafMaxCost || callee.HasLoops() || calleeHasDefer)) ||
+						(calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid))) {
 						continue
 					}
 					if isRuntimeHelper && cost > 25 {

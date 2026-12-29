@@ -496,11 +496,8 @@ func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) 
 		return selectParkForever()
 	}
 
-	gp := (*g)(t.curG)
-	if gp == nil && mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
-		gp = &rtSched.mainG
-	}
-	canSusp := mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
+	gp := rtResolveCurrentG(t, mp)
+	canSusp := rtCanSuspendOn(mp, gp)
 	var st *selectWaitState
 	if gp != nil && (gp.flags&(gFlagHasCachedSelect|gFlagCachedSelectUse)) == gFlagHasCachedSelect {
 		gp.setFlag(gFlagCachedSelectUse)

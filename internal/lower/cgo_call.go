@@ -198,10 +198,22 @@ func (fl *funcLowerer) resolveCCallSite(v goir.Value) (isC, isIndirect bool, raw
 
 // promoteVariadicCArg applies ISO C default argument promotions (C11 6.5.2.2p6)
 // for variadic actual arguments beyond the fixed parameter prefix:
-//   - float32 -> double (OpFPExt)
-//   - int8 / int16 -> int32 (OpSExt)
-//   - uint8 / uint16 / bool -> int32 (OpZExt)
+//   - Standard 32/64-bit targets: float32 -> double, int8/int16 -> int32,
+//     uint8/uint16/bool -> int32.
+//   - 16-bit C int targets (AVR, addrSize == 2): C int is 16-bit and default C
+//     double is 32-bit float, so int8 -> int16, uint8/bool -> int16, and
+//     int16/uint16/float32 pass unpromoted.
 func (fl *funcLowerer) promoteVariadicCArg(goT goir.Type, lirVal ssa.ValueID) ssa.ValueID {
+	if fl.tl.addrSize == 2 {
+		switch goT.Kind() {
+		case goir.TypeInt8:
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, fl.tl.i16T, 0, "", lirVal)
+		case goir.TypeUint8, goir.TypeBool:
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.i16T, 0, "", lirVal)
+		default:
+			return lirVal
+		}
+	}
 	switch goT.Kind() {
 	case goir.TypeFloat32:
 		return fl.lirFn.AddValue(fl.curBlk, lir.OpFPExt, fl.tl.f64T, 0, "", lirVal)

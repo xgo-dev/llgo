@@ -386,7 +386,7 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		}
 		if fn != nil {
 			sym := b.funcSym(fn)
-			return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
+			return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym, Kind: GlobalRelocFuncAddr}}, true
 		}
 		return nil, nil, false
 	}
@@ -623,8 +623,21 @@ func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotype
 				continue
 			}
 			fGoT := stU.Field(fi).Type()
-			fSz := t.FieldType(fi).Size()
+			fType := t.FieldType(fi)
+			fSz := fType.Size()
+			if t.HasHostLayout() && b.pkg.AddrSize() == 2 && (fType.Kind() == TypePointer || fType.Kind() == TypeUnsafePtr) {
+				fSz = b.pkg.AddrSize()
+			}
 			fb, fr, ok := e.encode(valExpr, fGoT, false)
+			if ok && int64(len(fb)) == fType.Size() && fSz < fType.Size() {
+				fb = fb[:fSz]
+				for _, r := range fr {
+					if r.Offset < 0 || r.Offset > fSz-b.pkg.AddrSize() {
+						ok = false
+						break
+					}
+				}
+			}
 			if !ok || int64(len(fb)) != fSz || fDesc.Offset+fSz > sz {
 				return nil, nil, false
 			}

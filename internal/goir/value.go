@@ -145,7 +145,7 @@ func IsStaticBoxedConcreteMakeIface(v Value) bool {
 	if !ok && v.NumArgs() >= 1 {
 		srcT = v.Arg(0).Type()
 	}
-	if !srcT.Valid() || srcT.Kind() == TypeInterface {
+	if !srcT.Valid() || srcT.Kind() == TypeInterface || IsDirectIface(srcT) {
 		return false
 	}
 	sz := srcT.Size()

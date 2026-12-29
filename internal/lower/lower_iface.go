@@ -103,6 +103,9 @@ func (pl *pkgLowerer) internConstIfaceBox(srcT goir.Type, arg goir.Value) (strin
 	if sym, ok := pl.constBoxSyms[key]; ok {
 		return sym, true
 	}
+	if pl.constBoxSyms == nil {
+		pl.constBoxSyms = make(map[string]string)
+	}
 	sym := pl.addGlobal(lir.Global{
 		Sym:         pl.pkg.PkgPath() + ".$cbox." + strconv.Itoa(len(pl.constBoxSyms)),
 		TypeID:      pl.cgu.AddArrayType(pl.tl.i8T, sz),
@@ -219,6 +222,15 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 			isStaticBox = true
 		} else if isSingleGoPtrKind(argGo.Type()) {
 			dataPtr = argVal
+		} else if goir.IsDirectIface(argGo.Type()) {
+			if path, ok := fl.tl.tm.DirectIfaceLeafPath(argGo.Type()); ok {
+				if leaf, ok := fl.extractPtrLeaf(argVal, path); ok {
+					dataPtr = leaf
+				}
+			}
+			if dataPtr == ssa.NoValue {
+				dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+			}
 		} else if cboxSym, ok := fl.pl.internConstIfaceBox(srcT, argGo); ok {
 			// Compile-time constant concrete value: box into deduplicated
 			// read-only rodata global with zero heap allocation and zero convT.
@@ -446,6 +458,9 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		if isSingleGoPtrKind(targetT) {
 			return data
 		}
+		if goir.IsDirectIface(targetT) {
+			return fl.wrapDirectIfaceLeaf(blk, targetT, dstPhys, data)
+		}
 		if isLargeAggregate(targetT) {
 			slot, ok := fl.preAllocSlot[v.ID()]
 			if !ok {
@@ -572,6 +587,48 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
 	}
 	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, true)
+}
+
+func (fl *funcLowerer) lowerDirectIfaceData(v goir.Value, p ssa.ValueID) error {
+	if vt := v.Type(); goir.IsDirectIface(vt) && !isSingleGoPtrKind(vt) {
+		dstPhys, err := fl.tl.lowerSSAType(vt.ID())
+		if err != nil {
+			return err
+		}
+		wrapped := fl.wrapDirectIfaceLeaf(fl.curBlk, vt, dstPhys, p)
+		fl.registerGCRoot(wrapped, vt.ID())
+		fl.valMap[v.ID()] = wrapped
+		return nil
+	}
+	fl.valMap[v.ID()] = p
+	return nil
+}
+
+func (fl *funcLowerer) wrapDirectIfaceLeaf(blk ssa.BlockID, targetT goir.Type, dstPhys lir.TypeID, leafPtr ssa.ValueID) ssa.ValueID {
+	path, ok := fl.tl.tm.DirectIfaceLeafPath(targetT)
+	if !ok || len(path) == 0 {
+		return leafPtr
+	}
+	containerTypes := make([]lir.TypeID, len(path))
+	curTID := dstPhys
+	for i, idx := range path {
+		containerTypes[i] = curTID
+		ct := fl.pl.cgu.Type(curTID)
+		switch ct.Kind() {
+		case lir.PhysStruct:
+			curTID = ct.FieldID(idx)
+		case lir.PhysArray:
+			curTID = ct.Elem().ID()
+		default:
+			return leafPtr
+		}
+	}
+	cur := leafPtr
+	for i := len(path) - 1; i >= 0; i-- {
+		z := fl.lirFn.AddValue(blk, lir.OpConstZero, containerTypes[i], 0, "")
+		cur = fl.lirFn.AddValue(blk, lir.OpInsertValue, containerTypes[i], int64(path[i]), "", z, cur)
+	}
+	return cur
 }
 
 func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options, tm *typelayout.Mapper, mayRecover map[string]bool) reflectdata.Options {

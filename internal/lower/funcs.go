@@ -22,24 +22,23 @@ func isGenericInstSym(sym string) bool {
 }
 
 type pkgLowerer struct {
-	pkg                 *goir.Package
-	cgu                 *lir.CGU
-	facts               *ipa.ProgramFacts
-	opts                Options
-	tl                  *typeLowerer
-	seenGlobals         map[string]bool
-	seenFuncs           map[string]bool
-	strLitSyms          map[string]string
-	constBoxSyms        map[string]string
-	funcValSyms         map[string]string
-	trampolineSyms      map[string]string
-	pendingTrampolines  []pendingCCallbackTrampoline
-	srcFileMap          map[uint32]uint32
-	debugTypeMap        map[goir.TypeID]lir.DebugTypeID
-	synthDebugTypes     map[string]lir.DebugTypeID
-	mayRecover          map[string]bool
-	cfenceSiteCount     int
-	needEnsureCoroFrame bool
+	pkg                      *goir.Package
+	cgu                      *lir.CGU
+	facts                    *ipa.ProgramFacts
+	opts                     Options
+	tl                       *typeLowerer
+	seenGlobals              map[string]bool
+	seenFuncs                map[string]bool
+	strLitSyms, constBoxSyms map[string]string
+	funcValSyms              map[string]string
+	trampolineSyms           map[string]string
+	pendingTrampolines       []pendingCCallbackTrampoline
+	srcFileMap               map[uint32]uint32
+	debugTypeMap             map[goir.TypeID]lir.DebugTypeID
+	synthDebugTypes          map[string]lir.DebugTypeID
+	mayRecover               map[string]bool
+	cfenceSiteCount          int
+	needEnsureCoroFrame      bool
 }
 
 func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opts Options, tl *typeLowerer) *pkgLowerer {
@@ -60,7 +59,6 @@ func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opt
 		seenGlobals:     sg,
 		seenFuncs:       sf,
 		strLitSyms:      make(map[string]string),
-		constBoxSyms:    make(map[string]string),
 		funcValSyms:     make(map[string]string),
 		trampolineSyms:  make(map[string]string),
 		srcFileMap:      make(map[uint32]uint32),
@@ -452,6 +450,7 @@ func (fl *funcLowerer) run() error {
 		fl.curBlk = fl.entryBlk[bi]
 		fl.inColdBlock = bi < len(fl.coldBlocks) && fl.coldBlocks[bi]
 		fl.planBlockFreshAllocWBs(bid, gb)
+		fl.emitReflectEntryHook(bi, gb)
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
 			beforeVals := fl.lirFn.NumValues()
@@ -707,6 +706,7 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockSwitch, []ssa.ValueID{tag}, succs, cases...)
 
 	case goir.BlockRet:
+		fl.emitReflectRetHook(gb)
 		if fl.hasDefer {
 			fl.recordDeferRetSlots(gb)
 		}

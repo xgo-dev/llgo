@@ -2,13 +2,19 @@
 
 package main
 
+/*
+#include <unistd.h>
+
+static int llgo_demo_execlp_echo(void) {
+	return execlp("echo", "echo", "LLGO_C_EXECLP_OK", (char *)0);
+}
+*/
+import "C"
+
 import (
 	"os"
 	"os/exec"
 	"syscall"
-
-	"github.com/goplus/lib/c"
-	cos "github.com/goplus/lib/c/os"
 )
 
 func echoPath() string {
@@ -20,8 +26,7 @@ func echoPath() string {
 }
 
 func runCExecChild() {
-	command := c.Str("echo")
-	if cos.Execlp(command, command, c.Str("LLGO_C_EXECLP_OK"), nil) == -1 {
+	if C.llgo_demo_execlp_echo() == -1 {
 		panic("C execlp failed")
 	}
 }

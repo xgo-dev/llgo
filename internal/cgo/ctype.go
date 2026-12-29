@@ -67,14 +67,12 @@ func isUnsignedCharTarget(spec *target.Spec) bool {
 var fixedPrimitiveGoTypes = map[string]string{
 	"schar": "int8", "uchar": "uint8", "short": "int16", "ushort": "uint16",
 	"longlong": "int64", "ulonglong": "uint64",
-	"float": "float32", "double": "float64",
-	"complexfloat": "complex64", "complexdouble": "complex128",
+	"float": "float32", "complexfloat": "complex64",
 	"bool": "bool", "_Bool": "bool", "void": "[0]byte",
 	"int8_t": "int8", "uint8_t": "uint8",
 	"int16_t": "int16", "uint16_t": "uint16",
 	"int32_t": "int32", "uint32_t": "uint32",
 	"int64_t": "int64", "uint64_t": "uint64",
-	"uintptr_t": "uintptr",
 }
 
 // PrimitiveGoType resolves a CGo primitive name (`C.<name>`) to its target-accurate Go type.
@@ -109,6 +107,21 @@ func PrimitiveGoType(cName string, spec *target.Spec) (string, bool) {
 			return "uint64", true
 		}
 		return "uint32", true
+	case "double":
+		if dm == DataModelLP32 {
+			return "float32", true
+		}
+		return "float64", true
+	case "complexdouble":
+		if dm == DataModelLP32 {
+			return "complex64", true
+		}
+		return "complex128", true
+	case "uintptr_t":
+		if dm == DataModelLP32 {
+			return "uint16", true
+		}
+		return "uintptr", true
 	case "size_t":
 		if dm == DataModelLP32 {
 			return "uint16", true
@@ -131,6 +144,9 @@ func PrimitiveGoType(cName string, spec *target.Spec) (string, bool) {
 		}
 		return "int32", true
 	case "wchar_t":
+		if dm == DataModelLP32 {
+			return "int16", true
+		}
 		if spec != nil && spec.IsWindows() {
 			return "uint16", true
 		}
@@ -306,6 +322,9 @@ func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
 		baseGo = "_Ctype_union_" + cur.Tag
 	case cur.IsEnum:
 		baseGo = "int32"
+		if DataModelForTarget(spec) == DataModelLP32 {
+			baseGo = "int16"
+		}
 		if cur.Tag != "" {
 			baseGo = "_Ctype_enum_" + cur.Tag
 		}

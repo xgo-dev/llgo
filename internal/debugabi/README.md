@@ -1,10 +1,10 @@
 # LLGo debugger contract
 
 `schema_v1.json` is shared by LLDB, GDB, and portable debugger frontends.
-Schema version 1 describes the 16-byte record; runtime layout version 3
+Schema version 1 describes the 16-byte record; runtime layout version 4
 describes the stackless coroutine runtime (`internal/abi.Type`, Go 1.24+
-SwissMap `internal/runtime/maps.Map`, `runtime.rtChan`, 232-byte `runtime.g`,
-and `runtime.rtAllGPtr`/`runtime.rtAllGLen`). Runtime layout changes require a
+SwissMap `internal/runtime/maps.Map`, `runtime.rtChan`, 232-byte `runtime.g`
+with explicit `role` and `execKind` fields, and `runtime.rtAllGPtr`/`runtime.rtAllGLen`). Runtime layout changes require a
 new version even when the record encoding stays unchanged.
 
 Native debug builds expose `__llgo_debugger_abi_v1`. A legacy marker symbol
@@ -17,7 +17,7 @@ Bytes 12 and 15 of the 16-byte record are reserved and must be zero.
 `NewRecord`, `MarshalBinary`, and `ParseRecord` implement the same encoding
 for native targets and the WebAssembly `llgo.debugger` custom section.
 
-## Runtime layout v3 summary
+## Runtime layout v4 summary
 
 - **String**: `{data *uint8, len int}` (`16` bytes on 64-bit, `8` bytes on 32-bit).
 - **Slice**: `{data *T, len int, cap int}` (`24` bytes on 64-bit, `12` bytes on 32-bit).

@@ -168,9 +168,9 @@ func (fl *funcLowerer) lowerCompare(v goir.Value) error {
 
 func (fl *funcLowerer) lowerStringCompare(v goir.Value, x, y ssa.ValueID) error {
 	xPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
-	xLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", x)
+	xLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", x)
 	yPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
-	yLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", y)
+	yLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", y)
 	if v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE {
 		// Short-circuit string equality:
 		//   1. xLen != yLen -> false

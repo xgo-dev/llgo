@@ -523,13 +523,10 @@ func rtPollWait(ctx uintptr, mode int) int {
 	if err := rtPollCheckErr(pd, mode); err != pollNoError {
 		return err
 	}
-	gp := (*g)(t.curG)
-	if gp == nil && mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
-		gp = &rtSched.mainG
-	}
+	gp := rtResolveCurrentG(t, mp)
 	seq := rtAtomicLoad64(&pd.seq)
 
-	canSusp := mp != nil && mp.activeLoop && gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
+	canSusp := rtCanSuspendOn(mp, gp)
 	if canSusp {
 		for {
 			st, err := rtPollTryPark(pd, mode, gp, seq, true)

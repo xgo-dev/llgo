@@ -119,16 +119,21 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		v.AuxSym = "__llgo.inline." + v.AuxSym[len("runtime."):]
 	}
 
+	ptrAlign := cgu.AddrSize
+	i32Align := int64(4)
+	if cgu.AddrSize == 2 {
+		ptrAlign = 1
+		i32Align = 1
+	}
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
-	ptrT := cgu.AddType(lir.PhysPtr, cgu.AddrSize, cgu.AddrSize)
+	ptrT := cgu.AddType(lir.PhysPtr, cgu.AddrSize, ptrAlign)
 	i1T := cgu.AddType(lir.PhysI1, 1, 1)
 	i8T := cgu.AddType(lir.PhysI8, 1, 1)
-	i32T := cgu.AddType(lir.PhysI32, 4, 4)
-	wordT := cgu.AddType(lir.PhysI64, 8, 8)
-	if wordSize == 4 {
-		wordT = i32T
+	i32T := cgu.AddType(lir.PhysI32, 4, i32Align)
+	wordT := i32T
+	if wordSize == 8 {
+		wordT = cgu.AddType(lir.PhysI64, 8, 8)
 	}
-	ptrAlign := cgu.AddrSize
 
 	// When any attached inline hook directly references runtime.gTLS, emit an
 	// explicit external global declaration whose TLSModel matches staticdata

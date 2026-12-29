@@ -31,6 +31,7 @@ func init() {
 		"__aeabi_memset8",
 		"__eqdf2",
 		"__eqsf2",
+		"__mulsi3",
 		"__multi3",
 		"__nedf2",
 		"__nesf2",
@@ -73,6 +74,7 @@ func init() {
 		"_Unwind_GetRegionStart",
 		"_Unwind_SetGR",
 		"_Unwind_SetIP",
+		"__errno_location",
 		"__error",
 		"_exit",
 		"clock_gettime_nsec_np",
@@ -90,6 +92,21 @@ func init() {
 		"raise",
 		"sched_yield",
 		"sysconf",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemPure, Boundary: BoundaryExternC | BoundaryNoTLS},
+		"setegid",
+		"seteuid",
+		"setgid",
+		"setregid",
+		"setresgid",
+		"setresuid",
+		"setreuid",
+		"setuid",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Escape: EscapeNoEscape, Panic: PanicMay, MemEffect: MemPure, Boundary: BoundaryExternC | BoundaryNoTLS},
+		"setgroups",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemPure, Boundary: BoundaryExternC | BoundaryNonBlocking | BoundaryNonBlockingExempt | BoundaryNoTLS},

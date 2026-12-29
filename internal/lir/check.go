@@ -15,8 +15,8 @@ func (c *CGU) verifyTypes() error {
 	if c == nil {
 		return fmt.Errorf("lir: nil CGU")
 	}
-	if c.AddrSize != 4 && c.AddrSize != 8 {
-		return fmt.Errorf("lir: invalid CGU AddrSize %d (expected 4 or 8)", c.AddrSize)
+	if c.AddrSize != 2 && c.AddrSize != 4 && c.AddrSize != 8 {
+		return fmt.Errorf("lir: invalid CGU AddrSize %d (expected 2, 4, or 8)", c.AddrSize)
 	}
 	for i := range c.types {
 		r := &c.types[i]
@@ -40,7 +40,8 @@ func (c *CGU) verifyTypes() error {
 				return fmt.Errorf("lir: type[%d] (%s) declared size %d != fixed scalar width %d", i, r.kind, r.size, wantSize)
 			}
 		case PhysPtr:
-			if r.size != c.AddrSize || r.align != c.AddrSize {
+			validAlign := r.align == c.AddrSize || (c.AddrSize == 2 && r.align == 1)
+			if r.size != c.AddrSize || !validAlign {
 				return fmt.Errorf("lir: type[%d] PhysPtr (size=%d, align=%d) disagrees with CGU AddrSize %d",
 					i, r.size, r.align, c.AddrSize)
 			}
@@ -172,7 +173,7 @@ func (c *CGU) Verify() error {
 			}
 			var relSize int64
 			switch rel.Kind {
-			case RelocAbsPtr:
+			case RelocAbsPtr, RelocAbsFuncPtr:
 				relSize = ptrSize
 			case RelocRel32:
 				relSize = 4

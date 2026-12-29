@@ -58,9 +58,34 @@ func rtSetMP(mp *mState, pp *pState) {
 	}
 }
 
+// rtNeedsPForGo reports whether mp is executing a Go-managed goroutine (any
+// Go-owned M, or a foreign M currently stepping an ordinary/main goroutine)
+// and therefore MUST hold a valid P (< GOMAXPROCS) before executing Go code.
+//
+//go:nosplit
+func rtNeedsPForGo(mp *mState) bool {
+	if mp == nil || rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		return false
+	}
+	if mp.id >= 0 {
+		return true
+	}
+	gp := (*g)(gTLS.curG)
+	return gp != nil && gp.role != gRoleForeignExt
+}
+
 //go:nosplit
 func rtClearMP(mp *mState) *pState {
 	pp := (*pState)(rtAtomicXchgPtr(&mp.p, nil))
+	if mp.id < 0 {
+		if t, pinned := rtExtTLSGateTryPin(mp); pinned {
+			if t != nil {
+				rtAtomicStorePtr(&t.p, nil)
+			}
+			rtExtTLSGateUnpin(mp)
+		}
+		return pp
+	}
 	if t := mp.tls; t != nil {
 		rtAtomicStorePtr(&t.p, nil)
 	}
@@ -89,10 +114,7 @@ func rtShrinkDetachRetiredPsSTW(self *mState, prev, n int) int {
 		if pp == nil || pp.id < int32(n) {
 			continue
 		}
-		rtAtomicStorePtr(&mp.p, nil)
-		if t := mp.tls; t != nil {
-			rtAtomicStorePtr(&t.p, nil)
-		}
+		rtClearMP(mp)
 		rtAtomicStorePtr(&pp.m, nil)
 		if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 			rtAtomicStore32(&pp.directHandoffs, 0)
@@ -107,7 +129,15 @@ func rtShrinkDetachRetiredPsSTW(self *mState, prev, n int) int {
 		}
 		bit := uint64(1) << uint32(pp.id)
 		rtAtomicAnd64(&rtActivePMask, ^bit)
-		rtAtomicAnd64(&rtRunningPMask, ^bit)
+		rtReleaseRunningBitWithGrantRefresh(bit, pp.id, int32(n))
+		if mp.id >= 0 {
+			st := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
+			if st == mCStateInC || st == mCStateDetachedSTW {
+				if rtAtomicXchg32(&mp.inSyscallDetached, 1) == 0 {
+					rtAtomicXadd32(&rtDetachedMs, 1)
+				}
+			}
+		}
 		rtPreemptArmDetachedGoM(mp)
 	}
 	hi := int32(rtAtomicLoad32(&rtHighWaterP))
@@ -163,7 +193,11 @@ func GOMAXPROCS(n int) int {
 
 	for !rtAtomicCas32(&rtProcsUpdating, 0, 1) {
 		gcSTWCheck()
-		osYield()
+		if mp := gTLS.m; mp != nil && mp.id >= 0 && mp.locks == 0 && rtTryYieldPForWaiter(mp) {
+			rtEnsurePForGo(mp)
+		} else {
+			osYield()
+		}
 	}
 
 	prev := int(rtAtomicLoad32(&rtMaxProcsVal))
@@ -174,13 +208,14 @@ func GOMAXPROCS(n int) int {
 		}
 	}
 	if n == prev {
-		rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+		rtPublishMaxProcs(uint32(n))
 		rtAtomicStore32(&rtProcsUpdating, 0)
 		return prev
 	}
 	if n > prev {
 		// Grow: existing Ps in [0, prev) remain valid and exclusive; no STW needed.
-		rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+		// Publish wider rtMaxProcsVal indivisibly with grant clock under rtPWaitLock.
+		rtPublishMaxProcs(uint32(n))
 		rtAtomicStore32(&rtProcsUpdating, 0)
 		if n > 1 && rtLiveGoroutines() > 1 {
 			rtEnableMultiM()
@@ -200,7 +235,7 @@ func GOMAXPROCS(n int) int {
 			}
 		}
 		if rtAtomicLoadSeq32(&rtMultiM) == 0 {
-			rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+			rtPublishMaxProcs(uint32(n))
 			rtAtomicStoreSeq32(&gcInProgress, 0)
 			rtAtomicStore32(&rtProcsUpdating, 0)
 			return prev
@@ -220,7 +255,7 @@ func GOMAXPROCS(n int) int {
 	self.activePanic = ehActivePanicPtr()
 	gcStopTheWorld(self)
 
-	rtAtomicStoreSeq32(&rtMaxProcsVal, uint32(n))
+	rtPublishMaxProcs(uint32(n))
 	drained := rtShrinkDetachRetiredPsSTW(self, prev, n)
 	needEnsureSelfP := false
 	if self != nil && self.id >= 0 {
@@ -272,6 +307,9 @@ func rtOnSetGOMAXPROCS(prev, n int) {
 		return
 	}
 	if n > prev {
+		if rtAtomicLoadSeq32(&rtPWaitActive) != 0 {
+			rtWakeOnePWaiter()
+		}
 		if glob := int(rtAtomicLoadRelaxed32(&rtSched.globLen)); glob > 0 || rtAnyPNonEmpty() {
 			wake := n - prev
 			if glob > 0 && glob < wake {
@@ -427,17 +465,18 @@ func goreadyNoWake(gp *g, next bool) bool {
 	if gp == nil {
 		return false
 	}
-	if gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+	if gp.usesDirectPark() {
 		if rtMultiM != 0 {
 			rtWakeDirectParkedG(gp)
 		}
 		return false
 	}
 	if rtMultiM == 0 {
-		if gp.isMain && gp.parkState == gParkNone {
+		if gp.isCoro {
+			rtGoreadyCoroSingleM(gp, next)
 			return false
 		}
-		if gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
+		if gp.parkState == gParkNone {
 			return false
 		}
 		if gp.hasFlag(gFlagNeedWorkerM) {
@@ -462,6 +501,9 @@ func goreadyNoWake(gp *g, next bool) bool {
 		}
 		if st == gParkWaiting {
 			if rtAtomicCas32(&gp.parkState, gParkWaiting, gParkNone) {
+				if gp.isCoro {
+					return rtGoreadyCoroNoWake(gp, next)
+				}
 				if gp.hasFlag(gFlagNeedWorkerM) {
 					gp.clearFlag(gFlagNeedWorkerM)
 					rtAtomicXadd32(&rtNeedWorkerMs, -1)

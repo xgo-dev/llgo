@@ -229,6 +229,7 @@ func rtAllocGSlow(mp *mState, pp *pState) *g {
 		rtGPoolLock.unlock()
 	}
 	gp := &(*rtGAlloc)(rtAllocZeroed(unsafe.Sizeof(rtGAlloc{}))).base
+	rtAtomicStoreRelaxed32(&gp.execKind, gExecStackless)
 	rtRegisterG(gp)
 	gp.goid = rtNextGoid(mp)
 	return gp
@@ -240,8 +241,7 @@ func rtAllocGOnMP(mp *mState, pp *pState) *g {
 		gp := pp.gFreeHead
 		pp.gFreeHead = gp.schedNext
 		pp.gFreeCnt--
-		gp.schedNext = nil
-		gp.goid = rtNextGoid(mp)
+		gp.schedNext, gp.goid = nil, rtNextGoid(mp)
 		return gp
 	}
 	return rtAllocGSlow(mp, pp)
@@ -259,9 +259,7 @@ func rtAllocGOnM(mp *mState) *g {
 //go:nosplit
 func rtAllocG() *g { return rtAllocGOnM(rtCurrentM()) }
 
-// gcScanGAuxRoots shades auxiliary pointer fields and inline waiter structs on
-// gp. Shared by gcScanOneG and cgo_ext_thread.go:gcScanExtGAuxRoots so regular
-// and external-thread goroutines never drift.
+// gcScanGAuxRoots shades auxiliary pointers and inline waiter structs on gp.
 //
 //go:nosplit
 func gcScanGAuxRoots(gp *g) {
@@ -273,6 +271,11 @@ func gcScanGAuxRoots(gp *g) {
 	}
 	if gp.timer != nil {
 		gcShade(unsafe.Pointer(gp.timer))
+	}
+	if gp.isCoro && gp.role == gRoleNormal {
+		if c := (*rtGAlloc)(unsafe.Pointer(gp)).coroOwner; c != nil {
+			gcShade(unsafe.Pointer(c))
+		}
 	}
 	if gp.hasFlag(gFlagInlineSudog) {
 		if gp.inlineWait.elem != nil {
@@ -307,7 +310,7 @@ func gcScanOneG(gp *g) {
 	if gp == nil {
 		return
 	}
-	if !gp.isMain {
+	if gp.role == gRoleNormal {
 		gcShade(unsafe.Pointer(gp))
 	}
 	if gp.status == gDead || gp.status == gIdle {
@@ -379,9 +382,7 @@ func gcCollectSchedStackObjs() {
 	}
 }
 
-// gcScanSchedRoots scans all scheduler-owned goroutines (runnable, parked,
-// mainG, and bounded warm pooled Gs) and their exact shadow stacks / coroutine
-// frame chains.
+// gcScanSchedRoots scans all scheduler-owned goroutines and their coro chains.
 //
 //go:nosplit
 func gcScanSchedRoots() {
@@ -430,9 +431,7 @@ func rtResetGInlineSlow(gp *g) {
 	gp.clearFlag(gFlagResetSlowMask)
 }
 
-// rtResetGInlineFields clears heap-pointer fields and any active inline waiter
-// state on gp before pooling or recycling. Shared by rtFinishMainG and
-// cgo_ext_thread.go:rtExtThreadDestructor.
+// rtResetGInlineFields clears heap pointers and inline waiter state on gp.
 //
 //go:nosplit
 func rtResetGInlineFields(gp *g) {
@@ -472,7 +471,7 @@ func rtFreeGSpillChunk(head, tail *g, n uint32) {
 
 //go:nosplit
 func rtFreeGOnP(pp *pState, gp *g) {
-	if gp == nil || gp.isMain {
+	if gp == nil || gp.role != gRoleNormal {
 		return
 	}
 	if (gp.flags & gFlagResetSlowMask) != 0 {
@@ -483,7 +482,7 @@ func rtFreeGOnP(pp *pState, gp *g) {
 	}
 	gp.gcFrame, gp.rootFrame, gp.activeFrame, gp.m = nil, nil, nil, nil
 	gp.fn, gp.profLabels = nil, nil
-	rtSetGCreator(gp, 0, 0)
+	rtClearGAllocMeta(gp)
 	gp.parkState, gp.lockedParked, gp.mParkFutex, gp.flags = gParkNone, 0, 0, 0
 	gp.lockedCount, gp.status, gp.waitReason = 0, gDead, waitReasonZero
 	gp.isFuncVal, gp.isCoro, gp.panicOnFault = false, false, false
@@ -718,8 +717,10 @@ func rtFinishGOnM(mp *mState, gp *g) {
 	if gp == nil {
 		return
 	}
-	if gp.isMain {
-		rtFinishMainG(gp)
+	if gp.role != gRoleNormal {
+		if gp.role == gRoleMain {
+			rtFinishMainG(gp)
+		}
 		return
 	}
 	if gp.hasFlag(gFlagNeedWorkerM) {

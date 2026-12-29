@@ -525,7 +525,9 @@ func finalizeSpec(spec *Spec) {
 			ptrSize, wordSize, i64Align = 4, 8, 8
 		}
 	case goarchLower == "avr" || strings.HasPrefix(tripleLower, "avr"):
-		ptrSize, wordSize, i64Align = 2, 2, 1
+		// Go spec mandates int/uint to be 32 or 64 bits (WordSize=4), while AVR
+		// uses 16-bit physical pointers (PtrSize=2) and 1-byte scalar alignment.
+		ptrSize, wordSize, i64Align = 2, 4, 1
 	case strings.HasPrefix(tripleLower, "riscv64") ||
 		strings.HasPrefix(tripleLower, "aarch64") ||
 		strings.HasPrefix(tripleLower, "arm64") ||
@@ -544,6 +546,11 @@ func finalizeSpec(spec *Spec) {
 		default:
 			spec.GC = "precise"
 		}
+	} else if ptrSize == 2 && caps.Has(CapEmbedded) && strings.EqualFold(strings.TrimSpace(spec.GC), "conservative") {
+		// 16-bit bare-metal MCUs (AVR) cannot host the multi-P M:N scheduler
+		// tables (>64 KiB) pulled in by conservative/compact GC; normalize
+		// legacy board JSONs to the bump-allocator bare-metal runtime.
+		spec.GC = "none"
 	}
 	if strings.EqualFold(strings.TrimSpace(spec.GC), "bdwgc") && !slices.Contains(spec.BuildTags, "llgo_bdwgc") {
 		spec.BuildTags = append(spec.BuildTags, "llgo_bdwgc")

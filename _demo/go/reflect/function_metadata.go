@@ -91,7 +91,28 @@ func testFunctionMetadata() {
 	if base.Type().AssignableTo(cTyp) || cTyp.AssignableTo(base.Type()) {
 		panic("Go closure and native function pointer are not directly assignable")
 	}
+	if named.Type().AssignableTo(cTyp) || cTyp.AssignableTo(named.Type()) {
+		panic("named Go closure and native function pointer are not assignable")
+	}
+	if _, ok := any(reflectedCFunc(reflectedBase)).(func(int, string) (bool, int)); ok {
+		panic("native function pointer must not assert as unnamed Go func")
+	}
+	if _, ok := any(reflectedBase).(reflectedCFunc); ok {
+		panic("Go closure must not assert as native function pointer")
+	}
 	cValue := reflect.New(cTyp).Elem()
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		cValue.Set(base)
+	}()
+	if !panicked {
+		panic("reflect.Value.Set must reject assigning unnamed Go func to native function slot")
+	}
 	cValue.Set(reflect.ValueOf(reflectedCFunc(reflectedBase)))
 	checkCall(cValue)
 

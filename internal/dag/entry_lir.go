@@ -51,12 +51,18 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	if spec != nil && spec.PtrSize() > 0 {
 		addrSize = spec.PtrSize()
 	}
+	ptrAlign := addrSize
+	i32Align := int64(4)
+	if addrSize == 2 {
+		ptrAlign = 1
+		i32Align = 1
+	}
 
 	cgu := lir.NewCGU("llgo.entry.main", addrSize)
 	tyVoid := cgu.AddType(lir.PhysVoid, 0, 1)
 	tyI8 := cgu.AddType(lir.PhysI8, 1, 1)
-	tyI32 := cgu.AddType(lir.PhysI32, 4, 4)
-	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
+	tyI32 := cgu.AddType(lir.PhysI32, 4, i32Align)
+	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, ptrAlign)
 
 	useSwiftSelf := lower.TargetSupportsSwiftSelfTLS(spec)
 	usesRuntimeTLS := useSwiftSelf && (opts.useRuntimeTLS || len(initSyms) > 0 || initArgsEnvSym != "" || opts.runMainSym != "" || opts.pclnLoadPolicy != 0 || opts.workerStackSize > 0)

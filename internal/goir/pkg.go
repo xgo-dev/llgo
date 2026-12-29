@@ -44,12 +44,15 @@ func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
 type GlobalRelocKind uint8
 
 const (
-	// GlobalRelocAddr relocates directly to the address of Sym (global variable,
-	// synthetic static backing table, or native //llgo:cdecl function symbol).
+	// GlobalRelocAddr relocates directly to the address of Sym (global variable
+	// or synthetic static backing table).
 	GlobalRelocAddr GlobalRelocKind = iota
 	// GlobalRelocFuncVal relocates to the read-only Go *funcval descriptor
 	// (`<Sym>$fval`, or `<Sym>$go$fval` for defined native Go funcs) pointing to Sym.
 	GlobalRelocFuncVal
+	// GlobalRelocFuncAddr relocates directly to the code address of function Sym
+	// (e.g. a native //llgo:cdecl or //llgo:stdcall function pointer initializer).
+	GlobalRelocFuncAddr
 )
 
 // GlobalReloc records one static pointer relocation inside Global.data
@@ -157,13 +160,13 @@ type Package struct {
 }
 
 // NewPackage creates a mutable root Package with the target's Go word width
-// (4 or 8) and physical C address width (4 or 8, <= goWordSize). TypeID(0) is
-// reserved exclusively for TypeMem.
+// (4 or 8) and physical C address width (2, 4, or 8, <= goWordSize). TypeID(0)
+// is reserved exclusively for TypeMem.
 func NewPackage(pkgPath string, goWordSize, physAddrSize int64) *Package {
 	if goWordSize != 4 && goWordSize != 8 {
 		panic("goir: unsupported Go word size (expected 4 or 8)")
 	}
-	if physAddrSize != 4 && physAddrSize != 8 || physAddrSize > goWordSize {
+	if (physAddrSize != 2 && physAddrSize != 4 && physAddrSize != 8) || physAddrSize > goWordSize {
 		panic("goir: unsupported physical address size")
 	}
 	return &Package{
@@ -234,6 +237,26 @@ func (p *Package) WordSize() int64 {
 func (p *Package) AddrSize() int64 {
 	_, as := p.layoutWidths()
 	return as
+}
+
+// maxAlign returns the target's maximum natural Go scalar alignment:
+// 1 byte on 16-bit-address targets (AVR, I64Align=1), wordSize otherwise.
+func (p *Package) maxAlign() int64 {
+	ws, as := p.layoutWidths()
+	if as == 2 {
+		return 1
+	}
+	return ws
+}
+
+// ptrAlign returns the alignment of Go pointer-bearing storage slots (*T,
+// unsafe.Pointer, string, slice, interface, map, chan, Go funcval). Keeping
+// Go pointer slots aligned to wordSize ensures every pointer field lands at an
+// exact word boundary for goir.VisitPtrWords and GC pointer bitmaps, even on
+// AVR where scalar alignment (maxAlign) is 1 byte.
+func (p *Package) ptrAlign() int64 {
+	ws, _ := p.layoutWidths()
+	return ws
 }
 
 func (p *Package) PkgPath() string { return p.pkgPath }

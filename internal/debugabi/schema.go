@@ -29,7 +29,7 @@ import (
 
 const (
 	SchemaVersion        uint8 = 1
-	RuntimeLayoutVersion uint8 = 3
+	RuntimeLayoutVersion uint8 = 4
 	LLGoABIVersion       uint8 = 1
 	RecordVersion        uint8 = 1
 	RecordSize                 = 16
@@ -114,6 +114,14 @@ const (
 	GStatusRunning  uint8 = 2
 	GStatusWaiting  uint8 = 3
 	GStatusDead     uint8 = 4
+
+	GRoleNormal     uint8 = 0
+	GRoleMain       uint8 = 1
+	GRoleForeignExt uint8 = 2
+
+	GExecDirectThread uint32 = 0
+	GExecStackless    uint32 = 1
+	GExecStackful     uint32 = 2
 
 	WaitReasonZero       uint8 = 0
 	WaitReasonChanSend   uint8 = 1
@@ -264,7 +272,7 @@ type SchemaField struct {
 	Size   int    `json:"size"`
 }
 
-// RuntimeLayout captures the typed layout description for runtime layout v3.
+// RuntimeLayout captures the typed layout description for runtime layout v4.
 type RuntimeLayout struct {
 	String      StringLayout      `json:"string"`
 	Slice       SliceLayout       `json:"slice"`
@@ -441,9 +449,11 @@ type GoroutineLayout struct {
 	SchedNext       string            `json:"sched_next"`
 	Flags           string            `json:"flags"`
 	AllGIdx         string            `json:"allg_idx"`
+	ExecKind        string            `json:"exec_kind"`
 	Status          string            `json:"status"`
 	WaitReason      string            `json:"wait_reason"`
-	IsMain          string            `json:"is_main"`
+	Role            string            `json:"role"`
+	IsMain          string            `json:"is_main,omitempty"`
 	IsFuncVal       string            `json:"is_func_val"`
 	IsCoro          string            `json:"is_coro"`
 	MType           string            `json:"m_type"`
@@ -458,6 +468,8 @@ type GoroutineLayout struct {
 	Offsets32       map[string]int    `json:"offsets_32"`
 	StatusNames     map[string]string `json:"status_names"`
 	WaitReasonNames map[string]string `json:"wait_reason_names"`
+	RoleNames       map[string]string `json:"role_names"`
+	ExecKindNames   map[string]string `json:"exec_kind_names"`
 }
 
 // WasmMemoryLayout records the Wasm linear-memory anchor symbol contract.
@@ -512,7 +524,7 @@ func MarshalSchemaJSON(schema Schema) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-// DefaultRuntimeLayout parses and returns the current runtime layout (v3)
+// DefaultRuntimeLayout parses and returns the current runtime layout (v4)
 // from the embedded canonical schema.
 func DefaultRuntimeLayout() (RuntimeLayout, error) {
 	schema, err := ParseSchemaV1()

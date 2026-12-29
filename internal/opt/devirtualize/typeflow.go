@@ -308,20 +308,11 @@ func resolveMethodTarget(
 
 // isDirectIfaceReceiver reports whether a method receiver of type t is stored
 // directly in the interface data word without heap-box indirection (matching
-// Stage 6 lowerMakeIface / lowerTypeAssert). Non-direct value receivers (such
-// as structs, scalars, slices, strings, and arrays) are boxed behind *T in the
-// interface data word and MUST be unboxed via OpIfaceData<*T> + OpLoad<T>.
+// lowerMakeIface / lowerTypeAssert and Go's IsDirectIface). Non-direct value
+// receivers are boxed behind *T in the interface data word and MUST be unboxed
+// via OpIfaceData<*T> + OpLoad<T>.
 func isDirectIfaceReceiver(t goir.Type) bool {
-	if !t.Valid() {
-		return false
-	}
-	switch t.Kind() {
-	case goir.TypePointer, goir.TypeUnsafePtr, goir.TypeMap, goir.TypeChan:
-		return true
-	case goir.TypeFunc:
-		return !t.IsNativeFunc()
-	}
-	return false
+	return goir.IsDirectIface(t)
 }
 
 // isProvenNonNilIface reports whether ifc is provably a non-nil interface value

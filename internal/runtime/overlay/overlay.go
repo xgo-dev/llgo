@@ -124,7 +124,7 @@ var protectedOS = map[string]bool{
 
 var protectedArch = map[string]bool{
 	"386": true, "amd64": true, "amd64p32": true, "arm": true, "armbe": true,
-	"arm64": true, "arm64be": true, "loong64": true, "mips": true,
+	"arm64": true, "arm64be": true, "avr": true, "loong64": true, "mips": true,
 	"mipsle": true, "mips64": true, "mips64le": true, "mips64p32": true,
 	"mips64p32le": true, "ppc": true, "ppc64": true, "ppc64le": true,
 	"riscv": true, "riscv64": true, "s390": true, "s390x": true,
@@ -477,6 +477,7 @@ func parseGoMinor(ver string) int {
 func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer, disableMemProfile bool, buildTags []string) func(string) bool {
 	isWasm := spec.IsWasm()
 	isEmbedded := spec.IsBareMetal()
+	isAVR := strings.EqualFold(spec.GOARCH, "avr") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Triple)), "avr")
 	isNoGC := isEmbedded && (gcProfile == "none" || gcProfile == "nogc" || gcProfile == "bump" || gcProfile == "leaking")
 	isSchedNone := isNoGC && (scheduler == "none" || scheduler == "single")
 	var userTags map[string]bool
@@ -508,6 +509,8 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 			return false
 		case "wasm":
 			return isWasm
+		case "avr":
+			return isAVR
 		case "embedded", "baremetal":
 			return isEmbedded
 		case "freestanding":

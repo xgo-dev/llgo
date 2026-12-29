@@ -225,6 +225,7 @@ func rtIsInternalCoroResume(resumePC uintptr, flags uint32) bool {
 		resumePC == rtForwardWrapResumePC ||
 		resumePC == rtRecoverWrapResumePC ||
 		resumePC == rtRethrowChildResumePC ||
+		resumePC == rtCoroSwitchWaitResumePC ||
 		resumePC == rtPanicDeferResumePC ||
 		resumePC == rtGoexitDeferResumePC
 }
@@ -460,7 +461,7 @@ func rtSnapRecordG(
 	const ptrSz = unsafe.Sizeof(uintptr(0))
 	rec := (*rtStackSnapRec)(unsafe.Add(recsBase, uintptr(*recCount)*unsafe.Sizeof(rtStackSnapRec{})))
 	goid := gp.goid
-	if goid == 0 && gp.isMain {
+	if goid == 0 && gp.role == gRoleMain {
 		goid = 1
 	}
 	creatorPC, creatorGoid := rtGetGCreator(gp)
@@ -510,7 +511,7 @@ func rtSnapRecordG(
 			rem -= n
 		}
 	} else if gp.status == gWaiting {
-		if (gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0)) && rem > 0 {
+		if gp.usesDirectPark() && rem > 0 {
 			if mp := rtFindRunningMForG(gp, self); mp != nil && mp.stwFP != 0 {
 				dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
 				var flg *byte

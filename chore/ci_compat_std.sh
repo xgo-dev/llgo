@@ -105,42 +105,40 @@ export GOWORK=off
 # Explicit exclusion lists (keep minimal and documented with root causes):
 #
 # COMMON_EXCLUDED_PKGS (excluded on all platforms):
-#   ./std/runtime/abicall          - uses retired legacy LLGoFiles directive (LLGO0105, #3337)
-#   ./std/simd                     - gated on GOEXPERIMENT=simd; awaiting archsimd lowering on dev
+#   ./std/simd                     - gated on GOEXPERIMENT=simd (verified by dev/test_native_simd.sh)
 #   ./std/simd/internal/iface      - internal helper under ./std/simd (GOEXPERIMENT=simd)
 #   ./std/simd/internal/pkg        - internal helper under ./std/simd (GOEXPERIMENT=simd)
 #   ./std/simd/internal/simd       - internal helper under ./std/simd (GOEXPERIMENT=simd)
-#   ./go/escape                    - uses retired public builtin link target llgo.noescape (LLGO0106)
 is_excluded_pkg() {
   local pkg="$1"
   case "$pkg" in
-    ./std/runtime/abicall|\
     ./std/simd|\
     ./std/simd/internal/iface|\
     ./std/simd/internal/pkg|\
-    ./std/simd/internal/simd|\
-    ./go/escape)
+    ./std/simd/internal/simd)
       return 0
       ;;
   esac
   return 1
 }
 
-# Empirically verified cross-platform _demo/go programs (12/17 directories;
-# excluded: commandrun & syscallraw use retired github.com/goplus/lib/c llgo.cstr,
-# export returns Go string in //export struct, failed has no buildable files,
-# reflect has a runtime nil-pointer check mismatch).
+# Empirically verified cross-platform _demo/go programs (15/17 directories;
+# excluded: export intentionally tests Go-type //export rejection LLGO0165,
+# failed is an intentional panic/stacktrace negative fixture).
 DEMO_GO_PKGS=(
   ./abimethod
   ./cabi
+  ./commandrun
   ./createtemp-1654
   ./gobuild
   ./ifaceconv
   ./issue1538
   ./linkname
   ./osfile
+  ./reflect
   ./stdlib
   ./sync
+  ./syscallraw
   ./sysopen-1654
   ./timer
 )
