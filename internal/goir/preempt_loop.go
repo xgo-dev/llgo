@@ -187,8 +187,11 @@ func classifyLoopSpin(
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
 			switch v.Op() {
-			case OpChanSend, OpChanRecv, OpChanSelect,
-				OpGoSpawn, OpCoroSuspend:
+			case OpChanSend, OpChanRecv, OpChanSelect:
+				if !v.HasFlag(FlagNonBlock) {
+					return loopSpinYes, false, nil, 0
+				}
+			case OpGoSpawn, OpCoroSuspend:
 				return loopSpinYes, false, nil, 0
 			case OpAtomic:
 				hasAtomics = true

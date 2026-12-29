@@ -81,6 +81,7 @@ func init() {
 		"runtime.ehSupersedePanicDeferNative",
 		"runtime.ehWinRecoverDirect",
 		"runtime.makemapSlow",
+		"runtime.rtCallersFastFP",
 		"runtime.rtCaptureSelfPCs",
 		"runtime.rtFormatStack",
 		"runtime.rtFormatStackAll",
