@@ -40,32 +40,24 @@ func (fl *funcLowerer) suppressWriteBarrier() bool {
 }
 
 func isWriteBarrierSym(sym string) bool {
-	switch sym {
-	case "runtime.gcWriteBarrier",
-		"runtime.gcWriteBarrierRange",
-		"__llgo.inline.gcWriteBarrier",
-		"__llgo.inline.gcWriteBarrierRange",
-		"runtime.rtAtomicStorePtrWB",
-		"runtime.rtAtomicStoreRelaxedPtrWB",
-		"runtime.rtMemclrHasPointers":
+	if sym == "__llgo.inline.gcWriteBarrier" || sym == "__llgo.inline.gcWriteBarrierRange" {
 		return true
-	default:
-		return false
 	}
+	return rtcontract.IsWriteBarrierHelper(sym)
 }
 
 // verifyNoWriteBarrierContracts enforces default-on compile-time verification
-// of //go:nowritebarrier, //go:nowritebarrierrec (respecting explicit
-// //go:yeswritebarrierrec and audited package runtime stop boundaries), and
-// package runtime MemNoWB contracts over the lowered LIR call graph.
-func verifyNoWriteBarrierContracts(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
+// of //go:nowritebarrier and //go:nowritebarrierrec (respecting explicit
+// //go:yeswritebarrierrec and audited package runtime stop boundaries) over
+// the lowered LIR call graph.
+func verifyNoWriteBarrierContracts(pkg *goir.Package, cgu *lir.CGU) error {
 	if pkg == nil || cgu == nil {
 		return nil
 	}
 	isRuntime := pkg.PkgPath() == "runtime"
 
 	goFuncs := make(map[string]goir.Func, pkg.NumFuncs())
-	hasAnyNoWB := isRuntime && opts.GCCaps.NeedsWriteBarrier
+	hasAnyNoWB := false
 	for fi := range pkg.NumFuncs() {
 		gf := pkg.FuncAt(fi)
 		if !gf.IsDefined() {
@@ -121,7 +113,7 @@ func verifyNoWriteBarrierContracts(pkg *goir.Package, cgu *lir.CGU, opts Options
 		}
 	}
 
-	// 1. Direct //go:nowritebarrier check (and runtime MemNoWB contract check).
+	// 1. Direct //go:nowritebarrier check.
 	for _, fn := range cgu.Funcs {
 		if fn.NumBlocks() == 0 {
 			continue
@@ -131,24 +123,14 @@ func verifyNoWriteBarrierContracts(pkg *goir.Package, cgu *lir.CGU, opts Options
 		if len(wbs) == 0 {
 			continue
 		}
-		if isRuntime {
-			if c, ok := rtcontract.LookupRuntimeContract(sym); ok && c.MemEffect == rtcontract.MemWBHelper {
-				continue
-			}
+		if isRuntime && rtcontract.IsWriteBarrierHelper(sym) {
+			continue
 		}
 		if gf, ok := goFuncs[sym]; ok && gf.IsNoWriteBarrier() {
 			return fmt.Errorf(
 				"LLGO0174: //go:nowritebarrier function %s directly emits write barrier (%s)",
 				sym, strings.Join(wbs, ", "),
 			)
-		}
-		if isRuntime && opts.GCCaps.NeedsWriteBarrier {
-			if c, ok := rtcontract.LookupRuntimeContract(sym); ok && c.MemEffect == rtcontract.MemNoWB {
-				return fmt.Errorf(
-					"LLGO0174: runtime contract MemNoWB violated by %s (emits %s)",
-					sym, strings.Join(wbs, ", "),
-				)
-			}
 		}
 	}
 

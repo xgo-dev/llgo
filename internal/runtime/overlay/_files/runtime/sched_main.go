@@ -120,6 +120,7 @@ func rtSpawnWorkerMIfAllowed(idle int32) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtSpawnWorkerMIfAllowedReport(idle int32) bool {
 	if idle <= 0 {
 		return false

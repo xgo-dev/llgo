@@ -199,6 +199,7 @@ func rtHasEligibleNetpollOwner(mp *mState) bool {
 // no FIFO P-waiter or worker handoff is active (zero speculative steals).
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtAcquireIdlePUncontended(prefer *pState) *pState {
 	if rtAtomicLoadRelaxed32(&rtPWaitActive) != 0 || rtAtomicLoadRelaxed32(&rtPWorkHandWaiters) != 0 {
 		return nil
@@ -222,6 +223,7 @@ func rtAcquireIdlePUncontended(prefer *pState) *pState {
 // acknowledges strictly ONE worker-handoff yielder when rtPWorkHandCount > 0.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtAcquireIdlePForWorker(prefer *pState) *pState {
 	if !rtHasIdlePForWorker() {
 		return nil

@@ -275,7 +275,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 	}
 
-	if err := verifyNoWriteBarrierContracts(pkg, cgu, opts); err != nil {
+	if err := verifyNoWriteBarrierContracts(pkg, cgu); err != nil {
 		return nil, err
 	}
 
