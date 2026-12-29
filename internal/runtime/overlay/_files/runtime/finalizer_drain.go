@@ -102,6 +102,24 @@ func gcWaitFinalizersAfterGC(prevQueued uint64) {
 				return
 			}
 			steps++
+			if rtAtomicLoad32(&rtMultiM) == 0 && osSupportsThreads() && rtLiveGoroutines() > 1 {
+				rtEnableMultiMForce()
+			}
+			if rtAtomicLoad32(&rtMultiM) != 0 {
+				if osNanotime()-startNs >= maxWaitNs {
+					return
+				}
+				if multiP && rtHasIdleP() {
+					if !wokeP {
+						wokeP = true
+						rtWakeP()
+					}
+					osYield()
+					continue
+				}
+				rtLockedMYield(mp)
+				continue
+			}
 			mp.preemptStepDepth++
 			stepped := rtScheduleStep(false)
 			mp.preemptStepDepth--

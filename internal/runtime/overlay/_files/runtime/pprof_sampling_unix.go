@@ -16,6 +16,7 @@ var (
 )
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtProfExtractRegs(uctx unsafe.Pointer) (pc, lr, fp, sp uintptr) {
 	if uctx == nil {
 		return 0, 0, 0, 0
@@ -62,6 +63,7 @@ func rtProfExtractRegs(uctx unsafe.Pointer) (pc, lr, fp, sp uintptr) {
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func rtProfSigHandler(sig int32, info, uctx unsafe.Pointer) {
 	_, _ = sig, info
 	if rtAtomicLoadRelaxed32(&rtProfActive) == 0 {

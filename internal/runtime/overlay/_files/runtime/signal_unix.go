@@ -177,6 +177,7 @@ func rtSigIsIgnored(sig uint32) bool {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func rtSigHandler(sig int32) {
 	if sig <= 0 || sig >= rtNumSig {
 		return

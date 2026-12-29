@@ -37,6 +37,10 @@ func osScavengePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
 func osNanotime() int64 { return 0 }
 
 //go:nosplit
+//go:nowritebarrierrec
+func osSignalNanotime() int64 { return osNanotime() }
+
+//go:nosplit
 func osWalltimeNs() int64 { return 0 }
 
 func osGetRandom(dst *byte, n uintptr) {

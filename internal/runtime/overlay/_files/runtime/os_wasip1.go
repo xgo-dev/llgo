@@ -183,6 +183,12 @@ func osNanotime() int64 {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
+func osSignalNanotime() int64 {
+	return osNanotime()
+}
+
+//go:nosplit
 func osWalltimeNs() int64 {
 	var t uint64
 	wasiClockTimeGet(0, 1, &t)
