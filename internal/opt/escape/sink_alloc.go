@@ -30,6 +30,8 @@ type allocSplitPlan struct {
 	exitBlocks    map[ssa.BlockID]int // Subcase-5b exit source block -> 1-based region index
 	phiBlocks     map[ssa.BlockID]bool
 	needInitZero  bool
+	fieldAddrs    map[ssa.ValueID]bool
+	fieldLoads    map[ssa.ValueID]roFieldLoad
 }
 
 // planColdEntryAllocSplits identifies escaping OpAlloc / OpHeapAlloc slots
@@ -230,6 +232,12 @@ func planDeletesVal(pkg *goir.Package, fn goir.Func, p *allocSplitPlan, vid ssa.
 		}
 	}
 	elemT := pkg.Type(p.elemTID)
+	if p.fieldAddrs[vid] {
+		return true
+	}
+	if _, ok := p.fieldLoads[vid]; ok {
+		return true
+	}
 	return isWholeStoreTo(v, p.ptrID, elemT) || isWholeLoadFrom(v, p.ptrID, elemT)
 }
 
@@ -301,6 +309,12 @@ func buildSingleAllocSplitPlan(
 	var writes, addrUses []ssa.ValueID
 	writesByBlk := make(map[ssa.BlockID][]ssa.ValueID)
 	usesByBlk := make([]bool, nBlocks)
+	type fieldChain struct {
+		rootFA ssa.ValueID
+		addrs  []ssa.ValueID
+		loads  []roFieldLoad
+	}
+	var fieldChains []fieldChain
 
 	for _, uid := range users[ptrID] {
 		uv := fn.Value(uid)
@@ -318,6 +332,19 @@ func buildSingleAllocSplitPlan(
 		case uv.Op() == goir.OpLoad:
 			// Tuple or mismatched-type OpLoad is neither a pure SSA load nor an address escape.
 			return allocSplitPlan{}, false
+		case uv.Op() == goir.OpFieldAddr && uv.NumArgs() == 1 && uv.ArgID(0) == ptrID &&
+			elemT.Kind() == goir.TypeStruct && !isLargeAggregateType(elemT):
+			if addrs, loads, ok := collectReadOnlyFieldChain(fn, dt, allocBlk, uid, elemT, users, usedInCtrl); ok && len(loads) > 0 {
+				fieldChains = append(fieldChains, fieldChain{rootFA: uid, addrs: addrs, loads: loads})
+				for _, fa := range addrs {
+					usesByBlk[fn.ValueBlock(fa)] = true
+				}
+				for _, fl := range loads {
+					usesByBlk[fn.ValueBlock(fl.loadID)] = true
+				}
+			} else {
+				addrUses = append(addrUses, uid)
+			}
 		default:
 			addrUses = append(addrUses, uid)
 		}
@@ -396,113 +423,197 @@ func buildSingleAllocSplitPlan(
 			return allocSplitPlan{}, false
 		}
 
-		for i, s := range sites {
-			rIdx := i + 1
-			if s.blk == allocBlk || !dt.Dominates(allocBlk, s.blk) || !sameOrOuterLoops(blockLoops, allocBlk, s.blk) {
-				return allocSplitPlan{}, false
-			}
-			if s.atEnd {
-				matAtEnd[s.blk] = rIdx
-			} else {
-				matByVal[s.vid] = rIdx
-			}
-			siteBlkIdx[s.blk] = rIdx
-			inRegionExit[s.blk] = rIdx
-			for _, bid := range rpo {
-				if bid != s.blk && dt.Dominates(s.blk, bid) {
-					inRegionEntry[bid] = rIdx
-					inRegionExit[bid] = rIdx
-				}
-			}
-		}
+		// Recompute region membership and verify exit-to-SSA soundness. When a
+		// cold region exits to a block that still uses ptrID and cannot exit to
+		// SSA (e.g. an escaping call inside `if cond { f.lazyInit() }; use(f)`
+		// inside a cold outer branch), hoist that site up one IDom step (while
+		// staying strictly below allocBlk) so the enlarged cold region encloses
+		// the post-use without needing an exit reload.
+		for {
+			clear(inRegionEntry)
+			clear(inRegionExit)
+			clear(matByVal)
+			clear(matAtEnd)
+			clear(siteBlkIdx)
+			clear(exitBlocks)
 
-		for _, au := range addrUses {
-			b := fn.ValueBlock(au)
-			auv := fn.Value(au)
-			if auv.Op() == goir.OpPhi {
-				rIdx := inRegionEntry[b]
-				if rIdx == 0 {
+			for i, s := range sites {
+				rIdx := i + 1
+				if s.blk == allocBlk || !dt.Dominates(allocBlk, s.blk) || !sameOrOuterLoops(blockLoops, allocBlk, s.blk) {
 					return allocSplitPlan{}, false
 				}
-				blk := fn.Block(b)
-				for pi := range auv.NumArgs() {
-					if auv.ArgID(pi) == ptrID && inRegionExit[blk.Pred(pi)] != rIdx {
+				if s.atEnd {
+					matAtEnd[s.blk] = rIdx
+				} else {
+					matByVal[s.vid] = rIdx
+				}
+				siteBlkIdx[s.blk] = rIdx
+				inRegionExit[s.blk] = rIdx
+				for _, bid := range rpo {
+					if bid != s.blk && dt.Dominates(s.blk, bid) {
+						inRegionEntry[bid] = rIdx
+						inRegionExit[bid] = rIdx
+					}
+				}
+			}
+
+			for _, au := range addrUses {
+				b := fn.ValueBlock(au)
+				auv := fn.Value(au)
+				if auv.Op() == goir.OpPhi {
+					rIdx := inRegionEntry[b]
+					if rIdx == 0 {
 						return allocSplitPlan{}, false
 					}
-				}
-				continue
-			}
-			if inRegionEntry[b] > 0 {
-				continue
-			}
-			rIdx := siteBlkIdx[b]
-			if rIdx == 0 || valPos[au] < sites[rIdx-1].pos {
-				return allocSplitPlan{}, false
-			}
-		}
-
-		for i, s := range sites {
-			rIdx := i + 1
-			var exitSrcs, exitTgts []ssa.BlockID
-			seenSrc := make(map[ssa.BlockID]bool)
-			for _, bid := range rpo {
-				if inRegionExit[bid] != rIdx {
+					blk := fn.Block(b)
+					for pi := range auv.NumArgs() {
+						if auv.ArgID(pi) == ptrID && inRegionExit[blk.Pred(pi)] != rIdx {
+							return allocSplitPlan{}, false
+						}
+					}
 					continue
 				}
-				blk := fn.Block(bid)
-				for si := range blk.NumSuccs() {
-					succ := blk.Succ(si)
-					if !reachable[succ] || inRegionEntry[succ] == rIdx {
+				if inRegionEntry[b] > 0 {
+					continue
+				}
+				rIdx := siteBlkIdx[b]
+				if rIdx == 0 || valPos[au] < sites[rIdx-1].pos {
+					return allocSplitPlan{}, false
+				}
+			}
+
+			hoisted := false
+			for i, s := range sites {
+				rIdx := i + 1
+				var exitSrcs, exitTgts []ssa.BlockID
+				seenSrc := make(map[ssa.BlockID]bool)
+				for _, bid := range rpo {
+					if inRegionExit[bid] != rIdx {
 						continue
 					}
-					if !seenSrc[bid] {
-						seenSrc[bid] = true
-						exitSrcs = append(exitSrcs, bid)
+					blk := fn.Block(bid)
+					for si := range blk.NumSuccs() {
+						succ := blk.Succ(si)
+						if !reachable[succ] || inRegionEntry[succ] == rIdx {
+							continue
+						}
+						if !seenSrc[bid] {
+							seenSrc[bid] = true
+							exitSrcs = append(exitSrcs, bid)
+						}
+						exitTgts = append(exitTgts, succ)
 					}
-					exitTgts = append(exitTgts, succ)
 				}
-			}
-			if len(exitTgts) == 0 {
-				continue
-			}
+				if len(exitTgts) == 0 {
+					continue
+				}
 
-			postSeen := make([]bool, nBlocks)
-			q := make([]ssa.BlockID, 0, len(exitTgts))
-			for _, t := range exitTgts {
-				if t != allocBlk && dt.Dominates(allocBlk, t) && !postSeen[t] {
-					postSeen[t] = true
-					q = append(q, t)
+				postSeen := make([]bool, nBlocks)
+				q := make([]ssa.BlockID, 0, len(exitTgts))
+				for _, t := range exitTgts {
+					if t != allocBlk && dt.Dominates(allocBlk, t) && !postSeen[t] {
+						postSeen[t] = true
+						q = append(q, t)
+					}
 				}
-			}
-			anyPostUse := false
-			for head := 0; head < len(q); head++ {
-				cur := q[head]
-				if usesByBlk[cur] {
-					anyPostUse = true
+				anyPostUse := false
+				for head := 0; head < len(q); head++ {
+					cur := q[head]
+					if usesByBlk[cur] {
+						anyPostUse = true
+						break
+					}
+					blk := fn.Block(cur)
+					for si := range blk.NumSuccs() {
+						succ := blk.Succ(si)
+						if reachable[succ] && succ != allocBlk && dt.Dominates(allocBlk, succ) && !postSeen[succ] {
+							postSeen[succ] = true
+							q = append(q, succ)
+						}
+					}
+				}
+				if !anyPostUse {
+					continue
+				}
+
+				readOnlyCell := true
+				for _, w := range writes {
+					wb := fn.ValueBlock(w)
+					if inRegionEntry[wb] == rIdx || (wb == s.blk && valPos[w] >= s.pos) {
+						readOnlyCell = false
+						break
+					}
+					// Also require every write strictly dominates s.blk so no write
+					// can occur after region rIdx exits back to SSA.
+					if !(dt.Dominates(wb, s.blk) && (wb != s.blk || valPos[w] < s.pos)) {
+						readOnlyCell = false
+						break
+					}
+				}
+				if !regionCanExitToSSA(pkg, fn, facts, opts, ptrID, rIdx, s.blk, s.pos, inRegionEntry, valPos, users, usedInCtrl, readOnlyCell) {
+					parent := dt.IDom(s.blk)
+					hoistSite, ok := findHoistedMatSite(fn, dt, allocBlk, parent, blockLoops, writesByBlk, origInMem, reachable)
+					if !ok {
+						return allocSplitPlan{}, false
+					}
+					sites[i] = hoistSite
+					sites = pruneDominatedSites(dt, sites)
+					if len(sites) == 0 {
+						return allocSplitPlan{}, false
+					}
+					hoisted = true
 					break
 				}
-				blk := fn.Block(cur)
-				for si := range blk.NumSuccs() {
-					succ := blk.Succ(si)
-					if reachable[succ] && succ != allocBlk && dt.Dominates(allocBlk, succ) && !postSeen[succ] {
-						postSeen[succ] = true
-						q = append(q, succ)
-					}
+				for _, u := range exitSrcs {
+					exitBlocks[u] = rIdx
 				}
 			}
-			if !anyPostUse {
-				continue
-			}
-
-			if !regionCanExitToSSA(pkg, fn, facts, opts, ptrID, rIdx, s.blk, s.pos, inRegionEntry, valPos, users, usedInCtrl) {
-				return allocSplitPlan{}, false
-			}
-			for _, u := range exitSrcs {
-				exitBlocks[u] = rIdx
+			if !hoisted {
+				break
 			}
 		}
 		if !splitPlanProfitable(pkg, fn, dt, rpo, reachable, allocID, allocBlk, ptrID, elemT, sites, siteBlkIdx, inRegionEntry, usesByBlk, users, facts, opts) {
 			return allocSplitPlan{}, false
+		}
+	}
+
+	var ssaFieldAddrs map[ssa.ValueID]bool
+	var ssaFieldLoads map[ssa.ValueID]roFieldLoad
+	if len(fieldChains) > 0 {
+		inMatRegion := func(vid ssa.ValueID) bool {
+			b := fn.ValueBlock(vid)
+			if inRegionEntry[b] > 0 {
+				return true
+			}
+			if rIdx := siteBlkIdx[b]; rIdx > 0 && valPos[vid] >= sites[rIdx-1].pos {
+				return true
+			}
+			return false
+		}
+		for _, fc := range fieldChains {
+			rootIn := inMatRegion(fc.rootFA)
+			for _, fa := range fc.addrs {
+				if inMatRegion(fa) != rootIn {
+					return allocSplitPlan{}, false
+				}
+			}
+			for _, fl := range fc.loads {
+				if inMatRegion(fl.loadID) != rootIn {
+					return allocSplitPlan{}, false
+				}
+			}
+			if !rootIn {
+				if ssaFieldAddrs == nil {
+					ssaFieldAddrs = make(map[ssa.ValueID]bool, len(fieldChains)*2)
+					ssaFieldLoads = make(map[ssa.ValueID]roFieldLoad, len(fieldChains)*2)
+				}
+				for _, fa := range fc.addrs {
+					ssaFieldAddrs[fa] = true
+				}
+				for _, fl := range fc.loads {
+					ssaFieldLoads[fl.loadID] = fl
+				}
+			}
 		}
 	}
 
@@ -517,9 +628,12 @@ func buildSingleAllocSplitPlan(
 		if isWholeLoadFrom(v, ptrID, elemT) {
 			break
 		}
+		if _, isFL := ssaFieldLoads[v.ID()]; isFL {
+			break
+		}
 	}
 
-	liveInSSA := computeSSALiveBlocks(fn, rpo, reachable, allocBlk, allocPos, inRegionEntry, siteBlkIdx, sites, ptrID, elemT)
+	liveInSSA := computeSSALiveBlocks(fn, rpo, reachable, allocBlk, allocPos, inRegionEntry, siteBlkIdx, sites, ptrID, elemT, ssaFieldLoads)
 	defBlocks := make([]ssa.BlockID, 0, len(writes)+len(exitBlocks)+1)
 	defSeen := make([]bool, nBlocks)
 	addDef := func(b ssa.BlockID) {
@@ -578,5 +692,7 @@ func buildSingleAllocSplitPlan(
 		exitBlocks:    exitBlocks,
 		phiBlocks:     phiBlocks,
 		needInitZero:  needInitZero,
+		fieldAddrs:    ssaFieldAddrs,
+		fieldLoads:    ssaFieldLoads,
 	}, true
 }
