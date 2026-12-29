@@ -51,16 +51,11 @@ func objectFormatForTarget(rt resolvedTarget) objpcln.ObjectFormat {
 // sections (PCLNEmbedded) or returns a cached per-CGU PCLN unit blob while
 // keeping the object clean (PCLNExternal), stripping DWARF when !opts.DebugInfo.
 func (b *Backend) compileObjectWithPCLN(irText string, cgu *lir.CGU, rt resolvedTarget, opts backend.Options) ([]byte, []byte, error) {
-	obj, _, err := b.compileWithClang(irText, rt, backend.Options{
-		Target:     opts.Target,
-		OptLevel:   opts.OptLevel,
-		EmitObject: true,
-		DebugInfo:  opts.DebugInfo,
-		Race:       opts.Race,
-		ASan:       opts.ASan,
-		MSan:       opts.MSan,
-		LLVMPGO:    opts.LLVMPGO,
-	})
+	objOpts := opts
+	objOpts.EmitObject = true
+	objOpts.EmitBitcode = false
+	objOpts.EmitIR = false
+	obj, _, err := b.compileWithClang(irText, rt, objOpts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -244,6 +239,7 @@ func (e *emitter) emitPanicTraceBeforeUnwindCall(fs *funcState, v *lir.Value) {
 	}
 	if (v.AuxSym != "_Unwind_ForcedUnwind" && v.AuxSym != "runtime.ehWinUnwind") ||
 		fs.fn.Spec.Sym == "runtime.ehRaiseGoexit" ||
+		fs.fn.Spec.Sym == "runtime.goexitDeferResume" ||
 		fs.fn.Spec.Sym == "runtime.ehRethrow" ||
 		fs.fn.Spec.Sym == "runtime.ehUnwindResume" {
 		return

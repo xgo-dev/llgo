@@ -13,6 +13,7 @@ type rtWinSTWSlot struct {
 	n   int32
 	_   int32
 	pcs [rtWinSTWMaxFrames]uintptr
+	fps [rtWinSTWMaxFrames]uintptr
 }
 
 var (
@@ -76,7 +77,14 @@ func rtSaveSTWFrame(mp *mState) {
 		return
 	}
 	slot := (*rtWinSTWSlot)(unsafe.Add(raw, uintptr(mp.id)*unsafe.Sizeof(rtWinSTWSlot{})))
-	n := ehBacktrace(2, &slot.pcs[0], nil, rtWinSTWMaxFrames, 0)
+	var fpPtr *uintptr
+	if ehWrapMaxFP(mp) != 0 {
+		fpPtr = &slot.fps[0]
+	}
+	n := ehBacktraceWithFP(2, &slot.pcs[0], nil, fpPtr, rtWinSTWMaxFrames, 0)
+	if fpPtr != nil && n > 0 {
+		n = ehFilterSingleBodyPCs(mp, &slot.pcs[0], nil, fpPtr, n)
+	}
 	slot.n = int32(n)
 	mp.stwFP = 1
 }
@@ -91,7 +99,8 @@ func rtClearSTWFrame(mp *mState) {
 
 //go:nosplit
 //go:nowritebarrierrec
-func rtWalkSTWMStack(mp *mState, dst *uintptr, maxN int) int {
+func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked bool) int {
+	_ = dropMarked
 	if mp == nil || dst == nil || maxN <= 0 || mp.stwFP == 0 || mp.id < 0 || mp.id >= rtMaxM {
 		return 0
 	}
@@ -108,5 +117,10 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, maxN int) int {
 		n = maxN
 	}
 	memmove(unsafe.Pointer(dst), unsafe.Pointer(&slot.pcs[0]), uintptr(n)*unsafe.Sizeof(uintptr(0)))
+	if flags != nil {
+		for i := 0; i < n; i++ {
+			*(*byte)(unsafe.Add(unsafe.Pointer(flags), uintptr(i))) = 0
+		}
+	}
 	return n
 }

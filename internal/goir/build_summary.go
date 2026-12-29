@@ -410,6 +410,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 					if name == "runtime.rtPublishLeafFrame" {
 						fs.LocalSuspend = true
 					}
+					if name == "runtime.gorecover" || name == "runtime.gorecoverDefer" {
+						fs.LocalRecover = true
+					}
 					// Exclude package runtime (always seeded via SeedAllFuncsInReach) so internal
 					// runtime helpers never trigger UsesGoSpawn for single-goroutine programs.
 					// time.AfterFunc, runtime.SetFinalizer, and runtime.AddCleanup can schedule
@@ -653,6 +656,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 					}
 				}
 			case OpRecover:
+				fs.LocalRecover = true
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
 			case OpBoundsCheck, OpSliceBoundsCheck, OpNilCheck:

@@ -3,6 +3,7 @@ package coro
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -209,6 +210,7 @@ func buildResumeFunc(
 	h *coroHelpers,
 	framePtrTID goir.TypeID,
 	slotTIDs []goir.TypeID,
+	baseOccupied map[string]bool,
 ) error {
 	fl := plan.layout
 	nSites := len(plan.sites)
@@ -222,7 +224,7 @@ func buildResumeFunc(
 
 	// 3. Create FuncBuilder for package-private pkg.F$resume(tls, frame, retOut) -> int32.
 	fb := work.NewFuncBuilder(fl.resumeSym, h.resumeSigTID)
-	resPolicy := fn.Policy() &^ goir.PolicyExported
+	resPolicy := (fn.Policy() &^ goir.PolicyExported) | goir.PolicyCoroResume
 	if fl.ResumeCold() {
 		resPolicy |= goir.PolicyNoInline
 	}
@@ -272,7 +274,7 @@ func buildResumeFunc(
 	if plan.deferUnwindSym != "" && plan.deferStateVal != ssa.NoValue {
 		if stSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
 			stTID := fn.Value(plan.deferStateVal).TypeID()
-			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID)
+			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID, baseOccupied)
 			var stVal ssa.ValueID
 			if plan.deferStateInline {
 				stVal = fb.Block(b0).AddOp(goir.OpFieldAddr, stTID, ssa.NoValue, int64(4+stSlot), 0, 0, framePtr).ID()
@@ -416,7 +418,8 @@ func buildResumeFunc(
 // via OpDeferPush in pkg.F$resume's entry block so LIR lowering emits unwind
 // landingpads around child.ResumeFn and all post-suspend calls/panics:
 //  1. If frame.Child != nil: unlinks frame.Child = nil FIRST, then calls
-//     runtime.coroFreeFrame(child) SECOND (Holder-Unlinks-Before-Free).
+//     runtime.rtFreeCoroChain(child) SECOND (Holder-Unlinks-Before-Free),
+//     freeing child and any defer-free descendant frames beneath it.
 //  2. Clears tls.suspFrame = nil.
 //  3. Calls pkg.F$deferUnwind(st) to drain all remaining active defers LIFO.
 func buildResumeUnwindFunc(
@@ -425,14 +428,17 @@ func buildResumeUnwindFunc(
 	h *coroHelpers,
 	deferUnwindSym string,
 	statePtrTID goir.TypeID,
+	baseOccupied map[string]bool,
 ) goir.SymID {
-	resUnwindSym := fn.Sym() + ResumeUnwindSymSuffix
+	resUnwindSym := allocateResumeUnwindSym(baseOccupied, fn.Sym())
+	isDeferUnwind := isSelfUnwindFunc(fn)
+	isDeferChain := fn.IsWrapper() && strings.HasSuffix(fn.Sym(), ".$deferChain")
 	sigTID := work.AddFuncType([]goir.TypeID{h.uptrTID, h.uptrTID, statePtrTID}, nil, 0, false)
 	symResUnwind := h.internSym(resUnwindSym)
 	symDeferUnwind := h.internSym(deferUnwindSym)
 
 	fb := work.NewFuncBuilder(resUnwindSym, sigTID)
-	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline)
+	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline | goir.PolicyWrapper | goir.PolicyCoroResumeUnwind)
 
 	b0 := fb.AddBlock()
 	bFree := fb.AddBlock()
@@ -443,19 +449,35 @@ func buildResumeUnwindFunc(
 	pFrameRaw := fb.Param(1)
 	pState := fb.Param(2)
 
+	mCur := m0
+	if isDeferUnwind {
+		// Supersede the enclosing panicDeferWrapFrame's outer panic (or carry
+		// Goexit) when a nested panic/Goexit unwinds into F$deferUnwind$resume
+		// or pkg.$deferChain$resume's own landingpad.
+		symSupersede := h.internSym(SymRuntimeEHSupersedePanicDeferChild)
+		chainBit := int64(0)
+		if isDeferChain {
+			chainBit = 1
+		}
+		isChainVal := fb.AddConstInt(b0, h.boolTID, chainBit)
+		_, mSuper := fb.Block(b0).AddCall(mCur, symSupersede, nil, pFrameRaw, isChainVal)
+		mCur = mSuper.ID()
+	}
+
 	hdrPtr := fb.Block(b0).AddOp(goir.OpConvert, h.hdrPtrTID, ssa.NoValue, 0, 0, h.hdrPtrTID, pFrameRaw).ID()
 	childField := fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 0, 0, 0, hdrPtr).ID()
-	childRes, mLoad := fb.Block(b0).AddMemOp(goir.OpLoad, m0, 0, 0, 0, []goir.TypeID{h.uptrTID}, childField)
+	childRes, mLoad := fb.Block(b0).AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.uptrTID}, childField)
 	m0Out := mLoad.ID()
 	childVal := childRes[0].ID()
 	nilUptr := fb.AddConstNil(b0, h.uptrTID)
 	hasChild := fb.Block(b0).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, childVal, nilUptr).ID()
 	fb.SetBlock(b0, goir.If(hasChild, bFree, bDrain))
 
-	// Holder-Unlinks-Before-Free: store frame.Child = nil FIRST, free SECOND.
+	// Holder-Unlinks-Before-Free: store frame.Child = nil FIRST, free entire
+	// unwinding descendant chain SECOND (covers defer-free intermediate frames).
 	nilChild := fb.AddConstNil(bFree, h.uptrTID)
 	_, mUnlink := fb.Block(bFree).AddMemOp(goir.OpStore, m0Out, 0, 0, 0, nil, childField, nilChild)
-	_, mFree := fb.Block(bFree).AddCall(mUnlink.ID(), h.symCoroFreeFrame, nil, childVal)
+	_, mFree := fb.Block(bFree).AddCall(mUnlink.ID(), h.symFreeCoroChain, nil, childVal)
 	fb.SetBlock(bFree, goir.Plain(bDrain))
 
 	// bDrain: clear tls.suspFrame = nil and drain remaining active defers.
@@ -464,14 +486,21 @@ func buildResumeUnwindFunc(
 	suspSlot := fb.Block(bDrain).AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 1, 0, 0, tlsStruct).ID()
 	nilSusp := fb.AddConstNil(bDrain, h.uptrTID)
 	_, mClear := fb.Block(bDrain).AddMemOp(goir.OpStore, mJoin, 0, 0, 0, nil, suspSlot, nilSusp)
-	_, _ = fb.Block(bDrain).AddCall(mClear.ID(), symDeferUnwind, nil, pState)
-	fb.SetBlock(bDrain, goir.Ret())
-
-	if work.Func(resUnwindSym).Valid() {
-		work.ReplaceFunc(fb)
+	if isDeferUnwind {
+		nilState := fb.AddConstNil(bDrain, statePtrTID)
+		hasState := fb.Block(bDrain).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, pState, nilState).ID()
+		bCall := fb.AddBlock()
+		bDone := fb.AddBlock()
+		fb.SetBlock(bDrain, goir.If(hasState, bCall, bDone))
+		_, _ = fb.Block(bCall).AddCall(mClear.ID(), symDeferUnwind, nil, pState)
+		fb.SetBlock(bCall, goir.Plain(bDone))
+		fb.SetBlock(bDone, goir.Ret())
 	} else {
-		work.AddFunc(fb)
+		_, _ = fb.Block(bDrain).AddCall(mClear.ID(), symDeferUnwind, nil, pState)
+		fb.SetBlock(bDrain, goir.Ret())
 	}
+
+	work.AddFunc(fb)
 	return symResUnwind
 }
 

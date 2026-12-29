@@ -184,6 +184,8 @@ func rtIsSchedBoundaryFunc(name string) bool {
 		"runtime.rtCallFuncVal0",
 		"runtime.rtCallRawFn0",
 		"runtime.rtCallRawFn1",
+		"runtime.rtCoroRunInitial",
+		"runtime.rtCoroRunResume",
 		"runtime.rtStepGRunInitial",
 		"runtime.rtStepGResume",
 		"runtime.rtRunCoroChain",
@@ -216,13 +218,15 @@ func rtIsSTWParkLeadFunc(name string) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtIsInternalCoroResume(resumePC uintptr, flags uint32) bool {
-	if resumePC == 0 || (flags&cframeFlagLeaf) != 0 {
+	if resumePC == 0 || (flags&(cframeFlagLeaf|cframeFlagDeferUnwind)) != 0 {
 		return true
 	}
 	return resumePC == rtCompletedChildResumePC ||
 		resumePC == rtForwardWrapResumePC ||
 		resumePC == rtRecoverWrapResumePC ||
-		resumePC == rtRethrowChildResumePC
+		resumePC == rtRethrowChildResumePC ||
+		resumePC == rtPanicDeferResumePC ||
+		resumePC == rtGoexitDeferResumePC
 }
 
 // rtCollectCoroChainPCs walks [root, stopAt) along coroFrameHeader.child,
@@ -321,6 +325,12 @@ func rtAppendGoroutineStack(
 		frames := CallersFrames(coroPCs)
 		for {
 			fr, more := frames.Next()
+			if rtIsSkipLogicalFunc(fr.Function) {
+				if !more {
+					break
+				}
+				continue
+			}
 			if total < rtStackEdge {
 				out = rtAppendStackFrame(out, fr)
 				if len(out) >= maxLen {
@@ -426,12 +436,20 @@ func rtFindRunningMForG(gp *g, self *mState) *mState {
 	return nil
 }
 
+// rtLocalSymProbeAnchor is lowered with LinkInternal + VisHidden and referenced
+// solely by rtFormatStackAll (co-located in the same shard), so it is stripped
+// whenever local symbols are stripped (including Darwin c-shared strip -x and
+// -ldflags="-s -w") and resolved accurately by dladdr only when local symbols
+// survive intact.
+var rtLocalSymProbeAnchor uintptr = 0x51a7c0de
+
 //go:nosplit
 //go:nowritebarrierrec
 func rtSnapRecordG(
 	gp *g, self *mState,
 	recsBase unsafe.Pointer, recCount *int,
-	pcsBase unsafe.Pointer, pcUsed *int,
+	pcsBase unsafe.Pointer, flagsBase unsafe.Pointer, pcUsed *int,
+	dropMarked bool,
 ) {
 	if gp == nil || *recCount >= rtStackSnapMaxG {
 		return
@@ -467,7 +485,11 @@ func rtSnapRecordG(
 			cSt := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
 			if cSt == mCStateSTWParked && rem > 0 {
 				dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
-				n := rtWalkSTWMStack(mp, dst, rem)
+				var flg *byte
+				if flagsBase != nil {
+					flg = (*byte)(unsafe.Add(flagsBase, uintptr(*pcUsed)))
+				}
+				n := rtWalkSTWMStack(mp, dst, flg, rem, dropMarked)
 				rec.liveLen = uint32(n)
 				*pcUsed += n
 				rem -= n
@@ -491,7 +513,11 @@ func rtSnapRecordG(
 		if (gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0)) && rem > 0 {
 			if mp := rtFindRunningMForG(gp, self); mp != nil && mp.stwFP != 0 {
 				dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
-				n := rtWalkSTWMStack(mp, dst, rem)
+				var flg *byte
+				if flagsBase != nil {
+					flg = (*byte)(unsafe.Add(flagsBase, uintptr(*pcUsed)))
+				}
+				n := rtWalkSTWMStack(mp, dst, flg, rem, dropMarked)
 				rec.liveLen = uint32(n)
 				*pcUsed += n
 				rem -= n
@@ -531,11 +557,11 @@ func rtSnapRecordG(
 
 //go:nosplit
 //go:nowritebarrierrec
-func rtSnapshotAllGSTW(self *mState, selfG *g, recsBase, pcsBase unsafe.Pointer) int {
+func rtSnapshotAllGSTW(self *mState, selfG *g, recsBase, pcsBase, flagsBase unsafe.Pointer, dropMarked bool) int {
 	recCount := 0
 	pcUsed := 0
 	if rtSched.mainInited && &rtSched.mainG != selfG {
-		rtSnapRecordG(&rtSched.mainG, self, recsBase, &recCount, pcsBase, &pcUsed)
+		rtSnapRecordG(&rtSched.mainG, self, recsBase, &recCount, pcsBase, flagsBase, &pcUsed, dropMarked)
 	}
 	if rtAllGPtr != nil {
 		nAll := rtAllGLen
@@ -544,7 +570,7 @@ func rtSnapshotAllGSTW(self *mState, selfG *g, recsBase, pcsBase unsafe.Pointer)
 			if gp == nil || gp == selfG || gp == &rtSched.mainG {
 				continue
 			}
-			rtSnapRecordG(gp, self, recsBase, &recCount, pcsBase, &pcUsed)
+			rtSnapRecordG(gp, self, recsBase, &recCount, pcsBase, flagsBase, &pcUsed, dropMarked)
 		}
 	}
 	return recCount
@@ -576,7 +602,8 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 
 	recsBytes := uintptr(rtStackSnapMaxG) * unsafe.Sizeof(rtStackSnapRec{})
 	pcsBytes := uintptr(rtStackSnapMaxPCs) * unsafe.Sizeof(uintptr(0))
-	totalBytes, ok := rtAlignUp(recsBytes+pcsBytes, 4096)
+	flagsBytes := uintptr(rtStackSnapMaxPCs)
+	totalBytes, ok := rtAlignUp(recsBytes+pcsBytes+flagsBytes, 4096)
 	var snapRaw unsafe.Pointer
 	if ok {
 		snapRaw = osAllocPages(totalBytes)
@@ -587,6 +614,16 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 	}
 	recsBase := snapRaw
 	pcsBase := unsafe.Add(snapRaw, recsBytes)
+	flagsBase := unsafe.Add(pcsBase, pcsBytes)
+
+	// Probe outside STW whether osSymbolNameViewForPC resolves genuinely local
+	// (LinkInternal) symbols. When false (stripped -s -w, c-shared strip -x, or
+	// ELF without local dynsyms), drop marked $sb$resume frames directly inside
+	// STW so they never consume dst/pcUsed budget or get misnamed by dladdr.
+	probeAddr := uintptr(unsafe.Pointer(&rtLocalSymProbeAnchor))
+	sName, sEnt := osSymbolNameViewForPC(probeAddr)
+	hasLocalSyms := probeAddr != 0 && sEnt == probeAddr && sName == "runtime.rtLocalSymProbeAnchor"
+	dropMarked := !hasLocalSyms
 
 	// Acquire STW exclusion cooperating cleanly with GC and GOMAXPROCS shrink.
 	for !rtAtomicCas32(&gcInProgress, 0, 1) {
@@ -604,7 +641,7 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 	}
 	gcStopTheWorld(self)
 
-	recCount := rtSnapshotAllGSTW(self, selfG, recsBase, pcsBase)
+	recCount := rtSnapshotAllGSTW(self, selfG, recsBase, pcsBase, flagsBase, dropMarked)
 
 	gcStartTheWorld(self)
 	if self != nil {
@@ -616,6 +653,7 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 	// Format calling goroutine first, then every snapshotted goroutine outside STW.
 	out = rtAppendGoroutineStack(out, maxLen, selfGoid, "running", livePCs, selfCoroPCs, false, selfCreatorPC, selfCreatorGoid)
 	allPCs := unsafe.Slice((*uintptr)(pcsBase), rtStackSnapMaxPCs)
+	allFlags := unsafe.Slice((*byte)(flagsBase), rtStackSnapMaxPCs)
 	for i := 0; i < recCount && len(out) < maxLen; i++ {
 		rec := (*rtStackSnapRec)(unsafe.Add(recsBase, uintptr(i)*unsafe.Sizeof(rtStackSnapRec{})))
 		out = rtAppendStr(out, "\n")
@@ -625,6 +663,27 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 		var gLive, gCoro []uintptr
 		if rec.liveLen > 0 {
 			gLive = allPCs[rec.liveOff : rec.liveOff+rec.liveLen]
+			if !dropMarked {
+				gFlags := allFlags[rec.liveOff : rec.liveOff+rec.liveLen]
+				w := 0
+				for j := 0; j < len(gLive); j++ {
+					if gFlags[j] != 0 {
+						q := gLive[j]
+						if q > 1 {
+							q--
+						}
+						symName, _ := osSymbolNameViewForPC(q)
+						if symName == "" ||
+							(gFlags[j] == byte(ehWrapKindSingleBody) && rtIsSingleBodyResumeFunc(symName)) ||
+							(gFlags[j] == byte(ehWrapKindDeferUnwind) && rtIsDeferUnwindSymName(symName)) {
+							continue
+						}
+					}
+					gLive[w] = gLive[j]
+					w++
+				}
+				gLive = gLive[:w]
+			}
 		}
 		if rec.coroLen > 0 {
 			gCoro = allPCs[rec.coroOff : rec.coroOff+rec.coroLen]

@@ -84,10 +84,10 @@ func detachedSysStack() {}
 		checkKinds("G.sysStackGenericMethod", []Kind{KindGoSystemStack})
 		checkKinds("stackedRuntimeHelper", []Kind{KindGoNoSplit, KindGoNoWriteBarrierRec, KindGoSystemStack})
 		checkKinds("protoNoWB", []Kind{KindGoNoWriteBarrier})
-		checkKinds("detachedNoWB", nil)
-		checkKinds("detachedNoWBRec", nil)
-		checkKinds("detachedYesWBRec", nil)
-		checkKinds("detachedSysStack", nil)
+		checkKinds("detachedNoWB", []Kind{KindGoNoWriteBarrier})
+		checkKinds("detachedNoWBRec", []Kind{KindGoNoWriteBarrierRec})
+		checkKinds("detachedYesWBRec", []Kind{KindGoYesWriteBarrierRec})
+		checkKinds("detachedSysStack", []Kind{KindGoSystemStack})
 	}
 
 	// Invalid attachments must emit LLGO0102 for all four directives.

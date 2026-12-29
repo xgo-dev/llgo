@@ -224,7 +224,7 @@ func (fl *funcLowerer) skipInlineRangeWBGuard() bool {
 	}
 	sym := fl.lirFn.Spec.Sym
 	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
-		strings.HasSuffix(sym, "$resumeUnwind")
+		fl.isResumeUnwindFn
 }
 
 // emitGuardedRangeWBStore wraps pre-Yuasa + store/memmove + post-Dijkstra

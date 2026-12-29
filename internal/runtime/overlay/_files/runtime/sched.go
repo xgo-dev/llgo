@@ -113,20 +113,20 @@ type mState struct {
 	mainWaitRoot unsafe.Pointer
 	firingTimer  unsafe.Pointer
 
-	// External C thread node and nested C-to-Go callback reentry stack (unmanaged).
-	extNode unsafe.Pointer
-	cbStack unsafe.Pointer
-
-	// Per-M concurrent GC write-barrier buffer, local grey workbuf, and assist debt.
+	// External C thread node, callback stack, concurrent GC WB/mark state, STW FP,
+	// transparent EH wrapper FP stack (56 B), and tail padding (mState <= 1976 B).
+	extNode      unsafe.Pointer
+	cbStack      unsafe.Pointer
 	wbBuf        unsafe.Pointer
 	gcWorkBuf    unsafe.Pointer
 	gcAssistDebt int64
-
-	// Per-M STW stack-dump frame pointer (valid strictly while parked for STW).
-	stwFP uintptr
-
-	// Prevent cross-M false sharing across cache lines while keeping mState <= 1976 B.
-	_padEnd [80]byte
+	stwFP        uintptr
+	ehWrap       struct {
+		inline             [4]uintptr
+		overflow           uintptr
+		n, cap, base, _pad uint32
+	}
+	_padEnd [24]byte
 }
 
 // tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache
@@ -173,15 +173,16 @@ const (
 	coroUnwind    int32 = 2
 
 	// CoroFrameHeader.Flags bits matching internal/coro/coro.go.
-	cframeFlagHasDefer  uint32  = 1 << 1
-	cframeFlagCursorOK  uint32  = 1 << 2
-	cframeFlagLeaf      uint32  = 1 << 3
-	cframeFlagLeafAux   uint32  = 1 << 4 // chanrecvGo: hasOk; netpoll: mode == 'w'
-	cframeLeafSizeShift         = 5
-	cframeLeafSizeMask  uint32  = 0x7F << cframeLeafSizeShift // 0..127 B inline elemSize
-	cframeRetSizeShift          = 16
-	cframeRetSizeMask   uint32  = 0xFFFF << cframeRetSizeShift
-	cframeRetBufBytes   uintptr = 64
+	cframeFlagHasDefer    uint32  = 1 << 1
+	cframeFlagCursorOK    uint32  = 1 << 2
+	cframeFlagLeaf        uint32  = 1 << 3
+	cframeFlagLeafAux     uint32  = 1 << 4 // chanrecvGo: hasOk; netpoll: mode == 'w'
+	cframeLeafSizeShift           = 5
+	cframeLeafSizeMask    uint32  = 0x7F << cframeLeafSizeShift // 0..127 B inline elemSize
+	cframeFlagDeferUnwind uint32  = 1 << 12                     // $deferUnwind / .$deferChain frame
+	cframeRetSizeShift            = 16
+	cframeRetSizeMask     uint32  = 0xFFFF << cframeRetSizeShift
+	cframeRetBufBytes     uintptr = 64
 
 	gIdle     uint8 = 0
 	gRunnable uint8 = 1
@@ -524,11 +525,13 @@ func rtPublishLeafFrame(frame unsafe.Pointer, resumePC uintptr) {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func rtFreeCoroChain(frame unsafe.Pointer) {
 	for frame != nil {
 		hdr := (*coroFrameHeader)(frame)
 		child := hdr.child
 		hdr.child = nil
+		ehFreePanicDeferWrapIf(frame, hdr.resume)
 		coroFreeFrame(frame)
 		frame = child
 	}

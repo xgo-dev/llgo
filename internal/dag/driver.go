@@ -359,8 +359,11 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
-	baseCodegenCfg := computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest)
+	disableShrinkWrap := shouldDisableShrinkWrap(prepared)
+	ltoEnabled = effectiveLTOForShrinkWrap(cfg, ltoEnabled, disableShrinkWrap)
+	baseCodegenCfg := mixCodegenFaultOpts(computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest), disableShrinkWrap, shouldEnableAsyncUnwind(prepared))
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, false, true)
+	applyPreparedFaultBackendOpts(&backendOpts, prepared)
 
 	// Share a single codegen semaphore between package shards and the concurrent runtime unit.
 	codegenSem := newPrioritySem(max(sched.maxWorkers, 1))
@@ -428,7 +431,7 @@ func (d *Driver) buildWithGraph(
 			cgoLibs = append(cgoLibs, ldLibs...)
 			cgoExtraFlags = append(cgoExtraFlags, ldExtra...)
 			if len(cm.companionC) > 0 {
-				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath)
+				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap))
 				if cerr != nil {
 					return nil, metrics, cerr
 				}
@@ -438,7 +441,7 @@ func (d *Driver) buildWithGraph(
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
 			hasNativeOrCgo = true
-			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath)
+			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap))
 			if nerr != nil {
 				return nil, metrics, nerr
 			}
@@ -546,35 +549,36 @@ func (d *Driver) buildWithGraph(
 
 	wasmDeferStrip := prepared.spec.IsWasm() && cfg.PCLNMode == build.PCLNExternal
 	linkCfg := linker.Config{
-		Target:           prepared.spec,
-		Tools:            nativeTC,
-		Output:           outPath,
-		WorkDir:          cfg.Dir,
-		BuildMode:        toLinkerBuildMode(cfg.Mode),
-		CRTMode:          linkerCRT,
-		WindowsCRT:       linkerWinCRT,
-		HasCInterop:      hasCInterop,
-		LTOMode:          toLinkerLTOMode(cfg.LTO),
-		LTOCacheDir:      ltoCacheDir,
-		OptLevel:         toLinkerOptLevel(cfg.OptLevel),
-		Inputs:           inputs,
-		Frameworks:       cgoFrameworks,
-		LibDirs:          cgoLibDirs,
-		Libs:             cgoLibs,
-		LinkerScript:     prepared.spec.LinkerScript,
-		Strip:            prepared.ldSpec.Strip && !wasmDeferStrip,
-		StripDebug:       !effDbg && !wasmDeferStrip && (prepared.ldSpec.EffectiveStripDebug() || (prepared.spec.IsDarwin() && cfg.Mode == build.ModeCShared)),
-		PreserveDebug:    effDbg && prepared.ldSpec.Strip && !wasmDeferStrip,
-		CompressDWARF:    effectiveLinkCompressDWARF(prepared.spec, cfg, effDbg),
-		FastLink:         cfg.OptLevel == build.OptO0,
-		Race:             cfg.Race,
-		ASan:             cfg.ASan,
-		MSan:             cfg.MSan,
-		PthreadStackSize: cfg.PthreadStackSize,
-		ExtraFlags:       extraLinkFlags,
-		ExtLD:            prepared.ldSpec.ExtLD,
-		ExtLDFlags:       prepared.ldSpec.ExtLDFlags,
-		NoDefaultLibs:    noDefaultLibs,
+		Target:            prepared.spec,
+		Tools:             nativeTC,
+		Output:            outPath,
+		WorkDir:           cfg.Dir,
+		BuildMode:         toLinkerBuildMode(cfg.Mode),
+		CRTMode:           linkerCRT,
+		WindowsCRT:        linkerWinCRT,
+		HasCInterop:       hasCInterop,
+		LTOMode:           effectiveLinkerLTOMode(cfg, ltoEnabled),
+		LTOCacheDir:       ltoCacheDir,
+		OptLevel:          toLinkerOptLevel(cfg.OptLevel),
+		DisableShrinkWrap: disableShrinkWrap,
+		Inputs:            inputs,
+		Frameworks:        cgoFrameworks,
+		LibDirs:           cgoLibDirs,
+		Libs:              cgoLibs,
+		LinkerScript:      prepared.spec.LinkerScript,
+		Strip:             prepared.ldSpec.Strip && !wasmDeferStrip,
+		StripDebug:        !effDbg && !wasmDeferStrip && (prepared.ldSpec.EffectiveStripDebug() || (prepared.spec.IsDarwin() && cfg.Mode == build.ModeCShared)),
+		PreserveDebug:     effDbg && prepared.ldSpec.Strip && !wasmDeferStrip,
+		CompressDWARF:     effectiveLinkCompressDWARF(prepared.spec, cfg, effDbg),
+		FastLink:          cfg.OptLevel == build.OptO0,
+		Race:              cfg.Race,
+		ASan:              cfg.ASan,
+		MSan:              cfg.MSan,
+		PthreadStackSize:  cfg.PthreadStackSize,
+		ExtraFlags:        extraLinkFlags,
+		ExtLD:             prepared.ldSpec.ExtLD,
+		ExtLDFlags:        prepared.ldSpec.ExtLDFlags,
+		NoDefaultLibs:     noDefaultLibs,
 	}
 	linkPlan, err := linker.PlanLink(linkCfg)
 	if err != nil {
@@ -700,6 +704,7 @@ func (d *Driver) InspectPackages(
 	if err != nil {
 		return nil, metrics, err
 	}
+	ltoEnabled = effectiveLTOForShrinkWrap(cfg, ltoEnabled, shouldDisableShrinkWrap(prepared))
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, true, emitObject)
 
 	out := make(map[string]*PackageArtifact, len(prepared.reachableOrder))
@@ -733,18 +738,4 @@ func (d *Driver) InspectPackages(
 		return nil, metrics, err
 	}
 	return out, metrics, nil
-}
-
-// ResolveDefaultCRTMode resolves the executable CRT mode default for spec via linker.ResolveCRTMode.
-func ResolveDefaultCRTMode(spec *target.Spec, sdkPath string) string {
-	if spec == nil {
-		return linker.CRTAuto.String()
-	}
-	if sdkPath = strings.TrimSpace(sdkPath); sdkPath == "" && spec.IsWasm() {
-		sdkPath = strings.TrimSpace(os.Getenv("SYSROOT"))
-	}
-	if m, err := linker.ResolveCRTMode(linker.Config{Target: spec, Tools: &toolchain.NativeToolchain{SDKPath: sdkPath}, BuildMode: linker.BuildModeExe}); err == nil {
-		return m.String()
-	}
-	return linker.CRTAuto.String()
 }

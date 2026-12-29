@@ -101,6 +101,7 @@ type Config struct {
 	LTOMode               LTOMode
 	LTOCacheDir           string
 	OptLevel              string // Optional optimization tier ("O0".."O3", "Os", "Oz") forwarded to LTO
+	DisableShrinkWrap     bool   // Disable LTO shrink-wrapping (Darwin SetPanicOnFault compact-unwind honesty)
 	Inputs                []Input
 	Frameworks            []string
 	LibDirs               []string

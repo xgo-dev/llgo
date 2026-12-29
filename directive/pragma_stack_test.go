@@ -35,8 +35,10 @@ func detachedKeepAlive(uintptr) {}
 	if ds := fd.Diagnostics(); len(ds) != 0 {
 		t.Fatalf("expected zero diagnostics, got %v", ds)
 	}
-	if len(fd.All()) != 1 || fd.All()[0].Kind != KindGoUintptrKeepAlive || fd.All()[0].LocalName != "okKeepAlive" {
-		t.Fatalf("unexpected uintptrkeepalive directives: %+v", fd.All())
+	all := fd.All()
+	if len(all) != 2 || all[0].Kind != KindGoUintptrKeepAlive || all[0].LocalName != "okKeepAlive" ||
+		all[1].Kind != KindGoUintptrKeepAlive || all[1].LocalName != "detachedKeepAlive" {
+		t.Fatalf("unexpected uintptrkeepalive directives: %+v", all)
 	}
 
 	_, fdVarErr := parseTestSource(t, "package p\n//go:uintptrkeepalive\nvar x int\n", "darwin", "arm64", ScopeStdPatch)

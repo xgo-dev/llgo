@@ -33,20 +33,21 @@ const (
 
 // funcPlan holds the complete Stage 5 analysis result for one stackless function.
 type funcPlan struct {
-	dt               *ssa.DomTree
-	reachable        []bool
-	layout           *FrameLayout
-	sites            []siteInfo
-	sitesByBlock     map[ssa.BlockID][]int // ordered site indices within each block
-	valToSlot        map[ssa.ValueID]int   // spilled ValueID -> slot index in layout.Slots
-	slotCast         []slotCastMode        // per-slot store/load cast mode for cross-type colored slots
-	promotedAllocs   map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
-	uncondRemat      map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
-	deferUnwindSym   string                // synthesized fn$deferUnwind symbol when defers were desugared
-	deferStateVal    ssa.ValueID           // b0 *fn$deferState pointer spilled across suspend sites
-	deferStateTID    goir.TypeID           // struct TypeID of fn$deferState when embedded inline in frame
-	deferStateInline bool                  // true when small stack $deferState is embedded inline inside F$frame
-	tailPassthrough  bool                  // true when all suspend sites are pure tail calls (no $resume)
+	dt                *ssa.DomTree
+	reachable         []bool
+	layout            *FrameLayout
+	sites             []siteInfo
+	sitesByBlock      map[ssa.BlockID][]int // ordered site indices within each block
+	valToSlot         map[ssa.ValueID]int   // spilled ValueID -> slot index in layout.Slots
+	slotCast          []slotCastMode        // per-slot store/load cast mode for cross-type colored slots
+	promotedAllocs    map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
+	uncondRemat       map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
+	deferUnwindSym    string                // synthesized fn$deferUnwind symbol when defers were desugared
+	deferStateVal     ssa.ValueID
+	deferStateTID     goir.TypeID
+	deferStateInline  bool // true when small stack $deferState is embedded inline inside F$frame
+	deferStateByParam bool // true when fn is $deferUnwind taking *F$deferState by param (lazy heap-copy on suspend)
+	tailPassthrough   bool // true when all suspend sites are pure tail calls (no $resume)
 }
 
 // FrameAnalyzer caches a single lazily-derived scratch Package for read-only
@@ -58,6 +59,7 @@ type FrameAnalyzer struct {
 	scratch          *goir.Package
 	helpers          *coroHelpers
 	prepared         map[string]goir.Func
+	baseOccupied     map[string]bool
 	localMaySusp     map[string]bool
 	localMaySuspInit bool
 	facts            *ipa.ProgramFacts
@@ -74,11 +76,9 @@ func NewFrameAnalyzer(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) 
 	}
 }
 
-// Analyze runs read-only Stage 5 suspend-site, loop, alloca-promotion,
-// pre-split compression, liveness, rematerialization, interference-coloring,
-// and pointer-first frame layout analysis on fn using the cached package
-// scratch view when defer desugaring or compression is required. Returns
-// (nil, nil) if fn does not need splitting.
+// Analyze runs read-only Stage 5 frame layout analysis on fn using the cached
+// package scratch view when defer desugaring or compression is required.
+// Returns (nil, nil) if fn does not need splitting.
 func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 	if a == nil || a.src == nil || !fn.Valid() || !fn.IsDefined() {
 		return nil, nil
@@ -114,7 +114,7 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 				}
 				if shouldDesugarCoroDefers(fn, scan) {
 					ensureScratch()
-					dfn, changed, err := desugarCoroDefers(a.scratch, a.scratch.Func(fn.Sym()), a.helpers, a.facts, a.localMaySusp)
+					dfn, changed, _, err := desugarCoroDefers(a.scratch, a.scratch.Func(fn.Sym()), a.helpers, a.facts, a.localMaySusp)
 					if err != nil {
 						return nil, err
 					}
@@ -157,14 +157,17 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 	if err != nil || plan == nil || plan.tailPassthrough {
 		return nil, err
 	}
+	if a.baseOccupied == nil {
+		a.baseOccupied = buildBaseOccupiedSyms(a.src)
+	}
+	if !applySingleBodyLayout(pkgView, a.baseOccupied, fnView, plan, a.opts) {
+		plan.layout.resumeSym = allocateResumeSym(a.baseOccupied, fnView.Sym(), false)
+	}
 	return plan.layout, nil
 }
 
-// AnalyzeFrame runs read-only Stage 5 suspend-site, loop, alloca-promotion,
-// liveness, rematerialization, interference-coloring, and pointer-first frame
-// layout analysis on fn without mutating or freezing pkg. Returns (nil, nil) if
-// fn does not need stackless splitting. For analyzing multiple functions in the
-// same package, prefer NewFrameAnalyzer to share one derived scratch package.
+// AnalyzeFrame runs read-only Stage 5 frame layout analysis on fn without
+// mutating or freezing pkg. Returns (nil, nil) if fn does not need splitting.
 func AnalyzeFrame(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) (*FrameLayout, error) {
 	return NewFrameAnalyzer(pkg, facts, opts).Analyze(fn)
 }
@@ -225,13 +228,17 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	// Compute raw per-site live sets (before conditional rematerialization) and
 	// detect whether each suspend call's results have any post-suspend uses.
+	wantUnwindSym := fn.Sym() + DeferUnwindSymSuffix
+	isSelfUnwind := isSelfUnwindFunc(fn)
+	isDeferUnwindHelper := fn.IsWrapper() && strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix)
 	rawLive := make([]bitvec.BitVec, len(sites))
 	for si := range sites {
 		s := &sites[si]
 		live := computeLiveAfterSite(fn, lv, s, isTracked)
-		// Preserve tracked operands of dominating OpDeferPush across every
-		// dominated suspend site so both post-suspend normal returns and
-		// post-suspend panic/unwind drains have live defer state in the frame.
+		// Preserve tracked operands of dominating OpDeferPush across dominated
+		// suspend sites so post-suspend returns/unwinds have live defer state.
+		// For F$deferUnwind's self-defer (OpDeferPush(F$deferUnwind, st)), skip
+		// forcing st live on dead final static defers (resumeUnwind guards nil).
 		if len(deferPushes) > 0 {
 			for _, dp := range deferPushes {
 				if !dt.Dominates(dp.block, s.block) {
@@ -241,6 +248,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					continue
 				}
 				dpv := fn.Value(dp.val)
+				if isDeferUnwindHelper && dp.block == 0 && dpv.NumArgs() == 1 && dpv.SymName() == fn.Sym() {
+					continue
+				}
 				for ai := range dpv.NumArgs() {
 					arg := dpv.ArgID(ai)
 					if isTracked(arg) {
@@ -258,15 +268,16 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// inside emitInitialColdSuspend only if a suspend site actually suspends.
 	var deferUnwindSym string
 	var deferStateVal ssa.ValueID
-	wantUnwindSym := fn.Sym() + DeferUnwindSymSuffix
+	var deferStateByParam bool
 	for _, dp := range deferPushes {
 		if dp.block != 0 {
 			continue
 		}
 		dpv := fn.Value(dp.val)
-		if dpv.SymName() == wantUnwindSym && dpv.NumArgs() == 1 {
-			deferUnwindSym = wantUnwindSym
+		if dpv.NumArgs() == 1 && (dpv.SymName() == wantUnwindSym || (isSelfUnwind && dpv.SymName() == fn.Sym())) {
+			deferUnwindSym = dpv.SymName()
 			deferStateVal = dpv.ArgID(0)
+			deferStateByParam = isSelfUnwind && dpv.SymName() == fn.Sym()
 			break
 		}
 	}
@@ -523,19 +534,20 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	plan := &funcPlan{
-		dt:               dt,
-		reachable:        reachable,
-		layout:           fl,
-		sites:            sites,
-		sitesByBlock:     sitesByBlock,
-		valToSlot:        valToSlot,
-		slotCast:         slotCast,
-		promotedAllocs:   promotedAllocs,
-		uncondRemat:      uncondRemat,
-		deferUnwindSym:   deferUnwindSym,
-		deferStateVal:    deferStateVal,
-		deferStateTID:    deferStateTID,
-		deferStateInline: deferStateInline,
+		dt:                dt,
+		reachable:         reachable,
+		layout:            fl,
+		sites:             sites,
+		sitesByBlock:      sitesByBlock,
+		valToSlot:         valToSlot,
+		slotCast:          slotCast,
+		promotedAllocs:    promotedAllocs,
+		uncondRemat:       uncondRemat,
+		deferUnwindSym:    deferUnwindSym,
+		deferStateVal:     deferStateVal,
+		deferStateTID:     deferStateTID,
+		deferStateInline:  deferStateInline,
+		deferStateByParam: deferStateByParam,
 	}
 	if err := verifyFrameLayout(fn, plan); err != nil {
 		return nil, err
@@ -656,14 +668,8 @@ func isSingleWordGCPtr(t goir.Type, wordSize int64) bool {
 	return false
 }
 
-// markTypePtrWords marks every word index (relative to frame offset 0, stride
-// wordSize) that holds a GC-scannable pointer inside a value of type t placed
-// at byte offset baseOffset.
-// coroDeferMayRecover reports whether any deferred function invoked by the
-// synthesized $deferUnwind helper could directly call recover(). Per the Go
-// spec, recover() only intercepts a panic when invoked directly inside a
-// deferred function, so inspecting each direct intra-package defer target for
-// OpRecover is strictly sound (indirect or external callees return true).
+// coroDeferMayRecover reports whether any deferred call in deferUnwindSym may
+// directly invoke recover() (indirect or external callees return true).
 func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
 	if pkg == nil || deferUnwindSym == "" {
 		return true
@@ -684,8 +690,11 @@ func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
 				if sym == deferUnwindSym || isKnownNoRecoverDeferSym(sym) {
 					continue
 				}
+				if strings.HasSuffix(sym, ".$deferChain") {
+					return true
+				}
 				callee := pkg.Func(sym)
-				if !callee.Valid() || !callee.IsDefined() || coroFuncHasRecover(callee) {
+				if !callee.Valid() || !callee.IsDefined() || coroFuncHasRecover(callee) || callee.HasFeature(goir.FeatHasDefer) {
 					return true
 				}
 			}
@@ -697,7 +706,7 @@ func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
 func isKnownNoRecoverDeferSym(sym string) bool {
 	if strings.HasPrefix(sym, "runtime.") {
 		switch sym {
-		case "runtime.gorecover", "runtime.ehRecoverDirect",
+		case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
 			"runtime.reflectcall", "runtime.reflectcall$resume",
 			"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
 			"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",

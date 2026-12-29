@@ -15,7 +15,7 @@ var (
 	errCorruptPlan = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 20
+const planCodecVersion uint32 = 21
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a compact, versioned binary representation with a deduplicated string table
@@ -76,6 +76,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 			ff.paramSuspendMask != 0,
 			ff.mayAlloc,
 			ff.paramCount != 0,
+			ff.mayRecover,
 		))
 		if ff.paramSuspendMask != 0 {
 			w.WriteUvarint(ff.paramSuspendMask)
@@ -92,7 +93,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		sf := p.ifaceSlots[k]
 		w.WriteInternedString(k)
 		w.WriteInternedString(sf.monoTarget)
-		w.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic))
+		w.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic, sf.noRecover))
 		if sf.hasBi {
 			w.WriteInternedString(sf.biTargets[0])
 			w.WriteInternedString(sf.biTargets[1])
@@ -212,7 +213,7 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		for range nFuncs {
 			k := r.ReadInternedString()
 			ffFlags := r.ReadUvarint()
-			if r.Err() == nil && ffFlags & ^uint64(0x1ff) != 0 {
+			if r.Err() == nil && ffFlags & ^uint64(0x3ff) != 0 {
 				r.Failf("invalid FuncFacts flags 0x%x", ffFlags)
 			}
 			var psm uint64
@@ -228,6 +229,7 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 				maySuspend:        ffFlags&(1<<1) != 0,
 				maySafepoint:      ffFlags&(1<<2) != 0,
 				mayPanic:          ffFlags&(1<<3) != 0,
+				mayRecover:        ffFlags&(1<<9) != 0,
 				noNormalSafepoint: ffFlags&(1<<4) != 0,
 				baseMaySuspend:    ffFlags&(1<<5) != 0,
 				mayAlloc:          ffFlags&(1<<7) != 0,
@@ -248,12 +250,13 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 			k := r.ReadInternedString()
 			sf := IfaceSlotFacts{monoTarget: r.ReadInternedString()}
 			sfFlags := r.ReadUint8()
-			if r.Err() == nil && sfFlags & ^uint8(0x07) != 0 {
+			if r.Err() == nil && sfFlags & ^uint8(0x0f) != 0 {
 				r.Failf("invalid IfaceSlotFacts flags 0x%x", sfFlags)
 			}
 			sf.hasBi = sfFlags&(1<<0) != 0
 			sf.noSuspend = sfFlags&(1<<1) != 0
 			sf.noPanic = sfFlags&(1<<2) != 0
+			sf.noRecover = sfFlags&(1<<3) != 0
 			if sf.hasBi {
 				sf.biTargets[0] = r.ReadInternedString()
 				sf.biTargets[1] = r.ReadInternedString()

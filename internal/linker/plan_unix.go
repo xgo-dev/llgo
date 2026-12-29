@@ -89,6 +89,9 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 			args = append(args, "-cache_path_lto", cfg.LTOCacheDir)
 		}
+		if cfg.DisableShrinkWrap && cfg.LTOMode != LTOOff {
+			args = append(args, "-mllvm", "-enable-shrink-wrap=false")
+		}
 	} else {
 		if tools.SDKPath != "" {
 			args = append(args, "-isysroot", tools.SDKPath)
@@ -321,6 +324,9 @@ func appendClangLTO(args []string, cfg Config, cacheFlagPrefix string) []string 
 		if optFlag := clangLTOOptFlag(cfg.OptLevel); optFlag != "" {
 			args = append(args, optFlag)
 		}
+	}
+	if cfg.DisableShrinkWrap && cfg.LTOMode != LTOOff && cfg.Target != nil && cfg.Target.IsDarwin() {
+		args = append(args, "-Wl,-mllvm,-enable-shrink-wrap=false")
 	}
 	return args
 }

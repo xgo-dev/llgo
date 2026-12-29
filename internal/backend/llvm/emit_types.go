@@ -245,8 +245,14 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	// Windows x64/ARM64 SEH ABI requires .pdata/.xdata unwind tables on every
 	// defined non-leaf function (including nounwind functions) so RtlVirtualUnwind
 	// can walk through runtime helpers during panic/recover and backtracing.
-	if isDef && e.opts.Target != nil && (e.opts.Target.IsWindows() || (!spec.HasAttr(lir.AttrNoUnwind) && e.opts.Target.UsesDwarfEH())) {
-		attrs = append(attrs, "uwtable(sync)")
+	// Functions carrying AttrUWTableAsync (SetPanicOnFault) emit uwtable(async)
+	// so unwind tables remain accurate at arbitrary faulting instructions.
+	if isDef && e.opts.Target != nil {
+		if (spec.HasAttr(lir.AttrUWTableAsync) || e.opts.AsyncUnwind) && (e.opts.Target.UsesDwarfEH() || e.opts.Target.IsWindows()) {
+			attrs = append(attrs, "uwtable(async)")
+		} else if e.opts.Target.IsWindows() || (!spec.HasAttr(lir.AttrNoUnwind) && e.opts.Target.UsesDwarfEH()) {
+			attrs = append(attrs, "uwtable(sync)")
+		}
 	}
 	if spec.HasAttr(lir.AttrNoReturn) {
 		attrs = append(attrs, "noreturn")
@@ -265,6 +271,9 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	}
 	if spec.HasAttr(lir.AttrPreserveFP) {
 		attrs = append(attrs, `"frame-pointer"="all"`)
+	}
+	if spec.HasAttr(lir.AttrStackRealign) {
+		attrs = append(attrs, `"stackrealign"`)
 	}
 	if spec.HasAttr(lir.AttrNoTailCalls) {
 		attrs = append(attrs, `"disable-tail-calls"="true"`)

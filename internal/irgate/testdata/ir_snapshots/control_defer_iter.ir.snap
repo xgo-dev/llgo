@@ -603,7 +603,7 @@ bb9:
   store ptr %v45, ptr %v57, align 8
   %v59 = getelementptr inbounds i8, ptr %v58, i64 16
   store i32 1, ptr %v59, align 4
-  %v60 = ptrtoint ptr @"main.ShowcaseSelectGo$resume" to i64
+  %v60 = ptrtoint ptr @"main.ShowcaseSelectGo$sb$resume" to i64
   %v61 = getelementptr inbounds i8, ptr %v58, i64 8
   store i64 %v60, ptr %v61, align 8
   %v62 = getelementptr inbounds i8, ptr %v58, i64 20

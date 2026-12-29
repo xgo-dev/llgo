@@ -538,13 +538,16 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 	}
 	prevG, prevGC, prevClosureCtx, prevActive := t.curG, t.gcFrame, t.closureCtx, mp.activeLoop
 	var prevEHPanic, prevEHSlot unsafe.Pointer
+	var prevWrapFence uint64
 	var prevSavedGC *shadowFrame
 	if prevG != nil {
 		prevEHPanic, prevEHSlot = ehSaveAndClear()
+		prevWrapFence = ehWrapSaveFence(mp)
 		prevSavedGC = (*g)(prevG).gcFrame
 		(*g)(prevG).gcFrame = prevGC
 	} else {
 		_, _ = ehSaveAndClear()
+		ehWrapReset(mp)
 	}
 	mp.activeLoop = true
 
@@ -692,8 +695,10 @@ doneChain:
 	if prevG != nil {
 		(*g)(prevG).gcFrame = prevSavedGC
 		t.curG, t.gcFrame, t.closureCtx = prevG, prevGC, prevClosureCtx
+		ehWrapRestoreFence(mp, prevWrapFence)
 		ehRestore(prevEHPanic, prevEHSlot)
 	} else {
+		ehWrapReset(mp)
 		t.curG, t.gcFrame, t.closureCtx = nil, nil, nil
 	}
 	gcSTWCheck()

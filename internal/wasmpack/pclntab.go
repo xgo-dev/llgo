@@ -171,7 +171,16 @@ func StripPclntabSections(module []byte) ([]byte, error) {
 //     call sites paired with WebAssembly `code` and `name` sections.
 //  3. WebAssembly `code` section body spans paired with `name` section function
 //     names when DWARF is absent.
+//
+// BuildPclntabSidecar extracts function, line, and inline metadata from module.
 func BuildPclntabSidecar(module []byte, loadMode string) (*PclntabSidecar, error) {
+	return BuildPclntabSidecarWithOwners(module, loadMode, nil)
+}
+
+// BuildPclntabSidecarWithOwners extracts function, line, and inline metadata
+// from module, honoring both embedded "llgo.coro_owners" custom section pairs
+// and any explicit origOwners overrides when formatting resume symbol names.
+func BuildPclntabSidecarWithOwners(module []byte, loadMode string, origOwners map[string]string) (*PclntabSidecar, error) {
 	load := NormalizePclntabLoadMode(loadMode)
 	info, err := InspectCodeInfo(module)
 	if err != nil {
@@ -211,13 +220,59 @@ func BuildPclntabSidecar(module []byte, loadMode string) (*PclntabSidecar, error
 		AnchorPC:    anchor,
 	}
 
+	mergedOwners := ExtractWasmCoroOwners(module)
+	if len(origOwners) > 0 {
+		if mergedOwners == nil {
+			mergedOwners = make(map[string]string, len(origOwners))
+		}
+		for k, v := range origOwners {
+			mergedOwners[k] = v
+		}
+	}
 	funcNames := ExtractWasmFuncNames(module)
-	entries := extractDWARFPclntabEntries(module, info, funcNames)
+	entries := extractDWARFPclntabEntries(module, info, funcNames, mergedOwners)
 	if len(entries) == 0 {
-		entries = extractCodeAndNameEntries(info, funcNames)
+		entries = extractCodeAndNameEntries(info, funcNames, mergedOwners)
 	}
 	sc.Entries = sortAndDedupPclntabEntries(entries)
 	return sc, nil
+}
+
+// ExtractWasmCoroOwners decodes all NUL-delimited (sym, owner) pairs from
+// every "llgo.coro_owners" custom section in module.
+func ExtractWasmCoroOwners(module []byte) map[string]string {
+	secs, err := ParseSections(module)
+	if err != nil {
+		return nil
+	}
+	var out map[string]string
+	for _, s := range secs {
+		if s.ID != SectionIDCustom || s.Name != CoroOwnersCustomSection {
+			continue
+		}
+		data := s.Content
+		for len(data) > 0 {
+			i := bytes.IndexByte(data, 0)
+			if i < 0 {
+				break
+			}
+			sym := string(data[:i])
+			data = data[i+1:]
+			j := bytes.IndexByte(data, 0)
+			if j < 0 {
+				break
+			}
+			owner := string(data[:j])
+			data = data[j+1:]
+			if sym != "" && owner != "" {
+				if out == nil {
+					out = make(map[string]string)
+				}
+				out[sym] = owner
+			}
+		}
+	}
+	return out
 }
 
 // SetFingerprint re-binds the sidecar's pairing SHA-256 fingerprint to module.

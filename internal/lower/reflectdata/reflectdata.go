@@ -87,6 +87,11 @@ type Options struct {
 	// cannot strip descriptors referenced across packages by guarded
 	// devirtualization ($type.<recv>) while link-time GC still strips dead types.
 	KeepAuthoritativeMethodTypes bool
+	// EmitEHWrap enables symbol-independent runtime.ehEnterWrap/ehLeaveWrap
+	// guards on synthesized rtti.thunk.* and rtti.promoted.* wrappers whose
+	// target may reach recover() (native EH targets only).
+	EmitEHWrap bool
+	MayRecover func(sym string) bool
 	// Types optionally supplies a shared Stage 6 physical type mapper so
 	// reflectdata, staticdata, and lower reuse identical lir.TypeIDs.
 	Types *typelayout.Mapper

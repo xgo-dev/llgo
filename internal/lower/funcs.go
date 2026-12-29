@@ -178,6 +178,7 @@ type funcLowerMeta struct {
 	tlsCalls        []ssa.ValueID
 	stackRanges     []gcshadow.StackRange
 	hasDefer        bool
+	hasEHWrap       bool
 	ehSlot          ssa.ValueID
 	deferDrainBlk   ssa.BlockID
 	deferDrainExPhi ssa.ValueID
@@ -275,6 +276,7 @@ type funcLowerer struct {
 	deferByGoIRVal  map[ssa.ValueID]int
 	deferMask       ssa.ValueID
 	ehSlot          ssa.ValueID
+	ehWrapTok       ssa.ValueID
 	exRootSlot      ssa.ValueID
 	sharedDeferLPad ssa.BlockID
 	unwindDrainBlk  ssa.BlockID
@@ -325,6 +327,9 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	}
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
+	}
+	if fn.IsWrapper() {
+		spec.Attr |= lir.AttrWrapper
 	}
 	if isHugeLoopFreeInit(pl.pkg.PkgPath(), fn) {
 		spec.Attr |= lir.AttrNoInline | lir.AttrOptNone | lir.AttrCold
@@ -384,9 +389,8 @@ func (fl *funcLowerer) run() error {
 		fl.sretParam = fl.lirFn.AddValue(b0, lir.OpParam, fl.tl.ptrT, 0, "sret")
 	}
 	gb0 := fl.goFn.BlockAt(0)
-	fnSym := fl.goFn.Sym()
-	fl.isResumeFn = strings.HasSuffix(fnSym, "$resume")
-	fl.isResumeUnwindFn = strings.HasSuffix(fnSym, "$resumeUnwind")
+	fl.isResumeFn = isCoroResumeFunc(fl.pl.pkg, fl.goFn)
+	fl.isResumeUnwindFn = isCoroResumeUnwindFunc(fl.pl.pkg, fl.goFn)
 	if !fl.isResumeFn && !fl.isResumeUnwindFn {
 		fl.singleBodyFrameGo = detectSingleBodyFrameLoadGo(fl.pl.pkg, fl.goFn)
 	}
@@ -434,6 +438,7 @@ func (fl *funcLowerer) run() error {
 		zero64 := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.i64T, 0, "")
 		_ = fl.lirFn.AddValue(b0, lir.OpStore, fl.tl.voidT, fl.tl.i64Align, "", fl.deferMask, zero64)
 	}
+	fl.emitEHWrapEnter(b0)
 
 	// 3. Lower reachable blocks in reverse postorder (RPO) so every dominating
 	// definition is lowered into fl.valMap before any dominated use. Unreachable
@@ -505,6 +510,7 @@ func (fl *funcLowerer) run() error {
 		}
 		fl.lirFn.SetValueArgs(pp.lirPhi, args...)
 	}
+	fl.emitEHWrapLeaves()
 
 	fl.populateFuncDebugMeta()
 	return nil
@@ -646,33 +652,6 @@ func (fl *funcLowerer) resolveArgs(v goir.Value) []ssa.ValueID {
 		out[i] = fl.getVal(v.ArgID(i))
 	}
 	return out
-}
-
-func (fl *funcLowerer) coerceToWord(goVal goir.Value, lirVal ssa.ValueID) ssa.ValueID {
-	k := goVal.Type().Kind()
-	sw := intBitWidth(k, fl.tl.wordSize)
-	dw := fl.tl.wordSize * 8
-	if sw == dw {
-		return lirVal
-	}
-	if sw < dw {
-		if isSignedIntKind(k) {
-			return fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, fl.tl.wordT, 0, "", lirVal)
-		}
-		return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.wordT, 0, "", lirVal)
-	}
-	return fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", lirVal)
-}
-
-func (fl *funcLowerer) coerceToI64(goVal goir.Value, lirVal ssa.ValueID, signed bool) ssa.ValueID {
-	sw := intBitWidth(goVal.Type().Kind(), fl.tl.wordSize)
-	if sw == 64 {
-		return lirVal
-	}
-	if signed {
-		return fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, fl.tl.i64T, 0, "", lirVal)
-	}
-	return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.i64T, 0, "", lirVal)
 }
 
 func (fl *funcLowerer) recordOutgoingEdges(gb goir.Block) []ssa.BlockID {

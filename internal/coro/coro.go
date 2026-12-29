@@ -85,16 +85,18 @@ const (
 	//   bit 0:    FrameHeaderFlagCFrame   - eligible for small cframe pool
 	//   bit 1:    FrameHeaderFlagHasDefer - $resume registers $resumeUnwind defer
 	//   bit 2:    FrameHeaderFlagCursorOK - eligible for O(1) activeFrame cursor (retSize <= 64B)
-	//   bit 3:    FrameHeaderFlagLeaf     - runtime leaf suspend frame
+	//   bit 3:    FrameHeaderFlagLeaf        - runtime leaf suspend frame
+	//   bit 12:   FrameHeaderFlagDeferUnwind - $deferUnwind / .$deferChain frame
 	//   bits 16..31: return payload byte size (0..65535) for completion/zero-recover handoff.
-	FrameHeaderFlagCFrame   uint32 = 1 << 0
-	FrameHeaderFlagHasDefer uint32 = 1 << 1
-	FrameHeaderFlagCursorOK uint32 = 1 << 2
-	FrameHeaderFlagLeaf     uint32 = 1 << 3
-	FrameHeaderRetSizeShift        = 16
-	FrameHeaderRetSizeMask  uint32 = 0xFFFF << FrameHeaderRetSizeShift
-	CoroCursorMaxRetBytes   int64  = 64
-	CoroMaxEncodedRetBytes  int64  = goir.CoroMaxEncodedRetBytes
+	FrameHeaderFlagCFrame      uint32 = 1 << 0
+	FrameHeaderFlagHasDefer    uint32 = 1 << 1
+	FrameHeaderFlagCursorOK    uint32 = 1 << 2
+	FrameHeaderFlagLeaf        uint32 = 1 << 3
+	FrameHeaderFlagDeferUnwind uint32 = 1 << 12
+	FrameHeaderRetSizeShift           = 16
+	FrameHeaderRetSizeMask     uint32 = 0xFFFF << FrameHeaderRetSizeShift
+	CoroCursorMaxRetBytes      int64  = 64
+	CoroMaxEncodedRetBytes     int64  = goir.CoroMaxEncodedRetBytes
 
 	// DefaultSmallBodyThreshold is the maximum number of post-suspend non-plumbing
 	// instructions allowed for an acyclic pkg.F$resume to be classified as
@@ -106,8 +108,11 @@ const (
 	DefaultMaxInterferenceValues = 512
 
 	// ResumeSymSuffix is appended to a suspending function symbol to name its
-	// package-private resume function.
-	ResumeSymSuffix = "$resume"
+	// package-private resume function. SingleBodyResumeSymSuffix names a
+	// single-body resume trampoline so PCLN and unstripped -pclntab=none Callers
+	// distinguish trampolines from recursive dual-body $resume continuations.
+	ResumeSymSuffix           = "$resume"
+	SingleBodyResumeSymSuffix = "$sb$resume"
 
 	// DeferUnwindSymSuffix and ResumeUnwindSymSuffix name the package-private
 	// unwind-drain helpers synthesized when a suspending function has defers.
@@ -115,8 +120,10 @@ const (
 	ResumeUnwindSymSuffix = "$resumeUnwind"
 
 	// Canonical runtime symbols referenced by Stage 5 lowered GoIR.
-	SymRuntimeTLSPtr        = "runtime.tlsPtr"
-	SymRuntimeCoroFreeFrame = "runtime.coroFreeFrame"
+	SymRuntimeTLSPtr                     = "runtime.tlsPtr"
+	SymRuntimeCoroFreeFrame              = "runtime.coroFreeFrame"
+	SymRuntimeFreeCoroChain              = "runtime.rtFreeCoroChain"
+	SymRuntimeEHSupersedePanicDeferChild = "runtime.ehSupersedePanicDeferChild"
 )
 
 // Options configures Stage 5 concurrency lowering.
@@ -167,15 +174,16 @@ func (s *FrameSlot) HasPointers() bool { return s.hasPtr }
 //
 // PtrBitmap indexes words of size ABI.WordSize, with bit 0 always set for Child @0.
 type FrameLayout struct {
-	ABI         gc.CoroFrameABI
-	HeaderBytes int64 // Matches ABI.HeaderSize (16B when WordSize=4, 24B when WordSize=8)
-	Size        int64
-	Align       int64
-	PtrData     int64  // Prefix byte length containing GC pointers (includes Child ptr @0)
-	PtrBitmap   []byte // Exact GC pointer bitmap (1 bit per ABI.WordSize word; bit 0 = Child)
-	useCFrame   bool
-	Slots       []FrameSlot
-	Sites       []SuspendSite
+	ABI          gc.CoroFrameABI
+	HeaderBytes  int64 // Matches ABI.HeaderSize (16B when WordSize=4, 24B when WordSize=8)
+	Size         int64
+	Align        int64
+	PtrData      int64  // Prefix byte length containing GC pointers (includes Child ptr @0)
+	PtrBitmap    []byte // Exact GC pointer bitmap (1 bit per ABI.WordSize word; bit 0 = Child)
+	useCFrame    bool
+	isSingleBody bool
+	Slots        []FrameSlot
+	Sites        []SuspendSite
 
 	resumeSym          string
 	frameTypeID        goir.TypeID
@@ -254,6 +262,9 @@ func (fl *FrameLayout) PtrSlots() []FrameSlot {
 // ResumeSym returns the package-private symbol name of the lowered resume function.
 func (fl *FrameLayout) ResumeSym() string { return fl.resumeSym }
 
+// IsSingleBody reports whether this function uses single-body lowering.
+func (fl *FrameLayout) IsSingleBody() bool { return fl.isSingleBody }
+
 // FrameTypeID returns the GoIR struct TypeID generated for this frame inside the lowered Package.
 func (fl *FrameLayout) FrameTypeID() goir.TypeID { return fl.frameTypeID }
 
@@ -292,6 +303,7 @@ func (fl *FrameLayout) toGoIRMeta(origSym string) goir.CoroFrameMeta {
 		PtrBitmap:          fl.PtrBitmap,
 		ResultSlotOffsets:  fl.resultSlotOffsets,
 		UseCFrame:          fl.useCFrame,
+		IsSingleBody:       fl.isSingleBody,
 		ResumeCold:         fl.ResumeCold(),
 		ResumeMinSize:      fl.ResumeMinSize(),
 		HasLoopSuspend:     fl.HasLoopSuspend(),

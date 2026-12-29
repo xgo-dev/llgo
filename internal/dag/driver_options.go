@@ -16,6 +16,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/internal/cover"
+	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/pgo"
@@ -599,4 +600,18 @@ func instrumentBuildGraphForCover(
 		}
 	}
 	return nil
+}
+
+// ResolveDefaultCRTMode resolves the executable CRT mode default for spec via linker.ResolveCRTMode.
+func ResolveDefaultCRTMode(spec *target.Spec, sdkPath string) string {
+	if spec == nil {
+		return linker.CRTAuto.String()
+	}
+	if sdkPath = strings.TrimSpace(sdkPath); sdkPath == "" && spec.IsWasm() {
+		sdkPath = strings.TrimSpace(os.Getenv("SYSROOT"))
+	}
+	if m, err := linker.ResolveCRTMode(linker.Config{Target: spec, Tools: &toolchain.NativeToolchain{SDKPath: sdkPath}, BuildMode: linker.BuildModeExe}); err == nil {
+		return m.String()
+	}
+	return linker.CRTAuto.String()
 }

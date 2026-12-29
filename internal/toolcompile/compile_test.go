@@ -545,14 +545,23 @@ func TestToolCompileCyclesLocalDirTypeLimitsAndCacheKey(t *testing.T) {
 		t.Fatalf("DAG type size check took too long (%v), missing memoization", time.Since(start))
 	}
 
-	// 4. Valid //go:uintptrkeepalive forms (bodyless, uintptrescapes, detached, nosplit).
+	// 4. Valid //go:uintptrkeepalive forms (bodyless, uintptrescapes, nosplit,
+	// including across blank lines) and invalid blank-line binding without nosplit.
 	kaFile := filepath.Join(root, "keepalive.go")
-	kaSrc := "package p\n//go:uintptrkeepalive\nfunc extKA(uintptr)\n//go:uintptrkeepalive\n//go:uintptrescapes\nfunc escKA(uintptr) {}\n//go:uintptrkeepalive\n\nfunc detKA(uintptr) {}\n//go:uintptrkeepalive\n//go:nosplit\nfunc nsKA(uintptr) {}\n"
+	kaSrc := "package p\n//go:uintptrkeepalive\nfunc extKA(uintptr)\n//go:uintptrkeepalive\n//go:uintptrescapes\nfunc escKA(uintptr) {}\n//go:uintptrkeepalive\n\n//go:nosplit\nfunc blankNSKA(uintptr) {}\n//go:uintptrkeepalive\n//go:nosplit\nfunc nsKA(uintptr) {}\n"
 	if err := os.WriteFile(kaFile, []byte(kaSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if res, err = Compile(context.Background(), Options{Dir: root, Files: []string{kaFile}, Std: true, CacheDir: cacheDir}); err != nil || res.Failed {
 		t.Fatalf("expected valid uintptrkeepalive cases to pass, got res=%+v err=%v", res, err)
+	}
+	kaBadFile := filepath.Join(root, "keepalive_bad.go")
+	kaBadSrc := "package p\n//go:uintptrkeepalive\n\nfunc detKA(uintptr) {}\n"
+	if err := os.WriteFile(kaBadFile, []byte(kaBadSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err = Compile(context.Background(), Options{Dir: root, Files: []string{kaBadFile}, Std: true, CacheDir: cacheDir}); err != nil || !res.Failed || !strings.Contains(joinDiagMessages(res.Diagnostics), "go:uintptrkeepalive requires go:nosplit") {
+		t.Fatalf("expected blank-line uintptrkeepalive without nosplit to fail, got res=%+v err=%v", res, err)
 	}
 
 	// 5. Cache hardening (symlink rejection + 0700) and cache-key separation.
