@@ -26,6 +26,7 @@ type rtReflectSigInfo struct {
 	isMethod      bool
 	nativeC       bool
 	sigParsed     bool
+	directRegOnly bool
 	argIntWords   int
 	argFloatWords int
 	retIntWords   int
@@ -52,7 +53,7 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 	if stackArgsSize > stackRetOffset {
 		stackRetBytes = stackArgsSize - stackRetOffset
 	}
-	info := rtParseReflectSig(stackArgsType)
+	info := rtReflectSigLookup(stackArgsType)
 	shape := rtChooseReflectRetShape(info, stackRetBytes, regArgs)
 
 	prevCtx := gTLS.closureCtx
@@ -69,7 +70,51 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 		}
 		rtReflectCallNativeC(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, nativeRetKind)
 	} else {
-		rtReflectCallDispatch(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape)
+		if GOARCH == "arm64" && info.directRegOnly && shape == rtRetShapeDefault &&
+			stackArgsSize == 0 && stackRetOffset == 0 &&
+			info.argIntWords <= 8 && info.argFloatWords <= 8 {
+			ir := (*[8]uintptr)(unsafe.Pointer(&regArgs.Ints))
+			fr := (*[8]uint64)(unsafe.Pointer(&regArgs.Floats))
+			var f func(
+				uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
+				float64, float64, float64, float64, float64, float64, float64, float64,
+			) (uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, r3, rf0, rf1, rf2, rf3 := f(
+				ir[0], ir[1], ir[2], ir[3], ir[4], ir[5], ir[6], ir[7],
+				rtReflectBitsToFloat64(fr[0]), rtReflectBitsToFloat64(fr[1]),
+				rtReflectBitsToFloat64(fr[2]), rtReflectBitsToFloat64(fr[3]),
+				rtReflectBitsToFloat64(fr[4]), rtReflectBitsToFloat64(fr[5]),
+				rtReflectBitsToFloat64(fr[6]), rtReflectBitsToFloat64(fr[7]),
+			)
+			ir[0], ir[1], ir[2], ir[3] = r0, r1, r2, r3
+			fr[0] = rtReflectFloat64ToBits(rf0)
+			fr[1] = rtReflectFloat64ToBits(rf1)
+			fr[2] = rtReflectFloat64ToBits(rf2)
+			fr[3] = rtReflectFloat64ToBits(rf3)
+		} else if GOARCH == "amd64" && GOOS != "windows" && info.directRegOnly && shape == rtRetShapeDefault &&
+			stackArgsSize == 0 && stackRetOffset == 0 &&
+			info.argIntWords <= 6 && info.argFloatWords <= 8 {
+			ir := (*[6]uintptr)(unsafe.Pointer(&regArgs.Ints))
+			fr := (*[8]uint64)(unsafe.Pointer(&regArgs.Floats))
+			var f func(
+				uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
+				float64, float64, float64, float64, float64, float64, float64, float64,
+			) (uintptr, uintptr, uintptr, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1 := f(
+				ir[0], ir[1], ir[2], ir[3], ir[4], ir[5],
+				rtReflectBitsToFloat64(fr[0]), rtReflectBitsToFloat64(fr[1]),
+				rtReflectBitsToFloat64(fr[2]), rtReflectBitsToFloat64(fr[3]),
+				rtReflectBitsToFloat64(fr[4]), rtReflectBitsToFloat64(fr[5]),
+				rtReflectBitsToFloat64(fr[6]), rtReflectBitsToFloat64(fr[7]),
+			)
+			ir[0], ir[1], ir[2] = r0, r1, r2
+			fr[0] = rtReflectFloat64ToBits(rf0)
+			fr[1] = rtReflectFloat64ToBits(rf1)
+		} else {
+			rtReflectCallDispatch(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape)
+		}
 		gTLS.closureCtx = prevCtx
 	}
 
@@ -83,81 +128,6 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 			regArgs.Ptrs[i] = nil
 		}
 	}
-}
-
-func rtReflectHasPtrBitFrom(bm abi.IntArgRegBitmap, start int) bool {
-	for i := start; i < abi.IntArgRegs; i++ {
-		if bm.Get(i) {
-			return true
-		}
-	}
-	return false
-}
-
-func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArgs *abi.RegArgs) uint8 {
-	if stackRetBytes > 64 || (info.retKnown && info.retTotalBytes > 64) {
-		return rtRetShapeSRet
-	}
-	if GOARCH == "amd64" {
-		if info.retKnown {
-			if info.retIntWords > 8 || info.retFloatWords > 8 {
-				return rtRetShapeSRet
-			}
-			if info.retIntWords > 3 || info.retFloatWords > 4 {
-				if info.retFloatWords == 0 {
-					return rtRetShapeInt8
-				}
-				if info.retIntWords == 0 {
-					return rtRetShapeFloat8
-				}
-				return rtRetShapeSRet
-			}
-			switch info.retFloatWords {
-			case 3:
-				return rtRetShapeFloat3
-			case 4:
-				return rtRetShapeFloat4
-			default:
-				return rtRetShapeDefault
-			}
-		}
-		if stackRetBytes > 24 {
-			return rtRetShapeInt8
-		}
-		if info.retIntWords >= 4 || rtReflectHasPtrBitFrom(regArgs.ReturnIsPtr, 3) {
-			return rtRetShapeInt8
-		}
-		if info.retFloatWords > 2 {
-			if info.retIntWords == 0 {
-				switch info.retFloatWords {
-				case 3:
-					return rtRetShapeFloat3
-				case 4:
-					return rtRetShapeFloat4
-				default:
-					return rtRetShapeFloat8
-				}
-			}
-			return rtRetShapeSRet
-		}
-		return rtRetShapeDefault
-	}
-	if GOARCH == "arm64" {
-		if info.retKnown && (info.retIntWords > 8 || info.retFloatWords > 8) {
-			return rtRetShapeSRet
-		}
-		if stackRetBytes > 32 && info.retFloatWords == 0 {
-			return rtRetShapeInt8
-		}
-		if info.retFloatWords == 0 && (info.retIntWords > 4 || rtReflectHasPtrBitFrom(regArgs.ReturnIsPtr, 4)) {
-			return rtRetShapeInt8
-		}
-		if info.retIntWords == 0 && info.retFloatWords > 4 {
-			return rtRetShapeFloat8
-		}
-		return rtRetShapeDefault
-	}
-	return rtRetShapeDefault
 }
 
 func rtReflectLoadStackWords(stackArgs unsafe.Pointer, nBytes uint32, dst *[16]uintptr) {

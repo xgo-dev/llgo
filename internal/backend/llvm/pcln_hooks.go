@@ -130,13 +130,22 @@ func (e *emitter) emitPCLNBoundsOverrideBody(fs *funcState) bool {
 		default:
 			return false
 		}
-		e.out.WriteString("entry:\n  ret ")
+		// Hide the zero-sized section-boundary symbol behind a zero-cost
+		// inline-asm optimization barrier so IPSCCP/GlobalOpt/ObjectSize/LTO
+		// cannot propagate a 0-byte [0 x i8] constant object bound into
+		// same-module callers (e.g. ehPCLNFindEntryNoAlloc on Win64 COFF) and
+		// treat the [rtPCLNStart(), rtPCLNEnd()) scan loop as UB.
+		e.out.WriteString("entry:\n  %0 = call ")
+		e.out.WriteString(intTy)
+		e.out.WriteString(" asm sideeffect \"\", \"=r,0\"(")
 		e.out.WriteString(intTy)
 		e.out.WriteString(" ptrtoint (ptr ")
 		e.out.WriteString(quoteSym(targetSym))
 		e.out.WriteString(" to ")
 		e.out.WriteString(intTy)
-		e.out.WriteString(")\n")
+		e.out.WriteString(")) nounwind\n  ret ")
+		e.out.WriteString(intTy)
+		e.out.WriteString(" %0\n")
 		return true
 
 	case "runtime.rtPCLNExternalEnabled":

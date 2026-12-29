@@ -17,6 +17,7 @@ const (
 	IntrinsicARM64
 	IntrinsicNativeAtomic
 	IntrinsicNativeAtomic64
+	IntrinsicNativeAtomicPtr
 	IntrinsicNativeProcPause
 	IntrinsicLinux64
 	IntrinsicLinuxAMD64
@@ -40,6 +41,11 @@ var intrinsicTable = map[string]IntrinsicKind{
 	"math/bits.LeadingZeros32":             IntrinsicPortable,
 	"math/bits.LeadingZeros16":             IntrinsicPortable,
 	"math/bits.LeadingZeros8":              IntrinsicPortable,
+	"math/bits.Len":                        IntrinsicPortable,
+	"math/bits.Len64":                      IntrinsicPortable,
+	"math/bits.Len32":                      IntrinsicPortable,
+	"math/bits.Len16":                      IntrinsicPortable,
+	"math/bits.Len8":                       IntrinsicPortable,
 	"math/bits.OnesCount":                  IntrinsicPortable,
 	"math/bits.OnesCount64":                IntrinsicPortable,
 	"math/bits.OnesCount32":                IntrinsicPortable,
@@ -62,6 +68,12 @@ var intrinsicTable = map[string]IntrinsicKind{
 	"math/bits.Mul":                        IntrinsicPortable,
 	"math/bits.Mul64":                      IntrinsicPortable,
 	"math/bits.Mul32":                      IntrinsicPortable,
+	"math/bits.Add":                        IntrinsicPortable,
+	"math/bits.Add64":                      IntrinsicPortable,
+	"math/bits.Add32":                      IntrinsicPortable,
+	"math/bits.Sub":                        IntrinsicPortable,
+	"math/bits.Sub64":                      IntrinsicPortable,
+	"math/bits.Sub32":                      IntrinsicPortable,
 	"internal/runtime/sys.TrailingZeros64": IntrinsicPortable,
 	"internal/runtime/sys.TrailingZeros32": IntrinsicPortable,
 	"internal/runtime/sys.TrailingZeros8":  IntrinsicPortable,
@@ -180,6 +192,10 @@ var intrinsicTable = map[string]IntrinsicKind{
 	"sync/atomic.CompareAndSwapUintptr":       IntrinsicNativeAtomic,
 	"internal/runtime/atomic.Casuintptr":      IntrinsicNativeAtomic,
 
+	// Read-only pointer atomic loads (no write barrier required; gated on PtrSize == WordSize).
+	"sync/atomic.LoadPointer":       IntrinsicNativeAtomicPtr,
+	"internal/runtime/atomic.Loadp": IntrinsicNativeAtomicPtr,
+
 	// Linux inline-asm syscall/signal trampolines.
 	"runtime.linuxCloneThread":  IntrinsicLinux64,
 	"runtime.linuxSigreturnPtr": IntrinsicLinuxAMD64,
@@ -253,6 +269,8 @@ func HasHardwareIntrinsic(sym string, spec *target.Spec) bool {
 		return spec == nil || !spec.IsFreestanding()
 	case IntrinsicNativeAtomic64:
 		return spec == nil || (!spec.IsFreestanding() && isWordSize64(spec))
+	case IntrinsicNativeAtomicPtr:
+		return spec == nil || (!spec.IsFreestanding() && spec.PtrSize() == spec.WordSize())
 	case IntrinsicNativeProcPause:
 		if spec == nil {
 			return true

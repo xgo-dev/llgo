@@ -26,6 +26,7 @@ func netpollClose(fd uintptr) int32 {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func netpollArm(pd *pollDesc, mode int) {
 	_, _ = pd, mode
 }

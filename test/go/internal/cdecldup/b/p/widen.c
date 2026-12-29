@@ -1,3 +1,5 @@
+//go:build llgo && cgo
+
 #include <stdint.h>
 
 int32_t llgo_test_widen_s8(signed char x) {

@@ -22,23 +22,23 @@ func isGenericInstSym(sym string) bool {
 }
 
 type pkgLowerer struct {
-	pkg                 *goir.Package
-	cgu                 *lir.CGU
-	facts               *ipa.ProgramFacts
-	opts                Options
-	tl                  *typeLowerer
-	seenGlobals         map[string]bool
-	seenFuncs           map[string]bool
-	strLitSyms          map[string]string
-	funcValSyms         map[string]string
-	trampolineSyms      map[string]string
-	pendingTrampolines  []pendingCCallbackTrampoline
-	srcFileMap          map[uint32]uint32
-	debugTypeMap        map[goir.TypeID]lir.DebugTypeID
-	synthDebugTypes     map[string]lir.DebugTypeID
-	mayRecover          map[string]bool
-	cfenceSiteCount     int
-	needEnsureCoroFrame bool
+	pkg                      *goir.Package
+	cgu                      *lir.CGU
+	facts                    *ipa.ProgramFacts
+	opts                     Options
+	tl                       *typeLowerer
+	seenGlobals              map[string]bool
+	seenFuncs                map[string]bool
+	strLitSyms, constBoxSyms map[string]string
+	funcValSyms              map[string]string
+	trampolineSyms           map[string]string
+	pendingTrampolines       []pendingCCallbackTrampoline
+	srcFileMap               map[uint32]uint32
+	debugTypeMap             map[goir.TypeID]lir.DebugTypeID
+	synthDebugTypes          map[string]lir.DebugTypeID
+	mayRecover               map[string]bool
+	cfenceSiteCount          int
+	needEnsureCoroFrame      bool
 }
 
 func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opts Options, tl *typeLowerer) *pkgLowerer {
@@ -327,6 +327,9 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	}
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
+		if fn.IsDefined() && !fn.IsWrapper() && pl.pkg.PkgPath() != "runtime" {
+			spec.Attr |= lir.AttrNoTailCalls
+		}
 	}
 	if fn.IsWrapper() {
 		spec.Attr |= lir.AttrWrapper

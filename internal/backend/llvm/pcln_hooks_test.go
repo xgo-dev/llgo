@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"debug/elf"
 	"debug/macho"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -362,5 +365,300 @@ func TestPCLNNoOutlinePreservesInlinedColdCalls(t *testing.T) {
 			t.Fatalf("dbg=%v: __llgo_pcln_data missing inlined nilPanicker callee", dbgInfo)
 		}
 		_ = mf.Close()
+	}
+}
+
+// TestPCLNBoundsBarrierPreservesCOFFScanLoopAtO2 verifies that rtPCLNStart and
+// rtPCLNEnd hide their zero-sized section boundary globals behind a zero-cost
+// inline-asm optimization barrier so LLVM -O2 IPSCCP/GlobalOpt cannot fold
+// same-module [rtPCLNStart(), rtPCLNEnd()) scans to UB/nil (especially on
+// Windows amd64 COFF where @__llgo_pcln_a/@__llgo_pcln_z are internal constant
+// [0 x i8] zeroinitializer globals) while keeping lld-link /OPT:REF /OPT:ICF
+// section merging valid.
+func TestPCLNBoundsBarrierPreservesCOFFScanLoopAtO2(t *testing.T) {
+	for _, tc := range []struct {
+		goos, goarch string
+		wantInt      string
+	}{
+		{"darwin", "arm64", "i64"},
+		{"linux", "amd64", "i64"},
+		{"linux", "386", "i32"},
+		{"windows", "amd64", "i64"},
+		{"windows", "arm64", "i64"},
+	} {
+		spec, err := target.Resolve(tc.goos, tc.goarch, "")
+		if err != nil {
+			t.Fatalf("target.Resolve(%s/%s): %v", tc.goos, tc.goarch, err)
+		}
+		cgu := lir.NewCGU("runtime", spec.PtrSize())
+		tyWord := cgu.AddType(lir.PhysI64, 8, 8)
+		if spec.PtrSize() == 4 {
+			tyWord = cgu.AddType(lir.PhysI32, 4, 4)
+		}
+		for _, sym := range []string{"runtime.rtPCLNStart", "runtime.rtPCLNEnd"} {
+			fn := cgu.AddFunc(lir.FuncSpec{
+				Sym:     sym,
+				Linkage: lir.LinkExternal,
+				Attr:    lir.AttrNoInline,
+				Sig:     lir.FuncSig{CallConv: lir.CCGo, Results: []lir.TypeID{tyWord}},
+			})
+			b := fn.NewBlock()
+			z := b.AddValue(lir.OpConstInt, tyWord, 0, "")
+			b.Set(lir.BlockRet, []lir.ValueID{z.ID}, nil)
+		}
+		ir, err := EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2, PCLNMode: backend.PCLNEmbedded})
+		if err != nil {
+			t.Fatalf("EmitIR(%s/%s): %v", tc.goos, tc.goarch, err)
+		}
+		wantAsm := `call ` + tc.wantInt + ` asm sideeffect "", "=r,0"(` + tc.wantInt + ` ptrtoint`
+		if cnt := strings.Count(ir, wantAsm); cnt != 2 {
+			t.Fatalf("%s/%s: inline-asm barrier count = %d, want 2:\n%s", tc.goos, tc.goarch, cnt, ir)
+		}
+	}
+
+	be, err := New(Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+	if be.ClangPath() == "" {
+		t.Skip("clang not available")
+	}
+
+	winSpec, err := target.Resolve("windows", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(windows/amd64): %v", err)
+	}
+	cgu := lir.NewCGU("runtime", 8)
+	tyI64 := cgu.AddType(lir.PhysI64, 8, 8)
+	tyPtr := cgu.AddType(lir.PhysPtr, 8, 8)
+	tyI1 := cgu.AddType(lir.PhysI1, 1, 1)
+
+	for _, sym := range []string{"runtime.rtPCLNStart", "runtime.rtPCLNEnd"} {
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     sym,
+			Linkage: lir.LinkExternal,
+			Attr:    lir.AttrNoInline,
+			Sig:     lir.FuncSig{CallConv: lir.CCGo, Results: []lir.TypeID{tyI64}},
+		})
+		b := fn.NewBlock()
+		z := b.AddValue(lir.OpConstInt, tyI64, 0, "")
+		b.Set(lir.BlockRet, []lir.ValueID{z.ID}, nil)
+	}
+
+	// Same-module scanner: for p := rtPCLNStart(); p+24 <= rtPCLNEnd(); p += 24 { if *(*uint64)(p) == key { return p } }
+	scan := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.scanPCLNBoundsProbe",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{CallConv: lir.CCGo, Params: []lir.ParamSpec{{TypeID: tyI64}}, Results: []lir.TypeID{tyI64}},
+	})
+	bEntry := scan.NewBlock()
+	bHead := scan.NewBlock()
+	bBody := scan.NewBlock()
+	bNext := scan.NewBlock()
+	bRet := scan.NewBlock()
+	bHit := scan.NewBlock()
+
+	key := bEntry.AddValue(lir.OpParam, tyI64, 0, "")
+	startV := bEntry.AddValue(lir.OpCall, tyI64, 0, "runtime.rtPCLNStart")
+	endV := bEntry.AddValue(lir.OpCall, tyI64, 0, "runtime.rtPCLNEnd")
+	c24 := bEntry.AddValue(lir.OpConstInt, tyI64, 24, "")
+	c0 := bEntry.AddValue(lir.OpConstInt, tyI64, 0, "")
+	bEntry.Set(lir.BlockPlain, nil, []lir.BlockID{bHead.BlockID()})
+
+	pPhi := bHead.AddValue(lir.OpPhi, tyI64, 0, "")
+	pEnd := bHead.AddValue(lir.OpIAdd, tyI64, 0, "", pPhi.ID, c24.ID)
+	cond := bHead.AddValue(lir.OpICmp, tyI1, lir.ICmpULE, "", pEnd.ID, endV.ID)
+	bHead.Set(lir.BlockIf, []lir.ValueID{cond.ID}, []lir.BlockID{bBody.BlockID(), bRet.BlockID()})
+
+	ptrV := bBody.AddValue(lir.OpIntToPtr, tyPtr, 0, "", pPhi.ID)
+	valV := bBody.AddValue(lir.OpLoad, tyI64, 0, "", ptrV.ID)
+	eqV := bBody.AddValue(lir.OpICmp, tyI1, lir.ICmpEQ, "", valV.ID, key.ID)
+	bBody.Set(lir.BlockIf, []lir.ValueID{eqV.ID}, []lir.BlockID{bHit.BlockID(), bNext.BlockID()})
+
+	bNext.Set(lir.BlockPlain, nil, []lir.BlockID{bHead.BlockID()})
+	pPhi.SetArgs(startV.ID, pEnd.ID)
+
+	bHit.Set(lir.BlockRet, []lir.ValueID{pPhi.ID}, nil)
+	bRet.Set(lir.BlockRet, []lir.ValueID{c0.ID}, nil)
+
+	ir, err := EmitIR(cgu, backend.Options{Target: winSpec, OptLevel: backend.OptO2, PCLNMode: backend.PCLNEmbedded})
+	if err != nil {
+		t.Fatalf("EmitIR(win64): %v", err)
+	}
+	tmpDir := t.TempDir()
+	llPath := filepath.Join(tmpDir, "scan.ll")
+	if err := os.WriteFile(llPath, []byte(ir), 0644); err != nil {
+		t.Fatal(err)
+	}
+	asmPath := filepath.Join(tmpDir, "scan.s")
+	cmd := exec.Command(be.ClangPath(), "-x", "ir", "-S", "-O2", "--target=x86_64-pc-windows-msvc", llPath, "-o", asmPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if strings.Contains(string(out), "No available targets") {
+			t.Skipf("clang lacks x86_64-pc-windows-msvc target: %s", string(out))
+		}
+		t.Fatalf("clang -S -O2 win64 failed: %v\n%s", err, string(out))
+	}
+	asmBytes, err := os.ReadFile(asmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asmText := string(asmBytes)
+	scanStart := strings.Index(asmText, "runtime.scanPCLNBoundsProbe:")
+	if scanStart < 0 {
+		t.Fatalf("missing runtime.scanPCLNBoundsProbe in win64 asm:\n%s", asmText)
+	}
+	scanAsm := asmText[scanStart:]
+	for _, want := range []string{"runtime.rtPCLNStart", "runtime.rtPCLNEnd", "cmpq"} {
+		if !strings.Contains(scanAsm, want) {
+			t.Fatalf("win64 -O2 scanPCLNBoundsProbe lost %q (IPSCCP folded 0-byte section bound?):\n%s", want, scanAsm)
+		}
+	}
+
+	lldLink, err := exec.LookPath("lld-link")
+	if err != nil {
+		return
+	}
+	objPath := filepath.Join(tmpDir, "scan.obj")
+	if out, err := exec.Command(be.ClangPath(), "-x", "ir", "-c", "-O2", "--target=x86_64-pc-windows-msvc", llPath, "-o", objPath).CombinedOutput(); err != nil {
+		t.Fatalf("clang -c -O2 win64 failed: %v\n%s", err, string(out))
+	}
+	// Provide a sibling read-only .llgo_pcln$m entry and entry point to verify
+	// lld-link /OPT:REF /OPT:ICF merges .llgo_pcln$a/$m/$z cleanly.
+	midLL := `target triple = "x86_64-pc-windows-msvc"
+@entry_m = internal constant [3 x i64] [i64 42, i64 16, i64 0], section ".llgo_pcln$m", align 8
+@llvm.used = appending global [1 x ptr] [ptr @entry_m], section "llvm.metadata"
+declare i64 @"runtime.scanPCLNBoundsProbe"(i64)
+define i32 @mainCRTStartup() {
+  %r = call i64 @"runtime.scanPCLNBoundsProbe"(i64 42)
+  %t = trunc i64 %r to i32
+  ret i32 %t
+}
+`
+	midLLPath := filepath.Join(tmpDir, "mid.ll")
+	midObjPath := filepath.Join(tmpDir, "mid.obj")
+	if err := os.WriteFile(midLLPath, []byte(midLL), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(be.ClangPath(), "-x", "ir", "-c", "-O2", "--target=x86_64-pc-windows-msvc", midLLPath, "-o", midObjPath).CombinedOutput(); err != nil {
+		t.Fatalf("clang -c mid.ll failed: %v\n%s", err, string(out))
+	}
+	for i, optFlag := range []string{"/OPT:REF,ICF", "/OPT:REF,NOICF"} {
+		exePath := filepath.Join(tmpDir, "probe_"+string(rune('0'+i))+".exe")
+		linkOut, err := exec.Command(lldLink, "/ENTRY:mainCRTStartup", "/SUBSYSTEM:CONSOLE", "/NODEFAULTLIB", optFlag, "/OUT:"+exePath, objPath, midObjPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("lld-link %s failed on COFF .llgo_pcln$a/$m/$z: %v\n%s", optFlag, err, string(linkOut))
+		}
+	}
+}
+
+// TestPCLNNoMergePreservesDistinctPanicCallLocationsAtOs verifies that debug
+// and line-table IR attaches LLVM's `nomerge` attribute to runtime panic/trap
+// and stack-introspection call sites so SimplifyCFG/BranchFolding under -Os/-O2
+// cannot merge two distinct panic branches into a single call with a line-0
+// merged debug location (regression guard for GOROOT fixedbugs/issue5856.go).
+func TestPCLNNoMergePreservesDistinctPanicCallLocationsAtOs(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	cgu := lir.NewCGU("example.com/nomerge", 8)
+	tyI1 := cgu.AddType(lir.PhysI1, 1, 1)
+	tyPtr := cgu.AddType(lir.PhysPtr, 8, 8)
+	tyVoid := cgu.AddType(lir.PhysVoid, 0, 1)
+	fMain := cgu.InternSrcFile("/work/issue5856.go")
+
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.gopanic",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrCold | lir.AttrNoReturn,
+		Sig:     lir.FuncSig{CallConv: lir.CCGo, Params: []lir.ParamSpec{{TypeID: tyPtr}}},
+	})
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/nomerge.TwoPanics",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{CallConv: lir.CCGo, Params: []lir.ParamSpec{{TypeID: tyI1}, {TypeID: tyPtr}, {TypeID: tyPtr}}},
+	})
+	b0 := fn.NewBlock()
+	b1 := fn.NewBlock()
+	b2 := fn.NewBlock()
+	cond := b0.AddValue(lir.OpParam, tyI1, 0, "")
+	argA := b0.AddValue(lir.OpParam, tyPtr, 1, "")
+	argB := b0.AddValue(lir.OpParam, tyPtr, 2, "")
+	b0.Set(lir.BlockIf, []lir.ValueID{cond.ID}, []lir.BlockID{b1.BlockID(), b2.BlockID()})
+
+	c1 := b1.AddValue(lir.OpCall, tyVoid, 0, "runtime.gopanic", argA.ID)
+	c1.AddFlags(lir.FlagCold)
+	c1.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 28})
+	c1.SetInlSite(1)
+	b1.Set(lir.BlockUnreachable, nil, nil)
+
+	c2 := b2.AddValue(lir.OpCall, tyVoid, 0, "runtime.gopanic", argB.ID)
+	c2.AddFlags(lir.FlagCold)
+	c2.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 18})
+	b2.Set(lir.BlockUnreachable, nil, nil)
+
+	cgu.Debug = &lir.DebugInfo{
+		Producer: "LLGo", UnitName: cgu.ID, Triple: spec.Triple,
+		GOOS: spec.GOOS, GOARCH: spec.GOARCH, AddrSize: 8, DWARFVersion: 4,
+		Files: []string{"/work/issue5856.go"},
+		Subprograms: []lir.DebugSubprogram{{
+			Sym: "example.com/nomerge.TwoPanics", Name: "example.com/nomerge.TwoPanics",
+			IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 16}, Line: 16,
+			InlSites: []lir.DebugInlSite{{
+				CalleeSym: "example.com/nomerge.f",
+				CalleeLoc: lir.SrcLoc{FileIdx: fMain, Line: 23},
+				CallLoc:   lir.SrcLoc{FileIdx: fMain, Line: 17},
+				Parent:    -1, Line: 17,
+			}},
+		}},
+	}
+
+	rt, err := resolveTarget(spec, 8)
+	if err != nil {
+		t.Fatalf("resolveTarget: %v", err)
+	}
+	irPlain, err := EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptOs})
+	if err != nil {
+		t.Fatalf("EmitIR(plain): %v", err)
+	}
+	if strings.Contains(irPlain, " nomerge") {
+		t.Fatalf("non-debug EmitIR must not emit nomerge:\n%s", irPlain)
+	}
+
+	irLT, err := emitModuleIRLineTables(cgu, rt, backend.Options{Target: spec, OptLevel: backend.OptOs}, false)
+	if err != nil {
+		t.Fatalf("emitModuleIRLineTables: %v", err)
+	}
+	if cnt := strings.Count(irLT, " nomerge"); cnt != 2 {
+		t.Fatalf("line-table IR nomerge count = %d, want 2:\n%s", cnt, irLT)
+	}
+
+	be, err := New(Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+	if be.ClangPath() == "" {
+		return
+	}
+	tmpDir := t.TempDir()
+	llPath := filepath.Join(tmpDir, "nomerge.ll")
+	asmPath := filepath.Join(tmpDir, "nomerge.s")
+	if err := os.WriteFile(llPath, []byte(irLT), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(be.ClangPath(), "-x", "ir", "-S", "-Os", "--target="+rt.triple, llPath, "-o", asmPath).CombinedOutput(); err != nil {
+		if strings.Contains(string(out), "No available targets") {
+			t.Skipf("clang lacks target %s: %s", rt.triple, string(out))
+		}
+		t.Fatalf("clang -S -Os failed: %v\n%s", err, string(out))
+	}
+	asmBytes, err := os.ReadFile(asmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt := strings.Count(string(asmBytes), "runtime.gopanic"); cnt < 2 {
+		t.Fatalf("clang -Os merged distinct runtime.gopanic call sites (count=%d, want >= 2):\n%s", cnt, string(asmBytes))
 	}
 }
