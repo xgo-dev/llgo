@@ -177,12 +177,16 @@ expected_needs = set(jobs.keys()) - {"ci-gate"}
 assert gate_needs == expected_needs, f"ci-gate needs={sorted(gate_needs)} want={sorted(expected_needs)}"
 print(f"PASS [ci-gate]: needs={sorted(gate_needs)}")
 
-for mj in ("macos", "macos-gate"):
-    mj_if = str(jobs.get(mj, {}).get("if", ""))
-    assert "github.event.pull_request.draft" in mj_if and "github.event_name != 'pull_request'" in mj_if, (
-        f"{mj}.if must skip Draft PRs while running on ready PRs and pushes: {mj_if!r}"
-    )
-    print(f"PASS [{mj}.if]: {mj_if}")
+macos_jobs = [k for k, v in jobs.items() if "macos" in str(v.get("runs-on", "")).lower()]
+assert macos_jobs == ["macos"], f"ci.yml must use exactly one macos job to avoid runner queue starvation, got {macos_jobs}"
+mj_if = str(jobs.get("macos", {}).get("if", ""))
+assert "github.event.pull_request.draft" in mj_if and "github.event_name != 'pull_request'" in mj_if, (
+    f"macos.if must skip Draft PRs while running on ready PRs and pushes: {mj_if!r}"
+)
+assert int(jobs.get("macos", {}).get("timeout-minutes", 0)) >= 45, (
+    f"macos timeout-minutes must be >= 45 for combined packages + curated gate, got {jobs.get('macos', {}).get('timeout-minutes')!r}"
+)
+print(f"PASS [macos.if]: {mj_if} (single macOS job, timeout={jobs['macos']['timeout-minutes']}m)")
 
 assert "formal-models" not in jobs, "formal-models job must be folded into linux (no duplicate runner)"
 linux_run = "\n".join(str(s.get("run", "")) for s in jobs["linux"]["steps"])
@@ -266,7 +270,7 @@ gate_cases = [
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "skipped",
+        "MACOS_RESULT": "skipped",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
@@ -274,15 +278,7 @@ gate_cases = [
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "failure", "MACOS_GATE_RESULT": "skipped",
-        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
-        "LEAN4_RESULT": "success",
-    }),
-    ("draft_pr_macos_gate_failure_fail", 1, {
-        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
-        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "failure",
+        "MACOS_RESULT": "failure",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
@@ -290,7 +286,7 @@ gate_cases = [
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "failure", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "skipped",
+        "MACOS_RESULT": "skipped",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
@@ -298,7 +294,7 @@ gate_cases = [
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "skipped",
+        "MACOS_RESULT": "skipped",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "failure",
         "LEAN4_RESULT": "success",
     }),
@@ -306,15 +302,7 @@ gate_cases = [
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "success",
-        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
-        "LEAN4_RESULT": "success",
-    }),
-    ("ready_pr_macos_gate_skipped_fail", 1, {
-        "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
-        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "skipped",
+        "MACOS_RESULT": "skipped",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
@@ -322,7 +310,7 @@ gate_cases = [
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
+        "MACOS_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
@@ -330,15 +318,7 @@ gate_cases = [
         "EVENT_NAME": "push", "PR_DRAFT": "",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "success",
-        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
-        "LEAN4_RESULT": "success",
-    }),
-    ("push_dev_macos_gate_skipped_fail", 1, {
-        "EVENT_NAME": "push", "PR_DRAFT": "",
-        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "skipped",
+        "MACOS_RESULT": "skipped",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
@@ -346,7 +326,7 @@ gate_cases = [
         "EVENT_NAME": "push", "PR_DRAFT": "",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
+        "MACOS_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
@@ -354,7 +334,7 @@ gate_cases = [
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "false",
         "LINUX_RESULT": "skipped", "LINUX_GATE_RESULT": "skipped",
-        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "skipped",
+        "MACOS_RESULT": "skipped",
         "WINDOWS_RESULT": "skipped", "WINDOWS_GATE_RESULT": "skipped",
         "LEAN4_RESULT": "skipped",
     }),

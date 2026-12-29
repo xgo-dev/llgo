@@ -320,10 +320,16 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 			}
 		}
 	} else {
-		handoff := exitingMain ||
+		// Clear rtNetpollOwner with a Dekker fence before checking handoff so a
+		// concurrent work producer cannot see stale owner != 0 while we miss
+		// runnable work and skip external waiter handoff.
+		rtAtomicStore32(&rtNetpollOwner, 0)
+		rtAtomicFence()
+		if exitingMain ||
 			rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() ||
-			(rtIdleWorkerCount() == 0 && rtAnyStealableWork())
-		rtNetpollReleaseOwner(handoff)
+			(rtIdleWorkerCount() == 0 && rtAnyStealableWork()) {
+			rtNetpollReleaseOwner(true)
+		}
 	}
 	gcSTWCheck()
 	if firstG != nil && mp.p == nil {
