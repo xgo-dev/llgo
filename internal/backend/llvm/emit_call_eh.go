@@ -191,6 +191,9 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 	if v.Flags&FlagNoUnwind != 0 {
 		e.out.WriteString(" nounwind")
 	}
+	if e.dbg != nil && isNoMergeDebugRuntimeSym(v.AuxSym) {
+		e.out.WriteString(" nomerge")
+	}
 	if isInvoke {
 		e.out.WriteString("\n          to label %")
 		e.out.WriteString(blockLabel(normBlk))
@@ -199,6 +202,17 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 	}
 	e.out.WriteByte('\n')
 	return nil
+}
+
+// isNoMergeDebugRuntimeSym reports runtime panic, trap, and stack-introspection
+// helpers whose call sites must retain distinct PCs and !dbg / inlinedAt
+// metadata under -Os/-O2 (preventing LLVM SimplifyCFG/BranchFolding from
+// sinking two call sites into one call with a merged line-0 location).
+func isNoMergeDebugRuntimeSym(sym string) bool {
+	if sym == "runtime.gopanic" || sym == "runtime.Caller" || sym == "runtime.Callers" || sym == "runtime.Stack" {
+		return true
+	}
+	return strings.HasPrefix(sym, "runtime.panic") || strings.HasPrefix(sym, "runtime.check")
 }
 
 func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, normBlk, unwBlk int) error {

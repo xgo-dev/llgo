@@ -1,0 +1,326 @@
+package ipa_test
+
+import (
+	"testing"
+
+	"github.com/xgo-dev/llgo/directive"
+)
+
+const stubReflectMethodValueSrc = `package reflect
+
+type Type interface {
+	Method(i int) Method
+	MethodByName(name string) (Method, bool)
+}
+
+type Method struct {
+	Name  string
+	Index int
+	Type  Type
+	Func  Value
+}
+
+type rtype struct {
+	name string
+}
+
+//go:noinline
+func (t *rtype) Method(i int) Method {
+	return Method{Index: i, Type: t, Func: Value{t: t}}
+}
+
+//go:noinline
+func (t *rtype) MethodByName(name string) (Method, bool) {
+	return t.Method(0), true
+}
+
+type Value struct {
+	t    *rtype
+	ptr  any
+	flag uintptr
+}
+
+//go:noinline
+func ValueOf(i any) Value {
+	return Value{t: &rtype{}, ptr: i}
+}
+
+//go:noinline
+func TypeOf(i any) Type {
+	if i == nil {
+		return nil
+	}
+	return &rtype{}
+}
+
+//go:noinline
+func (v Value) Method(i int) Value {
+	return Value{t: v.t, ptr: v.ptr, flag: 1}
+}
+
+//go:noinline
+func (v Value) MethodByName(name string) Value {
+	m, ok := v.t.MethodByName(name)
+	if !ok {
+		return Value{}
+	}
+	return v.Method(m.Index)
+}
+
+//go:noinline
+func makeMethodValue(op string, v Value) Value {
+	_ = methodValueCall
+	return v
+}
+
+//go:noinline
+func methodValueCall() {
+	callMethod()
+}
+
+var methodCallCh chan int
+
+//go:noinline
+func callMethod() {
+	if methodCallCh != nil {
+		<-methodCallCh
+	}
+}
+
+//go:noinline
+func (v Value) Interface() any {
+	if v.flag != 0 {
+		v = makeMethodValue("Interface", v)
+	}
+	return v.ptr
+}
+`
+
+// TestReflectMethodValueIndirectCallSoundnessAndPrecision verifies that
+// bound method values created via reflect.Value.Method / MethodByName +
+// makeMethodValue mark matching exported method signatures (NoRecvSigKey) as
+// unknown (MaySuspend=true, MayPanic=true) even when the target method itself
+// is pure NoSuspend, because methodValueCall dispatches through suspending
+// reflect.callMethod. Unrelated signatures and static ParamCallMask call sites
+// must remain MaySuspend=false.
+func TestReflectMethodValueIndirectCallSoundnessAndPrecision(t *testing.T) {
+	const appSrc = `package app
+
+import "reflect"
+
+type Stt struct {
+	Data string
+}
+
+type My struct{}
+
+// Pure NoSuspend exported method matching GOROOT fixedbugs/issue27695.go.
+//go:noinline
+func (*My) Run(b []byte) (Stt, error) {
+	return Stt{Data: "hello"}, nil
+}
+
+type Secret struct {
+	Code int
+}
+
+var secretHook func(Secret) int
+
+//go:noinline
+func CallSecret(s Secret) int {
+	if secretHook != nil {
+		return secretHook(s)
+	}
+	return s.Code
+}
+
+//go:noinline
+func ApplyStatic(fn func([]byte) (Stt, error)) (Stt, error) {
+	return fn(nil)
+}
+
+//go:noinline
+func pureRun(b []byte) (Stt, error) {
+	return Stt{Data: "static"}, nil
+}
+
+//go:noinline
+func InvokeMethodValue() (Stt, error) {
+	fn := reflect.ValueOf(&My{}).MethodByName("Run").Interface().(func([]byte) (Stt, error))
+	return fn(nil)
+}
+
+//go:noinline
+func RunControls() (Stt, error) {
+	secretHook = func(s Secret) int { return s.Code + 1 }
+	_ = CallSecret(Secret{Code: 3})
+	return ApplyStatic(pureRun)
+}
+`
+	const mainSrc = `package main
+
+import "example.com/app"
+
+func bg(ch chan int) { ch <- 1 }
+
+func main() {
+	ch := make(chan int, 1)
+	go bg(ch)
+	_, _ = app.InvokeMethodValue()
+	_, _ = app.RunControls()
+}
+`
+	suite := buildPrecisionSuite(t, []precisionPkgSpec{
+		{path: "reflect", scope: directive.ScopeStdPatch, src: stubReflectMethodValueSrc},
+		{path: "example.com/app", scope: directive.ScopeStdPatch, src: appSrc},
+		{path: "main", scope: directive.ScopeUser, src: mainSrc},
+	})
+	loweredApp := suite.lowerPkg(t, "example.com/app")
+
+	// Soundness: InvokeMethodValue's indirect call to the bound *methodValue
+	// MUST be MaySuspend=true + MayPanic=true even though (*My).Run is pure.
+	suite.assertMaySuspend(t, loweredApp, "example.com/app.InvokeMethodValue", true)
+	if !suite.pf.Func("example.com/app.InvokeMethodValue").MayPanic() {
+		t.Fatal("InvokeMethodValue must have MayPanic == true")
+	}
+
+	// Precision: target method itself, unrelated unboxed hook, and static
+	// ParamCallMask call with the exact same signature stay MaySuspend=false.
+	suite.assertMaySuspend(t, loweredApp, "(*example.com/app.My).Run", false)
+	suite.assertMaySuspend(t, loweredApp, "example.com/app.CallSecret", false)
+	suite.assertMaySuspend(t, loweredApp, "example.com/app.ApplyStatic", false)
+	suite.assertMaySuspend(t, loweredApp, "example.com/app.RunControls", false)
+}
+
+// TestReflectTypeMethodFuncSoundnessAndInterfacePrecision verifies:
+//  1. (*reflect.rtype).Method / MethodByName exposes concrete method expressions
+//     (direct RecvSigKey and promoted embedded-struct signatures), conservatively
+//     marking those indirect signatures MaySuspend=true while rejecting basic
+//     receivers like string.
+//  2. Programs that call only reflect.Value.Interface() (pulling in
+//     makeMethodValue without ever calling Value.Method / MethodByName /
+//     Methods or rtype.Method*) keep visible method signatures closed.
+func TestReflectTypeMethodFuncSoundnessAndInterfacePrecision(t *testing.T) {
+	t.Run("rtype_method_direct_and_promoted", func(t *testing.T) {
+		const appSrc = `package app
+
+import "reflect"
+
+type Inner struct{ V int }
+
+//go:noinline
+func (i Inner) Get() int { return i.V }
+
+type Outer struct {
+	Inner
+}
+
+var innerExprHook func(Inner) int
+var outerExprHook func(Outer) int
+var strHook func(string) int
+
+//go:noinline
+func CallInnerExpr(x Inner) int {
+	if innerExprHook != nil {
+		return innerExprHook(x)
+	}
+	return x.V
+}
+
+//go:noinline
+func CallOuterExpr(x Outer) int {
+	if outerExprHook != nil {
+		return outerExprHook(x)
+	}
+	return x.V
+}
+
+//go:noinline
+func CallStrHook(s string) int {
+	if strHook != nil {
+		return strHook(s)
+	}
+	return len(s)
+}
+
+//go:noinline
+func RunTypeMethod() {
+	_ = reflect.ValueOf("hello")
+	m := reflect.TypeOf(Outer{}).Method(0)
+	_ = m.Func.Interface()
+	innerExprHook = func(x Inner) int { return x.V + 1 }
+	outerExprHook = func(x Outer) int { return x.V + 2 }
+	strHook = func(s string) int { return len(s) + 1 }
+	_ = CallInnerExpr(Inner{V: 1})
+	_ = CallOuterExpr(Outer{Inner: Inner{V: 2}})
+	_ = CallStrHook("abc")
+}
+`
+		const mainSrc = `package main
+
+import "example.com/app"
+
+func bg(ch chan int) { ch <- 1 }
+
+func main() {
+	ch := make(chan int, 1)
+	go bg(ch)
+	app.RunTypeMethod()
+}
+`
+		suite := buildPrecisionSuite(t, []precisionPkgSpec{
+			{path: "reflect", scope: directive.ScopeStdPatch, src: stubReflectMethodValueSrc},
+			{path: "example.com/app", scope: directive.ScopeStdPatch, src: appSrc},
+			{path: "main", scope: directive.ScopeUser, src: mainSrc},
+		})
+		loweredApp := suite.lowerPkg(t, "example.com/app")
+		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallInnerExpr", true)
+		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallOuterExpr", true)
+		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallStrHook", false)
+	})
+
+	t.Run("interface_only_without_value_method_stays_closed", func(t *testing.T) {
+		const appSrc = `package app
+
+import "reflect"
+
+type PoolLike struct {
+	New func() any
+}
+
+//go:noinline
+func (p *PoolLike) Get() any {
+	if p.New != nil {
+		return p.New()
+	}
+	return nil
+}
+
+//go:noinline
+func RunInterfaceOnly(p *PoolLike) any {
+	_ = reflect.ValueOf(p).Interface()
+	return p.Get()
+}
+`
+		const mainSrc = `package main
+
+import "example.com/app"
+
+func bg(ch chan int) { ch <- 1 }
+
+func main() {
+	ch := make(chan int, 1)
+	go bg(ch)
+	p := &app.PoolLike{New: func() any { return 1 }}
+	_ = app.RunInterfaceOnly(p)
+}
+`
+		suite := buildPrecisionSuite(t, []precisionPkgSpec{
+			{path: "reflect", scope: directive.ScopeStdPatch, src: stubReflectMethodValueSrc},
+			{path: "example.com/app", scope: directive.ScopeStdPatch, src: appSrc},
+			{path: "main", scope: directive.ScopeUser, src: mainSrc},
+		})
+		loweredApp := suite.lowerPkg(t, "example.com/app")
+		suite.assertMaySuspend(t, loweredApp, "(*example.com/app.PoolLike).Get", false)
+	})
+}

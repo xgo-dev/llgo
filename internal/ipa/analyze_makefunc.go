@@ -305,6 +305,100 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 	}
 }
 
+// markReflectMethodFuncUnknownSigs marks every canonical indirect-call
+// signature in idx that reachable reflect method-value or Type.Method helpers
+// can synthesize as a callable Go function value without a static GoIR
+// OpFuncVal:
+//  1. Value.Method / MethodByName / Methods combined with makeMethodValue /
+//     methodValueCall / callMethod wraps exported methods on visible receivers
+//     as *methodValue closures (receiverless NoRecvSigKey) whose thunk
+//     dispatches through reflect.callMethod (which may suspend, panic, alloc,
+//     and execute atomics even when the underlying target method is pure).
+//  2. (*reflect.rtype).Method / MethodByName / Methods exposes concrete
+//     exported method code pointers via m.Func (receiver-prepended RecvSigKey
+//     and promoted receiver signatures).
+func (a *analyzeState) markReflectMethodFuncUnknownSigs(idx *closedFuncSigIndex) {
+	if len(idx.sigs) == 0 {
+		return
+	}
+	hasMethodValProd := a.funcReachable["(reflect.Value).Method"] ||
+		a.funcReachable["(*reflect.Value).Method"] ||
+		a.funcReachable["(reflect.Value).MethodByName"] ||
+		a.funcReachable["(*reflect.Value).MethodByName"] ||
+		a.funcReachable["(reflect.Value).Methods"] ||
+		a.funcReachable["(*reflect.Value).Methods"]
+	hasMethodValWrap := a.funcReachable["reflect.makeMethodValue"] ||
+		a.funcReachable["reflect.methodValueCall"] ||
+		a.funcReachable["reflect.callMethod"]
+	hasMethodValue := hasMethodValProd && hasMethodValWrap
+	hasRTypeMethod := a.funcReachable["(*reflect.rtype).Method"] ||
+		a.funcReachable["(*reflect.rtype).MethodByName"] ||
+		a.funcReachable["(*reflect.rtype).Methods"]
+	if !hasMethodValue && !hasRTypeMethod {
+		return
+	}
+
+	markUnknown := func(sk string) {
+		idx.unknown[sk] = true
+		if idx.makeFuncUnknown == nil {
+			idx.makeFuncUnknown = make(map[string]bool)
+		}
+		idx.makeFuncUnknown[sk] = true
+	}
+
+	if !a.pf.closedTypeDomain || a.pf.caps.UsesDirectTypeLinks || len(a.pf.visibleTypes) == 0 {
+		for _, sk := range idx.sigs {
+			markUnknown(sk)
+		}
+		return
+	}
+
+	isMethodRecvVisible := func(rk string) bool {
+		if a.pf.visibleTypes[rk] {
+			return true
+		}
+		return strings.HasPrefix(rk, "*") && a.pf.visibleTypes[rk[1:]]
+	}
+
+	producible := make(map[string]bool)
+	visibleMethodNoRecvSigs := make(map[string]bool)
+	for _, pkgPath := range a.sortedPkgPaths {
+		s := a.pkgByPath[pkgPath]
+		if s == nil {
+			continue
+		}
+		for _, ms := range s.ExportedMethodSigs {
+			if !isMethodRecvVisible(ms.Receiver) {
+				continue
+			}
+			visibleMethodNoRecvSigs[ms.NoRecvSigKey] = true
+			if hasMethodValue {
+				producible[ms.NoRecvSigKey] = true
+			}
+			if hasRTypeMethod && ms.RecvSigKey != "" {
+				producible[ms.RecvSigKey] = true
+			}
+		}
+	}
+	if hasRTypeMethod && len(visibleMethodNoRecvSigs) > 0 {
+		for _, sk := range idx.sigs {
+			if producible[sk] {
+				continue
+			}
+			if recv0, tailSig, ok := stripFirstFuncSigParam(sk); ok &&
+				visibleMethodNoRecvSigs[tailSig] &&
+				isFuncSigMethodRecvVisible(recv0, a.pf.visibleTypes) {
+				producible[sk] = true
+			}
+		}
+	}
+	for _, sk := range idx.sigs {
+		if producible[sk] {
+			markUnknown(sk)
+		}
+	}
+}
+
 // stripFirstFuncSigParam splits `func(First,Rest,...)->(Ret)` into
 // (`First`, `func(Rest,...)->(Ret)`, true).
 // Returns ok=false for zero-param signatures or variadic first parameters.
