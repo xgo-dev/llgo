@@ -4,11 +4,16 @@ package coro_test
 
 import (
 	"iter"
+	"os"
+	"os/exec"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 	_ "unsafe"
 )
+
+const singleProcCFrameChildEnv = "LLGO_TEST_CFRAME_SINGLE_PROC_CHILD"
 
 //go:linkname rtReadCFrameStats runtime.rtReadCFrameStats
 func rtReadCFrameStats(inUse, freeSlots, reused, osBytes *uint64)
@@ -177,8 +182,34 @@ func TestCoroResumeUnwindCFrameZeroLeak(t *testing.T) {
 	})
 
 	t.Run("SingleProcSlabAndLiveFrameZeroLeak", func(t *testing.T) {
-		prev := runtime.GOMAXPROCS(1)
-		defer runtime.GOMAXPROCS(prev)
+		if os.Getenv(singleProcCFrameChildEnv) != "1" {
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatalf("os.Executable: %v", err)
+			}
+			cmd := exec.Command(exe,
+				"-test.count=1",
+				"-test.run=^TestCoroResumeUnwindCFrameZeroLeak$/^SingleProcSlabAndLiveFrameZeroLeak$",
+			)
+			env := make([]string, 0, len(os.Environ())+2)
+			for _, kv := range os.Environ() {
+				if strings.HasPrefix(kv, "GOMAXPROCS=") || strings.HasPrefix(kv, singleProcCFrameChildEnv+"=") {
+					continue
+				}
+				env = append(env, kv)
+			}
+			env = append(env, "GOMAXPROCS=1", singleProcCFrameChildEnv+"=1")
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("isolated GOMAXPROCS=1 child failed: %v\n%s", err, out)
+			}
+			return
+		}
+
+		if got := runtime.GOMAXPROCS(0); got != 1 {
+			t.Fatalf("isolated child expected GOMAXPROCS=1 from startup, got %d", got)
+		}
 
 		baseG := runtime.NumGoroutine()
 		for i := 0; i < 2; i++ {

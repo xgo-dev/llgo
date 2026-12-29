@@ -473,8 +473,14 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 	fl.lirFn.Value(fnAddr).AddFlags(lir.FlagFuncSym)
 	nCaps := v.NumArgs()
 	dstackSlot := ssa.NoValue
-	if v.HasFlag(goir.FlagCrossSuspend) && nCaps >= 2 {
+	if v.HasFlag(goir.FlagDStackSlot) {
+		if nCaps < 2 {
+			return fmt.Errorf("lower: FlagDStackSlot OpMakeClosure %s has %d args, want >= 2", v.ID(), nCaps)
+		}
 		dstackSlot = fl.getVal(v.ArgID(nCaps - 1))
+		if fl.lirFn.Value(dstackSlot).Type().Kind() != lir.PhysPtr {
+			return fmt.Errorf("lower: FlagDStackSlot OpMakeClosure %s slot arg has non-ptr type %s", v.ID(), fl.lirFn.Value(dstackSlot).Type())
+		}
 		nCaps--
 	}
 	// Compute exact closure funcval layout: { codePtr @ 0, env fields @ alignUp(wordSize, envAlign)... }.
