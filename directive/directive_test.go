@@ -506,12 +506,14 @@ package macos
 		t.Fatalf("DarwinFramework = %v, want [CoreFoundation Security]", cgo.DarwinFramework)
 	}
 
-	// Ordinary ScopeUser must reject //go:cgo_import_dynamic, //go:cgo_import_static, and //go:cgo_ldflag.
-	_, fdUserRejected := parseTestSource(t, cgoSrc, "darwin", "arm64", ScopeUser)
-	if len(fdUserRejected.Diagnostics()) != 5 {
-		t.Fatalf("ScopeUser expected 5 LLGO0103 diagnostics for //go:cgo_*, got %v", fdUserRejected.Diagnostics())
+	// Match Go's cmd/compile: 3-arg //go:cgo_import_dynamic with a valid library
+	// is allowed in ScopeUser, while //go:cgo_import_static and //go:cgo_ldflag
+	// remain rejected with LLGO0103.
+	_, fdUserPartial := parseTestSource(t, cgoSrc, "darwin", "arm64", ScopeUser)
+	if len(fdUserPartial.Diagnostics()) != 2 {
+		t.Fatalf("ScopeUser expected 2 LLGO0103 diagnostics for //go:cgo_import_static and //go:cgo_ldflag, got %v", fdUserPartial.Diagnostics())
 	}
-	for _, d := range fdUserRejected.Diagnostics() {
+	for _, d := range fdUserPartial.Diagnostics() {
 		if d.Code != "LLGO0103" {
 			t.Fatalf("expected LLGO0103 for user //go:cgo_*, got %+v", d)
 		}

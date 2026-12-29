@@ -250,6 +250,7 @@ func (fl *funcLowerer) emitAssignConvert(val int, srcType, dstType gotypes.Type,
 	// Interface boxing or interface-to-interface conversion.
 	if dstT.Kind() == TypeInterface {
 		if srcT.Kind() != TypeInterface && srcType != nil {
+			srcType = fl.substType(srcType)
 			fl.b.recordBoxedImpl(srcTID, dstTID, srcType)
 			fl.recordBoxedConcrete(srcTID, srcType)
 		}
