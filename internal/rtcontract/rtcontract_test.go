@@ -341,14 +341,14 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	if expectsSuspend != 63 {
 		t.Errorf("expected 63 ExpectsSuspendWhenSchedActive contracts, got %d", expectsSuspend)
 	}
-	if nonSuspIndir != 48 {
-		t.Errorf("expected 48 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
+	if nonSuspIndir != 49 {
+		t.Errorf("expected 49 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
 	}
 	if allocRoots != 8 {
 		t.Errorf("expected 8 AllocRoot contracts, got %d", allocRoots)
 	}
-	if localSafepoints != 24 {
-		t.Errorf("expected 24 SafepointLocal contracts, got %d", localSafepoints)
+	if localSafepoints != 25 {
+		t.Errorf("expected 25 SafepointLocal contracts, got %d", localSafepoints)
 	}
 	if pureLeafCount != 5 {
 		t.Errorf("expected 5 pinned Color-0 PureLeaf contracts, got %d", pureLeafCount)
@@ -359,8 +359,8 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	if exemptCount != 13 {
 		t.Errorf("expected exactly 13 audited nonblocking runtime exemptions, got %d", exemptCount)
 	}
-	if noEscapeCount != 53 {
-		t.Errorf("expected 53 NoEscape external declarations, got %d", noEscapeCount)
+	if noEscapeCount != 60 {
+		t.Errorf("expected 60 NoEscape external declarations, got %d", noEscapeCount)
 	}
 	if yesWBRecCount != 32 {
 		t.Errorf("expected 32 YesWBRecBoundary contracts, got %d", yesWBRecCount)

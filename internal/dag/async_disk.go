@@ -128,27 +128,31 @@ func enqueueSaveDiskL1L2(w *asyncDiskWriter, dc *DiskCache, l1Key, l2Key [32]byt
 		if hasL2 {
 			saveDiskL2IndexRecord(dc, l2Key, rec)
 		}
-		if pkg != nil {
-			saveDiskL2ExportIR(dc, l2Key, pkg)
+		if pkg != nil && saveDiskL2ExportIR(dc, l2Key, pkg) && hasL2 {
+			l2.exportSaved.Store(true)
 		}
 	})
 }
 
-func enqueueSaveDiskL2Summary(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte, raw []byte) {
+func enqueueSaveDiskL2Summary(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte, raw []byte, l2 *l2Entry) {
 	if dc == nil || len(raw) == 0 {
 		return
 	}
 	w.Go(func() {
-		saveDiskL2Summary(dc, l2Key, raw)
+		if saveDiskL2Summary(dc, l2Key, raw) && l2 != nil {
+			l2.summarySaved.Store(true)
+		}
 	})
 }
 
-func enqueueSaveDiskL2ExportIR(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte, pkg *goir.Package) {
+func enqueueSaveDiskL2ExportIR(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte, pkg *goir.Package, l2 *l2Entry) {
 	if dc == nil || pkg == nil {
 		return
 	}
 	w.Go(func() {
-		saveDiskL2ExportIR(dc, l2Key, pkg)
+		if saveDiskL2ExportIR(dc, l2Key, pkg) && l2 != nil {
+			l2.exportSaved.Store(true)
+		}
 	})
 }
 

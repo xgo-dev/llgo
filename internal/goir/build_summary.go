@@ -18,10 +18,12 @@ func finalizeRawSummary(
 	maxInlineCost int32,
 	imports []string,
 	funcBoxed func(sym string) []IfaceImpl,
+	funcBoxedRoots func(sym string) []uint32,
 	embIfaceSets map[string][]string,
 ) {
 	boxedMethods := boxedMethodSet(raw.BoxedImpls)
 	internalGlobals := buildInternalGlobalSet(p)
+	bodyHasher := newFuncBodyHasher(p)
 	var ifaceMethodSets map[string][]string
 	for k, v := range embIfaceSets {
 		if ifaceMethodSets == nil {
@@ -34,9 +36,12 @@ func finalizeRawSummary(
 		if f.IsExported() {
 			raw.HasCCallback = true
 		}
-		fs := summarizeFunc(p, f, maxInlineCost, boxedMethods, internalGlobals, &ifaceMethodSets)
+		fs := summarizeFunc(p, f, maxInlineCost, boxedMethods, internalGlobals, &ifaceMethodSets, bodyHasher)
 		if funcBoxed != nil {
 			fs.BoxedImpls = funcBoxed(fs.Sym)
+		}
+		if funcBoxedRoots != nil {
+			fs.BoxedTypeRoots = funcBoxedRoots(fs.Sym)
 		}
 		raw.Funcs = append(raw.Funcs, fs)
 	}
@@ -113,20 +118,23 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 	}
 
 	embIfaceSets := make(map[string][]string)
+	boxedGraph := newBoxedImplGraphBuilder(b, embIfaceSets)
+	boxedNodes, funcBoxedRoots := boxedGraph.buildForPackage(b.pkg)
 	raw := &RawSummary{
 		PkgPath:           b.pkg.PkgPath(),
 		Reach:             reach,
 		Funcs:             make([]FuncSummary, 0, b.pkg.NumFuncs()),
-		BoxedImpls:        b.collectBoxedImpls(embIfaceSets),
+		BoxedImpls:        boxedGraph.collectPkgBoxedImpls(),
+		BoxedTypeNodes:    boxedNodes,
 		HasFuncBoxedImpls: true,
 		HasCCallback:      b.hasCCallback,
 	}
 
-	directImplCache := make(map[gotypes.Type][]IfaceImpl)
-	compImplCache := make(map[gotypes.Type][]IfaceImpl)
-	finalizeRawSummary(b.pkg, raw, b.maxInlineCost, imports, func(sym string) []IfaceImpl {
-		return b.collectFuncBoxedImpls(sym, directImplCache, compImplCache, embIfaceSets)
-	}, embIfaceSets)
+	var rootsFn func(sym string) []uint32
+	if len(funcBoxedRoots) > 0 {
+		rootsFn = func(sym string) []uint32 { return funcBoxedRoots[sym] }
+	}
+	finalizeRawSummary(b.pkg, raw, b.maxInlineCost, imports, nil, rootsFn, embIfaceSets)
 	if b.augmentDeclaredTypeChildren(raw) {
 		raw.Hash = raw.Digest()
 	}
@@ -211,38 +219,6 @@ func (b *pkgBuilder) analyzeInitStmt(initItem *gotypes.Initializer) InitStmtSumm
 	return stmt
 }
 
-func (b *pkgBuilder) collectBoxedImpls(embIfaceSets map[string][]string) []IfaceImpl {
-	if len(b.boxedTargets) == 0 {
-		return nil
-	}
-	var out []IfaceImpl
-	seenConcrete := make(map[TypeID]bool, len(b.boxedTargets))
-	for pair := range b.boxedTargets {
-		if seenConcrete[pair.concrete] {
-			continue
-		}
-		seenConcrete[pair.concrete] = true
-		concreteGoT, ok := b.boxedConcrete[pair.concrete]
-		if !ok || concreteGoT == nil {
-			continue
-		}
-		// Record the concrete type's entire method set whenever it is boxed into
-		// ANY interface (empty or non-empty) so downstream dynamic assertions such
-		// as `w.(io.StringWriter)` or `r.(flate.Reader)` never miss implementations
-		// during IPA RTA / devirtualization.
-		out = append(out, b.computeTypeBoxedImpls(concreteGoT, true, embIfaceSets)...)
-	}
-	slices.SortFunc(out, func(a, c IfaceImpl) int {
-		return cmp.Or(
-			cmp.Compare(a.SlotKey, c.SlotKey),
-			cmp.Compare(a.ConcreteMethod, c.ConcreteMethod),
-			cmp.Compare(a.EmbeddedSlot, c.EmbeddedSlot),
-			cmp.Compare(a.Receiver, c.Receiver),
-		)
-	})
-	return slices.Compact(out)
-}
-
 func boxedMethodSet(impls []IfaceImpl) map[string]bool {
 	if len(impls) == 0 {
 		return nil
@@ -256,7 +232,7 @@ func boxedMethodSet(impls []IfaceImpl) map[string]bool {
 	return out
 }
 
-func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, internalGlobals map[string]bool, ifaceMethodSets *map[string][]string) FuncSummary {
+func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, internalGlobals map[string]bool, ifaceMethodSets *map[string][]string, bodyHasher *funcBodyHasher) FuncSummary {
 	sym := f.Sym()
 	pkgPath := p.PkgPath()
 	isInit := sym == pkgPath+".init" || strings.HasPrefix(sym, pkgPath+".init#")
@@ -721,7 +697,11 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 		!f.IsWeak() && !callsWasmImport(p, f) &&
 		inlineCost <= maxInlineCost {
 		fs.InlineCandidate = true
-		fs.InlineBodyHash = FuncBodyHash(f)
+		if bodyHasher != nil {
+			fs.InlineBodyHash = bodyHasher.hashFunc(f)
+		} else {
+			fs.InlineBodyHash = FuncBodyHash(f)
+		}
 	}
 
 	return fs

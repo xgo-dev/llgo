@@ -137,3 +137,54 @@ func TestReflectdataOmitsNoInterfaceMethodsFromUncommonAndItabs(t *testing.T) {
 		t.Fatalf("lower.Run unexpectedly emitted %s", badItabSym)
 	}
 }
+
+func TestReflectdataNoInterfaceShadowsEmbeddedMethod(t *testing.T) {
+	const ws int64 = 8
+
+	pkg := goir.NewPackage("example.com/noifshadow", ws, ws)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	embID := pkg.AddStructType("example.com/noifshadow.Emb", nil)
+	shadowID := pkg.AddStructType("example.com/noifshadow.Shadow", []goir.FieldDesc{
+		{Name: "Emb", TypeID: embID, Offset: 0, Embedded: true},
+	})
+	ptrShadowID := pkg.AddPointerType(shadowID)
+
+	ifaceSig := pkg.AddFuncType(nil, []goir.TypeID{i64}, 0, false)
+	eGoodIfaceID := pkg.AddInterfaceType("", []goir.MethodDesc{{Name: "EGood", SigID: ifaceSig}})
+
+	embSig := pkg.AddFuncType([]goir.TypeID{embID}, []goir.TypeID{i64}, 0, false)
+	shadowSig := pkg.AddFuncType([]goir.TypeID{shadowID}, []goir.TypeID{i64}, 0, false)
+
+	addRetMethod := func(sym string, sig goir.TypeID, retVal int64, pol goir.FuncPolicy) {
+		fb := pkg.NewFuncBuilder(sym, sig)
+		fb.SetPolicy(pol)
+		b0 := fb.NewBlock()
+		c := b0.AddOp(goir.OpConstInt, i64, ssa.NoValue, retVal, 0, 0)
+		b0.Set(goir.Ret(c.ID()))
+		pkg.AddFunc(fb)
+	}
+
+	addRetMethod("(example.com/noifshadow.Emb).EGood", embSig, 1, 0)
+	addRetMethod("(example.com/noifshadow.Shadow).EGood", shadowSig, 2, goir.PolicyNoInterface)
+	pkg.Freeze()
+
+	cgu := lir.NewCGU(pkg.PkgPath(), ws)
+	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{}); err != nil {
+		t.Fatalf("reflectdata.Lower: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		concrete goir.Type
+		wantItab bool
+	}{
+		{"Emb", pkg.Type(embID), true},
+		{"Shadow", pkg.Type(shadowID), false},
+		{"*Shadow", pkg.Type(ptrShadowID), false},
+	} {
+		sym := reflectdata.ITabSymbol(pkg.Type(eGoodIfaceID), tc.concrete)
+		if got := findGlobal(cgu, sym) != nil; got != tc.wantItab {
+			t.Fatalf("%s: itab %s emitted=%v, want %v", tc.name, sym, got, tc.wantItab)
+		}
+	}
+}

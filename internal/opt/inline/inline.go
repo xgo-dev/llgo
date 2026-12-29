@@ -375,6 +375,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		return true
 	}
 
+	bodyHasher := goir.NewBodyHasher()
 	resolveCallee := func(sym string) (callee goir.Func, cost int32, sizeInfo sizeCalleeInfo, crossPkg, suppressLoopPreempt, runtimeHelper, hasDefer, ok bool) {
 		if rtcontract.IsLoweredBuiltin(sym, opts.Target) {
 			return goir.Func{}, -1, sizeCalleeInfo{}, false, false, false, false, false
@@ -447,7 +448,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		if recorded && cand.InlineBodyHash != ([32]byte{}) {
 			if f, found := opts.ReadBody(sym); found && f.Valid() && f.IsDefined() {
 				if !f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() && !wrapperMayRecover(f) &&
-					goir.FuncBodyHash(f) == cand.InlineBodyHash {
+					bodyHasher.Hash(f) == cand.InlineBodyHash {
 					if c, sinfo := calleeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f) {
 						sup := cand.SuppressLoopPreempt || f.SuppressLoopPreempt() || f.IsNoSplit()
 						ent = crossPkgEntry{fn: f, cost: c, sizeInfo: sinfo, eligible: true, suppressLoopPreempt: sup}

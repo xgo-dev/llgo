@@ -318,6 +318,42 @@ func (e *l2Entry) releasePkg() {
 	e.pkgMu.Unlock()
 }
 
+// releaseFullPkg drops the full GoIR package snapshot while preserving any
+// compact exportPkg (or letting loadExportGoIR reload it lazily from disk).
+func (e *l2Entry) releaseFullPkg() {
+	if e == nil {
+		return
+	}
+	e.pkgMu.Lock()
+	e.pkg = nil
+	e.pkgMu.Unlock()
+}
+
+func (e *l2Entry) clearRawSummary() {
+	if e == nil {
+		return
+	}
+	e.pkgMu.Lock()
+	e.rawSummary = nil
+	e.pkgMu.Unlock()
+}
+
+// codegenSchedulerWorkers bounds how many midend/codegen actions can be active
+// simultaneously so large builds keep lookahead for codegenSem without pinning
+// dozens of lowered ShardPlans in Go heap under low GOMAXPROCS.
+func codegenSchedulerWorkers(maxWorkers int) int {
+	w := max(maxWorkers, 1)
+	extra := min(max(w/2, 1), 4)
+	return max(w+extra, 2)
+}
+
+// midendWorkerCap bounds concurrent opt+coro+lower goroutines so parallel
+// builds keep codegenSem saturated without a thundering-herd peak working set
+// across all heavy packages simultaneously.
+func midendWorkerCap(workerCap int) int {
+	return max(min(workerCap/2, 6), 1)
+}
+
 func (e *l2Entry) asmMetaSnapshot() (map[string]plan9asm.FuncSig, string, map[string]string) {
 	if e == nil {
 		return nil, "", nil

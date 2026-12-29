@@ -234,8 +234,7 @@ var (
 
 func rtLookupEnv(key string) (string, bool) {
 	klen := len(key)
-	for i := 0; i < len(rtEnvs); i++ {
-		s := rtEnvs[i]
+	for _, s := range rtGetEnvs() {
 		if len(s) > klen && s[klen] == '=' && s[:klen] == key {
 			return s[klen+1:], true
 		}
@@ -332,7 +331,7 @@ func initArgsEnv(argc int32, argv **byte, envp **byte) {
 }
 
 //go:linkname osRuntimeArgs os.runtime_args
-func osRuntimeArgs() []string { return rtArgs }
+func osRuntimeArgs() []string { return rtGetArgs() }
 
 //go:linkname osBeforeExit os.runtime_beforeExit
 func osBeforeExit(exitCode int) { _ = exitCode }
@@ -350,7 +349,7 @@ func osIgnoreSIGSYS() {}
 func osRestoreSIGSYS() {}
 
 //go:linkname syscallRuntimeEnvs syscall.runtime_envs
-func syscallRuntimeEnvs() []string { return rtEnvs }
+func syscallRuntimeEnvs() []string { return rtGetEnvs() }
 
 //go:linkname syscallRuntimeSetenv syscall.runtimeSetenv
 func syscallRuntimeSetenv(key, value string) {

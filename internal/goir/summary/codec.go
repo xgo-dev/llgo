@@ -58,7 +58,7 @@ func Encode(s *RawSummary) ([]byte, error) {
 	w := sumWriter{Encoder: bincodec.NewInternedEncoder(4096, 256)}
 	w.WriteInternedString(s.PkgPath)
 	w.WriteRaw(s.Hash[:])
-	w.WriteUint8(bincodec.PackBits8(
+	w.WriteUvarint(bincodec.PackBits(
 		s.Reach != nil,
 		s.HasFuncBoxedImpls,
 		s.HasCCallback,
@@ -66,6 +66,7 @@ func Encode(s *RawSummary) ([]byte, error) {
 		len(s.ImmutableGlobals) > 0,
 		len(s.FuncTypes) > 0,
 		len(s.ExportedMethodSigs) > 0,
+		len(s.BoxedTypeNodes) > 0,
 	))
 
 	if s.Reach != nil {
@@ -100,6 +101,9 @@ func Encode(s *RawSummary) ([]byte, error) {
 	if len(s.ExportedMethodSigs) > 0 {
 		w.exportedMethodSigs(s.ExportedMethodSigs)
 	}
+	if len(s.BoxedTypeNodes) > 0 {
+		w.boxedTypeNodes(s.BoxedTypeNodes)
+	}
 	return w.FinishEnvelope(rawSummaryCodecMagic[:], rawSummaryCodecVersion)
 }
 
@@ -116,9 +120,9 @@ func Decode(data []byte) (*RawSummary, error) {
 		copy(s.Hash[:], rawHash)
 	}
 
-	topFlags := r.ReadUint8()
-	if r.Err() == nil && topFlags & ^uint8(0x7f) != 0 {
-		r.Failf("invalid top flags 0x%x", topFlags)
+	topFlags := r.ReadUvarint()
+	if r.Err() == nil && topFlags&^uint64(0xff) != 0 {
+		r.Failf("invalid top summary flags 0x%x", topFlags)
 	}
 	s.HasFuncBoxedImpls = topFlags&(1<<1) != 0
 	s.HasCCallback = topFlags&(1<<2) != 0
@@ -126,6 +130,7 @@ func Decode(data []byte) (*RawSummary, error) {
 	hasImmGlobals := topFlags&(1<<4) != 0
 	hasFuncTypes := topFlags&(1<<5) != 0
 	hasExportedMethodSigs := topFlags&(1<<6) != 0
+	hasBoxedTypeNodes := topFlags&(1<<7) != 0
 
 	if r.Err() == nil && topFlags&(1<<0) != 0 {
 		s.Reach = r.reachSummary()
@@ -170,6 +175,9 @@ func Decode(data []byte) (*RawSummary, error) {
 	}
 	if hasExportedMethodSigs {
 		s.ExportedMethodSigs = r.exportedMethodSigs()
+	}
+	if hasBoxedTypeNodes {
+		s.BoxedTypeNodes = r.boxedTypeNodes()
 	}
 	if err := r.ExpectEOF(); err != nil {
 		return nil, err
@@ -349,6 +357,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		fs.LocalAlloc,
 		fs.MakeFuncInParamMask != 0,
 		fs.LocalRecover,
+		len(fs.BoxedTypeRoots) > 0,
 	))
 	if fs.ParamCount > 0 {
 		w.WriteUint8(fs.ParamCount)
@@ -364,6 +373,9 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 	w.WriteInternedStrings(fs.IfaceCallSlots)
 	w.WriteInternedStrings(fs.IfaceMethodNames)
 	w.ifaceImpls(fs.BoxedImpls)
+	if len(fs.BoxedTypeRoots) > 0 {
+		w.u32Slice(fs.BoxedTypeRoots)
+	}
 	w.WriteInternedStrings(fs.BoxedTypes)
 	w.WriteInternedStrings(fs.TypeAssertTypes)
 	w.funcSigTargets(fs.FuncValSigs)
@@ -584,7 +596,7 @@ func (r *sumReader) localEscape() LocalEscape {
 func (r *sumReader) funcSummary(fs *FuncSummary) {
 	ru, hasBodyHash := r.readReachUses()
 	flags := r.ReadUvarint()
-	if r.Err() == nil && flags & ^uint64(0x7fffff) != 0 {
+	if r.Err() == nil && flags & ^uint64(0xffffff) != 0 {
 		r.Failf("invalid func summary flags 0x%x", flags)
 		return
 	}
@@ -616,6 +628,7 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 		fs.MakeFuncInParamMask = r.ReadUvarint()
 	}
 	fs.LocalRecover = flags&(1<<22) != 0
+	hasBoxedTypeRoots := flags&(1<<23) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()
@@ -624,6 +637,9 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	fs.IfaceCallSlots = r.ReadInternedStrings()
 	fs.IfaceMethodNames = r.ReadInternedStrings()
 	fs.BoxedImpls = r.ifaceImpls()
+	if hasBoxedTypeRoots {
+		fs.BoxedTypeRoots = r.u32Slice()
+	}
 	fs.BoxedTypes = r.ReadInternedStrings()
 	fs.TypeAssertTypes = r.ReadInternedStrings()
 	fs.FuncValSigs = r.funcSigTargets()

@@ -24,6 +24,7 @@ type entryMainOpts struct {
 	noGoSpawn       bool
 	useRuntimeTLS   bool
 	checkUncaughtEH bool
+	goJSMode        bool
 }
 
 // buildEntryMainCGU synthesizes the minimal executable startup entry CGU
@@ -221,6 +222,9 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 			Vis:     lir.VisDefault,
 		})
 	}
+	if opts.goJSMode && spec != nil && spec.IsWasm() {
+		declareGoJSRuntimeHooks(cgu, declared, tyI32, tyPtr)
+	}
 
 	var params []lir.ParamSpec
 	var mainAttr lir.FuncAttr
@@ -288,6 +292,8 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		if initArgsEnvSym != "" && (spec == nil || !spec.IsWasm()) {
 			pEnvp := blk.AddValue(lir.OpParam, tyPtr, 2, "")
 			callGo(initArgsEnvSym, pArgc.ID, pArgv.ID, pEnvp.ID)
+		} else if opts.goJSMode && spec != nil && spec.IsWasm() {
+			callGo("runtime.rtJSInitArgsEnv", pArgc.ID, pArgv.ID)
 		}
 	}
 	if wantWorkerStack {
@@ -331,6 +337,12 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	if opts.runMainSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
 		mainPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, mainSym)
 		callGo(opts.runMainSym, mainPtr.ID)
+	} else if opts.goJSMode && spec != nil && spec.IsWasm() {
+		mainPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, mainSym)
+		callGo("runtime.rtJSRunMain", mainPtr.ID)
+		if wantCheckUncaughtEH {
+			callGo("runtime.ehCheckUncaught")
+		}
 	} else {
 		callGo(mainSym)
 		if wantCheckUncaughtEH {
@@ -362,6 +374,10 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		argv := sblk.AddValue(lir.OpConstNull, tyPtr, 0, "")
 		sblk.AddValue(lir.OpCall, tyI32, 0, "main", argc.ID, argv.ID)
 		sblk.Set(lir.BlockRet, nil, nil)
+
+		if opts.goJSMode {
+			emitGoJSWasmExports(cgu, mainAttr, tyVoid, tyI32, tyPtr)
+		}
 	}
 
 	if err := cgu.Verify(); err != nil {
@@ -382,7 +398,7 @@ func shouldUseMinimalDirectMain(
 	cfg build.Config,
 	hasGCRoots, hasPkgInits, hasNativeOrCgo bool,
 ) bool {
-	if prepared == nil || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() || prepared.cguRequiresRuntime || hasGCRoots || hasPkgInits || hasNativeOrCgo {
+	if prepared == nil || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() || prepared.cguRequiresRuntime || hasGCRoots || hasPkgInits || hasNativeOrCgo || isGoJSWasmSpec(prepared.spec) {
 		return false
 	}
 	if cfg.Race || cfg.ASan || cfg.MSan || cfg.PthreadStackSize > 0 {
@@ -558,6 +574,9 @@ func planExeEntryMain(
 	}
 
 	opts := entryMainOpts{useRuntimeTLS: true}
+	if isGoJSWasmSpec(prepared.spec) {
+		opts.goJSMode = true
+	}
 	if prepared.spec != nil && prepared.spec.IsFreestanding() &&
 		(prepared.facts == nil || !prepared.facts.ClosedTypeDomain() ||
 			prepared.facts.ProgramCaps().RuntimeInitFlags&(goir.UsesPanic|goir.UsesConcurrency) != 0) {

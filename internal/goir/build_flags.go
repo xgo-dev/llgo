@@ -88,11 +88,47 @@ func (b *pkgBuilder) ensureExternWeakFunc(fn *gotypes.Func, sym string, sig *got
 	return true
 }
 
+// ensureWasmImportDecl registers a deduplicated bodyless Func declaration with
+// WasmImport provenance in b.pkg whenever a cross-package //go:wasmimport
+// function is called, taken as a function value, or stored in a static global.
+func (b *pkgBuilder) ensureWasmImportDecl(fn *gotypes.Func, sym string, sig *gotypes.Signature) {
+	if fn == nil || sym == "" || sig == nil || fn.Pkg() == b.rawPkg || b.pkg.Func(sym).Valid() {
+		return
+	}
+	obj := b.lookupObject(fn)
+	if obj == nil {
+		return
+	}
+	ls, hasLS := obj.LinkSpec()
+	if !hasLS || ls.WasmModule == "" || ls.WasmName == "" {
+		return
+	}
+	pol := b.basePkgPolicy() | b.funcPolicy[fn]
+	if obj.IsNonBlocking() {
+		pol |= PolicyNonBlocking
+	}
+	if obj.IsNoEscape() {
+		pol |= PolicyNoEscape
+	}
+	if obj.IsUintptrEscapes() {
+		pol |= PolicyUintptrEscapes
+	}
+	if obj.IsWeak() {
+		pol |= PolicyWeak
+	}
+	declSig := b.types.lowerFuncSig(sig, directive.CallConvGo, true, ls.Variadic)
+	fb := b.pkg.NewFuncBuilder(sym, declSig)
+	fb.SetPolicy(pol)
+	fb.SetWasmImport(ls.WasmModule, ls.WasmName)
+	b.pkg.AddFunc(fb)
+}
+
 func (fl *funcLowerer) emitFuncAddr(fn *gotypes.Func, sym string, sig *gotypes.Signature, sigTID TypeID, pos token.Pos) int {
 	var flags ValueFlags
 	if fl.b.ensureExternWeakFunc(fn, sym, sig) {
 		flags |= FlagExternWeak
 	}
+	fl.b.ensureWasmImportDecl(fn, sym, sig)
 	return fl.emit(irVal{
 		op:     OpFuncAddr,
 		typeID: sigTID,

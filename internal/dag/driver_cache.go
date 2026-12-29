@@ -469,7 +469,7 @@ type diskL2Index struct {
 }
 
 func newL2EntryFromDisk(pkgPath string, srcDigest, l2Key [32]byte, diskL2 *diskL2Index) *l2Entry {
-	return &l2Entry{
+	e := &l2Entry{
 		pkgPath:       pkgPath,
 		srcDigest:     srcDigest,
 		l2Key:         l2Key,
@@ -485,6 +485,9 @@ func newL2EntryFromDisk(pkgPath string, srcDigest, l2Key [32]byte, diskL2 *diskL
 		asmGoAsmH:     diskL2.AsmGoAsmH,
 		asmSymAliases: diskL2.AsmSymAliases,
 	}
+	e.exportSaved.Store(true)
+	e.summarySaved.Store(true)
+	return e
 }
 
 func loadDiskL2Index(dc *DiskCache, l2Key [32]byte) (*diskL2Index, bool) {
@@ -546,15 +549,16 @@ func loadDiskL2Summary(dc *DiskCache, l2Key [32]byte) ([]byte, bool) {
 	return raw, true
 }
 
-func saveDiskL2Summary(dc *DiskCache, l2Key [32]byte, raw []byte) {
+func saveDiskL2Summary(dc *DiskCache, l2Key [32]byte, raw []byte) bool {
 	if dc == nil || len(raw) == 0 {
-		return
+		return false
 	}
 	key := deriveDiskKey("llgo-disk-l2sum-v3", l2Key)
 	if dc.Has(key) {
-		return
+		return true
 	}
-	_, _ = dc.PutBytes(key, raw)
+	_, err := dc.PutBytes(key, raw)
+	return err == nil
 }
 
 func loadDiskL2ExportIR(dc *DiskCache, l2Key [32]byte) (*goir.Package, bool) {
@@ -576,31 +580,21 @@ func loadDiskL2ExportIR(dc *DiskCache, l2Key [32]byte) (*goir.Package, bool) {
 	return pkg, true
 }
 
-func saveDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) {
+func saveDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) bool {
 	if dc == nil || pkg == nil {
-		return
+		return false
 	}
 	key := deriveDiskKey("llgo-disk-l2exp-v1", l2Key)
 	if dc.Has(key) {
-		return
+		return true
 	}
-	var inlineSyms map[string]bool
-	isRuntime := pkg.PkgPath() == "runtime"
-	if sum := pkg.Summary(); sum != nil {
-		for _, fs := range sum.Funcs {
-			if fs.InlineCandidate || (isRuntime && goir.IsRuntimeInlineHelper(fs.Sym)) {
-				if inlineSyms == nil {
-					inlineSyms = make(map[string]bool)
-				}
-				inlineSyms[fs.Sym] = true
-			}
-		}
-	}
+	inlineSyms := pkg.SummaryInlineSyms(pkg.PkgPath() == "runtime")
 	raw, err := goir.EncodeExportedBodies(pkg, inlineSyms)
 	if err != nil || len(raw) == 0 {
-		return
+		return false
 	}
-	_, _ = dc.PutBytes(key, raw)
+	_, err = dc.PutBytes(key, raw)
+	return err == nil
 }
 
 func loadDiskPlan(dc *DiskCache, planKey [32]byte) (*ipa.ProgramFacts, bool) {

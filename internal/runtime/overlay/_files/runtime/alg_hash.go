@@ -263,7 +263,7 @@ var (
 
 func nextNaNHash(seed uintptr) uintptr {
 	x := uint64(rtFastrand()) | (uint64(rtFastrand()) << 32)
-	return seed ^ uintptr(x)
+	return wyFinish(uint64(seed) ^ x)
 }
 
 func f32hash(p unsafe.Pointer, seed uintptr) uintptr {
@@ -298,7 +298,7 @@ func c128hash(p unsafe.Pointer, seed uintptr) uintptr {
 
 func rtHashRegular(p unsafe.Pointer, size, h uintptr) uintptr {
 	if p == nil || size == 0 {
-		return h
+		return trimHash(h)
 	}
 	switch size {
 	case 4:
@@ -314,7 +314,7 @@ func rtHashRegular(p unsafe.Pointer, size, h uintptr) uintptr {
 // metadata for structs, arrays, interfaces, strings, floats, and regular memory.
 func rtTypeHash(t *rtABIType, p unsafe.Pointer, h uintptr) uintptr {
 	if t == nil {
-		return h
+		return trimHash(h)
 	}
 	if t.tflag&abiTFlagRegularMemory != 0 {
 		return rtHashRegular(p, t.size, h)
@@ -348,7 +348,7 @@ func rtTypeHash(t *rtABIType, p unsafe.Pointer, h uintptr) uintptr {
 		for i := uintptr(0); i < at.len; i++ {
 			h = rtTypeHash(at.elem, unsafe.Add(p, i*at.elem.size), h)
 		}
-		return h
+		return trimHash(h)
 	case abiKindStruct:
 		st := (*rtABIStructType)(unsafe.Pointer(t))
 		for i := range st.fields {
@@ -358,7 +358,7 @@ func rtTypeHash(t *rtABIType, p unsafe.Pointer, h uintptr) uintptr {
 			}
 			h = rtTypeHash(f.typ, unsafe.Add(p, f.offset), h)
 		}
-		return h
+		return trimHash(h)
 	default:
 		panicUnhashable(t)
 		return 0
@@ -367,13 +367,13 @@ func rtTypeHash(t *rtABIType, p unsafe.Pointer, h uintptr) uintptr {
 
 func ifaceHashValue(t *rtABIType, data unsafe.Pointer, seed uintptr) uintptr {
 	if t == nil {
-		return seed
+		return trimHash(seed)
 	}
 	if (t.tflag & abiTFlagRegularMemory) != 0 {
 		s := seed ^ uintptr(t.hash)
 		if rtypeIsDirectIface(t) {
 			u := uint64(uintptr(data))
-			return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(s)^0xe7037ed1a0b428db))
+			return wyFinish(wyMix(u^0xa0761d6478bd642f, uint64(s)^0xe7037ed1a0b428db))
 		}
 		if t.size == 8 && data != nil {
 			return memhash64(data, s)
@@ -383,7 +383,7 @@ func ifaceHashValue(t *rtABIType, data unsafe.Pointer, seed uintptr) uintptr {
 	kind := t.kind & abiKindMask
 	if kind == abiKindPointer || kind == abiKindChan || kind == abiKindUnsafePtr {
 		u := uint64(uintptr(data))
-		return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
+		return wyFinish(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
 	}
 	if kind == abiKindSlice || kind == abiKindMap || kind == abiKindFunc || kind == abiKindInvalid {
 		panicUnhashable(t)
@@ -397,26 +397,26 @@ func ifaceHashValue(t *rtABIType, data unsafe.Pointer, seed uintptr) uintptr {
 		// Direct-iface values are pointer-sized words; hash the word value directly
 		// without taking the address of a local (avoiding heap escape).
 		u := uint64(uintptr(data))
-		return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(s)^0xe7037ed1a0b428db))
+		return wyFinish(wyMix(u^0xa0761d6478bd642f, uint64(s)^0xe7037ed1a0b428db))
 	}
 	return rtTypeHash(t, data, s)
 }
 
 func interhash(p unsafe.Pointer, seed uintptr) uintptr {
 	if p == nil {
-		return seed
+		return trimHash(seed)
 	}
 	a := (*ifaceWord)(p)
 	if a.tab == nil {
-		return seed
+		return trimHash(seed)
 	}
 	t := (*rtABIITab)(a.tab).typ
 	if t == nil {
-		return seed
+		return trimHash(seed)
 	}
 	if k := t.kind & abiKindMask; k == abiKindPointer || k == abiKindChan || k == abiKindUnsafePtr {
 		u := uint64(uintptr(a.data))
-		return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
+		return wyFinish(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
 	}
 	return ifaceHashValue(t, a.data, seed)
 }
@@ -424,18 +424,18 @@ func interhash(p unsafe.Pointer, seed uintptr) uintptr {
 //go:linkname nilinterhash runtime.nilinterhash
 func nilinterhash(p unsafe.Pointer, seed uintptr) uintptr {
 	if p == nil {
-		return seed
+		return trimHash(seed)
 	}
 	a := (*ifaceWord)(p)
 	t := (*rtABIType)(a.tab)
 	if t == nil {
-		return seed
+		return trimHash(seed)
 	}
 	if (t.tflag & abiTFlagRegularMemory) != 0 {
 		s := seed ^ uintptr(t.hash)
 		if rtypeIsDirectIface(t) {
 			u := uint64(uintptr(a.data))
-			return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(s)^0xe7037ed1a0b428db))
+			return wyFinish(wyMix(u^0xa0761d6478bd642f, uint64(s)^0xe7037ed1a0b428db))
 		}
 		if t.size == 8 && a.data != nil {
 			return memhash64(a.data, s)
@@ -444,7 +444,7 @@ func nilinterhash(p unsafe.Pointer, seed uintptr) uintptr {
 	}
 	if k := t.kind & abiKindMask; k == abiKindPointer || k == abiKindChan || k == abiKindUnsafePtr {
 		u := uint64(uintptr(a.data))
-		return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
+		return wyFinish(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
 	}
 	return ifaceHashValue(t, a.data, seed)
 }

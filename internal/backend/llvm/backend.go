@@ -479,6 +479,10 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 	wantPCLN := opts.EmitObject && shouldProcessPCLN(rt, cgu, opts.PCLNMode)
 	wantWasmLineTables := rt.isWasm && opts.EmitObject && !opts.DebugInfo && opts.PCLNMode == backend.PCLNExternal && cgu.Debug != nil
 
+	if !opts.EmitIR && (opts.EmitObject || opts.EmitBitcode) {
+		return b.compileCGUStreaming(cgu, rt, opts, compat, wantPCLN, wantWasmLineTables)
+	}
+
 	var irText string
 	if opts.EmitIR || opts.EmitBitcode || (opts.EmitObject && (!wantPCLN || opts.DebugInfo || cgu.Debug == nil) && !wantWasmLineTables) {
 		irText, err = emitModuleIR(cgu, rt, opts, compat, nil)

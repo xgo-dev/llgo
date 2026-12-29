@@ -46,10 +46,22 @@ func wyRead8(p unsafe.Pointer) uint64 {
 
 //go:nosplit
 func wyFinish(v uint64) uintptr {
-	if unsafe.Sizeof(uintptr(0)) == 4 {
-		v ^= v >> 32
+	if unsafe.Sizeof(uintptr(0)) == 4 || GOARCH == "wasm" {
+		return uintptr(uint32(v ^ (v >> 32)))
 	}
 	return uintptr(v)
+}
+
+// trimHash matches GOROOT runtime/alg.go:trimHash: on GOARCH=wasm, uintptr is
+// 64-bit while internal/runtime/maps.Use64BitHash is false (depthToShift uses
+// 32 - depth), so all map hashes must keep the upper 32 bits zero.
+//
+//go:nosplit
+func trimHash(h uintptr) uintptr {
+	if GOARCH == "wasm" {
+		return uintptr(uint32(h))
+	}
+	return h
 }
 
 //go:nosplit

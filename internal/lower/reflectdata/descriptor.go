@@ -633,11 +633,13 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 				e.ensurePromotedMethodWrapper(m)
 			}
 			ifnSym := e.methodIfaceCallSym(concreteT, m)
+			e.recordUncommonMethodSig(concreteT, m, ifnSym)
 			ifnOff = b.addIndirFuncOff(ifnSym)
 			tfnSym := m.sym
 			if m.isValRecv && (!concreteT.Valid() || concreteT.Kind() == goir.TypePointer) {
 				tfnSym = ifnSym
 			}
+			e.recordUncommonMethodSig(concreteT, m, tfnSym)
 			tfnOff = b.addIndirFuncOff(tfnSym)
 		}
 		binary.LittleEndian.PutUint32(b.buf[mOff+4:mOff+8], uint32(mtypOff))

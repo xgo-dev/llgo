@@ -184,12 +184,7 @@ func isCrossPkgInlineCandidate(pkg *goir.Package, facts *ipa.ProgramFacts, sym s
 			return true
 		}
 	}
-	if sum := pkg.Summary(); sum != nil {
-		if fs, ok := sum.Func(sym); ok && fs.InlineCandidate {
-			return true
-		}
-	}
-	return false
+	return pkg.IsSummaryInlineCandidate(sym)
 }
 
 // analyzeReadOnlyClosureEnv inspects all OpClosureEnv instructions in callee
