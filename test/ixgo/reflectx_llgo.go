@@ -209,8 +209,10 @@ func collectPromotedStaticMethods(structT reflect.Type, forPtr bool, existing ma
 			}
 			// Preserve compiled static Ifn directly via dyncall.AddReflectOff (NOT dynamic tag),
 			// or preserve dynamic method tag if the embedded type itself is dynamic.
+			// Note: compact Rel32 TextOff values can be negative (high bits all 1), so
+			// only positive offsets with bit 28 set (and bits 29/30 clear) are dynamic tags.
 			ifnOff := am.ifn
-			if (ifnOff & (1 << 28)) == 0 {
+			if ifnOff <= 0 || (ifnOff&(1<<28)) == 0 || (ifnOff&((1<<30)|(1<<29))) != 0 {
 				resolved := dyncall.ResolveReflectOff(unsafe.Pointer(st), am.ifn)
 				if resolved == nil {
 					continue

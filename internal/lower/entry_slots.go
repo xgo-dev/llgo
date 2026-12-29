@@ -683,6 +683,9 @@ func (fl *funcLowerer) emitHeapTempAlloc(blk ssa.BlockID, elemT goir.Type, src g
 		callID = fl.lirFn.AddValue(blk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAllocNoScan", szVal)
 	} else {
 		rttiSym := reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), elemT)
+		if !fl.pl.seenGlobals[rttiSym] {
+			rttiSym = fl.pl.internTypeGCRTTI(elemT)
+		}
 		rttiPtr := fl.lirFn.AddValue(blk, lir.OpSymAddr, fl.tl.ptrT, 0, rttiSym)
 		callID = fl.lirFn.AddValue(blk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAlloc", szVal, rttiPtr)
 	}

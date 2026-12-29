@@ -2,6 +2,7 @@ package goir
 
 import (
 	"cmp"
+	"go/token"
 	"slices"
 	"strconv"
 	"strings"
@@ -439,7 +440,18 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 			}
 		case TypeInterface:
 			for mi := range t.NumMethods() {
+				m := t.Method(mi)
 				visitChild(t.MethodSig(mi))
+				if m.Name != "" && !token.IsExported(m.Name) {
+					mk := m.Name
+					if m.PkgPath != "" {
+						mk = m.PkgPath + "." + m.Name
+					}
+					methodEdges = append(methodEdges, MethodTypeEdge{
+						Receiver:  pk,
+						MethodKey: "iface:" + mk,
+					})
+				}
 			}
 		case TypeFunc:
 			for pi := range t.NumParams() {

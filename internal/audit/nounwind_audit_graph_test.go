@@ -478,8 +478,30 @@ var predeclaredNonPanicBuiltins = map[string]bool{
 //     in the map (already validated comparable/hashable on insert).
 func isVerifiedNonPanicIndirectCall(callerSym, targetName string) bool {
 	switch callerSym {
-	case "runtime.gcCollectImpl":
+	case "runtime.gcCollectImpl", "runtime.gcCollectMultiM":
 		return targetName == "gcPoolCleanup"
+	case "runtime.rtInvokeOptionalHook",
+		"runtime.rtInvokeOptionalHookWB",
+		"runtime.rtInvokeOptionalBoolHook",
+		"runtime.rtSyncProcPinSlow",
+		"runtime.rtInvokeNetpollPollNonBlockHook",
+		"runtime.rtInvokeNetpollPollDispatchHook",
+		"runtime.rtInvokeTimersPollHook",
+		"runtime.rtInvokeNextTimerDeadlineHook",
+		"runtime.rtRunSchedLoop",
+		"runtime.rtInvokeMutatorAssistHook",
+		"runtime.rtInvokeDriveConcCycleHook",
+		"runtime.rtInvokeChainCommitMultiMHook",
+		"runtime.rtInvokeLockedMParkWaitFlagHook",
+		"runtime.rtInvokeWaitForIdlePHook",
+		"runtime.rtSynctestOnNewG",
+		"runtime.rtSynctestOnExitG",
+		"runtime.rtSynctestOnMakeChan",
+		"runtime.rtSynctestCheckChan",
+		"runtime.rtSynctestChanBlock",
+		"runtime.rtSynctestSelectBlock",
+		"runtime.rtSynctestWakeAndReady":
+		return targetName == "fn"
 	case "runtime.rtCallTimerFunc",
 		"runtime.vdsoCallClockGettime",
 		"runtime.vdsoCallGetrandom":

@@ -475,6 +475,7 @@ func rtSleepNs(ns int64) {
 		pc := rtLeafSleepResumePC
 		if pc == 0 {
 			pc = rtResumeCodePtr(leafSleepResume)
+			rtLeafSleepResumePC = pc
 		}
 		rtPublishLeafFrame(frameRaw, pc)
 		return

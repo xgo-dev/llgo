@@ -275,6 +275,9 @@ func (ts *pTimers) wakeTime() int64 {
 //
 //go:nosplit
 func (ts *pTimers) addHeapLocked(t *rtTimer) {
+	rtSetOptionalHook(&gcHookTimersCleanZombies, rtFuncVal0Ptr(rtTimersCleanZombiesSTWImpl))
+	rtSetOptionalHook(&gcHookTimersPoll, rtFuncValTimersPollPtr(rtTimersPoll))
+	rtSetOptionalHook(&gcHookNextTimerDeadline, rtFuncValNextTimerDeadlinePtr(rtNextTimerDeadlineNs))
 	idx := ts.heapLen
 	ts.heapLen = idx + 1
 	w := t.when
@@ -400,7 +403,7 @@ func (ts *pTimers) adjustLocked(mp *mState, now int64, force bool) int64 {
 //
 //go:nosplit
 //go:nowritebarrierrec
-func rtTimersCleanZombiesSTW() {
+func rtTimersCleanZombiesSTWImpl() {
 	mask := rtAtomicLoadRelaxed64(&rtTimerActiveMask)
 	for m := mask; m != 0; {
 		i := rtTrailingZeros64(m)

@@ -9,6 +9,8 @@ import (
 	gotypes "go/types"
 	"slices"
 	"strings"
+
+	"github.com/xgo-dev/llgo/directive"
 )
 
 // MethodSlotKey returns the canonical signature-qualified method key
@@ -568,4 +570,23 @@ func callsWasmImport(p *Package, f Func) bool {
 		}
 	}
 	return false
+}
+
+// isBlockingNativeCallSym reports whether a native C/stdcall call target (or
+// indirect native call when rawSym == "") can emit a runtime.exitsyscall slow
+// path during lowering.
+func isBlockingNativeCallSym(p *Package, rawSym string) bool {
+	if rawSym == "" {
+		return true
+	}
+	if callee := p.Func(rawSym); callee.Valid() && callee.Policy()&PolicyNonBlocking != 0 {
+		return false
+	}
+	cSym := rawSym
+	if s, ok := strings.CutPrefix(cSym, "C."); ok {
+		cSym = s
+	} else if s, ok := strings.CutPrefix(cSym, "stdcall."); ok {
+		cSym = s
+	}
+	return !directive.IsAllowlistedNonBlockingC(cSym)
 }

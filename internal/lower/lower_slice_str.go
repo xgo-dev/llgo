@@ -3,7 +3,6 @@ package lower
 import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -55,7 +54,7 @@ func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
 			// Zero-capacity make([]T, 0, 0): non-nil sentinel with zero runtime call.
 			ptrVal = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.gcZeroBase")
 		} else {
-			rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), elemT))
+			rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, fl.pl.typeGCRTTISym(elemT))
 			ptrVal = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeslice", rttiPtr, lenVal, capVal)
 			fl.setValDebug(ptrVal, v)
 			fl.markSafepoint(ptrVal, nil)

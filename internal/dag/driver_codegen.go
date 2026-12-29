@@ -335,7 +335,21 @@ func (d *Driver) buildReachableCodegenActions(
 
 				if l2.hasAsm {
 					asmSigs, asmGoAsmH, asmSymAliases := l2.asmMetaSnapshot()
-					pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, asmSigs, asmGoAsmH, asmSymAliases), [32]byte{}, baseCodegenCfg)
+					var asmLiveSyms map[string]bool
+					var asmSalt [32]byte
+					if pPath == "reflect" && prep.facts != nil && !prep.facts.IsSharedStdPkg(pPath) && !prep.facts.ProgramCaps().PluginHostOpenWorld {
+						asmLiveSyms = make(map[string]bool, 2)
+						if prep.facts.Func("reflect.callReflect").Reachable() {
+							asmLiveSyms["reflect.callReflect"] = true
+							asmSalt[0] |= 1
+						}
+						if prep.facts.Func("reflect.callMethod").Reachable() {
+							asmLiveSyms["reflect.callMethod"] = true
+							asmSalt[0] |= 2
+						}
+						asmSalt[1] = 2
+					}
+					pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, asmSigs, asmGoAsmH, asmSymAliases), asmSalt, baseCodegenCfg)
 					if refs, hit := loadKeyManifestRefs(diskCache, pl.asmManifestKey, true); hit {
 						pl.asmHit = true
 						pl.asmReady = refs
@@ -365,6 +379,7 @@ func (d *Driver) buildReachableCodegenActions(
 							Headers:    asmHeaders,
 							Sigs:       asmSigs,
 							SymAliases: asmSymAliases,
+							LiveSyms:   asmLiveSyms,
 						}, asmSrcs)
 						if asmErr != nil {
 							return fmt.Errorf("dag: stage 7 plan9asm %s: %w", pPath, asmErr)

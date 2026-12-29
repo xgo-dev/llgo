@@ -40,7 +40,7 @@ var (
 	_rtPreemptFlagPadPost [60]byte
 )
 
-var rtPreemptYieldResumePC uintptr
+var rtPreemptYieldResumePC uint64
 
 //go:nosplit
 func leafPreemptYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
@@ -51,13 +51,23 @@ func leafPreemptYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
 //go:nosplit
 //go:nowritebarrierrec
 func rtPreemptInitTrampoline() {
-	rtPreemptYieldResumePC = rtResumeCodePtr(leafPreemptYieldResume)
+	if rtAtomicLoad64(&rtPreemptYieldResumePC) != 0 {
+		return
+	}
+	if pc := rtResumeCodePtr(leafPreemptYieldResume); pc != 0 {
+		rtAtomicStore64(&rtPreemptYieldResumePC, uint64(pc))
+	}
 }
 
 //go:nosplit
 func preemptCheck() {
 	if rtPreemptCheck() {
-		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), rtPreemptYieldResumePC)
+		pc := uintptr(rtAtomicLoad64(&rtPreemptYieldResumePC))
+		if pc == 0 {
+			rtPreemptInitTrampoline()
+			pc = uintptr(rtAtomicLoad64(&rtPreemptYieldResumePC))
+		}
+		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc)
 	}
 }
 
@@ -406,8 +416,11 @@ func rtPreemptCheck() bool {
 		return false
 	}
 	if rtCanSuspend() && !ehInUnwind() {
-		if rtPreemptYieldResumePC == 0 {
-			return false
+		if rtAtomicLoad64(&rtPreemptYieldResumePC) == 0 {
+			rtPreemptInitTrampoline()
+			if rtAtomicLoad64(&rtPreemptYieldResumePC) == 0 {
+				return false
+			}
 		}
 		gp.clearFlag(gFlagParked)
 		gp.waitReason = waitReasonGosched

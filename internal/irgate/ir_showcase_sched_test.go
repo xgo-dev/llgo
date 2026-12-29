@@ -13,10 +13,20 @@ const runtimeSchedCoreShowcaseSrc = `package main
 import (
 	"runtime"
 	"time"
+	_ "unsafe"
 )
+
+//go:linkname probeCgoEnter runtime.cgocallbackEnter
+func probeCgoEnter(int32) int32
+
+//go:linkname probeCgoExit runtime.cgocallbackExit
+func probeCgoExit(int32)
 
 func main() {
 	done := make(chan struct{})
+	if len(done) > 1 {
+		probeCgoExit(probeCgoEnter(0))
+	}
 	go func() {
 		runtime.Gosched()
 		time.Sleep(time.Millisecond)

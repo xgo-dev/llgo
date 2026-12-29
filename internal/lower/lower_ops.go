@@ -211,7 +211,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		if v.HasFlag(goir.FlagNoScan) || !allocT.HasPointers() {
 			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAllocNoScan", szVal)
 		} else {
-			rttiSym := reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), allocT)
+			rttiSym := fl.pl.typeGCRTTISym(allocT)
 			rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, rttiSym)
 			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAlloc", szVal, rttiPtr)
 		}

@@ -132,6 +132,8 @@ func (e *emitter) populateMapType(b *typeDescBuilder, mapSym string, t goir.Type
 
 	b.putPtr(cs+0*ws, e.typeSym(keyT))
 	b.putPtr(cs+1*ws, e.typeSym(elemT))
+	e.enqueueType(keyT)
+	e.enqueueType(elemT)
 	b.putPtr(cs+2*ws, groupSym)
 	b.putPtr(cs+3*ws, hashValSym)
 	e.putWord(b.buf[cs+4*ws:cs+5*ws], uint64(gs.groupSize))
@@ -330,7 +332,7 @@ func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []conc
 		e.ensureRegularMemEqFuncVal(ws), gcSym, strText, isTypeNameExported(elem),
 	)
 	b.putPtr(cs, e.typeSym(elem))
-	ownerVisible := e.opts.SkipTypelinks || e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(elem)
+	ownerVisible := e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(elem)
 	e.writeUncommonMethods(b, goir.Type{}, typeDeclPkgPath(elem), methods, uncommonOff, methodsOff, ownerVisible)
 	b.finishWithLinkage(sym, linkage, e.symVis())
 	e.recordSyntheticElemTypelink(elem, sym, strText)
@@ -350,6 +352,7 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID, recordTypelink b
 	}
 	if fnSig.NumParams() == 0 {
 		sym := e.typeSym(fnSig)
+		e.enqueueType(fnSig)
 		if recordTypelink && !e.opts.SkipTypelinks && !fnSig.CallConv().IsNative() {
 			e.recordEmittedTypeSym(sym, formatGoTypeString(fnSig, e.pkgNames, nil))
 		}
@@ -366,6 +369,7 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID, recordTypelink b
 	desc := encodeCanonicalFuncParts(params, results, fnSig.IsVariadic(), fnSig.CallConv(), nil)
 	if existing, ok := e.unnamedFuncByDesc[desc]; ok {
 		sym := e.typeSym(existing)
+		e.enqueueType(existing)
 		if recordTypelink && !e.opts.SkipTypelinks && !fnSig.CallConv().IsNative() {
 			e.recordEmittedTypeSym(sym, formatGoTypeString(existing, e.pkgNames, nil))
 		}
@@ -425,10 +429,12 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID, recordTypelink b
 	pos := kindEnd
 	for _, pt := range params {
 		b.putPtr(pos, e.typeSym(pt))
+		e.enqueueType(pt)
 		pos += ws
 	}
 	for _, rt := range results {
 		b.putPtr(pos, e.typeSym(rt))
+		e.enqueueType(rt)
 		pos += ws
 	}
 	b.finish(sym, e.symVis())

@@ -5,7 +5,6 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -176,7 +175,7 @@ func (fl *funcLowerer) emitMakeSliceTrapGuard(v goir.Value, elemT goir.Type, con
 	bTrap := fl.lirFn.AddBlock()
 	bOK := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bTrap, bOK})
-	rttiPtr := fl.lirFn.AddValue(bTrap, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), elemT))
+	rttiPtr := fl.lirFn.AddValue(bTrap, lir.OpSymAddr, fl.tl.ptrT, 0, fl.pl.typeGCRTTISym(elemT))
 	pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeslice", rttiPtr, lenVal, capVal)
 	fl.setValDebug(pCall, v)
 	fl.markSafepoint(pCall, nil)

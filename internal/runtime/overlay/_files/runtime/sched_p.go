@@ -445,8 +445,11 @@ func rtReacquirePFromSyscall(mp *mState) {
 			}
 		}
 
-		got := rtWaitForIdlePLoop((*pState)(mp.oldP))
+		got := rtInvokeWaitForIdlePHook((*pState)(mp.oldP))
 		rtExitIdleM(mp)
+		if got == nil {
+			continue
+		}
 		if got.id < rtNumProcs() {
 			rtAttachP(mp, got)
 			return

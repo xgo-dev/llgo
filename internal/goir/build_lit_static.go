@@ -121,6 +121,52 @@ func (b *pkgBuilder) isPureInitExpr(expr ast.Expr) bool {
 	return pure
 }
 
+// isTrivialNoPanicBlankInit reports whether expr is a provably side-effect-free,
+// non-panicking compile-time assertion initializer (e.g. `var _ io.Reader = (*T)(nil)`
+// or `var _ fs.StatFS = dirFS("")`) whose discarded value can be omitted from pkg.init.
+func (b *pkgBuilder) isTrivialNoPanicBlankInit(expr ast.Expr) bool {
+	if expr == nil {
+		return true
+	}
+	switch x := expr.(type) {
+	case *ast.ParenExpr:
+		return b.isTrivialNoPanicBlankInit(x.X)
+	case *ast.BasicLit:
+		return true
+	case *ast.Ident:
+		if tv, ok := b.info.Types[x]; ok && (tv.Value != nil || tv.IsNil()) {
+			return true
+		}
+		return false
+	case *ast.UnaryExpr:
+		if x.Op == token.AND {
+			if cl, ok := x.X.(*ast.CompositeLit); ok {
+				return b.isTrivialNoPanicBlankInit(cl)
+			}
+		}
+		return false
+	case *ast.CompositeLit:
+		for _, elt := range x.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if !b.isTrivialNoPanicBlankInit(kv.Value) {
+					return false
+				}
+			} else if !b.isTrivialNoPanicBlankInit(elt) {
+				return false
+			}
+		}
+		return true
+	case *ast.CallExpr:
+		if len(x.Args) == 1 {
+			if tv, ok := b.info.Types[x.Fun]; ok && tv.IsType() {
+				return b.isTrivialNoPanicBlankInit(x.Args[0])
+			}
+		}
+		return false
+	}
+	return false
+}
+
 // precomputeStaticGlobalInits evaluates static initializers in dependency order
 // (b.info.InitOrder) while tracking whether earlier initializers could have
 // mutated any package variable. During the clean prefix, immutable same-package

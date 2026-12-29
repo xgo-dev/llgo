@@ -57,8 +57,10 @@ type analyzeState struct {
 	slotMayRecover       map[string]bool
 
 	allMTActivated      bool
+	openMTActivated     bool
 	methodMetaActivated bool
 	anyMissingReach     bool
+	rtSeeded            map[string]bool
 
 	importPkgQueue []string
 	importPkgHead  int
@@ -74,13 +76,21 @@ type analyzeState struct {
 	funcHead       int
 	slotQueue      []string
 	slotHead       int
+	visTypeQueue   []string
+	visTypeHead    int
 
-	sortedSlotTargets     map[string][]string
-	typeChildren          map[string][]string
-	methodEdgesByRecv     map[string][]goir.MethodTypeEdge
-	validImmutableGlobals map[string]goir.ImmutableGlobalBinding
-	trace                 *maySuspendTrace
-	attrTrace             *attrTraceSet
+	sortedSlotTargets       map[string][]string
+	visTypeGraphBuilt       bool
+	typeChildren            map[string][]string
+	methodEdgesByRecv       map[string][]goir.MethodTypeEdge
+	methodRecvPkg           map[string]string
+	methodsByNamedRecv      map[string][]string
+	visTypeReachable        map[string]bool
+	visUnexpMethodKeys      map[string]bool
+	visConcreteUnexpMethods map[string][]string
+	validImmutableGlobals   map[string]goir.ImmutableGlobalBinding
+	trace                   *maySuspendTrace
+	attrTrace               *attrTraceSet
 }
 
 func (a *analyzeState) isOpenIfaceWorld() bool {
@@ -113,40 +123,45 @@ func runAnalyzeFull(summaries []*goir.RawSummary, opts PlanOptions, trace *maySu
 			inlineSummaries: make(map[string]goir.FuncSummary),
 			pkgSliceHash:    make(map[string][32]byte, len(summaries)),
 		},
-		pkgByPath:              make(map[string]*goir.RawSummary, len(summaries)),
-		pkgSeedAll:             make(map[string]bool),
-		pkgSkipCrossInline:     make(map[string]bool),
-		pkgSuppressLoopPreempt: make(map[string]bool),
-		requestedSharedStd:     make(map[string]bool, len(opts.KeepAllSafeStd)),
-		effectiveSharedStd:     make(map[string]bool, len(opts.KeepAllSafeStd)),
-		funcBySym:              make(map[string]funcRecord, totalFuncs),
-		defToInitStmt:          make(map[string][]initStmtKey),
-		symRefsPkg:             make(map[string][]string),
-		importersOf:            make(map[string][]string),
-		inImportGraph:          make(map[string]bool, len(summaries)),
-		pkgReachable:           make(map[string]bool, len(summaries)),
-		pkgInitReachable:       make(map[string]bool, len(summaries)),
-		initStmtLive:           make(map[string][]bool, len(summaries)),
-		symReachable:           make(map[string]bool, totalFuncs),
-		funcReachable:          make(map[string]bool, totalFuncs),
-		slotCalled:             make(map[string]bool),
-		liveBoxedBySlot:        make(map[string]map[string]struct{}),
-		liveBoxedByMethodKey:   make(map[string]map[string]struct{}),
-		pkgMethodsByKey:        make(map[string]map[string][]string, len(summaries)),
-		liveMethodNames:        make(map[string]bool),
-		ifaceMethodSets:        make(map[string][]string),
-		qualSlotsByBare:        make(map[string][]string),
-		liveRecvSlots:          make(map[string]map[string]recvSlotTarget),
-		slotNoDevirt:           make(map[string]bool),
-		slotHasEmbeddedDeleg:   make(map[string]bool),
-		slotDelegations:        make(map[string]map[string]struct{}),
-		slotMaySusp:            make(map[string]bool),
-		slotMayPanic:           make(map[string]bool),
-		slotMayRecover:         make(map[string]bool),
-		allMTActivated:         opts.PluginHostOpenWorld,
-		methodMetaActivated:    opts.PluginHostOpenWorld,
-		trace:                  trace,
-		attrTrace:              attrTrace,
+		pkgByPath:               make(map[string]*goir.RawSummary, len(summaries)),
+		pkgSeedAll:              make(map[string]bool),
+		pkgSkipCrossInline:      make(map[string]bool),
+		pkgSuppressLoopPreempt:  make(map[string]bool),
+		requestedSharedStd:      make(map[string]bool, len(opts.KeepAllSafeStd)),
+		effectiveSharedStd:      make(map[string]bool, len(opts.KeepAllSafeStd)),
+		funcBySym:               make(map[string]funcRecord, totalFuncs),
+		defToInitStmt:           make(map[string][]initStmtKey),
+		symRefsPkg:              make(map[string][]string),
+		importersOf:             make(map[string][]string),
+		inImportGraph:           make(map[string]bool, len(summaries)),
+		pkgReachable:            make(map[string]bool, len(summaries)),
+		pkgInitReachable:        make(map[string]bool, len(summaries)),
+		initStmtLive:            make(map[string][]bool, len(summaries)),
+		symReachable:            make(map[string]bool, totalFuncs),
+		funcReachable:           make(map[string]bool, totalFuncs),
+		slotCalled:              make(map[string]bool),
+		liveBoxedBySlot:         make(map[string]map[string]struct{}),
+		liveBoxedByMethodKey:    make(map[string]map[string]struct{}),
+		pkgMethodsByKey:         make(map[string]map[string][]string, len(summaries)),
+		liveMethodNames:         make(map[string]bool),
+		ifaceMethodSets:         make(map[string][]string),
+		qualSlotsByBare:         make(map[string][]string),
+		liveRecvSlots:           make(map[string]map[string]recvSlotTarget),
+		slotNoDevirt:            make(map[string]bool),
+		slotHasEmbeddedDeleg:    make(map[string]bool),
+		slotDelegations:         make(map[string]map[string]struct{}),
+		slotMaySusp:             make(map[string]bool),
+		slotMayPanic:            make(map[string]bool),
+		slotMayRecover:          make(map[string]bool),
+		allMTActivated:          opts.PluginHostOpenWorld,
+		openMTActivated:         opts.PluginHostOpenWorld,
+		methodMetaActivated:     opts.PluginHostOpenWorld,
+		visTypeReachable:        make(map[string]bool),
+		visUnexpMethodKeys:      make(map[string]bool),
+		visConcreteUnexpMethods: make(map[string][]string),
+		rtSeeded:                make(map[string]bool, 16),
+		trace:                   trace,
+		attrTrace:               attrTrace,
 	}
 
 	a.indexSummaries(summaries)
@@ -156,21 +171,9 @@ func runAnalyzeFull(summaries []*goir.RawSummary, opts PlanOptions, trace *maySu
 
 	a.seedRoots()
 	a.drainWorklists()
-	// Packages with SeedAllFuncsInReach (e.g. runtime) are implicitly required
-	// whenever any package is reachable; ensure they are seeded even if roots
-	// were discovered dynamically during drain.
-	if len(a.pkgReachable) > 0 {
-		seededRuntime := false
-		for _, pkgPath := range a.sortedPkgPaths {
-			if a.pkgSeedAll[pkgPath] && !a.pkgReachable[pkgPath] {
-				a.markPkgReachable(pkgPath)
-				seededRuntime = true
-			}
-		}
-		if seededRuntime {
-			a.drainWorklists()
-		}
-	}
+	a.ensureRuntimePkgSeeded()
+	a.seedDemandRuntimeRoots()
+	a.drainWorklists()
 	a.finalizeSortedSlotTargets()
 	a.analyzeTypeDomain()
 	var activeGoSpawn bool
@@ -178,7 +181,16 @@ func runAnalyzeFull(summaries []*goir.RawSummary, opts PlanOptions, trace *maySu
 	if !activeGoSpawn && !a.anyMissingReach && !a.opts.PluginHostOpenWorld {
 		a.pf.caps.RuntimeInitFlags &^= goir.UsesGoSpawn
 	}
+	if a.seedPostAnalysisRuntimeRoots() {
+		a.drainWorklists()
+		a.finalizeSortedSlotTargets()
+	}
 	a.propagateCallFacts()
+	if a.seedSuspendRuntimeRootsIfNeeded() {
+		a.drainWorklists()
+		a.finalizeSortedSlotTargets()
+		a.propagateCallFacts()
+	}
 	a.buildIfaceSlots()
 	a.buildFactoryMethods()
 	a.publishInlineCandidates()
@@ -361,6 +373,7 @@ func (a *analyzeState) markConservativeMissingReach(dynamicIfaceMethod bool) {
 	}
 	a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
 	a.activateAllMethodTables()
+	a.maybeEscalateOpenAllMT()
 }
 
 func (a *analyzeState) seedRoots() {
@@ -381,15 +394,9 @@ func (a *analyzeState) seedRoots() {
 		}
 	}
 
-	// Packages with SeedAllFuncsInReach (e.g. runtime) are implicitly required
-	// whenever any package or root function is reachable.
-	if len(a.pkgReachable) > 0 || len(a.funcReachable) > 0 {
-		for _, pkgPath := range a.sortedPkgPaths {
-			if a.pkgSeedAll[pkgPath] {
-				a.markPkgReachable(pkgPath)
-			}
-		}
-	}
+	// Package runtime (and any SeedAllFuncsInReach package) is implicitly
+	// required whenever any package or root function is reachable.
+	a.ensureRuntimePkgSeeded()
 }
 
 func (a *analyzeState) markInImportGraph(pkgPath string) {
@@ -459,14 +466,6 @@ func (a *analyzeState) markFuncReachable(sym string) {
 	a.funcQueue = append(a.funcQueue, sym)
 }
 
-func (a *analyzeState) markSlotCalled(slot string) {
-	if slot == "" || a.slotCalled[slot] {
-		return
-	}
-	a.slotCalled[slot] = true
-	a.slotQueue = append(a.slotQueue, slot)
-}
-
 func (a *analyzeState) includeCaps(u goir.ReachUses) {
 	a.pf.caps.include(u)
 	if !a.methodMetaActivated && a.pf.caps.MethodMetadataObservable() {
@@ -474,6 +473,8 @@ func (a *analyzeState) includeCaps(u goir.ReachUses) {
 	}
 	if !a.allMTActivated && a.pf.caps.NeedsAllMethodTables() {
 		a.activateAllMethodTables()
+	} else {
+		a.maybeEscalateOpenAllMT()
 	}
 }
 
@@ -484,23 +485,8 @@ func (a *analyzeState) includeFuncCaps(u goir.ReachUses, hasBoundedMethodNames b
 	}
 	if !a.allMTActivated && a.pf.caps.NeedsAllMethodTables() {
 		a.activateAllMethodTables()
-	}
-}
-
-func (a *analyzeState) activateAllMethodTables() {
-	if a.allMTActivated {
-		return
-	}
-	a.allMTActivated = true
-	for _, methods := range a.liveBoxedBySlot {
-		for m := range methods {
-			a.markSymReachable(m)
-		}
-	}
-	for _, pkgPath := range a.sortedPkgPaths {
-		if a.pkgReachable[pkgPath] {
-			a.markPkgMethodsReachable(pkgPath)
-		}
+	} else {
+		a.maybeEscalateOpenAllMT()
 	}
 }
 
@@ -511,7 +497,8 @@ func (a *analyzeState) drainWorklists() {
 		a.initStmtHead < len(a.initStmtQueue) ||
 		a.symHead < len(a.symQueue) ||
 		a.funcHead < len(a.funcQueue) ||
-		a.slotHead < len(a.slotQueue) {
+		a.slotHead < len(a.slotQueue) ||
+		a.visTypeHead < len(a.visTypeQueue) {
 
 		for a.importPkgHead < len(a.importPkgQueue) {
 			pkgPath := a.importPkgQueue[a.importPkgHead]
@@ -589,15 +576,19 @@ func (a *analyzeState) drainWorklists() {
 				a.markPkgInitReachable(pkgPath)
 			}
 
-			retainAll := a.pkgSeedAll[pkgPath] || isShared
+			retainAll := a.pkgSeedAll[pkgPath] || isShared || (pkgPath == "runtime" && a.retainAllRuntime())
 			for i := range s.Funcs {
 				fs := &s.Funcs[i]
 				if fs.Sym == "" {
 					continue
 				}
-				if retainAll || fs.IsRoot || (a.allMTActivated && !fs.IsDecl && !fs.NoInterface && isMethodFuncSym(fs.Sym)) {
+				keepMethod := a.shouldKeepPkgMethodOnReach(pkgPath, fs)
+				if retainAll || fs.IsRoot || keepMethod {
 					a.markFuncReachable(fs.Sym)
 				}
+			}
+			if pkgPath == "runtime" {
+				a.seedDemandRuntimeRoots()
 			}
 			if !a.allMTActivated {
 				a.markPkgLiveMethodNames(pkgPath)
@@ -679,6 +670,11 @@ func (a *analyzeState) drainWorklists() {
 			a.markPkgReachable(rec.pkgPath)
 			fs := rec.fs
 			a.includeFuncCaps(fs.ReachUses, len(fs.IfaceMethodNames) > 0)
+			if a.allMTActivated && !a.openMTActivated {
+				for _, tk := range fs.BoxedTypes {
+					a.enqueueVisType(tk)
+				}
+			}
 			for _, mk := range fs.IfaceMethodNames {
 				a.addLiveMethodName(mk)
 			}
@@ -686,6 +682,7 @@ func (a *analyzeState) drainWorklists() {
 				a.recordFuncBoxedImpls(rec.pkgPath, s, fs)
 			}
 			for _, callee := range fs.DirectCalls {
+				a.checkBlockingNativeCallee(rec.pkgPath, callee)
 				a.markSymReachableFrom(rec.pkgPath, callee)
 			}
 			for _, ref := range fs.DataRefs {
@@ -722,6 +719,12 @@ func (a *analyzeState) drainWorklists() {
 				a.markSlotCalled(emb)
 			}
 		}
+		for a.visTypeHead < len(a.visTypeQueue) {
+			tk := a.visTypeQueue[a.visTypeHead]
+			a.visTypeHead++
+			a.processVisType(tk)
+		}
+		a.seedDemandRuntimeRoots()
 	}
 }
 

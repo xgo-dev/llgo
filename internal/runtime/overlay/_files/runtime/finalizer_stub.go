@@ -19,16 +19,6 @@ func gcAddCleanup(ptr unsafe.Pointer, cb func()) uint64 {
 func gcStopCleanup(id uint64) { _ = id }
 
 //go:nosplit
-func gcScanFinRoots() {}
-
-//go:nosplit
-//go:nowritebarrierrec
-func gcProcessFinalizers() {}
-
-//go:nosplit
-func gcScheduleFinalizers() {}
-
-//go:nosplit
 func gcFinQueuedSnapshot() uint64 { return 0 }
 
 //go:nosplit

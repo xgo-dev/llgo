@@ -78,6 +78,7 @@ func rtReflectAddOff(ptr unsafe.Pointer) int32 {
 	if ptr == nil {
 		return 0
 	}
+	rtSetOptionalHook(&gcHookScanDynIfaceRoots, rtFuncVal0Ptr(gcScanDynIfaceRootsImpl))
 	reflectOffLock.lock()
 	id := int32(reflectOffNext)
 	if id <= 0 || id >= reflectOffDynMethodTag {
@@ -248,6 +249,7 @@ func rtDynMethodSetInsertLocked(ptr unsafe.Pointer, ftyp *rtABIFuncType) {
 // closure as a dynamic method implementation (abi.Method.Ifn / Tfn) and returns
 // a tagged abi.TextOff keeping the closure GC-rooted for the process lifetime.
 func rtReflectAddDynamicMethodOff(fn any) int32 {
+	rtSetOptionalHook(&gcHookScanDynIfaceRoots, rtFuncVal0Ptr(gcScanDynIfaceRootsImpl))
 	ef := *(*efaceWord)(unsafe.Pointer(&fn))
 	if ef.typ == nil || ef.data == nil {
 		return 0
@@ -377,6 +379,7 @@ func rtRegisterDynItab(tab unsafe.Pointer, nMethods int) {
 	if tab == nil || nMethods <= 0 {
 		return
 	}
+	rtSetOptionalHook(&gcHookScanDynIfaceRoots, rtFuncVal0Ptr(gcScanDynIfaceRootsImpl))
 	entSz := unsafe.Sizeof(rtDynItabEnt{})
 	rtDynItabLock.lock()
 	oldSnap := (*rtDynItabSnap)(rtAtomicLoadPtr(&rtDynItabSnapPtr))
@@ -563,7 +566,7 @@ func rtResolveReflectCallFn(fn unsafe.Pointer) unsafe.Pointer {
 // closure, and dynamic itab tables so GC preserves them across collections.
 //
 //go:nosplit
-func gcScanDynIfaceRoots() {
+func gcScanDynIfaceRootsImpl() {
 	ptrSz := unsafe.Sizeof(unsafe.Pointer(nil))
 	if table := rtAtomicLoadPtr(&reflectOffPtrs); table != nil {
 		gcShade(table)

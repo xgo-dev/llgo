@@ -35,9 +35,13 @@ var (
 	rtTypelinkOffPtr    unsafe.Pointer // *rtTypelinkOffCache, published atomically
 )
 
+// Tag bit in rtTypelinkNode.count marking compact 4-byte base-relative int32
+// offsets (target - &table) instead of pointer-sized absolute addresses.
+const rtTypelinkRel32Flag = ^uintptr(0) ^ (^uintptr(0) >> 1)
+
 //go:nosplit
 func rtRegisterTypelinks(node *rtTypelinkNode) {
-	if node == nil || node.types == nil || node.count == 0 {
+	if node == nil || node.types == nil || node.count&^rtTypelinkRel32Flag == 0 {
 		return
 	}
 	rtTypelinkLock.lock()
@@ -108,7 +112,7 @@ func rtBuildSortedTypelinks() []unsafe.Pointer {
 	gen = rtTypelinkGen
 	var total uintptr
 	for n := head; n != nil; n = n.next {
-		total += n.count
+		total += n.count &^ rtTypelinkRel32Flag
 	}
 	rtTypelinkLock.unlock()
 	if total == 0 {
@@ -119,7 +123,18 @@ func rtBuildSortedTypelinks() []unsafe.Pointer {
 	all := unsafe.Slice((*unsafe.Pointer)(buf), int(total))
 	idx := 0
 	for n := head; n != nil && idx < int(total); n = n.next {
-		for i := uintptr(0); i < n.count && idx < int(total); i++ {
+		cnt := n.count &^ rtTypelinkRel32Flag
+		if (n.count & rtTypelinkRel32Flag) != 0 {
+			for i := uintptr(0); i < cnt && idx < int(total); i++ {
+				off := *(*int32)(unsafe.Add(n.types, i*4))
+				if off != 0 {
+					all[idx] = unsafe.Add(n.types, int(off))
+					idx++
+				}
+			}
+			continue
+		}
+		for i := uintptr(0); i < cnt && idx < int(total); i++ {
 			p := *(*unsafe.Pointer)(unsafe.Add(n.types, i*ptrSz))
 			if p != nil {
 				all[idx] = p
