@@ -141,6 +141,12 @@ SECTIONS
     *(.scommon)
     *(.dynbss)
     *(.bss .bss.* .gnu.linkonce.b.*)
+    /* lwIP parks its big static tables in .psram_bss.*; with no PSRAM on
+       this chip they belong in .bss.  Left as orphans they become separate
+       PROGBITS segments, which shifts .text's file offset away from the
+       _text_off the layout above promised (the bootloader's MMU-page
+       check then rejects the app). */
+    *(.psram_bss .psram_bss.*)
     *(COMMON)
     . = ALIGN(. != 0 ? 32 / 8 : 1);
 
