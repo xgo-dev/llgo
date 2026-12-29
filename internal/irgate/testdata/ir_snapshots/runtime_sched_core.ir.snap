@@ -1296,41 +1296,39 @@ bb0:
   br i1 %v0, label %bb14, label %bb1
 bb1:
   fence seq_cst
-  %v1 = getelementptr inbounds i8, ptr @"runtime.rtPollWaitersPad", i64 128
-  %v2 = load atomic i32, ptr %v1 monotonic, align 4
-  %v3 = zext i32 %v2 to i64
-  %v4 = icmp sgt i64 %v3, 0
-  br i1 %v4, label %bb2, label %bb3
+  %v1 = call i64 @"runtime.rtPollWaiterCount"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v2 = icmp sgt i64 %v1, 0
+  br i1 %v2, label %bb2, label %bb3
 bb2:
   call void @"runtime.rtWakeP"(ptr swiftself nonnull dereferenceable(64) %arg1)
   br label %bb3
 bb3:
-  %v5 = load atomic i64, ptr @"runtime.rtExtWaiters" monotonic, align 8
-  %v6 = icmp ne i64 %v5, 0
-  br i1 %v6, label %bb4, label %bb13
+  %v3 = load atomic i64, ptr @"runtime.rtExtWaiters" monotonic, align 8
+  %v4 = icmp ne i64 %v3, 0
+  br i1 %v4, label %bb4, label %bb13
 bb4:
-  %v7 = lshr i64 %v5, 32
-  %v8 = trunc i64 %v7 to i32
-  %v9 = icmp ugt i32 %v8, 0
-  br i1 %v9, label %bb9, label %bb5
+  %v5 = lshr i64 %v3, 32
+  %v6 = trunc i64 %v5 to i32
+  %v7 = icmp ugt i32 %v6, 0
+  br i1 %v7, label %bb9, label %bb5
 bb5:
-  %v10 = trunc i64 %v5 to i32
-  %v11 = icmp ugt i32 %v10, 0
-  br i1 %v11, label %bb7, label %bb6
+  %v8 = trunc i64 %v3 to i32
+  %v9 = icmp ugt i32 %v8, 0
+  br i1 %v9, label %bb7, label %bb6
 bb6:
   br label %bb8
 bb7:
-  %v12 = load atomic i64, ptr @"runtime.rtTimerActiveMask" monotonic, align 8
-  %v13 = icmp ne i64 %v12, 0
+  %v10 = load atomic i64, ptr @"runtime.rtTimerActiveMask" monotonic, align 8
+  %v11 = icmp ne i64 %v10, 0
   br label %bb8
 bb8:
-  %v14 = phi i1 [ false, %bb6 ], [ %v13, %bb7 ]
+  %v12 = phi i1 [ false, %bb6 ], [ %v11, %bb7 ]
   br label %bb10
 bb9:
   br label %bb10
 bb10:
-  %v15 = phi i1 [ %v14, %bb8 ], [ true, %bb9 ]
-  br i1 %v15, label %bb11, label %bb12
+  %v13 = phi i1 [ %v12, %bb8 ], [ true, %bb9 ]
+  br i1 %v13, label %bb11, label %bb12
 bb11:
   call void @"runtime.rtWakeExtPoller"(ptr swiftself nonnull dereferenceable(64) %arg1)
   br label %bb12
