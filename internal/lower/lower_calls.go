@@ -470,6 +470,7 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		return nil
 	}
 	fnAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, v.SymName())
+	fl.lirFn.Value(fnAddr).AddFlags(lir.FlagFuncSym)
 	nCaps := v.NumArgs()
 	dstackSlot := ssa.NoValue
 	if v.HasFlag(goir.FlagCrossSuspend) && nCaps >= 2 {
@@ -668,7 +669,9 @@ func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
 		args = append(args, fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), t)))
 	}
 	if v.Op() == goir.OpGoSpawn {
-		args = append(args, fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, v.SymName()))
+		fnAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, v.SymName())
+		fl.lirFn.Value(fnAddr).AddFlags(lir.FlagFuncSym)
+		args = append(args, fnAddr)
 	}
 	if v.Op() == goir.OpChanMake && v.NumArgs() >= 1 {
 		args = append(args, fl.coerceMakeSizeToWord(v.Arg(0), fl.getVal(v.ArgID(0)), -1))

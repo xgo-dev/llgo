@@ -15,61 +15,15 @@ func inlineCallerCFG(
 	lookupSite func(ssa.ValueID) (goir.Func, bool, bool, []ssa.ValueID, *closureEnvPlan, bool),
 ) error {
 	rpo := callerDT.RPO()
-	nOldBlocks := caller.NumBlocks()
 	dropClo, bypassCloMem := collectDeadInlinedClosures(caller, rpo, lookupSite)
 
-	fb := caller.CloneInto(pkg)
-	fb.ResetCFG()
-	caller.CopyInlSites(fb)
+	rw := goir.NewCFGRewriter(pkg, caller, rpo)
+	fb := rw.Builder()
 
-	oldToEntry := make([]ssa.BlockID, nOldBlocks)
-	for _, oldBid := range rpo {
-		oldToEntry[oldBid] = fb.AddBlock()
-	}
-
-	valMap := make(map[ssa.ValueID]ssa.ValueID, caller.NumValues()*2)
-	tupleMap := make(map[ssa.ValueID][]ssa.ValueID)
-
-	type wiredEdge struct{ oldPredIdx int }
-	wiredPreds := make([][]wiredEdge, nOldBlocks)
-	emittedPhis := make([][]ssa.ValueID, nOldBlocks)
-	oldPhis := make([][]ssa.ValueID, nOldBlocks)
-
-	findOldPredIdx := func(oldSrc ssa.BlockID, oldSuccSlot int, oldTgt ssa.BlockID) int {
-		tb := caller.Block(oldTgt)
-		for pi := range tb.NumPreds() {
-			pe := tb.PredEdge(pi)
-			if pe.Block() == oldSrc && pe.Index() == oldSuccSlot {
-				return pi
-			}
-		}
-		return -1
-	}
-
-	for _, oldBid := range rpo {
+	for _, oldBid := range rw.RPO() {
 		ob := caller.Block(oldBid)
-		curBlk := oldToEntry[oldBid]
+		curBlk := rw.BeginBlock(oldBid).BlockID()
 
-		// 1. Emit OpPhi nodes for oldBid using already-wired forward edges.
-		for vi := range ob.NumValues() {
-			oldID := ob.ValueID(vi)
-			v := caller.Value(oldID)
-			if v.Op() != goir.OpPhi {
-				break
-			}
-			preds := wiredPreds[oldBid]
-			phiArgs := make([]ssa.ValueID, len(preds))
-			for k, wp := range preds {
-				phiArgs[k] = valMap[v.ArgID(wp.oldPredIdx)]
-			}
-			newPhi := fb.AddPhi(curBlk, v.TypeID(), phiArgs...)
-			fb.Value(newPhi).SetFlags(v.Flags())
-			valMap[oldID] = newPhi
-			emittedPhis[oldBid] = append(emittedPhis[oldBid], newPhi)
-			oldPhis[oldBid] = append(oldPhis[oldBid], oldID)
-		}
-
-		// 2. Emit non-Phi instructions, splicing multi-block callees at chosen OpCall sites.
 		for vi := range ob.NumValues() {
 			oldID := ob.ValueID(vi)
 			v := caller.Value(oldID)
@@ -80,15 +34,13 @@ func inlineCallerCFG(
 				continue
 			}
 			if memSrc, ok := bypassCloMem[oldID]; ok {
-				valMap[oldID] = valMap[memSrc]
+				rw.MapValue(oldID, rw.Lookup(memSrc))
 				continue
 			}
 
-			if v.Op() == goir.OpSelectN {
-				if elems, ok := tupleMap[v.ArgID(0)]; ok {
-					valMap[oldID] = elems[int(v.AuxInt())]
-					continue
-				}
+			if elem, ok := rw.ResolveSelectN(v); ok {
+				rw.MapValue(oldID, elem)
+				continue
 			}
 
 			if v.Op() == goir.OpCall || v.Op() == goir.OpCallIndirect {
@@ -97,16 +49,16 @@ func inlineCallerCFG(
 					if v.Op() == goir.OpCallIndirect {
 						argStart = 1
 					}
-					callMem := valMap[v.MemoryArg()]
+					callMem := rw.Lookup(v.MemoryArg())
 					callArgs := make([]ssa.ValueID, v.NumArgs()-argStart)
 					for ai := argStart; ai < v.NumArgs(); ai++ {
-						callArgs[ai-argStart] = valMap[v.ArgID(ai)]
+						callArgs[ai-argStart] = rw.Lookup(v.ArgID(ai))
 					}
 					var captureArgs []ssa.ValueID
 					if len(capIDs) > 0 {
 						captureArgs = make([]ssa.ValueID, len(capIDs))
 						for ci, cid := range capIDs {
-							captureArgs[ci] = valMap[cid]
+							captureArgs[ci] = rw.Lookup(cid)
 						}
 					}
 					nextBlk, outRes, outMem, err := spliceCallee(pkg, typeIdx, fb, curBlk, callMem, callArgs, captureArgs, envPlan, v, callee, crossPkg, runtimeHelper)
@@ -115,71 +67,29 @@ func inlineCallerCFG(
 					}
 					curBlk = nextBlk
 					if v.IsMemory() {
-						valMap[oldID] = outMem
+						rw.MapValue(oldID, outMem)
 					} else {
-						tupleMap[oldID] = append(outRes, outMem)
+						rw.MapTuple(oldID, append(outRes, outMem))
 					}
 					continue
 				}
 			}
 
-			newID, elems, err := cloneInst(pkg, typeIdx, nil, fb, curBlk, caller, v, valMap, false, false, nil)
+			newID, elems, err := cloneInst(rw, pkg, typeIdx, nil, curBlk, caller, v, false, false, nil)
 			if err != nil {
 				return err
 			}
 			if elems != nil {
-				tupleMap[oldID] = elems
+				rw.MapTuple(oldID, elems)
 			} else {
-				valMap[oldID] = newID
+				rw.MapValue(oldID, newID)
 			}
 		}
 
-		// 3. Wire block terminator from curBlk (which may be a post-inline merge block).
-		nSuccs := ob.NumSuccs()
-		targets := make([]ssa.BlockID, nSuccs)
-		for si := range nSuccs {
-			targets[si] = oldToEntry[ob.Succ(si)]
-		}
-		controls := make([]ssa.ValueID, ob.NumControls())
-		for ci := range ob.NumControls() {
-			controls[ci] = valMap[ob.Control(ci)]
-		}
-		var cases []int64
-		if ob.NumSwitchCases() > 0 {
-			cases = make([]int64, ob.NumSwitchCases())
-			for ci := range ob.NumSwitchCases() {
-				cases[ci] = ob.SwitchCase(ci)
-			}
-		}
-		spec := goir.BlockSpec{
-			Kind:     ob.Kind(),
-			Controls: controls,
-			Targets:  targets,
-			Cases:    cases,
-		}
-		for si := range nSuccs {
-			tgtOld := ob.Succ(si)
-			oldPredIdx := findOldPredIdx(oldBid, si, tgtOld)
-			wiredPreds[tgtOld] = append(wiredPreds[tgtOld], wiredEdge{oldPredIdx: oldPredIdx})
-			if len(emittedPhis[tgtOld]) > 0 {
-				incomings := make([]goir.PhiIncoming, len(emittedPhis[tgtOld]))
-				for pi, newPhi := range emittedPhis[tgtOld] {
-					oldPhi := caller.Value(oldPhis[tgtOld][pi])
-					incomings[pi] = goir.PhiIncoming{
-						Phi:   newPhi,
-						Value: valMap[oldPhi.ArgID(oldPredIdx)],
-					}
-				}
-				spec = spec.WithEdgePhis(si, incomings...)
-			}
-		}
-		fb.SetBlock(curBlk, spec)
-		stampBlockDebug(fb, curBlk, ob, nil)
+		rw.WireTerminator(oldBid, curBlk)
 	}
 
-	caller.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[id] })
-	caller.RemapVars(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[id] })
-	pkg.ReplaceFunc(fb)
+	rw.Finish(pkg, nil, "")
 	return nil
 }
 
@@ -223,61 +133,67 @@ func spliceCallee(
 		resTypes[ri] = rt
 	}
 
-	// Fast path: single-block BlockRet callee expands directly into entryBlk.
-	if callee.NumBlocks() == 1 && callee.Block(0).Kind() == goir.BlockRet {
-		cb := callee.Block(0)
-		cMap := make(map[ssa.ValueID]ssa.ValueID, callee.NumValues())
-		cTuples := make(map[ssa.ValueID][]ssa.ValueID)
-		curMem := callMem
-
-		for ci := range cb.NumValues() {
-			cid := cb.ValueID(ci)
+	cloneCalleeBlockVals := func(rw *goir.CFGRewriter, cb goir.Block, dstBlk ssa.BlockID, curMem ssa.ValueID) (ssa.ValueID, error) {
+		for vi := range cb.NumValues() {
+			cid := cb.ValueID(vi)
 			cv := callee.Value(cid)
+			if cv.Op() == goir.OpPhi {
+				continue
+			}
 			if envPlan != nil {
 				if envPlan.skipVals[cid] {
 					continue
 				}
 				if capIdx, ok := envPlan.loadCap[cid]; ok {
-					cMap[cid] = captureArgs[capIdx]
+					rw.MapValue(cid, captureArgs[capIdx])
 					continue
 				}
 			}
 			switch cv.Op() {
 			case goir.OpInitMem:
-				cMap[cid] = callMem
+				rw.MapValue(cid, callMem)
 				continue
 			case goir.OpParam:
-				cMap[cid] = callArgs[int(cv.AuxInt())]
+				rw.MapValue(cid, callArgs[int(cv.AuxInt())])
 				continue
 			case goir.OpSelectN:
-				if elems, ok := cTuples[cv.ArgID(0)]; ok {
-					mapped := elems[int(cv.AuxInt())]
-					cMap[cid] = mapped
+				if mapped, ok := rw.ResolveSelectN(cv); ok {
+					rw.MapValue(cid, mapped)
 					if cv.IsMemory() {
 						curMem = mapped
 					}
 					continue
 				}
 			}
-			newID, elems, cerr := cloneInst(pkg, typeIdx, typeMemo, fb, entryBlk, callee, cv, cMap, crossPkg, runtimeHelper, dbg)
+			newID, elems, cerr := cloneInst(rw, pkg, typeIdx, typeMemo, dstBlk, callee, cv, crossPkg, runtimeHelper, dbg)
 			if cerr != nil {
-				return 0, nil, ssa.NoValue, cerr
+				return ssa.NoValue, cerr
 			}
 			if elems != nil {
-				cTuples[cid] = elems
+				rw.MapTuple(cid, elems)
 				curMem = elems[len(elems)-1]
 			} else {
-				cMap[cid] = newID
+				rw.MapValue(cid, newID)
 				if cv.IsMemory() {
 					curMem = newID
 				}
 			}
 		}
+		return curMem, nil
+	}
 
+	// Fast path: single-block BlockRet callee expands directly into entryBlk.
+	if callee.NumBlocks() == 1 && callee.Block(0).Kind() == goir.BlockRet {
+		cb := callee.Block(0)
+		rw := goir.NewCFGRewriterWithBlocks(fb, callee, []ssa.BlockID{0}, []ssa.BlockID{entryBlk})
+		curMem, cerr := cloneCalleeBlockVals(rw, cb, entryBlk, callMem)
+		if cerr != nil {
+			return 0, nil, ssa.NoValue, cerr
+		}
 		if nRes > 0 {
 			results = make([]ssa.ValueID, nRes)
 			for ri := range nRes {
-				results[ri] = cMap[cb.Control(ri)]
+				results[ri] = rw.Lookup(cb.Control(ri))
 			}
 		}
 		return entryBlk, results, curMem, nil
@@ -285,7 +201,7 @@ func spliceCallee(
 
 	// General multi-block CFG splicing.
 	cdt := callee.DomTree()
-	frontiers := computeCalleeFrontiers(callee, cdt)
+	cdt.ComputeFrontiers(callee)
 	crpo := cdt.RPO()
 	nCBlocks := callee.NumBlocks()
 
@@ -307,11 +223,9 @@ func spliceCallee(
 					hasExistingMemPhi[cbid] = true
 				}
 			default:
-				if cv.IsMemory() {
-					if !isMemDef[cbid] {
-						isMemDef[cbid] = true
-						memDefBlocks = append(memDefBlocks, cbid)
-					}
+				if cv.IsMemory() && !isMemDef[cbid] {
+					isMemDef[cbid] = true
+					memDefBlocks = append(memDefBlocks, cbid)
 				}
 			}
 		}
@@ -327,7 +241,7 @@ func spliceCallee(
 		}
 		for head := 0; head < len(work); head++ {
 			b := work[head]
-			for _, df := range frontiers[b] {
+			for _, df := range cdt.Frontier(b) {
 				if !hasExistingMemPhi[df] && !synthMemPhi[df] {
 					synthMemPhi[df] = true
 					if !inWork[df] {
@@ -350,45 +264,16 @@ func spliceCallee(
 		return 0, nil, ssa.NoValue, fmt.Errorf("inline: callee %s has no reachable BlockRet", callee.Sym())
 	}
 
-	// Map callee blocks into caller's FuncBuilder: callee entry b0 maps to entryBlk.
-	cBlkMap := make([]ssa.BlockID, nCBlocks)
-	for _, cbid := range crpo {
-		if cbid == 0 {
-			cBlkMap[cbid] = entryBlk
-		} else {
-			cBlkMap[cbid] = fb.AddBlock()
-		}
-	}
-
+	rw := goir.NewCFGRewriterInto(fb, callee, crpo, entryBlk)
 	needMergeBlk := len(retExits) > 1
 	var mergeBlk ssa.BlockID
 	if needMergeBlk {
 		mergeBlk = fb.AddBlock()
 	}
 
-	cMap := make(map[ssa.ValueID]ssa.ValueID, callee.NumValues())
-	cTuples := make(map[ssa.ValueID][]ssa.ValueID)
-
-	type cWiredEdge struct {
-		oldPredIdx int
-		srcCBlk    ssa.BlockID
-	}
-	cWiredPreds := make([][]cWiredEdge, nCBlocks)
-	cEmittedPhis := make([][]ssa.ValueID, nCBlocks)
-	cOldPhis := make([][]ssa.ValueID, nCBlocks)
 	cSynthMemPhiID := make([]ssa.ValueID, nCBlocks)
 	cOutMem := make([]ssa.ValueID, nCBlocks)
-
-	findCalleeOldPredIdx := func(src, tgt ssa.BlockID, succSlot int) int {
-		tb := callee.Block(tgt)
-		for pi := range tb.NumPreds() {
-			pe := tb.PredEdge(pi)
-			if pe.Block() == src && pe.Index() == succSlot {
-				return pi
-			}
-		}
-		return -1
-	}
+	phiOpts := goir.PhiEmitOpts{MapType: mapType}
 
 	var retExitMems []ssa.ValueID
 	var retExitVals [][]ssa.ValueID
@@ -401,46 +286,27 @@ func spliceCallee(
 
 	for _, cbid := range crpo {
 		cb := callee.Block(cbid)
-		nb := cBlkMap[cbid]
+		nb := rw.Block(cbid)
 
-		// Determine live incoming memory token for this callee block.
 		var curMem ssa.ValueID
 		if cbid == 0 {
 			curMem = callMem
 		}
 
-		// 1. Emit original callee OpPhi nodes for cbid.
-		for vi := range cb.NumValues() {
-			cid := cb.ValueID(vi)
-			cv := callee.Value(cid)
-			if cv.Op() != goir.OpPhi {
-				break
-			}
-			tid, terr := mapType(cv.Type())
-			if terr != nil {
-				return 0, nil, ssa.NoValue, terr
-			}
-			preds := cWiredPreds[cbid]
-			phiArgs := make([]ssa.ValueID, len(preds))
-			for k, wp := range preds {
-				phiArgs[k] = cMap[cv.ArgID(wp.oldPredIdx)]
-			}
-			newPhi := fb.AddPhi(nb, tid, phiArgs...)
-			fb.Value(newPhi).SetFlags(cv.Flags())
-			cMap[cid] = newPhi
-			cEmittedPhis[cbid] = append(cEmittedPhis[cbid], newPhi)
-			cOldPhis[cbid] = append(cOldPhis[cbid], cid)
-			if cv.IsMemory() {
-				curMem = newPhi
-			}
+		_, memPhi, perr := rw.EmitPhisWith(cbid, phiOpts)
+		if perr != nil {
+			return 0, nil, ssa.NoValue, perr
+		}
+		if memPhi != ssa.NoValue {
+			curMem = memPhi
 		}
 
 		// Emit synthetic memory Phi if IDF required one and callee didn't have one.
 		if synthMemPhi[cbid] {
-			preds := cWiredPreds[cbid]
+			preds := rw.WiredPreds(cbid)
 			memArgs := make([]ssa.ValueID, len(preds))
 			for k, wp := range preds {
-				memArgs[k] = cOutMem[wp.srcCBlk]
+				memArgs[k] = cOutMem[wp.SrcOldBlk]
 			}
 			mPhi := fb.AddPhi(nb, pkg.MemType(), memArgs...)
 			cSynthMemPhiID[cbid] = mPhi
@@ -449,62 +315,17 @@ func spliceCallee(
 			curMem = cOutMem[cdt.IDom(cbid)]
 		}
 
-		// 2. Emit non-Phi instructions in cb.
-		for vi := range cb.NumValues() {
-			cid := cb.ValueID(vi)
-			cv := callee.Value(cid)
-			if cv.Op() == goir.OpPhi {
-				continue
-			}
-			if envPlan != nil {
-				if envPlan.skipVals[cid] {
-					continue
-				}
-				if capIdx, ok := envPlan.loadCap[cid]; ok {
-					cMap[cid] = captureArgs[capIdx]
-					continue
-				}
-			}
-			switch cv.Op() {
-			case goir.OpInitMem:
-				cMap[cid] = callMem
-				continue
-			case goir.OpParam:
-				cMap[cid] = callArgs[int(cv.AuxInt())]
-				continue
-			case goir.OpSelectN:
-				if elems, ok := cTuples[cv.ArgID(0)]; ok {
-					mapped := elems[int(cv.AuxInt())]
-					cMap[cid] = mapped
-					if cv.IsMemory() {
-						curMem = mapped
-					}
-					continue
-				}
-			}
-			newID, elems, cerr := cloneInst(pkg, typeIdx, typeMemo, fb, nb, callee, cv, cMap, crossPkg, runtimeHelper, dbg)
-			if cerr != nil {
-				return 0, nil, ssa.NoValue, cerr
-			}
-			if elems != nil {
-				cTuples[cid] = elems
-				curMem = elems[len(elems)-1]
-			} else {
-				cMap[cid] = newID
-				if cv.IsMemory() {
-					curMem = newID
-				}
-			}
+		curMem, cerr := cloneCalleeBlockVals(rw, cb, nb, curMem)
+		if cerr != nil {
+			return 0, nil, ssa.NoValue, cerr
 		}
-
 		cOutMem[cbid] = curMem
 
-		// 3. Handle block terminator.
 		if cb.Kind() == goir.BlockRet {
 			if needMergeBlk {
 				retExitMems = append(retExitMems, curMem)
 				for ri := range nRes {
-					retExitVals[ri] = append(retExitVals[ri], cMap[cb.Control(ri)])
+					retExitVals[ri] = append(retExitVals[ri], rw.Lookup(cb.Control(ri)))
 				}
 				fb.SetBlock(nb, goir.Plain(mergeBlk))
 			} else {
@@ -513,58 +334,22 @@ func spliceCallee(
 				if nRes > 0 {
 					singleRetVals = make([]ssa.ValueID, nRes)
 					for ri := range nRes {
-						singleRetVals[ri] = cMap[cb.Control(ri)]
+						singleRetVals[ri] = rw.Lookup(cb.Control(ri))
 					}
 				}
 			}
 			continue
 		}
 
-		nSuccs := cb.NumSuccs()
-		targets := make([]ssa.BlockID, nSuccs)
-		for si := range nSuccs {
-			targets[si] = cBlkMap[cb.Succ(si)]
-		}
-		controls := make([]ssa.ValueID, cb.NumControls())
-		for ci := range cb.NumControls() {
-			controls[ci] = cMap[cb.Control(ci)]
-		}
-		var cases []int64
-		if cb.NumSwitchCases() > 0 {
-			cases = make([]int64, cb.NumSwitchCases())
-			for ci := range cb.NumSwitchCases() {
-				cases[ci] = cb.SwitchCase(ci)
-			}
-		}
-		spec := goir.BlockSpec{
-			Kind:     cb.Kind(),
-			Controls: controls,
-			Targets:  targets,
-			Cases:    cases,
-		}
-		for si := range nSuccs {
-			tgtC := cb.Succ(si)
-			oldPredIdx := findCalleeOldPredIdx(cbid, tgtC, si)
-			cWiredPreds[tgtC] = append(cWiredPreds[tgtC], cWiredEdge{oldPredIdx: oldPredIdx, srcCBlk: cbid})
-			var incomings []goir.PhiIncoming
-			for pi, newPhi := range cEmittedPhis[tgtC] {
-				oldPhi := callee.Value(cOldPhis[tgtC][pi])
-				incomings = append(incomings, goir.PhiIncoming{
-					Phi:   newPhi,
-					Value: cMap[oldPhi.ArgID(oldPredIdx)],
-				})
-			}
-			if mPhi := cSynthMemPhiID[tgtC]; mPhi != ssa.NoValue {
-				incomings = append(incomings, goir.PhiIncoming{
-					Phi:   mPhi,
-					Value: curMem,
-				})
-			}
-			if len(incomings) > 0 {
-				spec = spec.WithEdgePhis(si, incomings...)
-			}
-		}
-		fb.SetBlock(nb, spec)
+		rw.WireTerminatorWith(cbid, nb, goir.TermWireOpts{
+			SkipTermLoc: true,
+			ExtraEdgePhis: func(tgtC ssa.BlockID, dst []goir.PhiIncoming) []goir.PhiIncoming {
+				if mPhi := cSynthMemPhiID[tgtC]; mPhi != ssa.NoValue {
+					dst = append(dst, goir.PhiIncoming{Phi: mPhi, Value: curMem})
+				}
+				return dst
+			},
+		})
 		stampBlockDebug(fb, nb, cb, dbg)
 	}
 

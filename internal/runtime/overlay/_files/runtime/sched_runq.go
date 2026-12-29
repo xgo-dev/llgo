@@ -48,9 +48,11 @@ func globRunqPushBatch(head, tail *g, n uint32) {
 	}
 }
 
+const rtGlobPopPeriodicCap = 16
+
 //go:nosplit
 //go:nowritebarrierrec
-func globRunqPop(pp *pState, maxBatch uint32) *g {
+func globRunqPop(pp *pState, maxPop uint32) *g {
 	if rtAtomicLoadRelaxed32(&rtSched.globLen) == 0 {
 		return nil
 	}
@@ -66,32 +68,49 @@ func globRunqPop(pp *pState, maxBatch uint32) *g {
 	}
 	gp.schedNext = nil
 	rem := rtAtomicXadd32(&rtSched.globLen, -1)
-	if pp != nil && maxBatch > 1 && rem > 0 {
+	if pp != nil && maxPop > 1 && rem > 0 {
 		maxP := rtAtomicLoad32(&rtMaxProcsVal)
 		if maxP < 1 {
 			maxP = 1
 		}
-		// Stock Go fair-share split: gp already took 1 item, so only pull
-		// additional batch items when rem >= maxP (ensuring <= maxP items
-		// distribute 1-per-waking-P instead of starving sibling woken Ms).
-		n := uint32(rem) / maxP
-		if n > maxBatch-1 {
-			n = maxBatch - 1
-		}
-		if n > uint32(rem) {
-			n = uint32(rem)
-		}
-		for i := uint32(0); i < n && rtSched.globHead != nil; i++ {
-			g2 := rtSched.globHead
-			rtSched.globHead = g2.schedNext
-			if rtSched.globHead == nil {
-				rtSched.globTail = nil
+		if uint32(pp.id) < maxP {
+			// Fair-share split: gp already took 1 item, so only pull additional
+			// items when rem >= maxP (ensuring <= maxP items distribute
+			// 1-per-waking-P instead of starving sibling woken Ms), bounded by
+			// available free slots in pp.runq so periodic non-empty checks
+			// never overwrite queued local goroutines.
+			n := uint32(rem) / maxP
+			if n > maxPop-1 {
+				n = maxPop - 1
 			}
-			g2.schedNext = nil
-			rtAtomicXadd32(&rtSched.globLen, -1)
+			if n > uint32(rem) {
+				n = uint32(rem)
+			}
+			h := rtAtomicLoad32(&pp.runqHead)
 			t := pp.runqTail
-			pp.runq[t&rtLocalQMask] = g2
-			rtAtomicStore32(&pp.runqTail, t+1)
+			used := t - h
+			if used < rtLocalQSize {
+				free := rtLocalQSize - used
+				if n > free {
+					n = free
+				}
+				var pulled uint32
+				for pulled < n && rtSched.globHead != nil {
+					g2 := rtSched.globHead
+					rtSched.globHead = g2.schedNext
+					if rtSched.globHead == nil {
+						rtSched.globTail = nil
+					}
+					g2.schedNext = nil
+					pp.runq[t&rtLocalQMask] = g2
+					t++
+					pulled++
+				}
+				if pulled > 0 {
+					rtAtomicStore32(&pp.runqTail, t)
+					rtAtomicXadd32(&rtSched.globLen, -int32(pulled))
+				}
+			}
 		}
 	}
 	rtSchedLock.unlock()
@@ -554,7 +573,7 @@ func rtFindRunnableFast(mp *mState) *g {
 		if rtMultiM != 0 {
 			pp.schedTick++
 			if (pp.schedTick % 61) == 0 {
-				if gp := globRunqPop(pp, 1); gp != nil {
+				if gp := globRunqPop(pp, rtGlobPopPeriodicCap); gp != nil {
 					return gp
 				}
 			}

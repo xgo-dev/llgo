@@ -162,12 +162,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	// Build loop membership table for loop-carried and cross-suspend escape detection.
 	loops := fn.Loops()
-	blockLoops := make([][]*ssa.Loop, fn.NumBlocks())
-	for _, L := range loops {
-		for _, bid := range L.Blocks {
-			blockLoops[bid] = append(blockLoops[bid], L)
-		}
-	}
+	blockLoops := buildBlockLoops(fn.NumBlocks(), loops)
 
 	// Track per-source store destination roots (only needed for loop-carried escape)
 	// and per-root stored/loaded pointers so loading a pointer back out of a

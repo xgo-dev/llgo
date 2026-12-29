@@ -45,6 +45,16 @@ func TestCanonicalizeCBaseTypeAndGoType(t *testing.T) {
 		{"__signed__", "int", "int32", "int32", "int32"},
 		{"__signed__ char", "schar", "int8", "int8", "int8"},
 		{"__unsigned__ long", "ulong", "uint64", "uint32", "uint32"},
+		{"__int8", "int8_t", "int8", "int8", "int8"},
+		{"unsigned __int8", "uint8_t", "uint8", "uint8", "uint8"},
+		{"__int16", "int16_t", "int16", "int16", "int16"},
+		{"unsigned __int16", "uint16_t", "uint16", "uint16", "uint16"},
+		{"__int32", "int32_t", "int32", "int32", "int32"},
+		{"unsigned __int32", "uint32_t", "uint32", "uint32", "uint32"},
+		{"__int64", "int64_t", "int64", "int64", "int64"},
+		{"signed __int64", "int64_t", "int64", "int64", "int64"},
+		{"unsigned __int64", "uint64_t", "uint64", "uint64", "uint64"},
+		{"__int64 unsigned", "uint64_t", "uint64", "uint64", "uint64"},
 		{"unsigned", "uint", "uint32", "uint32", "uint32"},
 		{"_Complex float", "complexfloat", "complex64", "complex64", "complex64"},
 		{"float _Complex", "complexfloat", "complex64", "complex64", "complex64"},
@@ -224,5 +234,90 @@ int take(__const struct Foo *a, __volatile struct Foo *__restrict__ b);
 	}
 	if !fn.Params[1].Type.IsStruct || fn.Params[1].Type.Tag != "Foo" {
 		t.Fatalf("param 1 = %+v, want struct Foo*", fn.Params[1].Type)
+	}
+}
+
+func TestParseMSVCFixedIntTypedefsDoNotCorruptIntptr(t *testing.T) {
+	llp64, err := target.Resolve("windows", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Matches Windows MSVC <vcruntime.h> + <process.h> declarations where
+	// `typedef unsigned __int64 size_t` precedes `typedef __int64 intptr_t`.
+	header := `
+typedef unsigned __int64 size_t;
+typedef __int64 ptrdiff_t;
+typedef __int64 intptr_t;
+typedef unsigned __int64 uintptr_t;
+static intptr_t llgo_demo_execlp_echo(void) { return -1; }
+`
+	decls := ParseCPreamble(header)
+	if _, bad := decls.Typedefs["__int64"]; bad {
+		t.Fatalf("unsigned __int64 typedef unexpectedly corrupted Typedefs[\"__int64\"] = %+v", decls.Typedefs["__int64"])
+	}
+	for name, wantGo := range map[string]string{
+		"size_t":    "uint64",
+		"ptrdiff_t": "int64",
+		"intptr_t":  "int64",
+		"uintptr_t": "uint64",
+	} {
+		td, ok := decls.Typedefs[name]
+		if !ok {
+			t.Fatalf("missing typedef %s", name)
+		}
+		if got := td.GoType(llp64, decls.Typedefs); got != wantGo {
+			t.Errorf("typedef %s GoType(windows/amd64) = %q, want %q (ct=%+v)", name, got, wantGo, td)
+		}
+	}
+	fn, ok := decls.Funcs["llgo_demo_execlp_echo"]
+	if !ok {
+		t.Fatalf("missing func llgo_demo_execlp_echo")
+	}
+	if got := fn.Return.GoType(llp64, decls.Typedefs); got != "int64" {
+		t.Fatalf("llgo_demo_execlp_echo return GoType(windows/amd64) = %q, want int64", got)
+	}
+
+	// End-to-end Process on windows/amd64 matching _demo/go/commandrun/process_windows.go.
+	goSrc := `package main
+
+/*
+#include <process.h>
+
+static intptr_t llgo_demo_execlp_echo(void) {
+	return _execlp("cmd.exe", "cmd.exe", "/d", "/c", "echo OK", (char *)0);
+}
+*/
+import "C"
+
+func runCExecChild() {
+	if C.llgo_demo_execlp_echo() == -1 {
+		panic("C _execlp failed")
+	}
+}
+`
+	fset, parsed, sources := parsePackageForTest(t, llp64, map[string]string{"process_windows.go": goSrc})
+	res, err := Process(context.Background(), parsed, Options{
+		PkgPath: "example.com/winexec",
+		Target:  llp64,
+		Fset:    fset,
+		Sources: sources,
+		HeaderProbe: &mockHeaderProbe{
+			fn: func(_ HeaderProbeRequest) (*HeaderProbeResult, error) {
+				return &HeaderProbeResult{
+					PreprocessedSource: "typedef unsigned __int64 size_t;\ntypedef __int64 ptrdiff_t;\ntypedef __int64 intptr_t;\ntypedef unsigned __int64 uintptr_t;\nextern intptr_t _execlp(const char *, const char *, ...);\n",
+				}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Process(windows/amd64): %v", err)
+	}
+	assertNoErrors(t, res.Diagnostics)
+	if res.GeneratedGoFile == nil {
+		t.Fatal("expected GeneratedGoFile")
+	}
+	gen := string(res.GeneratedGoFile.Content)
+	if !strings.Contains(gen, "func _Cfunc_llgo_demo_execlp_echo() int64") {
+		t.Fatalf("expected _Cfunc_llgo_demo_execlp_echo() int64, got:\n%s", gen)
 	}
 }

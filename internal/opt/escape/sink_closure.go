@@ -1,8 +1,6 @@
 package escape
 
 import (
-	"fmt"
-
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -31,44 +29,9 @@ func sinkColdClosures(pkg *goir.Package, fn goir.Func) bool {
 		return false
 	}
 
-	nBlocks := fn.NumBlocks()
-	nVals := fn.NumValues()
-	reachable := make([]bool, nBlocks)
-	for _, bid := range rpo {
-		reachable[bid] = true
-	}
-
-	loops := fn.Loops()
-	blockLoops := make([][]*ssa.Loop, nBlocks)
-	for _, L := range loops {
-		for _, bid := range L.Blocks {
-			blockLoops[bid] = append(blockLoops[bid], L)
-		}
-	}
-
-	users := make([][]ssa.ValueID, nVals)
-	usedInCtrl := make([]bool, nVals)
-	valPos := make([]int, nVals)
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for vi := range b.NumValues() {
-			vid := b.ValueID(vi)
-			valPos[vid] = vi
-			v := fn.Value(vid)
-			for ai := range v.NumArgs() {
-				if arg := v.ArgID(ai); arg != ssa.NoValue {
-					users[arg] = append(users[arg], vid)
-				}
-			}
-		}
-		for ci := range b.NumControls() {
-			if ctrl := b.Control(ci); ctrl != ssa.NoValue {
-				usedInCtrl[ctrl] = true
-			}
-		}
-	}
-
-	origInMem := computeOrigBlockInMem(fn, rpo, reachable)
+	blockLoops := buildBlockLoops(fn.NumBlocks(), fn.Loops())
+	useIdx := goir.BuildUseIndex(fn, rpo)
+	origInMem := goir.ComputeBlockInMem(fn, rpo)
 
 	var cands []closureSinkPlan
 	for _, bid := range rpo {
@@ -76,26 +39,15 @@ func sinkColdClosures(pkg *goir.Package, fn goir.Func) bool {
 		for vi := range b.NumValues() {
 			vid := b.ValueID(vi)
 			v := fn.Value(vid)
-			if v.Op() != goir.OpMakeClosure || !v.Type().IsTuple() || goir.IsZeroAllocClosure(v) || usedInCtrl[vid] {
+			if v.Op() != goir.OpMakeClosure || !v.Type().IsTuple() || goir.IsZeroAllocClosure(v) || useIdx.UsedInCtrl[vid] {
 				continue
 			}
-			var cloValID, cloMemID ssa.ValueID
-			for j := vi + 1; j < b.NumValues(); j++ {
-				sv := b.Value(j)
-				if sv.Op() != goir.OpSelectN || sv.NumArgs() != 1 || sv.ArgID(0) != vid {
-					break
-				}
-				if sv.IsMemory() {
-					cloMemID = sv.ID()
-				} else if sv.AuxInt() == 0 {
-					cloValID = sv.ID()
-				}
-			}
-			if cloValID == ssa.NoValue || cloMemID == ssa.NoValue || usedInCtrl[cloValID] {
+			cloValID, cloMemID := goir.FindAdjacentTupleProjs(b, vi, vid)
+			if cloValID == ssa.NoValue || cloMemID == ssa.NoValue || useIdx.UsedInCtrl[cloValID] {
 				continue
 			}
 			onlyProj := true
-			for _, uid := range users[vid] {
+			for _, uid := range useIdx.Users[vid] {
 				if uid != cloValID && uid != cloMemID {
 					onlyProj = false
 					break
@@ -105,7 +57,7 @@ func sinkColdClosures(pkg *goir.Package, fn goir.Func) bool {
 				continue
 			}
 
-			cloUsers := users[cloValID]
+			cloUsers := useIdx.Users[cloValID]
 			if len(cloUsers) == 0 {
 				continue
 			}
@@ -135,8 +87,8 @@ func sinkColdClosures(pkg *goir.Package, fn goir.Func) bool {
 					phiUse = true
 					break
 				}
-				if targetPos < 0 || valPos[uid] < targetPos {
-					targetPos = valPos[uid]
+				if targetPos < 0 || useIdx.ValPos[uid] < targetPos {
+					targetPos = useIdx.ValPos[uid]
 				}
 			}
 			if phiUse {
@@ -148,7 +100,7 @@ func sinkColdClosures(pkg *goir.Package, fn goir.Func) bool {
 					targetPos++
 				}
 			}
-			if !canInsertMemBefore(fn, targetBlk, targetPos) {
+			if !canInsertMemBeforeOrSuccPhi(fn, targetBlk, targetPos, nil) {
 				continue
 			}
 
@@ -201,7 +153,7 @@ func sinkColdClosures(pkg *goir.Package, fn goir.Func) bool {
 				if removedID[tv.ID()] {
 					continue
 				}
-				if tv.IsMemory() || isTupleWithTrailingMem(tv.Type()) {
+				if tv.IsMemory() || goir.IsTupleWithTrailingMem(tv.Type()) {
 					hasSurviving = true
 					break
 				}
@@ -219,7 +171,7 @@ func sinkColdClosures(pkg *goir.Package, fn goir.Func) bool {
 		return false
 	}
 
-	rebuildWithSunkClosures(pkg, fn, rpo, reachable, origInMem, plans)
+	rebuildWithSunkClosures(pkg, fn, rpo, plans)
 	return true
 }
 
@@ -234,11 +186,8 @@ func rebuildWithSunkClosures(
 	pkg *goir.Package,
 	fn goir.Func,
 	rpo []ssa.BlockID,
-	reachable []bool,
-	origInMem []ssa.ValueID,
 	plans []closureSinkPlan,
 ) {
-	nBlocks := fn.NumBlocks()
 	dropClo := make(map[ssa.ValueID]bool, len(plans)*2)
 	bypassMem := make(map[ssa.ValueID]bool, len(plans))
 	type insertKey struct {
@@ -257,96 +206,30 @@ func rebuildWithSunkClosures(
 		}
 	}
 
-	fb := fn.CloneInto(pkg)
-	fb.ResetCFG()
-	fn.CopyInlSites(fb)
+	rw := goir.NewCFGRewriter(pkg, fn, rpo)
+	rw.EnableLiveMem()
 
-	oldToNew := make([]goir.Block, nBlocks)
-	for _, bid := range rpo {
-		oldToNew[bid] = fb.NewBlock()
-	}
-
-	valMap := make(map[ssa.ValueID]goir.Value, fn.NumValues())
-	type wiredEdge struct {
-		oldPredIdx int
-		oldPredBid ssa.BlockID
-	}
-	wiredPreds := make([][]wiredEdge, nBlocks)
-	emittedPhis := make([][]goir.Value, nBlocks)
-	oldPhis := make([][]goir.Value, nBlocks)
-
-	findOldPredIdx := func(oldSrc ssa.BlockID, oldSuccSlot int, oldTgt ssa.BlockID) int {
-		tb := fn.Block(oldTgt)
-		for pi := range tb.NumPreds() {
-			pe := tb.PredEdge(pi)
-			if pe.Block() == oldSrc && pe.Index() == oldSuccSlot {
-				return pi
-			}
-		}
-		return -1
-	}
-
-	for _, oldBid := range rpo {
+	for _, oldBid := range rw.RPO() {
 		ob := fn.Block(oldBid)
-		curBlk := oldToNew[oldBid]
-
-		var origLiveMem, curLiveMem ssa.ValueID
-		if oldBid != 0 && origInMem[oldBid] != ssa.NoValue {
-			origLiveMem = origInMem[oldBid]
-			if mv, ok := valMap[origLiveMem]; ok {
-				curLiveMem = mv.ID()
-			}
-		}
-
-		for vi := range ob.NumValues() {
-			v := ob.Value(vi)
-			if v.Op() != goir.OpPhi {
-				break
-			}
-			preds := wiredPreds[oldBid]
-			phiArgs := make([]ssa.ValueID, len(preds))
-			for k, wp := range preds {
-				phiArgs[k] = valMap[v.ArgID(wp.oldPredIdx)].ID()
-			}
-			newPhi := curBlk.AddPhi(v.TypeID(), phiArgs...)
-			newPhi.SetFlags(v.Flags())
-			valMap[v.ID()] = newPhi
-			emittedPhis[oldBid] = append(emittedPhis[oldBid], newPhi)
-			oldPhis[oldBid] = append(oldPhis[oldBid], v)
-			if v.IsMemory() {
-				origLiveMem = v.ID()
-				curLiveMem = newPhi.ID()
-			}
-		}
-
-		resolveArg := func(arg ssa.ValueID) ssa.ValueID {
-			return valMap[arg].ID()
-		}
-		resolveMem := func(oldMem ssa.ValueID) ssa.ValueID {
-			if oldMem == origLiveMem && curLiveMem != ssa.NoValue {
-				return curLiveMem
-			}
-			return valMap[oldMem].ID()
-		}
+		curBlk := rw.BeginBlock(oldBid)
 
 		emitInserted := func(pos int) {
-			list := inserts[insertKey{blk: oldBid, pos: pos}]
-			for _, p := range list {
+			for _, p := range inserts[insertKey{blk: oldBid, pos: pos}] {
 				origClo := fn.Value(p.cloID)
 				args := make([]ssa.ValueID, origClo.NumArgs())
 				for ai := range origClo.NumArgs() {
-					args[ai] = resolveArg(origClo.ArgID(ai))
+					args[ai] = rw.Lookup(origClo.ArgID(ai))
 				}
 				resTID := fn.Value(p.cloValID).TypeID()
-				res, mOut := curBlk.AddMemOp(goir.OpMakeClosure, curLiveMem, origClo.AuxInt(), origClo.AuxSym(), origClo.AuxType(), []goir.TypeID{resTID}, args...)
+				res, mOut := curBlk.AddMemOp(goir.OpMakeClosure, rw.CurMem(), origClo.AuxInt(), origClo.AuxSym(), origClo.AuxType(), []goir.TypeID{resTID}, args...)
 				cloOp := res[0].Arg(0)
 				cloOp.SetFlags(origClo.Flags())
 				cloOp.SetLoc(origClo.Loc())
 				cloOp.SetInlSite(origClo.InlSite())
 				res[0].SetLoc(origClo.Loc())
 				res[0].SetInlSite(origClo.InlSite())
-				valMap[p.cloValID] = res[0]
-				curLiveMem = mOut.ID()
+				rw.MapValue(p.cloValID, res[0].ID())
+				rw.SetCurMem(mOut.ID())
 			}
 		}
 
@@ -362,82 +245,16 @@ func rebuildWithSunkClosures(
 				continue
 			}
 			if bypassMem[vid] {
-				origClo := fn.Value(v.ArgID(0))
-				memIn := resolveMem(origClo.MemoryArg())
-				valMap[vid] = fb.Value(memIn)
-				origLiveMem = vid
-				curLiveMem = memIn
+				rw.BypassMem(vid, fn.Value(v.ArgID(0)).MemoryArg())
 				continue
 			}
 
-			nv := emitClonedSplitValue(fb, curBlk, v, resolveArg, resolveMem)
-			valMap[vid] = nv
-			if v.IsMemory() {
-				origLiveMem = vid
-				curLiveMem = nv.ID()
-			}
+			rw.CloneValue(curBlk.BlockID(), v)
 		}
 		emitInserted(ob.NumValues())
 
-		nSuccs := ob.NumSuccs()
-		targets := make([]ssa.BlockID, nSuccs)
-		for si := range nSuccs {
-			targets[si] = oldToNew[ob.Succ(si)].BlockID()
-		}
-		controls := make([]ssa.ValueID, ob.NumControls())
-		for ci := range ob.NumControls() {
-			controls[ci] = valMap[ob.Control(ci)].ID()
-		}
-		var cases []int64
-		if ob.NumSwitchCases() > 0 {
-			cases = make([]int64, ob.NumSwitchCases())
-			for ci := range ob.NumSwitchCases() {
-				cases[ci] = ob.SwitchCase(ci)
-			}
-		}
-		spec := goir.BlockSpec{
-			Kind:     ob.Kind(),
-			Controls: controls,
-			Targets:  targets,
-			Cases:    cases,
-		}
-		for si := range nSuccs {
-			tgtOld := ob.Succ(si)
-			oldPredIdx := findOldPredIdx(oldBid, si, tgtOld)
-			wiredPreds[tgtOld] = append(wiredPreds[tgtOld], wiredEdge{oldPredIdx: oldPredIdx, oldPredBid: oldBid})
-			if len(emittedPhis[tgtOld]) > 0 {
-				incomings := make([]goir.PhiIncoming, len(emittedPhis[tgtOld]))
-				for pi, newPhi := range emittedPhis[tgtOld] {
-					oldPhi := oldPhis[tgtOld][pi]
-					incomings[pi] = goir.PhiIncoming{
-						Phi:   newPhi.ID(),
-						Value: valMap[oldPhi.ArgID(oldPredIdx)].ID(),
-					}
-				}
-				spec = spec.WithEdgePhis(si, incomings...)
-			}
-		}
-		curBlk.Set(spec)
-		curBlk.SetTermLoc(ob.TermLoc())
-		curBlk.SetTermInlSite(ob.TermInlSite())
+		rw.WireTerminator(oldBid, curBlk.BlockID())
 	}
 
-	remapVal := func(id ssa.ValueID) ssa.ValueID {
-		if id == ssa.NoValue {
-			return ssa.NoValue
-		}
-		if nv, ok := valMap[id]; ok {
-			return nv.ID()
-		}
-		if dropClo[id] {
-			return ssa.NoValue
-		}
-		if ov := fn.Value(id); ov.Valid() && !reachable[ov.BlockID()] {
-			return ssa.NoValue
-		}
-		panic(fmt.Sprintf("escape: sinkClosure missing remap for v%d in %s", id, fn.Sym()))
-	}
-	fn.RemapResultSlots(fb, remapVal)
-	fn.RemapVars(fb, remapVal)
-	pkg.ReplaceFunc(fb)
+	rw.Finish(pkg, func(id ssa.ValueID) bool { return dropClo[id] }, "escape: sinkClosure")
 }

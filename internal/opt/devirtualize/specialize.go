@@ -2,12 +2,16 @@ package devirtualize
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
+
+var errSpecTypeUnmapped = errors.New("devirtualize: unmapped specialization type")
 
 // ensureSpecializedClone builds (or reuses) a caller-local non-suspending
 // specialized variant of callee inside pkg with staticParams bound directly to
@@ -62,57 +66,56 @@ func ensureSpecializedClone(
 	fb.SetPolicy(callee.Policy() &^ goir.PolicyExported)
 	fb.SetTargetFeatures(callee.TargetFeatures())
 
-	rpo := callee.DomTree().RPO()
-	nOldBlocks := callee.NumBlocks()
-	oldToNew := make([]goir.Block, nOldBlocks)
-	for _, oldBid := range rpo {
-		oldToNew[int(oldBid)] = fb.NewBlock()
+	mapType := func(t goir.Type) (goir.TypeID, error) {
+		tid, mapped := mapTypeForSpec(tIdx, t, crossPkg)
+		if !mapped {
+			return 0, errSpecTypeUnmapped
+		}
+		return tid, nil
 	}
 
-	noMem := fb.Value(fb.InitMem()).MemoryArg()
-	valMap := make(map[uint32]goir.Value, callee.NumValues())
-	tupleMap := make(map[uint32][]goir.Value)
+	rw := goir.NewCFGRewriterInto(fb, callee, nil, ssa.NoBlock)
+	phiOpts := goir.PhiEmitOpts{MapType: mapType}
+	cloneOpts := goir.ValueCloneOpts{
+		DstPkg:   pkg,
+		CrossPkg: crossPkg,
+		MapType:  mapType,
+	}
+	termOpts := goir.TermWireOpts{SkipTermLoc: true}
 
-	type wiredEdge struct{ oldPredIdx int }
-	wiredPreds := make([][]wiredEdge, nOldBlocks)
-	emittedPhis := make([][]goir.Value, nOldBlocks)
-	oldPhis := make([][]goir.Value, nOldBlocks)
-
-	findOldPredIdx := func(oldSrcBi, oldSuccSlot, oldTgtBi int) int {
-		tb := callee.BlockAt(oldTgtBi)
-		for pi := range tb.NumPreds() {
-			pe := tb.PredEdge(pi)
-			if int(pe.Block()) == oldSrcBi && pe.Index() == oldSuccSlot {
-				return pi
+	emitSpecCall := func(nb goir.Block, v goir.Value, targetSym string, callArgs []ssa.ValueID) bool {
+		var resTypes []goir.TypeID
+		if v.Type().IsTuple() {
+			nRes := v.Type().NumTupleElems() - 1
+			resTypes = make([]goir.TypeID, nRes)
+			for ri := range nRes {
+				rt, mapped := mapTypeForSpec(tIdx, v.Type().TupleElem(ri), crossPkg)
+				if !mapped {
+					return false
+				}
+				resTypes[ri] = rt
 			}
 		}
-		return -1
+		res, nextMem := nb.AddCall(rw.Lookup(v.MemoryArg()), pkg.InternSymbol(targetSym), resTypes, callArgs...)
+		if len(resTypes) == 0 {
+			rw.MapValue(v.ID(), nextMem.ID())
+			return true
+		}
+		elems := make([]ssa.ValueID, len(res)+1)
+		for i, rv := range res {
+			elems[i] = rv.ID()
+		}
+		elems[len(res)] = nextMem.ID()
+		rw.MapTuple(v.ID(), elems)
+		return true
 	}
 
-	for _, oldBid := range rpo {
-		oldBi := int(oldBid)
-		ob := callee.BlockAt(oldBi)
-		nb := oldToNew[oldBi]
+	for _, oldBid := range rw.RPO() {
+		ob := callee.Block(oldBid)
+		nb := rw.BlockHandle(oldBid)
 
-		for vi := range ob.NumValues() {
-			v := ob.Value(vi)
-			if v.Op() != goir.OpPhi {
-				break
-			}
-			tid, mapped := mapTypeForSpec(tIdx, v.Type(), crossPkg)
-			if !mapped {
-				return "", nil, false, false
-			}
-			preds := wiredPreds[oldBi]
-			phiArgs := makeSlice(noMem, len(preds))
-			for k, wp := range preds {
-				phiArgs[k] = valMap[uint32(v.ArgID(wp.oldPredIdx))].ID()
-			}
-			newPhi := nb.AddPhi(tid, phiArgs...)
-			newPhi.SetFlags(v.Flags())
-			valMap[uint32(v.ID())] = newPhi
-			emittedPhis[oldBi] = append(emittedPhis[oldBi], newPhi)
-			oldPhis[oldBi] = append(oldPhis[oldBi], v)
+		if _, _, err := rw.EmitPhisWith(oldBid, phiOpts); err != nil {
+			return "", nil, false, false
 		}
 
 		for vi := range ob.NumValues() {
@@ -120,10 +123,11 @@ func ensureSpecializedClone(
 			if v.Op() == goir.OpPhi {
 				continue
 			}
-			vkey := uint32(v.ID())
+			vid := v.ID()
 			switch v.Op() {
 			case goir.OpInitMem:
-				valMap[vkey] = fb.Value(fb.InitMem())
+				rw.MapValue(vid, fb.InitMem())
+				continue
 			case goir.OpParam:
 				origIdx := int(v.AuxInt())
 				if cbSym, bound := staticParams[origIdx]; bound {
@@ -131,155 +135,60 @@ func ensureSpecializedClone(
 					if !mapped {
 						return "", nil, false, false
 					}
-					valMap[vkey] = nb.AddOp(goir.OpFuncAddr, tid, noMem, 0, pkg.InternSymbol(cbSym), 0)
+					rw.MapValue(vid, nb.AddOp(goir.OpFuncAddr, tid, ssa.NoValue, 0, pkg.InternSymbol(cbSym), 0).ID())
 				} else {
-					valMap[vkey] = fb.Value(fb.Param(paramRemap[origIdx]))
+					rw.MapValue(vid, fb.Param(paramRemap[origIdx]))
 				}
+				continue
 			case goir.OpSelectN:
-				if elems, ok := tupleMap[uint32(v.ArgID(0))]; ok {
-					valMap[vkey] = elems[int(v.AuxInt())]
+				if elem, ok := rw.ResolveSelectN(v); ok {
+					rw.MapValue(vid, elem)
 					continue
 				}
-				tid, mapped := mapTypeForSpec(tIdx, v.Type(), crossPkg)
-				if !mapped {
-					return "", nil, false, false
-				}
-				nv := nb.AddOp(goir.OpSelectN, tid, noMem, v.AuxInt(), 0, 0, valMap[uint32(v.ArgID(0))].ID())
-				nv.SetFlags(v.Flags())
-				valMap[vkey] = nv
 			case goir.OpCallIndirect:
-				// If invoking a bound static callback parameter, devirtualize directly to OpCall!
+				// If invoking a bound static callback parameter, devirtualize directly to OpCall.
 				if v.NumArgs() > 0 && v.Arg(0).Op() == goir.OpParam {
 					if cbSym, bound := staticParams[int(v.Arg(0).AuxInt())]; bound {
-						curMem := valMap[uint32(v.MemoryArg())]
-						callArgs := makeSlice(noMem, v.NumArgs()-1)
+						callArgs := make([]ssa.ValueID, v.NumArgs()-1)
 						for ai := 1; ai < v.NumArgs(); ai++ {
-							callArgs[ai-1] = valMap[uint32(v.ArgID(ai))].ID()
+							callArgs[ai-1] = rw.Lookup(v.ArgID(ai))
 						}
-						var resTypes []goir.TypeID
-						if v.Type().IsTuple() {
-							nRes := v.Type().NumTupleElems() - 1
-							resTypes = make([]goir.TypeID, nRes)
-							for ri := range nRes {
-								rt, mapped := mapTypeForSpec(tIdx, v.Type().TupleElem(ri), crossPkg)
-								if !mapped {
-									return "", nil, false, false
-								}
-								resTypes[ri] = rt
-							}
-						}
-						res, nextMem := nb.AddCall(curMem.ID(), pkg.InternSymbol(cbSym), resTypes, callArgs...)
-						if len(resTypes) == 0 {
-							valMap[vkey] = nextMem
-						} else {
-							tupleMap[vkey] = append(res, nextMem)
+						if !emitSpecCall(nb, v, cbSym, callArgs) {
+							return "", nil, false, false
 						}
 						continue
 					}
-				}
-				nv, elems, cloned := cloneValueGeneral(pkg, fb, nb, v, valMap, crossPkg, tIdx)
-				if !cloned {
-					return "", nil, false, false
-				}
-				if elems != nil {
-					tupleMap[vkey] = elems
-				} else {
-					valMap[vkey] = nv
 				}
 			case goir.OpCall:
 				// Rewrite self-recursive calls forwarding the same bound static params
 				// to recurse into specSym (dropping bound params).
 				if v.SymName() == callee.Sym() && selfCallPreservesParams(v, staticParams) {
-					curMem := valMap[uint32(v.MemoryArg())]
-					remArgs := makeSlice(noMem, 0)
+					remArgs := make([]ssa.ValueID, 0, v.NumArgs())
 					for ai := range v.NumArgs() {
 						if _, bound := staticParams[ai]; bound {
 							continue
 						}
-						remArgs = append(remArgs, valMap[uint32(v.ArgID(ai))].ID())
+						remArgs = append(remArgs, rw.Lookup(v.ArgID(ai)))
 					}
-					var resTypes []goir.TypeID
-					if v.Type().IsTuple() {
-						nRes := v.Type().NumTupleElems() - 1
-						resTypes = make([]goir.TypeID, nRes)
-						for ri := range nRes {
-							rt, mapped := mapTypeForSpec(tIdx, v.Type().TupleElem(ri), crossPkg)
-							if !mapped {
-								return "", nil, false, false
-							}
-							resTypes[ri] = rt
-						}
-					}
-					res, nextMem := nb.AddCall(curMem.ID(), pkg.InternSymbol(specSym), resTypes, remArgs...)
-					if len(resTypes) == 0 {
-						valMap[vkey] = nextMem
-					} else {
-						tupleMap[vkey] = append(res, nextMem)
+					if !emitSpecCall(nb, v, specSym, remArgs) {
+						return "", nil, false, false
 					}
 					continue
 				}
-				nv, elems, cloned := cloneValueGeneral(pkg, fb, nb, v, valMap, crossPkg, tIdx)
-				if !cloned {
-					return "", nil, false, false
-				}
-				if elems != nil {
-					tupleMap[vkey] = elems
-				} else {
-					valMap[vkey] = nv
-				}
-			default:
-				nv, elems, cloned := cloneValueGeneral(pkg, fb, nb, v, valMap, crossPkg, tIdx)
-				if !cloned {
-					return "", nil, false, false
-				}
-				if elems != nil {
-					tupleMap[vkey] = elems
-				} else {
-					valMap[vkey] = nv
-				}
+			}
+
+			newID, elems, err := rw.CloneValueMapped(nb.BlockID(), v, cloneOpts)
+			if err != nil {
+				return "", nil, false, false
+			}
+			if elems != nil {
+				rw.MapTuple(vid, elems)
+			} else {
+				rw.MapValue(vid, newID)
 			}
 		}
 
-		// Wire block terminator.
-		nSuccs := ob.NumSuccs()
-		targets := makeSlice(nb.BlockID(), nSuccs)
-		for si := range nSuccs {
-			targets[si] = oldToNew[int(ob.Succ(si))].BlockID()
-		}
-		controls := makeSlice(noMem, ob.NumControls())
-		for ci := range ob.NumControls() {
-			controls[ci] = valMap[uint32(ob.Control(ci))].ID()
-		}
-		var cases []int64
-		if ob.NumSwitchCases() > 0 {
-			cases = make([]int64, ob.NumSwitchCases())
-			for ci := range ob.NumSwitchCases() {
-				cases[ci] = ob.SwitchCase(ci)
-			}
-		}
-		spec := goir.BlockSpec{
-			Kind:     ob.Kind(),
-			Controls: controls,
-			Targets:  targets,
-			Cases:    cases,
-		}
-		for si := range nSuccs {
-			tgtOld := int(ob.Succ(si))
-			oldPredIdx := findOldPredIdx(oldBi, si, tgtOld)
-			wiredPreds[tgtOld] = append(wiredPreds[tgtOld], wiredEdge{oldPredIdx: oldPredIdx})
-			if len(emittedPhis[tgtOld]) > 0 {
-				var incomings []goir.PhiIncoming
-				for pi, newPhi := range emittedPhis[tgtOld] {
-					oldPhi := oldPhis[tgtOld][pi]
-					incomings = append(incomings, goir.PhiIncoming{
-						Phi:   newPhi.ID(),
-						Value: valMap[uint32(oldPhi.ArgID(oldPredIdx))].ID(),
-					})
-				}
-				spec = spec.WithEdgePhis(si, incomings...)
-			}
-		}
-		nb.Set(spec)
+		rw.WireTerminatorWith(oldBid, nb.BlockID(), termOpts)
 	}
 
 	pkg.AddFunc(fb)
@@ -300,107 +209,4 @@ func specializedSymName(callerPkgPath, calleeSym string, staticParams map[int]st
 		fmt.Fprintf(&sb, "$p%d=%s", k, staticParams[k])
 	}
 	return sb.String()
-}
-
-func cloneValueGeneral(
-	pkg *goir.Package,
-	fb *goir.FuncBuilder,
-	blk goir.Block,
-	v goir.Value,
-	valMap map[uint32]goir.Value,
-	crossPkg bool,
-	tIdx *goir.TypeMapper,
-) (goir.Value, []goir.Value, bool) {
-	switch v.Op() {
-	case goir.OpConstInt:
-		tid, ok := mapTypeForSpec(tIdx, v.Type(), crossPkg)
-		if !ok {
-			return goir.Value{}, nil, false
-		}
-		nv := blk.AddConstInt(tid, v.AuxInt())
-		nv.SetFlags(v.Flags())
-		return nv, nil, true
-	case goir.OpConstNil:
-		tid, ok := mapTypeForSpec(tIdx, v.Type(), crossPkg)
-		if !ok {
-			return goir.Value{}, nil, false
-		}
-		nv := blk.AddConstNil(tid)
-		nv.SetFlags(v.Flags())
-		return nv, nil, true
-	case goir.OpConstString:
-		tid, ok := mapTypeForSpec(tIdx, v.Type(), crossPkg)
-		if !ok {
-			return goir.Value{}, nil, false
-		}
-		nv := blk.AddConstString(tid, v.SymName())
-		nv.SetFlags(v.Flags())
-		return nv, nil, true
-	case goir.OpUndef:
-		tid, ok := mapTypeForSpec(tIdx, v.Type(), crossPkg)
-		if !ok {
-			return goir.Value{}, nil, false
-		}
-		nv := blk.AddUndef(tid)
-		nv.SetFlags(v.Flags())
-		return nv, nil, true
-	}
-
-	args := makeSlice(v.ID(), v.NumArgs())
-	for ai := range v.NumArgs() {
-		args[ai] = valMap[uint32(v.ArgID(ai))].ID()
-	}
-	auxSym := goir.SymID(0)
-	if v.Op().UsesAuxSym() {
-		if crossPkg {
-			auxSym = pkg.InternSymbol(v.SymName())
-		} else {
-			auxSym = v.AuxSym()
-		}
-	}
-	auxType := goir.TypeID(0)
-	if v.Op().UsesAuxType() && v.AuxType() != 0 {
-		if crossPkg {
-			t, ok := v.AuxTypeHandle()
-			if !ok {
-				return goir.Value{}, nil, false
-			}
-			tid, ok := mapTypeForSpec(tIdx, t, true)
-			if !ok {
-				return goir.Value{}, nil, false
-			}
-			auxType = tid
-		} else {
-			auxType = v.AuxType()
-		}
-	}
-
-	// Memory-returning tuple op -> emit via AddMemOp so tuple TypeID is interned in pkg.
-	if v.Type().IsTuple() && v.Type().NumTupleElems() >= 2 && v.Type().TupleElem(v.Type().NumTupleElems()-1).IsMemory() {
-		nRes := v.Type().NumTupleElems() - 1
-		resTypes := make([]goir.TypeID, nRes)
-		for ri := range nRes {
-			rt, ok := mapTypeForSpec(tIdx, v.Type().TupleElem(ri), crossPkg)
-			if !ok {
-				return goir.Value{}, nil, false
-			}
-			resTypes[ri] = rt
-		}
-		curMem := valMap[uint32(v.MemoryArg())]
-		res, nextMem := blk.AddMemOp(v.Op(), curMem.ID(), v.AuxInt(), auxSym, auxType, resTypes, args...)
-		res[0].Arg(0).SetFlags(v.Flags())
-		return goir.Value{}, append(res, nextMem), true
-	}
-
-	tid, ok := mapTypeForSpec(tIdx, v.Type(), crossPkg)
-	if !ok {
-		return goir.Value{}, nil, false
-	}
-	memArg := fb.Value(fb.InitMem()).MemoryArg()
-	if !v.IsPure() {
-		memArg = valMap[uint32(v.MemoryArg())].ID()
-	}
-	nv := blk.AddOp(v.Op(), tid, memArg, v.AuxInt(), auxSym, auxType, args...)
-	nv.SetFlags(v.Flags())
-	return nv, nil, true
 }

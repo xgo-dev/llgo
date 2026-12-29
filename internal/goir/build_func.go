@@ -693,6 +693,8 @@ func (fl *funcLowerer) emitToPackage() error {
 		}
 	}
 
+	markLocalNonBlockChans(fb)
+
 	if existing := fl.b.pkg.Func(fb.Sym()); existing.Valid() && existing.IsDecl() {
 		fl.b.pkg.ReplaceFunc(fb)
 	} else {

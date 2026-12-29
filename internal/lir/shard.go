@@ -114,34 +114,66 @@ func forEachFrozenFuncSymRef(f FrozenFunc, fn func(sym string)) {
 }
 
 type typeRemapper struct {
-	src *CGU
-	dst *CGU
-	m   map[TypeID]TypeID
+	src     []physTypeRecord
+	dst     *[]physTypeRecord
+	typeMap []uint32 // 1-based mapped TypeID+1 (0 = unmapped)
+	used    []TypeID
+	track   bool
+}
+
+func newTypeRemapper(src []physTypeRecord, dst *[]physTypeRecord, track bool) typeRemapper {
+	return typeRemapper{
+		src:     src,
+		dst:     dst,
+		typeMap: make([]uint32, len(src)),
+		track:   track,
+	}
+}
+
+func (tr *typeRemapper) reset() {
+	for _, old := range tr.used {
+		tr.typeMap[old] = 0
+	}
+	tr.used = tr.used[:0]
 }
 
 func (tr *typeRemapper) remap(oldID TypeID) TypeID {
-	if newID, ok := tr.m[oldID]; ok {
-		return newID
+	if enc := tr.typeMap[oldID]; enc != 0 {
+		return TypeID(enc - 1)
 	}
-	r := &tr.src.types[oldID]
-	var newID TypeID
+	r := &tr.src[oldID]
+	var rec physTypeRecord
 	switch r.kind {
 	case PhysArray:
 		elem := tr.remap(r.elemID)
-		newID = tr.dst.AddArrayType(elem, r.arrayLen)
+		id := TypeID(len(*tr.dst))
+		rec = makeArrayTypeRecord(id, elem, &(*tr.dst)[elem], r.arrayLen)
 	case PhysVec:
 		elem := tr.remap(r.elemID)
-		newID = tr.dst.AddVecType(elem, r.arrayLen)
+		id := TypeID(len(*tr.dst))
+		rec = makeVecTypeRecord(id, elem, &(*tr.dst)[elem], r.arrayLen)
 	case PhysStruct:
 		fields := make([]TypeID, len(r.fields))
 		for i, fid := range r.fields {
 			fields[i] = tr.remap(fid)
 		}
-		newID = tr.dst.AddStructTypeWithPadding(r.size, r.align, r.packed, fields, r.padFields)
+		id := TypeID(len(*tr.dst))
+		rec = makeStructTypeRecord(id, r.size, r.align, r.packed, fields, r.padFields)
 	default:
-		newID = tr.dst.AddType(r.kind, r.size, r.align)
+		id := TypeID(len(*tr.dst))
+		rec = physTypeRecord{
+			id:    id,
+			kind:  r.kind,
+			size:  r.size,
+			align: r.align,
+		}
 	}
-	tr.m[oldID] = newID
+	newID := rec.id
+	*tr.dst = append(*tr.dst, rec)
+	tr.typeMap[oldID] = uint32(newID) + 1
+	if tr.track {
+		tr.used = append(tr.used, oldID)
+	}
 	return newID
 }
 

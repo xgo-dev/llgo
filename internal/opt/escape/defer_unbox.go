@@ -1,7 +1,6 @@
 package escape
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -151,26 +150,7 @@ func unboxDeferOnlyClosures(pkg *goir.Package, facts *ipa.ProgramFacts, specFact
 		if len(rpo) == 0 {
 			continue
 		}
-		nVals := caller.NumValues()
-		users := make([][]ssa.ValueID, nVals)
-		usedInCtrl := make([]bool, nVals)
-		for _, bid := range rpo {
-			b := caller.Block(bid)
-			for vi := range b.NumValues() {
-				vid := b.ValueID(vi)
-				v := caller.Value(vid)
-				for ai := range v.NumArgs() {
-					if arg := v.ArgID(ai); arg != ssa.NoValue {
-						users[arg] = append(users[arg], vid)
-					}
-				}
-			}
-			for ci := range b.NumControls() {
-				if ctrl := b.Control(ci); ctrl != ssa.NoValue {
-					usedInCtrl[ctrl] = true
-				}
-			}
-		}
+		useIdx := goir.BuildUseIndex(caller, rpo)
 
 		var plans []deferUnboxSitePlan
 		for _, sym := range syms {
@@ -180,7 +160,7 @@ func unboxDeferOnlyClosures(pkg *goir.Package, facts *ipa.ProgramFacts, specFact
 			if !cloV.Valid() || !pushV.Valid() || cloV.Op() != goir.OpMakeClosure || pushV.Op() != goir.OpDeferPush {
 				continue
 			}
-			if !cloV.Type().IsTuple() || goir.IsZeroAllocClosure(cloV) || usedInCtrl[st.cloID] {
+			if !cloV.Type().IsTuple() || goir.IsZeroAllocClosure(cloV) || useIdx.UsedInCtrl[st.cloID] {
 				continue
 			}
 			nCaps := cloV.NumArgs()
@@ -193,23 +173,12 @@ func unboxDeferOnlyClosures(pkg *goir.Package, facts *ipa.ProgramFacts, specFact
 				continue
 			}
 
-			var cloValID, cloMemID ssa.ValueID
-			cloBlk := caller.Block(cloV.BlockID())
-			for vi := range cloBlk.NumValues() {
-				sv := cloBlk.Value(vi)
-				if sv.Op() == goir.OpSelectN && sv.NumArgs() == 1 && sv.ArgID(0) == st.cloID {
-					if sv.IsMemory() {
-						cloMemID = sv.ID()
-					} else if sv.AuxInt() == 0 {
-						cloValID = sv.ID()
-					}
-				}
-			}
-			if cloValID == ssa.NoValue || cloMemID == ssa.NoValue || usedInCtrl[cloValID] {
+			cloValID, cloMemID := goir.FindTupleProjs(caller.Block(cloV.BlockID()), st.cloID)
+			if cloValID == ssa.NoValue || cloMemID == ssa.NoValue || useIdx.UsedInCtrl[cloValID] {
 				continue
 			}
 			onlyProj := true
-			for _, uid := range users[st.cloID] {
+			for _, uid := range useIdx.Users[st.cloID] {
 				if uid != cloValID && uid != cloMemID {
 					onlyProj = false
 					break
@@ -219,7 +188,7 @@ func unboxDeferOnlyClosures(pkg *goir.Package, facts *ipa.ProgramFacts, specFact
 				continue
 			}
 			// cloValID must be consumed solely as arg 0 of pushV.
-			if len(users[cloValID]) != 1 || users[cloValID][0] != st.pushID || pushV.ArgID(0) != cloValID {
+			if len(useIdx.Users[cloValID]) != 1 || useIdx.Users[cloValID][0] != st.pushID || pushV.ArgID(0) != cloValID {
 				continue
 			}
 			extraUse := false
@@ -285,27 +254,14 @@ func analyzeDeferUnboxCalleeEnv(callee goir.Func, capTypes []goir.Type) (*deferU
 	if len(rpo) == 0 {
 		return nil, false
 	}
-	nVals := callee.NumValues()
+	useIdx := goir.BuildUseIndex(callee, rpo)
 	var envIDs []ssa.ValueID
-	users := make([][]ssa.ValueID, nVals)
-	usedInCtrl := make([]bool, nVals)
 	for _, bid := range rpo {
 		b := callee.Block(bid)
 		for vi := range b.NumValues() {
 			vid := b.ValueID(vi)
-			v := callee.Value(vid)
-			if v.Op() == goir.OpClosureEnv {
+			if callee.Value(vid).Op() == goir.OpClosureEnv {
 				envIDs = append(envIDs, vid)
-			}
-			for ai := range v.NumArgs() {
-				if arg := v.ArgID(ai); arg != ssa.NoValue {
-					users[arg] = append(users[arg], vid)
-				}
-			}
-		}
-		for ci := range b.NumControls() {
-			if ctrl := b.Control(ci); ctrl != ssa.NoValue {
-				usedInCtrl[ctrl] = true
 			}
 		}
 	}
@@ -319,7 +275,7 @@ func analyzeDeferUnboxCalleeEnv(callee goir.Func, capTypes []goir.Type) (*deferU
 		loadCap:  make(map[ssa.ValueID]int, len(envIDs)*len(capTypes)),
 	}
 	for _, envID := range envIDs {
-		if usedInCtrl[envID] {
+		if useIdx.UsedInCtrl[envID] {
 			return nil, false
 		}
 		envT := callee.Value(envID).Type()
@@ -336,8 +292,8 @@ func analyzeDeferUnboxCalleeEnv(callee goir.Func, capTypes []goir.Type) (*deferU
 			}
 		}
 		plan.skipVals[envID] = true
-		for _, faID := range users[envID] {
-			if usedInCtrl[faID] {
+		for _, faID := range useIdx.Users[envID] {
+			if useIdx.UsedInCtrl[faID] {
 				return nil, false
 			}
 			fa := callee.Value(faID)
@@ -349,7 +305,7 @@ func analyzeDeferUnboxCalleeEnv(callee goir.Func, capTypes []goir.Type) (*deferU
 				return nil, false
 			}
 			plan.skipVals[faID] = true
-			for _, ldID := range users[faID] {
+			for _, ldID := range useIdx.Users[faID] {
 				ld := callee.Value(ldID)
 				if ld.Op() != goir.OpLoad || ld.NumArgs() != 1 || ld.ArgID(0) != faID || ld.Type().IsTuple() || ld.IsMemory() {
 					return nil, false
@@ -380,69 +336,20 @@ func rebuildUnboxedDeferCallee(pkg *goir.Package, plan *deferUnboxCalleePlan, ca
 	}
 	newSigTID := pkg.AddFuncType(newParams, origResults, origSig.CallConv(), false)
 
-	rpo := fn.DomTree().RPO()
-	nBlocks := fn.NumBlocks()
-	reachable := make([]bool, nBlocks)
-	for _, bid := range rpo {
-		reachable[bid] = true
-	}
-
 	fb := fn.CloneInto(pkg)
 	fb.SetSigID(newSigTID)
 	fb.ResetCFG()
 	fn.CopyInlSites(fb)
 
-	oldToNew := make([]goir.Block, nBlocks)
-	for _, bid := range rpo {
-		oldToNew[bid] = fb.NewBlock()
-	}
+	rw := goir.NewCFGRewriterInto(fb, fn, nil, ssa.NoBlock)
 	fb.InitMem()
 	for pi := range len(newParams) {
 		fb.Param(pi)
 	}
-	valMap := make(map[ssa.ValueID]goir.Value, fn.NumValues())
-	type wiredEdge struct {
-		oldPredIdx int
-	}
-	wiredPreds := make([][]wiredEdge, nBlocks)
-	emittedPhis := make([][]goir.Value, nBlocks)
-	oldPhis := make([][]goir.Value, nBlocks)
 
-	findOldPredIdx := func(oldSrc ssa.BlockID, oldSuccSlot int, oldTgt ssa.BlockID) int {
-		tb := fn.Block(oldTgt)
-		for pi := range tb.NumPreds() {
-			pe := tb.PredEdge(pi)
-			if pe.Block() == oldSrc && pe.Index() == oldSuccSlot {
-				return pi
-			}
-		}
-		return -1
-	}
-
-	for _, oldBid := range rpo {
+	for _, oldBid := range rw.RPO() {
 		ob := fn.Block(oldBid)
-		curBlk := oldToNew[oldBid]
-
-		for vi := range ob.NumValues() {
-			v := ob.Value(vi)
-			if v.Op() != goir.OpPhi {
-				break
-			}
-			preds := wiredPreds[oldBid]
-			phiArgs := make([]ssa.ValueID, len(preds))
-			for k, wp := range preds {
-				phiArgs[k] = valMap[v.ArgID(wp.oldPredIdx)].ID()
-			}
-			newPhi := curBlk.AddPhi(v.TypeID(), phiArgs...)
-			newPhi.SetFlags(v.Flags())
-			valMap[v.ID()] = newPhi
-			emittedPhis[oldBid] = append(emittedPhis[oldBid], newPhi)
-			oldPhis[oldBid] = append(oldPhis[oldBid], v)
-		}
-
-		resolveArg := func(arg ssa.ValueID) ssa.ValueID {
-			return valMap[arg].ID()
-		}
+		curBlk := rw.BeginBlock(oldBid)
 
 		for vi := range ob.NumValues() {
 			v := ob.Value(vi)
@@ -454,40 +361,20 @@ func rebuildUnboxedDeferCallee(pkg *goir.Package, plan *deferUnboxCalleePlan, ca
 				continue
 			}
 			if capIdx, ok := plan.loadCap[vid]; ok {
-				valMap[vid] = fb.Value(fb.Param(capIdx))
+				rw.MapValue(vid, fb.Param(capIdx))
 				continue
 			}
 			if v.Op() == goir.OpParam {
-				valMap[vid] = fb.Value(fb.Param(int(v.AuxInt()) + nCaps))
+				rw.MapValue(vid, fb.Param(int(v.AuxInt())+nCaps))
 				continue
 			}
-			nv := emitClonedSplitValue(fb, curBlk, v, resolveArg, resolveArg)
-			valMap[vid] = nv
+			rw.CloneValue(curBlk.BlockID(), v)
 		}
 
-		wireClonedBlockTerm(fn, ob, curBlk, oldToNew, valMap, findOldPredIdx, func(tgtOld ssa.BlockID, pi int) {
-			wiredPreds[tgtOld] = append(wiredPreds[tgtOld], wiredEdge{oldPredIdx: pi})
-		}, emittedPhis, oldPhis)
+		rw.WireTerminator(oldBid, curBlk.BlockID())
 	}
 
-	remapVal := func(id ssa.ValueID) ssa.ValueID {
-		if id == ssa.NoValue {
-			return ssa.NoValue
-		}
-		if nv, ok := valMap[id]; ok {
-			return nv.ID()
-		}
-		if plan.skipVals[id] {
-			return ssa.NoValue
-		}
-		if ov := fn.Value(id); ov.Valid() && !reachable[ov.BlockID()] {
-			return ssa.NoValue
-		}
-		panic(fmt.Sprintf("escape: unboxed defer callee missing remap for v%d in %s", id, fn.Sym()))
-	}
-	fn.RemapResultSlots(fb, remapVal)
-	fn.RemapVars(fb, remapVal)
-	pkg.ReplaceFunc(fb)
+	rw.Finish(pkg, func(id ssa.ValueID) bool { return plan.skipVals[id] }, "escape: unboxed defer callee")
 }
 
 func recordUnboxedDeferDerivedFacts(
@@ -562,14 +449,6 @@ func recordUnboxedDeferDerivedFacts(
 }
 
 func rebuildUnboxedDeferCaller(pkg *goir.Package, fn goir.Func, plans []deferUnboxSitePlan) {
-	rpo := fn.DomTree().RPO()
-	nBlocks := fn.NumBlocks()
-	reachable := make([]bool, nBlocks)
-	for _, bid := range rpo {
-		reachable[bid] = true
-	}
-	origInMem := computeOrigBlockInMem(fn, rpo, reachable)
-
 	dropVal := make(map[ssa.ValueID]bool, len(plans)*2)
 	bypassMem := make(map[ssa.ValueID]ssa.ValueID, len(plans))
 	pushPlan := make(map[ssa.ValueID]*deferUnboxSitePlan, len(plans))
@@ -581,75 +460,12 @@ func rebuildUnboxedDeferCaller(pkg *goir.Package, fn goir.Func, plans []deferUnb
 		pushPlan[p.pushID] = p
 	}
 
-	fb := fn.CloneInto(pkg)
-	fb.ResetCFG()
-	fn.CopyInlSites(fb)
+	rw := goir.NewCFGRewriter(pkg, fn, nil)
+	rw.EnableLiveMem()
 
-	oldToNew := make([]goir.Block, nBlocks)
-	for _, bid := range rpo {
-		oldToNew[bid] = fb.NewBlock()
-	}
-	valMap := make(map[ssa.ValueID]goir.Value, fn.NumValues())
-	type wiredEdge struct {
-		oldPredIdx int
-	}
-	wiredPreds := make([][]wiredEdge, nBlocks)
-	emittedPhis := make([][]goir.Value, nBlocks)
-	oldPhis := make([][]goir.Value, nBlocks)
-
-	findOldPredIdx := func(oldSrc ssa.BlockID, oldSuccSlot int, oldTgt ssa.BlockID) int {
-		tb := fn.Block(oldTgt)
-		for pi := range tb.NumPreds() {
-			pe := tb.PredEdge(pi)
-			if pe.Block() == oldSrc && pe.Index() == oldSuccSlot {
-				return pi
-			}
-		}
-		return -1
-	}
-
-	for _, oldBid := range rpo {
+	for _, oldBid := range rw.RPO() {
 		ob := fn.Block(oldBid)
-		curBlk := oldToNew[oldBid]
-
-		var origLiveMem, curLiveMem ssa.ValueID
-		if oldBid != 0 && origInMem[oldBid] != ssa.NoValue {
-			origLiveMem = origInMem[oldBid]
-			if mv, ok := valMap[origLiveMem]; ok {
-				curLiveMem = mv.ID()
-			}
-		}
-
-		for vi := range ob.NumValues() {
-			v := ob.Value(vi)
-			if v.Op() != goir.OpPhi {
-				break
-			}
-			preds := wiredPreds[oldBid]
-			phiArgs := make([]ssa.ValueID, len(preds))
-			for k, wp := range preds {
-				phiArgs[k] = valMap[v.ArgID(wp.oldPredIdx)].ID()
-			}
-			newPhi := curBlk.AddPhi(v.TypeID(), phiArgs...)
-			newPhi.SetFlags(v.Flags())
-			valMap[v.ID()] = newPhi
-			emittedPhis[oldBid] = append(emittedPhis[oldBid], newPhi)
-			oldPhis[oldBid] = append(oldPhis[oldBid], v)
-			if v.IsMemory() {
-				origLiveMem = v.ID()
-				curLiveMem = newPhi.ID()
-			}
-		}
-
-		resolveArg := func(arg ssa.ValueID) ssa.ValueID {
-			return valMap[arg].ID()
-		}
-		resolveMem := func(oldMem ssa.ValueID) ssa.ValueID {
-			if oldMem == origLiveMem && curLiveMem != ssa.NoValue {
-				return curLiveMem
-			}
-			return valMap[oldMem].ID()
-		}
+		curBlk := rw.BeginBlock(oldBid)
 
 		for vi := range ob.NumValues() {
 			v := ob.Value(vi)
@@ -661,65 +477,34 @@ func rebuildUnboxedDeferCaller(pkg *goir.Package, fn goir.Func, plans []deferUnb
 				continue
 			}
 			if origMemIn, ok := bypassMem[vid]; ok {
-				memIn := curLiveMem
-				if origMemIn != ssa.NoValue {
-					memIn = resolveMem(origMemIn)
-				}
-				valMap[vid] = fb.Value(memIn)
-				origLiveMem = vid
-				curLiveMem = memIn
+				rw.BypassMem(vid, origMemIn)
 				continue
 			}
 			if p, ok := pushPlan[vid]; ok {
 				args := make([]ssa.ValueID, 0, len(p.capArgs)+v.NumArgs()-1)
 				for _, cid := range p.capArgs {
-					args = append(args, resolveArg(cid))
+					args = append(args, rw.Lookup(cid))
 				}
 				for ai := 1; ai < v.NumArgs(); ai++ {
-					args = append(args, resolveArg(v.ArgID(ai)))
+					args = append(args, rw.Lookup(v.ArgID(ai)))
 				}
-				memIn := resolveMem(v.MemoryArg())
-				nv := curBlk.AddOp(goir.OpDeferPush, v.TypeID(), memIn, v.AuxInt(), v.AuxSym(), v.AuxType(), args...)
+				nv := curBlk.AddOp(goir.OpDeferPush, v.TypeID(), rw.ResolveMem(v.MemoryArg()), v.AuxInt(), v.AuxSym(), v.AuxType(), args...)
 				nv.SetFlags(v.Flags())
 				nv.SetLoc(v.Loc())
 				nv.SetInlSite(v.InlSite())
-				valMap[vid] = nv
 				if v.IsMemory() {
-					origLiveMem = vid
-					curLiveMem = nv.ID()
+					rw.MapMem(vid, nv.ID())
+				} else {
+					rw.MapValue(vid, nv.ID())
 				}
 				continue
 			}
 
-			nv := emitClonedSplitValue(fb, curBlk, v, resolveArg, resolveMem)
-			valMap[vid] = nv
-			if v.IsMemory() {
-				origLiveMem = vid
-				curLiveMem = nv.ID()
-			}
+			rw.CloneValue(curBlk.BlockID(), v)
 		}
 
-		wireClonedBlockTerm(fn, ob, curBlk, oldToNew, valMap, findOldPredIdx, func(tgtOld ssa.BlockID, pi int) {
-			wiredPreds[tgtOld] = append(wiredPreds[tgtOld], wiredEdge{oldPredIdx: pi})
-		}, emittedPhis, oldPhis)
+		rw.WireTerminator(oldBid, curBlk.BlockID())
 	}
 
-	remapVal := func(id ssa.ValueID) ssa.ValueID {
-		if id == ssa.NoValue {
-			return ssa.NoValue
-		}
-		if nv, ok := valMap[id]; ok {
-			return nv.ID()
-		}
-		if dropVal[id] {
-			return ssa.NoValue
-		}
-		if ov := fn.Value(id); ov.Valid() && !reachable[ov.BlockID()] {
-			return ssa.NoValue
-		}
-		panic(fmt.Sprintf("escape: unboxed defer caller missing remap for v%d in %s", id, fn.Sym()))
-	}
-	fn.RemapResultSlots(fb, remapVal)
-	fn.RemapVars(fb, remapVal)
-	pkg.ReplaceFunc(fb)
+	rw.Finish(pkg, func(id ssa.ValueID) bool { return dropVal[id] }, "escape: unboxed defer caller")
 }
