@@ -13,6 +13,56 @@ func IsTupleWithTrailingMem(t Type) bool {
 	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory()
 }
 
+// IsSingleGoPtrKind reports whether t is a primitive single-pointer Go type
+// whose SSA representation is a bare physical pointer (*T, unsafe.Pointer,
+// map, chan, or non-native Go funcval).
+func IsSingleGoPtrKind(t Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	switch t.Kind() {
+	case TypePointer, TypeUnsafePtr, TypeMap, TypeChan:
+		return true
+	case TypeFunc:
+		return !t.IsNativeFunc()
+	default:
+		return false
+	}
+}
+
+// IsDirectIface reports whether a concrete value of type t is stored directly
+// in the single-word data field of an interface value (matching Go's
+// cmd/compile/internal/types.IsDirectIface and reflect.ArrayOf/StructOf:
+// single-pointer types, non-native Go functions, 1-element arrays thereof,
+// and single-field structs whose sole field is direct-iface).
+func IsDirectIface(t Type) bool {
+	for t.Valid() {
+		switch t.Kind() {
+		case TypePointer, TypeUnsafePtr, TypeMap, TypeChan:
+			return true
+		case TypeFunc:
+			return !t.IsNativeFunc()
+		case TypeArray:
+			if t.ArrayLen() != 1 {
+				return false
+			}
+			t = t.Elem()
+		case TypeStruct:
+			if t.NumFields() != 1 || t.Field(0).Offset != 0 {
+				return false
+			}
+			ft := t.FieldType(0)
+			if t.Size() != ft.Size() {
+				return false
+			}
+			t = ft
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // OpInlineCost returns the canonical per-instruction inline cost weight shared
 // by RawSummary candidate screening and inline cost estimation.
 // Returns a negative value for operations that disqualify a function from
@@ -293,7 +343,11 @@ func VisitPtrWords(t Type, baseOffset, wordSize int64, visit func(wordIdx int64)
 			if !ft.HasPointers() {
 				continue
 			}
-			VisitPtrWords(ft, baseOffset+t.Field(i).Offset, wordSize, visit)
+			off := baseOffset + t.Field(i).Offset
+			if t.HasHostLayout() && off%wordSize != 0 {
+				continue
+			}
+			VisitPtrWords(ft, off, wordSize, visit)
 		}
 	}
 }

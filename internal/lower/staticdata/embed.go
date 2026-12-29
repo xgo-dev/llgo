@@ -97,7 +97,7 @@ func (b *builder) emitEmbedFSGlobal(
 	const hashSize = 16
 	fileEntrySize := 4*ws + hashSize
 	hashT := tm.InternArrayType(tm.I8T, hashSize)
-	fileEntryT := tm.InternStructType(fileEntrySize, ws, false, tm.StrHdrT, tm.StrHdrT, hashT)
+	fileEntryT := tm.InternStructType(fileEntrySize, tm.WordAlign, false, tm.StrHdrT, tm.StrHdrT, hashT)
 
 	arrData := make([]byte, int64(len(entries))*fileEntrySize)
 	arrRelocs := make([]lir.Reloc, 0, len(entries)*2)

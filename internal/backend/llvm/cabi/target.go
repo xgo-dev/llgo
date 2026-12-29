@@ -8,6 +8,7 @@
 package cabi
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -26,6 +27,7 @@ const (
 	FamilyRISCV32
 	FamilyRISCV64
 	FamilyWasm
+	FamilyAVR
 	FamilyUnsupported
 )
 
@@ -47,6 +49,8 @@ func (f Family) String() string {
 		return "riscv64"
 	case FamilyWasm:
 		return "wasm"
+	case FamilyAVR:
+		return "avr"
 	default:
 		return "unsupported"
 	}
@@ -62,6 +66,7 @@ type Target struct {
 	IsBSD          bool
 	IsHardFloat    bool
 	SmallRetInRegs bool // x86-32 Windows/Darwin/BSD return 1/2/4/8B structs in EAX[:EDX]
+	AVRReducedTiny bool // AVR avrtiny (attiny4/5/9/10/20/40/102/104) 4-byte return cutoff
 	Triple         string
 	GOOS           string
 	GOARCH         string
@@ -69,7 +74,7 @@ type Target struct {
 
 // ResolveTarget maps (spec, addrSize) to its platform C ABI Target descriptor.
 func ResolveTarget(spec *target.Spec, addrSize int64) Target {
-	if addrSize != 4 && addrSize != 8 {
+	if addrSize != 2 && addrSize != 4 && addrSize != 8 {
 		addrSize = 8
 	}
 	if spec == nil {
@@ -117,6 +122,12 @@ func ResolveTarget(spec *target.Spec, addrSize int64) Target {
 	case isWasm:
 		ct.Family = FamilyWasm
 		ct.I64Align = 8
+	case goarch == "avr" || strings.HasPrefix(triple, "avr"):
+		// AVR target configs set goarch="arm" with llvm-target="avr"; match
+		// AVR before ARM32 to preserve 16-bit pointers and 1-byte alignment.
+		ct.Family = FamilyAVR
+		ct.I64Align = 1
+		ct.AVRReducedTiny = isAVRReducedTiny(spec)
 	case caps.Has(target.CapAArch64) || goarch == "arm64" || goarch == "aarch64" ||
 		strings.HasPrefix(triple, "arm64") || strings.HasPrefix(triple, "aarch64"):
 		ct.Family = FamilyAAPCS64
@@ -155,6 +166,21 @@ func ResolveTarget(spec *target.Spec, addrSize int64) Target {
 		ct.Family = FamilyUnsupported
 	}
 	return ct
+}
+
+func isAVRReducedTiny(spec *target.Spec) bool {
+	if spec == nil {
+		return false
+	}
+	if slices.Contains(spec.BuildTags, "avrtiny") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(spec.CPU)) {
+	case "avrtiny", "attiny4", "attiny5", "attiny9", "attiny10",
+		"attiny20", "attiny40", "attiny102", "attiny104":
+		return true
+	}
+	return false
 }
 
 // ExtAttr identifies the LLVM scalar integer extension attribute derived for a

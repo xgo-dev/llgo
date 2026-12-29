@@ -110,9 +110,12 @@ func init() {
 	)
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay},
+		"runtime.asmcgocall",
+		"runtime.rtReflectCallNativeC",
 		"runtime.fsKeyEqual",
 		"runtime.ifaceEq",
 		"runtime.ifaceHashValue",
+		"runtime.libcCall",
 		"runtime.mapaccess1",
 		"runtime.mapaccess2",
 		"runtime.mapassign",
@@ -125,6 +128,7 @@ func init() {
 		"runtime.mapdelete_fast64",
 		"runtime.mapdelete_faststr",
 		"runtime.rtTypeHash",
+		"syscall.cgocaller",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Safepoint: SafepointLocal, Panic: PanicDirect, Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},
@@ -335,6 +339,19 @@ func init() {
 		ContractProfile{MemEffect: MemPure, Inline: InlineNever, Intrinsic: IntrinsicClassPureLeaf, Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},
 		"runtime.rtCallCSetenv",
 		"runtime.rtCallCUnsetenv",
+		"runtime.rtRawCCallCred1",
+		"runtime.rtRawCCallCred2",
+		"runtime.rtRawCCallCred3",
+		"runtime.rtRawCCallCredGroups",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryYesWriteBarrierRec},
+		"runtime.rtRawCCallPtrInt32",
+		"runtime.rtRawCCallPtrVoid",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicMay},
+		"runtime.rtRecordReflectFuncLayout",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Alloc: AllocRoot, Safepoint: SafepointLocal, Panic: PanicAuditedNoUnwind, Boundary: BoundaryNoSplit},

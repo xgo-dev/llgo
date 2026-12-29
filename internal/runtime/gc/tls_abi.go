@@ -57,7 +57,7 @@ func TLSLayoutForTarget(goWordSize, physAddrSize int64) TLSLayout {
 	if goWordSize != 4 && goWordSize != 8 {
 		panic("gc: unsupported Go word size (expected 4 or 8)")
 	}
-	if (physAddrSize != 4 && physAddrSize != 8) || physAddrSize > goWordSize {
+	if (physAddrSize != 2 && physAddrSize != 4 && physAddrSize != 8) || physAddrSize > goWordSize {
 		panic("gc: unsupported physical address size")
 	}
 	return TLSLayout{

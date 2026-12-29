@@ -229,8 +229,8 @@ func (fl *funcLowerer) lowerFusedAppendMake(v, mk goir.Value) error {
 
 	oldPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", slVal)
 	fl.registerBaseOf(oldPtr, slVal)
-	oldLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", slVal)
-	oldCap := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 2, "", slVal)
+	oldLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", slVal)
+	oldCap := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceCapFieldIdx), "", slVal)
 	outCapPtr := fl.preWordSlot[v.ID()]
 	elemSzVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, elemSz, "")
 
@@ -289,8 +289,8 @@ func (fl *funcLowerer) lowerFusedAppendMake(v, mk goir.Value) error {
 	newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpIAdd, fl.tl.wordT, 0, "", oldLen, mkLenVal)
 	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 	s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, newPtr)
-	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, newLen)
-	s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, newCap)
+	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceLenFieldIdx), "", s1, newLen)
+	s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceCapFieldIdx), "", s2, newCap)
 	if resTypes := fl.dataResultTypes(v); len(resTypes) > 0 {
 		fl.registerGCRoot(s3, resTypes[0].ID())
 	}
@@ -323,8 +323,8 @@ func (fl *funcLowerer) tryLowerStackConvert(v goir.Value) bool {
 				zeroW := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
 				z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 				s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, zeroBase)
-				s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, zeroW)
-				s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, zeroW)
+				s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceLenFieldIdx), "", s1, zeroW)
+				s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceCapFieldIdx), "", s2, zeroW)
 				fl.bindSingleOrTuple(v, s3)
 				return true
 			}
@@ -338,8 +338,8 @@ func (fl *funcLowerer) tryLowerStackConvert(v goir.Value) bool {
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, 1, "", slot, sPtr, lenVal)
 			z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 			s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, slot)
-			s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, lenVal)
-			s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, lenVal)
+			s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceLenFieldIdx), "", s1, lenVal)
+			s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceCapFieldIdx), "", s2, lenVal)
 			fl.registerGCRoot(s3, dstT.ID())
 			fl.bindSingleOrTuple(v, s3)
 			return true
@@ -352,12 +352,12 @@ func (fl *funcLowerer) tryLowerStackConvert(v goir.Value) bool {
 		src := fl.getVal(v.ArgID(0))
 		sPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
 		fl.registerBaseOf(sPtr, src)
-		sLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
+		sLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", src)
 		newPtr := fl.emitTmpBufCopyOrCall(slot, sPtr, sLen, "runtime.stringtoslicebyte")
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, newPtr)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, sLen)
-		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, sLen)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceLenFieldIdx), "", s1, sLen)
+		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceCapFieldIdx), "", s2, sLen)
 		fl.registerGCRoot(s3, dstT.ID())
 		fl.bindSingleOrTuple(v, s3)
 		return true
@@ -372,11 +372,11 @@ func (fl *funcLowerer) tryLowerStackConvert(v goir.Value) bool {
 		src := fl.getVal(v.ArgID(0))
 		bPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
 		fl.registerBaseOf(bPtr, src)
-		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
+		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", src)
 		newPtr := fl.emitTmpBufCopyOrCall(slot, bPtr, bLen, "runtime.slicebytetostring")
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, newPtr)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, bLen)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, int64(fl.tl.strLenFieldIdx), "", s1, bLen)
 		fl.registerGCRoot(s2, dstT.ID())
 		fl.bindSingleOrTuple(v, s2)
 		return true

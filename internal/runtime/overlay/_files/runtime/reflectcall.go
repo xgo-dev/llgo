@@ -24,6 +24,7 @@ const (
 type rtReflectSigInfo struct {
 	ftyp          *rtABIFuncType
 	isMethod      bool
+	nativeC       bool
 	sigParsed     bool
 	argIntWords   int
 	argFloatWords int
@@ -56,11 +57,21 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 
 	prevCtx := gTLS.closureCtx
 	if info.ftyp != nil && info.ftyp.ptrBytes == 0 {
-		entersyscall()
-		defer exitsyscall()
+		// Native //llgo:cdecl / //llgo:stdcall function descriptors have
+		// PtrBytes == 0 (non-direct-iface), so unmodified GOROOT reflect.Value.call
+		// dereferences the slot and passes the raw C code pointer as fn rather
+		// than a *rtFuncVal. Validate platform C ABI compatibility and dispatch
+		// through native //llgo:cdecl trampolines so packing/unpacking stay in
+		// Go state while lowerCCall brackets strictly the foreign C call.
+		nativeRetKind, ok := rtReflectPlanNativeC(&info)
+		if !ok {
+			gopanic(plainError("runtime.reflectcall: unsupported native C ABI signature for reflection call"))
+		}
+		rtReflectCallNativeC(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, nativeRetKind)
+	} else {
+		rtReflectCallDispatch(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape)
+		gTLS.closureCtx = prevCtx
 	}
-	rtReflectCallDispatch(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape)
-	gTLS.closureCtx = prevCtx
 
 	// Mirror returned integer registers that hold Go pointers into regArgs.Ptrs,
 	// because unmodified GOROOT reflect.Value.call reads regArgs.Ptrs[ireg] for
@@ -360,14 +371,22 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 		return rtReflectSigInfo{}
 	}
 	s := rtTypeName((*rtABIType)(unsafe.Pointer(stackArgsType)))
+	var isMethod bool
+	if rtStrHasPrefix(s, "methodargs(") {
+		isMethod = true
+	}
+	// Resolve exact *rtABIFuncType recorded by reflect.funcLayout first so
+	// named function types across packages with identical short package names
+	// (including //llgo:cdecl vs Go funcs) never collide by display name.
+	if ftyp := rtLookupReflectFuncLayout(stackArgsType); ftyp != nil {
+		return rtReflectPopulateFromFuncType(ftyp, isMethod)
+	}
 	if len(s) == 0 {
 		return rtReflectSigInfo{}
 	}
-	var isMethod bool
 	if rtStrHasPrefix(s, "funcargs(") && s[len(s)-1] == ')' {
 		s = s[len("funcargs(") : len(s)-1]
-	} else if rtStrHasPrefix(s, "methodargs(") && s[len(s)-1] == ')' {
-		isMethod = true
+	} else if isMethod && s[len(s)-1] == ')' {
 		idx := rtFindMatchingClose(s, len("methodargs(")-1, '(', ')')
 		if idx < 0 || idx+2 >= len(s) || s[idx+1] != '(' {
 			return rtReflectSigInfo{}
@@ -376,6 +395,9 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 	} else {
 		return rtReflectSigInfo{}
 	}
+	var info rtReflectSigInfo
+	info.isMethod = isMethod
+
 	if !rtStrHasPrefix(s, "func(") {
 		return rtReflectSigInfo{}
 	}
@@ -384,8 +406,6 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 		return rtReflectSigInfo{}
 	}
 
-	var info rtReflectSigInfo
-	info.isMethod = isMethod
 	info.sigParsed = true
 	info.paramsStr = s[5:paramsClose]
 	retStr := rtTrimSpace(s[paramsClose+1:])
@@ -396,38 +416,6 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 		retStr = retStr[1 : len(retStr)-1]
 	}
 	info.retStr = retStr
-
-	if ft := rtLookupTypelinkByName(s, abiKindFunc); ft != nil {
-		ftyp := (*rtABIFuncType)(unsafe.Pointer(ft))
-		info.ftyp = ftyp
-		info.retKnown = true
-		if isMethod {
-			info.argIntWords = 1
-		}
-		base := rtReflectFuncParamBase(ftyp)
-		numIn := int(ftyp.inCount)
-		numOut := int(ftyp.outCount & ((1 << 15) - 1))
-		for i := 0; i < numIn; i++ {
-			ai, af, _, _, _ := rtReflectClassifyABIType(rtReflectFuncParamAt(base, i))
-			info.argIntWords += ai
-			info.argFloatWords += af
-		}
-		var maxAlign uintptr = 1
-		for i := 0; i < numOut; i++ {
-			ri, rf, sz, al, rp := rtReflectClassifyABIType(rtReflectFuncParamAt(base, numIn+i))
-			if al > maxAlign {
-				maxAlign = al
-			}
-			info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, al) + sz
-			info.retIntWords += ri
-			info.retFloatWords += rf
-			if rp {
-				info.retHasPad = true
-			}
-		}
-		info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, maxAlign)
-		return info
-	}
 
 	info.retKnown = true
 	if isMethod {

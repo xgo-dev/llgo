@@ -568,12 +568,12 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 	}
 
 	if spec.isIface {
-		ifc := cur.AddValue(lir.OpLoad, e.ifaceHdrT, e.wordSize, "", curPtr).ID
+		ifc := cur.AddValue(lir.OpLoad, e.ifaceHdrT, e.tm.WordAlign, "", curPtr).ID
 		tab := cur.AddValue(lir.OpSelectN, e.ptrT, 0, "", ifc).ID
 		data := cur.AddValue(lir.OpSelectN, e.ptrT, int64(e.tm.IfaceDataFieldIdx), "", ifc).ID
 		emitNilGuard(tab)
 		funOff := alignUp(2*e.wordSize+4, e.wordSize) + int64(spec.ifaceMethodIdx)*e.wordSize
-		fnPtr := cur.AddValue(lir.OpLoad, e.ptrT, e.addrSize, "", cur.AddValue(lir.OpFieldPtr, e.ptrT, funOff, "itab.fun", tab).ID).ID
+		fnPtr := cur.AddValue(lir.OpLoad, e.ptrT, e.tm.PtrAlign, "", cur.AddValue(lir.OpFieldPtr, e.ptrT, funOff, "itab.fun", tab).ID).ID
 
 		calleeParams := make([]lir.ParamSpec, 0, 2+len(explicitSpecs))
 		if rl.HasSRet {
