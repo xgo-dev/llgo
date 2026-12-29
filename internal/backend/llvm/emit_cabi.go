@@ -47,7 +47,7 @@ func (e *emitter) cabiPlanForFunc(fn *lir.Func) (*cabi.Plan, error) {
 	if plan, ok := e.funcCABIPlans[fn.Spec.Sym]; ok {
 		return plan, nil
 	}
-	plan, err := cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, fn.Spec.Sig, e.legacyNoCapture)
+	plan, err := cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, fn.Spec.Sig, e.compat.legacyNoCapture)
 	if err != nil {
 		return nil, fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 	}
@@ -119,7 +119,7 @@ func (e *emitter) cabiPlanForCall(fn *lir.Func, v *lir.Value) (*cabi.Plan, error
 			}
 		}
 		sig := e.buildCallCABISig(v, cc, callSig, hasCallSig, false)
-		return cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, sig, e.legacyNoCapture)
+		return cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, sig, e.compat.legacyNoCapture)
 
 	case lir.OpCallIndirect:
 		callSig, hasCallSig := fn.CallSig(v.ID)
@@ -128,7 +128,7 @@ func (e *emitter) cabiPlanForCall(fn *lir.Func, v *lir.Value) (*cabi.Plan, error
 			return nil, nil
 		}
 		sig := e.buildCallCABISig(v, cc, callSig, hasCallSig, true)
-		return cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, sig, e.legacyNoCapture)
+		return cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, sig, e.compat.legacyNoCapture)
 	}
 	return nil, nil
 }

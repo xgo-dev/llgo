@@ -97,8 +97,7 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 					fl.emitAsyncDirectCall(op, fn, fnSym, fl.sigResultTIDs(sig), args, call.Pos())
 					return
 				}
-				allArgs := append([]int{fnVal}, args...)
-				fl.emitMemTuple(op, 0, fl.b.internSym(""), 0, 0, nil, call.Pos(), allArgs...)
+				fl.emitAsyncIndirectCall(op, fnVal, fl.sigResultTIDs(sig), args, call.Pos())
 				return
 			}
 		}
@@ -120,14 +119,31 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 			litSym = fl.vals[fl.vals[litVal].args[0]].auxSym
 		}
 		litSig := fl.substType(fl.exprConcreteType(lit)).(*gotypes.Signature)
+		resTIDs := fl.sigResultTIDs(litSig)
 		args := fl.lowerCallArgs(litSig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
 		if fl.vals[litVal].op == OpFuncAddr {
 			fl.vals[litVal].dead = true
-			fl.emitMemTuple(op, 0, litSym, 0, 0, nil, call.Pos(), args...)
+			if op == OpGoSpawn && len(resTIDs) > 0 {
+				fl.emitGoVoidDirectThunk(fl.b.pkg.Symbol(litSym), resTIDs, args, call.Pos())
+				return
+			}
+			var auxType TypeID
+			if op == OpDeferPush && len(resTIDs) > 0 {
+				auxType = fl.b.pkg.AddFuncType(nil, resTIDs, 0, false)
+			}
+			fl.emitMemTuple(op, 0, litSym, auxType, 0, nil, call.Pos(), args...)
 		} else {
 			// Capturing closure: pass closure funcval as arg 0 alongside its known body symbol.
+			if op == OpGoSpawn && len(resTIDs) > 0 {
+				fl.emitAsyncIndirectCall(op, litVal, resTIDs, args, call.Pos())
+				return
+			}
+			var auxType TypeID
+			if op == OpDeferPush && len(resTIDs) > 0 {
+				auxType = fl.b.pkg.AddFuncType(nil, resTIDs, 0, false)
+			}
 			allArgs := append([]int{litVal}, args...)
-			fl.emitMemTuple(op, 0, litSym, 0, 0, nil, call.Pos(), allArgs...)
+			fl.emitMemTuple(op, 0, litSym, auxType, 0, nil, call.Pos(), allArgs...)
 		}
 		return
 	}
@@ -137,8 +153,59 @@ func (fl *funcLowerer) lowerAsyncCall(call *ast.CallExpr, op Op) {
 	sig := gotypes.Unalias(calleeGoT).Underlying().(*gotypes.Signature)
 	calleeVal := fl.lowerExpr(funExpr)
 	args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
+	fl.emitAsyncIndirectCall(op, calleeVal, fl.sigResultTIDs(sig), args, call.Pos())
+}
+
+// emitGoVoidDirectThunk wraps a non-void direct `go` call in a tiny void thunk
+// so runtime.newproc and $gowrap always invoke a matching void signature (required
+// by WebAssembly strict call signatures and native sret return conventions).
+func (fl *funcLowerer) emitGoVoidDirectThunk(targetSym string, resTIDs []TypeID, args []int, pos token.Pos) {
+	fl.nextDeferIdx++
+	thunkSym := fmt.Sprintf("%s$go%d", fl.sym, fl.nextDeferIdx)
+	paramTIDs := make([]TypeID, len(args))
+	for i, a := range args {
+		paramTIDs[i] = fl.vals[a].typeID
+	}
+	thunkSigID := fl.b.pkg.AddFuncType(paramTIDs, nil, 0, false)
+	pol := fl.b.basePkgPolicy() | (fl.policy & PolicyLinkOnce)
+	sub := newFuncLowerer(fl.b, thunkSym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, pol, nil, nil)
+	pVals := make([]int, len(paramTIDs))
+	for i, pt := range paramTIDs {
+		pVals[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: pt, auxInt: int64(i), slotID: -1})
+	}
+	sub.emitDirectCall(targetSym, resTIDs, pVals, pos)
+	sub.termRet()
+	fl.setErr(sub.finish())
+	fl.emitMemTuple(OpGoSpawn, 0, fl.b.internSym(thunkSym), 0, 0, nil, pos, args...)
+}
+
+func (fl *funcLowerer) emitAsyncIndirectCall(op Op, calleeVal int, resTIDs []TypeID, args []int, pos token.Pos) {
 	allArgs := append([]int{calleeVal}, args...)
-	fl.emitMemTuple(op, 0, fl.b.internSym(""), 0, 0, nil, call.Pos(), allArgs...)
+	if op == OpGoSpawn && len(resTIDs) > 0 {
+		fl.nextDeferIdx++
+		thunkSym := fmt.Sprintf("%s$go%d", fl.sym, fl.nextDeferIdx)
+		paramTIDs := make([]TypeID, len(allArgs))
+		for i, a := range allArgs {
+			paramTIDs[i] = fl.vals[a].typeID
+		}
+		thunkSigID := fl.b.pkg.AddFuncType(paramTIDs, nil, 0, false)
+		pol := fl.b.basePkgPolicy() | (fl.policy & PolicyLinkOnce)
+		sub := newFuncLowerer(fl.b, thunkSym, gotypes.NewSignatureType(nil, nil, nil, nil, nil, false), thunkSigID, pol, nil, nil)
+		pVals := make([]int, len(paramTIDs))
+		for i, pt := range paramTIDs {
+			pVals[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: pt, auxInt: int64(i), slotID: -1})
+		}
+		sub.emitMemTuple(OpCallIndirect, 0, 0, 0, 0, resTIDs, pos, pVals...)
+		sub.termRet()
+		fl.setErr(sub.finish())
+		fl.emitMemTuple(OpGoSpawn, 0, fl.b.internSym(thunkSym), 0, 0, nil, pos, allArgs...)
+		return
+	}
+	var auxType TypeID
+	if op == OpDeferPush && len(resTIDs) > 0 {
+		auxType = fl.b.pkg.AddFuncType(nil, resTIDs, 0, false)
+	}
+	fl.emitMemTuple(op, 0, fl.b.internSym(""), auxType, 0, nil, pos, allArgs...)
 }
 
 func (fl *funcLowerer) emitAsyncDirectCall(op Op, fn *gotypes.Func, targetSym string, resTIDs []TypeID, args []int, pos token.Pos) {
@@ -177,7 +244,15 @@ func (fl *funcLowerer) emitAsyncDirectCall(op Op, fn *gotypes.Func, targetSym st
 			return
 		}
 	}
-	fl.emitMemTuple(op, 0, fl.b.internSym(targetSym), 0, 0, nil, pos, args...)
+	if op == OpGoSpawn && len(resTIDs) > 0 {
+		fl.emitGoVoidDirectThunk(targetSym, resTIDs, args, pos)
+		return
+	}
+	var auxType TypeID
+	if op == OpDeferPush && len(resTIDs) > 0 {
+		auxType = fl.b.pkg.AddFuncType(nil, resTIDs, 0, false)
+	}
+	fl.emitMemTuple(op, 0, fl.b.internSym(targetSym), auxType, 0, nil, pos, args...)
 }
 
 func hasSpecialLink(obj *types.Object) bool {

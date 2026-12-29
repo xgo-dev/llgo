@@ -399,9 +399,6 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 				enqueue(rt.ID())
 			}
 		}
-		if len(tset) == 0 {
-			continue
-		}
 		methodEdges = append(methodEdges, MethodTypeEdge{
 			Receiver:  recvKey,
 			MethodKey: mk,

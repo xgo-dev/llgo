@@ -540,3 +540,6 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	osExit(2)
 	return -1, false
 }
+
+//go:nosplit
+func rtCurrentGoid() uint64 { return 1 }

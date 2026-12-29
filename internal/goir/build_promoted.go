@@ -57,18 +57,15 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 	}
 
 	seenConcrete := make(map[TypeID]bool, len(pairs))
-	for _, pair := range pairs {
-		if seenConcrete[pair.concrete] {
-			continue
+	seenGoT := make(map[gotypes.Type]bool, len(pairs)*2)
+	synthesizeFor := func(concreteGoT gotypes.Type, nonEmpty bool) {
+		if concreteGoT == nil || seenGoT[concreteGoT] || containsUninstantiatedTypeParam(concreteGoT, nil) {
+			return
 		}
-		seenConcrete[pair.concrete] = true
-		concreteGoT := b.boxedConcrete[pair.concrete]
-		if concreteGoT == nil || containsUninstantiatedTypeParam(concreteGoT, nil) {
-			continue
-		}
+		seenGoT[concreteGoT] = true
 		mset := gotypes.NewMethodSet(concreteGoT)
 		if mset == nil || mset.Len() == 0 {
-			continue
+			return
 		}
 
 		recvName := canonicalTypeName(concreteGoT, b.localNamedScope)
@@ -79,7 +76,7 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 				continue
 			}
 			if b.isNoInterfaceFunc(fn) {
-				if nonEmptyIfaceTarget[pair.concrete] {
+				if nonEmpty {
 					b.ensureNoInterfaceDecl(concreteGoT, sel, fn)
 				}
 				continue
@@ -101,6 +98,20 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			}
 			b.thunkEmitted[wrapSym] = true
 			b.emitPromotedMethodWrapper(wrapSym, concreteGoT, sel)
+		}
+	}
+	for _, pair := range pairs {
+		if seenConcrete[pair.concrete] {
+			continue
+		}
+		seenConcrete[pair.concrete] = true
+		concreteGoT := b.boxedConcrete[pair.concrete]
+		synthesizeFor(concreteGoT, nonEmptyIfaceTarget[pair.concrete])
+		// When *T is boxed (e.g. reflect.TypeOf((*T)(nil)).Elem() or
+		// reflect.TypeFor[T]()), callers can inspect T's promoted value
+		// method set directly via Elem().NumMethod() / MethodByName().
+		if ptrT, ok := gotypes.Unalias(concreteGoT).(*gotypes.Pointer); ok && ptrT != nil {
+			synthesizeFor(ptrT.Elem(), false)
 		}
 	}
 }

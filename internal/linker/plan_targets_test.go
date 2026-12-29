@@ -414,3 +414,75 @@ func TestDarwinDirectLD_LTOOptLevelEffect(t *testing.T) {
 		t.Fatal("expected Apple ld LTO at O2 (-mllvm -O2) to inline <_helper> into <_main>")
 	}
 }
+
+func TestPlanLinkWasmDefaultStackSize(t *testing.T) {
+	in := []Input{{Path: "main.o", Kind: InputObject}}
+	tools := &toolchain.NativeToolchain{Linker: "wasm-ld"}
+
+	t.Run("default_1mib", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"},
+			Tools:  tools, Output: "app.wasm", Inputs: in,
+		})
+		if err != nil {
+			t.Fatalf("PlanLink: %v", err)
+		}
+		assertContainsSeq(t, plan.Args, "-z", "stack-size=1048576")
+	})
+
+	t.Run("explicit_wasm_stack_preserved", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm", WasmStackSize: 131072},
+			Tools:  tools, Output: "app.wasm", Inputs: in,
+		})
+		if err != nil {
+			t.Fatalf("PlanLink: %v", err)
+		}
+		assertContainsSeq(t, plan.Args, "-z", "stack-size=131072")
+		if slices.Contains(plan.Args, "stack-size=1048576") {
+			t.Fatalf("unexpected default stack-size=1048576 in %v", plan.Args)
+		}
+	})
+
+	t.Run("extra_flags_stack_size_preserved", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"},
+			Tools:  tools, Output: "app.wasm", Inputs: in,
+			ExtraFlags: []string{"-z", "stack-size=262144"},
+		})
+		if err != nil {
+			t.Fatalf("PlanLink: %v", err)
+		}
+		if slices.Contains(plan.Args, "stack-size=1048576") {
+			t.Fatalf("unexpected default stack-size=1048576 when ExtraFlags sets stack-size: %v", plan.Args)
+		}
+	})
+
+	t.Run("small_initial_memory_skips_default", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm", WasmInitialMemory: 262144},
+			Tools:  tools, Output: "app.wasm", Inputs: in,
+		})
+		if err != nil {
+			t.Fatalf("PlanLink: %v", err)
+		}
+		if slices.Contains(plan.Args, "stack-size=1048576") {
+			t.Fatalf("unexpected 1 MiB stack for 256 KiB initial memory: %v", plan.Args)
+		}
+	})
+
+	t.Run("pthread_stack_size_skips_default", func(t *testing.T) {
+		plan, err := PlanLink(Config{
+			Target:           &target.Spec{GOOS: "wasip1", GOARCH: "wasm"},
+			PthreadStackSize: 131072,
+			Tools:            tools, Output: "app.wasm", Inputs: in,
+		})
+		if err != nil {
+			t.Fatalf("PlanLink: %v", err)
+		}
+		assertContainsSeq(t, plan.Args, "-z", "stack-size=131072")
+		if slices.Contains(plan.Args, "stack-size=1048576") {
+			t.Fatalf("unexpected default stack-size when PthreadStackSize is set: %v", plan.Args)
+		}
+	})
+}

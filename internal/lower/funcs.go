@@ -190,7 +190,9 @@ type deferEntry struct {
 	bit      uint
 	sym      string
 	argTypes []goir.Type
+	resTypes []goir.Type
 	argSlots []ssa.ValueID
+	sretSlot ssa.ValueID
 }
 
 type pendingPhi struct {

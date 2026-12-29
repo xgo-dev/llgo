@@ -77,8 +77,30 @@ func FuncForPC(pc uintptr) *Func {
 	return nil
 }
 
+// Stack writes a minimal goroutine header ("goroutine <id> [running]:\n") into
+// buf on freestanding targets where DWARF/PCLN frame unwinding is unavailable,
+// preserving standard goroutine ID parsing on WebAssembly and bare-metal targets.
+//
 //go:noinline
 func Stack(buf []byte, all bool) int {
-	_, _ = buf, all
-	return 0
+	_ = all
+	if len(buf) == 0 {
+		return 0
+	}
+	goid := rtCurrentGoid()
+	var tmp [48]byte
+	n := copy(tmp[:], "goroutine ")
+	var digits [20]byte
+	di := len(digits)
+	for v := goid; ; {
+		di--
+		digits[di] = byte('0' + v%10)
+		v /= 10
+		if v == 0 {
+			break
+		}
+	}
+	n += copy(tmp[n:], digits[di:])
+	n += copy(tmp[n:], " [running]:\n")
+	return copy(buf, tmp[:n])
 }

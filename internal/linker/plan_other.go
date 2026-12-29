@@ -167,6 +167,12 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 		args = append(args, "-z", "stack-size="+strconv.FormatUint(cfg.Target.WasmStackSize, 10))
 	} else if cfg.PthreadStackSize > 0 {
 		args = append(args, "-z", "stack-size="+strconv.FormatInt(cfg.PthreadStackSize, 10))
+	} else if !hasWasmStackSizeFlag(cfg.ExtraFlags) && (cfg.Target.WasmInitialMemory == 0 || cfg.Target.WasmInitialMemory > 1<<20) {
+		// wasm-ld defaults to a 64 KiB shadow stack, which overflows on
+		// large init functions (e.g. golang.org/x/tools/go/ast/edge.init)
+		// and recursive Go parsers/interpreters. Default to 1 MiB unless
+		// constrained by an explicit target/user stack or small initial memory.
+		args = append(args, "-z", "stack-size=1048576")
 	}
 
 	wasiLibDir := ""
@@ -518,4 +524,17 @@ func stripWasmNameSectionFile(path string) error {
 		return fmt.Errorf("linker: write name-stripped wasm output: %w", err)
 	}
 	return nil
+}
+
+func hasWasmStackSizeFlag(flags []string) bool {
+	for i := 0; i < len(flags); i++ {
+		f := flags[i]
+		if strings.HasPrefix(f, "-zstack-size=") || strings.HasPrefix(f, "--stack-size=") {
+			return true
+		}
+		if f == "-z" && i+1 < len(flags) && strings.HasPrefix(flags[i+1], "stack-size=") {
+			return true
+		}
+	}
+	return false
 }

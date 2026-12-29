@@ -475,19 +475,23 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	isDeclPkg := declPkgPath != "" && declPkgPath == e.pkg.PkgPath()
 	isAuthoritativeMethods := typeObservable && e.opts.KeepMethodMetadata && e.pkg.PkgPath() != "runtime" &&
 		len(methods) > 0 && isDeclPkg
-	isWeakAuthoritative := isAuthoritativeMethods ||
-		(e.opts.KeepAuthoritativeMethodTypes && e.pkg.PkgPath() != "runtime" && isDeclPkg &&
-			t.Kind() != goir.TypeInterface && len(e.concreteMethodsFor(t)) > 0)
 	var ptrToThisSym string
+	ptrHasMethods := false
 	if pt, ok := e.ptrToType[e.typeDesc(t)]; ok {
+		ptrHasMethods = len(e.concreteMethodsFor(pt)) > 0
 		if e.opts.SkipTypelinks || e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil ||
 			e.isLeafOrSummaryVisible(pt) ||
-			(len(e.concreteMethodsFor(pt)) > 0 && e.isLeafOrSummaryVisible(t)) {
+			(ptrHasMethods && e.isLeafOrSummaryVisible(t)) {
 			ptrToThisSym = e.typeSym(pt)
 		}
 	} else if t.Kind() != goir.TypePointer && t.Kind() != goir.TypeInterface {
 		ptrToThisSym = e.maybeEmitSyntheticPtrType(t, methods, typeObservable, isDeclPkg, isAuthoritativeMethods)
+		ptrHasMethods = ptrToThisSym != ""
 	}
+	isWeakAuthoritative := isAuthoritativeMethods ||
+		(e.opts.KeepAuthoritativeMethodTypes && e.pkg.PkgPath() != "runtime" && isDeclPkg &&
+			t.Kind() != goir.TypeInterface &&
+			(len(e.concreteMethodsFor(t)) > 0 || (ptrToThisSym != "" && ptrHasMethods)))
 
 	b := newTypeDescBuilder(e, fixedEnd)
 	align := uint8(max(t.Align(), 1))

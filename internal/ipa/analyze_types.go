@@ -20,48 +20,49 @@ import (
 //     MethodTypeChildren (methods retained in UncommonType), and T -> *T when
 //     dynamic pointer synthesis (PointerTo / New / Addr) is reachable.
 func (a *analyzeState) analyzeTypeDomain() {
-	if a.isOpenIfaceWorld() || a.anyMissingReach {
+	openWorld := a.isOpenIfaceWorld() || a.anyMissingReach
+	if openWorld {
 		a.pf.closedTypeDomain = false
 		a.pf.caps.NeedsTypeLinks = true
 		a.pf.caps.UsesDirectTypeLinks = true
 		a.pf.caps.UsesReflectTypeSynth = true
-		return
-	}
-
-	// Belt-and-suspenders scan over reachable non-runtime-seeded function symbols
-	// so indirect reachability of reflect type constructors / typelinks never
-	// escapes per-callsite flag recording, while uncalled runtime linkname defs
-	// (such as runtime's reflect.compiledTypelinks/reflect.typelinks) do not
-	// falsely enable typelinks when nothing calls them.
-	for sym := range a.funcReachable {
-		if rec, ok := a.funcBySym[sym]; ok && a.pkgSeedAll[rec.pkgPath] {
-			continue
+	} else {
+		// Belt-and-suspenders scan over reachable non-runtime-seeded function symbols
+		// so indirect reachability of reflect type constructors / typelinks never
+		// escapes per-callsite flag recording, while uncalled runtime linkname defs
+		// (such as runtime's reflect.compiledTypelinks/reflect.typelinks) do not
+		// falsely enable typelinks when nothing calls them.
+		for sym := range a.funcReachable {
+			if rec, ok := a.funcBySym[sym]; ok && a.pkgSeedAll[rec.pkgPath] {
+				continue
+			}
+			if goir.IsReflectTypeLinksSym(sym) {
+				a.pf.caps.NeedsTypeLinks = true
+			}
+			if goir.IsReflectStructOfSym(sym) {
+				a.pf.caps.UsesStructOf = true
+				a.pf.caps.NeedsTypeLinks = true
+			}
+			if goir.IsReflectTypeSynthSym(sym) {
+				a.pf.caps.UsesReflectTypeSynth = true
+			}
 		}
-		if goir.IsReflectTypeLinksSym(sym) {
+		if a.pf.caps.UsesStructOf || a.pf.caps.UsesDirectTypeLinks {
 			a.pf.caps.NeedsTypeLinks = true
 		}
-		if goir.IsReflectStructOfSym(sym) {
-			a.pf.caps.UsesStructOf = true
-			a.pf.caps.NeedsTypeLinks = true
-		}
-		if goir.IsReflectTypeSynthSym(sym) {
+		if a.pf.caps.NeedsTypeLinks {
 			a.pf.caps.UsesReflectTypeSynth = true
 		}
-	}
-	if a.pf.caps.UsesStructOf || a.pf.caps.UsesDirectTypeLinks {
-		a.pf.caps.NeedsTypeLinks = true
-	}
-	if a.pf.caps.NeedsTypeLinks {
-		a.pf.caps.UsesReflectTypeSynth = true
-	}
 
-	a.pf.closedTypeDomain = true
+		a.pf.closedTypeDomain = true
+	}
 
 	// Merge structural TypeChildren and concrete MethodTypeChildren across all
 	// indexed summaries and cache them on analyzeState for reuse in
 	// hasActiveGoSpawn.
 	typeChildren := make(map[string][]string)
 	methodEdgesByRecv := make(map[string][]goir.MethodTypeEdge)
+	methodRecvPkg := make(map[string]string)
 	for _, pkgPath := range a.sortedPkgPaths {
 		s := a.pkgByPath[pkgPath]
 		if s == nil {
@@ -73,8 +74,11 @@ func (a *analyzeState) analyzeTypeDomain() {
 			}
 		}
 		for _, edge := range s.MethodTypeChildren {
-			if edge.Receiver != "" && len(edge.Types) > 0 {
+			if edge.Receiver != "" && (len(edge.Types) > 0 || edge.MethodKey != "") {
 				methodEdgesByRecv[edge.Receiver] = append(methodEdgesByRecv[edge.Receiver], edge)
+				if _, exists := methodRecvPkg[edge.Receiver]; !exists {
+					methodRecvPkg[edge.Receiver] = pkgPath
+				}
 			}
 		}
 	}
@@ -90,40 +94,64 @@ func (a *analyzeState) analyzeTypeDomain() {
 		visible[tk] = true
 		queue = append(queue, tk)
 	}
-
-	for _, pkgPath := range a.sortedPkgPaths {
-		s := a.pkgByPath[pkgPath]
-		if s == nil || !a.pkgReachable[pkgPath] {
-			continue
-		}
-		for i := range s.Funcs {
-			fs := &s.Funcs[i]
-			if fs.Sym == "" || !a.funcReachable[fs.Sym] {
+	scannedFuncs := make(map[string]bool)
+	seedReachableBoxed := func() {
+		for _, pkgPath := range a.sortedPkgPaths {
+			s := a.pkgByPath[pkgPath]
+			if s == nil || !a.pkgReachable[pkgPath] {
 				continue
 			}
-			for _, tk := range fs.BoxedTypes {
-				enqueue(tk)
+			for i := range s.Funcs {
+				fs := &s.Funcs[i]
+				if fs.Sym == "" || !a.funcReachable[fs.Sym] || scannedFuncs[fs.Sym] {
+					continue
+				}
+				scannedFuncs[fs.Sym] = true
+				for _, tk := range fs.BoxedTypes {
+					enqueue(tk)
+				}
 			}
 		}
 	}
 
 	allMethodMeta := a.pf.caps.MethodMetadataObservable()
 	canSynthesizePtr := a.pf.caps.UsesReflectTypeSynth || a.pf.caps.NeedsTypeLinks
-	for head := 0; head < len(queue); head++ {
-		a.expandVisibleType(queue[head], allMethodMeta, canSynthesizePtr, enqueue)
+	discoveredNewPkg := false
+	markMethodOwner := func(recvKey string) {
+		if ownerPkg := methodRecvPkg[recvKey]; ownerPkg != "" && !a.pkgReachable[ownerPkg] {
+			a.markPkgReachable(ownerPkg)
+			discoveredNewPkg = true
+		}
+	}
+	seedReachableBoxed()
+	for head := 0; ; {
+		for ; head < len(queue); head++ {
+			a.expandVisibleType(queue[head], allMethodMeta, canSynthesizePtr, enqueue, markMethodOwner)
+		}
+		if !discoveredNewPkg {
+			break
+		}
+		discoveredNewPkg = false
+		a.drainWorklists()
+		a.finalizeSortedSlotTargets()
+		allMethodMeta = a.pf.caps.MethodMetadataObservable()
+		seedReachableBoxed()
 	}
 
-	if len(visible) > 0 {
+	if !openWorld && len(visible) > 0 {
 		a.pf.visibleTypes = visible
 	}
 }
 
-func (a *analyzeState) expandVisibleType(tk string, allMethodMeta, canSynthesizePtr bool, enqueue func(string)) {
+func (a *analyzeState) expandVisibleType(tk string, allMethodMeta, canSynthesizePtr bool, enqueue func(string), markMethodOwner func(string)) {
 	for _, ch := range a.typeChildren[tk] {
 		enqueue(ch)
 	}
 	for _, edge := range a.methodEdgesByRecv[tk] {
 		if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
+			if markMethodOwner != nil {
+				markMethodOwner(tk)
+			}
 			for _, mt := range edge.Types {
 				enqueue(mt)
 			}
@@ -133,6 +161,9 @@ func (a *analyzeState) expandVisibleType(tk string, allMethodMeta, canSynthesize
 		ptrKey := "*" + tk
 		for _, edge := range a.methodEdgesByRecv[ptrKey] {
 			if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
+				if markMethodOwner != nil {
+					markMethodOwner(ptrKey)
+				}
 				enqueue(ptrKey)
 				break
 			}

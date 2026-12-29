@@ -26,6 +26,7 @@ type rtReflectPackedArgs struct {
 	ints          [8]uintptr
 	floats        [8]uint64
 	stk           [16]uintptr
+	stkDyn        []byte
 	winScratch    [160]byte // backing storage for Win64 >64B register-assigned byval copy
 	winScratchOff uintptr
 	intIdx        int
@@ -224,22 +225,18 @@ func (p *rtReflectPackedArgs) pushInt(v uintptr, sz uintptr) {
 	}
 	ws := unsafe.Sizeof(uintptr(0))
 	if p.darwinARM64 && sz < ws {
-		p.stkBytes = rtReflectAlignUp(p.stkBytes, sz)
-		if p.stkBytes+sz > unsafe.Sizeof(p.stk) {
-			p.overflow = true
+		dst := p.stkAlloc(sz, sz)
+		if dst == nil {
 			return
 		}
-		rtReflectWriteLittleInt(unsafe.Add(unsafe.Pointer(&p.stk[0]), p.stkBytes), sz, uint64(v))
-		p.stkBytes += sz
+		rtReflectWriteLittleInt(dst, sz, uint64(v))
 		return
 	}
-	p.stkBytes = rtReflectAlignUp(p.stkBytes, ws)
-	if p.stkBytes+ws > unsafe.Sizeof(p.stk) {
-		p.overflow = true
+	dst := p.stkAlloc(ws, ws)
+	if dst == nil {
 		return
 	}
-	*(*uintptr)(unsafe.Add(unsafe.Pointer(&p.stk[0]), p.stkBytes)) = v
-	p.stkBytes += ws
+	*(*uintptr)(dst) = v
 }
 
 func (p *rtReflectPackedArgs) pushFloat(bits uint64, sz uintptr) {
@@ -250,13 +247,11 @@ func (p *rtReflectPackedArgs) pushFloat(bits uint64, sz uintptr) {
 			p.intIdx++
 			return
 		}
-		p.stkBytes = rtReflectAlignUp(p.stkBytes, 8)
-		if p.stkBytes+8 > unsafe.Sizeof(p.stk) {
-			p.overflow = true
+		dst := p.stkAlloc(8, 8)
+		if dst == nil {
 			return
 		}
-		*(*uint64)(unsafe.Add(unsafe.Pointer(&p.stk[0]), p.stkBytes)) = bits
-		p.stkBytes += 8
+		*(*uint64)(dst) = bits
 		return
 	}
 	if p.floatIdx < p.maxFloatRegs {
@@ -265,27 +260,22 @@ func (p *rtReflectPackedArgs) pushFloat(bits uint64, sz uintptr) {
 		return
 	}
 	if p.darwinARM64 && sz < 8 {
-		p.stkBytes = rtReflectAlignUp(p.stkBytes, sz)
-		if p.stkBytes+sz > unsafe.Sizeof(p.stk) {
-			p.overflow = true
+		dst := p.stkAlloc(sz, sz)
+		if dst == nil {
 			return
 		}
-		dst := unsafe.Add(unsafe.Pointer(&p.stk[0]), p.stkBytes)
 		if sz == 4 {
 			*(*uint32)(dst) = uint32(bits)
 		} else {
 			*(*uint64)(dst) = bits
 		}
-		p.stkBytes += sz
 		return
 	}
-	p.stkBytes = rtReflectAlignUp(p.stkBytes, 8)
-	if p.stkBytes+8 > unsafe.Sizeof(p.stk) {
-		p.overflow = true
+	dst := p.stkAlloc(8, 8)
+	if dst == nil {
 		return
 	}
-	*(*uint64)(unsafe.Add(unsafe.Pointer(&p.stk[0]), p.stkBytes)) = bits
-	p.stkBytes += 8
+	*(*uint64)(dst) = bits
 }
 
 func (p *rtReflectPackedArgs) pushByVal(src unsafe.Pointer, sz uintptr) {
@@ -297,14 +287,12 @@ func (p *rtReflectPackedArgs) pushByVal(src unsafe.Pointer, sz uintptr) {
 		return
 	}
 	align := unsafe.Sizeof(uintptr(0))
-	p.stkBytes = rtReflectAlignUp(p.stkBytes, align)
 	slotSz := rtReflectAlignUp(sz, align)
-	if p.stkBytes+slotSz > unsafe.Sizeof(p.stk) {
-		p.overflow = true
+	dst := p.stkAlloc(align, slotSz)
+	if dst == nil {
 		return
 	}
-	memmove(unsafe.Add(unsafe.Pointer(&p.stk[0]), p.stkBytes), src, sz)
-	p.stkBytes += slotSz
+	memmove(dst, src, sz)
 }
 
 func rtReflectWriteLittleInt(dst unsafe.Pointer, sz uintptr, v uint64) {
@@ -677,7 +665,7 @@ func (p *rtReflectPackedArgs) packOneABIType(t *rtABIType, goCur *rtReflectGoCur
 			p.pushByVal(dst, t.size)
 			return true
 		}
-		var tmp [160]byte
+		var tmp [256]byte
 		if t.size > uintptr(len(tmp)) {
 			p.overflow = true
 			return true

@@ -659,3 +659,11 @@ func rtWakePN(n int) {
 		rtNetpollBreak()
 	}
 }
+
+//go:nosplit
+func rtCurrentGoid() uint64 {
+	if gp := rtCurrentG(); gp != nil && gp.goid != 0 {
+		return gp.goid
+	}
+	return 1
+}
