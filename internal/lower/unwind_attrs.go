@@ -370,6 +370,7 @@ func isRuntimeRecoverFrameSym(sym string) bool {
 	case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
 		"runtime.reflectcall", "runtime.reflectcall$resume",
 		"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
+		"runtime.rtReflectCallDispatchWide", "runtime.rtReflectCallDispatchWide$resume",
 		"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",
 		"runtime.rtCallRawFn4":
 		return true

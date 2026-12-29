@@ -321,11 +321,11 @@ func auditGate4ColdPathNoInline(t *testing.T, label string, idx *rtASTIndex, cgu
 	}
 }
 
-func auditGate5ResumeAllowlistLIR(t *testing.T, label string, cgu *lir.CGU) {
+// allowedRuntimeResumeSyms derives the exact allowed *$resume symbol set from
+// rtcontract's SuspendCoroutine registry (single source of truth; closed-world
+// cardinality is guarded by internal/rtcontract.TestClosedWorldRuntimeRegistryInvariants).
+func allowedRuntimeResumeSyms(t *testing.T, label string) map[string]bool {
 	t.Helper()
-	// Derive the allowed *$resume set directly from rtcontract's SuspendCoroutine
-	// registry (single source of truth; closed-world cardinality is guarded by
-	// internal/rtcontract.TestClosedWorldRuntimeRegistryInvariants).
 	allowed := make(map[string]bool)
 	for _, c := range rtcontract.AllRuntimeContracts() {
 		if c.Suspend == rtcontract.SuspendCoroutine {
@@ -333,8 +333,14 @@ func auditGate5ResumeAllowlistLIR(t *testing.T, label string, cgu *lir.CGU) {
 		}
 	}
 	if len(allowed) == 0 {
-		t.Fatalf("[Gate 5] %s: rtcontract returned zero SuspendCoroutine entries", label)
+		t.Fatalf("%s: rtcontract returned zero SuspendCoroutine entries", label)
 	}
+	return allowed
+}
+
+func auditGate5ResumeAllowlistLIR(t *testing.T, label string, cgu *lir.CGU) {
+	t.Helper()
+	allowed := allowedRuntimeResumeSyms(t, "[Gate 5] "+label)
 	var unexpected []string
 	for _, fn := range cgu.Funcs {
 		if fn != nil && strings.HasSuffix(fn.Spec.Sym, "$resume") && !allowed[fn.Spec.Sym] {
