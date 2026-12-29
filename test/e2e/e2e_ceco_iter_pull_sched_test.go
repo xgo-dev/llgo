@@ -231,18 +231,20 @@ func main() {
 	println("FOREIGN_STEPPED_CHILD_BLOCKING_C_OK")
 }
 `)
-	binPath, _ := llgoBuild(t, buildOpts{
-		Dir:     modDir,
-		Output:  filepath.Join(t.TempDir(), "foreignstepc"),
-		Opt:     "-O2",
-		GC:      "precise",
-		Coro:    "stackless",
-		LDFlags: ldFlags,
-	})
-	for i := 0; i < 20; i++ {
-		got := runNativeBinaryBounded(t, binPath, 20*time.Second)
-		if !strings.Contains(got, "FOREIGN_STEPPED_CHILD_BLOCKING_C_OK") {
-			t.Fatalf("run %d: unexpected output: %q", i, got)
+	for _, opt := range []string{"-O0", "-O2"} {
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:     modDir,
+			Output:  filepath.Join(t.TempDir(), "foreignstepc_"+strings.TrimPrefix(opt, "-")),
+			Opt:     opt,
+			GC:      "precise",
+			Coro:    "stackless",
+			LDFlags: ldFlags,
+		})
+		for i := 0; i < 10; i++ {
+			got := runNativeBinaryBounded(t, binPath, 20*time.Second)
+			if !strings.Contains(got, "FOREIGN_STEPPED_CHILD_BLOCKING_C_OK") {
+				t.Fatalf("opt=%s run %d: unexpected output: %q", opt, i, got)
+			}
 		}
 	}
 }
