@@ -37,6 +37,7 @@ func main() {
 	rep := &panicReporter{}
 	ixgo.RunCoreScenarios(rep)
 	ixgo.RunInteropScenarios(rep)
+	ixgo.RunDirectIfaceScenarios(rep)
 	if rep.errors > 0 {
 		panic(fmt.Sprintf("ixgo wasmcheck finished with %d errors", rep.errors))
 	}

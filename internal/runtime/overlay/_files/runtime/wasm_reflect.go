@@ -359,9 +359,26 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 	}
 	var ftyp *rtABIFuncType
 	var cbAddr unsafe.Pointer
+	directIfaceRecv := false
 	if isMethod {
 		ftyp = rtWasmMethodValueFuncType((*rtWasmMethodValue)(ctx))
 		cbAddr = rtWasmCallMethodFn
+	} else if w := rtWasmLookupDynIfaceWrap(ctx); w != nil {
+		if !w.isMakeFunc {
+			var expanded [65]uint64
+			rcAddr, origCode, origCtx := rtWasmPrepareCompiledDynIfaceCall(w, rawArgs, nRawArgs, &expanded)
+			prevCtx := gTLS.closureCtx
+			fv := [1]unsafe.Pointer{rcAddr}
+			var invoke func(codePtr, ctx, args, ret unsafe.Pointer)
+			*(*unsafe.Pointer)(unsafe.Pointer(&invoke)) = unsafe.Pointer(&fv[0])
+			invoke(origCode, origCtx, unsafe.Pointer(&expanded[0]), unsafe.Pointer(rawRet))
+			gTLS.closureCtx = prevCtx
+			return
+		}
+		ctx = w.orig
+		ftyp = w.ftyp
+		cbAddr = rtWasmCallReflectFn
+		directIfaceRecv = true
 	} else {
 		ftyp = (*rtWasmMakeFuncImpl)(ctx).ftyp
 		cbAddr = rtWasmCallReflectFn
@@ -371,7 +388,7 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 	}
 
 	var sigBuf [96]byte
-	_, explicitSRet, hiddenSRet, retChar := rtWasmPlanFuncABI(ftyp, false, sigBuf[:0])
+	_, explicitSRet, hiddenSRet, retChar := rtWasmPlanFuncABIWithRecv(ftyp, false, directIfaceRecv, sigBuf[:0])
 	retOff, frameSize := rtWasmFuncFrameLayout(ftyp, false)
 	frame := rtAllocZeroed(frameSize)
 
@@ -394,7 +411,14 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 			al = 1
 		}
 		goOff = rtWasmAlignUp(goOff, al)
-		if rtWasmIsLargeAgg(pt) {
+		if i == 0 && directIfaceRecv {
+			var lo uint32
+			if rawArgs != nil && argIdx < int(nRawArgs) {
+				lo = uint32(*(*uint64)(unsafe.Add(unsafe.Pointer(rawArgs), uintptr(argIdx)*8)))
+			}
+			argIdx++
+			*(*uint64)(unsafe.Add(frame, goOff)) = uint64(lo)
+		} else if rtWasmIsLargeAgg(pt) {
 			var srcPtr unsafe.Pointer
 			if rawArgs != nil && argIdx < int(nRawArgs) {
 				srcPtr = unsafe.Pointer(uintptr(*(*uint64)(unsafe.Add(unsafe.Pointer(rawArgs), uintptr(argIdx)*8))))
@@ -538,6 +562,13 @@ func reflectcall(stackArgsType *rtABIType, fn, stackArgs unsafe.Pointer, stackAr
 		gopanic(plainError("runtime.reflectcall: call of nil function"))
 	}
 	fn = rtResolveReflectCallFn(fn)
+	var wrappedFtyp *rtABIFuncType
+	if w := rtWasmLookupDynIfaceWrap(fn); w != nil {
+		fn = w.orig
+		if !w.isMakeFunc {
+			wrappedFtyp = w.ftyp
+		}
+	}
 	codePtr := *(*unsafe.Pointer)(fn)
 	isMF, isMV := rtWasmMatchAdapter(codePtr)
 	if isMF && rtWasmCallReflectFn != nil {
@@ -551,7 +582,16 @@ func reflectcall(stackArgsType *rtABIType, fn, stackArgs unsafe.Pointer, stackAr
 		return
 	}
 
-	ftyp, isMethod, found := rtWasmLookupFuncLayout(stackArgsType)
+	var ftyp *rtABIFuncType
+	var isMethod bool
+	var found bool
+	if wrappedFtyp != nil {
+		ftyp = wrappedFtyp
+		isMethod = false
+		found = true
+	} else {
+		ftyp, isMethod, found = rtWasmLookupFuncLayout(stackArgsType)
+	}
 	var wantSig string
 	if !found {
 		wantSig, isMethod = rtWasmParseStackArgsSig(stackArgsType)

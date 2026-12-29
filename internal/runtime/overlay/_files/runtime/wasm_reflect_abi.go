@@ -258,6 +258,15 @@ func rtWasmFlattenType(t *rtABIType, topLevel bool, dst []byte) []byte {
 // rtWasmPlanFuncABI computes the normalized Wasm signature key plus whether
 // results use explicit LLGo ParamSRet or LLVM Wasm hidden multi-leaf sret.
 func rtWasmPlanFuncABI(ft *rtABIFuncType, prependRecvPtr bool, sigBuf []byte) (sig []byte, explicitSRet, hiddenSRet bool, retChar byte) {
+	return rtWasmPlanFuncABIWithRecv(ft, prependRecvPtr, false, sigBuf)
+}
+
+// rtWasmPlanFuncABIWithRecv computes the normalized Wasm signature key for ft.
+// When directIfaceRecvPtr is true, parameter 0 (a direct-interface aggregate
+// receiver such as struct{ p *T } or [1]*T) is lowered as the single-word
+// interface data pointer passed by OpIfaceCall rather than flattened as an
+// in-memory GoPtrMemT aggregate.
+func rtWasmPlanFuncABIWithRecv(ft *rtABIFuncType, prependRecvPtr, directIfaceRecvPtr bool, sigBuf []byte) (sig []byte, explicitSRet, hiddenSRet bool, retChar byte) {
 	nIn, nOut := rtWasmFuncCounts(ft)
 	base := rtWasmFuncParamBase(ft)
 
@@ -316,6 +325,10 @@ func rtWasmPlanFuncABI(ft *rtABIFuncType, prependRecvPtr bool, sigBuf []byte) (s
 		params = append(params, rtWasmPtrChar())
 	}
 	for i := 0; i < nIn; i++ {
+		if i == 0 && directIfaceRecvPtr {
+			params = append(params, rtWasmPtrChar())
+			continue
+		}
 		pt := rtWasmFuncParamAt(base, i)
 		if rtWasmIsLargeAgg(pt) {
 			params = append(params, rtWasmPtrChar())
