@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 16
+const rawSummaryCodecVersion uint32 = 17
 
 func packReachUses(u ReachUses, extraBit bool) uint64 {
 	return bincodec.PackBits(

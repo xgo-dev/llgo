@@ -328,7 +328,7 @@ bb3:
   %v26 = and i64 %v19, -3
   store volatile i64 %v26, ptr %v1, align 8
   %v27 = load ptr, ptr %v4, align 8
-  invoke void @"main.ShowcaseDeferRecover$func2"(ptr %v27, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  invoke void @"main.ShowcaseDeferRecover$func2"(ptr captures(none) %v27, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
           to label %bb4 unwind label %bb5
 bb4:
   %v28 = load volatile i64, ptr %v1, align 8
@@ -353,7 +353,7 @@ bb7:
   %v39 = and i64 %v28, -2
   store volatile i64 %v39, ptr %v1, align 8
   %v40 = load ptr, ptr %v3, align 8
-  invoke void @"main.ShowcaseDeferRecover$func1"(ptr %v40, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  invoke void @"main.ShowcaseDeferRecover$func1"(ptr captures(none) %v40, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
           to label %bb8 unwind label %bb9
 bb8:
   %v41 = load i64, ptr %v0, align 8
@@ -385,7 +385,7 @@ bb12:
   store ptr %v3, ptr %v46, align 8
   %v47 = getelementptr i8, ptr %v5, i64 32
   store ptr %v4, ptr %v47, align 8
-  invoke void @"main.ShowcaseDeferRecover$func2"(ptr %v45, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  invoke void @"main.ShowcaseDeferRecover$func2"(ptr captures(none) %v45, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
           to label %bb13 unwind label %bb14
 bb13:
   %v48 = phi ptr [ %v33, %bb6 ], [ %v33, %bb12 ], [ %v49, %bb14 ]
@@ -409,7 +409,7 @@ bb15:
   store ptr %v3, ptr %v56, align 8
   %v57 = getelementptr i8, ptr %v5, i64 32
   store ptr %v4, ptr %v57, align 8
-  invoke void @"main.ShowcaseDeferRecover$func1"(ptr %v55, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  invoke void @"main.ShowcaseDeferRecover$func1"(ptr captures(none) %v55, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
           to label %bb16 unwind label %bb17
 bb16:
   %v58 = phi ptr [ %v48, %bb13 ], [ %v48, %bb15 ], [ %v59, %bb17 ]
@@ -434,7 +434,7 @@ bb19:
   resume { ptr, i32 } %v64
 }
 
-define hidden void @"main.ShowcaseDeferRecover$func1"(ptr %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+define hidden void @"main.ShowcaseDeferRecover$func1"(ptr captures(none) %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
 bb0:
   %v0 = alloca [24 x i8], align 8
   %v1 = getelementptr i8, ptr %v0, i64 16

@@ -295,10 +295,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		return -1, nil, nil
 	}
 
-	var esc ipa.EscapeSummary
-	if pl.facts != nil {
-		esc = pl.facts.Func(fn.Sym()).Escape()
-	}
+	esc := pl.funcEscape(fn.Sym())
 	noWrapNative := fn.IsWeak() && (pl.opts.Target.IsFreestanding() || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime")
 	if fn.IsDefined() && fn.Sig().IsNativeFunc() && !noWrapNative {
 		return pl.lowerNativeDefinedFunc(fn, esc)
