@@ -1,8 +1,6 @@
 package escape
 
 import (
-	"fmt"
-
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -42,46 +40,8 @@ func eliminateReadOnlyStructAllocs(pkg *goir.Package, fn goir.Func) bool {
 		return false
 	}
 
-	nBlocks := fn.NumBlocks()
-	nVals := fn.NumValues()
-	reachable := make([]bool, nBlocks)
-	for _, bid := range rpo {
-		reachable[bid] = true
-	}
-
-	excluded := make(map[ssa.ValueID]bool, fn.NumResultSlots()*2)
-	for ri := range fn.NumResultSlots() {
-		sid := fn.ResultSlot(ri)
-		if sid == ssa.NoValue {
-			continue
-		}
-		excluded[sid] = true
-		if sv := fn.Value(sid); sv.Op() == goir.OpSelectN && sv.NumArgs() == 1 {
-			excluded[sv.ArgID(0)] = true
-		}
-	}
-
-	users := make([][]ssa.ValueID, nVals)
-	usedInCtrl := make([]bool, nVals)
-	valPos := make([]int, nVals)
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for vi := range b.NumValues() {
-			vid := b.ValueID(vi)
-			valPos[vid] = vi
-			v := fn.Value(vid)
-			for ai := range v.NumArgs() {
-				if arg := v.ArgID(ai); arg != ssa.NoValue {
-					users[arg] = append(users[arg], vid)
-				}
-			}
-		}
-		for ci := range b.NumControls() {
-			if ctrl := b.Control(ci); ctrl != ssa.NoValue {
-				usedInCtrl[ctrl] = true
-			}
-		}
-	}
+	excluded := goir.ResultSlotExclusions(fn)
+	useIdx := goir.BuildUseIndex(fn, rpo)
 
 	var plans []roStructAllocPlan
 	for _, bid := range rpo {
@@ -89,30 +49,19 @@ func eliminateReadOnlyStructAllocs(pkg *goir.Package, fn goir.Func) bool {
 		for vi := range b.NumValues() {
 			vid := b.ValueID(vi)
 			v := fn.Value(vid)
-			if v.Op() != goir.OpAlloc || !v.Type().IsTuple() || excluded[vid] || usedInCtrl[vid] {
+			if v.Op() != goir.OpAlloc || !v.Type().IsTuple() || excluded[vid] || useIdx.UsedInCtrl[vid] {
 				continue
 			}
 			elemT := allocElemType(pkg, v)
 			if !elemT.Valid() || elemT.Kind() != goir.TypeStruct || elemT.Size() <= 0 {
 				continue
 			}
-			var ptrID, memOutID ssa.ValueID
-			for j := vi + 1; j < b.NumValues(); j++ {
-				sv := b.Value(j)
-				if sv.Op() != goir.OpSelectN || sv.NumArgs() != 1 || sv.ArgID(0) != vid {
-					break
-				}
-				if sv.IsMemory() {
-					memOutID = sv.ID()
-				} else if sv.AuxInt() == 0 {
-					ptrID = sv.ID()
-				}
-			}
-			if ptrID == ssa.NoValue || memOutID == ssa.NoValue || excluded[ptrID] || usedInCtrl[ptrID] {
+			ptrID, memOutID := goir.FindAdjacentTupleProjs(b, vi, vid)
+			if ptrID == ssa.NoValue || memOutID == ssa.NoValue || excluded[ptrID] || useIdx.UsedInCtrl[ptrID] {
 				continue
 			}
 			onlyProj := true
-			for _, uid := range users[vid] {
+			for _, uid := range useIdx.Users[vid] {
 				if uid != ptrID && uid != memOutID {
 					onlyProj = false
 					break
@@ -122,7 +71,7 @@ func eliminateReadOnlyStructAllocs(pkg *goir.Package, fn goir.Func) bool {
 				continue
 			}
 
-			plan, ok := analyzeReadOnlyStructAlloc(pkg, fn, dt, bid, vid, ptrID, memOutID, elemT, users, usedInCtrl, valPos)
+			plan, ok := analyzeReadOnlyStructAlloc(pkg, fn, dt, bid, vid, ptrID, memOutID, elemT, useIdx.Users, useIdx.UsedInCtrl, useIdx.ValPos)
 			if ok {
 				plans = append(plans, plan)
 			}
@@ -132,7 +81,7 @@ func eliminateReadOnlyStructAllocs(pkg *goir.Package, fn goir.Func) bool {
 		return false
 	}
 
-	rebuildWithoutReadOnlyStructAllocs(pkg, fn, rpo, reachable, plans)
+	rebuildWithoutReadOnlyStructAllocs(pkg, fn, rpo, plans)
 	return true
 }
 
@@ -296,18 +245,14 @@ func rebuildWithoutReadOnlyStructAllocs(
 	pkg *goir.Package,
 	fn goir.Func,
 	rpo []ssa.BlockID,
-	reachable []bool,
 	plans []roStructAllocPlan,
 ) {
-	nBlocks := fn.NumBlocks()
-	origInMem := computeOrigBlockInMem(fn, rpo, reachable)
-
 	dropVal := make(map[ssa.ValueID]bool, len(plans)*6)
 	bypassMem := make(map[ssa.ValueID]bool, len(plans)*3)
 	storePlan := make(map[ssa.ValueID]*roStructAllocPlan, len(plans))
 	allocZeroPlan := make(map[ssa.ValueID]*roStructAllocPlan)
 	loadToPlan := make(map[ssa.ValueID]*roStructAllocPlan, len(plans)*2)
-	loadReplaced := make(map[ssa.ValueID]goir.Value, len(plans)*4)
+	loadReplaced := make(map[ssa.ValueID]ssa.ValueID, len(plans)*4)
 
 	for i := range plans {
 		p := &plans[i]
@@ -334,55 +279,29 @@ func rebuildWithoutReadOnlyStructAllocs(
 		}
 	}
 
-	fb := fn.CloneInto(pkg)
-	fb.ResetCFG()
-	fn.CopyInlSites(fb)
+	rw := goir.NewCFGRewriter(pkg, fn, rpo)
+	rw.EnableLiveMem()
 
-	oldToNew := make([]goir.Block, nBlocks)
-	for _, bid := range rpo {
-		oldToNew[bid] = fb.NewBlock()
-	}
-
-	valMap := make(map[ssa.ValueID]goir.Value, fn.NumValues())
-	type wiredEdge struct {
-		oldPredIdx int
-		oldPredBid ssa.BlockID
-	}
-	wiredPreds := make([][]wiredEdge, nBlocks)
-	emittedPhis := make([][]goir.Value, nBlocks)
-	oldPhis := make([][]goir.Value, nBlocks)
-
-	findOldPredIdx := func(oldSrc ssa.BlockID, oldSuccSlot int, oldTgt ssa.BlockID) int {
-		tb := fn.Block(oldTgt)
-		for pi := range tb.NumPreds() {
-			pe := tb.PredEdge(pi)
-			if pe.Block() == oldSrc && pe.Index() == oldSuccSlot {
-				return pi
-			}
-		}
-		return -1
-	}
-
-	emitExtracts := func(curBlk goir.Block, p *roStructAllocPlan, baseVal goir.Value, isZero bool) {
+	emitExtracts := func(curBlk goir.Block, p *roStructAllocPlan, baseID ssa.ValueID, isZero bool) {
 		type pathKey struct {
 			parent ssa.ValueID
 			idx    int64
 		}
-		cached := make(map[pathKey]goir.Value, len(p.fieldLoads))
+		cached := make(map[pathKey]ssa.ValueID, len(p.fieldLoads))
 		for _, fl := range p.fieldLoads {
 			if isZero {
 				leafTID := fl.types[len(fl.types)-1]
-				loadReplaced[fl.loadID] = emitTypedZero(pkg, curBlk, leafTID)
+				loadReplaced[fl.loadID] = emitTypedZero(pkg, curBlk, leafTID).ID()
 				continue
 			}
-			cur := baseVal
+			cur := baseID
 			for step, fIdx := range fl.path {
-				k := pathKey{parent: cur.ID(), idx: fIdx}
+				k := pathKey{parent: cur, idx: fIdx}
 				if hit, ok := cached[k]; ok {
 					cur = hit
 					continue
 				}
-				nv := curBlk.AddOp(goir.OpSelectN, fl.types[step], ssa.NoValue, fIdx, 0, 0, cur.ID())
+				nv := curBlk.AddOp(goir.OpSelectN, fl.types[step], ssa.NoValue, fIdx, 0, 0, cur).ID()
 				cached[k] = nv
 				cur = nv
 			}
@@ -390,55 +309,16 @@ func rebuildWithoutReadOnlyStructAllocs(
 		}
 		for _, wl := range p.wholeLoads {
 			if isZero {
-				loadReplaced[wl] = emitTypedZero(pkg, curBlk, p.elemTID)
+				loadReplaced[wl] = emitTypedZero(pkg, curBlk, p.elemTID).ID()
 			} else {
-				loadReplaced[wl] = baseVal
+				loadReplaced[wl] = baseID
 			}
 		}
 	}
 
-	for _, oldBid := range rpo {
+	for _, oldBid := range rw.RPO() {
 		ob := fn.Block(oldBid)
-		curBlk := oldToNew[oldBid]
-
-		var origLiveMem, curLiveMem ssa.ValueID
-		if oldBid != 0 && origInMem[oldBid] != ssa.NoValue {
-			origLiveMem = origInMem[oldBid]
-			if mv, ok := valMap[origLiveMem]; ok {
-				curLiveMem = mv.ID()
-			}
-		}
-
-		for vi := range ob.NumValues() {
-			v := ob.Value(vi)
-			if v.Op() != goir.OpPhi {
-				break
-			}
-			preds := wiredPreds[oldBid]
-			phiArgs := make([]ssa.ValueID, len(preds))
-			for k, wp := range preds {
-				phiArgs[k] = valMap[v.ArgID(wp.oldPredIdx)].ID()
-			}
-			newPhi := curBlk.AddPhi(v.TypeID(), phiArgs...)
-			newPhi.SetFlags(v.Flags())
-			valMap[v.ID()] = newPhi
-			emittedPhis[oldBid] = append(emittedPhis[oldBid], newPhi)
-			oldPhis[oldBid] = append(oldPhis[oldBid], v)
-			if v.IsMemory() {
-				origLiveMem = v.ID()
-				curLiveMem = newPhi.ID()
-			}
-		}
-
-		resolveArg := func(arg ssa.ValueID) ssa.ValueID {
-			return valMap[arg].ID()
-		}
-		resolveMem := func(oldMem ssa.ValueID) ssa.ValueID {
-			if oldMem == origLiveMem && curLiveMem != ssa.NoValue {
-				return curLiveMem
-			}
-			return valMap[oldMem].ID()
-		}
+		curBlk := rw.BeginBlock(oldBid)
 
 		for vi := range ob.NumValues() {
 			v := ob.Value(vi)
@@ -448,7 +328,7 @@ func rebuildWithoutReadOnlyStructAllocs(
 			vid := v.ID()
 
 			if p, ok := allocZeroPlan[vid]; ok {
-				emitExtracts(curBlk, p, goir.Value{}, true)
+				emitExtracts(curBlk, p, ssa.NoValue, true)
 				continue
 			}
 			if dropVal[vid] {
@@ -456,91 +336,27 @@ func rebuildWithoutReadOnlyStructAllocs(
 			}
 			if bypassMem[vid] {
 				if p, ok := storePlan[vid]; ok {
-					srcVal := valMap[p.storeVal]
+					srcID := rw.Lookup(p.storeVal)
 					isZero := fn.Value(p.storeVal).Op() == goir.OpConstZero
-					emitExtracts(curBlk, p, srcVal, isZero)
+					emitExtracts(curBlk, p, srcID, isZero)
 				}
-				memIn := curLiveMem
-				if !v.IsPure() && v.MemoryArg() != ssa.NoValue {
-					memIn = resolveMem(v.MemoryArg())
+				origIn := ssa.NoValue
+				if !v.IsPure() {
+					origIn = v.MemoryArg()
 				}
-				valMap[vid] = fb.Value(memIn)
-				origLiveMem = vid
-				curLiveMem = memIn
+				rw.BypassMem(vid, origIn)
 				continue
 			}
 			if _, ok := loadToPlan[vid]; ok {
-				valMap[vid] = loadReplaced[vid]
+				rw.MapValue(vid, loadReplaced[vid])
 				continue
 			}
 
-			nv := emitClonedSplitValue(fb, curBlk, v, resolveArg, resolveMem)
-			valMap[vid] = nv
-			if v.IsMemory() {
-				origLiveMem = vid
-				curLiveMem = nv.ID()
-			}
+			rw.CloneValue(curBlk.BlockID(), v)
 		}
 
-		nSuccs := ob.NumSuccs()
-		targets := make([]ssa.BlockID, nSuccs)
-		for si := range nSuccs {
-			targets[si] = oldToNew[ob.Succ(si)].BlockID()
-		}
-		controls := make([]ssa.ValueID, ob.NumControls())
-		for ci := range ob.NumControls() {
-			controls[ci] = valMap[ob.Control(ci)].ID()
-		}
-		var cases []int64
-		if ob.NumSwitchCases() > 0 {
-			cases = make([]int64, ob.NumSwitchCases())
-			for ci := range ob.NumSwitchCases() {
-				cases[ci] = ob.SwitchCase(ci)
-			}
-		}
-		spec := goir.BlockSpec{
-			Kind:     ob.Kind(),
-			Controls: controls,
-			Targets:  targets,
-			Cases:    cases,
-		}
-		for si := range nSuccs {
-			tgtOld := ob.Succ(si)
-			oldPredIdx := findOldPredIdx(oldBid, si, tgtOld)
-			wiredPreds[tgtOld] = append(wiredPreds[tgtOld], wiredEdge{oldPredIdx: oldPredIdx, oldPredBid: oldBid})
-			if len(emittedPhis[tgtOld]) > 0 {
-				incomings := make([]goir.PhiIncoming, len(emittedPhis[tgtOld]))
-				for pi, newPhi := range emittedPhis[tgtOld] {
-					oldPhi := oldPhis[tgtOld][pi]
-					incomings[pi] = goir.PhiIncoming{
-						Phi:   newPhi.ID(),
-						Value: valMap[oldPhi.ArgID(oldPredIdx)].ID(),
-					}
-				}
-				spec = spec.WithEdgePhis(si, incomings...)
-			}
-		}
-		curBlk.Set(spec)
-		curBlk.SetTermLoc(ob.TermLoc())
-		curBlk.SetTermInlSite(ob.TermInlSite())
+		rw.WireTerminator(oldBid, curBlk.BlockID())
 	}
 
-	remapVal := func(id ssa.ValueID) ssa.ValueID {
-		if id == ssa.NoValue {
-			return ssa.NoValue
-		}
-		if nv, ok := valMap[id]; ok {
-			return nv.ID()
-		}
-		if dropVal[id] {
-			return ssa.NoValue
-		}
-		if ov := fn.Value(id); ov.Valid() && !reachable[ov.BlockID()] {
-			return ssa.NoValue
-		}
-		panic(fmt.Sprintf("escape: scalarize missing remap for v%d in %s", id, fn.Sym()))
-	}
-	fn.RemapResultSlots(fb, remapVal)
-	fn.RemapVars(fb, remapVal)
-	pkg.ReplaceFunc(fb)
+	rw.Finish(pkg, func(id ssa.ValueID) bool { return dropVal[id] }, "escape: scalarize")
 }

@@ -54,6 +54,17 @@ func hasBeforeFork(fn goir.Func) bool {
 	return false
 }
 
+// buildBlockLoops indexes every block's enclosing natural loops.
+func buildBlockLoops(nBlocks int, loops []*ssa.Loop) [][]*ssa.Loop {
+	blockLoops := make([][]*ssa.Loop, nBlocks)
+	for _, L := range loops {
+		for _, bid := range L.Blocks {
+			blockLoops[bid] = append(blockLoops[bid], L)
+		}
+	}
+	return blockLoops
+}
+
 // sameOrOuterLoops reports whether every loop containing targetBlk also
 // contains srcBlk (ensuring sinking never moves an allocation into a deeper loop).
 func sameOrOuterLoops(blockLoops [][]*ssa.Loop, srcBlk, targetBlk ssa.BlockID) bool {
@@ -278,7 +289,7 @@ func canInsertMemBeforeOrSuccPhi(fn goir.Func, bid ssa.BlockID, pos int, reachab
 	pendingTuple := false
 	for vi := range pos {
 		v := b.Value(vi)
-		if isTupleWithTrailingMem(v.Type()) {
+		if goir.IsTupleWithTrailingMem(v.Type()) {
 			pendingTuple = true
 		} else if v.Op() == goir.OpSelectN && v.IsMemory() {
 			pendingTuple = false
@@ -292,41 +303,14 @@ func canInsertMemBeforeOrSuccPhi(fn goir.Func, bid ssa.BlockID, pos int, reachab
 	}
 	for vi := pos; vi < b.NumValues(); vi++ {
 		v := b.Value(vi)
-		if v.IsMemory() || isTupleWithTrailingMem(v.Type()) {
+		if v.IsMemory() || goir.IsTupleWithTrailingMem(v.Type()) {
 			return true
 		}
+	}
+	if reachable == nil {
+		return false
 	}
 	return allSuccsHaveMemPhi(fn, bid, reachable)
-}
-
-func canInsertMemBefore(fn goir.Func, bid ssa.BlockID, pos int) bool {
-	b := fn.Block(bid)
-	pendingTuple := false
-	for vi := range pos {
-		v := b.Value(vi)
-		if isTupleWithTrailingMem(v.Type()) {
-			pendingTuple = true
-		} else if v.Op() == goir.OpSelectN && v.IsMemory() {
-			pendingTuple = false
-		}
-	}
-	if pendingTuple {
-		return false
-	}
-	if b.NumSuccs() == 0 {
-		return true
-	}
-	for vi := pos; vi < b.NumValues(); vi++ {
-		v := b.Value(vi)
-		if v.IsMemory() || isTupleWithTrailingMem(v.Type()) {
-			return true
-		}
-	}
-	return false
-}
-
-func isTupleWithTrailingMem(t goir.Type) bool {
-	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory()
 }
 
 func pruneDominatedSites(dt *ssa.DomTree, raw []allocMatSite) []allocMatSite {
