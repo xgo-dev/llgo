@@ -91,8 +91,8 @@ func allocateResumeUnwindSym(baseOccupied map[string]bool, ownerSym string) stri
 // applySingleBodyLayout checks whether fn should use single-body lowering and,
 // when selected, marks plan.layout as single-body with a non-colliding
 // "$sb$resume" symbol. Shared by FrameAnalyzer.Analyze and LowerInto.
-func applySingleBodyLayout(pkg *goir.Package, baseOccupied map[string]bool, fn goir.Func, plan *funcPlan) bool {
-	if !shouldUseSingleBody(pkg, fn, plan) {
+func applySingleBodyLayout(pkg *goir.Package, baseOccupied map[string]bool, fn goir.Func, plan *funcPlan, opts Options) bool {
+	if !shouldUseSingleBody(pkg, fn, plan, opts) {
 		return false
 	}
 	plan.layout.isSingleBody = true

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
@@ -179,6 +180,10 @@ func linkAndFinalizeWasmArtifact(
 				return false, outRef.Size, nil
 			}
 		}
+	}
+
+	if linkCfg.LTOMode != linker.LTOOff {
+		runtime.GC()
 	}
 
 	linkRes, lerr := linker.LinkWithPlan(ctx, linkCfg, linkPlan)

@@ -115,7 +115,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		}
 		_, framePtrTID, slotTIDs := helpers.buildFrameStructType(fn, plan)
 
-		if applySingleBodyLayout(work, baseOccupied, fn, plan) {
+		if applySingleBodyLayout(work, baseOccupied, fn, plan, opts) {
 			if err := lowerSingleBodyFunc(work, fn, plan, helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
 				return fmt.Errorf("coro: lower single-body %s: %w", fn.Sym(), err)
 			}

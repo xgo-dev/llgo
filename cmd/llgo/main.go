@@ -467,6 +467,10 @@ func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
 	}
+	patterns := fs.Args()
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
 	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
@@ -480,11 +484,6 @@ func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer sess.Close()
-
-	patterns := fs.Args()
-	if len(patterns) == 0 {
-		patterns = []string{"."}
-	}
 	res, err := sess.Build(context.Background(), patterns...)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
@@ -656,17 +655,16 @@ func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1
 	}
+	patterns := fs.Args()
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
 	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1
 	}
 	defer drv.Close()
-
-	patterns := fs.Args()
-	if len(patterns) == 0 {
-		patterns = []string{"."}
-	}
 	if fl.attrs || len(fl.checkAttrs) > 0 {
 		return runIRAttrs(wd, &fl, cfg, drv, patterns, stdout, stderr)
 	}

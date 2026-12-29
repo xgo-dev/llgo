@@ -68,6 +68,7 @@ func finalizeRawSummary(
 	embIfaceSets map[string][]string,
 ) {
 	boxedMethods := boxedMethodSet(raw.BoxedImpls)
+	internalGlobals := buildInternalGlobalSet(p)
 	var ifaceMethodSets map[string][]string
 	for k, v := range embIfaceSets {
 		if ifaceMethodSets == nil {
@@ -80,7 +81,7 @@ func finalizeRawSummary(
 		if f.IsExported() {
 			raw.HasCCallback = true
 		}
-		fs := summarizeFunc(p, f, maxInlineCost, boxedMethods, &ifaceMethodSets)
+		fs := summarizeFunc(p, f, maxInlineCost, boxedMethods, internalGlobals, &ifaceMethodSets)
 		if funcBoxed != nil {
 			fs.BoxedImpls = funcBoxed(fs.Sym)
 		}
@@ -294,7 +295,7 @@ func boxedMethodSet(impls []IfaceImpl) map[string]bool {
 	return out
 }
 
-func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[string]bool, ifaceMethodSets *map[string][]string) FuncSummary {
+func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, internalGlobals map[string]bool, ifaceMethodSets *map[string][]string) FuncSummary {
 	sym := f.Sym()
 	pkgPath := p.PkgPath()
 	isInit := sym == pkgPath+".init" || strings.HasPrefix(sym, pkgPath+".init#")
@@ -509,6 +510,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 			case OpGlobalAddr:
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
+					if internalGlobals[name] {
+						disallowInline = true
+					}
 					if name == "os.Args" {
 						fs.RuntimeInit |= UsesArgs
 					}

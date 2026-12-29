@@ -313,18 +313,18 @@ func TestPCLNNoOutlinePreservesInlinedColdCalls(t *testing.T) {
 	optsNoDbg := backend.Options{Target: spec, OptLevel: backend.OptO2, DebugInfo: false}
 	if irPlain, err := EmitIR(cgu, optsNoDbg); err != nil {
 		t.Fatalf("EmitIR(no debug): %v", err)
-	} else if strings.Contains(irPlain, `"nooutline"`) {
+	} else if strings.Contains(irPlain, "nooutline") {
 		t.Fatalf("non-debug EmitIR must not force nooutline:\n%s", irPlain)
 	}
 	if irLT, err := emitModuleIRLineTables(cgu, rt, optsNoDbg, false); err != nil {
 		t.Fatalf("emitModuleIRLineTables: %v", err)
-	} else if !strings.Contains(irLT, `"nooutline"`) {
-		t.Fatalf("line-table IR missing nooutline attribute:\n%s", irLT)
+	} else if !strings.Contains(irLT, "nooutline") || strings.Contains(irLT, `"nooutline"`) {
+		t.Fatalf("line-table IR missing unquoted nooutline attribute:\n%s", irLT)
 	}
 	if irDbg, err := EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2, DebugInfo: true}); err != nil {
 		t.Fatalf("EmitIR(-g): %v", err)
-	} else if !strings.Contains(irDbg, `"nooutline"`) {
-		t.Fatalf("-g EmitIR missing nooutline attribute:\n%s", irDbg)
+	} else if !strings.Contains(irDbg, "nooutline") || strings.Contains(irDbg, `"nooutline"`) {
+		t.Fatalf("-g EmitIR missing unquoted nooutline attribute:\n%s", irDbg)
 	}
 
 	be, err := New(Config{})

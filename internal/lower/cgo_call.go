@@ -140,6 +140,38 @@ func emitCCallExit(
 	return 3
 }
 
+func isRuntimeOrSyscallCCallPkg(pkgPath string) bool {
+	return pkgPath == "runtime" ||
+		strings.HasPrefix(pkgPath, "internal/runtime/") ||
+		pkgPath == "syscall" ||
+		strings.HasPrefix(pkgPath, "internal/syscall/")
+}
+
+func isCgoErrnoHelperSym(cSym string) bool {
+	return cSym == "__errno_location" || cSym == "__error" || cSym == "_errno"
+}
+
+func (pl *pkgLowerer) shouldCountNumCgoCall(cSym string) bool {
+	if pl.opts.Target != nil && pl.opts.Target.IsFreestanding() {
+		return false
+	}
+	if pl.facts == nil || !pl.facts.UsesNumCgoCall() {
+		return false
+	}
+	pkgPath := pl.pkg.PkgPath()
+	if pl.facts.IsSharedStdPkg(pkgPath) || isRuntimeOrSyscallCCallPkg(pkgPath) || isCgoErrnoHelperSym(cSym) {
+		return false
+	}
+	return true
+}
+
+func emitNumCgoCallBump(fn *lir.Func, tl *typeLowerer, blk ssa.BlockID) {
+	cntAddr := fn.AddValue(blk, lir.OpSymAddr, tl.ptrT, 0, "runtime.rtNumCgoCalls")
+	one64 := fn.AddValue(blk, lir.OpConstInt, tl.i64T, 1, "")
+	rmw := fn.AddValue(blk, lir.OpAtomicRMW, tl.i64T, lir.PackAtomicRMW(lir.RMWAdd, lir.OrderMonotonic), "", cntAddr, one64)
+	fn.Value(rmw).AddFlags(lir.EncodeAlignFlag(8))
+}
+
 func stripCPrefix(sym string) string {
 	sym = strings.TrimPrefix(sym, "C.")
 	sym = strings.TrimPrefix(sym, "stdcall.")
@@ -307,6 +339,10 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 			fl.lirFn.SetCallSig(cid, ls.sig)
 		}
 		return cid
+	}
+
+	if fl.pl.shouldCountNumCgoCall(cSym) && !fl.goFn.IsNoSplit() && !fl.goFn.IsNoWriteBarrier() {
+		emitNumCgoCallBump(fl.lirFn, fl.tl, fl.curBlk)
 	}
 
 	// Fast path 1: Allowlisted, explicitly //llgo:nonblocking, or freestanding

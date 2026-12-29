@@ -120,6 +120,10 @@ func (e *emitter) debugLocForValue(fs *funcState, v *lir.Value) int {
 	if fs.dbg == nil || v == nil {
 		return -1
 	}
+	if e.lineTableOnly && !v.Loc.IsValid() && v.InlSite == 0 &&
+		v.Op != lir.OpCall && v.Op != lir.OpCallIndirect {
+		return -1
+	}
 	return e.debugLocFor(fs, v.Loc, v.InlSite)
 }
 
@@ -129,6 +133,9 @@ func (e *emitter) debugLocForBlock(fs *funcState, b *lir.Block) int {
 	}
 	if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
 		return e.debugLocForValue(fs, fs.fn.Value(b.Control(0)))
+	}
+	if e.lineTableOnly && !b.TermLoc().IsValid() && b.TermInlSite() == 0 {
+		return -1
 	}
 	return e.debugLocFor(fs, b.TermLoc(), b.TermInlSite())
 }
@@ -155,10 +162,22 @@ func (e *emitter) writeWithDbgLoc(chunk string, locID int) {
 	if chunk == "" {
 		return
 	}
-	suffix := ", !dbg !" + strconv.Itoa(locID)
-	lines := strings.Split(chunk, "\n")
-	for i, line := range lines {
-		if i == len(lines)-1 && line == "" {
+	var suffixBuf [32]byte
+	suffix := append(suffixBuf[:0], ", !dbg !"...)
+	suffix = strconv.AppendInt(suffix, int64(locID), 10)
+
+	rest := chunk
+	for len(rest) > 0 {
+		nl := strings.IndexByte(rest, '\n')
+		var line, nextRest string
+		if nl < 0 {
+			line = rest
+			nextRest = ""
+		} else {
+			line = rest[:nl]
+			nextRest = rest[nl+1:]
+		}
+		if nextRest == "" && nl < 0 && line == "" {
 			break
 		}
 		attach := false
@@ -168,7 +187,7 @@ func (e *emitter) writeWithDbgLoc(chunk string, locID int) {
 				if strings.HasPrefix(line, "          to label ") || strings.HasPrefix(line, "          catch ") {
 					attach = true
 				} else if line == "          cleanup" {
-					nextIsCatch := i+1 < len(lines) && strings.HasPrefix(lines[i+1], "          catch ")
+					nextIsCatch := strings.HasPrefix(nextRest, "          catch ")
 					attach = !nextIsCatch
 				}
 			} else {
@@ -193,8 +212,9 @@ func (e *emitter) writeWithDbgLoc(chunk string, locID int) {
 		}
 		e.out.WriteString(line)
 		if attach {
-			e.out.WriteString(suffix)
+			e.out.Write(suffix)
 		}
 		e.out.WriteByte('\n')
+		rest = nextRest
 	}
 }

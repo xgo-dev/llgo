@@ -107,6 +107,7 @@ type Config struct {
 	CRTMode              CRTMode // auto | system | none | host-owned
 	WindowsCRT           string  // "" / auto | static (/MT) | dynamic (/MD)
 	OptLevel             OptLevel
+	OptLevelAutoPGO      bool   // Promote default OptOs to OptO2 when -pgo=auto resolves a profile
 	LTO                  string // off | thin | full
 	CoroMode             string // stackless | none (stackful, pthread not yet implemented)
 	GCProfile            string // precise | linear | tiny | nogc (bdwgc, arena not yet implemented)

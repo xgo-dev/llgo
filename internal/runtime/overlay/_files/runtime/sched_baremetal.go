@@ -218,6 +218,7 @@ func Breakpoint()           {}
 func LockOSThread()         {}
 func UnlockOSThread()       {}
 func NumCPU() int           { return 1 }
+func NumCgoCall() int64     { return 0 }
 func GOMAXPROCS(n int) int  { _ = n; return 1 }
 func SetDefaultGOMAXPROCS() {}
 func NumGoroutine() int     { return 1 }

@@ -56,6 +56,11 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 	if (cfg.Strip || cfg.StripDebug) && !cfg.PreserveDebug {
 		direct = append(direct, "/DEBUG:NONE")
 	}
+	if cfg.LTOMode != LTOOff {
+		if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+			direct = append(direct, "/opt:lldlto="+ltoNum)
+		}
+	}
 	if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 		direct = append(direct, "/lldltocache:"+cfg.LTOCacheDir)
 	}
@@ -140,6 +145,11 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 		}
 	}
 	args = appendStripFlags(args, cfg, "--strip-debug", "--strip-all", "", false)
+	if cfg.LTOMode != LTOOff {
+		if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+			args = append(args, "--lto-O"+ltoNum)
+		}
+	}
 	if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 		args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
 	}
@@ -231,8 +241,15 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), ldFlag("-x"), false)
 	if useClang {
 		args = appendClangLTO(args, cfg, "-Wl,--thinlto-cache-dir=")
-	} else if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
-		args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
+	} else {
+		if cfg.LTOMode != LTOOff {
+			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+				args = append(args, "--lto-O"+ltoNum)
+			}
+		}
+		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
+			args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
+		}
 	}
 	args = appendLinkerKeyValues(args, direct, "-u", cfg.KeepSymbols)
 	args = appendUnixInputsAndLibs(args, cfg, false)

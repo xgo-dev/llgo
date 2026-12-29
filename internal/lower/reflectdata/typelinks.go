@@ -284,6 +284,8 @@ func (e *emitter) emitTypelinks() {
 					Sig:     lir.FuncSig{CallConv: lir.CCGo},
 					Linkage: lir.LinkExternal,
 					Vis:     e.symVis(),
+					Attr:    lir.AttrNoUnwind | lir.AttrCold,
+					Section: lir.SectionAttr{Kind: 1},
 				})
 				b0 := fn.NewBlock()
 				b0.Set(lir.BlockRet, nil, nil)
@@ -362,6 +364,8 @@ func (e *emitter) emitTypelinks() {
 			Sig:     lir.FuncSig{CallConv: lir.CCGo},
 			Linkage: lir.LinkExternal,
 			Vis:     e.symVis(),
+			Attr:    lir.AttrNoUnwind | lir.AttrCold,
+			Section: lir.SectionAttr{Kind: 1},
 		})
 		b0 := fn.NewBlock()
 		nodePtr := b0.AddValue(lir.OpSymAddr, e.ptrT, 0, nodeSym).ID

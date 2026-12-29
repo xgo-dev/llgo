@@ -5,10 +5,12 @@ import (
 	goparser "go/parser"
 	"go/token"
 	gotypes "go/types"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/p9ir"
 )
 
 func checkAndExtractPlan9Sigs(t *testing.T, src string, spec *target.Spec) map[string]FuncSig {
@@ -168,5 +170,133 @@ func abigen_runtime_cmpstring(a, b string) int
 	}
 	if len(cmpSig.Params) != 4 || len(cmpSig.Results) != 1 || cmpSig.Results[0].Offset != 16 {
 		t.Fatalf("unexpected 386 runtime.cmpstring sig: params=%+v results=%+v", cmpSig.Params, cmpSig.Results)
+	}
+}
+
+func TestCollectFileSigs_ARM64TailBranchAndUntypedCallerPrecedence(t *testing.T) {
+	// Untyped helper appears BEFORE typed wrapper; both tail-branch via ARM64 B
+	// to local target(SB) and external other.extTarget(SB). The untyped helper's
+	// void placeholder must NOT overwrite or block either target from inheriting
+	// typedCaller's signature, and indirect branch B (R0) must be ignored.
+	src := strings.ReplaceAll(`TEXT <DOT>untypedCaller(SB), NOSPLIT, $0-0
+	B <DOT>target(SB)
+	B other<DOT>extTarget(SB)
+
+TEXT <DOT>typedCaller(SB), NOSPLIT, $0-16
+	B <DOT>target(SB)
+	B other<DOT>extTarget(SB)
+
+TEXT <DOT>indirectJump(SB), NOSPLIT, $0-0
+	B (R0)
+
+TEXT <DOT>target(SB), NOSPLIT, $0-16
+	MOVD x+0(FP), R0
+	ADD  $1, R0, R0
+	MOVD R0, ret+8(FP)
+	RET
+`, "<DOT>", "\u00b7")
+	parsed, err := p9ir.Parse(p9ir.ArchARM64, src)
+	if err != nil {
+		t.Fatalf("p9ir.Parse: %v", err)
+	}
+	typedSig := FuncSig{
+		Params:  []Slot{{Name: "x", Kind: SlotI64, Offset: 0, HasOffset: true}},
+		Results: []Slot{{Name: "ret", Kind: SlotI64, Offset: 8, HasOffset: true}},
+	}
+	cfgSigs := map[string]FuncSig{"example.com/tail.typedCaller": typedSig}
+	baseSigs := map[string]p9ir.FuncSig{
+		"example.com/tail.typedCaller": toP9IRFuncSig("example.com/tail.typedCaller", typedSig, 8),
+	}
+	resolveSym := func(raw string) string {
+		sym, _, _ := CanonicalSym("example.com/tail", raw)
+		return sym
+	}
+	fileSigs, _ := collectFileSigs(p9ir.ArchARM64, "example.com/tail", parsed, 8, cfgSigs, baseSigs, nil, resolveSym)
+	for _, wantSym := range []string{"example.com/tail.target", "other.extTarget"} {
+		got, ok := fileSigs[wantSym]
+		if !ok {
+			t.Fatalf("missing %s in fileSigs: %+v", wantSym, fileSigs)
+		}
+		if len(got.Args) != 1 || got.Args[0] != p9ir.I64 || got.Ret != p9ir.I64 {
+			t.Fatalf("%s sig = %+v, want args=[i64] ret=i64", wantSym, got)
+		}
+	}
+	if _, hasIndirect := fileSigs["(R0)"]; hasIndirect {
+		t.Fatalf("indirect branch operand (R0) must not be added to fileSigs: %+v", fileSigs)
+	}
+
+	// End-to-end Compile on ARM64 verifying external tail-branch target inherits typed signature in LLVM IR.
+	spec := &target.Spec{GOOS: "darwin", GOARCH: "arm64", Triple: "arm64-apple-macosx14.0.0"}
+	compileSrc := strings.ReplaceAll(`#include "textflag.h"
+
+TEXT <DOT>typedCaller(SB), NOSPLIT, $0-16
+	B other<DOT>extTarget(SB)
+`, "<DOT>", "\u00b7")
+	unit, err := Compile(Config{
+		PkgPath: "example.com/tail",
+		Target:  spec,
+		Sigs:    cfgSigs,
+	}, []SourceFile{{Name: "tail_arm64.s", Data: []byte(compileSrc)}})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	want := `declare i64 @"other.extTarget"(i64)`
+	if !strings.Contains(unit.Files[0].IR, want) {
+		t.Fatalf("expected external tail target to inherit typedCaller signature %q, got IR:\n%s", want, unit.Files[0].IR)
+	}
+}
+
+func TestCollectFileSigs_FixedPointTailBranchChain(t *testing.T) {
+	// Untyped helper H1 -> H2 appears BEFORE typed wrapper W -> H1.
+	// Fixed-point propagation must infer BOTH H1 and H2 from W.
+	src := strings.ReplaceAll(`TEXT <DOT>h1(SB), NOSPLIT, $0-16
+	B <DOT>h2(SB)
+
+TEXT <DOT>h2(SB), NOSPLIT, $0-16
+	MOVD x+0(FP), R0
+	MOVD R0, ret+8(FP)
+	RET
+
+TEXT <DOT>wrapper(SB), NOSPLIT, $0-16
+	B <DOT>h1(SB)
+`, "<DOT>", "\u00b7")
+	parsed, err := p9ir.Parse(p9ir.ArchARM64, src)
+	if err != nil {
+		t.Fatalf("p9ir.Parse: %v", err)
+	}
+	wSig := FuncSig{
+		Params:  []Slot{{Name: "x", Kind: SlotI64, Offset: 0, HasOffset: true}},
+		Results: []Slot{{Name: "ret", Kind: SlotI64, Offset: 8, HasOffset: true}},
+	}
+	cfgSigs := map[string]FuncSig{"example.com/chain.wrapper": wSig}
+	baseSigs := map[string]p9ir.FuncSig{
+		"example.com/chain.wrapper": toP9IRFuncSig("example.com/chain.wrapper", wSig, 8),
+	}
+	resolveSym := func(raw string) string {
+		sym, _, _ := CanonicalSym("example.com/chain", raw)
+		return sym
+	}
+	fileSigs, _ := collectFileSigs(p9ir.ArchARM64, "example.com/chain", parsed, 8, cfgSigs, baseSigs, nil, resolveSym)
+	for _, wantSym := range []string{"example.com/chain.h1", "example.com/chain.h2"} {
+		got, ok := fileSigs[wantSym]
+		if !ok || len(got.Args) != 1 || got.Args[0] != p9ir.I64 || got.Ret != p9ir.I64 {
+			t.Fatalf("%s sig = %+v (ok=%v), want args=[i64] ret=i64", wantSym, got, ok)
+		}
+	}
+}
+
+func TestIsWasmBytealgIndexByteFile_PreservesExtraDefs(t *testing.T) {
+	wasmSpec := &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}
+	if !isWasmBytealgIndexByteFile("internal/bytealg", wasmSpec,
+		[]string{"internal/bytealg.IndexByte", "internal/bytealg.IndexByteString", "memchr"}, nil) {
+		t.Fatal("expected standard indexbyte_wasm.s symbols to match")
+	}
+	if isWasmBytealgIndexByteFile("internal/bytealg", wasmSpec,
+		[]string{"internal/bytealg.IndexByte", "internal/bytealg.ExtraHelper"}, nil) {
+		t.Fatal("must not replace wasm assembly file containing extra TEXT symbol")
+	}
+	if isWasmBytealgIndexByteFile("internal/bytealg", wasmSpec,
+		[]string{"internal/bytealg.IndexByte"}, []string{"internal/bytealg.extraTable"}) {
+		t.Fatal("must not replace wasm assembly file containing GLOBL/DATA symbol")
 	}
 }
