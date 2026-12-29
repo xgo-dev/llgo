@@ -17,6 +17,9 @@ const (
 	pclnFlagWrapper      uint32 = 1 << 4
 	pclnFlagCoroBoundary uint32 = 1 << 5
 
+	pclnFnSizeMask uint32 = 0x00ffffff
+	pclnFlagsShift        = 24
+
 	pclnLoadPolicyLazy       uint32 = 0
 	pclnLoadPolicyRequired   uint32 = 1
 	pclnLoadPolicyBackground uint32 = 2
@@ -26,6 +29,10 @@ const (
 )
 
 type (
+	pclnDiskEntry struct {
+		fnRel, payRel int32
+		sizeAndFlags  uint32
+	}
 	pclnRawEntry struct {
 		fnAddr        uintptr
 		payload       unsafe.Pointer
@@ -55,6 +62,26 @@ var (
 //go:nosplit
 func rtPCLNEntryAt(base unsafe.Pointer, idx int) *pclnRawEntry {
 	return (*pclnRawEntry)(unsafe.Add(base, uintptr(idx)*unsafe.Sizeof(pclnRawEntry{})))
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtPCLNDecodeDiskEntry(slotAddr uintptr) (pclnRawEntry, bool) {
+	de := (*pclnDiskEntry)(unsafe.Pointer(slotAddr))
+	if de.fnRel == 0 || de.payRel == 0 {
+		return pclnRawEntry{}, false
+	}
+	fnAddr := uintptr(int64(slotAddr) + int64(de.fnRel))
+	payAddr := uintptr(int64(slotAddr+4) + int64(de.payRel))
+	if fnAddr == 0 || payAddr == 0 {
+		return pclnRawEntry{}, false
+	}
+	return pclnRawEntry{
+		fnAddr:  fnAddr,
+		payload: unsafe.Pointer(payAddr),
+		fnSize:  de.sizeAndFlags & pclnFnSizeMask,
+		flags:   de.sizeAndFlags >> pclnFlagsShift,
+	}, true
 }
 
 //go:nosplit
@@ -96,14 +123,15 @@ func rtPCLNSiftDown(base unsafe.Pointer, root, end int) {
 }
 
 func rtLoadEmbeddedPCLN() *rtPCLNTable {
-	start, end, entSz := rtPCLNStart(), rtPCLNEnd(), unsafe.Sizeof(pclnRawEntry{})
-	if start == 0 || end <= start || int((end-start)/entSz) <= 0 {
+	start, end := rtPCLNStart(), rtPCLNEnd()
+	diskSz, rawSz := unsafe.Sizeof(pclnDiskEntry{}), unsafe.Sizeof(pclnRawEntry{})
+	if start == 0 || end <= start || int((end-start)/diskSz) <= 0 {
 		return &rtPCLNTable{}
 	}
-	rawCount := int((end - start) / entSz)
-	entries, n := gcAllocNoScan(uintptr(rawCount)*entSz), 0
+	rawCount := int((end - start) / diskSz)
+	entries, n := gcAllocNoScan(uintptr(rawCount)*rawSz), 0
 	for i := 0; i < rawCount; i++ {
-		if e := *rtPCLNEntryAt(unsafe.Pointer(start), i); e.fnAddr != 0 && e.payload != nil {
+		if e, ok := rtPCLNDecodeDiskEntry(start + uintptr(i)*diskSz); ok {
 			*rtPCLNEntryAt(entries, n) = e
 			n++
 		}

@@ -116,7 +116,7 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked
 		}
 		skipFrame := false
 		var flag byte
-		if pe := ehPCLNFindEntryNoAlloc(q); pe != nil {
+		if pe, ok := ehPCLNFindEntryNoAlloc(q); ok {
 			// PCLN is authoritative for savedLR's actual function: never drop a
 			// non-skip frameless helper that inherited a marked outer wrapper FP.
 			skipFrame = (pe.flags & pclnFlagSkip) != 0

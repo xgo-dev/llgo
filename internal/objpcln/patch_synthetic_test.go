@@ -139,7 +139,7 @@ func assertPatchedMachO(t *testing.T, patched []byte, stripDWARF bool) {
 	t.Helper()
 	mf := assertMachOSegmentInvariants(t, patched)
 	defer mf.Close()
-	if sec := mf.Section("__llgo_pcln"); sec == nil || sec.Size != 48 || sec.Nreloc != 4 {
+	if sec := mf.Section("__llgo_pcln"); sec == nil || sec.Seg != "__TEXT" || sec.Size != 2*EmbeddedEntrySize || sec.Nreloc != 8 || sec.Align != 2 {
 		t.Fatalf("patched Mach-O __llgo_pcln unexpected: %+v", sec)
 	}
 	if sec := mf.Section("__llgo_pcln_data"); sec == nil || sec.Size == 0 {
@@ -175,7 +175,7 @@ func assertPatchedELF(t *testing.T, patched []byte, stripDWARF bool) {
 	pclnCount := 0
 	hasDwarf := false
 	for _, s := range ef.Sections {
-		if s.Name == "llgo_pcln" && s.Size == 24 {
+		if s.Name == "llgo_pcln" && s.Size == EmbeddedEntrySize && s.Flags&elf.SHF_WRITE == 0 {
 			pclnCount++
 		}
 		if strings.HasPrefix(s.Name, ".debug_") {
@@ -243,7 +243,7 @@ func TestExtractAndPatchPCLNSyntheticObjectsNoClang(t *testing.T) {
 	assertExtractedSynthPCLN(t, "macho", funcs)
 	machoRaw, _ := os.ReadFile(machoPath)
 	for _, strip := range []bool{true, false} {
-		patched, perr := PatchObject(machoRaw, machoFmt, machoPtr, machoCGU, strip, true)
+		patched, perr := PatchObject(machoRaw, machoFmt, machoPtr, machoCGU, strip)
 		if perr != nil {
 			t.Fatalf("PatchObject(macho strip=%v): %v", strip, perr)
 		}
@@ -266,7 +266,7 @@ func TestExtractAndPatchPCLNSyntheticObjectsNoClang(t *testing.T) {
 	assertExtractedSynthPCLN(t, "elf", funcs)
 	elfRaw, _ := os.ReadFile(elfPath)
 	for _, strip := range []bool{true, false} {
-		patched, perr := PatchObject(elfRaw, elfFmt, elfPtr, elfCGU, strip, true)
+		patched, perr := PatchObject(elfRaw, elfFmt, elfPtr, elfCGU, strip)
 		if perr != nil {
 			t.Fatalf("PatchObject(elf strip=%v): %v", strip, perr)
 		}
@@ -296,7 +296,7 @@ func TestExtractAndPatchPCLNSyntheticObjectsNoClang(t *testing.T) {
 		assertExtractedSynthPCLN(t, "coff_"+tc.goarch, funcs)
 		coffRaw, _ := os.ReadFile(coffPath)
 		for _, strip := range []bool{true, false} {
-			patched, perr := PatchObject(coffRaw, winFmt, winPtr, winCGU, strip, true)
+			patched, perr := PatchObject(coffRaw, winFmt, winPtr, winCGU, strip)
 			if perr != nil {
 				t.Fatalf("PatchObject(coff/%s strip=%v): %v", tc.goarch, strip, perr)
 			}
@@ -324,7 +324,7 @@ func TestExtractAndPatchPCLNSyntheticObjectsNoClang(t *testing.T) {
 	if _, err := PatchMachO64([]byte("bad"), nil, true); err == nil {
 		t.Fatal("expected error for truncated Mach-O patch")
 	}
-	if _, err := PatchELF([]byte("bad"), nil, true, true); err == nil {
+	if _, err := PatchELF([]byte("bad"), nil, true); err == nil {
 		t.Fatal("expected error for invalid ELF patch")
 	}
 	if _, err := PatchCOFF([]byte("bad"), nil, true); err == nil {
@@ -429,7 +429,7 @@ func TestPatchELF32AndRelocTypeHelpersNoClang(t *testing.T) {
 		t.Fatal(err)
 	}
 	elfFmt, elfPtr := FormatFromTarget(spec386, 4)
-	patched, err := PatchObject(raw, elfFmt, elfPtr, buildSynthObjTestCGU(spec386), true, true)
+	patched, err := PatchObject(raw, elfFmt, elfPtr, buildSynthObjTestCGU(spec386), true)
 	if err != nil {
 		t.Fatalf("PatchObject(elf32): %v", err)
 	}
@@ -438,8 +438,8 @@ func TestPatchELF32AndRelocTypeHelpersNoClang(t *testing.T) {
 		t.Fatalf("elf.NewFile(patched elf32): %v", err)
 	}
 	defer ef.Close()
-	if s := ef.Section("llgo_pcln"); s == nil || s.Size != 16 {
-		t.Fatalf("elf32 llgo_pcln = %+v, want 16 bytes", s)
+	if s := ef.Section("llgo_pcln"); s == nil || s.Size != EmbeddedEntrySize || s.Flags&elf.SHF_WRITE != 0 {
+		t.Fatalf("elf32 llgo_pcln = %+v, want %d read-only bytes", s, EmbeddedEntrySize)
 	}
 	if ef.Section(".debug_info") != nil {
 		t.Fatal("elf32 stripDWARF=true retained .debug_info")
@@ -447,20 +447,18 @@ func TestPatchELF32AndRelocTypeHelpersNoClang(t *testing.T) {
 
 	// Cover architecture relocation tables directly.
 	for _, tc := range []struct {
-		m    elf.Machine
-		is64 bool
-		ok   bool
+		m  elf.Machine
+		ok bool
 	}{
-		{elf.EM_X86_64, true, true},
-		{elf.EM_AARCH64, true, true},
-		{elf.EM_386, false, true},
-		{elf.EM_ARM, false, true},
-		{elf.EM_RISCV, true, true},
-		{elf.EM_RISCV, false, true},
-		{elf.EM_NONE, true, false},
+		{elf.EM_X86_64, true},
+		{elf.EM_AARCH64, true},
+		{elf.EM_386, true},
+		{elf.EM_ARM, true},
+		{elf.EM_RISCV, true},
+		{elf.EM_NONE, false},
 	} {
-		if _, _, got := elfAbsPtrRelocType(tc.m, tc.is64); got != tc.ok {
-			t.Fatalf("elfAbsPtrRelocType(%v, %v) ok=%v, want %v", tc.m, tc.is64, got, tc.ok)
+		if _, _, got := elfPCRel32RelocType(tc.m); got != tc.ok {
+			t.Fatalf("elfPCRel32RelocType(%v) ok=%v, want %v", tc.m, got, tc.ok)
 		}
 	}
 	for _, tc := range []struct {
@@ -472,8 +470,8 @@ func TestPatchELF32AndRelocTypeHelpersNoClang(t *testing.T) {
 		{pe.IMAGE_FILE_MACHINE_I386, true},
 		{0, false},
 	} {
-		if _, _, got := coffAbsPtrReloc(tc.m); got != tc.ok {
-			t.Fatalf("coffAbsPtrReloc(%#x) ok=%v, want %v", tc.m, got, tc.ok)
+		if _, got := coffPCRel32Reloc(tc.m); got != tc.ok {
+			t.Fatalf("coffPCRel32Reloc(%#x) ok=%v, want %v", tc.m, got, tc.ok)
 		}
 	}
 }

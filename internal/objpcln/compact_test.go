@@ -247,3 +247,24 @@ func TestCompactEncodeDecodeRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestPackUnpackEmbeddedSizeFlags(t *testing.T) {
+	allFlags := FlagSkip | FlagMainEntry | FlagCompact | FlagPCShift2 | FlagWrapper | FlagCoroBoundary
+	for _, tc := range []struct {
+		fnSize, flags   uint32
+		wantSz, wantFlg uint32
+	}{
+		{0, 0, 0, 0},
+		{16, FlagCompact | FlagWrapper, 16, FlagCompact | FlagWrapper},
+		{EmbeddedFnSizeMask, allFlags, EmbeddedFnSizeMask, allFlags},
+		{EmbeddedFnSizeMask + 1, allFlags, EmbeddedFnSizeMask, allFlags},
+		{0xffffffff, FlagCompact | FlagSkip, EmbeddedFnSizeMask, FlagCompact | FlagSkip},
+	} {
+		packed := PackEmbeddedSizeFlags(tc.fnSize, tc.flags)
+		gotSz, gotFlg := UnpackEmbeddedSizeFlags(packed)
+		if gotSz != tc.wantSz || gotFlg != tc.wantFlg {
+			t.Fatalf("Pack/Unpack(%#x, %#x) = (%#x, %#x), want (%#x, %#x)",
+				tc.fnSize, tc.flags, gotSz, gotFlg, tc.wantSz, tc.wantFlg)
+		}
+	}
+}

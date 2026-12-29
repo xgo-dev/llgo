@@ -42,32 +42,37 @@ var ehInlNodeScratch [ehInlStackCap]ehPCLNInlNode
 
 //go:nosplit
 //go:nowritebarrierrec
-func ehPCLNFindEntryNoAlloc(pc uintptr) *pclnRawEntry {
+func ehPCLNFindEntryNoAlloc(pc uintptr) (pclnRawEntry, bool) {
 	if pc == 0 {
-		return nil
+		return pclnRawEntry{}, false
 	}
 	if raw := rtAtomicLoadPtr(&rtPCLNTablePtr); raw != nil {
-		return rtPCLNBSearch((*rtPCLNTable)(raw), pc)
+		if e := rtPCLNBSearch((*rtPCLNTable)(raw), pc); e != nil {
+			return *e, true
+		}
+		return pclnRawEntry{}, false
 	}
 	start, end := rtPCLNStart(), rtPCLNEnd()
-	entSz := unsafe.Sizeof(pclnRawEntry{})
+	entSz := unsafe.Sizeof(pclnDiskEntry{})
 	if start == 0 || end <= start {
-		return nil
+		return pclnRawEntry{}, false
 	}
 	count := int((end - start) / entSz)
-	var best *pclnRawEntry
+	var best pclnRawEntry
+	found := false
 	for i := 0; i < count; i++ {
-		e := rtPCLNEntryAt(unsafe.Pointer(start), i)
-		if e.fnAddr == 0 || e.payload == nil {
+		e, ok := rtPCLNDecodeDiskEntry(start + uintptr(i)*entSz)
+		if !ok {
 			continue
 		}
 		if (e.fnSize == 0 && pc == e.fnAddr) || (e.fnSize != 0 && pc >= e.fnAddr && pc < e.fnAddr+uintptr(e.fnSize)) {
-			if best == nil || e.fnSize > best.fnSize {
+			if !found || e.fnSize > best.fnSize {
 				best = e
+				found = true
 			}
 		}
 	}
-	return best
+	return best, found
 }
 
 //go:nosplit
@@ -315,8 +320,8 @@ func ehPCLNReadV1Range(p uintptr, idx int32) ehPCLNInlNode {
 
 //go:nosplit
 //go:nowritebarrierrec
-func ehPCLNExpandNoAlloc(e *pclnRawEntry, queryPC uintptr, out *[ehMaxInlineDepth]ehPCLNFrameRef) int {
-	if e == nil || e.payload == nil || queryPC < e.fnAddr {
+func ehPCLNExpandNoAlloc(e pclnRawEntry, queryPC uintptr, out *[ehMaxInlineDepth]ehPCLNFrameRef) int {
+	if e.payload == nil || queryPC < e.fnAddr {
 		return 0
 	}
 	pcOff := uint64(queryPC - e.fnAddr)
