@@ -111,7 +111,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/ssa":                        {allowedModuleImports: []string{"internal/bitvec"}},
 	"internal/goir/summary":               {allowedModuleImports: []string{"internal/bincodec"}},
 	"internal/goir":                       {allowedModuleImports: []string{"directive", "types", "internal/bincodec", "internal/ssa", "internal/rtcontract", "internal/goir/summary"}},
-	"internal/ipa":                        {allowedModuleImports: []string{"internal/bincodec", "internal/goir", "internal/rtcontract"}},
+	"internal/ipa":                        {allowedModuleImports: []string{"internal/bincodec", "internal/goir", "internal/goir/summary", "internal/rtcontract"}},
 	"internal/opt/devirtualize":           {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/inline":                 {allowedModuleImports: []string{"target", "internal/ssa", "internal/goir", "internal/ipa", "internal/rtcontract", "internal/pgo"}},
 	"internal/opt/escape":                 {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},

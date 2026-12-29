@@ -29,25 +29,14 @@ type maySuspendSolver struct {
 	factoryOwnerMask []uint64
 	slotMaySusp      []bool
 	sigMaySusp       []bool
-	paramSigID       []map[uint8]int
+	paramMeta        *paramCallMeta
 	paramIface       paramIfaceIndex
 	specialIfaceSlot []map[string]bool
-	dynCalled        []bool
-	paramEdgeCallees []map[int]bool
 	slotTargetIDs    [][]int
 }
 
 func (s *maySuspendSolver) resolveStaticSym(sa goir.ParamStaticArg) (string, bool) {
-	if !sa.IsFactoryRet {
-		return sa.TargetSym, true
-	}
-	if fid, ok := s.funcID[sa.TargetSym]; ok {
-		ffs := s.reachFuncs[fid].fs
-		if ffs.FactoryClosureSym != "" && ffs.FactoryClosureParamMask == 0 {
-			return ffs.FactoryClosureSym, true
-		}
-	}
-	return "", false
+	return s.paramMeta.resolveStaticSym(sa)
 }
 
 func (s *maySuspendSolver) setBase(uid int, label, srcKey string) bool {
@@ -66,18 +55,7 @@ func (s *maySuspendSolver) setBase(uid int, label, srcKey string) bool {
 }
 
 func (s *maySuspendSolver) paramSigIsSusp(uid int, pIdx uint8) (bool, string) {
-	if !s.funcSigIdx.enabled || s.a.effectiveSharedStd[s.reachFuncs[uid].pkgPath] || s.reachFuncs[uid].pkgPath == "runtime" {
-		return true, ""
-	}
-	pm := s.paramSigID[uid]
-	if pm == nil {
-		return true, ""
-	}
-	gi, ok := pm[pIdx]
-	if !ok || gi < 0 {
-		return true, ""
-	}
-	return s.sigMaySusp[gi], s.funcSigIdx.sigs[gi]
+	return s.paramMeta.paramSigFlag(uid, pIdx, s.sigMaySusp)
 }
 
 func (s *maySuspendSolver) mergeFactoryOwner(uid, owner int, mask uint64) bool {
@@ -111,6 +89,7 @@ func (a *analyzeState) solveParametricMaySuspend(
 	funcSigIdx closedFuncSigIndex,
 	sigIdxByKey map[string]int,
 	loopsNoSusp []bool,
+	paramMeta *paramCallMeta,
 ) maySuspendResult {
 	numFuncs := len(reachFuncs)
 	numSlots := len(calledSlots)
@@ -133,11 +112,9 @@ func (a *analyzeState) solveParametricMaySuspend(
 		factoryOwnerMask: make([]uint64, numFuncs),
 		slotMaySusp:      make([]bool, numSlots),
 		sigMaySusp:       make([]bool, numSigs),
-		paramSigID:       make([]map[uint8]int, numFuncs),
+		paramMeta:        paramMeta,
 		paramIface:       a.buildParamIfaceIndex(reachFuncs, funcID),
 		specialIfaceSlot: make([]map[string]bool, numFuncs),
-		dynCalled:        make([]bool, numFuncs),
-		paramEdgeCallees: make([]map[int]bool, numFuncs),
 		slotTargetIDs:    make([][]int, numSlots),
 	}
 	for i := range numFuncs {
@@ -161,7 +138,6 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 		for _, tgt := range targets {
 			if tid, ok := s.funcID[tgt]; ok {
 				s.slotTargetIDs[si] = append(s.slotTargetIDs[si], tid)
-				s.dynCalled[tid] = true
 			} else {
 				s.slotMaySusp[si] = true
 				a.trace.recordSlotEdge(sl, "unindexed-target:"+tgt, "")
@@ -177,91 +153,6 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 			}
 			a.trace.recordSigEdge(sk, why, "")
 		}
-		for _, tid := range s.funcSigIdx.targets[sk] {
-			s.dynCalled[tid] = true
-		}
-	}
-
-	// Mark functions passed as callback values anywhere as dynCalled (for their own params).
-	for _, rec := range s.reachFuncs {
-		for _, fvt := range rec.fs.FuncValSigs {
-			if tid, ok := s.funcID[fvt.TargetSym]; ok {
-				s.dynCalled[tid] = true
-			}
-		}
-		for _, sv := range rec.fs.ScopedFuncValSigs {
-			if sv.Callee == "" {
-				continue
-			}
-			if tid, ok := s.funcID[sv.TargetSym]; ok {
-				s.dynCalled[tid] = true
-			}
-		}
-		for _, e := range rec.fs.ParamCallEdges {
-			for _, sa := range e.StaticArgs {
-				if sym, okR := s.resolveStaticSym(sa); okR {
-					if tid, ok := s.funcID[sym]; ok {
-						s.dynCalled[tid] = true
-					}
-				}
-			}
-		}
-		for _, fc := range rec.fs.FactoryClosureCalls {
-			for _, sa := range fc.FactoryEdge.StaticArgs {
-				if sym, okR := s.resolveStaticSym(sa); okR {
-					if tid, ok := s.funcID[sym]; ok {
-						s.dynCalled[tid] = true
-					}
-				}
-			}
-			for _, sa := range fc.CallArgs.StaticArgs {
-				if sym, okR := s.resolveStaticSym(sa); okR {
-					if tid, ok := s.funcID[sym]; ok {
-						s.dynCalled[tid] = true
-					}
-				}
-			}
-		}
-		for _, gc := range rec.fs.GlobalFuncCalls {
-			for _, sa := range gc.CallArgs.StaticArgs {
-				if sym, okR := s.resolveStaticSym(sa); okR {
-					if tid, ok := s.funcID[sym]; ok {
-						s.dynCalled[tid] = true
-					}
-				}
-			}
-			if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && b.Kind == goir.ImmutableGlobalFactory {
-				for _, sa := range b.FactoryEdge.StaticArgs {
-					if sym, okR := s.resolveStaticSym(sa); okR {
-						if tid, ok := s.funcID[sym]; ok {
-							s.dynCalled[tid] = true
-						}
-					}
-				}
-			}
-		}
-	}
-	for _, pkgPath := range a.sortedPkgPaths {
-		if !a.pkgReachable[pkgPath] {
-			continue
-		}
-		if pkg := a.pkgByPath[pkgPath]; pkg != nil && pkg.Reach != nil {
-			for _, sym := range pkg.Reach.AsmRefs {
-				if tid, ok := s.funcID[sym]; ok {
-					s.dynCalled[tid] = true
-				}
-			}
-			for gSym, list := range pkg.Reach.GlobalFuncValSigs {
-				if !a.symReachable[gSym] {
-					continue
-				}
-				for _, fvt := range list {
-					if tid, ok := s.funcID[fvt.TargetSym]; ok {
-						s.dynCalled[tid] = true
-					}
-				}
-			}
-		}
 	}
 
 	for uid, rec := range s.reachFuncs {
@@ -270,30 +161,6 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 			continue
 		}
 		isShared := a.effectiveSharedStd[rec.pkgPath]
-		if fs.IsRoot || fs.IsDecl || isShared || a.isOpenIfaceWorld() || a.anyMissingReach ||
-			(a.allMTActivated && a.isReflectCallableMethod(fs)) {
-			s.dynCalled[uid] = true
-		}
-		if len(fs.ParamCallSigs) > 0 {
-			m := make(map[uint8]int, len(fs.ParamCallSigs))
-			for _, ps := range fs.ParamCallSigs {
-				if gi, ok := s.sigIdxByKey[ps.SigKey]; ok {
-					m[ps.ParamIdx] = gi
-				} else {
-					m[ps.ParamIdx] = -1
-				}
-			}
-			s.paramSigID[uid] = m
-		}
-		if len(fs.ParamCallEdges) > 0 {
-			m := make(map[int]bool, len(fs.ParamCallEdges))
-			for _, e := range fs.ParamCallEdges {
-				if cid, ok := s.funcID[e.Callee]; ok {
-					m[cid] = true
-				}
-			}
-			s.paramEdgeCallees[uid] = m
-		}
 
 		loopPoll := a.pf.loopPreemptActive && !fs.IsDecl && fs.HasLoop &&
 			!fs.SuppressLoopPreempt && !a.pkgSuppressLoopPreempt[rec.pkgPath]
@@ -428,36 +295,6 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 			s.maySusp[uid] = true
 		}
 	}
-
-	// Propagate ParamCallSigs backward across ParamForward edges so multi-level
-	// forwarding wrappers retain exact signature lookup for dynamic callback args.
-	for fwdChanged := true; fwdChanged; {
-		fwdChanged = false
-		for uid, rec := range s.reachFuncs {
-			for _, e := range rec.fs.ParamCallEdges {
-				cid, ok := s.funcID[e.Callee]
-				if !ok || s.paramSigID[cid] == nil {
-					continue
-				}
-				for _, pf := range e.ForwardParams {
-					gi, okSig := s.paramSigID[cid][pf.CalleeParam]
-					if !okSig {
-						continue
-					}
-					if s.paramSigID[uid] == nil {
-						s.paramSigID[uid] = make(map[uint8]int)
-					}
-					if prev, exists := s.paramSigID[uid][pf.CallerParam]; !exists {
-						s.paramSigID[uid][pf.CallerParam] = gi
-						fwdChanged = true
-					} else if prev != gi && prev >= 0 {
-						s.paramSigID[uid][pf.CallerParam] = -1
-						fwdChanged = true
-					}
-				}
-			}
-		}
-	}
 }
 
 func (s *maySuspendSolver) runFixpoint() {
@@ -563,7 +400,7 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 	}
 
 	// DirectCalls not covered by ParamCallEdges.
-	peMap := s.paramEdgeCallees[uid]
+	peMap := s.paramMeta.paramEdgeCallees[uid]
 	for _, c := range fs.DirectCalls {
 		if c == "" || isPureStdIntrinsic(c) || goir.IsNoReturnTrapSym(c) {
 			continue
@@ -659,7 +496,7 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 
 	// Dynamically reachable functions must conservatively test their callback sigs
 	// and interface-receiver slots.
-	if s.dynCalled[uid] {
+	if s.paramMeta.dynCalled[uid] {
 		uIfaceMap := s.paramIface.funcSlots[uid]
 		if mask := s.paramSuspMask[uid]; mask != 0 {
 			for k := uint8(0); mask != 0 && k < 64; k++ {

@@ -58,8 +58,8 @@ func (a *analyzeState) analyzeTypeDomain() {
 	a.pf.closedTypeDomain = true
 
 	// Merge structural TypeChildren and concrete MethodTypeChildren across all
-	// indexed summaries so cross-package named types never miss field/method
-	// children defined in their declaring package.
+	// indexed summaries and cache them on analyzeState for reuse in
+	// hasActiveGoSpawn.
 	typeChildren := make(map[string][]string)
 	methodEdgesByRecv := make(map[string][]goir.MethodTypeEdge)
 	for _, pkgPath := range a.sortedPkgPaths {
@@ -78,6 +78,8 @@ func (a *analyzeState) analyzeTypeDomain() {
 			}
 		}
 	}
+	a.typeChildren = typeChildren
+	a.methodEdgesByRecv = methodEdgesByRecv
 
 	visible := make(map[string]bool)
 	var queue []string
@@ -108,29 +110,32 @@ func (a *analyzeState) analyzeTypeDomain() {
 	allMethodMeta := a.pf.caps.MethodMetadataObservable()
 	canSynthesizePtr := a.pf.caps.UsesReflectTypeSynth || a.pf.caps.NeedsTypeLinks
 	for head := 0; head < len(queue); head++ {
-		tk := queue[head]
-		for _, ch := range typeChildren[tk] {
-			enqueue(ch)
-		}
-		for _, edge := range methodEdgesByRecv[tk] {
-			if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
-				for _, mt := range edge.Types {
-					enqueue(mt)
-				}
-			}
-		}
-		if canSynthesizePtr && !strings.HasPrefix(tk, "*") {
-			ptrKey := "*" + tk
-			for _, edge := range methodEdgesByRecv[ptrKey] {
-				if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
-					enqueue(ptrKey)
-					break
-				}
-			}
-		}
+		a.expandVisibleType(queue[head], allMethodMeta, canSynthesizePtr, enqueue)
 	}
 
 	if len(visible) > 0 {
 		a.pf.visibleTypes = visible
+	}
+}
+
+func (a *analyzeState) expandVisibleType(tk string, allMethodMeta, canSynthesizePtr bool, enqueue func(string)) {
+	for _, ch := range a.typeChildren[tk] {
+		enqueue(ch)
+	}
+	for _, edge := range a.methodEdgesByRecv[tk] {
+		if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
+			for _, mt := range edge.Types {
+				enqueue(mt)
+			}
+		}
+	}
+	if canSynthesizePtr && !strings.HasPrefix(tk, "*") {
+		ptrKey := "*" + tk
+		for _, edge := range a.methodEdgesByRecv[ptrKey] {
+			if allMethodMeta || a.liveMethodNames[edge.MethodKey] {
+				enqueue(ptrKey)
+				break
+			}
+		}
 	}
 }

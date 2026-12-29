@@ -17,7 +17,6 @@ func TestProgramFactsBinaryRoundTrip(t *testing.T) {
 		Funcs: []goir.FuncSummary{
 			{
 				Sym:             "example.com/dep.Add",
-				InlineCost:      12,
 				InlineCandidate: true,
 				InlineBodyHash:  bodyHash,
 				Escape: goir.LocalEscape{
@@ -221,7 +220,6 @@ func TestProgramFactsStringInternDeduplication(t *testing.T) {
 		calls = append(calls, sym)
 		funcs = append(funcs, goir.FuncSummary{
 			Sym:               sym,
-			InlineCost:        5,
 			InlineCandidate:   true,
 			InlineBodyHash:    sha256.Sum256([]byte(sym)),
 			BoxedTypes:        []string{longType},
@@ -332,5 +330,34 @@ func TestHasPanicOnFaultRoundTripAndSliceHash(t *testing.T) {
 	}
 	if dec.ComputeSliceHash(dep, salt) != withFault.ComputeSliceHash(dep, salt) {
 		t.Fatalf("decoded SliceHash mismatch for HasPanicOnFault=true")
+	}
+}
+
+func TestIsPureStdIntrinsicAndParseMethodSymParity(t *testing.T) {
+	for _, sym := range []string{
+		"internal/abi.NoEscape", "runtime.gcTrailingZeros64", "internal/runtime/sys.OnesCount16",
+		"math.Sqrt", "math.Floor", "math.Round", "math.FMA", "math.archFloor", "math.archLog",
+		"math/bits.Mul64", "math/bits.TrailingZeros", "internal/runtime/sys.Bswap64",
+	} {
+		if !isPureStdIntrinsic(sym) {
+			t.Errorf("isPureStdIntrinsic(%q) = false, want true", sym)
+		}
+	}
+	for _, sym := range []string{
+		"runtime.memmove", "runtime.memclrNoHeapPointers", "sync/atomic.AddInt32",
+		"internal/runtime/atomic.Load", "runtime.rtProcPause", "math.Sin",
+	} {
+		if isPureStdIntrinsic(sym) {
+			t.Errorf("isPureStdIntrinsic(%q) = true, want false", sym)
+		}
+	}
+	if recv, name, isPtr, paren, ok := parseMethodSym("(*pkg.T).Foo"); !ok || !isPtr || !paren || recv != "*pkg.T" || name != "Foo" {
+		t.Errorf("parseMethodSym((*pkg.T).Foo) = (%q,%q,%v,%v,%v)", recv, name, isPtr, paren, ok)
+	}
+	if recv, name, isPtr, paren, ok := parseMethodSym("pkg.T.Foo"); !ok || isPtr || paren || recv != "pkg.T" || name != "Foo" {
+		t.Errorf("parseMethodSym(pkg.T.Foo) = (%q,%q,%v,%v,%v)", recv, name, isPtr, paren, ok)
+	}
+	if isMethodFuncSym("pkg.T.Foo") || isMethodFuncSym("(*pkg.T).Foo$bound") || !isMethodFuncSym("(*pkg.T).Foo") {
+		t.Errorf("isMethodFuncSym classification mismatch")
 	}
 }

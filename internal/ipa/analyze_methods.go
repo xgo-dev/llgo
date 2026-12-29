@@ -3,17 +3,52 @@ package ipa
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"go/token"
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 )
 
-func isExportedMethodName(name string) bool {
-	r, _ := utf8.DecodeRuneInString(name)
-	return r != utf8.RuneError && unicode.IsUpper(r)
+// parseMethodSym parses a Go/LLGo method symbol without allocating:
+//   - "(*pkg.T).M" -> (recv="*pkg.T", name="M", isPtr=true, paren=true, ok=true)
+//   - "(pkg.T).M"  -> (recv="pkg.T", name="M", isPtr=false, paren=true, ok=true)
+//   - "pkg.T.M"    -> (recv="pkg.T", name="M", isPtr=false, paren=false, ok=true)
+func parseMethodSym(sym string) (recv, name string, isPtr, paren, ok bool) {
+	if sym == "" {
+		return "", "", false, false, false
+	}
+	if sym[0] == '(' {
+		end := strings.LastIndex(sym, ").")
+		if end <= 1 || end+2 >= len(sym) {
+			return "", "", false, false, false
+		}
+		name = sym[end+2:]
+		if name == "" || strings.ContainsAny(name, "./()") {
+			return "", "", false, false, false
+		}
+		recv = sym[1:end]
+		return recv, name, strings.HasPrefix(recv, "*"), true, true
+	}
+	lastDot := strings.LastIndexByte(sym, '.')
+	if lastDot <= 0 || lastDot+1 >= len(sym) {
+		return "", "", false, false, false
+	}
+	name = sym[lastDot+1:]
+	if strings.ContainsAny(name, "./()") {
+		return "", "", false, false, false
+	}
+	return sym[:lastDot], name, false, false, true
+}
+
+// parseDefinedMethodSym parses a defined Go method symbol `(<recv>).<Method>`,
+// excluding closures and synthetic thunks containing '$'.
+func parseDefinedMethodSym(sym string) (recv, name string, ok bool) {
+	recv, name, _, paren, ok := parseMethodSym(sym)
+	if !ok || !paren || strings.ContainsRune(name, '$') {
+		return "", "", false
+	}
+	return recv, name, true
 }
 
 func recvPkgPath(recv, fallback string) string {
@@ -34,21 +69,14 @@ func recvPkgPath(recv, fallback string) string {
 // reflectdata.methodKey (`Name` for exported, `pkgPath.Name` for unexported)
 // when sym is a defined Go method symbol `(<recv>).<Method>`.
 func methodKeyForSym(sym, fallbackPkg string) (string, bool) {
-	if !strings.HasPrefix(sym, "(") {
+	recv, mname, ok := parseDefinedMethodSym(sym)
+	if !ok {
 		return "", false
 	}
-	idx := strings.LastIndex(sym, ").")
-	if idx <= 1 || idx+2 >= len(sym) {
-		return "", false
-	}
-	mname := sym[idx+2:]
-	if mname == "" || strings.ContainsAny(mname, "$./()") {
-		return "", false
-	}
-	if isExportedMethodName(mname) {
+	if token.IsExported(mname) {
 		return mname, true
 	}
-	pkg := recvPkgPath(sym[1:idx], fallbackPkg)
+	pkg := recvPkgPath(recv, fallbackPkg)
 	if pkg == "" {
 		return mname, true
 	}
@@ -183,7 +211,7 @@ func isDelegatedPromotedImpl(bi goir.IfaceImpl) bool {
 	if bi.Receiver == "" || bi.ConcreteMethod == "" {
 		return false
 	}
-	methRecv, _, ok := parseMethodReceiver(bi.ConcreteMethod)
+	methRecv, _, _, _, ok := parseMethodSym(bi.ConcreteMethod)
 	if !ok || methRecv == "" {
 		return false
 	}
@@ -259,7 +287,7 @@ func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
 
 	recv := bi.Receiver
 	if recv == "" && bi.ConcreteMethod != "" {
-		recv, _, _ = parseMethodReceiver(bi.ConcreteMethod)
+		recv, _, _, _, _ = parseMethodSym(bi.ConcreteMethod)
 	}
 	if recv == "" {
 		return
@@ -319,15 +347,8 @@ func computeLiveMethodNamesHash(names []string) [32]byte {
 }
 
 func isMethodFuncSym(sym string) bool {
-	if !strings.HasPrefix(sym, "(") {
-		return false
-	}
-	idx := strings.LastIndex(sym, ").")
-	if idx <= 1 || idx+2 >= len(sym) {
-		return false
-	}
-	mname := sym[idx+2:]
-	return mname != "" && !strings.ContainsAny(mname, "$./()")
+	_, _, ok := parseDefinedMethodSym(sym)
+	return ok
 }
 
 func (a *analyzeState) markPkgMethodsReachable(pkgPath string) {

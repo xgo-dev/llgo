@@ -143,8 +143,15 @@ func TestCoroDStackLoweringAndGates(t *testing.T) {
 		t.Fatalf("WithDStack: packed counts slice=%d iface=%d clo=%d conv=%d, want all 1", slices3, ifaces2, closures2, convs2)
 	}
 	meta, ok := out.CoroFrameMeta("example.com/corods.WithDStack")
-	if !ok || !meta.HasDStackAnchor || !meta.DStackOwnsFrame || meta.DStackAnchorOffset < meta.HeaderBytes {
+	if !ok || !meta.HasDStackAnchor || meta.DStackAnchorOffset < meta.HeaderBytes {
 		t.Fatalf("WithDStack invalid CoroFrameMeta dstack fields: ok=%v meta=%+v", ok, meta)
+	}
+	roLayout, err := coro.AnalyzeFrame(p, p.Func("example.com/corods.WithDStack"), facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil || roLayout == nil {
+		t.Fatalf("AnalyzeFrame(WithDStack): layout=%v err=%v", roLayout, err)
+	}
+	if lowerLayout := layouts["example.com/corods.WithDStack"]; lowerLayout == nil || roLayout.Size != lowerLayout.Size || len(roLayout.Slots) != len(lowerLayout.Slots) {
+		t.Fatalf("AnalyzeFrame(WithDStack) mismatch: got size=%d slots=%d, want size=%d slots=%d", roLayout.Size, len(roLayout.Slots), lowerLayout.Size, len(lowerLayout.Slots))
 	}
 
 	// Verify WithoutDStack emitted zero dstack calls and HasDStackAnchor == false.

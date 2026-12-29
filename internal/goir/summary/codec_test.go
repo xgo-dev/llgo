@@ -145,8 +145,6 @@ func buildRichRawSummary() *RawSummary {
 				LoopExitParamMask:            0b10,
 				HasAtomicOp:                  true,
 				IsNoSplit:                    true,
-				IsNoWriteBarrier:             true,
-				IsNoWriteBarrierRec:          true,
 				ParamCount:                   5,
 				IsRoot:                       true,
 				IsDecl:                       false,
@@ -179,14 +177,12 @@ func buildRichRawSummary() *RawSummary {
 					},
 				},
 				FactoryReturnType: repeatedType,
-				InlineCost:        42,
 				InlineCandidate:   true,
 				InlineBodyHash:    bh,
 			},
 			{
-				Sym:        "example.com/pkg.externDecl",
-				IsDecl:     true,
-				InlineCost: -1,
+				Sym:    "example.com/pkg.externDecl",
+				IsDecl: true,
 			},
 		},
 		BoxedImpls: []IfaceImpl{
@@ -258,8 +254,8 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 7 {
 		t.Fatalf("ReachSummary field count changed (%d != 7); update codec.go", got)
 	}
-	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 52 {
-		t.Fatalf("FuncSummary field count changed (%d != 52); update codec.go", got)
+	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 49 {
+		t.Fatalf("FuncSummary field count changed (%d != 49); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 9 {
 		t.Fatalf("ReachUses field count changed (%d != 9); update codec.go", got)
@@ -431,7 +427,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 		t.Fatal("expected error on out-of-range string ID")
 	}
 
-	// Invalid FuncSummary flags (bit 25 set beyond 0x1ffffff) must fail.
+	// Invalid FuncSummary flags (bit 23 set beyond 0x7fffff) must fail.
 	var badFF []byte
 	badFF = append(badFF, rawSummaryCodecMagic[:]...)
 	badFF = binary.LittleEndian.AppendUint32(badFF, rawSummaryCodecVersion)
@@ -442,7 +438,7 @@ func TestRawSummaryBinaryErrorsAndCorruption(t *testing.T) {
 	badFF = append(badFF, 0)               // topFlags = 0 (no Reach)
 	badFF = binary.AppendUvarint(badFF, 1) // 1 FuncSummary
 	badFF = append(badFF, 0, 0)            // reachUses, runtimeInit
-	badFF = binary.AppendUvarint(badFF, 1<<25)
+	badFF = binary.AppendUvarint(badFF, 1<<23)
 	badFF = append(badFF, make([]byte, 20)...)
 	if _, err := Decode(badFF); err == nil {
 		t.Fatal("expected error on invalid FuncSummary flags")

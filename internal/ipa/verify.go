@@ -13,11 +13,12 @@ import (
 // contract verification:
 //  1. Transitive //go:nosplit non-suspension check across all packages (with
 //     audited package runtime leaf-suspend exceptions in internal/rtcontract).
-//  2. First-class fail-closed closed-world package runtime verification:
-//     - Every non-synthetic defined or declared function in package runtime
-//     MUST be registered in internal/rtcontract.
-//     - Upper-bound soundness verification (NoSuspend, NoAlloc, NoSafepoint,
-//     NoPanic, PureLeaf, NonSuspendingIndirect).
+//  2. First-class fail-closed package runtime contract verification:
+//     - Every non-synthetic bodyless declaration in package runtime MUST be
+//     known in internal/rtcontract (ExternDecl or symTable/intrinsicTable).
+//     - Default-NoSuspend across ALL defined package runtime functions unless
+//     explicitly contracted as suspending, plus explicit upper-bound assertions
+//     (NoAlloc, NoSafepoint, NoPanic, PureLeaf, NonSuspendingIndirect).
 //     - Lower-bound anti-regression verification (blocking initiators retain
 //     MaySuspend when scheduler is active; alloc/safepoint roots retain
 //     MaySafepoint when GC is active).
@@ -152,21 +153,22 @@ func verifyRuntimeClosedWorld(
 		if rtcontract.IsSyntheticRuntimeSym(sym) {
 			continue
 		}
-		if !rtcontract.IsKnownRuntimeFunc(sym) {
+		if fs.IsDecl && !rtcontract.IsKnownRuntimeDecl(sym) {
 			unlisted = append(unlisted, sym)
 		}
 	}
 
-	// 2a. Fail-closed on any unlisted defined or declared package runtime function.
+	// 2a. Fail-closed on any unlisted bodyless package runtime declaration.
 	if len(unlisted) > 0 {
 		slices.Sort(unlisted)
 		return fmt.Errorf(
-			"LLGO0177: unlisted package runtime function(s) missing from internal/rtcontract closed-world registry (%d): %s",
+			"LLGO0177: unlisted bodyless package runtime declaration(s) missing from internal/rtcontract (%d): %s",
 			len(unlisted), strings.Join(unlisted, ", "),
 		)
 	}
 
-	// 2b. Two-sided soundness (upper-bound) and anti-regression (lower-bound) check.
+	// 2b. Default-NoSuspend + two-sided soundness (upper-bound) and
+	// anti-regression (lower-bound) check.
 	checked := make(map[string]bool, len(rtSum.Funcs))
 	for i := range rtSum.Funcs {
 		fs := rtSum.Funcs[i]
@@ -175,56 +177,64 @@ func verifyRuntimeClosedWorld(
 			continue
 		}
 		checked[sym] = true
-		c, ok := rtcontract.LookupRuntimeContract(sym)
-		if !ok {
-			continue
-		}
 		ff := facts.Func(sym)
 		if !ff.Reachable() {
 			continue
 		}
+		c, hasContract := rtcontract.LookupRuntimeContract(sym)
 
 		// Upper-bound checks (soundness / anti-taint) require runtime's
 		// declared dependency summaries to be present so missing imports do
 		// not produce conservative unknown-callee taint in partial fixtures.
 		if depsComplete {
-			if c.IsNoSuspend() && ff.MaySuspend() {
+			allowSuspend := hasContract && !c.IsNoSuspend()
+			if !allowSuspend && ff.MaySuspend() {
+				suspClass := rtcontract.SuspendNone
+				if hasContract {
+					suspClass = c.Suspend
+				}
 				chain := formatWitnessChain(getSuspRep().Chain(sym))
 				return fmt.Errorf(
 					"LLGO0178: runtime contract upper-bound violation: %s declared %s but IPA inferred MaySuspend=true: %s",
-					sym, c.Suspend, chain,
+					sym, suspClass, chain,
 				)
 			}
-			if c.Alloc == rtcontract.AllocNone && ff.MayAlloc() {
-				rep := getAttrRep().Funcs[sym]
-				return fmt.Errorf(
-					"LLGO0178: runtime contract upper-bound violation: %s declared NoAlloc but IPA inferred MayAlloc=true: %s",
-					sym, rep.ExplainViolation(AttrNoAlloc),
-				)
-			}
-			if c.Safepoint == rtcontract.SafepointNone && ff.MaySafepoint() {
-				rep := getAttrRep().Funcs[sym]
-				return fmt.Errorf(
-					"LLGO0178: runtime contract upper-bound violation: %s declared NoSafepoint but IPA inferred MaySafepoint=true: %s",
-					sym, rep.ExplainViolation(AttrNoSafepoint),
-				)
-			}
-			if c.Panic == rtcontract.PanicNone && ff.MayPanic() {
-				rep := getAttrRep().Funcs[sym]
-				return fmt.Errorf(
-					"LLGO0178: runtime contract upper-bound violation: %s declared NoPanic but IPA inferred MayPanic=true: %s",
-					sym, rep.ExplainViolation(AttrNoPanic),
-				)
-			}
-			if c.Intrinsic == rtcontract.IntrinsicClassPureLeaf {
-				if ff.MaySuspend() || ff.MaySafepoint() || ff.MayAlloc() || !ff.IsPureLeaf() {
+			if hasContract {
+				if c.Alloc == rtcontract.AllocNone && ff.MayAlloc() {
 					rep := getAttrRep().Funcs[sym]
 					return fmt.Errorf(
-						"LLGO0178: runtime contract upper-bound violation: %s declared PureLeaf but violated: %s",
-						sym, rep.ExplainViolation(AttrPureLeaf),
+						"LLGO0178: runtime contract upper-bound violation: %s declared NoAlloc but IPA inferred MayAlloc=true: %s",
+						sym, rep.ExplainViolation(AttrNoAlloc),
 					)
 				}
+				if c.Safepoint == rtcontract.SafepointNone && ff.MaySafepoint() {
+					rep := getAttrRep().Funcs[sym]
+					return fmt.Errorf(
+						"LLGO0178: runtime contract upper-bound violation: %s declared NoSafepoint but IPA inferred MaySafepoint=true: %s",
+						sym, rep.ExplainViolation(AttrNoSafepoint),
+					)
+				}
+				if c.Panic == rtcontract.PanicNone && ff.MayPanic() {
+					rep := getAttrRep().Funcs[sym]
+					return fmt.Errorf(
+						"LLGO0178: runtime contract upper-bound violation: %s declared NoPanic but IPA inferred MayPanic=true: %s",
+						sym, rep.ExplainViolation(AttrNoPanic),
+					)
+				}
+				if c.PureLeaf {
+					if ff.MaySuspend() || ff.MaySafepoint() || ff.MayAlloc() || !ff.IsPureLeaf() {
+						rep := getAttrRep().Funcs[sym]
+						return fmt.Errorf(
+							"LLGO0178: runtime contract upper-bound violation: %s declared PureLeaf but violated: %s",
+							sym, rep.ExplainViolation(AttrPureLeaf),
+						)
+					}
+				}
 			}
+		}
+
+		if !hasContract {
+			continue
 		}
 
 		// Lower-bound checks (anti-regression).

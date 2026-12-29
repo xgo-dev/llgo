@@ -270,24 +270,58 @@ func TestFormalRuntimeContractAudit(t *testing.T) {
 	}
 }
 
-// TestFormalRuntimeContractVerifierNegativeSelfTests proves the closed-world
-// runtime contract verifier rejects unlisted runtime functions, upper-bound
-// soundness violations, and lower-bound anti-regression violations.
+// TestFormalRuntimeContractVerifierNegativeSelfTests proves the package runtime
+// contract verifier rejects unlisted bodyless declarations, rejects unlisted
+// suspending pure-Go runtime helpers via default-NoSuspend, accepts unlisted
+// non-suspending pure-Go helpers with zero manual registration, and catches
+// upper-bound soundness and lower-bound anti-regression violations.
 func TestFormalRuntimeContractVerifierNegativeSelfTests(t *testing.T) {
-	t.Run("unlisted_runtime_function_rejected", func(t *testing.T) {
+	t.Run("unlisted_runtime_decl_rejected", func(t *testing.T) {
 		rtSum := &goir.RawSummary{
 			PkgPath: "runtime",
 			Funcs: []goir.FuncSummary{
 				{Sym: "runtime.tlsPtr", IsRoot: true},
-				{Sym: "runtime.unregisteredSecretHelper", IsRoot: true},
+				{Sym: "runtime.unregisteredSecretDecl", IsRoot: true, IsDecl: true},
 			},
 		}
 		_, err := ipa.AnalyzeChecked([]*goir.RawSummary{rtSum}, ipa.PlanOptions{EntryID: "runtime"})
 		if err == nil {
-			t.Fatal("expected unlisted package runtime function to fail AnalyzeChecked")
+			t.Fatal("expected unlisted bodyless package runtime declaration to fail AnalyzeChecked")
 		}
-		if !strings.Contains(err.Error(), "LLGO0177") || !strings.Contains(err.Error(), "runtime.unregisteredSecretHelper") {
-			t.Fatalf("expected LLGO0177 naming unlisted function, got: %v", err)
+		if !strings.Contains(err.Error(), "LLGO0177") || !strings.Contains(err.Error(), "runtime.unregisteredSecretDecl") {
+			t.Fatalf("expected LLGO0177 naming unlisted decl, got: %v", err)
+		}
+	})
+
+	t.Run("unlisted_pure_go_suspending_rejected", func(t *testing.T) {
+		rtSum := &goir.RawSummary{
+			PkgPath: "runtime",
+			Reach:   &goir.ReachSummary{},
+			Funcs: []goir.FuncSummary{
+				{Sym: "runtime.rtPublishLeafFrame", IsRoot: true, IsNoSplit: true, LocalSuspend: true},
+				{Sym: "runtime.unregisteredSuspendingHelper", IsRoot: true, DirectCalls: []string{"runtime.rtPublishLeafFrame"}},
+			},
+		}
+		_, err := ipa.AnalyzeChecked([]*goir.RawSummary{rtSum}, ipa.PlanOptions{EntryID: "runtime"})
+		if err == nil {
+			t.Fatal("expected unlisted suspending pure-Go runtime helper to fail AnalyzeChecked")
+		}
+		if !strings.Contains(err.Error(), "LLGO0178") || !strings.Contains(err.Error(), "runtime.unregisteredSuspendingHelper") || !strings.Contains(err.Error(), "runtime.rtPublishLeafFrame") {
+			t.Fatalf("expected LLGO0178 with provenance chain, got: %v", err)
+		}
+	})
+
+	t.Run("unlisted_pure_go_nonsuspend_accepted", func(t *testing.T) {
+		rtSum := &goir.RawSummary{
+			PkgPath: "runtime",
+			Reach:   &goir.ReachSummary{},
+			Funcs: []goir.FuncSummary{
+				{Sym: "runtime.tlsPtr", IsRoot: true},
+				{Sym: "runtime.unregisteredPureGoHelper", IsRoot: true, DirectCalls: []string{"runtime.tlsPtr"}},
+			},
+		}
+		if _, err := ipa.AnalyzeChecked([]*goir.RawSummary{rtSum}, ipa.PlanOptions{EntryID: "runtime"}); err != nil {
+			t.Fatalf("expected unlisted non-suspending pure-Go runtime helper to succeed without registration, got: %v", err)
 		}
 	})
 

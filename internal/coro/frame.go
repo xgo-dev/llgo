@@ -48,7 +48,6 @@ type funcPlan struct {
 	deferStateInline  bool // true when small stack $deferState is embedded inline inside F$frame
 	deferStateByParam bool // true when fn is $deferUnwind taking *F$deferState by param (lazy heap-copy on suspend)
 	dstackAnchorVal   ssa.ValueID
-	dstackOwnsFrame   bool
 	tailPassthrough   bool // true when all suspend sites are pure tail calls (no $resume)
 }
 
@@ -148,12 +147,19 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 				}
 			}
 		}
-		if pkgView == a.scratch {
-			if dfn, dchanged, derr := lowerDStackForFunc(a.scratch, fnView, a.helpers, a.facts, a.localMaySusp, a.opts); derr != nil {
+		if canUseDStack(a.src, a.opts) {
+			srcFn := fnView
+			if pkgView != a.scratch {
+				ensureScratch()
+				srcFn = a.scratch.Func(fn.Sym())
+			}
+			if dfn, dchanged, derr := lowerDStackForFunc(a.scratch, srcFn, a.helpers, a.facts, a.localMaySusp, a.opts); derr != nil {
 				return nil, derr
 			} else if dchanged {
-				fnView = dfn
+				pkgView, fnView = a.scratch, dfn
 			}
+		}
+		if pkgView == a.scratch {
 			if a.prepared == nil {
 				a.prepared = make(map[string]goir.Func)
 			}
@@ -316,7 +322,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	dstackAnchorVal, dstackOwnsFrame := markDStackAnchorLive(fn, rawLive, len(deferPushes) > 0)
+	dstackAnchorVal := markDStackAnchorLive(fn, rawLive)
 
 	// 4. Analyze address-taken / self-referential / loop-crossing OpAllocs and
 	//    mark unsafe cross-suspend allocas for promotion before splitting.
@@ -529,7 +535,6 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		if slotIdx, ok := valToSlot[dstackAnchorVal]; ok {
 			fl.hasDStackAnchor = true
 			fl.dstackAnchorOffset = fl.Slots[slotIdx].Offset
-			fl.dstackOwnsFrame = dstackOwnsFrame
 		}
 	}
 
@@ -569,7 +574,6 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		deferStateInline:  deferStateInline,
 		deferStateByParam: deferStateByParam,
 		dstackAnchorVal:   dstackAnchorVal,
-		dstackOwnsFrame:   dstackOwnsFrame,
 	}
 	if err := verifyFrameLayout(fn, plan); err != nil {
 		return nil, err

@@ -216,7 +216,7 @@ func buildResumeFunc(
 	nSites := len(plan.sites)
 
 	// 1 & 2. Build abstract post-suspend segment graph and plan minimal Braun SSA Phis.
-	g := buildResumeGraph(fn, plan)
+	g := buildResumeGraph(fn, plan, false)
 	ssaPlan, err := planResumeSSA(fn, plan, g)
 	if err != nil {
 		return err
@@ -270,86 +270,10 @@ func buildResumeFunc(
 		stateField = fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.i32TID), ssa.NoValue, 2, 0, 0, framePtr).ID()
 	}
 
-	mCur := m0
-	if plan.deferUnwindSym != "" && plan.deferStateVal != ssa.NoValue {
-		if stSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
-			stTID := fn.Value(plan.deferStateVal).TypeID()
-			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID, baseOccupied)
-			var stVal ssa.ValueID
-			if plan.deferStateInline {
-				stVal = fb.Block(b0).AddOp(goir.OpFieldAddr, stTID, ssa.NoValue, int64(4+stSlot), 0, 0, framePtr).ID()
-			} else {
-				stVal, mCur = emitLoadSlot(h, fb, b0, mCur, framePtr, stSlot, slotTIDs[stSlot], stTID, plan.slotCast[stSlot])
-			}
-			_, mPush := fb.Block(b0).AddMemOp(goir.OpDeferPush, mCur, 0, symResUnwind, 0, nil, pTLS, pFrameRaw, stVal)
-			mCur = mPush.ID()
-		}
-	}
-
-	siteRetSlotPtr, siteRetSlotType, siteRetSlotAllocType, mAfterSlots := allocResumeRetSlots(work, fb, b0, mCur, plan, h)
-	mCur = mAfterSlots
-
-	var stateVal ssa.ValueID
-	if nSites > 1 {
-		stateRes, mStateLoad := fb.Block(b0).AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
-		stateVal = stateRes[0].ID()
-		mCur = mStateLoad.ID()
-	}
-
-	if g.defaultID >= 0 {
-		fb.SetBlock(g.nodes[g.defaultID].fbBlock, goir.Unreachable())
-	}
-
-	// Hoist child.Resume(tls, child, retSlotArg), status != 0 return,
-	// Holder-Unlinks-Before-Free (frame.Child = nil), and runtime.coroFreeFrame
-	// ONCE before dispatching on frame.State to each site's reload/continuation.
-	// This avoids duplicating N invokes, N coroFreeFrame calls, and 2N safepoints
-	// across multi-site $resume state machines.
-	bDrive, retSlotArg := emitRetSlotPreDriveSwitch(fb, b0, g, fl, stateVal, siteRetSlotPtr, h)
-
-	// Single hoisted child.ResumeFn(tls, child, retSlotArg) call + status check.
-	bd := fb.Block(bDrive)
-	childRes, mChildLoad := bd.AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.uptrTID}, childField)
-	childVal := childRes[0].ID()
-	childHdr := bd.AddOp(goir.OpConvert, h.hdrPtrTID, ssa.NoValue, 0, 0, h.hdrPtrTID, childVal)
-	childResumePtr := bd.AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, childHdr.ID())
-	childPCRes, mPCLoad := bd.AddMemOp(goir.OpLoad, mChildLoad.ID(), 0, 0, 0, []goir.TypeID{h.uintptrTID}, childResumePtr.ID())
-	childResumeFn := bd.AddOp(goir.OpConvert, h.resumeSigTID, ssa.NoValue, 0, 0, h.resumeSigTID, childPCRes[0].ID())
-
-	statusRes, mInv := bd.AddMemOp(goir.OpCallIndirect, mPCLoad.ID(), 0, 0, 0, []goir.TypeID{h.i32TID},
-		childResumeFn.ID(), pTLS, childVal, retSlotArg)
-	statusRes[0].Arg(0).AddFlags(goir.FlagDirectCall)
-	cDone := fb.AddConstInt(bDrive, h.i32TID, int64(CoroDone))
-	isResusp := bd.AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, statusRes[0].ID(), cDone).ID()
-
-	bResusp := fb.AddBlock()
-	bDoneCommon := fb.AddBlock()
-	fb.SetBlock(bDrive, goir.If(isResusp, bResusp, bDoneCommon))
-
-	// Child re-suspended (status != 0): return CoroSuspended (1) immediately.
-	cSusp := fb.AddConstInt(bResusp, h.i32TID, int64(CoroSuspended))
-	fb.SetBlock(bResusp, goir.Ret(cSusp))
-
-	// Holder-Unlinks-Before-Free (Proposal 03, section 3.1):
-	//   1. Unlink frame.Child = nil FIRST!
-	//   2. Call runtime.coroFreeFrame(child) SECOND!
-	nilChild := fb.AddConstNil(bDoneCommon, h.uptrTID)
-	_, mUnlink := fb.Block(bDoneCommon).AddMemOp(goir.OpStore, mInv.ID(), 0, 0, 0, nil, childField, nilChild)
-	_, mFree := fb.Block(bDoneCommon).AddCall(mUnlink.ID(), h.symCoroFreeFrame, nil, childVal)
-	mDispatch := mFree.ID()
-
-	if nSites == 1 {
-		fb.SetBlock(bDoneCommon, goir.Plain(g.nodes[g.childDoneIDs[0]].fbBlock))
-	} else {
-		swCases := make([]goir.SwitchCase, nSites)
-		for si := range nSites {
-			swCases[si] = goir.SwitchCase{
-				Value:  int64(fl.Sites[si].StateID),
-				Target: g.nodes[g.childDoneIDs[si]].fbBlock,
-			}
-		}
-		fb.SetBlock(bDoneCommon, goir.Switch(stateVal, g.nodes[g.defaultID].fbBlock, swCases...))
-	}
+	mCur := emitDeferUnwindPush(work, fn, plan, h, fb, b0, m0, pTLS, pFrameRaw, framePtr, slotTIDs, baseOccupied)
+	siteRetSlotPtr, siteRetSlotType, siteRetSlotAllocType, mDispatch := emitHoistedChildDrive(
+		work, fn, plan, h, fb, g, b0, mCur, pTLS, childField, stateField, false,
+	)
 
 	nodeReachesSafepoint := computeResumeSafepointReach(fn, g)
 	sharedResusp := newSharedResuspCollector(fb, plan, g, ssaPlan)
@@ -504,7 +428,112 @@ func buildResumeUnwindFunc(
 	return symResUnwind
 }
 
-func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
+func emitDeferUnwindPush(
+	work *goir.Package,
+	fn goir.Func,
+	plan *funcPlan,
+	h *coroHelpers,
+	fb *goir.FuncBuilder,
+	blk ssa.BlockID,
+	mCur, pTLS, pFrameRaw, framePtr ssa.ValueID,
+	slotTIDs []goir.TypeID,
+	baseOccupied map[string]bool,
+) ssa.ValueID {
+	if plan.deferUnwindSym == "" || plan.deferStateVal == ssa.NoValue {
+		return mCur
+	}
+	stSlot, ok := plan.valToSlot[plan.deferStateVal]
+	if !ok {
+		return mCur
+	}
+	stTID := fn.Value(plan.deferStateVal).TypeID()
+	symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID, baseOccupied)
+	var stVal ssa.ValueID
+	if plan.deferStateInline {
+		stVal = fb.Block(blk).AddOp(goir.OpFieldAddr, stTID, ssa.NoValue, int64(4+stSlot), 0, 0, framePtr).ID()
+	} else {
+		stVal, mCur = emitLoadSlot(h, fb, blk, mCur, framePtr, stSlot, slotTIDs[stSlot], stTID, plan.slotCast[stSlot])
+	}
+	_, mPush := fb.Block(blk).AddMemOp(goir.OpDeferPush, mCur, 0, symResUnwind, 0, nil, pTLS, pFrameRaw, stVal)
+	return mPush.ID()
+}
+
+// emitHoistedChildDrive allocates resume return slots, drives child.ResumeFn
+// once on dispBlk, checks status != CoroDone, unlinks frame.Child = nil before
+// calling runtime.coroFreeFrame(child), and dispatches to each site's childDone.
+func emitHoistedChildDrive(
+	work *goir.Package,
+	fn goir.Func,
+	plan *funcPlan,
+	h *coroHelpers,
+	fb *goir.FuncBuilder,
+	g *resumeGraph,
+	dispBlk ssa.BlockID,
+	mCur, pTLS, childField, stateField ssa.ValueID,
+	singleBody bool,
+) ([]ssa.ValueID, []goir.TypeID, []goir.TypeID, ssa.ValueID) {
+	fl := plan.layout
+	nSites := len(plan.sites)
+
+	siteRetSlotPtr, siteRetSlotType, siteRetSlotAllocType, mCur := allocResumeRetSlots(work, fb, dispBlk, mCur, plan, h)
+
+	var stateVal ssa.ValueID
+	if nSites > 1 {
+		stateRes, mStateLoad := fb.Block(dispBlk).AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
+		stateVal = stateRes[0].ID()
+		mCur = mStateLoad.ID()
+	}
+	if g.defaultID >= 0 {
+		fb.SetBlock(g.nodes[g.defaultID].fbBlock, goir.Unreachable())
+	}
+
+	bDrive, retSlotArg := emitRetSlotPreDriveSwitch(fb, dispBlk, g, fl, stateVal, siteRetSlotPtr, h)
+	bd := fb.Block(bDrive)
+	childRes, mChildLoad := bd.AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.uptrTID}, childField)
+	childVal := childRes[0].ID()
+	childHdr := bd.AddOp(goir.OpConvert, h.hdrPtrTID, ssa.NoValue, 0, 0, h.hdrPtrTID, childVal)
+	childResumePtr := bd.AddOp(goir.OpFieldAddr, h.ptrTo(h.uintptrTID), ssa.NoValue, 1, 0, 0, childHdr.ID())
+	childPCRes, mPCLoad := bd.AddMemOp(goir.OpLoad, mChildLoad.ID(), 0, 0, 0, []goir.TypeID{h.uintptrTID}, childResumePtr.ID())
+	childResumeFn := bd.AddOp(goir.OpConvert, h.resumeSigTID, ssa.NoValue, 0, 0, h.resumeSigTID, childPCRes[0].ID())
+
+	statusRes, mInv := bd.AddMemOp(goir.OpCallIndirect, mPCLoad.ID(), 0, 0, 0, []goir.TypeID{h.i32TID},
+		childResumeFn.ID(), pTLS, childVal, retSlotArg)
+	statusRes[0].Arg(0).AddFlags(goir.FlagDirectCall)
+	cDone := fb.AddConstInt(bDrive, h.i32TID, int64(CoroDone))
+	isResusp := bd.AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, statusRes[0].ID(), cDone).ID()
+
+	bResusp := fb.AddBlock()
+	bDoneCommon := fb.AddBlock()
+	fb.SetBlock(bDrive, goir.If(isResusp, bResusp, bDoneCommon))
+
+	if singleBody {
+		emitUndefRet(fb, bResusp, fn.Sig())
+	} else {
+		cSusp := fb.AddConstInt(bResusp, h.i32TID, int64(CoroSuspended))
+		fb.SetBlock(bResusp, goir.Ret(cSusp))
+	}
+
+	nilChild := fb.AddConstNil(bDoneCommon, h.uptrTID)
+	_, mUnlink := fb.Block(bDoneCommon).AddMemOp(goir.OpStore, mInv.ID(), 0, 0, 0, nil, childField, nilChild)
+	_, mFree := fb.Block(bDoneCommon).AddCall(mUnlink.ID(), h.symCoroFreeFrame, nil, childVal)
+	mDispatch := mFree.ID()
+
+	if nSites == 1 {
+		fb.SetBlock(bDoneCommon, goir.Plain(g.nodes[g.childDoneIDs[0]].fbBlock))
+	} else {
+		swCases := make([]goir.SwitchCase, nSites)
+		for si := range nSites {
+			swCases[si] = goir.SwitchCase{
+				Value:  int64(fl.Sites[si].StateID),
+				Target: g.nodes[g.childDoneIDs[si]].fbBlock,
+			}
+		}
+		fb.SetBlock(bDoneCommon, goir.Switch(stateVal, g.nodes[g.defaultID].fbBlock, swCases...))
+	}
+	return siteRetSlotPtr, siteRetSlotType, siteRetSlotAllocType, mDispatch
+}
+
+func buildResumeGraph(fn goir.Func, plan *funcPlan, singleBody bool) *resumeGraph {
 	nSites := len(plan.sites)
 	var nodes []*resumeNode
 	addNode := func(n *resumeNode) int {
@@ -513,6 +542,11 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 		return n.id
 	}
 
+	entryID := -1
+	entrySegID := -1
+	if singleBody {
+		entryID = addNode(&resumeNode{kind: rnEntry, endSiteIdx: -1})
+	}
 	dispatchID := addNode(&resumeNode{kind: rnDispatch, endSiteIdx: -1})
 	defaultID := -1
 	if nSites > 1 {
@@ -566,6 +600,12 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 		nodes[to].preds = append(nodes[to].preds, resumeEdge{to: from, slot: succSlot, origPredIdx: origPredIdx})
 	}
 
+	if singleBody {
+		entrySegID = getOrAddSeg(0, 0)
+		link(entryID, dispatchID, -1)
+		link(entryID, entrySegID, -1)
+	}
+
 	if defaultID >= 0 {
 		link(dispatchID, defaultID, -1)
 	}
@@ -594,14 +634,18 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 		}
 	}
 
+	root := dispatchID
+	if singleBody {
+		root = entryID
+	}
 	return &resumeGraph{
 		nodes:        nodes,
-		entryID:      -1,
-		entrySegID:   -1,
+		entryID:      entryID,
+		entrySegID:   entrySegID,
 		dispatchID:   dispatchID,
 		defaultID:    defaultID,
 		childDoneIDs: childDoneIDs,
-		rpoNodes:     computeAbstractRPO(nodes, dispatchID),
+		rpoNodes:     computeAbstractRPO(nodes, root),
 	}
 }
 
