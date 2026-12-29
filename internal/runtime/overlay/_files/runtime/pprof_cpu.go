@@ -88,6 +88,7 @@ func rtPCLNTextBounds() (lo, hi uintptr) {
 // against a thread interrupted inside rtPprofReadProfile.
 //
 //go:nosplit
+//go:nowritebarrierrec
 func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
 	if pcs == nil || n <= 0 || rtAtomicLoadRelaxed32(&rtProfActive) == 0 {
 		return
@@ -105,7 +106,7 @@ func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
 		base := unsafe.Pointer(&rtProfDataBuf[0])
 		off := uintptr(dLen)
 		*(*uint64)(unsafe.Add(base, off*8)) = uint64(need)
-		*(*uint64)(unsafe.Add(base, (off+1)*8)) = uint64(osNanotime())
+		*(*uint64)(unsafe.Add(base, (off+1)*8)) = uint64(osSignalNanotime())
 		*(*uint64)(unsafe.Add(base, (off+2)*8)) = 1
 		ptrSz := unsafe.Sizeof(uintptr(0))
 		for i := 0; i < n; i++ {
@@ -228,9 +229,14 @@ func rtPprofReadProfile() ([]uint64, []unsafe.Pointer, bool) {
 			return outData, outTags, stopped
 		}
 
-		// On Darwin, runtime/pprof.profileWriter already sleeps 100ms between
-		// calls. On single-M mode, never block the OS thread.
-		if GOOS == "darwin" || rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+		// On single-M mode, yield cooperatively instead of blocking the OS
+		// thread or busy-spinning in profileWriter. On Darwin multi-M,
+		// runtime/pprof.profileWriter already sleeps 100ms between calls.
+		if rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
+			Gosched()
+			return nil, nil, false
+		}
+		if GOOS == "darwin" {
 			return nil, nil, false
 		}
 		seq := rtAtomicLoadSeq32(&rtProfWakeSeq)

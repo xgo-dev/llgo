@@ -646,8 +646,15 @@ func goreadyMode(gp *g, next bool) {
 	}
 }
 
+// rtMaybeStepNewGOnMP enqueues a newly spawned goroutine onto the current P's
+// runnext slot without executing it synchronously on the caller's stack.
+// Stepping a child inline inside newproc traps the spawning goroutine underneath
+// any blocking syscall, mutex wait, or non-suspending loop executed by the child
+// (e.g. StartCPUProfile -> go profileWriter -> rtPprofReadProfile on GOMAXPROCS=1).
+//
 //go:nosplit
 func rtMaybeStepNewGOnMP(mp *mState, pp *pState, gp *g) {
+	_ = mp
 	rtSysmonEnsureStarted()
 	if rtMultiM != 0 {
 		if pp != nil {
@@ -661,23 +668,15 @@ func rtMaybeStepNewGOnMP(mp *mState, pp *pState, gp *g) {
 		rtWakeP()
 		return
 	}
-	if gcInProgress != 0 || mp == nil || mp.inlineSpawnDepth >= rtMaxInlineSpawnDepth {
-		if pp != nil {
-			pRunqPut(pp, gp, true)
-		} else {
-			runqPut(gp, true)
-		}
-		rtAtomicFence()
-		if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
-			rtSysmonWake()
-		}
-		return
+	if pp != nil {
+		pRunqPut(pp, gp, true)
+	} else {
+		runqPut(gp, true)
 	}
-	dispTracked := rtPreemptEnsureDispatch(mp)
-	mp.inlineSpawnDepth++
-	rtStepG(gp)
-	mp.inlineSpawnDepth--
-	rtPreemptLeaveDispatch(mp, dispTracked)
+	rtAtomicFence()
+	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
 }
 
 // newproc spawns a raw function pointer goroutine.

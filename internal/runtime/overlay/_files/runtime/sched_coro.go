@@ -66,6 +66,13 @@ func goschedSlow(mp *mState, gp *g) {
 		rtPublishLeafFrame(frame, fpc)
 		return
 	}
+	if rtMultiM == 0 && osSupportsThreads() && rtLiveGoroutines() > 1 {
+		rtEnableMultiMForce()
+	}
+	if rtMultiM != 0 && (mp.id >= 0 || rtNeedsPForGo(mp)) {
+		rtLockedMYield(mp)
+		return
+	}
 	if !rtScheduleStep(false) {
 		osYield()
 	}

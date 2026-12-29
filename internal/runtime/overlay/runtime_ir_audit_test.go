@@ -22,6 +22,7 @@ type rtASTFunc struct {
 	noSplit  bool
 	noInline bool
 	noWB     bool
+	noWBRec  bool
 }
 
 type rtASTIndex struct {

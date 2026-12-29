@@ -335,11 +335,11 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	if rawCallbacks != 5 {
 		t.Errorf("expected 5 raw callback suspend trampolines, got %d", rawCallbacks)
 	}
-	if coroutines != 12 {
-		t.Errorf("expected 12 coroutine suspend functions, got %d", coroutines)
+	if coroutines != 14 {
+		t.Errorf("expected 14 coroutine suspend functions, got %d", coroutines)
 	}
-	if expectsSuspend != 64 {
-		t.Errorf("expected 64 ExpectsSuspendWhenSchedActive contracts, got %d", expectsSuspend)
+	if expectsSuspend != 66 {
+		t.Errorf("expected 66 ExpectsSuspendWhenSchedActive contracts, got %d", expectsSuspend)
 	}
 	if nonSuspIndir != 79 {
 		t.Errorf("expected 79 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
