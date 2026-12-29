@@ -21,6 +21,7 @@ const (
 	IntrinsicNativeProcPause
 	IntrinsicLinux64
 	IntrinsicLinuxAMD64
+	IntrinsicWasm
 )
 
 var intrinsicTable = map[string]IntrinsicKind{
@@ -196,9 +197,10 @@ var intrinsicTable = map[string]IntrinsicKind{
 	"sync/atomic.LoadPointer":       IntrinsicNativeAtomicPtr,
 	"internal/runtime/atomic.Loadp": IntrinsicNativeAtomicPtr,
 
-	// Linux inline-asm syscall/signal trampolines.
+	// Linux inline-asm syscall/signal trampolines and Wasm memory intrinsics.
 	"runtime.linuxCloneThread":  IntrinsicLinux64,
 	"runtime.linuxSigreturnPtr": IntrinsicLinuxAMD64,
+	"runtime.rtWasmMemoryGrow":  IntrinsicWasm,
 }
 
 var hardwareIntrinsicSymsSorted = func() []string {
@@ -283,6 +285,8 @@ func HasHardwareIntrinsic(sym string, spec *target.Spec) bool {
 		return spec != nil && spec.GOOS == "linux" && (spec.GOARCH == "amd64" || spec.GOARCH == "arm64")
 	case IntrinsicLinuxAMD64:
 		return spec != nil && spec.GOOS == "linux" && spec.GOARCH == "amd64"
+	case IntrinsicWasm:
+		return spec != nil && spec.IsWasm()
 	}
 	return false
 }

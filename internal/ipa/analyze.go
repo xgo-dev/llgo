@@ -80,6 +80,10 @@ type analyzeState struct {
 	attrTrace             *attrTraceSet
 }
 
+func (a *analyzeState) isOpenIfaceWorld() bool {
+	return a.opts.PluginHostOpenWorld || a.pf.caps.UsesDynamicIfaceMethod
+}
+
 func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 	return runAnalyzeFull(summaries, opts, nil, nil)
 }
@@ -330,6 +334,7 @@ func (a *analyzeState) seedRoots() {
 			a.pf.caps.UsesReflect = true
 			a.pf.caps.UsesDynamicIfaceAssert = true
 			a.pf.caps.UnboundedDynamicIfaceAssert = true
+			a.pf.caps.UsesDynamicIfaceMethod = true
 			a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
 			a.activateAllMethodTables()
 			for _, pkgPath := range a.sortedPkgPaths {

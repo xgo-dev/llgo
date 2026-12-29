@@ -13,10 +13,10 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 11
+const rawSummaryCodecVersion uint32 = 12
 
-func packReachUses(u ReachUses, extraBit7 bool) uint8 {
-	return bincodec.PackBits8(
+func packReachUses(u ReachUses, extraBit bool) uint64 {
+	return bincodec.PackBits(
 		u.UsesReflect,
 		u.UsesMethodMetadata,
 		u.UsesDynamicIfaceAssert,
@@ -24,11 +24,16 @@ func packReachUses(u ReachUses, extraBit7 bool) uint8 {
 		u.UsesStructOf,
 		u.UsesDirectTypeLinks,
 		u.UsesReflectTypeSynth,
-		extraBit7,
+		extraBit,
+		u.UsesDynamicIfaceMethod,
 	)
 }
 
-func unpackReachUses(b, rt uint8) (ReachUses, bool) {
+func (r *sumReader) readReachUses() (ReachUses, bool) {
+	b, rt := r.ReadUvarint(), r.ReadUint8()
+	if r.Err() == nil && b & ^uint64(0x1ff) != 0 {
+		r.Failf("invalid reach uses flags 0x%x", b)
+	}
 	return ReachUses{
 		UsesReflect:            b&(1<<0) != 0,
 		UsesMethodMetadata:     b&(1<<1) != 0,
@@ -37,6 +42,7 @@ func unpackReachUses(b, rt uint8) (ReachUses, bool) {
 		UsesStructOf:           b&(1<<4) != 0,
 		UsesDirectTypeLinks:    b&(1<<5) != 0,
 		UsesReflectTypeSynth:   b&(1<<6) != 0,
+		UsesDynamicIfaceMethod: b&(1<<8) != 0,
 		RuntimeInit:            RuntimeInitFlags(rt),
 	}, b&(1<<7) != 0
 }
@@ -215,7 +221,7 @@ func (w *sumWriter) factoryCallSites(sites []FactoryCallSite) {
 }
 
 func (w *sumWriter) reachSummary(r *ReachSummary) {
-	w.WriteUint8(packReachUses(r.ReachUses, r.InitPure))
+	w.WriteUvarint(packReachUses(r.ReachUses, r.InitPure))
 	w.WriteUint8(uint8(r.RuntimeInit))
 	w.WriteInternedStrings(r.Imports)
 	w.WriteInternedStrings(r.AsmRefs)
@@ -233,7 +239,7 @@ func (w *sumWriter) reachSummary(r *ReachSummary) {
 	w.WriteCount(len(r.InitStmts))
 	for i := range r.InitStmts {
 		st := &r.InitStmts[i]
-		w.WriteUint8(packReachUses(st.ReachUses, st.Pure))
+		w.WriteUvarint(packReachUses(st.ReachUses, st.Pure))
 		w.WriteUint8(uint8(st.RuntimeInit))
 		w.WriteInternedStrings(st.Defines)
 		w.WriteInternedStrings(st.Refs)
@@ -295,7 +301,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		fs.FactoryOwnerSym != "" || fs.FactoryOwnerParamMask != 0
 	hasLoopExitInfo := len(fs.LoopExitDirectCalls) > 0 || fs.LoopExitParamMask != 0
 	hasGlobalInfo := len(fs.WrittenUnexportedGlobals) > 0 || len(fs.GlobalFuncCalls) > 0 || len(fs.GlobalIfaceCalls) > 0
-	w.WriteUint8(packReachUses(fs.ReachUses, hasBodyHash))
+	w.WriteUvarint(packReachUses(fs.ReachUses, hasBodyHash))
 	w.WriteUint8(uint8(fs.RuntimeInit))
 	w.WriteUvarint(bincodec.PackBits(
 		fs.HasIndirectCall,
@@ -455,7 +461,7 @@ func (r *sumReader) factoryCallSites() []FactoryCallSite {
 }
 
 func (r *sumReader) reachSummary() *ReachSummary {
-	ru, initPure := unpackReachUses(r.ReadUint8(), r.ReadUint8())
+	ru, initPure := r.readReachUses()
 	out := &ReachSummary{
 		ReachUses:  ru,
 		InitPure:   initPure,
@@ -476,7 +482,7 @@ func (r *sumReader) reachSummary() *ReachSummary {
 	if nStmts := r.ReadCountMin(4); r.Err() == nil && nStmts > 0 {
 		out.InitStmts = make([]InitStmtSummary, nStmts)
 		for i := range nStmts {
-			sru, pure := unpackReachUses(r.ReadUint8(), r.ReadUint8())
+			sru, pure := r.readReachUses()
 			out.InitStmts[i] = InitStmtSummary{
 				ReachUses: sru,
 				Pure:      pure,
@@ -549,13 +555,12 @@ func (r *sumReader) localEscape() LocalEscape {
 }
 
 func (r *sumReader) funcSummary(fs *FuncSummary) {
-	b, rt := r.ReadUint8(), r.ReadUint8()
+	ru, hasBodyHash := r.readReachUses()
 	flags := r.ReadUvarint()
 	if r.Err() == nil && flags & ^uint64(0x1ffffff) != 0 {
 		r.Failf("invalid func summary flags 0x%x", flags)
 		return
 	}
-	ru, hasBodyHash := unpackReachUses(b, rt)
 	fs.ReachUses = ru
 	fs.HasIndirectCall = flags&(1<<0) != 0
 	fs.LocalSuspend = flags&(1<<1) != 0

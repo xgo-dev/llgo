@@ -428,3 +428,13 @@ func ReadMemStats(m *MemStats) {
 	m.NextGC = snap.nextGC
 	m.EnableGC = true
 }
+
+//go:linkname reflectliteResolveNameOff internal/reflectlite.resolveNameOff
+func reflectliteResolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer {
+	return rtReflectResolveOff(ptrInModule, off)
+}
+
+//go:linkname reflectliteResolveTypeOff internal/reflectlite.resolveTypeOff
+func reflectliteResolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
+	return rtReflectResolveOff(rtype, off)
+}

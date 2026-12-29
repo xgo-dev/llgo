@@ -72,6 +72,8 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "assertI2ITab", Category: "iface_closure"},
 		{Name: "assertI2TCheck", Category: "iface_closure"},
 		{Name: "itabType", Category: "iface_closure"},
+		{Name: "rtDynItabCount", Category: "iface_closure"},
+		{Name: "rtLookupDynItabCtx", Category: "iface_closure"},
 		{Name: "memequal", Category: "iface_closure"},
 		{Name: "strequal", Category: "iface_closure"},
 		{Name: "interequal", Category: "iface_closure"},

@@ -29,6 +29,7 @@ func buildRichRawSummary() *RawSummary {
 				UsesStructOf:           true,
 				UsesDirectTypeLinks:    true,
 				UsesReflectTypeSynth:   true,
+				UsesDynamicIfaceMethod: true,
 				RuntimeInit:            AllRuntimeInit,
 			},
 			Imports:  []string{"fmt", "os", "reflect"},
@@ -260,8 +261,8 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 52 {
 		t.Fatalf("FuncSummary field count changed (%d != 52); update codec.go", got)
 	}
-	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 8 {
-		t.Fatalf("ReachUses field count changed (%d != 8); update codec.go", got)
+	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 9 {
+		t.Fatalf("ReachUses field count changed (%d != 9); update codec.go", got)
 	}
 	if got := reflect.TypeOf(LocalEscape{}).NumField(); got != 10 {
 		t.Fatalf("LocalEscape field count changed (%d != 10); update codec.go", got)

@@ -39,9 +39,13 @@ const (
 //     outside standard reflect type-constructor helpers.
 //   - UsesReflectTypeSynth: dynamically derives or synthesizes composite types
 //     (New / Zero / Addr / PointerTo / SliceOf / MapOf / MakeSlice / etc.).
+//   - UsesDynamicIfaceMethod: registers dynamic method closures (abi.Method.Ifn)
+//     via runtime.rtReflectAddDynamicMethodOff, requiring OpIfaceCall closure
+//     context handoff and open-world interface dispatch assumptions.
 type ReachUses struct {
 	UsesReflect, UsesMethodMetadata, UsesDynamicIfaceAssert                bool
 	UsesTypeLinks, UsesStructOf, UsesDirectTypeLinks, UsesReflectTypeSynth bool
+	UsesDynamicIfaceMethod                                                 bool
 	RuntimeInit                                                            RuntimeInitFlags
 }
 

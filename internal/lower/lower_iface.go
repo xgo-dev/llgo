@@ -557,18 +557,24 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 		fl.emitNilCheckPtr(itab, v)
 	}
 	methodIdx := int64(0)
-	if ifcT := v.Arg(0).Type(); ifcT.Kind() == goir.TypeInterface && ifcT.NumMethods() > 1 {
-		want := v.SymName()
-		if paren := strings.IndexByte(want, '('); paren >= 0 {
-			want = want[:paren]
+	nMethods := int64(1)
+	if ifcT := v.Arg(0).Type(); ifcT.Kind() == goir.TypeInterface {
+		if nm := ifcT.NumMethods(); nm > 0 {
+			nMethods = int64(nm)
 		}
-		if dot := strings.LastIndexByte(want, '.'); dot >= 0 {
-			want = want[dot+1:]
-		}
-		for mi := range ifcT.NumMethods() {
-			if ifcT.Method(mi).Name == want {
-				methodIdx = int64(mi)
-				break
+		if ifcT.NumMethods() > 1 {
+			want := v.SymName()
+			if paren := strings.IndexByte(want, '('); paren >= 0 {
+				want = want[:paren]
+			}
+			if dot := strings.LastIndexByte(want, '.'); dot >= 0 {
+				want = want[dot+1:]
+			}
+			for mi := range ifcT.NumMethods() {
+				if ifcT.Method(mi).Name == want {
+					methodIdx = int64(mi)
+					break
+				}
 			}
 		}
 	}
@@ -596,7 +602,49 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 	for i := 1; i < v.NumArgs(); i++ {
 		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
 	}
+	if fl.pl.facts != nil && fl.pl.facts.UsesDynamicIfaceMethod() {
+		fl.emitDynamicIfaceClosureCtx(itab, nMethods, methodIdx)
+	}
 	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, true)
+}
+
+// emitDynamicIfaceClosureCtx propagates the closure context from a dynamic itab
+// into tls.closureCtx right before OpIfaceCall invocation. Emitted only when
+// whole-program IPA reports UsesDynamicIfaceMethod == true.
+func (fl *funcLowerer) emitDynamicIfaceClosureCtx(itab ssa.ValueID, nMethods, methodIdx int64) {
+	funOff := fl.tl.itabFunOffset()
+	flagsOff := 2*fl.tl.wordSize + 4
+	bDyn := fl.lirFn.AddBlock()
+	bCall := fl.lirFn.AddBlock()
+	cZero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i32T, 0, "")
+	if funOff >= flagsOff+4 {
+		flagsPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, flagsOff, "itab.flags", itab)
+		flags := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.i32T, 4, "", flagsPtr)
+		cOne := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i32T, 1, "")
+		masked := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i32T, 0, "", flags, cOne)
+		hasCtx := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", masked, cZero)
+		fl.lirFn.Value(hasCtx).AddFlags(lir.FlagUnlikely)
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{hasCtx}, []ssa.BlockID{bDyn, bCall})
+		ctxSlot := fl.lirFn.AddValue(bDyn, lir.OpFieldPtr, fl.tl.ptrT, funOff+(nMethods+methodIdx)*fl.tl.wordSize, "itab.ctx", itab)
+		ctxPtr := fl.lirFn.AddValue(bDyn, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", ctxSlot)
+		setCtx := fl.lirFn.AddValue(bDyn, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", ctxPtr)
+		fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
+		fl.lirFn.SetBlock(bDyn, lir.BlockPlain, nil, []ssa.BlockID{bCall})
+		fl.curBlk = bCall
+		return
+	}
+	cntAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.rtDynItabCount")
+	cnt := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.i32T, 4, "", cntAddr)
+	hasDyn := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", cnt, cZero)
+	fl.lirFn.Value(hasDyn).AddFlags(lir.FlagUnlikely)
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{hasDyn}, []ssa.BlockID{bDyn, bCall})
+	idxVal := fl.lirFn.AddValue(bDyn, lir.OpConstInt, fl.tl.wordT, methodIdx, "")
+	ctxPtr := fl.lirFn.AddValue(bDyn, lir.OpCall, fl.tl.ptrT, 0, "runtime.rtLookupDynItabCtx", itab, idxVal)
+	fl.lirFn.Value(ctxPtr).AddFlags(lir.FlagNoUnwind)
+	setCtx := fl.lirFn.AddValue(bDyn, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", ctxPtr)
+	fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
+	fl.lirFn.SetBlock(bDyn, lir.BlockPlain, nil, []ssa.BlockID{bCall})
+	fl.curBlk = bCall
 }
 
 func (fl *funcLowerer) lowerDirectIfaceData(v goir.Value, p ssa.ValueID) error {

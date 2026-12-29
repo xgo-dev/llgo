@@ -117,6 +117,7 @@ func init() {
 		"runtime.extSkipStringChecked",
 		"runtime.extValidatePayload",
 		"runtime.findConcreteMethod",
+		"runtime.findConcreteMethodFull",
 		"runtime.float64bits",
 		"runtime.float64frombits",
 		"runtime.floor",

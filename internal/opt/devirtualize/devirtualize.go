@@ -76,7 +76,7 @@ func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts
 				// Interface call inside helper: conservative unless closed-world mono target is non-suspending.
 				sf := facts.IfaceSlotForPkg(fnPkgPath, goir.IfaceCallSlotKey(v))
 				mono, ok := sf.MonomorphicTarget()
-				if !ok || facts.ProgramCaps().PluginHostOpenWorld || facts.Func(mono).MaySuspend() {
+				if !ok || facts.UsesDynamicIfaceMethod() || facts.Func(mono).MaySuspend() {
 					return true
 				}
 			case goir.OpCallIndirect:

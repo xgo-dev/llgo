@@ -696,6 +696,7 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 
 	case goir.BlockRet:
 		fl.emitReflectRetHook(gb)
+		fl.emitWasmMakeFuncReturnPatch(gb)
 		if fl.hasDefer {
 			fl.recordDeferRetSlots(gb)
 		}

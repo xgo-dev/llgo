@@ -625,6 +625,25 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 			return true
 		}
 
+	case "runtime.rtWasmMemoryGrow":
+		if v.NumArgs() == 1 && e.Target != nil && e.Target.IsWasm() {
+			c0 := e.LIRFn.AddValue(e.CurBlk, lir.OpConstInt, e.I32T, 0, "")
+			delta := e.GetVal(v.ArgID(0))
+			intr := "llvm.wasm.memory.grow.i32"
+			resT := e.I32T
+			if e.AddrSize == 8 {
+				intr = "llvm.wasm.memory.grow.i64"
+				resT = e.I64T
+				delta = e.LIRFn.AddValue(e.CurBlk, lir.OpSExt, e.I64T, 0, "", delta)
+			}
+			prev := e.LIRFn.AddValue(e.CurBlk, lir.OpLLVMIntrinsic, resT, 0, intr, c0, delta)
+			if e.AddrSize == 8 {
+				prev = e.LIRFn.AddValue(e.CurBlk, lir.OpTrunc, e.I32T, 0, "", prev)
+			}
+			e.Bind(v, prev)
+			return true
+		}
+
 	case "runtime.linuxCloneThread":
 		return e.emitLinuxCloneThread(v)
 	case "runtime.linuxSigreturnPtr":

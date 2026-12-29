@@ -82,7 +82,7 @@ func (a *analyzeState) computeMayAtomic(
 			}
 		}
 		var globalNilIfaceSlots map[string]bool
-		if len(fs.GlobalIfaceCalls) > 0 && !a.opts.PluginHostOpenWorld && !isShared {
+		if len(fs.GlobalIfaceCalls) > 0 && !a.isOpenIfaceWorld() && !isShared {
 			allNilBySlot := make(map[string]bool, len(fs.GlobalIfaceCalls))
 			for _, gi := range fs.GlobalIfaceCalls {
 				b, ok := a.validImmutableGlobals[gi.GlobalSym]
@@ -106,7 +106,7 @@ func (a *analyzeState) computeMayAtomic(
 			if sl == "" || globalNilIfaceSlots[sl] {
 				continue
 			}
-			if a.opts.PluginHostOpenWorld || isShared {
+			if a.isOpenIfaceWorld() || isShared {
 				mayAt[uid] = true
 			} else if si, ok := slotID[sl]; ok {
 				revDeg[slotBase+si]++
@@ -118,7 +118,7 @@ func (a *analyzeState) computeMayAtomic(
 			if pic.SlotKey == "" {
 				continue
 			}
-			if a.opts.PluginHostOpenWorld || isShared {
+			if a.isOpenIfaceWorld() || isShared {
 				mayAt[uid] = true
 			} else if si, ok := slotID[pic.SlotKey]; ok {
 				revDeg[slotBase+si]++
@@ -246,7 +246,7 @@ func (a *analyzeState) computeMayAtomic(
 				addRev(cid, uid)
 			}
 		}
-		if !a.opts.PluginHostOpenWorld && !isShared {
+		if !a.isOpenIfaceWorld() && !isShared {
 			var globalNilIfaceSlots map[string]bool
 			if len(fs.GlobalIfaceCalls) > 0 {
 				allNilBySlot := make(map[string]bool, len(fs.GlobalIfaceCalls))
@@ -444,7 +444,7 @@ func (a *analyzeState) computeParamArgMayAtomic(
 	}
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
-		if fs.IsRoot || fs.IsDecl || a.effectiveSharedStd[rec.pkgPath] || a.opts.PluginHostOpenWorld || a.anyMissingReach ||
+		if fs.IsRoot || fs.IsDecl || a.effectiveSharedStd[rec.pkgPath] || a.isOpenIfaceWorld() || a.anyMissingReach ||
 			(a.allMTActivated && a.isReflectCallableMethod(fs)) {
 			dynCalled[uid] = true
 		}

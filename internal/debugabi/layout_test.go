@@ -276,7 +276,7 @@ func TestRuntimeLayoutMatchesDevOverlayStructs(t *testing.T) {
 	}
 
 	rtDir := filepath.Join("..", "runtime", "overlay", "_files", "runtime")
-	neededFiles := []string{"sched.go", "chan_sudog.go", "chan_sync_time.go", "atomic.go", "sched_pool.go", "iface.go"}
+	neededFiles := []string{"sched.go", "chan_sudog.go", "chan_sync_time.go", "atomic.go", "sched_pool.go", "iface.go", "iface_dynamic.go"}
 	fset := token.NewFileSet()
 	var files []*ast.File
 	hasGlobal := make(map[string]bool)

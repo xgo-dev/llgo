@@ -41,9 +41,9 @@ func emitReflectMakeFuncIR(triple string, spec *target.Spec, funcSyms []string) 
 		emitReflectMakeFunc386(&sb, funcSyms)
 	case goarch == "arm":
 		emitReflectMakeFuncARM32(&sb, funcSyms)
+	case goarch == "wasm":
+		emitReflectMakeFuncWasm(&sb, funcSyms)
 	default:
-		// Targets with strict indirect-call signature enforcement (e.g. wasm)
-		// cannot invoke a signature-polymorphic trampoline directly.
 		sb.WriteString("declare void @llvm.trap()\n")
 		for _, sym := range funcSyms {
 			fmt.Fprintf(&sb, "define void @%q() {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n", sym)
@@ -300,4 +300,25 @@ func emitReflectMakeFuncARM32(sb *strings.Builder, funcSyms []string) {
 		fmt.Fprintf(sb, "  ret %s %s\n}\n", retTy, prev)
 	}
 	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
+}
+
+func emitReflectMakeFuncWasm(sb *strings.Builder, funcSyms []string) {
+	sb.WriteString("declare ptr @\"runtime.getClosureCtx\"()\n")
+	sb.WriteString("declare void @\"runtime.rtWasmMakeFuncCall\"(ptr, ptr, i32, ptr, i1)\n")
+	sb.WriteString("declare void @llvm.trap()\n")
+	for _, sym := range funcSyms {
+		_, isMethod, known := reflectMakeFuncTarget(sym)
+		if !known {
+			emitReflectTrapStub(sb, sym)
+			continue
+		}
+		fmt.Fprintf(sb, "define void @%q() #0 {\n", sym)
+		sb.WriteString("entry:\n")
+		sb.WriteString("  %ctx = call ptr @\"runtime.getClosureCtx\"()\n")
+		sb.WriteString("  %rawRet = alloca i64, align 8\n")
+		sb.WriteString("  store i64 0, ptr %rawRet, align 8\n")
+		fmt.Fprintf(sb, "  call void @\"runtime.rtWasmMakeFuncCall\"(ptr %%ctx, ptr null, i32 0, ptr %%rawRet, i1 %v)\n", isMethod)
+		sb.WriteString("  ret void\n}\n")
+	}
+	sb.WriteString("attributes #0 = { noinline }\n")
 }

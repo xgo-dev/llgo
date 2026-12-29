@@ -119,6 +119,7 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) {
 		fs.LocalAlloc,
 		fs.MakeFuncInParamMask != 0,
 		fs.LocalRecover,
+		fs.UsesDynamicIfaceMethod,
 	))
 	if fs.ParamCount > 0 {
 		w.WriteUint8(fs.ParamCount)
@@ -344,7 +345,7 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 	var fs goir.FuncSummary
 	rFlags, rtFlags := r.ReadUint8(), r.ReadUint8()
 	bFlags := r.ReadUvarint()
-	if r.Err() == nil && bFlags & ^uint64(0xffffff) != 0 {
+	if r.Err() == nil && bFlags & ^uint64(0x1ffffff) != 0 {
 		r.Failf("invalid FuncSummary flags 0x%x", bFlags)
 		return fs
 	}
@@ -385,6 +386,7 @@ func (r *binReader) funcSummary() goir.FuncSummary {
 		fs.MakeFuncInParamMask = r.ReadUvarint()
 	}
 	fs.LocalRecover = bFlags&(1<<23) != 0
+	fs.UsesDynamicIfaceMethod = bFlags&(1<<24) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()

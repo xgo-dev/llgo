@@ -61,7 +61,7 @@ func ValueMaySuspend(
 			goir.IsNoReturnTrapSym(sym) {
 			return false
 		}
-		if facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.ProgramCaps().PluginHostOpenWorld {
+		if facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.UsesDynamicIfaceMethod() {
 			ff := facts.Func(sym)
 			// A pure parametric helper (baseMaySuspend == false) can only
 			// suspend when one of its ParamSuspendMask callback args suspends.
@@ -93,7 +93,7 @@ func ValueMaySuspend(
 		}
 		return checkSym(sym)
 	case goir.OpIfaceCall:
-		if facts == nil || facts.IsSharedStdPkg(pkgPath) || facts.ProgramCaps().PluginHostOpenWorld {
+		if facts == nil || facts.IsSharedStdPkg(pkgPath) || facts.UsesDynamicIfaceMethod() {
 			return true
 		}
 		return facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v)).MaySuspend()

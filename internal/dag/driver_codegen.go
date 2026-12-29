@@ -45,6 +45,7 @@ type pkgCodegenPlan struct {
 	asmFiles            []plan9asm.CompiledFile
 	asmKeys             [][32]byte
 	asmRefs             []ArtifactRef
+	wasmCallSigs        []string
 }
 
 // lowerPackageToCGU runs Stages 4, 5, and 6 for one package. Shared by both
@@ -328,18 +329,7 @@ func (d *Driver) buildReachableCodegenActions(
 				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
 				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 
-				if ref, hit := getCachedObjectRef(diskCache, pl.preObjKey, needPCLN); hit {
-					counters.cacheHitCnt.Add(1)
-					pl.goReady = []ArtifactRef{ref}
-					if pPath != "runtime" {
-						pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
-					}
-				} else if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, pl.manifestKey, false, needPCLN); hit {
-					counters.cacheHitCnt.Add(int64(len(refs)))
-					pl.goReady = refs
-					if pPath != "runtime" {
-						pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
-					}
+				if tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, pl, counters) {
 				} else {
 					releaseMid, aerr := midSem.Acquire(runCtx, estBytes)
 					if aerr != nil {
@@ -369,6 +359,7 @@ func (d *Driver) buildReachableCodegenActions(
 						pl.needsRuntimeStartup = cguRequiresRuntimeStartup(cgu)
 						saveCGURuntimeReq(diskCache, pl.preObjKey, pl.needsRuntimeStartup)
 					}
+					recordWasmSigsIfNeeded(prep, diskCache, cgu, pl)
 					err = d.planPackageShards(cgu, pkgShardOpts, pl, diskCache, needPCLN, counters)
 					cgu = nil
 					releaseMid()
@@ -597,6 +588,9 @@ func (d *Driver) compileReachableCGUs(
 		pkgRefs[pl.pkgPath] = objs
 	}
 
+	if err := d.maybeAppendWasmMakeFuncObj(prep, plans, pkgRefs, diskCache, baseCodegenCfg, backendOpts); err != nil {
+		return nil, err
+	}
 	metrics.CGUsRebuilt = int(counters.rebuiltCnt.Load())
 	metrics.CGUsCacheHit = int(counters.cacheHitCnt.Load())
 	metrics.StageDurations.MidEnd = time.Duration(counters.midEndNS.Load())
