@@ -1416,7 +1416,7 @@ bb19:
 bb20:
   %v37 = load ptr, ptr @"runtime.rtWorkerEntryPC", align 8
   %v38 = icmp eq ptr %v37, null
-  br i1 %v38, label %bb55, label %bb42
+  br i1 %v38, label %bb47, label %bb42
 bb21:
   %v39 = atomicrmw add ptr @"runtime.rtActiveWorkers", i32 -1 seq_cst, align 4
   %v40 = add i32 %v39, -1
@@ -1441,7 +1441,7 @@ bb27:
 bb28:
   %v45 = load atomic i32, ptr @"runtime.linuxWakeFD" monotonic, align 4
   %v46 = icmp slt i32 %v45, 0
-  br i1 %v46, label %bb67, label %bb57
+  br i1 %v46, label %bb59, label %bb49
 bb29:
   ret void
 bb30:
@@ -1489,82 +1489,60 @@ bb41:
 bb42:
   %v64 = call ptr @"runtime.rtAllocWorkerM"(ptr swiftself nonnull dereferenceable(64) %arg0)
   %v65 = icmp eq ptr %v64, null
-  br i1 %v65, label %bb54, label %bb43
+  br i1 %v65, label %bb46, label %bb43
 bb43:
-  %v66 = icmp eq ptr %v37, null
-  br i1 %v66, label %bb45, label %bb44
+  %v66 = call i1 @"runtime.rtStartWorkerMThread"(ptr %v37, ptr %v64, ptr swiftself nonnull dereferenceable(64) %arg0)
+  %v67 = xor i1 %v66, true
+  br i1 %v67, label %bb45, label %bb44
 bb44:
-  br label %bb46
+  br label %bb48
 bb45:
-  br label %bb46
+  call void @"runtime.rtFreeUnstartedWorkerM"(ptr %v64, ptr swiftself nonnull dereferenceable(64) %arg0)
+  br label %bb48
 bb46:
-  %v67 = phi i1 [ false, %bb44 ], [ true, %bb45 ]
-  br i1 %v67, label %bb50, label %bb47
+  br label %bb48
 bb47:
-  %v68 = load ptr, ptr @"runtime.linuxWeakPthreadCreateRef", align 8
-  %v69 = icmp ne ptr %v68, null
-  br i1 %v69, label %bb49, label %bb48
+  br label %bb48
 bb48:
-  %v70 = call i1 @"runtime.linuxCloneStart"(ptr readonly %v37, ptr readonly %v64, ptr swiftself nonnull dereferenceable(64) %arg0)
-  br label %bb51
+  %v68 = phi i1 [ true, %bb44 ], [ false, %bb45 ], [ false, %bb46 ], [ false, %bb47 ]
+  %v69 = xor i1 %v68, true
+  br i1 %v69, label %bb21, label %bb22
 bb49:
-  %v71 = call i1 @"runtime.linuxPthreadStart"(ptr %v37, ptr %v64, ptr swiftself nonnull dereferenceable(64) %arg0) nounwind
-  br label %bb51
+  %v70 = cmpxchg ptr @"runtime.linuxNetpollWakeSig", i32 0, i32 1 seq_cst acquire, align 4
+  %v71 = extractvalue { i32, i1 } %v70, 1
+  %v72 = xor i1 %v71, true
+  br i1 %v72, label %bb58, label %bb50
 bb50:
   br label %bb51
 bb51:
-  %v72 = phi i1 [ %v70, %bb48 ], [ %v71, %bb49 ], [ false, %bb50 ]
-  %v73 = xor i1 %v72, true
-  br i1 %v73, label %bb53, label %bb52
+  %v73 = sext i32 %v45 to i64
+  %v74 = ptrtoint ptr @"runtime.linuxWakeVal" to i64
+  %v75 = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 1, i64 %v73, i64 %v74, i64 8, i64 0, i64 0)
+  %v76 = icmp uge i64 %v75, -4096
+  %v77 = xor i1 %v76, true
+  br i1 %v77, label %bb57, label %bb52
 bb52:
-  br label %bb56
+  %v78 = xor i64 %v75, -1
+  %v79 = add i64 %v78, 1
+  %v80 = icmp eq i64 %v79, 4
+  br i1 %v80, label %bb56, label %bb53
 bb53:
-  call void @"runtime.rtFreeUnstartedWorkerM"(ptr %v64, ptr swiftself nonnull dereferenceable(64) %arg0)
-  br label %bb56
+  %v81 = icmp eq i64 %v79, 11
+  br i1 %v81, label %bb55, label %bb54
 bb54:
-  br label %bb56
-bb55:
-  br label %bb56
-bb56:
-  %v74 = phi i1 [ true, %bb52 ], [ false, %bb53 ], [ false, %bb54 ], [ false, %bb55 ]
-  %v75 = xor i1 %v74, true
-  br i1 %v75, label %bb21, label %bb22
-bb57:
-  %v76 = cmpxchg ptr @"runtime.linuxNetpollWakeSig", i32 0, i32 1 seq_cst acquire, align 4
-  %v77 = extractvalue { i32, i1 } %v76, 1
-  %v78 = xor i1 %v77, true
-  br i1 %v78, label %bb66, label %bb58
-bb58:
-  br label %bb59
-bb59:
-  %v79 = sext i32 %v45 to i64
-  %v80 = ptrtoint ptr @"runtime.linuxWakeVal" to i64
-  %v81 = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 1, i64 %v79, i64 %v80, i64 8, i64 0, i64 0)
-  %v82 = icmp uge i64 %v81, -4096
-  %v83 = xor i1 %v82, true
-  br i1 %v83, label %bb65, label %bb60
-bb60:
-  %v84 = xor i64 %v81, -1
-  %v85 = add i64 %v84, 1
-  %v86 = icmp eq i64 %v85, 4
-  br i1 %v86, label %bb64, label %bb61
-bb61:
-  %v87 = icmp eq i64 %v85, 11
-  br i1 %v87, label %bb63, label %bb62
-bb62:
   store atomic i32 0, ptr @"runtime.linuxNetpollWakeSig" release, align 4
-  br label %bb68
-bb63:
-  br label %bb68
-bb64:
-  br label %bb59
-bb65:
-  br label %bb68
-bb66:
-  br label %bb68
-bb67:
-  br label %bb68
-bb68:
+  br label %bb60
+bb55:
+  br label %bb60
+bb56:
+  br label %bb51
+bb57:
+  br label %bb60
+bb58:
+  br label %bb60
+bb59:
+  br label %bb60
+bb60:
   ret void
 }
 

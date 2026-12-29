@@ -7,7 +7,89 @@ import "unsafe"
 // Worker OS thread exit (LockOSThread exit semantics), safe mState slot
 // recycling, and time-slice-bounded runnext inheritance.
 
-var gcWorkerMExitedHead uintptr // Recycled *mState already linked in rtAllM (protected by gcWorkerMLock)
+var (
+	gcWorkerMExitedHead uintptr // Recycled *mState already linked in rtAllM (protected by gcWorkerMLock)
+	rtSpawnHandoffLock  rtMutex // Protects rtSpawnHandoffHead
+	rtSpawnHandoffHead  uintptr // Unstarted *mState awaiting clean OS spawn on sysmon (linked via mp.pWaitNext)
+	rtSpawnHandoffCount uint32  // Atomic count of queued clean-spawn handoffs
+)
+
+// rtCallerMustHandoffSpawn reports whether the current OS thread may carry
+// user-modified OS thread state (LockOSThread active, exiting a locked worker
+// M, or foreign C thread) and must delegate worker creation to the clean
+// sysmon template thread instead of cloning directly.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtCallerMustHandoffSpawn() bool {
+	curM := gTLS.m
+	if curM == nil {
+		return false
+	}
+	return curM.lockedThread != 0 || curM.exitAfterG != 0 || curM.id < 0
+}
+
+// rtSpawnHandoffPush queues an allocated, unstarted worker mState for the
+// clean sysmon template thread to start via osThreadStart.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func rtSpawnHandoffPush(mp *mState) bool {
+	if mp == nil || rtAtomicLoadSeq32(&rtSysmonStarted) == 0 {
+		return false
+	}
+	rtSpawnHandoffLock.lock()
+	mp.pWaitNext = rtSpawnHandoffHead
+	rtSpawnHandoffHead = uintptr(unsafe.Pointer(mp))
+	rtAtomicXadd32(&rtSpawnHandoffCount, 1)
+	rtSpawnHandoffLock.unlock()
+	rtSysmonWakeSpawn()
+	return true
+}
+
+// rtStartWorkerMThread starts a worker OS thread directly from a clean thread,
+// or delegates through sysmon when the caller is locked, exiting a locked G,
+// or a foreign C thread.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtStartWorkerMThread(entry unsafe.Pointer, mp *mState) bool {
+	if rtCallerMustHandoffSpawn() {
+		return rtSpawnHandoffPush(mp)
+	}
+	return osThreadStart(entry, unsafe.Pointer(mp))
+}
+
+// rtDrainSpawnHandoffs runs exclusively on the clean sysmon template thread
+// (gTLS.m == nil) so delegated worker threads never inherit tainted OS thread
+// state (such as Linux unshare(CLONE_FS) / chdir) from locked or exiting Ms.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func rtDrainSpawnHandoffs() {
+	entry := rtWorkerEntryPC
+	for {
+		rtSpawnHandoffLock.lock()
+		head := rtSpawnHandoffHead
+		if head == 0 {
+			rtSpawnHandoffLock.unlock()
+			return
+		}
+		mp := (*mState)(unsafe.Pointer(head))
+		rtSpawnHandoffHead = mp.pWaitNext
+		mp.pWaitNext = 0
+		rtAtomicXadd32(&rtSpawnHandoffCount, -1)
+		rtSpawnHandoffLock.unlock()
+
+		if entry == nil || !osThreadStart(entry, unsafe.Pointer(mp)) {
+			rtFreeUnstartedWorkerM(mp)
+			rtAtomicXadd32(&rtActiveWorkers, -1)
+			rtAtomicXadd32(&rtSpawningMs, -1)
+		}
+	}
+}
 
 // rtRunnextSliceAllows reports whether pp.runnext may inherit the current time
 // slice while pp's FIFO runq is non-empty. Reads sysmon's lock-free monotonic
@@ -141,7 +223,9 @@ func rtExitWorkerMPrepare(mp *mState) {
 	mp.preemptInStepG = 0
 	mp.preemptSinceNs = 0
 	mp.lockedThread = 0
-	mp.exitAfterG = 0
+	// Keep mp.exitAfterG == 1 through rtExitWorkerMFinish so any rtWakeP
+	// spawn delegates to the clean sysmon template thread rather than cloning
+	// from this exiting tainted OS thread.
 
 	gcExtDrainMCaches(mp)
 	ehWrapRelease(mp)
@@ -190,5 +274,6 @@ func rtExitWorkerMFinish(mp *mState) {
 		rtWakeP()
 	}
 	rtNotifyMainIfAllIdle()
+	mp.exitAfterG = 0
 	rtRecycleExitedWorkerM(mp)
 }

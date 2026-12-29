@@ -89,6 +89,21 @@ func rtSysmonWake() {
 	osFutexWake(&rtSysmonFutex, 1)
 }
 
+// rtSysmonWakeSpawn wakes sysmon unconditionally (whether parked at 0 Hz or
+// sleeping on its active tick timer) to drain delegated clean worker spawns.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func rtSysmonWakeSpawn() {
+	_ = rtAtomicCas32(&rtSysmonParked, 1, 0)
+	rtAtomicXadd32(&rtSysmonFutex, 1)
+	if rtSchedStatsOn {
+		rtSchedStatIncFutexWake()
+	}
+	osFutexWake(&rtSysmonFutex, 1)
+}
+
 // rtSysmonNeedsPoller reports whether netpoll waiters or pending timers lack
 // an active poller (netpoll owner or idle M sleeping with a finite timer
 // deadline), keeping sysmon awake so rtSysmonKickIdleLocked / rtSysmonTick
@@ -140,7 +155,7 @@ func rtSysmonPollerStalled() bool {
 
 //go:nosplit
 func rtSysmonCanParkIdle() bool {
-	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 || rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
 		return false
 	}
 	if rtAtomicLoadSeq32(&rtMultiM) == 0 {
@@ -184,6 +199,12 @@ func rtSysmonLoop() {
 	sleepNs := rtSysmonMinSleepNs
 	idleTicks := 0
 	for {
+		if rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
+			rtDrainSpawnHandoffs()
+			idleTicks = 0
+			sleepNs = rtSysmonMinSleepNs
+			continue
+		}
 		if rtSysmonCanParkIdle() {
 			if rtAtomicLoadRelaxed32(&rtMultiM) == 0 && idleTicks < 2 {
 				idleTicks++
@@ -218,8 +239,15 @@ func rtSysmonLoop() {
 		}
 		idleTicks = 0
 
-		seq := rtAtomicLoad32(&rtSysmonFutex)
+		seq := rtAtomicLoadSeq32(&rtSysmonFutex)
+		if rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
+			rtDrainSpawnHandoffs()
+			continue
+		}
 		osFutexWait(&rtSysmonFutex, seq, sleepNs)
+		if rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
+			rtDrainSpawnHandoffs()
+		}
 
 		now := osNanotime()
 		retook, hasWork := rtSysmonTick(now)

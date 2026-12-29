@@ -111,7 +111,7 @@ func rtSpawnWorkerM() bool {
 	if mp == nil {
 		return false
 	}
-	if !osThreadStart(entry, unsafe.Pointer(mp)) {
+	if !rtStartWorkerMThread(entry, mp) {
 		rtFreeUnstartedWorkerM(mp)
 		return false
 	}

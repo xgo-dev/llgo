@@ -17,7 +17,7 @@ func init() {
 	case "LockOSThreadMain":
 		// init runs on the main OS thread.
 		lockOSMainTID = gettid()
-	case "LockOSThreadAlt", "LockOSThreadAvoidsStatePropagation":
+	case "LockOSThreadAlt", "LockOSThreadAvoidsStatePropagation", "LockOSThreadLockedSpawnClean":
 		// Pin the main goroutine to the main OS thread from init.
 		runtime.LockOSThread()
 	}
@@ -25,6 +25,7 @@ func init() {
 	registerSubproc("LockOSThreadMain", subprocLockOSThreadMain)
 	registerSubproc("LockOSThreadAlt", subprocLockOSThreadAlt)
 	registerSubproc("LockOSThreadAvoidsStatePropagation", subprocLockOSThreadAvoidsStatePropagation)
+	registerSubproc("LockOSThreadLockedSpawnClean", subprocLockOSThreadLockedSpawnClean)
 	registerSubproc("LockOSThreadTemplateThreadRace", subprocLockOSThreadTemplateThreadRace)
 	registerSubproc("LockOSThreadVgetrandom", subprocLockOSThreadVgetrandom)
 	registerSubproc("LockOSThreadNestingExit", subprocLockOSThreadNestingExit)
@@ -154,6 +155,68 @@ func subprocLockOSThreadAvoidsStatePropagation() {
 		runtime.UnlockOSThread()
 	}()
 	done <- true
+	runtime.UnlockOSThread()
+	fmt.Println("OK")
+}
+
+// subprocLockOSThreadLockedSpawnClean deterministically verifies that a worker
+// M spawned while a locked goroutine holds a tainted OS thread (unshare(CLONE_FS)
+// + chdir(TempDir)) is cloned from a clean template thread rather than from the
+// tainted locked M (both while locked and during locked-M exit).
+func subprocLockOSThreadLockedSpawnClean() {
+	if err := chdir("/"); err != nil {
+		fmt.Println("failed to chdir:", err.Error())
+		os.Exit(1)
+	}
+	cwd, err := getcwd()
+	if err != nil {
+		fmt.Println("failed to get cwd:", err.Error())
+		os.Exit(1)
+	}
+	if cwd != "" && cwd != "/" {
+		fmt.Println("unexpected cwd", cwd, "wanted /")
+		os.Exit(1)
+	}
+
+	childDone := make(chan string, 1)
+	go func() {
+		runtime.LockOSThread()
+		if err := unshareFs(); err != nil {
+			if err == errNotPermitted {
+				fmt.Println("unshare not permitted")
+				os.Exit(0)
+			}
+			fmt.Println("failed to unshare fs:", err.Error())
+			os.Exit(1)
+		}
+		if err := chdir(os.TempDir()); err != nil {
+			fmt.Println("failed to chdir:", err.Error())
+			os.Exit(1)
+		}
+		// Spawn a new locked goroutine directly from the tainted locked M while
+		// holding this thread locked (so a brand-new worker M must be created).
+		innerDone := make(chan string, 1)
+		go func() {
+			runtime.LockOSThread()
+			wd, err := getcwd()
+			if err != nil {
+				innerDone <- "failed to get cwd: " + err.Error()
+				return
+			}
+			if wd != cwd {
+				innerDone <- "bad state propagated to child worker spawned from locked thread: " + wd
+				return
+			}
+			runtime.UnlockOSThread()
+			innerDone <- "OK"
+		}()
+		childDone <- <-innerDone
+		// Exit with the tainted thread locked so it must terminate cleanly.
+	}()
+	if res := <-childDone; res != "OK" {
+		fmt.Println(res)
+		os.Exit(1)
+	}
 	runtime.UnlockOSThread()
 	fmt.Println("OK")
 }
@@ -351,16 +414,30 @@ func TestLockOSThreadAvoidsStatePropagation(t *testing.T) {
 	if runtime.GOARCH == "wasm" {
 		t.Skip("no threads on wasm yet")
 	}
-	out, err := runSubproc(t, "LockOSThreadAvoidsStatePropagation", 10*time.Second, "GOMAXPROCS=1")
-	if err != nil {
-		t.Fatalf("LockOSThreadAvoidsStatePropagation failed: %v\noutput:\n%s", err, out)
-	}
-	if out == "unshare not permitted\n" {
-		t.Skip("unshare syscall not permitted on this system")
-	}
-	if out != "OK\n" {
-		t.Fatalf("want %q, got %q", "OK\n", out)
-	}
+	t.Run("AfterExit", func(t *testing.T) {
+		out, err := runSubproc(t, "LockOSThreadAvoidsStatePropagation", 10*time.Second, "GOMAXPROCS=1")
+		if err != nil {
+			t.Fatalf("LockOSThreadAvoidsStatePropagation failed: %v\noutput:\n%s", err, out)
+		}
+		if out == "unshare not permitted\n" {
+			t.Skip("unshare syscall not permitted on this system")
+		}
+		if out != "OK\n" {
+			t.Fatalf("want %q, got %q", "OK\n", out)
+		}
+	})
+	t.Run("LockedSpawn", func(t *testing.T) {
+		out, err := runSubproc(t, "LockOSThreadLockedSpawnClean", 10*time.Second, "GOMAXPROCS=1")
+		if err != nil {
+			t.Fatalf("LockOSThreadLockedSpawnClean failed: %v\noutput:\n%s", err, out)
+		}
+		if out == "unshare not permitted\n" {
+			t.Skip("unshare syscall not permitted on this system")
+		}
+		if out != "OK\n" {
+			t.Fatalf("want %q, got %q", "OK\n", out)
+		}
+	})
 }
 
 func TestLockOSThreadTemplateThreadRace(t *testing.T) {
