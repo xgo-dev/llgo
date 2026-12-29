@@ -8,6 +8,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/bincodec"
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/goir/summary"
 )
 
 var (
@@ -15,7 +16,7 @@ var (
 	errCorruptPlan = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 22
+const planCodecVersion uint32 = 23
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a compact, versioned binary representation with a deduplicated string table
@@ -126,7 +127,8 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	w.WriteCount(len(inlKeys))
 	for _, k := range inlKeys {
 		w.WriteInternedString(k)
-		w.funcSummary(p.inlineSummaries[k])
+		fs := p.inlineSummaries[k]
+		summary.EncodeFuncSummary(w.Encoder, &fs)
 	}
 
 	shKeys := slices.Sorted(maps.Keys(p.pkgSliceHash))
@@ -289,7 +291,8 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		p.inlineSummaries = make(map[string]goir.FuncSummary, nInl)
 		for range nInl {
 			k := r.ReadInternedString()
-			fs := r.funcSummary()
+			var fs goir.FuncSummary
+			summary.DecodeFuncSummary(r.Decoder, &fs)
 			if r.Err() != nil {
 				break
 			}

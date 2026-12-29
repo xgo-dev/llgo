@@ -112,105 +112,40 @@ func (a *analyzeState) finalizeMemProfileReach() {
 	}
 }
 
-func summaryUsesNumCgoCall(s *goir.RawSummary) bool {
+func summaryRefsMatchingSym(s *goir.RawSummary, pred func(string) bool) bool {
 	if s == nil || s.PkgPath == "runtime" {
 		return false
 	}
 	if s.PkgPath == "plugin" || s.Reach == nil {
 		return true
 	}
-	for _, sym := range s.Reach.AsmRefs {
-		if isNumCgoCallSym(sym) {
-			return true
-		}
-	}
-	for _, stmt := range s.Reach.InitStmts {
-		for _, ref := range stmt.Refs {
-			if isNumCgoCallSym(ref) {
-				return true
-			}
-		}
-	}
-	for _, refs := range s.Reach.SymbolRefs {
-		for _, ref := range refs {
-			if isNumCgoCallSym(ref) {
-				return true
-			}
-		}
-	}
-	for _, fvts := range s.Reach.GlobalFuncValSigs {
-		for _, fvt := range fvts {
-			if isNumCgoCallSym(fvt.TargetSym) {
-				return true
-			}
-		}
-	}
-	for i := range s.Funcs {
-		fs := &s.Funcs[i]
-		if isNumCgoCallSym(fs.Sym) ||
-			slices.Contains(fs.DirectCalls, "runtime.NumCgoCall") ||
-			slices.Contains(fs.DataRefs, "runtime.NumCgoCall") {
-			return true
-		}
-		for _, fvt := range fs.FuncValSigs {
-			if isNumCgoCallSym(fvt.TargetSym) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func summaryUsesMemProfile(s *goir.RawSummary) bool {
-	if s == nil || s.PkgPath == "runtime" {
-		return false
-	}
-	if s.PkgPath == "plugin" || s.Reach == nil {
+	if slices.ContainsFunc(s.Reach.AsmRefs, pred) {
 		return true
 	}
-	for _, sym := range s.Reach.AsmRefs {
-		if isMemProfileSym(sym) {
+	for _, stmt := range s.Reach.InitStmts {
+		if slices.ContainsFunc(stmt.Refs, pred) {
 			return true
 		}
 	}
-	for _, stmt := range s.Reach.InitStmts {
-		for _, ref := range stmt.Refs {
-			if isMemProfileSym(ref) {
-				return true
-			}
-		}
-	}
 	for _, refs := range s.Reach.SymbolRefs {
-		for _, ref := range refs {
-			if isMemProfileSym(ref) {
-				return true
-			}
+		if slices.ContainsFunc(refs, pred) {
+			return true
 		}
 	}
 	for _, fvts := range s.Reach.GlobalFuncValSigs {
 		for _, fvt := range fvts {
-			if isMemProfileSym(fvt.TargetSym) {
+			if pred(fvt.TargetSym) {
 				return true
 			}
 		}
 	}
 	for i := range s.Funcs {
 		fs := &s.Funcs[i]
-		if isMemProfileSym(fs.Sym) {
+		if pred(fs.Sym) || slices.ContainsFunc(fs.DirectCalls, pred) || slices.ContainsFunc(fs.DataRefs, pred) {
 			return true
 		}
-		for _, c := range fs.DirectCalls {
-			if isMemProfileSym(c) {
-				return true
-			}
-		}
-		for _, r := range fs.DataRefs {
-			if isMemProfileSym(r) {
-				return true
-			}
-		}
 		for _, fvt := range fs.FuncValSigs {
-			if isMemProfileSym(fvt.TargetSym) {
+			if pred(fvt.TargetSym) {
 				return true
 			}
 		}

@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 12
+const rawSummaryCodecVersion uint32 = 13
 
 func packReachUses(u ReachUses, extraBit bool) uint64 {
 	return bincodec.PackBits(
@@ -177,6 +177,18 @@ func Decode(data []byte) (*RawSummary, error) {
 	return s, nil
 }
 
+// EncodeFuncSummary encodes fs into enc using the canonical summary binary
+// layout so both RawSummary and IPA ProgramFacts codecs share one serializer.
+func EncodeFuncSummary(enc *bincodec.Encoder, fs *FuncSummary) {
+	(&sumWriter{Encoder: enc}).funcSummary(fs)
+}
+
+// DecodeFuncSummary decodes a FuncSummary previously written by
+// EncodeFuncSummary from dec into fs.
+func DecodeFuncSummary(dec *bincodec.Decoder, fs *FuncSummary) {
+	(&sumReader{Decoder: dec}).funcSummary(fs)
+}
+
 type sumWriter struct {
 	*bincodec.Encoder
 }
@@ -323,8 +335,6 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		hasLoopExitInfo,
 		hasGlobalInfo,
 		fs.IsNoSplit,
-		fs.IsNoWriteBarrier,
-		fs.IsNoWriteBarrierRec,
 		fs.ParamCount > 0,
 		fs.LocalAlloc,
 		fs.MakeFuncInParamMask != 0,
@@ -373,7 +383,6 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 	}
 	w.localEscape(&fs.Escape)
 	w.WriteInternedString(fs.FactoryReturnType)
-	w.WriteVarint(int64(fs.InlineCost))
 	if hasBodyHash {
 		w.WriteRaw(fs.InlineBodyHash[:])
 	}
@@ -557,7 +566,7 @@ func (r *sumReader) localEscape() LocalEscape {
 func (r *sumReader) funcSummary(fs *FuncSummary) {
 	ru, hasBodyHash := r.readReachUses()
 	flags := r.ReadUvarint()
-	if r.Err() == nil && flags & ^uint64(0x1ffffff) != 0 {
+	if r.Err() == nil && flags & ^uint64(0x7fffff) != 0 {
 		r.Failf("invalid func summary flags 0x%x", flags)
 		return
 	}
@@ -581,16 +590,14 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	hasLoopExitCalls := flags&(1<<16) != 0
 	hasGlobalInfo := flags&(1<<17) != 0
 	fs.IsNoSplit = flags&(1<<18) != 0
-	fs.IsNoWriteBarrier = flags&(1<<19) != 0
-	fs.IsNoWriteBarrierRec = flags&(1<<20) != 0
-	if flags&(1<<21) != 0 {
+	if flags&(1<<19) != 0 {
 		fs.ParamCount = r.ReadUint8()
 	}
-	fs.LocalAlloc = flags&(1<<22) != 0
-	if flags&(1<<23) != 0 {
+	fs.LocalAlloc = flags&(1<<20) != 0
+	if flags&(1<<21) != 0 {
 		fs.MakeFuncInParamMask = r.ReadUvarint()
 	}
-	fs.LocalRecover = flags&(1<<24) != 0
+	fs.LocalRecover = flags&(1<<22) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()
@@ -628,12 +635,6 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	}
 	fs.Escape = r.localEscape()
 	fs.FactoryReturnType = r.ReadInternedString()
-	ic := r.ReadVarint()
-	if r.Err() == nil && (ic < -1<<31 || ic > 1<<31-1) {
-		r.Failf("inline cost %d overflows int32", ic)
-		return
-	}
-	fs.InlineCost = int32(ic)
 	if hasBodyHash {
 		if rawHash := r.ReadRaw(32); r.Err() == nil {
 			copy(fs.InlineBodyHash[:], rawHash)

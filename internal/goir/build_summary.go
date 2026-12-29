@@ -268,13 +268,11 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 
 	paramCount := uint8(min(f.Sig().NumParams(), 255))
 	fs := FuncSummary{
-		Sym:                 sym,
-		IsRoot:              isMain || f.IsExported() || f.IsWeak() || p.Policy().SeedAllFuncsInReach(),
-		NoInterface:         f.IsNoInterface(),
-		IsNoSplit:           f.IsNoSplit(),
-		IsNoWriteBarrier:    f.IsNoWriteBarrier(),
-		IsNoWriteBarrierRec: f.IsNoWriteBarrierRec(),
-		ParamCount:          paramCount,
+		Sym:         sym,
+		IsRoot:      isMain || f.IsExported() || f.IsWeak() || p.Policy().SeedAllFuncsInReach(),
+		NoInterface: f.IsNoInterface(),
+		IsNoSplit:   f.IsNoSplit(),
+		ParamCount:  paramCount,
 	}
 	if !f.IsDecl() && !f.IsNoInterface() {
 		fs.MethodSlotKey = methodSlotKeyForFunc(p, f)
@@ -714,7 +712,6 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 		fs.LoopsNoSuspend, fs.LoopsNoSuspendIfNoAtomicCall, fs.LoopExitDynamic, fs.LoopExitDirectCalls, fs.LoopExitParamMask = AnalyzeFuncLoops(f, nil)
 	}
 	fs.FactoryReturnType = detectFactoryReturnType(p, f)
-	fs.InlineCost = inlineCost
 
 	if !isInit && !isMain && !unimportableMain && !disallowInline &&
 		!f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() &&

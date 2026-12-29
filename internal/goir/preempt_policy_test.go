@@ -181,12 +181,9 @@ func normalLoop(n int) int {
 		if !ok {
 			t.Fatalf("missing FuncSummary %s", tc.sym)
 		}
-		if fs.SuppressLoopPreempt != tc.noPreempt ||
-			fs.IsNoWriteBarrier != tc.noWB ||
-			fs.IsNoWriteBarrierRec != tc.noWBRec {
-			t.Errorf("%s: FuncSummary = (noPreempt=%v noWB=%v noWBRec=%v), want (%v %v %v)",
-				tc.sym, fs.SuppressLoopPreempt, fs.IsNoWriteBarrier, fs.IsNoWriteBarrierRec,
-				tc.noPreempt, tc.noWB, tc.noWBRec)
+		if fs.SuppressLoopPreempt != tc.noPreempt {
+			t.Errorf("%s: FuncSummary.SuppressLoopPreempt = %v, want %v",
+				tc.sym, fs.SuppressLoopPreempt, tc.noPreempt)
 		}
 	}
 

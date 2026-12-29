@@ -31,7 +31,6 @@ func TestLoopPreemptIPAAndCodecRoundTrip(t *testing.T) {
 					HasLoop:             true,
 					SuppressLoopPreempt: true,
 					InlineCandidate:     true,
-					InlineCost:          5,
 					InlineBodyHash:      sha256.Sum256([]byte("nosplit-loop")),
 				},
 				{
@@ -39,7 +38,6 @@ func TestLoopPreemptIPAAndCodecRoundTrip(t *testing.T) {
 					HasLoop:         true,
 					LoopsNoSuspend:  true,
 					InlineCandidate: true,
-					InlineCost:      6,
 					InlineBodyHash:  sha256.Sum256([]byte("nosuspend-loop")),
 				},
 			},
