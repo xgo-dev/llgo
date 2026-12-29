@@ -435,3 +435,75 @@ func TestApplyMultiRegionReenterableRangeKeepsEntryZero(t *testing.T) {
 		t.Fatalf("re-enterable region slot must remain zeroed in b0, got %d memsets", b0Memsets)
 	}
 }
+
+func TestApplyMultiRegionSixColdErrorBranches(t *testing.T) {
+	cgu := lir.NewCGU("example.com/sixcold", 8)
+	ty := newTestCGUTypes(cgu, 8)
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+
+	params := make([]lir.ParamSpec, 7)
+	params[0] = lir.ParamSpec{TypeID: ty.PtrT}
+	for i := 1; i < 7; i++ {
+		params[i] = lir.ParamSpec{TypeID: i1T}
+	}
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/sixcold.Validate",
+		Linkage: lir.LinkInternal,
+		Sig:     lir.FuncSig{Params: params, Results: []lir.TypeID{ty.PtrT}},
+	})
+	b0 := fn.AddBlock()
+	p0 := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "p0")
+	conds := make([]ssa.ValueID, 6)
+	for i := range 6 {
+		conds[i] = fn.AddValue(b0, lir.OpParam, i1T, int64(i+1), "")
+	}
+	checks := make([]ssa.BlockID, 6)
+	colds := make([]ssa.BlockID, 6)
+	checks[0] = b0
+	for i := 1; i < 6; i++ {
+		checks[i] = fn.AddBlock()
+	}
+	for i := range 6 {
+		colds[i] = fn.AddBlock()
+	}
+	bRet := fn.AddBlock()
+
+	sps := make(map[ssa.ValueID]bool, 6)
+	for i := range 6 {
+		next := bRet
+		if i+1 < 6 {
+			next = checks[i+1]
+		}
+		fn.SetBlock(checks[i], lir.BlockIf, []ssa.ValueID{conds[i]}, []ssa.BlockID{colds[i], next})
+		sp := fn.AddValue(colds[i], lir.OpCall, ty.VoidT, 0, "pkg.ColdErr")
+		fn.Value(sp).AddFlags(lir.FlagNoUnwind)
+		sps[sp] = true
+		fn.SetBlock(colds[i], lir.BlockRet, []ssa.ValueID{p0}, nil)
+	}
+	fn.SetBlock(bRet, lir.BlockRet, []ssa.ValueID{p0}, nil)
+
+	in := gcshadow.Input{
+		RootInput: liveness.RootInput{
+			GCRoots:    map[ssa.ValueID]bool{p0: true},
+			Safepoints: sps,
+		},
+	}
+	if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
+		t.Fatalf("gcshadow.Apply: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	got := cgu.Funcs[0]
+	verifyShadowBalance(t, got, map[string]bool{"pkg.ColdErr": true})
+	// Entry block b0 is on the hot spine and must stay push-free.
+	for vi := range got.Block(0).NumValues() {
+		v := got.Block(0).Value(vi)
+		if v.Op == lir.OpCall && strings.HasPrefix(v.AuxSym, "runtime.gcPush") {
+			t.Fatalf("expected 0 gcPush calls in hot entry block b0, found %s", v.AuxSym)
+		}
+	}
+	if n := countCallSym(got, "runtime.gcPush1"); n != 6 {
+		t.Fatalf("expected 6 shrink-wrapped cold gcPush1 calls, got %d", n)
+	}
+}

@@ -169,7 +169,11 @@ func init() {
 		"runtime.printWriteBytes",
 		"runtime.printhex",
 		"runtime.rand",
+		"runtime.randSlow",
 		"runtime.randn",
+		"runtime.vdsoEnsureInit",
+		"runtime.vgetrandom",
+		"runtime.vgetrandomInit",
 		"runtime.rtAppendCallerPC",
 		"runtime.rtCStringToGo",
 		"runtime.rtCollectMemSnapshot",
@@ -392,6 +396,7 @@ func init() {
 		"runtime.gcWorkDrainAllToMarkStackSTW",
 		"runtime.gcWorkPushLocal",
 		"runtime.globRunqPop",
+		"runtime.netpollArm",
 		"runtime.netpollClose",
 		"runtime.netpollInit",
 		"runtime.netpollOpen",
@@ -459,6 +464,7 @@ func init() {
 		"runtime.ehPrintUncaughtAndExit",
 		"runtime.gcAcquireSmallSpan",
 		"runtime.gcAllocSmallRefill",
+		"runtime.gcCarveSmallSpanPagesLocked",
 		"runtime.gcConcPrepareBeforeSTW1",
 		"runtime.gcFinishConcurrentMarkSTW",
 		"runtime.gcFreeDetachedSpansUnlocked",
@@ -467,6 +473,9 @@ func init() {
 		"runtime.gcWBAllocBuf",
 		"runtime.gcWBBufferSlow",
 		"runtime.gcWBFlushM",
+		"runtime.netpollArmLinuxWrite",
+		"runtime.netpollDisarmLinuxWriteOnce",
+		"runtime.netpollFinishLinuxLarge",
 		"runtime.netpollFinishLinuxMany",
 		"runtime.pRunqPutSlow",
 		"runtime.rtInitMainThread",
@@ -475,6 +484,8 @@ func init() {
 	)
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, MemEffect: MemNoWB, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
+		"runtime.netpollArmDarwinWrite",
+		"runtime.netpollFinishDarwinLarge",
 		"runtime.netpollFinishDarwinMany",
 	)
 }

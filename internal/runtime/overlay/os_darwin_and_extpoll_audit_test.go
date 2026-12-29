@@ -1,0 +1,100 @@
+package overlay
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDarwinYieldExtPollHandoffAndPanicTraceInvariants(t *testing.T) {
+	readOverlaySrc := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join("_files", "runtime", name))
+		if err != nil {
+			t.Fatalf("read runtime/%s: %v", name, err)
+		}
+		return strings.ReplaceAll(string(b), "\r\n", "\n")
+	}
+	parseOverlayFunc := func(name, fnName string) *ast.FuncDecl {
+		t.Helper()
+		src := readOverlaySrc(name)
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, name, src, 0)
+		if err != nil {
+			t.Fatalf("parse runtime/%s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Name.Name == fnName {
+				return fd
+			}
+		}
+		t.Fatalf("runtime/%s missing func %s", name, fnName)
+		return nil
+	}
+
+	// 1. Darwin osYield must yield via darwinNanosleep (avoiding XNU's 10ms
+	//    sched_yield priority depression) and must not invoke darwinSchedYield.
+	osYieldFn := parseOverlayFunc("os_darwin.go", "osYield")
+	sawNanosleep := false
+	ast.Inspect(osYieldFn.Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			if id.Name == "darwinNanosleep" {
+				sawNanosleep = true
+			}
+			if id.Name == "darwinSchedYield" {
+				t.Error("runtime/os_darwin.go:osYield must not call darwinSchedYield")
+			}
+		}
+		return true
+	})
+	if !sawNanosleep {
+		t.Error("runtime/os_darwin.go:osYield must yield via darwinNanosleep")
+	}
+
+	// 2. rtRunCoroChain must hand off to rtWakeExtPoller when foreign waiters
+	//    exist and no thread owns rtNetpollOwner.
+	runChainFn := parseOverlayFunc("sched_coro.go", "rtRunCoroChain")
+	sawExtWaiters, sawOwnerCheck, sawWakeExt := false, false, false
+	ast.Inspect(runChainFn.Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			switch id.Name {
+			case "rtExtWaiters":
+				sawExtWaiters = true
+			case "rtNetpollOwner":
+				sawOwnerCheck = true
+			case "rtWakeExtPoller":
+				sawWakeExt = true
+			}
+		}
+		return true
+	})
+	if !sawExtWaiters || !sawOwnerCheck || !sawWakeExt {
+		t.Errorf("runtime/sched_coro.go:rtRunCoroChain missing ext-waiter handoff (ext=%v owner=%v wake=%v)",
+			sawExtWaiters, sawOwnerCheck, sawWakeExt)
+	}
+
+	// 3. rtWorkerNetpollBlock else-branch must clear rtNetpollOwner with a
+	//    Dekker fence before calling rtNetpollReleaseOwner(true).
+	netpollSrc := readOverlaySrc("netpoll_batch.go")
+	if !strings.Contains(netpollSrc, "rtAtomicStore32(&rtNetpollOwner, 0)\n\t\trtAtomicFence()\n\t\tif exitingMain") {
+		t.Error("runtime/netpoll_batch.go:rtWorkerNetpollBlock must clear rtNetpollOwner + rtAtomicFence before checking handoff")
+	}
+
+	// 4. callers.go must clamp return PCs at pe.fnAddr+pe.fnSize so raw return
+	//    PCs after trailing noreturn calls resolve in runtime.FuncForPC.
+	callersSrc := readOverlaySrc("callers.go")
+	if !strings.Contains(callersSrc, "if pe.fnSize >= 2 && outPC >= pe.fnAddr+uintptr(pe.fnSize)") {
+		t.Error("runtime/callers.go must clamp trailing noreturn return PCs within pe.fnAddr+pe.fnSize")
+	}
+
+	// 5. pclntab_panic.go must size rtPanicOverflowRing >= 32 and claim free
+	//    slots via CAS before falling back to ring eviction.
+	panicSrc := readOverlaySrc("pclntab_panic.go")
+	if !strings.Contains(panicSrc, "rtPanicOverflowSize = 32") || !strings.Contains(panicSrc, "rtAtomicCasPtr(&cand.ex, nil, claimed)") {
+		t.Error("runtime/pclntab_panic.go must use rtPanicOverflowSize = 32 and lock-free free-slot claiming")
+	}
+}

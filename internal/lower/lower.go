@@ -190,7 +190,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			fnCaps := opts.GCCaps
 			if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
 				fnCaps.NeedsShadowRoots = false
-			} else if pkg.PkgPath() == "internal/runtime/maps" && rtcontract.IsNoAllocMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
+			} else if pkg.PkgPath() == "internal/runtime/maps" && isReadOnlyMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
 				fnCaps.NeedsShadowRoots = false
 				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP
 			}
@@ -718,6 +718,9 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 	}
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
+		if fn.IsDefined() && !fn.IsWrapper() && pl.pkg.PkgPath() != "runtime" {
+			spec.Attr |= lir.AttrNoTailCalls
+		}
 	}
 	applyEmbeddedFuncSpec(&spec, fn, pl.opts.Target)
 	cand := pl.cgu.NewDetachedFunc(spec)

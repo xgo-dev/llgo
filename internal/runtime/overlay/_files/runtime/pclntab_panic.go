@@ -9,7 +9,7 @@ import "unsafe"
 const (
 	rtPanicRingSize     = 32
 	rtPanicInlineFrames = 64
-	rtPanicOverflowSize = 8
+	rtPanicOverflowSize = 32
 	rtPanicMaxFrames    = 1024
 )
 
@@ -29,6 +29,7 @@ type rtPanicOverflowTrace struct {
 }
 
 var (
+	rtPanicSlotClaimed  byte
 	rtPanicRingSeq      uint32
 	rtPanicRing         [rtPanicRingSize]rtPanicTrace
 	rtPanicOverflowSeq  uint32
@@ -48,10 +49,22 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 	if rtFindPanicTrace(ex) != nil {
 		return
 	}
-	seq := rtAtomicXadd32(&rtPanicRingSeq, 1) - 1
-	idx := uintptr(seq) & (rtPanicRingSize - 1)
-	slot := (*rtPanicTrace)(unsafe.Add(unsafe.Pointer(&rtPanicRing[0]), idx*unsafe.Sizeof(rtPanicTrace{})))
-	rtAtomicStorePtr(&slot.ex, nil)
+	claimed := unsafe.Pointer(&rtPanicSlotClaimed)
+	seq := uint32(rtAtomicXadd32(&rtPanicRingSeq, 1) - 1)
+	var slot *rtPanicTrace
+	for probe := uint32(0); probe < rtPanicRingSize; probe++ {
+		idx := uintptr(seq+probe) & (rtPanicRingSize - 1)
+		cand := (*rtPanicTrace)(unsafe.Add(unsafe.Pointer(&rtPanicRing[0]), idx*unsafe.Sizeof(rtPanicTrace{})))
+		if rtAtomicLoadPtr(&cand.ex) == nil && rtAtomicCasPtr(&cand.ex, nil, claimed) {
+			slot = cand
+			break
+		}
+	}
+	if slot == nil {
+		idx := uintptr(seq) & (rtPanicRingSize - 1)
+		slot = (*rtPanicTrace)(unsafe.Add(unsafe.Pointer(&rtPanicRing[0]), idx*unsafe.Sizeof(rtPanicTrace{})))
+		rtAtomicStorePtr(&slot.ex, claimed)
+	}
 	rtAtomicStore32((*uint32)(unsafe.Pointer(&slot.ovIdx)), 0)
 	pcsPtr := (*uintptr)(unsafe.Pointer(&slot.pcs))
 	entPtr := (*uintptr)(unsafe.Pointer(&slot.entries))
@@ -81,10 +94,22 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 		n = ehFilterSingleBodyPCs(mp, pcsPtr, entPtr, inlineFPPtr, n)
 	}
 	if rawN == rtPanicInlineFrames {
-		ovSeq := rtAtomicXadd32(&rtPanicOverflowSeq, 1) - 1
-		ovIdx := uintptr(ovSeq) & (rtPanicOverflowSize - 1)
-		ov := (*rtPanicOverflowTrace)(unsafe.Add(unsafe.Pointer(&rtPanicOverflowRing[0]), ovIdx*unsafe.Sizeof(rtPanicOverflowTrace{})))
-		rtAtomicStorePtr(&ov.ex, nil)
+		ovSeq := uint32(rtAtomicXadd32(&rtPanicOverflowSeq, 1) - 1)
+		var ovIdx uintptr
+		var ov *rtPanicOverflowTrace
+		for probe := uint32(0); probe < rtPanicOverflowSize; probe++ {
+			candIdx := uintptr(ovSeq+probe) & (rtPanicOverflowSize - 1)
+			cand := (*rtPanicOverflowTrace)(unsafe.Add(unsafe.Pointer(&rtPanicOverflowRing[0]), candIdx*unsafe.Sizeof(rtPanicOverflowTrace{})))
+			if rtAtomicLoadPtr(&cand.ex) == nil && rtAtomicCasPtr(&cand.ex, nil, claimed) {
+				ovIdx, ov = candIdx, cand
+				break
+			}
+		}
+		if ov == nil {
+			ovIdx = uintptr(ovSeq) & (rtPanicOverflowSize - 1)
+			ov = (*rtPanicOverflowTrace)(unsafe.Add(unsafe.Pointer(&rtPanicOverflowRing[0]), ovIdx*unsafe.Sizeof(rtPanicOverflowTrace{})))
+			rtAtomicStorePtr(&ov.ex, claimed)
+		}
 		ovPCs := (*uintptr)(unsafe.Pointer(&ov.pcs))
 		ovEnt := (*uintptr)(unsafe.Pointer(&ov.entries))
 		var ovFPPtr *uintptr
@@ -99,6 +124,8 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 			rtAtomicStore32((*uint32)(unsafe.Pointer(&ov.n)), uint32(ovN))
 			rtAtomicStorePtr(&ov.ex, ex)
 			rtAtomicStore32((*uint32)(unsafe.Pointer(&slot.ovIdx)), uint32(ovIdx+1))
+		} else {
+			rtAtomicStorePtr(&ov.ex, nil)
 		}
 	}
 	rtAtomicStore32((*uint32)(unsafe.Pointer(&slot.n)), uint32(n))

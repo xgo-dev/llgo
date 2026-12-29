@@ -480,7 +480,9 @@ func isVerifiedNonPanicIndirectCall(callerSym, targetName string) bool {
 	switch callerSym {
 	case "runtime.gcCollectImpl":
 		return targetName == "gcPoolCleanup"
-	case "runtime.rtCallTimerFunc":
+	case "runtime.rtCallTimerFunc",
+		"runtime.vdsoCallClockGettime",
+		"runtime.vdsoCallGetrandom":
 		return targetName == "f"
 	case "internal/runtime/maps.(Iter).Next",
 		"internal/runtime/maps.(Iter).grownKeyElem",

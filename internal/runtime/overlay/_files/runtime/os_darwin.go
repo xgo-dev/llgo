@@ -88,10 +88,6 @@ func darwinExit(code int32)
 func darwinNanosleep(req, rem *darwinTimespec) int32
 
 //llgo:nonblocking
-//go:linkname darwinSchedYield C.sched_yield
-func darwinSchedYield() int32
-
-//llgo:nonblocking
 //go:linkname darwinFcntl C.fcntl
 func darwinFcntl(fd, cmd int32, __llgo_va_list ...any) int32
 
@@ -233,7 +229,15 @@ func osSleepNs(ns int64) {
 }
 
 //go:nosplit
-func osYield() { darwinSchedYield() }
+func osYield() {
+	// Match upstream Go's darwin osyield: XNU sched_yield (swtch_pri)
+	// depresses the calling thread's priority for 10ms, starving yielding
+	// threads under contention. A 1us nanosleep yields cleanly without
+	// priority depression.
+	var ts darwinTimespec
+	ts.nsec = 1_000
+	darwinNanosleep(&ts, nil)
+}
 
 //go:nosplit
 func osExit(code int32) { darwinExit(code) }

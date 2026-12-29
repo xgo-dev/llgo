@@ -1261,13 +1261,11 @@ bb37:
   store { ptr, ptr, i64 } %v41, ptr %v42, align 8
   br label %bb38
 bb38:
-  store i64 2, ptr %v0, align 8
-  %v174 = call ptr @"runtime.convT"(ptr @"rtti.type.int.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  %v175 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int.<hash>", 0
-  %v47 = insertvalue { ptr, ptr } %v175, ptr %v174, 1
-  %v176 = extractvalue { ptr, ptr } %v47, 0
-  %v177 = icmp eq ptr %v176, null
-  br i1 %v177, label %bb9, label %bb8
+  %v174 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int.<hash>", 0
+  %v47 = insertvalue { ptr, ptr } %v174, ptr @"main.$cbox.0", 1
+  %v175 = extractvalue { ptr, ptr } %v47, 0
+  %v176 = icmp eq ptr %v175, null
+  br i1 %v176, label %bb9, label %bb8
 bb39:
   call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v49, i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store { ptr, ptr, i64 } %v48, ptr %v49, align 8
@@ -1278,20 +1276,20 @@ bb40:
   br label %bb41
 bb41:
   %v118 = extractvalue { ptr, ptr, i64 } %v20, 2
-  %v178 = and i64 %v118, 31
-  %v179 = icmp ne i64 %v178, 19
-  %v180 = call i1 @"llvm.expect.i1"(i1 %v179, i1 false)
-  br i1 %v180, label %bb21, label %bb11
+  %v177 = and i64 %v118, 31
+  %v178 = icmp ne i64 %v177, 19
+  %v179 = call i1 @"llvm.expect.i1"(i1 %v178, i1 false)
+  br i1 %v179, label %bb21, label %bb11
 bb42:
   call void @"runtime.checkBounds"(i64 0, i64 %v136, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   unreachable
 bb43:
-  %v181 = getelementptr inbounds [24 x i8], ptr %v138, i64 0
-  %v161 = load { ptr, ptr, i64 }, ptr %v181, align 8
-  %v182 = extractvalue { ptr, ptr, i64 } %v161, 2
-  %v183 = and i64 %v182, 31
+  %v180 = getelementptr inbounds [24 x i8], ptr %v138, i64 0
+  %v161 = load { ptr, ptr, i64 }, ptr %v180, align 8
+  %v181 = extractvalue { ptr, ptr, i64 } %v161, 2
+  %v182 = and i64 %v181, 31
   %v141 = extractvalue { ptr, ptr, i64 } %v161, 1
-  switch i64 %v183, label %bb31 [
+  switch i64 %v182, label %bb31 [
     i64 2, label %bb29
     i64 3, label %bb28
     i64 4, label %bb27
@@ -1308,22 +1306,22 @@ bb46:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   unreachable
 bb47:
-  %v184 = load i32, ptr %v141, align 4
-  %v153 = sext i32 %v184 to i64
+  %v183 = load i32, ptr %v141, align 4
+  %v153 = sext i32 %v183 to i64
   br label %bb30
 bb48:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   unreachable
 bb49:
-  %v185 = load i16, ptr %v141, align 2
-  %v154 = sext i16 %v185 to i64
+  %v184 = load i16, ptr %v141, align 2
+  %v154 = sext i16 %v184 to i64
   br label %bb30
 bb50:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   unreachable
 bb51:
-  %v186 = load i8, ptr %v141, align 1
-  %v155 = sext i8 %v186 to i64
+  %v185 = load i8, ptr %v141, align 1
+  %v155 = sext i8 %v185 to i64
   br label %bb30
 bb52:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold

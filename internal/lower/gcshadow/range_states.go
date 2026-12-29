@@ -103,10 +103,39 @@ func initRegionRangePlans(
 				r.rangeConstRTTI[ri] = rangeStrong
 			}
 		}
+	}
+
+	const maxRangeStateEntries = 8_000_000 // ~8 MiB max per function
+	var totalRangeEntries int64
+	for i := range sp.regions {
+		r := &sp.regions[i]
+		nr := len(r.ranges)
+		if nr == 0 {
+			continue
+		}
 		for _, bid := range rpo {
 			if sp.regionOf[bid] == r.id {
-				inState[bid] = make([]rangeState, nr)
-				outState[bid] = make([]rangeState, nr)
+				totalRangeEntries += int64(nr)
+			}
+		}
+	}
+	if totalRangeEntries == 0 || totalRangeEntries > maxRangeStateEntries {
+		return nil, nil
+	}
+	inSlab := make([]rangeState, totalRangeEntries)
+	outSlab := make([]rangeState, totalRangeEntries)
+	off := 0
+	for i := range sp.regions {
+		r := &sp.regions[i]
+		nr := len(r.ranges)
+		if nr == 0 {
+			continue
+		}
+		for _, bid := range rpo {
+			if sp.regionOf[bid] == r.id {
+				inState[bid] = inSlab[off : off+nr : off+nr]
+				outState[bid] = outSlab[off : off+nr : off+nr]
+				off += nr
 			}
 		}
 	}

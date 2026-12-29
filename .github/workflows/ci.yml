@@ -384,7 +384,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.run_code_ci == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -402,7 +402,7 @@ jobs:
           clang-version: ${{ steps.clang.outputs.clang-version }}
           mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
-      - name: Run macOS package tests and native smoke build
+      - name: Run macOS package tests, native smoke build, and curated gate
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
