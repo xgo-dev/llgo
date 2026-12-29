@@ -212,10 +212,20 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 	return strings.Join(parts, " ")
 }
 
-func funcNeedsLineTableNoOutline(fn *lir.Func) bool {
+// funcNeedsLineTableNoOutline reports whether fn must carry LLVM's nooutline
+// attribute under -Os/-Oz to preserve exact DWARF line-table attribution.
+// On AArch64, LLVM's MachineOutliner outlines repeated call/trap sequences
+// into synthetic _OUTLINED_FUNCTION_N stubs with an empty DebugLoc, causing
+// .debug_line to inherit the preceding statement's source line (corrupting
+// runtime.Caller, Callers, MemProfile, pprof, and panic tracebacks). Any
+// function containing a stack-visible call or synchronously trapping op
+// (matching valueNeedsLineTableDebugLoc), or lacking a normal return,
+// requires nooutline; pure leaf functions remain eligible for outlining.
+func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind bool) bool {
 	if fn == nil {
 		return false
 	}
+	async := asyncUnwind || fn.Spec.HasAttr(lir.AttrUWTableAsync)
 	hasRet := false
 	for bi := range fn.NumBlocks() {
 		b := fn.BlockAt(bi)
@@ -223,22 +233,8 @@ func funcNeedsLineTableNoOutline(fn *lir.Func) bool {
 			hasRet = true
 		}
 		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			switch v.Op {
-			case lir.OpCall:
-				if v.AuxSym == "runtime.gopanic" {
-					return true
-				}
-				if v.AuxSym == "runtime.checkNil" && v.NumArgs() > 0 && v.Arg(0).Op == lir.OpConstNull {
-					return true
-				}
-				if v.InlSite > 0 && !isNonStackRuntimeGlueSym(v.AuxSym) && !v.HasFlag(lir.FlagNoUnwind) {
-					return true
-				}
-			case lir.OpCallIndirect:
-				if v.InlSite > 0 {
-					return true
-				}
+			if valueNeedsLineTableDebugLoc(b.Value(vi), async) {
+				return true
 			}
 		}
 	}
@@ -315,14 +311,13 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 	}
 	if isDef && e.dbg != nil {
 		// Prevent LLVM's MachineOutliner from breaking -O0/-O1/-O2/-O3 debug or
-		// inlined frames; under -Os/-Oz allow MachineOutliner on all normal and
-		// coroutine functions except panic-only stubs, direct gopanic callers,
-		// and functions carrying unwinding/indirect inlined call sites whose
+		// inlined frames; under -Os/-Oz allow MachineOutliner only on pure leaf
+		// functions without stack-visible calls or synchronous traps whose
 		// call-site line or DW_TAG_inlined_subroutine ranges must stay exact.
 		// Upstream LLVM 23 promoted nooutline to an unquoted enum attribute;
 		// LLVM <= 22 and Apple Clang require the quoted string attribute.
 		needNoOutline := (e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz) ||
-			funcNeedsLineTableNoOutline(fn)
+			funcNeedsLineTableNoOutline(fn, e.opts.AsyncUnwind)
 		if needNoOutline {
 			if e.compat.enumNoOutline {
 				attrs = append(attrs, "nooutline")
