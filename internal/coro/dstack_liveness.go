@@ -3,7 +3,6 @@ package coro
 import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
-	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -25,7 +24,20 @@ func canCarryDStackPtr(t goir.Type) bool {
 	return !t.Valid() || t.HasPointers() || t.Kind() == goir.TypeUintptr
 }
 
-func isDStackSafepoint(v goir.Value, packedKind dstackItemKind, isPacked bool) bool {
+func lookupFuncMaySafepoint(pkg *goir.Package, facts *ipa.ProgramFacts, sym string) bool {
+	if pkg != nil {
+		if df, ok := pkg.DerivedFuncFacts(sym); ok {
+			return ipa.FuncFactsFromDerived(df).MaySafepoint()
+		}
+	}
+	if facts == nil {
+		return true
+	}
+	ff := facts.Func(sym)
+	return !ff.Reachable() || ff.MaySafepoint()
+}
+
+func isDStackSafepoint(work *goir.Package, facts *ipa.ProgramFacts, v goir.Value, packedKind dstackItemKind, isPacked bool) bool {
 	if isPacked {
 		if packedKind == dstackItemConvert && v.NumArgs() >= 1 && v.Arg(0).Op() != goir.OpConstString {
 			return true
@@ -42,7 +54,7 @@ func isDStackSafepoint(v goir.Value, packedKind dstackItemKind, isPacked bool) b
 			"crypto/internal/constanttime.boolToUint8":
 			return false
 		}
-		return !rtcontract.HasAttr(sym, rtcontract.AttrNoSafepoint)
+		return lookupFuncMaySafepoint(work, facts, sym)
 	case goir.OpIfaceCall, goir.OpCallIndirect, goir.OpForeignCall, goir.OpLLVMIntrinsic:
 		return true
 	case goir.OpIntrinsic:
@@ -206,7 +218,7 @@ func planDStackBitmaps(
 			if packed {
 				pk = items[idx].kind
 			}
-			if isDStackSafepoint(v, pk, packed) {
+			if isDStackSafepoint(work, facts, v, pk, packed) {
 				isSP[vid] = true
 				safepoints = append(safepoints, vid)
 			}
