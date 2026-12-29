@@ -42,17 +42,24 @@ static uint32_t s_dropped_seen;
 /* RV32IMC has no A extension, so Clang rejects __atomic_load/store_n on
  * 4-byte words under -Werror=atomic-alignment. Aligned 32-bit loads/stores
  * are single-instruction atomic on RV32; pair them with a RISC-V fence to
- * provide release/acquire ordering for the SPSC ring. */
+ * provide release/acquire ordering for the SPSC ring. Xtensa orders with
+ * the memw barrier instead. */
+#if defined(__riscv)
+#define EN_FENCE() __asm__ volatile("fence rw, rw" ::: "memory")
+#else
+#define EN_FENCE() __asm__ volatile("memw" ::: "memory")
+#endif
+
 static inline void en_publish(volatile uint32_t *p, uint32_t val)
 {
-    __asm__ volatile("fence rw, rw" ::: "memory");
+    EN_FENCE();
     *p = val;
 }
 
 static inline uint32_t en_acquire(const volatile uint32_t *p)
 {
     uint32_t v = *p;
-    __asm__ volatile("fence rw, rw" ::: "memory");
+    EN_FENCE();
     return v;
 }
 
