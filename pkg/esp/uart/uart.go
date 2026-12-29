@@ -1,5 +1,5 @@
-// Package uart drives the ESP32-S31's UART serial ports from llgo-compiled
-// Go code.
+// Package uart drives the ESP32-S31/ESP32-S3 UART serial ports from
+// llgo-compiled Go code.
 //
 // It follows the pkg/esp package template (see pkg/esp/README.md): three-file
 // Go split plus a thin C glue template. The IDF driver (driver/uart.h, the
@@ -13,13 +13,14 @@
 //
 // # Hardware facts this API is shaped by
 //
-// The S31 exposes five UART ports (SOC_UART_NUM = 5, 128-byte hardware FIFOs
-// each). UART0 is the console: the boot ROM and the IDF default console
-// (CONFIG_ESP_CONSOLE_UART_DEFAULT) drive it, so Init on port 0 is refused
-// outright with ErrConsoleReserved rather than fighting the console driver
-// for the pins. UART1..UART4 are free for application use; the demo and the
-// typical board wiring use UART1 (the constants name 0..4, the glue validates
-// against the chip's own UART_NUM_MAX).
+// The S31 exposes five UART ports (SOC_UART_NUM = 5) and the S3 three
+// (SOC_UART_NUM = 3), each with a 128-byte hardware FIFO. UART0 is the
+// console: the boot ROM and the IDF default console drive it, so Init on
+// port 0 is refused outright with ErrConsoleReserved rather than fighting
+// the console driver for the pins. UART1 (and UART2 on the S3, UART3/UART4
+// on the S31) are free for application use; the demo and the typical board
+// wiring use UART1 (the constants name 0..4, the backend validates against
+// the chip's own UART_NUM_MAX).
 //
 // The binding installs each port with a 256-byte RX ring buffer and a
 // 256-byte TX ring buffer (the driver refuses anything up to the 128-byte
@@ -150,9 +151,9 @@ func errOf(code int32) error {
 	return esperr.Coded(code, "")
 }
 
-// Port identifies a UART port by number. The S31 exposes five (SOC_UART_NUM
-// = 5); the glue validates the range against the chip's own UART_NUM_MAX,
-// so an out-of-range port reports the driver's ESP_ERR_INVALID_ARG (0x102)
+// Port identifies a UART port by number. The S31 exposes five and the S3
+// three (SOC_UART_NUM); the backend validates the range against the chip's
+// own port table, so an out-of-range port reports ESP_ERR_INVALID_ARG (0x102)
 // and never touches memory. UART0 is the console port - Init refuses it
 // (ErrConsoleReserved); the application lives on UART1 and up.
 type Port int32

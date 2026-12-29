@@ -1,4 +1,4 @@
-//go:build esp32c3 || esp32s31
+//go:build esp32c3 || esp32s31 || esp32s3
 
 // Host-build tests for the register tables: the one part of the baremetal GPIO
 // backend a host can check. They run with -tags esp32c3 or -tags esp32s31.
@@ -43,6 +43,20 @@ func wantTable(t *testing.T) table {
 			enSet:   0x60004024, // gpio_reg.h:90
 			enClear: 0x60004028, // gpio_reg.h:98
 			in:      0x6000403C, // gpio_reg.h:114
+		}
+	case "esp32s3":
+		return table{
+			chip:    "esp32s3",
+			pinMax:  48,
+			gaps:    []int32{22, 23, 24, 25},
+			ioMux0:  0x60009004, // io_mux_reg.h:183 GPIO0_U + 0x04
+			ioMuxN:  0x600090C4, // io_mux_reg.h:410 SPICLK_N_U (GPIO48) + 0xc4
+			out:     0x60004004, // gpio_reg.h:53
+			outSet:  0x60004008, // gpio_reg.h:61
+			outClr:  0x6000400C, // gpio_reg.h:69
+			enSet:   0x60004024, // gpio_reg.h:117
+			enClear: 0x60004028, // gpio_reg.h:125
+			in:      0x6000403C, // gpio_reg.h:165
 		}
 	case "esp32s31":
 		return table{

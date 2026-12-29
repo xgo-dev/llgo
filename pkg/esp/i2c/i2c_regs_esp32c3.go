@@ -100,6 +100,10 @@ const (
 	i2cIOMuxStride   = 4
 	i2cPinCount      = 22
 
+	// cyclesPerMs is the cycle-CSR tick rate the wait budgets convert from
+	// (160 MHz CPU clock).
+	cyclesPerMs = 160_000
+
 	// GPIO matrix signal indices (gpio_sig_map.h:87-90).
 	i2cSclSigC3 = 53 // I2CEXT0_SCL_IN_IDX / I2CEXT0_SCL_OUT_IDX
 	i2cSdaSigC3 = 54 // I2CEXT0_SDA_IN_IDX / I2CEXT0_SDA_OUT_IDX

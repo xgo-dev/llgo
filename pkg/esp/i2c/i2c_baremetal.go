@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3 || esp32s31)
+//go:build llgo && baremetal && (esp32c3 || esp32s31 || esp32s3)
 
 // The register-level I2C master backend: no ESP-IDF, no FreeRTOS, no glue
 // template. It keeps the package's public API byte for byte (i2c.go) and
@@ -59,9 +59,9 @@ const (
 )
 
 // The I2C register window. Both supported SoCs implement the same block at the
-// same offsets (components/soc/esp32c3/register/soc/i2c_reg.h and the S31
-// equivalent agree line for line); only the clock divider lives elsewhere, so
-// the divider is the one thing the per-chip files own.
+// same offsets (the C3, S31 and S3 i2c_reg.h agree line for line); only the
+// clock divider and port routing differ per chip, so the per-chip files own
+// those.
 const (
 	i2cRegSclLowPeriod   = 0x00 // I2C_SCL_LOW_PERIOD_REG   [8:0]
 	i2cRegCtr            = 0x04 // I2C_CTR_REG
@@ -148,9 +148,8 @@ const busClearPulses = 9
 // iteration cap is the cycle budget divided by 24 with a floor, and the cycle
 // budget itself comes from the bus time the transfer can legitimately take.
 const (
-	cyclesPerMs         = 160_000 // 160 MHz, the CPU clock of both SoCs
 	pollCyclesPerIter   = 24
-	transferSlackCycles = 160_000 // 1 ms of scheduling and clock skew
+	transferSlackCycles = cyclesPerMs // 1 ms of scheduling and clock skew
 	// 9 SCL periods per byte, with a factor 20 for arbitration losses and
 	// clock stretching.
 	busCyclesPerByteFactor = 9 * 20
@@ -365,8 +364,8 @@ func resetFifos(base uintptr) {
 }
 
 // programTiming writes the SCL timing registers for one bus speed. The
-// divider differs per chip (inside the I2C block on the C3, in the clock tree
-// on the S31), so that half lives in the per-chip files.
+// divider differs per chip (inside the I2C block on the C3 and S3, in the
+// clock tree on the S31), so that half lives in the per-chip files.
 func programTiming(base uintptr, port int32, speedHz uint32) {
 	t := busTimingFor(i2cSourceHz, speedHz)
 	i2cApplyClockDiv(port, t.clkDiv)

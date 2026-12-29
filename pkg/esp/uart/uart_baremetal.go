@@ -1,18 +1,18 @@
-//go:build llgo && baremetal && esp32s31
+//go:build llgo && baremetal && (esp32s31 || esp32s3)
 
 // The register-level UART backend: no ESP-IDF, no FreeRTOS, no glue
 // template, and no interrupt handler either - the llgo baremetal runtime
-// owns mtvec for its exit trap and chains every interrupt to the boot
-// handler (targets/device/esp/esp32s31.c esp_trap_handler), so there is no
-// user ISR surface to hang a RX ring on. The polling design below is what
-// stays honest under that constraint: the hardware's 128-byte FIFO
-// (SOC_UART_FIFO_LEN, soc_caps.h:511) is the ring, and both directions
-// move data in batch drains rather than byte-polled steps.
+// owns the trap/exception vectors for its own exit path and chains the
+// interrupts, so there is no user ISR surface to hang a RX ring on. The
+// polling design below is what stays honest under that constraint: the
+// hardware's 128-byte FIFO (SOC_UART_FIFO_LEN) is the ring, and both
+// directions move data in batch drains rather than byte-polled steps.
 //
 // The backend is chosen by build tags: llgo.idf builds keep the ESP-IDF
 // driver path (uart_idf.go), every other build keeps the honest stub
-// (uart_stub.go) - except a baremetal llgo build of the S31, the only chip
-// this package documents (see uart.go), which is this file.
+// (uart_stub.go) - except a baremetal llgo build of the S31 or the S3,
+// which is this file. The per-chip register tables and clock hooks live in
+// uart_regs_esp32s31.go and uart_regs_esp32s3.go.
 //
 // # What each call does
 //
@@ -50,21 +50,9 @@ import (
 )
 
 // The installed table - the glue's s_installed[uart_num] shape, in static
-// storage. The per-port hardware base and the HP_SYS_CLKRST control word
-// derive from the port number.
-var s_bmInstalled [3]bool // HP application ports UART1..UART3
-
-// uartUpdate syncs the synchronous-register shadow into the core clock
-// domain (uart_ll_update, uart_ll.h:94 - write the bit, wait for the
-// hardware to clear it). The clear is bounded like every other wait here.
-func uartUpdate(base uintptr) {
-	mmio.Set32(base+uartRegRegUpdate, 1)
-	for i := 0; i < 4096; i++ {
-		if mmio.Read32(base+uartRegRegUpdate)&1 == 0 {
-			return
-		}
-	}
-}
+// storage. The per-port hardware base and clock control derive from the
+// port number through the chip hooks in the uart_regs_esp32s*.go files.
+var s_bmInstalled [3]bool // HP application ports UART1..UART3 (UART1..2 on S3)
 
 // installed reports the glue's ErrNotInit for a port the backend has not
 // brought up.
@@ -91,24 +79,14 @@ func uartInit(port int32, txPin int32, rxPin int32, baud int32) int32 {
 	if baud <= 0 {
 		return espErrInvalidArgU
 	}
-	// Clock: source REF_F80M, pre-divider from the baud math, gates on.
-	// The divider math must run first: the SCLK pre-divider is part of it.
-	ctrl := portClkCtrl(idx)
-	sclkDiv, ok := uartSclkDiv(uint32(baud))
+	if (txPin >= 0 && !uartPinOK(txPin)) || (rxPin >= 0 && !uartPinOK(rxPin)) {
+		return espErrInvalidArgU
+	}
+	base := portBase(idx)
+	sclkDiv, ok := uartPortClockInit(idx, base, uint32(baud))
 	if !ok {
 		return espErrInvalidArgU // baud unachievable (uart_ll_set_baudrate)
 	}
-	v := mmio.Read32(ctrl)
-	v &^= hpUartClkSrcMsk | hpUartSclkDivMask
-	v |= hpUartSysClkEn | hpUartApbClkEn | hpUartClkSrcREF80M | hpUartClkEn |
-		(sclkDiv-1)<<uint(hpUartSclkDivShift)
-	mmio.Write32(ctrl, v)
-	// A reset pulse brings the block up like uart_module_enable's first
-	// enable does through its reset register.
-	mmio.Set32(ctrl, hpUartApbRstEn)
-	mmio.Clear32(ctrl, hpUartApbRstEn)
-
-	base := portBase(idx)
 	uartSetBaudReg(base, uint32(baud), sclkDiv)
 
 	// Frame 8N1, no flow control (uart_hal_init's defaults): conf0 bit_num
@@ -120,8 +98,8 @@ func uartInit(port int32, txPin int32, rxPin int32, baud int32) int32 {
 	c0 |= 3 << 2 // 8 data bits
 	c0 |= 1 << 4 // one stop bit
 	mmio.Write32(base+uartRegConf0, c0)
-	mmio.Clear32(base+uartRegHwfc, 1<<8) // rx_flow_en off
-	mmio.Clear32(base+uartRegRs485, 1)   // rs485_en off
+	mmio.Clear32(base+uartRegFlow, uartRxFlowEnBit) // rx_flow_en off
+	mmio.Clear32(base+uartRegRs485, 1)              // rs485_en off
 	uartUpdate(base)
 
 	// FIFOs start empty (uart_hal_rxfifo_rst / txfifo_rst); the RX timeout
@@ -151,19 +129,19 @@ func uartInit(port int32, txPin int32, rxPin int32, baud int32) int32 {
 // uartRouteOut / uartRouteIn connect a pad to the port's TXD/RXD signal,
 // the same GPIO-matrix shape the gpio and i2c backends use.
 func uartRouteOut(pin int32, sig uint32) {
-	mux := uartIoMuxBase + uintptr(pin)*4
+	mux := uartIoMuxBase + uartIoMuxFirstOff + uintptr(pin)*4
 	mmio.Clear32(mux, uartIoMuxMcuSel)
 	mmio.Set32(mux, uartIoMuxFuncGPIO<<12|uartIoMuxFunIE)
 	mmio.Write32(uartGpioBase+uartGpioOutSel+uintptr(pin)*4, sig&uartOutSelMask)
 	if pin < 32 {
 		mmio.Write32(uartGpioBase+uartGpioEnW1TS, 1<<uint(pin))
 	} else {
-		mmio.Write32(uartGpioBase+0x44, 1<<uint(pin-32))
+		mmio.Write32(uartGpioBase+uartGpioEnW1TS1, 1<<uint(pin-32))
 	}
 }
 
 func uartRouteIn(pin int32, sig uint32) {
-	mux := uartIoMuxBase + uintptr(pin)*4
+	mux := uartIoMuxBase + uartIoMuxFirstOff + uintptr(pin)*4
 	mmio.Clear32(mux, uartIoMuxMcuSel)
 	mmio.Set32(mux, uartIoMuxFuncGPIO<<12|uartIoMuxFunIE|uartIoMuxFunPU)
 	mmio.Write32(uartGpioBase+uartGpioInSel+uintptr(sig)*4,
@@ -187,8 +165,7 @@ func uartSetBaudReg(base uintptr, baud uint32, sclkDiv uint32) {
 // times, which is what the classic TOUT_REF default lands on for 8N1.
 func uartSetRxTimeout(base uintptr, baud uint32) {
 	_ = baud // the threshold is in bit times, baud-independent
-	mmio.Set32(base+uartRegToutConf, 100<<2|1)
-	uartUpdate(base)
+	uartSetRxTimeoutHw(base)
 }
 
 // uartFifoReset pulses both FIFO resets (uart_ll_rxfifo_rst /
@@ -216,15 +193,12 @@ func uartSetBaud(port int32, baud int32) int32 {
 	if baud <= 0 {
 		return espErrInvalidArgU
 	}
-	sclkDiv, ok := uartSclkDiv(uint32(baud))
+	base := portBase(idx)
+	sclkDiv, ok := uartPortClockSetBaud(idx, base, uint32(baud))
 	if !ok {
 		return espErrInvalidArgU
 	}
-	v := mmio.Read32(portClkCtrl(port - 1))
-	v &^= hpUartSclkDivMask
-	v |= (sclkDiv - 1) << uint(hpUartSclkDivShift)
-	mmio.Write32(portClkCtrl(port-1), v)
-	uartSetBaudReg(portBase(idx), uint32(baud), sclkDiv)
+	uartSetBaudReg(base, uint32(baud), sclkDiv)
 	return 0
 }
 
@@ -302,8 +276,8 @@ func uartWrite(port int32, data *byte, length int32, outN *int32) int32 {
 	// length-scaled at 115200-baud-equivalent plus a fixed 100 ms, and the
 	// iteration cap is the honest terminator.
 	// 10 bits per byte at a 115200-baud-equivalent wire time, doubled,
-	// plus a 100 ms floor (16M cycles at the 160 MHz cycle tick).
-	budgetCycles := uint32(length)*10*(uartSourceHz/115200)*2 + 16_000_000
+	// plus a 100 ms floor (100 ms at the chip's tick rate).
+	budgetCycles := uint32(length)*10*(uartSourceHz/115200)*2 + 100*uartCyclesPerMs
 	start := mmio.Cycles()
 	sent := int32(0)
 	for i := 0; ; i++ {
@@ -360,9 +334,8 @@ func uartRead(port int32, buf *byte, length int32, timeoutMs int32, outN *int32)
 		return espErrInvalidArgU
 	}
 	base := portBase(idx)
-	// ms -> cycle ticks at the 160 MHz cycle tick (160 cycles/us = 160K
-	// cycles/ms).
-	budgetCycles := uint32(timeoutMs) * 160_000
+	// ms -> cycle ticks at the chip's counter tick rate (uartCyclesPerMs).
+	budgetCycles := uint32(timeoutMs) * uartCyclesPerMs
 	if budgetCycles == 0 && timeoutMs > 0 {
 		budgetCycles = 1
 	}
@@ -466,11 +439,11 @@ func uartFlushOutput(port int32, timeoutMs int32) int32 {
 		return espErrInvalidArgU
 	}
 	base := portBase(idx)
-	budgetCycles := uint32(timeoutMs) * 160_000
+	budgetCycles := uint32(timeoutMs) * uartCyclesPerMs
 	start := mmio.Cycles()
 	for i := 0; ; i++ {
 		fifoEmpty := uartTxSpace(base) == uartFifoLen
-		fsmIdle := mmio.Read32(base+0x70)>>4&0xF == 0 // FSM_STATUS.st_utx_out == IDLE
+		fsmIdle := mmio.Read32(base+uartRegFsmStatus)>>uartFsmUtxOutShift&0xF == 0 // st_utx_out == IDLE
 		if fifoEmpty && fsmIdle {
 			return 0
 		}
@@ -493,9 +466,8 @@ func uartDeinit(port int32) int32 {
 	if e := installed(idx); e != 0 {
 		return e
 	}
-	ctrl := portClkCtrl(port - 1)
-	mmio.Set32(ctrl, hpUartApbRstEn)
-	mmio.Clear32(ctrl, hpUartApbRstEn)
+	base := portBase(idx)
+	uartPortClockDeinit(idx, base)
 	s_bmInstalled[idx] = false
 	return 0
 }

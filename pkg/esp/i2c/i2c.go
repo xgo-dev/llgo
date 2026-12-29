@@ -13,7 +13,7 @@
 //
 //   - llgo.idf (an ESP-IDF project): glue/i2c_glue.c, which calls the IDF
 //     new I2C master driver (i2c_idf.go).
-//   - llgo build -target esp32c3|esp32s31 with no IDF: the register-level
+//   - llgo build -target esp32c3|esp32s31|esp32s3 with no IDF: the register-level
 //     baremetal backend (i2c_baremetal.go) programs the controller's command
 //     list directly, so a plain llgo binary runs hardware I2C with no IDF and
 //     no FreeRTOS in the link.

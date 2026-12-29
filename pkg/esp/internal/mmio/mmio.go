@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3 || esp32s31)
+//go:build llgo && baremetal && (esp32c3 || esp32s31 || esp32s3)
 
 // Package mmio is the volatile register-access layer the pkg/esp baremetal
 // backends are built on.
@@ -65,11 +65,12 @@ func Set32(addr uintptr, mask uint32)
 //go:linkname Clear32 C.llgo_mmio_clear32
 func Clear32(addr uintptr, mask uint32)
 
-// Cycles returns the low 32 bits of the RISC-V cycle counter, the free-running
-// tick source the driver deadlines are measured against (160 MHz on both
-// supported SoCs, so one tick is 6.25 ns). Callers must treat it as a bound
-// only: a chip whose cycle counter stays frozen reports a constant value, so
-// every deadline built on top of it needs an iteration cap as well.
+// Cycles returns the low 32 bits of the chip's free-running cycle counter, the
+// tick source the driver deadlines are measured against: the RISC-V cycle CSR
+// on ESP32-C3/ESP32-S31 (160 MHz, 6.25 ns/tick) and the Xtensa CCOUNT register
+// on ESP32-S3 (40 MHz XTAL, 25 ns/tick). Callers must treat it as a bound only:
+// a chip whose counter stays frozen reports a constant value, so every deadline
+// built on top of it needs an iteration cap as well.
 //
 //go:linkname Cycles C.llgo_mmio_cycles
 func Cycles() uint32

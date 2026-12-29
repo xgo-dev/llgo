@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3 || esp32s31)
+//go:build llgo && baremetal && (esp32c3 || esp32s31 || esp32s3)
 
 // The register-level GPIO backend: no ESP-IDF, no FreeRTOS, no glue template.
 // It keeps the package's public API byte for byte (gpio.go) and implements it
@@ -29,11 +29,12 @@ import (
 // one behaviour across both backends.
 const errInvalidPin = 0x102
 
-// I/O MUX bit fields. The two supported SoCs share the layout, so it lives
+// I/O MUX bit fields. The three supported SoCs share the layout, so it lives
 // here rather than in the per-chip tables:
 //
 //	components/soc/esp32c3/register/soc/io_mux_reg.h:31-65
 //	components/soc/esp32s31/register/soc/io_mux_reg.h:42-65
+//	components/soc/esp32s3/register/soc/io_mux_reg.h:42-65
 //
 // FUN_PD bit 7 (pulldown), FUN_PU bit 8 (pullup), FUN_IE bit 9 (input buffer),
 // FUN_DRV bits [11:10] (drive strength), MCU_SEL bits [14:12] (pad function).
@@ -43,13 +44,13 @@ const (
 	ioMuxFunIE  uint32 = 1 << 9
 	ioMuxMcuSel        = 0x7 << 12
 	// sigGpioOut is SIG_GPIO_OUT: the simple output signal routed into
-	// every pad's OUT_SEL selector below (128 on the C3, 256 on the S31).
+	// every pad's OUT_SEL selector below (128 on the C3, 256 on the S31/S3).
 	sigGpioOut    = sigGpioOutIdx
 	ioMuxMcuSelSh = 12
 	// pinFuncGPIO is PIN_FUNC_GPIO: the MCU_SEL value that hands the pad to
-	// the GPIO block (io_mux_reg.h:120 on the C3, :140 on the S31). Both
-	// chips use 1, and every peripheral function on them is either 0 or a
-	// value above 1.
+	// the GPIO block (io_mux_reg.h:120 on the C3, :140 on the S31 and S3).
+	// All three chips use 1, and every peripheral function on them is either
+	// 0 or a value above 1.
 	pinFuncGPIO uint32 = 1
 )
 

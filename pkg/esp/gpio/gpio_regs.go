@@ -1,4 +1,4 @@
-//go:build esp32c3 || esp32s31
+//go:build esp32c3 || esp32s31 || esp32s3
 
 // The pin arithmetic the register tables feed. It sits between the per-chip
 // tables (gpio_regs_<chip>.go, selected by the chip build tag) and the

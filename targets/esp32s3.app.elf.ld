@@ -83,11 +83,14 @@ SECTIONS
     . = ALIGN(0x400);
     KEEP(*(.text.exception_vectors))
 
-    /* Any other code explicitly marked for RAM execution. Xtensa l32r
-       literal pools must precede the code that references them. */
+    /* Any other code explicitly marked for RAM execution (e.g. the SPI
+       flash driver's .iram.flash section). The wildcard also pulls in the
+       .iram.flash.literal pool that clang emits beside it, so flash-resident
+       literals never fault while the cache is suspended. */
     *(.literal.iram .literal.iram.*)
     *(.iram .iram.*)
     *(.text.iram.*)
+    *(.iram.flash .iram.flash.*)
 
     _iram_end = .;
   } > iram_seg

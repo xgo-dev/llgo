@@ -171,6 +171,18 @@ if [[ "$quick" != 1 ]]; then
 	fi
 
 	echo
+	echo "== esp32s3-tagged host tests (S3-ported peripheral packages; listed, not gated)"
+	s3_pkgs="./pkg/esp/gpio ./pkg/esp/uart ./pkg/esp/i2c ./pkg/esp/spi ./pkg/esp/wdt ./pkg/esp/internal/mmio ./pkg/esp/internal/flash"
+	if ! go vet -tags esp32s3 $s3_pkgs; then
+		echo "VET (esp32s3 tags) FAILED"
+		fail=1
+	fi
+	if ! go test -count=1 -cover -tags esp32s3 $s3_pkgs; then
+		echo "TEST (esp32s3 tags) FAILED"
+		fail=1
+	fi
+
+	echo
 	echo "== baremetal profile type-checks"
 	for profile in "llgo baremetal esp32s31" "llgo baremetal esp32c3 esp32c3flash"; do
 		if go build -tags "$profile" ./pkg/esp/...; then
@@ -180,6 +192,12 @@ if [[ "$quick" != 1 ]]; then
 			fail=1
 		fi
 	done
+	if go build -tags "llgo baremetal esp32s3" $s3_pkgs; then
+		echo "PASS go build -tags \"llgo baremetal esp32s3\" $s3_pkgs"
+	else
+		echo "FAIL go build -tags \"llgo baremetal esp32s3\" $s3_pkgs"
+		fail=1
+	fi
 
 	if [[ "$no_demos" != 1 ]]; then
 		echo

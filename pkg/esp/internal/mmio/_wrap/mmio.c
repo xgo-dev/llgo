@@ -34,13 +34,28 @@ void llgo_mmio_clear32(uintptr_t addr, uint32_t mask)
     *(volatile uint32_t *)addr &= ~mask;
 }
 
-/* The runtime already owns the chip-correct tick source: its weak
+/* The runtime already owns the chip-correct tick source: on RISC-V the weak
  * llgoRiscv32Cycle resolves to the base cycle CSR on cores that have one, to
  * the ESP32-C3 family's performance-counter CSR, or to whatever counter a
- * device file or the application supplies. Calling it here instead of
- * duplicating a CSR read is what keeps one override authoritative for both
- * the runtime clock and every driver wait budget - and keeps a chip without
- * the base CSR working without a second patch. */
+ * device file or the application supplies; on Xtensa the weak
+ * llgoXtensaCycle reads CCOUNT. Calling it here instead of duplicating the
+ * register read is what keeps one override authoritative for both the runtime
+ * clock and every driver wait budget. */
+#if defined(__XTENSA__)
+extern unsigned int llgoXtensaCycle(void) __attribute__((weak));
+
+unsigned int llgo_mmio_cycles(void)
+{
+    if (llgoXtensaCycle != 0) {
+        return llgoXtensaCycle();
+    }
+    /* A link with no runtime clock (a driver package under a bare driver
+     * test harness): CCOUNT is the only reading available. */
+    unsigned int cycles;
+    __asm__ volatile ("rsr %0, ccount" : "=r"(cycles));
+    return cycles;
+}
+#else
 extern unsigned int llgoRiscv32Cycle(void) __attribute__((weak));
 
 unsigned int llgo_mmio_cycles(void)
@@ -54,3 +69,4 @@ unsigned int llgo_mmio_cycles(void)
     __asm__ volatile ("csrr %0, cycle" : "=r"(cycles));
     return cycles;
 }
+#endif

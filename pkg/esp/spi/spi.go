@@ -1,9 +1,9 @@
-// Package spi drives the ESP32-S31 general-purpose SPI master (SPI2_HOST,
-// the GPSPI the IDF docs call the "general purpose" SPI) from llgo-compiled
-// Go code.
+// Package spi drives the ESP32-S31/ESP32-S3 general-purpose SPI master
+// (SPI2_HOST, the GPSPI the IDF docs call the "general purpose" SPI) from
+// llgo-compiled Go code.
 //
 // It follows the pkg/esp package template (see pkg/esp/README.md): a
-// three-file Go split plus a thin C glue template. The S31 exposes one
+// three-file Go split plus a thin C glue template. Both chips expose one
 // general-purpose SPI master (SPI1_HOST is the flash controller), so the C
 // glue owns the bus and device handles in static storage and every binding
 // here is a plain package-level function whose esp_err result is wrapped as
@@ -76,9 +76,9 @@
 //
 // # Frequency
 //
-// The S31 feeds GPSPI from a source the driver can pre-divide down to at
-// most 80 MHz into the peripheral, so 80 MHz is the working-frequency
-// ceiling. The binding accepts exactly the integer power-of-two divisions
+// The S31 pre-divides BBPLL down to at most 80 MHz into the peripheral and
+// the S3 feeds GPSPI from the 80 MHz APB clock, so 80 MHz is the
+// working-frequency ceiling on both. The binding accepts exactly the integer power-of-two divisions
 // of that ceiling - Freq80MHz, Freq40MHz, Freq20MHz, Freq10MHz - the four
 // rates the driver's integer divider reproduces exactly; anything else is
 // refused with ErrBadFrequency instead of being silently rounded to a

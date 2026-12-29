@@ -107,7 +107,11 @@ const (
 	i2cIOMuxFirstOff = 0x00
 	i2cIOMuxStride   = 4
 	i2cPinCount      = 62
-	i2cPinGapMask    = uint64(1)<<29 | uint64(1)<<41
+
+	// cyclesPerMs is the cycle-CSR tick rate the wait budgets convert from
+	// (160 MHz CPU clock).
+	cyclesPerMs   = 160_000
+	i2cPinGapMask = uint64(1)<<29 | uint64(1)<<41
 
 	// GPIO matrix signal indices (gpio_sig_map.h:148-155), per port.
 	i2cSclSigPort0 = 68 // I2C0_SCL_PAD_IN_IDX / OUT_IDX

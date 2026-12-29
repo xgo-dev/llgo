@@ -1,12 +1,11 @@
-//go:build !(llgo && baremetal && (esp32c3 || esp32s31))
+//go:build !(llgo && baremetal && (esp32c3 || esp32s31 || esp32s3))
 
 // Every build without a register window behind it: a hosted go build, an
-// ESP-IDF build, and a baremetal target whose chip has no table in
-// _wrap/mmio.c (the C accessors end in a RISC-V `csrr cycle`, so only the two
-// supported SoCs can use this package at all). The one caller - the pkg/esp
-// baremetal backends - is excluded by the same constraint, so every function
-// here panics instead of inventing a register value: reaching one means the
-// build tags of a caller are wrong.
+// ESP-IDF build, and a baremetal target whose chip has no counter behind the
+// C accessors in _wrap/mmio.c (so only the supported SoCs can use this package
+// at all). The one caller - the pkg/esp baremetal backends - is excluded by
+// the same constraint, so every function here panics instead of inventing a
+// register value: reaching one means the build tags of a caller are wrong.
 package mmio
 
 const noRegisterLayer = "esp/internal/mmio: no register layer in a hosted build"

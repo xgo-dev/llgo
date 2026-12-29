@@ -14,7 +14,7 @@
 //
 //   - llgo.idf (an ESP-IDF project): glue/gpio_glue.c, which calls the IDF
 //     gpio driver (gpio_idf.go).
-//   - llgo build -target esp32c3|esp32s31 with no IDF: the register-level
+//   - llgo build -target esp32c3|esp32s31|esp32s3 with no IDF: the register-level
 //     baremetal backend (gpio_baremetal.go) writes the GPIO and I/O MUX
 //     registers directly, so a plain llgo binary drives pins with no IDF and
 //     no FreeRTOS in the link.
@@ -79,8 +79,8 @@ const (
 // Pin identifies a GPIO by number. The glue validates the range before it
 // touches the pin: anything outside [0, 64) returns ESP_ERR_INVALID_ARG
 // (0x102), because the pin-bit-mask shift would otherwise be undefined
-// behavior. The IDF driver further rejects the chip's absent slots (29 and
-// 41 on ESP32-S31) the same way.
+// behavior. The driver further rejects the chip's absent slots (29 and 41
+// on ESP32-S31; 22..25 on ESP32-S3) the same way.
 type Pin int32
 
 // SetDirection configures the pin: direction mode plus pull resistors.

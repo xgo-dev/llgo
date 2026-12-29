@@ -13,6 +13,8 @@
 //	include/soc/gpio_sig_map.h:119-124,137-138  SPI2 CK 53, Q (MISO) 54, D (MOSI) 55, CS 62
 package spi
 
+import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
+
 const (
 	// spi2Base is the SPI2_HOST (GPSPI2) register window, the one
 	// general-purpose master (reg_base.h:36; SPI1_HOST is the flash
@@ -77,6 +79,9 @@ const (
 	// buffer FIFOs (spi_ll_cpu_tx/rx_fifo_reset, spi_ll.h:428-441).
 	spiDmaConfRxAfiforst  uint32 = 1 << 30
 	spiDmaConfBufAfiforst uint32 = 1 << 31
+	// The bits cleared in DMA_CONF at init so the CPU-FIFO path owns the
+	// controller (the DMA enables and rx EOF mode are off).
+	spiDmaConfDisableMask uint32 = 1<<21 | 1<<28 | 1<<29
 
 	// DMA_INT_RAW / DMA_INT_CLR bit 12: trans_done_int_raw / _int_clr
 	// (spi_struct.h spi_dma_int_raw_reg_t; the completion flag polled by
@@ -113,10 +118,15 @@ const (
 	// does not give (GPIO_ENABLE_W1TS does).
 	spiGpioBase      uintptr = 0x20583000
 	spiIoMuxBase     uintptr = 0x20582000
+	spiIoMuxFirstOff uintptr = 0x00
 	spiGpioEnW1TS    uintptr = 0x38  // gpio_reg.h:201
 	spiGpioEnW1TC    uintptr = 0x3C  // gpio_reg.h:218
+	spiGpioEnW1TS1   uintptr = 0x44  // gpio_reg.h:250 GPIO_ENABLE1_W1TS_REG
+	spiGpioEnW1TC1   uintptr = 0x48  // gpio_reg.h:267 GPIO_ENABLE1_W1TC_REG
 	spiGpioOutSel    uintptr = 0xAF4 // gpio_reg.h:15803
 	spiGpioInSel     uintptr = 0x2F4 // gpio_reg.h:6326
+	spiOutSelReset   uint32  = 0x100
+	spiInSelReset    uint32  = 0x80
 	spiOutSelMask    uint32  = 0x1FF
 	spiInSelMask     uint32  = 0xFF
 	spiSigInSelB     uint32  = 1 << 9
@@ -138,3 +148,47 @@ const (
 	// 16*32, spi_ll.h:47).
 	spiFifoBytes = 64
 )
+
+// spiClockInit brings the S31 GPSPI2 clock up: BBPLL 480 MHz source with the
+// HP_SYS_CLKRST pre-divider, a module reset pulse, and the CLOCK divider.
+func spiClockInit(hz uint32) {
+	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
+	pre := spiPreDiv(hz)
+	v := mmio.Read32(clk)
+	v &^= hpGpspi2HsDivMask | hpGpspi2MstDivMask | 3<<4
+	v |= hpGpspi2SysClkEn | hpGpspi2ApbClkEn | hpGpspi2ClkSrcBBPLL |
+		hpGpspi2HsClkEn | hpGpspi2MstClkEn |
+		((pre-1)&0xFF)<<uint(hpGpspi2HsDivShift) // mst div stays 0
+	mmio.Write32(clk, v)
+	mmio.Set32(clk, hpGpspi2RstEn)
+	mmio.Clear32(clk, hpGpspi2RstEn)
+	mmio.Write32(spi2Base+spiRegClock, spiClockReg(spiSourceHz/pre, hz))
+}
+
+// spiClockSet reprograms the pre-divider and the CLOCK divider for hz.
+func spiClockSet(hz uint32) {
+	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
+	pre := spiPreDiv(hz)
+	v := mmio.Read32(clk)
+	v &^= hpGpspi2HsDivMask
+	v |= ((pre - 1) & 0xFF) << uint(hpGpspi2HsDivShift)
+	mmio.Write32(clk, v)
+	mmio.Write32(spi2Base+spiRegClock, spiClockReg(spiSourceHz/pre, hz))
+}
+
+// spiBusReset pulses the GPSPI2 module reset in HP_SYS_CLKRST.
+func spiBusReset() {
+	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
+	mmio.Set32(clk, hpGpspi2RstEn)
+	mmio.Clear32(clk, hpGpspi2RstEn)
+}
+
+// spiActualFreqKHzChip reports the frequency the CLOCK register image
+// produces, in kHz.
+func spiActualFreqKHzChip(hz uint32) int32 { return spiActualFreqKHz(hz) }
+
+// spiPinOK reports whether pin can carry an SPI signal on this chip: pads
+// 0..61 minus the two holes at 29 and 41.
+func spiPinOK(pin int32) bool {
+	return pin >= 0 && pin < 62 && pin != 29 && pin != 41
+}

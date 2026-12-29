@@ -1,15 +1,15 @@
-//go:build llgo && baremetal && esp32s31
+//go:build llgo && baremetal && (esp32s31 || esp32s3)
 
 // The register-level SPI master backend: no ESP-IDF, no FreeRTOS, no glue
 // template. It keeps the package's public API byte for byte (spi.go) and
 // implements it by driving the GPSPI2 (SPI2_HOST) registers directly, so a
-// plain `llgo build -target esp32s31` program can clock a bus.
+// plain `llgo build -target esp32s31|esp32s3` program can clock a bus.
 //
 // The backend is chosen by build tags, not by a runtime switch: llgo.idf
 // builds keep the ESP-IDF driver path (spi_idf.go) and every other build
 // keeps the honest stub (spi_stub.go) - except a baremetal llgo build of the
-// S31, which is the only chip this package documents (see spi.go) and the
-// only one with a register table (spi_regs_esp32s31.go) behind it.
+// S31 or S3, whose register tables and clock hooks live in
+// spi_regs_esp32s31.go and spi_regs_esp32s3.go.
 //
 // # Transaction shape
 //
@@ -41,10 +41,11 @@
 // # Clock
 //
 // The divider math lives in spi_timing.go: the same two-stage tree the IDF
-// driver programs (BBPLL 480 MHz source, HP_SYS_CLKRST pre-divider down to
-// the 80 MHz peripheral ceiling, then the CLOCK register's integer
-// divider), so Freq10MHz/Freq20MHz/Freq40MHz/Freq80MHz produce the exact
-// same register values on both backends.
+// driver programs. Each chip's spiClockInit/spiClockSet hook programs its
+// own clock tree (the S31's BBPLL 480 MHz source with the HP_SYS_CLKRST
+// pre-divider; the S3's APB 80 MHz source and CLK_GATE) and then the
+// CLOCK register's integer divider, so Freq10MHz/Freq20MHz/Freq40MHz/
+// Freq80MHz produce the exact same register values on both backends.
 //
 // # Bounded waits
 //
@@ -116,20 +117,11 @@ func init_(mosi, miso, sclk, cs int32, hz uint32) int32 {
 	if s_bmInit {
 		return espErrInvalidStateSPI
 	}
-	// Clock tree: source BBPLL (clk_src_sel = 2), pre-divider from the IDF
-	// math, gate bits on, reset pulse. The peripheral CLOCK register is
-	// written further down, after the reset pulse.
-	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
-	pre := spiPreDiv(hz)
-	v := mmio.Read32(clk)
-	v &^= hpGpspi2HsDivMask | hpGpspi2MstDivMask | 3<<4
-	v |= hpGpspi2SysClkEn | hpGpspi2ApbClkEn | hpGpspi2ClkSrcBBPLL |
-		hpGpspi2HsClkEn | hpGpspi2MstClkEn |
-		((pre-1)&0xFF)<<uint(hpGpspi2HsDivShift) // mst div stays 0
-	mmio.Write32(clk, v)
-	mmio.Set32(clk, hpGpspi2RstEn)
-	mmio.Clear32(clk, hpGpspi2RstEn)
-	mmio.Write32(spi2Base+spiRegClock, spiClockReg(spiSourceHz/pre, hz))
+	if !spiPinOK(mosi) || !spiPinOK(miso) || !spiPinOK(sclk) || (cs >= 0 && !spiPinOK(cs)) {
+		return espErrInvalidArgSPI
+	}
+	// Clock tree, module reset, and the CLOCK divider (per-chip hook).
+	spiClockInit(hz)
 
 	// Master init (spi_ll_master_init, spi_ll.h:262): config registers at
 	// zero - user (incl. cs_setup/cs_hold and the highpart bits), USER1,
@@ -138,7 +130,7 @@ func init_(mosi, miso, sclk, cs int32, hz uint32) int32 {
 	mmio.Write32(spi2Base+spiRegUser, 0)
 	mmio.Write32(spi2Base+spiRegUser1, 0)
 	mmio.Write32(spi2Base+spiRegMsDlen, 0)
-	mmio.Clear32(spi2Base+spiRegDmaConf, 1<<21|1<<28|1<<29)
+	mmio.Clear32(spi2Base+spiRegDmaConf, spiDmaConfDisableMask)
 
 	// Mode 0: CPOL 0 (ck_idle_edge 0) - the reset value, set explicitly.
 	// One CS line: select slot 0 (cs0_dis=0, the other five dis=1), or
@@ -176,21 +168,21 @@ func init_(mosi, miso, sclk, cs int32, hz uint32) int32 {
 // The input buffer stays on so a later input path sees the driven level -
 // the shape the gpio backend's Output direction leaves behind.
 func spiRouteOut(pin int32, sig uint32) {
-	mux := spiIoMuxBase + uintptr(pin)*4
+	mux := spiIoMuxBase + spiIoMuxFirstOff + uintptr(pin)*4
 	mmio.Clear32(mux, spiIoMuxMcuSel)
 	mmio.Set32(mux, spiIoMuxFuncGPIO<<12|spiIoMuxFunIE)
 	mmio.Write32(spiGpioBase+spiGpioOutSel+uintptr(pin)*4, sig&spiOutSelMask)
 	if pin < 32 {
 		mmio.Write32(spiGpioBase+spiGpioEnW1TS, 1<<uint(pin))
 	} else {
-		mmio.Write32(spiGpioBase+0x44, 1<<uint(pin-32))
+		mmio.Write32(spiGpioBase+spiGpioEnW1TS1, 1<<uint(pin-32))
 	}
 }
 
 // spiRouteIn connects one pad to one SPI input signal: pad function GPIO,
 // input buffer on, no output enable, matrix IN selector on the pad.
 func spiRouteIn(pin int32, sig uint32) {
-	mux := spiIoMuxBase + uintptr(pin)*4
+	mux := spiIoMuxBase + spiIoMuxFirstOff + uintptr(pin)*4
 	mmio.Clear32(mux, spiIoMuxMcuSel)
 	mmio.Set32(mux, spiIoMuxFuncGPIO<<12|spiIoMuxFunIE)
 	mmio.Write32(spiGpioBase+spiGpioInSel+uintptr(sig)*4,
@@ -207,11 +199,11 @@ func spiUnroute(pin int32, sig uint32, in bool) {
 	if pin < 32 {
 		mmio.Write32(spiGpioBase+spiGpioEnW1TC, 1<<uint(pin))
 	} else {
-		mmio.Write32(spiGpioBase+0x48, 1<<uint(pin-32))
+		mmio.Write32(spiGpioBase+spiGpioEnW1TC1, 1<<uint(pin-32))
 	}
-	mmio.Write32(spiGpioBase+spiGpioOutSel+uintptr(pin)*4, 0x100)
+	mmio.Write32(spiGpioBase+spiGpioOutSel+uintptr(pin)*4, spiOutSelReset)
 	if in {
-		mmio.Write32(spiGpioBase+spiGpioInSel+uintptr(sig)*4, 0x80)
+		mmio.Write32(spiGpioBase+spiGpioInSel+uintptr(sig)*4, spiInSelReset)
 	}
 }
 
@@ -236,13 +228,7 @@ func setFrequency(hz uint32) int32 {
 	if s_bmHeld {
 		return bmErrBusy
 	}
-	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
-	pre := spiPreDiv(hz)
-	v := mmio.Read32(clk)
-	v &^= hpGpspi2HsDivMask
-	v |= ((pre - 1) & 0xFF) << uint(hpGpspi2HsDivShift)
-	mmio.Write32(clk, v)
-	mmio.Write32(spi2Base+spiRegClock, spiClockReg(spiSourceHz/pre, hz))
+	spiClockSet(hz)
 	s_bmHz = hz
 	return 0
 }
@@ -297,7 +283,7 @@ func actualFreq(outKHz *int32) int32 {
 	if outKHz == nil {
 		return espErrInvalidArgSPI
 	}
-	*outKHz = spiActualFreqKHz(s_bmHz)
+	*outKHz = spiActualFreqKHzChip(s_bmHz)
 	return 0
 }
 
@@ -345,9 +331,7 @@ func deinit() int32 {
 	if s_bmHeld {
 		return bmErrBusy
 	}
-	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
-	mmio.Set32(clk, hpGpspi2RstEn)
-	mmio.Clear32(clk, hpGpspi2RstEn)
+	spiBusReset()
 	spiUnroute(s_bmMosi, spiSigD, false)
 	spiUnroute(s_bmSclk, spiSigCK, false)
 	spiUnroute(s_bmMiso, spiSigQ, true)

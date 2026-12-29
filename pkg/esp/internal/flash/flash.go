@@ -1,5 +1,5 @@
 // Package flash provides minimal, cache-safe SPI flash access and ESP-IDF
-// partition table lookup for bare-metal ESP32 RISC-V targets.
+// partition table lookup for bare-metal ESP32 targets (C3, S31 and S3).
 package flash
 
 import (

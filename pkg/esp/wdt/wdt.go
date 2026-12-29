@@ -1,5 +1,5 @@
 // Package wdt provides a bare-metal hardware Main Watchdog Timer (TIMG0 MWDT0)
-// driver for ESP32-C3 and ESP32-S31.
+// driver for ESP32-C3, ESP32-S31 and ESP32-S3.
 //
 // Enable configures Stage 0 to perform a full system reset if Feed is not
 // called within timeoutMs milliseconds. All register writes are bracketed by
@@ -14,7 +14,7 @@ const (
 	MinTimeoutMs uint32 = 100
 	MaxTimeoutMs uint32 = 600_000 // 10 minutes
 
-	// TIMG0 MWDT0 register offsets (identical on ESP32-C3 and ESP32-S31).
+	// TIMG0 MWDT0 register offsets (identical on ESP32-C3/S31/S3).
 	regWDTConfig0  uintptr = 0x48
 	regWDTConfig1  uintptr = 0x4C
 	regWDTConfig2  uintptr = 0x50
@@ -33,7 +33,9 @@ const (
 	wdtSysResetLen    uint32 = 3 << 15 // 400 ns
 	wdtProCPUResetBit uint32 = 1 << 13
 
-	// Prescaler divides 40 MHz XTAL by 20,000 -> 2,000 Hz (0.5 ms per tick).
+	// wdtPrescale40MHz divides a 40 MHz clock by 20,000 -> 2,000 Hz
+	// (0.5 ms per tick) on the C3/S31; the S3 divides its 80 MHz APB clock
+	// by 40,000 for the same tick.
 	wdtPrescale40MHz uint32 = 20_000
 	wdtTicksPerMs    uint32 = 2
 	wdtDivCntRstBit  uint32 = 1 << 0
