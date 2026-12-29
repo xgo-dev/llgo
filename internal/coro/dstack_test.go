@@ -7,6 +7,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -114,19 +115,19 @@ func TestCoroDStackLoweringAndGates(t *testing.T) {
 			case goir.OpHeapAlloc:
 				heapAllocs++
 			case goir.OpSliceMake:
-				if v.NumArgs() == 3 && v.HasFlag(goir.FlagCrossSuspend) {
+				if v.NumArgs() == 3 && v.HasFlag(goir.FlagDStackSlot) && !v.HasFlag(goir.FlagCrossSuspend) {
 					slices3++
 				}
 			case goir.OpMakeIface:
-				if v.NumArgs() == 2 && v.HasFlag(goir.FlagCrossSuspend) {
+				if v.NumArgs() == 2 && v.HasFlag(goir.FlagDStackSlot) && !v.HasFlag(goir.FlagCrossSuspend) {
 					ifaces2++
 				}
 			case goir.OpMakeClosure:
-				if v.NumArgs() == 2 && v.HasFlag(goir.FlagCrossSuspend) {
+				if v.NumArgs() == 2 && v.HasFlag(goir.FlagDStackSlot) && !v.HasFlag(goir.FlagCrossSuspend) {
 					closures2++
 				}
 			case goir.OpConvert:
-				if v.NumArgs() == 2 && v.HasFlag(goir.FlagCrossSuspend) {
+				if v.NumArgs() == 2 && v.HasFlag(goir.FlagDStackSlot) && !v.HasFlag(goir.FlagCrossSuspend) {
 					convs2++
 				}
 			}
@@ -175,5 +176,237 @@ func TestCoroDStackLoweringAndGates(t *testing.T) {
 	}
 	if disMeta, ok := outDis.CoroFrameMeta("example.com/corods.WithDStack"); ok && disMeta.HasDStackAnchor {
 		t.Fatalf("DisableDStack must not set HasDStackAnchor")
+	}
+}
+
+func TestCoroDStackUnpackedCrossSuspendClosureKeepsCaptures(t *testing.T) {
+	p := goir.NewPackage("example.com/coroclo", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	u8 := p.AddBasicType(goir.TypeUint8)
+	arr504 := p.AddArrayType(u8, 504)
+	ptr504 := p.AddPointerType(arr504)
+
+	voidSig := p.AddFuncType(nil, nil, directive.CallConvGo, false)
+	p.NewFunc("example.com/coroclo.Yield", voidSig)
+	symYield := p.AddSymbol("example.com/coroclo.Yield")
+
+	cloSig := p.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	p.NewFunc("example.com/coroclo.CloBody", cloSig)
+	symClo := p.AddSymbol("example.com/coroclo.CloBody")
+
+	fnSig := p.AddFuncType([]goir.TypeID{i64, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	// (1) OverflowClosure: 504B dstack alloc leaves only 8B, so 24B OpMakeClosure(i64, i64)
+	// cannot fit in the 512B dstack frame and MUST NOT get FlagDStackSlot or a trailing slot arg.
+	fbOver := p.NewFuncBuilder("example.com/coroclo.OverflowClosure", fnSig)
+	bo := fbOver.NewBlock()
+	c0 := bo.AddConstInt(i64, 0)
+	buf, m1 := bo.AddMemOp(goir.OpHeapAlloc, fbOver.InitMem(), 0, 0, arr504, []goir.TypeID{ptr504})
+	buf[0].Arg(0).SetFlags(goir.FlagNoScan | goir.FlagCrossSuspend)
+	cloO, m2 := bo.AddMemOp(goir.OpMakeClosure, m1.ID(), 0, symClo, 0, []goir.TypeID{cloSig}, fbOver.Param(0), fbOver.Param(1))
+	cloO[0].Arg(0).SetFlags(goir.FlagNoScan | goir.FlagCrossSuspend)
+	_, m3 := bo.AddCall(m2.ID(), symYield, nil)
+	bIdx := bo.AddOp(goir.OpIndexAddr, p.AddPointerType(u8), 0, 0, 0, 0, buf[0].ID(), c0.ID())
+	_, m4 := bo.AddMemOp(goir.OpLoad, m3.ID(), 0, 0, 0, []goir.TypeID{u8}, bIdx.ID())
+	resO, _ := bo.AddMemOp(goir.OpCallIndirect, m4.ID(), 0, 0, 0, []goir.TypeID{i64}, cloO[0].ID(), fbOver.Param(0))
+	bo.Set(goir.Ret(resO[0].ID()))
+	_ = p.AddFunc(fbOver)
+
+	// (2) PackedClosure: 24B OpMakeClosure(i64, i64) fits in dstack -> FlagDStackSlot + 3 args
+	// with trailing unsafe.Pointer slot.
+	fbPack := p.NewFuncBuilder("example.com/coroclo.PackedClosure", fnSig)
+	bp := fbPack.NewBlock()
+	cloP, pm1 := bp.AddMemOp(goir.OpMakeClosure, fbPack.InitMem(), 0, symClo, 0, []goir.TypeID{cloSig}, fbPack.Param(0), fbPack.Param(1))
+	cloP[0].Arg(0).SetFlags(goir.FlagNoScan | goir.FlagCrossSuspend)
+	_, pm2 := bp.AddCall(pm1.ID(), symYield, nil)
+	resP, _ := bp.AddMemOp(goir.OpCallIndirect, pm2.ID(), 0, 0, 0, []goir.TypeID{i64}, cloP[0].ID(), fbPack.Param(0))
+	bp.Set(goir.Ret(resP[0].ID()))
+	_ = p.AddFunc(fbPack)
+	p.Freeze()
+
+	var salt [32]byte
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+		{
+			PkgPath: "example.com/coroclo",
+			Funcs: []goir.FuncSummary{
+				{Sym: "example.com/coroclo.Yield", LocalSuspend: true},
+				{Sym: "example.com/coroclo.CloBody"},
+				{Sym: "example.com/coroclo.OverflowClosure", DirectCalls: []string{"example.com/coroclo.Yield"}},
+				{Sym: "example.com/coroclo.PackedClosure", DirectCalls: []string{"example.com/coroclo.Yield"}},
+			},
+		},
+	}, salt)
+
+	out, err := coro.Lower(p, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil {
+		t.Fatalf("coro.Lower: %v", err)
+	}
+	if err := out.Verify(); err != nil {
+		t.Fatalf("out.Verify: %v", err)
+	}
+
+	checkClosure := func(fn goir.Func, wantPacked bool) {
+		t.Helper()
+		found := 0
+		for bi := range fn.NumBlocks() {
+			b := fn.Block(ssa.BlockID(bi))
+			for vi := range b.NumValues() {
+				v := fn.Value(b.ValueID(vi))
+				if v.Op() != goir.OpMakeClosure {
+					continue
+				}
+				found++
+				if wantPacked {
+					if !v.HasFlag(goir.FlagDStackSlot) || v.NumArgs() != 3 || v.Arg(2).Type().Kind() != goir.TypeUnsafePtr {
+						t.Fatalf("%s: expected packed FlagDStackSlot OpMakeClosure with 3 args (trailing unsafe.Pointer), got flags=%#x args=%d last=%s",
+							fn.Sym(), v.Flags(), v.NumArgs(), v.Arg(v.NumArgs()-1).Type())
+					}
+				} else {
+					if v.HasFlag(goir.FlagDStackSlot) || v.NumArgs() != 2 {
+						t.Fatalf("%s: unpacked OpMakeClosure must not set FlagDStackSlot and must keep 2 args, got flags=%#x args=%d",
+							fn.Sym(), v.Flags(), v.NumArgs())
+					}
+				}
+			}
+		}
+		if found != 1 {
+			t.Fatalf("%s: found %d OpMakeClosure, want 1", fn.Sym(), found)
+		}
+	}
+
+	checkClosure(out.Func("example.com/coroclo.OverflowClosure"), false)
+	checkClosure(out.Func("example.com/coroclo.PackedClosure"), true)
+
+	outDis, err := coro.Lower(p, facts, coro.Options{Mode: coro.ModeStackless, DisableDStack: true})
+	if err != nil {
+		t.Fatalf("coro.Lower(DisableDStack): %v", err)
+	}
+	if err := outDis.Verify(); err != nil {
+		t.Fatalf("outDis.Verify: %v", err)
+	}
+	checkClosure(outDis.Func("example.com/coroclo.OverflowClosure"), false)
+	checkClosure(outDis.Func("example.com/coroclo.PackedClosure"), false)
+}
+
+func TestCoroDStackBitmapClearedAfterLastUse(t *testing.T) {
+	p := goir.NewPackage("example.com/corobm", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	ptrI64 := p.AddPointerType(i64)
+	arr2Ptr := p.AddArrayType(ptrI64, 2)
+	ptrArr2 := p.AddPointerType(arr2Ptr)
+	slicePtr := p.AddSliceType(ptrI64)
+	ifaceT := p.AddInterfaceType("any", nil)
+	uptrT := p.AddBasicType(goir.TypeUnsafePtr)
+
+	voidSig := p.AddFuncType(nil, nil, directive.CallConvGo, false)
+	p.NewFunc("example.com/corobm.Yield", voidSig)
+	symYield := p.AddSymbol("example.com/corobm.Yield")
+
+	aliasSig := p.AddFuncType([]goir.TypeID{slicePtr}, []goir.TypeID{slicePtr}, directive.CallConvGo, false)
+	p.NewFunc("example.com/corobm.Alias", aliasSig)
+	symAlias := p.AddSymbol("example.com/corobm.Alias")
+
+	// (1) DeadAfterUse: s ([2]*int64) -> Alias(s[:]) -> h (any) -> Yield #1 -> use(h) -> Yield #2.
+	// Bitmap must stay live across Yield #1 and be cleared to 0 before Yield #2.
+	fnSig := p.AddFuncType([]goir.TypeID{ptrI64}, nil, directive.CallConvGo, false)
+	fb1 := p.NewFuncBuilder("example.com/corobm.DeadAfterUse", fnSig)
+	b1 := fb1.NewBlock()
+	c0 := b1.AddConstInt(i64, 0)
+	c2 := b1.AddConstInt(i64, 2)
+	sArr, m1 := b1.AddMemOp(goir.OpHeapAlloc, fb1.InitMem(), 0, 0, arr2Ptr, []goir.TypeID{ptrArr2})
+	sArr[0].Arg(0).SetFlags(goir.FlagCrossSuspend)
+	sIdx := b1.AddOp(goir.OpIndexAddr, p.AddPointerType(ptrI64), 0, 0, 0, 0, sArr[0].ID(), c0.ID())
+	_, m2 := b1.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, sIdx.ID(), fb1.Param(0))
+	sl, m3 := b1.AddMemOp(goir.OpSliceMake, m2.ID(), 0, 0, slicePtr, []goir.TypeID{slicePtr}, sArr[0].ID(), c2.ID(), c2.ID())
+	al, m4 := b1.AddCall(m3.ID(), symAlias, []goir.TypeID{slicePtr}, sl[0].ID())
+	h, m5 := b1.AddMemOp(goir.OpMakeIface, m4.ID(), 0, 0, slicePtr, []goir.TypeID{ifaceT}, al[0].ID())
+	h[0].Arg(0).SetFlags(goir.FlagCrossSuspend)
+	_, m6 := b1.AddCall(m5.ID(), symYield, nil)
+	_, m7 := b1.AddMemOp(goir.OpIfaceData, m6.ID(), 0, 0, 0, []goir.TypeID{uptrT}, h[0].ID())
+	_, _ = b1.AddCall(m7.ID(), symYield, nil)
+	b1.Set(goir.Ret())
+	_ = p.AddFunc(fb1)
+
+	// (2) AlwaysLive: s stays live across every Yield -> zero dynamic bitmap stores.
+	fb2 := p.NewFuncBuilder("example.com/corobm.AlwaysLive", fnSig)
+	b2 := fb2.NewBlock()
+	c0b := b2.AddConstInt(i64, 0)
+	s2, bm1 := b2.AddMemOp(goir.OpHeapAlloc, fb2.InitMem(), 0, 0, arr2Ptr, []goir.TypeID{ptrArr2})
+	s2[0].Arg(0).SetFlags(goir.FlagCrossSuspend)
+	idx2 := b2.AddOp(goir.OpIndexAddr, p.AddPointerType(ptrI64), 0, 0, 0, 0, s2[0].ID(), c0b.ID())
+	_, bm2 := b2.AddMemOp(goir.OpStore, bm1.ID(), 0, 0, 0, nil, idx2.ID(), fb2.Param(0))
+	_, bm3 := b2.AddCall(bm2.ID(), symYield, nil)
+	_, _ = b2.AddMemOp(goir.OpLoad, bm3.ID(), 0, 0, 0, []goir.TypeID{ptrI64}, idx2.ID())
+	b2.Set(goir.Ret())
+	_ = p.AddFunc(fb2)
+	p.Freeze()
+
+	var salt [32]byte
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+		{
+			PkgPath: "example.com/corobm",
+			Funcs: []goir.FuncSummary{
+				{Sym: "example.com/corobm.Yield", LocalSuspend: true},
+				{
+					Sym: "example.com/corobm.Alias",
+					Escape: goir.LocalEscape{
+						NoEscapeParamMask: 1,
+						RetAliasParamMask: 1,
+					},
+				},
+				{Sym: "example.com/corobm.DeadAfterUse", DirectCalls: []string{"example.com/corobm.Alias", "example.com/corobm.Yield"}},
+				{Sym: "example.com/corobm.AlwaysLive", DirectCalls: []string{"example.com/corobm.Yield"}},
+			},
+		},
+	}, salt)
+
+	out, err := coro.Lower(p, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil {
+		t.Fatalf("coro.Lower: %v", err)
+	}
+	if err := out.Verify(); err != nil {
+		t.Fatalf("out.Verify: %v", err)
+	}
+
+	countBitmapZeroStores := func(fn goir.Func) int {
+		n := 0
+		for bi := range fn.NumBlocks() {
+			b := fn.Block(ssa.BlockID(bi))
+			for vi := range b.NumValues() {
+				v := fn.Value(b.ValueID(vi))
+				if v.Op() != goir.OpStore || v.NumArgs() != 2 {
+					continue
+				}
+				val := v.Arg(1)
+				if val.Op() != goir.OpConstInt || val.AuxInt() != 0 || val.Type().Kind() != goir.TypeUint64 {
+					continue
+				}
+				dst := v.Arg(0)
+				if dst.Op() == goir.OpConvert && dst.NumArgs() == 1 {
+					dst = dst.Arg(0)
+				}
+				if dst.Op() == goir.OpPtrAdd && dst.NumArgs() == 2 &&
+					dst.Arg(1).Op() == goir.OpConstInt && dst.Arg(1).AuxInt() == gc.DStackFrameBitmapOffset {
+					n++
+				}
+			}
+		}
+		return n
+	}
+
+	deadZeroStores := countBitmapZeroStores(out.Func("example.com/corobm.DeadAfterUse"))
+	if rfn := out.Func("example.com/corobm.DeadAfterUse$resume"); rfn.Valid() {
+		deadZeroStores += countBitmapZeroStores(rfn)
+	}
+	if deadZeroStores == 0 {
+		t.Fatalf("DeadAfterUse must clear dstackFrame.bitmap to 0 before the post-last-use Yield safepoint")
+	}
+
+	liveZeroStores := countBitmapZeroStores(out.Func("example.com/corobm.AlwaysLive"))
+	if rfn := out.Func("example.com/corobm.AlwaysLive$resume"); rfn.Valid() {
+		liveZeroStores += countBitmapZeroStores(rfn)
+	}
+	if liveZeroStores != 0 {
+		t.Fatalf("AlwaysLive emitted %d bitmap clear stores, want 0", liveZeroStores)
 	}
 }

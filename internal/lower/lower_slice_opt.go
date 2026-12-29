@@ -303,7 +303,7 @@ func (fl *funcLowerer) lowerFusedAppendMake(v, mk goir.Value) error {
 // string literals or a 64B stack tmpBuf fast path with heap fallback for
 // dynamic lengths), keeping lower_arith.go untouched.
 func (fl *funcLowerer) tryLowerStackConvert(v goir.Value) bool {
-	useDStack := v.HasFlag(goir.FlagCrossSuspend) && v.NumArgs() == 2
+	useDStack := v.HasFlag(goir.FlagDStackSlot) && v.NumArgs() == 2
 	if (!v.HasFlag(goir.FlagStackBuf) && !useDStack) || v.NumArgs() < 1 {
 		return false
 	}

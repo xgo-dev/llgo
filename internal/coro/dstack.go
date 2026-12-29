@@ -45,6 +45,7 @@ type dstackItem struct {
 	kind     dstackItemKind
 	slotOff  int64
 	slotSize int64
+	itemMask uint64      // bits in frame bitmap belonging to this item
 	ptrTID   goir.TypeID // *elemT for OpHeapAlloc
 	lenArg   ssa.ValueID // OpSliceMake len arg
 	capArg   ssa.ValueID // OpSliceMake cap arg
@@ -142,7 +143,7 @@ func collectDStackItems(
 		for vi := range b.NumValues() {
 			vid := b.ValueID(vi)
 			v := fn.Value(vid)
-			if !v.HasFlag(goir.FlagCrossSuspend) {
+			if !v.HasFlag(goir.FlagCrossSuspend) || v.HasFlag(goir.FlagDStackSlot) {
 				continue
 			}
 			switch v.Op() {
@@ -167,7 +168,7 @@ func collectDStackItems(
 					ptrTID = h.ptrTo(elemT.ID())
 				}
 				itemByVal[vid] = len(items)
-				items = append(items, dstackItem{vid: vid, kind: dstackItemAlloc, slotOff: off, slotSize: elemT.Size(), ptrTID: ptrTID})
+				items = append(items, dstackItem{vid: vid, kind: dstackItemAlloc, slotOff: off, slotSize: elemT.Size(), itemMask: bm &^ bitmap, ptrTID: ptrTID})
 				payOff, bitmap = off+elemT.Size(), bm
 
 			case goir.OpSliceMake:
@@ -220,7 +221,7 @@ func collectDStackItems(
 					continue
 				}
 				itemByVal[vid] = len(items)
-				items = append(items, dstackItem{vid: vid, kind: dstackItemSlice, slotOff: off, slotSize: backingSz, lenArg: lenArg, capArg: capArg})
+				items = append(items, dstackItem{vid: vid, kind: dstackItemSlice, slotOff: off, slotSize: backingSz, itemMask: bm &^ bitmap, lenArg: lenArg, capArg: capArg})
 				payOff, bitmap = off+backingSz, bm
 
 			case goir.OpMakeIface:
@@ -244,7 +245,7 @@ func collectDStackItems(
 					continue
 				}
 				itemByVal[vid] = len(items)
-				items = append(items, dstackItem{vid: vid, kind: dstackItemIface, slotOff: off, slotSize: srcT.Size()})
+				items = append(items, dstackItem{vid: vid, kind: dstackItemIface, slotOff: off, slotSize: srcT.Size(), itemMask: bm &^ bitmap})
 				payOff, bitmap = off+srcT.Size(), bm
 
 			case goir.OpMakeClosure:
@@ -278,7 +279,7 @@ func collectDStackItems(
 					continue
 				}
 				itemByVal[vid] = len(items)
-				items = append(items, dstackItem{vid: vid, kind: dstackItemClosure, slotOff: off, slotSize: totalSz})
+				items = append(items, dstackItem{vid: vid, kind: dstackItemClosure, slotOff: off, slotSize: totalSz, itemMask: bm &^ bitmap})
 				payOff, bitmap = off+totalSz, bm
 
 			case goir.OpConvert:
@@ -344,11 +345,16 @@ func lowerDStackForFunc(
 	}
 
 	inCycle := computeCycleBlocks(fn, rpo)
+	bmPlan := planDStackBitmaps(work, fn, rpo, items, itemByVal, bitmap, facts)
 	rw := newCoroCFGRewriter(work, fn, rpo)
 	fb := rw.fb()
 	symPush := h.internSym(SymRuntimeDStackPush)
 	symPop := h.internSym(SymRuntimeDStackPop)
 	u64TID := h.findOrAddBasic(goir.TypeUint64)
+	var u64PtrTID goir.TypeID
+	if len(bmPlan.storeBefore) > 0 {
+		u64PtrTID = h.ptrTo(u64TID)
+	}
 	var dsFrame ssa.ValueID
 
 	copyDebug := func(dst, src goir.Value) {
@@ -369,7 +375,7 @@ func lowerDStackForFunc(
 		nb := fb.Block(nbid)
 		if obid == 0 {
 			szC := nb.AddConstInt(h.uintptrTID, payAligned)
-			bmC := nb.AddConstInt(u64TID, int64(bitmap))
+			bmC := nb.AddConstInt(u64TID, int64(bmPlan.initBitmap))
 			res, mNext := nb.AddCall(curMem, symPush, []goir.TypeID{h.uptrTID}, szC.ID(), bmC.ID())
 			// Store the unmanaged dstack frame handle as non-GC uintptr so
 			// spilling it across suspend sites adds zero GC pointer slots.
@@ -390,6 +396,16 @@ func lowerDStackForFunc(
 					curMem = mapped
 				}
 				continue
+			}
+
+			if newBM, upd := bmPlan.storeBefore[ovid]; upd {
+				dsBase := nb.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, dsFrame)
+				bmOffC := nb.AddConstInt(h.uintptrTID, gc.DStackFrameBitmapOffset)
+				bmRawPtr := nb.AddOp(goir.OpPtrAdd, h.uptrTID, ssa.NoValue, 0, 0, 0, dsBase.ID(), bmOffC.ID())
+				bmPtr := nb.AddOp(goir.OpConvert, u64PtrTID, ssa.NoValue, 0, 0, u64PtrTID, bmRawPtr.ID())
+				bmVal := nb.AddConstInt(u64TID, int64(newBM))
+				_, mSt := nb.AddMemOp(goir.OpStore, curMem, 0, 0, 0, nil, bmPtr.ID(), bmVal.ID())
+				curMem = mSt.ID()
 			}
 
 			if idx, packed := itemByVal[ovid]; packed {
@@ -432,7 +448,7 @@ func lowerDStackForFunc(
 						return fn, false, err
 					}
 					nv := nb.AddOp(goir.OpSliceMake, ov.TypeID(), memIn, ov.AuxInt(), ov.AuxSym(), ov.AuxType(), rawPtr.ID(), mLen, mCap)
-					nv.SetFlags(ov.Flags() | goir.FlagCrossSuspend)
+					nv.SetFlags((ov.Flags() &^ goir.FlagCrossSuspend) | goir.FlagDStackSlot)
 					copyDebug(nv, ov)
 					rw.mapVal(ovid, nv.ID())
 					if ov.IsMemory() {
@@ -446,7 +462,7 @@ func lowerDStackForFunc(
 						return fn, false, err
 					}
 					nv := nb.AddOp(op, ov.TypeID(), memIn, ov.AuxInt(), ov.AuxSym(), ov.AuxType(), mSrc, rawPtr.ID())
-					nv.SetFlags(ov.Flags() | goir.FlagCrossSuspend)
+					nv.SetFlags((ov.Flags() &^ goir.FlagCrossSuspend) | goir.FlagDStackSlot)
 					copyDebug(nv, ov)
 					rw.mapVal(ovid, nv.ID())
 					if ov.IsMemory() {
@@ -465,7 +481,7 @@ func lowerDStackForFunc(
 					}
 					args[ov.NumArgs()] = rawPtr.ID()
 					nv := nb.AddOp(goir.OpMakeClosure, ov.TypeID(), memIn, ov.AuxInt(), ov.AuxSym(), ov.AuxType(), args...)
-					nv.SetFlags(ov.Flags() | goir.FlagCrossSuspend)
+					nv.SetFlags((ov.Flags() &^ goir.FlagCrossSuspend) | goir.FlagDStackSlot)
 					copyDebug(nv, ov)
 					rw.mapVal(ovid, nv.ID())
 					if ov.IsMemory() {
