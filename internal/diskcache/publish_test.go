@@ -508,3 +508,90 @@ func TestDiskCacheHighConcurrencySameKeyStress(t *testing.T) {
 	assertNoPublishTempFiles(t, filepath.Join(dir, "tmp"))
 	assertNoPublishTempFiles(t, pubDir)
 }
+
+func TestDiskCacheSkipsRedundantRenamesAndHandlesNoReplaceRace(t *testing.T) {
+	t.Run("skips_redundant_renames_for_existing_payload_and_action", func(t *testing.T) {
+		installRetryTestHooks(t)
+		dir := filepath.Join(t.TempDir(), "cache")
+		dc, err := OpenDiskCache(dir, DiskCacheOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := sha256.Sum256([]byte("skip-redundant-rename"))
+		payload := []byte("immutable-payload-bytes")
+		ref, err := dc.PutBytes(key, payload)
+		if err != nil {
+			t.Fatalf("initial PutBytes: %v", err)
+		}
+
+		var renameCalls int
+		renameFileFn = func(src, dst string) error {
+			renameCalls++
+			t.Errorf("unexpected rename %q -> %q for already-published entry", src, dst)
+			return os.Rename(src, dst)
+		}
+
+		ref2, err := dc.PutBytes(key, payload)
+		if err != nil {
+			t.Fatalf("second PutBytes: %v", err)
+		}
+		if ref2 != ref {
+			t.Fatalf("second PutBytes ref = %+v, want %+v", ref2, ref)
+		}
+		if _, err := dc.Alias(key, ref); err != nil {
+			t.Fatalf("duplicate Alias: %v", err)
+		}
+		if renameCalls != 0 {
+			t.Fatalf("expected 0 redundant renames, got %d", renameCalls)
+		}
+		assertNoPublishTempFiles(t, filepath.Dir(dc.actionPath(key)))
+		assertNoPublishTempFiles(t, filepath.Join(dir, "tmp"))
+	})
+
+	t.Run("simultaneous_first_publish_err_exist_and_corrupt_repair", func(t *testing.T) {
+		installRetryTestHooks(t)
+		dir := filepath.Join(t.TempDir(), "cache")
+		dc, err := OpenDiskCache(dir, DiskCacheOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := sha256.Sum256([]byte("first-publish-race"))
+		payload := []byte("racing-first-publish-payload")
+
+		// Simulate a concurrent winner creating dPath right as our no-replace
+		// rename runs, causing MoveFileW to return os.ErrExist without locking dPath.
+		var dataRenames int
+		renameFileFn = func(src, dst string) error {
+			if strings.HasSuffix(dst, "-d") {
+				dataRenames++
+				if err := os.WriteFile(dst, payload, 0o644); err != nil {
+					return err
+				}
+				return &os.LinkError{Op: "rename", Old: src, New: dst, Err: os.ErrExist}
+			}
+			return os.Rename(src, dst)
+		}
+
+		ref, err := dc.PutBytes(key, payload)
+		if err != nil {
+			t.Fatalf("PutBytes under ErrExist race: %v", err)
+		}
+		if dataRenames != 1 {
+			t.Fatalf("expected 1 no-replace payload rename attempt, got %d", dataRenames)
+		}
+		assertNoPublishTempFiles(t, filepath.Join(dir, "tmp"))
+
+		// Corrupt existing payload with wrong size; PutBytes must replace and repair it.
+		renameFileFn = nil
+		if err := os.WriteFile(ref.Path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dc.PutBytes(key, payload); err != nil {
+			t.Fatalf("PutBytes corrupt payload repair: %v", err)
+		}
+		got, err := os.ReadFile(ref.Path)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("repaired payload = (%q, %v), want %q", got, err, payload)
+		}
+	})
+}

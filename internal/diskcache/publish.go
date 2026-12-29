@@ -34,12 +34,26 @@ const (
 
 // Package-level hooks for deterministic tests across all platforms.
 var (
-	renameFileFn         = os.Rename
+	renameFileFn         func(oldpath, newpath string) error
 	readFileFn           = os.ReadFile
 	lstatFn              = os.Lstat
 	transientAccessErrFn func(error) bool
 	retrySleepFn         = time.Sleep
 )
+
+func callRenameReplace(src, dst string) error {
+	if renameFileFn != nil {
+		return renameFileFn(src, dst)
+	}
+	return os.Rename(src, dst)
+}
+
+func callRenameNoReplace(src, dst string) error {
+	if renameFileFn != nil {
+		return renameFileFn(src, dst)
+	}
+	return platformRenameNoReplace(src, dst)
+}
 
 func isTransientAccessErr(err error) bool {
 	if transientAccessErrFn != nil {
@@ -55,8 +69,8 @@ func nextRetryDelay(delay time.Duration) (sleep, next time.Duration) {
 	return sleep, next
 }
 
-func renameWithRetry(src, dst string) error {
-	err := renameFileFn(src, dst)
+func renameWithRetryFn(src, dst string, fn func(string, string) error) error {
+	err := fn(src, dst)
 	if err == nil || !isTransientAccessErr(err) {
 		return err
 	}
@@ -65,7 +79,7 @@ func renameWithRetry(src, dst string) error {
 		var sleep time.Duration
 		sleep, delay = nextRetryDelay(delay)
 		retrySleepFn(sleep)
-		err = renameFileFn(src, dst)
+		err = fn(src, dst)
 		if err == nil || !isTransientAccessErr(err) {
 			return err
 		}

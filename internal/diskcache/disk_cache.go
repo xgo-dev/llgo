@@ -243,21 +243,36 @@ func parseActionRecord(raw []byte) (actionRecord, bool) {
 	return rec, true
 }
 
-func (c *DiskCache) readAction(actionID [32]byte) (actionRecord, bool) {
+func (c *DiskCache) readActionWithInfo(actionID [32]byte) (actionRecord, os.FileInfo, bool) {
 	aPath := c.actionPath(actionID)
 	info, err := lstatResilient(aPath)
 	if err != nil || !info.Mode().IsRegular() {
-		return actionRecord{}, false
+		return actionRecord{}, nil, false
 	}
 	raw, err := readFileResilient(aPath)
 	if err != nil {
-		return actionRecord{}, false
+		return actionRecord{}, nil, false
 	}
-	return parseActionRecord(raw)
+	rec, ok := parseActionRecord(raw)
+	if !ok {
+		return actionRecord{}, nil, false
+	}
+	return rec, info, true
+}
+
+func (c *DiskCache) readAction(actionID [32]byte) (actionRecord, bool) {
+	rec, _, ok := c.readActionWithInfo(actionID)
+	return rec, ok
 }
 
 func (c *DiskCache) publishActionEntry(actionID, outputID [32]byte, size int64, now time.Time) error {
 	aPath := c.actionPath(actionID)
+	if !c.customNow {
+		if existing, aInfo, ok := c.readActionWithInfo(actionID); ok && existing.outputID == outputID && existing.size == size {
+			c.markUsed(aPath, aInfo)
+			return nil
+		}
+	}
 	entry := formatActionRecord(outputID, size, now.UnixNano())
 	return publishReader(aPath, bytes.NewReader(entry), cacheFilePerm, func(string) bool {
 		existing, ok := c.readAction(actionID)
@@ -269,13 +284,13 @@ func (c *DiskCache) markUsed(path string, info os.FileInfo) {
 	now := c.now()
 	if info == nil {
 		var err error
-		info, err = os.Lstat(path)
+		info, err = lstatResilient(path)
 		if err != nil {
 			return
 		}
 	}
 	if now.Sub(info.ModTime()) >= c.mtimeInterval {
-		_ = os.Chtimes(path, now, now)
+		_ = touchFileTime(path, now)
 	}
 }
 
@@ -370,7 +385,7 @@ func (c *DiskCache) Alias(dstActionID [32]byte, ref ArtifactRef) (ArtifactRef, e
 	}
 	now := c.now()
 	if c.customNow {
-		_ = os.Chtimes(dPath, now, now)
+		_ = touchFileTime(dPath, now)
 	} else {
 		c.markUsed(dPath, dInfo)
 	}
@@ -379,7 +394,7 @@ func (c *DiskCache) Alias(dstActionID [32]byte, ref ArtifactRef) (ArtifactRef, e
 		return ArtifactRef{}, fmt.Errorf("diskcache: publish alias action entry %q: %w", aPath, err)
 	}
 	if c.customNow {
-		_ = os.Chtimes(aPath, now, now)
+		_ = touchFileTime(aPath, now)
 	}
 	return ArtifactRef{
 		Path:   dPath,
@@ -468,41 +483,72 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 	}
 
 	// Step 1: Atomically publish immutable payload `<OutputID>-d`.
+	// Avoid overwriting an already-valid content-addressed payload so
+	// concurrent readers (including external linkers on Windows) never hit
+	// ERROR_SHARING_VIOLATION from MoveFileExW replace locking.
 	dPath := c.dataPath(outputID)
 	dShard := filepath.Dir(dPath)
-	if !c.shardCreated[outputID[0]].Load() {
-		if err := os.MkdirAll(dShard, 0o700); err != nil {
-			return ArtifactRef{}, fmt.Errorf("diskcache: create data shard dir: %w", err)
+	now := c.now()
+	if existingInfo, serr := lstatResilient(dPath); serr == nil && existingInfo.Mode().IsRegular() && existingInfo.Size() == size {
+		if c.customNow {
+			_ = touchFileTime(dPath, now)
+		} else {
+			c.markUsed(dPath, existingInfo)
 		}
-		c.shardCreated[outputID[0]].Store(true)
-	}
-	err = renameAtomic(tmpPath, dPath)
-	if err != nil && errors.Is(err, os.ErrNotExist) {
-		c.shardCreated[outputID[0]].Store(false)
-		if mkErr := os.MkdirAll(dShard, 0o700); mkErr != nil {
-			return ArtifactRef{}, fmt.Errorf("diskcache: create data shard dir: %w", mkErr)
+	} else {
+		if !c.shardCreated[outputID[0]].Load() {
+			if err := os.MkdirAll(dShard, 0o700); err != nil {
+				return ArtifactRef{}, fmt.Errorf("diskcache: create data shard dir: %w", err)
+			}
+			c.shardCreated[outputID[0]].Store(true)
 		}
-		c.shardCreated[outputID[0]].Store(true)
-		err = renameAtomic(tmpPath, dPath)
-	}
-	if err != nil {
-		if isTextFileBusy(err) {
-			if info, serr := lstatResilient(dPath); serr == nil && info.Mode().IsRegular() && info.Size() == size {
-				// Already-present identical executable payload; clean hit.
+		renameFn := renameIfAbsent
+		if serr == nil {
+			renameFn = renameAtomic
+		}
+		err = renameFn(tmpPath, dPath)
+		if err != nil && errors.Is(err, os.ErrNotExist) {
+			c.shardCreated[outputID[0]].Store(false)
+			if mkErr := os.MkdirAll(dShard, 0o700); mkErr != nil {
+				return ArtifactRef{}, fmt.Errorf("diskcache: create data shard dir: %w", mkErr)
+			}
+			c.shardCreated[outputID[0]].Store(true)
+			err = renameFn(tmpPath, dPath)
+		}
+		if err != nil {
+			if isTextFileBusy(err) {
+				if info, lerr := lstatResilient(dPath); lerr == nil && info.Mode().IsRegular() && info.Size() == size {
+					// Already-present identical executable payload; clean hit.
+				} else {
+					return ArtifactRef{}, fmt.Errorf("diskcache: publish payload %q: %w", dPath, err)
+				}
+			} else if info, lerr := lstatResilient(dPath); lerr == nil && info.Mode().IsRegular() && info.Size() == size {
+				// Concurrent publisher already placed the immutable identical payload.
+				if c.customNow {
+					_ = touchFileTime(dPath, now)
+				} else {
+					c.markUsed(dPath, info)
+				}
+			} else if errors.Is(err, os.ErrExist) {
+				// Destination appeared mid-race with wrong size or non-regular mode; repair it.
+				if repErr := renameAtomic(tmpPath, dPath); repErr != nil {
+					if info, lerr := lstatResilient(dPath); lerr == nil && info.Mode().IsRegular() && info.Size() == size {
+						// Replaced concurrently with valid payload.
+					} else {
+						return ArtifactRef{}, fmt.Errorf("diskcache: publish payload %q: %w", dPath, repErr)
+					}
+				} else {
+					cleanupTmp = false
+				}
 			} else {
 				return ArtifactRef{}, fmt.Errorf("diskcache: publish payload %q: %w", dPath, err)
 			}
-		} else if info, serr := lstatResilient(dPath); serr == nil && info.Mode().IsRegular() && info.Size() == size {
-			// Concurrent publisher already placed the immutable identical payload.
 		} else {
-			return ArtifactRef{}, fmt.Errorf("diskcache: publish payload %q: %w", dPath, err)
+			cleanupTmp = false
 		}
-	} else {
-		cleanupTmp = false
-	}
-	now := c.now()
-	if c.customNow {
-		_ = os.Chtimes(dPath, now, now)
+		if c.customNow {
+			_ = touchFileTime(dPath, now)
+		}
 	}
 
 	// Step 2: Atomically publish mutable action index `<ActionID>-a`.
@@ -511,7 +557,7 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 		return ArtifactRef{}, fmt.Errorf("diskcache: publish action entry %q: %w", aPath, err)
 	}
 	if c.customNow {
-		_ = os.Chtimes(aPath, now, now)
+		_ = touchFileTime(aPath, now)
 	}
 
 	return ArtifactRef{
