@@ -196,7 +196,9 @@ func computeFuncFeatures(rec *funcData) FuncFeatures {
 		case OpDeferRun:
 			mask |= FeatHasDefer | FeatHasSuspendOp
 		case OpChanSend, OpChanRecv, OpChanSelect:
-			mask |= FeatHasSuspendOp
+			if vd.flags&FlagNonBlock == 0 {
+				mask |= FeatHasSuspendOp
+			}
 		case OpPreemptCheck:
 			if vd.flags&FlagNonBlock == 0 {
 				mask |= FeatHasSuspendOp

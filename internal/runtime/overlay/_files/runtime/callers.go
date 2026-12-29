@@ -478,6 +478,11 @@ func Callers(skip int, pc []uintptr) int {
 		skip = 0
 	}
 	activePanic := ehActivePanicPtr() != nil
+	if !activePanic {
+		if n, ok := rtCallersFastFP(skip, pc); ok {
+			return n
+		}
+	}
 	mp := gTLS.m
 	var smallPCs [rtSmallUnwindFrames]uintptr
 	var smallEntries [rtSmallUnwindFrames]uintptr
