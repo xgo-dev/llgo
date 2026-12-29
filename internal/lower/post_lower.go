@@ -98,3 +98,47 @@ func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, befor
 		fl.lirFn.SetValueArgs(checkID, recvRTTI, methPtr, methLen)
 	}
 }
+
+func isHugeLoopFreeInit(pkgPath string, fn goir.Func) bool {
+	if !fn.IsDefined() || !isLowerInitSym(pkgPath, fn.Sym()) || fn.NumValues() <= 1000 {
+		return false
+	}
+	return !goFuncHasLoop(fn)
+}
+
+func isLowerInitSym(pkgPath, sym string) bool {
+	if sym == pkgPath+".init" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {
+		return rest[0] == '#' || rest[0] == '.'
+	}
+	return false
+}
+
+func (fl *funcLowerer) coerceToWord(goVal goir.Value, lirVal ssa.ValueID) ssa.ValueID {
+	k := goVal.Type().Kind()
+	sw := intBitWidth(k, fl.tl.wordSize)
+	dw := fl.tl.wordSize * 8
+	if sw == dw {
+		return lirVal
+	}
+	if sw < dw {
+		if isSignedIntKind(k) {
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, fl.tl.wordT, 0, "", lirVal)
+		}
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.wordT, 0, "", lirVal)
+	}
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", lirVal)
+}
+
+func (fl *funcLowerer) coerceToI64(goVal goir.Value, lirVal ssa.ValueID, signed bool) ssa.ValueID {
+	sw := intBitWidth(goVal.Type().Kind(), fl.tl.wordSize)
+	if sw == 64 {
+		return lirVal
+	}
+	if signed {
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, fl.tl.i64T, 0, "", lirVal)
+	}
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.i64T, 0, "", lirVal)
+}

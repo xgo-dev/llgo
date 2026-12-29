@@ -127,14 +127,17 @@ type funcLowerer struct {
 	endPos         token.Pos // Closing brace position for normal OpDeferRun line attribution
 
 	// Control flow labels and break/continue targets.
-	cfStack      []cfTarget
-	labels       map[string]int
-	pendingLabel string
-	nextLitIdx   int
-	nextThunkIdx int
-	nextDeferIdx int
-	zeroCache    map[TypeID]int
-	err          error
+	cfStack         []cfTarget
+	labels          map[string]int
+	pendingLabel    string
+	nextLitIdx      int
+	nextThunkIdx    int
+	nextDeferIdx    int
+	zeroCache       map[TypeID]int
+	allowPkgVarRead bool
+	trackInitRefs   bool
+	initExtraRefs   []string
+	err             error
 }
 
 func (fl *funcLowerer) setErr(err error) {

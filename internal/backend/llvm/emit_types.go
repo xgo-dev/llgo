@@ -283,7 +283,7 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 		// Clang AArch64 and at -Os/-Oz on upstream LLVM) from outlining call
 		// sequences into frame-pointerless OUTLINED_FUNCTION_* stubs whose
 		// call sites drop !dbg line numbers and DW_TAG_inlined_subroutine ranges.
-		attrs = append(attrs, `"nooutline"`)
+		attrs = append(attrs, "nooutline")
 	}
 	if isDef && e.rt.cpu != "" && e.rt.cpu != "generic" {
 		attrs = append(attrs, fmt.Sprintf(`"target-cpu"="%s"`, escapeLLVMString(e.rt.cpu)))

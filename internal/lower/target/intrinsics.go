@@ -400,6 +400,9 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 		}
 		p := e.GetVal(v.ArgID(0))
 		res := e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicLoad, ty, ord, "", p)
+		if ty == e.I64T {
+			e.LIRFn.Value(res).AddFlags(lir.EncodeAlignFlag(8))
+		}
 		if isPtr && e.DataResultType != nil && e.RegisterGCRoot != nil {
 			resTypes := e.DataResultType(v)
 			if len(resTypes) == 1 && resTypes[0].HasPointers() {
@@ -415,7 +418,10 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 		}
 		p := e.GetVal(v.ArgID(0))
 		val := e.GetVal(v.ArgID(1))
-		_ = e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicStore, e.VoidT, ord, "", p, val)
+		st := e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicStore, e.VoidT, ord, "", p, val)
+		if e.LIRFn.Value(val).TypeID == e.I64T {
+			e.LIRFn.Value(st).AddFlags(lir.EncodeAlignFlag(8))
+		}
 		return true
 	}
 	emitCas := func() bool {
@@ -427,6 +433,9 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 		newV := e.GetVal(v.ArgID(2))
 		ord := lir.PackCmpXchgOrder(lir.OrderSeqCst, lir.OrderAcquire)
 		res := e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicCmpXchg, e.I1T, ord, "", p, oldV, newV)
+		if e.LIRFn.Value(oldV).TypeID == e.I64T {
+			e.LIRFn.Value(res).AddFlags(lir.EncodeAlignFlag(8))
+		}
 		e.Bind(v, res)
 		return true
 	}
@@ -438,6 +447,9 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 		delta := e.GetVal(v.ArgID(1))
 		packed := lir.PackAtomicRMW(lir.RMWAdd, lir.OrderSeqCst)
 		oldV := e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicRMW, ty, packed, "", p, delta)
+		if ty == e.I64T {
+			e.LIRFn.Value(oldV).AddFlags(lir.EncodeAlignFlag(8))
+		}
 		newV := e.LIRFn.AddValue(e.CurBlk, lir.OpIAdd, ty, 0, "", oldV, delta)
 		e.Bind(v, newV)
 		return true
@@ -450,6 +462,9 @@ func (e *Emitter) tryLowerRuntimeAtomicIntrinsic(v goir.Value, sym string) bool 
 		newV := e.GetVal(v.ArgID(1))
 		packed := lir.PackAtomicRMW(lir.RMWXchg, lir.OrderSeqCst)
 		oldV := e.LIRFn.AddValue(e.CurBlk, lir.OpAtomicRMW, ty, packed, "", p, newV)
+		if ty == e.I64T {
+			e.LIRFn.Value(oldV).AddFlags(lir.EncodeAlignFlag(8))
+		}
 		if isPtr && e.DataResultType != nil && e.RegisterGCRoot != nil {
 			resTypes := e.DataResultType(v)
 			if len(resTypes) == 1 && resTypes[0].HasPointers() {
