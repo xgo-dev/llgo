@@ -9,28 +9,15 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 )
 
-// isExportedMethodFuncSym reports whether sym is a defined concrete exported
-// Go method symbol `(<recv>).<ExportedName>` (excluding closures/thunks).
-func isExportedMethodFuncSym(sym string) bool {
-	if !strings.HasPrefix(sym, "(") {
-		return false
-	}
-	idx := strings.LastIndex(sym, ").")
-	if idx <= 1 || idx+2 >= len(sym) {
-		return false
-	}
-	mname := sym[idx+2:]
-	if mname == "" || strings.ContainsAny(mname, "$./()") {
-		return false
-	}
-	return token.IsExported(mname)
-}
-
 // isReflectCallableMethod reports whether fs is a concrete exported method that
 // dynamic reflection (Value.Method / MethodByName / Methods or Type.Method)
 // could invoke when a.allMTActivated is true.
 func (a *analyzeState) isReflectCallableMethod(fs *goir.FuncSummary) bool {
-	if fs == nil || fs.IsDecl || fs.NoInterface || !isExportedMethodFuncSym(fs.Sym) {
+	if fs == nil || fs.IsDecl || fs.NoInterface {
+		return false
+	}
+	_, mname, ok := parseDefinedMethodSym(fs.Sym)
+	if !ok || !token.IsExported(mname) {
 		return false
 	}
 	if !a.pf.closedTypeDomain || a.pf.caps.UsesDirectTypeLinks {

@@ -75,6 +75,8 @@ type analyzeState struct {
 	slotHead       int
 
 	sortedSlotTargets     map[string][]string
+	typeChildren          map[string][]string
+	methodEdgesByRecv     map[string][]goir.MethodTypeEdge
 	validImmutableGlobals map[string]goir.ImmutableGlobalBinding
 	trace                 *maySuspendTrace
 	attrTrace             *attrTraceSet
@@ -288,82 +290,92 @@ func isEntryRootFunc(pkgPath string, fs *goir.FuncSummary) bool {
 	return false
 }
 
-func (a *analyzeState) seedEntryPackage(entry *goir.RawSummary) {
-	a.markPkgReachable(entry.PkgPath)
-	explicit := 0
-	for i := range entry.Funcs {
-		fs := &entry.Funcs[i]
-		if fs.Sym == "" {
-			continue
-		}
-		if isEntryRootFunc(entry.PkgPath, fs) {
-			a.markFuncReachable(fs.Sym)
-			explicit++
-		}
-	}
-	if explicit == 0 {
-		// Synthetic/minimal entry summaries without explicit IsRoot or main
-		// symbols seed all non-init entry functions.
-		for i := range entry.Funcs {
-			fs := &entry.Funcs[i]
-			if fs.Sym == "" || isInitFuncSym(entry.PkgPath, fs.Sym) {
-				continue
-			}
-			a.markFuncReachable(fs.Sym)
-		}
-	}
-}
-
-func (a *analyzeState) seedRoots() {
+func (a *analyzeState) forEachEntryRoot(onPkg func(string), onFunc func(string)) (missingEntry bool) {
 	entryPath := a.opts.EntryID
 	if entryPath == "" {
 		if _, ok := a.pkgByPath["main"]; ok {
 			entryPath = "main"
 		}
 	}
-
+	visitEntry := func(entry *goir.RawSummary) {
+		if onPkg != nil {
+			onPkg(entry.PkgPath)
+		}
+		explicit := 0
+		for i := range entry.Funcs {
+			fs := &entry.Funcs[i]
+			if fs.Sym != "" && isEntryRootFunc(entry.PkgPath, fs) {
+				onFunc(fs.Sym)
+				explicit++
+			}
+		}
+		if explicit == 0 {
+			// Synthetic/minimal entry summaries without explicit IsRoot or main
+			// symbols seed all non-init entry functions.
+			for i := range entry.Funcs {
+				fs := &entry.Funcs[i]
+				if fs.Sym != "" && !isInitFuncSym(entry.PkgPath, fs.Sym) {
+					onFunc(fs.Sym)
+				}
+			}
+		}
+	}
 	if entryPath != "" {
 		if entry := a.pkgByPath[entryPath]; entry != nil {
-			a.seedEntryPackage(entry)
-		} else {
-			// The requested entry summary is missing (e.g. variant mismatch or
-			// incomplete input): fall back conservatively by retaining all packages,
-			// functions, initializers, and runtime capabilities so nothing is
-			// unsoundly pruned.
-			a.anyMissingReach = true
-			a.pf.caps.UsesReflect = true
-			a.pf.caps.UsesDynamicIfaceAssert = true
-			a.pf.caps.UnboundedDynamicIfaceAssert = true
-			a.pf.caps.UsesDynamicIfaceMethod = true
-			a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
-			a.activateAllMethodTables()
-			for _, pkgPath := range a.sortedPkgPaths {
-				s := a.pkgByPath[pkgPath]
-				a.markPkgInitReachable(pkgPath)
-				for i := range s.Funcs {
-					if s.Funcs[i].Sym != "" {
-						a.markFuncReachable(s.Funcs[i].Sym)
-					}
+			visitEntry(entry)
+			return false
+		}
+		return true
+	}
+	// No EntryID and no "main" package: seed explicit IsRoot functions (and
+	// their owning packages) if any exist; otherwise seed all packages.
+	anyRoot := false
+	for _, pkgPath := range a.sortedPkgPaths {
+		s := a.pkgByPath[pkgPath]
+		for i := range s.Funcs {
+			if s.Funcs[i].IsRoot && s.Funcs[i].Sym != "" {
+				if onPkg != nil {
+					onPkg(pkgPath)
 				}
+				onFunc(s.Funcs[i].Sym)
+				anyRoot = true
 			}
 		}
-	} else {
-		// No EntryID and no "main" package: seed explicit IsRoot functions (and
-		// their owning packages) if any exist; otherwise seed all packages.
-		anyRoot := false
+	}
+	if !anyRoot {
+		for _, pkgPath := range a.sortedPkgPaths {
+			visitEntry(a.pkgByPath[pkgPath])
+		}
+	}
+	return false
+}
+
+func (a *analyzeState) markConservativeMissingReach(dynamicIfaceMethod bool) {
+	a.anyMissingReach = true
+	a.pf.caps.UsesReflect = true
+	a.pf.caps.UsesDynamicIfaceAssert = true
+	a.pf.caps.UnboundedDynamicIfaceAssert = true
+	if dynamicIfaceMethod {
+		a.pf.caps.UsesDynamicIfaceMethod = true
+	}
+	a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
+	a.activateAllMethodTables()
+}
+
+func (a *analyzeState) seedRoots() {
+	if a.forEachEntryRoot(a.markPkgReachable, a.markFuncReachable) {
+		// The requested entry summary is missing (e.g. variant mismatch or
+		// incomplete input): fall back conservatively by retaining all packages,
+		// functions, initializers, and runtime capabilities so nothing is
+		// unsoundly pruned.
+		a.markConservativeMissingReach(true)
 		for _, pkgPath := range a.sortedPkgPaths {
 			s := a.pkgByPath[pkgPath]
+			a.markPkgInitReachable(pkgPath)
 			for i := range s.Funcs {
-				if s.Funcs[i].IsRoot && s.Funcs[i].Sym != "" {
-					a.markPkgReachable(pkgPath)
+				if s.Funcs[i].Sym != "" {
 					a.markFuncReachable(s.Funcs[i].Sym)
-					anyRoot = true
 				}
-			}
-		}
-		if !anyRoot {
-			for _, pkgPath := range a.sortedPkgPaths {
-				a.seedEntryPackage(a.pkgByPath[pkgPath])
 			}
 		}
 	}
@@ -516,12 +528,7 @@ func (a *analyzeState) drainWorklists() {
 			}
 			r := s.Reach
 			if r == nil {
-				a.anyMissingReach = true
-				a.pf.caps.UsesReflect = true
-				a.pf.caps.UsesDynamicIfaceAssert = true
-				a.pf.caps.UnboundedDynamicIfaceAssert = true
-				a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
-				a.activateAllMethodTables()
+				a.markConservativeMissingReach(false)
 				a.markPkgInitReachable(pkgPath)
 				continue
 			}
@@ -577,12 +584,7 @@ func (a *analyzeState) drainWorklists() {
 					}
 				}
 			} else {
-				a.anyMissingReach = true
-				a.pf.caps.UsesReflect = true
-				a.pf.caps.UsesDynamicIfaceAssert = true
-				a.pf.caps.UnboundedDynamicIfaceAssert = true
-				a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
-				a.activateAllMethodTables()
+				a.markConservativeMissingReach(false)
 				a.markPkgInitReachable(pkgPath)
 			}
 
@@ -734,13 +736,4 @@ func (a *analyzeState) finalizeSortedSlotTargets() {
 		slices.Sort(tgts)
 		a.sortedSlotTargets[sl] = tgts
 	}
-}
-
-type closedFuncSigIndex struct {
-	enabled         bool
-	sigs            []string
-	nodeID          map[string]int
-	targets         map[string][]int
-	unknown         map[string]bool
-	makeFuncUnknown map[string]bool
 }
