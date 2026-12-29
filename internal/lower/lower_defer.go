@@ -361,6 +361,7 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 		if err := fl.emitResumeRecoverReturn(bRecRet); err != nil {
 			return err
 		}
+		fl.emitDStackUnwindFromSlot(bResume)
 		_ = fl.lirFn.AddValue(bResume, lir.OpResume, fl.tl.voidT, 0, "", finalEx)
 		fl.lirFn.SetBlock(bResume, lir.BlockUnreachable, nil, nil)
 		return nil
@@ -458,6 +459,7 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 				_ = fl.lirFn.AddValue(curRetBlk, lir.OpMemset, fl.tl.voidT, max(rt.Align(), 1), "", dst, zeroB, sz)
 			}
 		}
+		fl.emitDStackPopOnRecoverFromSlot(curRetBlk, fl.singleBodyFrameLIR)
 		fl.lirFn.SetBlock(curRetBlk, lir.BlockRet, nil, nil)
 	} else {
 		retControls := make([]ssa.ValueID, len(fl.lsig.sig.Results))
@@ -497,10 +499,12 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 				retControls[i] = fl.lirFn.AddValue(curRetBlk, lir.OpConstZero, rt, 0, "")
 			}
 		}
+		fl.emitDStackPopOnRecoverFromSlot(curRetBlk, fl.singleBodyFrameLIR)
 		fl.lirFn.SetBlock(curRetBlk, lir.BlockRet, retControls, nil)
 	}
 
 	// Uncaught exception path: re-propagate the latest active exception via OpResume.
+	fl.emitDStackUnwindFromSlot(bResume)
 	_ = fl.lirFn.AddValue(bResume, lir.OpResume, fl.tl.voidT, 0, "", finalEx)
 	fl.lirFn.SetBlock(bResume, lir.BlockUnreachable, nil, nil)
 	return nil
@@ -560,6 +564,7 @@ func (fl *funcLowerer) emitResumeRecoverReturn(bRecRet ssa.BlockID) error {
 	stateOff := gc.CoroFrameABIForTarget(fl.tl.wordSize, fl.tl.addrSize).StateOffset
 	statePtr := fl.lirFn.AddValue(bWrap, lir.OpFieldPtr, fl.tl.ptrT, stateOff, "", wrap)
 	stateVal := fl.lirFn.AddValue(bWrap, lir.OpLoad, fl.tl.i32T, 4, "", statePtr)
+	fl.emitDStackPopOnRecoverFromSlot(bWrap, fl.resumeFrameLIR)
 	fl.lirFn.SetBlock(bWrap, lir.BlockRet, []ssa.ValueID{stateVal}, nil)
 
 	cur := bNoWrap
@@ -591,6 +596,7 @@ func (fl *funcLowerer) emitResumeRecoverReturn(bRecRet ssa.BlockID) error {
 		fl.lirFn.SetBlock(wCur, lir.BlockPlain, nil, []ssa.BlockID{bRetDone})
 		cur = bRetDone
 	}
+	fl.emitDStackPopOnRecoverFromSlot(cur, fl.resumeFrameLIR)
 	doneZero := fl.lirFn.AddValue(cur, lir.OpConstInt, fl.tl.i32T, 0, "")
 	fl.lirFn.SetBlock(cur, lir.BlockRet, []ssa.ValueID{doneZero}, nil)
 	return nil

@@ -83,6 +83,9 @@ func IsReflectStructOfSym(sym string) bool { return summary.IsReflectStructOfSym
 // IsReflectTypeSynthSym reports whether sym can dynamically synthesize composite types.
 func IsReflectTypeSynthSym(sym string) bool { return summary.IsReflectTypeSynthSym(sym) }
 
+// IsDynamicIfaceMethodSym reports whether sym registers a dynamic interface method closure.
+func IsDynamicIfaceMethodSym(sym string) bool { return summary.IsDynamicIfaceMethodSym(sym) }
+
 // FuncBodyHash returns a deterministic semantic SHA-256 digest of f's canonical
 // GoIR identity, policy (including PolicyNoInline, PolicyUintptrEscapes, and
 // PolicySkipCrossInl), target features, signature, and SSA body. It is shared

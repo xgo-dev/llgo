@@ -88,6 +88,19 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 			fn = compressed
 		}
 
+		// Lower eligible cross-suspend non-escaping allocations into a Per-G
+		// LIFO dstack frame (or emit an entry dstackTop anchor for defers).
+		if canUseDStack(work, opts) {
+			if helpers == nil {
+				helpers = newCoroHelpers(work)
+			}
+			if dfn, dchanged, err := lowerDStackForFunc(work, fn, helpers, facts, localMaySusp, opts); err != nil {
+				return fmt.Errorf("coro: dstack %s: %w", fn.Sym(), err)
+			} else if dchanged {
+				fn = dfn
+			}
+		}
+
 		plan, err := analyzeFunc(work, fn, facts, opts, localMaySusp)
 		if err != nil {
 			return fmt.Errorf("coro: analyze %s: %w", fn.Sym(), err)
@@ -145,6 +158,16 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		ufn := work.Func(unwSym)
 		if !ufn.Valid() || !ufn.IsDefined() {
 			continue
+		}
+		if canUseDStack(work, opts) {
+			if helpers == nil {
+				helpers = newCoroHelpers(work)
+			}
+			if dfn, dchanged, err := lowerDStackForFunc(work, ufn, helpers, facts, localMaySusp, opts); err != nil {
+				return fmt.Errorf("coro: dstack %s: %w", ufn.Sym(), err)
+			} else if dchanged {
+				ufn = dfn
+			}
 		}
 		plan, err := analyzeFunc(work, ufn, facts, opts, localMaySusp)
 		if err != nil {
@@ -620,6 +643,12 @@ func computeInitialFrameFlags(fn goir.Func, plan *funcPlan, h *coroHelpers) uint
 	}
 	if isSelfUnwindFunc(fn) {
 		flags |= FrameHeaderFlagDeferUnwind
+	}
+	if plan.layout.hasDStackAnchor && plan.layout.dstackOwnsFrame {
+		wordOff := plan.layout.dstackAnchorOffset / plan.layout.ABI.WordSize
+		if wordOff > 0 && wordOff <= 127 {
+			flags |= FrameHeaderFlagHasDStack | (uint32(wordOff) << FrameHeaderDStackOffShift)
+		}
 	}
 	sig := fn.Sig()
 	retSize, _ := goir.MultiResultLayout(sig)

@@ -280,6 +280,14 @@ func IsAnyReflectPkgSym(sym string) bool {
 		strings.HasPrefix(sym, "(*internal/reflectlite.")
 }
 
+// IsDynamicIfaceMethodSym reports whether sym registers a dynamic interface
+// method closure via the runtime dynamic-method offset primitive or the
+// public dyncall.AddDynamicMethodOff wrapper.
+func IsDynamicIfaceMethodSym(sym string) bool {
+	return sym == "runtime.rtReflectAddDynamicMethodOff" ||
+		sym == "github.com/xgo-dev/llgo/dyncall.AddDynamicMethodOff"
+}
+
 // RecordReflectMethodRef records reflection method-lookup/metadata capabilities
 // on fs when referencing targetSym. When includeAnyPkg is true, any reference
 // to reflect/reflectlite also marks UsesPanic|UsesAlloc.

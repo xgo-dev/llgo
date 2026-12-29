@@ -191,15 +191,31 @@ func (e *emitter) emitStore(fs *funcState, v *lir.Value) error {
 	return nil
 }
 
+func (e *emitter) emitGEPIndex(fs *funcState, v *lir.Value, argIdx int) (string, string, error) {
+	idx := v.Arg(argIdx)
+	idxTy, err := e.llvmType(idx.TypeID)
+	if err != nil {
+		return "", "", err
+	}
+	idxExpr := fs.valExpr[int(idx.ID)]
+	if e.rt.addrSize == 4 && idxTy == "i64" {
+		if idx.Op == lir.OpConstInt {
+			return "i32", strconv.FormatInt(int64(int32(idx.AuxInt)), 10), nil
+		}
+		tmp := fmt.Sprintf("%s.gidx%d", fs.valExpr[int(v.ID)], argIdx)
+		e.out.WriteString("  ")
+		e.out.WriteString(tmp)
+		e.out.WriteString(" = trunc i64 ")
+		e.out.WriteString(idxExpr)
+		e.out.WriteString(" to i32\n")
+		return "i32", tmp, nil
+	}
+	return idxTy, idxExpr, nil
+}
+
 func (e *emitter) emitGEP(fs *funcState, v *lir.Value) error {
 	if v.NumArgs() < 1 {
 		return fmt.Errorf("llvm: %s %s OpGEP requires at least 1 arg, got 0", fs.fn.Spec.Sym, v)
-	}
-	e.out.WriteString("  ")
-	e.out.WriteString(fs.valExpr[int(v.ID)])
-	e.out.WriteString(" = getelementptr ")
-	if v.Flags&FlagInBounds != 0 {
-		e.out.WriteString("inbounds ")
 	}
 
 	base := v.Arg(0)
@@ -212,19 +228,29 @@ func (e *emitter) emitGEP(fs *funcState, v *lir.Value) error {
 		if err != nil {
 			return err
 		}
-		e.out.WriteString(baseTy)
-		e.out.WriteString(", ptr ")
-		e.out.WriteString(fs.valExpr[int(base.ID)])
+		type gepIdx struct{ ty, expr string }
+		idxs := make([]gepIdx, 0, v.NumArgs()-1)
 		for i := 1; i < v.NumArgs(); i++ {
-			idx := v.Arg(i)
-			idxTy, err := e.llvmType(idx.TypeID)
+			ty, expr, err := e.emitGEPIndex(fs, v, i)
 			if err != nil {
 				return err
 			}
+			idxs = append(idxs, gepIdx{ty: ty, expr: expr})
+		}
+		e.out.WriteString("  ")
+		e.out.WriteString(fs.valExpr[int(v.ID)])
+		e.out.WriteString(" = getelementptr ")
+		if v.Flags&FlagInBounds != 0 {
+			e.out.WriteString("inbounds ")
+		}
+		e.out.WriteString(baseTy)
+		e.out.WriteString(", ptr ")
+		e.out.WriteString(fs.valExpr[int(base.ID)])
+		for _, idx := range idxs {
 			e.out.WriteString(", ")
-			e.out.WriteString(idxTy)
+			e.out.WriteString(idx.ty)
 			e.out.WriteByte(' ')
-			e.out.WriteString(fs.valExpr[int(idx.ID)])
+			e.out.WriteString(idx.expr)
 		}
 		e.out.WriteByte('\n')
 		return nil
@@ -232,6 +258,12 @@ func (e *emitter) emitGEP(fs *funcState, v *lir.Value) error {
 
 	if v.NumArgs() == 1 {
 		// Constant byte offset in AuxInt.
+		e.out.WriteString("  ")
+		e.out.WriteString(fs.valExpr[int(v.ID)])
+		e.out.WriteString(" = getelementptr ")
+		if v.Flags&FlagInBounds != 0 {
+			e.out.WriteString("inbounds ")
+		}
 		e.out.WriteString("i8, ptr ")
 		e.out.WriteString(fs.valExpr[int(base.ID)])
 		e.out.WriteString(", ")
@@ -247,19 +279,29 @@ func (e *emitter) emitGEP(fs *funcState, v *lir.Value) error {
 	if stride <= 0 {
 		stride = 1
 	}
-	e.out.WriteString(strideType(stride))
-	e.out.WriteString(", ptr ")
-	e.out.WriteString(fs.valExpr[int(base.ID)])
+	type gepIdx struct{ ty, expr string }
+	idxs := make([]gepIdx, 0, v.NumArgs()-1)
 	for i := 1; i < v.NumArgs(); i++ {
-		idx := v.Arg(i)
-		idxTy, err := e.llvmType(idx.TypeID)
+		ty, expr, err := e.emitGEPIndex(fs, v, i)
 		if err != nil {
 			return err
 		}
+		idxs = append(idxs, gepIdx{ty: ty, expr: expr})
+	}
+	e.out.WriteString("  ")
+	e.out.WriteString(fs.valExpr[int(v.ID)])
+	e.out.WriteString(" = getelementptr ")
+	if v.Flags&FlagInBounds != 0 {
+		e.out.WriteString("inbounds ")
+	}
+	e.out.WriteString(strideType(stride))
+	e.out.WriteString(", ptr ")
+	e.out.WriteString(fs.valExpr[int(base.ID)])
+	for _, idx := range idxs {
 		e.out.WriteString(", ")
-		e.out.WriteString(idxTy)
+		e.out.WriteString(idx.ty)
 		e.out.WriteByte(' ')
-		e.out.WriteString(fs.valExpr[int(idx.ID)])
+		e.out.WriteString(idx.expr)
 	}
 	e.out.WriteByte('\n')
 	return nil

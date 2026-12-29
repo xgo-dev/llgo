@@ -1,4 +1,4 @@
-//go:build llgo && !freestanding
+//go:build llgo && !freestanding && !wasm
 
 package runtime
 
@@ -44,6 +44,8 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 	if fn == nil {
 		gopanic(plainError("runtime.reflectcall: call of nil function"))
 	}
+	origFn := fn
+	fn = rtResolveReflectCallFn(fn)
 	var zeroRegs abi.RegArgs
 	if regArgs == nil {
 		regArgs = &zeroRegs
@@ -54,6 +56,12 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 		stackRetBytes = stackArgsSize - stackRetOffset
 	}
 	info := rtReflectSigLookup(stackArgsType)
+	if fn != origFn && info.ftyp == nil {
+		if ft := rtLookupDynMethodFuncType(fn); ft != nil {
+			info = rtReflectPopulateFromFuncType(ft, false)
+			info.directRegOnly = rtReflectComputeDirectRegOnly(&info)
+		}
+	}
 	shape := rtChooseReflectRetShape(info, stackRetBytes, regArgs)
 
 	prevCtx := gTLS.closureCtx

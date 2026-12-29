@@ -277,6 +277,12 @@ func colorAndPackSlots(
 		return cmp.Compare(a.values[0], b.values[0])
 	})
 	slices.SortFunc(scalarSlots, func(a, b rawSlot) int {
+		if a.preserved != b.preserved {
+			if a.preserved {
+				return -1
+			}
+			return 1
+		}
 		if c := cmp.Compare(b.align, a.align); c != 0 {
 			return c
 		}

@@ -180,10 +180,10 @@ func maskConst(val int64, width int64) uint64 {
 func (fl *funcLowerer) finishPanicBlock(bPanic ssa.BlockID, pCall ssa.ValueID, src goir.Value) {
 	fl.setValDebug(pCall, src)
 	fl.lirFn.Value(pCall).AddFlags(lir.FlagCold)
-	if fl.hasDefer {
+	if fl.hasDefer || fl.ownsDStackFrame {
 		fl.markSafepoint(pCall, nil)
 		bNorm := fl.lirFn.AddBlock()
-		bLPad := fl.getSharedDeferLPad()
+		bLPad := fl.getUnwindLPad()
 		fl.lirFn.SetBlock(bPanic, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
 		fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
 	} else {
@@ -574,6 +574,9 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		} else {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpPtrToInt, dstPhys, 0, "", src)
 		}
+		if fl.noWBSet[src] {
+			fl.noWBSet[lid] = true
+		}
 		if fl.meta.rootInput.GCRoots[src] {
 			fl.uintptrBaseOf[lid] = src
 		} else if base, ok := fl.meta.rootInput.BaseOf[src]; ok {
@@ -594,6 +597,9 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 			in = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, addrIntT, 0, "", src)
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpIntToPtr, fl.tl.ptrT, 0, "", in)
+		if fl.noWBSet[src] {
+			fl.noWBSet[lid] = true
+		}
 		if base, ok := fl.uintptrBaseOf[src]; ok {
 			fl.registerBaseOf(lid, base)
 		}

@@ -90,6 +90,11 @@ func (p *funcPlan) isPreservedPtrSlot(slotIdx int) bool {
 			return true
 		}
 	}
+	if p.dstackAnchorVal != ssa.NoValue {
+		if dsSlot, ok := p.valToSlot[p.dstackAnchorVal]; ok && dsSlot == slotIdx {
+			return true
+		}
+	}
 	return false
 }
 

@@ -17,6 +17,8 @@ func init() {
 		"runtime.gcInvokeFinalizer",
 		"runtime.reflectcall",
 		"runtime.rtReflectCallDispatch",
+		"runtime.rtWasmInvokeReflectCallback",
+		"runtime.rtWasmMakeFuncCall",
 	)
 
 	// Audited //go:nosplit leaf suspend initiators (lower-bound MaySuspend).

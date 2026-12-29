@@ -20,6 +20,9 @@ func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
 		ptrVal = fl.getVal(v.ArgID(0))
 		lenVal = fl.coerceToWord(v.Arg(1), fl.getVal(v.ArgID(1)))
 		capVal = fl.coerceToWord(v.Arg(2), fl.getVal(v.ArgID(2)))
+		if v.HasFlag(goir.FlagCrossSuspend) {
+			fl.emitDStackSliceLenGuard(v, lenVal, capVal)
+		}
 	} else {
 		lenVal = fl.coerceMakeSizeToWord(v.Arg(0), fl.getVal(v.ArgID(0)), -1)
 		if v.NumArgs() >= 2 && v.ArgID(1) != v.ArgID(0) {

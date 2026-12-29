@@ -497,7 +497,7 @@ func MutantBlockingSelect1(ch chan int) int {
 
 //go:noinline
 func MutantCrossSuspendSlice(ch chan int) int {
-	s := make([]int, 8)
+	s := make([]int, 128) // >512B exceeds Per-G LIFO dstack cap, forcing heap makeslice
 	s[0] = 7
 	x := <-ch
 	return s[0] + x

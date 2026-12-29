@@ -368,18 +368,12 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	if fl.pl.canElideCCallState() {
 		callID := emitDirectOrIndirect(fl.curBlk)
 		fl.markSafepoint(callID, keepAlives)
-		if !fl.hasDefer {
+		if !fl.hasDefer && !fl.ownsDStackFrame {
 			return fl.bindCallResults(v, ls, callID, sretSlot)
 		}
 		bNorm := fl.lirFn.AddBlock()
-		bUnw := fl.lirFn.AddBlock()
+		bUnw := fl.getUnwindLPad()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bUnw})
-
-		ex := fl.lirFn.AddValue(bUnw, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-		ent := fl.lirFn.AddValue(bUnw, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
-		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		fl.routeUnwindToDeferDrain(bUnw, ex)
-
 		fl.curBlk = bNorm
 		return fl.bindCallResults(v, ls, callID, sretSlot)
 	}
@@ -459,6 +453,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		if fl.hasDefer {
 			fl.routeUnwindToDeferDrain(bHandoff, ex)
 		} else {
+			fl.emitDStackUnwindFromSlot(bHandoff)
 			_ = fl.lirFn.AddValue(bHandoff, lir.OpResume, fl.tl.voidT, 0, "", ex)
 			fl.lirFn.SetBlock(bHandoff, lir.BlockUnreachable, nil, nil)
 		}
@@ -559,6 +554,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
 		fl.routeUnwindToDeferDrain(bColdUnw, exCold)
 	} else {
+		fl.emitDStackUnwindFromSlot(bColdUnw)
 		_ = fl.lirFn.AddValue(bColdUnw, lir.OpResume, fl.tl.voidT, 0, "", exCold)
 		fl.lirFn.SetBlock(bColdUnw, lir.BlockUnreachable, nil, nil)
 	}

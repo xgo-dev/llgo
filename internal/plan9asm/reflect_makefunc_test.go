@@ -105,12 +105,16 @@ func TestReflectMakeFuncTrampolinesAllTargets(t *testing.T) {
 		},
 		{
 			name: "wasip1_wasm",
-			spec: &target.Spec{GOOS: "wasip1", GOARCH: "wasm", Triple: "wasm32-unknown-wasi"},
+			spec: &target.Spec{GOOS: "wasip1", GOARCH: "wasm", Triple: "wasm32-unknown-wasip1"},
 			file: "asm_wasm.s",
 			wantSub: []string{
 				`define void @"reflect.makeFuncStub"()`,
-				`call void @llvm.trap()`,
+				`define void @"reflect.methodValueCall"()`,
+				`@"runtime.getClosureCtx"()`,
+				`@"runtime.rtWasmMakeFuncCall"(ptr %ctx, ptr null, i32 0, ptr %rawRet, i1 false)`,
+				`@"runtime.rtWasmMakeFuncCall"(ptr %ctx, ptr null, i32 0, ptr %rawRet, i1 true)`,
 			},
+			clangArgs: []string{"-target", "wasm32-unknown-wasip1"},
 		},
 	}
 

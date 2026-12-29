@@ -6,7 +6,7 @@
 //     appear in packageLayerRules (no unlisted packages).
 //  2. Direct in-module import whitelists across all packages.
 //  3. Forbidden `import "C"` and LLVM imports on non-LLVM layers.
-//  4. Transitive dependency closure of all 7 public packages (zero CGo, zero
+//  4. Transitive dependency closure of all 8 public packages (zero CGo, zero
 //     LLVM, zero internal/*).
 //  5. Cross-platform Windows-safe repository filenames (no CON/PRN/AUX/NUL/COM*/LPT*).
 //  6. Negative counterexample self-tests proving the guardrail itself catches
@@ -39,6 +39,7 @@ type layerRule struct {
 
 var publicPackages = []string{
 	"diag",
+	"dyncall",
 	"target",
 	"directive",
 	"toolchain",
@@ -52,6 +53,7 @@ var publicPackages = []string{
 var packageLayerRules = map[string]layerRule{
 	// Public L0-L3 (strictly pure Go: zero CGo, zero LLVM, zero internal/*)
 	"diag":      {},
+	"dyncall":   {stdlibOnly: true},
 	"target":    {},
 	"directive": {allowedModuleImports: []string{"diag"}},
 	"toolchain": {allowedModuleImports: []string{"target"}},

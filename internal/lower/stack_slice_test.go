@@ -392,17 +392,21 @@ func PreAndPostSuspend(ch <-chan int, p *int, s string) int {
 		t.Fatalf("cgu.Verify: %v", err)
 	}
 
-	// CrossSuspend: slice lives across <-ch suspension -> MUST stay heap-allocated.
+	// CrossSuspend: slice lives across <-ch suspension -> packed into Per-G LIFO
+	// dstack on 64-bit (zero runtime.makeslice heap calls and zero native stack ranges).
 	crossFn := cgu.Func("example.com/coroslice.CrossSuspend")
 	crossRes := cgu.Func("example.com/coroslice.CrossSuspend$resume")
 	if crossFn == nil || crossRes == nil {
 		t.Fatalf("expected CrossSuspend and CrossSuspend$resume")
 	}
-	if got := countLIRCalls(crossFn, "runtime.makeslice") + countLIRCalls(crossRes, "runtime.makeslice"); got != 1 {
-		t.Errorf("CrossSuspend expected 1 heap runtime.makeslice across wrapper+$resume, got %d", got)
+	if got := countLIRCalls(crossFn, "runtime.makeslice") + countLIRCalls(crossRes, "runtime.makeslice"); got != 0 {
+		t.Errorf("CrossSuspend expected 0 heap runtime.makeslice with dstack, got %d", got)
+	}
+	if countLIRCalls(crossFn, "runtime.dstackPush") != 1 || countLIRCalls(crossFn, "runtime.dstackPop") != 1 {
+		t.Errorf("CrossSuspend expected dstackPush/dstackPop pair")
 	}
 	if len(collectSliceRangeSyms(crossFn)) != 0 || len(collectSliceRangeSyms(crossRes)) != 0 {
-		t.Errorf("CrossSuspend slice spanning suspend point must not stack-allocate")
+		t.Errorf("CrossSuspend slice spanning suspend point must not native stack-allocate")
 	}
 
 	// PreAndPostSuspend: slices strictly before and strictly after <-ch both stack-allocate
