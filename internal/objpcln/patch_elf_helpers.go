@@ -1,9 +1,31 @@
 package objpcln
 
 import (
+	"debug/elf"
 	"encoding/binary"
 	"fmt"
 )
+
+func readELFSymMeta(is64 bool, bo binary.ByteOrder, symData []byte, idx uint32) (info, other byte, val uint64, ok bool) {
+	entSz := 16
+	if is64 {
+		entSz = 24
+	}
+	off := int(idx) * entSz
+	if off < 0 || off+entSz > len(symData) {
+		return 0, 0, 0, false
+	}
+	if is64 {
+		return symData[off+4], symData[off+5], bo.Uint64(symData[off+8 : off+16]), true
+	}
+	return symData[off+12], symData[off+13], uint64(bo.Uint32(symData[off+4 : off+8])), true
+}
+
+func isELFPreemptibleSym(info, other byte) bool {
+	bind := elf.ST_BIND(info)
+	vis := elf.ST_VISIBILITY(other)
+	return bind != elf.STB_LOCAL && vis == elf.STV_DEFAULT
+}
 
 func remapELFAddrSigSyms(data []byte, symMap []uint32) ([]byte, error) {
 	if len(data) == 0 {

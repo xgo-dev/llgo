@@ -465,11 +465,11 @@ __attribute__((aligned(64))) int work(int x) {
 
 			// Embedded patch with stripDWARF=true and stripDWARF=false both preserve
 			// valid container invariants (including Mach-O LC_SEGMENT_64 filesize<=vmsize).
-			patched, err := PatchObject(raw, format, ptrSize, cgu, true, true)
+			patched, err := PatchObject(raw, format, ptrSize, cgu, true)
 			if err != nil {
 				t.Fatalf("PatchObject(strip=true): %v", err)
 			}
-			patchedKeepDWARF, err := PatchObject(raw, format, ptrSize, cgu, false, true)
+			patchedKeepDWARF, err := PatchObject(raw, format, ptrSize, cgu, false)
 			if err != nil {
 				t.Fatalf("PatchObject(strip=false): %v", err)
 			}
@@ -482,13 +482,13 @@ __attribute__((aligned(64))) int work(int x) {
 			switch format {
 			case FormatMachO:
 				mf := assertMachOSegmentInvariants(t, patched)
-				if mf.Section("__llgo_pcln") == nil || mf.Section("__debug_info") != nil {
-					t.Fatalf("Mach-O patched(strip=true) sections unexpected")
+				if sec := mf.Section("__llgo_pcln"); sec == nil || sec.Seg != "__TEXT" || sec.Size != EmbeddedEntrySize || mf.Section("__debug_info") != nil {
+					t.Fatalf("Mach-O patched(strip=true) sections unexpected: %+v", sec)
 				}
 				mf.Close()
 				mk := assertMachOSegmentInvariants(t, patchedKeepDWARF)
-				if mk.Section("__llgo_pcln") == nil || mk.Section("__debug_info") == nil {
-					t.Fatalf("Mach-O patched(strip=false) sections unexpected")
+				if sec := mk.Section("__llgo_pcln"); sec == nil || sec.Seg != "__TEXT" || mk.Section("__debug_info") == nil {
+					t.Fatalf("Mach-O patched(strip=false) sections unexpected: %+v", sec)
 				}
 				mk.Close()
 				ms := assertMachOSegmentInvariants(t, strippedOnly)
@@ -518,8 +518,8 @@ __attribute__((aligned(64))) int work(int x) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if ef.Section("llgo_pcln") == nil || ef.Section(".debug_info") != nil {
-					t.Fatalf("ELF patched sections unexpected")
+				if sec := ef.Section("llgo_pcln"); sec == nil || sec.Size != EmbeddedEntrySize || sec.Flags&elf.SHF_WRITE != 0 || ef.Section(".debug_info") != nil {
+					t.Fatalf("ELF patched sections unexpected: %+v", sec)
 				}
 				ef.Close()
 				es, err := elf.NewFile(bytes.NewReader(strippedOnly))

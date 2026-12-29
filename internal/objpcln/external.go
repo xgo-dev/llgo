@@ -23,8 +23,8 @@ import (
 const AnchorSymbol = "runtime.rtPCLNAnchor"
 
 // PatchObject extracts PCLN metadata from rawObj, optionally strips DWARF
-// sections, and appends dead-strippable embedded .llgo_pcln sections.
-func PatchObject(rawObj []byte, format ObjectFormat, ptrSize int64, cgu *lir.CGU, stripDWARF, writablePCLN bool) ([]byte, error) {
+// sections, and appends dead-strippable read-only embedded .llgo_pcln sections.
+func PatchObject(rawObj []byte, format ObjectFormat, ptrSize int64, cgu *lir.CGU, stripDWARF bool) ([]byte, error) {
 	funcs, err := ExtractFromBytes(rawObj, format, ptrSize, cgu)
 	if err != nil {
 		return nil, err
@@ -32,21 +32,21 @@ func PatchObject(rawObj []byte, format ObjectFormat, ptrSize int64, cgu *lir.CGU
 	if len(funcs) == 0 && !stripDWARF {
 		return rawObj, nil
 	}
-	return patchByFormat(rawObj, format, funcs, stripDWARF, writablePCLN)
+	return patchByFormat(rawObj, format, funcs, stripDWARF)
 }
 
 // StripObjectDWARF removes DWARF debug sections from rawObj without injecting
 // any .llgo_pcln sections (used in external PCLN mode when DWARF is omitted).
 func StripObjectDWARF(rawObj []byte, format ObjectFormat) ([]byte, error) {
-	return patchByFormat(rawObj, format, nil, true, false)
+	return patchByFormat(rawObj, format, nil, true)
 }
 
-func patchByFormat(rawObj []byte, format ObjectFormat, funcs []*FuncRecord, stripDWARF, writablePCLN bool) ([]byte, error) {
+func patchByFormat(rawObj []byte, format ObjectFormat, funcs []*FuncRecord, stripDWARF bool) ([]byte, error) {
 	switch format {
 	case FormatMachO:
 		return PatchMachO64(rawObj, funcs, stripDWARF)
 	case FormatELF:
-		return PatchELF(rawObj, funcs, stripDWARF, writablePCLN)
+		return PatchELF(rawObj, funcs, stripDWARF)
 	case FormatCOFF:
 		return PatchCOFF(rawObj, funcs, stripDWARF)
 	default:

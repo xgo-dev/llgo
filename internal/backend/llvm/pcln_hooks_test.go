@@ -84,7 +84,7 @@ func TestPCLNHookIROverridesAcrossModes(t *testing.T) {
 			t.Fatalf("external IR missing %q:\n%s", want, irExt)
 		}
 	}
-	if strings.Contains(irExt, "section$start$__DATA$__llgo_pcln") {
+	if strings.Contains(irExt, "section$start$__TEXT$__llgo_pcln") || strings.Contains(irExt, "section$start$__DATA$__llgo_pcln") {
 		t.Fatalf("external IR unexpectedly referenced embedded section start:\n%s", irExt)
 	}
 
@@ -188,7 +188,7 @@ func TestEmitRuntimePanicCaptureHookAcrossTargets(t *testing.T) {
 		wantEnd      string
 		wantHook     bool
 	}{
-		{"darwin", "arm64", `\01section$start$__DATA$__llgo_pcln`, `\01section$end$__DATA$__llgo_pcln`, true},
+		{"darwin", "arm64", `\01section$start$__TEXT$__llgo_pcln`, `\01section$end$__TEXT$__llgo_pcln`, true},
 		{"linux", "amd64", "@__start_llgo_pcln", "@__stop_llgo_pcln", true},
 		{"windows", "amd64", `@__llgo_pcln_a`, `@__llgo_pcln_z`, true},
 		{"wasip1", "wasm", "", "", false},
@@ -526,7 +526,7 @@ func TestPCLNBoundsBarrierPreservesCOFFScanLoopAtO2(t *testing.T) {
 	// Provide a sibling read-only .llgo_pcln$m entry and entry point to verify
 	// lld-link /OPT:REF /OPT:ICF merges .llgo_pcln$a/$m/$z cleanly.
 	midLL := `target triple = "x86_64-pc-windows-msvc"
-@entry_m = internal constant [3 x i64] [i64 42, i64 16, i64 0], section ".llgo_pcln$m", align 8
+@entry_m = internal constant [3 x i32] [i32 42, i32 16, i32 0], section ".llgo_pcln$m", align 4
 @llvm.used = appending global [1 x ptr] [ptr @entry_m], section "llvm.metadata"
 declare i64 @"runtime.scanPCLNBoundsProbe"(i64)
 define i32 @mainCRTStartup() {
