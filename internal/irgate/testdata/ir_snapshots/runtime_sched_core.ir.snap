@@ -1209,7 +1209,7 @@ bb132:
   %v305 = icmp ne i64 %v304, 0
   br i1 %v305, label %bb140, label %bb141
 bb133:
-  %v20 = invoke ptr @"runtime.rtStepGResumePopParent"(ptr captures(none) %arg0, ptr captures(none) %v14, ptr %v18, ptr readonly %v16, ptr swiftself nonnull dereferenceable(64) %arg6)
+  %v20 = invoke ptr @"runtime.rtStepGResumePopParent"(ptr captures(none) %arg0, ptr captures(none) %v14, ptr %v18, ptr %v16, ptr swiftself nonnull dereferenceable(64) %arg6)
           to label %bb143 unwind label %bb135
 bb134:
   %v306 = xor i1 %v65, true
@@ -1220,7 +1220,7 @@ bb135:
           catch ptr null
   %v308 = extractvalue { ptr, i32 } %v307, 0
   store ptr %v2, ptr %arg6, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v1, ptr readonly %v308, ptr swiftself nonnull dereferenceable(64) %arg6) nounwind
+  call void @__llgo_eh_enter_lpad(ptr %v1, ptr %v308, ptr swiftself nonnull dereferenceable(64) %arg6) nounwind
   br label %bb136
 bb136:
   %v309 = phi ptr [ %v308, %bb135 ], [ %v310, %bb142 ]
@@ -1253,7 +1253,7 @@ bb142:
           catch ptr null
   %v310 = extractvalue { ptr, i32 } %v318, 0
   store ptr %v2, ptr %arg6, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v1, ptr readonly %v310, ptr swiftself nonnull dereferenceable(64) %arg6) nounwind
+  call void @__llgo_eh_enter_lpad(ptr %v1, ptr %v310, ptr swiftself nonnull dereferenceable(64) %arg6) nounwind
   br label %bb136
 bb143:
   br label %bb3
@@ -1272,7 +1272,7 @@ bb146:
           catch ptr null
   %v321 = extractvalue { ptr, i32 } %v323, 0
   store ptr %v2, ptr %arg6, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v1, ptr readonly %v321, ptr swiftself nonnull dereferenceable(64) %arg6) nounwind
+  call void @__llgo_eh_enter_lpad(ptr %v1, ptr %v321, ptr swiftself nonnull dereferenceable(64) %arg6) nounwind
   br label %bb145
 bb147:
   ret void
@@ -1437,7 +1437,7 @@ bb27:
   call void @"runtime.rtWakeMainM"(ptr swiftself nonnull dereferenceable(64) %arg0)
   ret void
 bb28:
-  call void @"runtime.rtInvokeOptionalHook"(ptr captures(none) readonly @"runtime.gcHookNetpollBreak", ptr swiftself nonnull dereferenceable(64) %arg0) nounwind
+  call void @"runtime.rtInvokeOptionalHook"(ptr captures(none) @"runtime.gcHookNetpollBreak", ptr swiftself nonnull dereferenceable(64) %arg0) nounwind
   ret void
 bb29:
   ret void
@@ -1521,7 +1521,7 @@ bb0:
   %v10 = alloca [80 x i8], align 8
   %v11 = alloca [80 x i8], align 8
   call void @"runtime.rtRegisterSyncProcPinSlowHook"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  %v12 = call ptr @"runtime.rtFuncVal0Ptr"(ptr captures(none) readonly @"runtime.gcScanExtThreadRootsImpl$fval", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v12 = call ptr @"runtime.rtFuncVal0Ptr"(ptr readonly @"runtime.gcScanExtThreadRootsImpl$fval", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v13 = load atomic ptr, ptr @"runtime.gcHookScanExtThreadRoots" acquire, align 8
   %v14 = icmp eq ptr %v13, null
   br i1 %v14, label %bb1, label %bb2
@@ -2024,9 +2024,9 @@ bb99:
 bb100:
   ret i32 3
 bb101:
-  call void @"runtime.gcWriteBarrierRange"(ptr readonly %v181, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  call void @"runtime.gcWriteBarrierRange"(ptr %v181, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v181, ptr align 8 %v3, i64 80, i1 false)
-  call void @"runtime.gcWriteBarrierRange"(ptr readonly %v181, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  call void @"runtime.gcWriteBarrierRange"(ptr %v181, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   br label %bb103
 bb102:
   call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v181, ptr align 8 %v3, i64 80, i1 false)
@@ -2038,9 +2038,9 @@ bb103:
   store i64 %v254, ptr %v252, align 8
   br label %bb79
 bb104:
-  call void @"runtime.gcWriteBarrierRange"(ptr readonly %v220, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  call void @"runtime.gcWriteBarrierRange"(ptr %v220, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v220, ptr align 8 %v7, i64 80, i1 false)
-  call void @"runtime.gcWriteBarrierRange"(ptr readonly %v220, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  call void @"runtime.gcWriteBarrierRange"(ptr %v220, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   br label %bb106
 bb105:
   call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v220, ptr align 8 %v7, i64 80, i1 false)
@@ -2052,9 +2052,9 @@ bb106:
   store i64 %v257, ptr %v255, align 8
   br label %bb90
 bb107:
-  call void @"runtime.gcWriteBarrierRange"(ptr readonly %v248, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  call void @"runtime.gcWriteBarrierRange"(ptr %v248, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v248, ptr align 8 %v11, i64 80, i1 false)
-  call void @"runtime.gcWriteBarrierRange"(ptr readonly %v248, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  call void @"runtime.gcWriteBarrierRange"(ptr %v248, i64 80, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   br label %bb109
 bb108:
   call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v248, ptr align 8 %v11, i64 80, i1 false)
@@ -2198,7 +2198,7 @@ bb16:
 bb17:
   br label %bb18
 bb18:
-  call void @"runtime.ehRestore"(ptr readonly %v51, ptr readonly %v53, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call void @"runtime.ehRestore"(ptr %v51, ptr %v53, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb19
 bb19:
   %v71 = phi i32 [ %v8, %bb14 ], [ %v35, %bb18 ]

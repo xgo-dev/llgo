@@ -94,11 +94,13 @@ func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[st
 				for _, em := range ce.ArgElemParamMasks {
 					if em != 0 {
 						res.noEsc[uid] &^= em
+						res.ro[uid] &^= em
 					}
 				}
 				for _, dpm := range ce.ArgDerefParamMasks {
 					if dpm != 0 {
 						res.contentEsc[uid] |= dpm
+						res.ro[uid] &^= dpm
 					}
 				}
 				continue
@@ -110,8 +112,10 @@ func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[st
 				}
 				if j >= 64 || cNoEsc&(1<<j) == 0 {
 					res.noEsc[uid] &^= pm
+					res.ro[uid] &^= pm
 				} else if cContent&(1<<j) != 0 {
 					res.contentEsc[uid] |= pm
+					res.ro[uid] &^= pm
 				}
 				if j >= 64 || cRO&(1<<j) == 0 {
 					res.ro[uid] &^= pm
@@ -119,6 +123,7 @@ func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[st
 				if j < 64 && cRet&(1<<j) != 0 {
 					if ce.RetEscapes {
 						res.noEsc[uid] &^= pm
+						res.ro[uid] &^= pm
 					}
 					if ce.RetMutated {
 						res.ro[uid] &^= pm
@@ -149,8 +154,12 @@ func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[st
 				}
 				if j >= 64 || cNoEsc&(1<<j) == 0 || cContent&(1<<j) != 0 {
 					res.noEsc[uid] &^= em
+					res.ro[uid] &^= em
 				} else if cRet&(1<<j) != 0 && (ce.RetEscapes || ce.RetSlotMask != 0) {
 					res.noEsc[uid] &^= em
+				}
+				if j >= 64 || cRO&(1<<j) == 0 || (cRet&(1<<j) != 0 && (ce.RetMutated || ce.RetEscapes || ce.RetSlotMask != 0)) {
+					res.ro[uid] &^= em
 				}
 			}
 			for j, dpm := range ce.ArgDerefParamMasks {
@@ -159,8 +168,12 @@ func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[st
 				}
 				if j >= 64 || cNoEsc&(1<<j) == 0 || cContent&(1<<j) != 0 {
 					res.contentEsc[uid] |= dpm
+					res.ro[uid] &^= dpm
 				} else if cRet&(1<<j) != 0 && (ce.RetEscapes || ce.RetSlotMask != 0) {
 					res.contentEsc[uid] |= dpm
+				}
+				if j >= 64 || cRO&(1<<j) == 0 || (cRet&(1<<j) != 0 && (ce.RetMutated || ce.RetEscapes || ce.RetSlotMask != 0)) {
+					res.ro[uid] &^= dpm
 				}
 			}
 		}
