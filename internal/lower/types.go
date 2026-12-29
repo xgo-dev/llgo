@@ -199,6 +199,21 @@ func (ls loweredSig) needsCallSig() bool {
 	return ls.hasSRet || ls.hasByVal() || ls.sig.CallConv.Spec().RequiresExplicitCallSig || ls.sig.Variadic
 }
 
+func (pl *pkgLowerer) funcEscape(sym string) ipa.EscapeSummary {
+	if pl.pkg != nil {
+		if df, ok := pl.pkg.DerivedFuncFacts(sym); ok {
+			if df.HasEscape {
+				return ipa.NewEscapeSummary(df.Escape)
+			}
+			return ipa.EscapeSummary{}
+		}
+	}
+	if pl.facts != nil {
+		return pl.facts.Func(sym).Escape()
+	}
+	return ipa.EscapeSummary{}
+}
+
 func (tl *typeLowerer) lowerGoFuncSig(sigType goir.Type, esc ipa.EscapeSummary) (loweredSig, error) {
 	if !sigType.Valid() || sigType.Kind() != goir.TypeFunc {
 		return loweredSig{}, fmt.Errorf("lower: expected TypeFunc signature, got %s", sigType)
@@ -219,7 +234,7 @@ func (tl *typeLowerer) lowerGoFuncSig(sigType goir.Type, esc ipa.EscapeSummary) 
 		for i := range len(params) {
 			pi := i + ls.paramOffset
 			if ls.sig.Params[pi].TypeID == tl.ptrT {
-				if !esc.ParamEscapes(i) {
+				if !esc.ParamEscapes(i) && !esc.ParamAliasesReturn(i) {
 					ls.sig.Params[pi].Attr |= lir.ParamNoCapture
 				}
 				if esc.ParamReadOnly(i) {
@@ -255,7 +270,7 @@ func (tl *typeLowerer) lowerFuncSig(sigType goir.Type, esc ipa.EscapeSummary, de
 		for i := range len(params) {
 			pi := i + ls.paramOffset
 			if ls.sig.Params[pi].TypeID == tl.ptrT {
-				if !esc.ParamEscapes(i) {
+				if !esc.ParamEscapes(i) && !esc.ParamAliasesReturn(i) {
 					ls.sig.Params[pi].Attr |= lir.ParamNoCapture
 				}
 				if esc.ParamReadOnly(i) {

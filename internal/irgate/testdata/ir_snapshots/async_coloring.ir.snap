@@ -1,9 +1,9 @@
 ; LLGo Canonical Normalized LLVM IR Snapshot (target: linux/amd64, -O2)
 ; Regenerate intentionally with: go test ./internal/irgate -run TestIRShowcaseFullSnapshot -update-ir-snapshots
 
-define hidden i64 @"main.AsyncDirect"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+define hidden i64 @"main.AsyncDirect"(ptr captures(none) %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
-  %v0 = call i64 @"main.asyncRecv"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v0 = call i64 @"main.asyncRecv"(ptr captures(none) %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   %v1 = getelementptr inbounds i8, ptr %arg2, i64 8
   %v2 = load ptr, ptr %v1, align 8
   %v3 = icmp ne ptr %v2, null
@@ -153,10 +153,10 @@ bb2:
   ret i64 %v5
 }
 
-define hidden i64 @"main.AsyncClosure"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+define hidden i64 @"main.AsyncClosure"(ptr captures(none) %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
   %v0 = add i64 %arg1, 3
-  %v1 = call i64 @"main.asyncRecv"(ptr captures(none) readonly %arg0, i64 %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v1 = call i64 @"main.asyncRecv"(ptr captures(none) %arg0, i64 %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   %v2 = getelementptr inbounds i8, ptr %arg2, i64 8
   %v3 = load ptr, ptr %v2, align 8
   %v4 = icmp ne ptr %v3, null
@@ -229,9 +229,9 @@ bb0:
   ret i64 %v6
 }
 
-define hidden i64 @"main.AsyncMethodVal"(ptr captures(none) %arg0, ptr captures(none) readonly %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+define hidden i64 @"main.AsyncMethodVal"(ptr captures(none) %arg0, ptr captures(none) %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = call i64 @"(*main.asyncWorkerA).DoAsync"(ptr captures(none) readonly %arg0, ptr captures(none) readonly %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v0 = call i64 @"(*main.asyncWorkerA).DoAsync"(ptr captures(none) readonly %arg0, ptr captures(none) %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v1 = getelementptr inbounds i8, ptr %arg3, i64 8
   %v2 = load ptr, ptr %v1, align 8
   %v3 = icmp ne ptr %v2, null
@@ -295,9 +295,9 @@ bb0:
   ret i64 %v1
 }
 
-define hidden i64 @"main.AsyncMethodExpr"(ptr captures(none) readonly %arg0, ptr captures(none) readonly %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+define hidden i64 @"main.AsyncMethodExpr"(ptr captures(none) readonly %arg0, ptr captures(none) %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = call i64 @"(*main.asyncWorkerA).DoAsync"(ptr captures(none) readonly %arg0, ptr captures(none) readonly %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v0 = call i64 @"(*main.asyncWorkerA).DoAsync"(ptr captures(none) readonly %arg0, ptr captures(none) %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v1 = getelementptr inbounds i8, ptr %arg3, i64 8
   %v2 = load ptr, ptr %v1, align 8
   %v3 = icmp ne ptr %v2, null
@@ -478,7 +478,7 @@ define internal i32 @"async_callback_reentry$go"(i32 %arg0, ptr swiftself nonnul
 bb0:
   %v0 = load ptr, ptr @"main.globalAsyncCh", align 8
   %v1 = sext i32 %arg0 to i64
-  %v2 = call i64 @"main.asyncRecv"(ptr captures(none) readonly %v0, i64 %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v2 = call i64 @"main.asyncRecv"(ptr captures(none) %v0, i64 %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v3 = getelementptr inbounds i8, ptr %arg1, i64 8
   %v4 = load ptr, ptr %v3, align 8
   %v5 = icmp ne ptr %v4, null

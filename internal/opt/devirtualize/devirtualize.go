@@ -248,6 +248,9 @@ func computeSpecDerivedFacts(
 			bit := uint64(1) << newIdx
 			if !calleeEsc.ParamEscapes(origIdx) {
 				loc.NoEscapeParamMask |= bit
+				if calleeEsc.ParamContentEscapes(origIdx) {
+					loc.ContentEscapeParamMask |= bit
+				}
 			}
 			if calleeEsc.ParamReadOnly(origIdx) {
 				loc.ReadOnlyParamMask |= bit

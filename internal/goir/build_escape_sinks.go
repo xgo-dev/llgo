@@ -26,6 +26,7 @@ func collectEscapeSinks(
 	}
 
 	var retUseSlots []uint64
+	var usedInExit []bool
 	if collectEdges {
 		nVals := f.NumValues()
 		ensureUsers()
@@ -37,6 +38,13 @@ func collectEscapeSinks(
 					if rv := blk.Control(r); int(rv) < nVals {
 						retUseSlots[rv] |= 1 << r
 					}
+				}
+			} else if blk.Kind() == BlockExit && blk.NumControls() > 0 {
+				if rv := blk.Control(0); int(rv) < nVals {
+					if usedInExit == nil {
+						usedInExit = make([]bool, nVals)
+					}
+					usedInExit[rv] = true
 				}
 			}
 		}
@@ -57,6 +65,10 @@ func collectEscapeSinks(
 		}
 		for _, rid := range ptrRets {
 			retSlotMask |= retUseSlots[rid]
+			if usedInExit != nil && usedInExit[rid] {
+				retEsc = true
+				retMut = true
+			}
 			for _, u := range users[rid] {
 				switch f.Value(u).Op() {
 				case OpCmpEQ, OpCmpNE, OpCmpLT, OpCmpLE, OpCmpGT, OpCmpGE,
@@ -73,12 +85,14 @@ func collectEscapeSinks(
 	markFullEscape := func(a ssa.ValueID) {
 		res.escapes |= ep.valAllEscapeParam(a)
 		res.contentEscapes |= ep.valDerefParam(a)
+		res.mutated |= ep.valCallMutatedParam(a)
 		res.envEscapes |= ep.valEnvOrigin(a)
 	}
 
 	markContentEscape := func(a ssa.ValueID) {
 		res.escapes |= ep.valElemParam(a)
 		res.contentEscapes |= ep.valDirectParam(a) | ep.valDerefParam(a)
+		res.mutated |= ep.valCallMutatedParam(a)
 		res.envEscapes |= ep.valEnvOrigin(a)
 	}
 
@@ -87,7 +101,7 @@ func collectEscapeSinks(
 			paramIdx := k - argOffset
 			a := v.ArgID(k)
 			if paramIdx >= 64 || ce.ReadOnlyParamMask&(1<<paramIdx) == 0 {
-				res.mutated |= ep.valMutatedParam(a)
+				res.mutated |= ep.valCallMutatedParam(a)
 			}
 			if paramIdx >= 64 || ce.NoEscapeParamMask&(1<<paramIdx) == 0 {
 				markFullEscape(a)
@@ -152,7 +166,7 @@ func collectEscapeSinks(
 						}
 						a := v.ArgID(0)
 						if IsNoEscapeCallOnlyUintptr(p, f, vid, u) {
-							res.mutated |= ep.valMutatedParam(a)
+							res.mutated |= ep.valCallMutatedParam(a)
 						} else {
 							markFullEscape(a)
 						}
@@ -163,7 +177,7 @@ func collectEscapeSinks(
 					if ce, ok := knownCallee[v.SymName()]; ok && isLocalCallOnlyClosure(f, vid, ensureUsers()) {
 						for k := range v.NumArgs() {
 							a := v.ArgID(k)
-							res.mutated |= ep.valMutatedParam(a)
+							res.mutated |= ep.valCallMutatedParam(a)
 							if k >= 64 || ce.EnvFieldNoEscapeMask&(1<<k) == 0 {
 								markFullEscape(a)
 							}
@@ -178,6 +192,10 @@ func collectEscapeSinks(
 				for k := range v.NumArgs() {
 					markFullEscape(v.ArgID(k))
 				}
+			case OpChanRecv, OpChanClose:
+				if v.NumArgs() > 0 {
+					res.mutated |= ep.valCallMutatedParam(v.ArgID(0))
+				}
 			case OpIntrinsic, OpForeignCall:
 				if v.Op() == OpIntrinsic && (isPureReadOnlyIntrinsic(v.SymName()) || v.SymName() == "unsafe.String" || v.SymName() == "unsafe.Slice") {
 					break
@@ -185,7 +203,7 @@ func collectEscapeSinks(
 				noEsc := v.HasFlag(FlagNoEscape)
 				for k := range v.NumArgs() {
 					a := v.ArgID(k)
-					res.mutated |= ep.valMutatedParam(a)
+					res.mutated |= ep.valCallMutatedParam(a)
 					if !noEsc {
 						markFullEscape(a)
 					}
@@ -200,11 +218,11 @@ func collectEscapeSinks(
 					}
 				}
 				if v.NumArgs() > 0 {
-					res.mutated |= ep.valMutatedParam(v.ArgID(0))
+					res.mutated |= ep.valCallMutatedParam(v.ArgID(0))
 				}
 				for k := 1; k < v.NumArgs(); k++ {
 					a := v.ArgID(k)
-					res.mutated |= ep.valMutatedParam(a)
+					res.mutated |= ep.valCallMutatedParam(a)
 					markFullEscape(a)
 				}
 			case OpDeferPush:
@@ -226,9 +244,9 @@ func collectEscapeSinks(
 						}
 					}
 					if arg0OK {
-						if callee := p.Func(sym); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 {
+						if callee := p.Func(sym); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 && !callee.HasUintptrEscapes() {
 							for k := argOffset; k < v.NumArgs(); k++ {
-								res.mutated |= ep.valMutatedParam(v.ArgID(k))
+								res.mutated |= ep.valCallMutatedParam(v.ArgID(k))
 							}
 							handled = true
 						} else if knownCallee != nil {
@@ -249,23 +267,26 @@ func collectEscapeSinks(
 				if !handled {
 					for k := range v.NumArgs() {
 						a := v.ArgID(k)
-						res.mutated |= ep.valAllEscapeParam(a)
+						res.mutated |= ep.valCallMutatedParam(a)
 						markFullEscape(a)
 					}
 				}
 			case OpChanSelect, OpAtomic, OpLLVMIntrinsic, OpIfaceCall, OpGoSpawn:
 				for k := range v.NumArgs() {
 					a := v.ArgID(k)
-					res.mutated |= ep.valAllEscapeParam(a)
+					res.mutated |= ep.valCallMutatedParam(a)
 					markFullEscape(a)
 				}
 			case OpCall:
 				if v.SymName() == "internal/abi.NoEscape" {
+					if v.NumArgs() > 0 {
+						res.mutated |= ep.valCallMutatedParam(v.ArgID(0))
+					}
 					break
 				}
-				if callee := p.Func(v.SymName()); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 {
+				if callee := p.Func(v.SymName()); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 && !callee.HasUintptrEscapes() {
 					for k := range v.NumArgs() {
-						res.mutated |= ep.valMutatedParam(v.ArgID(k))
+						res.mutated |= ep.valCallMutatedParam(v.ArgID(k))
 					}
 					break
 				}
@@ -283,7 +304,7 @@ func collectEscapeSinks(
 						if pm != 0 || dpm != 0 {
 							res.hasUnresolvedCall = true
 						}
-						res.mutated |= ep.valMutatedParam(a)
+						res.mutated |= ep.valCallMutatedParam(a)
 						res.escapes |= pm
 						res.contentEscapes |= dpm
 						res.envEscapes |= ep.valEnvOrigin(a)
@@ -319,7 +340,7 @@ func collectEscapeSinks(
 				}
 				for k := 64; k < v.NumArgs(); k++ {
 					a := v.ArgID(k)
-					res.mutated |= ep.valMutatedParam(a)
+					res.mutated |= ep.valCallMutatedParam(a)
 					markFullEscape(a)
 				}
 				if lastDirect >= 0 || lastDeref >= 0 || lastElem >= 0 {

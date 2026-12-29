@@ -708,10 +708,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 	if pl.seenFuncs[fn.Sym()] || !fn.IsDefined() || fn.Sig().IsNativeFunc() {
 		return false, nil
 	}
-	var esc ipa.EscapeSummary
-	if pl.facts != nil {
-		esc = pl.facts.Func(fn.Sym()).Escape()
-	}
+	esc := pl.funcEscape(fn.Sym())
 	lsig, err := pl.tl.lowerFuncSig(fn.Sig(), esc, pl.opts.CallConv)
 	if err != nil {
 		return false, fmt.Errorf("lower %s sig: %w", fn.Sym(), err)

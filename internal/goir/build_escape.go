@@ -56,6 +56,15 @@ func (ep *escapeProvenance) valMutatedParam(id ssa.ValueID) uint64 {
 	return ep.paramOrigin[id] | ep.elemParamOrigin[id] | ep.derefParamOrigin[id]
 }
 
+// valCallMutatedParam returns the bitmask of parameters whose memory (at any
+// depth) may be mutated when id is passed to a callee, closure, or escaping
+// sink. Unlike valMutatedParam (direct overwrites of *id itself), a callee or
+// sink receiving a local container pointer can load pointers stored inside it
+// and mutate their pointees.
+func (ep *escapeProvenance) valCallMutatedParam(id ssa.ValueID) uint64 {
+	return ep.valMutatedParam(id) | ep.valElemParam(id) | ep.valDerefParam(id)
+}
+
 func (ep *escapeProvenance) valEnvOrigin(id ssa.ValueID) uint64 {
 	if ep.envOrigin == nil {
 		return 0
@@ -421,7 +430,7 @@ func propagateEscapeProvenance(
 							}
 						}
 					default:
-						if src.Type().Kind() == TypeStruct && v.Type().HasPointers() {
+						if (src.Type().Kind() == TypeStruct || src.Type().Kind() == TypeArray) && v.Type().HasPointers() {
 							po = ep.valDirectParam(src.ID())
 							epo = ep.valElemParam(src.ID())
 							dpo = ep.valDerefParam(src.ID())
@@ -480,11 +489,11 @@ func propagateEscapeProvenance(
 					if v.NumArgs() >= 1 && v.Type().HasPointers() {
 						ptr := v.ArgID(0)
 						if ptrRoot := ep.localRoot[ptr]; ptrRoot != ssa.NoValue {
-							po = ep.allocSlotOrigin[ptrRoot]
-							epo = ep.allocSlotElemOrigin[ptrRoot]
-							dpo = ep.allocSlotDerefOrigin[ptrRoot]
+							po = ep.allocSlotOrigin[ptrRoot] | ep.elemParamOrigin[ptr]
+							epo = ep.allocSlotElemOrigin[ptrRoot] | ep.elemParamOrigin[ptr]
+							dpo = ep.allocSlotDerefOrigin[ptrRoot] | ep.paramOrigin[ptr] | ep.derefParamOrigin[ptr]
 							if trackEnv {
-								eo = ep.allocSlotEnv[ptrRoot]
+								eo = ep.allocSlotEnv[ptrRoot] | ep.envOrigin[ptr]
 							}
 						} else {
 							// Loading through a non-local pointer dereferences depth by +1:

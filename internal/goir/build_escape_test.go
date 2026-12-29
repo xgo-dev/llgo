@@ -397,3 +397,164 @@ func ReadSliceElem(opts ...*int) int {
 		t.Fatalf("ReadSliceElem must keep slice header non-escaping with ContentEscapeParamMask=0: %+v", fs.Escape)
 	}
 }
+
+func TestReadOnlyParamSoundness(t *testing.T) {
+	src := `package rosound
+
+type Holder struct {
+	P *int
+	V int
+}
+
+type BigHolder struct {
+	Pad [320]byte
+	P   *int
+}
+
+var globalPtr *int
+
+func ReadVal(x *int) int {
+	return *x
+}
+
+func ReadStruct(h *Holder) int {
+	return *h.P
+}
+
+func MutateHolder(h *Holder) {
+	*h.P = 7
+}
+
+func ReturnHolderField(h *Holder) *int {
+	return h.P
+}
+
+func MutateGlobal() {
+	if globalPtr != nil {
+		*globalPtr = 99
+	}
+}
+
+func DeferClosureMutate(dstStr *string, dstInt *int) {
+	defer func() {
+		*dstStr = "updated"
+		*dstInt = 104
+	}()
+}
+
+func ImmediateClosureMutate(dst *int) {
+	func() {
+		*dst = 42
+	}()
+}
+
+func DeferMixedCaptureAndReadOnlyArg(dst *int, src *int) {
+	defer func(ro *int) {
+		*dst = *ro
+	}(src)
+}
+
+func LocalStructSamePkgMutate(dst *int) {
+	h := Holder{P: dst}
+	MutateHolder(&h)
+}
+
+func LocalStructSamePkgReadOnly(src *int) int {
+	h := Holder{P: src}
+	return ReadStruct(&h)
+}
+
+func EscapeGlobalAndMutate(dst *int) {
+	globalPtr = dst
+	MutateGlobal()
+}
+
+func LargeHeapStructMutate(dst *int) {
+	b := &BigHolder{P: dst}
+	*b.P = 11
+}
+
+func ReturnFieldCallerMutate(h *Holder) {
+	q := ReturnHolderField(h)
+	*q = 55
+}
+
+func LocalReturnFieldCallerMutate(dst *int) {
+	h := Holder{P: dst}
+	q := ReturnHolderField(&h)
+	*q = 55
+}
+
+func ChanRecvMutatesChan(ch chan int) int {
+	return <-ch
+}
+
+func ChanCloseMutatesChan(ch chan int) {
+	close(ch)
+}
+
+func ChanSendMutatesChan(ch chan *int, dst *int) {
+	ch <- dst
+}
+`
+	pkg := buildFromSource(t, "example.com/rosound", src, nil, directive.ScopeUser, nil, nil)
+	sum := pkg.Summary()
+
+	mustRO := func(sym string, wantNoEsc, wantRO uint64) {
+		t.Helper()
+		fs, ok := sum.Func(sym)
+		if !ok {
+			t.Fatalf("missing summary for %s", sym)
+		}
+		if fs.Escape.NoEscapeParamMask != wantNoEsc || fs.Escape.ReadOnlyParamMask != wantRO {
+			t.Fatalf("%s escape = (NoEsc=%#b, RO=%#b), want (NoEsc=%#b, RO=%#b): %+v",
+				sym, fs.Escape.NoEscapeParamMask, fs.Escape.ReadOnlyParamMask, wantNoEsc, wantRO, fs.Escape)
+		}
+	}
+
+	// Positive controls: genuinely read-only functions must keep ReadOnlyParamMask.
+	mustRO("example.com/rosound.ReadVal", 0b1, 0b1)
+	mustRO("example.com/rosound.ReadStruct", 0b1, 0b1)
+	mustRO("example.com/rosound.LocalStructSamePkgReadOnly", 0b1, 0b1)
+
+	// Closures / defers capturing pointer params via local cells must clear ReadOnly.
+	mustRO("example.com/rosound.DeferClosureMutate", 0b11, 0b00)
+	mustRO("example.com/rosound.ImmediateClosureMutate", 0b1, 0b0)
+	mustRO("example.com/rosound.DeferMixedCaptureAndReadOnlyArg", 0b11, 0b10)
+
+	// Local struct passed to same-pkg mutator must clear ReadOnly while preserving NoEscape.
+	mustRO("example.com/rosound.LocalStructSamePkgMutate", 0b1, 0b0)
+
+	// Escaping to global, large heap struct, or content-escaping callee must clear ReadOnly.
+	mustRO("example.com/rosound.EscapeGlobalAndMutate", 0b0, 0b0)
+	mustRO("example.com/rosound.LargeHeapStructMutate", 0b0, 0b0)
+	mustRO("example.com/rosound.ReturnFieldCallerMutate", 0b1, 0b0)
+	mustRO("example.com/rosound.LocalReturnFieldCallerMutate", 0b0, 0b0)
+
+	// Channel operations must clear ReadOnly.
+	mustRO("example.com/rosound.ChanRecvMutatesChan", 0b1, 0b0)
+	mustRO("example.com/rosound.ChanCloseMutatesChan", 0b1, 0b0)
+	mustRO("example.com/rosound.ChanSendMutatesChan", 0b00, 0b00)
+
+	// Direct GoIR check: OpAtomic on a dereferenced pointer field (*pp) must clear ReadOnly on pp.
+	p := goir.NewPackage("example.com/roatom", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	ptrI64 := p.AddPointerType(i64)
+	ptrPtrI64 := p.AddPointerType(ptrI64)
+	sig := p.AddFuncType([]goir.TypeID{ptrPtrI64}, nil, directive.CallConvGo, false)
+	fb := p.NewFuncBuilder("example.com/roatom.AtomicDeref", sig)
+	b0 := fb.NewBlock()
+	m0 := fb.InitMem()
+	loaded := b0.AddOp(goir.OpLoad, ptrI64, m0, 0, 0, 0, fb.Param(0))
+	c1 := b0.AddConstInt(i64, 1)
+	_, _ = b0.AddMemOp(goir.OpAtomic, m0, 0, 0, 0, nil, loaded.ID(), c1.ID())
+	b0.Set(goir.Ret())
+	p.AddFunc(fb)
+	if err := p.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze roatom failed: %v", err)
+	}
+	atomSum := goir.ComputeSummary(p)
+	if fs, ok := atomSum.Func("example.com/roatom.AtomicDeref"); !ok || fs.Escape.ReadOnlyParamMask != 0 {
+		t.Fatalf("AtomicDeref (*pp) must clear ReadOnly on pp: ok=%v esc=%+v", ok, fs.Escape)
+	}
+}
