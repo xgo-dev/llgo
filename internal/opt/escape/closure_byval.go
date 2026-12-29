@@ -200,12 +200,9 @@ func analyzeReadOnlyClosureEnv(pkg *goir.Package, callee goir.Func) (*byValCalle
 	if len(rpo) == 0 {
 		return nil, false
 	}
-	nVals := callee.NumValues()
-	users := make([][]ssa.ValueID, nVals)
-	usedInCtrl := make([]bool, nVals)
+	useIdx := goir.BuildUseIndex(callee, rpo)
 	var envIDs []ssa.ValueID
 	var envTID goir.TypeID
-
 	for _, bid := range rpo {
 		b := callee.Block(bid)
 		for vi := range b.NumValues() {
@@ -219,18 +216,10 @@ func analyzeReadOnlyClosureEnv(pkg *goir.Package, callee goir.Func) (*byValCalle
 				}
 				envIDs = append(envIDs, vid)
 			}
-			for ai := range v.NumArgs() {
-				if arg := v.ArgID(ai); arg != ssa.NoValue {
-					users[arg] = append(users[arg], vid)
-				}
-			}
-		}
-		for ci := range b.NumControls() {
-			if ctrl := b.Control(ci); ctrl != ssa.NoValue {
-				usedInCtrl[ctrl] = true
-			}
 		}
 	}
+	users := useIdx.Users
+	usedInCtrl := useIdx.UsedInCtrl
 	if len(envIDs) == 0 {
 		return nil, false
 	}
@@ -351,48 +340,10 @@ func planCallerByValCells(
 	if len(rpo) == 0 {
 		return nil, nil
 	}
-	nVals := fn.NumValues()
-	loops := fn.Loops()
-	blockLoops := make([][]*ssa.Loop, fn.NumBlocks())
-	for _, L := range loops {
-		for _, bid := range L.Blocks {
-			blockLoops[bid] = append(blockLoops[bid], L)
-		}
-	}
-
-	excluded := make(map[ssa.ValueID]bool, fn.NumResultSlots()*2)
-	for ri := range fn.NumResultSlots() {
-		sid := fn.ResultSlot(ri)
-		if sid == ssa.NoValue {
-			continue
-		}
-		excluded[sid] = true
-		if sv := fn.Value(sid); sv.Op() == goir.OpSelectN && sv.NumArgs() == 1 {
-			excluded[sv.ArgID(0)] = true
-		}
-	}
-
-	users := make([][]ssa.ValueID, nVals)
-	usedInCtrl := make([]bool, nVals)
-	valPos := make([]int, nVals)
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for vi := range b.NumValues() {
-			vid := b.ValueID(vi)
-			valPos[vid] = vi
-			v := fn.Value(vid)
-			for ai := range v.NumArgs() {
-				if arg := v.ArgID(ai); arg != ssa.NoValue {
-					users[arg] = append(users[arg], vid)
-				}
-			}
-		}
-		for ci := range b.NumControls() {
-			if ctrl := b.Control(ci); ctrl != ssa.NoValue {
-				usedInCtrl[ctrl] = true
-			}
-		}
-	}
+	blockLoops := buildBlockLoops(fn.NumBlocks(), fn.Loops())
+	excluded := goir.ResultSlotExclusions(fn)
+	useIdx := goir.BuildUseIndex(fn, rpo)
+	users, usedInCtrl, valPos := useIdx.Users, useIdx.UsedInCtrl, useIdx.ValPos
 
 	domPos := func(aBlk ssa.BlockID, aPos int, bBlk ssa.BlockID, bPos int) bool {
 		if aBlk == bBlk {
@@ -418,18 +369,7 @@ func planCallerByValCells(
 			if !elemT.Valid() || elemT.Size() <= 0 || elemT.Size() > 64 || elemT.Align() > wordSize || isLargeAggregateType(elemT) {
 				continue
 			}
-			ptrID, memID := ssa.NoValue, ssa.NoValue
-			for j := vi + 1; j < b.NumValues(); j++ {
-				sv := b.Value(j)
-				if sv.Op() != goir.OpSelectN || sv.NumArgs() != 1 || sv.ArgID(0) != vid {
-					break
-				}
-				if sv.IsMemory() {
-					memID = sv.ID()
-				} else if sv.AuxInt() == 0 {
-					ptrID = sv.ID()
-				}
-			}
+			ptrID, memID := goir.FindAdjacentTupleProjs(b, vi, vid)
 			if ptrID == ssa.NoValue || memID == ssa.NoValue || excluded[ptrID] || usedInCtrl[ptrID] {
 				continue
 			}

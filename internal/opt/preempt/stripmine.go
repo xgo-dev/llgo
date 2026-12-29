@@ -388,41 +388,61 @@ func maxIntForType(signed bool, bits int) int64 {
 	return int64((uint64(1) << bits) - 1)
 }
 
+func wireStripOrigEdge(
+	rw *goir.CFGRewriter,
+	srcOld ssa.BlockID,
+	se goir.Edge,
+	edgeIdx int,
+	curMem ssa.ValueID,
+	visited []bool,
+	memPhiOf []ssa.ValueID,
+	spec goir.BlockSpec,
+) goir.BlockSpec {
+	succOrig := se.Block()
+	origPredIdx := se.Index()
+	if !visited[succOrig] {
+		rw.RecordPredEdge(succOrig, srcOld, origPredIdx)
+		return spec
+	}
+	var phis []goir.PhiIncoming
+	if mp := memPhiOf[succOrig]; mp != ssa.NoValue {
+		phis = append(phis, goir.PhiIncoming{Phi: mp, Value: curMem})
+	}
+	phis = rw.AppendEdgePhis(succOrig, origPredIdx, rw.Lookup, phis)
+	if len(phis) > 0 {
+		spec = spec.WithEdgePhis(edgeIdx, phis...)
+	}
+	return spec
+}
+
 // emitStripMinedHeader emits H_outer -> {H_poll, exitSucc}, H_poll -> {H_preempt, H_stripInit},
 // the overflow-proof strip limit computation, and H_inner (with inner Phis),
 // returning the inner state for body cloning.
 func emitStripMinedHeader(
-	fb *goir.FuncBuilder,
+	rw *goir.CFGRewriter,
 	fn goir.Func,
 	pl *stripMinePlan,
 	hb ssa.BlockID,
 	curMem ssa.ValueID,
-	outerPhis []clonedDataPhi,
-	valMap []ssa.ValueID,
-	lookup func(ssa.ValueID) ssa.ValueID,
 	pt *pollTypes,
 	st *stripMineState,
-	headBlk []ssa.BlockID,
 	visited []bool,
-	wiredOrigPreds [][]int,
 	memPhiOf []ssa.ValueID,
-	dataPhisOf [][]clonedDataPhi,
 ) {
+	fb := rw.Builder()
 	origBlk := fn.Block(pl.header)
 
 	// 1. Emit original pure header instructions (including loop-invariant bounds
 	//    and exit cond) on hb (H_outer).
-	hDst := fb.Block(hb)
 	for vi := range origBlk.NumValues() {
 		v := origBlk.Value(vi)
 		if v.Op() == goir.OpPhi {
 			continue
 		}
-		newID, _ := cloneInstruction(hDst, fb, v, curMem, lookup)
-		valMap[v.ID()] = newID
+		clonePreemptInst(rw, hb, v, curMem, rw.Lookup)
 	}
-	condID := lookup(origBlk.Control(0))
-	exitNew := headBlk[pl.exitSucc]
+	condID := rw.Lookup(origBlk.Control(0))
+	exitNew := rw.Block(pl.exitSucc)
 
 	// Determine outgoing edge index for exitSucc in origBlk so NewEdgePhis matches.
 	var exitSpec goir.BlockSpec
@@ -434,25 +454,7 @@ func emitStripMinedHeader(
 		exitSpec = goir.If(condID, st.checkBackBlk, exitNew)
 		exitEdgeIdx = 1
 	}
-	se := origBlk.SuccEdge(exitEdgeIdx)
-	if !visited[pl.exitSucc] {
-		wiredOrigPreds[pl.exitSucc] = append(wiredOrigPreds[pl.exitSucc], se.Index())
-	} else {
-		var phis []goir.PhiIncoming
-		if mp := memPhiOf[pl.exitSucc]; mp != ssa.NoValue {
-			phis = append(phis, goir.PhiIncoming{Phi: mp, Value: curMem})
-		}
-		for _, dp := range dataPhisOf[pl.exitSucc] {
-			origPhi := fn.Value(dp.origID)
-			phis = append(phis, goir.PhiIncoming{
-				Phi:   dp.newID,
-				Value: lookup(origPhi.ArgID(se.Index())),
-			})
-		}
-		if len(phis) > 0 {
-			exitSpec = exitSpec.WithEdgePhis(exitEdgeIdx, phis...)
-		}
-	}
+	exitSpec = wireStripOrigEdge(rw, pl.header, origBlk.SuccEdge(exitEdgeIdx), exitEdgeIdx, curMem, visited, memPhiOf, exitSpec)
 	fb.SetBlock(hb, exitSpec)
 	fb.SetBlockLoc(hb, origBlk.TermLoc(), origBlk.TermInlSite())
 
@@ -484,8 +486,8 @@ func emitStripMinedHeader(
 	//      limit = (sat < nLast) ? sat : nLast
 	memStrip := fb.AddPhi(st.stripInit, pt.memTID, curMem, mAtomic.ID(), mPreempt.ID())
 	ivTID := fn.Value(pl.ivPhi).TypeID()
-	ivOuter := lookup(pl.ivPhi)
-	boundNew := lookup(pl.boundVal)
+	ivOuter := rw.Lookup(pl.ivPhi)
+	boundNew := rw.Lookup(pl.boundVal)
 
 	initB := fb.Block(st.stripInit)
 	nLast := boundNew
@@ -525,21 +527,21 @@ func emitStripMinedHeader(
 		st.innerMemPhi = ssa.NoValue
 		st.innerMemOut = memStrip
 	}
-	st.innerData = make([]clonedDataPhi, 0, len(outerPhis))
-	for _, dp := range outerPhis {
-		inPhi := fb.AddPhi(st.innerHdr, fn.Value(dp.origID).TypeID(), dp.newID)
-		copyValMeta(fb.Value(inPhi), fn.Value(dp.origID))
-		st.innerData = append(st.innerData, clonedDataPhi{origID: dp.origID, newID: inPhi})
-		st.outerToIn[dp.origID] = inPhi
+	oldPhis, newPhis := rw.EmittedPhis(pl.header)
+	st.innerData = make([]clonedDataPhi, 0, len(oldPhis))
+	for i, origID := range oldPhis {
+		inPhi := fb.AddPhi(st.innerHdr, fn.Value(origID).TypeID(), newPhis[i])
+		copyValMeta(fb.Value(inPhi), fn.Value(origID))
+		st.innerData = append(st.innerData, clonedDataPhi{origID: origID, newID: inPhi})
+		st.outerToIn[origID] = inPhi
 	}
-	fb.SetBlock(st.innerHdr, goir.Plain(headBlk[pl.bodySucc]))
-	// Record H_inner -> bodySucc edge for bodySucc's wiredOrigPreds using the
-	// original header -> bodySucc predecessor index.
+	fb.SetBlock(st.innerHdr, goir.Plain(rw.Block(pl.bodySucc)))
+	// Record H_inner -> bodySucc edge using the original header -> bodySucc predecessor index.
 	bodyEdgeIdx := 0
 	if origBlk.Succ(1) == pl.bodySucc {
 		bodyEdgeIdx = 1
 	}
-	wiredOrigPreds[pl.bodySucc] = append(wiredOrigPreds[pl.bodySucc], origBlk.SuccEdge(bodyEdgeIdx).Index())
+	rw.RecordPredEdge(pl.bodySucc, pl.header, origBlk.SuccEdge(bodyEdgeIdx).Index())
 }
 
 // emitStripMinedCounterHeader emits trip-counter strip-mining for non-unit-stride,
@@ -553,22 +555,17 @@ func emitStripMinedHeader(
 // strictly dominates every block originally dominated by H, so updating valMap
 // to H_inner's cloned Phis and values preserves exact SSA dominance everywhere.
 func emitStripMinedCounterHeader(
-	fb *goir.FuncBuilder,
+	rw *goir.CFGRewriter,
 	fn goir.Func,
 	pl *stripMinePlan,
 	hb ssa.BlockID,
 	curMem ssa.ValueID,
-	outerPhis []clonedDataPhi,
-	valMap []ssa.ValueID,
-	lookup func(ssa.ValueID) ssa.ValueID,
 	pt *pollTypes,
 	st *stripMineState,
-	headBlk []ssa.BlockID,
 	visited []bool,
-	wiredOrigPreds [][]int,
 	memPhiOf []ssa.ValueID,
-	dataPhisOf [][]clonedDataPhi,
 ) {
+	fb := rw.Builder()
 	origBlk := fn.Block(pl.header)
 
 	// 1. H_outer: relaxed atomic load of runtime.rtPreemptFlag + cold branch.
@@ -603,49 +600,28 @@ func emitStripMinedCounterHeader(
 		st.innerMemOut = memStrip
 	}
 	st.cntPhi = fb.AddPhi(st.innerHdr, pt.u32TID, cChunk)
-	st.innerData = make([]clonedDataPhi, 0, len(outerPhis))
-	for _, dp := range outerPhis {
-		inPhi := fb.AddPhi(st.innerHdr, fn.Value(dp.origID).TypeID(), dp.newID)
-		copyValMeta(fb.Value(inPhi), fn.Value(dp.origID))
-		st.innerData = append(st.innerData, clonedDataPhi{origID: dp.origID, newID: inPhi})
-		st.outerToIn[dp.origID] = inPhi
-		valMap[dp.origID] = inPhi
+	oldPhis, newPhis := rw.EmittedPhis(pl.header)
+	st.innerData = make([]clonedDataPhi, 0, len(oldPhis))
+	for i, origID := range oldPhis {
+		inPhi := fb.AddPhi(st.innerHdr, fn.Value(origID).TypeID(), newPhis[i])
+		copyValMeta(fb.Value(inPhi), fn.Value(origID))
+		st.innerData = append(st.innerData, clonedDataPhi{origID: origID, newID: inPhi})
+		st.outerToIn[origID] = inPhi
+		rw.MapValue(origID, inPhi)
 	}
 
-	inDst := fb.Block(st.innerHdr)
 	for vi := range origBlk.NumValues() {
 		v := origBlk.Value(vi)
 		if v.Op() == goir.OpPhi {
 			continue
 		}
-		newID, _ := cloneInstruction(inDst, fb, v, st.innerMemOut, lookup)
-		valMap[v.ID()] = newID
+		clonePreemptInst(rw, st.innerHdr, v, st.innerMemOut, rw.Lookup)
 	}
 
-	condID := lookup(origBlk.Control(0))
-	spec := goir.If(condID, headBlk[origBlk.Succ(0)], headBlk[origBlk.Succ(1)])
+	condID := rw.Lookup(origBlk.Control(0))
+	spec := goir.If(condID, rw.Block(origBlk.Succ(0)), rw.Block(origBlk.Succ(1)))
 	for ei := range origBlk.NumSuccs() {
-		se := origBlk.SuccEdge(ei)
-		succOrig := se.Block()
-		origPredIdx := se.Index()
-		if !visited[succOrig] {
-			wiredOrigPreds[succOrig] = append(wiredOrigPreds[succOrig], origPredIdx)
-			continue
-		}
-		var phis []goir.PhiIncoming
-		if mp := memPhiOf[succOrig]; mp != ssa.NoValue {
-			phis = append(phis, goir.PhiIncoming{Phi: mp, Value: st.innerMemOut})
-		}
-		for _, dp := range dataPhisOf[succOrig] {
-			origPhi := fn.Value(dp.origID)
-			phis = append(phis, goir.PhiIncoming{
-				Phi:   dp.newID,
-				Value: lookup(origPhi.ArgID(origPredIdx)),
-			})
-		}
-		if len(phis) > 0 {
-			spec = spec.WithEdgePhis(ei, phis...)
-		}
+		spec = wireStripOrigEdge(rw, pl.header, origBlk.SuccEdge(ei), ei, st.innerMemOut, visited, memPhiOf, spec)
 	}
 	fb.SetBlock(st.innerHdr, spec)
 	fb.SetBlockLoc(st.innerHdr, origBlk.TermLoc(), origBlk.TermInlSite())

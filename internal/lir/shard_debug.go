@@ -5,6 +5,118 @@ import (
 	"slices"
 )
 
+// debugTableRemapper compacts source-file and logical DebugType tables from a
+// source CGU into destination slices using O(1) flat remap arrays, shared by
+// filterShardDebugFromPlan (materialization) and hashPlannedShard (lazy hashing).
+type debugTableRemapper struct {
+	src          *CGU
+	files        *[]string
+	fileIndex    *map[string]uint32
+	dbgTypes     *[]DebugType
+	fileMap      []uint32 // 1-based mapped FileIdx+1 (0 = unmapped)
+	usedFiles    []uint32
+	dbgTypeMap   []DebugTypeID // 1-based mapped DebugTypeID (0 = unmapped)
+	usedDbgTypes []DebugTypeID
+	track        bool
+}
+
+func newDebugTableRemapper(
+	src *CGU,
+	files *[]string,
+	fileIndex *map[string]uint32,
+	dbgTypes *[]DebugType,
+	track bool,
+) debugTableRemapper {
+	maxFiles := max(len(src.Debug.Files), len(src.SrcFiles))
+	return debugTableRemapper{
+		src:        src,
+		files:      files,
+		fileIndex:  fileIndex,
+		dbgTypes:   dbgTypes,
+		fileMap:    make([]uint32, maxFiles+1),
+		dbgTypeMap: make([]DebugTypeID, len(src.Debug.Types)+1),
+		track:      track,
+	}
+}
+
+func (r *debugTableRemapper) reset() {
+	for _, old := range r.usedFiles {
+		r.fileMap[old] = 0
+	}
+	r.usedFiles = r.usedFiles[:0]
+	for _, old := range r.usedDbgTypes {
+		r.dbgTypeMap[old] = 0
+	}
+	r.usedDbgTypes = r.usedDbgTypes[:0]
+}
+
+func (r *debugTableRemapper) mapFile(old uint32) uint32 {
+	if old == 0 {
+		return 0
+	}
+	if int(old) < len(r.fileMap) {
+		if enc := r.fileMap[old]; enc != 0 {
+			return enc - 1
+		}
+	}
+	var path string
+	if int(old) <= len(r.src.Debug.Files) {
+		path = r.src.Debug.Files[old-1]
+	} else {
+		path = r.src.SrcFile(old)
+	}
+	nid := internCleanSrcFile(r.files, r.fileIndex, path)
+	if int(old) >= len(r.fileMap) {
+		grown := make([]uint32, int(old)+1)
+		copy(grown, r.fileMap)
+		r.fileMap = grown
+	}
+	r.fileMap[old] = nid + 1
+	if r.track {
+		r.usedFiles = append(r.usedFiles, old)
+	}
+	return nid
+}
+
+func (r *debugTableRemapper) mapLoc(loc SrcLoc) SrcLoc {
+	if loc.FileIdx != 0 {
+		loc.FileIdx = r.mapFile(loc.FileIdx)
+	}
+	return loc
+}
+
+func (r *debugTableRemapper) mapDebugType(old DebugTypeID) DebugTypeID {
+	if old == 0 || int(old) > len(r.src.Debug.Types) {
+		return 0
+	}
+	if nid := r.dbgTypeMap[old]; nid != 0 {
+		return nid
+	}
+	// Reserve slot first so recursive pointer/struct cycles terminate cleanly.
+	orig := r.src.Debug.Types[old-1]
+	placeholder := orig
+	placeholder.Elem = 0
+	placeholder.Fields = nil
+	*r.dbgTypes = append(*r.dbgTypes, placeholder)
+	nid := DebugTypeID(len(*r.dbgTypes))
+	r.dbgTypeMap[old] = nid
+	if r.track {
+		r.usedDbgTypes = append(r.usedDbgTypes, old)
+	}
+
+	mapped := orig
+	mapped.Elem = r.mapDebugType(orig.Elem)
+	if len(orig.Fields) > 0 {
+		mapped.Fields = make([]DebugField, len(orig.Fields))
+		for fi, fld := range orig.Fields {
+			fld.Type = r.mapDebugType(fld.Type)
+			mapped.Fields[fi] = fld
+		}
+	}
+	(*r.dbgTypes)[nid-1] = mapped
+	return nid
+}
+
 // filterShardDebugFromPlan copies the source DebugInfo header (rewriting UnitName
 // to sc.ID), retains the subprograms selected in entry.debugSubprogIdxs, and
 // compacts both source-file and logical DebugType tables to entries reachable
@@ -32,81 +144,27 @@ func filterShardDebugFromPlan(
 	out.Files = nil
 	out.Types = nil
 	out.Subprograms = make([]DebugSubprogram, 0, len(subprogIdxs))
-
-	fileMap := make(map[uint32]uint32)
-	mapFile := func(old uint32) uint32 {
-		if old == 0 {
-			return 0
-		}
-		if nid, ok := fileMap[old]; ok {
-			return nid
-		}
-		var path string
-		if int(old) <= len(src.Files) {
-			path = src.Files[old-1]
-		} else {
-			path = srcCGU.SrcFile(old)
-		}
-		nid := sc.InternSrcFile(path)
-		fileMap[old] = nid
-		return nid
-	}
-	mapLoc := func(loc SrcLoc) SrcLoc {
-		if loc.FileIdx != 0 {
-			loc.FileIdx = mapFile(loc.FileIdx)
-		}
-		return loc
-	}
-
-	typeMap := make(map[DebugTypeID]DebugTypeID)
-	var mapDebugType func(DebugTypeID) DebugTypeID
-	mapDebugType = func(old DebugTypeID) DebugTypeID {
-		if old == 0 || int(old) > len(src.Types) {
-			return 0
-		}
-		if nid, ok := typeMap[old]; ok {
-			return nid
-		}
-		// Reserve slot first so recursive pointer/struct cycles terminate cleanly.
-		orig := src.Types[old-1]
-		placeholder := orig
-		placeholder.Elem = 0
-		placeholder.Fields = nil
-		nid := sc.AddDebugType(placeholder)
-		typeMap[old] = nid
-
-		mapped := orig
-		mapped.Elem = mapDebugType(orig.Elem)
-		if len(orig.Fields) > 0 {
-			mapped.Fields = make([]DebugField, len(orig.Fields))
-			for fi, fld := range orig.Fields {
-				fld.Type = mapDebugType(fld.Type)
-				mapped.Fields[fi] = fld
-			}
-		}
-		sc.SetDebugType(nid, mapped)
-		return nid
-	}
+	dr := newDebugTableRemapper(srcCGU, &sc.SrcFiles, &sc.srcFileIndex, &sc.DebugTypes, false)
 
 	for _, spIdx := range subprogIdxs {
 		sp := &src.Subprograms[spIdx]
 		cp := *sp
-		cp.Loc = mapLoc(sp.Loc)
-		cp.RetDebugType = mapDebugType(sp.RetDebugType)
+		cp.Loc = dr.mapLoc(sp.Loc)
+		cp.RetDebugType = dr.mapDebugType(sp.RetDebugType)
 		if len(sp.Vars) > 0 {
 			cp.Vars = make([]DebugVar, len(sp.Vars))
 			for vi, dv := range sp.Vars {
 				dv.TypeID = tr.remap(dv.TypeID)
-				dv.DebugType = mapDebugType(dv.DebugType)
-				dv.Loc = mapLoc(dv.Loc)
+				dv.DebugType = dr.mapDebugType(dv.DebugType)
+				dv.Loc = dr.mapLoc(dv.Loc)
 				cp.Vars[vi] = dv
 			}
 		}
 		if len(sp.InlSites) > 0 {
 			cp.InlSites = make([]DebugInlSite, len(sp.InlSites))
 			for ii, inl := range sp.InlSites {
-				inl.CalleeLoc = mapLoc(inl.CalleeLoc)
-				inl.CallLoc = mapLoc(inl.CallLoc)
+				inl.CalleeLoc = dr.mapLoc(inl.CalleeLoc)
+				inl.CallLoc = dr.mapLoc(inl.CallLoc)
 				cp.InlSites[ii] = inl
 			}
 		}
@@ -117,21 +175,21 @@ func filterShardDebugFromPlan(
 	// on functions retained in this shard so every FileIdx matches out.Files.
 	for _, fn := range sc.Funcs {
 		for vi := range fn.values {
-			fn.values[vi].Loc = mapLoc(fn.values[vi].Loc)
+			fn.values[vi].Loc = dr.mapLoc(fn.values[vi].Loc)
 		}
 		for bi := range fn.blocks {
-			fn.blocks[bi].termLoc = mapLoc(fn.blocks[bi].termLoc)
+			fn.blocks[bi].termLoc = dr.mapLoc(fn.blocks[bi].termLoc)
 		}
 		if fn.DebugMeta != nil {
-			fn.DebugMeta.Loc = mapLoc(fn.DebugMeta.Loc)
-			fn.DebugMeta.RetDebugType = mapDebugType(fn.DebugMeta.RetDebugType)
+			fn.DebugMeta.Loc = dr.mapLoc(fn.DebugMeta.Loc)
+			fn.DebugMeta.RetDebugType = dr.mapDebugType(fn.DebugMeta.RetDebugType)
 			for vi := range fn.DebugMeta.Vars {
-				fn.DebugMeta.Vars[vi].Loc = mapLoc(fn.DebugMeta.Vars[vi].Loc)
-				fn.DebugMeta.Vars[vi].DebugType = mapDebugType(fn.DebugMeta.Vars[vi].DebugType)
+				fn.DebugMeta.Vars[vi].Loc = dr.mapLoc(fn.DebugMeta.Vars[vi].Loc)
+				fn.DebugMeta.Vars[vi].DebugType = dr.mapDebugType(fn.DebugMeta.Vars[vi].DebugType)
 			}
 			for ii := range fn.DebugMeta.InlSites {
-				fn.DebugMeta.InlSites[ii].CalleeLoc = mapLoc(fn.DebugMeta.InlSites[ii].CalleeLoc)
-				fn.DebugMeta.InlSites[ii].CallLoc = mapLoc(fn.DebugMeta.InlSites[ii].CallLoc)
+				fn.DebugMeta.InlSites[ii].CalleeLoc = dr.mapLoc(fn.DebugMeta.InlSites[ii].CalleeLoc)
+				fn.DebugMeta.InlSites[ii].CallLoc = dr.mapLoc(fn.DebugMeta.InlSites[ii].CallLoc)
 			}
 		}
 	}
@@ -186,17 +244,21 @@ func compactShardSrcFiles(srcCGU, sc *CGU) {
 	if len(srcCGU.SrcFiles) == 0 {
 		return
 	}
-	fileMap := make(map[uint32]uint32)
+	fileMap := make([]uint32, len(srcCGU.SrcFiles)+1)
 	mapLoc := func(loc SrcLoc) SrcLoc {
 		if loc.FileIdx == 0 {
 			return loc
 		}
-		if nid, ok := fileMap[loc.FileIdx]; ok {
-			loc.FileIdx = nid
-			return loc
+		if int(loc.FileIdx) < len(fileMap) {
+			if enc := fileMap[loc.FileIdx]; enc != 0 {
+				loc.FileIdx = enc - 1
+				return loc
+			}
 		}
 		nid := sc.InternSrcFile(srcCGU.SrcFile(loc.FileIdx))
-		fileMap[loc.FileIdx] = nid
+		if int(loc.FileIdx) < len(fileMap) {
+			fileMap[loc.FileIdx] = nid + 1
+		}
 		loc.FileIdx = nid
 		return loc
 	}
