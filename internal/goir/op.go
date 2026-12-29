@@ -313,6 +313,7 @@ const (
 	FlagExternWeak                           // OpGlobalAddr / OpFuncAddr targets an extern_weak symbol that may link as NULL
 	FlagRelaxedAtomic                        // OpLoad performs a provenance-gated relaxed atomic read (stdlib internal/sync.Mutex.state spin-reads)
 	FlagCrossSuspend                         // Non-escaping allocation whose lifetime crosses a MaySuspend site (Per-G LIFO dstack candidate)
+	FlagDStackSlot                           // Allocation rewritten by coro/dstack with an explicit Per-G LIFO dstack slot pointer operand
 )
 
 const (

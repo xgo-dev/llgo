@@ -401,6 +401,33 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 					return fmt.Errorf("goir: %s %s OpSelectN arg has type %s, want tuple or struct", f.Sym(), vid, srcT)
 				}
 			}
+			if vd.flags&FlagDStackSlot != 0 {
+				var slotIdx int
+				switch vd.op {
+				case OpMakeClosure:
+					if v.NumArgs() < 2 {
+						return fmt.Errorf("goir: %s %s FlagDStackSlot OpMakeClosure has %d args, want >= 2", f.Sym(), vid, v.NumArgs())
+					}
+					slotIdx = v.NumArgs() - 1
+				case OpMakeIface, OpConvert:
+					if v.NumArgs() != 2 {
+						return fmt.Errorf("goir: %s %s FlagDStackSlot %s has %d args, want 2", f.Sym(), vid, vd.op, v.NumArgs())
+					}
+					slotIdx = 1
+				case OpSliceMake:
+					if v.NumArgs() != 3 {
+						return fmt.Errorf("goir: %s %s FlagDStackSlot OpSliceMake has %d args, want 3", f.Sym(), vid, v.NumArgs())
+					}
+					slotIdx = 0
+				default:
+					return fmt.Errorf("goir: %s %s FlagDStackSlot is invalid on %s", f.Sym(), vid, vd.op)
+				}
+				sk := v.Arg(slotIdx).Type().Kind()
+				if sk != TypeUnsafePtr && sk != TypePointer {
+					return fmt.Errorf("goir: %s %s FlagDStackSlot %s slot arg[%d] has non-pointer type %s",
+						f.Sym(), vid, vd.op, slotIdx, v.Arg(slotIdx).Type())
+				}
+			}
 		}
 	}
 

@@ -427,3 +427,119 @@ func BenchmarkDStackCrossSuspendClosure(b *testing.B) {
 	}
 	dstackBenchSink = acc
 }
+
+type dstackFinTarget [4]int64
+
+//go:noinline
+func dstackAliasSlicePair(x []*dstackFinTarget) ([]*dstackFinTarget, []*dstackFinTarget) {
+	return x, x
+}
+
+//go:noinline
+func dstackWaitFin(done <-chan struct{}) bool {
+	for i := 0; i < 16; i++ {
+		runtime.GC()
+		runtime.Gosched()
+		select {
+		case <-done:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+//go:noinline
+func dstackCallOverflowClosure(f func(int64) int64, x int64) int64 {
+	dstackYieldOnce()
+	return f(x)
+}
+
+func TestDStackDeadObjectFinalizerCollected(t *testing.T) {
+	// 1. Array + boxed slice interface packed into dstack across suspend must keep
+	// target alive until last use, then allow GC + finalizer before function return.
+	t.Run("BoxedSliceArray", func(t *testing.T) {
+		const magic = 8675309
+		s := [10]*dstackFinTarget{{magic}}
+		done := make(chan struct{})
+		runtime.SetFinalizer(s[0], func(p *dstackFinTarget) { close(done) })
+
+		var h, _ any = dstackAliasSlicePair(s[:])
+		if dstackWaitFin(done) {
+			t.Fatal("dstack target GC'd early before last use")
+		}
+		if h.([]*dstackFinTarget)[0][0] != magic {
+			t.Fatal("corrupted target value")
+		}
+		if !dstackWaitFin(done) {
+			t.Fatal("dstack target never GC'd after last use before function return")
+		}
+	})
+
+	// 2. Two staggered pointer-bearing dstack objects in the same frame: first dies
+	// and is collected while second remains live, then second is collected.
+	t.Run("StaggeredLifetimes", func(t *testing.T) {
+		a := &[2]*dstackFinTarget{{111}}
+		b := &[2]*dstackFinTarget{{222}}
+		doneA := make(chan struct{})
+		doneB := make(chan struct{})
+		runtime.SetFinalizer(a[0], func(p *dstackFinTarget) { close(doneA) })
+		runtime.SetFinalizer(b[0], func(p *dstackFinTarget) { close(doneB) })
+
+		dstackYieldOnce()
+		if a[0][0] != 111 {
+			t.Fatal("lost a[0]")
+		}
+		// a is dead now; b is still live.
+		if !dstackWaitFin(doneA) {
+			t.Fatal("first dstack object never GC'd after its last use")
+		}
+		if dstackWaitFin(doneB) {
+			t.Fatal("second dstack object GC'd early while still live")
+		}
+		if b[0][0] != 222 {
+			t.Fatal("lost b[0]")
+		}
+		// b is dead now.
+		if !dstackWaitFin(doneB) {
+			t.Fatal("second dstack object never GC'd after its last use")
+		}
+	})
+
+	// 3. Loop-allocated pointer-bearing dstack object must be re-armed on each
+	// iteration and collected after last use before the next iteration.
+	t.Run("LoopReentry", func(t *testing.T) {
+		for iter := int64(1); iter <= 3; iter++ {
+			box := &[2]*dstackFinTarget{{iter * 10}}
+			done := make(chan struct{})
+			runtime.SetFinalizer(box[0], func(p *dstackFinTarget) { close(done) })
+
+			if dstackWaitFin(done) {
+				t.Fatalf("iter %d: GC'd early", iter)
+			}
+			if box[0][0] != iter*10 {
+				t.Fatalf("iter %d: got %d, want %d", iter, box[0][0], iter*10)
+			}
+			if !dstackWaitFin(done) {
+				t.Fatalf("iter %d: never GC'd after last use", iter)
+			}
+		}
+	})
+
+	// 4. Cross-suspend closure with integer + interface captures overflowing the 512B
+	// dstack frame must fall back cleanly to heap without clobbering captures.
+	t.Run("OverflowClosureCaptures", func(t *testing.T) {
+		var big [63]int64 // 504B fills dstack frame so trailing closure overflows
+		big[0] = 7
+		big[62] = 9
+		bias := int64(100)
+		tag := any(int64(23))
+		fn := func(x int64) int64 {
+			return x + bias + tag.(int64)
+		}
+		got := dstackCallOverflowClosure(fn, big[0]+big[62])
+		if got != 139 {
+			t.Fatalf("overflow closure got %d, want 139", got)
+		}
+	})
+}

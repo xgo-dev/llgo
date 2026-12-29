@@ -20,7 +20,7 @@ func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
 		ptrVal = fl.getVal(v.ArgID(0))
 		lenVal = fl.coerceToWord(v.Arg(1), fl.getVal(v.ArgID(1)))
 		capVal = fl.coerceToWord(v.Arg(2), fl.getVal(v.ArgID(2)))
-		if v.HasFlag(goir.FlagCrossSuspend) {
+		if v.HasFlag(goir.FlagDStackSlot) {
 			fl.emitDStackSliceLenGuard(v, lenVal, capVal)
 		}
 	} else {

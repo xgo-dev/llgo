@@ -389,3 +389,98 @@ func Run() int {
 		t.Fatal("mixedprune lowered deadFn")
 	}
 }
+
+func TestLowerCrossSuspendClosurePackedAndUnpacked(t *testing.T) {
+	pkg := goir.NewPackage("demo/csclo", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+	anyT := pkg.AddInterfaceType("any", nil)
+	fnSig := pkg.AddFuncType(nil, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	fbT := pkg.NewFuncBuilder("demo/csclo.target", fnSig)
+	bt := fbT.NewBlock()
+	c1 := bt.AddConstInt(i64, 1)
+	bt.Set(goir.Ret(c1.ID()))
+	pkg.AddFunc(fbT)
+	symTarget := pkg.AddSymbol("demo/csclo.target")
+
+	// (1) Unpacked FlagCrossSuspend OpMakeClosure with (i64, i64) captures:
+	// MUST NOT treat capture 1 (i64) as a dstack slot; uses runtime.gcAllocNoScan.
+	fbInt := pkg.NewFuncBuilder("demo/csclo.UnpackedIntCaps", pkg.AddFuncType([]goir.TypeID{i64, i64}, []goir.TypeID{fnSig}, directive.CallConvGo, false))
+	bInt := fbInt.NewBlock()
+	resInt, _ := bInt.AddMemOp(goir.OpMakeClosure, fbInt.InitMem(), 0, symTarget, 0, []goir.TypeID{fnSig}, fbInt.Param(0), fbInt.Param(1))
+	resInt[0].Arg(0).AddFlags(goir.FlagNoScan | goir.FlagCrossSuspend)
+	bInt.Set(goir.Ret(resInt[0].ID()))
+	pkg.AddFunc(fbInt)
+
+	// (2) Unpacked FlagCrossSuspend OpMakeClosure with (i64, any) captures:
+	// MUST NOT treat capture 1 ({ptr, ptr}) as a dstack slot; uses runtime.makeClosure.
+	fbAny := pkg.NewFuncBuilder("demo/csclo.UnpackedIfaceCaps", pkg.AddFuncType([]goir.TypeID{i64, anyT}, []goir.TypeID{fnSig}, directive.CallConvGo, false))
+	bAny := fbAny.NewBlock()
+	resAny, _ := bAny.AddMemOp(goir.OpMakeClosure, fbAny.InitMem(), 0, symTarget, 0, []goir.TypeID{fnSig}, fbAny.Param(0), fbAny.Param(1))
+	resAny[0].Arg(0).AddFlags(goir.FlagCrossSuspend)
+	bAny.Set(goir.Ret(resAny[0].ID()))
+	pkg.AddFunc(fbAny)
+
+	// (3) Packed FlagDStackSlot OpMakeClosure with (i64, i64, unsafe.Pointer):
+	// stores fnAddr + both i64 captures into trailing ptr slot with zero heap alloc.
+	fbPack := pkg.NewFuncBuilder("demo/csclo.PackedSlot", pkg.AddFuncType([]goir.TypeID{i64, i64, uptr}, []goir.TypeID{fnSig}, directive.CallConvGo, false))
+	bPack := fbPack.NewBlock()
+	resPack, _ := bPack.AddMemOp(goir.OpMakeClosure, fbPack.InitMem(), 0, symTarget, 0, []goir.TypeID{fnSig}, fbPack.Param(0), fbPack.Param(1), fbPack.Param(2))
+	resPack[0].Arg(0).AddFlags(goir.FlagNoScan | goir.FlagDStackSlot)
+	bPack.Set(goir.Ret(resPack[0].ID()))
+	pkg.AddFunc(fbPack)
+
+	pkg.Freeze()
+	if err := pkg.Verify(); err != nil {
+		t.Fatalf("pkg.Verify: %v", err)
+	}
+
+	spec := &target.Spec{GOOS: "darwin", GOARCH: "arm64"}
+	cgu, err := lower.Run(pkg, nil, lower.Options{
+		Target: spec,
+		GCCaps: gc.ProfilePrecise.Caps(),
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	if got := countCallSym(cgu.Func("demo/csclo.UnpackedIntCaps"), "runtime.gcAllocNoScan"); got != 1 {
+		t.Fatalf("UnpackedIntCaps gcAllocNoScan = %d, want 1", got)
+	}
+	if got := countCallSym(cgu.Func("demo/csclo.UnpackedIfaceCaps"), "runtime.makeClosure"); got != 1 {
+		t.Fatalf("UnpackedIfaceCaps makeClosure = %d, want 1", got)
+	}
+	lfPack := cgu.Func("demo/csclo.PackedSlot")
+	if countCallSym(lfPack, "runtime.gcAllocNoScan") != 0 || countCallSym(lfPack, "runtime.makeClosure") != 0 {
+		t.Fatalf("PackedSlot unexpectedly heap-allocated closure")
+	}
+
+	// (4) Malformed FlagDStackSlot with non-ptr trailing arg must be rejected by both Verify and lower.Run.
+	badPkg := goir.NewPackage("demo/badclo", 8, 8)
+	bi64 := badPkg.AddBasicType(goir.TypeInt64)
+	bfnSig := badPkg.AddFuncType(nil, []goir.TypeID{bi64}, directive.CallConvGo, false)
+	bfbT := badPkg.NewFuncBuilder("demo/badclo.target", bfnSig)
+	bbt := bfbT.NewBlock()
+	bc1 := bbt.AddConstInt(bi64, 1)
+	bbt.Set(goir.Ret(bc1.ID()))
+	badPkg.AddFunc(bfbT)
+	bsym := badPkg.AddSymbol("demo/badclo.target")
+
+	bfb := badPkg.NewFuncBuilder("demo/badclo.BadSlot", badPkg.AddFuncType([]goir.TypeID{bi64, bi64}, []goir.TypeID{bfnSig}, directive.CallConvGo, false))
+	bb := bfb.NewBlock()
+	bres, _ := bb.AddMemOp(goir.OpMakeClosure, bfb.InitMem(), 0, bsym, 0, []goir.TypeID{bfnSig}, bfb.Param(0), bfb.Param(1))
+	bres[0].Arg(0).AddFlags(goir.FlagDStackSlot)
+	bb.Set(goir.Ret(bres[0].ID()))
+	badPkg.AddFunc(bfb)
+
+	if err := badPkg.VerifyAndFreeze(); err == nil {
+		t.Fatal("badPkg.VerifyAndFreeze unexpectedly accepted non-ptr FlagDStackSlot OpMakeClosure")
+	}
+	if _, err := lower.Run(badPkg, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps()}); err == nil {
+		t.Fatal("lower.Run unexpectedly accepted non-ptr FlagDStackSlot OpMakeClosure")
+	}
+}
