@@ -28,7 +28,7 @@ func isEffGateMutexSym(sym string) bool {
 // Stage 4 devirtualization/const-folding eliminated all suspend sites AND dead
 // reflection-retained methods whose IPA facts remain conservatively true).
 func computePostOptLocalMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, liveSet map[string]bool) map[string]bool {
-	if pkg == nil || facts == nil || facts.ProgramCaps().PluginHostOpenWorld {
+	if pkg == nil || facts == nil || facts.UsesDynamicIfaceMethod() {
 		return nil
 	}
 	pkgPath := pkg.PkgPath()
@@ -148,7 +148,7 @@ func tailCalleeMayRecover(pkg *goir.Package, cv goir.Value, facts *ipa.ProgramFa
 		}
 		return facts.Func(sym).MayRecover()
 	case goir.OpIfaceCall:
-		if facts == nil || facts.IsSharedStdPkg(pkg.PkgPath()) || facts.ProgramCaps().PluginHostOpenWorld {
+		if facts == nil || facts.IsSharedStdPkg(pkg.PkgPath()) || facts.UsesDynamicIfaceMethod() {
 			return true
 		}
 		return facts.IfaceSlotForPkg(pkg.PkgPath(), goir.IfaceCallSlotKey(cv)).MayRecover()
@@ -173,7 +173,7 @@ func isPureTailSuspendSite(pkg *goir.Package, fn goir.Func, s *siteInfo, facts *
 			return false
 		}
 	case goir.OpIfaceCall:
-		if facts == nil || facts.IsSharedStdPkg(pkg.PkgPath()) || facts.ProgramCaps().PluginHostOpenWorld {
+		if facts == nil || facts.IsSharedStdPkg(pkg.PkgPath()) || facts.UsesDynamicIfaceMethod() {
 			return false
 		}
 	default:

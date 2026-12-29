@@ -543,7 +543,7 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 // compiler-owned internal/sync HashTrieMap hash/equal hooks stay handled
 // independently by isNonSuspendingRuntimeSig.
 func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map[string]int, nodeBase int, noEsc []uint64) closedFuncSigIndex {
-	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
+	if a.isOpenIfaceWorld() || a.anyMissingReach {
 		return closedFuncSigIndex{}
 	}
 	sigSet := make(map[string]struct{})

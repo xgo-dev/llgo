@@ -13,6 +13,12 @@ const Compiler = "gc"
 func Version() string { return defaultGoVersion }
 func GOROOT() string  { return defaultGOROOT }
 
+// Error identifies a run time error.
+type Error interface {
+	error
+	RuntimeError()
+}
+
 type plainError string
 
 func (e plainError) RuntimeError() {}
@@ -23,7 +29,8 @@ type errorString string
 func (e errorString) RuntimeError() {}
 func (e errorString) Error() string { return "runtime error: " + string(e) }
 
-func rtRegisterTypelinks(node unsafe.Pointer) { _ = node }
+//go:nosplit
+func rtWasmMemoryGrow(delta int32) int32 { _ = delta; return -1 }
 
 func rtRuntimeErrorPanic(msg string) {
 	gopanic(errorString(msg))
@@ -88,12 +95,12 @@ func rtABIMapTypeSize() uintptr {
 }
 
 type fsMap struct {
+	count    int
 	keySize  uintptr
 	elemSize uintptr
 	keyEq    func(unsafe.Pointer, unsafe.Pointer) bool
 	keyType  *rtABIType
 	keyKind  uint8
-	count    int
 	cap      int
 	keys     unsafe.Pointer
 	elems    unsafe.Pointer
@@ -103,6 +110,7 @@ type fsMap struct {
 type fsMapIter struct {
 	key  unsafe.Pointer
 	elem unsafe.Pointer
+	typ  unsafe.Pointer
 	m    *fsMap
 	idx  int
 }
@@ -675,13 +683,13 @@ func maplen(mRaw unsafe.Pointer) int {
 }
 
 func mapiterinit(t, mRaw, itRaw unsafe.Pointer) {
-	_ = t
 	if itRaw == nil {
 		return
 	}
 	it := (*fsMapIter)(itRaw)
 	it.key = nil
 	it.elem = nil
+	it.typ = t
 	it.m = (*fsMap)(mRaw)
 	it.idx = -1
 	mapiternext(itRaw)

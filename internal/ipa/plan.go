@@ -83,13 +83,13 @@ type PkgFacts struct {
 //     interface assert / open-world plugin host).
 type ProgramCaps struct {
 	UsesReflect, UsesMethodMetadata, UsesDynamicIfaceAssert, PluginHostOpenWorld bool
-	UnboundedDynamicIfaceAssert                                                  bool
+	UnboundedDynamicIfaceAssert, UsesDynamicIfaceMethod                          bool
 	NeedsTypeLinks, UsesStructOf, UsesDirectTypeLinks, UsesReflectTypeSynth      bool
 	RuntimeInitFlags                                                             goir.RuntimeInitFlags
 }
 
 func (c ProgramCaps) NeedsAllMethodTables() bool {
-	return c.UsesReflect || c.UnboundedDynamicIfaceAssert || c.PluginHostOpenWorld
+	return c.UsesReflect || c.UnboundedDynamicIfaceAssert || c.PluginHostOpenWorld || c.UsesDynamicIfaceMethod
 }
 
 // MethodMetadataObservable reports Level 1 IPA reachability: whether concrete
@@ -110,6 +110,7 @@ func (c *ProgramCaps) include(u goir.ReachUses) {
 	c.UsesStructOf = c.UsesStructOf || u.UsesStructOf
 	c.UsesDirectTypeLinks = c.UsesDirectTypeLinks || u.UsesDirectTypeLinks
 	c.UsesReflectTypeSynth = c.UsesReflectTypeSynth || u.UsesReflectTypeSynth || u.UsesTypeLinks || u.UsesStructOf || u.UsesDirectTypeLinks
+	c.UsesDynamicIfaceMethod = c.UsesDynamicIfaceMethod || u.UsesDynamicIfaceMethod
 	c.RuntimeInitFlags |= u.RuntimeInit
 }
 
@@ -126,6 +127,7 @@ func (c *ProgramCaps) includeFunc(u goir.ReachUses, hasBoundedMethodNames bool) 
 	c.UsesStructOf = c.UsesStructOf || u.UsesStructOf
 	c.UsesDirectTypeLinks = c.UsesDirectTypeLinks || u.UsesDirectTypeLinks
 	c.UsesReflectTypeSynth = c.UsesReflectTypeSynth || u.UsesReflectTypeSynth || u.UsesTypeLinks || u.UsesStructOf || u.UsesDirectTypeLinks
+	c.UsesDynamicIfaceMethod = c.UsesDynamicIfaceMethod || u.UsesDynamicIfaceMethod
 	c.RuntimeInitFlags |= u.RuntimeInit
 }
 

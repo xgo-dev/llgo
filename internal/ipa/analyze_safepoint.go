@@ -38,7 +38,7 @@ func (a *analyzeState) propagateCallFacts() {
 	escRes := a.computeEscapeFacts(reachFuncs, funcID)
 
 	var calledSlots []string
-	if !a.opts.PluginHostOpenWorld {
+	if !a.isOpenIfaceWorld() {
 		slotSet := make(map[string]struct{}, len(a.slotCalled)+len(a.slotHasEmbeddedDeleg))
 		for sl := range a.slotCalled {
 			slotSet[sl] = struct{}{}
@@ -170,7 +170,7 @@ func (a *analyzeState) propagateCallFacts() {
 // of an unexported global (including generic instantiations and //go:linkname),
 // or any assembly reference, disqualifies that global.
 func (a *analyzeState) computeValidImmutableGlobals(reachFuncs []funcRecord) map[string]goir.ImmutableGlobalBinding {
-	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
+	if a.isOpenIfaceWorld() || a.anyMissingReach {
 		return nil
 	}
 	written := make(map[string]bool)
@@ -331,7 +331,7 @@ func (a *analyzeState) solveSafepointAndPanic(
 			if sl == "" {
 				continue
 			}
-			if a.opts.PluginHostOpenWorld || isShared {
+			if a.isOpenIfaceWorld() || isShared {
 				sp = true
 				pan = true
 				recov = true
@@ -349,7 +349,7 @@ func (a *analyzeState) solveSafepointAndPanic(
 			if pic.SlotKey == "" {
 				continue
 			}
-			if a.opts.PluginHostOpenWorld || isShared {
+			if a.isOpenIfaceWorld() || isShared {
 				sp = true
 				pan = true
 				recov = true
@@ -438,7 +438,7 @@ func (a *analyzeState) solveSafepointAndPanic(
 				addRev(cid, uid)
 			}
 		}
-		if !a.opts.PluginHostOpenWorld && !isShared {
+		if !a.isOpenIfaceWorld() && !isShared {
 			for _, sl := range fs.IfaceCallSlots {
 				if si, ok := slotID[sl]; ok {
 					addRev(slotBase+si, uid)

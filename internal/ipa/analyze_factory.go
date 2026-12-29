@@ -49,7 +49,7 @@ func parseMethodReceiver(methodSym string) (recv string, isPtr bool, ok bool) {
 }
 
 func (a *analyzeState) buildFactoryMethods() {
-	if a.opts.PluginHostOpenWorld || len(a.sortedSlotTargets) == 0 {
+	if a.isOpenIfaceWorld() || len(a.sortedSlotTargets) == 0 {
 		return
 	}
 	byRetType := make(map[string][]string)

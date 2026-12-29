@@ -31,7 +31,7 @@ func wasiSchedYield() uint32
 
 const wasiPageSize = 65536
 
-var wasiLinearHeap [1 << 20]byte
+var wasiLinearHeap [1 << 17]uint64 // 1 MiB, 8-byte aligned (16B-aligned in osAllocPages)
 var wasiHeapOff uintptr
 
 //go:nosplit
@@ -53,12 +53,30 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 		return nil
 	}
 	aligned := (size + 15) &^ 15
-	if aligned < size || aligned > uintptr(len(wasiLinearHeap))-wasiHeapOff {
+	if aligned < size {
 		return nil
 	}
-	p := unsafe.Pointer(&wasiLinearHeap[wasiHeapOff])
-	wasiHeapOff += aligned
-	return p
+	heapBase := unsafe.Pointer(&wasiLinearHeap[0])
+	heapBytes := uintptr(len(wasiLinearHeap)) * unsafe.Sizeof(uint64(0))
+	if wasiHeapOff == 0 {
+		if rem := uintptr(heapBase) & 15; rem != 0 {
+			wasiHeapOff = 16 - rem
+		}
+	}
+	if aligned <= heapBytes-wasiHeapOff {
+		p := unsafe.Add(heapBase, wasiHeapOff)
+		wasiHeapOff += aligned
+		return p
+	}
+	pages := (aligned + wasiPageSize - 1) / wasiPageSize
+	if pages == 0 || pages > 0x7fff {
+		return nil
+	}
+	prev := rtWasmMemoryGrow(int32(pages))
+	if prev < 0 {
+		return nil
+	}
+	return unsafe.Pointer(uintptr(prev) * wasiPageSize)
 }
 
 //go:nosplit

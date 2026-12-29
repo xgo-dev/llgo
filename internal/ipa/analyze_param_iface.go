@@ -53,7 +53,7 @@ func (a *analyzeState) buildParamIfaceIndex(
 	}
 
 	for uid, rec := range reachFuncs {
-		if a.effectiveSharedStd[rec.pkgPath] || a.opts.PluginHostOpenWorld || a.anyMissingReach {
+		if a.effectiveSharedStd[rec.pkgPath] || a.isOpenIfaceWorld() || a.anyMissingReach {
 			continue
 		}
 		for _, pic := range rec.fs.ParamIfaceCalls {
@@ -70,7 +70,7 @@ func (a *analyzeState) buildParamIfaceIndex(
 	for changed := true; changed; {
 		changed = false
 		for uid, rec := range reachFuncs {
-			if a.effectiveSharedStd[rec.pkgPath] || a.opts.PluginHostOpenWorld || a.anyMissingReach {
+			if a.effectiveSharedStd[rec.pkgPath] || a.isOpenIfaceWorld() || a.anyMissingReach {
 				continue
 			}
 			for _, e := range rec.fs.ParamCallEdges {

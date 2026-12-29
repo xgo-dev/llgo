@@ -13,6 +13,8 @@ func init() {
 		"runtime.gcInvokeFinalizer",
 		"runtime.reflectcall",
 		"runtime.rtReflectCallDispatch",
+		"runtime.rtWasmInvokeReflectCallback",
+		"runtime.rtWasmMakeFuncCall",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Suspend: SuspendLeafInitiator, Safepoint: SafepointMay, Panic: PanicAuditedNoUnwind, Inline: InlineCold, Boundary: BoundaryNoSplit},

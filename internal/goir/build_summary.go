@@ -12,53 +12,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 )
 
-// ComputeSummary computes a fresh canonical *RawSummary directly from p's
-// functions, types, globals, and existing Reach metadata (if any).
-func ComputeSummary(p *Package) *RawSummary {
-	if p == nil {
-		return nil
-	}
-	var existingReach *ReachSummary
-	var existingBoxed []IfaceImpl
-	var existingFuncBoxed map[string][]IfaceImpl
-	hasFuncBoxed := false
-	if prev := p.summary; prev != nil {
-		existingReach = prev.Reach.Clone()
-		existingBoxed = slices.Clone(prev.BoxedImpls)
-		if prev.HasFuncBoxedImpls {
-			hasFuncBoxed = true
-			existingFuncBoxed = make(map[string][]IfaceImpl, len(prev.Funcs))
-			for i := range prev.Funcs {
-				if len(prev.Funcs[i].BoxedImpls) > 0 {
-					existingFuncBoxed[prev.Funcs[i].Sym] = slices.Clone(prev.Funcs[i].BoxedImpls)
-				}
-			}
-		}
-	}
-	if existingReach == nil {
-		existingReach = &ReachSummary{InitPure: true}
-	}
-
-	raw := &RawSummary{
-		PkgPath:           p.PkgPath(),
-		Reach:             existingReach,
-		Funcs:             make([]FuncSummary, 0, p.NumFuncs()),
-		BoxedImpls:        existingBoxed,
-		HasFuncBoxedImpls: hasFuncBoxed,
-	}
-
-	var funcBoxedFn func(sym string) []IfaceImpl
-	if hasFuncBoxed {
-		funcBoxedFn = func(sym string) []IfaceImpl { return existingFuncBoxed[sym] }
-	}
-	var imports []string
-	if raw.Reach != nil {
-		imports = raw.Reach.Imports
-	}
-	finalizeRawSummary(p, raw, defaultInlineCostLimit, imports, funcBoxedFn, nil)
-	return raw
-}
-
 func finalizeRawSummary(
 	p *Package,
 	raw *RawSummary,
@@ -208,7 +161,12 @@ func (b *pkgBuilder) analyzeInitStmt(initItem *gotypes.Initializer) InitStmtSumm
 					}
 				}
 			case *gotypes.Func:
-				refs = append(refs, b.funcSym(obj))
+				fSym := b.funcSym(obj)
+				refs = append(refs, fSym)
+				if b.pkg.PkgPath() != "runtime" && summary.IsDynamicIfaceMethodSym(fSym) {
+					stmt.UsesDynamicIfaceMethod = true
+					stmt.RuntimeInit |= UsesPanic | UsesAlloc
+				}
 			}
 		case *ast.CallExpr:
 			funExpr := ast.Unparen(x.Fun)
@@ -421,6 +379,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 						name == "runtime.gcAddCleanup" || strings.HasPrefix(name, "runtime.AddCleanup[")) {
 						fs.RuntimeInit |= UsesConcurrency | UsesGoSpawn
 					}
+					if pkgPath != "runtime" && summary.IsDynamicIfaceMethodSym(name) {
+						fs.UsesDynamicIfaceMethod = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
+					}
 					summary.RecordReflectMethodRef(name, isReflectImpl, isReflectMetaImpl, true, &fs)
 				}
 			case OpCallIndirect:
@@ -518,6 +480,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					dataRefs[name] = struct{}{}
 					summary.RecordReflectTypeCapRef(sym, name, &fs)
 					summary.RecordReflectMethodRef(name, isReflectImpl, isReflectMetaImpl, false, &fs)
+					if pkgPath != "runtime" && summary.IsDynamicIfaceMethodSym(name) {
+						fs.UsesDynamicIfaceMethod = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
+					}
 					if !fvClass.skipGlobal[v.ID()] {
 						if sk := CanonicalFuncSigKey(v.Type()); sk != "" {
 							funcValSigs[FuncSigTarget{SigKey: sk, TargetSym: name}] = struct{}{}
@@ -533,6 +499,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 					dataRefs[name] = struct{}{}
 					summary.RecordReflectTypeCapRef(sym, name, &fs)
 					summary.RecordReflectMethodRef(name, isReflectImpl, isReflectMetaImpl, false, &fs)
+					if pkgPath != "runtime" && summary.IsDynamicIfaceMethodSym(name) {
+						fs.UsesDynamicIfaceMethod = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
+					}
 					if !fvClass.skipGlobal[v.ID()] {
 						ft := v.Type()
 						if ft.IsTuple() && ft.NumTupleElems() > 0 {
@@ -603,6 +573,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
 					summary.RecordReflectTypeCapRef(sym, name, &fs)
+					if pkgPath != "runtime" && summary.IsDynamicIfaceMethodSym(name) {
+						fs.UsesDynamicIfaceMethod = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
+					}
 				}
 			case OpDeferPush:
 				fs.RuntimeInit |= UsesPanic
@@ -610,6 +584,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods map[str
 				if name := v.SymName(); name != "" {
 					directCalls[name] = struct{}{}
 					summary.RecordReflectTypeCapRef(sym, name, &fs)
+					if pkgPath != "runtime" && summary.IsDynamicIfaceMethodSym(name) {
+						fs.UsesDynamicIfaceMethod = true
+						fs.RuntimeInit |= UsesPanic | UsesAlloc
+					}
 					for ai := 1; ai < v.NumArgs(); ai++ {
 						if !v.Arg(ai).IsMemory() {
 							ak := v.Arg(ai).Type().Kind()

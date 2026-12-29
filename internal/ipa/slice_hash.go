@@ -70,6 +70,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	writeBool(p.hasCCallback)
 	writeBool(p.hasPanicOnFault)
 	writeBool(p.loopPreemptActive)
+	if p.UsesDynamicIfaceMethod() {
+		writeStr("llgo-dyn-iface-method-v1")
+	}
 	if pkg.PkgPath == "runtime" {
 		writeBool(p.usesMemProfile)
 	}

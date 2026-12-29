@@ -651,7 +651,7 @@ func (a *analyzeState) traceSafepointFamily(
 			if sl == "" {
 				continue
 			}
-			if a.opts.PluginHostOpenWorld || isShared {
+			if a.isOpenIfaceWorld() || isShared {
 				seed(fnode, "open-world iface call "+sl)
 			} else {
 				rev["slot:"+sl] = append(rev["slot:"+sl], revEdge{parent: fnode, label: "iface call " + sl})

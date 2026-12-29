@@ -2,8 +2,56 @@ package goir
 
 import (
 	"go/token"
+	"slices"
 	"strings"
 )
+
+// ComputeSummary computes a fresh canonical *RawSummary directly from p's
+// functions, types, globals, and existing Reach metadata (if any).
+func ComputeSummary(p *Package) *RawSummary {
+	if p == nil {
+		return nil
+	}
+	var existingReach *ReachSummary
+	var existingBoxed []IfaceImpl
+	var existingFuncBoxed map[string][]IfaceImpl
+	hasFuncBoxed := false
+	if prev := p.summary; prev != nil {
+		existingReach = prev.Reach.Clone()
+		existingBoxed = slices.Clone(prev.BoxedImpls)
+		if prev.HasFuncBoxedImpls {
+			hasFuncBoxed = true
+			existingFuncBoxed = make(map[string][]IfaceImpl, len(prev.Funcs))
+			for i := range prev.Funcs {
+				if len(prev.Funcs[i].BoxedImpls) > 0 {
+					existingFuncBoxed[prev.Funcs[i].Sym] = slices.Clone(prev.Funcs[i].BoxedImpls)
+				}
+			}
+		}
+	}
+	if existingReach == nil {
+		existingReach = &ReachSummary{InitPure: true}
+	}
+
+	raw := &RawSummary{
+		PkgPath:           p.PkgPath(),
+		Reach:             existingReach,
+		Funcs:             make([]FuncSummary, 0, p.NumFuncs()),
+		BoxedImpls:        existingBoxed,
+		HasFuncBoxedImpls: hasFuncBoxed,
+	}
+
+	var funcBoxedFn func(sym string) []IfaceImpl
+	if hasFuncBoxed {
+		funcBoxedFn = func(sym string) []IfaceImpl { return existingFuncBoxed[sym] }
+	}
+	var imports []string
+	if raw.Reach != nil {
+		imports = raw.Reach.Imports
+	}
+	finalizeRawSummary(p, raw, defaultInlineCostLimit, imports, funcBoxedFn, nil)
+	return raw
+}
 
 // classifyMakeFuncCalls inspects every direct call/defer/spawn targeting
 // reflect.MakeFunc inside f and returns the bitmask for

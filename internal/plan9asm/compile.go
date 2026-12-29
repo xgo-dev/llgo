@@ -196,6 +196,7 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 			}
 		}
 		for _, fn := range parsed.Funcs {
+			callerSym := resolveSym(fn.Sym)
 			for _, ins := range fn.Instrs {
 				for _, op := range ins.Args {
 					if op.Kind == p9ir.OpSym && op.Sym != "" {
@@ -207,6 +208,12 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 						if _, ok := fileSigs[resolved]; !ok {
 							if fs, exists := baseSigs[resolved]; exists {
 								fileSigs[resolved] = fs
+							} else if strings.EqualFold(string(ins.Op), "JMP") && strings.HasSuffix(op.Sym, "(SB)") {
+								if callerSig, hasCaller := fileSigs[callerSym]; hasCaller {
+									tailSig := callerSig
+									tailSig.Name = resolved
+									fileSigs[resolved] = tailSig
+								}
 							}
 						}
 					}
@@ -235,6 +242,8 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 		var irText string
 		if isReflectMakeFuncFile(cfg.PkgPath, funcSyms) {
 			irText = emitReflectMakeFuncIR(triple, cfg.Target, funcSyms)
+		} else if isWasmBytealgFile(cfg.PkgPath, cfg.Target, funcSyms) {
+			irText = emitWasmBytealgIR(triple, funcSyms)
 		} else {
 			hasLinuxRawVfork := stripLinuxRawVforkSyscall(cfg.PkgPath, cfg.Target, parsed, resolveSym)
 			if hasLinuxRawVfork {

@@ -84,7 +84,7 @@ func (s *maySuspendSolver) mergeFactoryOwner(uid, owner int, mask uint64) bool {
 	if owner < 0 || mask == 0 {
 		return false
 	}
-	if s.a.effectiveSharedStd[s.reachFuncs[uid].pkgPath] || s.a.opts.PluginHostOpenWorld {
+	if s.a.effectiveSharedStd[s.reachFuncs[uid].pkgPath] || s.a.isOpenIfaceWorld() {
 		return s.setBase(uid, "factory-shared", "")
 	}
 	if s.factoryOwner[uid] < 0 {
@@ -270,7 +270,7 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 			continue
 		}
 		isShared := a.effectiveSharedStd[rec.pkgPath]
-		if fs.IsRoot || fs.IsDecl || isShared || a.opts.PluginHostOpenWorld || a.anyMissingReach ||
+		if fs.IsRoot || fs.IsDecl || isShared || a.isOpenIfaceWorld() || a.anyMissingReach ||
 			(a.allMTActivated && a.isReflectCallableMethod(fs)) {
 			s.dynCalled[uid] = true
 		}
@@ -307,14 +307,14 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 		}
 
 		if fs.ParamCallMask != 0 {
-			if !s.funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" || a.opts.PluginHostOpenWorld {
+			if !s.funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" || a.isOpenIfaceWorld() {
 				s.setBase(uid, "param-call-conservative", "")
 			} else {
 				s.paramSuspMask[uid] = fs.ParamCallMask
 			}
 		}
 		if len(fs.ParamIfaceCalls) > 0 || len(fs.GlobalIfaceCalls) > 0 {
-			if a.opts.PluginHostOpenWorld || isShared || a.anyMissingReach {
+			if a.isOpenIfaceWorld() || isShared || a.anyMissingReach {
 				sl := ""
 				if len(fs.ParamIfaceCalls) > 0 {
 					sl = fs.ParamIfaceCalls[0].SlotKey
@@ -353,7 +353,7 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 			}
 		}
 		if fs.FactoryOwnerSym != "" && fs.FactoryOwnerParamMask != 0 {
-			if oid, ok := s.funcID[fs.FactoryOwnerSym]; ok && !isShared && !a.opts.PluginHostOpenWorld {
+			if oid, ok := s.funcID[fs.FactoryOwnerSym]; ok && !isShared && !a.isOpenIfaceWorld() {
 				s.factoryOwner[uid] = oid
 				s.factoryOwnerMask[uid] = fs.FactoryOwnerParamMask
 			} else {
@@ -373,7 +373,7 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 			if sl == "" {
 				continue
 			}
-			if a.opts.PluginHostOpenWorld || isShared {
+			if a.isOpenIfaceWorld() || isShared {
 				s.setBase(uid, "open-or-shared-iface:"+sl, "")
 			} else if _, ok := s.slotID[sl]; !ok {
 				s.setBase(uid, "unindexed-iface:"+sl, "")
@@ -396,7 +396,7 @@ func (s *maySuspendSolver) initSeeds(loopsNoSusp []bool) {
 			}
 		}
 		for _, gc := range fs.GlobalFuncCalls {
-			if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared && !a.opts.PluginHostOpenWorld {
+			if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared && !a.isOpenIfaceWorld() {
 				switch b.Kind {
 				case goir.ImmutableGlobalNil:
 					continue
@@ -521,7 +521,7 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 	changed := false
 	isShared := a.effectiveSharedStd[rec.pkgPath]
 
-	if !s.baseMaySusp[uid] && !a.opts.PluginHostOpenWorld && !isShared {
+	if !s.baseMaySusp[uid] && !a.isOpenIfaceWorld() && !isShared {
 		sOnly := s.specialIfaceSlot[uid]
 		for _, sl := range fs.IfaceCallSlots {
 			if sOnly[sl] {
@@ -631,7 +631,7 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 	// GlobalFuncCalls: OpCallIndirect through unexported package globals
 	// (same-package or cross-package generic reads).
 	for _, gc := range fs.GlobalFuncCalls {
-		if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared && !a.opts.PluginHostOpenWorld {
+		if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared && !a.isOpenIfaceWorld() {
 			switch b.Kind {
 			case goir.ImmutableGlobalNil:
 				continue

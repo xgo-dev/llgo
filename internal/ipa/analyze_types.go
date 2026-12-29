@@ -20,7 +20,7 @@ import (
 //     MethodTypeChildren (methods retained in UncommonType), and T -> *T when
 //     dynamic pointer synthesis (PointerTo / New / Addr) is reachable.
 func (a *analyzeState) analyzeTypeDomain() {
-	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
+	if a.isOpenIfaceWorld() || a.anyMissingReach {
 		a.pf.closedTypeDomain = false
 		a.pf.caps.NeedsTypeLinks = true
 		a.pf.caps.UsesDirectTypeLinks = true
