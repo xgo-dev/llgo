@@ -14,6 +14,11 @@ This script reads it, finds the leading literal pool of each executable
 section, and adds the pool size to R_XTENSA_32 relocations against that
 section's symbol whose addend is 0.
 
+It also folds the relocated word's field content into the RELA addend for
+every R_XTENSA_32 relocation: Xtensa keeps the addend in the word (GNU ld
+adds it to the RELA addend), while lld only reads the RELA addend. Without
+this, offsets such as &eloop.state (+28) collapse to &eloop.
+
 Usage: fix-pool-relocs.py <file.o> [...]
 Rewrites the given ELF32 little-endian relocatable files in place.
 """
@@ -115,8 +120,6 @@ def literal_pool_prefixes(elf):
 def fix_object(path):
     elf = Elf(path)
     prefixes = literal_pool_prefixes(elf)
-    if not prefixes:
-        return 0
     patched = 0
     for i, sh in enumerate(elf.shdrs):
         if sh[1] != SHT_RELA:
