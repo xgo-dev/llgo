@@ -56,6 +56,9 @@ func netpollInit() {
 		rawSyscall5(sysNrEpollCtl, uintptr(epfd), linuxEpollCtlAdd, wfd, uintptr(unsafe.Pointer(&ev)), 0)
 		rtAtomicStore32((*uint32)(unsafe.Pointer(&linuxWakeFD)), uint32(wfd))
 	}
+	rtSetOptionalHook(&gcHookNetpollBreak, rtFuncVal0Ptr(netpollBreak))
+	rtSetOptionalHook(&gcHookNetpollPollNonBlock, rtFuncValPollNonBlockPtr(netpollPollNonBlock))
+	rtSetOptionalHook(&gcHookNetpollPollDispatch, rtFuncValPollDispatchPtr(netpollPollDispatch))
 	rtAtomicStore32((*uint32)(unsafe.Pointer(&linuxEpfd)), uint32(epfd))
 }
 

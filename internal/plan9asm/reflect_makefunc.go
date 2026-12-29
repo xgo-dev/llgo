@@ -19,7 +19,7 @@ import (
 // Because LLVM itself lowers the trampoline with "frame-pointer"="all" and
 // without nounwind, panics inside MakeFunc/methodValue callbacks unwind cleanly
 // through standard DWARF/SEH tables back to caller defer/recover frames.
-func emitReflectMakeFuncIR(triple string, spec *target.Spec, funcSyms []string) string {
+func emitReflectMakeFuncIR(triple string, spec *target.Spec, funcSyms []string, liveTargets map[string]bool) string {
 	goarch := ""
 	goos := ""
 	if spec != nil {
@@ -29,20 +29,23 @@ func emitReflectMakeFuncIR(triple string, spec *target.Spec, funcSyms []string) 
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "target triple = %q\n", triple)
+	if len(funcSyms) == 0 {
+		return sb.String()
+	}
 
 	switch {
 	case goarch == "arm64":
-		emitReflectMakeFuncARM64(&sb, funcSyms)
+		emitReflectMakeFuncARM64(&sb, funcSyms, liveTargets)
 	case goarch == "amd64" && goos == "windows":
-		emitReflectMakeFuncWin64(&sb, funcSyms)
+		emitReflectMakeFuncWin64(&sb, funcSyms, liveTargets)
 	case goarch == "amd64":
-		emitReflectMakeFuncSysVAMD64(&sb, funcSyms)
+		emitReflectMakeFuncSysVAMD64(&sb, funcSyms, liveTargets)
 	case goarch == "386":
-		emitReflectMakeFunc386(&sb, funcSyms)
+		emitReflectMakeFunc386(&sb, funcSyms, liveTargets)
 	case goarch == "arm":
-		emitReflectMakeFuncARM32(&sb, funcSyms)
+		emitReflectMakeFuncARM32(&sb, funcSyms, liveTargets)
 	case goarch == "wasm":
-		emitReflectMakeFuncWasm(&sb, funcSyms)
+		emitReflectMakeFuncWasm(&sb, funcSyms, liveTargets)
 	default:
 		sb.WriteString("declare void @llvm.trap()\n")
 		for _, sym := range funcSyms {
@@ -75,32 +78,57 @@ func reflectMakeFuncTarget(sym string) (callSym string, isMethod bool, known boo
 	}
 }
 
-func emitReflectCommonDecls(sb *strings.Builder, needsRetAddr, is32Bit bool) {
-	if is32Bit {
-		sb.WriteString("declare void @llvm.memset.p0.i32(ptr nocapture writeonly, i8, i32, i1 immarg)\n")
-	} else {
-		sb.WriteString("declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n")
+func reflectTargetEnabled(callSym string, liveTargets map[string]bool) bool {
+	return liveTargets == nil || liveTargets[callSym]
+}
+
+func emitReflectCommonDecls(sb *strings.Builder, needsRetAddr, is32Bit bool, funcSyms []string, liveTargets map[string]bool) {
+	needCallReflect, needCallMethod := false, false
+	for _, sym := range funcSyms {
+		callSym, _, known := reflectMakeFuncTarget(sym)
+		if !known || !reflectTargetEnabled(callSym, liveTargets) {
+			continue
+		}
+		if callSym == "reflect.callReflect" {
+			needCallReflect = true
+		} else if callSym == "reflect.callMethod" {
+			needCallMethod = true
+		}
 	}
-	if needsRetAddr {
-		sb.WriteString("declare ptr @llvm.addressofreturnaddress()\n")
+	needAny := needCallReflect || needCallMethod
+	if needAny {
+		if is32Bit {
+			sb.WriteString("declare void @llvm.memset.p0.i32(ptr nocapture writeonly, i8, i32, i1 immarg)\n")
+		} else {
+			sb.WriteString("declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n")
+		}
+		if needsRetAddr {
+			sb.WriteString("declare ptr @llvm.addressofreturnaddress()\n")
+		}
 	}
 	sb.WriteString("declare void @llvm.trap()\n")
-	sb.WriteString("declare void @\"runtime.rtReflectMakeFuncCall\"(ptr, ptr, ptr, ptr, i1)\n")
-	sb.WriteString("declare void @\"reflect.callReflect\"(ptr, ptr, ptr, ptr)\n")
-	sb.WriteString("declare void @\"reflect.callMethod\"(ptr, ptr, ptr, ptr)\n")
-	sb.WriteString("declare void @\"reflect.moveMakeFuncArgPtrs\"(ptr, ptr)\n")
+	if needAny {
+		sb.WriteString("declare void @\"runtime.rtReflectMakeFuncCall\"(ptr, ptr, ptr, ptr, i1)\n")
+		if needCallReflect {
+			sb.WriteString("declare void @\"reflect.callReflect\"(ptr, ptr, ptr, ptr)\n")
+		}
+		if needCallMethod {
+			sb.WriteString("declare void @\"reflect.callMethod\"(ptr, ptr, ptr, ptr)\n")
+		}
+		sb.WriteString("declare void @\"reflect.moveMakeFuncArgPtrs\"(ptr, ptr)\n")
+	}
 }
 
 func emitReflectTrapStub(sb *strings.Builder, sym string) {
 	fmt.Fprintf(sb, "define void @%q() {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n", sym)
 }
 
-func emitReflectMakeFuncARM64(sb *strings.Builder, funcSyms []string) {
-	emitReflectCommonDecls(sb, false, false)
+func emitReflectMakeFuncARM64(sb *strings.Builder, funcSyms []string, liveTargets map[string]bool) {
+	emitReflectCommonDecls(sb, false, false, funcSyms, liveTargets)
 	const retTy = "{ i64, i64, i64, i64, i64, i64, i64, i64, double, double, double, double, double, double, double, double }"
 	for _, sym := range funcSyms {
 		callSym, isMethod, known := reflectMakeFuncTarget(sym)
-		if !known {
+		if !known || !reflectTargetEnabled(callSym, liveTargets) {
 			emitReflectTrapStub(sb, sym)
 			continue
 		}
@@ -147,12 +175,12 @@ func emitReflectMakeFuncARM64(sb *strings.Builder, funcSyms []string) {
 	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
 }
 
-func emitReflectMakeFuncSysVAMD64(sb *strings.Builder, funcSyms []string) {
-	emitReflectCommonDecls(sb, true, false)
+func emitReflectMakeFuncSysVAMD64(sb *strings.Builder, funcSyms []string, liveTargets map[string]bool) {
+	emitReflectCommonDecls(sb, true, false, funcSyms, liveTargets)
 	const retTy = "{ i64, i64, i64, double, double }"
 	for _, sym := range funcSyms {
 		callSym, isMethod, known := reflectMakeFuncTarget(sym)
-		if !known {
+		if !known || !reflectTargetEnabled(callSym, liveTargets) {
 			emitReflectTrapStub(sb, sym)
 			continue
 		}
@@ -183,12 +211,12 @@ func emitReflectMakeFuncSysVAMD64(sb *strings.Builder, funcSyms []string) {
 	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
 }
 
-func emitReflectMakeFuncWin64(sb *strings.Builder, funcSyms []string) {
-	emitReflectCommonDecls(sb, true, false)
+func emitReflectMakeFuncWin64(sb *strings.Builder, funcSyms []string, liveTargets map[string]bool) {
+	emitReflectCommonDecls(sb, true, false, funcSyms, liveTargets)
 	const retTy = "{ i64, i64, i64, double, double }"
 	for _, sym := range funcSyms {
 		callSym, isMethod, known := reflectMakeFuncTarget(sym)
-		if !known {
+		if !known || !reflectTargetEnabled(callSym, liveTargets) {
 			emitReflectTrapStub(sb, sym)
 			continue
 		}
@@ -238,12 +266,12 @@ func emitAMD64ReturnLoad(sb *strings.Builder, retTy string) {
 	fmt.Fprintf(sb, "  ret %s %s\n}\n", retTy, prev)
 }
 
-func emitReflectMakeFunc386(sb *strings.Builder, funcSyms []string) {
-	emitReflectCommonDecls(sb, true, true)
+func emitReflectMakeFunc386(sb *strings.Builder, funcSyms []string, liveTargets map[string]bool) {
+	emitReflectCommonDecls(sb, true, true, funcSyms, liveTargets)
 	const retTy = "{ i32, i32 }"
 	for _, sym := range funcSyms {
 		callSym, isMethod, known := reflectMakeFuncTarget(sym)
-		if !known {
+		if !known || !reflectTargetEnabled(callSym, liveTargets) {
 			emitReflectTrapStub(sb, sym)
 			continue
 		}
@@ -268,12 +296,12 @@ func emitReflectMakeFunc386(sb *strings.Builder, funcSyms []string) {
 	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
 }
 
-func emitReflectMakeFuncARM32(sb *strings.Builder, funcSyms []string) {
-	emitReflectCommonDecls(sb, false, true)
+func emitReflectMakeFuncARM32(sb *strings.Builder, funcSyms []string, liveTargets map[string]bool) {
+	emitReflectCommonDecls(sb, false, true, funcSyms, liveTargets)
 	const retTy = "{ i32, i32, i32, i32 }"
 	for _, sym := range funcSyms {
 		callSym, isMethod, known := reflectMakeFuncTarget(sym)
-		if !known {
+		if !known || !reflectTargetEnabled(callSym, liveTargets) {
 			emitReflectTrapStub(sb, sym)
 			continue
 		}
@@ -302,13 +330,23 @@ func emitReflectMakeFuncARM32(sb *strings.Builder, funcSyms []string) {
 	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
 }
 
-func emitReflectMakeFuncWasm(sb *strings.Builder, funcSyms []string) {
-	sb.WriteString("declare ptr @\"runtime.getClosureCtx\"()\n")
-	sb.WriteString("declare void @\"runtime.rtWasmMakeFuncCall\"(ptr, ptr, i32, ptr, i1)\n")
+func emitReflectMakeFuncWasm(sb *strings.Builder, funcSyms []string, liveTargets map[string]bool) {
+	needAny := false
+	for _, sym := range funcSyms {
+		callSym, _, known := reflectMakeFuncTarget(sym)
+		if known && reflectTargetEnabled(callSym, liveTargets) {
+			needAny = true
+			break
+		}
+	}
+	if needAny {
+		sb.WriteString("declare ptr @\"runtime.getClosureCtx\"()\n")
+		sb.WriteString("declare void @\"runtime.rtWasmMakeFuncCall\"(ptr, ptr, i32, ptr, i1)\n")
+	}
 	sb.WriteString("declare void @llvm.trap()\n")
 	for _, sym := range funcSyms {
-		_, isMethod, known := reflectMakeFuncTarget(sym)
-		if !known {
+		callSym, isMethod, known := reflectMakeFuncTarget(sym)
+		if !known || !reflectTargetEnabled(callSym, liveTargets) {
 			emitReflectTrapStub(sb, sym)
 			continue
 		}

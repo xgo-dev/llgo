@@ -66,9 +66,9 @@ func verifyLIRIndependently(cgu *lir.CGU) error {
 		for ri, rel := range g.Relocs {
 			var relSize int64
 			switch rel.Kind {
-			case 1:
+			case lir.RelocAbsPtr, lir.RelocAbsFuncPtr:
 				relSize = cgu.AddrSize
-			case 2:
+			case lir.RelocRel32, lir.RelocBaseRel32, lir.RelocBaseRel32Func:
 				relSize = 4
 			default:
 				return fmt.Errorf("global %s reloc[%d] invalid kind %d", g.Sym, ri, rel.Kind)

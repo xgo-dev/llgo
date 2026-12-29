@@ -287,7 +287,7 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 				mp.schedPollTicks = ticks + 1
 			}
 		} else {
-			next = rtChainCommitAndPopMultiM(mp, t, gp, done, startMultiM)
+			next = rtInvokeChainCommitMultiMHook(mp, t, gp, done, startMultiM)
 			if next == nil {
 				return
 			}
@@ -566,7 +566,7 @@ func rtStepOrDeferMain(mp *mState, gp *g) bool {
 //go:noinline
 //go:nosplit
 func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
-	if gp := netpollPollNonBlock(mp); gp != nil {
+	if gp := rtInvokeNetpollPollNonBlockHook(mp); gp != nil {
 		if done != nil && rtAtomicLoadSeq32(done) != 0 {
 			pRunqPut((*pState)(mp.p), gp, true)
 			return true
@@ -582,7 +582,7 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 		return true
 	}
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-		rtTimersPoll(osNanotime())
+		rtInvokeTimersPollHook(osNanotime())
 	}
 	if done != nil && rtAtomicLoadSeq32(done) != 0 {
 		return true
@@ -600,7 +600,7 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 	}
 	var nextDeadline int64
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-		nextDeadline = rtNextTimerDeadlineNs()
+		nextDeadline = rtInvokeNextTimerDeadlineHook()
 	}
 	hasPollers := rtPollWaiterCount() > 0
 	if nextDeadline == 0 && !hasPollers {
@@ -612,7 +612,7 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 			rtAtomicStorePtr(&rtNetpollOwnerM, unsafe.Pointer(mp))
 			rtAtomicFence()
 			if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-				delayNs = rtDelayUntil(rtNextTimerDeadlineNs())
+				delayNs = rtDelayUntil(rtInvokeNextTimerDeadlineHook())
 				if delayNs == 0 {
 					delayNs = rtNetpollZeroOwned
 				}
@@ -624,7 +624,7 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 			if (done == nil || rtAtomicLoadSeq32(done) == 0) &&
 				rtPollWaiterCount() > 0 &&
 				rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyPNonEmpty() {
-				firstG, wakeN, _ = netpollPollDispatch(delayNs, mp, mp.p != nil)
+				firstG, wakeN, _ = rtInvokeNetpollPollDispatchHook(delayNs, mp, mp.p != nil)
 			}
 			rtAtomicStorePtr(&rtNetpollOwnerM, nil)
 			rtNetpollReleaseOwner(rtMultiM != 0)
@@ -649,7 +649,7 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 		osSleepNs(delayNs)
 	}
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-		rtTimersPoll(osNanotime())
+		rtInvokeTimersPollHook(osNanotime())
 	}
 	return !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 ||
 		rtAtomicLoadRelaxed32(&rtMultiM) != 0 || (done != nil && rtAtomicLoadSeq32(done) != 0)
@@ -667,10 +667,12 @@ func rtStepSingleM(mp *mState, allowBlock bool, done *uint32) bool {
 		mp.schedPollTicks++
 		if (mp.schedPollTicks & 63) == 0 {
 			if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-				rtTimersPoll(osNanotime())
+				rtInvokeTimersPollHook(osNanotime())
 			}
 			if rtPollWaiterCount() > 0 {
-				netpollPoll(0)
+				if ng := rtInvokeNetpollPollNonBlockHook(mp); ng != nil {
+					pRunqPut((*pState)(mp.p), ng, false)
+				}
 			}
 		}
 		if allowBlock {

@@ -415,7 +415,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	}
 
 	var tlKeys []string
-	if hasTypelinks && needsTypeLinks && !openWorldTypelinks {
+	if hasTypelinks && !openWorldTypelinks {
 		tlSet := make(map[string]struct{}, len(goir.BasicTypeKeys)+1+len(pkg.TypelinkLeafTypes)+len(pkg.StructTypes)+len(pkg.TypeChildren))
 		for _, bk := range goir.BasicTypeKeys {
 			tlSet[bk] = struct{}{}

@@ -26,8 +26,8 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v50"
-	diskFrontendCacheVersion = 24
+	driverConfigRevision     = "llgo-driver-v52"
+	diskFrontendCacheVersion = 26
 )
 
 func writeLenStr(w io.Writer, s string) {
@@ -538,7 +538,7 @@ func loadDiskL2Summary(dc *DiskCache, l2Key [32]byte) ([]byte, bool) {
 	if dc == nil {
 		return nil, false
 	}
-	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l2sum-v3", l2Key))
+	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l2sum-v7", l2Key))
 	if err != nil || !hit {
 		return nil, false
 	}
@@ -553,7 +553,7 @@ func saveDiskL2Summary(dc *DiskCache, l2Key [32]byte, raw []byte) bool {
 	if dc == nil || len(raw) == 0 {
 		return false
 	}
-	key := deriveDiskKey("llgo-disk-l2sum-v3", l2Key)
+	key := deriveDiskKey("llgo-disk-l2sum-v7", l2Key)
 	if dc.Has(key) {
 		return true
 	}

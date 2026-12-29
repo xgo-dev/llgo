@@ -74,6 +74,9 @@ func netpollInit() {
 		flags:  darwinEvAdd | darwinEvClear,
 	}
 	darwinKevent(kq, unsafe.Pointer(&ev[0]), 1, nil, 0, nil)
+	rtSetOptionalHook(&gcHookNetpollBreak, rtFuncVal0Ptr(netpollBreak))
+	rtSetOptionalHook(&gcHookNetpollPollNonBlock, rtFuncValPollNonBlockPtr(netpollPollNonBlock))
+	rtSetOptionalHook(&gcHookNetpollPollDispatch, rtFuncValPollDispatchPtr(netpollPollDispatch))
 	rtAtomicStore32((*uint32)(unsafe.Pointer(&darwinKQ)), uint32(kq))
 }
 

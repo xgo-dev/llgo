@@ -462,7 +462,8 @@ func (b *pkgBuilder) build() error {
 	}
 
 	// 6.5. Synthesize promoted method wrappers for boxed structs with embedded
-	// fields, then drain any remaining forward-declared types queued by lowerFuncSig.
+	// fields (and declare promoted targets for package structs), then drain any
+	// remaining forward-declared types queued by lowerFuncSig.
 	b.synthesizeBoxedPromotedMethods()
 	b.types.drainPending()
 

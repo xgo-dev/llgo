@@ -239,7 +239,10 @@ func (e *emitter) promoteStructMethods(
 	// and rootStruct is reflect-visible (e.g., declaring package of an embedded
 	// struct only inspected via composite reflect.TypeOf in a downstream package).
 	allowReflectPromoted := !e.opts.SkipTypelinks && e.isTypeReflectObservable(rootStruct)
-	wantForeignMethod := func(mname, mPkg string) (string, bool) {
+	wantPromotedMethod := func(mname, mPkg string) (string, bool) {
+		if mname == "" {
+			return "", false
+		}
 		isForeignUnexp := !isExportedName(mname) && mPkg != "" && mPkg != e.pkg.PkgPath()
 		if !isForeignUnexp {
 			if !allowReflectPromoted {
@@ -250,10 +253,34 @@ func (e *emitter) promoteStructMethods(
 			}
 		}
 		mk := methodKey(mname, mPkg)
-		if haveKey[mk] {
+		if haveKey[mk] || (recvKey != "" && e.isNoInterfaceMethod(recvKey, mname, mPkg)) {
 			return "", false
 		}
 		return mk, true
+	}
+
+	fieldDepth := make(map[string]int)
+	recordFields := func(st goir.Type, depth int) {
+		for fi := range st.NumFields() {
+			f := st.Field(fi)
+			if f.Name == "" || f.Name == "_" {
+				continue
+			}
+			fPkg := f.PkgPath
+			if !isExportedName(f.Name) && fPkg == "" {
+				fPkg = typeDeclPkgPath(st)
+			}
+			mk := methodKey(f.Name, fPkg)
+			if prev, ok := fieldDepth[mk]; !ok || depth < prev {
+				fieldDepth[mk] = depth
+			}
+		}
+	}
+	recordFields(rootStruct, 0)
+	for _, node := range nodes {
+		if node.elemT.Valid() && node.elemT.Kind() == goir.TypeStruct {
+			recordFields(node.elemT, node.depth)
+		}
 	}
 
 	declPkg := typeDeclPkgPath(rootStruct)
@@ -302,7 +329,7 @@ func (e *emitter) promoteStructMethods(
 				if em.promoted != nil || e.noInterfaceSyms[em.sym] {
 					continue
 				}
-				mk, ok := wantForeignMethod(em.name, em.pkgPath)
+				mk, ok := wantPromotedMethod(em.name, em.pkgPath)
 				if !ok {
 					continue
 				}
@@ -337,7 +364,7 @@ func (e *emitter) promoteStructMethods(
 				if !isExportedName(im.Name) && mPkg == "" {
 					mPkg = ifacePkg
 				}
-				mk, ok := wantForeignMethod(im.Name, mPkg)
+				mk, ok := wantPromotedMethod(im.Name, mPkg)
 				if !ok {
 					continue
 				}
@@ -378,7 +405,7 @@ func (e *emitter) promoteStructMethods(
 			if em.promoted != nil || e.noInterfaceSyms[em.sym] || (!em.isValRecv && !hasPtr) {
 				continue
 			}
-			mk, ok := wantForeignMethod(em.name, em.pkgPath)
+			mk, ok := wantPromotedMethod(em.name, em.pkgPath)
 			if !ok {
 				continue
 			}
@@ -419,6 +446,9 @@ func (e *emitter) promoteStructMethods(
 			}
 		}
 		if len(winners) != 1 || winners[0].method.sym == "" {
+			continue
+		}
+		if fd, ok := fieldDepth[mk]; ok && fd <= minDepth {
 			continue
 		}
 		cm := winners[0].method

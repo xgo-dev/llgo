@@ -158,7 +158,6 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			b.emitPromotedMethodWrapper(wrapSym, concreteGoT, sel)
 		}
 	}
-
 	seenDeclared := make(map[gotypes.Type]bool, len(pairs)*2)
 	declarePromotedTargets := func(concreteGoT gotypes.Type) {
 		concreteGoT = canonType(concreteGoT)
@@ -183,7 +182,6 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			b.ensurePromotedMethodTarget(fn)
 		}
 	}
-
 	visited := make(map[gotypes.Type]bool, len(pairs)*4)
 	var walkType func(t gotypes.Type)
 	walkType = func(t gotypes.Type) {
@@ -241,7 +239,6 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			}
 		}
 	}
-
 	for _, pair := range pairs {
 		if seenConcrete[pair.concrete] {
 			continue
@@ -319,7 +316,7 @@ func (b *pkgBuilder) declareEmbeddedStructPromotedTargets() {
 					continue
 				}
 				fn, ok := sel.Obj().(*gotypes.Func)
-				if !ok || fn == nil || b.isNoInterfaceFunc(fn) {
+				if !ok || fn == nil || b.isNoInterfaceFunc(fn) || containsUninstantiatedTypeParam(fn.Type(), nil) {
 					continue
 				}
 				b.ensureExternalPromotedMethodDecl(fn)

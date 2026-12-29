@@ -132,11 +132,34 @@ func (a *analyzeState) indexPkgMethodKeys(pkgPath string, s *goir.RawSummary) {
 	}
 }
 
+func (a *analyzeState) markSlotCalled(slot string) {
+	if slot == "" || a.slotCalled[slot] {
+		return
+	}
+	a.slotCalled[slot] = true
+	a.slotQueue = append(a.slotQueue, slot)
+	if !isExportedMethodKey(slot) {
+		bare := bareSlotKeyOf(slot)
+		if idx := strings.IndexByte(bare, '('); idx > 0 {
+			a.markVisUnexpMethodKey(bare[:idx])
+		} else {
+			a.markVisUnexpMethodKey(bare)
+		}
+	}
+}
+
 func (a *analyzeState) addLiveMethodName(mk string) {
 	if mk == "" || a.liveMethodNames[mk] {
 		return
 	}
 	a.liveMethodNames[mk] = true
+	if !isExportedMethodKey(mk) {
+		if idx := strings.IndexByte(mk, '('); idx > 0 {
+			a.markVisUnexpMethodKey(mk[:idx])
+		} else {
+			a.markVisUnexpMethodKey(mk)
+		}
+	}
 	if a.allMTActivated {
 		return
 	}
@@ -374,9 +397,13 @@ func (a *analyzeState) markPkgMethodsReachable(pkgPath string) {
 	if s == nil {
 		return
 	}
+	isDemandRT := pkgPath == "runtime" && !a.retainAllRuntime()
 	for i := range s.Funcs {
 		fs := &s.Funcs[i]
 		if !fs.IsDecl && !fs.NoInterface && isMethodFuncSym(fs.Sym) {
+			if isDemandRT && !isRuntimeReflectMethod(fs.Sym) {
+				continue
+			}
 			a.markFuncReachable(fs.Sym)
 		}
 	}
@@ -413,7 +440,7 @@ func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[s
 		return nil
 	}
 	pkgPath := pkg.PkgPath()
-	if pkgPath == "" || pkgPath == "runtime" || pkg.Policy().SeedAllFuncsInReach() || p.IsSharedStdPkg(pkgPath) {
+	if pkgPath == "" || pkg.Policy().SeedAllFuncsInReach() || p.IsSharedStdPkg(pkgPath) {
 		return nil
 	}
 	pf, ok := p.PkgFacts(pkgPath)
@@ -421,6 +448,7 @@ func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[s
 		return nil
 	}
 	needsAllMT := p.NeedsAllMethodTablesForPkg(pkgPath)
+	openAllMT := needsAllMT && (!p.closedTypeDomain || p.caps.UsesDirectTypeLinks || p.caps.PluginHostOpenWorld)
 	defined := make(map[string]goir.Func, pkg.NumFuncs())
 	live := make(map[string]bool, pkg.NumFuncs())
 	var queue []string
@@ -438,13 +466,15 @@ func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[s
 		}
 		sym := fn.Sym()
 		defined[sym] = fn
+		keepMT := openAllMT && !fn.IsNoInterface() && isMethodFuncSym(sym) &&
+			(pkgPath != "runtime" || isRuntimeReflectMethod(sym))
 		if !p.HasFunc(sym) || p.Func(sym).Reachable() ||
 			extraLive[sym] ||
 			fn.IsExported() || fn.WasmExportName() != "" ||
 			fn.IsWeak() ||
 			isInitFuncSym(pkgPath, sym) ||
 			sym == "main.main" ||
-			(needsAllMT && !fn.IsNoInterface() && isMethodFuncSym(sym)) {
+			keepMT {
 			enqueue(sym)
 		}
 	}

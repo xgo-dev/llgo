@@ -251,7 +251,7 @@ func TestLoopPreemptPrecisionOSFinalizerAndAllMT(t *testing.T) {
 	}
 
 	// 1. Single-goroutine program importing os + reflect + sync (unboxed WaitGroup):
-	//    (*sync.WaitGroup).Go stays Reachable for RTTI tables, yet LoopPreemptActive == false!
+	//    unboxed (*sync.WaitGroup).Go stays pruned in the closed type domain and LoopPreemptActive == false!
 	pfSingle := ipa.Analyze(build(false, false), ipa.PlanOptions{
 		EntryID:           "main",
 		EnableLoopPreempt: true,
@@ -260,8 +260,8 @@ func TestLoopPreemptPrecisionOSFinalizerAndAllMT(t *testing.T) {
 	if pfSingle.LoopPreemptActive() {
 		t.Fatal("expected LoopPreemptActive == false for os.newFile + unboxed (*sync.WaitGroup).Go")
 	}
-	if !pfSingle.Func("(*sync.WaitGroup).Go").Reachable() {
-		t.Fatal("(*sync.WaitGroup).Go must stay Reachable for RTTI method table linking under allMTActivated")
+	if pfSingle.Func("(*sync.WaitGroup).Go").Reachable() {
+		t.Fatal("unboxed (*sync.WaitGroup).Go must stay pruned in closed type domain")
 	}
 	if pfSingle.Func("main.hotLoop").MaySuspend() {
 		t.Fatal("main.hotLoop must stay MaySuspend == false when LoopPreemptActive == false")
@@ -273,6 +273,9 @@ func TestLoopPreemptPrecisionOSFinalizerAndAllMT(t *testing.T) {
 		EnableLoopPreempt: true,
 		BuildConfigSalt:   salt,
 	})
+	if !pfBoxed.Func("(*sync.WaitGroup).Go").Reachable() {
+		t.Fatal("boxed (*sync.WaitGroup).Go must become Reachable under reflect")
+	}
 	if !pfBoxed.LoopPreemptActive() {
 		t.Fatal("expected LoopPreemptActive == true when *sync.WaitGroup is boxed under reflect")
 	}

@@ -35,6 +35,7 @@ func goschedAllocFallback() (unsafe.Pointer, uintptr) {
 	pc := rtLeafYieldResumePC
 	if pc == 0 {
 		pc = rtResumeCodePtr(leafYieldResume)
+		rtLeafYieldResumePC = pc
 	}
 	return coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc
 }
@@ -241,7 +242,7 @@ func LockOSThread() {
 		return
 	}
 	if rtLiveGoroutines() > 1 || gp.role != gRoleMain {
-		rtEnableMultiMForce()
+		rtEnableMultiMForceIfHooked()
 	} else {
 		rtAtomicStoreRelaxed32(&rtHasLockedThread, 1)
 	}

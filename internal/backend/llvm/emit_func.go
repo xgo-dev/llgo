@@ -73,6 +73,9 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		} else if _, err := llvmDefLinkage(fn.Spec.Linkage); err != nil {
 			return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 		}
+		if vis == "" && e.isHiddenExtFunc(fn.Spec.Sym) && fn.Spec.Linkage != lir.LinkWeak && fn.Spec.Linkage != lir.LinkExternWeak {
+			vis = "hidden"
+		}
 		if vis != "" {
 			e.out.WriteString(vis)
 			e.out.WriteByte(' ')

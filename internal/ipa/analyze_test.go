@@ -675,13 +675,22 @@ func TestAnalyzeCyclesIndirectUnknownAndRuntimePolicies(t *testing.T) {
 			t.Fatalf("%s expected reachable pure leaf, got reach=%v leaf=%v", sym, ff.Reachable(), ff.IsPureLeaf())
 		}
 	}
-	// runtime package policy: SeedAllFuncsInReach retains runtime.ImplicitHook,
-	// SkipCrossPkgInline suppresses InlineCandidate publication for runtime.FastHelper.
-	if !pf.Func("runtime.ImplicitHook").Reachable() {
-		t.Fatal("runtime.ImplicitHook must be kept by SeedAllFuncsInReach")
+	// runtime package policy: demand-driven runtime seeding prunes uncalled
+	// internal hooks (runtime.ImplicitHook) in user builds while KeepAllSafeStd
+	// retains all runtime functions; SkipCrossPkgInline suppresses
+	// InlineCandidate publication for runtime.FastHelper.
+	if pf.Func("runtime.ImplicitHook").Reachable() {
+		t.Fatal("runtime.ImplicitHook must be pruned under demand-driven runtime roots")
+	}
+	if !pf.Func("runtime.FastHelper").Reachable() {
+		t.Fatal("runtime.FastHelper must be kept when directly called")
 	}
 	if _, ok := pf.InlineCandidate("runtime.FastHelper"); ok {
 		t.Fatal("runtime.FastHelper must NOT be published as InlineCandidate (SkipCrossPkgInline)")
+	}
+	pfKeepRT := Analyze([]*goir.RawSummary{app, rtPkg}, PlanOptions{EntryID: "app", KeepAllSafeStd: []string{"runtime"}, BuildConfigSalt: salt})
+	if !pfKeepRT.Func("runtime.ImplicitHook").Reachable() {
+		t.Fatal("runtime.ImplicitHook must be kept when runtime is in KeepAllSafeStd")
 	}
 }
 
@@ -1034,8 +1043,9 @@ func TestAnalyzeReviewRegressions(t *testing.T) {
 
 	t.Run("IsRootFallbackStillSeedsRuntime", func(t *testing.T) {
 		// EntryID is empty and no "main" package exists: IsRoot in lib seeds
-		// lib.Exported, and runtime (SeedAllFuncsInReach) MUST still be retained
-		// even when lib does not list runtime in Reach.Imports.
+		// lib.Exported, and package runtime (plus its core entrypoints) MUST still
+		// be marked reachable even when lib does not list runtime in Reach.Imports,
+		// while uncalled runtime helpers stay pruned under demand-driven seeding.
 		lib := &goir.RawSummary{
 			PkgPath: "lib",
 			Reach:   &goir.ReachSummary{InitPure: true},
@@ -1047,7 +1057,10 @@ func TestAnalyzeReviewRegressions(t *testing.T) {
 		rt := &goir.RawSummary{
 			PkgPath: "runtime",
 			Reach:   &goir.ReachSummary{InitPure: true},
-			Funcs:   []goir.FuncSummary{{Sym: "runtime.ImplicitHook"}},
+			Funcs: []goir.FuncSummary{
+				{Sym: "runtime.init"},
+				{Sym: "runtime.ImplicitHook"},
+			},
 		}
 		pf := Analyze([]*goir.RawSummary{lib, rt}, PlanOptions{BuildConfigSalt: salt})
 		if !pf.Func("lib.Exported").Reachable() {
@@ -1056,8 +1069,11 @@ func TestAnalyzeReviewRegressions(t *testing.T) {
 		if pf.Func("lib.Dead").Reachable() {
 			t.Fatal("lib.Dead should remain pruned")
 		}
-		if !pf.Func("runtime.ImplicitHook").Reachable() {
-			t.Fatal("runtime.ImplicitHook must be seeded when IsRoot fallback activates reachability")
+		if !pf.Func("runtime.init").Reachable() {
+			t.Fatal("runtime.init must be seeded when IsRoot fallback activates reachability")
+		}
+		if pf.Func("runtime.ImplicitHook").Reachable() {
+			t.Fatal("uncalled runtime.ImplicitHook should be pruned under demand-driven runtime roots")
 		}
 		if rpk, ok := pf.PkgFacts("runtime"); !ok || !rpk.Reachable {
 			t.Fatalf("runtime PkgFacts = (%+v, %v), want Reachable=true", rpk, ok)

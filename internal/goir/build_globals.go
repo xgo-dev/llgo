@@ -396,6 +396,9 @@ func (b *pkgBuilder) buildPkgInit() error {
 			if b.staticInitVars[v] {
 				continue
 			}
+			if v.Name() == "_" && b.isTrivialNoPanicBlankInit(initItem.Rhs) {
+				continue
+			}
 			if !b.isPureInitExpr(initItem.Rhs) {
 				fl.allowPkgVarRead = false
 			}
