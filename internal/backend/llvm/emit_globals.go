@@ -20,25 +20,48 @@ func (e *emitter) isFuncSym(sym string) bool {
 
 // prescanGlobalFuncRelocs declares external function symbols referenced solely
 // by global RelocAbsFuncPtr entries (such as cross-package $fval globals or
-// itab method slots) so Harvard architectures (AVR, addrspace(1)) emit program-
-// memory code relocations instead of data-space external globals.
+// itab method slots) or code-address OpSymAddr instructions carrying
+// lir.FlagFuncSym (such as cross-package inlined closures) so WebAssembly
+// (typed function vs data symbols) and Harvard architectures (AVR,
+// addrspace(1)) emit function declarations instead of data external globals.
 func (e *emitter) prescanGlobalFuncRelocs() {
+	register := func(sym string) {
+		if sym == "" || e.definedGlobals[sym] {
+			return
+		}
+		if _, ok := e.definedFuncs[sym]; ok {
+			return
+		}
+		if _, ok := e.autoFuncs[sym]; ok {
+			return
+		}
+		e.autoFuncs[sym] = &autoFuncDecl{
+			retTy:    "void",
+			callConv: lir.CCGo,
+			variadic: true,
+		}
+	}
 	for i := range e.cgu.Globals {
 		for _, rel := range e.cgu.Globals[i].Relocs {
-			if rel.Kind != RelocAbsFuncPtr || rel.Sym == "" {
-				continue
+			if rel.Kind == RelocAbsFuncPtr {
+				register(rel.Sym)
 			}
-			if _, ok := e.definedFuncs[rel.Sym]; ok {
-				continue
+		}
+	}
+	for _, fn := range e.cgu.Funcs {
+		if fn.NumBlocks() == 0 {
+			continue
+		}
+		bid := fn.EntryBlock()
+		for bi := 0; bi < fn.NumBlocks(); bi++ {
+			b := fn.Block(bid)
+			for vi := 0; vi < b.NumValues(); vi++ {
+				v := fn.Value(b.ValueID(vi))
+				if v.Op == lir.OpSymAddr && v.HasFlag(lir.FlagFuncSym) {
+					register(v.AuxSym)
+				}
 			}
-			if _, ok := e.autoFuncs[rel.Sym]; ok {
-				continue
-			}
-			e.autoFuncs[rel.Sym] = &autoFuncDecl{
-				retTy:    "void",
-				callConv: lir.CCGo,
-				variadic: true,
-			}
+			bid++
 		}
 	}
 }

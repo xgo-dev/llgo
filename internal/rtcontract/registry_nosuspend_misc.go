@@ -216,9 +216,12 @@ func init() {
 		"runtime.closechan",
 		"runtime.coroPoolFree",
 		"runtime.coroPoolStats",
+		"runtime.ehAllocException",
 		"runtime.ehCatchGoexit",
 		"runtime.ehCatchStepResume",
+		"runtime.ehCheckUncaught",
 		"runtime.ehFinishOrCrashUnwind",
+		"runtime.ehHasWorkAndSchedule",
 		"runtime.ehLinkInFlight",
 		"runtime.ehRethrow",
 		"runtime.ehScanPanicPtr",
@@ -466,5 +469,7 @@ func init() {
 		"runtime.rtSynctestDetachG",
 		"runtime.rtSynctestDriveIdle",
 		"runtime.rtSynctestDurableBlock",
+		"runtime.wasmAllocPages",
+		"runtime.wasmGrowPages",
 	)
 }

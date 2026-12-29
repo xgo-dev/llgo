@@ -259,6 +259,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		return nil, fmt.Errorf("lower gcroots: %w", err)
 	}
 	pl.emitCoroEnsureFrameHelper()
+	lowerFreestandingEH(cgu, pkg, facts, opts, pl.mayRecover)
 	attachRuntimeDeclAttrs(cgu, pl)
 
 	// Attach alwaysinline runtime GC/TLS hooks before freezing CGU (ShardCGU

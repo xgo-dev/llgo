@@ -15,6 +15,11 @@ func init() {
 	)
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Boundary: BoundaryNoSplit | BoundaryExternC | BoundaryNoTLS},
+		"llvm.wasm.memory.grow.i32",
+		"llvm.wasm.memory.grow.i64",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Boundary: BoundaryNoSplit | BoundaryExternC | BoundaryNoTLS},
 		"__aeabi_dcmpeq",
 		"__aeabi_fcmpeq",
 		"__aeabi_memclr",
@@ -434,6 +439,7 @@ func init() {
 		"syscall.runtime_AfterExec",
 		"syscall.runtime_BeforeExec",
 		"syscall.runtime_envs",
+		"syscall/js.setEventHandler",
 		"unique.runtime_blockUntilEmptyCleanupQueue",
 	)
 	registerRuntimeGroup(
