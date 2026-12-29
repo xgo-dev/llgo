@@ -10,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
@@ -322,19 +323,17 @@ func auditGate4ColdPathNoInline(t *testing.T, label string, idx *rtASTIndex, cgu
 
 func auditGate5ResumeAllowlistLIR(t *testing.T, label string, cgu *lir.CGU) {
 	t.Helper()
-	allowed := map[string]bool{
-		"runtime.gcFinalizerLoop$resume":             true,
-		"runtime.gcInvokeFinalizer$resume":           true,
-		"runtime.reflectcall$resume":                 true,
-		"runtime.rtReflectCallDispatch$resume":       true,
-		"runtime.rtReflectCallDispatchWide$resume":   true,
-		"runtime.rtWasmInvokeReflectCallback$resume": true,
-		"runtime.rtWasmMakeFuncCall$resume":          true,
-		"internal/synctest.Run$resume":               true,
-		"internal/synctest.inBubble$resume":          true,
-		"reflect.chanrecv$resume":                    true,
-		"reflect.chansend0$resume":                   true,
-		"reflect.rselect$resume":                     true,
+	// Derive the allowed *$resume set directly from rtcontract's SuspendCoroutine
+	// registry (single source of truth; closed-world cardinality is guarded by
+	// internal/rtcontract.TestClosedWorldRuntimeRegistryInvariants).
+	allowed := make(map[string]bool)
+	for _, c := range rtcontract.AllRuntimeContracts() {
+		if c.Suspend == rtcontract.SuspendCoroutine {
+			allowed[c.Sym+"$resume"] = true
+		}
+	}
+	if len(allowed) == 0 {
+		t.Fatalf("[Gate 5] %s: rtcontract returned zero SuspendCoroutine entries", label)
 	}
 	var unexpected []string
 	for _, fn := range cgu.Funcs {
