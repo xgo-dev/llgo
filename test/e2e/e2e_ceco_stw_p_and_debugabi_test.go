@@ -579,4 +579,8 @@ func main() {
 	t.Run("foreign_stepped_child_blocking_c_after_shrink", func(t *testing.T) {
 		runForeignSteppedChildBlockingCAfterShrink(t, ldFlags)
 	})
+
+	t.Run("foreign_self_retired_p_shrink_to_1", func(t *testing.T) {
+		runForeignSelfRetiredPShrink(t, ldFlags)
+	})
 }

@@ -212,6 +212,55 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 			errs = append(errs, "rtNetpollReleaseOwner must check external timer waiters independently of rtPollWaiterCount")
 		}
 	})
+	checkFunc("GOMAXPROCS", func(idents, sels, calls map[string]bool) {
+		fn := funcs["GOMAXPROCS"]
+		idxStop, idxPub, idxSelfRel, idxDetach, idxStart, idxEnsure := -1, -1, -1, -1, -1, -1
+		selfRelGuardsSelfID := false
+		for i, st := range fn.Body.List {
+			if astHasCall(st, "gcStopTheWorld") && idxStop < 0 {
+				idxStop = i
+				continue
+			}
+			if idxStop < 0 {
+				continue
+			}
+			if astHasCall(st, "rtPublishMaxProcs") && idxPub < 0 {
+				idxPub = i
+			}
+			if ifs, ok := st.(*ast.IfStmt); ok && astHasCall(ifs.Body, "rtReleasePIdle") && idxSelfRel < 0 {
+				idxSelfRel = i
+				var checkCond func(n ast.Node)
+				checkCond = func(n ast.Node) {
+					ast.Inspect(n, func(cn ast.Node) bool {
+						if se, ok := cn.(*ast.SelectorExpr); ok && isSelector(se, "self", "id") {
+							selfRelGuardsSelfID = true
+							return false
+						}
+						return true
+					})
+				}
+				checkCond(ifs.Cond)
+				ast.Inspect(ifs.Body, func(bn ast.Node) bool {
+					if sub, ok := bn.(*ast.IfStmt); ok && astHasCall(sub.Body, "rtReleasePIdle") {
+						checkCond(sub.Cond)
+					}
+					return true
+				})
+			}
+			if astHasCall(st, "rtShrinkDetachRetiredPsSTW") && idxDetach < 0 {
+				idxDetach = i
+			}
+			if astHasCall(st, "gcStartTheWorld") && idxStart < 0 {
+				idxStart = i
+			}
+			if idxStart >= 0 && astHasCall(st, "rtEnsurePForGo") && idxEnsure < 0 {
+				idxEnsure = i
+			}
+		}
+		if idxStop < 0 || idxPub <= idxStop || idxSelfRel <= idxPub || idxDetach <= idxSelfRel || idxStart <= idxDetach || idxEnsure <= idxStart || selfRelGuardsSelfID {
+			errs = append(errs, "GOMAXPROCS shrink must release self's retired P for any M (including self.id < 0) after rtPublishMaxProcs and before rtShrinkDetachRetiredPsSTW, then call rtEnsurePForGo after gcStartTheWorld")
+		}
+	})
 	checkFunc("rtShrinkDetachRetiredPsSTW", func(idents, sels, calls map[string]bool) {
 		fn := funcs["rtShrinkDetachRetiredPsSTW"]
 		guarded := false

@@ -715,7 +715,7 @@ func rtScheduleStepOnce(mp *mState) bool {
 	if gp := rtFindRunnableWorker(mp, true, false); gp != nil {
 		ran = rtStepOrDeferMain(mp, gp)
 	}
-	if borrowed && mp.id < 0 && mp.locks == 0 {
+	if borrowed && !rtNeedsPForGo(mp) && mp.locks == 0 {
 		rtReleasePIdle(mp)
 	}
 	if !ran {
