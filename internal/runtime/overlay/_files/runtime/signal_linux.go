@@ -129,9 +129,13 @@ func osSigUnblockAndRaise(sig int32) {
 }
 
 func osSetItimerProf(usec int) {
+	sec := usec / 1_000_000
+	rem := usec % 1_000_000
 	it := linuxItimervalT{
-		intervalUsec: usec,
-		valueUsec:    usec,
+		intervalSec:  sec,
+		intervalUsec: rem,
+		valueSec:     sec,
+		valueUsec:    rem,
 	}
 	_ = rawSyscall5(linuxSigNrSetitimer(), 2, uintptr(unsafe.Pointer(&it)), 0, 0, 0)
 }

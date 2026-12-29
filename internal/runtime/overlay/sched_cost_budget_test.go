@@ -74,7 +74,7 @@ var schedStructBudgets64 = []schedStructBudget{
 	{
 		goirName:  "runtime.mState",
 		shortName: "mState",
-		maxSize:   1976,
+		maxSize:   1960,
 		align:     8,
 		requiredOffsets: map[string]int64{
 			"cState": 0, // Must remain at offset 0 for atomic syscall state transitions.

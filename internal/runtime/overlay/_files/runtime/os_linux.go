@@ -116,19 +116,12 @@ type linuxTimespec struct {
 	nsec int
 }
 
-var linuxBootTS linuxTimespec
+//go:linkname linuxNoEscape internal/abi.NoEscape
+func linuxNoEscape(p unsafe.Pointer) unsafe.Pointer
 
 //go:noescape
 //go:linkname rawSyscall5 llgointernal.syscall
 func rawSyscall5(num, a1, a2, a3, a4, a5 uintptr) uintptr
-
-//go:nosplit
-func linuxTSPtr() *linuxTimespec {
-	if mp := gTLS.m; mp != nil {
-		return (*linuxTimespec)(unsafe.Pointer(&mp.scratchTS[0]))
-	}
-	return &linuxBootTS
-}
 
 //go:nosplit
 func linuxSyscallErr(ret uintptr) bool {
@@ -166,18 +159,18 @@ func osScavengePages(p unsafe.Pointer, size uintptr) {
 
 //go:nosplit
 func osNanotime() int64 {
-	ts := linuxTSPtr()
-	if !vdsoClockGettime(linuxClockMonotonic, ts) {
-		rawSyscall5(sysNrClockGettime, linuxClockMonotonic, uintptr(unsafe.Pointer(ts)), 0, 0, 0)
+	var ts linuxTimespec
+	if !vdsoClockGettime(linuxClockMonotonic, (*linuxTimespec)(linuxNoEscape(unsafe.Pointer(&ts)))) {
+		rawSyscall5(sysNrClockGettime, linuxClockMonotonic, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
 	}
 	return int64(ts.sec)*1_000_000_000 + int64(ts.nsec)
 }
 
 //go:nosplit
 func osWalltimeNs() int64 {
-	ts := linuxTSPtr()
-	if !vdsoClockGettime(linuxClockRealtime, ts) {
-		rawSyscall5(sysNrClockGettime, linuxClockRealtime, uintptr(unsafe.Pointer(ts)), 0, 0, 0)
+	var ts linuxTimespec
+	if !vdsoClockGettime(linuxClockRealtime, (*linuxTimespec)(linuxNoEscape(unsafe.Pointer(&ts)))) {
+		rawSyscall5(sysNrClockGettime, linuxClockRealtime, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
 	}
 	return int64(ts.sec)*1_000_000_000 + int64(ts.nsec)
 }
@@ -198,10 +191,16 @@ func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
 	}
-	ts := linuxTSPtr()
-	ts.sec = int(ns / 1_000_000_000)
-	ts.nsec = int(ns % 1_000_000_000)
-	rawSyscall5(sysNrNanosleep, uintptr(unsafe.Pointer(ts)), 0, 0, 0, 0)
+	var req, rem linuxTimespec
+	req.sec = int(ns / 1_000_000_000)
+	req.nsec = int(ns % 1_000_000_000)
+	for {
+		r := rawSyscall5(sysNrNanosleep, uintptr(unsafe.Pointer(&req)), uintptr(unsafe.Pointer(&rem)), 0, 0, 0)
+		if !linuxSyscallErr(r) || (^r+1) != linuxEINTR {
+			return
+		}
+		req = rem
+	}
 }
 
 //go:nosplit
@@ -251,14 +250,14 @@ func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 	if addr == nil || timeoutNs == 0 {
 		return
 	}
-	var tsPtr uintptr
 	if timeoutNs > 0 {
-		ts := linuxTSPtr()
+		var ts linuxTimespec
 		ts.sec = int(timeoutNs / 1_000_000_000)
 		ts.nsec = int(timeoutNs % 1_000_000_000)
-		tsPtr = uintptr(unsafe.Pointer(ts))
+		rawSyscall5(sysNrFutex, uintptr(unsafe.Pointer(addr)), linuxFutexWaitPrivate, uintptr(val), uintptr(unsafe.Pointer(&ts)), 0)
+		return
 	}
-	rawSyscall5(sysNrFutex, uintptr(unsafe.Pointer(addr)), linuxFutexWaitPrivate, uintptr(val), tsPtr, 0)
+	rawSyscall5(sysNrFutex, uintptr(unsafe.Pointer(addr)), linuxFutexWaitPrivate, uintptr(val), 0, 0)
 }
 
 //go:nosplit

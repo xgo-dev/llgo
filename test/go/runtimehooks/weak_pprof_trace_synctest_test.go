@@ -167,6 +167,98 @@ func TestPprofAndMemProfile(t *testing.T) {
 	}
 }
 
+func TestPprofSignalSafeSleepAndFutexStress(t *testing.T) {
+	// Rapidly toggle CPU profiling while concurrent goroutines execute CPU work,
+	// short time.Sleep waits, mutex/channel futex waits, and GC cycles so any
+	// SIGPROF corruption of sleep/futex timespecs or stop-time SIGPROF delivery
+	// race surfaces quickly rather than hanging.
+	const rounds = 6
+	for round := 0; round < rounds; round++ {
+		var cpuBuf bytes.Buffer
+		if err := pprof.StartCPUProfile(&cpuBuf); err != nil {
+			t.Fatalf("round %d StartCPUProfile: %v", round, err)
+		}
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+
+		// CPU burner goroutines drive continuous SIGPROF delivery across threads.
+		var burnerSinks [2]uint64
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func(idx int, seed uint64) {
+				defer wg.Done()
+				x := seed + 1
+				for {
+					select {
+					case <-stop:
+						burnerSinks[idx] = x
+						return
+					default:
+						x = cpuProfileHotLoop(x)
+					}
+				}
+			}(i, uint64(round*10+i))
+		}
+
+		// Concurrent short sleeps and futex/channel waits exercise osSleepNs and
+		// osFutexWait while SIGPROF calls osNanotime on the same OS threads.
+		var mu sync.Mutex
+		cond := sync.NewCond(&mu)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 12; i++ {
+				time.Sleep(2 * time.Millisecond)
+				mu.Lock()
+				cond.Broadcast()
+				mu.Unlock()
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(2 * time.Millisecond)
+			defer ticker.Stop()
+			for i := 0; i < 10; i++ {
+				select {
+				case <-ticker.C:
+				case <-stop:
+					return
+				}
+			}
+		}()
+
+		// Bounded wait ensures a corrupted sleep/futex timeout fails fast.
+		iterStart := time.Now()
+		for i := 0; i < 8; i++ {
+			time.Sleep(5 * time.Millisecond)
+			if i%4 == 3 {
+				runtime.GC()
+			}
+		}
+		if elapsed := time.Since(iterStart); elapsed > 5*time.Second {
+			close(stop)
+			pprof.StopCPUProfile()
+			t.Fatalf("round %d sleep loop took %v (possible signal-corrupted timeout)", round, elapsed)
+		}
+
+		close(stop)
+		wg.Wait()
+		cpuSink ^= burnerSinks[0] ^ burnerSinks[1]
+
+		stopStart := time.Now()
+		pprof.StopCPUProfile()
+		if elapsed := time.Since(stopStart); elapsed > 5*time.Second {
+			t.Fatalf("round %d StopCPUProfile took %v (possible readProfile futex hang)", round, elapsed)
+		}
+		if cpuBuf.Len() == 0 {
+			t.Fatalf("round %d produced empty CPU profile", round)
+		}
+	}
+}
+
 func TestTraceAndFlightRecorder(t *testing.T) {
 	var buf bytes.Buffer
 	if err := trace.Start(&buf); err != nil {
