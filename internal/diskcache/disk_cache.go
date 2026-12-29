@@ -166,11 +166,11 @@ func (c *DiskCache) Verify() bool { return c != nil && c.verify }
 // IsDiskCacheDir reports whether dir contains an LLGo DiskCache marker file.
 func IsDiskCacheDir(dir string) bool {
 	markerPath := filepath.Join(dir, DiskCacheMarkerFile)
-	info, err := os.Lstat(markerPath)
+	info, err := lstatResilient(markerPath)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
 		return false
 	}
-	raw, err := os.ReadFile(markerPath)
+	raw, err := readFileResilient(markerPath)
 	if err != nil {
 		return false
 	}
@@ -245,15 +245,24 @@ func parseActionRecord(raw []byte) (actionRecord, bool) {
 
 func (c *DiskCache) readAction(actionID [32]byte) (actionRecord, bool) {
 	aPath := c.actionPath(actionID)
-	info, err := os.Lstat(aPath)
+	info, err := lstatResilient(aPath)
 	if err != nil || !info.Mode().IsRegular() {
 		return actionRecord{}, false
 	}
-	raw, err := os.ReadFile(aPath)
+	raw, err := readFileResilient(aPath)
 	if err != nil {
 		return actionRecord{}, false
 	}
 	return parseActionRecord(raw)
+}
+
+func (c *DiskCache) publishActionEntry(actionID, outputID [32]byte, size int64, now time.Time) error {
+	aPath := c.actionPath(actionID)
+	entry := formatActionRecord(outputID, size, now.UnixNano())
+	return publishReader(aPath, bytes.NewReader(entry), cacheFilePerm, func(string) bool {
+		existing, ok := c.readAction(actionID)
+		return ok && existing.outputID == outputID && existing.size == size
+	})
 }
 
 func (c *DiskCache) markUsed(path string, info os.FileInfo) {
@@ -285,9 +294,9 @@ func (c *DiskCache) Get(actionID [32]byte) (ArtifactRef, bool, error) {
 
 func (c *DiskCache) getUnchecked(actionID [32]byte) (ArtifactRef, bool, error) {
 	aPath := c.actionPath(actionID)
-	aInfo, err := os.Lstat(aPath)
+	aInfo, err := lstatResilient(aPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || isTransientAccessErr(err) {
 			return ArtifactRef{}, false, nil
 		}
 		return ArtifactRef{}, false, err
@@ -295,9 +304,9 @@ func (c *DiskCache) getUnchecked(actionID [32]byte) (ArtifactRef, bool, error) {
 	if !aInfo.Mode().IsRegular() {
 		return ArtifactRef{}, false, nil
 	}
-	raw, err := os.ReadFile(aPath)
+	raw, err := readFileResilient(aPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || isTransientAccessErr(err) {
 			return ArtifactRef{}, false, nil
 		}
 		return ArtifactRef{}, false, err
@@ -307,9 +316,9 @@ func (c *DiskCache) getUnchecked(actionID [32]byte) (ArtifactRef, bool, error) {
 		return ArtifactRef{}, false, nil
 	}
 	dPath := c.dataPath(rec.outputID)
-	dInfo, err := os.Lstat(dPath)
+	dInfo, err := lstatResilient(dPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || isTransientAccessErr(err) {
 			return ArtifactRef{}, false, nil
 		}
 		return ArtifactRef{}, false, err
@@ -343,7 +352,7 @@ func (c *DiskCache) Alias(dstActionID [32]byte, ref ArtifactRef) (ArtifactRef, e
 		return ArtifactRef{}, fmt.Errorf("diskcache: invalid alias artifact size %d", ref.Size)
 	}
 	dPath := c.dataPath(ref.Digest)
-	dInfo, err := os.Lstat(dPath)
+	dInfo, err := lstatResilient(dPath)
 	if err != nil {
 		return ArtifactRef{}, fmt.Errorf("diskcache: stat alias payload %q: %w", dPath, err)
 	}
@@ -366,8 +375,7 @@ func (c *DiskCache) Alias(dstActionID [32]byte, ref ArtifactRef) (ArtifactRef, e
 		c.markUsed(dPath, dInfo)
 	}
 	aPath := c.actionPath(dstActionID)
-	entry := formatActionRecord(ref.Digest, ref.Size, now.UnixNano())
-	if err := PublishFile(aPath, entry, cacheFilePerm); err != nil {
+	if err := c.publishActionEntry(dstActionID, ref.Digest, ref.Size, now); err != nil {
 		return ArtifactRef{}, fmt.Errorf("diskcache: publish alias action entry %q: %w", aPath, err)
 	}
 	if c.customNow {
@@ -468,23 +476,23 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 		}
 		c.shardCreated[outputID[0]].Store(true)
 	}
-	err = os.Rename(tmpPath, dPath)
+	err = renameAtomic(tmpPath, dPath)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
 		c.shardCreated[outputID[0]].Store(false)
 		if mkErr := os.MkdirAll(dShard, 0o700); mkErr != nil {
 			return ArtifactRef{}, fmt.Errorf("diskcache: create data shard dir: %w", mkErr)
 		}
 		c.shardCreated[outputID[0]].Store(true)
-		err = os.Rename(tmpPath, dPath)
+		err = renameAtomic(tmpPath, dPath)
 	}
 	if err != nil {
 		if isTextFileBusy(err) {
-			if info, serr := os.Lstat(dPath); serr == nil && info.Mode().IsRegular() && info.Size() == size {
+			if info, serr := lstatResilient(dPath); serr == nil && info.Mode().IsRegular() && info.Size() == size {
 				// Already-present identical executable payload; clean hit.
 			} else {
 				return ArtifactRef{}, fmt.Errorf("diskcache: publish payload %q: %w", dPath, err)
 			}
-		} else if info, serr := os.Lstat(dPath); serr == nil && info.Mode().IsRegular() && info.Size() == size {
+		} else if info, serr := lstatResilient(dPath); serr == nil && info.Mode().IsRegular() && info.Size() == size {
 			// Concurrent publisher already placed the immutable identical payload.
 		} else {
 			return ArtifactRef{}, fmt.Errorf("diskcache: publish payload %q: %w", dPath, err)
@@ -499,8 +507,7 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 
 	// Step 2: Atomically publish mutable action index `<ActionID>-a`.
 	aPath := c.actionPath(actionID)
-	entry := formatActionRecord(outputID, size, now.UnixNano())
-	if err := PublishFile(aPath, entry, cacheFilePerm); err != nil {
+	if err := c.publishActionEntry(actionID, outputID, size, now); err != nil {
 		return ArtifactRef{}, fmt.Errorf("diskcache: publish action entry %q: %w", aPath, err)
 	}
 	if c.customNow {
@@ -584,7 +591,7 @@ func (c *DiskCache) Trim() (TrimStats, error) {
 		return TrimStats{}, fmt.Errorf("diskcache: lock trim state: %w", err)
 	}
 	shouldTrim := true
-	if raw, rerr := os.ReadFile(trimFile); rerr == nil {
+	if raw, rerr := readFileResilient(trimFile); rerr == nil {
 		if sec, perr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); perr == nil {
 			d := now.Sub(time.Unix(sec, 0))
 			if d < c.trimInterval && d > -c.mtimeInterval {
