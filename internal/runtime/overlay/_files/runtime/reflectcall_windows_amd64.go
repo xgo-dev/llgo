@@ -33,7 +33,19 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 		rtReflectPackWin64Fallback(regArgs, stackArgs, stackRetOffset, info, maxIntRegs, &packed)
 	}
 	if packed.overflow {
-		rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 16-word buffer")
+		rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 128-word Win64 buffer")
+		return
+	}
+	var sretKind uint8
+	if usesSRet {
+		sretKind = rtReflectClassifySRet(info, stackArgsSize, stackRetOffset)
+		if sretKind == rtReflectSRetKindOver {
+			rtRuntimeErrorPanic("runtime.reflectcall: stack return frame exceeds 16 KiB buffer")
+			return
+		}
+	}
+	if len(packed.stkDyn) > 0 || sretKind != rtReflectSRetKindInline {
+		rtReflectCallDispatchWide(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, sretKind, &packed)
 		return
 	}
 
@@ -79,6 +91,9 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 			var f func(float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) [32]uintptr
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
 			res = f(f0, f1, f2, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+		}
+		if len(packed.winScratchDyn) > 0 {
+			KeepAlive(packed.winScratchDyn)
 		}
 		if !rtReflectUnpackSRetToGoABI(info.ftyp, unsafe.Pointer(&res[0]), unsafe.Sizeof(res), stackArgs, stackRetOffset, stackArgsSize, regArgs) {
 			if stackArgsSize > stackRetOffset {
@@ -167,6 +182,9 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
 			r0, r1, r2, rf0, rf1, rf2 = f(f0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		}
+		if len(packed.winScratchDyn) > 0 {
+			KeepAlive(packed.winScratchDyn)
+		}
 		intBuf := [3]uintptr{r0, r1, r2}
 		fltBuf := [3]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1), rtReflectFloat64ToBits(rf2)}
 		if rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
@@ -245,6 +263,9 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 			var f func(float64, float64, float64, float64, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) (uintptr, uintptr, uintptr, float64, float64, float64, float64)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
 			r0, r1, r2, rf0, rf1, rf2, rf3 = f(f0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+		}
+		if len(packed.winScratchDyn) > 0 {
+			KeepAlive(packed.winScratchDyn)
 		}
 		intBuf := [3]uintptr{r0, r1, r2}
 		fltBuf := [4]uint64{
@@ -328,6 +349,9 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
 			r0, r1, r2, rf0, rf1 = f(f0, f1, f2, f3, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
 		}
+		if len(packed.winScratchDyn) > 0 {
+			KeepAlive(packed.winScratchDyn)
+		}
 		intBuf := [3]uintptr{r0, r1, r2}
 		fltBuf := [2]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1)}
 		if rtReflectUnpackRegsToGoABI(info.ftyp, intBuf[:], fltBuf[:], stackArgs, stackRetOffset, stackArgsSize, regArgs) {
@@ -362,23 +386,14 @@ func rtReflectPackWin64Fallback(regArgs *abi.RegArgs, stackArgs unsafe.Pointer, 
 	nHigh := len(regArgs.Ints) - maxIntRegs
 	if stackRetOffset == 0 {
 		for i := 0; i < nHigh; i++ {
-			dst.stk[i] = regArgs.Ints[maxIntRegs+i]
+			dst.pushStackWord(regArgs.Ints[maxIntRegs+i])
 		}
 	} else if hasHighInts {
 		for i := 0; i < nHigh; i++ {
-			dst.stk[i] = regArgs.Ints[maxIntRegs+i]
+			dst.pushStackWord(regArgs.Ints[maxIntRegs+i])
 		}
-		var tail [16]uintptr
-		rtReflectLoadStackWords(stackArgs, stackRetOffset, &tail)
-		tailWords := int((uintptr(stackRetOffset) + unsafe.Sizeof(uintptr(0)) - 1) / unsafe.Sizeof(uintptr(0)))
-		if nHigh+tailWords > len(dst.stk) {
-			dst.overflow = true
-			return
-		}
-		for i := 0; i < tailWords; i++ {
-			dst.stk[nHigh+i] = tail[i]
-		}
+		dst.pushStackBytes(stackArgs, uintptr(stackRetOffset))
 	} else {
-		rtReflectLoadStackWords(stackArgs, stackRetOffset, &dst.stk)
+		dst.pushStackBytes(stackArgs, uintptr(stackRetOffset))
 	}
 }

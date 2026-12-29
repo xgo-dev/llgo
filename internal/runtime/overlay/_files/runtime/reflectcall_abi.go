@@ -27,8 +27,9 @@ type rtReflectPackedArgs struct {
 	floats        [8]uint64
 	stk           [16]uintptr
 	stkDyn        []uintptr
-	winScratch    [160]byte // backing storage for Win64 >64B register-assigned byval copy
+	winScratch    [160]byte // inline backing for Win64 nativeC register-assigned >8B args
 	winScratchOff uintptr
+	winScratchDyn []unsafe.Pointer // non-moving GC-scanned chunks for Win64 >64B reg-assigned args
 	intIdx        int
 	floatIdx      int
 	stkBytes      uintptr
@@ -654,24 +655,24 @@ func (p *rtReflectPackedArgs) packOneABIType(t *rtABIType, goCur *rtReflectGoCur
 	ir, fr := startIReg, startFReg
 	if isIndirect {
 		if p.win64 {
-			off := rtReflectAlignUp(p.winScratchOff, 8)
-			if off+t.size > uintptr(len(p.winScratch)) {
+			dst := p.winScratchAlloc(t.size)
+			if dst == nil {
 				p.overflow = true
 				return true
 			}
-			dst := unsafe.Pointer(&p.winScratch[off])
 			rtReflectCopyABITypeFromRegs(t, dst, regArgs, &ir, &fr)
-			p.winScratchOff = off + t.size
 			p.pushByVal(dst, t.size)
 			return true
 		}
 		var tmp [256]byte
-		if t.size > uintptr(len(tmp)) {
-			p.overflow = true
+		if t.size <= uintptr(len(tmp)) {
+			rtReflectCopyABITypeFromRegs(t, unsafe.Pointer(&tmp[0]), regArgs, &ir, &fr)
+			p.pushByVal(unsafe.Pointer(&tmp[0]), t.size)
 			return true
 		}
-		rtReflectCopyABITypeFromRegs(t, unsafe.Pointer(&tmp[0]), regArgs, &ir, &fr)
-		p.pushByVal(unsafe.Pointer(&tmp[0]), t.size)
+		tmpDyn := make([]byte, t.size)
+		rtReflectCopyABITypeFromRegs(t, unsafe.Pointer(&tmpDyn[0]), regArgs, &ir, &fr)
+		p.pushByVal(unsafe.Pointer(&tmpDyn[0]), t.size)
 		return true
 	}
 	p.emitABITypeFromRegs(t, regArgs, &ir, &fr)

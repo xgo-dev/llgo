@@ -43,10 +43,15 @@ type RichABI interface {
 	Transform(in BigPayload) (BigPayload, int)
 }
 
+type BlockProcessor interface {
+	Process(in [4096]byte, delta byte) ([4096]byte, int)
+}
+
 var (
 	tInt      = reflect.TypeOf(0)
 	tStr      = reflect.TypeOf("")
 	tBool     = reflect.TypeOf(false)
+	tByte     = reflect.TypeOf(byte(0))
 	tErr      = reflect.TypeOf((*error)(nil)).Elem()
 	tAny      = reflect.TypeOf((*any)(nil)).Elem()
 	tBytes    = reflect.TypeOf(([]byte)(nil))
@@ -54,6 +59,7 @@ var (
 	tF64      = reflect.TypeOf(float64(0))
 	tInts     = reflect.TypeOf(([]int)(nil))
 	tBig      = reflect.TypeOf(BigPayload{})
+	tBlock4K  = reflect.TypeOf([4096]byte{})
 	tAnySlice = reflect.TypeOf(([]any)(nil))
 )
 
@@ -137,6 +143,71 @@ func runDirectMakeFuncScenarios(t Reporter) {
 	out, tot := bigV.Interface().(func(BigPayload) (BigPayload, int))(in)
 	if out.Tag != "out:w" || tot != 72 || out.Nums[7] != 16 || math.Abs(out.Scale-3.5) > 1e-6 {
 		t.Fatalf("MakeFunc BigPayload = (%+v, %d)", out, tot)
+	}
+
+	// 5. Large [4096]byte by-value parameter & return via MakeFunc, reflect.Call,
+	//    and dynamic interface method dispatch (native + Wasm).
+	blkT := reflect.TypeOf((func([4096]byte, byte) ([4096]byte, int))(nil))
+	blkV := reflect.MakeFunc(blkT, func(args []reflect.Value) []reflect.Value {
+		b := args[0].Interface().([4096]byte)
+		delta := byte(args[1].Uint())
+		b[0] += delta
+		b[2048] += delta
+		b[4095] += delta
+		sum := int(b[0]) + int(b[2048]) + int(b[4095])
+		return []reflect.Value{reflect.ValueOf(b), reflect.ValueOf(sum)}
+	})
+	var blkIn [4096]byte
+	blkIn[0] = 10
+	blkIn[2048] = 20
+	blkIn[4095] = 30
+	blkOut, blkSum := blkV.Interface().(func([4096]byte, byte) ([4096]byte, int))(blkIn, 5)
+	if blkOut[0] != 15 || blkOut[2048] != 25 || blkOut[4095] != 35 || blkSum != 75 {
+		t.Fatalf("MakeFunc [4096]byte direct = (%d,%d,%d,%d), want (15,25,35,75)", blkOut[0], blkOut[2048], blkOut[4095], blkSum)
+	}
+	blkRes := blkV.Call([]reflect.Value{reflect.ValueOf(blkIn), reflect.ValueOf(byte(5))})
+	blkOut = blkRes[0].Interface().([4096]byte)
+	if blkOut[0] != 15 || blkOut[2048] != 25 || blkOut[4095] != 35 || blkRes[1].Int() != 75 {
+		t.Fatalf("MakeFunc [4096]byte Call = (%d,%d,%d,%d), want (15,25,35,75)", blkOut[0], blkOut[2048], blkOut[4095], blkRes[1].Int())
+	}
+
+	procStruct := reflect.StructOf([]reflect.StructField{
+		{Name: "Bias", Type: tInt},
+	})
+	procT := NamedOf("example.com/ixgo", "DynBlockProc", procStruct, []MethodSpec{
+		{
+			Name:    "Process",
+			Type:    reflect.FuncOf([]reflect.Type{tBlock4K, tByte}, []reflect.Type{tBlock4K, tInt}, false),
+			Pointer: true,
+			Func: func(args []reflect.Value) []reflect.Value {
+				bias := int(args[0].Elem().FieldByName("Bias").Int())
+				b := args[1].Interface().([4096]byte)
+				delta := byte(args[2].Uint())
+				b[0] += delta
+				b[2048] += delta
+				b[4095] += delta
+				sum := bias + int(b[0]) + int(b[2048]) + int(b[4095])
+				return []reflect.Value{reflect.ValueOf(b), reflect.ValueOf(sum)}
+			},
+		},
+	})
+	pv := reflect.New(procT)
+	pv.Elem().FieldByName("Bias").SetInt(100)
+	bp, ok := pv.Interface().(BlockProcessor)
+	if !ok {
+		t.Fatalf("*DynBlockProc did not satisfy BlockProcessor")
+	}
+	bpOut, bpSum := bp.Process(blkIn, 3)
+	if bpOut[0] != 13 || bpOut[2048] != 23 || bpOut[4095] != 33 || bpSum != 169 {
+		t.Fatalf("dyncall BlockProcessor.Process = (%d,%d,%d,%d), want (13,23,33,169)", bpOut[0], bpOut[2048], bpOut[4095], bpSum)
+	}
+	var bpBox BlockProcessor = bp
+	bpRefRes := reflect.ValueOf(&bpBox).Elem().MethodByName("Process").Call([]reflect.Value{
+		reflect.ValueOf(blkIn), reflect.ValueOf(byte(3)),
+	})
+	bpOut = bpRefRes[0].Interface().([4096]byte)
+	if bpOut[0] != 13 || bpOut[2048] != 23 || bpOut[4095] != 33 || bpRefRes[1].Int() != 169 {
+		t.Fatalf("reflect BlockProcessor.Process Call = (%d,%d,%d,%d), want (13,23,33,169)", bpOut[0], bpOut[2048], bpOut[4095], bpRefRes[1].Int())
 	}
 }
 
