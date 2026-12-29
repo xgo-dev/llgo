@@ -317,21 +317,22 @@ func rtChainPopNext(mp *mState, t *tlsState, done *uint32, startMultiM uint32) (
 		h := pp.runqHead
 		tail := pp.runqTail
 		var next *g
-		if rn != nil && (h == tail || pp.runnextStreak < runnextStreakCap) {
+		if rn != nil && (h == tail || rtRunnextSliceAllows(pp)) {
 			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
-			if h != tail {
-				pp.runnextStreak++
-			} else {
-				pp.runnextStreak = 0
+			pp.runnextStreak = 0
+			if h == tail {
+				pp.runnextSliceStart = 0
 			}
 			next = rn
 		} else if h != tail {
 			next = pp.runq[h&rtLocalQMask]
 			rtAtomicStoreRelaxed32(&pp.runqHead, h+1)
 			pp.runnextStreak = 0
+			pp.runnextSliceStart = 0
 		} else if rn != nil {
 			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
 			pp.runnextStreak = 0
+			pp.runnextSliceStart = 0
 			next = rn
 		} else {
 			return nil, false
@@ -438,7 +439,7 @@ func rtChainCommitAndPopMultiM(mp *mState, t *tlsState, gp *g, done *uint32, sta
 
 	var next *g
 	rn := rtAtomicLoadPtr(&pp.runnext)
-	if rn != nil && (h == tail || pp.runnextStreak < runnextStreakCap) {
+	if rn != nil && (h == tail || rtRunnextSliceAllows(pp)) {
 		if rtAtomicCasPtr(&pp.runnext, rn, nil) {
 			pp.schedTick = tick + 1
 			if h != tail {
@@ -448,6 +449,7 @@ func rtChainCommitAndPopMultiM(mp *mState, t *tlsState, gp *g, done *uint32, sta
 				}
 			} else {
 				pp.runnextStreak = 0
+				pp.runnextSliceStart = 0
 				if dh := rtAtomicLoadRelaxed32(&pp.directHandoffs); dh < 64 {
 					rtAtomicStore32(&pp.directHandoffs, dh+1)
 				}
@@ -465,6 +467,7 @@ func rtChainCommitAndPopMultiM(mp *mState, t *tlsState, gp *g, done *uint32, sta
 				h++
 				pp.schedTick = tick + 1
 				pp.runnextStreak = 0
+				pp.runnextSliceStart = 0
 				if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 					rtAtomicStore32(&pp.directHandoffs, 0)
 				}
@@ -685,6 +688,9 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 
 		if chainedNext {
 			continue
+		}
+		if !mp.isMain && mp.exitAfterG != 0 {
+			break
 		}
 		if hops+1 >= rtCoroChainMaxHops {
 			break

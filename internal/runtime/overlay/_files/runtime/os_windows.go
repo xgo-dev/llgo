@@ -471,3 +471,6 @@ func osAsymBarrier(initOnly bool) bool {
 	rtAtomicFence()
 	return false
 }
+
+//go:nosplit
+func osThreadExit() {}

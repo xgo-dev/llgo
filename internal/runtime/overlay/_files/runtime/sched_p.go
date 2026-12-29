@@ -522,6 +522,9 @@ func rtEnsurePForGo(mp *mState) {
 //go:noinline
 //go:nosplit
 func rtAllocWorkerM() *mState {
+	if mp := rtPopRecycledWorkerM(); mp != nil {
+		return mp
+	}
 	mSize, ok := rtAlignUp(unsafe.Sizeof(mState{}), 128)
 	if !ok {
 		return nil

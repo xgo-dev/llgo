@@ -241,12 +241,11 @@ func pRunqPutSlow(pp *pState, gp *g, h, t uint32) bool {
 //go:nosplit
 func pRunqGet(pp *pState) *g {
 	if rtMultiM == 0 {
-		if rn := (*g)(pp.runnext); rn != nil && (pp.runqHead == pp.runqTail || pp.runnextStreak < runnextStreakCap) {
+		if rn := (*g)(pp.runnext); rn != nil && (pp.runqHead == pp.runqTail || rtRunnextSliceAllows(pp)) {
 			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
-			if pp.runqHead != pp.runqTail {
-				pp.runnextStreak++
-			} else {
-				pp.runnextStreak = 0
+			pp.runnextStreak = 0
+			if pp.runqHead == pp.runqTail {
+				pp.runnextSliceStart = 0
 			}
 			return rn
 		}
@@ -254,11 +253,13 @@ func pRunqGet(pp *pState) *g {
 			gp := pp.runq[pp.runqHead&rtLocalQMask]
 			rtAtomicStoreRelaxed32(&pp.runqHead, pp.runqHead+1)
 			pp.runnextStreak = 0
+			pp.runnextSliceStart = 0
 			return gp
 		}
 		if rn := (*g)(pp.runnext); rn != nil {
 			rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
 			pp.runnextStreak = 0
+			pp.runnextSliceStart = 0
 			return rn
 		}
 		return nil
@@ -266,7 +267,7 @@ func pRunqGet(pp *pState) *g {
 
 	h := rtAtomicLoad32(&pp.runqHead)
 	t := pp.runqTail
-	if rn := rtAtomicLoadPtr(&pp.runnext); rn != nil && (h == t || pp.runnextStreak < runnextStreakCap) {
+	if rn := rtAtomicLoadPtr(&pp.runnext); rn != nil && (h == t || rtRunnextSliceAllows(pp)) {
 		if rtAtomicCasPtr(&pp.runnext, rn, nil) {
 			if h != t {
 				pp.runnextStreak++
@@ -275,6 +276,7 @@ func pRunqGet(pp *pState) *g {
 				}
 			} else {
 				pp.runnextStreak = 0
+				pp.runnextSliceStart = 0
 				if dh := rtAtomicLoadRelaxed32(&pp.directHandoffs); dh < 64 {
 					rtAtomicStore32(&pp.directHandoffs, dh+1)
 				}
@@ -291,6 +293,7 @@ func pRunqGet(pp *pState) *g {
 		gp := pp.runq[h&rtLocalQMask]
 		if rtAtomicCas32(&pp.runqHead, h, h+1) {
 			pp.runnextStreak = 0
+			pp.runnextSliceStart = 0
 			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
@@ -300,6 +303,7 @@ func pRunqGet(pp *pState) *g {
 	if rn := rtAtomicLoadPtr(&pp.runnext); rn != nil {
 		if rtAtomicCasPtr(&pp.runnext, rn, nil) {
 			pp.runnextStreak = 0
+			pp.runnextSliceStart = 0
 			if dh := rtAtomicLoadRelaxed32(&pp.directHandoffs); dh < 64 {
 				rtAtomicStore32(&pp.directHandoffs, dh+1)
 			}

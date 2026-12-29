@@ -17,27 +17,28 @@ const (
 )
 
 type pState struct {
-	id             int32
-	_pad0          [124]byte
-	runqHead       uint32
-	_padHead       [124]byte
-	runqTail       uint32
-	runnextStreak  int32
-	schedTick      uint32
-	directHandoffs uint32
-	runnextGen     uint32
-	_padAlign      uint32
-	runnext        unsafe.Pointer
-	m              unsafe.Pointer // *mState (atomic owner while running)
-	_padTail       [88]byte
-	runq           [rtLocalQSize]*g
-	coroDelta      uint64 // Owner-written two's-complement live goroutine delta (isolated 128B line)
-	coroCreated    uint64 // Owner-written created goroutine counter
-	_padPin        uint32 // Preserves gFreeCnt@2452 / gFreeHead@2456 alignment
-	gFreeCnt       uint32 // Owner-private per-P warm g freelist count
-	gFreeHead      *g     // Owner-private per-P warm g freelist head
-	_pad1          [96]byte
-	timers         pTimers // Isolated 128B cache line for per-P 4-ary timer heap
+	id                int32
+	_pad0             [124]byte
+	runqHead          uint32
+	_padHead          [124]byte
+	runqTail          uint32
+	runnextStreak     int32
+	schedTick         uint32
+	directHandoffs    uint32
+	runnextGen        uint32
+	_padAlign         uint32
+	runnext           unsafe.Pointer
+	m                 unsafe.Pointer // *mState (atomic owner while running)
+	runnextSliceStart int64
+	_padTail          [80]byte
+	runq              [rtLocalQSize]*g
+	coroDelta         uint64 // Owner-written two's-complement live goroutine delta (isolated 128B line)
+	coroCreated       uint64 // Owner-written created goroutine counter
+	_padPin           uint32 // Preserves gFreeCnt@2452 / gFreeHead@2456 alignment
+	gFreeCnt          uint32 // Owner-private per-P warm g freelist count
+	gFreeHead         *g     // Owner-private per-P warm g freelist head
+	_pad1             [96]byte
+	timers            pTimers // Isolated 128B cache line for per-P 4-ary timer heap
 }
 
 var (
@@ -96,18 +97,11 @@ func rtInitMainThread() {
 	if gTLS.m != nil {
 		return
 	}
-	gMainM.id = 0
-	gMainM.isMain = true
-	gMainM.cState = mCStateGo
-	gMainM.tls = &gTLS
-	gMainM.p = unsafe.Pointer(&rtAllP[0])
-	gMainM.oldP = unsafe.Pointer(&rtAllP[0])
+	gMainM.id, gMainM.isMain, gMainM.cState = 0, true, mCStateGo
+	gMainM.tls, gMainM.p, gMainM.oldP = &gTLS, unsafe.Pointer(&rtAllP[0]), unsafe.Pointer(&rtAllP[0])
 	gMainM.randState = 0x9e3779b97f4a7c15
 	rtAllP[0].m = unsafe.Pointer(&gMainM)
-	gTLS.m = &gMainM
-	gTLS.p = unsafe.Pointer(&rtAllP[0])
-	gTLS.mcache = unsafe.Pointer(&gMainM.tlab[0])
-	gTLS.preemptFlag = 0
+	gTLS.m, gTLS.p, gTLS.mcache, gTLS.preemptFlag = &gMainM, unsafe.Pointer(&rtAllP[0]), unsafe.Pointer(&gMainM.tlab[0]), 0
 
 	if rtAtomicCas32(&rtMainInited, 0, 1) {
 		for i := int32(0); i < rtMaxP; i++ {
@@ -340,27 +334,29 @@ func rtExitIdleM(mp *mState) {
 //go:nosplit
 func rtWorkerEntry(arg unsafe.Pointer) unsafe.Pointer {
 	mp := (*mState)(arg)
-	gTLS.m = mp
-	gTLS.curG = nil
-	gTLS.gcFrame = nil
-	gTLS.suspFrame = nil
-	gTLS.closureCtx = nil
-	gTLS.p = nil
-	gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
-	gTLS.preemptFlag = 0
+	gTLS.m, gTLS.curG, gTLS.gcFrame, gTLS.suspFrame, gTLS.closureCtx, gTLS.p = mp, nil, nil, nil, nil, nil
+	gTLS.mcache, gTLS.preemptFlag = unsafe.Pointer(&mp.tlab[0]), 0
 	mp.randState = uint64(osNanotime()) ^ (uint64(mp.id+1) * 0x9e3779b97f4a7c15)
 	if mp.randState == 0 {
 		mp.randState = uint64(mp.id+1) * 0x2545f4914f6cdd1d
 	}
-	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
-	rtRegisterM(mp)
+	if !mp.registered {
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+		mp.registered = true
+		rtRegisterM(mp)
+	}
 	rtExitIdleM(mp)
-	mp.tls = &gTLS
+	rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)), unsafe.Pointer(&gTLS))
+	rtAtomicStoreSeq32(&mp.tlsGate, 1)
 	if pp := rtAcquireIdlePForWorker(nil); pp != nil {
 		rtAttachP(mp, pp)
 	}
 	rtAtomicXadd32(&rtSpawningMs, -1)
 	_ = rtWorkerLoop(mp, nil)
+	rtExitWorkerMPrepare(mp)
+	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	rtExitWorkerMFinish(mp)
+	osThreadExit()
 	return nil
 }
 
@@ -401,6 +397,11 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 	rechecked, wokenFromPark, cachesFlushed, workerWaking := false, false, false, false
 	firstSpawnTurn := !mp.isMain && mp.p != nil
 	for {
+		if mp.exitAfterG != 0 {
+			rtWorkerWakingClear(&workerWaking)
+			rtLeaveWorkerLoop(mp, dispTracked, prevInWorker)
+			return false
+		}
 		if done != nil && rtAtomicLoadRelaxed32(done) != 0 {
 			rtWorkerWakingClear(&workerWaking)
 			rtLeaveWorkerLoop(mp, dispTracked, prevInWorker)

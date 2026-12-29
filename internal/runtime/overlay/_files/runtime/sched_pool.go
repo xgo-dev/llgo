@@ -401,21 +401,12 @@ func rtResetGInlineSlow(gp *g) {
 		}
 	}
 	if gp.hasFlag(gFlagInlineSudog) {
-		gp.inlineWait.g = nil
-		gp.inlineWait.next = nil
-		gp.inlineWait.prev = nil
-		gp.inlineWait.elem = nil
-		gp.inlineWait.ch = nil
-		gp.inlineWait.selectState = nil
-		gp.inlineWait.completed = 0
-		gp.inlineWait.meta = 0
+		gp.inlineWait.g, gp.inlineWait.next, gp.inlineWait.prev = nil, nil, nil
+		gp.inlineWait.elem, gp.inlineWait.ch, gp.inlineWait.selectState = nil, nil, nil
+		gp.inlineWait.completed, gp.inlineWait.meta = 0, 0
 	} else if gp.hasFlag(gFlagInlineSema) {
 		w := (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
-		w.addr = nil
-		w.g = nil
-		w.next = nil
-		w.woken = 0
-		w.isInline = false
+		w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
 	} else if gp.hasFlag(gFlagHasArg) {
 		gp.inlineWait.elem = nil
 	}
@@ -727,8 +718,12 @@ func rtFinishGOnM(mp *mState, gp *g) {
 		rtAtomicXadd32(&rtNeedWorkerMs, -1)
 	}
 	if gp.lockedCount > 0 {
-		if lmp := gp.m; lmp != nil {
-			lmp.lockedThread = 0
+		if gp.m != nil {
+			gp.m.lockedThread = 0
+		}
+		if mp != nil && !mp.isMain && mp.id > 0 {
+			mp.lockedThread = 0
+			mp.exitAfterG = 1
 		}
 		gp.lockedCount = 0
 	}

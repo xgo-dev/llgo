@@ -9,7 +9,7 @@
 #      - test/cmd/llgo (-tags llgo -run '^TestToolCompile')
 #      - test/goroot compile + errorcheck smoke via `llgo tool compile`
 #   2. All platforms (Linux, macOS, Windows when clang is installed):
-#      - Curated 18 test/std + 12 test/go packages via `llgo test`
+#      - Curated 18 test/std + 13 test/go packages via `llgo test`
 #      - test/goroot run smoke (`heapsampling.go`, `method.go`)
 #      - Solo ./go/multicore - CPU-scaling timing test
 #   3. All platforms (Linux, macOS, Windows):
@@ -136,7 +136,7 @@ if [[ "$STAGE" == "all" || "$STAGE" == "fast" ]]; then
   echo "==> [gate] Stage 1B passed ($(( $(date +%s) - T0 ))s)"
 fi
 
-# Curated test/std (18 pkgs) + test/go (12 pkgs) via llgo test.
+# Curated test/std (18 pkgs) + test/go (13 pkgs) via llgo test.
 if ! command -v clang >/dev/null 2>&1; then
   echo "==> [gate] clang not found in PATH; skipping native test/std + test/go execution"
 else
@@ -161,6 +161,7 @@ else
       ./std/maps
       ./std/errors
       ./std/sync/atomic
+      ./go/sched
       ./go/coro
       ./go/runtimehooks
       ./go/runtimeabi

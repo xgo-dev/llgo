@@ -220,3 +220,10 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	}
 	return linuxCloneStart(fn, arg)
 }
+
+//go:nosplit
+func osThreadExit() {
+	if !linuxUsesLibcPthread() {
+		rawSyscall5(sysNrExit, 0, 0, 0, 0, 0)
+	}
+}

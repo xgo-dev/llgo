@@ -5,6 +5,7 @@ package runtime
 import "unsafe"
 
 const (
+	sysNrExit             uintptr = 1
 	sysNrRead             uintptr = 3
 	sysNrWrite            uintptr = 4
 	sysNrClose            uintptr = 6

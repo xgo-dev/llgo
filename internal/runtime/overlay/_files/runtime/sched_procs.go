@@ -93,6 +93,15 @@ func rtClearMP(mp *mState) *pState {
 		}
 		return pp
 	}
+	if mp.id > 0 && mp != gTLS.m {
+		if t, pinned := rtWorkerTLSGateTryPin(mp); pinned {
+			if t != nil {
+				rtAtomicStorePtr(&t.p, nil)
+			}
+			rtWorkerTLSGateUnpin(mp)
+		}
+		return pp
+	}
 	if t := mp.tls; t != nil {
 		rtAtomicStorePtr(&t.p, nil)
 	}

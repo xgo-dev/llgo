@@ -81,6 +81,9 @@ func osAsymBarrier(initOnly bool) bool {
 func osThreadStart(fn, arg unsafe.Pointer) bool { _, _ = fn, arg; return false }
 
 //go:nosplit
+func osThreadExit() {}
+
+//go:nosplit
 func osThreadStackBounds(curFP uintptr) (uintptr, uintptr) { _ = curFP; return 0, 0 }
 
 //go:linkname fsMulti3 C.__multi3
