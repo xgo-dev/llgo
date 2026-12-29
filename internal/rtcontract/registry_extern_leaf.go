@@ -22,6 +22,7 @@ func init() {
 		"PostQueuedCompletionStatus",
 		"ResumeThread",
 		"SetLastError",
+		"SetThreadPriority",
 		"SuspendThread",
 		"SwitchToThread",
 		"VirtualAlloc",

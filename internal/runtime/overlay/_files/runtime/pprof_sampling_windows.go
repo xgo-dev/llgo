@@ -8,11 +8,12 @@ import "unsafe"
 // GetThreadContext, and ResumeThread without holding any Go lock across suspend.
 
 const (
-	winContextControl    = uint32(0x00100001)
-	winContextInteger    = uint32(0x00100002)
-	winSuspendFailed     = uint32(0xFFFFFFFF)
-	winProfMinIntervalMs = uint32(1)
-	winPageNoAccess      = uint32(0x01)
+	winContextControl        = uint32(0x00100001)
+	winContextInteger        = uint32(0x00100002)
+	winSuspendFailed         = uint32(0xFFFFFFFF)
+	winProfMinIntervalMs     = uint32(1)
+	winPageNoAccess          = uint32(0x01)
+	winThreadPriorityHighest = int32(2)
 )
 
 var (
@@ -30,6 +31,10 @@ func winSuspendThread(h uintptr) uint32
 //llgo:nonblocking
 //go:linkname winResumeThread stdcall.ResumeThread
 func winResumeThread(h uintptr) uint32
+
+//llgo:nonblocking
+//go:linkname winSetThreadPriority stdcall.SetThreadPriority
+func winSetThreadPriority(h uintptr, priority int32) int32
 
 //go:noescape
 //llgo:nonblocking
@@ -288,6 +293,7 @@ func rtProfStartTimer(hz int) {
 		rtAtomicStoreSeq32(&winProfRunning, 0)
 		return
 	}
+	_ = winSetThreadPriority(h, winThreadPriorityHighest)
 	_ = winCloseHandle(h)
 }
 

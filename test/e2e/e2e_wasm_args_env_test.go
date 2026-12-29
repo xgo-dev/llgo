@@ -25,6 +25,19 @@ func findGoWasmExecFile(t *testing.T, filename string) string {
 	return ""
 }
 
+// wasmNodeMinimalEnv builds a small environment for Node.js running Go's
+// standard wasm_exec_node.js, whose Go.run enforces an 8 KiB combined limit on
+// argv + env (default Windows CI runner environments exceed 10 KiB).
+func wasmNodeMinimalEnv(extra ...string) []string {
+	var env []string
+	for _, key := range []string{"SystemRoot", "COMSPEC", "TEMP", "TMP", "HOME"} {
+		if v := os.Getenv(key); v != "" && len(v) < 512 {
+			env = append(env, key+"="+v)
+		}
+	}
+	return append(env, extra...)
+}
+
 // TestE2E_WasmArgsEnvAndFlag verifies real os.Args, flag.Parse, os.Environ,
 // os.Getenv/Setenv/Unsetenv, os.ReadFile, time.Sleep, runtime.Caller, large
 // interface-keyed maps (32-bit Wasm SwissMap hashing), and syscall/js across
@@ -199,7 +212,7 @@ func main() {
 		cmd := exec.CommandContext(ctx, nodePath, wasmExecNode, jsOut,
 			"-mode=js", "-count=9", "-file="+fixturePath, "alpha", "beta",
 		)
-		cmd.Env = append(os.Environ(), "WASM_TEST_ENV=js-ok")
+		cmd.Env = wasmNodeMinimalEnv("WASM_TEST_ENV=js-ok")
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -283,6 +296,7 @@ WebAssembly.instantiate(bytes, go.importObject).then(({ instance }) => {
 		ctx, cancel := context.WithTimeout(context.Background(), wasmNodeExecTimeout())
 		defer cancel()
 		cmd := exec.CommandContext(ctx, nodePath, "-e", harness, jsOut)
+		cmd.Env = wasmNodeMinimalEnv()
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -369,7 +383,7 @@ func TestE2E_WasmIxgoWasmCheck(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), wasmNodeExecTimeout())
 		defer cancel()
 		cmd := exec.CommandContext(ctx, nodePath, wasmExecNode, outPath, "-mode=js", "argX", "argY")
-		cmd.Env = append(os.Environ(), "IXGO_WASMCHECK_ENV=js-ixgo")
+		cmd.Env = wasmNodeMinimalEnv("IXGO_WASMCHECK_ENV=js-ixgo")
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
