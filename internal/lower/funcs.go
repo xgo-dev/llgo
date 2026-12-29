@@ -327,6 +327,9 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	}
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
+		if fn.IsDefined() && !fn.IsWrapper() && pl.pkg.PkgPath() != "runtime" {
+			spec.Attr |= lir.AttrNoTailCalls
+		}
 	}
 	if fn.IsWrapper() {
 		spec.Attr |= lir.AttrWrapper
