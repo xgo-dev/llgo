@@ -53,6 +53,7 @@ type scopeMark struct {
 
 type factsTable struct {
 	fn          goir.Func
+	resolve     func(ssa.ValueID) ssa.ValueID
 	nonNil      map[ssa.ValueID]bool
 	bounds      map[ssa.ValueID]intRange
 	ubounds     map[ssa.ValueID]uintRange
@@ -643,6 +644,10 @@ func (ft *factsTable) applyCond(cond ssa.ValueID, truth bool) {
 			return
 		}
 		a, b := v.ArgID(0), v.ArgID(1)
+		if ft.resolve != nil {
+			a = ft.resolve(a)
+			b = ft.resolve(b)
+		}
 		va, vb := ft.fn.Value(a), ft.fn.Value(b)
 		op := v.Op()
 		if !truth {

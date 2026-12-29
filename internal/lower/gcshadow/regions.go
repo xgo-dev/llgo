@@ -323,7 +323,7 @@ func tryMultiRegionPlan(
 			headers = append(headers, bid)
 		}
 	}
-	if len(headers) == 0 || len(headers) > 16 {
+	if len(headers) == 0 || len(headers) > 48 {
 		return shadowPlan{}, false
 	}
 
@@ -449,6 +449,15 @@ func tryMultiRegionPlan(
 		if src := regions[i].preheaderSrc; src != ssa.NoBlock && regionOf[src] != 0 {
 			return shadowPlan{}, false
 		}
+	}
+
+	// Reject multi-region when a direct cross-region edge (region A -> region B,
+	// bypassing the safepoint-free spine) lies on a CFG cycle (e.g. an
+	// irreducible coroutine $resume switch inside a multi-call loop). Splitting
+	// consecutive safepoints in a cycle across sibling regions would pop and
+	// immediately re-push the shadow frame on every loop iteration.
+	if hasCyclicCrossRegionEdge(preFn, rpo, regionOf) {
+		return shadowPlan{}, false
 	}
 
 	attachEnclosedPrePopTraps(preFn, rpo, reachable, regionOf)
@@ -654,6 +663,49 @@ func reentersHeaderWithinDom(
 			if !vis[succ] {
 				vis[succ] = true
 				queue = append(queue, succ)
+			}
+		}
+	}
+	return false
+}
+
+// hasCyclicCrossRegionEdge reports whether any direct edge from region A to a
+// distinct region B lies on a cycle in preFn (i.e. B can reach A's source block).
+func hasCyclicCrossRegionEdge(preFn *lir.Func, rpo []ssa.BlockID, regionOf []int) bool {
+	var visited []bool
+	var queue []ssa.BlockID
+	for _, b := range rpo {
+		rb := regionOf[b]
+		if rb == 0 {
+			continue
+		}
+		blk := preFn.Block(b)
+		for si := range blk.NumSuccs() {
+			s := blk.Succ(si)
+			rs := regionOf[s]
+			if rs == 0 || rs == rb {
+				continue
+			}
+			if visited == nil {
+				visited = make([]bool, preFn.NumBlocks())
+			} else {
+				clear(visited)
+			}
+			visited[s] = true
+			queue = append(queue[:0], s)
+			for head := 0; head < len(queue); head++ {
+				cur := queue[head]
+				cblk := preFn.Block(cur)
+				for csi := range cblk.NumSuccs() {
+					nxt := cblk.Succ(csi)
+					if nxt == b {
+						return true
+					}
+					if !visited[nxt] {
+						visited[nxt] = true
+						queue = append(queue, nxt)
+					}
+				}
 			}
 		}
 	}

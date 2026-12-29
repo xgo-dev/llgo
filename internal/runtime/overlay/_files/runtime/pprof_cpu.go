@@ -51,13 +51,13 @@ func rtPCLNTextBounds() (lo, hi uintptr) {
 	if rtAtomicCas32(&rtPCLNTextInit, 0, 1) {
 		start := rtPCLNStart()
 		end := rtPCLNEnd()
-		entSz := unsafe.Sizeof(pclnRawEntry{})
+		entSz := unsafe.Sizeof(pclnDiskEntry{})
 		var minPC, maxPC uintptr
 		if start != 0 && end > start && end-start >= entSz {
 			n := (end - start) / entSz
 			for i := uintptr(0); i < n; i++ {
-				e := *(*pclnRawEntry)(unsafe.Add(unsafe.Pointer(start), i*entSz))
-				if e.fnAddr == 0 {
+				e, ok := rtPCLNDecodeDiskEntry(start + i*entSz)
+				if !ok {
 					continue
 				}
 				endPC := e.fnAddr + uintptr(e.fnSize)

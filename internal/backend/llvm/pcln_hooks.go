@@ -2,8 +2,6 @@ package llvm
 
 import (
 	"fmt"
-	"strconv"
-	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -66,8 +64,7 @@ func (b *Backend) compileObjectWithPCLN(irText string, cgu *lir.CGU, rt resolved
 	stripDWARF := !opts.DebugInfo
 	switch opts.PCLNMode {
 	case backend.PCLNEmbedded:
-		writablePCLN := !strings.EqualFold(strings.TrimSpace(rt.relocModel), "static")
-		patched, err := objpcln.PatchObject(obj, format, rt.addrSize, cgu, stripDWARF, writablePCLN)
+		patched, err := objpcln.PatchObject(obj, format, rt.addrSize, cgu, stripDWARF)
 		return patched, nil, err
 	case backend.PCLNExternal:
 		funcs, err := objpcln.ExtractFromBytes(obj, format, rt.addrSize, cgu)
@@ -106,9 +103,9 @@ func (e *emitter) emitPCLNBoundsOverrideBody(fs *funcState) bool {
 		switch {
 		case e.rt.isMachO:
 			if isStart {
-				targetSym = "\x01section$start$__DATA$__llgo_pcln"
+				targetSym = "\x01section$start$__TEXT$__llgo_pcln"
 			} else {
-				targetSym = "\x01section$end$__DATA$__llgo_pcln"
+				targetSym = "\x01section$end$__TEXT$__llgo_pcln"
 			}
 			e.refExtGlobals[targetSym] = true
 		case e.rt.isELF:
@@ -226,14 +223,10 @@ func (e *emitter) emitPCLNSectionDecls() {
 		e.out.WriteString("@__stop_llgo_pcln = extern_weak global [0 x i8]\n")
 	}
 	if e.pclnNeedCOFFA {
-		e.out.WriteString("@__llgo_pcln_a = internal constant [0 x i8] zeroinitializer, section \".llgo_pcln$a\", align ")
-		e.out.WriteString(strconv.FormatInt(e.rt.addrSize, 10))
-		e.out.WriteByte('\n')
+		e.out.WriteString("@__llgo_pcln_a = internal constant [0 x i8] zeroinitializer, section \".llgo_pcln$a\", align 4\n")
 	}
 	if e.pclnNeedCOFFZ {
-		e.out.WriteString("@__llgo_pcln_z = internal constant [0 x i8] zeroinitializer, section \".llgo_pcln$z\", align ")
-		e.out.WriteString(strconv.FormatInt(e.rt.addrSize, 10))
-		e.out.WriteByte('\n')
+		e.out.WriteString("@__llgo_pcln_z = internal constant [0 x i8] zeroinitializer, section \".llgo_pcln$z\", align 4\n")
 	}
 	if e.pclnNeedAnchorDecl && e.definedFuncs[objpcln.AnchorSymbol] == nil && e.cgu.Func(objpcln.AnchorSymbol) == nil && e.autoFuncs[objpcln.AnchorSymbol] == nil {
 		e.out.WriteString("declare void ")

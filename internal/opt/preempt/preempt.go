@@ -295,6 +295,7 @@ func rewriteFuncWithPolls(
 	visited := make([]bool, nOld)
 	outMem := make([]ssa.ValueID, nOld)
 	memPhiOf := make([]ssa.ValueID, nOld)
+	var synthOneU32, synthFalseBool, synthTrueBool ssa.ValueID
 
 	for _, ob := range rpo {
 		origBlk := fn.Block(ob)
@@ -396,13 +397,44 @@ func rewriteFuncWithPolls(
 			if sp := stridedPlans[ob]; sp != nil {
 				fbk := flagChkBlk[ob]
 				hBuilder := fb.Block(hb)
-				ivNew := rw.Lookup(sp.ivPhi)
-				cMask := fb.AddConstInt(hb, sp.ivTID, pollStrideMask)
-				cZeroIV := fb.AddConstInt(hb, sp.ivTID, 0)
-				rem := hBuilder.AddOp(goir.OpAnd, sp.ivTID, ssa.NoValue, 0, 0, 0, ivNew, cMask)
-				hit := hBuilder.AddOp(goir.OpCmpEQ, pt.boolTID, ssa.NoValue, 0, 0, 0, rem.ID(), cZeroIV)
-				hit.AddFlags(goir.FlagUnlikely)
-				fb.SetBlock(hb, goir.If(hit.ID(), fbk, cb))
+				switch sp.kind {
+				case stridedPollIV:
+					ivNew := rw.Lookup(sp.ivPhi)
+					cMask := fb.AddConstInt(hb, sp.ivTID, pollStrideMask)
+					cZeroIV := fb.AddConstInt(hb, sp.ivTID, 0)
+					rem := hBuilder.AddOp(goir.OpAnd, sp.ivTID, ssa.NoValue, 0, 0, 0, ivNew, cMask)
+					hit := hBuilder.AddOp(goir.OpCmpEQ, pt.boolTID, ssa.NoValue, 0, 0, 0, rem.ID(), cZeroIV)
+					hit.AddFlags(goir.FlagUnlikely)
+					fb.SetBlock(hb, goir.If(hit.ID(), fbk, cb))
+				case stridedPollSynthCounter:
+					if synthOneU32 == ssa.NoValue {
+						synthOneU32 = fb.AddConstInt(0, pt.u32TID, 1)
+					}
+					wp := rw.WiredPreds(ob)
+					cArgs := make([]ssa.ValueID, len(wp))
+					for k := range wp {
+						cArgs[k] = synthOneU32
+					}
+					sp.synthPhi = fb.AddPhi(hb, pt.u32TID, cArgs...)
+					cMask := fb.AddConstInt(hb, pt.u32TID, pollStrideMask)
+					cZero := fb.AddConstInt(hb, pt.u32TID, 0)
+					rem := hBuilder.AddOp(goir.OpAnd, pt.u32TID, ssa.NoValue, 0, 0, 0, sp.synthPhi, cMask)
+					hit := hBuilder.AddOp(goir.OpCmpEQ, pt.boolTID, ssa.NoValue, 0, 0, 0, rem.ID(), cZero)
+					hit.AddFlags(goir.FlagUnlikely)
+					fb.SetBlock(hb, goir.If(hit.ID(), fbk, cb))
+				case stridedPollBackEdgeOnly:
+					if synthFalseBool == ssa.NoValue {
+						synthFalseBool = fb.AddConstInt(0, pt.boolTID, 0)
+						synthTrueBool = fb.AddConstInt(0, pt.boolTID, 1)
+					}
+					wp := rw.WiredPreds(ob)
+					bArgs := make([]ssa.ValueID, len(wp))
+					for k := range wp {
+						bArgs[k] = synthFalseBool
+					}
+					sp.synthPhi = fb.AddPhi(hb, pt.boolTID, bArgs...)
+					fb.SetBlock(hb, goir.If(sp.synthPhi, fbk, cb))
+				}
 
 				fBuilder := fb.Block(fbk)
 				flagAddr := fBuilder.AddOp(goir.OpGlobalAddr, pt.u32PtrID, ssa.NoValue, 0, pt.flagSym, 0)
@@ -421,6 +453,9 @@ func rewriteFuncWithPolls(
 
 				// Predecessors of cb are [hb (edge 0), fbk (edge 1), pb (edge 2)] in exact wiring order.
 				curMem = fb.AddPhi(cb, pt.memTID, curMem, mAtomic.ID(), mPreempt.ID())
+				if sp.kind == stridedPollSynthCounter {
+					sp.synthNextCnt = fb.Block(cb).AddOp(goir.OpAdd, pt.u32TID, ssa.NoValue, 0, 0, 0, sp.synthPhi, synthOneU32).ID()
+				}
 			} else {
 				hBuilder := fb.Block(hb)
 
@@ -517,6 +552,22 @@ func rewriteFuncWithPolls(
 				if visited[tgtOld] {
 					if mp := memPhiOf[tgtOld]; mp != ssa.NoValue {
 						dst = append(dst, goir.PhiIncoming{Phi: mp, Value: curMem})
+					}
+					if sp := stridedPlans[tgtOld]; sp != nil && sp.synthPhi != ssa.NoValue {
+						switch sp.kind {
+						case stridedPollSynthCounter:
+							val := synthOneU32
+							if sp.inLoop[ob] {
+								val = sp.synthNextCnt
+							}
+							dst = append(dst, goir.PhiIncoming{Phi: sp.synthPhi, Value: val})
+						case stridedPollBackEdgeOnly:
+							val := synthFalseBool
+							if sp.inLoop[ob] {
+								val = synthTrueBool
+							}
+							dst = append(dst, goir.PhiIncoming{Phi: sp.synthPhi, Value: val})
+						}
 					}
 				}
 				return dst

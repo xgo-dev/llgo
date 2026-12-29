@@ -183,8 +183,11 @@ _sharedWeak:
 	if pclnSec == nil {
 		t.Fatal("linked Mach-O missing __llgo_pcln")
 	}
-	if pclnSec.Size != 3*24 {
-		t.Fatalf("__llgo_pcln size = %d, want %d (deadFn stripped & sharedWeak coalesced)", pclnSec.Size, 3*24)
+	if pclnSec.Seg != "__TEXT" {
+		t.Fatalf("__llgo_pcln segment = %q, want __TEXT (read-only)", pclnSec.Seg)
+	}
+	if pclnSec.Size != 3*EmbeddedEntrySize {
+		t.Fatalf("__llgo_pcln size = %d, want %d (deadFn stripped & sharedWeak coalesced)", pclnSec.Size, 3*EmbeddedEntrySize)
 	}
 	for _, name := range []string{"__llgo_pcln_data", "__llgo_pcln_str"} {
 		if sec := mf.Section(name); sec != nil {
@@ -411,7 +414,7 @@ _start:
 					Lines:      []LineEntry{{PCOff: 0, FileIdx: 0, Line: 1}},
 				},
 			}
-			patched, err := PatchELF(raw, funcs, true, false)
+			patched, err := PatchELF(raw, funcs, true)
 			if err != nil {
 				t.Fatalf("PatchELF(%s): %v", tc.name, err)
 			}
@@ -432,8 +435,31 @@ _start:
 				t.Fatal(err)
 			}
 			binPath := filepath.Join(dir, "elfprog")
-			if out, err := exec.Command(lld, "--gc-sections", "-e", "_start", oPath, "-o", binPath).CombinedOutput(); err != nil {
-				t.Fatalf("ld.lld %s --gc-sections: %v\n%s", tc.name, err, out)
+			if out, err := exec.Command(lld, "--gc-sections", "-pie", "-e", "_start", oPath, "-o", binPath).CombinedOutput(); err != nil {
+				t.Fatalf("ld.lld %s --gc-sections -pie: %v\n%s", tc.name, err, out)
+			}
+			lef, err := elf.Open(binPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sec := lef.Section("llgo_pcln"); sec == nil || sec.Flags&elf.SHF_WRITE != 0 || sec.Size != 2*EmbeddedEntrySize {
+				lef.Close()
+				t.Fatalf("%s linked llgo_pcln unexpected: %+v", tc.name, sec)
+			}
+			for _, sec := range lef.Sections {
+				if sec.Type == elf.SHT_RELA || sec.Type == elf.SHT_REL {
+					if data, rerr := sec.Data(); rerr == nil && len(data) > 0 {
+						lef.Close()
+						t.Fatalf("%s linked PIE unexpectedly emitted dynamic relocs in %s (%d bytes)", tc.name, sec.Name, len(data))
+					}
+				}
+			}
+			lef.Close()
+			if tc.name != "i386" {
+				soPath := filepath.Join(dir, "elflib.so")
+				if out, err := exec.Command(lld, "--gc-sections", "-shared", oPath, "-o", soPath).CombinedOutput(); err != nil {
+					t.Fatalf("ld.lld %s -shared failed (preemptible sym in RO llgo_pcln?): %v\n%s", tc.name, err, out)
+				}
 			}
 			tbl, err := LoadEmbeddedSymbolTable(binPath)
 			if err != nil {
@@ -668,6 +694,13 @@ _mainCRTStartup:
 			}
 			if out, err := exec.Command(lldLink, linkArgs...).CombinedOutput(); err != nil {
 				t.Fatalf("lld-link %s /OPT:REF: %v\n%s", tc.name, err, out)
+			}
+			if epf, perr := pe.Open(exePath); perr == nil {
+				if epf.Section(".reloc") != nil {
+					epf.Close()
+					t.Fatalf("PE %s unexpectedly emitted .reloc base relocations for REL32 .llgo_pcln", tc.name)
+				}
+				epf.Close()
 			}
 			tbl, err := LoadEmbeddedSymbolTable(exePath)
 			if err != nil {

@@ -72,8 +72,9 @@ func padBuf(buf *bytes.Buffer, align int) {
 
 // PatchMachO64 mutates a 64-bit little-endian Mach-O relocatable object in
 // memory: optionally drops __DWARF sections when stripDWARF is true, and
-// appends dead-strippable __TEXT,__llgo_pcln_data and __DATA,__llgo_pcln
-// (S_ATTR_LIVE_SUPPORT) sections with local atom symbols for ld64 dead-stripping.
+// appends dead-strippable read-only __TEXT,__llgo_pcln_data and
+// __TEXT,__llgo_pcln (S_ATTR_LIVE_SUPPORT) sections with local atom symbols
+// and 32-bit PC-relative relocations (zero dyld chained fixups).
 func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, error) {
 	if len(rawObj) < 32 {
 		return nil, fmt.Errorf("objpcln: truncated Mach-O header (%d bytes)", len(rawObj))
@@ -473,42 +474,51 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 		dataHdr.Size = uint64(payBuf.Len())
 		dataHdr.Nreloc = uint32(dataRelocs.Len() / 8)
 
-		// 3. __DATA,__llgo_pcln (S_ATTR_LIVE_SUPPORT, 8-byte aligned).
-		pclnTabAddr := alignUpU64(pclnDataAddr+dataHdr.Size, 8)
+		// 3. __TEXT,__llgo_pcln (S_ATTR_LIVE_SUPPORT, 4-byte aligned, read-only).
+		pclnTabAddr := alignUpU64(pclnDataAddr+dataHdr.Size, EmbeddedEntryAlign)
 		pclnTabSecIdx := uint8(len(keptSecs) + 2)
-		tabBytes := make([]byte, len(sortedFuncs)*24)
-		tabRelocs := make([]byte, len(sortedFuncs)*2*8)
+		tabBytes := make([]byte, len(sortedFuncs)*EmbeddedEntrySize)
+		var tabRelocs bytes.Buffer
+		tabRelocs.Grow(len(sortedFuncs) * 4 * 8)
+		emitTabSubReloc := func(rAddr uint32, srcSym, tgtSym uint32) {
+			_ = binary.Write(&tabRelocs, le, rAddr)
+			_ = binary.Write(&tabRelocs, le, (srcSym&0x00ffffff)|(2<<25)|(1<<27)|(subRelType<<28))
+			_ = binary.Write(&tabRelocs, le, rAddr)
+			_ = binary.Write(&tabRelocs, le, (tgtSym&0x00ffffff)|(2<<25)|(1<<27)|(unsRelType<<28))
+		}
 
+		neg4 := int32(-4)
 		for i, f := range sortedFuncs {
-			entOff := i * 24
+			entOff := i * EmbeddedEntrySize
+			var entSym uint32
 			if isWeakFunc[i] {
-				addWeakExtSym(pclnHashTag("_$le$", f.AsmSym), pclnTabSecIdx, pclnTabAddr+uint64(entOff))
+				entSym = addWeakExtSym(pclnHashTag("_$le$", f.AsmSym), pclnTabSecIdx, pclnTabAddr+uint64(entOff))
 			} else {
-				addLocalSym(fmt.Sprintf("l_llgo_pclne_%d", i), pclnTabSecIdx, pclnTabAddr+uint64(entOff))
+				entSym = addLocalSym(fmt.Sprintf("l_llgo_pclne_%d", i), pclnTabSecIdx, pclnTabAddr+uint64(entOff))
 			}
-			le.PutUint32(tabBytes[entOff+16:entOff+20], f.FnSize)
-			le.PutUint32(tabBytes[entOff+20:entOff+24], batch.Payloads[i].Flags)
+			// +0: fnRel = fnSym - entSym (addend = 0)
+			// +4: payRel = paySym - (entSym + 4) (addend = -4)
+			le.PutUint32(tabBytes[entOff+4:entOff+8], uint32(neg4))
+			// +8: sizeAndFlags = (fnSize & 0x00ffffff) | ((flags & 0xff) << 24)
+			le.PutUint32(tabBytes[entOff+8:entOff+12], PackEmbeddedSizeFlags(f.FnSize, batch.Payloads[i].Flags))
 
-			rBase := i * 16
 			fnSym := remapSym(f.SymIdx)
-			le.PutUint32(tabRelocs[rBase+0:rBase+4], uint32(entOff))
-			le.PutUint32(tabRelocs[rBase+4:rBase+8], (fnSym&0x00ffffff)|(3<<25)|(1<<27))
-			le.PutUint32(tabRelocs[rBase+8:rBase+12], uint32(entOff+8))
-			le.PutUint32(tabRelocs[rBase+12:rBase+16], (paySyms[i]&0x00ffffff)|(3<<25)|(1<<27))
+			emitTabSubReloc(uint32(entOff), entSym, fnSym)
+			emitTabSubReloc(uint32(entOff+4), entSym, paySyms[i])
 		}
 
 		var tabHdr macho.Section64
 		copy(tabHdr.Name[:], "__llgo_pcln")
-		copy(tabHdr.Seg[:], "__DATA")
+		copy(tabHdr.Seg[:], "__TEXT")
 		tabHdr.Addr = pclnTabAddr
 		tabHdr.Size = uint64(len(tabBytes))
-		tabHdr.Align = 3
-		tabHdr.Nreloc = uint32(len(sortedFuncs) * 2)
+		tabHdr.Align = 2
+		tabHdr.Nreloc = uint32(tabRelocs.Len() / 8)
 		tabHdr.Flags = machoAttrLiveSupport
 
 		keptSecs = append(keptSecs, dataHdr, tabHdr)
 		keptData = append(keptData, payBuf.Bytes(), tabBytes)
-		keptRelocs = append(keptRelocs, dataRelocs.Bytes(), tabRelocs)
+		keptRelocs = append(keptRelocs, dataRelocs.Bytes(), tabRelocs.Bytes())
 		nextVM = pclnTabAddr + tabHdr.Size
 		hdr.Flags |= machoFlagSubsectionsViaSyms
 	}

@@ -17,7 +17,7 @@ func isCoroResumeUnwindFunc(_ *goir.Package, fn goir.Func) bool { return fn.IsCo
 
 // applyResumeFuncAttrs configures linkage, visibility, and cold/size attrs
 // for init functions, synthesized coro helpers, and cold normal functions.
-func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
+func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec, optimizeSize bool) {
 	sym := fn.Sym()
 	if fn.IsDefined() && rtcontract.HasAttr(sym, rtcontract.AttrStackRealign) {
 		spec.Attr |= lir.AttrStackRealign
@@ -64,8 +64,12 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		if meta.IsSingleBody {
 			spec.Attr |= lir.AttrWrapper
 		}
-		if !meta.HasLoopSuspend || meta.NumSites >= 3 || fn.IsNoInline() ||
-			(pkg.PkgPath() != "main" && !pkg.Policy().IsRuntimePkg() && fn.NumBlocks() >= 10) {
+		coldResume := !meta.HasLoopSuspend || fn.IsNoInline() || meta.ResumeCold
+		if optimizeSize {
+			coldResume = coldResume || meta.NumSites >= 3 ||
+				(pkg.PkgPath() != "main" && !pkg.Policy().IsRuntimePkg() && fn.NumBlocks() >= 10)
+		}
+		if coldResume {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
 		}
 	} else if fn.IsNoInline() {

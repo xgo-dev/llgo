@@ -491,3 +491,91 @@ func TestSelectiveRuntimeHelperInliningAndGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestSmallLoopFreeHelperInlinesPastCallerCap(t *testing.T) {
+	p := goir.NewPackage("example.com/bigswitch", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	sig := p.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	// Tiny loop-free helper (cost <= 45).
+	fbH := p.NewFuncBuilder("example.com/bigswitch.inc", sig)
+	hb := fbH.NewBlock()
+	c1 := hb.AddConstInt(i64, 1)
+	hb.Set(goir.Ret(hb.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, fbH.Param(0), c1.ID()).ID()))
+	p.AddFunc(fbH)
+	symH := p.AddSymbol("example.com/bigswitch.inc")
+
+	// Caller with 72 calls (> maxInlinesPerCaller=64) to inc.
+	fbC := p.NewFuncBuilder("example.com/bigswitch.Dispatch", sig)
+	cb := fbC.NewBlock()
+	m := fbC.InitMem()
+	acc := fbC.Param(0)
+	for range 72 {
+		res, mNext := cb.AddCall(m, symH, []goir.TypeID{i64}, acc)
+		acc = res[0].ID()
+		m = mNext.ID()
+	}
+	cb.Set(goir.Ret(acc))
+	p.AddFunc(fbC)
+	p.Freeze()
+
+	work := p.Derive()
+	if err := inline.Run(work, nil, inline.Options{MaxCost: inline.DefaultMaxCost}); err != nil {
+		t.Fatalf("inline.Run: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify: %v", err)
+	}
+	if strings.Contains(work.Func("example.com/bigswitch.Dispatch").String(), "example.com/bigswitch.inc") {
+		t.Fatalf("expected all 72 calls to small loop-free helper inc to inline past caller cap")
+	}
+}
+
+func TestRepeatedPanicHelperCallsNotMultipliedInCaller(t *testing.T) {
+	p := goir.NewPackage("example.com/panicdup", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	boolT := p.AddBasicType(goir.TypeBool)
+	anyT := p.AddInterfaceType("", nil)
+	sig := p.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	// Helper with a cold OpPanic/BlockExit path.
+	fbErr := p.NewFuncBuilder("example.com/panicdup.setErr", sig)
+	eb0 := fbErr.NewBlock()
+	ebPanic := fbErr.NewBlock()
+	ebOk := fbErr.NewBlock()
+	ec0 := eb0.AddConstInt(i64, 0)
+	lt := eb0.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, fbErr.Param(0), ec0.ID())
+	eb0.Set(goir.If(lt.ID(), ebPanic.BlockID(), ebOk.BlockID()))
+	zAny := ebPanic.AddConstNil(anyT)
+	_, _ = ebPanic.AddMemOp(goir.OpPanic, fbErr.InitMem(), 0, 0, 0, nil, zAny.ID())
+	ebPanic.Set(goir.Exit(zAny.ID()))
+	ebOk.Set(goir.Ret(fbErr.Param(0)))
+	p.AddFunc(fbErr)
+	symErr := p.AddSymbol("example.com/panicdup.setErr")
+
+	// Validator with 4 non-loop calls to setErr: must NOT inline/multiply setErr.
+	fbVal := p.NewFuncBuilder("example.com/panicdup.Validate", sig)
+	vb := fbVal.NewBlock()
+	m := fbVal.InitMem()
+	x := fbVal.Param(0)
+	for range 4 {
+		res, mNext := vb.AddCall(m, symErr, []goir.TypeID{i64}, x)
+		x = res[0].ID()
+		m = mNext.ID()
+	}
+	vb.Set(goir.Ret(x))
+	p.AddFunc(fbVal)
+	p.Freeze()
+
+	work := p.Derive()
+	if err := inline.Run(work, nil, inline.Options{MaxCost: inline.DefaultMaxCost}); err != nil {
+		t.Fatalf("inline.Run: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify: %v", err)
+	}
+	dump := work.Func("example.com/panicdup.Validate").String()
+	if !strings.Contains(dump, "example.com/panicdup.setErr") {
+		t.Fatalf("expected >=3 non-loop calls to panic-bearing setErr to stay out-of-line:\n%s", dump)
+	}
+}

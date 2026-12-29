@@ -14,15 +14,13 @@ func TestPatchELFCompactsStrippedDebugSymbols(t *testing.T) {
 		withFuncs    bool
 		withShndx    bool
 		sharedStrtab bool
-		writablePCLN bool
 	}{
-		{"elf64_with_funcs_pic", true, true, false, false, true},
-		{"elf64_with_funcs_static", true, true, false, false, false},
-		{"elf64_shared_strtab", true, true, false, true, true},
-		{"elf64_no_funcs", true, false, false, false, true},
-		{"elf64_with_shndx", true, true, true, false, true},
-		{"elf32_with_funcs", false, true, false, false, true},
-		{"elf32_shared_strtab", false, true, false, true, true},
+		{"elf64_with_funcs", true, true, false, false},
+		{"elf64_shared_strtab", true, true, false, true},
+		{"elf64_no_funcs", true, false, false, false},
+		{"elf64_with_shndx", true, true, true, false},
+		{"elf32_with_funcs", false, true, false, false},
+		{"elf32_shared_strtab", false, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := buildELFWithDebugLocalSyms(t, tc.is64, tc.withShndx, tc.sharedStrtab)
@@ -41,7 +39,7 @@ func TestPatchELFCompactsStrippedDebugSymbols(t *testing.T) {
 				}}
 			}
 
-			patched, err := PatchELF(raw, funcs, true, tc.writablePCLN)
+			patched, err := PatchELF(raw, funcs, true)
 			if err != nil {
 				t.Fatalf("PatchELF: %v", err)
 			}
@@ -142,11 +140,11 @@ func TestPatchELFCompactsStrippedDebugSymbols(t *testing.T) {
 					t.Fatal("missing llgo_pcln section")
 				}
 				wantFlags := elf.SHF_ALLOC | elf.SHF_GROUP | elfSHFLinkOrder
-				if tc.writablePCLN {
-					wantFlags |= elf.SHF_WRITE
-				}
 				if pclnSec.Flags != wantFlags {
 					t.Fatalf("llgo_pcln.Flags = %#x, want %#x", pclnSec.Flags, wantFlags)
+				}
+				if pclnSec.Size != EmbeddedEntrySize || pclnSec.Addralign != EmbeddedEntryAlign {
+					t.Fatalf("llgo_pcln size=%d align=%d, want %d/%d", pclnSec.Size, pclnSec.Addralign, EmbeddedEntrySize, EmbeddedEntryAlign)
 				}
 			} else if ef.Section("llgo_pcln") != nil {
 				t.Fatal("unexpected llgo_pcln section when funcs is empty")
@@ -177,7 +175,7 @@ func TestPatchELFRejectsDroppedSymbolRefsAndEmptySymtab(t *testing.T) {
 			{".symtab", elf.SHT_SYMTAB, 0, 3, 0, 24, nil},
 			{".strtab", elf.SHT_STRTAB, 0, 0, 0, 0, []byte{0}},
 		})
-		if _, err := PatchELF(raw, nil, true, true); err == nil {
+		if _, err := PatchELF(raw, nil, true); err == nil {
 			t.Fatal("expected error for empty SHT_SYMTAB")
 		}
 	})
@@ -190,7 +188,7 @@ func TestPatchELFRejectsDroppedSymbolRefsAndEmptySymtab(t *testing.T) {
 		sec := ef.Section(".rela.text.foo")
 		le.PutUint64(raw[sec.Offset+8:sec.Offset+16], elf.R_INFO(2, uint32(elf.R_X86_64_PC32)))
 		ef.Close()
-		if _, err := PatchELF(raw, nil, true, true); err == nil {
+		if _, err := PatchELF(raw, nil, true); err == nil {
 			t.Fatal("expected error when kept reloc references dropped symbol")
 		}
 	})
@@ -200,7 +198,7 @@ func TestPatchELFRejectsDroppedSymbolRefsAndEmptySymtab(t *testing.T) {
 		_ = binary.Read(bytes.NewReader(raw), le, &h)
 		shdrOff := h.Shoff + 3*uint64(h.Shentsize)
 		le.PutUint32(raw[shdrOff+44:shdrOff+48], 2)
-		if _, err := PatchELF(raw, nil, true, true); err == nil {
+		if _, err := PatchELF(raw, nil, true); err == nil {
 			t.Fatal("expected error when SHT_GROUP.Info references dropped symbol")
 		}
 	})
@@ -208,7 +206,7 @@ func TestPatchELFRejectsDroppedSymbolRefsAndEmptySymtab(t *testing.T) {
 		raw := buildELFWithDebugLocalSyms(t, true, false, false)
 		for _, idx := range []uint32{2, 99} {
 			bad := []*FuncRecord{{GoName: "main.bad", SymIdx: idx, FuncSecIdx: 1, Addr: 0x100, FnSize: 0x10}}
-			if _, err := PatchELF(raw, bad, true, true); err == nil {
+			if _, err := PatchELF(raw, bad, true); err == nil {
 				t.Fatalf("expected error for symIdx=%d", idx)
 			}
 		}
@@ -240,7 +238,7 @@ func TestPatchELFRewritesShiftedShndxAndAddrSig(t *testing.T) {
 			{".strtab", elf.SHT_STRTAB, 0, 0, 0, 0, strtab.Bytes()},
 			{".symtab_shndx", elf.SHT_SYMTAB_SHNDX, 0, 3, 0, 4, shndx.Bytes()},
 		})
-		patched, err := PatchELF(raw, nil, true, true)
+		patched, err := PatchELF(raw, nil, true)
 		if err != nil {
 			t.Fatalf("PatchELF: %v", err)
 		}
@@ -261,7 +259,7 @@ func TestPatchELFRewritesShiftedShndxAndAddrSig(t *testing.T) {
 			GoName: "main.foo", OrigSym: "main.foo",
 			Addr: 0, FnSize: 0x20, SymIdx: 6, FuncSecIdx: 1, ELFGroupSecIdx: 3,
 		}}
-		patched, err := PatchELF(raw, funcs, true, true)
+		patched, err := PatchELF(raw, funcs, true)
 		if err != nil {
 			t.Fatalf("PatchELF: %v", err)
 		}
@@ -367,7 +365,7 @@ func TestPatchELFRewritesShiftedShndxAndAddrSig(t *testing.T) {
 			{name: ".symtab", typ: elf.SHT_SYMTAB, link: 4, info: 1, ent: 24, data: symtab.Bytes()},
 			{name: ".strtab", typ: elf.SHT_STRTAB, data: strtab.Bytes()},
 		})
-		patchedNoSig, err := PatchELF(rawNoSig, funcs, true, true)
+		patchedNoSig, err := PatchELF(rawNoSig, funcs, true)
 		if err != nil {
 			t.Fatalf("PatchELF(no addrsig): %v", err)
 		}
@@ -384,7 +382,7 @@ func TestPatchELFRewritesShiftedShndxAndAddrSig(t *testing.T) {
 			{name: ".strtab", typ: elf.SHT_STRTAB, data: strtab.Bytes()},
 			{name: ".llvm_addrsig", typ: elfSHTLLVMAddrSig, flags: elfSHFExclude, link: 3, data: existingSig},
 		})
-		patchedWithSig, err := PatchELF(rawWithSig, funcs, true, true)
+		patchedWithSig, err := PatchELF(rawWithSig, funcs, true)
 		if err != nil {
 			t.Fatalf("PatchELF(existing addrsig): %v", err)
 		}

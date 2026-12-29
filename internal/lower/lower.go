@@ -282,6 +282,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// Pin &runtime.gTLS in swiftself register on 64-bit native-TLS targets.
 	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target)
 
+	// Assign preserve_mostcc to cold write-barrier slow paths so LLVM can
+	// shrink-wrap hot pointer stores without spilling caller-saved registers.
+	applyPreserveMostSlowPaths(cgu, opts.Target)
+
 	// Honor per-package -gcflags=-N and -gcflags=-l through LLVM optimization/LTO.
 	applyDisableOptAndInlineAttrs(cgu, opts.DisableOpt, opts.DisableInline)
 

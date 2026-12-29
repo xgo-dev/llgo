@@ -21,7 +21,30 @@ const (
 	FlagPCShift2     uint32 = 1 << 3 // all PC offsets & inline ranges are 4-byte aligned (shifted >> 2)
 	FlagWrapper      uint32 = 1 << 4 // compiler-synthesized wrapper transparent to direct-defer recover()
 	FlagCoroBoundary uint32 = 1 << 5 // runtime coroutine entry boundary (rtCoroRunInitial / rtCoroRunResume)
+
+	// Compact read-only embedded .llgo_pcln entry layout:
+	//   +0: int32  fnRel        (PC-relative offset from entry+0 to function entry)
+	//   +4: int32  payRel       (PC-relative offset from entry+4 to payload start)
+	//   +8: uint32 sizeAndFlags (bits 0..23: fnSize clamped to 16 MiB - 1; bits 24..31: flags)
+	EmbeddedEntrySize         = 12
+	EmbeddedEntryAlign        = 4
+	EmbeddedFnSizeMask uint32 = 0x00ffffff
+	EmbeddedFlagsShift        = 24
 )
+
+// PackEmbeddedSizeFlags packs fnSize (clamped to 24 bits) and flags (8 bits)
+// into a single uint32 word for a 12-byte embedded .llgo_pcln entry.
+func PackEmbeddedSizeFlags(fnSize, flags uint32) uint32 {
+	if fnSize > EmbeddedFnSizeMask {
+		fnSize = EmbeddedFnSizeMask
+	}
+	return (fnSize & EmbeddedFnSizeMask) | ((flags & 0xff) << EmbeddedFlagsShift)
+}
+
+// UnpackEmbeddedSizeFlags unpacks fnSize and flags from sizeAndFlags.
+func UnpackEmbeddedSizeFlags(sizeAndFlags uint32) (fnSize, flags uint32) {
+	return sizeAndFlags & EmbeddedFnSizeMask, sizeAndFlags >> EmbeddedFlagsShift
+}
 
 // ObjectFormat identifies the native relocatable object container format.
 type ObjectFormat uint8

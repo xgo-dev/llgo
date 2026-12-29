@@ -30,7 +30,7 @@ func ehFuncEntryForPC(rawPC, unwindEntry uintptr) uintptr {
 	if q > 1 {
 		q--
 	}
-	if e := ehPCLNFindEntryNoAlloc(q); e != nil {
+	if e, ok := ehPCLNFindEntryNoAlloc(q); ok {
 		return e.fnAddr
 	}
 	return unwindEntry
@@ -44,7 +44,7 @@ func ehTrimAfterMainEntry(pcs *[ehMaxTraceFrames]uintptr, n int) int {
 		if q > 1 {
 			q--
 		}
-		if e := ehPCLNFindEntryNoAlloc(q); e != nil && e.flags&pclnFlagMainEntry != 0 {
+		if e, ok := ehPCLNFindEntryNoAlloc(q); ok && e.flags&pclnFlagMainEntry != 0 {
 			return i + 1
 		}
 	}
@@ -166,7 +166,7 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 		if q > 1 {
 			q--
 		}
-		if e := ehPCLNFindEntryNoAlloc(q); e != nil && e.flags&pclnFlagSkip != 0 {
+		if e, ok := ehPCLNFindEntryNoAlloc(q); ok && e.flags&pclnFlagSkip != 0 {
 			prefixEnd--
 			continue
 		}
@@ -376,8 +376,8 @@ func ehPrintTrace(tr *ehPanicTrace) {
 		if q > 1 {
 			q--
 		}
-		pe := ehPCLNFindEntryNoAlloc(q)
-		if pe == nil {
+		pe, ok := ehPCLNFindEntryNoAlloc(q)
+		if !ok {
 			if rtIsFaultTrampolinePC(rawPC, entry) {
 				continue
 			}
