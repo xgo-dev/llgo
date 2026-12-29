@@ -181,7 +181,25 @@ func computeShadowSlotsWithColdSyncs(
 	getExtractPaths func(ssa.ValueID) [][]int,
 	dynamicNSlots bool,
 ) ([][]shadowSlotState, []int32, [][]slotSyncOp) {
+	regionBlocks := 0
+	for _, b := range rpo {
+		if regionOf[b] > 0 {
+			regionBlocks++
+		}
+	}
+	if int64(regionBlocks)*int64(physSlots) > maxShadowSlotDataflowEntries {
+		return nil, nil, nil
+	}
+
 	phiIdx := buildPhiEdgeIndex(cgu, preFn, rpo, plan, logicalBaseSlot, getExtractPaths)
+	hasPhiCandidates := false
+	for _, succ := range rpo {
+		if regionOf[succ] > 0 && len(phiIdx.byBlock[succ]) > 0 && preFn.Block(succ).NumPreds() >= 2 {
+			hasPhiCandidates = true
+			break
+		}
+	}
+
 	nBlocks := preFn.NumBlocks()
 	var syncs [][]slotSyncOp
 	usedSlot := make([]map[int32]bool, nBlocks)
@@ -191,11 +209,12 @@ func computeShadowSlotsWithColdSyncs(
 	edgeBuf := make([]shadowSlotState, physSlots)
 
 	for round := range 2 {
+		needOut := round == 0 && hasPhiCandidates
 		inState, outState, inNSlots = computeShadowSlotInStates(
 			cgu, preFn, rpo, regionOf, regions, in, plan,
-			physSlots, logicalBaseSlot, getExtractPaths, dynamicNSlots, phiIdx, syncs,
+			physSlots, logicalBaseSlot, getExtractPaths, dynamicNSlots, phiIdx, syncs, needOut,
 		)
-		if round == 1 {
+		if round == 1 || !hasPhiCandidates {
 			break
 		}
 		added := 0

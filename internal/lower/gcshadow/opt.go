@@ -81,6 +81,13 @@ func extractPathResultIsPhysPtr(cgu *lir.CGU, tid lir.TypeID, path []int) bool {
 	return cur.Kind() == lir.PhysPtr
 }
 
+// maxShadowSlotDataflowEntries bounds the dense (regionBlocks * physSlots)
+// table allocated by cross-block shadow-slot redundant-store elimination
+// (~24 MiB peak per function). Giant generated functions (such as GOROOT's
+// convinline.go) fall back cleanly to per-block conservative state tracking,
+// avoiding multi-gigabyte compiler heap spikes under -Os/-O2.
+const maxShadowSlotDataflowEntries = 2_000_000
+
 // computeShadowSlotInStates runs a fast forward dataflow analysis over the
 // shrink-wrapped shadow-frame region to determine, at entry to every block,
 // which physical slots are guaranteed to hold null or an unchanged SSA root
@@ -101,10 +108,17 @@ func computeShadowSlotInStates(
 	dynamicNSlots bool,
 	phiIdx *phiEdgeIndex,
 	edgeSyncs [][]slotSyncOp,
+	needOutState bool,
 ) ([][]shadowSlotState, [][]shadowSlotState, []int32) {
 	nBlocks := preFn.NumBlocks()
+	regionBlocks := 0
+	for _, b := range rpo {
+		if regionOf[b] > 0 {
+			regionBlocks++
+		}
+	}
 	inState := make([][]shadowSlotState, nBlocks)
-	outState := make([][]shadowSlotState, nBlocks)
+	var outState [][]shadowSlotState
 	var inNSlots []int32
 	if dynamicNSlots {
 		inNSlots = make([]int32, nBlocks)
@@ -112,10 +126,21 @@ func computeShadowSlotInStates(
 			inNSlots[i] = nSlotsUninit
 		}
 	}
+	stride := int(physSlots)
+	inSlab := make([]shadowSlotState, regionBlocks*stride)
+	var outSlab []shadowSlotState
+	if needOutState {
+		outState = make([][]shadowSlotState, nBlocks)
+		outSlab = make([]shadowSlotState, regionBlocks*stride)
+	}
+	off := 0
 	for _, b := range rpo {
 		if regionOf[b] > 0 {
-			inState[b] = make([]shadowSlotState, physSlots)
-			outState[b] = make([]shadowSlotState, physSlots)
+			inState[b] = inSlab[off : off+stride : off+stride]
+			if needOutState {
+				outState[b] = outSlab[off : off+stride : off+stride]
+			}
+			off += stride
 		}
 	}
 	queue := make([]ssa.BlockID, 0, len(rpo))
@@ -215,7 +240,9 @@ func computeShadowSlotInStates(
 				cur[op.pSlot] = shadowSlotState{kind: slotBound, preVal: op.preVal, pathIdx: op.pathIdx}
 			}
 		}
-		copy(outState[bid], cur)
+		if needOutState {
+			copy(outState[bid], cur)
+		}
 
 		for si := range ob.NumSuccs() {
 			succ := ob.Succ(si)
@@ -407,18 +434,38 @@ func newShadowFrameEmitter(
 
 func (e *shadowFrameEmitter) enterBlock(origBID ssa.BlockID, isFreshRegionEntry bool) {
 	if e.physSlots > 0 {
-		copy(e.curSlotState, e.slotInStates[origBID])
-		killBlockRedefs(e.preFn, origBID, e.curSlotState)
+		if e.slotInStates != nil && len(e.slotInStates[origBID]) > 0 {
+			copy(e.curSlotState, e.slotInStates[origBID])
+			killBlockRedefs(e.preFn, origBID, e.curSlotState)
+		} else {
+			initKind := slotUnknown
+			if isFreshRegionEntry && !e.dynamicNSlots {
+				initKind = slotNull
+			}
+			for s := range e.curSlotState {
+				e.curSlotState[s] = shadowSlotState{kind: initKind}
+			}
+		}
 		if e.dynamicNSlots {
 			if isFreshRegionEntry {
 				e.dynNSlots = 0
-			} else {
+			} else if e.dynNSlotsIn != nil {
 				e.dynNSlots = e.dynNSlotsIn[origBID]
+			} else {
+				e.dynNSlots = nSlotsUnknown
 			}
 		}
 	}
 	if e.rangeInStates != nil && len(e.rangeInStates[origBID]) > 0 {
 		copy(e.curRangeState, e.rangeInStates[origBID])
+	} else if len(e.curRangeState) > 0 {
+		if isFreshRegionEntry && e.curReg != nil && len(e.curReg.rangeInit) > 0 {
+			copy(e.curRangeState, e.curReg.rangeInit)
+		} else {
+			for ri := range e.curRangeState {
+				e.curRangeState[ri] = rangeUnknown
+			}
+		}
 	}
 }
 
