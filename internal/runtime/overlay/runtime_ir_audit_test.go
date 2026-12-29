@@ -423,6 +423,7 @@ func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
 		"runtime.gcSTWPark": true, "runtime.rtExitIdleM": true,
 		"runtime.rtStepG": true, "runtime.rtTimersPoll": true,
 		"runtime.rtWorkerParkExit": true, "runtime.rtWakeP": true, "runtime.rtWakeMainM": true,
+		"runtime.rtWorkerNetpollBlock": true,
 	}
 	specs := []struct {
 		sym       string
@@ -436,6 +437,7 @@ func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
 		{sym: "runtime.rtTimersPoll"},
 		{sym: "runtime.rtWakeMainM"},
 		{sym: "runtime.rtWakeDirectParkedG"},
+		{sym: "runtime.rtWorkerNetpollBlock"},
 		{sym: "runtime.rtWorkerLoop", watchCall: map[string]bool{"runtime.rtNotifyMainIfAllIdle": true}},
 		{sym: "runtime.rtTimerNotifySched", seedEntry: "caller:rtTimerLock.unlock"},
 	}
@@ -493,7 +495,14 @@ func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
 						}
 					}
 				case lir.OpAtomicLoad:
-					if pending != "" && lir.AtomicOrdering(v.AuxInt) == lir.OrderAcquire && v.NumArgs() > 0 {
+					if lir.AtomicOrdering(v.AuxInt) == lir.OrderSeqCst {
+						// On ARMv8.3-A RCsc, [STLR]; po; [LDAR]; po; [M] is
+						// transitively ordered-before (bob+), so an intervening
+						// SeqCst load (LDAR) closes any pending SeqCst store
+						// before subsequent Acquire (LDAPR) loads or calls.
+						pending = ""
+						casFlag = ssa.NoValue
+					} else if pending != "" && lir.AtomicOrdering(v.AuxInt) == lir.OrderAcquire && v.NumArgs() > 0 {
 						loadTag := ptrCoordTag(fn, v.ArgID(0))
 						if loadTag != "" && (loadTag != pending || loadTag == "runtime.gMainM") {
 							msg := fmt.Sprintf("[Gate 6] %s: %s Acquire load (%s) after SeqCst store (%s) without SeqCst load or fence",
