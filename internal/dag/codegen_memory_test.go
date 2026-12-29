@@ -12,19 +12,85 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/packages"
 )
 
 func TestCodegenMemoryHelpers(t *testing.T) {
 	t.Run("ReleasePkg", func(t *testing.T) {
 		var nilEntry *l2Entry
-		nilEntry.releasePkg() // Must be a safe no-op.
+		nilEntry.releasePkg()      // Must be a safe no-op.
+		nilEntry.releaseFullPkg()  // Must be a safe no-op.
+		nilEntry.clearRawSummary() // Must be a safe no-op.
 
 		p := goir.NewPackage("main", 8, 8)
-		e := &l2Entry{pkgPath: "main", pkg: p, exportPkg: p}
+		exp := goir.NewPackage("main", 8, 8)
+		e := &l2Entry{pkgPath: "main", pkg: p, exportPkg: exp, rawSummary: &goir.RawSummary{PkgPath: "main"}}
+		e.releaseFullPkg()
+		if e.pkgSnapshot() != nil {
+			t.Fatalf("releaseFullPkg failed to clear full pkg")
+		}
+		if e.exportPkg != exp {
+			t.Fatalf("releaseFullPkg unexpectedly cleared exportPkg")
+		}
+		e.clearRawSummary()
+		if e.rawSummary != nil {
+			t.Fatalf("clearRawSummary failed to clear rawSummary")
+		}
 		e.releasePkg()
 		if e.pkgSnapshot() != nil || e.exportPkg != nil {
 			t.Fatalf("releasePkg failed to clear pkg/exportPkg")
+		}
+	})
+
+	t.Run("CodegenSchedulerWorkers", func(t *testing.T) {
+		if got := codegenSchedulerWorkers(1); got != 2 {
+			t.Fatalf("codegenSchedulerWorkers(1) = %d, want 2", got)
+		}
+		if got := codegenSchedulerWorkers(4); got != 6 {
+			t.Fatalf("codegenSchedulerWorkers(4) = %d, want 6", got)
+		}
+		if got := codegenSchedulerWorkers(16); got != 20 {
+			t.Fatalf("codegenSchedulerWorkers(16) = %d, want 20", got)
+		}
+	})
+
+	t.Run("ShardPlanLeaseReleasesAfterFinalMaterialize", func(t *testing.T) {
+		cgu := lir.NewCGU("lease.test", 8)
+		i64 := cgu.AddType(lir.PhysI64, 8, 8)
+		for _, sym := range []string{"lease.F1", "lease.F2"} {
+			fn := cgu.AddFunc(lir.FuncSpec{
+				Sym:     sym,
+				Sig:     lir.FuncSig{Results: []lir.TypeID{i64}},
+				Linkage: lir.LinkExternal,
+			})
+			b0 := fn.AddBlock()
+			v := fn.AddValue(b0, lir.OpConstInt, i64, 1, "")
+			fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{v}, nil)
+		}
+		cgu.Freeze()
+		plan, err := lir.PlanShards(cgu, lir.ShardOptions{MaxShards: 2, MinFuncsToShard: 2, TargetShardWeight: 1})
+		if err != nil {
+			t.Fatalf("PlanShards: %v", err)
+		}
+		if plan.NumShards() < 2 {
+			t.Fatalf("expected >= 2 shards, got %d", plan.NumShards())
+		}
+		pl := &pkgCodegenPlan{pkgPath: "lease", goShardPlan: plan}
+		lease := &shardPlanLease{pl: pl, plan: plan, remaining: plan.NumShards()}
+		for si := range plan.NumShards() - 1 {
+			if _, _, err := lease.materializeAndRelease(si); err != nil {
+				t.Fatalf("materialize shard %d: %v", si, err)
+			}
+			if pl.goShardPlan == nil {
+				t.Fatalf("goShardPlan released early after shard %d/%d", si+1, plan.NumShards())
+			}
+		}
+		if _, _, err := lease.materializeAndRelease(plan.NumShards() - 1); err != nil {
+			t.Fatalf("materialize final shard: %v", err)
+		}
+		if pl.goShardPlan != nil || lease.plan != nil {
+			t.Fatalf("goShardPlan was not released immediately after final shard materialization")
 		}
 	})
 

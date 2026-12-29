@@ -47,14 +47,27 @@ func hasEmbeddedStructField(t gotypes.Type) bool {
 	return false
 }
 
+func hasEmbeddedStructFieldForRecv(t gotypes.Type) bool {
+	if t == nil {
+		return false
+	}
+	u := gotypes.Unalias(t)
+	if pt, ok := u.(*gotypes.Pointer); ok {
+		u = gotypes.Unalias(pt.Elem())
+	}
+	return hasEmbeddedStructField(u)
+}
+
 // synthesizeBoxedPromotedMethods materializes Go wrapper methods
 // `(<concreteRecv>).<Method>` for any promoted embedded struct/interface
-// methods (len(sel.Index()) > 1) on concrete types boxed into interfaces in
-// this package (and any composite-reachable concrete types, e.g. `(**T)(nil)`,
-// `([]T)(nil)`, `map[K]T`, `chan T`, `[N]T`, `struct{ F T }`, `func(T)`).
-// It also emits lightweight bodyless external declarations for promoted
-// methods of package-declared embedded structs already present in this package
-// so declaring-package RTTI descriptors always retain complete method sets.
+// methods (len(sel.Index()) > 1) on concrete types directly boxed into
+// interfaces in this package. For composite-reachable concrete types
+// (e.g. `(**T)(nil)`, `([]T)(nil)`, `map[K]T`, `chan T`, `[N]T`, `struct{ F T }`,
+// `func(T)`) and package-declared embedded structs, it emits lightweight
+// bodyless external declarations for the underlying promoted method targets so
+// reflectdata can lazily synthesize LinkOnceODR forwarding wrappers only when
+// the struct is reflect-visible, avoiding eager wrapper explosion across large
+// importing packages.
 func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 	defer b.declareEmbeddedStructPromotedTargets()
 	if len(b.boxedTargets) == 0 {
@@ -76,13 +89,38 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 		}
 	}
 
+	ptrCache := make(map[gotypes.Type]*gotypes.Pointer, len(pairs))
+	ptrOf := func(elem gotypes.Type) *gotypes.Pointer {
+		if p, ok := ptrCache[elem]; ok {
+			return p
+		}
+		p := gotypes.NewPointer(elem)
+		ptrCache[elem] = p
+		return p
+	}
+	var canonType func(gotypes.Type) gotypes.Type
+	canonType = func(t gotypes.Type) gotypes.Type {
+		if t == nil {
+			return nil
+		}
+		u := gotypes.Unalias(t)
+		if p, ok := u.(*gotypes.Pointer); ok {
+			return ptrOf(canonType(p.Elem()))
+		}
+		return u
+	}
+
 	seenConcrete := make(map[TypeID]bool, len(pairs))
-	seenGoT := make(map[gotypes.Type]bool, len(pairs)*2)
+	seenSynth := make(map[gotypes.Type]bool, len(pairs)*2)
 	synthesizeFor := func(concreteGoT gotypes.Type, nonEmpty bool) {
-		if concreteGoT == nil || seenGoT[concreteGoT] || containsUninstantiatedTypeParam(concreteGoT, nil) {
+		concreteGoT = canonType(concreteGoT)
+		if concreteGoT == nil || seenSynth[concreteGoT] || containsUninstantiatedTypeParam(concreteGoT, nil) {
 			return
 		}
-		seenGoT[concreteGoT] = true
+		seenSynth[concreteGoT] = true
+		if !nonEmpty && !hasEmbeddedStructFieldForRecv(concreteGoT) {
+			return
+		}
 		mset := gotypes.NewMethodSet(concreteGoT)
 		if mset == nil || mset.Len() == 0 {
 			return
@@ -109,7 +147,7 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			// reflectdata sees its signature without colliding with
 			// same-named local unexported methods on concreteGoT.
 			if !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
-				b.ensureExternalPromotedMethodDecl(fn)
+				b.ensurePromotedMethodTarget(fn)
 				continue
 			}
 			wrapSym := "(" + recvName + ")." + fn.Name()
@@ -121,59 +159,84 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 		}
 	}
 
+	seenDeclared := make(map[gotypes.Type]bool, len(pairs)*2)
+	declarePromotedTargets := func(concreteGoT gotypes.Type) {
+		concreteGoT = canonType(concreteGoT)
+		if concreteGoT == nil || seenDeclared[concreteGoT] || !hasEmbeddedStructFieldForRecv(concreteGoT) ||
+			containsUninstantiatedTypeParam(concreteGoT, nil) {
+			return
+		}
+		seenDeclared[concreteGoT] = true
+		mset := gotypes.NewMethodSet(concreteGoT)
+		if mset == nil || mset.Len() == 0 {
+			return
+		}
+		for i := range mset.Len() {
+			sel := mset.At(i)
+			if len(sel.Index()) <= 1 {
+				continue
+			}
+			fn, ok := sel.Obj().(*gotypes.Func)
+			if !ok || fn == nil || b.isNoInterfaceFunc(fn) {
+				continue
+			}
+			b.ensurePromotedMethodTarget(fn)
+		}
+	}
+
 	visited := make(map[gotypes.Type]bool, len(pairs)*4)
-	var walkType func(t gotypes.Type, nonEmpty bool)
-	walkType = func(t gotypes.Type, nonEmpty bool) {
+	var walkType func(t gotypes.Type)
+	walkType = func(t gotypes.Type) {
 		if t == nil {
 			return
 		}
-		u := gotypes.Unalias(t)
+		u := canonType(t)
 		if visited[u] || containsUninstantiatedTypeParam(u, nil) {
 			return
 		}
 		visited[u] = true
-		synthesizeFor(u, nonEmpty)
+		declarePromotedTargets(u)
 		// When a composite type reaches a non-pointer struct T with embedded
 		// fields (e.g. ([]T)(nil), (**T)(nil), struct{ F T }), callers can also
 		// inspect *T via reflect.PointerTo(t) / PtrToThis.
 		if _, isPtr := u.(*gotypes.Pointer); !isPtr && hasEmbeddedStructField(u) {
-			ptrU := gotypes.NewPointer(u)
+			ptrU := ptrOf(u)
 			if !visited[ptrU] {
 				visited[ptrU] = true
-				synthesizeFor(ptrU, false)
+				declarePromotedTargets(ptrU)
 			}
 		}
 		switch x := u.Underlying().(type) {
 		case *gotypes.Pointer:
-			walkType(x.Elem(), false)
+			walkType(x.Elem())
 		case *gotypes.Slice:
-			walkType(x.Elem(), false)
+			walkType(x.Elem())
 		case *gotypes.Array:
-			walkType(x.Elem(), false)
+			walkType(x.Elem())
 		case *gotypes.Map:
-			walkType(x.Key(), false)
-			walkType(x.Elem(), false)
+			walkType(x.Key())
+			walkType(x.Elem())
 		case *gotypes.Chan:
-			walkType(x.Elem(), false)
+			walkType(x.Elem())
 		case *gotypes.Struct:
 			for i := range x.NumFields() {
-				walkType(x.Field(i).Type(), false)
+				walkType(x.Field(i).Type())
 			}
 		case *gotypes.Signature:
 			if ps := x.Params(); ps != nil {
 				for i := range ps.Len() {
-					walkType(ps.At(i).Type(), false)
+					walkType(ps.At(i).Type())
 				}
 			}
 			if rs := x.Results(); rs != nil {
 				for i := range rs.Len() {
-					walkType(rs.At(i).Type(), false)
+					walkType(rs.At(i).Type())
 				}
 			}
 		case *gotypes.Interface:
 			for i := range x.NumMethods() {
 				if msig, ok := x.Method(i).Type().(*gotypes.Signature); ok {
-					walkType(msig, false)
+					walkType(msig)
 				}
 			}
 		}
@@ -184,8 +247,41 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			continue
 		}
 		seenConcrete[pair.concrete] = true
-		walkType(b.boxedConcrete[pair.concrete], nonEmptyIfaceTarget[pair.concrete])
+		concreteGoT := canonType(b.boxedConcrete[pair.concrete])
+		synthesizeFor(concreteGoT, nonEmptyIfaceTarget[pair.concrete])
+		if pt, ok := concreteGoT.(*gotypes.Pointer); ok {
+			synthesizeFor(pt.Elem(), false)
+		}
+		walkType(concreteGoT)
 	}
+}
+
+func (b *pkgBuilder) ensurePromotedMethodTarget(fn *gotypes.Func) {
+	if fn == nil {
+		return
+	}
+	fnSig, ok := fn.Type().(*gotypes.Signature)
+	if !ok || fnSig == nil || fnSig.Recv() == nil {
+		return
+	}
+	recvT := gotypes.Unalias(fnSig.Recv().Type())
+	if _, isIface := recvT.Underlying().(*gotypes.Interface); isIface {
+		return
+	}
+	baseRecv := recvT
+	if pt, ok := baseRecv.(*gotypes.Pointer); ok {
+		baseRecv = gotypes.Unalias(pt.Elem())
+	}
+	if named, ok := baseRecv.(*gotypes.Named); ok && named.TypeArgs().Len() > 0 {
+		targs := make([]gotypes.Type, named.TypeArgs().Len())
+		for i := range targs {
+			targs[i] = named.TypeArgs().At(i)
+		}
+		if _, ok := b.enqueueGenericFuncOrExternal(fn.Origin(), targs, fnSig); ok {
+			return
+		}
+	}
+	b.ensureExternalPromotedMethodDecl(fn)
 }
 
 // declareEmbeddedStructPromotedTargets emits bodyless external declarations for

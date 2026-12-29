@@ -14,17 +14,29 @@ func ComputeSummary(p *Package) *RawSummary {
 	}
 	var existingReach *ReachSummary
 	var existingBoxed []IfaceImpl
+	var existingBoxedNodes []BoxedTypeNode
 	var existingFuncBoxed map[string][]IfaceImpl
+	var existingFuncRoots map[string][]uint32
 	hasFuncBoxed := false
 	if prev := p.summary; prev != nil {
 		existingReach = prev.Reach.Clone()
 		existingBoxed = slices.Clone(prev.BoxedImpls)
+		if len(prev.BoxedTypeNodes) > 0 {
+			existingBoxedNodes = make([]BoxedTypeNode, len(prev.BoxedTypeNodes))
+			for i, bn := range prev.BoxedTypeNodes {
+				existingBoxedNodes[i] = bn.Clone()
+			}
+		}
 		if prev.HasFuncBoxedImpls {
 			hasFuncBoxed = true
 			existingFuncBoxed = make(map[string][]IfaceImpl, len(prev.Funcs))
+			existingFuncRoots = make(map[string][]uint32, len(prev.Funcs))
 			for i := range prev.Funcs {
 				if len(prev.Funcs[i].BoxedImpls) > 0 {
 					existingFuncBoxed[prev.Funcs[i].Sym] = slices.Clone(prev.Funcs[i].BoxedImpls)
+				}
+				if len(prev.Funcs[i].BoxedTypeRoots) > 0 {
+					existingFuncRoots[prev.Funcs[i].Sym] = slices.Clone(prev.Funcs[i].BoxedTypeRoots)
 				}
 			}
 		}
@@ -38,18 +50,21 @@ func ComputeSummary(p *Package) *RawSummary {
 		Reach:             existingReach,
 		Funcs:             make([]FuncSummary, 0, p.NumFuncs()),
 		BoxedImpls:        existingBoxed,
+		BoxedTypeNodes:    existingBoxedNodes,
 		HasFuncBoxedImpls: hasFuncBoxed,
 	}
 
 	var funcBoxedFn func(sym string) []IfaceImpl
+	var funcRootsFn func(sym string) []uint32
 	if hasFuncBoxed {
 		funcBoxedFn = func(sym string) []IfaceImpl { return existingFuncBoxed[sym] }
+		funcRootsFn = func(sym string) []uint32 { return existingFuncRoots[sym] }
 	}
 	var imports []string
 	if raw.Reach != nil {
 		imports = raw.Reach.Imports
 	}
-	finalizeRawSummary(p, raw, defaultInlineCostLimit, imports, funcBoxedFn, nil)
+	finalizeRawSummary(p, raw, defaultInlineCostLimit, imports, funcBoxedFn, funcRootsFn, nil)
 	return raw
 }
 

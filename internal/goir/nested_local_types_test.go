@@ -282,14 +282,9 @@ func Use(ei XEmbIface) {
 			}
 		}
 	}
-	for _, fs := range sum.Funcs {
-		if fs.Sym != "main.Use" {
-			continue
-		}
-		for _, bi := range fs.BoxedImpls {
-			if bi.SlotKey == wantSlot && bi.ConcreteMethod == wantSym && bi.Receiver == "main.X6" {
-				sawFuncX6 = true
-			}
+	for _, bi := range sum.FuncBoxedImpls("main.Use") {
+		if bi.SlotKey == wantSlot && bi.ConcreteMethod == wantSym && bi.Receiver == "main.X6" {
+			sawFuncX6 = true
 		}
 	}
 	if !sawPkgX6 || !sawPkgX7 || !sawFuncX6 {

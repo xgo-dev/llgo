@@ -346,6 +346,7 @@ type FuncSummary struct {
 	IfaceCallSlots               []string              // Canonical interface slot keys invoked dynamically
 	IfaceMethodNames             []string              // Canonical interface method keys from calls, type asserts, and conversions
 	BoxedImpls                   []IfaceImpl           // Concrete types boxed into interfaces inside this function
+	BoxedTypeRoots               []uint32              // Root indices into RawSummary.BoxedTypeNodes for boxed concrete types
 	BoxedTypes                   []string              // Canonical keys of concrete types boxed via OpMakeIface
 	TypeAssertTypes              []string              // Canonical keys of concrete comma-ok OpTypeAssert targets
 	FuncValSigs                  []FuncSigTarget       // Escaping address-taken functions and closures keyed by canonical signature
@@ -407,6 +408,7 @@ func (f FuncSummary) Clone() FuncSummary {
 	f.IfaceCallSlots = slices.Clone(f.IfaceCallSlots)
 	f.IfaceMethodNames = slices.Clone(f.IfaceMethodNames)
 	f.BoxedImpls = slices.Clone(f.BoxedImpls)
+	f.BoxedTypeRoots = slices.Clone(f.BoxedTypeRoots)
 	f.BoxedTypes = slices.Clone(f.BoxedTypes)
 	f.TypeAssertTypes = slices.Clone(f.TypeAssertTypes)
 	f.FuncValSigs = slices.Clone(f.FuncValSigs)
@@ -468,7 +470,8 @@ type RawSummary struct {
 	Reach              *ReachSummary
 	Funcs              []FuncSummary
 	BoxedImpls         []IfaceImpl              // Concrete types converted to interfaces in this package
-	HasFuncBoxedImpls  bool                     // True when FuncSummary.BoxedImpls are populated for per-function RTA
+	BoxedTypeNodes     []BoxedTypeNode          // Deduplicated per-type boxed implementation graph referenced by FuncSummary.BoxedTypeRoots
+	HasFuncBoxedImpls  bool                     // True when per-function boxed implementations are populated for RTA
 	IfaceMethodSets    map[string][]string      // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
 	TypeChildren       map[string][]string      // Canonical type key -> sorted direct structural child type keys
 	MethodTypeChildren []MethodTypeEdge         // Defined concrete method signature param/result type edges
@@ -532,12 +535,20 @@ func (s *RawSummary) Clone() *RawSummary {
 			immGlobs[i] = b.Clone()
 		}
 	}
+	var boxedNodes []BoxedTypeNode
+	if len(s.BoxedTypeNodes) > 0 {
+		boxedNodes = make([]BoxedTypeNode, len(s.BoxedTypeNodes))
+		for i, bn := range s.BoxedTypeNodes {
+			boxedNodes[i] = bn.Clone()
+		}
+	}
 	cp := &RawSummary{
 		PkgPath:            s.PkgPath,
 		Hash:               s.Hash,
 		Reach:              s.Reach.Clone(),
 		Funcs:              make([]FuncSummary, len(s.Funcs)),
 		BoxedImpls:         slices.Clone(s.BoxedImpls),
+		BoxedTypeNodes:     boxedNodes,
 		HasFuncBoxedImpls:  s.HasFuncBoxedImpls,
 		IfaceMethodSets:    ims,
 		TypeChildren:       tc,

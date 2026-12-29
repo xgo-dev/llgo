@@ -33,9 +33,13 @@ func (s *RawSummary) Digest() [32]byte {
 		binary.LittleEndian.PutUint64(buf[:8], v)
 		h.Write(buf[:8])
 	}
+	var strBuf []byte
 	writeStr := func(str string) {
 		writeU64(uint64(len(str)))
-		h.Write([]byte(str))
+		if len(str) > 0 {
+			strBuf = append(strBuf[:0], str...)
+			h.Write(strBuf)
+		}
 	}
 	writeReachUses := func(u ReachUses) {
 		writeBool(u.UsesReflect)
@@ -313,7 +317,20 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v20\x00"))
+	writeU32Set := func(raw []uint32) {
+		if len(raw) == 0 {
+			writeU64(0)
+			return
+		}
+		vals := slices.Clone(raw)
+		slices.Sort(vals)
+		vals = slices.Compact(vals)
+		writeU64(uint64(len(vals)))
+		for _, v := range vals {
+			writeU64(uint64(v))
+		}
+	}
+	h.Write([]byte("llgo-goir-raw-summary-v21\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -369,6 +386,7 @@ func (s *RawSummary) Digest() [32]byte {
 		writeStrSet(f.IfaceCallSlots)
 		writeStrSet(f.IfaceMethodNames)
 		writeBoxedImpls(f.BoxedImpls)
+		writeU32Set(f.BoxedTypeRoots)
 		writeStrSet(f.BoxedTypes)
 		writeStrSet(f.TypeAssertTypes)
 		writeFuncSigTargets(f.FuncValSigs)
@@ -460,6 +478,11 @@ func (s *RawSummary) Digest() [32]byte {
 	}
 
 	writeBoxedImpls(s.BoxedImpls)
+	writeU64(uint64(len(s.BoxedTypeNodes)))
+	for i := range s.BoxedTypeNodes {
+		writeBoxedImpls(s.BoxedTypeNodes[i].Impls)
+		writeU32Set(s.BoxedTypeNodes[i].Children)
+	}
 	writeStrSliceMap(s.IfaceMethodSets)
 	writeStrSliceMap(s.TypeChildren)
 

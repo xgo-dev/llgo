@@ -133,30 +133,31 @@ func (e *EmbedBlob) SetData(b []byte) {
 // and permanently freezes p (via atomic.Bool) so downstream passes and parallel
 // build targets can safely share unmodified functions, types, globals, and embeds.
 type Package struct {
-	pkgPath      string
-	wordSize     int64 // Target Go pointer/word storage width (4 or 8)
-	addrSize     int64 // Target physical C address width (4 or 8, <= wordSize)
-	frozen       atomic.Bool
-	parent       *Package
-	baseTypes    int
-	baseSyms     int
-	baseSrcFiles int
-	types        []typeRecord
-	tupleCache   map[string]TypeID
-	symbols      []string
-	symIndex     map[string]SymID
-	srcFiles     []string
-	srcFileIndex map[string]uint32
-	globals      []Global
-	funcs        []*funcData
-	funcIndex    map[string]int
-	initSyms     []SymID
-	embeds       []EmbedBlob
-	summary      *RawSummary
-	pkgNames     map[string]string // import path -> declared Go package name (pkg.Name())
-	coroFrames   map[string]CoroFrameMeta
-	coroByResume map[string]string
-	derivedFacts map[string]DerivedFuncFacts
+	pkgPath       string
+	wordSize      int64 // Target Go pointer/word storage width (4 or 8)
+	addrSize      int64 // Target physical C address width (4 or 8, <= wordSize)
+	frozen        atomic.Bool
+	parent        *Package
+	baseTypes     int
+	baseSyms      int
+	baseSrcFiles  int
+	types         []typeRecord
+	tupleCache    map[string]TypeID
+	symbols       []string
+	symIndex      map[string]SymID
+	srcFiles      []string
+	srcFileIndex  map[string]uint32
+	globals       []Global
+	funcs         []*funcData
+	funcIndex     map[string]int
+	initSyms      []SymID
+	embeds        []EmbedBlob
+	summary       *RawSummary
+	summaryInline map[string]struct{}
+	pkgNames      map[string]string // import path -> declared Go package name (pkg.Name())
+	coroFrames    map[string]CoroFrameMeta
+	coroByResume  map[string]string
+	derivedFacts  map[string]DerivedFuncFacts
 }
 
 // NewPackage creates a mutable root Package with the target's Go word width
@@ -298,6 +299,35 @@ func (p *Package) NumInitSyms() int         { return len(p.initSyms) }
 func (p *Package) InitSym(i int) SymID      { return p.initSyms[i] }
 func (p *Package) Summary() *RawSummary     { return p.summary.Clone() }
 
+// IsSummaryInlineCandidate reports whether sym is marked InlineCandidate in
+// p's immutable RawSummary without cloning the summary.
+func (p *Package) IsSummaryInlineCandidate(sym string) bool {
+	if p == nil || sym == "" || len(p.summaryInline) == 0 {
+		return false
+	}
+	_, ok := p.summaryInline[sym]
+	return ok
+}
+
+// SummaryInlineSyms returns the set of symbols eligible for cross-package
+// export from p's RawSummary without cloning the summary.
+func (p *Package) SummaryInlineSyms(includeRuntimeHelpers bool) map[string]bool {
+	if p == nil || p.summary == nil || len(p.summary.Funcs) == 0 {
+		return nil
+	}
+	var out map[string]bool
+	for i := range p.summary.Funcs {
+		fs := &p.summary.Funcs[i]
+		if fs.InlineCandidate || (includeRuntimeHelpers && IsRuntimeInlineHelper(fs.Sym)) {
+			if out == nil {
+				out = make(map[string]bool, max(len(p.summaryInline), 8))
+			}
+			out[fs.Sym] = true
+		}
+	}
+	return out
+}
+
 func (p *Package) AddSymbol(sym string) SymID {
 	p.requireMutable()
 	id := SymID(len(p.symbols))
@@ -358,8 +388,25 @@ func (p *Package) AddInitSym(id SymID) {
 }
 
 func (p *Package) SetSummary(s *RawSummary) {
+	p.setOwnedSummary(s.Clone())
+}
+
+func (p *Package) setOwnedSummary(s *RawSummary) {
 	p.requireMutable()
-	p.summary = s.Clone()
+	p.summary = s
+	p.summaryInline = nil
+	if p.summary == nil || len(p.summary.Funcs) == 0 {
+		return
+	}
+	for i := range p.summary.Funcs {
+		fs := &p.summary.Funcs[i]
+		if fs.InlineCandidate && fs.Sym != "" {
+			if p.summaryInline == nil {
+				p.summaryInline = make(map[string]struct{}, 32)
+			}
+			p.summaryInline[fs.Sym] = struct{}{}
+		}
+	}
 }
 
 // SetPkgName records the declared Go package name (go/types.Package.Name) for
@@ -438,29 +485,30 @@ func (p *Package) DeriveScratch() *Package {
 	}
 	ws, as := p.layoutWidths()
 	return &Package{
-		pkgPath:      p.pkgPath,
-		wordSize:     ws,
-		addrSize:     as,
-		parent:       p,
-		baseTypes:    len(p.types),
-		baseSyms:     len(p.symbols),
-		baseSrcFiles: len(p.srcFiles),
-		types:        slices.Clone(p.types),
-		tupleCache:   maps.Clone(p.tupleCache),
-		symbols:      slices.Clone(p.symbols),
-		symIndex:     maps.Clone(p.symIndex),
-		srcFiles:     slices.Clone(p.srcFiles),
-		srcFileIndex: maps.Clone(p.srcFileIndex),
-		globals:      slices.Clone(p.globals),
-		funcs:        slices.Clone(p.funcs),
-		funcIndex:    maps.Clone(p.funcIndex),
-		initSyms:     slices.Clone(p.initSyms),
-		embeds:       slices.Clone(p.embeds),
-		summary:      p.summary.Clone(),
-		pkgNames:     maps.Clone(p.pkgNames),
-		coroFrames:   cloneCoroFramesMap(p.coroFrames),
-		coroByResume: maps.Clone(p.coroByResume),
-		derivedFacts: cloneDerivedFactsMap(p.derivedFacts),
+		pkgPath:       p.pkgPath,
+		wordSize:      ws,
+		addrSize:      as,
+		parent:        p,
+		baseTypes:     len(p.types),
+		baseSyms:      len(p.symbols),
+		baseSrcFiles:  len(p.srcFiles),
+		types:         slices.Clone(p.types),
+		tupleCache:    maps.Clone(p.tupleCache),
+		symbols:       slices.Clone(p.symbols),
+		symIndex:      maps.Clone(p.symIndex),
+		srcFiles:      slices.Clone(p.srcFiles),
+		srcFileIndex:  maps.Clone(p.srcFileIndex),
+		globals:       slices.Clone(p.globals),
+		funcs:         slices.Clone(p.funcs),
+		funcIndex:     maps.Clone(p.funcIndex),
+		initSyms:      slices.Clone(p.initSyms),
+		embeds:        slices.Clone(p.embeds),
+		summary:       p.summary,
+		summaryInline: p.summaryInline,
+		pkgNames:      maps.Clone(p.pkgNames),
+		coroFrames:    cloneCoroFramesMap(p.coroFrames),
+		coroByResume:  maps.Clone(p.coroByResume),
+		derivedFacts:  cloneDerivedFactsMap(p.derivedFacts),
 	}
 }
 
