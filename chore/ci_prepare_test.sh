@@ -180,9 +180,10 @@ print(f"PASS [ci-gate]: needs={sorted(gate_needs)}")
 macos_jobs = [k for k, v in jobs.items() if "macos" in str(v.get("runs-on", "")).lower()]
 assert macos_jobs == ["macos"], f"ci.yml must use exactly one macos job to avoid runner queue starvation, got {macos_jobs}"
 mj_if = str(jobs.get("macos", {}).get("if", ""))
-assert "github.event.pull_request.draft" in mj_if and "github.event_name != 'pull_request'" in mj_if, (
-    f"macos.if must skip Draft PRs while running on ready PRs and pushes: {mj_if!r}"
+assert mj_if == "needs.prepare.outputs.run_code_ci == 'true'", (
+    f"macos.if must run by default on all code PRs and pushes without skipping Draft PRs: {mj_if!r}"
 )
+assert "draft" not in mj_if.lower(), f"macos.if must not skip Draft PRs: {mj_if!r}"
 assert int(jobs.get("macos", {}).get("timeout-minutes", 0)) >= 45, (
     f"macos timeout-minutes must be >= 45 for combined packages + curated gate, got {jobs.get('macos', {}).get('timeout-minutes')!r}"
 )
@@ -265,12 +266,23 @@ with tempfile.TemporaryDirectory() as td:
 print("PASS [linux formal audit unit tests]: pass, subtest-skip, missing-test, and failure-output verified")
 
 gate_run = str(jobs["ci-gate"]["steps"][0]["run"])
+assert "PR_DRAFT" not in str(jobs["ci-gate"]["steps"][0].get("env", {})) and "IS_DRAFT_PR" not in gate_run, (
+    "ci-gate must not exempt Draft PRs from required jobs"
+)
 gate_cases = [
-    ("draft_pr_macos_skipped_pass", 0, {
+    ("draft_pr_macos_skipped_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
         "MACOS_RESULT": "skipped",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
+    }),
+    ("draft_pr_all_success_pass", 0, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
@@ -286,7 +298,7 @@ gate_cases = [
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "failure", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped",
+        "MACOS_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
@@ -294,7 +306,7 @@ gate_cases = [
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped",
+        "MACOS_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "failure",
         "LEAN4_RESULT": "success",
     }),

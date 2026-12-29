@@ -445,6 +445,34 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(p.IsReflectVisibleTypeForPkg(pkg.PkgPath, tk))
 	}
 
+	var boxedUnexpSyms []string
+	if !sharedStd && !openWorldTypelinks && len(pkg.BoxedImpls) > 0 {
+		seenBoxedUnexp := make(map[string]struct{})
+		for _, bi := range pkg.BoxedImpls {
+			sym := bi.ConcreteMethod
+			if sym == "" {
+				continue
+			}
+			recv, mname, ok := parseDefinedMethodSym(sym)
+			if !ok || isExportedMethodKey(mname) {
+				continue
+			}
+			if mPkg := recvPkgPath(recv, pkg.PkgPath); mPkg == "" || mPkg == pkg.PkgPath {
+				continue
+			}
+			if _, dup := seenBoxedUnexp[sym]; !dup {
+				seenBoxedUnexp[sym] = struct{}{}
+				boxedUnexpSyms = append(boxedUnexpSyms, sym)
+			}
+		}
+		slices.Sort(boxedUnexpSyms)
+	}
+	writeU64(uint64(len(boxedUnexpSyms)))
+	for _, sym := range boxedUnexpSyms {
+		writeStr(sym)
+		writeBool(!p.HasFunc(sym) || p.Func(sym).Reachable())
+	}
+
 	var out [32]byte
 	h.Sum(out[:0])
 	return out

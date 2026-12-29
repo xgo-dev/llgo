@@ -220,6 +220,69 @@ func (e *emitter) internGCData(bitmap []byte) string {
 	return sym
 }
 
+func (e *emitter) isMethodReachable(m concreteMethod) bool {
+	if m.promoted != nil {
+		if m.promoted.isIface {
+			return true
+		}
+		if e.opts.MethodCallable != nil {
+			return e.opts.MethodCallable(m.promoted.targetSym)
+		}
+		if e.liveFuncs != nil && e.pkg.Func(m.promoted.targetSym).IsDefined() {
+			return e.liveFuncs[m.promoted.targetSym]
+		}
+		return true
+	}
+	if e.opts.MethodCallable != nil {
+		return e.opts.MethodCallable(m.sym)
+	}
+	if e.liveFuncs != nil && e.pkg.Func(m.sym).IsDefined() {
+		return e.liveFuncs[m.sym]
+	}
+	return true
+}
+
+func (e *emitter) filterUncommonMethods(ms []concreteMethod, keepMethods bool) []concreteMethod {
+	if !keepMethods || len(ms) == 0 {
+		return nil
+	}
+	closedDemand := e.useDemandDriven() && !e.opts.OpenWorldTypelinks
+	if !e.opts.PruneMethodTables {
+		if closedDemand && (e.opts.MethodCallable != nil || e.liveFuncs != nil) {
+			var methods []concreteMethod
+			for _, m := range ms {
+				if e.isMethodReachable(m) {
+					methods = append(methods, m)
+				}
+			}
+			return methods
+		}
+		return ms
+	}
+	if e.opts.KeepMethodMetadata {
+		// Under Level 1 (PruneMethodTables + KeepMethodMetadata), reflect
+		// only observes exported methods on concrete types (ExportedMethods)
+		// and live interface methods (Implements/assertions in LiveMethodNames).
+		var methods []concreteMethod
+		for _, m := range ms {
+			if isExportedName(m.name) || e.isLiveConcreteMethod(m) {
+				methods = append(methods, m)
+			}
+		}
+		return methods
+	}
+	if len(e.opts.LiveMethodNames) > 0 {
+		var methods []concreteMethod
+		for _, m := range ms {
+			if e.isLiveConcreteMethod(m) && (!closedDemand || e.isMethodReachable(m)) {
+				methods = append(methods, m)
+			}
+		}
+		return methods
+	}
+	return nil
+}
+
 // isTypeReflectObservable reports whether t's descriptor metadata (concrete
 // methods, PtrToThis, ArrayType.Slice) can be observed by reflect under
 // closed-world analysis.
@@ -303,41 +366,8 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	typeObservable := e.isTypeReflectObservable(t)
 	keepMethods := typeObservable || (t.Name() == "" && t.Kind() != goir.TypePointer && !e.shouldDropStructFields(t))
 	var methods []concreteMethod
-	if t.Kind() != goir.TypeInterface && keepMethods {
-		if !e.opts.PruneMethodTables {
-			if ms := e.concreteMethodsFor(t); len(ms) > 0 {
-				if e.useDemandDriven() && !e.opts.OpenWorldTypelinks && e.liveFuncs != nil {
-					for _, m := range ms {
-						if isExportedName(m.name) || e.liveFuncs[m.sym] ||
-							(m.promoted != nil && (m.promoted.isIface || e.liveFuncs[m.promoted.targetSym])) ||
-							e.isLiveConcreteMethod(m) {
-							methods = append(methods, m)
-						}
-					}
-				} else {
-					methods = ms
-				}
-			}
-		} else if e.opts.KeepMethodMetadata {
-			// Under Level 1 (PruneMethodTables + KeepMethodMetadata), reflect
-			// only observes exported methods on concrete types (ExportedMethods)
-			// and live interface methods (Implements/assertions in LiveMethodNames).
-			if ms := e.concreteMethodsFor(t); len(ms) > 0 {
-				for _, m := range ms {
-					if isExportedName(m.name) || e.isLiveConcreteMethod(m) {
-						methods = append(methods, m)
-					}
-				}
-			}
-		} else if len(e.opts.LiveMethodNames) > 0 {
-			if ms := e.concreteMethodsFor(t); len(ms) > 0 {
-				for _, m := range ms {
-					if e.isLiveConcreteMethod(m) {
-						methods = append(methods, m)
-					}
-				}
-			}
-		}
+	if t.Kind() != goir.TypeInterface {
+		methods = e.filterUncommonMethods(e.concreteMethodsFor(t), keepMethods)
 	}
 	declPkgPath := typeDeclPkgPath(t)
 	hasUncommon := len(methods) > 0 || (tflag&tflagNamed != 0 && declPkgPath != "")
