@@ -19,17 +19,18 @@ import (
 const DefaultMaxCost int32 = 80
 
 const (
-	maxInlinesPerCaller     = 64
-	maxCallerValueLimit     = 4096
-	tinyLeafMaxCost         = 20
-	maxTinyLeafInlines      = 256
-	maxTinyLeafCallerValues = 16384
-	loopDepthBonusStep      = 20
-	maxLoopDepthBonus       = 60
-	thinWrapperMaxOps       = 10
-	thinWrapperBudgetFactor = 15
-	thinWrapperMaxBudget    = 1200
-	thinWrapperMaxCallSites = 2
+	maxInlinesPerCaller      = 64
+	maxCallerValueLimit      = 4096
+	tinyLeafMaxCost          = 20
+	smallLoopHelperMaxCost   = 45
+	maxSmallInlinesPerCaller = 512
+	maxSmallCallerValueLimit = 32768
+	loopDepthBonusStep       = 20
+	maxLoopDepthBonus        = 60
+	thinWrapperMaxOps        = 10
+	thinWrapperBudgetFactor  = 15
+	thinWrapperMaxBudget     = 1200
+	thinWrapperMaxCallSites  = 2
 )
 
 // BodyReader resolves a frozen cross-package callee function body by canonical
@@ -565,6 +566,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			if round == 0 {
 				wrapperCallID, isThinWrapper = thinWrapperCallTarget(caller, liveBlks)
 			}
+			// Count repeated non-loop direct calls per callee inside caller so
+			// panic-bearing error helpers called >= 3 times (e.g. switch error
+			// arms in a validator) are not multiplied across the caller and do
+			// not bloat the caller past DefaultMaxCost for its own callers.
+			nonLoopCallCounts := countNonLoopDirectCalls(caller, dt, liveBlks, loopDepth)
 			sites := make(map[ssa.ValueID]inlineTarget)
 			estValues := caller.NumValues()
 			callerHasDefer := caller.HasFeature(goir.FeatHasDefer)
@@ -579,7 +585,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					if inlinedTotal+len(sites) >= lim.maxTinyLeafInlines || estValues >= lim.maxTinyLeafCallerValues {
 						break
 					}
-					overNormalCap := inlinedTotal+len(sites) >= lim.maxInlinesPerCaller || estValues >= lim.maxCallerValueLimit
+					overCap := inlinedTotal+len(sites) >= lim.maxInlinesPerCaller || estValues >= lim.maxCallerValueLimit
+					overCapCostLimit := lim.tinyLeafMaxCost
+					if depth > 0 {
+						overCapCostLimit = lim.smallLoopHelperMaxCost
+					}
 					if v.Op() == goir.OpCallIndirect {
 						sym, caps, matched := resolveIndirectClosureCall(caller, v)
 						if !matched {
@@ -589,8 +599,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						if !ok || crossPkg || isRuntimeHelper {
 							continue
 						}
-						if (overNormalCap && (cost > lim.tinyLeafMaxCost || callee.HasLoops() || calleeHasDefer)) ||
-							(calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid))) {
+						if overCap && (cost > overCapCostLimit || callee.HasLoops() || calleeHasDefer) {
+							continue
+						}
+						if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
 							continue
 						}
 						if !canInlineSite(caller, v, 1, callee, cost, sinfo, depth, false, calleeSuppress, false) {
@@ -621,8 +633,13 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					if !ok {
 						continue
 					}
-					if (overNormalCap && (cost > lim.tinyLeafMaxCost || callee.HasLoops() || calleeHasDefer)) ||
-						(calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid))) {
+					if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
+						continue
+					}
+					if overCap && (cost > overCapCostLimit || callee.HasLoops() || calleeHasDefer) {
+						continue
+					}
+					if depth == 0 && !isThinWrapper && nonLoopCallCounts[callee.Sym()] >= 3 && calleeHasExplicitPanic(callee) {
 						continue
 					}
 					if isRuntimeHelper && cost > lim.runtimeHelperMaxCost {

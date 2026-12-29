@@ -66,6 +66,22 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan, opts 
 	if !opts.OptimizeSize && plan.deferUnwindSym != "" && totalInsts < singleBodyDeferMinInsts {
 		return false
 	}
+	// Keep -O2 functions with a suspend-free entry-to-BlockRet fast path on
+	// dual-body lowering (bounded by site count and post-suspend size) so hot
+	// fast paths (e.g., switch dispatchers with cold I/O cases or error-only
+	// suspend branches) avoid entry tls.suspFrame dispatch, merge Phis, and
+	// entry GC shadow frames while cold $resume bodies stay Cold+MinSize.
+	if !opts.OptimizeSize && len(plan.sites) <= 64 && hasSuspendFreeFastPath(fn, plan) {
+		rpo := plan.dt.RPO()
+		reachable := make([]bool, fn.NumBlocks())
+		for _, bid := range rpo {
+			reachable[bid] = true
+		}
+		postBlocks := computePostSuspendBlocks(fn, plan.sites, reachable)
+		if countPostSuspendInsts(fn, plan.sites, plan.sitesByBlock, postBlocks) <= 2048 {
+			return false
+		}
+	}
 	if plan.layout.HasLoopSuspend() {
 		if opts.OptimizeSize {
 			// Under -Os/-Oz, keep only tiny hot loop-suspending functions on
@@ -73,10 +89,11 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan, opts 
 			// single-body so their bodies are not duplicated into $resume clones.
 			return totalInsts > singleBodyMaxHotLoopInsts || len(plan.sites) > singleBodyMaxHotLoopSites
 		}
-		// Keep loop-suspending functions (up to 20 sites) on dual-body lowering
-		// so hot loop CFGs stay 100% reducible for LLVM loop optimizations and
-		// register allocation; their cold $resume bodies use Cold+MinSize.
-		return len(plan.sites) > 20
+		// Keep loop-suspending functions (up to 128 sites) on dual-body lowering
+		// so hot interpreter/dispatch loops stay 100% reducible for LLVM loop
+		// optimizations and register allocation; their cold $resume bodies use
+		// Cold+MinSize.
+		return len(plan.sites) > 128
 	}
 	if opts.OptimizeSize {
 		// Under -Os/-Oz, route all eligible acyclic coroutines to single-body
@@ -87,6 +104,31 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan, opts 
 		return totalInsts >= singleBodyMultiSiteMinInsts
 	}
 	return totalInsts >= singleBodyMinInsts
+}
+
+func hasSuspendFreeFastPath(fn goir.Func, plan *funcPlan) bool {
+	if fn.NumBlocks() == 0 || len(plan.sitesByBlock[0]) > 0 {
+		return false
+	}
+	vis := make([]bool, fn.NumBlocks())
+	vis[0] = true
+	queue := []ssa.BlockID{0}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		b := fn.Block(cur)
+		if b.Kind() == goir.BlockRet {
+			return true
+		}
+		for si := range b.NumSuccs() {
+			succ := b.Succ(si)
+			if int(succ) >= len(vis) || vis[succ] || len(plan.sitesByBlock[succ]) > 0 {
+				continue
+			}
+			vis[succ] = true
+			queue = append(queue, succ)
+		}
+	}
+	return false
 }
 
 func countReachableNonPlumbingInsts(fn goir.Func, rpo []ssa.BlockID) int {

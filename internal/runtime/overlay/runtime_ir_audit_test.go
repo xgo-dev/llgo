@@ -154,6 +154,9 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 		"runtime.gcPush":            true, "runtime.gcPush1": true, "runtime.gcPush2": true,
 		"runtime.gcPush3": true, "runtime.gcPush4": true, "runtime.gcPushN": true,
 		"runtime.gcPop": true, "runtime.checkNil": true,
+		"__llgo.inline.gcPush": true, "__llgo.inline.gcPush1": true, "__llgo.inline.gcPush2": true,
+		"__llgo.inline.gcPush3": true, "__llgo.inline.gcPush4": true, "__llgo.inline.gcPushN": true,
+		"__llgo.inline.gcPop": true,
 		"runtime.checkBounds": true,
 	}
 	forbiddenNoWB := map[string]bool{
@@ -161,6 +164,8 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 		"runtime.gcWriteBarrierRange":       true,
 		"__llgo.inline.gcWriteBarrier":      true,
 		"__llgo.inline.gcWriteBarrierRange": true,
+		"__llgo.pm.gcWriteBarrier":          true,
+		"__llgo.pm.gcWriteBarrierRange":     true,
 	}
 	for _, fn := range cgu.Funcs {
 		if fn == nil || fn.NumBlocks() == 0 || allocatorEntrypoints[fn.Spec.Sym] {
@@ -418,6 +423,7 @@ func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
 		"runtime.gcSTWPark": true, "runtime.rtExitIdleM": true,
 		"runtime.rtStepG": true, "runtime.rtTimersPoll": true,
 		"runtime.rtWorkerParkExit": true, "runtime.rtWakeP": true, "runtime.rtWakeMainM": true,
+		"runtime.rtWorkerNetpollBlock": true,
 	}
 	specs := []struct {
 		sym       string
@@ -431,6 +437,7 @@ func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
 		{sym: "runtime.rtTimersPoll"},
 		{sym: "runtime.rtWakeMainM"},
 		{sym: "runtime.rtWakeDirectParkedG"},
+		{sym: "runtime.rtWorkerNetpollBlock"},
 		{sym: "runtime.rtWorkerLoop", watchCall: map[string]bool{"runtime.rtNotifyMainIfAllIdle": true}},
 		{sym: "runtime.rtTimerNotifySched", seedEntry: "caller:rtTimerLock.unlock"},
 	}
@@ -488,7 +495,14 @@ func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
 						}
 					}
 				case lir.OpAtomicLoad:
-					if pending != "" && lir.AtomicOrdering(v.AuxInt) == lir.OrderAcquire && v.NumArgs() > 0 {
+					if lir.AtomicOrdering(v.AuxInt) == lir.OrderSeqCst {
+						// On ARMv8.3-A RCsc, [STLR]; po; [LDAR]; po; [M] is
+						// transitively ordered-before (bob+), so an intervening
+						// SeqCst load (LDAR) closes any pending SeqCst store
+						// before subsequent Acquire (LDAPR) loads or calls.
+						pending = ""
+						casFlag = ssa.NoValue
+					} else if pending != "" && lir.AtomicOrdering(v.AuxInt) == lir.OrderAcquire && v.NumArgs() > 0 {
 						loadTag := ptrCoordTag(fn, v.ArgID(0))
 						if loadTag != "" && (loadTag != pending || loadTag == "runtime.gMainM") {
 							msg := fmt.Sprintf("[Gate 6] %s: %s Acquire load (%s) after SeqCst store (%s) without SeqCst load or fence",

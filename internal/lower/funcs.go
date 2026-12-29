@@ -350,7 +350,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		// causes a downstream package to reference, while still deduplicating across TUs.
 		spec.Linkage = lir.LinkWeakODR
 	}
-	applyResumeFuncAttrs(pl.pkg, fn, &spec)
+	applyResumeFuncAttrs(pl.pkg, fn, &spec, pl.opts.OptimizeSize)
 	applyRecoverDeferFuncAttrs(fn, &spec, pl.mayRecover)
 	if pl.opts.Target.IsWasm() {
 		if fn.IsDefined() && fn.WasmExportName() != "" {

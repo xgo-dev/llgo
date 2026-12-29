@@ -22,16 +22,16 @@ const (
 	coffImageSymDebug     uint16 = 0xfffe
 )
 
-func coffAbsPtrReloc(machine uint16) (relType uint16, ptrSize int, ok bool) {
+func coffPCRel32Reloc(machine uint16) (relType uint16, ok bool) {
 	switch machine {
 	case pe.IMAGE_FILE_MACHINE_AMD64:
-		return 1, 8, true
+		return 4, true // IMAGE_REL_AMD64_REL32
 	case pe.IMAGE_FILE_MACHINE_ARM64:
-		return 14, 8, true
+		return 17, true // IMAGE_REL_ARM64_REL32
 	case pe.IMAGE_FILE_MACHINE_I386:
-		return 6, 4, true
+		return 20, true // IMAGE_REL_I386_REL32
 	default:
-		return 0, 0, false
+		return 0, false
 	}
 }
 
@@ -52,7 +52,7 @@ func PatchCOFF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, err
 	if err := binary.Read(bytes.NewReader(rawObj[:20]), le, &fhdr); err != nil {
 		return nil, err
 	}
-	absRelType, ptrSize, ok := coffAbsPtrReloc(fhdr.Machine)
+	rel32Type, ok := coffPCRel32Reloc(fhdr.Machine)
 	if !ok {
 		return nil, fmt.Errorf("objpcln: unsupported COFF machine %#x", fhdr.Machine)
 	}
@@ -213,12 +213,6 @@ func PatchCOFF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, err
 		}
 	}
 
-	ptrAlignFlag := uint32(coffScnAlign8Bytes)
-	if ptrSize == 4 {
-		ptrAlignFlag = coffScnAlign4Bytes
-	}
-	entSize := ptrSize*2 + 8
-
 	emitCOFFGroup := func(group []*FuncRecord, assocTarget int16) {
 		if len(group) == 0 {
 			return
@@ -288,27 +282,26 @@ func PatchCOFF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, err
 		})
 		rdataSymIdx := appendSecSym(rdataName, rdataSecNum, uint32(payBuf.Len()), 0, assocTarget)
 
-		tabData := make([]byte, len(group)*entSize)
+		// COFF REL32 computes (Target + addend) - (P + 4); storing +4 yields
+		// Target - P so every platform uses the exact same slotAddr + rel32 rule
+		// with zero PE .reloc base relocations.
+		tabData := make([]byte, len(group)*EmbeddedEntrySize)
 		var relBuf bytes.Buffer
 		for i, f := range group {
-			entOff := i * entSize
-			if ptrSize == 8 {
-				le.PutUint64(tabData[entOff+8:entOff+16], payOffs[i])
-			} else {
-				le.PutUint32(tabData[entOff+4:entOff+8], uint32(payOffs[i]))
-			}
-			le.PutUint32(tabData[entOff+ptrSize*2:entOff+ptrSize*2+4], f.FnSize)
-			le.PutUint32(tabData[entOff+ptrSize*2+4:entOff+ptrSize*2+8], batch.Payloads[i].Flags)
+			entOff := i * EmbeddedEntrySize
+			le.PutUint32(tabData[entOff+0:entOff+4], 4)
+			le.PutUint32(tabData[entOff+4:entOff+8], uint32(payOffs[i]+4))
+			le.PutUint32(tabData[entOff+8:entOff+12], PackEmbeddedSizeFlags(f.FnSize, batch.Payloads[i].Flags))
 
 			_ = binary.Write(&relBuf, le, pe.Reloc{
 				VirtualAddress:   uint32(entOff),
 				SymbolTableIndex: f.SymIdx,
-				Type:             absRelType,
+				Type:             rel32Type,
 			})
 			_ = binary.Write(&relBuf, le, pe.Reloc{
-				VirtualAddress:   uint32(entOff + ptrSize),
+				VirtualAddress:   uint32(entOff + 4),
 				SymbolTableIndex: rdataSymIdx,
-				Type:             absRelType,
+				Type:             rel32Type,
 			})
 		}
 		pclnName := encodeSecName(".llgo_pcln$m")
@@ -319,7 +312,7 @@ func PatchCOFF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, err
 				Name:                pclnName,
 				SizeOfRawData:       uint32(len(tabData)),
 				NumberOfRelocations: nRel,
-				Characteristics:     coffScnCntInitData | coffScnMemRead | ptrAlignFlag | comdatFlag,
+				Characteristics:     coffScnCntInitData | coffScnMemRead | coffScnAlign4Bytes | comdatFlag,
 			},
 			data:   tabData,
 			relocs: relBuf.Bytes(),

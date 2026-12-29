@@ -373,7 +373,7 @@ func Apply(
 	var edgeSlotSyncs [][]slotSyncOp
 	if needSlots {
 		slotInStates, dynNSlotsIn, edgeSlotSyncs = computeShadowSlotsWithColdSyncs(
-			cgu, preFn, rpo, reachable, sp.regionOf, sp.regions, &in, plan, physSlots, logicalBaseSlot, getExtractPaths, dynamicNSlots,
+			cgu, preFn, dt, rpo, reachable, sp.regionOf, sp.regions, &in, plan, physSlots, logicalBaseSlot, getExtractPaths, dynamicNSlots,
 		)
 	}
 	var rangePlan *rangeLivenessPlan

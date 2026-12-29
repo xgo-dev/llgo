@@ -39,6 +39,7 @@ type inlinePolicyLimits struct {
 	maxInlinesPerCaller     int
 	maxCallerValueLimit     int
 	tinyLeafMaxCost         int32
+	smallLoopHelperMaxCost  int32
 	maxTinyLeafInlines      int
 	maxTinyLeafCallerValues int
 	loopDepthBonusStep      int32
@@ -66,6 +67,7 @@ func resolveInlineLimits(opts Options) inlinePolicyLimits {
 			maxInlinesPerCaller:     sizeMaxInlinesPerCaller,
 			maxCallerValueLimit:     sizeMaxCallerValueLimit,
 			tinyLeafMaxCost:         sizeTinyLeafMaxCost,
+			smallLoopHelperMaxCost:  sizeTinyLeafMaxCost,
 			maxTinyLeafInlines:      sizeMaxTinyLeafInlines,
 			maxTinyLeafCallerValues: sizeMaxTinyLeafCallerValues,
 			loopDepthBonusStep:      0,
@@ -91,8 +93,9 @@ func resolveInlineLimits(opts Options) inlinePolicyLimits {
 		maxInlinesPerCaller:     maxInlinesPerCaller,
 		maxCallerValueLimit:     maxCallerValueLimit,
 		tinyLeafMaxCost:         tinyLeafMaxCost,
-		maxTinyLeafInlines:      maxTinyLeafInlines,
-		maxTinyLeafCallerValues: maxTinyLeafCallerValues,
+		smallLoopHelperMaxCost:  smallLoopHelperMaxCost,
+		maxTinyLeafInlines:      maxSmallInlinesPerCaller,
+		maxTinyLeafCallerValues: maxSmallCallerValueLimit,
 		loopDepthBonusStep:      loopDepthBonusStep,
 		maxLoopDepthBonus:       maxLoopDepthBonus,
 		thinWrapperBudgetFactor: thinWrapperBudgetFactor,
@@ -314,45 +317,6 @@ func sizeInlineSiteBudget(
 		return min(baseBudget, sizeSharedMaxCost)
 	}
 	return baseBudget
-}
-
-// funcHasWriteBarrierOp reports whether fn contains any operation whose LIR
-// lowering depends on the enclosing function's //go:nowritebarrier* policy.
-func funcHasWriteBarrierOp(fn goir.Func) bool {
-	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		for vi := range b.NumValues() {
-			v := fn.Value(b.ValueID(vi))
-			switch v.Op() {
-			case goir.OpStore:
-				if v.NumArgs() >= 2 && v.Arg(1).Type().HasPointers() {
-					return true
-				}
-			case goir.OpSliceAppend, goir.OpSliceCopy:
-				if v.NumArgs() >= 1 {
-					if st := v.Arg(0).Type(); st.Kind() == goir.TypeSlice && st.Elem().HasPointers() {
-						return true
-					}
-				}
-			case goir.OpMemZero:
-				if v.NumArgs() >= 1 {
-					st := v.Arg(0).Type()
-					if (st.Kind() == goir.TypeSlice || st.Kind() == goir.TypePointer) && st.Elem().HasPointers() {
-						return true
-					}
-				}
-			case goir.OpDeferPush, goir.OpMapAssign, goir.OpMakeClosure, goir.OpMakeIface:
-				return true
-			case goir.OpCall:
-				switch v.SymName() {
-				case "runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange",
-					"runtime.rtMemclrHasPointers", "runtime.rtAtomicStorePtrWB", "runtime.rtAtomicStoreRelaxedPtrWB":
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 var _ = ssa.NoValue

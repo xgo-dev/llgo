@@ -6,6 +6,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -33,6 +34,35 @@ func applyEmbeddedFuncSpec(spec *lir.FuncSpec, fn goir.Func, tgt *target.Spec) {
 		spec.Linkage = lir.LinkWeak
 		spec.Vis = lir.VisDefault
 		spec.Attr |= lir.AttrNoInline
+	}
+}
+
+// applyDisableOptAndInlineAttrs propagates per-package -gcflags=-N/-l through LLVM/LTO.
+func applyDisableOptAndInlineAttrs(cgu *lir.CGU, disableOpt, disableInline bool) {
+	if cgu == nil || (!disableOpt && !disableInline) {
+		return
+	}
+	for _, fn := range cgu.Funcs {
+		if fn == nil || fn.NumBlocks() == 0 || fn.Spec.Linkage == lir.LinkAvailableExternally {
+			continue
+		}
+		if disableOpt {
+			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint | lir.AttrOptSize | lir.AttrMinSize)) |
+				lir.AttrOptNone | lir.AttrNoInline
+		}
+		if disableInline {
+			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint)) | lir.AttrNoInline
+			for bi := range fn.NumBlocks() {
+				b := fn.Block(ssa.BlockID(bi))
+				for vi := range b.NumValues() {
+					v := fn.Value(b.ValueID(vi))
+					if (v.Op == lir.OpCall || v.Op == lir.OpCallIndirect) &&
+						!strings.HasPrefix(v.AuxSym, "llvm.") {
+						v.AddFlags(lir.FlagNoInline)
+					}
+				}
+			}
+		}
 	}
 }
 

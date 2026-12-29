@@ -17,7 +17,7 @@ func isCoroResumeUnwindFunc(_ *goir.Package, fn goir.Func) bool { return fn.IsCo
 
 // applyResumeFuncAttrs configures linkage, visibility, and cold/size attrs
 // for init functions, synthesized coro helpers, and cold normal functions.
-func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
+func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec, optimizeSize bool) {
 	sym := fn.Sym()
 	if fn.IsDefined() && rtcontract.HasAttr(sym, rtcontract.AttrStackRealign) {
 		spec.Attr |= lir.AttrStackRealign
@@ -64,12 +64,22 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		if meta.IsSingleBody {
 			spec.Attr |= lir.AttrWrapper
 		}
-		if !meta.HasLoopSuspend || meta.NumSites >= 3 || fn.IsNoInline() ||
-			(pkg.PkgPath() != "main" && !pkg.Policy().IsRuntimePkg() && fn.NumBlocks() >= 10) {
-			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
+		coldResume := !meta.HasLoopSuspend || fn.IsNoInline() || meta.ResumeCold
+		if optimizeSize {
+			coldResume = coldResume || meta.NumSites >= 3 ||
+				(pkg.PkgPath() != "main" && !pkg.Policy().IsRuntimePkg() && fn.NumBlocks() >= 10)
+		}
+		if coldResume {
+			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
+			if optimizeSize {
+				spec.Attr |= lir.AttrMinSize
+			}
 		}
 	} else if fn.IsNoInline() {
-		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
+		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
+		if optimizeSize {
+			spec.Attr |= lir.AttrMinSize
+		}
 	}
 }
 
@@ -714,33 +724,4 @@ func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta
 		}
 	}
 	fn.Spec.Attr |= lir.AttrNoUnwind
-}
-
-// applyDisableOptAndInlineAttrs propagates per-package -gcflags=-N/-l through LLVM/LTO.
-func applyDisableOptAndInlineAttrs(cgu *lir.CGU, disableOpt, disableInline bool) {
-	if cgu == nil || (!disableOpt && !disableInline) {
-		return
-	}
-	for _, fn := range cgu.Funcs {
-		if fn == nil || fn.NumBlocks() == 0 || fn.Spec.Linkage == lir.LinkAvailableExternally {
-			continue
-		}
-		if disableOpt {
-			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint | lir.AttrOptSize | lir.AttrMinSize)) |
-				lir.AttrOptNone | lir.AttrNoInline
-		}
-		if disableInline {
-			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint)) | lir.AttrNoInline
-			for bi := range fn.NumBlocks() {
-				b := fn.Block(ssa.BlockID(bi))
-				for vi := range b.NumValues() {
-					v := fn.Value(b.ValueID(vi))
-					if (v.Op == lir.OpCall || v.Op == lir.OpCallIndirect) &&
-						!strings.HasPrefix(v.AuxSym, "llvm.") {
-						v.AddFlags(lir.FlagNoInline)
-					}
-				}
-			}
-		}
-	}
 }

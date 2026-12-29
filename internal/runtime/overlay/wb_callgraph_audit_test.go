@@ -26,6 +26,8 @@ func TestRuntimeWriteBarrierCallGraphAudit(t *testing.T) {
 			sym == "runtime.gcWriteBarrierRange" ||
 			sym == "__llgo.inline.gcWriteBarrier" ||
 			sym == "__llgo.inline.gcWriteBarrierRange" ||
+			sym == "__llgo.pm.gcWriteBarrier" ||
+			sym == "__llgo.pm.gcWriteBarrierRange" ||
 			sym == "runtime.rtAtomicStorePtrWB" ||
 			sym == "runtime.rtAtomicStoreRelaxedPtrWB" ||
 			sym == "runtime.rtMemclrHasPointers"
