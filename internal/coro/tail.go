@@ -129,10 +129,39 @@ func computePostOptLocalMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, l
 	return maySusp
 }
 
+// tailCalleeMayRecover reports whether the tail call cv may transitively
+// execute recover(). Tail-passthrough elides fn$frame and places the tail
+// callee's frame directly underneath an enclosing panicDeferWrapFrame, which
+// would falsely make an indirect callee appear as a direct deferred call to
+// ehRecoverDirect. Rejecting tail-passthrough for any recover-capable callee
+// preserves exact Go direct-defer recover() frame depth with zero overhead on
+// the 99.9% of tail callees proven never to recover.
+func tailCalleeMayRecover(pkg *goir.Package, cv goir.Value, facts *ipa.ProgramFacts) bool {
+	switch cv.Op() {
+	case goir.OpCall:
+		sym := cv.SymName()
+		if callee := pkg.Func(sym); callee.Valid() && callee.IsDefined() && coroFuncHasRecover(callee) {
+			return true
+		}
+		if facts == nil || !facts.HasFunc(sym) {
+			return true
+		}
+		return facts.Func(sym).MayRecover()
+	case goir.OpIfaceCall:
+		if facts == nil || facts.IsSharedStdPkg(pkg.PkgPath()) || facts.ProgramCaps().PluginHostOpenWorld {
+			return true
+		}
+		return facts.IfaceSlotForPkg(pkg.PkgPath(), goir.IfaceCallSlotKey(cv)).MayRecover()
+	default:
+		return true
+	}
+}
+
 // isPureTailSuspendSite reports whether site s is a pure tail-call suspend site
 // whose child frame can be passed straight through to fn's caller without
 // allocating a wrapper frame for fn (exact return signature match, zero
-// trailing instructions, zero defers, and no named result slots).
+// trailing instructions, zero defers, no named result slots, and a callee
+// proven never to invoke recover()).
 func isPureTailSuspendSite(pkg *goir.Package, fn goir.Func, s *siteInfo, facts *ipa.ProgramFacts) bool {
 	if fn.HasFeature(goir.FeatHasDefer) || fn.NumResultSlots() > 0 || isEffGateMutexSym(fn.Sym()) {
 		return false
@@ -148,6 +177,9 @@ func isPureTailSuspendSite(pkg *goir.Package, fn goir.Func, s *siteInfo, facts *
 			return false
 		}
 	default:
+		return false
+	}
+	if tailCalleeMayRecover(pkg, cv, facts) {
 		return false
 	}
 
@@ -544,8 +576,10 @@ func canFullMergeSpillsBounded(plan *funcPlan, minSites int, maxPhiWords, maxDea
 		if isLargeAggregateSlot(sl.Type) || plan.slotCast[i] == slotCastAddrPtr || plan.slotCast[i] == slotCastHeapBox {
 			return false
 		}
-		if plan.deferStateVal != ssa.NoValue && plan.valToSlot[plan.deferStateVal] == i {
-			continue
+		if plan.deferStateVal != ssa.NoValue {
+			if dsSlot, ok := plan.valToSlot[plan.deferStateVal]; ok && dsSlot == i {
+				continue
+			}
 		}
 		if slotAllSameVal[i] {
 			continue

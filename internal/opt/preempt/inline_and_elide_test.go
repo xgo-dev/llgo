@@ -188,8 +188,8 @@ func TestPreemptDeadAndElidedLoopsSkipCoroSplit(t *testing.T) {
 		if got := countPreemptChecks(work.Func(sym)); got != 0 {
 			t.Fatalf("%s: expected 0 polls, got %d", sym, got)
 		}
-		if work.Func(sym + "$resume").Valid() {
-			t.Fatalf("%s must not be coroutine-split into %s$resume", sym, sym)
+		if work.Func(sym+"$resume").Valid() || work.Func(sym+"$sb$resume").Valid() {
+			t.Fatalf("%s must not be coroutine-split into %s$resume/$sb$resume", sym, sym)
 		}
 	}
 }

@@ -356,7 +356,7 @@ func (k BlockKind) String() string {
 	}
 }
 
-type FuncPolicy uint16
+type FuncPolicy uint32
 
 const (
 	PolicyNoInline FuncPolicy = 1 << iota
@@ -373,6 +373,9 @@ const (
 	PolicyNoInterface        // //go:nointerface (omitted from runtime RTTI method tables and itabs)
 	PolicyNoWriteBarrierRec  // //go:nowritebarrierrec (prohibits write barriers transitively across calls)
 	PolicyYesWriteBarrierRec // //go:yeswritebarrierrec (explicit stop boundary for nowritebarrierrec callgraph)
+	PolicyWrapper            // Compiler-synthesized transparent EH wrapper (defer/mval/expr/promoted/single-body resume)
+	PolicyCoroResume         // Stage 5 synthesized coroutine $resume / $sb$resume companion
+	PolicyCoroResumeUnwind   // Stage 5 synthesized coroutine $resumeUnwind companion
 )
 
 // IsLinkOnce reports whether f should be emitted with LinkOnceODR linkage so

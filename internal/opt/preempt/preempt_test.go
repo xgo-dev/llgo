@@ -164,8 +164,8 @@ func TestPreemptPureLoopAndFullLowerPipeline(t *testing.T) {
 	if err := wFinite.VerifyAndFreeze(); err != nil {
 		t.Fatalf("post-coro VerifyAndFreeze(finite): %v", err)
 	}
-	if wFinite.Func("example.com/compute.Sum$resume").Valid() {
-		t.Fatal("finite counted loop Sum must not synthesize Sum$resume")
+	if wFinite.Func("example.com/compute.Sum$resume").Valid() || wFinite.Func("example.com/compute.Sum$sb$resume").Valid() {
+		t.Fatal("finite counted loop Sum must not synthesize Sum$resume/$sb$resume")
 	}
 
 	// 2. External spin-wait loop (`for *flag == 0 {}`) requires MaySuspend == true,
@@ -221,8 +221,8 @@ func TestPreemptPureLoopAndFullLowerPipeline(t *testing.T) {
 	if err := work2.VerifyAndFreeze(); err != nil {
 		t.Fatalf("post-coro VerifyAndFreeze: %v", err)
 	}
-	if !work2.Func("example.com/compute.Spin$resume").Valid() {
-		t.Fatal("expected coro lowering to synthesize Spin$resume")
+	if !work2.Func("example.com/compute.Spin$resume").Valid() && !work2.Func("example.com/compute.Spin$sb$resume").Valid() {
+		t.Fatal("expected coro lowering to synthesize Spin$resume/$sb$resume")
 	}
 	spec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {

@@ -3,6 +3,7 @@ package toolcompile
 import (
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/token"
 	gotypes "go/types"
 	"path"
@@ -10,32 +11,46 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
-	"github.com/xgo-dev/llgo/target"
 )
 
-const (
-	goMaxChanElemBytes = 1 << 16 // Go runtime channel element limit (64 KiB)
-)
+// stdRuntimePkgs matches Go cmd/internal/objabi.LookupPkgSpecial(pkg).Runtime
+// (plus Go 1.22-1.26 runtime/internal/* and internal/runtime/syscall paths)
+// so -std -p <pkg> enables runtime-only pragmas for the exact standard runtime
+// package set.
+var stdRuntimePkgs = map[string]bool{
+	"runtime":                          true,
+	"internal/runtime/atomic":          true,
+	"internal/runtime/cgroup":          true,
+	"internal/runtime/exithook":        true,
+	"internal/runtime/gc":              true,
+	"internal/runtime/gc/scan":         true,
+	"internal/runtime/maps":            true,
+	"internal/runtime/math":            true,
+	"internal/runtime/sys":             true,
+	"internal/runtime/syscall":         true,
+	"internal/runtime/syscall/linux":   true,
+	"internal/runtime/syscall/windows": true,
+	"runtime/internal/atomic":          true,
+	"runtime/internal/math":            true,
+	"runtime/internal/sys":             true,
+	"runtime/internal/syscall":         true,
+	"internal/abi":                     true,
+	"internal/bytealg":                 true,
+	"internal/byteorder":               true,
+	"internal/chacha8rand":             true,
+	"internal/coverage/rtcov":          true,
+	"internal/cpu":                     true,
+	"internal/goarch":                  true,
+	"internal/godebugs":                true,
+	"internal/goexperiment":            true,
+	"internal/goos":                    true,
+	"internal/profilerecord":           true,
+	"internal/strconv":                 true,
+	"internal/stringslite":             true,
+}
 
-// archMaxWidth returns Go cmd/compile's MaxWidth for spec's target architecture:
-//   - mips / mipsle: (1 << 31) - 1
-//   - other 32-bit non-wasm targets (386, arm, ...): (1 << 32) - 1
-//   - 64-bit targets and wasm: 1 << 50
-func archMaxWidth(spec *target.Spec) int64 {
-	if spec != nil {
-		switch spec.GOARCH {
-		case "mips", "mipsle":
-			return (1 << 31) - 1
-		case "386", "arm":
-			return (1 << 32) - 1
-		case "wasm", "amd64", "arm64", "loong64", "mips64", "mips64le", "ppc64", "ppc64le", "riscv64", "s390x":
-			return 1 << 50
-		}
-		if spec.PtrSize() > 0 && spec.PtrSize() <= 4 {
-			return (1 << 32) - 1
-		}
-	}
-	return 1 << 50
+func isStdRuntimePkg(pkgPath string) bool {
+	return stdRuntimePkgs[pkgPath]
 }
 
 // checkImportPaths validates -nolocalimports, absolute import paths, and
@@ -84,19 +99,32 @@ func checkImportPaths(fset *token.FileSet, files []*ast.File, noLocalImports boo
 }
 
 // checkCompileDirectives enforces Go cmd/compile directive constraints beyond
-// go/types (//go:embed version & import "embed", //go:noescape on bodyless
-// funcs only, and //go:uintptrkeepalive requiring //go:nosplit on bodied funcs
-// not marked //go:uintptrescapes).
+// go/types: misplaced compiler directives, runtime-only pragmas, //go:embed
+// version & import "embed", //go:noescape on bodyless funcs only, and
+// //go:uintptrkeepalive requiring //go:nosplit on bodied funcs not marked
+// //go:uintptrescapes.
 func checkCompileDirectives(
 	fset *token.FileSet,
 	files []*ast.File,
+	fileSrcs [][]byte,
 	dirs []*directive.FileDirectives,
 	lang string,
+	scope directive.PackageScope,
+	fieldtrack bool,
 ) []Diagnostic {
 	var diags []Diagnostic
 	embedTooOld := langBefore(lang, 16)
 
 	for i, af := range files {
+		if af == nil {
+			continue
+		}
+		var src []byte
+		if i < len(fileSrcs) {
+			src = fileSrcs[i]
+		}
+		diags = append(diags, checkFileGoPragmaPlacement(fset, af, src, scope, fieldtrack)...)
+
 		var fd *directive.FileDirectives
 		if i < len(dirs) {
 			fd = dirs[i]
@@ -165,34 +193,19 @@ func checkCompileDirectives(
 	return diags
 }
 
-type typeSizeOutcome struct {
-	size int64
-	ok   bool
-}
-
-// checkCompileTypeLimits enforces Go compile-time channel element size (< 64 KiB)
-// and architecture-specific MaxWidth array/type bounds across declarations and
-// channel/array expressions.
-func checkCompileTypeLimits(
+func checkFileGoPragmaPlacement(
 	fset *token.FileSet,
-	files []*ast.File,
-	info *gotypes.Info,
-	sizes gotypes.Sizes,
-	spec *target.Spec,
+	af *ast.File,
+	src []byte,
+	scope directive.PackageScope,
+	fieldtrack bool,
 ) []Diagnostic {
-	if info == nil || sizes == nil {
+	if fset == nil || af == nil {
 		return nil
 	}
-	maxWidth := archMaxWidth(spec)
-	memo := make(map[gotypes.Type]typeSizeOutcome)
-
+	tf := fset.File(af.Pos())
 	var diags []Diagnostic
-	reported := make(map[token.Pos]bool)
 	emit := func(pos token.Pos, msg string) {
-		if !pos.IsValid() || reported[pos] {
-			return
-		}
-		reported[pos] = true
 		p := fset.Position(pos)
 		diags = append(diags, Diagnostic{
 			File:    p.Filename,
@@ -202,106 +215,51 @@ func checkCompileTypeLimits(
 		})
 	}
 
-	checkType := func(pos token.Pos, t gotypes.Type) {
-		if t == nil {
-			return
+	for _, cg := range af.Comments {
+		for _, c := range cg.List {
+			name, ok := directive.ParseGoCommentDirective(c.Text)
+			if !ok {
+				continue
+			}
+			if name == "build" {
+				if c.Pos() > af.Package {
+					emit(c.Pos(), "misplaced compiler directive")
+				}
+				continue
+			}
+			if !directive.IsGoFuncPragma(name, fieldtrack) {
+				continue
+			}
+			// Must be on a line by itself (only leading whitespace).
+			if tf != nil && len(src) > 0 && !isBlankBeforeOnLine(src, tf.Offset(c.Pos())) {
+				emit(c.Pos(), "misplaced compiler directive")
+				continue
+			}
+			// Must appear after package clause, outside any declaration body,
+			// and precede a top-level function declaration.
+			if c.Pos() < af.Package || !precedesTopLevelFunc(af, c.Pos()) {
+				emit(c.Pos(), "misplaced compiler directive")
+				continue
+			}
+			if directive.IsRuntimeOnlyGoPragma(name) && scope != directive.ScopeRuntime {
+				emit(c.Pos(), fmt.Sprintf("//go:%s only allowed in runtime", name))
+			}
 		}
-		switch u := gotypes.Unalias(t).Underlying().(type) {
-		case *gotypes.Chan:
-			res := memoTypeSize(sizes, u.Elem(), maxWidth, memo)
-			if !res.ok || res.size >= goMaxChanElemBytes {
-				emit(pos, "channel element type too large")
-			}
-		case *gotypes.Array:
-			if res := memoTypeSize(sizes, u, maxWidth, memo); !res.ok {
-				emit(pos, "type larger than address space")
-			}
-		}
-	}
-
-	for _, af := range files {
-		ast.Inspect(af, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.ValueSpec:
-				for _, name := range x.Names {
-					if obj := info.Defs[name]; obj != nil {
-						checkType(x.Pos(), obj.Type())
-					}
-				}
-			case *ast.TypeSpec:
-				if obj := info.Defs[x.Name]; obj != nil {
-					checkType(x.Pos(), obj.Type())
-				}
-			case *ast.ChanType:
-				if tv, ok := info.Types[x]; ok && tv.Type != nil {
-					checkType(x.Pos(), tv.Type)
-				}
-			case *ast.ArrayType:
-				if x.Len != nil {
-					if tv, ok := info.Types[x]; ok && tv.Type != nil {
-						checkType(x.Pos(), tv.Type)
-					}
-				}
-			}
-			return true
-		})
 	}
 	return diags
 }
 
-// memoTypeSize computes t's byte width using sizes.Sizeof directly (which is
-// memoized and overflow-checked by *types.targetSizes) with a memoized
-// fallback for overflow/boundary verification matching gc's MaxWidth arithmetic.
-func memoTypeSize(
-	sizes gotypes.Sizes,
-	t gotypes.Type,
-	maxWidth int64,
-	memo map[gotypes.Type]typeSizeOutcome,
-) typeSizeOutcome {
-	if t == nil {
-		return typeSizeOutcome{size: 0, ok: true}
-	}
-	if cached, ok := memo[t]; ok {
-		return cached
-	}
-	// Mark in-progress to guard against pathological cyclic inputs.
-	memo[t] = typeSizeOutcome{size: 0, ok: true}
-
-	sz := sizes.Sizeof(t)
-	if sz < 0 {
-		out := typeSizeOutcome{size: -1, ok: false}
-		memo[t] = out
-		return out
-	}
-
-	switch u := gotypes.Unalias(t).Underlying().(type) {
-	case *gotypes.Array:
-		n := u.Len()
-		if n <= 0 {
-			out := typeSizeOutcome{size: 0, ok: true}
-			memo[t] = out
-			return out
+func precedesTopLevelFunc(af *ast.File, pos token.Pos) bool {
+	for _, decl := range af.Decls {
+		if pos >= decl.Pos() && pos <= decl.End() {
+			return false
 		}
-		elemRes := memoTypeSize(sizes, u.Elem(), maxWidth, memo)
-		if !elemRes.ok {
-			out := typeSizeOutcome{size: -1, ok: false}
-			memo[t] = out
-			return out
+		if decl.Pos() > pos {
+			_, isFunc := decl.(*ast.FuncDecl)
+			return isFunc
 		}
-		if elemRes.size > 0 && uint64(n) > (uint64(maxWidth)-1)/uint64(elemRes.size) {
-			out := typeSizeOutcome{size: -1, ok: false}
-			memo[t] = out
-			return out
-		}
-		out := typeSizeOutcome{size: sz, ok: uint64(sz) < uint64(maxWidth)}
-		memo[t] = out
-		return out
-
-	default:
-		out := typeSizeOutcome{size: sz, ok: uint64(sz) < uint64(maxWidth)}
-		memo[t] = out
-		return out
 	}
+	return false
 }
 
 func fileImportsPath(f *ast.File, target string) bool {
@@ -380,7 +338,11 @@ func collectFileBuildVersions(fset *token.FileSet, files []*ast.File, info *goty
 			continue
 		}
 		fv := info.FileVersions[af]
-		if fv == "" || fv == defaultVer {
+		if fv == "" {
+			continue
+		}
+		explicitBV := explicitFileBuildGoVersion(af)
+		if fv == defaultVer && explicitBV != fv {
 			continue
 		}
 		if tf := fset.File(af.Pos()); tf != nil {
@@ -388,4 +350,25 @@ func collectFileBuildVersions(fset *token.FileSet, files []*ast.File, info *goty
 		}
 	}
 	return out
+}
+
+func explicitFileBuildGoVersion(af *ast.File) string {
+	if af == nil {
+		return ""
+	}
+	for _, cg := range af.Comments {
+		if cg.Pos() >= af.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if constraint.IsGoBuild(c.Text) {
+				if expr, err := constraint.Parse(c.Text); err == nil {
+					if v := constraint.GoVersion(expr); v != "" {
+						return v
+					}
+				}
+			}
+		}
+	}
+	return ""
 }

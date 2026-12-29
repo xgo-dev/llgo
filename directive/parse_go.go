@@ -7,12 +7,87 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/xgo-dev/llgo/diag"
 )
 
+// ParseGoCommentDirective extracts the directive name from a raw `//go:<name>`
+// comment line matching Go's cmd/compile pragma boundaries: the name must begin
+// immediately after `//go:` with no intervening whitespace and terminates only
+// at ASCII space `' '` or end of line (so `//go:noinline\textra` is ignored).
+func ParseGoCommentDirective(commentText string) (string, bool) {
+	body, ok := strings.CutPrefix(commentText, "//go:")
+	if !ok || body == "" {
+		return "", false
+	}
+	if r, _ := utf8.DecodeRuneInString(body); r == utf8.RuneError || unicode.IsSpace(r) {
+		return "", false
+	}
+	name := body
+	if i := strings.IndexByte(body, ' '); i >= 0 {
+		name = body[:i]
+	}
+	if name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+// IsGoFuncPragma reports whether name is a Go function-level compiler pragma.
+// The `nointerface` pragma is active only when GOEXPERIMENT=fieldtrack is set.
+func IsGoFuncPragma(name string, fieldtrack bool) bool {
+	switch name {
+	case "nointerface":
+		return fieldtrack
+	case "noinline", "noescape", "nosplit", "norace", "nocheckptr", "registerparams",
+		"nowritebarrier", "nowritebarrierrec", "yeswritebarrierrec",
+		"systemstack", "uintptrescapes", "uintptrkeepalive":
+		return true
+	}
+	return false
+}
+
+// IsRuntimeOnlyGoPragma reports whether name is a Go compiler pragma allowed
+// only when compiling runtime packages.
+func IsRuntimeOnlyGoPragma(name string) bool {
+	switch name {
+	case "nowritebarrier", "nowritebarrierrec", "yeswritebarrierrec", "systemstack":
+		return true
+	}
+	return false
+}
+
+// GoFuncPragmaPlacementDiag reports whether d is a directive-layer LLGO0102
+// function-pragma placement diagnostic and returns the pragma name.
+func GoFuncPragmaPlacementDiag(d diag.Diagnostic) (string, bool) {
+	if d.Code != "LLGO0102" {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(d.Message, "//go:")
+	if !ok {
+		return "", false
+	}
+	name, ok := strings.CutSuffix(rest, " must immediately precede a function declaration")
+	if !ok || name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+// IsUndeclaredLinknameDiag reports whether d is a diagnostic for an ineffectual
+// //go:linkname targeting an undeclared or non-func/non-var local symbol
+// (which Go versions prior to 1.18 ignore).
+func IsUndeclaredLinknameDiag(d diag.Diagnostic) bool {
+	return strings.HasPrefix(d.Message, "link directive references undeclared") ||
+		strings.HasPrefix(d.Message, "link directive target ") ||
+		d.Message == "//go:linkname must refer to declared function or variable"
+}
+
 func parseGoDirective(
 	fset *token.FileSet,
+	file *ast.File,
 	pos token.Pos,
 	raw string,
 	att docAttachment,
@@ -25,13 +100,33 @@ func parseGoDirective(
 	add func(Directive),
 	bag *diag.Bag,
 ) {
-	body := strings.TrimPrefix(raw, "//go:")
-	fields := strings.Fields(body)
-	if len(fields) == 0 {
+	body, hasPrefix := strings.CutPrefix(raw, "//go:")
+	if !hasPrefix || body == "" {
 		return
 	}
-	name := fields[0]
-	args := fields[1:]
+	if r, _ := utf8.DecodeRuneInString(body); r == utf8.RuneError || unicode.IsSpace(r) {
+		return
+	}
+	// Go function pragmas and linkname/wasm directives terminate their verb only
+	// at ASCII space ' ' or EOL (matching cmd/compile), whereas //go:embed and
+	// //go:cgo_* also accept ASCII tab '\t' after the directive name (matching
+	// packages/scan.go and cmd/compile's cgo_ prefix dispatch).
+	spaceName := body
+	if i := strings.IndexByte(body, ' '); i >= 0 {
+		spaceName = body[:i]
+	}
+	name := spaceName
+	if i := strings.IndexAny(body, " \t"); i >= 0 {
+		wsName := body[:i]
+		switch wsName {
+		case "embed", "cgo_import_dynamic", "cgo_import_static", "cgo_ldflag":
+			name = wsName
+		}
+	}
+	if name == "" {
+		return
+	}
+	args := strings.Fields(body[len(name):])
 
 	switch name {
 	case "linkname", "linknamestd":
@@ -243,9 +338,17 @@ func parseGoDirective(
 			}
 			add(d)
 		} else if !isAttached && !inBody {
-			// Match Go's cmd/compile (e.g. GOROOT runtime/mfinal.go): a function
-			// pragma comment separated from declarations by a blank line is
-			// ignored rather than rejected.
+			// Match Go's cmd/compile (e.g. GOROOT runtime/mfinal.go and
+			// test/directive2.go): a top-level function pragma on its own line
+			// separated by blank lines or comments still binds to the following
+			// function declaration.
+			if fn := nextTopLevelFuncForComment(fset, file, pos); fn != nil {
+				d.Target = fn
+				if fn.Name != nil {
+					d.LocalName = fn.Name.Name
+				}
+				add(d)
+			}
 			return
 		} else {
 			bag.Add(diag.Diagnostic{
@@ -340,6 +443,17 @@ func parseGoDirective(
 		})
 
 	case "cgo_ldflag":
+		rest := strings.TrimSpace(strings.TrimPrefix(body, "cgo_ldflag"))
+		arg, ok := parseSingleQuotedCgoArg(rest)
+		if !ok {
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0101",
+				Severity: diag.SeverityError,
+				Span:     spanFromPos(fset, pos),
+				Message:  `usage: //go:cgo_ldflag "arg"`,
+			})
+			return
+		}
 		if !scope.AllowsInternal() && !cgoGenerated {
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0103",
@@ -349,25 +463,46 @@ func parseGoDirective(
 			})
 			return
 		}
-		rest := strings.TrimSpace(strings.TrimPrefix(body, "cgo_ldflag"))
-		toks, err := parseQuotedFields(rest)
-		if err != nil || len(toks) == 0 {
-			bag.Add(diag.Diagnostic{
-				Code:     "LLGO0101",
-				Severity: diag.SeverityError,
-				Span:     spanFromPos(fset, pos),
-				Message:  "invalid //go:cgo_ldflag directive: expected at least 1 flag argument",
-			})
-			return
-		}
 		add(Directive{
 			Kind:     KindGoCgoLDFlag,
 			prefix:   PrefixGo,
 			Pos:      pos,
 			Raw:      raw,
-			Patterns: toks,
+			Patterns: []string{arg},
 		})
 	}
+}
+
+func parseSingleQuotedCgoArg(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '"' {
+		return "", false
+	}
+	j := 1
+	for j < len(s) {
+		if s[j] == '\\' {
+			j += 2
+			continue
+		}
+		if s[j] == '"' {
+			break
+		}
+		j++
+	}
+	if j >= len(s) {
+		return "", false
+	}
+	u, err := strconv.Unquote(s[:j+1])
+	if err != nil {
+		return "", false
+	}
+	// Match Go's cmd/compile (and parseQuotedFields): allow at most one stray
+	// immediately-adjacent '"' before EOF (e.g. //go:cgo_ldflag "-lm""), while
+	// rejecting additional quoted arguments such as //go:cgo_ldflag "-lm""".
+	rest := s[j+1:]
+	if rest != "" && rest != `"` {
+		return "", false
+	}
+	return u, true
 }
 
 // parseEmbedPatterns parses Go //go:embed arguments supporting unquoted tokens,

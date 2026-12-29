@@ -144,7 +144,7 @@ func emitReflectMakeFuncARM64(sb *strings.Builder, funcSyms []string) {
 		}
 		fmt.Fprintf(sb, "  ret %s %s\n}\n", retTy, prev)
 	}
-	sb.WriteString("attributes #0 = { \"frame-pointer\"=\"all\" }\n")
+	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
 }
 
 func emitReflectMakeFuncSysVAMD64(sb *strings.Builder, funcSyms []string) {
@@ -180,7 +180,7 @@ func emitReflectMakeFuncSysVAMD64(sb *strings.Builder, funcSyms []string) {
 		fmt.Fprintf(sb, "  call void @\"runtime.rtReflectMakeFuncCall\"(ptr %%rawArgs, ptr %%rawRets, ptr @%q, ptr @\"reflect.moveMakeFuncArgPtrs\", i1 %v)\n", callSym, isMethod)
 		emitAMD64ReturnLoad(sb, retTy)
 	}
-	sb.WriteString("attributes #0 = { \"frame-pointer\"=\"all\" }\n")
+	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
 }
 
 func emitReflectMakeFuncWin64(sb *strings.Builder, funcSyms []string) {
@@ -217,7 +217,7 @@ func emitReflectMakeFuncWin64(sb *strings.Builder, funcSyms []string) {
 		fmt.Fprintf(sb, "  call void @\"runtime.rtReflectMakeFuncCall\"(ptr %%rawArgs, ptr %%rawRets, ptr @%q, ptr @\"reflect.moveMakeFuncArgPtrs\", i1 %v)\n", callSym, isMethod)
 		emitAMD64ReturnLoad(sb, retTy)
 	}
-	sb.WriteString("attributes #0 = { \"frame-pointer\"=\"all\" }\n")
+	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
 }
 
 func emitAMD64ReturnLoad(sb *strings.Builder, retTy string) {
@@ -265,7 +265,7 @@ func emitReflectMakeFunc386(sb *strings.Builder, funcSyms []string) {
 		sb.WriteString("  %agg1 = insertvalue { i32, i32 } %agg0, i32 %rv1, 1\n")
 		sb.WriteString("  ret { i32, i32 } %agg1\n}\n")
 	}
-	sb.WriteString("attributes #0 = { \"frame-pointer\"=\"all\" }\n")
+	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
 }
 
 func emitReflectMakeFuncARM32(sb *strings.Builder, funcSyms []string) {
@@ -299,5 +299,5 @@ func emitReflectMakeFuncARM32(sb *strings.Builder, funcSyms []string) {
 		}
 		fmt.Fprintf(sb, "  ret %s %s\n}\n", retTy, prev)
 	}
-	sb.WriteString("attributes #0 = { \"frame-pointer\"=\"all\" }\n")
+	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
 }

@@ -138,6 +138,11 @@ func (f Func) HasUintptrEscapes() bool   { return f.rec.policy&PolicyUintptrEsca
 func (f Func) SuppressLoopPreempt() bool { return f.rec.policy&PolicyNoLoopPreempt != 0 }
 func (f Func) SkipCrossPkgInline() bool  { return f.rec.policy&PolicySkipCrossInl != 0 }
 func (f Func) IsExported() bool          { return f.rec.policy&PolicyExported != 0 }
+func (f Func) IsWrapper() bool           { return f.rec != nil && f.rec.policy&PolicyWrapper != 0 }
+func (f Func) IsCoroResume() bool        { return f.rec != nil && f.rec.policy&PolicyCoroResume != 0 }
+func (f Func) IsCoroResumeUnwind() bool {
+	return f.rec != nil && f.rec.policy&PolicyCoroResumeUnwind != 0
+}
 
 // Features returns the op-family bitmask for f, lazily computed in one linear
 // pass over f's value arena and cached lock-free once f is committed.

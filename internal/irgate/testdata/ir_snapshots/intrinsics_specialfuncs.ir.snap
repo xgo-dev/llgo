@@ -863,7 +863,7 @@ bb54:
   %v556 = icmp eq ptr %v25, null
   br i1 %v556, label %bb55, label %bb56
 bb55:
-  %v557 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$resume" to i64
+  %v557 = ptrtoint ptr @"main.ShowcaseSpecialFuncs5Forms$sb$resume" to i64
   %v558 = getelementptr inbounds i8, ptr %v542, i64 8
   store i64 %v557, ptr %v558, align 8
   %v559 = getelementptr inbounds i8, ptr %v542, i64 20

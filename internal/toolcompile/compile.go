@@ -127,6 +127,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	scope := compileScope(opts.PkgPath, opts.Std, opts.CompilingRT)
+	fieldtrack := hasGoExperiment(envGet("GOEXPERIMENT"), "fieldtrack")
 	fset := token.NewFileSet()
 	parseMode := goparser.ParseComments
 	if opts.UnlimitedErrs {
@@ -134,6 +135,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	astFiles := make([]*ast.File, 0, len(opts.Files))
+	fileSrcs := make([][]byte, 0, len(opts.Files))
 	fileDirs := make([]*directive.FileDirectives, 0, len(opts.Files))
 	var parseDiags []Diagnostic
 
@@ -144,25 +146,32 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		}
 		af, perr := goparser.ParseFile(fset, filePath, src, parseMode)
 		if perr != nil {
-			parseDiags = appendScannerDiagnostics(parseDiags, perr)
+			parseDiags = append(parseDiags, refineFileParseDiagnostics(src, perr)...)
 		}
 		if af != nil {
 			astFiles = append(astFiles, af)
-			fileDirs = append(fileDirs, directive.ParseFile(fset, af, spec.GOOS, spec.GOARCH, scope))
+			fileSrcs = append(fileSrcs, src)
+			fd := directive.ParseFile(fset, af, spec.GOOS, spec.GOARCH, scope)
+			fileDirs = append(fileDirs, filterIgnoredDirectiveDiagnostics(fd, fieldtrack))
 		}
 	}
 
+	var contParseDiags []Diagnostic
 	if len(parseDiags) > 0 {
-		if opts.ShowRawFilename {
-			attachRawLinePositions(fset, astFiles, parseDiags)
+		if len(astFiles) == len(opts.Files) && isContinuableParseDiagnostics(parseDiags) {
+			contParseDiags = normalizeContinuableParseDiagnostics(parseDiags)
+		} else {
+			if opts.ShowRawFilename {
+				attachRawLinePositions(fset, astFiles, parseDiags)
+			}
+			if opts.HaltOnErr && len(parseDiags) > 1 {
+				parseDiags = parseDiags[:1]
+			}
+			return &Result{
+				Diagnostics: parseDiags,
+				Failed:      true,
+			}, nil
 		}
-		if opts.HaltOnErr && len(parseDiags) > 1 {
-			parseDiags = parseDiags[:1]
-		}
-		return &Result{
-			Diagnostics: parseDiags,
-			Failed:      true,
-		}, nil
 	}
 
 	if len(astFiles) == 0 {
@@ -198,16 +207,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	info := &gotypes.Info{
-		Types:        make(map[ast.Expr]gotypes.TypeAndValue),
-		Instances:    make(map[*ast.Ident]gotypes.Instance),
-		Defs:         make(map[*ast.Ident]gotypes.Object),
-		Uses:         make(map[*ast.Ident]gotypes.Object),
-		Implicits:    make(map[ast.Node]gotypes.Object),
-		Selections:   make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:       make(map[ast.Node]*gotypes.Scope),
-		FileVersions: make(map[*ast.File]string, len(astFiles)),
-	}
+	info := newTypesInfo(len(astFiles))
 
 	explicitLang := strings.TrimSpace(opts.Lang)
 	effGoVersion := explicitLang
@@ -219,7 +219,7 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		Target:    spec,
 		GoVersion: effGoVersion,
 		Scope:     scope,
-		Importer:  imp,
+		Importer:  imp.metaImp,
 	}
 
 	tpkg, checkErr := tcfg.Check(fset, pkgPath, astFiles, fileDirs, info)
@@ -227,19 +227,31 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 	ignorePre118Linkname := langBefore(explicitLang, 18)
 
 	diags := append([]Diagnostic{}, preDiags...)
+	allTpkgErrsFiltered := false
 	if tpkg != nil {
+		totalTpkgErrs := 0
+		filteredTpkgErrs := 0
 		for _, d := range tpkg.Diagnostics() {
 			if !d.IsError() {
 				continue
 			}
+			totalTpkgErrs++
 			// Prior to Go 1.18, ineffectual //go:linkname directives were no-ops.
-			if ignorePre118Linkname && (strings.HasPrefix(d.Message, "link directive references undeclared") ||
-				strings.HasPrefix(d.Message, "link directive target ")) {
+			if ignorePre118Linkname && directive.IsUndeclaredLinknameDiag(d) {
+				filteredTpkgErrs++
+				continue
+			}
+			// Go function-pragma placement diagnostics are handled by
+			// checkCompileDirectives below; preserve non-func-pragma errors
+			// such as //go:wasmimport and //go:wasmexport.
+			if pragmaName, ok := directive.GoFuncPragmaPlacementDiag(d); ok && directive.IsGoFuncPragma(pragmaName, true) {
+				filteredTpkgErrs++
 				continue
 			}
 			// Avoid redundant import error when checkImportPaths already reported an
 			// absolute or non-canonical import path at the same file:line.
 			if hasDiagAtLine(preDiags, d.Span.File, d.Span.Line) && strings.HasPrefix(d.Message, "could not import ") {
+				filteredTpkgErrs++
 				continue
 			}
 			diags = append(diags, Diagnostic{
@@ -249,18 +261,26 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 				Message: annotateLangVersionDiagnostic(d.Message, d.Span.File, explicitLang, fileBuildVers),
 			})
 		}
+		if totalTpkgErrs > 0 && filteredTpkgErrs == totalTpkgErrs {
+			allTpkgErrsFiltered = true
+		}
 	}
 
-	diags = append(diags, checkCompileDirectives(fset, astFiles, fileDirs, explicitLang)...)
+	diags = append(diags, checkCompileDirectives(fset, astFiles, fileSrcs, fileDirs, explicitLang, scope, fieldtrack)...)
+	if len(contParseDiags) > 0 {
+		diags = mergeContinuableParseDiagnostics(fset, astFiles, contParseDiags, diags)
+		refineMultiVarRangeDiagnostics(fset, astFiles, fileSrcs, info, tpkg, diags)
+	}
 	if tpkg != nil && len(diags) == 0 {
-		diags = append(diags, checkCompileTypeLimits(fset, astFiles, info, tpkg.Sizes(), spec)...)
+		diags = append(diags, runTypePostChecks(fset, astFiles, tpkg, info, spec, fieldtrack, imp.metaImp)...)
 	}
 
 	if opts.Complete {
 		diags = appendCompleteBodyDiagnostics(diags, fset, astFiles, fileDirs)
 	}
+	annotateGotoBlockStart(fset, astFiles, diags)
 
-	if len(diags) > 0 || (checkErr != nil && !ignorePre118Linkname) {
+	if len(diags) > 0 || (checkErr != nil && !allTpkgErrsFiltered) {
 		if len(diags) == 0 && checkErr != nil {
 			diags = append(diags, Diagnostic{Message: checkErr.Error()})
 		}
@@ -291,8 +311,74 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 	}, nil
 }
 
+func newTypesInfo(fileCount int) *gotypes.Info {
+	return &gotypes.Info{
+		Types:        make(map[ast.Expr]gotypes.TypeAndValue),
+		Instances:    make(map[*ast.Ident]gotypes.Instance),
+		Defs:         make(map[*ast.Ident]gotypes.Object),
+		Uses:         make(map[*ast.Ident]gotypes.Object),
+		Implicits:    make(map[ast.Node]gotypes.Object),
+		Selections:   make(map[*ast.SelectorExpr]*gotypes.Selection),
+		Scopes:       make(map[ast.Node]*gotypes.Scope),
+		FileVersions: make(map[*ast.File]string, fileCount),
+	}
+}
+
+// filterIgnoredDirectiveDiagnostics removes //go:nointerface placement errors
+// before types.Config.Check when GOEXPERIMENT=fieldtrack is disabled, so gc's
+// ignored-pragma semantics still allow Check to emit valid L1 export data.
+func filterIgnoredDirectiveDiagnostics(fd *directive.FileDirectives, fieldtrack bool) *directive.FileDirectives {
+	if fd == nil || fieldtrack {
+		return fd
+	}
+	return fd.WithoutIgnoredNoInterface()
+}
+
+func runTypePostChecks(
+	fset *token.FileSet,
+	files []*ast.File,
+	tpkg *types.Package,
+	info *gotypes.Info,
+	spec *target.Spec,
+	fieldtrack bool,
+	fallbackImp gotypes.Importer,
+) []Diagnostic {
+	if tpkg == nil || info == nil {
+		return nil
+	}
+	var diags []Diagnostic
+	diags = append(diags, checkAnonymousInterfaceCycles(fset, files, info)...)
+	diags = append(diags, checkNotInHeapTypeArgs(fset, tpkg, info)...)
+	diags = append(diags, checkPrintBuiltinArgs(fset, files, tpkg, info, fallbackImp)...)
+	if fieldtrack {
+		diags = append(diags, checkNoInterfaceFieldtrack(fset, files, tpkg, info)...)
+	}
+	diags = append(diags, checkCompileTypeLimits(fset, files, tpkg, info, tpkg.Sizes(), spec, fallbackImp)...)
+	return diags
+}
+
+func runPackagePostChecks(
+	fset *token.FileSet,
+	files []*ast.File,
+	fileSrcs [][]byte,
+	fileDirs []*directive.FileDirectives,
+	lang string,
+	scope directive.PackageScope,
+	fieldtrack bool,
+	tpkg *types.Package,
+	info *gotypes.Info,
+	spec *target.Spec,
+	fallbackImp gotypes.Importer,
+) []Diagnostic {
+	diags := checkCompileDirectives(fset, files, fileSrcs, fileDirs, lang, scope, fieldtrack)
+	if len(diags) > 0 {
+		return diags
+	}
+	return runTypePostChecks(fset, files, tpkg, info, spec, fieldtrack, fallbackImp)
+}
+
 func compileScope(pkgPath string, std, compilingRT bool) directive.PackageScope {
-	if compilingRT || pkgPath == "runtime" || strings.HasPrefix(pkgPath, "runtime/internal/") || strings.HasPrefix(pkgPath, "internal/runtime/") {
+	if compilingRT || (std && isStdRuntimePkg(pkgPath)) {
 		return directive.ScopeRuntime
 	}
 	if std {

@@ -53,6 +53,7 @@ type analyzeState struct {
 	slotDelegations      map[string]map[string]struct{}
 	slotMaySusp          map[string]bool
 	slotMayPanic         map[string]bool
+	slotMayRecover       map[string]bool
 
 	allMTActivated      bool
 	methodMetaActivated bool
@@ -134,6 +135,7 @@ func runAnalyzeFull(summaries []*goir.RawSummary, opts PlanOptions, trace *maySu
 		slotDelegations:        make(map[string]map[string]struct{}),
 		slotMaySusp:            make(map[string]bool),
 		slotMayPanic:           make(map[string]bool),
+		slotMayRecover:         make(map[string]bool),
 		allMTActivated:         opts.PluginHostOpenWorld,
 		methodMetaActivated:    opts.PluginHostOpenWorld,
 		trace:                  trace,

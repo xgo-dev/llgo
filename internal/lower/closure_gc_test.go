@@ -89,6 +89,7 @@ func TestCoroResumeReusesParam0TLS(t *testing.T) {
 	symSP := pkg.AddSymbol("demo/res.safepoint")
 
 	fb := pkg.NewFuncBuilder("demo/res.F$resume", resSig)
+	fb.SetPolicy(goir.PolicyCoroResume)
 	b0 := fb.NewBlock()
 	m0 := fb.InitMem()
 	frame := fb.Param(1)

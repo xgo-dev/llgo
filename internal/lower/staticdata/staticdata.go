@@ -181,7 +181,7 @@ func (b *builder) toLIRRelocs(rs []goir.GlobalReloc) []lir.Reloc {
 }
 
 func (b *builder) globalLinkage(sym string, hasStaticData, isConst, isInternal bool) lir.Linkage {
-	if isInternal {
+	if isInternal || sym == "runtime.rtLocalSymProbeAnchor" {
 		return lir.LinkInternal
 	}
 	pkgPath := b.pkg.PkgPath()
@@ -304,7 +304,7 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	}
 	linkage := b.globalLinkage(g.Sym, len(data) > 0 || len(relocs) > 0, g.Const, g.Internal)
 	vis := b.symVis()
-	if g.Internal {
+	if g.Internal || g.Sym == "runtime.rtLocalSymProbeAnchor" {
 		vis = lir.VisHidden
 	}
 	if g.Weak {

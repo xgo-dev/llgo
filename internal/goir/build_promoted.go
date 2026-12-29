@@ -125,7 +125,7 @@ func (b *pkgBuilder) emitPromotedMethodWrapper(wrapSym string, recvGoT gotypes.T
 		fnSig.Variadic(),
 	)
 	sigID := b.types.lowerFuncSig(wrapSig, directive.CallConvGo, false, false)
-	sub := newFuncLowerer(b, wrapSym, wrapSig, sigID, b.basePkgPolicy()|PolicyLinkOnce, nil, nil)
+	sub := newFuncLowerer(b, wrapSym, wrapSig, sigID, b.basePkgPolicy()|PolicyLinkOnce|PolicyWrapper, nil, nil)
 	sigT := b.pkg.Type(sigID)
 
 	params := make([]int, sigT.NumParams())

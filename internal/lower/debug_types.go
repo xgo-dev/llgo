@@ -354,8 +354,12 @@ func (fl *funcLowerer) populateFuncDebugMeta() {
 		return
 	}
 	goFn := fl.goFn
+	dbgName := fl.lirFn.Spec.Sym
+	if fl.lirFn.Spec.OwnerSym != "" {
+		dbgName = fl.lirFn.Spec.OwnerSym
+	}
 	dm := &lir.FuncDebugMeta{
-		Name: fl.lirFn.Spec.Sym,
+		Name: dbgName,
 		Loc:  fl.pl.mapLoc(goFn.Loc()),
 	}
 	if nInl := goFn.NumInlSites(); nInl > 0 {

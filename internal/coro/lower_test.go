@@ -455,14 +455,14 @@ func verifyUnlinkBeforeFree(t *testing.T, fRes goir.Func) {
 					unlinkMem = v.ID()
 				}
 			}
-			if v.Op() == goir.OpCall && v.SymName() == coro.SymRuntimeCoroFreeFrame {
+			if v.Op() == goir.OpCall && (v.SymName() == coro.SymRuntimeCoroFreeFrame || v.SymName() == coro.SymRuntimeFreeCoroChain) {
 				foundFree = true
 				if unlinkMem == ssa.NoValue {
-					t.Fatalf("coroFreeFrame in %s not preceded by frame.Child = nil unlink:\n%s", b, fRes.String())
+					t.Fatalf("%s in %s not preceded by frame.Child = nil unlink:\n%s", v.SymName(), b, fRes.String())
 				}
 				if v.MemoryArg() != unlinkMem {
-					t.Fatalf("coroFreeFrame in %s mem arg = %s, want direct unlink mem %s:\n%s",
-						b, v.MemoryArg(), unlinkMem, fRes.String())
+					t.Fatalf("%s in %s mem arg = %s, want direct unlink mem %s:\n%s",
+						v.SymName(), b, v.MemoryArg(), unlinkMem, fRes.String())
 				}
 			}
 		}

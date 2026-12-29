@@ -7,6 +7,24 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
+func deferStatePromoteInfo(pkg *goir.Package, fn goir.Func, plan *funcPlan) (stTID, stPtrTID goir.TypeID, ok bool) {
+	if plan == nil || plan.deferStateVal == ssa.NoValue {
+		return 0, 0, false
+	}
+	stOrig := fn.Value(plan.deferStateVal)
+	if stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc {
+		return stOrig.Arg(0).AuxType(), stOrig.TypeID(), true
+	}
+	if plan.deferStateByParam && stOrig.Op() == goir.OpParam {
+		ptrTID := stOrig.TypeID()
+		pt := pkg.Type(ptrTID)
+		if pt.Valid() && pt.Kind() == goir.TypePointer && pt.Elem().Valid() && pt.Elem().Size() > 0 {
+			return pt.Elem().ID(), ptrTID, true
+		}
+	}
+	return 0, 0, false
+}
+
 func phiOrSingle(fb *goir.FuncBuilder, blk ssa.BlockID, tid goir.TypeID, vals []ssa.ValueID) ssa.ValueID {
 	if len(vals) == 0 {
 		return ssa.NoValue
@@ -102,10 +120,7 @@ func (c *sharedSuspCollector) addEdge(
 				}
 			}
 			if hasDS && !plan.deferStateInline {
-				stOrig := fn.Value(c.deferStateOrigVal)
-				if stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc {
-					stTID := stOrig.Arg(0).AuxType()
-					stPtrTID := stOrig.TypeID()
+				if stTID, stPtrTID, ok := deferStatePromoteInfo(h.pkg, fn, plan); ok {
 					stSz := h.pkg.Type(stTID).Size()
 					heapRes, mHeap := b.AddMemOp(goir.OpHeapAlloc, m, 0, 0, stTID, []goir.TypeID{stPtrTID})
 					if stTID != 0 && !h.pkg.Type(stTID).HasPointers() {
@@ -282,13 +297,9 @@ func (c *sharedSuspCollector) finalize(
 
 	curBlk := bCommon
 
-	// 3. Lazily promote stack-allocated $deferState once on the cold suspend path.
+	// 3. Lazily promote stack/param $deferState once on the cold suspend path.
 	if c.deferStateSlot >= 0 && c.deferStateAnyLive {
-		stOrig := fn.Value(c.deferStateOrigVal)
-		isStackAlloc := stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc
-		if isStackAlloc {
-			stTID := stOrig.Arg(0).AuxType()
-			stPtrTID := stOrig.TypeID()
+		if stTID, stPtrTID, needsPromo := deferStatePromoteInfo(h.pkg, fn, plan); needsPromo {
 			stSz := h.pkg.Type(stTID).Size()
 			emitPromo := func(blk ssa.BlockID, memIn ssa.ValueID) ssa.ValueID {
 				pb := fb.Block(blk)

@@ -167,14 +167,20 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 		}
 	}
 
-	// Coroutine pair co-location invariant.
+	// Coroutine pair co-location invariant (dual-body $resume and single-body
+	// $sb$resume, stripping at most one longest-match suffix).
 	for sym, owner := range funcOwner {
-		if strings.HasSuffix(sym, "$resume") {
-			base := strings.TrimSuffix(sym, "$resume")
-			if parentOwner, hasParent := funcOwner[base]; hasParent && parentOwner != owner {
-				return fmt.Errorf("coroutine pair (%q in shard %d, %q in shard %d) split across shards",
-					base, parentOwner, sym, owner)
-			}
+		var base string
+		if b, ok := strings.CutSuffix(sym, "$sb$resume"); ok {
+			base = b
+		} else if b, ok := strings.CutSuffix(sym, "$resume"); ok {
+			base = b
+		} else {
+			continue
+		}
+		if parentOwner, hasParent := funcOwner[base]; hasParent && parentOwner != owner {
+			return fmt.Errorf("coroutine pair (%q in shard %d, %q in shard %d) split across shards",
+				base, parentOwner, sym, owner)
 		}
 	}
 
@@ -311,7 +317,7 @@ func buildUnbalancedLargeCGU(editConst int64) *lir.CGU {
 	hs := hFn.AddValue(hb0, lir.OpIAdd, i64T, 0, "", hp, hc)
 	hFn.SetBlock(hb0, lir.BlockRet, []ssa.ValueID{hs}, nil)
 
-	// Coroutine pair (F + F$resume): F references F$resume via OpSymAddr; F$resume is LinkInternal.
+	// Coroutine pair (F + F$resume) and single-body pair (SB + SB$sb$resume).
 	coroFn := cgu.AddFunc(lir.FuncSpec{
 		Sym:     "example.com/bigpkg.CoroWork",
 		Linkage: lir.LinkExternal,
@@ -330,6 +336,58 @@ func buildUnbalancedLargeCGU(editConst int64) *lir.CGU {
 	rb0 := resFn.AddBlock()
 	rc := resFn.AddValue(rb0, lir.OpConstInt, i64T, 0, "")
 	resFn.SetBlock(rb0, lir.BlockRet, []ssa.ValueID{rc}, nil)
+
+	sbFn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/bigpkg.CoroSingle",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{ptrT}},
+	})
+	sb0 := sbFn.AddBlock()
+	sbAddr := sbFn.AddValue(sb0, lir.OpSymAddr, ptrT, 0, "example.com/bigpkg.CoroSingle$sb$resume")
+	sbFn.SetBlock(sb0, lir.BlockRet, []ssa.ValueID{sbAddr}, nil)
+
+	sbResFn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/bigpkg.CoroSingle$sb$resume",
+		Linkage: lir.LinkInternal,
+		Vis:     lir.VisHidden,
+		Attr:    lir.AttrWrapper,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{i64T}},
+	})
+	srb0 := sbResFn.AddBlock()
+	src := sbResFn.AddValue(srb0, lir.OpConstInt, i64T, 0, "")
+	sbResFn.SetBlock(srb0, lir.BlockRet, []ssa.ValueID{src}, nil)
+
+	// Multi-level companion family (e.g. //go:linkname naming F$resume whose
+	// single-body lowering emits F$resume$sb$resume): all 3 must co-locate.
+	mlFn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/bigpkg.CoroMulti",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{ptrT}},
+	})
+	mlb0 := mlFn.AddBlock()
+	mlAddr := mlFn.AddValue(mlb0, lir.OpSymAddr, ptrT, 0, "example.com/bigpkg.CoroMulti$resume")
+	mlFn.SetBlock(mlb0, lir.BlockRet, []ssa.ValueID{mlAddr}, nil)
+
+	mlResFn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/bigpkg.CoroMulti$resume",
+		Linkage: lir.LinkInternal,
+		Vis:     lir.VisHidden,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{ptrT}},
+	})
+	mlrb0 := mlResFn.AddBlock()
+	mlSBAddr := mlResFn.AddValue(mlrb0, lir.OpSymAddr, ptrT, 0, "example.com/bigpkg.CoroMulti$resume$sb$resume")
+	mlResFn.SetBlock(mlrb0, lir.BlockRet, []ssa.ValueID{mlSBAddr}, nil)
+
+	mlSBResFn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/bigpkg.CoroMulti$resume$sb$resume",
+		Linkage: lir.LinkInternal,
+		Vis:     lir.VisHidden,
+		Attr:    lir.AttrWrapper,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{i64T}},
+	})
+	mlsb0 := mlSBResFn.AddBlock()
+	mlsc := mlSBResFn.AddValue(mlsb0, lir.OpConstInt, i64T, 0, "")
+	mlSBResFn.SetBlock(mlsb0, lir.BlockRet, []ssa.ValueID{mlsc}, nil)
 
 	// Two giant functions (> SoloFuncWeight) to trigger solo shards.
 	for _, bigName := range []string{"example.com/bigpkg.GiantFSM", "example.com/bigpkg.GiantProto"} {
@@ -407,21 +465,29 @@ func TestFormalGroup2_DeterministicHybridCGUSharding(t *testing.T) {
 	if soloCount != 2 {
 		t.Fatalf("expected 2 solo shards for giant functions, got %d", soloCount)
 	}
-	// Verify F$resume stayed LinkInternal (co-located with CoroWork).
-	foundResume := false
-	for _, sc := range shardsA {
-		if rf := sc.Func("example.com/bigpkg.CoroWork$resume"); rf != nil && rf.NumBlocks() > 0 {
-			foundResume = true
-			if rf.Spec.Linkage != lir.LinkInternal {
-				t.Fatalf("co-located CoroWork$resume lost LinkInternal: got %d", rf.Spec.Linkage)
-			}
-			if sc.Func("example.com/bigpkg.CoroWork") == nil {
-				t.Fatalf("CoroWork$resume not co-located with CoroWork in shard %q", sc.ID)
+	// Verify F$resume, SB$sb$resume, and 3-level CoroMulti$resume$sb$resume
+	// stayed LinkInternal (co-located with their root parent).
+	for _, pair := range [][2]string{
+		{"example.com/bigpkg.CoroWork", "example.com/bigpkg.CoroWork$resume"},
+		{"example.com/bigpkg.CoroSingle", "example.com/bigpkg.CoroSingle$sb$resume"},
+		{"example.com/bigpkg.CoroMulti", "example.com/bigpkg.CoroMulti$resume"},
+		{"example.com/bigpkg.CoroMulti", "example.com/bigpkg.CoroMulti$resume$sb$resume"},
+	} {
+		foundResume := false
+		for _, sc := range shardsA {
+			if rf := sc.Func(pair[1]); rf != nil && rf.NumBlocks() > 0 {
+				foundResume = true
+				if rf.Spec.Linkage != lir.LinkInternal {
+					t.Fatalf("co-located %s lost LinkInternal: got %d", pair[1], rf.Spec.Linkage)
+				}
+				if sc.Func(pair[0]) == nil {
+					t.Fatalf("%s not co-located with %s in shard %q", pair[1], pair[0], sc.ID)
+				}
 			}
 		}
-	}
-	if !foundResume {
-		t.Fatal("CoroWork$resume missing from shards")
+		if !foundResume {
+			t.Fatalf("%s missing from shards", pair[1])
+		}
 	}
 
 	// Verify single-owner private string literal co-located with Small00 (stayed LinkPrivate),
@@ -531,37 +597,125 @@ func TestFormalGroup2_DeterministicHybridCGUSharding(t *testing.T) {
 	})
 
 	t.Run("Mutant4_SplitCoroPairRejected", func(t *testing.T) {
-		// Construct two valid shards splitting F and F$resume across shard 0 and shard 1.
-		orig := lir.NewCGU("example.com/splitcoro", 8)
-		pT := orig.AddType(lir.PhysPtr, 8, 8)
-		f1 := orig.AddFunc(lir.FuncSpec{Sym: "p.F", Sig: lir.FuncSig{Results: []lir.TypeID{pT}}})
-		b1 := f1.AddBlock()
-		a1 := f1.AddValue(b1, lir.OpSymAddr, pT, 0, "p.F$resume")
-		f1.SetBlock(b1, lir.BlockRet, []ssa.ValueID{a1}, nil)
-		f2 := orig.AddFunc(lir.FuncSpec{Sym: "p.F$resume", Linkage: lir.LinkExternal, Sig: lir.FuncSig{Results: []lir.TypeID{pT}}})
-		b2 := f2.AddBlock()
-		a2 := f2.AddValue(b2, lir.OpConstNull, pT, 0, "")
-		f2.SetBlock(b2, lir.BlockRet, []ssa.ValueID{a2}, nil)
+		// Splitting dual-body (p.F, p.F$resume), single-body (p.F, p.F$sb$resume),
+		// or nested-suffix (p.F$resume, p.F$resume$sb$resume) across shard 0 and
+		// shard 1 must be rejected by the independent verifier.
+		for _, pair := range [][2]string{
+			{"p.F", "p.F$resume"},
+			{"p.F", "p.F$sb$resume"},
+			{"p.F$resume", "p.F$resume$sb$resume"},
+		} {
+			parentSym, resSym := pair[0], pair[1]
+			orig := lir.NewCGU("example.com/splitcoro", 8)
+			pT := orig.AddType(lir.PhysPtr, 8, 8)
+			f1 := orig.AddFunc(lir.FuncSpec{Sym: parentSym, Sig: lir.FuncSig{Results: []lir.TypeID{pT}}})
+			b1 := f1.AddBlock()
+			a1 := f1.AddValue(b1, lir.OpSymAddr, pT, 0, resSym)
+			f1.SetBlock(b1, lir.BlockRet, []ssa.ValueID{a1}, nil)
+			f2 := orig.AddFunc(lir.FuncSpec{Sym: resSym, Linkage: lir.LinkExternal, Sig: lir.FuncSig{Results: []lir.TypeID{pT}}})
+			b2 := f2.AddBlock()
+			a2 := f2.AddValue(b2, lir.OpConstNull, pT, 0, "")
+			f2.SetBlock(b2, lir.BlockRet, []ssa.ValueID{a2}, nil)
 
-		s0 := lir.NewCGU("example.com/splitcoro#s0", 8)
-		p0 := s0.AddType(lir.PhysPtr, 8, 8)
-		sf1 := s0.AddFunc(lir.FuncSpec{Sym: "p.F", Sig: lir.FuncSig{Results: []lir.TypeID{p0}}})
-		sb1 := sf1.AddBlock()
-		sa1 := sf1.AddValue(sb1, lir.OpSymAddr, p0, 0, "p.F$resume")
-		sf1.SetBlock(sb1, lir.BlockRet, []ssa.ValueID{sa1}, nil)
-		s0.AddFunc(lir.FuncSpec{Sym: "p.F$resume", Linkage: lir.LinkExternal, Sig: lir.FuncSig{Results: []lir.TypeID{p0}}})
-		s0.Hash = s0.ComputeHash()
+			s0 := lir.NewCGU("example.com/splitcoro#s0", 8)
+			p0 := s0.AddType(lir.PhysPtr, 8, 8)
+			sf1 := s0.AddFunc(lir.FuncSpec{Sym: parentSym, Sig: lir.FuncSig{Results: []lir.TypeID{p0}}})
+			sb1 := sf1.AddBlock()
+			sa1 := sf1.AddValue(sb1, lir.OpSymAddr, p0, 0, resSym)
+			sf1.SetBlock(sb1, lir.BlockRet, []ssa.ValueID{sa1}, nil)
+			s0.AddFunc(lir.FuncSpec{Sym: resSym, Linkage: lir.LinkExternal, Sig: lir.FuncSig{Results: []lir.TypeID{p0}}})
+			s0.Hash = s0.ComputeHash()
 
-		s1 := lir.NewCGU("example.com/splitcoro#s1", 8)
-		p1 := s1.AddType(lir.PhysPtr, 8, 8)
-		sf2 := s1.AddFunc(lir.FuncSpec{Sym: "p.F$resume", Linkage: lir.LinkExternal, Sig: lir.FuncSig{Results: []lir.TypeID{p1}}})
-		sb2 := sf2.AddBlock()
-		sa2 := sf2.AddValue(sb2, lir.OpConstNull, p1, 0, "")
-		sf2.SetBlock(sb2, lir.BlockRet, []ssa.ValueID{sa2}, nil)
-		s1.Hash = s1.ComputeHash()
+			s1 := lir.NewCGU("example.com/splitcoro#s1", 8)
+			p1 := s1.AddType(lir.PhysPtr, 8, 8)
+			sf2 := s1.AddFunc(lir.FuncSpec{Sym: resSym, Linkage: lir.LinkExternal, Sig: lir.FuncSig{Results: []lir.TypeID{p1}}})
+			sb2 := sf2.AddBlock()
+			sa2 := sf2.AddValue(sb2, lir.OpConstNull, p1, 0, "")
+			sf2.SetBlock(sb2, lir.BlockRet, []ssa.ValueID{sa2}, nil)
+			s1.Hash = s1.ComputeHash()
 
-		if err := verifyShardPartitionIndependently(orig, []*lir.CGU{s0, s1}, 64); err == nil {
-			t.Fatal("verifier failed to reject split (F, F$resume) coroutine pair")
+			if err := verifyShardPartitionIndependently(orig, []*lir.CGU{s0, s1}, 64); err == nil {
+				t.Fatalf("verifier failed to reject split (%s, %s) coroutine pair", parentSym, resSym)
+			}
+		}
+	})
+}
+
+// TestShardMultiLevelAndMissingRootCompanionClosure verifies two companion
+// closure guarantees in production PlanShards:
+//  1. When a CGU defines (p.F$deferUnwind, p.F$deferUnwind$resume) without p.F,
+//     PlanShards tries shorter suffixes after missing p.F so the pair stays in
+//     1 shard even with SoloFuncWeight: 1.
+//  2. Arbitrarily deep transitive companion chains (9+ levels of $resume)
+//     resolve to a single root unit without a fixed depth cutoff and land in 1
+//     shard even with SoloFuncWeight: 1.
+func TestShardMultiLevelAndMissingRootCompanionClosure(t *testing.T) {
+	t.Parallel()
+
+	addLeaf := func(cgu *lir.CGU, pT lir.TypeID, sym, refSym string) {
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym:     sym,
+			Linkage: lir.LinkExternal,
+			Sig:     lir.FuncSig{Results: []lir.TypeID{pT}},
+		})
+		b := f.AddBlock()
+		var v ssa.ValueID
+		if refSym != "" {
+			v = f.AddValue(b, lir.OpSymAddr, pT, 0, refSym)
+		} else {
+			v = f.AddValue(b, lir.OpConstNull, pT, 0, "")
+		}
+		f.SetBlock(b, lir.BlockRet, []ssa.ValueID{v}, nil)
+	}
+
+	opts := lir.ShardOptions{
+		TargetShardWeight: 1,
+		SoloFuncWeight:    1,
+		MinFuncsToShard:   1,
+		MaxShards:         4,
+	}
+
+	t.Run("MissingRootDeferUnwindPair", func(t *testing.T) {
+		cgu := lir.NewCGU("example.com/missingroot", 8)
+		pT := cgu.AddType(lir.PhysPtr, 8, 8)
+		addLeaf(cgu, pT, "p.F$deferUnwind", "p.F$deferUnwind$resume")
+		addLeaf(cgu, pT, "p.F$deferUnwind$resume", "")
+		shards, err := lir.ShardCGU(cgu, opts)
+		if err != nil {
+			t.Fatalf("ShardCGU: %v", err)
+		}
+		if len(shards) != 1 {
+			t.Fatalf("got %d shards, want 1 co-located shard for (p.F$deferUnwind, p.F$deferUnwind$resume)", len(shards))
+		}
+		if err := verifyShardPartitionIndependently(cgu, shards, 64); err != nil {
+			t.Fatalf("verifyShardPartitionIndependently: %v", err)
+		}
+	})
+
+	t.Run("NineLevelResumeChain", func(t *testing.T) {
+		cgu := lir.NewCGU("example.com/deepchain", 8)
+		pT := cgu.AddType(lir.PhysPtr, 8, 8)
+		syms := make([]string, 10)
+		syms[0] = "p.F"
+		for i := 1; i < len(syms); i++ {
+			syms[i] = syms[i-1] + "$resume"
+		}
+		for i := range syms {
+			ref := ""
+			if i+1 < len(syms) {
+				ref = syms[i+1]
+			}
+			addLeaf(cgu, pT, syms[i], ref)
+		}
+		shards, err := lir.ShardCGU(cgu, opts)
+		if err != nil {
+			t.Fatalf("ShardCGU: %v", err)
+		}
+		if len(shards) != 1 {
+			t.Fatalf("got %d shards, want 1 co-located shard for 9-level $resume chain", len(shards))
+		}
+		if err := verifyShardPartitionIndependently(cgu, shards, 64); err != nil {
+			t.Fatalf("verifyShardPartitionIndependently: %v", err)
 		}
 	})
 }

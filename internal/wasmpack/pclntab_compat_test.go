@@ -102,3 +102,99 @@ func TestPclntabSidecarObjpclnCompatibility(t *testing.T) {
 		t.Fatalf("outer frame mismatch: %+v", frames[1])
 	}
 }
+
+// TestWasmPclntabPreservesDualBodyDollarSBOwner verifies that a dual-body
+// resume companion "main.F$sb$resume" (whose actual owner "main.F$sb" exists
+// in the Wasm module) formats as "main.F$sb", while a true single-body
+// "main.G$sb$resume" (with no "main.G$sb" owner) still formats as "main.G".
+func TestWasmPclntabPreservesDualBodyDollarSBOwner(t *testing.T) {
+	var wasm []byte
+	wasm = append(wasm, 0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00)
+	// Code section (id=10): 3 bodies of 4 bytes each -> total payload 1 + 3*5 = 16 bytes.
+	wasm = append(wasm, 10, 16, 3,
+		4, 0, 0x41, 0x01, 0x0b,
+		4, 0, 0x41, 0x02, 0x0b,
+		4, 0, 0x41, 0x03, 0x0b,
+	)
+	names := []string{"main.F$sb", "main.F$sb$resume", "main.G$sb$resume"}
+	var sub []byte
+	sub = append(sub, byte(len(names)))
+	for i, nm := range names {
+		sub = append(sub, byte(i), byte(len(nm)))
+		sub = append(sub, nm...)
+	}
+	nameSec := append([]byte{1, byte(len(sub))}, sub...)
+	wasm = wasmpack.AppendCustomSection(wasm, "name", nameSec)
+
+	sc, err := wasmpack.BuildPclntabSidecar(wasm, "lazy")
+	if err != nil {
+		t.Fatalf("BuildPclntabSidecar: %v", err)
+	}
+	if len(sc.Entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d (%+v)", len(sc.Entries), sc.Entries)
+	}
+	want := []string{"main.F$sb", "main.F$sb", "main.G"}
+	for i, w := range want {
+		if sc.Entries[i].FuncName != w {
+			t.Errorf("entry[%d] (%s) FuncName = %q, want %q", i, names[i], sc.Entries[i].FuncName, w)
+		}
+	}
+
+	// Verify renamed collision resumes ($c1$resume and $c1$sb$resume) in
+	// name-only Wasm PCLN resolve to their exact recorded owner via both the
+	// embedded "llgo.coro_owners" custom section and explicit origOwners map.
+	var wasmRen []byte
+	wasmRen = append(wasmRen, 0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00)
+	wasmRen = append(wasmRen, 10, 16, 3,
+		4, 0, 0x41, 0x01, 0x0b,
+		4, 0, 0x41, 0x02, 0x0b,
+		4, 0, 0x41, 0x03, 0x0b,
+	)
+	renNames := []string{"main.F$c1$resume", "main.G$c1$sb$resume", "main.H$sb$resume"}
+	var rsub []byte
+	rsub = append(rsub, byte(len(renNames)))
+	for i, nm := range renNames {
+		rsub = append(rsub, byte(i), byte(len(nm)))
+		rsub = append(rsub, nm...)
+	}
+	wasmRen = wasmpack.AppendCustomSection(wasmRen, "name", append([]byte{1, byte(len(rsub))}, rsub...))
+	var ownerPayload []byte
+	for _, p := range [][2]string{
+		{"main.F$c1$resume", "main.F"},
+		{"main.G$c1$sb$resume", "main.G"},
+		{"main.H$sb$resume", "main.H$sb"},
+	} {
+		ownerPayload = append(ownerPayload, p[0]...)
+		ownerPayload = append(ownerPayload, 0)
+		ownerPayload = append(ownerPayload, p[1]...)
+		ownerPayload = append(ownerPayload, 0)
+	}
+	wasmWithOwners := wasmpack.AppendCustomSection(wasmRen, wasmpack.CoroOwnersCustomSection, ownerPayload)
+
+	scEmb, err := wasmpack.BuildPclntabSidecar(wasmWithOwners, "lazy")
+	if err != nil {
+		t.Fatalf("BuildPclntabSidecar(llgo.coro_owners): %v", err)
+	}
+	scArg, err := wasmpack.BuildPclntabSidecarWithOwners(wasmRen, "lazy", map[string]string{
+		"main.F$c1$resume":    "main.F",
+		"main.G$c1$sb$resume": "main.G",
+		"main.H$sb$resume":    "main.H$sb",
+	})
+	if err != nil {
+		t.Fatalf("BuildPclntabSidecarWithOwners: %v", err)
+	}
+	wantRen := []string{"main.F", "main.G", "main.H$sb"}
+	for _, pair := range []struct {
+		label string
+		sc    *wasmpack.PclntabSidecar
+	}{{"embedded", scEmb}, {"explicit", scArg}} {
+		if len(pair.sc.Entries) != 3 {
+			t.Fatalf("%s: expected 3 entries, got %d", pair.label, len(pair.sc.Entries))
+		}
+		for i, w := range wantRen {
+			if pair.sc.Entries[i].FuncName != w {
+				t.Errorf("%s entry[%d] (%s) FuncName = %q, want %q", pair.label, i, renNames[i], pair.sc.Entries[i].FuncName, w)
+			}
+		}
+	}
+}

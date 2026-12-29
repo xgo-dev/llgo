@@ -351,12 +351,24 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	localCostCache := make(map[string]int32)
 	localDeferCostCache := make(map[string]int32)
 
+	wrapperMayRecover := func(f goir.Func) bool {
+		if !f.Valid() || !f.IsWrapper() {
+			return false
+		}
+		if facts != nil {
+			if ff := facts.Func(f.Sym()); ff.Reachable() {
+				return ff.MayRecover()
+			}
+		}
+		return true
+	}
+
 	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg, suppressLoopPreempt, runtimeHelper, hasDefer, ok bool) {
 		if rtcontract.IsLoweredBuiltin(sym, opts.Target) {
 			return goir.Func{}, -1, false, false, false, false, false
 		}
 		if local := pkg.Func(sym); local.Valid() {
-			if local.IsNoInline() || local.HasUintptrEscapes() {
+			if local.IsNoInline() || local.HasUintptrEscapes() || wrapperMayRecover(local) {
 				return goir.Func{}, -1, false, false, false, false, false
 			}
 			if local.IsDefined() {
@@ -415,7 +427,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		cand, recorded := facts.InlineCandidate(sym)
 		if recorded && cand.InlineBodyHash != ([32]byte{}) {
 			if f, found := opts.ReadBody(sym); found && f.Valid() && f.IsDefined() {
-				if !f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() &&
+				if !f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() && !wrapperMayRecover(f) &&
 					goir.FuncBodyHash(f) == cand.InlineBodyHash {
 					if c := ComputeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f) {
 						sup := cand.SuppressLoopPreempt || f.SuppressLoopPreempt() || f.IsNoSplit()
@@ -453,6 +465,14 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 
 	canInlineSite := func(caller goir.Func, callVal goir.Value, argOffset int, callee goir.Func, cost int32, loopDepth int, crossPkg, calleeSuppressLoopPreempt, isThinWrapperCall bool) bool {
 		if callee.Sym() == caller.Sym() {
+			return false
+		}
+		// Never inline a non-wrapper callee into a recover-capable transparent
+		// EH wrapper (would erase the user callee's frame boundary and allow an
+		// indirect recover() to falsely match the outer panic), and never inline
+		// a recover-capable transparent wrapper into a caller (would inject
+		// ehEnterWrap into the caller's own frame).
+		if wrapperMayRecover(caller) || wrapperMayRecover(callee) {
 			return false
 		}
 		// Never inline across differing //go:nowritebarrier* policies when the

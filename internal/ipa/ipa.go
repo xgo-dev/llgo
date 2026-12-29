@@ -162,6 +162,7 @@ type FuncFacts struct {
 	maySuspend        bool
 	maySafepoint      bool
 	mayPanic          bool
+	mayRecover        bool
 	mayAlloc          bool
 	noNormalSafepoint bool
 	baseMaySuspend    bool   // MaySuspend excluding calls to own callback parameters (paramSuspendMask)
@@ -174,6 +175,7 @@ func (f FuncFacts) Reachable() bool          { return f.reachable }
 func (f FuncFacts) MaySuspend() bool         { return f.maySuspend }
 func (f FuncFacts) MaySafepoint() bool       { return f.maySafepoint }
 func (f FuncFacts) MayPanic() bool           { return f.mayPanic }
+func (f FuncFacts) MayRecover() bool         { return f.mayRecover }
 func (f FuncFacts) MayAlloc() bool           { return f.mayAlloc }
 func (f FuncFacts) IsPureLeaf() bool         { return f.noNormalSafepoint }
 func (f FuncFacts) BaseMaySuspend() bool     { return f.baseMaySuspend }
@@ -190,6 +192,7 @@ type IfaceSlotFacts struct {
 	hasBi      bool
 	noSuspend  bool
 	noPanic    bool
+	noRecover  bool
 	escape     EscapeSummary
 }
 
@@ -197,6 +200,7 @@ func (s IfaceSlotFacts) MonomorphicTarget() (string, bool)   { return s.monoTarg
 func (s IfaceSlotFacts) BimorphicTargets() ([2]string, bool) { return s.biTargets, s.hasBi }
 func (s IfaceSlotFacts) MaySuspend() bool                    { return !s.noSuspend }
 func (s IfaceSlotFacts) MayPanic() bool                      { return !s.noPanic }
+func (s IfaceSlotFacts) MayRecover() bool                    { return !s.noRecover }
 func (s IfaceSlotFacts) Escape() EscapeSummary               { return s.escape }
 
 // FactoryKey uniquely identifies one (factory callee, interface method slot) devirtualization edge
@@ -249,6 +253,7 @@ var unknownFuncFacts = FuncFacts{
 	maySuspend:     true,
 	maySafepoint:   true,
 	mayPanic:       true,
+	mayRecover:     true,
 	mayAlloc:       true,
 	baseMaySuspend: true,
 }

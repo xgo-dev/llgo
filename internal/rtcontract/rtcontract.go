@@ -73,6 +73,12 @@ const (
 	// that directly publish a coroutine leaf suspend frame via
 	// runtime.rtPublishLeafFrame.
 	AttrLeafSuspendInitiator
+
+	// AttrStackRealign marks signal-redirected runtime entrypoints (such as
+	// runtime.rtPanicFault) that may be entered with misaligned SP from a
+	// shrink-wrapped leaf fault on x86_64 and therefore require LLVM
+	// "stackrealign" alongside "frame-pointer"="all".
+	AttrStackRealign
 )
 
 // Has reports whether a contains every flag in mask.
@@ -86,12 +92,15 @@ var symTable = map[string]SymAttr{
 	"runtime.tlsPtr":            AttrNoPanic | AttrNoSafepoint,
 	"runtime.keepAlive":         AttrNoPanic | AttrNoSafepoint,
 	"runtime.ehPayloadData":     AttrNoPanic | AttrNoSafepoint,
+	"runtime.ehLeaveWrap":       AttrNoPanic | AttrNoSafepoint,
 	"runtime.cgocallbackEnter":  AttrNoPanic,
 	"runtime.cgocallbackExit":   AttrNoPanic | AttrNoSafepoint,
 	"runtime.cgocallbackUnwind": AttrNoPanic | AttrNoSafepoint,
 	"runtime.coroFreeFrame":     AttrNoPanic | AttrNoSafepoint,
+	"runtime.rtFreeCoroChain":   AttrNoPanic | AttrNoSafepoint,
 	"runtime.coroAllocFrame":    AttrNoPanic,
 	"runtime.coroSuspend":       AttrNoPanic,
+	"runtime.rtPanicFault":      AttrStackRealign,
 
 	// String, memory, hash, and byte-search helpers.
 	"runtime.strequal":                         AttrNoPanic,
@@ -186,37 +195,39 @@ var symTable = map[string]SymAttr{
 	"internal/runtime/maps.fatal":                            AttrNoReturn | AttrCold | AttrPrePopTrap,
 
 	// Interface, closure, channel, scheduler, syscall, and preemption helpers.
-	"runtime.assertI2TCheck":             AttrNoPanic,
-	"runtime.itabType":                   AttrNoPanic,
-	"runtime.ifaceEq":                    AttrNonSuspendingIndirect,
-	"runtime.rtTypeHash":                 AttrNonSuspendingIndirect,
-	"runtime.ifaceHashValue":             AttrNonSuspendingIndirect,
-	"runtime.fsKeyEqual":                 AttrNonSuspendingIndirect,
-	"runtime.godebugNotify":              AttrNonSuspendingIndirect,
-	"runtime.rtReadGodebugMetric":        AttrNonSuspendingIndirect,
-	"runtime.darwinRawCall9":             AttrNonSuspendingIndirect,
-	"runtime.vdsoCallClockGettime":       AttrNonSuspendingIndirect,
-	"runtime.vdsoCallGetrandom":          AttrNonSuspendingIndirect,
-	"runtime.rtDarwinChainOldHandler":    AttrNonSuspendingIndirect,
-	"runtime.rtLinuxChainOldHandler":     AttrNonSuspendingIndirect,
-	"runtime.winSyscallCallN":            AttrNonSuspendingIndirect,
-	"runtime.winRawVoidCall2":            AttrNonSuspendingIndirect,
-	"crypto/x509/internal/macos.syscall": AttrNonSuspendingIndirect,
-	"runtime.getClosureCtx":              AttrNoPanic,
-	"runtime.setClosureCtx":              AttrNoPanic,
-	"runtime.gorecover":                  AttrNoPanic,
-	"runtime.chanrecvGo":                 AttrNoPanic,
-	"runtime.chanlen":                    AttrNoPanic,
-	"runtime.chancap":                    AttrNoPanic,
-	"runtime.newproc":                    AttrNoPanic,
-	"runtime.newprocFunc":                AttrNoPanic,
-	"runtime.entersyscall":               AttrNoPanic | AttrLocalSafepoint,
-	"runtime.entersyscallblock":          AttrLocalSafepoint,
-	"runtime.exitsyscall":                AttrNoPanic | AttrLocalSafepoint,
-	"runtime.preemptCheck":               AttrNoPanic | AttrCold,
-	"runtime.preemptPoll":                AttrNoPanic | AttrCold,
-	"runtime.rtSyncProcPinSlow":          AttrCold,
-	"runtime.rtSyncProcUnpinSlow":        AttrCold | AttrNoSafepoint,
+	"runtime.assertI2TCheck":               AttrNoPanic,
+	"runtime.itabType":                     AttrNoPanic,
+	"runtime.ifaceEq":                      AttrNonSuspendingIndirect,
+	"runtime.rtTypeHash":                   AttrNonSuspendingIndirect,
+	"runtime.ifaceHashValue":               AttrNonSuspendingIndirect,
+	"runtime.fsKeyEqual":                   AttrNonSuspendingIndirect,
+	"runtime.godebugNotify":                AttrNonSuspendingIndirect,
+	"runtime.rtReadGodebugMetric":          AttrNonSuspendingIndirect,
+	"runtime.darwinRawCall9":               AttrNonSuspendingIndirect,
+	"runtime.vdsoCallClockGettime":         AttrNonSuspendingIndirect,
+	"runtime.vdsoCallGetrandom":            AttrNonSuspendingIndirect,
+	"runtime.rtDarwinChainOldHandler":      AttrNonSuspendingIndirect,
+	"runtime.rtLinuxChainOldHandler":       AttrNonSuspendingIndirect,
+	"runtime.winSyscallCallN":              AttrNonSuspendingIndirect,
+	"runtime.winRawVoidCall2":              AttrNonSuspendingIndirect,
+	"crypto/x509/internal/macos.syscall":   AttrNonSuspendingIndirect,
+	"runtime.getClosureCtx":                AttrNoPanic,
+	"runtime.setClosureCtx":                AttrNoPanic,
+	"runtime.gorecover":                    AttrNoPanic,
+	"runtime.gorecoverDefer":               AttrNoPanic,
+	"runtime.rtArm64FaultTrampolineRetOff": AttrReadOnly,
+	"runtime.chanrecvGo":                   AttrNoPanic,
+	"runtime.chanlen":                      AttrNoPanic,
+	"runtime.chancap":                      AttrNoPanic,
+	"runtime.newproc":                      AttrNoPanic,
+	"runtime.newprocFunc":                  AttrNoPanic,
+	"runtime.entersyscall":                 AttrNoPanic | AttrLocalSafepoint,
+	"runtime.entersyscallblock":            AttrLocalSafepoint,
+	"runtime.exitsyscall":                  AttrNoPanic | AttrLocalSafepoint,
+	"runtime.preemptCheck":                 AttrNoPanic | AttrCold,
+	"runtime.preemptPoll":                  AttrNoPanic | AttrCold,
+	"runtime.rtSyncProcPinSlow":            AttrCold,
+	"runtime.rtSyncProcUnpinSlow":          AttrCold | AttrNoSafepoint,
 
 	// Audited tiny hot runtime helpers eligible for selective cross-package inlining.
 	"sync.runtime_procPin":              AttrCrossPkgInline,
@@ -251,13 +262,17 @@ var symTable = map[string]SymAttr{
 	"runtime.printuint":       AttrNoPanic,
 
 	// Indirect runtime dispatchers (safepoint + may panic, non-suspending indirect).
-	"runtime.rtCallRawFn0":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtCallRawFn1":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtCallFuncVal0":  AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtCallResume":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtCallCoroFn":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtCallTimerFunc": AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
-	"runtime.rtTimersPoll":    AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallRawFn0":            AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallRawFn1":            AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallFuncVal0":          AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallResume":            AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.ehDrivePanicDeferChild":  AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCoroRunInitial":        AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCoroRunResume":         AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtReflectMakeFuncResume": AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallCoroFn":            AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtCallTimerFunc":         AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtTimersPoll":            AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 
 	// Direct panic, Goexit, trap, and libunwind entrypoints.
 	"runtime.gopanic":                 AttrDirectPanic | AttrNoReturn | AttrCold | AttrPrePopTrap | AttrNeedsUnwindTable,
@@ -265,6 +280,7 @@ var symTable = map[string]SymAttr{
 	"runtime.ehRaiseGoexit":           AttrDirectPanic | AttrNeedsUnwindTable,
 	"runtime.ehRaisePanicVal":         AttrDirectPanic | AttrNeedsUnwindTable,
 	"runtime.ehBacktrace":             AttrDirectPanic | AttrNeedsUnwindTable,
+	"runtime.ehBacktraceWithFP":       AttrDirectPanic | AttrNeedsUnwindTable,
 	"runtime.unwindForcedUnwind":      AttrDirectPanic,
 	"runtime.unwindBacktrace":         AttrDirectPanic,
 	"runtime.rtRuntimeErrorPanic":     AttrDirectPanic | AttrNoReturn | AttrCold,

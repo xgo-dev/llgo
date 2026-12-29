@@ -79,11 +79,15 @@ func rtSTWSnapPrepare() {}
 func rtSTWSnapRelease() {}
 
 // rtWalkSTWMStack walks mp's frozen OS stack starting at mp.stwFP, storing
-// return PCs into dst[0:maxN]. Caller holds STW.
+// return PCs into dst[0:maxN]. When PCLN is present, pe.flags&pclnFlagSkip is
+// authoritative. When PCLN is absent and nextFP carries ehWrapKindSingleBody,
+// dropMarked=true (stripped binary / no local symbols) skips the frame directly
+// without consuming dst/pcUsed budget, whereas dropMarked=false tags flags[i]=1
+// for outside-STW symbol disambiguation (never invoking dladdr during STW).
 //
 //go:nosplit
 //go:nowritebarrierrec
-func rtWalkSTWMStack(mp *mState, dst *uintptr, maxN int) int {
+func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked bool) int {
 	if mp == nil || dst == nil || maxN <= 0 || mp.stwFP == 0 {
 		return 0
 	}
@@ -94,6 +98,8 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, maxN int) int {
 		return 0
 	}
 	base := unsafe.Pointer(dst)
+	fbase := unsafe.Pointer(flags)
+	wrapCur := mp.ehWrap.n
 	n := 0
 	for fp != 0 && n < maxN {
 		if (fp&(ptrSz-1)) != 0 || fp < lo || fp+2*ptrSz > hi {
@@ -104,8 +110,33 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, maxN int) int {
 		if savedLR == 0 {
 			break
 		}
-		*(*uintptr)(unsafe.Add(base, uintptr(n)*ptrSz)) = savedLR
-		n++
+		q := savedLR
+		if q > 1 {
+			q--
+		}
+		skipFrame := false
+		var flag byte
+		if pe := ehPCLNFindEntryNoAlloc(q); pe != nil {
+			// PCLN is authoritative for savedLR's actual function: never drop a
+			// non-skip frameless helper that inherited a marked outer wrapper FP.
+			skipFrame = (pe.flags & pclnFlagSkip) != 0
+		} else if nextFP != 0 {
+			wk := ehWrapCursorKind(mp, &wrapCur, nextFP)
+			if wk == ehWrapKindSingleBody || wk == ehWrapKindDeferUnwind {
+				if dropMarked || fbase == nil {
+					skipFrame = true
+				} else {
+					flag = byte(wk)
+				}
+			}
+		}
+		if !skipFrame {
+			*(*uintptr)(unsafe.Add(base, uintptr(n)*ptrSz)) = savedLR
+			if fbase != nil {
+				*(*byte)(unsafe.Add(fbase, uintptr(n))) = flag
+			}
+			n++
+		}
 		if nextFP == 0 || nextFP <= fp || nextFP+2*ptrSz > hi || (nextFP&(ptrSz-1)) != 0 {
 			break
 		}

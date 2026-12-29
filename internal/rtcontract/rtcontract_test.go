@@ -171,6 +171,7 @@ func TestHasHardwareIntrinsicTargetAware(t *testing.T) {
 		"runtime.gcCollect", "runtime.gcCollectImpl",
 		"runtime.rtCallRawFn0", "runtime.rtCallRawFn1",
 		"runtime.rtCallFuncVal0", "runtime.rtCallResume",
+		"runtime.rtCoroRunInitial", "runtime.rtCoroRunResume",
 		"runtime.rtCallCoroFn", "runtime.rtCallTimerFunc", "runtime.rtTimersPoll",
 		"runtime.rtTypeHash", "runtime.ifaceHashValue",
 		"runtime.fsKeyEqual", "runtime.godebugNotify", "runtime.rtReadGodebugMetric",
