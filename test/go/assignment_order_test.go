@@ -290,3 +290,45 @@ func expectPanic(t *testing.T, f func()) {
 	}()
 	f()
 }
+
+type complitPair struct {
+	x int
+	y int
+}
+
+var complitState complitPair
+var complitCalls int
+
+func complitFirst() int {
+	complitState.x = 42
+	return 1
+}
+
+func complitSecond(t *testing.T) int {
+	if complitState.x != 42 {
+		t.Fatal("composite assignment committed a field before evaluating its right-hand side")
+	}
+	return 2
+}
+
+func complitCount() int {
+	complitCalls++
+	return complitCalls
+}
+
+func TestCompositeLiteralAssignOrder(t *testing.T) {
+	complitState = complitPair{}
+	complitState = complitPair{complitFirst(), complitSecond(t)}
+	if complitState != (complitPair{1, 2}) {
+		t.Fatalf("global composite assignment = %+v, want {1 2}", complitState)
+	}
+
+	complitCalls = 0
+	var dst *complitPair
+	expectPanic(t, func() {
+		*dst = complitPair{complitCount(), complitCount()}
+	})
+	if complitCalls != 2 {
+		t.Fatalf("nil composite assignment evaluated %d operands before panicking, want 2", complitCalls)
+	}
+}

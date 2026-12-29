@@ -457,6 +457,8 @@ type PreambleDecls struct {
 	Unions            map[string]*CStructDecl
 	Enums             map[string]*CEnumDecl
 	Consts            map[string]*CConstDecl
+	ObjectMacros      map[string]string
+	ObjectMacroTypes  map[string]CType
 	Errors            []string
 	HasNonTrivialCode bool
 }
@@ -466,7 +468,8 @@ func newPreambleDecls() *PreambleDecls {
 		Funcs: make(map[string]*CFuncDecl), Vars: make(map[string]*CVarDecl),
 		Typedefs: make(map[string]CType), Structs: make(map[string]*CStructDecl),
 		Unions: make(map[string]*CStructDecl), Enums: make(map[string]*CEnumDecl),
-		Consts: make(map[string]*CConstDecl),
+		Consts: make(map[string]*CConstDecl), ObjectMacros: make(map[string]string),
+		ObjectMacroTypes: make(map[string]CType),
 	}
 }
 
@@ -525,6 +528,14 @@ func (p *PreambleDecls) merge(other *PreambleDecls) {
 	for k, v := range other.Consts {
 		cp := *v
 		p.Consts[k] = &cp
+	}
+	for k, v := range other.ObjectMacros {
+		if _, exists := p.ObjectMacros[k]; !exists {
+			p.ObjectMacros[k] = v
+		}
+	}
+	for k, v := range other.ObjectMacroTypes {
+		p.ObjectMacroTypes[k] = v
 	}
 	p.Errors = append(p.Errors, other.Errors...)
 	p.HasNonTrivialCode = p.HasNonTrivialCode || other.HasNonTrivialCode

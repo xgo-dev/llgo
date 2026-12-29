@@ -108,6 +108,26 @@ func classifySysVAggregate(t Target, ty Type) ([]CoerceType, []int64, int, int, 
 		return true
 	}
 
+	var checkZeroSizedAlign func(cur Type, baseOff int64) bool
+	checkZeroSizedAlign = func(cur Type, baseOff int64) bool {
+		if cur.Align > 1 && baseOff%cur.Align != 0 {
+			return false
+		}
+		switch cur.Kind {
+		case KindArray:
+			if cur.Elem != nil {
+				return checkZeroSizedAlign(*cur.Elem, baseOff)
+			}
+		case KindStruct:
+			for _, f := range cur.Fields {
+				if !checkZeroSizedAlign(f.Type, baseOff+f.Offset) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
 	var walk func(cur Type, baseOff int64) bool
 	walk = func(cur Type, baseOff int64) bool {
 		if cur.Size == 0 {
