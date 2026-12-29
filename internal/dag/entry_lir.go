@@ -23,6 +23,7 @@ type entryMainOpts struct {
 	noUnwind        bool
 	noGoSpawn       bool
 	useRuntimeTLS   bool
+	checkUncaughtEH bool
 }
 
 // buildEntryMainCGU synthesizes the minimal executable startup entry CGU
@@ -195,6 +196,17 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		declareVoidGoFunc(sym)
 	}
 	declareVoidGoFunc(mainSym)
+	wantCheckUncaughtEH := opts.checkUncaughtEH && spec != nil && spec.IsFreestanding()
+	if wantCheckUncaughtEH {
+		declared["runtime.ehCheckUncaught"] = true
+		cgu.AddFunc(lir.FuncSpec{
+			Sym:     "runtime.ehCheckUncaught",
+			Sig:     lir.FuncSig{CallConv: lir.CCGo, Params: appendSwiftSelf(nil)},
+			Linkage: lir.LinkExternal,
+			Vis:     lir.VisDefault,
+			Attr:    lir.AttrNoUnwind,
+		})
+	}
 	if opts.runMainSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
 		declared[opts.runMainSym] = true
 		cgu.AddFunc(lir.FuncSpec{
@@ -307,6 +319,9 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	for _, sym := range initSyms {
 		if sym != "" {
 			callGo(sym)
+			if wantCheckUncaughtEH {
+				callGo("runtime.ehCheckUncaught")
+			}
 			if sym == "runtime.init" {
 				emitPCLNInit()
 			}
@@ -318,6 +333,9 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		callGo(opts.runMainSym, mainPtr.ID)
 	} else {
 		callGo(mainSym)
+		if wantCheckUncaughtEH {
+			callGo("runtime.ehCheckUncaught")
+		}
 	}
 	zero := blk.AddValue(lir.OpConstInt, tyI32, 0, "")
 	blk.Set(lir.BlockRet, []lir.ValueID{zero.ID}, nil)
@@ -540,6 +558,11 @@ func planExeEntryMain(
 	}
 
 	opts := entryMainOpts{useRuntimeTLS: true}
+	if prepared.spec != nil && prepared.spec.IsFreestanding() &&
+		(prepared.facts == nil || !prepared.facts.ClosedTypeDomain() ||
+			prepared.facts.ProgramCaps().RuntimeInitFlags&(goir.UsesPanic|goir.UsesConcurrency) != 0) {
+		opts.checkUncaughtEH = true
+	}
 	hasRtSchedMain := synthRuntimeHasInit
 	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && hasRuntimePkg && prepared.goTC != nil {
 		if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "llgo_overlay_stdlib_hooks.go")]; hasRtOverlay {

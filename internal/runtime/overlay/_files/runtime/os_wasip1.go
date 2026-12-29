@@ -31,9 +31,6 @@ func wasiSchedYield() uint32
 
 const wasiPageSize = 65536
 
-var wasiLinearHeap [1 << 17]uint64 // 1 MiB, 8-byte aligned (16B-aligned in osAllocPages)
-var wasiHeapOff uintptr
-
 //go:nosplit
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
@@ -49,34 +46,7 @@ func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 
 //go:nosplit
 func osAllocPages(size uintptr) unsafe.Pointer {
-	if size == 0 {
-		return nil
-	}
-	aligned := (size + 15) &^ 15
-	if aligned < size {
-		return nil
-	}
-	heapBase := unsafe.Pointer(&wasiLinearHeap[0])
-	heapBytes := uintptr(len(wasiLinearHeap)) * unsafe.Sizeof(uint64(0))
-	if wasiHeapOff == 0 {
-		if rem := uintptr(heapBase) & 15; rem != 0 {
-			wasiHeapOff = 16 - rem
-		}
-	}
-	if aligned <= heapBytes-wasiHeapOff {
-		p := unsafe.Add(heapBase, wasiHeapOff)
-		wasiHeapOff += aligned
-		return p
-	}
-	pages := (aligned + wasiPageSize - 1) / wasiPageSize
-	if pages == 0 || pages > 0x7fff {
-		return nil
-	}
-	prev := rtWasmMemoryGrow(int32(pages))
-	if prev < 0 {
-		return nil
-	}
-	return unsafe.Pointer(uintptr(prev) * wasiPageSize)
+	return wasmAllocPages(size)
 }
 
 //go:nosplit
@@ -145,6 +115,9 @@ func osAsymBarrier(initOnly bool) bool {
 
 //go:nosplit
 func osThreadStart(fn, arg unsafe.Pointer) bool { _, _ = fn, arg; return false }
+
+//go:nosplit
+func osThreadStackBounds(curFP uintptr) (uintptr, uintptr) { _ = curFP; return 0, 0 }
 
 //go:linkname wasiMulti3 C.__multi3
 //llgointernal:weak

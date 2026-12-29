@@ -459,7 +459,7 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 
 	if fl.hasDefer {
 		fl.deferMask = allocSlot(8, 0, "defer_mask")
-		fl.ehSlot = allocSlot(64, 0, "eh_slot")
+		fl.ehSlot = allocSlot(ehSlotSizeForTarget(fl.pl.opts.Target, fl.tl.wordSize, fl.tl.addrSize), 0, "eh_slot")
 		if fl.useDynamicDefer() {
 			fl.registerRawStackRange(fl.deferMask, 0, fl.pl.internSinglePtrRTTI())
 		} else {

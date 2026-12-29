@@ -427,7 +427,9 @@ func (fl *funcLowerer) lowerFuncToNativeCallback(v goir.Value, srcGo goir.Value,
 	targetSym := sym
 	if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
 		if callee.Sig().CallConv() == dstCC {
-			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, sym)
+			fnAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, sym)
+			fl.lirFn.Value(fnAddr).AddFlags(lir.FlagFuncSym)
+			fl.valMap[v.ID()] = fnAddr
 			return nil
 		}
 		if callee.IsDefined() && !callee.IsWeak() {
@@ -440,7 +442,9 @@ func (fl *funcLowerer) lowerFuncToNativeCallback(v goir.Value, srcGo goir.Value,
 	if err != nil {
 		return err
 	}
-	fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, trampSym)
+	trampAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, trampSym)
+	fl.lirFn.Value(trampAddr).AddFlags(lir.FlagFuncSym)
+	fl.valMap[v.ID()] = trampAddr
 	return nil
 }
 

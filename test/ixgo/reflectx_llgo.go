@@ -13,7 +13,7 @@ import (
 // Minimal goplus/reflectx-compatible dynamic type & method builder for LLGo.
 // Constructs genuine Go 1.24-1.27 runtime abi.Type / abi.UncommonType /
 // abi.Method descriptors and binds reflect.MakeFunc closures via
-// dyncall.AddDynamicMethodOff without modifying GOROOT or using //go:linkname.
+// dyncall.AddDynamicMethodOff without modifying GOROOT or using linkname hooks.
 
 func funcTypeParams(ft *abiFuncType) []*abiType {
 	nIn := int(ft.inCount)

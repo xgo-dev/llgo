@@ -180,6 +180,10 @@ var cBaseToCgoMap = map[string]string{
 	"long long": "longlong", "long long int": "longlong",
 	"signed long long": "longlong", "signed long long int": "longlong",
 	"unsigned long long": "ulonglong", "unsigned long long int": "ulonglong",
+	"__int8": "int8_t", "signed __int8": "int8_t", "unsigned __int8": "uint8_t",
+	"__int16": "int16_t", "signed __int16": "int16_t", "unsigned __int16": "uint16_t",
+	"__int32": "int32_t", "signed __int32": "int32_t", "unsigned __int32": "uint32_t",
+	"__int64": "int64_t", "signed __int64": "int64_t", "unsigned __int64": "uint64_t",
 	"long double": "double", "float _Complex": "complexfloat", "double _Complex": "complexdouble",
 	"pid_t": "int", "uid_t": "int", "gid_t": "int", "mode_t": "int",
 }
@@ -194,7 +198,7 @@ func canonicalizeCBaseType(base string) string {
 	if !strings.ContainsRune(base, ' ') {
 		return base
 	}
-	var nSigned, nUnsigned, nShort, nLong, nInt, nChar, nFloat, nDouble, nComplex, nVoid, nBool int
+	var nSigned, nUnsigned, nShort, nLong, nInt, nChar, nFloat, nDouble, nComplex, nVoid, nBool, fixedBits int
 	for _, w := range strings.Fields(base) {
 		switch w {
 		case "signed", "__signed", "__signed__":
@@ -219,9 +223,24 @@ func canonicalizeCBaseType(base string) string {
 			nVoid++
 		case "bool", "_Bool":
 			nBool++
+		case "__int8":
+			fixedBits = 8
+		case "__int16":
+			fixedBits = 16
+		case "__int32":
+			fixedBits = 32
+		case "__int64":
+			fixedBits = 64
 		default:
 			return base
 		}
+	}
+	if fixedBits > 0 {
+		prefix := "int"
+		if nUnsigned > 0 {
+			prefix = "uint"
+		}
+		return fmt.Sprintf("%s%d_t", prefix, fixedBits)
 	}
 	switch {
 	case nVoid > 0:

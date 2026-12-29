@@ -354,7 +354,7 @@ func directCallSBTarget(arch p9ir.Arch, ins p9ir.Instr) (string, bool) {
 	}
 	op := strings.ToUpper(string(ins.Op))
 	switch arch {
-	case p9ir.ArchAMD64:
+	case p9ir.ArchAMD64, p9ir.ArchWASM:
 		if op == "CALL" {
 			return strings.TrimSpace(strings.TrimSuffix(s, "(SB)")), true
 		}

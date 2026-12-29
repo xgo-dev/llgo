@@ -157,7 +157,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		sym := v.SymName()
 		callee := fl.pl.pkg.Func(sym)
 		isSynthResume := callee.Valid() && (callee.IsCoroResume() || callee.IsCoroResumeUnwind())
+		isCodeSym := true
 		if v.Type().Kind() == goir.TypeFunc && !v.Type().IsNativeFunc() && !isSynthResume {
+			isCodeSym = false
 			if callee.Valid() && callee.Sig().IsNativeFunc() {
 				if callee.IsDefined() {
 					sym = fl.pl.internFuncVal(sym + "$go")
@@ -173,6 +175,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			}
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, sym)
+		if isCodeSym {
+			fl.lirFn.Value(lid).AddFlags(lir.FlagFuncSym)
+		}
 		fl.valMap[v.ID()] = lid
 		return nil
 

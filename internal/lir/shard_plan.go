@@ -601,11 +601,8 @@ func MaterializeShard(plan *ShardPlan, shardIdx int) (*CGU, error) {
 	cgu := plan.src
 	entry := &plan.entries[shardIdx]
 	sc := NewCGU(entry.ID, cgu.AddrSize)
-	tr := &typeRemapper{
-		src: cgu,
-		dst: sc,
-		m:   make(map[TypeID]TypeID, min(len(cgu.types), 64)),
-	}
+	trVal := newTypeRemapper(cgu.types, &sc.types, false)
+	tr := &trVal
 
 	// Copy globals owned by this shard.
 	for _, gi := range entry.globalIndices {
