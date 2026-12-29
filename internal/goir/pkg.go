@@ -185,14 +185,17 @@ func (p *Package) MemType() TypeID {
 	return 0
 }
 
-// VerifyAndFreeze runs full Package.Verify() once and permanently seals p on
-// success, leaving p mutable and returning the error on failure.
+// VerifyAndFreeze runs full Package.Verify() once when VerifyEnabled() holds
+// and permanently seals p on success, leaving p mutable on failure. In default
+// production builds it seals p directly without repeating the O(N) IR walk.
 func (p *Package) VerifyAndFreeze() error {
 	if p == nil || p.frozen.Load() {
 		return nil
 	}
-	if err := p.Verify(); err != nil {
-		return err
+	if VerifyEnabled() {
+		if err := p.Verify(); err != nil {
+			return err
+		}
 	}
 	p.frozen.Store(true)
 	return nil

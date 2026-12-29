@@ -74,10 +74,10 @@ func getFResume() func(chan int) int {
 	return fResume
 }
 `)
-	// Generate 160 non-trivial functions (> DefaultMinFuncsToShard=48 and total
-	// weight > DefaultTargetShardWeight=32768) so production PlanShards
+	// Generate 240 non-trivial functions (> DefaultMinFuncsToShard and total
+	// weight > DefaultTargetShardWeight) so production PlanShards
 	// genuinely splits main across >=2 code shards.
-	const numHelpers = 160
+	const numHelpers = 240
 	for i := range numHelpers {
 		fmt.Fprintf(&sb, "\n//go:noinline\nfunc helper%03d(x int) int {\n", i)
 		fmt.Fprintf(&sb, "\ts := x + %d\n", i+1)

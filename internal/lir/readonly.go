@@ -99,8 +99,10 @@ func (c *CGU) VerifyAndFreeze() error {
 		}
 		return fmt.Errorf("lir: frozen CGU %q was mutated after freeze", c.ID)
 	}
-	if err := c.Verify(); err != nil {
-		return err
+	if VerifyEnabled() {
+		if err := c.Verify(); err != nil {
+			return err
+		}
 	}
 	c.freezeVerified(c.ComputeHash())
 	return nil
@@ -143,8 +145,18 @@ func (c *CGU) VerifyForRead() (FrozenCGU, error) {
 	if c.IsFrozen() {
 		return FrozenCGU{cgu: c}, nil
 	}
-	if err := c.Verify(); err != nil {
-		return FrozenCGU{}, err
+	if c.frozen.Load() {
+		if VerifyEnabled() {
+			if err := c.Verify(); err != nil {
+				return FrozenCGU{}, err
+			}
+		}
+		return FrozenCGU{}, fmt.Errorf("lir: frozen CGU %q was mutated after freeze", c.ID)
+	}
+	if VerifyEnabled() {
+		if err := c.Verify(); err != nil {
+			return FrozenCGU{}, err
+		}
 	}
 	return FrozenCGU{cgu: c}, nil
 }

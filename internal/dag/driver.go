@@ -227,31 +227,6 @@ func (d *Driver) scheduleTrim(dc *DiskCache) {
 	_, _ = dc.Trim()
 }
 
-// LastMetrics returns a copy of the BuildMetrics recorded by the most recent
-// Build or BuildWithMetrics call on d (useful when driving via build.Session).
-func (d *Driver) LastMetrics() *BuildMetrics {
-	if d == nil {
-		return nil
-	}
-	d.metricsMu.Lock()
-	defer d.metricsMu.Unlock()
-	if d.lastMetrics == nil {
-		return nil
-	}
-	cp := *d.lastMetrics
-	return &cp
-}
-
-func (d *Driver) setLastMetrics(m *BuildMetrics) {
-	if d == nil || m == nil {
-		return
-	}
-	cp := *m
-	d.metricsMu.Lock()
-	d.lastMetrics = &cp
-	d.metricsMu.Unlock()
-}
-
 // Build implements build.Driver.
 func (d *Driver) Build(ctx context.Context, cfg build.Config, patterns ...string) (*build.Result, error) {
 	res, _, err := d.BuildWithMetrics(ctx, cfg, patterns...)
@@ -319,6 +294,7 @@ func (d *Driver) buildWithGraph(
 	if err := validateBuildConfig(cfg); err != nil {
 		return nil, nil, err
 	}
+	defer pushBuildVerifyIR(cfg.VerifyIR)()
 
 	totalStart := time.Now()
 	metrics := &BuildMetrics{}
@@ -330,14 +306,19 @@ func (d *Driver) buildWithGraph(
 	}
 	d.scheduleTrim(diskCache)
 
+	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
+	defer diskWriter.Close()
+	statIndexPath := filepath.Join(diskCache.Dir(), "statindex.bin")
+
 	sched := d.newSessionScheduler(cfg.Jobs)
-	prepared, err := d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, preloaded, diskCache, sched, metrics, trace)
+	prepared, err := d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, preloaded, diskCache, diskWriter, sched, metrics, trace)
 	if err != nil {
 		return nil, metrics, err
 	}
 	if prepared.pgoUnbind != nil {
 		defer prepared.pgoUnbind()
 	}
+	diskWriter.Go(func() { _ = d.statIndex.SaveFile(statIndexPath) })
 	cfg.OptLevel = prepared.optLevel
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, false); err != nil {
 		return nil, metrics, err
@@ -517,6 +498,7 @@ func (d *Driver) buildWithGraph(
 		inputDigests = append(inputDigests, libInitRef.Digest)
 	} else {
 		hasNativeOrCgo = hasNativeOrCgo || len(cgoFrameworks) > 0 || len(cgoLibs) > 0
+		diskWriter.Flush()
 		initSyms, entryOpts := planExeEntryMain(prepared, diskCache, cfg, gcProf, synthRuntimeHasInit, hasNativeOrCgo)
 		// Skip synthesizing C `main` if the entry package already exports its own C `main`.
 		if entryL2 := prepared.l2ByPkg[prepared.entryPkgPath]; entryL2 == nil || !entryL2.definesMain {
@@ -604,6 +586,7 @@ func (d *Driver) buildWithGraph(
 	linkKey := LinkKey(linkCfgDigest, inputDigests)
 	pkgRefs = nil
 	releasePreparedForLink(prepared)
+	diskWriter.Go(func() { _ = d.statIndex.SaveFile(statIndexPath) })
 
 	relinked, artifactSize, err := linkAndFinalizeArtifact(
 		ctx, diskCache, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs,
@@ -618,7 +601,7 @@ func (d *Driver) buildWithGraph(
 	metrics.StageDurations.Link = linkEnd.Sub(linkStart)
 	metrics.StageDurations.Total = linkEnd.Sub(totalStart)
 	d.setLastMetrics(metrics)
-	_ = d.statIndex.SaveFile(filepath.Join(diskCache.Dir(), "statindex.bin"))
+	diskWriter.Close()
 
 	trace.recordSpan("link", "stage7", 1, linkStart, linkEnd, map[string]any{
 		"relinked":   relinked,
@@ -666,6 +649,7 @@ func (d *Driver) InspectPackages(
 	if err := validateBuildConfig(cfg); err != nil {
 		return nil, nil, err
 	}
+	defer pushBuildVerifyIR(cfg.VerifyIR)()
 
 	totalStart := time.Now()
 	metrics := &BuildMetrics{}
@@ -675,8 +659,10 @@ func (d *Driver) InspectPackages(
 	if err != nil {
 		return nil, metrics, err
 	}
+	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
+	defer diskWriter.Close()
 	sched := d.newSessionScheduler(cfg.Jobs)
-	prepared, err := d.prepareFrontendAndIPA(ctx, cfg, patterns, diskCache, sched, metrics, trace)
+	prepared, err := d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, nil, diskCache, diskWriter, sched, metrics, trace)
 	if err != nil {
 		return nil, metrics, err
 	}

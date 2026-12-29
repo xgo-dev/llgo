@@ -105,6 +105,7 @@ type cliFlags struct {
 	pthreadStackSize    byteSizeFlag
 	jobs                int
 	verbose             bool
+	verify              bool
 	targetName          string
 	triple              string
 	cpu                 string
@@ -278,6 +279,7 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	if includeVerbose {
 		fs.BoolVar(&f.verbose, "v", false, "print structured build timings and cache metrics")
 	}
+	fs.BoolVar(&f.verify, "verify", false, "enable internal compiler IR verification passes")
 	fs.StringVar(&f.targetName, "target", "", "named target preset or target JSON path")
 	fs.StringVar(&f.triple, "triple", "", "override LLVM target triple")
 	fs.StringVar(&f.cpu, "cpu", "", "override target CPU")
@@ -511,6 +513,7 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 		PGOProfile:       pgoProfile,
 		PthreadStackSize: f.pthreadStackSize.value,
 		ForceEspClang:    f.forceEspClang,
+		VerifyIR:         f.verify,
 		LLVMPGO:          f.llvmPGO,
 		DebugTrace:       debugTrace,
 		Jobs:             f.jobs,
