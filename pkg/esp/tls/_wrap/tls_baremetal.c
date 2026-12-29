@@ -294,6 +294,16 @@ int32_t llgo_tls_write(uintptr_t h, const uint8_t *buf, int32_t len, int32_t *ou
     return (int32_t)r;
 }
 
+/* Bytes of decrypted plaintext already sitting in the record layer,
+ * readable without touching the socket (mbedtls's own accounting). */
+int32_t llgo_tls_bytes_avail(uintptr_t h) {
+    llgo_tls_ctx_t *c = (llgo_tls_ctx_t *)h;
+    if (c == NULL) {
+        return 0;
+    }
+    return (int32_t)mbedtls_ssl_get_bytes_avail(&c->ssl);
+}
+
 int32_t llgo_tls_close_notify(uintptr_t h) {
     llgo_tls_ctx_t *c = (llgo_tls_ctx_t *)h;
     if (c == NULL) {

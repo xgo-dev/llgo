@@ -40,6 +40,8 @@ var tlsWrite = func(h uintptr, buf *byte, length int32, n *int32) int32 {
 	return errUnsupported
 }
 
+var tlsBytesAvail = func(h uintptr) int32 { _ = h; return 0 }
+
 var tlsCloseNotify = func(h uintptr) int32 { _ = h; return errUnsupported }
 
 var tlsFree = func(h uintptr) { _ = h }
