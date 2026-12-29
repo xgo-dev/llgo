@@ -1387,3 +1387,10 @@ rom_mac_tx_chan_offset = 0x40006420;
 rom_rx_gain_force = 0x4000642c;
 /* Data (.data, .bss, .rodata) */
 phy_param_rom = 0x3fcef81c;
+
+/* Internal analog i2c (regi2c) helpers, from IDF
+ * components/esp_hal_regi2c/esp32s3/rom.regi2c.ld */
+_regi2c_impl_read = 0x40005d48;
+_regi2c_impl_read_mask = 0x40005d54;
+_regi2c_impl_write = 0x40005d60;
+_regi2c_impl_write_mask = 0x40005d6c;

@@ -90,6 +90,19 @@ static void arena_spin_unlock(uint32_t mstatus_g) {
     __asm__ volatile("csrw mstatus, %0" :: "r"(mstatus_g));
 }
 #endif
+#elif defined(__xtensa__)
+/* Single-hart Xtensa (S3): masking interrupts (rsil 15) keeps an
+ * interrupt-driven context switch from interleaving with a half-updated
+ * free list. */
+static uint32_t arena_spin_lock(void) {
+    uint32_t prev;
+    __asm__ volatile("rsil %0, 15" : "=r"(prev) : : "memory");
+    return prev;
+}
+
+static void arena_spin_unlock(uint32_t prev) {
+    __asm__ volatile("wsr.ps %0\n\trsync" :: "r"(prev) : "memory");
+}
 #else
 /* Host builds (coverage harness) run single-threaded. */
 static uint32_t arena_spin_lock(void) { return 0; }
@@ -185,7 +198,14 @@ static void *arena_calloc(size_t n, size_t size) {
     if (size != 0 && n > SIZE_MAX / size) return NULL;
     size_t total = n * size;
     void *p = arena_alloc(total);
-    if (p) memset(p, 0, total);
+    if (p) {
+        /* Zero the whole block payload, including the alignment padding
+         * after the requested size: the ESP32-S3 libnet80211 reads the word
+         * at offset 108 of the 108-byte wpa_funcs struct (the older
+         * wpa_parse_wpa_ie_scan_only slot), so that padding must read 0. */
+        size_t payload = BLK_SIZE(PAYLOAD_BLK(p)) - OVERHEAD;
+        memset(p, 0, payload);
+    }
     return p;
 }
 

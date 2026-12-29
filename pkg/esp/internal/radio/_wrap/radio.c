@@ -239,6 +239,23 @@ static void espradio_disable_all_wdt(void) {
 esp_err_t espradio_wifi_init(void) {
     espradio_rom_hooks_init();
 
+#if defined(__XTENSA__)
+    /* The blob stores libc-allocated objects (wpa_cb, wpa_sm, ...) behind C
+     * globals the Go collector cannot see; route __wrap_malloc/calloc/realloc/
+     * free to the WiFi arena instead of the GC heap. */
+    {
+        extern void llgo_gc_set_alloc_hooks(void *m, void *c, void *r, void *f);
+        extern void *espradio_arena_alloc(size_t size);
+        extern void *espradio_arena_calloc(size_t n, size_t size);
+        extern void *espradio_arena_realloc(void *ptr, size_t new_size);
+        extern void espradio_arena_free(void *p);
+        llgo_gc_set_alloc_hooks((void *)espradio_arena_alloc,
+                                (void *)espradio_arena_calloc,
+                                (void *)espradio_arena_realloc,
+                                (void *)espradio_arena_free);
+    }
+#endif
+
     espradio_disable_all_wdt();
 
     RADIO_DBG("espradio: before esp_wifi_bt_power_domain_on\n");

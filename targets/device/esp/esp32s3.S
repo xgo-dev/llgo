@@ -23,6 +23,8 @@
     .long __stack
 .Lstart_addr:
     .long _start
+.Lclk_init_addr:
+    .long esp_s3_clk_init
 .Lvector_table_addr:
     .long _vector_table
 .Lwdt_key:
@@ -297,7 +299,16 @@ call_start_cpu0:
     wsr.ps a2
     rsync
 
-    // ---- 6. Enter newlib's _start (it initializes windows, stack, BSS,
+    // ---- 6. Bring up the 480 MHz BBPLL and switch the CPU to 240 MHz.
+    //         The ROM boot loader leaves the CPU on the XTAL; the WiFi PHY
+    //         calibration polls a modem register that never updates without
+    //         the PLL running, so the clock tree must be up before the Go
+    //         runtime starts (and the runtime assumes 240 MHz from then on). ----
+    mov a5, a1
+    l32r a4, .Lclk_init_addr
+    callx4 a4
+
+    // ---- 7. Enter newlib's _start (it initializes windows, stack, BSS,
     //         runs constructors, and calls main). ----
     mov a5, a1
     l32r a4, .Lstart_addr
@@ -468,29 +479,29 @@ _trap_report:
     // Build 0x60038000 (USB-Serial/JTAG EP1) without a literal load: the
     // vector section lives in IRAM while literal pools live in flash.
     movi a3, 0x600
-    slli a3, a3, 16
+    slli a3, a3, 20
     movi a4, 0x38
     slli a4, a4, 12
     or a3, a3, a4
     addi a4, a3, 4
     movi a5, 'T'
-    s8i a5, a3, 0
+    s32i a5, a3, 0
     movi a5, 'R'
-    s8i a5, a3, 0
+    s32i a5, a3, 0
     movi a5, 'A'
-    s8i a5, a3, 0
+    s32i a5, a3, 0
     movi a5, 'P'
-    s8i a5, a3, 0
+    s32i a5, a3, 0
     movi a5, ' '
-    s8i a5, a3, 0
+    s32i a5, a3, 0
     mov a5, a8
     call0 _trap_emit_hex
     movi a5, ' '
-    s8i a5, a3, 0
+    s32i a5, a3, 0
     mov a5, a9
     call0 _trap_emit_hex
     movi a5, '\n'
-    s8i a5, a3, 0
+    s32i a5, a3, 0
     movi a5, 1
     s32i a5, a4, 0
     movi a6, 1
@@ -511,7 +522,7 @@ _trap_emit_hex:
     addi a7, a7, 0x57
     j 3f
 2:  addi a7, a7, 0x30
-3:  s8i a7, a3, 0
+3:  s32i a7, a3, 0
     addi a6, a6, -1
     bnez a6, 1b
     ret

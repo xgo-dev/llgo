@@ -22,9 +22,8 @@ const LLGoPackage = "link: --wrap=malloc --wrap=realloc --wrap=calloc --wrap=fre
 // descriptors and fixed RAM slots the collector cannot scan (BT/WiFi firmware)
 // divert the wrapped malloc family onto a static SRAM allocator by installing
 // C function pointers through llgo_gc_set_alloc_hooks. A nil pointer = the
-// plain GC allocator. The hooked paths dispatch through the raw pointers (a
-// func value on this runtime is a single code pointer, so the pointer-to-func
-// reinterpretation is exact).
+// plain GC allocator. The hooked paths call through the C shims in gc_hooks.c
+// because the Go and C register ABIs differ on Xtensa.
 var (
 	cMallocPtr  unsafe.Pointer
 	cCallocPtr  unsafe.Pointer
@@ -87,7 +86,7 @@ func llgo_gc_set_alloc_hooks(mallocFn, callocFn, reallocFn, freeFn unsafe.Pointe
 //export __wrap_malloc
 func __wrap_malloc(size uintptr) unsafe.Pointer {
 	if cMallocPtr != nil {
-		return (*(*func(uintptr) unsafe.Pointer)(unsafe.Pointer(&cMallocPtr)))(size)
+		return cHookMalloc(cMallocPtr, size)
 	}
 	return Alloc(size)
 }
@@ -95,7 +94,7 @@ func __wrap_malloc(size uintptr) unsafe.Pointer {
 //export __wrap_calloc
 func __wrap_calloc(nmemb, size uintptr) unsafe.Pointer {
 	if cCallocPtr != nil {
-		return (*(*func(uintptr, uintptr) unsafe.Pointer)(unsafe.Pointer(&cCallocPtr)))(nmemb, size)
+		return cHookCalloc(cCallocPtr, nmemb, size)
 	}
 	totalSize := nmemb * size
 	// Check for multiplication overflow
@@ -108,7 +107,7 @@ func __wrap_calloc(nmemb, size uintptr) unsafe.Pointer {
 //export __wrap_realloc
 func __wrap_realloc(ptr unsafe.Pointer, size uintptr) unsafe.Pointer {
 	if cReallocPtr != nil {
-		return (*(*func(unsafe.Pointer, uintptr) unsafe.Pointer)(unsafe.Pointer(&cReallocPtr)))(ptr, size)
+		return cHookRealloc(cReallocPtr, ptr, size)
 	}
 	return Realloc(ptr, size)
 }
@@ -116,7 +115,7 @@ func __wrap_realloc(ptr unsafe.Pointer, size uintptr) unsafe.Pointer {
 //export __wrap_free
 func __wrap_free(ptr unsafe.Pointer) {
 	if cFreePtr != nil {
-		(*(*func(unsafe.Pointer))(unsafe.Pointer(&cFreePtr)))(ptr)
+		cHookFree(cFreePtr, ptr)
 		return
 	}
 	Free(ptr)

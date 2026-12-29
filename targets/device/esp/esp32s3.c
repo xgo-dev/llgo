@@ -125,3 +125,46 @@ __attribute__((used, noreturn)) void _exit(int status) {
     __asm__ volatile("waiti 0");
   }
 }
+
+/* ---- ESP32-S3 clock bring-up ---------------------------------------------
+ *
+ * The ROM bootloader leaves the CPU on XTAL/2 (20 MHz) with the BBPLL
+ * unconfigured.  The WiFi/BT modem (and therefore the PHY calibration) needs
+ * the 480 MHz BBPLL, and the rest of the port expects the CPU at 240 MHz like
+ * an IDF build.  Sequence from ESP-IDF v6.1.1: rtc_clk_init ->
+ * rtc_clk_cpu_freq_to_pll_mhz -> clk_ll_bbpll_*.
+ */
+extern void _regi2c_impl_write(uint8_t block, uint8_t host_id, uint8_t reg_add, uint8_t data);
+extern void _regi2c_impl_write_mask(uint8_t block, uint8_t host_id, uint8_t reg_add,
+                                    uint8_t msb, uint8_t lsb, uint8_t data);
+extern void ets_update_cpu_frequency(uint32_t cpu_freq_mhz);
+
+#define ESP_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
+
+void esp_s3_clk_init(void) {
+  /* BBPLL: enable the internal i2c bus, power up, select 480 MHz */
+  ESP_REG32(0x6000E044u) &= ~(1u << 17); /* ANA_CONFIG: I2C_BBPLL */
+  ESP_REG32(0x60008000u) &= ~((1u << 10) | (1u << 8) | (1u << 9));
+  ESP_REG32(0x600C0010u) |= (1u << 2); /* PLL_FREQ_SEL = 480M */
+
+  /* analog part: 480 MHz from 40 MHz XTAL, self-calibrating */
+  ESP_REG32(0x6000E040u) &= ~(1u << 2);
+  ESP_REG32(0x6000E040u) |= (1u << 3);
+  _regi2c_impl_write(0x66, 1, 4, 0x6B);
+  _regi2c_impl_write(0x66, 1, 2, 0x50);
+  _regi2c_impl_write(0x66, 1, 3, 8);
+  _regi2c_impl_write_mask(0x66, 1, 5, 2, 0, 0);
+  _regi2c_impl_write_mask(0x66, 1, 5, 6, 4, 0);
+  _regi2c_impl_write(0x66, 1, 6, 0x73);
+  _regi2c_impl_write_mask(0x66, 1, 9, 1, 0, 3);
+  while (!(ESP_REG32(0x6000E040u) & (1u << 24))) {
+  }
+  ESP_REG32(0x6000E040u) &= ~(1u << 3);
+  ESP_REG32(0x6000E040u) |= (1u << 2);
+
+  /* CPU: 240 MHz from PLL */
+  ESP_REG32(0x600C0010u) = (ESP_REG32(0x600C0010u) & ~3u) | 2u;
+  ESP_REG32(0x600C0060u) &= ~0x3FFu;
+  ESP_REG32(0x600C0060u) = (ESP_REG32(0x600C0060u) & ~0xC00u) | (1u << 10);
+  ets_update_cpu_frequency(240);
+}
