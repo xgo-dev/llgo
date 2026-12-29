@@ -16,6 +16,8 @@
 //	esp_hal_i2s/esp32s31/include/hal/i2s_ll.h  field packing formulas (cited per formula)
 package i2s
 
+import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
+
 const (
 	// i2sBase is the I2S0 register window; port n sits at i2sBase+n*0x1000
 	// (reg_base.h:28, i2s_reg.h:13).
@@ -138,119 +140,200 @@ const (
 	i2sIoMuxMcuSel   uint32  = 0x7 << 12
 	i2sIoMuxFuncGPIO uint32  = 1
 
-	// Clock division search bounds (i2s_hal.c:52-62): max_integ = the
-	// 8-bit div_n field + 1 (i2s_ll.h:44), min_integ 1, fraction searched
-	// over denominators below max_fract (i2s_ll.h:45).
-	i2sDivNMax  = 256
-	i2sDivFract = 512
-
-	// Default clock source: XTAL 40 MHz (clk_tree_defs.h:604
-	// I2S_CLK_SRC_DEFAULT = SOC_MOD_CLK_XTAL; clk_src_sel = 0).
-	i2sClkSrcXTALHz uint32 = 40_000_000
+	// S31 I2S clock source encodings (clk_src_sel [2:1], hp_sys_clkrst_struct.h).
+	// The shared default XTAL source is i2sClkSrcXTALHz in i2s_timing.go.
 	i2sClkSrcXTAL   uint32 = 0
 	i2sClkSrcAPLL   uint32 = 1
 	i2sClkSrcRCFast uint32 = 2
 	i2sClkSrcExt    uint32 = 3
-
-	// The Philips slot defaults route through these shapes (i2s_std.h:31-42
-	// I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG): slot mask BOTH (stereo) or LEFT
-	// (mono), ws_width = slot bits, ws_pol 0, bit_shift on, left align on.
-	i2sSlotBoth uint32 = 0x3
-	i2sSlotLeft uint32 = 0x1
-
-	// The API's slot geometry: two slots (total_slot=2), the default
-	// mclk_multiple of 256.
-	i2sTotalSlots   = 2
-	i2sMclkMultiple = 256
 )
 
-// clkDiv is one mclk division: integer part plus num/den fraction - the
-// hal_utils_clk_div_t shape (hal/include/hal/hal_utils.h).
-type clkDiv struct {
-	integ uint32
-	numer uint32
-	denom uint32
+// i2sCyclesPerMs is the bounded-poll budget scale: the S31 cycle CSR runs
+// at 240 MHz (CCOUNT 160 MHz? see runtime), the adc backend's tick.
+const (
+	i2sCyclesPerMs = 160_000
+	i2sCyclesPerUs = 160
+
+	// bmChipFullDuplexShare: the S31 full-duplex master routes the clock
+	// pads itself, so only a slave pair flips tx_conf.sig_loopback.
+	bmChipFullDuplexShare = false
+
+	// bmChipDuplexSlave: the S31 full-duplex master pair keeps both
+	// directions master.
+	bmChipDuplexSlave = false
+)
+
+func bmChipReg(port int8, off uintptr) uintptr {
+	return i2sBase + uintptr(port)*i2sStride + off
 }
 
-// subAbs is |a-b| on 64-bit values (hal_utils.c's _sub_abs).
-func subAbs(a, b uint64) uint64 {
-	if a > b {
-		return a - b
+func bmClk(port int8, off uintptr) uintptr {
+	return i2sClkBase + off + uintptr(port)*i2sClkPortStep
+}
+
+// bmChipClockOn turns on the port's bus clock (the register interface), the
+// pad mclk gate and the direction's module clock, and selects XTAL. Register
+// writes issued before the bus clock is on are dropped.
+func bmChipClockOn(port int8, tx bool) {
+	ctrl0 := bmClk(port, i2sClkCtrl0Off)
+	mmio.Set32(ctrl0, i2sClkApbEn)
+	alive := i2sAliveMclkOff
+	if port == 1 {
+		alive = i2sAliveMclk1Off
 	}
-	return b - a
+	mmio.Set32(i2sAliveBase+alive, i2sAliveMclkEn)
+	modCtl := bmClk(port, i2sClkTxCtlOff)
+	if !tx {
+		modCtl = bmClk(port, i2sClkRxCtlOff)
+	}
+	mmio.Set32(modCtl, i2sClkModEn)
+	v := mmio.Read32(modCtl)
+	v &^= i2sClkSrcMsk
+	mmio.Write32(modCtl, v)
 }
 
-// calcMclkDiv searches the closest fractional division srcHz/expHz, the
-// hal_utils_calc_clk_div_frac_accurate algorithm (hal_utils.c:70-113) with
-// the I2S bounds (i2s_hal.c:52-62: max_integ 256, min_integ 1, max_fract
-// 512). ok is false when the division falls outside [min, max) - the
-// driver's "sample rate too large/small" ESP_ERR_INVALID_ARG cases.
-func calcMclkDiv(srcHz, expHz uint32) (d clkDiv, ok bool) {
-	d.denom = 2
-	d.integ = srcHz / expHz
-	freqErr := srcHz % expHz
-	if freqErr != 0 {
-		// Carry when the decimal is above 1 - 2/(max_fract-1).
-		if freqErr < expHz-expHz/(i2sDivFract-1)*2 {
-			var min uint64 = 1<<64 - 1
-			for a := uint32(2); min != 0 && a < i2sDivFract; a++ {
-				b := (uint64(a)*uint64(freqErr) + uint64(expHz)/2) / uint64(expHz)
-				sub := subAbs(uint64(expHz)*b, uint64(freqErr)*uint64(a))
-				if sub < min {
-					d.denom, d.numer, min = a, uint32(b), sub
-				}
-			}
-		} else {
-			d.integ++
+// bmChipSetSlotShape programs the Philips slot shape on one direction
+// (i2s_std.c set_slot:311-352 + i2s_hal.c:167-186).
+func bmChipSetSlotShape(port int8, tx, slave, stereo bool, bits int32) {
+	var conf, conf1, tdm uintptr
+	if tx {
+		conf, conf1, tdm = bmChipReg(port, i2sRegTxConf), bmChipReg(port, i2sRegTxConf1), bmChipReg(port, i2sRegTxTdm)
+	} else {
+		conf, conf1, tdm = bmChipReg(port, i2sRegRxConf), bmChipReg(port, i2sRegRxConf1), bmChipReg(port, i2sRegRxTdm)
+	}
+	mmio.Set32(conf, i2sConfReset|i2sConfFifoRst)
+	v := mmio.Read32(conf)
+	v &^= i2sConfStart | i2sConfChanEq | i2sConfMono | i2sConfBigEnd |
+		i2sConfWsPol | i2sConfBitOrder | i2sConfPdmEn
+	v |= i2sConfMsbShift | i2sConfLeftAln | i2sConfMonoFst | i2sConfTdmEn
+	if slave {
+		v |= i2sConfSlaveMod
+	}
+	if !stereo {
+		v |= i2sConfMono
+		if tx {
+			v |= i2sConfChanEq
 		}
 	}
-	if d.integ < 1 || d.integ >= i2sDivNMax || d.integ == 0 {
-		return d, false
+	v &^= i2sConfBckDivMsk
+	mmio.Write32(conf, v)
+	b := uint32(bits)
+	mmio.Write32(conf1, (b-1)&i2sConf1WsWidthMsk|
+		((b-1)<<14)&i2sConf1BitsModMsk|
+		((b-1)<<19)&i2sConf1HalfMsk|
+		((b-1)<<27)&i2sConf1ChanBitsMsk)
+	mask := i2sSlotBoth
+	if !stereo {
+		mask = i2sSlotLeft
 	}
-	return d, true
+	mmio.Write32(tdm, mask&i2sTdmChanEnMsk|1<<16&i2sTdmTotMsk)
 }
 
-// packMclkDiv folds a division into the div_x/y/z/yn1 register fields, the
-// i2s_ll_tx_set_mclk packing (i2s_ll.h:620-637): with the denominator 0 or
-// the numerator 0 every coefficient is 0; otherwise the fractional stage
-// encodes num/den as (yn1 ? den-num : num) over den, so mclk =
-// sclk / (integ + num/den) either way.
-func packMclkDiv(d clkDiv) (x, y, z, yn1 uint32) {
-	if d.denom == 0 || d.numer == 0 {
-		return 0, 0, 0, 0
+// bmChipSetClock programs the S31 clock tree (HP_SYS_CLKRST) for one
+// direction: mclk division via the integer search and div_x/y/z/yn1 packing
+// (with the IDF's small-division-first sequence) and bck division into CONF.
+func bmChipSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
+	modCtlOff, modDivOff := i2sClkTxCtlOff, i2sClkTxDivOff
+	if !tx {
+		modCtlOff, modDivOff = i2sClkRxCtlOff, i2sClkRxDivOff
 	}
-	yn1 = 0
-	if d.numer*2 > d.denom {
-		yn1 = 1
+	modCtl := bmClk(port, modCtlOff)
+	modDiv := bmClk(port, modDivOff)
+	bmChipClockOn(port, tx)
+	mclkHz := uint32(rateHz) * i2sMclkMultiple
+	if !mclkDivFeasible(i2sClkSrcXTALHz, mclkHz) {
+		return erInvalidArg
 	}
-	if yn1 != 0 {
-		z = d.denom - d.numer
+	d, ok := calcMclkDiv(i2sClkSrcXTALHz, mclkHz)
+	if !ok {
+		return erInvalidArg
+	}
+	if ForceIntMclkDiv {
+		d.numer, d.denom = 0, 0
+	}
+	x, y, z, yn1 := packMclkDiv(d)
+	if !slave {
+		rc := mmio.Read32(bmClk(port, i2sClkRxCtlOff))
+		if tx {
+			rc |= i2sClkMstSel
+		} else {
+			rc &^= i2sClkMstSel
+		}
+		mmio.Write32(bmClk(port, i2sClkRxCtlOff), rc)
+	}
+	r := mmio.Read32(modCtl)
+	r &^= i2sClkDivNMsk
+	r |= 2 << i2sClkDivNSh
+	mmio.Write32(modCtl, r)
+	mmio.Write32(modDiv, 0)
+	mmio.Write32(modDiv, yn1<<27|(z<<18)&i2sClkDivZMsk|(y<<9)&i2sClkDivYMsk|x&i2sClkDivXMsk)
+	r &^= i2sClkDivNMsk
+	r |= (d.integ << i2sClkDivNSh) & i2sClkDivNMsk
+	mmio.Write32(modCtl, r)
+	bclk := uint32(rateHz) * i2sTotalSlots * uint32(bits)
+	div := bckDiv(actualMclkHz(i2sClkSrcXTALHz, d), bclk)
+	if div < 2 {
+		return erInvalidArg
+	}
+	conf := bmChipReg(port, i2sRegTxConf)
+	if !tx {
+		conf = bmChipReg(port, i2sRegRxConf)
+	}
+	cv := mmio.Read32(conf)
+	cv &^= i2sConfBckDivMsk
+	cv |= ((div - 1) << 21) & i2sConfBckDivMsk
+	mmio.Write32(conf, cv)
+	return 0
+}
+
+// bmChipRouteOut connects one pad to one output signal: pad function GPIO,
+// input buffer on, matrix OUT selector, pad output enable.
+func bmChipRouteOut(pin int32, sig uint32) {
+	mux := i2sIoMuxBase + uintptr(pin)*4
+	mmio.Clear32(mux, i2sIoMuxMcuSel)
+	mmio.Set32(mux, i2sIoMuxFuncGPIO<<12|i2sIoMuxFunIE)
+	mmio.Write32(i2sGpioBase+i2sGpioOutSel+uintptr(pin)*4, sig&i2sOutSelMask)
+	if pin < 32 {
+		mmio.Write32(i2sGpioBase+i2sGpioEnW1TS, 1<<uint(pin))
 	} else {
-		z = d.numer
+		mmio.Write32(i2sGpioBase+0x44, 1<<uint(pin-32))
 	}
-	x = d.denom/z - 1
-	y = d.denom % z
-	return x, y, z, yn1
 }
 
-// actualMclkHz reports the achieved mclk frequency, hal_utils.c:113-119.
-func actualMclkHz(srcHz uint32, d clkDiv) uint32 {
-	if d.numer == 0 {
-		return srcHz / d.integ
+// bmChipRouteIn connects one pad to one input signal: pad function GPIO,
+// matrix IN selector on the signal; no output enable.
+func bmChipRouteIn(pin int32, sig uint32) {
+	mux := i2sIoMuxBase + uintptr(pin)*4
+	mmio.Clear32(mux, i2sIoMuxMcuSel)
+	mmio.Set32(mux, i2sIoMuxFuncGPIO<<12|i2sIoMuxFunIE)
+	mmio.Write32(i2sGpioBase+i2sGpioInSel+uintptr(sig)*4,
+		uint32(pin)&i2sInSelMask|i2sSigInSelB)
+}
+
+// bmChipSigs returns the four matrix signal ids of one port (i2s_periph.c):
+// mclk, bclk, ws, sd - on this chip input and output share the id.
+func bmChipSigs(port int8) (mclk, bck, ws, sd uint32) {
+	if port == 0 {
+		return i2sSigI2S0Mclk, i2sSigI2S0Bck, i2sSigI2S0Ws, i2sSigI2S0Sd
 	}
-	temp := uint64(d.integ)*uint64(d.denom) + uint64(d.numer)
-	return uint32((uint64(srcHz)*uint64(d.denom) + temp/2) / temp)
+	return i2sSigI2S1Mclk, i2sSigI2S1Bck, i2sSigI2S1Ws, i2sSigI2S1Sd
 }
 
-// bckDiv returns the mclk/bclk division (integer; i2s_std.c:40-41).
-func bckDiv(mclkHz, bclkHz uint32) uint32 {
-	return mclkHz / bclkHz
+// bmChipRxSigs returns the RX direction's I_BCK/I_WS matrix signal ids
+// (i2s_periph.c s_rx_bck_sig/s_rx_ws_sig).
+func bmChipRxSigs(port int8) (bck, ws uint32) {
+	if port == 0 {
+		return 29, 30
+	}
+	return 35, 36
 }
 
-// mclkDivFeasible mirrors the driver's division-window check
-// (i2s_std.c:76-78): the source clock must exceed twice the mclk for an
-// internal source (min_mclk_div 1.99), and sclk/mclk must stay below the
-// 256-count div_n bound (ESP_ERR_INVALID_ARG otherwise).
-func mclkDivFeasible(sclkHz, mclkHz uint32) bool {
-	return sclkHz > mclkHz*2 && uint64(sclkHz)/uint64(mclkHz) < i2sDivNMax
+// bmChipSetDmaDest selects the GDMA as the direction's data destination
+// (S31 DEST register rx_destination b0 / tx_destination b1).
+func bmChipSetDmaDest(port int8, tx bool) {
+	if tx {
+		mmio.Clear32(bmChipReg(port, i2sRegDest), 1<<1)
+	} else {
+		mmio.Clear32(bmChipReg(port, i2sRegDest), 1<<0)
+	}
 }

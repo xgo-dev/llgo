@@ -11,6 +11,12 @@
 //	register/soc/ahb_dma_struct.h       the field positions (cited per field)
 package gdma
 
+import (
+	"unsafe"
+
+	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
+)
+
 const (
 	// gdmaBase is the HP AHB-DMA register window (reg_base.h:11).
 	gdmaBase uintptr = 0x20343000
@@ -184,4 +190,32 @@ func Free(ch int) {
 	if ch >= 0 && ch < gdmaChanPairs {
 		chInUse[ch] = false
 	}
+}
+
+// gdmaChipInit brings the S31 AHB-GDMA controller up: HP_SYS_CLKRST bus
+// clock on, register clock forced on, AHB master reset pulsed, and the
+// interrupt-memory window preset to the whole address space (the sequence
+// gdma_hal_ahb_init runs, ahb_dma_ll.h:66-141).
+func gdmaChipInit() {
+	clk := uintptr(hpClkrstBase + hpClkrstAhbPdmaCtrl0)
+	mmio.Set32(clk, hpAhbPdmaSysClkEn)
+	misc := gdmaBase + gdmaRegMiscConf
+	mmio.Set32(misc, gdmaMiscClkEn)
+	mmio.Set32(misc, gdmaMiscAhbmRst)
+	mmio.Clear32(misc, gdmaMiscAhbmRst)
+	mmio.Write32(gdmaBase+gdmaRegIntrMemStart, 0x2F000000)
+	mmio.Write32(gdmaBase+gdmaRegIntrMemEnd, 0x53FFFFFF)
+}
+
+// gdmaChipStartRX hands the head descriptor address to the RX engine and
+// starts the descriptor FSM (ahb_dma_ll_rx_set_desc_addr + _rx_start).
+func gdmaChipStartRX(ch int, head *Desc) {
+	mmio.Write32(inBlk(ch, gdmaRegInLinkAddr), uint32(uintptr(unsafe.Pointer(head))))
+	mmio.Write32(inBlk(ch, gdmaRegInLink), gdmaInLinkStart)
+}
+
+// gdmaChipStartTX is gdmaChipStartRX for the OUT direction.
+func gdmaChipStartTX(ch int, head *Desc) {
+	mmio.Write32(outBlk(ch, gdmaRegOutLinkAddr), uint32(uintptr(unsafe.Pointer(head))))
+	mmio.Write32(outBlk(ch, gdmaRegOutLink), gdmaOutLinkStart)
 }

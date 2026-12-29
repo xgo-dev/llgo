@@ -1,10 +1,10 @@
-//go:build llgo && baremetal && esp32s31
+//go:build llgo && baremetal && (esp32s31 || esp32s3)
 
 // The register-level RMT backend: no ESP-IDF, no FreeRTOS, no C glue. It
-// keeps the package's public API byte for byte (rmt.go) and drives the S31's
-// RMT group the way the IDF's esp_hal_rmt/esp_driver_rmt pair does, so a
-// plain `llgo build -target esp32s31` program can send and receive pulse
-// trains.
+// keeps the package's public API byte for byte (rmt.go) and drives the
+// chip's RMT group the way the IDF's esp_hal_rmt/esp_driver_rmt pair does,
+// so a plain `llgo build -target esp32s31|esp32s3` program can send and
+// receive pulse trains.
 //
 // The group is clocked from the 40 MHz crystal through a divide-by-4 group
 // prescaler (rmt_ll_set_group_clock_src(..., integral=4, denom=1, num=0) in
@@ -44,36 +44,14 @@ func bmValidPin(pin int32) bool {
 	return rmtPinGapMask&(uint64(1)<<uint(pin)) == 0
 }
 
-// bmInitGroup brings the RMT group up once: clock source XTAL / 4 = 10 MHz,
-// memory block forced on, direct APB memory access, register clock forced on,
-// pending interrupts cleared.
+// bmInitGroup brings the RMT group up once: chip clock source XTAL / 4 =
+// 10 MHz, memory block forced on, direct APB memory access, register clock
+// forced on, pending interrupts cleared.
 func bmInitGroup() {
 	if s_bmInited {
 		return
 	}
-	// Force the RMT memory power domain on (rmt_ll_mem_force_power_on).
-	mem := hpSysBase + hpRmtMemLpCtrl
-	mmio.Set32(mem, hpRmtMemForceCtl)
-	mmio.Clear32(mem, hpRmtMemLpEn)
-	// Group clock: bus clock on, reset pulse, XTAL source, div 4 (num 0 /
-	// den 1), functional clock on.
-	ctrl := hpClkrstBase + hpClkrstRmtCtrl
-	mmio.Set32(ctrl, hpRmtSysClkEn)
-	mmio.Set32(ctrl, hpRmtRstEn)
-	mmio.Clear32(ctrl, hpRmtRstEn)
-	v := mmio.Read32(ctrl)
-	v &^= hpRmtClkSrcMsk | hpRmtDivNumMsk | hpRmtNumerMsk | hpRmtDenomMsk
-	v |= (uint32(3) << hpRmtDivNumSh) | // divider integral 4 -> field 3
-		(uint32(0) << hpRmtNumerSh) |
-		(uint32(1) << hpRmtDenomSh) |
-		hpRmtClkEn
-	mmio.Write32(ctrl, v)
-	// SYS_CONF: direct APB memory access, memory clock forced on, memory
-	// not forced down, register clock on.
-	sc := mmio.Read32(rmtBase + rmtRegSysConf)
-	sc |= rmtSysApbFifoMask | rmtSysMemClkForceOn | rmtSysMemForcePu | rmtSysClkEn
-	sc &^= rmtSysMemForcePd
-	mmio.Write32(rmtBase+rmtRegSysConf, sc)
+	bmChipInitGroup()
 	// Clear every pending interrupt/event.
 	mmio.Write32(rmtBase+rmtRegIntClr, 0xFFFFFFFF)
 	s_bmInited = true
@@ -82,7 +60,7 @@ func bmInitGroup() {
 // bmRouteOut routes a pad to a peripheral output signal (IDF
 // gpio_hal_matrix_out shape); the peripheral owns the output enable.
 func bmRouteOut(pin int32, sig uint32) {
-	mux := ioMuxBase + uintptr(pin)*4
+	mux := ioMuxBase + ioMuxFirstOffset + uintptr(pin)*ioMuxStride
 	v := mmio.Read32(mux)
 	v &^= ioMuxMcuSelMsk
 	v |= ioMuxMcuSelGpio
@@ -94,7 +72,7 @@ func bmRouteOut(pin int32, sig uint32) {
 func bmRouteIn(pin int32, sig uint32, virtHigh bool) {
 	var sel uint32
 	if pin >= 0 {
-		mux := ioMuxBase + uintptr(pin)*4
+		mux := ioMuxBase + ioMuxFirstOffset + uintptr(pin)*ioMuxStride
 		v := mmio.Read32(mux)
 		v &^= ioMuxMcuSelMsk
 		v |= ioMuxMcuSelGpio | ioMuxFunIE
@@ -177,8 +155,7 @@ func send_(ch int32, words []uint32) int32 {
 	mmio.Clear32(conf, rmtTxMemRdRst|rmtTxApbMemRst)
 	doneBit := uint32(1) << (rmtIntTxEndBase + uint(ch))
 	mmio.Write32(rmtBase+rmtRegIntClr, doneBit)
-	mmio.Set32(conf, rmtTxConfUpdate)
-	mmio.Set32(conf, rmtTxStart)
+	mmio.Set32(conf, rmtTxConfUpdate|rmtTxStart)
 	timeoutCycles := uint32(1000 * 1000 * ticksPerUs()) // 1 s
 	if !bmWaitBit(doneBit, timeoutCycles) {
 		return 0x107 // ESP_ERR_TIMEOUT

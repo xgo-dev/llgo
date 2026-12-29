@@ -1,4 +1,4 @@
-//go:build !(llgo && baremetal && (esp32s31 || esp32c3))
+//go:build !(llgo && baremetal && (esp32s31 || esp32c3 || esp32s3))
 
 // Host coverage tests that drive temp.go through a scripted driver: the
 // bindings in temp_stub.go are package-level variables, so each test swaps

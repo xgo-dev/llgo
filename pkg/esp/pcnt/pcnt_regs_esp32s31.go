@@ -16,6 +16,8 @@
 //	include/soc/gpio_pins.h:16-17      GPIO_MATRIX_CONST_ONE 0x80, ZERO 0xC0
 package pcnt
 
+import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
+
 const (
 	pcntBase0 uintptr = 0x20389000
 	pcntBase1 uintptr = 0x2039D000
@@ -63,6 +65,8 @@ const (
 	// GPIO matrix input routing (gpio_reg.h:6326; gpio_pins.h:16-17).
 	gpioBase            uintptr = 0x20583000
 	ioMuxBase           uintptr = 0x20582000
+	ioMuxFirstOffset    uintptr = 0x00 // GPIO0_U at IO_MUX+0x00 on the S31
+	ioMuxStride         uintptr = 4
 	ioMuxFunIE          uint32  = 1 << 9
 	ioMuxMcuSelMsk      uint32  = 0x7 << 12
 	ioMuxMcuSelGpio     uint32  = 1 << 12
@@ -82,4 +86,52 @@ const (
 
 	pcntPinCount   = 62
 	pcntPinGapMask = uint64(1)<<29 | uint64(1)<<41
+
+	// Two PCNT instances of four units each.
+	pcntUnitCount = 8
 )
+
+var s_groupClocked [2]bool
+
+// bmChipUnitBase returns the register base of unit's PCNT instance.
+func bmChipUnitBase(unit int32) uintptr {
+	if unit/4 == 0 {
+		return pcntBase0
+	}
+	return pcntBase1
+}
+
+// bmChipEnableClock turns on one PCNT instance's APB clock and pulses its
+// reset (HP_SYS_CLKRST PCNT_CTRL0).
+func bmChipEnableClock(unit int32) {
+	group := unit / 4
+	if s_groupClocked[group] {
+		return
+	}
+	ctrl := hpClkrstBase + hpClkrstPcntCtrl
+	shift := uint(group) * 3
+	mmio.Set32(ctrl, hpPcntApbClkEn<<shift)
+	mmio.Set32(ctrl, hpPcntRstEn<<shift)
+	mmio.Clear32(ctrl, hpPcntRstEn<<shift)
+	s_groupClocked[group] = true
+}
+
+// bmPulseSig returns the GPIO-matrix pulse input signal for (unit, ch):
+// PCNTn_SIG_CHm_INu = base + ch*4 + unit_in_group.
+func bmPulseSig(unit, ch int32) uint32 {
+	base := pcntSigPulseBase0
+	if unit/4 == 1 {
+		base = pcntSigPulseBase1
+	}
+	return base + uint32(ch)*4 + uint32(unit%4)
+}
+
+// bmCtrlSig returns the GPIO-matrix control input signal for (unit, ch):
+// PCNTn_CTRL_CHm_INu = base + ch*4 + unit_in_group.
+func bmCtrlSig(unit, ch int32) uint32 {
+	base := pcntSigCtrlBase0
+	if unit/4 == 1 {
+		base = pcntSigCtrlBase1
+	}
+	return base + uint32(ch)*4 + uint32(unit%4)
+}

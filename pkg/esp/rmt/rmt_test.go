@@ -1,4 +1,4 @@
-//go:build !(llgo && baremetal && esp32s31)
+//go:build !(llgo && baremetal && (esp32s31 || esp32s3))
 
 // Host-build tests for the RMT surface: symbol encoding, validation/state
 // machine, error vocabulary and the honest-stub contract.

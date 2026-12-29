@@ -183,8 +183,11 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 		// esptool.py while flashing and therefore the hash won't be valid
 		// anymore.
 		spiSpeedSize := uint8(0x1f) // 80 MHz, 2 MiB
-		if flashMapped {
-			spiSpeedSize = 0x2f // 80 MHz, 4 MiB
+		if flashMapped || chip == "esp32s3" {
+			// 80 MHz, 4 MiB. The ESP32-S3 boards this target supports carry
+			// a 4 MiB flash (the header size nibble sets the ROM's
+			// chip_size, which bounds ROM spiflash addresses).
+			spiSpeedSize = 0x2f
 		}
 		binary.Write(outf, binary.LittleEndian, struct {
 			magic          uint8

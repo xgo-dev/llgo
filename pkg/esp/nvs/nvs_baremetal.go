@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3 || esp32s31)
+//go:build llgo && baremetal && (esp32c3 || esp32s31 || esp32s3)
 
 package nvs
 
@@ -7,11 +7,6 @@ import (
 	"unsafe"
 
 	"github.com/xgo-dev/llgo/pkg/esp/internal/flash"
-)
-
-const (
-	defaultNVSOffset uint32 = 0x9000
-	defaultNVSSize   uint32 = 0x6000
 )
 
 var (

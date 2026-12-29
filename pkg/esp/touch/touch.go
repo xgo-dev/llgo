@@ -122,13 +122,13 @@ func errOf(code int32) error {
 	return esperr.Coded(code, "")
 }
 
-// ChannelID identifies a touch channel by its hardware index. The S31
-// exposes 0..MaxChannel (14 channels); each maps onto a fixed GPIO (see the
-// GPIO function). Chan0/Chan1 = GPIO6/7 are Ethernet pins on
-// Function-CoreBoard-1 - avoid them there.
+// ChannelID identifies a touch channel by its package index: 0..MaxChannel
+// (14 channels); each maps onto a fixed GPIO (see the GPIO function). On the
+// S31 Chan0/Chan1 = GPIO6/7 are Ethernet pins on Function-CoreBoard-1 - avoid
+// them there.
 type ChannelID int32
 
-// The S31 channel range (SOC_TOUCH_MIN_CHAN_ID / SOC_TOUCH_MAX_CHAN_ID).
+// The channel range (SOC_TOUCH_MIN_CHAN_ID / SOC_TOUCH_MAX_CHAN_ID).
 const (
 	MinChannel ChannelID = 0
 	MaxChannel ChannelID = 13
@@ -137,27 +137,23 @@ const (
 // Named channels for the channels the S31 breaks out (the board notes of
 // Function-CoreBoard-1 claim Chan0/Chan1 = GPIO6/7 for Ethernet).
 const (
-	Chan2  ChannelID = 2  // GPIO8
-	Chan3  ChannelID = 3  // GPIO9
-	Chan4  ChannelID = 4  // GPIO10
-	Chan5  ChannelID = 5  // GPIO11
-	Chan6  ChannelID = 6  // GPIO12
-	Chan7  ChannelID = 7  // GPIO13
-	Chan8  ChannelID = 8  // GPIO14
-	Chan9  ChannelID = 9  // GPIO15
-	Chan10 ChannelID = 10 // GPIO16
-	Chan11 ChannelID = 11 // GPIO17
-	Chan12 ChannelID = 12 // GPIO18
-	Chan13 ChannelID = 13 // GPIO19
+	Chan2  ChannelID = 2
+	Chan3  ChannelID = 3
+	Chan4  ChannelID = 4
+	Chan5  ChannelID = 5
+	Chan6  ChannelID = 6
+	Chan7  ChannelID = 7
+	Chan8  ChannelID = 8
+	Chan9  ChannelID = 9
+	Chan10 ChannelID = 10
+	Chan11 ChannelID = 11
+	Chan12 ChannelID = 12
+	Chan13 ChannelID = 13
 )
 
-// gpioMap pins the S31 channel -> GPIO table the IDF keeps in
-// esp_hal_touch_sens/esp32s31/include/hal/touch_sensor_channel.h
-// (TOUCH_PAD_NUMx_GPIO_NUM): channels 0..13 map onto GPIO 6..19 in order.
-var gpioMap = [14]int32{6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}
-
 // GPIO returns the fixed GPIO a touch channel's pad lives on, or -1 for a
-// channel id outside the S31's range.
+// channel id outside the range. The channel -> GPIO table is per chip
+// (gpioMap in the chip's touch_gpio_*.go file).
 func GPIO(ch ChannelID) int32 {
 	if ch < MinChannel || ch > MaxChannel {
 		return -1

@@ -24,6 +24,8 @@
 //	esp_hal_ana_conv/esp32c3/temperature_sensor_periph.c:8-15  the attribute table
 package temp
 
+import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
+
 const (
 	// The sensor registers live inside the APB_SARADC block (no tsens_reg.h
 	// on this chip): temperature_sensor_ll_enable/get_raw_value drive
@@ -197,4 +199,26 @@ func parseDeltaT(word uint32) int32 {
 		return -int32(raw & efuseTempCalMagM)
 	}
 	return int32(raw & efuseTempCalMagM)
+}
+
+// bmChipPowerOn opens the SYSTEM bus clock, pulses the block reset, powers
+// the sensor up and selects XTAL (temperature_sensor_ll.h:57-106; the
+// driver's TEMPERATURE_SENSOR_CLK_SRC_DEFAULT, clk_tree_defs.h:201-205).
+func bmChipPowerOn() {
+	mmio.Set32(systemBase+systemPeripClkEn1, systemTsensClkEn) // sar_tsens_ctrl.c:48-49
+	mmio.Set32(systemBase+systemPeripRstEn1, systemTsensRst)   // the reset pulse
+	mmio.Clear32(systemBase+systemPeripRstEn1, systemTsensRst) // (temperature_sensor_ll.h:69-72)
+	mmio.Set32(tsensBase+tsensRegCtrl, tsensPu)                // ll_enable(true), sar_tsens_ctrl.c:52
+	mmio.Set32(tsensBase+tsensRegCtrl2, tsensClkSelXtal)       // ll_clk_sel(XTAL)
+}
+
+// bmChipPowerOff unwinds the power path (sar_tsens_ctrl.c:71-77).
+func bmChipPowerOff() {
+	mmio.Clear32(tsensBase+tsensRegCtrl, tsensPu)
+	mmio.Clear32(systemBase+systemPeripClkEn1, systemTsensClkEn)
+}
+
+// bmChipReadRaw reads the 8-bit measurement out of APB_TSENS_CTRL.
+func bmChipReadRaw() int32 {
+	return int32(mmio.Read32(tsensBase+tsensRegCtrl) & tsensOutMsk)
 }

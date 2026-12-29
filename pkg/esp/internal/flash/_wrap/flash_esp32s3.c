@@ -19,6 +19,9 @@ typedef int (*rom_spiflash_erase_sector_fn)(uint32_t sector);
 typedef int (*rom_spiflash_write_fn)(uint32_t dest_addr, const uint32_t *src, int32_t len);
 typedef int (*rom_spiflash_read_fn)(uint32_t src_addr, uint32_t *dest, int32_t len);
 typedef int (*rom_spiflash_unlock_fn)(void);
+typedef int (*rom_spiflash_config_param_fn)(uint32_t device_id, uint32_t chip_size,
+                                            uint32_t block_size, uint32_t sector_size,
+                                            uint32_t page_size, uint32_t status_mask);
 typedef uint32_t (*rom_cache_suspend_fn)(void);
 typedef void (*rom_cache_resume_fn)(uint32_t autoload);
 typedef void (*rom_cache_inv_all_fn)(void);
@@ -33,6 +36,13 @@ typedef void (*rom_cache_inv_all_fn)(void);
 #define ROM_CACHE_RESUME_DCACHE   ((rom_cache_resume_fn)0x400018c0u)
 #define ROM_CACHE_INV_ICACHE_ALL  ((rom_cache_inv_all_fn)0x400016d4u)
 #define ROM_CACHE_INV_DCACHE_ALL  ((rom_cache_inv_all_fn)0x400016e0u)
+/* esp_rom_spiflash_config_param writes the six-word legacy chip-info struct
+ * through the pointer at rom_spiflash_legacy_data (0x3fceffe4). The ROM
+ * bootloader leaves chip_size at its 2 MiB default for a raw app image, so
+ * configure it to the 4 MiB part the S3 target supports before any flash op
+ * (otherwise ROM spiflash refuses addresses at or above 2 MiB). */
+#define ROM_SPIFLASH_LEGACY_DATA_PTR (*(volatile uint32_t *const)0x3fceffe4u)
+#define ROM_SPIFLASH_CONFIG_PARAM ((rom_spiflash_config_param_fn)0x4004aeb4u)
 
 /* Both the code and its literal pool must live in IRAM: cache is suspended
  * while the ROM call runs, so a literal fetch from flash would fault. */
@@ -90,7 +100,20 @@ FLASH_IRAM static int32_t iram_erase_sector(uint32_t sector) {
     return (int32_t)rc;
 }
 
+static uint8_t s_chip_configured;
+
+static void flash_configure_chip(void) {
+    if (s_chip_configured) {
+        return;
+    }
+    uint32_t data = ROM_SPIFLASH_LEGACY_DATA_PTR;
+    uint32_t device_id = *(volatile uint32_t *)data;
+    ROM_SPIFLASH_CONFIG_PARAM(device_id, 4u << 20, 64u << 10, 4u << 10, 256u, 0xFFFFu);
+    s_chip_configured = 1;
+}
+
 int32_t llgo_esp_flash_read(uint32_t offset, void *dst, uint32_t len) {
+    flash_configure_chip();
     uint8_t *out = (uint8_t *)dst;
     while (len > 0) {
         uint32_t aligned = offset & ~3u;
@@ -111,6 +134,7 @@ int32_t llgo_esp_flash_read(uint32_t offset, void *dst, uint32_t len) {
 }
 
 int32_t llgo_esp_flash_write(uint32_t offset, const void *src, uint32_t len) {
+    flash_configure_chip();
     const uint8_t *in = (const uint8_t *)src;
     while (len > 0) {
         uint32_t aligned = offset & ~3u;
@@ -135,5 +159,6 @@ int32_t llgo_esp_flash_write(uint32_t offset, const void *src, uint32_t len) {
 }
 
 int32_t llgo_esp_flash_erase_sector(uint32_t sector) {
+    flash_configure_chip();
     return iram_erase_sector(sector);
 }

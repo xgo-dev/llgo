@@ -15,12 +15,11 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/esperr"
 )
 
-// TestGPIOMap pins the S31 channel->GPIO table to the
-// TOUCH_PAD_NUMx_GPIO_NUM values of
-// esp_hal_touch_sens/esp32s31/include/hal/touch_sensor_channel.h: a drifted
+// TestGPIOMap pins the channel->GPIO table to the chip's
+// TOUCH_PAD_NUMx_GPIO_NUM values (wantGPIOMap, per chip test file): a drifted
 // entry would document (and let a demo scan) the wrong pad.
 func TestGPIOMap(t *testing.T) {
-	want := [14]int32{6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}
+	want := wantGPIOMap
 	for ch, w := range want {
 		if got := GPIO(ChannelID(ch)); got != w {
 			t.Fatalf("GPIO(Chan%d) = %d, want %d (the IDF TOUCH_PAD_NUM%d_GPIO_NUM)", ch, got, w, ch)

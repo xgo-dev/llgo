@@ -1,4 +1,4 @@
-//go:build !(llgo && baremetal && esp32s31)
+//go:build !(llgo && baremetal && (esp32s31 || esp32s3))
 
 // Host coverage tests that drive touch.go through a scripted driver: the
 // bindings in touch_stub.go are package-level variables, so each test swaps

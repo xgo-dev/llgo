@@ -1,10 +1,13 @@
-//go:build llgo && baremetal && esp32c3
+//go:build llgo && baremetal && (esp32c3 || esp32s3)
 
-// The register-level temperature backend for the ESP32-C3: no ESP-IDF, no
-// FreeRTOS, no glue template. It keeps the package's public API byte for
-// byte (temp.go) and drives the C3's tsens block the way the IDF's
-// esp_driver_tsens + esp_hw_support power path does, so a plain
-// `llgo build -target esp32c3-flash` program can read the die temperature.
+// The register-level temperature backend for the ESP32-C3 and ESP32-S3: no
+// ESP-IDF, no FreeRTOS, no glue template. It keeps the package's public API
+// byte for byte (temp.go) and drives the chip's tsens block the way the
+// IDF's esp_driver_tsens + esp_hw_support power path does, so a plain
+// `llgo build -target esp32c3-flash|esp32s3` program can read the die
+// temperature. Both chips share the tsens v1 analog front end and conversion
+// table; the per-chip hooks in the register tables own the power-up and
+// raw-read sequences.
 //
 // The backend is chosen by build tags: every non-baremetal build keeps the
 // honest stub (temp_stub.go); the baremetal S31 build keeps its own
@@ -173,12 +176,8 @@ func install(rangeMinC, rangeMaxC, allowPD int32) int32 {
 	}
 	bmRecMin = tsensNotUsed
 	bmRecMax = tsensNotUsed
-	bmRegi2cSarUp1()                                           // sar_tsens_ctrl.c:45
-	mmio.Set32(systemBase+systemPeripClkEn1, systemTsensClkEn) // sar_tsens_ctrl.c:48-49
-	mmio.Set32(systemBase+systemPeripRstEn1, systemTsensRst)   // the reset pulse
-	mmio.Clear32(systemBase+systemPeripRstEn1, systemTsensRst) // (temperature_sensor_ll.h:69-72)
-	mmio.Set32(tsensBase+tsensRegCtrl, tsensPu)                // ll_enable(true), sar_tsens_ctrl.c:52
-	mmio.Set32(tsensBase+tsensRegCtrl2, tsensClkSelXtal)       // ll_clk_sel(XTAL), the driver default
+	bmRegi2cSarUp1() // sar_tsens_ctrl.c:45
+	bmChipPowerOn()  // bus clock, reset pulse, sensor power (+ clock select)
 	if !bmSetRange(tsensAttributes[bmIdx].regVal) {
 		return erFail // the bridge never went idle
 	}
@@ -237,7 +236,7 @@ func readMilli(outMilliC *int32) int32 {
 // recorded range walk the branch chain to a new row, reprogram the DAC,
 // wait the 300 us and re-read (temperature_sensor_hal.c:47-100).
 func bmHalDegreeTracked() int32 {
-	out := int32(mmio.Read32(tsensBase+tsensRegCtrl) & tsensOutMsk)
+	out := bmChipReadRaw()
 	degree := halDegree(tsensAttributes[bmIdx].offset, out)
 	if bmRecMin != tsensNotUsed && degree >= bmRecMin && degree <= bmRecMax {
 		return degree
@@ -247,7 +246,7 @@ func bmHalDegreeTracked() int32 {
 	bmRecMax = tsensAttributes[bmIdx].rMax
 	bmSetRange(tsensAttributes[bmIdx].regVal)
 	bmDelayUS(300)
-	out = int32(mmio.Read32(tsensBase+tsensRegCtrl) & tsensOutMsk)
+	out = bmChipReadRaw()
 	return halDegree(tsensAttributes[bmIdx].offset, out)
 }
 
@@ -278,8 +277,7 @@ func uninstall() int32 {
 	if bmStarted {
 		return erInvalidState
 	}
-	mmio.Clear32(tsensBase+tsensRegCtrl, tsensPu)
-	mmio.Clear32(systemBase+systemPeripClkEn1, systemTsensClkEn)
+	bmChipPowerOff()
 	mmio.Set32(anaConfigReg, anaI2cSarForcePD)
 	mmio.Clear32(anaConfig2Reg, anaI2cSarForcePu)
 	bmRegi2cSarUpDone = false

@@ -1,10 +1,10 @@
-//go:build llgo && baremetal && esp32s31
+//go:build llgo && baremetal && (esp32s31 || esp32s3)
 
 // The register-level PCNT backend: no ESP-IDF, no FreeRTOS, no C glue. It
 // keeps the package's public API byte for byte (pcnt.go) and drives the
-// S31's two PCNT instances the way the IDF's esp_hal_pcnt/esp_driver_pcnt
-// pair does, so a plain `llgo build -target esp32s31` program can count pulses
-// on any input pin.
+// chip's PCNT instances the way the IDF's esp_hal_pcnt/esp_driver_pcnt pair
+// does, so a plain `llgo build -target esp32s31|esp32s3` program can count
+// pulses on any input pin.
 //
 // Per group the backend follows pcnt_acquire_group_handle: APB clock gate on,
 // module reset pulse, then the unit's clk_en bit, comparator events disabled,
@@ -24,26 +24,13 @@ package pcnt
 
 import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 
-var s_groupClocked [2]bool
-
-func bmBase(group int32) uintptr {
-	if group == 0 {
-		return pcntBase0
-	}
-	return pcntBase1
+func bmBase(unit int32) uintptr {
+	return bmChipUnitBase(unit)
 }
 
-// bmEnableGroup turns on one PCNT instance's APB clock and pulses its reset.
-func bmEnableGroup(group int32) {
-	if s_groupClocked[group] {
-		return
-	}
-	ctrl := hpClkrstBase + hpClkrstPcntCtrl
-	shift := uint(group) * 3
-	mmio.Set32(ctrl, hpPcntApbClkEn<<shift)
-	mmio.Set32(ctrl, hpPcntRstEn<<shift)
-	mmio.Clear32(ctrl, hpPcntRstEn<<shift)
-	s_groupClocked[group] = true
+// bmEnableGroup turns on the PCNT instance's APB clock and pulses its reset.
+func bmEnableGroup(unit int32) {
+	bmChipEnableClock(unit)
 }
 
 func bmValidPin(pin int32) bool {
@@ -59,7 +46,7 @@ func bmValidPin(pin int32) bool {
 func bmRouteIn(pin int32, sig uint32, invert bool, virtHigh bool) {
 	var sel uint32
 	if pin >= 0 {
-		mux := ioMuxBase + uintptr(pin)*4
+		mux := ioMuxBase + ioMuxFirstOffset + uintptr(pin)*ioMuxStride
 		v := mmio.Read32(mux)
 		v &^= ioMuxMcuSelMsk
 		v |= ioMuxMcuSelGpio | ioMuxFunIE
@@ -83,13 +70,12 @@ func bmRouteIn(pin int32, sig uint32, invert bool, virtHigh bool) {
 
 // init_ is the unit-init backend.
 func init_(unit int32, highLimit int32, lowLimit int32, filter uint32) int32 {
-	if unit < 0 || unit >= MaxUnits {
+	if unit < 0 || unit >= pcntUnitCount {
 		return errBadUnit
 	}
-	group := unit / 4
 	local := unit % 4
-	bmEnableGroup(group)
-	base := bmBase(group)
+	bmEnableGroup(unit)
+	base := bmBase(unit)
 	ctrlReg := base + pcntRegCtrl
 	// Enable the module's register clock gate before touching other regs.
 	mmio.Set32(ctrlReg, pcntCtrlClkEn)
@@ -120,7 +106,7 @@ func configChannel_(unit int32, ch int32,
 	pos, neg, high, low int32,
 	invEdge, invLevel int32,
 	virtEdge, virtLevel int32) int32 {
-	if unit < 0 || unit >= MaxUnits {
+	if unit < 0 || unit >= pcntUnitCount {
 		return errBadUnit
 	}
 	if ch < 0 || ch > 1 {
@@ -130,19 +116,10 @@ func configChannel_(unit int32, ch int32,
 		(levelPin < -1 || (levelPin >= 0 && !bmValidPin(levelPin))) {
 		return errBadPin
 	}
-	group := unit / 4
-	local := uint32(unit % 4)
-	var pulseBase, ctrlBase uint32
-	if group == 0 {
-		pulseBase, ctrlBase = pcntSigPulseBase0, pcntSigCtrlBase0
-	} else {
-		pulseBase, ctrlBase = pcntSigPulseBase1, pcntSigCtrlBase1
-	}
-	off := uint32(ch)*4 + local
-	bmRouteIn(edgePin, pulseBase+off, invEdge != 0, virtEdge != 0)
-	bmRouteIn(levelPin, ctrlBase+off, invLevel != 0, virtLevel != 0)
+	bmRouteIn(edgePin, bmPulseSig(unit, ch), invEdge != 0, virtEdge != 0)
+	bmRouteIn(levelPin, bmCtrlSig(unit, ch), invLevel != 0, virtLevel != 0)
 
-	u := bmBase(group) + uintptr(local)*pcntUnitStride
+	u := bmBase(unit) + uintptr(unit%4)*pcntUnitStride
 	reg := u + pcntRegConf0
 	v := mmio.Read32(reg)
 	if ch == 0 {
@@ -169,13 +146,12 @@ func configChannel_(unit int32, ch int32,
 }
 
 func bmCtrl(unit int32) (uintptr, int32) {
-	group := unit / 4
-	return bmBase(group) + pcntRegCtrl, unit % 4
+	return bmBase(unit) + pcntRegCtrl, unit % 4
 }
 
 // start_ resumes counting: clear the unit's pause bit.
 func start_(unit int32) int32 {
-	if unit < 0 || unit >= MaxUnits {
+	if unit < 0 || unit >= pcntUnitCount {
 		return errBadUnit
 	}
 	reg, local := bmCtrl(unit)
@@ -185,7 +161,7 @@ func start_(unit int32) int32 {
 
 // stop_ pauses counting: set the unit's pause bit.
 func stop_(unit int32) int32 {
-	if unit < 0 || unit >= MaxUnits {
+	if unit < 0 || unit >= pcntUnitCount {
 		return errBadUnit
 	}
 	reg, local := bmCtrl(unit)
@@ -195,7 +171,7 @@ func stop_(unit int32) int32 {
 
 // clear_ pulses the unit's counter reset bit.
 func clear_(unit int32) int32 {
-	if unit < 0 || unit >= MaxUnits {
+	if unit < 0 || unit >= pcntUnitCount {
 		return errBadUnit
 	}
 	reg, local := bmCtrl(unit)
@@ -207,15 +183,14 @@ func clear_(unit int32) int32 {
 
 // count_ reads the unit's signed 16-bit counter.
 func count_(unit int32, out *int32) int32 {
-	if unit < 0 || unit >= MaxUnits {
+	if unit < 0 || unit >= pcntUnitCount {
 		return errBadUnit
 	}
 	if out == nil {
 		return errBadUnit
 	}
-	group := unit / 4
 	local := unit % 4
-	reg := bmBase(group) + pcntRegCntBase + uintptr(local)*4
+	reg := bmBase(unit) + pcntRegCntBase + uintptr(local)*4
 	*out = int32(int16(uint16(mmio.Read32(reg) & 0xFFFF)))
 	return 0
 }
@@ -223,7 +198,7 @@ func count_(unit int32, out *int32) int32 {
 // deinit_ stops and clears the unit; the group clock stays on so other units
 // of the same instance keep working.
 func deinit_(unit int32) int32 {
-	if unit < 0 || unit >= MaxUnits {
+	if unit < 0 || unit >= pcntUnitCount {
 		return errBadUnit
 	}
 	if e := stop_(unit); e != 0 {

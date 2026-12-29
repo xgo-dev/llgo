@@ -16,6 +16,8 @@
 //	include/soc/gpio_sig_map.h:496-503 RMT_SIG_IN0..3 / OUT0..3 = 246..249
 package rmt
 
+import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
+
 const (
 	rmtBase    uintptr = 0x20355000
 	rmtMemBase uintptr = 0x20355800
@@ -113,6 +115,8 @@ const (
 	// GPIO matrix routing.
 	gpioBase            uintptr = 0x20583000
 	ioMuxBase           uintptr = 0x20582000
+	ioMuxFirstOffset    uintptr = 0x00 // GPIO0_U at IO_MUX+0x00 on the S31
+	ioMuxStride         uintptr = 4
 	ioMuxFunIE          uint32  = 1 << 9
 	ioMuxMcuSelMsk      uint32  = 0x7 << 12
 	ioMuxMcuSelGpio     uint32  = 1 << 12
@@ -135,3 +139,32 @@ const (
 	// 10 MHz), short enough for a responsive blocking Receive.
 	rmtRxIdleThres uint32 = 1000
 )
+
+// bmChipInitGroup brings the S31 RMT group up: memory power domain forced
+// on, group clock XTAL / 4 = 10 MHz, direct APB memory access and the
+// register clock forced on.
+func bmChipInitGroup() {
+	// Force the RMT memory power domain on (rmt_ll_mem_force_power_on).
+	mem := hpSysBase + hpRmtMemLpCtrl
+	mmio.Set32(mem, hpRmtMemForceCtl)
+	mmio.Clear32(mem, hpRmtMemLpEn)
+	// Group clock: bus clock on, reset pulse, XTAL source, div 4 (num 0 /
+	// den 1), functional clock on.
+	ctrl := hpClkrstBase + hpClkrstRmtCtrl
+	mmio.Set32(ctrl, hpRmtSysClkEn)
+	mmio.Set32(ctrl, hpRmtRstEn)
+	mmio.Clear32(ctrl, hpRmtRstEn)
+	v := mmio.Read32(ctrl)
+	v &^= hpRmtClkSrcMsk | hpRmtDivNumMsk | hpRmtNumerMsk | hpRmtDenomMsk
+	v |= (uint32(3) << hpRmtDivNumSh) | // divider integral 4 -> field 3
+		(uint32(0) << hpRmtNumerSh) |
+		(uint32(1) << hpRmtDenomSh) |
+		hpRmtClkEn
+	mmio.Write32(ctrl, v)
+	// SYS_CONF: direct APB memory access, memory clock forced on, memory
+	// not forced down, register clock on.
+	sc := mmio.Read32(rmtBase + rmtRegSysConf)
+	sc |= rmtSysApbFifoMask | rmtSysMemClkForceOn | rmtSysMemForcePu | rmtSysClkEn
+	sc &^= rmtSysMemForcePd
+	mmio.Write32(rmtBase+rmtRegSysConf, sc)
+}
