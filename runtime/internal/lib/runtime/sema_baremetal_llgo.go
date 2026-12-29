@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -19,7 +19,7 @@
 package runtime
 
 // Fiber-backed semaphore and notify list for the baremetal RV32 fiber
-// scheduler (build tag: llgo && baremetal && tinygo.riscv32 && !nogc — the
+// scheduler (build tag: llgo && baremetal && llgo.baremetal.fiber && !nogc — the
 // esp32c3/esp32s31 fiber-scheduler targets), mirroring sema_wasm_single_llgo.go.
 // One hart runs every G cooperatively, so contention never needs memory
 // synchronization: acquire parks the current G through a SchedulerWaiter and

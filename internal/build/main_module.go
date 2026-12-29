@@ -79,13 +79,15 @@ func needsWasmRuntimeScheduler(ctx *context) bool {
 }
 
 // baremetalFiberTags reports whether the target/source tag combination is
-// one the fiber scheduler backend compiles for: baremetal RV32 without nogc.
+// one the fiber scheduler backend compiles for: baremetal fiber targets
+// (llgo.baremetal.fiber, set by the riscv32-esp and esp32s3 target
+// definitions) without nogc.
 func baremetalFiberTags(export *crosscompile.Export, conf *Config) bool {
 	tags := export.BuildTags
 	if slices.Contains(tags, "nogc") || slices.Contains(splitSourcePatchBuildTags(conf.Tags), "nogc") {
 		return false
 	}
-	return slices.Contains(tags, "baremetal") && slices.Contains(tags, "tinygo.riscv32")
+	return slices.Contains(tags, "baremetal") && slices.Contains(tags, "llgo.baremetal.fiber")
 }
 
 // needsBaremetalFiberScheduler reports whether the native entry must hand
@@ -99,7 +101,7 @@ func needsBaremetalFiberScheduler(ctx *context) bool {
 
 // fiberDefaultGoroutineStackSize injects the target default-stack-size for
 // baremetal fiber targets that have no explicit stack size, floored at the
-// 2048 bytes the RV32 targets configure.
+// 2048 bytes the targets configure.
 func fiberDefaultGoroutineStackSize(conf *Config, export *crosscompile.Export) uint64 {
 	if conf.BuildMode != BuildModeExe || !baremetalFiberTags(export, conf) {
 		return 0
@@ -118,7 +120,7 @@ func validateBaremetalFiber(conf *Config, export *crosscompile.Export) error {
 	if conf.BuildMode == BuildModeExe || !baremetalFiberTags(export, conf) {
 		return nil
 	}
-	return fmt.Errorf("baremetal RV32 fiber targets do not support build mode %s", conf.BuildMode)
+	return fmt.Errorf("baremetal fiber targets do not support build mode %s", conf.BuildMode)
 }
 
 // genMainModule generates the main entry module for an llgo program.

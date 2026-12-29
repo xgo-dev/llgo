@@ -95,12 +95,14 @@ SECTIONS
   .text : ALIGN(4)
   {
     _irom_start = .;
-    /* Xtensa l32r can only reference a literal pool located below the
-       instruction (within 256 KiB), so literal pools come before the code. */
-    *(.literal .literal.* .literal1 .literal1.*)
     KEEP(*(.text._start))
     KEEP(*(SORT_NONE(.init)))
-    *(.text .stub .text.* .gnu.linkonce.t.*)
+    /* Xtensa l32r reaches a literal pool within +-256 KiB. Keep each input
+       file's literal sections next to its code by listing the patterns in a
+       single wildcard block: the linker walks input files/sections in order,
+       so .literal.<func> lands beside .text.<func>. Pooling every literal at
+       the start of .text breaks once the image exceeds ~256 KiB. */
+    *(.literal .literal.* .literal1 .literal1.* .text .stub .text.* .gnu.linkonce.t.*)
     *(.gnu.warning)
     KEEP(*(SORT_NONE(.fini)))
     . = ALIGN(4);

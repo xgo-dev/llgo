@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -21,7 +21,7 @@ package runtime
 import "unsafe"
 
 // Callback timer list for time.After/NewTimer/NewTicker/AfterFunc on the
-// RV32 fiber-scheduler baremetal targets, fed by the scheduler loop next to
+// fiber-scheduler baremetal targets, fed by the scheduler loop next to
 // the sleepers (sleep_fiber_baremetal.go). Every hook runs on the single
 // hart: user goroutines insert and remove records through the Baremetal*
 // API (called from the time hooks in internal/lib/runtime), and the

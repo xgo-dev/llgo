@@ -93,16 +93,16 @@ func TestStackVarBudgetFollowsFixedGoroutineStacks(t *testing.T) {
 	} else if !strings.Contains(ir, "runtime.MakeSlice") {
 		t.Errorf("overflowed stack make did not fall back to the heap helper:\n%s", ir)
 	}
-	// 2048 - 256 overhead = 1792 usable bytes: a budget-exact 2048-byte array
-	// must fall to the heap, 224 elements (1792 bytes) stay on the stack, and
-	// one element more (1800 bytes) must not.
+	// 2048 - 384 overhead = 1664 usable bytes: a budget-exact 2048-byte array
+	// must fall to the heap, 208 elements (1664 bytes) stay on the stack, and
+	// one element more (1672 bytes) must not.
 	if ir := makeIR(2048, 256); strings.Contains(ir, "MakeSliceBuffer") {
 		t.Errorf("budget-exact stack make consumed the whole fiber stack:\n%s", ir)
 	}
-	if ir := makeIR(2048, 224); !strings.Contains(ir, "MakeSliceBuffer") {
+	if ir := makeIR(2048, 208); !strings.Contains(ir, "MakeSliceBuffer") {
 		t.Errorf("budget-exact stack make lost the stack buffer path:\n%s", ir)
 	}
-	if ir := makeIR(2048, 225); strings.Contains(ir, "MakeSliceBuffer") {
+	if ir := makeIR(2048, 209); strings.Contains(ir, "MakeSliceBuffer") {
 		t.Errorf("stack make one element over the budget kept the stack buffer:\n%s", ir)
 	}
 
@@ -118,11 +118,11 @@ func TestStackVarBudgetFollowsFixedGoroutineStacks(t *testing.T) {
 	if ir := allocIR(2048, 256); strings.Contains(ir, "alloca") {
 		t.Errorf("budget-exact stack local consumed the whole fiber stack:\n%s", ir)
 	}
-	// 224 * 8 bytes == 1792 usable bytes exactly stays a stack local.
-	if ir := allocIR(2048, 224); !strings.Contains(ir, "alloca") {
+	// 208 * 8 bytes == 1664 usable bytes exactly stays a stack local.
+	if ir := allocIR(2048, 208); !strings.Contains(ir, "alloca") {
 		t.Errorf("budget-exact stack local lost stack storage:\n%s", ir)
 	}
-	if ir := allocIR(2048, 225); strings.Contains(ir, "alloca") {
+	if ir := allocIR(2048, 209); strings.Contains(ir, "alloca") {
 		t.Errorf("stack local one element over the budget kept its alloca:\n%s", ir)
 	}
 }

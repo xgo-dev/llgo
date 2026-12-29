@@ -426,7 +426,8 @@ _kernel_vector:
 
     .org _vector_table + 0x340
 _user_vector:
-    j _trap_halt
+    wsr a0, EXCSAVE1
+    j _handle_user_exc
 
     .org _vector_table + 0x3C0
 _double_vector:
@@ -439,3 +440,124 @@ _trap_halt:
     rsil a2, 15
 1:  waiti 0
     j 1b
+
+// User exception vector (0x340). With PS.UM set, the MOVSP "alloca" exception
+// (EXCCAUSE 5) is delivered here: the windowed ABI relies on a handler that
+// rotates back to the MOVSP window, fixes PS.OWB and re-enters the matching
+// window-underflow vector. Other exceptions are fatal.
+_handle_user_exc:
+    rsr a0, EXCCAUSE
+    bnei a0, 5, 1f
+    j _xt_alloca_exc
+1:
+    bnei a0, 1, 2f
+    j _xt_syscall_exc
+2:
+    rsr a0, EXCSAVE1
+    j _trap_halt
+
+// MOVSP alloca exception (ported from ESP-IDF _xt_alloca_exc). On entry the
+// interruptee's a0 is in EXCSAVE1, and the registers of the window being
+// extended have been spilled to its stack frame, so a0-a3 are scratch.
+    .balign 4
+_xt_alloca_exc:
+    rsr a0, WINDOWBASE
+    rotw -1
+    rsr a2, PS
+    extui a3, a2, 8, 4
+    xor a3, a3, a4
+    rsr a4, EXCSAVE1
+    slli a3, a3, 8
+    xor a2, a2, a3
+    wsr a2, PS
+    rsync
+    bbsi a4, 31, 2f
+    j _window_underflow4
+2:
+    rotw -1
+    bbsi a8, 30, 3f
+    j _window_underflow8
+3:
+    rotw -1
+    j _window_underflow12
+
+// Syscall exception (EXCCAUSE 1). newlib's Xtensa setjmp issues `syscall 0`
+// to flush all caller register windows to their stack spill areas before it
+// copies them into the jmp_buf. Spilling needs the hardware window-overflow
+// trap, which requires PS.EXCM=0 and PS.WOE=1, so this handler saves the
+// interrupted state, temporarily enables window overflow at INTLEVEL 15,
+// runs SPILL_ALL_WINDOWS (the IDF/Zephyr `and a12,a12,a12; rotw ...` idiom),
+// restores PS, advances EPC1 past the 3-byte syscall instruction and returns
+// via rfe. Only syscall 0 is meaningful; other numbers return -1 in a2.
+_xt_syscall_exc:
+    // Leave the 16-byte base save area the hardware spilled at [sp-16, sp)
+    // untouched: newlib's setjmp copies it into jmp_buf right after syscall.
+    addi a1, a1, -80
+    s32i a2, a1, 0
+    s32i a3, a1, 4
+    s32i a4, a1, 8
+    s32i a5, a1, 12
+    s32i a6, a1, 16
+    s32i a7, a1, 20
+    s32i a8, a1, 24
+    s32i a9, a1, 28
+    s32i a10, a1, 32
+    s32i a11, a1, 36
+    s32i a12, a1, 40
+    s32i a13, a1, 44
+    s32i a14, a1, 48
+    s32i a15, a1, 52
+    rsr a2, PS
+    s32i a2, a1, 56
+    rsr a2, EPC1
+    s32i a2, a1, 60
+
+    // PS: INTLEVEL 15, UM, WOE, EXCM cleared
+    movi a2, 1
+    slli a2, a2, 18
+    addi a2, a2, 0x2f
+    wsr a2, PS
+    rsync
+
+    addi a1, a1, 80           // original interrupted sp
+    // SPILL_ALL_WINDOWS for 64 address registers (16 rotating panes)
+    and a12, a12, a12
+    rotw 3
+    and a12, a12, a12
+    rotw 3
+    and a12, a12, a12
+    rotw 3
+    and a12, a12, a12
+    rotw 3
+    and a12, a12, a12
+    rotw 4
+    addi a1, a1, -80
+
+    l32i a2, a1, 56
+    wsr a2, PS
+    rsync
+
+    l32i a2, a1, 60
+    addi a2, a2, 3
+    wsr a2, EPC1
+    rsync
+
+    l32i a2, a1, 0
+    movi a3, -1
+    movnez a2, a3, a2         // syscall 0 keeps a2 == 0, others get -1
+    l32i a3, a1, 4
+    l32i a4, a1, 8
+    l32i a5, a1, 12
+    l32i a6, a1, 16
+    l32i a7, a1, 20
+    l32i a8, a1, 24
+    l32i a9, a1, 28
+    l32i a10, a1, 32
+    l32i a11, a1, 36
+    l32i a12, a1, 40
+    l32i a13, a1, 44
+    l32i a14, a1, 48
+    l32i a15, a1, 52
+    addi a1, a1, 80
+    rsr a0, EXCSAVE1
+    rfe

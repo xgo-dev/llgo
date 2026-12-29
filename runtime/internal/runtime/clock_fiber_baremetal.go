@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -20,25 +20,19 @@ package runtime
 
 import _ "unsafe" // for go:linkname
 
-// Monotonic clock for the RV32 fiber-scheduler baremetal targets, read from
-// the RISC-V cycle CSR through _wrap/clock_riscv32.c.
+// Monotonic clock for the fiber-scheduler baremetal targets. The raw 32-bit
+// counter read (RISC-V cycle CSR/SYSTIMER on RV32, Xtensa CCOUNT on S3) is
+// supplied by the per-architecture clock_*_baremetal_*.go files.
 //
-// RV32 exposes only the low 32 bits of the counter, so every reader goes
-// through a wrap-safe forward-distance extension: the modular uint32
-// difference is true forward progress on this single-hart runtime (the
-// counter never runs backwards between two cooperative reads), and it stays
-// exact as long as consecutive reads land within one full window (2^32
-// ticks - 17.9 s at a 240 MHz cycle CSR, 268 s at a 16 MHz SYSTIMER) of
-// each other. baremetalWakeSleepers feeds its
-// raw reading back into the extension while sleepers are parked, which is
-// what keeps the bound under long sleeps: the deadline spin itself reads
-// the bare CSR without refreshing it.
-
-//go:linkname riscv32Cycle C.llgoRiscv32Cycle
-func riscv32Cycle() uint32
-
-//go:linkname riscv32TicksPerUs C.llgoTimeTicksPerUs
-func riscv32TicksPerUs() uint32
+// The counter exposes only 32 bits, so every reader goes through a wrap-safe
+// forward-distance extension: the modular uint32 difference is true forward
+// progress on this single-hart runtime (the counter never runs backwards
+// between two cooperative reads), and it stays exact as long as consecutive
+// reads land within one full window (2^32 ticks - 17.9 s at a 240 MHz cycle
+// CSR, 268 s at a 16 MHz SYSTIMER, ~107 s at 40 MHz CCOUNT) of each other.
+// baremetalWakeSleepers feeds its raw reading back into the extension while
+// sleepers are parked, which is what keeps the bound under long sleeps: the
+// deadline spin itself reads the bare counter without refreshing it.
 
 // baremetalTicksPerUs converts between the clock domain and nanoseconds:
 // ns = ticks * 1000 / rate, cycles = ns * rate / 1000. It starts at the
@@ -46,11 +40,11 @@ func riscv32TicksPerUs() uint32
 // as the C clock reports one (every conversion re-reads it - a plain
 // static getter on the C side). Targets whose clock file calibrates (the
 // ESP32 C3/S31 SYSTIMER sources) make every duration exact; the generic
-// RV32 clock keeps reporting zero and the nominal stays.
+// RV32 and ESP32-S3 CCOUNT clocks keep reporting zero and the nominal stays.
 var baremetalTicksPerUs = uint64(baremetalCpuMHz)
 
 func baremetalClockRate() uint64 {
-	if t := riscv32TicksPerUs(); t != 0 {
+	if t := baremetalClockTicksPerUs(); t != 0 {
 		baremetalTicksPerUs = uint64(t)
 	}
 	return baremetalTicksPerUs
@@ -78,7 +72,7 @@ func baremetalExtend(now uint32) uint64 {
 // baremetalCycles returns the wrap-extended cycle count since the first
 // clock read.
 func baremetalCycles() uint64 {
-	return baremetalExtend(riscv32Cycle())
+	return baremetalExtend(baremetalRawCycle())
 }
 
 // BaremetalNanoTime reports the monotonic clock in nanoseconds. The

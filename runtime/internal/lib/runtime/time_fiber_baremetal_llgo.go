@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc && go1.23
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc && go1.23
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.

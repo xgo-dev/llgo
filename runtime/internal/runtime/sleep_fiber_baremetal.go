@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -18,8 +18,8 @@
 
 package runtime
 
-// Scheduler sleeper list for time.Sleep on the RV32 fiber-scheduler
-// baremetal targets. Sleep records the goroutine with a cycle-domain
+// Scheduler sleeper list for time.Sleep on the fiber-scheduler baremetal
+// targets. Sleep records the goroutine with a cycle-domain
 // deadline on its own stack (parked stacks are collector roots through the
 // StackRootsHook), parks, and the scheduler loop wakes expired sleepers
 // whenever it picks work. Deadlines live in the clock file's tick domain -
@@ -77,7 +77,7 @@ func baremetalSleepSegment(ns int64) {
 		// Pool exhausted: busy-wait out the deadline instead of allocating
 		// (same burn profile as the scheduler's own baremetalSleepWait).
 		deadline := baremetalSleepDeadline(ns)
-		for int32(deadline-riscv32Cycle()) > 0 {
+		for int32(deadline-baremetalRawCycle()) > 0 {
 		}
 		return
 	}
@@ -135,7 +135,7 @@ func baremetalSleepDeadline(ns int64) uint32 {
 	// ticks * 1000 / rate. The product fits: ns is at most
 	// maxSleepNsAt(rate), defined so this conversion saturates exactly at
 	// maxSleepCycles.
-	return riscv32Cycle() + uint32(uint64(ns)*rate/1000)
+	return baremetalRawCycle() + uint32(uint64(ns)*rate/1000)
 }
 
 // maxSleepNsAt expresses maxSleepCycles in nanoseconds at the given tick
@@ -175,7 +175,7 @@ func baremetalWakeSleepers() bool {
 	if baremetalSleepers == nil {
 		return false
 	}
-	now := riscv32Cycle()
+	now := baremetalRawCycle()
 	baremetalExtend(now)
 	woken := false
 	var prev *baremetalSleeper
@@ -267,7 +267,7 @@ func baremetalSleepWait() bool {
 			return false
 		}
 		if baremetalIdleSleepEnabled {
-			if d := baremetalNextIdleTicks(riscv32Cycle()); d > 0 {
+			if d := baremetalNextIdleTicks(baremetalRawCycle()); d > 0 {
 				baremetalIdleSleep(d)
 			}
 		}

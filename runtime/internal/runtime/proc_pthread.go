@@ -1,4 +1,4 @@
-//go:build (!llgo || !wasm || (wasip1 && llgo.wasi_threads)) && !(llgo && baremetal && tinygo.riscv32 && !nogc)
+//go:build (!llgo || !wasm || (wasip1 && llgo.wasi_threads)) && !(llgo && baremetal && llgo.baremetal.fiber && !nogc)
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.

@@ -1,6 +1,6 @@
-//go:build linux && baremetal && (!llgo || !tinygo.riscv32 || nogc) && !llgo.singlecontext
+//go:build linux && baremetal && (!llgo || !llgo.baremetal.fiber || nogc) && !llgo.singlecontext
 
-// The llgo baremetal RV32 fiber targets (llgo && baremetal && tinygo.riscv32
+// The llgo baremetal fiber targets (llgo && baremetal && llgo.baremetal.fiber
 // && !nogc) compile sema_baremetal_llgo.go instead: pthread_once and the
 // pthread condition behind this file are libnosys stubs there. The
 // single-context Cortex-M runtime (llgo.singlecontext) compiles

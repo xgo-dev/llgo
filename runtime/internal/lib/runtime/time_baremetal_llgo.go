@@ -1,7 +1,7 @@
-//go:build baremetal && go1.23 && (!llgo || !tinygo.riscv32 || nogc)
+//go:build baremetal && go1.23 && (!llgo || !llgo.baremetal.fiber || nogc)
 
-// The llgo RV32 fiber-scheduler baremetal targets (llgo && baremetal &&
-// tinygo.riscv32 && !nogc) compile time_fiber_baremetal_llgo.go instead: a
+// The llgo fiber-scheduler baremetal targets (llgo && baremetal &&
+// llgo.baremetal.fiber && !nogc) compile time_fiber_baremetal_llgo.go instead: a
 // real cycle-clock nanotime and a scheduler-parked time.Sleep.
 
 package runtime

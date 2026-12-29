@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -54,31 +54,14 @@ type baremetalFiberContext struct {
 	stackHi uintptr
 }
 
-// Fiber swap-frame layout shared with _wrap/context_riscv32.c. The frame
-// keeps ra plus all twelve RV32I callee-saved integer registers (s0-s11 =
-// x8,x9,x18-x27), the a0 argument slot, and the RV32F callee-saved float
-// state (fs0-fs11 = f8,f9,f18-f27 plus fcsr): the target json of hard-float
-// builds (esp32s31-f) compiles _wrap/context_riscv32.c with an F-extension
-// march whose __riscv_flen turns on the fsw/flw/frcsr/fscsr fill; soft-float
-// targets compile the same layout without touching the f register file. The
-// callee-saved f set is the only live-across-call FP state: every yield is
-// the fiberSwap call boundary (see the frame comment in context_riscv32.c),
-// so caller-saved fa/ft registers need no slots. The frame stays at the
-// psABI's 16-byte stack alignment.
-const (
-	fiberFrameSize   = 112
-	fiberFrameRAOff  = 0
-	fiberFrameArgOff = 52
-)
-
 // Fiber stacks for Gs that no configured size covers (see SetPthreadStackSize
 // and the target's default-stack-size): the build side always injects a
 // non-zero floor for fiber targets, so this fallback only covers targets that
 // resolve without one. Fiber stacks are guarded at every cooperative swap:
 // llgoFiberSwap fatals with "goroutine stack overflow" when the outgoing
 // fiber's sp crossed its stack floor or the floor canary is smashed. The
-// guard is checkpoint-granular (see _wrap/context_riscv32.c), so keep frame
-// sizes conservative or pass an explicit stack size regardless.
+// guard is checkpoint-granular (see the per-architecture context_*.c files),
+// so keep frame sizes conservative or pass an explicit stack size regardless.
 const (
 	defaultBaremetalGoroutineStack = 8 << 10
 	defaultBaremetalMainStack      = 16 << 10
@@ -89,28 +72,12 @@ const (
 // that a frame wrote at or below the floor since the last swap - including
 // excursions whose sp recovered before the next yield, which the sp bound
 // alone would miss. Value chosen nonzero and away from zero-fill; the C
-// mirror in _wrap/context_riscv32.c must stay in sync.
+// mirrors in _wrap/context_*.c must stay in sync.
 const fiberStackCanary = uintptr(0x5afec0de)
 
-// fiberStackGuardMargin mirrors llgoFiberGuardMargin in
-// _wrap/context_riscv32.c: the swap frame (112) plus the canary word (4)
-// that every future swap-out needs between the floor and the live sp. The
-// make-slice guard below uses the same bound so a backing array that would
-// reach the floor fatals before it can smash the canary.
-const fiberStackGuardMargin = fiberFrameSize + 4
-
-// fiberMinStackSize floors explicit stack sizes so the swap guard's math
-// always holds. The guard margin (116: 112-byte swap frame + 4-byte canary
-// word, see llgoFiberGuardMargin in _wrap/context_riscv32.c) plus the
-// initial swap frame (112) must fit above the floor even after the 16-byte
-// alignment round-down of the top shaves up to 15 bytes: 116+112+15 = 243 is
-// the bare correctness minimum. The floor keeps 13 bytes of entry-stub
-// working room beyond that, so a fresh fiber can at least enter its entry
-// stub before any further use is judged on its merits. A stack this small
-// still fatals at its first real yield - every usable goroutine stack comes
-// from the target's default-stack-size floor (2048); this only guards
-// against tiny explicit -goroutine-stack-size values.
-const fiberMinStackSize = 256
+// fiberFrameSize, fiberStackGuardMargin and fiberMinStackSize are
+// architecture-specific and live in proc_fiber_baremetal_{riscv32,xtensa}.go
+// next to the initBaremetalFiber that builds the initial frame.
 
 // TODO: the swap-point guard above is checkpoint-granular like TinyGo's
 // task.Pause canary; catching overflow at every function entry instead would
@@ -162,10 +129,10 @@ var baremetalSched struct {
 func fiberSwap(from, to *baremetalFiberContext)
 
 // fiberStackOverflow is the terminal path of the swap guard
-// (llgoFiberStackOverflow in _wrap/context_riscv32.c): it drains stdio, sends
-// the fatal line through the device _write and exits via semihosting. The
-// make-slice guard reuses it so both stack-overflow reporters print the same
-// line through the same channel.
+// (llgoFiberStackOverflow in the per-architecture _wrap/context_*.c files):
+// it drains stdio, sends the fatal line through the device _write and exits
+// the program. The make-slice guard reuses it so both stack-overflow
+// reporters print the same line through the same channel.
 //
 //go:linkname fiberStackOverflow C.llgoFiberStackOverflow
 func fiberStackOverflow(from *baremetalFiberContext)
@@ -193,11 +160,6 @@ var baremetalStackEnd [0]byte
 
 //go:linkname baremetalGetSP llgo.stackSave
 func baremetalGetSP() unsafe.Pointer
-
-// The baremetal fiber scheduler requires the conservative collector's stack
-// hook, so the C fiber helpers link through the LLGoFiles chain in z_rt.go
-// only for this backend.
-const fiberLLGoFiles = "; _wrap/context_riscv32.c"
 
 func initRuntimeContext(ctx *runtimeContext, callergp *g, status uint32) *g {
 	gp := initG(ctx, callergp, status)
@@ -377,38 +339,6 @@ func freeFiberStack(stack unsafe.Pointer) {
 		return
 	}
 	FreeRoot(stack)
-}
-
-// initBaremetalFiber allocates gp's fiber stack and writes the initial swap
-// frame so the first fiberSwap enters entry with arg in a0.
-func initBaremetalFiber(gp *g, entry unsafe.Pointer, arg unsafe.Pointer, stackSize uintptr) bool {
-	if stackSize == 0 {
-		stackSize = defaultBaremetalGoroutineStack
-	}
-	// Keep the stack large enough for the guard's math (see
-	// fiberMinStackSize): top-64 must stay above stackLo+68 even in the
-	// worst alignment case, or the first swap out would false-fatal and
-	// park the initial frame on the canary word.
-	if stackSize < fiberMinStackSize {
-		stackSize = fiberMinStackSize
-	}
-	stack := allocFiberStack(stackSize)
-	if stack == nil {
-		return false
-	}
-	ctx := &gp.context.platform.context
-	ctx.stackLo = uintptr(unsafe.Pointer(stack))
-	// Keep the RISC-V psABI 16-byte stack alignment; llgoFiberSwap's frames
-	// preserve it for every later switch.
-	top := (ctx.stackLo + stackSize) &^ 15
-	ctx.stackHi = top
-	// Mark the stack floor for the swap guard (see fiberStackCanary).
-	*(*uintptr)(stack) = fiberStackCanary
-	frame := unsafe.Pointer(top - fiberFrameSize)
-	*(*uintptr)(unsafe.Add(frame, fiberFrameRAOff)) = uintptr(entry)
-	*(*uintptr)(unsafe.Add(frame, fiberFrameArgOff)) = uintptr(arg)
-	ctx.sp = uintptr(frame)
-	return true
 }
 
 // freeBaremetalFiber releases one dead G's fiber stack and context. It must

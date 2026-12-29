@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc && esp32s31.flash
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc && esp32s31.flash
 
 // C-callable PSRAM segment gate for the one target whose collector grows
 // into external RAM. Radio scan windows silently fault PSRAM loads (see

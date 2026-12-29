@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc && esp32s31.flash
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc && esp32s31.flash
 
 package tinygogc
 

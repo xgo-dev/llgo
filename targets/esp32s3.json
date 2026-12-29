@@ -3,7 +3,7 @@
 	"llvm-target": "xtensa",
 	"cpu": "esp32s3",
 	"features": "+bool,+clamps,+coprocessor,+debug,+density,+dfpaccel,+div32,+esp32s3ops,+exception,+fp,+highpriinterrupts,+interrupt,+loop,+mac16,+minmax,+miscsr,+mul32,+mul32high,+nsa,+prid,+regprotect,+rvector,+s32c1i,+sext,+threadptr,+windowed",
-	"build-tags": ["esp32s3", "esp"],
+	"build-tags": ["esp32s3", "esp", "llgo.baremetal.fiber"],
 	"serial": "usb",
 	"linker": "ld.lld",
 	"default-stack-size": 8192,

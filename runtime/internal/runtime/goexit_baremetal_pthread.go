@@ -1,4 +1,4 @@
-//go:build baremetal && !(llgo && tinygo.riscv32 && !nogc)
+//go:build baremetal && !(llgo && llgo.baremetal.fiber && !nogc)
 
 package runtime
 

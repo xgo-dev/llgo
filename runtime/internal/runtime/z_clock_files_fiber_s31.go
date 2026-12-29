@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc && esp32s31
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc && esp32s31
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -25,4 +25,4 @@ package runtime
 // reach the C3 family (see _wrap/clock_riscv32_systimer_s31.c). The
 // alternative C file pairs live in z_clock_files_fiber.go /
 // z_clock_files_fiber_c3.go.
-const clockRiscv32LLGoFiles = "; _wrap/clock_riscv32_systimer_s31.c"
+const clockBaremetalLLGoFiles = "; _wrap/clock_riscv32_systimer_s31.c"

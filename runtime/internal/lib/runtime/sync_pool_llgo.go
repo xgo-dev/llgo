@@ -1,6 +1,6 @@
-//go:build !llgo || !baremetal || !tinygo.riscv32 || nogc
+//go:build !llgo || !baremetal || !llgo.baremetal.fiber || nogc
 
-// The llgo baremetal RV32 fiber targets (llgo && baremetal && tinygo.riscv32
+// The llgo baremetal fiber targets (llgo && baremetal && llgo.baremetal.fiber
 // && !nogc) compile sync_pool_baremetal_llgo.go instead: the psync.Once and
 // pthread TLS behind this file are libnosys stubs there.
 

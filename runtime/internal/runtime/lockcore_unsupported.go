@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !tinygo.riscv32
+//go:build llgo && baremetal && !llgo.baremetal.fiber
 
 package runtime
 

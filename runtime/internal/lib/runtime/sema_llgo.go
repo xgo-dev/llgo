@@ -1,6 +1,6 @@
-//go:build (darwin && !(llgo && baremetal && tinygo.riscv32 && !nogc)) || (linux && (!baremetal || !llgo || !tinygo.riscv32 || nogc)) || windows || (llgo && wasip1 && wasm && llgo.wasi_threads)
+//go:build (darwin && !(llgo && baremetal && llgo.baremetal.fiber && !nogc)) || (linux && (!baremetal || !llgo || !llgo.baremetal.fiber || nogc)) || windows || (llgo && wasip1 && wasm && llgo.wasi_threads)
 
-// The llgo baremetal RV32 fiber targets (llgo && baremetal && tinygo.riscv32
+// The llgo baremetal fiber targets (llgo && baremetal && llgo.baremetal.fiber
 // && !nogc) compile sema_baremetal_llgo.go instead: the pthread condition and
 // psync.Once behind the notify list below are libnosys stubs there.
 

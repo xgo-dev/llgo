@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc && esp32c3
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc && esp32c3
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -23,4 +23,4 @@ package runtime
 // reads the SYSTIMER unit-0 counter (40 MHz XTAL on real silicon; see
 // _wrap/clock_riscv32_systimer_c3.c). The alternative C file pair lives in
 // z_clock_files_fiber.go.
-const clockRiscv32LLGoFiles = "; _wrap/clock_riscv32_systimer_c3.c"
+const clockBaremetalLLGoFiles = "; _wrap/clock_riscv32_systimer_c3.c"
