@@ -298,6 +298,12 @@ func osNanotime() int64 {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
+func osSignalNanotime() int64 {
+	return osNanotime()
+}
+
+//go:nosplit
 func osWalltimeNs() int64 {
 	sec, nsec := jsWalltime()
 	return sec*1_000_000_000 + int64(nsec)
