@@ -572,16 +572,14 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				rtAnyIdlePHasWork() ||
 				(!rechecked && rtAtomicLoad32(&rtSpinningMs) == 0 && rtAnyStealableWork())) {
 				if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
-					rechecked = true
+					rechecked, firstSpawnTurn = true, true
 					rtAttachP(mp, gotP)
 					rtWorkerWakingClear(&workerWaking)
 					continue
 				}
 			}
 		} else if !mp.isMain && !cachesFlushed {
-			// Excess worker without a P: flush local caches once so idle extra
-			// Ms hold zero Go heap spans or cframes without repeating work on
-			// spurious wakes.
+			// Excess worker without P: flush local caches once before parking.
 			gcFlushAndReleaseMCache(mp)
 			rtFlushMCFrameCache(mp)
 			cachesFlushed = true
@@ -608,10 +606,10 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			}
 			dispTracked = rtPreemptEnterDispatch(mp)
 			if firstG != nil {
-				rechecked = false
-				cachesFlushed = false
-				wokenFromPark = false
+				rechecked, cachesFlushed, wokenFromPark = false, false, false
 				_ = rtRunCoroChain(mp, firstG, done)
+			} else if mp.p != nil {
+				firstSpawnTurn = true
 			}
 			continue
 		}
@@ -734,6 +732,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
 				rtAttachP(mp, gotP)
 				rtWorkerWakingClear(&workerWaking)
+				firstSpawnTurn = true
 				rtTimersPoll(osNanotime())
 			} else if rtExtTimerWaiterCount() > 0 {
 				if rtTimersPoll(osNanotime()) > 0 {

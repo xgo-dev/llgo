@@ -127,40 +127,17 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 		skipCABIParamLoad: make(map[int]bool),
 	}
 
-	// Build inline site scopes and inlinedAt location chain.
+	// Build inline site scopes and inlinedAt location chain. In lineTableOnly
+	// mode resolve entries lazily on demand so pure inlined leaf functions with
+	// zero calls/traps emit zero !DISubprogram / !DILocation metadata.
 	if len(sp.InlSites) > 0 {
 		fds.inlScopeIDs = make([]int, len(sp.InlSites))
 		fds.inlFileIDs = make([]int, len(sp.InlSites))
 		fds.inlCallLocIDs = make([]int, len(sp.InlSites))
-		for i, inl := range sp.InlSites {
-			fds.inlScopeIDs[i] = ds.internInlinedSubprogram(inl.CalleeSym, inl.CalleeLoc)
-			fds.inlFileIDs[i] = ds.mdFileForIdx(inl.CalleeLoc.FileIdx)
-		}
-		var resolveInlCallLoc func(idx int, depth int) int
-		resolveInlCallLoc = func(idx int, depth int) int {
-			if fds.inlCallLocIDs[idx] > 0 {
-				return fds.inlCallLocIDs[idx]
+		if !e.lineTableOnly {
+			for i := range sp.InlSites {
+				e.ensureInlSite(fds, i, 0)
 			}
-			inl := sp.InlSites[idx]
-			callLine := inl.CallLoc.Line
-			if callLine == 0 {
-				callLine = inl.Line
-			}
-			scope := spID
-			baseFile := fileID
-			inlinedAt := -1
-			if inl.Parent >= 0 && int(inl.Parent) < len(sp.InlSites) && depth < len(sp.InlSites) {
-				scope = fds.inlScopeIDs[inl.Parent]
-				baseFile = fds.inlFileIDs[inl.Parent]
-				inlinedAt = resolveInlCallLoc(int(inl.Parent), depth+1)
-			}
-			scope = ds.internFileScope(scope, inl.CallLoc.FileIdx, baseFile)
-			locID := ds.internLoc(callLine, inl.CallLoc.Col, scope, inlinedAt)
-			fds.inlCallLocIDs[idx] = locID
-			return locID
-		}
-		for i := range sp.InlSites {
-			resolveInlCallLoc(i, 0)
 		}
 	}
 
@@ -575,7 +552,7 @@ func (e *emitter) emitOptimizedParamDebugValue(
 			for _, pc := range pieces {
 				pExpr := "%p" + strconv.Itoa(pc.LLVMParamIdx)
 				if pc.Coerce.Kind == cabi.CoerceArray && pc.Coerce.Count > 1 {
-					elemCT := cabi.CoerceType{Kind: pc.Coerce.Elem}
+					elemCT := pc.Coerce.ElemType()
 					elemTyStr := elemCT.LLVMString()
 					elemBits := elemCT.Size(e.rt.addrSize) * 8
 					arrTyStr := pc.Coerce.LLVMString()

@@ -106,20 +106,22 @@ func (d *Driver) compileAndCachePlannedShard(
 		}
 		return ArtifactRef{}, fmt.Errorf("dag: materialize shard %s: %w", plan.ShardID(shardIdx), merr)
 	}
+	shardID := shardCGU.ID
 	llvmStart := time.Now()
 	out, cerr := d.backend.CompileCGU(shardCGU, backendOpts)
+	shardCGU = nil
 	if cerr != nil {
 		if singleShard {
 			return ArtifactRef{}, fmt.Errorf("dag: llvm codegen %s: %w", pPath, cerr)
 		}
-		return ArtifactRef{}, fmt.Errorf("dag: llvm shard %s: %w", shardCGU.ID, cerr)
+		return ArtifactRef{}, fmt.Errorf("dag: llvm shard %s: %w", shardID, cerr)
 	}
 	payload, perr := selectBackendArtifact(out, backendOpts)
 	if perr != nil {
 		if singleShard {
 			return ArtifactRef{}, fmt.Errorf("dag: llvm codegen %s: %w", pPath, perr)
 		}
-		return ArtifactRef{}, fmt.Errorf("dag: llvm shard %s: %w", shardCGU.ID, perr)
+		return ArtifactRef{}, fmt.Errorf("dag: llvm shard %s: %w", shardID, perr)
 	}
 	llvmEnd := time.Now()
 	counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
@@ -129,9 +131,9 @@ func (d *Driver) compileAndCachePlannedShard(
 			"bytes": len(payload),
 		})
 	} else {
-		trace.recordSpan("llvm:"+shardCGU.ID, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
+		trace.recordSpan("llvm:"+shardID, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
 			"pkg":   pPath,
-			"shard": shardCGU.ID,
+			"shard": shardID,
 			"bytes": len(payload),
 		})
 	}
@@ -141,12 +143,13 @@ func (d *Driver) compileAndCachePlannedShard(
 		if singleShard {
 			return ArtifactRef{}, fmt.Errorf("dag: cache L3 artifact %s: %w", pPath, serr)
 		}
-		return ArtifactRef{}, fmt.Errorf("dag: cache L3 shard %s: %w", shardCGU.ID, serr)
+		return ArtifactRef{}, fmt.Errorf("dag: cache L3 shard %s: %w", shardID, serr)
 	}
 	if aliasKey != nil {
 		_ = copyCachedObjectAlias(diskCache, *aliasKey, ref, needPCLN)
 	}
 	counters.rebuiltCnt.Add(1)
+	maybeReclaimBoundedShardMemory(taskWeight)
 	return ref, nil
 }
 

@@ -355,6 +355,7 @@ func regionCanExitToSSA(
 	valPos []int,
 	users [][]ssa.ValueID,
 	usedInCtrl []bool,
+	readOnlyCell bool,
 ) bool {
 	inRegion := func(vid ssa.ValueID) bool {
 		b := fn.ValueBlock(vid)
@@ -386,7 +387,7 @@ func regionCanExitToSSA(
 		if isWholeLoadFrom(uv, ptrID, elemT) || isWholeStoreTo(uv, ptrID, elemT) {
 			continue
 		}
-		if !validateTaintedUse(pkg, fn, facts, opts, uv, ptrID, inT, push) {
+		if !validateTaintedUse(pkg, fn, facts, opts, uv, ptrID, ptrID, readOnlyCell, inT, push) {
 			return false
 		}
 	}
@@ -401,7 +402,7 @@ func regionCanExitToSSA(
 				return false
 			}
 			uv := fn.Value(uid)
-			if !validateTaintedUse(pkg, fn, facts, opts, uv, cur, inT, push) {
+			if !validateTaintedUse(pkg, fn, facts, opts, uv, cur, ptrID, readOnlyCell, inT, push) {
 				return false
 			}
 		}
@@ -594,6 +595,8 @@ func validateTaintedUse(
 	opts Options,
 	uv goir.Value,
 	taintedArg ssa.ValueID,
+	rootPtrID ssa.ValueID,
+	readOnlyCell bool,
 	inT map[ssa.ValueID]bool,
 	push func(ssa.ValueID) bool,
 ) bool {
@@ -614,6 +617,29 @@ func validateTaintedUse(
 		return uv.NumArgs() >= 2 && uv.ArgID(0) == taintedArg && uv.ArgID(1) != taintedArg && !inT[uv.ArgID(1)]
 	case goir.OpMemZero:
 		return uv.NumArgs() >= 1 && uv.ArgID(0) == taintedArg
+	case goir.OpMakeClosure:
+		// A read-only cell (never written in or after the region) captured by
+		// a closure whose body strictly reads through that env cell (including
+		// forwarding it to read-only nested closures, e.g. sync.Once.Do with
+		// sort.Slice) stays immutable forever, so exiting back to SSA is sound.
+		if !readOnlyCell || taintedArg != rootPtrID {
+			return false
+		}
+		callee := pkg.Func(uv.SymName())
+		if !callee.Valid() || !callee.IsDefined() {
+			return false
+		}
+		matched := false
+		for ai := range uv.NumArgs() {
+			if uv.ArgID(ai) != taintedArg {
+				continue
+			}
+			matched = true
+			if !isReadOnlyClosureCellField(pkg, callee, ai, 0) {
+				return false
+			}
+		}
+		return matched
 	case goir.OpCall:
 		calleeSym := uv.SymName()
 		if calleeSym == "internal/abi.NoEscape" {
@@ -628,7 +654,12 @@ func validateTaintedUse(
 		}
 		es := lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape()
 		for ai := range uv.NumArgs() {
-			if uv.ArgID(ai) == taintedArg && (es.ParamEscapes(ai) || es.ParamAliasesReturn(ai)) {
+			// A non-readonly callee can store taintedArg (via abi.NoEscape) or
+			// uintptr(taintedArg) into *taintedArg (e.g. strings.Builder.copyCheck,
+			// sync.copyChecker.check) while still reporting !ParamEscapes. Reloading
+			// the struct into SSA on region exit and re-materializing it at a new
+			// address would invalidate that self-address.
+			if uv.ArgID(ai) == taintedArg && (es.ParamEscapes(ai) || es.ParamAliasesReturn(ai) || !es.ParamReadOnly(ai)) {
 				return false
 			}
 		}

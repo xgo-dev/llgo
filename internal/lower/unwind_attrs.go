@@ -71,9 +71,15 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec, o
 		}
 		if coldResume {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
+			if optimizeSize {
+				spec.Attr |= lir.AttrMinSize
+			}
 		}
 	} else if fn.IsNoInline() {
 		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
+		if optimizeSize {
+			spec.Attr |= lir.AttrMinSize
+		}
 	}
 }
 
@@ -527,7 +533,7 @@ func applyRecoverDeferFuncAttrs(fn goir.Func, spec *lir.FuncSpec, mayRecover map
 	if mayRecover[fn.Sym()] {
 		if hasDefer {
 			spec.Attr |= lir.AttrNoInline | lir.AttrNoTailCalls
-		} else if spec.HasAttr(lir.AttrPreserveFP) {
+		} else if spec.HasAttr(lir.AttrPreserveFP) || spec.HasAttr(lir.AttrPreserveFPNonLeaf) {
 			spec.Attr |= lir.AttrNoTailCalls
 		}
 	}
@@ -719,33 +725,4 @@ func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta
 		}
 	}
 	fn.Spec.Attr |= lir.AttrNoUnwind
-}
-
-// applyDisableOptAndInlineAttrs propagates per-package -gcflags=-N/-l through LLVM/LTO.
-func applyDisableOptAndInlineAttrs(cgu *lir.CGU, disableOpt, disableInline bool) {
-	if cgu == nil || (!disableOpt && !disableInline) {
-		return
-	}
-	for _, fn := range cgu.Funcs {
-		if fn == nil || fn.NumBlocks() == 0 || fn.Spec.Linkage == lir.LinkAvailableExternally {
-			continue
-		}
-		if disableOpt {
-			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint | lir.AttrOptSize | lir.AttrMinSize)) |
-				lir.AttrOptNone | lir.AttrNoInline
-		}
-		if disableInline {
-			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint)) | lir.AttrNoInline
-			for bi := range fn.NumBlocks() {
-				b := fn.Block(ssa.BlockID(bi))
-				for vi := range b.NumValues() {
-					v := fn.Value(b.ValueID(vi))
-					if (v.Op == lir.OpCall || v.Op == lir.OpCallIndirect) &&
-						!strings.HasPrefix(v.AuxSym, "llvm.") {
-						v.AddFlags(lir.FlagNoInline)
-					}
-				}
-			}
-		}
-	}
 }

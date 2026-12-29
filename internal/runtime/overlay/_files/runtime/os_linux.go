@@ -166,6 +166,18 @@ func osNanotime() int64 {
 	return int64(ts.sec)*1_000_000_000 + int64(ts.nsec)
 }
 
+// osSignalNanotime reads the monotonic clock via a raw Linux kernel syscall
+// with a stack-local timespec, avoiding vDSO closure dispatch and its
+// gTLS.closureCtx write inside async signal handlers such as SIGPROF.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func osSignalNanotime() int64 {
+	var ts linuxTimespec
+	rawSyscall5(sysNrClockGettime, linuxClockMonotonic, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
+	return int64(ts.sec)*1_000_000_000 + int64(ts.nsec)
+}
+
 //go:nosplit
 func osWalltimeNs() int64 {
 	var ts linuxTimespec

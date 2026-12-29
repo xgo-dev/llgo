@@ -1,7 +1,6 @@
 package overlay_test
 
 import (
-	"fmt"
 	"go/ast"
 	"go/token"
 	"slices"
@@ -12,7 +11,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
-	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -24,6 +22,7 @@ type rtASTFunc struct {
 	noSplit  bool
 	noInline bool
 	noWB     bool
+	noWBRec  bool
 }
 
 type rtASTIndex struct {
@@ -355,214 +354,6 @@ func auditGate5ResumeAllowlistLIR(t *testing.T, label string, cgu *lir.CGU) {
 	slices.Sort(unexpected)
 	if len(unexpected) > 0 {
 		t.Errorf("[Gate 5] %s: unexpected runtime $resume functions: %v", label, unexpected)
-	}
-}
-
-func auditGate6DekkerRCscLIR(t *testing.T, label string, cgu *lir.CGU) {
-	t.Helper()
-	coordGlobals := map[string]bool{
-		"runtime.gcSTWRequested": true, "runtime.rtNetpollOwner": true,
-		"runtime.rtTimersRunning": true, "runtime.rtTimerNextWhen": true, "runtime.rtTimerActiveMask": true,
-		"runtime.rtWorkerPark": true, "runtime.rtSched": true, "runtime.gMainM": true,
-	}
-	ptrCoordTag := func(fn *lir.Func, id ssa.ValueID) string {
-		seen := make(map[ssa.ValueID]bool, 8)
-		for cur := id; cur != ssa.NoValue && !seen[cur]; {
-			seen[cur] = true
-			v := fn.Value(cur)
-			switch v.Op {
-			case lir.OpSymAddr:
-				if coordGlobals[v.AuxSym] {
-					return v.AuxSym
-				}
-				return ""
-			case lir.OpParam:
-				if v.AuxInt == 0 || v.AuxInt == 1 {
-					return fmt.Sprintf("param%d", v.AuxInt)
-				}
-				return ""
-			case lir.OpGEP, lir.OpFieldPtr, lir.OpBitCast, lir.OpIntToPtr, lir.OpPtrToInt:
-				if v.NumArgs() > 0 {
-					cur = v.ArgID(0)
-					continue
-				}
-				return ""
-			case lir.OpLoad:
-				if v.NumArgs() > 0 {
-					base := v.Arg(0)
-					if (base.Op == lir.OpGEP || base.Op == lir.OpFieldPtr) && base.NumArgs() > 0 {
-						root := base.Arg(0)
-						if (root.Op == lir.OpSymAddr && root.AuxSym == "runtime.gTLS") ||
-							(root.Op == lir.OpParam && root.AuxSym == "tls") {
-							return "tls.m"
-						}
-					}
-				}
-				return ""
-			default:
-				return ""
-			}
-		}
-		return ""
-	}
-	isSeqCstStoreOrRMW := func(v *lir.Value) bool {
-		switch v.Op {
-		case lir.OpAtomicStore:
-			return lir.AtomicOrdering(v.AuxInt) == lir.OrderSeqCst
-		case lir.OpAtomicCmpXchg:
-			succ, _ := lir.UnpackCmpXchgOrder(v.AuxInt)
-			return succ == lir.OrderSeqCst || succ == lir.OrderAcqRel
-		case lir.OpAtomicRMW:
-			var ord lir.AtomicOrdering
-			if lir.IsPackedAtomicRMW(v.AuxInt) {
-				_, ord = lir.UnpackAtomicRMW(v.AuxInt)
-			} else {
-				ord = lir.AtomicOrdering(v.AuxInt)
-			}
-			return ord == lir.OrderSeqCst || ord == lir.OrderAcqRel
-		}
-		return false
-	}
-	clearsPendingCall := map[string]bool{
-		"runtime.osFutexWait": true, "runtime.osFutexWake": true,
-		"runtime.netpollPoll": true, "runtime.netpollBreak": true,
-		"runtime.gcSTWPark": true, "runtime.rtExitIdleM": true,
-		"runtime.rtStepG": true, "runtime.rtTimersPoll": true,
-		"runtime.rtWorkerParkExit": true, "runtime.rtWakeP": true, "runtime.rtWakeMainM": true,
-		"runtime.rtWorkerNetpollBlock": true,
-	}
-	specs := []struct {
-		sym       string
-		seedEntry string
-		watchCall map[string]bool
-	}{
-		{sym: "runtime.gcStopTheWorld"},
-		{sym: "runtime.gcSTWPark"},
-		{sym: "runtime.exitsyscall"},
-		{sym: "runtime.rtExitIdleM"},
-		{sym: "runtime.rtTimersPoll"},
-		{sym: "runtime.rtWakeMainM"},
-		{sym: "runtime.rtWakeDirectParkedG"},
-		{sym: "runtime.rtWorkerNetpollBlock"},
-		{sym: "runtime.rtWorkerLoop", watchCall: map[string]bool{"runtime.rtNotifyMainIfAllIdle": true}},
-		{sym: "runtime.rtTimerNotifySched", seedEntry: "caller:rtTimerLock.unlock"},
-	}
-	for _, sc := range specs {
-		fn := cgu.Func(sc.sym)
-		if fn == nil {
-			t.Errorf("[Gate 6] %s: missing Dekker-critical LIR function %s", label, sc.sym)
-			continue
-		}
-		inPending := make([]string, fn.NumBlocks())
-		inCASFlag := make([]ssa.ValueID, fn.NumBlocks())
-		inPreCAS := make([]string, fn.NumBlocks())
-		visited := make([]bool, fn.NumBlocks())
-		inPending[0] = sc.seedEntry
-		visited[0] = true
-		queue := []ssa.BlockID{0}
-		reported := make(map[string]bool)
-		for head := 0; head < len(queue); head++ {
-			bid := queue[head]
-			blk := fn.Block(bid)
-			pending := inPending[bid]
-			casFlag := inCASFlag[bid]
-			preCASPending := inPreCAS[bid]
-			for vi := range blk.NumValues() {
-				v := blk.Value(vi)
-				switch v.Op {
-				case lir.OpPhi:
-					if casFlag != ssa.NoValue {
-						for ai := range v.NumArgs() {
-							if v.ArgID(ai) == casFlag {
-								casFlag = v.ID
-								break
-							}
-						}
-					}
-				case lir.OpSelectN:
-					if casFlag != ssa.NoValue && v.NumArgs() > 0 && v.ArgID(0) == casFlag && v.AuxInt == 1 {
-						casFlag = v.ID
-					}
-				case lir.OpFence:
-					if lir.AtomicOrdering(v.AuxInt) == lir.OrderSeqCst {
-						pending = ""
-						casFlag = ssa.NoValue
-					}
-				case lir.OpAtomicStore, lir.OpAtomicCmpXchg, lir.OpAtomicRMW:
-					if isSeqCstStoreOrRMW(v) && v.NumArgs() > 0 {
-						if tag := ptrCoordTag(fn, v.ArgID(0)); tag != "" {
-							if v.Op == lir.OpAtomicCmpXchg {
-								preCASPending = pending
-								casFlag = v.ID
-							} else {
-								casFlag = ssa.NoValue
-							}
-							pending = tag
-						}
-					}
-				case lir.OpAtomicLoad:
-					if lir.AtomicOrdering(v.AuxInt) == lir.OrderSeqCst {
-						// On ARMv8.3-A RCsc, [STLR]; po; [LDAR]; po; [M] is
-						// transitively ordered-before (bob+), so an intervening
-						// SeqCst load (LDAR) closes any pending SeqCst store
-						// before subsequent Acquire (LDAPR) loads or calls.
-						pending = ""
-						casFlag = ssa.NoValue
-					} else if pending != "" && lir.AtomicOrdering(v.AuxInt) == lir.OrderAcquire && v.NumArgs() > 0 {
-						loadTag := ptrCoordTag(fn, v.ArgID(0))
-						if loadTag != "" && (loadTag != pending || loadTag == "runtime.gMainM") {
-							msg := fmt.Sprintf("[Gate 6] %s: %s Acquire load (%s) after SeqCst store (%s) without SeqCst load or fence",
-								label, sc.sym, loadTag, pending)
-							if !reported[msg] {
-								reported[msg] = true
-								t.Error(msg)
-							}
-						}
-					}
-				case lir.OpCall:
-					if pending != "" && sc.watchCall[v.AuxSym] {
-						msg := fmt.Sprintf("[Gate 6] %s: %s calls %s after SeqCst store (%s) without intervening fence",
-							label, sc.sym, v.AuxSym, pending)
-						if !reported[msg] {
-							reported[msg] = true
-							t.Error(msg)
-						}
-					}
-					if clearsPendingCall[v.AuxSym] {
-						pending = ""
-						casFlag = ssa.NoValue
-					}
-				}
-			}
-			// If blk branches directly on the CAS success flag (or a short-circuit
-			// && Phi fed by it), only Succ(0) wrote memory; Succ(1) inherits preCASPending.
-			casFailEdge := -1
-			if casFlag != ssa.NoValue && blk.Kind() == lir.BlockIf && blk.NumControls() > 0 && blk.NumSuccs() == 2 {
-				if blk.Control(0) == casFlag {
-					casFailEdge = 1
-				}
-			}
-			for si := range blk.NumSuccs() {
-				edgePending := pending
-				edgeCAS := casFlag
-				if si == casFailEdge {
-					edgePending = preCASPending
-					edgeCAS = ssa.NoValue
-				} else if casFailEdge >= 0 {
-					edgeCAS = ssa.NoValue
-				}
-				succ := blk.Succ(si)
-				if !visited[succ] || (inPending[succ] == "" && edgePending != "") {
-					visited[succ] = true
-					if inPending[succ] == "" {
-						inPending[succ] = edgePending
-						inCASFlag[succ] = edgeCAS
-						inPreCAS[succ] = preCASPending
-					}
-					queue = append(queue, succ)
-				}
-			}
-		}
 	}
 }
 

@@ -127,6 +127,9 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 	finalizeRawSummary(b.pkg, raw, b.maxInlineCost, imports, func(sym string) []IfaceImpl {
 		return b.collectFuncBoxedImpls(sym, directImplCache, compImplCache, embIfaceSets)
 	}, embIfaceSets)
+	if b.augmentDeclaredTypeChildren(raw) {
+		raw.Hash = raw.Digest()
+	}
 	return raw
 }
 

@@ -20,6 +20,7 @@ func TestLinuxSignalSafeTimespecAndPprofAudit(t *testing.T) {
 
 	tsFuncs := []string{
 		"runtime.osNanotime",
+		"runtime.osSignalNanotime",
 		"runtime.osWalltimeNs",
 		"runtime.osSleepNs",
 		"runtime.osFutexWait",
@@ -30,6 +31,52 @@ func TestLinuxSignalSafeTimespecAndPprofAudit(t *testing.T) {
 		"runtime.gcAllocObject":     true,
 		"runtime.gcAllocObjectSlow": true,
 		"runtime.rtAllocZeroed":     true,
+	}
+	sigHandlerFuncs := []string{
+		"runtime.rtProfSigHandler",
+		"runtime.rtProfRecordSample",
+		"runtime.rtSigHandler",
+		"runtime.osSignalNanotime",
+	}
+	forbiddenSigCalls := map[string]bool{
+		"runtime.gcWriteBarrier":            true,
+		"runtime.gcWriteBarrierRange":       true,
+		"__llgo.inline.gcWriteBarrier":      true,
+		"__llgo.inline.gcWriteBarrierRange": true,
+		"__llgo.pm.gcWriteBarrier":          true,
+		"__llgo.pm.gcWriteBarrierRange":     true,
+		"runtime.rtAtomicStorePtrWB":        true,
+		"runtime.rtAtomicStoreRelaxedPtrWB": true,
+		"(*runtime.rtMutex).lock":           true,
+		"(*runtime.rtMutex).lockSlow":       true,
+		"runtime.gcAlloc":                   true,
+		"runtime.gcAllocNoScan":             true,
+		"runtime.gcAllocObject":             true,
+		"runtime.gcAllocObjectSlow":         true,
+		"runtime.rtAllocZeroed":             true,
+		"runtime.vdsoCallClockGettime":      true,
+		"runtime.vdsoClockGettime":          true,
+		"runtime.osNanotime":                true,
+	}
+	forbiddenSigLLVMSubstrs := []string{
+		`@"runtime.gcWriteBarrier"(`,
+		`@"runtime.gcWriteBarrierRange"(`,
+		`@"__llgo.inline.gcWriteBarrier"(`,
+		`@"__llgo.inline.gcWriteBarrierRange"(`,
+		`@"__llgo.pm.gcWriteBarrier"(`,
+		`@"__llgo.pm.gcWriteBarrierRange"(`,
+		`@"runtime.rtAtomicStorePtrWB"(`,
+		`@"runtime.rtAtomicStoreRelaxedPtrWB"(`,
+		`@"(*runtime.rtMutex).lock"(`,
+		`@"(*runtime.rtMutex).lockSlow"(`,
+		`@"runtime.gcAlloc"(`,
+		`@"runtime.gcAllocNoScan"(`,
+		`@"runtime.gcAllocObject"(`,
+		`@"runtime.gcAllocObjectSlow"(`,
+		`@"runtime.rtAllocZeroed"(`,
+		`@"runtime.vdsoCallClockGettime"(`,
+		`@"runtime.vdsoClockGettime"(`,
+		`@"runtime.osNanotime"(`,
 	}
 
 	// 1. Source/AST audit across linux/arm64, linux/amd64, linux/386.
@@ -48,6 +95,27 @@ func TestLinuxSignalSafeTimespecAndPprofAudit(t *testing.T) {
 					if strings.Contains(src, bad) {
 						t.Errorf("linux/%s %s must not reference %s", goarch, file, bad)
 					}
+				}
+			}
+
+			// Verify async-signal handlers carry //go:nosplit and //go:nowritebarrierrec.
+			for _, fnName := range []string{
+				"rtProfSigHandler",
+				"rtProfExtractRegs",
+				"rtProfRecordSample",
+				"rtSigHandler",
+				"osSignalNanotime",
+			} {
+				info := idx.byName[fnName]
+				if info == nil || info.decl.Body == nil {
+					t.Errorf("linux/%s missing %s", goarch, fnName)
+					continue
+				}
+				if !info.noSplit {
+					t.Errorf("linux/%s %s (%s) must carry //go:nosplit", goarch, fnName, info.file)
+				}
+				if !info.noWBRec {
+					t.Errorf("linux/%s %s (%s) must carry //go:nowritebarrierrec", goarch, fnName, info.file)
 				}
 			}
 
@@ -159,7 +227,8 @@ func TestLinuxSignalSafeTimespecAndPprofAudit(t *testing.T) {
 			for _, sym := range tsFuncs {
 				fn := cgu.Func(sym)
 				if fn == nil {
-					t.Fatalf("linux/%s missing LIR function %s", tc.goarch, sym)
+					t.Errorf("linux/%s missing LIR function %s", tc.goarch, sym)
+					continue
 				}
 				for _, callee := range collectLIRCalls(fn) {
 					if forbiddenCalls[callee] {
@@ -187,7 +256,8 @@ func TestLinuxSignalSafeTimespecAndPprofAudit(t *testing.T) {
 			for _, sym := range tsFuncs {
 				body := extractLLVMFuncBody(ir, `@"`+sym+`"`)
 				if body == "" {
-					t.Fatalf("linux/%s missing LLVM IR definition for %s", tc.goarch, sym)
+					t.Errorf("linux/%s missing LLVM IR definition for %s", tc.goarch, sym)
+					continue
 				}
 				if !strings.Contains(body, "alloca ") {
 					t.Errorf("linux/%s LLVM IR %s expected stack alloca for linuxTimespec:\n%s", tc.goarch, sym, body)
@@ -197,10 +267,49 @@ func TestLinuxSignalSafeTimespecAndPprofAudit(t *testing.T) {
 						t.Errorf("linux/%s LLVM IR %s calls %s", tc.goarch, sym, bad)
 					}
 				}
-				if sym == "runtime.osNanotime" || sym == "runtime.osWalltimeNs" {
+				if sym == "runtime.osNanotime" || sym == "runtime.osSignalNanotime" || sym == "runtime.osWalltimeNs" {
 					if strings.Contains(body, "ret i64 0\n") {
 						t.Errorf("linux/%s LLVM IR %s folded return value to 0 (possible readonly misannotation):\n%s",
 							tc.goarch, sym, body)
+					}
+				}
+			}
+
+			// Verify async-signal handlers emit ZERO calls (direct or transitive
+			// in LIR, and in post-O2 LLVM IR) to gcWriteBarrier, rtMutex.lock,
+			// gcAlloc, or vdsoCallClockGettime.
+			for _, root := range sigHandlerFuncs {
+				if cgu.Func(root) == nil {
+					t.Errorf("linux/%s missing LIR function %s", tc.goarch, root)
+					continue
+				}
+				visited := map[string]bool{root: true}
+				queue := []string{root}
+				for head := 0; head < len(queue); head++ {
+					cur := queue[head]
+					fn := cgu.Func(cur)
+					if fn == nil {
+						continue
+					}
+					for _, callee := range collectLIRCalls(fn) {
+						if forbiddenSigCalls[callee] {
+							t.Errorf("linux/%s LIR %s transitively calls forbidden async-signal-unsafe %s (via %s)",
+								tc.goarch, root, callee, cur)
+						}
+						if !visited[callee] && cgu.Func(callee) != nil {
+							visited[callee] = true
+							queue = append(queue, callee)
+						}
+					}
+				}
+				body := extractLLVMFuncBody(ir, `@"`+root+`"`)
+				if body == "" {
+					t.Errorf("linux/%s missing LLVM IR definition for %s", tc.goarch, root)
+					continue
+				}
+				for _, bad := range forbiddenSigLLVMSubstrs {
+					if strings.Contains(body, bad) {
+						t.Errorf("linux/%s LLVM IR %s calls forbidden async-signal-unsafe %s", tc.goarch, root, bad)
 					}
 				}
 			}

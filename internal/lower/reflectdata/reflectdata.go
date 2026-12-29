@@ -174,6 +174,7 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	}
 
 	e := newEmitter(pkg, cgu, opts)
+	e.initOptInjectedFilter()
 	e.indexAuxTypes()
 	e.collectConcreteMethods()
 	for i := range pkg.NumTypes() {
@@ -207,33 +208,36 @@ type concreteMethod struct {
 }
 
 type emitter struct {
-	pkg               *goir.Package
-	cgu               *lir.CGU
-	tm                *typelayout.Mapper
-	opts              Options
-	summary           *goir.RawSummary
-	pkgNames          map[string]string
-	goMinor           int
-	callConv          lir.CallConv
-	wordSize          int64
-	addrSize          int64
-	i64Align          int64
-	seenGlobals       map[string]bool
-	seenFuncs         map[string]bool
-	symCanonical      map[string]string
-	descCache         map[goir.TypeID]string
-	keyCache          map[goir.TypeID]string
-	ptrToType         map[string]goir.Type
-	sliceToElem       map[string]goir.Type
-	unnamedFuncByDesc map[string]goir.Type
-	methodsByTy       map[string][]concreteMethod
-	callMethodsByTy   map[string][]concreteMethod
-	anonMethodsByKey  map[string][]concreteMethod
-	noInterfaceByTy   map[string]map[string]bool
-	noInterfaceSyms   map[string]bool
-	promotedBySym     map[string]*promotedMethodSpec
-	emittedTypes      []goir.Type
-	emittedTypeSyms   []emittedTypeRef
+	pkg                  *goir.Package
+	cgu                  *lir.CGU
+	tm                   *typelayout.Mapper
+	opts                 Options
+	summary              *goir.RawSummary
+	pkgNames             map[string]string
+	goMinor              int
+	callConv             lir.CallConv
+	wordSize             int64
+	addrSize             int64
+	i64Align             int64
+	seenGlobals          map[string]bool
+	seenFuncs            map[string]bool
+	symCanonical         map[string]string
+	descCache            map[goir.TypeID]string
+	keyCache             map[goir.TypeID]string
+	ptrToType            map[string]goir.Type
+	sliceToElem          map[string]goir.Type
+	unnamedFuncByDesc    map[string]goir.Type
+	methodsByTy          map[string][]concreteMethod
+	callMethodsByTy      map[string][]concreteMethod
+	anonMethodsByKey     map[string][]concreteMethod
+	noInterfaceByTy      map[string]map[string]bool
+	noInterfaceSyms      map[string]bool
+	promotedBySym        map[string]*promotedMethodSpec
+	origLeafSet          map[string]bool
+	localRTTIUsed        map[string]bool
+	foreignHasDeclMethod map[string]bool
+	emittedTypes         []goir.Type
+	emittedTypeSyms      []emittedTypeRef
 
 	hasTypes                                                   bool
 	voidT, i1T, i8T, i16T, i32T, i64T, f32T, f64T, ptrT, wordT lir.TypeID

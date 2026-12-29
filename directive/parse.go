@@ -303,14 +303,23 @@ func isCgoGeneratedFile(file *ast.File) bool {
 }
 
 func isValidCgoLibrary(lib string) bool {
-	if lib == "" || lib[0] == '-' {
+	if lib == "" {
 		return false
 	}
+	var last byte
 	for i := range len(lib) {
 		c := lib[i]
-		if c <= 0x20 || c == 0x7f {
+		if c == '.' && last == '.' {
 			return false
 		}
+		last = c
+		if ('0' <= c && c <= '9') || ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') ||
+			c == '.' || c == '_' || c == '/' ||
+			((c == '-' || c == '+') && i > 0) ||
+			c == '@' || c >= 0x80 {
+			continue
+		}
+		return false
 	}
 	return true
 }

@@ -31,12 +31,32 @@ func (b *pkgBuilder) isNoInterfaceFunc(fn *gotypes.Func) bool {
 	return false
 }
 
+func hasEmbeddedStructField(t gotypes.Type) bool {
+	if t == nil {
+		return false
+	}
+	st, ok := gotypes.Unalias(t).Underlying().(*gotypes.Struct)
+	if !ok || st == nil {
+		return false
+	}
+	for i := range st.NumFields() {
+		if st.Field(i).Embedded() {
+			return true
+		}
+	}
+	return false
+}
+
 // synthesizeBoxedPromotedMethods materializes Go wrapper methods
 // `(<concreteRecv>).<Method>` for any promoted embedded struct/interface
 // methods (len(sel.Index()) > 1) on concrete types boxed into interfaces in
-// this package (e.g. `(internal/reflectlite.rtype).Kind` promoted from
-// embedded `*internal/abi.Type`).
+// this package (and any composite-reachable concrete types, e.g. `(**T)(nil)`,
+// `([]T)(nil)`, `map[K]T`, `chan T`, `[N]T`, `struct{ F T }`, `func(T)`).
+// It also emits lightweight bodyless external declarations for promoted
+// methods of package-declared embedded structs already present in this package
+// so declaring-package RTTI descriptors always retain complete method sets.
 func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
+	defer b.declareEmbeddedStructPromotedTargets()
 	if len(b.boxedTargets) == 0 {
 		return
 	}
@@ -100,18 +120,114 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			b.emitPromotedMethodWrapper(wrapSym, concreteGoT, sel)
 		}
 	}
+
+	visited := make(map[gotypes.Type]bool, len(pairs)*4)
+	var walkType func(t gotypes.Type, nonEmpty bool)
+	walkType = func(t gotypes.Type, nonEmpty bool) {
+		if t == nil {
+			return
+		}
+		u := gotypes.Unalias(t)
+		if visited[u] || containsUninstantiatedTypeParam(u, nil) {
+			return
+		}
+		visited[u] = true
+		synthesizeFor(u, nonEmpty)
+		// When a composite type reaches a non-pointer struct T with embedded
+		// fields (e.g. ([]T)(nil), (**T)(nil), struct{ F T }), callers can also
+		// inspect *T via reflect.PointerTo(t) / PtrToThis.
+		if _, isPtr := u.(*gotypes.Pointer); !isPtr && hasEmbeddedStructField(u) {
+			ptrU := gotypes.NewPointer(u)
+			if !visited[ptrU] {
+				visited[ptrU] = true
+				synthesizeFor(ptrU, false)
+			}
+		}
+		switch x := u.Underlying().(type) {
+		case *gotypes.Pointer:
+			walkType(x.Elem(), false)
+		case *gotypes.Slice:
+			walkType(x.Elem(), false)
+		case *gotypes.Array:
+			walkType(x.Elem(), false)
+		case *gotypes.Map:
+			walkType(x.Key(), false)
+			walkType(x.Elem(), false)
+		case *gotypes.Chan:
+			walkType(x.Elem(), false)
+		case *gotypes.Struct:
+			for i := range x.NumFields() {
+				walkType(x.Field(i).Type(), false)
+			}
+		case *gotypes.Signature:
+			if ps := x.Params(); ps != nil {
+				for i := range ps.Len() {
+					walkType(ps.At(i).Type(), false)
+				}
+			}
+			if rs := x.Results(); rs != nil {
+				for i := range rs.Len() {
+					walkType(rs.At(i).Type(), false)
+				}
+			}
+		case *gotypes.Interface:
+			for i := range x.NumMethods() {
+				if msig, ok := x.Method(i).Type().(*gotypes.Signature); ok {
+					walkType(msig, false)
+				}
+			}
+		}
+	}
+
 	for _, pair := range pairs {
 		if seenConcrete[pair.concrete] {
 			continue
 		}
 		seenConcrete[pair.concrete] = true
-		concreteGoT := b.boxedConcrete[pair.concrete]
-		synthesizeFor(concreteGoT, nonEmptyIfaceTarget[pair.concrete])
-		// When *T is boxed (e.g. reflect.TypeOf((*T)(nil)).Elem() or
-		// reflect.TypeFor[T]()), callers can inspect T's promoted value
-		// method set directly via Elem().NumMethod() / MethodByName().
-		if ptrT, ok := gotypes.Unalias(concreteGoT).(*gotypes.Pointer); ok && ptrT != nil {
-			synthesizeFor(ptrT.Elem(), false)
+		walkType(b.boxedConcrete[pair.concrete], nonEmptyIfaceTarget[pair.concrete])
+	}
+}
+
+// declareEmbeddedStructPromotedTargets emits bodyless external declarations for
+// promoted concrete methods of package-declared named structs already lowered
+// into b.pkg, without materializing eager wrapper bodies during IR build. When
+// reflect is linked and the struct is reflect-visible, reflectdata populates
+// complete authoritative UncommonType method tables (and lazy LinkOnceODR
+// wrappers when callable) in the declaring package.
+func (b *pkgBuilder) declareEmbeddedStructPromotedTargets() {
+	if b.rawPkg == nil || b.rawPkg.Scope() == nil || b.pkg.PkgPath() == "runtime" {
+		return
+	}
+	scope := b.rawPkg.Scope()
+	for _, name := range scope.Names() {
+		tn, ok := scope.Lookup(name).(*gotypes.TypeName)
+		if !ok || tn == nil || tn.IsAlias() {
+			continue
+		}
+		named, ok := tn.Type().(*gotypes.Named)
+		if !ok || named == nil || named.TypeParams().Len() > 0 || !hasEmbeddedStructField(named) {
+			continue
+		}
+		key := canonicalTypeName(named, b.localNamedScope)
+		if _, lowered := b.types.namedByKey[key]; !lowered {
+			continue
+		}
+		for _, recvT := range []gotypes.Type{named, gotypes.NewPointer(named)} {
+			mset := gotypes.NewMethodSet(recvT)
+			if mset == nil {
+				continue
+			}
+			for i := range mset.Len() {
+				sel := mset.At(i)
+				if len(sel.Index()) <= 1 {
+					continue
+				}
+				fn, ok := sel.Obj().(*gotypes.Func)
+				if !ok || fn == nil || b.isNoInterfaceFunc(fn) {
+					continue
+				}
+				b.ensureExternalPromotedMethodDecl(fn)
+			}
 		}
 	}
 }

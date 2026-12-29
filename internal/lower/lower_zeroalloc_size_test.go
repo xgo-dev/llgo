@@ -632,11 +632,23 @@ func TestFuncAttrsNoMinSizeOnHotStdlibAndResume(t *testing.T) {
 	for _, sym := range []string{"text/template.big$resume", "text/template.ni$resume"} {
 		a := cgu.Func(sym).Spec.Attr
 		if a&wantRes != wantRes || a&lir.AttrMinSize != 0 {
-			t.Fatalf("%s unexpected resume attrs: %v", sym, a)
+			t.Fatalf("%s unexpected -O2 resume attrs: %v", sym, a)
 		}
 	}
 	if cgu.Func("text/template.hotloop$resume").Spec.Attr&(lir.AttrMinSize|lir.AttrOptSize|lir.AttrCold|lir.AttrNoInline) != 0 {
 		t.Fatal("hotloop$resume got unexpected cold/size/noinline attrs")
+	}
+
+	cguOs, err := lower.Run(pkg, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps(), OptimizeSize: true})
+	if err != nil {
+		t.Fatalf("lower.Run(-Os): %v", err)
+	}
+	wantResOs := wantRes | lir.AttrMinSize
+	for _, sym := range []string{"text/template.big$resume", "text/template.ni$resume"} {
+		a := cguOs.Func(sym).Spec.Attr
+		if a&wantResOs != wantResOs {
+			t.Fatalf("%s unexpected -Os resume attrs: %v", sym, a)
+		}
 	}
 }
 

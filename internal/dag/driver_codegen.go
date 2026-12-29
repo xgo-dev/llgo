@@ -79,11 +79,14 @@ func (d *Driver) lowerPackageToCGU(
 			readRuntimeFn = wrapRuntimeBodyReader(cfg, prep, pkgGC, br.readRuntime)
 		}
 	}
+	optimizeSize := (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !pkgGC.DisableOpt
+	pkgOptSize := optimizeSize && pkgPath != "runtime"
 	if err := opt.RunOn(work, prep.facts, opt.Options{
 		Target:          prep.spec,
 		ReadBody:        readFn,
 		ReadRuntimeBody: readRuntimeFn,
 		DisableInline:   pkgGC.DisableInline || pkgGC.DisableOpt,
+		OptimizeSize:    pkgOptSize,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 4 opt %s: %w", pkgPath, err)
 	}
@@ -92,7 +95,7 @@ func (d *Driver) lowerPackageToCGU(
 	}
 	if err := coro.LowerInto(work, prep.facts, coro.Options{
 		Mode:         coroMode,
-		OptimizeSize: (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !pkgGC.DisableOpt,
+		OptimizeSize: pkgOptSize,
 		DisableDStack: prep.spec.IsFreestanding() || prep.spec.GOARCH == "wasm" ||
 			prep.spec.GOOS == "wasip1" || prep.spec.GOOS == "js" ||
 			prep.spec.WordSize() != 8 || prep.spec.PtrSize() != 8,
@@ -127,8 +130,8 @@ func (d *Driver) lowerPackageToCGU(
 	lowerOpts.SaturatingFloatToInt = pkgGC.SaturatingFloatToInt
 	lowerOpts.DisableInline = pkgGC.DisableInline
 	lowerOpts.DisableOpt = pkgGC.DisableOpt
-	lowerOpts.OptimizeSize = (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !pkgGC.DisableOpt
-	lowerOpts.MinSize = cfg.OptLevel == build.OptOz && !pkgGC.DisableOpt
+	lowerOpts.OptimizeSize = pkgOptSize
+	lowerOpts.MinSize = cfg.OptLevel == build.OptOz && !pkgGC.DisableOpt && pkgPath != "runtime"
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = !pkgOptO0 && !pkgGC.DisableInline && !rtHooksDisabled
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||
@@ -278,7 +281,7 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 				pl.pkgCfg = pkgCfg
 				pl.sliceHash = prep.facts.SliceHash(pPath)
-				pkgShardOpts := d.shardOpts
+				pkgShardOpts := resolvePkgShardOpts(d.shardOpts, pPath, prep.nodeByPkg[pPath], prep.effectiveOverlay)
 				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
 				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 
@@ -460,6 +463,9 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 
 				if len(tasks) > 0 {
+					if estBytes >= giantGoIRFreeThreshold || maxWeightedTaskWeight(tasks) >= giantShardWeightThreshold {
+						maybeReclaimGiantPkgMemory(giantGoIRFreeThreshold)
+					}
 					if err := runCodegenTasks(sCtx, workerCap, tasks); err != nil {
 						return err
 					}

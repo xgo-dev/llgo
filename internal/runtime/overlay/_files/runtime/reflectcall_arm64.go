@@ -13,7 +13,7 @@ import (
 //   - Integer args 0..7 in x0..x7, float args 0..7 in d0..d7, overflow/byval on stack.
 //   - Aggregate returns <= 64 B directly in x0..x7 / d0..d7; > 64 B via sret in x8.
 // Using normal Go indirect function calls automatically sets gTLS.closureCtx via
-// runtime.setClosureCtx(fn), dereferences *funcval, and allows Stage 5 stackless
+// runtime.setClosureCtx(fn), dereferences *funcval, and allows stackless
 // coroutine suspension if the reflected callee blocks on channels/mutexes/timers.
 
 func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset uint32, regArgs *abi.RegArgs, info rtReflectSigInfo, shape uint8) {
@@ -26,11 +26,19 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 		rtReflectPackARM64Fallback(regArgs, stackArgs, stackRetOffset, info, &packed)
 	}
 	if packed.overflow {
-		rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 1024-word buffer")
+		rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 16 KiB buffer")
 		return
 	}
-	if len(packed.stkDyn) > 0 {
-		rtReflectCallDispatchWide(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, &packed)
+	var sretKind uint8
+	if shape == rtRetShapeSRet {
+		sretKind = rtReflectClassifySRet(info, stackArgsSize, stackRetOffset)
+		if sretKind == rtReflectSRetKindOver {
+			rtRuntimeErrorPanic("runtime.reflectcall: stack return frame exceeds 16 KiB buffer")
+			return
+		}
+	}
+	if len(packed.stkDyn) > 0 || sretKind != rtReflectSRetKindInline {
+		rtReflectCallDispatchWide(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, sretKind, &packed)
 		return
 	}
 
