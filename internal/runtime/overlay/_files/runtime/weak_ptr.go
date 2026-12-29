@@ -236,5 +236,4 @@ func weakSweepClearImpl() {
 			gcWeakRebuildBuckets()
 		}
 	}
-	gcSynctestSweep()
 }

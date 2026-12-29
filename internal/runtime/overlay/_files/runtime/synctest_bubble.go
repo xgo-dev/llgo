@@ -168,11 +168,12 @@ func gcSynctestEnsureCap(ptr **gcSynctestObjEntry, length, capVal, osBytes *uint
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcSynctestSweepTable(ptr *gcSynctestObjEntry, length *uintptr) {
+func gcSynctestSweepTable(ptr *gcSynctestObjEntry, length *uintptr) bool {
 	n := *length
 	if n == 0 || ptr == nil {
-		return
+		return false
 	}
+	shaded := false
 	var out uintptr
 	for i := uintptr(0); i < n; i++ {
 		e := gcSynctestEntryAt(ptr, i)
@@ -185,9 +186,11 @@ func gcSynctestSweepTable(ptr *gcSynctestObjEntry, length *uintptr) {
 		}
 		if e.bubble != nil {
 			gcShade(unsafe.Pointer(e.bubble))
+			shaded = true
 		}
 		if e.timer != nil {
 			gcShade(unsafe.Pointer(e.timer))
+			shaded = true
 		}
 		if out != i {
 			*gcSynctestEntryAt(ptr, out) = *e
@@ -195,19 +198,30 @@ func gcSynctestSweepTable(ptr *gcSynctestObjEntry, length *uintptr) {
 		out++
 	}
 	*length = out
+	return shaded
 }
 
-// gcSynctestSweep runs during STW after mark drain (called from weakSweepClear).
+// gcSynctestSweepImpl runs during STW after finalizer processing and before
+// span sweep (invoked via gcHookSynctestSweep). Dead entries are removed before
+// their heap slots can be reused, and any shaded bubble/timer graphs are
+// drained to quiescence before gcSweepAll.
 //
 //go:nosplit
 //go:nowritebarrierrec
-func gcSynctestSweep() {
+func gcSynctestSweepImpl() {
 	if rtAtomicLoadRelaxed32(&rtSynctestHooksOn) == 0 {
 		return
 	}
-	gcSynctestSweepTable(gcSynctestChanPtr, &gcSynctestChanLen)
-	gcSynctestSweepTable(gcSynctestTimerPtr, &gcSynctestTimerLen)
-	gcSynctestSweepTable(gcSynctestAssocPtr, &gcSynctestAssocLen)
+	shaded := gcSynctestSweepTable(gcSynctestChanPtr, &gcSynctestChanLen)
+	if gcSynctestSweepTable(gcSynctestTimerPtr, &gcSynctestTimerLen) {
+		shaded = true
+	}
+	if gcSynctestSweepTable(gcSynctestAssocPtr, &gcSynctestAssocLen) {
+		shaded = true
+	}
+	if shaded {
+		gcDrainMarkStack()
+	}
 }
 
 // --- Goroutine -> Bubble registry ---
