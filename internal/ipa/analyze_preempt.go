@@ -29,6 +29,8 @@ func isPureStdIntrinsic(sym string) bool {
 		"internal/runtime/sys.TrailingZeros8",
 		"math/bits.LeadingZeros", "math/bits.LeadingZeros64", "math/bits.LeadingZeros32",
 		"math/bits.LeadingZeros16", "math/bits.LeadingZeros8",
+		"math/bits.Len", "math/bits.Len64", "math/bits.Len32",
+		"math/bits.Len16", "math/bits.Len8",
 		"internal/runtime/sys.LeadingZeros64", "internal/runtime/sys.LeadingZeros32",
 		"internal/runtime/sys.LeadingZeros8",
 		"math/bits.OnesCount", "math/bits.OnesCount64", "math/bits.OnesCount32",
@@ -42,7 +44,9 @@ func isPureStdIntrinsic(sym string) bool {
 		"math/bits.Reverse16", "math/bits.Reverse8",
 		"math/bits.RotateLeft", "math/bits.RotateLeft64", "math/bits.RotateLeft32",
 		"math/bits.RotateLeft16", "math/bits.RotateLeft8",
-		"math/bits.Mul", "math/bits.Mul64", "math/bits.Mul32":
+		"math/bits.Mul", "math/bits.Mul64", "math/bits.Mul32",
+		"math/bits.Add", "math/bits.Add64", "math/bits.Add32",
+		"math/bits.Sub", "math/bits.Sub64", "math/bits.Sub32":
 		return true
 	}
 	return false

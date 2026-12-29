@@ -22,23 +22,23 @@ func isGenericInstSym(sym string) bool {
 }
 
 type pkgLowerer struct {
-	pkg                 *goir.Package
-	cgu                 *lir.CGU
-	facts               *ipa.ProgramFacts
-	opts                Options
-	tl                  *typeLowerer
-	seenGlobals         map[string]bool
-	seenFuncs           map[string]bool
-	strLitSyms          map[string]string
-	funcValSyms         map[string]string
-	trampolineSyms      map[string]string
-	pendingTrampolines  []pendingCCallbackTrampoline
-	srcFileMap          map[uint32]uint32
-	debugTypeMap        map[goir.TypeID]lir.DebugTypeID
-	synthDebugTypes     map[string]lir.DebugTypeID
-	mayRecover          map[string]bool
-	cfenceSiteCount     int
-	needEnsureCoroFrame bool
+	pkg                      *goir.Package
+	cgu                      *lir.CGU
+	facts                    *ipa.ProgramFacts
+	opts                     Options
+	tl                       *typeLowerer
+	seenGlobals              map[string]bool
+	seenFuncs                map[string]bool
+	strLitSyms, constBoxSyms map[string]string
+	funcValSyms              map[string]string
+	trampolineSyms           map[string]string
+	pendingTrampolines       []pendingCCallbackTrampoline
+	srcFileMap               map[uint32]uint32
+	debugTypeMap             map[goir.TypeID]lir.DebugTypeID
+	synthDebugTypes          map[string]lir.DebugTypeID
+	mayRecover               map[string]bool
+	cfenceSiteCount          int
+	needEnsureCoroFrame      bool
 }
 
 func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opts Options, tl *typeLowerer) *pkgLowerer {

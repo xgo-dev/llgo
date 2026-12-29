@@ -107,7 +107,7 @@ func (fl *funcLowerer) isStaticNonHeapWithAllocs(v goir.Value, untouchedInitGlob
 		if goir.IsDirectIface(dt) {
 			return fl.isStaticNonHeapWithAllocs(v.Arg(0), untouchedInitGlobals, staticAllocs, depth+1)
 		}
-		if v.HasFlag(goir.FlagDStack) {
+		if v.HasFlag(goir.FlagDStack) || goir.IsStaticBoxedConcreteMakeIface(v) {
 			return true
 		}
 		return false
@@ -242,7 +242,7 @@ func (fl *funcLowerer) isPureNoSafepointBeforeWB(w goir.Value) bool {
 				return false
 			}
 		}
-		return dt.Size() == 0 || goir.IsDirectIface(dt) || w.HasFlag(goir.FlagDStack)
+		return dt.Size() == 0 || goir.IsDirectIface(dt) || w.HasFlag(goir.FlagDStack) || goir.IsStaticBoxedConcreteMakeIface(w)
 	case goir.OpConvert:
 		if w.NumArgs() == 0 {
 			return false

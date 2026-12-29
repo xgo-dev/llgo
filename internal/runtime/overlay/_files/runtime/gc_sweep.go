@@ -274,6 +274,7 @@ func gcScavengeAllIdleUnlocked() {
 	}
 	gcHeapLock.unlock()
 	gcFreeDetachedSpansUnlocked(deadList)
+	gcDrainSmallArenasUnlocked()
 }
 
 // gcTrimIdlePoolLocked applies adaptive warm-headroom trimming and idle-cycle

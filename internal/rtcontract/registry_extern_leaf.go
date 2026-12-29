@@ -418,7 +418,6 @@ func init() {
 		"runtime.rtPCHash",
 		"runtime.setCrashFD",
 		"runtime.toRType",
-		"runtime.vgetrandom",
 		"runtime/debug.SetTraceback",
 		"runtime/debug.WriteHeapDump",
 		"runtime/debug.modinfo",
