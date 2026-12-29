@@ -475,7 +475,8 @@ func (p *cDeclParser) parseBaseType() (CType, bool) {
 	for !p.eof() {
 		tok := p.peek()
 		switch tok {
-		case "void", "bool", "_Bool", "char", "short", "int", "long", "signed", "unsigned", "float", "double", "_Complex":
+		case "void", "bool", "_Bool", "char", "short", "int", "long", "signed", "unsigned", "float", "double", "_Complex",
+			"__int8", "__int16", "__int32", "__int64":
 			if tok == "unsigned" {
 				ct.IsUnsigned = true
 			}

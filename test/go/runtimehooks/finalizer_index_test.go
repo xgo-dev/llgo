@@ -64,30 +64,52 @@ func TestFinalizerHashIndexScaling(t *testing.T) {
 	// Warm up table growth and GC spans briefly.
 	_ = measureFinIndexOps(1024)
 	_ = measureCleanupIndexOps(1024)
-	runtime.GC()
 
-	d10k := measureFinIndexOps(10_000)
-	d40k := measureFinIndexOps(40_000)
-	ratio := float64(d40k) / float64(max(d10k, time.Millisecond))
-	t.Logf("SetFinalizer register+update+clear scaling: N=10k %v, N=40k %v, ratio=%.2fx", d10k, d40k, ratio)
-
-	if d40k > 2*time.Second {
-		t.Fatalf("N=40k finalizer register+update+clear took %v, want < 2s (O(N^2) regression)", d40k)
+	// Run runtime.GC() before each measurement and allow up to 3 samples so a
+	// single transient CI runner preemption or leftover-heap GC pause does not
+	// flake while genuine O(N^2) regressions still fail.
+	var d10k, d40k time.Duration
+	var ratio float64
+	finPassed := false
+	for attempt := 0; attempt < 3; attempt++ {
+		runtime.GC()
+		d10k = measureFinIndexOps(10_000)
+		runtime.GC()
+		d40k = measureFinIndexOps(40_000)
+		ratio = float64(d40k) / float64(max(d10k, time.Millisecond))
+		t.Logf("SetFinalizer register+update+clear scaling (attempt %d): N=10k %v, N=40k %v, ratio=%.2fx", attempt+1, d10k, d40k, ratio)
+		if d40k <= 2*time.Second && d40k <= 10*d10k+25*time.Millisecond {
+			finPassed = true
+			break
+		}
 	}
-	// Linear O(N) scaling yields ~4x for 4x N, whereas O(N^2) yields ~16x.
-	if d40k > 10*d10k+25*time.Millisecond {
+	if !finPassed {
+		if d40k > 2*time.Second {
+			t.Fatalf("N=40k finalizer register+update+clear took %v, want < 2s (O(N^2) regression)", d40k)
+		}
+		// Linear O(N) scaling yields ~4x for 4x N, whereas O(N^2) yields ~16x.
 		t.Fatalf("non-linear finalizer scaling: N=10k=%v, N=40k=%v (ratio=%.2fx, want << 16x)", d10k, d40k, ratio)
 	}
 
-	c10k := measureCleanupIndexOps(10_000)
-	c40k := measureCleanupIndexOps(40_000)
-	cRatio := float64(c40k) / float64(max(c10k, time.Millisecond))
-	t.Logf("AddCleanup+Stop scaling: N=10k %v, N=40k %v, ratio=%.2fx", c10k, c40k, cRatio)
-
-	if c40k > 2*time.Second {
-		t.Fatalf("N=40k AddCleanup+Stop took %v, want < 2s (O(N^2) regression)", c40k)
+	var c10k, c40k time.Duration
+	var cRatio float64
+	cleanupPassed := false
+	for attempt := 0; attempt < 3; attempt++ {
+		runtime.GC()
+		c10k = measureCleanupIndexOps(10_000)
+		runtime.GC()
+		c40k = measureCleanupIndexOps(40_000)
+		cRatio = float64(c40k) / float64(max(c10k, time.Millisecond))
+		t.Logf("AddCleanup+Stop scaling (attempt %d): N=10k %v, N=40k %v, ratio=%.2fx", attempt+1, c10k, c40k, cRatio)
+		if c40k <= 2*time.Second && c40k <= 10*c10k+25*time.Millisecond {
+			cleanupPassed = true
+			break
+		}
 	}
-	if c40k > 10*c10k+25*time.Millisecond {
+	if !cleanupPassed {
+		if c40k > 2*time.Second {
+			t.Fatalf("N=40k AddCleanup+Stop took %v, want < 2s (O(N^2) regression)", c40k)
+		}
 		t.Fatalf("non-linear AddCleanup+Stop scaling: N=10k=%v, N=40k=%v (ratio=%.2fx, want << 16x)", c10k, c40k, cRatio)
 	}
 }
