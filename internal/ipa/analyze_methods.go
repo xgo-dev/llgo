@@ -294,6 +294,24 @@ func (a *analyzeState) addBoxedSlotDelegation(dstSlot, embSlot string) {
 	}
 }
 
+func (a *analyzeState) recordFuncBoxedImpls(pkgPath string, s *goir.RawSummary, fs *goir.FuncSummary) {
+	if s == nil || fs == nil {
+		return
+	}
+	var visited []bool
+	if len(fs.BoxedTypeRoots) > 0 && len(s.BoxedTypeNodes) > 0 {
+		if a.boxedNodesVisited == nil {
+			a.boxedNodesVisited = make(map[string][]bool, len(a.pkgByPath))
+		}
+		visited = a.boxedNodesVisited[pkgPath]
+		if len(visited) < len(s.BoxedTypeNodes) {
+			visited = make([]bool, len(s.BoxedTypeNodes))
+			a.boxedNodesVisited[pkgPath] = visited
+		}
+	}
+	s.ForEachFuncBoxedImpl(fs, visited, a.recordBoxedImpl)
+}
+
 func (a *analyzeState) recordBoxedImpl(bi goir.IfaceImpl) {
 	if bi.SlotKey == "" || (bi.ConcreteMethod == "" && bi.EmbeddedSlot == "") {
 		return

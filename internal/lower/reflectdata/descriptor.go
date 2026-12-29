@@ -544,10 +544,12 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 				e.ensurePromotedMethodWrapper(m)
 			}
 			ifnSym = e.methodIfaceCallSym(concreteT, m)
+			e.recordUncommonMethodSig(concreteT, m, ifnSym)
 			tfnSym = m.sym
 			if m.isValRecv && (!concreteT.Valid() || concreteT.Kind() == goir.TypePointer) {
 				tfnSym = ifnSym
 			}
+			e.recordUncommonMethodSig(concreteT, m, tfnSym)
 		}
 		if useRel32 {
 			b.putBaseRel32(mOff+4, mtypSym)

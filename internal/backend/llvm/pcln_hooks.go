@@ -57,6 +57,10 @@ func (b *Backend) compileObjectWithPCLN(irText string, cgu *lir.CGU, rt resolved
 	if err != nil {
 		return nil, nil, err
 	}
+	return finishObjectWithPCLN(obj, cgu, rt, opts)
+}
+
+func finishObjectWithPCLN(obj []byte, cgu *lir.CGU, rt resolvedTarget, opts backend.Options) ([]byte, []byte, error) {
 	format := objectFormatForTarget(rt)
 	if format == objpcln.FormatUnknown {
 		return obj, nil, fmt.Errorf("llvm: unsupported pclntab object format %q", rt.triple)

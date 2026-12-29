@@ -65,6 +65,7 @@ func TestWindowsNetpollOverlaySelectionAndLinkAllowlist(t *testing.T) {
 		"DuplicateHandle":             true,
 		"SuspendThread":               true,
 		"ResumeThread":                true,
+		"SetThreadPriority":           true,
 		"GetThreadContext":            true,
 		"ReadProcessMemory":           true,
 		"RtlCaptureContext":           true,

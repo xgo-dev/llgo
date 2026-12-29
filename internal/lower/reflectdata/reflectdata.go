@@ -92,6 +92,9 @@ type Options struct {
 	// cannot strip descriptors referenced across packages by guarded
 	// devirtualization ($type.<recv>) while link-time GC still strips dead types.
 	KeepAuthoritativeMethodTypes bool
+	// FuncRelocSigs, when non-nil, records exact Go signatures for function
+	// symbols referenced from itabs and uncommon method tables.
+	FuncRelocSigs map[string]FuncRelocSig
 	// EmitEHWrap enables symbol-independent runtime.ehEnterWrap/ehLeaveWrap
 	// guards on synthesized rtti.thunk.* and rtti.promoted.* wrappers whose
 	// target may reach recover() (native EH targets only).

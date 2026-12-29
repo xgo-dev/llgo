@@ -77,13 +77,13 @@ func Box(b *foreign.Base) foreign.Object {
 		t.Fatal("missing FuncSummary for example.com/user.Box")
 	}
 	foundFuncSecret := false
-	for _, bi := range boxFS.BoxedImpls {
+	for _, bi := range sum.ResolveFuncBoxedImpls(&boxFS) {
 		if bi.ConcreteMethod == "(*example.com/foreign.Base).secret" && bi.Receiver == "*example.com/user.Wrapped" {
 			foundFuncSecret = true
 			break
 		}
 	}
 	if !foundFuncSecret {
-		t.Fatalf("FuncSummary(Box).BoxedImpls missing delegated foreign unexported method (*example.com/foreign.Base).secret for *example.com/user.Wrapped; got %+v", boxFS.BoxedImpls)
+		t.Fatalf("FuncSummary(Box) boxed impls missing delegated foreign unexported method (*example.com/foreign.Base).secret for *example.com/user.Wrapped; got %+v", sum.ResolveFuncBoxedImpls(&boxFS))
 	}
 }

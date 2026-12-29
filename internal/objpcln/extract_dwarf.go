@@ -74,10 +74,22 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 			flags:  flags,
 		}
 		m[asmSym] = meta
-		// Go's debug/macho strips the leading '_' from symbols containing '.'
-		// (Go issue 33808); index both forms while preserving true asmSym.
-		if leadingUnderscore && strings.HasPrefix(asmSym, "_") {
-			m[asmSym[1:]] = meta
+	}
+	// Go's debug/macho strips the leading '_' from symbols containing '.'
+	// (Go issue 33808); index stripped aliases only when they do not collide
+	// with another function's exact asmSym (e.g. _foo vs __foo linknames).
+	if leadingUnderscore {
+		aliases := make([]cguFuncMeta, 0, len(m))
+		for _, meta := range m {
+			if strings.HasPrefix(meta.asmSym, "_") {
+				aliases = append(aliases, meta)
+			}
+		}
+		for _, meta := range aliases {
+			alias := meta.asmSym[1:]
+			if _, exists := m[alias]; !exists {
+				m[alias] = meta
+			}
 		}
 	}
 	return m

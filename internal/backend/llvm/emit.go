@@ -1,6 +1,7 @@
 package llvm
 
 import (
+	"bufio"
 	"fmt"
 	"math"
 	"slices"
@@ -82,7 +83,7 @@ type emitter struct {
 	ctors []ctorEntry
 
 	dbg                *debugState
-	dbgBuf             strings.Builder
+	dbgBuf             irWriter
 	lineTableOnly      bool
 	profLikelyMD       int
 	profUnlikelyMD     int
@@ -93,18 +94,10 @@ type emitter struct {
 	pclnNeedCOFFZ      bool
 	pclnNeedAnchorDecl bool
 
-	out strings.Builder
+	out irWriter
 }
 
-func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, cabiReg *cabi.Registry) (string, error) {
-	return emitModuleIRMode(cgu, rt, opts, compat, false, cabiReg)
-}
-
-func emitModuleIRLineTables(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat) (string, error) {
-	return emitModuleIRMode(cgu, rt, opts, compat, true, nil)
-}
-
-func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, lineTableOnly bool, cabiReg *cabi.Registry) (string, error) {
+func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, lineTableOnly bool, cabiReg *cabi.Registry, bw *bufio.Writer) (string, error, error) {
 	if cabiReg == nil {
 		cabiReg = cabi.DefaultRegistry()
 	}
@@ -127,10 +120,11 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, com
 		attrGroupID:      make(map[string]int),
 		profLikelyMD:     -1,
 		profUnlikelyMD:   -1,
+		out:              irWriter{bw: bw},
 	}
 
 	if err := e.prescanModule(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	e.initDebugState()
 
@@ -165,7 +159,7 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, com
 		e.out.WriteByte('\n')
 		for i := range cgu.Globals {
 			if err := e.emitGlobal(&cgu.Globals[i]); err != nil {
-				return "", err
+				return "", nil, err
 			}
 		}
 	}
@@ -180,7 +174,7 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, com
 	for _, fn := range cgu.Funcs {
 		e.out.WriteByte('\n')
 		if err := e.emitFunc(fn); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	e.emitArm64FaultTrampoline()
@@ -200,7 +194,7 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, com
 		for _, sym := range syms {
 			decl := e.autoFuncs[sym]
 			if err := e.emitAutoFuncDecl(sym, decl); err != nil {
-				return "", err
+				return "", nil, err
 			}
 		}
 	}
@@ -230,7 +224,10 @@ func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, com
 		}
 	}
 
-	return e.out.String(), nil
+	if bw != nil {
+		return "", e.out.Flush(), nil
+	}
+	return e.out.String(), nil, nil
 }
 
 func (e *emitter) internBranchWeightsMD(likely bool) int {

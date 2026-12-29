@@ -3,11 +3,53 @@ package dag
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
+
+// shardPlanLease reference-counts pending shard materializations for one
+// package so pl.goShardPlan (and its underlying source *lir.CGU) is cleared as
+// soon as the last missed shard finishes lir.MaterializeShard, BEFORE the final
+// clang subprocess compiles it.
+type shardPlanLease struct {
+	mu        sync.Mutex
+	pl        *pkgCodegenPlan
+	plan      *lir.ShardPlan
+	remaining int
+}
+
+func (l *shardPlanLease) materializeAndRelease(shardIdx int) (*lir.CGU, string, error) {
+	l.mu.Lock()
+	plan := l.plan
+	l.mu.Unlock()
+	if plan == nil {
+		return nil, "", fmt.Errorf("dag: shard plan already released")
+	}
+	shardCGU, err := lir.MaterializeShard(plan, shardIdx)
+	shardID := plan.ShardID(shardIdx)
+	l.releaseOne()
+	return shardCGU, shardID, err
+}
+
+func (l *shardPlanLease) releaseOne() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.remaining > 0 {
+		l.remaining--
+		if l.remaining == 0 {
+			l.plan = nil
+			if l.pl != nil {
+				l.pl.goShardPlan = nil
+			}
+		}
+	}
+	l.mu.Unlock()
+}
 
 // planPackageShards builds a read-only lir.ShardPlan for cgu, computes every
 // shard's L3 ObjectKey directly from ShardPlanEntry.ContentHash, and probes the
@@ -68,17 +110,19 @@ func (d *Driver) planPackageShards(
 		return nil
 	}
 	pl.goShardPlan = plan
+	pl.goNeedsManifest = true
 	return nil
 }
 
 // compileAndCachePlannedShard acquires codegenSem, materializes shardIdx from
-// plan, compiles it with d.backend, records tracing/timing metrics, and stores
-// the artifact under storeKey (optionally aliasing aliasKey on single-shard
-// packages). Shared by single-shard and multi-shard codegen tasks so both paths
-// stay consistent.
+// lease (releasing the underlying ShardPlan as soon as the final missed shard
+// materializes), compiles it with d.backend, records tracing/timing metrics,
+// and stores the artifact under storeKey (optionally aliasing aliasKey on
+// single-shard packages). Shared by single-shard and multi-shard codegen tasks
+// so both paths stay consistent.
 func (d *Driver) compileAndCachePlannedShard(
 	tCtx context.Context,
-	plan *lir.ShardPlan,
+	lease *shardPlanLease,
 	shardIdx int,
 	pPath string,
 	singleShard bool,
@@ -95,18 +139,21 @@ func (d *Driver) compileAndCachePlannedShard(
 	slots := codegenShardSlots(codegenSem.Cap(), taskWeight)
 	release, aerr := codegenSem.AcquireSlots(tCtx, taskWeight, slots)
 	if aerr != nil {
+		lease.releaseOne()
 		return ArtifactRef{}, aerr
 	}
 	defer release()
 
-	shardCGU, merr := lir.MaterializeShard(plan, shardIdx)
+	shardCGU, shardID, merr := lease.materializeAndRelease(shardIdx)
 	if merr != nil {
 		if singleShard {
 			return ArtifactRef{}, fmt.Errorf("dag: materialize CGU %s: %w", pPath, merr)
 		}
-		return ArtifactRef{}, fmt.Errorf("dag: materialize shard %s: %w", plan.ShardID(shardIdx), merr)
+		return ArtifactRef{}, fmt.Errorf("dag: materialize shard %s: %w", shardID, merr)
 	}
-	shardID := shardCGU.ID
+	if shardCGU.ID != "" {
+		shardID = shardCGU.ID
+	}
 	llvmStart := time.Now()
 	out, cerr := d.backend.CompileCGU(shardCGU, backendOpts)
 	shardCGU = nil
@@ -175,15 +222,24 @@ func (d *Driver) appendLazyShardCodegenTasks(
 	pPath := pl.pkgPath
 	if plan.NumShards() == 1 {
 		if len(pl.goShardHits) > 0 && pl.goShardHits[0] {
+			pl.goShardPlan = nil
 			return
 		}
 		preKey := pl.preObjKey
 		cguKey := pl.goShardKeys[0]
 		taskWeight := max(int64(plan.Weight(0)), 1)
+		lease := &shardPlanLease{pl: pl, plan: plan, remaining: 1}
 		addTask(taskWeight, func(tCtx context.Context) error {
 			if err := tCtx.Err(); err != nil {
+				lease.releaseOne()
 				return err
 			}
+			leasedToCompile := false
+			defer func() {
+				if !leasedToCompile {
+					lease.releaseOne()
+				}
+			}()
 			ref, err := d.objFlight.Do(preKey, func() (ArtifactRef, error) {
 				if ref, hit := getCachedObjectRef(diskCache, preKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
@@ -195,8 +251,9 @@ func (d *Driver) appendLazyShardCodegenTasks(
 						return ref, nil
 					}
 				}
+				leasedToCompile = true
 				return d.compileAndCachePlannedShard(
-					tCtx, plan, 0, pPath, true, preKey, &cguKey, taskWeight,
+					tCtx, lease, 0, pPath, true, preKey, &cguKey, taskWeight,
 					diskCache, codegenSem, backendOpts, cgTID, counters, trace,
 				)
 			})
@@ -209,6 +266,17 @@ func (d *Driver) appendLazyShardCodegenTasks(
 		return
 	}
 
+	missed := 0
+	for si := range plan.NumShards() {
+		if si >= len(pl.goShardHits) || !pl.goShardHits[si] {
+			missed++
+		}
+	}
+	if missed == 0 {
+		pl.goShardPlan = nil
+		return
+	}
+	lease := &shardPlanLease{pl: pl, plan: plan, remaining: missed}
 	for si := range plan.NumShards() {
 		if si < len(pl.goShardHits) && pl.goShardHits[si] {
 			continue // Already satisfied from L3 cache without materialization.
@@ -218,15 +286,23 @@ func (d *Driver) appendLazyShardCodegenTasks(
 		taskWeight := max(int64(plan.Weight(si)), 1)
 		addTask(taskWeight, func(tCtx context.Context) error {
 			if err := tCtx.Err(); err != nil {
+				lease.releaseOne()
 				return err
 			}
+			leasedToCompile := false
+			defer func() {
+				if !leasedToCompile {
+					lease.releaseOne()
+				}
+			}()
 			ref, err := d.objFlight.Do(shardKey, func() (ArtifactRef, error) {
 				if ref, hit := getCachedObjectRef(diskCache, shardKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
 					return ref, nil
 				}
+				leasedToCompile = true
 				return d.compileAndCachePlannedShard(
-					tCtx, plan, shardIdx, pPath, false, shardKey, nil, taskWeight,
+					tCtx, lease, shardIdx, pPath, false, shardKey, nil, taskWeight,
 					diskCache, codegenSem, backendOpts, cgTID, counters, trace,
 				)
 			})

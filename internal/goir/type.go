@@ -625,11 +625,44 @@ type typePairKey struct {
 	bID  TypeID
 }
 
-func typesIdentical(a, b Type) bool {
-	return typesIdenticalSeen(a, b, nil)
+type typePairSeen struct {
+	stack [8]typePairKey
+	n     int
+	m     map[typePairKey]bool
 }
 
-func typesIdenticalSeen(a, b Type, seen map[typePairKey]bool) bool {
+func (s *typePairSeen) mark(pair typePairKey) bool {
+	if s.m != nil {
+		if s.m[pair] {
+			return true
+		}
+		s.m[pair] = true
+		return false
+	}
+	for i := range s.n {
+		if s.stack[i] == pair {
+			return true
+		}
+	}
+	if s.n < len(s.stack) {
+		s.stack[s.n] = pair
+		s.n++
+		return false
+	}
+	s.m = make(map[typePairKey]bool, len(s.stack)*2)
+	for i := range s.n {
+		s.m[s.stack[i]] = true
+	}
+	s.m[pair] = true
+	return false
+}
+
+func typesIdentical(a, b Type) bool {
+	var seen typePairSeen
+	return typesIdenticalSeen(a, b, &seen)
+}
+
+func typesIdenticalSeen(a, b Type, seen *typePairSeen) bool {
 	if !a.Valid() || !b.Valid() {
 		return !a.Valid() && !b.Valid()
 	}
@@ -647,33 +680,18 @@ func typesIdenticalSeen(a, b Type, seen map[typePairKey]bool) bool {
 		return false
 	}
 
-	markVisited := func() bool {
-		pair := typePairKey{aPkg: a.pkg, aID: a.id, bPkg: b.pkg, bID: b.id}
-		if seen[pair] {
-			return true
-		}
-		if seen == nil {
-			seen = make(map[typePairKey]bool)
-		}
-		seen[pair] = true
-		return false
+	// Only named types can participate in recursive cycles (Complete*Type
+	// exclusively completes forward-declared named types).
+	if ar.name != "" && seen.mark(typePairKey{aPkg: a.pkg, aID: a.id, bPkg: b.pkg, bID: b.id}) {
+		return true
 	}
 
 	switch ar.kind {
 	case TypePointer, TypeArray, TypeSlice, TypeChan, TypeVector:
-		if markVisited() {
-			return true
-		}
 		return typesIdenticalSeen(a.Elem(), b.Elem(), seen)
 	case TypeMap:
-		if markVisited() {
-			return true
-		}
 		return typesIdenticalSeen(a.Key(), b.Key(), seen) && typesIdenticalSeen(a.Elem(), b.Elem(), seen)
 	case TypeStruct:
-		if markVisited() {
-			return true
-		}
 		if len(ar.fields) != len(br.fields) {
 			return false
 		}
@@ -686,9 +704,6 @@ func typesIdenticalSeen(a, b Type, seen map[typePairKey]bool) bool {
 			}
 		}
 	case TypeInterface:
-		if markVisited() {
-			return true
-		}
 		if len(ar.methods) != len(br.methods) {
 			return false
 		}
@@ -700,9 +715,6 @@ func typesIdenticalSeen(a, b Type, seen map[typePairKey]bool) bool {
 			}
 		}
 	case TypeTuple:
-		if markVisited() {
-			return true
-		}
 		if len(ar.tupleElems) != len(br.tupleElems) {
 			return false
 		}
@@ -712,9 +724,6 @@ func typesIdenticalSeen(a, b Type, seen map[typePairKey]bool) bool {
 			}
 		}
 	case TypeFunc:
-		if markVisited() {
-			return true
-		}
 		if len(ar.params) != len(br.params) || len(ar.results) != len(br.results) {
 			return false
 		}

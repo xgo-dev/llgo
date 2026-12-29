@@ -395,6 +395,7 @@ func (e *emitter) emitItables() {
 	ws := e.wordSize
 	type itabReq struct {
 		sym, ifaceSym, concreteSym string
+		ifaceT, concreteT          goir.Type
 		hash                       uint32
 		methods                    []string
 	}
@@ -403,6 +404,7 @@ func (e *emitter) emitItables() {
 	addReq := func(r itabReq) {
 		if !seenReq[r.sym] {
 			seenReq[r.sym] = true
+			e.recordItabMethodSigs(r.ifaceT, r.concreteT, r.methods)
 			reqs = append(reqs, r)
 		}
 	}
@@ -490,11 +492,8 @@ func (e *emitter) emitItables() {
 					continue
 				}
 				addReq(itabReq{
-					sym:         "rtti.itab." + e.typeKey(iface) + "." + ic.key,
-					ifaceSym:    e.typeSym(iface),
-					concreteSym: ic.typeSym,
-					hash:        ic.hash,
-					methods:     ifnSyms,
+					sym: "rtti.itab." + e.typeKey(iface) + "." + ic.key, ifaceSym: e.typeSym(iface),
+					concreteSym: ic.typeSym, ifaceT: iface, concreteT: ic.typ, hash: ic.hash, methods: ifnSyms,
 				})
 			}
 		}
@@ -659,11 +658,8 @@ func (e *emitter) emitItables() {
 				}
 				if matched != nil {
 					addReq(itabReq{
-						sym:         "rtti.itab." + e.typeKey(dstT) + "." + e.typeKey(srcT),
-						ifaceSym:    e.typeSym(dstT),
-						concreteSym: e.typeSym(srcT),
-						hash:        typeHash32(e.typeDesc(srcT)),
-						methods:     matched,
+						sym: "rtti.itab." + e.typeKey(dstT) + "." + e.typeKey(srcT), ifaceSym: e.typeSym(dstT),
+						concreteSym: e.typeSym(srcT), ifaceT: dstT, concreteT: srcT, hash: typeHash32(e.typeDesc(srcT)), methods: matched,
 					})
 				}
 			}
@@ -677,11 +673,8 @@ func (e *emitter) emitItables() {
 			for _, ic := range concretes {
 				if ifnSyms, _ := e.matchInterfaceMethods(iface, ic); ifnSyms != nil {
 					addReq(itabReq{
-						sym:         "rtti.itab." + ifaceKey + "." + ic.key,
-						ifaceSym:    ifaceSym,
-						concreteSym: ic.typeSym,
-						hash:        ic.hash,
-						methods:     ifnSyms,
+						sym: "rtti.itab." + ifaceKey + "." + ic.key, ifaceSym: ifaceSym,
+						concreteSym: ic.typeSym, ifaceT: iface, concreteT: ic.typ, hash: ic.hash, methods: ifnSyms,
 					})
 				}
 			}

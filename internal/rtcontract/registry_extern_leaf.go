@@ -2,7 +2,7 @@ package rtcontract
 
 // Explicit contracts for strictly bodyless package runtime declarations across
 // all OS/arch/WASI/LLVM/asm targets (preserving the 13 audited runtime
-// nonblocking exemptions and 53 NoEscape external declarations) plus the pinned
+// nonblocking exemptions and 60 NoEscape external declarations) plus the pinned
 // Color-0 compiler-ABI leaf anchor group.
 func init() {
 	// Bodyless external OS/C/stdcall/WASI/LLVM/asm declarations.
@@ -22,6 +22,7 @@ func init() {
 		"PostQueuedCompletionStatus",
 		"ResumeThread",
 		"SetLastError",
+		"SetThreadPriority",
 		"SuspendThread",
 		"SwitchToThread",
 		"VirtualAlloc",
@@ -39,6 +40,12 @@ func init() {
 		"clock_gettime_nsec_np",
 		"close",
 		"fcntl",
+		"gojs.runtime.clearTimeoutEvent",
+		"gojs.runtime.nanotime1",
+		"gojs.runtime.resetMemoryDataView",
+		"gojs.runtime.scheduleTimeoutEvent",
+		"gojs.runtime.walltime",
+		"gojs.runtime.wasmExit",
 		"internal/abi.NoEscape",
 		"internal/cpu.doinit",
 		"internal/cpu.processOptions",
@@ -109,6 +116,8 @@ func init() {
 		"fstat",
 		"fstat$INODE64",
 		"getentropy",
+		"gojs.runtime.getRandomData",
+		"gojs.runtime.wasmWrite",
 		"llgointernal.syscall",
 		"open",
 		"pipe",
@@ -121,8 +130,13 @@ func init() {
 		"setgroups",
 		"setitimer",
 		"sysctlbyname",
+		"wasi_snapshot_preview1.args_get",
+		"wasi_snapshot_preview1.args_sizes_get",
 		"wasi_snapshot_preview1.clock_time_get",
+		"wasi_snapshot_preview1.environ_get",
+		"wasi_snapshot_preview1.environ_sizes_get",
 		"wasi_snapshot_preview1.fd_write",
+		"wasi_snapshot_preview1.poll_oneoff",
 		"wasi_snapshot_preview1.random_get",
 	)
 

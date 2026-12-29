@@ -223,6 +223,14 @@ func (e *emitter) promoteStructMethods(
 		for _, cm := range e.callMethodsByTy[recvKey] {
 			haveKey[methodKey(cm.name, cm.pkgPath)] = true
 		}
+		for mk := range e.noInterfaceByTy[recvKey] {
+			haveKey[mk] = true
+		}
+		if !ptrRecv {
+			for mk := range e.noInterfaceByTy["*"+recvKey] {
+				haveKey[mk] = true
+			}
+		}
 	}
 
 	// IR build already emits promoted wrappers for boxed exported/same-package
@@ -301,10 +309,24 @@ func (e *emitter) promoteStructMethods(
 	}
 
 	cands := make(map[string][]embedCand)
+	recordBlocked := func(embedKey string, depth int) {
+		if embedKey == "" || len(e.noInterfaceByTy) == 0 {
+			return
+		}
+		for mk := range e.noInterfaceByTy[embedKey] {
+			if !haveKey[mk] {
+				cands[mk] = append(cands[mk], embedCand{depth: depth})
+			}
+		}
+	}
 	for _, node := range nodes {
 		if node.isPtr {
+			if ek := typeMethodSetKey(node.elemT); ek != "" {
+				recordBlocked("*"+ek, node.depth)
+				recordBlocked(ek, node.depth)
+			}
 			for _, em := range e.embeddableMethodsFor(node.fieldT) {
-				if em.promoted != nil {
+				if em.promoted != nil || e.noInterfaceSyms[em.sym] {
 					continue
 				}
 				mk, ok := wantPromotedMethod(em.name, em.pkgPath)
@@ -375,8 +397,12 @@ func (e *emitter) promoteStructMethods(
 		} else {
 			fieldMethods = e.embeddableMethodsFor(node.fieldT)
 		}
+		if ek := typeMethodSetKey(node.fieldT); ek != "" {
+			recordBlocked(ek, node.depth)
+			recordBlocked("*"+ek, node.depth)
+		}
 		for _, em := range fieldMethods {
-			if em.promoted != nil || (!em.isValRecv && !hasPtr) {
+			if em.promoted != nil || e.noInterfaceSyms[em.sym] || (!em.isValRecv && !hasPtr) {
 				continue
 			}
 			mk, ok := wantPromotedMethod(em.name, em.pkgPath)
@@ -419,7 +445,7 @@ func (e *emitter) promoteStructMethods(
 				winners = append(winners, c)
 			}
 		}
-		if len(winners) != 1 {
+		if len(winners) != 1 || winners[0].method.sym == "" {
 			continue
 		}
 		if fd, ok := fieldDepth[mk]; ok && fd <= minDepth {

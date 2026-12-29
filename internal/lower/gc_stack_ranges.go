@@ -270,6 +270,7 @@ func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Op
 		CallConv:                     opts.CallConv,
 		HideInternalSymbols:          opts.HideInternalSymbols,
 		KeepAuthoritativeMethodTypes: facts != nil,
+		FuncRelocSigs:                wasmReflectFuncSigs(opts.Target),
 		EmitEHWrap:                   emitEHWrap,
 		MayRecover: func(sym string) bool {
 			// Only consult IPA facts for package-defined targets whose FuncFacts

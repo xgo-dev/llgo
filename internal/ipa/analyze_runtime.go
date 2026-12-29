@@ -248,6 +248,10 @@ func (a *analyzeState) checkBlockingNativeCallee(callerPkg, callee string) {
 var rtCoreSyms = []string{
 	"runtime.init",
 	"runtime.initArgsEnv",
+	"runtime.rtJSInitArgsEnv",
+	"runtime.rtJSRunMain",
+	"runtime.rtJSResume",
+	"runtime.rtJSGetSP",
 	"runtime.rtSetWorkerStackSize",
 	"runtime.rtInitPCLNLoad",
 	"runtime.osExit",

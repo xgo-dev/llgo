@@ -44,6 +44,8 @@ type l2Entry struct {
 	pkg           *goir.Package
 	exportPkg     *goir.Package
 	rawSummary    *goir.RawSummary
+	exportSaved   atomic.Bool
+	summarySaved  atomic.Bool
 	summaryDigest [32]byte
 	hasPkgInit    bool
 	definesMain   bool
@@ -432,6 +434,11 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	}
 	if planHit {
 		metrics.PlanCacheHit = true
+		for _, l2 := range l2ByPkg {
+			if l2 != nil && l2.summarySaved.Load() {
+				l2.clearRawSummary()
+			}
+		}
 	} else {
 		summaries := make([]*goir.RawSummary, len(topo))
 		tasks := make([]func(context.Context) error, len(topo))
@@ -636,7 +643,6 @@ func (d *Driver) compileStage12Package(
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: encode raw summary %s: %w", pkgPath, err)
 	}
-	enqueueSaveDiskL2Summary(diskWriter, diskCache, l2Key, rawSumBytes)
 	s2End := time.Now()
 	timings.goir = s2End.Sub(s2Start)
 	if trace != nil {
@@ -661,6 +667,7 @@ func (d *Driver) compileStage12Package(
 		asmGoAsmH:     asmGoAsmH,
 		asmSymAliases: asmSymAliases,
 	}
+	enqueueSaveDiskL2Summary(diskWriter, diskCache, l2Key, rawSumBytes, l2)
 	return l1, l2, pkgDiags, timings, nil
 }
 
@@ -702,7 +709,7 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 	}
 	pkg, l2Key := l2.pkg, l2.l2Key
 	l2.pkgMu.Unlock()
-	enqueueSaveDiskL2ExportIR(prep.diskWriter, diskCache, l2Key, pkg)
+	enqueueSaveDiskL2ExportIR(prep.diskWriter, diskCache, l2Key, pkg, l2)
 	return pkg, nil
 }
 

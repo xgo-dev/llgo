@@ -299,7 +299,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 	}
 	if opts.Target != nil && opts.Target.IsWasm() {
-		finalizeWasmCGU(cgu, pkg, facts, pl)
+		finalizeWasmCGU(cgu, pkg, facts, pl, reflectOpts.FuncRelocSigs)
 	}
 	if opts.DebugInfo {
 		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target, LineTablesOnly: opts.LineTablesOnly}); err != nil {

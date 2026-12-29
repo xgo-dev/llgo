@@ -3,7 +3,9 @@
 package main
 
 import (
+	"flag"
 	"fmt"
+	"os"
 
 	"github.com/xgo-dev/llgo/test/ixgo"
 )
@@ -26,6 +28,12 @@ func (r *panicReporter) Logf(format string, args ...any) {
 }
 
 func main() {
+	if wantEnv := os.Getenv("IXGO_WASMCHECK_ENV"); wantEnv != "" {
+		mode := flag.String("mode", "", "execution mode")
+		flag.Parse()
+		fmt.Printf("IXGO_WASM_CLI mode=%s env=%s argc=%d args=%v\n",
+			*mode, wantEnv, len(os.Args), flag.Args())
+	}
 	rep := &panicReporter{}
 	ixgo.RunCoreScenarios(rep)
 	ixgo.RunInteropScenarios(rep)

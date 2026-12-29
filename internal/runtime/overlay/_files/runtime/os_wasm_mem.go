@@ -37,6 +37,7 @@ func wasmAllocPages(size uintptr) unsafe.Pointer {
 	if oldPages == 0 {
 		return nil
 	}
+	osOnWasmMemoryGrow()
 	base := oldPages * wasmLinearPageSize
 	end := (oldPages + pages) * wasmLinearPageSize
 	wasmBumpCur = base + size

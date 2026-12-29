@@ -474,7 +474,7 @@ func (b *pkgBuilder) build() error {
 
 	// 7. Compute real canonical RawSummary and attach it to Package.
 	summary := b.buildRawSummary()
-	b.pkg.SetSummary(summary)
+	b.pkg.setOwnedSummary(summary)
 
 	// 8. Strictly verify all GoIR, CFG, SSA, call, and memory invariants and freeze.
 	if err := b.pkg.VerifyAndFreeze(); err != nil {

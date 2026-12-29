@@ -226,6 +226,7 @@ func isFreestandingNonUnwindingCall(v *lir.Value, facts *ipa.ProgramFacts) bool 
 	}
 	if strings.HasPrefix(sym, "llvm.") ||
 		strings.HasPrefix(sym, "wasi_snapshot_preview1.") ||
+		strings.HasPrefix(sym, gojsRawImportPrefix) ||
 		strings.HasPrefix(sym, "gojs.") ||
 		strings.HasPrefix(sym, "__llgo_eh_") ||
 		sym == "runtime.ehCheckUncaught" {
