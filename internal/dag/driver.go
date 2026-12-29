@@ -338,6 +338,7 @@ func (d *Driver) buildWithGraph(
 	if prepared.pgoUnbind != nil {
 		defer prepared.pgoUnbind()
 	}
+	cfg.OptLevel = prepared.optLevel
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, false); err != nil {
 		return nil, metrics, err
 	}
@@ -378,6 +379,7 @@ func (d *Driver) buildWithGraph(
 	if rtRes.err != nil {
 		return nil, metrics, rtRes.err
 	}
+	releaseAllL2Pkgs(prepared)
 
 	// Stage 7 Link: pure-Go runtime unit + synthesized LIR entry main (or
 	// llgo.entry.cinit for host-owned/library builds) + L4 LinkKey cache.
@@ -517,11 +519,7 @@ func (d *Driver) buildWithGraph(
 		hasNativeOrCgo = hasNativeOrCgo || len(cgoFrameworks) > 0 || len(cgoLibs) > 0
 		initSyms, entryOpts := planExeEntryMain(prepared, diskCache, cfg, gcProf, synthRuntimeHasInit, hasNativeOrCgo)
 		// Skip synthesizing C `main` if the entry package already exports its own C `main`.
-		entryDefinesCMain := false
-		if entryL2 := prepared.l2ByPkg[prepared.entryPkgPath]; entryL2 != nil {
-			entryDefinesCMain = entryL2.definesMain
-		}
-		if !entryDefinesCMain {
+		if entryL2 := prepared.l2ByPkg[prepared.entryPkgPath]; entryL2 == nil || !entryL2.definesMain {
 			entryRef, err := d.getOrBuildEntryMain(
 				diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", entryOpts, baseCodegenCfg, backendOpts,
 			)
@@ -533,6 +531,9 @@ func (d *Driver) buildWithGraph(
 			if entryRef.PCLNPath != "" {
 				pclnRefs = append(pclnRefs, entryRef)
 			}
+		}
+		if err := d.appendTargetExtraObjects(ctx, diskCache, prepared.spec, nativeTC, cfg, effDbg, &inputs, &inputDigests); err != nil {
+			return nil, metrics, err
 		}
 	}
 
@@ -557,6 +558,7 @@ func (d *Driver) buildWithGraph(
 		HasCInterop:       hasCInterop,
 		LTOMode:           effectiveLinkerLTOMode(cfg, ltoEnabled),
 		LTOCacheDir:       ltoCacheDir,
+		OptLevel:          toLinkerOptLevel(cfg.OptLevel),
 		DisableShrinkWrap: disableShrinkWrap,
 		Inputs:            inputs,
 		Frameworks:        cgoFrameworks,
@@ -600,6 +602,8 @@ func (d *Driver) buildWithGraph(
 		linkCfgDigest = deriveWasmLinkArtifactConfig(linkCfgDigest, cfg.DebugArtifact, effDbg, prepared.ldSpec.Strip)
 	}
 	linkKey := LinkKey(linkCfgDigest, inputDigests)
+	pkgRefs = nil
+	releasePreparedForLink(prepared)
 
 	relinked, artifactSize, err := linkAndFinalizeArtifact(
 		ctx, diskCache, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs,
@@ -679,6 +683,7 @@ func (d *Driver) InspectPackages(
 	if prepared.pgoUnbind != nil {
 		defer prepared.pgoUnbind()
 	}
+	cfg.OptLevel = prepared.optLevel
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, true); err != nil {
 		return nil, metrics, err
 	}
@@ -732,18 +737,4 @@ func (d *Driver) InspectPackages(
 		return nil, metrics, err
 	}
 	return out, metrics, nil
-}
-
-// ResolveDefaultCRTMode resolves the executable CRT mode default for spec via linker.ResolveCRTMode.
-func ResolveDefaultCRTMode(spec *target.Spec, sdkPath string) string {
-	if spec == nil {
-		return linker.CRTAuto.String()
-	}
-	if sdkPath = strings.TrimSpace(sdkPath); sdkPath == "" && spec.IsWasm() {
-		sdkPath = strings.TrimSpace(os.Getenv("SYSROOT"))
-	}
-	if m, err := linker.ResolveCRTMode(linker.Config{Target: spec, Tools: &toolchain.NativeToolchain{SDKPath: sdkPath}, BuildMode: linker.BuildModeExe}); err == nil {
-		return m.String()
-	}
-	return linker.CRTAuto.String()
 }

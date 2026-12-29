@@ -29,7 +29,7 @@ const (
 	singleBodyMaxHotLoopSites = 3
 )
 
-func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan) bool {
+func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan, opts Options) bool {
 	if work == nil || plan == nil || plan.layout == nil || len(plan.sites) == 0 {
 		return false
 	}
@@ -68,6 +68,12 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan) bool 
 		return false
 	}
 	if plan.layout.HasLoopSuspend() {
+		if opts.OptimizeSize {
+			// Under -Os/-Oz, keep only compact hot loop-suspending functions on
+			// dual-body; switch large loop-suspending functions to single-body
+			// so their bodies are not duplicated into large $resume clones.
+			return totalInsts > singleBodyMaxHotLoopInsts || len(plan.sites) > singleBodyMaxHotLoopSites
+		}
 		// Keep loop-suspending functions (up to 20 sites) on dual-body lowering
 		// so hot loop CFGs stay 100% reducible for LLVM loop optimizations and
 		// register allocation; their cold $resume bodies use Cold+MinSize.

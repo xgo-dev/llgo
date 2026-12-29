@@ -40,7 +40,7 @@ func NewFuncValGlobal(sym, targetSym string, ptrMemT lir.TypeID, wordSize int64)
 		UnnamedAddr: true,
 		Align:       int32(wordSize),
 		Data:        make([]byte, wordSize),
-		Relocs:      []lir.Reloc{{Offset: 0, Sym: targetSym, Kind: lir.RelocAbsPtr}},
+		Relocs:      []lir.Reloc{{Offset: 0, Sym: targetSym, Kind: lir.RelocAbsFuncPtr}},
 	}
 }
 
@@ -53,7 +53,7 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	if cgu == nil {
 		return fmt.Errorf("staticdata: nil lir.CGU")
 	}
-	if cgu.AddrSize != 4 && cgu.AddrSize != 8 {
+	if cgu.AddrSize != 2 && cgu.AddrSize != 4 && cgu.AddrSize != 8 {
 		return fmt.Errorf("staticdata: unsupported CGU AddrSize %d", cgu.AddrSize)
 	}
 	if pkg.AddrSize() != cgu.AddrSize {
@@ -172,10 +172,14 @@ func (b *builder) toLIRRelocs(rs []goir.GlobalReloc) []lir.Reloc {
 	out := make([]lir.Reloc, len(rs))
 	for i, r := range rs {
 		sym := r.Sym
-		if r.Kind == goir.GlobalRelocFuncVal {
+		kind := lir.RelocAbsPtr
+		switch r.Kind {
+		case goir.GlobalRelocFuncVal:
 			sym = b.internFuncVal(r.Sym)
+		case goir.GlobalRelocFuncAddr:
+			kind = lir.RelocAbsFuncPtr
 		}
-		out[i] = lir.Reloc{Offset: r.Offset, Sym: sym, Addend: r.Addend, Kind: lir.RelocAbsPtr}
+		out[i] = lir.Reloc{Offset: r.Offset, Sym: sym, Addend: r.Addend, Kind: kind}
 	}
 	return out
 }
@@ -301,6 +305,9 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	align := g.Align
 	if align == 0 {
 		align = int32(pt.Align())
+	}
+	if g.Sym == "runtime.rtNumCgoCalls" && align < 8 {
+		align = 8
 	}
 	linkage := b.globalLinkage(g.Sym, len(data) > 0 || len(relocs) > 0, g.Const, g.Internal)
 	vis := b.symVis()
@@ -448,12 +455,12 @@ func (b *builder) lowerInitTask(skipInit bool, prunedStmts []uint32) error {
 	tm := b.ensureTypes()
 	n := int64(len(retained))
 	taskSize := 8 + n*b.wordSize
-	taskT := tm.InternStructType(taskSize, b.wordSize, false, tm.I32T, tm.I32T, tm.InternArrayType(tm.GoPtrMemT, n))
+	taskT := tm.InternStructType(taskSize, tm.GoPtrAlign, false, tm.I32T, tm.I32T, tm.InternArrayType(tm.GoPtrMemT, n))
 	data := make([]byte, taskSize)
 	binary.LittleEndian.PutUint32(data[4:8], uint32(len(retained)))
 	relocs := make([]lir.Reloc, len(retained))
 	for i, sym := range retained {
-		relocs[i] = lir.Reloc{Offset: 8 + int64(i)*b.wordSize, Sym: sym, Kind: lir.RelocAbsPtr}
+		relocs[i] = lir.Reloc{Offset: 8 + int64(i)*b.wordSize, Sym: sym, Kind: lir.RelocAbsFuncPtr}
 	}
 	taskSym := b.pkg.PkgPath() + "..inittask"
 	if b.seenSyms[taskSym] {
@@ -461,6 +468,6 @@ func (b *builder) lowerInitTask(skipInit bool, prunedStmts []uint32) error {
 	}
 	return b.addGlobal(lir.Global{
 		Sym: taskSym, TypeID: taskT,
-		Linkage: lir.LinkExternal, Vis: b.symVis(), Align: int32(b.wordSize), Data: data, Relocs: relocs,
+		Linkage: lir.LinkExternal, Vis: b.symVis(), Align: int32(tm.GoPtrAlign), Data: data, Relocs: relocs,
 	})
 }

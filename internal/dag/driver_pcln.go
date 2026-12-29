@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
@@ -227,6 +228,10 @@ func linkAndFinalizeArtifact(
 		}
 	}
 
+	if linkCfg.LTOMode != linker.LTOOff {
+		runtime.GC()
+	}
+
 	if !isExternal {
 		linkRes, lerr := linker.LinkWithPlan(ctx, linkCfg, linkPlan)
 		if lerr != nil {
@@ -253,7 +258,7 @@ func linkAndFinalizeArtifact(
 	}
 
 	ptrSize := int(spec.PtrSize())
-	if ptrSize != 4 && ptrSize != 8 {
+	if ptrSize != 2 && ptrSize != 4 && ptrSize != 8 {
 		ptrSize = 8
 	}
 	sidecarData, serr := objpcln.BuildExternalPCLN(outPath, linkedSyms, pclnUnits, objpcln.ExternalOptions{

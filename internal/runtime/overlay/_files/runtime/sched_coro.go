@@ -118,8 +118,7 @@ func Gosched() {
 	mp := t.m
 	gp := (*g)(t.curG)
 	if rtMultiM == 0 {
-		if gp == nil || mp == nil || !mp.activeLoop || gp.lockedCount != 0 ||
-			(gp.isMain && !gp.isCoro && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+		if !rtCanSuspendOn(mp, gp) {
 			goschedSlow(mp, gp)
 			return
 		}
@@ -137,9 +136,7 @@ func Gosched() {
 			}
 		}
 	} else {
-		if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 ||
-			gp == nil || mp == nil || !mp.activeLoop || gp.lockedCount != 0 ||
-			(gp.isMain && !gp.isCoro && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+		if rtAtomicLoadRelaxed32(&gcSTWRequested) != 0 || !rtCanSuspendOn(mp, gp) {
 			goschedSlow(mp, gp)
 			return
 		}
@@ -180,7 +177,7 @@ func Gosched() {
 func Goexit() {
 	gp := rtCurrentG()
 	mp := rtCurrentM()
-	if gp != nil && mp != nil && mp.activeLoop && (!gp.isMain || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) {
+	if gp != nil && mp != nil && mp.activeLoop && rtAtomicLoadRelaxed32(&gp.execKind) == gExecStackless {
 		gp.setFlag(gFlagGoexitPending)
 		gp.clearFlag(gFlagParked)
 		if ehRaiseGoexit() {
@@ -215,7 +212,7 @@ func leafLockOSThreadResume(tls, frame, retOut unsafe.Pointer) int32 {
 	if gp == nil || mp == nil {
 		return coroDone
 	}
-	if mp.isMain && !gp.isMain && rtMultiM != 0 {
+	if mp.isMain && gp.role == gRoleNormal && rtMultiM != 0 {
 		gp.clearFlag(gFlagParked)
 		return coroSuspended
 	}
@@ -236,14 +233,16 @@ func LockOSThread() {
 	if mp == nil || gp == nil {
 		return
 	}
-	if rtLiveGoroutines() > 1 || !gp.isMain {
+	if rtLiveGoroutines() > 1 || gp.role != gRoleMain {
 		rtEnableMultiMForce()
 	} else {
 		rtAtomicStoreRelaxed32(&rtHasLockedThread, 1)
 	}
 	// A child goroutine executing on gMainM must migrate onto a worker M before
-	// locking so blocking while locked never traps gMainM or mainG.
-	if mp.isMain && !gp.isMain && rtMultiM != 0 && rtCanSuspend() {
+	// locking so blocking while locked never traps gMainM or mainG. Pull-coro
+	// producers (gp.isCoro) execute synchronously on their caller's M and lock
+	// directly without migrating onto a runqueue.
+	if mp.isMain && gp.role == gRoleNormal && !gp.isCoro && rtMultiM != 0 && rtCanSuspend() {
 		gp.setFlag(gFlagNeedWorkerM)
 		rtAtomicXadd32(&rtNeedWorkerMs, 1)
 		gp.clearFlag(gFlagParked)
@@ -528,6 +527,18 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 		return false
 	}
 	gcSTWCheck()
+	if mp != nil && mp.id >= 0 && rtMultiM != 0 && rtAtomicLoadPtr(&mp.p) == nil {
+		globRunqPush(gp)
+		rtWakeP()
+		return false
+	}
+	if rtMultiM != 0 {
+		if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
+			if uint32(ext>>32) > 0 || (uint32(ext) > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
+				rtWakeExtPoller()
+			}
+		}
+	}
 
 	var t *tlsState
 	if mp != nil && mp.tls != nil {
@@ -540,11 +551,13 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 	var prevEHPanic, prevEHSlot unsafe.Pointer
 	var prevWrapFence uint64
 	var prevSavedGC *shadowFrame
+	var prevLockedThread int32
 	if prevG != nil {
 		prevEHPanic, prevEHSlot = ehSaveAndClear()
 		prevWrapFence = ehWrapSaveFence(mp)
 		prevSavedGC = (*g)(prevG).gcFrame
 		(*g)(prevG).gcFrame = prevGC
+		prevLockedThread = mp.lockedThread
 	} else {
 		_, _ = ehSaveAndClear()
 		ehWrapReset(mp)
@@ -569,6 +582,9 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 	mp.pendingUnwindEx = nil
 
 	for hops := 0; hops < rtCoroChainMaxHops; hops++ {
+		if prevG != nil {
+			mp.lockedThread = int32(gp.lockedCount)
+		}
 		t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
 		gp.m, gp.status, gp.parkState = mp, gRunning, gParkNone
 		if fl := gp.flags; (fl & gFlagParked) != 0 {
@@ -693,6 +709,7 @@ doneChain:
 	}
 	mp.activeLoop = prevActive
 	if prevG != nil {
+		mp.lockedThread = prevLockedThread
 		(*g)(prevG).gcFrame = prevSavedGC
 		t.curG, t.gcFrame, t.closureCtx = prevG, prevGC, prevClosureCtx
 		ehWrapRestoreFence(mp, prevWrapFence)

@@ -98,6 +98,10 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		wrapFn.SetBlock(blk, lir.BlockRet, retVals, nil)
 	}
 
+	if pl.shouldCountNumCgoCall(cSym) {
+		emitNumCgoCallBump(wrapFn, pl.tl, b0)
+	}
+
 	if nonBlock {
 		cid := wrapFn.AddValue(b0, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
 		wrapFn.Value(cid).AddFlags(lir.FlagNoUnwind)
@@ -232,6 +236,121 @@ func (fl *funcLowerer) tryLowerRuntimeCEnvCall(v goir.Value, sym string) bool {
 		fl.lirFn.SetCallSig(cid, lir.FuncSig{
 			CallConv: lir.CCStdcall,
 		})
+		return true
+
+	case "runtime.rtRawCCallPtrInt32":
+		if v.NumArgs() != 2 {
+			return false
+		}
+		fnPtr := fl.getVal(v.ArgID(0))
+		argPtr := fl.getVal(v.ArgID(1))
+		cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCallIndirect, fl.tl.i32T, int64(lir.CCC), "", fnPtr, argPtr)
+		fl.lirFn.SetCallSig(cid, lir.FuncSig{
+			CallConv:    lir.CCC,
+			Params:      []lir.ParamSpec{{TypeID: fl.tl.ptrT}},
+			Results:     []lir.TypeID{fl.tl.i32T},
+			ResultSpecs: []lir.ResultSpec{{TypeID: fl.tl.i32T, Sign: lir.SignSigned}},
+		})
+		fl.markSafepoint(cid, []ssa.ValueID{argPtr})
+		fl.wrapDeferInvokeIfNeeded(cid)
+		fl.bindSingleOrTuple(v, cid)
+		return true
+
+	case "runtime.rtRawCCallPtrVoid":
+		if v.NumArgs() != 2 {
+			return false
+		}
+		fnPtr := fl.getVal(v.ArgID(0))
+		argPtr := fl.getVal(v.ArgID(1))
+		cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCallIndirect, fl.tl.voidT, int64(lir.CCC), "", fnPtr, argPtr)
+		fl.lirFn.SetCallSig(cid, lir.FuncSig{
+			CallConv: lir.CCC,
+			Params:   []lir.ParamSpec{{TypeID: fl.tl.ptrT}},
+		})
+		fl.markSafepoint(cid, []ssa.ValueID{argPtr})
+		fl.wrapDeferInvokeIfNeeded(cid)
+		return true
+
+	case "runtime.rtRawCCallCred1":
+		if v.NumArgs() != 2 {
+			return false
+		}
+		fnPtr := fl.getVal(v.ArgID(0))
+		a0 := fl.getVal(v.ArgID(1))
+		cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCallIndirect, fl.tl.i32T, int64(lir.CCC), "", fnPtr, a0)
+		fl.lirFn.Value(cid).AddFlags(lir.FlagNoUnwind)
+		fl.lirFn.SetCallSig(cid, lir.FuncSig{
+			CallConv:    lir.CCC,
+			Params:      []lir.ParamSpec{{TypeID: fl.tl.i32T, Sign: lir.SignUnsigned}},
+			Results:     []lir.TypeID{fl.tl.i32T},
+			ResultSpecs: []lir.ResultSpec{{TypeID: fl.tl.i32T, Sign: lir.SignSigned}},
+		})
+		fl.bindSingleOrTuple(v, cid)
+		return true
+
+	case "runtime.rtRawCCallCred2":
+		if v.NumArgs() != 3 {
+			return false
+		}
+		fnPtr := fl.getVal(v.ArgID(0))
+		a0 := fl.getVal(v.ArgID(1))
+		a1 := fl.getVal(v.ArgID(2))
+		cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCallIndirect, fl.tl.i32T, int64(lir.CCC), "", fnPtr, a0, a1)
+		fl.lirFn.Value(cid).AddFlags(lir.FlagNoUnwind)
+		fl.lirFn.SetCallSig(cid, lir.FuncSig{
+			CallConv: lir.CCC,
+			Params: []lir.ParamSpec{
+				{TypeID: fl.tl.i32T, Sign: lir.SignUnsigned},
+				{TypeID: fl.tl.i32T, Sign: lir.SignUnsigned},
+			},
+			Results:     []lir.TypeID{fl.tl.i32T},
+			ResultSpecs: []lir.ResultSpec{{TypeID: fl.tl.i32T, Sign: lir.SignSigned}},
+		})
+		fl.bindSingleOrTuple(v, cid)
+		return true
+
+	case "runtime.rtRawCCallCred3":
+		if v.NumArgs() != 4 {
+			return false
+		}
+		fnPtr := fl.getVal(v.ArgID(0))
+		a0 := fl.getVal(v.ArgID(1))
+		a1 := fl.getVal(v.ArgID(2))
+		a2 := fl.getVal(v.ArgID(3))
+		cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCallIndirect, fl.tl.i32T, int64(lir.CCC), "", fnPtr, a0, a1, a2)
+		fl.lirFn.Value(cid).AddFlags(lir.FlagNoUnwind)
+		fl.lirFn.SetCallSig(cid, lir.FuncSig{
+			CallConv: lir.CCC,
+			Params: []lir.ParamSpec{
+				{TypeID: fl.tl.i32T, Sign: lir.SignUnsigned},
+				{TypeID: fl.tl.i32T, Sign: lir.SignUnsigned},
+				{TypeID: fl.tl.i32T, Sign: lir.SignUnsigned},
+			},
+			Results:     []lir.TypeID{fl.tl.i32T},
+			ResultSpecs: []lir.ResultSpec{{TypeID: fl.tl.i32T, Sign: lir.SignSigned}},
+		})
+		fl.bindSingleOrTuple(v, cid)
+		return true
+
+	case "runtime.rtRawCCallCredGroups":
+		if v.NumArgs() != 3 {
+			return false
+		}
+		fnPtr := fl.getVal(v.ArgID(0))
+		sz := fl.getVal(v.ArgID(1))
+		listPtr := fl.getVal(v.ArgID(2))
+		cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCallIndirect, fl.tl.i32T, int64(lir.CCC), "", fnPtr, sz, listPtr)
+		fl.lirFn.Value(cid).AddFlags(lir.FlagNoUnwind)
+		fl.lirFn.SetCallSig(cid, lir.FuncSig{
+			CallConv: lir.CCC,
+			Params: []lir.ParamSpec{
+				{TypeID: fl.tl.wordT, Sign: lir.SignUnsigned},
+				{TypeID: fl.tl.ptrT},
+			},
+			Results:     []lir.TypeID{fl.tl.i32T},
+			ResultSpecs: []lir.ResultSpec{{TypeID: fl.tl.i32T, Sign: lir.SignSigned}},
+		})
+		fl.bindSingleOrTuple(v, cid)
 		return true
 	}
 	return false

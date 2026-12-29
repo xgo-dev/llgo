@@ -17,7 +17,11 @@ func auditNetpollSyscallLIR(t *testing.T, label string, cgu *lir.CGU) {
 	for _, fnName := range []string{
 		"runtime.netpollPollDispatch",
 		"runtime.netpollPollNonBlock",
+		"runtime.netpollSpinNonBlock",
 		"runtime.rtWorkerNetpollBlock",
+		"runtime.rtPollUnblockSlot",
+		"runtime.rtPollHasWaiters",
+		"runtime.netpollArm",
 	} {
 		fn := cgu.Func(fnName)
 		if fn == nil {
@@ -161,9 +165,11 @@ func TestNetpollAndSyscallFastPathGate(t *testing.T) {
 		triple       string
 		arch         asmArch
 		manyHelper   string
+		largeHelper  string
+		armHelper    string
 	}{
-		{"darwin", "arm64", "arm64-apple-macosx", asmArchARM64, "runtime.netpollFinishDarwinMany"},
-		{"linux", "amd64", "x86_64-unknown-linux-gnu", asmArchAMD64, "runtime.netpollFinishLinuxMany"},
+		{"darwin", "arm64", "arm64-apple-macosx", asmArchARM64, "runtime.netpollFinishDarwinMany", "runtime.netpollFinishDarwinLarge", "runtime.netpollArmDarwinWrite"},
+		{"linux", "amd64", "x86_64-unknown-linux-gnu", asmArchAMD64, "runtime.netpollFinishLinuxMany", "runtime.netpollFinishLinuxLarge", "runtime.netpollArmLinuxWrite"},
 	} {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
 			t.Parallel()
@@ -218,6 +224,61 @@ func TestNetpollAndSyscallFastPathGate(t *testing.T) {
 			if tpStats.barriers != 0 {
 				t.Errorf("[%s] rtPollTryPark emitted %d explicit memory barrier(s), want 0 (SC CASAL -> LDAR ordering)",
 					tc.triple, tpStats.barriers)
+			}
+			sawDirect := false
+			for _, c := range append(append([]string(nil), tpStats.directCalls...), tpStats.tailCalls...) {
+				if c == "runtime.rtPollTryParkDirect" {
+					sawDirect = true
+				}
+			}
+			if !sawDirect {
+				t.Errorf("[%s] rtPollTryPark missing out-of-line direct-park helper runtime.rtPollTryParkDirect", tc.triple)
+			}
+
+			manyFn, err := art.index.parseFunc(tc.manyHelper)
+			if err != nil {
+				t.Fatalf("[%s] %v", tc.triple, err)
+			}
+			manyStats := manyFn.wholeStats()
+			sawLarge := false
+			for _, c := range append(append([]string(nil), manyStats.directCalls...), manyStats.tailCalls...) {
+				if c == tc.largeHelper {
+					sawLarge = true
+				}
+			}
+			if !sawLarge {
+				t.Errorf("[%s] %s missing out-of-line overflow helper %s", tc.triple, tc.manyHelper, tc.largeHelper)
+			}
+
+			armFn, err := art.index.parseFunc("runtime.netpollArm")
+			if err != nil {
+				t.Fatalf("[%s] %v", tc.triple, err)
+			}
+			armStats := armFn.wholeStats()
+			sawArmSlow := false
+			for _, c := range append(append([]string(nil), armStats.directCalls...), armStats.tailCalls...) {
+				if c == tc.armHelper {
+					sawArmSlow = true
+				}
+			}
+			if !sawArmSlow {
+				t.Errorf("[%s] netpollArm missing out-of-line write-arm helper %s", tc.triple, tc.armHelper)
+			}
+
+			unblockFn, err := art.index.parseFunc("runtime.rtPollUnblockSlot")
+			if err != nil {
+				t.Fatalf("[%s] %v", tc.triple, err)
+			}
+			if ubStats := unblockFn.wholeStats(); ubStats.barriers != 0 {
+				t.Errorf("[%s] rtPollUnblockSlot emitted %d explicit barrier(s), want 0", tc.triple, ubStats.barriers)
+			}
+
+			hasWaitersFn, err := art.index.parseFunc("runtime.rtPollHasWaiters")
+			if err != nil {
+				t.Fatalf("[%s] %v", tc.triple, err)
+			}
+			if hwStats := hasWaitersFn.wholeStats(); hwStats.barriers != 0 {
+				t.Errorf("[%s] rtPollHasWaiters emitted %d explicit barrier(s), want 0", tc.triple, hwStats.barriers)
 			}
 
 			if tc.goos == "darwin" {

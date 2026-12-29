@@ -101,6 +101,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		h.Write(p.liveMethodNamesHash[:])
 	}
 	sharedStd := facts.KeepAllSafeStd
+	if !sharedStd {
+		writeBool(p.usesNumCgoCall)
+	}
 	hasTypelinks := pkg.HasTypelinks || len(pkg.TypeChildren) > 0 || len(pkg.StructTypes) > 0 || len(pkg.TypelinkLeafTypes) > 0
 	needsTypeLinks := p.NeedsTypeLinksForPkg(pkg.PkgPath)
 	openWorldTypelinks := sharedStd || p.caps.PluginHostOpenWorld || p.caps.UsesDirectTypeLinks || !p.closedTypeDomain
@@ -552,6 +555,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		pkgSliceHash:    make(map[string][32]byte, len(summaries)),
 		hasPanicOnFault: opts.PluginHostOpenWorld,
 		usesMemProfile:  opts.PluginHostOpenWorld || opts.EntryID == "runtime",
+		usesNumCgoCall:  opts.PluginHostOpenWorld,
 	}
 	liveMethodSet := make(map[string]bool)
 	definedFuncs := make(map[string]bool)
@@ -584,6 +588,9 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 		}
 		if summaryUsesMemProfile(s) {
 			pf.usesMemProfile = true
+		}
+		if summaryUsesNumCgoCall(s) {
+			pf.usesNumCgoCall = true
 		}
 		for i := range s.Funcs {
 			fs := s.Funcs[i]

@@ -13,6 +13,9 @@ import (
 // InlineHookOptions configures target-dependent inline runtime hooks.
 type InlineHookOptions struct {
 	UseNativeTLS bool // Emit TLSInitialExec on external runtime.gTLS decl.
+	OptimizeSize bool // -Os/-Oz: outline non-loop write barriers while keeping loop WBs inlined.
+	MinSize      bool // -Oz: outline all write barriers.
+	SkipVerify   bool // Skip redundant cgu.Verify+ComputeHash when caller verifies immediately after.
 }
 
 // AttachRuntimeInlineHooks attaches alwaysinline LIR fast-path bodies onto a
@@ -70,7 +73,7 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 				invoked[b.Control(0)] = true
 			}
 		}
-		skipAllWB := skipInlineWBForFunc(fn)
+		skipAllWB := opts.MinSize || skipInlineWBForFunc(fn)
 		var fnWBCalls []*lir.Value
 		var fnWBBlks []ssa.BlockID
 		for bi := range fn.NumBlocks() {
@@ -99,7 +102,7 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		}
 		if len(fnWBCalls) > 0 {
 			var loopBlks []bool
-			if len(fnWBCalls) >= 12 && fn.NumBlocks() >= 16 && shouldOutlineHighWBNonLoopFunc(fn) {
+			if opts.OptimizeSize || (len(fnWBCalls) >= 12 && fn.NumBlocks() >= 16 && shouldOutlineHighWBNonLoopFunc(fn)) {
 				loopBlks = computeLIRLoopBlocks(fn)
 			}
 			for i, v := range fnWBCalls {
@@ -119,16 +122,21 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		v.AuxSym = "__llgo.inline." + v.AuxSym[len("runtime."):]
 	}
 
+	ptrAlign := cgu.AddrSize
+	i32Align := int64(4)
+	if cgu.AddrSize == 2 {
+		ptrAlign = 1
+		i32Align = 1
+	}
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
-	ptrT := cgu.AddType(lir.PhysPtr, cgu.AddrSize, cgu.AddrSize)
+	ptrT := cgu.AddType(lir.PhysPtr, cgu.AddrSize, ptrAlign)
 	i1T := cgu.AddType(lir.PhysI1, 1, 1)
 	i8T := cgu.AddType(lir.PhysI8, 1, 1)
-	i32T := cgu.AddType(lir.PhysI32, 4, 4)
-	wordT := cgu.AddType(lir.PhysI64, 8, 8)
-	if wordSize == 4 {
-		wordT = i32T
+	i32T := cgu.AddType(lir.PhysI32, 4, i32Align)
+	wordT := i32T
+	if wordSize == 8 {
+		wordT = cgu.AddType(lir.PhysI64, 8, 8)
 	}
-	ptrAlign := cgu.AddrSize
 
 	// When any attached inline hook directly references runtime.gTLS, emit an
 	// explicit external global declaration whose TLSModel matches staticdata
@@ -391,10 +399,12 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		}
 	}
 
-	if err := cgu.Verify(); err != nil {
-		return fmt.Errorf("gcshadow: AttachRuntimeInlineHooks verify failed: %w", err)
+	if !opts.SkipVerify {
+		if err := cgu.Verify(); err != nil {
+			return fmt.Errorf("gcshadow: AttachRuntimeInlineHooks verify failed: %w", err)
+		}
+		cgu.Hash = cgu.ComputeHash()
 	}
-	cgu.Hash = cgu.ComputeHash()
 	return nil
 }
 

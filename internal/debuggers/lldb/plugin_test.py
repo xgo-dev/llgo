@@ -226,7 +226,7 @@ class TargetCacheTests(unittest.TestCase):
         self.module.GetFileSpec.return_value = "/same/path/program"
         self.target.GetNumModules.return_value = 1
         self.target.GetModuleAtIndex.return_value = self.module
-        self.record = b"LLGODBG\0" + bytes([1, 1, 3, 1, 0, 8, 1, 0])
+        self.record = b"LLGODBG\0" + bytes([1, 1, 4, 1, 0, 8, 1, 0])
         self.markers = patch.object(plugin, "_marker_versions", return_value=(1,))
         self.reader = patch.object(plugin, "_read_debugger_record", return_value=self.record)
         self.markers.start()
@@ -238,7 +238,7 @@ class TargetCacheTests(unittest.TestCase):
     def test_success_is_reused_only_in_same_process_stop_and_module_set(self):
         first = plugin.inspect_target(self.target)
         self.assertTrue(first.supported)
-        self.assertEqual(first.runtime_layout_version, 3)
+        self.assertEqual(first.runtime_layout_version, 4)
         self.assertIs(plugin.inspect_target(self.target), first)
         self.read.assert_called_once()
         for getter, value in (
@@ -375,7 +375,7 @@ class DevRuntimeLayoutV3Tests(unittest.TestCase):
 
         self.target.ResolveLoadAddress.side_effect = fake_resolve
         self.info = plugin.LLGoTargetInfo(
-            marker_versions=(), schema_version=1, runtime_layout_version=3,
+            marker_versions=(), schema_version=1, runtime_layout_version=4,
             triple="arm64-apple-darwin", pointer_size=8, byte_order="little",
             record_version=1, llgo_abi_version=1,
         )

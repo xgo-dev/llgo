@@ -8,19 +8,12 @@ import (
 	"strings"
 	"sync"
 	"unsafe"
+
+	"github.com/xgo-dev/llgo/dyncall"
 )
 
 // Low-level Go 1.24-1.27 internal/abi mirrors and RTTI name/offset helpers
 // used by the reflectx dynamic type & method builder in reflectx_llgo.go.
-
-//go:linkname rtReflectAddOff runtime.rtReflectAddOff
-func rtReflectAddOff(ptr unsafe.Pointer) int32
-
-//go:linkname rtReflectResolveOff runtime.rtReflectResolveOff
-func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer
-
-//go:linkname rtReflectAddDynamicMethodOff runtime.rtReflectAddDynamicMethodOff
-func rtReflectAddDynamicMethodOff(fn any) int32
 
 const (
 	abiKindMask        uint8 = 0x1F
@@ -211,7 +204,7 @@ func makeABIName(s string, exported bool, pkgPath string) *byte {
 	var pkgOff int32
 	if pkgPath != "" {
 		flags |= 1 << 2
-		pkgOff = rtReflectAddOff(unsafe.Pointer(makeABIName(pkgPath, true, "")))
+		pkgOff = dyncall.AddReflectOff(unsafe.Pointer(makeABIName(pkgPath, true, "")))
 	}
 	vl := encodeVarint(len(s))
 	size := 1 + len(vl) + len(s)

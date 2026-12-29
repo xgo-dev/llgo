@@ -281,9 +281,11 @@ func IsAnyReflectPkgSym(sym string) bool {
 }
 
 // IsDynamicIfaceMethodSym reports whether sym registers a dynamic interface
-// method closure via the runtime dynamic-method offset primitive.
+// method closure via the runtime dynamic-method offset primitive or the
+// public dyncall.AddDynamicMethodOff wrapper.
 func IsDynamicIfaceMethodSym(sym string) bool {
-	return sym == "runtime.rtReflectAddDynamicMethodOff"
+	return sym == "runtime.rtReflectAddDynamicMethodOff" ||
+		sym == "github.com/xgo-dev/llgo/dyncall.AddDynamicMethodOff"
 }
 
 // RecordReflectMethodRef records reflection method-lookup/metadata capabilities

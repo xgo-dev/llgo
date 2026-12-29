@@ -191,6 +191,9 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 	if v.Flags&FlagNoUnwind != 0 {
 		e.out.WriteString(" nounwind")
 	}
+	if e.dbg != nil && isNoMergeDebugRuntimeSym(v.AuxSym) {
+		e.out.WriteString(" nomerge")
+	}
 	if isInvoke {
 		e.out.WriteString("\n          to label %")
 		e.out.WriteString(blockLabel(normBlk))
@@ -199,6 +202,17 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 	}
 	e.out.WriteByte('\n')
 	return nil
+}
+
+// isNoMergeDebugRuntimeSym reports runtime panic, trap, and stack-introspection
+// helpers whose call sites must retain distinct PCs and !dbg / inlinedAt
+// metadata under -Os/-O2 (preventing LLVM SimplifyCFG/BranchFolding from
+// sinking two call sites into one call with a merged line-0 location).
+func isNoMergeDebugRuntimeSym(sym string) bool {
+	if sym == "runtime.gopanic" || sym == "runtime.Caller" || sym == "runtime.Callers" || sym == "runtime.Stack" {
+		return true
+	}
+	return strings.HasPrefix(sym, "runtime.panic") || strings.HasPrefix(sym, "runtime.check")
 }
 
 func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, normBlk, unwBlk int) error {
@@ -234,6 +248,13 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 		argKeep = append(argKeep, i)
 	}
 
+	calleeExpr := fs.valExpr[int(fnPtr.ID)]
+	if e.rt.progAddrSpace != 0 {
+		castTmp := fs.nextTmp("fnptr")
+		fmt.Fprintf(&e.out, "  %s = addrspacecast ptr %s to ptr addrspace(%d)\n", castTmp, calleeExpr, e.rt.progAddrSpace)
+		calleeExpr = castTmp
+	}
+
 	e.out.WriteString("  ")
 	if v.Type().Kind() != lir.PhysVoid {
 		e.out.WriteString(fs.valExpr[int(v.ID)])
@@ -255,11 +276,14 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 		e.out.WriteString(cc)
 		e.out.WriteByte(' ')
 	}
+	if e.rt.progAddrSpace != 0 {
+		fmt.Fprintf(&e.out, "addrspace(%d) ", e.rt.progAddrSpace)
+	}
 	e.out.WriteString(retTy)
 	e.out.WriteString(" (")
 	e.out.WriteString(strings.Join(argTys, ", "))
 	e.out.WriteString(") ")
-	e.out.WriteString(fs.valExpr[int(fnPtr.ID)])
+	e.out.WriteString(calleeExpr)
 	e.out.WriteByte('(')
 	for ki, i := range argKeep {
 		if ki > 0 {

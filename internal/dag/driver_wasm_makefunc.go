@@ -12,6 +12,37 @@ import (
 	"github.com/xgo-dev/llgo/internal/lower"
 )
 
+func tryLoadCachedPkgObjs(
+	prep *preparedBuild,
+	diskCache *DiskCache,
+	pPath string,
+	needPCLN bool,
+	pl *pkgCodegenPlan,
+	counters *codegenCounters,
+) bool {
+	cachedSigs, hasSigs := loadCachedWasmSigsIfNeeded(prep, diskCache, pl.preObjKey)
+	if !hasSigs {
+		return false
+	}
+	if ref, hit := getCachedObjectRef(diskCache, pl.preObjKey, needPCLN); hit {
+		counters.cacheHitCnt.Add(1)
+		pl.goReady, pl.wasmCallSigs = []ArtifactRef{ref}, cachedSigs
+		if pPath != "runtime" {
+			pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
+		}
+		return true
+	}
+	if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, pl.manifestKey, false, needPCLN); hit {
+		counters.cacheHitCnt.Add(int64(len(refs)))
+		pl.goReady, pl.wasmCallSigs = refs, cachedSigs
+		if pPath != "runtime" {
+			pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
+		}
+		return true
+	}
+	return false
+}
+
 func loadCachedWasmSigsIfNeeded(prep *preparedBuild, dc *DiskCache, preObjKey [32]byte) ([]string, bool) {
 	if prep == nil || prep.spec == nil || !prep.spec.IsWasm() {
 		return nil, true

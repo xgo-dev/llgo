@@ -56,8 +56,31 @@ init_data_loop:
     rjmp init_data_loop ; goto init_data_loop
 init_data_end:
 
-    ; main will be placed right after here by the linker script so there's no
-    ; need to jump.
+    ; Zero-initialize .bss (_sbss.._ebss) using r1 (guaranteed 0 by AVR C ABI).
+init_bss:
+    ldi  xl, lo8(_sbss)
+    ldi  xh, hi8(_sbss)
+    ldi  yl, lo8(_ebss)
+    ldi  yh, hi8(_ebss)
+init_bss_loop:
+    cp   xl, yl         ; if x == y
+    cpc  xh, yh
+    breq init_bss_end
+    st   X+, r1         ; *(x++) = 0
+    rjmp init_bss_loop
+init_bss_end:
+
+    ; Call main with a valid return address on the stack, then disable
+    ; interrupts and halt cleanly if main returns.
+#ifdef __AVR_HAVE_JMP_CALL__
+    call main
+#else
+    rcall main
+#endif
+    cli
+halt_loop:
+    sleep
+    rjmp halt_loop
 
 
 ; The only thing this WDT handler really does is disable itself, to get out of

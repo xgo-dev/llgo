@@ -6,12 +6,14 @@ import (
 	"reflect"
 	"sort"
 	"unsafe"
+
+	"github.com/xgo-dev/llgo/dyncall"
 )
 
 // Minimal goplus/reflectx-compatible dynamic type & method builder for LLGo.
 // Constructs genuine Go 1.24-1.27 runtime abi.Type / abi.UncommonType /
 // abi.Method descriptors and binds reflect.MakeFunc closures via
-// runtime.rtReflectAddDynamicMethodOff without modifying GOROOT.
+// dyncall.AddDynamicMethodOff without modifying GOROOT or using //go:linkname.
 
 func funcTypeParams(ft *abiFuncType) []*abiType {
 	nIn := int(ft.inCount)
@@ -60,11 +62,11 @@ func allocNamedType(pkgPath, name string, underlying reflect.Type, valMethodCoun
 	}
 	valT.tflag = (u.tflag &^ abiTFlagExtraStar) | abiTFlagNamed | abiTFlagUncommon | abiTFlagExtraStar
 	valT.hash = hashName(u.hash, pkgPath+"."+name)
-	valT.str = rtReflectAddOff(unsafe.Pointer(makeABIName("*"+fullName, true, "")))
+	valT.str = dyncall.AddReflectOff(unsafe.Pointer(makeABIName("*"+fullName, true, "")))
 
 	pkgOff := int32(0)
 	if pkgPath != "" {
-		pkgOff = rtReflectAddOff(unsafe.Pointer(makeABIName(pkgPath, true, "")))
+		pkgOff = dyncall.AddReflectOff(unsafe.Pointer(makeABIName(pkgPath, true, "")))
 	}
 	if kind == reflect.Struct {
 		st := (*abiStructType)(valRaw)
@@ -98,7 +100,7 @@ func allocNamedType(pkgPath, name string, underlying reflect.Type, valMethodCoun
 	(*abiPtrType)(ptrRaw).elem = valT
 	ptrT.tflag = (protoPtr.tflag &^ (abiTFlagNamed | abiTFlagExtraStar)) | abiTFlagUncommon
 	ptrT.hash = hashName(valT.hash, "*")
-	ptrT.str = rtReflectAddOff(unsafe.Pointer(makeABIName("*"+fullName, true, "")))
+	ptrT.str = dyncall.AddReflectOff(unsafe.Pointer(makeABIName("*"+fullName, true, "")))
 	ptrT.ptrToThis = 0
 
 	ptrUT := (*abiUncommonType)(unsafe.Add(ptrRaw, pBaseSz))
@@ -108,7 +110,7 @@ func allocNamedType(pkgPath, name string, underlying reflect.Type, valMethodCoun
 		ptrMeths = unsafe.Slice((*abiMethod)(unsafe.Add(ptrRaw, pBaseSz+uSz)), ptrMethodCount)
 	}
 
-	valT.ptrToThis = rtReflectAddOff(ptrRaw)
+	valT.ptrToThis = dyncall.AddReflectOff(ptrRaw)
 	return valT, ptrT, valMeths, ptrMeths
 }
 
@@ -193,7 +195,7 @@ func collectPromotedStaticMethods(structT reflect.Type, forPtr bool, existing ma
 		mSz := unsafe.Sizeof(abiMethod{})
 		for mi := 0; mi < int(ut.mcount); mi++ {
 			am := (*abiMethod)(unsafe.Add(unsafe.Pointer(ut), uintptr(ut.moff)+uintptr(mi)*mSz))
-			namePtr := (*byte)(rtReflectResolveOff(unsafe.Pointer(st), am.name))
+			namePtr := (*byte)(dyncall.ResolveReflectOff(unsafe.Pointer(st), am.name))
 			if namePtr == nil {
 				continue
 			}
@@ -201,19 +203,19 @@ func collectPromotedStaticMethods(structT reflect.Type, forPtr bool, existing ma
 			if existing[mName] {
 				continue
 			}
-			mtyp := (*abiType)(rtReflectResolveOff(unsafe.Pointer(st), am.mtyp))
+			mtyp := (*abiType)(dyncall.ResolveReflectOff(unsafe.Pointer(st), am.mtyp))
 			if mtyp == nil || am.ifn == 0 {
 				continue
 			}
-			// Preserve compiled static Ifn directly via rtReflectAddOff (NOT dynamic tag),
+			// Preserve compiled static Ifn directly via dyncall.AddReflectOff (NOT dynamic tag),
 			// or preserve dynamic method tag if the embedded type itself is dynamic.
 			ifnOff := am.ifn
 			if (ifnOff & (1 << 28)) == 0 {
-				resolved := rtReflectResolveOff(unsafe.Pointer(st), am.ifn)
+				resolved := dyncall.ResolveReflectOff(unsafe.Pointer(st), am.ifn)
 				if resolved == nil {
 					continue
 				}
-				ifnOff = rtReflectAddOff(resolved)
+				ifnOff = dyncall.AddReflectOff(resolved)
 			}
 			existing[mName] = true
 			out = append(out, builtMethod{
@@ -281,7 +283,7 @@ func collectPromotedDynamicFieldMethods(outerT reflect.Type, fieldIdx int, field
 		}
 		clo := makeMethodClosure(outerT, true, false, spec)
 		_ = outerPtrT
-		off := rtReflectAddDynamicMethodOff(clo)
+		off := dyncall.AddDynamicMethodOff(clo)
 		out = append(out, builtMethod{
 			name:     mName,
 			exported: isExportedName(mName),
@@ -341,7 +343,7 @@ func NamedOf(pkgPath, name string, underlying reflect.Type, methods []MethodSpec
 		mtyp := rtypePtr(m.Type)
 		if !m.Pointer {
 			cloVal := makeMethodClosure(namedT, false, directIface, m)
-			offVal := rtReflectAddDynamicMethodOff(cloVal)
+			offVal := dyncall.AddDynamicMethodOff(cloVal)
 			valBuilt = append(valBuilt, builtMethod{
 				name:     m.Name,
 				exported: isExportedName(m.Name),
@@ -362,7 +364,7 @@ func NamedOf(pkgPath, name string, underlying reflect.Type, methods []MethodSpec
 					return m.Func(inner)
 				},
 			})
-			offPtr := rtReflectAddDynamicMethodOff(cloPtr)
+			offPtr := dyncall.AddDynamicMethodOff(cloPtr)
 			ptrBuilt = append(ptrBuilt, builtMethod{
 				name:     m.Name,
 				exported: isExportedName(m.Name),
@@ -373,7 +375,7 @@ func NamedOf(pkgPath, name string, underlying reflect.Type, methods []MethodSpec
 			})
 		} else {
 			cloPtr := makeMethodClosure(namedT, true, false, m)
-			offPtr := rtReflectAddDynamicMethodOff(cloPtr)
+			offPtr := dyncall.AddDynamicMethodOff(cloPtr)
 			ptrBuilt = append(ptrBuilt, builtMethod{
 				name:     m.Name,
 				exported: isExportedName(m.Name),
@@ -410,8 +412,8 @@ func NamedOf(pkgPath, name string, underlying reflect.Type, methods []MethodSpec
 		ut.xcount = xc
 		for i, m := range built {
 			slots[i] = abiMethod{
-				name: rtReflectAddOff(unsafe.Pointer(makeABIName(m.name, m.exported, m.pkgPath))),
-				mtyp: rtReflectAddOff(unsafe.Pointer(m.mtyp)),
+				name: dyncall.AddReflectOff(unsafe.Pointer(makeABIName(m.name, m.exported, m.pkgPath))),
+				mtyp: dyncall.AddReflectOff(unsafe.Pointer(m.mtyp)),
 				ifn:  m.ifnOff,
 				tfn:  m.tfnOff,
 			}
@@ -474,9 +476,9 @@ func NamedStructOf(pkgPath, name string, fields []reflect.StructField, methods [
 		existing := make([]builtMethod, 0, int(ut.mcount)+len(extra))
 		for i := 0; i < int(ut.mcount); i++ {
 			am := (*abiMethod)(unsafe.Add(unsafe.Pointer(ut), uintptr(ut.moff)+uintptr(i)*mSz))
-			np := (*byte)(rtReflectResolveOff(unsafe.Pointer(owner), am.name))
+			np := (*byte)(dyncall.ResolveReflectOff(unsafe.Pointer(owner), am.name))
 			mn := readABINameStr(np)
-			mt := (*abiType)(rtReflectResolveOff(unsafe.Pointer(owner), am.mtyp))
+			mt := (*abiType)(dyncall.ResolveReflectOff(unsafe.Pointer(owner), am.mtyp))
 			existing = append(existing, builtMethod{
 				name:     mn,
 				exported: isExportedName(mn),
@@ -492,8 +494,8 @@ func NamedStructOf(pkgPath, name string, fields []reflect.StructField, methods [
 		ut.xcount = xc
 		for i, m := range existing {
 			slots[i] = abiMethod{
-				name: rtReflectAddOff(unsafe.Pointer(makeABIName(m.name, m.exported, m.pkgPath))),
-				mtyp: rtReflectAddOff(unsafe.Pointer(m.mtyp)),
+				name: dyncall.AddReflectOff(unsafe.Pointer(makeABIName(m.name, m.exported, m.pkgPath))),
+				mtyp: dyncall.AddReflectOff(unsafe.Pointer(m.mtyp)),
 				ifn:  m.ifnOff,
 				tfn:  m.tfnOff,
 			}
@@ -504,8 +506,8 @@ func NamedStructOf(pkgPath, name string, fields []reflect.StructField, methods [
 	return namedT
 }
 
-// AddDynamicMethodOff exposes runtime.rtReflectAddDynamicMethodOff for scale tests.
-func AddDynamicMethodOff(fn any) int32 { return rtReflectAddDynamicMethodOff(fn) }
+// AddDynamicMethodOff exposes dyncall.AddDynamicMethodOff for scale tests.
+func AddDynamicMethodOff(fn any) int32 { return dyncall.AddDynamicMethodOff(fn) }
 
-// AddReflectOff exposes runtime.rtReflectAddOff for unbounded offset scale tests.
-func AddReflectOff(ptr unsafe.Pointer) int32 { return rtReflectAddOff(ptr) }
+// AddReflectOff exposes dyncall.AddReflectOff for unbounded offset scale tests.
+func AddReflectOff(ptr unsafe.Pointer) int32 { return dyncall.AddReflectOff(ptr) }

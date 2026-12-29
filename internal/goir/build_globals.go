@@ -14,6 +14,7 @@ import (
 )
 
 func (b *pkgBuilder) registerGlobals() error {
+	precomputed := b.precomputeStaticGlobalInits()
 	for _, v := range b.varOrder {
 		if b.varBuiltin(v) != directive.BuiltinNone {
 			continue
@@ -46,31 +47,22 @@ func (b *pkgBuilder) registerGlobals() error {
 					return err
 				}
 				b.staticInitVars[v] = true
+			} else if pre, ok := precomputed[v]; ok {
+				g.SetData(pre.data)
+				g.SetRelocs(pre.relocs)
+				extraGlobals = pre.backing
+				b.recordStaticRelocRefs(sym, pre.relocs, pre.funcValSigs)
+				for _, bg := range pre.backing {
+					b.recordStaticRelocRefs(bg.Sym, bg.relocs, pre.funcValSigs)
+				}
 			} else if expr, ok := b.varExprs[v]; ok && expr != nil {
-				if data, relocs, backing, funcValSigs, ok := b.encodeTopLevelStaticInit(expr, v.Type()); ok {
+				if data, relocs, backing, funcValSigs, ok := b.encodeTopLevelStaticInit(expr, v.Type(), false); ok {
 					g.SetData(data)
 					g.SetRelocs(relocs)
 					extraGlobals = backing
-					recordRelocRefs := func(ownerSym string, rs []GlobalReloc) {
-						if len(rs) == 0 {
-							return
-						}
-						refs := make([]string, 0, len(rs))
-						for _, rel := range rs {
-							refs = append(refs, rel.Sym)
-							if rel.Kind == GlobalRelocFuncVal {
-								b.staticFuncValSigs = append(b.staticFuncValSigs, pendingStaticFuncValSig{
-									ownerSym:  ownerSym,
-									targetSym: rel.Sym,
-									sigTypeID: funcValSigs[rel.Sym],
-								})
-							}
-						}
-						b.globalInitRefs[ownerSym] = append(b.globalInitRefs[ownerSym], refs...)
-					}
-					recordRelocRefs(sym, relocs)
+					b.recordStaticRelocRefs(sym, relocs, funcValSigs)
 					for _, bg := range backing {
-						recordRelocRefs(bg.Sym, bg.relocs)
+						b.recordStaticRelocRefs(bg.Sym, bg.relocs, funcValSigs)
 					}
 					b.staticInitVars[v] = true
 				}
@@ -379,16 +371,23 @@ func (b *pkgBuilder) buildPkgInit() error {
 	sig := gotypes.NewSignatureType(nil, nil, nil, nil, nil, false)
 	sigID := b.types.lowerFuncSig(sig, directive.CallConvGo, false, false)
 	fl := newFuncLowerer(b, sym, sig, sigID, b.basePkgPolicy(), nil, nil)
+	fl.allowPkgVarRead = true
+	fl.trackInitRefs = true
 
 	for _, initItem := range b.info.InitOrder {
 		stmtSum := b.analyzeInitStmt(initItem)
+		stmtIdx := len(b.initStmts)
 		b.initStmts = append(b.initStmts, stmtSum)
+		fl.initExtraRefs = fl.initExtraRefs[:0]
 
 		lhsVars := initItem.Lhs
 		if len(lhsVars) == 1 {
 			v := lhsVars[0]
 			if b.staticInitVars[v] {
 				continue
+			}
+			if !b.isPureInitExpr(initItem.Rhs) {
+				fl.allowPkgVarRead = false
 			}
 			if !fl.funcPos.IsValid() && initItem.Rhs != nil {
 				fl.funcPos = initItem.Rhs.Pos()
@@ -399,6 +398,7 @@ func (b *pkgBuilder) buildPkgInit() error {
 				fl.emitStore(gPtr, val, initItem.Rhs.Pos())
 			}
 		} else {
+			fl.allowPkgVarRead = false
 			if !fl.funcPos.IsValid() && initItem.Rhs != nil {
 				fl.funcPos = initItem.Rhs.Pos()
 			}
@@ -413,7 +413,18 @@ func (b *pkgBuilder) buildPkgInit() error {
 				fl.emitStore(gPtr, conv, initItem.Rhs.Pos())
 			}
 		}
+		if len(fl.initExtraRefs) > 0 {
+			st := &b.initStmts[stmtIdx]
+			st.Refs = append(st.Refs, fl.initExtraRefs...)
+			slices.Sort(st.Refs)
+			st.Refs = slices.Compact(st.Refs)
+			for _, defSym := range st.Defines {
+				b.globalInitRefs[defSym] = append(b.globalInitRefs[defSym], fl.initExtraRefs...)
+			}
+		}
 	}
+	fl.allowPkgVarRead = false
+	fl.trackInitRefs = false
 
 	for _, initFnSym := range b.initSyms {
 		fl.emitDirectCall(initFnSym, nil, nil, token.NoPos)

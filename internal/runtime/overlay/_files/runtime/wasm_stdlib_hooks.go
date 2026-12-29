@@ -48,56 +48,6 @@ func bootstrapRand() uint64 { return wasmRand64() }
 
 func getStaticuint64s() *[256]uint64 { return &wasmStaticUint64s }
 
-type Frame struct {
-	PC       uintptr
-	Func     *Func
-	Function string
-	File     string
-	Line     int
-	Entry    uintptr
-}
-
-type Func struct{}
-
-func (f *Func) Name() string                      { _ = f; return "" }
-func (f *Func) Entry() uintptr                    { _ = f; return 0 }
-func (f *Func) FileLine(pc uintptr) (string, int) { _, _ = f, pc; return "", 0 }
-
-type Frames struct{}
-
-func (ci *Frames) Next() (frame Frame, more bool) { _ = ci; return Frame{}, false }
-
-func CallersFrames(callers []uintptr) *Frames {
-	_ = callers
-	return &Frames{}
-}
-
-func Stack(buf []byte, all bool) int { _, _ = buf, all; return 0 }
-
-func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
-	_ = skip
-	return 0, "", 0, false
-}
-
-func Callers(skip int, pc []uintptr) int {
-	_, _ = skip, pc
-	return 0
-}
-
-func FuncForPC(pc uintptr) *Func {
-	_ = pc
-	return nil
-}
-
-type Cleanup struct{}
-
-func (c Cleanup) Stop() { _ = c }
-
-func AddCleanup[T, S any](ptr *T, cleanup func(S), arg S) Cleanup {
-	_, _, _ = ptr, cleanup, arg
-	return Cleanup{}
-}
-
 // --- internal/abi, internal/bytealg, internal/runtime/sys ---
 
 //go:linkname wasmABIFuncPCABI0 internal/abi.FuncPCABI0
@@ -236,9 +186,6 @@ func wasmSyncNotifyListNotifyAll(l unsafe.Pointer) { rtNotifyAll(l) }
 //go:linkname wasmSyncNotifyListNotifyOne sync.runtime_notifyListNotifyOne
 func wasmSyncNotifyListNotifyOne(l unsafe.Pointer) { rtNotifyOne(l) }
 
-//go:linkname wasmSyncNotifyListCheck sync.runtime_notifyListCheck
-func wasmSyncNotifyListCheck(sz uintptr) { _ = sz }
-
 //go:linkname wasmSyncProcPin sync.runtime_procPin
 //go:nosplit
 func wasmSyncProcPin() int { return rtSyncProcPin() }
@@ -246,10 +193,6 @@ func wasmSyncProcPin() int { return rtSyncProcPin() }
 //go:linkname wasmSyncProcUnpin sync.runtime_procUnpin
 //go:nosplit
 func wasmSyncProcUnpin() { rtSyncProcUnpin() }
-
-//go:linkname wasmSyncRegisterPoolCleanup sync.runtime_registerPoolCleanup
-//go:nosplit
-func wasmSyncRegisterPoolCleanup(f func()) { gcPoolCleanup = f }
 
 // --- time, os, syscall, internal/poll, internal/godebug ---
 

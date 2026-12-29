@@ -1,4 +1,4 @@
-//go:build llgo && freestanding && wasm
+//go:build llgo && wasm
 
 package runtime
 

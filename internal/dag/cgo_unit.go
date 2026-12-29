@@ -570,7 +570,7 @@ func computeCgoPreambleCacheKey(
 	trimPath bool,
 ) [32]byte {
 	h := sha256.New()
-	writeLenStr(h, "llgo-cgo-preamble-v4")
+	writeLenStr(h, "llgo-cgo-preamble-v5")
 	writeLenStr(h, clangPath)
 	h.Write([]byte{boolByte(trimPath)})
 	if trimPath {
@@ -618,6 +618,15 @@ func buildCgoPreambleClangArgs(
 	args := []string{"-O2", "-c", "-o", objPath}
 	if spec != nil && spec.Triple != "" {
 		args = append(args, "--target="+spec.Triple)
+	}
+	if mmcu := avrMMCUFlag(spec); mmcu != "" {
+		args = append(args, mmcu)
+	}
+	if spec != nil && spec.IsBareMetal() {
+		args = append(args, "-ffreestanding")
+		if abi := strings.TrimSpace(spec.TargetABI); abi != "" {
+			args = append(args, "-mabi="+abi)
+		}
 	}
 	if spec != nil && len(spec.CFlags) > 0 {
 		args = append(args, spec.CFlags...)

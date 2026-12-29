@@ -28,7 +28,8 @@ func (tl *typeLowerer) singlePtrLeaf(t goir.Type) (int64, []int, bool) {
 	case goir.TypeInterface:
 		return tl.wordSize, []int{tl.ifaceDataFieldIdx}, true
 	case goir.TypeStruct:
-		if _, err := tl.lowerMemType(t.ID()); err != nil {
+		memTID, err := tl.lowerMemType(t.ID())
+		if err != nil {
 			return 0, nil, false
 		}
 		physIdx := tl.tm.StructPhysFieldIndices(t.ID())
@@ -48,7 +49,7 @@ func (tl *typeLowerer) singlePtrLeaf(t goir.Type) (int64, []int, bool) {
 				fPhys = physIdx[i]
 			}
 			fOff := t.Field(i).Offset
-			if tl.isWrappedGoPtrField(ft) {
+			if tl.fieldIsWrappedGoPtr(memTID, fPhys) {
 				outOff = fOff
 				outPath = []int{fPhys, 0}
 				found = true
@@ -182,8 +183,44 @@ func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT
 	})
 }
 
+func isStartupFuncSym(pkgPath, sym string) bool {
+	if pkgPath == "" || sym == "" {
+		return false
+	}
+	return sym == pkgPath+".init" ||
+		strings.HasPrefix(sym, pkgPath+".init#") ||
+		strings.HasPrefix(sym, pkgPath+".$mapinit.")
+}
+
+func (fl *funcLowerer) isCurGoBlockInLoop() bool {
+	if !fl.goLoopBlocksReady {
+		fl.goLoopBlocksReady = true
+		n := fl.goFn.NumBlocks()
+		if n > 1 {
+			for _, lp := range fl.goFn.DomTree().Loops(fl.goFn) {
+				if fl.goLoopBlocks == nil {
+					fl.goLoopBlocks = make([]bool, n)
+				}
+				for _, b := range lp.Blocks {
+					if int(b) < n {
+						fl.goLoopBlocks[b] = true
+					}
+				}
+			}
+		}
+	}
+	bi := int(fl.curGoBlk)
+	return bi >= 0 && bi < len(fl.goLoopBlocks) && fl.goLoopBlocks[bi]
+}
+
 func (fl *funcLowerer) skipInlineRangeWBGuard() bool {
+	if fl.pl.opts.MinSize {
+		return true
+	}
 	if fl.lirFn.Spec.Attr&(lir.AttrCold|lir.AttrMinSize|lir.AttrOptSize) != 0 || fl.inColdBlock {
+		return true
+	}
+	if fl.pl.opts.OptimizeSize && !fl.isCurGoBlockInLoop() {
 		return true
 	}
 	sym := fl.lirFn.Spec.Sym

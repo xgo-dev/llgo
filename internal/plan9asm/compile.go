@@ -175,51 +175,7 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 		// assembly file (plus any canonical pkg.sym call targets), avoiding
 		// spurious duplicate declares for unrelated bodyless Go funcs like
 		// `crypto/x509/internal/macos.syscall`.
-		fileSigs := make(map[string]p9ir.FuncSig, len(parsed.Funcs))
-		funcSyms := make([]string, 0, len(parsed.Funcs))
-		for _, fn := range parsed.Funcs {
-			resolved := resolveSym(fn.Sym)
-			funcSyms = append(funcSyms, resolved)
-			if fs, ok := baseSigs[resolved]; ok {
-				fileSigs[resolved] = fs
-				continue
-			}
-			if short, ok := shortSymbolName(cfg.PkgPath, resolved); ok {
-				if fs, exists := cfg.Sigs[short]; exists {
-					fileSigs[resolved] = toP9IRFuncSig(resolved, fs, wordSize)
-					continue
-				}
-			}
-			fileSigs[resolved] = p9ir.FuncSig{
-				Name: resolved,
-				Ret:  p9ir.Void,
-			}
-		}
-		for _, fn := range parsed.Funcs {
-			callerSym := resolveSym(fn.Sym)
-			for _, ins := range fn.Instrs {
-				for _, op := range ins.Args {
-					if op.Kind == p9ir.OpSym && op.Sym != "" {
-						sym := strings.TrimSuffix(op.Sym, "(SB)")
-						resolved := resolveSym(sym)
-						if aliasedTargets[resolved] {
-							continue
-						}
-						if _, ok := fileSigs[resolved]; !ok {
-							if fs, exists := baseSigs[resolved]; exists {
-								fileSigs[resolved] = fs
-							} else if strings.EqualFold(string(ins.Op), "JMP") && strings.HasSuffix(op.Sym, "(SB)") {
-								if callerSig, hasCaller := fileSigs[callerSym]; hasCaller {
-									tailSig := callerSig
-									tailSig.Name = resolved
-									fileSigs[resolved] = tailSig
-								}
-							}
-						}
-					}
-				}
-			}
-		}
+		fileSigs, funcSyms := collectFileSigs(arch, cfg.PkgPath, parsed, wordSize, cfg.Sigs, baseSigs, aliasedTargets, resolveSym)
 
 		var dynTrampolines map[string]string
 		if len(aliasedTargets) > 0 {
@@ -242,8 +198,10 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 		var irText string
 		if isReflectMakeFuncFile(cfg.PkgPath, funcSyms) {
 			irText = emitReflectMakeFuncIR(triple, cfg.Target, funcSyms)
-		} else if isWasmBytealgFile(cfg.PkgPath, cfg.Target, funcSyms) {
-			irText = emitWasmBytealgIR(triple, funcSyms)
+		} else if isWasmBytealgIndexByteFile(cfg.PkgPath, cfg.Target, funcSyms, globalSyms) {
+			irText = emitWasmBytealgIndexByteIR(triple, cfg.Target, funcSyms)
+		} else if isWasmBytealgCompareOrEqualFile(cfg.PkgPath, cfg.Target, funcSyms, globalSyms) {
+			irText = emitWasmBytealgCompareOrEqualIR(triple, funcSyms)
 		} else {
 			hasLinuxRawVfork := stripLinuxRawVforkSyscall(cfg.PkgPath, cfg.Target, parsed, resolveSym)
 			if hasLinuxRawVfork {

@@ -57,8 +57,8 @@ func TestCommandArgsAndExtractPlugin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("missing extracted schema: %v", err)
 	}
-	if !strings.Contains(string(schemaBytes), `"runtime_layout_version": 3`) {
-		t.Fatalf("extracted schema missing v3 layout: %s", schemaBytes)
+	if !strings.Contains(string(schemaBytes), `"runtime_layout_version": 4`) {
+		t.Fatalf("extracted schema missing v4 layout: %s", schemaBytes)
 	}
 
 	got := CommandArgs(pluginPath, []string{"-q", "./program"})
@@ -114,7 +114,7 @@ done
 test -f "$plugin"
 schema=$(dirname "$plugin")/llgo_debugger_schema_v1.json
 grep -q '"contract": "llgo.debugger"' "$schema"
-grep -q '"runtime_layout_version": 3' "$schema"
+grep -q '"runtime_layout_version": 4' "$schema"
 grep -q 'class LLGoStatus' "$plugin"
 printf 'LLGO_FAKE_GDB_OK\n'
 `)

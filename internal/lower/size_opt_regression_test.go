@@ -285,3 +285,81 @@ func TestSingleBodyEnsureFrameAndNamedResultDeferLowering(t *testing.T) {
 		t.Fatalf("WideDefer runtime.rtWrapAddNamedResult calls = %d, want 1", got)
 	}
 }
+
+func TestSizeAwareWBOutliningAndStartupSection(t *testing.T) {
+	const src = `package wbopt
+
+type Pair struct {
+	A, B *int
+}
+
+var Sink Pair
+
+//go:noinline
+func LinearStore(dst *Pair, v *int) {
+	dst.A = v
+}
+
+//go:noinline
+func LoopStore(dst []*int, v *int) {
+	for i := range dst {
+		dst[i] = v
+	}
+}
+
+func init() {
+	var x int
+	Sink.A = &x
+}
+`
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpkg, _ := buildLowerFromGoSrc(t, "example.com/wbopt", src, gc.ProfilePrecise)
+
+	// -Os (OptimizeSize): non-loop WBs outlined, loop WBs stay inlined, init in Startup section.
+	cguOs, err := lower.Run(gpkg, nil, lower.Options{
+		Target:             spec,
+		GCCaps:             gc.ProfilePrecise.Caps(),
+		InlineRuntimeHooks: true,
+		OptimizeSize:       true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run(-Os): %v", err)
+	}
+	linFn := cguOs.Func("example.com/wbopt.LinearStore")
+	if countCallSym(linFn, "__llgo.inline.gcWriteBarrier") != 0 || countCallSym(linFn, "runtime.gcWriteBarrier") == 0 {
+		t.Fatalf("LinearStore(-Os) expected outlined runtime.gcWriteBarrier, got inline=%d runtime=%d",
+			countCallSym(linFn, "__llgo.inline.gcWriteBarrier"), countCallSym(linFn, "runtime.gcWriteBarrier"))
+	}
+	loopFn := cguOs.Func("example.com/wbopt.LoopStore")
+	if countCallSym(loopFn, "__llgo.inline.gcWriteBarrier") == 0 {
+		t.Fatalf("LoopStore(-Os) expected loop WB to stay inlined")
+	}
+	initFn := cguOs.Func("example.com/wbopt.init")
+	if initFn == nil || initFn.Spec.Section.Kind != 1 {
+		t.Fatalf("expected wbopt.init in Startup section (Kind=1), got %+v", initFn)
+	}
+	gcRootsFn := cguOs.Func("example.com/wbopt.$registerGCRoots")
+	if gcRootsFn == nil || gcRootsFn.Spec.Section.Kind != 1 || !gcRootsFn.Spec.HasAttr(lir.AttrNoUnwind) {
+		t.Fatalf("expected $registerGCRoots in Startup section with AttrNoUnwind")
+	}
+
+	// -Oz (MinSize): ALL WBs outlined, even inside loops.
+	cguOz, err := lower.Run(gpkg, nil, lower.Options{
+		Target:             spec,
+		GCCaps:             gc.ProfilePrecise.Caps(),
+		InlineRuntimeHooks: true,
+		OptimizeSize:       true,
+		MinSize:            true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run(-Oz): %v", err)
+	}
+	loopOz := cguOz.Func("example.com/wbopt.LoopStore")
+	if countCallSym(loopOz, "__llgo.inline.gcWriteBarrier") != 0 || countCallSym(loopOz, "runtime.gcWriteBarrier") == 0 {
+		t.Fatalf("LoopStore(-Oz) expected all WBs outlined, got inline=%d runtime=%d",
+			countCallSym(loopOz, "__llgo.inline.gcWriteBarrier"), countCallSym(loopOz, "runtime.gcWriteBarrier"))
+	}
+}

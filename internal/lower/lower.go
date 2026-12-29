@@ -54,6 +54,8 @@ type Options struct {
 	InlineRuntimeHooks              bool // Attach alwaysinline GC/TLS hooks before Verify/ShardCGU
 	DisableInline                   bool // Honor per-package -gcflags=-l (AttrNoInline + call-site FlagNoInline)
 	DisableOpt                      bool // Honor per-package -gcflags=-N (AttrOptNone | AttrNoInline across LTO)
+	OptimizeSize                    bool // -Os/-Oz: outline non-loop write barriers and range WB guards
+	MinSize                         bool // -Oz: outline all write barriers and range WB guards
 	DisableSingleThreadCCallElision bool // Force full m.cState isolation even when !UsesGoSpawn
 	SaturatingFloatToInt            bool // Use saturating float-to-int lowering (-gcflags=-d=converthash=qy)
 }
@@ -100,8 +102,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		return nil, fmt.Errorf("lower: nil goir.Package")
 	}
 	addrSize := pkg.AddrSize()
-	if addrSize != 4 && addrSize != 8 {
-		return nil, fmt.Errorf("lower: unsupported package AddrSize %d (expected 4 or 8)", addrSize)
+	if addrSize != 2 && addrSize != 4 && addrSize != 8 {
+		return nil, fmt.Errorf("lower: unsupported package AddrSize %d (expected 2, 4, or 8)", addrSize)
 	}
 	if opts.Target != nil {
 		if ps := opts.Target.PtrSize(); ps != 0 && ps != addrSize {
@@ -188,7 +190,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			fnCaps := opts.GCCaps
 			if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
 				fnCaps.NeedsShadowRoots = false
-			} else if pkg.PkgPath() == "internal/runtime/maps" && rtcontract.IsNoAllocMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
+			} else if pkg.PkgPath() == "internal/runtime/maps" && isReadOnlyMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
 				fnCaps.NeedsShadowRoots = false
 				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP
 			}
@@ -262,7 +264,12 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// Attach alwaysinline runtime GC/TLS hooks before freezing CGU (ShardCGU
 	// replicates them on demand into referencing shards).
 	if opts.InlineRuntimeHooks && !opts.DisableInline {
-		if err := AttachRuntimeInlineHooksForTarget(cgu, pkg.WordSize(), opts.Target); err != nil {
+		if err := gcshadow.AttachRuntimeInlineHooksWithOptions(cgu, pkg.WordSize(), gcshadow.InlineHookOptions{
+			UseNativeTLS: targetSupportsNativeTLS(opts.Target),
+			OptimizeSize: opts.OptimizeSize,
+			MinSize:      opts.MinSize,
+			SkipVerify:   true,
+		}); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}
 	}
@@ -520,13 +527,6 @@ func applyShadowAndTLS(
 	return gcshadow.Apply(cgu, fnIdx, types, in, caps, cache)
 }
 
-func isHugeLoopFreeInit(pkgPath string, fn goir.Func) bool {
-	if !fn.IsDefined() || !isLowerInitSym(pkgPath, fn.Sym()) || fn.NumValues() <= 1000 {
-		return false
-	}
-	return !goFuncHasLoop(fn)
-}
-
 func lirFuncCallsAlloc(fn *lir.Func) bool {
 	for bi := range fn.NumBlocks() {
 		b := fn.Block(ssa.BlockID(bi))
@@ -536,16 +536,6 @@ func lirFuncCallsAlloc(fn *lir.Func) bool {
 				return true
 			}
 		}
-	}
-	return false
-}
-
-func isLowerInitSym(pkgPath, sym string) bool {
-	if sym == pkgPath+".init" {
-		return true
-	}
-	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {
-		return rest[0] == '#' || rest[0] == '.'
 	}
 	return false
 }
@@ -730,6 +720,9 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 	}
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
+		if fn.IsDefined() && !fn.IsWrapper() && pl.pkg.PkgPath() != "runtime" {
+			spec.Attr |= lir.AttrNoTailCalls
+		}
 	}
 	applyEmbeddedFuncSpec(&spec, fn, pl.opts.Target)
 	cand := pl.cgu.NewDetachedFunc(spec)

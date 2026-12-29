@@ -27,6 +27,7 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 	var packed rtReflectPackedArgs
 	packed.maxIntRegs = maxIntRegs
 	packed.win64 = true
+	packed.nativeC = info.nativeC
 
 	if !rtPackReflectCallArgs(info, regArgs, stackArgs, stackRetOffset, &packed) {
 		rtReflectPackWin64Fallback(regArgs, stackArgs, stackRetOffset, info, maxIntRegs, &packed)

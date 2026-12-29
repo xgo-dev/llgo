@@ -106,6 +106,9 @@ func TestProgramFactsBinaryRoundTrip(t *testing.T) {
 	if decoded.UsesMemProfile() != orig.UsesMemProfile() {
 		t.Fatalf("UsesMemProfile mismatch")
 	}
+	if decoded.UsesNumCgoCall() != orig.UsesNumCgoCall() {
+		t.Fatalf("UsesNumCgoCall mismatch")
+	}
 	for _, pkg := range []string{"main", "example.com/dep"} {
 		pf1, ok1 := orig.PkgFacts(pkg)
 		pf2, ok2 := decoded.PkgFacts(pkg)

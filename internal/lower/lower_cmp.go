@@ -168,9 +168,9 @@ func (fl *funcLowerer) lowerCompare(v goir.Value) error {
 
 func (fl *funcLowerer) lowerStringCompare(v goir.Value, x, y ssa.ValueID) error {
 	xPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
-	xLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", x)
+	xLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", x)
 	yPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
-	yLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", y)
+	yLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", y)
 	if v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE {
 		// Short-circuit string equality:
 		//   1. xLen != yLen -> false
@@ -299,37 +299,74 @@ func (fl *funcLowerer) lowerInterfaceCompare(v goir.Value, argT goir.Type, x, y 
 		return nil
 	}
 
-	// Fast path 2: runtime nil/tag guard avoids calling runtime.*equalVal on
-	// every `err == io.EOF` when err is nil, and on mismatched empty-interface types.
+	// Fast path 2: runtime nil/tag guard + inline same-type direct pointer
+	// (Pointer=22, Chan=18, UnsafePointer=26) equality avoids calling
+	// runtime.*equalVal on hot `err == ErrFoo`, `any == any`, and `Vector == Vector`.
 	xTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
 	yTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
 	nullP := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+	origBlk := fl.curBlk
 
-	var sym string
-	var needCall, fastEq ssa.ValueID
-	if argT.IsEmptyInterface() {
-		sym = "runtime.nilinterequalVal"
-		sameTab := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xTab, yTab)
-		xNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xTab, nullP)
-		xNonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", xTab, nullP)
-		fastEq = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", sameTab, xNil)
-		needCall = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", sameTab, xNonNil)
-	} else {
-		sym = "runtime.interequalVal"
-		xNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xTab, nullP)
-		yNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", yTab, nullP)
-		xNonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", xTab, nullP)
-		yNonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", yTab, nullP)
-		fastEq = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", xNil, yNil)
-		needCall = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", xNonNil, yNonNil)
+	emitIsDirectPtrKind := func(blk ssa.BlockID, typPtr ssa.ValueID) ssa.ValueID {
+		kindPtr := fl.lirFn.AddValue(blk, lir.OpFieldPtr, fl.tl.ptrT, 2*fl.tl.wordSize+7, "abi.Type.kind", typPtr)
+		kindByte := fl.lirFn.AddValue(blk, lir.OpLoad, fl.tl.i8T, 1, "", kindPtr)
+		mask := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.i8T, 0x1F, "")
+		kind := fl.lirFn.AddValue(blk, lir.OpAnd, fl.tl.i8T, 0, "", kindByte, mask)
+		cPtr := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.i8T, 22, "")
+		cChan := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.i8T, 18, "")
+		cUPtr := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.i8T, 26, "")
+		isP := fl.lirFn.AddValue(blk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", kind, cPtr)
+		isC := fl.lirFn.AddValue(blk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", kind, cChan)
+		isU := fl.lirFn.AddValue(blk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", kind, cUPtr)
+		pOrC := fl.lirFn.AddValue(blk, lir.OpOr, fl.tl.i1T, 0, "", isP, isC)
+		return fl.lirFn.AddValue(blk, lir.OpOr, fl.tl.i1T, 0, "", pOrC, isU)
 	}
 
+	bCheckPtr := fl.lirFn.AddBlock()
+	bPtrEq := fl.lirFn.AddBlock()
 	bCall := fl.lirFn.AddBlock()
 	bMerge := fl.lirFn.AddBlock()
-	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{needCall}, []ssa.BlockID{bCall, bMerge})
 
-	xData := fl.lirFn.AddValue(bCall, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", x)
-	yData := fl.lirFn.AddValue(bCall, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", y)
+	var sym string
+	var fastEq, xData, yData ssa.ValueID
+	if argT.IsEmptyInterface() {
+		sym = "runtime.nilinterequalVal"
+		sameTab := fl.lirFn.AddValue(origBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xTab, yTab)
+		xNil := fl.lirFn.AddValue(origBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xTab, nullP)
+		xNonNil := fl.lirFn.AddValue(origBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", xTab, nullP)
+		fastEq = fl.lirFn.AddValue(origBlk, lir.OpAnd, fl.tl.i1T, 0, "", sameTab, xNil)
+		sameNonNil := fl.lirFn.AddValue(origBlk, lir.OpAnd, fl.tl.i1T, 0, "", sameTab, xNonNil)
+		fl.lirFn.SetBlock(origBlk, lir.BlockIf, []ssa.ValueID{sameNonNil}, []ssa.BlockID{bCheckPtr, bMerge})
+
+		xData = fl.lirFn.AddValue(bCheckPtr, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", x)
+		yData = fl.lirFn.AddValue(bCheckPtr, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", y)
+		isPtr := emitIsDirectPtrKind(bCheckPtr, xTab)
+		fl.lirFn.SetBlock(bCheckPtr, lir.BlockIf, []ssa.ValueID{isPtr}, []ssa.BlockID{bPtrEq, bCall})
+	} else {
+		sym = "runtime.interequalVal"
+		xNil := fl.lirFn.AddValue(origBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xTab, nullP)
+		yNil := fl.lirFn.AddValue(origBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", yTab, nullP)
+		xNonNil := fl.lirFn.AddValue(origBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", xTab, nullP)
+		yNonNil := fl.lirFn.AddValue(origBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", yTab, nullP)
+		fastEq = fl.lirFn.AddValue(origBlk, lir.OpAnd, fl.tl.i1T, 0, "", xNil, yNil)
+		bothNonNil := fl.lirFn.AddValue(origBlk, lir.OpAnd, fl.tl.i1T, 0, "", xNonNil, yNonNil)
+		bNonNil := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(origBlk, lir.BlockIf, []ssa.ValueID{bothNonNil}, []ssa.BlockID{bNonNil, bMerge})
+
+		xData = fl.lirFn.AddValue(bNonNil, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", x)
+		yData = fl.lirFn.AddValue(bNonNil, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", y)
+		sameTab := fl.lirFn.AddValue(bNonNil, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xTab, yTab)
+		fl.lirFn.SetBlock(bNonNil, lir.BlockIf, []ssa.ValueID{sameTab}, []ssa.BlockID{bCheckPtr, bCall})
+
+		typSlot := fl.lirFn.AddValue(bCheckPtr, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "itab.typ", xTab)
+		typPtr := fl.lirFn.AddValue(bCheckPtr, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", typSlot)
+		isPtr := emitIsDirectPtrKind(bCheckPtr, typPtr)
+		fl.lirFn.SetBlock(bCheckPtr, lir.BlockIf, []ssa.ValueID{isPtr}, []ssa.BlockID{bPtrEq, bCall})
+	}
+
+	ptrEq := fl.lirFn.AddValue(bPtrEq, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xData, yData)
+	fl.lirFn.SetBlock(bPtrEq, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+
 	slowEq := fl.lirFn.AddValue(bCall, lir.OpCall, fl.tl.i1T, 0, sym, xTab, xData, yTab, yData)
 	fl.setValDebug(slowEq, v)
 	if fl.hasDefer {
@@ -342,7 +379,7 @@ func (fl *funcLowerer) lowerInterfaceCompare(v goir.Value, argT goir.Type, x, y 
 		fl.lirFn.SetBlock(bCall, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
 	}
 
-	eq := fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.i1T, 0, "", fastEq, slowEq)
+	eq := fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.i1T, 0, "", fastEq, ptrEq, slowEq)
 	fl.curBlk = bMerge
 	if v.Op() == goir.OpCmpNE {
 		one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")

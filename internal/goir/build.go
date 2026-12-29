@@ -100,7 +100,9 @@ func BuildPackage(
 		varExprs:           make(map[*gotypes.Var]ast.Expr),
 		varEmbeds:          make(map[*gotypes.Var][]string),
 		staticInitVars:     make(map[*gotypes.Var]bool),
+		staticVarPayloads:  make(map[*gotypes.Var]staticGlobalPayload),
 		staticCstrSyms:     make(map[string]string),
+		mapInitHelpers:     make(map[mapInitHelperKey]string),
 		funcSyms:           make(map[*gotypes.Func]string),
 		globalSyms:         make(map[*gotypes.Var]string),
 		instQueued:         make(map[string]bool),
@@ -227,7 +229,9 @@ type pkgBuilder struct {
 	varExprs           map[*gotypes.Var]ast.Expr
 	varEmbeds          map[*gotypes.Var][]string
 	staticInitVars     map[*gotypes.Var]bool
+	staticVarPayloads  map[*gotypes.Var]staticGlobalPayload
 	staticCstrSyms     map[string]string
+	mapInitHelpers     map[mapInitHelperKey]string
 	staticInitCount    int
 	staticFuncCount    int
 	staticFuncLits     []pendingStaticFuncLit
@@ -417,10 +421,18 @@ func (b *pkgBuilder) build() error {
 		}
 	}
 
-	// 6. Drain generic function/method instantiations discovered in info.Instances / bodies.
+	// 6. Drain generic function/method instantiations and any static-literal
+	// method-expression thunks discovered while lowering functions or pkg.init.
 	b.collectTopLevelInstances()
-	for i := 0; i < len(b.instQueue); i++ {
+	for i := 0; ; {
+		if err := b.materializeStaticInitFuncs(); err != nil {
+			return err
+		}
+		if i >= len(b.instQueue) {
+			break
+		}
 		inst := b.instQueue[i]
+		i++
 		if b.pkg.Func(inst.sym).Valid() {
 			continue
 		}

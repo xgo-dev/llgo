@@ -5,9 +5,11 @@ import (
 	"unsafe"
 )
 
-//go:linkname trustedNoEscape llgo.noescape
+//go:nosplit
+//go:nocheckptr
 func trustedNoEscape(p unsafe.Pointer) unsafe.Pointer {
-	return p
+	x := uintptr(p)
+	return unsafe.Pointer(x ^ 0)
 }
 
 func TestNoEscapePreservesPointerAndEvaluation(t *testing.T) {

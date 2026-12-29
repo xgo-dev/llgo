@@ -238,6 +238,7 @@ func gcSTWPark() {
 	if mp == nil || unsafe.Pointer(mp) == rtAtomicLoadPtr(&gcCollectorM) {
 		return
 	}
+	hadP := rtNeedsPForGo(mp) && t.curG != nil && rtAtomicLoadPtr(&mp.p) != nil
 	mp.activePanic = ehActivePanicPtr()
 	for {
 		rtSaveSTWFrame(mp)
@@ -257,6 +258,9 @@ func gcSTWPark() {
 	}
 	rtClearSTWFrame(mp)
 	mp.activePanic = nil
+	if hadP && mp.locks == 0 && rtAtomicLoadPtr(&mp.p) == nil {
+		rtEnsurePForGo(mp)
+	}
 }
 
 // gcHasWakingMutators reports whether any M other than self is still waking
@@ -301,8 +305,8 @@ func gcStopTheWorld(self *mState) {
 	}
 	asym := rtAtomicLoadRelaxed32(&rtAsymCBarrier) != 0
 	rtAtomicStorePtr(&gcCollectorM, unsafe.Pointer(self))
-	rtPreemptSetSTW()
 	rtAtomicStoreSeq32(&gcSTWRequested, 1)
+	rtPreemptSetSTW()
 	if rtAtomicLoadSeq32(&gcForkWaiters) != 0 {
 		osFutexWake(&gcForkState, 0x7fffffff)
 	}
@@ -397,9 +401,9 @@ func gcStartTheWorld(self *mState) {
 			}
 		}
 	}
+	rtPreemptClearSTW()
 	rtAtomicStorePtr(&gcCollectorM, nil)
 	rtAtomicStoreSeq32(&gcSTWRequested, 0)
-	rtPreemptClearSTW()
 	gcForkLeaveSTW()
 	rtAtomicXadd32(&gcSTWSeq, 1)
 	osFutexWake(&gcSTWSeq, 0x7fffffff)

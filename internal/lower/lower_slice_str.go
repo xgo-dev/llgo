@@ -61,8 +61,8 @@ func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
 	}
 	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 	s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, ptrVal)
-	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, lenVal)
-	s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, capVal)
+	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceLenFieldIdx), "", s1, lenVal)
+	s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceCapFieldIdx), "", s2, capVal)
 	resTypes := fl.dataResultTypes(v)
 	if len(resTypes) > 0 {
 		fl.registerGCRoot(s3, resTypes[0].ID())
@@ -90,7 +90,7 @@ func (fl *funcLowerer) lowerSliceSub(v goir.Value) error {
 		fl.registerBaseOf(newPtr, s)
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, newPtr)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, newLen)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, int64(fl.tl.strLenFieldIdx), "", s1, newLen)
 		fl.registerBaseOf(s2, s)
 		fl.valMap[v.ID()] = s2
 		return nil
@@ -112,7 +112,7 @@ func (fl *funcLowerer) lowerSliceSub(v goir.Value) error {
 		if v.NumArgs() >= 4 {
 			maxIdx = fl.coerceToWord(v.Arg(3), fl.getVal(v.ArgID(3)))
 		} else {
-			maxIdx = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 2, "", s)
+			maxIdx = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceCapFieldIdx), "", s)
 		}
 	}
 
@@ -134,8 +134,8 @@ func (fl *funcLowerer) lowerSliceSub(v goir.Value) error {
 	fl.registerBaseOf(newPtr, s)
 	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 	s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, newPtr)
-	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, newLen)
-	s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, newCap)
+	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceLenFieldIdx), "", s1, newLen)
+	s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceCapFieldIdx), "", s2, newCap)
 	fl.registerBaseOf(s3, s)
 	fl.valMap[v.ID()] = s3
 	return nil
@@ -153,8 +153,8 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 
 	oldPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", slVal)
 	fl.registerBaseOf(oldPtr, slVal)
-	oldLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", slVal)
-	oldCap := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 2, "", slVal)
+	oldLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", slVal)
+	oldCap := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceCapFieldIdx), "", slVal)
 	outCapPtr := fl.preWordSlot[v.ID()]
 	elemSzVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, elemSz, "")
 
@@ -166,7 +166,7 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 	isEllipsis := v.AuxInt() != 0
 	if isEllipsis {
 		other := fl.getVal(v.ArgID(1))
-		otherLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", other)
+		otherLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", other)
 
 		// Inline fast path: skip runtime.growslice* when otherLen <= oldCap - oldLen (unsigned).
 		rem := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", oldCap, oldLen)
@@ -216,8 +216,8 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 		newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpIAdd, fl.tl.wordT, 0, "", oldLen, otherLen)
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, newPtr)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, newLen)
-		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, newCap)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceLenFieldIdx), "", s1, newLen)
+		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceCapFieldIdx), "", s2, newCap)
 		if resTypes := fl.dataResultTypes(v); len(resTypes) > 0 {
 			fl.registerGCRoot(s3, resTypes[0].ID())
 		}
@@ -265,8 +265,8 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 	newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpIAdd, fl.tl.wordT, 0, "", oldLen, addLenVal)
 	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 	s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, newPtr)
-	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, newLen)
-	s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, newCap)
+	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceLenFieldIdx), "", s1, newLen)
+	s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceCapFieldIdx), "", s2, newCap)
 	if resTypes := fl.dataResultTypes(v); len(resTypes) > 0 {
 		fl.registerGCRoot(s3, resTypes[0].ID())
 	}
@@ -278,9 +278,9 @@ func (fl *funcLowerer) lowerSliceCopy(v goir.Value) error {
 	dst := fl.getVal(v.ArgID(0))
 	src := fl.getVal(v.ArgID(1))
 	dstPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", dst)
-	dstLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", dst)
+	dstLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", dst)
 	srcPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
-	srcLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
+	srcLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", src)
 	var elemSz int64 = 1
 	var elemAlign int64 = 1
 	var elemHasPtrs bool
@@ -341,7 +341,7 @@ func (fl *funcLowerer) emitGrowSliceCall(
 		fl.lirFn.SetBlock(bGrow, lir.BlockInvoke, []ssa.ValueID{grownPtr}, []ssa.BlockID{bNorm, bLPad})
 		loadBlk = bNorm
 	}
-	grownCap = fl.lirFn.AddValue(loadBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outCapPtr)
+	grownCap = fl.lirFn.AddValue(loadBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordAlign, "", outCapPtr)
 	fl.lirFn.SetBlock(loadBlk, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
 	return grownPtr, grownCap
 }
@@ -359,7 +359,7 @@ func (fl *funcLowerer) lowerSliceClear(v goir.Value) error {
 	elemAlign := max(elemT.Align(), 1)
 	slPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", slVal)
 	fl.registerBaseOf(slPtr, slVal)
-	slLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", slVal)
+	slLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", slVal)
 
 	zeroW := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
 	hasData := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpSGT, "", slLen, zeroW)
@@ -390,10 +390,10 @@ func (fl *funcLowerer) lowerStringConcat(v goir.Value) error {
 	b := fl.getVal(v.ArgID(1))
 	aPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", a)
 	fl.registerBaseOf(aPtr, a)
-	aLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", a)
+	aLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", a)
 	bPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", b)
 	fl.registerBaseOf(bPtr, b)
-	bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", b)
+	bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", b)
 	newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.concatstrings", aPtr, aLen, bPtr, bLen)
 	fl.setValDebug(newPtr, v)
 	fl.markSafepoint(newPtr, nil)
@@ -401,7 +401,7 @@ func (fl *funcLowerer) lowerStringConcat(v goir.Value) error {
 	newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpIAdd, fl.tl.wordT, 0, "", aLen, bLen)
 	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 	s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, newPtr)
-	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, newLen)
+	s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, int64(fl.tl.strLenFieldIdx), "", s1, newLen)
 	resTypes := fl.dataResultTypes(v)
 	if len(resTypes) > 0 {
 		fl.registerGCRoot(s2, resTypes[0].ID())
@@ -447,12 +447,12 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 				c = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.printcomplex128", re, im)
 			case k == goir.TypeString:
 				p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", argVal)
-				l := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", argVal)
+				l := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", argVal)
 				c = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.printstring", p, l)
 			case k == goir.TypeSlice:
 				p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", argVal)
-				l := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", argVal)
-				cp := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 2, "", argVal)
+				l := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", argVal)
+				cp := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceCapFieldIdx), "", argVal)
 				c = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.printslice", p, l, cp)
 			case k == goir.TypeInterface:
 				t := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", argVal)
@@ -478,7 +478,7 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 		l := fl.lowerUnsafeLenCheck(v, p, 1, "runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr")
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, p)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, l)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, int64(fl.tl.strLenFieldIdx), "", s1, l)
 		fl.registerBaseOf(s2, p)
 		fl.bindSingleOrTuple(v, s2)
 		return nil
@@ -493,8 +493,8 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 		l := fl.lowerUnsafeLenCheck(v, p, elemSz, "runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr")
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, p)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, l)
-		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, l)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceLenFieldIdx), "", s1, l)
+		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, int64(fl.tl.sliceCapFieldIdx), "", s2, l)
 		fl.registerBaseOf(s3, p)
 		fl.bindSingleOrTuple(v, s3)
 		return nil
@@ -530,11 +530,11 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 		strVal := fl.getVal(v.ArgID(0))
 		posVal := fl.coerceToWord(v.Arg(1), fl.getVal(v.ArgID(1)))
 		p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", strVal)
-		l := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", strVal)
+		l := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", strVal)
 		outNextPtr := fl.preWordSlot[v.ID()]
 		rVal := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i32T, 0, "runtime.decoderuneAt", p, l, posVal, outNextPtr)
 		fl.lirFn.Value(rVal).AddFlags(lir.FlagNoUnwind)
-		nextPos := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outNextPtr)
+		nextPos := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordAlign, "", outNextPtr)
 		fl.tupleResults[v.ID()] = []ssa.ValueID{rVal, nextPos}
 		return nil
 
@@ -596,8 +596,12 @@ func (fl *funcLowerer) lowerUnsafeLenCheck(v goir.Value, ptrVal ssa.ValueID, ele
 		return l
 	}
 
-	// 3. Check mem = len * elemSz <= -uintptr(ptr) without overflow.
-	negPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", zeroW, pInt)
+	// 3. Check mem = len * elemSz <= addrSpaceLimit - uintptr(ptr) without overflow.
+	limitW := zeroW
+	if fl.tl.addrSize < fl.tl.wordSize {
+		limitW = fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, int64(1)<<uint(fl.tl.addrSize*8), "")
+	}
+	negPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, fl.tl.wordT, 0, "", limitW, pInt)
 	if elemSz == 1 {
 		overAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", l, negPtr)
 		fl.emitPanicGuard(overAddr, panicLenSym, v)

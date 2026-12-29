@@ -2,17 +2,22 @@
 
 package main
 
+/*
+#include <process.h>
+
+static intptr_t llgo_demo_execlp_echo(void) {
+	return _execlp("cmd.exe", "cmd.exe", "/d", "/c", "echo LLGO_C_EXECLP_OK", (char *)0);
+}
+*/
+import "C"
+
 import (
 	"os"
 	"os/exec"
-
-	"github.com/goplus/lib/c"
-	cos "github.com/goplus/lib/c/os"
 )
 
 func runCExecChild() {
-	command := c.Str("cmd.exe")
-	if cos.Execlp(command, command, c.Str("/d"), c.Str("/c"), c.Str("echo LLGO_C_EXECLP_OK"), nil) == -1 {
+	if C.llgo_demo_execlp_echo() == -1 {
 		panic("C _execlp failed")
 	}
 }

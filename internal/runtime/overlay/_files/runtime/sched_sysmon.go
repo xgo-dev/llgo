@@ -89,8 +89,9 @@ func rtSysmonWake() {
 }
 
 // rtSysmonNeedsPoller reports whether netpoll waiters or pending timers lack
-// an active poller (netpoll owner, idle worker, or parked main M), keeping
-// sysmon awake so rtSysmonKickIdleLocked / rtSysmonTick can wake or spawn one.
+// an active poller (netpoll owner or idle M sleeping with a finite timer
+// deadline), keeping sysmon awake so rtSysmonKickIdleLocked / rtSysmonTick
+// can wake or spawn one.
 //
 //go:nosplit
 func rtSysmonNeedsPoller() bool {
@@ -98,8 +99,7 @@ func rtSysmonNeedsPoller() bool {
 		return true
 	}
 	return rtTimerCount() > 0 &&
-		rtIdleWorkerCount() == 0 &&
-		rtAtomicLoadSeq32(&rtMainParked) == 0 &&
+		rtAtomicLoadSeq32(&rtTimedParkers) == 0 &&
 		rtAtomicLoadSeq32(&rtNetpollOwner) == 0
 }
 
@@ -133,8 +133,7 @@ func rtSysmonPollerStalled() bool {
 		return true
 	}
 	return rtTimerCount() > 0 &&
-		rtIdleWorkerCount() == 0 &&
-		rtAtomicLoadSeq32(&rtMainParked) == 0 &&
+		rtAtomicLoadSeq32(&rtTimedParkers) == 0 &&
 		rtAtomicLoadSeq32(&rtNetpollOwner) == 0
 }
 
@@ -269,10 +268,22 @@ func rtSysmonTick(now int64) (retook, hasWork bool) {
 	if kickBreak && rtAtomicLoad32(&rtNetpollOwner) != 0 {
 		rtNetpollBreak()
 	}
-	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 && rtSysmonNeedsPoller() &&
-		(rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 || rtAtomicLoadRelaxed32(&rtExtTimerWaiters) > 0) {
-		rtWakeExtPoller()
-		hasWork = true
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 && rtAtomicLoadSeq64(&rtExtWaiters) != 0 {
+		needExt := rtSysmonNeedsPoller()
+		overdueExt := false
+		if !needExt && rtExtTimerWaiterCount() > 0 && rtTimerCount() > 0 {
+			if next := rtNextTimerDeadlinePeekNs(); next > 0 && next <= now {
+				needExt = true
+				overdueExt = true
+			}
+		}
+		if needExt {
+			if overdueExt {
+				rtAtomicAnd64(&rtWorkerPark, 0xFFFFFFFF00000000)
+			}
+			rtWakeExtPoller()
+			hasWork = true
+		}
 	}
 	return retook, hasWork
 }
@@ -282,9 +293,6 @@ func rtSysmonScanMs(now int64) bool {
 	np := rtNumProcs()
 	retook := false
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		if mp.id < 0 {
-			continue
-		}
 		st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
 		pp := (*pState)(rtAtomicLoadPtr(&mp.p))
 		if (st != mCStateInC && st != mCStateDetachedSTW) || pp == nil {
@@ -336,8 +344,10 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 		pp := rtClearMP(mp)
 		mp.sysmonInCSince = 0
 		if pp != nil {
-			rtAtomicStore32(&mp.inSyscallDetached, 1)
-			rtAtomicXadd32(&rtDetachedMs, 1)
+			if mp.id >= 0 {
+				rtAtomicStore32(&mp.inSyscallDetached, 1)
+				rtAtomicXadd32(&rtDetachedMs, 1)
+			}
 			if rtSchedStatsOn {
 				rtSchedStatIncSyscallRetake()
 			}
@@ -356,8 +366,10 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 	pp := rtClearMP(mp)
 	mp.sysmonInCSince = 0
 	if pp != nil {
-		rtAtomicStore32(&mp.inSyscallDetached, 1)
-		rtAtomicXadd32(&rtDetachedMs, 1)
+		if mp.id >= 0 {
+			rtAtomicStore32(&mp.inSyscallDetached, 1)
+			rtAtomicXadd32(&rtDetachedMs, 1)
+		}
 		if rtSchedStatsOn {
 			rtSchedStatIncSyscallRetake()
 		}
@@ -445,16 +457,32 @@ func entersyscallblock() {
 		mp.activePanic = p
 	}
 	rtAtomicStoreRelaxed32(&mp.syscallTick, rtAtomicLoadRelaxed32(&mp.syscallTick)+1)
-	if rtMultiM == 0 || mp.id < 0 {
+	if rtMultiM == 0 {
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+		return
+	}
+	if mp.id < 0 {
+		if rtAtomicLoadPtr(&mp.p) == nil {
+			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
+			return
+		}
+		rtAtomicXadd32(&mp.retakePending, 1)
+		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSysmon))
+		pp := rtClearMP(mp)
+		if pp != nil {
+			rtReleasePCommon(mp, pp, true, true)
+		}
+		rtAtomicXadd32(&mp.retakePending, -1)
 		return
 	}
 	rtAtomicXadd32(&mp.retakePending, 1)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSysmon))
 	pp := rtClearMP(mp)
 	if pp != nil {
-		rtAtomicStore32(&mp.inSyscallDetached, 1)
-		rtAtomicXadd32(&rtDetachedMs, 1)
+		if mp.id >= 0 {
+			rtAtomicStore32(&mp.inSyscallDetached, 1)
+			rtAtomicXadd32(&rtDetachedMs, 1)
+		}
 		rtReleasePCommon(mp, pp, true, true)
 	}
 	rtAtomicXadd32(&mp.retakePending, -1)
@@ -500,7 +528,7 @@ func exitsyscallSlow(mp *mState) {
 			if (rtAtomicLoadSeq32(&mp.cSlow) & mCSlowNeedAcquire) != 0 {
 				rtAtomicAndNotBit32(&mp.cSlow, mCSlowNeedAcquire)
 			}
-			if mp.id >= 0 && rtMultiM != 0 &&
+			if rtNeedsPForGo(mp) &&
 				(rtAtomicLoadSeq32(&mp.inSyscallDetached) != 0 || rtAtomicLoadPtr(&mp.p) == nil) {
 				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo), uint32(mCStateIdle)) {
 					rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon)
@@ -511,6 +539,8 @@ func exitsyscallSlow(mp *mState) {
 					goto haveStateGo
 				}
 				continue
+			} else if !rtNeedsPForGo(mp) && (rtAtomicLoadSeq32(&mp.cSlow)&mCSlowSysmon) != 0 {
+				rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon)
 			}
 			// Publish mCStateGo with SeqCst and Dekker re-check gcSTWRequested
 			// before returning to Go (covers monotonic asymmetric fast-path exit).
@@ -529,7 +559,7 @@ func exitsyscallSlow(mp *mState) {
 		}
 		switch st {
 		case mCStateDetachedSTW:
-			if mp.id < 0 || rtAtomicLoadPtr(&mp.p) != nil {
+			if !rtNeedsPForGo(mp) || rtAtomicLoadPtr(&mp.p) != nil {
 				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSTW), uint32(mCStateGo)) {
 					if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 						gcSTWPark()
@@ -551,7 +581,7 @@ func exitsyscallSlow(mp *mState) {
 				if rtAtomicXchg32(&mp.inSyscallDetached, 0) != 0 {
 					rtAtomicXadd32(&rtDetachedMs, -1)
 				}
-				if mp.id >= 0 && rtMultiM != 0 {
+				if rtNeedsPForGo(mp) {
 					rtReacquirePFromSyscall(mp)
 				} else {
 					rtExitIdleM(mp)
@@ -563,7 +593,7 @@ func exitsyscallSlow(mp *mState) {
 			if rtAtomicXchg32(&mp.inSyscallDetached, 0) != 0 {
 				rtAtomicXadd32(&rtDetachedMs, -1)
 			}
-			if mp.id >= 0 && rtMultiM != 0 {
+			if rtNeedsPForGo(mp) {
 				rtReacquirePFromSyscall(mp)
 			} else {
 				rtExitIdleM(mp)
@@ -577,8 +607,10 @@ func exitsyscallSlow(mp *mState) {
 		}
 	}
 haveStateGo:
-	if mp.id >= 0 && rtMultiM != 0 {
+	if rtNeedsPForGo(mp) {
 		rtEnsurePForGo(mp)
+	} else if mp.id < 0 && rtAtomicLoadPtr(&mp.p) == nil {
+		rtAtomicStorePtr(&gTLS.p, nil)
 	}
 	mp.activePanic = nil
 	mp.cbUnwindRoot = nil

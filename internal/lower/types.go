@@ -14,13 +14,15 @@ import (
 // typeLowerer adapts the shared Stage 6 typelayout.Mapper with call-signature,
 // shadow-frame, and pointer-extraction helpers for internal/lower.
 type typeLowerer struct {
-	pkg      *goir.Package
-	cgu      *lir.CGU
-	tm       *typelayout.Mapper
-	sfLayout gc.ShadowFrameLayout
-	wordSize int64
-	addrSize int64
-	i64Align int64
+	pkg       *goir.Package
+	cgu       *lir.CGU
+	tm        *typelayout.Mapper
+	sfLayout  gc.ShadowFrameLayout
+	wordSize  int64
+	addrSize  int64
+	i64Align  int64
+	wordAlign int64
+	ptrAlign  int64
 
 	voidT          lir.TypeID
 	i1T            lir.TypeID
@@ -47,6 +49,9 @@ type typeLowerer struct {
 	u64PairT lir.TypeID
 
 	ifaceDataFieldIdx int
+	strLenFieldIdx    int
+	sliceLenFieldIdx  int
+	sliceCapFieldIdx  int
 }
 
 func newTypeLowerer(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper) *typeLowerer {
@@ -58,6 +63,8 @@ func newTypeLowerer(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper) *typ
 		wordSize:          tm.WordSize,
 		addrSize:          tm.AddrSize,
 		i64Align:          tm.I64Align,
+		wordAlign:         tm.WordAlign,
+		ptrAlign:          tm.PtrAlign,
 		voidT:             tm.VoidT,
 		i1T:               tm.I1T,
 		i8T:               tm.I8T,
@@ -76,6 +83,9 @@ func newTypeLowerer(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper) *typ
 		complex128T:       tm.Complex128T,
 		mapAccess2RetT:    tm.MapAccess2RetT,
 		ifaceDataFieldIdx: tm.IfaceDataFieldIdx,
+		strLenFieldIdx:    tm.StrLenFieldIdx,
+		sliceLenFieldIdx:  tm.SliceLenFieldIdx,
+		sliceCapFieldIdx:  tm.SliceCapFieldIdx,
 	}
 }
 
@@ -322,7 +332,8 @@ func (tl *typeLowerer) ptrExtractPaths(t goir.Type) [][]int {
 		return [][]int{{tl.ifaceDataFieldIdx}}
 	case goir.TypeStruct:
 		// Ensure memType is lowered so structPhysFieldIdx is populated.
-		if _, err := tl.lowerMemType(t.ID()); err != nil {
+		memTID, err := tl.lowerMemType(t.ID())
+		if err != nil {
 			return nil
 		}
 		physIdx := tl.tm.StructPhysFieldIndices(t.ID())
@@ -336,9 +347,10 @@ func (tl *typeLowerer) ptrExtractPaths(t goir.Type) [][]int {
 			if i < len(physIdx) {
 				fPhys = physIdx[i]
 			}
-			// On Wasm32, a pointer field inside a struct has memType GoPtrMemT
-			// ({ptr, i32}), so extracting field 0 yields PhysPtr.
-			if tl.isWrappedGoPtrField(ft) {
+			// On Wasm32/AVR, an ordinary Go pointer field inside a struct has
+			// memType GoPtrMemT ({ptr, i32}/{ptr, i16}), whereas an AVR
+			// HostLayout C pointer field is bare PhysPtr.
+			if tl.fieldIsWrappedGoPtr(memTID, fPhys) {
 				out = append(out, []int{fPhys, 0})
 				continue
 			}
@@ -373,6 +385,17 @@ func (tl *typeLowerer) ptrExtractPaths(t goir.Type) [][]int {
 	default:
 		return nil
 	}
+}
+
+// memAlign returns the target-safe load/store alignment for Go type t,
+// clamping to i64Align on 16-bit targets (AVR) where HostLayout C pointer
+// fields reside at 1-byte alignment.
+func (tl *typeLowerer) memAlign(t goir.Type) int64 {
+	al := max(t.Align(), 1)
+	if tl.addrSize == 2 {
+		return min(al, max(tl.i64Align, 1))
+	}
+	return al
 }
 
 func isSingleGoPtrKind(t goir.Type) bool {

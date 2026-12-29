@@ -1,4 +1,4 @@
-//go:build llgo && !freestanding && !(embedded && sched_none)
+//go:build llgo && !freestanding && !wasm && !(embedded && sched_none)
 
 package runtime
 
@@ -612,7 +612,7 @@ func (w *rtCCGoRetWriter) writeValue(t *rtABIType, src unsafe.Pointer) {
 func rtPackGoABIResultsToCCGo(ftyp *rtABIFuncType, retOffset uintptr, regs *abi.RegArgs, frame unsafe.Pointer, rawRets *rtMakeFuncRawRets, sretPtr unsafe.Pointer, usesSRet bool) {
 	if usesSRet {
 		if sretPtr != nil {
-			rtPackGoABIResultsToTupleBuf(ftyp, retOffset, regs, frame, sretPtr, false)
+			rtPackGoABIResultsToTupleBuf(ftyp, retOffset, regs, frame, sretPtr, true)
 			if GOARCH != "arm64" {
 				rawRets.ints[0] = uintptr(sretPtr)
 			}

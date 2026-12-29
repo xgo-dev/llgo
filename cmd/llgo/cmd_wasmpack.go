@@ -60,14 +60,7 @@ type wasmpackCLIFlags struct {
 	targetName   string
 	wasmProfile  string
 	wasmFS       string
-	optO0        bool
-	optO1        bool
-	optO2        bool
-	optO3        bool
-	optOs        bool
-	optOz        bool
-	optSelected  bool
-	optVal       build.OptLevel
+	opt          optFlagState
 	tags         string
 	trimpath     bool
 	forceRebuild bool
@@ -76,23 +69,6 @@ type wasmpackCLIFlags struct {
 	gcProfile    string
 	scheduler    string
 	verbose      bool
-}
-
-func (f *wasmpackCLIFlags) bindOptFlag(fs *flag.FlagSet, field *bool, name string, level build.OptLevel, usage string) {
-	fs.BoolFunc(name, usage, func(v string) error {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return err
-		}
-		*field = b
-		if b {
-			f.optSelected = true
-			f.optVal = level
-		} else if f.optSelected && f.optVal == level {
-			f.optVal = build.OptO0
-		}
-		return nil
-	})
 }
 
 func (f *wasmpackCLIFlags) bind(fs *flag.FlagSet) {
@@ -118,12 +94,7 @@ func (f *wasmpackCLIFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&f.targetName, "target", "", "WebAssembly target preset or JSON path when building a Go package (default: wasi)")
 	fs.StringVar(&f.wasmProfile, "wasm-profile", "", "override Wasm profile when building a Go package (wasi|j32|j64)")
 	fs.StringVar(&f.wasmFS, "wasm-fs", "", "Emscripten virtual filesystem mode when building a Go package (full|auto|none)")
-	f.bindOptFlag(fs, &f.optO0, "O0", build.OptO0, "optimization level O0 when building a Go package")
-	f.bindOptFlag(fs, &f.optO1, "O1", build.OptO1, "optimization level O1 when building a Go package")
-	f.bindOptFlag(fs, &f.optO2, "O2", build.OptO2, "optimization level O2 when building a Go package")
-	f.bindOptFlag(fs, &f.optO3, "O3", build.OptO3, "optimization level O3 when building a Go package")
-	f.bindOptFlag(fs, &f.optOs, "Os", build.OptOs, "optimization level Os when building a Go package")
-	f.bindOptFlag(fs, &f.optOz, "Oz", build.OptOz, "optimization level Oz when building a Go package")
+	f.opt.bind(fs, "when building a Go package")
 	fs.StringVar(&f.tags, "tags", "", "comma- or space-separated build tags when building a Go package")
 	fs.BoolVar(&f.trimpath, "trimpath", false, "remove file system paths when building a Go package")
 	fs.BoolVar(&f.forceRebuild, "a", false, "force rebuilding packages when building a Go package")
@@ -310,14 +281,7 @@ func buildWasmForPack(
 ) (tmpDir, builtWasm, defaultStem string, err error) {
 	bfl := cliFlags{
 		forceRebuild: fl.forceRebuild,
-		optO0:        fl.optO0,
-		optO1:        fl.optO1,
-		optO2:        fl.optO2,
-		optO3:        fl.optO3,
-		optOs:        fl.optOs,
-		optOz:        fl.optOz,
-		optSelected:  fl.optSelected,
-		optVal:       fl.optVal,
+		opt:          fl.opt,
 		ldflags:      fl.ldflags,
 		pclntab:      "none",
 		cacheDir:     fl.cacheDir,

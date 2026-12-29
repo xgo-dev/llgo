@@ -160,7 +160,7 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 	if a.baseOccupied == nil {
 		a.baseOccupied = buildBaseOccupiedSyms(a.src)
 	}
-	if !applySingleBodyLayout(pkgView, a.baseOccupied, fnView, plan) {
+	if !applySingleBodyLayout(pkgView, a.baseOccupied, fnView, plan, a.opts) {
 		plan.layout.resumeSym = allocateResumeSym(a.baseOccupied, fnView.Sym(), false)
 	}
 	return plan.layout, nil

@@ -160,7 +160,9 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	}
 	if fs.hasEH {
 		e.registerPersonality(fs.personality)
-		e.out.WriteString(" personality ptr ")
+		e.out.WriteString(" personality ")
+		e.out.WriteString(e.funcPtrType())
+		e.out.WriteByte(' ')
 		e.out.WriteString(quoteSym(fs.personality))
 	}
 	if fs.dbg != nil {
@@ -331,7 +333,7 @@ func (e *emitter) prepareFuncState(fn *lir.Func, cabiPlan *cabi.Plan) (*funcStat
 					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
 					break
 				}
-				expr := quoteSym(v.AuxSym)
+				expr := e.symDataPtrExpr(v.AuxSym)
 				if v.AuxInt != 0 {
 					expr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", expr, e.rt.addrIntType, v.AuxInt)
 				}

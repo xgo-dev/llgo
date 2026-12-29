@@ -158,7 +158,12 @@
         continue;
       }
       const waitReason = Number(readUint(gBytes, offs.wait_reason, 1));
-      const isMain = gBytes[offs.is_main] !== 0;
+      if (offs.role === undefined || offs.exec_kind === undefined) {
+        throw new Error('unsupported goroutine layout: missing v4 role/exec_kind offsets');
+      }
+      const role = gBytes[offs.role];
+      const isMain = role === 1;
+      const execKind = Number(readUint(gBytes, offs.exec_kind, 4));
       const isFuncVal = gBytes[offs.is_func_val] !== 0;
       const isCoro = gBytes[offs.is_coro] !== 0;
       const fnPtr = readUint(gBytes, offs.fn, pointerSize);
@@ -182,6 +187,8 @@
         state: statusNames[String(status)] || `unknown(${status})`,
         waitReason: waitReasonNames[String(waitReason)] || '',
         main: isMain,
+        role,
+        execKind,
         coro: isCoro,
         m: mId,
         fn: resolveSymbol(module, fnPC) || (isMain ? 'main' : ''),

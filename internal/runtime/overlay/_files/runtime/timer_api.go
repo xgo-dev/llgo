@@ -147,10 +147,10 @@ func rtTimerPushNew(t *rtTimer) {
 	ts := rtCurrentPTimersWithM(mp)
 	adjMin := ts.lockForPushWithM(mp)
 	t.state = timerHeaped
-	rtAtomicStore32(&t.astate, timerHeaped)
+	rtAtomicStoreRelaxed32(&t.astate, timerHeaped)
 	t.ts = ts
 	ts.addHeapLocked(t)
-	rtAtomicStore32(&ts.len, uint32(ts.heapLen))
+	rtAtomicStoreRelaxed32(&ts.len, uint32(ts.heapLen))
 	ts.mu.unlockWithM(mp)
 	if adjMin > 0 && adjMin < when {
 		when = adjMin
@@ -281,14 +281,17 @@ func rtTimerStop(p unsafe.Pointer) bool {
 	t := (*rtTimer)(p)
 	mp := rtTimerCurM()
 	t.mu.lockWithM(mp)
-	if (t.state&(timerSending|timerDraining)) != 0 || (t.ch != nil && rtAtomicLoad32(&t.ch.qcount) != 0) {
+	oldState := t.state
+	if (oldState&(timerSending|timerDraining)) != 0 || (t.ch != nil && rtAtomicLoadRelaxed32(&t.ch.qcount) != 0) {
 		t.mu.unlockWithM(mp)
 		return rtTimerStopSlow(t)
 	}
 	was := t.when > 0
 	t.when = 0
 	t.markZombieLocked()
-	rtAtomicStore32(&t.astate, t.state)
+	if t.state != oldState {
+		rtAtomicStore32(&t.astate, t.state)
+	}
 	t.mu.unlockWithM(mp)
 	return was
 }
@@ -366,14 +369,16 @@ func rtTimerReset(p unsafe.Pointer, when, period int64) bool {
 	mp := rtTimerCurM()
 	t.mu.lockWithM(mp)
 	oldState := t.state
-	if (oldState&(timerSending|timerDraining)) != 0 || (t.ch != nil && rtAtomicLoad32(&t.ch.qcount) != 0) {
+	if (oldState&(timerSending|timerDraining)) != 0 || (t.ch != nil && rtAtomicLoadRelaxed32(&t.ch.qcount) != 0) {
 		t.mu.unlockWithM(mp)
 		return rtTimerResetSlow(t, when, period)
 	}
 	was := t.when > 0
 	t.when = when
 	t.period = period
-	rtAtomicStoreRelaxed32(&t.fired, 0)
+	if t.wakeG != nil {
+		rtAtomicStoreRelaxed32(&t.fired, 0)
+	}
 	if (oldState & timerHeaped) != 0 {
 		ts := t.ts
 		wasZombie := (oldState & timerZombie) != 0

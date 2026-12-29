@@ -7,63 +7,79 @@ import (
 	"go/token"
 	gotypes "go/types"
 	"math"
+	"slices"
 	"strconv"
 
+	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/types"
 )
 
 type staticInitEncoder struct {
-	b                   *pkgBuilder
-	pending             []Global
-	nextSeq             int
-	nextFuncSeq         int
-	needZerobs          bool
-	u8TID               TypeID
-	hasU8TID            bool
-	pendingCstr         map[string]string
-	funcValSigs         map[string]TypeID
-	pendingFuncLits     []pendingStaticFuncLit
-	pendingMethodThunks []pendingStaticMethodThunk
-	pendingGenericInsts []pendingStaticGenericInst
+	b                    *pkgBuilder
+	pending              []Global
+	nextSeq              int
+	nextFuncSeq          int
+	needZerobs           bool
+	allowPkgVarRead      bool
+	disallowFreshMutable bool
+	u8TID                TypeID
+	hasU8TID             bool
+	pendingCstr          map[string]string
+	funcValSigs          map[string]TypeID
+	pendingFuncLits      []pendingStaticFuncLit
+	pendingMethodThunks  []pendingStaticMethodThunk
+	pendingGenericInsts  []pendingStaticGenericInst
 }
 
-func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Type) ([]byte, []GlobalReloc, []Global, map[string]TypeID, bool) {
-	enc := staticInitEncoder{
-		b:           b,
-		nextSeq:     b.staticInitCount,
-		nextFuncSeq: b.staticFuncCount,
+func (b *pkgBuilder) newStaticInitEncoder(allowPkgVarRead, disallowFreshMutable bool) staticInitEncoder {
+	return staticInitEncoder{
+		b:                    b,
+		nextSeq:              b.staticInitCount,
+		nextFuncSeq:          b.staticFuncCount,
+		allowPkgVarRead:      allowPkgVarRead,
+		disallowFreshMutable: disallowFreshMutable,
 	}
-	data, relocs, ok := enc.encode(expr, dstType, true)
-	if !ok {
-		return nil, nil, nil, nil, false
-	}
-	b.staticInitCount = enc.nextSeq
-	b.staticFuncCount = enc.nextFuncSeq
-	for cstr, sym := range enc.pendingCstr {
+}
+
+func (e *staticInitEncoder) commit() []Global {
+	b := e.b
+	b.staticInitCount = e.nextSeq
+	b.staticFuncCount = e.nextFuncSeq
+	for cstr, sym := range e.pendingCstr {
 		b.staticCstrSyms[cstr] = sym
 	}
-	if len(enc.pendingFuncLits) > 0 {
-		b.staticFuncLits = append(b.staticFuncLits, enc.pendingFuncLits...)
+	if len(e.pendingFuncLits) > 0 {
+		b.staticFuncLits = append(b.staticFuncLits, e.pendingFuncLits...)
 	}
-	if len(enc.pendingMethodThunks) > 0 {
-		b.staticMethodThunks = append(b.staticMethodThunks, enc.pendingMethodThunks...)
+	if len(e.pendingMethodThunks) > 0 {
+		b.staticMethodThunks = append(b.staticMethodThunks, e.pendingMethodThunks...)
 	}
-	for _, gi := range enc.pendingGenericInsts {
+	for _, gi := range e.pendingGenericInsts {
 		b.enqueueGenericFuncOrExternal(gi.orig, gi.targs, gi.sig)
 	}
-	if enc.needZerobs && !b.zerobaseEmitted {
+	if e.needZerobs && !b.zerobaseEmitted {
 		b.zerobaseEmitted = true
 		zb := Global{
 			Sym:      b.pkg.PkgPath() + ".$zerobase",
-			TypeID:   enc.uint8TID(),
+			TypeID:   e.uint8TID(),
 			Const:    true,
 			Internal: true,
 			Align:    1,
 		}
 		zb.SetData([]byte{0})
-		enc.pending = append(enc.pending, zb)
+		e.pending = append(e.pending, zb)
 	}
-	return data, relocs, enc.pending, enc.funcValSigs, true
+	return e.pending
+}
+
+func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Type, allowPkgVarRead bool) ([]byte, []GlobalReloc, []Global, map[string]TypeID, bool) {
+	enc := b.newStaticInitEncoder(allowPkgVarRead, false)
+	data, relocs, ok := enc.encode(expr, dstType, true)
+	if !ok {
+		return nil, nil, nil, nil, false
+	}
+	backing := enc.commit()
+	return data, relocs, backing, enc.funcValSigs, true
 }
 
 func (e *staticInitEncoder) allocSym() string {
@@ -94,6 +110,9 @@ func (e *staticInitEncoder) putWord(dst []byte, v uint64) {
 }
 
 func (e *staticInitEncoder) encodePtrComposite(cl *ast.CompositeLit, dstType gotypes.Type, t Type) ([]byte, []GlobalReloc, bool) {
+	if e.disallowFreshMutable {
+		return nil, nil, false
+	}
 	ptrU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Pointer)
 	if !ok {
 		return nil, nil, false
@@ -153,6 +172,21 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 		return e.encodeVarBuiltin(op, expr.Pos(), t)
 	}
 
+	// Fold reads of earlier statically initialized same-package variables during
+	// the clean initialization prefix (e.g. unicode.Lu = _Lu, map entries).
+	if e.allowPkgVarRead {
+		if id, ok := expr.(*ast.Ident); ok {
+			if v, ok := b.info.Uses[id].(*gotypes.Var); ok && v != nil && isPackageVar(v) && v.Pkg() == b.rawPkg && b.varBuiltin(v) == 0 {
+				if payload, ok := b.staticVarPayloads[v]; ok && payload.typeID == tid && int64(len(payload.data)) == t.Size() {
+					for sym, sigTID := range payload.funcValSigs {
+						e.recordFuncValSig(sym, sigTID)
+					}
+					return slices.Clone(payload.data), slices.Clone(payload.relocs), true
+				}
+			}
+		}
+	}
+
 	// Slice type conversions: []T(nil), []byte("..."), and []byte("").
 	if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 && !call.Ellipsis.IsValid() && t.Kind() == TypeSlice {
 		if funTV, ok := b.info.Types[call.Fun]; ok && funTV.IsType() {
@@ -164,6 +198,9 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 					return make([]byte, t.Size()), nil, true
 				}
 				if t.Elem().Kind() == TypeUint8 && argTV.Value != nil && argTV.Value.Kind() == constant.String {
+					if e.disallowFreshMutable {
+						return nil, nil, false
+					}
 					s := constant.StringVal(argTV.Value)
 					ws := b.pkg.WordSize()
 					if len(s) == 0 {
@@ -331,7 +368,11 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		}
 	}
 
-	// Unwrap nested pointer / uintptr / unsafe.Pointer / same-ABI func type conversions.
+	// Unwrap nested non-panicking, representation-preserving conversions
+	// (pointer/unsafe.Pointer/pointer-width integer/same-ABI func). Never strip
+	// slice-to-array-pointer conversions (which may panic), narrowing integer
+	// conversions (which truncate address bits), or Go-to-native callback
+	// conversions (which require hasCCallback tracking and a trampoline).
 	inner := expr
 	for {
 		call, ok := inner.(*ast.CallExpr)
@@ -343,17 +384,46 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 			break
 		}
 		arg := ast.Unparen(call.Args[0])
-		if k == TypeFunc {
-			atv, ok := b.info.Types[arg]
-			if !ok || atv.Type == nil {
-				break
-			}
-			if !atv.IsNil() {
-				if _, isSig := gotypes.Unalias(atv.Type).Underlying().(*gotypes.Signature); !isSig {
-					break
+		atv, ok := b.info.Types[arg]
+		if !ok || atv.Type == nil {
+			break
+		}
+		if atv.Value != nil {
+			inner = arg
+			break
+		}
+		if !atv.IsNil() {
+			argU := gotypes.Unalias(atv.Type).Underlying()
+			if k == TypeFunc {
+				if _, isSig := argU.(*gotypes.Signature); !isSig {
+					return nil, nil, false
 				}
-				if b.tpkg != nil && b.tpkg.Type(atv.Type).IsNativeFunc() != t.IsNativeFunc() {
-					break
+				if b.tpkg != nil {
+					argT := b.tpkg.Type(atv.Type)
+					if argT.IsNativeFunc() != t.IsNativeFunc() || argT.CallConv() != t.CallConv() {
+						return nil, nil, false
+					}
+				}
+			} else {
+				dstT := b.pkg.Type(b.types.lower(ftv.Type))
+				if isIntKind(dstT.Kind()) && dstT.Size() < b.pkg.AddrSize() {
+					return nil, nil, false
+				}
+				switch bu := argU.(type) {
+				case *gotypes.Pointer:
+				case *gotypes.Basic:
+					if bu.Kind() == gotypes.UnsafePointer {
+						// Representation-preserving pointer conversion.
+					} else if bu.Info()&gotypes.IsInteger != 0 {
+						argT := b.pkg.Type(b.types.lower(atv.Type))
+						if argT.Size() < b.pkg.AddrSize() {
+							return nil, nil, false
+						}
+					} else {
+						return nil, nil, false
+					}
+				default:
+					return nil, nil, false
 				}
 			}
 		}
@@ -375,7 +445,10 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 		return e.encodeGoFuncVal(inner, t)
 	}
 
-	// Native C function pointer (//llgo:cdecl func() / ISR handler).
+	// Native C function pointer (//llgo:cdecl or //llgo:stdcall ISR handler /
+	// external native symbol). Only fold directly when fn itself already has
+	// the exact target native CallConv; ordinary Go funcs must decline static
+	// folding so emitAssignConvert marks hasCCallback and emits a trampoline.
 	if k == TypeFunc && t.IsNativeFunc() {
 		var fn *gotypes.Func
 		switch x := inner.(type) {
@@ -385,8 +458,14 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 			fn, _ = b.info.Uses[x.Sel].(*gotypes.Func)
 		}
 		if fn != nil {
-			sym := b.funcSym(fn)
-			return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
+			if obj := b.lookupObject(fn); obj != nil {
+				if ls, ok := obj.LinkSpec(); ok {
+					if srcCC, ok := directive.CallConvFromLinkOrigin(ls.Origin); ok && srcCC == t.CallConv() {
+						sym := b.funcSym(fn)
+						return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym, Kind: GlobalRelocFuncAddr}}, true
+					}
+				}
+			}
 		}
 		return nil, nil, false
 	}
@@ -404,6 +483,11 @@ func (e *staticInitEncoder) encodeAddrOrFunc(expr ast.Expr, t Type) ([]byte, []G
 			v, _ = b.info.Uses[x.Sel].(*gotypes.Var)
 		}
 		if v != nil && isPackageVar(v) {
+			// Zero-sized global addresses lower to runtime.gcZeroBase at runtime;
+			// decline static relocations to v's own symbol so &z == s[0] holds.
+			if b.pkg.Type(b.types.lower(v.Type())).Size() == 0 {
+				return nil, nil, false
+			}
 			sym := b.globalSym(v)
 			// Thread-local addresses vary per thread and cannot be encoded as
 			// absolute static relocations; fall back to runtime init().
@@ -514,6 +598,9 @@ func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotype
 			// Empty slice literal []T{} must be non-nil (ptr = &$zerobase, len = 0, cap = 0).
 			return make([]byte, 3*ws), []GlobalReloc{{Offset: 0, Sym: e.zerobaseSym()}}, true
 		}
+		if e.disallowFreshMutable {
+			return nil, nil, false
+		}
 		if elemSz <= 0 {
 			return nil, nil, false
 		}
@@ -619,12 +706,28 @@ func (e *staticInitEncoder) encodeComposite(cl *ast.CompositeLit, dstType gotype
 				return nil, nil, false
 			}
 			fDesc := t.Field(fi)
+			fGoT := stU.Field(fi).Type()
+			fType := t.FieldType(fi)
 			if fDesc.Name == "_" {
+				if !e.isPureBlankFieldExpr(valExpr, fGoT) {
+					return nil, nil, false
+				}
 				continue
 			}
-			fGoT := stU.Field(fi).Type()
-			fSz := t.FieldType(fi).Size()
+			fSz := fType.Size()
+			if t.HasHostLayout() && b.pkg.AddrSize() == 2 && (fType.Kind() == TypePointer || fType.Kind() == TypeUnsafePtr) {
+				fSz = b.pkg.AddrSize()
+			}
 			fb, fr, ok := e.encode(valExpr, fGoT, false)
+			if ok && int64(len(fb)) == fType.Size() && fSz < fType.Size() {
+				fb = fb[:fSz]
+				for _, r := range fr {
+					if r.Offset < 0 || r.Offset > fSz-b.pkg.AddrSize() {
+						ok = false
+						break
+					}
+				}
+			}
 			if !ok || int64(len(fb)) != fSz || fDesc.Offset+fSz > sz {
 				return nil, nil, false
 			}

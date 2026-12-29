@@ -99,11 +99,14 @@ func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) stri
 		return m.sym
 	}
 	// When concreteT is itself a direct-interface single-pointer value type
-	// (e.g. map/chan/func value receiver boxed directly in iface.data), iface.data
-	// already holds the value itself rather than a *T box. When called through
-	// *T (TypePointer), iface.data is *T and MUST still dereference via thunk.
+	// (e.g. map/chan/func or single-pointer struct/array boxed directly in
+	// iface.data), iface.data already holds the value itself rather than a *T
+	// box. Single-pointer primitives call m.sym directly; direct-iface
+	// aggregates adapt the bare PhysPtr receiver into their physical struct or
+	// array type via rtti.thunk.<methodSym>. When called through *T
+	// (TypePointer), iface.data is *T and MUST still dereference via thunk.
 	if concreteT.Valid() && concreteT.Kind() != goir.TypePointer && e.isDirectIface(concreteT) {
-		return m.sym
+		return e.resolveDirectIfaceMethodSym(concreteT, m, fnSig, sigHasRecv)
 	}
 	recvT := concreteT
 	if recvT.Valid() && recvT.Kind() == goir.TypePointer && recvT.Elem().Valid() {
@@ -117,7 +120,7 @@ func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) stri
 	if !recvT.Valid() {
 		return m.sym
 	}
-	return e.ensureValueRecvThunk(m.sym, m.name, recvT, fnSig, sigHasRecv)
+	return e.ensurePromotedPtrValueRecvThunk(m.sym, m.name, recvT, fnSig, sigHasRecv)
 }
 
 // ensureValueRecvThunk synthesizes `rtti.thunk.<methodSym>` taking
@@ -624,9 +627,11 @@ func (e *emitter) emitItables() {
 						}
 						ifnSym := rawSym
 						if promotedFromVal && srcT.Kind() == goir.TypePointer && srcT.Elem().Valid() {
-							ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT.Elem(), dstT.MethodSig(mi), false)
+							ifnSym = e.ensurePromotedPtrValueRecvThunk(rawSym, m.Name, srcT.Elem(), dstT.MethodSig(mi), false)
 						} else if !strings.HasPrefix(recvKey, "*") && !e.isDirectIface(srcT) {
 							ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT, dstT.MethodSig(mi), false)
+						} else if !strings.HasPrefix(recvKey, "*") && e.isDirectIfaceAggregate(srcT) {
+							ifnSym = e.ensureDirectIfaceValueRecvThunk(rawSym, srcT, dstT.MethodSig(mi), false)
 						}
 						cand = append(cand, ifnSym)
 					}
@@ -670,6 +675,8 @@ func (e *emitter) emitItables() {
 						ifnSym := rawSym
 						if srcT.Kind() != goir.TypePointer && !e.isDirectIface(srcT) {
 							ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT, mSig, false)
+						} else if srcT.Kind() != goir.TypePointer && e.isDirectIfaceAggregate(srcT) {
+							ifnSym = e.ensureDirectIfaceValueRecvThunk(rawSym, srcT, mSig, false)
 						}
 						cand = append(cand, ifnSym)
 					}
@@ -714,7 +721,7 @@ func (e *emitter) emitItables() {
 	for _, r := range reqs {
 		nFun := int64(len(r.methods))
 		itabSize := funOff + nFun*ws
-		itabT := e.cgu.AddStructType(itabSize, ws, false,
+		itabT := e.cgu.AddStructType(itabSize, e.tm.GoPtrAlign, false,
 			e.goPtrMemT, e.goPtrMemT, e.i32T, e.cgu.AddArrayType(e.goPtrMemT, nFun))
 		data := make([]byte, itabSize)
 		binary.LittleEndian.PutUint32(data[2*ws:2*ws+4], r.hash)
@@ -725,12 +732,12 @@ func (e *emitter) emitItables() {
 		)
 		for i, mSym := range r.methods {
 			if mSym != "" {
-				relocs = append(relocs, lir.Reloc{Offset: funOff + int64(i)*ws, Sym: mSym, Kind: lir.RelocAbsPtr})
+				relocs = append(relocs, lir.Reloc{Offset: funOff + int64(i)*ws, Sym: mSym, Kind: lir.RelocAbsFuncPtr})
 			}
 		}
 		e.addGlobalIfNew(lir.Global{
 			Sym: r.sym, TypeID: itabT, Linkage: lir.LinkOnceODR,
-			Const: true, Align: int32(ws), Data: data, Relocs: relocs,
+			Const: true, Align: int32(e.tm.GoPtrAlign), Data: data, Relocs: relocs,
 		})
 	}
 }

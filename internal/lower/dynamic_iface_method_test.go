@@ -257,3 +257,53 @@ func TestDynamicIfaceMethodZeroOverheadGate(t *testing.T) {
 		})
 	}
 }
+
+func TestDyncallPublicAPIGatesUsesDynamicIfaceMethod(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	ws, ps := spec.WordSize(), spec.PtrSize()
+
+	buildCaller := func(callSym string) *goir.Package {
+		p := goir.NewPackage("main", ws, ps)
+		tI32 := p.AddBasicType(goir.TypeInt32)
+		tAny := p.AddInterfaceType("", nil)
+		tPtr := p.AddBasicType(goir.TypeUnsafePtr)
+		if callSym == "github.com/xgo-dev/llgo/dyncall.AddDynamicMethodOff" {
+			sig := p.AddFuncType([]goir.TypeID{tAny}, []goir.TypeID{tI32}, directive.CallConvGo, false)
+			p.NewFunc(callSym, sig)
+		} else {
+			sig := p.AddFuncType([]goir.TypeID{tPtr}, []goir.TypeID{tI32}, directive.CallConvGo, false)
+			p.NewFunc(callSym, sig)
+		}
+		sym := p.AddSymbol(callSym)
+		mainSig := p.AddFuncType(nil, nil, directive.CallConvGo, false)
+		fb := p.NewFuncBuilder("main.main", mainSig)
+		b0 := fb.NewBlock()
+		m0 := fb.InitMem()
+		var arg goir.Value
+		if callSym == "github.com/xgo-dev/llgo/dyncall.AddDynamicMethodOff" {
+			arg = b0.AddOp(goir.OpConstZero, tAny, 0, 0, 0, 0)
+		} else {
+			arg = b0.AddOp(goir.OpConstZero, tPtr, 0, 0, 0, 0)
+		}
+		_, _ = b0.AddCall(m0, sym, []goir.TypeID{tI32}, arg.ID())
+		b0.Set(goir.Ret())
+		p.AddFunc(fb)
+		p.Freeze()
+		return p
+	}
+
+	offPkg := buildCaller("github.com/xgo-dev/llgo/dyncall.AddReflectOff")
+	factsOff := ipa.Analyze([]*goir.RawSummary{goir.ComputeSummary(offPkg)}, ipa.PlanOptions{EntryID: "main"})
+	if factsOff.UsesDynamicIfaceMethod() {
+		t.Fatal("dyncall.AddReflectOff alone must NOT enable UsesDynamicIfaceMethod")
+	}
+
+	onPkg := buildCaller("github.com/xgo-dev/llgo/dyncall.AddDynamicMethodOff")
+	factsOn := ipa.Analyze([]*goir.RawSummary{goir.ComputeSummary(onPkg)}, ipa.PlanOptions{EntryID: "main"})
+	if !factsOn.UsesDynamicIfaceMethod() {
+		t.Fatal("dyncall.AddDynamicMethodOff must enable UsesDynamicIfaceMethod")
+	}
+}

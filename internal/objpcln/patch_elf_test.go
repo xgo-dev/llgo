@@ -297,6 +297,101 @@ func TestPatchELFRewritesShiftedShndxAndAddrSig(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("records_pcln_lined_funcs_in_llvm_addrsig", func(t *testing.T) {
+		le := binary.LittleEndian
+		var strtab bytes.Buffer
+		strtab.WriteByte(0)
+		addStr := func(s string) uint32 {
+			off := uint32(strtab.Len())
+			strtab.WriteString(s)
+			strtab.WriteByte(0)
+			return off
+		}
+		var symtab bytes.Buffer
+		_ = binary.Write(&symtab, le, elf.Sym64{})
+		_ = binary.Write(&symtab, le, elf.Sym64{Name: addStr("main.lined"), Info: elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC), Shndx: 1, Value: 0, Size: 8})
+		_ = binary.Write(&symtab, le, elf.Sym64{Name: addStr("main.stub"), Info: elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC), Shndx: 2, Value: 0, Size: 8})
+
+		readAddrSigNames := func(t *testing.T, obj []byte) []string {
+			t.Helper()
+			ef, err := elf.NewFile(bytes.NewReader(obj))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ef.Close()
+			sec := ef.Section(".llvm_addrsig")
+			if sec == nil {
+				t.Fatal("missing .llvm_addrsig section")
+			}
+			if sec.Type != elfSHTLLVMAddrSig || sec.Flags&elfSHFExclude == 0 {
+				t.Fatalf(".llvm_addrsig header = (type=%#x flags=%#x), want SHT_LLVM_ADDRSIG|SHF_EXCLUDE", sec.Type, sec.Flags)
+			}
+			syms, err := ef.Symbols()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := sec.Data()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for pos := 0; pos < len(data); {
+				idx, n := binary.Uvarint(data[pos:])
+				if n <= 0 || idx == 0 || int(idx-1) >= len(syms) {
+					t.Fatalf("invalid .llvm_addrsig index %d", idx)
+				}
+				pos += n
+				names = append(names, syms[idx-1].Name)
+			}
+			return names
+		}
+
+		funcs := []*FuncRecord{
+			{
+				GoName: "main.lined", OrigSym: "main.lined",
+				Addr: 0, FnSize: 8, SymIdx: 1, FuncSecIdx: 1,
+				Files: []string{"main.go"},
+				Lines: []LineEntry{{PCOff: 0, FileIdx: 0, Line: 10}},
+			},
+			{
+				GoName: "main.stub", OrigSym: "main.stub",
+				Addr: 8, FnSize: 8, SymIdx: 2, FuncSecIdx: 2,
+			},
+		}
+
+		// Case 1: creates .llvm_addrsig when absent; records lined func only.
+		rawNoSig := buildSimpleELF64(t, []testELFSec{
+			{name: ".text.lined", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, data: make([]byte, 8)},
+			{name: ".text.stub", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, data: make([]byte, 8)},
+			{name: ".symtab", typ: elf.SHT_SYMTAB, link: 4, info: 1, ent: 24, data: symtab.Bytes()},
+			{name: ".strtab", typ: elf.SHT_STRTAB, data: strtab.Bytes()},
+		})
+		patchedNoSig, err := PatchELF(rawNoSig, funcs, true, true)
+		if err != nil {
+			t.Fatalf("PatchELF(no addrsig): %v", err)
+		}
+		if got := readAddrSigNames(t, patchedNoSig); len(got) != 1 || got[0] != "main.lined" {
+			t.Fatalf("created .llvm_addrsig = %v, want [main.lined]", got)
+		}
+
+		// Case 2: appends into existing .llvm_addrsig without duplicating entries.
+		existingSig := binary.AppendUvarint(nil, 2)
+		rawWithSig := buildSimpleELF64(t, []testELFSec{
+			{name: ".text.lined", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, data: make([]byte, 8)},
+			{name: ".text.stub", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, data: make([]byte, 8)},
+			{name: ".symtab", typ: elf.SHT_SYMTAB, link: 4, info: 1, ent: 24, data: symtab.Bytes()},
+			{name: ".strtab", typ: elf.SHT_STRTAB, data: strtab.Bytes()},
+			{name: ".llvm_addrsig", typ: elfSHTLLVMAddrSig, flags: elfSHFExclude, link: 3, data: existingSig},
+		})
+		patchedWithSig, err := PatchELF(rawWithSig, funcs, true, true)
+		if err != nil {
+			t.Fatalf("PatchELF(existing addrsig): %v", err)
+		}
+		if got := readAddrSigNames(t, patchedWithSig); len(got) != 2 || got[0] != "main.stub" || got[1] != "main.lined" {
+			t.Fatalf("appended .llvm_addrsig = %v, want [main.stub main.lined]", got)
+		}
+	})
 }
 
 type testELFSec struct {

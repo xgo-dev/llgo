@@ -260,6 +260,7 @@ func isNonDataKind(k TypeKind) bool {
 func (p *Package) AddBasicType(kind TypeKind) TypeID {
 	p.requireMutable()
 	ws, _ := p.layoutWidths()
+	ma := p.maxAlign()
 	var size, align int64
 	var hasPtrs bool
 	switch kind {
@@ -268,21 +269,21 @@ func (p *Package) AddBasicType(kind TypeKind) TypeID {
 	case TypeBool, TypeInt8, TypeUint8:
 		size, align = 1, 1
 	case TypeInt16, TypeUint16:
-		size, align = 2, 2
+		size, align = 2, min(2, ma)
 	case TypeInt32, TypeUint32, TypeFloat32:
-		size, align = 4, 4
+		size, align = 4, min(4, ma)
 	case TypeInt64, TypeUint64, TypeFloat64:
-		size, align = 8, ws
+		size, align = 8, ma
 	case TypeComplex64:
-		size, align = 8, 4
+		size, align = 8, min(4, ma)
 	case TypeComplex128:
-		size, align = 16, ws
+		size, align = 16, ma
 	case TypeInt, TypeUint, TypeUintptr:
-		size, align = ws, ws
+		size, align = ws, ma
 	case TypeUnsafePtr:
-		size, align, hasPtrs = ws, ws, true
+		size, align, hasPtrs = ws, p.ptrAlign(), true
 	case TypeString:
-		size, align, hasPtrs = 2*ws, ws, true
+		size, align, hasPtrs = 2*ws, p.ptrAlign(), true
 	default:
 		panic("goir: AddBasicType accepts only basic primitive TypeKinds")
 	}
@@ -439,6 +440,7 @@ func (p *Package) requireIncompleteNamed(id TypeID) string {
 func (p *Package) CompleteBasicType(id TypeID, kind TypeKind) {
 	name := p.requireIncompleteNamed(id)
 	ws, _ := p.layoutWidths()
+	ma := p.maxAlign()
 	var size, align int64
 	var hasPtrs bool
 	switch kind {
@@ -447,21 +449,21 @@ func (p *Package) CompleteBasicType(id TypeID, kind TypeKind) {
 	case TypeBool, TypeInt8, TypeUint8:
 		size, align = 1, 1
 	case TypeInt16, TypeUint16:
-		size, align = 2, 2
+		size, align = 2, min(2, ma)
 	case TypeInt32, TypeUint32, TypeFloat32:
-		size, align = 4, 4
+		size, align = 4, min(4, ma)
 	case TypeInt64, TypeUint64, TypeFloat64:
-		size, align = 8, ws
+		size, align = 8, ma
 	case TypeComplex64:
-		size, align = 8, 4
+		size, align = 8, min(4, ma)
 	case TypeComplex128:
-		size, align = 16, ws
+		size, align = 16, ma
 	case TypeInt, TypeUint, TypeUintptr:
-		size, align = ws, ws
+		size, align = ws, ma
 	case TypeUnsafePtr:
-		size, align, hasPtrs = ws, ws, true
+		size, align, hasPtrs = ws, p.ptrAlign(), true
 	case TypeString:
-		size, align, hasPtrs = 2*ws, ws, true
+		size, align, hasPtrs = 2*ws, p.ptrAlign(), true
 	default:
 		panic("goir: CompleteBasicType accepts only basic primitive TypeKinds")
 	}
@@ -484,7 +486,7 @@ func (p *Package) CompletePointerType(id TypeID, elem TypeID) {
 		kind:    TypePointer,
 		name:    name,
 		size:    ws,
-		align:   ws,
+		align:   p.ptrAlign(),
 		hasPtrs: true,
 		elemID:  elem,
 	}
@@ -499,7 +501,7 @@ func (p *Package) CompleteSliceType(id TypeID, elem TypeID) {
 		kind:    TypeSlice,
 		name:    name,
 		size:    3 * ws,
-		align:   ws,
+		align:   p.ptrAlign(),
 		hasPtrs: true,
 		elemID:  elem,
 	}
@@ -565,7 +567,7 @@ func (p *Package) CompleteMapType(id TypeID, key, elem TypeID) {
 		kind:    TypeMap,
 		name:    name,
 		size:    ws,
-		align:   ws,
+		align:   p.ptrAlign(),
 		hasPtrs: true,
 		keyID:   key,
 		elemID:  elem,
@@ -584,7 +586,7 @@ func (p *Package) CompleteChanType(id TypeID, elem TypeID, dir uint8) {
 		kind:    TypeChan,
 		name:    name,
 		size:    ws,
-		align:   ws,
+		align:   p.ptrAlign(),
 		hasPtrs: true,
 		elemID:  elem,
 		chanDir: dir,

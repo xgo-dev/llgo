@@ -733,4 +733,8 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 	t.Run("simd_archsimd", func(t *testing.T) {
 		runSIMDShowcase(t, env)
 	})
+
+	t.Run("runtime_sched_core", func(t *testing.T) {
+		runRuntimeSchedCoreShowcase(t, env)
+	})
 }

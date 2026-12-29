@@ -2,13 +2,16 @@
 
 package abicall
 
+/*
+#include "libcall_llgo.h"
+*/
+import "C"
+
 import (
 	"runtime"
 	"strings"
 	"unsafe"
 )
-
-const LLGoFiles = "_wrap/libcall.c"
 
 type block struct {
 	a, b, result, depth, signal int64
@@ -22,14 +25,17 @@ func libcCall(unsafe.Pointer, unsafe.Pointer) int32
 //go:linkname asmcgocall runtime.asmcgocall
 func asmcgocall(unsafe.Pointer, unsafe.Pointer) int32
 
-//go:linkname trampoline C.llgo_test_libcall_address
-func trampoline() unsafe.Pointer
+func trampoline() unsafe.Pointer {
+	return C.llgo_test_libcall_address()
+}
 
-//go:linkname currentErrno C.llgo_test_libcall_errno
-func currentErrno() int32
+func currentErrno() int32 {
+	return int32(C.llgo_test_libcall_errno())
+}
 
-//go:linkname errnoRange C.llgo_test_libcall_erange
-func errnoRange() int32
+func errnoRange() int32 {
+	return int32(C.llgo_test_libcall_erange())
+}
 
 //export LLGoLibcallCallback
 //go:noinline

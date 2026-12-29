@@ -60,8 +60,20 @@ func (p *ClangHeaderProbe) Probe(ctx context.Context, req HeaderProbeRequest) (*
 	}
 
 	args := []string{"-E", "-P", "-dD", "-x", "c"}
-	if req.Target != nil && req.Target.Triple != "" {
-		args = append(args, "--target="+req.Target.Triple)
+	if req.Target != nil {
+		if req.Target.Triple != "" {
+			args = append(args, "--target="+req.Target.Triple)
+		}
+		if cpu := strings.TrimSpace(req.Target.CPU); cpu != "" && !strings.EqualFold(cpu, "generic") &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Target.Triple)), "avr") {
+			args = append(args, "-mmcu="+cpu)
+		}
+		if req.Target.IsBareMetal() {
+			args = append(args, "-ffreestanding")
+			if abi := strings.TrimSpace(req.Target.TargetABI); abi != "" {
+				args = append(args, "-mabi="+abi)
+			}
+		}
 	}
 	if sdkPath != "" {
 		args = append(args, "-isysroot", sdkPath)

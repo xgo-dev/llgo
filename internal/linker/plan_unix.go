@@ -77,6 +77,15 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		if cfg.MapFile != "" {
 			args = append(args, "-map", cfg.MapFile)
 		}
+		if cfg.LTOMode != LTOOff {
+			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+				if isDarwinLLDLinker(tool) {
+					args = append(args, "--lto-O"+ltoNum)
+				} else {
+					args = append(args, "-mllvm", "-O"+ltoNum)
+				}
+			}
+		}
 		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 			args = append(args, "-cache_path_lto", cfg.LTOCacheDir)
 		}
@@ -99,6 +108,15 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 			args = append(args, "-Wl,-map,"+cfg.MapFile)
 		}
 		args = appendClangLTO(args, cfg, "-Wl,-cache_path_lto,")
+		if cfg.LTOMode != LTOOff {
+			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+				if isDarwinLLDLinker(cmp.Or(extLD, tools.Linker)) {
+					args = append(args, "-Wl,--lto-O"+ltoNum)
+				} else {
+					args = append(args, "-Wl,-mllvm,-O"+ltoNum)
+				}
+			}
+		}
 		args = appendSanitizersAndPGO(args, cfg)
 	}
 
@@ -189,6 +207,11 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 		args = append(args, ldFlag("--icf=safe"))
 	}
 	if directLD {
+		if isLLD && cfg.LTOMode != LTOOff {
+			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+				args = append(args, "--lto-O"+ltoNum)
+			}
+		}
 		if isLLD && cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 			args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
 		}
@@ -290,16 +313,46 @@ func appendClangLTO(args []string, cfg Config, cacheFlagPrefix string) []string 
 	switch cfg.LTOMode {
 	case LTOThin:
 		args = append(args, "-flto=thin")
+		if optFlag := clangLTOOptFlag(cfg.OptLevel); optFlag != "" {
+			args = append(args, optFlag)
+		}
 		if cfg.LTOCacheDir != "" && cacheFlagPrefix != "" {
 			args = append(args, cacheFlagPrefix+cfg.LTOCacheDir)
 		}
 	case LTOFull:
 		args = append(args, "-flto=full")
+		if optFlag := clangLTOOptFlag(cfg.OptLevel); optFlag != "" {
+			args = append(args, optFlag)
+		}
 	}
 	if cfg.DisableShrinkWrap && cfg.LTOMode != LTOOff && cfg.Target != nil && cfg.Target.IsDarwin() {
 		args = append(args, "-Wl,-mllvm,-enable-shrink-wrap=false")
 	}
 	return args
+}
+
+func clangLTOOptFlag(optLevel string) string {
+	switch strings.TrimPrefix(strings.TrimSpace(optLevel), "-") {
+	case "O0", "O1", "O2", "O3", "Os", "Oz":
+		return "-" + strings.TrimPrefix(strings.TrimSpace(optLevel), "-")
+	default:
+		return ""
+	}
+}
+
+func ltoOptLevelNum(optLevel string) string {
+	switch strings.TrimPrefix(strings.TrimSpace(optLevel), "-") {
+	case "O0":
+		return "0"
+	case "O1":
+		return "1"
+	case "O2", "Os", "Oz":
+		return "2"
+	case "O3":
+		return "3"
+	default:
+		return ""
+	}
 }
 
 func appendSanitizersAndPGO(args []string, cfg Config) []string {
@@ -378,7 +431,7 @@ func appendTargetLDFlags(args, flags []string, direct, hasGCSections bool) []str
 				i++
 				args = append(args, flags[i])
 			}
-		case "-z", "-u", "-Map", "-rpath", "-soname", "-m":
+		case "-z", "-u", "-Map", "-rpath", "-soname", "-m", "--defsym", "--script":
 			if i+1 < len(flags) {
 				i++
 				args = append(args, "-Wl,"+f+","+flags[i])
@@ -595,6 +648,11 @@ func isSharedMode(m BuildMode) bool { return m == BuildModeCShared || m == Build
 func isLLDLinker(name string) bool {
 	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
 	return base == "lld" || base == "ld.lld" || strings.HasPrefix(base, "ld.lld-")
+}
+
+func isDarwinLLDLinker(name string) bool {
+	base := strings.TrimSuffix(strings.ToLower(toolBaseName(name)), ".exe")
+	return base == "ld64.lld" || strings.HasPrefix(base, "ld64.lld-")
 }
 
 func isMoldLinker(name string) bool {

@@ -80,8 +80,10 @@ func (e *emitter) initDebugState() {
 	}
 	// Use DW_LANG_C so stock LLDB/GDB expression evaluators (which lack a
 	// native Go language plugin) inspect structs and evaluate field mutations.
+	// Emit nameTableKind: None so ELF/Mach-O objects omit redundant .debug_names
+	// accelerator tables (matching Go and standard Linux clang defaults).
 	ds.mdNodes[ds.cuID] = fmt.Sprintf(
-		`distinct !DICompileUnit(language: DW_LANG_C, file: !%d, producer: "%s", isOptimized: %t, runtimeVersion: 0, emissionKind: %s)`,
+		`distinct !DICompileUnit(language: DW_LANG_C, file: !%d, producer: "%s", isOptimized: %t, runtimeVersion: 0, emissionKind: %s, nameTableKind: None)`,
 		ds.defaultFileID, escapeLLVMString(producer), isOpt, emissionKind,
 	)
 	e.dbg = ds

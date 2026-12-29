@@ -76,6 +76,7 @@ type mState struct {
 	tlabSeq         uint32
 	poolPinP        int32
 	poolPinDepth    uint32
+	workHandAck     uint32 // per-round worker handoff ack latch (fills 4B padding before cframeCache)
 
 	// Per-M lock-free object caches (capped at 64 entries per cframe bucket).
 	cframeCache    [8]unsafe.Pointer
@@ -113,8 +114,8 @@ type mState struct {
 	mainWaitRoot unsafe.Pointer
 	firingTimer  unsafe.Pointer
 
-	// External C thread node, callback stack, concurrent GC WB/mark state, STW FP,
-	// transparent EH wrapper FP stack (56 B), and tail padding (mState <= 1976 B).
+	// External thread, GC WB/mark, STW FP, EH wrap (56 B), P-waiter links (16 B),
+	// and Linux vDSO getrandom state (8 B) (mState == 1976 B).
 	extNode      unsafe.Pointer
 	cbStack      unsafe.Pointer
 	wbBuf        unsafe.Pointer
@@ -126,7 +127,9 @@ type mState struct {
 		overflow           uintptr
 		n, cap, base, _pad uint32
 	}
-	_padEnd [24]byte
+	pWaitPrev       uintptr
+	pWaitNext       uintptr
+	vgetrandomState uintptr
 }
 
 // tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache
@@ -190,13 +193,25 @@ const (
 	gWaiting  uint8 = 3
 	gDead     uint8 = 4
 
+	// Explicit goroutine execution mode (atomic g.execKind @64 on 64-bit / @36 on 32-bit).
+	// Matches debugabi layout v4 exec_kind (0=direct, 1=stackless, 2=stackful).
+	gExecDirectThread uint32 = 0
+	gExecStackless    uint32 = 1
+	gExecStackful     uint32 = 2
+
+	// Immutable goroutine role (g.role @92 on 64-bit / @64 on 32-bit).
+	// Matches debugabi layout v4 role (normal=0, main=1, foreign_ext=2).
+	gRoleNormal     uint8 = 0
+	gRoleMain       uint8 = 1
+	gRoleForeignExt uint8 = 2
+
 	gParkNone    uint32 = 0
 	gParkParking uint32 = 1
 	gParkWaiting uint32 = 2
 	gParkWoken   uint32 = 3
 
-	// Non-atomic owner-only g.flags bits (concurrent/atomic state stays in its
-	// own 4-byte-aligned uint32 slots and immutable isMain in its own bool).
+	// Non-atomic owner-only g.flags bits (atomic state stays in isolated
+	// 4-byte uint32 slots and immutable role in its own uint8).
 	gFlagParked          uint32 = 1 << 0
 	gFlagGoexitPending   uint32 = 1 << 1
 	gFlagGoexitForceKill uint32 = 1 << 2
@@ -242,7 +257,7 @@ type gInlineLeaf struct {
 }
 
 // g represents a stackless goroutine (232B 64-bit, 0B padding, 256B GC class).
-// Atomic fields sit in isolated uint32 slots; isMain is immutable; inlineWait
+// Atomic fields sit in isolated uint32 slots; role is immutable; inlineWait
 // overlaps sudog, semaWaiter, and pre-start arg; fn doubles as cachedSelect;
 // timer caches the lazily allocated per-g rtTimer for zero-alloc time.Sleep.
 type g struct {
@@ -254,7 +269,7 @@ type g struct {
 	fn           unsafe.Pointer
 	schedNext    *g
 	profLabels   unsafe.Pointer
-	isMainCoro   uint32 // 1 while rtSched.mainG runs as stackless coroutine (atomic)
+	execKind     uint32 // atomic gExecStackless / gExecDirectThread / gExecStackful
 	parkState    uint32
 	lockedParked uint32
 	mParkFutex   uint32
@@ -263,7 +278,7 @@ type g struct {
 	lockedCount  uint16
 	status       uint8
 	waitReason   uint8
-	isMain       bool
+	role         uint8 // immutable gRoleNormal / gRoleMain / gRoleForeignExt
 	isFuncVal    bool
 	isCoro       bool
 	panicOnFault bool
@@ -272,34 +287,14 @@ type g struct {
 	timer        *rtTimer
 }
 
-// rtGAlloc appends creator metadata strictly inside the unused tail of g's
-// GC size class (248B <= 256B on 64-bit; 176B <= 192B on 32-bit), preserving
-// sizeof(g) and debugabi layout v3 with zero extra allocation cost.
+// rtGAlloc appends creator and pull-coro metadata strictly inside the unused
+// tail of g's GC size class (256B on 64-bit; 180B <= 192B on 32-bit),
+// preserving sizeof(g) and debugabi layout v4 with zero extra allocation cost.
 type rtGAlloc struct {
 	base        g
 	creatorPC   uintptr
 	creatorGoid uint64
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func rtSetGCreator(gp *g, pc uintptr, goid uint64) {
-	if gp == nil || gp.isMain {
-		return
-	}
-	a := (*rtGAlloc)(unsafe.Pointer(gp))
-	a.creatorPC = pc
-	a.creatorGoid = goid
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func rtGetGCreator(gp *g) (uintptr, uint64) {
-	if gp == nil || gp.isMain {
-		return 0, 0
-	}
-	a := (*rtGAlloc)(unsafe.Pointer(gp))
-	return a.creatorPC, a.creatorGoid
+	coroOwner   *coro
 }
 
 //go:nosplit
@@ -310,6 +305,11 @@ func (gp *g) setFlag(bit uint32) { gp.flags |= bit }
 
 //go:nosplit
 func (gp *g) clearFlag(bit uint32) { gp.flags &^= bit }
+
+//go:nosplit
+func (gp *g) usesDirectPark() bool {
+	return gp.lockedCount > 0 || (gp.role != gRoleNormal && rtAtomicLoadRelaxed32(&gp.execKind) != gExecStackless)
+}
 
 type schedState struct {
 	mainG      g
@@ -357,24 +357,11 @@ func rtCurrentM() *mState {
 //go:nosplit
 func rtCurrentG() *g {
 	t := rtCurTLS()
-	if t.curG == nil && t.m != nil && t.m.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
-		t.curG = unsafe.Pointer(&rtSched.mainG)
+	gp := rtResolveCurrentG(t, t.m)
+	if t.curG == nil && gp != nil {
+		t.curG = unsafe.Pointer(gp)
 	}
-	return (*g)(t.curG)
-}
-
-//go:nosplit
-func rtCanSuspend() bool {
-	t := rtCurTLS()
-	mp := t.m
-	if mp == nil || !mp.activeLoop {
-		return false
-	}
-	gp := (*g)(t.curG)
-	if gp == nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.isMainCoro) == 0 {
-		gp = &rtSched.mainG
-	}
-	return gp != nil && (!gp.isMain || gp.isCoro || rtAtomicLoadRelaxed32(&gp.isMainCoro) != 0) && gp.lockedCount == 0
+	return gp
 }
 
 //go:nosplit
@@ -487,7 +474,7 @@ func exitsyscall() {
 		}
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			gcSTWPark()
-			if mp.id >= 0 && rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
+			if rtNeedsPForGo(mp) {
 				if pp := (*pState)(mp.p); pp == nil || pp.id >= rtNumProcs() {
 					if pp != nil {
 						rtReleasePIdle(mp)
@@ -565,8 +552,9 @@ func goparkOnG(gp *g, reason uint8) {
 func rtWakeDirectParkedG(gp *g) {
 	wakeSeq := uint32(rtAtomicXadd32(&gp.mParkFutex, 1))
 	rtAtomicFence()
-	rtLockedWorkerWake(gp, wakeSeq)
-	if gp.lockedCount > 0 || gp.isMain || rtAtomicLoadSeq32(&rtLockedMs) > 0 {
+	wokeLocked := rtLockedWorkerWake(gp, wakeSeq)
+	if wokeLocked || gp.usesDirectPark() || gp.role != gRoleNormal ||
+		rtAtomicLoadSeq32(&rtLockedMs) > 0 || rtAtomicLoadSeq64(&rtExtWaiters) != 0 {
 		if rtSchedStatsOn {
 			rtSchedStatIncFutexWake()
 		}
@@ -585,17 +573,18 @@ func goreadyMode(gp *g, next bool) {
 	if gp == nil {
 		return
 	}
-	if gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+	if gp.usesDirectPark() {
 		if rtMultiM != 0 {
 			rtWakeDirectParkedG(gp)
 		}
 		return
 	}
 	if rtMultiM == 0 {
-		if gp.isMain && gp.parkState == gParkNone {
+		if gp.isCoro {
+			rtGoreadyCoroSingleM(gp, next)
 			return
 		}
-		if gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
+		if gp.parkState == gParkNone {
 			return
 		}
 		if gp.hasFlag(gFlagNeedWorkerM) {
@@ -620,13 +609,18 @@ func goreadyMode(gp *g, next bool) {
 		}
 		if st == gParkWaiting {
 			if rtAtomicCas32(&gp.parkState, gParkWaiting, gParkNone) {
+				if gp.isCoro {
+					rtGoreadyCoro(gp, next)
+					return
+				}
 				if gp.hasFlag(gFlagNeedWorkerM) {
 					gp.clearFlag(gFlagNeedWorkerM)
 					rtAtomicXadd32(&rtNeedWorkerMs, -1)
 				}
 				gp.clearFlag(gFlagParked)
 				gp.waitReason, gp.status = waitReasonZero, gRunnable
-				pp := (*pState)(gTLS.p)
+				t := &gTLS
+				pp := (*pState)(t.p)
 				if pp == nil {
 					globRunqPush(gp)
 					rtWakeP()
@@ -643,8 +637,8 @@ func goreadyMode(gp *g, next bool) {
 			}
 			continue
 		}
-		// Cold path (st == gParkNone): gp may be direct-parked on its OS thread
-		// (e.g. a Go->C->Go callback blocking on a Go thread).
+		// Cold path (st == gParkNone): gp (including a coro producer inside a
+		// Go->C->Go callback) may be direct-parked on its OS thread.
 		rtWakeDirectParkedG(gp)
 		return
 	}

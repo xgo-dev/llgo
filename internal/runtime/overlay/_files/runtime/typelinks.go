@@ -196,16 +196,6 @@ func reflectTypelinks() ([]unsafe.Pointer, [][]int32) {
 	return secs, offs
 }
 
-//go:linkname reflectliteResolveNameOff internal/reflectlite.resolveNameOff
-func reflectliteResolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(ptrInModule, off)
-}
-
-//go:linkname reflectliteResolveTypeOff internal/reflectlite.resolveTypeOff
-func reflectliteResolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(rtype, off)
-}
-
 //go:linkname reflectResolveNameOff reflect.resolveNameOff
 func reflectResolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer {
 	return rtReflectResolveOff(ptrInModule, off)

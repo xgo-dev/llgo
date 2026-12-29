@@ -618,12 +618,23 @@ func Callers(skip int, pc []uintptr) int {
 							}
 							continue
 						}
+						// When a trailing noreturn call ends right at pe.fnAddr+pe.fnSize,
+						// clamp retPC by 1 byte so FuncForPC(pc) and CallersFrames(pcs)
+						// (pc-1, inside the >=2-byte call instruction) both resolve here.
+						outPC := retPC
+						if pe.fnSize >= 2 && outPC >= pe.fnAddr+uintptr(pe.fnSize) {
+							outPC = pe.fnAddr + uintptr(pe.fnSize) - 1
+						}
 						if remSkip == 0 && nLog == 1 {
-							rtStorePCFileLine(queryPC, pe.fnAddr, logical[0].file, logical[0].line)
-							if !rtAppendCallerPC(pc, &remSkip, &written, retPC, 0) {
+							cachePC := outPC
+							if cachePC > 1 {
+								cachePC--
+							}
+							rtStorePCFileLine(cachePC, pe.fnAddr, logical[0].file, logical[0].line)
+							if !rtAppendCallerPC(pc, &remSkip, &written, outPC, 0) {
 								return written
 							}
-						} else if !rtAppendCallerPC(pc, &remSkip, &written, retPC, pe.fnAddr) {
+						} else if !rtAppendCallerPC(pc, &remSkip, &written, outPC, pe.fnAddr) {
 							return written
 						}
 					}

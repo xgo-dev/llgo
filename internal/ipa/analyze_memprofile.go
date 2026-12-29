@@ -1,6 +1,7 @@
 package ipa
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -22,6 +23,10 @@ func isPanicOnFaultSym(sym string) bool {
 	return sym == "runtime/debug.SetPanicOnFault" || sym == "runtime/debug.setPanicOnFault"
 }
 
+func isNumCgoCallSym(sym string) bool {
+	return sym == "runtime.NumCgoCall"
+}
+
 func (a *analyzeState) noteNonRuntimeSymRef(pkgPath, sym string) {
 	if pkgPath == "runtime" || sym == "" {
 		return
@@ -32,6 +37,9 @@ func (a *analyzeState) noteNonRuntimeSymRef(pkgPath, sym string) {
 	if isPanicOnFaultSym(sym) {
 		a.pf.hasPanicOnFault = true
 	}
+	if isNumCgoCallSym(sym) {
+		a.pf.usesNumCgoCall = true
+	}
 }
 
 func (a *analyzeState) markSymReachableFrom(pkgPath, sym string) {
@@ -40,6 +48,9 @@ func (a *analyzeState) markSymReachableFrom(pkgPath, sym string) {
 }
 
 func (a *analyzeState) finalizeMemProfileReach() {
+	if a.pf.caps.PluginHostOpenWorld || a.anyMissingReach || a.pkgReachable["plugin"] || a.funcReachable["plugin.Open"] {
+		a.pf.usesNumCgoCall = true
+	}
 	if a.pf.usesMemProfile ||
 		a.pf.caps.PluginHostOpenWorld ||
 		a.anyMissingReach ||
@@ -48,6 +59,8 @@ func (a *analyzeState) finalizeMemProfileReach() {
 		a.funcReachable["plugin.Open"] ||
 		(len(a.sortedPkgPaths) == 1 && a.sortedPkgPaths[0] == "runtime") {
 		a.pf.usesMemProfile = true
+	}
+	if a.pf.usesMemProfile && a.pf.usesNumCgoCall {
 		return
 	}
 	for _, pkgPath := range a.sortedPkgPaths {
@@ -65,12 +78,16 @@ func (a *analyzeState) finalizeMemProfileReach() {
 			}
 			if isMemProfileSym(fs.Sym) {
 				a.pf.usesMemProfile = true
-				return
+			}
+			if isNumCgoCallSym(fs.Sym) {
+				a.pf.usesNumCgoCall = true
 			}
 			for _, fvt := range fs.FuncValSigs {
 				if isMemProfileSym(fvt.TargetSym) {
 					a.pf.usesMemProfile = true
-					return
+				}
+				if isNumCgoCallSym(fvt.TargetSym) {
+					a.pf.usesNumCgoCall = true
 				}
 			}
 		}
@@ -82,12 +99,66 @@ func (a *analyzeState) finalizeMemProfileReach() {
 				for _, fvt := range fvts {
 					if isMemProfileSym(fvt.TargetSym) {
 						a.pf.usesMemProfile = true
-						return
+					}
+					if isNumCgoCallSym(fvt.TargetSym) {
+						a.pf.usesNumCgoCall = true
 					}
 				}
 			}
 		}
+		if a.pf.usesMemProfile && a.pf.usesNumCgoCall {
+			return
+		}
 	}
+}
+
+func summaryUsesNumCgoCall(s *goir.RawSummary) bool {
+	if s == nil || s.PkgPath == "runtime" {
+		return false
+	}
+	if s.PkgPath == "plugin" || s.Reach == nil {
+		return true
+	}
+	for _, sym := range s.Reach.AsmRefs {
+		if isNumCgoCallSym(sym) {
+			return true
+		}
+	}
+	for _, stmt := range s.Reach.InitStmts {
+		for _, ref := range stmt.Refs {
+			if isNumCgoCallSym(ref) {
+				return true
+			}
+		}
+	}
+	for _, refs := range s.Reach.SymbolRefs {
+		for _, ref := range refs {
+			if isNumCgoCallSym(ref) {
+				return true
+			}
+		}
+	}
+	for _, fvts := range s.Reach.GlobalFuncValSigs {
+		for _, fvt := range fvts {
+			if isNumCgoCallSym(fvt.TargetSym) {
+				return true
+			}
+		}
+	}
+	for i := range s.Funcs {
+		fs := &s.Funcs[i]
+		if isNumCgoCallSym(fs.Sym) ||
+			slices.Contains(fs.DirectCalls, "runtime.NumCgoCall") ||
+			slices.Contains(fs.DataRefs, "runtime.NumCgoCall") {
+			return true
+		}
+		for _, fvt := range fs.FuncValSigs {
+			if isNumCgoCallSym(fvt.TargetSym) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func summaryUsesMemProfile(s *goir.RawSummary) bool {

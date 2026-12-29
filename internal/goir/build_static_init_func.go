@@ -258,6 +258,9 @@ func (e *staticInitEncoder) encodeGoFuncVal(inner ast.Expr, t Type) ([]byte, []G
 		return e.encodeGenericGoFuncVal(x.X, x, t)
 
 	case *ast.FuncLit:
+		if e.disallowFreshMutable {
+			return nil, nil, false
+		}
 		tv, ok := b.info.Types[x]
 		if !ok || tv.Type == nil {
 			return nil, nil, false
@@ -300,12 +303,16 @@ func (e *staticInitEncoder) encodeGenericGoFuncVal(baseExpr ast.Expr, indexNode 
 }
 
 func (b *pkgBuilder) materializeStaticInitFuncs() error {
-	for _, flit := range b.staticFuncLits {
+	flits := b.staticFuncLits
+	b.staticFuncLits = nil
+	for _, flit := range flits {
 		if err := b.buildFuncBody(flit.sym, flit.sig, nil, flit.lit, b.basePkgPolicy(), nil, nil); err != nil {
 			return err
 		}
 	}
-	for _, mt := range b.staticMethodThunks {
+	thunks := b.staticMethodThunks
+	b.staticMethodThunks = nil
+	for _, mt := range thunks {
 		if b.thunkEmitted[mt.sym] {
 			continue
 		}

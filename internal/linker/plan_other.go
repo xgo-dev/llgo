@@ -56,6 +56,11 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain, crt CRTMode, winCR
 	if (cfg.Strip || cfg.StripDebug) && !cfg.PreserveDebug {
 		direct = append(direct, "/DEBUG:NONE")
 	}
+	if cfg.LTOMode != LTOOff {
+		if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+			direct = append(direct, "/opt:lldlto="+ltoNum)
+		}
+	}
 	if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 		direct = append(direct, "/lldltocache:"+cfg.LTOCacheDir)
 	}
@@ -140,6 +145,11 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 		}
 	}
 	args = appendStripFlags(args, cfg, "--strip-debug", "--strip-all", "", false)
+	if cfg.LTOMode != LTOOff {
+		if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+			args = append(args, "--lto-O"+ltoNum)
+		}
+	}
 	if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
 		args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
 	}
@@ -222,20 +232,34 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 		args = append(args, "-nostdlib")
 	}
 	args = append(args, ldFlag("--gc-sections"))
+	var resolvedScripts []string
 	if script := cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript); script != "" {
-		args = append(args, "-T", script)
+		resolved := resolveEmbeddedScriptPath(script, cfg.WorkDir)
+		resolvedScripts = append(resolvedScripts, resolved)
+		args = append(args, "-T", resolved)
 	}
 	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), ldFlag("-x"), false)
 	if useClang {
 		args = appendClangLTO(args, cfg, "-Wl,--thinlto-cache-dir=")
-	} else if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
-		args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
+	} else {
+		if cfg.LTOMode != LTOOff {
+			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
+				args = append(args, "--lto-O"+ltoNum)
+			}
+		}
+		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
+			args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
+		}
 	}
 	args = appendLinkerKeyValues(args, direct, "-u", cfg.KeepSymbols)
 	args = appendUnixInputsAndLibs(args, cfg, false)
-	args = appendTargetLDFlags(args, cfg.Target.LDFlags, direct, true)
+	targetLDFlags := resolveTargetLDFlagScripts(cfg.Target.LDFlags, cfg.WorkDir)
+	resolvedScripts = append(resolvedScripts, collectScriptPathsFromFlags(targetLDFlags)...)
+	args = appendEmbeddedScriptSearchDirs(args, resolvedScripts)
+	args = appendTargetLDFlags(args, targetLDFlags, direct, true)
 	args = appendExtraFlags(args, cfg.ExtraFlags, direct)
 	args = appendExtraFlags(args, cfg.ExtLDFlags, direct)
+	args = appendEmbeddedScriptDefaults(args, cfg, resolvedScripts, ldFlag)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 

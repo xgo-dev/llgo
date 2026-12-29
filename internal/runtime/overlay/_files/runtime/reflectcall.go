@@ -1,4 +1,4 @@
-//go:build llgo && !freestanding
+//go:build llgo && !freestanding && !wasm
 
 package runtime
 
@@ -24,7 +24,9 @@ const (
 type rtReflectSigInfo struct {
 	ftyp          *rtABIFuncType
 	isMethod      bool
+	nativeC       bool
 	sigParsed     bool
+	directRegOnly bool
 	argIntWords   int
 	argFloatWords int
 	retIntWords   int
@@ -53,21 +55,76 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 	if stackArgsSize > stackRetOffset {
 		stackRetBytes = stackArgsSize - stackRetOffset
 	}
-	info := rtParseReflectSig(stackArgsType)
+	info := rtReflectSigLookup(stackArgsType)
 	if fn != origFn && info.ftyp == nil {
 		if ft := rtLookupDynMethodFuncType(fn); ft != nil {
-			info = rtReflectSigInfoFromFuncType(ft, false)
+			info = rtReflectPopulateFromFuncType(ft, false)
+			info.directRegOnly = rtReflectComputeDirectRegOnly(&info)
 		}
 	}
 	shape := rtChooseReflectRetShape(info, stackRetBytes, regArgs)
 
 	prevCtx := gTLS.closureCtx
 	if info.ftyp != nil && info.ftyp.ptrBytes == 0 {
-		entersyscall()
-		defer exitsyscall()
+		// Native //llgo:cdecl / //llgo:stdcall function descriptors have
+		// PtrBytes == 0 (non-direct-iface), so unmodified GOROOT reflect.Value.call
+		// dereferences the slot and passes the raw C code pointer as fn rather
+		// than a *rtFuncVal. Validate platform C ABI compatibility and dispatch
+		// through native //llgo:cdecl trampolines so packing/unpacking stay in
+		// Go state while lowerCCall brackets strictly the foreign C call.
+		nativeRetKind, ok := rtReflectPlanNativeC(&info)
+		if !ok {
+			gopanic(plainError("runtime.reflectcall: unsupported native C ABI signature for reflection call"))
+		}
+		rtReflectCallNativeC(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, nativeRetKind)
+	} else {
+		if GOARCH == "arm64" && info.directRegOnly && shape == rtRetShapeDefault &&
+			stackArgsSize == 0 && stackRetOffset == 0 &&
+			info.argIntWords <= 8 && info.argFloatWords <= 8 {
+			ir := (*[8]uintptr)(unsafe.Pointer(&regArgs.Ints))
+			fr := (*[8]uint64)(unsafe.Pointer(&regArgs.Floats))
+			var f func(
+				uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
+				float64, float64, float64, float64, float64, float64, float64, float64,
+			) (uintptr, uintptr, uintptr, uintptr, float64, float64, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, r3, rf0, rf1, rf2, rf3 := f(
+				ir[0], ir[1], ir[2], ir[3], ir[4], ir[5], ir[6], ir[7],
+				rtReflectBitsToFloat64(fr[0]), rtReflectBitsToFloat64(fr[1]),
+				rtReflectBitsToFloat64(fr[2]), rtReflectBitsToFloat64(fr[3]),
+				rtReflectBitsToFloat64(fr[4]), rtReflectBitsToFloat64(fr[5]),
+				rtReflectBitsToFloat64(fr[6]), rtReflectBitsToFloat64(fr[7]),
+			)
+			ir[0], ir[1], ir[2], ir[3] = r0, r1, r2, r3
+			fr[0] = rtReflectFloat64ToBits(rf0)
+			fr[1] = rtReflectFloat64ToBits(rf1)
+			fr[2] = rtReflectFloat64ToBits(rf2)
+			fr[3] = rtReflectFloat64ToBits(rf3)
+		} else if GOARCH == "amd64" && GOOS != "windows" && info.directRegOnly && shape == rtRetShapeDefault &&
+			stackArgsSize == 0 && stackRetOffset == 0 &&
+			info.argIntWords <= 6 && info.argFloatWords <= 8 {
+			ir := (*[6]uintptr)(unsafe.Pointer(&regArgs.Ints))
+			fr := (*[8]uint64)(unsafe.Pointer(&regArgs.Floats))
+			var f func(
+				uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
+				float64, float64, float64, float64, float64, float64, float64, float64,
+			) (uintptr, uintptr, uintptr, float64, float64)
+			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+			r0, r1, r2, rf0, rf1 := f(
+				ir[0], ir[1], ir[2], ir[3], ir[4], ir[5],
+				rtReflectBitsToFloat64(fr[0]), rtReflectBitsToFloat64(fr[1]),
+				rtReflectBitsToFloat64(fr[2]), rtReflectBitsToFloat64(fr[3]),
+				rtReflectBitsToFloat64(fr[4]), rtReflectBitsToFloat64(fr[5]),
+				rtReflectBitsToFloat64(fr[6]), rtReflectBitsToFloat64(fr[7]),
+			)
+			ir[0], ir[1], ir[2] = r0, r1, r2
+			fr[0] = rtReflectFloat64ToBits(rf0)
+			fr[1] = rtReflectFloat64ToBits(rf1)
+		} else {
+			rtReflectCallDispatch(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape)
+		}
+		gTLS.closureCtx = prevCtx
 	}
-	rtReflectCallDispatch(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape)
-	gTLS.closureCtx = prevCtx
 
 	// Mirror returned integer registers that hold Go pointers into regArgs.Ptrs,
 	// because unmodified GOROOT reflect.Value.call reads regArgs.Ptrs[ireg] for
@@ -79,81 +136,6 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 			regArgs.Ptrs[i] = nil
 		}
 	}
-}
-
-func rtReflectHasPtrBitFrom(bm abi.IntArgRegBitmap, start int) bool {
-	for i := start; i < abi.IntArgRegs; i++ {
-		if bm.Get(i) {
-			return true
-		}
-	}
-	return false
-}
-
-func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArgs *abi.RegArgs) uint8 {
-	if stackRetBytes > 64 || (info.retKnown && info.retTotalBytes > 64) {
-		return rtRetShapeSRet
-	}
-	if GOARCH == "amd64" {
-		if info.retKnown {
-			if info.retIntWords > 8 || info.retFloatWords > 8 {
-				return rtRetShapeSRet
-			}
-			if info.retIntWords > 3 || info.retFloatWords > 4 {
-				if info.retFloatWords == 0 {
-					return rtRetShapeInt8
-				}
-				if info.retIntWords == 0 {
-					return rtRetShapeFloat8
-				}
-				return rtRetShapeSRet
-			}
-			switch info.retFloatWords {
-			case 3:
-				return rtRetShapeFloat3
-			case 4:
-				return rtRetShapeFloat4
-			default:
-				return rtRetShapeDefault
-			}
-		}
-		if stackRetBytes > 24 {
-			return rtRetShapeInt8
-		}
-		if info.retIntWords >= 4 || rtReflectHasPtrBitFrom(regArgs.ReturnIsPtr, 3) {
-			return rtRetShapeInt8
-		}
-		if info.retFloatWords > 2 {
-			if info.retIntWords == 0 {
-				switch info.retFloatWords {
-				case 3:
-					return rtRetShapeFloat3
-				case 4:
-					return rtRetShapeFloat4
-				default:
-					return rtRetShapeFloat8
-				}
-			}
-			return rtRetShapeSRet
-		}
-		return rtRetShapeDefault
-	}
-	if GOARCH == "arm64" {
-		if info.retKnown && (info.retIntWords > 8 || info.retFloatWords > 8) {
-			return rtRetShapeSRet
-		}
-		if stackRetBytes > 32 && info.retFloatWords == 0 {
-			return rtRetShapeInt8
-		}
-		if info.retFloatWords == 0 && (info.retIntWords > 4 || rtReflectHasPtrBitFrom(regArgs.ReturnIsPtr, 4)) {
-			return rtRetShapeInt8
-		}
-		if info.retIntWords == 0 && info.retFloatWords > 4 {
-			return rtRetShapeFloat8
-		}
-		return rtRetShapeDefault
-	}
-	return rtRetShapeDefault
 }
 
 func rtReflectLoadStackWords(stackArgs unsafe.Pointer, nBytes uint32, dst *[16]uintptr) {
@@ -358,43 +340,6 @@ func rtReflectClassifyABIType(t *rtABIType) (intWords, floatWords int, size, ali
 	}
 }
 
-func rtReflectSigInfoFromFuncType(ftyp *rtABIFuncType, isMethod bool) rtReflectSigInfo {
-	var info rtReflectSigInfo
-	if ftyp == nil {
-		return info
-	}
-	info.ftyp = ftyp
-	info.isMethod = isMethod
-	info.sigParsed = true
-	info.retKnown = true
-	if isMethod {
-		info.argIntWords = 1
-	}
-	base := rtReflectFuncParamBase(ftyp)
-	numIn := int(ftyp.inCount)
-	numOut := int(ftyp.outCount & ((1 << 15) - 1))
-	for i := 0; i < numIn; i++ {
-		ai, af, _, _, _ := rtReflectClassifyABIType(rtReflectFuncParamAt(base, i))
-		info.argIntWords += ai
-		info.argFloatWords += af
-	}
-	var maxAlign uintptr = 1
-	for i := 0; i < numOut; i++ {
-		ri, rf, sz, al, rp := rtReflectClassifyABIType(rtReflectFuncParamAt(base, numIn+i))
-		if al > maxAlign {
-			maxAlign = al
-		}
-		info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, al) + sz
-		info.retIntWords += ri
-		info.retFloatWords += rf
-		if rp {
-			info.retHasPad = true
-		}
-	}
-	info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, maxAlign)
-	return info
-}
-
 // rtParseReflectSig inspects frametype.Str generated by reflect.funcLayout
 // ("funcargs(func(<in>) <out>)" or "methodargs(<rcvr>)(func(<in>) <out>)")
 // without allocating memory, resolving the compiled *rtABIFuncType from
@@ -404,14 +349,22 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 		return rtReflectSigInfo{}
 	}
 	s := rtTypeName((*rtABIType)(unsafe.Pointer(stackArgsType)))
+	var isMethod bool
+	if rtStrHasPrefix(s, "methodargs(") {
+		isMethod = true
+	}
+	// Resolve exact *rtABIFuncType recorded by reflect.funcLayout first so
+	// named function types across packages with identical short package names
+	// (including //llgo:cdecl vs Go funcs) never collide by display name.
+	if ftyp := rtLookupReflectFuncLayout(stackArgsType); ftyp != nil {
+		return rtReflectPopulateFromFuncType(ftyp, isMethod)
+	}
 	if len(s) == 0 {
 		return rtReflectSigInfo{}
 	}
-	var isMethod bool
 	if rtStrHasPrefix(s, "funcargs(") && s[len(s)-1] == ')' {
 		s = s[len("funcargs(") : len(s)-1]
-	} else if rtStrHasPrefix(s, "methodargs(") && s[len(s)-1] == ')' {
-		isMethod = true
+	} else if isMethod && s[len(s)-1] == ')' {
 		idx := rtFindMatchingClose(s, len("methodargs(")-1, '(', ')')
 		if idx < 0 || idx+2 >= len(s) || s[idx+1] != '(' {
 			return rtReflectSigInfo{}
@@ -420,6 +373,9 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 	} else {
 		return rtReflectSigInfo{}
 	}
+	var info rtReflectSigInfo
+	info.isMethod = isMethod
+
 	if !rtStrHasPrefix(s, "func(") {
 		return rtReflectSigInfo{}
 	}
@@ -428,8 +384,6 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 		return rtReflectSigInfo{}
 	}
 
-	var info rtReflectSigInfo
-	info.isMethod = isMethod
 	info.sigParsed = true
 	info.paramsStr = s[5:paramsClose]
 	retStr := rtTrimSpace(s[paramsClose+1:])
@@ -440,12 +394,6 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 		retStr = retStr[1 : len(retStr)-1]
 	}
 	info.retStr = retStr
-
-	if ft := rtLookupTypelinkByName(s, abiKindFunc); ft != nil {
-		res := rtReflectSigInfoFromFuncType((*rtABIFuncType)(unsafe.Pointer(ft)), isMethod)
-		res.paramsStr, res.retStr = info.paramsStr, info.retStr
-		return res
-	}
 
 	info.retKnown = true
 	if isMethod {
