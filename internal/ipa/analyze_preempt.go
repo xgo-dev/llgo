@@ -650,5 +650,6 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 	if a.funcReachable["reflect.MakeFunc"] {
 		a.markMakeFuncUnknownSigs(&idx, reachFuncs)
 	}
+	a.markReflectMethodFuncUnknownSigs(&idx)
 	return idx
 }

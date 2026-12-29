@@ -454,6 +454,49 @@ jobs:
             RUN_OUT="$(GOWORK=off "$TMP_DIR/llgo" run -O2 -cache-dir="$LLGO_CACHE" . 2>&1)"
             [[ "$RUN_OUT" == "llgo-macos-ok" ]]
           )
+
+  macos-gate:
+    name: Curated Gate (macOS arm64)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang 23 and LLD 23
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: pr-macos-gate
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
+
+      - name: Build LLGo and execute macOS curated gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          "$TMP_DIR/llgo" env GOOS GOARCH GOROOT LLGO_CACHE
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
 
   windows:
@@ -834,7 +877,7 @@ jobs:
 
   ci-gate:
     name: CI gate
-    needs: [prepare, linux, linux-gate, macos, windows, windows-gate, lean4-proofs]
+    needs: [prepare, linux, linux-gate, macos, macos-gate, windows, windows-gate, lean4-proofs]
     if: always()
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner || (github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]')) }}
     timeout-minutes: 5
@@ -849,6 +892,7 @@ jobs:
           LINUX_RESULT: ${{ needs.linux.result }}
           LINUX_GATE_RESULT: ${{ needs.linux-gate.result }}
           MACOS_RESULT: ${{ needs.macos.result }}
+          MACOS_GATE_RESULT: ${{ needs.macos-gate.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           WINDOWS_GATE_RESULT: ${{ needs.windows-gate.result }}
           LEAN4_RESULT: ${{ needs.lean4-proofs.result }}
@@ -871,13 +915,14 @@ jobs:
             "linux:${LINUX_RESULT}" \
             "linux-gate:${LINUX_GATE_RESULT}" \
             "macos:${MACOS_RESULT}" \
+            "macos-gate:${MACOS_GATE_RESULT}" \
             "windows:${WINDOWS_RESULT}" \
             "windows-gate:${WINDOWS_GATE_RESULT}" \
             "lean4-proofs:${LEAN4_RESULT}"; do
             job="${pair%%:*}"
             res="${pair#*:}"
             echo "  ${job}: ${res}"
-            if [[ "$job" == "macos" && "$IS_DRAFT_PR" == "true" && "$res" == "skipped" ]]; then
+            if [[ ( "$job" == "macos" || "$job" == "macos-gate" ) && "$IS_DRAFT_PR" == "true" && "$res" == "skipped" ]]; then
               echo "    (allowed: macOS job skipped on Draft PR)"
               continue
             fi
