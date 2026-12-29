@@ -8,48 +8,75 @@ import (
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 )
 
-// The fiber stack arena, from targets/esp32c3-flash.memory.ld: the free SRAM
-// between this target's main stack top and the ROM lock/slot area.
-//
+// fiberStackPoolArenaBytes is the size of the arena in
+// targets/esp32c3-flash.memory.ld: the free SRAM between this target's main
+// stack top and the ROM lock/slot area.
+const fiberStackPoolArenaBytes = 80 << 10
+
 //go:linkname _fiberStackPoolStart C._fiber_stack_pool_start
 var _fiberStackPoolStart [0]byte
 
 //go:linkname _fiberStackPoolEnd C._fiber_stack_pool_end
 var _fiberStackPoolEnd [0]byte
 
-const (
-	fiberPoolSlots = 9
+// fiberPoolCap bounds the slot tables; the runtime package init runs before
+// the collector heap is usable, so they cannot be slices.
+const fiberPoolCap = 64
+
+var (
+	fiberPoolSlots     int
+	fiberPoolSlotSizes [fiberPoolCap]uintptr
+	fiberPoolUsed      [fiberPoolCap]bool
+	fiberPoolWarned    bool
 )
 
-// fiberPoolSlotSizes lists per-slot capacities ascending; served smallest first.
-// Total: 8*8 KiB + 16 KiB = 80 KiB inside [0x3fcca100, 0x3fcde100).
-// Covers main (16 KiB) plus up to 8 concurrent fibers (WiFi + lwIP + BLE + app)
-// completely off the Go GC heap.
-var fiberPoolSlotSizes = [fiberPoolSlots]uintptr{8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 16384}
-
-// fiberPoolUsed marks the slots the arena currently serves out.
-var fiberPoolUsed [fiberPoolSlots]bool
-
+// init carves slotBase/slotCap from the arena. The slot layout is derived
+// from goroutineStackSize so one arena serves every -goroutine-stack-size
+// build: the main fiber runs with a 4x stack (max(4*flag, 16 KiB floor)),
+// the rest host radio fibers one per goroutine at the flag size.
 func init() {
 	start := uintptr(unsafe.Pointer(&_fiberStackPoolStart))
 	end := uintptr(unsafe.Pointer(&_fiberStackPoolEnd))
-	var total uintptr
-	for i := 0; i < fiberPoolSlots; i++ {
-		total += fiberPoolSlotSizes[i]
-	}
-	if end <= start || end-start < total {
+	if end <= start || end-start < fiberStackPoolArenaBytes {
 		return
 	}
-	var slotBase [fiberPoolSlots]uintptr
-	var slotCap [fiberPoolSlots]uintptr
+	pool := uintptr(fiberStackPoolArenaBytes)
+	s := goroutineStackSize
+	if s == 0 {
+		s = 8192
+	}
+	double := 4 * s
+	if double < defaultBaremetalMainStack {
+		double = defaultBaremetalMainStack
+	}
+	if double > pool {
+		return
+	}
+	nSingle := int((pool - double) / s)
+	fiberPoolSlots = nSingle + 1
+	if fiberPoolSlots > fiberPoolCap {
+		fiberPoolSlots = fiberPoolCap
+	}
+	// Slot 0 is the main slot; the singles follow.
+	fiberPoolSlotSizes[0] = double
+	for i := 1; i < fiberPoolSlots; i++ {
+		fiberPoolSlotSizes[i] = s
+	}
+
+	var slotBase [fiberPoolCap]uintptr
+	var slotCap [fiberPoolCap]uintptr
 	cur := start
 	for i := 0; i < fiberPoolSlots; i++ {
 		slotBase[i] = cur
 		slotCap[i] = fiberPoolSlotSizes[i]
 		cur += fiberPoolSlotSizes[i]
 	}
+
 	FiberStackAllocHook = func(size uintptr) unsafe.Pointer {
-		for i := 0; i < fiberPoolSlots; i++ {
+		// Walk from the last slot down: the singles serve first and the
+		// main slot only backs a single-size request once they are out, so
+		// a small goroutine never takes the slot the main fiber needs.
+		for i := fiberPoolSlots - 1; i >= 0; i-- {
 			if fiberPoolUsed[i] || size > slotCap[i] {
 				continue
 			}
@@ -57,6 +84,16 @@ func init() {
 			p := unsafe.Pointer(slotBase[i])
 			c.Memset(p, 0, slotCap[i])
 			return p
+		}
+		if !fiberPoolWarned {
+			fiberPoolWarned = true
+			var b [96]byte
+			pb := append(b[:0], "[fiberpool] exhausted: slots="...)
+			pb = appendInt(pb, uint64(fiberPoolSlots))
+			pb = append(pb, " newproc="...)
+			pb = appendInt(pb, uint64(newprocCount))
+			pb = append(pb, '\n', 0)
+			c.Fputs((*c.Char)(unsafe.Pointer(&b[0])), c.Stdout)
 		}
 		return nil
 	}
@@ -71,4 +108,18 @@ func init() {
 		}
 		return false
 	}
+}
+
+func appendInt(pb []byte, v uint64) []byte {
+	var tmp [20]byte
+	i := len(tmp)
+	for {
+		i--
+		tmp[i] = byte('0' + v%10)
+		v /= 10
+		if v == 0 {
+			break
+		}
+	}
+	return append(pb, tmp[i:]...)
 }
