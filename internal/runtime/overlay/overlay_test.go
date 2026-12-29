@@ -136,8 +136,8 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 		},
 		{
 			goos: "js", goarch: "wasm", minor: 24,
-			wantFiles:    []string{"target_consts.go", "os_freestanding_other.go", "alloc.go", "sched.go", "freestanding.go"},
-			forbidFiles:  []string{"core.go", "map_swiss.go", "os_wasip1.go", "compat_pprof_go127.go", "compat_pprof_pre127.go"},
+			wantFiles:    []string{"target_consts.go", "os_js.go", "alloc.go", "sched.go", "freestanding.go"},
+			forbidFiles:  []string{"core.go", "map_swiss.go", "os_wasip1.go", "os_freestanding_other.go", "compat_pprof_go127.go", "compat_pprof_pre127.go"},
 			freestanding: true,
 		},
 	}
@@ -273,7 +273,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		{"linux", "arm", true, false, false, false},
 		{"windows", "amd64", false, true, false, false},
 		{"wasip1", "wasm", false, false, true, false},
-		{"js", "wasm", false, false, false, false},
+		{"js", "wasm", false, false, true, false},
 	}
 
 	for _, tc := range targets {
@@ -370,7 +370,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 									continue
 								}
 								if pkgPath == "runtime" && tc.goarch == "wasm" &&
-									(sf.Name == "os_wasip1.go" || sf.Name == "os_freestanding_other.go") &&
+									(sf.Name == "os_wasip1.go" || sf.Name == "os_js.go" || sf.Name == "os_freestanding_other.go") &&
 									d.LinkTarget == "__multi3" {
 									// Pure-Go weak compiler-rt definition for LLVM 128-bit mul lowering on Wasm (zero libc).
 									continue

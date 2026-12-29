@@ -196,7 +196,7 @@ func TestFreestandingChunkSizeFitsLinearHeap(t *testing.T) {
 		wantFile     string
 		wantChunk    string
 	}{
-		{"js", "wasm", "os_freestanding_other.go", "1 << 16"},
+		{"js", "wasm", "os_js.go", "1 << 16"},
 		{"none", "arm", "os_baremetal.go", "4096"},
 		{"wasip1", "wasm", "os_wasip1.go", "wasiPageSize"},
 		{"darwin", "arm64", "os_darwin.go", "1 << 20"},

@@ -229,6 +229,9 @@ func (e *staticInitEncoder) encodeStaticFuncIdent(id *ast.Ident, t Type) ([]byte
 	if !ok {
 		return nil, nil, false
 	}
+	if sig, ok := fn.Type().(*gotypes.Signature); ok && sig != nil {
+		e.b.ensureWasmImportDecl(fn, sym, sig)
+	}
 	e.recordFuncValSig(sym, t.ID())
 	return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym, Kind: GlobalRelocFuncVal}}, true
 }

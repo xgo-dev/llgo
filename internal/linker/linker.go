@@ -153,6 +153,7 @@ type Plan struct {
 	workDir         string
 	fastLink        bool
 	stripWasmNames  bool
+	exportWasmMem   bool
 	crtMode         CRTMode
 	winCRT          WindowsCRT
 	platform        platformFamily
@@ -381,6 +382,9 @@ func ConfigDigest(plan *Plan) [32]byte {
 	if plan.stripWasmNames {
 		h.Write([]byte("llgo-linker-strip-wasm-names-v1\x00"))
 	}
+	if plan.exportWasmMem {
+		h.Write([]byte("llgo-linker-export-wasm-mem-v1\x00"))
+	}
 	if plan.crtMode != CRTAuto {
 		h.Write([]byte("llgo-linker-crt-v1\x00"))
 		h.Write([]byte{byte(plan.crtMode), byte(plan.winCRT)})
@@ -569,6 +573,11 @@ func LinkWithPlan(ctx context.Context, cfg Config, plan *Plan) (*Result, error) 
 	}
 	if plan.stripWasmNames {
 		if err := stripWasmNameSectionFile(tmpOut); err != nil {
+			return nil, err
+		}
+	}
+	if plan.exportWasmMem {
+		if err := ensureWasmMemExportFile(tmpOut); err != nil {
 			return nil, err
 		}
 	}

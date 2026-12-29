@@ -354,14 +354,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	}
 	applyResumeFuncAttrs(pl.pkg, fn, &spec, pl.opts.OptimizeSize)
 	applyRecoverDeferFuncAttrs(fn, &spec, pl.mayRecover)
-	if pl.opts.Target.IsWasm() {
-		if fn.IsDefined() && fn.WasmExportName() != "" {
-			spec.Platform.WasmExportName = fn.WasmExportName()
-		} else if fn.IsDecl() && fn.WasmImportMod() != "" && fn.WasmImportName() != "" {
-			spec.Platform.WasmImportMod = fn.WasmImportMod()
-			spec.Platform.WasmImportName = fn.WasmImportName()
-		}
-	}
+	pl.applyWasmFuncSpec(&spec, fn)
 	applyEmbeddedFuncSpec(&spec, fn, pl.opts.Target)
 
 	lirFn := pl.cgu.AddFunc(spec)
@@ -369,7 +362,11 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	fnIdx := len(pl.cgu.Funcs) - 1
 
 	if fn.IsDecl() {
-		pl.synthesizeArchSIMDDecl(lirFn, fn, lsig)
+		if pl.isGoJSSPImport(fn) {
+			pl.synthesizeGoJSImportBridge(lirFn, fn, lsig)
+		} else {
+			pl.synthesizeArchSIMDDecl(lirFn, fn, lsig)
+		}
 		return fnIdx, nil, nil
 	}
 	lirFn.Reserve(fn.NumBlocks(), fn.NumValues()*2+8, fn.NumValues()*3+16)

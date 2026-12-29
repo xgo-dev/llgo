@@ -212,6 +212,11 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
 	// preserving DWARF; LinkWithPlan strips the "name" section post-link when
 	// Strip && PreserveDebug is requested (e.g. -ldflags="-s -w=false").
 	plan.stripWasmNames = cfg.Strip && cfg.PreserveDebug
+	plan.exportWasmMem = cfg.BuildMode == BuildModeExe && !isWasm64(cfg.Target) &&
+		strings.EqualFold(cfg.Target.GOOS, "js") &&
+		!strings.EqualFold(strings.TrimSpace(cfg.Target.WasmProvider), "emscripten") &&
+		!slices.Contains(cfg.Target.BuildTags, "llgo.wasm.emscripten") &&
+		!slices.Contains(cfg.Target.BuildTags, "llgo.wasm.emscripten.memory64")
 	return plan
 }
 
@@ -522,6 +527,108 @@ func stripWasmNameSectionFile(path string) error {
 	}
 	if err := os.WriteFile(path, strippedBytes, mode); err != nil {
 		return fmt.Errorf("linker: write name-stripped wasm output: %w", err)
+	}
+	return nil
+}
+
+// ensureWasmMemExport adds a "mem" alias export pointing to linear memory 0
+// alongside wasm-ld's default "memory" export so standard Go wasm_exec.js
+// (which accesses instance.exports.mem) works seamlessly without breaking
+// hosts expecting instance.exports.memory.
+func ensureWasmMemExport(raw []byte) ([]byte, bool, error) {
+	if len(raw) < len(wasmBinaryHeader) || !bytes.Equal(raw[:len(wasmBinaryHeader)], wasmBinaryHeader) {
+		return nil, false, errors.New("linker: invalid WebAssembly binary header")
+	}
+	out := make([]byte, 0, len(raw)+16)
+	out = append(out, raw[:len(wasmBinaryHeader)]...)
+	pos := len(wasmBinaryHeader)
+	patched := false
+	for pos < len(raw) {
+		secStart := pos
+		secID := raw[pos]
+		pos++
+		secLen, n := binary.Uvarint(raw[pos:])
+		if n <= 0 || secLen > uint64(len(raw)-pos-n) {
+			return nil, false, fmt.Errorf("linker: invalid WebAssembly section length at offset %d", secStart)
+		}
+		pos += n
+		payloadStart := pos
+		secEnd := pos + int(secLen)
+		pos = secEnd
+
+		if secID == 7 && !patched {
+			payload := raw[payloadStart:secEnd]
+			count, cn := binary.Uvarint(payload)
+			if cn <= 0 {
+				return nil, false, errors.New("linker: invalid WebAssembly export count")
+			}
+			off := cn
+			hasMemAlias := false
+			hasMemory0 := false
+			for range count {
+				nameLen, nn := binary.Uvarint(payload[off:])
+				if nn <= 0 || nameLen > uint64(len(payload)-off-nn) {
+					return nil, false, errors.New("linker: invalid WebAssembly export name")
+				}
+				off += nn
+				name := string(payload[off : off+int(nameLen)])
+				off += int(nameLen)
+				if off >= len(payload) {
+					return nil, false, errors.New("linker: truncated WebAssembly export kind")
+				}
+				kind := payload[off]
+				off++
+				idx, in := binary.Uvarint(payload[off:])
+				if in <= 0 {
+					return nil, false, errors.New("linker: invalid WebAssembly export index")
+				}
+				off += in
+				if name == "mem" {
+					hasMemAlias = true
+				}
+				if name == "memory" && kind == 0x02 && idx == 0 {
+					hasMemory0 = true
+				}
+			}
+			if hasMemory0 && !hasMemAlias {
+				var newPayload []byte
+				newPayload = binary.AppendUvarint(newPayload, count+1)
+				newPayload = append(newPayload, payload[cn:]...)
+				newPayload = append(newPayload, 3, 'm', 'e', 'm', 0x02, 0x00)
+				out = append(out, secID)
+				out = binary.AppendUvarint(out, uint64(len(newPayload)))
+				out = append(out, newPayload...)
+				patched = true
+				continue
+			}
+		}
+		out = append(out, raw[secStart:secEnd]...)
+	}
+	if !patched {
+		return raw, false, nil
+	}
+	return out, true, nil
+}
+
+func ensureWasmMemExportFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("linker: read wasm output for mem export: %w", err)
+	}
+	patchedBytes, changed, err := ensureWasmMemExport(raw)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	info, err := os.Stat(path)
+	mode := os.FileMode(0o644)
+	if err == nil {
+		mode = info.Mode().Perm()
+	}
+	if err := os.WriteFile(path, patchedBytes, mode); err != nil {
+		return fmt.Errorf("linker: write mem-exported wasm output: %w", err)
 	}
 	return nil
 }

@@ -143,6 +143,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// and noinline guards whenever their target can reach recover().
 	mayRecover := computePkgMayRecover(pkg)
 	reflectOpts := buildReflectDataOptions(pkg, facts, opts, tm, mayRecover)
+	reflectOpts.FuncRelocSigs = wasmReflectFuncSigs(opts.Target)
 	if err := reflectdata.Lower(pkg, cgu, reflectOpts); err != nil {
 		return nil, fmt.Errorf("lower reflectdata: %w", err)
 	}
@@ -297,7 +298,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 	}
 	if opts.Target != nil && opts.Target.IsWasm() {
-		finalizeWasmCGU(cgu, pkg, facts, pl)
+		finalizeWasmCGU(cgu, pkg, facts, pl, reflectOpts.FuncRelocSigs)
 	}
 	if opts.DebugInfo {
 		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target, LineTablesOnly: opts.LineTablesOnly}); err != nil {

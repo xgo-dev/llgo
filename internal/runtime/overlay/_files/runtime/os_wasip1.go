@@ -12,6 +12,22 @@ type wasiIOVec struct {
 }
 
 //go:noescape
+//go:wasmimport wasi_snapshot_preview1 args_sizes_get
+func wasiArgsSizesGet(argc, argvBufLen *uint32) uint32
+
+//go:noescape
+//go:wasmimport wasi_snapshot_preview1 args_get
+func wasiArgsGet(argv *uint32, argvBuf *byte) uint32
+
+//go:noescape
+//go:wasmimport wasi_snapshot_preview1 environ_sizes_get
+func wasiEnvironSizesGet(count, bufLen *uint32) uint32
+
+//go:noescape
+//go:wasmimport wasi_snapshot_preview1 environ_get
+func wasiEnvironGet(environ *uint32, environBuf *byte) uint32
+
+//go:noescape
 //go:wasmimport wasi_snapshot_preview1 fd_write
 func wasiFDWrite(fd uint32, iovs unsafe.Pointer, iovsLen uint32, nwritten *uint32) uint32
 
@@ -23,6 +39,10 @@ func wasiClockTimeGet(id uint32, precision uint64, outTime *uint64) uint32
 //go:wasmimport wasi_snapshot_preview1 random_get
 func wasiRandomGet(buf unsafe.Pointer, bufLen uint32) uint32
 
+//go:noescape
+//go:wasmimport wasi_snapshot_preview1 poll_oneoff
+func wasiPollOneoff(in, out unsafe.Pointer, nsubscriptions uint32, nevents *uint32) uint32
+
 //go:wasmimport wasi_snapshot_preview1 proc_exit
 func wasiProcExit(code uint32)
 
@@ -30,6 +50,103 @@ func wasiProcExit(code uint32)
 func wasiSchedYield() uint32
 
 const wasiPageSize = 65536
+
+var (
+	wasiArgsEnvInited bool
+	wasiArgs          []string
+	wasiEnvs          []string
+)
+
+func wasiCopyCString(p, bufBase, bufEnd uintptr) string {
+	if p < bufBase || p >= bufEnd {
+		return ""
+	}
+	cur := p
+	for cur < bufEnd && *(*byte)(unsafe.Pointer(cur)) != 0 {
+		cur++
+	}
+	n := cur - p
+	if n == 0 {
+		return ""
+	}
+	dst := gcAllocNoScan(n)
+	memmove(dst, unsafe.Pointer(p), n)
+	return unsafe.String((*byte)(dst), int(n))
+}
+
+func wasiFallbackArgs() []string {
+	raw := rtAllocZeroed(unsafe.Sizeof(""))
+	s := unsafe.Slice((*string)(raw), 1)
+	s[0] = "wasm"
+	return s
+}
+
+func wasiInitArgsEnv() {
+	if wasiArgsEnvInited {
+		return
+	}
+	wasiArgsEnvInited = true
+
+	var argc, argvBufLen uint32
+	if wasiArgsSizesGet(&argc, &argvBufLen) == 0 && argc > 0 {
+		argvRaw := rtAllocZeroed(uintptr(argc) * 4)
+		var bufPtr *byte
+		var bufBase, bufEnd uintptr
+		if argvBufLen > 0 {
+			p := gcAllocNoScan(uintptr(argvBufLen))
+			bufPtr = (*byte)(p)
+			bufBase = uintptr(p)
+			bufEnd = bufBase + uintptr(argvBufLen)
+		}
+		if wasiArgsGet((*uint32)(argvRaw), bufPtr) == 0 {
+			argsRaw := rtAllocZeroed(uintptr(argc) * unsafe.Sizeof(""))
+			args := unsafe.Slice((*string)(argsRaw), int(argc))
+			ptrs := unsafe.Slice((*uint32)(argvRaw), int(argc))
+			for i := 0; i < int(argc); i++ {
+				args[i] = wasiCopyCString(uintptr(ptrs[i]), bufBase, bufEnd)
+			}
+			wasiArgs = args
+		}
+	}
+	if len(wasiArgs) == 0 {
+		wasiArgs = wasiFallbackArgs()
+	}
+
+	var envCount, envBufLen uint32
+	if wasiEnvironSizesGet(&envCount, &envBufLen) == 0 && envCount > 0 {
+		envRaw := rtAllocZeroed(uintptr(envCount) * 4)
+		var bufPtr *byte
+		var bufBase, bufEnd uintptr
+		if envBufLen > 0 {
+			p := gcAllocNoScan(uintptr(envBufLen))
+			bufPtr = (*byte)(p)
+			bufBase = uintptr(p)
+			bufEnd = bufBase + uintptr(envBufLen)
+		}
+		if wasiEnvironGet((*uint32)(envRaw), bufPtr) == 0 {
+			envsRaw := rtAllocZeroed(uintptr(envCount) * unsafe.Sizeof(""))
+			envs := unsafe.Slice((*string)(envsRaw), int(envCount))
+			ptrs := unsafe.Slice((*uint32)(envRaw), int(envCount))
+			for i := 0; i < int(envCount); i++ {
+				envs[i] = wasiCopyCString(uintptr(ptrs[i]), bufBase, bufEnd)
+			}
+			wasiEnvs = envs
+		}
+	}
+}
+
+func osWasmArgs() []string {
+	wasiInitArgsEnv()
+	return wasiArgs
+}
+
+func osWasmEnvs() []string {
+	wasiInitArgsEnv()
+	return wasiEnvs
+}
+
+//go:nosplit
+func osOnWasmMemoryGrow() {}
 
 //go:nosplit
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
@@ -79,7 +196,18 @@ func osGetRandom(dst *byte, n uintptr) {
 }
 
 //go:nosplit
-func osSleepNs(ns int64) { _ = ns }
+func osSleepNs(ns int64) {
+	if ns <= 0 {
+		return
+	}
+	var sub [6]uint64
+	sub[2] = 1          // clock_id = CLOCKID_MONOTONIC
+	sub[3] = uint64(ns) // relative timeout in ns
+	sub[4] = 1000       // precision = 1us
+	var out [4]uint64
+	var nevents uint32
+	wasiPollOneoff(unsafe.Pointer(&sub[0]), unsafe.Pointer(&out[0]), 1, &nevents)
+}
 
 //go:nosplit
 func osYield() { wasiSchedYield() }
