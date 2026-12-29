@@ -99,17 +99,14 @@ func rtPollTryClaimDirect(mp *mState, gp *g) bool {
 	if gp == nil {
 		return false
 	}
-	if gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+	if gp.usesDirectPark() || gp.isCoro {
 		return false
 	}
 	if mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtNeedWorkerMs) != 0 {
 		return false
 	}
 	if rtMultiM == 0 {
-		if gp.isMain && gp.parkState == gParkNone {
-			return false
-		}
-		if gp.status == gDead || gp.status == gRunnable || gp.status == gRunning {
+		if gp.parkState == gParkNone {
 			return false
 		}
 		if gp.hasFlag(gFlagNeedWorkerM) {
@@ -148,7 +145,7 @@ func rtPollTryClaimDirect(mp *mState, gp *g) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtPollMarkForGlob(gp *g) bool {
-	if gp == nil || gp.lockedCount > 0 || (gp.isMain && rtAtomicLoadRelaxed32(&gp.isMainCoro) == 0) {
+	if gp == nil || gp.usesDirectPark() || gp.isCoro {
 		return false
 	}
 	for {
@@ -302,19 +299,35 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 		} else {
 			rtWakeP()
 		}
-		if rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 {
-			rtWakeExtPoller()
+		if ext := rtAtomicLoadSeq64(&rtExtWaiters); ext != 0 {
+			if uint32(ext>>32) > 0 || (uint32(ext) > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
+				rtWakeExtPoller()
+			}
+		}
+	} else if firstG != nil {
+		if exitingMain {
+			rtNetpollReleaseOwner(true)
+		} else {
+			// Clear rtNetpollOwner + Dekker fence BEFORE inspecting foreign
+			// waiters so a concurrent rtWakeExtPoller cannot break the old
+			// owner and miss handoff.
+			rtAtomicStore32(&rtNetpollOwner, 0)
+			rtAtomicFence()
+			if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 {
+				if uint32(ext>>32) > 0 || (uint32(ext) > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
+					rtWakeExtPoller()
+				}
+			}
 		}
 	} else {
 		handoff := exitingMain ||
-			(firstG != nil && rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0) ||
-			(firstG == nil && (rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() ||
-				(rtIdleWorkerCount() == 0 && rtAnyStealableWork())))
+			rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() ||
+			(rtIdleWorkerCount() == 0 && rtAnyStealableWork())
 		rtNetpollReleaseOwner(handoff)
 	}
 	gcSTWCheck()
 	if firstG != nil && mp.p == nil {
-		if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
+		if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
 			rtAttachP(mp, gotP)
 		} else {
 			globRunqPush(firstG)
@@ -325,11 +338,11 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 	clearFlushed := false
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 && (firstG == nil || delayNs == rtNetpollZeroOwned) {
 		if mp.p == nil {
-			if gotP := rtAcquireIdleP((*pState)(mp.oldP)); gotP != nil {
+			if gotP := rtAcquireIdlePForWorker((*pState)(mp.oldP)); gotP != nil {
 				rtAttachP(mp, gotP)
 			}
 		}
-		if mp.p != nil || rtAtomicLoadRelaxed32(&rtExtTimerWaiters) > 0 || rtAtomicLoadRelaxed32(&rtExtPollWaiters) > 0 {
+		if mp.p != nil || rtAtomicLoadRelaxed64(&rtExtWaiters) != 0 {
 			if rtTimersPoll(osNanotime()) > 0 {
 				clearFlushed = true
 			}

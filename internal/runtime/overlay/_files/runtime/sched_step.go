@@ -404,6 +404,7 @@ func rtStepG(gp *g) {
 	var prevEHPanic, prevEHSlot unsafe.Pointer
 	var prevWrapFence uint64
 	var prevSavedGC *shadowFrame
+	var prevLockedThread int32
 	if prevG != nil {
 		prevEHPanic, prevEHSlot = ehSaveAndClear()
 		prevWrapFence = ehWrapSaveFence(mp)
@@ -411,6 +412,8 @@ func rtStepG(gp *g) {
 		// any GC cycle triggered while gp runs still scans prevG's full stack.
 		prevSavedGC = (*g)(prevG).gcFrame
 		(*g)(prevG).gcFrame = prevGC
+		prevLockedThread = mp.lockedThread
+		mp.lockedThread = int32(gp.lockedCount)
 	} else {
 		_, _ = ehSaveAndClear()
 		ehWrapReset(mp)
@@ -529,6 +532,7 @@ func rtStepG(gp *g) {
 	}
 	mp.activeLoop = prevActive
 	if prevG != nil {
+		mp.lockedThread = prevLockedThread
 		(*g)(prevG).gcFrame = prevSavedGC
 		t.curG, t.gcFrame, t.closureCtx = prevG, prevGC, prevClosureCtx
 		ehWrapRestoreFence(mp, prevWrapFence)
@@ -572,6 +576,9 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 		} else {
 			rtStepG(gp)
 		}
+		return true
+	}
+	if done != nil && rtAtomicLoadSeq32(done) != 0 {
 		return true
 	}
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
@@ -636,6 +643,9 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 			osYield()
 		}
 	} else if delayNs > 0 {
+		if done != nil && rtAtomicLoadSeq32(done) != 0 {
+			return true
+		}
 		osSleepNs(delayNs)
 	}
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
@@ -689,23 +699,29 @@ func rtScheduleStepOnce(mp *mState) bool {
 	if pp != nil && rtAtomicLoadRelaxed32(&rtPYieldTickets) != 0 && rtTryYieldPForWaiter(mp) {
 		pp = nil
 	}
+	borrowed := false
 	if pp == nil {
-		if got := rtAcquireIdleP((*pState)(mp.oldP)); got != nil {
+		if got := rtAcquireIdlePUncontended((*pState)(mp.oldP)); got != nil {
 			rtAttachP(mp, got)
 			pp = got
+			borrowed = true
 		}
 	}
 	if pp == nil {
 		rtEnsurePForGo(mp)
 		return false
 	}
+	ran := false
 	if gp := rtFindRunnableWorker(mp, true, false); gp != nil {
-		if rtStepOrDeferMain(mp, gp) {
-			return true
-		}
+		ran = rtStepOrDeferMain(mp, gp)
 	}
-	rtEnsurePForGo(mp)
-	return false
+	if borrowed && mp.id < 0 && mp.locks == 0 {
+		rtReleasePIdle(mp)
+	}
+	if !ran {
+		rtEnsurePForGo(mp)
+	}
+	return ran
 }
 
 //go:nosplit

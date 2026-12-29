@@ -4,21 +4,12 @@ package runtime
 
 import "unsafe"
 
-// External C thread attachment, pooled external-M recycling, nested callback
-// reentry state stacks, STW safepoint coordination, and outermost C-boundary
-// uncaught-panic containment.
-//
-// All package globals are prefixed with `gcExt` so Stage 6's isGCTrackedGlobal
-// excludes unmanaged osAllocPages metadata from automatic scanning; instead,
-// gcScanExtThreadRoots explicitly scans all live callback frames and active
-// external goroutine roots during STW mark.
+// External C thread attachment, pooled M recycling, callback reentry stacks,
+// STW coordination, and panic containment (gcExt* globals are unmanaged).
 
 const cbFrameInlineCap = 16
 
-// cbSavedFrame captures the caller's scheduler, GC shadow-stack, and EH state
-// across one C-to-Go callback frame so nested Go->C->Go->C->Go reentry on both
-// Go worker threads and external C threads restores exact state on normal
-// return and exceptional unwind.
+// cbSavedFrame captures scheduler, shadow-stack, and EH state across one C->Go callback.
 type cbSavedFrame struct {
 	cState      int32
 	activeLoop  bool
@@ -42,15 +33,14 @@ type rtCBStack struct {
 	heapNode bool
 }
 
-// gcExtThreadNode bundles an external OS thread's unmanaged mState, dedicated
-// non-suspendable g, and inline callback reentry stack into a single page-aligned
-// unmanaged allocation that is recycled across short-lived C threads via
-// pthread_key_create (Darwin/Linux) or FlsAlloc (Windows amd64).
+// gcExtThreadNode bundles an external thread's unmanaged mState, extG, and
+// callback stack into one page-aligned allocation recycled via pthread/FLS dtor.
 type gcExtThreadNode struct {
 	m        mState
 	extG     g
 	cbStack  rtCBStack
 	cbActive bool
+	tlsGate  uint32 // atomic: 0=detached, 1=active, 2=pinned by rtPreemptSetSTW
 	freeNext *gcExtThreadNode
 }
 
@@ -227,12 +217,9 @@ func gcExtEnableMultiM() {
 	rtSysmonEnsureStarted()
 }
 
-// rtAttachForeignM binds an OS thread not created by the Go runtime (e.g. a
-// C pthread invoking an exported Go callback) to a pooled or freshly allocated
-// unmanaged external mState + g, enables multi-M synchronization atomically
-// with single-M GC, arms the OS thread-exit destructor BEFORE publishing mp.tls
-// or registering a new M into rtAllM (failing closed if arming fails), and
-// enters STW participation cleanly so exiting threads recycle their M.
+// rtAttachForeignM binds an external OS thread to a pooled or freshly allocated
+// unmanaged mState + g, arms the OS thread-exit destructor before publishing
+// mp.tls or registering into rtAllM, and joins STW participation cleanly.
 //
 //go:noinline
 //go:nosplit
@@ -300,7 +287,8 @@ func rtAttachForeignM() *mState {
 			osExit(2)
 		}
 		node.extG.goid = rtNextGoid(nil)
-		node.extG.isMain = true
+		node.extG.role = gRoleForeignExt
+		rtAtomicStoreRelaxed32(&node.extG.execKind, gExecDirectThread)
 		node.extG.m = mp
 		node.extG.status = gIdle
 		gTLS.m = mp
@@ -333,17 +321,45 @@ func rtAttachForeignM() *mState {
 	gTLS.p = nil
 	gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
 	gTLS.preemptFlag = 0
-	mp.tls = &gTLS
+	rtExtPublishTLS(mp)
 	rtExtCallbackBegin(mp)
 	return mp
 }
 
-// rtExtCallbackBegin and rtExtCallbackEnd track attached live external C
-// threads (mp.id < 0) in rtRunnableExtCallbacks from rtAttachForeignM until
-// rtExtThreadDestructor (minus threads parked on a Go wait via
-// rtLockedWorkerTryCommit) so persistent pthreads never trigger false deadlock
-// during C intervals between callbacks, while thread exit notifies main.
-//
+//go:nosplit
+func rtExtPublishTLS(mp *mState) {
+	rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)), unsafe.Pointer(&gTLS))
+	if mp.extNode != nil {
+		rtAtomicStoreSeq32(&(*gcExtThreadNode)(mp.extNode).tlsGate, 1)
+	} else {
+		rtAtomicFence()
+	}
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+		rtAtomicOrBit32(&gTLS.preemptFlag, rtPreemptBitSTW)
+	}
+}
+
+//go:nosplit
+func rtExtClearTLS(mp *mState) {
+	if mp.extNode != nil {
+		node := (*gcExtThreadNode)(mp.extNode)
+		for {
+			st := rtAtomicLoad32(&node.tlsGate)
+			if st == 0 {
+				break
+			}
+			if st == 2 {
+				rtProcPause()
+				continue
+			}
+			if rtAtomicCas32(&node.tlsGate, 1, 0) {
+				break
+			}
+		}
+	}
+	rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)), nil)
+}
+
 //go:nosplit
 func rtExtCallbackBegin(mp *mState) {
 	if mp == nil || mp.id >= 0 || mp.extNode == nil {
@@ -369,12 +385,6 @@ func rtExtCallbackEnd(mp *mState) {
 	}
 }
 
-// cgocallbackEnter is the pure-Go entry guard for C-to-Go //export functions
-// (expectInC == 0) and $ctram C callback trampolines (expectInC != 0).
-// Marked //go:nosplit so AttachRuntimeInlineHooks never strips lazy external
-// thread attachment. On Go threads (mp.id >= 0), entering a $ctram trampoline
-// while m.cState == mCStateGo fails fast (outer C call wrongly //llgo:nonblocking).
-//
 //go:nosplit
 func cgocallbackEnter(expectInC int32) int32 {
 	mp := gTLS.m
@@ -405,10 +415,12 @@ func cgocallbackEnter(expectInC int32) int32 {
 
 	hasOuterCB := mp.cbStack != nil && (*rtCBStack)(mp.cbStack).depth > 0
 	restoreState := mCStateGo
+	republishTLS := false
 	if prev != mCStateGo {
 		if prev != mCStateInC && mp.id < 0 && !hasOuterCB {
 			rtExitIdleM(mp)
 			restoreState = mCStateIdle
+			republishTLS = true
 		} else {
 			exitsyscall()
 			restoreState = mCStateInC
@@ -422,6 +434,10 @@ func cgocallbackEnter(expectInC int32) int32 {
 		if gTLS.curG == nil {
 			gTLS.curG = unsafe.Pointer(&node.extG)
 		}
+	}
+	if republishTLS {
+		rtAtomicStoreRelaxed32(&gTLS.preemptFlag, 0)
+		rtExtPublishTLS(mp)
 	}
 
 	prevPanic, prevSlot := ehSaveAndClear()
@@ -463,11 +479,12 @@ func rtExtCallbackCleanupBeforeIdle(mp *mState) {
 		rtFlushMCFrameCache(mp)
 	}
 	mp.activePanic = nil
+	if mp.id < 0 {
+		rtPreemptClearM(mp)
+		rtExtClearTLS(mp)
+	}
 }
 
-// cgocallbackExit restores per-M scheduler, shadow-stack, EH, and CState
-// invariants on normal return from a C-to-Go callback.
-//
 //go:nosplit
 func cgocallbackExit(saved int32) {
 	mp := gTLS.m
@@ -505,12 +522,6 @@ func cgocallbackExit(saved int32) {
 	}
 }
 
-// cgocallbackUnwind clears any pending suspend frame, restores the outer
-// callback frame, anchors unwinding Go exception payloads for STW GC, and
-// aborts cleanly if an uncaught Go panic attempts to escape past the outermost
-// external C-to-Go callback boundary (while letting foreign C++ exceptions
-// continue unwinding cleanly to their C++ catch handler).
-//
 //go:nosplit
 func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 	gTLS.suspFrame = nil
@@ -581,11 +592,8 @@ func gcExtDrainMCaches(mp *mState) {
 	}
 }
 
-// rtExtThreadDestructor is the OS thread-exit destructor invoked by
-// pthread_key_create (Darwin/Linux) or FlsAlloc (Windows amd64) when an
-// attached external C thread exits. Synchronizes cleanly with STW GC, detaches
-// the dying thread's TLS pointer before returning to mCStateIdle, flushes all
-// per-M caches, and recycles the external thread node into gcExtMFreeHead.
+// rtExtThreadDestructor is the OS thread-exit destructor for attached external
+// C threads: synchronizes with STW GC, drains caches, and recycles the node.
 //
 //go:noinline
 //go:nosplit
@@ -599,8 +607,6 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	}
 	node := (*gcExtThreadNode)(mp.extNode)
 
-	// Bind gTLS.m before rtExitIdleM so any gcSTWPark parks mp, not gMainM,
-	// and synchronize with any active STW before detaching mp.tls.
 	gTLS.m = mp
 	gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
 	rtExitIdleM(mp)
@@ -608,6 +614,8 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	if pp := rtClearMP(mp); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
 	}
+	rtPWaitFinish(mp, true)
+	rtPWaitEndWorkerHandoff(mp)
 	rtLockedWorkerLeave(&node.extG)
 	gcExtDrainMCaches(mp)
 	cbStackReset(&node.cbStack)
@@ -618,22 +626,13 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	mp.ehPanic, mp.ehSlot, mp.activePanic = nil, nil, nil
 	mp.cbUnwindRoot, mp.mainWaitRoot, mp.pendingUnwindEx = nil, nil, nil
 	mp.completedRetSize = 0
-	mp.stackLo = 0
-	mp.stackHi = 0
-	mp.tlabCharged = 0
-	mp.tls = nil
+	mp.stackLo, mp.stackHi, mp.tlabCharged = 0, 0, 0
+	rtExtClearTLS(mp)
 
-	// Transition mp.cState back to mCStateIdle (and clear gTLS.curG), drop
-	// this thread's live external-callback count, and release node to pool.
 	cgocallbackExit(mCStateIdle)
 	rtExtCallbackEnd(mp)
-	gTLS.m = nil
-	gTLS.gcFrame = nil
-	gTLS.suspFrame = nil
-	gTLS.closureCtx = nil
-	gTLS.p = nil
-	gTLS.mcache = nil
-	gTLS.preemptFlag = 0
+	gTLS.m, gTLS.gcFrame, gTLS.suspFrame, gTLS.closureCtx = nil, nil, nil, nil
+	gTLS.p, gTLS.mcache, gTLS.preemptFlag = nil, nil, 0
 
 	rtAtomicXadd64(&gcExtThreadDetaches, 1)
 	gcExtMLock.lock()

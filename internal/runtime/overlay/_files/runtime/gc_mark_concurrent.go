@@ -45,18 +45,14 @@ var (
 	gcConcTotalSTW2Ns uint64
 )
 
-// gcCanRunConcurrentMark reports whether the active target and runtime mode
-// support short-STW concurrent tri-color marking. Bare-metal, Wasm, single-M,
-// and GOMAXPROCS=1 workloads stay on the zero-overhead synchronous STW path.
+// gcCanRunConcurrentMark reports whether concurrent tri-color marking is supported.
 //
 //go:nosplit
 func gcCanRunConcurrentMark() bool {
 	return gcIsNativeOS() && osSupportsThreads() && rtAtomicLoadSeq32(&rtMultiM) != 0 && rtNumProcs() > 1
 }
 
-// gcHasPendingMarkWork reports whether concurrent marking has pending global
-// grey work or awaits STW2 mark termination (checked by rtWorkerLoop before
-// parking an idle P).
+// gcHasPendingMarkWork reports whether concurrent marking has pending work.
 //
 //go:nosplit
 func gcHasPendingMarkWork() bool {
@@ -66,8 +62,7 @@ func gcHasPendingMarkWork() bool {
 	return rtAtomicLoadRelaxed32(&gcWorkFullCnt) != 0 || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0
 }
 
-// gcConcPrepareBeforeSTW1 pre-allocates initial workbuf and per-M write-barrier
-// slabs strictly outside STW so STW1 executes zero OS page allocations.
+// gcConcPrepareBeforeSTW1 pre-allocates workbuf and WB slabs outside STW.
 //
 //go:noinline
 //go:nosplit
@@ -77,8 +72,7 @@ func gcConcPrepareBeforeSTW1() {
 	gcWBEnsureAllMsPrealloc()
 }
 
-// gcConcComputeAssistRatio computes fixed-point (scale 256) mutator assist scan
-// work per allocated byte using shift-only arithmetic (zero integer division).
+// gcConcComputeAssistRatio computes fixed-point (scale 256) mutator assist ratio.
 //
 //go:nosplit
 func gcConcComputeAssistRatio() uint64 {
@@ -103,9 +97,7 @@ func gcConcComputeAssistRatio() uint64 {
 	return 192
 }
 
-// gcConcSetupMarkSTW performs the brief STW1 setup inside an active STW world
-// stop (TLABs already flushed and gcPoolCleanup already invoked by caller).
-// Returns detached extra STW mark chunks to free outside STW1.
+// gcConcSetupMarkSTW performs STW1 setup and returns detached extra mark chunks.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -134,8 +126,6 @@ func gcConcSetupMarkSTW(self *mState, stw1Start int64, forced bool) *gcMarkChunk
 		}
 	}
 
-	// Seed direct roots only (do NOT drain the heap graph inside STW1).
-	// Demand-tagged stack objects are drained and cleared before mutators resume.
 	gcScanAllRoots()
 	gcDrainStackObjects()
 	gcStackObjReset()
@@ -167,7 +157,7 @@ func gcConcSetupMarkSTW(self *mState, stw1Start int64, forced bool) *gcMarkChunk
 	return extraMarks
 }
 
-// gcWakeMarkWorkers wakes idle worker Ms to execute concurrent marking.
+// gcWakeMarkWorkers wakes idle workers for concurrent marking.
 //
 //go:noinline
 //go:nosplit
@@ -339,8 +329,7 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 
 // --- Background Mark Workers (invoked from rtWorkerLoop) ---
 
-// gcWorkerRunDedicatedMark executes a bounded dedicated mark slice on curP
-// keeping background marking within ~25% of GOMAXPROCS.
+// gcWorkerRunDedicatedMark executes a bounded dedicated mark slice on curP.
 //
 //go:noinline
 //go:nosplit
@@ -363,7 +352,6 @@ func gcWorkerRunDedicatedMark(mp *mState, curP *pState, done *uint32) bool {
 	if cur >= target || !rtAtomicCas32(&gcConcBgWorkers, cur, cur+1) {
 		return false
 	}
-
 	hasMutators := (curP != nil && !pRunqEmpty(curP)) || rtAtomicLoadRelaxed32(&rtSched.globLen) != 0
 	var maxObjs uint32
 	var deadline int64
@@ -393,8 +381,7 @@ func gcWorkerRunDedicatedMark(mp *mState, curP *pState, done *uint32) bool {
 	return true
 }
 
-// gcWorkerRunIdleMark utilizes an otherwise-idle P to accelerate concurrent
-// marking, yielding immediately if any user goroutine becomes runnable.
+// gcWorkerRunIdleMark utilizes an idle P to accelerate concurrent marking.
 //
 //go:noinline
 //go:nosplit
@@ -433,8 +420,7 @@ func gcWorkerRunIdleMark(mp *mState, curP *pState, done *uint32) bool {
 
 // --- Proportional Mutator Mark Assist ---
 
-// gcAccountAssist charges allocation bytes to mp.gcAssistDebt during concurrent
-// marking and runs a bounded assist scan once debt reaches gcAssistMinWork.
+// gcAccountAssist charges allocBytes to mp.gcAssistDebt during concurrent mark.
 //
 //go:nosplit
 func gcAccountAssist(mp *mState, allocBytes uintptr) {
@@ -467,7 +453,7 @@ func gcMutatorAssist(mp *mState) {
 		gcSTWCheck()
 		st := rtAtomicLoadSeq32(&gcConcState)
 		if st == gcConcMarkTerm {
-			osYield()
+			gcConcYield(mp)
 			continue
 		}
 		if st != gcConcMarking {
@@ -501,7 +487,7 @@ func gcMutatorAssist(mp *mState) {
 				mp.gcAssistDebt = 0
 				return
 			}
-			osYield()
+			gcConcYield(mp)
 			continue
 		}
 		target := rtAtomicLoad64(&gcNextTarget)
@@ -517,7 +503,7 @@ func gcMutatorAssist(mp *mState) {
 			}
 			if rtAtomicLoad64(&gcLiveBytes)+mp.localLiveBytes >= hardGoal {
 				if scanned == 0 {
-					osYield()
+					gcConcYield(mp)
 				}
 				continue
 			}
@@ -531,6 +517,18 @@ func gcMutatorAssist(mp *mState) {
 
 // --- STW2 Mark Termination & Concurrent Cycle Wait ---
 
+// gcConcYield yields mp's P to waiting Ms when a P yield ticket is posted,
+// preventing AB-BA starvation between concurrent GC waiters and rtEnsurePForGo.
+//
+//go:nosplit
+func gcConcYield(mp *mState) {
+	if mp != nil && mp.id >= 0 && mp.locks == 0 && rtTryYieldPForWaiter(mp) {
+		rtEnsurePForGo(mp)
+		return
+	}
+	osYield()
+}
+
 // gcConcWaitSTWWindow yields mutators while another M holds STW1/STW2 setup.
 //
 //go:nosplit
@@ -541,7 +539,7 @@ func gcConcWaitSTWWindow() {
 		if st != gcConcSetup && st != gcConcMarkTerm {
 			return
 		}
-		osYield()
+		gcConcYield(gTLS.m)
 	}
 }
 
@@ -587,7 +585,7 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			gcSTWPark()
 		} else {
-			osYield()
+			gcConcYield(self)
 		}
 	}
 
@@ -644,8 +642,7 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 		markWall = uint64(stw2End - gcConcCycleStartNs)
 		rtAtomicStore64(&gcConcLastMarkNs, markWall)
 	}
-	// Record CPU-equivalent GC time (STW1 + STW2 + background CPU fraction) in
-	// the anti-thrashing CPU limiter.
+	// Record CPU-equivalent GC time (STW1 + STW2 + background CPU fraction).
 	stw1Dur := rtAtomicLoad64(&gcConcLastSTW1Ns)
 	bgCPU := markWall >> 2
 	if rtNumProcs() <= 2 {
@@ -670,8 +667,7 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	self.activePanic = prevPanic
 	rtAtomicStoreSeq32(&gcInProgress, 0)
 
-	// Return detached OS pages outside STW so automatic GC cycles can start
-	// immediately while explicit runtime.GC() waits on gcScavengeInFlight.
+	// Return detached OS pages outside STW so automatic GCs proceed immediately.
 	if oldIdxBuf != nil && oldIdxBytes > 0 {
 		osFreePages(oldIdxBuf, oldIdxBytes)
 	}
@@ -684,8 +680,7 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	gcScheduleFinalizers()
 }
 
-// gcConcPostSTW1 frees detached STW1 chunks, triggers STW2 or wakes workers,
-// and waits if invoked from explicit runtime.GC().
+// gcConcPostSTW1 frees STW1 chunks, triggers STW2 or wakes workers, and waits if explicit.
 //
 //go:nosplit
 func gcConcPostSTW1(self *mState, extraMarks *gcMarkChunk, cycleSeq uint32, fromExplicit bool) {
@@ -700,8 +695,7 @@ func gcConcPostSTW1(self *mState, extraMarks *gcMarkChunk, cycleSeq uint32, from
 	}
 }
 
-// gcDriveAndWaitConcurrentCycle drives an active concurrent mark cycle until
-// gcConcCycleSeq advances past startSeq and unlocked OS page release completes.
+// gcDriveAndWaitConcurrentCycle drives an active concurrent mark cycle to completion.
 //
 //go:noinline
 //go:nosplit
@@ -730,15 +724,15 @@ func gcDriveAndWaitConcurrentCycle(self *mState, startSeq uint32) {
 				if rtAtomicLoadSeq32(&gcConcWorkersActive) == 0 && rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 {
 					gcConcTryMarkTerm(self)
 				} else {
-					osYield()
+					gcConcYield(self)
 				}
 			}
 			continue
 		}
-		osYield()
+		gcConcYield(self)
 	}
 	for rtAtomicLoadSeq32(&gcScavengeInFlight) != 0 {
 		gcSTWCheck()
-		osYield()
+		gcConcYield(self)
 	}
 }

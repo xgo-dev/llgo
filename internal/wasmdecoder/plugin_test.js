@@ -32,7 +32,7 @@ function moduleBytes({marker = true, id = [1, 2, 3, 4], pointerSize = 4} = {}) {
   if (marker) {
     result.push(...custom('llgo.debugger', [
       0x4c, 0x4c, 0x47, 0x4f, 0x44, 0x42, 0x47, 0,
-      1, 1, 3, 1, 0, pointerSize, 1, 0,
+      1, 1, 4, 1, 0, pointerSize, 1, 0,
     ]));
   }
   result.push(...custom('build_id', [...uleb(id.length), ...id]));
@@ -43,7 +43,7 @@ function fixtureIndex(pointerSize = 4) {
   return {
     contract: 'llgo.browser.debug', version: 1, build_id: '01020304', artifact: 'embedded',
     record: {
-      record_version: 1, schema_version: 1, runtime_layout_version: 3,
+      record_version: 1, schema_version: 1, runtime_layout_version: 4,
       llgo_abi_version: 1, pointer_size: pointerSize, byte_order: 1,
     },
     sources: [{id: 'source', path: '/src/main.go', url: '/__llgo/source/source', local: true}],
@@ -334,7 +334,7 @@ test('LLGo language extension rejects stale browser indexes', async () => {
 for (const width of [4, 8]) {
   for (const structPrefix of ['', 'struct ']) {
     test(`v3 runtime layouts (SwissMap, rtChan, abi.Type, ITab, DirectIface) width=${width} prefix=${JSON.stringify(structPrefix)}`, async () => {
-      const layout = debuggerSchema.runtime_layouts['3'];
+      const layout = debuggerSchema.runtime_layouts['4'];
       const rtOffs = width === 8 ? layout.runtime_type.offsets_64 : layout.runtime_type.offsets_32;
       const ifaceOffs = width === 8 ? layout.interface.offsets_64 : layout.interface.offsets_32;
       const mapOffs = width === 8 ? layout.map.offsets_64 : layout.map.offsets_32;
@@ -584,7 +584,7 @@ for (const width of [4, 8]) {
 
 for (const width of [4, 8]) {
   test(`v3 interface type lookup uses UncommonType.PkgPath and preserves pointer identity (${width} bytes)`, async () => {
-    const layout = debuggerSchema.runtime_layouts['3'];
+    const layout = debuggerSchema.runtime_layouts['4'];
     const rtOffs = width === 8 ? layout.runtime_type.offsets_64 : layout.runtime_type.offsets_32;
     const baseSize = rtOffs.size;
     const types = [
