@@ -255,19 +255,7 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 		gcHeapLock.unlock()
 		return sp
 	}
-	gcHeapLock.unlock()
-
-	// Cold miss: map fresh OS pages strictly outside gcHeapLock.
-	raw := osAllocPages(spanBytes)
-	if raw == nil {
-		rtOOM()
-	}
-	var dirty uint8
-	if !gcIsNativeOS() {
-		dirty = 1
-	}
-
-	gcHeapLock.lock()
+	raw, excessPtr, excessBytes, dirty := gcCarveSmallSpanPagesLocked(spanBytes)
 	sp = gcAllocSpanHdrUnlockedRefill()
 	inMark := rtAtomicLoad32(&gcPhase) == gcPhaseMark
 	var oldIdxBuf unsafe.Pointer
@@ -290,6 +278,9 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 	gcOSHeapBytes += uint64(spanBytes)
 	gcHeapLock.unlock()
 
+	if excessPtr != nil {
+		osFreePages(excessPtr, excessBytes)
+	}
 	if oldIdxBuf != nil {
 		osFreePages(oldIdxBuf, oldIdxBytes)
 	}
@@ -649,8 +640,16 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 		return
 	}
 	elemSize := sp.elemSize
-	curSlot := uint16((uintptr(cur) - sp.start) / elemSize)
-	endSlot := uint16((uintptr(end) - sp.start) / elemSize)
+	cls := sp.class
+	var curSlot, endSlot uint16
+	if cls < gcNumSizeClasses {
+		mul := uint64(gcClassDivMul[cls])
+		curSlot = uint16((uint64(uintptr(cur)-sp.start) * mul) >> 32)
+		endSlot = uint16((uint64(uintptr(end)-sp.start) * mul) >> 32)
+	} else {
+		curSlot = uint16((uintptr(cur) - sp.start) / elemSize)
+		endSlot = uint16((uintptr(end) - sp.start) / elemSize)
+	}
 	if endSlot <= curSlot {
 		mp.tlab[bin][0] = nil
 		mp.tlab[bin][1] = nil

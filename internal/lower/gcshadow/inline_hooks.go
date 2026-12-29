@@ -13,6 +13,9 @@ import (
 // InlineHookOptions configures target-dependent inline runtime hooks.
 type InlineHookOptions struct {
 	UseNativeTLS bool // Emit TLSInitialExec on external runtime.gTLS decl.
+	OptimizeSize bool // -Os/-Oz: outline non-loop write barriers while keeping loop WBs inlined.
+	MinSize      bool // -Oz: outline all write barriers.
+	SkipVerify   bool // Skip redundant cgu.Verify+ComputeHash when caller verifies immediately after.
 }
 
 // AttachRuntimeInlineHooks attaches alwaysinline LIR fast-path bodies onto a
@@ -70,7 +73,7 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 				invoked[b.Control(0)] = true
 			}
 		}
-		skipAllWB := skipInlineWBForFunc(fn)
+		skipAllWB := opts.MinSize || skipInlineWBForFunc(fn)
 		var fnWBCalls []*lir.Value
 		var fnWBBlks []ssa.BlockID
 		for bi := range fn.NumBlocks() {
@@ -99,7 +102,7 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		}
 		if len(fnWBCalls) > 0 {
 			var loopBlks []bool
-			if len(fnWBCalls) >= 12 && fn.NumBlocks() >= 16 && shouldOutlineHighWBNonLoopFunc(fn) {
+			if opts.OptimizeSize || (len(fnWBCalls) >= 12 && fn.NumBlocks() >= 16 && shouldOutlineHighWBNonLoopFunc(fn)) {
 				loopBlks = computeLIRLoopBlocks(fn)
 			}
 			for i, v := range fnWBCalls {
@@ -396,10 +399,12 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		}
 	}
 
-	if err := cgu.Verify(); err != nil {
-		return fmt.Errorf("gcshadow: AttachRuntimeInlineHooks verify failed: %w", err)
+	if !opts.SkipVerify {
+		if err := cgu.Verify(); err != nil {
+			return fmt.Errorf("gcshadow: AttachRuntimeInlineHooks verify failed: %w", err)
+		}
+		cgu.Hash = cgu.ComputeHash()
 	}
-	cgu.Hash = cgu.ComputeHash()
 	return nil
 }
 

@@ -30,6 +30,9 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 		if !heapAlloc && len(x.Elts) == 0 {
 			return fl.emitZeroValue(litTID)
 		}
+		if v, ok := fl.tryLowerStaticStructOrArrayLit(x, litGoT, litTID, heapAlloc); ok {
+			return v
+		}
 		type fieldInit struct {
 			path []int
 			tid  TypeID
@@ -84,6 +87,9 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 			fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, x.Pos(), ptr)
 		}
 		for _, fi := range inits {
+			if fl.isLiteralZeroVal(fi.val) {
+				continue
+			}
 			curPtr := ptr
 			curT := fl.b.pkg.Type(litTID)
 			for _, step := range fi.path {
@@ -108,6 +114,9 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 	case *gotypes.Array:
 		if !heapAlloc && len(x.Elts) == 0 {
 			return fl.emitZeroValue(litTID)
+		}
+		if v, ok := fl.tryLowerStaticStructOrArrayLit(x, litGoT, litTID, heapAlloc); ok {
+			return v
 		}
 		elemGoT := fl.substType(u.Elem())
 		elemTID := fl.b.types.lower(elemGoT)
@@ -139,6 +148,9 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 			fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, x.Pos(), ptr)
 		}
 		for _, ai := range inits {
+			if fl.isLiteralZeroVal(ai.val) {
+				continue
+			}
 			idxV := fl.emitConstInt(intTID, ai.idx)
 			ePtr := fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{ptr, idxV}, pos: ai.pos, slotID: -1})
 			fl.emitStore(ePtr, ai.val, ai.pos)
@@ -174,6 +186,9 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 			}
 		}
 
+		if v, ok := fl.tryLowerStaticSliceLit(x, litTID, elemGoT, elemTID, elemPtrTID, indices, valExprs, maxLen, heapAlloc); ok {
+			return v
+		}
 		lenV := fl.emitConstInt(intTID, maxLen)
 		res, _ := fl.emitMemTuple(OpSliceMake, 0, 0, litTID, 0, []TypeID{litTID}, x.Pos(), lenV, lenV)
 		slVal := res[0]
@@ -181,6 +196,9 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 			basePtr := fl.emit(irVal{op: OpSlicePtr, typeID: elemPtrTID, args: []int{slVal}, pos: x.Pos(), slotID: -1})
 			for i, valExpr := range valExprs {
 				val := fl.lowerExprAs(valExpr, elemGoT)
+				if fl.isLiteralZeroVal(val) {
+					continue
+				}
 				idxV := fl.emitConstInt(intTID, indices[i])
 				ePtr := fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{basePtr, idxV}, pos: valExpr.Pos(), slotID: -1})
 				fl.emitStore(ePtr, val, valExpr.Pos())
@@ -194,11 +212,14 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 		return slVal
 
 	case *gotypes.Map:
+		keyGoT := fl.substType(u.Key())
+		valGoT := fl.substType(u.Elem())
+		if v, ok := fl.tryLowerStaticMapLit(x, litGoT, keyGoT, valGoT, litTID, heapAlloc); ok {
+			return v
+		}
 		hintV := fl.emitConstInt(intTID, int64(len(x.Elts)))
 		res, _ := fl.emitMemTuple(OpMapMake, 0, 0, litTID, 0, []TypeID{litTID}, x.Pos(), hintV)
 		mVal := res[0]
-		keyGoT := fl.substType(u.Key())
-		valGoT := fl.substType(u.Elem())
 		for _, elt := range x.Elts {
 			kv, ok := elt.(*ast.KeyValueExpr)
 			if !ok {

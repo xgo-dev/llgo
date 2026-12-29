@@ -177,11 +177,16 @@ expected_needs = set(jobs.keys()) - {"ci-gate"}
 assert gate_needs == expected_needs, f"ci-gate needs={sorted(gate_needs)} want={sorted(expected_needs)}"
 print(f"PASS [ci-gate]: needs={sorted(gate_needs)}")
 
-macos_if = str(jobs.get("macos", {}).get("if", ""))
-assert "github.event.pull_request.draft" in macos_if and "github.event_name != 'pull_request'" in macos_if, (
-    f"macos.if must skip Draft PRs while running on ready PRs and pushes: {macos_if!r}"
+macos_jobs = [k for k, v in jobs.items() if "macos" in str(v.get("runs-on", "")).lower()]
+assert macos_jobs == ["macos"], f"ci.yml must use exactly one macos job to avoid runner queue starvation, got {macos_jobs}"
+mj_if = str(jobs.get("macos", {}).get("if", ""))
+assert "github.event.pull_request.draft" in mj_if and "github.event_name != 'pull_request'" in mj_if, (
+    f"macos.if must skip Draft PRs while running on ready PRs and pushes: {mj_if!r}"
 )
-print(f"PASS [macos.if]: {macos_if}")
+assert int(jobs.get("macos", {}).get("timeout-minutes", 0)) >= 45, (
+    f"macos timeout-minutes must be >= 45 for combined packages + curated gate, got {jobs.get('macos', {}).get('timeout-minutes')!r}"
+)
+print(f"PASS [macos.if]: {mj_if} (single macOS job, timeout={jobs['macos']['timeout-minutes']}m)")
 
 assert "formal-models" not in jobs, "formal-models job must be folded into linux (no duplicate runner)"
 linux_run = "\n".join(str(s.get("run", "")) for s in jobs["linux"]["steps"])
@@ -265,64 +270,73 @@ gate_cases = [
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
-        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
+        "MACOS_RESULT": "skipped",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
     }),
     ("draft_pr_macos_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "failure", "WINDOWS_RESULT": "success",
-        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
+        "MACOS_RESULT": "failure",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
     }),
     ("draft_pr_linux_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "failure", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
-        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
+        "MACOS_RESULT": "skipped",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
     }),
     ("draft_pr_windows_gate_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
-        "WINDOWS_GATE_RESULT": "failure", "LEAN4_RESULT": "success",
+        "MACOS_RESULT": "skipped",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "failure",
+        "LEAN4_RESULT": "success",
     }),
     ("ready_pr_macos_skipped_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
-        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
+        "MACOS_RESULT": "skipped",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
     }),
     ("ready_pr_all_success_pass", 0, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success", "WINDOWS_RESULT": "success",
-        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
+        "MACOS_RESULT": "success",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
     }),
     ("push_dev_macos_skipped_fail", 1, {
         "EVENT_NAME": "push", "PR_DRAFT": "",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "success",
-        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
+        "MACOS_RESULT": "skipped",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
     }),
     ("push_dev_all_success_pass", 0, {
         "EVENT_NAME": "push", "PR_DRAFT": "",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
         "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success", "WINDOWS_RESULT": "success",
-        "WINDOWS_GATE_RESULT": "success", "LEAN4_RESULT": "success",
+        "MACOS_RESULT": "success",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
     }),
     ("doc_only_pr_all_skipped_pass", 0, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "false",
         "LINUX_RESULT": "skipped", "LINUX_GATE_RESULT": "skipped",
-        "MACOS_RESULT": "skipped", "WINDOWS_RESULT": "skipped",
-        "WINDOWS_GATE_RESULT": "skipped", "LEAN4_RESULT": "skipped",
+        "MACOS_RESULT": "skipped",
+        "WINDOWS_RESULT": "skipped", "WINDOWS_GATE_RESULT": "skipped",
+        "LEAN4_RESULT": "skipped",
     }),
 ]
 for name, want_rc, env_overrides in gate_cases:
@@ -457,13 +471,23 @@ def check_std_sharding(mode, shards, goos, expected_excluded):
     )
     if mode == "windows":
         assert "./windows" in assigned_set, "windows mode must include ./windows"
-        assert "./std/runtime/pprof" not in assigned_set, "windows mode must exclude ./std/runtime/pprof"
     else:
-        assert "./std/runtime/pprof" in assigned_set, "unix mode must include ./std/runtime/pprof"
+        assert "./std/runtime/abicall" in assigned_set, "unix mode must include ./std/runtime/abicall"
+    assert "./std/runtime/pprof" in assigned_set, f"{mode} mode must include ./std/runtime/pprof"
     print(f"PASS [compat std sharding {mode}]: {shards} shards, {len(actual_std)} std pkgs + {len(assigned_set) - len(actual_std)} non-std pkgs, zero dupes/drops")
 
-check_std_sharding("unix", 4, "linux", {"./std/runtime/abicall"})
-check_std_sharding("windows", 3, "windows", {"./std/runtime/abicall", "./std/runtime/pprof"})
+check_std_sharding("unix", 4, "linux", set())
+check_std_sharding("windows", 3, "windows", set())
+
+# Verify native CGO_ENABLED=1 and CGO_ENABLED=0 `go list` under test/ never fail on non-cgo .c files.
+for cgo_val in ("1", "0"):
+    for list_args in (["go", "list", "./go/..."], ["go", "list", "-tags", "llgo", "./go/..."]):
+        env = os.environ.copy()
+        env["GOWORK"] = "off"
+        env["CGO_ENABLED"] = cgo_val
+        p = subprocess.run(list_args, cwd=os.path.join(root, "test"), env=env, capture_output=True, text=True)
+        assert p.returncode == 0, f"{list_args} (CGO_ENABLED={cgo_val}) failed: {p.stderr}"
+print("PASS [test/ go list cgo hygiene]: CGO_ENABLED=1 and CGO_ENABLED=0 clean")
 
 # Verify release.yml structure, prepare metadata classification, and idempotent GitHub Release publishing.
 release_path = os.path.join(root, ".github/workflows/release.yml")

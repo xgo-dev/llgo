@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/internal/cover"
+	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/pgo"
@@ -68,6 +70,114 @@ func (d *Driver) parseNodeGoFiles(node *packages.GraphNode, spec *target.Spec, o
 		res.files = append(res.files, pf)
 	}
 	return res, nil
+}
+
+func toLinkerOptLevel(lvl build.OptLevel) string {
+	switch lvl {
+	case build.OptO0:
+		return "O0"
+	case build.OptO1:
+		return "O1"
+	case build.OptO2:
+		return "O2"
+	case build.OptO3:
+		return "O3"
+	case build.OptOs:
+		return "Os"
+	case build.OptOz:
+		return "Oz"
+	default:
+		return ""
+	}
+}
+
+// pkgReleaseTracker reference-counts live GoIR package consumers during Stage
+// 4-6 codegen so each package's frozen *goir.Package is released as soon as
+// both its own midend and every importing midend finish, reusing prep.transDepsByPkg.
+type pkgReleaseTracker struct {
+	prep       *preparedBuild
+	remaining  map[string]*atomic.Int32
+	hasRuntime bool
+}
+
+func newPkgReleaseTracker(prep *preparedBuild) *pkgReleaseTracker {
+	if prep == nil || len(prep.reachableOrder) == 0 {
+		return nil
+	}
+	rem := make(map[string]*atomic.Int32, len(prep.reachableOrder))
+	for _, p := range prep.reachableOrder {
+		c := &atomic.Int32{}
+		c.Store(1) // Package's own midend action.
+		rem[p] = c
+	}
+	hasRuntime := rem["runtime"] != nil
+	for _, p := range prep.reachableOrder {
+		sawRT := p == "runtime"
+		for _, dep := range prep.transDepsByPkg[p] {
+			if dep == p {
+				continue
+			}
+			if c := rem[dep]; c != nil {
+				c.Add(1)
+				if dep == "runtime" {
+					sawRT = true
+				}
+			}
+		}
+		if hasRuntime && !sawRT {
+			rem["runtime"].Add(1)
+		}
+	}
+	return &pkgReleaseTracker{prep: prep, remaining: rem, hasRuntime: hasRuntime}
+}
+
+func (t *pkgReleaseTracker) done(pkgPath string) {
+	if t == nil {
+		return
+	}
+	releaseIfZero := func(p string) {
+		if c := t.remaining[p]; c != nil && c.Add(-1) == 0 {
+			if l2 := t.prep.l2ByPkg[p]; l2 != nil {
+				l2.releasePkg()
+			}
+		}
+	}
+	releaseIfZero(pkgPath)
+	sawRT := pkgPath == "runtime"
+	for _, dep := range t.prep.transDepsByPkg[pkgPath] {
+		if dep == pkgPath {
+			continue
+		}
+		releaseIfZero(dep)
+		if dep == "runtime" {
+			sawRT = true
+		}
+	}
+	if t.hasRuntime && !sawRT {
+		releaseIfZero("runtime")
+	}
+}
+
+func releaseAllL2Pkgs(prep *preparedBuild) {
+	if prep == nil {
+		return
+	}
+	for _, l2 := range prep.l2ByPkg {
+		l2.releasePkg()
+	}
+}
+
+func releasePreparedForLink(prep *preparedBuild) {
+	if prep == nil {
+		return
+	}
+	releaseAllL2Pkgs(prep)
+	prep.l2ByPkg = nil
+	prep.facts = nil
+	prep.nodeByPkg = nil
+	prep.transDepsByPkg = nil
+	prep.effectiveOverlay = nil
+	prep.pkgOverrides = nil
 }
 
 func validateBuildConfig(cfg build.Config) error {
@@ -284,6 +394,13 @@ func resolveBuildPGO(cfg build.Config, entryNode *packages.GraphNode) (*pgo.Prof
 	return prof, digest, nil
 }
 
+func effectiveAutoPGOOptLevel(cfg build.Config, spec *target.Spec, pgoProf *pgo.Profile) build.OptLevel {
+	if cfg.OptLevelAutoPGO && pgoProf != nil && spec != nil && !spec.IsBareMetal() && !spec.IsWasm() && cfg.OptLevel == build.OptOs {
+		return build.OptO2
+	}
+	return cfg.OptLevel
+}
+
 func bindBuildPGO(spec *target.Spec, prof *pgo.Profile) (*target.Spec, func()) {
 	if spec == nil || prof == nil {
 		return spec, func() {}
@@ -483,4 +600,18 @@ func instrumentBuildGraphForCover(
 		}
 	}
 	return nil
+}
+
+// ResolveDefaultCRTMode resolves the executable CRT mode default for spec via linker.ResolveCRTMode.
+func ResolveDefaultCRTMode(spec *target.Spec, sdkPath string) string {
+	if spec == nil {
+		return linker.CRTAuto.String()
+	}
+	if sdkPath = strings.TrimSpace(sdkPath); sdkPath == "" && spec.IsWasm() {
+		sdkPath = strings.TrimSpace(os.Getenv("SYSROOT"))
+	}
+	if m, err := linker.ResolveCRTMode(linker.Config{Target: spec, Tools: &toolchain.NativeToolchain{SDKPath: sdkPath}, BuildMode: linker.BuildModeExe}); err == nil {
+		return m.String()
+	}
+	return linker.CRTAuto.String()
 }

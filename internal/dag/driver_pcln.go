@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
@@ -225,6 +226,10 @@ func linkAndFinalizeArtifact(
 				return false, ref.Size, nil
 			}
 		}
+	}
+
+	if linkCfg.LTOMode != linker.LTOOff {
+		runtime.GC()
 	}
 
 	if !isExternal {

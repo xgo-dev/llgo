@@ -23,6 +23,7 @@ const (
 	rtCallersKindCoroStop = uint64(3)
 	rtCallersFlagMain     = uint64(1) << 50
 	rtCallersFlagWorker   = uint64(1) << 51
+	rtCallersFlagClamp    = uint64(1) << 52
 )
 
 // Lock-free direct-mapped 1-word cache mapping a canonical 48-bit return PC to
@@ -75,6 +76,7 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 	// Single-entry stack-local cache collapses repeated identical return PCs
 	// in deep recursive stacks to one register comparison per frame.
 	var lastRetPC uintptr
+	var lastEmitPC uintptr
 	var lastKind uint8 // 0=empty, 1=single-emit, 2=skip, 3=expanded-virt
 	var lastMain bool
 	var lastWorker bool
@@ -104,7 +106,7 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 				if remSkip > 0 {
 					remSkip--
 				} else {
-					pc[written] = retPC
+					pc[written] = lastEmitPC
 					written++
 					if written >= len(pc) {
 						return written, true
@@ -155,11 +157,16 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 					lastMain = isMain
 					lastWorker = isWorker
 					if k == rtCallersKindEmit {
+						emitPC := retPC
+						if (ent&rtCallersFlagClamp) != 0 && emitPC > 1 {
+							emitPC--
+						}
 						lastKind = 1
+						lastEmitPC = emitPC
 						if remSkip > 0 {
 							remSkip--
 						} else {
-							pc[written] = retPC
+							pc[written] = emitPC
 							written++
 							if written >= len(pc) {
 								return written, true
@@ -204,21 +211,37 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 					if isWorker {
 						cflags |= rtCallersFlagWorker
 					}
+					// Mirror callers.go trailing-noreturn-call clamp so FuncForPC(pc)
+					// and CallersFrames(pcs) (pc-1) both resolve inside pe.
+					outPC := retPC
+					if pe.fnSize >= 2 && outPC >= pe.fnAddr+uintptr(pe.fnSize) {
+						outPC = pe.fnAddr + uintptr(pe.fnSize) - 1
+					}
+					canCacheEmit := canCache
+					emitFlags := cflags
+					if outPC != retPC {
+						if outPC == retPC-1 {
+							emitFlags |= rtCallersFlagClamp
+						} else {
+							canCacheEmit = false
+						}
+					}
 
 					// Fast path: compact v2 PCLN entry with no inlined calls (hdr & 4 == 0).
 					if pe.flags&pclnFlagCompact != 0 && pe.payload != nil && (*(*byte)(pe.payload)&4) == 0 {
 						lastRetPC = retPC
+						lastEmitPC = outPC
 						lastMain = isMain
 						lastWorker = isWorker
 						if pe.flags&pclnFlagSkip == 0 {
 							lastKind = 1
-							if canCache {
-								rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindEmit<<rtCallersKindShift)|cflags)
+							if canCacheEmit {
+								rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindEmit<<rtCallersKindShift)|emitFlags)
 							}
 							if remSkip > 0 {
 								remSkip--
 							} else {
-								pc[written] = retPC
+								pc[written] = outPC
 								written++
 								if written >= len(pc) {
 									return written, true
@@ -242,6 +265,7 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 					} else {
 						nLog := rtPCLNExpandAt(pe, queryPC, &logical)
 						lastRetPC = retPC
+						lastEmitPC = outPC
 						lastMain = isMain
 						lastWorker = isWorker
 						if nLog > 1 {
@@ -280,13 +304,13 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 							}
 							if pe.flags&pclnFlagSkip == 0 && !rtIsSkipLogicalFunc(name) {
 								lastKind = 1
-								if canCache {
-									rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindEmit<<rtCallersKindShift)|cflags)
+								if canCacheEmit {
+									rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindEmit<<rtCallersKindShift)|emitFlags)
 								}
 								if remSkip > 0 {
 									remSkip--
 								} else {
-									pc[written] = retPC
+									pc[written] = outPC
 									written++
 									if written >= len(pc) {
 										return written, true

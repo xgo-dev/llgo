@@ -484,9 +484,7 @@ func Callers(skip int, pc []uintptr) int {
 		}
 	}
 	mp := gTLS.m
-	var smallPCs [rtSmallUnwindFrames]uintptr
-	var smallEntries [rtSmallUnwindFrames]uintptr
-	var smallFPs [rtSmallUnwindFrames]uintptr
+	var smallPCs, smallEntries, smallFPs [rtSmallUnwindFrames]uintptr
 	var logical [rtMaxInlineDepth]rtLogicalFrame
 
 	// Always probe the stack-allocated [rtSmallUnwindFrames] buffer first so
@@ -515,8 +513,7 @@ func Callers(skip int, pc []uintptr) int {
 			if rawN == 0 {
 				return 0
 			}
-			physPCs = smallPCs[:rawN]
-			physEntries = smallEntries[:rawN]
+			physPCs, physEntries = smallPCs[:rawN], smallEntries[:rawN]
 			if wantFPs {
 				physFPs = smallFPs[:rawN]
 			}
@@ -536,8 +533,7 @@ func Callers(skip int, pc []uintptr) int {
 				}
 			}
 		} else {
-			bigPCs := make([]uintptr, capN)
-			bigEntries := make([]uintptr, capN)
+			bigPCs, bigEntries := make([]uintptr, capN), make([]uintptr, capN)
 			var bigFPs []uintptr
 			var fpPtr *uintptr
 			if wantFPs {
@@ -548,25 +544,19 @@ func Callers(skip int, pc []uintptr) int {
 			if rawN == 0 {
 				return 0
 			}
-			physPCs = bigPCs[:rawN]
-			physEntries = bigEntries[:rawN]
+			physPCs, physEntries = bigPCs[:rawN], bigEntries[:rawN]
 			if wantFPs {
 				physFPs = bigFPs[:rawN]
 			}
 			if activePanic && rawN == capN && capN < rtMaxUnwindFrames {
-				capN *= 4
-				if capN > rtMaxUnwindFrames {
-					capN = rtMaxUnwindFrames
-				}
+				capN = min(capN*4, rtMaxUnwindFrames)
 				continue
 			}
 		}
 		if activePanic {
 			if len(physFPs) > 0 {
 				kept := ehFilterSingleBodyPCs(mp, &physPCs[0], &physEntries[0], &physFPs[0], len(physPCs))
-				physPCs = physPCs[:kept]
-				physEntries = physEntries[:kept]
-				physFPs = physFPs[:kept]
+				physPCs, physEntries, physFPs = physPCs[:kept], physEntries[:kept], physFPs[:kept]
 			}
 			physPCs, physEntries = rtSplicePanicStack(physPCs, physEntries, physFPs)
 			physFPs = nil
@@ -623,12 +613,23 @@ func Callers(skip int, pc []uintptr) int {
 							}
 							continue
 						}
+						// When a trailing noreturn call ends right at pe.fnAddr+pe.fnSize,
+						// clamp retPC by 1 byte so FuncForPC(pc) and CallersFrames(pcs)
+						// (pc-1, inside the >=2-byte call instruction) both resolve here.
+						outPC := retPC
+						if pe.fnSize >= 2 && outPC >= pe.fnAddr+uintptr(pe.fnSize) {
+							outPC = pe.fnAddr + uintptr(pe.fnSize) - 1
+						}
 						if remSkip == 0 && nLog == 1 {
-							rtStorePCFileLine(queryPC, pe.fnAddr, logical[0].file, logical[0].line)
-							if !rtAppendCallerPC(pc, &remSkip, &written, retPC, 0) {
+							cachePC := outPC
+							if cachePC > 1 {
+								cachePC--
+							}
+							rtStorePCFileLine(cachePC, pe.fnAddr, logical[0].file, logical[0].line)
+							if !rtAppendCallerPC(pc, &remSkip, &written, outPC, 0) {
 								return written
 							}
-						} else if !rtAppendCallerPC(pc, &remSkip, &written, retPC, pe.fnAddr) {
+						} else if !rtAppendCallerPC(pc, &remSkip, &written, outPC, pe.fnAddr) {
 							return written
 						}
 					}

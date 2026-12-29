@@ -278,3 +278,83 @@ func TestUsesMemProfileReachabilityAndConservatism(t *testing.T) {
 		}
 	})
 }
+
+func TestUsesNumCgoCallReachabilityAndSliceHash(t *testing.T) {
+	salt := sha256.Sum256([]byte("numcgocall-test-salt"))
+	opts := PlanOptions{EntryID: "main", BuildConfigSalt: salt, KeepAllSafeStd: []string{"fmt"}}
+	rtSum := &goir.RawSummary{
+		PkgPath: "runtime",
+		Funcs: []goir.FuncSummary{
+			{Sym: "runtime.NumCgoCall", IsRoot: true},
+		},
+		Reach: &goir.ReachSummary{InitPure: true},
+	}
+	stdDep := &goir.RawSummary{
+		PkgPath: "fmt",
+		Funcs:   []goir.FuncSummary{{Sym: "fmt.Println"}},
+		Reach:   &goir.ReachSummary{Imports: []string{"runtime"}, InitPure: true},
+	}
+	userDep := &goir.RawSummary{
+		PkgPath: "example.com/cdep",
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/cdep.Call"}},
+		Reach:   &goir.ReachSummary{Imports: []string{"runtime"}, InitPure: true},
+	}
+	mainPlain := &goir.RawSummary{
+		PkgPath: "main",
+		Funcs:   []goir.FuncSummary{{Sym: "main.main", IsRoot: true, DirectCalls: []string{"fmt.Println", "example.com/cdep.Call"}}},
+		Reach:   &goir.ReachSummary{Imports: []string{"fmt", "example.com/cdep", "runtime"}},
+	}
+	mainCount := &goir.RawSummary{
+		PkgPath: "main",
+		Funcs:   []goir.FuncSummary{{Sym: "main.main", IsRoot: true, DirectCalls: []string{"fmt.Println", "example.com/cdep.Call", "runtime.NumCgoCall"}}},
+		Reach:   &goir.ReachSummary{Imports: []string{"fmt", "example.com/cdep", "runtime"}},
+	}
+
+	fPlain := Analyze([]*goir.RawSummary{rtSum, stdDep, userDep, mainPlain}, opts)
+	fCount := Analyze([]*goir.RawSummary{rtSum, stdDep, userDep, mainCount}, opts)
+	if fPlain.UsesNumCgoCall() {
+		t.Fatal("plain program must have UsesNumCgoCall() == false")
+	}
+	if !fCount.UsesNumCgoCall() {
+		t.Fatal("program calling runtime.NumCgoCall must have UsesNumCgoCall() == true")
+	}
+
+	// Binary round-trip must preserve UsesNumCgoCall on both false and true.
+	for _, tc := range []struct {
+		name  string
+		facts *ProgramFacts
+		want  bool
+	}{
+		{"plain", fPlain, false},
+		{"count", fCount, true},
+	} {
+		bin, err := tc.facts.MarshalBinary()
+		if err != nil {
+			t.Fatalf("%s MarshalBinary: %v", tc.name, err)
+		}
+		dec, err := UnmarshalProgramFacts(bin)
+		if err != nil {
+			t.Fatalf("%s UnmarshalProgramFacts: %v", tc.name, err)
+		}
+		if dec.UsesNumCgoCall() != tc.want {
+			t.Fatalf("%s decoded UsesNumCgoCall = %v, want %v", tc.name, dec.UsesNumCgoCall(), tc.want)
+		}
+	}
+
+	if fPlain.SliceHash("example.com/cdep") == fCount.SliceHash("example.com/cdep") {
+		t.Fatal("non-shared user package SliceHash must flip when UsesNumCgoCall changes")
+	}
+	if !fPlain.IsSharedStdPkg("fmt") || !fCount.IsSharedStdPkg("fmt") {
+		t.Fatalf("expected fmt to be marked shared stdlib in both analyses: plain=%v count=%v",
+			fPlain.IsSharedStdPkg("fmt"), fCount.IsSharedStdPkg("fmt"))
+	}
+	if fPlain.SliceHash("fmt") != fCount.SliceHash("fmt") {
+		t.Fatal("shared stdlib package SliceHash must remain stable when UsesNumCgoCall flips")
+	}
+
+	openOpts := opts
+	openOpts.PluginHostOpenWorld = true
+	if !Analyze([]*goir.RawSummary{rtSum, userDep, mainPlain}, openOpts).UsesNumCgoCall() {
+		t.Fatal("PluginHostOpenWorld must conservatively report UsesNumCgoCall() == true")
+	}
+}

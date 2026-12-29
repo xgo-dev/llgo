@@ -188,6 +188,11 @@ func init() {
 		"runtime.darwinRawCall9",
 	)
 	registerRuntimeGroup(
+		ContractProfile{Suspend: SuspendNonSuspendingIndirect, Inline: InlineNever, MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
+		"runtime.vdsoCallClockGettime",
+		"runtime.vdsoCallGetrandom",
+	)
+	registerRuntimeGroup(
 		ContractProfile{Alloc: AllocMay, Safepoint: SafepointLocal, Panic: PanicMay},
 		"runtime.SetFinalizer",
 	)

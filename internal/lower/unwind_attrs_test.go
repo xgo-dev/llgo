@@ -85,6 +85,19 @@ func TailOdd(n int) bool {
 	}
 	return TailEven(n - 1)
 }
+
+//go:noinline
+func NoInlineDeep(n int) int {
+	if n == 0 {
+		panic("deep")
+	}
+	return 1 + NoInlineDeep(n-1)
+}
+
+//go:noinline
+func NoInlineTailCaller() {
+	NoInlineDeep(0)
+}
 `
 	_, cgu := buildLowerFromGoSrc(t, "example.com/recattrs", src, gc.ProfilePrecise)
 	if err := cgu.Verify(); err != nil {
@@ -107,6 +120,8 @@ func TailOdd(n int) bool {
 		"example.com/recattrs.WithDirectDefer",
 		"example.com/recattrs.WithIndirectDefer",
 		"example.com/recattrs.MethodExprCaller",
+		"example.com/recattrs.NoInlineDeep",
+		"example.com/recattrs.NoInlineTailCaller",
 	} {
 		fn := findFunc(sym)
 		if !fn.Spec.HasAttr(lir.AttrNoInline) {

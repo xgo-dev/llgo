@@ -21,6 +21,9 @@ const DefaultMaxCost int32 = 80
 const (
 	maxInlinesPerCaller     = 64
 	maxCallerValueLimit     = 4096
+	tinyLeafMaxCost         = 20
+	maxTinyLeafInlines      = 256
+	maxTinyLeafCallerValues = 16384
 	loopDepthBonusStep      = 20
 	maxLoopDepthBonus       = 60
 	thinWrapperMaxOps       = 10
@@ -562,9 +565,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				depth := loopDepth[bid]
 				for vi := range b.NumValues() {
 					v := caller.Value(b.ValueID(vi))
-					if inlinedTotal+len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit {
+					if inlinedTotal+len(sites) >= maxTinyLeafInlines || estValues >= maxTinyLeafCallerValues {
 						break
 					}
+					overNormalCap := inlinedTotal+len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit
 					if v.Op() == goir.OpCallIndirect {
 						sym, caps, matched := resolveIndirectClosureCall(caller, v)
 						if !matched {
@@ -574,7 +578,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 						if !ok || crossPkg || isRuntimeHelper {
 							continue
 						}
-						if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
+						if (overNormalCap && (cost > tinyLeafMaxCost || callee.HasLoops() || calleeHasDefer)) ||
+							(calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid))) {
 							continue
 						}
 						if !canInlineSite(caller, v, 1, callee, cost, depth, false, calleeSuppress, false) {
@@ -605,7 +610,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					if !ok {
 						continue
 					}
-					if calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid)) {
+					if (overNormalCap && (cost > tinyLeafMaxCost || callee.HasLoops() || calleeHasDefer)) ||
+						(calleeHasDefer && (callerHasDefer || caller.IsNoSplit() || depth > 0 || blockInCycle(caller, liveBlks, bid))) {
 						continue
 					}
 					if isRuntimeHelper && cost > 25 {

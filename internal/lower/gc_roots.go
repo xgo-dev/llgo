@@ -101,7 +101,8 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 					Sig:     lir.FuncSig{CallConv: lir.CCGo},
 					Linkage: lir.LinkExternal,
 					Vis:     vis,
-					Attr:    lir.AttrNoUnwind,
+					Attr:    lir.AttrNoUnwind | lir.AttrCold,
+					Section: lir.SectionAttr{Kind: 1},
 				})
 				b0 := fn.AddBlock()
 				fn.SetBlock(b0, lir.BlockRet, nil, nil)
@@ -201,6 +202,8 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 			},
 			Linkage: lir.LinkExternal,
 			Vis:     vis,
+			Attr:    lir.AttrNoUnwind | lir.AttrCold,
+			Section: lir.SectionAttr{Kind: 1},
 		})
 		b0 := fn.AddBlock()
 		nodePtr := fn.AddValue(b0, lir.OpSymAddr, tl.ptrT, 0, nodeSym)

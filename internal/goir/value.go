@@ -133,7 +133,11 @@ func (v Value) String() string {
 	return v.id.String()
 }
 
-func isZeroSizedConcreteMakeIface(v Value) bool {
+// IsStaticBoxedConcreteMakeIface reports whether v is a concrete OpMakeIface
+// lowered directly to a read-only static symbol (zero-sized runtime.gcZeroBase
+// or deduplicated immutable constant box in rodata) with zero heap allocation,
+// zero stack box slot, and zero runtime.convT call.
+func IsStaticBoxedConcreteMakeIface(v Value) bool {
 	if !v.Valid() || v.Op() != OpMakeIface {
 		return false
 	}
@@ -141,7 +145,33 @@ func isZeroSizedConcreteMakeIface(v Value) bool {
 	if !ok && v.NumArgs() >= 1 {
 		srcT = v.Arg(0).Type()
 	}
-	return srcT.Valid() && srcT.Kind() != TypeInterface && srcT.Size() == 0
+	if !srcT.Valid() || srcT.Kind() == TypeInterface || IsDirectIface(srcT) {
+		return false
+	}
+	sz := srcT.Size()
+	if sz == 0 {
+		return true
+	}
+	if v.NumArgs() < 1 {
+		return false
+	}
+	arg := v.Arg(0)
+	if !arg.Valid() || arg.Type().Size() != sz {
+		return false
+	}
+	k := srcT.Kind()
+	switch arg.Op() {
+	case OpConstInt:
+		return k >= TypeBool && k <= TypeUintptr && (sz == 1 || sz == 2 || sz == 4 || sz == 8)
+	case OpConstFloat:
+		return (k == TypeFloat32 && sz == 4) || (k == TypeFloat64 && sz == 8)
+	case OpConstString:
+		return k == TypeString && sz == 2*v.fn.pkg.wordSize
+	case OpConstZero, OpConstNil:
+		return sz > 0 && sz <= 64
+	default:
+		return false
+	}
 }
 
 // IsZeroAllocClosure reports whether v is an OpMakeClosure whose captured
@@ -179,9 +209,9 @@ func IsLocalSafepointValue(v Value) bool {
 		OpPreemptCheck, OpCoroAllocFrame, OpCoroSuspend:
 		return true
 	case OpMakeIface:
-		// Zero-sized concrete values (struct{}, [0]T, empty named structs) box
-		// directly to static runtime.gcZeroBase with zero runtime calls.
-		return !isZeroSizedConcreteMakeIface(v)
+		// Zero-sized and compile-time constant concrete values box directly
+		// to static read-only data with zero runtime.convT calls.
+		return !IsStaticBoxedConcreteMakeIface(v)
 	case OpMapLookup:
 		// Read-only fast{str,64,32} SwissMap lookups never allocate, trigger GC,
 		// or execute user code. Generic map lookups (including >128-byte keys or

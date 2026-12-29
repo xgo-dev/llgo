@@ -347,18 +347,6 @@ func rtTypeUncommon(t *rtABIType) *rtABIUncommonType {
 	return (*rtABIUncommonType)(unsafe.Add(unsafe.Pointer(t), base))
 }
 
-func convT(rtti, src unsafe.Pointer) unsafe.Pointer {
-	var sz uintptr
-	if rtti != nil {
-		sz = (*rtABIType)(rtti).size
-	}
-	p := rtAllocZeroed(sz)
-	if sz > 0 && src != nil {
-		memmove(p, src, sz)
-	}
-	return p
-}
-
 //go:nosplit
 func itabType(tab unsafe.Pointer) unsafe.Pointer {
 	if tab == nil {
@@ -394,14 +382,10 @@ var (
 
 //go:nosplit
 func itabCacheSlot(wantInter *rtABIInterfaceType, actual *rtABIType) uintptr {
-	a := uint64(uintptr(unsafe.Pointer(wantInter)) >> 3)
-	b := uint64(uintptr(unsafe.Pointer(actual)) >> 3)
-	h := a*0x9e3779b97f4a7c15 ^ b*0xbf58476d1ce4e5b9
-	h ^= h >> 30
-	h *= 0x94d049bb133111eb
-	h ^= h >> 27
-	h ^= h >> 13
-	return uintptr(h) & (itabCacheSize - 1)
+	a := uintptr(unsafe.Pointer(wantInter)) >> 4
+	b := uintptr(unsafe.Pointer(actual)) >> 4
+	h := a*2654435761 ^ b
+	return (h ^ (h >> 10)) & (itabCacheSize - 1)
 }
 
 //go:nosplit

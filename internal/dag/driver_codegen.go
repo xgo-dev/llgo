@@ -93,7 +93,7 @@ func (d *Driver) lowerPackageToCGU(
 	}
 	if err := coro.LowerInto(work, prep.facts, coro.Options{
 		Mode:         coroMode,
-		OptimizeSize: cfg.OptLevel == build.OptOz && !pkgGC.DisableOpt,
+		OptimizeSize: (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !pkgGC.DisableOpt,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 5 coro %s: %w", pkgPath, err)
 	}
@@ -125,6 +125,8 @@ func (d *Driver) lowerPackageToCGU(
 	lowerOpts.SaturatingFloatToInt = pkgGC.SaturatingFloatToInt
 	lowerOpts.DisableInline = pkgGC.DisableInline
 	lowerOpts.DisableOpt = pkgGC.DisableOpt
+	lowerOpts.OptimizeSize = (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !pkgGC.DisableOpt
+	lowerOpts.MinSize = cfg.OptLevel == build.OptOz && !pkgGC.DisableOpt
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = !pkgOptO0 && !pkgGC.DisableInline && !rtHooksDisabled && pkgPath != "runtime"
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||
@@ -269,6 +271,7 @@ func (d *Driver) buildReachableCodegenActions(
 	}
 	midSem := newPrioritySem(max(workerCap/2, 1))
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
+	relTracker := newPkgReleaseTracker(prep)
 
 	for i, pkgPath := range prep.reachableOrder {
 		idx := i
@@ -373,6 +376,7 @@ func (d *Driver) buildReachableCodegenActions(
 						maybeReclaimGiantPkgMemory(estBytes)
 					}
 				}
+				relTracker.done(pPath)
 
 				if l2.hasAsm {
 					asmSigs, asmGoAsmH, asmSymAliases := l2.asmMetaSnapshot()

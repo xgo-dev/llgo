@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/toolcompile"
+	"github.com/xgo-dev/llgo/target"
 )
 
 func TestGCFlagsParsingAndOptOverride(t *testing.T) {
@@ -41,7 +43,7 @@ func TestGCFlagsParsingAndOptOverride(t *testing.T) {
 	}
 
 	var fl cliFlags
-	fl.optO2 = true
+	fl.opt.set(build.OptO2, true)
 	if got := fl.optLevel(); got != build.OptO2 {
 		t.Fatalf("optLevel = %v, want OptO2", got)
 	}
@@ -67,6 +69,116 @@ func TestGCFlagsParsingAndOptOverride(t *testing.T) {
 	// `llgo test` accepts -gcflags without flag error.
 	if _, _, _, err := parseTestCLIArgs([]string{"-gcflags=all=-N -l", "-c", "."}, t.TempDir(), ioDiscard{}); err != nil {
 		t.Fatalf("parseTestCLIArgs with -gcflags failed: %v", err)
+	}
+}
+
+func TestDefaultOptLevelPolicy(t *testing.T) {
+	nativeSpec := &target.Spec{GOOS: "linux", GOARCH: "amd64"}
+	wasmSpec := &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}
+	bareSpec := &target.Spec{GOOS: "none", GOARCH: "arm", BuildTags: []string{"baremetal"}}
+
+	var def cliFlags
+	if got := def.resolveOptLevel(nativeSpec, ""); got != build.OptOs {
+		t.Fatalf("native default opt = %v, want OptOs", got)
+	}
+	if got := def.resolveOptLevel(wasmSpec, ""); got != build.OptOz {
+		t.Fatalf("wasm default opt = %v, want OptOz", got)
+	}
+	if got := def.resolveOptLevel(bareSpec, ""); got != build.OptOz {
+		t.Fatalf("baremetal default opt = %v, want OptOz", got)
+	}
+
+	ltoFlags := cliFlags{lto: "full"}
+	if got := ltoFlags.resolveOptLevel(nativeSpec, ""); got != build.OptO2 {
+		t.Fatalf("native -lto=full default opt = %v, want OptO2", got)
+	}
+	if got := ltoFlags.resolveOptLevel(wasmSpec, ""); got != build.OptOz {
+		t.Fatalf("wasm -lto=full default opt = %v, want OptOz", got)
+	}
+
+	// -pgo=auto defers the OptOs -> OptO2 upgrade to internal/dag after entry package load.
+	if got := def.resolveOptLevel(nativeSpec, "auto"); got != build.OptOs {
+		t.Fatalf("native -pgo=auto initial CLI opt = %v, want OptOs (upgraded in dag when profile exists)", got)
+	}
+	if got := def.resolveOptLevel(nativeSpec, "explicit.pgo"); got != build.OptO2 {
+		t.Fatalf("native explicit -pgo = %v, want OptO2", got)
+	}
+	if got := def.resolveOptLevel(nativeSpec, "off"); got != build.OptOs {
+		t.Fatalf("native -pgo=off default opt = %v, want OptOs", got)
+	}
+
+	cfgAuto, err := (&cliFlags{pgo: "auto"}).toBuildConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("toBuildConfig(-pgo=auto): %v", err)
+	}
+	if !cfgAuto.OptLevelAutoPGO {
+		t.Fatal("expected OptLevelAutoPGO=true when no explicit -O* flag is set")
+	}
+
+	var explicitO0 cliFlags
+	explicitO0.opt.set(build.OptO0, true)
+	explicitO0.lto = "full"
+	if got := explicitO0.resolveOptLevel(nativeSpec, "explicit.pgo"); got != build.OptO0 {
+		t.Fatalf("explicit -O0 opt = %v, want OptO0", got)
+	}
+	cfgExplicit, err := explicitO0.toBuildConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("toBuildConfig(-O0): %v", err)
+	}
+	if cfgExplicit.OptLevelAutoPGO || cfgExplicit.OptLevel != build.OptO0 {
+		t.Fatalf("explicit -O0 config = (opt=%v, autoPGO=%v), want (OptO0, false)", cfgExplicit.OptLevel, cfgExplicit.OptLevelAutoPGO)
+	}
+
+	// Disabling the active -O* flag clears explicit selection and restores target default.
+	var fl cliFlags
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fl.bind(fs)
+	if err := fs.Parse([]string{"-O2", "-O2=false"}); err != nil {
+		t.Fatalf("Parse(-O2 -O2=false): %v", err)
+	}
+	if fl.hasExplicitOpt() {
+		t.Fatal("expected -O2=false to clear explicit opt selection")
+	}
+	if got := fl.resolveOptLevel(nativeSpec, ""); got != build.OptOs {
+		t.Fatalf("-O2 -O2=false native opt = %v, want OptOs", got)
+	}
+	if got := fl.resolveOptLevel(wasmSpec, ""); got != build.OptOz {
+		t.Fatalf("-O2 -O2=false wasm opt = %v, want OptOz", got)
+	}
+
+	// Disabling the latest flag restores the most recently enabled prior flag (-O1, not -O3).
+	var fl2 cliFlags
+	fs2 := flag.NewFlagSet("test2", flag.ContinueOnError)
+	fl2.bind(fs2)
+	if err := fs2.Parse([]string{"-O3", "-O1", "-O2", "-O2=false"}); err != nil {
+		t.Fatalf("Parse(-O3 -O1 -O2 -O2=false): %v", err)
+	}
+	if got := fl2.resolveOptLevel(nativeSpec, ""); got != build.OptO1 {
+		t.Fatalf("-O3 -O1 -O2 -O2=false opt = %v, want OptO1", got)
+	}
+
+	// Shared optFlagState in wasmpackCLIFlags restores Wasm default (-Oz) on -O2 -O2=false
+	// and preserves selection order on -O3 -O1 -O2 -O2=false.
+	var wfl wasmpackCLIFlags
+	wfs := flag.NewFlagSet("wasmpack", flag.ContinueOnError)
+	wfl.bind(wfs)
+	if err := wfs.Parse([]string{"-O2", "-O2=false"}); err != nil {
+		t.Fatalf("wasmpack Parse(-O2 -O2=false): %v", err)
+	}
+	bfl := cliFlags{opt: wfl.opt}
+	if got := bfl.resolveOptLevel(wasmSpec, ""); got != build.OptOz {
+		t.Fatalf("wasmpack -O2 -O2=false opt = %v, want OptOz", got)
+	}
+
+	var wfl2 wasmpackCLIFlags
+	wfs2 := flag.NewFlagSet("wasmpack2", flag.ContinueOnError)
+	wfl2.bind(wfs2)
+	if err := wfs2.Parse([]string{"-O3", "-O1", "-O2", "-O2=false"}); err != nil {
+		t.Fatalf("wasmpack Parse(-O3 -O1 -O2 -O2=false): %v", err)
+	}
+	bfl2 := cliFlags{opt: wfl2.opt}
+	if got := bfl2.resolveOptLevel(wasmSpec, ""); got != build.OptO1 {
+		t.Fatalf("wasmpack -O3 -O1 -O2 -O2=false opt = %v, want OptO1", got)
 	}
 }
 

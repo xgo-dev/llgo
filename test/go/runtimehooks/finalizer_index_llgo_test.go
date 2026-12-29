@@ -34,14 +34,25 @@ func measureFinInPlaceUpdateOps(n int) time.Duration {
 
 func TestFinalizerHashIndexLLGoInPlaceUpdateAndInteriorBase(t *testing.T) {
 	// 1. Direct in-place SetFinalizer overwrite scaling (O(1) hash lookup + update).
+	// Retry up to 3 samples so a single transient host preemption or GC pause on
+	// a busy CI runner does not flake while genuine O(N^2) regressions still fail.
 	_ = measureFinInPlaceUpdateOps(1024)
-	runtime.GC()
-
-	d10k := measureFinInPlaceUpdateOps(10_000)
-	d40k := measureFinInPlaceUpdateOps(40_000)
-	ratio := float64(d40k) / float64(max(d10k, time.Millisecond))
-	t.Logf("LLGo in-place SetFinalizer update scaling: N=10k %v, N=40k %v, ratio=%.2fx", d10k, d40k, ratio)
-	if d40k > 2*time.Second || d40k > 10*d10k+25*time.Millisecond {
+	var d10k, d40k time.Duration
+	var ratio float64
+	passed := false
+	for attempt := 0; attempt < 3; attempt++ {
+		runtime.GC()
+		d10k = measureFinInPlaceUpdateOps(10_000)
+		runtime.GC()
+		d40k = measureFinInPlaceUpdateOps(40_000)
+		ratio = float64(d40k) / float64(max(d10k, time.Millisecond))
+		t.Logf("LLGo in-place SetFinalizer update scaling (attempt %d): N=10k %v, N=40k %v, ratio=%.2fx", attempt+1, d10k, d40k, ratio)
+		if d40k <= 2*time.Second && d40k <= 10*d10k+25*time.Millisecond {
+			passed = true
+			break
+		}
+	}
+	if !passed {
 		t.Fatalf("non-linear in-place update scaling: N=10k=%v, N=40k=%v (ratio=%.2fx)", d10k, d40k, ratio)
 	}
 
