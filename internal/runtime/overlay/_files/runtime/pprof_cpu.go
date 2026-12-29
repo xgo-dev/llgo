@@ -24,7 +24,7 @@ var (
 	rtProfLostSamples uint32
 
 	rtProfDataBuf [rtProfDataCap]uint64
-	rtProfDataLen int
+	rtProfDataLen uint32
 	rtProfTagsBuf [rtProfTagsCap]unsafe.Pointer
 	rtProfTagsLen int
 
@@ -99,10 +99,11 @@ func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
 		rtAtomicXadd32(&rtProfLostSamples, 1)
 		return
 	}
-	need := 3 + n
-	if rtProfDataLen+need <= rtProfDataCap && rtProfTagsLen < rtProfTagsCap {
+	need := uint32(3 + n)
+	dLen := rtAtomicLoadRelaxed32(&rtProfDataLen)
+	if dLen+need <= rtProfDataCap && rtProfTagsLen < rtProfTagsCap {
 		base := unsafe.Pointer(&rtProfDataBuf[0])
-		off := uintptr(rtProfDataLen)
+		off := uintptr(dLen)
 		*(*uint64)(unsafe.Add(base, off*8)) = uint64(need)
 		*(*uint64)(unsafe.Add(base, (off+1)*8)) = uint64(osNanotime())
 		*(*uint64)(unsafe.Add(base, (off+2)*8)) = 1
@@ -111,9 +112,9 @@ func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
 			pc := *(*uintptr)(unsafe.Add(unsafe.Pointer(pcs), uintptr(i)*ptrSz))
 			*(*uint64)(unsafe.Add(base, (off+3+uintptr(i))*8)) = uint64(pc)
 		}
-		rtProfDataLen += need
 		*(*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&rtProfTagsBuf[0]), uintptr(rtProfTagsLen)*ptrSz)) = tag
 		rtProfTagsLen++
+		rtAtomicStoreSeq32(&rtProfDataLen, dLen+need)
 	} else {
 		rtAtomicXadd32(&rtProfLostSamples, 1)
 	}
@@ -129,8 +130,8 @@ func rtSetCPUProfileRate(hz int) {
 	}
 	rtProfLock.lock()
 	if hz == 0 {
-		rtProfStopTimer()
 		rtAtomicStoreSeq32(&rtProfActive, 0)
+		rtProfStopTimer()
 		for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
 			osYield()
 		}
@@ -143,15 +144,15 @@ func rtSetCPUProfileRate(hz int) {
 	}
 
 	// Start a new profiling session.
-	rtProfStopTimer()
 	rtAtomicStoreSeq32(&rtProfActive, 0)
+	rtProfStopTimer()
 	for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
 		osYield()
 	}
 	for !rtAtomicCas32(&rtProfBufBusy, 0, 1) {
 		osYield()
 	}
-	rtProfDataLen = 0
+	rtAtomicStoreSeq32(&rtProfDataLen, 0)
 	rtProfTagsLen = 0
 	rtAtomicStore32(&rtProfLostSamples, 0)
 	rtAtomicStoreSeq32(&rtProfBufBusy, 0)
@@ -179,11 +180,11 @@ func rtPprofReadProfile() ([]uint64, []unsafe.Pointer, bool) {
 		for !rtAtomicCas32(&rtProfBufBusy, 0, 1) {
 			osYield()
 		}
-		dLen := rtProfDataLen
+		dLen := int(rtAtomicLoadRelaxed32(&rtProfDataLen))
 		tLen := rtProfTagsLen
 		if dLen > 0 {
 			memmove(unsafe.Pointer(&rtProfDrainData[0]), unsafe.Pointer(&rtProfDataBuf[0]), uintptr(dLen)*8)
-			rtProfDataLen = 0
+			rtAtomicStoreSeq32(&rtProfDataLen, 0)
 		}
 		if tLen > 0 {
 			memmove(unsafe.Pointer(&rtProfDrainTags[0]), unsafe.Pointer(&rtProfTagsBuf[0]), uintptr(tLen)*unsafe.Sizeof(unsafe.Pointer(nil)))
@@ -229,11 +230,11 @@ func rtPprofReadProfile() ([]uint64, []unsafe.Pointer, bool) {
 
 		// On Darwin, runtime/pprof.profileWriter already sleeps 100ms between
 		// calls. On single-M mode, never block the OS thread.
-		if GOOS == "darwin" || rtMultiM == 0 {
+		if GOOS == "darwin" || rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
 			return nil, nil, false
 		}
-		seq := rtAtomicLoad32(&rtProfWakeSeq)
-		if rtAtomicLoadSeq32(&rtProfStopped) == 0 && rtProfDataLen == 0 {
+		seq := rtAtomicLoadSeq32(&rtProfWakeSeq)
+		if rtAtomicLoadSeq32(&rtProfStopped) == 0 && rtAtomicLoadSeq32(&rtProfDataLen) == 0 {
 			entersyscallblock()
 			osFutexWait(&rtProfWakeSeq, seq, 25_000_000)
 			exitsyscall()

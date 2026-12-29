@@ -68,6 +68,10 @@ func rtProfSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		return
 	}
 	rtAtomicXadd32(&rtProfInHandler, 1)
+	if rtAtomicLoadSeq32(&rtProfActive) == 0 {
+		rtAtomicXadd32(&rtProfInHandler, -1)
+		return
+	}
 	pc, lr, fp, sp := rtProfExtractRegs(uctx)
 	var stk [rtProfMaxStack]uintptr
 	n := 0
@@ -83,7 +87,15 @@ func rtProfSigHandler(sig int32, info, uctx unsafe.Pointer) {
 	}
 	// Walk frame pointer chain strictly within the current thread stack range.
 	prevFP := sp
-	for fp != 0 && n < rtProfMaxStack && (fp&(ptrSz-1)) == 0 && fp >= prevFP && fp-prevFP < (512<<10) {
+	var stackLo, stackHi uintptr
+	if mp := gTLS.m; mp != nil && mp.stackHi > mp.stackLo && sp >= mp.stackLo && sp < mp.stackHi {
+		stackLo = mp.stackLo
+		stackHi = mp.stackHi
+	}
+	for fp >= 4096 && prevFP >= 4096 && n < rtProfMaxStack && (fp&(ptrSz-1)) == 0 && fp >= prevFP && fp-prevFP < (512<<10) {
+		if stackHi != 0 && (fp < stackLo || fp+2*ptrSz > stackHi) {
+			break
+		}
 		nextFP := *(*uintptr)(unsafe.Pointer(fp))
 		savedLR := *(*uintptr)(unsafe.Pointer(fp + ptrSz))
 		if savedLR == 0 {
@@ -137,12 +149,21 @@ func rtProfStartTimer(hz int) {
 
 func rtProfStopTimer() {
 	osSetItimerProf(0)
+	for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
+		osYield()
+	}
 	if rtProfOrigSet {
 		orig := rtProfOrigAct
-		if osSigActionGetHandler(&orig) == rtProfSigHandlerCodePtr() {
-			osSigActionMake(&orig, rtSigDFL, 0)
+		h := osSigActionGetHandler(&orig)
+		// Only restore a non-default prior disposition (SIG_IGN or a custom
+		// handler). Never reset SIGPROF to SIG_DFL because an ITIMER_PROF
+		// signal already queued by the kernel before setitimer(0) could arrive
+		// on another thread and terminate the process; keeping rtProfSigHandler
+		// installed safely absorbs late signals while rtProfActive == 0 and
+		// still resets to SIG_DFL across execve.
+		if h != rtSigDFL && h != rtProfSigHandlerCodePtr() {
+			_ = osSigaction(rtProfSigProf, &orig, nil)
+			rtProfOrigSet = false
 		}
-		_ = osSigaction(rtProfSigProf, &orig, nil)
-		rtProfOrigSet = false
 	}
 }

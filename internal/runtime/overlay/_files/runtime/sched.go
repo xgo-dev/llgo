@@ -96,7 +96,6 @@ type mState struct {
 	scratchResumeIsRoot     bool
 	scratchDirectNoRetFrame unsafe.Pointer
 	scratchWorkerFn         func(unsafe.Pointer) unsafe.Pointer
-	scratchTS               [2]int64
 	scratchEv               [2][4]uint64
 	scratchOut              [2][4]uint64
 
@@ -115,7 +114,7 @@ type mState struct {
 	firingTimer  unsafe.Pointer
 
 	// External thread, GC WB/mark, STW FP, EH wrap (56 B), P-waiter links (16 B),
-	// and Linux vDSO getrandom state (8 B) (mState == 1976 B).
+	// and Linux vDSO getrandom state (8 B) (mState == 1960 B).
 	extNode      unsafe.Pointer
 	cbStack      unsafe.Pointer
 	wbBuf        unsafe.Pointer
