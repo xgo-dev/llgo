@@ -28,6 +28,7 @@ const (
 	FamilyRISCV64
 	FamilyWasm
 	FamilyAVR
+	FamilyXtensa
 	FamilyUnsupported
 )
 
@@ -51,6 +52,8 @@ func (f Family) String() string {
 		return "wasm"
 	case FamilyAVR:
 		return "avr"
+	case FamilyXtensa:
+		return "xtensa"
 	default:
 		return "unsupported"
 	}
@@ -62,11 +65,13 @@ type Target struct {
 	AddrSize       int64
 	I64Align       int64
 	IsWindows      bool
+	IsMinGW        bool
 	IsDarwin       bool
 	IsBSD          bool
 	IsHardFloat    bool
-	SmallRetInRegs bool // x86-32 Windows/Darwin/BSD return 1/2/4/8B structs in EAX[:EDX]
-	AVRReducedTiny bool // AVR avrtiny (attiny4/5/9/10/20/40/102/104) 4-byte return cutoff
+	RISCVFLen      int64 // RISC-V hardware FP width in bytes: 0 (soft), 4 (f), 8 (d)
+	SmallRetInRegs bool  // x86-32 Windows/Darwin/BSD return 1/2/4/8B structs in EAX[:EDX]
+	AVRReducedTiny bool  // AVR avrtiny (attiny4/5/9/10/20/40/102/104) 4-byte return cutoff
 	Triple         string
 	GOOS           string
 	GOARCH         string
@@ -97,10 +102,11 @@ func ResolveTarget(spec *target.Spec, addrSize int64) Target {
 		i64Align = info.I64Align
 	}
 
-	isWindows := caps.Has(target.CapWindows) || goos == "windows" ||
-		strings.Contains(triple, "windows") || strings.Contains(triple, "mingw") || strings.Contains(triple, "win32")
+	isWindows := usesWindowsCABI(caps, goos, triple)
+	isMinGW := isWindows && (strings.Contains(triple, "mingw") || strings.Contains(triple, "-gnu"))
 	isDarwin := caps.Has(target.CapDarwin) || goos == "darwin" || goos == "ios" ||
-		strings.Contains(triple, "darwin") || strings.Contains(triple, "macosx") || strings.Contains(triple, "ios")
+		strings.Contains(triple, "apple") || strings.Contains(triple, "darwin") ||
+		strings.Contains(triple, "macosx") || strings.Contains(triple, "ios")
 	isBSD := goos == "freebsd" || goos == "netbsd" || goos == "openbsd" ||
 		strings.Contains(triple, "freebsd") || strings.Contains(triple, "netbsd") || strings.Contains(triple, "openbsd")
 	isWasm := caps.Has(target.CapWasm) || goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" ||
@@ -110,6 +116,7 @@ func ResolveTarget(spec *target.Spec, addrSize int64) Target {
 		AddrSize:       addrSize,
 		I64Align:       i64Align,
 		IsWindows:      isWindows,
+		IsMinGW:        isMinGW,
 		IsDarwin:       isDarwin,
 		IsBSD:          isBSD,
 		SmallRetInRegs: isWindows || isDarwin || isBSD,
@@ -128,6 +135,11 @@ func ResolveTarget(spec *target.Spec, addrSize int64) Target {
 		ct.Family = FamilyAVR
 		ct.I64Align = 1
 		ct.AVRReducedTiny = isAVRReducedTiny(spec)
+	case caps.Has(target.CapXtensa) || goarch == "xtensa" || strings.HasPrefix(triple, "xtensa"):
+		// Xtensa/ESP32 board configs may inherit goarch="arm"; match Xtensa
+		// before ARM32 to preserve Xtensa register/sret classification.
+		ct.Family = FamilyXtensa
+		ct.I64Align = 8
 	case caps.Has(target.CapAArch64) || goarch == "arm64" || goarch == "aarch64" ||
 		strings.HasPrefix(triple, "arm64") || strings.HasPrefix(triple, "aarch64"):
 		ct.Family = FamilyAAPCS64
@@ -152,10 +164,13 @@ func ResolveTarget(spec *target.Spec, addrSize int64) Target {
 	case goarch == "riscv64" || strings.HasPrefix(triple, "riscv64"):
 		ct.Family = FamilyRISCV64
 		ct.I64Align = 8
-		ct.IsHardFloat = !strings.Contains(triple, "soft")
+		ct.RISCVFLen = resolveRISCVFLen(spec, triple, true)
+		ct.IsHardFloat = ct.RISCVFLen > 0
 	case caps.Has(target.CapRISCV32) || goarch == "riscv32" || strings.HasPrefix(triple, "riscv32"):
 		ct.Family = FamilyRISCV32
 		ct.I64Align = 8
+		ct.RISCVFLen = resolveRISCVFLen(spec, triple, false)
+		ct.IsHardFloat = ct.RISCVFLen > 0
 	case caps.Has(target.CapThumb) || goarch == "arm" || goarch == "thumb" ||
 		strings.HasPrefix(triple, "arm") || strings.HasPrefix(triple, "thumb"):
 		ct.Family = FamilyARM32
@@ -166,6 +181,46 @@ func ResolveTarget(spec *target.Spec, addrSize int64) Target {
 		ct.Family = FamilyUnsupported
 	}
 	return ct
+}
+
+// usesWindowsCABI reports whether the target uses the native Windows C ABI
+// (MSVC or MinGW). Cygwin and MSYS use POSIX-emulation ABIs and are excluded.
+func usesWindowsCABI(caps target.Caps, goos, triple string) bool {
+	if strings.Contains(triple, "-") {
+		parts := strings.Split(triple, "-")
+		win := false
+		for _, part := range parts[1:] {
+			switch {
+			case strings.Contains(part, "cygwin"), part == "cygnus", strings.Contains(part, "msys"):
+				return false
+			case part == "windows", part == "win32", strings.Contains(part, "mingw"):
+				win = true
+			}
+		}
+		return win
+	}
+	return caps.Has(target.CapWindows) || goos == "windows"
+}
+
+func resolveRISCVFLen(spec *target.Spec, triple string, is64 bool) int64 {
+	if spec != nil {
+		switch strings.ToLower(strings.TrimSpace(spec.TargetABI)) {
+		case "lp64", "lp64e", "ilp32", "ilp32e":
+			return 0
+		case "lp64f", "ilp32f":
+			return 4
+		case "lp64d", "ilp32d":
+			return 8
+		}
+	}
+	if is64 {
+		if strings.Contains(triple, "soft") || strings.Contains(triple, "-none") ||
+			(strings.Contains(triple, "-elf") && !strings.Contains(triple, "linux")) {
+			return 0
+		}
+		return 8
+	}
+	return 0
 }
 
 func isAVRReducedTiny(spec *target.Spec) bool {

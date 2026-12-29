@@ -17,6 +17,47 @@ func (win64Classifier) ScalarExt(_ Target, kind lir.PhysKind, _ lir.IntSign) Ext
 	return ExtNone
 }
 
+func (win64Classifier) ClassifyEmptyReturn(t Target, _ Type) RetPlan {
+	if t.IsMinGW {
+		return RetPlan{Kind: RetSRet, Size: 1, Align: 1}
+	}
+	// MSVC models empty C structs as a 4-byte integer on x64.
+	return RetPlan{
+		Kind:          RetCoerce,
+		CoerceTypes:   []CoerceType{{Kind: CoerceI32}},
+		CoerceOffsets: []int64{0},
+		Size:          4,
+		Align:         4,
+	}
+}
+
+func (win64Classifier) ClassifyEmptyParam(t Target, _ Type, _ CallState) ParamPlan {
+	if t.IsMinGW {
+		return ParamPlan{Kind: PassIndirect, Size: 1, Align: 1}
+	}
+	return ParamPlan{
+		Kind:          PassCoerce,
+		CoerceTypes:   []CoerceType{{Kind: CoerceI32}},
+		CoerceOffsets: []int64{0},
+		Size:          4,
+		Align:         4,
+	}
+}
+
+// ClassifyVectorParam lowers 128-bit SIMD vector parameters to explicit
+// caller-owned indirect pointers on Win64 (matching Microsoft x64 ABI; vector
+// returns continue to use XMM0 directly).
+func (win64Classifier) ClassifyVectorParam(_ Target, ty Type, _ CallState) (ParamPlan, bool) {
+	if ty.Size == 16 {
+		return ParamPlan{
+			Kind:  PassIndirect,
+			Size:  16,
+			Align: 16,
+		}, true
+	}
+	return ParamPlan{}, false
+}
+
 func (win64Classifier) ClassifyReturn(_ Target, ty Type) RetPlan {
 	return classifyWin64Return(ty)
 }
