@@ -394,6 +394,9 @@ func rtLookupVirtFrame(pc uintptr) *rtVirtFrame {
 	if pc == uintptr(unsafe.Pointer(&rtGoexitVirt)) {
 		return &rtGoexitVirt
 	}
+	if vf := rtLookupFallbackVirtFrame(pc); vf != nil {
+		return vf
+	}
 	base, stride, n := uintptr(unsafe.Pointer(&rtVirtPool[0])), unsafe.Sizeof(rtVirtFrame{}), uintptr(rtAtomicLoad32(&rtVirtCount))
 	if n == 0 || pc < base || pc >= base+n*stride || (pc-base)%stride != 0 {
 		return nil

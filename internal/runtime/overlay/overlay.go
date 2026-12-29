@@ -70,20 +70,22 @@ func (c Config) CacheKey() string {
 		b.WriteByte('|')
 	}
 	var (
-		goos, goarch, triple string
-		ptrSize              int64
-		bareMetal, wasm      bool
-		freestanding         = c.Freestanding
-		gcProfile            = strings.ToLower(strings.TrimSpace(c.GCProfile))
-		scheduler            = strings.ToLower(strings.TrimSpace(c.Scheduler))
+		goos, goarch, triple, wasmProvider string
+		ptrSize                            int64
+		bareMetal, wasm, emscripten        bool
+		freestanding                       = c.Freestanding
+		gcProfile                          = strings.ToLower(strings.TrimSpace(c.GCProfile))
+		scheduler                          = strings.ToLower(strings.TrimSpace(c.Scheduler))
 	)
 	if c.Target != nil {
 		goos = c.Target.GOOS
 		goarch = c.Target.GOARCH
 		triple = c.Target.Triple
+		wasmProvider = c.Target.WasmProvider
 		ptrSize = c.Target.PtrSize()
 		bareMetal = c.Target.IsBareMetal()
 		wasm = c.Target.IsWasm()
+		emscripten = isEmscriptenWasmSpec(c.Target)
 		freestanding = isFreestandingConfig(c)
 		if gcProfile == "" {
 			gcProfile = strings.ToLower(strings.TrimSpace(c.Target.GC))
@@ -95,9 +97,11 @@ func (c Config) CacheKey() string {
 	writeField(goos)
 	writeField(goarch)
 	writeField(triple)
+	writeField(wasmProvider)
 	writeField(strconv.FormatInt(ptrSize, 10))
 	writeField(strconv.FormatBool(bareMetal))
 	writeField(strconv.FormatBool(wasm))
+	writeField(strconv.FormatBool(emscripten))
 	writeField(c.GOROOT)
 	writeField(strings.TrimSpace(c.GoVersion))
 	writeField(strconv.Itoa(c.GoMinor))
@@ -148,6 +152,7 @@ var protectedRuntimeTags = map[string]bool{
 	"tsan":              true,
 	"llgo_sanitizer":    true,
 	"llgo_mprof_pruned": true,
+	"wasm_emscripten":   true,
 	"go1":               true,
 	"goexperiment":      true,
 }
@@ -486,8 +491,19 @@ func parseGoMinor(ver string) int {
 	return v
 }
 
+func isEmscriptenWasmSpec(spec *target.Spec) bool {
+	if spec == nil || !spec.IsWasm() || !strings.EqualFold(spec.GOOS, "js") {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(spec.WasmProvider), "emscripten") ||
+		slices.Contains(spec.BuildTags, "llgo.wasm.emscripten") ||
+		slices.Contains(spec.BuildTags, "llgo.wasm.emscripten.memory64") ||
+		spec.PtrSize() == 8
+}
+
 func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer, disableMemProfile bool, buildTags []string) func(string) bool {
 	isWasm := spec.IsWasm()
+	isEmscripten := isEmscriptenWasmSpec(spec)
 	isEmbedded := spec.IsBareMetal()
 	isAVR := strings.EqualFold(spec.GOARCH, "avr") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Triple)), "avr")
 	isNoGC := isEmbedded && (gcProfile == "none" || gcProfile == "nogc" || gcProfile == "bump" || gcProfile == "leaking")
@@ -521,6 +537,8 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 			return false
 		case "wasm":
 			return isWasm
+		case "wasm_emscripten":
+			return isEmscripten
 		case "avr":
 			return isAVR
 		case "embedded", "baremetal":

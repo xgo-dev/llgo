@@ -287,6 +287,7 @@ var symTable = map[string]SymAttr{
 	"runtime.rtCallCoroFn":            AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 	"runtime.rtCallTimerFunc":         AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 	"runtime.rtTimersPoll":            AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
+	"runtime.rtJSResume":              AttrDirectPanic | AttrLocalSafepoint | AttrNonSuspendingIndirect,
 
 	// Direct panic, Goexit, trap, and libunwind entrypoints.
 	"runtime.gopanic":                 AttrDirectPanic | AttrNoReturn | AttrCold | AttrPrePopTrap | AttrNeedsUnwindTable,

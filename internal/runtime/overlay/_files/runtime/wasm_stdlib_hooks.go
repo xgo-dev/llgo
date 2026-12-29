@@ -268,7 +268,7 @@ func wasmPollUnblock(ctx uintptr) { _ = ctx }
 func wasmPollIsDesc(fd uintptr) bool { _ = fd; return false }
 
 //go:linkname wasmOSRuntimeArgs os.runtime_args
-func wasmOSRuntimeArgs() []string { return nil }
+func wasmOSRuntimeArgs() []string { return osWasmArgs() }
 
 //go:linkname wasmOSBeforeExit os.runtime_beforeExit
 func wasmOSBeforeExit(exitCode int) { _ = exitCode }
@@ -283,7 +283,7 @@ func wasmOSIgnoreSIGSYS() {}
 func wasmOSRestoreSIGSYS() {}
 
 //go:linkname wasmSyscallEnvs syscall.runtime_envs
-func wasmSyscallEnvs() []string { return nil }
+func wasmSyscallEnvs() []string { return osWasmEnvs() }
 
 //go:linkname wasmSyscallSetenv syscall.runtimeSetenv
 func wasmSyscallSetenv(key, value string) { _, _ = key, value }

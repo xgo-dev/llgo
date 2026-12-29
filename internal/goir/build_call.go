@@ -367,8 +367,6 @@ func (fl *funcLowerer) packVariadicSlice(sliceGoT, elemGoT gotypes.Type, elems [
 func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *gotypes.Signature, args []int, pos token.Pos) []int {
 	resTIDs := fl.sigResultTIDs(sig)
 	obj := fl.b.lookupObject(fn)
-	var res []int
-
 	if obj != nil {
 		if ls, ok := obj.LinkSpec(); ok {
 			switch ls.Origin {
@@ -393,7 +391,7 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 					if declSig, isVar, ok := fl.b.ensureForeignNativeDecl(fn, ls.TargetSym, sig); ok && isVar {
 						varAuxInt = int64(fl.b.pkg.Type(declSig).NumParams() + 1)
 					}
-					res, _ = fl.emitMemTuple(OpForeignCall, varAuxInt, fl.b.internSym(targetSym), 0, flags, resTIDs, pos, args...)
+					res, _ := fl.emitMemTuple(OpForeignCall, varAuxInt, fl.b.internSym(targetSym), 0, flags, resTIDs, pos, args...)
 					fl.emitUintptrKeepAlives(fn, args, pos)
 					return res
 				}
@@ -404,20 +402,21 @@ func (fl *funcLowerer) emitCallToFuncObj(fn *gotypes.Func, sym string, sig *goty
 				if ls.LLVMIntrinsic != nil && ls.LLVMIntrinsic.FullName != "" {
 					name = ls.LLVMIntrinsic.FullName
 				}
-				res, _ = fl.emitMemTuple(OpLLVMIntrinsic, 0, fl.b.internSym(name), 0, 0, resTIDs, pos, args...)
+				res, _ := fl.emitMemTuple(OpLLVMIntrinsic, 0, fl.b.internSym(name), 0, 0, resTIDs, pos, args...)
 				return res
 			case directive.LinkOriginLLGo, directive.LinkOriginLLGoInternal:
 				var flags ValueFlags
 				if obj.IsNoEscape() || fl.b.funcPolicy[fn]&PolicyNoEscape != 0 {
 					flags |= FlagNoEscape
 				}
-				res, _ = fl.emitMemTuple(OpIntrinsic, int64(ls.Builtin), fl.b.internSym(ls.TargetSym), 0, flags, resTIDs, pos, args...)
+				res, _ := fl.emitMemTuple(OpIntrinsic, int64(ls.Builtin), fl.b.internSym(ls.TargetSym), 0, flags, resTIDs, pos, args...)
 				return res
 			}
 		}
 	}
 
-	res = fl.emitDirectCall(sym, resTIDs, args, pos)
+	fl.b.ensureWasmImportDecl(fn, sym, sig)
+	res := fl.emitDirectCall(sym, resTIDs, args, pos)
 	fl.emitUintptrKeepAlives(fn, args, pos)
 	return res
 }

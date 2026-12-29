@@ -95,7 +95,7 @@ func rtMapsFastRand() uint64 {
 
 //go:linkname mapsRand internal/runtime/maps.rand
 //go:nosplit
-func mapsRand() uint64 { return rtMapsFastRand() }
+func mapsRand() uint64 { return uint64(trimHash(uintptr(rtMapsFastRand()))) }
 
 //go:linkname mapsBootstrapRand internal/runtime/maps.bootstrapRand
 func mapsBootstrapRand() uint64 { return rand() }
@@ -198,10 +198,10 @@ func makemap(t *abiMapType, hint int, m *maps.Map) *maps.Map {
 			mp.randState = x
 			z := (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
 			z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-			(*rtMapHdr)(unsafe.Pointer(m)).seed = uintptr(z ^ (z >> 31))
+			(*rtMapHdr)(unsafe.Pointer(m)).seed = trimHash(uintptr(z ^ (z >> 31)))
 			return m
 		}
-		(*rtMapHdr)(unsafe.Pointer(m)).seed = uintptr(rtMapsRandSeedSlow())
+		(*rtMapHdr)(unsafe.Pointer(m)).seed = trimHash(uintptr(rtMapsRandSeedSlow()))
 		return m
 	}
 	return makemapSlow(t, hint, m)

@@ -472,7 +472,7 @@ func rtAppendCallerPC(pc []uintptr, remSkip, written *int, retPC, entry uintptr)
 //go:noinline
 func Callers(skip int, pc []uintptr) int {
 	if len(pc) == 0 || !ehBacktraceSupported() {
-		return 0
+		return rtCallersFallback(skip, pc)
 	}
 	if skip < 0 {
 		skip = 0
@@ -722,6 +722,12 @@ func FuncForPC(pc uintptr) *Func {
 	}
 	if vf := rtLookupVirtFrame(pc); vf != nil {
 		return vf.fn
+	}
+	if fr, _, hit := rtLookupResolvedPC(pc, false); hit {
+		return fr.Func
+	}
+	if pe := rtPCLNFindEntry(pc); pe != nil {
+		return &Func{name: rtPCLNEntryName(pe), entry: pe.fnAddr}
 	}
 	f := rtResolveFrame(pc, false)
 	return f.Func

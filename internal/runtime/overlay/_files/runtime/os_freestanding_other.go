@@ -1,10 +1,17 @@
-//go:build llgo && !darwin && !linux && !windows && !wasip1 && !embedded
+//go:build llgo && !darwin && !linux && !windows && !wasip1 && !embedded && !(js && wasm && !wasm_emscripten)
 
 package runtime
 
 import "unsafe"
 
 // Freestanding JS/Wasm and bare-metal embedded OS substrate (zero C runtime).
+
+//go:nosplit
+func osOnWasmMemoryGrow() {}
+
+func osWasmArgs() []string { return nil }
+
+func osWasmEnvs() []string { return nil }
 
 //go:nosplit
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
