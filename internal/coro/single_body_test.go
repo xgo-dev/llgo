@@ -126,6 +126,21 @@ func TestSingleBodyLoweringSingleAcyclicAndMultiSite(t *testing.T) {
 	if !tinyRes.Valid() || tinyRes.IsWrapper() || countCallsTo(tinyRes, "example.com/sbtest.Tiny") != 0 {
 		t.Fatalf("Tiny$resume expected dual-body lowering without trampoline call to Tiny")
 	}
+
+	// Under OptimizeSize (-Os/-Oz), even tiny acyclic functions route to
+	// single-body lowering (no <32-inst dual-body floor).
+	layoutsOs := make(map[string]*coro.FrameLayout)
+	outOs, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless, OptimizeSize: true, Layouts: layoutsOs})
+	if err != nil {
+		t.Fatalf("coro.Lower(-Os): %v", err)
+	}
+	tinyResOs := outOs.Func("example.com/sbtest.Tiny$sb$resume")
+	if !tinyResOs.Valid() || !tinyResOs.IsWrapper() || countCallsTo(tinyResOs, "example.com/sbtest.Tiny") != 1 {
+		t.Fatalf("Tiny(-Os) expected single-body $sb$resume trampoline calling Tiny")
+	}
+	if !layoutsOs["example.com/sbtest.Tiny"].IsSingleBody() {
+		t.Fatalf("Tiny(-Os) layout expected IsSingleBody() == true")
+	}
 }
 
 func TestSingleBodyNamedResultDeferRecovery(t *testing.T) {

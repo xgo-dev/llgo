@@ -66,10 +66,10 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		}
 		if !meta.HasLoopSuspend || meta.NumSites >= 3 || fn.IsNoInline() ||
 			(pkg.PkgPath() != "main" && !pkg.Policy().IsRuntimePkg() && fn.NumBlocks() >= 10) {
-			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
+			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
 		}
 	} else if fn.IsNoInline() {
-		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
+		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
 	}
 }
 
@@ -522,7 +522,7 @@ func applyRecoverDeferFuncAttrs(fn goir.Func, spec *lir.FuncSpec, mayRecover map
 	if mayRecover[fn.Sym()] {
 		if hasDefer {
 			spec.Attr |= lir.AttrNoInline | lir.AttrNoTailCalls
-		} else if spec.HasAttr(lir.AttrPreserveFP) {
+		} else if spec.HasAttr(lir.AttrPreserveFP) || spec.HasAttr(lir.AttrPreserveFPNonLeaf) {
 			spec.Attr |= lir.AttrNoTailCalls
 		}
 	}

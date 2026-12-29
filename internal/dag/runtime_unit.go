@@ -133,15 +133,17 @@ func (d *Driver) buildRuntimeUnitCGU(
 		return nil, fmt.Errorf("dag: ipa verify pure-Go runtime: %w", err)
 	}
 	work := goPkg.Derive()
+	rtOptSize := (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !rtGC.DisableOpt
 	if err := opt.RunOn(work, facts, opt.Options{
 		Target:        spec,
 		DisableInline: rtGC.DisableInline || rtGC.DisableOpt,
+		OptimizeSize:  rtOptSize,
 	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 4 opt pure-Go runtime: %w", err)
 	}
 	if err := coro.LowerInto(work, facts, coro.Options{
 		Mode:          coroMode,
-		OptimizeSize:  (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !rtGC.DisableOpt,
+		OptimizeSize:  rtOptSize,
 		DisableDStack: true,
 	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 5 coro pure-Go runtime: %w", err)

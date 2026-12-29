@@ -9,12 +9,24 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
+// funcFPAttr chooses frame-pointer preservation policy for a lowered Go
+// function: runtime stack walkers/EH/entry boundaries and transparent wrappers
+// keep "frame-pointer"="all" (AttrPreserveFP), while normal Go functions use
+// "frame-pointer"="non-leaf" (AttrPreserveFPNonLeaf) so pure leaf functions
+// omit frame-pointer prologue/epilogue overhead without breaking FP unwinding.
+func funcFPAttr(pkgPath string, fn goir.Func) lir.FuncAttr {
+	if pkgPath == "runtime" || fn.IsWrapper() || fn.Sym() == "main" || fn.Sym() == "main.main" {
+		return lir.AttrPreserveFP
+	}
+	return lir.AttrPreserveFPNonLeaf
+}
+
 // applyEmbeddedFuncSpec propagates runtime weak linkage (//llgointernal:weak)
 // and bare-metal freestanding codegen attributes (nounwind, no forced frame
 // pointer) onto spec.
 func applyEmbeddedFuncSpec(spec *lir.FuncSpec, fn goir.Func, tgt *target.Spec) {
 	if tgt != nil && tgt.IsBareMetal() {
-		spec.Attr &^= lir.AttrPreserveFP
+		spec.Attr &^= lir.AttrPreserveFP | lir.AttrPreserveFPNonLeaf
 		spec.Attr |= lir.AttrNoUnwind
 	}
 	if fn.IsWeak() {

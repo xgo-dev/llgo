@@ -192,7 +192,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				fnCaps.NeedsShadowRoots = false
 			} else if pkg.PkgPath() == "internal/runtime/maps" && isReadOnlyMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
 				fnCaps.NeedsShadowRoots = false
-				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP
+				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP | lir.AttrPreserveFPNonLeaf
 			}
 			job := shadowJob{fnIdx: fnIdx, fn: fn, meta: meta, caps: fnCaps, restoreLPad: opts.GCCaps.NeedsShadowRoots}
 			shadowJobs = append(shadowJobs, job)
@@ -717,7 +717,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 		Sig:     lsig.sig,
 		Linkage: lir.LinkExternal,
 		Vis:     vis,
-		Attr:    lir.AttrPreserveFP,
+		Attr:    lir.AttrPreserveFPNonLeaf,
 	}
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline

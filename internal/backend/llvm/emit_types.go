@@ -212,7 +212,40 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 	return strings.Join(parts, " ")
 }
 
-func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, error) {
+func funcNeedsLineTableNoOutline(fn *lir.Func) bool {
+	if fn == nil {
+		return false
+	}
+	hasRet := false
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		if b.Kind() == lir.BlockRet {
+			hasRet = true
+		}
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			switch v.Op {
+			case lir.OpCall:
+				if v.AuxSym == "runtime.gopanic" {
+					return true
+				}
+				if v.AuxSym == "runtime.checkNil" && v.NumArgs() > 0 && v.Arg(0).Op == lir.OpConstNull {
+					return true
+				}
+				if v.InlSite > 0 && !isNonStackRuntimeGlueSym(v.AuxSym) && !v.HasFlag(lir.FlagNoUnwind) {
+					return true
+				}
+			case lir.OpCallIndirect:
+				if v.InlSite > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return !hasRet
+}
+
+func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Func) (int, error) {
 	var attrs []string
 	optNone := spec.HasAttr(lir.AttrOptNone)
 	if optNone || spec.HasAttr(lir.AttrNoInline) {
@@ -271,6 +304,8 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 	}
 	if spec.HasAttr(lir.AttrPreserveFP) {
 		attrs = append(attrs, `"frame-pointer"="all"`)
+	} else if spec.HasAttr(lir.AttrPreserveFPNonLeaf) {
+		attrs = append(attrs, `"frame-pointer"="non-leaf"`)
 	}
 	if spec.HasAttr(lir.AttrStackRealign) {
 		attrs = append(attrs, `"stackrealign"`)
@@ -279,11 +314,16 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool) (int, erro
 		attrs = append(attrs, `"disable-tail-calls"="true"`)
 	}
 	if isDef && e.dbg != nil {
-		// Prevent LLVM's MachineOutliner (enabled by default at -O2 on Apple
-		// Clang AArch64 and at -Os/-Oz on upstream LLVM) from outlining call
-		// sequences into frame-pointerless OUTLINED_FUNCTION_* stubs whose
-		// call sites drop !dbg line numbers and DW_TAG_inlined_subroutine ranges.
-		attrs = append(attrs, "nooutline")
+		// Prevent LLVM's MachineOutliner from breaking -O0/-O1/-O2/-O3 debug or
+		// inlined frames; under -Os/-Oz allow MachineOutliner on all normal and
+		// coroutine functions except panic-only stubs, direct gopanic callers,
+		// and functions carrying unwinding/indirect inlined call sites whose
+		// call-site line or DW_TAG_inlined_subroutine ranges must stay exact.
+		needNoOutline := (e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz) ||
+			funcNeedsLineTableNoOutline(fn)
+		if needNoOutline {
+			attrs = append(attrs, "nooutline")
+		}
 	}
 	if isDef && e.rt.cpu != "" && e.rt.cpu != "generic" {
 		attrs = append(attrs, fmt.Sprintf(`"target-cpu"="%s"`, escapeLLVMString(e.rt.cpu)))

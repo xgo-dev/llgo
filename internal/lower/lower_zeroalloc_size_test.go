@@ -628,10 +628,10 @@ func TestFuncAttrsNoMinSizeOnHotStdlibAndResume(t *testing.T) {
 			t.Fatalf("%s missing cold/size/noinline attrs", sym)
 		}
 	}
-	wantRes := lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
+	wantRes := lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
 	for _, sym := range []string{"text/template.big$resume", "text/template.ni$resume"} {
 		a := cgu.Func(sym).Spec.Attr
-		if a&wantRes != wantRes || a&lir.AttrMinSize != 0 {
+		if a&wantRes != wantRes {
 			t.Fatalf("%s unexpected resume attrs: %v", sym, a)
 		}
 	}

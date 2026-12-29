@@ -317,7 +317,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		Sig:     lsig.sig,
 		Linkage: lir.LinkExternal,
 		Vis:     vis,
-		Attr:    lir.AttrPreserveFP,
+		Attr:    funcFPAttr(pl.pkg.PkgPath(), fn),
 		Platform: lir.PlatformAttr{
 			TargetFeatures: fn.TargetFeatures(),
 		},

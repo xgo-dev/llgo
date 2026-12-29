@@ -81,11 +81,13 @@ func (d *Driver) lowerPackageToCGU(
 			readRuntimeFn = wrapRuntimeBodyReader(cfg, prep, pkgGC, br.readRuntime)
 		}
 	}
+	optimizeSize := (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !pkgGC.DisableOpt
 	if err := opt.RunOn(work, prep.facts, opt.Options{
 		Target:          prep.spec,
 		ReadBody:        readFn,
 		ReadRuntimeBody: readRuntimeFn,
 		DisableInline:   pkgGC.DisableInline || pkgGC.DisableOpt,
+		OptimizeSize:    optimizeSize,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 4 opt %s: %w", pkgPath, err)
 	}
@@ -94,7 +96,7 @@ func (d *Driver) lowerPackageToCGU(
 	}
 	if err := coro.LowerInto(work, prep.facts, coro.Options{
 		Mode:         coroMode,
-		OptimizeSize: (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !pkgGC.DisableOpt,
+		OptimizeSize: optimizeSize,
 		DisableDStack: prep.spec.IsFreestanding() || prep.spec.GOARCH == "wasm" ||
 			prep.spec.GOOS == "wasip1" || prep.spec.GOOS == "js" ||
 			prep.spec.WordSize() != 8 || prep.spec.PtrSize() != 8,

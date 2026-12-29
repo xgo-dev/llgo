@@ -24,8 +24,8 @@ const (
 	// singleBodyMaxHotLoopInsts keeps compact loop-suspending functions (such as
 	// tight channel/select loops and sync.Mutex.lockSlow) on dual-body lowering
 	// so their fast-path loops remain 100% reducible.
-	singleBodyMaxHotLoopInsts = 64
-	singleBodyMaxHotLoopSites = 3
+	singleBodyMaxHotLoopInsts = 20
+	singleBodyMaxHotLoopSites = 2
 )
 
 func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan, opts Options) bool {
@@ -63,20 +63,25 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan, opts 
 	}
 
 	totalInsts := countReachableNonPlumbingInsts(fn, plan.dt.RPO())
-	if plan.deferUnwindSym != "" && totalInsts < singleBodyDeferMinInsts {
+	if !opts.OptimizeSize && plan.deferUnwindSym != "" && totalInsts < singleBodyDeferMinInsts {
 		return false
 	}
 	if plan.layout.HasLoopSuspend() {
 		if opts.OptimizeSize {
-			// Under -Os/-Oz, keep only compact hot loop-suspending functions on
-			// dual-body; switch large loop-suspending functions to single-body
-			// so their bodies are not duplicated into large $resume clones.
+			// Under -Os/-Oz, keep only tiny hot loop-suspending functions on
+			// dual-body; switch medium/large loop-suspending functions to
+			// single-body so their bodies are not duplicated into $resume clones.
 			return totalInsts > singleBodyMaxHotLoopInsts || len(plan.sites) > singleBodyMaxHotLoopSites
 		}
 		// Keep loop-suspending functions (up to 20 sites) on dual-body lowering
 		// so hot loop CFGs stay 100% reducible for LLVM loop optimizations and
 		// register allocation; their cold $resume bodies use Cold+MinSize.
 		return len(plan.sites) > 20
+	}
+	if opts.OptimizeSize {
+		// Under -Os/-Oz, route all eligible acyclic coroutines to single-body
+		// lowering (no dual-body size floor).
+		return true
 	}
 	if len(plan.sites) >= 2 {
 		return totalInsts >= singleBodyMultiSiteMinInsts
