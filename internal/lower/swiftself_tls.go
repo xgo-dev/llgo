@@ -45,6 +45,7 @@ func isSwiftSelfReloadEntrySym(sym string) bool {
 			"rtExtThreadDestructor",
 			"ehStopFn",
 			"ehBacktraceCallback",
+			"rtArm64FaultProbeCB",
 			"rtSigHandler",
 			"rtProfSigHandler",
 			"rtDarwinFaultSigHandler",

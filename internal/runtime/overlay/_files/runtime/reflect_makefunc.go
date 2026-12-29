@@ -113,6 +113,7 @@ type rtMakeFuncCoroFrame struct {
 // rtReflectMakeFuncCall is invoked by the LLVM IR reflect.makeFuncStub and
 // reflect.methodValueCall trampolines.
 //
+//go:noinline
 //go:nosplit
 func rtReflectMakeFuncCall(rawArgs *rtMakeFuncRawArgs, rawRets *rtMakeFuncRawRets, callFn, moveFn unsafe.Pointer, isMethod bool) {
 	t := (*tlsState)(tlsPtr())
@@ -162,7 +163,9 @@ func rtReflectMakeFuncCall(rawArgs *rtMakeFuncRawArgs, rawRets *rtMakeFuncRawRet
 
 	// Invoke reflect.callReflect or reflect.callMethod.
 	prevCtx := t.closureCtx
+	wrapTok := ehEnterWrapWithCaller(ehWrapKindTransparent)
 	rtCallRawFn4(callFn, ctxt, state.framePtr, unsafe.Pointer(&state.retValid), unsafe.Pointer(&state.regs))
+	ehLeaveWrap(wrapTok)
 	t.closureCtx = prevCtx
 
 	// Handle coroutine suspension inside the MakeFunc / methodValue callback.
@@ -188,6 +191,7 @@ func rtReflectMakeFuncCall(rawArgs *rtMakeFuncRawArgs, rawRets *rtMakeFuncRawRet
 // reflect.callMethod coroutine frame to completion and stores the Go result
 // tuple into caller-provided retOut.
 //
+//go:noinline
 //go:nosplit
 func rtReflectMakeFuncResume(tls, frame, retOut unsafe.Pointer) int32 {
 	if frame == nil {
@@ -197,7 +201,11 @@ func rtReflectMakeFuncResume(tls, frame, retOut unsafe.Pointer) int32 {
 	child := cf.hdr.child
 	if child != nil {
 		childHdr := (*coroFrameHeader)(child)
-		status := rtCallResume(childHdr.resume, tls, child, nil)
+		wrapTok := ehEnterWrap(ehWrapKindTransparent)
+		fvp := unsafe.Pointer(&childHdr.resume)
+		f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32)(unsafe.Pointer(&fvp))
+		status := f(tls, child, nil)
+		ehLeaveWrap(wrapTok)
 		if status != coroDone {
 			return coroSuspended
 		}
@@ -229,6 +237,7 @@ func rtCallRawFn2(fnAddr, a0, a1 unsafe.Pointer) {
 	f(a0, a1)
 }
 
+//go:noinline
 //go:nosplit
 func rtCallRawFn4(fnAddr, a0, a1, a2, a3 unsafe.Pointer) {
 	if fnAddr == nil {
@@ -242,7 +251,9 @@ func rtCallRawFn4(fnAddr, a0, a1, a2, a3 unsafe.Pointer) {
 	mp.scratchPtr = unsafe.Pointer(&mp.scratchFV)
 	f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer, unsafe.Pointer))(unsafe.Pointer(&mp.scratchPtr))
 	mp.scratchPtr = nil
+	wrapTok := ehEnterWrap(ehWrapKindTransparent)
 	f(a0, a1, a2, a3)
+	ehLeaveWrap(wrapTok)
 }
 
 //go:nosplit

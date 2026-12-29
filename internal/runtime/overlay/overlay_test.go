@@ -227,6 +227,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		"_Unwind_ForcedUnwind":            true,
 		"_Unwind_Backtrace":               true,
 		"_Unwind_GetLanguageSpecificData": true,
+		"_Unwind_GetGR":                   true,
 		"_Unwind_GetIP":                   true,
 		"_Unwind_GetRegionStart":          true,
 		"_Unwind_SetGR":                   true,

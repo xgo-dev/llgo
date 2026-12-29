@@ -94,6 +94,9 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 	if abi := strings.TrimSpace(rt.targetABI); abi != "" {
 		args = append(args, "-mabi="+abi)
 	}
+	if opts.DisableShrinkWrap {
+		args = append(args, "-mllvm", "-enable-shrink-wrap=false")
+	}
 
 	args = append(args, b.extraArgs...)
 	return args, nil
@@ -103,7 +106,7 @@ func (b *Backend) canUseDirectCC1(opts backend.Options) bool {
 	if runtime.GOOS == "windows" || b.clangPath == "" || len(b.extraArgs) > 0 {
 		return false
 	}
-	if opts.Race || opts.ASan || opts.MSan {
+	if opts.Race || opts.ASan || opts.MSan || opts.DisableShrinkWrap {
 		return false
 	}
 	if pgo := strings.TrimSpace(opts.LLVMPGO); pgo != "" && pgo != "off" {
@@ -134,7 +137,7 @@ func (b *Backend) compileWithClang(irText string, rt resolvedTarget, opts backen
 	allowCC1 := b.canUseDirectCC1(opts)
 	if opts.EmitObject {
 		outPath := filepath.Join(tmpDir, "out.o")
-		if err := b.compileArtifact(baseArgs, false, outPath, irText, allowCC1); err != nil {
+		if err := b.compileArtifact(baseArgs, false, false, outPath, irText, allowCC1); err != nil {
 			return nil, nil, err
 		}
 		obj, err = os.ReadFile(outPath)
@@ -145,7 +148,7 @@ func (b *Backend) compileWithClang(irText string, rt resolvedTarget, opts backen
 
 	if opts.EmitBitcode {
 		outPath := filepath.Join(tmpDir, "out.bc")
-		if err := b.compileArtifact(baseArgs, true, outPath, irText, allowCC1); err != nil {
+		if err := b.compileArtifact(baseArgs, true, opts.LTOThin, outPath, irText, allowCC1); err != nil {
 			return nil, nil, err
 		}
 		bc, err = os.ReadFile(outPath)
@@ -157,28 +160,36 @@ func (b *Backend) compileWithClang(irText string, rt resolvedTarget, opts backen
 	return obj, bc, nil
 }
 
-func driverArgsForArtifact(baseArgs []string, emitBitcode bool, outPath string) []string {
+func driverArgsForArtifact(baseArgs []string, emitBitcode, ltoThin bool, outPath string) []string {
 	args := make([]string, 0, len(baseArgs)+5)
 	args = append(args, baseArgs...)
 	args = append(args, "-c")
 	if emitBitcode {
-		args = append(args, "-emit-llvm")
+		if ltoThin {
+			args = append(args, "-flto=thin")
+		} else {
+			args = append(args, "-emit-llvm")
+		}
 	}
 	args = append(args, "-o", outPath, "-")
 	return args
 }
 
-func cc1CacheKey(baseArgs []string, emitBitcode bool) string {
+func cc1CacheKey(baseArgs []string, emitBitcode, ltoThin bool) string {
 	mode := "obj"
 	if emitBitcode {
-		mode = "bc"
+		if ltoThin {
+			mode = "bc-thin"
+		} else {
+			mode = "bc"
+		}
 	}
 	return mode + "\x00" + strings.Join(baseArgs, "\x00")
 }
 
-func (b *Backend) compileArtifact(baseArgs []string, emitBitcode bool, outPath, irText string, allowCC1 bool) error {
+func (b *Backend) compileArtifact(baseArgs []string, emitBitcode, ltoThin bool, outPath, irText string, allowCC1 bool) error {
 	if allowCC1 {
-		if tmpl, ok := b.lookupOrProbeCC1(baseArgs, emitBitcode); ok && tmpl.Valid {
+		if tmpl, ok := b.lookupOrProbeCC1(baseArgs, emitBitcode, ltoThin); ok && tmpl.Valid {
 			args := instantiateCC1Args(tmpl, outPath)
 			err := b.runCommand(tmpl.Exe, args, irText)
 			if err == nil {
@@ -186,13 +197,13 @@ func (b *Backend) compileArtifact(baseArgs []string, emitBitcode bool, outPath, 
 			}
 			// If the cached -cc1 executable disappeared on disk, invalidate and fall back.
 			if errors.Is(err, os.ErrNotExist) {
-				b.invalidateCC1(cc1CacheKey(baseArgs, emitBitcode))
+				b.invalidateCC1(cc1CacheKey(baseArgs, emitBitcode, ltoThin))
 			} else {
 				return err
 			}
 		}
 	}
-	return b.runCommand(b.clangPath, driverArgsForArtifact(baseArgs, emitBitcode, outPath), irText)
+	return b.runCommand(b.clangPath, driverArgsForArtifact(baseArgs, emitBitcode, ltoThin, outPath), irText)
 }
 
 func instantiateCC1Args(tmpl cc1Template, outPath string) []string {
@@ -211,8 +222,8 @@ func instantiateCC1Args(tmpl cc1Template, outPath string) []string {
 	return args
 }
 
-func (b *Backend) lookupOrProbeCC1(baseArgs []string, emitBitcode bool) (cc1Template, bool) {
-	key := cc1CacheKey(baseArgs, emitBitcode)
+func (b *Backend) lookupOrProbeCC1(baseArgs []string, emitBitcode, ltoThin bool) (cc1Template, bool) {
+	key := cc1CacheKey(baseArgs, emitBitcode, ltoThin)
 	b.cc1Mu.Lock()
 	if tmpl, ok := b.cc1Cache[key]; ok {
 		b.cc1Mu.Unlock()
@@ -233,7 +244,7 @@ func (b *Backend) lookupOrProbeCC1(baseArgs []string, emitBitcode bool) (cc1Temp
 	// background so single-CGU or first-wave calls pay zero probe latency.
 	if b.clangIsApple {
 		b.cc1Mu.Unlock()
-		tmpl := b.probeCC1Template(baseArgs, emitBitcode)
+		tmpl := b.probeCC1Template(baseArgs, emitBitcode, ltoThin)
 		b.storeCC1Template(key, tmpl)
 		return tmpl, true
 	}
@@ -243,7 +254,7 @@ func (b *Backend) lookupOrProbeCC1(baseArgs []string, emitBitcode bool) (cc1Temp
 	baseCopy := slices.Clone(baseArgs)
 	go func() {
 		defer b.probeWG.Done()
-		tmpl := b.probeCC1Template(baseCopy, emitBitcode)
+		tmpl := b.probeCC1Template(baseCopy, emitBitcode, ltoThin)
 		b.storeCC1Template(key, tmpl)
 	}()
 	return cc1Template{}, false
@@ -281,10 +292,10 @@ func (b *Backend) invalidateCC1(key string) {
 	b.cc1Mu.Unlock()
 }
 
-func (b *Backend) probeCC1Template(baseArgs []string, emitBitcode bool) cc1Template {
+func (b *Backend) probeCC1Template(baseArgs []string, emitBitcode, ltoThin bool) cc1Template {
 	probeArgs := make([]string, 0, len(baseArgs)+6)
 	probeArgs = append(probeArgs, "-###")
-	probeArgs = append(probeArgs, driverArgsForArtifact(baseArgs, emitBitcode, cc1OutSentinel)...)
+	probeArgs = append(probeArgs, driverArgsForArtifact(baseArgs, emitBitcode, ltoThin, cc1OutSentinel)...)
 	cmd := exec.Command(b.clangPath, probeArgs...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

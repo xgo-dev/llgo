@@ -54,15 +54,23 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 		if fmvDispatchers[sym] {
 			flags |= FlagSkip
 		}
-		if strings.HasPrefix(sym, "rtti.promoted.") ||
-			(cgu.Debug != nil && strings.HasPrefix(sym, "(") && !strings.Contains(sym, "$") &&
-				(fn.DebugMeta == nil || fn.DebugMeta.Loc.Line == 0)) {
+		if fn.Spec.HasAttr(lir.AttrWrapper) {
 			flags |= FlagWrapper
+			if isWrapperSkipSym(sym) || isWrapperSkipSym(fn.Spec.OwnerSym) {
+				flags |= FlagSkip
+			}
+		} else if cgu.Debug != nil && strings.HasPrefix(sym, "(") && !strings.Contains(sym, "$") &&
+			(fn.DebugMeta == nil || fn.DebugMeta.Loc.Line == 0) {
+			flags |= FlagWrapper
+		}
+		goName := FormatGoFuncName(cgu.ID, sym)
+		if fn.Spec.OwnerSym != "" {
+			goName = FormatGoFuncName(cgu.ID, fn.Spec.OwnerSym)
 		}
 		meta := cguFuncMeta{
 			sym:    sym,
 			asmSym: asmSym,
-			goName: FormatGoFuncName(cgu.ID, sym),
+			goName: goName,
 			flags:  flags,
 		}
 		m[asmSym] = meta

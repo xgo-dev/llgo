@@ -2,6 +2,7 @@ package coro
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -32,7 +33,9 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan) bool 
 	if work == nil || plan == nil || plan.layout == nil || len(plan.sites) == 0 {
 		return false
 	}
-	if work.PkgPath() == "runtime" || isEffGateMutexSym(fn.Sym()) {
+	if work.PkgPath() == "runtime" || isEffGateMutexSym(fn.Sym()) ||
+		strings.HasSuffix(fn.Sym(), DeferUnwindSymSuffix) ||
+		strings.HasSuffix(fn.Sym(), ".$deferChain") {
 		return false
 	}
 	sig := fn.Sig()
@@ -260,6 +263,7 @@ func lowerSingleBodyFunc(
 	h *coroHelpers,
 	framePtrTID goir.TypeID,
 	slotTIDs []goir.TypeID,
+	baseOccupied map[string]bool,
 ) error {
 	fl := plan.layout
 	nSites := len(plan.sites)
@@ -358,7 +362,7 @@ func lowerSingleBodyFunc(
 	if plan.deferUnwindSym != "" && plan.deferStateVal != ssa.NoValue {
 		if stSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
 			stTID := fn.Value(plan.deferStateVal).TypeID()
-			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID)
+			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID, baseOccupied)
 			var stVal ssa.ValueID
 			if plan.deferStateInline {
 				stVal = fb.Block(bDisp).AddOp(goir.OpFieldAddr, stTID, ssa.NoValue, int64(4+stSlot), 0, 0, inFramePtr).ID()
@@ -554,7 +558,7 @@ func buildSingleBodyResumeTrampoline(
 ) error {
 	fl := plan.layout
 	fb := work.NewFuncBuilder(fl.resumeSym, h.resumeSigTID)
-	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline)
+	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline | goir.PolicyWrapper | goir.PolicyCoroResume)
 	fb.SetLoc(fn.Loc())
 
 	b0 := fb.AddBlock()

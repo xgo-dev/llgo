@@ -36,7 +36,10 @@ const (
 	AttrReadOnly
 	AttrMinSize
 	AttrOptNone
-	AttrNoTailCalls // Emit LLVM "disable-tail-calls"="true" to preserve Go call frames
+	AttrNoTailCalls  // Emit LLVM "disable-tail-calls"="true" to preserve Go call frames
+	AttrWrapper      // Compiler-synthesized transparent trampoline (sets objpcln FlagWrapper)
+	AttrStackRealign // Emit LLVM "stackrealign" for signal-redirected entrypoints (e.g. x86_64 rtPanicFault)
+	AttrUWTableAsync // Emit LLVM uwtable(async) for arbitrary-instruction fault unwinding (SetPanicOnFault)
 )
 
 type ParamAttr uint16
@@ -136,6 +139,7 @@ type PlatformAttr struct {
 // FuncSpec is the slim, backend-agnostic function contract.
 type FuncSpec struct {
 	Sym      string
+	OwnerSym string // Compiler-recorded owner symbol for synthesized coroutine companions
 	Sig      FuncSig
 	Linkage  Linkage
 	Vis      Visibility

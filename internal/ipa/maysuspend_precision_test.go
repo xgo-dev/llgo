@@ -155,12 +155,12 @@ func (s *precisionSuite) assertMaySuspend(t *testing.T, lowered *goir.Package, s
 		t.Errorf("%s: ExplainMaySuspend chain = %v, want empty for non-suspending func", sym, s.rep.Chain(sym))
 	}
 	if lowered != nil {
-		hasResume := lowered.Func(sym + "$resume").Valid()
+		hasResume := lowered.Func(sym+"$resume").Valid() || lowered.Func(sym+"$sb$resume").Valid()
 		if !want && hasResume {
-			t.Errorf("%s: unexpected $resume emitted for non-suspending func", sym)
+			t.Errorf("%s: unexpected $resume/$sb$resume emitted for non-suspending func", sym)
 		}
 		if want && !hasResume {
-			t.Errorf("%s: expected $resume emitted for suspending func", sym)
+			t.Errorf("%s: expected $resume/$sb$resume emitted for suspending func", sym)
 		}
 	}
 }

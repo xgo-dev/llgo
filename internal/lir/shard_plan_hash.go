@@ -291,6 +291,7 @@ func (s *shardHashScratch) writeGlobal(sym string, typeID TypeID, link Linkage, 
 func (s *shardHashScratch) writeFunc(f *Func, link Linkage, vis Visibility, includeBody, hasShardDebug bool) {
 	bh := &s.bh
 	bh.writeStr(f.Spec.Sym)
+	bh.writeStr(f.Spec.OwnerSym)
 	bh.writeU64(uint64(link))
 	bh.writeU64(uint64(vis))
 	bh.writeU64(uint64(f.Spec.Attr))

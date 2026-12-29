@@ -83,10 +83,19 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 	}
 	var curPCs [ehMaxTraceFrames]uintptr
 	var curEntries [ehMaxTraceFrames]uintptr
-	// Skip ehBacktrace (0) and ehInitPanicChainAndTrace (1).
-	curN := ehBacktrace(2, &curPCs[0], &curEntries[0], ehMaxTraceFrames, ehMaxTraceFrames)
+	var curFPs [ehMaxTraceFrames]uintptr
+	mp := gTLS.m
+	var fpPtr *uintptr
+	if ehWrapMaxFP(mp) != 0 {
+		fpPtr = &curFPs[0]
+	}
+	// Skip ehBacktraceWithFP (0) and ehInitPanicChainAndTrace (1).
+	curN := ehBacktraceWithFP(2, &curPCs[0], &curEntries[0], fpPtr, ehMaxTraceFrames, ehMaxTraceFrames)
 	if curN > ehMaxTraceFrames {
 		curN = ehMaxTraceFrames
+	}
+	if fpPtr != nil && curN > 0 {
+		curN = ehFilterSingleBodyPCs(mp, &curPCs[0], &curEntries[0], fpPtr, curN)
 	}
 	if prevEx == nil || prevEx.trace == nil || prevEx.trace.n <= 0 {
 		for i := 0; i < curN; i++ {
@@ -211,9 +220,6 @@ func ehBufHasSuffix(buf *[ehStrBufCap]byte, n int, suffix string) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
-	if ehBufHasSuffix(buf, n, "$deferUnwind") || ehBufHasSuffix(buf, n, "$resumeUnwind") {
-		return true
-	}
 	if printed == 0 && ehBufEquals(buf, n, "runtime.gopanic") {
 		return true
 	}
@@ -225,7 +231,11 @@ func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 		ehBufEquals(buf, n, "runtime.ehPrintTrace") ||
 		ehBufEquals(buf, n, "runtime.ehRaisePanicVal") ||
 		ehBufEquals(buf, n, "runtime.ehRaiseFaultVal") ||
+		ehBufEquals(buf, n, "runtime.panicDeferResume") ||
+		ehBufEquals(buf, n, "runtime.ehDrivePanicDeferChild") ||
+		ehBufEquals(buf, n, "runtime.goexitDeferResume") ||
 		ehBufEquals(buf, n, "runtime.rtPanicFault") ||
+		ehBufEquals(buf, n, "runtime.rtArm64FaultTrampoline") ||
 		ehBufEquals(buf, n, "runtime.rtCapturePanicStack") ||
 		ehBufEquals(buf, n, "__llgo_rt_capture_panic_stack") ||
 		ehBufEquals(buf, n, "runtime.rtRuntimeErrorPanic") ||
@@ -260,6 +270,8 @@ func ehIsStopFrameName(buf *[ehStrBufCap]byte, n int) bool {
 		ehBufEquals(buf, n, "runtime.rtStepGResume") ||
 		ehBufEquals(buf, n, "runtime.rtStepG") ||
 		ehBufEquals(buf, n, "runtime.rtRunCoroChain") ||
+		ehBufEquals(buf, n, "runtime.rtCoroRunInitial") ||
+		ehBufEquals(buf, n, "runtime.rtCoroRunResume") ||
 		ehBufEquals(buf, n, "runtime.rtRunMain") ||
 		ehBufEquals(buf, n, "runtime.rtWorkerLoop") ||
 		ehBufEquals(buf, n, "runtime.rtWorkerEntry") ||
@@ -366,6 +378,9 @@ func ehPrintTrace(tr *ehPanicTrace) {
 		}
 		pe := ehPCLNFindEntryNoAlloc(q)
 		if pe == nil {
+			if rtIsFaultTrampolinePC(rawPC, entry) {
+				continue
+			}
 			if printed > 0 {
 				continue
 			}
