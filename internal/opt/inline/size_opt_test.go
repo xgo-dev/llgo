@@ -113,3 +113,98 @@ func TestSizeOptInlinerDiscipline(t *testing.T) {
 		}
 	}
 }
+
+func TestSizeOptSingleUsePrivateAndDevirtWrapper(t *testing.T) {
+	// Verify:
+	// 1. A single-use private helper with cost ~44 (like reflect.mapassign_faststr)
+	//    inlines under -Os because inlining eliminates the helper without duplication.
+	// 2. A compact straight-line wrapper that locally creates an interface via a
+	//    non-suspending call and dispatches an interface method (like sha256.Sum256)
+	//    inlines under -Os even when IPA conservatively marks OpIfaceCall MaySuspend.
+	pkg := goir.NewPackage("example.com/szopt2", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	writerMeth := goir.MethodDesc{Name: "Write", SigID: pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)}
+	writerIface := pkg.AddInterfaceType("example.com/szopt2.Writer", []goir.MethodDesc{writerMeth})
+
+	fnSig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	newSig := pkg.AddFuncType(nil, []goir.TypeID{writerIface}, directive.CallConvGo, false)
+	paramIfaceSig := pkg.AddFuncType([]goir.TypeID{writerIface, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	// Single-use private helper (~42 ops): must inline into OnlyCaller under -Os.
+	fbSingle := pkg.NewFuncBuilder("example.com/szopt2.singleUseHelper", fnSig)
+	bs := fbSingle.NewBlock()
+	acc := fbSingle.Param(0)
+	c1 := bs.AddConstInt(i64, 1).ID()
+	for range 40 {
+		acc = bs.AddOp(goir.OpXor, i64, 0, 0, 0, 0, acc, c1).ID()
+	}
+	bs.Set(goir.Ret(acc))
+	pkg.AddFunc(fbSingle)
+
+	// Non-suspending constructor returning Writer interface (PolicyNoInline keeps
+	// OpCall newWriter inside sumWrapper, matching L2 cross-package sha256.Sum256).
+	fbNew := pkg.NewFuncBuilder("example.com/szopt2.newWriter", newSig)
+	fbNew.SetPolicy(goir.PolicyNoInline)
+	bn := fbNew.NewBlock()
+	bn.Set(goir.Ret(bn.AddConstNil(writerIface).ID()))
+	pkg.AddFunc(fbNew)
+	symNew := pkg.AddSymbol("example.com/szopt2.newWriter")
+
+	// Local-interface devirt wrapper (like sha256.Sum256): calls newWriter + Write.
+	fbDevirt := pkg.NewFuncBuilder("example.com/szopt2.sumWrapper", fnSig)
+	bd := fbDevirt.NewBlock()
+	wRes, m1 := bd.AddCall(fbDevirt.InitMem(), symNew, []goir.TypeID{writerIface})
+	rRes, _ := bd.AddMemOp(goir.OpIfaceCall, m1.ID(), 0, pkg.AddSymbol("Write"), 0, []goir.TypeID{i64}, wRes[0].ID(), fbDevirt.Param(0))
+	bd.Set(goir.Ret(rRes[0].ID()))
+	pkg.AddFunc(fbDevirt)
+
+	// Caller-supplied interface wrapper (NO local interface construction):
+	// must NOT inline at multi-site when IPA marks it MaySuspend.
+	fbParamIface := pkg.NewFuncBuilder("example.com/szopt2.paramIfaceWrapper", paramIfaceSig)
+	bp := fbParamIface.NewBlock()
+	pRes, _ := bp.AddMemOp(goir.OpIfaceCall, fbParamIface.InitMem(), 0, pkg.AddSymbol("Write"), 0, []goir.TypeID{i64}, fbParamIface.Param(0), fbParamIface.Param(1))
+	bp.Set(goir.Ret(pRes[0].ID()))
+	pkg.AddFunc(fbParamIface)
+
+	symSingle := pkg.AddSymbol("example.com/szopt2.singleUseHelper")
+	symDevirt := pkg.AddSymbol("example.com/szopt2.sumWrapper")
+	symParamIface := pkg.AddSymbol("example.com/szopt2.paramIfaceWrapper")
+
+	// Two callers invoke sumWrapper and paramIfaceWrapper; only Caller1 invokes singleUseHelper.
+	fbC1 := pkg.NewFuncBuilder("example.com/szopt2.Caller1", paramIfaceSig)
+	bc1 := fbC1.NewBlock()
+	r1, mc1 := bc1.AddCall(fbC1.InitMem(), symSingle, []goir.TypeID{i64}, fbC1.Param(1))
+	r2, mc2 := bc1.AddCall(mc1.ID(), symDevirt, []goir.TypeID{i64}, r1[0].ID())
+	r3, _ := bc1.AddCall(mc2.ID(), symParamIface, []goir.TypeID{i64}, fbC1.Param(0), r2[0].ID())
+	bc1.Set(goir.Ret(r3[0].ID()))
+	pkg.AddFunc(fbC1)
+
+	fbC2 := pkg.NewFuncBuilder("example.com/szopt2.Caller2", paramIfaceSig)
+	bc2 := fbC2.NewBlock()
+	q1, mq1 := bc2.AddCall(fbC2.InitMem(), symDevirt, []goir.TypeID{i64}, fbC2.Param(1))
+	q2, _ := bc2.AddCall(mq1.ID(), symParamIface, []goir.TypeID{i64}, fbC2.Param(0), q1[0].ID())
+	bc2.Set(goir.Ret(q2[0].ID()))
+	pkg.AddFunc(fbC2)
+
+	pkg.Freeze()
+	sum := goir.ComputeSummary(pkg)
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{sum}, [32]byte{11})
+
+	work := pkg.Derive()
+	if err := inline.Run(work, facts, inline.Options{OptimizeSize: true}); err != nil {
+		t.Fatalf("inline.Run(-Os): %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify: %v", err)
+	}
+	irC1 := work.Func("example.com/szopt2.Caller1").String()
+	if strings.Contains(irC1, "singleUseHelper") {
+		t.Fatalf("-Os expected singleUseHelper inlined into Caller1:\n%s", irC1)
+	}
+	if strings.Contains(irC1, "sumWrapper") {
+		t.Fatalf("-Os expected local-interface sumWrapper inlined into Caller1:\n%s", irC1)
+	}
+	if !strings.Contains(irC1, "paramIfaceWrapper") {
+		t.Fatalf("-Os must NOT inline caller-supplied MaySuspend paramIfaceWrapper:\n%s", irC1)
+	}
+}

@@ -89,7 +89,7 @@ func TestShardBalanceDefaultThresholdsIsolateMediumPackagesAndSoloUnits(t *testi
 	cgu := lir.NewCGU("example.com/mediumpkg", 8)
 	i64 := cgu.AddType(lir.PhysI64, 8, 8)
 
-	// One heavy unit exceeding DefaultSoloFuncWeight (5632) with values alone.
+	// One heavy unit exceeding DefaultSoloFuncWeight with values alone.
 	heavy := cgu.AddFunc(lir.FuncSpec{
 		Sym:     "example.com/mediumpkg.HeavyParser",
 		Linkage: lir.LinkExternal,
@@ -98,13 +98,13 @@ func TestShardBalanceDefaultThresholdsIsolateMediumPackagesAndSoloUnits(t *testi
 	hb := heavy.AddBlock()
 	acc := heavy.AddValue(hb, lir.OpParam, i64, 0, "")
 	one := heavy.AddValue(hb, lir.OpConstInt, i64, 1, "")
-	for range 5700 {
+	for range lir.DefaultSoloFuncWeight + 64 {
 		acc = heavy.AddValue(hb, lir.OpIAdd, i64, 0, "", acc, one)
 	}
 	heavy.SetBlock(hb, lir.BlockRet, []ssa.ValueID{acc}, nil)
 
-	// 140 ordinary functions with moderate weight (~250 each -> total > DefaultTargetShardWeight=32768).
-	for i := range 140 {
+	// 320 ordinary functions with moderate weight (~200 each -> total > DefaultTargetShardWeight).
+	for i := range 320 {
 		f := cgu.AddFunc(lir.FuncSpec{
 			Sym:     fmt.Sprintf("example.com/mediumpkg.Fn%03d", i),
 			Linkage: lir.LinkExternal,
@@ -113,7 +113,7 @@ func TestShardBalanceDefaultThresholdsIsolateMediumPackagesAndSoloUnits(t *testi
 		b := f.AddBlock()
 		v := f.AddValue(b, lir.OpParam, i64, 0, "")
 		c := f.AddValue(b, lir.OpConstInt, i64, int64(i+1), "")
-		for range 250 {
+		for range 200 {
 			v = f.AddValue(b, lir.OpIAdd, i64, 0, "", v, c)
 		}
 		f.SetBlock(b, lir.BlockRet, []ssa.ValueID{v}, nil)
@@ -139,7 +139,7 @@ func TestShardBalanceDefaultThresholdsIsolateMediumPackagesAndSoloUnits(t *testi
 		t.Fatalf("expected HeavyParser to receive dedicated #solo shard under default options")
 	}
 	if bucketCount != 4 {
-		t.Fatalf("expected 4 balanced buckets for 141 real units under default options, got %d", bucketCount)
+		t.Fatalf("expected 4 balanced buckets for 321 real units under default options, got %d", bucketCount)
 	}
 
 	// Parallel materialization determinism check.

@@ -24,7 +24,7 @@ import (
 //     MaySafepoint when GC is active).
 func AnalyzeChecked(summaries []*goir.RawSummary, opts PlanOptions) (*ProgramFacts, error) {
 	facts := Analyze(summaries, opts)
-	if err := VerifyProgramContracts(summaries, facts, opts); err != nil {
+	if err := verifyProgramContractsMode(summaries, facts, opts, goir.VerifyEnabled()); err != nil {
 		return nil, err
 	}
 	return facts, nil
@@ -33,6 +33,10 @@ func AnalyzeChecked(summaries []*goir.RawSummary, opts PlanOptions) (*ProgramFac
 // VerifyProgramContracts verifies compile-time //go:nosplit non-suspension and
 // closed-world package runtime contract invariants against summaries and facts.
 func VerifyProgramContracts(summaries []*goir.RawSummary, facts *ProgramFacts, opts PlanOptions) error {
+	return verifyProgramContractsMode(summaries, facts, opts, true)
+}
+
+func verifyProgramContractsMode(summaries []*goir.RawSummary, facts *ProgramFacts, opts PlanOptions, checkRuntimeContracts bool) error {
 	if facts == nil || len(summaries) == 0 {
 		return nil
 	}
@@ -77,7 +81,7 @@ func VerifyProgramContracts(summaries []*goir.RawSummary, facts *ProgramFacts, o
 		}
 	}
 
-	// 1. Default-on transitive //go:nosplit non-suspension check.
+	// 1. Always-on transitive //go:nosplit non-suspension check (user-facing LLGO0176).
 	for _, item := range noSplits {
 		sym := item.fs.Sym
 		ff := facts.Func(sym)
@@ -94,8 +98,8 @@ func VerifyProgramContracts(summaries []*goir.RawSummary, facts *ProgramFacts, o
 		)
 	}
 
-	// 2. First-class closed-world package runtime verification.
-	if rtSum == nil {
+	// 2. Closed-world internal runtime contract self-check (tests / -verify / LLGO_VERIFY=1).
+	if !checkRuntimeContracts || rtSum == nil {
 		return nil
 	}
 	presentPkgs := make(map[string]bool, len(summaries))

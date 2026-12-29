@@ -92,7 +92,8 @@ func (d *Driver) compileAndCachePlannedShard(
 	counters *codegenCounters,
 	trace *traceRecorder,
 ) (ArtifactRef, error) {
-	release, aerr := codegenSem.Acquire(tCtx, taskWeight)
+	slots := codegenShardSlots(codegenSem.Cap(), taskWeight)
+	release, aerr := codegenSem.AcquireSlots(tCtx, taskWeight, slots)
 	if aerr != nil {
 		return ArtifactRef{}, aerr
 	}

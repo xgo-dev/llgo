@@ -637,7 +637,7 @@ func shardManifestConfig(pkgCfg [32]byte, opts lir.ShardOptions) [32]byte {
 	h := sha256.New()
 	h.Write([]byte("llgo-shard-manifest-v1\x00"))
 	h.Write(pkgCfg[:])
-	for _, v := range []int{opts.TargetShardWeight, opts.SoloFuncWeight, opts.MaxShards, opts.MinFuncsToShard, opts.FixedBuckets} {
+	for _, v := range []int{opts.TargetShardWeight, opts.SoloFuncWeight, opts.MaxShards, opts.MinFuncsToShard, opts.FixedBuckets, opts.MinDataShardWeight} {
 		writeU64(h, uint64(v))
 	}
 	var out [32]byte

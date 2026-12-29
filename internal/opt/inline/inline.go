@@ -274,9 +274,12 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 					}
 				case goir.OpCallIndirect:
 					if sym, _, ok := resolveIndirectClosureCall(f, v); ok {
-						if targetIdx, ok := idxBySym[sym]; ok && targetIdx != i && !seen[targetIdx] {
-							seen[targetIdx] = true
-							adj[i] = append(adj[i], targetIdx)
+						if targetIdx, ok := idxBySym[sym]; ok {
+							localCalls[sym]++
+							if targetIdx != i && !seen[targetIdx] {
+								seen[targetIdx] = true
+								adj[i] = append(adj[i], targetIdx)
+							}
 						}
 					}
 				}
@@ -326,6 +329,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	}
 	if pkg.IsFrozen() {
 		return fmt.Errorf("inline: expected mutable working package from opt.Run")
+	}
+	if opts.OptimizeSize && pkg.Policy().IsRuntimePkg() {
+		opts.OptimizeSize = false
 	}
 	lim := resolveInlineLimits(opts)
 	pgoProf := opts.PGO

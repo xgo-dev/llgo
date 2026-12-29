@@ -40,7 +40,7 @@ func EmitIRWithCABIRegistry(cgu *lir.CGU, opts backend.Options, reg *cabi.Regist
 	if err != nil {
 		return "", err
 	}
-	return emitModuleIR(cgu, rt, opts, false, reg)
+	return emitModuleIR(cgu, rt, opts, irCompat{}, reg)
 }
 
 type autoFuncDecl struct {
@@ -59,12 +59,12 @@ type ctorEntry struct {
 }
 
 type emitter struct {
-	cgu             *lir.CGU
-	rt              resolvedTarget
-	cabiTarget      cabi.Target
-	cabiReg         *cabi.Registry
-	opts            backend.Options
-	legacyNoCapture bool
+	cgu        *lir.CGU
+	rt         resolvedTarget
+	cabiTarget cabi.Target
+	cabiReg    *cabi.Registry
+	opts       backend.Options
+	compat     irCompat
 
 	typeCache []string
 
@@ -94,35 +94,35 @@ type emitter struct {
 	out strings.Builder
 }
 
-func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyNoCapture bool, cabiReg *cabi.Registry) (string, error) {
-	return emitModuleIRMode(cgu, rt, opts, legacyNoCapture, false, cabiReg)
+func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, cabiReg *cabi.Registry) (string, error) {
+	return emitModuleIRMode(cgu, rt, opts, compat, false, cabiReg)
 }
 
-func emitModuleIRLineTables(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyNoCapture bool) (string, error) {
-	return emitModuleIRMode(cgu, rt, opts, legacyNoCapture, true, nil)
+func emitModuleIRLineTables(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat) (string, error) {
+	return emitModuleIRMode(cgu, rt, opts, compat, true, nil)
 }
 
-func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyNoCapture, lineTableOnly bool, cabiReg *cabi.Registry) (string, error) {
+func emitModuleIRMode(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, lineTableOnly bool, cabiReg *cabi.Registry) (string, error) {
 	if cabiReg == nil {
 		cabiReg = cabi.DefaultRegistry()
 	}
 	e := &emitter{
-		cgu:             cgu,
-		rt:              rt,
-		cabiTarget:      resolveCABITarget(opts.Target, rt),
-		cabiReg:         cabiReg,
-		opts:            opts,
-		legacyNoCapture: legacyNoCapture,
-		lineTableOnly:   lineTableOnly,
-		typeCache:       make([]string, cgu.NumTypes()),
-		definedGlobals:  make(map[string]bool, len(cgu.Globals)),
-		definedFuncs:    make(map[string]*lir.Func, len(cgu.Funcs)),
-		funcCABIPlans:   make(map[string]*cabi.Plan),
-		autoFuncs:       make(map[string]*autoFuncDecl),
-		refExtGlobals:   make(map[string]bool),
-		attrGroupID:     make(map[string]int),
-		profLikelyMD:    -1,
-		profUnlikelyMD:  -1,
+		cgu:            cgu,
+		rt:             rt,
+		cabiTarget:     resolveCABITarget(opts.Target, rt),
+		cabiReg:        cabiReg,
+		opts:           opts,
+		compat:         compat,
+		lineTableOnly:  lineTableOnly,
+		typeCache:      make([]string, cgu.NumTypes()),
+		definedGlobals: make(map[string]bool, len(cgu.Globals)),
+		definedFuncs:   make(map[string]*lir.Func, len(cgu.Funcs)),
+		funcCABIPlans:  make(map[string]*cabi.Plan),
+		autoFuncs:      make(map[string]*autoFuncDecl),
+		refExtGlobals:  make(map[string]bool),
+		attrGroupID:    make(map[string]int),
+		profLikelyMD:   -1,
+		profUnlikelyMD: -1,
 	}
 
 	if err := e.prescanModule(); err != nil {
@@ -342,7 +342,7 @@ func (e *emitter) registerAutoCallVal(fn *lir.Func, v *lir.Value) error {
 
 	if e.cabiReg.NeedsCABI(cc) {
 		sig := e.buildCallCABISig(v, cc, callSig, hasCallSig, false)
-		plan, err := cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, sig, e.legacyNoCapture)
+		plan, err := cabi.ComputePlanWithRegistry(e.cabiReg, e.cabiTarget, e.cgu, sig, e.compat.legacyNoCapture)
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 		}

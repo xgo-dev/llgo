@@ -26,7 +26,11 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 		rtReflectPackARM64Fallback(regArgs, stackArgs, stackRetOffset, info, &packed)
 	}
 	if packed.overflow {
-		rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 16-word buffer")
+		rtRuntimeErrorPanic("runtime.reflectcall: stack argument frame exceeds 1024-word buffer")
+		return
+	}
+	if len(packed.stkDyn) > 0 {
+		rtReflectCallDispatchWide(fn, stackArgs, stackArgsSize, stackRetOffset, regArgs, info, shape, &packed)
 		return
 	}
 
@@ -190,41 +194,23 @@ func rtReflectPackARM64Fallback(regArgs *abi.RegArgs, stackArgs unsafe.Pointer, 
 			nFl = info.argFloatWords - 8
 		}
 		for i := 0; i < nFl; i++ {
-			dst.stk[i] = uintptr(regArgs.Floats[8+i])
+			dst.pushStackWord(uintptr(regArgs.Floats[8+i]))
 		}
 		if stackRetOffset > 0 {
-			var tail [16]uintptr
-			rtReflectLoadStackWords(stackArgs, stackRetOffset, &tail)
-			tailWords := int((uintptr(stackRetOffset) + unsafe.Sizeof(uintptr(0)) - 1) / unsafe.Sizeof(uintptr(0)))
-			if nFl+tailWords > len(dst.stk) {
-				dst.overflow = true
-				return
-			}
-			for i := 0; i < tailWords; i++ {
-				dst.stk[nFl+i] = tail[i]
-			}
+			dst.pushStackBytes(stackArgs, uintptr(stackRetOffset))
 		}
 		return
 	}
 	if stackRetOffset == 0 {
 		for i := 0; i < 8; i++ {
-			dst.stk[i] = regArgs.Ints[8+i]
+			dst.pushStackWord(regArgs.Ints[8+i])
 		}
 	} else if hasHighInts {
 		for i := 0; i < 8; i++ {
-			dst.stk[i] = regArgs.Ints[8+i]
+			dst.pushStackWord(regArgs.Ints[8+i])
 		}
-		var tail [16]uintptr
-		rtReflectLoadStackWords(stackArgs, stackRetOffset, &tail)
-		tailWords := int((uintptr(stackRetOffset) + unsafe.Sizeof(uintptr(0)) - 1) / unsafe.Sizeof(uintptr(0)))
-		if 8+tailWords > len(dst.stk) {
-			dst.overflow = true
-			return
-		}
-		for i := 0; i < tailWords; i++ {
-			dst.stk[8+i] = tail[i]
-		}
+		dst.pushStackBytes(stackArgs, uintptr(stackRetOffset))
 	} else {
-		rtReflectLoadStackWords(stackArgs, stackRetOffset, &dst.stk)
+		dst.pushStackBytes(stackArgs, uintptr(stackRetOffset))
 	}
 }

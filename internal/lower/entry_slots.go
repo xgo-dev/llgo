@@ -207,19 +207,9 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 			v := gb.Value(vi)
 			switch v.Op() {
 			case goir.OpDeferPush:
-				fl.hasDefer = true
-				idx := len(fl.defers)
-				argTypes := make([]goir.Type, v.NumArgs())
-				for i := range argTypes {
-					argTypes[i] = v.Arg(i).Type()
+				if err := fl.recordDeferEntry(v, allocSlot); err != nil {
+					return err
 				}
-				fl.defers = append(fl.defers, deferEntry{
-					bit:      uint(idx),
-					sym:      v.SymName(),
-					argTypes: argTypes,
-					argSlots: make([]ssa.ValueID, len(argTypes)),
-				})
-				fl.deferByGoIRVal[v.ID()] = idx
 			case goir.OpAlloc:
 				allocT := fl.allocElemType(v)
 				if allocT.Size() > 0 && allocT.Size() <= maxStackSlotBytes {

@@ -119,9 +119,13 @@ func osSigUnblockAndRaise(sig int32) {
 }
 
 func osSetItimerProf(usec int) {
+	sec := int64(usec / 1_000_000)
+	rem := int32(usec % 1_000_000)
 	it := darwinItimervalT{
-		intervalUsec: int32(usec),
-		valueUsec:    int32(usec),
+		intervalSec:  sec,
+		intervalUsec: rem,
+		valueSec:     sec,
+		valueUsec:    rem,
 	}
 	_ = darwinSetitimer(2, unsafe.Pointer(&it), nil)
 }

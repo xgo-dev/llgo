@@ -18,6 +18,7 @@ import (
 
 type semWaiter struct {
 	weight int64
+	slots  int
 	seq    uint64
 	ch     chan struct{}
 	index  int
@@ -70,19 +71,37 @@ func newPrioritySem(capacity int) *prioritySem {
 	return &prioritySem{cap: capacity}
 }
 
+func (s *prioritySem) Cap() int {
+	if s == nil {
+		return 1
+	}
+	return s.cap
+}
+
 func (s *prioritySem) Acquire(ctx context.Context, weight int64) (func(), error) {
+	return s.AcquireSlots(ctx, weight, 1)
+}
+
+func (s *prioritySem) AcquireSlots(ctx context.Context, weight int64, slots int) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if slots < 1 {
+		slots = 1
+	}
+	if slots > s.cap {
+		slots = s.cap
+	}
 	s.mu.Lock()
-	if s.inUse < s.cap {
-		s.inUse++
+	if len(s.waiters) == 0 && s.inUse+slots <= s.cap {
+		s.inUse += slots
 		s.mu.Unlock()
-		return s.release, nil
+		return func() { s.releaseSlots(slots) }, nil
 	}
 	s.nextSeq++
 	w := &semWaiter{
 		weight: weight,
+		slots:  slots,
 		seq:    s.nextSeq,
 		ch:     make(chan struct{}),
 		index:  -1,
@@ -92,32 +111,44 @@ func (s *prioritySem) Acquire(ctx context.Context, weight int64) (func(), error)
 
 	select {
 	case <-w.ch:
-		return s.release, nil
+		return func() { s.releaseSlots(slots) }, nil
 	case <-ctx.Done():
+		var wake []*semWaiter
 		s.mu.Lock()
 		if w.index >= 0 {
 			heap.Remove(&s.waiters, w.index)
+			for len(s.waiters) > 0 && s.inUse+s.waiters[0].slots <= s.cap {
+				nxt := heap.Pop(&s.waiters).(*semWaiter)
+				s.inUse += nxt.slots
+				wake = append(wake, nxt)
+			}
 			s.mu.Unlock()
+			for _, nxt := range wake {
+				close(nxt.ch)
+			}
 			return nil, ctx.Err()
 		}
 		s.mu.Unlock()
-		// A slot was concurrently handed to w right as ctx cancelled; release it.
+		// A reservation was concurrently handed to w right as ctx cancelled; release it.
 		<-w.ch
-		s.release()
+		s.releaseSlots(slots)
 		return nil, ctx.Err()
 	}
 }
 
-func (s *prioritySem) release() {
+func (s *prioritySem) releaseSlots(slots int) {
+	var wake []*semWaiter
 	s.mu.Lock()
-	if len(s.waiters) > 0 {
+	s.inUse -= slots
+	for len(s.waiters) > 0 && s.inUse+s.waiters[0].slots <= s.cap {
 		w := heap.Pop(&s.waiters).(*semWaiter)
-		s.mu.Unlock()
-		close(w.ch)
-		return
+		s.inUse += w.slots
+		wake = append(wake, w)
 	}
-	s.inUse--
 	s.mu.Unlock()
+	for _, w := range wake {
+		close(w.ch)
+	}
 }
 
 type weightedCodegenTask struct {
@@ -203,6 +234,7 @@ const (
 	// heavyShardWeightThreshold identifies unusually large LIR shards whose
 	// native clang -O2 processes each consume hundreds of MiB of C++ RSS.
 	heavyShardWeightThreshold int64 = 65536
+	giantShardWeightThreshold int64 = 262144
 	heavyShardNativeEstBytes  int64 = 768 << 20
 	heavyShardMaxParallel           = 4
 )
@@ -251,6 +283,37 @@ func maybeReclaimGiantPkgMemory(estBytes int64) {
 	}
 	runtime.GC()
 	debug.FreeOSMemory()
+}
+
+// codegenShardSlots returns the number of global codegenSem slots reserved by
+// a single shard compile of the given weight. Normal shards take 1 slot; giant
+// heavyweight shards reserve proportionally more slots based on GOMEMLIMIT so
+// concurrent native clang processes stay within the memory budget without any
+// serial barrier or forced runtime.GC() stall.
+func codegenShardSlots(workerCap int, weight int64) int {
+	return codegenShardSlotsForLimit(workerCap, weight, debug.SetMemoryLimit(-1))
+}
+
+func codegenShardSlotsForLimit(workerCap int, weight, memLimit int64) int {
+	workerCap = max(workerCap, 1)
+	if weight < heavyShardWeightThreshold*2 || workerCap <= 1 {
+		return 1
+	}
+	if weight < giantShardWeightThreshold {
+		// Moderately large shards (128K..256K weight) take 2 slots on wide
+		// machines so normal large packages keep high parallelism while
+		// gently bounding peak native clang memory.
+		return min(2, workerCap)
+	}
+	heavyCap := heavyShardMaxParallel
+	if memLimit > 0 && memLimit < math.MaxInt64 {
+		byLimit := max(int(memLimit/heavyShardNativeEstBytes), 1)
+		if byLimit < heavyCap {
+			heavyCap = byLimit
+		}
+	}
+	slots := (workerCap + heavyCap - 1) / heavyCap
+	return max(1, min(slots, workerCap))
 }
 
 // codegenTaskParallelCap bounds intra-package shard parallelism for giant

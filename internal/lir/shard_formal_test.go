@@ -437,10 +437,11 @@ func buildUnbalancedLargeCGU(editConst int64) *lir.CGU {
 
 func TestFormalGroup2_DeterministicHybridCGUSharding(t *testing.T) {
 	opts := lir.ShardOptions{
-		TargetShardWeight: 100,
-		SoloFuncWeight:    100,
-		MaxShards:         8,
-		MinFuncsToShard:   8,
+		TargetShardWeight:  100,
+		SoloFuncWeight:     100,
+		MaxShards:          8,
+		MinFuncsToShard:    8,
+		MinDataShardWeight: 1,
 	}
 
 	cguA := buildUnbalancedLargeCGU(100)

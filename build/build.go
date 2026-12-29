@@ -141,6 +141,7 @@ type Config struct {
 	LLVMPGO              string   // LLVM IR PGO (-llvmpgo=off|generate|<indexed.profdata>)
 	PthreadStackSize     int64    // Custom worker thread / Wasm stack size in bytes (0 uses platform default)
 	ForceEspClang        bool     // Force using Espressif Clang toolchain (-force-esp-clang)
+	VerifyIR             bool     // Enable internal compiler IR verification passes (-verify)
 	DebugTrace           string   // Optional Chrome/Perfetto JSON build trace path
 	Jobs                 int
 	Test                 TestOptions // Test flags and streaming outputs for Session.Test / Driver.Test

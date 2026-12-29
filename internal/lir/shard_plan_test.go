@@ -339,11 +339,12 @@ func verifyLazyPlanMatchesEager(t *testing.T, cgu *lir.CGU, opts lir.ShardOption
 // mutants breaking digest sensitivity.
 func TestFormalLazyShardPlanEquivalence(t *testing.T) {
 	opts := lir.ShardOptions{
-		TargetShardWeight: 40,
-		SoloFuncWeight:    100,
-		MaxShards:         8,
-		MinFuncsToShard:   4,
-		FixedBuckets:      3,
+		TargetShardWeight:  40,
+		SoloFuncWeight:     100,
+		MaxShards:          8,
+		MinFuncsToShard:    4,
+		FixedBuckets:       3,
+		MinDataShardWeight: 1,
 	}
 
 	// 1. Small bypass CGUs (single-shard zero-copy, MaxShards=1, decl-only, solo-only).

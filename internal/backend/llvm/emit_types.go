@@ -191,7 +191,7 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 		}
 	}
 	if p.IsNoCapture() {
-		if e.legacyNoCapture {
+		if e.compat.legacyNoCapture {
 			parts = append(parts, "nocapture")
 		} else {
 			parts = append(parts, "captures(none)")
@@ -319,10 +319,16 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 		// coroutine functions except panic-only stubs, direct gopanic callers,
 		// and functions carrying unwinding/indirect inlined call sites whose
 		// call-site line or DW_TAG_inlined_subroutine ranges must stay exact.
+		// Upstream LLVM 23 promoted nooutline to an unquoted enum attribute;
+		// LLVM <= 22 and Apple Clang require the quoted string attribute.
 		needNoOutline := (e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz) ||
 			funcNeedsLineTableNoOutline(fn)
 		if needNoOutline {
-			attrs = append(attrs, "nooutline")
+			if e.compat.enumNoOutline {
+				attrs = append(attrs, "nooutline")
+			} else {
+				attrs = append(attrs, `"nooutline"`)
+			}
 		}
 	}
 	if isDef && e.rt.cpu != "" && e.rt.cpu != "generic" {

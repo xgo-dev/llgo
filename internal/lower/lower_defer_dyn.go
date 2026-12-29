@@ -147,6 +147,10 @@ func (fl *funcLowerer) uniqueDynamicDeferSites() (siteOf []int, reps []int) {
 		for _, at := range d.argTypes {
 			fmt.Fprintf(&key, "|%d", at.ID())
 		}
+		key.WriteByte('>')
+		for _, rt := range d.resTypes {
+			fmt.Fprintf(&key, "|%d", rt.ID())
+		}
 		k := key.String()
 		if id, ok := seen[k]; ok {
 			siteOf[i] = id
@@ -212,6 +216,67 @@ func (fl *funcLowerer) lowerDeferPushDynamic(v goir.Value, idx int) error {
 
 // emitDeferInvoke emits one deferred call (direct or indirect funcval) with
 // BlockInvoke unwind protection, routing normal completion (and caught nested
+// recordDeferEntry extracts argument and discarded result types for an
+// OpDeferPush instruction and pre-allocates any scratch sret buffer needed
+// when invoking a non-void deferred callee with an sret return convention.
+func (fl *funcLowerer) recordDeferEntry(v goir.Value, allocSlot func(size, align int64, name string) ssa.ValueID) error {
+	fl.hasDefer = true
+	idx := len(fl.defers)
+	sym := v.SymName()
+	argTypes := make([]goir.Type, v.NumArgs())
+	for i := range argTypes {
+		argTypes[i] = v.Arg(i).Type()
+	}
+	var resTypes []goir.Type
+	extractRes := func(ft goir.Type) {
+		if ft.Valid() && ft.Kind() == goir.TypeFunc && ft.NumResults() > 0 {
+			resTypes = make([]goir.Type, ft.NumResults())
+			for i := range resTypes {
+				resTypes[i] = ft.Result(i)
+			}
+		}
+	}
+	if v.AuxType() != 0 {
+		extractRes(fl.pl.pkg.Type(v.AuxType()))
+	} else if sym == "" && len(argTypes) >= 1 && argTypes[0].Kind() == goir.TypeFunc {
+		extractRes(argTypes[0])
+	} else if sym != "" {
+		if callee := fl.pl.pkg.Func(sym); callee.Valid() {
+			extractRes(callee.Sig())
+		}
+	}
+	var sretSlot ssa.ValueID
+	if len(resTypes) > 0 {
+		sigArgTypes := argTypes
+		if sym == "" && len(argTypes) >= 1 {
+			sigArgTypes = argTypes[1:]
+		} else if sym != "" && len(argTypes) >= 1 && argTypes[0].Kind() == goir.TypeFunc {
+			if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().NumParams() == len(argTypes)-1 {
+				sigArgTypes = argTypes[1:]
+			}
+		}
+		ls, err := fl.tl.lowerCallSig(sigArgTypes, resTypes, directive.CallConvGo, false)
+		if err != nil {
+			return err
+		}
+		if ls.hasSRet {
+			sretSlot = allocSlot(ls.sretSize, ls.sretAlign, fmt.Sprintf("defer_sret_%d", idx))
+		}
+	}
+	fl.defers = append(fl.defers, deferEntry{
+		bit:      uint(idx),
+		sym:      sym,
+		argTypes: argTypes,
+		resTypes: resTypes,
+		argSlots: make([]ssa.ValueID, len(argTypes)),
+		sretSlot: sretSlot,
+	})
+	fl.deferByGoIRVal[v.ID()] = idx
+	return nil
+}
+
+// emitDeferInvoke emits a single deferred call with BlockInvoke unwind
+// protection, routing panics to routeUnwindToDeferDrain (or collecting caught
 // panics when activeEx != ssa.NoValue) to bNorm. It returns the exception
 // values entering bNorm in exact SetBlock predecessor order.
 func (fl *funcLowerer) emitDeferInvoke(
@@ -226,7 +291,16 @@ func (fl *funcLowerer) emitDeferInvoke(
 	var normExIn []ssa.ValueID
 	bCallBlk := bStart
 
+	var ls loweredSig
+	var err error
 	if d.sym == "" && len(callArgs) >= 1 {
+		if len(d.argTypes) > 1 {
+			sigArgTypes = d.argTypes[1:]
+		}
+		ls, err = fl.tl.lowerCallSig(sigArgTypes, d.resTypes, directive.CallConvGo, false)
+		if err != nil {
+			return nil, err
+		}
 		fnVal := callArgs[0]
 		nilPtr := fl.lirFn.AddValue(bStart, lir.OpConstNull, fl.tl.ptrT, 0, "")
 		isNil := fl.lirFn.AddValue(bStart, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", fnVal, nilPtr)
@@ -253,13 +327,13 @@ func (fl *funcLowerer) emitDeferInvoke(
 		codePtr := fl.lirFn.AddValue(bCallBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", fnVal)
 		setCtx := fl.lirFn.AddValue(bCallBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", fnVal)
 		fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
-		indirectArgs := make([]ssa.ValueID, 0, len(callArgs))
+		indirectArgs := make([]ssa.ValueID, 0, len(callArgs)+ls.paramOffset)
 		indirectArgs = append(indirectArgs, codePtr)
-		indirectArgs = append(indirectArgs, callArgs[1:]...)
-		dc = fl.lirFn.AddValue(bCallBlk, lir.OpCallIndirect, fl.tl.voidT, 0, "", indirectArgs...)
-		if len(d.argTypes) > 1 {
-			sigArgTypes = d.argTypes[1:]
+		if ls.hasSRet {
+			indirectArgs = append(indirectArgs, d.sretSlot)
 		}
+		indirectArgs = append(indirectArgs, callArgs[1:]...)
+		dc = fl.lirFn.AddValue(bCallBlk, lir.OpCallIndirect, fl.callResultType(ls), int64(ls.sig.CallConv), "", indirectArgs...)
 	} else {
 		actualArgs := callArgs
 		sigArgTypes = d.argTypes
@@ -271,13 +345,19 @@ func (fl *funcLowerer) emitDeferInvoke(
 				sigArgTypes = d.argTypes[1:]
 			}
 		}
-		dc = fl.lirFn.AddValue(bStart, lir.OpCall, fl.tl.voidT, 0, d.sym, actualArgs...)
+		ls, err = fl.tl.lowerCallSig(sigArgTypes, d.resTypes, directive.CallConvGo, false)
+		if err != nil {
+			return nil, err
+		}
+		if ls.hasSRet {
+			withSRet := make([]ssa.ValueID, 0, 1+len(actualArgs))
+			withSRet = append(withSRet, d.sretSlot)
+			withSRet = append(withSRet, actualArgs...)
+			actualArgs = withSRet
+		}
+		dc = fl.lirFn.AddValue(bStart, lir.OpCall, fl.callResultType(ls), int64(ls.sig.CallConv), d.sym, actualArgs...)
 	}
 
-	ls, err := fl.tl.lowerCallSig(sigArgTypes, nil, directive.CallConvGo, false)
-	if err != nil {
-		return nil, err
-	}
 	if ls.needsCallSig() {
 		fl.lirFn.SetCallSig(dc, ls.sig)
 	}

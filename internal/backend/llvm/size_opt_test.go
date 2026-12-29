@@ -239,7 +239,7 @@ func TestEmitFramePointerNonLeafSelectiveNoOutlineAndLineTableInlStrip(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	irLT, err := emitModuleIRLineTables(cgu, rt, backend.Options{Target: darwinSpec, OptLevel: backend.OptOs}, false)
+	irLT, err := emitModuleIRLineTables(cgu, rt, backend.Options{Target: darwinSpec, OptLevel: backend.OptOs}, irCompat{enumNoOutline: true})
 	if err != nil {
 		t.Fatalf("emitModuleIRLineTables(-Os): %v", err)
 	}

@@ -129,7 +129,11 @@ func TestDirectCC1MatchesClangDriverByteForByteAndCachesOnDisk(t *testing.T) {
 			if err != nil {
 				t.Fatalf("resolveTarget: %v", err)
 			}
-			irText, err := emitModuleIR(cgu, rt, tc.opts, b.useLegacyNoCapture(), nil)
+			compat := irCompat{
+				legacyNoCapture: b.useLegacyNoCapture(),
+				enumNoOutline:   b.useEnumNoOutline(),
+			}
+			irText, err := emitModuleIR(cgu, rt, tc.opts, compat, nil)
 			if err != nil {
 				t.Fatalf("emitModuleIR: %v", err)
 			}

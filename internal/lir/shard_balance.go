@@ -1,6 +1,10 @@
 package lir
 
-import "github.com/xgo-dev/llgo/internal/ssa"
+import (
+	"slices"
+
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
 
 // FuncWeight returns the deterministic compilation-cost weight of f combining
 // SSA values, basic blocks, exception-handling invokes, and loop back-edges
@@ -57,9 +61,9 @@ func chooseBucketCount(nRealUnits int, opts ShardOptions) int {
 	}
 	var k int
 	switch {
-	case nRealUnits < 128:
-		k = 2
 	case nRealUnits < 320:
+		k = 2
+	case nRealUnits < 640:
 		k = 4
 	default:
 		k = 8
@@ -71,6 +75,50 @@ func chooseBucketCount(nRealUnits int, opts ShardOptions) int {
 		k = 1
 	}
 	return k
+}
+
+// assignSharedDataGlobals places shared/exported globals either into a
+// dedicated <id>#data shard (when their combined weight reaches
+// opts.MinDataShardWeight) or folded into the first bucket code shard (falling
+// back to shard 0) so small global tables do not spawn an extra clang process.
+func assignSharedDataGlobals(
+	fc FrozenCGU,
+	shards *[]plannedRawShard,
+	dataGlobals []int,
+	globalToShard map[string]int,
+	opts ShardOptions,
+) {
+	if len(dataGlobals) == 0 {
+		return
+	}
+	dataWeight := 0
+	for _, gi := range dataGlobals {
+		dataWeight += 1 + fc.Global(gi).DataLen()/64
+	}
+	if dataWeight < opts.MinDataShardWeight && len(*shards) > 0 {
+		targetIdx := 0
+		for si := range *shards {
+			if (*shards)[si].kind == ShardBucket {
+				targetIdx = si
+				break
+			}
+		}
+		for _, gi := range dataGlobals {
+			globalToShard[fc.Global(gi).Sym()] = targetIdx
+		}
+		(*shards)[targetIdx].globIdxs = append((*shards)[targetIdx].globIdxs, dataGlobals...)
+		slices.Sort((*shards)[targetIdx].globIdxs)
+		return
+	}
+	dataIdx := len(*shards)
+	for _, gi := range dataGlobals {
+		globalToShard[fc.Global(gi).Sym()] = dataIdx
+	}
+	*shards = append(*shards, plannedRawShard{
+		id:       fc.ID() + "#data",
+		kind:     ShardData,
+		globIdxs: dataGlobals,
+	})
 }
 
 // materializeShards builds, verifies, and hashes each shard CGU in deterministic

@@ -133,17 +133,17 @@ func (d *Driver) buildRuntimeUnitCGU(
 		return nil, fmt.Errorf("dag: ipa verify pure-Go runtime: %w", err)
 	}
 	work := goPkg.Derive()
-	rtOptSize := (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !rtGC.DisableOpt
+	// Keep runtime GoIR inlining and inline runtime hooks unthrottled so
+	// //go:nosplit zero-alloc invariants (closechan, winProf*, maps) hold under
+	// -Os/-Oz while LLVM backend codegen still optimizes machine code for size.
 	if err := opt.RunOn(work, facts, opt.Options{
 		Target:        spec,
 		DisableInline: rtGC.DisableInline || rtGC.DisableOpt,
-		OptimizeSize:  rtOptSize,
 	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 4 opt pure-Go runtime: %w", err)
 	}
 	if err := coro.LowerInto(work, facts, coro.Options{
 		Mode:          coroMode,
-		OptimizeSize:  rtOptSize,
 		DisableDStack: true,
 	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 5 coro pure-Go runtime: %w", err)
@@ -166,8 +166,6 @@ func (d *Driver) buildRuntimeUnitCGU(
 		SaturatingFloatToInt:            rtGC.SaturatingFloatToInt,
 		DisableInline:                   rtGC.DisableInline,
 		DisableOpt:                      rtGC.DisableOpt,
-		OptimizeSize:                    (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !rtGC.DisableOpt,
-		MinSize:                         cfg.OptLevel == build.OptOz && !rtGC.DisableOpt,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("dag: stage 6 lower pure-Go runtime: %w", err)
@@ -615,7 +613,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
 	} else {
 		_, builtL2, _, _, cerr := d.compileStage12Package(
-			ctx, cfg, spec, prep.goTC, diskCache, prunedOverlay, prunedDigest,
+			ctx, cfg, spec, prep.goTC, diskCache, prep.diskWriter, prunedOverlay, prunedDigest,
 			&rtNode, "runtime", srcDigest, prunedL2Key, prep.depExportsFor("runtime"), nil, trace, 2,
 		)
 		if cerr != nil {
@@ -623,8 +621,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		}
 		pkg := builtL2.pkg
 		d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(pkg)+4096)
-		saveDiskL2Index(diskCache, prunedL2Key, builtL2)
-		saveDiskL2ExportIR(diskCache, prunedL2Key, pkg)
+		enqueueSaveDiskL1L2(prep.diskWriter, diskCache, [32]byte{}, prunedL2Key, nil, builtL2, pkg)
 		prunedL2 = builtL2
 	}
 

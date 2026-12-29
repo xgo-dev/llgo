@@ -68,11 +68,12 @@ func TestE2E_HybridCGUShardingParallelBuildAndWarmEdit(t *testing.T) {
 		CacheDir:  cacheDir,
 		ClangPath: be.ClangPath(),
 		ShardOptions: lir.ShardOptions{
-			TargetShardWeight: 80,
-			SoloFuncWeight:    150,
-			MaxShards:         4,
-			MinFuncsToShard:   6,
-			FixedBuckets:      3,
+			TargetShardWeight:  80,
+			SoloFuncWeight:     150,
+			MaxShards:          4,
+			MinFuncsToShard:    6,
+			FixedBuckets:       3,
+			MinDataShardWeight: 1,
 		},
 	})
 	if err != nil {

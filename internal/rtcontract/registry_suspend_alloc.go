@@ -17,6 +17,7 @@ func init() {
 		"runtime.gcInvokeFinalizer",
 		"runtime.reflectcall",
 		"runtime.rtReflectCallDispatch",
+		"runtime.rtReflectCallDispatchWide",
 		"runtime.rtWasmInvokeReflectCallback",
 		"runtime.rtWasmMakeFuncCall",
 	)
