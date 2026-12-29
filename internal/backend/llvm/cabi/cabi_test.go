@@ -151,12 +151,12 @@ func TestClassificationMatrixAcrossTargets(t *testing.T) {
 			addrSize: 8,
 			fx:       f64,
 			want: map[string]string{
-				"F2":    "[2 x float]([2 x float])",
+				"F2":    "[2 x float]([2 x float] alignstack(8))",
 				"I2":    "i64(i64)",
 				"SChar": "i8(i8)",
 				"UChar": "i8(i8)",
 				"Bool":  "i1(i1)",
-				"Vec3":  "[3 x float]([3 x float])",
+				"Vec3":  "[3 x float]([3 x float] alignstack(8))",
 				"S24":   "void(ptr sret([24 x i8]) align 8, ptr)",
 			},
 		},
@@ -209,13 +209,13 @@ func TestClassificationMatrixAcrossTargets(t *testing.T) {
 			addrSize: 4,
 			fx:       f32,
 			want: map[string]string{
-				"F2":      "i64(ptr byval([8 x i8]) align 4)",
-				"I2":      "i64(ptr byval([8 x i8]) align 4)",
+				"F2":      "i64(float, float)",
+				"I2":      "i64(i32, i32)",
 				"PadFD":   "void(ptr sret([16 x i8]) align 8, ptr byval([16 x i8]) align 4)",
 				"SChar":   "signext i8(i8 signext)",
 				"UChar":   "zeroext i8(i8 zeroext)",
 				"Bool":    "zeroext i1(i1 zeroext)",
-				"Vec3":    "void(ptr sret([12 x i8]) align 4, ptr byval([12 x i8]) align 4)",
+				"Vec3":    "void(ptr sret([12 x i8]) align 4, float, float, float)",
 				"S24":     "void(ptr sret([24 x i8]) align 8, ptr byval([24 x i8]) align 4)",
 				"S72":     "void(ptr sret([72 x i8]) align 8, ptr byval([72 x i8]) align 4)",
 				"Stdcall": "x86_stdcallcc i32(i32, i32)",
@@ -535,11 +535,7 @@ struct S72 fn_S72(struct S72 x) { return x; }
 				userParam := plan.Params[len(plan.Params)-1]
 				switch userParam.Kind {
 				case cabi.PassByVal:
-					// On i386-windows, Clang expands small flat field-only structs
-					// (e.g. F2 -> float, float; I2 -> i32, i32; Vec3 -> float, float, float)
-					// onto the 4-byte stack frame, which is ABI-identical to byval align 4.
-					isX86Expanded := tc.name == "i386-windows" && (fnName == "fn_F2" || fnName == "fn_I2" || fnName == "fn_Vec3")
-					if !isX86Expanded && !strings.Contains(paramsStr, "byval(") {
+					if !strings.Contains(paramsStr, "byval(") {
 						t.Errorf("%s/%s: plan expects byval, clang emitted: %s", tc.name, fnName, line)
 					}
 				case cabi.PassIndirect:

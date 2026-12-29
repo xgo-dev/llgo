@@ -122,6 +122,7 @@ func newDefaultRegistry() *Registry {
 		riscv64Classifier{},
 		wasmClassifier{},
 		avrClassifier{},
+		xtensaClassifier{},
 	} {
 		r.RegisterClassifier(clf)
 	}
