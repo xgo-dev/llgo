@@ -117,6 +117,13 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 			AllowlistedNonBlocking: allowNB, InferredNonBlocking: inferredNB,
 			NoCFence: noCF, UsesErrno: usesErrno, Variadic: fn.Variadic,
 		})
+		if pa.FuncPtrs[name] {
+			needUnsafe = true
+			fpType := "_Cfp_t_" + name
+			fmt.Fprintf(&body, "//llgo:cdecl\ntype %s func(%s)%s\n\n", fpType, paramsSig, retGo)
+			fmt.Fprintf(&body, "var _Cfpvar_fp_%s = func() unsafe.Pointer {\n\tvar fn %s = %s\n\treturn *(*unsafe.Pointer)(unsafe.Pointer(&fn))\n}()\n\n",
+				name, fpType, localSym)
+		}
 	}
 
 	if len(pa.ErrnoFuncs) > 0 {
@@ -292,7 +299,7 @@ func cTypeSizeAlign(ct CType, spec *target.Spec, p *PreambleDecls, visiting map[
 			i64Align = a
 		}
 	}
-	if cur.Pointer > 0 {
+	if cur.Pointer > 0 || cur.IsFuncPtr {
 		return ptrSize, min(ptrSize, i64Align)
 	}
 

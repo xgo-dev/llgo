@@ -32,6 +32,11 @@ func WinExported(x int32) int32 {
 	return extStd(x) + extCounter
 }
 
+//export c_unexported_cb
+func unexportedCb(x int32) int32 {
+	return x + 7
+}
+
 func helperGo(x int32) int32 { return x + 1 }
 
 func MakeCallbacks() (WinCb, WinCb) {
@@ -56,6 +61,10 @@ func MakeCallbacks() (WinCb, WinCb) {
 	}
 	if winExp.Sig().CallConv() != directive.CallConvStdcall {
 		t.Fatalf("WinExported CallConv = %v, want stdcall", winExp.Sig().CallConv())
+	}
+	unexp := pkg.Func("c_unexported_cb")
+	if !unexp.Valid() || !unexp.IsDefined() || !unexp.IsExported() {
+		t.Fatalf("c_unexported_cb valid=%v defined=%v exported=%v", unexp.Valid(), unexp.IsDefined(), unexp.IsExported())
 	}
 
 	// Verify OpForeignCall target keeps stdcall. prefix.
@@ -121,7 +130,6 @@ func TestValidateDirectExportsRejectsInvalidAndGoOnlyTypes(t *testing.T) {
 		{"method", "package bad\ntype S struct{}\n//export BadM\nfunc (S) BadM() {}\n", "LLGO0102"},
 		{"generic", "package bad\n//export BadG\nfunc BadG[T any](x T) T { return x }\n", "LLGO0161"},
 		{"c_keyword", "package bad\n//export switch\nfunc GoodName() {}\n", "LLGO0162"},
-		{"unexported", "package bad\n//export c_hid\nfunc hidden() {}\n", "LLGO0163"},
 		{"duplicate", "package bad\n//export DupSym\nfunc A() {}\n//export DupSym\nfunc B() {}\n", "LLGO0164"},
 		{"variadic", "package bad\n//export BadVar\nfunc BadVar(xs ...int32) {}\n", "LLGO0165"},
 		{"string_param", "package bad\n//export BadStr\nfunc BadStr(s string) {}\n", "LLGO0165"},

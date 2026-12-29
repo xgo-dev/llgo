@@ -49,9 +49,7 @@ func (b *pkgBuilder) validateDirectExports() error {
 			if !isValidExportCIdent(d.LinkTarget) || isExportCKeyword(d.LinkTarget) {
 				return fmt.Errorf("LLGO0162: invalid //export C symbol name %q", d.LinkTarget)
 			}
-			if !ast.IsExported(fnDecl.Name.Name) {
-				return fmt.Errorf("LLGO0163: cannot //export unexported Go function %s", fnDecl.Name.Name)
-			}
+			// Standard cmd/cgo allows //export on both exported and unexported Go functions.
 			if prev, dup := seenExports[d.LinkTarget]; dup {
 				return fmt.Errorf("LLGO0164: duplicate //export symbol %q (previously declared on %s)", d.LinkTarget, prev)
 			}

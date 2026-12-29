@@ -69,6 +69,7 @@ type PackageAnalysis struct {
 	Exports    []ExportFunc
 	Helpers    map[string]bool
 	Funcs      map[string]*CFuncDecl
+	FuncPtrs   map[string]bool
 	ErrnoFuncs map[string]bool
 	Vars       map[string]*CVarDecl
 	Types      map[string]CRefKind
@@ -90,7 +91,7 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 	pa := &PackageAnalysis{
 		Mode: Classify(files), DataModel: DataModelForTarget(opts.Target), Target: opts.Target,
 		Preamble: newPreambleDecls(), Helpers: make(map[string]bool),
-		Funcs: make(map[string]*CFuncDecl), ErrnoFuncs: make(map[string]bool),
+		Funcs: make(map[string]*CFuncDecl), FuncPtrs: make(map[string]bool), ErrnoFuncs: make(map[string]bool),
 		Vars: make(map[string]*CVarDecl), Types: make(map[string]CRefKind),
 		Consts: make(map[string]*CConstDecl), Sizeofs: make(map[string]string),
 	}
@@ -313,6 +314,9 @@ func registerFuncRef(ref *CRef, fn *CFuncDecl, pa *PackageAnalysis, emitted, rep
 	}
 	for _, p := range fn.Params {
 		ensureCTypeEmitted(p.Type, pa, emitted, reportedArr, span, bag)
+	}
+	if !ref.InCall {
+		pa.FuncPtrs[ref.Name] = true
 	}
 	if fn.IsVoid && ref.InSingleAssign {
 		ref.UsesErrno = true
