@@ -131,6 +131,7 @@ type Config struct {
 	Headers         map[string]string
 	Sigs            map[string]FuncSig
 	SymAliases      map[string]string // Local asm symbol -> external link symbol (e.g. //go:cgo_import_dynamic)
+	LiveSyms        map[string]bool   // Optional live asm symbol filter for demand-driven stubs (nil keeps all)
 	VolatileGlobals map[string]bool
 	AnnotateSource  bool
 }

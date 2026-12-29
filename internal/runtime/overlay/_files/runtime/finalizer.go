@@ -166,7 +166,7 @@ func gcIsMarked(ptr unsafe.Pointer) bool {
 // (pending AddCleanup entries do not root their target objects).
 //
 //go:nosplit
-func gcScanFinRoots() {
+func gcScanFinRootsImpl() {
 	if gcFinLen > 0 && gcFinPtr != nil {
 		for i := uintptr(0); i < gcFinLen; i++ {
 			e := gcFinEntryAt(gcFinPtr, i)
@@ -218,7 +218,7 @@ func gcScanFinRoots() {
 //
 //go:nosplit
 //go:nowritebarrierrec
-func gcProcessFinalizers() {
+func gcProcessFinalizersImpl() {
 	if gcFinLen == 0 || gcFinPtr == nil {
 		return
 	}
@@ -437,11 +437,10 @@ func gcFinalizerLoop() {
 	}
 }
 
-// gcScheduleFinalizers enqueues the asynchronous finalizer/cleanup worker onto
-// the runqueue after sweep (never running user finalizers inline on GC).
+// gcScheduleFinalizers enqueues the finalizer worker onto the runqueue.
 //
 //go:nosplit
-func gcScheduleFinalizers() {
+func gcScheduleFinalizersImpl() {
 	gcFinLock.lock()
 	var oldEnt, oldObj, oldID unsafe.Pointer
 	var oldEntB, oldObjB, oldIDB uintptr
@@ -553,6 +552,7 @@ func rtFuncTypeResultInfo(ft *rtABIFuncType, isNativeCABI bool) (useSRet bool, t
 }
 
 func SetFinalizer(obj any, finalizer any) {
+	gcRegisterFinalizerHooks()
 	ef := *(*efaceWord)(unsafe.Pointer(&obj))
 	if ef.typ == nil {
 		rtRuntimeErrorPanic("runtime.SetFinalizer: cannot pass nil to SetFinalizer")
@@ -695,6 +695,7 @@ func gcAddCleanup(ptr unsafe.Pointer, cb func()) uint64 {
 	if ptr == nil || cb == nil {
 		return 0
 	}
+	gcRegisterFinalizerHooks()
 	gcHeapLock.lock()
 	_, _, base, ok := gcFindObject(ptr)
 	gcHeapLock.unlock()

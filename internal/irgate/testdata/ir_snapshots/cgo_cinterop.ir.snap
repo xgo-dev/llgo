@@ -182,7 +182,7 @@ bb9:
   store ptr %v53, ptr %v54, align 8
   %v55 = getelementptr i8, ptr %v3, i64 8
   store i32 3, ptr %v55, align 4
-  %v56 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 1, i64 1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v56 = call ptr @"runtime.makeslice"(ptr @"rtti.llgo.gc.<hash>", i64 1, i64 1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v57 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v56, 0
   %v58 = insertvalue { ptr, i64, i64 } %v57, i64 1, 1
   %v59 = insertvalue { ptr, i64, i64 } %v58, i64 1, 2
@@ -247,7 +247,7 @@ bb16:
   store ptr null, ptr %v94, align 8
   %v95 = getelementptr i8, ptr %v3, i64 8
   store i32 5, ptr %v95, align 4
-  %v96 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 2, i64 2, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v96 = call ptr @"runtime.makeslice"(ptr @"rtti.llgo.gc.<hash>", i64 2, i64 2, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v97 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v96, 0
   %v98 = insertvalue { ptr, i64, i64 } %v97, i64 2, 1
   %v99 = insertvalue { ptr, i64, i64 } %v98, i64 2, 2
@@ -528,7 +528,7 @@ bb4:
   %v21 = extractvalue { ptr, ptr, i64 } %v18, 1
   %v22 = getelementptr i8, ptr %v1, i64 24
   store ptr %v21, ptr %v22, align 8
-  %v23 = call ptr @"runtime.makeslice"(ptr @"rtti.type.reflect.Value.<hash>", i64 1, i64 1, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v23 = call ptr @"runtime.makeslice"(ptr @"rtti.llgo.gc.<hash>", i64 1, i64 1, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v24 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v23, 0
   %v25 = insertvalue { ptr, i64, i64 } %v24, i64 1, 1
   %v26 = insertvalue { ptr, i64, i64 } %v25, i64 1, 2

@@ -11,9 +11,11 @@ import (
 
 // Relocation kinds matching internal/lir/op.go.
 const (
-	RelocAbsPtr     uint8 = lir.RelocAbsPtr
-	RelocRel32      uint8 = lir.RelocRel32
-	RelocAbsFuncPtr uint8 = lir.RelocAbsFuncPtr
+	RelocAbsPtr        uint8 = lir.RelocAbsPtr
+	RelocRel32         uint8 = lir.RelocRel32
+	RelocAbsFuncPtr    uint8 = lir.RelocAbsFuncPtr
+	RelocBaseRel32     uint8 = lir.RelocBaseRel32
+	RelocBaseRel32Func uint8 = lir.RelocBaseRel32Func
 )
 
 // Instruction flags carried in lir.Value.Flags (re-exported from internal/lir).

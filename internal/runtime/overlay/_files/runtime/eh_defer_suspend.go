@@ -74,6 +74,7 @@ func ehWrapSuspendedGoexitDefer(e *llgoUnwindException) {
 	pc := rtGoexitDeferResumePC
 	if pc == 0 {
 		pc = rtResumeCodePtr(goexitDeferResume)
+		rtGoexitDeferResumePC = pc
 	}
 	wrap.hdr.resume = pc
 	wrap.hdr.state = 1
@@ -94,6 +95,7 @@ func ehWrapSuspendedPanicDefer(e *llgoUnwindException, fromDeferChain uint16) {
 	pc := rtPanicDeferResumePC
 	if pc == 0 {
 		pc = rtResumeCodePtr(panicDeferResume)
+		rtPanicDeferResumePC = pc
 	}
 	wrap.hdr.resume = pc
 	wrap.hdr.state = 1

@@ -142,7 +142,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// synthesized rtti.thunk.* and rtti.promoted.* wrappers receive ehEnterWrap
 	// and noinline guards whenever their target can reach recover().
 	mayRecover := computePkgMayRecover(pkg)
-	reflectOpts := buildReflectDataOptions(pkg, facts, opts, tm, mayRecover)
+	initialLiveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
+	reflectOpts := buildReflectDataOptions(pkg, facts, opts, tm, mayRecover, initialLiveFuncs)
 	if err := reflectdata.Lower(pkg, cgu, reflectOpts); err != nil {
 		return nil, fmt.Errorf("lower reflectdata: %w", err)
 	}

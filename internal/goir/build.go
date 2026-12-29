@@ -445,8 +445,10 @@ func (b *pkgBuilder) build() error {
 	}
 
 	// 6.5. Synthesize promoted method wrappers for boxed structs with embedded
-	// fields, then drain any remaining forward-declared types queued by lowerFuncSig.
+	// fields, declare foreign embedded struct methods, then drain any remaining
+	// forward-declared types queued by lowerFuncSig.
 	b.synthesizeBoxedPromotedMethods()
+	b.declareEmbeddedForeignMethods()
 	b.types.drainPending()
 
 	// 6.6. Validate direct //go:nosplit blocking/suspend prohibitions.

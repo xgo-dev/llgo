@@ -4,6 +4,14 @@ package runtime
 
 import "unsafe"
 
+//go:nosplit
+//go:nowritebarrierrec
+func gcRegisterFinalizerHooks() {
+	rtSetOptionalHook(&gcHookScanFinRoots, rtFuncVal0Ptr(gcScanFinRootsImpl))
+	rtSetOptionalHook(&gcHookProcessFinalizers, rtFuncVal0Ptr(gcProcessFinalizersImpl))
+	rtSetOptionalHook(&gcHookScheduleFinalizers, rtFuncVal0Ptr(gcScheduleFinalizersImpl))
+}
+
 // gcFinOnGExit resets active finalizer worker state if a user finalizer or
 // cleanup terminates the worker goroutine early via runtime.Goexit.
 //

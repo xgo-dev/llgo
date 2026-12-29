@@ -450,7 +450,7 @@ func pinnerUnpin(base unsafe.Pointer) {
 // mark in O(live pins) over the dense gcPinLivePtr array.
 //
 //go:nosplit
-func gcScanPinnedRoots() {
+func gcScanPinnedRootsImpl() {
 	if gcPinLen == 0 || gcPinLivePtr == nil {
 		return
 	}
@@ -493,6 +493,7 @@ func pinnerFinalize(i *pinner) {
 // collector until the [Pinner.Unpin] method has been called.
 // Pinning a non-Go pointer (e.g. C malloc, stack, global, or typed nil) is a no-op.
 func (p *Pinner) Pin(pointer any) {
+	rtSetOptionalHook(&gcHookScanPinnedRoots, rtFuncVal0Ptr(gcScanPinnedRootsImpl))
 	ef := *(*efaceWord)(unsafe.Pointer(&pointer))
 	if ef.typ == nil {
 		rtRuntimeErrorPanic("runtime.Pinner: argument is nil")

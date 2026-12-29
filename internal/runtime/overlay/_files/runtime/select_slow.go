@@ -177,10 +177,7 @@ func selectParkForever() (int, bool) {
 		if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 			rtSynctestChanBlock(nil, rtCurrentG(), nil)
 		}
-		pc := rtLeafChanNilResumePC
-		if pc == 0 {
-			pc = rtResumeCodePtr(leafChanNilResume)
-		}
+		pc := rtGetLeafChanNilResumePC()
 		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc)
 		return -1, false
 	}
@@ -639,6 +636,7 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		pc := rtLeafSelectResumePC
 		if pc == 0 {
 			pc = rtResumeCodePtr(leafSelectResume)
+			rtLeafSelectResumePC = pc
 		}
 		rtPublishLeafFrame(frameRaw, pc)
 		return -1, false

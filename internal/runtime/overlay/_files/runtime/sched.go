@@ -698,7 +698,7 @@ func newproc(fn, args unsafe.Pointer) {
 		parentGoid = cur.goid
 	}
 	mp := t.m
-	rtEnableMultiM()
+	rtEnableMultiMDirect()
 	pp := (*pState)(t.p)
 	gp := rtAllocGOnMP(mp, pp)
 	rtSetGCreator(gp, creatorPC, parentGoid)
@@ -730,7 +730,7 @@ func newprocFunc(f func()) {
 		parentGoid = cur.goid
 	}
 	mp := t.m
-	rtEnableMultiM()
+	rtEnableMultiMDirect()
 	mp.scratchFn0 = f
 	fnPtr := *(*unsafe.Pointer)(unsafe.Pointer(&mp.scratchFn0))
 	mp.scratchFn0 = nil

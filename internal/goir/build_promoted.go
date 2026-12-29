@@ -58,6 +58,7 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 
 	seenConcrete := make(map[TypeID]bool, len(pairs))
 	seenGoT := make(map[gotypes.Type]bool, len(pairs)*2)
+	visitedWalk := make(map[gotypes.Type]bool, len(pairs)*4)
 	synthesizeFor := func(concreteGoT gotypes.Type, nonEmpty bool) {
 		if concreteGoT == nil || seenGoT[concreteGoT] || containsUninstantiatedTypeParam(concreteGoT, nil) {
 			return
@@ -100,18 +101,118 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			b.emitPromotedMethodWrapper(wrapSym, concreteGoT, sel)
 		}
 	}
+	var walkType func(gt gotypes.Type, nonEmpty bool)
+	walkType = func(gt gotypes.Type, nonEmpty bool) {
+		if gt == nil {
+			return
+		}
+		u := gotypes.Unalias(gt)
+		if visitedWalk[u] || containsUninstantiatedTypeParam(u, nil) {
+			return
+		}
+		visitedWalk[u] = true
+		synthesizeFor(u, nonEmpty)
+		switch t := u.(type) {
+		case *gotypes.Named:
+			if _, isPtr := t.Underlying().(*gotypes.Pointer); !isPtr {
+				if _, isIface := t.Underlying().(*gotypes.Interface); !isIface {
+					synthesizeFor(gotypes.NewPointer(t), false)
+				}
+			}
+			walkType(t.Underlying(), false)
+		case *gotypes.Pointer:
+			walkType(t.Elem(), false)
+		case *gotypes.Slice:
+			walkType(t.Elem(), false)
+		case *gotypes.Array:
+			walkType(t.Elem(), false)
+		case *gotypes.Chan:
+			walkType(t.Elem(), false)
+		case *gotypes.Map:
+			walkType(t.Key(), false)
+			walkType(t.Elem(), false)
+		case *gotypes.Struct:
+			synthesizeFor(gotypes.NewPointer(t), false)
+			for i := range t.NumFields() {
+				walkType(t.Field(i).Type(), false)
+			}
+		case *gotypes.Signature:
+			if params := t.Params(); params != nil {
+				for i := range params.Len() {
+					walkType(params.At(i).Type(), false)
+				}
+			}
+			if results := t.Results(); results != nil {
+				for i := range results.Len() {
+					walkType(results.At(i).Type(), false)
+				}
+			}
+		case *gotypes.Interface:
+			for i := range t.NumMethods() {
+				walkType(t.Method(i).Type(), false)
+			}
+		}
+	}
 	for _, pair := range pairs {
 		if seenConcrete[pair.concrete] {
 			continue
 		}
 		seenConcrete[pair.concrete] = true
 		concreteGoT := b.boxedConcrete[pair.concrete]
-		synthesizeFor(concreteGoT, nonEmptyIfaceTarget[pair.concrete])
-		// When *T is boxed (e.g. reflect.TypeOf((*T)(nil)).Elem() or
-		// reflect.TypeFor[T]()), callers can inspect T's promoted value
-		// method set directly via Elem().NumMethod() / MethodByName().
-		if ptrT, ok := gotypes.Unalias(concreteGoT).(*gotypes.Pointer); ok && ptrT != nil {
-			synthesizeFor(ptrT.Elem(), false)
+		walkType(concreteGoT, nonEmptyIfaceTarget[pair.concrete])
+	}
+}
+
+// declareEmbeddedForeignMethods emits bodyless external declarations for
+// exported promoted methods inherited from foreign embedded structs on
+// package-declared named structs so reflectdata in the declaring package
+// always observes the complete promoted method set (preventing cross-package
+// LinkOnceODR descriptor mismatches when another package boxes the struct).
+func (b *pkgBuilder) declareEmbeddedForeignMethods() {
+	if b.rawPkg == nil || b.rawPkg.Scope() == nil || b.pkg.PkgPath() == "runtime" {
+		return
+	}
+	scope := b.rawPkg.Scope()
+	for _, name := range scope.Names() {
+		tn, ok := scope.Lookup(name).(*gotypes.TypeName)
+		if !ok || tn == nil || tn.IsAlias() {
+			continue
+		}
+		named, ok := tn.Type().(*gotypes.Named)
+		if !ok || named == nil || named.TypeParams().Len() > 0 {
+			continue
+		}
+		st, ok := named.Underlying().(*gotypes.Struct)
+		if !ok || st == nil || st.NumFields() == 0 {
+			continue
+		}
+		hasEmbed := false
+		for i := range st.NumFields() {
+			if st.Field(i).Embedded() {
+				hasEmbed = true
+				break
+			}
+		}
+		if !hasEmbed {
+			continue
+		}
+		mset := gotypes.NewMethodSet(gotypes.NewPointer(named))
+		if mset == nil {
+			continue
+		}
+		for i := range mset.Len() {
+			sel := mset.At(i)
+			if len(sel.Index()) <= 1 {
+				continue
+			}
+			fn, ok := sel.Obj().(*gotypes.Func)
+			if !ok || fn == nil || fn.Pkg() == nil || fn.Pkg() == b.rawPkg {
+				continue
+			}
+			if b.isNoInterfaceFunc(fn) || containsUninstantiatedTypeParam(fn.Type(), nil) {
+				continue
+			}
+			b.ensureExternalPromotedMethodDecl(fn)
 		}
 	}
 }

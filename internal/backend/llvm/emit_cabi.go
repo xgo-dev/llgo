@@ -158,6 +158,9 @@ func (e *emitter) emitCABIParamList(plan *cabi.Plan, withNames bool) {
 
 func (e *emitter) emitCABIAutoFuncDecl(sym string, plan *cabi.Plan) {
 	e.out.WriteString("declare ")
+	if e.isHiddenExtFunc(sym) {
+		e.out.WriteString("hidden ")
+	}
 	if plan.LLVMCallConv != "" {
 		e.out.WriteString(plan.LLVMCallConv)
 		e.out.WriteByte(' ')

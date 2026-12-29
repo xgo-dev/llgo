@@ -57,7 +57,12 @@ func rtPreemptInitTrampoline() {
 //go:nosplit
 func preemptCheck() {
 	if rtPreemptCheck() {
-		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), rtPreemptYieldResumePC)
+		pc := rtPreemptYieldResumePC
+		if pc == 0 {
+			pc = rtResumeCodePtr(leafPreemptYieldResume)
+			rtPreemptYieldResumePC = pc
+		}
+		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc)
 	}
 }
 
@@ -375,7 +380,7 @@ func rtPreemptCheck() bool {
 	rtStatIncPreemptCheck()
 	if gp.isCoro {
 		if rtMultiM == 0 && osSupportsThreads() {
-			rtEnableMultiMForce()
+			rtEnableMultiMForceImpl()
 		}
 		if rtMultiM != 0 {
 			if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
@@ -480,7 +485,7 @@ func preemptPoll() {
 	}
 	if gp.isCoro {
 		if rtMultiM == 0 && osSupportsThreads() {
-			rtEnableMultiMForce()
+			rtEnableMultiMForceImpl()
 		}
 		if rtMultiM != 0 {
 			if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {

@@ -23,6 +23,7 @@ func TestNeedsAllMethodTablesRetainsReachablePkgMethodCallees(t *testing.T) {
 					Sym:         "app.main",
 					IsRoot:      true,
 					DirectCalls: []string{"(*dep.Buf).Write"},
+					BoxedTypes:  []string{`*N("dep.Buf")`},
 					ReachUses:   goir.ReachUses{UsesDynamicIfaceAssert: true},
 				},
 			},
@@ -33,6 +34,7 @@ func TestNeedsAllMethodTablesRetainsReachablePkgMethodCallees(t *testing.T) {
 			Funcs: []goir.FuncSummary{
 				{Sym: "(*dep.Buf).Write"},
 				{Sym: "(*dep.Buf).WriteRune", DirectCalls: []string{"utf8.AppendRune"}},
+				{Sym: "(*dep.Unboxed).Dead"},
 			},
 		},
 		{
@@ -49,7 +51,10 @@ func TestNeedsAllMethodTablesRetainsReachablePkgMethodCallees(t *testing.T) {
 		t.Fatal("expected NeedsAllMethodTables == true")
 	}
 	if !pf.Func("(*dep.Buf).WriteRune").Reachable() {
-		t.Fatal("expected (*dep.Buf).WriteRune reachable when NeedsAllMethodTables == true")
+		t.Fatal("expected (*dep.Buf).WriteRune reachable when boxed under NeedsAllMethodTables == true")
+	}
+	if pf.Func("(*dep.Unboxed).Dead").Reachable() {
+		t.Fatal("expected unboxed (*dep.Unboxed).Dead pruned in closed type domain")
 	}
 	if !pf.Func("utf8.AppendRune").Reachable() {
 		t.Fatal("expected utf8.AppendRune reachable via (*dep.Buf).WriteRune")

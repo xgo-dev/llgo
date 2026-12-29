@@ -66,7 +66,7 @@ func rtBlockForeverDeadlock() {
 	mp := rtCurrentM()
 	gp := rtCurrentG()
 	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 && rtNeedsDirectMPark(mp, gp) {
-		rtLockedMParkWaitFlag(mp, gp, &rtNeverDone)
+		rtInvokeLockedMParkWaitFlagHook(mp, gp, &rtNeverDone)
 	}
 	rtScheduleLoop()
 	rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
@@ -99,7 +99,7 @@ func rtFreeUnstartedWorkerM(mp *mState) {
 
 //go:nosplit
 func rtSpawnWorkerM() bool {
-	entry := rtWorkerEntryPC
+	entry := rtAtomicLoadPtr(&rtWorkerEntryPC)
 	if entry == nil {
 		return false
 	}
@@ -418,7 +418,7 @@ func rtNetpollBreak() {
 	if rtSchedStatsOn {
 		rtSchedStatIncNetpollBreak()
 	}
-	netpollBreak()
+	rtInvokeOptionalHook(&gcHookNetpollBreak)
 }
 
 //go:nosplit
@@ -494,10 +494,7 @@ func rtFinishMainG(gp *g) {
 	}
 }
 
-// rtMainWaitFlag waits until *done != 0 on a non-suspendable execution path,
-// anchoring done on mp.mainWaitRoot across STW GC. Under multi-M, parks
-// directly via rtLockedMParkWaitFlag (releasing P so workers make progress
-// without pinning mainG underneath child C calls).
+// rtMainWaitFlag waits until *done != 0 on a non-suspendable path.
 //
 //go:nosplit
 //go:nowritebarrier
@@ -505,7 +502,7 @@ func rtMainWaitFlag(done *uint32) {
 	mp := rtCurrentM()
 	gp := rtCurrentG()
 	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
-		rtLockedMParkWaitFlag(mp, gp, done)
+		rtInvokeLockedMParkWaitFlagHook(mp, gp, done)
 		return
 	}
 	prev := mp.mainWaitRoot
@@ -515,7 +512,7 @@ func rtMainWaitFlag(done *uint32) {
 		if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
 			rtPreemptLeaveDispatch(mp, disp)
 			mp.mainWaitRoot = prev
-			rtLockedMParkWaitFlag(mp, gp, done)
+			rtInvokeLockedMParkWaitFlagHook(mp, gp, done)
 			return
 		}
 		if !rtStepSingleM(mp, true, done) && rtAtomicLoad32(done) == 0 && rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
@@ -565,7 +562,7 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	rtStepG(gp)
 
 	if rtAtomicLoadRelaxed32(&rtMainDone) == 0 {
-		if !rtWorkerLoop(mp, &rtMainDone) && rtAtomicLoad32(&rtMainDone) == 0 {
+		if !rtRunSchedLoop(mp, &rtMainDone) && rtAtomicLoad32(&rtMainDone) == 0 {
 			if rtAtomicLoad32(&rtMainGoexited) != 0 {
 				rtFatalWrite("fatal error: no goroutines (main called runtime.Goexit) - deadlock!\n")
 				osExit(2)
@@ -588,16 +585,13 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	rtEnsurePForGo(mp)
 }
 
-// rtScheduleLoop drives all runnable goroutines, timers, and netpoll waiters
-// to completion using the unified scheduler loop.
-//
 //go:nosplit
 func rtScheduleLoop() {
 	_ = rtCurrentG()
 	mp := rtCurrentM()
 	prev := mp.activeLoop
 	mp.activeLoop = true
-	_ = rtWorkerLoop(mp, nil)
+	_ = rtRunSchedLoop(mp, nil)
 	mp.activeLoop = prev
 	rtEnsurePForGo(mp)
 }

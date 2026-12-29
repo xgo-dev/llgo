@@ -175,7 +175,7 @@ func (c *CGU) Verify() error {
 			switch rel.Kind {
 			case RelocAbsPtr, RelocAbsFuncPtr:
 				relSize = ptrSize
-			case RelocRel32:
+			case RelocRel32, RelocBaseRel32, RelocBaseRel32Func:
 				relSize = 4
 			default:
 				return fmt.Errorf("lir: global %q reloc[%d] has invalid kind %d", g.Sym, ri, rel.Kind)

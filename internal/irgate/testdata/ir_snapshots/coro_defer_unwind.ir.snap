@@ -27,23 +27,23 @@ bb0:
   %v14 = getelementptr i8, ptr %v9, i64 32
   store ptr null, ptr %v14, align 8
   %v15 = getelementptr i8, ptr %v9, i64 40
-  store ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", ptr %v15, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v15, align 8
   %v16 = getelementptr i8, ptr %v9, i64 48
   store ptr null, ptr %v16, align 8
   %v17 = getelementptr i8, ptr %v9, i64 56
-  store ptr @"rtti.type.ptr.<hash>", ptr %v17, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v17, align 8
   %v18 = getelementptr i8, ptr %v9, i64 64
   store ptr null, ptr %v18, align 8
   %v19 = getelementptr i8, ptr %v9, i64 72
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v19, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v19, align 8
   %v20 = getelementptr i8, ptr %v9, i64 80
   store ptr null, ptr %v20, align 8
   %v21 = getelementptr i8, ptr %v9, i64 88
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v21, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v21, align 8
   %v22 = getelementptr i8, ptr %v9, i64 96
   store ptr null, ptr %v22, align 8
   %v23 = getelementptr i8, ptr %v9, i64 104
-  store ptr @"rtti.type.ptr.<hash>", ptr %v23, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v23, align 8
   call void @"runtime.gcPushN"(ptr %arg1, ptr %v9, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store volatile i64 0, ptr %v3, align 8
   %v24 = getelementptr inbounds i8, ptr %arg1, i64 8
@@ -78,7 +78,7 @@ bb1:
   %v40 = getelementptr i8, ptr %v9, i64 32
   store ptr %v0, ptr %v40, align 8
   %v41 = getelementptr i8, ptr %v9, i64 40
-  store ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", ptr %v41, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v41, align 8
   %v42 = getelementptr i8, ptr %v9, i64 48
   store ptr %v5, ptr %v42, align 8
   %v43 = getelementptr i8, ptr %v9, i64 64
@@ -111,7 +111,7 @@ bb3:
   %v54 = load i64, ptr %v53, align 8
   %v55 = getelementptr i8, ptr %v9, i64 32
   store ptr %v0, ptr %v55, align 8
-  %v56 = getelementptr i8, ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", i64 1
+  %v56 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v57 = getelementptr i8, ptr %v9, i64 40
   store ptr %v56, ptr %v57, align 8
   br label %bb12
@@ -121,7 +121,7 @@ bb4:
   %v60 = load i64, ptr %v59, align 8
   %v61 = getelementptr i8, ptr %v9, i64 32
   store ptr %v0, ptr %v61, align 8
-  %v62 = getelementptr i8, ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", i64 1
+  %v62 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v63 = getelementptr i8, ptr %v9, i64 40
   store ptr %v62, ptr %v63, align 8
   br label %bb9
@@ -131,7 +131,7 @@ bb5:
   %v66 = getelementptr i8, ptr %v9, i64 32
   store ptr %v0, ptr %v66, align 8
   %v67 = getelementptr i8, ptr %v9, i64 40
-  store ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", ptr %v67, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v67, align 8
   %v68 = getelementptr i8, ptr %v9, i64 48
   store ptr %v5, ptr %v68, align 8
   %v69 = getelementptr i8, ptr %v9, i64 64
@@ -162,7 +162,7 @@ bb8:
   %v83 = load i64, ptr %v82, align 8
   %v84 = getelementptr i8, ptr %v9, i64 16
   store ptr %v72, ptr %v84, align 8
-  %v85 = getelementptr i8, ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", i64 1
+  %v85 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v86 = getelementptr i8, ptr %v9, i64 40
   store ptr %v85, ptr %v86, align 8
   %v87 = getelementptr i8, ptr %v9, i64 48
@@ -203,7 +203,7 @@ bb11:
   store ptr %v96, ptr %v107, align 8
   %v108 = getelementptr i8, ptr %v9, i64 32
   store ptr %v0, ptr %v108, align 8
-  %v109 = getelementptr i8, ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", i64 1
+  %v109 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v110 = getelementptr i8, ptr %v9, i64 40
   store ptr %v109, ptr %v110, align 8
   %v111 = getelementptr i8, ptr %v9, i64 48
@@ -288,7 +288,7 @@ bb24:
   store ptr %v130, ptr %v142, align 8
   %v143 = getelementptr i8, ptr %v9, i64 32
   store ptr %v0, ptr %v143, align 8
-  %v144 = getelementptr i8, ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", i64 1
+  %v144 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v145 = getelementptr i8, ptr %v9, i64 40
   store ptr %v144, ptr %v145, align 8
   %v146 = getelementptr i8, ptr %v9, i64 48
@@ -341,7 +341,7 @@ bb30:
   store ptr %v9, ptr %arg1, align 8
   %v164 = getelementptr i8, ptr %v9, i64 16
   store ptr null, ptr %v164, align 8
-  %v165 = getelementptr i8, ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", i64 1
+  %v165 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v166 = getelementptr i8, ptr %v9, i64 40
   store ptr %v165, ptr %v166, align 8
   call void @__llgo_eh_enter_lpad(ptr %v4, ptr %v163, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
@@ -364,7 +364,7 @@ bb32:
   store ptr null, ptr %v176, align 8
   %v177 = getelementptr i8, ptr %v9, i64 32
   store ptr %v0, ptr %v177, align 8
-  %v178 = getelementptr i8, ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", i64 1
+  %v178 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v179 = getelementptr i8, ptr %v9, i64 40
   store ptr %v178, ptr %v179, align 8
   %v180 = getelementptr i8, ptr %v9, i64 48
@@ -401,7 +401,7 @@ bb35:
   store ptr null, ptr %v193, align 8
   %v194 = getelementptr i8, ptr %v9, i64 32
   store ptr %v0, ptr %v194, align 8
-  %v195 = getelementptr i8, ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", i64 1
+  %v195 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v196 = getelementptr i8, ptr %v9, i64 40
   store ptr %v195, ptr %v196, align 8
   %v197 = getelementptr i8, ptr %v9, i64 48
@@ -513,7 +513,7 @@ bb5:
   store i32 4099, ptr %v41, align 4
   %v42 = getelementptr i8, ptr %v3, i64 24
   store ptr %v36, ptr %v42, align 8
-  %v43 = call ptr @"runtime.gcAlloc"(i64 40, ptr @"rtti.type.main.MultiDeferSuspend_deferState.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v43 = call ptr @"runtime.gcAlloc"(i64 40, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %v43, ptr align 1 %arg0, i64 40, i1 false)
   %v44 = getelementptr inbounds i8, ptr %v36, i64 24
   store ptr %v43, ptr %v44, align 8
@@ -559,15 +559,15 @@ bb0:
   %v8 = getelementptr i8, ptr %v5, i64 16
   store ptr null, ptr %v8, align 8
   %v9 = getelementptr i8, ptr %v5, i64 24
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v9, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v9, align 8
   %v10 = getelementptr i8, ptr %v5, i64 32
   store ptr null, ptr %v10, align 8
   %v11 = getelementptr i8, ptr %v5, i64 40
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v11, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v11, align 8
   %v12 = getelementptr i8, ptr %v5, i64 48
   store ptr null, ptr %v12, align 8
   %v13 = getelementptr i8, ptr %v5, i64 56
-  store ptr @"rtti.type.ptr.<hash>", ptr %v13, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v13, align 8
   call void @"runtime.gcPushN"(ptr %arg0, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   store volatile i64 0, ptr %v0, align 8
   %v14 = call i32 @"runtime.ehEnterWrap"(i32 1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
@@ -770,7 +770,7 @@ bb0:
   store i32 0, ptr %v5, align 4
   %v6 = getelementptr i8, ptr %v4, i64 12
   store i32 2, ptr %v6, align 4
-  %v7 = getelementptr i8, ptr @"rtti.type.main.PanicOnlyMultiDeferSuspend_deferSta.<hash>", i64 1
+  %v7 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v8 = getelementptr i8, ptr %v4, i64 16
   store ptr %v0, ptr %v8, align 8
   %v9 = getelementptr i8, ptr %v4, i64 24
@@ -778,7 +778,7 @@ bb0:
   %v10 = getelementptr i8, ptr %v4, i64 32
   store ptr %v3, ptr %v10, align 8
   %v11 = getelementptr i8, ptr %v4, i64 40
-  store ptr @"rtti.type.ptr.<hash>", ptr %v11, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v11, align 8
   call void @"runtime.gcPushN"(ptr %arg1, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store volatile i64 0, ptr %v1, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 40, i1 false)
@@ -933,7 +933,7 @@ bb5:
   store i32 4099, ptr %v41, align 4
   %v42 = getelementptr i8, ptr %v3, i64 24
   store ptr %v36, ptr %v42, align 8
-  %v43 = call ptr @"runtime.gcAlloc"(i64 40, ptr @"rtti.type.main.PanicOnlyMultiDeferSuspend_deferSta.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v43 = call ptr @"runtime.gcAlloc"(i64 40, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %v43, ptr align 1 %arg0, i64 40, i1 false)
   %v44 = getelementptr inbounds i8, ptr %v36, i64 24
   store ptr %v43, ptr %v44, align 8
@@ -979,15 +979,15 @@ bb0:
   %v8 = getelementptr i8, ptr %v5, i64 16
   store ptr null, ptr %v8, align 8
   %v9 = getelementptr i8, ptr %v5, i64 24
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v9, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v9, align 8
   %v10 = getelementptr i8, ptr %v5, i64 32
   store ptr null, ptr %v10, align 8
   %v11 = getelementptr i8, ptr %v5, i64 40
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v11, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v11, align 8
   %v12 = getelementptr i8, ptr %v5, i64 48
   store ptr null, ptr %v12, align 8
   %v13 = getelementptr i8, ptr %v5, i64 56
-  store ptr @"rtti.type.ptr.<hash>", ptr %v13, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v13, align 8
   call void @"runtime.gcPushN"(ptr %arg0, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   store volatile i64 0, ptr %v0, align 8
   %v14 = call i32 @"runtime.ehEnterWrap"(i32 1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
@@ -1164,11 +1164,11 @@ bb0:
   %v9 = getelementptr i8, ptr %v5, i64 24
   store ptr null, ptr %v9, align 8
   %v10 = getelementptr i8, ptr %v5, i64 32
-  store ptr @"rtti.type.main.SelfLoopDeferSuspend_deferState.<hash>", ptr %v10, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v10, align 8
   %v11 = getelementptr i8, ptr %v5, i64 40
   store ptr null, ptr %v11, align 8
   %v12 = getelementptr i8, ptr %v5, i64 48
-  store ptr @"rtti.type.ptr.<hash>", ptr %v12, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v12, align 8
   call void @"runtime.gcPushN"(ptr %arg2, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   store volatile i64 0, ptr %v2, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
@@ -1185,7 +1185,7 @@ bb1:
   %v17 = getelementptr i8, ptr %v5, i64 24
   store ptr %v0, ptr %v17, align 8
   %v18 = getelementptr i8, ptr %v5, i64 32
-  store ptr @"rtti.type.main.SelfLoopDeferSuspend_deferState.<hash>", ptr %v18, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v18, align 8
   %v19 = getelementptr i8, ptr %v5, i64 40
   store ptr %v4, ptr %v19, align 8
   br label %bb2
@@ -1201,13 +1201,13 @@ bb3:
   %v27 = insertvalue { ptr, ptr } %v26, ptr @"main.$cbox.1", 1
   %v28 = getelementptr i8, ptr %v5, i64 16
   store ptr null, ptr %v28, align 8
-  %v29 = getelementptr i8, ptr @"rtti.type.main.SelfLoopDeferSuspend_deferState.<hash>", i64 1
+  %v29 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v30 = getelementptr i8, ptr %v5, i64 32
   store ptr %v29, ptr %v30, align 8
   invoke void @"runtime.gopanic"({ ptr, ptr } %v27, ptr swiftself nonnull dereferenceable(64) %arg2) cold
           to label %bb8 unwind label %bb9
 bb4:
-  %v31 = call ptr @"runtime.gcAlloc"(i64 32, ptr @"rtti.type.main.SelfLoopDeferSuspend_deferNode_0.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v31 = call ptr @"runtime.gcAlloc"(i64 32, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   %v32 = getelementptr inbounds i8, ptr %v0, i64 0
   %v33 = load ptr, ptr %v32, align 8
   %v34 = getelementptr inbounds i8, ptr %v31, i64 0
@@ -1229,7 +1229,7 @@ bb5:
   %v40 = getelementptr i8, ptr %v5, i64 24
   store ptr %v0, ptr %v40, align 8
   %v41 = getelementptr i8, ptr %v5, i64 32
-  store ptr @"rtti.type.main.SelfLoopDeferSuspend_deferState.<hash>", ptr %v41, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v41, align 8
   %v42 = getelementptr i8, ptr %v5, i64 40
   store ptr %v4, ptr %v42, align 8
   %v43 = invoke i1 @"runtime.chanrecvGo"(ptr %arg0, ptr %v1, i1 false, ptr swiftself nonnull dereferenceable(64) %arg2)
@@ -1273,7 +1273,7 @@ bb9:
   store ptr null, ptr %v60, align 8
   %v61 = getelementptr i8, ptr %v5, i64 24
   store ptr %v0, ptr %v61, align 8
-  %v62 = getelementptr i8, ptr @"rtti.type.main.SelfLoopDeferSuspend_deferState.<hash>", i64 1
+  %v62 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v63 = getelementptr i8, ptr %v5, i64 32
   store ptr %v62, ptr %v63, align 8
   call void @__llgo_eh_enter_lpad(ptr %v3, ptr %v59, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
@@ -1299,7 +1299,7 @@ bb12:
   store ptr null, ptr %v72, align 8
   %v73 = getelementptr i8, ptr %v5, i64 24
   store ptr %v0, ptr %v73, align 8
-  %v74 = getelementptr i8, ptr @"rtti.type.main.SelfLoopDeferSuspend_deferState.<hash>", i64 1
+  %v74 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v75 = getelementptr i8, ptr %v5, i64 32
   store ptr %v74, ptr %v75, align 8
   %v76 = getelementptr i8, ptr %v5, i64 40
@@ -1345,7 +1345,7 @@ bb0:
   %v8 = getelementptr i8, ptr %v3, i64 32
   store ptr null, ptr %v8, align 8
   %v9 = getelementptr i8, ptr %v3, i64 40
-  store ptr @"rtti.type.ptr.<hash>", ptr %v9, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v9, align 8
   call void @"runtime.gcPushN"(ptr %arg1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store volatile i64 0, ptr %v0, align 8
   %v10 = call i32 @"runtime.ehEnterWrap"(i32 1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
@@ -1401,7 +1401,7 @@ bb6:
   store i32 4099, ptr %v33, align 4
   %v34 = getelementptr i8, ptr %v3, i64 24
   store ptr %v27, ptr %v34, align 8
-  %v35 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.type.main.SelfLoopDeferSuspend_deferState.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v35 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %v35, ptr align 1 %arg0, i64 8, i1 false)
   %v36 = getelementptr inbounds i8, ptr %v27, i64 24
   store ptr %v35, ptr %v36, align 8
@@ -1484,15 +1484,15 @@ bb0:
   %v9 = getelementptr i8, ptr %v5, i64 24
   store ptr %v2, ptr %v9, align 8
   %v10 = getelementptr i8, ptr %v5, i64 32
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v10, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v10, align 8
   %v11 = getelementptr i8, ptr %v5, i64 40
   store ptr %v3, ptr %v11, align 8
   %v12 = getelementptr i8, ptr %v5, i64 48
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v12, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v12, align 8
   %v13 = getelementptr i8, ptr %v5, i64 56
   store ptr %v4, ptr %v13, align 8
   %v14 = getelementptr i8, ptr %v5, i64 64
-  store ptr @"rtti.type.ptr.<hash>", ptr %v14, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v14, align 8
   call void @"runtime.gcPushN"(ptr %arg0, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   store volatile i64 0, ptr %v0, align 8
   %v15 = call i32 @"runtime.ehEnterWrap"(i32 1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
@@ -1649,11 +1649,11 @@ bb0:
   %v8 = getelementptr i8, ptr %v4, i64 24
   store ptr null, ptr %v8, align 8
   %v9 = getelementptr i8, ptr %v4, i64 32
-  store ptr @"rtti.type.main.DeferSuspendRecover_deferState.<hash>", ptr %v9, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v9, align 8
   %v10 = getelementptr i8, ptr %v4, i64 40
   store ptr %v3, ptr %v10, align 8
   %v11 = getelementptr i8, ptr %v4, i64 48
-  store ptr @"rtti.type.ptr.<hash>", ptr %v11, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v11, align 8
   call void @"runtime.gcPushN"(ptr %arg1, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store volatile i64 0, ptr %v1, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 32, i1 false)
@@ -1667,8 +1667,8 @@ bb0:
   %v15 = getelementptr i8, ptr %v4, i64 24
   store ptr %v0, ptr %v15, align 8
   %v16 = getelementptr i8, ptr %v4, i64 32
-  store ptr @"rtti.type.main.DeferSuspendRecover_deferState.<hash>", ptr %v16, align 8
-  %v17 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.type.chan.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v16, align 8
+  %v17 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   call void @"runtime.gcWriteBarrier"(ptr %v17, ptr %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   store ptr %arg0, ptr %v17, align 8
   %v18 = getelementptr i8, ptr %v4, i64 16
@@ -1695,7 +1695,7 @@ bb0:
   %v32 = insertvalue { ptr, ptr } %v31, ptr @"main.$cbox.3", 1
   %v33 = getelementptr i8, ptr %v4, i64 16
   store ptr %v19, ptr %v33, align 8
-  %v34 = getelementptr i8, ptr @"rtti.type.main.DeferSuspendRecover_deferState.<hash>", i64 1
+  %v34 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v35 = getelementptr i8, ptr %v4, i64 32
   store ptr %v34, ptr %v35, align 8
   invoke void @"runtime.gopanic"({ ptr, ptr } %v32, ptr swiftself nonnull dereferenceable(64) %arg1) cold
@@ -1724,7 +1724,7 @@ bb4:
   store ptr %v19, ptr %v44, align 8
   %v45 = getelementptr i8, ptr %v4, i64 24
   store ptr %v0, ptr %v45, align 8
-  %v46 = getelementptr i8, ptr @"rtti.type.main.DeferSuspendRecover_deferState.<hash>", i64 1
+  %v46 = getelementptr i8, ptr @"rtti.llgo.gc.<hash>", i64 1
   %v47 = getelementptr i8, ptr %v4, i64 32
   store ptr %v46, ptr %v47, align 8
   %v48 = getelementptr i8, ptr %v4, i64 40
@@ -1773,7 +1773,7 @@ bb0:
   %v8 = getelementptr i8, ptr %v3, i64 32
   store ptr null, ptr %v8, align 8
   %v9 = getelementptr i8, ptr %v3, i64 40
-  store ptr @"rtti.type.ptr.<hash>", ptr %v9, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v9, align 8
   call void @"runtime.gcPushN"(ptr %arg1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store volatile i64 0, ptr %v0, align 8
   %v10 = call i32 @"runtime.ehEnterWrap"(i32 1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
@@ -1841,7 +1841,7 @@ bb5:
   store i32 4099, ptr %v40, align 4
   %v41 = getelementptr i8, ptr %v3, i64 24
   store ptr %v34, ptr %v41, align 8
-  %v42 = call ptr @"runtime.gcAlloc"(i64 32, ptr @"rtti.type.main.DeferSuspendRecover_deferState.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v42 = call ptr @"runtime.gcAlloc"(i64 32, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %v42, ptr align 1 %arg0, i64 32, i1 false)
   %v43 = getelementptr inbounds i8, ptr %v34, i64 24
   store ptr %v42, ptr %v43, align 8
@@ -1947,15 +1947,15 @@ bb0:
   %v8 = getelementptr i8, ptr %v5, i64 16
   store ptr %v2, ptr %v8, align 8
   %v9 = getelementptr i8, ptr %v5, i64 24
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v9, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v9, align 8
   %v10 = getelementptr i8, ptr %v5, i64 32
   store ptr %v3, ptr %v10, align 8
   %v11 = getelementptr i8, ptr %v5, i64 40
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v11, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v11, align 8
   %v12 = getelementptr i8, ptr %v5, i64 48
   store ptr %v4, ptr %v12, align 8
   %v13 = getelementptr i8, ptr %v5, i64 56
-  store ptr @"rtti.type.ptr.<hash>", ptr %v13, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v13, align 8
   call void @"runtime.gcPushN"(ptr %arg0, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   store volatile i64 0, ptr %v0, align 8
   %v14 = call i32 @"runtime.ehEnterWrap"(i32 1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
@@ -2183,7 +2183,7 @@ bb0:
   %v8 = getelementptr i8, ptr %v3, i64 32
   store ptr null, ptr %v8, align 8
   %v9 = getelementptr i8, ptr %v3, i64 40
-  store ptr @"rtti.type.ptr.<hash>", ptr %v9, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v9, align 8
   call void @"runtime.gcPushN"(ptr %arg1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store volatile i64 0, ptr %v0, align 8
   %v10 = call i32 @"runtime.ehEnterWrap"(i32 1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
@@ -2229,7 +2229,7 @@ bb4:
   store i32 4099, ptr %v30, align 4
   %v31 = getelementptr i8, ptr %v3, i64 24
   store ptr %v24, ptr %v31, align 8
-  %v32 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.type.unsafe.Pointer.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v32 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %v32, ptr align 1 %arg0, i64 8, i1 false)
   %v33 = getelementptr inbounds i8, ptr %v24, i64 24
   store ptr %v32, ptr %v33, align 8
@@ -2325,15 +2325,15 @@ bb0:
   %v9 = getelementptr i8, ptr %v5, i64 24
   store ptr %v2, ptr %v9, align 8
   %v10 = getelementptr i8, ptr %v5, i64 32
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v10, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v10, align 8
   %v11 = getelementptr i8, ptr %v5, i64 40
   store ptr %v3, ptr %v11, align 8
   %v12 = getelementptr i8, ptr %v5, i64 48
-  store ptr @"rtti.type.unsafe.Pointer.<hash>", ptr %v12, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v12, align 8
   %v13 = getelementptr i8, ptr %v5, i64 56
   store ptr %v4, ptr %v13, align 8
   %v14 = getelementptr i8, ptr %v5, i64 64
-  store ptr @"rtti.type.ptr.<hash>", ptr %v14, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v14, align 8
   call void @"runtime.gcPushN"(ptr %arg0, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   store volatile i64 0, ptr %v0, align 8
   %v15 = call i32 @"runtime.ehEnterWrap"(i32 1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
@@ -3135,6 +3135,7 @@ bb14:
   br label %bb15
 bb15:
   %v46 = phi i64 [ %v45, %bb13 ], [ 0, %bb14 ]
+  store i64 %v46, ptr @"runtime.rtPanicDeferResumePC", align 8
   br label %bb16
 bb16:
   %v47 = phi i64 [ %v33, %bb8 ], [ %v46, %bb15 ]

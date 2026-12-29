@@ -549,16 +549,18 @@ func dstackPopOnRecover(coroFrame, frameRaw unsafe.Pointer) {
 		}
 		// Void initial-call post-recover suspended defer: rtWrapRecoveredSuspend
 		// returned nil because retSz == 0, so wrap susp now to retain frame.
-		if coroFrame == nil && cframeHasHeader() && rtRecoverWrapResumePC != 0 {
-			wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
-			wrap.hdr.child = susp
-			wrap.hdr.resume = rtRecoverWrapResumePC
-			wrap.hdr.state = coroSuspended
-			wrap.hdr.flags = cframeFlagCFrame
-			wrap.dstackPop = frame
-			cframeSetParent(susp, unsafe.Pointer(wrap))
-			gTLS.suspFrame = unsafe.Pointer(wrap)
-			return
+		if coroFrame == nil && cframeHasHeader() {
+			if pc := rtGetRecoverWrapResumePC(); pc != 0 {
+				wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
+				wrap.hdr.child = susp
+				wrap.hdr.resume = pc
+				wrap.hdr.state = coroSuspended
+				wrap.hdr.flags = cframeFlagCFrame
+				wrap.dstackPop = frame
+				cframeSetParent(susp, unsafe.Pointer(wrap))
+				gTLS.suspFrame = unsafe.Pointer(wrap)
+				return
+			}
 		}
 	}
 	dstackPop(frameRaw)

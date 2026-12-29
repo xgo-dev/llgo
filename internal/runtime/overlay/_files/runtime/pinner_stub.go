@@ -9,6 +9,3 @@ type Pinner struct{}
 
 func (p *Pinner) Pin(pointer any) { _ = pointer }
 func (p *Pinner) Unpin()          {}
-
-//go:nosplit
-func gcScanPinnedRoots() {}

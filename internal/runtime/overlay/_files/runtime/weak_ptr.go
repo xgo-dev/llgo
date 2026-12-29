@@ -143,6 +143,7 @@ func gcWeakRegister(p unsafe.Pointer) unsafe.Pointer {
 	if p == nil {
 		return nil
 	}
+	rtSetOptionalHook(&gcHookWeakSweepClear, rtFuncVal0Ptr(weakSweepClearImpl))
 	gcHeapLock.lock()
 	_, _, base, ok := gcFindObject(p)
 	gcHeapLock.unlock()
@@ -208,7 +209,7 @@ func gcWeakMakeStrong(u unsafe.Pointer) unsafe.Pointer {
 //
 //go:nosplit
 //go:nowritebarrierrec
-func weakSweepClear() {
+func weakSweepClearImpl() {
 	if gcWeakLen > 0 && gcWeakPtr != nil {
 		removed := false
 		var out uintptr

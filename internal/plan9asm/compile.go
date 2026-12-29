@@ -197,7 +197,7 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 
 		var irText string
 		if isReflectMakeFuncFile(cfg.PkgPath, funcSyms) {
-			irText = emitReflectMakeFuncIR(triple, cfg.Target, funcSyms)
+			irText = emitReflectMakeFuncIR(triple, cfg.Target, funcSyms, cfg.LiveSyms)
 		} else if isWasmBytealgIndexByteFile(cfg.PkgPath, cfg.Target, funcSyms, globalSyms) {
 			irText = emitWasmBytealgIndexByteIR(triple, cfg.Target, funcSyms)
 		} else if isWasmBytealgCompareOrEqualFile(cfg.PkgPath, cfg.Target, funcSyms, globalSyms) {

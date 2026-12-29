@@ -719,7 +719,7 @@ func rtSetGCPercent(pct int64) int64 {
 		if mp := gTLS.m; mp == nil || mp.locks == 0 {
 			seq := rtAtomicLoadSeq32(&gcConcCycleSeq)
 			if rtAtomicLoadSeq32(&gcConcState) != gcConcIdle {
-				gcDriveAndWaitConcurrentCycle(mp, seq)
+				rtInvokeDriveConcCycleHook(mp, seq)
 			}
 		}
 	}

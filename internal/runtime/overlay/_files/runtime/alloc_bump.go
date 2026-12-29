@@ -39,6 +39,10 @@ func gcBeforeFork() {}
 func gcAfterFork() {}
 
 //go:nosplit
+//go:nowritebarrierrec
+func gcRegisterMultiMCollectHook() {}
+
+//go:nosplit
 func gcAfterForkInChild() {}
 
 //go:nosplit

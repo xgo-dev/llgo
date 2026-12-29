@@ -71,7 +71,12 @@ type Options struct {
 	// OpenWorldTypelinks retains all emitted data types in $typelinks (used for
 	// dynamic plugin hosts and direct external reflect.typelinks callers).
 	OpenWorldTypelinks bool
-	Target             *target.Spec
+	// DemandDriven restricts RTTI descriptor and itable emission to types
+	// reachable from LiveFuncs, reflect-visible types, and their transitive
+	// descriptor children (disabled automatically when OpenWorldTypelinks is set).
+	DemandDriven bool
+	LiveFuncs    map[string]bool
+	Target       *target.Spec
 	// GoVersion selects Go-version-specific RTTI ABI layouts (Go 1.24-1.26 vs
 	// Go 1.27+ abi.MapType and Go 1.24-1.25 KindDirectIface vs Go 1.26+
 	// TFlagDirectIface). Defaults to the host Go minor version when empty.
@@ -176,15 +181,25 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	e := newEmitter(pkg, cgu, opts)
 	e.indexAuxTypes()
 	e.collectConcreteMethods()
-	for i := range pkg.NumTypes() {
-		id := goir.TypeID(i)
-		if t := pkg.Type(id); isDataType(t) {
-			if err := e.emitTypeDescriptor(t); err != nil {
-				return err
+	if e.useDemandDriven() {
+		if err := e.emitDemandTypes(); err != nil {
+			return err
+		}
+		e.emitItables()
+		if err := e.drainNewlyLiveFuncs(); err != nil {
+			return err
+		}
+	} else {
+		for i := range pkg.NumTypes() {
+			id := goir.TypeID(i)
+			if t := pkg.Type(id); isDataType(t) {
+				if err := e.emitTypeDescriptor(t); err != nil {
+					return err
+				}
 			}
 		}
+		e.emitItables()
 	}
-	e.emitItables()
 	e.emitTypelinks()
 	return nil
 }
@@ -234,6 +249,12 @@ type emitter struct {
 	promotedBySym     map[string]*promotedMethodSpec
 	emittedTypes      []goir.Type
 	emittedTypeSyms   []emittedTypeRef
+	demandQueue       []goir.Type
+	demandHead        int
+	demandQueued      map[goir.TypeID]bool
+	scannedLiveFuncs  map[string]bool
+	liveFuncs         map[string]bool
+	byRecvTypes       map[string][]goir.Type
 
 	hasTypes                                                   bool
 	voidT, i1T, i8T, i16T, i32T, i64T, f32T, f64T, ptrT, wordT lir.TypeID
@@ -597,140 +618,4 @@ func (e *emitter) hasConcreteMethod(recv, mk string) bool {
 		}
 	}
 	return false
-}
-
-// collectCallMethodsByTy lazily indexes cross-package concrete methods
-// referenced only via OpCall or RawSummary.BoxedImpls (without a FuncDecl in
-// pkg). Invoked only when pkg defines at least one struct with an Embedded
-// field, keeping packages without embedded structs completely zero-overhead.
-func (e *emitter) collectCallMethodsByTy() {
-	if e.callMethodsByTy != nil {
-		return
-	}
-	e.callMethodsByTy = make(map[string][]concreteMethod)
-	seenCall := make(map[string]map[string]bool)
-	var callValRecvs []string
-	seenCallValRecv := make(map[string]bool)
-	addCallMethod := func(recv, mname, mPkg, sym string, sigID goir.TypeID) {
-		mk := methodKey(mname, mPkg)
-		if e.hasConcreteMethod(recv, mk) || (seenCall[recv] != nil && seenCall[recv][mk]) {
-			return
-		}
-		if seenCall[recv] == nil {
-			seenCall[recv] = make(map[string]bool)
-		}
-		seenCall[recv][mk] = true
-		isVal := !strings.HasPrefix(recv, "*")
-		if isVal && !seenCallValRecv[recv] {
-			seenCallValRecv[recv] = true
-			callValRecvs = append(callValRecvs, recv)
-		}
-		e.callMethodsByTy[recv] = append(e.callMethodsByTy[recv], concreteMethod{
-			name:      mname,
-			pkgPath:   mPkg,
-			sym:       sym,
-			sig:       sigID,
-			sigNoRecv: true,
-			isValRecv: isVal,
-		})
-	}
-
-	for i := range e.pkg.NumFuncs() {
-		fn := e.pkg.FuncAt(i)
-		if !fn.IsDefined() {
-			continue
-		}
-		for bi := range fn.NumBlocks() {
-			blk := fn.BlockAt(bi)
-			for vi := range blk.NumValues() {
-				v := blk.Value(vi)
-				if v.Op() != goir.OpCall || v.NumArgs() < 1 {
-					continue
-				}
-				sym := v.SymName()
-				if e.noInterfaceSyms[sym] {
-					continue
-				}
-				recv, mname, ok := parseMethodSym(sym)
-				if !ok {
-					continue
-				}
-				mPkg := parseRecvPkgPath(recv, e.pkg.PkgPath())
-				if isExportedName(mname) || mPkg == "" || mPkg == e.pkg.PkgPath() {
-					continue
-				}
-				var expParams []goir.Type
-				for ai := 1; ai < v.NumArgs(); ai++ {
-					if pt := v.Arg(ai).Type(); pt.Valid() && !pt.IsMemory() {
-						expParams = append(expParams, pt)
-					}
-				}
-				var resTypes []goir.Type
-				if vt := v.Type(); vt.Valid() && !vt.IsMemory() && vt.Kind() != goir.TypeVoid {
-					if vt.IsTuple() {
-						for ti := range vt.NumTupleElems() {
-							if et := vt.TupleElem(ti); et.Valid() && !et.IsMemory() {
-								resTypes = append(resTypes, et)
-							}
-						}
-					} else {
-						resTypes = []goir.Type{vt}
-					}
-				}
-				desc := encodeCanonicalFuncParts(expParams, resTypes, false, directive.CallConvGo, nil)
-				if sigT, hasSig := e.unnamedFuncByDesc[desc]; hasSig {
-					addCallMethod(recv, mname, mPkg, sym, sigT.ID())
-				}
-			}
-		}
-	}
-	if e.summary != nil && len(e.summary.BoxedImpls) > 0 {
-		ifaceSigBySlot := make(map[string]goir.TypeID)
-		for i := range e.pkg.NumTypes() {
-			it := e.pkg.Type(goir.TypeID(i))
-			if !isDataType(it) || it.Kind() != goir.TypeInterface {
-				continue
-			}
-			for mi := range it.NumMethods() {
-				im := it.Method(mi)
-				mPkg := im.PkgPath
-				if !isExportedName(im.Name) && mPkg == "" {
-					mPkg = interfacePkgPath(it)
-				}
-				if sk := goir.MethodSlotKey(im.Name, mPkg, e.pkg.PkgPath(), it.MethodSig(mi), false); sk != "" {
-					if _, exists := ifaceSigBySlot[sk]; !exists {
-						ifaceSigBySlot[sk] = im.SigID
-					}
-				}
-			}
-		}
-		for _, impl := range e.summary.BoxedImpls {
-			recv, mname, ok := parseMethodSym(impl.ConcreteMethod)
-			if !ok {
-				continue
-			}
-			mPkg := parseRecvPkgPath(recv, e.pkg.PkgPath())
-			if isExportedName(mname) || mPkg == "" || mPkg == e.pkg.PkgPath() {
-				continue
-			}
-			if sigID := ifaceSigBySlot[impl.SlotKey]; sigID != 0 {
-				addCallMethod(recv, mname, mPkg, impl.ConcreteMethod, sigID)
-			}
-		}
-	}
-	slices.Sort(callValRecvs)
-	for _, recv := range callValRecvs {
-		ptrRecv := "*" + recv
-		if seenCall[ptrRecv] == nil {
-			seenCall[ptrRecv] = make(map[string]bool)
-		}
-		for _, cm := range e.callMethodsByTy[recv] {
-			mk := methodKey(cm.name, cm.pkgPath)
-			if e.hasConcreteMethod(ptrRecv, mk) || seenCall[ptrRecv][mk] {
-				continue
-			}
-			seenCall[ptrRecv][mk] = true
-			e.callMethodsByTy[ptrRecv] = append(e.callMethodsByTy[ptrRecv], cm)
-		}
-	}
 }

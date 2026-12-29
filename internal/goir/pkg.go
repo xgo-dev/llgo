@@ -37,7 +37,7 @@ func (p PkgPolicy) SuppressLoopPreempt() bool {
 }
 
 func (p PkgPolicy) SkipCrossPkgInline() bool  { return p.pkgPath == "runtime" }
-func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
+func (p PkgPolicy) SeedAllFuncsInReach() bool { return false }
 
 // GlobalRelocKind classifies how a static GlobalReloc target symbol is resolved
 // during staticdata lowering.

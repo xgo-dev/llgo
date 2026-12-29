@@ -163,9 +163,9 @@ func rtStepGResumePopParent(mp *mState, gp *g, af, root unsafe.Pointer) unsafe.P
 	retSize := cframeRetSizeFromFlags(hdr.flags)
 	if (hdr.flags&cframeFlagCursorOK) != 0 && retSize <= cframeRetBufBytes {
 		mp.completedRetSize = retSize
-		hdr.resume = rtCompletedChildResumePC
+		hdr.resume = rtGetCompletedChildResumePC()
 	} else if hdr.resume != rtForwardWrapResumePC {
-		hdr.resume = rtCompletedChildResumePC
+		hdr.resume = rtGetCompletedChildResumePC()
 	}
 	var nextAF unsafe.Pointer
 	if cframeHasHeader() {
@@ -310,7 +310,7 @@ func rtWrapRecoveredSuspend(frame unsafe.Pointer, retSz uintptr, retOut unsafe.P
 		}
 		wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
 		wrap.hdr.child = gTLS.suspFrame
-		wrap.hdr.resume = rtRecoverWrapResumePC
+		wrap.hdr.resume = rtGetRecoverWrapResumePC()
 		wrap.hdr.state = coroSuspended
 		wrap.hdr.flags = cframeFlagCFrame
 		wrap.retSz = retSz
@@ -321,7 +321,7 @@ func rtWrapRecoveredSuspend(frame unsafe.Pointer, retSz uintptr, retOut unsafe.P
 	if gTLS.suspFrame != nil {
 		wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
 		wrap.hdr.child = gTLS.suspFrame
-		wrap.hdr.resume = rtRecoverWrapResumePC
+		wrap.hdr.resume = rtGetRecoverWrapResumePC()
 		wrap.hdr.state = coroSuspended
 		wrap.hdr.flags = cframeFlagCFrame
 		wrap.retSz = retSz
@@ -333,7 +333,7 @@ func rtWrapRecoveredSuspend(frame unsafe.Pointer, retSz uintptr, retOut unsafe.P
 		}
 		fhdr.child = unsafe.Pointer(wrap)
 		cframeSetParent(unsafe.Pointer(wrap), frame)
-		fhdr.resume = rtForwardWrapResumePC
+		fhdr.resume = rtGetForwardWrapResumePC()
 		fhdr.flags &^= cframeFlagCursorOK | cframeFlagHasDefer
 		gTLS.suspFrame = nil
 		return unsafe.Pointer(wrap)
@@ -343,7 +343,7 @@ func rtWrapRecoveredSuspend(frame unsafe.Pointer, retSz uintptr, retOut unsafe.P
 		if mp != nil && mp.scratchDirectNoRetFrame == frame {
 			wrap := (*rtRecoverWrapFrame)(coroAllocFrame(unsafe.Sizeof(rtRecoverWrapFrame{})))
 			wrap.hdr.child = nil
-			wrap.hdr.resume = rtRecoverWrapResumePC
+			wrap.hdr.resume = rtGetRecoverWrapResumePC()
 			wrap.hdr.state = coroDone
 			wrap.hdr.flags = cframeFlagCFrame
 			wrap.retSz = retSz
@@ -354,7 +354,7 @@ func rtWrapRecoveredSuspend(frame unsafe.Pointer, retSz uintptr, retOut unsafe.P
 			}
 			fhdr.child = unsafe.Pointer(wrap)
 			cframeSetParent(unsafe.Pointer(wrap), frame)
-			fhdr.resume = rtForwardWrapResumePC
+			fhdr.resume = rtGetForwardWrapResumePC()
 			fhdr.flags &^= cframeFlagCursorOK | cframeFlagHasDefer
 			return unsafe.Pointer(wrap)
 		}
@@ -442,7 +442,7 @@ func rtStepGHandleUnwind(mp *mState, gp *g, af unsafe.Pointer) bool {
 		rtFinishGOnM(mp, gp)
 		return true
 	}
-	(*coroFrameHeader)(child).resume = rtRethrowChildResumePC
+	(*coroFrameHeader)(child).resume = rtGetRethrowChildResumePC()
 	mp.pendingUnwindEx = ex
 	gp.activeFrame = parent
 	return false
@@ -504,29 +504,44 @@ var (
 
 //go:nosplit
 //go:nowritebarrierrec
-func rtInitCursorTrampolines() {
-	rtCompletedChildResumePC = rtResumeCodePtr(rtCompletedChildResume)
-	rtForwardWrapResumePC = rtResumeCodePtr(rtForwardWrapResume)
-	rtRecoverWrapResumePC = rtResumeCodePtr(rtRecoverWrapResume)
-	rtRethrowChildResumePC = rtResumeCodePtr(rtRethrowChildResume)
-	rtPanicDeferResumePC = rtResumeCodePtr(panicDeferResume)
-	rtGoexitDeferResumePC = rtResumeCodePtr(goexitDeferResume)
-	fnCoroInit := rtCoroRunInitial
-	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCoroInit)); fv != nil {
-		rtCoroRunInitialPC = *(*uintptr)(fv)
+func rtGetCompletedChildResumePC() uintptr {
+	if pc := rtCompletedChildResumePC; pc != 0 {
+		return pc
 	}
-	fnCoroRes := rtCoroRunResume
-	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCoroRes)); fv != nil {
-		rtCoroRunResumePC = *(*uintptr)(fv)
+	pc := rtResumeCodePtr(rtCompletedChildResume)
+	rtCompletedChildResumePC = pc
+	return pc
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtGetForwardWrapResumePC() uintptr {
+	if pc := rtForwardWrapResumePC; pc != 0 {
+		return pc
 	}
-	rtLeafYieldResumePC = rtResumeCodePtr(leafYieldResume)
-	rtLeafChanNilResumePC = rtResumeCodePtr(leafChanNilResume)
-	rtLeafChanSendResumePC = rtResumeCodePtr(leafChanSendResume)
-	rtLeafChanRecvResumePC = rtResumeCodePtr(leafChanRecvResume)
-	rtLeafChanRecvGoResumePC = rtResumeCodePtr(leafChanRecvGoResume)
-	rtLeafSemaResumePC = rtResumeCodePtr(leafSemaResume)
-	rtLeafSelectResumePC = rtResumeCodePtr(leafSelectResume)
-	rtLeafSleepResumePC = rtResumeCodePtr(leafSleepResume)
-	rtCoroSwitchWaitResumePC = rtResumeCodePtr(coroSwitchWaitResume)
-	rtPreemptInitTrampoline()
+	pc := rtResumeCodePtr(rtForwardWrapResume)
+	rtForwardWrapResumePC = pc
+	return pc
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtGetRecoverWrapResumePC() uintptr {
+	if pc := rtRecoverWrapResumePC; pc != 0 {
+		return pc
+	}
+	pc := rtResumeCodePtr(rtRecoverWrapResume)
+	rtRecoverWrapResumePC = pc
+	return pc
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtGetRethrowChildResumePC() uintptr {
+	if pc := rtRethrowChildResumePC; pc != 0 {
+		return pc
+	}
+	pc := rtResumeCodePtr(rtRethrowChildResume)
+	rtRethrowChildResumePC = pc
+	return pc
 }

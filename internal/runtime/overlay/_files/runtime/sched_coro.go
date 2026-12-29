@@ -35,6 +35,7 @@ func goschedAllocFallback() (unsafe.Pointer, uintptr) {
 	pc := rtLeafYieldResumePC
 	if pc == 0 {
 		pc = rtResumeCodePtr(leafYieldResume)
+		rtLeafYieldResumePC = pc
 	}
 	return coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc
 }

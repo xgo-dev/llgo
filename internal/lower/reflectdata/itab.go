@@ -507,7 +507,7 @@ func (e *emitter) emitItables() {
 	// 1. Boxed implementations recorded by Stage 2 in pkg.Summary().BoxedImpls.
 	// Resolve BOTH interface and concrete descriptors against emitted pkg types
 	// so every RelocAbsPtr target is guaranteed to exist.
-	if e.summary != nil && len(e.summary.BoxedImpls) > 0 {
+	if !e.useDemandDriven() && e.summary != nil && len(e.summary.BoxedImpls) > 0 {
 		impls := slices.Clone(e.summary.BoxedImpls)
 		slices.SortFunc(impls, func(a, b goir.IfaceImpl) int {
 			return cmp.Or(cmp.Compare(a.SlotKey, b.SlotKey), cmp.Compare(a.ConcreteMethod, b.ConcreteMethod))
@@ -557,6 +557,9 @@ func (e *emitter) emitItables() {
 	for fi := range e.pkg.NumFuncs() {
 		fn := e.pkg.FuncAt(fi)
 		if !fn.IsDefined() {
+			continue
+		}
+		if e.liveFuncs != nil && !e.liveFuncs[fn.Sym()] {
 			continue
 		}
 		for bi := range fn.NumBlocks() {
@@ -698,7 +701,7 @@ func (e *emitter) emitItables() {
 	}
 
 	// 3. Full-table mode: matching (non-empty interface, concrete type) pairs in pkg.
-	if !e.opts.PruneMethodTables {
+	if !e.useDemandDriven() && !e.opts.PruneMethodTables {
 		for _, iface := range ifaces {
 			ifaceKey, ifaceSym := e.typeKey(iface), e.typeSym(iface)
 			for _, ic := range concretes {
@@ -736,7 +739,7 @@ func (e *emitter) emitItables() {
 			}
 		}
 		e.addGlobalIfNew(lir.Global{
-			Sym: r.sym, TypeID: itabT, Linkage: lir.LinkOnceODR,
+			Sym: r.sym, TypeID: itabT, Linkage: lir.LinkOnceODR, Vis: e.symVis(),
 			Const: true, Align: int32(e.tm.GoPtrAlign), Data: data, Relocs: relocs,
 		})
 	}

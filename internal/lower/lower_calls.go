@@ -672,7 +672,11 @@ func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
 	}
 	if v.AuxType() != 0 {
 		t := fl.pl.pkg.Type(v.AuxType())
-		args = append(args, fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), t)))
+		rttiSym := reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), t)
+		if v.Op() == goir.OpChanMake {
+			rttiSym = fl.pl.chanMakeRTTISym(t)
+		}
+		args = append(args, fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, rttiSym))
 	}
 	if v.Op() == goir.OpGoSpawn {
 		fnAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, v.SymName())

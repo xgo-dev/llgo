@@ -51,6 +51,50 @@ var (
 )
 
 //go:nosplit
+//go:nowritebarrierrec
+func rtGetLeafChanNilResumePC() uintptr {
+	if pc := rtLeafChanNilResumePC; pc != 0 {
+		return pc
+	}
+	pc := rtResumeCodePtr(leafChanNilResume)
+	rtLeafChanNilResumePC = pc
+	return pc
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtGetLeafChanSendResumePC() uintptr {
+	if pc := rtLeafChanSendResumePC; pc != 0 {
+		return pc
+	}
+	pc := rtResumeCodePtr(leafChanSendResume)
+	rtLeafChanSendResumePC = pc
+	return pc
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtGetLeafChanRecvResumePC() uintptr {
+	if pc := rtLeafChanRecvResumePC; pc != 0 {
+		return pc
+	}
+	pc := rtResumeCodePtr(leafChanRecvResume)
+	rtLeafChanRecvResumePC = pc
+	return pc
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtGetLeafChanRecvGoResumePC() uintptr {
+	if pc := rtLeafChanRecvGoResumePC; pc != 0 {
+		return pc
+	}
+	pc := rtResumeCodePtr(leafChanRecvGoResume)
+	rtLeafChanRecvGoResumePC = pc
+	return pc
+}
+
+//go:nosplit
 func (q *waitq) enqueue(sg *sudog) {
 	sg.next, sg.prev = nil, q.last
 	if q.last != nil {

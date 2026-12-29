@@ -616,10 +616,18 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	} else if hasIdent(fn, "gcMProfSweep") {
 		t.Error("weak_ptr.go:weakSweepClear must not call gcMProfSweep before gcProcessFinalizers")
 	}
-	for _, sweepFnName := range []string{"rtGCEndMarkAndSweepImpl", "gcCollectImpl"} {
-		fn := sweepFuncs[sweepFnName]
+	multiMFuncs := parseFileFuncs("gc_collect_multim.go")
+	for _, spec := range []struct {
+		file  string
+		funcs map[string]*ast.FuncDecl
+		name  string
+	}{
+		{"gc_sweep.go", sweepFuncs, "rtGCEndMarkAndSweepImpl"},
+		{"gc_collect_multim.go", multiMFuncs, "gcCollectMultiM"},
+	} {
+		fn := spec.funcs[spec.name]
 		if fn == nil {
-			t.Fatalf("gc_sweep.go missing %s", sweepFnName)
+			t.Fatalf("%s missing %s", spec.file, spec.name)
 		}
 		finPos, mprofPos, sweepPos := token.NoPos, token.NoPos, token.NoPos
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -636,7 +644,7 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 			return true
 		})
 		if finPos == token.NoPos || mprofPos == token.NoPos || sweepPos == token.NoPos || mprofPos <= finPos || mprofPos >= sweepPos {
-			t.Errorf("gc_sweep.go:%s must call gcMProfSweep after gcProcessFinalizers and before gcSweepAll (fin=%v mprof=%v sweep=%v)", sweepFnName, finPos, mprofPos, sweepPos)
+			t.Errorf("%s:%s must call gcMProfSweep after gcProcessFinalizers and before gcSweepAll (fin=%v mprof=%v sweep=%v)", spec.file, spec.name, finPos, mprofPos, sweepPos)
 		}
 	}
 }

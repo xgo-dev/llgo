@@ -145,6 +145,9 @@ func netpollInit() {
 	if h == 0 || h == winInvalidHandle {
 		return
 	}
+	rtSetOptionalHook(&gcHookNetpollBreak, rtFuncVal0Ptr(netpollBreak))
+	rtSetOptionalHook(&gcHookNetpollPollNonBlock, rtFuncValPollNonBlockPtr(netpollPollNonBlock))
+	rtSetOptionalHook(&gcHookNetpollPollDispatch, rtFuncValPollDispatchPtr(netpollPollDispatch))
 	rtAtomicStore64(&winIOCP, uint64(h))
 }
 

@@ -277,6 +277,16 @@ func rtCoroRunResume(mp *mState, t *tlsState, gp *g) {
 //
 //go:nosplit
 func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
+	if rtCoroRunInitialPC == 0 {
+		fnCoroInit := rtCoroRunInitial
+		if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCoroInit)); fv != nil {
+			rtCoroRunInitialPC = *(*uintptr)(fv)
+		}
+		fnCoroRes := rtCoroRunResume
+		if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCoroRes)); fv != nil {
+			rtCoroRunResumePC = *(*uintptr)(fv)
+		}
+	}
 	c.caller = caller
 	c.logicalRoot = rtCoroLogicalRootG(caller)
 	c.switched = false
@@ -558,6 +568,7 @@ func coroswitch(c *coro) {
 		pc := rtCoroSwitchWaitResumePC
 		if pc == 0 {
 			pc = rtResumeCodePtr(coroSwitchWaitResume)
+			rtCoroSwitchWaitResumePC = pc
 		}
 		wf := (*coroSwitchWaitFrame)(coroPoolAlloc(unsafe.Sizeof(coroSwitchWaitFrame{})))
 		wf.c = c

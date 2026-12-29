@@ -117,20 +117,6 @@ func rtInitMainThread() {
 		rtAtomicStore64(&rtRunningPMask, 1)
 		rtAtomicStore64(&rtActivePMask, 1)
 		rtRegisterM(&gMainM)
-		rtInitCursorTrampolines()
-
-		gMainM.scratchWorkerFn = rtWorkerEntry
-		fv := *(*unsafe.Pointer)(unsafe.Pointer(&gMainM.scratchWorkerFn))
-		gMainM.scratchWorkerFn = nil
-		if fv != nil {
-			rtWorkerEntryPC = *(*unsafe.Pointer)(fv)
-		}
-		gMainM.scratchWorkerFn = rtSysmonEntry
-		fv = *(*unsafe.Pointer)(unsafe.Pointer(&gMainM.scratchWorkerFn))
-		gMainM.scratchWorkerFn = nil
-		if fv != nil {
-			rtSysmonEntryPC = *(*unsafe.Pointer)(fv)
-		}
 
 		rtSched.mainInited = true
 		rtSched.nextGoid = 2
@@ -154,24 +140,14 @@ func rtInitMainThread() {
 	gTLS.curG = unsafe.Pointer(&rtSched.mainG)
 }
 
-// rtEnableMultiM enables multi-M scheduling when GOMAXPROCS > 1 (or when
-// mainG previously called LockOSThread while single-goroutine).
+// rtEnableMultiMForceImpl enables multi-M atomically with single-M GC and starts sysmon.
 //
 //go:nosplit
-func rtEnableMultiM() {
-	if rtAtomicLoadRelaxed32(&rtMaxProcsVal) <= 1 && rtAtomicLoadRelaxed32(&rtHasLockedThread) == 0 {
-		return
-	}
-	rtEnableMultiMForce()
-}
-
-// rtEnableMultiMForce enables multi-M atomically with single-M GC and starts sysmon.
-//
-//go:nosplit
-func rtEnableMultiMForce() {
+func rtEnableMultiMForceImpl() {
 	if !osSupportsThreads() {
 		return
 	}
+	rtRegisterMultiMHooks()
 	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
 		if rtAtomicLoadRelaxed32(&rtSysmonStarted) == 0 {
 			rtSysmonEnsureStarted()

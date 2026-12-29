@@ -414,6 +414,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		EntryID:             entryPkgPath,
 		PluginHostOpenWorld: cfg.Mode == build.ModePlugin,
 		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == coro.ModeStackless,
+		NeedPCLNBackground:  !spec.IsWasm() && !spec.IsBareMetal() && cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground,
 		BuildConfigSalt:     computePlanConfigSalt(spec, cfg.Mode),
 	}
 	planKey := ipa.PlanKey(depDigests, l2ByPkg[entryPkgPath].summaryDigest, planOpts)
@@ -625,6 +626,9 @@ func (d *Driver) compileStage12Package(
 	rawSum := gpkg.Summary()
 	if len(node.AsmFiles) > 0 && rawSum.Reach != nil {
 		rawSum.Reach.AsmRefs = extractNodeAsmRefs(pkgPath, node, effectiveOverlay, asmSymAliases)
+		if pkgPath == "reflect" {
+			attachReflectAsmStubEdges(rawSum)
+		}
 	}
 	sumDigest := rawSum.Digest()
 	rawSumBytes, err := goir.EncodeRawSummary(rawSum)

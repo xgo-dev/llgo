@@ -329,8 +329,8 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	if leafInitiators != 26 {
 		t.Errorf("expected 26 leaf suspend initiators, got %d", leafInitiators)
 	}
-	if nosplitWrappers != 23 {
-		t.Errorf("expected 23 nosplit suspend wrappers, got %d", nosplitWrappers)
+	if nosplitWrappers != 26 {
+		t.Errorf("expected 26 nosplit suspend wrappers, got %d", nosplitWrappers)
 	}
 	if rawCallbacks != 5 {
 		t.Errorf("expected 5 raw callback suspend trampolines, got %d", rawCallbacks)
@@ -338,11 +338,11 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	if coroutines != 12 {
 		t.Errorf("expected 12 coroutine suspend functions, got %d", coroutines)
 	}
-	if expectsSuspend != 61 {
-		t.Errorf("expected 61 ExpectsSuspendWhenSchedActive contracts, got %d", expectsSuspend)
+	if expectsSuspend != 64 {
+		t.Errorf("expected 64 ExpectsSuspendWhenSchedActive contracts, got %d", expectsSuspend)
 	}
-	if nonSuspIndir != 48 {
-		t.Errorf("expected 48 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
+	if nonSuspIndir != 79 {
+		t.Errorf("expected 79 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
 	}
 	if allocRoots != 8 {
 		t.Errorf("expected 8 AllocRoot contracts, got %d", allocRoots)
@@ -362,8 +362,8 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	if noEscapeCount != 53 {
 		t.Errorf("expected 53 NoEscape external declarations, got %d", noEscapeCount)
 	}
-	if yesWBRecCount != 32 {
-		t.Errorf("expected 32 YesWBRecBoundary contracts, got %d", yesWBRecCount)
+	if yesWBRecCount != 34 {
+		t.Errorf("expected 34 YesWBRecBoundary contracts, got %d", yesWBRecCount)
 	}
 	if wbHelperCount != 5 {
 		t.Errorf("expected 5 WBHelper contracts, got %d", wbHelperCount)

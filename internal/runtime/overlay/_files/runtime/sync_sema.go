@@ -197,6 +197,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 		pc := rtLeafSemaResumePC
 		if pc == 0 {
 			pc = rtResumeCodePtr(leafSemaResume)
+			rtLeafSemaResumePC = pc
 		}
 		rtPublishLeafFrame(frameRaw, pc)
 		return

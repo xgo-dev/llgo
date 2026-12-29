@@ -1,0 +1,185 @@
+//go:build llgo && !(embedded && gc_nogc)
+
+package runtime
+
+import "unsafe"
+
+// Multi-M concurrent tri-color mark and cooperative STW collection cycle,
+// registered lazily on the first 0 -> 1 rtMultiM transition so single-M
+// programs exclude gc_mark_concurrent.go and gc_stw.go completely.
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtFuncValMutatorAssistPtr(fn func(*mState)) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&fn))
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtFuncValDriveConcPtr(fn func(*mState, uint32)) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&fn))
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcRegisterMultiMCollectHook() {
+	rtSetOptionalHook(&gcHookCollectMultiM, rtFuncValBoolPtr(gcCollectMultiM))
+	rtSetOptionalHook(&gcHookMutatorAssist, rtFuncValMutatorAssistPtr(gcMutatorAssist))
+	rtSetOptionalHook(&gcHookDriveConcCycle, rtFuncValDriveConcPtr(gcDriveAndWaitConcurrentCycle))
+}
+
+//go:nosplit
+func rtInvokeMutatorAssistHook(mp *mState) {
+	fv := rtAtomicLoadPtr(&gcHookMutatorAssist)
+	if fv == nil {
+		return
+	}
+	fn := *(*func(*mState))(unsafe.Pointer(&fv))
+	fn(mp)
+}
+
+//go:nosplit
+func rtInvokeDriveConcCycleHook(mp *mState, seq uint32) {
+	fv := rtAtomicLoadPtr(&gcHookDriveConcCycle)
+	if fv == nil {
+		return
+	}
+	fn := *(*func(*mState, uint32))(unsafe.Pointer(&fv))
+	fn(mp, seq)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcCollectMultiM(fromExplicit bool) {
+	// Multi-M concurrent tri-color mark cycle (short STW1 -> concurrent mark ->
+	// short STW2 + sweep) on multi-core hosted targets (GOMAXPROCS > 1).
+	self := rtCurrentM()
+	for {
+		if st := rtAtomicLoadSeq32(&gcConcState); st != gcConcIdle {
+			if !fromExplicit {
+				gcConcWaitSTWWindow()
+				return
+			}
+			seq := rtAtomicLoadSeq32(&gcConcCycleSeq)
+			if rtAtomicLoadSeq32(&gcConcState) != gcConcIdle {
+				gcDriveAndWaitConcurrentCycle(self, seq)
+			}
+			continue
+		}
+		if !gcCanRunConcurrentMark() {
+			break
+		}
+		if !rtAtomicCas32(&gcConcState, gcConcIdle, gcConcSetup) {
+			if !fromExplicit {
+				gcConcWaitSTWWindow()
+				return
+			}
+			continue
+		}
+		cycleSeq := rtAtomicLoadSeq32(&gcConcCycleSeq)
+		gcConcPrepareBeforeSTW1()
+		for !rtAtomicCas32(&gcInProgress, 0, 1) {
+			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				gcSTWPark()
+			} else {
+				gcConcYield(self)
+			}
+		}
+		startNs := osNanotime()
+		prevPanic := self.activePanic
+		self.activePanic = ehActivePanicPtr()
+		gcStopTheWorld(self)
+		gcFlushAllTLABs()
+		if gcPoolCleanup != nil && !rtHasAnyProcPin() {
+			prevCtx := gTLS.closureCtx
+			gcPoolCleanup()
+			gTLS.closureCtx = prevCtx
+		}
+		extraMarks := gcConcSetupMarkSTW(self, startNs, fromExplicit)
+		gcStartTheWorld(self)
+		self.activePanic = prevPanic
+		rtAtomicStoreSeq32(&gcInProgress, 0)
+		gcConcPostSTW1(self, extraMarks, cycleSeq, fromExplicit)
+		return
+	}
+
+	// Multi-M cooperative STW fallback (GOMAXPROCS == 1 or non-concurrent target).
+	for !rtAtomicCas32(&gcInProgress, 0, 1) {
+		parked := false
+		spins := 0
+		for rtAtomicLoad32(&gcInProgress) != 0 {
+			if rtAtomicLoad32(&gcSTWRequested) != 0 {
+				gcSTWPark()
+				parked = true
+				break
+			}
+			spins++
+			if spins&63 == 0 {
+				osYield()
+			} else {
+				rtProcPause()
+			}
+		}
+		if !fromExplicit {
+			if parked || rtAtomicLoadSeq32(&gcConcState) != gcConcIdle {
+				return
+			}
+			// Another collector cleared gcInProgress without us parking (e.g.
+			// right after gcStartTheWorld or a multi-M transition). Only retry
+			// collecting if the live heap still meets the active trigger.
+			target := rtAtomicLoad64(&gcNextTarget)
+			if target == ^uint64(0) || rtAtomicLoad64(&gcLiveBytes) < target {
+				return
+			}
+		}
+	}
+	if rtAtomicLoadSeq32(&gcConcState) != gcConcIdle {
+		rtAtomicStoreSeq32(&gcInProgress, 0)
+		if fromExplicit {
+			gcCollectMultiM(true)
+		}
+		return
+	}
+
+	startNs := osNanotime()
+	self.activePanic = ehActivePanicPtr()
+	gcStopTheWorld(self)
+
+	// All other Ms are stopped outside all runtime locks.
+	gcFlushAllTLABs()
+	if gcPoolCleanup != nil && !rtHasAnyProcPin() {
+		prevCtx := gTLS.closureCtx
+		gcPoolCleanup()
+		gTLS.closureCtx = prevCtx
+	}
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseMark)
+	gcClearAllMarks()
+	gcMarkReset()
+	gcScanAllRoots()
+	gcDrainMarkStack()
+	weakSweepClear()
+	gcProcessFinalizers()
+	gcStackObjReset()
+	gcMProfSweep()
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
+	deadList, scavList := gcSweepAll()
+	extraMarks := gcMarkDetachExtraChunks()
+	allGPtr, allGOSB := rtAllGDetachOS()
+	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
+	gcNumCycles++
+	if fromExplicit {
+		rtAtomicXadd64(&gcNumForcedCycles, 1)
+	}
+	gcLimiterRecordCycle(startNs, osNanotime(), gcNumCycles, fromExplicit)
+	gcUpdateTrigger()
+	rtAtomicXadd32(&gcScavengeInFlight, 1)
+	gcStartTheWorld(self)
+	self.activePanic = nil
+	rtAtomicStore32(&gcInProgress, 0)
+	gcMarkFreeDetachedChunks(extraMarks)
+	rtAllGFreeDetachedOS(allGPtr, allGOSB)
+	gcFreeDetachedSpansUnlocked(deadList)
+	gcScavengeDetachedSpansUnlocked(scavList)
+	rtAtomicXadd32(&gcScavengeInFlight, -1)
+	gcScheduleFinalizers()
+}

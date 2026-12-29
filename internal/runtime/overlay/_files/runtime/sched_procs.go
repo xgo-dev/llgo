@@ -389,7 +389,7 @@ func rtSyncProcPin() int {
 		gTLS.m.locks++
 		return int(pp.id)
 	}
-	return rtSyncProcPinSlow(gTLS.m)
+	return rtInvokeSyncProcPinSlowHook(gTLS.m)
 }
 
 //go:noinline
