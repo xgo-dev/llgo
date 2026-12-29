@@ -281,7 +281,7 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 				pl.pkgCfg = pkgCfg
 				pl.sliceHash = prep.facts.SliceHash(pPath)
-				pkgShardOpts := d.shardOpts
+				pkgShardOpts := resolvePkgShardOpts(d.shardOpts, pPath, prep.nodeByPkg[pPath], prep.effectiveOverlay)
 				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
 				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 
@@ -463,6 +463,9 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 
 				if len(tasks) > 0 {
+					if estBytes >= giantGoIRFreeThreshold || maxWeightedTaskWeight(tasks) >= giantShardWeightThreshold {
+						maybeReclaimGiantPkgMemory(giantGoIRFreeThreshold)
+					}
 					if err := runCodegenTasks(sCtx, workerCap, tasks); err != nil {
 						return err
 					}
