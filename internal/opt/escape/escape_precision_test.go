@@ -236,3 +236,105 @@ func TestEscapeUnsafeSliceAliasLoadSoundness(t *testing.T) {
 		t.Fatalf("inner pointer returned via unsafe.Slice view = %s, want OpHeapAlloc", got)
 	}
 }
+
+func TestEscapeContentEscapeAndPointerArithSoundness(t *testing.T) {
+	p := goir.NewPackage("example.com/ce", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	uptr := p.AddBasicType(goir.TypeUnsafePtr)
+	uptrInt := p.AddBasicType(goir.TypeUintptr)
+	ptrI64 := p.AddPointerType(i64)
+	boxT := p.AddStructType("example.com/ce.Box", []goir.FieldDesc{
+		{Name: "P", TypeID: ptrI64, Offset: 0},
+	})
+	ptrBox := p.AddPointerType(boxT)
+	ptrPtrI64 := p.AddPointerType(ptrI64)
+
+	p.NewFunc("example.com/ce.LeakElem", p.AddFuncType([]goir.TypeID{ptrBox}, nil, directive.CallConvGo, false))
+	p.NewFunc("example.com/ce.ReadElem", p.AddFuncType([]goir.TypeID{ptrBox}, nil, directive.CallConvGo, false))
+	p.NewFunc("example.com/ce.SinkPtr", p.AddFuncType([]goir.TypeID{uptr}, nil, directive.CallConvGo, false))
+	symLeak := p.AddSymbol("example.com/ce.LeakElem")
+	symRead := p.AddSymbol("example.com/ce.ReadElem")
+	symSink := p.AddSymbol("example.com/ce.SinkPtr")
+
+	fb := p.NewFuncBuilder("example.com/ce.Caller", p.AddFuncType(nil, []goir.TypeID{i64}, directive.CallConvGo, false))
+	b0 := fb.NewBlock()
+	c8 := b0.AddConstInt(uptrInt, 8)
+
+	// (1) ContentEscapeParamMask=1: outer Box stays on stack (OpAlloc), while
+	// inner pointer stored into Box.P MUST escape to heap (OpHeapAlloc).
+	boxLeak, m1 := b0.AddMemOp(goir.OpHeapAlloc, fb.InitMem(), 0, 0, boxT, []goir.TypeID{ptrBox})
+	boxLeakID := boxLeak[0].Arg(0).ID()
+	innerLeak, m2 := b0.AddMemOp(goir.OpHeapAlloc, m1.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	innerLeakID := innerLeak[0].Arg(0).ID()
+	fldLeak := b0.AddOp(goir.OpFieldAddr, ptrPtrI64, ssa.NoValue, 0, 0, 0, boxLeak[0].ID())
+	_, m3 := b0.AddMemOp(goir.OpStore, m2.ID(), 0, 0, 0, nil, fldLeak.ID(), innerLeak[0].ID())
+	_, m4 := b0.AddCall(m3.ID(), symLeak, nil, boxLeak[0].ID())
+
+	// (2) ContentEscapeParamMask=0: both outer Box and inner pointer stay on stack.
+	boxRead, m5 := b0.AddMemOp(goir.OpHeapAlloc, m4.ID(), 0, 0, boxT, []goir.TypeID{ptrBox})
+	boxReadID := boxRead[0].Arg(0).ID()
+	innerRead, m6 := b0.AddMemOp(goir.OpHeapAlloc, m5.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	innerReadID := innerRead[0].Arg(0).ID()
+	fldRead := b0.AddOp(goir.OpFieldAddr, ptrPtrI64, ssa.NoValue, 0, 0, 0, boxRead[0].ID())
+	_, m7 := b0.AddMemOp(goir.OpStore, m6.ID(), 0, 0, 0, nil, fldRead.ID(), innerRead[0].ID())
+	_, m8 := b0.AddCall(m7.ID(), symRead, nil, boxRead[0].ID())
+
+	// (3) Safe pointer arithmetic: unsafe.Pointer(uintptr(unsafe.Pointer(x)) + 8)
+	// dereferenced locally keeps x on stack.
+	safeObj, m9 := b0.AddMemOp(goir.OpHeapAlloc, m8.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	safeObjID := safeObj[0].Arg(0).ID()
+	safeU := b0.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, safeObj[0].ID())
+	safeI := b0.AddOp(goir.OpConvert, uptrInt, ssa.NoValue, 0, 0, uptrInt, safeU.ID())
+	safeAdd := b0.AddOp(goir.OpAdd, uptrInt, ssa.NoValue, 0, 0, 0, safeI.ID(), c8.ID())
+	safeBack := b0.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, safeAdd.ID())
+	safeTyped := b0.AddOp(goir.OpConvert, ptrI64, ssa.NoValue, 0, 0, ptrI64, safeBack.ID())
+	ldVal, m10 := b0.AddMemOp(goir.OpLoad, m9.ID(), 0, 0, 0, []goir.TypeID{i64}, safeTyped.ID())
+
+	// (4) Leaking pointer arithmetic: passing reconstructed pointer to escaping
+	// sink MUST keep obj on heap.
+	leakObj, m11 := b0.AddMemOp(goir.OpHeapAlloc, m10.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	leakObjID := leakObj[0].Arg(0).ID()
+	leakU := b0.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, leakObj[0].ID())
+	leakI := b0.AddOp(goir.OpConvert, uptrInt, ssa.NoValue, 0, 0, uptrInt, leakU.ID())
+	leakAdd := b0.AddOp(goir.OpAdd, uptrInt, ssa.NoValue, 0, 0, 0, leakI.ID(), c8.ID())
+	leakBack := b0.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, leakAdd.ID())
+	_, _ = b0.AddCall(m11.ID(), symSink, nil, leakBack.ID())
+
+	b0.Set(goir.Ret(ldVal[0].ID()))
+	_ = p.AddFunc(fb)
+	p.Freeze()
+
+	facts := ipa.Analyze([]*goir.RawSummary{{
+		PkgPath: "example.com/ce",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/ce.Caller", IsRoot: true, DirectCalls: []string{"example.com/ce.LeakElem", "example.com/ce.ReadElem", "example.com/ce.SinkPtr"}},
+			{Sym: "example.com/ce.LeakElem", Escape: goir.LocalEscape{NoEscapeParamMask: 1, ContentEscapeParamMask: 1}},
+			{Sym: "example.com/ce.ReadElem", Escape: goir.LocalEscape{NoEscapeParamMask: 1}},
+			{Sym: "example.com/ce.SinkPtr", Escape: goir.LocalEscape{}},
+		},
+	}}, ipa.PlanOptions{EntryID: "example.com/ce"})
+
+	work := p.Derive()
+	if err := escape.Run(work, facts, escape.Options{}); err != nil {
+		t.Fatalf("escape.Run: %v", err)
+	}
+	fn := work.Func("example.com/ce.Caller")
+	if got := fn.Value(boxLeakID).Op(); got != goir.OpAlloc {
+		t.Fatalf("boxLeak (NoEscape=1, ContentEscape=1) = %s, want OpAlloc", got)
+	}
+	if got := fn.Value(innerLeakID).Op(); got != goir.OpHeapAlloc {
+		t.Fatalf("innerLeak stored in ContentEscape=1 container = %s, want OpHeapAlloc", got)
+	}
+	if got := fn.Value(boxReadID).Op(); got != goir.OpAlloc {
+		t.Fatalf("boxRead (NoEscape=1, ContentEscape=0) = %s, want OpAlloc", got)
+	}
+	if got := fn.Value(innerReadID).Op(); got != goir.OpAlloc {
+		t.Fatalf("innerRead stored in ContentEscape=0 container = %s, want OpAlloc", got)
+	}
+	if got := fn.Value(safeObjID).Op(); got != goir.OpAlloc {
+		t.Fatalf("safeObj with local pointer arithmetic = %s, want OpAlloc", got)
+	}
+	if got := fn.Value(leakObjID).Op(); got != goir.OpHeapAlloc {
+		t.Fatalf("leakObj leaked via pointer arithmetic = %s, want OpHeapAlloc", got)
+	}
+}

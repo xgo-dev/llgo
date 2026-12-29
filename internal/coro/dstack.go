@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	SymRuntimeDStackPush = "runtime.dstackPush"
-	SymRuntimeDStackPop  = "runtime.dstackPop"
+	SymRuntimeDStackPush    = "runtime.dstackPush"
+	SymRuntimeDStackPushOff = "runtime.dstackPushOff"
+	SymRuntimeDStackPop     = "runtime.dstackPop"
 )
 
 func canUseDStack(work *goir.Package, opts Options) bool {
@@ -49,21 +50,6 @@ type dstackItem struct {
 	ptrTID   goir.TypeID // *elemT for OpHeapAlloc
 	lenArg   ssa.ValueID // OpSliceMake len arg
 	capArg   ssa.ValueID // OpSliceMake cap arg
-}
-
-func dstackMarkTypePtrs(t goir.Type, baseOff int64, uintptrEscapes bool, bm *uint64) bool {
-	if !t.Valid() || (!t.HasPointers() && !uintptrEscapes) {
-		return true
-	}
-	ok := true
-	visitFramePtrWords(t, baseOff, 8, uintptrEscapes, func(w int64) {
-		if w < 0 || w >= 64 {
-			ok = false
-			return
-		}
-		*bm |= uint64(1) << uint(w)
-	})
-	return ok
 }
 
 func dstackResultDataType(v goir.Value) goir.Type {
@@ -129,14 +115,12 @@ func collectDStackItems(
 	fn goir.Func,
 	rpo []ssa.BlockID,
 	h *coroHelpers,
-) ([]dstackItem, map[ssa.ValueID]int, int64, uint64) {
-	resultSlotAllocs := goir.ResultSlotExclusions(fn)
+	facts *ipa.ProgramFacts,
+) ([]dstackItem, map[ssa.ValueID]int, int64, uint64, uint32) {
+	resultSlotAllocs := dstackResultSlotExclusions(work, fn, rpo, facts)
 
 	uintptrEscapes := fn.HasUintptrEscapes()
-	var items []dstackItem
-	itemByVal := make(map[ssa.ValueID]int)
-	var payOff int64
-	var bitmap uint64
+	var cands []dstackCand
 
 	for _, bid := range rpo {
 		b := fn.Block(bid)
@@ -152,24 +136,24 @@ func collectDStackItems(
 					continue
 				}
 				elemT := dstackAllocElemType(work, v)
-				if !elemT.Valid() || elemT.Size() <= 0 || elemT.Align() > 16 {
+				if !elemT.Valid() || elemT.Size() <= 0 || elemT.Size() > gc.DStackMaxPayloadBytes || elemT.Align() > 16 {
 					continue
 				}
-				off := alignUp(payOff, max(elemT.Align(), 1))
-				if off+elemT.Size() > gc.DStackMaxPayloadBytes {
-					continue
+				c := dstackCand{
+					vid:   vid,
+					kind:  dstackItemAlloc,
+					size:  elemT.Size(),
+					align: max(elemT.Align(), 1),
 				}
-				bm := bitmap
-				if !dstackMarkTypePtrs(elemT, off, uintptrEscapes, &bm) {
+				if !collectRelPtrWords(elemT, 0, uintptrEscapes, &c.relPtrWords) || !finalizeCandPtrWords(&c) {
 					continue
 				}
 				ptrTID := dstackResultDataType(v).ID()
 				if ptrTID == 0 || work.Type(ptrTID).Kind() != goir.TypePointer {
 					ptrTID = h.ptrTo(elemT.ID())
 				}
-				itemByVal[vid] = len(items)
-				items = append(items, dstackItem{vid: vid, kind: dstackItemAlloc, slotOff: off, slotSize: elemT.Size(), itemMask: bm &^ bitmap, ptrTID: ptrTID})
-				payOff, bitmap = off+elemT.Size(), bm
+				c.ptrTID = ptrTID
+				cands = append(cands, c)
 
 			case goir.OpSliceMake:
 				if v.NumArgs() != 1 && v.NumArgs() != 2 {
@@ -204,25 +188,27 @@ func collectDStackItems(
 				}
 				capN := capV.AuxInt()
 				backingSz := capN * elemT.Size()
-				off := alignUp(payOff, max(elemT.Align(), 1))
-				if off+backingSz > gc.DStackMaxPayloadBytes {
-					continue
+				c := dstackCand{
+					vid:    vid,
+					kind:   dstackItemSlice,
+					size:   backingSz,
+					align:  max(elemT.Align(), 1),
+					lenArg: lenArg,
+					capArg: capArg,
 				}
-				bm, bmOK := bitmap, true
+				ptrOK := true
 				if elemT.HasPointers() || uintptrEscapes {
 					for ci := range capN {
-						if !dstackMarkTypePtrs(elemT, off+ci*elemT.Size(), uintptrEscapes, &bm) {
-							bmOK = false
+						if !collectRelPtrWords(elemT, ci*elemT.Size(), uintptrEscapes, &c.relPtrWords) {
+							ptrOK = false
 							break
 						}
 					}
 				}
-				if !bmOK {
+				if !ptrOK || !finalizeCandPtrWords(&c) {
 					continue
 				}
-				itemByVal[vid] = len(items)
-				items = append(items, dstackItem{vid: vid, kind: dstackItemSlice, slotOff: off, slotSize: backingSz, itemMask: bm &^ bitmap, lenArg: lenArg, capArg: capArg})
-				payOff, bitmap = off+backingSz, bm
+				cands = append(cands, c)
 
 			case goir.OpMakeIface:
 				if v.NumArgs() != 1 {
@@ -233,20 +219,20 @@ func collectDStackItems(
 					srcT = v.Arg(0).Type()
 				}
 				if !srcT.Valid() || srcT.Kind() == goir.TypeInterface || srcT.Size() <= 0 ||
-					srcT.Align() > 16 || goir.IsDirectIface(srcT) || goir.IsStaticBoxedConcreteMakeIface(v) {
+					srcT.Size() > gc.DStackMaxPayloadBytes || srcT.Align() > 16 ||
+					goir.IsDirectIface(srcT) || goir.IsStaticBoxedConcreteMakeIface(v) {
 					continue
 				}
-				off := alignUp(payOff, max(srcT.Align(), 1))
-				if off+srcT.Size() > gc.DStackMaxPayloadBytes {
+				c := dstackCand{
+					vid:   vid,
+					kind:  dstackItemIface,
+					size:  srcT.Size(),
+					align: max(srcT.Align(), 1),
+				}
+				if !collectRelPtrWords(srcT, 0, uintptrEscapes, &c.relPtrWords) || !finalizeCandPtrWords(&c) {
 					continue
 				}
-				bm := bitmap
-				if !dstackMarkTypePtrs(srcT, off, uintptrEscapes, &bm) {
-					continue
-				}
-				itemByVal[vid] = len(items)
-				items = append(items, dstackItem{vid: vid, kind: dstackItemIface, slotOff: off, slotSize: srcT.Size(), itemMask: bm &^ bitmap})
-				payOff, bitmap = off+srcT.Size(), bm
+				cands = append(cands, c)
 
 			case goir.OpMakeClosure:
 				if goir.IsZeroAllocClosure(v) || v.NumArgs() == 0 {
@@ -262,25 +248,31 @@ func collectDStackItems(
 				if slotAlign > 16 {
 					continue
 				}
-				off := alignUp(payOff, slotAlign)
 				envOff := alignUp(8, envAlign)
-				bm, bmOK := bitmap, true
+				c := dstackCand{
+					vid:   vid,
+					kind:  dstackItemClosure,
+					align: slotAlign,
+				}
+				ptrOK := true
 				for ai := range v.NumArgs() {
 					ft := v.Arg(ai).Type()
 					envOff = alignUp(envOff, max(ft.Align(), 1))
-					if !dstackMarkTypePtrs(ft, off+envOff, uintptrEscapes, &bm) {
-						bmOK = false
+					if !collectRelPtrWords(ft, envOff, uintptrEscapes, &c.relPtrWords) {
+						ptrOK = false
 						break
 					}
 					envOff += ft.Size()
 				}
 				totalSz := alignUp(envOff, slotAlign)
-				if !bmOK || totalSz <= 0 || off+totalSz > gc.DStackMaxPayloadBytes {
+				if !ptrOK || totalSz <= 0 || totalSz > gc.DStackMaxPayloadBytes {
 					continue
 				}
-				itemByVal[vid] = len(items)
-				items = append(items, dstackItem{vid: vid, kind: dstackItemClosure, slotOff: off, slotSize: totalSz, itemMask: bm &^ bitmap})
-				payOff, bitmap = off+totalSz, bm
+				c.size = totalSz
+				if !finalizeCandPtrWords(&c) {
+					continue
+				}
+				cands = append(cands, c)
 
 			case goir.OpConvert:
 				if v.NumArgs() != 1 {
@@ -303,22 +295,142 @@ func collectDStackItems(
 				} else {
 					continue
 				}
-				if payOff+bufSz > gc.DStackMaxPayloadBytes {
-					continue
+				c := dstackCand{
+					vid:   vid,
+					kind:  dstackItemConvert,
+					size:  bufSz,
+					align: 1,
 				}
-				itemByVal[vid] = len(items)
-				items = append(items, dstackItem{vid: vid, kind: dstackItemConvert, slotOff: payOff, slotSize: bufSz})
-				payOff += bufSz
+				_ = finalizeCandPtrWords(&c)
+				cands = append(cands, c)
 			}
 		}
 	}
-	return items, itemByVal, alignUp(payOff, 8), bitmap
+	return packDStackCands(cands)
+}
+
+func domLCABlocks(dt *ssa.DomTree, a, b ssa.BlockID) ssa.BlockID {
+	for a != b && !dt.Dominates(a, b) {
+		next := dt.IDom(a)
+		if next == ssa.NoBlock || next == a {
+			return 0
+		}
+		a = next
+	}
+	return a
+}
+
+// computeDStackPushBlock chooses the deepest block pushBlk that dominates all
+// dstack items and dynamic bitmap updates, lies outside any CFG cycle, and
+// forms a single-entry region (dominates every block reachable from pushBlk).
+// Non-dstack early-return fast paths outside pushBlk execute zero dstackPush
+// and zero dstackPop calls.
+func computeDStackPushBlock(fn goir.Func, dt *ssa.DomTree, items []dstackItem, bmPlan dstackBitmapPlan, inCycle []bool) ssa.BlockID {
+	if len(items) == 0 {
+		return 0
+	}
+	pushBlk := fn.ValueBlock(items[0].vid)
+	for _, it := range items[1:] {
+		pushBlk = domLCABlocks(dt, pushBlk, fn.ValueBlock(it.vid))
+	}
+	for spID := range bmPlan.storeBefore {
+		pushBlk = domLCABlocks(dt, pushBlk, fn.ValueBlock(spID))
+	}
+	nBlocks := fn.NumBlocks()
+	vis := make([]bool, nBlocks)
+	queue := make([]ssa.BlockID, 0, nBlocks)
+	for pushBlk != 0 {
+		if inCycle[pushBlk] {
+			next := dt.IDom(pushBlk)
+			if next == ssa.NoBlock || next == pushBlk {
+				return 0
+			}
+			pushBlk = next
+			continue
+		}
+		clear(vis)
+		queue = queue[:0]
+		vis[pushBlk] = true
+		queue = append(queue, pushBlk)
+		nonDom := ssa.NoBlock
+		for head := 0; head < len(queue) && nonDom == ssa.NoBlock; head++ {
+			cur := fn.Block(queue[head])
+			for si := range cur.NumSuccs() {
+				succ := cur.Succ(si)
+				if int(succ) >= nBlocks || vis[succ] {
+					continue
+				}
+				if !dt.Dominates(pushBlk, succ) {
+					nonDom = succ
+					break
+				}
+				vis[succ] = true
+				queue = append(queue, succ)
+			}
+		}
+		if nonDom == ssa.NoBlock {
+			break
+		}
+		pushBlk = domLCABlocks(dt, pushBlk, nonDom)
+	}
+	return pushBlk
+}
+
+// hasItemFreeReturnFrom reports whether a normal BlockRet is reachable from
+// pushBlk without visiting any block in itemBlocks.
+func hasItemFreeReturnFrom(fn goir.Func, pushBlk ssa.BlockID, itemBlocks []bool) bool {
+	if int(pushBlk) < len(itemBlocks) && itemBlocks[pushBlk] {
+		return false
+	}
+	n := fn.NumBlocks()
+	vis := make([]bool, n)
+	queue := make([]ssa.BlockID, 0, n)
+	vis[pushBlk] = true
+	queue = append(queue, pushBlk)
+	for head := 0; head < len(queue); head++ {
+		cur := fn.Block(queue[head])
+		if cur.Kind() == goir.BlockRet {
+			return true
+		}
+		for si := range cur.NumSuccs() {
+			succ := cur.Succ(si)
+			if int(succ) >= n || vis[succ] || itemBlocks[succ] {
+				continue
+			}
+			vis[succ] = true
+			queue = append(queue, succ)
+		}
+	}
+	return false
+}
+
+// dstackPushWorthwhile reports whether emitting a dstack frame at pushBlk is
+// profitable. Loop-carried items always justify hoisting out of the cycle;
+// non-loop items must not force an unconditional dstack push+zero+pop onto
+// item-free fast-return paths (such as switch dispatchers or error branches).
+func dstackPushWorthwhile(fn goir.Func, pushBlk ssa.BlockID, items []dstackItem, inCycle []bool) bool {
+	if len(items) == 0 {
+		return false
+	}
+	itemBlocks := make([]bool, fn.NumBlocks())
+	for _, it := range items {
+		b := fn.ValueBlock(it.vid)
+		if int(b) < len(inCycle) && inCycle[b] {
+			return true
+		}
+		if int(b) < len(itemBlocks) {
+			itemBlocks[b] = true
+		}
+	}
+	return !hasItemFreeReturnFrom(fn, pushBlk, itemBlocks)
 }
 
 // lowerDStackForFunc packs eligible FlagCrossSuspend allocations in fn into a
-// single Per-G LIFO dstack frame pushed at b0 and popped before every reachable
-// BlockRet. Functions without eligible cross-suspend allocations are untouched
-// (zero instructions, zero frame bytes, zero overhead).
+// single Per-G LIFO dstack frame pushed at the deepest single-entry dominator
+// pushBlk (skipping non-dstack early-return fast paths) and popped before every
+// reachable BlockRet dominated by pushBlk. Functions without eligible
+// cross-suspend allocations are untouched (zero instructions, zero frame bytes,
+// zero overhead).
 func lowerDStackForFunc(
 	work *goir.Package,
 	fn goir.Func,
@@ -330,7 +442,8 @@ func lowerDStackForFunc(
 	if !canUseDStack(work, opts) || !fn.Valid() || !fn.IsDefined() {
 		return fn, false, nil
 	}
-	rpo := fn.DomTree().RPO()
+	dt := fn.DomTree()
+	rpo := dt.RPO()
 	if len(rpo) == 0 {
 		return fn, false, nil
 	}
@@ -339,16 +452,26 @@ func lowerDStackForFunc(
 		return fn, false, nil
 	}
 
-	items, itemByVal, payAligned, bitmap := collectDStackItems(work, fn, rpo, h)
+	items, itemByVal, payAligned, bitmap, ptrBaseWord := collectDStackItems(work, fn, rpo, h, facts)
 	if len(items) == 0 {
 		return fn, false, nil
 	}
 
 	inCycle := computeCycleBlocks(fn, rpo)
 	bmPlan := planDStackBitmaps(work, fn, rpo, items, itemByVal, bitmap, facts)
+	pushBlk := computeDStackPushBlock(fn, dt, items, bmPlan, inCycle)
+	if !dstackPushWorthwhile(fn, pushBlk, items, inCycle) {
+		return fn, false, nil
+	}
 	rw := newCoroCFGRewriter(work, fn, rpo)
 	fb := rw.fb()
+	useExtPush := ptrBaseWord > 0 || payAligned > gc.DStackMaxPayloadBytes
 	symPush := h.internSym(SymRuntimeDStackPush)
+	var u32TID goir.TypeID
+	if useExtPush {
+		symPush = h.internSym(SymRuntimeDStackPushOff)
+		u32TID = h.findOrAddBasic(goir.TypeUint32)
+	}
 	symPop := h.internSym(SymRuntimeDStackPop)
 	u64TID := h.findOrAddBasic(goir.TypeUint64)
 	var u64PtrTID goir.TypeID
@@ -373,10 +496,17 @@ func lowerDStackForFunc(
 			return fn, false, err
 		}
 		nb := fb.Block(nbid)
-		if obid == 0 {
+		if obid == pushBlk {
 			szC := nb.AddConstInt(h.uintptrTID, payAligned)
 			bmC := nb.AddConstInt(u64TID, int64(bmPlan.initBitmap))
-			res, mNext := nb.AddCall(curMem, symPush, []goir.TypeID{h.uptrTID}, szC.ID(), bmC.ID())
+			var res []goir.Value
+			var mNext goir.Value
+			if useExtPush {
+				baseC := nb.AddConstInt(u32TID, int64(ptrBaseWord))
+				res, mNext = nb.AddCall(curMem, symPush, []goir.TypeID{h.uptrTID}, szC.ID(), bmC.ID(), baseC.ID())
+			} else {
+				res, mNext = nb.AddCall(curMem, symPush, []goir.TypeID{h.uptrTID}, szC.ID(), bmC.ID())
+			}
 			// Store the unmanaged dstack frame handle as non-GC uintptr so
 			// spilling it across suspend sites adds zero GC pointer slots.
 			dsFrame = nb.AddOp(goir.OpConvert, h.uintptrTID, ssa.NoValue, 0, 0, h.uintptrTID, res[0].ID()).ID()
@@ -496,7 +626,7 @@ func lowerDStackForFunc(
 			}
 		}
 
-		if ob.Kind() == goir.BlockRet {
+		if ob.Kind() == goir.BlockRet && dt.Dominates(pushBlk, obid) {
 			popPtr := nb.AddOp(goir.OpConvert, h.uptrTID, ssa.NoValue, 0, 0, h.uptrTID, dsFrame)
 			_, mPop := nb.AddCall(curMem, symPop, nil, popPtr.ID())
 			curMem = mPop.ID()
@@ -511,45 +641,50 @@ func lowerDStackForFunc(
 	return work.Func(fn.Sym()), true, nil
 }
 
-// findDStackAnchorInEntry detects the entry-block runtime.dstackPush uintptr
-// anchor emitted by lowerDStackForFunc, returning its uintptr ValueID.
-func findDStackAnchorInEntry(fn goir.Func) ssa.ValueID {
+// findDStackAnchor detects the runtime.dstackPush uintptr anchor emitted by
+// lowerDStackForFunc (in entry b0 or a sunk single-entry dominator pushBlk),
+// returning its uintptr ValueID and defining block.
+func findDStackAnchor(fn goir.Func, rpo []ssa.BlockID) (ssa.ValueID, ssa.BlockID) {
 	if !fn.Valid() || fn.NumBlocks() == 0 {
-		return ssa.NoValue
+		return ssa.NoValue, ssa.NoBlock
 	}
-	b0 := fn.Block(0)
-	for vi := range b0.NumValues() {
-		vid := b0.ValueID(vi)
-		v := fn.Value(vid)
-		if v.Op() != goir.OpCall || v.SymName() != SymRuntimeDStackPush {
-			continue
-		}
-		rawVal := vid
-		if v.Type().IsTuple() {
-			rawVal, _ = goir.FindAdjacentTupleProjs(b0, vi, vid)
-		}
-		if rawVal == ssa.NoValue {
-			return ssa.NoValue
-		}
-		// Prefer the immediately following uintptr OpConvert emitted by lowerDStackForFunc.
-		for j := vi + 1; j < b0.NumValues(); j++ {
-			cv := fn.Value(b0.ValueID(j))
-			if cv.Op() == goir.OpConvert && cv.NumArgs() == 1 && cv.ArgID(0) == rawVal && cv.Type().Kind() == goir.TypeUintptr {
-				return cv.ID()
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			vid := b.ValueID(vi)
+			v := fn.Value(vid)
+			if v.Op() != goir.OpCall || (v.SymName() != SymRuntimeDStackPush && v.SymName() != SymRuntimeDStackPushOff) {
+				continue
 			}
+			rawVal := vid
+			if v.Type().IsTuple() {
+				rawVal, _ = goir.FindAdjacentTupleProjs(b, vi, vid)
+			}
+			if rawVal == ssa.NoValue {
+				return ssa.NoValue, ssa.NoBlock
+			}
+			// Prefer the immediately following uintptr OpConvert emitted by lowerDStackForFunc.
+			for j := vi + 1; j < b.NumValues(); j++ {
+				cv := fn.Value(b.ValueID(j))
+				if cv.Op() == goir.OpConvert && cv.NumArgs() == 1 && cv.ArgID(0) == rawVal && cv.Type().Kind() == goir.TypeUintptr {
+					return cv.ID(), bid
+				}
+			}
+			return rawVal, bid
 		}
-		return rawVal
 	}
-	return ssa.NoValue
+	return ssa.NoValue, ssa.NoBlock
 }
 
-func markDStackAnchorLive(fn goir.Func, rawLive []bitvec.BitVec) ssa.ValueID {
-	anchor := findDStackAnchorInEntry(fn)
+func markDStackAnchorLive(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, sites []siteInfo, rawLive []bitvec.BitVec) ssa.ValueID {
+	anchor, pushBlk := findDStackAnchor(fn, rpo)
 	if anchor == ssa.NoValue {
 		return ssa.NoValue
 	}
 	for si := range rawLive {
-		rawLive[si].Set(int32(anchor))
+		if dt.Dominates(pushBlk, sites[si].block) {
+			rawLive[si].Set(int32(anchor))
+		}
 	}
 	return anchor
 }

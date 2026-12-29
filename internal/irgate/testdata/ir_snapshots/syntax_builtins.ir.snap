@@ -102,7 +102,7 @@ bb13:
   %v64 = extractvalue { ptr, i64, i64 } %v7, 0
   %v65 = getelementptr i8, ptr %v4, i64 16
   store ptr %v64, ptr %v65, align 8
-  %v66 = call ptr @"runtime.growsliceNoScan"(ptr %v22, i64 %v23, i64 %v24, i64 2, i64 8, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v66 = call preserve_mostcc ptr @"__llgo.pm.growsliceNoScan"(ptr %v22, i64 %v23, i64 %v24, i64 2, i64 8, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg4) cold
   %v67 = load i64, ptr %v1, align 8
   br label %bb14
 bb14:
@@ -261,7 +261,7 @@ bb10:
   %v38 = extractvalue { ptr, ptr } %arg0, 1
   %v39 = getelementptr i8, ptr %v0, i64 16
   store ptr %v38, ptr %v39, align 8
-  %v30 = call i1 @"runtime.assertI2TCheck"(ptr @"rtti.type.int.<hash>", i8 1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v30 = call preserve_mostcc i1 @"__llgo.pm.assertI2TCheck"(ptr @"rtti.type.int.<hash>", i8 1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb7
 bb11:
@@ -286,7 +286,7 @@ bb16:
   %v48 = icmp eq i32 %v46, %v47
   br i1 %v48, label %bb17, label %bb26
 bb17:
-  %v42 = call i1 @"runtime.assertI2TCheck"(ptr @"rtti.type.int64.<hash>", i8 1, ptr %v14, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v42 = call preserve_mostcc i1 @"__llgo.pm.assertI2TCheck"(ptr @"rtti.type.int64.<hash>", i8 1, ptr %v14, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb14
 bb18:

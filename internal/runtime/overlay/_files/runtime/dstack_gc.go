@@ -17,10 +17,11 @@ func gcScanDStackFrames(top *dstackFrame) {
 			continue
 		}
 		payload := unsafe.Add(unsafe.Pointer(f), dstackFrameHeaderSize)
+		baseOff := uintptr(f.nwords>>16) * ptrSz
 		for bm != 0 {
 			bit := gcTrailingZeros64(bm)
 			bm &^= uint64(1) << uint64(bit)
-			p := *(*unsafe.Pointer)(unsafe.Add(payload, uintptr(bit)*ptrSz))
+			p := *(*unsafe.Pointer)(unsafe.Add(payload, baseOff+uintptr(bit)*ptrSz))
 			if p != nil {
 				gcShade(p)
 			}

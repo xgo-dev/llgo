@@ -95,10 +95,20 @@ func sameOrOuterLoops(blockLoops [][]*ssa.Loop, srcBlk, targetBlk ssa.BlockID) b
 // whether any deferred function could directly invoke recover(). Per the Go
 // spec, recover() only intercepts a panic when called directly by the deferred
 // function itself; indirect or external defer targets conservatively return true.
-func funcDeferMayRecover(pkg *goir.Package, fn goir.Func, rpo []ssa.BlockID) (hasDefer bool, mayRecover bool) {
+func isSamePkgDeferSym(pkgPath, sym string) bool {
+	if pkgPath == "" || sym == "" {
+		return false
+	}
+	return strings.HasPrefix(sym, pkgPath+".") ||
+		strings.HasPrefix(sym, "("+pkgPath+".") ||
+		strings.HasPrefix(sym, "(*"+pkgPath+".")
+}
+
+func funcDeferMayRecover(pkg *goir.Package, fn goir.Func, rpo []ssa.BlockID, facts *ipa.ProgramFacts) (hasDefer bool, mayRecover bool) {
 	if !fn.HasFeature(goir.FeatHasDefer) {
 		return false, false
 	}
+	pkgPath := pkg.PkgPath()
 	for _, bid := range rpo {
 		b := fn.Block(bid)
 		for vi := range b.NumValues() {
@@ -121,7 +131,14 @@ func funcDeferMayRecover(pkg *goir.Package, fn goir.Func, rpo []ssa.BlockID) (ha
 				return true, true
 			}
 			callee := pkg.Func(sym)
-			if !callee.Valid() || !callee.IsDefined() || funcContainsRecover(callee) || callee.HasFeature(goir.FeatHasDefer) {
+			if !callee.Valid() || !callee.IsDefined() {
+				if facts != nil && !isSamePkgDeferSym(pkgPath, sym) &&
+					facts.Func(sym).Reachable() && !facts.Func(sym).MayRecover() {
+					continue
+				}
+				return true, true
+			}
+			if funcContainsRecover(callee) || callee.HasFeature(goir.FeatHasDefer) {
 				return true, true
 			}
 		}

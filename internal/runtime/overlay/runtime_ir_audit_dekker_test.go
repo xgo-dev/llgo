@@ -136,6 +136,8 @@ func (a *gate6ClearsPendingAnalyzer) clearsTracked(sym string) (clears bool, saw
 func defaultGate6DekkerSpecs() []gate6DekkerSpec {
 	return []gate6DekkerSpec{
 		{sym: "runtime.gcStopTheWorld"},
+		{sym: "runtime.gcStartTheWorld"},
+		{sym: "runtime.gcSTWWait"},
 		{sym: "runtime.gcSTWPark"},
 		{sym: "runtime.exitsyscall"},
 		{sym: "runtime.rtExitIdleM"},
@@ -150,7 +152,8 @@ func defaultGate6DekkerSpecs() []gate6DekkerSpec {
 
 func collectGate6DekkerViolations(label string, cgu *lir.CGU, specs []gate6DekkerSpec) []string {
 	coordGlobals := map[string]bool{
-		"runtime.gcSTWRequested": true, "runtime.rtNetpollOwner": true,
+		"runtime.gcSTWRequested": true, "runtime.gcSTWSeq": true, "runtime.gcSTWWaiters": true,
+		"runtime.rtNetpollOwner":  true,
 		"runtime.rtTimersRunning": true, "runtime.rtTimerNextWhen": true, "runtime.rtTimerActiveMask": true,
 		"runtime.rtWorkerPark": true, "runtime.rtSched": true, "runtime.gMainM": true,
 	}
@@ -504,5 +507,35 @@ func TestGate6DekkerAutoSeqCstInference(t *testing.T) {
 	}
 	if realAn.clears("runtime.rtStepG") {
 		t.Errorf("real darwin/arm64 runtime CGU: runtime.rtStepG has barrier-free early return and must not auto-infer clears=true")
+	}
+
+	// Verify runtime.gcStartTheWorld guards osFutexWake behind a SeqCst load of
+	// runtime.gcSTWWaiters so uncontended STW exits skip the wake syscall.
+	stwFn := realCGU.Func("runtime.gcStartTheWorld")
+	if stwFn == nil || stwFn.NumBlocks() == 0 {
+		t.Fatal("real darwin/arm64 runtime CGU missing runtime.gcStartTheWorld")
+	}
+	entryWake := false
+	hasWaitersSeqLoad := false
+	hasWakeCall := false
+	for bi := range stwFn.NumBlocks() {
+		blk := stwFn.Block(ssa.BlockID(bi))
+		for vi := range blk.NumValues() {
+			v := blk.Value(vi)
+			if v.Op == lir.OpAtomicLoad && lir.AtomicOrdering(v.AuxInt) == lir.OrderSeqCst &&
+				v.NumArgs() > 0 && v.Arg(0).Op == lir.OpSymAddr && v.Arg(0).AuxSym == "runtime.gcSTWWaiters" {
+				hasWaitersSeqLoad = true
+			}
+			if v.Op == lir.OpCall && (v.AuxSym == "runtime.osFutexWake" || v.AuxSym == "__ulock_wake") {
+				hasWakeCall = true
+				if bi == 0 {
+					entryWake = true
+				}
+			}
+		}
+	}
+	if !hasWaitersSeqLoad || !hasWakeCall || entryWake {
+		t.Fatalf("runtime.gcStartTheWorld must guard osFutexWake behind a SeqCst load of gcSTWWaiters (seqLoad=%v wake=%v entryWake=%v)",
+			hasWaitersSeqLoad, hasWakeCall, entryWake)
 	}
 }

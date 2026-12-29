@@ -7,26 +7,28 @@ import (
 )
 
 type escapeFactsResult struct {
-	edgeSet  []bool
-	noEsc    []uint64
-	ro       []uint64
-	retAlias []uint64
-	retSlots [][]uint64
+	edgeSet    []bool
+	noEsc      []uint64
+	ro         []uint64
+	retAlias   []uint64
+	retSlots   [][]uint64
+	contentEsc []uint64
 }
 
-// computeEscapeFacts solves cross-package parameter escape, read-only, and
-// return-slot aliasing facts to a monotone fixed point over EscapeCallEdge
-// metadata recorded in package summaries (zero IR decoding). Running before
-// propagateCallFacts lets closed-world function-signature partitioning exclude
-// non-escaping ScopedFuncValSigs callbacks.
+// computeEscapeFacts solves cross-package parameter escape, content-escape,
+// read-only, and return-slot aliasing facts to a monotone fixed point over
+// EscapeCallEdge metadata recorded in package summaries (zero IR decoding).
+// Running before propagateCallFacts lets closed-world function-signature
+// partitioning exclude non-escaping ScopedFuncValSigs callbacks.
 func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[string]int) escapeFactsResult {
 	numFuncs := len(reachFuncs)
 	res := escapeFactsResult{
-		edgeSet:  make([]bool, numFuncs),
-		noEsc:    make([]uint64, numFuncs),
-		ro:       make([]uint64, numFuncs),
-		retAlias: make([]uint64, numFuncs),
-		retSlots: make([][]uint64, numFuncs),
+		edgeSet:    make([]bool, numFuncs),
+		noEsc:      make([]uint64, numFuncs),
+		ro:         make([]uint64, numFuncs),
+		retAlias:   make([]uint64, numFuncs),
+		retSlots:   make([][]uint64, numFuncs),
+		contentEsc: make([]uint64, numFuncs),
 	}
 	if numFuncs == 0 {
 		return res
@@ -40,6 +42,7 @@ func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[st
 			res.noEsc[uid] = le.BaseNoEscapeMask
 			res.ro[uid] = le.BaseReadOnlyMask
 			res.retAlias[uid] = le.BaseRetAliasMask
+			res.contentEsc[uid] = le.BaseContentEscapeMask & le.BaseNoEscapeMask
 			if len(le.BaseRetSlotMasks) > 0 {
 				res.retSlots[uid] = slices.Clone(le.BaseRetSlotMasks)
 			}
@@ -47,6 +50,7 @@ func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[st
 			res.noEsc[uid] = le.NoEscapeParamMask
 			res.ro[uid] = le.ReadOnlyParamMask
 			res.retAlias[uid] = le.RetAliasParamMask
+			res.contentEsc[uid] = le.ContentEscapeParamMask & le.NoEscapeParamMask
 			if len(le.RetSlotParamMasks) > 0 {
 				res.retSlots[uid] = slices.Clone(le.RetSlotParamMasks)
 			}
@@ -74,7 +78,7 @@ func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[st
 	for head := 0; head < len(queue); head++ {
 		uid := queue[head]
 		inQueue[uid] = false
-		oldNoEsc, oldRO, oldRet := res.noEsc[uid], res.ro[uid], res.retAlias[uid]
+		oldNoEsc, oldRO, oldRet, oldContent := res.noEsc[uid], res.ro[uid], res.retAlias[uid], res.contentEsc[uid]
 		changed := false
 
 		for _, ce := range reachFuncs[uid].fs.Escape.CallEdges {
@@ -87,15 +91,27 @@ func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[st
 					res.noEsc[uid] &^= pm
 					res.ro[uid] &^= pm
 				}
+				for _, em := range ce.ArgElemParamMasks {
+					if em != 0 {
+						res.noEsc[uid] &^= em
+					}
+				}
+				for _, dpm := range ce.ArgDerefParamMasks {
+					if dpm != 0 {
+						res.contentEsc[uid] |= dpm
+					}
+				}
 				continue
 			}
-			cNoEsc, cRO, cRet := res.noEsc[cid], res.ro[cid], res.retAlias[cid]
+			cNoEsc, cRO, cRet, cContent := res.noEsc[cid], res.ro[cid], res.retAlias[cid], res.contentEsc[cid]
 			for j, pm := range ce.ArgParamMasks {
 				if pm == 0 {
 					continue
 				}
 				if j >= 64 || cNoEsc&(1<<j) == 0 {
 					res.noEsc[uid] &^= pm
+				} else if cContent&(1<<j) != 0 {
+					res.contentEsc[uid] |= pm
 				}
 				if j >= 64 || cRO&(1<<j) == 0 {
 					res.ro[uid] &^= pm
@@ -127,8 +143,29 @@ func (a *analyzeState) computeEscapeFacts(reachFuncs []funcRecord, funcID map[st
 					}
 				}
 			}
+			for j, em := range ce.ArgElemParamMasks {
+				if em == 0 {
+					continue
+				}
+				if j >= 64 || cNoEsc&(1<<j) == 0 || cContent&(1<<j) != 0 {
+					res.noEsc[uid] &^= em
+				} else if cRet&(1<<j) != 0 && (ce.RetEscapes || ce.RetSlotMask != 0) {
+					res.noEsc[uid] &^= em
+				}
+			}
+			for j, dpm := range ce.ArgDerefParamMasks {
+				if dpm == 0 {
+					continue
+				}
+				if j >= 64 || cNoEsc&(1<<j) == 0 || cContent&(1<<j) != 0 {
+					res.contentEsc[uid] |= dpm
+				} else if cRet&(1<<j) != 0 && (ce.RetEscapes || ce.RetSlotMask != 0) {
+					res.contentEsc[uid] |= dpm
+				}
+			}
 		}
-		if res.noEsc[uid] != oldNoEsc || res.ro[uid] != oldRO || res.retAlias[uid] != oldRet {
+		res.contentEsc[uid] &= res.noEsc[uid]
+		if res.noEsc[uid] != oldNoEsc || res.ro[uid] != oldRO || res.retAlias[uid] != oldRet || res.contentEsc[uid] != oldContent {
 			changed = true
 		}
 		if changed {
@@ -149,6 +186,7 @@ func (r *escapeFactsResult) summaryFor(uid int, base goir.LocalEscape) EscapeSum
 		base.ReadOnlyParamMask = r.ro[uid]
 		base.RetAliasParamMask = r.retAlias[uid]
 		base.RetSlotParamMasks = r.retSlots[uid]
+		base.ContentEscapeParamMask = r.contentEsc[uid]
 	}
 	return escapeSummaryFromLocal(base)
 }
@@ -162,11 +200,13 @@ func meetEscape(a, b EscapeSummary) EscapeSummary {
 	if !a.known || !b.known {
 		return EscapeSummary{}
 	}
+	noEsc := a.noEscapeParamMask & b.noEscapeParamMask
 	out := EscapeSummary{
-		known:                true,
-		noEscapeParamMask:    a.noEscapeParamMask & b.noEscapeParamMask,
-		readOnlyParamMask:    a.readOnlyParamMask & b.readOnlyParamMask,
-		envFieldNoEscapeMask: a.envFieldNoEscapeMask & b.envFieldNoEscapeMask,
+		known:                  true,
+		noEscapeParamMask:      noEsc,
+		readOnlyParamMask:      a.readOnlyParamMask & b.readOnlyParamMask,
+		envFieldNoEscapeMask:   a.envFieldNoEscapeMask & b.envFieldNoEscapeMask,
+		contentEscapeParamMask: (a.contentEscapeParamMask | b.contentEscapeParamMask) & noEsc,
 	}
 
 	var aHasSlot, bHasSlot uint64

@@ -149,13 +149,39 @@ func resolveStoreRoots(fn goir.Func, dst ssa.ValueID) (roots []ssa.ValueID, sink
 			} else {
 				roots = append(roots, cur)
 			}
-		case goir.OpAlloc, goir.OpHeapAlloc, goir.OpSliceMake, goir.OpMapMake,
+		case goir.OpSliceAppend:
+			roots = append(roots, cur)
+			if cv.NumArgs() > 0 {
+				bOp := cv.Arg(0).Op()
+				if bOp != goir.OpConstNil && bOp != goir.OpConstZero {
+					stack = append(stack, cv.ArgID(0))
+				}
+			}
+		case goir.OpSliceMake:
+			if cv.NumArgs() >= 2 {
+				k := cv.Arg(0).Type().Kind()
+				if k == goir.TypePointer || k == goir.TypeUnsafePtr {
+					stack = append(stack, cv.ArgID(0))
+					continue
+				}
+			}
+			roots = append(roots, cur)
+		case goir.OpAlloc, goir.OpHeapAlloc, goir.OpMapMake,
 			goir.OpMakeClosure:
 			roots = append(roots, cur)
 		case goir.OpConvert:
 			if isStringToBytes(cv) {
 				roots = append(roots, cur)
 			} else if cv.NumArgs() > 0 {
+				a0 := cv.Arg(0)
+				if a0.Type().Kind() == goir.TypeUintptr {
+					if base := unwindUintptrArithBase(fn, a0.ID()); base != ssa.NoValue {
+						stack = append(stack, base)
+						continue
+					}
+					sinkEscapes = true
+					continue
+				}
 				stack = append(stack, cv.ArgID(0))
 			} else {
 				sinkEscapes = true

@@ -90,14 +90,14 @@ func SliceElemAddrReturn(p *int) **int {
 	pkg := buildFromSource(t, "example.com/escsound", src, nil, directive.ScopeUser, nil, nil)
 	sum := pkg.Summary()
 
-	if fs, _ := sum.Func("example.com/escsound.LeakField"); fs.Escape.NoEscapeParamMask != 0 {
-		t.Fatalf("LeakField (g = b.P) must mark b escaping: %+v", fs.Escape)
+	if fs, _ := sum.Func("example.com/escsound.LeakField"); fs.Escape.NoEscapeParamMask != 0b1 || fs.Escape.ContentEscapeParamMask != 0b1 {
+		t.Fatalf("LeakField (g = b.P) must keep b non-escaping with ContentEscapeParamMask=1: %+v", fs.Escape)
 	}
 	if fs, _ := sum.Func("example.com/escsound.MutateField"); fs.Escape.ReadOnlyParamMask != 0 {
 		t.Fatalf("MutateField (*b.P = 1) must clear ReadOnly on b: %+v", fs.Escape)
 	}
-	if fs, _ := sum.Func("example.com/escsound.ReturnField"); fs.Escape.RetAliasParamMask != 0b1 || !slices.Equal(fs.Escape.RetSlotParamMasks, []uint64{0b1}) {
-		t.Fatalf("ReturnField (return b.P) must mark RetAlias on b: %+v", fs.Escape)
+	if fs, _ := sum.Func("example.com/escsound.ReturnField"); fs.Escape.NoEscapeParamMask != 0b1 || fs.Escape.ContentEscapeParamMask != 0b1 {
+		t.Fatalf("ReturnField (return b.P) must keep b non-escaping with ContentEscapeParamMask=1: %+v", fs.Escape)
 	}
 	if fs, _ := sum.Func("example.com/escsound.LocalStructReturnVal"); fs.Escape.RetAliasParamMask != 0b1 || !slices.Equal(fs.Escape.RetSlotParamMasks, []uint64{0b1}) {
 		t.Fatalf("LocalStructReturnVal (s.P = p; return s) must mark RetAlias on p: %+v", fs.Escape)
@@ -320,5 +320,80 @@ func MakeReader(p *int) func() int {
 	}
 	if readFS.Escape.EnvFieldNoEscapeMask&1 == 0 {
 		t.Fatalf("closure only dereferencing env capture should keep env field 0 non-escaping: %+v", readFS.Escape)
+	}
+}
+
+func TestPointerArithDeferReceiverAndContentEscapeSummary(t *testing.T) {
+	src := `package escprec
+
+import "unsafe"
+
+type Dec struct {
+	last int
+}
+
+var sinkPtr unsafe.Pointer
+var sinkDec *Dec
+var sinkInt *int
+
+func SafePtrArith(p unsafe.Pointer, off uintptr) int {
+	q := unsafe.Pointer(uintptr(p) + off)
+	return *(*int)(q)
+}
+
+func LeakPtrArith(p unsafe.Pointer, off uintptr) {
+	sinkPtr = unsafe.Pointer(uintptr(p) + off)
+}
+
+func ReturnRawUintptr(p unsafe.Pointer) uintptr {
+	return uintptr(p) + 8
+}
+
+func (d *Dec) DeferSetField() {
+	defer func() { d.last = 7 }()
+	d.last = 1
+}
+
+func (d *Dec) DeferLeakReceiver() {
+	defer func() { sinkDec = d }()
+	d.last = 1
+}
+
+func LeakSliceElem(opts ...*int) {
+	if len(opts) > 0 {
+		sinkInt = opts[0]
+	}
+}
+
+func ReadSliceElem(opts ...*int) int {
+	if len(opts) > 0 && opts[0] != nil {
+		return *opts[0]
+	}
+	return 0
+}
+`
+	pkg := buildFromSource(t, "example.com/escprec", src, nil, directive.ScopeUser, nil, nil)
+	sum := pkg.Summary()
+
+	if fs, _ := sum.Func("example.com/escprec.SafePtrArith"); fs.Escape.NoEscapeParamMask&1 == 0 {
+		t.Fatalf("SafePtrArith should keep p non-escaping: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escprec.LeakPtrArith"); fs.Escape.NoEscapeParamMask&1 != 0 {
+		t.Fatalf("LeakPtrArith must mark p escaping: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escprec.ReturnRawUintptr"); fs.Escape.NoEscapeParamMask&1 != 0 {
+		t.Fatalf("ReturnRawUintptr must mark p escaping: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("(*example.com/escprec.Dec).DeferSetField"); fs.Escape.NoEscapeParamMask&1 == 0 {
+		t.Fatalf("DeferSetField (non-escaping open-coded defer setting field) should keep receiver non-escaping: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("(*example.com/escprec.Dec).DeferLeakReceiver"); fs.Escape.NoEscapeParamMask&1 != 0 {
+		t.Fatalf("DeferLeakReceiver must mark receiver escaping: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escprec.LeakSliceElem"); fs.Escape.NoEscapeParamMask&1 == 0 || fs.Escape.ContentEscapeParamMask&1 == 0 {
+		t.Fatalf("LeakSliceElem must keep slice header non-escaping with ContentEscapeParamMask=1: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escprec.ReadSliceElem"); fs.Escape.NoEscapeParamMask&1 == 0 || fs.Escape.ContentEscapeParamMask&1 != 0 {
+		t.Fatalf("ReadSliceElem must keep slice header non-escaping with ContentEscapeParamMask=0: %+v", fs.Escape)
 	}
 }

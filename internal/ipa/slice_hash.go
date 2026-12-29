@@ -36,16 +36,17 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	}
 	writeEscape := func(es EscapeSummary) {
 		writeBool(es.known)
-		var buf [36]byte
+		var buf [44]byte
 		binary.LittleEndian.PutUint64(buf[0:8], es.noEscapeParamMask)
 		binary.LittleEndian.PutUint64(buf[8:16], es.readOnlyParamMask)
 		binary.LittleEndian.PutUint64(buf[16:24], es.retAliasParamMask)
 		binary.LittleEndian.PutUint64(buf[24:32], es.envFieldNoEscapeMask)
+		binary.LittleEndian.PutUint64(buf[32:40], es.contentEscapeParamMask)
 		end := len(es.retSlotParamMasks)
 		for end > 0 && es.retSlotParamMasks[end-1] == 0 {
 			end--
 		}
-		binary.LittleEndian.PutUint32(buf[32:36], uint32(end))
+		binary.LittleEndian.PutUint32(buf[40:44], uint32(end))
 		h.Write(buf[:])
 		var slotBuf [8]byte
 		for i := range end {
