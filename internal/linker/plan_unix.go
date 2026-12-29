@@ -473,6 +473,9 @@ func appendDirectLinkerFlag(args []string, f string) []string {
 		}
 		return args
 	}
+	if f == "-pthread" {
+		return append(args, "-lpthread")
+	}
 	return append(args, f)
 }
 

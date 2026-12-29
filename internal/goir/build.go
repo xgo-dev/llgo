@@ -379,10 +379,22 @@ func (b *pkgBuilder) build() error {
 	}
 
 	// 3. Lower non-generic package functions and methods: defined bodies first so
-	// same-package bodyless //go:linkname aliases never shadow a local definition.
+	// same-package bodyless //go:linkname and //llgo:link aliases never shadow a
+	// local definition (such as //export symbols also referenced via import "C").
+	isExternalLinkDecl := func(fn *gotypes.Func, decl *ast.FuncDecl) bool {
+		if decl == nil || decl.Body == nil {
+			return true
+		}
+		if obj := b.tpkg.Object(fn); obj != nil {
+			if ls, ok := obj.LinkSpec(); ok && ls.IsPullOnly {
+				return true
+			}
+		}
+		return false
+	}
 	for _, fn := range b.funcOrder {
 		decl := b.funcDecls[fn]
-		if decl == nil || decl.Body == nil {
+		if isExternalLinkDecl(fn, decl) {
 			continue
 		}
 		if err := b.buildFuncDecl(fn, decl, b.funcSym(fn), fn.Type().(*gotypes.Signature), nil); err != nil {
@@ -391,7 +403,7 @@ func (b *pkgBuilder) build() error {
 	}
 	for _, fn := range b.funcOrder {
 		decl := b.funcDecls[fn]
-		if decl != nil && decl.Body != nil {
+		if !isExternalLinkDecl(fn, decl) {
 			continue
 		}
 		if err := b.buildFuncDecl(fn, decl, b.funcSym(fn), fn.Type().(*gotypes.Signature), nil); err != nil {

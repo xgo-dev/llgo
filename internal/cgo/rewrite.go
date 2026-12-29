@@ -344,8 +344,13 @@ func rewriteCSymbol(name string, pos token.Pos, inCall bool, arity int, pa *Pack
 	if _, ok := pa.Vars[name]; ok {
 		return id("_Cvar_" + name)
 	}
-	if fn, ok := pa.Funcs[name]; ok && inCall && (arity == 2 || (arity == 1 && fn.IsVoid)) {
-		return id("_Cfunc_" + name + "_errno")
+	if fn, ok := pa.Funcs[name]; ok {
+		if !inCall {
+			return id("_Cfpvar_fp_" + name)
+		}
+		if arity == 2 || (arity == 1 && fn.IsVoid) {
+			return id("_Cfunc_" + name + "_errno")
+		}
 	}
 	return id("_Cfunc_" + name)
 }
