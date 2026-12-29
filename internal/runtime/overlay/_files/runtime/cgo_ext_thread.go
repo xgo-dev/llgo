@@ -4,8 +4,7 @@ package runtime
 
 import "unsafe"
 
-// External C thread attachment, pooled M recycling, callback reentry stacks,
-// STW coordination, and panic containment (gcExt* globals are unmanaged).
+// External C thread attachment, pooled M recycling, callback stacks, STW, and EH.
 
 const cbFrameInlineCap = 16
 
@@ -21,6 +20,7 @@ type cbSavedFrame struct {
 	ehSlot      unsafe.Pointer
 	ehWrapFence uint64
 	unwindRoot  unsafe.Pointer
+	dstackTop   unsafe.Pointer
 }
 
 // rtCBStack is a thread-private unmanaged stack of active cbSavedFrame records.
@@ -33,15 +33,15 @@ type rtCBStack struct {
 	heapNode bool
 }
 
-// gcExtThreadNode bundles an external thread's unmanaged mState, extG, and
-// callback stack into one page-aligned allocation recycled via pthread/FLS dtor.
+// gcExtThreadNode bundles an external thread's unmanaged state recycled via dtor.
 type gcExtThreadNode struct {
-	m        mState
-	extG     g
-	cbStack  rtCBStack
-	cbActive bool
-	tlsGate  uint32 // atomic: 0=detached, 1=active, 2=pinned by rtPreemptSetSTW
-	freeNext *gcExtThreadNode
+	m         mState
+	extG      g
+	cbStack   rtCBStack
+	extDStack *dstackChunk
+	cbActive  bool
+	tlsGate   uint32 // atomic: 0=detached, 1=active, 2=pinned by rtPreemptSetSTW
+	freeNext  *gcExtThreadNode
 }
 
 var (
@@ -198,9 +198,7 @@ func gcExtEnableMultiM() {
 	if rtAtomicLoadSeq32(&rtMultiM) != 0 {
 		return
 	}
-	// Atomically claim the gcInProgress transition barrier (0 -> 2) so no
-	// single-M (non-STW) GC cycle in gcCollectImpl can run concurrently with
-	// this transition or start after rtMultiM flips to 1.
+	// Claim gcInProgress transition barrier (0 -> 2) before flipping rtMultiM.
 	for {
 		if rtAtomicLoadSeq32(&rtMultiM) != 0 {
 			return
@@ -217,9 +215,7 @@ func gcExtEnableMultiM() {
 	rtSysmonEnsureStarted()
 }
 
-// rtAttachForeignM binds an external OS thread to a pooled or freshly allocated
-// unmanaged mState + g, arms the OS thread-exit destructor before publishing
-// mp.tls or registering into rtAllM, and joins STW participation cleanly.
+// rtAttachForeignM binds an external OS thread to an unmanaged mState + g.
 //
 //go:noinline
 //go:nosplit
@@ -256,9 +252,7 @@ func rtAttachForeignM() *mState {
 			osExit(2)
 		}
 		rtAtomicXadd64(&gcExtThreadReuses, 1)
-		// Bind gTLS.m BEFORE rtExitIdleM so if a concurrent STW triggers
-		// gcSTWPark inside rtExitIdleM, gcSTWPark parks mp (not gMainM!).
-		// mp.tls stays nil until rtExitIdleM returns safely outside STW.
+		// Bind gTLS.m before rtExitIdleM so STW parks mp (mp.tls stays nil).
 		gTLS.m = mp
 		gTLS.p = nil
 		gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
@@ -452,6 +446,7 @@ func cgocallbackEnter(expectInC int32) int32 {
 		ehSlot:      prevSlot,
 		ehWrapFence: ehWrapSaveFence(mp),
 		unwindRoot:  savedUnwindRoot,
+		dstackTop:   dstackTop(),
 	})
 	gTLS.suspFrame = nil
 	gTLS.closureCtx = nil
@@ -469,6 +464,7 @@ func rtExtCallbackCleanupBeforeIdle(mp *mState) {
 	if mp.extNode != nil {
 		extG := &(*gcExtThreadNode)(mp.extNode).extG
 		extG.status = gIdle
+		rtDStackReleaseAll(extG)
 		if extG.hasFlag(gFlagHasCachedSelect) && !extG.hasFlag(gFlagCachedSelectUse) {
 			extG.fn = nil
 			extG.clearFlag(gFlagHasCachedSelect)
@@ -542,22 +538,18 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 		savedUnwindRoot = frame.unwindRoot
 		ehWrapRestoreFence(mp, frame.ehWrapFence)
 		ehRestore(frame.activePanic, frame.ehSlot)
+		dstackUnwindTo(frame.dstackTop)
 	}
 	mp.activeLoop = activeLoop
 
 	isOutermost := mp.cbStack == nil || (*rtCBStack)(mp.cbStack).depth == 0
 	isGoEx := ehIsGoException(exData)
 	if restore == mCStateIdle && isOutermost && mp.id < 0 && isGoEx {
-		// Uncaught Go panic at the outermost C-to-Go boundary on an external
-		// OS thread: never unwind raw across C frames; print and exit cleanly.
 		ehUnlinkAndCrashUncaught(exData)
 	}
-
 	if isGoEx {
 		mp.cbUnwindRoot = exData
 	} else {
-		// Preserve any outer anchored Go unwind root symmetrically with
-		// cgocallbackExit when a foreign C++ exception unwinds through Go.
 		mp.cbUnwindRoot = savedUnwindRoot
 	}
 	if restore == mCStateInC || (restore == mCStateIdle && !isOutermost) {
@@ -652,10 +644,11 @@ func rtExtThreadDtorCodePtr() unsafe.Pointer {
 	return *(*unsafe.Pointer)(fv)
 }
 
-// gcScanExtGAuxRoots scans auxiliary roots on an active external thread's g.
-//
 //go:nosplit
 func gcScanExtGAuxRoots(gp *g) {
+	if ch := rtGDStackGet(gp); ch != nil && ch.top != nil {
+		gcScanDStackFrames(ch.top)
+	}
 	gcScanGAuxRoots(gp)
 }
 

@@ -1,6 +1,8 @@
 package coro
 
 import (
+	"strings"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -305,4 +307,74 @@ func estimateDeferStateSize(
 		off = (off + maxAlign - 1) &^ (maxAlign - 1)
 	}
 	return off
+}
+
+// coroDeferMayRecover reports whether any deferred call in deferUnwindSym may
+// directly invoke recover() (indirect or external callees return true).
+func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
+	if pkg == nil || deferUnwindSym == "" {
+		return true
+	}
+	unw := pkg.Func(deferUnwindSym)
+	if !unw.Valid() || !unw.IsDefined() {
+		return true
+	}
+	for bi := range unw.NumBlocks() {
+		b := unw.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			switch v.Op() {
+			case goir.OpCallIndirect, goir.OpIfaceCall:
+				return true
+			case goir.OpCall:
+				sym := v.SymName()
+				if sym == deferUnwindSym || isKnownNoRecoverDeferSym(sym) {
+					continue
+				}
+				if strings.HasSuffix(sym, ".$deferChain") {
+					return true
+				}
+				callee := pkg.Func(sym)
+				if !callee.Valid() || !callee.IsDefined() || coroFuncHasRecover(callee) || callee.HasFeature(goir.FeatHasDefer) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isKnownNoRecoverDeferSym(sym string) bool {
+	if strings.HasPrefix(sym, "runtime.") {
+		switch sym {
+		case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
+			"runtime.reflectcall", "runtime.reflectcall$resume",
+			"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
+			"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",
+			"runtime.rtCallRawFn4":
+			return false
+		}
+		return true
+	}
+	if strings.HasPrefix(sym, "sync.") || strings.HasPrefix(sym, "(*sync.") {
+		return strings.HasSuffix(sym, ").Lock") || strings.HasSuffix(sym, ").Unlock") ||
+			strings.HasSuffix(sym, ").RLock") || strings.HasSuffix(sym, ").RUnlock") ||
+			strings.HasSuffix(sym, ").Add") || strings.HasSuffix(sym, ").Done")
+	}
+	if strings.HasPrefix(sym, "sync/atomic.") || strings.HasPrefix(sym, "(*sync/atomic.") {
+		return true
+	}
+	return false
+}
+
+func coroFuncHasRecover(fn goir.Func) bool {
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if b.Value(vi).Op() == goir.OpRecover {
+				return true
+			}
+		}
+	}
+	return false
 }

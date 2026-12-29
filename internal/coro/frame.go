@@ -47,6 +47,8 @@ type funcPlan struct {
 	deferStateTID     goir.TypeID
 	deferStateInline  bool // true when small stack $deferState is embedded inline inside F$frame
 	deferStateByParam bool // true when fn is $deferUnwind taking *F$deferState by param (lazy heap-copy on suspend)
+	dstackAnchorVal   ssa.ValueID
+	dstackOwnsFrame   bool
 	tailPassthrough   bool // true when all suspend sites are pure tail calls (no $resume)
 }
 
@@ -147,6 +149,11 @@ func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
 			}
 		}
 		if pkgView == a.scratch {
+			if dfn, dchanged, derr := lowerDStackForFunc(a.scratch, fnView, a.helpers, a.facts, a.localMaySusp, a.opts); derr != nil {
+				return nil, derr
+			} else if dchanged {
+				fnView = dfn
+			}
 			if a.prepared == nil {
 				a.prepared = make(map[string]goir.Func)
 			}
@@ -309,6 +316,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
+	dstackAnchorVal, dstackOwnsFrame := markDStackAnchorLive(fn, rawLive, len(deferPushes) > 0)
+
 	// 4. Analyze address-taken / self-referential / loop-crossing OpAllocs and
 	//    mark unsafe cross-suspend allocas for promotion before splitting.
 	promotedAllocs, promotedList := findPromotedAllocs(
@@ -469,10 +478,13 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	var preservedVals map[ssa.ValueID]bool
-	if deferStateVal != ssa.NoValue || len(trackedNamedRes) > 0 {
-		preservedVals = make(map[ssa.ValueID]bool, 1+len(trackedNamedRes))
+	if deferStateVal != ssa.NoValue || len(trackedNamedRes) > 0 || dstackAnchorVal != ssa.NoValue {
+		preservedVals = make(map[ssa.ValueID]bool, 2+len(trackedNamedRes))
 		if deferStateVal != ssa.NoValue {
 			preservedVals[deferStateVal] = true
+		}
+		if dstackAnchorVal != ssa.NoValue {
+			preservedVals[dstackAnchorVal] = true
 		}
 		for _, rs := range trackedNamedRes {
 			if rs != ssa.NoValue {
@@ -513,6 +525,14 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
+	if dstackAnchorVal != ssa.NoValue {
+		if slotIdx, ok := valToSlot[dstackAnchorVal]; ok {
+			fl.hasDStackAnchor = true
+			fl.dstackAnchorOffset = fl.Slots[slotIdx].Offset
+			fl.dstackOwnsFrame = dstackOwnsFrame
+		}
+	}
+
 	// Compute per-site DeadPtrSlot lists (every pointer slot not live at site si).
 	nPtrSlots := len(fl.PtrSlots())
 	if nPtrSlots > 0 {
@@ -548,6 +568,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		deferStateTID:     deferStateTID,
 		deferStateInline:  deferStateInline,
 		deferStateByParam: deferStateByParam,
+		dstackAnchorVal:   dstackAnchorVal,
+		dstackOwnsFrame:   dstackOwnsFrame,
 	}
 	if err := verifyFrameLayout(fn, plan); err != nil {
 		return nil, err
@@ -664,76 +686,6 @@ func isSingleWordGCPtr(t goir.Type, wordSize int64) bool {
 		return true
 	case goir.TypeFunc:
 		return !t.IsNativeFunc()
-	}
-	return false
-}
-
-// coroDeferMayRecover reports whether any deferred call in deferUnwindSym may
-// directly invoke recover() (indirect or external callees return true).
-func coroDeferMayRecover(pkg *goir.Package, deferUnwindSym string) bool {
-	if pkg == nil || deferUnwindSym == "" {
-		return true
-	}
-	unw := pkg.Func(deferUnwindSym)
-	if !unw.Valid() || !unw.IsDefined() {
-		return true
-	}
-	for bi := range unw.NumBlocks() {
-		b := unw.BlockAt(bi)
-		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			switch v.Op() {
-			case goir.OpCallIndirect, goir.OpIfaceCall:
-				return true
-			case goir.OpCall:
-				sym := v.SymName()
-				if sym == deferUnwindSym || isKnownNoRecoverDeferSym(sym) {
-					continue
-				}
-				if strings.HasSuffix(sym, ".$deferChain") {
-					return true
-				}
-				callee := pkg.Func(sym)
-				if !callee.Valid() || !callee.IsDefined() || coroFuncHasRecover(callee) || callee.HasFeature(goir.FeatHasDefer) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func isKnownNoRecoverDeferSym(sym string) bool {
-	if strings.HasPrefix(sym, "runtime.") {
-		switch sym {
-		case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
-			"runtime.reflectcall", "runtime.reflectcall$resume",
-			"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
-			"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",
-			"runtime.rtCallRawFn4":
-			return false
-		}
-		return true
-	}
-	if strings.HasPrefix(sym, "sync.") || strings.HasPrefix(sym, "(*sync.") {
-		return strings.HasSuffix(sym, ").Lock") || strings.HasSuffix(sym, ").Unlock") ||
-			strings.HasSuffix(sym, ").RLock") || strings.HasSuffix(sym, ").RUnlock") ||
-			strings.HasSuffix(sym, ").Add") || strings.HasSuffix(sym, ").Done")
-	}
-	if strings.HasPrefix(sym, "sync/atomic.") || strings.HasPrefix(sym, "(*sync/atomic.") {
-		return true
-	}
-	return false
-}
-
-func coroFuncHasRecover(fn goir.Func) bool {
-	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		for vi := range b.NumValues() {
-			if b.Value(vi).Op() == goir.OpRecover {
-				return true
-			}
-		}
 	}
 	return false
 }

@@ -495,6 +495,10 @@ func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) { _, _ = fra
 
 //go:nosplit
 //go:nowritebarrierrec
+func ehAttachDStackPopIf(susp, frame unsafe.Pointer) bool { _, _ = susp, frame; return false }
+
+//go:nosplit
+//go:nowritebarrierrec
 func ehSaveAndClear() (unsafe.Pointer, unsafe.Pointer) {
 	prevPanic, prevSlot := ehGetPanic(), ehGetSlot()
 	ehSetPanic(nil)

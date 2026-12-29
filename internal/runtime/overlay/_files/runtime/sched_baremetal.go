@@ -96,6 +96,10 @@ func gcScanSchedRoots() {}
 
 //go:nosplit
 //go:nowritebarrierrec
+func gcScanDStackMain() {}
+
+//go:nosplit
+//go:nowritebarrierrec
 func rtFreeCoroChain(frame unsafe.Pointer) { _ = frame }
 
 var (

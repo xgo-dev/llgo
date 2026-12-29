@@ -140,8 +140,9 @@ func (d *Driver) buildRuntimeUnitCGU(
 		return nil, fmt.Errorf("dag: stage 4 opt pure-Go runtime: %w", err)
 	}
 	if err := coro.LowerInto(work, facts, coro.Options{
-		Mode:         coroMode,
-		OptimizeSize: (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !rtGC.DisableOpt,
+		Mode:          coroMode,
+		OptimizeSize:  (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !rtGC.DisableOpt,
+		DisableDStack: true,
 	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 5 coro pure-Go runtime: %w", err)
 	}

@@ -77,7 +77,7 @@ func (fl *funcLowerer) isStaticNonHeapWithAllocs(v goir.Value, untouchedInitGlob
 		}
 		return false
 	case goir.OpMakeClosure:
-		return goir.IsZeroAllocClosure(v)
+		return goir.IsZeroAllocClosure(v) || (v.HasFlag(goir.FlagCrossSuspend) && v.NumArgs() >= 2)
 	case goir.OpSliceMake:
 		if v.NumArgs() == 3 {
 			return fl.isStaticNonHeapWithAllocs(v.Arg(0), untouchedInitGlobals, staticAllocs, depth+1)
@@ -107,7 +107,7 @@ func (fl *funcLowerer) isStaticNonHeapWithAllocs(v goir.Value, untouchedInitGlob
 		if goir.IsDirectIface(dt) {
 			return fl.isStaticNonHeapWithAllocs(v.Arg(0), untouchedInitGlobals, staticAllocs, depth+1)
 		}
-		if v.HasFlag(goir.FlagDStack) || goir.IsStaticBoxedConcreteMakeIface(v) {
+		if v.HasFlag(goir.FlagDStack) || goir.IsStaticBoxedConcreteMakeIface(v) || (v.HasFlag(goir.FlagCrossSuspend) && v.NumArgs() == 2) {
 			return true
 		}
 		return false
@@ -214,7 +214,7 @@ func (fl *funcLowerer) isPureNoSafepointBeforeWB(w goir.Value) bool {
 	case goir.OpNilCheck:
 		return w.HasFlag(goir.FlagNonNil) || fl.elidedNilCheck[w.ID()]
 	case goir.OpMakeClosure:
-		return goir.IsZeroAllocClosure(w)
+		return goir.IsZeroAllocClosure(w) || (w.HasFlag(goir.FlagCrossSuspend) && w.NumArgs() >= 2)
 	case goir.OpSliceMake:
 		return w.NumArgs() == 3 ||
 			(w.NumArgs() >= 1 && w.Arg(0).Op() == goir.OpConstInt && w.Arg(0).AuxInt() == 0 &&
@@ -242,7 +242,7 @@ func (fl *funcLowerer) isPureNoSafepointBeforeWB(w goir.Value) bool {
 				return false
 			}
 		}
-		return dt.Size() == 0 || goir.IsDirectIface(dt) || w.HasFlag(goir.FlagDStack) || goir.IsStaticBoxedConcreteMakeIface(w)
+		return dt.Size() == 0 || goir.IsDirectIface(dt) || w.HasFlag(goir.FlagDStack) || goir.IsStaticBoxedConcreteMakeIface(w) || (w.HasFlag(goir.FlagCrossSuspend) && w.NumArgs() == 2)
 	case goir.OpConvert:
 		if w.NumArgs() == 0 {
 			return false

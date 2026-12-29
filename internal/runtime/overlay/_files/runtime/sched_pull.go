@@ -12,7 +12,7 @@ import "unsafe"
 //go:nosplit
 //go:nowritebarrierrec
 func rtSetGCreator(gp *g, pc uintptr, goid uint64) {
-	if gp == nil || gp.role != gRoleNormal {
+	if gp == nil || gp.role != gRoleNormal || gp.isCoro {
 		return
 	}
 	a := (*rtGAlloc)(unsafe.Pointer(gp))
@@ -23,7 +23,7 @@ func rtSetGCreator(gp *g, pc uintptr, goid uint64) {
 //go:nosplit
 //go:nowritebarrierrec
 func rtGetGCreator(gp *g) (uintptr, uint64) {
-	if gp == nil || gp.role != gRoleNormal {
+	if gp == nil || gp.role != gRoleNormal || gp.isCoro {
 		return 0, 0
 	}
 	a := (*rtGAlloc)(unsafe.Pointer(gp))

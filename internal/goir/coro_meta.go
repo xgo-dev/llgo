@@ -30,6 +30,9 @@ type CoroFrameMeta struct {
 	PostSuspendHasLoop bool
 	PostSuspendInsts   int
 	NumSites           int
+	HasDStackAnchor    bool
+	DStackAnchorOffset int64
+	DStackOwnsFrame    bool
 }
 
 // Clone returns a defensive value copy whose slices do not alias m.

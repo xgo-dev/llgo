@@ -577,6 +577,7 @@ func gcScanAllRoots() {
 		if gTLS.closureCtx != nil {
 			gcShade(gTLS.closureCtx)
 		}
+		gcScanDStackMain()
 	}
 
 	// 2. All scheduler-managed goroutines (mainG, runnable, parked, pooled).

@@ -15,6 +15,29 @@ func init() {
 		"runtime.gorecoverDefer",
 	)
 	registerRuntimeGroup(
+		ContractProfile{Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicAuditedNoUnwind, Inline: InlineNever, Boundary: BoundaryNoSplit},
+		"runtime.dstackPopOnRecover",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
+		"runtime.dstackFreeOneChunk",
+		"runtime.dstackReleaseForwardChain",
+		"runtime.gcScanDStackFrames",
+		"runtime.gcScanDStackMain",
+		"runtime.rtDStackReleaseAll",
+		"runtime.rtFreeRecoverWrapIf",
+		"runtime.rtUnwindCoroFrameDStackIf",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemNoWB, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
+		"runtime.dstackAllocChunk",
+		"runtime.dstackReleaseChainSlow",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Boundary: BoundaryNoSplit},
+		"runtime.rtDStackStats",
+	)
+	registerRuntimeGroup(
 		ContractProfile{Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicAuditedNoUnwind, MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
 		"runtime.coroAllocFrame",
 	)
@@ -390,6 +413,7 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
 		"runtime.darwinSyscallRawNWithM",
+		"runtime.ehAttachDStackPopIf",
 		"runtime.ehDwarfFPReg",
 		"runtime.ehFilterSingleBodyPCs",
 		"runtime.ehIsMarkedCoroRecoverWrap",
@@ -486,6 +510,8 @@ func init() {
 		"runtime.rtExtTLSGateTryPin",
 		"runtime.rtExtTLSGateUnpin",
 		"runtime.rtFindRunningMForG",
+		"runtime.rtGDStackGet",
+		"runtime.rtGDStackSlot",
 		"runtime.rtGEntryPC",
 		"runtime.rtGetGCreator",
 		"runtime.rtPollMarkForGlob",

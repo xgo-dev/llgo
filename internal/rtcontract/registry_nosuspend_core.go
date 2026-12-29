@@ -10,7 +10,18 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointAuditedNoGC, Panic: PanicAuditedNoUnwind, MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
 		"runtime.coroFreeFrame",
+		"runtime.dstackPop",
+		"runtime.dstackPush",
+		"runtime.dstackTop",
 		"runtime.rtFreeCoroChain",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointAuditedNoGC, Panic: PanicAuditedNoUnwind, MemEffect: MemNoWB, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
+		"runtime.dstackPopSlow",
+		"runtime.dstackPushSlow",
+		"runtime.dstackTopSlow",
+		"runtime.dstackUnwindIncluding",
+		"runtime.dstackUnwindTo",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointAuditedNoGC, Panic: PanicMay, Inline: InlineColdNever, Boundary: BoundaryNoSplit},
