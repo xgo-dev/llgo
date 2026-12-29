@@ -245,3 +245,68 @@ func TestGCShadowFullOverwriteElidesRedundantEntryZero(t *testing.T) {
 		}
 	}
 }
+
+func TestGCShadowHoistsLoopInvariantRootToPreheader(t *testing.T) {
+	cgu := lir.NewCGU("example.com/hoistroot", 8)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+	i8T := cgu.AddType(lir.PhysI8, 1, 1)
+	i32T := cgu.AddType(lir.PhysI32, 4, 4)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	ty := gcshadow.Types{VoidT: voidT, I8T: i8T, I32T: i32T, WordT: i64T, PtrT: ptrT, WordSize: 8, AddrSize: 8}
+
+	// b0 (no safepoint, BlockPlain -> bLoop) -> bLoop (safepoint keeping invRoot live) -> {bLoop, bExit}.
+	// invRoot must be hoisted onto b0 so bLoop executes zero per-iteration shadow root stores.
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/hoistroot.LoopInv",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: i1T}}, Results: []lir.TypeID{ptrT}},
+	})
+	b0 := fn.AddBlock()
+	bLoop := fn.AddBlock()
+	bExit := fn.AddBlock()
+
+	invRoot := fn.AddValue(b0, lir.OpParam, ptrT, 0, "invRoot")
+	cond := fn.AddValue(b0, lir.OpParam, i1T, 1, "cond")
+	fn.SetBlock(b0, lir.BlockPlain, nil, []ssa.BlockID{bLoop})
+
+	sp := fn.AddValue(bLoop, lir.OpCall, voidT, 0, "example.com/hoistroot.tick", invRoot)
+	fn.SetBlock(bLoop, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bLoop, bExit})
+
+	fn.SetBlock(bExit, lir.BlockRet, []ssa.ValueID{invRoot}, nil)
+
+	in := gcshadow.Input{
+		RootInput: liveness.RootInput{
+			GCRoots:    map[ssa.ValueID]bool{invRoot: true},
+			Safepoints: map[ssa.ValueID]bool{sp: true},
+		},
+	}
+	if err := gcshadow.Apply(cgu, 0, ty, in, gc.ProfilePrecise.Caps(), nil); err != nil {
+		t.Fatalf("gcshadow.Apply: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	postFn := cgu.Func("example.com/hoistroot.LoopInv")
+	bLoopPost := postFn.Block(1)
+	loopStores := 0
+	for vi := range bLoopPost.NumValues() {
+		if bLoopPost.Value(vi).Op == lir.OpStore {
+			loopStores++
+		}
+	}
+	if loopStores != 0 {
+		t.Fatalf("loop-invariant shadow root still stored %d time(s) inside bLoop, want 0 (hoisted to b0)", loopStores)
+	}
+	b0Stores := 0
+	for vi := range postFn.Block(0).NumValues() {
+		if postFn.Block(0).Value(vi).Op == lir.OpStore {
+			b0Stores++
+		}
+	}
+	if b0Stores == 0 {
+		t.Fatal("expected hoisted shadow root store in preheader b0")
+	}
+}

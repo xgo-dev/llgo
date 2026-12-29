@@ -57,13 +57,16 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	}
 
 	wantHooks := make(map[string]bool)
+	wantLocalHooks := make(map[string]bool)
 	var wbCalls []*lir.Value
+	var localHookCalls []*lir.Value
 	for _, fn := range cgu.Funcs {
 		if fn.NumBlocks() == 0 {
 			continue
 		}
 		if fn.Spec.Sym == "runtime.gcWriteBarrier" || fn.Spec.Sym == "runtime.gcWriteBarrierRange" ||
-			fn.Spec.Sym == "__llgo.inline.gcWriteBarrier" || fn.Spec.Sym == "__llgo.inline.gcWriteBarrierRange" {
+			isLocalReplicableRuntimeHookSym(fn.Spec.Sym) ||
+			strings.HasPrefix(fn.Spec.Sym, "__llgo.inline.") {
 			continue
 		}
 		invoked := make(map[ssa.ValueID]bool)
@@ -95,6 +98,10 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 					continue
 				}
 				if defined[v.AuxSym] {
+					if !opts.MinSize && !v.HasFlag(lir.FlagCold) && isLocalReplicableRuntimeHookSym(v.AuxSym) {
+						localHookCalls = append(localHookCalls, v)
+						wantLocalHooks[v.AuxSym] = true
+					}
 					continue
 				}
 				wantHooks[v.AuxSym] = true
@@ -102,7 +109,7 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		}
 		if len(fnWBCalls) > 0 {
 			var loopBlks []bool
-			if opts.OptimizeSize || (len(fnWBCalls) >= 12 && fn.NumBlocks() >= 16 && shouldOutlineHighWBNonLoopFunc(fn)) {
+			if opts.OptimizeSize {
 				loopBlks = computeLIRLoopBlocks(fn)
 			}
 			for i, v := range fnWBCalls {
@@ -114,11 +121,14 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 			}
 		}
 	}
-	if len(wantHooks) == 0 {
+	if len(wantHooks) == 0 && len(wantLocalHooks) == 0 {
 		return nil
 	}
 
 	for _, v := range wbCalls {
+		v.AuxSym = "__llgo.inline." + v.AuxSym[len("runtime."):]
+	}
+	for _, v := range localHookCalls {
 		v.AuxSym = "__llgo.inline." + v.AuxSym[len("runtime."):]
 	}
 
@@ -142,7 +152,7 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	// explicit external global declaration whose TLSModel matches staticdata
 	// (TLSInitialExec on native OS targets, plain global on Wasm/baremetal).
 	if wantHooks["runtime.tlsPtr"] || wantHooks["runtime.getClosureCtx"] || wantHooks["runtime.setClosureCtx"] ||
-		wantHooks["runtime.coroSuspend"] || wantHooks["runtime.dstackPush"] {
+		wantHooks["runtime.coroSuspend"] || wantLocalHooks["runtime.coroSuspend"] || wantHooks["runtime.dstackPush"] {
 		hasGTLS := false
 		for i := range cgu.Globals {
 			if cgu.Globals[i].Sym == "runtime.gTLS" {
@@ -165,11 +175,30 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		}
 	}
 
-	syms := make([]string, 0, len(wantHooks))
-	for sym := range wantHooks {
-		syms = append(syms, sym)
+	type hookEmitReq struct {
+		origSym string
+		emitSym string
+		local   bool
 	}
-	slices.Sort(syms)
+	reqs := make([]hookEmitReq, 0, len(wantHooks)+len(wantLocalHooks))
+	for sym := range wantHooks {
+		reqs = append(reqs, hookEmitReq{origSym: sym, emitSym: sym})
+	}
+	for sym := range wantLocalHooks {
+		emitSym := "__llgo.inline." + sym[len("runtime."):]
+		if !defined[emitSym] {
+			reqs = append(reqs, hookEmitReq{origSym: sym, emitSym: emitSym, local: true})
+		}
+	}
+	slices.SortFunc(reqs, func(a, b hookEmitReq) int {
+		if a.emitSym < b.emitSym {
+			return -1
+		}
+		if a.emitSym > b.emitSym {
+			return 1
+		}
+		return 0
+	})
 
 	getOrAddHookFunc := func(spec lir.FuncSpec) *lir.Func {
 		var fn *lir.Func
@@ -190,16 +219,22 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	sfLayout := gc.ShadowFrameLayoutForTarget(wordSize)
 	coroABI := gc.CoroFrameABIForTarget(wordSize, cgu.AddrSize)
 
-	for _, sym := range syms {
-		if attachDStackInlineHook(cgu, sym, getOrAddHookFunc, tlsLayout, voidT, ptrT, i1T, i8T, i32T, wordT) {
+	for _, req := range reqs {
+		sym := req.origSym
+		link := lir.LinkAvailableExternally
+		vis := lir.VisDefault
+		if req.local {
+			link = lir.LinkInternal
+			vis = lir.VisHidden
+		} else if attachDStackInlineHook(cgu, sym, getOrAddHookFunc, tlsLayout, voidT, ptrT, i1T, i8T, i32T, wordT) {
 			continue
 		}
 		switch sym {
 		case "runtime.tlsPtr":
 			fn := getOrAddHookFunc(lir.FuncSpec{
-				Sym:     sym,
-				Linkage: lir.LinkAvailableExternally,
-				Vis:     lir.VisDefault,
+				Sym:     req.emitSym,
+				Linkage: link,
+				Vis:     vis,
 				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
 				Sig:     lir.FuncSig{Results: []lir.TypeID{ptrT}},
 			})
@@ -209,9 +244,9 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 
 		case "runtime.getClosureCtx":
 			fn := getOrAddHookFunc(lir.FuncSpec{
-				Sym:     sym,
-				Linkage: lir.LinkAvailableExternally,
-				Vis:     lir.VisDefault,
+				Sym:     req.emitSym,
+				Linkage: link,
+				Vis:     vis,
 				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
 				Sig:     lir.FuncSig{Results: []lir.TypeID{ptrT}},
 			})
@@ -223,9 +258,9 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 
 		case "runtime.setClosureCtx":
 			fn := getOrAddHookFunc(lir.FuncSpec{
-				Sym:     sym,
-				Linkage: lir.LinkAvailableExternally,
-				Vis:     lir.VisDefault,
+				Sym:     req.emitSym,
+				Linkage: link,
+				Vis:     vis,
 				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
 				Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}}},
 			})
@@ -238,9 +273,9 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 
 		case "runtime.gcPush", "runtime.gcPushN":
 			fn := getOrAddHookFunc(lir.FuncSpec{
-				Sym:     sym,
-				Linkage: lir.LinkAvailableExternally,
-				Vis:     lir.VisDefault,
+				Sym:     req.emitSym,
+				Linkage: link,
+				Vis:     vis,
 				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
 				Sig: lir.FuncSig{
 					Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}},
@@ -257,9 +292,9 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		case "runtime.gcPush1", "runtime.gcPush2", "runtime.gcPush3", "runtime.gcPush4":
 			nslots := int64(sym[len(sym)-1] - '0')
 			fn := getOrAddHookFunc(lir.FuncSpec{
-				Sym:     sym,
-				Linkage: lir.LinkAvailableExternally,
-				Vis:     lir.VisDefault,
+				Sym:     req.emitSym,
+				Linkage: link,
+				Vis:     vis,
 				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
 				Sig: lir.FuncSig{
 					Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}},
@@ -288,9 +323,9 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 
 		case "runtime.coroSuspend":
 			fn := getOrAddHookFunc(lir.FuncSpec{
-				Sym:     sym,
-				Linkage: lir.LinkAvailableExternally,
-				Vis:     lir.VisDefault,
+				Sym:     req.emitSym,
+				Linkage: link,
+				Vis:     vis,
 				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
 				Sig: lir.FuncSig{
 					Params: []lir.ParamSpec{{TypeID: i32T}, {TypeID: ptrT}},
@@ -314,9 +349,9 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 
 		case "runtime.gcPop":
 			fn := getOrAddHookFunc(lir.FuncSpec{
-				Sym:     sym,
-				Linkage: lir.LinkAvailableExternally,
-				Vis:     lir.VisDefault,
+				Sym:     req.emitSym,
+				Linkage: link,
+				Vis:     vis,
 				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
 				Sig: lir.FuncSig{
 					Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}},
@@ -412,6 +447,16 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	return nil
 }
 
+func isLocalReplicableRuntimeHookSym(sym string) bool {
+	switch sym {
+	case "runtime.gcPush", "runtime.gcPush1", "runtime.gcPush2", "runtime.gcPush3", "runtime.gcPush4",
+		"runtime.gcPushN", "runtime.gcPop", "runtime.coroSuspend":
+		return true
+	default:
+		return false
+	}
+}
+
 func isInlineableRuntimeHookCall(v *lir.Value, wordSize int64) bool {
 	switch v.AuxSym {
 	case "runtime.tlsPtr", "runtime.getClosureCtx":
@@ -449,18 +494,6 @@ func skipInlineWBForFunc(fn *lir.Func) bool {
 	sym := fn.Spec.Sym
 	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
 		strings.HasSuffix(sym, "$resumeUnwind")
-}
-
-func shouldOutlineHighWBNonLoopFunc(fn *lir.Func) bool {
-	sym := fn.Spec.Sym
-	if strings.HasPrefix(sym, "main.") || strings.HasPrefix(sym, "(*main.") || strings.HasPrefix(sym, "(main.") ||
-		strings.HasPrefix(sym, "runtime.") || strings.HasPrefix(sym, "(*runtime.") || strings.HasPrefix(sym, "(runtime.") ||
-		strings.HasPrefix(sym, "sync.") || strings.HasPrefix(sym, "(*sync.") ||
-		strings.HasPrefix(sym, "internal/sync.") || strings.HasPrefix(sym, "(*internal/sync.") ||
-		strings.HasPrefix(sym, "internal/runtime/") || strings.HasPrefix(sym, "(*internal/runtime/") {
-		return false
-	}
-	return strings.ContainsRune(sym, '.')
 }
 
 func computeLIRLoopBlocks(fn *lir.Func) []bool {

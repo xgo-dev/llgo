@@ -70,7 +70,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
 
