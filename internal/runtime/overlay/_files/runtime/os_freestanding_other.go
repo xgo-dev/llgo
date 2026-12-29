@@ -6,9 +6,6 @@ import "unsafe"
 
 // Freestanding JS/Wasm and bare-metal embedded OS substrate (zero C runtime).
 
-var fsLinearHeap [256 << 10]byte
-var fsHeapOff uintptr
-
 //go:nosplit
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	_, _, _ = fd, p, n
@@ -17,16 +14,7 @@ func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 
 //go:nosplit
 func osAllocPages(size uintptr) unsafe.Pointer {
-	if size == 0 {
-		return nil
-	}
-	aligned := (size + 15) &^ 15
-	if aligned < size || aligned > uintptr(len(fsLinearHeap))-fsHeapOff {
-		return nil
-	}
-	p := unsafe.Pointer(&fsLinearHeap[fsHeapOff])
-	fsHeapOff += aligned
-	return p
+	return wasmAllocPages(size)
 }
 
 //go:nosplit
@@ -91,6 +79,9 @@ func osAsymBarrier(initOnly bool) bool {
 
 //go:nosplit
 func osThreadStart(fn, arg unsafe.Pointer) bool { _, _ = fn, arg; return false }
+
+//go:nosplit
+func osThreadStackBounds(curFP uintptr) (uintptr, uintptr) { _ = curFP; return 0, 0 }
 
 //go:linkname fsMulti3 C.__multi3
 //llgointernal:weak

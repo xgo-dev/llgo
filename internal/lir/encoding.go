@@ -30,6 +30,7 @@ const (
 	FlagNoInline     uint32 = 1 << (24 + iota) // Prevent LLVM inlining at this call/invoke site (bit 24)
 	FlagCold                                   // Mark call/invoke site cold (bit 25)
 	FlagSingleThread                           // OpFence syncscope("singlethread") compiler barrier (bit 26)
+	FlagFuncSym                                // OpSymAddr targets a function code symbol, not a data global (bit 27)
 )
 
 // EncodeAlignFlag encodes a power-of-two alignment (1 .. 1<<62) into

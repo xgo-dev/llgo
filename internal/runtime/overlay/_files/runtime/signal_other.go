@@ -13,8 +13,16 @@ func leafSignalRecvResume(tls, frame, retOut unsafe.Pointer) int32 {
 	return coroSuspended
 }
 
+var rtSigOtherBusy uint32
+
 //go:nosplit
-func rtSignalWaitUntilIdle() {}
+func rtSignalWaitUntilIdle() {
+	if rtAtomicLoadRelaxed32(&rtSigOtherBusy) != 0 && rtCanSuspend() {
+		gopark(waitReasonSema)
+		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
+		rtPublishLeafFrame(frame, rtResumeCodePtr(leafSignalRecvResume))
+	}
+}
 
 func rtSignalEnable(sig uint32) { _ = sig }
 

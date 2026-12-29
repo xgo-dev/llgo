@@ -84,7 +84,7 @@ func (c Config) CacheKey() string {
 		ptrSize = c.Target.PtrSize()
 		bareMetal = c.Target.IsBareMetal()
 		wasm = c.Target.IsWasm()
-		freestanding = freestanding || isFreestandingTarget(c.Target)
+		freestanding = isFreestandingConfig(c)
 		if gcProfile == "" {
 			gcProfile = strings.ToLower(strings.TrimSpace(c.Target.GC))
 		}
@@ -236,7 +236,7 @@ func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 	if err != nil {
 		return nil, err
 	}
-	freestanding := cfg.Freestanding || isFreestandingTarget(cfg.Target)
+	freestanding := isFreestandingConfig(cfg)
 	gcProfile := strings.ToLower(strings.TrimSpace(cfg.GCProfile))
 	if gcProfile == "" {
 		gcProfile = strings.ToLower(strings.TrimSpace(cfg.Target.GC))
@@ -397,8 +397,20 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 	return ov, nil
 }
 
-func isFreestandingTarget(spec *target.Spec) bool {
-	return spec.IsFreestanding()
+func isFreestandingConfig(cfg Config) bool {
+	if cfg.Freestanding {
+		return true
+	}
+	if cfg.Target == nil {
+		return false
+	}
+	if cfg.Target.IsBareMetal() {
+		return true
+	}
+	// WebAssembly uses the full GOROOT-backed runtime overlay (SwissMap,
+	// stdlib hooks, reflect, os/syscall) whenever GOROOT is supplied, and uses
+	// the zero-dependency freestanding runtime when GOROOT is omitted.
+	return cfg.Target.IsWasm() && strings.TrimSpace(cfg.GOROOT) == ""
 }
 
 func gorootReuseFiles() []string {

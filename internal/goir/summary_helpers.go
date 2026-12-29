@@ -632,3 +632,28 @@ func sortAndCompactParamIfaceCalls(items []ParamIfaceCall) []ParamIfaceCall {
 	})
 	return slices.Compact(items)
 }
+
+// callsWasmImport reports whether f directly references a //go:wasmimport
+// declaration in p. Such functions must not be exported for cross-package
+// inlining because importing packages do not carry the wasm-import-module
+// declaration metadata and would default to module "env" in wasm-ld.
+func callsWasmImport(p *Package, f Func) bool {
+	if p == nil || !f.Valid() || f.IsDecl() {
+		return false
+	}
+	for bi := range f.NumBlocks() {
+		blk := f.BlockAt(bi)
+		for vi := range blk.NumValues() {
+			v := f.Value(blk.ValueID(vi))
+			switch v.Op() {
+			case OpCall, OpForeignCall, OpFuncAddr, OpMakeClosure, OpGoSpawn, OpDeferPush:
+				if name := v.SymName(); name != "" {
+					if callee := p.Func(name); callee.Valid() && callee.WasmImportMod() != "" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
