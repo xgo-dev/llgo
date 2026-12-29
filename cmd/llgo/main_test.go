@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -23,7 +24,7 @@ func TestCLIVersionEnvCleanAndFlagValidation(t *testing.T) {
 	if code := runCLI([]string{"version"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("version exited %d: %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "llgo version "+llgoVersion) {
+	if !strings.Contains(out.String(), "llgo version "+resolvedLLGoVersion()) {
 		t.Fatalf("unexpected version output: %q", out.String())
 	}
 
@@ -512,8 +513,11 @@ func main() {
 
 func TestCLIVersionFormatting(t *testing.T) {
 	origVer, origCommit, origBuilt := llgoVersion, llgoCommit, llgoBuildTime
+	origReadBuildInfo := readBuildInfo
+	readBuildInfo = func() (*debug.BuildInfo, bool) { return nil, false }
 	t.Cleanup(func() {
 		llgoVersion, llgoCommit, llgoBuildTime = origVer, origCommit, origBuilt
+		readBuildInfo = origReadBuildInfo
 	})
 
 	plat := runtime.GOOS + "/" + runtime.GOARCH

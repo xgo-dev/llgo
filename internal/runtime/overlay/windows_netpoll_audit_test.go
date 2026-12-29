@@ -66,6 +66,7 @@ func TestWindowsNetpollOverlaySelectionAndLinkAllowlist(t *testing.T) {
 		"SuspendThread":               true,
 		"ResumeThread":                true,
 		"GetThreadContext":            true,
+		"ReadProcessMemory":           true,
 		"RtlCaptureContext":           true,
 		"RtlLookupFunctionEntry":      true,
 		"RtlVirtualUnwind":            true,
@@ -113,6 +114,10 @@ func TestWindowsNetpollOverlaySelectionAndLinkAllowlist(t *testing.T) {
 									arch, sf.Name, d.LinkTarget)
 							}
 						case directive.LinkOriginC:
+							if fn, ok := d.Target.(*ast.FuncDecl); ok && fn.Body != nil &&
+								sf.Name == "pprof_fault_windows.go" && d.LinkTarget == "llgo_cpu_profile_test_fault_recovery" {
+								continue
+							}
 							t.Fatalf("windows/%s %s must not link C.%s (zero-CRT policy)", arch, sf.Name, d.LinkTarget)
 						}
 					}
@@ -665,8 +670,8 @@ func TestWindowsFullRuntimeFiveColorGate(t *testing.T) {
 				if ff := out.facts.Func(sym); ff.Reachable() && ff.MaySuspend() {
 					t.Errorf("%s: %s must have MaySuspend==false", ol.name, sym)
 				}
-				if out.cgu.Func(sym+"$resume") != nil {
-					t.Errorf("%s: %s must not generate $resume", ol.name, sym)
+				if out.cgu.Func(sym+"$resume") != nil || out.cgu.Func(sym+"$sb$resume") != nil {
+					t.Errorf("%s: %s must not generate $resume/$sb$resume", ol.name, sym)
 				}
 				for _, callee := range collectLIRCalls(fn) {
 					if strings.HasPrefix(callee, "runtime.gcAlloc") {

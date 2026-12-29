@@ -59,6 +59,8 @@ const (
 	PclntabCustomSection = ".llgo_pcln"
 	// LegacyPclntabCustomSection is the alternate LLGo Wasm PCLN custom section name.
 	LegacyPclntabCustomSection = "llgo.pclntab"
+	// CoroOwnersCustomSection stores link-concatenable sym\x00owner\x00 pairs for Wasm resume functions.
+	CoroOwnersCustomSection = "llgo.coro_owners"
 )
 
 var wasmMagicHeader = []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
@@ -311,7 +313,7 @@ func StripMetadata(module []byte, stripProducers bool) ([]byte, error) {
 }
 
 func shouldStripMetadataSection(name string, stripProducers bool) bool {
-	if name == "name" || name == SourceMappingURLSection || IsDWARFSection(name) {
+	if name == "name" || name == SourceMappingURLSection || name == CoroOwnersCustomSection || IsDWARFSection(name) {
 		return true
 	}
 	return stripProducers && name == "producers"
@@ -391,7 +393,7 @@ func StripDWARF(module []byte) ([]byte, error) {
 	out = append(out, wasmMagicHeader...)
 	for _, s := range secs {
 		if s.ID == SectionIDCustom &&
-			(IsDWARFSection(s.Name) || s.Name == ExternalDebugInfoSection || s.Name == SourceMappingURLSection) {
+			(IsDWARFSection(s.Name) || s.Name == ExternalDebugInfoSection || s.Name == SourceMappingURLSection || s.Name == CoroOwnersCustomSection) {
 			continue
 		}
 		out = append(out, s.Raw...)

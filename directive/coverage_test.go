@@ -159,7 +159,8 @@ func verifyFuncPragmaAttachment(name string, posFD *directive.FileDirectives, wa
 		fmt.Sprintf("package p\n//go:%s\n\nfunc detached() {}\n", name),
 		"linux", "amd64", directive.ScopeUser,
 	)
-	if len(detCodes) != 0 || len(detFD.All()) != 0 {
+	detAll := detFD.All()
+	if len(detCodes) != 0 || len(detAll) != 1 || detAll[0].Kind != wantKind || detAll[0].Target == nil || detAll[0].LocalName != "detached" {
 		return false
 	}
 	for _, badSrc := range []string{

@@ -403,6 +403,39 @@ func (fd *FileDirectives) Diagnostics() []diag.Diagnostic {
 	return slices.Clone(fd.diags)
 }
 
+// FilterDiagnostics returns a read-only snapshot retaining only diagnostics
+// for which keep returns true. The receiver is never mutated.
+func (fd *FileDirectives) FilterDiagnostics(keep func(diag.Diagnostic) bool) *FileDirectives {
+	if fd == nil || keep == nil || len(fd.diags) == 0 {
+		return fd
+	}
+	var kept []diag.Diagnostic
+	changed := false
+	for _, d := range fd.diags {
+		if keep(d) {
+			kept = append(kept, d)
+		} else {
+			changed = true
+		}
+	}
+	if !changed {
+		return fd
+	}
+	cp := *fd
+	cp.diags = kept
+	return &cp
+}
+
+// WithoutIgnoredNoInterface returns a read-only snapshot with //go:nointerface
+// placement diagnostics removed (matching Go's behavior when GOEXPERIMENT=fieldtrack
+// is disabled).
+func (fd *FileDirectives) WithoutIgnoredNoInterface() *FileDirectives {
+	return fd.FilterDiagnostics(func(d diag.Diagnostic) bool {
+		name, ok := GoFuncPragmaPlacementDiag(d)
+		return !(ok && name == "nointerface")
+	})
+}
+
 // ParseFile parses and validates all Go, //llgo:*, and //llgointernal:* directives
 // in a stdlib *ast.File, enforcing PackageScope privilege boundaries (rejecting any
 // //llgointernal:* directive or llgointernal.* link target inside ScopeUser).

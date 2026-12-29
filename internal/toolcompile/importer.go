@@ -18,7 +18,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const l1CacheDomain = "llgo-tool-compile-l1-v2\x00"
+const l1CacheDomain = "llgo-tool-compile-l1-v3\x00"
 
 var llgoExportMagic = []byte("LLGOEX01")
 
@@ -40,6 +40,7 @@ type importer struct {
 	pkgs           map[string]*gotypes.Package
 	loading        map[string]bool
 	loadingDirs    map[string]bool
+	metaImp        *types.MetadataImporter
 }
 
 func newImporter(
@@ -123,7 +124,7 @@ func newImporter(
 		}
 	}
 
-	return &importer{
+	imp := &importer{
 		wd:             filepath.Clean(wd),
 		rootDir:        rootDir,
 		localImportDir: strings.TrimSpace(opts.LocalImportDir),
@@ -141,7 +142,9 @@ func newImporter(
 		pkgs:           make(map[string]*gotypes.Package),
 		loading:        loading,
 		loadingDirs:    loadingDirs,
-	}, nil
+	}
+	imp.metaImp = types.NewMetadataImporter(imp)
+	return imp, nil
 }
 
 func applyGoExperimentTags(base []string, goexp string) []string {
@@ -376,7 +379,7 @@ func (imp *importer) ImportFrom(path, srcDir string, _ gotypes.ImportMode) (*got
 	// 6. GOROOT standard library (with hardened content-addressed L1 DiskCache).
 	if stdDir, stdPath, ok := imp.resolveGorootDir(path); ok {
 		scope := directive.ScopeStdPatch
-		if stdPath == "runtime" || strings.HasPrefix(stdPath, "runtime/internal/") || strings.HasPrefix(stdPath, "internal/runtime/") {
+		if isStdRuntimePkg(stdPath) {
 			scope = directive.ScopeRuntime
 		}
 		p, err := imp.importGorootPkg(stdPath, stdDir, scope)
@@ -416,8 +419,7 @@ func (imp *importer) importFromExportFile(pkgPath, filePath string) (*gotypes.Pa
 	if !bytes.HasPrefix(data, llgoExportMagic) {
 		return nil, fmt.Errorf("unsupported object format in %s for %q (expected LLGo export data)", filePath, pkgPath)
 	}
-	exImp := types.ImporterFromExportData(map[string][]byte{pkgPath: data}, imp)
-	return exImp.Import(pkgPath)
+	return imp.metaImp.ImportExportData(pkgPath, data)
 }
 
 func (imp *importer) resolveGorootDir(path string) (string, string, bool) {

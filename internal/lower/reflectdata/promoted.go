@@ -127,7 +127,7 @@ func (e *emitter) collectPromotedEmbeddedMethods() {
 		if !hasEmbed {
 			continue
 		}
-		targets = append(targets, structTarget{t: t, ptrT: e.ptrToType[t.ID()]})
+		targets = append(targets, structTarget{t: t, ptrT: e.ptrToType[e.typeDesc(t)]})
 	}
 	if len(targets) == 0 {
 		return
@@ -316,7 +316,7 @@ func (e *emitter) promoteStructMethods(
 		if hasPtr {
 			if mk := typeMethodSetKey(node.fieldT); mk != "" {
 				fieldMethods = e.embeddableMethodsByKey("*" + mk)
-			} else if pt, ok := e.ptrToType[node.fieldT.ID()]; ok {
+			} else if pt, ok := e.ptrToType[e.typeDesc(node.fieldT)]; ok {
 				fieldMethods = e.embeddableMethodsFor(pt)
 			}
 			if len(fieldMethods) == 0 {
@@ -457,11 +457,13 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 		paramOffset = 1
 	}
 
+	needEHWrap := e.opts.EmitEHWrap && (spec.isIface || e.opts.MayRecover == nil || e.opts.MayRecover(spec.targetSym))
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym:     m.sym,
 		Sig:     lir.FuncSig{CallConv: cc, Params: wrapParams, Results: rl.Results},
 		Linkage: lir.LinkOnceODR,
 		Vis:     lir.VisHidden,
+		Attr:    e.ehWrapAttr(needEHWrap),
 	})
 	cur := fn.NewBlock()
 
@@ -526,28 +528,41 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 				}
 			}
 		}
+		wrapTok := e.emitEHWrapEnter(cur, needEHWrap)
 		switch len(rl.Results) {
 		case 0:
-			cid := cur.AddValue(op, e.voidT, int64(cc), sym, args...).ID
-			if needSig {
-				fn.SetCallSig(cid, calleeSig)
+			cv := cur.AddValue(op, e.voidT, int64(cc), sym, args...)
+			if needEHWrap {
+				cv.AddFlags(lir.FlagNoInline)
 			}
+			if needSig {
+				fn.SetCallSig(cv.ID, calleeSig)
+			}
+			e.emitEHWrapLeave(cur, needEHWrap, wrapTok)
 			cur.Set(lir.BlockRet, nil, nil)
 		case 1:
-			rv := cur.AddValue(op, rl.Results[0], int64(cc), sym, args...).ID
-			if needSig {
-				fn.SetCallSig(rv, calleeSig)
+			rv := cur.AddValue(op, rl.Results[0], int64(cc), sym, args...)
+			if needEHWrap {
+				rv.AddFlags(lir.FlagNoInline)
 			}
-			cur.Set(lir.BlockRet, []lir.ValueID{rv}, nil)
-		default:
-			tup := cur.AddValue(op, rl.MultiRetStruct, int64(cc), sym, args...).ID
 			if needSig {
-				fn.SetCallSig(tup, calleeSig)
+				fn.SetCallSig(rv.ID, calleeSig)
+			}
+			e.emitEHWrapLeave(cur, needEHWrap, wrapTok)
+			cur.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
+		default:
+			tup := cur.AddValue(op, rl.MultiRetStruct, int64(cc), sym, args...)
+			if needEHWrap {
+				tup.AddFlags(lir.FlagNoInline)
+			}
+			if needSig {
+				fn.SetCallSig(tup.ID, calleeSig)
 			}
 			rets := make([]lir.ValueID, len(rl.Results))
 			for ri, rt := range rl.Results {
-				rets[ri] = cur.AddValue(lir.OpSelectN, rt, int64(ri), "", tup).ID
+				rets[ri] = cur.AddValue(lir.OpSelectN, rt, int64(ri), "", tup.ID).ID
 			}
+			e.emitEHWrapLeave(cur, needEHWrap, wrapTok)
 			cur.Set(lir.BlockRet, rets, nil)
 		}
 	}
@@ -621,4 +636,29 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 	}
 	callArgs = append(callArgs, explicitArgs...)
 	emitForwardRet(calleeSig, lir.OpCall, spec.targetSym, callArgs)
+}
+
+func (e *emitter) ehWrapAttr(needEHWrap bool) lir.FuncAttr {
+	if needEHWrap {
+		return lir.AttrWrapper | lir.AttrPreserveFP | lir.AttrNoInline | lir.AttrNoTailCalls
+	}
+	return lir.AttrWrapper
+}
+
+func (e *emitter) emitEHWrapEnter(b *lir.Block, needEHWrap bool) lir.ValueID {
+	if !needEHWrap {
+		return 0
+	}
+	kVal := b.AddValue(lir.OpConstInt, e.i32T, 4, "").ID
+	tv := b.AddValue(lir.OpCall, e.i32T, int64(lir.CCGo), "runtime.ehEnterWrap", kVal)
+	tv.AddFlags(lir.FlagNoUnwind)
+	return tv.ID
+}
+
+func (e *emitter) emitEHWrapLeave(b *lir.Block, needEHWrap bool, tok lir.ValueID) {
+	if !needEHWrap {
+		return
+	}
+	lv := b.AddValue(lir.OpCall, e.voidT, int64(lir.CCGo), "runtime.ehLeaveWrap", tok)
+	lv.AddFlags(lir.FlagNoUnwind)
 }

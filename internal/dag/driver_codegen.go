@@ -2,7 +2,6 @@ package dag
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -27,23 +26,25 @@ import (
 )
 
 type pkgCodegenPlan struct {
-	pkgPath        string
-	preObjKey      [32]byte
-	manifestKey    [32]byte
-	sliceHash      [32]byte
-	pkgCfg         [32]byte
-	goReady        []ArtifactRef
-	goShardPlan    *lir.ShardPlan
-	goShardCount   int
-	goShardKeys    [][32]byte
-	goShardRefs    []ArtifactRef
-	goShardHits    []bool
-	asmManifestKey [32]byte
-	asmHit         bool
-	asmReady       []ArtifactRef
-	asmFiles       []plan9asm.CompiledFile
-	asmKeys        [][32]byte
-	asmRefs        []ArtifactRef
+	pkgPath             string
+	preObjKey           [32]byte
+	manifestKey         [32]byte
+	sliceHash           [32]byte
+	pkgCfg              [32]byte
+	needsRuntimeStartup bool
+	disableOpt          bool
+	goReady             []ArtifactRef
+	goShardPlan         *lir.ShardPlan
+	goShardCount        int
+	goShardKeys         [][32]byte
+	goShardRefs         []ArtifactRef
+	goShardHits         []bool
+	asmManifestKey      [32]byte
+	asmHit              bool
+	asmReady            []ArtifactRef
+	asmFiles            []plan9asm.CompiledFile
+	asmKeys             [][32]byte
+	asmRefs             []ArtifactRef
 }
 
 // lowerPackageToCGU runs Stages 4, 5, and 6 for one package. Shared by both
@@ -67,17 +68,23 @@ func (d *Driver) lowerPackageToCGU(
 		return nil, 0, 0, fmt.Errorf("dag: materialize goir %s: %w", pkgPath, err)
 	}
 	work := gpkg.Derive()
+	pkgGC, gcErr := resolvePkgGCFlags(cfg, prep, pkgPath)
+	if gcErr != nil {
+		return nil, 0, 0, gcErr
+	}
+	pkgOptO0 := cfg.OptLevel == build.OptO0 || pkgGC.DisableOpt
 	var readFn, readRuntimeFn func(string) (goir.Func, bool)
-	if br != nil {
-		readFn = br.read
-		if cfg.OptLevel != build.OptO0 && pkgUsesRuntimeInlineHelpers(prep, pkgPath) {
-			readRuntimeFn = br.readRuntime
+	if br != nil && !pkgGC.DisableInline && !pkgGC.DisableOpt {
+		readFn = wrapCrossPkgBodyReader(cfg, prep, pkgPath, pkgGC, br.read)
+		if !pkgOptO0 && pkgUsesRuntimeInlineHelpers(prep, pkgPath) {
+			readRuntimeFn = wrapRuntimeBodyReader(cfg, prep, pkgGC, br.readRuntime)
 		}
 	}
 	if err := opt.RunOn(work, prep.facts, opt.Options{
 		Target:          prep.spec,
 		ReadBody:        readFn,
 		ReadRuntimeBody: readRuntimeFn,
+		DisableInline:   pkgGC.DisableInline || pkgGC.DisableOpt,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 4 opt %s: %w", pkgPath, err)
 	}
@@ -86,7 +93,7 @@ func (d *Driver) lowerPackageToCGU(
 	}
 	if err := coro.LowerInto(work, prep.facts, coro.Options{
 		Mode:         coroMode,
-		OptimizeSize: cfg.OptLevel == build.OptOz,
+		OptimizeSize: cfg.OptLevel == build.OptOz && !pkgGC.DisableOpt,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 5 coro %s: %w", pkgPath, err)
 	}
@@ -106,9 +113,20 @@ func (d *Driver) lowerPackageToCGU(
 		abiGoVersion = prep.goTC.Version
 	}
 	effDbg := effectiveBuildDebugInfo(prep.spec, cfg, prep.ldSpec, isIR)
+	rtHooksDisabled := false
+	if !pkgOptO0 && !pkgGC.DisableInline && pkgPath != "runtime" && len(cfg.GCFlags) > 0 {
+		var rtErr error
+		rtHooksDisabled, rtErr = resolveRuntimeHooksDisabled(cfg, prep)
+		if rtErr != nil {
+			return nil, midDur, 0, rtErr
+		}
+	}
 	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
+	lowerOpts.SaturatingFloatToInt = pkgGC.SaturatingFloatToInt
+	lowerOpts.DisableInline = pkgGC.DisableInline
+	lowerOpts.DisableOpt = pkgGC.DisableOpt
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
-	lowerOpts.InlineRuntimeHooks = cfg.OptLevel != build.OptO0 && pkgPath != "runtime"
+	lowerOpts.InlineRuntimeHooks = !pkgOptO0 && !pkgGC.DisableInline && !rtHooksDisabled && pkgPath != "runtime"
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||
 		coroMode != coro.ModeStackless ||
 		(cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground)
@@ -271,16 +289,16 @@ func (d *Driver) buildReachableCodegenActions(
 				}
 				pl := &plans[idx]
 				pl.pkgPath = pPath
-				pl.pkgCfg = StringOverridesConfig(baseCodegenCfg, prep.pkgOverrides[pPath])
-				if cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground && !prep.facts.IsSharedStdPkg(pPath) {
-					pl.pkgCfg = sha256.Sum256(append(pl.pkgCfg[:], 'B'))
+				pkgGC, gcErr := resolvePkgGCFlags(cfg, prep, pPath)
+				if gcErr != nil {
+					return gcErr
 				}
-				if pPath == prep.entryPkgPath {
-					pl.pkgCfg = StartupConfig(pl.pkgCfg, prep.facts.ProgramCaps().RuntimeInitFlags)
+				pl.disableOpt = pkgGC.DisableOpt
+				pkgCfg, scErr := computePkgCodegenConfig(baseCodegenCfg, cfg, prep, diskCache, pPath)
+				if scErr != nil {
+					return scErr
 				}
-				if cfg.OptLevel != build.OptO0 && pkgUsesRuntimeInlineHelpers(prep, pPath) {
-					pl.pkgCfg = runtimeInlineConfig(pl.pkgCfg, prep.l2ByPkg["runtime"].l2Key)
-				}
+				pl.pkgCfg = pkgCfg
 				pl.sliceHash = prep.facts.SliceHash(pPath)
 				pkgShardOpts := d.shardOpts
 				if pPath == prep.entryPkgPath && pkgShardOpts == (lir.ShardOptions{}) {
@@ -307,9 +325,15 @@ func (d *Driver) buildReachableCodegenActions(
 				if ref, hit := getCachedObjectRef(diskCache, pl.preObjKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
 					pl.goReady = []ArtifactRef{ref}
+					if pPath != "runtime" {
+						pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
+					}
 				} else if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, pl.manifestKey, false, needPCLN); hit {
 					counters.cacheHitCnt.Add(int64(len(refs)))
 					pl.goReady = refs
+					if pPath != "runtime" {
+						pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
+					}
 				} else {
 					releaseMid, aerr := midSem.Acquire(runCtx, estBytes)
 					if aerr != nil {
@@ -335,6 +359,10 @@ func (d *Driver) buildReachableCodegenActions(
 						maybeReclaimGiantPkgMemory(estBytes)
 					}
 
+					if pPath != "runtime" {
+						pl.needsRuntimeStartup = cguRequiresRuntimeStartup(cgu)
+						saveCGURuntimeReq(diskCache, pl.preObjKey, pl.needsRuntimeStartup)
+					}
 					err = d.planPackageShards(cgu, pkgShardOpts, pl, diskCache, needPCLN, counters)
 					cgu = nil
 					releaseMid()
@@ -416,7 +444,11 @@ func (d *Driver) buildReachableCodegenActions(
 					tasks = append(tasks, weightedCodegenTask{weight: weight, run: fn})
 				}
 
-				d.appendLazyShardCodegenTasks(pl, diskCache, codegenSem, backendOpts, cgTID, counters, trace, addTask)
+				pkgBackendOpts := backendOpts
+				if pl.disableOpt {
+					pkgBackendOpts.OptLevel = backend.OptO0
+				}
+				d.appendLazyShardCodegenTasks(pl, diskCache, codegenSem, pkgBackendOpts, cgTID, counters, trace, addTask)
 
 				if !pl.asmHit && len(pl.asmFiles) > 0 {
 					for ai, af := range pl.asmFiles {
@@ -536,6 +568,9 @@ func (d *Driver) compileReachableCGUs(
 	pkgRefs := make(map[string][]ArtifactRef, len(plans))
 	for i := range plans {
 		pl := &plans[i]
+		if pl.needsRuntimeStartup {
+			prep.cguRequiresRuntime = true
+		}
 		l2 := prep.l2ByPkg[pl.pkgPath]
 
 		var objs []ArtifactRef
@@ -569,35 +604,6 @@ type bodyReader struct {
 	firstErr    error
 	read        func(sym string) (goir.Func, bool)
 	readRuntime func(sym string) (goir.Func, bool)
-}
-
-func pkgUsesRuntimeInlineHelpers(prep *preparedBuild, pkgPath string) bool {
-	if prep == nil || pkgPath == "" || pkgPath == "runtime" || prep.l2ByPkg["runtime"] == nil {
-		return false
-	}
-	switch pkgPath {
-	case "sync", "sync/atomic", "reflect", "internal/abi", "crypto/subtle", "internal/runtime/sys":
-		return true
-	}
-	if node := prep.nodeByPkg[pkgPath]; node != nil {
-		for _, imp := range node.Imports {
-			switch imp {
-			case "runtime", "internal/abi", "internal/runtime/sys":
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func runtimeInlineConfig(config [32]byte, rtL2Key [32]byte) [32]byte {
-	h := sha256.New()
-	h.Write([]byte("llgo-rt-inline-v1\x00"))
-	h.Write(config[:])
-	h.Write(rtL2Key[:])
-	var out [32]byte
-	h.Sum(out[:0])
-	return out
 }
 
 func (b *bodyReader) err() error {

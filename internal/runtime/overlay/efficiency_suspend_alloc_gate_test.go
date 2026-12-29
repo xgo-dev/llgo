@@ -132,6 +132,11 @@ func measureEffFunc(cp *effCompiledPkg, sym string) effFuncMetrics {
 	resSym := sym + coro.ResumeSymSuffix
 	entryGoFn, resGoFn := cp.coroPkg.Func(sym), cp.coroPkg.Func(resSym)
 	entryLIRFn, resLIRFn := cp.cgu.Func(sym), cp.cgu.Func(resSym)
+	if !resGoFn.Valid() && resLIRFn == nil {
+		sbSym := sym + coro.SingleBodyResumeSymSuffix
+		resGoFn = cp.coroPkg.Func(sbSym)
+		resLIRFn = cp.cgu.Func(sbSym)
+	}
 
 	m.exists = entryGoFn.Valid() && entryLIRFn != nil
 	m.hasResumeFunc = resGoFn.Valid() || resLIRFn != nil

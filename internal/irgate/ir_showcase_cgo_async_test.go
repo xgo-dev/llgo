@@ -498,7 +498,7 @@ func runCGoCInteropShowcase(t *testing.T, env *showcaseEnv) {
 	add("cgo_cinterop:cgo_allowlisted_abs_zero_overhead",
 		absNoCB != nil && slices.Contains(absNoCB.calls, "abs") &&
 			!absNoCB.hasExitSys && !strings.Contains(absNoCB.raw, "$cfence") &&
-			modA.funcs["main.ShowcaseCGoAllowlistedAbs$resume"] == nil,
+			hasNoResume(modA, "main.ShowcaseCGoAllowlistedAbs"),
 		"C.abs must lower to a bare call @abs nounwind")
 
 	// 2. Ordinary blocking C.c_add in a 0-callback program emits ZERO $cfence / ZERO __llgo_cfence_safe_token.
@@ -537,7 +537,7 @@ func runCGoCInteropShowcase(t *testing.T, env *showcaseEnv) {
 		add("cgo_cinterop:linkmethod_nonblock_"+strings.ReplaceAll(fnName, "*", "ptr_"),
 			fn != nil && slices.Contains(fn.calls, "c_obj_add") &&
 				!fn.hasExitSys && !strings.Contains(fn.raw, "$cfence") &&
-				modA.funcs[fnName+"$resume"] == nil,
+				hasNoResume(modA, fnName),
 			fmt.Sprintf("%s must lower to bare @c_obj_add with 0 exitsyscall / 0 $cfence", fnName))
 	}
 
@@ -621,8 +621,8 @@ func runAsyncColoringShowcase(t *testing.T, env *showcaseEnv) {
 		{modA, "main.AsyncMethodVal", "main.AsyncMethodVal$resume"},
 		{modA, "main.AsyncMethodExpr", "main.AsyncMethodExpr$resume"},
 		{modA, "main.AsyncIfaceDynamic", "main.AsyncIfaceDynamic$resume"},
-		{modB, "main.AsyncReflectCall", "main.AsyncReflectCall$resume"},
-		{modB, "main.AsyncReflectMethodByName", "main.AsyncReflectMethodByName$resume"},
+		{modB, "main.AsyncReflectCall", "main.AsyncReflectCall$sb$resume"},
+		{modB, "main.AsyncReflectMethodByName", "main.AsyncReflectMethodByName$sb$resume"},
 		{modB, "main.AsyncReflectMakeFunc", "main.AsyncReflectMakeFunc$resume"},
 		{modA, "async_callback_reentry$go", "async_callback_reentry$resume"},
 	}
@@ -666,7 +666,7 @@ func runAsyncColoringShowcase(t *testing.T, env *showcaseEnv) {
 	for _, tc := range pureControls {
 		fn := tc.mod.funcs[tc.name]
 		add("async_coloring:pure_zero_coro_and_cfence_"+tc.name,
-			fn != nil && tc.mod.funcs[tc.name+"$resume"] == nil &&
+			fn != nil && tc.mod.funcs[tc.name+"$resume"] == nil && tc.mod.funcs[tc.name+"$sb$resume"] == nil &&
 				!strings.Contains(fn.raw, "coroPoolAlloc") &&
 				!strings.Contains(fn.raw, "coroAllocFrame") &&
 				!strings.Contains(fn.raw, "$cfence"),
@@ -679,6 +679,7 @@ func runAsyncColoringShowcase(t *testing.T, env *showcaseEnv) {
 	pureIndUnrel := modB.funcs["main.PureIndirectUnrelatedSig"]
 	add("async_coloring:makefunc_scoped_pure_indirect_unrelated_sig",
 		pureIndUnrel != nil && modB.funcs["main.PureIndirectUnrelatedSig$resume"] == nil &&
+			modB.funcs["main.PureIndirectUnrelatedSig$sb$resume"] == nil &&
 			!slices.Contains(pureIndUnrel.calls, "main.strLenA") &&
 			!slices.Contains(pureIndUnrel.calls, "main.strLenB") &&
 			!strings.Contains(pureIndUnrel.raw, "coroPoolAlloc") &&
@@ -689,6 +690,7 @@ func runAsyncColoringShowcase(t *testing.T, env *showcaseEnv) {
 	pureIfaceUnrel := modB.funcs["main.PureIfaceUnrelatedSig"]
 	add("async_coloring:makefunc_scoped_pure_iface_unrelated_sig",
 		pureIfaceUnrel != nil && modB.funcs["main.PureIfaceUnrelatedSig$resume"] == nil &&
+			modB.funcs["main.PureIfaceUnrelatedSig$sb$resume"] == nil &&
 			!slices.Contains(pureIfaceUnrel.calls, "(*main.pureStrImplA).Measure") &&
 			!slices.Contains(pureIfaceUnrel.calls, "(*main.pureStrImplB).Measure") &&
 			!slices.Contains(pureIfaceUnrel.calls, "(*main.pureStrImplC).Measure") &&
@@ -724,10 +726,10 @@ func runAsyncColoringShowcase(t *testing.T, env *showcaseEnv) {
 	}) +
 		"; --- reflect.Value.Call / reflect.Value.MethodByName.Call / reflect.MakeFunc ---\n\n" +
 		normalizeFuncBodyIR(modB.funcs["main.AsyncReflectCall"].raw) + "\n\n" +
-		normalizeFuncBodyIR(modB.funcs["main.AsyncReflectCall$resume"].raw) + "\n\n" +
+		normalizeFuncBodyIR(modB.funcs["main.AsyncReflectCall$sb$resume"].raw) + "\n\n" +
 		normalizeFuncBodyIR(modB.funcs["main.PureReflectCall"].raw) + "\n\n" +
 		normalizeFuncBodyIR(modB.funcs["main.AsyncReflectMethodByName"].raw) + "\n\n" +
-		normalizeFuncBodyIR(modB.funcs["main.AsyncReflectMethodByName$resume"].raw) + "\n\n" +
+		normalizeFuncBodyIR(modB.funcs["main.AsyncReflectMethodByName$sb$resume"].raw) + "\n\n" +
 		normalizeFuncBodyIR(modB.funcs["main.PureReflectMethodByName"].raw) + "\n\n" +
 		normalizeFuncBodyIR(modB.funcs["main.AsyncReflectMakeFunc"].raw) + "\n\n" +
 		normalizeFuncBodyIR(modB.funcs["main.AsyncReflectMakeFunc$resume"].raw) + "\n\n" +

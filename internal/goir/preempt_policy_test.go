@@ -162,7 +162,7 @@ func normalLoop(n int) int {
 		{"example.com/p.noWBRecLoop", true, true, true, false},
 		{"example.com/p.yesWBRecLoop", false, false, false, true},
 		{"example.com/p.sysStackLoop", true, false, false, false},
-		{"example.com/p.detachedNoWBLoop", false, false, false, false},
+		{"example.com/p.detachedNoWBLoop", true, true, false, false},
 		{"example.com/p.normalLoop", false, false, false, false},
 	} {
 		fn := pkg.Func(tc.sym)

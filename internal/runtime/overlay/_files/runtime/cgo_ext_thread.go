@@ -4,10 +4,8 @@ package runtime
 
 import "unsafe"
 
-// External C thread attachment, pooled M recycling, nested callback reentry
-// stacks, STW safepoint coordination, and outermost uncaught-panic containment.
-// Globals prefixed `gcExt` are unmanaged osAllocPages metadata; live callback
-// frames and active external goroutine roots are scanned by gcScanExtThreadRoots.
+// External C thread attachment, pooled M recycling, callback reentry stacks,
+// STW coordination, and panic containment (gcExt* globals are unmanaged).
 
 const cbFrameInlineCap = 16
 
@@ -21,6 +19,7 @@ type cbSavedFrame struct {
 	closureCtx  unsafe.Pointer
 	activePanic unsafe.Pointer
 	ehSlot      unsafe.Pointer
+	ehWrapFence uint64
 	unwindRoot  unsafe.Pointer
 }
 
@@ -34,10 +33,8 @@ type rtCBStack struct {
 	heapNode bool
 }
 
-// gcExtThreadNode bundles an external OS thread's unmanaged mState, dedicated
-// non-suspendable g, and inline callback reentry stack into a single page-aligned
-// unmanaged allocation that is recycled across short-lived C threads via
-// pthread_key_create (Darwin/Linux) or FlsAlloc (Windows amd64).
+// gcExtThreadNode bundles an external thread's unmanaged mState, extG, and
+// callback stack into one page-aligned allocation recycled via pthread/FLS dtor.
 type gcExtThreadNode struct {
 	m        mState
 	extG     g
@@ -453,6 +450,7 @@ func cgocallbackEnter(expectInC int32) int32 {
 		closureCtx:  gTLS.closureCtx,
 		activePanic: prevPanic,
 		ehSlot:      prevSlot,
+		ehWrapFence: ehWrapSaveFence(mp),
 		unwindRoot:  savedUnwindRoot,
 	})
 	gTLS.suspFrame = nil
@@ -503,6 +501,7 @@ func cgocallbackExit(saved int32) {
 		gTLS.curG = frame.curG
 		gTLS.closureCtx = frame.closureCtx
 		mp.cbUnwindRoot = frame.unwindRoot
+		ehWrapRestoreFence(mp, frame.ehWrapFence)
 		ehRestore(frame.activePanic, frame.ehSlot)
 	} else if mp.tls == nil {
 		// Called during external thread teardown after mp.tls was detached.
@@ -541,6 +540,7 @@ func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 		gTLS.curG = frame.curG
 		gTLS.closureCtx = frame.closureCtx
 		savedUnwindRoot = frame.unwindRoot
+		ehWrapRestoreFence(mp, frame.ehWrapFence)
 		ehRestore(frame.activePanic, frame.ehSlot)
 	}
 	mp.activeLoop = activeLoop
@@ -619,6 +619,7 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	rtLockedWorkerLeave(&node.extG)
 	gcExtDrainMCaches(mp)
 	cbStackReset(&node.cbStack)
+	ehWrapRelease(mp)
 	node.extG.status = gIdle
 	node.extG.gcFrame = nil
 	rtResetGInlineFields(&node.extG)

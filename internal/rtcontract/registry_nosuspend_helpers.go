@@ -12,6 +12,7 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicAuditedNoUnwind, Inline: InlineNever},
 		"runtime.gorecover",
+		"runtime.gorecoverDefer",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Alloc: AllocMay, Safepoint: SafepointMay, Panic: PanicAuditedNoUnwind, MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
@@ -293,7 +294,23 @@ func init() {
 		"runtime.winAcquireContext",
 		"runtime.winFutexBucketFor",
 		"runtime.winInitEH",
+		"runtime.bmSelectCaseReady",
+		"runtime.winProfCaptureCallerPC",
+		"runtime.winProfClassifyJumpTarget",
 		"runtime.winProfCodePtr",
+		"runtime.winProfCtxIntReg",
+		"runtime.winProfLookupFn",
+		"runtime.winProfNonLeafSamplePC",
+		"runtime.winProfReadBytes",
+		"runtime.winProfReadLE32",
+		"runtime.winProfReadUintptr",
+		"runtime.winProfTestFaultRecoveryArch",
+		"runtime.winProfUnwindCodeSlots",
+		"runtime.winProfUnwindContext",
+		"runtime.winProfValidateEpilog",
+		"runtime.winProfValidateRange",
+		"runtime.winProfValidateUnwindFrame",
+		"runtime.winProfWalkFrames",
 		"runtime.winRegisterThreadHandle",
 		"runtime.winReleaseContext",
 		"runtime.wyHash",
@@ -332,6 +349,7 @@ func init() {
 		"runtime.cframeZeroPayloadSlow",
 		"runtime.chanCopyElemSlow",
 		"runtime.ehWinCallerEstablisher",
+		"runtime.ehWinCallerEstablishers2",
 		"runtime.gcFindNewMarkSpan",
 		"runtime.gcMProfSize",
 		"runtime.rtCurrentPTimersSlow",
@@ -345,6 +363,23 @@ func init() {
 		"runtime.rtPCLNAnchor",
 	)
 	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Boundary: BoundaryNoSplit},
+		"runtime.ehWrapRelease",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Inline: InlineNever, Boundary: BoundaryNoSplit},
+		"runtime.ehWrapGrow",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemNoWB, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
+		"runtime.ehEnterWrap",
+		"runtime.ehEnterWrapWithCaller",
+	)
+	registerRuntimeGroup(
+		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
+		"runtime.ehWrapPushFP",
+	)
+	registerRuntimeGroup(
 		ContractProfile{MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier},
 		"runtime.initInlineYieldLeaf",
 		"runtime.leafYieldResume",
@@ -352,6 +387,23 @@ func init() {
 	registerRuntimeGroup(
 		ContractProfile{MemEffect: MemNoWB, Boundary: BoundaryNoSplit | BoundaryNoWriteBarrier | BoundaryNoWriteBarrierRec},
 		"runtime.darwinSyscallRawNWithM",
+		"runtime.ehDwarfFPReg",
+		"runtime.ehFilterSingleBodyPCs",
+		"runtime.ehIsMarkedCoroRecoverWrap",
+		"runtime.ehIsMarkedDeferUnwind",
+		"runtime.ehIsMarkedSingleBody",
+		"runtime.ehIsMarkedTransparent",
+		"runtime.ehLeaveWrap",
+		"runtime.ehWrapBinarySearch",
+		"runtime.ehWrapCursorKind",
+		"runtime.ehWrapCursorKindDesc",
+		"runtime.ehWrapEntryAt",
+		"runtime.ehWrapLookupKind",
+		"runtime.ehWrapMaxFP",
+		"runtime.ehWrapPruneBelow",
+		"runtime.ehWrapReset",
+		"runtime.ehWrapRestoreFence",
+		"runtime.ehWrapSaveFence",
 		"runtime.ehBufAppendBytes",
 		"runtime.ehBufAppendCStr",
 		"runtime.ehBufEquals",

@@ -234,21 +234,25 @@ func rtGoreadyCoroSingleM(gp *g, next bool) {
 	}
 }
 
-// rtCoroRunInitial invokes c.fn(c) inside a DWARF/SEH catch boundary so
-// runtime.Goexit() inside the producer runs iter.Pull's defer (recording
-// goexitPanicValue) and terminates only c.gp without corrupting caller TLS.
+// rtCoroRunInitial runs an iter.Pull producer entry function directly inside an
+// independent EH catch boundary (zero intermediate bridge frame at -O0/-O2) so
+// producer runtime.Goexit() terminates only c.gp and Callers/Caller stops
+// exactly at rtCoroRunInitialPC under every optimization and symbol mode.
 //
 //go:noinline
 //go:nosplit
 //go:nowritebarrier
 func rtCoroRunInitial(c *coro) {
 	defer ehCatchGoexit()
-	rtCallCoroFn(c.fn, c)
+	if fn := c.fn; fn != nil {
+		fn(c)
+	}
 }
 
-// rtCoroRunResume resumes c.gp.rootFrame inside a DWARF/SEH catch boundary so
-// runtime.Goexit() raised after blocking inside a producer terminates only c.gp
-// and returns cleanly via mp.scratchResumeStatus.
+// rtCoroRunResume resumes a yielded iter.Pull producer root frame directly
+// inside an independent EH catch boundary (zero rtCallResume bridge frame at
+// -O0/-O2). Uses mp.scratchResumeStatus instead of a return value so defer does
+// not heap-allocate an unrooted return cell inside //go:nosplit.
 //
 //go:noinline
 //go:nosplit
@@ -257,13 +261,19 @@ func rtCoroRunResume(mp *mState, t *tlsState, gp *g) {
 	mp.scratchResumeStatus = coroDone
 	mp.scratchResumeIsRoot = true
 	defer ehCatchGoexit()
-	hdr := (*coroFrameHeader)(gp.rootFrame)
-	mp.scratchResumeStatus = rtCallResume(hdr.resume, unsafe.Pointer(t), gp.rootFrame, nil)
+	root := gp.rootFrame
+	hdr := (*coroFrameHeader)(root)
+	if hdr.resume == 0 {
+		return
+	}
+	fvp := unsafe.Pointer(&hdr.resume)
+	f := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32)(unsafe.Pointer(&fvp))
+	mp.scratchResumeStatus = f(unsafe.Pointer(t), root, nil)
 }
 
 // rtCoroStepOnce switches TLS and EH isolation onto c.gp, advances the
 // coroutine for one step, and restores the caller's TLS, shadow-stack anchor,
-// and active panic state cleanly.
+// EH wrapper fence, and active panic state cleanly.
 //
 //go:nosplit
 func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
@@ -277,6 +287,10 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 	prevClosureCtx := t.closureCtx
 	prevActive := mp.activeLoop
 	prevEHPanic, prevEHSlot := ehSaveAndClear()
+	prevWrapFence := ehWrapSaveFence(mp)
+	prevStatus, prevIsRoot := mp.scratchResumeStatus, mp.scratchResumeIsRoot
+	prevDirectNoRet, prevPendingEx := mp.scratchDirectNoRetFrame, mp.pendingUnwindEx
+	mp.pendingUnwindEx = nil
 	var prevSavedGC *shadowFrame
 	if prevG != nil {
 		// Anchor the suspended caller's live shadow stack on prevG.gcFrame so
@@ -315,6 +329,9 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 			doneGP.status = gDead
 		} else {
 			gp.rootFrame = susp
+			if cframeHasHeader() {
+				cframeSetParent(susp, nil)
+			}
 			gp.gcFrame = t.gcFrame
 			gp.status = gWaiting
 			if c.switched {
@@ -327,13 +344,8 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 			}
 		}
 	} else if gp.rootFrame != nil {
-		prevStatus, prevIsRoot := mp.scratchResumeStatus, mp.scratchResumeIsRoot
-		prevDirectNoRet, prevPendingEx := mp.scratchDirectNoRetFrame, mp.pendingUnwindEx
-		mp.pendingUnwindEx = nil
 		rtCoroRunResume(mp, t, gp)
 		status := mp.scratchResumeStatus
-		mp.scratchResumeStatus, mp.scratchResumeIsRoot = prevStatus, prevIsRoot
-		mp.scratchDirectNoRetFrame, mp.pendingUnwindEx = prevDirectNoRet, prevPendingEx
 		susp := t.suspFrame
 		t.suspFrame = nil
 		if gp.hasFlag(gFlagGoexitForceKill) || (status == coroDone && susp == nil) {
@@ -350,6 +362,9 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 			if status == coroDone && susp != nil {
 				oldRoot := gp.rootFrame
 				gp.rootFrame = susp
+				if cframeHasHeader() {
+					cframeSetParent(susp, nil)
+				}
 				rtFreeCoroChain(oldRoot)
 			}
 			gp.gcFrame = t.gcFrame
@@ -371,6 +386,8 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 	}
 
 	gp.m = nil
+	mp.scratchResumeStatus, mp.scratchResumeIsRoot = prevStatus, prevIsRoot
+	mp.scratchDirectNoRetFrame, mp.pendingUnwindEx = prevDirectNoRet, prevPendingEx
 	mp.activeLoop = prevActive
 	if prevG != nil {
 		(*g)(prevG).gcFrame = prevSavedGC
@@ -379,6 +396,7 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 	t.gcFrame = prevGC
 	t.suspFrame = prevSusp
 	t.closureCtx = prevClosureCtx
+	ehWrapRestoreFence(mp, prevWrapFence)
 	ehRestore(prevEHPanic, prevEHSlot)
 	if doneGP != nil {
 		// rtCoroCheckLock already verified mp.lockedThread == c.lockThread (net

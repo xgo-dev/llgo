@@ -227,6 +227,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 		"_Unwind_ForcedUnwind":            true,
 		"_Unwind_Backtrace":               true,
 		"_Unwind_GetLanguageSpecificData": true,
+		"_Unwind_GetGR":                   true,
 		"_Unwind_GetIP":                   true,
 		"_Unwind_GetRegionStart":          true,
 		"_Unwind_SetGR":                   true,
@@ -345,6 +346,14 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 									d.LinkTarget == "__multi3" {
 									// Pure-Go weak compiler-rt definition for LLVM 128-bit mul lowering on Wasm (zero libc).
 									continue
+								}
+								if pkgPath == "runtime" && tc.goos == "windows" &&
+									sf.Name == "pprof_fault_windows.go" &&
+									d.LinkTarget == "llgo_cpu_profile_test_fault_recovery" {
+									if fn, ok := d.Target.(*ast.FuncDecl); ok && fn.Body != nil {
+										// Pure-Go runtime export for test/std/runtime/pprof fault-recovery test (zero CRT).
+										continue
+									}
 								}
 								if !tc.allowLibSysC {
 									t.Fatalf("%s/%s on %s/%s must not use C.%s (zero-libc policy)", pkgPath, sf.Name, tc.goos, tc.goarch, d.LinkTarget)

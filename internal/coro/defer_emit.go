@@ -114,7 +114,7 @@ func buildDeferUnwindFunc(
 	symUnwind := h.internSym(unwindSym)
 
 	ufb := work.NewFuncBuilder(unwindSym, sigTID)
-	ufb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline)
+	ufb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline | goir.PolicyWrapper)
 	b0 := ufb.AddBlock()
 	curMem := ufb.InitMem()
 	stParam := ufb.Param(0)

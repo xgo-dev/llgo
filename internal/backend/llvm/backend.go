@@ -491,16 +491,11 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 		out.Object = obj
 		out.PCLN = pclnUnit
 		if opts.EmitBitcode {
-			_, bc, err := b.compileWithClang(irText, rt, backend.Options{
-				Target:      opts.Target,
-				OptLevel:    opts.OptLevel,
-				EmitBitcode: true,
-				DebugInfo:   opts.DebugInfo,
-				Race:        opts.Race,
-				ASan:        opts.ASan,
-				MSan:        opts.MSan,
-				LLVMPGO:     opts.LLVMPGO,
-			})
+			bcOpts := opts
+			bcOpts.EmitObject = false
+			bcOpts.EmitBitcode = true
+			bcOpts.EmitIR = false
+			_, bc, err := b.compileWithClang(irText, rt, bcOpts)
 			if err != nil {
 				return nil, err
 			}
@@ -511,31 +506,22 @@ func (b *Backend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*backend.Compi
 		if err != nil {
 			return nil, err
 		}
-		obj, _, err := b.compileWithClang(objIR, rt, backend.Options{
-			Target:     opts.Target,
-			OptLevel:   opts.OptLevel,
-			EmitObject: true,
-			DebugInfo:  false,
-			Race:       opts.Race,
-			ASan:       opts.ASan,
-			MSan:       opts.MSan,
-			LLVMPGO:    opts.LLVMPGO,
-		})
+		objOpts := opts
+		objOpts.EmitObject = true
+		objOpts.EmitBitcode = false
+		objOpts.EmitIR = false
+		objOpts.DebugInfo = false
+		obj, _, err := b.compileWithClang(objIR, rt, objOpts)
 		if err != nil {
 			return nil, err
 		}
 		out.Object = obj
 		if opts.EmitBitcode {
-			_, bc, err := b.compileWithClang(irText, rt, backend.Options{
-				Target:      opts.Target,
-				OptLevel:    opts.OptLevel,
-				EmitBitcode: true,
-				DebugInfo:   opts.DebugInfo,
-				Race:        opts.Race,
-				ASan:        opts.ASan,
-				MSan:        opts.MSan,
-				LLVMPGO:     opts.LLVMPGO,
-			})
+			bcOpts := opts
+			bcOpts.EmitObject = false
+			bcOpts.EmitBitcode = true
+			bcOpts.EmitIR = false
+			_, bc, err := b.compileWithClang(irText, rt, bcOpts)
 			if err != nil {
 				return nil, err
 			}
@@ -570,6 +556,9 @@ func (b *Backend) CompileIR(irText string, opts backend.Options) (*backend.Compi
 	rt, err := resolveTarget(opts.Target, addrSize)
 	if err != nil {
 		return nil, err
+	}
+	if opts.AsyncUnwind {
+		irText = applyAsyncUnwindToIR(irText, rt)
 	}
 
 	out := &backend.CompileOutput{}

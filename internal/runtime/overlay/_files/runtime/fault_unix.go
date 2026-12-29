@@ -57,6 +57,8 @@ func ehRaiseFaultVal(ef efaceWord) {
 	ehPrintUncaughtAndExit(ex)
 }
 
+var rtFaultNoTailGuard uint32
+
 // rtPanicFault is the ucontext redirection target for synchronous SIGSEGV and
 // SIGBUS faults when the current goroutine has panicOnFault enabled.
 //
@@ -67,6 +69,7 @@ func rtPanicFault(addr uintptr) {
 		addr: addr,
 	}
 	ehRaiseFaultVal(*(*efaceWord)(unsafe.Pointer(&e)))
+	rtAtomicStoreRelaxed32(&rtFaultNoTailGuard, 1)
 }
 
 //go:nosplit
@@ -90,60 +93,6 @@ func rtFaultCurrentGPanicOnFault() bool {
 	return rtPanicOnFault
 }
 
-// rtArm64IsLeafFrame reports whether faultPC is executing inside a shrink-wrapped
-// arm64 leaf function that has not pushed (x29, x30) onto the stack.
-// Bounds fp strictly against sp (matching pprof_sampling_unix.go) and prefers
-// the lock-free .llgo_pcln entry address before touching caller lr-4 so bogus
-// registers cannot fault recursively inside the signal handler.
-//
-//go:nosplit
-func rtArm64IsLeafFrame(faultPC, lr, fp, sp uintptr) bool {
-	if faultPC < ehMinValidAddr || (faultPC&3) != 0 {
-		return false
-	}
-	if sp != 0 && fp >= sp && fp-sp < ehMaxLeafFPDelta && (fp&7) == 0 {
-		if *(*uintptr)(unsafe.Pointer(fp + 8)) == lr {
-			return false
-		}
-	}
-	target := rtPCLNEntryAddrNoAlloc(faultPC)
-	if target == 0 {
-		if lr < ehMinValidAddr || (lr&3) != 0 {
-			return false
-		}
-		var dist uintptr
-		if lr >= faultPC {
-			dist = lr - faultPC
-		} else {
-			dist = faultPC - lr
-		}
-		if dist >= ehMaxArm64BLDist {
-			return false
-		}
-		callInsn := *(*uint32)(unsafe.Pointer(lr - 4))
-		if (callInsn & 0xfc000000) != 0x94000000 {
-			return false
-		}
-		imm26 := int32(callInsn & 0x03ffffff)
-		if (imm26 & 0x02000000) != 0 {
-			imm26 |= ^int32(0x03ffffff)
-		}
-		target = uintptr(int64(lr-4) + int64(imm26)*4)
-	}
-	if target < ehMinValidAddr || target > faultPC || faultPC-target >= ehMaxLeafFuncScanBytes {
-		return false
-	}
-	// Scan instructions between function entry and faultPC for any 64-bit
-	// `stp x29, x30, [sp, ...]` frame prologue store.
-	for pc := target; pc < faultPC; pc += 4 {
-		w := *(*uint32)(unsafe.Pointer(pc))
-		if (w & 0xff407fff) == 0xa9007bfd {
-			return false
-		}
-	}
-	return true
-}
-
 // --- Direct-defer recover() frame depth enforcement ---
 
 const (
@@ -151,7 +100,6 @@ const (
 	ehMinValidAddr         = uintptr(4096)      // Reject low/null page pointers before dereferencing
 	ehMaxLeafFPDelta       = uintptr(512 << 10) // 512 KiB max SP->FP delta for leaf check (matches pprof_sampling_unix)
 	ehMaxLeafFuncScanBytes = uintptr(4096)      // Max arm64 leaf function prologue scan distance
-	ehMaxArm64BLDist       = uintptr(64 << 20)  // Conservative text-segment distance for direct arm64 `bl` caller
 	ehMaxFPDelta           = uintptr(16 << 20)  // 16 MiB max stack frame walk span (supports large stack frames)
 	ehMaxGorecoverCodeSize = uintptr(256)       // Upper bound on runtime.gorecover wrapper code size
 	ehMaxSymCStrLen        = 512                // Cap for C-string symbol scans from dladdr
@@ -163,8 +111,11 @@ type ehRecoverFrame struct {
 }
 
 //go:nosplit
-func ehGorecoverCodePtr() uintptr {
+func ehGorecoverCodePtr(fromDeferThunk bool) uintptr {
 	fn := gorecover
+	if fromDeferThunk {
+		fn = gorecoverDefer
+	}
 	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
 	if fv == nil {
 		return 0
@@ -259,9 +210,11 @@ func ehIsDeferThunkName(p *byte, n int) bool {
 
 //go:nosplit
 func ehStripResumeSuffix(p *byte, n int) int {
-	const resumeSuffix = "$resume"
-	if ehCStrHasSuffix(p, n, resumeSuffix) {
-		return n - len(resumeSuffix)
+	if ehCStrHasSuffix(p, n, "$sb$resume") {
+		return n - 10
+	}
+	if ehCStrHasSuffix(p, n, "$resume") {
+		return n - 7
 	}
 	return n
 }
@@ -298,9 +251,7 @@ func ehIsMethodValueThunkName(p *byte, n int) bool {
 	return true
 }
 
-// ehIsDeferChainWrapName reports whether a symbol is a range-over-func defer
-// chain argument wrapper (`$dwrap<digits>` or `$dwrap_<typeIDs>`, optionally
-// followed by `$resume`).
+// ehIsDeferChainWrapName reports range-over-func defer chain wrappers (`$dwrap*`).
 //
 //go:nosplit
 func ehIsDeferChainWrapName(p *byte, n int) bool {
@@ -321,7 +272,7 @@ func ehIsDeferChainWrapName(p *byte, n int) bool {
 		}
 		break
 	}
-	if i == n-1 || i+1 < len(marker) {
+	if i+1 < len(marker) {
 		return false
 	}
 	start := i + 1 - len(marker)
@@ -337,29 +288,9 @@ func ehIsDeferChainWrapName(p *byte, n int) bool {
 func ehIsCoroDeferUnwindName(p *byte, n int) bool {
 	return ehCStrHasSuffix(p, n, "$deferUnwind") ||
 		ehCStrHasSuffix(p, n, "$resumeUnwind") ||
+		ehCStrHasSuffix(p, n, "$deferUnwind$resume") ||
 		ehCStrHasSuffix(p, n, ".$deferChain") ||
 		ehCStrHasSuffix(p, n, ".$deferChain$resume")
-}
-
-//go:nosplit
-func ehIsReflectWrapperName(p *byte, n int) bool {
-	return ehCStrEquals(p, n, "reflect.callReflect") ||
-		ehCStrEquals(p, n, "reflect.callReflect$resume") ||
-		ehCStrEquals(p, n, "reflect.makeFuncStub") ||
-		ehCStrEquals(p, n, "reflect.methodValueCall") ||
-		ehCStrEquals(p, n, "reflect.callMethod") ||
-		ehCStrEquals(p, n, "reflect.callMethod$resume") ||
-		ehCStrEquals(p, n, "reflect.Value.call") ||
-		ehCStrEquals(p, n, "reflect.Value.call$resume") ||
-		ehCStrEquals(p, n, "(reflect.Value).call") ||
-		ehCStrEquals(p, n, "(reflect.Value).call$resume") ||
-		ehCStrEquals(p, n, "runtime.reflectcall") ||
-		ehCStrEquals(p, n, "runtime.reflectcall$resume") ||
-		ehCStrEquals(p, n, "runtime.rtReflectCallDispatch") ||
-		ehCStrEquals(p, n, "runtime.rtReflectCallDispatch$resume") ||
-		ehCStrEquals(p, n, "runtime.rtReflectMakeFuncCall") ||
-		ehCStrEquals(p, n, "runtime.rtReflectMakeFuncResume") ||
-		ehCStrEquals(p, n, "runtime.rtCallRawFn4")
 }
 
 // ehRttiThunkMatchesCallee checks whether wName (`rtti.thunk.<target>`) wraps
@@ -498,40 +429,14 @@ func ehIsTransparentWrapper(wName *byte, wn int, cName *byte, cn int) bool {
 		// exclusive callers of runtime.rtReflectMakeFuncCall.
 		return ehCStrEquals(cName, cn, "runtime.rtReflectMakeFuncCall")
 	}
-	if ehIsCoroDeferUnwindName(wName, wn) ||
-		ehIsDeferThunkName(wName, wn) ||
-		ehIsDeferChainWrapName(wName, wn) ||
-		ehIsMethodValueThunkName(wName, wn) ||
-		ehIsReflectWrapperName(wName, wn) ||
-		ehCStrHasPrefix(wName, wn, "rtti.promoted.") {
-		return true
-	}
+	// Compiler-synthesized wrappers ($defer, $dwrap, $mval, $expr, $deferUnwind,
+	// $resumeUnwind, .$deferChain, rtti.promoted.*) and reflect.makeFuncStub /
+	// reflect.methodValueCall carry verified mp.ehWrap / PCLN FlagWrapper
+	// provenance checked before this fallback. Never match normalized PCLN
+	// display names like "reflect.makeFuncStub" here (which would alias a user
+	// //go:linkname reflect.makeFuncStub$sb$resume). Only RTTI method thunks
+	// use callee-verified name fallback.
 	if ehRttiThunkMatchesCallee(wName, wn, cName, cn) {
-		return true
-	}
-	const exprSuffix = "$expr"
-	if ehCStrHasSuffix(wName, wn, exprSuffix) {
-		if cName == nil || cn == 0 {
-			return false
-		}
-		end := wn - len(exprSuffix)
-		dot := end - 1
-		for dot >= 0 && ehCStrByte(wName, dot) != '.' {
-			dot--
-		}
-		if dot < 0 {
-			return false
-		}
-		methLen := end - dot
-		if cn < methLen {
-			return false
-		}
-		cOff := cn - methLen
-		for i := 0; i < methLen; i++ {
-			if ehCStrByte(wName, dot+i) != ehCStrByte(cName, cOff+i) {
-				return false
-			}
-		}
 		return true
 	}
 	return false
@@ -592,7 +497,7 @@ func ehIsTransparentFrame(f ehRecoverFrame, cName *byte, cn int) (bool, *byte, i
 // functions without DWARF FDE lookups or dynamic allocations.
 //
 //go:noinline
-func ehRecoverDirect() any {
+func ehRecoverDirect(fromDeferThunk bool) any {
 	mp := gTLS.m
 	if mp == nil || mp.ehSlot == nil {
 		return nil
@@ -611,12 +516,11 @@ func ehRecoverDirect() any {
 	// current stack span. Stopping at stopFP avoids ever dereferencing past the
 	// Go panic owner into C/pthread frames whose x29/rbp may not be a valid FP.
 	stopFP := uintptr(0)
-	if slot.ownerFP > curFP && slot.ownerFP-sp <= ehMaxFPDelta && (slot.ownerFP&(ptrSz-1)) == 0 {
-		stopFP = slot.ownerFP
-	}
-	if slot.prevSlot != nil && slot.prevSlot.ownerFP > stopFP && slot.prevSlot.ownerFP > curFP &&
-		slot.prevSlot.ownerFP-sp <= ehMaxFPDelta && (slot.prevSlot.ownerFP&(ptrSz-1)) == 0 {
-		stopFP = slot.prevSlot.ownerFP
+	for s := slot; s != nil; s = s.prevSlot {
+		if s.ownerFP > stopFP && s.ownerFP > curFP &&
+			s.ownerFP-sp <= ehMaxFPDelta && (s.ownerFP&(ptrSz-1)) == 0 {
+			stopFP = s.ownerFP
+		}
 	}
 	if stopFP == 0 {
 		return nil
@@ -627,7 +531,7 @@ func ehRecoverDirect() any {
 		return nil
 	}
 	caller := f1
-	gorecEntry := ehGorecoverCodePtr()
+	gorecEntry := ehGorecoverCodePtr(fromDeferThunk)
 	if gorecEntry != 0 && f1.ip > gorecEntry && f1.ip-gorecEntry < ehMaxGorecoverCodeSize {
 		f2, ok2 := ehStepFP(f1.fp, sp, stopFP)
 		if !ok2 {
@@ -637,34 +541,48 @@ func ehRecoverDirect() any {
 	}
 
 	callerName, callerLen := ehFrameSymCStr(caller)
-	if ehIsDeferThunkName(callerName, callerLen) {
+	if fromDeferThunk {
 		// `defer recover()` thunk: find host function H that ran `defer recover()`.
 		host, okH := ehStepFP(caller.fp, sp, stopFP)
 		if !okH {
 			return nil
 		}
+		poppedRecoveredSlot := false
+		needHostAfterChain := false
 		var hostName *byte
 		var hostLen int
 		for steps := 0; steps < ehMaxRecoverSteps; steps++ {
+			if slot != nil && host.fp == slot.ownerFP {
+				if slot.goexitActive != 0 || slot.ex == nil || slot.ex.isGoexit != 0 || slot.ex.recovered == 0 {
+					return nil
+				}
+				poppedRecoveredSlot = true
+				if slot.fromDeferChain != 0 {
+					needHostAfterChain = true
+				}
+				slot = slot.prevSlot
+				for slot != nil && slot.superseded != 0 && slot.goexitActive == 0 {
+					slot = slot.prevSlot
+				}
+			}
+			if ehIsMarkedDeferUnwind(mp, host.fp) || (needHostAfterChain && ehIsMarkedCoroRecoverWrap(mp, host.fp)) {
+				next, okN := ehStepFP(host.fp, sp, stopFP)
+				if !okN {
+					return nil
+				}
+				host = next
+				continue
+			}
 			hostName, hostLen = ehFrameSymCStr(host)
-			if !ehIsCoroDeferUnwindName(hostName, hostLen) {
-				break
+			if needHostAfterChain && ehIsCoroRecoverWrapName(hostName, hostLen) {
+				next, okN := ehStepFP(host.fp, sp, stopFP)
+				if !okN {
+					return nil
+				}
+				host = next
+				continue
 			}
-			next, okN := ehStepFP(host.fp, sp, stopFP)
-			if !okN {
-				return nil
-			}
-			host = next
-		}
-		if host.fp == slot.ownerFP {
-			// If H still has an unrecovered panic or active Goexit, `defer recover()`
-			// is running as a direct defer of H and must be a no-op (test2 / test7).
-			// If H's own panic was already recovered, H is returning normally and its
-			// remaining `defer recover()` may recover H's caller's panic (test6).
-			if slot.goexitActive != 0 || slot.ex == nil || slot.ex.isGoexit != 0 || slot.ex.recovered == 0 {
-				return nil
-			}
-			slot = slot.prevSlot
+			break
 		}
 		if slot == nil || slot.ownerFP <= host.fp {
 			return nil
@@ -684,9 +602,13 @@ func ehRecoverDirect() any {
 				ex.recovered = 1
 				return *(*any)(unsafe.Pointer(&ex.panicVal))
 			}
+			if ehIsMarkedTransparent(mp, fr.fp) || (poppedRecoveredSlot && ehIsMarkedCoroRecoverWrap(mp, fr.fp)) {
+				prevName, prevLen, walkFP = nil, 0, fr.fp
+				continue
+			}
 			var transparent bool
 			transparent, prevName, prevLen = ehIsTransparentFrame(fr, prevName, prevLen)
-			if !transparent {
+			if !transparent && !(poppedRecoveredSlot && ehIsCoroRecoverWrapName(prevName, prevLen)) {
 				return nil
 			}
 			walkFP = fr.fp
@@ -708,6 +630,10 @@ func ehRecoverDirect() any {
 		if fr.fp == slot.ownerFP {
 			ex.recovered = 1
 			return *(*any)(unsafe.Pointer(&ex.panicVal))
+		}
+		if ehIsMarkedTransparent(mp, fr.fp) {
+			prevName, prevLen, walkFP = nil, 0, fr.fp
+			continue
 		}
 		var transparent bool
 		transparent, prevName, prevLen = ehIsTransparentFrame(fr, prevName, prevLen)

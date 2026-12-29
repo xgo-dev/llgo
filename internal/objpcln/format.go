@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	FlagSkip      uint32 = 1 << 0
-	FlagMainEntry uint32 = 1 << 1
-	FlagCompact   uint32 = 1 << 2 // payload uses v2 compact format
-	FlagPCShift2  uint32 = 1 << 3 // all PC offsets & inline ranges are 4-byte aligned (shifted >> 2)
-	FlagWrapper   uint32 = 1 << 4 // compiler-synthesized wrapper transparent to direct-defer recover()
+	FlagSkip         uint32 = 1 << 0
+	FlagMainEntry    uint32 = 1 << 1
+	FlagCompact      uint32 = 1 << 2 // payload uses v2 compact format
+	FlagPCShift2     uint32 = 1 << 3 // all PC offsets & inline ranges are 4-byte aligned (shifted >> 2)
+	FlagWrapper      uint32 = 1 << 4 // compiler-synthesized wrapper transparent to direct-defer recover()
+	FlagCoroBoundary uint32 = 1 << 5 // runtime coroutine entry boundary (rtCoroRunInitial / rtCoroRunResume)
 )
 
 // ObjectFormat identifies the native relocatable object container format.
@@ -146,6 +147,8 @@ func FormatGoFuncName(cguID, sym string) string {
 		switch {
 		case strings.HasSuffix(s, "$rescoro"):
 			s = strings.TrimSuffix(s, "$rescoro")
+		case strings.HasSuffix(s, "$sb$resume"):
+			s = strings.TrimSuffix(s, "$sb$resume")
 		case strings.HasSuffix(s, "$resume"):
 			s = strings.TrimSuffix(s, "$resume")
 		case strings.HasSuffix(s, "$coro"):
@@ -232,13 +235,28 @@ func splitPkgAndType(recv string) (pkg, typ string, ok bool) {
 	return recv[:splitPos], recv[splitPos+1:], true
 }
 
+// isWrapperSkipSym reports compiler-synthesized wrapper symbols (carrying
+// lir.AttrWrapper) that should be hidden from active Callers/panic traces.
+func isWrapperSkipSym(sym string) bool {
+	if sym == "" {
+		return false
+	}
+	return strings.HasSuffix(sym, "$sb$resume") ||
+		strings.HasSuffix(sym, "$deferUnwind") ||
+		strings.HasSuffix(sym, "$resumeUnwind") ||
+		strings.HasSuffix(sym, "$deferUnwind$resume") ||
+		strings.HasSuffix(sym, ".$deferChain") ||
+		strings.HasSuffix(sym, ".$deferChain$resume")
+}
+
 // ClassifyFlags computes runtime PCLN flags for a function symbol in cguID.
 func ClassifyFlags(cguID, sym string) uint32 {
 	if sym == "main" && cguID == "llgo.entry.main" {
 		return FlagMainEntry
 	}
-	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") {
-		return FlagSkip
+	if (cguID == "runtime" || strings.HasPrefix(cguID, "runtime#")) &&
+		(sym == "runtime.rtCoroRunInitial" || sym == "runtime.rtCoroRunResume") {
+		return FlagCoroBoundary
 	}
 	switch sym {
 	case "runtime.rtRuntimeErrorPanic",
@@ -256,8 +274,23 @@ func ClassifyFlags(cguID, sym string) uint32 {
 		"runtime.ehBacktrace",
 		"runtime.ehBacktraceCallback",
 		"runtime.ehRaisePanicVal",
+		"runtime.ehRaiseFaultVal",
+		"runtime.rtPanicFault",
+		"runtime.rtArm64FaultTrampoline",
+		"runtime.panicDeferResume",
+		"runtime.ehDrivePanicDeferChild",
+		"runtime.goexitDeferResume",
 		"__llgo_rt_capture_panic_stack",
-		"runtime.rtCapturePanicStack":
+		"runtime.rtCapturePanicStack",
+		"runtime.rtCallRawFn0",
+		"runtime.rtCallRawFn1",
+		"runtime.rtCallFuncVal0",
+		"runtime.rtCallResume",
+		"runtime.rtStepGRunInitial",
+		"runtime.rtStepGResume",
+		"runtime.rtRunCoroChain",
+		"runtime.rtStepG",
+		"runtime.rtRunMain":
 		return FlagSkip
 	}
 	return 0

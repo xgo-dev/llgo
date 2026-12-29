@@ -161,8 +161,8 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		if ff := out.facts.Func(sym); ff.Reachable() && ff.MaySuspend() {
 			t.Errorf("[Color 0] %s: %s must have MaySuspend==false (over-tainted!)", label, sym)
 		}
-		if out.cgu.Func(sym+"$resume") != nil {
-			t.Errorf("[Color 0] %s: %s must not generate $resume", label, sym)
+		if out.cgu.Func(sym+"$resume") != nil || out.cgu.Func(sym+"$sb$resume") != nil {
+			t.Errorf("[Color 0] %s: %s must not generate $resume/$sb$resume", label, sym)
 		}
 		for _, callee := range collectLIRCalls(fn) {
 			if gcTriggerCalls[callee] || hookCalls[callee] || color0Forbidden[callee] {
@@ -190,8 +190,8 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		if ff := out.facts.Func(sym); ff.Reachable() && ff.MaySuspend() {
 			t.Errorf("[Color 1] %s: %s must have MaySuspend==false (over-tainted!)", label, sym)
 		}
-		if out.cgu.Func(sym+"$resume") != nil {
-			t.Errorf("[Color 1] %s: %s must not generate $resume", label, sym)
+		if out.cgu.Func(sym+"$resume") != nil || out.cgu.Func(sym+"$sb$resume") != nil {
+			t.Errorf("[Color 1] %s: %s must not generate $resume/$sb$resume", label, sym)
 		}
 		for _, callee := range collectLIRCalls(fn) {
 			if gcTriggerCalls[callee] || hookCalls[callee] || callee == "runtime.rtExitIdleM" {
@@ -225,8 +225,8 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		if ff := out.facts.Func(sym); ff.Reachable() && ff.MaySuspend() {
 			t.Errorf("[Color 2] %s: %s must have MaySuspend==false (over-tainted!)", label, sym)
 		}
-		if out.cgu.Func(sym+"$resume") != nil {
-			t.Errorf("[Color 2] %s: %s must not generate $resume", label, sym)
+		if out.cgu.Func(sym+"$resume") != nil || out.cgu.Func(sym+"$sb$resume") != nil {
+			t.Errorf("[Color 2] %s: %s must not generate $resume/$sb$resume", label, sym)
 		}
 		for _, callee := range collectLIRCalls(fn) {
 			if hookCalls[callee] ||
@@ -257,8 +257,8 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 				t.Errorf("[Color 3 LOWER-BOUND] %s: direct leaf initiator %s missing LocalSuspend==true", label, sym)
 			}
 		}
-		if out.cgu.Func(sym+"$resume") != nil {
-			t.Errorf("[Color 3 UPPER-BOUND] %s: leaf initiator %s must not generate $resume on itself", label, sym)
+		if out.cgu.Func(sym+"$resume") != nil || out.cgu.Func(sym+"$sb$resume") != nil {
+			t.Errorf("[Color 3 UPPER-BOUND] %s: leaf initiator %s must not generate $resume/$sb$resume on itself", label, sym)
 		}
 	}
 
@@ -315,8 +315,8 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		if !ff.MaySafepoint() {
 			t.Errorf("[Color 4 LOWER-BOUND] %s: %s must have MaySafepoint==true (under-tainted!)", label, sym)
 		}
-		if out.cgu.Func(sym+"$resume") != nil {
-			t.Errorf("[Color 4 UPPER-BOUND] %s: %s must not generate $resume", label, sym)
+		if out.cgu.Func(sym+"$resume") != nil || out.cgu.Func(sym+"$sb$resume") != nil {
+			t.Errorf("[Color 4 UPPER-BOUND] %s: %s must not generate $resume/$sb$resume", label, sym)
 		}
 	}
 }

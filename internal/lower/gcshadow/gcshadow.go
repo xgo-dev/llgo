@@ -45,6 +45,7 @@ type Input struct {
 	StackRanges            []StackRange
 	HasDefer               bool
 	RestoreShadowTopOnLPad bool
+	DisableResumeTLSParam  bool
 	EHSlot                 ssa.ValueID
 	DeferDrainBlk          ssa.BlockID
 	DeferDrainExPhi        ssa.ValueID
@@ -125,7 +126,7 @@ func Apply(
 	// Stackless coroutine $resume functions receive tls directly as Param(0),
 	// so reuse Param(0) (materializing it in postFn b0 if unused) instead of
 	// calling runtime.tlsPtr().
-	isResumeTLS := strings.HasSuffix(preFn.Spec.Sym, "$resume") &&
+	isResumeTLS := !in.DisableResumeTLSParam && strings.HasSuffix(preFn.Spec.Sym, "$resume") &&
 		len(preFn.Spec.Sig.Params) > 0 &&
 		cgu.Type(preFn.Spec.Sig.Params[0].TypeID).Kind() == lir.PhysPtr
 	resumeTLSParam := ssa.NoValue

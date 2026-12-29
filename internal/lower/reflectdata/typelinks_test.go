@@ -257,3 +257,51 @@ func TestReflectTypeStringFormatting(t *testing.T) {
 		t.Fatalf("unexpected TypelinkRegisterSym: %q", got)
 	}
 }
+
+func TestRecordLocalTypeAssertDuplicateTypeID(t *testing.T) {
+	pkg := goir.NewPackage("example.com/duparr", 8, 8)
+	strT := pkg.AddBasicType(goir.TypeString)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	anyT := pkg.AddInterfaceType("", nil)
+	arrFirst := pkg.AddArrayType(strT, 8)
+	// Simulate a second GoIR TypeID for the same unnamed [8]string type
+	// (e.g. map key lowered via allowIncomplete before OpTypeAssert).
+	arrDup := pkg.AddArrayType(strT, 8)
+	if arrFirst == arrDup {
+		t.Skip("package deduplicated identical array TypeID")
+	}
+
+	fnSig := pkg.AddFuncType([]goir.TypeID{anyT}, []goir.TypeID{boolT}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("example.com/duparr.Assert", fnSig)
+	b0 := fb.NewBlock()
+	res, _ := b0.AddMemOp(goir.OpTypeAssert, fb.InitMem(), 0, 0, arrDup, []goir.TypeID{arrDup, boolT}, fb.Param(0))
+	b0.Set(goir.Ret(res[1].ID()))
+	pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	cgu := lir.NewCGU("example.com/duparr", 8)
+	err := reflectdata.Lower(pkg, cgu, reflectdata.Options{
+		GoVersion: "go1.27",
+		TypelinkVisible: func(tk string) bool {
+			return tk == "string"
+		},
+	})
+	if err != nil {
+		t.Fatalf("reflectdata.Lower: %v", err)
+	}
+	wantSym := reflectdata.TypeSymbol("example.com/duparr", pkg.Type(arrFirst))
+	tl := findLIRGlobal(cgu, "example.com/duparr.$typelinks")
+	if tl == nil {
+		t.Fatal("missing example.com/duparr.$typelinks")
+	}
+	found := false
+	for _, rel := range tl.Relocs {
+		if rel.Sym == wantSym {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("$typelinks missing %s for duplicate-TypeID local OpTypeAssert (relocs=%+v)", wantSym, tl.Relocs)
+	}
+}

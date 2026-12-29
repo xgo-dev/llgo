@@ -230,6 +230,7 @@ type recordedCall struct {
 	cguID       string
 	emitObject  bool
 	emitBitcode bool
+	ltoThin     bool
 	emitIR      bool
 }
 
@@ -246,6 +247,7 @@ func (b *recordingLTOBackend) CompileCGU(cgu *lir.CGU, opts backend.Options) (*b
 		cguID:       cgu.ID,
 		emitObject:  opts.EmitObject,
 		emitBitcode: opts.EmitBitcode,
+		ltoThin:     opts.LTOThin,
 		emitIR:      opts.EmitIR,
 	})
 	b.mu.Unlock()
@@ -314,8 +316,9 @@ func TestRegression_LTOEmitsBitcodeOnceWithoutDoubleCompile(t *testing.T) {
 			if len(calls) != 1 {
 				t.Fatalf("expected exactly 1 CompileCGU call for main, got %d: %+v", len(calls), calls)
 			}
-			if calls[0].emitObject || !calls[0].emitBitcode {
-				t.Fatalf("LTO=%s must set EmitObject=false EmitBitcode=true, got %+v", ltoMode, calls[0])
+			wantThin := ltoMode == "thin"
+			if calls[0].emitObject || !calls[0].emitBitcode || calls[0].ltoThin != wantThin {
+				t.Fatalf("LTO=%s must set EmitObject=false EmitBitcode=true LTOThin=%v, got %+v", ltoMode, wantThin, calls[0])
 			}
 		})
 	}

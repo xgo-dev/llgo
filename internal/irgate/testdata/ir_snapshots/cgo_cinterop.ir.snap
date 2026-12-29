@@ -348,7 +348,7 @@ bb35:
   %v150 = icmp eq ptr %v7, null
   br i1 %v150, label %bb36, label %bb37
 bb36:
-  %v151 = ptrtoint ptr @"main.ShowcaseLinkMethodReflect$resume" to i64
+  %v151 = ptrtoint ptr @"main.ShowcaseLinkMethodReflect$sb$resume" to i64
   %v152 = getelementptr inbounds i8, ptr %v144, i64 8
   store i64 %v151, ptr %v152, align 8
   %v153 = getelementptr inbounds i8, ptr %v144, i64 20
@@ -603,7 +603,7 @@ bb13:
   store ptr %v77, ptr %v75, align 8
   %v78 = getelementptr inbounds i8, ptr %v76, i64 16
   store i32 1, ptr %v78, align 4
-  %v79 = ptrtoint ptr @"main.ShowcaseLinknameDirectVariadicFuncValReflect$resume" to i64
+  %v79 = ptrtoint ptr @"main.ShowcaseLinknameDirectVariadicFuncValReflect$sb$resume" to i64
   %v80 = getelementptr inbounds i8, ptr %v76, i64 8
   store i64 %v79, ptr %v80, align 8
   %v81 = getelementptr inbounds i8, ptr %v76, i64 20

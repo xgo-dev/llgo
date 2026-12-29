@@ -1,6 +1,8 @@
 package escape
 
 import (
+	"strings"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -103,8 +105,12 @@ func funcDeferMayRecover(pkg *goir.Package, fn goir.Func, rpo []ssa.BlockID) (ha
 			if sym == "" {
 				return true, true
 			}
+			// Check direct $deferUnwind/.$deferChain or nested defer (test6) targets.
+			if strings.HasSuffix(sym, ".$deferChain") || strings.HasSuffix(sym, "$deferUnwind") {
+				return true, true
+			}
 			callee := pkg.Func(sym)
-			if !callee.Valid() || !callee.IsDefined() || funcContainsRecover(callee) {
+			if !callee.Valid() || !callee.IsDefined() || funcContainsRecover(callee) || callee.HasFeature(goir.FeatHasDefer) {
 				return true, true
 			}
 		}

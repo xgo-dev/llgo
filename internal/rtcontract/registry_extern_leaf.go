@@ -34,6 +34,7 @@ func init() {
 		"__multi3",
 		"__nedf2",
 		"__nesf2",
+		"llgo_cpu_profile_test_fault_recovery",
 	)
 	registerRuntimeGroup(
 		ContractProfile{Safepoint: SafepointMay, Panic: PanicMay, Inline: InlineNever, Boundary: BoundaryNoSplit | BoundaryExternC | BoundaryNoTLS},
@@ -66,6 +67,7 @@ func init() {
 		"SwitchToThread",
 		"VirtualAlloc",
 		"VirtualFree",
+		"_Unwind_GetGR",
 		"_Unwind_GetIP",
 		"_Unwind_GetLanguageSpecificData",
 		"_Unwind_GetRegionStart",
@@ -122,6 +124,7 @@ func init() {
 		"LoadLibraryExW",
 		"QueryPerformanceCounter",
 		"QueryPerformanceFrequency",
+		"ReadProcessMemory",
 		"ReleaseSRWLockExclusive",
 		"RtlCaptureContext",
 		"RtlLookupFunctionEntry",
@@ -392,6 +395,7 @@ func init() {
 		"runtime.rtFinUsesHiddenSRet",
 		"runtime.rtGoexitVirtPC",
 		"runtime.rtGoroutineStatusStr",
+		"runtime.rtIsCoroBoundaryEntry",
 		"runtime.rtIsSTWParkLeadFunc",
 		"runtime.rtIsSchedBoundaryFunc",
 		"runtime.rtPCHash",

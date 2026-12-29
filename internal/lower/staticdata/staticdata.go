@@ -181,7 +181,7 @@ func (b *builder) toLIRRelocs(rs []goir.GlobalReloc) []lir.Reloc {
 }
 
 func (b *builder) globalLinkage(sym string, hasStaticData, isConst, isInternal bool) lir.Linkage {
-	if isInternal {
+	if isInternal || sym == "runtime.rtLocalSymProbeAnchor" {
 		return lir.LinkInternal
 	}
 	pkgPath := b.pkg.PkgPath()
@@ -215,7 +215,18 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 		section = ".llgo.gls"
 	}
 
-	if g.External {
+	isExternal := g.External
+	if g.Sym == "runtime.gTLS" && b.pkg.PkgPath() != "runtime" {
+		// Cross-package //go:linkname aliases to runtime.gTLS always refer to
+		// runtime's thread-local definition; emit an external TLS declaration
+		// so ELF linkers never reject a non-TLS weak definition mismatch and
+		// swiftself rewriting can prune unused declarations cleanly.
+		isExternal = true
+		if !b.disableTLS {
+			tlsModel = lir.TLSInitialExec
+		}
+	}
+	if isExternal {
 		physTID, err := b.ensureTypes().LowerMemType(g.TypeID)
 		if err != nil {
 			return fmt.Errorf("staticdata: extern global %q: %w", g.Sym, err)
@@ -244,6 +255,13 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 
 	if g.ElemCount < 0 {
 		return fmt.Errorf("staticdata: global %q has negative ElemCount %d", g.Sym, g.ElemCount)
+	}
+	if !b.disableTLS {
+		for i := range g.RelocsLen() {
+			if rel := g.Reloc(i); rel.Sym == "runtime.gTLS" {
+				return fmt.Errorf("staticdata: global %q cannot hold static relocation to thread-local symbol %q", g.Sym, rel.Sym)
+			}
+		}
 	}
 	if overrideVal, ok := overrides[g.Sym]; ok {
 		if goType.Kind() != goir.TypeString || g.ElemCount > 0 {
@@ -286,7 +304,7 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	}
 	linkage := b.globalLinkage(g.Sym, len(data) > 0 || len(relocs) > 0, g.Const, g.Internal)
 	vis := b.symVis()
-	if g.Internal {
+	if g.Internal || g.Sym == "runtime.rtLocalSymProbeAnchor" {
 		vis = lir.VisHidden
 	}
 	if g.Weak {

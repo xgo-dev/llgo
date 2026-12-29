@@ -376,3 +376,42 @@ not_applicable:
   - directive: runindir
     case: fixedbugs/issue11656.go
     reason: "not applicable: this case intentionally jumps to an artificial JIT-mapped bad PC with no unwind metadata and explicitly excludes gccgo and GoLLVM; LLGo relies on LLVM and native unwind tables, so unwinding from unannotated JIT code is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: known_bits.go
+    reason: "not applicable: this case asserts gc SSA known_bits diagnostics (-d=ssa/known_bits/debug=1); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: checkbce.go
+    reason: "not applicable: this case asserts gc SSA bounds-check-elimination diagnostics (-d=ssa/check_bce/debug=3); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: inline_math_bits_rotate.go
+    reason: "not applicable: this case asserts cmd/compile-specific -m inlining diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: loopbce.go
+    reason: "not applicable: this case asserts gc SSA prove bounds-check diagnostics (-d=ssa/prove/debug=1); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: opt_branchlikely.go
+    reason: "not applicable: this case asserts gc SSA likelyadjust diagnostics (-d=ssa/likelyadjust/debug=1); LLGo uses LLVM's optimization pipeline instead of gc SSA; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: fixedbugs/bug385_64.go
+    reason: "not applicable: this case asserts a cmd/compile-specific stack-frame size diagnostic; LLGo delegates stack layout to LLVM and does not reproduce gc stack-frame limit diagnostics; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: fixedbugs/issue20529.go
+    reason: "not applicable: this case asserts a cmd/compile-specific stack-frame size diagnostic; LLGo delegates stack layout to LLVM and does not reproduce gc stack-frame limit diagnostics; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: fixedbugs/issue24651a.go
+    reason: "not applicable: this case asserts cmd/compile-specific -race -m escape and inlining diagnostics; LLGo uses go/types plus LLVM and does not reproduce gc compiler diagnostic output; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: fixedbugs/issue22200.go
+    reason: "not applicable: this case asserts a cmd/compile-specific stack-frame size diagnostic (GC_ERROR); LLGo delegates stack layout to LLVM and does not reproduce gc stack-frame limit diagnostics; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: fixedbugs/issue22200b.go
+    reason: "not applicable: this case asserts cmd/compile-specific stack-frame size diagnostics (GC_ERROR); LLGo delegates stack layout to LLVM and does not reproduce gc stack-frame limit diagnostics; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: fixedbugs/issue25507.go
+    reason: "not applicable: this case asserts cmd/compile-specific 1 GiB stack-frame argument/return size diagnostics (GC_ERROR); LLGo delegates stack layout to LLVM and does not reproduce gc stack-frame limit diagnostics; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: errorcheck
+    case: fixedbugs/issue52697.go
+    reason: "not applicable: this case asserts cmd/compile-specific inlined stack-frame size diagnostics (GC_ERROR); LLGo delegates stack layout and inlining to LLVM and does not reproduce gc stack-frame limit diagnostics; supporting this toolchain-specific behavior is not an LLGo compatibility goal"
+  - directive: run
+    case: fixedbugs/issue20780b.go
+    reason: "not applicable: this -race case passes five 16 MiB [2e6]int arrays by value (80+ MiB stack frame) to test gc growable-stack large-variable race instrumentation; LLGo runs goroutines on fixed native stacks, so matching Go's unbounded growable-stack mechanism is not currently an LLGo compatibility goal"

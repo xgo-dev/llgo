@@ -327,6 +327,52 @@ func TestLowerDisableTLS(t *testing.T) {
 	if gNoTLS == nil || gNoTLS.TLSModel != lir.TLSNone {
 		t.Fatalf("expected TLSNone when DisableTLS=true, got %+v", gNoTLS)
 	}
+
+	// Cross-package //go:linkname alias to runtime.gTLS must emit an external
+	// TLS declaration (never a non-TLS weak definition that causes ELF ld.lld
+	// TLS attribute mismatch).
+	mainPkg := goir.NewPackage("main", 8, 8)
+	mI64 := mainPkg.AddBasicType(goir.TypeInt64)
+	mainPkg.AddGlobal(goir.Global{
+		Sym:    "runtime.gTLS",
+		TypeID: mI64,
+	})
+	mainPkg.Freeze()
+
+	cguMainNative := lir.NewCGU("main", 8)
+	if err := staticdata.Lower(mainPkg, cguMainNative, staticdata.Options{DisableTLS: false}); err != nil {
+		t.Fatalf("Lower(main, DisableTLS=false): %v", err)
+	}
+	gMainNative := findGlobal(cguMainNative, "runtime.gTLS")
+	if gMainNative == nil || !gMainNative.ExternDecl || gMainNative.Linkage != lir.LinkExternal || gMainNative.TLSModel != lir.TLSInitialExec {
+		t.Fatalf("main linkname runtime.gTLS (native) = %+v, want ExternDecl+LinkExternal+TLSInitialExec", gMainNative)
+	}
+
+	// Static relocations targeting runtime.gTLS must be rejected even on slice
+	// header globals (before emitSliceGlobal early returns).
+	badSlicePkg := goir.NewPackage("main", 8, 8)
+	u8T := badSlicePkg.AddBasicType(goir.TypeUint8)
+	slT := badSlicePkg.AddSliceType(u8T)
+	gSl := goir.Global{Sym: "main.badSlice", TypeID: slT}
+	gSl.SetData(make([]byte, 24))
+	gSl.SetRelocs([]goir.GlobalReloc{{Offset: 0, Sym: "runtime.gTLS"}})
+	badSlicePkg.AddGlobal(gSl)
+	badSlicePkg.Freeze()
+	cguBadSlice := lir.NewCGU("main", 8)
+	if err := staticdata.Lower(badSlicePkg, cguBadSlice, staticdata.Options{DisableTLS: false}); err == nil {
+		t.Fatal("staticdata.Lower must reject slice global with static runtime.gTLS reloc")
+	} else if !bytes.Contains([]byte(err.Error()), []byte("runtime.gTLS")) {
+		t.Fatalf("unexpected error for slice runtime.gTLS reloc: %v", err)
+	}
+
+	cguMainNoTLS := lir.NewCGU("main", 8)
+	if err := staticdata.Lower(mainPkg, cguMainNoTLS, staticdata.Options{DisableTLS: true}); err != nil {
+		t.Fatalf("Lower(main, DisableTLS=true): %v", err)
+	}
+	gMainNoTLS := findGlobal(cguMainNoTLS, "runtime.gTLS")
+	if gMainNoTLS == nil || !gMainNoTLS.ExternDecl || gMainNoTLS.Linkage != lir.LinkExternal || gMainNoTLS.TLSModel != lir.TLSNone {
+		t.Fatalf("main linkname runtime.gTLS (DisableTLS) = %+v, want ExternDecl+LinkExternal+TLSNone", gMainNoTLS)
+	}
 }
 
 func TestStaticdataElemCountInternalAndPreEncodedSliceAcrossTargets(t *testing.T) {

@@ -83,10 +83,19 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 	}
 	var curPCs [ehMaxTraceFrames]uintptr
 	var curEntries [ehMaxTraceFrames]uintptr
-	// Skip ehBacktrace (0) and ehInitPanicChainAndTrace (1).
-	curN := ehBacktrace(2, &curPCs[0], &curEntries[0], ehMaxTraceFrames, ehMaxTraceFrames)
+	var curFPs [ehMaxTraceFrames]uintptr
+	mp := gTLS.m
+	var fpPtr *uintptr
+	if ehWrapMaxFP(mp) != 0 {
+		fpPtr = &curFPs[0]
+	}
+	// Skip ehBacktraceWithFP (0) and ehInitPanicChainAndTrace (1).
+	curN := ehBacktraceWithFP(2, &curPCs[0], &curEntries[0], fpPtr, ehMaxTraceFrames, ehMaxTraceFrames)
 	if curN > ehMaxTraceFrames {
 		curN = ehMaxTraceFrames
+	}
+	if fpPtr != nil && curN > 0 {
+		curN = ehFilterSingleBodyPCs(mp, &curPCs[0], &curEntries[0], fpPtr, curN)
 	}
 	if prevEx == nil || prevEx.trace == nil || prevEx.trace.n <= 0 {
 		for i := 0; i < curN; i++ {
@@ -211,9 +220,6 @@ func ehBufHasSuffix(buf *[ehStrBufCap]byte, n int, suffix string) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
-	if ehBufHasSuffix(buf, n, "$deferUnwind") || ehBufHasSuffix(buf, n, "$resumeUnwind") {
-		return true
-	}
 	if printed == 0 && ehBufEquals(buf, n, "runtime.gopanic") {
 		return true
 	}
@@ -225,7 +231,11 @@ func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 		ehBufEquals(buf, n, "runtime.ehPrintTrace") ||
 		ehBufEquals(buf, n, "runtime.ehRaisePanicVal") ||
 		ehBufEquals(buf, n, "runtime.ehRaiseFaultVal") ||
+		ehBufEquals(buf, n, "runtime.panicDeferResume") ||
+		ehBufEquals(buf, n, "runtime.ehDrivePanicDeferChild") ||
+		ehBufEquals(buf, n, "runtime.goexitDeferResume") ||
 		ehBufEquals(buf, n, "runtime.rtPanicFault") ||
+		ehBufEquals(buf, n, "runtime.rtArm64FaultTrampoline") ||
 		ehBufEquals(buf, n, "runtime.rtCapturePanicStack") ||
 		ehBufEquals(buf, n, "__llgo_rt_capture_panic_stack") ||
 		ehBufEquals(buf, n, "runtime.rtRuntimeErrorPanic") ||
@@ -258,7 +268,14 @@ func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 func ehIsStopFrameName(buf *[ehStrBufCap]byte, n int) bool {
 	return ehBufEquals(buf, n, "runtime.rtStepGRunInitial") ||
 		ehBufEquals(buf, n, "runtime.rtStepGResume") ||
+		ehBufEquals(buf, n, "runtime.rtStepG") ||
+		ehBufEquals(buf, n, "runtime.rtRunCoroChain") ||
+		ehBufEquals(buf, n, "runtime.rtCoroRunInitial") ||
+		ehBufEquals(buf, n, "runtime.rtCoroRunResume") ||
 		ehBufEquals(buf, n, "runtime.rtRunMain") ||
+		ehBufEquals(buf, n, "runtime.rtWorkerLoop") ||
+		ehBufEquals(buf, n, "runtime.rtWorkerEntry") ||
+		ehBufEquals(buf, n, "runtime.rtCallResume") ||
 		ehBufEquals(buf, n, "runtime.rtCallFuncVal0") ||
 		ehBufEquals(buf, n, "runtime.rtCallRawFn0") ||
 		ehBufEquals(buf, n, "runtime.rtCallRawFn1")
@@ -361,6 +378,9 @@ func ehPrintTrace(tr *ehPanicTrace) {
 		}
 		pe := ehPCLNFindEntryNoAlloc(q)
 		if pe == nil {
+			if rtIsFaultTrampolinePC(rawPC, entry) {
+				continue
+			}
 			if printed > 0 {
 				continue
 			}
@@ -375,19 +395,18 @@ func ehPrintTrace(tr *ehPanicTrace) {
 		}
 		nLog := ehPCLNExpandNoAlloc(pe, q, &refs)
 		if nLog == 0 {
-			if pe.flags&pclnFlagSkip != 0 {
-				continue
-			}
 			if pe.flags&pclnFlagCompact != 0 {
 				nLen := ehPCLNFormatV2FuncName(&nameBuf, uintptr(pe.payload))
-				if ehIsSkipFrameName(&nameBuf, nLen, printed) {
-					continue
-				}
 				if printed > 0 && ehIsStopFrameName(&nameBuf, nLen) {
 					break
 				}
+				if pe.flags&pclnFlagSkip != 0 || ehIsSkipFrameName(&nameBuf, nLen, printed) {
+					continue
+				}
 				ehPrintOneFrame(&nameBuf, nLen, &fileBuf, 0, 0, rawPC, pe.fnAddr)
 				printed++
+			} else if pe.flags&pclnFlagSkip != 0 {
+				continue
 			}
 			if pe.flags&pclnFlagMainEntry != 0 {
 				break
@@ -398,15 +417,15 @@ func ehPrintTrace(tr *ehPanicTrace) {
 		for k := 0; k < nLog; k++ {
 			ref := &refs[k]
 			nLen := ehFormatFrameName(&nameBuf, ref)
+			if printed > 0 && ehIsStopFrameName(&nameBuf, nLen) {
+				stop = true
+				break
+			}
 			if ehIsSkipFrameName(&nameBuf, nLen, printed) {
 				continue
 			}
 			if nLog == 1 && pe.flags&pclnFlagSkip != 0 {
 				continue
-			}
-			if printed > 0 && ehIsStopFrameName(&nameBuf, nLen) {
-				stop = true
-				break
 			}
 			fLen := ehFormatFrameFile(&fileBuf, ref)
 			ehPrintOneFrame(&nameBuf, nLen, &fileBuf, fLen, ref.line, rawPC, ref.entry)

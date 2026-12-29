@@ -55,8 +55,13 @@ func gopanic(e any) {
 
 func gorecover() any { return nil }
 
+func gorecoverDefer() any { return nil }
+
 //go:nosplit
 func ehIsGoException(raw unsafe.Pointer) bool { _ = raw; return false }
+
+//go:nosplit
+func ehIsFaultException(raw unsafe.Pointer) bool { _ = raw; return false }
 
 //go:nosplit
 func ehUnlinkAndCrashUncaught(raw unsafe.Pointer) { _ = raw; osExit(2) }
@@ -89,7 +94,106 @@ func ehRethrow(exRaw unsafe.Pointer) { _ = exRaw }
 func ehFinishOrCrashUnwind(exRaw unsafe.Pointer) { _ = exRaw }
 
 //go:nosplit
+func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
+	_, _, _ = tls, frame, retOut
+	return 0
+}
+
+//go:nosplit
+func panicDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
+	_, _, _ = tls, frame, retOut
+	return 0
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehSupersedePanicDeferChild(frame unsafe.Pointer, isChain bool) { _, _ = frame, isChain }
+
+//go:noinline
+func ehSupersedePanicDeferNative(isChain bool) { _ = isChain }
+
+//go:noinline
+func ehDirectHostMatchesOwnerFP(wantFP uintptr) bool { _ = wantFP; return false }
+
+//go:nosplit
+func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) { _, _ = frame, resumePC }
+
+//go:nosplit
 func ehSaveAndClear() (unsafe.Pointer, unsafe.Pointer) { return nil, nil }
+
+const (
+	ehWrapNoTok               uint32 = ^uint32(0)
+	ehWrapKindDeferUnwind     uint32 = 1
+	ehWrapKindCoroRecoverWrap uint32 = 2
+	ehWrapKindSingleBody      uint32 = 3
+	ehWrapKindTransparent     uint32 = 4
+)
+
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func ehEnterWrap(kind uint32) uint32 { _ = kind; return ehWrapNoTok }
+
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func ehEnterWrapWithCaller(kind uint32) uint32 { _ = kind; return ehWrapNoTok }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehLeaveWrap(tok uint32) { _ = tok }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapCursorKind(mp *mState, cursor *uint32, fp uintptr) uint32 {
+	_, _, _ = mp, cursor, fp
+	return 0
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapCursorKindDesc(mp *mState, cursor *uint32, fp uintptr) uint32 {
+	_, _, _ = mp, cursor, fp
+	return 0
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehFilterSingleBodyPCs(mp *mState, pcs, entries, fps *uintptr, n int) int {
+	_, _, _, _ = mp, pcs, entries, fps
+	return n
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapMaxFP(mp *mState) uintptr { _ = mp; return 0 }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehIsMarkedDeferUnwind(mp *mState, fp uintptr) bool { _, _ = mp, fp; return false }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehIsMarkedCoroRecoverWrap(mp *mState, fp uintptr) bool { _, _ = mp, fp; return false }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehIsMarkedSingleBody(mp *mState, fp uintptr) bool { _, _ = mp, fp; return false }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapSaveFence(mp *mState) uint64 { _ = mp; return 0 }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapRestoreFence(mp *mState, fence uint64) { _, _ = mp, fence }
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehWrapReset(mp *mState) { _ = mp }
+
+//go:nosplit
+func ehWrapRelease(mp *mState) { _ = mp }
 
 //go:nosplit
 func ehRestore(prevPanic, prevSlot unsafe.Pointer) { _, _ = prevPanic, prevSlot }
@@ -100,6 +204,12 @@ func ehBacktraceSupported() bool { return false }
 //go:nosplit
 func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int {
 	_, _, _, _, _ = skip, pcs, entries, maxFrames, maxEntries
+	return 0
+}
+
+//go:nosplit
+func ehBacktraceWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntries int) int {
+	_, _, _, _, _, _ = skip, pcs, entries, fps, maxFrames, maxEntries
 	return 0
 }
 

@@ -85,8 +85,8 @@ func (a *analyzeState) propagateCallFacts() {
 		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey,
 	)
 
-	// 2. Solve MaySafepoint, MayPanic, and MayAlloc via flat O(V+E) CSR worklist.
-	maySP, mayPanic, mayAlloc, slotPanic := a.solveSafepointAndPanic(
+	// 2. Solve MaySafepoint, MayPanic, MayRecover, and MayAlloc via flat O(V+E) CSR worklist.
+	maySP, mayPanic, mayRecover, mayAlloc, slotPanic, slotRecover := a.solveSafepointAndPanic(
 		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey,
 	)
 	if a.attrTrace != nil {
@@ -101,6 +101,7 @@ func (a *analyzeState) propagateCallFacts() {
 	for si, sl := range calledSlots {
 		a.slotMaySusp[sl] = suspRes.slotMaySusp[si]
 		a.slotMayPanic[sl] = slotPanic[si]
+		a.slotMayRecover[sl] = slotRecover[si]
 	}
 
 	// Public FuncSigMaySuspendForPkg / FuncSigMayPanicForPkg are queried by
@@ -152,6 +153,7 @@ func (a *analyzeState) propagateCallFacts() {
 			maySuspend:        ms,
 			maySafepoint:      sp,
 			mayPanic:          mayPanic[uid],
+			mayRecover:        mayRecover[uid],
 			mayAlloc:          mayAlloc[uid],
 			noNormalSafepoint: pureLeaf,
 			baseMaySuspend:    suspRes.baseMaySusp[uid],
@@ -223,7 +225,7 @@ func (a *analyzeState) solveSafepointAndPanic(
 	slotDelegIDs [][]int,
 	funcSigIdx closedFuncSigIndex,
 	sigIdxByKey map[string]int,
-) (maySP []bool, mayPanic []bool, mayAlloc []bool, slotPanic []bool) {
+) (maySP []bool, mayPanic []bool, mayRecover []bool, mayAlloc []bool, slotPanic []bool, slotRecover []bool) {
 	numFuncs := len(reachFuncs)
 	slotBase := numFuncs
 	sigBase := numFuncs + len(calledSlots)
@@ -231,6 +233,7 @@ func (a *analyzeState) solveSafepointAndPanic(
 
 	maySP = make([]bool, total)
 	mayPanic = make([]bool, total)
+	mayRecover = make([]bool, total)
 	mayAlloc = make([]bool, total)
 	revDeg := make([]int, total)
 
@@ -240,6 +243,7 @@ func (a *analyzeState) solveSafepointAndPanic(
 		if a.slotHasEmbeddedDeleg[sl] {
 			maySP[nid] = true
 			mayPanic[nid] = true
+			mayRecover[nid] = true
 			mayAlloc[nid] = true
 		}
 		if len(targets) == 0 && !a.slotHasEmbeddedDeleg[sl] {
@@ -254,6 +258,7 @@ func (a *analyzeState) solveSafepointAndPanic(
 			} else {
 				maySP[nid] = true
 				mayPanic[nid] = true
+				mayRecover[nid] = true
 				mayAlloc[nid] = true
 			}
 		}
@@ -266,6 +271,7 @@ func (a *analyzeState) solveSafepointAndPanic(
 		maySP[nid] = true
 		if funcSigIdx.unknown[sk] {
 			mayPanic[nid] = true
+			mayRecover[nid] = true
 			mayAlloc[nid] = true
 			continue
 		}
@@ -289,15 +295,13 @@ func (a *analyzeState) solveSafepointAndPanic(
 		s := a.pkgByPath[rec.pkgPath]
 		loopPoll := a.pf.loopPreemptActive && !fs.IsDecl && fs.HasLoop &&
 			!fs.SuppressLoopPreempt && !a.pkgSuppressLoopPreempt[rec.pkgPath]
-		sp := fs.LocalSafepoint || fs.LocalSuspend || fs.HasIndirectCall || loopPoll ||
+		dynIndirect := fs.HasIndirectCall ||
 			fs.ParamCallMask != 0 || len(fs.ParamIfaceCalls) > 0 || len(fs.FactoryClosureCalls) > 0 ||
 			fs.FactoryOwnerParamMask != 0 || len(fs.GlobalFuncCalls) > 0
-		pan := fs.LocalMayPanic || fs.HasIndirectCall || s == nil || s.Reach == nil ||
-			fs.ParamCallMask != 0 || len(fs.ParamIfaceCalls) > 0 || len(fs.FactoryClosureCalls) > 0 ||
-			fs.FactoryOwnerParamMask != 0 || len(fs.GlobalFuncCalls) > 0
-		alloc := fs.LocalAlloc || fs.HasIndirectCall ||
-			fs.ParamCallMask != 0 || len(fs.ParamIfaceCalls) > 0 || len(fs.FactoryClosureCalls) > 0 ||
-			fs.FactoryOwnerParamMask != 0 || len(fs.GlobalFuncCalls) > 0
+		sp := fs.LocalSafepoint || fs.LocalSuspend || loopPoll || dynIndirect
+		pan := fs.LocalMayPanic || s == nil || s.Reach == nil || dynIndirect
+		recov := fs.LocalRecover || dynIndirect
+		alloc := fs.LocalAlloc || dynIndirect
 
 		for _, c := range fs.DirectCalls {
 			if c == "" || isPureStdIntrinsic(c) {
@@ -319,6 +323,7 @@ func (a *analyzeState) solveSafepointAndPanic(
 			} else {
 				sp = true
 				pan = true
+				recov = true
 				alloc = true
 			}
 		}
@@ -329,12 +334,14 @@ func (a *analyzeState) solveSafepointAndPanic(
 			if a.opts.PluginHostOpenWorld || isShared {
 				sp = true
 				pan = true
+				recov = true
 				alloc = true
 			} else if si, ok := slotID[sl]; ok {
 				revDeg[slotBase+si]++
 			} else {
 				sp = true
 				pan = true
+				recov = true
 				alloc = true
 			}
 		}
@@ -345,12 +352,14 @@ func (a *analyzeState) solveSafepointAndPanic(
 			if a.opts.PluginHostOpenWorld || isShared {
 				sp = true
 				pan = true
+				recov = true
 				alloc = true
 			} else if si, ok := slotID[pic.SlotKey]; ok {
 				revDeg[slotBase+si]++
 			} else {
 				sp = true
 				pan = true
+				recov = true
 				alloc = true
 			}
 		}
@@ -366,17 +375,20 @@ func (a *analyzeState) solveSafepointAndPanic(
 			if !funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
 				sp = true
 				pan = true
+				recov = true
 				alloc = true
 			} else if gi, ok := sigIdxByKey[sk]; ok {
 				revDeg[sigBase+gi]++
 			} else {
 				sp = true
 				pan = true
+				recov = true
 				alloc = true
 			}
 		}
 		maySP[uid] = sp
 		mayPanic[uid] = pan
+		mayRecover[uid] = recov
 		mayAlloc[uid] = alloc
 	}
 
@@ -453,7 +465,7 @@ func (a *analyzeState) solveSafepointAndPanic(
 	queue := make([]int, 0, total)
 	inQueue := make([]bool, total)
 	for id := range total {
-		if maySP[id] || mayPanic[id] || mayAlloc[id] {
+		if maySP[id] || mayPanic[id] || mayRecover[id] || mayAlloc[id] {
 			inQueue[id] = true
 			queue = append(queue, id)
 		}
@@ -461,14 +473,16 @@ func (a *analyzeState) solveSafepointAndPanic(
 	for head := 0; head < len(queue); head++ {
 		nid := queue[head]
 		inQueue[nid] = false
-		csp, cp, ca := maySP[nid], mayPanic[nid], mayAlloc[nid]
+		csp, cp, cr, ca := maySP[nid], mayPanic[nid], mayRecover[nid], mayAlloc[nid]
 		for _, parent := range revEdges[revOff[nid]:revOff[nid+1]] {
 			nsp := maySP[parent] || csp
 			np := mayPanic[parent] || cp
+			nr := mayRecover[parent] || cr
 			na := mayAlloc[parent] || ca
-			if nsp != maySP[parent] || np != mayPanic[parent] || na != mayAlloc[parent] {
+			if nsp != maySP[parent] || np != mayPanic[parent] || nr != mayRecover[parent] || na != mayAlloc[parent] {
 				maySP[parent] = nsp
 				mayPanic[parent] = np
+				mayRecover[parent] = nr
 				mayAlloc[parent] = na
 				if !inQueue[parent] {
 					inQueue[parent] = true
@@ -477,5 +491,6 @@ func (a *analyzeState) solveSafepointAndPanic(
 			}
 		}
 	}
-	return maySP[:numFuncs], mayPanic, mayAlloc[:numFuncs], mayPanic[slotBase : slotBase+len(calledSlots)]
+	return maySP[:numFuncs], mayPanic, mayRecover[:numFuncs], mayAlloc[:numFuncs],
+		mayPanic[slotBase : slotBase+len(calledSlots)], mayRecover[slotBase : slotBase+len(calledSlots)]
 }

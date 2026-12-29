@@ -52,7 +52,10 @@ type Options struct {
 	StringOverrides                 map[string]string
 	HideInternalSymbols             bool
 	InlineRuntimeHooks              bool // Attach alwaysinline GC/TLS hooks before Verify/ShardCGU
+	DisableInline                   bool // Honor per-package -gcflags=-l (AttrNoInline + call-site FlagNoInline)
+	DisableOpt                      bool // Honor per-package -gcflags=-N (AttrOptNone | AttrNoInline across LTO)
 	DisableSingleThreadCCallElision bool // Force full m.cState isolation even when !UsesGoSpawn
+	SaturatingFloatToInt            bool // Use saturating float-to-int lowering (-gcflags=-d=converthash=qy)
 }
 
 // MaxScalarAggregateBytes is the Stage 6 scalar-SROA ceiling above which
@@ -133,8 +136,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	}
 
 	// Stage 6.1b: Materialize RTTI type descriptors, synthesized Eq/Hash helpers,
-	// and interface itables.
-	reflectOpts := buildReflectDataOptions(pkg.PkgPath(), facts, opts, tm)
+	// and interface itables. Compute package recover reachability first so
+	// synthesized rtti.thunk.* and rtti.promoted.* wrappers receive ehEnterWrap
+	// and noinline guards whenever their target can reach recover().
+	mayRecover := computePkgMayRecover(pkg)
+	reflectOpts := buildReflectDataOptions(pkg, facts, opts, tm, mayRecover)
 	if err := reflectdata.Lower(pkg, cgu, reflectOpts); err != nil {
 		return nil, fmt.Errorf("lower reflectdata: %w", err)
 	}
@@ -143,7 +149,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// lowering, write barriers, open-coded defer/EH, and C-call boundary + unwind cleanup.
 	tl := newTypeLowerer(pkg, cgu, tm)
 	pl := newPkgLowerer(pkg, cgu, facts, opts, tl)
-	pl.mayRecover = computePkgMayRecover(pkg)
+	pl.mayRecover = mayRecover
 	liveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
 	type shadowJob struct {
 		fnIdx       int
@@ -158,7 +164,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			return err
 		}
 		applyDeferRecoverCallAttrs(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, pl.mayRecover)
-		applyFuncNoUnwindAttr(cgu.Funcs[job.fnIdx], job.fn, job.meta)
+		applyFuncNoUnwindAttr(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts)
 		return nil
 	}
 	shadowJobs := make([]shadowJob, 0, pkg.NumFuncs())
@@ -255,7 +261,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Attach alwaysinline runtime GC/TLS hooks before freezing CGU (ShardCGU
 	// replicates them on demand into referencing shards).
-	if opts.InlineRuntimeHooks {
+	if opts.InlineRuntimeHooks && !opts.DisableInline {
 		if err := AttachRuntimeInlineHooksForTarget(cgu, pkg.WordSize(), opts.Target); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}
@@ -268,14 +274,21 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// Pin &runtime.gTLS in swiftself register on 64-bit native-TLS targets.
 	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target)
 
-	// Stage 6.5a: Target-aware DWARF debug metadata.
+	// Honor per-package -gcflags=-N and -gcflags=-l through LLVM optimization/LTO.
+	applyDisableOptAndInlineAttrs(cgu, opts.DisableOpt, opts.DisableInline)
+
+	if facts != nil && facts.HasPanicOnFault() {
+		for _, fn := range cgu.Funcs {
+			if fn != nil && fn.NumBlocks() > 0 {
+				fn.Spec.Attr |= lir.AttrUWTableAsync
+			}
+		}
+	}
 	if opts.DebugInfo {
 		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target, LineTablesOnly: opts.LineTablesOnly}); err != nil {
 			return nil, fmt.Errorf("lower dwarfgen: %w", err)
 		}
 	}
-
-	// Stage 6.5b: Final structural & large-aggregate verification gates, then freeze.
 	if err := cgu.VerifyAndFreeze(); err != nil {
 		return nil, fmt.Errorf("lower verify: %w", err)
 	}
@@ -457,12 +470,17 @@ func applyShadowAndTLS(
 	prePaths map[goir.TypeID][][]int,
 ) error {
 	var typePaths map[goir.TypeID][][]int
+	disableResumeTLS := false
+	if goFn := tl.pkg.Func(cgu.Funcs[fnIdx].Spec.Sym); goFn.Valid() {
+		disableResumeTLS = !isCoroResumeFunc(tl.pkg, goFn)
+	}
 	in := gcshadow.Input{
 		RootInput:              meta.rootInput,
 		TLSCalls:               meta.tlsCalls,
 		StackRanges:            meta.stackRanges,
 		HasDefer:               meta.hasDefer,
 		RestoreShadowTopOnLPad: restoreLPad,
+		DisableResumeTLSParam:  disableResumeTLS,
 		EHSlot:                 meta.ehSlot,
 		DeferDrainBlk:          meta.deferDrainBlk,
 		DeferDrainExPhi:        meta.deferDrainExPhi,

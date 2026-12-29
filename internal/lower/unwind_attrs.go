@@ -10,23 +10,26 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// maxSlotDeriveDepth bounds the OpFieldPtr/OpGEP/OpBitCast pointer-provenance
-// chain walked when checking whether a memory op targets a defer-live slot.
 const maxSlotDeriveDepth = 8
 
-// applyResumeFuncAttrs configures linkage, visibility, and cold/size
-// optimization attributes for init functions, synthesized coroutine helpers
-// ($resume, $deferUnwind, $resumeUnwind), and cold normal functions.
+func isCoroResumeFunc(_ *goir.Package, fn goir.Func) bool       { return fn.IsCoroResume() }
+func isCoroResumeUnwindFunc(_ *goir.Package, fn goir.Func) bool { return fn.IsCoroResumeUnwind() }
+
+// applyResumeFuncAttrs configures linkage, visibility, and cold/size attrs
+// for init functions, synthesized coro helpers, and cold normal functions.
 func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 	sym := fn.Sym()
+	if fn.IsDefined() && rtcontract.HasAttr(sym, rtcontract.AttrStackRealign) {
+		spec.Attr |= lir.AttrStackRealign
+	}
 	if isLowerInitSym(pkg.PkgPath(), sym) {
 		if !pkg.Policy().IsRuntimePkg() {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
 		}
 		return
 	}
-	if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") {
-		baseSym := strings.TrimSuffix(strings.TrimSuffix(sym, "$deferUnwind"), "$resumeUnwind")
+	if (strings.HasSuffix(sym, "$deferUnwind") && fn.IsWrapper()) || (strings.HasSuffix(sym, "$resumeUnwind") && isCoroResumeUnwindFunc(pkg, fn)) {
+		baseSym := strings.TrimSuffix(strings.TrimSuffix(sym, "$resumeUnwind"), "$deferUnwind")
 		if isParentLinkOnce(pkg, fn, baseSym) {
 			spec.Linkage = lir.LinkWeakODR
 		} else {
@@ -36,18 +39,31 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec) {
 		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
 		return
 	}
-	if !strings.HasSuffix(sym, "$resume") {
+	if !strings.HasSuffix(sym, "$resume") || !isCoroResumeFunc(pkg, fn) {
 		spec.Attr |= classifyNormalFuncSizeAttr(pkg, fn)
 		return
 	}
-	baseSym := strings.TrimSuffix(sym, "$resume")
-	if isParentLinkOnce(pkg, fn, baseSym) {
+	baseSym, meta, hasMeta := resolveCoroOwnerMeta(pkg, sym)
+	if hasMeta && meta.OrigSym != "" {
+		spec.OwnerSym = meta.OrigSym
+	} else {
+		spec.OwnerSym = baseSym
+	}
+	parentSym := strings.TrimSuffix(baseSym, "$deferUnwind")
+	if isParentLinkOnce(pkg, fn, parentSym) {
 		spec.Linkage = lir.LinkWeakODR
 	} else {
 		spec.Linkage = lir.LinkInternal
 	}
 	spec.Vis = lir.VisHidden
-	if meta, ok := pkg.CoroFrameMeta(baseSym); ok {
+	if strings.HasSuffix(baseSym, "$deferUnwind") {
+		spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
+		return
+	}
+	if hasMeta {
+		if meta.IsSingleBody {
+			spec.Attr |= lir.AttrWrapper
+		}
 		if !meta.HasLoopSuspend || meta.NumSites >= 3 || fn.IsNoInline() ||
 			(pkg.PkgPath() != "main" && !pkg.Policy().IsRuntimePkg() && fn.NumBlocks() >= 10) {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrNoInline
@@ -153,9 +169,205 @@ func isDeferThunkSym(sym string) bool {
 	return strings.HasSuffix(sym[:i+1], "$defer")
 }
 
+func isDeferChainWrapSym(sym string) bool {
+	i := len(sym) - 1
+	if i < 6 || sym[i] < '0' || sym[i] > '9' {
+		return false
+	}
+	for i >= 0 && sym[i] >= '0' && sym[i] <= '9' {
+		i--
+	}
+	return strings.HasSuffix(sym[:i+1], "$dwrap")
+}
+
+func trimResumeSuffix(sym string) string {
+	if strings.HasSuffix(sym, "$sb$resume") {
+		return strings.TrimSuffix(sym, "$sb$resume")
+	}
+	return strings.TrimSuffix(sym, "$resume")
+}
+
+func isAnyDeferChainWrapSym(sym string) bool {
+	sym = trimResumeSuffix(sym)
+	if strings.HasSuffix(sym, "$dwrap") {
+		return true
+	}
+	i := len(sym) - 1
+	for i >= 0 && ((sym[i] >= '0' && sym[i] <= '9') || sym[i] == '_') {
+		i--
+	}
+	return i < len(sym)-1 && strings.HasSuffix(sym[:i+1], "$dwrap")
+}
+
+func resolveCoroOwnerMeta(pkg *goir.Package, resumeSym string) (string, goir.CoroFrameMeta, bool) {
+	if pkg != nil {
+		if meta, ok := pkg.CoroFrameMetaByResume(resumeSym); ok {
+			return meta.OrigSym, meta, true
+		}
+		// Fallback for synthetic tests attaching CoroFrameMeta without ResumeSym.
+		if base := strings.TrimSuffix(resumeSym, "$resume"); base != resumeSym {
+			if meta, ok := pkg.CoroFrameMeta(base); ok {
+				return base, meta, true
+			}
+		}
+		if base := trimResumeSuffix(resumeSym); base != resumeSym {
+			if meta, ok := pkg.CoroFrameMeta(base); ok {
+				return base, meta, true
+			}
+		}
+	}
+	return trimResumeSuffix(resumeSym), goir.CoroFrameMeta{}, false
+}
+
+func isCoroDeferUnwindFunc(pkg *goir.Package, fn goir.Func) bool {
+	if !fn.IsWrapper() {
+		return false
+	}
+	sym := fn.Sym()
+	if strings.HasSuffix(sym, "$deferUnwind") ||
+		(strings.HasSuffix(sym, "$resumeUnwind") && fn.IsCoroResumeUnwind()) ||
+		strings.HasSuffix(sym, ".$deferChain") {
+		return true
+	}
+	if fn.IsCoroResume() {
+		if origSym, _, ok := resolveCoroOwnerMeta(pkg, sym); ok && pkg != nil {
+			if ownerFn := pkg.Func(origSym); ownerFn.Valid() && ownerFn.IsWrapper() &&
+				(strings.HasSuffix(origSym, "$deferUnwind") || strings.HasSuffix(origSym, ".$deferChain")) {
+				return true
+			}
+		}
+		return strings.HasSuffix(sym, "$deferUnwind$resume") ||
+			strings.HasSuffix(sym, ".$deferChain$resume")
+	}
+	return false
+}
+
+func isRecoverOnlyDeferThunk(fn goir.Func) bool {
+	if !fn.Valid() || !fn.IsDefined() || fn.NumBlocks() != 1 {
+		return false
+	}
+	b := fn.BlockAt(0)
+	sawRecover := false
+	for vi := range b.NumValues() {
+		switch b.Value(vi).Op() {
+		case goir.OpRecover:
+			sawRecover = true
+		case goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall, goir.OpDeferPush, goir.OpPanic:
+			return false
+		}
+	}
+	return sawRecover
+}
+
+func symMayRecoverForPkg(pkg *goir.Package, facts *ipa.ProgramFacts, mayRecover map[string]bool, sym string) bool {
+	if sym == "" {
+		return true
+	}
+	if facts != nil {
+		if f := facts.Func(sym); f.Reachable() {
+			return f.MayRecover()
+		}
+	}
+	if pkg != nil && pkg.Func(sym).IsDefined() {
+		return mayRecover == nil || mayRecover[sym]
+	}
+	return !isKnownNoRecoverCall(sym)
+}
+
+const (
+	ehWrapKindDeferUnwind = 1
+	ehWrapKindSingleBody  = 3
+	ehWrapKindTransparent = 4
+)
+
+func isReflectTransparentBridgeSym(pkgPath, sym string) bool {
+	switch pkgPath {
+	case "reflect":
+		return sym == "reflect.callReflect" || sym == "reflect.callMethod" ||
+			sym == "reflect.Value.call" || sym == "(reflect.Value).call"
+	case "runtime":
+		return sym == "runtime.reflectcall" || sym == "runtime.rtReflectCallDispatch"
+	}
+	return false
+}
+
+// ehWrapKind returns the runtime.ehEnterWrap kind for compiler-synthesized
+// transparent EH wrappers (carried via goir.PolicyWrapper -> lir.AttrWrapper),
+// genuine reflect/runtime dispatch bridges (initial and synthesized resumes),
+// and single-body $sb$resume trampolines so direct-defer recover() and active
+// physical Callers work identically without symbols or PCLN.
+func (fl *funcLowerer) ehWrapKind() int64 {
+	if fl.pl.opts.Target != nil && (fl.pl.opts.Target.IsWasm() || fl.pl.opts.Target.IsBareMetal()) {
+		return 0
+	}
+	pkgPath := fl.pl.pkg.PkgPath()
+	sym := fl.goFn.Sym()
+	ownerSym := sym
+	if fl.isResumeFn {
+		origSym, meta, hasMeta := resolveCoroOwnerMeta(fl.pl.pkg, sym)
+		if hasMeta {
+			ownerSym = origSym
+			if meta.IsSingleBody && pkgPath != "runtime" {
+				return ehWrapKindSingleBody
+			}
+		}
+	}
+	if isReflectTransparentBridgeSym(pkgPath, ownerSym) {
+		return ehWrapKindTransparent
+	}
+	if pkgPath == "runtime" {
+		return 0
+	}
+	if isCoroDeferUnwindFunc(fl.pl.pkg, fl.goFn) {
+		return ehWrapKindDeferUnwind
+	}
+	// Require positive compiler provenance (goir.PolicyWrapper or lir.AttrWrapper).
+	if !fl.goFn.IsWrapper() && !fl.lirFn.Spec.HasAttr(lir.AttrWrapper) {
+		return 0
+	}
+	if isRecoverOnlyDeferThunk(fl.goFn) {
+		return 0
+	}
+	if symMayRecoverForPkg(fl.pl.pkg, fl.pl.facts, fl.pl.mayRecover, sym) {
+		return ehWrapKindTransparent
+	}
+	return 0
+}
+
+func (fl *funcLowerer) emitEHWrapEnter(b0 ssa.BlockID) {
+	kind := fl.ehWrapKind()
+	if kind == 0 {
+		return
+	}
+	// Prevent LLVM from inlining an ehEnterWrap-instrumented wrapper into a
+	// user caller (which would mark the caller's FP transparent) or tail-calling
+	// past ehLeaveWrap.
+	fl.lirFn.Spec.Attr |= lir.AttrNoInline | lir.AttrNoTailCalls
+	if fl.meta != nil {
+		fl.meta.hasEHWrap = true
+	}
+	kVal := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.i32T, kind, "")
+	tok := fl.lirFn.AddValue(b0, lir.OpCall, fl.tl.i32T, 0, "runtime.ehEnterWrap", kVal)
+	fl.lirFn.Value(tok).AddFlags(lir.FlagNoUnwind)
+	fl.ehWrapTok = tok
+}
+
+func (fl *funcLowerer) emitEHWrapLeaves() {
+	if fl.ehWrapTok == ssa.NoValue {
+		return
+	}
+	for bi := range fl.lirFn.NumBlocks() {
+		bid := ssa.BlockID(bi)
+		if fl.lirFn.Block(bid).Kind() == lir.BlockRet {
+			leave := fl.lirFn.AddValue(bid, lir.OpCall, fl.tl.voidT, 0, "runtime.ehLeaveWrap", fl.ehWrapTok)
+			fl.lirFn.Value(leave).AddFlags(lir.FlagNoUnwind)
+		}
+	}
+}
+
 func isRuntimeRecoverFrameSym(sym string) bool {
 	switch sym {
-	case "runtime.gorecover", "runtime.ehRecoverDirect",
+	case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
 		"runtime.reflectcall", "runtime.reflectcall$resume",
 		"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
 		"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",
@@ -217,9 +429,12 @@ func computePkgMayRecover(pkg *goir.Package) map[string]bool {
 			continue
 		}
 		sym := fn.Sym()
-		if strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
+		if (fn.IsWrapper() && (strings.HasSuffix(sym, "$deferUnwind") ||
+			(strings.HasSuffix(sym, "$resumeUnwind") && fn.IsCoroResumeUnwind()) ||
+			(strings.HasSuffix(sym, "$deferUnwind$resume") && fn.IsCoroResume()) ||
 			strings.HasSuffix(sym, ".$deferChain") ||
-			isDeferThunkSym(sym) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
+			(strings.HasSuffix(sym, ".$deferChain$resume") && fn.IsCoroResume()) ||
+			isDeferThunkSym(sym) || isAnyDeferChainWrapSym(sym))) || (isRuntimePkg && isRuntimeRecoverFrameSym(sym)) {
 			mark(sym)
 		}
 		for bi := range fn.NumBlocks() {
@@ -424,10 +639,14 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 		}
 	}
 	sym := goFn.Sym()
-	isUnwindHelper := strings.HasSuffix(sym, "$deferUnwind") || strings.HasSuffix(sym, "$resumeUnwind") ||
-		strings.HasSuffix(sym, ".$deferChain")
-	isExprWrapper := strings.HasSuffix(sym, "$expr")
-	if isUnwindHelper || isExprWrapper {
+	isUnwindHelper := goFn.IsWrapper() && (strings.HasSuffix(sym, "$deferUnwind") ||
+		(strings.HasSuffix(sym, "$resumeUnwind") && goFn.IsCoroResumeUnwind()) ||
+		(strings.HasSuffix(sym, "$deferUnwind$resume") && goFn.IsCoroResume()) ||
+		strings.HasSuffix(sym, ".$deferChain") ||
+		(strings.HasSuffix(sym, ".$deferChain$resume") && goFn.IsCoroResume()))
+	isExprWrapper := goFn.IsWrapper() && strings.HasSuffix(sym, "$expr")
+	hasEHWrap := meta != nil && meta.hasEHWrap
+	if isUnwindHelper || isExprWrapper || hasEHWrap {
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
@@ -439,7 +658,10 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 				if v.Op != lir.OpCall || isInternalDeferRuntimeHelper(v.AuxSym) {
 					continue
 				}
-				if isUnwindHelper {
+				if isUnwindHelper || hasEHWrap {
+					// Never inline a user callee into an ehEnterWrap-instrumented
+					// transparent wrapper (would erase the user callee's frame
+					// boundary and allow indirect recover() to swallow panics).
 					v.AddFlags(lir.FlagNoInline)
 					continue
 				}
@@ -455,11 +677,20 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 }
 
 // applyFuncNoUnwindAttr marks fn with lir.AttrNoUnwind when it has no defers
-// and every call in its finalized LIR is proven non-unwinding (zero
-// BlockInvoke, zero OpLandingPad/OpResume, zero non-FlagNoUnwind calls),
-// letting LLVM omit uwtable(sync) and .eh_frame unwind metadata soundly.
-func applyFuncNoUnwindAttr(fn *lir.Func, goFn goir.Func, meta *funcLowerMeta) {
-	if fn == nil || fn.NumBlocks() == 0 || meta == nil || meta.hasDefer {
+// and every call in its finalized LIR is proven non-unwinding. When
+// facts.HasPanicOnFault() is true, all defined functions receive AttrUWTableAsync
+// and non-runtime functions omit AttrNoUnwind so calls remain unwindable.
+func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts) {
+	if fn == nil || fn.NumBlocks() == 0 {
+		return
+	}
+	if facts != nil && facts.HasPanicOnFault() {
+		fn.Spec.Attr |= lir.AttrUWTableAsync
+		if pkg == nil || !pkg.Policy().IsRuntimePkg() {
+			return
+		}
+	}
+	if meta == nil || meta.hasDefer {
 		return
 	}
 	if rtcontract.Lookup(goFn.Sym()).HasAny(rtcontract.AttrDirectPanic | rtcontract.AttrNeedsUnwindTable) {
@@ -483,4 +714,33 @@ func applyFuncNoUnwindAttr(fn *lir.Func, goFn goir.Func, meta *funcLowerMeta) {
 		}
 	}
 	fn.Spec.Attr |= lir.AttrNoUnwind
+}
+
+// applyDisableOptAndInlineAttrs propagates per-package -gcflags=-N/-l through LLVM/LTO.
+func applyDisableOptAndInlineAttrs(cgu *lir.CGU, disableOpt, disableInline bool) {
+	if cgu == nil || (!disableOpt && !disableInline) {
+		return
+	}
+	for _, fn := range cgu.Funcs {
+		if fn == nil || fn.NumBlocks() == 0 || fn.Spec.Linkage == lir.LinkAvailableExternally {
+			continue
+		}
+		if disableOpt {
+			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint | lir.AttrOptSize | lir.AttrMinSize)) |
+				lir.AttrOptNone | lir.AttrNoInline
+		}
+		if disableInline {
+			fn.Spec.Attr = (fn.Spec.Attr &^ (lir.AttrAlwaysInline | lir.AttrInlineHint)) | lir.AttrNoInline
+			for bi := range fn.NumBlocks() {
+				b := fn.Block(ssa.BlockID(bi))
+				for vi := range b.NumValues() {
+					v := fn.Value(b.ValueID(vi))
+					if (v.Op == lir.OpCall || v.Op == lir.OpCallIndirect) &&
+						!strings.HasPrefix(v.AuxSym, "llvm.") {
+						v.AddFlags(lir.FlagNoInline)
+					}
+				}
+			}
+		}
+	}
 }

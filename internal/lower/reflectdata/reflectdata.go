@@ -87,6 +87,11 @@ type Options struct {
 	// cannot strip descriptors referenced across packages by guarded
 	// devirtualization ($type.<recv>) while link-time GC still strips dead types.
 	KeepAuthoritativeMethodTypes bool
+	// EmitEHWrap enables symbol-independent runtime.ehEnterWrap/ehLeaveWrap
+	// guards on synthesized rtti.thunk.* and rtti.promoted.* wrappers whose
+	// target may reach recover() (native EH targets only).
+	EmitEHWrap bool
+	MayRecover func(sym string) bool
 	// Types optionally supplies a shared Stage 6 physical type mapper so
 	// reflectdata, staticdata, and lower reuse identical lir.TypeIDs.
 	Types *typelayout.Mapper
@@ -218,8 +223,8 @@ type emitter struct {
 	symCanonical      map[string]string
 	descCache         map[goir.TypeID]string
 	keyCache          map[goir.TypeID]string
-	ptrToType         map[goir.TypeID]goir.Type
-	sliceToElem       map[goir.TypeID]goir.Type
+	ptrToType         map[string]goir.Type
+	sliceToElem       map[string]goir.Type
 	unnamedFuncByDesc map[string]goir.Type
 	methodsByTy       map[string][]concreteMethod
 	callMethodsByTy   map[string][]concreteMethod
@@ -269,8 +274,8 @@ func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
 		symCanonical:      make(map[string]string, pkg.NumTypes()),
 		descCache:         make(map[goir.TypeID]string, pkg.NumTypes()),
 		keyCache:          make(map[goir.TypeID]string, pkg.NumTypes()),
-		ptrToType:         make(map[goir.TypeID]goir.Type),
-		sliceToElem:       make(map[goir.TypeID]goir.Type),
+		ptrToType:         make(map[string]goir.Type),
+		sliceToElem:       make(map[string]goir.Type),
 		unnamedFuncByDesc: make(map[string]goir.Type),
 		methodsByTy:       make(map[string][]concreteMethod),
 		anonMethodsByKey:  make(map[string][]concreteMethod),
@@ -287,14 +292,16 @@ func (e *emitter) indexAuxTypes() {
 		switch t.Kind() {
 		case goir.TypePointer:
 			if elem := t.Elem(); isDataType(elem) {
-				if _, ok := e.ptrToType[elem.ID()]; !ok {
-					e.ptrToType[elem.ID()] = t
+				desc := e.typeDesc(elem)
+				if _, ok := e.ptrToType[desc]; !ok {
+					e.ptrToType[desc] = t
 				}
 			}
 		case goir.TypeSlice:
 			if elem := t.Elem(); isDataType(elem) {
-				if _, ok := e.sliceToElem[elem.ID()]; !ok {
-					e.sliceToElem[elem.ID()] = t
+				desc := e.typeDesc(elem)
+				if _, ok := e.sliceToElem[desc]; !ok {
+					e.sliceToElem[desc] = t
 				}
 			}
 		case goir.TypeFunc:
@@ -553,7 +560,7 @@ func (e *emitter) collectConcreteMethods() {
 		}
 	}
 	for _, recvT := range anonValRecvs {
-		ptrT, ok := e.ptrToType[recvT.ID()]
+		ptrT, ok := e.ptrToType[e.typeDesc(recvT)]
 		if !ok {
 			continue
 		}

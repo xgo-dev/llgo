@@ -140,6 +140,15 @@ func ehBacktraceSupported() bool { return true }
 //go:noinline
 //go:nosplit
 func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int {
+	return ehBacktraceWithFP(skip+1, pcs, entries, nil, maxFrames, maxEntries)
+}
+
+// ehBacktraceWithFP captures up to maxFrames return addresses, function entry
+// addresses, and (when fps != nil) canonical Win64 EstablisherFrames.
+//
+//go:noinline
+//go:nosplit
+func ehBacktraceWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntries int) int {
 	if maxFrames <= 0 || pcs == nil {
 		return 0
 	}
@@ -162,7 +171,7 @@ func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int
 	if maxSteps > 16448 {
 		maxSteps = 16448
 	}
-	for step := 0; step < maxSteps && count < maxFrames; step++ {
+	for step := 0; step < maxSteps; step++ {
 		pc := uintptr(ctx.rip)
 		if pc == 0 {
 			break
@@ -171,8 +180,27 @@ func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int
 		var imageBase uintptr
 		fn := winRtlLookupFunctionEntry(pc, &imageBase, nil)
 		var entry uintptr
-		if fn != nil {
+		var establisher uintptr
+		if fn == nil {
+			if ctx.rsp == 0 {
+				break
+			}
+			establisher = uintptr(ctx.rsp)
+			ctx.rip = *(*uint64)(unsafe.Pointer(uintptr(ctx.rsp)))
+			ctx.rsp += 8
+		} else {
 			entry = imageBase + uintptr(fn.beginAddress)
+			var handlerData unsafe.Pointer
+			winRtlVirtualUnwind(winUnwFlagNHandler, imageBase, pc, fn, ctx, &handlerData, &establisher, nil)
+		}
+		if count >= maxFrames {
+			if fps != nil && establisher != 0 && count > 0 {
+				prevOff := uintptr(count-1) * ptrSz
+				if *(*uintptr)(unsafe.Add(unsafe.Pointer(fps), prevOff)) == establisher {
+					*(*uintptr)(unsafe.Add(unsafe.Pointer(fps), prevOff)) = 0
+				}
+			}
+			break
 		}
 		if seen < skip {
 			seen++
@@ -182,23 +210,21 @@ func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int
 			if entries != nil && count < maxEntries {
 				*(*uintptr)(unsafe.Add(unsafe.Pointer(entries), off)) = entry
 			}
+			if fps != nil {
+				*(*uintptr)(unsafe.Add(unsafe.Pointer(fps), off)) = establisher
+				if count > 0 && establisher != 0 {
+					prevOff := uintptr(count-1) * ptrSz
+					if *(*uintptr)(unsafe.Add(unsafe.Pointer(fps), prevOff)) == establisher {
+						*(*uintptr)(unsafe.Add(unsafe.Pointer(fps), prevOff)) = 0
+					}
+				}
+			}
 			count++
-			if count >= maxFrames {
+			if count >= maxFrames && fps == nil {
 				break
 			}
 		}
-		if fn == nil {
-			if ctx.rsp == 0 {
-				break
-			}
-			ctx.rip = *(*uint64)(unsafe.Pointer(uintptr(ctx.rsp)))
-			ctx.rsp += 8
-			continue
-		}
-		var handlerData unsafe.Pointer
-		var establisher uintptr
-		winRtlVirtualUnwind(winUnwFlagNHandler, imageBase, pc, fn, ctx, &handlerData, &establisher, nil)
-		if ctx.rsp < prevRSP || (ctx.rsp == prevRSP && uintptr(ctx.rip) == pc) {
+		if fn != nil && (ctx.rsp < prevRSP || (ctx.rsp == prevRSP && uintptr(ctx.rip) == pc)) {
 			break
 		}
 	}

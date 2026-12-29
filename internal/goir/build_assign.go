@@ -175,6 +175,10 @@ func (fl *funcLowerer) prepareAddrTarget(e ast.Expr) (int, []addrStep) {
 
 	case *ast.IndexExpr:
 		baseT := fl.exprConcreteType(x.X)
+		checkPos := x.Lbrack
+		if !checkPos.IsValid() {
+			checkPos = x.Pos()
+		}
 		switch u := gotypes.Unalias(baseT).Underlying().(type) {
 		case *gotypes.Slice:
 			sVal := fl.lowerExpr(x.X)
@@ -182,7 +186,7 @@ func (fl *funcLowerer) prepareAddrTarget(e ast.Expr) (int, []addrStep) {
 			elemPtrTID := fl.b.types.ptrTo(fl.b.types.lower(u.Elem()))
 			return sVal, []addrStep{{
 				kind:       addrStepSliceIndex,
-				pos:        x.Pos(),
+				pos:        checkPos,
 				idxVal:     idxVal,
 				elemPtrTID: elemPtrTID,
 			}}
@@ -192,7 +196,7 @@ func (fl *funcLowerer) prepareAddrTarget(e ast.Expr) (int, []addrStep) {
 			elemPtrTID := fl.b.types.ptrTo(fl.b.types.lower(u.Elem()))
 			steps = append(steps, addrStep{
 				kind:       addrStepArrayIndex,
-				pos:        x.Pos(),
+				pos:        checkPos,
 				arrLen:     u.Len(),
 				idxVal:     idxVal,
 				elemPtrTID: elemPtrTID,
@@ -205,7 +209,7 @@ func (fl *funcLowerer) prepareAddrTarget(e ast.Expr) (int, []addrStep) {
 			elemPtrTID := fl.b.types.ptrTo(fl.b.types.lower(arrT.Elem()))
 			return arrPtr, []addrStep{{
 				kind:         addrStepArrayIndex,
-				pos:          x.Pos(),
+				pos:          checkPos,
 				needNilCheck: true,
 				arrLen:       arrT.Len(),
 				idxVal:       idxVal,
