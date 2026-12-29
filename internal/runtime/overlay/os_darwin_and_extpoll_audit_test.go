@@ -17,7 +17,7 @@ func TestDarwinYieldExtPollHandoffAndPanicTraceInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read runtime/%s: %v", name, err)
 		}
-		return string(b)
+		return strings.ReplaceAll(string(b), "\r\n", "\n")
 	}
 	parseOverlayFunc := func(name, fnName string) *ast.FuncDecl {
 		t.Helper()
