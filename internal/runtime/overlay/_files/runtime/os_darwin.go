@@ -233,7 +233,14 @@ func osSleepNs(ns int64) {
 }
 
 //go:nosplit
-func osYield() { darwinSchedYield() }
+func osYield() {
+	// Match Go's runtime/os_darwin.go: macOS sched_yield (swtch_pri) depresses
+	// thread priority for ~10 ms under contention, causing multi-millisecond STW
+	// pause spikes. A 1 us nanosleep yields the CPU without priority depression.
+	var ts darwinTimespec
+	ts.nsec = 1000
+	darwinNanosleep(&ts, nil)
+}
 
 //go:nosplit
 func osExit(code int32) { darwinExit(code) }
