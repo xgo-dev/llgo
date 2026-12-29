@@ -1,0 +1,23 @@
+{
+	"inherits": ["xtensa"],
+	"llvm-target": "xtensa",
+	"cpu": "esp32s3",
+	"features": "+bool,+clamps,+coprocessor,+debug,+density,+dfpaccel,+div32,+esp32s3ops,+exception,+fp,+highpriinterrupts,+interrupt,+loop,+mac16,+minmax,+miscsr,+mul32,+mul32high,+nsa,+prid,+regprotect,+rvector,+s32c1i,+sext,+threadptr,+windowed",
+	"build-tags": ["esp32s3", "esp"],
+	"serial": "usb",
+	"linker": "ld.lld",
+	"default-stack-size": 8192,
+	"rtlib": "compiler-rt",
+	"libc": "newlib-esp32",
+	"cflags": ["-DESP32S3_XIP=1"],
+	"linkerscript": "targets/esp32s3.memory.ld",
+	"binary-format": "esp32s3",
+	"flash-command": "esptool.py --chip=esp32s3 --port {port} --connect-attempts 1 write_flash 0x0 {bin}",
+	"serial-port": ["303a:1001"],
+	"emulator": "esp-emu --chip esp32s3 --firmware {img} --console usb-jtag --timeout 30s",
+	"extra-files": [
+		"targets/device/esp/esp32s3.S",
+		"targets/device/esp/esp32s3.c"
+	],
+	"gdb": ["xtensa-esp32s3-elf-gdb"]
+}

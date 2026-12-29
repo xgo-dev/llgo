@@ -36,3 +36,43 @@ func TestESP32C3FlashSectionBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestESP32S3FlashRegion(t *testing.T) {
+	for _, addr := range []uint32{0x3C000000, 0x3C010000, 0x42000000, 0x42010000} {
+		if !esp32s3FlashRegion(addr) {
+			t.Errorf("flash address %#x not recognized", addr)
+		}
+	}
+	for _, addr := range []uint32{0x3FC88000, 0x40378000, 0x60000000} {
+		if esp32s3FlashRegion(addr) {
+			t.Errorf("RAM address %#x classified as flash", addr)
+		}
+	}
+}
+
+func TestESP32S3FlashOffset(t *testing.T) {
+	// IROM starts on a fresh page after the RAM image.
+	if got := esp32s3FlashOffset(0x9c0, 0x42000000); got != 0x10000 {
+		t.Errorf("IROM offset = %#x, want 0x10000", got)
+	}
+	// DROM virtual address already starts at MMU index 1 (after one IROM
+	// page), so it lands two pages in.
+	if got := esp32s3FlashOffset(0x195f4, 0x3c010000); got != 0x20000 {
+		t.Errorf("DROM offset = %#x, want 0x20000", got)
+	}
+	// The low 16 bits of the virtual address are preserved within a page.
+	if got := esp32s3FlashOffset(0x10000, 0x3c012345); got != 0x12345 {
+		t.Errorf("offset = %#x, want 0x12345", got)
+	}
+}
+
+func TestESP32S3FlashSectionAppend(t *testing.T) {
+	out := bytes.NewBuffer([]byte{0xe9, 1})
+	appendESP32S3FlashSections(out,
+		&espImageSegment{data: []byte{1, 2}}, 4,
+		&espImageSegment{data: []byte{3, 4}}, 8)
+	want := []byte{0xe9, 1, 0, 0, 1, 2, 0, 0, 3, 4}
+	if !bytes.Equal(out.Bytes(), want) {
+		t.Fatalf("image = %x, want %x", out.Bytes(), want)
+	}
+}

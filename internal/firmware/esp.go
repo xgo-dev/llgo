@@ -73,6 +73,15 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 				continue
 			}
 		}
+		if chip == "esp32s3" && esp32s3FlashRegion(addr) {
+			// Flash-mapped sections are not ROM-loaded segments: the startup
+			// code maps them through the cache MMU after the RAM image.
+			for len(data)%4 != 0 {
+				data = append(data, 0)
+			}
+			flashSegments = append(flashSegments, &espImageSegment{addr: addr, data: data})
+			continue
+		}
 		for len(data)%4 != 0 {
 			// The ROM loads segments in 4-byte units.
 			data = append(data, 0)
@@ -82,6 +91,20 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 
 	// Sort the segments by address. This is what esptool does too.
 	sort.SliceStable(segments, func(i, j int) bool { return segments[i].addr < segments[j].addr })
+
+	// ESP32-S3: compute the flash offsets of the IROM/DROM sections (placed
+	// after the RAM image, each on a 64 KiB MMU page boundary matching its
+	// VMA low bits), and patch their physical page addresses into the RAM
+	// image where the startup code reads them.
+	var s3Irom, s3Drom *espImageSegment
+	var s3IromOffset, s3DromOffset int
+	if chip == "esp32s3" && len(flashSegments) > 0 {
+		var err error
+		s3Irom, s3Drom, s3IromOffset, s3DromOffset, err = prepareESP32S3Flash(inf, segments, flashSegments)
+		if err != nil {
+			return err
+		}
+	}
 
 	// esp32s31: the second-stage bootloader verifies every flash-mapped (XIP)
 	// segment with `data_offset % mmu_page_size == load_addr % mmu_page_size`
@@ -148,11 +171,12 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 		"esp32":    0x0000,
 		"esp32c3":  0x0005,
 		"esp32s31": 0x0020,
+		"esp32s3":  0x0009,
 	}[chip]
 
 	// Image header.
 	switch chip {
-	case "esp32", "esp32c3", "esp32s31":
+	case "esp32", "esp32c3", "esp32s31", "esp32s3":
 		// Header format:
 		// https://github.com/espressif/esp-idf/blob/v4.3/components/bootloader_support/include/esp_app_format.h#L71
 		// Note: not adding a SHA256 hash as the binary is modified by
@@ -240,6 +264,10 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 		}
 	}
 
+	if chip == "esp32s3" && s3Irom != nil && s3Drom != nil {
+		appendESP32S3FlashSections(outf, s3Irom, s3IromOffset, s3Drom, s3DromOffset)
+	}
+
 	// QEMU (or more precisely, qemu-system-xtensa from Espressif) expects the
 	// image to be a certain size.
 	if makeImage {
@@ -285,4 +313,118 @@ func appendESP32C3FlashSections(out *bytes.Buffer, sections []*espImageSegment) 
 		out.Write(section.data)
 	}
 	return nil
+}
+
+// esp32s3FlashRegion reports whether addr is one of the ESP32-S3 flash XIP
+// windows: DROM at 0x3C000000 and IROM at 0x42000000.
+func esp32s3FlashRegion(addr uint32) bool {
+	return (addr >= 0x3C000000 && addr < 0x3D000000) ||
+		(addr >= 0x42000000 && addr < 0x44000000)
+}
+
+// prepareESP32S3Flash computes where the IROM (.text) and DROM (.rodata)
+// sections sit in the flash image and patches the physical page addresses the
+// startup code reads (_irom_flash_addr, _drom_flash_addr) in the RAM segments.
+//
+// The image layout matches the ROM-loaded RAM part (header + RAM segments +
+// checksum + SHA-256) followed, at 64 KiB page boundaries whose low bits match
+// the section VMA, by the raw IROM and DROM payloads. The cache MMU maps whole
+// 64 KiB pages, so only the page-aligned physical address is recorded.
+func prepareESP32S3Flash(inf *elf.File, segments, flashSegments []*espImageSegment) (irom, drom *espImageSegment, iromOffset, dromOffset int, err error) {
+	const pageSize = 0x10000
+	var iromData, dromData []byte
+	var iromAddr, dromAddr uint32
+	for _, seg := range flashSegments {
+		switch {
+		case seg.addr >= 0x42000000 && seg.addr < 0x44000000:
+			iromAddr = seg.addr
+			iromData = append(iromData, seg.data...)
+		case seg.addr >= 0x3C000000 && seg.addr < 0x3D000000:
+			dromAddr = seg.addr
+			dromData = append(dromData, seg.data...)
+		}
+	}
+	if len(iromData) == 0 || len(dromData) == 0 {
+		return nil, nil, 0, 0, fmt.Errorf("ESP32-S3: missing IROM or DROM section")
+	}
+
+	// RAM image size: 24-byte header, 8-byte header + data per segment,
+	// footer padded to 16 bytes including checksum, 32-byte SHA-256.
+	ramImageSize := 24
+	for _, seg := range segments {
+		ramImageSize += 8 + len(seg.data)
+	}
+	ramImageSize += 16 - ramImageSize%16
+	ramImageSize += 32
+
+	iromOffset = esp32s3FlashOffset(ramImageSize, iromAddr)
+	dromOffset = esp32s3FlashOffset(iromOffset+len(iromData), dromAddr)
+	if dromOffset+len(dromData) > espFlashImageSize {
+		return nil, nil, 0, 0, fmt.Errorf("ESP32-S3: flash sections exceed 4 MiB image")
+	}
+
+	irom = &espImageSegment{addr: iromAddr, data: iromData}
+	drom = &espImageSegment{addr: dromAddr, data: dromData}
+
+	syms, err := inf.Symbols()
+	if err != nil {
+		return nil, nil, 0, 0, fmt.Errorf("ESP32-S3: reading symbols: %w", err)
+	}
+	patch := func(name string, value uint32) error {
+		var addr uint64
+		found := false
+		for _, s := range syms {
+			if s.Name == name {
+				addr = s.Value
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("ESP32-S3: symbol %s not found", name)
+		}
+		for _, seg := range segments {
+			start := uint64(seg.addr)
+			end := start + uint64(len(seg.data))
+			if addr >= start && addr+4 <= end {
+				off := int(addr - start)
+				binary.LittleEndian.PutUint32(seg.data[off:], value)
+				return nil
+			}
+		}
+		return fmt.Errorf("ESP32-S3: symbol %s (0x%x) not in a RAM segment", name, addr)
+	}
+	if err := patch("_irom_flash_addr", uint32(iromOffset)&^uint32(pageSize-1)); err != nil {
+		return nil, nil, 0, 0, err
+	}
+	if err := patch("_drom_flash_addr", uint32(dromOffset)&^uint32(pageSize-1)); err != nil {
+		return nil, nil, 0, 0, err
+	}
+	return irom, drom, iromOffset, dromOffset, nil
+}
+
+// esp32s3FlashOffset returns the first flash offset at or after minOffset that
+// is congruent to addr modulo the 64 KiB cache MMU page size. The cache maps
+// whole pages, so the section must be placed at an offset whose low bits match
+// its virtual address for the XIP address to resolve to the same bytes.
+func esp32s3FlashOffset(minOffset int, addr uint32) int {
+	const pageSize = 0x10000
+	offset := (minOffset &^ (pageSize - 1)) + int(addr&(pageSize-1))
+	if offset < minOffset {
+		offset += pageSize
+	}
+	return offset
+}
+
+// appendESP32S3FlashSections appends the IROM and DROM payloads at their
+// computed flash offsets, zero-padding the gaps.
+func appendESP32S3FlashSections(out *bytes.Buffer, irom *espImageSegment, iromOffset int, drom *espImageSegment, dromOffset int) {
+	if out.Len() < iromOffset {
+		out.Write(make([]byte, iromOffset-out.Len()))
+	}
+	out.Write(irom.data)
+	if out.Len() < dromOffset {
+		out.Write(make([]byte, dromOffset-out.Len()))
+	}
+	out.Write(drom.data)
 }
