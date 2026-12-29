@@ -938,6 +938,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	prog.EnableFuncInfoSites(shouldEnablePCLNSites(conf, funcInfo))
 	sizes := func(sizes types.Sizes, _, _ string) types.Sizes {
 		sizes = effectiveTypeSizes(sizes, export.WasmProfile)
+		sizes = targetTypeSizes(prog, sizes)
 		return prog.TypeSizes(sizes)
 	}
 	dedup := packages.NewDeduper()
@@ -2124,6 +2125,21 @@ func applyWasmGCLinkFlags(conf *Config, export *crosscompile.Export) {
 	if !slices.Contains(export.LDFLAGS, "-sMALLOC=none") {
 		export.LDFLAGS = append(export.LDFLAGS, "-sMALLOC=none")
 	}
+}
+
+// targetTypeSizes reconciles the go/types layout with the target ABI. On
+// 32-bit targets whose ABI aligns 64-bit scalars to eight bytes (arm, riscv32)
+// LLVM lays out ordinary Go aggregates with that alignment while gc's arm
+// sizes record four-byte alignment. unsafe.Sizeof/Offsetof constants, the
+// runtime type metadata and map buckets must describe the same bytes the code
+// generator writes, so use the eight-byte alignment gc's amd64p32 port records
+// for the same word size.
+func targetTypeSizes(prog llssa.Program, sizes types.Sizes) types.Sizes {
+	if prog.GoWordSize() == 4 && sizes != nil &&
+		prog.AlignOf(prog.Int64()) > uint64(sizes.Alignof(types.Typ[types.Int64])) {
+		return types.SizesFor("gc", "amd64p32")
+	}
+	return sizes
 }
 
 func effectiveTypeSizes(sizes types.Sizes, profile crosscompile.WasmProfile) types.Sizes {

@@ -1333,6 +1333,37 @@ func TestEffectiveWasmTypeSizes(t *testing.T) {
 	}
 }
 
+func TestTargetTypeSizesMatchNative64BitAlignment(t *testing.T) {
+	// A 32-bit target whose ABI aligns 64-bit scalars to eight bytes keeps
+	// LLVM's natural aggregate layout, so the go/types sizes must agree with it.
+	structType := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "B", types.Typ[types.Uint8], false),
+		types.NewField(token.NoPos, nil, "U", types.Typ[types.Uint64], false),
+		types.NewField(token.NoPos, nil, "S", types.NewSlice(types.Typ[types.Byte]), false),
+	}, nil)
+	fields := []*types.Var{structType.Field(0), structType.Field(1), structType.Field(2)}
+
+	arm := llssa.NewProgram(&llssa.Target{GOOS: "linux", GOARCH: "arm"})
+	defer arm.Dispose()
+	got := targetTypeSizes(arm, types.SizesFor("gc", "arm"))
+	if got == nil || got.Sizeof(structType) != 32 {
+		t.Fatalf("arm struct size = %d, want 32", got.Sizeof(structType))
+	}
+	if offs := got.Offsetsof(fields); !reflect.DeepEqual(offs, []int64{0, 8, 16}) {
+		t.Fatalf("arm struct offsets = %v, want [0 8 16]", offs)
+	}
+
+	amd64 := llssa.NewProgram(&llssa.Target{GOOS: "linux", GOARCH: "amd64"})
+	defer amd64.Dispose()
+	base := types.SizesFor("gc", "amd64")
+	if got := targetTypeSizes(amd64, base); got != base {
+		t.Fatal("64-bit target sizes were replaced")
+	}
+	if got := targetTypeSizes(arm, nil); got != nil {
+		t.Fatal("nil sizes were replaced")
+	}
+}
+
 func TestWasmNestedStructTypeSizes(t *testing.T) {
 	common := types.NewStruct([]*types.Var{
 		types.NewField(token.NoPos, nil, "Name", types.Typ[types.String], false),
