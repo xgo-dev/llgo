@@ -628,7 +628,12 @@ func validateTaintedUse(
 		}
 		es := lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape()
 		for ai := range uv.NumArgs() {
-			if uv.ArgID(ai) == taintedArg && (es.ParamEscapes(ai) || es.ParamAliasesReturn(ai)) {
+			// A non-readonly callee can store taintedArg (via abi.NoEscape) or
+			// uintptr(taintedArg) into *taintedArg (e.g. strings.Builder.copyCheck,
+			// sync.copyChecker.check) while still reporting !ParamEscapes. Reloading
+			// the struct into SSA on region exit and re-materializing it at a new
+			// address would invalidate that self-address.
+			if uv.ArgID(ai) == taintedArg && (es.ParamEscapes(ai) || es.ParamAliasesReturn(ai) || !es.ParamReadOnly(ai)) {
 				return false
 			}
 		}
