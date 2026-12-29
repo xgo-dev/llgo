@@ -314,6 +314,9 @@ type indexedConcrete struct {
 }
 
 func (e *emitter) isCallableUncommonMethod(m concreteMethod) bool {
+	if e.useDemandDriven() && !e.opts.OpenWorldTypelinks && !e.isMethodReachable(m) {
+		return false
+	}
 	if !e.opts.PruneMethodTables {
 		return true
 	}
