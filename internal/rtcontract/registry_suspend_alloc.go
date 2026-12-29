@@ -16,10 +16,12 @@ func init() {
 		"runtime.gcFinalizerLoop",
 		"runtime.gcInvokeFinalizer",
 		"runtime.reflectcall",
+		"runtime.rtPprofReadProfile",
 		"runtime.rtReflectCallDispatch",
 		"runtime.rtReflectCallDispatchWide",
 		"runtime.rtWasmInvokeReflectCallback",
 		"runtime.rtWasmMakeFuncCall",
+		"runtime/pprof.readProfile",
 	)
 
 	// Audited //go:nosplit leaf suspend initiators (lower-bound MaySuspend).

@@ -7,6 +7,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 )
 
 // TestWindowsPprofUnwindFrameChainAndEpilog verifies both:
@@ -617,3 +620,105 @@ func TestRealProductionWinProfValidateUnwindFrame(t *testing.T) {
 	}
 }
 `
+
+// TestWindowsPprofSamplerNoWriteBarrierOrAlloc verifies that the dedicated
+// Win64 CPU profiler sampler thread (which runs with gTLS.m == nil) and its
+// sample recorder never emit GC write barriers, Go heap allocations, or
+// runtime mutex locks in the compiled windows/amd64 runtime CGU.
+func TestWindowsPprofSamplerNoWriteBarrierOrAlloc(t *testing.T) {
+	spec := resolveSpec(t, "windows", "amd64")
+	idx := parseRuntimeOverlayAST(t, overlay.Config{Target: spec, GoMinor: 27, Freestanding: false})
+	for _, fnName := range []string{"rtProfRecordSample", "osSignalNanotime"} {
+		info := idx.byName[fnName]
+		if info == nil || info.decl.Body == nil {
+			t.Fatalf("windows/amd64 runtime overlay missing %s", fnName)
+		}
+		if !info.noSplit {
+			t.Errorf("windows/amd64 %s (%s) must carry //go:nosplit", fnName, info.file)
+		}
+		if !info.noWBRec {
+			t.Errorf("windows/amd64 %s (%s) must carry //go:nowritebarrierrec", fnName, info.file)
+		}
+	}
+
+	art := getSharedRuntimeIR(t, spec, fullOpenWorldConfig(backend.OptO2), backend.OptO2)
+	cgu := art.pipe.cgu
+	ir := art.ir
+	forbidden := map[string]bool{
+		"runtime.gcWriteBarrier":            true,
+		"runtime.gcWriteBarrierRange":       true,
+		"__llgo.inline.gcWriteBarrier":      true,
+		"__llgo.inline.gcWriteBarrierRange": true,
+		"__llgo.pm.gcWriteBarrier":          true,
+		"__llgo.pm.gcWriteBarrierRange":     true,
+		"runtime.rtAtomicStorePtrWB":        true,
+		"runtime.rtAtomicStoreRelaxedPtrWB": true,
+		"runtime.gcAlloc":                   true,
+		"runtime.gcAllocNoScan":             true,
+		"runtime.gcAllocObject":             true,
+		"runtime.gcAllocObjectSlow":         true,
+		"runtime.rtAllocZeroed":             true,
+		"(*runtime.rtMutex).lock":           true,
+		"(*runtime.rtMutex).lockSlow":       true,
+	}
+	forbiddenLLVMSubstrs := []string{
+		`@"runtime.gcWriteBarrier"(`,
+		`@"runtime.gcWriteBarrierRange"(`,
+		`@"__llgo.inline.gcWriteBarrier"(`,
+		`@"__llgo.inline.gcWriteBarrierRange"(`,
+		`@"__llgo.pm.gcWriteBarrier"(`,
+		`@"__llgo.pm.gcWriteBarrierRange"(`,
+		`@"runtime.rtAtomicStorePtrWB"(`,
+		`@"runtime.rtAtomicStoreRelaxedPtrWB"(`,
+		`@"runtime.gcAlloc"(`,
+		`@"runtime.gcAllocNoScan"(`,
+		`@"runtime.gcAllocObject"(`,
+		`@"runtime.gcAllocObjectSlow"(`,
+		`@"runtime.rtAllocZeroed"(`,
+		`@"(*runtime.rtMutex).lock"(`,
+		`@"(*runtime.rtMutex).lockSlow"(`,
+	}
+	for _, root := range []string{
+		"runtime.winProfThreadEntry",
+		"runtime.winProfUnwindContext",
+		"runtime.rtProfRecordSample",
+		"runtime.osSignalNanotime",
+	} {
+		if cgu.Func(root) == nil {
+			t.Fatalf("windows/amd64 runtime CGU missing %s", root)
+		}
+		visited := map[string]bool{root: true}
+		queue := []string{root}
+		for head := 0; head < len(queue); head++ {
+			cur := queue[head]
+			fn := cgu.Func(cur)
+			if fn == nil {
+				continue
+			}
+			for _, callee := range collectLIRCalls(fn) {
+				// Skip cold LIR bounds/divide trap stubs eliminated by LLVM O2.
+				if strings.HasPrefix(callee, "runtime.panic") {
+					continue
+				}
+				if forbidden[callee] {
+					t.Errorf("windows/amd64 LIR %s transitively calls forbidden sampler helper %s (via %s)",
+						root, callee, cur)
+				}
+				if !visited[callee] && cgu.Func(callee) != nil {
+					visited[callee] = true
+					queue = append(queue, callee)
+				}
+			}
+		}
+		body := extractLLVMFuncBody(ir, `@"`+root+`"`)
+		if body == "" {
+			t.Errorf("windows/amd64 missing post-O2 LLVM IR definition for %s", root)
+			continue
+		}
+		for _, bad := range forbiddenLLVMSubstrs {
+			if strings.Contains(body, bad) {
+				t.Errorf("windows/amd64 LLVM IR %s calls forbidden sampler helper %s", root, bad)
+			}
+		}
+	}
+}

@@ -439,6 +439,19 @@ func rtPreemptCheck() bool {
 		}
 		return false
 	}
+	if rtMultiM == 0 && osSupportsThreads() && rtLiveGoroutines() > 1 {
+		rtEnableMultiMForce()
+	}
+	if rtMultiM != 0 {
+		if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
+			rtTimersPoll(osNanotime())
+		}
+		if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
+			netpollPoll(0)
+		}
+		rtLockedMYield(mp)
+		return false
+	}
 	if mp.preemptStepDepth < 2 && mp.completedRetSize == 0 {
 		mp.preemptStepDepth++
 		rtScheduleStep(false)
@@ -501,6 +514,19 @@ func preemptPoll() {
 		return
 	}
 	if gp.lockedCount > 0 {
+		if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
+			rtTimersPoll(osNanotime())
+		}
+		if rtPollWaiterCount() > 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
+			netpollPoll(0)
+		}
+		rtLockedMYield(mp)
+		return
+	}
+	if rtMultiM == 0 && osSupportsThreads() && rtLiveGoroutines() > 1 {
+		rtEnableMultiMForce()
+	}
+	if rtMultiM != 0 {
 		if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
 			rtTimersPoll(osNanotime())
 		}

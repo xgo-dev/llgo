@@ -235,6 +235,12 @@ func osNanotime() int64 {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
+func osSignalNanotime() int64 {
+	return osNanotime()
+}
+
+//go:nosplit
 func osWalltimeNs() int64 {
 	var ft winFiletime
 	winGetSystemTimeAsFileTime(&ft)

@@ -357,8 +357,11 @@ func buildRuntimeOverlayAST(cfg overlay.Config) (*rtASTIndex, error) {
 					info.noSplit = true
 				case directive.KindGoNoInline:
 					info.noInline = true
-				case directive.KindGoNoWriteBarrier, directive.KindGoNoWriteBarrierRec:
+				case directive.KindGoNoWriteBarrier:
 					info.noWB = true
+				case directive.KindGoNoWriteBarrierRec:
+					info.noWB = true
+					info.noWBRec = true
 				case directive.KindGoLinkname:
 					if d.LinkTarget != "" && d.LinkOrigin == directive.LinkOriginGo {
 						info.lirSym = d.LinkTarget
