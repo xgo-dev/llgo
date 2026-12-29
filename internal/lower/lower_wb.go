@@ -261,11 +261,175 @@ func (fl *funcLowerer) emitGuardedRangeWBStore(dstPtr ssa.ValueID, size int64, e
 
 	szSlow := fl.lirFn.AddValue(bSlow, lir.OpConstInt, fl.tl.wordT, size, "")
 	wbPre := fl.lirFn.AddValue(bSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, szSlow)
-	fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
+	fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind | lir.FlagCold)
 	emitWrite(bSlow, szSlow)
 	wbPost := fl.lirFn.AddValue(bSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", dstPtr, szSlow)
-	fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
+	fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind | lir.FlagCold)
 	fl.lirFn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bDone})
 
 	fl.curBlk = bDone
+}
+
+func sameGoIRAddr(a, b goir.Value, depth int) bool {
+	if !a.Valid() || !b.Valid() || depth > 4 {
+		return false
+	}
+	if a.ID() == b.ID() {
+		return true
+	}
+	if a.Op() != b.Op() {
+		return false
+	}
+	switch a.Op() {
+	case goir.OpGlobalAddr:
+		return a.SymName() != "" && a.SymName() == b.SymName()
+	case goir.OpFieldAddr:
+		return a.AuxInt() == b.AuxInt() && a.NumArgs() == 1 && b.NumArgs() == 1 &&
+			sameGoIRAddr(a.Arg(0), b.Arg(0), depth+1)
+	case goir.OpIndexAddr:
+		return a.NumArgs() == 2 && b.NumArgs() == 2 &&
+			a.ArgID(1) == b.ArgID(1) && sameGoIRAddr(a.Arg(0), b.Arg(0), depth+1)
+	case goir.OpConvert:
+		return a.TypeID() == b.TypeID() && a.NumArgs() == 1 && b.NumArgs() == 1 &&
+			sameGoIRAddr(a.Arg(0), b.Arg(0), depth+1)
+	default:
+		return false
+	}
+}
+
+func isNonClobberingForReslice(w goir.Value) bool {
+	if !w.IsMemory() {
+		return true
+	}
+	switch w.Op() {
+	case goir.OpInitMem, goir.OpLoad, goir.OpSelectN, goir.OpSliceSub,
+		goir.OpBoundsCheck, goir.OpSliceBoundsCheck, goir.OpNilCheck, goir.OpKeepAlive:
+		return true
+	default:
+		return false
+	}
+}
+
+// isInPlacePrefixResliceLoad reports whether loadV precedes storeV along a
+// straight unique-predecessor path (up to 4 blocks) with zero intervening
+// memory-mutating instructions.
+func (fl *funcLowerer) isInPlacePrefixResliceLoad(loadV, storeV goir.Value) bool {
+	loadBlk := loadV.BlockID()
+	curBlk := fl.curGoBlk
+	for hops := 0; hops < 4; hops++ {
+		gb := fl.goFn.Block(curBlk)
+		endPos := gb.NumValues()
+		if hops == 0 {
+			found := false
+			for vi := range gb.NumValues() {
+				if gb.ValueID(vi) == storeV.ID() {
+					endPos = vi
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		startPos := 0
+		if curBlk == loadBlk {
+			foundLoad := false
+			for vi := endPos - 1; vi >= 0; vi-- {
+				if gb.ValueID(vi) == loadV.ID() {
+					startPos = vi + 1
+					foundLoad = true
+					break
+				}
+			}
+			if !foundLoad {
+				return false
+			}
+		}
+		for vi := startPos; vi < endPos; vi++ {
+			if !isNonClobberingForReslice(gb.Value(vi)) {
+				return false
+			}
+		}
+		if curBlk == loadBlk {
+			return true
+		}
+		if gb.NumPreds() != 1 {
+			return false
+		}
+		curBlk = gb.Pred(0)
+	}
+	return false
+}
+
+// tryEmitInPlaceResliceStore detects in-place prefix reslicing of a slice or
+// string slot (`s = s[:n]` or `s = s[:n:m]` where low == 0 and dstAddr matches
+// the immediately preceding OpLoad with no intervening memory writes). Because
+// the base pointer word in memory is unchanged, the pointer store and its GC
+// write barrier are elided, emitting only the scalar .len (and .cap for 3-index
+// slice reslices) store.
+func (fl *funcLowerer) tryEmitInPlaceResliceStore(v goir.Value, dstPtr, srcVal ssa.ValueID, valT goir.Type) bool {
+	k := valT.Kind()
+	if k != goir.TypeSlice && k != goir.TypeString {
+		return false
+	}
+	if fl.freshRangeFlush != nil {
+		if _, hasFlush := fl.freshRangeFlush[v.ID()]; hasFlush {
+			return false
+		}
+	}
+	srcGo := v.Arg(1)
+	if srcGo.Valid() && srcGo.Op() == goir.OpSelectN && srcGo.AuxInt() == 0 && srcGo.NumArgs() == 1 {
+		srcGo = srcGo.Arg(0)
+	}
+	if !srcGo.Valid() || srcGo.Op() != goir.OpSliceSub || srcGo.NumArgs() < 3 {
+		return false
+	}
+	baseGo := srcGo.Arg(0)
+	if !baseGo.Valid() || baseGo.Type().Kind() != k {
+		return false
+	}
+	lowGo := srcGo.Arg(1)
+	if !lowGo.Valid() || lowGo.Op() != goir.OpConstInt || lowGo.AuxInt() != 0 {
+		return false
+	}
+	loadV := baseGo
+	if loadV.Op() == goir.OpSelectN {
+		if loadV.AuxInt() != 0 || loadV.NumArgs() != 1 {
+			return false
+		}
+		loadV = loadV.Arg(0)
+	}
+	if !loadV.Valid() || loadV.Op() != goir.OpLoad || loadV.NumArgs() < 1 {
+		return false
+	}
+	if !sameGoIRAddr(v.Arg(0), loadV.Arg(0), 0) {
+		return false
+	}
+	if !fl.isInPlacePrefixResliceLoad(loadV, v) {
+		return false
+	}
+
+	if k == goir.TypeSlice {
+		newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceLenFieldIdx), "", srcVal)
+		lenPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "slice.len", dstPtr)
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.wordAlign, "", lenPtr, newLen)
+		needCapStore := false
+		if srcGo.NumArgs() >= 4 {
+			maxGo := srcGo.Arg(3)
+			if !(maxGo.Valid() && maxGo.Op() == goir.OpSliceCap && maxGo.NumArgs() == 1 && maxGo.ArgID(0) == baseGo.ID()) {
+				needCapStore = true
+			}
+		}
+		if needCapStore {
+			newCap := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.sliceCapFieldIdx), "", srcVal)
+			capPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, 2*fl.tl.wordSize, "slice.cap", dstPtr)
+			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.wordAlign, "", capPtr, newCap)
+		}
+		return true
+	}
+	newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, int64(fl.tl.strLenFieldIdx), "", srcVal)
+	lenPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "str.len", dstPtr)
+	_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.wordAlign, "", lenPtr, newLen)
+	return true
 }

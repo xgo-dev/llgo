@@ -102,29 +102,34 @@ func (r *ReachSummary) Clone() *ReachSummary {
 // IPA can propagate EscapeSummary across package boundaries using metadata
 // alone (zero IR decoding).
 type EscapeCallEdge struct {
-	Callee        string   // Direct call target symbol
-	ArgParamMasks []uint64 // ArgParamMasks[j] bit k: caller param k flows into callee arg j
-	RetEscapes    bool     // Callee return value escapes locally in caller
-	RetMutated    bool     // Callee return value is mutated locally in caller
-	RetSlotMask   uint64   // Bit r: callee return value flows into caller return slot r
+	Callee             string   // Direct call target symbol
+	ArgParamMasks      []uint64 // ArgParamMasks[j] bit k: caller param k flows into callee arg j
+	ArgDerefParamMasks []uint64 `json:",omitempty"` // ArgDerefParamMasks[j] bit k: value dereferenced from caller param k flows into callee arg j
+	ArgElemParamMasks  []uint64 `json:",omitempty"` // ArgElemParamMasks[j] bit k: container holding caller param k flows into callee arg j
+	RetEscapes         bool     // Callee return value escapes locally in caller
+	RetMutated         bool     // Callee return value is mutated locally in caller
+	RetSlotMask        uint64   // Bit r: callee return value flows into caller return slot r
 }
 
 // LocalEscape records intra-procedural parameter and closure-environment escape
 // masks extracted during GoIR summary construction and propagated to a
-// whole-program fixed point by IPA. ReadOnlyParamMask and RetSlotParamMasks
-// preserve cross-package precision for non-inlined calls (zero-copy `[]byte(s)`
-// and per-return-slot pointer flow).
+// whole-program fixed point by IPA. ReadOnlyParamMask, ContentEscapeParamMask,
+// and RetSlotParamMasks preserve cross-package precision for non-inlined calls
+// (zero-copy `[]byte(s)`, non-escaping container/variadic slices whose elements
+// may escape, and per-return-slot pointer flow).
 type LocalEscape struct {
-	NoEscapeParamMask    uint64           // Bit k: param k does not locally escape
-	ReadOnlyParamMask    uint64           // Bit k: callee never mutates memory reachable via param k
-	RetAliasParamMask    uint64           // Bit k: param k only aliases into return values (coarse union)
-	RetSlotParamMasks    []uint64         // RetSlotParamMasks[r] bit k: param k may flow into return slot r
-	EnvFieldNoEscapeMask uint64           // Bit f: closure .env field f does not locally escape
-	BaseNoEscapeMask     uint64           `json:",omitempty"` // NoEscapeParamMask before conservative CallEdges fallback
-	BaseReadOnlyMask     uint64           `json:",omitempty"` // ReadOnlyParamMask before conservative CallEdges fallback
-	BaseRetAliasMask     uint64           `json:",omitempty"` // RetAliasParamMask before conservative CallEdges fallback
-	BaseRetSlotMasks     []uint64         `json:",omitempty"` // RetSlotParamMasks before conservative CallEdges fallback
-	CallEdges            []EscapeCallEdge `json:",omitempty"` // Unresolved direct-call edges for IPA propagation
+	NoEscapeParamMask      uint64           // Bit k: param k does not locally escape
+	ReadOnlyParamMask      uint64           // Bit k: callee never mutates memory reachable via param k
+	RetAliasParamMask      uint64           // Bit k: param k only aliases into return values (coarse union)
+	RetSlotParamMasks      []uint64         // RetSlotParamMasks[r] bit k: param k may flow into return slot r
+	EnvFieldNoEscapeMask   uint64           // Bit f: closure .env field f does not locally escape
+	ContentEscapeParamMask uint64           `json:",omitempty"` // Bit k: values dereferenced from param k may escape (when param k itself does not)
+	BaseNoEscapeMask       uint64           `json:",omitempty"` // NoEscapeParamMask before conservative CallEdges fallback
+	BaseReadOnlyMask       uint64           `json:",omitempty"` // ReadOnlyParamMask before conservative CallEdges fallback
+	BaseRetAliasMask       uint64           `json:",omitempty"` // RetAliasParamMask before conservative CallEdges fallback
+	BaseRetSlotMasks       []uint64         `json:",omitempty"` // RetSlotParamMasks before conservative CallEdges fallback
+	BaseContentEscapeMask  uint64           `json:",omitempty"` // ContentEscapeParamMask before conservative CallEdges fallback
+	CallEdges              []EscapeCallEdge `json:",omitempty"` // Unresolved direct-call edges for IPA propagation
 }
 
 // Clone returns a deep copy of le.
@@ -135,6 +140,8 @@ func (le LocalEscape) Clone() LocalEscape {
 		edges := make([]EscapeCallEdge, len(le.CallEdges))
 		for i, e := range le.CallEdges {
 			e.ArgParamMasks = slices.Clone(e.ArgParamMasks)
+			e.ArgDerefParamMasks = slices.Clone(e.ArgDerefParamMasks)
+			e.ArgElemParamMasks = slices.Clone(e.ArgElemParamMasks)
 			edges[i] = e
 		}
 		le.CallEdges = edges

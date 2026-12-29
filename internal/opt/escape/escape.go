@@ -211,6 +211,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	var lazyUsers [][]ssa.ValueID
 	var nonBlockSelectArgs []ssa.ValueID
+	var contentEscArgs []ssa.ValueID
 	staticDeferNoSusp := facts != nil &&
 		!lookupFuncFacts(pkg, facts, opts.SpecFacts, fn.Sym()).MaySuspend() &&
 		canUseStaticDeferEscape(fn, rpo)
@@ -274,7 +275,11 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 							lazyUsers = goir.BuildValueUsers(fn)
 						}
 						if !goir.IsPureAddressCompareUintptr(fn, vid, lazyUsers) {
-							if goir.IsNoEscapeCallOnlyUintptr(pkg, fn, vid, lazyUsers) {
+							if recons, ok := goir.IsPointerArithUintptr(fn, vid, lazyUsers); ok {
+								for _, rid := range recons {
+									addAlias(src.ID(), rid)
+								}
+							} else if goir.IsNoEscapeCallOnlyUintptr(pkg, fn, vid, lazyUsers) {
 								mutated[src.ID()] = true
 							} else {
 								escapes[src.ID()] = true
@@ -448,7 +453,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				}
 
 			case goir.OpDeferPush:
-				if staticDeferNoSusp && applyStaticDeferPushEscape(pkg, fn, v, facts, opts.SpecFacts, escapes, mutated) {
+				if staticDeferNoSusp && applyStaticDeferPushEscape(pkg, fn, v, facts, opts.SpecFacts, escapes, mutated, &contentEscArgs) {
 					continue
 				}
 				for ai := range v.NumArgs() {
@@ -483,11 +488,11 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 					continue
 				}
-				applyCallEscapeSummary(v, lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape(), callProjs[vid], escapes, mutated, addAlias)
+				applyCallEscapeSummary(v, lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape(), callProjs[vid], escapes, mutated, &contentEscArgs, addAlias)
 
 			case goir.OpIfaceCall:
 				sf := facts.IfaceSlotForPkg(pkg.PkgPath(), goir.IfaceCallSlotKey(v))
-				applyCallEscapeSummary(v, sf.Escape(), callProjs[vid], escapes, mutated, addAlias)
+				applyCallEscapeSummary(v, sf.Escape(), callProjs[vid], escapes, mutated, &contentEscArgs, addAlias)
 
 			case goir.OpIntrinsic:
 				name := v.SymName()
@@ -521,7 +526,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 						callee := pkg.Func(calleeSym)
 						if !callee.Valid() || !callee.HasUintptrEscapes() {
 							es := lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape()
-							applyShiftedCallEscapeSummary(v, 1, es, callProjs[vid], escapes, mutated, addAlias)
+							applyShiftedCallEscapeSummary(v, 1, es, callProjs[vid], escapes, mutated, &contentEscArgs, addAlias)
 							if cloID != ssa.NoValue {
 								cloV := fn.Value(cloID)
 								for ci := range cloV.NumArgs() {
@@ -591,6 +596,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
+	if len(contentEscArgs) > 0 {
+		applyContentEscapeArgs(fn, contentEscArgs, storedIntoRoot, aliasFrom, escapes)
+	}
 	// Reusable generation-stamped BFS scratch buffers shared by Pass 2 and Pass 2.5.
 	var visited []int32
 	var visitGen int32

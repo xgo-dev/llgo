@@ -338,7 +338,8 @@ func (fl *funcLowerer) ehWrapKind() int64 {
 	if isRecoverOnlyDeferThunk(fl.goFn) {
 		return 0
 	}
-	if symMayRecoverForPkg(fl.pl.pkg, fl.pl.facts, fl.pl.mayRecover, sym) {
+	if symMayRecoverForPkg(fl.pl.pkg, fl.pl.facts, fl.pl.mayRecover, sym) &&
+		wrapperMayDirectRecover(fl.pl.pkg, fl.pl.facts, fl.pl.mayRecover, fl.goFn) {
 		return ehWrapKindTransparent
 	}
 	return 0
@@ -347,6 +348,14 @@ func (fl *funcLowerer) ehWrapKind() int64 {
 func (fl *funcLowerer) emitEHWrapEnter(b0 ssa.BlockID) {
 	kind := fl.ehWrapKind()
 	if kind == 0 {
+		// Clear lir.AttrWrapper when a forwarding wrapper cannot reach depth-1
+		// recover() so PCLN FlagWrapper stays consistent with ehWrap.
+		if fl.lirFn.Spec.HasAttr(lir.AttrWrapper) &&
+			!fl.goFn.IsCoroResume() && !fl.goFn.IsCoroResumeUnwind() &&
+			!isRecoverOnlyDeferThunk(fl.goFn) &&
+			!isCoroOrDeferSkipWrapperSym(fl.goFn.Sym()) {
+			fl.lirFn.Spec.Attr &^= lir.AttrWrapper
+		}
 		return
 	}
 	// Prevent LLVM from inlining an ehEnterWrap-instrumented wrapper into a

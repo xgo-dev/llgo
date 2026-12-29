@@ -401,7 +401,7 @@ func rtWaitForIdlePLoop(prefer *pState) *pState {
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			rtPWaitFinish(mp, false)
 			queued = false
-			stwSeq := rtAtomicLoad32(&gcSTWSeq)
+			stwSeq := rtAtomicLoadSeq32(&gcSTWSeq)
 			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 				gcSTWWait(stwSeq)
 			}

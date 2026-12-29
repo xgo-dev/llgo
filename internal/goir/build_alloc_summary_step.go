@@ -260,7 +260,9 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 								st.users = BuildValueUsers(f)
 							}
 							if !IsPureAddressCompareUintptr(f, vid, st.users) && !IsNoEscapeCallOnlyUintptr(p, f, vid, st.users) {
-								mayPromote = true
+								if _, ok := IsPointerArithUintptr(f, vid, st.users); !ok {
+									mayPromote = true
+								}
 							}
 						}
 					} else if v.Type().HasPointers() && v.NumArgs() > 0 {

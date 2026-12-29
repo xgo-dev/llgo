@@ -334,6 +334,20 @@ func dstackPush(payloadBytes uintptr, bitmap uint64) unsafe.Pointer {
 	return dstackPushSlow(payloadBytes, bitmap)
 }
 
+// dstackPushOff pushes an extended dstack frame (>512B, up to 1024B) whose GC
+// pointer words lie within a 64-word window starting at ptrBaseWord. The base
+// word offset is stored in the upper 16 bits of frame.nwords while preserving
+// the 32-byte dstackFrame ABI and zero-overhead <=512B dstackPush fast path.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func dstackPushOff(payloadBytes uintptr, bitmap uint64, ptrBaseWord uint32) unsafe.Pointer {
+	frame := (*dstackFrame)(dstackPush(payloadBytes, bitmap))
+	frame.nwords = (frame.nwords & 0xffff) | (ptrBaseWord << 16)
+	return unsafe.Pointer(frame)
+}
+
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec

@@ -299,6 +299,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 				}
 			}
 		}
+		if fl.tryEmitInPlaceResliceStore(v, dstPtr, srcVal, valT) {
+			return nil
+		}
 		fl.emitLoweredStore(v, dstPtr, srcVal, valT, fl.tl.memAlign(valT))
 		return nil
 

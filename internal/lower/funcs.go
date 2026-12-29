@@ -288,7 +288,6 @@ type funcLowerer struct {
 	ownsDStackFrame      bool          // True when fn pushes or resumes an owned Per-G LIFO dstack frame
 	dstackFrameAnchorOff int64         // CoroFrameMeta.DStackAnchorOffset for single-body/$resume reload
 	dstackAnchorSlot     ssa.ValueID   // Entry-block OpStackAlloc holding current owned *dstackFrame
-	dstackCleanupLPad    ssa.BlockID   // Lazy LLVM cleanup landingpad for !hasDefer && ownsDStackFrame
 }
 
 func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {

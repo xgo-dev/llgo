@@ -301,7 +301,7 @@ func rtExitIdleM(mp *mState) {
 				continue
 			}
 		}
-		seq := rtAtomicLoad32(&gcSTWSeq)
+		seq := rtAtomicLoadSeq32(&gcSTWSeq)
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			gcSTWWait(seq)
 		} else {

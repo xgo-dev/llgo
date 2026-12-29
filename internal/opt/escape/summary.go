@@ -71,6 +71,7 @@ func applyStaticDeferPushEscape(
 	facts *ipa.ProgramFacts,
 	specFacts map[string]ipa.FuncFacts,
 	escapes, mutated []bool,
+	contentEscArgs *[]ssa.ValueID,
 ) bool {
 	sym := v.SymName()
 	argOffset := 0
@@ -110,6 +111,8 @@ func applyStaticDeferPushEscape(
 		arg := v.ArgID(ai)
 		if es.ParamEscapes(paramIdx) {
 			escapes[arg] = true
+		} else if es.ParamContentEscapes(paramIdx) && contentEscArgs != nil {
+			*contentEscArgs = append(*contentEscArgs, arg)
 		}
 		if !es.ParamReadOnly(paramIdx) {
 			mutated[arg] = true
@@ -126,9 +129,10 @@ func applyCallEscapeSummary(
 	es ipa.EscapeSummary,
 	projs []slotProj,
 	escapes, mutated []bool,
+	contentEscArgs *[]ssa.ValueID,
 	addFlow func(src, dst ssa.ValueID),
 ) {
-	applyShiftedCallEscapeSummary(callVal, 0, es, projs, escapes, mutated, addFlow)
+	applyShiftedCallEscapeSummary(callVal, 0, es, projs, escapes, mutated, contentEscArgs, addFlow)
 }
 
 func applyShiftedCallEscapeSummary(
@@ -137,6 +141,7 @@ func applyShiftedCallEscapeSummary(
 	es ipa.EscapeSummary,
 	projs []slotProj,
 	escapes, mutated []bool,
+	contentEscArgs *[]ssa.ValueID,
 	addFlow func(src, dst ssa.ValueID),
 ) {
 	for ai := argOffset; ai < callVal.NumArgs(); ai++ {
@@ -144,6 +149,8 @@ func applyShiftedCallEscapeSummary(
 		arg := callVal.ArgID(ai)
 		if es.ParamEscapes(paramIdx) {
 			escapes[arg] = true
+		} else if es.ParamContentEscapes(paramIdx) && contentEscArgs != nil {
+			*contentEscArgs = append(*contentEscArgs, arg)
 		}
 		if !es.ParamReadOnly(paramIdx) {
 			mutated[arg] = true

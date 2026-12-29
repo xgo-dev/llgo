@@ -14,7 +14,7 @@ func (fl *funcLowerer) initDStackEntry(b0 ssa.BlockID, rpo []ssa.BlockID) {
 		gb := fl.goFn.BlockAt(int(bid))
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
-			if v.Op() == goir.OpCall && v.SymName() == "runtime.dstackPush" {
+			if v.Op() == goir.OpCall && (v.SymName() == "runtime.dstackPush" || v.SymName() == "runtime.dstackPushOff") {
 				hasPush = true
 				break
 			}
@@ -93,6 +93,22 @@ func (fl *funcLowerer) tryLowerDStackCall(v goir.Value) (bool, error) {
 		fl.bindSingleOrTuple(v, callID)
 		return true, nil
 
+	case "runtime.dstackPushOff":
+		if v.NumArgs() != 3 {
+			return false, nil
+		}
+		sz := fl.coerceToWord(v.Arg(0), fl.getVal(v.ArgID(0)))
+		bm := fl.getVal(v.ArgID(1))
+		baseW := fl.getVal(v.ArgID(2))
+		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.dstackPushOff", sz, bm, baseW)
+		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+		fl.noWBSet[callID] = true
+		if fl.dstackAnchorSlot != ssa.NoValue {
+			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", fl.dstackAnchorSlot, callID)
+		}
+		fl.bindSingleOrTuple(v, callID)
+		return true, nil
+
 	case "runtime.dstackPop":
 		if v.NumArgs() != 1 {
 			return false, nil
@@ -119,15 +135,14 @@ func (fl *funcLowerer) getUnwindLPad() ssa.BlockID {
 }
 
 func (fl *funcLowerer) getDStackCleanupLPad() ssa.BlockID {
-	if fl.dstackCleanupLPad != 0 {
-		return fl.dstackCleanupLPad
-	}
+	// Emit a per-invoke cleanup landingpad so disjoint cold branches (such as
+	// single-body resume bDisp vs cold slow-init blocks) do not merge through a
+	// shared landingpad and defeat gcshadow's multi-region shrink-wrapping.
 	bLPad := fl.lirFn.AddBlock()
 	ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
 	fl.emitDStackUnwindFromSlot(bLPad)
 	_ = fl.lirFn.AddValue(bLPad, lir.OpResume, fl.tl.voidT, 0, "", ex)
 	fl.lirFn.SetBlock(bLPad, lir.BlockUnreachable, nil, nil)
-	fl.dstackCleanupLPad = bLPad
 	return bLPad
 }
 

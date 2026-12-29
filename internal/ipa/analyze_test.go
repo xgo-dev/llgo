@@ -1001,17 +1001,17 @@ func TestAnalyzeEdgeCasesNilEmptyAndMeetEscapeLaws(t *testing.T) {
 	eExact := escapeSummaryFromLocal(goir.LocalEscape{
 		NoEscapeParamMask: 0b111, ReadOnlyParamMask: 0b101,
 		RetAliasParamMask: 0b011, RetSlotParamMasks: []uint64{0b001, 0b010},
-		EnvFieldNoEscapeMask: 0b11,
+		EnvFieldNoEscapeMask: 0b11, ContentEscapeParamMask: 0b010,
 	})
 	eCoarse := escapeSummaryFromLocal(goir.LocalEscape{
 		NoEscapeParamMask: 0b011, ReadOnlyParamMask: 0b111,
 		RetAliasParamMask:    0b010,
-		EnvFieldNoEscapeMask: 0b01,
+		EnvFieldNoEscapeMask: 0b01, ContentEscapeParamMask: 0b001,
 	})
 	eOther := escapeSummaryFromLocal(goir.LocalEscape{
 		NoEscapeParamMask: 0b101, ReadOnlyParamMask: 0b001,
 		RetAliasParamMask: 0b100, RetSlotParamMasks: []uint64{0, 0, 0b100},
-		EnvFieldNoEscapeMask: 0b11,
+		EnvFieldNoEscapeMask: 0b11, ContentEscapeParamMask: 0b100,
 	})
 	eqEscape := func(a, b EscapeSummary) bool {
 		return a.known == b.known &&
@@ -1019,6 +1019,7 @@ func TestAnalyzeEdgeCasesNilEmptyAndMeetEscapeLaws(t *testing.T) {
 			a.readOnlyParamMask == b.readOnlyParamMask &&
 			a.retAliasParamMask == b.retAliasParamMask &&
 			a.envFieldNoEscapeMask == b.envFieldNoEscapeMask &&
+			a.contentEscapeParamMask == b.contentEscapeParamMask &&
 			slices.Equal(a.retSlotParamMasks, b.retSlotParamMasks)
 	}
 	if !eqEscape(meetEscape(eExact, eExact), eExact) || !eqEscape(meetEscape(eCoarse, eCoarse), eCoarse) {

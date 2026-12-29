@@ -50,7 +50,7 @@ bb4:
   %v26 = extractvalue { ptr, i64 } %arg0, 0
   %v27 = getelementptr i8, ptr %v8, i64 16
   store ptr %v26, ptr %v27, align 8
-  call void @"runtime.preemptPoll"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call preserve_mostcc void @"__llgo.pm.preemptPoll"(ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   br label %bb5
 bb5:
   %v28 = icmp slt i64 %v21, %v20
@@ -556,7 +556,7 @@ bb2:
   call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br i1 %v43, label %bb3, label %bb4
 bb3:
-  %v44 = call ptr @"runtime.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v44 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v45 = getelementptr inbounds i8, ptr %v44, i64 0
   store ptr %v41, ptr %v45, align 8
   %v46 = ptrtoint ptr @"main.ShowcaseSelectGo$resume" to i64
