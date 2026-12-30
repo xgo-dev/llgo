@@ -405,6 +405,7 @@ var rtEHSyms = []string{
 	"runtime.ehUnwindPtr",
 	"runtime.ehCheckUncaught",
 	"runtime.ehPayloadData",
+	"runtime.ehPanicNilError",
 	"runtime.ehEnterWrap",
 	"runtime.ehLeaveWrap",
 	"runtime.ehRecoverDirect",

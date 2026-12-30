@@ -92,6 +92,7 @@ var symTable = map[string]SymAttr{
 	"runtime.tlsPtr":                AttrNoPanic | AttrNoSafepoint,
 	"runtime.keepAlive":             AttrNoPanic | AttrNoSafepoint,
 	"runtime.ehPayloadData":         AttrNoPanic | AttrNoSafepoint,
+	"runtime.ehPanicNilError":       AttrNoPanic | AttrNoSafepoint | AttrCold,
 	"runtime.ehLeaveWrap":           AttrNoPanic | AttrNoSafepoint,
 	"runtime.cgocallbackEnter":      AttrNoPanic,
 	"runtime.cgocallbackExit":       AttrNoPanic | AttrNoSafepoint,
