@@ -114,6 +114,13 @@ func validConfig(c Config) bool {
 	if freq > 20_000_000 || 40_000_000%freq != 0 {
 		return false
 	}
+	// CAM_CLKM_DIV_NUM is an 8-bit field and the HAL requires a divider
+	// of at least 2. Reject frequencies whose divider would not fit
+	// instead of letting the shift spill into neighboring control fields.
+	div := 40_000_000 / freq
+	if div < 2 || div > 255 {
+		return false
+	}
 	return true
 }
 

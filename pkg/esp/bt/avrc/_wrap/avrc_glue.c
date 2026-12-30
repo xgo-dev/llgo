@@ -36,12 +36,14 @@ extern volatile int32_t s_ready;
 
 static volatile int32_t s_avrc_on;
 static volatile int32_t s_connected;
-static volatile uint8_t s_tl;
+/* The BTC callback and the application task both allocate 4-bit
+ * transaction labels; use a hardware atomic increment so concurrent
+ * commands cannot reuse a label. */
+static uint32_t s_tl;
 
 static uint8_t next_tl(void)
 {
-    s_tl = (uint8_t)((s_tl + 1u) & 0x0fu);
-    return s_tl;
+    return (uint8_t)(__atomic_add_fetch(&s_tl, 1u, __ATOMIC_RELAXED) & 0x0fu);
 }
 
 static void avrc_ct_cb(esp_avrc_ct_cb_event_t event,
@@ -130,7 +132,7 @@ int32_t llgo_avrc_enable(void)
         return err;
     }
     s_connected = 0;
-    s_tl = 0;
+    __atomic_store_n(&s_tl, 0u, __ATOMIC_RELAXED);
     s_avrc_on = 1;
     return ESP_OK;
 }

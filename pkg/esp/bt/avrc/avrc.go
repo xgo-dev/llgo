@@ -58,8 +58,15 @@ func newSentinel(text string, code int32) *esperr.Error {
 }
 
 func errOf(code int32) error {
-	if code == 0 {
+	switch code {
+	case 0:
 		return nil
+	case codeTimeout:
+		return ErrTimeout
+	case codeInitFailed:
+		return ErrInitFailed
+	case codeUnsupport:
+		return ErrUnsupported
 	}
 	return esperr.Coded(code, bt.ErrName(code))
 }

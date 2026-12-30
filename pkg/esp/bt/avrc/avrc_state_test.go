@@ -1,6 +1,7 @@
 package avrc
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/xgo-dev/llgo/pkg/esp/bt"
@@ -90,6 +91,15 @@ func TestHostBindingDefaults(t *testing.T) {
 func TestErrOf(t *testing.T) {
 	if errOf(0) != nil {
 		t.Fatal("errOf(0) != nil")
+	}
+	for code, want := range map[int32]error{
+		codeTimeout:    ErrTimeout,
+		codeInitFailed: ErrInitFailed,
+		codeUnsupport:  ErrUnsupported,
+	} {
+		if got := errOf(code); !errors.Is(got, want) {
+			t.Errorf("errOf(%#x) = %v, want %v", code, got, want)
+		}
 	}
 	if got := errOf(0x102); codeOf(got) != 0x102 {
 		t.Fatalf("errOf = %v", got)

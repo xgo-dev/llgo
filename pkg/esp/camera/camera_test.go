@@ -74,6 +74,8 @@ func TestDefaultStubAndConfig(t *testing.T) {
 		func(c *Config) { c.XCLK = 64 },
 		func(c *Config) { c.XCLKFreq = 30_000_000 },
 		func(c *Config) { c.XCLKFreq = 3_000_000 },
+		func(c *Config) { c.XCLKFreq = 1 },
+		func(c *Config) { c.XCLKFreq = 156_250 },
 	} {
 		x := c
 		mut(&x)

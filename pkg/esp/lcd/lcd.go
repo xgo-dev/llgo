@@ -527,7 +527,8 @@ func DrawRect(x, y, w, h int, color uint16) error {
 	if !s_inited {
 		return ErrNotInit
 	}
-	if w <= 0 || h <= 0 || x < 0 || y < 0 || x+w > s_cfg.Width || y+h > s_cfg.Height {
+	if w <= 0 || h <= 0 || x < 0 || y < 0 || x >= s_cfg.Width || y >= s_cfg.Height ||
+		w > s_cfg.Width-x || h > s_cfg.Height-y {
 		return ErrBadRect
 	}
 	return dev().writePixels(x, y, x+w-1, y+h-1, color)

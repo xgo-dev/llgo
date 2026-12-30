@@ -442,8 +442,9 @@ func TestDrawOperationsAndErrors(t *testing.T) {
 	if err := DrawRect(2, 3, 4, 5, 0xF800); err != nil {
 		t.Fatal(err)
 	}
+	maxInt := int(^uint(0) >> 1)
 	for _, r := range [][4]int{{-1, 0, 1, 1}, {0, -1, 1, 1}, {0, 0, 0, 1}, {0, 0, 1, 0},
-		{0, 0, 18, 1}, {0, 0, 1, 18}} {
+		{0, 0, 18, 1}, {0, 0, 1, 18}, {maxInt, 0, 1, 1}, {0, 0, maxInt, 1}} {
 		if err := DrawRect(r[0], r[1], r[2], r[3], 0); !errors.Is(err, ErrBadRect) {
 			t.Errorf("DrawRect %v = %v", r, err)
 		}
