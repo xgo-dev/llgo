@@ -10,7 +10,9 @@
 //
 // The S31 has two PCNT instances (PCNT0 and PCNT1), four units each, and two
 // channels per unit. This package numbers the units 0..7: Unit0..Unit3 belong
-// to PCNT0, Unit4..Unit7 to PCNT1. A unit has a signed 16-bit counter, a
+// to PCNT0, Unit4..Unit7 to PCNT1. The S3 has one instance (Unit0..Unit3).
+// The C3 has no PCNT peripheral at all: its build keeps the honest stub, so
+// every call reports ErrUnsupported. A unit has a signed 16-bit counter, a
 // high limit (> 0) and a low limit (< 0). Reaching either limit resets the
 // counter to zero; the limit comparison takes effect after Clear.
 //
