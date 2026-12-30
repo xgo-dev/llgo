@@ -17,7 +17,10 @@ type semaWaiter struct {
 	next     *semaWaiter
 	woken    uint32
 	isInline bool
+	direct   bool // waiting on woken on the current M, not a suspended frame
 }
+
+const semaWakeDone = 2 // releasing M has finished accessing the direct waiter
 
 type leafSemaFrame struct {
 	hdr coroFrameHeader
@@ -118,7 +121,7 @@ func leafSemaResume(tls, frame, retOut unsafe.Pointer) int32 {
 	f.w = nil
 	if w.isInline {
 		gp := w.g
-		w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false
 		if gp != nil {
 			if frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
 				gp.inlineLeaf.cframeRaw[1] = 0
@@ -155,7 +158,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	if gp != nil && !gp.hasFlag(gFlagInlineSema|gFlagInlineSudog) {
 		gp.setFlag(gFlagInlineSema)
 		w = (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
-		w.addr, w.g, w.next, w.woken, w.isInline = s, gp, nil, 0, true
+		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = s, gp, nil, 0, true, false
 	} else {
 		// Allocate waiter outside lst.lock so lst.lock never nests with gcHeapLock.
 		w = (*semaWaiter)(rtAllocZeroed(unsafe.Sizeof(semaWaiter{})))
@@ -167,7 +170,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 		rtAtomicXadd32(&lst.nwait, -1)
 		lst.lock.unlock()
 		if w.isInline {
-			w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+			w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false
 			gp.clearFlag(gFlagInlineSema)
 		}
 		return
@@ -183,7 +186,8 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 		lst.tail = w
 	}
 
-	if rtCanSuspend() {
+	w.direct = !rtCanSuspend()
+	if !w.direct {
 		gopark(waitReasonSema)
 		lst.lock.unlock()
 		var frameRaw unsafe.Pointer
@@ -204,8 +208,17 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	}
 	lst.lock.unlock()
 	rtMainWaitFlag(&w.woken)
+	// The flag can be observed before the waker finishes touching this G.
+	// Do not recycle the G or its inline waiter until the wake has returned.
+	for spin := 0; rtAtomicLoad32(&w.woken) != semaWakeDone; spin++ {
+		if spin < 32 {
+			rtProcPause()
+		} else {
+			osYield()
+		}
+	}
 	if w.isInline {
-		w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false
 		gp.clearFlag(gFlagInlineSema)
 	}
 }
@@ -244,6 +257,18 @@ func rtSemaRelease(s *uint32, handoff bool) {
 			cur.next = nil
 			rtAtomicXadd32(&lst.nwait, -1)
 			gp := cur.g
+			if cur.direct {
+				lst.lock.unlock()
+				// Publish before waking so the waiter cannot go back to sleep.
+				// It is already waiting directly; do not inspect its lock depth
+				// again via goready after publishing the flag.
+				rtAtomicStore32(&cur.woken, 1)
+				if gp != nil && rtMultiM != 0 {
+					rtWakeDirectParkedG(gp)
+				}
+				rtAtomicStore32(&cur.woken, semaWakeDone)
+				return
+			}
 			rtAtomicStore32(&cur.woken, 1)
 			lst.lock.unlock()
 			if handoff {

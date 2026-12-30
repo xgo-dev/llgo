@@ -644,7 +644,7 @@ func (d *Driver) getOrBuildEntryMain(
 	if ref, hit := getCachedObjectRef(diskCache, key, needPCLN); hit {
 		return ref, nil
 	}
-	return d.objFlight.Do(key, func() (ArtifactRef, error) {
+	return d.doObjFlight(diskCache, key, func() (ArtifactRef, error) {
 		if ref, hit := getCachedObjectRef(diskCache, key, needPCLN); hit {
 			return ref, nil
 		}
