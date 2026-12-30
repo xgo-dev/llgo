@@ -421,16 +421,19 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		BuildConfigSalt:     computePlanConfigSalt(spec, cfg.Mode),
 	}
 	planKey := ipa.PlanKey(depDigests, l2ByPkg[entryPkgPath].summaryDigest, planOpts)
+	useMemCache := d.usesDriverMemCache(cfg, diskCache)
 	var facts *ipa.ProgramFacts
 	var planHit bool
-	if !cfg.ForceRebuild {
+	if useMemCache {
 		facts, planHit = d.planCache.Get(planKey)
 	}
 	if !planHit {
 		if diskFacts, ok := loadDiskPlan(diskCache, planKey); ok {
 			facts = diskFacts
 			planHit = true
-			d.planCache.Put(planKey, facts)
+			if useMemCache {
+				d.planCache.Put(planKey, facts)
+			}
 		}
 	}
 	if planHit {
@@ -466,7 +469,9 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		if ipaErr != nil {
 			return nil, fmt.Errorf("dag: ipa verify: %w", ipaErr)
 		}
-		d.planCache.Put(planKey, facts)
+		if useMemCache {
+			d.planCache.Put(planKey, facts)
+		}
 		enqueueSaveDiskPlan(diskWriter, diskCache, planKey, facts)
 	}
 	ipaEnd := time.Now()

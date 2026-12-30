@@ -344,7 +344,7 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 				if err := tCtx.Err(); err != nil {
 					return err
 				}
-				ref, err := d.objFlight.Do(sk, func() (ArtifactRef, error) {
+				ref, err := d.doObjFlight(diskCache, sk, func() (ArtifactRef, error) {
 					if ref, hit := getCachedObjectRef(diskCache, sk, needPCLN); hit {
 						return ref, nil
 					}
@@ -631,15 +631,18 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	}
 	prunedL2Key := computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, rtNode.PkgPath, rtNode.Dir)
 
+	useMemCache := d.usesDriverMemCache(cfg, diskCache)
 	var prunedL2 *l2Entry
-	if cached, ok := d.l2Cache.Get(prunedL2Key); ok && !cfg.ForceRebuild {
+	if cached, ok := d.l2Cache.Get(prunedL2Key); ok && useMemCache {
 		prunedL2 = cached
 	} else if diskL2, ok := loadDiskL2Index(diskCache, prunedL2Key); ok {
 		prunedL2 = newL2EntryFromDisk("runtime", srcDigest, prunedL2Key, diskL2)
 		if prunedL2.srcBytes <= 0 {
 			prunedL2.srcBytes = srcBytes
 		}
-		d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
+		if useMemCache {
+			d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
+		}
 	} else {
 		var releaseCPU func()
 		if pool := buildWorkerPoolFrom(ctx); pool != nil && pool.cpuSem != nil {
@@ -662,7 +665,9 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 			return cerr
 		}
 		pkg := builtL2.pkg
-		d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		if useMemCache {
+			d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		}
 		enqueueSaveDiskL1L2(prep.diskWriter, diskCache, [32]byte{}, prunedL2Key, nil, builtL2, pkg)
 		prunedL2 = builtL2
 	}

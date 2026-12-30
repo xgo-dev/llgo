@@ -269,7 +269,7 @@ func (d *Driver) appendLazyShardCodegenTasksWithPrio(
 					lease.releaseOne()
 				}
 			}()
-			ref, err := d.objFlight.Do(preKey, func() (ArtifactRef, error) {
+			ref, err := d.doObjFlight(diskCache, preKey, func() (ArtifactRef, error) {
 				if ref, hit := getCachedObjectRef(diskCache, preKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
 					return ref, nil
@@ -325,7 +325,7 @@ func (d *Driver) appendLazyShardCodegenTasksWithPrio(
 					lease.releaseOne()
 				}
 			}()
-			ref, err := d.objFlight.Do(shardKey, func() (ArtifactRef, error) {
+			ref, err := d.doObjFlight(diskCache, shardKey, func() (ArtifactRef, error) {
 				if ref, hit := getCachedObjectRef(diskCache, shardKey, needPCLN); hit {
 					counters.cacheHitCnt.Add(1)
 					return ref, nil

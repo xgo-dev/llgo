@@ -191,6 +191,7 @@ func main() {
 	binPath := filepath.Join(t.TempDir(), "hdrtest")
 	cfg := build.Config{
 		Dir:        modDir,
+		CacheDir:   t.TempDir(),
 		OutputPath: binPath,
 		Target:     spec,
 		OptLevel:   build.OptO2,

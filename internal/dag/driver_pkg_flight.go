@@ -527,7 +527,7 @@ func (d *Driver) compileAsmPkgWithFlight(
 						asmRefs[asmIdx] = ref
 						return nil
 					}
-					ref, err := d.objFlight.Do(asmKey, func() (ArtifactRef, error) {
+					ref, err := d.doObjFlight(diskCache, asmKey, func() (ArtifactRef, error) {
 						if ref, hit, gerr := diskCache.Get(asmKey); gerr == nil && hit {
 							counters.cacheHitCnt.Add(1)
 							return ref, nil

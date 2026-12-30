@@ -70,11 +70,13 @@ func main() {
 		forceFlags = []string{"-Wl,--whole-archive," + archivePath + ",--no-whole-archive"}
 	}
 
+	cacheDir := t.TempDir()
 	// 1. Build with archive V1 via -Wl,-force_load / --whole-archive.
 	buildStaticCArchive(t, be.ClangPath(), libDir, archivePath, 1)
 	bin1 := filepath.Join(t.TempDir(), "app1")
 	res1, m1, err := drv.BuildWithMetrics(context.Background(), build.Config{
 		Dir:        modDir,
+		CacheDir:   cacheDir,
 		OutputPath: bin1,
 		Target:     spec,
 		OptLevel:   build.OptO2,
@@ -94,6 +96,7 @@ func main() {
 	bin1Hit := filepath.Join(t.TempDir(), "app1_hit")
 	res1Hit, m1Hit, err := drv.BuildWithMetrics(context.Background(), build.Config{
 		Dir:        modDir,
+		CacheDir:   cacheDir,
 		OutputPath: bin1Hit,
 		Target:     spec,
 		OptLevel:   build.OptO2,
@@ -114,6 +117,7 @@ func main() {
 	bin2 := filepath.Join(t.TempDir(), "app2")
 	res2, m2, err := drv.BuildWithMetrics(context.Background(), build.Config{
 		Dir:        modDir,
+		CacheDir:   cacheDir,
 		OutputPath: bin2,
 		Target:     spec,
 		OptLevel:   build.OptO2,
@@ -134,6 +138,7 @@ func main() {
 	bin3a := filepath.Join(t.TempDir(), "app3a")
 	res3a, _, err := drv.BuildWithMetrics(context.Background(), build.Config{
 		Dir:        modDir,
+		CacheDir:   cacheDir,
 		OutputPath: bin3a,
 		Target:     spec,
 		OptLevel:   build.OptO2,
@@ -150,6 +155,7 @@ func main() {
 	bin3b := filepath.Join(t.TempDir(), "app3b")
 	res3b, m3b, err := drv.BuildWithMetrics(context.Background(), build.Config{
 		Dir:        modDir,
+		CacheDir:   cacheDir,
 		OutputPath: bin3b,
 		Target:     spec,
 		OptLevel:   build.OptO2,
