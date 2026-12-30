@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3 || esp32s31)
+//go:build llgo && baremetal && (esp32c3 || esp32s31 || esp32s3)
 
 // The bare-metal llgo build: bodyless externs resolved at the final link by
 // the prebuilt fixed-point codec (pkg/esp/internal/opus - the archive plus
