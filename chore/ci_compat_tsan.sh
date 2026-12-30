@@ -65,14 +65,12 @@ export GOMEMLIMIT="${GOMEMLIMIT:-2GiB}"
 export GOGC="${GOGC:-50}"
 export GOWORK=off
 
-TMP_CACHE=""
+TMP_WORK="$(mktemp -d)"
+trap 'rm -rf "$TMP_WORK"' EXIT
 if [[ -z "$CACHE_DIR" ]]; then
-  TMP_CACHE="$(mktemp -d)"
-  CACHE_DIR="$TMP_CACHE"
-  trap 'rm -rf "$TMP_CACHE"' EXIT
-else
-  mkdir -p "$CACHE_DIR"
+  CACHE_DIR="$TMP_WORK/cache"
 fi
+mkdir -p "$CACHE_DIR"
 
 LLGO_ABS="$(cd "$(dirname "$LLGO_BIN")" && pwd)/$(basename "$LLGO_BIN")"
 CACHE_ABS="$(cd "$CACHE_DIR" && pwd)"
@@ -88,16 +86,23 @@ echo "==> [compat-tsan] pkgs=${#TSAN_PKGS[@]} llgo=${LLGO_ABS} cache=${CACHE_ABS
 PKG_STATUSES=()
 PKG_ELAPSED=()
 FAILURES=0
+PKG_IDX=0
 
 for pkg in "${TSAN_PKGS[@]}"; do
   T0="$(date +%s)"
+  LOG_FILE="$TMP_WORK/pkg_${PKG_IDX}.log"
+  PKG_IDX=$((PKG_IDX + 1))
+  TEST_CMD=("$LLGO_ABS" test -race -v -count=1 -timeout 4m -cache-dir="$CACHE_ABS" "$pkg")
+  if command -v timeout >/dev/null 2>&1; then
+    TEST_CMD=(timeout --signal=ABRT --kill-after=15s 5m "${TEST_CMD[@]}")
+  fi
   echo "==> [compat-tsan] Running llgo test -race: ${pkg}"
   set +e
   (
     cd "$REPO_ROOT/test"
-    "$LLGO_ABS" test -race -count=1 -cache-dir="$CACHE_ABS" "$pkg"
-  )
-  RC=$?
+    "${TEST_CMD[@]}"
+  ) 2>&1 | tee "$LOG_FILE" | grep --line-buffered -E '^(=== RUN|--- (PASS|FAIL|SKIP)|ok[[:space:]]|FAIL|WARNING:|panic:)'
+  RC=${PIPESTATUS[0]}
   set -e
   DT=$(( $(date +%s) - T0 ))
   PKG_ELAPSED+=("$DT")
@@ -107,7 +112,8 @@ for pkg in "${TSAN_PKGS[@]}"; do
   else
     PKG_STATUSES+=("FAIL(rc=${RC})")
     FAILURES=$((FAILURES + 1))
-    echo "==> [compat-tsan] FAIL ${pkg} (rc=${RC}, ${DT}s)" >&2
+    echo "==> [compat-tsan] FAIL ${pkg} (rc=${RC}, ${DT}s) -- last 150 lines:" >&2
+    tail -n 150 "$LOG_FILE" >&2 || true
   fi
 done
 
