@@ -346,7 +346,6 @@ func llgo_wifi_scan(blocking int32) int32 {
 		}
 	}
 	cEnsureOSIPtr()
-	cSetPSNone()
 	cSetCountryEU()
 	return cScanStart(blocking)
 }
@@ -384,18 +383,38 @@ func llgo_wifi_scan_fetch(out *glueApInfo, max int32, count *int32) int32 {
 	return 0
 }
 
+// psMode is the mode the last successful SetPowerSave selected (0 =
+// WIFI_PS_NONE, the mode Start leaves the driver in). Start and the scan
+// freeze have to force WIFI_PS_NONE for the blob's own reasons, so the
+// driver's copy is not authoritative across them; this mirror is what Start
+// re-applies once the radio is up.
+var psMode atomic.Int32
+
 //export llgo_wifi_set_ps
 func llgo_wifi_set_ps(ps int32) int32 {
 	if ps < 0 || ps > 2 {
 		return espErrInvalidArg
 	}
-	return cSetPS(ps)
+	// The driver's esp_wifi_set_ps accepts the call without a station
+	// interface and reports success, so the guard belongs here: a mode
+	// without a station half (NULL or AP) is ESP_ERR_WIFI_MODE.
+	if m := wifiMode.Load(); m != 1 && m != 3 {
+		return espErrWiFiMode
+	}
+	if rc := cSetPS(ps); rc != 0 {
+		return rc
+	}
+	psMode.Store(ps)
+	return 0
 }
 
 //export llgo_wifi_get_ps
 func llgo_wifi_get_ps(ps *int32) int32 {
 	if ps == nil {
 		return espErrInvalidArg
+	}
+	if m := wifiMode.Load(); m != 1 && m != 3 {
+		return espErrWiFiMode
 	}
 	*ps = 0
 	return cGetPS(ps)

@@ -53,6 +53,7 @@ demos=(
 	esp-periph-s3:esp32s3
 	esp-wifi-s3:esp32s3-psram
 	esp-coex-s3:esp32s3-psram
+	esp-wifips-s3:esp32s3-psram
 	esp-tls-s3:esp32s3-psram
 	esp-ble-s3:esp32s3-psram
 	esp-net-s3:esp32s3-psram

@@ -894,7 +894,9 @@ func DeauthStation(mac [6]uint8) error {
 //	                   short DTIM weakens the saving - IDF docs). Idle current
 //	                   drops to roughly a fifth of PowerSaveNone (ballpark
 //	                   ~20-30 mA; empirical, board-dependent). This is the
-//	                   driver's default after esp_wifi_init (esp_wifi.h).
+//	                   driver's default after esp_wifi_init (esp_wifi.h);
+//	                   on this port Start forces PowerSaveNone unless
+//	                   SetPowerSave selected a mode.
 //	PowerSaveMaxModem  Wake every listen_interval beacons (the
 //	                   wifi_sta_config_t field, set before Connect). The
 //	                   longest interval saves the most, but DTIMs are missed,
@@ -948,17 +950,22 @@ func (m PowerSaveMode) String() string {
 // SetPowerSave selects the modem power-save mode for the station interface.
 // It works on a started or running driver (any time after Setup): the IDF
 // docs recommend calling it right after esp_wifi_init, and the setting
-// engages when the station associates. Errors: ESP_ERR_INVALID_ARG (0x102)
-// for a value outside the three modes, ESP_ERR_WIFI_MODE (0x3005) when the
-// driver has no station interface - mode NULL (before Setup, or after it
-// before anything picks a mode) or AP; the soft AP never sleeps, while an
-// APSTA mode passes and the setting applies to its station half.
+// engages when the station associates. The port's radio bring-up forces
+// modem sleep off while Start runs, so the glue remembers the mode chosen
+// here and re-applies it after Start; scans and later Start/Stop cycles
+// leave it alone. Errors: ESP_ERR_INVALID_ARG (0x102) for a value outside
+// the three modes, ESP_ERR_WIFI_MODE (0x3005) when the driver has no
+// station interface - mode NULL (before Setup, or after it before anything
+// picks a mode) or AP; the soft AP never sleeps, while an APSTA mode passes
+// and the setting applies to its station half.
 func SetPowerSave(mode PowerSaveMode) error { return errOf(setPowerSave(int32(mode))) }
 
 // GetPowerSave reads the mode back out of the driver (esp_wifi_get_ps) -
 // the answer to "which strategy is the station actually running", as
-// opposed to "did the call return zero". Until SetPowerSave changes it the
-// answer is PowerSaveMinModem. Errors: ESP_ERR_WIFI_MODE (0x3005) when the
+// opposed to "did the call return zero". After Start the port runs in
+// PowerSaveNone (its bring-up forces modem sleep off) until SetPowerSave
+// selects a mode; before Start the driver reports its esp_wifi_init
+// default, PowerSaveMinModem. Errors: ESP_ERR_WIFI_MODE (0x3005) when the
 // driver has no station interface (mode NULL or AP).
 func GetPowerSave() (PowerSaveMode, error) {
 	var ps int32

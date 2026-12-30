@@ -70,7 +70,9 @@ func Start() int32 {
 	if rc := cEspWiFiStart(); rc != 0 {
 		return rc
 	}
-	cSetPSNone()
+	if ps := psMode.Load(); ps != 0 {
+		cSetPS(ps)
+	}
 	wifiStarted.Store(1)
 	// Let the blob finish posting its start-phase ROM pointers, then open
 	// the lwIP data path: espradio_netif_tx refuses frames until the TX

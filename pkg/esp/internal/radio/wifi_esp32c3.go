@@ -65,7 +65,9 @@ func Start() int32 {
 	if rc := cEspWiFiStart(); rc != 0 {
 		return rc
 	}
-	cSetPSNone()
+	if ps := psMode.Load(); ps != 0 {
+		cSetPS(ps)
+	}
 	for range postStartMaxPasses {
 		pumpSched()
 		time.Sleep(2 * time.Millisecond)
