@@ -85,8 +85,11 @@ extern esp_err_t llgo_bluedroid_release(void);
 #define BT_LOAD_ACQ(var) ({ __typeof__(var) _v = *(volatile __typeof__(var) *)&(var); BT_FENCE(); _v; })
 #define BT_STORE_REL(var, val) do { BT_FENCE(); *(volatile __typeof__(var) *)&(var) = (val); } while (0)
 
-/* Weak A2DP defaults when A2DP is compiled out of libbluedroid_btdm.a. */
+/* Weak profile teardown defaults; the a2dpsrc/a2dpsink/avrc glues provide
+ * strong overrides when they are linked. */
 __attribute__((weak)) int32_t bt_a2dp_teardown(void) { return ESP_OK; }
+__attribute__((weak)) int32_t bt_a2dp_sink_teardown(void) { return ESP_OK; }
+__attribute__((weak)) int32_t bt_avrc_teardown(void) { return ESP_OK; }
 __attribute__((weak)) int32_t llgo_bt_a2dp_enable(int32_t mclk, int32_t bclk, int32_t ws, int32_t dout, int32_t dma_desc, int32_t dma_frames) {
     (void)mclk; (void)bclk; (void)ws; (void)dout; (void)dma_desc; (void)dma_frames;
     return ESP_ERR_NOT_SUPPORTED;
@@ -349,6 +352,21 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         /* Aux: 1 = inquiry running, 0 = finished (or cancelled) */
         ctrl_push(14, 0, 0, (int32_t)param->disc_st_chg.state, NULL);
         break;
+    case ESP_BT_GAP_CFM_REQ_EVT:
+        /* Just Works: confirm the numeric comparison without a UI. */
+        esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
+        break;
+    case ESP_BT_GAP_KEY_NOTIF_EVT:
+        esp_bt_gap_ssp_passkey_reply(param->key_notif.bda, true, 0);
+        break;
+    case ESP_BT_GAP_KEY_REQ_EVT:
+        esp_bt_gap_ssp_passkey_reply(param->key_req.bda, true, 0);
+        break;
+    case ESP_BT_GAP_PIN_REQ_EVT: {
+        esp_bt_pin_code_t pin = {'0', '0', '0', '0'};
+        esp_bt_gap_pin_reply(param->pin_req.bda, true, 4, pin);
+        break;
+    }
     default:
         break;
     }
@@ -395,6 +413,12 @@ static int32_t bt_teardown(void)
         if ((err = bt_a2dp_teardown()) != ESP_OK && first == ESP_OK) {
             first = err; /* wedged pump: report, and let the caller retry
                           * Deinit - the channel and pump stay alive */
+        }
+        if ((err = bt_a2dp_sink_teardown()) != ESP_OK && first == ESP_OK) {
+            first = err;
+        }
+        if ((err = bt_avrc_teardown()) != ESP_OK && first == ESP_OK) {
+            first = err;
         }
         /* Bluedroid auto-closes an idle ACL about five seconds after its
          * last profile drops, and a disconnect completion racing
@@ -525,6 +549,11 @@ int32_t llgo_bt_init(void)
     if (err != ESP_OK) {
         bt_teardown();
         return err;
+    }
+    {
+        uint8_t io_cap = ESP_BT_IO_CAP_NONE;
+        esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &io_cap,
+                                      sizeof(io_cap));
     }
     s_ready = 1;
     s_stage = BT_STAGE_READY;

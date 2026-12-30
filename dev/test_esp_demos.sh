@@ -26,6 +26,7 @@ demos=(
 	esp-bt-spp-client:esp32s31-f-flash
 	esp-bt-spp-server:esp32s31-f-flash
 	esp-bt-a2dp-src:esp32s31-f-flash
+	esp-bt-a2dpsink:esp32s31-f-flash
 	esp-bt-a2dp-battery:esp32s31-f-flash
 	esp-wifi-bt-coex:esp32s31-f-flash
 	esp-softap-s31:esp32s31-f-flash
