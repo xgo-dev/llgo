@@ -173,17 +173,20 @@ func (pl *pkgLowerer) internStringLit(s string) string {
 // funcLowerMeta carries Go-semantic GC root and TLS metadata from Stage 6.2/6.3
 // into Stage 6.4 (gc_shadow.go) without coupling internal/liveness to goir.
 type funcLowerMeta struct {
-	rootInput       liveness.RootInput
-	rootType        map[ssa.ValueID]goir.TypeID
-	tlsCalls        []ssa.ValueID
-	stackRanges     []gcshadow.StackRange
-	hasDefer        bool
-	hasEHWrap       bool
-	ehSlot          ssa.ValueID
-	deferDrainBlk   ssa.BlockID
-	deferDrainExPhi ssa.ValueID
-	deferMaskSlot   ssa.ValueID
-	deferLiveSlots  []ssa.ValueID
+	rootInput           liveness.RootInput
+	rootType            map[ssa.ValueID]goir.TypeID
+	noSafepointCalls    map[ssa.ValueID]bool
+	safepointHoldBlocks map[ssa.ValueID][]ssa.BlockID
+	noEdgeSyncBlocks    map[ssa.BlockID]bool
+	tlsCalls            []ssa.ValueID
+	stackRanges         []gcshadow.StackRange
+	hasDefer            bool
+	hasEHWrap           bool
+	ehSlot              ssa.ValueID
+	deferDrainBlk       ssa.BlockID
+	deferDrainExPhi     ssa.ValueID
+	deferMaskSlot       ssa.ValueID
+	deferLiveSlots      []ssa.ValueID
 }
 
 type deferEntry struct {
@@ -603,7 +606,7 @@ func (fl *funcLowerer) markSafepoint(callID ssa.ValueID, keepAlives []ssa.ValueI
 
 func (fl *funcLowerer) ensureLocalSafepointsMarked(fromVal int) {
 	for id := ssa.ValueID(fromVal); int(id) < fl.lirFn.NumValues(); id++ {
-		if fl.meta.rootInput.Safepoints[id] {
+		if fl.meta.rootInput.Safepoints[id] || fl.meta.noSafepointCalls[id] {
 			continue
 		}
 		lv := fl.lirFn.Value(id)

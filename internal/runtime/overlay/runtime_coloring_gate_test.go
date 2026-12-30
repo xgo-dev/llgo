@@ -144,7 +144,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.rtAtomicLoad64", "runtime.rtAtomicLoadSeq64", "runtime.rtAtomicLoadRelaxed64",
 		"runtime.rtAtomicStore64", "runtime.rtAtomicStoreSeq64", "runtime.rtAtomicStoreRelaxed64",
 		"runtime.rtAtomicCas64", "runtime.rtAtomicXadd64", "runtime.rtAtomicXchg64",
-		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicStorePtr", "runtime.rtAtomicStoreRelaxedPtr",
+		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicLoadRelaxedPtr", "runtime.rtAtomicStorePtr", "runtime.rtAtomicStoreRelaxedPtr",
 		"runtime.rtAtomicCasPtr", "runtime.rtAtomicXchgPtr", "runtime.rtAtomicFence",
 		"runtime.gcPush", "runtime.gcPush1", "runtime.gcPush2",
 		"runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN", "runtime.gcPop",

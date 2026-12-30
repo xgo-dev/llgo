@@ -657,9 +657,9 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 		rtAtomicXadd64(&rtExtWaiters, -rtExtWaitersTimerInc)
 	}
 	rtLockedParkEnd(mp, counted, prevMainParkG)
+	rtReacquirePFromSyscall(mp)
 	gp.clearFlag(gFlagParked)
 	gp.status = gRunning
-	rtReacquirePFromSyscall(mp)
 	rtClearSTWFrame(mp)
 	mp.activePanic = prevActivePanic
 	mp.mainWaitRoot = prevRoot
@@ -710,9 +710,9 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 		rtAtomicXadd64(&rtExtWaiters, -rtExtWaitersPollInc)
 	}
 	rtLockedParkEnd(mp, counted, prevMainParkG)
+	rtReacquirePFromSyscall(mp)
 	gp.clearFlag(gFlagParked)
 	gp.status = gRunning
-	rtReacquirePFromSyscall(mp)
 	rtClearSTWFrame(mp)
 	mp.activePanic = prevActivePanic
 }

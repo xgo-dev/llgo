@@ -383,7 +383,7 @@ suite_opts = set(
     .get("options")
     or []
 )
-required_suites = {"all", "std", "goroot", "windows", "extras", "arm64", "embedded-wasm", "self-host"}
+required_suites = {"all", "std", "tsan", "goroot", "windows", "extras", "arm64", "embedded-wasm", "self-host"}
 assert required_suites.issubset(suite_opts), f"compat.yml missing suite options: {sorted(required_suites - suite_opts)}"
 print(f"PASS [compat.yml suites]: {sorted(suite_opts)}")
 
@@ -420,6 +420,34 @@ assert not compat_jobs["self-host"].get("continue-on-error"), "self-host must be
 for step in compat_jobs["embedded-wasm"]["steps"]:
     assert not step.get("continue-on-error"), f"embedded-wasm step {step.get('name')!r} must be blocking"
 print("PASS [compat.yml blocking]: self-host and embedded-wasm WASI smoke are blocking")
+
+# Verify compat-tsan Linux concurrency gate wiring and package list.
+tsan_job = compat_jobs["compat-tsan"]
+assert tsan_job["name"] == "Compatibility TSan concurrency (Linux)", f"unexpected compat-tsan name: {tsan_job.get('name')!r}"
+assert tsan_job["if"] == "needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'tsan'", (
+    f"compat-tsan.if must cover all and tsan suites, got {tsan_job.get('if')!r}"
+)
+assert not tsan_job.get("continue-on-error"), "compat-tsan must be blocking"
+tsan_run = "\n".join(str(s.get("run", "")) for s in tsan_job["steps"])
+assert "ci_compat_tsan.sh" in tsan_run, "compat-tsan job must invoke chore/ci_compat_tsan.sh"
+tsan_list = [
+    l.strip()
+    for l in subprocess.run(
+        ["bash", os.path.join(root, "chore/ci_compat_tsan.sh"), "--list-only"],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    if l.strip()
+]
+want_tsan_pkgs = [
+    "./std/sync/atomic",
+    "./std/context",
+    "./std/sync",
+    "./std/runtime",
+    "./go/sched",
+    "./go/multicore",
+]
+assert tsan_list == want_tsan_pkgs, f"ci_compat_tsan.sh --list-only={tsan_list}, want {want_tsan_pkgs}"
+print(f"PASS [compat-tsan]: wired in compat.yml and covers {len(tsan_list)} core concurrency packages")
 
 # Verify minimal macOS runner policy: no macOS job runs on push, and no macOS matrix fan-out.
 for jname, jcfg in compat_jobs.items():

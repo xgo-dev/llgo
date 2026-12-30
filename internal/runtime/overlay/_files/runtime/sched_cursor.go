@@ -110,8 +110,9 @@ func rtAdvanceCursor(gp *g, start unsafe.Pointer) {
 	if best != gp.rootFrame && (hdr.flags&cframeFlagCursorOK) == 0 {
 		best = gp.rootFrame
 	}
-	underWrap := (rtPanicDeferResumePC != 0 && hdr.resume == rtPanicDeferResumePC) ||
-		(rtGoexitDeferResumePC != 0 && hdr.resume == rtGoexitDeferResumePC)
+	pPC := rtLoadPC(&rtPanicDeferResumePC)
+	gPC := rtLoadPC(&rtGoexitDeferResumePC)
+	underWrap := (pPC != 0 && hdr.resume == pPC) || (gPC != 0 && hdr.resume == gPC)
 	cur := start
 	for steps := 0; steps < 65536; steps++ {
 		next := (*coroFrameHeader)(cur).child
@@ -123,8 +124,7 @@ func rtAdvanceCursor(gp *g, start unsafe.Pointer) {
 			break
 		}
 		cframeSetParent(next, cur)
-		if (rtPanicDeferResumePC != 0 && nextHdr.resume == rtPanicDeferResumePC) ||
-			(rtGoexitDeferResumePC != 0 && nextHdr.resume == rtGoexitDeferResumePC) {
+		if (pPC != 0 && nextHdr.resume == pPC) || (gPC != 0 && nextHdr.resume == gPC) {
 			underWrap = true
 		}
 		if !underWrap && (nextHdr.flags&cframeFlagCursorOK) != 0 {
@@ -164,7 +164,7 @@ func rtStepGResumePopParent(mp *mState, gp *g, af, root unsafe.Pointer) unsafe.P
 	if (hdr.flags&cframeFlagCursorOK) != 0 && retSize <= cframeRetBufBytes {
 		mp.completedRetSize = retSize
 		hdr.resume = rtGetCompletedChildResumePC()
-	} else if hdr.resume != rtForwardWrapResumePC {
+	} else if hdr.resume != rtLoadPC(&rtForwardWrapResumePC) {
 		hdr.resume = rtGetCompletedChildResumePC()
 	}
 	var nextAF unsafe.Pointer
@@ -208,7 +208,7 @@ type rtRecoverWrapFrame struct {
 //go:nosplit
 //go:nowritebarrierrec
 func rtFreeRecoverWrapIf(frame unsafe.Pointer, resumePC uintptr) {
-	if frame != nil && rtRecoverWrapResumePC != 0 && resumePC == rtRecoverWrapResumePC {
+	if rPC := rtLoadPC(&rtRecoverWrapResumePC); frame != nil && rPC != 0 && resumePC == rPC {
 		w := (*rtRecoverWrapFrame)(frame)
 		if ds := w.dstackPop; ds != nil {
 			w.dstackPop = nil
@@ -504,44 +504,56 @@ var (
 
 //go:nosplit
 //go:nowritebarrierrec
+func rtLoadPC(p *uintptr) uintptr {
+	return uintptr(rtAtomicLoadRelaxedPtr((*unsafe.Pointer)(unsafe.Pointer(p))))
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtStorePC(p *uintptr, pc uintptr) {
+	rtAtomicStoreRelaxedPtr((*unsafe.Pointer)(unsafe.Pointer(p)), unsafe.Pointer(pc))
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func rtGetCompletedChildResumePC() uintptr {
-	if pc := rtCompletedChildResumePC; pc != 0 {
+	if pc := rtLoadPC(&rtCompletedChildResumePC); pc != 0 {
 		return pc
 	}
 	pc := rtResumeCodePtr(rtCompletedChildResume)
-	rtCompletedChildResumePC = pc
+	rtStorePC(&rtCompletedChildResumePC, pc)
 	return pc
 }
 
 //go:nosplit
 //go:nowritebarrierrec
 func rtGetForwardWrapResumePC() uintptr {
-	if pc := rtForwardWrapResumePC; pc != 0 {
+	if pc := rtLoadPC(&rtForwardWrapResumePC); pc != 0 {
 		return pc
 	}
 	pc := rtResumeCodePtr(rtForwardWrapResume)
-	rtForwardWrapResumePC = pc
+	rtStorePC(&rtForwardWrapResumePC, pc)
 	return pc
 }
 
 //go:nosplit
 //go:nowritebarrierrec
 func rtGetRecoverWrapResumePC() uintptr {
-	if pc := rtRecoverWrapResumePC; pc != 0 {
+	if pc := rtLoadPC(&rtRecoverWrapResumePC); pc != 0 {
 		return pc
 	}
 	pc := rtResumeCodePtr(rtRecoverWrapResume)
-	rtRecoverWrapResumePC = pc
+	rtStorePC(&rtRecoverWrapResumePC, pc)
 	return pc
 }
 
 //go:nosplit
 //go:nowritebarrierrec
 func rtGetRethrowChildResumePC() uintptr {
-	if pc := rtRethrowChildResumePC; pc != 0 {
+	if pc := rtLoadPC(&rtRethrowChildResumePC); pc != 0 {
 		return pc
 	}
 	pc := rtResumeCodePtr(rtRethrowChildResume)
-	rtRethrowChildResumePC = pc
+	rtStorePC(&rtRethrowChildResumePC, pc)
 	return pc
 }

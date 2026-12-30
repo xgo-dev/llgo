@@ -17,6 +17,7 @@ on:
         options:
           - all
           - std
+          - tsan
           - goroot
           - windows
           - extras
@@ -115,6 +116,47 @@ jobs:
             --shard "$SHARD" \
             --shards 4 \
             "${EXTRA_ARGS[@]}"
+
+  compat-tsan:
+    name: Compatibility TSan concurrency (Linux)
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'tsan'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: compat-tsan
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+
+      - name: Build llgo and run TSan concurrency suite
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
+          "$TMP_DIR/llgo" version
+          bash ./chore/ci_compat_tsan.sh \
+            --llgo "$TMP_DIR/llgo" \
+            --cache-dir "$LLGO_CACHE"
 
   compat-goroot:
     name: Compatibility GOROOT/test (Linux ${{ matrix.label }})

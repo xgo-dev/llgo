@@ -221,13 +221,13 @@ func rtIsInternalCoroResume(resumePC uintptr, flags uint32) bool {
 	if resumePC == 0 || (flags&(cframeFlagLeaf|cframeFlagDeferUnwind)) != 0 {
 		return true
 	}
-	return resumePC == rtCompletedChildResumePC ||
-		resumePC == rtForwardWrapResumePC ||
-		resumePC == rtRecoverWrapResumePC ||
-		resumePC == rtRethrowChildResumePC ||
-		resumePC == rtCoroSwitchWaitResumePC ||
-		resumePC == rtPanicDeferResumePC ||
-		resumePC == rtGoexitDeferResumePC
+	return resumePC == rtLoadPC(&rtCompletedChildResumePC) ||
+		resumePC == rtLoadPC(&rtForwardWrapResumePC) ||
+		resumePC == rtLoadPC(&rtRecoverWrapResumePC) ||
+		resumePC == rtLoadPC(&rtRethrowChildResumePC) ||
+		resumePC == rtLoadPC(&rtCoroSwitchWaitResumePC) ||
+		resumePC == rtLoadPC(&rtPanicDeferResumePC) ||
+		resumePC == rtLoadPC(&rtGoexitDeferResumePC)
 }
 
 // rtCollectCoroChainPCs walks [root, stopAt) along coroFrameHeader.child,

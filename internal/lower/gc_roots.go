@@ -30,7 +30,7 @@ func isGCTrackedGlobal(pkg *goir.Package, g goir.Global) bool {
 	// (their memory is allocated via osAllocPages, not the Go heap, and
 	// runtime bootstrap tables are already scanned explicitly in gc_mark.go).
 	if pkg.PkgPath() == "runtime" {
-		if strings.HasPrefix(g.Sym, "runtime.gc") || strings.HasPrefix(g.Sym, "runtime.cframe") {
+		if strings.HasPrefix(g.Sym, "runtime.gc") || strings.HasPrefix(g.Sym, "runtime.cframe") || g.Sym == "runtime.gMainM" {
 			return false
 		}
 	}

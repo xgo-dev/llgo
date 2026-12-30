@@ -495,6 +495,8 @@ func applyShadowAndTLS(
 	}
 	in := gcshadow.Input{
 		RootInput:              meta.rootInput,
+		SafepointHoldBlocks:    meta.safepointHoldBlocks,
+		NoEdgeSyncBlocks:       meta.noEdgeSyncBlocks,
 		TLSCalls:               meta.tlsCalls,
 		StackRanges:            meta.stackRanges,
 		HasDefer:               meta.hasDefer,

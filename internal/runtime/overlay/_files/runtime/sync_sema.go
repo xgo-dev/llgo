@@ -20,7 +20,7 @@ type semaWaiter struct {
 	direct   bool // waiting on woken on the current M, not a suspended frame
 }
 
-const semaWakeDone = 2 // releasing M has finished accessing the direct waiter
+const semaWakeDone = rtDirectWakeDone // releasing M has finished accessing the direct waiter
 
 type leafSemaFrame struct {
 	hdr coroFrameHeader
@@ -121,7 +121,7 @@ func leafSemaResume(tls, frame, retOut unsafe.Pointer) int32 {
 	f.w = nil
 	if w.isInline {
 		gp := w.g
-		w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false
 		if gp != nil {
 			if frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
 				gp.inlineLeaf.cframeRaw[1] = 0
@@ -158,7 +158,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	if gp != nil && !gp.hasFlag(gFlagInlineSema|gFlagInlineSudog) {
 		gp.setFlag(gFlagInlineSema)
 		w = (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
-		w.addr, w.g, w.next, w.woken, w.isInline = s, gp, nil, 0, true
+		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = s, gp, nil, 0, true, false
 	} else {
 		// Allocate waiter outside lst.lock so lst.lock never nests with gcHeapLock.
 		w = (*semaWaiter)(rtAllocZeroed(unsafe.Sizeof(semaWaiter{})))
@@ -170,7 +170,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 		rtAtomicXadd32(&lst.nwait, -1)
 		lst.lock.unlock()
 		if w.isInline {
-			w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+			w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false
 			gp.clearFlag(gFlagInlineSema)
 		}
 		return
@@ -198,10 +198,10 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 			frame.w = w
 			frameRaw = unsafe.Pointer(frame)
 		}
-		pc := rtLeafSemaResumePC
+		pc := rtLoadPC(&rtLeafSemaResumePC)
 		if pc == 0 {
 			pc = rtResumeCodePtr(leafSemaResume)
-			rtLeafSemaResumePC = pc
+			rtStorePC(&rtLeafSemaResumePC, pc)
 		}
 		rtPublishLeafFrame(frameRaw, pc)
 		return
@@ -210,9 +210,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	rtMainWaitFlag(&w.woken)
 	// The flag can be observed before the waker finishes touching this G.
 	// Do not recycle the G or its inline waiter until the wake has returned.
-	for rtAtomicLoad32(&w.woken) != semaWakeDone {
-		rtProcPause()
-	}
+	rtWaitDirectWakeDone(&w.woken, semaWakeDone)
 	if w.isInline {
 		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false
 		gp.clearFlag(gFlagInlineSema)
@@ -258,11 +256,7 @@ func rtSemaRelease(s *uint32, handoff bool) {
 				// Publish before waking so the waiter cannot go back to sleep.
 				// It is already waiting directly; do not inspect its lock depth
 				// again via goready after publishing the flag.
-				rtAtomicStore32(&cur.woken, 1)
-				if gp != nil && rtMultiM != 0 {
-					rtWakeDirectParkedG(gp)
-				}
-				rtAtomicStore32(&cur.woken, semaWakeDone)
+				rtWakeDirectFlag(gp, &cur.woken, 1, semaWakeDone)
 				return
 			}
 			rtAtomicStore32(&cur.woken, 1)
@@ -290,6 +284,7 @@ type notifyWaiter struct {
 	g      *g
 	next   *notifyWaiter
 	woken  uint32
+	direct bool
 }
 
 type leafNotifyFrame struct {
@@ -347,7 +342,8 @@ func rtNotifyWait(l unsafe.Pointer, t uint32) {
 	w.next = rtNotifyTable[b]
 	rtNotifyTable[b] = w
 
-	if rtCanSuspend() {
+	w.direct = !rtCanSuspend()
+	if !w.direct {
 		gopark(waitReasonNotifyList)
 		lk.unlock()
 		frame := (*leafNotifyFrame)(coroPoolAlloc(unsafe.Sizeof(leafNotifyFrame{})))
@@ -357,6 +353,7 @@ func rtNotifyWait(l unsafe.Pointer, t uint32) {
 	}
 	lk.unlock()
 	rtMainWaitFlag(&w.woken)
+	rtWaitDirectWakeDone(&w.woken, semaWakeDone)
 }
 
 //go:nosplit
@@ -403,6 +400,10 @@ func rtNotifyAll(l unsafe.Pointer) {
 	if wakeHead.next == nil {
 		node := wakeHead
 		gp := node.g
+		if node.direct {
+			rtWakeDirectFlag(gp, &node.woken, 1, semaWakeDone)
+			return
+		}
 		rtAtomicStore32(&node.woken, 1)
 		goready(gp)
 		return
@@ -420,6 +421,10 @@ func rtNotifyAll(l unsafe.Pointer) {
 		wakeHead = node.next
 		node.next = nil
 		gp := node.g
+		if node.direct {
+			rtWakeDirectFlag(gp, &node.woken, 1, semaWakeDone)
+			continue
+		}
 		rtAtomicStore32(&node.woken, 1)
 		if goreadyNoWake(gp, wakeHead == nil) {
 			woken++
@@ -458,6 +463,11 @@ func rtNotifyOne(l unsafe.Pointer) {
 			}
 			cur.next = nil
 			gp := cur.g
+			if cur.direct {
+				lk.unlock()
+				rtWakeDirectFlag(gp, &cur.woken, 1, semaWakeDone)
+				return
+			}
 			rtAtomicStore32(&cur.woken, 1)
 			lk.unlock()
 			goready(gp)

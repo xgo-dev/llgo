@@ -22,9 +22,10 @@ const (
 )
 
 type rtSigIdleWaiter struct {
-	g     *g
-	next  *rtSigIdleWaiter
-	woken uint32
+	g      *g
+	next   *rtSigIdleWaiter
+	woken  uint32
+	direct bool
 }
 
 type leafSignalIdleFrame struct {
@@ -303,8 +304,12 @@ func rtSigWakeIdleWaiters() {
 		next := head.next
 		head.next = nil
 		gp := head.g
-		rtAtomicStore32(&head.woken, 1)
-		goready(gp)
+		if head.direct {
+			rtWakeDirectFlag(gp, &head.woken, 1, rtDirectWakeDone)
+		} else {
+			rtAtomicStore32(&head.woken, 1)
+			goready(gp)
+		}
 		head = next
 	}
 }
@@ -496,7 +501,8 @@ func rtSignalWaitUntilIdle() {
 	}
 	w.next = rtSigIdleHead
 	rtSigIdleHead = w
-	if rtCanSuspend() {
+	w.direct = !rtCanSuspend()
+	if !w.direct {
 		gopark(waitReasonSema)
 		rtSigIdleLock.unlock()
 		frame := (*leafSignalIdleFrame)(coroPoolAlloc(unsafe.Sizeof(leafSignalIdleFrame{})))
@@ -505,10 +511,11 @@ func rtSignalWaitUntilIdle() {
 		return
 	}
 	rtSigIdleLock.unlock()
-	for !rtSigIsIdle() {
+	for {
 		if rtAtomicLoad32(&w.woken) == 0 {
 			rtMainWaitFlag(&w.woken)
 		}
+		rtWaitDirectWakeDone(&w.woken, rtDirectWakeDone)
 		if rtSigIsIdle() {
 			return
 		}

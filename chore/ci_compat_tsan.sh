@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Core concurrency ThreadSanitizer (`llgo test -race`) gate runner.
+#
+# Usage:
+#   chore/ci_compat_tsan.sh --llgo <path> [--cache-dir <dir>] [--list-only]
+
+set -euo pipefail
+
+LLGO_BIN="${LLGO:-}"
+CACHE_DIR="${LLGO_CACHE:-}"
+LIST_ONLY=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --llgo)
+      LLGO_BIN="$2"
+      shift 2
+      ;;
+    --cache-dir)
+      CACHE_DIR="$2"
+      shift 2
+      ;;
+    --list-only)
+      LIST_ONLY=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,6p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "ci_compat_tsan.sh: unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+TSAN_PKGS=(
+  ./std/sync/atomic
+  ./std/context
+  ./std/sync
+  ./std/runtime
+  ./go/sched
+  ./go/multicore
+)
+
+if [[ "$LIST_ONLY" -eq 1 ]]; then
+  for pkg in "${TSAN_PKGS[@]}"; do
+    printf '%s\n' "$pkg"
+  done
+  exit 0
+fi
+
+if [[ -z "$LLGO_BIN" ]]; then
+  echo "ci_compat_tsan.sh: --llgo <path> (or LLGO env var) is required" >&2
+  exit 2
+fi
+if [[ ! -x "$LLGO_BIN" && ! -f "$LLGO_BIN" ]]; then
+  echo "ci_compat_tsan.sh: llgo binary not found: $LLGO_BIN" >&2
+  exit 2
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export GOMEMLIMIT="${GOMEMLIMIT:-2GiB}"
+export GOGC="${GOGC:-50}"
+export GOWORK=off
+
+TMP_CACHE=""
+if [[ -z "$CACHE_DIR" ]]; then
+  TMP_CACHE="$(mktemp -d)"
+  CACHE_DIR="$TMP_CACHE"
+  trap 'rm -rf "$TMP_CACHE"' EXIT
+else
+  mkdir -p "$CACHE_DIR"
+fi
+
+LLGO_ABS="$(cd "$(dirname "$LLGO_BIN")" && pwd)/$(basename "$LLGO_BIN")"
+CACHE_ABS="$(cd "$CACHE_DIR" && pwd)"
+
+START_TS="$(date +%s)"
+echo "==> [compat-tsan] pkgs=${#TSAN_PKGS[@]} llgo=${LLGO_ABS} cache=${CACHE_ABS}"
+
+(
+  cd "$REPO_ROOT/test"
+  go mod download
+)
+
+PKG_STATUSES=()
+PKG_ELAPSED=()
+FAILURES=0
+
+for pkg in "${TSAN_PKGS[@]}"; do
+  T0="$(date +%s)"
+  echo "==> [compat-tsan] Running llgo test -race: ${pkg}"
+  set +e
+  (
+    cd "$REPO_ROOT/test"
+    "$LLGO_ABS" test -race -count=1 -cache-dir="$CACHE_ABS" "$pkg"
+  )
+  RC=$?
+  set -e
+  DT=$(( $(date +%s) - T0 ))
+  PKG_ELAPSED+=("$DT")
+  if [[ "$RC" -eq 0 ]]; then
+    PKG_STATUSES+=("PASS")
+    echo "==> [compat-tsan] PASS ${pkg} (${DT}s)"
+  else
+    PKG_STATUSES+=("FAIL(rc=${RC})")
+    FAILURES=$((FAILURES + 1))
+    echo "==> [compat-tsan] FAIL ${pkg} (rc=${RC}, ${DT}s)" >&2
+  fi
+done
+
+TOTAL_SEC=$(( $(date +%s) - START_TS ))
+
+echo ""
+echo "==> [compat-tsan] Summary (${TOTAL_SEC}s total)"
+printf '%-20s %-14s %8s\n' "Package" "Status" "Elapsed"
+printf '%-20s %-14s %8s\n' "-------" "------" "-------"
+for i in "${!TSAN_PKGS[@]}"; do
+  printf '%-20s %-14s %7ss\n' "${TSAN_PKGS[$i]}" "${PKG_STATUSES[$i]}" "${PKG_ELAPSED[$i]}"
+done
+printf '%-20s %-14s %7ss\n' "Total" "$((${#TSAN_PKGS[@]} - FAILURES))/${#TSAN_PKGS[@]} pass" "$TOTAL_SEC"
+
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  {
+    echo "### LLGo Compatibility TSan Concurrency (Linux)"
+    echo ""
+    echo "| Package | Status | Wall Time |"
+    echo "| --- | --- | ---: |"
+    for i in "${!TSAN_PKGS[@]}"; do
+      echo "| \`${TSAN_PKGS[$i]}\` | ${PKG_STATUSES[$i]} | ${PKG_ELAPSED[$i]}s |"
+    done
+    echo "| **Total** | **$((${#TSAN_PKGS[@]} - FAILURES))/${#TSAN_PKGS[@]} pass** | **${TOTAL_SEC}s** |"
+  } >> "$GITHUB_STEP_SUMMARY"
+fi
+
+if [[ "$FAILURES" -gt 0 ]]; then
+  echo "==> [compat-tsan] FAILED (${FAILURES}/${#TSAN_PKGS[@]} packages failed, ${TOTAL_SEC}s total)" >&2
+  exit 1
+fi
+
+echo "==> [compat-tsan] PASSED (${TOTAL_SEC}s total)"

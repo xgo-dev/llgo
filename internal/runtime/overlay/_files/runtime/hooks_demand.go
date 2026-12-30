@@ -17,6 +17,7 @@ var (
 	gcHookWeakSweepClear      unsafe.Pointer
 	gcHookSynctestSweep       unsafe.Pointer
 	gcHookTimersCleanZombies  unsafe.Pointer
+	gcHookProfDrain           unsafe.Pointer
 	gcHookCollectMultiM       unsafe.Pointer
 	gcHookMutatorAssist       unsafe.Pointer
 	gcHookDriveConcCycle      unsafe.Pointer
@@ -119,3 +120,7 @@ func gcSynctestSweep() { rtInvokeOptionalHook(&gcHookSynctestSweep) }
 //go:nosplit
 //go:nowritebarrierrec
 func rtTimersCleanZombiesSTW() { rtInvokeOptionalHook(&gcHookTimersCleanZombies) }
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcProfDrainSTW() { rtInvokeOptionalHook(&gcHookProfDrain) }

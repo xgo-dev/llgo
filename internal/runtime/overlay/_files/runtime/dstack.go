@@ -545,10 +545,12 @@ func dstackPopOnRecover(coroFrame, frameRaw unsafe.Pointer) {
 		return
 	}
 	frame := (*dstackFrame)(frameRaw)
-	if coroFrame != nil && rtForwardWrapResumePC != 0 {
+	fPC := rtLoadPC(&rtForwardWrapResumePC)
+	rPC := rtLoadPC(&rtRecoverWrapResumePC)
+	if coroFrame != nil && fPC != 0 {
 		hdr := (*coroFrameHeader)(coroFrame)
-		if hdr.resume == rtForwardWrapResumePC && hdr.child != nil &&
-			rtRecoverWrapResumePC != 0 && (*coroFrameHeader)(hdr.child).resume == rtRecoverWrapResumePC {
+		if hdr.resume == fPC && hdr.child != nil &&
+			rPC != 0 && (*coroFrameHeader)(hdr.child).resume == rPC {
 			(*rtRecoverWrapFrame)(hdr.child).dstackPop = frame
 			return
 		}
@@ -557,7 +559,7 @@ func dstackPopOnRecover(coroFrame, frameRaw unsafe.Pointer) {
 		if ehAttachDStackPopIf(susp, frameRaw) {
 			return
 		}
-		if rtRecoverWrapResumePC != 0 && (*coroFrameHeader)(susp).resume == rtRecoverWrapResumePC {
+		if rPC != 0 && (*coroFrameHeader)(susp).resume == rPC {
 			(*rtRecoverWrapFrame)(susp).dstackPop = frame
 			return
 		}
