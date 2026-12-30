@@ -100,11 +100,8 @@ func compileTwoPkgInMemoryIR(spec *target.Spec, depPath, depSrc, mainPath, mainS
 var cgoCrossTargetGapManifest = []irGapEntry{}
 
 func TestCGoAndCrossTargetIRRatchet(t *testing.T) {
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
+	t.Parallel()
+	_, be := sharedTestDriverWithBackend(t)
 	clangPath := be.ClangPath()
 
 	linSpec, err := target.Resolve("linux", "amd64", "")

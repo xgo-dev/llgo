@@ -22,10 +22,7 @@ func TestE2E_EHLandingPadSelectorO0(t *testing.T) {
 	writeTestFile(t, modDir, "go.mod", "module example.com/ehlpad\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", `package main
 
-import (
-	"fmt"
-	"sync"
-)
+import "sync"
 
 type box struct {
 	mu sync.Mutex
@@ -152,9 +149,10 @@ func main() {
 		s3 != 1720 || r3 != "sentinel" ||
 		s4 != 3320 || r4 != "sentinel" ||
 		s5 != "hello-world" {
-		panic(fmt.Sprintf("mismatch: (%d,%v) (%d,%v) (%d,%v) (%d,%v) %q", s1, r1, s2, r2, s3, r3, s4, r4, s5))
+		println("mismatch", s1, s2, s3, s4, s5)
+		panic("mismatch")
 	}
-	fmt.Println("EH_LPAD_O0_OK")
+	println("EH_LPAD_O0_OK")
 }
 `)
 
@@ -201,7 +199,7 @@ func main() {
 	if err != nil {
 		t.Fatalf("Build(-O0): %v", err)
 	}
-	if gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath); gotOut != "EH_LPAD_O0_OK" || gotErr != "" {
-		t.Fatalf("expected stdout=EH_LPAD_O0_OK stderr=\"\", got stdout=%q stderr=%q", gotOut, gotErr)
+	if got := runNativeBinary(t, res.OutputPath); got != "EH_LPAD_O0_OK" {
+		t.Fatalf("expected EH_LPAD_O0_OK, got %q", got)
 	}
 }

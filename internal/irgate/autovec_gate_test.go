@@ -303,7 +303,9 @@ func TestE2E_AutoVecSIMDRegressionGates(t *testing.T) {
 	}
 
 	for _, tc := range targets {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			spec, err := target.Resolve(tc.goos, tc.goarch, "")
 			if err != nil {
 				t.Fatalf("target.Resolve(%s/%s): %v", tc.goos, tc.goarch, err)

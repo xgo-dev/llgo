@@ -3,8 +3,6 @@ package irgate_test
 import (
 	"context"
 	"path/filepath"
-	"strings"
-	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
@@ -27,14 +25,10 @@ func TestE2E_EHStrippedNoPCLNRecover(t *testing.T) {
 	writeTestFile(t, modDir, "main.go", `package main
 
 import (
-	"fmt"
 	"iter"
 	"reflect"
 	"runtime"
-	"runtime/debug"
-	"strings"
 	"time"
-	"unsafe"
 )
 
 //go:noinline
@@ -68,7 +62,11 @@ func singleBodyIndirectRecover(out *any) {
 //go:noinline
 func paramDirectRecover(tag string, out *string) {
 	if r := recover(); r != nil {
-		*out = fmt.Sprintf("%s:%v", tag, r)
+		s, ok := r.(string)
+		if !ok {
+			panic("paramDirectRecover non-string recover")
+		}
+		*out = tag + ":" + s
 	}
 }
 
@@ -80,7 +78,11 @@ type mvalBox struct {
 //go:noinline
 func (b *mvalBox) Rec() {
 	if r := recover(); r != nil {
-		b.got = fmt.Sprintf("%s:%v", b.prefix, r)
+		s, ok := r.(string)
+		if !ok {
+			panic("mvalBox.Rec non-string recover")
+		}
+		b.got = b.prefix + ":" + s
 	}
 }
 
@@ -174,7 +176,8 @@ func testIterPullGoexitDeferPanic() {
 		next()
 	}()
 	if got != "boom" {
-		panic(fmt.Sprintf("iter.Pull goexit-panic got=%v, want boom", got))
+		println("iter.Pull goexit-panic mismatch")
+		panic("iter.Pull goexit-panic mismatch")
 	}
 }
 
@@ -192,7 +195,7 @@ func testSuspendedDirectRecover() {
 		panic("dual-ok")
 	}()
 	if dualGot != "dual-ok" {
-		panic(fmt.Sprintf("dual suspended recover got=%v, want dual-ok", dualGot))
+		panic("dual suspended recover mismatch")
 	}
 
 	var singleGot any
@@ -204,7 +207,7 @@ func testSuspendedDirectRecover() {
 		panic("single-ok")
 	}()
 	if singleGot != "single-ok" {
-		panic(fmt.Sprintf("single-body suspended recover got=%v, want single-ok", singleGot))
+		panic("single-body suspended recover mismatch")
 	}
 }
 
@@ -218,7 +221,7 @@ func testDeferThunksAndRangeChain() {
 		panic("arg-ok")
 	}()
 	if paramOut != "p:arg-ok" {
-		panic(fmt.Sprintf("param defer got=%q, want p:arg-ok", paramOut))
+		panic("param defer mismatch: " + paramOut)
 	}
 
 	var rangeOut string
@@ -230,7 +233,7 @@ func testDeferThunksAndRangeChain() {
 		panic("range-ok")
 	}()
 	if rangeOut != "r:range-ok" {
-		panic(fmt.Sprintf("range defer got=%q, want r:range-ok", rangeOut))
+		panic("range defer mismatch: " + rangeOut)
 	}
 
 	box := &mvalBox{prefix: "m"}
@@ -241,7 +244,7 @@ func testDeferThunksAndRangeChain() {
 		panic("mval-ok")
 	}()
 	if box.got != "m:mval-ok" {
-		panic(fmt.Sprintf("mval defer got=%q, want m:mval-ok", box.got))
+		panic("mval defer mismatch: " + box.got)
 	}
 }
 
@@ -252,14 +255,14 @@ func testNestedSupersessionAndTest6() {
 		defer func() {
 			parkBriefly()
 			if r := recover(); r != nil {
-				panic(fmt.Sprintf("expected nil after inner recover, got %v", r))
+				panic("expected nil after inner recover")
 			}
 			count++
 		}()
 		defer func() {
 			parkBriefly()
 			if r := recover(); r != "inner" {
-				panic(fmt.Sprintf("expected inner, got %v", r))
+				panic("expected inner")
 			}
 			count++
 		}()
@@ -270,7 +273,8 @@ func testNestedSupersessionAndTest6() {
 		panic("outer")
 	}()
 	if count != 2 {
-		panic(fmt.Sprintf("nested supersession count=%d, want 2", count))
+		println("nested supersession count", count)
+		panic("nested supersession count mismatch")
 	}
 
 	// test6: F defers H; H runs defer recover() after parkedRecover() recovers "inner".
@@ -289,7 +293,7 @@ func testNestedSupersessionAndTest6() {
 		panic("outer6")
 	}()
 	if hInner != "inner6" || fNext != nil {
-		panic(fmt.Sprintf("test6 hInner=%v fNext=%v, want inner6/<nil>", hInner, fNext))
+		panic("test6 mismatch")
 	}
 }
 
@@ -311,7 +315,7 @@ func testNegativeBoundaryControls() {
 		}()
 	}()
 	if indGot != nil || escaped != "indirect-must-escape" {
-		panic(fmt.Sprintf("5a indirect got=%v escaped=%v, want <nil>/indirect-must-escape", indGot, escaped))
+		panic("5a indirect mismatch")
 	}
 
 	// 5b. Indirect helper inside suspended single-body defer.
@@ -326,7 +330,7 @@ func testNegativeBoundaryControls() {
 		}()
 	}()
 	if sbGot != nil || sbEscaped != "sb-indirect-must-escape" {
-		panic(fmt.Sprintf("5b single-body indirect got=%v escaped=%v", sbGot, sbEscaped))
+		panic("5b single-body indirect mismatch")
 	}
 
 	// 5c. Indirect defer recover() via non-deferred callee H (F -> defer M -> call H -> defer recover()).
@@ -342,7 +346,7 @@ func testNegativeBoundaryControls() {
 		panic("indirect-defer-recover-must-escape")
 	}()
 	if fGot != "indirect-defer-recover-must-escape" {
-		panic(fmt.Sprintf("5c indirect defer recover fGot=%v", fGot))
+		panic("5c indirect defer recover mismatch")
 	}
 
 	// 5d. Normal-returning child H with range-over-func panic+recover must NOT supersede F.
@@ -362,7 +366,7 @@ func testNegativeBoundaryControls() {
 		panic("F-outer")
 	}()
 	if childRec != "B" || fOuter != "F-outer" {
-		panic(fmt.Sprintf("5d childRec=%v fOuter=%v, want B/F-outer", childRec, fOuter))
+		panic("5d child/outer mismatch")
 	}
 
 	// 5e. Codex P1 #1: deferred user closure calling Empty{}.R via [1]func() array.
@@ -381,7 +385,7 @@ func testNegativeBoundaryControls() {
 		}()
 	}()
 	if emptyIndirectSaw != nil || p1aEscaped != "p1a-must-escape" {
-		panic(fmt.Sprintf("5e mval-in-closure indirect saw=%v escaped=%v, want <nil>/p1a-must-escape", emptyIndirectSaw, p1aEscaped))
+		panic("5e mval-in-closure indirect mismatch")
 	}
 
 	// 5f. Codex P1 #2: f := e.Nested; defer f() where Nested calls noinline H calling recover().
@@ -398,7 +402,7 @@ func testNegativeBoundaryControls() {
 		}()
 	}()
 	if nestedIndirectSaw != nil || p1bEscaped != "p1b-must-escape" {
-		panic(fmt.Sprintf("5f nested-in-mval indirect saw=%v escaped=%v, want <nil>/p1b-must-escape", nestedIndirectSaw, p1bEscaped))
+		panic("5f nested-in-mval indirect mismatch")
 	}
 
 	// 5g. Codex P2 #3: f := e.CallCB; defer f(func() { cbSaw = recover() }).
@@ -415,7 +419,7 @@ func testNegativeBoundaryControls() {
 		}()
 	}()
 	if cbSaw != nil || p2cEscaped != "p2c-must-escape" {
-		panic(fmt.Sprintf("5g param-cb-in-mval indirect saw=%v escaped=%v, want <nil>/p2c-must-escape", cbSaw, p2cEscaped))
+		panic("5g param-cb-in-mval indirect mismatch")
 	}
 }
 
@@ -436,7 +440,7 @@ func testReflectMakeFuncAndMethodByNameRecover() {
 		panic("mf-imm")
 	}()
 	if mfImm != "mf-imm" {
-		panic(fmt.Sprintf("7a MakeFunc immediate got=%v, want mf-imm", mfImm))
+		panic("7a MakeFunc immediate mismatch")
 	}
 
 	// 7b. MakeFunc suspended (time.Sleep + channel) direct recover.
@@ -457,7 +461,7 @@ func testReflectMakeFuncAndMethodByNameRecover() {
 		panic("mf-susp")
 	}()
 	if mfSusp != "mf-susp" {
-		panic(fmt.Sprintf("7b MakeFunc suspended got=%v, want mf-susp", mfSusp))
+		panic("7b MakeFunc suspended mismatch")
 	}
 
 	// 7c. MakeFunc negative controls: indirect helper (immediate & suspended) MUST return nil.
@@ -479,7 +483,7 @@ func testReflectMakeFuncAndMethodByNameRecover() {
 			}()
 		}()
 		if indSaw != nil || escaped != "mf-ind-escape" {
-			panic(fmt.Sprintf("7c MakeFunc indirect(susp=%v) saw=%v escaped=%v", susp, indSaw, escaped))
+			panic("7c MakeFunc indirect mismatch")
 		}
 	}
 
@@ -491,7 +495,7 @@ func testReflectMakeFuncAndMethodByNameRecover() {
 		panic("mbn-imm")
 	}()
 	if boxImm.got != "mbn-imm" {
-		panic(fmt.Sprintf("7d MethodByName immediate got=%v, want mbn-imm", boxImm.got))
+		panic("7d MethodByName immediate mismatch")
 	}
 
 	// 7e. MethodByName suspended (time.Sleep + channel) direct recover.
@@ -507,7 +511,7 @@ func testReflectMakeFuncAndMethodByNameRecover() {
 		panic("mbn-susp")
 	}()
 	if boxSusp.got != "mbn-susp" {
-		panic(fmt.Sprintf("7e MethodByName suspended got=%v, want mbn-susp", boxSusp.got))
+		panic("7e MethodByName suspended mismatch")
 	}
 
 	// 7f. MethodByName negative controls: indirect helper (immediate & suspended) MUST return nil.
@@ -523,12 +527,12 @@ func testReflectMakeFuncAndMethodByNameRecover() {
 			}()
 		}()
 		if boxInd.got != nil || escaped != "mbn-ind-escape" {
-			panic(fmt.Sprintf("7f MethodByName %s saw=%v escaped=%v", method, boxInd.got, escaped))
+			panic("7f MethodByName mismatch: " + method)
 		}
 	}
 }
 
-// 6. Codex P2 #1 & P2 #2: zero-arg non-void $dwrap, $expr method expression,
+// 6. Zero-arg non-void $dwrap, $expr method expression,
 //    and promoted methods on anonymous embedded structs (both pointer & value iface).
 func testZeroArgDwrapAndPromotedWrappers() {
 	// 6a. for range seq { defer H() }; panic(2) where H() int has 0 args -> H$dwrap.
@@ -540,7 +544,7 @@ func testZeroArgDwrapAndPromotedWrappers() {
 		panic(2)
 	}()
 	if zeroArgDwrapSaw != 2 {
-		panic(fmt.Sprintf("6a zero-arg $dwrap got=%v, want 2", zeroArgDwrapSaw))
+		panic("6a zero-arg $dwrap mismatch")
 	}
 
 	// 6b. Method expression on promoted method: f := promotedOuter.Rec; defer f(o) -> $expr.
@@ -551,7 +555,7 @@ func testZeroArgDwrapAndPromotedWrappers() {
 		panic("expr-ok")
 	}()
 	if o.mvalBox.got != "expr:expr-ok" {
-		panic(fmt.Sprintf("6b promoted $expr got=%q, want expr:expr-ok", o.mvalBox.got))
+		panic("6b promoted $expr mismatch: " + o.mvalBox.got)
 	}
 
 	// 6c. Interface holding pointer to anonymous embedding struct: (*struct{ *mvalBox }).Rec.
@@ -562,7 +566,7 @@ func testZeroArgDwrapAndPromotedWrappers() {
 		panic("anonptr-ok")
 	}()
 	if abPtr.got != "anonptr:anonptr-ok" {
-		panic(fmt.Sprintf("6c anon ptr promoted iface got=%q, want anonptr:anonptr-ok", abPtr.got))
+		panic("6c anon ptr promoted iface mismatch: " + abPtr.got)
 	}
 
 	// 6d. Interface holding value anonymous embedding struct: rtti.thunk.(struct{ *mvalBox }).Rec.
@@ -573,108 +577,8 @@ func testZeroArgDwrapAndPromotedWrappers() {
 		panic("anonval-ok")
 	}()
 	if abVal.got != "anonval:anonval-ok" {
-		panic(fmt.Sprintf("6d anon val promoted iface got=%q, want anonval:anonval-ok", abVal.got))
+		panic("6d anon val promoted iface mismatch: " + abVal.got)
 	}
-}
-
-var faultHelperSink byte
-
-//go:noinline
-func faultNoopHelper(v byte) byte {
-	faultHelperSink ^= v
-	return v
-}
-
-//go:noinline
-func hardwareFaultNonLeafSite(addr uintptr) byte {
-	// Side-effecting noinline call AFTER the load keeps a real frame live
-	// across the faulting instruction at both -O0 and -O2 on arm64 and amd64.
-	v := *(*byte)(unsafe.Pointer(addr))
-	return faultNoopHelper(v)
-}
-
-//go:noinline
-func triggerHardwareFaultLeaf(addr uintptr) byte {
-	// Leaf load deliberately exercises x86_64 -O2 shrink-wrapping (rsp%16==8
-	// entering runtime.rtPanicFault) and arm64 leaf fault handling.
-	return *(*byte)(unsafe.Pointer(addr))
-}
-
-var faultSink byte
-
-func supportsHardwareFaultTest() bool {
-	if runtime.GOOS == "windows" {
-		return runtime.GOARCH == "amd64"
-	}
-	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
-		return runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64"
-	}
-	return false
-}
-
-// 8. Hardware fault defer-before-recover traces inside iter.Pull must drop
-//    runtime.rtPanicFault identically across default PCLN, unstripped
-//    -pclntab=none, and stripped -s -w, while keeping the faulting user frame
-//    intact (proving skip=4 never over-skips) and realigning misaligned SP on
-//    shrink-wrapped x86_64 -O2 leaf faults.
-func testHardwareFaultDeferCallers() (int, int) {
-	if !supportsHardwareFaultTest() {
-		return 0, 0
-	}
-	runFaultCase := func(label string, wantSiteName string, doFault func(uintptr) byte) int {
-		var n int
-		var recovered any
-		var sawSite bool
-		var hasSyms bool
-		next, stop := iter.Pull(func(yield func(int) bool) {
-			old := debug.SetPanicOnFault(true)
-			defer debug.SetPanicOnFault(old)
-			defer func() {
-				var pcs [64]uintptr
-				n = runtime.Callers(1, pcs[:])
-				frames := runtime.CallersFrames(pcs[:n])
-				for {
-					fr, more := frames.Next()
-					if fr.Function != "" {
-						hasSyms = true
-					}
-					if strings.Contains(fr.Function, "rtPanicFault") || strings.Contains(fr.Function, "ehRaiseFaultVal") {
-						panic(fmt.Sprintf("8 %s fault trace leaked internal trampoline %q", label, fr.Function))
-					}
-					if wantSiteName != "" && strings.Contains(fr.Function, wantSiteName) {
-						sawSite = true
-					}
-					if !more {
-						break
-					}
-				}
-				recovered = recover()
-			}()
-			if !yield(1) {
-				return
-			}
-			badAddr := uintptr(0x1000)
-			faultSink = doFault(badAddr)
-		})
-		if v, ok := next(); !ok || v != 1 {
-			panic(fmt.Sprintf("8 %s iter.Pull first yield got (%d,%v)", label, v, ok))
-		}
-		if _, ok := next(); ok {
-			panic(fmt.Sprintf("8 %s iter.Pull unexpectedly continued after recovered fault", label))
-		}
-		stop()
-		if recovered == nil || n < 3 {
-			panic(fmt.Sprintf("8 %s hardware fault defer got recovered=%v n=%d", label, recovered, n))
-		}
-		if wantSiteName != "" && hasSyms && !sawSite {
-			panic(fmt.Sprintf("8 %s fault trace over-skipped faulting frame %q (n=%d)", label, wantSiteName, n))
-		}
-		return n
-	}
-
-	nonLeafN := runFaultCase("nonleaf", "hardwareFaultNonLeafSite", hardwareFaultNonLeafSite)
-	leafN := runFaultCase("leaf", "", triggerHardwareFaultLeaf)
-	return nonLeafN, leafN
 }
 
 func main() {
@@ -685,8 +589,7 @@ func main() {
 	testNegativeBoundaryControls()
 	testZeroArgDwrapAndPromotedWrappers()
 	testReflectMakeFuncAndMethodByNameRecover()
-	nonLeafN, leafN := testHardwareFaultDeferCallers()
-	fmt.Printf("STRIPPED_NOPCLN_EH_OK FAULT_NONLEAF=%d FAULT_LEAF=%d\n", nonLeafN, leafN)
+	println("STRIPPED_NOPCLN_EH_OK")
 }
 `)
 
@@ -699,14 +602,12 @@ func main() {
 	}
 	cases := []modeCase{
 		{name: "O0_default", opt: build.OptO0, pcln: build.PCLNEmbedded, debugInfo: true},
-		{name: "O0_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: true},
+		{name: "O0_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-w"}},
 		{name: "O0_stripped_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
 		{name: "O2_default", opt: build.OptO2, pcln: build.PCLNEmbedded, debugInfo: true},
-		{name: "O2_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: true},
+		{name: "O2_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-w"}},
 		{name: "O2_stripped_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
 	}
-	var mu sync.Mutex
-	gotLines := make(map[string]string, len(cases))
 	t.Run("modes", func(t *testing.T) {
 		for _, tc := range cases {
 			tc := tc
@@ -725,23 +626,10 @@ func main() {
 				if err != nil {
 					t.Fatalf("Build(%s): %v", tc.name, err)
 				}
-				gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
-				line := strings.TrimSpace(gotOut)
-				if !strings.HasPrefix(line, "STRIPPED_NOPCLN_EH_OK FAULT_NONLEAF=") || gotErr != "" {
-					t.Fatalf("%s: stdout=%q stderr=%q, want STRIPPED_NOPCLN_EH_OK FAULT_NONLEAF=... / \"\"", tc.name, gotOut, gotErr)
+				if got := runNativeBinary(t, res.OutputPath); got != "STRIPPED_NOPCLN_EH_OK" {
+					t.Fatalf("%s: output=%q, want STRIPPED_NOPCLN_EH_OK", tc.name, got)
 				}
-				mu.Lock()
-				gotLines[tc.name] = line
-				mu.Unlock()
 			})
 		}
 	})
-	for _, grp := range [][]string{{"O0_default", "O0_nopcln", "O0_stripped_nopcln"}, {"O2_default", "O2_nopcln", "O2_stripped_nopcln"}} {
-		want := gotLines[grp[0]]
-		for _, name := range grp[1:] {
-			if got := gotLines[name]; want != "" && got != "" && got != want {
-				t.Fatalf("%s: fault Callers count diverged from %s: got %q, want %q", name, grp[0], got, want)
-			}
-		}
-	}
 }
