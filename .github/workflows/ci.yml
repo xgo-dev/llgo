@@ -98,7 +98,16 @@ jobs:
           set -euo pipefail
 
           TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
+          STEP_OK=0
+          cleanup() {
+            local rc=$?
+            rm -rf "$TMP_DIR"
+            if [[ "$rc" -eq 0 && "$STEP_OK" -ne 1 ]]; then
+              exit 1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
           CACHE_MARK="$TMP_DIR/cache.mark"
           : > "$CACHE_MARK"
 
@@ -107,6 +116,10 @@ jobs:
             line="${line%$'\r'}"
             [[ -n "$line" ]] && PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+          if [[ "${#PKGS[@]}" -le 1 ]]; then
+            echo "FAIL: discovered too few Go packages on Linux (${#PKGS[@]})" >&2
+            exit 1
+          fi
 
           FMT_DIRS=()
           while IFS= read -r line; do
@@ -146,10 +159,7 @@ jobs:
           PYEOF
 
           # Order heaviest non-E2E packages first (LPT) so Pass 1 has minimal tail latency.
-          RACE_PKGS=()
-          while IFS= read -r line; do
-            [[ -n "$line" ]] && RACE_PKGS+=("$line")
-          done < <(python3 - "${PKGS[@]}" <<'PYEOF'
+          python3 - "${PKGS[@]}" > "$TMP_DIR/race_pkgs.txt" <<'PYEOF'
           import sys
           pkgs = [p for p in sys.argv[1:] if p != "github.com/xgo-dev/llgo/internal/runtime/overlay"]
           priority = [
@@ -164,7 +174,15 @@ jobs:
           for p in sorted(pkgs, key=lambda x: (rank.get(x, len(priority)), x)):
               print(p)
           PYEOF
-          )
+          RACE_PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && RACE_PKGS+=("$line")
+          done < "$TMP_DIR/race_pkgs.txt"
+          if [[ "${#RACE_PKGS[@]}" -ne $((${#PKGS[@]} - 1)) ]]; then
+            echo "FAIL: Linux Pass 1 package count mismatch (race=${#RACE_PKGS[@]}, expected=$((${#PKGS[@]} - 1)))" >&2
+            exit 1
+          fi
 
           # Pass 1: -race across all packages (excluding overlay IR audits and TestE2E_*).
           RC_RACE=0
@@ -306,6 +324,7 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
           fi
+          STEP_OK=1
 
   linux-e2e:
     name: Packages E2E (Linux)
@@ -340,7 +359,16 @@ jobs:
           set -euo pipefail
 
           TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
+          STEP_OK=0
+          cleanup() {
+            local rc=$?
+            rm -rf "$TMP_DIR"
+            if [[ "$rc" -eq 0 && "$STEP_OK" -ne 1 ]]; then
+              exit 1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
           CACHE_MARK="$TMP_DIR/cache.mark"
           : > "$CACHE_MARK"
 
@@ -351,10 +379,7 @@ jobs:
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
 
           # Dynamically discover all packages with TestE2E_* functions and schedule heaviest first (LPT).
-          E2E_PKGS=()
-          while IFS= read -r line; do
-            [[ -n "$line" ]] && E2E_PKGS+=("$line")
-          done < <(python3 - "${PKGS[@]}" <<'PYEOF'
+          python3 - "${PKGS[@]}" > "$TMP_DIR/e2e_pkgs.txt" <<'PYEOF'
           import json, os, re, subprocess, sys
           pkgs = sys.argv[1:]
           raw = subprocess.check_output(["go", "list", "-json", *pkgs], text=True)
@@ -386,12 +411,17 @@ jobs:
           for p in sorted(set(found), key=lambda x: (rank.get(x, len(priority)), x)):
               print(p)
           PYEOF
-          )
+          E2E_PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && E2E_PKGS+=("$line")
+          done < "$TMP_DIR/e2e_pkgs.txt"
 
           if [[ "${#E2E_PKGS[@]}" -eq 0 ]]; then
             echo "FAIL: discovered zero TestE2E_* packages" >&2
             exit 1
           fi
+          echo "Linux E2E packages (${#E2E_PKGS[@]}): ${E2E_PKGS[*]}"
 
           RC_E2E=0
           go test -json -buildvcs=false -count=1 -p 2 -parallel 4 -timeout 20m -run '^TestE2E_' "${E2E_PKGS[@]}" \
@@ -446,6 +476,7 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
           fi
+          STEP_OK=1
 
   linux-gate:
     name: Curated Gate (Linux)
@@ -480,7 +511,16 @@ jobs:
           set -euo pipefail
 
           TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
+          STEP_OK=0
+          cleanup() {
+            local rc=$?
+            rm -rf "$TMP_DIR"
+            if [[ "$rc" -eq 0 && "$STEP_OK" -ne 1 ]]; then
+              exit 1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
           CACHE_MARK="$TMP_DIR/cache.mark"
           : > "$CACHE_MARK"
 
@@ -512,6 +552,7 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
           fi
+          STEP_OK=1
 
   macos:
     name: Packages (macOS arm64)
@@ -546,7 +587,16 @@ jobs:
           set -euo pipefail
 
           TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
+          STEP_OK=0
+          cleanup() {
+            local rc=$?
+            rm -rf "$TMP_DIR"
+            if [[ "$rc" -eq 0 && "$STEP_OK" -ne 1 ]]; then
+              exit 1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
           CACHE_MARK="$TMP_DIR/cache.mark"
           : > "$CACHE_MARK"
 
@@ -555,13 +605,14 @@ jobs:
             line="${line%$'\r'}"
             [[ -n "$line" ]] && PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+          if [[ "${#PKGS[@]}" -eq 0 ]]; then
+            echo "FAIL: discovered zero Go packages on macOS" >&2
+            exit 1
+          fi
 
           # Schedule heaviest packages first (LPT) so overlay, irgate, cmd/llgo, and dag
           # start immediately while smaller packages pack into remaining CPU slots.
-          ORDERED_PKGS=()
-          while IFS= read -r line; do
-            [[ -n "$line" ]] && ORDERED_PKGS+=("$line")
-          done < <(python3 - "${PKGS[@]}" <<'PYEOF'
+          python3 - "${PKGS[@]}" > "$TMP_DIR/ordered_pkgs.txt" <<'PYEOF'
           import sys
           priority = [
               "github.com/xgo-dev/llgo/internal/runtime/overlay",
@@ -574,13 +625,22 @@ jobs:
           for p in sorted(sys.argv[1:], key=lambda x: (rank.get(x, len(priority)), x)):
               print(p)
           PYEOF
-          )
+          ORDERED_PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && ORDERED_PKGS+=("$line")
+          done < "$TMP_DIR/ordered_pkgs.txt"
+          if [[ "${#ORDERED_PKGS[@]}" -ne "${#PKGS[@]}" ]]; then
+            echo "FAIL: macOS package ordering mismatch (ordered=${#ORDERED_PKGS[@]}, discovered=${#PKGS[@]})" >&2
+            exit 1
+          fi
 
           NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
           PKG_P=2
           if [[ "$NCPU" -ge 4 ]]; then
             PKG_P=3
           fi
+          echo "macOS packages (${#ORDERED_PKGS[@]} total, PKG_P=${PKG_P}): ${ORDERED_PKGS[@]:0:5} ..."
 
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # run all packages cleanly on host-native darwin/arm64.
@@ -588,6 +648,7 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
           fi
+          STEP_OK=1
 
   macos-gate:
     name: Curated Gate (macOS arm64)
@@ -622,7 +683,16 @@ jobs:
           set -euo pipefail
 
           TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
+          STEP_OK=0
+          cleanup() {
+            local rc=$?
+            rm -rf "$TMP_DIR"
+            if [[ "$rc" -eq 0 && "$STEP_OK" -ne 1 ]]; then
+              exit 1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
           CACHE_MARK="$TMP_DIR/cache.mark"
           : > "$CACHE_MARK"
 
@@ -656,6 +726,7 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
           fi
+          STEP_OK=1
 
   windows:
     name: Packages (Windows amd64)
@@ -709,7 +780,16 @@ jobs:
           set -euo pipefail
 
           TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
+          STEP_OK=0
+          cleanup() {
+            local rc=$?
+            rm -rf "$TMP_DIR"
+            if [[ "$rc" -eq 0 && "$STEP_OK" -ne 1 ]]; then
+              exit 1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
           CACHE_MARK="$TMP_DIR/cache.mark"
           : > "$CACHE_MARK"
 
@@ -916,6 +996,7 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
           fi
+          STEP_OK=1
 
   windows-gate:
     name: Curated Gate (Windows amd64)
@@ -959,7 +1040,16 @@ jobs:
           set -euo pipefail
 
           TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
+          STEP_OK=0
+          cleanup() {
+            local rc=$?
+            rm -rf "$TMP_DIR"
+            if [[ "$rc" -eq 0 && "$STEP_OK" -ne 1 ]]; then
+              exit 1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
           CACHE_MARK="$TMP_DIR/cache.mark"
           : > "$CACHE_MARK"
 
@@ -969,6 +1059,7 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
           fi
+          STEP_OK=1
 
   lean4-proofs:
     name: Formal verification (Lean 4 core-lib proofs)

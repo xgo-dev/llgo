@@ -799,6 +799,55 @@ with tempfile.TemporaryDirectory() as td:
     assert not os.path.exists(os.path.join(cdir, "olddir")), "empty stale dir must be pruned"
     assert os.path.exists(newf), "fresh file newer than mark must be preserved"
 print("PASS [ci.yml cache parity & ci_prune_cache.sh]: verified")
+
+# 10) Bash 3.2 compatibility & syntax check for every `shell: bash` run block in ci.yml.
+import re as _re
+bash_blocks = 0
+for jname, jcfg in jobs.items():
+    for idx, st in enumerate(jcfg.get("steps") or []):
+        if st.get("shell") != "bash" or "run" not in st:
+            continue
+        bash_blocks += 1
+        script = str(st["run"])
+        step_label = f"{jname}.steps[{idx}]({st.get('name', '')})"
+        # Bash 3.2 (macOS /bin/bash) rejects heredocs inside process substitutions (< <(... <<...)).
+        for m in _re.finditer(r"<\s*<\(", script):
+            rest = script[m.start():]
+            # Find matching ')' for the process substitution at a conservative depth scan.
+            depth = 0
+            end_pos = len(rest)
+            for pos in range(rest.index("("), len(rest)):
+                ch = rest[pos]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = pos + 1
+                        break
+            chunk = rest[:end_pos]
+            assert "<<" not in chunk, (
+                f"{step_label} puts a heredoc inside process substitution (< <(...)), which breaks macOS Bash 3.2:\n{chunk[:200]}"
+            )
+        # Bare `trap 'rm -rf "$TMP_DIR"' EXIT` masks Bash 3.2 set -u failures with exit 0.
+        assert "trap 'rm -rf \"$TMP_DIR\"' EXIT" not in script, (
+            f"{step_label} must use cleanup() + STEP_OK EXIT trap so Bash 3.2 preserves non-zero exit codes"
+        )
+        if "trap cleanup EXIT" in script:
+            assert "STEP_OK=0" in script and "STEP_OK=1" in script, (
+                f"{step_label} cleanup trap must guard with STEP_OK=0 .. STEP_OK=1"
+            )
+        # Validate bash syntax via `bash -n` (replace GitHub Actions ${{ ... }} with safe identifier).
+        sanitized = _re.sub(r"\$\{\{[^}]*\}\}", "GA_EXPR", script)
+        chk = subprocess.run(["bash", "-n"], input=sanitized, capture_output=True, text=True)
+        assert chk.returncode == 0, f"{step_label} failed bash -n:\n{chk.stderr}"
+assert bash_blocks > 0
+# Verify fail-closed package count guards exist on macos, linux, and linux-e2e.
+assert '"${#ORDERED_PKGS[@]}" -ne "${#PKGS[@]}"' in macos_run, "macos must assert ORDERED_PKGS count matches PKGS"
+assert '"${#PKGS[@]}" -eq 0' in macos_run, "macos must fail closed when zero packages are discovered"
+assert '"${#RACE_PKGS[@]}" -ne $((${#PKGS[@]} - 1))' in linux_run, "linux must assert RACE_PKGS count matches PKGS-1"
+assert '"${#E2E_PKGS[@]}" -eq 0' in linux_e2e_run, "linux-e2e must fail closed when zero E2E packages are discovered"
+print(f"PASS [ci.yml bash 3.2 compatibility & bash -n]: {bash_blocks} bash steps + fail-closed package guards verified")
 PYEOF
 fi
 
