@@ -450,7 +450,7 @@ func rtIsCoroBoundaryEntry(fnAddr uintptr, flags uint32) bool {
 	if flags&pclnFlagCoroBoundary != 0 {
 		return true
 	}
-	return fnAddr != 0 && (fnAddr == rtCoroRunInitialPC || fnAddr == rtCoroRunResumePC)
+	return fnAddr != 0 && (fnAddr == rtCoroRunInitialPC || fnAddr == rtCoroRunResumePC || fnAddr == rtStepGResumeEntryPC())
 }
 
 func rtAppendCallerPC(pc []uintptr, remSkip, written *int, retPC, entry uintptr) bool {
@@ -477,6 +477,7 @@ func Callers(skip int, pc []uintptr) int {
 	if skip < 0 {
 		skip = 0
 	}
+	rtEnsureStepGResumePC()
 	activePanic := ehActivePanicPtr() != nil
 	if !activePanic {
 		if n, ok := rtCallersFastFP(skip, pc); ok {

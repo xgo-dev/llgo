@@ -49,6 +49,7 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 	if tbl == nil || tbl.count == 0 {
 		return 0, false
 	}
+	rtEnsureStepGResumePC()
 	const ptrSz = unsafe.Sizeof(uintptr(0))
 	fp := uintptr(ehLLVMFrameAddress(0))
 	if fp < 4096 || (fp&(ptrSz-1)) != 0 {
