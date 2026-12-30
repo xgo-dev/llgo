@@ -76,3 +76,37 @@ func TestESP32S3FlashSectionAppend(t *testing.T) {
 		t.Fatalf("image = %x, want %x", out.Bytes(), want)
 	}
 }
+
+func TestESPFlashSizeCode(t *testing.T) {
+	for mb, want := range map[int]uint8{1: 0, 2: 1, 4: 2, 8: 3, 16: 4, 32: 5, 64: 6, 128: 7} {
+		got, ok := espFlashSizeCode(mb)
+		if !ok || got != want {
+			t.Errorf("espFlashSizeCode(%d) = %d, %v; want %d, true", mb, got, ok, want)
+		}
+	}
+	for _, mb := range []int{0, 3, 12, 256} {
+		if _, ok := espFlashSizeCode(mb); ok {
+			t.Errorf("espFlashSizeCode(%d) accepted", mb)
+		}
+	}
+}
+
+func TestParseESPFlashSize(t *testing.T) {
+	for _, tc := range []struct {
+		detail string
+		want   int
+		bad    bool
+	}{
+		{"", 0, false},
+		{"16", 16, false},
+		{"4", 4, false},
+		{"0", 0, true},
+		{"-1", 0, true},
+		{"x", 0, true},
+	} {
+		got, err := parseESPFlashSize(tc.detail)
+		if (err != nil) != tc.bad || got != tc.want {
+			t.Errorf("parseESPFlashSize(%q) = %d, %v; want %d, bad=%v", tc.detail, got, err, tc.want, tc.bad)
+		}
+	}
+}

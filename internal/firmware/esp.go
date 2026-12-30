@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -22,6 +23,44 @@ type espImageSegment struct {
 
 const espFlashImageSize = 4 * 1024 * 1024
 
+// parseESPFlashSize reads the flash size (MiB) from the target's format
+// detail string; an empty string keeps the format default.
+func parseESPFlashSize(fmtDetail string) (int, error) {
+	if fmtDetail == "" {
+		return 0, nil
+	}
+	mb, err := strconv.Atoi(fmtDetail)
+	if err != nil || mb <= 0 {
+		return 0, fmt.Errorf("invalid ESP flash size %q", fmtDetail)
+	}
+	return mb, nil
+}
+
+// espFlashSizeCode maps a flash size in MiB to the ESP image header
+// spi_speed_size high nibble: 0=1MB, 1=2MB, 2=4MB, 3=8MB, 4=16MB, 5=32MB,
+// 6=64MB, 7=128MB.
+func espFlashSizeCode(mb int) (uint8, bool) {
+	switch mb {
+	case 1:
+		return 0, true
+	case 2:
+		return 1, true
+	case 4:
+		return 2, true
+	case 8:
+		return 3, true
+	case 16:
+		return 4, true
+	case 32:
+		return 5, true
+	case 64:
+		return 6, true
+	case 128:
+		return 7, true
+	}
+	return 0, false
+}
+
 // makeESPFirmareImage converts an input ELF file to an image file for an ESP32 or
 // ESP8266 chip. This is a special purpose image format just for the ESP chip
 // family, and is parsed by the on-chip mask ROM bootloader.
@@ -30,7 +69,7 @@ const espFlashImageSize = 4 * 1024 * 1024
 // https://github.com/espressif/esptool/wiki/Firmware-Image-Format
 // https://github.com/espressif/esp-idf/blob/8fbb63c2a701c22ccf4ce249f43aded73e134a34/components/bootloader_support/include/esp_image_format.h#L58
 // https://github.com/espressif/esptool/blob/master/esptool.py
-func makeESPFirmareImage(infile, outfile, format string) error {
+func makeESPFirmareImage(infile, outfile, format, fmtDetail string) error {
 	inf, err := elf.Open(infile)
 	if err != nil {
 		return err
@@ -42,6 +81,10 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 	flashMapped := chip == "esp32c3-flash"
 	if flashMapped {
 		chip = "esp32c3"
+	}
+	flashSizeMB, err := parseESPFlashSize(fmtDetail)
+	if err != nil {
+		return err
 	}
 
 	// Load all segments to be written to the image. These are actually ELF
@@ -184,10 +227,18 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 		// anymore.
 		spiSpeedSize := uint8(0x1f) // 80 MHz, 2 MiB
 		if flashMapped || chip == "esp32s3" {
-			// 80 MHz, 4 MiB. The ESP32-S3 boards this target supports carry
-			// a 4 MiB flash (the header size nibble sets the ROM's
-			// chip_size, which bounds ROM spiflash addresses).
-			spiSpeedSize = 0x2f
+			// 80 MHz, 4 MiB by default: the header size nibble sets the
+			// ROM's chip_size, which bounds ROM spiflash addresses. A
+			// target with flash-size (MiB) overrides the nibble.
+			sizeCode := uint8(2) // 4 MiB
+			if flashSizeMB > 0 {
+				code, ok := espFlashSizeCode(flashSizeMB)
+				if !ok {
+					return fmt.Errorf("unsupported flash size %d MiB for %s", flashSizeMB, chip)
+				}
+				sizeCode = code
+			}
+			spiSpeedSize = sizeCode<<4 | 0x0f
 		}
 		binary.Write(outf, binary.LittleEndian, struct {
 			magic          uint8

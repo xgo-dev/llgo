@@ -176,6 +176,9 @@ func (l *Loader) mergeConfig(dst, src *Config) {
 	if src.BinaryFormat != "" {
 		dst.BinaryFormat = src.BinaryFormat
 	}
+	if src.FlashSize != 0 {
+		dst.FlashSize = src.FlashSize
+	}
 	if src.FlashCommand != "" {
 		dst.FlashCommand = src.FlashCommand
 	}
