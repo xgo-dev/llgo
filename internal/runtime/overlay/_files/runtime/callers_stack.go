@@ -389,6 +389,52 @@ func rtCaptureSelfPCs(skip int, small *[rtStackSmallCap]uintptr) []uintptr {
 	return pcs[:n]
 }
 
+func rtIsCoroBoundaryEntry(fnAddr uintptr, flags uint32) bool {
+	if flags&pclnFlagCoroBoundary != 0 {
+		return true
+	}
+	return fnAddr != 0 && (fnAddr == rtCoroRunInitialPC || fnAddr == rtCoroRunResumePC)
+}
+
+func rtIsSchedResumeEntry(fnAddr uintptr) bool {
+	return fnAddr != 0 && fnAddr == rtStepGResumeEntryPC()
+}
+
+// rtAppendResumedGoroutineTail splices suspended coroutine ancestor frames
+// from [gp.rootFrame, gp.activeFrame) plus runtime.goexit when Callers stops
+// at runtime.rtStepGResume, matching Go's logical goroutine stack regardless
+// of which OS thread (gMainM vs worker M) resumed gp.
+func rtAppendResumedGoroutineTail(pc []uintptr, remSkip, written *int) {
+	gp := rtCurrentG()
+	if gp != nil && !gp.isCoro && gp.rootFrame != nil && gp.activeFrame != nil && gp.rootFrame != gp.activeFrame {
+		var small [rtStackSmallCap]uintptr
+		n := rtCollectCoroChainPCs(gp.rootFrame, gp.activeFrame, &small[0], len(small))
+		pcs := small[:n]
+		if n == len(small) {
+			big := make([]uintptr, rtMaxUnwindFrames)
+			n = rtCollectCoroChainPCs(gp.rootFrame, gp.activeFrame, &big[0], len(big))
+			pcs = big[:n]
+		}
+		for i := 0; i < len(pcs); i++ {
+			if !rtAppendCallerPC(pc, remSkip, written, pcs[i], 0) {
+				return
+			}
+		}
+	}
+	_ = rtAppendCallerPC(pc, remSkip, written, rtGoexitVirtPC()+1, 0)
+}
+
+func rtStopAtCoroOrSchedResume(fnAddr uintptr, flags uint32, pc []uintptr, remSkip, written *int) bool {
+	if rtIsCoroBoundaryEntry(fnAddr, flags) {
+		return true
+	}
+	if rtIsSchedResumeEntry(fnAddr) {
+		rtAppendResumedGoroutineTail(pc, remSkip, written)
+		return true
+	}
+	return false
+}
+
 func rtCaptureSelfCoroAncestors(gp *g, small *[rtStackSmallCap]uintptr) []uintptr {
 	if gp == nil || gp.rootFrame == nil || gp.activeFrame == nil || gp.rootFrame == gp.activeFrame {
 		return nil
@@ -418,7 +464,10 @@ func rtFormatStack(out []byte, maxLen int) int {
 		}
 		creatorPC, creatorGoid = rtGetGCreator(gp)
 	}
-	coroPCs := rtCaptureSelfCoroAncestors(gp, &smallCoro)
+	var coroPCs []uintptr
+	if gp != nil && gp.isCoro {
+		coroPCs = rtCaptureSelfCoroAncestors(gp, &smallCoro)
+	}
 	out = rtAppendGoroutineStack(out, maxLen, goid, "running", livePCs, coroPCs, false, creatorPC, creatorGoid)
 	return len(out)
 }

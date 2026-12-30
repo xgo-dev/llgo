@@ -293,7 +293,7 @@ func rtSplicePanicStack(curPCs, curEntries, curFPs []uintptr) ([]uintptr, []uint
 			prefixEnd--
 			continue
 		}
-		if rtIsCoroBoundaryEntry(curEntries[prefixEnd-1], 0) {
+		if rtIsCoroBoundaryEntry(curEntries[prefixEnd-1], 0) || rtIsSchedResumeEntry(curEntries[prefixEnd-1]) {
 			prefixEnd--
 			continue
 		}

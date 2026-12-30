@@ -446,13 +446,6 @@ func (ci *Frames) Next() (frame Frame, more bool) {
 	return rtResolveFrame(rawPC, true), ci.idx < len(ci.pcs)
 }
 
-func rtIsCoroBoundaryEntry(fnAddr uintptr, flags uint32) bool {
-	if flags&pclnFlagCoroBoundary != 0 {
-		return true
-	}
-	return fnAddr != 0 && (fnAddr == rtCoroRunInitialPC || fnAddr == rtCoroRunResumePC || fnAddr == rtStepGResumeEntryPC())
-}
-
 func rtAppendCallerPC(pc []uintptr, remSkip, written *int, retPC, entry uintptr) bool {
 	if *remSkip > 0 {
 		*remSkip--
@@ -583,7 +576,7 @@ func Callers(skip int, pc []uintptr) int {
 			}
 			pe := rtPCLNFindEntry(queryPC)
 			if pe != nil {
-				if rtIsCoroBoundaryEntry(pe.fnAddr, pe.flags) {
+				if rtStopAtCoroOrSchedResume(pe.fnAddr, pe.flags, pc, &remSkip, &written) {
 					hitStop = true
 					break
 				}
@@ -652,7 +645,7 @@ func Callers(skip int, pc []uintptr) int {
 			// carry defer ehCatchGoexit() LSDAs (unique unwind entries that never
 			// merge with frameless trampolines like rtCallRawFn1), so matching their
 			// exact entry PC is layout-independent and boundary-exact at all depths.
-			if rtIsCoroBoundaryEntry(entry, 0) {
+			if rtStopAtCoroOrSchedResume(entry, 0, pc, &remSkip, &written) {
 				hitStop = true
 				break
 			}
@@ -678,7 +671,7 @@ func Callers(skip int, pc []uintptr) int {
 					fallbackName = symName
 				}
 			}
-			if rtIsCoroBoundaryEntry(symEntry, 0) {
+			if rtStopAtCoroOrSchedResume(symEntry, 0, pc, &remSkip, &written) {
 				hitStop = true
 				break
 			}

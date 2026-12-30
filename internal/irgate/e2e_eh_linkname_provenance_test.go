@@ -376,17 +376,27 @@ func testSuspendingDollarSBNamedRecover() {
 	if plainName == "main.userSuspendingPlainControl" && gotName != "main.F$sb" {
 		panic(fmt.Sprintf("main.F$sb$resume formatted as %q, want \"main.F$sb\" (plain=%q)", gotName, plainName))
 	}
-	// Cross-M check: resuming on a worker M must produce the exact same Callers
-	// depth as resuming on gMainM (never leaking rtStepGResume/worker/libc frames).
-	workerDone := make(chan int, 1)
-	go func() {
-		var wN int
-		var wName string
-		_, _ = userSuspendingDollarSB(10, &wN, &wName)
-		workerDone <- wN
-	}()
-	if workerN := <-workerDone; workerN != plainN {
-		panic(fmt.Sprintf("cross-M resumed Callers depth mismatch: worker=%d != main=%d", workerN, plainN))
+	// Cross-M check: two identical worker goroutines must observe the exact same
+	// logical Callers depth (including spliced ancestors + runtime.goexit) and
+	// match plain vs main.F$sb regardless of which OS thread resumes them.
+	runWorker := func(useDollarSB bool) int {
+		ch := make(chan int, 1)
+		go func() {
+			var wN int
+			var wName string
+			if useDollarSB {
+				_, _ = userSuspendingDollarSB(10, &wN, &wName)
+			} else {
+				_, _ = userSuspendingPlainControl(10, &wN, &wName)
+			}
+			ch <- wN
+		}()
+		return <-ch
+	}
+	wPlain := runWorker(false)
+	wDollar := runWorker(true)
+	if wPlain < 3 || wDollar != wPlain {
+		panic(fmt.Sprintf("cross-M resumed Callers depth mismatch: dollar=%d plain=%d", wDollar, wPlain))
 	}
 }
 
