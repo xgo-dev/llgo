@@ -218,7 +218,7 @@ func main() {
 	defer drv.Close()
 
 	cfg := build.Config{Dir: modDir, Target: spec, OptLevel: build.OptO2, OutputPath: outBin}
-	inspected, _, err := drv.InspectPackages(context.Background(), cfg, false, ".")
+	inspected, _, err := drv.InspectSelectedPackages(context.Background(), cfg, false, map[string]bool{"example.com/fvapp/dep": true}, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages: %v", err)
 	}

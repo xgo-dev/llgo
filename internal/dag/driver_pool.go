@@ -233,11 +233,12 @@ func (d *Driver) getOrCompileFrontPkg(
 	diskCache *DiskCache,
 	diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte,
-	overlayDigest [32]byte,
+	ovIdx *overlayIndex,
 	pkgNode *packages.GraphNode,
 	pkgPath string,
 	srcDigest, l1Key, l2Key [32]byte,
-	depExports func() map[string][]byte,
+	srcBytes int64,
+	depLookup depExportLookup,
 	preParsed *parsedNodeFiles,
 	cpuSem *prioritySem,
 	estBytes int64,
@@ -253,7 +254,10 @@ func (d *Driver) getOrCompileFrontPkg(
 	if diskL1, ok1 := loadDiskL1(diskCache, l1Key); ok1 {
 		if diskL2, ok2 := loadDiskL2Index(diskCache, l2Key); ok2 {
 			l2 := newL2EntryFromDisk(pkgPath, srcDigest, l2Key, diskL2)
-			d.l1Cache.Put(l1Key, diskL1, int64(len(diskL1.exportData))+128)
+			if l2.srcBytes <= 0 {
+				l2.srcBytes = srcBytes
+			}
+			d.l1Cache.Put(l1Key, diskL1, 256)
 			d.l2Cache.Put(l2Key, l2, 1024)
 			return diskL1, l2, nil, stage12Timings{}, false, nil
 		}
@@ -276,8 +280,8 @@ func (d *Driver) getOrCompileFrontPkg(
 		}
 		lane := trace.acquireLane()
 		builtL1, builtL2, pkgDiags, timings, err := d.compileStage12Package(
-			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, overlayDigest,
-			pkgNode, pkgPath, srcDigest, l2Key, depExports(), preParsed, trace, lane,
+			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+			pkgNode, pkgPath, srcDigest, l2Key, srcBytes, depLookup, preParsed, trace, lane,
 		)
 		trace.releaseLane(lane)
 		if err != nil {

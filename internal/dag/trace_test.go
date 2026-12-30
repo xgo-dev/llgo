@@ -279,6 +279,7 @@ func TestAnalyzeTraceMetricsAndFileFormats(t *testing.T) {
 }
 
 func TestDriverTestUnifiedChromeTraceFlowsAndLanes(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX native testrun trace check requires unix")
 	}
@@ -289,7 +290,7 @@ func TestDriverTestUnifiedChromeTraceFlowsAndLanes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("target.Resolve: %v", err)
 	}
-	be, err := llvm.New(llvm.Config{})
+	be, err := llvm.New(llvm.Config{CacheDir: sharedPkgCache(t)})
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
 	}

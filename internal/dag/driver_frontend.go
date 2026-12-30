@@ -33,6 +33,9 @@ type l1Entry struct {
 	exportData []byte
 	exportHash [32]byte
 	goVersion  string
+	diskPath   string
+	dataOff    int64
+	loadOnce   sync.Once
 }
 
 // l2Entry stores strictly pure data (never closures capturing prior ctx/cfg).
@@ -40,6 +43,7 @@ type l2Entry struct {
 	pkgPath       string
 	srcDigest     [32]byte
 	l2Key         [32]byte
+	srcBytes      int64
 	pkgMu         sync.Mutex
 	pkg           *goir.Package
 	exportPkg     *goir.Package
@@ -86,7 +90,7 @@ type preparedBuild struct {
 	spec               *target.Spec
 	goTC               *toolchain.GoToolchain
 	effectiveOverlay   map[string][]byte
-	overlayDigest      [32]byte
+	overlayIndex       *overlayIndex
 	graph              *packages.Graph
 	entryNode          *packages.GraphNode
 	entryPkgPath       string
@@ -113,18 +117,20 @@ type preparedBuild struct {
 	traceState         *buildTraceState
 }
 
-func (p *preparedBuild) depExportsFor(pkgPath string) map[string][]byte {
+func (p *preparedBuild) depExportLookupFor(pkgPath string) depExportLookup {
 	deps := p.transDepsByPkg[pkgPath]
 	if len(deps) == 0 {
-		return nil
+		return depExportLookup{}
 	}
-	out := make(map[string][]byte, len(deps))
-	for _, dp := range deps {
-		if l1 := p.l1ByPkg[dp]; l1 != nil {
-			out[dp] = l1.exportData
-		}
+	return depExportLookup{
+		knownPaths: deps,
+		lookup: func(dp string) ([]byte, bool) {
+			if l1 := p.l1ByPkg[dp]; l1 != nil {
+				return l1.ExportData(), true
+			}
+			return nil, false
+		},
 	}
-	return out
 }
 
 const maxPreParsedBytes = 2 << 20
@@ -154,19 +160,24 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, overlayDigest, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, userOverlay)
+	effectiveOverlay, ovIndex, err := d.effectiveOverlayWithIndex(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, false, userOverlay)
 	if err != nil {
 		return nil, err
 	}
 
 	effectiveTags := effectiveBuildTagsForConfig(cfg.BuildTags, cfg.GCProfile, spec)
-	// Stage 0: resolve package graph in-process with overlaid stdlib packages.
+	cacheDir := ""
+	if diskCache != nil {
+		cacheDir = diskCache.Dir()
+	}
+	// Resolve package graph in-process with overlaid stdlib packages.
 	loadStart := time.Now()
 	graph := preloaded
 	if graph == nil {
 		pkgCfg := packages.Config{
 			Dir: cfg.Dir, Target: spec, GoToolchain: goTC, BuildTags: effectiveTags,
-			ModMode: cfg.ModMode, ModFile: cfg.ModFile, ModCacheRW: cfg.ModCacheRW, Overlay: effectiveOverlay,
+			ModMode: cfg.ModMode, ModFile: cfg.ModFile, ModCacheRW: cfg.ModCacheRW,
+			Overlay: effectiveOverlay, CacheDir: cacheDir,
 		}
 		graph, err = pkgCfg.LoadGraph(patterns...)
 		if err != nil {
@@ -181,7 +192,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		return nil, errors.New("dag: pattern matched zero packages")
 	}
 	entryNode := graph.Roots[0]
-	spec, pgoProf, pgoDigest, pgoUnbind, err := setupBuildPGOAndCover(cfg, spec, goTC, effectiveTags, effectiveOverlay, graph, preloaded)
+	spec, pgoProf, pgoDigest, pgoUnbind, err := setupBuildPGOAndCover(cfg, spec, goTC, effectiveTags, effectiveOverlay, cacheDir, graph, preloaded)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +292,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 			ID:       "stage12:" + pkgPath,
 			Stage:    "frontend",
 			Priority: PriorityFront,
-			EstBytes: estimateSourceWorkBytes(pkgNode, effectiveOverlay),
+			EstBytes: estimateSourceWorkBytesFast(pkgNode, ovIndex, d.statIndex),
 			Deps:     depActIDs,
 			Run: func(runCtx context.Context) error {
 				localPreParsed := preParsed
@@ -289,7 +300,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				if err := runCtx.Err(); err != nil {
 					return err
 				}
-				srcDigest, err := d.computeNodeSourceDigest(pkgNode, pkgPath, spec, goTC, effectiveTags, effectiveOverlay)
+				srcDigest, srcBytes, err := d.computeNodeSourceDigestWithIndex(pkgNode, pkgPath, spec, goTC, effectiveTags, ovIndex)
 				if err != nil {
 					return fmt.Errorf("dag: digest package %s: %w", pkgPath, err)
 				}
@@ -311,21 +322,21 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
 				l2Key := mixL2InlineCostKey(computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir), inline.PGOInlineCostLimit(spec, pkgPath))
 
-				depExportsFn := func() map[string][]byte {
-					depExports := make(map[string][]byte, len(transDeps))
-					for _, depPkgPath := range transDeps {
-						if depIdx, ok := idxByPkg[depPkgPath]; ok {
+				depLookup := depExportLookup{
+					knownPaths: transDeps,
+					lookup: func(dp string) ([]byte, bool) {
+						if depIdx, ok := idxByPkg[dp]; ok {
 							if depL1 := l1Results[depIdx]; depL1 != nil {
-								depExports[depPkgPath] = depL1.exportData
+								return depL1.ExportData(), true
 							}
 						}
-					}
-					return depExports
+						return nil, false
+					},
 				}
-				estBytes := estimateSourceWorkBytes(pkgNode, effectiveOverlay)
+				estBytes := max(srcBytes*8, 16<<10)
 				builtL1, builtL2, pkgDiags, s12Timings, compiled, err := d.getOrCompileFrontPkg(
-					runCtx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, overlayDigest,
-					pkgNode, pkgPath, srcDigest, l1Key, l2Key, depExportsFn, localPreParsed, frontSem, estBytes, trace,
+					runCtx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIndex,
+					pkgNode, pkgPath, srcDigest, l1Key, l2Key, srcBytes, depLookup, localPreParsed, frontSem, estBytes, trace,
 				)
 				localPreParsed = nil
 				diagResults[pkgIdx] = pkgDiags
@@ -372,7 +383,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		spec:             spec,
 		goTC:             goTC,
 		effectiveOverlay: effectiveOverlay,
-		overlayDigest:    overlayDigest,
+		overlayIndex:     ovIndex,
 		graph:            graph,
 		entryNode:        entryNode,
 		entryPkgPath:     entryPkgPath,
@@ -403,7 +414,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	}
 	planOpts := ipa.PlanOptions{
 		EntryID:             entryPkgPath,
-		KeepAllSafeStd:      selectTestSharedStdPkgs(ctx, cfg, prep),
+		KeepAllSafeStd:      selectSharedStdPkgs(ctx, cfg, prep),
 		PluginHostOpenWorld: cfg.Mode == build.ModePlugin,
 		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == coro.ModeStackless,
 		NeedPCLNBackground:  !spec.IsWasm() && !spec.IsBareMetal() && cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground,
@@ -497,8 +508,8 @@ type stage12Timings struct {
 
 func (d *Driver) compileStage12Package(
 	ctx context.Context, cfg build.Config, spec *target.Spec, goTC *toolchain.GoToolchain, diskCache *DiskCache, diskWriter *asyncDiskWriter,
-	effectiveOverlay map[string][]byte, overlayDigest [32]byte, node *packages.GraphNode, pkgPath string,
-	srcDigest, l2Key [32]byte, depExports map[string][]byte, preParsed *parsedNodeFiles, trace *traceRecorder, tid int,
+	effectiveOverlay map[string][]byte, ovIdx *overlayIndex, node *packages.GraphNode, pkgPath string,
+	srcDigest, l2Key [32]byte, srcBytes int64, depLookup depExportLookup, preParsed *parsedNodeFiles, trace *traceRecorder, tid int,
 ) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, error) {
 	var pkgDiags []diag.Diagnostic
 	var timings stage12Timings
@@ -544,13 +555,13 @@ func (d *Driver) compileStage12Package(
 
 	var fallback gotypes.Importer
 	if cgoMeta != nil {
-		fallback = d.getGorootSourceImporter(spec, goTC, effectiveOverlay, overlayDigest).newSessionImporter()
+		fallback = d.getGorootSourceImporter(spec, goTC, effectiveOverlay, ovIdx.Digest()).newSessionImporter()
 	}
 	tcfg := &types.Config{
 		Target:    spec,
 		GoVersion: node.GoVersion,
 		Scope:     node.Scope(),
-		Importer:  types.ImporterFromExportData(depExports, fallback),
+		Importer:  types.ImporterFromExportDataLazy(depLookup.knownPaths, depLookup.lookup, fallback),
 	}
 	embeds, err := readEmbedMap(node, effectiveOverlay)
 	if err != nil {
@@ -639,6 +650,7 @@ func (d *Driver) compileStage12Package(
 		pkgPath:       pkgPath,
 		srcDigest:     srcDigest,
 		l2Key:         l2Key,
+		srcBytes:      srcBytes,
 		pkg:           gpkg,
 		rawSummary:    rawSum,
 		summaryDigest: sumDigest,
@@ -677,7 +689,7 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 		l2.pkgMu.Unlock()
 		return nil, fmt.Errorf("dag: missing graph node for %s", pkgPath)
 	}
-	_, builtL2, _, _, err := d.compileStage12Package(ctx, cfg, prep.spec, prep.goTC, diskCache, prep.diskWriter, prep.effectiveOverlay, prep.overlayDigest, node, pkgPath, l2.srcDigest, l2.l2Key, prep.depExportsFor(pkgPath), nil, nil, 0)
+	_, builtL2, _, _, err := d.compileStage12Package(ctx, cfg, prep.spec, prep.goTC, diskCache, prep.diskWriter, prep.effectiveOverlay, prep.overlayIndex, node, pkgPath, l2.srcDigest, l2.l2Key, l2.srcBytes, prep.depExportLookupFor(pkgPath), nil, nil, 0)
 	if err != nil {
 		l2.pkgMu.Unlock()
 		return nil, err

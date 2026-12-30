@@ -49,10 +49,10 @@ func binaryBSSSize(t *testing.T, binPath string) uint64 {
 }
 
 func TestE2E_IPADeadMemProfilePruning(t *testing.T) {
-	spec, be := requireNativeToolchain(t)
-	cacheDir := filepath.Join(t.TempDir(), "cache")
-	drv := newTestDriver(t, be, cacheDir)
-	defer drv.Close()
+	t.Parallel()
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
+	onlyRT := map[string]bool{"runtime": true}
 
 	// 1. Plain Go binary that imports runtime + fmt, sets/reads
 	// runtime.MemProfileRate = 1, allocates objects, runs GC, and NEVER
@@ -93,7 +93,7 @@ func main() {
 `)
 
 	plainCfg := build.Config{Dir: plainDir, Target: spec, OptLevel: build.OptO2, OutputPath: plainBin}
-	plainInspected, _, err := drv.InspectPackages(context.Background(), plainCfg, false, ".")
+	plainInspected, _, err := drv.InspectSelectedPackages(context.Background(), plainCfg, false, onlyRT, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(plain): %v", err)
 	}
@@ -185,7 +185,7 @@ func main() {
 `)
 
 	profCfg := build.Config{Dir: profDir, Target: spec, OptLevel: build.OptO2, OutputPath: profBin}
-	profInspected, _, err := drv.InspectPackages(context.Background(), profCfg, false, ".")
+	profInspected, _, err := drv.InspectSelectedPackages(context.Background(), profCfg, false, onlyRT, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(prof): %v", err)
 	}
@@ -232,36 +232,39 @@ func main() {
 	runtime.GC()
 }
 `)
-	for _, tc := range []struct {
-		name string
-		mode build.BuildMode
-	}{
-		{"c-archive", build.ModeCArchive},
-		{"c-shared", build.ModeCShared},
-		{"plugin", build.ModePlugin},
-	} {
-		t.Run("conservative_"+tc.name, func(t *testing.T) {
-			libCfg := build.Config{Dir: minDir, Target: spec, OptLevel: build.OptO2, Mode: tc.mode}
-			insp, _, err := drv.InspectPackages(context.Background(), libCfg, false, ".")
-			if err != nil {
-				t.Fatalf("InspectPackages(%s): %v", tc.name, err)
-			}
-			rtArt := insp["runtime"]
-			if rtArt == nil || rtArt.CGU == nil {
-				t.Fatalf("%s: missing runtime artifact", tc.name)
-			}
-			foundMProf := false
-			for _, g := range rtArt.CGU.Globals {
-				if strings.Contains(g.Sym, "gcMProfBucketBoot") {
-					foundMProf = true
-					break
+	t.Run("conservative", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mode build.BuildMode
+		}{
+			{"c-archive", build.ModeCArchive},
+			{"c-shared", build.ModeCShared},
+			{"plugin", build.ModePlugin},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				libCfg := build.Config{Dir: minDir, Target: spec, OptLevel: build.OptO2, Mode: tc.mode}
+				insp, _, err := drv.InspectSelectedPackages(context.Background(), libCfg, false, onlyRT, ".")
+				if err != nil {
+					t.Fatalf("InspectPackages(%s): %v", tc.name, err)
 				}
-			}
-			if !foundMProf {
-				t.Fatalf("%s build mode must conservatively retain MemProfile tables", tc.name)
-			}
-		})
-	}
+				rtArt := insp["runtime"]
+				if rtArt == nil || rtArt.CGU == nil {
+					t.Fatalf("%s: missing runtime artifact", tc.name)
+				}
+				foundMProf := false
+				for _, g := range rtArt.CGU.Globals {
+					if strings.Contains(g.Sym, "gcMProfBucketBoot") {
+						foundMProf = true
+						break
+					}
+				}
+				if !foundMProf {
+					t.Fatalf("%s build mode must conservatively retain MemProfile tables", tc.name)
+				}
+			})
+		}
+	})
 
 	plainInfo, _ := os.Stat(plainBin)
 	profInfo, _ := os.Stat(profBin)

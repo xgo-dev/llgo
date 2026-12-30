@@ -5,13 +5,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
-	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
@@ -145,39 +142,8 @@ func (m *M) Run() int {
 
 func TestDriverTestEndToEndWithMiniTestingOverlay(t *testing.T) {
 	t.Parallel()
-	if runtime.GOARCH == "wasm" || runtime.GOOS == "windows" {
-		t.Skip("native unix execution required")
-	}
-	spec, err := target.Resolve("", "", "")
-	if err != nil {
-		t.Fatalf("target.Resolve: %v", err)
-	}
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	if be.ClangPath() == "" {
-		_ = be.Close()
-		t.Skip("clang not found on PATH")
-	}
-	t.Cleanup(func() { _ = be.Close() })
-
-	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{})
-	if err != nil {
-		t.Fatalf("ResolveGo: %v", err)
-	}
+	drv, spec, goTC, _ := sharedPkgDriver(t, true)
 	miniOverlay := makeMiniTestingOverlay(t, goTC)
-
-	drv, err := NewDriver(DriverConfig{
-		Backend:     be,
-		CacheDir:    filepath.Join(t.TempDir(), "cache"),
-		GoToolchain: goTC,
-		ClangPath:   be.ClangPath(),
-	})
-	if err != nil {
-		t.Fatalf("NewDriver: %v", err)
-	}
-	t.Cleanup(func() { _ = drv.Close() })
 
 	modDir := t.TempDir()
 	writeUnitFile(t, modDir, "go.mod", "module example.com/e2etest\n\ngo 1.24\n")
@@ -340,34 +306,7 @@ func TestExternalExport(t *testing.T) {
 
 func TestDriverTestRealGOROOTTestingBoundary(t *testing.T) {
 	t.Parallel()
-	if runtime.GOARCH == "wasm" || runtime.GOOS == "windows" {
-		t.Skip("native unix host required")
-	}
-	spec, err := target.Resolve("", "", "")
-	if err != nil {
-		t.Fatalf("target.Resolve: %v", err)
-	}
-	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{})
-	if err != nil {
-		t.Fatalf("ResolveGo: %v", err)
-	}
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	defer be.Close()
-	if be.ClangPath() == "" {
-		t.Skip("host clang not available")
-	}
-	drv, err := NewDriver(DriverConfig{
-		Backend:     be,
-		CacheDir:    filepath.Join(t.TempDir(), "cache"),
-		GoToolchain: goTC,
-	})
-	if err != nil {
-		t.Fatalf("NewDriver: %v", err)
-	}
-	t.Cleanup(func() { _ = drv.Close() })
+	drv, spec, goTC, _ := sharedPkgDriver(t, true)
 
 	modDir := t.TempDir()
 	writeUnitFile(t, modDir, "go.mod", "module example.com/realtest\n\ngo 1.24\n")

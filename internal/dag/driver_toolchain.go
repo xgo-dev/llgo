@@ -604,3 +604,13 @@ func (h *testRunHost) BuildWithGraph(ctx context.Context, cfg build.Config, prel
 	res, _, err := h.d.buildWithGraph(withTestBuildMode(ctx), cfg, preloaded)
 	return res, err
 }
+
+func (h *testRunHost) CacheDir(cfg build.Config) string {
+	if c := strings.TrimSpace(cfg.CacheDir); c != "" {
+		return filepath.Clean(c)
+	}
+	if h.d != nil && h.d.diskCache != nil {
+		return h.d.diskCache.Dir()
+	}
+	return ""
+}
