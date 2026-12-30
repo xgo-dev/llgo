@@ -20,7 +20,7 @@ func TestCamS3ConfigureStartStop(t *testing.T) {
 	if r[camS3SysBase+camS3PeripClkEn1]&camS3LcdCamClkEn == 0 {
 		t.Fatal("LCD_CAM clock not enabled")
 	}
-	if r[camS3SysBase+camS3PeripRstEn1]&camS3LcdCamRst != 0 {
+	if r[camS3SysBase+camS3PeripRstEn1]&camS3SysBusInitBit != 0 {
 		t.Fatal("LCD_CAM reset not released")
 	}
 	// Data0 pin 4, signal 133.
