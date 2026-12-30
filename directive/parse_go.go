@@ -298,7 +298,7 @@ func parseGoDirective(
 		}
 		add(d)
 
-	case "noinline", "noescape", "nosplit", "nointerface",
+	case "noinline", "noescape", "nosplit", "norace", "nointerface",
 		"nowritebarrier", "nowritebarrierrec", "yeswritebarrierrec", "systemstack",
 		"uintptrescapes", "uintptrkeepalive":
 		var kind Kind
@@ -309,6 +309,8 @@ func parseGoDirective(
 			kind = KindGoNoEscape
 		case "nosplit":
 			kind = KindGoNoSplit
+		case "norace":
+			kind = KindGoNoRace
 		case "nointerface":
 			kind = KindGoNoInterface
 		case "nowritebarrier":

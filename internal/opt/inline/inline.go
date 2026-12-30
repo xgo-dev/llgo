@@ -48,6 +48,7 @@ type Options struct {
 	MaxCost         int32
 	HotMaxCost      int32             // Optional budget for PGO-hot call sites (defaults to 4*MaxCost)
 	OptimizeSize    bool              // -Os/-Oz: tighten inline budget and reject suspend/cold/alloc bloat
+	Race            bool              // -race: block inlining //go:norace callees into non-norace callers
 	PGO             *pgo.Profile      // Optional parsed Go CPU pprof profile for hot-edge inlining
 	HotEdges        map[string]uint64 // Optional PGO hotness weights keyed by "callerSym->calleeSym"
 	ReadBody        BodyReader        // Resolves imported frozen callee bodies from L2 cache
@@ -349,6 +350,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		eligible            bool
 		suppressLoopPreempt bool
 		runtimeHelper       bool
+		noRace              bool
 	}
 	crossCache := make(map[string]crossPkgEntry)
 	localCostCache := make(map[string]int32)
@@ -451,7 +453,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					bodyHasher.Hash(f) == cand.InlineBodyHash {
 					if c, sinfo := calleeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f) {
 						sup := cand.SuppressLoopPreempt || f.SuppressLoopPreempt() || f.IsNoSplit()
-						ent = crossPkgEntry{fn: f, cost: c, sizeInfo: sinfo, eligible: true, suppressLoopPreempt: sup}
+						ent = crossPkgEntry{fn: f, cost: c, sizeInfo: sinfo, eligible: true, suppressLoopPreempt: sup, noRace: cand.IsNoRace || f.IsNoRace()}
 					}
 				}
 			}
@@ -490,13 +492,12 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		if wrapperMayRecover(caller) || wrapperMayRecover(callee) {
 			return false
 		}
-		// Never inline across differing //go:nowritebarrier* policies when the
-		// callee contains write-barrier-eligible operations: inlining a
-		// nowritebarrier helper into a normal caller would inject barriers into
-		// GC/allocator code, while the reverse would silently drop barriers.
-		// Pointer-store-free leaves (such as pruned MemProfile stubs or small
-		// scalar helpers) remain freely inlineable.
+		// Preserve //go:nowritebarrier* boundaries whenever callee has WB ops,
+		// and preserve //go:norace under -race (never inline norace into instrumented).
 		if caller.IsNoWriteBarrier() != callee.IsNoWriteBarrier() && funcHasWriteBarrierOp(callee) {
+			return false
+		}
+		if opts.Race && !caller.IsNoRace() && (callee.IsNoRace() || (crossPkg && crossCache[callee.Sym()].noRace)) {
 			return false
 		}
 		// Never inline a loop-bearing callee that suppresses loop preemption

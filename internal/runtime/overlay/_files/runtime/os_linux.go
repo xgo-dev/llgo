@@ -39,6 +39,7 @@ type linuxKernelSigactionT struct {
 }
 
 //go:nosplit
+//go:norace
 func linuxSigNrRtSigaction() uintptr {
 	switch GOARCH {
 	case "amd64":
@@ -51,6 +52,7 @@ func linuxSigNrRtSigaction() uintptr {
 }
 
 //go:nosplit
+//go:norace
 func linuxSigNrRtSigprocmask() uintptr {
 	switch GOARCH {
 	case "amd64":
@@ -63,6 +65,7 @@ func linuxSigNrRtSigprocmask() uintptr {
 }
 
 //go:nosplit
+//go:norace
 func linuxSigNrGetpid() uintptr {
 	switch GOARCH {
 	case "amd64":
@@ -75,6 +78,7 @@ func linuxSigNrGetpid() uintptr {
 }
 
 //go:nosplit
+//go:norace
 func linuxSigNrGettid() uintptr {
 	switch GOARCH {
 	case "amd64":
@@ -87,6 +91,7 @@ func linuxSigNrGettid() uintptr {
 }
 
 //go:nosplit
+//go:norace
 func linuxSigNrTgkill() uintptr {
 	switch GOARCH {
 	case "amd64":
@@ -101,6 +106,7 @@ func linuxSigNrTgkill() uintptr {
 }
 
 //go:nosplit
+//go:norace
 func linuxUnblockAndRaise(sig int32) {
 	if sig >= 1 && sig <= 64 {
 		mask := uint64(1) << uint(sig-1)
@@ -124,11 +130,13 @@ func linuxNoEscape(p unsafe.Pointer) unsafe.Pointer
 func rawSyscall5(num, a1, a2, a3, a4, a5 uintptr) uintptr
 
 //go:nosplit
+//go:norace
 func linuxSyscallErr(ret uintptr) bool {
 	return ret >= ^uintptr(4095)
 }
 
 //go:nosplit
+//go:norace
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
 		return 0
@@ -172,6 +180,7 @@ func osNanotime() int64 {
 //
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func osSignalNanotime() int64 {
 	var ts linuxTimespec
 	rawSyscall5(sysNrClockGettime, linuxClockMonotonic, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
@@ -221,6 +230,7 @@ func osYield() {
 }
 
 //go:nosplit
+//go:norace
 func osExit(code int32) {
 	rawSyscall5(sysNrExitGroup, uintptr(code), 0, 0, 0, 0)
 }

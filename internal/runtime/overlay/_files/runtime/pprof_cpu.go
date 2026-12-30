@@ -89,6 +89,7 @@ func rtPCLNTextBounds() (lo, hi uintptr) {
 //
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
 	if pcs == nil || n <= 0 || rtAtomicLoadRelaxed32(&rtProfActive) == 0 {
 		return

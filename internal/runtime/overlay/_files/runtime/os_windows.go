@@ -178,6 +178,7 @@ func winCloseHandle(h uintptr) int32
 func winGetCurrentThreadStackLimits(low, high *uintptr)
 
 //go:nosplit
+//go:norace
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
 		return 0
@@ -236,6 +237,7 @@ func osNanotime() int64 {
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func osSignalNanotime() int64 {
 	return osNanotime()
 }
@@ -406,6 +408,7 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 }
 
 //go:nosplit
+//go:norace
 func osThreadStackBounds(curFP uintptr) (uintptr, uintptr) {
 	if curFP == 0 {
 		return 0, 0

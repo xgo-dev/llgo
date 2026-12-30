@@ -380,6 +380,7 @@ type FuncSummary struct {
 	HasAtomicOp                  bool                  // Directly executes OpAtomic or calls sync/atomic / internal/runtime/atomic
 	SuppressLoopPreempt          bool                  // Loop preemption suppressed (//go:nosplit, //go:nowritebarrier*, //go:systemstack, or runtime pkg)
 	IsNoSplit                    bool                  // //go:nosplit function (prohibits coroutine suspension outside contracted runtime leaf initiators)
+	IsNoRace                     bool                  // //go:norace function (omits LLVM ThreadSanitizer instrumentation)
 	ParamCount                   uint8                 // Signature parameter count (capped at 255) for exact escape attribute checks
 	IsRoot                       bool                  // Entrypoint / init / exported symbol / runtime bridge
 	IsDecl                       bool                  // Bodyless external/linkname declaration (overridden by cross-package def in IPA)

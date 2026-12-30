@@ -75,8 +75,31 @@ mkdir -p "$CACHE_DIR"
 LLGO_ABS="$(cd "$(dirname "$LLGO_BIN")" && pwd)/$(basename "$LLGO_BIN")"
 CACHE_ABS="$(cd "$CACHE_DIR" && pwd)"
 
+# Auto-detect llvm-symbolizer so any ThreadSanitizer warning prints symbolized
+# Go/runtime stack frames rather than raw module offsets.
+if [[ "${TSAN_OPTIONS:-}" != *external_symbolizer_path=* ]]; then
+  TSAN_SYMBOLIZER=""
+  for cand in \
+    "$(command -v llvm-symbolizer 2>/dev/null || true)" \
+    "$(command -v llvm-symbolizer-23 2>/dev/null || true)" \
+    "/usr/lib/llvm-23/bin/llvm-symbolizer" \
+    "$(clang_bin="$(command -v clang 2>/dev/null || true)"; [[ -n "$clang_bin" ]] && printf '%s/llvm-symbolizer' "$(dirname "$clang_bin")" || true)"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      TSAN_SYMBOLIZER="$cand"
+      break
+    fi
+  done
+  if [[ -n "$TSAN_SYMBOLIZER" ]]; then
+    if [[ -n "${TSAN_OPTIONS:-}" ]]; then
+      export TSAN_OPTIONS="${TSAN_OPTIONS}:external_symbolizer_path=${TSAN_SYMBOLIZER}"
+    else
+      export TSAN_OPTIONS="external_symbolizer_path=${TSAN_SYMBOLIZER}"
+    fi
+  fi
+fi
+
 START_TS="$(date +%s)"
-echo "==> [compat-tsan] pkgs=${#TSAN_PKGS[@]} llgo=${LLGO_ABS} cache=${CACHE_ABS}"
+echo "==> [compat-tsan] pkgs=${#TSAN_PKGS[@]} llgo=${LLGO_ABS} cache=${CACHE_ABS} symbolizer=${TSAN_SYMBOLIZER:-preset/none}"
 
 (
   cd "$REPO_ROOT/test"

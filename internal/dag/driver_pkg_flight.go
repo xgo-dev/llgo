@@ -539,7 +539,13 @@ func (d *Driver) compileAsmPkgWithFlight(
 						defer release()
 						cgLane := trace.acquireLane()
 						llvmStart := time.Now()
-						out, cerr := irCompiler.CompileIR(asmFile.IR, backendOpts)
+						// Plan 9 assembly routines (e.g. syscall.rawVforkSyscall,
+						// internal/runtime/syscall/linux.Syscall6) are never race-instrumented
+						// in Go; passing -fsanitize=thread to Clang would still inject
+						// __tsan_func_entry/__tsan_func_exit into post-clone child syscalls.
+						asmOpts := backendOpts
+						asmOpts.Race = false
+						out, cerr := irCompiler.CompileIR(asmFile.IR, asmOpts)
 						if cerr != nil {
 							trace.releaseLane(cgLane)
 							return ArtifactRef{}, fmt.Errorf("dag: llvm plan9asm %s (%s): %w", pPath, asmFile.Name, cerr)

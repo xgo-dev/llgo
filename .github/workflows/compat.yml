@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - dev
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches:
+      - dev
   schedule:
     # 03:00 UTC+8 daily
     - cron: "0 19 * * *"
@@ -30,8 +34,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: compat.yml-${{ github.event_name }}-${{ github.event_name == 'schedule' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  group: compat.yml-${{ github.event_name }}-${{ github.event_name == 'schedule' && github.run_id || (github.event.pull_request.number || github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
@@ -39,14 +43,23 @@ jobs:
     runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 5
     outputs:
+      run_code_ci: ${{ steps.meta.outputs.run_code_ci }}
       suite: ${{ steps.meta.outputs.suite }}
       linux_runner: ${{ steps.meta.outputs.linux_runner }}
       linux_large_runner: ${{ steps.meta.outputs.linux_large_runner }}
     steps:
-      - name: Select runners and suite
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Classify diff and select runners and suite
         id: meta
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REPO_OWNER: ${{ github.repository_owner }}
           INPUT_SUITE: ${{ github.event.inputs.suite }}
         run: |
@@ -58,7 +71,22 @@ jobs:
             echo 'linux_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
             echo 'linux_large_runner=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
           fi
-          echo "suite=${INPUT_SUITE:-all}" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" && -n "$PR_HEAD_SHA" ]]; then
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --filter=blob:none origin "$PR_BASE_SHA" "$PR_HEAD_SHA" || true
+            fi
+          fi
+          run_ci="$(bash ./chore/ci_prepare_classify.sh \
+            --event-name "$EVENT_NAME" \
+            --base-sha "$PR_BASE_SHA" \
+            --head-sha "$PR_HEAD_SHA")"
+          echo "run_code_ci=${run_ci}" >> "$GITHUB_OUTPUT"
+          if [[ "$run_ci" == "false" ]]; then
+            echo "suite=none" >> "$GITHUB_OUTPUT"
+          else
+            echo "suite=${INPUT_SUITE:-all}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Compat prepare decision: run_code_ci=${run_ci} suite=$([[ "$run_ci" == "false" ]] && echo none || echo "${INPUT_SUITE:-all}") (event=${EVENT_NAME})"
 
   compat-std:
     name: Compatibility std + go (Linux shard ${{ matrix.shard }}/4)
@@ -85,6 +113,7 @@ jobs:
         with:
           scope: compat-std-${{ matrix.shard }}
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Build llgo and run sharded std + go compatibility suite
         shell: bash
@@ -138,6 +167,7 @@ jobs:
         with:
           scope: compat-tsan
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Build llgo and run TSan concurrency suite
         shell: bash
@@ -202,6 +232,7 @@ jobs:
         with:
           scope: compat-goroot-${{ matrix.label }}
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Build llgo and run GOROOT/test shard
         shell: bash
@@ -247,6 +278,7 @@ jobs:
         with:
           scope: compat-extras
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Install shells and GDB for installer and debug tests
         shell: bash
@@ -319,6 +351,7 @@ jobs:
         with:
           scope: compat-win-std-${{ matrix.shard }}
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Build llgo and run Windows sharded compatibility suite
         shell: bash
@@ -395,6 +428,7 @@ jobs:
         with:
           scope: compat-win-goroot-e2e
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Build llgo and run Windows GOROOT + e2e + extras
         shell: bash
@@ -433,12 +467,12 @@ jobs:
               --profile windows-smoke
           fi
 
-  linux-arm64:
-    name: Native Linux arm64 packages and curated gate
+  linux-arm64-packages:
+    name: Native Linux arm64 packages
     needs: prepare
     if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'arm64'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -452,10 +486,11 @@ jobs:
       - name: Set up LLGo cache
         uses: ./.github/actions/setup-llgo-cache
         with:
-          scope: full-arm64
+          scope: full-arm64-pkgs
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
-      - name: Run native Linux arm64 package tests, smoke, and curated gate
+      - name: Run native Linux arm64 package tests
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -474,6 +509,40 @@ jobs:
 
           go test -count=1 -timeout 20m "${PKGS[@]}"
 
+  linux-arm64-gate:
+    name: Native Linux arm64 curated gate and SIMD
+    needs: prepare
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'arm64'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang and LLD
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: full-arm64-gate
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
+
+      - name: Build llgo and run native Linux arm64 smoke, curated gate, and SIMD
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
+            find "$LLGO_CACHE" -mindepth 1 -delete
+          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
@@ -530,6 +599,7 @@ jobs:
         with:
           scope: full-embed-wasm
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Install QEMU emulators and Node.js
         shell: bash
@@ -666,6 +736,7 @@ jobs:
         with:
           scope: full-selfhost
           clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
       - name: Build self-hosted llgo via bootstrap llgo and run smoke
         shell: bash
@@ -761,3 +832,100 @@ jobs:
             --cache-dir "$LLGO_CACHE" \
             --mode unix \
             --skip-e2e
+
+  compat-gate:
+    name: Full Compatibility gate
+    needs:
+      - prepare
+      - compat-std
+      - compat-tsan
+      - compat-goroot
+      - compat-extras
+      - windows-std
+      - windows-goroot-e2e
+      - linux-arm64-packages
+      - linux-arm64-gate
+      - embedded-wasm
+      - self-host
+      - macos-compat
+    if: always()
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner || (github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]')) }}
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate Full Compatibility results
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          RUN_CODE_CI: ${{ needs.prepare.outputs.run_code_ci }}
+          SUITE: ${{ needs.prepare.outputs.suite }}
+          COMPAT_STD_RESULT: ${{ needs.compat-std.result }}
+          COMPAT_TSAN_RESULT: ${{ needs.compat-tsan.result }}
+          COMPAT_GOROOT_RESULT: ${{ needs.compat-goroot.result }}
+          COMPAT_EXTRAS_RESULT: ${{ needs.compat-extras.result }}
+          WINDOWS_STD_RESULT: ${{ needs.windows-std.result }}
+          WINDOWS_GOROOT_E2E_RESULT: ${{ needs.windows-goroot-e2e.result }}
+          LINUX_ARM64_PACKAGES_RESULT: ${{ needs.linux-arm64-packages.result }}
+          LINUX_ARM64_GATE_RESULT: ${{ needs.linux-arm64-gate.result }}
+          EMBEDDED_WASM_RESULT: ${{ needs.embedded-wasm.result }}
+          SELF_HOST_RESULT: ${{ needs.self-host.result }}
+          MACOS_COMPAT_RESULT: ${{ needs.macos-compat.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$PREPARE_RESULT" != "success" ]]; then
+            echo "FAIL: prepare job did not succeed (result=${PREPARE_RESULT})" >&2
+            exit 1
+          fi
+          if [[ "$RUN_CODE_CI" == "false" || "$SUITE" == "none" ]]; then
+            echo "PASS: doc-only PR skipped Full Compatibility cleanly."
+            exit 0
+          fi
+          failed=0
+          for pair in \
+            "compat-std:${COMPAT_STD_RESULT}" \
+            "compat-tsan:${COMPAT_TSAN_RESULT}" \
+            "compat-goroot:${COMPAT_GOROOT_RESULT}" \
+            "compat-extras:${COMPAT_EXTRAS_RESULT}" \
+            "windows-std:${WINDOWS_STD_RESULT}" \
+            "windows-goroot-e2e:${WINDOWS_GOROOT_E2E_RESULT}" \
+            "linux-arm64-packages:${LINUX_ARM64_PACKAGES_RESULT}" \
+            "linux-arm64-gate:${LINUX_ARM64_GATE_RESULT}" \
+            "embedded-wasm:${EMBEDDED_WASM_RESULT}" \
+            "self-host:${SELF_HOST_RESULT}" \
+            "macos-compat:${MACOS_COMPAT_RESULT}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "  ${job}: ${res}"
+            if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
+              failed=1
+            fi
+          done
+          if [[ "$SUITE" == "all" ]]; then
+            required=(
+              "compat-std:${COMPAT_STD_RESULT}"
+              "compat-tsan:${COMPAT_TSAN_RESULT}"
+              "compat-extras:${COMPAT_EXTRAS_RESULT}"
+              "windows-std:${WINDOWS_STD_RESULT}"
+              "windows-goroot-e2e:${WINDOWS_GOROOT_E2E_RESULT}"
+              "linux-arm64-packages:${LINUX_ARM64_PACKAGES_RESULT}"
+              "linux-arm64-gate:${LINUX_ARM64_GATE_RESULT}"
+              "embedded-wasm:${EMBEDDED_WASM_RESULT}"
+              "self-host:${SELF_HOST_RESULT}"
+            )
+            if [[ "$EVENT_NAME" == "schedule" ]]; then
+              required+=("macos-compat:${MACOS_COMPAT_RESULT}")
+            fi
+            for pair in "${required[@]}"; do
+              job="${pair%%:*}"
+              res="${pair#*:}"
+              if [[ "$res" != "success" ]]; then
+                echo "FAIL: required job ${job} did not succeed (result=${res})" >&2
+                failed=1
+              fi
+            done
+          fi
+          if [[ "$failed" -ne 0 ]]; then
+            echo "FAIL: one or more Full Compatibility jobs did not succeed." >&2
+            exit 1
+          fi
+          echo "PASS: Full Compatibility gate succeeded (suite=${SUITE}, event=${EVENT_NAME})."

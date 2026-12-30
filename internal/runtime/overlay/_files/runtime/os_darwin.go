@@ -155,6 +155,7 @@ func darwinPthreadGetStackAddr(thread uintptr) uintptr
 func darwinPthreadGetStackSize(thread uintptr) uintptr
 
 //go:nosplit
+//go:norace
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
 		return 0
@@ -200,13 +201,14 @@ func osNanotime() int64 {
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func osSignalNanotime() int64 {
 	ep := darwinErrnoPtr()
 	var saved int32
 	if ep != nil {
 		saved = *ep
 	}
-	ns := osNanotime()
+	ns := int64(darwinClockGettimeNsec(darwinClockUptimeRaw))
 	if ep != nil {
 		*ep = saved
 	}
@@ -255,6 +257,7 @@ func osYield() {
 }
 
 //go:nosplit
+//go:norace
 func osExit(code int32) { darwinExit(code) }
 
 //go:nosplit

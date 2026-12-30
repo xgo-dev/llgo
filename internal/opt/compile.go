@@ -33,6 +33,7 @@ type Options struct {
 	DisableInline   bool                     // Honor per-package -gcflags=-l by skipping GoIR inlining
 	FastO0          bool                     // Unoptimized (-O0) non-runtime build: skip optional devirtualize and prove passes
 	OptimizeSize    bool                     // -Os/-Oz: apply size-conscious GoIR inlining discipline
+	Race            bool                     // -race: preserve //go:norace boundaries during GoIR inlining
 	Passes          []Pass                   // Optional pass list override (defaults to DefaultPasses())
 	SSAFuncDump     string                   // LLGOSSAFUNC=<sym>: dump textual IR after each pass
 	DumpWriter      io.Writer                // Output sink for SSAFuncDump
@@ -84,6 +85,7 @@ func DefaultPasses() []Pass {
 					Target:          opts.Target,
 					MaxCost:         maxCost,
 					OptimizeSize:    opts.OptimizeSize,
+					Race:            opts.Race,
 					ReadBody:        opts.ReadBody,
 					ReadRuntimeBody: opts.ReadRuntimeBody,
 					Cache:           opts.Cache,

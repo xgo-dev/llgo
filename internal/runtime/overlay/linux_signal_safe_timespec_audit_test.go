@@ -117,6 +117,9 @@ func TestLinuxSignalSafeTimespecAndPprofAudit(t *testing.T) {
 				if !info.noWBRec {
 					t.Errorf("linux/%s %s (%s) must carry //go:nowritebarrierrec", goarch, fnName, info.file)
 				}
+				if !info.noRace {
+					t.Errorf("linux/%s %s (%s) must carry //go:norace", goarch, fnName, info.file)
+				}
 			}
 
 			// Verify rtProfSigHandler re-checks rtProfActive after incrementing rtProfInHandler.
