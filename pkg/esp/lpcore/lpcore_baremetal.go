@@ -80,3 +80,11 @@ func hwStop() {
 	mmio.Write32(pmuBase+pmuLpCpuPwr2Off, 0)
 	mmio.Write32(pmuBase+pmuLpCpuPwr1Off, pmuLpSleepReq)
 }
+
+// hwSetTimerPeriod has no S31 counterpart: the S31 LP core's timers are the
+// PMU LP timer comparators, which the wakeup programming covers, not a ULP
+// timer period register.
+func hwSetTimerPeriod(cycles uint32) int32 {
+	_ = cycles
+	return errUnsupported
+}

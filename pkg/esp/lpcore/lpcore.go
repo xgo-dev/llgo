@@ -1,24 +1,25 @@
-// Package lpcore loads a program into the ESP32-S31's LP core and starts
-// it. The LP core is a small RISC-V core in the LP domain that keeps
-// running while the HP core is in deep sleep.
+// Package lpcore loads a program into the chip's LP core and starts it.
+// The LP core is a small RISC-V core in the LP domain that keeps running
+// while the HP core is in deep sleep.
 //
-// # What the pieces are
+// # Targets
 //
-// The LP core executes from the 32 KiB LP RAM at 0x2E000000 (also the
-// retention memory sleep.Retention exposes). A program image is placed at
-// the RAM base: the first 0x80 bytes are the interrupt vector table (32
-// entries), and the reset vector the core starts from is the word at
-// offset 0x80 (LP_SYS.lp_core_boot_addr is set to it). The program is an
-// ordinary RV32IMAC image (no ELF loading: the bytes are copied as is).
+// On the ESP32-S31 the LP core runs from the 32 KiB LP RAM at 0x2E000000:
+// the first 0x80 bytes are the interrupt vector table and the reset vector
+// the core starts from is the word at offset 0x80. Run resets the core,
+// opens its clock, programs the wakeup sources and (with WakeupHPTrigger)
+// starts it with an HP trigger.
 //
-// Load writes the image and zeroes the rest of the LP RAM; Run resets the
-// core, opens its clock, programs the wakeup sources and (with
-// WakeupHPTrigger) starts it with an HP trigger; Stop disarms the wakeup
-// sources and requests sleep.
+// On the ESP32-S3 the LP core is the ULP-RISC-V, which executes from the
+// 8 KiB RTC slow memory at 0x50000000 (also the memory sleep.Retention
+// exposes). Its image starts at the RAM base with the reset vector at
+// offset 0. Run configures the coprocessor and its wakeup source (the ULP
+// timer, or a ULP GPIO edge) and the core then runs as soon as its wakeup
+// source fires. SetTimerPeriod programs the ULP timer period.
 //
 // # Waking the HP core
 //
-// The LP core wakes the HP core by writing PMU_HP_LP_CPU_COMM.lp_trigger_hp
+// The S31 LP core wakes the HP core by writing PMU_HP_LP_CPU_COMM.lp_trigger_hp
 // (a write-trigger pulse, lost if the HP core is not asleep yet). Pair it
 // with sleep.EnableLPCore, which arms PMU_LP_CORE_WAKEUP_HP_EN and keeps
 // the LP peripheral domain and its fast clock powered during the deep
@@ -27,6 +28,9 @@
 // when the LP core requests sleep, so an LP program that wakes the HP core
 // saves PMU_SLP_WAKEUP_STATUS0 to LP_SYS LP_STORE9 first; sleep.WakeCause
 // falls back to that register when the PMU word reads zero.
+//
+// The S3 ULP-RISC-V wakes the HP core through the RTC_CNTL SW_CPU_INT
+// trigger.
 //
 // # The LP program's side
 //
@@ -39,47 +43,21 @@
 //
 // # Example
 //
-//	lpcore.Load(image)                       // a program placed at LP RAM base
-//	lpcore.Run(lpcore.WakeupHPTrigger)       // starts the core
-//	sleep.EnableLPCore()                     // arm the HP wakeup
+//	lpcore.Load(image)                       // a program placed at the RAM base
+//	lpcore.Run(lpcore.WakeupTimer)           // arm the wakeup source
 //	sleep.DeepSleep()                        // the LP core wakes the HP core
-//	cause := sleep.WakeCause()               // CauseLPCore after the wake
+//	cause := sleep.WakeCause()
 package lpcore
 
 import "github.com/xgo-dev/llgo/pkg/esp/esperr"
-
-// RamSize is the LP RAM size: 0x2E000000..0x2E008000.
-const RamSize = 0x8000
-
-// minImageSize is the vector table size: the reset vector the core starts
-// from sits at offset 0x80, so an image shorter than that cannot hold one.
-const minImageSize = 0x80
-
-// Wakeup selects the LP core's wakeup sources. The values are the PMU
-// LP-core wakeup-enable bits (LP_CORE_LL_WAKEUP_SOURCE_*).
-type Wakeup uint32
-
-const (
-	// WakeupHPTrigger lets an HP write to PMU_HP_LP_CPU_COMM.hp_trigger_lp
-	// start the core; Run issues that trigger.
-	WakeupHPTrigger Wakeup = 1 << 1
-	WakeupGPIO      Wakeup = 1 << 9  // LP GPIO
-	WakeupUART      Wakeup = 1 << 10 // LP UART
-	WakeupTimer0    Wakeup = 1 << 13 // LP timer comparator 0
-	WakeupETM       Wakeup = 1 << 17 // ETM event
-	WakeupTimer1    Wakeup = 1 << 18 // LP timer comparator 1
-)
-
-// validWakeupMask is the set of wakeup sources this package accepts.
-const validWakeupMask = uint32(WakeupHPTrigger | WakeupGPIO | WakeupUART |
-	WakeupTimer0 | WakeupETM | WakeupTimer1)
 
 // The package's internal error segment: 0x7601..0x760F.
 const (
 	errInvalidImage  = 0x7601
 	errInvalidWakeup = 0x7602
+	errInvalidPeriod = 0x7603
 
-	// errUnsupported is the honest-stub answer on builds without an S31
+	// errUnsupported is the honest-stub answer on builds without a
 	// register backend (see lpcore_stub.go).
 	errUnsupported = 0x7F00
 )
@@ -88,11 +66,13 @@ const (
 // package entry point: llgo never runs package init, and a var initializer
 // cannot make the cross-package esperr call.
 var (
-	// ErrInvalidImage reports an image shorter than the 0x80-byte vector
-	// table or larger than RamSize.
+	// ErrInvalidImage reports an image shorter than minImageSize or larger
+	// than RamSize.
 	ErrInvalidImage error
 	// ErrInvalidWakeup reports an empty or unknown wakeup source set.
 	ErrInvalidWakeup error
+	// ErrInvalidPeriod reports a zero or out-of-range timer period.
+	ErrInvalidPeriod error
 )
 
 func initSentinels() {
@@ -101,6 +81,7 @@ func initSentinels() {
 	}
 	ErrInvalidImage = esperr.NewSentinel("esp/lpcore: invalid image", errInvalidImage, "")
 	ErrInvalidWakeup = esperr.NewSentinel("esp/lpcore: invalid wakeup source", errInvalidWakeup, "")
+	ErrInvalidPeriod = esperr.NewSentinel("esp/lpcore: invalid timer period", errInvalidPeriod, "")
 }
 
 func errOf(code int32) error {
@@ -112,14 +93,16 @@ func errOf(code int32) error {
 		return ErrInvalidImage
 	case errInvalidWakeup:
 		return ErrInvalidWakeup
+	case errInvalidPeriod:
+		return ErrInvalidPeriod
 	}
 	return esperr.Coded(code, "")
 }
 
 // Load zeroes the LP RAM and copies image to its base, where the LP core
-// starts executing: the 0x80-byte vector table first, then the reset
-// vector. The image must hold at least the vector table and must fit in
-// the 32 KiB LP RAM.
+// starts executing (on the S31 after the 0x80-byte vector table; on the S3
+// the reset vector is the first word). The image must be at least
+// minImageSize bytes and fit in RamSize bytes.
 func Load(image []byte) error {
 	initSentinels()
 	if len(image) < minImageSize || len(image) > RamSize {
@@ -128,9 +111,9 @@ func Load(image []byte) error {
 	return errOf(hwLoad(image))
 }
 
-// Run resets the LP core, opens its clock, programs its wakeup sources
-// and, when wakeup includes WakeupHPTrigger, starts it with an HP trigger.
-// wakeup must name at least one known source.
+// Run resets the LP core, opens its clock and programs its wakeup sources;
+// on the S31 a wakeup set including WakeupHPTrigger also starts the core
+// with an HP trigger. wakeup must name at least one known source.
 func Run(wakeup Wakeup) error {
 	initSentinels()
 	if wakeup == 0 || wakeup&^Wakeup(validWakeupMask) != 0 {
@@ -143,4 +126,21 @@ func Run(wakeup Wakeup) error {
 // core stays stopped until Run triggers it again.
 func Stop() {
 	hwStop()
+}
+
+// maxTimerPeriod is the ULP timer's 24-bit SLP_CYCLE field width.
+const maxTimerPeriod = 0xFFFFFF
+
+// SetTimerPeriod programs the ULP timer's sleep period in RTC slow clock
+// cycles (RTC_CNTL_ULP_CP_TIMER_1_REG.SLP_CYCLE on the ESP32-S3): while
+// WakeupTimer is armed, the timer starts the ULP core again every period
+// cycles. Zero and periods wider than the 24-bit field report
+// ErrInvalidPeriod; targets whose LP core has no ULP timer report
+// errUnsupported.
+func SetTimerPeriod(cycles uint32) error {
+	initSentinels()
+	if cycles == 0 || cycles > maxTimerPeriod {
+		return errOf(errInvalidPeriod)
+	}
+	return errOf(hwSetTimerPeriod(cycles))
 }
