@@ -374,6 +374,28 @@ func testSuspendingDollarSBNamedRecover() {
 	if plainName == "main.userSuspendingPlainControl" && gotName != "main.F$sb" {
 		panic("main.F$sb$resume formatted as " + gotName + ", want main.F$sb (plain=" + plainName + ")")
 	}
+	// Cross-M check: two identical worker goroutines must observe the exact same
+	// logical Callers depth (including spliced ancestors + runtime.goexit) and
+	// match plain vs main.F$sb regardless of which OS thread resumes them.
+	runWorker := func(useDollarSB bool) int {
+		ch := make(chan int, 1)
+		go func() {
+			var wN int
+			var wName string
+			if useDollarSB {
+				_, _ = userSuspendingDollarSB(10, &wN, &wName)
+			} else {
+				_, _ = userSuspendingPlainControl(10, &wN, &wName)
+			}
+			ch <- wN
+		}()
+		return <-ch
+	}
+	wPlain := runWorker(false)
+	wDollar := runWorker(true)
+	if wPlain < 3 || wDollar != wPlain {
+		panic("cross-M resumed Callers depth mismatch: " + strconv.Itoa(wDollar) + "!=" + strconv.Itoa(wPlain))
+	}
 }
 
 //go:noinline

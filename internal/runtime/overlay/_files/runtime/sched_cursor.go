@@ -495,12 +495,31 @@ var (
 	rtGoexitDeferResumePC    uintptr
 	rtCoroRunInitialPC       uintptr
 	rtCoroRunResumePC        uintptr
+	rtStepGResumePC          uintptr
 	rtLeafYieldResumePC      uintptr
 	rtLeafSemaResumePC       uintptr
 	rtLeafSelectResumePC     uintptr
 	rtLeafSleepResumePC      uintptr
 	rtCoroSwitchWaitResumePC uintptr
 )
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtEnsureStepGResumePC() {
+	if rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&rtStepGResumePC))) != nil {
+		return
+	}
+	fn := rtStepGResume
+	if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn)); fv != nil {
+		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&rtStepGResumePC)), *(*unsafe.Pointer)(fv))
+	}
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtStepGResumeEntryPC() uintptr {
+	return uintptr(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&rtStepGResumePC))))
+}
 
 //go:nosplit
 //go:nowritebarrierrec

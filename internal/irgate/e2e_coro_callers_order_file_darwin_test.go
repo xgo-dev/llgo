@@ -60,6 +60,27 @@ func capture() (int, bool, bool) {
 }
 
 //go:noinline
+func directL3() (int, bool, bool) {
+	n, okLast, okPast := capture()
+	runtime.KeepAlive(&n)
+	return n, okLast, okPast
+}
+
+//go:noinline
+func directL2() (int, bool, bool) {
+	n, okLast, okPast := directL3()
+	runtime.KeepAlive(&n)
+	return n, okLast, okPast
+}
+
+//go:noinline
+func directL1() (int, bool, bool) {
+	n, okLast, okPast := directL2()
+	runtime.KeepAlive(&n)
+	return n, okLast, okPast
+}
+
+//go:noinline
 func stopDeferCapture(n *int, okLast, okPast *bool) {
 	*n, *okLast, *okPast = capture()
 	runtime.KeepAlive(n)
@@ -132,10 +153,12 @@ func main() {
 		panic("unexpected stop-defer counts")
 	}
 
-	// Verify ordinary goroutine is not truncated.
-	directN, _, _ := capture()
-	if directN < 5 {
-		println("ordinary goroutine truncated", directN)
+	// Verify ordinary resumed goroutine keeps all user frames (capture ->
+	// directL3 -> directL2 -> directL1 -> main.main = 5 frames) without being
+	// truncated by iter.Pull's boundary or relying on leaked scheduler frames.
+	directN, directLast, directPast := directL1()
+	if directN < 5 || !directLast || directPast {
+		println("ordinary goroutine truncated", directN, directLast, directPast)
 		panic("ordinary goroutine truncated")
 	}
 	println("ORDER_OK", preN, postN, dPreN, dPostN, dStopN, directN)
