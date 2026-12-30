@@ -168,7 +168,7 @@ func main() {
 		CoroMode:   "stackless",
 	}
 
-	arts, _, err := drv.InspectPackages(context.Background(), cfg, false, ".")
+	arts, _, err := drv.InspectSelectedPackages(context.Background(), cfg, false, map[string]bool{"main": true}, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(-O0): %v", err)
 	}

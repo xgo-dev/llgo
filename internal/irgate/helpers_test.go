@@ -63,7 +63,7 @@ func sharedTestDriver(t *testing.T) *dag.Driver {
 func sharedTestDriverWithBackend(t *testing.T) (*dag.Driver, *llvm.Backend) {
 	t.Helper()
 	sharedDrvOnce.Do(func() {
-		be, err := llvm.New(llvm.Config{})
+		be, err := llvm.New(llvm.Config{CacheDir: e2eSharedCacheDir})
 		if err != nil {
 			sharedDrvErr = err
 			return

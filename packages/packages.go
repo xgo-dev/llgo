@@ -43,6 +43,7 @@ type Config struct {
 	ModFile     string            // Optional -modfile override
 	ModCacheRW  bool              // Optional -modcacherw flag
 	Overlay     map[string][]byte // Virtual files (runtime overlay, IDE/xgo buffers; nil bytes deletes path)
+	CacheDir    string            // Optional disk cache directory for settled GOROOT stdlib scan metadata
 	Tests       bool              // Include internal & external _test packages
 	Mode        LoadMode          // Used by Load(); ignored by LoadGraph()
 }

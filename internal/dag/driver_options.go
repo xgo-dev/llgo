@@ -367,6 +367,10 @@ func (d *Driver) LoadPackageGraph(cfg build.Config, patterns ...string) (*packag
 		return nil, err
 	}
 	effectiveTags := effectiveBuildTagsForConfig(cfg.BuildTags, cfg.GCProfile, spec)
+	cacheDir := strings.TrimSpace(cfg.CacheDir)
+	if cacheDir == "" && d.diskCache != nil {
+		cacheDir = d.diskCache.Dir()
+	}
 	pkgCfg := packages.Config{
 		Dir:         cfg.Dir,
 		Target:      spec,
@@ -376,6 +380,7 @@ func (d *Driver) LoadPackageGraph(cfg build.Config, patterns ...string) (*packag
 		ModFile:     cfg.ModFile,
 		ModCacheRW:  cfg.ModCacheRW,
 		Overlay:     effectiveOverlay,
+		CacheDir:    cacheDir,
 	}
 	return pkgCfg.LoadGraph(patterns...)
 }
@@ -427,6 +432,7 @@ func setupBuildPGOAndCover(
 	goTC *toolchain.GoToolchain,
 	effectiveTags []string,
 	effectiveOverlay map[string][]byte,
+	cacheDir string,
 	graph *packages.Graph,
 	preloaded *packages.Graph,
 ) (*target.Spec, *pgo.Profile, [32]byte, func(), error) {
@@ -436,7 +442,7 @@ func setupBuildPGOAndCover(
 	}
 	boundSpec, unbind := bindBuildPGO(spec, pgoProf)
 	if isBuildCoverEnabled(cfg) && preloaded == nil {
-		if err := instrumentBuildGraphForCover(cfg, boundSpec, goTC, effectiveTags, effectiveOverlay, graph); err != nil {
+		if err := instrumentBuildGraphForCover(cfg, boundSpec, goTC, effectiveTags, effectiveOverlay, cacheDir, graph); err != nil {
 			unbind()
 			return spec, nil, [32]byte{}, func() {}, err
 		}
@@ -499,6 +505,7 @@ func instrumentBuildGraphForCover(
 	goTC *toolchain.GoToolchain,
 	effectiveTags []string,
 	effectiveOverlay map[string][]byte,
+	cacheDir string,
 	graph *packages.Graph,
 ) error {
 	if !isBuildCoverEnabled(cfg) || graph == nil {
@@ -520,6 +527,7 @@ func instrumentBuildGraphForCover(
 			ModFile:     cfg.ModFile,
 			ModCacheRW:  cfg.ModCacheRW,
 			Overlay:     effectiveOverlay,
+			CacheDir:    cacheDir,
 			Mode:        packages.NeedName,
 		}
 		loaded, err := pkgCfg.Load(cfg.CoverPkg...)
@@ -600,6 +608,7 @@ func instrumentBuildGraphForCover(
 			ModFile:     cfg.ModFile,
 			ModCacheRW:  cfg.ModCacheRW,
 			Overlay:     effectiveOverlay,
+			CacheDir:    cacheDir,
 		}
 		atomicGraph, err := pkgCfg.LoadGraph("sync/atomic")
 		if err != nil {

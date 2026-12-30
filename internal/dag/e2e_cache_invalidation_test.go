@@ -44,8 +44,8 @@ func TestRegression_L4LinkCacheExternalStaticArchive(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("POSIX static archive test runs on darwin/linux")
 	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	spec, _ := requireNativeToolchain(t)
+	drv, be := sharedTestDriverWithBackend(t)
 	modDir := t.TempDir()
 	libDir := t.TempDir()
 	archivePath := filepath.Join(libDir, "libextver.a")
@@ -171,11 +171,11 @@ func main() {
 // the pre-assembled Plan9Asm cache (StageDurations.Plan9Asm == 0).
 func TestE2E_Plan9Asm_NativeRunAndCache(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
+	spec, _ := requireNativeToolchain(t)
 	if spec.GOARCH != "arm64" && spec.GOARCH != "amd64" {
 		t.Skipf("plan9asm native test requires arm64 or amd64 host, got %s", spec.GOARCH)
 	}
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/asmdemo\n\ngo 1.24\n")

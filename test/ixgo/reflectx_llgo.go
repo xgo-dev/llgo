@@ -247,7 +247,8 @@ func collectPromotedDynamicFieldMethods(outerT reflect.Type, fieldIdx int, field
 		return nil
 	}
 	var out []builtMethod
-	outerPtrT := reflect.PointerTo(outerT)
+	ot := rtypePtr(outerT)
+	directIface := (ot.kind&abiKindDirectIface) != 0 || (ot.tflag&abiTFlagDirectIface) != 0
 	for i := 0; i < embT.NumMethod(); i++ {
 		em := embT.Method(i)
 		if existing[em.Name] {
@@ -261,7 +262,7 @@ func collectPromotedDynamicFieldMethods(outerT reflect.Type, fieldIdx int, field
 		spec := MethodSpec{
 			Name:    mName,
 			Type:    mSig,
-			Pointer: true,
+			Pointer: forPtr,
 			Func: func(args []reflect.Value) []reflect.Value {
 				recv := args[0]
 				if recv.Kind() == reflect.Pointer {
@@ -283,8 +284,7 @@ func collectPromotedDynamicFieldMethods(outerT reflect.Type, fieldIdx int, field
 				return mv.Call(args[1:])
 			},
 		}
-		clo := makeMethodClosure(outerT, true, false, spec)
-		_ = outerPtrT
+		clo := makeMethodClosure(outerT, forPtr, directIface, spec)
 		off := dyncall.AddDynamicMethodOff(clo)
 		out = append(out, builtMethod{
 			name:     mName,
@@ -344,7 +344,10 @@ func NamedOf(pkgPath, name string, underlying reflect.Type, methods []MethodSpec
 		}
 		mtyp := rtypePtr(m.Type)
 		if !m.Pointer {
-			cloVal := makeMethodClosure(namedT, false, directIface, m)
+			cloVal := m.RawIfn
+			if cloVal == nil {
+				cloVal = makeMethodClosure(namedT, false, directIface, m)
+			}
 			offVal := dyncall.AddDynamicMethodOff(cloVal)
 			valBuilt = append(valBuilt, builtMethod{
 				name:     m.Name,
@@ -355,16 +358,27 @@ func NamedOf(pkgPath, name string, underlying reflect.Type, methods []MethodSpec
 				tfnOff:   offVal,
 			})
 			// Promoted value-receiver method on *T: pointer receiver dereferences *T.
+			ptrFunc := func(args []reflect.Value) []reflect.Value {
+				inner := make([]reflect.Value, len(args))
+				inner[0] = args[0].Elem()
+				copy(inner[1:], args[1:])
+				return m.Func(inner)
+			}
+			if m.Func == nil && m.RawIfn != nil {
+				rawFn := reflect.ValueOf(m.RawIfn)
+				rawRecvT := rawFn.Type().In(0)
+				ptrFunc = func(args []reflect.Value) []reflect.Value {
+					inner := make([]reflect.Value, len(args))
+					inner[0] = reflect.NewAt(rawRecvT, args[0].UnsafePointer()).Elem()
+					copy(inner[1:], args[1:])
+					return rawFn.Call(inner)
+				}
+			}
 			cloPtr := makeMethodClosure(namedT, true, false, MethodSpec{
 				Name:    m.Name,
 				Type:    m.Type,
 				Pointer: true,
-				Func: func(args []reflect.Value) []reflect.Value {
-					inner := make([]reflect.Value, len(args))
-					inner[0] = args[0].Elem()
-					copy(inner[1:], args[1:])
-					return m.Func(inner)
-				},
+				Func:    ptrFunc,
 			})
 			offPtr := dyncall.AddDynamicMethodOff(cloPtr)
 			ptrBuilt = append(ptrBuilt, builtMethod{
@@ -376,7 +390,10 @@ func NamedOf(pkgPath, name string, underlying reflect.Type, methods []MethodSpec
 				tfnOff:   offPtr,
 			})
 		} else {
-			cloPtr := makeMethodClosure(namedT, true, false, m)
+			cloPtr := m.RawIfn
+			if cloPtr == nil {
+				cloPtr = makeMethodClosure(namedT, true, false, m)
+			}
 			offPtr := dyncall.AddDynamicMethodOff(cloPtr)
 			ptrBuilt = append(ptrBuilt, builtMethod{
 				name:     m.Name,

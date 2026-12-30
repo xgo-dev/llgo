@@ -326,43 +326,47 @@ func TestE2E_WasmIxgoWasmCheck(t *testing.T) {
 
 	testModDir := filepath.Join(resolvedRepoRoot, "test")
 
-	t.Run("wasip1_wasmtime", func(t *testing.T) {
-		t.Parallel()
-		outPath := filepath.Join(t.TempDir(), "wasmcheck_wasi.wasm")
-		llgoBuild(t, buildOpts{
-			Dir:      testModDir,
-			Output:   outPath,
-			Opt:      "-O2",
-			Env:      []string{"GOOS=wasip1", "GOARCH=wasm"},
-			Patterns: []string{"./ixgo/wasmcheck"},
-		})
+	for _, opt := range []string{"-O0", "-O2"} {
+		opt := opt
+		t.Run("wasip1_wasmtime_"+strings.TrimPrefix(opt, "-"), func(t *testing.T) {
+			t.Parallel()
+			outPath := filepath.Join(t.TempDir(), "wasmcheck_wasi_"+strings.TrimPrefix(opt, "-")+".wasm")
+			llgoBuild(t, buildOpts{
+				Dir:      testModDir,
+				Output:   outPath,
+				Opt:      opt,
+				Env:      []string{"GOOS=wasip1", "GOARCH=wasm"},
+				Patterns: []string{"./ixgo/wasmcheck"},
+			})
 
-		wasmtime, err := exec.LookPath("wasmtime")
-		if err != nil {
-			t.Skip("wasmtime unavailable; wasip1/wasm wasmcheck build passed")
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, wasmtime,
-			"--env", "IXGO_WASMCHECK_ENV=wasi-ixgo",
-			outPath, "-mode=wasi", "argA", "argB",
-		)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("wasmtime ixgo wasmcheck failed: %v\nstdout=%q\nstderr=%q", err, stdout.String(), stderr.String())
-		}
-		combined := stdout.String() + "\n" + stderr.String()
-		for _, want := range []string{
-			"IXGO_WASM_CLI mode=wasi env=wasi-ixgo argc=4 args=[argA argB]",
-			"IXGO_WASM_ALL_OK",
-		} {
-			if !strings.Contains(combined, want) {
-				t.Fatalf("wasmtime ixgo wasmcheck missing %q in output:\n%s", want, combined)
+			wasmtime, err := exec.LookPath("wasmtime")
+			if err != nil {
+				t.Skip("wasmtime unavailable; wasip1/wasm wasmcheck build passed")
 			}
-		}
-	})
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, wasmtime,
+				"--env", "IXGO_WASMCHECK_ENV=wasi-ixgo",
+				outPath, "-mode=wasi", "argA", "argB",
+			)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("wasmtime ixgo wasmcheck (%s) failed: %v\nstdout=%q\nstderr=%q", opt, err, stdout.String(), stderr.String())
+			}
+			combined := stdout.String() + "\n" + stderr.String()
+			for _, want := range []string{
+				"IXGO_WASM_CLI mode=wasi env=wasi-ixgo argc=4 args=[argA argB]",
+				"direct-iface: embedded *P promoted value interface ok",
+				"IXGO_WASM_ALL_OK",
+			} {
+				if !strings.Contains(combined, want) {
+					t.Fatalf("wasmtime ixgo wasmcheck (%s) missing %q in output:\n%s", opt, want, combined)
+				}
+			}
+		})
+	}
 
 	t.Run("js_wasm_node", func(t *testing.T) {
 		t.Parallel()
@@ -393,6 +397,7 @@ func TestE2E_WasmIxgoWasmCheck(t *testing.T) {
 		combined := stdout.String() + "\n" + stderr.String()
 		for _, want := range []string{
 			"IXGO_WASM_CLI mode=js env=js-ixgo argc=4 args=[argX argY]",
+			"direct-iface: embedded *P promoted value interface ok",
 			"IXGO_WASM_ALL_OK",
 		} {
 			if !strings.Contains(combined, want) {

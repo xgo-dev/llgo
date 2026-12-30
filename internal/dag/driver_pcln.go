@@ -186,8 +186,25 @@ func linkAndFinalizeArtifact(
 	linkCacheable bool,
 	pclnRefs []ArtifactRef,
 ) (relinked bool, artifactSize int64, err error) {
+	return linkAndFinalizeArtifactWithStat(ctx, diskCache, nil, nil, spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs)
+}
+
+func linkAndFinalizeArtifactWithStat(
+	ctx context.Context,
+	diskCache *DiskCache,
+	statIndex *StatIndex,
+	diskWriter *asyncDiskWriter,
+	spec *target.Spec,
+	cfg build.Config,
+	nativeTC *toolchain.NativeToolchain,
+	linkCfg linker.Config,
+	linkPlan *linker.Plan,
+	linkKey [32]byte,
+	linkCacheable bool,
+	pclnRefs []ArtifactRef,
+) (relinked bool, artifactSize int64, err error) {
 	if spec != nil && spec.IsWasm() {
-		return linkAndFinalizeWasmArtifact(ctx, diskCache, spec, cfg, linkCfg, linkPlan, linkKey, linkCacheable)
+		return linkAndFinalizeWasmArtifact(ctx, diskCache, statIndex, spec, cfg, linkCfg, linkPlan, linkKey, linkCacheable)
 	}
 	outPath := linkCfg.Output
 	sidecarPath := externalSidecarPath(spec, outPath)
@@ -209,16 +226,18 @@ func linkAndFinalizeArtifact(
 				}
 			}
 			if sideOK {
-				if !fileMatchesDigest(outPath, ref.Digest, ref.Size) {
+				if !fileMatchesDigestWithStat(statIndex, outPath, ref.Digest, ref.Size) {
 					if err := PublishFromFile(outPath, ref.Path, 0o755); err != nil {
 						return false, 0, fmt.Errorf("dag: restore cached link artifact %q: %w", outPath, err)
 					}
+					statIndex.Invalidate(outPath)
 				}
 				if isExternal {
-					if !fileMatchesDigest(sidecarPath, sideRef.Digest, sideRef.Size) {
+					if !fileMatchesDigestWithStat(statIndex, sidecarPath, sideRef.Digest, sideRef.Size) {
 						if err := PublishFromFile(sidecarPath, sideRef.Path, 0o644); err != nil {
 							return false, 0, fmt.Errorf("dag: restore cached sidecar %q: %w", sidecarPath, err)
 						}
+						statIndex.Invalidate(sidecarPath)
 					}
 				} else {
 					_ = os.Remove(sidecarPath)
@@ -237,12 +256,14 @@ func linkAndFinalizeArtifact(
 		if lerr != nil {
 			return false, 0, lerr
 		}
+		statIndex.Invalidate(outPath)
 		_ = os.Remove(sidecarPath)
-		if linkCacheable {
-			if f, oerr := os.Open(outPath); oerr == nil {
-				_, _ = diskCache.Put(linkKey, f)
-				_ = f.Close()
-			}
+		if linkCacheable && diskCache != nil {
+			digest := linkRes.OutputDigest
+			size := linkRes.OutputSize
+			diskWriter.Go(func() {
+				_, _ = diskCache.PutFileWithDigest(linkKey, digest, outPath, size)
+			})
 		}
 		return true, linkRes.OutputSize, nil
 	}
@@ -256,6 +277,7 @@ func linkAndFinalizeArtifact(
 	if lerr != nil {
 		return false, 0, lerr
 	}
+	statIndex.Invalidate(outPath)
 
 	ptrSize := int(spec.PtrSize())
 	if ptrSize != 2 && ptrSize != 4 && ptrSize != 8 {
@@ -272,6 +294,7 @@ func linkAndFinalizeArtifact(
 	if err := objpcln.WriteExternalPCLN(sidecarPath, sidecarData); err != nil {
 		return false, 0, fmt.Errorf("dag: write external pclntab %q: %w", sidecarPath, err)
 	}
+	statIndex.Invalidate(sidecarPath)
 	if linkCacheable {
 		_, _ = diskCache.PutBytes(pclnLinkSidecarKey(linkKey), sidecarData)
 		if f, oerr := os.Open(outPath); oerr == nil {
@@ -397,6 +420,18 @@ func stripELFAll(ctx context.Context, tools *toolchain.NativeToolchain, path str
 		return nil
 	}
 	return fmt.Errorf("dag: cannot strip ELF executable %s: neither llvm-strip nor strip found on PATH", path)
+}
+
+func fileMatchesDigestWithStat(statIndex *StatIndex, path string, wantDigest [32]byte, wantSize int64) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != wantSize {
+		return false
+	}
+	if statIndex != nil {
+		got, _, derr := statIndex.Digest(path)
+		return derr == nil && got == wantDigest
+	}
+	return fileMatchesDigest(path, wantDigest, wantSize)
 }
 
 func fileMatchesDigest(path string, wantDigest [32]byte, wantSize int64) bool {
