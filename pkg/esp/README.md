@@ -27,6 +27,8 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 - **Bare-metal MMIO, reliability & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/fs` (copy-on-write flash filesystem on a data partition, all targets), `pkg/esp/wdt` (TIMG0 MWDT0 hardware watchdog, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
   `pkg/esp/uart`, `pkg/esp/spi`, `pkg/esp/i2s`, `pkg/esp/adc`, `pkg/esp/temp`,
   `pkg/esp/touch`, `pkg/esp/ledc`, `pkg/esp/pcnt`, `pkg/esp/rmt`,
+  `pkg/esp/usbhost` (DWC2 USB OTG host: enumeration, control/bulk/interrupt
+  transfers, HID boot keyboard; S3 & S31),
   `pkg/esp/sleep` (PMU deep/light sleep + timer/GPIO wakeup, S31), `pkg/esp/bmperf`.
 - **Shared error base**: `pkg/esp/esperr` (Go-idiomatic `errors.Is` / `errors.As`
   sentinels preserving raw ESP/lwIP codes).
@@ -99,3 +101,4 @@ pkg/esp/<name>/
 - `_demo/esp-periph-s31`: ESP32-S31 LEDC PWM + PCNT pulse counter + RMT TX/RX loopback smoke test
 - `_demo/esp-sleep-s31`: ESP32-S31 PMU light sleep + deep sleep timer/GPIO wakeup loop
 - `_demo/esp-fs-s31`: ESP32-S31 flash filesystem persistence across resets (write, large file, rename/remove, remount verify)
+- `_demo/esp-usbhost-s3`: ESP32-S3 USB OTG host enumeration + HID keyboard reports
