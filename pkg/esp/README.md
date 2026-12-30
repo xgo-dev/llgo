@@ -54,7 +54,9 @@ and require >= 90% line coverage per file; every other owned C file is listed
 as excluded with a reason in `internal/cwrap/manifest.go`. See
 `pkg/esp/internal/cwrap/README.md` for the harness list, exclusion categories
 and how to add a harness (requires a clang/llvm-profdata/llvm-cov toolchain on
-`PATH`, e.g. Homebrew LLVM; `ESP_SKIP_C_COV=1` skips the C gate).
+`PATH`, e.g. Homebrew LLVM; `ESP_SKIP_C_COV=1` skips the C gate, and
+`ESP_REQUIRE_C_COV=1` - which check.sh sets for this step - makes a missing
+toolchain fail instead of skip).
 
 The full mode additionally runs `go test -tags esp32s31 ./pkg/esp/...` (the
 chip-tagged host tests; its coverage table is printed for reference because
@@ -62,8 +64,11 @@ some peripheral packages still carry chip-tagged register helpers that only
 the baremetal backends call), type-checks both baremetal profiles
 (`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile), builds a
 few demos across targets through `dev/test_esp_demos.sh` and runs the
-`TestS31InitSmokeGolden` / `TestS3HelloGolden` / `TestS3PeriphGolden` esp-emu
-smokes when `esp-emu` is installed.
+esp-emu smoke when `esp-emu` is installed: the golden demos
+(`TestS31InitSmokeGolden`, `TestC3PeriphGolden`, `TestS3HelloGolden`,
+`TestS3PeriphGolden`) plus the early-panic and stack-guard suites. A skipped
+test fails the smoke (nothing should skip once the emulator is found), and
+`ESP_REQUIRE_EMU=1` turns a missing emulator into a failure.
 
 `LLGO_BIN` (or `LLGO_TEST_COMPILER`) names the llgo compiler for the demo
 builds; when unset one is built from the tree into `${TMPDIR:-/tmp}/llgo-esp-check`.

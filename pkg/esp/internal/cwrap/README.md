@@ -15,12 +15,15 @@ prebuilt archives are not owned code and are not measured.
 `pkg/esp/check.sh` runs
 
 ```
-ESP_SKIP_C_COV=0 go test -count=1 -v ./pkg/esp/internal/cwrap/ \
+ESP_SKIP_C_COV=0 ESP_REQUIRE_C_COV=1 go test -count=1 -v ./pkg/esp/internal/cwrap/ \
     -run '^(TestCScope|TestCCoverage)$'
 ```
 
 in both quick and full mode. `ESP_SKIP_C_COV=1` (exported for the package test
-sweeps so the harnesses run once) makes the tests skip.
+sweeps so the harnesses run once) makes the tests skip. `ESP_REQUIRE_C_COV=1`
+turns a missing clang/llvm-profdata/llvm-cov toolchain into a failure instead
+of a skip, so a CI machine without LLVM cannot report a green run that never
+measured anything.
 
 `TestCScope` scans `pkg/esp` for owned C files (`*/_wrap/*.c`, `*/_wrap_s31/*.c`,
 `*/glue/*.c`, `*/espsr/scripts/*.c`, `targets/device/esp/*.c`, skipping the

@@ -47,6 +47,11 @@ func findToolchain(t *testing.T) toolchain {
 			return toolchain{clang: clang, profdata: pd, cov: cv}
 		}
 	}
+	if os.Getenv("ESP_REQUIRE_C_COV") == "1" {
+		// CI sets ESP_REQUIRE_C_COV=1 so a missing LLVM toolchain fails the
+		// gate instead of reporting a green run that never measured anything.
+		t.Fatal("clang/llvm-profdata/llvm-cov not found; ESP_REQUIRE_C_COV=1 requires the C coverage harness")
+	}
 	t.Skip("clang/llvm-profdata/llvm-cov not found; skipping C coverage harness")
 	return toolchain{}
 }

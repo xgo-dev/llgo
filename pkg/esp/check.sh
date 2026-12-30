@@ -23,9 +23,10 @@
 #   - a type-check of both baremetal profiles
 #     (`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile),
 #   - cross-target builds of a few demos through dev/test_esp_demos.sh,
-#   - an esp-emu smoke (TestS31InitSmokeGolden, TestC3PeriphGolden,
-#     TestS3HelloGolden, TestS3PeriphGolden) when
-#     esp-emu is installed.
+#   - an esp-emu smoke (the golden demos plus the early-panic and
+#     stack-guard suites) when esp-emu is installed; a skipped test is
+#     reported and fails the run, and ESP_REQUIRE_EMU=1 turns a missing
+#     emulator into a failure.
 #
 # Usage:
 #   pkg/esp/check.sh            # full check
@@ -45,6 +46,8 @@
 #   ESP_SKIP_C_COV=1        skip the cwrap C coverage tests (set internally
 #                           for the package test sweeps; the dedicated step
 #                           clears it)
+#   ESP_REQUIRE_C_COV=1     fail instead of skip when the clang/llvm-cov
+#                           toolchain is missing (the dedicated step sets it)
 #
 # esp-emu instances cannot run concurrently: do not run the emulator smoke
 # in parallel with another emulator session.
@@ -185,7 +188,7 @@ fi
 
 echo
 echo "== C glue coverage (clang/llvm-cov harnesses, >= 90% per file)"
-if ! ESP_SKIP_C_COV=0 go test -count=1 -v ./pkg/esp/internal/cwrap/ -run '^(TestCScope|TestCCoverage)$'; then
+if ! ESP_SKIP_C_COV=0 ESP_REQUIRE_C_COV=1 go test -count=1 -v ./pkg/esp/internal/cwrap/ -run '^(TestCScope|TestCCoverage)$'; then
 	echo "C COVERAGE FAILED"
 	fail=1
 fi
@@ -268,16 +271,31 @@ if [[ "$quick" != 1 ]]; then
 
 	if [[ "$no_emu" != 1 ]]; then
 		echo
-		echo "== esp-emu smoke (TestS31InitSmokeGolden, TestC3PeriphGolden, TestS3HelloGolden, TestS3PeriphGolden)"
+		echo "== esp-emu smoke (golden + early-panic + stack-guard suites)"
 		emu="${ESP_EMU:-$(command -v esp-emu || true)}"
+		emu_tests='^(TestS31InitSmokeGolden|TestC3PeriphGolden|TestS3HelloGolden|TestS3PeriphGolden|TestEarlyPanicInitBanner|TestEarlyPanicGoroutineDump|TestEarlyPanicFaultReport|TestFiberStackGuardEmu|TestS31FiberStackSafe)$'
 		if [[ -z "$emu" || ! -x "$emu" ]]; then
-			echo "SKIP esp-emu smoke: esp-emu not found (set ESP_EMU)"
-		elif LLGO_EMBED_TESTS=1 LLGO_ROOT="$root" ESP_EMU="$emu" \
-			go test ./cl/ -run '^(TestS31InitSmokeGolden|TestC3PeriphGolden|TestS3HelloGolden|TestS3PeriphGolden)$' -count=1; then
-			echo "PASS esp-emu smoke"
+			echo "SKIP esp-emu smoke: esp-emu not found (set ESP_EMU); 9 emu tests not run"
+			if [[ "${ESP_REQUIRE_EMU:-0}" == 1 ]]; then
+				echo "FAIL esp-emu smoke: ESP_REQUIRE_EMU=1"
+				fail=1
+			fi
 		else
-			echo "FAIL esp-emu smoke"
-			fail=1
+			emu_log="$tmp/emu-smoke.log"
+			emu_rc=0
+			LLGO_EMBED_TESTS=1 LLGO_ROOT="$root" ESP_EMU="$emu" \
+				go test -v ./cl/ -run "$emu_tests" -count=1 >"$emu_log" 2>&1 || emu_rc=$?
+			cat "$emu_log"
+			emu_skipped=$(grep -c '^--- SKIP:' "$emu_log" || true)
+			if [[ "$emu_rc" != 0 ]]; then
+				echo "FAIL esp-emu smoke"
+				fail=1
+			elif [[ "$emu_skipped" != 0 ]]; then
+				echo "FAIL esp-emu smoke: $emu_skipped tests skipped (emu is present, nothing should skip)"
+				fail=1
+			else
+				echo "PASS esp-emu smoke"
+			fi
 		fi
 	fi
 fi
