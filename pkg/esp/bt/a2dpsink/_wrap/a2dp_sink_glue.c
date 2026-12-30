@@ -123,6 +123,11 @@ static void sink_data_cb(const uint8_t *buf, uint32_t len)
 
 static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
 {
+    /* Bluedroid offers no way to unregister the profile callback, so gate
+     * residual events after a failed enable or during disable. */
+    if (!s_sink_on) {
+        return;
+    }
     switch (event) {
     case ESP_A2D_PROF_STATE_EVT:
         ctrl_push(30, (int32_t)param->a2d_prof_stat.init_state, 0, 0, NULL);

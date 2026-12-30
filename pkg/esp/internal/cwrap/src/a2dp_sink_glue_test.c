@@ -150,6 +150,9 @@ static void test_enable_failure_and_events(void)
     assert(init_calls == 1 && data_reg_calls == 2);
     assert(data_cb == NULL);
     assert(s_data_cb_registered == 0);
+    /* Residual profile callback from the failed enable is ignored. */
+    make_event(ESP_A2D_PROF_STATE_EVT);
+    assert(ctrl_calls == 0);
 
     reset_fakes();
     assert(llgo_a2dpsink_enable() == ESP_OK);
@@ -265,6 +268,9 @@ static void test_connect_and_disable_quiesce(void)
     uint8_t data[4] = {1, 2, 3, 4};
     sink_data_cb(data, sizeof data);
     assert(s_pcm_head == before);
+    int calls = ctrl_calls;
+    make_event(ESP_A2D_PROF_STATE_EVT);
+    assert(ctrl_calls == calls);
 }
 
 int main(void)
