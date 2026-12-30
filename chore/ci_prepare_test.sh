@@ -395,7 +395,25 @@ assert len(goroot_inc) == 4, f"compat-goroot must have 4 shards, got {len(goroot
 assert {e["profile"] for e in goroot_inc} == {"compile-errorcheck-nonrun", "run-shard"}
 run_shards = sorted((e["shard"], e["shards"]) for e in goroot_inc if e["profile"] == "run-shard")
 assert run_shards == [(1, 3), (2, 3), (3, 3)], f"unexpected compat-goroot run shards: {run_shards}"
-print("PASS [compat.yml matrices]: compat-std=4, compat-goroot=4, windows-std=3")
+assert compat_jobs["compat-goroot"]["if"] == "needs.prepare.outputs.suite == 'goroot'", (
+    f"compat-goroot must be shielded on default all runs and enabled on suite=goroot, got {compat_jobs['compat-goroot'].get('if')!r}"
+)
+win_goroot_job = compat_jobs["windows-goroot-e2e"]
+assert win_goroot_job["if"] == "needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'windows' || needs.prepare.outputs.suite == 'goroot'", (
+    f"windows-goroot-e2e.if must cover all, windows, and goroot suites, got {win_goroot_job.get('if')!r}"
+)
+win_goroot_step = next(s for s in win_goroot_job["steps"] if "ci_compat_goroot.sh" in str(s.get("run", "")))
+assert (win_goroot_step.get("env") or {}).get("SUITE") == "${{ needs.prepare.outputs.suite }}", (
+    "windows-goroot-e2e must pass SUITE env to gate ci_compat_goroot.sh"
+)
+win_goroot_run = str(win_goroot_step.get("run", ""))
+assert 'if [[ "${SUITE:-}" != "goroot" ]]; then' in win_goroot_run, (
+    "windows-goroot-e2e must run ci_compat_extras.sh when SUITE != goroot"
+)
+assert 'if [[ "${SUITE:-}" == "goroot" ]]; then' in win_goroot_run, (
+    "windows-goroot-e2e must gate ci_compat_goroot.sh behind SUITE == goroot"
+)
+print("PASS [compat.yml matrices & goroot shielding]: compat-std=4, compat-goroot=4 (suite=goroot only), windows-std=3, windows-goroot-e2e gated")
 
 # Verify blocking promotions (no continue-on-error on self-host or embedded-wasm WASI smoke).
 assert not compat_jobs["self-host"].get("continue-on-error"), "self-host must be blocking (no continue-on-error)"
