@@ -97,13 +97,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Keep saved dev caches slim (each commit changes compiler digest).
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
-
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
 
           PKGS=()
           while IFS= read -r line; do
@@ -171,7 +168,8 @@ jobs:
           go test -json -race -buildvcs=false -count=1 -timeout 20m -skip '^TestE2E_' "${RACE_PKGS[@]}" \
             > "$TMP_DIR/race.json" 2>&1 || RC_RACE=$?
 
-          # Pass 2: heavy overlay IR audits + full-compiler TestE2E_* in parallel without -race.
+          # Pass 2: run overlay IR audits first, then bounded-parallel full-compiler
+          # TestE2E_* without -race so cold-cache builds do not OOM self-hosted sandboxes.
           PASS2_PAR=4
           if command -v nproc >/dev/null 2>&1 && [[ "$(nproc)" -ge 8 ]]; then
             PASS2_PAR=8
@@ -179,19 +177,12 @@ jobs:
           RC_OVERLAY=0
           RC_E2E=0
           go test -json -buildvcs=false -count=1 -parallel "$PASS2_PAR" -timeout 20m ./internal/runtime/overlay \
-            > "$TMP_DIR/overlay.json" 2>&1 &
-          PID_OVERLAY=$!
+            > "$TMP_DIR/overlay.json" 2>&1 || RC_OVERLAY=$?
           if [[ "${#E2E_PKGS[@]}" -gt 0 ]]; then
-            go test -json -buildvcs=false -count=1 -parallel 4 -timeout 20m -run '^TestE2E_' "${E2E_PKGS[@]}" \
-              > "$TMP_DIR/e2e.json" 2>&1 &
-            PID_E2E=$!
+            go test -json -buildvcs=false -count=1 -p 2 -parallel 4 -timeout 20m -run '^TestE2E_' "${E2E_PKGS[@]}" \
+              > "$TMP_DIR/e2e.json" 2>&1 || RC_E2E=$?
           else
             : > "$TMP_DIR/e2e.json"
-            PID_E2E=""
-          fi
-          wait "$PID_OVERLAY" || RC_OVERLAY=$?
-          if [[ -n "$PID_E2E" ]]; then
-            wait "$PID_E2E" || RC_E2E=$?
           fi
 
           # Print package summaries + failure diagnostics and enforce zero-skip formal verification.
@@ -313,6 +304,9 @@ jobs:
           wait "$PID_B2" || RC_B2=$?
           wait "$PID_B3" || RC_B3=$?
           [[ "$RC_B1" -eq 0 && "$RC_B2" -eq 0 && "$RC_B3" -eq 0 ]]
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   linux-gate:
     name: Curated Gate (Linux)
@@ -346,12 +340,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
-
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
 
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
@@ -378,6 +370,9 @@ jobs:
             [[ "$OUT" == "llgo-ci-ok" ]]
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   macos:
     name: Packages (macOS arm64)
@@ -411,9 +406,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
 
           PKGS=()
           while IFS= read -r line; do
@@ -424,9 +420,6 @@ jobs:
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # run all packages cleanly on host-native darwin/arm64.
           go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
-
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
 
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
@@ -455,6 +448,9 @@ jobs:
             [[ "$RUN_OUT" == "llgo-macos-ok" ]]
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   windows:
     name: Packages (Windows amd64)
@@ -507,13 +503,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          CACHE_CLEAN="${LLGO_CACHE:-}"
-          if [[ -n "$CACHE_CLEAN" ]] && command -v cygpath >/dev/null 2>&1; then
-            CACHE_CLEAN="$(cygpath -u "$CACHE_CLEAN")"
-          fi
-          if [[ "$EVENT_NAME" == "push" && -n "$CACHE_CLEAN" && -d "$CACHE_CLEAN" ]]; then
-            find "$CACHE_CLEAN" -mindepth 1 -delete
-          fi
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
 
           PKGS=()
           while IFS= read -r line; do
@@ -522,9 +515,6 @@ jobs:
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
 
           go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
-
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
 
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
           "$TMP_DIR/llgo.exe" version
@@ -718,6 +708,9 @@ jobs:
             fi
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$LLGO_CACHE" --mode windows --stage fast
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   windows-gate:
     name: Curated Gate (Windows amd64)
@@ -760,20 +753,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          CACHE_CLEAN="${LLGO_CACHE:-}"
-          if [[ -n "$CACHE_CLEAN" ]] && command -v cygpath >/dev/null 2>&1; then
-            CACHE_CLEAN="$(cygpath -u "$CACHE_CLEAN")"
-          fi
-          if [[ "$EVENT_NAME" == "push" && -n "$CACHE_CLEAN" && -d "$CACHE_CLEAN" ]]; then
-            find "$CACHE_CLEAN" -mindepth 1 -delete
-          fi
-
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
 
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
           "$TMP_DIR/llgo.exe" version
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo.exe" --cache-dir "$LLGO_CACHE" --mode windows --stage curated
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   lean4-proofs:
     name: Formal verification (Lean 4 core-lib proofs)

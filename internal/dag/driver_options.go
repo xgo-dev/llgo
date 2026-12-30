@@ -258,6 +258,17 @@ func (d *Driver) effectiveDiskCacheForConfig(cfg build.Config) (*DiskCache, erro
 	})
 }
 
+func (d *Driver) usesDriverMemCache(cfg build.Config, diskCache *DiskCache) bool {
+	return !cfg.ForceRebuild && (diskCache == nil || diskCache == d.diskCache)
+}
+
+func (d *Driver) doObjFlight(diskCache *DiskCache, key [32]byte, fn func() (ArtifactRef, error)) (ArtifactRef, error) {
+	if diskCache != nil && diskCache != d.diskCache {
+		key = deriveDiskKey(diskCache.Dir(), key)
+	}
+	return d.objFlight.Do(key, fn)
+}
+
 func effectiveUserOverlay(cfg build.Config) (map[string][]byte, error) {
 	if strings.TrimSpace(cfg.OverlayFile) == "" {
 		return cfg.Overlay, nil
