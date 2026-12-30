@@ -52,7 +52,7 @@ void llgo_sleep_s3_regi2c_write_mask(uint8_t block, uint8_t host_id, uint8_t reg
 static void s3_bbpll_init(void)
 {
     S3_REG32(S3_ANA_CONFIG) &= ~(1u << 17); /* enable the BBPLL analog i2c link */
-    S3_REG32(S3_RTCCNTL_OPTIONS0) &= ~((1u << 10) | (1u << 8) | (1u << 9));
+    S3_REG32(S3_RTCCNTL_OPTIONS0) &= ~((1u << 10) | (1u << 8) | (1u << 6));
     S3_REG32(S3_CPU_PER_CONF) |= (1u << 2); /* PLL_FREQ_SEL: 480 MHz */
 
     S3_REG32(S3_ANA_CONF0) &= ~(1u << 2); /* calibration start */
@@ -95,5 +95,10 @@ void llgo_sleep_s3_clk_up(void)
     }
     S3_REG32(S3_CPU_PER_CONF) = s_saved_cpu_per_conf;
     S3_REG32(S3_SYSCLK_CONF) = s_saved_sysclk_conf;
+    /* The S3 flash clock source follows the CPU clock source. A flash
+     * literal fetch issued immediately after switching back to PLL hangs,
+     * so let the switch settle before the ROM tick call loads its
+     * literals. */
+    for (volatile int i = 0; i < 200; i++) { }
     s3_update_ticks(s_saved_mhz);
 }

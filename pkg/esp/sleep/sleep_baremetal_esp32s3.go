@@ -28,12 +28,13 @@
 //     state machine, rtc_sleep_init with the default deep-sleep flags).
 //   - LightSleep with the RTC timer, GPIO 0..21, UART0/UART1, WiFi and
 //     Bluetooth triggers. rtc_sleep_init is called with the default
-//     light-sleep flags (RTC_SLEEP_PD_XTAL | PD_INT_8M, plus PD_RTC_PERIPH
-//     when no GPIO wakeup is armed): the crystal and RC 8M are powered down
-//     by the RTC_CNTL state machine and the HP domains stay on, so no CPU
-//     context save is needed. The CPU is moved to the crystal clock and the
-//     BBPLL is powered down before the sleep, then both are restored on
-//     wake (IDF rtc_clk_cpu_freq_set_xtal_for_sleep / set_config).
+//     light-sleep flags (RTC_SLEEP_PD_XTAL | PD_INT_8M; RTC_PERIPH stays
+//     powered because IDF enables ESP_SLEEP_RTC_BUS_ISO_WORKAROUND on the
+//     S3): the crystal and RC 8M are powered down by the RTC_CNTL state
+//     machine and the HP domains stay on, so no CPU context save is
+//     needed. The CPU is moved to the crystal clock and the BBPLL is
+//     powered down before the sleep, then both are restored on wake (IDF
+//     rtc_clk_cpu_freq_set_xtal_for_sleep / set_config).
 //   - WakeCause / ResetCause / Ticks / SlowClockHz / Retention (the 8 KiB
 //     RTC slow memory at 0x50000000).
 //   - Touch, LP core and USB wakeups are refused with errUnsupported: the
@@ -336,31 +337,25 @@ func s3SleepInitDeep() {
 
 // s3SleepInitLight writes the light-sleep power configuration IDF's
 // rtc_sleep_init programs for the S3 default light-sleep flag set
-// (RTC_SLEEP_PD_XTAL | PD_INT_8M, plus PD_RTC_PERIPH when the request arms
-// no RTC-domain source such as GPIO):
+// (RTC_SLEEP_PD_XTAL | PD_INT_8M, with RTC_PERIPH kept on by the
+// ESP_SLEEP_RTC_BUS_ISO_WORKAROUND default):
 //
 //	xtal_fpu = 0 -> XTL_FORCE_PU and XTAL_GLOBAL_FORCE_NOGATING clear;
 //	int_8m_pd_en = 1 -> CK8M_FORCE_PU clear;
 //	dbg_atten_slp = 5 (LIGHTSLEEP_DEFAULT), dig_dbias_slp = 5 (DBIAS_SLP),
 //	rtc_dbias_slp = 23 (1V10); bias_sleep / pd_cur keep their defaults (1)
 //	in the sleep and monitor views.
-//
-// keepRtcPeriph keeps the RTC peripheral domain powered (GPIO wakeup is
-// served from it); otherwise the domain is powered down like IDF does for
-// a timer-only light sleep.
-func s3SleepInitLight(keepRtcPeriph bool) {
+func s3SleepInitLight() {
 	// modem_pd_en = cpu_pd_en = dig_peri_pd_en = 0: no HP domain is powered
 	// down, the digital wrapper stays on for a light sleep.
 	mmio.Clear32(slS3RtcCntlBase+slS3DigPwcOff,
 		slS3WifiPdEn|slS3CpuTopPdEn|slS3DgPeriPdEn|slS3DgWrapPdEn)
 
-	if keepRtcPeriph {
-		mmio.Clear32(slS3RtcCntlBase+slS3PwcOff, slS3PwcPdEn)
-	} else {
-		mmio.Clear32(slS3RtcCntlBase+slS3PwcOff,
-			slS3PwcForceNoIso|slS3PwcForceIso|slS3PwcForcePu)
-		mmio.Set32(slS3RtcCntlBase+slS3PwcOff, slS3PwcPdEn)
-	}
+	// rtc_peri_pd_en stays 0: IDF enables ESP_SLEEP_RTC_BUS_ISO_WORKAROUND
+	// on the S3, which drops RTC_SLEEP_PD_RTC_PERIPH from every light
+	// sleep; powering the domain down leaves the RTC state machine unable
+	// to wake the HP domain.
+	mmio.Clear32(slS3RtcCntlBase+slS3PwcOff, slS3PwcPdEn)
 
 	// Sleep-view LDO trims: rtc 1.10 V, dig 0.6 V.
 	s3Regi2cWriteMask(slS3I2cDigReg, slS3DigRegHostID, slS3DigRegRtcDregSleep, 4, 0, slS3DbiasLight1V10)
@@ -520,14 +515,14 @@ func hwEnter(req sleepReq) int32 {
 		return errSleepRejected
 	}
 
-	// GPIO wakeup is served from the RTC peripheral domain, which then
-	// stays powered; every other light-sleep source powers it down.
-	s3SleepInitLight(req.wakeMask&uint32(CauseGPIO) != 0)
-	s3SleepLowInitLight(hwSlowClockHz())
 	// The crystal and RC 8M are powered down during the sleep, so the CPU
 	// runs from the crystal (40 MHz) and the BBPLL is off; restore both
 	// after the state machine returns, even when the sleep was rejected.
+	// The clock switch comes first: IDF's rtc_clk_cpu_freq_set_xtal_for_sleep
+	// runs before rtc_sleep_init.
 	sleepS3ClkDown()
+	s3SleepInitLight()
+	s3SleepLowInitLight(hwSlowClockHz())
 	// Light sleep rejects an already asserted wakeup source instead of
 	// losing it (IDF passes wakeup_triggers & RTC_SLEEP_REJECT_MASK).
 	code := s3SleepStart(wakeupOpt, wakeupOpt&slS3RejectOptMsk)

@@ -43,7 +43,82 @@ static inline void esp_usb_sj_flush(void) {
  * Bound the wait so a hostless port degrades to dropped output. */
 #define USB_SJ_FLUSH_SPIN 200000
 
+/* ---- UART0 console fallback setup ----------------------------------------
+ *
+ * The ROM leaves UART0 on its own 40 MHz XTAL-derived configuration; after
+ * esp_s3_clk_init moves the APB clock to 80 MHz the old divider no longer
+ * gives the right baud, and the pads are not routed through the GPIO
+ * matrix. The first fallback write programs UART0 the way the S3 uart
+ * backend does (pkg/esp/uart/uart_regs_esp32s3.go): bus clock on, reset
+ * pulse, memory forced on, APB clock source, 115200 8N1 on GPIO43 (U0TXD)
+ * / GPIO44 (U0RXD).
+ */
+#define ESP_UART0_BASE 0x60000000u
+#define ESP_UART0_CLKDIV (ESP_UART0_BASE + 0x14u)
+#define ESP_UART0_CONF0 (ESP_UART0_BASE + 0x20u)
+#define ESP_UART0_MEM_CONF (ESP_UART0_BASE + 0x60u)
+#define ESP_UART0_CLK_CONF (ESP_UART0_BASE + 0x78u)
+#define ESP_SYSTEM_BASE 0x600C0000u
+#define ESP_SYSTEM_PERIP_CLK_EN0 (ESP_SYSTEM_BASE + 0x18u)
+#define ESP_SYSTEM_PERIP_RST_EN0 (ESP_SYSTEM_BASE + 0x20u)
+#define ESP_GPIO_BASE 0x60004000u
+#define ESP_IO_MUX_BASE 0x60009000u
+
+static void esp_uart0_init(void) {
+  volatile uint32_t *uart_clk_conf = (volatile uint32_t *)ESP_UART0_CLK_CONF;
+  volatile uint32_t *uart_conf0 = (volatile uint32_t *)ESP_UART0_CONF0;
+  volatile uint32_t *uart_mem_conf = (volatile uint32_t *)ESP_UART0_MEM_CONF;
+  volatile uint32_t *uart_clkdiv = (volatile uint32_t *)ESP_UART0_CLKDIV;
+  volatile uint32_t *sys_clk_en0 = (volatile uint32_t *)ESP_SYSTEM_PERIP_CLK_EN0;
+  volatile uint32_t *sys_rst_en0 = (volatile uint32_t *)ESP_SYSTEM_PERIP_RST_EN0;
+
+  /* Bus clock on (SYSTEM_UART_CLK_EN bit 2) and a reset pulse with the
+   * rst_core workaround. */
+  *sys_clk_en0 |= 1u << 2;
+  *sys_rst_en0 &= ~(1u << 2);
+  *uart_clk_conf |= 1u << 23;
+  *sys_rst_en0 |= 1u << 2;
+  *sys_rst_en0 &= ~(1u << 2);
+  *uart_clk_conf &= ~(1u << 23);
+
+  /* The UART memory is power-gated by default on the S3. */
+  *uart_mem_conf &= ~(1u << 27); /* mem_force_pd */
+  *uart_mem_conf |= 1u << 28;    /* mem_force_pu */
+
+  /* APB (80 MHz) source, pre-divider 1, 115200 post-divider:
+   * (80e6 << 4) / 115200 = 11111 -> clkdiv 694, frag 7. */
+  uint32_t conf = *uart_clk_conf;
+  conf &= ~((0xFFu << 12) | (0x3u << 20));
+  conf |= 1u << 20; /* sclk_sel = APB */
+  *uart_clk_conf = conf;
+  uint32_t clkdiv = (80u * 1000000u << 4) / 115200u;
+  *uart_clkdiv = (clkdiv >> 4) | ((clkdiv & 0xFu) << 20);
+
+  /* 8N1, no parity or flow control, then reset both FIFOs. */
+  uint32_t c0 = *uart_conf0;
+  c0 &= ~((0x3u << 2) | (0x3u << 4) | 0x3u);
+  c0 |= (3u << 2) | (1u << 4);
+  *uart_conf0 = c0;
+  *uart_conf0 |= (1u << 17) | (1u << 18);
+  *uart_conf0 &= ~((1u << 17) | (1u << 18));
+
+  /* GPIO43 = U0TXD, GPIO44 = U0RXD through the GPIO matrix (IO_MUX GPIO
+   * function = 1, input enable; UART0 signal index 12). */
+  volatile uint32_t *mux43 = (volatile uint32_t *)(ESP_IO_MUX_BASE + 0x04u + 43u * 4u);
+  volatile uint32_t *mux44 = (volatile uint32_t *)(ESP_IO_MUX_BASE + 0x04u + 44u * 4u);
+  *mux43 = (*mux43 & ~(0x7u << 12)) | (1u << 12) | (1u << 9);
+  *mux44 = (*mux44 & ~(0x7u << 12)) | (1u << 12) | (1u << 9) | (1u << 8);
+  *(volatile uint32_t *)(ESP_GPIO_BASE + 0x554u + 43u * 4u) = 12u;
+  *(volatile uint32_t *)(ESP_GPIO_BASE + 0x154u + 12u * 4u) = 44u | (1u << 7);
+  *(volatile uint32_t *)(ESP_GPIO_BASE + 0x30u) = 1u << (43u - 32u);
+}
+
 static void esp_uart0_push(const uint8_t *buf, size_t len) {
+  static int inited;
+  if (!inited) {
+    esp_uart0_init();
+    inited = 1;
+  }
   for (size_t i = 0; i < len; i++) {
     /* A UART0 that is not clocked (for instance after a light sleep
      * dropped the HP domain's clock) never drains the TX FIFO; bound the
@@ -61,8 +136,11 @@ static void esp_uart0_push(const uint8_t *buf, size_t len) {
 static void esp_usb_push(const uint8_t *buf, size_t len) {
   static int on_uart0;
   static int uart0_pending;
+  /* Mirror every write to UART0 as well, so a board whose native USB port
+   * is not connected (or whose host never opens the USB-SJ port) still has
+   * a console on the UART0 pins. */
+  esp_uart0_push(buf, len);
   if (on_uart0) {
-    esp_uart0_push(buf, len);
     return;
   }
   size_t off = 0;
@@ -79,8 +157,8 @@ static void esp_usb_push(const uint8_t *buf, size_t len) {
         /* Two consecutive timeouts prove there is no USB host; a lone early
          * timeout may just be the enumeration race after a port-open reset. */
         if (uart0_pending) {
+          /* Already mirrored to UART0 at the top of this call. */
           on_uart0 = 1;
-          esp_uart0_push(buf + off, len - off);
           uart0_pending = 0;
           return;
         }
@@ -190,5 +268,9 @@ void esp_s3_clk_init(void) {
   ESP_REG32(0x600C0010u) = (ESP_REG32(0x600C0010u) & ~3u) | 2u;
   ESP_REG32(0x600C0060u) &= ~0x3FFu;
   ESP_REG32(0x600C0060u) = (ESP_REG32(0x600C0060u) & ~0xC00u) | (1u << 10);
+  /* Let the PLL switch settle: a flash literal fetch right after the
+   * switch hangs (the S3 flash clock follows the CPU clock source). */
+  for (volatile int i = 0; i < 200; i++) {
+  }
   s3_rom_update_cpu_freq(240);
 }

@@ -260,8 +260,8 @@ const (
 )
 
 // Light-sleep configuration values (rtc_sleep.c rtc_sleep_init with the
-// default S3 light-sleep flag set: RTC_SLEEP_PD_XTAL | PD_INT_8M, plus
-// PD_RTC_PERIPH unless GPIO wakeup keeps the RTC peripherals on):
+// default S3 light-sleep flag set: RTC_SLEEP_PD_XTAL | PD_INT_8M, with
+// RTC_PERIPH kept on by the ESP_SLEEP_RTC_BUS_ISO_WORKAROUND default):
 //
 //	RTC_SLEEP_PD_XTAL and PD_INT_8M set -> rtc_regulator_fpu = 1,
 //	    dbg_atten_slp = RTC_CNTL_DBG_ATTEN_LIGHTSLEEP_DEFAULT (5),
