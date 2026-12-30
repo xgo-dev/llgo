@@ -184,7 +184,10 @@ func install(rangeMinC, rangeMaxC, allowPD int32) int32 {
 	if !bmSetRange(tsensAttributes[bmIdx].regVal) {
 		return erFail // the bridge never went idle
 	}
-	bmDeltaT = parseDeltaT(mmio.Read32(efuseBase+efuseRdSysPart1D4) & efuseTempCalMsk)
+	// The S31 eFuse map has no temperature trim field, so IDF's S31
+	// temperature_sensor_ll_load_calib_param compiles to `return 0`
+	// (temperature_sensor_ll.h:267-277): the reading carries no trim.
+	bmDeltaT = 0
 	bmHasDeltaT = true
 	// LP domain clock gate + reset pulse (the bus-clock shape the adc
 	// backend uses for its block).

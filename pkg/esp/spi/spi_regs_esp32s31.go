@@ -39,7 +39,7 @@ const (
 
 	// CLOCK fields (spi_reg.h SPI_CLOCK_REG; spi_struct.h
 	// spi_clock_reg_t). clkcnt_l [5:0], clkcnt_h [11:6], clkcnt_n [17:12],
-	// clkdiv_pre [21:18], clk_edge_sel bit 22, clk_equ_sysclk bit 31.
+	// clkdiv_pre [21:18], clk_edge_sel bit 30, clk_equ_sysclk bit 31.
 	// SPI_LL_MAX_PRE_DIV_NUM = SPI_CLKDIV_PRE+1 = 16 (spi_ll.h:49).
 	spiClkCntLShift          = 0
 	spiClkCntHShift          = 6
@@ -52,10 +52,10 @@ const (
 
 	// USER fields (spi_reg.h SPI_USER_REG; spi_struct.h spi_user_reg_t).
 	spiUserDoutdin     uint32 = 1 << 0  // full duplex: MISO sampled while MOSI clocks
-	spiUserCsHold      uint32 = 1 << 5  // hold CS after the transaction
-	spiUserCsSetup     uint32 = 1 << 6  // setup CS before the first clock
+	spiUserCsHold      uint32 = 1 << 6  // hold CS after the transaction
+	spiUserCsSetup     uint32 = 1 << 7  // setup CS before the first clock
 	spiUserCkOutEdge   uint32 = 1 << 9  // CPHA 1 when set (mode 1/2)
-	spiUserSio         uint32 = 1 << 15 // three-wire SIO mode
+	spiUserSio         uint32 = 1 << 17 // three-wire SIO mode
 	spiUserMisoHighpar uint32 = 1 << 24
 	spiUserMosiHighpar uint32 = 1 << 25
 	spiUserMosi        uint32 = 1 << 27
@@ -69,8 +69,8 @@ const (
 	// MISC fields (spi_struct.h spi_misc_reg_t).
 	spiMiscCsAllDis     uint32 = 0x3F // cs0_dis .. cs5_dis
 	spiMiscCkDis        uint32 = 1 << 6
-	spiMiscCkIdleEdge   uint32 = 1 << 30 // CPOL 1 when set (mode 2/3)
-	spiMiscCsKeepActive uint32 = 1 << 31 // keep CS asserted after the transaction
+	spiMiscCkIdleEdge   uint32 = 1 << 29 // CPOL 1 when set (mode 2/3)
+	spiMiscCsKeepActive uint32 = 1 << 30 // keep CS asserted after the transaction
 
 	// DMA_CONF fields (spi_struct.h spi_dma_conf_reg_t). The CPU-FIFO path
 	// keeps both DMA enables clear; the two reset bits pulse the CPU-side

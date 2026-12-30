@@ -7,7 +7,9 @@
 //	register/soc/reg_base.h:96,111,92,87    EFUSE 0x20715000, TSENS 0x20818000, LP_PERICLKRST 0x20710000, PMU 0x20704000
 //	register/soc/lp_peri_clkrst_reg.h:264-267 + struct:236-252  TSENS_CTRL +0x30: clk_en b30, rst_en b31
 //	register/soc/tsens_reg.h / tsens_struct.h  the TSENS block (offsets and fields below)
-//	register/soc/efuse_reg.h:1474 + struct  RD_SYS_PART1_DATA4 +0x78, temp_calibration [9:0]
+//	esp_hal_ana_conv/esp32s31/include/hal/temperature_sensor_ll.h:267-277  no trim: the load_calib_param body is
+//	                                      behind #ifdef EFUSE_TEMPERATURE_SENSOR, which esp32s31 does not
+//	                                      define (esp_efuse_table.csv has no such field), so IDF returns 0
 //	include/modem/reg_base.h:20-25      MODEM_LPCON 0x2010F000, I2C_ANA_MST 0x2010F800
 //	include/modem/modem_lpcon_reg.h:140-151  CLK_CONF +0x18, CLK_I2C_MST_EN b2
 //	include/modem/i2c_ana_mst_reg.h:190  REGI2C_PERIF_BIT_MASK BIT(9) - the PERIF slave's CONF bit
@@ -34,7 +36,7 @@ const (
 	tsensOutMsk     uint32 = 0xFF << 0
 	tsensReady      uint32 = 1 << 8
 	tsensSampleEn   uint32 = 1 << 9
-	tsensClkDivMsk  uint32 = 0x7F << 14
+	tsensClkDivMsk  uint32 = 0xFF << 14
 	tsensClkDivSh   uint   = 14
 	tsensPowerUp    uint32 = 1 << 22
 	tsensPowerUpFrc uint32 = 1 << 23
@@ -52,15 +54,6 @@ const (
 	lpClkrstTsensOff uintptr = 0x30
 	lpTsensClkEn     uint32  = 1 << 30
 	lpTsensRstEn     uint32  = 1 << 31
-
-	// The eFuse calibration word (reg_base.h:96, efuse_reg.h:1474,
-	// tsens rd_sys_part1_data4): temp_calibration [9:0], 10-bit
-	// signed-magnitude - BIT(9) is the sign (temperature_sensor_ll_load_
-	// calib_param:267-272).
-	efuseBase         uintptr = 0x20715000
-	efuseRdSysPart1D4 uintptr = 0x78
-	efuseTempCalMsk   uint32  = 0x3FF
-	efuseTempCalSign  uint32  = 1 << 9
 
 	// The conversion factors (temperature_sensor_ll.h:40-45) and the
 	// attribute table (temperature_sensor_periph.c:9-16): offset,
@@ -173,13 +166,4 @@ func sortRangeOrder() [5]int {
 		}
 	}
 	return idx
-}
-
-// parseDeltaT decodes the eFuse calibration: 10-bit signed-magnitude,
-// BIT(9) the sign (temperature_sensor_ll_load_calib_param:267-272).
-func parseDeltaT(raw uint32) int32 {
-	if raw&efuseTempCalSign != 0 {
-		return -int32(raw &^ efuseTempCalSign)
-	}
-	return int32(raw)
 }

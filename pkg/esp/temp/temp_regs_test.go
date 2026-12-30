@@ -34,9 +34,6 @@ func TestTempRegisterBase(t *testing.T) {
 	if lpClkrstTsensOff != 0x30 || lpTsensClkEn != 1<<30 || lpTsensRstEn != 1<<31 {
 		t.Fatal("LP TSENS clock gate drifted (lp_peri_clkrst_struct.h:242-249)")
 	}
-	if efuseRdSysPart1D4 != 0x78 || efuseTempCalMsk != 0x3FF || efuseTempCalSign != 1<<9 {
-		t.Fatal("eFuse calibration word drifted (efuse_reg.h:1474)")
-	}
 	// The REGI2C PERIF slave: block 0x69 with CONF bit BIT(9), the range
 	// DAC at register 0x6 bits [3:0].
 	if regi2cPerifBlock != 0x69 || regi2cPerifConfB != 1<<9 {
@@ -61,6 +58,9 @@ func TestTempRegisterBase(t *testing.T) {
 func TestTempFieldBits(t *testing.T) {
 	if tsensOutMsk != 0xFF || tsensSampleEn != 1<<9 || tsensPowerUp != 1<<22 {
 		t.Fatal("TSENS ctrl fields drifted (tsens_struct.h:19-52)")
+	}
+	if tsensClkDivMsk != 0xFF<<14 || tsensClkDivSh != 14 {
+		t.Fatal("TSENS clk_div field drifted (tsens_struct.h: clk_div [21:14])")
 	}
 	if tsensWakeupEn != 1<<30 || tsensThHighMsk != 0xFF<<14 {
 		t.Fatal("wakeup fields drifted (tsens_struct.h wakeup_ctrl)")
@@ -144,28 +144,5 @@ func TestTempChooseRange(t *testing.T) {
 		if got := chooseRange(tc.degree); got != tc.want {
 			t.Fatalf("chooseRange(%d) = %d, want %d", tc.degree, got, tc.want)
 		}
-	}
-}
-
-// TestTempDeltaT pins the eFuse trim decode (10-bit signed-magnitude).
-func TestTempDeltaT(t *testing.T) {
-	if got := parseDeltaT(0); got != 0 {
-		t.Fatalf("parseDeltaT(0) = %d", got)
-	}
-	if got := parseDeltaT(123); got != 123 {
-		t.Fatalf("parseDeltaT(123) = %d", got)
-	}
-	if got := parseDeltaT(1<<9 | 123); got != -123 {
-		t.Fatalf("parseDeltaT(neg 123) = %d, want -123", got)
-	}
-	if got := parseDeltaT(1 << 9); got != 0 {
-		t.Fatalf("parseDeltaT(sign only) = %d, want 0", got)
-	}
-	// Milli conversion shape: celsius 32 with trim -5 (tenths) reads as
-	// 32500 milli-degrees (32 - (-0.5)).
-	degree := int32(32)
-	c10 := degree*10 - int32(-5)
-	if c10*100 != 32500 {
-		t.Fatalf("milli shape = %d, want 32500", c10*100)
 	}
 }
