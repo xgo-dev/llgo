@@ -168,6 +168,12 @@ func GetCompilerRTConfig() compile.LibConfig {
 	}
 }
 
+// GetCompilerRTCompileConfig returns the compiler-rt builtins compile plan.
+// On Xtensa the single/double soft-float helpers stay in the same -Oz archive
+// as the integer builtins: splitting them into a separate -O2 archive improved
+// sqrtd only in the emulator and regressed real S3 hardware cycles (compiler-rt's
+// generic C helpers grow and run slower than libgcc's Xtensa assembly), while
+// keeping divdi3 at -Oz avoids the div64 regression.
 func GetCompilerRTCompileConfig(baseDir, target string) compile.CompileConfig {
 	return compile.CompileConfig{
 		Groups: []compile.CompileGroup{
