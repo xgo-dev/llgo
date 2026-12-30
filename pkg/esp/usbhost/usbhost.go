@@ -67,6 +67,7 @@ const (
 	errInvalidDescriptor = 0x7B09
 	errNoHID             = 0x7B0A
 	errNoDevice          = 0x7B0B
+	errTransferTooLarge  = 0x7B0C
 	errNotSupported      = 0x7F00
 )
 
@@ -85,6 +86,7 @@ var (
 	ErrInvalidDescriptor *esperr.Error
 	ErrNoHID             *esperr.Error
 	ErrNoDevice          *esperr.Error
+	ErrTransferTooLarge  *esperr.Error
 	ErrNotSupported      *esperr.Error
 	// ErrTimeout is the shared esperr timeout sentinel, re-exported so
 	// callers can match timeouts inside this package's namespace.
@@ -103,6 +105,7 @@ func initSentinels() {
 	ErrInvalidDescriptor = esperr.NewSentinel("esp/usbhost: invalid descriptor", errInvalidDescriptor, "")
 	ErrNoHID = esperr.NewSentinel("esp/usbhost: no HID keyboard interface", errNoHID, "")
 	ErrNoDevice = esperr.NewSentinel("esp/usbhost: no device connected", errNoDevice, "")
+	ErrTransferTooLarge = esperr.NewSentinel("esp/usbhost: transfer too large", errTransferTooLarge, "")
 	ErrNotSupported = esperr.NewSentinel("esp/usbhost: not supported on this build", errNotSupported, "")
 	ErrTimeout = esperr.ErrTimeout
 }
@@ -212,6 +215,9 @@ func (h *Host) Enumerate() (*Device, error) {
 func (d *Device) Control(bmRequestType, bRequest uint8, wValue, wIndex uint16, data []byte) (int, error) {
 	if d == nil || d.c == nil {
 		return 0, ErrNotSupported
+	}
+	if len(data) > 0xffff {
+		return 0, ErrTransferTooLarge
 	}
 	var setup [8]byte
 	setup[0] = bmRequestType

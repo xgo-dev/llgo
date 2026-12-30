@@ -56,9 +56,6 @@ func sibling(dir, name string) string {
 	if _, err := os.Stat(p); err == nil {
 		return p
 	}
-	if p, err := exec.LookPath(name); err == nil {
-		return p
-	}
 	return ""
 }
 
@@ -232,6 +229,12 @@ func TestCScope(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join("..", "..", "..", "..", ex.path)); err != nil {
 			t.Errorf("exclusion %s does not exist: %v", ex.path, err)
+		}
+		if prev, ok := excluded[ex.path]; ok {
+			t.Errorf("exclusion %s is duplicated (reasons %q and %q)", ex.path, prev, ex.reason)
+		}
+		if h, ok := tested[ex.path]; ok {
+			t.Errorf("%s is both a target of %s and excluded", ex.path, h)
 		}
 		excluded[ex.path] = ex.reason
 	}

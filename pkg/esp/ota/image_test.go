@@ -422,6 +422,9 @@ func TestFlashSink(t *testing.T) {
 	if _, err := newFlashSink(dev, Partition{Offset: 0x1000, Size: 0}); !errors.Is(err, ErrInvalidPartition) {
 		t.Fatalf("zero size err = %v", err)
 	}
+	if _, err := newFlashSink(dev, Partition{Offset: 0xFFFFF000, Size: 0x2000}); !errors.Is(err, ErrInvalidPartition) {
+		t.Fatalf("overflow range err = %v", err)
+	}
 }
 
 func TestPartitionImageHelpers(t *testing.T) {

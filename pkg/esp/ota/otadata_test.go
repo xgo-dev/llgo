@@ -318,6 +318,9 @@ func TestReadWriteOTAData(t *testing.T) {
 	if _, err := readOTAData(dev, Partition{Offset: 0x100, Size: testOTADataSize}); !errors.Is(err, ErrInvalidPartition) {
 		t.Fatalf("misaligned partition err = %v", err)
 	}
+	if _, err := readOTAData(dev, Partition{Offset: 0xFFFFF000, Size: 0x2000}); !errors.Is(err, ErrInvalidPartition) {
+		t.Fatalf("overflow partition err = %v", err)
+	}
 	writeOTASector(dev, 0, 5, otaImgValid)
 	writeOTASector(dev, 1, 6, otaImgNew)
 	od, err := readOTAData(dev, p)
@@ -349,6 +352,14 @@ func TestReadWriteOTAData(t *testing.T) {
 	badOD = &otaData{part: Partition{Offset: 0x100, Size: testOTADataSize}}
 	if err := badOD.writeEntry(dev, 0, otaSelectEntry{}); !errors.Is(err, ErrInvalidPartition) {
 		t.Fatalf("misaligned writeEntry err = %v", err)
+	}
+	badOD = &otaData{part: Partition{Offset: 0xFFFFF000, Size: 0x2000}}
+	if err := badOD.writeEntry(dev, 0, otaSelectEntry{}); !errors.Is(err, ErrInvalidPartition) {
+		t.Fatalf("overflow writeEntry err = %v", err)
+	}
+	badOD = &otaData{part: Partition{Offset: testOTADataOff, Size: 4096}}
+	if err := badOD.writeEntry(dev, 0, otaSelectEntry{}); !errors.Is(err, ErrInvalidPartition) {
+		t.Fatalf("small writeEntry err = %v", err)
 	}
 
 	dev2 := newMemDev(testFlashSize)

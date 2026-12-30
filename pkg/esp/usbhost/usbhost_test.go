@@ -346,10 +346,10 @@ func TestEnumerateHID(t *testing.T) {
 		t.Fatalf("configs: %+v", dev.Configs)
 	}
 
-	// A second enumeration finds the port already enabled.
+	// A second enumeration resets the bus and re-enumerates from address 0.
 	dev2, err := h.Enumerate()
-	if err != nil || dev2.Address != 1 {
-		t.Fatalf("second Enumerate: %+v %v", dev2, err)
+	if err != nil || dev2.Address != 1 || f.dev.address != 1 || f.dev.configValue != 1 {
+		t.Fatalf("second Enumerate: %+v %v (addr=%d cfg=%d)", dev2, err, f.dev.address, f.dev.configValue)
 	}
 }
 
@@ -602,6 +602,21 @@ func TestBulkAndInterruptTransfer(t *testing.T) {
 		t.Fatalf("hcintError default = %v", err)
 	}
 
+	// Transfers larger than the HCTSIZ fields are rejected, not truncated.
+	f.dev.outData[2] = nil
+	if _, err := dev.Transfer(epOut, make([]byte, 600000), 10*time.Millisecond); !errors.Is(err, ErrTransferTooLarge) {
+		t.Fatalf("oversized bulk OUT err = %v", err)
+	}
+	if f.dev.outData[2] != nil {
+		t.Fatalf("oversized bulk OUT wrote %d bytes", len(f.dev.outData[2]))
+	}
+	if _, err := dev.Transfer(epIn, make([]byte, 600000), 10*time.Millisecond); !errors.Is(err, ErrTransferTooLarge) {
+		t.Fatalf("oversized bulk IN err = %v", err)
+	}
+	if _, err := dev.Control(0x40, 0, 0, 0, make([]byte, 65536)); !errors.Is(err, ErrTransferTooLarge) {
+		t.Fatalf("oversized control OUT err = %v", err)
+	}
+
 	// Unsupported endpoint types and endpoint 0.
 	if _, err := dev.Transfer(EndpointDescriptor{Address: 0x83, Attributes: epTypeIso}, nil, time.Millisecond); !errors.Is(err, ErrNotSupported) {
 		t.Fatalf("isoc err = %v", err)
@@ -765,7 +780,7 @@ func TestHostAPIAndHelpers(t *testing.T) {
 	for _, e := range []error{
 		ErrNoController, ErrNoChannel, ErrStall, ErrTransaction, ErrDataToggle,
 		ErrBabble, ErrBusError, ErrFrameOverrun, ErrInvalidDescriptor, ErrNoHID,
-		ErrNoDevice, ErrNotSupported, ErrTimeout,
+		ErrNoDevice, ErrTransferTooLarge, ErrNotSupported, ErrTimeout,
 	} {
 		if e == nil || e.Error() == "" {
 			t.Fatalf("sentinel not initialised: %v", e)

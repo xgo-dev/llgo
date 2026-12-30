@@ -623,7 +623,7 @@ func parseMeta(buf []byte, sector, secSize, sectors uint32) (*metaRecord, bool) 
 		rec.dir = true
 	case opRename:
 		np, ok := readPath()
-		if !ok || np == path {
+		if !ok || np == path || np == "/" {
 			return nil, false
 		}
 		rec.newPath = np
@@ -656,7 +656,7 @@ func chunkCount(size, cap uint32) uint32 {
 	if size == 0 {
 		return 0
 	}
-	return (size + cap - 1) / cap
+	return uint32((uint64(size) + uint64(cap) - 1) / uint64(cap))
 }
 
 // allocSector returns a free sector and marks it used. The cursor rotates
@@ -798,7 +798,7 @@ func (fs *FS) readDataCheck(sector uint32) (uint32, error) {
 // write, then frees the replaced chunk sectors and cleans stale records.
 // chunks includes unchanged chunks (same sector ids); replaced lists only
 // the old sectors this operation superseded.
-func (fs *FS) commitFile(nd *node, path string, size uint32, chunks []uint32, replaced []uint32) error {
+func (fs *FS) commitFile(nd *node, path string, size uint32, chunks []uint32, replaced []uint32) (committed bool, err error) {
 	rec := &metaRecord{
 		seq:    fs.nextSeq,
 		op:     opSetFile,
@@ -807,7 +807,7 @@ func (fs *FS) commitFile(nd *node, path string, size uint32, chunks []uint32, re
 		chunks: chunks,
 	}
 	if err := fs.writeMeta(rec); err != nil {
-		return err
+		return false, err
 	}
 	nd.path = path
 	nd.dir = false
@@ -819,7 +819,10 @@ func (fs *FS) commitFile(nd *node, path string, size uint32, chunks []uint32, re
 			fs.used[c] = false
 		}
 	}
-	return fs.cleanupMeta()
+	if err := fs.cleanupMeta(); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // releaseChunks frees all chunk sectors of a file node.
@@ -1029,6 +1032,12 @@ func (fs *FS) Remove(path string) error {
 	}
 	if nd.dir && fs.hasChildren(path) {
 		return ErrNotEmpty
+	}
+	// Erase any stale older records while this node still owns its current
+	// record; otherwise erasing the current record could let an old record
+	// resurrect the path on replay.
+	if err := fs.cleanupMeta(); err != nil {
+		return err
 	}
 	if err := fs.eraseSector(nd.meta); err != nil {
 		return esperr.Wrap("esp/fs: remove", err)

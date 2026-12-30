@@ -89,7 +89,7 @@ func (fs *FS) Open(path string, flag int) (*File, error) {
 			return nil, ErrIsDir
 		}
 		if flag&O_TRUNC != 0 && nd.size != 0 {
-			if err := fs.commitFile(nd, nd.path, 0, nil, nd.chunks); err != nil {
+			if _, err := fs.commitFile(nd, nd.path, 0, nil, nd.chunks); err != nil {
 				return nil, err
 			}
 		}
@@ -309,8 +309,11 @@ func (f *File) Write(p []byte) (int, error) {
 		}
 	}
 
-	if err := f.fs.commitFile(nd, nd.path, newSize, newChunks, replaced); err != nil {
-		f.rollbackWrite(allocated)
+	committed, err := f.fs.commitFile(nd, nd.path, newSize, newChunks, replaced)
+	if err != nil {
+		if !committed {
+			f.rollbackWrite(allocated)
+		}
 		return 0, err
 	}
 	f.pos += int64(len(p))

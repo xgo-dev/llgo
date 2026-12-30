@@ -256,6 +256,14 @@ func (f *fakeController) writeHPRT(v uint32) {
 	} else {
 		cur &^= hprtConnSts | hprtEna
 	}
+	if v&hprtReset != 0 {
+		// A bus reset returns the device to address 0 and default state.
+		f.dev.address = 0
+		f.dev.configValue = 0
+		f.dev.inToggle = map[uint8]uint32{}
+		f.dev.outToggle = map[uint8]uint32{}
+		f.ctrl = ctrlState{}
+	}
 	if prev&hprtReset != 0 && cur&hprtReset == 0 && cur&hprtPwr != 0 && f.dev.present && !f.noReset {
 		cur |= hprtEna
 		cur &^= hprtSpdMsk
@@ -299,6 +307,11 @@ func (f *fakeController) startChannel(ch int, hcchar uint32) {
 	f.chActive[ch] = true
 	f.tx[ch] = nil
 	if f.noComplete {
+		return
+	}
+	if cfg.devAddr != f.dev.address {
+		// The device does not answer tokens sent to another address.
+		f.setHCINT(ch, hcintNAK)
 		return
 	}
 	if f.dev.errInj != 0 {

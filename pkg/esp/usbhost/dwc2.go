@@ -650,6 +650,10 @@ func (c *controller) transfer(req *xferReq) (xferResult, error) {
 		}
 	}
 
+	if pktCnt > hctsizPktCntMsk>>hctsizPktCntSh || xferSize > hctsizXferSizeMsk {
+		return xferResult{}, ErrTransferTooLarge
+	}
+
 	tsiz := (xferSize & hctsizXferSizeMsk) |
 		((pktCnt << hctsizPktCntSh) & hctsizPktCntMsk) |
 		((req.pid << hctsizPIDSh) & hctsizPIDMsk)
@@ -778,6 +782,9 @@ func (c *controller) transfer(req *xferReq) (xferResult, error) {
 // controlTransfer runs a control transfer: setup stage, optional data stage
 // and the status stage in the opposite direction.
 func (c *controller) controlTransfer(devAddr uint8, mps uint16, lspd bool, setup [8]byte, data []byte) (int, error) {
+	if len(data) > 0xffff {
+		return 0, ErrTransferTooLarge
+	}
 	dirIn := setup[0]&0x80 != 0
 	wLength := int(setup[6]) | int(setup[7])<<8
 	if wLength > len(data) {
@@ -879,12 +886,9 @@ func (c *controller) enumerate() (*Device, error) {
 	if !st.Connected {
 		return nil, ErrNoDevice
 	}
-	var err error
-	if !st.Enabled {
-		st, err = c.resetPort()
-		if err != nil {
-			return nil, err
-		}
+	st, err := c.resetPort()
+	if err != nil {
+		return nil, err
 	}
 	lspd := st.Speed == SpeedLow
 	mps := uint16(64)

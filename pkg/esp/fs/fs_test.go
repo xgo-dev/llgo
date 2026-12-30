@@ -493,6 +493,16 @@ func TestParseMetaRejectsBadRecords(t *testing.T) {
 		{"empty path", opSetFile, buildPayload(opSetFile, []byte{0, 0})},
 		{"short path len", opSetFile, buildPayload(opSetFile, []byte{2, 0, 'a'})},
 		{"root path", opSetFile, buildPayload(opSetFile, pathPayload("/"))},
+		{"rename to root", opRename, func() []byte {
+			b := append(pathPayload("/a"), pathPayload("/")...)
+			b = append(b, 2) // dir kind
+			return buildPayload(opRename, b)
+		}()},
+		{"file max size zero chunks", opSetFile, func() []byte {
+			b := append(pathPayload("/f"), 0xFF, 0xFF, 0xFF, 0xFF)
+			b = append(b, 0, 0)
+			return buildPayload(opSetFile, b)
+		}()},
 		{"invalid path", opSetFile, buildPayload(opSetFile, pathPayload("rel"))},
 		{"long path", opSetDir, buildPayload(opSetDir, pathPayload("/"+strings.Repeat("a", MaxPathLen)))},
 		{"dir trailing bytes", opSetDir, buildPayload(opSetDir, append(pathPayload("/d"), 0))},

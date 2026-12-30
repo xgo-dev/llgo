@@ -406,7 +406,8 @@ func newFlashSink(dev Device, p Partition) (*flashSink, error) {
 		return nil, ErrInvalidArg
 	}
 	sec := dev.SectorSize()
-	if sec == 0 || p.Size == 0 || p.Offset%sec != 0 || p.Size%sec != 0 {
+	if sec == 0 || p.Size == 0 || p.Offset%sec != 0 || p.Size%sec != 0 ||
+		uint64(p.Offset)+uint64(p.Size) > 1<<32 {
 		return nil, esperr.Wrap("esp/ota: partition layout", ErrInvalidPartition)
 	}
 	return &flashSink{dev: dev, part: p, sector: sec}, nil

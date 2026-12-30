@@ -234,6 +234,22 @@ func TestFileOperations(t *testing.T) {
 	}
 	big.Close()
 
+	// A seek near 4 GiB must not wrap the uint32 chunk count into a short
+	// list and index out of range.
+	huge, err := fs.Open("/huge", O_WRONLY|O_CREATE)
+	if err != nil {
+		t.Fatalf("Open huge: %v", err)
+	}
+	for _, off := range []int64{0xFFFFFFF0, 0xFFFFFFFE} {
+		if _, err := huge.Seek(off, SeekStart); err != nil {
+			t.Fatalf("Seek(%#x): %v", off, err)
+		}
+		if _, err := huge.Write([]byte("x")); !errors.Is(err, ErrTooLarge) {
+			t.Errorf("Write at %#x = %v, want ErrTooLarge", off, err)
+		}
+	}
+	huge.Close()
+
 	// Removing a file invalidates open handles.
 	rm, err := fs.Open("/a.txt", O_RDWR)
 	if err != nil {
@@ -1197,6 +1213,16 @@ func TestWriteErrorInjection(t *testing.T) {
 		if string(got) != "abc" && len(got) != 2*cap {
 			t.Fatalf("skip=%d: unexpected recovered content len=%d", skip, len(got))
 		}
+		if len(got) == 2*cap {
+			// The metadata write committed and a later cleanup failed. The
+			// live chunks must stay reserved in this mounted FS so later
+			// allocations cannot overwrite them.
+			for _, c := range fs.nodes["/f"].chunks {
+				if !fs.used[c] {
+					t.Fatalf("skip=%d: cleanup failure freed live chunk %d", skip, c)
+				}
+			}
+		}
 		// A subsequent write must succeed and persist.
 		wf, err := rm.Open("/f", O_WRONLY)
 		if err != nil {
@@ -1212,6 +1238,61 @@ func TestWriteErrorInjection(t *testing.T) {
 			t.Fatalf("skip=%d: write after recovery = %q, %v", skip, got, gerr)
 		}
 	}
+}
+
+func TestRemoveAfterCleanupFailure(t *testing.T) {
+	const sectors = 24
+	cap := int(testSec - dataHeaderSize)
+	base := newMemDev(sectors*testSec, testSec)
+	if err := Format(base, 0, sectors*testSec); err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+	fs0, err := Mount(base, 0, sectors*testSec)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	mustWriteFile(t, fs0, "/f", []byte("abc"))
+	base = base.clone()
+
+	// Find the device call that fails cleanup after the metadata write
+	// committed, leaving stale older records on flash.
+	for skip := 0; skip < 200; skip++ {
+		d := base.clone()
+		fs, err := Mount(d, 0, sectors*testSec)
+		if err != nil {
+			t.Fatalf("Mount: %v", err)
+		}
+		d.failAt = d.calls + skip
+		f, err := fs.Open("/f", O_WRONLY)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		_, werr := f.Write(pattern(2*cap, 7))
+		f.Close()
+		d.failAt = -1
+		if werr == nil {
+			break
+		}
+		// Probe a clone so the remount's cleanup does not erase the stale
+		// records left by the failed cleanup in d.
+		probe := d.clone()
+		rm := remount(t, probe, sectors)
+		got, gerr := readAllPath(rm, "/f")
+		if gerr != nil || len(got) != 2*cap {
+			continue
+		}
+		// Remove must clear the stale records before erasing the current
+		// one, so the deleted path cannot come back on replay.
+		if err := fs.Remove("/f"); err != nil {
+			t.Fatalf("skip=%d: Remove: %v", skip, err)
+		}
+		rm2 := remount(t, d, sectors)
+		if _, gerr := readAllPath(rm2, "/f"); !errors.Is(gerr, ErrNotExist) {
+			t.Fatalf("skip=%d: /f after Remove = %v, want ErrNotExist", skip, gerr)
+		}
+		return
+	}
+	t.Fatal("no cleanup-failure point found")
 }
 
 func TestWearSpreadAndOffsetPartition(t *testing.T) {

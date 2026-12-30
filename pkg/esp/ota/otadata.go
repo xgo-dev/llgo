@@ -270,7 +270,8 @@ func readOTAData(dev Device, p Partition) (*otaData, error) {
 		return nil, ErrInvalidArg
 	}
 	sec := dev.SectorSize()
-	if sec == 0 || p.Size < 2*sec || p.Offset%sec != 0 {
+	if sec == 0 || p.Size < 2*sec || p.Offset%sec != 0 ||
+		uint64(p.Offset)+uint64(p.Size) > 1<<32 {
 		return nil, esperr.Wrap("esp/ota: otadata layout", ErrInvalidPartition)
 	}
 	od := &otaData{part: p}
@@ -286,7 +287,8 @@ func readOTAData(dev Device, p Partition) (*otaData, error) {
 
 func (od *otaData) writeEntry(dev Device, idx int, e otaSelectEntry) error {
 	sec := dev.SectorSize()
-	if sec == 0 || idx < 0 || idx > 1 || od.part.Offset%sec != 0 {
+	if sec == 0 || idx < 0 || idx > 1 || od.part.Offset%sec != 0 ||
+		od.part.Size < 2*sec || uint64(od.part.Offset)+uint64(od.part.Size) > 1<<32 {
 		return esperr.Wrap("esp/ota: otadata layout", ErrInvalidPartition)
 	}
 	sectorIdx := od.part.Offset/sec + uint32(idx)
