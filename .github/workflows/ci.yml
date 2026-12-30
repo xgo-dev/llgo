@@ -158,16 +158,19 @@ jobs:
               fh.write("\n".join(sorted(set(formal_list))) + "\n")
           PYEOF
 
-          # Order heaviest non-E2E packages first (LPT) so Pass 1 has minimal tail latency.
+          # Order heaviest non-E2E packages first (LPT from measured Linux -race timings)
+          # so Pass 1 has minimal tail latency under bounded concurrency.
           python3 - "${PKGS[@]}" > "$TMP_DIR/race_pkgs.txt" <<'PYEOF'
           import sys
           pkgs = [p for p in sys.argv[1:] if p != "github.com/xgo-dev/llgo/internal/runtime/overlay"]
           priority = [
-              "github.com/xgo-dev/llgo/internal/irgate",
-              "github.com/xgo-dev/llgo/internal/coro",
-              "github.com/xgo-dev/llgo/internal/runtime/gc",
               "github.com/xgo-dev/llgo/internal/dag",
+              "github.com/xgo-dev/llgo/cmd/llgo",
+              "github.com/xgo-dev/llgo/internal/irgate",
+              "github.com/xgo-dev/llgo/internal/audit",
+              "github.com/xgo-dev/llgo/internal/llvmfmv",
               "github.com/xgo-dev/llgo/internal/lower",
+              "github.com/xgo-dev/llgo/internal/lower/liveness",
               "github.com/xgo-dev/llgo/internal/ipa",
           ]
           rank = {p: i for i, p in enumerate(priority)}
@@ -184,20 +187,33 @@ jobs:
             exit 1
           fi
 
-          # Pass 1: -race across all packages (excluding overlay IR audits and TestE2E_*).
-          RC_RACE=0
-          go test -json -race -buildvcs=false -count=1 -timeout 20m -skip '^TestE2E_' "${RACE_PKGS[@]}" \
-            > "$TMP_DIR/race.json" 2>&1 || RC_RACE=$?
+          log_progress() {
+            local label="$1"
+            local cpus=""
+            if command -v nproc >/dev/null 2>&1; then
+              cpus=" nproc=$(nproc)"
+            fi
+            local mem=""
+            if command -v free >/dev/null 2>&1; then
+              mem=" $(free -m | awk 'NR==2 {printf "mem_mb=total:%s,used:%s,avail:%s", $2, $3, $7}')"
+            fi
+            echo "==> [linux $(date -u +%H:%M:%SZ)] ${label}${cpus}${mem}"
+          }
 
-          # Pass 2: overlay IR audits without -race (TestE2E_* runs in parallel job linux-e2e
-          # so peak RSS per self-hosted sandbox stays safely bounded).
-          PASS2_PAR=4
-          if command -v nproc >/dev/null 2>&1 && [[ "$(nproc)" -ge 8 ]]; then
-            PASS2_PAR=8
-          fi
+          # Pass 1: bounded -race across all packages (excluding overlay IR audits and TestE2E_*)
+          # to halve shadow-memory peak RSS on e2b sandboxes without extending the critical path.
+          log_progress "Pass 1 start (-race, ${#RACE_PKGS[@]} pkgs, -p 4 -parallel 4)"
+          RC_RACE=0
+          go test -json -race -buildvcs=false -count=1 -p 4 -parallel 4 -timeout 20m -skip '^TestE2E_' "${RACE_PKGS[@]}" \
+            > "$TMP_DIR/race.json" 2>&1 || RC_RACE=$?
+          log_progress "Pass 1 done (rc=${RC_RACE})"
+
+          # Pass 2: overlay IR audits without -race at bounded -parallel 4 (TestE2E_* runs
+          # in parallel job linux-e2e so peak RSS per self-hosted sandbox stays bounded).
           RC_OVERLAY=0
-          go test -json -buildvcs=false -count=1 -parallel "$PASS2_PAR" -timeout 20m ./internal/runtime/overlay \
+          go test -json -buildvcs=false -count=1 -parallel 4 -timeout 20m ./internal/runtime/overlay \
             > "$TMP_DIR/overlay.json" 2>&1 || RC_OVERLAY=$?
+          log_progress "Pass 2 done (overlay rc=${RC_OVERLAY})"
 
           # Print package summaries + failure diagnostics and enforce zero-skip formal verification.
           python3 - "$TMP_DIR/expected_formal.txt" "$RC_RACE" "$RC_OVERLAY" \
@@ -295,32 +311,30 @@ jobs:
           print(f"PASS: formal verification audit ({len(expected_formal)} TestFormal* functions across {len(formal_pkgs)} packages, 0 skipped)")
           PYEOF
 
-          # Run go vet and cross-platform compile checks in 3 parallel groups (without GOGC=50 throttling).
+          # Pass 3: go vet followed by at most 2 bounded cross-build groups keeping GOMEMLIMIT=2GiB
+          # so cold GOCACHE rebuilds stay safely within e2b sandbox memory bounds.
+          log_progress "Pass 3 start (go vet + 2 bounded cross-build groups)"
+          GOGC=100 go vet -p 4 ./...
           (
-            unset GOMEMLIMIT GOGC
-            go vet ./... &&
-            GOOS=linux GOARCH=amd64 go build ./... &&
-            GOOS=linux GOARCH=386 go build ./...
+            export GOGC=100
+            GOOS=linux GOARCH=amd64 go build -p 4 ./... &&
+            GOOS=linux GOARCH=386 go build -p 4 ./... &&
+            GOOS=darwin GOARCH=arm64 go build -p 4 ./...
           ) &
           PID_B1=$!
           (
-            unset GOMEMLIMIT GOGC
-            GOOS=darwin GOARCH=arm64 go build ./... &&
-            GOOS=windows GOARCH=amd64 go build ./...
+            export GOGC=100
+            GOOS=windows GOARCH=amd64 go build -p 4 ./... &&
+            GOOS=js GOARCH=wasm go build -p 4 -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 ./... &&
+            GOOS=wasip1 GOARCH=wasm go test -p 4 -c -o "$TMP_DIR/coro.test" ./internal/coro &&
+            GOOS=wasip1 GOARCH=wasm go test -p 4 -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
           ) &
           PID_B2=$!
-          (
-            unset GOMEMLIMIT GOGC
-            GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 ./... &&
-            GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro &&
-            GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
-          ) &
-          PID_B3=$!
-          RC_B1=0; RC_B2=0; RC_B3=0
+          RC_B1=0; RC_B2=0
           wait "$PID_B1" || RC_B1=$?
           wait "$PID_B2" || RC_B2=$?
-          wait "$PID_B3" || RC_B3=$?
-          [[ "$RC_B1" -eq 0 && "$RC_B2" -eq 0 && "$RC_B3" -eq 0 ]]
+          log_progress "Pass 3 done (b1=${RC_B1}, b2=${RC_B2})"
+          [[ "$RC_B1" -eq 0 && "$RC_B2" -eq 0 ]]
           if [[ "$EVENT_NAME" == "push" ]]; then
             bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
           fi

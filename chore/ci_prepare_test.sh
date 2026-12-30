@@ -847,7 +847,13 @@ assert '"${#ORDERED_PKGS[@]}" -ne "${#PKGS[@]}"' in macos_run, "macos must asser
 assert '"${#PKGS[@]}" -eq 0' in macos_run, "macos must fail closed when zero packages are discovered"
 assert '"${#RACE_PKGS[@]}" -ne $((${#PKGS[@]} - 1))' in linux_run, "linux must assert RACE_PKGS count matches PKGS-1"
 assert '"${#E2E_PKGS[@]}" -eq 0' in linux_e2e_run, "linux-e2e must fail closed when zero E2E packages are discovered"
-print(f"PASS [ci.yml bash 3.2 compatibility & bash -n]: {bash_blocks} bash steps + fail-closed package guards verified")
+# Verify Linux e2b OOM safeguards: bounded Pass 1 (-p 4 -parallel 4), Pass 2 (-parallel 4), and Pass 3 (keep GOMEMLIMIT).
+assert "-race -buildvcs=false -count=1 -p 4 -parallel 4" in linux_run, "linux Pass 1 must bound -race concurrency to -p 4 -parallel 4"
+assert "-parallel 4 -timeout 20m ./internal/runtime/overlay" in linux_run and "PASS2_PAR=8" not in linux_run, (
+    "linux Pass 2 overlay must stay bounded at -parallel 4 on e2b sandboxes"
+)
+assert "unset GOMEMLIMIT" not in linux_run, "linux Pass 3 must keep GOMEMLIMIT bounded on e2b sandboxes"
+print(f"PASS [ci.yml bash 3.2 compatibility & bash -n]: {bash_blocks} bash steps + fail-closed package guards + Linux e2b RSS bounds verified")
 PYEOF
 fi
 
