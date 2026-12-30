@@ -46,6 +46,12 @@ demos=(
 	esp-tls-c3:esp32c3-flash
 	esp-nvs-c3:esp32c3-flash
 	esp-temp-c3:esp32c3-flash
+	esp-hello-s3:esp32s3
+	esp-periph-s3:esp32s3
+	esp-wifi-s3:esp32s3-psram
+	esp-tls-s3:esp32s3-psram
+	esp-ble-s3:esp32s3-psram
+	esp-net-s3:esp32s3-psram
 )
 
 if [[ "${1:-}" == "--list" ]]; then

@@ -14,7 +14,8 @@
 #   - a type-check of both baremetal profiles
 #     (`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile),
 #   - cross-target builds of a few demos through dev/test_esp_demos.sh,
-#   - an esp-emu smoke (TestS31InitSmokeGolden) when esp-emu is installed.
+#   - an esp-emu smoke (TestS31InitSmokeGolden, TestS3HelloGolden) when
+#     esp-emu is installed.
 #
 # Usage:
 #   pkg/esp/check.sh            # full check
@@ -172,7 +173,7 @@ if [[ "$quick" != 1 ]]; then
 
 	echo
 	echo "== esp32s3-tagged host tests (S3-ported peripheral packages; listed, not gated)"
-	s3_pkgs="./pkg/esp/gpio ./pkg/esp/uart ./pkg/esp/i2c ./pkg/esp/spi ./pkg/esp/wdt ./pkg/esp/internal/mmio ./pkg/esp/internal/flash ./pkg/esp/ledc ./pkg/esp/rmt ./pkg/esp/pcnt ./pkg/esp/temp ./pkg/esp/touch ./pkg/esp/i2s ./pkg/esp/internal/gdma ./pkg/esp/nvs ./pkg/esp/adc ./pkg/esp/sleep ./pkg/esp/pm ./pkg/esp/core1 ./pkg/esp/lpcore"
+	s3_pkgs="./pkg/esp/gpio ./pkg/esp/uart ./pkg/esp/i2c ./pkg/esp/spi ./pkg/esp/wdt ./pkg/esp/internal/mmio ./pkg/esp/internal/flash ./pkg/esp/ledc ./pkg/esp/rmt ./pkg/esp/pcnt ./pkg/esp/temp ./pkg/esp/touch ./pkg/esp/i2s ./pkg/esp/internal/gdma ./pkg/esp/nvs ./pkg/esp/adc ./pkg/esp/sleep ./pkg/esp/pm ./pkg/esp/core1 ./pkg/esp/lpcore ./pkg/esp/sntp ./pkg/esp/ws ./pkg/esp/wallclock ./pkg/esp/net ./pkg/esp/wifi ./pkg/esp/tls ./pkg/esp/lwip ./pkg/esp/ble ./pkg/esp/espnow ./pkg/esp/opus ./pkg/esp/wakenet ./pkg/esp/internal/radio ./pkg/esp/internal/nimble ./pkg/esp/internal/mbedtls ./pkg/esp/internal/espsr ./pkg/esp/internal/opus"
 	if ! go vet -tags esp32s3 $s3_pkgs; then
 		echo "VET (esp32s3 tags) FAILED"
 		fail=1
@@ -215,7 +216,7 @@ if [[ "$quick" != 1 ]]; then
 			echo "error: llgo binary is not executable: $llgo_bin" >&2
 			exit 2
 		fi
-		demos="${ESP_CHECK_DEMOS:-esp-baremetal-periph esp-bt-s31 esp-wifi-c3 esp-periph-s31 esp-sleep-s31}"
+		demos="${ESP_CHECK_DEMOS:-esp-baremetal-periph esp-bt-s31 esp-wifi-c3 esp-periph-s31 esp-sleep-s31 esp-hello-s3}"
 		# shellcheck disable=SC2086 # the demo list is whitespace-separated
 		if ! LLGO_TEST_COMPILER="$llgo_bin" bash "$root/dev/test_esp_demos.sh" $demos; then
 			echo "FAIL demo build smoke"
@@ -225,12 +226,12 @@ if [[ "$quick" != 1 ]]; then
 
 	if [[ "$no_emu" != 1 ]]; then
 		echo
-		echo "== esp-emu smoke (TestS31InitSmokeGolden)"
+		echo "== esp-emu smoke (TestS31InitSmokeGolden, TestS3HelloGolden)"
 		emu="${ESP_EMU:-$(command -v esp-emu || true)}"
 		if [[ -z "$emu" || ! -x "$emu" ]]; then
 			echo "SKIP esp-emu smoke: esp-emu not found (set ESP_EMU)"
 		elif LLGO_EMBED_TESTS=1 LLGO_ROOT="$root" ESP_EMU="$emu" \
-			go test ./cl/ -run '^TestS31InitSmokeGolden$' -count=1; then
+			go test ./cl/ -run '^(TestS31InitSmokeGolden|TestS3HelloGolden)$' -count=1; then
 			echo "PASS esp-emu smoke"
 		else
 			echo "FAIL esp-emu smoke"

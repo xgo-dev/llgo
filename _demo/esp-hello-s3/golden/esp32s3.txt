@@ -1,0 +1,5 @@
+esp-hello-s3: runtime smoke, no esp-idf
+worker sum: 96
+recover: boom
+timer fired: true
+esp-hello-s3: done

@@ -921,6 +921,19 @@ func TestTinygogcAllocatorWrapSet(t *testing.T) {
 // 4 MiB flash dump at the target's boot offset.
 func buildESPEmuFlashImage(t *testing.T, tgt espEmuTarget, elfPath, imgPath string) {
 	t.Helper()
+	if tgt.emuArg == "esp32s3" {
+		// The esp32s3 layout places the flash-mapped IROM/DROM sections at
+		// 64 KiB MMU page offsets and patches their page addresses into the
+		// RAM image; the firmware converter builds that image and pads it
+		// to the 4 MiB flash dump the emulator loads.
+		if err := firmware.ConvertFormats("esp32s3", "", map[string]string{
+			"out": elfPath,
+			"img": imgPath,
+		}); err != nil {
+			t.Fatalf("esp32s3 image generation failed: %v", err)
+		}
+		return
+	}
 	entry, segs, _ := parseESPImage(t, elfPath)
 	csum := byte(0xEF)
 	for _, sg := range segs {

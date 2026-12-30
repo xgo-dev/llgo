@@ -8,6 +8,11 @@ llgo build -target esp32c3-flash -obin -o app .
 
 # ESP32-S31 (flash / XIP)
 llgo build -target esp32s31-flash -goroutine-stack-size 6144 -obin -o app .
+
+# ESP32-S3 (raw ROM image at flash offset 0x0)
+llgo build -target esp32s3 -goroutine-stack-size 8192 -obin -o app .
+# ESP32-S3 with the 8 MiB octal PSRAM heap segment
+llgo build -target esp32s3-psram -goroutine-stack-size 8192 -obin -o app .
 ```
 
 | Demo | Target | What It Verifies |
@@ -23,5 +28,11 @@ llgo build -target esp32s31-flash -goroutine-stack-size 6144 -obin -o app .
 | `_demo/esp-baremetal-periph` | ESP32-S31 | Bare-metal MMIO peripheral probes (GPIO, I2C, UART, SPI, I2S, ADC, Temp, Touch) |
 | `_demo/esp-init-smoke` | ESP32-S31 | Package-init scheduling + var-init shape guard (golden-compared PASS lines; hosted mirror in `test/pkginit_test.go`) |
 | `_demo/diagnostics/sram-baseline` | ESP32-S31 | Bare-metal SRAM runtime & GC baseline probe (bring-up diagnostics) |
+| `_demo/esp-hello-s3` | ESP32-S3 | Bare-metal runtime smoke: goroutines, channels, timers, recover, `fmt` (emu golden: `cl.TestS3HelloGolden`) |
+| `_demo/esp-periph-s3` | ESP32-S3 | Bare-metal GPIO / WDT / UART / I2C / SPI register probes |
+| `_demo/esp-wifi-s3` | ESP32-S3 | Bare-metal WiFi STA (setup, scan, connect, DHCP) |
+| `_demo/esp-tls-s3` | ESP32-S3 | Bare-metal Mbed TLS 4.1.1 HTTPS (X.509 CA, SNI/SAN, `net.Conn`) |
+| `_demo/esp-ble-s3` | ESP32-S3 | Bare-metal BLE (NimBLE GAP scan/advertising, GATT) |
+| `_demo/esp-net-s3` | ESP32-S3 | WiFi STA + SNTP -> `pkg/esp/wallclock` + WebSocket echo (`pkg/esp/ws`) |
 
 For demos that connect to a WiFi AP, copy `creds_local.go.example` to `creds_local.go` (gitignored) and set `wifiSSID` / `wifiPassword`.
