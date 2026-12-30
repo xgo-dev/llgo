@@ -198,18 +198,11 @@ func (st *rewriteState) emitLocalPanicTransition(
 			mem = st.fb.Block(blk).AddOp(goir.OpIntrinsic, st.memTID, mem, int64(1)<<d.bit, st.symDisarm, 0).ID()
 		}
 		if d.isClosure {
-			args := make([]ssa.ValueID, 0, 1+len(d.directArgs))
-			args = append(args, st.rw.Lookup(d.cloValID))
-			for _, aid := range d.directArgs {
-				args = append(args, st.rw.Lookup(aid))
-			}
-			_, mCall := st.fb.Block(blk).AddMemOp(goir.OpCallIndirect, mem, 0, 0, 0, d.resTIDs, args...)
-			mem = mCall.ID()
+			capVals := mapArgIDs(st.rw, d.capArgs)
+			dirVals := mapArgIDs(st.rw, d.directArgs)
+			blk, mem = st.spliceDeferToCont(blk, mem, d, capVals, dirVals, st.fn.Value(d.pushID), nil, nil, nil)
 		} else {
-			args := make([]ssa.ValueID, len(d.directArgs))
-			for ai, aid := range d.directArgs {
-				args[ai] = st.rw.Lookup(aid)
-			}
+			args := mapArgIDs(st.rw, d.directArgs)
 			_, nextMem := st.fb.AddCall(blk, mem, st.pkg.InternSymbol(d.sym), d.resTIDs, args...)
 			mem = nextMem
 		}
@@ -395,23 +388,51 @@ func (st *rewriteState) emitRecoveredReturn(blk ssa.BlockID, curMem ssa.ValueID)
 	st.fb.SetBlock(blk, goir.Ret(retVals...))
 }
 
+func mapArgIDs(rw *goir.CFGRewriter, ids []ssa.ValueID) []ssa.ValueID {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]ssa.ValueID, len(ids))
+	for i, id := range ids {
+		out[i] = rw.Lookup(id)
+	}
+	return out
+}
+
 func (st *rewriteState) spliceNilRecoverDefer(entryBlk ssa.BlockID, entryMem ssa.ValueID, runVal goir.Value) ssa.BlockID {
 	rec := &st.plan.pushes[st.plan.recIdx]
-	dbg := newInlDebugCtx(st.fb, rec.callee, runVal)
+	liveNil, constBoolNil := evalRecoverBranchState(rec.callee, true)
+	bCont, outMem := st.spliceDeferToCont(entryBlk, entryMem, rec, st.recCapMapped, st.recDirectMapped, runVal, liveNil, constBoolNil,
+		func(nb ssa.BlockID, _ goir.Value, curMem ssa.ValueID) (ssa.ValueID, ssa.ValueID) {
+			return st.fb.AddConstNil(nb, st.anyTID), curMem
+		})
+	if outMem != ssa.NoValue {
+		st.rw.SetCurMem(outMem)
+	}
+	return bCont
+}
+
+func (st *rewriteState) spliceDeferToCont(
+	entryBlk ssa.BlockID,
+	entryMem ssa.ValueID,
+	di *deferInfo,
+	capVals, directVals []ssa.ValueID,
+	callVal goir.Value,
+	liveMask []bool,
+	constBool []int8,
+	emitRecover func(nb ssa.BlockID, cv goir.Value, curMem ssa.ValueID) (ssa.ValueID, ssa.ValueID),
+) (ssa.BlockID, ssa.ValueID) {
+	dbg := newInlDebugCtx(st.fb, di.callee, callVal)
 	bCont := st.fb.AddBlock()
 	var exitMems []ssa.ValueID
-
-	liveNil, constBoolNil := evalRecoverBranchState(rec.callee, true)
-	st.spliceDeferBodyFiltered(entryBlk, entryMem, rec, dbg, liveNil, constBoolNil, func(nb ssa.BlockID, _ goir.Value, curMem ssa.ValueID) (ssa.ValueID, ssa.ValueID) {
-		return st.fb.AddConstNil(nb, st.anyTID), curMem
-	}, func(nb ssa.BlockID, curMem ssa.ValueID) {
-		exitMems = append(exitMems, curMem)
-		st.fb.SetBlock(nb, goir.Plain(bCont))
-	})
-
+	st.spliceDeferBodyFiltered(entryBlk, entryMem, di, capVals, directVals, dbg, liveMask, constBool, emitRecover,
+		func(nb ssa.BlockID, curMem ssa.ValueID) {
+			exitMems = append(exitMems, curMem)
+			st.fb.SetBlock(nb, goir.Plain(bCont))
+		})
 	if len(exitMems) == 0 {
 		st.fb.SetBlock(bCont, goir.Unreachable())
-		return bCont
+		return bCont, ssa.NoValue
 	}
 	outMem := exitMems[0]
 	if len(exitMems) > 1 {
@@ -426,8 +447,7 @@ func (st *rewriteState) spliceNilRecoverDefer(entryBlk ssa.BlockID, entryMem ssa
 			outMem = st.fb.AddPhi(bCont, st.memTID, exitMems...)
 		}
 	}
-	st.rw.SetCurMem(outMem)
-	return bCont
+	return bCont, outMem
 }
 
 func (st *rewriteState) spliceDeferBody(
@@ -438,13 +458,14 @@ func (st *rewriteState) spliceDeferBody(
 	emitRecover func(nb ssa.BlockID, cv goir.Value, curMem ssa.ValueID) (ssa.ValueID, ssa.ValueID),
 	emitRet func(nb ssa.BlockID, curMem ssa.ValueID),
 ) {
-	st.spliceDeferBodyFiltered(entryBlk, entryMem, rec, dbg, nil, nil, emitRecover, emitRet)
+	st.spliceDeferBodyFiltered(entryBlk, entryMem, rec, st.recCapMapped, st.recDirectMapped, dbg, nil, nil, emitRecover, emitRet)
 }
 
 func (st *rewriteState) spliceDeferBodyFiltered(
 	entryBlk ssa.BlockID,
 	entryMem ssa.ValueID,
 	rec *deferInfo,
+	capVals, directVals []ssa.ValueID,
 	dbg *inlDebugCtx,
 	liveMask []bool,
 	constBool []int8,
@@ -506,7 +527,7 @@ func (st *rewriteState) spliceDeferBodyFiltered(
 					continue
 				}
 				if capIdx, ok := rec.envPlan.loadCap[cid]; ok {
-					srw.MapValue(cid, st.recCapMapped[capIdx])
+					srw.MapValue(cid, capVals[capIdx])
 					continue
 				}
 			}
@@ -515,7 +536,7 @@ func (st *rewriteState) spliceDeferBodyFiltered(
 				srw.MapValue(cid, entryMem)
 				continue
 			case goir.OpParam:
-				srw.MapValue(cid, st.recDirectMapped[int(cv.AuxInt())])
+				srw.MapValue(cid, directVals[int(cv.AuxInt())])
 				continue
 			case goir.OpRecover:
 				rVal, rMem := emitRecover(nb, cv, curMem)

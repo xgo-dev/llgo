@@ -83,7 +83,7 @@ func (ac *analyzeCtx) verifyStaticInnerDefers(
 			!strictlyDominatesPos(dt, d.blk, d.pos, siteBlk, sitePos) {
 			return nil, false
 		}
-		if !ac.isInnerDeferSafe(d) {
+		if !ac.isInnerDeferSafe(fn, d) {
 			return nil, false
 		}
 		inner = append(inner, i)
@@ -115,7 +115,7 @@ func strictlyDominatesPos(dt *ssa.DomTree, b1 ssa.BlockID, pos1 int, b2 ssa.Bloc
 	return dt.Dominates(b1, b2)
 }
 
-func (ac *analyzeCtx) isInnerDeferSafe(d *deferInfo) bool {
+func (ac *analyzeCtx) isInnerDeferSafe(fn goir.Func, d *deferInfo) bool {
 	if d.sym == "" || !d.callee.Valid() || !d.callee.IsDefined() {
 		return false
 	}
@@ -125,7 +125,53 @@ func (ac *analyzeCtx) isInnerDeferSafe(d *deferInfo) bool {
 	if ac.symMayPanic(d.sym) || ac.deferMaySuspend(d) {
 		return false
 	}
-	return !ac.funcInspectsStack(d.callee, make(map[string]bool), 0)
+	if ac.funcInspectsStack(d.callee, make(map[string]bool), 0) {
+		return false
+	}
+	if d.isClosure && !ac.canInlineInnerClosure(fn, d.callee) {
+		return false
+	}
+	return true
+}
+
+func (ac *analyzeCtx) canInlineInnerClosure(caller, d goir.Func) bool {
+	if d.Sym() == caller.Sym() || d.IsNoInline() || d.IsNoSplit() || d.HasUintptrEscapes() {
+		return false
+	}
+	if d.IsNoWriteBarrier() != caller.IsNoWriteBarrier() {
+		return false
+	}
+	if d.HasFeature(goir.FeatHasDefer | goir.FeatHasCoroOp | goir.FeatHasInvalidOp) {
+		return false
+	}
+	maxVals := maxInnerDeferValues
+	if ac.opts.OptimizeSize {
+		maxVals = maxSizeInnerValues
+	}
+	if d.NumValues() > maxVals || d.NumBlocks() > maxInnerDeferBlocks {
+		return false
+	}
+	drpo := d.DomTree().RPO()
+	if len(drpo) == 0 {
+		return false
+	}
+	hasRet := false
+	for _, bid := range drpo {
+		b := d.Block(bid)
+		if b.Kind() == goir.BlockExit {
+			return false
+		}
+		if b.Kind() == goir.BlockRet {
+			hasRet = true
+		}
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpCall && v.SymName() == d.Sym() {
+				return false
+			}
+		}
+	}
+	return hasRet
 }
 
 func (ac *analyzeCtx) canElideRecoverDefer(

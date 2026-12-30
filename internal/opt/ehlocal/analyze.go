@@ -12,6 +12,9 @@ const (
 	maxRecoverDeferValues = 200
 	maxRecoverDeferBlocks = 32
 	maxSizeDeferValues    = 80
+	maxInnerDeferValues   = 60
+	maxInnerDeferBlocks   = 12
+	maxSizeInnerValues    = 24
 	maxPanicHelperValues  = 28
 	maxPanicHelperBlocks  = 4
 	maxSizeHelperValues   = 14
@@ -250,6 +253,19 @@ func (ac *analyzeCtx) analyzeFunc(fn goir.Func) *funcPlan {
 		dropRecClo = canDropSingleUseClosure(fn, rpo, rec.cloID, rec.cloValID, rec.cloMemID, rec.pushID)
 	}
 
+	// Only defers not strictly dominated by d_rec can remain armed after
+	// innerChain and d_rec are disarmed on entry to the recovered return.
+	hasOuterDefers := false
+	for i := range pushes {
+		if i == recIdx {
+			continue
+		}
+		if !strictlyDominatesPos(dt, rec.blk, rec.pos, pushes[i].blk, pushes[i].pos) {
+			hasOuterDefers = true
+			break
+		}
+	}
+
 	return &funcPlan{
 		rpo:             rpo,
 		pushes:          pushes,
@@ -261,7 +277,7 @@ func (ac *analyzeCtx) analyzeFunc(fn goir.Func) *funcPlan {
 		elideRecDefer:   elideRecDefer,
 		elideDeferRun:   elideDeferRun,
 		dropRecClo:      dropRecClo,
-		hasOuterDefers:  len(pushes) > 1,
+		hasOuterDefers:  hasOuterDefers,
 		sites:           sites,
 		siteByBlk:       siteByBlk,
 	}
