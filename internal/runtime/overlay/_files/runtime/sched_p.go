@@ -390,12 +390,14 @@ func rtTryYieldPForWaiter(mp *mState) bool {
 		if prevPanic == nil {
 			mp.activePanic = ehActivePanicPtr()
 		}
+		rtSaveSTWFrame(mp)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 		rtAtomicFence()
 		if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtHasIdleP() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 			osFutexWait(&rtPWaitersSeq, wseq, 250_000)
 		}
 		rtExitIdleM(mp)
+		rtClearSTWFrame(mp)
 		mp.activePanic = prevPanic
 	} else {
 		osYield()
@@ -477,12 +479,14 @@ func rtAcquirePForForeignPin(mp *mState) *pState {
 	if prevPanic == nil {
 		mp.activePanic = ehActivePanicPtr()
 	}
+	rtSaveSTWFrame(mp)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	for {
 		got := rtWaitForIdlePLoop(nil)
 		rtExitIdleM(mp)
 		if got.id < rtNumProcs() {
 			rtAttachP(mp, got)
+			rtClearSTWFrame(mp)
 			mp.activePanic = prevPanic
 			return got
 		}
@@ -515,8 +519,10 @@ func rtEnsurePForGo(mp *mState) {
 	if prevPanic == nil {
 		mp.activePanic = ehActivePanicPtr()
 	}
+	rtSaveSTWFrame(mp)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	rtReacquirePFromSyscall(mp)
+	rtClearSTWFrame(mp)
 	mp.activePanic = prevPanic
 }
 

@@ -202,14 +202,11 @@ func rtIsSchedBoundaryFunc(name string) bool {
 
 func rtIsSTWParkLeadFunc(name string) bool {
 	switch name {
-	case "runtime.rtSaveSTWFrame",
-		"runtime.gcSTWPark",
-		"runtime.gcSTWCheck",
-		"runtime.rtPreemptCheck",
-		"runtime.preemptCheck",
-		"runtime.preemptPoll",
-		"runtime.rtLockedMParkWaitFlag",
-		"runtime.rtLockedMParkPoll":
+	case "runtime.rtSaveSTWFrame", "runtime.gcSTWPark", "runtime.gcSTWCheck",
+		"runtime.rtPreemptCheck", "runtime.preemptCheck", "runtime.preemptPoll",
+		"runtime.rtLockedMParkWaitFlag", "runtime.rtLockedMParkPoll",
+		"runtime.rtLockedMYield", "runtime.rtTryYieldPForWaiter",
+		"runtime.rtEnsurePForGo", "runtime.rtAcquirePForForeignPin":
 		return true
 	}
 	return false
@@ -533,7 +530,7 @@ func rtSnapRecordG(
 	if gp.status == gRunning {
 		if mp := rtFindRunningMForG(gp, self); mp != nil {
 			cSt := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
-			if cSt == mCStateSTWParked && rem > 0 {
+			if (cSt == mCStateSTWParked || ((cSt == mCStateDetachedSTW || cSt == mCStateDetachedBoth) && mp.stwFP != 0)) && rem > 0 {
 				dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
 				var flg *byte
 				if flagsBase != nil {
