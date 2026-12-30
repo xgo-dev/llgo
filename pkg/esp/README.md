@@ -36,7 +36,8 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
   update), `pkg/esp/chipinfo` (chip model/revision, eFuse fields, factory MAC
   and flash JEDEC ID via RDID), `pkg/esp/bmperf`, `pkg/esp/opus`.
 - **Target subsets**: `pkg/esp/pcnt` and `pkg/esp/touch` (S3 & S31; the C3 has
-  no PCNT peripheral and answers `ErrUnsupported`), `pkg/esp/usbhost` (DWC2
+  no PCNT peripheral and answers `ErrUnsupported`), `pkg/esp/dac` (S3 RTC DAC
+  on GPIO17/18 and S31 LP_DAC; the C3 has no DAC), `pkg/esp/usbhost` (DWC2
   USB OTG host: enumeration, control/bulk/interrupt transfers, HID boot
   keyboard; S3 & S31), `pkg/esp/pm`, `pkg/esp/core1`, `pkg/esp/lpcore` and
   `pkg/esp/wakenet` (S3 & S31), `pkg/esp/bt` (Classic BR/EDR + SPP; S31).
@@ -150,6 +151,7 @@ pkg/esp/<name>/
 - `_demo/esp-chipinfo-s3`: ESP32-S3 chip identity from eFuse + flash RDID (model, revision, package, MAC, JEDEC ID)
 - `_demo/esp-wifips-s3`: ESP32-S3 WiFi station modem power-save probe (NONE/MIN_MODEM/MAX_MODEM latency, readback, scan/light-sleep interaction)
 - `_demo/esp-hello-s3`: ESP32-S3 bare-metal runtime smoke (goroutines, channels, prints)
+- `_demo/esp-dac-s3`: ESP32-S3 RTC DAC register readback on GPIO17/18
 - `_demo/esp-periph-s3`: ESP32-S3 register-level GPIO / WDT / UART / I2C / SPI probes (emu golden: `cl.TestS3PeriphGolden`)
 - `_demo/esp-wifi-s3`: ESP32-S3 WiFi STA setup, scan, connect and DHCP
 - `_demo/esp-ble-s3`: ESP32-S3 NimBLE scan, advertising and GATT peripheral

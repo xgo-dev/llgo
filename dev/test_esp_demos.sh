@@ -52,6 +52,7 @@ demos=(
 	esp-temp-c3:esp32c3-flash
 	esp-periph-c3:esp32c3-flash
 	esp-hello-s3:esp32s3
+	esp-dac-s3:esp32s3
 	esp-chipinfo-s3:esp32s3
 	esp-usbhost-s3:esp32s3
 	esp-periph-s3:esp32s3
