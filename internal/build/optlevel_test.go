@@ -42,15 +42,20 @@ func TestEffectiveOptLevelIgnoresLegacyEnv(t *testing.T) {
 func TestApplySizeOptimizationAttributes(t *testing.T) {
 	tests := []struct {
 		level       optlevel.Level
+		target      string
 		wantOptSize bool
 		wantMinSize bool
 	}{
-		{level: optlevel.O2},
-		{level: optlevel.Os, wantOptSize: true},
-		{level: optlevel.Oz, wantOptSize: true, wantMinSize: true},
+		{level: optlevel.O2, target: "x86_64-unknown-linux-gnu"},
+		{level: optlevel.Os, target: "x86_64-unknown-linux-gnu", wantOptSize: true},
+		{level: optlevel.Oz, target: "x86_64-unknown-linux-gnu", wantOptSize: true, wantMinSize: true},
+		// Xtensa drops minsize: the Xtensa backend's register scavenger
+		// aborts on large byval calls under minsize.
+		{level: optlevel.Oz, target: "xtensa", wantOptSize: true},
+		{level: optlevel.Os, target: "xtensa", wantOptSize: true},
 	}
 	for _, tt := range tests {
-		t.Run(tt.level.String(), func(t *testing.T) {
+		t.Run(tt.level.String()+"/"+tt.target, func(t *testing.T) {
 			ctx := llvm.NewContext()
 			defer ctx.Dispose()
 			mod := ctx.NewModule("size-attributes")
@@ -65,7 +70,7 @@ func TestApplySizeOptimizationAttributes(t *testing.T) {
 			builder.Dispose()
 			declared := llvm.AddFunction(mod, "declared", fnType)
 
-			applySizeOptimizationAttributes(mod, tt.level)
+			applySizeOptimizationAttributes(mod, tt.level, tt.target)
 			optSizeKind := llvm.AttributeKindID("optsize")
 			minSizeKind := llvm.AttributeKindID("minsize")
 			if got := !defined.GetEnumFunctionAttribute(optSizeKind).IsNil(); got != tt.wantOptSize {

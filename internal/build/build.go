@@ -3264,7 +3264,7 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 	if ctx.pclnEmbedded != nil {
 		// Retain Go-owned IR, never an LLVM module: native builds release their
 		// backend before linking, and test DAG links run concurrently.
-		applySizeOptimizationAttributes(entryPkg.LPkg.Module(), ctx.buildConf.OptLevel)
+		applySizeOptimizationAttributes(entryPkg.LPkg.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
 		entryIR = entryPkg.LPkg.String()
 	}
 	entryObjFile, err := exportObject(ctx, "entry_main", entryPkg.ExportFile, entryPkg.LPkg)
@@ -4248,7 +4248,7 @@ func lowerMainCExportModule(ctx *context, pkg llssa.Package, exports []cExport) 
 	if ctx.buildConf.Goarch != "wasm" {
 		return true, nil
 	}
-	applySizeOptimizationAttributes(mod, ctx.buildConf.OptLevel)
+	applySizeOptimizationAttributes(mod, ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
 	if _, err := optimizeLLVMModule(ctx, pkg.Path(), mod); err != nil {
 		return true, err
 	}
@@ -4368,7 +4368,7 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 		GCRoots:    ctx.prog.GCRootsEnabled(),
 		Wasm:       ctx.buildConf.Goarch == "wasm",
 	})
-	applySizeOptimizationAttributes(ret.Module(), ctx.buildConf.OptLevel)
+	applySizeOptimizationAttributes(ret.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
 	printCmds := ctx.shouldPrintCommands(verbose)
 	if ctx.mode != ModeGen {
 		if aPkg.AltPkg == nil || llruntime.HasAdditiveAltPkg(pkgPath) {
@@ -4508,7 +4508,7 @@ func printCompletedPackage(conf *Config, pkg *aPackage) {
 
 func exportObject(ctx *context, pkgPath string, exportFile string, pkg llssa.Package) (string, error) {
 	prepareWasmGCGlobals(pkg.Module(), pkg.Prog.GCRootsEnabled(), pkgPath+"/"+filepath.Base(exportFile), ctx.buildConf.goGlobalDCEEnabled())
-	applySizeOptimizationAttributes(pkg.Module(), ctx.buildConf.OptLevel)
+	applySizeOptimizationAttributes(pkg.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
 	applyWASIFeatures(ctx, pkg.Module())
 	applyEmscriptenEHFeature(ctx, pkg.Module())
 	if useInMemoryNativeCodegen(ctx) {
@@ -5419,14 +5419,20 @@ func effectiveOptLevel(conf *Config) optlevel.Level {
 // LLVM preserves in bitcode and consumes during both ordinary and LTO
 // optimization/code generation. LLVM 23 uses the O2 pipeline for both Os and
 // Oz, with these attributes carrying the size policy.
-func applySizeOptimizationAttributes(mod gllvm.Module, level optlevel.Level) {
+//
+// Xtensa carries optsize only: with minsize the Xtensa backend exhausts its
+// register scavenger on functions that make large byval calls
+// ("Incomplete scavenging after 2nd pass", e.g. the 1024-bit
+// crypto/internal/fips140/mlkem pkeDecrypt/pkeEncrypt; upstream
+// llvm/llvm-project#252540). optsize keeps the size policy without the crash.
+func applySizeOptimizationAttributes(mod gllvm.Module, level optlevel.Level, llvmTarget string) {
 	if level != optlevel.Os && level != optlevel.Oz {
 		return
 	}
 	ctx := mod.Context()
 	optSize := ctx.CreateEnumAttribute(gllvm.AttributeKindID("optsize"), 0)
 	var minSize gllvm.Attribute
-	if level == optlevel.Oz {
+	if level == optlevel.Oz && !strings.HasPrefix(llvmTarget, "xtensa") {
 		minSize = ctx.CreateEnumAttribute(gllvm.AttributeKindID("minsize"), 0)
 	}
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
