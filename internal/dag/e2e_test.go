@@ -181,7 +181,7 @@ func main() {
 }
 `)
 
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	buildAndRun := func(tag, val string) (string, *dag.BuildMetrics) {
 		t.Helper()
 		binPath := filepath.Join(t.TempDir(), "xapp-"+tag)
@@ -263,7 +263,7 @@ func main() {
 
 	buildCfg := build.Config{
 		Dir:        modDir,
-		CacheDir:   t.TempDir(),
+		CacheDir:   filepath.Join(t.TempDir(), "cache"),
 		OutputPath: binPath,
 		Target:     spec,
 		OptLevel:   build.OptO2,

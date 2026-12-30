@@ -70,7 +70,7 @@ func main() {
 		forceFlags = []string{"-Wl,--whole-archive," + archivePath + ",--no-whole-archive"}
 	}
 
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	// 1. Build with archive V1 via -Wl,-force_load / --whole-archive.
 	buildStaticCArchive(t, be.ClangPath(), libDir, archivePath, 1)
 	bin1 := filepath.Join(t.TempDir(), "app1")

@@ -243,7 +243,7 @@ func TestPGOInliningAutoAndCacheInvalidation(t *testing.T) {
 	outBin := filepath.Join(t.TempDir(), "pgodemo")
 	buildCfg := build.Config{
 		Dir:        modDir,
-		CacheDir:   t.TempDir(),
+		CacheDir:   filepath.Join(t.TempDir(), "cache"),
 		OutputPath: outBin,
 		Target:     spec,
 		OptLevel:   build.OptO1,
@@ -626,7 +626,7 @@ func main() {
 }
 `)
 
-	coverCacheDir := t.TempDir()
+	coverCacheDir := filepath.Join(t.TempDir(), "cache")
 	for _, tc := range []struct {
 		name  string
 		cover bool
