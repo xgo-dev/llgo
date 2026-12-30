@@ -302,73 +302,74 @@ bb90:
   store i32 %v112, ptr %v109, align 4
   %v113 = getelementptr inbounds i8, ptr %v3, i64 91
   store i8 9, ptr %v113, align 1
-  %v114 = load i64, ptr @"runtime.rtLeafYieldResumePC", align 8
-  %v115 = getelementptr inbounds i8, ptr %v3, i64 80
-  %v116 = load i32, ptr %v115, align 4
-  %v117 = and i32 %v116, 64
-  %v118 = icmp ne i32 %v117, 0
-  %v119 = xor i1 %v118, true
-  br i1 %v119, label %bb92, label %bb91
+  %v114 = load atomic ptr, ptr @"runtime.rtLeafYieldResumePC" monotonic, align 8
+  %v115 = ptrtoint ptr %v114 to i64
+  %v116 = getelementptr inbounds i8, ptr %v3, i64 80
+  %v117 = load i32, ptr %v116, align 4
+  %v118 = and i32 %v117, 64
+  %v119 = icmp ne i32 %v118, 0
+  %v120 = xor i1 %v119, true
+  br i1 %v120, label %bb92, label %bb91
 bb91:
   br label %bb94
 bb92:
-  %v120 = icmp ne i64 %v114, 0
+  %v121 = icmp ne i64 %v115, 0
   br label %bb93
 bb93:
-  br i1 %v120, label %bb95, label %bb94
+  br i1 %v121, label %bb95, label %bb94
 bb94:
-  %v121 = call { ptr, i64 } @"runtime.goschedAllocFallback"(ptr swiftself nonnull dereferenceable(64) %arg0)
-  %v122 = extractvalue { ptr, i64 } %v121, 0
-  %v123 = extractvalue { ptr, i64 } %v121, 1
-  call void @"runtime.rtPublishLeafFrame"(ptr %v122, i64 %v123, ptr swiftself nonnull dereferenceable(64) %arg0) nounwind
+  %v122 = call { ptr, i64 } @"runtime.goschedAllocFallback"(ptr swiftself nonnull dereferenceable(64) %arg0)
+  %v123 = extractvalue { ptr, i64 } %v122, 0
+  %v124 = extractvalue { ptr, i64 } %v122, 1
+  call void @"runtime.rtPublishLeafFrame"(ptr %v123, i64 %v124, ptr swiftself nonnull dereferenceable(64) %arg0) nounwind
   ret void
 bb95:
-  %v124 = getelementptr inbounds i8, ptr %v3, i64 80
-  %v125 = load i32, ptr %v124, align 4
-  %v126 = or i32 %v125, 64
-  store i32 %v126, ptr %v124, align 4
-  %v127 = getelementptr inbounds i8, ptr %v3, i64 152
-  %v128 = getelementptr inbounds i8, ptr %v127, i64 0
-  %v129 = getelementptr inbounds i64, ptr %v128, i64 0
-  %v130 = getelementptr inbounds i8, ptr %v129, i64 0
-  store i32 1128682063, ptr %v130, align 4
-  %v131 = getelementptr inbounds i8, ptr %v129, i64 4
-  store i8 0, ptr %v131, align 1
-  %v132 = getelementptr inbounds i8, ptr %v129, i64 5
+  %v125 = getelementptr inbounds i8, ptr %v3, i64 80
+  %v126 = load i32, ptr %v125, align 4
+  %v127 = or i32 %v126, 64
+  store i32 %v127, ptr %v125, align 4
+  %v128 = getelementptr inbounds i8, ptr %v3, i64 152
+  %v129 = getelementptr inbounds i8, ptr %v128, i64 0
+  %v130 = getelementptr inbounds i64, ptr %v129, i64 0
+  %v131 = getelementptr inbounds i8, ptr %v130, i64 0
+  store i32 1128682063, ptr %v131, align 4
+  %v132 = getelementptr inbounds i8, ptr %v130, i64 4
   store i8 0, ptr %v132, align 1
-  %v133 = getelementptr inbounds i8, ptr %v129, i64 8
-  store ptr null, ptr %v133, align 8
-  %v134 = getelementptr inbounds i8, ptr %v3, i64 152
-  %v135 = getelementptr inbounds i8, ptr %v134, i64 16
-  %v136 = getelementptr inbounds i8, ptr %v135, i64 0
+  %v133 = getelementptr inbounds i8, ptr %v130, i64 5
+  store i8 0, ptr %v133, align 1
+  %v134 = getelementptr inbounds i8, ptr %v130, i64 8
+  store ptr null, ptr %v134, align 8
+  %v135 = getelementptr inbounds i8, ptr %v3, i64 152
+  %v136 = getelementptr inbounds i8, ptr %v135, i64 16
   %v137 = getelementptr inbounds i8, ptr %v136, i64 0
-  store ptr null, ptr %v137, align 8
-  %v138 = getelementptr inbounds i8, ptr %v136, i64 8
-  store i64 %v114, ptr %v138, align 8
-  %v139 = getelementptr inbounds i8, ptr %v136, i64 16
-  store i32 1, ptr %v139, align 4
-  %v140 = getelementptr inbounds i8, ptr %v136, i64 20
-  store i32 9, ptr %v140, align 4
-  %v141 = getelementptr inbounds i8, ptr %v3, i64 152
-  %v142 = getelementptr inbounds i8, ptr %v141, i64 16
-  %v143 = getelementptr inbounds i8, ptr %v142, i64 24
-  store ptr null, ptr %v143, align 8
-  %v144 = getelementptr inbounds i8, ptr %arg0, i64 8
-  store ptr %v136, ptr %v144, align 8
+  %v138 = getelementptr inbounds i8, ptr %v137, i64 0
+  store ptr null, ptr %v138, align 8
+  %v139 = getelementptr inbounds i8, ptr %v137, i64 8
+  store i64 %v115, ptr %v139, align 8
+  %v140 = getelementptr inbounds i8, ptr %v137, i64 16
+  store i32 1, ptr %v140, align 4
+  %v141 = getelementptr inbounds i8, ptr %v137, i64 20
+  store i32 9, ptr %v141, align 4
+  %v142 = getelementptr inbounds i8, ptr %v3, i64 152
+  %v143 = getelementptr inbounds i8, ptr %v142, i64 16
+  %v144 = getelementptr inbounds i8, ptr %v143, i64 24
+  store ptr null, ptr %v144, align 8
+  %v145 = getelementptr inbounds i8, ptr %arg0, i64 8
+  store ptr %v137, ptr %v145, align 8
   ret void
 bb96:
-  %v145 = getelementptr inbounds i8, ptr %v1, i64 76
-  %v146 = load i32, ptr %v145, align 4
-  %v147 = and i32 %v146, 63
-  %v148 = icmp ne i32 %v147, 63
-  br i1 %v148, label %bb98, label %bb97
+  %v146 = getelementptr inbounds i8, ptr %v1, i64 76
+  %v147 = load i32, ptr %v146, align 4
+  %v148 = and i32 %v147, 63
+  %v149 = icmp ne i32 %v148, 63
+  br i1 %v149, label %bb98, label %bb97
 bb97:
   call void @"runtime.goschedSoloTick64"(ptr captures(none) %v1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg0)
   ret void
 bb98:
-  %v149 = add i32 %v146, 1
-  %v150 = getelementptr inbounds i8, ptr %v1, i64 76
-  store i32 %v149, ptr %v150, align 4
+  %v150 = add i32 %v147, 1
+  %v151 = getelementptr inbounds i8, ptr %v1, i64 76
+  store i32 %v150, ptr %v151, align 4
   ret void
 bb99:
   call void @"runtime.goschedSlow"(ptr %v1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg0)
@@ -846,7 +847,7 @@ bb60:
   %v145 = getelementptr inbounds i8, ptr %v130, i64 384
   %v146 = zext i32 %v144 to i64
   %v147 = getelementptr inbounds i64, ptr %v145, i64 %v146
-  store ptr %v14, ptr %v147, align 8
+  store atomic ptr %v14, ptr %v147 monotonic, align 8
   %v148 = add i32 %v140, 1
   %v149 = getelementptr inbounds i8, ptr %v130, i64 256
   store atomic i32 %v148, ptr %v149 monotonic, align 4
@@ -913,7 +914,7 @@ bb76:
   %v179 = getelementptr inbounds i8, ptr %v130, i64 384
   %v180 = zext i32 %v178 to i64
   %v181 = getelementptr inbounds i64, ptr %v179, i64 %v180
-  %v182 = load ptr, ptr %v181, align 8
+  %v182 = load atomic ptr, ptr %v181 monotonic, align 8
   %v183 = getelementptr inbounds i8, ptr %v130, i64 128
   %v184 = add i32 %v150, 1
   store atomic i32 %v184, ptr %v183 monotonic, align 4
@@ -1036,7 +1037,7 @@ bb102:
   %v235 = getelementptr inbounds i8, ptr %v130, i64 384
   %v236 = zext i32 %v234 to i64
   %v237 = getelementptr inbounds i64, ptr %v235, i64 %v236
-  %v238 = load ptr, ptr %v237, align 8
+  %v238 = load atomic ptr, ptr %v237 monotonic, align 8
   %v239 = getelementptr inbounds i8, ptr %v130, i64 128
   %v240 = add i32 %v212, 1
   store atomic i32 %v240, ptr %v239 monotonic, align 4
@@ -1142,7 +1143,7 @@ bb116:
   %v283 = getelementptr inbounds i8, ptr %v15, i64 90
   store i8 2, ptr %v283, align 1
   %v284 = getelementptr inbounds i8, ptr %v15, i64 68
-  store i32 0, ptr %v284, align 4
+  store atomic i32 0, ptr %v284 monotonic, align 4
   %v285 = and i32 %v272, 1
   %v286 = icmp ne i32 %v285, 0
   br i1 %v286, label %bb117, label %bb118

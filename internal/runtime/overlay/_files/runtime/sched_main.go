@@ -462,7 +462,7 @@ func rtFinishMainG(gp *g) {
 	}
 	isGoexit := gp.hasFlag(gFlagGoexitPending | gFlagGoexitForceKill)
 	gp.status = gDead
-	gp.parkState = gParkNone
+	rtAtomicStoreRelaxed32(&gp.parkState, gParkNone)
 	rtResetGInlineFields(gp)
 	gp.clearFlag(gFlagGoexitPending | gFlagGoexitForceKill)
 	if isGoexit {

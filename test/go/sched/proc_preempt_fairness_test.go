@@ -285,7 +285,7 @@ func TestPingPongHog(t *testing.T) {
 	if runtime.GOARCH == "wasm" {
 		t.Skip("no preemption on wasm yet")
 	}
-	if raceEnabled {
+	if isRaceEnabled() {
 		t.Skip("skipping in -race mode")
 	}
 

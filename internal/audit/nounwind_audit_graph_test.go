@@ -500,7 +500,8 @@ func isVerifiedNonPanicIndirectCall(callerSym, targetName string) bool {
 		"runtime.rtSynctestCheckChan",
 		"runtime.rtSynctestChanBlock",
 		"runtime.rtSynctestSelectBlock",
-		"runtime.rtSynctestWakeAndReady":
+		"runtime.rtSynctestWakeAndReady",
+		"runtime.rtSynctestWakeOnly":
 		return targetName == "fn"
 	case "runtime.rtCallTimerFunc",
 		"runtime.vdsoCallClockGettime",

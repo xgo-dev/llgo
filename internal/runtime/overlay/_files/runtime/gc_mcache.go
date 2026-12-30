@@ -31,6 +31,26 @@ const (
 )
 
 //go:nosplit
+//go:nowritebarrierrec
+func gcSetTLABPtr(slot *unsafe.Pointer, v unsafe.Pointer) {
+	if rtSanitizerEnabled {
+		rtAtomicStoreRelaxedPtr(slot, v)
+		return
+	}
+	*slot = v
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcStoreLocalU64(p *uint64, v uint64) {
+	if rtSanitizerEnabled {
+		rtAtomicStoreRelaxed64(p, v)
+		return
+	}
+	*p = v
+}
+
+//go:nosplit
 func gcUpdateBitRange(bits *[gcBitmapWords]uint64, start, count uint16, set bool) {
 	for s, rem := start, count; rem > 0; {
 		w := s >> 6
@@ -40,10 +60,11 @@ func gcUpdateBitRange(bits *[gcBitmapWords]uint64, start, count uint16, set bool
 		if take < 64 {
 			mask = ((uint64(1) << uint64(take)) - 1) << uint64(lo)
 		}
+		old := rtAtomicLoadRelaxed64(&bits[w])
 		if set {
-			bits[w] |= mask
+			rtAtomicStore64(&bits[w], old|mask)
 		} else {
-			bits[w] &^= mask
+			rtAtomicStore64(&bits[w], old&^mask)
 		}
 		s += take
 		rem -= take
@@ -71,9 +92,9 @@ func gcAccountBatch(mp *mState, bytes uintptr, objs uint64) {
 	seq := mp.tlabSeq
 	rtAtomicStoreSeq32(&mp.tlabSeq, seq+1)
 	rtAtomicFence()
-	mp.localLiveBytes += uint64(bytes)
-	mp.localTotalAlloc += uint64(bytes)
-	mp.localAllocs += objs
+	gcStoreLocalU64(&mp.localLiveBytes, mp.localLiveBytes+uint64(bytes))
+	gcStoreLocalU64(&mp.localTotalAlloc, mp.localTotalAlloc+uint64(bytes))
+	gcStoreLocalU64(&mp.localAllocs, mp.localAllocs+objs)
 	rtAtomicStoreSeq32(&mp.tlabSeq, seq+2)
 	if mp.localLiveBytes >= gcLocalFlushThreshold {
 		gcFlushLocalCounters(mp)
@@ -95,11 +116,11 @@ func gcSubClamp(p *uint64, rem uint64) {
 //go:nosplit
 func gcRollbackOne(local, global *uint64, rem uint64) {
 	if *local >= rem {
-		*local -= rem
+		gcStoreLocalU64(local, *local-rem)
 		return
 	}
 	left := rem - *local
-	*local = 0
+	gcStoreLocalU64(local, 0)
 	if cur := rtAtomicLoad64(global); cur >= left {
 		rtAtomicStore64(global, cur-left)
 	} else {
@@ -291,12 +312,12 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 //go:nowritebarrierrec
 func gcSetTLABRange(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Pointer, elemSize uintptr, run uint16) {
 	if run > 1 {
-		mp.tlab[bin][0] = unsafe.Add(baseP, elemSize)
-		mp.tlab[bin][1] = endP
+		gcSetTLABPtr(&mp.tlab[bin][0], unsafe.Add(baseP, elemSize))
+		gcSetTLABPtr(&mp.tlab[bin][1], endP)
 		return
 	}
-	mp.tlab[bin][0] = nil
-	mp.tlab[bin][1] = nil
+	gcSetTLABPtr(&mp.tlab[bin][0], nil)
+	gcSetTLABPtr(&mp.tlab[bin][1], nil)
 	if sp.nalloc >= sp.nelems {
 		mp.mcache[bin] = nil
 	}
@@ -320,9 +341,9 @@ func gcCommitTLABRefill(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Poin
 	seq := mp.tlabSeq
 	rtAtomicStoreSeq32(&mp.tlabSeq, seq+1)
 	rtAtomicFence()
-	mp.localLiveBytes += uint64(runBytes)
-	mp.localTotalAlloc += uint64(runBytes)
-	mp.localAllocs += uint64(run)
+	gcStoreLocalU64(&mp.localLiveBytes, mp.localLiveBytes+uint64(runBytes))
+	gcStoreLocalU64(&mp.localTotalAlloc, mp.localTotalAlloc+uint64(runBytes))
+	gcStoreLocalU64(&mp.localAllocs, mp.localAllocs+uint64(run))
 	gcSetTLABRange(mp, sp, bin, baseP, endP, elemSize, run)
 	rtAtomicStoreSeq32(&mp.tlabSeq, seq+2)
 	if mp.localLiveBytes >= gcLocalFlushThreshold {
@@ -490,7 +511,7 @@ func gcAllocSmall(mp *mState, cls int, ns uint8) unsafe.Pointer {
 	bin := (cls << 1) | int(ns)
 	p, end := mp.tlab[bin][0], mp.tlab[bin][1]
 	if uintptr(p) < uintptr(end) {
-		mp.tlab[bin][0] = unsafe.Add(p, gcClassSize(cls))
+		gcSetTLABPtr(&mp.tlab[bin][0], unsafe.Add(p, gcClassSize(cls)))
 		return p
 	}
 	return gcAllocSmallRefill(mp, cls, ns, false)
@@ -535,7 +556,7 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool) unsafe.Pointer {
 		bin := (cls << 1) | int(ns)
 		p, end := mp.tlab[bin][0], mp.tlab[bin][1]
 		if uintptr(p) < uintptr(end) {
-			mp.tlab[bin][0] = unsafe.Add(p, elemSize)
+			gcSetTLABPtr(&mp.tlab[bin][0], unsafe.Add(p, elemSize))
 			if rate := gcMProfRate(); rate > 0 && (rate <= gcMProfDirectMaxRate || size > 512) {
 				mp.tlabCharged &^= uint64(1) << uint(bin)
 				if profSize := gcMProfSize(size, elemSize, noscan); gcMProfCharge(mp, profSize, rate, false) {
@@ -610,7 +631,7 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 		p := tlab[bin][0]
 		end := tlab[bin][1]
 		if uintptr(p) < uintptr(end) {
-			tlab[bin][0] = unsafe.Add(p, uintptr(gcClassSizeTab[cls]))
+			gcSetTLABPtr(&tlab[bin][0], unsafe.Add(p, uintptr(gcClassSizeTab[cls])))
 			return p
 		}
 	}
@@ -629,14 +650,14 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 	cur := mp.tlab[bin][0]
 	end := mp.tlab[bin][1]
 	if cur == nil || end == nil || uintptr(cur) >= uintptr(end) {
-		mp.tlab[bin][0] = nil
-		mp.tlab[bin][1] = nil
+		gcSetTLABPtr(&mp.tlab[bin][0], nil)
+		gcSetTLABPtr(&mp.tlab[bin][1], nil)
 		return
 	}
 	sp := (*gcSpan)(mp.mcache[bin])
 	if sp == nil {
-		mp.tlab[bin][0] = nil
-		mp.tlab[bin][1] = nil
+		gcSetTLABPtr(&mp.tlab[bin][0], nil)
+		gcSetTLABPtr(&mp.tlab[bin][1], nil)
 		return
 	}
 	elemSize := sp.elemSize
@@ -651,8 +672,8 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 		endSlot = uint16((uintptr(end) - sp.start) / elemSize)
 	}
 	if endSlot <= curSlot {
-		mp.tlab[bin][0] = nil
-		mp.tlab[bin][1] = nil
+		gcSetTLABPtr(&mp.tlab[bin][0], nil)
+		gcSetTLABPtr(&mp.tlab[bin][1], nil)
 		return
 	}
 	unused := endSlot - curSlot
@@ -678,14 +699,14 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 		seq := mp.tlabSeq
 		rtAtomicStoreSeq32(&mp.tlabSeq, seq+1)
 		rtAtomicFence()
-		mp.tlab[bin][0] = nil
-		mp.tlab[bin][1] = nil
+		gcSetTLABPtr(&mp.tlab[bin][0], nil)
+		gcSetTLABPtr(&mp.tlab[bin][1], nil)
 		gcRollbackCounters(mp, unusedBytes, uint64(unused), false)
 		rtAtomicStoreSeq32(&mp.tlabSeq, seq+2)
 		gcStatsLock.unlock()
 		return
 	}
-	mp.tlab[bin][0] = nil
-	mp.tlab[bin][1] = nil
+	gcSetTLABPtr(&mp.tlab[bin][0], nil)
+	gcSetTLABPtr(&mp.tlab[bin][1], nil)
 	gcRollbackCounters(mp, unusedBytes, uint64(unused), directGlobal)
 }

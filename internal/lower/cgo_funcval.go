@@ -135,7 +135,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		asymOn, cSlowPtr = emitCCallAsymSetup(wrapFn, pl.tl, b0, mPtr, tlsLayout)
 	}
 
-	bCall := emitCCallEnter(wrapFn, pl.tl, b0, cStatePtr, cInCVal, asymOn, true, asymTarget)
+	bCall, _, _ := emitCCallEnter(wrapFn, pl.tl, b0, cStatePtr, cInCVal, asymOn, true, asymTarget)
 	cid := wrapFn.AddValue(bCall, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
 	if cLS.needsCallSig() {
 		wrapFn.SetCallSig(cid, cLS.sig)
@@ -147,7 +147,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	bResume := wrapFn.AddBlock()
 	wrapFn.SetBlock(bCall, lir.BlockInvoke, []ssa.ValueID{cid}, []ssa.BlockID{bNorm, bUnw})
 
-	_ = emitCCallExit(wrapFn, pl.tl, bNorm, bRet, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, true, asymTarget)
+	_, _, _ = emitCCallExit(wrapFn, pl.tl, bNorm, bRet, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, true, asymTarget)
 	emitRet(bRet, cid)
 
 	ex := wrapFn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")

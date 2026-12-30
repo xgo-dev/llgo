@@ -122,6 +122,14 @@ func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
 	rtAtomicStoreSeq32(&rtProfBufBusy, 0)
 }
 
+//go:nosplit
+//go:nowritebarrierrec
+func rtProfWaitHandlersDone() {
+	for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
+		rtProcPause()
+	}
+}
+
 func rtSetCPUProfileRate(hz int) {
 	if hz < 0 {
 		hz = 0
@@ -145,6 +153,7 @@ func rtSetCPUProfileRate(hz int) {
 	}
 
 	// Start a new profiling session.
+	rtSetOptionalHook(&gcHookProfDrain, rtFuncVal0Ptr(rtProfWaitHandlersDone))
 	rtAtomicStoreSeq32(&rtProfActive, 0)
 	rtProfStopTimer()
 	for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {

@@ -202,14 +202,11 @@ func rtIsSchedBoundaryFunc(name string) bool {
 
 func rtIsSTWParkLeadFunc(name string) bool {
 	switch name {
-	case "runtime.rtSaveSTWFrame",
-		"runtime.gcSTWPark",
-		"runtime.gcSTWCheck",
-		"runtime.rtPreemptCheck",
-		"runtime.preemptCheck",
-		"runtime.preemptPoll",
-		"runtime.rtLockedMParkWaitFlag",
-		"runtime.rtLockedMParkPoll":
+	case "runtime.rtSaveSTWFrame", "runtime.gcSTWPark", "runtime.gcSTWCheck",
+		"runtime.rtPreemptCheck", "runtime.preemptCheck", "runtime.preemptPoll",
+		"runtime.rtLockedMParkWaitFlag", "runtime.rtLockedMParkPoll",
+		"runtime.rtLockedMYield", "runtime.rtTryYieldPForWaiter",
+		"runtime.rtEnsurePForGo", "runtime.rtAcquirePForForeignPin":
 		return true
 	}
 	return false
@@ -221,13 +218,13 @@ func rtIsInternalCoroResume(resumePC uintptr, flags uint32) bool {
 	if resumePC == 0 || (flags&(cframeFlagLeaf|cframeFlagDeferUnwind)) != 0 {
 		return true
 	}
-	return resumePC == rtCompletedChildResumePC ||
-		resumePC == rtForwardWrapResumePC ||
-		resumePC == rtRecoverWrapResumePC ||
-		resumePC == rtRethrowChildResumePC ||
-		resumePC == rtCoroSwitchWaitResumePC ||
-		resumePC == rtPanicDeferResumePC ||
-		resumePC == rtGoexitDeferResumePC
+	return resumePC == rtLoadPC(&rtCompletedChildResumePC) ||
+		resumePC == rtLoadPC(&rtForwardWrapResumePC) ||
+		resumePC == rtLoadPC(&rtRecoverWrapResumePC) ||
+		resumePC == rtLoadPC(&rtRethrowChildResumePC) ||
+		resumePC == rtLoadPC(&rtCoroSwitchWaitResumePC) ||
+		resumePC == rtLoadPC(&rtPanicDeferResumePC) ||
+		resumePC == rtLoadPC(&rtGoexitDeferResumePC)
 }
 
 // rtCollectCoroChainPCs walks [root, stopAt) along coroFrameHeader.child,
@@ -393,7 +390,7 @@ func rtIsCoroBoundaryEntry(fnAddr uintptr, flags uint32) bool {
 	if flags&pclnFlagCoroBoundary != 0 {
 		return true
 	}
-	return fnAddr != 0 && (fnAddr == rtCoroRunInitialPC || fnAddr == rtCoroRunResumePC)
+	return fnAddr != 0 && (fnAddr == rtLoadPC(&rtCoroRunInitialPC) || fnAddr == rtLoadPC(&rtCoroRunResumePC))
 }
 
 func rtIsSchedResumeEntry(fnAddr uintptr) bool {
@@ -533,7 +530,7 @@ func rtSnapRecordG(
 	if gp.status == gRunning {
 		if mp := rtFindRunningMForG(gp, self); mp != nil {
 			cSt := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
-			if cSt == mCStateSTWParked && rem > 0 {
+			if (cSt == mCStateSTWParked || ((cSt == mCStateDetachedSTW || cSt == mCStateDetachedBoth) && mp.stwFP != 0)) && rem > 0 {
 				dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
 				var flg *byte
 				if flagsBase != nil {

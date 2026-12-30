@@ -70,7 +70,7 @@ func rtProfSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		return
 	}
 	rtAtomicXadd32(&rtProfInHandler, 1)
-	if rtAtomicLoadSeq32(&rtProfActive) == 0 {
+	if rtAtomicLoadSeq32(&rtProfActive) == 0 || rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 		rtAtomicXadd32(&rtProfInHandler, -1)
 		return
 	}

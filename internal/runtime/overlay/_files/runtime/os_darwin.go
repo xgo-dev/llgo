@@ -201,7 +201,16 @@ func osNanotime() int64 {
 //go:nosplit
 //go:nowritebarrierrec
 func osSignalNanotime() int64 {
-	return osNanotime()
+	ep := darwinErrnoPtr()
+	var saved int32
+	if ep != nil {
+		saved = *ep
+	}
+	ns := osNanotime()
+	if ep != nil {
+		*ep = saved
+	}
+	return ns
 }
 
 //go:nosplit
