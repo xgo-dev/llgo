@@ -149,7 +149,7 @@ func TestErrOf(t *testing.T) {
 	for code, want := range map[int32]*esperr.Error{
 		0: nil, errNotInit: ErrNotInit, errAlreadyInit: ErrAlreadyInit,
 		errBadConfig: ErrBadConfig, errBadFrame: ErrBadFrame,
-		errTimeout: ErrTimeout, errUnsupported: ErrUnsupported,
+		errTimeout: ErrTimeout, errDMA: ErrDMA, errUnsupported: ErrUnsupported,
 	} {
 		got := errOf(code)
 		if want == nil {

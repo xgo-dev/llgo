@@ -109,6 +109,14 @@ func RxSucEOF(ch int) bool {
 	return mmio.Read32(inIntBlk(ch, gdmaRegInIntSt))&gdmaIntRxSucEOF != 0
 }
 
+// RxError reports any RX error interrupt bit currently latched in INT_ST:
+// short EOF, descriptor error, empty descriptor, FIFO overflow or underflow.
+func RxError(ch int) uint32 {
+	const mask = gdmaIntRxErrEOF | gdmaIntRxDescErr | gdmaIntRxDescEmpty |
+		gdmaIntRxOvf | gdmaIntRxUdf
+	return mmio.Read32(inIntBlk(ch, gdmaRegInIntSt)) & mask
+}
+
 // TxTotalEOF reports the TX chain drained (total_eof in INT_ST).
 func TxTotalEOF(ch int) bool {
 	return mmio.Read32(outIntBlk(ch, gdmaRegOutIntSt))&gdmaIntTxTotalEOF != 0

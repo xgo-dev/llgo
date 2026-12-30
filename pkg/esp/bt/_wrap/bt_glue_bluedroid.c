@@ -543,8 +543,12 @@ int32_t llgo_bt_init(void)
     }
     {
         uint8_t io_cap = ESP_BT_IO_CAP_NONE;
-        esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &io_cap,
-                                      sizeof(io_cap));
+        err = esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &io_cap,
+                                            sizeof(io_cap));
+        if (err != ESP_OK) {
+            bt_teardown();
+            return err;
+        }
     }
     s_ready = 1;
     s_stage = BT_STAGE_READY;

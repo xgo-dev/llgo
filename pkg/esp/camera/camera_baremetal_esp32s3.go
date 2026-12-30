@@ -71,10 +71,20 @@ func capture_(buf *byte, n int32, timeoutMs int32) (int32, int32) {
 		timeoutMs = 1000
 	}
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
-	for !gdma.RxSucEOF(0) {
+	for {
+		if gdma.RxError(0) != 0 {
+			camS3Stop(hwReg)
+			gdma.StopRX(0)
+			gdma.ClearRX(0, 0x7F)
+			return 0, errDMA
+		}
+		if gdma.RxSucEOF(0) {
+			break
+		}
 		if time.Now().After(deadline) {
 			camS3Stop(hwReg)
 			gdma.StopRX(0)
+			gdma.ClearRX(0, 0x7F)
 			return 0, errTimeout
 		}
 	}

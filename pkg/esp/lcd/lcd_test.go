@@ -408,6 +408,66 @@ func TestInitFailureSweep(t *testing.T) {
 	}
 }
 
+func TestRotationSwapsLogicalGeometry(t *testing.T) {
+	resetLCD()
+	w := &fakeWiring{}
+	installWiring(t, w)
+	cfg := testConfig(ST7789)
+	cfg.Width, cfg.Height = 16, 10
+	cfg.XOffset, cfg.YOffset = 2, 3
+	cfg.Rotation = 1
+	if err := Init(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if w, h := s_cfg.logicalSize(); w != 10 || h != 16 {
+		t.Fatalf("logicalSize = %d x %d, want 10 x 16", w, h)
+	}
+	if x, y := s_cfg.logicalOffsets(); x != 3 || y != 2 {
+		t.Fatalf("logicalOffsets = %d,%d, want 3,2", x, y)
+	}
+	startWrites := len(w.bus.writes)
+	if err := Fill(0x1234); err != nil {
+		t.Fatal(err)
+	}
+	// Rotated 16x10 panel: logical window is 10x16, offsets are swapped.
+	if !hasWrite(w.bus, 0x00, 0x03, 0x00, 0x0C) ||
+		!hasWrite(w.bus, 0x00, 0x02, 0x00, 0x11) {
+		t.Fatalf("rotated Fill window missing (writes=%d)", len(w.bus.writes)-startWrites)
+	}
+	if err := DrawRect(0, 0, 10, 16, 0); err != nil {
+		t.Fatalf("logical full panel rect: %v", err)
+	}
+	for _, r := range [][4]int{{0, 0, 11, 1}, {0, 0, 1, 17}, {9, 15, 2, 1}} {
+		if err := DrawRect(r[0], r[1], r[2], r[3], 0); !errors.Is(err, ErrBadRect) {
+			t.Errorf("rotated DrawRect %v = %v", r, err)
+		}
+	}
+	if err := SetPixel(9, 15, 0); err != nil {
+		t.Fatalf("logical last pixel: %v", err)
+	}
+	if err := SetPixel(10, 0, 0); !errors.Is(err, ErrBadRect) {
+		t.Errorf("rotated SetPixel x out of range = %v", err)
+	}
+	if err := SetPixel(0, 16, 0); !errors.Is(err, ErrBadRect) {
+		t.Errorf("rotated SetPixel y out of range = %v", err)
+	}
+	// Rotation 2 keeps the native dimensions and offsets.
+	cfg.Rotation = 2
+	if err := Deinit(); err != nil {
+		t.Fatal(err)
+	}
+	resetLCD()
+	if err := Init(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if w, h := s_cfg.logicalSize(); w != 16 || h != 10 {
+		t.Fatalf("rotation 2 logicalSize = %d x %d, want 16 x 10", w, h)
+	}
+	if x, y := s_cfg.logicalOffsets(); x != 2 || y != 3 {
+		t.Fatalf("rotation 2 logicalOffsets = %d,%d, want 2,3", x, y)
+	}
+}
+
 func TestDrawOperationsAndErrors(t *testing.T) {
 	resetLCD()
 	w := &fakeWiring{}

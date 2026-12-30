@@ -32,6 +32,7 @@ const (
 	errBadConfig   = 0x7453
 	errBadFrame    = 0x7454
 	errTimeout     = 0x7455
+	errDMA         = 0x7456
 	errUnsupported = 0x7F00
 )
 
@@ -41,6 +42,7 @@ var (
 	ErrBadConfig   *esperr.Error
 	ErrBadFrame    *esperr.Error
 	ErrTimeout     *esperr.Error
+	ErrDMA         *esperr.Error
 	ErrUnsupported *esperr.Error
 )
 
@@ -50,6 +52,7 @@ func initSentinels() {
 	ErrBadConfig = esperr.NewSentinel("esp/camera: bad config", errBadConfig, "")
 	ErrBadFrame = esperr.NewSentinel("esp/camera: buffer too small", errBadFrame, "")
 	ErrTimeout = esperr.NewSentinel("esp/camera: capture timeout", errTimeout, "")
+	ErrDMA = esperr.NewSentinel("esp/camera: GDMA error", errDMA, "")
 	ErrUnsupported = esperr.NewSentinel("esp/camera: unsupported", errUnsupported, "")
 }
 
@@ -67,6 +70,8 @@ func errOf(code int32) error {
 		return ErrBadFrame
 	case errTimeout:
 		return ErrTimeout
+	case errDMA:
+		return ErrDMA
 	case errUnsupported:
 		return ErrUnsupported
 	}

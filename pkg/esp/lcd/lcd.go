@@ -65,7 +65,10 @@ const (
 	ILI9341
 )
 
-// Config describes the panel and its wiring.
+// Config describes the panel and its wiring. Width, Height, XOffset and
+// YOffset are the panel's native (unrotated) dimensions and offsets;
+// Rotation swaps the logical width/height and the offsets for odd quarter
+// turns, matching the controller's MADCTL MV bit.
 type Config struct {
 	Controller Controller
 	Width      int
@@ -82,6 +85,24 @@ type Config struct {
 	Rotation   uint8 // 0..3, clockwise quarter turns
 	BGR        bool
 	Invert     bool
+}
+
+// logicalSize returns the addressable dimensions in the panel's rotated
+// orientation.
+func (c Config) logicalSize() (w, h int) {
+	if c.Rotation&1 != 0 {
+		return c.Height, c.Width
+	}
+	return c.Width, c.Height
+}
+
+// logicalOffsets swaps the native panel offsets for the odd quarter turns
+// that swap the controller's row and column axes.
+func (c Config) logicalOffsets() (x, y int) {
+	if c.Rotation&1 != 0 {
+		return c.YOffset, c.XOffset
+	}
+	return c.XOffset, c.YOffset
 }
 
 // RGB565 packs an 8-bit RGB triple into the panel's 16-bit pixel format.
@@ -462,8 +483,9 @@ func (d *device) writePixels(x0, y0, x1, y1 int, color uint16) error {
 		if err := d.dc.set(true); err != nil {
 			return err
 		}
-		xa, xb := x0+s_cfg.XOffset, x1+s_cfg.XOffset
-		ya, yb := y0+s_cfg.YOffset, y1+s_cfg.YOffset
+		offX, offY := s_cfg.logicalOffsets()
+		xa, xb := x0+offX, x1+offX
+		ya, yb := y0+offY, y1+offY
 		if err := d.bus.write([]byte{byte(xa >> 8), byte(xa), byte(xb >> 8), byte(xb)}); err != nil {
 			return err
 		}
@@ -518,7 +540,8 @@ func Fill(color uint16) error {
 	if !s_inited {
 		return ErrNotInit
 	}
-	return dev().writePixels(0, 0, s_cfg.Width-1, s_cfg.Height-1, color)
+	w, h := s_cfg.logicalSize()
+	return dev().writePixels(0, 0, w-1, h-1, color)
 }
 
 // DrawRect paints the axis-aligned rectangle (x,y,w,h) with color.
@@ -527,8 +550,9 @@ func DrawRect(x, y, w, h int, color uint16) error {
 	if !s_inited {
 		return ErrNotInit
 	}
-	if w <= 0 || h <= 0 || x < 0 || y < 0 || x >= s_cfg.Width || y >= s_cfg.Height ||
-		w > s_cfg.Width-x || h > s_cfg.Height-y {
+	sw, sh := s_cfg.logicalSize()
+	if w <= 0 || h <= 0 || x < 0 || y < 0 || x >= sw || y >= sh ||
+		w > sw-x || h > sh-y {
 		return ErrBadRect
 	}
 	return dev().writePixels(x, y, x+w-1, y+h-1, color)
@@ -540,7 +564,8 @@ func SetPixel(x, y int, color uint16) error {
 	if !s_inited {
 		return ErrNotInit
 	}
-	if x < 0 || y < 0 || x >= s_cfg.Width || y >= s_cfg.Height {
+	sw, sh := s_cfg.logicalSize()
+	if x < 0 || y < 0 || x >= sw || y >= sh {
 		return ErrBadRect
 	}
 	return dev().writePixels(x, y, x, y, color)

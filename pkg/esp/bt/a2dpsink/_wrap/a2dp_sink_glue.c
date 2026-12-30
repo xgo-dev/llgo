@@ -19,6 +19,10 @@
 #include "esp_a2dp_api.h"
 #include "esp_a2dp_legacy_api.h"
 
+/* FreeRTOS delay is used only to let an in-flight BTC callback finish while
+ * disabling the sink; the callback itself never blocks. */
+extern void vTaskDelay(uint32_t ms);
+
 #if !CONFIG_BT_BLUEDROID_ENABLED || !CONFIG_BT_A2DP_ENABLE
 #error "llgo a2dpsink glue needs CONFIG_BT_A2DP_ENABLE in the sdkconfig the firmware was baked with"
 #endif
@@ -27,21 +31,32 @@ extern void ctrl_push(int32_t kind, int32_t status, uint32_t handle,
                       int32_t aux, const uint8_t *addr);
 extern volatile int32_t s_ready;
 
+#if defined(__riscv) || defined(__XTENSA__)
 #define A2D_SINK_FENCE() __asm__ volatile("fence rw, rw" ::: "memory")
+#else
+#define A2D_SINK_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 #define A2D_SINK_LOAD_ACQ(var) ({ __typeof__(var) _v = *(volatile __typeof__(var) *)&(var); A2D_SINK_FENCE(); _v; })
 #define A2D_SINK_STORE_REL(var, val) do { A2D_SINK_FENCE(); *(volatile __typeof__(var) *)&(var) = (val); } while (0)
 
 #define A2D_SINK_GLUE_ABI 1
 #define A2D_SINK_RING_SIZE (32 * 1024)
 
-static uint8_t s_pcm_ring[A2D_SINK_RING_SIZE]
-    __attribute__((section(".psram_bss.a2dpsink_ring")));
+#if defined(__APPLE__)
+#define A2D_SINK_RING_ATTR
+#else
+#define A2D_SINK_RING_ATTR __attribute__((section(".psram_bss.a2dpsink_ring")))
+#endif
+static uint8_t s_pcm_ring[A2D_SINK_RING_SIZE] A2D_SINK_RING_ATTR;
 static volatile uint32_t s_pcm_head;      /* producer: BTC data callback */
 static volatile uint32_t s_pcm_tail;      /* consumer: Go Read */
 static volatile uint32_t s_received;      /* bytes the stack handed over */
 static volatile uint32_t s_delivered;     /* bytes Read copied to Go */
 static volatile uint32_t s_dropped;       /* bytes dropped on a full ring */
 static volatile int32_t s_sink_on;
+static volatile int32_t s_data_cb_registered;
+static volatile uint32_t s_ring_gen;
+static volatile uint32_t s_cb_active;
 static esp_bd_addr_t s_peer_bda;
 
 static int32_t sbc_rate_from_cie(uint8_t samp_freq)
@@ -74,6 +89,12 @@ static void sink_data_cb(const uint8_t *buf, uint32_t len)
     if (buf == NULL || len == 0 || !s_sink_on) {
         return;
     }
+    uint32_t gen = __atomic_load_n(&s_ring_gen, __ATOMIC_ACQUIRE);
+    __atomic_add_fetch(&s_cb_active, 1u, __ATOMIC_ACQ_REL);
+    if (!s_sink_on || __atomic_load_n(&s_ring_gen, __ATOMIC_ACQUIRE) != gen) {
+        __atomic_sub_fetch(&s_cb_active, 1u, __ATOMIC_ACQ_REL);
+        return;
+    }
     s_received += len;
     uint32_t head = s_pcm_head;
     uint32_t tail = A2D_SINK_LOAD_ACQ(s_pcm_tail);
@@ -97,6 +118,7 @@ static void sink_data_cb(const uint8_t *buf, uint32_t len)
     if (n < len) {
         s_dropped += (len - n);
     }
+    __atomic_sub_fetch(&s_cb_active, 1u, __ATOMIC_ACQ_REL);
 }
 
 static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
@@ -149,19 +171,28 @@ int32_t llgo_a2dpsink_enable(void)
     if (!s_ready) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_sink_on) {
+    if (s_sink_on || __atomic_load_n(&s_cb_active, __ATOMIC_ACQUIRE) != 0) {
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t err = esp_a2d_register_callback(a2d_cb);
     if (err == ESP_OK) {
         err = esp_a2d_sink_register_data_callback(sink_data_cb);
-    }
-    if (err == ESP_OK) {
-        err = esp_a2d_sink_init();
+        if (err == ESP_OK) {
+            s_data_cb_registered = 1;
+            err = esp_a2d_sink_init();
+        }
     }
     if (err != ESP_OK) {
+        if (s_data_cb_registered) {
+            /* The A2DP callback cannot be unregistered through the public
+             * IDF API (NULL is rejected); clear the data callback so a
+             * failed init cannot deliver PCM into an uninitialised ring. */
+            esp_a2d_sink_register_data_callback(NULL);
+            s_data_cb_registered = 0;
+        }
         return err;
     }
+    __atomic_add_fetch(&s_ring_gen, 1u, __ATOMIC_ACQ_REL);
     s_pcm_head = s_pcm_tail = 0;
     s_received = s_delivered = s_dropped = 0;
     s_sink_on = 1;
@@ -174,9 +205,32 @@ int32_t llgo_a2dpsink_disable(void)
         return ESP_ERR_INVALID_STATE;
     }
     s_sink_on = 0;
+    __atomic_add_fetch(&s_ring_gen, 1u, __ATOMIC_ACQ_REL);
+    if (s_data_cb_registered) {
+        esp_a2d_sink_register_data_callback(NULL);
+        s_data_cb_registered = 0;
+    }
+    /* A BTC callback that already passed the s_sink_on check may still be
+     * copying into the ring. Wait for it to leave before resetting the ring
+     * and counters so Disable cannot race the producer. */
+    int idle = 0;
+    for (int i = 0; i < 1000; i++) {
+        if (__atomic_load_n(&s_cb_active, __ATOMIC_ACQUIRE) == 0) {
+            idle = 1;
+            break;
+        }
+        vTaskDelay(1);
+    }
+    if (__atomic_load_n(&s_cb_active, __ATOMIC_ACQUIRE) == 0) {
+        idle = 1;
+    }
     esp_err_t err = esp_a2d_sink_deinit();
-    s_pcm_head = s_pcm_tail = 0;
-    s_received = s_delivered = s_dropped = 0;
+    if (idle) {
+        s_pcm_head = s_pcm_tail = 0;
+        s_received = s_delivered = s_dropped = 0;
+    } else if (err == ESP_OK) {
+        err = ESP_ERR_TIMEOUT;
+    }
     return err;
 }
 

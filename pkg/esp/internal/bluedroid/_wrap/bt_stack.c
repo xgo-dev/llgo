@@ -73,6 +73,37 @@ struct wrap_osi_event {
     uint16_t queue_idx;
     void *thread;
 };
+/* Mirror of IDF's private struct osi_event
+ * (components/bt/common/osi/thread.c:54-60): work_item{func,context}, lock,
+ * is_queued, queue_idx, thread. Keep the layout pinned here because the
+ * wrapper receives osi_event pointers allocated by the IDF sources. */
+struct wrap_osi_event_ref {
+    struct { wrap_thread_func_t func; void *context; } item;
+    void *lock;
+    uint16_t is_queued;
+    uint16_t queue_idx;
+    void *thread;
+};
+_Static_assert(sizeof(struct wrap_osi_event) == sizeof(struct wrap_osi_event_ref),
+               "osi_event layout changed: update wrap_osi_event");
+_Static_assert(offsetof(struct wrap_osi_event, func) ==
+                   offsetof(struct wrap_osi_event_ref, item.func),
+               "osi_event func offset changed");
+_Static_assert(offsetof(struct wrap_osi_event, context) ==
+                   offsetof(struct wrap_osi_event_ref, item.context),
+               "osi_event context offset changed");
+_Static_assert(offsetof(struct wrap_osi_event, lock) ==
+                   offsetof(struct wrap_osi_event_ref, lock),
+               "osi_event lock offset changed");
+_Static_assert(offsetof(struct wrap_osi_event, is_queued) ==
+                   offsetof(struct wrap_osi_event_ref, is_queued),
+               "osi_event is_queued offset changed");
+_Static_assert(offsetof(struct wrap_osi_event, queue_idx) ==
+                   offsetof(struct wrap_osi_event_ref, queue_idx),
+               "osi_event queue_idx offset changed");
+_Static_assert(offsetof(struct wrap_osi_event, thread) ==
+                   offsetof(struct wrap_osi_event_ref, thread),
+               "osi_event thread offset changed");
 #define WRAP_EV_LOCKS 8
 static volatile uint32_t wrap_ev_locks[WRAP_EV_LOCKS];
 static inline uint32_t wrap_ev_irq_save(void) {
