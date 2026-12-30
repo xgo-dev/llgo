@@ -102,6 +102,7 @@ func init() { initSentinels() }
 // FIFO-space counters.
 type fakeController struct {
 	*mapRegs
+	t           *testing.T // set by newHost; enables protocol assertions
 	dev         *fakeDevice
 	s31         bool // S31 core: CSFTRSTDONE handshake instead of self-clear
 	hs          bool
@@ -130,6 +131,15 @@ func newFakeController(dev *fakeDevice) *fakeController {
 	f.words[testBase+regGNPTXSTS] = 64 * 4
 	f.words[testBase+regHPTXSTS] = 64 * 4
 	return f
+}
+
+// completeCh records a channel completion: the transfer-completed RX status
+// entry (the host core queues one for OUT and SETUP completions as well as
+// IN packets), the XFERCOMPL|CHHLTD interrupt bits and the channel clear.
+func (f *fakeController) completeCh(ch int) {
+	f.rxStatus = append(f.rxStatus, fakeRxStatus{ch, 0, 3})
+	f.setHCINT(ch, hcintXferCompl|hcintChHltd)
+	f.clearChan(ch)
 }
 
 func (f *fakeController) setHCINT(ch int, bits uint32) {
@@ -283,6 +293,8 @@ func (f *fakeController) writeHCCHAR(ch int, v uint32) {
 		}
 		f.words[addr] = v &^ hccharChEna
 		f.chActive[ch] = false
+		// Halting an enabled channel queues a channel-halted RX status entry.
+		f.rxStatus = append(f.rxStatus, fakeRxStatus{ch, 0, 6})
 		f.setHCINT(ch, hcintChHltd)
 		return
 	}
@@ -306,6 +318,29 @@ func (f *fakeController) startChannel(ch int, hcchar uint32) {
 	f.chCfg[ch] = cfg
 	f.chActive[ch] = true
 	f.tx[ch] = nil
+	if f.t != nil {
+		// HCTSIZ is a 10-bit packet count and a 19-bit byte count; a driver
+		// that skips the range check would write truncated values whose
+		// packet count no longer matches the byte count.
+		switch {
+		case cfg.pktCnt == 0:
+			f.t.Errorf("channel %d: HCTSIZ pktCnt=0", ch)
+		case cfg.xferSize == 0:
+			if cfg.pktCnt != 1 {
+				f.t.Errorf("channel %d: zero-length transfer with pktCnt=%d", ch, cfg.pktCnt)
+			}
+		case cfg.in:
+			if cfg.xferSize != cfg.pktCnt*cfg.mps {
+				f.t.Errorf("channel %d: IN xferSize=%d is not pktCnt=%d * mps=%d",
+					ch, cfg.xferSize, cfg.pktCnt, cfg.mps)
+			}
+		default:
+			if want := (cfg.xferSize + cfg.mps - 1) / cfg.mps; cfg.pktCnt != want {
+				f.t.Errorf("channel %d: OUT pktCnt=%d, want %d for xferSize=%d mps=%d",
+					ch, cfg.pktCnt, want, cfg.xferSize, cfg.mps)
+			}
+		}
+	}
 	if f.noComplete {
 		return
 	}
@@ -413,10 +448,10 @@ func (f *fakeController) completeOUT(ch int) {
 			f.handleSetup(setup)
 			if f.ctrl.stall {
 				f.setHCINT(ch, hcintStall|hcintChHltd)
+				f.clearChan(ch)
 			} else {
-				f.setHCINT(ch, hcintXferCompl|hcintChHltd)
+				f.completeCh(ch)
 			}
-			f.clearChan(ch)
 		case cfg.xferSize == 0:
 			if cfg.pid != pidData1 {
 				f.setHCINT(ch, hcintDataTglErr|hcintChHltd)
@@ -425,11 +460,11 @@ func (f *fakeController) completeOUT(ch int) {
 			}
 			if f.ctrl.statusStall {
 				f.setHCINT(ch, hcintStall|hcintChHltd)
+				f.clearChan(ch)
 			} else {
 				f.applyCtrlStatus()
-				f.setHCINT(ch, hcintXferCompl|hcintChHltd)
+				f.completeCh(ch)
 			}
-			f.clearChan(ch)
 		default:
 			if cfg.pid != pidData1 {
 				f.setHCINT(ch, hcintDataTglErr|hcintChHltd)
@@ -438,11 +473,11 @@ func (f *fakeController) completeOUT(ch int) {
 			}
 			if f.ctrl.stall || f.dev.stallData {
 				f.setHCINT(ch, hcintStall|hcintChHltd)
+				f.clearChan(ch)
 			} else {
 				f.ctrl.outData = append([]byte(nil), data...)
-				f.setHCINT(ch, hcintXferCompl|hcintChHltd)
+				f.completeCh(ch)
 			}
-			f.clearChan(ch)
 		}
 		return
 	}
@@ -467,8 +502,7 @@ func (f *fakeController) completeOUT(ch int) {
 	tsizAddr := testBase + regChanBase + uintptr(ch)*regChanStride + chHCTSIZ
 	f.words[tsizAddr] &^= hctsizPIDMsk
 	f.words[tsizAddr] |= (next << hctsizPIDSh) & hctsizPIDMsk
-	f.setHCINT(ch, hcintXferCompl|hcintChHltd)
-	f.clearChan(ch)
+	f.completeCh(ch)
 }
 
 func (f *fakeController) fifoWrite(ch int, word uint32) {
@@ -618,5 +652,6 @@ func (f *fakeController) newHost(t *testing.T) *Host {
 		t.Fatalf("newController: %v", err)
 	}
 	c.waitUS = func(uint32) {}
+	f.t = t
 	return &Host{c: c}
 }

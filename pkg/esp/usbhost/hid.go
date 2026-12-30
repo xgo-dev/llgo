@@ -36,6 +36,7 @@ func (r KeyboardReport) Pressed(usage uint8) bool {
 // ParseKeyboardReport decodes a boot-protocol keyboard report (at least
 // 8 bytes: modifiers, reserved, six key usages).
 func ParseKeyboardReport(b []byte) (KeyboardReport, error) {
+	initSentinels()
 	if len(b) < 8 {
 		return KeyboardReport{}, ErrInvalidDescriptor
 	}
@@ -45,11 +46,11 @@ func ParseKeyboardReport(b []byte) (KeyboardReport, error) {
 }
 
 // Keyboard is a HID boot-protocol keyboard bound to one interrupt IN
-// endpoint.
+// endpoint. buf is reused by Poll so a polling loop allocates nothing.
 type Keyboard struct {
-	dev   *Device
-	ep    EndpointDescriptor
-	iface uint8
+	dev *Device
+	ep  EndpointDescriptor
+	buf [64]byte
 }
 
 // OpenKeyboard finds the first HID boot keyboard interface on dev, selects
@@ -96,12 +97,13 @@ func OpenKeyboard(dev *Device) (*Keyboard, error) {
 	if _, err := dev.Control(0x21, 0x0a, 0, uint16(found.Number), nil); err != nil {
 		return nil, err
 	}
-	return &Keyboard{dev: dev, ep: ep, iface: found.Number}, nil
+	return &Keyboard{dev: dev, ep: ep}, nil
 }
 
 // Poll waits for one keyboard input report. It returns ErrTimeout when no
 // report arrives within timeout.
 func (k *Keyboard) Poll(timeout time.Duration) (KeyboardReport, error) {
+	initSentinels()
 	if k == nil || k.dev == nil {
 		return KeyboardReport{}, ErrNotSupported
 	}
@@ -109,10 +111,10 @@ func (k *Keyboard) Poll(timeout time.Duration) (KeyboardReport, error) {
 	if n < 8 {
 		n = 8
 	}
-	if n > 64 {
-		n = 64
+	if n > len(k.buf) {
+		n = len(k.buf)
 	}
-	buf := make([]byte, n)
+	buf := k.buf[:n]
 	got, err := k.dev.Transfer(k.ep, buf, timeout)
 	if err != nil {
 		return KeyboardReport{}, err

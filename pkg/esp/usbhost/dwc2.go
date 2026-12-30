@@ -574,7 +574,10 @@ type xferResult struct {
 }
 
 // drainRXEntry processes one pending RX status entry (GRXSTSP + FIFO data
-// for an IN data packet) and reports whether an entry was consumed.
+// for an IN data packet) and reports whether an entry was consumed. When
+// buf or recv is nil the payload words of an IN data packet are still
+// popped from the RX FIFO (they belong to the entry) but not stored, which
+// is how stale or foreign entries are discarded.
 func (c *controller) drainRXEntry(buf []byte, recv *int) bool {
 	if c.reg.Read(c.base+regGINTSTS)&gintRXFLVL == 0 {
 		return false
@@ -586,6 +589,9 @@ func (c *controller) drainRXEntry(buf []byte, recv *int) bool {
 		words := (bcnt + 3) / 4
 		for w := 0; w < words; w++ {
 			v := c.reg.Read(c.rxAddr())
+			if buf == nil || recv == nil {
+				continue
+			}
 			for b := 0; b < 4; b++ {
 				if w*4+b >= bcnt {
 					break
@@ -598,6 +604,25 @@ func (c *controller) drainRXEntry(buf []byte, recv *int) bool {
 		}
 	}
 	return true
+}
+
+// drainRXEntries pops up to max pending RX status entries. It returns the
+// number of entries consumed.
+func (c *controller) drainRXEntries(buf []byte, recv *int, max int) int {
+	n := 0
+	for n < max && c.drainRXEntry(buf, recv) {
+		n++
+	}
+	return n
+}
+
+// discardRX pops every pending RX status entry and its payload words
+// without storing anything. The DWC2 host core queues a status entry for
+// OUT and SETUP completions as well as IN data packets and channel halts;
+// after a failed or aborted transfer those entries would otherwise linger
+// and be read as the next transfer's data (or overflow the RX FIFO).
+func (c *controller) discardRX() {
+	c.drainRXEntries(nil, nil, 4096)
 }
 
 // transfer executes one slave-mode host transfer on a freshly allocated
@@ -687,10 +712,15 @@ func (c *controller) transfer(req *xferReq) (xferResult, error) {
 	var xerr error
 	for i := 0; i < limit; i++ {
 		progressed := false
+		// The RX FIFO carries status entries for OUT/SETUP completions and
+		// channel halts too, not only IN data packets: pop them in every
+		// direction (discarding their payload) so the FIFO never fills up.
 		if req.in {
 			if c.drainRXEntry(buf, &recv) {
 				progressed = true
 			}
+		} else if c.drainRXEntry(nil, nil) {
+			progressed = true
 		}
 		if !req.in && sent < len(req.data) {
 			chunk := len(req.data) - sent
@@ -726,13 +756,15 @@ func (c *controller) transfer(req *xferReq) (xferResult, error) {
 			break
 		}
 		if ints&hcintDoneMask != 0 {
+			// The core queues one RX status entry per data packet plus the
+			// transfer-completed entry before raising XFERCOMPL. Pop the
+			// transfer's own entries into buf (IN only), then drop anything
+			// still queued (OUT/SETUP status entries, stale entries from an
+			// earlier aborted transfer).
 			if req.in {
-				for k := 0; k < 64; k++ {
-					if !c.drainRXEntry(buf, &recv) {
-						break
-					}
-				}
+				c.drainRXEntries(buf, &recv, int(pktCnt)+2)
 			}
+			c.discardRX()
 			done = true
 			break
 		}
@@ -747,6 +779,9 @@ func (c *controller) transfer(req *xferReq) (xferResult, error) {
 		if req.periodic {
 			c.schedulePeriodic(ch, req.interval, false)
 		}
+		// Drop whatever the aborted transfer left in the RX FIFO so the
+		// next IN does not read a stale packet (or status entry) as its own.
+		c.discardRX()
 		if xerr != nil {
 			return xferResult{}, xerr
 		}
@@ -758,8 +793,12 @@ func (c *controller) transfer(req *xferReq) (xferResult, error) {
 		if req.periodic {
 			c.schedulePeriodic(ch, req.interval, false)
 		}
+		c.discardRX()
 		return xferResult{}, err
 	}
+	// Halting the channel queues a channel-halted RX status entry; pop it
+	// now rather than leaving it for the next transfer.
+	c.discardRX()
 	nextPID := (c.reg.Read(cr+chHCTSIZ) >> hctsizPIDSh) & 0x3
 	c.reg.Write(cr+chHCINT, 0xffffffff)
 	if req.periodic {

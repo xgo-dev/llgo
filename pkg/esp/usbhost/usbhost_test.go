@@ -126,6 +126,39 @@ func TestDescriptorParse(t *testing.T) {
 		{9, DescConfig, 14, 0, 0, 1, 0, 0, 0, 9, DescInterface, 0, 0, 0, 0, 0, 0, 0, 5, DescEndpoint, 0, 0, 0}, // endpoint too short
 		{9, DescConfig, 10, 0, 0, 1, 0, 0, 0, 0, 0},                                                            // zero-length descriptor after config
 		{4, DescString, 0x09, 0x04},                                                                            // no config at all
+		func() []byte { // bNumEndpoints says 2, only one endpoint follows
+			b := hidConfigBlob()
+			b[9+4] = 2
+			return b
+		}(),
+		func() []byte { // bNumEndpoints says 0, one endpoint follows
+			b := hidConfigBlob()
+			b[9+4] = 0
+			return b
+		}(),
+		func() []byte { // wTotalLength shorter than the descriptors present
+			b := hidConfigBlob()
+			b[2] = 20
+			return b
+		}(),
+		func() []byte { // wTotalLength larger than the blob
+			b := hidConfigBlob()
+			b[2] = 40
+			return b
+		}(),
+		func() []byte { // wTotalLength below the config header size
+			b := hidConfigBlob()
+			b[2] = 4
+			return b
+		}(),
+		func() []byte { // trailing descriptor past the declared wTotalLength
+			return append(hidConfigBlob(), 7, DescEndpoint, 0x82, 2, 64, 0, 0)
+		}(),
+		func() []byte { // a config after a config whose total length is wrong
+			b := hidConfigBlob()
+			b[2] = 30
+			return append(b, 9, DescConfig, 9, 0, 0, 2, 0, 0x80, 50)
+		}(),
 	}
 	for _, b := range badConfigs {
 		if _, err := parseConfigDescriptors(b); !errors.Is(err, ErrInvalidDescriptor) {
@@ -701,7 +734,7 @@ func TestKeyboard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenKeyboard: %v", err)
 	}
-	if kb.ep.Address != 0x81 || kb.iface != 0 || kb.ep.MaxPacketSize != 8 {
+	if kb.ep.Address != 0x81 || kb.ep.MaxPacketSize != 8 {
 		t.Fatalf("keyboard: %+v", kb)
 	}
 	f.dev.inData[1] = [][]byte{{0, 0, 0x1e, 0, 0, 0, 0, 0}}
@@ -898,4 +931,145 @@ func TestHostAPIAndHelpers(t *testing.T) {
 	}
 	f.stuckChDis = false
 	f.words[cr+chHCCHAR] = 0
+}
+
+// TestRXDrain pins the RX FIFO bookkeeping: the DWC2 host core queues RX
+// status entries for OUT/SETUP completions and channel halts as well as IN
+// data packets, so every transfer must leave the FIFO empty and a failed
+// transfer must not leave stale packets for the next IN.
+func TestRXDrain(t *testing.T) {
+	f := newCDCFake()
+	dev := enumerateOK(t, f)
+	if len(f.rxStatus) != 0 || len(f.rxWords) != 0 {
+		t.Fatalf("after enumeration: %d status entries, %d words left", len(f.rxStatus), len(f.rxWords))
+	}
+	iface := dev.Configs[0].Interfaces[0]
+	var epIn, epOut EndpointDescriptor
+	for _, ep := range iface.Endpoints {
+		if ep.IsIn() {
+			epIn = ep
+		} else {
+			epOut = ep
+		}
+	}
+
+	// Bulk OUT: the completion status entry is popped during the transfer.
+	if n, err := dev.Transfer(epOut, []byte("drain me"), 10*time.Millisecond); err != nil || n != 8 {
+		t.Fatalf("bulk OUT: n=%d err=%v", n, err)
+	}
+	if len(f.rxStatus) != 0 || len(f.rxWords) != 0 {
+		t.Fatalf("after bulk OUT: %d status entries, %d words left", len(f.rxStatus), len(f.rxWords))
+	}
+
+	// Control transfer (vendor OUT with data stage + status stage): the
+	// setup and status completions queue status entries too.
+	if _, err := dev.Control(0x40, 1, 0, 0, []byte{1, 2, 3, 4}); err != nil {
+		t.Fatalf("control OUT: %v", err)
+	}
+	if len(f.rxStatus) != 0 || len(f.rxWords) != 0 {
+		t.Fatalf("after control OUT: %d status entries, %d words left", len(f.rxStatus), len(f.rxWords))
+	}
+
+	// Bulk IN of 100 packets: the completion drain must pop every packet's
+	// status entry (a fixed 64-entry cap would truncate the data).
+	big := make([]byte, 64*100)
+	for i := range big {
+		big[i] = byte(i * 7)
+	}
+	f.dev.inData[2] = [][]byte{big}
+	out := make([]byte, len(big))
+	n, err := dev.Transfer(epIn, out, 10*time.Millisecond)
+	if err != nil || n != len(big) || !bytes.Equal(out, big) {
+		t.Fatalf("bulk IN 100 packets: n=%d err=%v", n, err)
+	}
+	if len(f.rxStatus) != 0 || len(f.rxWords) != 0 {
+		t.Fatalf("after bulk IN: %d status entries, %d words left", len(f.rxStatus), len(f.rxWords))
+	}
+
+	// A failed transfer must discard the RX FIFO residue (stale data
+	// packets and their status entries) instead of letting the next IN read
+	// them as its own payload.
+	f.rxStatus = append(f.rxStatus,
+		fakeRxStatus{0, 8, 2}, fakeRxStatus{0, 8, 2}, fakeRxStatus{0, 0, 3})
+	f.rxWords = append(f.rxWords, 0x11111111, 0x22222222, 0x33333333, 0x44444444)
+	f.dev.errInj = hcintStall
+	if _, err := dev.Transfer(epIn, make([]byte, 8), time.Millisecond); !errors.Is(err, ErrStall) {
+		t.Fatalf("stale + errInj err = %v", err)
+	}
+	if len(f.rxStatus) != 0 || len(f.rxWords) != 0 {
+		t.Fatalf("after failed transfer: %d status entries, %d words left", len(f.rxStatus), len(f.rxWords))
+	}
+	// A timeout (NAK) with residue queued discards it as well.
+	f.rxStatus = append(f.rxStatus, fakeRxStatus{0, 4, 2})
+	f.rxWords = append(f.rxWords, 0xdeadbeef)
+	if _, err := dev.Transfer(epIn, make([]byte, 8), time.Millisecond); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("stale + timeout err = %v", err)
+	}
+	if len(f.rxStatus) != 0 || len(f.rxWords) != 0 {
+		t.Fatalf("after timeout: %d status entries, %d words left", len(f.rxStatus), len(f.rxWords))
+	}
+	// The next IN gets its own packet, not the stale words.
+	f.dev.inData[2] = [][]byte{{0xa1, 0xa2, 0xa3, 0xa4}}
+	buf := make([]byte, 8)
+	n, err = dev.Transfer(epIn, buf, 10*time.Millisecond)
+	if err != nil || n != 4 || !bytes.Equal(buf[:4], []byte{0xa1, 0xa2, 0xa3, 0xa4}) {
+		t.Fatalf("IN after residue: n=%d buf=%v err=%v", n, buf[:n], err)
+	}
+}
+
+// TestTimeoutLoopsClamp pins the timeoutLoops conversion: an absurd
+// duration must not overflow the 32-bit int multiply.
+func TestTimeoutLoopsClamp(t *testing.T) {
+	if got := timeoutLoops(-time.Second); got != 1000 {
+		t.Fatalf("negative timeout loops = %d, want 1000", got)
+	}
+	if got := timeoutLoops(time.Second); got != 1000*1000 {
+		t.Fatalf("1s timeout loops = %d", got)
+	}
+	big := timeoutLoops(time.Duration(1<<62) * time.Nanosecond)
+	if big <= 0 || big > 1<<30 {
+		t.Fatalf("huge timeout loops = %d, want (0, 1<<30]", big)
+	}
+}
+
+// TestSentinelsBeforeInit pins that the entry points work before any
+// controller exists: a nil receiver must report the sentinel, not nil.
+func TestSentinelsBeforeInit(t *testing.T) {
+	saved := ErrNotSupported
+	ErrNotSupported = nil
+	ErrNoController = nil
+	defer func() {
+		ErrNotSupported = saved
+		initSentinels()
+	}()
+	if _, err := (*Keyboard)(nil).Poll(time.Second); !errors.Is(err, ErrNotSupported) {
+		t.Fatalf("Poll nil: %v", err)
+	}
+	ErrNotSupported = nil
+	ErrNoController = nil
+	if _, err := ParseKeyboardReport(nil); !errors.Is(err, ErrInvalidDescriptor) {
+		t.Fatalf("ParseKeyboardReport nil: %v", err)
+	}
+	ErrNotSupported = nil
+	ErrNoController = nil
+	var h *Host
+	var d *Device
+	if _, err := h.WaitConnect(time.Second); !errors.Is(err, ErrNotSupported) {
+		t.Fatalf("WaitConnect nil: %v", err)
+	}
+	if _, err := h.ResetPort(); !errors.Is(err, ErrNotSupported) {
+		t.Fatalf("ResetPort nil: %v", err)
+	}
+	if _, err := h.Enumerate(); !errors.Is(err, ErrNotSupported) {
+		t.Fatalf("Enumerate nil: %v", err)
+	}
+	if _, err := d.Control(0, 0, 0, 0, nil); !errors.Is(err, ErrNotSupported) {
+		t.Fatalf("Control nil: %v", err)
+	}
+	if _, err := d.Transfer(EndpointDescriptor{}, nil, time.Second); !errors.Is(err, ErrNotSupported) {
+		t.Fatalf("Transfer nil: %v", err)
+	}
+	if _, err := (*Keyboard)(nil).Poll(time.Second); !errors.Is(err, ErrNotSupported) {
+		t.Fatalf("Poll nil: %v", err)
+	}
 }

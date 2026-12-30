@@ -63,6 +63,10 @@ needs a powered OTG adapter.
   are not selected automatically.
 * Timeouts poll the `HCINT`/`HPRT` registers with a short cycle-counter busy
   wait; a single transfer never yields the goroutine.
+* The RX FIFO is drained in every direction: the core queues status entries
+  for OUT/SETUP completions and channel halts as well as IN packets, so each
+  transfer pops its own entries and discards any residue after a timeout or
+  error (a stale packet can never be read as the next IN's payload).
 
 ## Verification
 

@@ -95,11 +95,21 @@ type ConfigDescriptor struct {
 
 // parseConfigDescriptors walks a full configuration-descriptor blob (one or
 // more configurations, each followed by its interface/endpoint/class
-// descriptors) and returns the parsed configurations.
+// descriptors) and returns the parsed configurations. The blob is checked
+// against the declared sizes: each configuration's wTotalLength must end
+// where the next configuration starts (or at the end of the blob), and
+// every interface must be followed by exactly bNumEndpoints endpoint
+// descriptors, so a malformed device cannot smuggle a config past the
+// parser with a bogus endpoint count or length.
 func parseConfigDescriptors(b []byte) ([]ConfigDescriptor, error) {
 	var cfgs []ConfigDescriptor
 	curCfg := -1
 	curIf := -1
+	cfgEnd := 0 // offset where the current configuration ends (wTotalLength)
+	epSeen := 0 // endpoint descriptors seen under the current interface
+	ifDone := func() bool {
+		return curIf < 0 || epSeen == int(cfgs[curCfg].Interfaces[curIf].NumEndpoints)
+	}
 	for i := 0; i < len(b); {
 		if i+2 > len(b) {
 			return nil, ErrInvalidDescriptor
@@ -112,19 +122,33 @@ func parseConfigDescriptors(b []byte) ([]ConfigDescriptor, error) {
 		d := b[i : i+l]
 		switch typ {
 		case DescConfig:
+			if curCfg >= 0 && i != cfgEnd {
+				return nil, ErrInvalidDescriptor
+			}
+			if !ifDone() {
+				return nil, ErrInvalidDescriptor
+			}
 			if l < 9 {
+				return nil, ErrInvalidDescriptor
+			}
+			total := le16(d[2:4])
+			if int(total) < l || i+int(total) > len(b) {
 				return nil, ErrInvalidDescriptor
 			}
 			cfgs = append(cfgs, ConfigDescriptor{
 				Value:       d[5],
 				Attributes:  d[7],
 				MaxPower:    d[8],
-				TotalLength: le16(d[2:4]),
+				TotalLength: total,
 			})
 			curCfg = len(cfgs) - 1
 			curIf = -1
+			cfgEnd = i + int(total)
 		case DescInterface:
 			if l < 9 || curCfg < 0 {
+				return nil, ErrInvalidDescriptor
+			}
+			if !ifDone() {
 				return nil, ErrInvalidDescriptor
 			}
 			cfgs[curCfg].Interfaces = append(cfgs[curCfg].Interfaces, InterfaceDescriptor{
@@ -136,6 +160,7 @@ func parseConfigDescriptors(b []byte) ([]ConfigDescriptor, error) {
 				Protocol:         d[7],
 			})
 			curIf = len(cfgs[curCfg].Interfaces) - 1
+			epSeen = 0
 		case DescEndpoint:
 			if l < 7 || curCfg < 0 || curIf < 0 {
 				return nil, ErrInvalidDescriptor
@@ -148,12 +173,13 @@ func parseConfigDescriptors(b []byte) ([]ConfigDescriptor, error) {
 			}
 			cfgs[curCfg].Interfaces[curIf].Endpoints =
 				append(cfgs[curCfg].Interfaces[curIf].Endpoints, ep)
+			epSeen++
 		default:
 			// Class- or vendor-specific descriptor (e.g. HID 0x21): skip.
 		}
 		i += l
 	}
-	if len(cfgs) == 0 {
+	if len(cfgs) == 0 || !ifDone() || cfgEnd != len(b) {
 		return nil, ErrInvalidDescriptor
 	}
 	return cfgs, nil

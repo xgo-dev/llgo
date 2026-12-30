@@ -93,7 +93,13 @@ var (
 	ErrTimeout *esperr.Error
 )
 
+// initSentinels builds the package sentinels once; every exported entry
+// point calls it because llgo does not run package init, and a nil sentinel
+// would turn an error return into a nil error.
 func initSentinels() {
+	if ErrNoController != nil {
+		return
+	}
 	ErrNoController = esperr.NewSentinel("esp/usbhost: no DWC2 controller", errNoController, "")
 	ErrNoChannel = esperr.NewSentinel("esp/usbhost: no free host channel", errNoChannel, "")
 	ErrStall = esperr.NewSentinel("esp/usbhost: endpoint stalled", errStall, "")
@@ -169,6 +175,7 @@ func (h *Host) PortStatus() PortStatus {
 // WaitConnect polls the root port until a device connects or timeout
 // expires, returning ErrNoDevice on timeout.
 func (h *Host) WaitConnect(timeout time.Duration) (PortStatus, error) {
+	initSentinels()
 	if h == nil || h.c == nil {
 		return PortStatus{}, ErrNotSupported
 	}
@@ -178,6 +185,7 @@ func (h *Host) WaitConnect(timeout time.Duration) (PortStatus, error) {
 // ResetPort issues a USB bus reset on the root port and returns the port
 // status after the port enables.
 func (h *Host) ResetPort() (PortStatus, error) {
+	initSentinels()
 	if h == nil || h.c == nil {
 		return PortStatus{}, ErrNotSupported
 	}
@@ -202,6 +210,7 @@ type Device struct {
 // device, configuration and string descriptors, and selects the first
 // configuration.
 func (h *Host) Enumerate() (*Device, error) {
+	initSentinels()
 	if h == nil || h.c == nil {
 		return nil, ErrNotSupported
 	}
@@ -213,6 +222,7 @@ func (h *Host) Enumerate() (*Device, error) {
 // transfers len(data) is the maximum number of bytes to read and the
 // return value is the number of bytes received.
 func (d *Device) Control(bmRequestType, bRequest uint8, wValue, wIndex uint16, data []byte) (int, error) {
+	initSentinels()
 	if d == nil || d.c == nil {
 		return 0, ErrNotSupported
 	}
@@ -232,19 +242,26 @@ func (d *Device) Control(bmRequestType, bRequest uint8, wValue, wIndex uint16, d
 }
 
 // timeoutLoops converts a duration to polling-loop iterations (each idle
-// iteration waits 1 us in the baremetal backend).
+// iteration waits 1 us in the baremetal backend). The result is capped so
+// an absurd timeout cannot overflow the int multiply (32-bit on the
+// baremetal targets).
 func timeoutLoops(timeout time.Duration) int {
-	ms := int(timeout / time.Millisecond)
+	const maxLoops = 1 << 30
+	ms := int64(timeout / time.Millisecond)
 	if ms < 1 {
 		ms = 1
 	}
-	return ms * 1000
+	if ms > maxLoops/1000 {
+		ms = maxLoops / 1000
+	}
+	return int(ms) * 1000
 }
 
 // Transfer runs a bulk or interrupt transfer on ep. For IN endpoints the
 // return value is the number of bytes received; for OUT it is the number
 // of bytes sent. The endpoint's data toggle is tracked across calls.
 func (d *Device) Transfer(ep EndpointDescriptor, data []byte, timeout time.Duration) (int, error) {
+	initSentinels()
 	if d == nil || d.c == nil {
 		return 0, ErrNotSupported
 	}
