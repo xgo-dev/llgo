@@ -106,6 +106,26 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 
 //go:nosplit
 //go:nowritebarrierrec
+func gcAllocNoScanUninit(size uintptr) unsafe.Pointer {
+	p, _ := gcAllocNoScanRaw(size)
+	return p
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocNoScanRaw(size uintptr) (unsafe.Pointer, bool) {
+	if size == 0 {
+		return unsafe.Pointer(&gcZeroBase), false
+	}
+	p := osAllocPages(size)
+	if p == nil {
+		rtOOM()
+	}
+	return p, true
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func gcAllocObjectNoTrigger(size uintptr, noscan bool) unsafe.Pointer {
 	return gcAllocObject(size, noscan)
 }

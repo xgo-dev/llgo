@@ -143,15 +143,19 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 	t.Helper()
 	allocatorEntrypoints := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject":     true,
-		"runtime.gcAllocObjectSlow": true,
-		"runtime.rtGCWriteBarrier":  true, "runtime.rtGCWriteBarrierRange": true,
+		"runtime.gcAllocNoScanUninit": true,
+		"runtime.gcAllocNoScanRaw":    true,
+		"runtime.gcAllocObject":       true,
+		"runtime.gcAllocObjectSlow":   true,
+		"runtime.rtGCWriteBarrier":    true, "runtime.rtGCWriteBarrierRange": true,
 	}
 	forbiddenNoSplit := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject":     true,
-		"runtime.gcAllocObjectSlow": true,
-		"runtime.gcPush":            true, "runtime.gcPush1": true, "runtime.gcPush2": true,
+		"runtime.gcAllocNoScanUninit": true,
+		"runtime.gcAllocNoScanRaw":    true,
+		"runtime.gcAllocObject":       true,
+		"runtime.gcAllocObjectSlow":   true,
+		"runtime.gcPush":              true, "runtime.gcPush1": true, "runtime.gcPush2": true,
 		"runtime.gcPush3": true, "runtime.gcPush4": true, "runtime.gcPushN": true,
 		"runtime.gcPop": true, "runtime.checkNil": true,
 		"__llgo.inline.gcPush": true, "__llgo.inline.gcPush1": true, "__llgo.inline.gcPush2": true,

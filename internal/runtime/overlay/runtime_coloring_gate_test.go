@@ -129,9 +129,11 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 	}
 	gcTriggerCalls := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject":     true,
-		"runtime.gcAllocObjectSlow": true,
-		"runtime.gcCollect":         true, "runtime.gcCollectImpl": true,
+		"runtime.gcAllocNoScanUninit": true,
+		"runtime.gcAllocNoScanRaw":    true,
+		"runtime.gcAllocObject":       true,
+		"runtime.gcAllocObjectSlow":   true,
+		"runtime.gcCollect":           true, "runtime.gcCollectImpl": true,
 		"runtime.gcSTWPark": true, "runtime.gcStopTheWorld": true,
 	}
 

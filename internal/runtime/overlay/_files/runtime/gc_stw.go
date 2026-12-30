@@ -538,7 +538,7 @@ func gcEstimateUnusedTLAB(mp *mState) (bytes, objs uint64) {
 			continue
 		}
 		c := uintptr(cur)
-		e := uintptr(end)
+		e := uintptr(end) &^ 1
 		if c < e && e-c <= gcSmallSpan64K {
 			rem := uint64(e - c)
 			elemSz := uint64(gcClassSize(bin >> 1))
