@@ -437,6 +437,62 @@ func main() {
 		}
 	})
 
+	t.Run("locked_waitgroup_direct_wake", func(t *testing.T) {
+		t.Parallel()
+		modDir := t.TempDir()
+		writeTestFile(t, modDir, "go.mod", "module example.com/lockedwait\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+	_ "unsafe"
+)
+
+//go:linkname lockedMs runtime.rtLockedMs
+var lockedMs uint32
+
+func main() {
+	const rounds = 128
+	runtime.GOMAXPROCS(2)
+	var wg sync.WaitGroup
+	var turn atomic.Int32
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		for i := int32(1); i <= rounds; i++ {
+			// Make Done race with neither Add nor a Wait fast path. The only
+			// other locked thread must have entered its direct park first.
+			for turn.Load() != i || atomic.LoadUint32(&lockedMs) == 0 {
+			}
+			wg.Done()
+		}
+	}()
+	for i := int32(1); i <= rounds; i++ {
+		runtime.LockOSThread()
+		wg.Add(1)
+		turn.Store(i)
+		wg.Wait()
+		runtime.UnlockOSThread()
+	}
+	println("LOCKED_WAIT_OK")
+}
+`)
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "lockedwait"),
+			Opt:    "-O1",
+			GC:     "precise",
+			Coro:   "stackless",
+			Race:   true,
+		})
+		got := runSanitizerBinary(t, binPath, symEnv...)
+		if strings.Contains(got, "ThreadSanitizer") || !strings.Contains(got, "LOCKED_WAIT_OK") {
+			t.Fatalf("unexpected locked wait output:\n%s", got)
+		}
+	})
+
 	t.Run("unsynchronized_data_race_detected", func(t *testing.T) {
 		t.Parallel()
 		modDir := t.TempDir()
