@@ -1,17 +1,21 @@
 package main
 
-import (
-	"runtime"
-	_ "unsafe"
-)
+/*
+#include <stdint.h>
+extern int32_t llgo_debug_cpp_probe(int32_t input);
+extern int32_t llgo_debug_grow_memory(void);
+*/
+import "C"
 
-const LLGoFiles = "_wrap/probe.cpp"
+import "runtime"
 
-//go:linkname cppProbe C.llgo_debug_cpp_probe
-func cppProbe(int32) int32
+func cppProbe(v int32) int32 {
+	return int32(C.llgo_debug_cpp_probe(C.int32_t(v)))
+}
 
-//go:linkname growMemory C.llgo_debug_grow_memory
-func growMemory() int32
+func growMemory() int32 {
+	return int32(C.llgo_debug_grow_memory())
+}
 
 //go:noinline
 func debugWaiter(depth int, ready chan<- bool, release <-chan bool, done chan<- bool) {

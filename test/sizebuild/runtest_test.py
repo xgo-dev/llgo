@@ -1,9 +1,10 @@
+import json
 import os
 import subprocess
 import sys
 import unittest
 
-from runtest import ROOT, command, controlled_environment
+from runtest import ROOT, command, controlled_environment, parse_size_report, wasi_env_args
 
 
 class EnvironmentTest(unittest.TestCase):
@@ -35,6 +36,25 @@ class CommandTest(unittest.TestCase):
         self.assertIn("timed out after 1s", str(error))
         self.assertIn("\nstdout-before-timeout\nstderr-before-timeout\n", str(error))
         self.assertIsInstance(error.__cause__, subprocess.TimeoutExpired)
+
+
+class SizeReportTest(unittest.TestCase):
+    def test_parse_size_report_validates_fields(self):
+        raw = json.dumps({
+            "version": 1,
+            "format": "wasm",
+            "file_size": 1242,
+            "total": {"code": 229},
+            "artifacts": [{"path": "out.wasm", "format": "wasm", "role": "primary", "size": 1242}],
+        })
+        parsed = parse_size_report(raw)
+        self.assertEqual(parsed["file_size"], 1242)
+        with self.assertRaises(RuntimeError):
+            parse_size_report(json.dumps({"version": 1, "file_size": 0, "total": {"code": 1}, "artifacts": [{}]}))
+
+    def test_wasi_env_args_formats_by_engine(self):
+        self.assertEqual(wasi_env_args("wasmtime", "K=V"), ["--env", "K=V"])
+        self.assertEqual(wasi_env_args("wasmer", "K=V"), ["--env=K=V"])
 
 
 if __name__ == "__main__":
