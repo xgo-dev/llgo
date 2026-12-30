@@ -3,26 +3,44 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+TEST_DIR="${ROOT_DIR}/test"
 cd "${ROOT_DIR}"
 
 go_list() {
-  if [[ -n "${LLGO_TEST_MODFILE:-}" ]]; then
-    command go list "-modfile=${LLGO_TEST_MODFILE}" -tags=llgo "$@"
-  else
-    command go list -tags=llgo "$@"
-  fi
+  (
+    cd "${TEST_DIR}"
+    if [[ -n "${LLGO_TEST_MODFILE:-}" ]]; then
+      command go list "-modfile=${LLGO_TEST_MODFILE}" -tags=llgo "$@"
+    else
+      command go list -tags=llgo "$@"
+    fi
+  )
+}
+
+normalize_pkg_arg() {
+  local arg=$1
+  case "${arg}" in
+    ./test/std/*) printf './std/%s\n' "${arg#./test/std/}" ;;
+    test/std/*) printf './std/%s\n' "${arg#test/std/}" ;;
+    ./test/std|test/std) printf './std/...\n' ;;
+    *) printf '%s\n' "${arg}" ;;
+  esac
 }
 
 module_path="$(go_list -m)"
 
 packages=()
 if [[ $# -eq 0 ]]; then
-  package_output="$(go_list ./test/std/... | sort)"
+  package_output="$(go_list ./std/... | sort)"
   while IFS= read -r pkg; do
     [[ -n "${pkg}" ]] && packages+=("${pkg}")
   done <<< "${package_output}"
 else
-  package_output="$(go_list "$@" | sort -u)"
+  norm_args=()
+  for arg in "$@"; do
+    norm_args+=("$(normalize_pkg_arg "${arg}")")
+  done
+  package_output="$(go_list "${norm_args[@]}" | sort -u)"
   while IFS= read -r pkg; do
     [[ -n "${pkg}" ]] && packages+=("${pkg}")
   done <<< "${package_output}"
@@ -37,10 +55,10 @@ args=()
 covered_packages=()
 for pkg in "${packages[@]}"; do
   rel_path="${pkg#"${module_path}"/}"
-  if [[ "${rel_path}" != test/std/* ]]; then
+  if [[ "${rel_path}" != std/* ]]; then
     continue
   fi
-  stdlib_pkg="${rel_path#test/std/}"
+  stdlib_pkg="${rel_path#std/}"
   covered_packages+=("${stdlib_pkg}")
   # abicall contains supplemental LLGo runtime/host ABI regressions, rather
   # than tests for a public standard-library package named runtime/abicall.
