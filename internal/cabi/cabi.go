@@ -411,7 +411,11 @@ func (p *Transformer) transformFuncType(
 			}
 		case AttrPointer:
 			paramTypes = append(paramTypes, ti.Type1)
-			if p.sys.SupportByVal() {
+			// Xtensa's first zero-sized parameter is the receiver slot of
+			// boxed value methods. Keep it in a register as a plain pointer
+			// so it matches the interface data-word ABI; byval would push
+			// every following argument to the stack.
+			if p.sys.SupportByVal() && !(p.arch == "xtensa" && ti.Size == 0) {
 				index := len(paramTypes)
 				addAttr(index, byvalAttribute(ctx, ti.nativeType()))
 				if ti.ByValAlign != 0 {
