@@ -108,8 +108,10 @@ func (d *Driver) lowerPackageToCGU(
 	}
 	midEnd := time.Now()
 	midDur := midEnd.Sub(midStart)
+	var midRef traceSpanRef
 	if trace != nil {
-		trace.recordSpan("midend:"+pkgPath, "stage4_5", tid, midStart, midEnd, map[string]any{"pkg": pkgPath})
+		midRef = trace.recordSpan("midend:"+pkgPath, "stage4_5", tid, midStart, midEnd, map[string]any{"pkg": pkgPath})
+		trace.recordFlow(prep.traceState.ipaRef(), midRef)
 	}
 
 	lowStart := time.Now()
@@ -148,7 +150,9 @@ func (d *Driver) lowerPackageToCGU(
 	lowEnd := time.Now()
 	lowDur := lowEnd.Sub(lowStart)
 	if trace != nil {
-		trace.recordSpan("lower:"+pkgPath, "stage6", tid, lowStart, lowEnd, map[string]any{"pkg": pkgPath})
+		lowRef := trace.recordSpan("lower:"+pkgPath, "stage6", tid, lowStart, lowEnd, map[string]any{"pkg": pkgPath})
+		trace.recordFlow(midRef, lowRef)
+		prep.traceState.recordLower(pkgPath, lowRef)
 	}
 	return cgu, midDur, lowDur, nil
 }
@@ -241,6 +245,23 @@ func (d *Driver) buildReachableCodegenActions(
 	counters *codegenCounters,
 	trace *traceRecorder,
 ) ([]Action, []pkgCodegenPlan) {
+	return d.buildReachableCodegenActionsWithMidSem(cfg, prep, diskCache, maxWorkers, nil, codegenSem, gcProf, coroMode, baseCodegenCfg, backendOpts, counters, trace)
+}
+
+func (d *Driver) buildReachableCodegenActionsWithMidSem(
+	cfg build.Config,
+	prep *preparedBuild,
+	diskCache *DiskCache,
+	maxWorkers int,
+	midSem *prioritySem,
+	codegenSem *prioritySem,
+	gcProf gc.Profile,
+	coroMode coro.Mode,
+	baseCodegenCfg [32]byte,
+	backendOpts backend.Options,
+	counters *codegenCounters,
+	trace *traceRecorder,
+) ([]Action, []pkgCodegenPlan) {
 	plans := make([]pkgCodegenPlan, len(prep.reachableOrder))
 	actions := make([]Action, 0, len(prep.reachableOrder)*2)
 	irCompiler, _ := d.backend.(backend.IRCompiler)
@@ -248,7 +269,9 @@ func (d *Driver) buildReachableCodegenActions(
 	if codegenSem == nil {
 		codegenSem = newPrioritySem(workerCap)
 	}
-	midSem := newPrioritySem(midendWorkerCap(workerCap))
+	if midSem == nil {
+		midSem = newPrioritySem(midendWorkerCap(workerCap))
+	}
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	relTracker := newPkgReleaseTracker(prep)
 
@@ -256,8 +279,6 @@ func (d *Driver) buildReachableCodegenActions(
 		idx := i
 		pPath := pkgPath
 		l2 := prep.l2ByPkg[pPath]
-		midTID := 10 + idx
-		cgTID := 100 + idx
 		estBytes := estimatePkgCodegenWorkBytes(prep.nodeByPkg[pPath], l2, prep.effectiveOverlay)
 
 		actions = append(actions, Action{
@@ -293,9 +314,9 @@ func (d *Driver) buildReachableCodegenActions(
 						return aerr
 					}
 					br := d.makeBodyReader(runCtx, cfg, prep, diskCache)
-					cgu, midDur, lowDur, err := d.lowerPackageToCGU(
-						runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, false, midTID, trace,
-					)
+					midLane := trace.acquireLane()
+					cgu, midDur, lowDur, err := d.lowerPackageToCGU(runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, false, midLane, trace)
+					trace.releaseLane(midLane)
 					if err != nil {
 						releaseMid()
 						return err
@@ -372,6 +393,7 @@ func (d *Driver) buildReachableCodegenActions(
 								asmHeaders["go_asm.h"] = asmGoAsmH
 							}
 						}
+						asmLane := trace.acquireLane()
 						asmStart := time.Now()
 						asmUnit, asmErr := plan9asm.Compile(plan9asm.Config{
 							PkgPath:    pPath,
@@ -381,15 +403,15 @@ func (d *Driver) buildReachableCodegenActions(
 							SymAliases: asmSymAliases,
 							LiveSyms:   asmLiveSyms,
 						}, asmSrcs)
+						asmEnd := time.Now()
+						trace.releaseLane(asmLane)
 						if asmErr != nil {
 							return fmt.Errorf("dag: stage 7 plan9asm %s: %w", pPath, asmErr)
 						}
-						asmEnd := time.Now()
 						counters.plan9AsmNS.Add(asmEnd.Sub(asmStart).Nanoseconds())
-						trace.recordSpan("plan9asm:"+pPath, "stage7", midTID, asmStart, asmEnd, map[string]any{
-							"pkg":   pPath,
-							"files": len(asmUnit.Files),
-						})
+						asmRef := trace.recordSpan("plan9asm:"+pPath, "stage7", asmLane, asmStart, asmEnd, map[string]any{"pkg": pPath, "files": len(asmUnit.Files)})
+						trace.recordFlow(prep.traceState.ipaRef(), asmRef)
+						prep.traceState.recordAsm(pPath, asmRef)
 						pl.asmFiles = asmUnit.Files
 						pl.asmKeys = make([][32]byte, len(asmUnit.Files))
 						pl.asmRefs = make([]ArtifactRef, len(asmUnit.Files))
@@ -422,7 +444,7 @@ func (d *Driver) buildReachableCodegenActions(
 				if pl.disableOpt {
 					pkgBackendOpts.OptLevel = backend.OptO0
 				}
-				d.appendLazyShardCodegenTasks(pl, diskCache, codegenSem, pkgBackendOpts, cgTID, counters, trace, addTask)
+				d.appendLazyShardCodegenTasks(pl, diskCache, codegenSem, pkgBackendOpts, prep.traceState, counters, trace, addTask)
 
 				if !pl.asmHit && len(pl.asmFiles) > 0 {
 					for ai, af := range pl.asmFiles {
@@ -450,22 +472,23 @@ func (d *Driver) buildReachableCodegenActions(
 								}
 								defer release()
 
+								cgLane := trace.acquireLane()
 								llvmStart := time.Now()
 								out, cerr := irCompiler.CompileIR(asmFile.IR, backendOpts)
 								if cerr != nil {
+									trace.releaseLane(cgLane)
 									return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm plan9asm %s (%s): %w", pPath, asmFile.Name, cerr)
 								}
 								payload, perr := selectBackendArtifact(out, backendOpts)
 								if perr != nil {
+									trace.releaseLane(cgLane)
 									return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm plan9asm %s (%s): %w", pPath, asmFile.Name, perr)
 								}
 								llvmEnd := time.Now()
+								trace.releaseLane(cgLane)
 								counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
-								trace.recordSpan("llvm:plan9asm:"+pPath+":"+asmFile.Name, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
-									"pkg":   pPath,
-									"file":  asmFile.Name,
-									"bytes": len(payload),
-								})
+								llvmRef := trace.recordSpan("llvm:plan9asm:"+pPath+":"+asmFile.Name, "stage7", cgLane, llvmStart, llvmEnd, map[string]any{"pkg": pPath, "file": asmFile.Name, "bytes": len(payload)})
+								prep.traceState.recordCodegen(pPath, true, llvmRef)
 								ref, serr := diskCache.PutBytes(asmKey, payload)
 								if serr != nil {
 									return ArtifactRef{}, fmt.Errorf("dag: cache L3 asm artifact %s (%s): %w", pPath, asmFile.Name, serr)
@@ -525,9 +548,13 @@ func (d *Driver) compileReachableCGUs(
 	metrics *BuildMetrics,
 	trace *traceRecorder,
 ) (map[string][]ArtifactRef, error) {
+	var midSem *prioritySem
+	if pool := buildWorkerPoolFrom(ctx); pool != nil {
+		midSem = pool.midSem
+	}
 	var counters codegenCounters
-	actions, plans := d.buildReachableCodegenActions(
-		cfg, prep, diskCache, sched.maxWorkers, codegenSem, gcProf, coroMode, baseCodegenCfg, backendOpts, &counters, trace,
+	actions, plans := d.buildReachableCodegenActionsWithMidSem(
+		cfg, prep, diskCache, sched.maxWorkers, midSem, codegenSem, gcProf, coroMode, baseCodegenCfg, backendOpts, &counters, trace,
 	)
 
 	if len(actions) > 0 {

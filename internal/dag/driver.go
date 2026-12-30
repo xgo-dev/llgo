@@ -83,16 +83,17 @@ type PackageArtifact struct {
 // StatIndex, L1/L2 in-memory caches, Stage 3 PlanCache, L3/L4 DiskCache,
 // ArtifactFlight single-flight deduplication, and bounded DAG scheduling.
 type Driver struct {
-	backend   backend.Backend
-	memory    MemoryBudget
-	diskCache *DiskCache
-	statIndex *StatIndex
-	l1Cache   *ByteCache[[32]byte, *l1Entry]
-	l2Cache   *ByteCache[[32]byte, *l2Entry]
-	planCache *ipa.PlanCache
-	objFlight ArtifactFlight
-	clangPath string
-	shardOpts lir.ShardOptions
+	backend     backend.Backend
+	memory      MemoryBudget
+	diskCache   *DiskCache
+	statIndex   *StatIndex
+	l1Cache     *ByteCache[[32]byte, *l1Entry]
+	l2Cache     *ByteCache[[32]byte, *l2Entry]
+	planCache   *ipa.PlanCache
+	objFlight   ArtifactFlight
+	frontFlight frontFlight
+	clangPath   string
+	shardOpts   lir.ShardOptions
 
 	tcMu       sync.Mutex
 	goTC       *toolchain.GoToolchain
@@ -298,7 +299,6 @@ func (d *Driver) buildWithGraph(
 
 	totalStart := time.Now()
 	metrics := &BuildMetrics{}
-	trace := newTraceRecorder(cfg.DebugTrace != "")
 
 	diskCache, err := d.effectiveDiskCacheForConfig(cfg)
 	if err != nil {
@@ -310,7 +310,14 @@ func (d *Driver) buildWithGraph(
 	defer diskWriter.Close()
 	statIndexPath := filepath.Join(diskCache.Dir(), "statindex.bin")
 
-	sched := d.newSessionScheduler(cfg.Jobs)
+	pool := d.resolveWorkerPool(ctx, cfg.Jobs)
+	ctx = withBuildWorkerPool(ctx, pool)
+	sched := d.newSessionScheduler(pool.maxWorkers)
+	sharedTrace, testPkg := traceFromContext(ctx)
+	trace := sharedTrace
+	if trace == nil {
+		trace = newTraceRecorderWithLanes(cfg.DebugTrace != "", sched.maxWorkers)
+	}
 	prepared, err := d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, preloaded, diskCache, diskWriter, sched, metrics, trace)
 	if err != nil {
 		return nil, metrics, err
@@ -346,10 +353,9 @@ func (d *Driver) buildWithGraph(
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, false, true)
 	applyPreparedFaultBackendOpts(&backendOpts, prepared)
 
-	// Share a single codegen semaphore between package shards and the concurrent runtime unit.
-	codegenSem := newPrioritySem(max(sched.maxWorkers, 1))
-	rtCh := d.startRuntimeUnitAsync(ctx, diskCache, prepared, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, sched.maxWorkers, codegenSem, trace)
-	pkgRefs, err := d.compileReachableCGUs(ctx, cfg, prepared, diskCache, sched, codegenSem, gcProf, coroMode, baseCodegenCfg, backendOpts, metrics, trace)
+	// Share the session/driver concurrency pools across package shards, runtime unit, and link.
+	rtCh := d.startRuntimeUnitAsync(ctx, diskCache, prepared, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, sched.maxWorkers, pool.codegenSem, trace)
+	pkgRefs, err := d.compileReachableCGUs(ctx, cfg, prepared, diskCache, sched, pool.codegenSem, gcProf, coroMode, baseCodegenCfg, backendOpts, metrics, trace)
 	var rtRes synthRuntimeResult
 	if rtCh != nil {
 		rtRes = <-rtCh
@@ -364,6 +370,8 @@ func (d *Driver) buildWithGraph(
 
 	// Stage 7 Link: pure-Go runtime unit + synthesized LIR entry main (or
 	// llgo.entry.cinit for host-owned/library builds) + L4 LinkKey cache.
+	linkLane := trace.acquireLane()
+	defer func() { trace.releaseLane(linkLane) }()
 	linkStart := time.Now()
 	outPath, err := resolveOutputPath(cfg, prepared.spec, prepared.entryNode)
 	if err != nil {
@@ -588,14 +596,22 @@ func (d *Driver) buildWithGraph(
 	releasePreparedForLink(prepared)
 	diskWriter.Go(func() { _ = d.statIndex.SaveFile(statIndexPath) })
 
+	releaseLinkSlot, linkSemErr := d.acquireLinkSlot(ctx, pool)
+	if linkSemErr != nil {
+		return nil, metrics, linkSemErr
+	}
 	relinked, artifactSize, err := linkAndFinalizeArtifact(
 		ctx, diskCache, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs,
 	)
+	releaseLinkSlot()
 	if err != nil {
 		return nil, metrics, err
 	}
 
 	linkEnd := time.Now()
+	linkTID := linkLane
+	trace.releaseLane(linkLane)
+	linkLane = 0
 	metrics.Relinked = relinked
 	metrics.ArtifactSizeBytes = artifactSize
 	metrics.StageDurations.Link = linkEnd.Sub(linkStart)
@@ -603,21 +619,7 @@ func (d *Driver) buildWithGraph(
 	d.setLastMetrics(metrics)
 	diskWriter.Close()
 
-	trace.recordSpan("link", "stage7", 1, linkStart, linkEnd, map[string]any{
-		"relinked":   relinked,
-		"size_bytes": artifactSize,
-		"output":     outPath,
-	})
-	trace.recordSpan("build", "pipeline", 0, totalStart, linkEnd, map[string]any{
-		"plan_cache_hit":             metrics.PlanCacheHit,
-		"dep_summaries_decoded":      metrics.DepSummariesDecoded,
-		"specialize_rewrites":        metrics.SpecializeRewrites,
-		"specialize_packages_pruned": metrics.SpecializePackagesPruned,
-		"cgus_rebuilt":               metrics.CGUsRebuilt,
-		"cgus_cache_hit":             metrics.CGUsCacheHit,
-		"relinked":                   metrics.Relinked,
-	})
-	if err := trace.writeFile(cfg.DebugTrace); err != nil {
+	if err := finishBuildTrace(trace, sharedTrace, testPkg, prepared.traceState, linkTID, totalStart, linkStart, linkEnd, outPath, metrics, cfg.DebugTrace); err != nil {
 		return nil, metrics, err
 	}
 
@@ -653,7 +655,6 @@ func (d *Driver) InspectPackages(
 
 	totalStart := time.Now()
 	metrics := &BuildMetrics{}
-	trace := newTraceRecorder(cfg.DebugTrace != "")
 
 	diskCache, err := d.effectiveDiskCacheForConfig(cfg)
 	if err != nil {
@@ -662,6 +663,7 @@ func (d *Driver) InspectPackages(
 	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
 	defer diskWriter.Close()
 	sched := d.newSessionScheduler(cfg.Jobs)
+	trace := newTraceRecorderWithLanes(cfg.DebugTrace != "", sched.maxWorkers)
 	prepared, err := d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, nil, diskCache, diskWriter, sched, metrics, trace)
 	if err != nil {
 		return nil, metrics, err
@@ -693,13 +695,15 @@ func (d *Driver) InspectPackages(
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, true, emitObject)
 
 	out := make(map[string]*PackageArtifact, len(prepared.reachableOrder))
-	for i, pkgPath := range prepared.reachableOrder {
+	for _, pkgPath := range prepared.reachableOrder {
 		pkgBackendOpts, gcErr := pkgBackendOptions(backendOpts, cfg, prepared, pkgPath)
 		if gcErr != nil {
 			return nil, metrics, gcErr
 		}
 		br := d.makeBodyReader(ctx, cfg, prepared, diskCache)
-		cgu, midDur, lowDur, err := d.lowerPackageToCGU(ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, 10+i, trace)
+		lane := trace.acquireLane()
+		cgu, midDur, lowDur, err := d.lowerPackageToCGU(ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, lane, trace)
+		trace.releaseLane(lane)
 		if err != nil {
 			return nil, metrics, err
 		}

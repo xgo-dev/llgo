@@ -132,7 +132,7 @@ func (d *Driver) compileAndCachePlannedShard(
 	diskCache *DiskCache,
 	codegenSem *prioritySem,
 	backendOpts backend.Options,
-	cgTID int,
+	tState *buildTraceState,
 	counters *codegenCounters,
 	trace *traceRecorder,
 ) (ArtifactRef, error) {
@@ -143,6 +143,9 @@ func (d *Driver) compileAndCachePlannedShard(
 		return ArtifactRef{}, aerr
 	}
 	defer release()
+
+	cgLane := trace.acquireLane()
+	defer trace.releaseLane(cgLane)
 
 	shardCGU, shardID, merr := lease.materializeAndRelease(shardIdx)
 	if merr != nil {
@@ -172,18 +175,20 @@ func (d *Driver) compileAndCachePlannedShard(
 	}
 	llvmEnd := time.Now()
 	counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
+	var llvmRef traceSpanRef
 	if singleShard {
-		trace.recordSpan("llvm:"+pPath, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
+		llvmRef = trace.recordSpan("llvm:"+pPath, "stage7", cgLane, llvmStart, llvmEnd, map[string]any{
 			"pkg":   pPath,
 			"bytes": len(payload),
 		})
 	} else {
-		trace.recordSpan("llvm:"+shardID, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
+		llvmRef = trace.recordSpan("llvm:"+shardID, "stage7", cgLane, llvmStart, llvmEnd, map[string]any{
 			"pkg":   pPath,
 			"shard": shardID,
 			"bytes": len(payload),
 		})
 	}
+	tState.recordCodegen(pPath, false, llvmRef)
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	ref, serr := putCachedObjectRef(diskCache, storeKey, payload, out.PCLN, needPCLN)
 	if serr != nil {
@@ -209,7 +214,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 	diskCache *DiskCache,
 	codegenSem *prioritySem,
 	backendOpts backend.Options,
-	cgTID int,
+	tState *buildTraceState,
 	counters *codegenCounters,
 	trace *traceRecorder,
 	addTask func(weight int64, fn func(context.Context) error),
@@ -254,7 +259,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 				leasedToCompile = true
 				return d.compileAndCachePlannedShard(
 					tCtx, lease, 0, pPath, true, preKey, &cguKey, taskWeight,
-					diskCache, codegenSem, backendOpts, cgTID, counters, trace,
+					diskCache, codegenSem, backendOpts, tState, counters, trace,
 				)
 			})
 			if err != nil {
@@ -303,7 +308,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 				leasedToCompile = true
 				return d.compileAndCachePlannedShard(
 					tCtx, lease, shardIdx, pPath, false, shardKey, nil, taskWeight,
-					diskCache, codegenSem, backendOpts, cgTID, counters, trace,
+					diskCache, codegenSem, backendOpts, tState, counters, trace,
 				)
 			})
 			if err != nil {
