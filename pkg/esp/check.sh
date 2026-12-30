@@ -20,6 +20,10 @@
 #     window, so host tests drive them with a fake word map),
 #   - `go test -tags esp32c3` over the C3-ported packages, coverage-gated at
 #     the same threshold (the same injectable-register-window shape),
+#   - a cross-check of the hand-transcribed register tables against the
+#     ESP-IDF SOC headers (`go run ./pkg/esp/internal/regscheck`); it is
+#     skipped with a note when no ESP-IDF tree is found (ESP_REQUIRE_REGSCHECK=1
+#     turns the skip into a failure),
 #   - a type-check of both baremetal profiles
 #     (`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile),
 #   - cross-target builds of a few demos through dev/test_esp_demos.sh,
@@ -48,6 +52,9 @@
 #                           clears it)
 #   ESP_REQUIRE_C_COV=1     fail instead of skip when the clang/llvm-cov
 #                           toolchain is missing (the dedicated step sets it)
+#   ESP_IDF_DIR=path        ESP-IDF tree for the register-table cross-check
+#                           (also $IDF_PATH, ~/esp/idf-v611, ~/esp/esp-idf)
+#   ESP_REQUIRE_REGSCHECK=1 fail instead of skip when no ESP-IDF tree is found
 #
 # esp-emu instances cannot run concurrently: do not run the emulator smoke
 # in parallel with another emulator session.
@@ -178,6 +185,22 @@ echo "== go vet (host)"
 if ! go vet ./pkg/esp/...; then
 	echo "VET FAILED"
 	fail=1
+fi
+
+echo
+echo "== register tables vs ESP-IDF SOC headers (regscheck)"
+regs_rc=0
+regs_out="$(go run ./pkg/esp/internal/regscheck 2>&1)" || regs_rc=$?
+printf '%s\n' "$regs_out"
+if [[ "$regs_rc" != 0 ]]; then
+	echo "REGSCHECK FAILED"
+	fail=1
+elif [[ "$regs_out" == *"no ESP-IDF tree found"* ]]; then
+	echo "SKIP regscheck: no ESP-IDF tree (set ESP_IDF_DIR or pass an IDF tree in ~/esp/idf-v611)"
+	if [[ "${ESP_REQUIRE_REGSCHECK:-0}" == 1 ]]; then
+		echo "FAIL regscheck: ESP_REQUIRE_REGSCHECK=1"
+		fail=1
+	fi
 fi
 
 echo
