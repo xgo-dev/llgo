@@ -1,8 +1,8 @@
-//go:build !(llgo && baremetal && (esp32s31 || esp32c3))
+//go:build !(llgo && baremetal && (esp32s31 || esp32c3 || esp32s3))
 
 // Host build (go build / go vet / gopls) and baremetal targets without a
-// register backend: the sleep backend only exists for the ESP32-S31 and
-// ESP32-C3 baremetal targets, so every hardware entry reports
+// register backend: the sleep backend only exists for the ESP32-S31,
+// ESP32-C3 and ESP32-S3 baremetal targets, so every hardware entry reports
 // errUnsupported instead of pretending the chip slept. Nothing here is
 // meant to run on a host.
 package sleep

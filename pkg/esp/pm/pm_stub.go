@@ -1,7 +1,7 @@
-//go:build !(llgo && baremetal && esp32s31)
+//go:build !(llgo && baremetal && (esp32s31 || esp32s3))
 
-// Host build (go build / go vet / gopls) and baremetal targets without an
-// S31 clock-tree backend: the policy layer still tracks locks and the
+// Host build (go build / go vet / gopls) and baremetal targets without a
+// clock-tree backend: the policy layer still tracks locks and the
 // configuration, but there is nothing to program, so every hardware switch
 // reports errUnsupported instead of pretending the core changed frequency.
 package pm
@@ -14,6 +14,6 @@ var hwSetCPUFreq = func(mhz int) int32 {
 }
 
 // hwSetIdleLightSleep is the backend hook that installs or clears the idle
-// light-sleep hook. Targets without an S31 idle backend keep the no-op: the
-// policy still tracks the allowed state.
+// light-sleep hook. Targets without an idle light-sleep backend keep the
+// no-op: the policy still tracks the allowed state.
 var hwSetIdleLightSleep = func(enable bool) {}

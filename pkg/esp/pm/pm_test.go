@@ -1,3 +1,5 @@
+//go:build !esp32s3
+
 // Host-build tests for the pm policy layer. A host build has no S31 clock
 // tree, so nothing here switches a real clock: the tests pin what the
 // pure-Go layer owns - the divider table and encoders, the frequency

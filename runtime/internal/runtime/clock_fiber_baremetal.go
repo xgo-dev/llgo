@@ -44,7 +44,13 @@ import _ "unsafe" // for go:linkname
 var baremetalTicksPerUs = uint64(baremetalCpuMHz)
 
 func baremetalClockRate() uint64 {
-	if t := baremetalClockTicksPerUs(); t != 0 {
+	if t := baremetalClockTicksPerUs(); t != 0 && uint64(t) != baremetalTicksPerUs {
+		// A CPU frequency switch (pkg/esp/pm on the S3) changes the rate of a
+		// cycle-counter clock. Rescale the cycles accumulated so far so the
+		// nanosecond reading stays continuous across the switch; the raw
+		// ticks folded in next are at the new rate.
+		old := baremetalTicksPerUs
+		baremetalClock.base = baremetalClock.base * old / uint64(t)
 		baremetalTicksPerUs = uint64(t)
 	}
 	return baremetalTicksPerUs
@@ -89,7 +95,11 @@ func baremetalCycles() uint64 {
 // deadlines and never calls this. See runtimeNano in lib/runtime for the
 // per-target gate.
 func BaremetalNanoTime() int64 {
-	return int64(baremetalCycles() * 1000 / baremetalClockRate())
+	// Read the rate first: it rescales the accumulated cycles when the
+	// clock rate changed (a CPU frequency switch), and the cycles read
+	// below must already be on the new scale before the division.
+	rate := baremetalClockRate()
+	return int64(baremetalCycles() * 1000 / rate)
 }
 
 // baremetalWallBase anchors the wall clock: the Unix-nanosecond reading the

@@ -1,11 +1,19 @@
 /* Monotonic clock for the ESP32-S3 fiber runtime.
  *
  * Reads the Xtensa CCOUNT cycle counter, which ticks at the CPU frequency.
- * The ROM boot loader leaves the ESP32-S3 CPU on the 40 MHz XTAL clock and
- * llgo's startup code does not raise it, so the nominal rate in
- * z_clock_freq_esp32s3.go matches the hardware. llgoTimeTicksPerUs returns
- * 0 to tell the Go side to keep that nominal rate.
+ * llgo's S3 startup brings the CPU up to 240 MHz from the 480 MHz BBPLL (see
+ * targets/device/esp/esp32s3.c), and the pm package updates the rate on
+ * every CPU frequency switch through llgoS3SetTicksPerUs. The Go side
+ * re-reads llgoTimeTicksPerUs on every conversion, so the nominal in
+ * z_clock_freq_esp32s3.go is only the starting value.
  */
+unsigned int llgoS3TicksPerUs = 240;
+
+void llgoS3SetTicksPerUs(unsigned int mhz)
+{
+    llgoS3TicksPerUs = mhz;
+}
+
 unsigned int llgoXtensaCycle(void)
 {
     unsigned int v;
@@ -15,5 +23,5 @@ unsigned int llgoXtensaCycle(void)
 
 unsigned int llgoTimeTicksPerUs(void)
 {
-    return 0;
+    return llgoS3TicksPerUs;
 }

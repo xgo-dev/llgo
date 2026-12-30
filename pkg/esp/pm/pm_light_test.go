@@ -1,3 +1,5 @@
+//go:build !esp32s3
+
 // Host-build tests for the idle-hook readiness check and the NoLightSleep
 // helpers' error handling.
 package pm

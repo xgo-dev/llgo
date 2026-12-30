@@ -45,7 +45,14 @@ static inline void esp_usb_sj_flush(void) {
 
 static void esp_uart0_push(const uint8_t *buf, size_t len) {
   for (size_t i = 0; i < len; i++) {
-    while (((ESP_UART0_STATUS_REG >> 16) & 0x3FFu) >= ESP_UART0_TXFIFO_FULL) {
+    /* A UART0 that is not clocked (for instance after a light sleep
+     * dropped the HP domain's clock) never drains the TX FIFO; bound the
+     * wait so the console degrades to dropped output instead of hanging. */
+    int spin = USB_SJ_FLUSH_SPIN;
+    while (((ESP_UART0_STATUS_REG >> 16) & 0x3FFu) >= ESP_UART0_TXFIFO_FULL && spin-- > 0) {
+    }
+    if (spin <= 0) {
+      return;
     }
     ESP_UART0_FIFO_REG = buf[i];
   }

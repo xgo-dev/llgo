@@ -1,3 +1,5 @@
+//go:build !esp32s3
+
 package pm
 
 // The ESP32-S31 CPU clock divider table, copied from IDF v6.1.1
