@@ -1,5 +1,5 @@
-//go:build !tinygo.riscv32
+//go:build !tinygo.riscv32 && !xtensa
 
 package runtime
 
-const divRiscv32LLGoFiles = ""
+const div64LLGoFiles = ""

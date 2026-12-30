@@ -1,4 +1,5 @@
-/* Optimized word-block memmove/memcpy for RV32IMC baremetal (ESP32-C3/S31).
+/* Optimized word-block memmove/memcpy for baremetal targets whose libc
+ * memmove is a byte loop: RV32IMC (ESP32-C3/S31) and Xtensa (ESP32-S3).
  *
  * The newlib-esp32 RV32 build compiles only its PREFER_SIZE_OVER_SPEED
  * variant, whose memmove and memcpy are plain byte loops (~7 cycles/byte on
@@ -224,6 +225,23 @@ static LLGO_NO_BUILTIN void *llgo_copy_backward(void *dstp, const void *srcp, si
     return dstp;
 }
 
+/* Ascending non-overlapping copy. Xtensa's newlib ships a 16-byte-blocked
+ * assembly memcpy, faster than the word-block C forward loop (the copy bench
+ * on ESP32-S3 measured 0.65 vs 0.96 cycles/byte), while its memmove is the
+ * generic C byte loop; so on Xtensa the ascending half of llgoMemmove hands
+ * off to the library memcpy. The local declaration names the libc symbol
+ * directly: only memmove is wrapped on Xtensa (see z_wrap_symbols_xtensa.go),
+ * so this resolves to newlib's assembly routine. */
+#if defined(__XTENSA__)
+extern void *memcpy(void *dst, const void *src, size_t n);
+static LLGO_NO_BUILTIN void *llgo_forward(void *dst, const void *src, size_t n)
+{
+    return memcpy(dst, src, n);
+}
+#else
+#define llgo_forward(dst, src, n) llgo_copy_forward((dst), (src), (n))
+#endif
+
 LLGO_NO_BUILTIN void *llgoMemmove(void *dst, const void *src, size_t n)
 {
     if (n == 0u || dst == src) {
@@ -233,14 +251,14 @@ LLGO_NO_BUILTIN void *llgoMemmove(void *dst, const void *src, size_t n)
         (uintptr_t)dst - (uintptr_t)src < n) {
         return llgo_copy_backward(dst, src, n);
     }
-    return llgo_copy_forward(dst, src, n);
+    return llgo_forward(dst, src, n);
 }
 
 /* llgoMemcpy follows the forward path: overlapping inputs are undefined, so
  * the direction check would only add a branch to every append. */
 LLGO_NO_BUILTIN void *llgoMemcpy(void *dst, const void *src, size_t n)
 {
-    return llgo_copy_forward(dst, src, n);
+    return llgo_forward(dst, src, n);
 }
 
 /* llgoMemset: byte head until the destination is word aligned, word fill

@@ -17,18 +17,20 @@ func espAtomicRiscv32File() string {
 	return filepath.Join(env.LLGoROOT(), "internal", "crosscompile", "rtlib", "atomic_esp_rv32.c")
 }
 
-// divRiscv32File is LLGo's vendored 64-bit integer division for riscv32
-// targets (RV32IMC: no 64-bit divide instruction). compiler-rt's di-division
-// builtins are shift-subtract loops (~1050 cycles/divide for large operands);
-// the vendored implementation uses the hardware divider on 32-bit-friendly
-// shapes and Knuth algorithm D otherwise (~230 cycles/divide), with weak
-// symbols so pure-C links still resolve against it via the builtins archive.
-func divRiscv32File() string {
+// divFile is LLGo's vendored 64-bit integer division for 32-bit targets whose
+// hardware divider is only 32 bits wide (RV32IMC and Xtensa). compiler-rt's
+// di-division builtins are shift-subtract loops (measured ~1050 cycles/divide
+// for large operands on RV32 and ~1700 on the Xtensa ESP32-S3); the vendored
+// implementation uses the hardware divider on 32-bit-friendly shapes and
+// Knuth algorithm D otherwise (~230 cycles/divide on RV32, ~195 on the
+// ESP32-S3), with weak symbols so pure-C links still resolve against it via
+// the builtins archive.
+func divFile() string {
 	return filepath.Join(env.LLGoROOT(), "runtime", "internal", "runtime", "_wrap", "divdi3_riscv32.c")
 }
 
 // divExcludedBuiltins lists the compiler-rt di-division members replaced by
-// divRiscv32File. Exclusion is required, not just the weak override: lld
+// divFile. Exclusion is required, not just the weak override: lld
 // registers lazy archive symbols in link-line order, and -lclang_builtins
 // precedes the llgo runtime archives, so a strong member would win the race
 // against the runtime's weak definition.
@@ -41,10 +43,10 @@ var divExcludedBuiltins = map[string]bool{
 	"umoddi3.c":    true,
 }
 
-// llgoRiscv32DivFiles swaps the compiler-rt di-division builtins for
-// divRiscv32File on riscv32 targets.
-func llgoRiscv32DivFiles(target string, files []string) []string {
-	if !strings.Contains(target, "riscv32") {
+// llgoDivFiles swaps the compiler-rt di-division builtins for divFile on the
+// targets with a 32-bit-only hardware divider (riscv32 and xtensa).
+func llgoDivFiles(target string, files []string) []string {
+	if !strings.Contains(target, "riscv32") && target != "xtensa" {
 		return files
 	}
 	out := files[:0]
@@ -54,7 +56,7 @@ func llgoRiscv32DivFiles(target string, files []string) []string {
 		}
 		out = append(out, f)
 	}
-	return append(out, divRiscv32File())
+	return append(out, divFile())
 }
 
 func platformSpecifiedFiles(builtinsDir, target string) []string {
@@ -171,7 +173,7 @@ func GetCompilerRTCompileConfig(baseDir, target string) compile.CompileConfig {
 		Groups: []compile.CompileGroup{
 			{
 				OutputFileName: fmt.Sprintf("libclang_builtins-%s.a", target),
-				Files: llgoRiscv32DivFiles(target, withPlatformSpecifiedFiles(baseDir, target, []string{
+				Files: llgoDivFiles(target, withPlatformSpecifiedFiles(baseDir, target, []string{
 					filepath.Join(baseDir, "lib", "builtins", "absvdi2.c"),
 					filepath.Join(baseDir, "lib", "builtins", "absvsi2.c"),
 					filepath.Join(baseDir, "lib", "builtins", "absvti2.c"),

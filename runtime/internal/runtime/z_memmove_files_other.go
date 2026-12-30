@@ -1,5 +1,5 @@
-//go:build !tinygo.riscv32
+//go:build !tinygo.riscv32 && !xtensa
 
 package runtime
 
-const memmoveRiscv32LLGoFiles = ""
+const memmoveLLGoFiles = ""
