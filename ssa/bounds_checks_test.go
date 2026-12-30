@@ -346,3 +346,56 @@ func boundsCheckModeIR(t *testing.T, disable bool) string {
 	b.EndBuild()
 	return pkg.String()
 }
+
+func TestBoundsCheckFallbackWithoutPanicIndexSite(t *testing.T) {
+	// Older runtime roots may not define the optional PanicIndexSite entry.
+	// Bounds checks must still lower to the standard signed/unsigned panic
+	// helpers instead of panicking during compilation.
+	prog := ssa.NewProgram(&ssa.Target{GOOS: "linux", GOARCH: "386"})
+	t.Cleanup(prog.Dispose)
+	rt := types.NewPackage(ssa.PkgRuntime, "runtime")
+	addPanic := func(name string, idxType types.Type) {
+		params := types.NewTuple(
+			types.NewVar(0, nil, "x", idxType),
+			types.NewVar(0, nil, "y", types.Typ[types.Int]),
+		)
+		sig := types.NewSignatureType(nil, nil, nil, params, nil, false)
+		rt.Scope().Insert(types.NewFunc(0, rt, name, sig))
+	}
+	addPanic("PanicIndex", types.Typ[types.Int])
+	addPanic("PanicIndexU", types.Typ[types.Uint])
+	nilSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(types.NewVar(0, nil, "b", types.Typ[types.Bool])), nil, false)
+	rt.Scope().Insert(types.NewFunc(0, rt, "AssertNilDeref", nilSig))
+	prog.SetRuntime(rt)
+
+	pkg := prog.NewPackage("bounds", "example.com/bounds")
+	for _, tc := range []struct {
+		name string
+		idx  types.Type
+		want string
+	}{
+		{"signed", types.Typ[types.Int], "PanicIndex\""},
+		{"unsigned", types.Typ[types.Uint], "PanicIndexU\""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := types.NewTuple(
+				types.NewVar(0, nil, "a", types.NewPointer(types.NewArray(types.Typ[types.Byte], 4))),
+				types.NewVar(0, nil, "i", tc.idx),
+			)
+			sig := types.NewSignatureType(nil, nil, nil, params, nil, false)
+			fn := pkg.NewFunc("check_"+tc.name, sig, ssa.GoDecl)
+			b := fn.MakeBody(1)
+			b.IndexAddr(fn.Param(0), fn.Param(1))
+			b.Return()
+			b.EndBuild()
+			ir := pkg.String()
+			if !strings.Contains(ir, tc.want) {
+				t.Fatalf("fallback IR missing %s:\n%s", tc.want, ir)
+			}
+			if strings.Contains(ir, "PanicIndexSite") {
+				t.Fatalf("fallback IR unexpectedly references PanicIndexSite:\n%s", ir)
+			}
+		})
+	}
+}

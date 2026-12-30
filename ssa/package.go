@@ -17,7 +17,6 @@
 package ssa
 
 import (
-	"strings"
 	"crypto/sha256"
 	"fmt"
 	"go/token"
@@ -26,6 +25,7 @@ import (
 	"maps"
 	"runtime"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/xgo-dev/llgo/internal/env"
@@ -1091,6 +1091,18 @@ func (p Package) MaterializePreserveSyms() {
 	global.SetInitializer(init)
 	global.SetLinkage(llvm.AppendingLinkage)
 	global.SetSection("llvm.metadata")
+}
+
+// hasRuntimeFunc reports whether the loaded runtime scope defines fnName.
+// It lets lowering use optional runtime entries (such as the 32-bit
+// PanicIndexSite diagnostic) without breaking older runtime roots.
+func (p Package) hasRuntimeFunc(fnName string) bool {
+	rtPkg := p.Prog.runtime()
+	if rtPkg == nil || rtPkg.Scope() == nil {
+		return false
+	}
+	_, ok := rtPkg.Scope().Lookup(fnName).(*types.Func)
+	return ok
 }
 
 func (p Package) rtFunc(fnName string) Expr {

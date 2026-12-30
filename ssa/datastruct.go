@@ -317,7 +317,7 @@ func (b Builder) checkIndex(idx Expr, max Expr) Expr {
 			hi := Expr{castInt(b, hi64, prog.Uint64(), hiType), hiType}
 			b.InlineCall(fn, hi, lo, max)
 			b.Jump(blks[0])
-		} else {
+		} else if b.Pkg.hasRuntimeFunc("PanicIndexSite") {
 			// Non-extended emit, with the continuation block's address as a
 			// third argument: the runtime prints it verbatim, which pins
 			// the exact bounds check without any traceback support.
@@ -331,6 +331,18 @@ func (b Builder) checkIndex(idx Expr, max Expr) Expr {
 			// ends in unreachable instead of the post-call self jump the
 			// noreturn-free original shape needed.
 			b.impl.CreateUnreachable()
+		} else {
+			// Older runtimes (for example a hosted LLGO_ROOT from another
+			// checkout) do not provide the optional site-capture entry.
+			// Keep the bounds check correct and fall back to the standard
+			// panic entry; the site address is diagnostic-only.
+			panicIndex := "PanicIndexU"
+			if signed {
+				panicIndex = "PanicIndex"
+			}
+			fn := b.Pkg.rtFunc(RuntimeSymbol(panicIndex, "PanicIndex", "PanicIndexU", "PanicExtendIndex", "PanicExtendIndexU"))
+			b.InlineCall(fn, nativeIdx, max)
+			b.Jump(blks[0])
 		}
 		b.SetBlockEx(blks[1], AtEnd, false)
 		b.blk.last = blks[1].last
