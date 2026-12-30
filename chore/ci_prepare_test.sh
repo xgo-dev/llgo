@@ -721,6 +721,31 @@ assert cmds[1].startswith("release create v1.2.0 --generate-notes --verify-tag .
 assert "--prerelease" not in cmds[1]
 assert outs.get("created") == "true"
 print("PASS [release.yml publish unit tests]: existing-release clobber upload, new prerelease create, and new stable create verified")
+
+# 9) Verify PR/push cache parity in ci.yml (no pre-run push wipe; post-run ci_prune_cache.sh).
+ci_raw = open(os.path.join(root, ".github/workflows/ci.yml"), encoding="utf-8").read()
+assert "mindepth 1 -delete" not in ci_raw, "ci.yml must not wipe LLGO_CACHE before push runs (breaks PR/push parity)"
+assert "ci_prune_cache.sh" in ci_raw, "ci.yml must prune stale push cache via chore/ci_prune_cache.sh after runs"
+with tempfile.TemporaryDirectory() as td:
+    cdir = os.path.join(td, "cache")
+    os.makedirs(os.path.join(cdir, "olddir"), exist_ok=True)
+    os.makedirs(os.path.join(cdir, "newdir"), exist_ok=True)
+    oldf = os.path.join(cdir, "olddir", "stale.bin")
+    with open(oldf, "wb") as fh:
+        fh.write(b"x" * (2 * 1024 * 1024))
+    mark = os.path.join(td, "cache.mark")
+    open(mark, "wb").close()
+    os.utime(oldf, (1700000000, 1700000000))
+    os.utime(mark, (1700000100, 1700000100))
+    newf = os.path.join(cdir, "newdir", "fresh.bin")
+    with open(newf, "wb") as fh:
+        fh.write(b"y" * 1024)
+    os.utime(newf, (1700000200, 1700000200))
+    subprocess.run(["bash", os.path.join(root, "chore/ci_prune_cache.sh"), cdir, mark, "1"], check=True)
+    assert not os.path.exists(oldf), "stale file must be pruned when over threshold"
+    assert not os.path.exists(os.path.join(cdir, "olddir")), "empty stale dir must be pruned"
+    assert os.path.exists(newf), "fresh file newer than mark must be preserved"
+print("PASS [ci.yml cache parity & ci_prune_cache.sh]: verified")
 PYEOF
 fi
 
