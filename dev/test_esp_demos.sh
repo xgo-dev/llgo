@@ -34,6 +34,7 @@ demos=(
 	esp-periph-s31:esp32s31-flash
 	esp-sleep-s31:esp32s31-flash
 	esp-fs-s31:esp32s31-flash
+	esp-twai-s31:esp32s31-flash
 	esp-ota-s31:esp32s31-f-flash
 	esp-lpcore-s31:esp32s31-flash
 	esp-sleep-c3:esp32c3-flash
