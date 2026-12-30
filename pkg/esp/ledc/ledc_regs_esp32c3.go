@@ -71,7 +71,7 @@ const (
 	// GPIO matrix output routing (gpio_reg.h:3882; io_mux_reg.h:120,163).
 	gpioBase          uintptr = 0x60004000
 	ioMuxBase         uintptr = 0x60009000
-	ioMuxFirstOffset  uintptr = 0x04 // GPIO0_U at IO_MUX+0x04 on the S3
+	ioMuxFirstOffset  uintptr = 0x04 // GPIO0_U at IO_MUX+0x04
 	ioMuxStride       uintptr = 4
 	ioMuxMcuSelMsk    uint32  = 0x7 << 12
 	ioMuxMcuSelGpio   uint32  = 1 << 12

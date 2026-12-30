@@ -1,7 +1,7 @@
 //go:build esp32c3
 
 // Register facts and chip hooks the shared baremetal I2S backend needs for
-// the ESP32-S3. Every value is transcribed from the ESP-IDF v6.1.1 headers
+// the ESP32-C3. Every value is transcribed from the ESP-IDF v6.1.1 headers
 // (paths relative to components/), with the line it comes from.
 //
 //	soc/esp32c3/register/soc/reg_base.h:44,6,23,27  I2S 0x6002D000, SYSTEM, GPIO, IO_MUX
