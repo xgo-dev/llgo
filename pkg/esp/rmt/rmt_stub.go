@@ -1,4 +1,4 @@
-//go:build !(llgo && baremetal && (esp32s31 || esp32s3))
+//go:build !(llgo && baremetal && (esp32c3 || esp32s31 || esp32s3))
 
 // Host build: no RMT register window exists, so every binding reports
 // errUnsupported. The bindings are package-level variables so host tests can

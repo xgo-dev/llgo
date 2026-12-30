@@ -8,8 +8,10 @@
 //
 // # Hardware this API is shaped by
 //
-// The S31's RMT has eight channels in one group: TX0..TX3 (channels 0..3)
-// transmit and RX0..RX3 (channels 4..7) receive. Each channel owns 48 words of
+// The S31's and S3's RMT has eight channels in one group: TX0..TX3
+// (channels 0..3) transmit and RX0..RX3 (channels 4..7) receive. The C3 has
+// the legacy four-channel controller: only TX0/TX1 and RX0/RX1 exist, and
+// TX2+ / RX2+ are refused with ErrBadChannel. Each channel owns 48 words of
 // RMT memory; one word is a symbol of two (level, duration) pairs:
 //
 //	bits [14:0]  duration0, bit 15 level0
