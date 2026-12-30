@@ -18,7 +18,7 @@ func TestESP32C3FlashSectionPlacement(t *testing.T) {
 	err := appendESP32C3FlashSections(out, []*espImageSegment{
 		{addr: data, data: []byte{11, 12}},
 		{addr: code, data: []byte{1, 2, 3}},
-	})
+	}, espFlashImageSize)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,9 +31,49 @@ func TestESP32C3FlashSectionPlacement(t *testing.T) {
 func TestESP32C3FlashSectionBounds(t *testing.T) {
 	for _, offset := range []uint32{0, espFlashImageSize - 1} {
 		out := bytes.NewBuffer([]byte{0xe9})
-		if err := appendESP32C3FlashSections(out, []*espImageSegment{{addr: offset, data: []byte{1, 2}}}); err == nil {
+		if err := appendESP32C3FlashSections(out, []*espImageSegment{{addr: offset, data: []byte{1, 2}}}, espFlashImageSize); err == nil {
 			t.Errorf("accepted two bytes at offset %#x with a boot image present", offset)
 		}
+	}
+	// A flash larger than the 4 MiB XIP window still bounds the section by
+	// the declared capacity, not by the window constant.
+	out := bytes.NewBuffer([]byte{0xe9})
+	if err := appendESP32C3FlashSections(out, []*espImageSegment{{addr: 1 << 20, data: []byte{1}}}, 1<<20); err == nil {
+		t.Error("accepted a section beyond the 1 MiB flash")
+	}
+}
+
+func TestESPFlashCapacity(t *testing.T) {
+	for mb, want := range map[int]int{0: 4 << 20, 1: 1 << 20, 16: 16 << 20, 128: 128 << 20} {
+		if got := espFlashCapacity(mb); got != want {
+			t.Errorf("espFlashCapacity(%d) = %d, want %d", mb, got, want)
+		}
+	}
+}
+
+func TestESP32S3FlashLayout(t *testing.T) {
+	// A RAM image whose IROM and DROM payloads end past 4 MiB: rejected
+	// for a 4 MiB flash, accepted once the target declares 16 MiB.
+	const ramSize = 0x20000
+	iromAddr := uint32(0x42000000)
+	dromAddr := uint32(0x3c000000)
+	iromLen, dromLen := 3<<20, 2<<20
+	iromOff, dromOff, err := esp32s3FlashLayout(ramSize, iromAddr, iromLen, dromAddr, dromLen, 16<<20)
+	if err != nil {
+		t.Fatalf("16 MiB flash rejected: %v", err)
+	}
+	if iromOff != 0x20000 {
+		t.Errorf("irom offset = %#x, want 0x20000", iromOff)
+	}
+	if dromOff != 0x320000 {
+		t.Errorf("drom offset = %#x, want 0x320000", dromOff)
+	}
+	if _, _, err := esp32s3FlashLayout(ramSize, iromAddr, iromLen, dromAddr, dromLen, 4<<20); err == nil {
+		t.Error("layout ending past 4 MiB accepted for a 4 MiB flash")
+	}
+	// The exact end of the flash is still accepted.
+	if _, _, err := esp32s3FlashLayout(ramSize, iromAddr, iromLen, dromAddr, dromLen, dromOff+dromLen); err != nil {
+		t.Errorf("layout ending exactly at the flash end rejected: %v", err)
 	}
 }
 

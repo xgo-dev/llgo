@@ -21,7 +21,25 @@ type espImageSegment struct {
 	data []byte
 }
 
+// espFlashImageSize is the flash capacity assumed when a target does not
+// declare flash-size (MiB): the image header advertises 4 MiB and the image
+// file is grown to that size.
 const espFlashImageSize = 4 * 1024 * 1024
+
+// espFlashWindowSize is the XIP window the flash-mapped ESP32-C3/S31
+// layouts map the image into: targets/esp32c3-flash.memory.ld and
+// targets/esp32s31-flash.memory.ld both set FLASH_LEN to 4 MiB, so the
+// linker cannot place more image bytes than the window holds.
+const espFlashWindowSize = 4 * 1024 * 1024
+
+// espFlashCapacity returns the flash capacity in bytes from the target's
+// flash-size (MiB), falling back to the 4 MiB default.
+func espFlashCapacity(flashSizeMB int) int {
+	if flashSizeMB > 0 {
+		return flashSizeMB * 1024 * 1024
+	}
+	return espFlashImageSize
+}
 
 // parseESPFlashSize reads the flash size (MiB) from the target's format
 // detail string; an empty string keeps the format default.
@@ -86,6 +104,7 @@ func makeESPFirmareImage(infile, outfile, format, fmtDetail string) error {
 	if err != nil {
 		return err
 	}
+	flashCap := espFlashCapacity(flashSizeMB)
 
 	// Load all segments to be written to the image. These are actually ELF
 	// sections, not true ELF segments (similar to how esptool does it).
@@ -143,7 +162,7 @@ func makeESPFirmareImage(infile, outfile, format, fmtDetail string) error {
 	var s3IromOffset, s3DromOffset int
 	if chip == "esp32s3" && len(flashSegments) > 0 {
 		var err error
-		s3Irom, s3Drom, s3IromOffset, s3DromOffset, err = prepareESP32S3Flash(inf, segments, flashSegments)
+		s3Irom, s3Drom, s3IromOffset, s3DromOffset, err = prepareESP32S3Flash(inf, segments, flashSegments, flashCap)
 		if err != nil {
 			return err
 		}
@@ -163,7 +182,7 @@ func makeESPFirmareImage(infile, outfile, format, fmtDetail string) error {
 	//      offset equals outf.Len() because the app partition base (0x10000)
 	//      is itself page-aligned. Already-aligned images are untouched.
 	isFlashMappedSeg := func(s *espImageSegment) bool {
-		return s.addr >= 0x40000000 && s.addr < 0x40000000+espFlashImageSize
+		return s.addr >= 0x40000000 && s.addr < 0x40000000+espFlashWindowSize
 	}
 	if chip == "esp32s31" {
 		merged := make([]*espImageSegment, 0, len(segments))
@@ -313,7 +332,7 @@ func makeESPFirmareImage(infile, outfile, format, fmtDetail string) error {
 	}
 
 	if flashMapped {
-		if err := appendESP32C3FlashSections(outf, flashSegments); err != nil {
+		if err := appendESP32C3FlashSections(outf, flashSegments, flashCap); err != nil {
 			return err
 		}
 	}
@@ -322,11 +341,18 @@ func makeESPFirmareImage(infile, outfile, format, fmtDetail string) error {
 		appendESP32S3FlashSections(outf, s3Irom, s3IromOffset, s3Drom, s3DromOffset)
 	}
 
+	// The image must fit in the target's flash: the header tells the ROM
+	// the flash capacity, and the bootloader/partition table place the app
+	// inside it.
+	if outf.Len() > flashCap {
+		return fmt.Errorf("%s: image size %d bytes exceeds the %d MiB flash", chip, outf.Len(), flashCap>>20)
+	}
+
 	// QEMU (or more precisely, qemu-system-xtensa from Espressif) expects the
 	// image to be a certain size.
 	if makeImage {
-		// Use a default image size of 4MB.
-		grow := espFlashImageSize - outf.Len()
+		// Fill the image to the declared flash capacity.
+		grow := flashCap - outf.Len()
 		if grow > 0 {
 			fill := byte(0)
 			if flashMapped {
@@ -344,7 +370,7 @@ func makeESPFirmareImage(infile, outfile, format, fmtDetail string) error {
 // windows. Keep these windows in sync with targets/esp32c3-flash.memory.ld.
 func esp32c3FlashOffset(addr uint32) (uint32, bool) {
 	for _, base := range [...]uint32{0x42000000, 0x3c000000} {
-		if addr >= base && addr < base+espFlashImageSize {
+		if addr >= base && addr < base+espFlashWindowSize {
 			return addr - base, true
 		}
 	}
@@ -353,15 +379,15 @@ func esp32c3FlashOffset(addr uint32) (uint32, bool) {
 
 // The ROM loads only the checksummed SRAM image. Place mapped sections after
 // that image at the offsets the flash MMU will use at runtime.
-func appendESP32C3FlashSections(out *bytes.Buffer, sections []*espImageSegment) error {
+func appendESP32C3FlashSections(out *bytes.Buffer, sections []*espImageSegment, flashCap int) error {
 	sort.Slice(sections, func(i, j int) bool { return sections[i].addr < sections[j].addr })
 	for _, section := range sections {
 		offset := int(section.addr)
 		if offset < out.Len() {
 			return fmt.Errorf("ESP32-C3 flash section at offset %#x overlaps preceding image data", offset)
 		}
-		if len(section.data) > espFlashImageSize-offset {
-			return fmt.Errorf("ESP32-C3 flash section at offset %#x exceeds 4 MiB", offset)
+		if len(section.data) > flashCap-offset {
+			return fmt.Errorf("ESP32-C3 flash section at offset %#x exceeds the %d MiB flash", offset, flashCap>>20)
 		}
 		out.Write(bytes.Repeat([]byte{0xff}, offset-out.Len()))
 		out.Write(section.data)
@@ -384,7 +410,7 @@ func esp32s3FlashRegion(addr uint32) bool {
 // checksum + SHA-256) followed, at 64 KiB page boundaries whose low bits match
 // the section VMA, by the raw IROM and DROM payloads. The cache MMU maps whole
 // 64 KiB pages, so only the page-aligned physical address is recorded.
-func prepareESP32S3Flash(inf *elf.File, segments, flashSegments []*espImageSegment) (irom, drom *espImageSegment, iromOffset, dromOffset int, err error) {
+func prepareESP32S3Flash(inf *elf.File, segments, flashSegments []*espImageSegment, flashCap int) (irom, drom *espImageSegment, iromOffset, dromOffset int, err error) {
 	const pageSize = 0x10000
 	var iromData, dromData []byte
 	var iromAddr, dromAddr uint32
@@ -411,10 +437,9 @@ func prepareESP32S3Flash(inf *elf.File, segments, flashSegments []*espImageSegme
 	ramImageSize += 16 - ramImageSize%16
 	ramImageSize += 32
 
-	iromOffset = esp32s3FlashOffset(ramImageSize, iromAddr)
-	dromOffset = esp32s3FlashOffset(iromOffset+len(iromData), dromAddr)
-	if dromOffset+len(dromData) > espFlashImageSize {
-		return nil, nil, 0, 0, fmt.Errorf("ESP32-S3: flash sections exceed 4 MiB image")
+	iromOffset, dromOffset, err = esp32s3FlashLayout(ramImageSize, iromAddr, len(iromData), dromAddr, len(dromData), flashCap)
+	if err != nil {
+		return nil, nil, 0, 0, err
 	}
 
 	irom = &espImageSegment{addr: iromAddr, data: iromData}
@@ -455,6 +480,17 @@ func prepareESP32S3Flash(inf *elf.File, segments, flashSegments []*espImageSegme
 		return nil, nil, 0, 0, err
 	}
 	return irom, drom, iromOffset, dromOffset, nil
+}
+
+// esp32s3FlashLayout places the IROM and DROM payloads after the RAM image
+// and checks that the last byte lands inside the target's flash capacity.
+func esp32s3FlashLayout(ramImageSize int, iromAddr uint32, iromLen int, dromAddr uint32, dromLen, flashCap int) (iromOffset, dromOffset int, err error) {
+	iromOffset = esp32s3FlashOffset(ramImageSize, iromAddr)
+	dromOffset = esp32s3FlashOffset(iromOffset+iromLen, dromAddr)
+	if dromOffset+dromLen > flashCap {
+		return 0, 0, fmt.Errorf("ESP32-S3: flash sections end at flash offset %#x, beyond the %d MiB flash", dromOffset+dromLen, flashCap>>20)
+	}
+	return iromOffset, dromOffset, nil
 }
 
 // esp32s3FlashOffset returns the first flash offset at or after minOffset that
