@@ -39,6 +39,7 @@ func TestSchedBoundedAllGReclamationAfterBurst(t *testing.T) {
 
 	var msBefore, msPeak, msAfter runtime.MemStats
 	runtime.ReadMemStats(&msBefore)
+	baseG := runtime.NumGoroutine()
 
 	gate := make(chan struct{})
 	var armed atomic.Int64
@@ -65,10 +66,13 @@ func TestSchedBoundedAllGReclamationAfterBurst(t *testing.T) {
 	wg.Wait()
 
 	// Wait for exiting goroutines to finish rtFinishG before forcing GC.
-	baseG := runtime.NumGoroutine()
 	deadline := time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > baseG+4 && time.Now().Before(deadline) {
-		runtime.Gosched()
+	for i := 0; runtime.NumGoroutine() > baseG+4 && time.Now().Before(deadline); i++ {
+		if i < 16 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
 	}
 	runtime.GC()
 	runtime.GC()

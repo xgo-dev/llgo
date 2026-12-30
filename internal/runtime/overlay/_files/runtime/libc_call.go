@@ -15,8 +15,8 @@ func rtRawCCallPtrInt32(fn, arg unsafe.Pointer) int32 {
 	return 0
 }
 
-func rtExitSyscallIfNotExited(exited *bool) {
-	if !*exited {
+func rtExitSyscallIfActive(inSyscall *bool) {
+	if *inSyscall {
 		exitsyscall()
 	}
 }
@@ -29,12 +29,13 @@ func asmcgocall(fn, arg unsafe.Pointer) int32 {
 	if fn == nil {
 		rtRuntimeErrorPanic("runtime.asmcgocall: nil function")
 	}
-	exited := false
+	inSyscall := false
+	defer rtExitSyscallIfActive(&inSyscall)
 	entersyscall()
-	defer rtExitSyscallIfNotExited(&exited)
+	inSyscall = true
 	res := rtRawCCallPtrInt32(fn, arg)
 	saved, ok := rtSaveLibcErrno()
-	exited = true
+	inSyscall = false
 	exitsyscall()
 	if ok {
 		rtRestoreLibcErrno(saved)

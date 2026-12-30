@@ -479,7 +479,7 @@ func rtLockedMYield(mp *mState) {
 		mp.activePanic = ehActivePanicPtr()
 	}
 	rtSaveSTWFrame(mp)
-	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	rtPublishIdleAfterSTWSave(mp)
 	if handToWorker {
 		rtAtomicFence()
 		rtWaitWorkerHandoffCommit(mp)
