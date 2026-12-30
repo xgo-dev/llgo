@@ -44,6 +44,7 @@ type ShardPlanEntry struct {
 	extGlobalIndices  []int    // Extern global / cross-shard TLS indices, sorted by symbol
 	extGlobalIsTLSRef []bool   // Parallel to extGlobalIndices: true when synthesized from TLS def
 	debugSubprogIdxs  []int    // Retained DebugInfo.Subprograms indices
+	debugGlobalIdxs   []int    // Retained DebugInfo.Globals indices
 	crossShardRefs    []string // Sorted unique cross-shard symbols referenced by this shard
 }
 
@@ -552,6 +553,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 			return nil, derr
 		}
 		e.debugSubprogIdxs = subprogs
+		e.debugGlobalIdxs = planShardDebugGlobals(cgu, e.globalIndices)
 		e.Weight = computePlannedShardWeight(fc, &e, cachedFuncWeight)
 		e.ContentHash = hashPlannedShard(cgu, &e, promotedSym, scratch)
 		entries[sIdx] = e
@@ -657,7 +659,7 @@ func MaterializeShard(plan *ShardPlan, shardIdx int) (*CGU, error) {
 
 	// Filter and compact optional DWARF DebugInfo.
 	if cgu.Debug != nil {
-		sc.Debug = filterShardDebugFromPlan(cgu, sc, entry.debugSubprogIdxs, tr)
+		sc.Debug = filterShardDebugFromPlan(cgu, sc, entry.debugSubprogIdxs, entry.debugGlobalIdxs, tr)
 	} else {
 		compactShardSrcFiles(cgu, sc)
 	}

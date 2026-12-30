@@ -38,8 +38,7 @@ var (
 //go:noinline
 //go:nosplit
 func bmWriteHook(fd uintptr, p unsafe.Pointer, n int32) int32 {
-	_, _, _ = fd, p, n
-	return n
+	return bmDefaultWrite(fd, p, n)
 }
 
 //go:linkname bmAbortHook C.llgo_baremetal_abort
@@ -47,9 +46,7 @@ func bmWriteHook(fd uintptr, p unsafe.Pointer, n int32) int32 {
 //go:noinline
 //go:nosplit
 func bmAbortHook(code int32) {
-	_ = code
-	for {
-	}
+	bmDefaultAbort(code)
 }
 
 //go:linkname bmNanotimeHook C.llgo_baremetal_nanotime
@@ -86,12 +83,15 @@ func bmInitHeap() {
 	bmHeapLimit = base + uintptr(len(bmFallbackHeap))
 }
 
+//go:linkname bmNoEscape internal/abi.NoEscape
+func bmNoEscape(p unsafe.Pointer) unsafe.Pointer
+
 //go:nosplit
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if p == nil || n <= 0 {
 		return 0
 	}
-	return bmWriteHook(fd, p, n)
+	return bmWriteHook(fd, bmNoEscape(p), n)
 }
 
 //go:nosplit

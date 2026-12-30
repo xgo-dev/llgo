@@ -136,8 +136,14 @@ func hashPlannedShard(src *CGU, entry *ShardPlanEntry, promotedSym map[string]bo
 		s.remapFuncSigTypes(src.Funcs[fi].Spec.Sig)
 	}
 
-	hasShardDebug := src.Debug != nil && len(entry.debugSubprogIdxs) > 0
+	hasShardDebug := src.Debug != nil && (len(entry.debugSubprogIdxs) > 0 || len(entry.debugGlobalIdxs) > 0)
 	if hasShardDebug {
+		for _, gIdx := range entry.debugGlobalIdxs {
+			dg := &src.Debug.Globals[gIdx]
+			s.types.remap(dg.TypeID)
+			s.dbg.mapDebugType(dg.DebugType)
+			s.dbg.mapFile(dg.Loc.FileIdx)
+		}
 		for _, spIdx := range entry.debugSubprogIdxs {
 			sp := &src.Debug.Subprograms[spIdx]
 			s.dbg.mapFile(sp.Loc.FileIdx)
@@ -213,9 +219,9 @@ func hashPlannedShard(src *CGU, entry *ShardPlanEntry, promotedSym map[string]bo
 	}
 
 	if !hasShardDebug {
-		h.writeDebug(nil, "", nil, nil, nil)
+		h.writeDebug(nil, "", nil, nil, nil, nil)
 	} else {
-		h.writeDebug(src.Debug, entry.ID, s.files, s.dbgTypes, entry.debugSubprogIdxs)
+		h.writeDebug(src.Debug, entry.ID, s.files, s.dbgTypes, entry.debugSubprogIdxs, entry.debugGlobalIdxs)
 	}
 	return h.sum()
 }

@@ -207,6 +207,17 @@ else
 	done
 fi
 
+LLGO_CMD="${LLGO:-}"
+if [ -z "$LLGO_CMD" ]; then
+	if [ -x ../../../dev/llgo.sh ]; then
+		LLGO_CMD="../../../dev/llgo.sh"
+	else
+		LLGO_CMD="llgo"
+	fi
+fi
+TMP_BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_BUILD_DIR"' EXIT
+
 # Process each target
 for target in "${targets_to_build[@]}"; do
 	# WebAssembly ecosystem profiles need their own linker, output form, and
@@ -228,11 +239,11 @@ for target in "${targets_to_build[@]}"; do
 	fi
 
 	started=$SECONDS
-	output=$(../../../dev/llgo.sh build -target "$target" -o hello.elf "./$test_dir" 2>&1)
+	output=$("$LLGO_CMD" build -target "$target" -o "$TMP_BUILD_DIR/hello.elf" "./$test_dir" 2>&1)
 	result=$?
 	echo "Target timing: $test_dir/$target $((SECONDS - started))s"
 	if [ "$result" -eq 0 ]; then
-		echo ✅ $target `file hello.elf`
+		echo ✅ $target `file "$TMP_BUILD_DIR/hello.elf"`
 		successful_targets+=("$target")
 	else
 		# Check if output contains warning messages

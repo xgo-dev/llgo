@@ -166,7 +166,7 @@ func checkDownloadAndExtractLib(url, dstDir, internalArchiveSrcDir string) error
 
 	// Use temporary extraction directory.
 	tempExtractDir := dstDir + ".extract"
-	if err := downloadAndExtractArchive(url, tempExtractDir, description); err != nil {
+	if err := downloadAndExtractArchiveWithPrefix(url, tempExtractDir, description, "", internalArchiveSrcDir); err != nil {
 		return err
 	}
 	defer os.RemoveAll(tempExtractDir)
@@ -244,6 +244,10 @@ func downloadAndExtractArchive(url, destDir, description string) error {
 }
 
 func downloadAndExtractArchiveWithChecksum(url, destDir, description, expectedSHA256 string) error {
+	return downloadAndExtractArchiveWithPrefix(url, destDir, description, expectedSHA256, "")
+}
+
+func downloadAndExtractArchiveWithPrefix(url, destDir, description, expectedSHA256, subdirPrefix string) error {
 	fmt.Fprintf(os.Stderr, "Downloading %s...\n", description)
 
 	tempDir := destDir + ".temp"
@@ -272,7 +276,7 @@ func downloadAndExtractArchiveWithChecksum(url, destDir, description, expectedSH
 	fmt.Fprintf(os.Stderr, "Extracting %s...\n", description)
 	switch {
 	case strings.HasSuffix(filename, ".tar.gz") || strings.HasSuffix(filename, ".tgz"):
-		if err := extractTarGz(localFile, tempDir); err != nil {
+		if err := extractTarGzWithPrefix(localFile, tempDir, subdirPrefix); err != nil {
 			return fmt.Errorf("failed to extract %s archive: %w", description, err)
 		}
 	case strings.HasSuffix(filename, ".tar.xz"):
@@ -280,7 +284,7 @@ func downloadAndExtractArchiveWithChecksum(url, destDir, description, expectedSH
 			return fmt.Errorf("failed to extract %s archive: %w", description, err)
 		}
 	case strings.HasSuffix(filename, ".zip"):
-		if err := extractZip(localFile, tempDir); err != nil {
+		if err := extractZipWithPrefix(localFile, tempDir, subdirPrefix); err != nil {
 			return fmt.Errorf("failed to extract %s archive: %w", description, err)
 		}
 	default:
@@ -360,7 +364,20 @@ func ExtractTarGz(tarGzFile, dest string) error {
 	return extractTarGz(tarGzFile, dest)
 }
 
+func matchesArchiveSubdirPrefix(entryName, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	cleanName := path.Clean(strings.TrimPrefix(filepath.ToSlash(entryName), "./"))
+	cleanPrefix := strings.Trim(path.Clean(filepath.ToSlash(prefix)), "/")
+	return cleanName == cleanPrefix || strings.HasPrefix(cleanName, cleanPrefix+"/")
+}
+
 func extractTarGz(tarGzFile, dest string) error {
+	return extractTarGzWithPrefix(tarGzFile, dest, "")
+}
+
+func extractTarGzWithPrefix(tarGzFile, dest, subdirPrefix string) error {
 	file, err := os.Open(tarGzFile)
 	if err != nil {
 		return err
@@ -382,6 +399,9 @@ func extractTarGz(tarGzFile, dest string) error {
 		}
 		if !filepath.IsLocal(header.Name) {
 			return fmt.Errorf("%s: illegal file path", header.Name)
+		}
+		if !matchesArchiveSubdirPrefix(header.Name, subdirPrefix) {
+			continue
 		}
 		target := filepath.Join(dest, filepath.FromSlash(header.Name))
 		switch header.Typeflag {
@@ -534,6 +554,10 @@ func ExtractZip(zipFile, dest string) error {
 }
 
 func extractZip(zipFile, dest string) error {
+	return extractZipWithPrefix(zipFile, dest, "")
+}
+
+func extractZipWithPrefix(zipFile, dest, subdirPrefix string) error {
 	r, err := zip.OpenReader(zipFile)
 	if err != nil {
 		if r != nil {
@@ -546,6 +570,9 @@ func extractZip(zipFile, dest string) error {
 	decompress := func(file *zip.File) error {
 		if !filepath.IsLocal(file.Name) {
 			return fmt.Errorf("unsafe ZIP entry path %q", file.Name)
+		}
+		if !matchesArchiveSubdirPrefix(file.Name, subdirPrefix) {
+			return nil
 		}
 		dstPath := filepath.Join(dest, filepath.FromSlash(file.Name))
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -233,6 +234,14 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 	args := make([]string, 0, 16+len(cfg.Inputs)+len(cfg.Libs))
 	if useClang {
 		if triple := effectiveTriple(cfg.Target); triple != "" {
+			if strings.EqualFold(triple, "xtensa") {
+				cpu := strings.ToLower(strings.TrimSpace(cfg.Target.CPU))
+				if strings.HasPrefix(cpu, "esp") {
+					triple = "xtensa-" + cpu + "-elf"
+				} else {
+					triple = "xtensa-esp32-elf"
+				}
+			}
 			args = append(args, "--target="+triple)
 		}
 	}
@@ -286,6 +295,12 @@ func resolveEmbeddedTool(cfg Config, tools toolchain.NativeToolchain) (string, b
 		strings.HasPrefix(strings.ToLower(cfg.Target.Triple), "xtensa")
 	switch {
 	case isXtensa && tools.EspClang != "":
+		if cfg.Target.Linker != "" && !isClangDriver(cfg.Target.Linker) {
+			sib := filepath.Join(filepath.Dir(tools.EspClang), normalizeDirectLinker(cfg.Target.Linker, platformEmbedded))
+			if info, err := os.Stat(sib); err == nil && !info.IsDir() {
+				return sib, false
+			}
+		}
 		return tools.EspClang, true
 	case tools.Linker != "":
 		if isClangDriver(tools.Linker) {

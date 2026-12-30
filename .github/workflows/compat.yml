@@ -489,14 +489,17 @@ jobs:
           scope: full-embed-wasm
           clang-version: ${{ steps.clang.outputs.clang-version }}
 
-      - name: Install QEMU emulators and Node.js
+      - name: Install QEMU emulators, LLVM binutils, debuggers, esptool, and Node.js
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-misc qemu-system-arm nodejs
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-misc qemu-system-arm nodejs llvm-23 gdb-multiarch lldb-23 python3-lldb-23 esptool
           qemu-system-riscv32 --version | head -n 1
           qemu-system-arm --version | head -n 1
+          gdb-multiarch --version | head -n 1
+          lldb-23 --version | head -n 1
           node --version
 
       - name: Cache pinned Wasmtime CLI
@@ -569,7 +572,7 @@ jobs:
           GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
           GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
 
-      - name: WASI-P1 build and Wasmtime smoke
+      - name: WASIP1 smoke and embedded target matrix (_demo/embed + QEMU + debug)
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -578,7 +581,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
+            find "$LLGO_CACHE" -mindepth 1 -maxdepth 1 ! -name crosscompile -exec rm -rf {} +
           fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -602,6 +605,7 @@ jobs:
             OUT="$(wasmtime "$TMP_DIR/smoke.wasm" 2>&1)"
             [[ "$OUT" == "llgo-wasi-ok" ]]
           )
+          bash ./chore/ci_compat_targets.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE"
 
   self-host:
     name: Self-host bootstrap and smoke

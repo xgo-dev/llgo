@@ -20,6 +20,7 @@ if [ "$#" -ne 0 ]; then
     exit 2
 fi
 
+LLGO_BIN="${LLGO:-llgo}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMP_DIR="$SCRIPT_DIR/.test_tmp_$$"
 
@@ -40,7 +41,7 @@ run_target_smoke() {
     if [ "$mode" = "build-only" ]; then
         echo "=== Smoke: $label firmware build ==="
         local output="$TEMP_DIR/${target}-$(basename "$case_dir").elf"
-        llgo build -a -target="$target" -o "$output" "$case_dir"
+        "$LLGO_BIN" build -a -target="$target" -o "$output" "$case_dir"
         test -f "$output"
         echo "✓ PASS: $label firmware built"
         return
@@ -52,7 +53,7 @@ run_target_smoke() {
     run_out_file=$(mktemp "${TEMP_DIR}/run_${target}.XXXX.log")
 
     set +e
-    llgo run -a -target="$target" -emulator "$case_dir" 2>&1 | tee "$run_out_file"
+    "$LLGO_BIN" run -a -target="$target" -emulator "$case_dir" 2>&1 | tee "$run_out_file"
     local run_rc=${PIPESTATUS[0]}
     set -e
 

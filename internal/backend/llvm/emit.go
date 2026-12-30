@@ -10,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm/cabi"
+	"github.com/xgo-dev/llgo/internal/debugabi"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/llvmfmv"
 )
@@ -178,7 +179,7 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 		}
 	}
 	e.emitArm64FaultTrampoline()
-	e.emitWasmCoroOwners()
+	e.emitModuleRetainedSymbols()
 	// Auto-declared external globals (deterministic sorted order) as unsized
 	// [0 x i8] so LLVM AA/InstCombine never treats cross-module GEPs as poison.
 	e.emitExternalGlobals()
@@ -657,6 +658,9 @@ func (e *emitter) emitCOFFComdats() {
 			seen[fn.Spec.Sym] = true
 			syms = append(syms, fn.Spec.Sym)
 		}
+	}
+	if e.needsNativeDebuggerABIRecord() && !seen[debugabi.NativeRecordSymbol] {
+		syms = append(syms, debugabi.NativeRecordSymbol)
 	}
 	if len(syms) == 0 {
 		return

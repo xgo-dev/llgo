@@ -2,7 +2,6 @@ package llvm
 
 import (
 	"fmt"
-	"slices"
 	"strconv"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -27,6 +26,12 @@ type paramHome struct {
 	exprStr       string
 }
 
+type localHome struct {
+	slot  string
+	tyStr string
+	align int64
+}
+
 type funcDebugState struct {
 	sp                *lir.DebugSubprogram
 	spID              int
@@ -39,6 +44,7 @@ type funcDebugState struct {
 	varMD             []int // 0-based into sp.Vars -> !DILocalVariable
 	varsByVal         map[int][]int
 	paramHomes        map[int]*paramHome // OpParam ValueID -> authoritative -O0 home
+	localHomes        map[int]*localHome // non-param ValueID -> -O0 stack home for dbg.declare
 	skipCABIParamLoad map[int]bool       // LIR param idx -> skip eager %cabi.param.<idx> prologue load
 	dbgAllocas        []dbgAlloca
 	phiParamReloads   map[int][]int     // pred block idx -> sorted homed OpParam ValueIDs
@@ -124,6 +130,7 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 		varMD:             make([]int, len(sp.Vars)),
 		varsByVal:         make(map[int][]int, len(sp.Vars)),
 		paramHomes:        make(map[int]*paramHome),
+		localHomes:        make(map[int]*localHome),
 		skipCABIParamLoad: make(map[int]bool),
 	}
 
@@ -200,187 +207,18 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 	}
 
 	// At -O0 -g, build authoritative parameter homes so dbg.declare and body
-	// executable loads share the exact same storage (debugger write-through).
+	// executable loads share the exact same storage (debugger write-through),
+	// and home SSA locals so LLVM -O0 does not drop aggregate/non-local dbg.value.
 	if e.opts.OptLevel == backend.OptO0 {
 		if err := e.setupO0ParamHomes(fs, fds, addrTakenArg); err != nil {
+			return err
+		}
+		if err := e.setupO0LocalHomes(fs, fds); err != nil {
 			return err
 		}
 	}
 
 	fs.dbg = fds
-	return nil
-}
-
-func (e *emitter) setupO0ParamHomes(fs *funcState, fds *funcDebugState, addrTakenArg map[int32]bool) error {
-	for i, dv := range fds.sp.Vars {
-		if fds.varMD[i] == 0 || dv.ArgIdx <= 0 || dv.LocKind != lir.DebugLocValue || dv.ValueID == lir.NoValue {
-			continue
-		}
-		if addrTakenArg[dv.ArgIdx] {
-			continue
-		}
-		vid := int(dv.ValueID)
-		if vid >= fs.fn.NumValues() {
-			continue
-		}
-		lv := fs.fn.Value(dv.ValueID)
-		if lv.Op != lir.OpParam {
-			continue
-		}
-		if _, exists := fds.paramHomes[vid]; exists {
-			continue
-		}
-		pIdx := int(lv.AuxInt)
-		tyStr, err := e.llvmType(lv.TypeID)
-		if err != nil {
-			return err
-		}
-		if lv.Type().Kind() == lir.PhysVoid || lv.Type().Size() == 0 {
-			continue
-		}
-		lirAlign := max(lv.Type().Align(), 1)
-
-		if fs.cabiPlan != nil {
-			pp, ok := fs.cabiPlan.ParamForLIRIndex(pIdx)
-			if !ok || pp.Kind == cabi.PassIgnore || pp.IsLIRSRet {
-				continue
-			}
-			switch pp.Kind {
-			case cabi.PassCoerce:
-				slot := fmt.Sprintf("%%cabi.parg.%d", pp.LIRParamIdx)
-				_, bufAl := cabi.CoerceBufferLayout(fs.cabiPlan.Target, pp.Size, pp.Align, pp.CoerceTypes, pp.CoerceOffsets)
-				al := min(bufAl, lirAlign)
-				home := &paramHome{
-					slot:        slot,
-					tyStr:       tyStr,
-					align:       max(al, 1),
-					needsReload: !pp.IsLIRPtr,
-					exprStr:     "!DIExpression()",
-				}
-				fds.paramHomes[vid] = home
-				if !pp.IsLIRPtr {
-					fds.skipCABIParamLoad[pp.LIRParamIdx] = true
-				}
-
-			case cabi.PassByVal:
-				slot := "%p" + strconv.Itoa(pp.LLVMStart)
-				al := min(max(pp.Align, 1), lirAlign)
-				fds.paramHomes[vid] = &paramHome{
-					slot:        slot,
-					tyStr:       tyStr,
-					align:       max(al, 1),
-					needsReload: !pp.IsLIRPtr,
-					exprStr:     "!DIExpression()",
-				}
-				if !pp.IsLIRPtr {
-					fds.skipCABIParamLoad[pp.LIRParamIdx] = true
-				}
-
-			case cabi.PassIndirect:
-				slot := fmt.Sprintf("%%dbg.p.%d", pp.LIRParamIdx)
-				fds.dbgAllocas = append(fds.dbgAllocas, dbgAlloca{
-					name:  slot,
-					tyStr: "ptr",
-					align: e.rt.addrSize,
-				})
-				al := min(max(pp.Align, 1), lirAlign)
-				fds.paramHomes[vid] = &paramHome{
-					slot:          slot,
-					storeVal:      "%p" + strconv.Itoa(pp.LLVMStart),
-					storeTy:       "ptr",
-					tyStr:         tyStr,
-					align:         max(al, 1),
-					isIndirectPtr: !pp.IsLIRPtr,
-					needsReload:   true,
-					exprStr:       "!DIExpression(DW_OP_deref)",
-				}
-				if !pp.IsLIRPtr {
-					fds.skipCABIParamLoad[pp.LIRParamIdx] = true
-				}
-
-			case cabi.PassDirect:
-				slot := fmt.Sprintf("%%dbg.p.%d", pp.LIRParamIdx)
-				fds.dbgAllocas = append(fds.dbgAllocas, dbgAlloca{
-					name:  slot,
-					tyStr: tyStr,
-					align: lirAlign,
-				})
-				fds.paramHomes[vid] = &paramHome{
-					slot:        slot,
-					storeVal:    "%p" + strconv.Itoa(pp.LLVMStart),
-					storeTy:     tyStr,
-					tyStr:       tyStr,
-					align:       lirAlign,
-					needsReload: true,
-					exprStr:     "!DIExpression()",
-				}
-			}
-			continue
-		}
-
-		// Non-CABI Go-ABI parameter home.
-		if pIdx >= 0 && pIdx < len(fs.fn.Spec.Sig.Params) && fs.fn.Spec.Sig.Params[pIdx].IsByVal() {
-			slot := "%p" + strconv.Itoa(pIdx)
-			fds.paramHomes[vid] = &paramHome{
-				slot:        slot,
-				tyStr:       tyStr,
-				align:       lirAlign,
-				needsReload: false,
-				exprStr:     "!DIExpression()",
-			}
-			continue
-		}
-		slot := fmt.Sprintf("%%dbg.p.%d", pIdx)
-		fds.dbgAllocas = append(fds.dbgAllocas, dbgAlloca{
-			name:  slot,
-			tyStr: tyStr,
-			align: lirAlign,
-		})
-		fds.paramHomes[vid] = &paramHome{
-			slot:        slot,
-			storeVal:    "%p" + strconv.Itoa(pIdx),
-			storeTy:     tyStr,
-			tyStr:       tyStr,
-			align:       lirAlign,
-			needsReload: true,
-			exprStr:     "!DIExpression()",
-		}
-	}
-
-	// Find any OpPhi referencing a homed OpParam so predecessor blocks emit
-	// the reload cleanly before their terminator.
-	if len(fds.paramHomes) == 0 {
-		return nil
-	}
-	bid := fs.fn.EntryBlock()
-	for bi := 0; bi < fs.fn.NumBlocks(); bi++ {
-		b := fs.fn.Block(bid)
-		for vi := 0; vi < b.NumValues(); vi++ {
-			v := fs.fn.Value(b.ValueID(vi))
-			if v.Op != lir.OpPhi || fs.isInlineVal[int(v.ID)] {
-				continue
-			}
-			for k := 0; k < v.NumArgs(); k++ {
-				argID := int(v.ArgID(k))
-				if h, ok := fds.paramHomes[argID]; ok && h.needsReload {
-					pred := int(b.Pred(k))
-					if fds.phiParamReloads == nil {
-						fds.phiParamReloads = make(map[int][]int)
-						fds.phiReloadName = make(map[uint64]string)
-					}
-					if !slices.Contains(fds.phiParamReloads[pred], argID) {
-						fds.phiParamReloads[pred] = append(fds.phiParamReloads[pred], argID)
-						key := (uint64(uint32(pred)) << 32) | uint64(uint32(argID))
-						fds.phiReloadName[key] = fmt.Sprintf("%%dbg.phi.%d.%d", pred, argID)
-					}
-				}
-			}
-		}
-		bid++
-	}
-	for pred := range fds.phiParamReloads {
-		slices.Sort(fds.phiParamReloads[pred])
-	}
 	return nil
 }
 
@@ -436,9 +274,9 @@ func (e *emitter) emitDebugPrologue(fs *funcState) error {
 	isO0 := e.opts.OptLevel == backend.OptO0
 
 	// 1. At -O0, materialize incoming param values into newly allocated %dbg.p.* homes.
+	emittedStore := make(map[string]bool)
 	if isO0 {
 		// Emit in deterministic order matching sp.Vars.
-		emittedStore := make(map[string]bool)
 		for _, dv := range fds.sp.Vars {
 			if dv.ValueID == lir.NoValue {
 				continue
@@ -452,17 +290,7 @@ func (e *emitter) emitDebugPrologue(fs *funcState) error {
 			if h.storeTy == "ptr" {
 				al = e.rt.addrSize
 			}
-			e.out.WriteString("  store ")
-			e.out.WriteString(h.storeTy)
-			e.out.WriteByte(' ')
-			e.out.WriteString(h.storeVal)
-			e.out.WriteString(", ptr ")
-			e.out.WriteString(h.slot)
-			e.out.WriteString(", align ")
-			e.out.WriteString(strconv.FormatInt(max(al, 1), 10))
-			e.out.WriteString(", !dbg !")
-			e.out.WriteString(strconv.Itoa(locID))
-			e.out.WriteByte('\n')
+			e.emitDebugStore(h.storeTy, h.storeVal, h.slot, al, locID)
 		}
 	}
 
@@ -508,6 +336,13 @@ func (e *emitter) emitDebugPrologue(fs *funcState) error {
 				if err := e.emitOptimizedParamDebugValue(fs, dv, lv, varMD, locID); err != nil {
 					return err
 				}
+			} else if isO0 && fds.localHomes[vid] != nil {
+				h := fds.localHomes[vid]
+				if fs.isInlineVal[vid] && !emittedStore[h.slot] {
+					emittedStore[h.slot] = true
+					e.emitDebugStore(h.tyStr, fs.valExpr[vid], h.slot, h.align, locID)
+				}
+				e.emitDbgDeclare(h.slot, varMD, "!DIExpression()", locID)
 			} else if fs.isInlineVal[vid] && lv.Type().Kind() != lir.PhysVoid {
 				// Inline constant local variable.
 				tyStr, err := e.llvmType(lv.TypeID)
@@ -668,6 +503,11 @@ func (e *emitter) emitPostDefDebug(fs *funcState, v *lir.Value) error {
 	} else {
 		locID = e.debugLocForValue(fs, v)
 	}
+	var localH *localHome
+	if e.opts.OptLevel == backend.OptO0 {
+		localH = fs.dbg.localHomes[int(v.ID)]
+	}
+	storedLocal := false
 	for _, vi := range varIdxs {
 		varMD := fs.dbg.varMD[vi]
 		if varMD == 0 {
@@ -681,6 +521,13 @@ func (e *emitter) emitPostDefDebug(fs *funcState, v *lir.Value) error {
 			}
 		case lir.DebugLocValue:
 			if v.Op != lir.OpParam && v.Type().Kind() != lir.PhysVoid {
+				if localH != nil {
+					if !storedLocal {
+						storedLocal = true
+						e.emitDebugStore(localH.tyStr, fs.valExpr[int(v.ID)], localH.slot, localH.align, locID)
+					}
+					continue
+				}
 				tyStr, err := e.llvmType(v.TypeID)
 				if err != nil {
 					return err

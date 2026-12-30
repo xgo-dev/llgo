@@ -1,6 +1,7 @@
 {
 	"inherits": ["cortex-m3"],
 	"build-tags": ["qemu", "lm3s6965", "llgo.baremetal.stdio", "llgo.baremetal.cstdio", "llgo.singlecontext"],
+	"gc": "none",
 	"linkerscript": "targets/lm3s6965.ld",
         "default-stack-size": 4096,
 	"extra-files": [

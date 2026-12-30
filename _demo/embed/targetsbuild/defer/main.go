@@ -1,23 +1,23 @@
 package main
 
 import (
-	"github.com/goplus/lib/c"
+	"github.com/xgo-dev/llgo/_demo/embed/cwrap"
 	_ "github.com/xgo-dev/llgo/_demo/embed/targetsbuild/C"
 )
 
 func main() {
-	defer c.Printf(c.Str("defer 1\n"))
-	defer c.Printf(c.Str("defer 2\n"))
+	defer cwrap.Printf(cwrap.Str("defer 1\n\x00"))
+	defer cwrap.Printf(cwrap.Str("defer 2\n\x00"))
 	var counter int = 1
 
 	if counter > 0 {
-		defer c.Printf(c.Str("defer in if\n"))
+		defer cwrap.Printf(cwrap.Str("defer in if\n\x00"))
 	} else {
-		defer c.Printf(c.Str("defer in else\n"))
+		defer cwrap.Printf(cwrap.Str("defer in else\n\x00"))
 	}
 
 	for i := 0; i < 3; i++ {
-		defer c.Printf(c.Str("defer in loop %d\n"), i)
+		defer cwrap.Printf(cwrap.Str("defer in loop %d\n\x00"), i)
 	}
 	panic("panic occured")
 }

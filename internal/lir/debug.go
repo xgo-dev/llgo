@@ -151,6 +151,16 @@ func (m *FuncDebugMeta) Clone() *FuncDebugMeta {
 	return &cp
 }
 
+// DebugGlobal describes one package-level variable attached to DebugInfo.
+type DebugGlobal struct {
+	Sym       string
+	Name      string
+	TypeID    TypeID
+	DebugType DebugTypeID
+	Loc       SrcLoc
+	IsLocal   bool
+}
+
 // DebugInfo holds target-aware DWARF compile-unit metadata attached to a CGU
 // by internal/lower/dwarfgen with zero dependence on LLVM, CGo, or token.FileSet.
 type DebugInfo struct {
@@ -163,8 +173,9 @@ type DebugInfo struct {
 	DWARFVersion uint8 // Default 5
 	SplitDWARF   bool
 	UseDWARFEH   bool
-	Files        []string    // 1-based FileIdx table (index i => FileIdx i+1)
-	Types        []DebugType // 1-based DebugTypeID table (index i => DebugTypeID i+1)
+	Files        []string      // 1-based FileIdx table (index i => FileIdx i+1)
+	Types        []DebugType   // 1-based DebugTypeID table (index i => DebugTypeID i+1)
+	Globals      []DebugGlobal // Defined package-level variables with DWARF descriptors
 	Subprograms  []DebugSubprogram
 }
 
@@ -198,6 +209,38 @@ func (c *CGU) verifyDebug(funcBySym map[string]*Func) error {
 			}
 			if fld.OffsetBytes < 0 {
 				return fmt.Errorf("lir: debug type[%d] %q field[%d] %q has negative offset %d", i+1, dt.Name, fi, fld.Name, fld.OffsetBytes)
+			}
+		}
+	}
+	if len(d.Globals) > 0 {
+		defGlobals := make(map[string]bool, len(c.Globals))
+		for i := range c.Globals {
+			g := &c.Globals[i]
+			if !g.ExternDecl && g.Linkage != LinkExternWeak {
+				defGlobals[g.Sym] = true
+			}
+		}
+		seenG := make(map[string]bool, len(d.Globals))
+		for i := range d.Globals {
+			dg := &d.Globals[i]
+			if dg.Sym == "" || dg.Name == "" {
+				return fmt.Errorf("lir: debug global[%d] has empty sym or name", i)
+			}
+			if seenG[dg.Sym] {
+				return fmt.Errorf("lir: duplicate debug global %q", dg.Sym)
+			}
+			seenG[dg.Sym] = true
+			if !defGlobals[dg.Sym] {
+				return fmt.Errorf("lir: debug global %q does not match a defined global", dg.Sym)
+			}
+			if !c.ValidTypeID(dg.TypeID) {
+				return fmt.Errorf("lir: debug global %q references invalid TypeID %d", dg.Sym, dg.TypeID)
+			}
+			if dg.DebugType > maxType {
+				return fmt.Errorf("lir: debug global %q DebugType %d out of range [0,%d]", dg.Sym, dg.DebugType, maxType)
+			}
+			if dg.Loc.FileIdx > maxFile {
+				return fmt.Errorf("lir: debug global %q Loc.FileIdx %d out of range [0,%d]", dg.Sym, dg.Loc.FileIdx, maxFile)
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 package overlay_test
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -30,15 +31,22 @@ func TestBareMetalRuntimeOverlayResolutionAndABIAudit(t *testing.T) {
 			name:        "minimal_nogc_sched_none",
 			gcProfile:   "none",
 			scheduler:   "none",
-			wantFiles:   []string{"os_baremetal.go", "alloc_bump.go", "sched_baremetal.go", "atomic_baremetal.go", "eh_stub.go", "freestanding.go"},
-			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "gc_heap.go", "gc_mark.go", "gc_sweep.go", "gc_stw.go", "sched.go", "sched_m.go", "sched_runq.go", "atomic.go", "netpoll.go", "netpoll_batch.go", "netpoll_linux.go", "netpoll_darwin.go", "netpoll_other.go"},
+			wantFiles:   []string{"os_baremetal.go", "alloc_bump.go", "sched_baremetal.go", "atomic_baremetal.go", "eh_stub.go", "freestanding.go", "memstats_freestanding.go", "tables_freestanding.go"},
+			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "gc_heap.go", "gc_mark.go", "gc_sweep.go", "gc_stw.go", "sched.go", "sched_m.go", "sched_runq.go", "atomic.go", "netpoll.go", "netpoll_batch.go", "netpoll_linux.go", "netpoll_darwin.go", "netpoll_other.go", "tables_default.go"},
+		},
+		{
+			name:        "nogc_cooperative",
+			gcProfile:   "none",
+			scheduler:   "cooperative",
+			wantFiles:   []string{"os_baremetal.go", "alloc_bump.go", "sched.go", "sched_m.go", "sched_maxp_single.go", "atomic.go", "eh_stub.go", "freestanding.go", "memstats_freestanding.go", "tables_freestanding.go"},
+			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "gc_heap.go", "gc_mark.go", "gc_sweep.go", "gc_stw.go", "sched_baremetal.go", "sched_maxp_multi.go", "atomic_baremetal.go", "tables_default.go"},
 		},
 		{
 			name:        "compact_gc_cooperative",
 			gcProfile:   "compact",
 			scheduler:   "cooperative",
-			wantFiles:   []string{"os_baremetal.go", "alloc.go", "gc_heap.go", "gc_stw.go", "sched.go", "sched_m.go", "sched_maxp_single.go", "atomic.go", "eh_stub.go", "freestanding.go"},
-			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "alloc_bump.go", "sched_baremetal.go", "sched_maxp_multi.go", "atomic_baremetal.go", "netpoll_linux.go", "netpoll_darwin.go"},
+			wantFiles:   []string{"os_baremetal.go", "alloc.go", "gc_heap.go", "gc_stw.go", "sched.go", "sched_m.go", "sched_maxp_single.go", "atomic.go", "eh_stub.go", "freestanding.go", "memstats_freestanding.go", "tables_freestanding.go"},
+			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "alloc_bump.go", "sched_baremetal.go", "sched_maxp_multi.go", "atomic_baremetal.go", "netpoll_linux.go", "netpoll_darwin.go", "tables_default.go"},
 		},
 	}
 
@@ -236,5 +244,64 @@ func TestSchedMaxPSingleTargetBSSShrink(t *testing.T) {
 			}
 			t.Logf("%s: sizeof(rtAllP) = %d B (rtMaxP=%d)", tc.name, allPBytes, tc.wantMaxP)
 		})
+	}
+}
+
+func TestBareMetalStdioOverlayTagAndGOOSNone(t *testing.T) {
+	specNoStdio, err := target.Resolve("", "", "cortex-m3")
+	if err != nil {
+		t.Fatalf("target.Resolve(cortex-m3): %v", err)
+	}
+	psNo, err := overlay.Resolve("runtime", overlay.Config{Target: specNoStdio, GoMinor: 27})
+	if err != nil {
+		t.Fatalf("overlay.Resolve(no stdio): %v", err)
+	}
+	var namesNo []string
+	for _, sf := range psNo.Sources {
+		namesNo = append(namesNo, sf.Name)
+	}
+	if !slices.Contains(namesNo, "os_baremetal_nostdio.go") || slices.Contains(namesNo, "os_baremetal_stdio.go") {
+		t.Fatalf("cortex-m3 should select os_baremetal_nostdio.go, got %v", namesNo)
+	}
+
+	specStdio := *specNoStdio
+	specStdio.BuildTags = append(slices.Clone(specNoStdio.BuildTags), "llgo.baremetal.stdio")
+	specStdio.Finalize()
+	psYes, err := overlay.Resolve("runtime", overlay.Config{Target: &specStdio, GoMinor: 27})
+	if err != nil {
+		t.Fatalf("overlay.Resolve(stdio): %v", err)
+	}
+	var namesYes []string
+	for _, sf := range psYes.Sources {
+		namesYes = append(namesYes, sf.Name)
+	}
+	if !slices.Contains(namesYes, "os_baremetal_stdio.go") || slices.Contains(namesYes, "os_baremetal_nostdio.go") {
+		t.Fatalf("baremetal_stdio spec should select os_baremetal_stdio.go, got %v", namesYes)
+	}
+
+	goroot := runtime.GOROOT()
+	if goroot == "" {
+		t.Skip("runtime.GOROOT() is empty")
+	}
+	ov, err := overlay.BuildOverlayMap(overlay.Config{
+		GOROOT:  goroot,
+		Target:  &specStdio,
+		GoMinor: 27,
+	})
+	if err != nil {
+		t.Fatalf("overlay.BuildOverlayMap: %v", err)
+	}
+	foundGOOS := false
+	for path, src := range ov {
+		if strings.HasSuffix(path, "llgo_overlay_zgoos_none.go") {
+			foundGOOS = true
+			text := string(src)
+			if (!strings.Contains(text, "GOOS = `none`") && !strings.Contains(text, `GOOS = "none"`)) || !strings.Contains(text, "IsLinux = 0") {
+				t.Fatalf("unexpected zgoos_none overlay:\n%s", text)
+			}
+		}
+	}
+	if !foundGOOS {
+		t.Fatal("BuildOverlayMap missing internal/goos/llgo_overlay_zgoos_none.go for bare-metal target")
 	}
 }

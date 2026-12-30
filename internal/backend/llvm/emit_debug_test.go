@@ -609,3 +609,97 @@ func TestEmitIRDebugNormalizesWindowsPathsInDIFile(t *testing.T) {
 		`!DIFile(filename: "root.go", directory: "C:/")`,
 	)
 }
+
+func TestEmitIRDebugO0LocalHomesGlobalVarsAndABIRecord(t *testing.T) {
+	cgu := lir.NewCGU("example.com/embdbg", 4)
+	fIdx := cgu.InternSrcFile("/src/emb/c.go")
+	i32T := cgu.AddType(lir.PhysI32, 4, 4)
+	pairT := cgu.AddStructType(8, 4, false, i32T, i32T)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+
+	dtI32 := cgu.AddDebugType(lir.DebugType{Kind: lir.DebugTypeBasic, Name: "int32", SizeBytes: 4, AlignBytes: 4, Encoding: lir.DWATESigned})
+	dtPair := cgu.AddDebugType(lir.DebugType{
+		Kind: lir.DebugTypeStruct, Name: "DebugPair", SizeBytes: 8, AlignBytes: 4,
+		Fields: []lir.DebugField{
+			{Name: "Left", Type: dtI32, OffsetBytes: 0},
+			{Name: "Right", Type: dtI32, OffsetBytes: 4},
+		},
+	})
+
+	cgu.Globals = append(cgu.Globals, lir.Global{
+		Sym: "example.com/embdbg.DebugSink", TypeID: i32T, Linkage: lir.LinkExternal, Vis: lir.VisHidden, Align: 4,
+	})
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "Reset_Handler",
+		Linkage: lir.LinkExternal,
+		Attr:    lir.AttrUsed | lir.AttrNoUnwind,
+		Sig:     lir.FuncSig{CallConv: lir.CCC, Results: []lir.TypeID{}},
+	})
+	b0 := fn.AddBlock()
+	c7 := fn.AddValue(b0, lir.OpConstInt, i32T, 7, "")
+	c8 := fn.AddValue(b0, lir.OpConstInt, i32T, 8, "")
+	zPair := fn.AddValue(b0, lir.OpConstZero, pairT, 0, "")
+	iv0 := fn.AddValue(b0, lir.OpInsertValue, pairT, 0, "", zPair, c7)
+	iv1 := fn.AddValue(b0, lir.OpInsertValue, pairT, 1, "", iv0, c8)
+	fn.Value(iv1).SetLoc(lir.SrcLoc{FileIdx: fIdx, Line: 10, Col: 2})
+	sum := fn.AddValue(b0, lir.OpIAdd, i32T, 0, "", c7, c8)
+	fn.Value(sum).SetLoc(lir.SrcLoc{FileIdx: fIdx, Line: 11, Col: 2})
+	gPtr := fn.AddValue(b0, lir.OpSymAddr, cgu.AddType(lir.PhysPtr, 4, 4), 0, "example.com/embdbg.DebugSink")
+	st := fn.AddValue(b0, lir.OpStore, voidT, 4, "", gPtr, sum)
+	fn.Value(st).SetLoc(lir.SrcLoc{FileIdx: fIdx, Line: 12, Col: 2})
+	fn.SetBlock(b0, lir.BlockRet, nil, nil)
+
+	cgu.Debug = &lir.DebugInfo{
+		Producer: "LLGo", UnitName: cgu.ID, AddrSize: 4, DWARFVersion: 5,
+		Files: append([]string(nil), cgu.SrcFiles...),
+		Types: append([]lir.DebugType(nil), cgu.DebugTypes...),
+		Globals: []lir.DebugGlobal{
+			{Sym: "example.com/embdbg.DebugSink", Name: "DebugSink", TypeID: i32T, DebugType: dtI32, Loc: lir.SrcLoc{FileIdx: fIdx, Line: 5}},
+		},
+		Subprograms: []lir.DebugSubprogram{{
+			Sym: "Reset_Handler", Name: "Reset_Handler", LinkageName: "Reset_Handler",
+			IsDefined: true, Loc: lir.SrcLoc{FileIdx: fIdx, Line: 9}, Line: 9,
+			Vars: []lir.DebugVar{
+				{Name: "pair", TypeID: pairT, DebugType: dtPair, LocKind: lir.DebugLocValue, ValueID: iv1},
+				{Name: "result", TypeID: i32T, DebugType: dtI32, LocKind: lir.DebugLocValue, ValueID: sum},
+			},
+		}},
+	}
+
+	cmSpec := &target.Spec{GOOS: "none", GOARCH: "arm", Triple: "thumbv7m-none-eabi", CPU: "cortex-m3", BuildTags: []string{"baremetal"}}
+	cmSpec.Finalize()
+
+	irO0, err := llvm.EmitIR(cgu, backend.Options{Target: cmSpec, OptLevel: backend.OptO0, DebugInfo: true})
+	if err != nil {
+		t.Fatalf("EmitIR(-O0 -g): %v", err)
+	}
+	assertContainsAll(t, irO0,
+		"= alloca { i32, i32 }, align 4",
+		"call void @llvm.dbg.declare(metadata ptr %dbg.l.",
+		"store { i32, i32 }",
+		`distinct !DIGlobalVariable(name: "DebugSink", linkageName: "example.com/embdbg.DebugSink"`,
+		"!DIGlobalVariableExpression(var: !",
+		"globals: !",
+		`@__llgo_debugger_abi_v1 = linkonce_odr constant [16 x i8] c"LLGODBG\00\01\01\04\01\00\04\01\00"`,
+		"@llvm.used = appending global [2 x ptr] [ptr @__llgo_debugger_abi_v1, ptr @Reset_Handler]",
+	)
+
+	irO2, err := llvm.EmitIR(cgu, backend.Options{Target: cmSpec, OptLevel: backend.OptO2, DebugInfo: true})
+	if err != nil {
+		t.Fatalf("EmitIR(-O2 -g): %v", err)
+	}
+	if strings.Contains(irO2, "%dbg.l.") {
+		t.Fatalf("-O2 -g should not emit -O0 local stack homes:\n%s", irO2)
+	}
+	assertContainsAll(t, irO2, "call void @llvm.dbg.value(metadata { i32, i32 }")
+
+	irNoDbg, err := llvm.EmitIR(cgu, backend.Options{Target: cmSpec, OptLevel: backend.OptO0, DebugInfo: false})
+	if err != nil {
+		t.Fatalf("EmitIR(no debug): %v", err)
+	}
+	if strings.Contains(irNoDbg, "__llgo_debugger_abi_v1") {
+		t.Fatalf("DebugInfo=false must not emit __llgo_debugger_abi_v1:\n%s", irNoDbg)
+	}
+	assertContainsAll(t, irNoDbg, "@llvm.used = appending global [1 x ptr] [ptr @Reset_Handler]")
+}

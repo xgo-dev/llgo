@@ -448,6 +448,37 @@ func rtTimersCleanZombiesSTWImpl() {
 	}
 }
 
+// timerDivPos64 computes n / d for n >= 0 and d > 0 using pure bit-shift
+// restoring division so it never emits an implicit integer-divide panic check
+// or a 32-bit __aeabi_ldivmod / __divdi3 libcall.
+//
+//go:nosplit
+func timerDivPos64(n, d int64) int64 {
+	if d <= 0 || n < d {
+		return 0
+	}
+	un := uint64(n)
+	ud := uint64(d)
+	var q uint64
+	shift := uint(0)
+	for ud <= un>>1 {
+		ud <<= 1
+		shift++
+	}
+	for {
+		if un >= ud {
+			un -= ud
+			q |= uint64(1) << shift
+		}
+		if shift == 0 {
+			break
+		}
+		ud >>= 1
+		shift--
+	}
+	return int64(q)
+}
+
 // popDueLocked inspects ts.heap[0] under ts.mu. When due, it anchors the timer
 // on mp.firingTimer, increments rtTimersRunning, updates/removes the heap entry,
 // sets timerSending for channel timers, unlocks t.mu and ts.mu, and returns true.
@@ -481,8 +512,8 @@ func (ts *pTimers) popDueLocked(mp *mState, now int64, out *poppedTimer) bool {
 		if p := cand.period; p > 0 {
 			next := cand.when + p
 			if next <= now {
-				steps := delay/p + 1
-				if steps > (rtMaxWhen-cand.when)/p {
+				steps := timerDivPos64(delay, p) + 1
+				if steps > timerDivPos64(rtMaxWhen-cand.when, p) {
 					next = rtMaxWhen
 				} else {
 					next = cand.when + p*steps

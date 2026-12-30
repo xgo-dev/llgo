@@ -69,6 +69,8 @@ func (pl *pkgLowerer) lowerNativeDefinedFunc(fn goir.Func, esc ipa.EscapeSummary
 		linkage = lir.LinkWeak
 		vis = lir.VisDefault
 		extraAttr |= lir.AttrNoInline
+	} else if fn.IsExported() && pl.pkg.PkgPath() != "runtime" {
+		extraAttr |= lir.AttrUsed
 	}
 	// Scenario 1 (Exported C-ABI: //export, //go:linkname ... C.* with body,
 	// //llgo:cdecl defined func):

@@ -128,10 +128,11 @@ func filterShardDebugFromPlan(
 	srcCGU *CGU,
 	sc *CGU,
 	subprogIdxs []int,
+	globalIdxs []int,
 	tr *typeRemapper,
 ) *DebugInfo {
 	src := srcCGU.Debug
-	if len(subprogIdxs) == 0 {
+	if len(subprogIdxs) == 0 && len(globalIdxs) == 0 {
 		// Clear any locations on decl-only funcs in data shards.
 		sc.SrcFiles = nil
 		sc.srcFileIndex = nil
@@ -143,8 +144,21 @@ func filterShardDebugFromPlan(
 	out.UnitName = sc.ID
 	out.Files = nil
 	out.Types = nil
+	if len(globalIdxs) > 0 {
+		out.Globals = make([]DebugGlobal, 0, len(globalIdxs))
+	} else {
+		out.Globals = nil
+	}
 	out.Subprograms = make([]DebugSubprogram, 0, len(subprogIdxs))
 	dr := newDebugTableRemapper(srcCGU, &sc.SrcFiles, &sc.srcFileIndex, &sc.DebugTypes, false)
+
+	for _, gIdx := range globalIdxs {
+		dg := src.Globals[gIdx]
+		dg.TypeID = tr.remap(dg.TypeID)
+		dg.DebugType = dr.mapDebugType(dg.DebugType)
+		dg.Loc = dr.mapLoc(dg.Loc)
+		out.Globals = append(out.Globals, dg)
+	}
 
 	for _, spIdx := range subprogIdxs {
 		sp := &src.Subprograms[spIdx]
@@ -236,6 +250,23 @@ func planShardDebugSubprograms(
 		out = append(out, i)
 	}
 	return out, nil
+}
+
+func planShardDebugGlobals(srcCGU *CGU, ownedGlobalIndices []int) []int {
+	if srcCGU.Debug == nil || len(srcCGU.Debug.Globals) == 0 || len(ownedGlobalIndices) == 0 {
+		return nil
+	}
+	owned := make(map[string]bool, len(ownedGlobalIndices))
+	for _, gi := range ownedGlobalIndices {
+		owned[srcCGU.Globals[gi].Sym] = true
+	}
+	var out []int
+	for i := range srcCGU.Debug.Globals {
+		if owned[srcCGU.Debug.Globals[i].Sym] {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 // compactShardSrcFiles remaps Value.Loc / Block.termLoc FileIdx entries when

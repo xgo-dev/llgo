@@ -134,7 +134,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/objpcln":                    {allowedModuleImports: []string{"target", "internal/lir"}},
 	"internal/backend/llvm/cabi":          {allowedModuleImports: []string{"target", "internal/lir"}},
 	"internal/backend/llvm": {
-		allowedModuleImports: []string{"internal/lir", "internal/llvmfmv", "internal/backend", "internal/backend/llvm/cabi", "internal/objpcln", "target"},
+		allowedModuleImports: []string{"internal/lir", "internal/llvmfmv", "internal/backend", "internal/backend/llvm/cabi", "internal/debugabi", "internal/objpcln", "target"},
 		allowLLVM:            true,
 	},
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},

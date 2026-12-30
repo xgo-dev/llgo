@@ -378,7 +378,13 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 		if retSz > 0 || fl.singleBodyFrameLIR != ssa.NoValue {
 			_, hasCoro := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym())
 			_, hasUnwCoro := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym() + "$deferUnwind")
-			if hasCoro || hasUnwCoro || (fl.pl.facts != nil && fl.pl.facts.Func(fl.goFn.Sym()).MaySuspend()) {
+			maySuspend := hasCoro || hasUnwCoro
+			if !maySuspend && fl.pl.facts != nil && fl.pl.facts.Func(fl.goFn.Sym()).MaySuspend() {
+				if !fl.pl.facts.HasFunc("runtime.rtWrapRecoveredSuspend") || fl.pl.facts.Func("runtime.rtWrapRecoveredSuspend").Reachable() {
+					maySuspend = true
+				}
+			}
+			if maySuspend {
 				nilPtr := fl.lirFn.AddValue(bRecRet, lir.OpConstNull, fl.tl.ptrT, 0, "")
 				frameArg := nilPtr
 				if fl.singleBodyFrameLIR != ssa.NoValue {

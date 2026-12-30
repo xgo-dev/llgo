@@ -56,19 +56,21 @@ type CGU struct {
 	Funcs        []*Func
 	SrcFiles     []string // 1-based interned source file paths (index i => FileIdx i+1)
 	srcFileIndex map[string]uint32
-	DebugTypes   []DebugType // 1-based logical DWARF type descriptions (index i => DebugTypeID i+1)
-	Debug        *DebugInfo  // Optional target-aware DWARF metadata attached by internal/lower/dwarfgen
+	DebugTypes   []DebugType   // 1-based logical DWARF type descriptions (index i => DebugTypeID i+1)
+	DebugGlobals []DebugGlobal // Package-level variable DWARF descriptors finalized by dwarfgen
+	Debug        *DebugInfo    // Optional target-aware DWARF metadata attached by internal/lower/dwarfgen
 
-	frozen              atomic.Bool
-	frozenID            string
-	frozenAddrSize      int64
-	frozenHash          [32]byte
-	frozenNumTypes      int
-	frozenNumGlobals    int
-	frozenNumFuncs      int
-	frozenNumSrcFiles   int
-	frozenNumDebugTypes int
-	frozenDebug         *DebugInfo
+	frozen                atomic.Bool
+	frozenID              string
+	frozenAddrSize        int64
+	frozenHash            [32]byte
+	frozenNumTypes        int
+	frozenNumGlobals      int
+	frozenNumFuncs        int
+	frozenNumSrcFiles     int
+	frozenNumDebugTypes   int
+	frozenNumDebugGlobals int
+	frozenDebug           *DebugInfo
 }
 
 // NewCGU allocates an empty CGU for a target with physical address width
@@ -264,6 +266,12 @@ func (c *CGU) CloneMutable() *CGU {
 			dst.DebugTypes[i] = dt
 		}
 	}
+	if len(c.DebugGlobals) > 0 {
+		dst.DebugGlobals = slices.Clone(c.DebugGlobals)
+		for i := range dst.DebugGlobals {
+			dst.DebugGlobals[i].TypeID = tr.remap(dst.DebugGlobals[i].TypeID)
+		}
+	}
 	if c.Debug != nil {
 		d := *c.Debug
 		d.Files = slices.Clone(c.Debug.Files)
@@ -271,6 +279,12 @@ func (c *CGU) CloneMutable() *CGU {
 		for i, dt := range c.Debug.Types {
 			dt.Fields = slices.Clone(dt.Fields)
 			d.Types[i] = dt
+		}
+		if len(c.Debug.Globals) > 0 {
+			d.Globals = slices.Clone(c.Debug.Globals)
+			for i := range d.Globals {
+				d.Globals[i].TypeID = tr.remap(d.Globals[i].TypeID)
+			}
 		}
 		d.Subprograms = make([]DebugSubprogram, len(c.Debug.Subprograms))
 		for i, sp := range c.Debug.Subprograms {

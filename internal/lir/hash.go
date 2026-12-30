@@ -308,7 +308,7 @@ func (h *cguHasher) writeFunc(f *Func, link Linkage, vis Visibility, includeBody
 	}
 }
 
-func (h *cguHasher) writeDebug(d *DebugInfo, unitName string, files []string, types []DebugType, subprogIdxs []int) {
+func (h *cguHasher) writeDebug(d *DebugInfo, unitName string, files []string, types []DebugType, subprogIdxs, globalIdxs []int) {
 	bh := &h.bh
 	if d == nil {
 		bh.writeU64(0)
@@ -345,17 +345,35 @@ func (h *cguHasher) writeDebug(d *DebugInfo, unitName string, files []string, ty
 			bh.writeU64(uint64(fld.OffsetBytes))
 		}
 	}
-	if subprogIdxs == nil {
+	if subprogIdxs == nil && globalIdxs == nil {
+		bh.writeU64(uint64(len(d.Globals)))
+		for i := range d.Globals {
+			h.writeDebugGlobal(&d.Globals[i])
+		}
 		bh.writeU64(uint64(len(d.Subprograms)))
 		for i := range d.Subprograms {
 			h.writeDebugSubprogram(&d.Subprograms[i])
 		}
 		return
 	}
+	bh.writeU64(uint64(len(globalIdxs)))
+	for _, gi := range globalIdxs {
+		h.writeDebugGlobal(&d.Globals[gi])
+	}
 	bh.writeU64(uint64(len(subprogIdxs)))
 	for _, spIdx := range subprogIdxs {
 		h.writeDebugSubprogram(&d.Subprograms[spIdx])
 	}
+}
+
+func (h *cguHasher) writeDebugGlobal(dg *DebugGlobal) {
+	bh := &h.bh
+	bh.writeStr(dg.Sym)
+	bh.writeStr(dg.Name)
+	bh.writeU64(uint64(h.mapType(dg.TypeID)))
+	bh.writeU64(uint64(h.mapDebugType(dg.DebugType)))
+	h.writeLoc(dg.Loc)
+	bh.writeBool(dg.IsLocal)
 }
 
 func (h *cguHasher) writeDebugSubprogram(sp *DebugSubprogram) {
@@ -417,9 +435,9 @@ func (c *CGU) ComputeHash() [32]byte {
 		h.writeFunc(f, f.Spec.Linkage, f.Spec.Vis, true, hasDebug)
 	}
 	if c.Debug == nil {
-		h.writeDebug(nil, "", nil, nil, nil)
+		h.writeDebug(nil, "", nil, nil, nil, nil)
 	} else {
-		h.writeDebug(c.Debug, c.Debug.UnitName, c.Debug.Files, c.Debug.Types, nil)
+		h.writeDebug(c.Debug, c.Debug.UnitName, c.Debug.Files, c.Debug.Types, nil, nil)
 	}
 	return h.sum()
 }

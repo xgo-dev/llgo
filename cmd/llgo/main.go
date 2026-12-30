@@ -659,7 +659,7 @@ func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
-	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
+	drv, err := newDriverForIRConfig(&cfg, fileEnv, wd)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1

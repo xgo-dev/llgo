@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/debugabi"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
@@ -27,6 +28,8 @@ type debugState struct {
 	physTypeMD      map[lir.TypeID]int
 	voidPtrMD       int
 	subprogramBySym map[string]*lir.DebugSubprogram
+	globalBySym     map[string]*lir.DebugGlobal
+	globalExprMD    []int
 	inlSubprogramMD map[string]int
 	fileScopeMD     map[uint64]int
 	locCache        map[dbgLocKey]int
@@ -47,12 +50,19 @@ func (e *emitter) initDebugState() {
 		debugTypeMD:     make(map[lir.DebugTypeID]int, len(d.Types)+8),
 		physTypeMD:      make(map[lir.TypeID]int, 16),
 		subprogramBySym: make(map[string]*lir.DebugSubprogram, len(d.Subprograms)),
+		globalBySym:     make(map[string]*lir.DebugGlobal, len(d.Globals)),
 		inlSubprogramMD: make(map[string]int),
 		locCache:        make(map[dbgLocKey]int, 64),
 	}
 	for i := range d.Subprograms {
 		sp := &d.Subprograms[i]
 		ds.subprogramBySym[sp.Sym] = sp
+	}
+	if !e.lineTableOnly {
+		for i := range d.Globals {
+			dg := &d.Globals[i]
+			ds.globalBySym[dg.Sym] = dg
+		}
 	}
 
 	// Reserve !0 for DICompileUnit and !1 for the primary DIFile.
@@ -515,10 +525,90 @@ func (e *emitter) mdSubroutineType(sp *lir.DebugSubprogram, fn *lir.Func) int {
 	return ds.addMD(fmt.Sprintf("!DISubroutineType(types: !%d)", listID))
 }
 
+func (e *emitter) emitGlobalDebugMD(g *lir.Global) int {
+	if e.dbg == nil || e.lineTableOnly || g.ExternDecl || g.Linkage == lir.LinkExternWeak {
+		return 0
+	}
+	dg, ok := e.dbg.globalBySym[g.Sym]
+	if !ok {
+		return 0
+	}
+	ds := e.dbg
+	typeMD := 0
+	if dg.DebugType != 0 {
+		typeMD = e.mdTypeForDebugType(dg.DebugType)
+	}
+	if typeMD == 0 {
+		typeMD = e.mdTypeForPhysType(dg.TypeID)
+	}
+	if typeMD == 0 {
+		return 0
+	}
+	fileID := ds.mdFileForIdx(dg.Loc.FileIdx)
+	line := dg.Loc.Line
+	if line == 0 {
+		line = 1
+	}
+	gvID := ds.addMD(fmt.Sprintf(
+		`distinct !DIGlobalVariable(name: "%s", linkageName: "%s", scope: !%d, file: !%d, line: %d, type: !%d, isLocal: %t, isDefinition: true)`,
+		escapeLLVMString(dg.Name), escapeLLVMString(dg.Sym), ds.cuID, fileID, line, typeMD, dg.IsLocal,
+	))
+	exprID := ds.addMD(fmt.Sprintf(`!DIGlobalVariableExpression(var: !%d, expr: !DIExpression())`, gvID))
+	ds.globalExprMD = append(ds.globalExprMD, exprID)
+	return exprID
+}
+
+func (e *emitter) needsNativeDebuggerABIRecord() bool {
+	if e.dbg == nil || e.lineTableOnly || e.rt.isWasm {
+		return false
+	}
+	if e.rt.addrSize != 4 && e.rt.addrSize != 8 {
+		return false
+	}
+	return !e.definedGlobals[debugabi.NativeRecordSymbol]
+}
+
+func (e *emitter) emitNativeDebuggerABIRecord() string {
+	if !e.needsNativeDebuggerABIRecord() {
+		return ""
+	}
+	raw, err := debugabi.NewRecord(uint8(e.rt.addrSize), debugabi.ByteOrderLittle).MarshalBinary()
+	if err != nil {
+		return ""
+	}
+	e.out.WriteByte('\n')
+	fmt.Fprintf(&e.out, "@%s = linkonce_odr constant [%d x i8] c\"", debugabi.NativeRecordSymbol, len(raw))
+	for _, b := range raw {
+		if b >= 0x20 && b <= 0x7e && b != '"' && b != '\\' {
+			e.out.WriteByte(b)
+		} else {
+			fmt.Fprintf(&e.out, "\\%02X", b)
+		}
+	}
+	e.out.WriteString("\"")
+	if e.rt.isCOFF {
+		e.out.WriteString(", comdat")
+	}
+	e.out.WriteString(", align 1\n")
+	return "@" + debugabi.NativeRecordSymbol
+}
+
 func (e *emitter) emitDebugTrailer() {
 	ds := e.dbg
 	if ds == nil {
 		return
+	}
+
+	if len(ds.globalExprMD) > 0 {
+		refs := make([]string, len(ds.globalExprMD))
+		for i, id := range ds.globalExprMD {
+			refs[i] = "!" + strconv.Itoa(id)
+		}
+		globalsListID := ds.addMD("!{" + strings.Join(refs, ", ") + "}")
+		cu := ds.mdNodes[ds.cuID]
+		if strings.HasSuffix(cu, ")") {
+			ds.mdNodes[ds.cuID] = cu[:len(cu)-1] + fmt.Sprintf(", globals: !%d)", globalsListID)
+		}
 	}
 
 	if ds.usedDeclare || ds.usedValue {
