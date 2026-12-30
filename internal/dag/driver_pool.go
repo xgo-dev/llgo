@@ -244,7 +244,8 @@ func (d *Driver) getOrCompileFrontPkg(
 	estBytes int64,
 	trace *traceRecorder,
 ) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, bool, error) {
-	if !cfg.ForceRebuild {
+	useMemCache := d.usesDriverMemCache(cfg, diskCache)
+	if useMemCache {
 		if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
 			if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
 				return l1, l2, nil, stage12Timings{}, false, nil
@@ -257,14 +258,16 @@ func (d *Driver) getOrCompileFrontPkg(
 			if l2.srcBytes <= 0 {
 				l2.srcBytes = srcBytes
 			}
-			d.l1Cache.Put(l1Key, diskL1, 256)
-			d.l2Cache.Put(l2Key, l2, 1024)
+			if useMemCache {
+				d.l1Cache.Put(l1Key, diskL1, 256)
+				d.l2Cache.Put(l2Key, l2, 1024)
+			}
 			return diskL1, l2, nil, stage12Timings{}, false, nil
 		}
 	}
 
 	compileOnce := func() frontFlightResult {
-		if !cfg.ForceRebuild {
+		if useMemCache {
 			if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
 				if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
 					return frontFlightResult{l1: l1, l2: l2}
@@ -288,13 +291,15 @@ func (d *Driver) getOrCompileFrontPkg(
 			return frontFlightResult{diags: pkgDiags, err: err}
 		}
 		pkg := builtL2.pkg
-		d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
-		d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		if useMemCache {
+			d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
+			d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		}
 		enqueueSaveDiskL1L2(diskWriter, diskCache, l1Key, l2Key, builtL1, builtL2, pkg)
 		return frontFlightResult{l1: builtL1, l2: builtL2, diags: pkgDiags, timings: timings}
 	}
 
-	if cfg.ForceRebuild {
+	if !useMemCache {
 		res := compileOnce()
 		return res.l1, res.l2, res.diags, res.timings, res.err == nil, res.err
 	}

@@ -292,7 +292,7 @@ func TestEfficiencyLLGoAllocAndCFrameGates(t *testing.T) {
 	t.Run("GoSpawnSuspendingReuseAndTightAllocCeiling", func(t *testing.T) {
 		var ms runtime.MemStats
 		var before, after effCFrameSnap
-		const spawns = 200
+		const spawns = 400
 		for _, procs := range []int{1, 4} {
 			runtime.GOMAXPROCS(procs)
 			req := make(chan uint64)
@@ -347,7 +347,7 @@ func TestEfficiencyLLGoAllocAndCFrameGates(t *testing.T) {
 				}
 				warmWG.Wait()
 			}
-			for range 64 {
+			for range 128 {
 				runOne()
 			}
 			// Quiesce warmup directly at steady-state frame depth using strictly
@@ -382,12 +382,14 @@ func TestEfficiencyLLGoAllocAndCFrameGates(t *testing.T) {
 				procs, spawns, mallocDelta, float64(mallocDelta)/float64(spawns),
 				before.inUse, after.inUse, after.osBytes, after.poolSlabs, reusedDelta)
 
-			// Exact verified baseline is 1.00 alloc/spawn (200 across 200 spawns);
-			// allow small bounded multi-P pool slack so a +1 alloc/spawn
-			// regression (jumping to >= 400) fails immediately.
+			// Exact verified baseline is 1.00 alloc/spawn (400 across 400 spawns).
+			// With GOMAXPROCS=4, up to 3 remote Ps * 64 gFree cache slots = 192
+			// freed *g structs can sit un-flushed in remote P gFree lists before
+			// returning to rtSched.freeG; a +1 alloc/spawn regression jumps to
+			// ~800 and fails immediately.
 			maxMallocs := uint64(spawns + 4)
 			if procs > 1 {
-				maxMallocs = uint64(spawns + 32)
+				maxMallocs = uint64(spawns + 192)
 			}
 			if mallocDelta > maxMallocs {
 				t.Fatalf("GoSpawnSuspending(GOMAXPROCS=%d) allocated %d times across %d spawns (%.2f/op), ceiling <= %d",

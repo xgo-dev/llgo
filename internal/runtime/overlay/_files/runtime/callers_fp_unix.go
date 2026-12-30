@@ -12,18 +12,19 @@ import "unsafe"
 // validation.
 
 const (
-	rtCallersFPMaxDelta   = uintptr(16 << 20) // 16 MiB max single-frame stride
-	rtCallersCacheSize    = 1024              // power of two
-	rtCallersCacheMask    = rtCallersCacheSize - 1
-	rtCallersPCMask       = uint64(0x0000FFFFFFFFFFFF)
-	rtCallersKindShift    = 48
-	rtCallersKindMask     = uint64(3)
-	rtCallersKindEmit     = uint64(1)
-	rtCallersKindSkip     = uint64(2)
-	rtCallersKindCoroStop = uint64(3)
-	rtCallersFlagMain     = uint64(1) << 50
-	rtCallersFlagWorker   = uint64(1) << 51
-	rtCallersFlagClamp    = uint64(1) << 52
+	rtCallersFPMaxDelta      = uintptr(16 << 20) // 16 MiB max single-frame stride
+	rtCallersCacheSize       = 1024              // power of two
+	rtCallersCacheMask       = rtCallersCacheSize - 1
+	rtCallersPCMask          = uint64(0x0000FFFFFFFFFFFF)
+	rtCallersKindShift       = 48
+	rtCallersKindMask        = uint64(3)
+	rtCallersKindEmit        = uint64(1)
+	rtCallersKindSkip        = uint64(2)
+	rtCallersKindCoroStop    = uint64(3)
+	rtCallersFlagMain        = uint64(1) << 50
+	rtCallersFlagWorker      = uint64(1) << 51
+	rtCallersFlagClamp       = uint64(1) << 52
+	rtCallersFlagSchedResume = uint64(1) << 53
 )
 
 // Lock-free direct-mapped 1-word cache mapping a canonical 48-bit return PC to
@@ -49,6 +50,7 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 	if tbl == nil || tbl.count == 0 {
 		return 0, false
 	}
+	rtEnsureStepGResumePC()
 	const ptrSz = unsafe.Sizeof(uintptr(0))
 	fp := uintptr(ehLLVMFrameAddress(0))
 	if fp < 4096 || (fp&(ptrSz-1)) != 0 {
@@ -146,6 +148,9 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 					cacheHit = true
 					k := (ent >> rtCallersKindShift) & rtCallersKindMask
 					if k == rtCallersKindCoroStop {
+						if (ent & rtCallersFlagSchedResume) != 0 {
+							rtAppendResumedGoroutineTail(pc, &remSkip, &written)
+						}
 						return written, true
 					}
 					isMain := (ent & rtCallersFlagMain) != 0
@@ -197,6 +202,13 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 						if canCache {
 							rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindCoroStop<<rtCallersKindShift))
 						}
+						return written, true
+					}
+					if rtIsSchedResumeEntry(pe.fnAddr) {
+						if canCache {
+							rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindCoroStop<<rtCallersKindShift)|rtCallersFlagSchedResume)
+						}
+						rtAppendResumedGoroutineTail(pc, &remSkip, &written)
 						return written, true
 					}
 					isWorker := workerEntry != 0 && pe.fnAddr == workerEntry
