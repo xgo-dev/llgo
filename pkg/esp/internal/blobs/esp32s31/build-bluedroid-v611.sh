@@ -28,7 +28,7 @@ SHIM_DIR="$(cd "$DIR/../../bluedroid/_inc" && pwd)"
 OUT_LIB="$DIR/_lib/libbluedroid_btdm.a"
 STAMP="$DIR/_lib/.libbluedroid_btdm.stamp"
 
-CFG_SHA="$((cd "$DIR" && shasum -a 256 sdkconfig_bt.h bluedroid-srcs.txt park-psram-members.txt) | shasum -a 256 | awk '{print $1}')"
+CFG_SHA="$((cd "$DIR" && shasum -a 256 sdkconfig_bt.h bluedroid-srcs.txt park-psram-members.txt strip_bt_probes.py) | shasum -a 256 | awk '{print $1}')"
 CFG_HASH32="0x${CFG_SHA:0:8}u"
 
 if [ "${FORCE:-0}" != "1" ] && [ -f "$OUT_LIB" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$CFG_SHA" ]; then
@@ -84,9 +84,21 @@ sed -e 's/^\( *case HCI_CMD_SP_OCF_READ_RSSI:\)$/\1 ;/' \
     -e 's/^\( *default:\)$/\1 ;/' \
     "$BT/porting_btdm/transport/src/hci_cmd_proc.c" > "$WORK/patched/hci_cmd_proc.c" 2>/dev/null || true
 
-# Patch fixed_queue.c for cross-hart list mutation safety (see the patch
-# script's docstring): idempotent, skipped when already applied.
-python3 "$DIR/patch_fixed_queue_xlock.py" "$BT/common/osi/fixed_queue.c"
+# Stage probe-free copies of the transport/OSI sources that the shared IDF
+# checkout may have instrumented during bring-up debugging. The checkout is
+# read-only here; all sanitizing happens in the staging directory.
+for rel in \
+    common/osi/fixed_queue.c \
+    common/osi/thread.c \
+    host/bluedroid/hci/hci_hal_h4.c \
+    porting_btdm/transport/driver/vhci/hci_driver_standard.c \
+    porting_btdm/transport/src/hci_transport.c; do
+    python3 "$DIR/strip_bt_probes.py" "$BT/$rel" "$WORK/patched/$(basename "$rel")"
+done
+
+# Patch the staged fixed_queue.c for cross-hart list mutation safety (see the
+# patch script's docstring): idempotent, skipped when already applied.
+python3 "$DIR/patch_fixed_queue_xlock.py" "$WORK/patched/fixed_queue.c"
 
 # Patch btc_av.c/btc_spp.c: profile canary tripwire (A5 guard zones around
 # the static control blocks + a 30 s osi alarm check; see
@@ -393,6 +405,16 @@ while IFS= read -r line; do
         ''|\#*) continue ;;
         porting_btdm/controller/ble/src/ble)
             SRCS+=("$WORK/patched/ble.c") ;;
+        common/osi/fixed_queue)
+            SRCS+=("$WORK/patched/fixed_queue.c") ;;
+        common/osi/thread)
+            SRCS+=("$WORK/patched/thread.c") ;;
+        host/bluedroid/hci/hci_hal_h4)
+            SRCS+=("$WORK/patched/hci_hal_h4.c") ;;
+        porting_btdm/transport/driver/vhci/hci_driver_standard)
+            SRCS+=("$WORK/patched/hci_driver_standard.c") ;;
+        porting_btdm/transport/src/hci_transport)
+            SRCS+=("$WORK/patched/hci_transport.c") ;;
         porting_btdm/transport/src/hci_cmd_proc)
             [ -f "$WORK/patched/hci_cmd_proc.c" ] && SRCS+=("$WORK/patched/hci_cmd_proc.c")
             [ -f "$BT/porting_btdm/transport/src/hci_cmd_proc.c" ] && SRCS+=("$BT/porting_btdm/transport/src/hci_cmd_proc.c") ;;

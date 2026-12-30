@@ -53,6 +53,95 @@ extern void llgo_osal_phy_enable(void); /* full calibration, wifi+bt shared */
 static int llgo_wifi_phy_is_enabled_var;
 static int llgo_wifi_phy_is_enabled(void) { return llgo_wifi_phy_is_enabled_var; }
 
+/* Robust osi_thread_post_event for the S31 dual-hart port.
+ *
+ * The upstream implementation guards event->is_queued with an OSI mutex. On
+ * this port the host receive callback can preempt a holder on the same hart
+ * or arrive from the other hart while the bounded mutex mirror silently
+ * fails its take; the is_queued update then races the handler's clear,
+ * leaving is_queued stuck at 1 with no queued work and stranding the RX
+ * queue. Guard is_queued with a small hardware-spinlock table (shared by
+ * both harts, local interrupts masked while held) and post the work item
+ * outside the critical section. */
+typedef void (*wrap_thread_func_t)(void *);
+extern int osi_thread_post(void *thread, wrap_thread_func_t func, void *context, int queue_idx, uint32_t timeout);
+struct wrap_osi_event {
+    wrap_thread_func_t func;
+    void *context;
+    void *lock;
+    uint16_t is_queued;
+    uint16_t queue_idx;
+    void *thread;
+};
+#define WRAP_EV_LOCKS 8
+static volatile uint32_t wrap_ev_locks[WRAP_EV_LOCKS];
+static inline uint32_t wrap_ev_irq_save(void) {
+    uint32_t m;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(m) :: "memory");
+    return m;
+}
+static inline void wrap_ev_irq_restore(uint32_t m) {
+    if ((m & 8u) != 0u) {
+        __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+    }
+}
+static inline volatile uint32_t *wrap_ev_slot(struct wrap_osi_event *ev) {
+    uintptr_t v = (uintptr_t)ev;
+    return &wrap_ev_locks[((v >> 4) ^ (v >> 10)) & (WRAP_EV_LOCKS - 1)];
+}
+static inline void wrap_ev_spin_lock(volatile uint32_t *p) {
+    for (;;) {
+        uint32_t old;
+        __asm__ volatile("amoswap.w.aq %0, %1, (%2)"
+                         : "=r"(old) : "r"(1u), "r"(p) : "memory");
+        if (old == 0u) {
+            return;
+        }
+    }
+}
+static inline void wrap_ev_spin_unlock(volatile uint32_t *p) {
+    __asm__ volatile("amoswap.w.rl zero, zero, (%0)" :: "r"(p) : "memory");
+}
+static void wrap_event_handler(void *ctx) {
+    struct wrap_osi_event *ev = (struct wrap_osi_event *)ctx;
+    uint32_t m = wrap_ev_irq_save();
+    volatile uint32_t *slot = wrap_ev_slot(ev);
+    wrap_ev_spin_lock(slot);
+    ev->is_queued = 0;
+    wrap_ev_spin_unlock(slot);
+    wrap_ev_irq_restore(m);
+    if (ev->func != NULL) {
+        ev->func(ev->context);
+    }
+}
+int __wrap_osi_thread_post_event(struct wrap_osi_event *ev, uint32_t timeout) {
+    if (ev == NULL || ev->thread == NULL) {
+        return 0;
+    }
+    int ret = 0;
+    uint32_t m = wrap_ev_irq_save();
+    volatile uint32_t *slot = wrap_ev_slot(ev);
+    wrap_ev_spin_lock(slot);
+    int queued = ev->is_queued != 0;
+    if (!queued) {
+        ev->is_queued = 1;
+    }
+    wrap_ev_spin_unlock(slot);
+    wrap_ev_irq_restore(m);
+    if (queued) {
+        return 0;
+    }
+    ret = osi_thread_post(ev->thread, wrap_event_handler, ev, ev->queue_idx, timeout);
+    if (!ret) {
+        m = wrap_ev_irq_save();
+        wrap_ev_spin_lock(slot);
+        ev->is_queued = 0;
+        wrap_ev_spin_unlock(slot);
+        wrap_ev_irq_restore(m);
+    }
+    return ret;
+}
+
 /* ==========================================================================
  * console
  * ========================================================================== */
