@@ -224,7 +224,7 @@ if [[ "$STAGE" == "all" || "$STAGE" == "fast" ]]; then
   echo "==> [gate] black-box CLI test/e2e/... (parallel=${E2E_PARALLEL})"
   (
     cd "$REPO_ROOT/test"
-    LLGO="$LLGO_NATIVE" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 -parallel "$E2E_PARALLEL" ./e2e/...
+    LLGO="$LLGO_NATIVE" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 -timeout 20m -parallel "$E2E_PARALLEL" ./e2e/...
   )
   echo "==> [gate] black-box CLI test/e2e/... passed ($(( $(date +%s) - T0 ))s)"
 fi

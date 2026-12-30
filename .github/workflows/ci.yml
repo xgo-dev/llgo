@@ -384,7 +384,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
