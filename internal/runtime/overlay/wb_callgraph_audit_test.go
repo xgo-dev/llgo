@@ -71,6 +71,8 @@ func TestRuntimeWriteBarrierCallGraphAudit(t *testing.T) {
 		"runtime.rtTrimGPoolSTW",
 		"runtime.weakSweepClear",
 		"runtime.weakSweepClearImpl",
+		"runtime.gcSynctestSweep",
+		"runtime.gcSynctestSweepImpl",
 		"runtime.gcWeakRegister",
 		"runtime.pRunqPut",
 		"runtime.pRunqPutSlow",

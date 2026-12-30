@@ -159,6 +159,7 @@ func gcCollectMultiM(fromExplicit bool) {
 	gcDrainMarkStack()
 	weakSweepClear()
 	gcProcessFinalizers()
+	gcSynctestSweep()
 	gcStackObjReset()
 	gcMProfSweep()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
