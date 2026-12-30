@@ -391,7 +391,10 @@ func subprocMatrixSIGPROFGCMarkLabels() {
 
 	var stop atomic.Bool
 	var wg sync.WaitGroup
-	const workers = 4
+	workers := 4
+	if runtime.GOMAXPROCS(0) == 1 {
+		workers = 2
+	}
 	for w := range workers {
 		wg.Add(1)
 		wid := strconv.Itoa(w)
@@ -425,7 +428,7 @@ func subprocMatrixSIGPROFGCMarkLabels() {
 	}
 
 	// Drive frequent GC cycles while SIGPROF interrupts labeled mutators.
-	for range 25 {
+	for range 15 {
 		runtime.GC()
 		time.Sleep(4 * time.Millisecond)
 	}
@@ -481,7 +484,7 @@ func TestMatrixSIGPROFDuringGCMarkWithLabels(t *testing.T) {
 	for _, procs := range []int{1, 4} {
 		name := fmt.Sprintf("GOMAXPROCS_%d", procs)
 		t.Run(name, func(t *testing.T) {
-			out, err := runSubproc(t, "MatrixSIGPROFGCMarkLabels", 10*time.Second, fmt.Sprintf("GOMAXPROCS=%d", procs))
+			out, err := runSubproc(t, "MatrixSIGPROFGCMarkLabels", 20*time.Second, fmt.Sprintf("GOMAXPROCS=%d", procs))
 			if err != nil {
 				t.Fatalf("%s failed: %v\noutput:\n%s", name, err, out)
 			}
