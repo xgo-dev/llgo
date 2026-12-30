@@ -64,6 +64,7 @@ extern void llgo_osal_wifi_clock_enable(void);
 extern void llgo_osal_wifi_reset_mac(void);
 extern void llgo_osal_phy_enable(void);
 extern void llgo_osal_yield(void);
+extern int32_t llgo_osal_task_ms_to_tick(uint32_t ms);
 extern int64_t llgo_osal_esp_timer_get_time(void);
 
 extern void *llgo_osal_semphr_create(uint32_t max, uint32_t init);
@@ -93,6 +94,10 @@ uint64_t espradio_time_us_now(void) {
 
 void espradio_task_yield_go(void) {
     llgo_osal_yield();
+}
+
+int32_t espradio_task_ms_to_tick(uint32_t ms) {
+    return llgo_osal_task_ms_to_tick(ms);
 }
 
 void *espradio_semphr_create(uint32_t max_count, uint32_t init_count) {
