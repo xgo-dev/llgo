@@ -15,8 +15,6 @@
 //	register/soc/io_mux_reg.h:42-65     FUN_PD b7, FUN_PU b8, FUN_IE b9, MCU_SEL [14:12]
 package uart
 
-import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
-
 const (
 	// Port bases (reg_base.h:6,22,48). UART0 stays the console; the
 	// application ports are UART1 and UART2 (SOC_UART_NUM = 3, soc_caps.h:326).
@@ -178,14 +176,23 @@ func uartPinOK(pin int32) bool {
 	return true
 }
 
+// uartReg is the register window the UART clock helpers drive: the baremetal
+// backend binds it to pkg/esp/internal/mmio, host tests bind a word map.
+type uartReg interface {
+	read(addr uintptr) uint32
+	write(addr uintptr, v uint32)
+	set(addr uintptr, mask uint32)
+	clear(addr uintptr, mask uint32)
+}
+
 // uartUpdate is a no-op on the S3: its UART registers have no synchronous
 // shadow and no REG_UPDATE handshake.
-func uartUpdate(base uintptr) { _ = base }
+func uartUpdate(reg uartReg, base uintptr) { _, _ = reg, base }
 
 // uartPortClockInit enables the port's APB bus clock, pulses its reset with
 // the S3 rst_core workaround (uart_ll_reset_register), forces the UART
 // memory on and programs APB as the source clock with the baud pre-divider.
-func uartPortClockInit(idx int32, base uintptr, baud uint32) (uint32, bool) {
+func uartPortClockInit(reg uartReg, idx int32, base uintptr, baud uint32) (uint32, bool) {
 	sclkDiv, ok := uartSclkDiv(baud)
 	if !ok {
 		return 0, false
@@ -194,59 +201,59 @@ func uartPortClockInit(idx int32, base uintptr, baud uint32) (uint32, bool) {
 	if idx == 1 {
 		clkReg, rstReg, bit = systemBaseU+systemPeripClkEn1U, systemBaseU+systemPeripRstEn1U, systemUart2Bit
 	}
-	mmio.Set32(clkReg, bit)
-	mmio.Clear32(rstReg, bit)
-	mmio.Set32(base+uartRegClkConf, uartClkConfRstCore)
-	mmio.Set32(rstReg, bit)
-	mmio.Clear32(rstReg, bit)
-	mmio.Clear32(base+uartRegClkConf, uartClkConfRstCore)
+	reg.set(clkReg, bit)
+	reg.clear(rstReg, bit)
+	reg.set(base+uartRegClkConf, uartClkConfRstCore)
+	reg.set(rstReg, bit)
+	reg.clear(rstReg, bit)
+	reg.clear(base+uartRegClkConf, uartClkConfRstCore)
 
 	// uart_ll_mem_force_power_on: the UART memory is PMU-controlled by
 	// default and has to be forced on in a baremetal build with no PMU init.
-	mmio.Clear32(base+uartRegMemConf, uartMemForcePD)
-	mmio.Set32(base+uartRegMemConf, uartMemForcePU)
+	reg.clear(base+uartRegMemConf, uartMemForcePD)
+	reg.set(base+uartRegMemConf, uartMemForcePU)
 
 	// Source clock APB (80 MHz) and the SCLK pre-divider.
-	v := mmio.Read32(base + uartRegClkConf)
+	v := reg.read(base + uartRegClkConf)
 	v &^= uartClkConfSclkSelMsk | uartClkConfSclkDivNumMsk
 	v |= uartClkConfSclkSelAPB | ((sclkDiv - 1) << uartClkConfSclkDivNumShift)
-	mmio.Write32(base+uartRegClkConf, v)
+	reg.write(base+uartRegClkConf, v)
 	return sclkDiv, true
 }
 
 // uartPortClockSetBaud updates the SCLK pre-divider for a new baud.
-func uartPortClockSetBaud(idx int32, base uintptr, baud uint32) (uint32, bool) {
+func uartPortClockSetBaud(reg uartReg, idx int32, base uintptr, baud uint32) (uint32, bool) {
 	_ = idx
 	sclkDiv, ok := uartSclkDiv(baud)
 	if !ok {
 		return 0, false
 	}
-	v := mmio.Read32(base + uartRegClkConf)
+	v := reg.read(base + uartRegClkConf)
 	v &^= uartClkConfSclkDivNumMsk
 	v |= (sclkDiv - 1) << uartClkConfSclkDivNumShift
-	mmio.Write32(base+uartRegClkConf, v)
+	reg.write(base+uartRegClkConf, v)
 	return sclkDiv, true
 }
 
 // uartPortClockDeinit resets the port's registers with the same rst_core
 // sequence the init uses.
-func uartPortClockDeinit(idx int32, base uintptr) {
+func uartPortClockDeinit(reg uartReg, idx int32, base uintptr) {
 	rstReg, bit := uintptr(systemBaseU+systemPeripRstEn0U), systemUart1Bit
 	if idx == 1 {
 		rstReg, bit = systemBaseU+systemPeripRstEn1U, systemUart2Bit
 	}
-	mmio.Clear32(rstReg, bit)
-	mmio.Set32(base+uartRegClkConf, uartClkConfRstCore)
-	mmio.Set32(rstReg, bit)
-	mmio.Clear32(rstReg, bit)
-	mmio.Clear32(base+uartRegClkConf, uartClkConfRstCore)
+	reg.clear(rstReg, bit)
+	reg.set(base+uartRegClkConf, uartClkConfRstCore)
+	reg.set(rstReg, bit)
+	reg.clear(rstReg, bit)
+	reg.clear(base+uartRegClkConf, uartClkConfRstCore)
 }
 
 // uartSetRxTimeoutHw arms the RX idle timeout at 100 bit times (10 symbol
 // times of an 8N1 frame): threshold in MEM_CONF.rx_tout_thrhd and enable in
 // CONF1.rx_tout_en, the S3 uart_ll_set_rx_tout shape.
-func uartSetRxTimeoutHw(base uintptr) {
-	mmio.Clear32(base+uartRegMemConf, uartMemConfRxToutMsk)
-	mmio.Set32(base+uartRegMemConf, 100<<uartMemConfRxToutShift)
-	mmio.Set32(base+uartRegConf1, uartConf1RxToutEn)
+func uartSetRxTimeoutHw(reg uartReg, base uintptr) {
+	reg.clear(base+uartRegMemConf, uartMemConfRxToutMsk)
+	reg.set(base+uartRegMemConf, 100<<uartMemConfRxToutShift)
+	reg.set(base+uartRegConf1, uartConf1RxToutEn)
 }

@@ -58,6 +58,18 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 )
 
+// hwRegs binds the register window to the volatile mmio accessors: the
+// chip helpers in i2s_regs_esp32s3.go / i2s_regs_esp32s31.go take the
+// window as an argument so host tests can drive them with a word map.
+type hwRegs struct{}
+
+var hwReg hwRegs
+
+func (hwRegs) read(addr uintptr) uint32        { return mmio.Read32(addr) }
+func (hwRegs) write(addr uintptr, v uint32)    { mmio.Write32(addr, v) }
+func (hwRegs) set(addr uintptr, mask uint32)   { mmio.Set32(addr, mask) }
+func (hwRegs) clear(addr uintptr, mask uint32) { mmio.Clear32(addr, mask) }
+
 // bmPortCount is the chip's I2S instance count (soc_caps.h: 2).
 const bmPortCount = 2
 
@@ -156,27 +168,27 @@ func bmRoutePins(s *bmSlot, mclk, bclk, ws, dout, din int32) {
 	}
 	out := !s.slave
 	if mclk >= 0 && out {
-		bmChipRouteOut(mclk, mclkSig)
+		bmChipRouteOut(hwReg, mclk, mclkSig)
 	}
 	if bclk >= 0 {
 		if out {
-			bmChipRouteOut(bclk, bckSig)
+			bmChipRouteOut(hwReg, bclk, bckSig)
 		} else {
-			bmChipRouteIn(bclk, bckSig)
+			bmChipRouteIn(hwReg, bclk, bckSig)
 		}
 	}
 	if ws >= 0 {
 		if out {
-			bmChipRouteOut(ws, wsSig)
+			bmChipRouteOut(hwReg, ws, wsSig)
 		} else {
-			bmChipRouteIn(ws, wsSig)
+			bmChipRouteIn(hwReg, ws, wsSig)
 		}
 	}
 	if s.tx && dout >= 0 {
-		bmChipRouteOut(dout, sdSig)
+		bmChipRouteOut(hwReg, dout, sdSig)
 	}
 	if !s.tx && din >= 0 {
-		bmChipRouteIn(din, sdSig)
+		bmChipRouteIn(hwReg, din, sdSig)
 	}
 }
 
@@ -240,9 +252,9 @@ func initStd(chan_ uintptr, mclk int32, bclk int32, ws int32, dout int32,
 	// Slot shape + clocks + pads. The bus clock must be running before the
 	// slot registers are written: a write issued while it is gated is
 	// dropped (the readback keeps the reset defaults).
-	bmChipClockOn(s.port, s.tx)
-	bmChipSetSlotShape(s.port, s.tx, slave, st, bits)
-	if e := bmChipSetClock(s.port, s.tx, slave, bits, sampleRateHz); e != 0 {
+	bmChipClockOn(hwReg, s.port, s.tx)
+	bmChipSetSlotShape(hwReg, s.port, s.tx, slave, st, bits)
+	if e := bmChipSetClock(hwReg, s.port, s.tx, slave, bits, sampleRateHz); e != 0 {
 		return e
 	}
 	if otherReady && (s.slave || bmSlots[other].slave || slave || bmChipFullDuplexShare) {
@@ -259,10 +271,10 @@ func initStd(chan_ uintptr, mclk int32, bclk int32, ws int32, dout int32,
 	}
 	if s.tx {
 		gdma.ConnectTX(s.gd, trig)
-		bmChipSetDmaDest(s.port, true)
+		bmChipSetDmaDest(hwReg, s.port, true)
 	} else {
 		gdma.ConnectRX(s.gd, trig)
-		bmChipSetDmaDest(s.port, false)
+		bmChipSetDmaDest(hwReg, s.port, false)
 		mmio.Write32(bmChipReg(s.port, i2sRegRxEofNum), uint32(bmBufBytes)) // [15:0]
 	}
 	// Commit the configuration register batch (the self-clearing update

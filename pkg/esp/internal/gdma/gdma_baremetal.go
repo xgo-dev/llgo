@@ -16,6 +16,18 @@ package gdma
 
 import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 
+// hwRegs binds the register window to the volatile mmio accessors: the
+// chip helpers in gdma_regs_esp32s3.go / gdma_regs_esp32s31.go take the
+// window as an argument so host tests can drive them with a word map.
+type hwRegs struct{}
+
+var hwReg hwRegs
+
+func (hwRegs) read(addr uintptr) uint32        { return mmio.Read32(addr) }
+func (hwRegs) write(addr uintptr, v uint32)    { mmio.Write32(addr, v) }
+func (hwRegs) set(addr uintptr, mask uint32)   { mmio.Set32(addr, mask) }
+func (hwRegs) clear(addr uintptr, mask uint32) { mmio.Clear32(addr, mask) }
+
 // Init brings the AHB-GDMA controller up once: bus clock on, register
 // clock forced on, AHB master reset pulsed, and the interrupt-memory
 // window preset to the whole address space (the sequence
@@ -24,7 +36,7 @@ func Init() {
 	if initDone {
 		return
 	}
-	gdmaChipInit()
+	gdmaChipInit(hwReg)
 	initDone = true
 }
 
@@ -56,12 +68,12 @@ func ConnectTX(ch int, peri uint32) {
 // StartRX hands the head descriptor address to the RX engine and starts
 // the descriptor FSM (per-chip: the link address register layout differs).
 func StartRX(ch int, head *Desc) {
-	gdmaChipStartRX(ch, head)
+	gdmaChipStartRX(hwReg, ch, head)
 }
 
 // StartTX is StartRX for the OUT direction.
 func StartTX(ch int, head *Desc) {
-	gdmaChipStartTX(ch, head)
+	gdmaChipStartTX(hwReg, ch, head)
 }
 
 // StopRX halts the RX descriptor FSM (write-to-transmit stop pulse).

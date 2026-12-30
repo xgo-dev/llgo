@@ -61,6 +61,18 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 )
 
+// hwRegs binds the register window to the volatile mmio accessors: the
+// chip helpers in spi_regs_esp32s3.go / spi_regs_esp32s31.go take the
+// window as an argument so host tests can drive them with a word map.
+type hwRegs struct{}
+
+var hwReg hwRegs
+
+func (hwRegs) read(addr uintptr) uint32        { return mmio.Read32(addr) }
+func (hwRegs) write(addr uintptr, v uint32)    { mmio.Write32(addr, v) }
+func (hwRegs) set(addr uintptr, mask uint32)   { mmio.Set32(addr, mask) }
+func (hwRegs) clear(addr uintptr, mask uint32) { mmio.Clear32(addr, mask) }
+
 // esp_err codes this backend returns (the values the IDF glue reports for
 // the same conditions, so callers see one behaviour across backends).
 const (
@@ -121,7 +133,7 @@ func init_(mosi, miso, sclk, cs int32, hz uint32) int32 {
 		return espErrInvalidArgSPI
 	}
 	// Clock tree, module reset, and the CLOCK divider (per-chip hook).
-	spiClockInit(hz)
+	spiClockInit(hwReg, hz)
 
 	// Master init (spi_ll_master_init, spi_ll.h:262): config registers at
 	// zero - user (incl. cs_setup/cs_hold and the highpart bits), USER1,
@@ -228,7 +240,7 @@ func setFrequency(hz uint32) int32 {
 	if s_bmHeld {
 		return bmErrBusy
 	}
-	spiClockSet(hz)
+	spiClockSet(hwReg, hz)
 	s_bmHz = hz
 	return 0
 }
@@ -331,7 +343,7 @@ func deinit() int32 {
 	if s_bmHeld {
 		return bmErrBusy
 	}
-	spiBusReset()
+	spiBusReset(hwReg)
 	spiUnroute(s_bmMosi, spiSigD, false)
 	spiUnroute(s_bmSclk, spiSigCK, false)
 	spiUnroute(s_bmMiso, spiSigQ, true)

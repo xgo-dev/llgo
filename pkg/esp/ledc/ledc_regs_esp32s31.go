@@ -17,8 +17,6 @@
 //	include/soc/gpio_sig_map.h:263-277 LEDC0_LS_SIG_OUT_PAD_OUT0..7 = 126..133
 package ledc
 
-import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
-
 const (
 	ledcBase uintptr = 0x20392000
 
@@ -108,44 +106,53 @@ const (
 	ledcMaxResolution = 20
 )
 
+// ledcReg is the register window the LEDC chip helpers drive: the baremetal
+// backend binds it to pkg/esp/internal/mmio, host tests bind a word map.
+type ledcReg interface {
+	read(addr uintptr) uint32
+	write(addr uintptr, v uint32)
+	set(addr uintptr, mask uint32)
+	clear(addr uintptr, mask uint32)
+}
+
 // bmChipEnableClock brings the LEDC0 group up: APB clock gate on, reset
 // pulse, XTAL clock source, core clock on, and the LEDC0 memory block forced
 // on (hp_system_reg.h:1131).
-func bmChipEnableClock() {
+func bmChipEnableClock(reg ledcReg) {
 	ctrl := hpClkrstBase + hpClkrstLedcCtrl0
-	mmio.Set32(ctrl, hpLedcApbClkEn)
-	mmio.Set32(ctrl, hpLedcRstEn)
-	mmio.Clear32(ctrl, hpLedcRstEn)
-	mmio.Clear32(ctrl, hpLedcClkSrcMsk)
-	mmio.Set32(ctrl, hpLedcClkEn)
+	reg.set(ctrl, hpLedcApbClkEn)
+	reg.set(ctrl, hpLedcRstEn)
+	reg.clear(ctrl, hpLedcRstEn)
+	reg.clear(ctrl, hpLedcClkSrcMsk)
+	reg.set(ctrl, hpLedcClkEn)
 	mem := hpSysBase + hpLedcMemLpCtrl
-	mmio.Set32(mem, hpLedcMemForceCtl)
-	mmio.Clear32(mem, hpLedcMemLpEn)
+	reg.set(mem, hpLedcMemForceCtl)
+	reg.clear(mem, hpLedcMemLpEn)
 }
 
 // bmChipPowerUpTimer powers up timer on the S31 (LEDC_TIMER_POWER_UP_CONF).
-func bmChipPowerUpTimer(timer int32) {
-	mmio.Set32(ledcBase+ledcRegTmrPwrUp, 1<<uint(timer))
+func bmChipPowerUpTimer(reg ledcReg, timer int32) {
+	reg.set(ledcBase+ledcRegTmrPwrUp, 1<<uint(timer))
 }
 
 // bmChipPowerUpChannel powers up channel ch on the S31
 // (LEDC_CH_POWER_UP_CONF).
-func bmChipPowerUpChannel(ch int32) {
-	mmio.Set32(ledcBase+ledcRegChPwrUp, 1<<uint(ch))
+func bmChipPowerUpChannel(reg ledcReg, ch int32) {
+	reg.set(ledcBase+ledcRegChPwrUp, 1<<uint(ch))
 }
 
 // bmChipChannelPrep installs the S31 v2 duty image: one direct gamma range
 // (no fade) and all remaining ranges cleared (ledc_duty_config's shape).
-func bmChipChannelPrep(base uintptr, ch int32) {
+func bmChipChannelPrep(reg ledcReg, base uintptr, ch int32) {
 	gbase := base + ledcGammaRanges + uintptr(ch)*0x40
-	mmio.Write32(gbase, ledcGammaDirect)
+	reg.write(gbase, ledcGammaDirect)
 	for i := uintptr(1); i < 16; i++ {
-		mmio.Write32(gbase+i*4, 0)
+		reg.write(gbase+i*4, 0)
 	}
-	mmio.Write32(base+ledcRegGammaConf+uintptr(ch)*4, 1)
+	reg.write(base+ledcRegGammaConf+uintptr(ch)*4, 1)
 }
 
 // bmChipSetDuty reasserts the S31 direct gamma range on a duty update.
-func bmChipSetDuty(base uintptr, ch int32) {
-	mmio.Write32(base+ledcGammaRanges+uintptr(ch)*0x40, ledcGammaDirect)
+func bmChipSetDuty(reg ledcReg, base uintptr, ch int32) {
+	reg.write(base+ledcGammaRanges+uintptr(ch)*0x40, ledcGammaDirect)
 }

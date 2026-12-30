@@ -20,8 +20,6 @@
 //	register/soc/efuse_reg.h:1013-1030    RD_SYS_PART1_DATA4 +0x6c: BLK_VERSION_MAJOR [1:0], TEMP_CALIB [12:4]
 package temp
 
-import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
-
 const (
 	// The sensor registers live inside the SENS block.
 	tsensBase uintptr = 0x60008800 // DR_REG_SENS_BASE (reg_base.h:16)
@@ -178,35 +176,45 @@ func parseDeltaT(word uint32) int32 {
 	return int32(raw & efuseTempCalMagM)
 }
 
+// tempReg is the register window the S3 power/read helpers drive: the
+// baremetal backend binds it to pkg/esp/internal/mmio, host tests bind a
+// word map.
+type tempReg interface {
+	read(addr uintptr) uint32
+	write(addr uintptr, v uint32)
+	set(addr uintptr, mask uint32)
+	clear(addr uintptr, mask uint32)
+}
+
 // bmChipPowerOn opens the SENS tsens bus clock, pulses the block reset,
 // powers the sensor up and forces the analog XPD
 // (temperature_sensor_ll.h:52-98).
-func bmChipPowerOn() {
-	mmio.Set32(tsensBase+sensClkGate, tsensClkEn)
-	mmio.Set32(tsensBase+sensReset, tsensReset)
-	mmio.Clear32(tsensBase+sensReset, tsensReset)
-	mmio.Set32(tsensBase+tsensRegCtrl, tsensPowerUpForce|tsensPowerUp)
-	mmio.Set32(tsensBase+tsensRegCtrl2, tsensXpdForce)
+func bmChipPowerOn(reg tempReg) {
+	reg.set(tsensBase+sensClkGate, tsensClkEn)
+	reg.set(tsensBase+sensReset, tsensReset)
+	reg.clear(tsensBase+sensReset, tsensReset)
+	reg.set(tsensBase+tsensRegCtrl, tsensPowerUpForce|tsensPowerUp)
+	reg.set(tsensBase+tsensRegCtrl2, tsensXpdForce)
 }
 
 // bmChipPowerOff unwinds the power path (temperature_sensor_ll_enable(false)
 // plus temperature_sensor_ll_bus_clk_enable(false)).
-func bmChipPowerOff() {
-	mmio.Clear32(tsensBase+tsensRegCtrl, tsensPowerUpForce|tsensPowerUp)
-	mmio.Clear32(tsensBase+tsensRegCtrl2, tsensXpdForce)
-	mmio.Clear32(tsensBase+sensClkGate, tsensClkEn)
+func bmChipPowerOff(reg tempReg) {
+	reg.clear(tsensBase+tsensRegCtrl, tsensPowerUpForce|tsensPowerUp)
+	reg.clear(tsensBase+tsensRegCtrl2, tsensXpdForce)
+	reg.clear(tsensBase+sensClkGate, tsensClkEn)
 }
 
 // bmChipReadRaw reads the 8-bit measurement out of SAR_TSENS_CTRL
 // (temperature_sensor_ll_get_raw_value, temperature_sensor_ll.h:124-132):
 // raise tsens_dump_out, wait for tsens_ready, drop it, take tsens_out.
-func bmChipReadRaw() int32 {
-	mmio.Set32(tsensBase+tsensRegCtrl, tsensDumpOut)
+func bmChipReadRaw(reg tempReg) int32 {
+	reg.set(tsensBase+tsensRegCtrl, tsensDumpOut)
 	for i := 0; i < 100_000; i++ {
-		if mmio.Read32(tsensBase+tsensRegCtrl)&tsensReady != 0 {
+		if reg.read(tsensBase+tsensRegCtrl)&tsensReady != 0 {
 			break
 		}
 	}
-	mmio.Clear32(tsensBase+tsensRegCtrl, tsensDumpOut)
-	return int32(mmio.Read32(tsensBase+tsensRegCtrl) & tsensOutMsk)
+	reg.clear(tsensBase+tsensRegCtrl, tsensDumpOut)
+	return int32(reg.read(tsensBase+tsensRegCtrl) & tsensOutMsk)
 }

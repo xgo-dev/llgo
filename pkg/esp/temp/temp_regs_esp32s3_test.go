@@ -103,3 +103,66 @@ func TestTempS3DeltaT(t *testing.T) {
 		t.Fatalf("negative full-magnitude trim = %d, want -255", got)
 	}
 }
+
+// fakeTempRegs is a plain word map standing in for the register window:
+// set and clear are the read-modify-write pairs the mmio accessors perform.
+type fakeTempRegs struct{ words map[uintptr]uint32 }
+
+func newFakeTempRegs() *fakeTempRegs { return &fakeTempRegs{words: map[uintptr]uint32{}} }
+
+func (f *fakeTempRegs) read(addr uintptr) uint32        { return f.words[addr] }
+func (f *fakeTempRegs) write(addr uintptr, v uint32)    { f.words[addr] = v }
+func (f *fakeTempRegs) set(addr uintptr, mask uint32)   { f.words[addr] |= mask }
+func (f *fakeTempRegs) clear(addr uintptr, mask uint32) { f.words[addr] &^= mask }
+
+// TestTempS3PowerSeq drives the S3 power and raw-read sequence through the
+// register window: the clock gate, reset pulse, power/XPD forces, the
+// dump_out/ready handshake and the tsens_out field.
+func TestTempS3PowerSeq(t *testing.T) {
+	r := newFakeTempRegs()
+	bmChipPowerOn(r)
+	if r.words[tsensBase+sensClkGate]&tsensClkEn == 0 {
+		t.Fatal("bmChipPowerOn did not gate the SENS clock")
+	}
+	if r.words[tsensBase+sensReset]&tsensReset != 0 {
+		t.Fatal("bmChipPowerOn left the SENS reset asserted")
+	}
+	if got := r.words[tsensBase+tsensRegCtrl] & (tsensPowerUpForce | tsensPowerUp); got != tsensPowerUpForce|tsensPowerUp {
+		t.Fatalf("tsens power bits = %#x, want power-up and force set", got)
+	}
+	if r.words[tsensBase+tsensRegCtrl2]&tsensXpdForce == 0 {
+		t.Fatal("bmChipPowerOn did not force the analog XPD")
+	}
+
+	// Ready already set: one poll iteration, dump_out dropped afterwards,
+	// and tsens_out returned.
+	ctrl := tsensBase + tsensRegCtrl
+	r.words[ctrl] |= tsensReady | 0x5A
+	if got := bmChipReadRaw(r); got != 0x5A {
+		t.Fatalf("bmChipReadRaw = %#x, want 0x5A", got)
+	}
+	if r.words[ctrl]&tsensDumpOut != 0 {
+		t.Fatal("bmChipReadRaw left tsens_dump_out set")
+	}
+
+	// Ready never set: the poll budget expires and the out field is still
+	// returned.
+	v := r.words[ctrl]
+	v &^= tsensReady | tsensOutMsk
+	v |= 0x33
+	r.words[ctrl] = v
+	if got := bmChipReadRaw(r); got != 0x33 {
+		t.Fatalf("bmChipReadRaw (not ready) = %#x, want 0x33", got)
+	}
+
+	bmChipPowerOff(r)
+	if r.words[ctrl]&(tsensPowerUpForce|tsensPowerUp) != 0 {
+		t.Fatal("bmChipPowerOff left the tsens power bits set")
+	}
+	if r.words[tsensBase+tsensRegCtrl2]&tsensXpdForce != 0 {
+		t.Fatal("bmChipPowerOff left the analog XPD forced")
+	}
+	if r.words[tsensBase+sensClkGate]&tsensClkEn != 0 {
+		t.Fatal("bmChipPowerOff left the SENS clock gate open")
+	}
+}

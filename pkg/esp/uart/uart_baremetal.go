@@ -49,6 +49,18 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 )
 
+// hwRegs binds the register window to the volatile mmio accessors: the
+// chip helpers in uart_regs_esp32s3.go / uart_regs_esp32s31.go take the
+// window as an argument so host tests can drive them with a word map.
+type hwRegs struct{}
+
+var hwReg hwRegs
+
+func (hwRegs) read(addr uintptr) uint32        { return mmio.Read32(addr) }
+func (hwRegs) write(addr uintptr, v uint32)    { mmio.Write32(addr, v) }
+func (hwRegs) set(addr uintptr, mask uint32)   { mmio.Set32(addr, mask) }
+func (hwRegs) clear(addr uintptr, mask uint32) { mmio.Clear32(addr, mask) }
+
 // The installed table - the glue's s_installed[uart_num] shape, in static
 // storage. The per-port hardware base and clock control derive from the
 // port number through the chip hooks in the uart_regs_esp32s*.go files.
@@ -83,7 +95,7 @@ func uartInit(port int32, txPin int32, rxPin int32, baud int32) int32 {
 		return espErrInvalidArgU
 	}
 	base := portBase(idx)
-	sclkDiv, ok := uartPortClockInit(idx, base, uint32(baud))
+	sclkDiv, ok := uartPortClockInit(hwReg, idx, base, uint32(baud))
 	if !ok {
 		return espErrInvalidArgU // baud unachievable (uart_ll_set_baudrate)
 	}
@@ -100,7 +112,7 @@ func uartInit(port int32, txPin int32, rxPin int32, baud int32) int32 {
 	mmio.Write32(base+uartRegConf0, c0)
 	mmio.Clear32(base+uartRegFlow, uartRxFlowEnBit) // rx_flow_en off
 	mmio.Clear32(base+uartRegRs485, 1)              // rs485_en off
-	uartUpdate(base)
+	uartUpdate(hwReg, base)
 
 	// FIFOs start empty (uart_hal_rxfifo_rst / txfifo_rst); the RX timeout
 	// arms at the driver's default threshold.
@@ -154,7 +166,7 @@ func uartSetBaudReg(base uintptr, baud uint32, sclkDiv uint32) {
 	clkDiv := (uartSourceHz << 4) / (baud * sclkDiv)
 	mmio.Write32(base+uartRegClkdiv,
 		(clkDiv>>4)|(clkDiv&0xF)<<uint(uartClkdivFragShift))
-	uartUpdate(base)
+	uartUpdate(hwReg, base)
 }
 
 // uartSetRxTimeout arms the RX idle timeout at the driver's default
@@ -165,7 +177,7 @@ func uartSetBaudReg(base uintptr, baud uint32, sclkDiv uint32) {
 // times, which is what the classic TOUT_REF default lands on for 8N1.
 func uartSetRxTimeout(base uintptr, baud uint32) {
 	_ = baud // the threshold is in bit times, baud-independent
-	uartSetRxTimeoutHw(base)
+	uartSetRxTimeoutHw(hwReg, base)
 }
 
 // uartFifoReset pulses both FIFO resets (uart_ll_rxfifo_rst /
@@ -173,12 +185,12 @@ func uartSetRxTimeout(base uintptr, baud uint32) {
 func uartFifoReset(base uintptr) {
 	c0 := base + uartRegConf0
 	mmio.Set32(c0, uartConf0RxFifoRst)
-	uartUpdate(base)
+	uartUpdate(hwReg, base)
 	mmio.Clear32(c0, uartConf0RxFifoRst)
 	mmio.Set32(c0, uartConf0TxFifoRst)
-	uartUpdate(base)
+	uartUpdate(hwReg, base)
 	mmio.Clear32(c0, uartConf0TxFifoRst)
-	uartUpdate(base)
+	uartUpdate(hwReg, base)
 }
 
 // uartSetBaud changes the baud on a running port (the frame format stays).
@@ -194,7 +206,7 @@ func uartSetBaud(port int32, baud int32) int32 {
 		return espErrInvalidArgU
 	}
 	base := portBase(idx)
-	sclkDiv, ok := uartPortClockSetBaud(idx, base, uint32(baud))
+	sclkDiv, ok := uartPortClockSetBaud(hwReg, idx, base, uint32(baud))
 	if !ok {
 		return espErrInvalidArgU
 	}
@@ -241,7 +253,7 @@ func uartSetConfig(port int32, wordLen int32, stopBits int32, parity int32) int3
 		c0 |= uartConf0ParityEn | uartConf0Parity
 	}
 	mmio.Write32(base+uartRegConf0, c0)
-	uartUpdate(base)
+	uartUpdate(hwReg, base)
 	return 0
 }
 
@@ -419,9 +431,9 @@ func uartFlushInput(port int32) int32 {
 func uartFifoResetIn(base uintptr) {
 	c0 := base + uartRegConf0
 	mmio.Set32(c0, uartConf0RxFifoRst)
-	uartUpdate(base)
+	uartUpdate(hwReg, base)
 	mmio.Clear32(c0, uartConf0RxFifoRst)
-	uartUpdate(base)
+	uartUpdate(hwReg, base)
 }
 
 // uartFlushOutput waits for the TX FIFO to drain and the TX FSM to go
@@ -467,7 +479,7 @@ func uartDeinit(port int32) int32 {
 		return e
 	}
 	base := portBase(idx)
-	uartPortClockDeinit(idx, base)
+	uartPortClockDeinit(hwReg, idx, base)
 	s_bmInstalled[idx] = false
 	return 0
 }

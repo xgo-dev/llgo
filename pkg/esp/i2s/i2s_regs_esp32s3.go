@@ -14,8 +14,6 @@
 //	soc/esp32s3/register/soc/system_reg.h        the SYSTEM clock/reset gates
 package i2s
 
-import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
-
 const (
 	// i2sBase/i2sStride: the two controllers sit 0x1E000 apart
 	// (reg_base.h:21, i2s_reg.h:14).
@@ -141,6 +139,15 @@ const (
 	bmChipDuplexSlave = true
 )
 
+// i2sReg is the register window the I2S chip helpers drive: the baremetal
+// backend binds it to pkg/esp/internal/mmio, host tests bind a word map.
+type i2sReg interface {
+	read(addr uintptr) uint32
+	write(addr uintptr, v uint32)
+	set(addr uintptr, mask uint32)
+	clear(addr uintptr, mask uint32)
+}
+
 func bmChipReg(port int8, off uintptr) uintptr {
 	return i2sBase + uintptr(port)*i2sStride + off
 }
@@ -153,38 +160,38 @@ var bmPortClocked [2]bool // one flag per I2S port (bmPortCount)
 // bmChipClockOn enables the port's bus clock (SYSTEM gate + reset release),
 // the block's core clock (tx_clkm_conf.clk_en), the direction's module
 // clock (tx/rx_clk_active) and selects XTAL (clk_sel = 0).
-func bmChipClockOn(port int8, tx bool) {
+func bmChipClockOn(reg i2sReg, port int8, tx bool) {
 	clkEn, rstEn, bit := sysPeripClkEn0, sysPeripRstEn0, sysI2S0Bit
 	if port == 1 {
 		clkEn, rstEn, bit = sysPeripClkEn1, sysPeripRstEn1, sysI2S1Bit
 	}
 	if !bmPortClocked[port] {
-		mmio.Set32(sysBase+clkEn, bit)
-		mmio.Set32(sysBase+rstEn, bit)
-		mmio.Clear32(sysBase+rstEn, bit)
+		reg.set(sysBase+clkEn, bit)
+		reg.set(sysBase+rstEn, bit)
+		reg.clear(sysBase+rstEn, bit)
 		bmPortClocked[port] = true
 	}
-	mmio.Set32(bmChipReg(port, i2sRegTxClkm), i2sClkCoreEn)
+	reg.set(bmChipReg(port, i2sRegTxClkm), i2sClkCoreEn)
 	if tx {
-		mmio.Clear32(bmChipReg(port, i2sRegTxClkm), i2sClkSrcMsk)
-		mmio.Set32(bmChipReg(port, i2sRegTxClkm), i2sClkActive)
+		reg.clear(bmChipReg(port, i2sRegTxClkm), i2sClkSrcMsk)
+		reg.set(bmChipReg(port, i2sRegTxClkm), i2sClkActive)
 	} else {
-		mmio.Clear32(bmChipReg(port, i2sRegRxClkm), i2sClkSrcMsk)
-		mmio.Set32(bmChipReg(port, i2sRegRxClkm), i2sClkActive)
+		reg.clear(bmChipReg(port, i2sRegRxClkm), i2sClkSrcMsk)
+		reg.set(bmChipReg(port, i2sRegRxClkm), i2sClkActive)
 	}
 }
 
 // bmChipSetSlotShape programs the Philips slot shape on one direction
 // (i2s_hal.c:167-186 + i2s_ll.h:519-700).
-func bmChipSetSlotShape(port int8, tx, slave, stereo bool, bits int32) {
+func bmChipSetSlotShape(reg i2sReg, port int8, tx, slave, stereo bool, bits int32) {
 	var conf, conf1, tdm uintptr
 	if tx {
 		conf, conf1, tdm = bmChipReg(port, i2sRegTxConf), bmChipReg(port, i2sRegTxConf1), bmChipReg(port, i2sRegTxTdm)
 	} else {
 		conf, conf1, tdm = bmChipReg(port, i2sRegRxConf), bmChipReg(port, i2sRegRxConf1), bmChipReg(port, i2sRegRxTdm)
 	}
-	mmio.Set32(conf, i2sConfReset|i2sConfFifoRst)
-	v := mmio.Read32(conf)
+	reg.set(conf, i2sConfReset|i2sConfFifoRst)
+	v := reg.read(conf)
 	v &^= i2sConfStart | i2sConfSlaveMod | i2sConfChanEq | i2sConfMono |
 		i2sConfBigEnd | i2sConfWsPol | i2sConfBitOrder | i2sConfPdmEn
 	v |= i2sConfLeftAln | i2sConfMonoFst | i2sConfTdmEn
@@ -197,9 +204,9 @@ func bmChipSetSlotShape(port int8, tx, slave, stereo bool, bits int32) {
 			v |= i2sConfChanEq
 		}
 	}
-	mmio.Write32(conf, v)
+	reg.write(conf, v)
 	b := uint32(bits)
-	mmio.Write32(conf1, (b-1)&i2sConf1WsWidthMsk|
+	reg.write(conf1, (b-1)&i2sConf1WsWidthMsk|
 		((b-1)<<13)&i2sConf1BitsModMsk|
 		((b-1)<<18)&i2sConf1HalfMsk|
 		((b-1)<<24)&i2sConf1ChanBitsMsk|
@@ -208,13 +215,13 @@ func bmChipSetSlotShape(port int8, tx, slave, stereo bool, bits int32) {
 	if !stereo {
 		mask = i2sSlotLeft
 	}
-	mmio.Write32(tdm, mask&i2sTdmChanEnMsk|1<<16&i2sTdmTotMsk)
+	reg.write(tdm, mask&i2sTdmChanEnMsk|1<<16&i2sTdmTotMsk)
 }
 
 // bmChipSetClock programs the S3 clock tree: source XTAL, the fractional
 // mclk divider in tx/rx_clkm_conf + tx/rx_clkm_div_conf (small-division-
 // first sequence, i2s_ll.h:345-395) and the bck divider in CONF1 [12:7].
-func bmChipSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
+func bmChipSetClock(reg i2sReg, port int8, tx, slave bool, bits int32, rateHz int32) int32 {
 	clkmOff, divOff := i2sRegTxClkm, i2sRegTxDiv
 	conf1Off := i2sRegTxConf1
 	if !tx {
@@ -222,7 +229,7 @@ func bmChipSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
 	}
 	clkm := bmChipReg(port, clkmOff)
 	div := bmChipReg(port, divOff)
-	bmChipClockOn(port, tx)
+	bmChipClockOn(reg, port, tx)
 	mclkHz := uint32(rateHz) * i2sMclkMultiple
 	if !mclkDivFeasible(i2sClkSrcXTALHz, mclkHz) {
 		return erInvalidArg
@@ -240,53 +247,53 @@ func bmChipSetClock(port int8, tx, slave bool, bits int32, rateHz int32) int32 {
 	if !slave {
 		rxclk := bmChipReg(port, i2sRegRxClkm)
 		if tx {
-			mmio.Clear32(rxclk, i2sClkMclkSel)
+			reg.clear(rxclk, i2sClkMclkSel)
 		} else {
-			mmio.Set32(rxclk, i2sClkMclkSel)
+			reg.set(rxclk, i2sClkMclkSel)
 		}
 	}
 	// Small division first (2), zero the fraction, then target.
-	v := mmio.Read32(clkm)
+	v := reg.read(clkm)
 	v &^= i2sClkDivNumMsk
 	v |= 2 & i2sClkDivNumMsk
-	mmio.Write32(clkm, v)
-	mmio.Write32(div, 0)
-	mmio.Write32(div, yn1<<27|(z<<0)&i2sClkDivZMsk|(y<<9)&i2sClkDivYMsk|x<<18&i2sClkDivXMsk)
+	reg.write(clkm, v)
+	reg.write(div, 0)
+	reg.write(div, yn1<<27|(z<<0)&i2sClkDivZMsk|(y<<9)&i2sClkDivYMsk|x<<18&i2sClkDivXMsk)
 	v &^= i2sClkDivNumMsk
 	v |= d.integ & i2sClkDivNumMsk
-	mmio.Write32(clkm, v)
+	reg.write(clkm, v)
 	bclk := uint32(rateHz) * i2sTotalSlots * uint32(bits)
 	bckd := bckDiv(actualMclkHz(i2sClkSrcXTALHz, d), bclk)
 	if bckd < 2 || bckd > 64 {
 		return erInvalidArg
 	}
 	conf1 := bmChipReg(port, conf1Off)
-	cv := mmio.Read32(conf1)
+	cv := reg.read(conf1)
 	cv &^= i2sConf1BckDivMsk
 	cv |= ((bckd - 1) << 7) & i2sConf1BckDivMsk
-	mmio.Write32(conf1, cv)
+	reg.write(conf1, cv)
 	return 0
 }
 
 // bmChipRouteOut connects one pad to one output signal.
-func bmChipRouteOut(pin int32, sig uint32) {
+func bmChipRouteOut(reg i2sReg, pin int32, sig uint32) {
 	mux := i2sIoMuxBase + i2sIoMuxFirst + uintptr(pin)*4
-	mmio.Clear32(mux, i2sIoMuxMcuSel)
-	mmio.Set32(mux, i2sIoMuxFuncGPIO<<12|i2sIoMuxFunIE)
-	mmio.Write32(i2sGpioBase+i2sGpioOutSel+uintptr(pin)*4, sig&i2sOutSelMask)
+	reg.clear(mux, i2sIoMuxMcuSel)
+	reg.set(mux, i2sIoMuxFuncGPIO<<12|i2sIoMuxFunIE)
+	reg.write(i2sGpioBase+i2sGpioOutSel+uintptr(pin)*4, sig&i2sOutSelMask)
 	if pin < 32 {
-		mmio.Write32(i2sGpioBase+i2sGpioEnW1TS, 1<<uint(pin))
+		reg.write(i2sGpioBase+i2sGpioEnW1TS, 1<<uint(pin))
 	} else {
-		mmio.Write32(i2sGpioBase+i2sGpioEn1W1TS, 1<<uint(pin-32))
+		reg.write(i2sGpioBase+i2sGpioEn1W1TS, 1<<uint(pin-32))
 	}
 }
 
 // bmChipRouteIn connects one pad to one input signal.
-func bmChipRouteIn(pin int32, sig uint32) {
+func bmChipRouteIn(reg i2sReg, pin int32, sig uint32) {
 	mux := i2sIoMuxBase + i2sIoMuxFirst + uintptr(pin)*4
-	mmio.Clear32(mux, i2sIoMuxMcuSel)
-	mmio.Set32(mux, i2sIoMuxFuncGPIO<<12|i2sIoMuxFunIE)
-	mmio.Write32(i2sGpioBase+i2sGpioInSel+uintptr(sig)*4,
+	reg.clear(mux, i2sIoMuxMcuSel)
+	reg.set(mux, i2sIoMuxFuncGPIO<<12|i2sIoMuxFunIE)
+	reg.write(i2sGpioBase+i2sGpioInSel+uintptr(sig)*4,
 		uint32(pin)&i2sInSelMask|i2sSigInSelB)
 }
 
@@ -309,4 +316,4 @@ func bmChipRxSigs(port int8) (bck, ws uint32) {
 
 // bmChipSetDmaDest is a no-op on the S3: the controllers always feed the
 // GDMA (there is no DEST select register in the S3 I2S block).
-func bmChipSetDmaDest(port int8, tx bool) {}
+func bmChipSetDmaDest(reg i2sReg, port int8, tx bool) { _, _, _ = reg, port, tx }

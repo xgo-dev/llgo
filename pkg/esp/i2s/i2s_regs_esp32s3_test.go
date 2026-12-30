@@ -105,8 +105,12 @@ func TestI2SSignalsS3(t *testing.T) {
 		t.Fatalf("port1 rx sigs = %d,%d", rxbck, rxws)
 	}
 	// The DEST hook is a no-op on the S3 (no such register).
-	bmChipSetDmaDest(0, true)
-	bmChipSetDmaDest(1, false)
+	r := newFakeI2SRegs()
+	bmChipSetDmaDest(r, 0, true)
+	bmChipSetDmaDest(r, 1, false)
+	if len(r.words) != 0 {
+		t.Fatal("S3 bmChipSetDmaDest wrote registers")
+	}
 }
 
 func TestI2STimingS3(t *testing.T) {
@@ -142,5 +146,180 @@ func TestI2STimingS3(t *testing.T) {
 	}
 	if _, ok := calcMclkDiv(40_000_000, 100); ok {
 		t.Fatal("absurdly low mclk should be rejected")
+	}
+}
+
+// fakeI2SRegs is a plain word map standing in for the register window: set
+// and clear are the read-modify-write pairs the mmio accessors perform.
+type fakeI2SRegs struct{ words map[uintptr]uint32 }
+
+func newFakeI2SRegs() *fakeI2SRegs { return &fakeI2SRegs{words: map[uintptr]uint32{}} }
+
+func (f *fakeI2SRegs) read(addr uintptr) uint32        { return f.words[addr] }
+func (f *fakeI2SRegs) write(addr uintptr, v uint32)    { f.words[addr] = v }
+func (f *fakeI2SRegs) set(addr uintptr, mask uint32)   { f.words[addr] |= mask }
+func (f *fakeI2SRegs) clear(addr uintptr, mask uint32) { f.words[addr] &^= mask }
+
+// TestI2SChipSeqS3 drives the S3 I2S chip helpers through the register
+// window: the port bus clock/reset pulse, the per-direction module clocks,
+// the Philips slot shape, the clock tree, the pin routing and the no-op
+// DMA destination hook.
+func TestI2SChipSeqS3(t *testing.T) {
+	prev := bmPortClocked
+	bmPortClocked = [2]bool{}
+	defer func() { bmPortClocked = prev }()
+
+	r := newFakeI2SRegs()
+
+	// Port 0 TX: the first call also gates the bus clock and pulses reset.
+	bmChipClockOn(r, 0, true)
+	if r.words[sysBase+sysPeripClkEn0]&sysI2S0Bit == 0 {
+		t.Fatal("bmChipClockOn did not gate the I2S0 bus clock")
+	}
+	if r.words[sysBase+sysPeripRstEn0]&sysI2S0Bit != 0 {
+		t.Fatal("bmChipClockOn left the I2S0 reset asserted")
+	}
+	txclk := bmChipReg(0, i2sRegTxClkm)
+	if r.words[txclk]&i2sClkCoreEn == 0 || r.words[txclk]&i2sClkActive == 0 {
+		t.Fatalf("TX CLKM = %#x, want clk_en and clk_active set", r.words[txclk])
+	}
+	if r.words[txclk]&i2sClkSrcMsk != 0 {
+		t.Fatalf("TX CLKM src = %#x, want XTAL (0)", r.words[txclk]&i2sClkSrcMsk)
+	}
+
+	// Port 0 RX: the port is already clocked, so only the RX module clock moves.
+	bmChipClockOn(r, 0, false)
+	if r.words[bmChipReg(0, i2sRegRxClkm)]&i2sClkActive == 0 {
+		t.Fatal("bmChipClockOn did not start the RX module clock")
+	}
+
+	// Port 1 lives in the CLK_EN1/RST_EN1 bits.
+	bmChipClockOn(r, 1, true)
+	if r.words[sysBase+sysPeripClkEn1]&sysI2S1Bit == 0 {
+		t.Fatal("bmChipClockOn did not gate the I2S1 bus clock")
+	}
+	if r.words[sysBase+sysPeripRstEn1]&sysI2S1Bit != 0 {
+		t.Fatal("bmChipClockOn left the I2S1 reset asserted")
+	}
+
+	// Slot shape: 16-bit stereo master TX on port 0.
+	bmChipSetSlotShape(r, 0, true, false, true, 16)
+	cv := r.words[bmChipReg(0, i2sRegTxConf)]
+	if cv&i2sConfSlaveMod != 0 || cv&i2sConfMono != 0 || cv&i2sConfChanEq != 0 {
+		t.Fatalf("TX CONF = %#x, want master stereo", cv)
+	}
+	if cv&(i2sConfLeftAln|i2sConfMonoFst|i2sConfTdmEn) != i2sConfLeftAln|i2sConfMonoFst|i2sConfTdmEn {
+		t.Fatalf("TX CONF = %#x, want left_align|mono_fst|tdm_en", cv)
+	}
+	c1 := r.words[bmChipReg(0, i2sRegTxConf1)]
+	if c1&i2sConf1WsWidthMsk != 15 || c1&i2sConf1BitsModMsk != 15<<13 ||
+		c1&i2sConf1HalfMsk != 15<<18 || c1&i2sConf1ChanBitsMsk != 15<<24 || c1&i2sConf1MsbShift == 0 {
+		t.Fatalf("TX CONF1 = %#x, want the 16-bit slot image", c1)
+	}
+	if got := r.words[bmChipReg(0, i2sRegTxTdm)] & i2sTdmChanEnMsk; got != i2sSlotBoth {
+		t.Fatalf("TX TDM = %#x, want both slots", got)
+	}
+
+	// Mono slave RX: slave_mod + mono set, chan_equal stays clear on RX.
+	bmChipSetSlotShape(r, 0, false, true, false, 24)
+	rxc := r.words[bmChipReg(0, i2sRegRxConf)]
+	if rxc&i2sConfSlaveMod == 0 || rxc&i2sConfMono == 0 || rxc&i2sConfChanEq != 0 {
+		t.Fatalf("RX CONF = %#x, want slave mono without chan_equal", rxc)
+	}
+	if got := r.words[bmChipReg(0, i2sRegRxTdm)] & i2sTdmChanEnMsk; got != i2sSlotLeft {
+		t.Fatalf("RX TDM = %#x, want left slot only", got)
+	}
+
+	// Clock: 16 kHz 16-bit master TX from XTAL (40 MHz).
+	bmPortClocked = [2]bool{}
+	r2 := newFakeI2SRegs()
+	if e := bmChipSetClock(r2, 0, true, false, 16, 16000); e != 0 {
+		t.Fatalf("bmChipSetClock TX = %#x, want 0", e)
+	}
+	d, ok := calcMclkDiv(i2sClkSrcXTALHz, 16000*i2sMclkMultiple)
+	if !ok {
+		t.Fatal("calcMclkDiv(16000) failed")
+	}
+	if got := r2.words[bmChipReg(0, i2sRegTxClkm)] & i2sClkDivNumMsk; got != d.integ&i2sClkDivNumMsk {
+		t.Fatalf("TX CLKM div_num = %d, want %d", got, d.integ)
+	}
+	x, y, z, yn1 := packMclkDiv(d)
+	wantDiv := yn1<<27 | (z<<0)&i2sClkDivZMsk | (y<<9)&i2sClkDivYMsk | x<<18&i2sClkDivXMsk
+	if got := r2.words[bmChipReg(0, i2sRegTxDiv)]; got != wantDiv {
+		t.Fatalf("TX CLKM_DIV = %#x, want %#x", got, wantDiv)
+	}
+	if r2.words[bmChipReg(0, i2sRegRxClkm)]&i2sClkMclkSel != 0 {
+		t.Fatal("TX master should clear rx mclk_sel")
+	}
+	if got := r2.words[bmChipReg(0, i2sRegTxConf1)] & i2sConf1BckDivMsk; got == 0 {
+		t.Fatal("TX CONF1 bck_div was not programmed")
+	}
+
+	// RX master sets mclk_sel; a slave leaves it alone.
+	if e := bmChipSetClock(r2, 0, false, false, 16, 16000); e != 0 {
+		t.Fatalf("bmChipSetClock RX = %#x, want 0", e)
+	}
+	if r2.words[bmChipReg(0, i2sRegRxClkm)]&i2sClkMclkSel == 0 {
+		t.Fatal("RX master should set rx mclk_sel")
+	}
+	if e := bmChipSetClock(r2, 0, true, true, 16, 16000); e != 0 {
+		t.Fatalf("bmChipSetClock slave = %#x, want 0", e)
+	}
+	if e := bmChipSetClock(r2, 0, true, false, 16, 1_000_000); e == 0 {
+		t.Fatal("bmChipSetClock accepted an infeasible mclk rate")
+	}
+
+	// Integer-divider override path.
+	prevForce := ForceIntMclkDiv
+	ForceIntMclkDiv = true
+	if e := bmChipSetClock(r2, 0, true, false, 16, 16000); e != 0 {
+		t.Fatalf("bmChipSetClock (force int) = %#x, want 0", e)
+	}
+	ForceIntMclkDiv = prevForce
+	if got := r2.words[bmChipReg(0, i2sRegTxDiv)]; got != 0 {
+		t.Fatalf("TX CLKM_DIV (force int) = %#x, want 0", got)
+	}
+
+	// Route out: pin 5 (<32) and pin 40 (>=32).
+	bmChipRouteOut(r, 5, i2sSigI2S0Bck)
+	mux := i2sIoMuxBase + i2sIoMuxFirst + 5*4
+	if r.words[mux]&i2sIoMuxMcuSel != i2sIoMuxFuncGPIO<<12 || r.words[mux]&i2sIoMuxFunIE == 0 {
+		t.Fatalf("IO_MUX(5) = %#x, want GPIO function with input buffer on", r.words[mux])
+	}
+	if got := r.words[i2sGpioBase+i2sGpioOutSel+5*4]; got != i2sSigI2S0Bck&i2sOutSelMask {
+		t.Fatalf("OUT_SEL(5) = %#x, want %#x", got, i2sSigI2S0Bck&i2sOutSelMask)
+	}
+	if r.words[i2sGpioBase+i2sGpioEnW1TS]&(1<<5) == 0 {
+		t.Fatal("bmChipRouteOut did not enable the pin 5 output")
+	}
+	bmChipRouteOut(r, 40, i2sSigI2S0Sd)
+	if r.words[i2sGpioBase+i2sGpioEn1W1TS]&(1<<8) == 0 {
+		t.Fatal("bmChipRouteOut did not enable the pin 40 output")
+	}
+
+	// Route in.
+	bmChipRouteIn(r, 6, i2sSigI2S0Sd)
+	if got := r.words[i2sGpioBase+i2sGpioInSel+uintptr(i2sSigI2S0Sd)*4]; got != uint32(6)&i2sInSelMask|i2sSigInSelB {
+		t.Fatalf("IN_SEL = %#x, want pin 6 with the input-enable bit", got)
+	}
+	if r.words[i2sIoMuxBase+i2sIoMuxFirst+6*4]&i2sIoMuxMcuSel != i2sIoMuxFuncGPIO<<12 {
+		t.Fatal("bmChipRouteIn did not select the GPIO function")
+	}
+}
+
+// TestI2STXRingHost pins the Channel.TXRing surface on a host build: the
+// nil/zero-handle guards and the stub ring report.
+func TestI2STXRingHost(t *testing.T) {
+	var nilCh *Channel
+	if b, n, f := nilCh.TXRing(); b != -1 || n != -1 || f != -1 {
+		t.Fatalf("nil Channel.TXRing() = (%d,%d,%d), want (-1,-1,-1)", b, n, f)
+	}
+	empty := &Channel{}
+	if b, n, f := empty.TXRing(); b != -1 || n != -1 || f != -1 {
+		t.Fatalf("zero-handle Channel.TXRing() = (%d,%d,%d), want (-1,-1,-1)", b, n, f)
+	}
+	live := &Channel{handle: 1}
+	if b, n, f := live.TXRing(); b != -1 || n != -1 || f != -1 {
+		t.Fatalf("stub Channel.TXRing() = (%d,%d,%d), want (-1,-1,-1)", b, n, f)
 	}
 }

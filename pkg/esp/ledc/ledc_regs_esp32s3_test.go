@@ -47,3 +47,42 @@ func TestRegisters(t *testing.T) {
 		t.Fatal("pin range drifted")
 	}
 }
+
+// fakeLedcRegs is a plain word map standing in for the register window:
+// set and clear are the read-modify-write pairs the mmio accessors perform.
+type fakeLedcRegs struct{ words map[uintptr]uint32 }
+
+func newFakeLedcRegs() *fakeLedcRegs { return &fakeLedcRegs{words: map[uintptr]uint32{}} }
+
+func (f *fakeLedcRegs) read(addr uintptr) uint32        { return f.words[addr] }
+func (f *fakeLedcRegs) write(addr uintptr, v uint32)    { f.words[addr] = v }
+func (f *fakeLedcRegs) set(addr uintptr, mask uint32)   { f.words[addr] |= mask }
+func (f *fakeLedcRegs) clear(addr uintptr, mask uint32) { f.words[addr] &^= mask }
+
+// TestLEDCClockS3 drives the S3 LEDC bring-up through the register window:
+// the bus clock gate, the reset pulse and the global clock mux switch to
+// XTAL. The power-up/duty hooks are no-ops on the S3 and must not write.
+func TestLEDCClockS3(t *testing.T) {
+	r := newFakeLedcRegs()
+	conf := ledcBase + ledcRegConf
+	r.words[conf] = 0xFFFF_FFF0 | ledcClkSelMsk // stale clock select bits
+	bmChipEnableClock(r)
+	if r.words[sysBase+sysPeripClkEn0]&sysLedcClkEn == 0 {
+		t.Fatal("bmChipEnableClock did not gate the LEDC bus clock")
+	}
+	if r.words[sysBase+sysPeripRstEn0]&sysLedcRst != 0 {
+		t.Fatal("bmChipEnableClock left the LEDC reset asserted")
+	}
+	if got := r.words[conf]; got&ledcClkSelMsk != ledcClkSelXtal || got&^ledcClkSelMsk != 0xFFFF_FFF0 {
+		t.Fatalf("CONF = %#x, want the XTAL mux and the other bits preserved", got)
+	}
+
+	before := len(r.words)
+	bmChipPowerUpTimer(r, 0)
+	bmChipPowerUpChannel(r, 1)
+	bmChipChannelPrep(r, ledcBase, 2)
+	bmChipSetDuty(r, ledcBase, 3)
+	if len(r.words) != before {
+		t.Fatal("S3 no-op power/duty hooks wrote registers")
+	}
+}

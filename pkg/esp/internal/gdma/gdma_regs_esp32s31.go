@@ -13,8 +13,6 @@ package gdma
 
 import (
 	"unsafe"
-
-	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 )
 
 const (
@@ -192,30 +190,39 @@ func Free(ch int) {
 	}
 }
 
+// gdmaReg is the register window the GDMA start helpers drive: the baremetal
+// backend binds it to pkg/esp/internal/mmio, host tests bind a word map.
+type gdmaReg interface {
+	read(addr uintptr) uint32
+	write(addr uintptr, v uint32)
+	set(addr uintptr, mask uint32)
+	clear(addr uintptr, mask uint32)
+}
+
 // gdmaChipInit brings the S31 AHB-GDMA controller up: HP_SYS_CLKRST bus
 // clock on, register clock forced on, AHB master reset pulsed, and the
 // interrupt-memory window preset to the whole address space (the sequence
 // gdma_hal_ahb_init runs, ahb_dma_ll.h:66-141).
-func gdmaChipInit() {
+func gdmaChipInit(reg gdmaReg) {
 	clk := uintptr(hpClkrstBase + hpClkrstAhbPdmaCtrl0)
-	mmio.Set32(clk, hpAhbPdmaSysClkEn)
+	reg.set(clk, hpAhbPdmaSysClkEn)
 	misc := gdmaBase + gdmaRegMiscConf
-	mmio.Set32(misc, gdmaMiscClkEn)
-	mmio.Set32(misc, gdmaMiscAhbmRst)
-	mmio.Clear32(misc, gdmaMiscAhbmRst)
-	mmio.Write32(gdmaBase+gdmaRegIntrMemStart, 0x2F000000)
-	mmio.Write32(gdmaBase+gdmaRegIntrMemEnd, 0x53FFFFFF)
+	reg.set(misc, gdmaMiscClkEn)
+	reg.set(misc, gdmaMiscAhbmRst)
+	reg.clear(misc, gdmaMiscAhbmRst)
+	reg.write(gdmaBase+gdmaRegIntrMemStart, 0x2F000000)
+	reg.write(gdmaBase+gdmaRegIntrMemEnd, 0x53FFFFFF)
 }
 
 // gdmaChipStartRX hands the head descriptor address to the RX engine and
 // starts the descriptor FSM (ahb_dma_ll_rx_set_desc_addr + _rx_start).
-func gdmaChipStartRX(ch int, head *Desc) {
-	mmio.Write32(inBlk(ch, gdmaRegInLinkAddr), uint32(uintptr(unsafe.Pointer(head))))
-	mmio.Write32(inBlk(ch, gdmaRegInLink), gdmaInLinkStart)
+func gdmaChipStartRX(reg gdmaReg, ch int, head *Desc) {
+	reg.write(inBlk(ch, gdmaRegInLinkAddr), uint32(uintptr(unsafe.Pointer(head))))
+	reg.write(inBlk(ch, gdmaRegInLink), gdmaInLinkStart)
 }
 
 // gdmaChipStartTX is gdmaChipStartRX for the OUT direction.
-func gdmaChipStartTX(ch int, head *Desc) {
-	mmio.Write32(outBlk(ch, gdmaRegOutLinkAddr), uint32(uintptr(unsafe.Pointer(head))))
-	mmio.Write32(outBlk(ch, gdmaRegOutLink), gdmaOutLinkStart)
+func gdmaChipStartTX(reg gdmaReg, ch int, head *Desc) {
+	reg.write(outBlk(ch, gdmaRegOutLinkAddr), uint32(uintptr(unsafe.Pointer(head))))
+	reg.write(outBlk(ch, gdmaRegOutLink), gdmaOutLinkStart)
 }

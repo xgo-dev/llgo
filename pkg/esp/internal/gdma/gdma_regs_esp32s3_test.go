@@ -3,7 +3,10 @@
 // Host checks for the S3 AHB-GDMA register table.
 package gdma
 
-import "testing"
+import (
+	"testing"
+	"unsafe"
+)
 
 func TestGDMARegisterBaseS3(t *testing.T) {
 	if gdmaBase != 0x6003F000 {
@@ -107,4 +110,53 @@ func TestGDMAAllocS3(t *testing.T) {
 	}
 	Free(-1)
 	Free(gdmaChanPairs)
+}
+
+// fakeGDMA is a plain word map standing in for the register window: set and
+// clear are the read-modify-write pairs the mmio accessors perform.
+type fakeGDMA struct {
+	words map[uintptr]uint32
+}
+
+func newFakeGDMA() *fakeGDMA { return &fakeGDMA{words: map[uintptr]uint32{}} }
+
+func (f *fakeGDMA) read(addr uintptr) uint32        { return f.words[addr] }
+func (f *fakeGDMA) write(addr uintptr, v uint32)    { f.words[addr] = v }
+func (f *fakeGDMA) set(addr uintptr, mask uint32)   { f.words[addr] |= mask }
+func (f *fakeGDMA) clear(addr uintptr, mask uint32) { f.words[addr] &^= mask }
+
+// TestGDMAStartS3 drives the S3 start sequence through the register window:
+// the clock gate and reset pulse, and the link address plus start bit the
+// RX/TX engines read out of IN_LINK / OUT_LINK.
+func TestGDMAStartS3(t *testing.T) {
+	r := newFakeGDMA()
+	gdmaChipInit(r)
+	if r.words[sysBase+sysPeripClkEn1]&sysDmaClkEn == 0 {
+		t.Fatal("gdmaChipInit did not gate the DMA bus clock")
+	}
+	if r.words[sysBase+sysPeripRstEn1]&sysDmaRst != 0 {
+		t.Fatal("gdmaChipInit left the DMA reset asserted")
+	}
+	if r.words[gdmaBase+gdmaMiscConf]&gdmaMiscClkEn == 0 {
+		t.Fatal("gdmaChipInit did not force the register clock on")
+	}
+
+	var head Desc
+	want := uint32(uintptr(unsafe.Pointer(&head))) & gdmaLinkAddrMsk
+	r.words[inBlk(2, gdmaRegInLink)] = 0xFFFFF // stale address bits get replaced
+	gdmaChipStartRX(r, 2, &head)
+	in := r.words[inBlk(2, gdmaRegInLink)]
+	if in&gdmaLinkAddrMsk != want || in&gdmaInLinkStart == 0 {
+		t.Fatalf("RX link = %#x, want addr %#x with the start bit set", in, want)
+	}
+
+	gdmaChipStartTX(r, 1, &head)
+	out := r.words[outBlk(1, gdmaRegOutLink)]
+	if out&gdmaLinkAddrMsk != want || out&gdmaOutLinkStart == 0 {
+		t.Fatalf("TX link = %#x, want addr %#x with the start bit set", out, want)
+	}
+
+	if PeriI2S0() != gdmaPeriI2S0 || PeriI2S1() != gdmaPeriI2S1 {
+		t.Fatal("I2S trigger id accessors drifted")
+	}
 }

@@ -13,8 +13,6 @@
 //	include/soc/gpio_sig_map.h:119-124,137-138  SPI2 CK 53, Q (MISO) 54, D (MOSI) 55, CS 62
 package spi
 
-import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
-
 const (
 	// spi2Base is the SPI2_HOST (GPSPI2) register window, the one
 	// general-purpose master (reg_base.h:36; SPI1_HOST is the flash
@@ -149,38 +147,47 @@ const (
 	spiFifoBytes = 64
 )
 
+// spiReg is the register window the SPI2 clock helpers drive: the baremetal
+// backend binds it to pkg/esp/internal/mmio, host tests bind a word map.
+type spiReg interface {
+	read(addr uintptr) uint32
+	write(addr uintptr, v uint32)
+	set(addr uintptr, mask uint32)
+	clear(addr uintptr, mask uint32)
+}
+
 // spiClockInit brings the S31 GPSPI2 clock up: BBPLL 480 MHz source with the
 // HP_SYS_CLKRST pre-divider, a module reset pulse, and the CLOCK divider.
-func spiClockInit(hz uint32) {
+func spiClockInit(reg spiReg, hz uint32) {
 	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
 	pre := spiPreDiv(hz)
-	v := mmio.Read32(clk)
+	v := reg.read(clk)
 	v &^= hpGpspi2HsDivMask | hpGpspi2MstDivMask | 3<<4
 	v |= hpGpspi2SysClkEn | hpGpspi2ApbClkEn | hpGpspi2ClkSrcBBPLL |
 		hpGpspi2HsClkEn | hpGpspi2MstClkEn |
 		((pre-1)&0xFF)<<uint(hpGpspi2HsDivShift) // mst div stays 0
-	mmio.Write32(clk, v)
-	mmio.Set32(clk, hpGpspi2RstEn)
-	mmio.Clear32(clk, hpGpspi2RstEn)
-	mmio.Write32(spi2Base+spiRegClock, spiClockReg(spiSourceHz/pre, hz))
+	reg.write(clk, v)
+	reg.set(clk, hpGpspi2RstEn)
+	reg.clear(clk, hpGpspi2RstEn)
+	reg.write(spi2Base+spiRegClock, spiClockReg(spiSourceHz/pre, hz))
 }
 
 // spiClockSet reprograms the pre-divider and the CLOCK divider for hz.
-func spiClockSet(hz uint32) {
+func spiClockSet(reg spiReg, hz uint32) {
 	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
 	pre := spiPreDiv(hz)
-	v := mmio.Read32(clk)
+	v := reg.read(clk)
 	v &^= hpGpspi2HsDivMask
 	v |= ((pre - 1) & 0xFF) << uint(hpGpspi2HsDivShift)
-	mmio.Write32(clk, v)
-	mmio.Write32(spi2Base+spiRegClock, spiClockReg(spiSourceHz/pre, hz))
+	reg.write(clk, v)
+	reg.write(spi2Base+spiRegClock, spiClockReg(spiSourceHz/pre, hz))
 }
 
 // spiBusReset pulses the GPSPI2 module reset in HP_SYS_CLKRST.
-func spiBusReset() {
+func spiBusReset(reg spiReg) {
 	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
-	mmio.Set32(clk, hpGpspi2RstEn)
-	mmio.Clear32(clk, hpGpspi2RstEn)
+	reg.set(clk, hpGpspi2RstEn)
+	reg.clear(clk, hpGpspi2RstEn)
 }
 
 // spiActualFreqKHzChip reports the frequency the CLOCK register image

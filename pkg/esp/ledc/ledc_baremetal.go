@@ -23,6 +23,18 @@ package ledc
 
 import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 
+// hwRegs binds the register window to the volatile mmio accessors: the
+// chip helpers in ledc_regs_esp32s3.go / ledc_regs_esp32s31.go take the
+// window as an argument so host tests can drive them with a word map.
+type hwRegs struct{}
+
+var hwReg hwRegs
+
+func (hwRegs) read(addr uintptr) uint32        { return mmio.Read32(addr) }
+func (hwRegs) write(addr uintptr, v uint32)    { mmio.Write32(addr, v) }
+func (hwRegs) set(addr uintptr, mask uint32)   { mmio.Set32(addr, mask) }
+func (hwRegs) clear(addr uintptr, mask uint32) { mmio.Clear32(addr, mask) }
+
 // s_bmClocked records that the group clock/reset sequence has run;
 // it is idempotent, so configuring several timers only pays it once.
 var s_bmClocked bool
@@ -32,7 +44,7 @@ func bmEnableClock() {
 	if s_bmClocked {
 		return
 	}
-	bmChipEnableClock()
+	bmChipEnableClock(hwReg)
 	s_bmClocked = true
 }
 
@@ -70,7 +82,7 @@ func configureTimer_(timer int32, clkDiv uint32, dutyRes uint32) int32 {
 	}
 	bmEnableClock()
 	base := ledcBase
-	bmChipPowerUpTimer(timer)
+	bmChipPowerUpTimer(hwReg, timer)
 	reg := base + ledcTimerBase + uintptr(timer)*ledcTimerStride + ledcRegTmrConf
 	v := mmio.Read32(reg)
 	v &^= ledcTmrDutyResMsk | ledcTmrClkDivMsk | ledcTmrPause | ledcTmrRst
@@ -99,12 +111,12 @@ func configureChannel_(ch int32, pin int32, timer int32) int32 {
 	bmEnableClock()
 	base := ledcBase
 	// Channel power-up and the zero hpoint/duty starting image.
-	bmChipPowerUpChannel(ch)
+	bmChipPowerUpChannel(hwReg, ch)
 	c := base + uintptr(ch)*ledcChStride
 	mmio.Write32(c+ledcRegChHpnt, 0)
 	mmio.Write32(c+ledcRegChDuty, 0)
 	// Per-chip duty-engine setup (the S31's gamma engine direct range).
-	bmChipChannelPrep(base, ch)
+	bmChipChannelPrep(hwReg, base, ch)
 	// Bind the timer; output stays disabled until SetDuty.
 	v := mmio.Read32(c + ledcRegChConf0)
 	v &^= ledcChTimerSelMsk | ledcChSigOutEn | ledcChIdleLv
@@ -126,7 +138,7 @@ func setDuty_(ch int32, duty uint32) int32 {
 	base := ledcBase
 	c := base + uintptr(ch)*ledcChStride
 	mmio.Write32(c+ledcRegChDuty, duty<<4)
-	bmChipSetDuty(base, ch)
+	bmChipSetDuty(hwReg, base, ch)
 	mmio.Set32(c+ledcRegChConf0, ledcChSigOutEn)
 	mmio.Set32(c+ledcRegChConf1, ledcChDutyStart)
 	mmio.Set32(c+ledcRegChConf0, ledcChParaUp)

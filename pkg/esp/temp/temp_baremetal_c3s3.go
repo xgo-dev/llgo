@@ -56,6 +56,18 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 )
 
+// hwRegs binds the register window to the volatile mmio accessors: the
+// chip helpers in temp_regs_esp32s3.go / temp_regs_esp32c3.go take the
+// window as an argument so host tests can drive them with a word map.
+type hwRegs struct{}
+
+var hwReg hwRegs
+
+func (hwRegs) read(addr uintptr) uint32        { return mmio.Read32(addr) }
+func (hwRegs) write(addr uintptr, v uint32)    { mmio.Write32(addr, v) }
+func (hwRegs) set(addr uintptr, mask uint32)   { mmio.Set32(addr, mask) }
+func (hwRegs) clear(addr uintptr, mask uint32) { mmio.Clear32(addr, mask) }
+
 // esp_err codes this backend returns (the values the IDF glue reports
 // for the same conditions); the package's own 0x72xx segment lives in
 // temp.go.
@@ -176,8 +188,8 @@ func install(rangeMinC, rangeMaxC, allowPD int32) int32 {
 	}
 	bmRecMin = tsensNotUsed
 	bmRecMax = tsensNotUsed
-	bmRegi2cSarUp1() // sar_tsens_ctrl.c:45
-	bmChipPowerOn()  // bus clock, reset pulse, sensor power (+ clock select)
+	bmRegi2cSarUp1()     // sar_tsens_ctrl.c:45
+	bmChipPowerOn(hwReg) // bus clock, reset pulse, sensor power (+ clock select)
 	if !bmSetRange(tsensAttributes[bmIdx].regVal) {
 		return erFail // the bridge never went idle
 	}
@@ -236,7 +248,7 @@ func readMilli(outMilliC *int32) int32 {
 // recorded range walk the branch chain to a new row, reprogram the DAC,
 // wait the 300 us and re-read (temperature_sensor_hal.c:47-100).
 func bmHalDegreeTracked() int32 {
-	out := bmChipReadRaw()
+	out := bmChipReadRaw(hwReg)
 	degree := halDegree(tsensAttributes[bmIdx].offset, out)
 	if bmRecMin != tsensNotUsed && degree >= bmRecMin && degree <= bmRecMax {
 		return degree
@@ -246,7 +258,7 @@ func bmHalDegreeTracked() int32 {
 	bmRecMax = tsensAttributes[bmIdx].rMax
 	bmSetRange(tsensAttributes[bmIdx].regVal)
 	bmDelayUS(300)
-	out = bmChipReadRaw()
+	out = bmChipReadRaw(hwReg)
 	return halDegree(tsensAttributes[bmIdx].offset, out)
 }
 
@@ -277,7 +289,7 @@ func uninstall() int32 {
 	if bmStarted {
 		return erInvalidState
 	}
-	bmChipPowerOff()
+	bmChipPowerOff(hwReg)
 	mmio.Set32(anaConfigReg, anaI2cSarForcePD)
 	mmio.Clear32(anaConfig2Reg, anaI2cSarForcePu)
 	bmRegi2cSarUpDone = false

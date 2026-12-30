@@ -186,3 +186,93 @@ func TestUARTRoutingS3(t *testing.T) {
 		t.Fatalf("IO_MUX MCU_SEL drifted: %#x %#x", uartIoMuxMcuSel, uartIoMuxFuncGPIO)
 	}
 }
+
+// fakeUartRegs is a plain word map standing in for the register window: set
+// and clear are the read-modify-write pairs the mmio accessors perform.
+type fakeUartRegs struct{ words map[uintptr]uint32 }
+
+func newFakeUartRegs() *fakeUartRegs { return &fakeUartRegs{words: map[uintptr]uint32{}} }
+
+func (f *fakeUartRegs) read(addr uintptr) uint32        { return f.words[addr] }
+func (f *fakeUartRegs) write(addr uintptr, v uint32)    { f.words[addr] = v }
+func (f *fakeUartRegs) set(addr uintptr, mask uint32)   { f.words[addr] |= mask }
+func (f *fakeUartRegs) clear(addr uintptr, mask uint32) { f.words[addr] &^= mask }
+
+// TestUARTClockSeqS3 drives the S3 UART clock helpers through the register
+// window: the SYSTEM bus clock and reset pulse, the memory force bits, the
+// APB source clock with the SCLK pre-divider, and the RX timeout arm.
+func TestUARTClockSeqS3(t *testing.T) {
+	r := newFakeUartRegs()
+	base := uartPortBase1
+
+	div, ok := uartPortClockInit(r, 0, base, 115200)
+	if !ok || div != 1 {
+		t.Fatalf("uartPortClockInit = (%d, %v), want (1, true)", div, ok)
+	}
+	if r.words[systemBaseU+systemPeripClkEn0U]&systemUart1Bit == 0 {
+		t.Fatal("init did not gate the UART1 bus clock")
+	}
+	if r.words[systemBaseU+systemPeripRstEn0U]&systemUart1Bit != 0 {
+		t.Fatal("init left the UART1 reset asserted")
+	}
+	mc := r.words[base+uartRegMemConf]
+	if mc&uartMemForcePD != 0 || mc&uartMemForcePU == 0 {
+		t.Fatalf("MEM_CONF = %#x, want force_pd clear and force_pu set", mc)
+	}
+	cc := r.words[base+uartRegClkConf]
+	if cc&uartClkConfSclkSelMsk != uartClkConfSclkSelAPB {
+		t.Fatalf("CLK_CONF sclk_sel = %#x, want APB", cc&uartClkConfSclkSelMsk)
+	}
+	if cc&uartClkConfSclkDivNumMsk != 0 || cc&uartClkConfRstCore != 0 {
+		t.Fatalf("CLK_CONF = %#x, want div_num 0 and rst_core clear", cc)
+	}
+
+	if div, ok := uartPortClockInit(r, 0, base, 0); ok || div != 0 {
+		t.Fatalf("uartPortClockInit(0 baud) = (%d, %v), want (0, false)", div, ok)
+	}
+
+	div, ok = uartPortClockSetBaud(r, 0, base, 300)
+	if !ok || div != 66 {
+		t.Fatalf("uartPortClockSetBaud = (%d, %v), want (66, true)", div, ok)
+	}
+	cc = r.words[base+uartRegClkConf]
+	if got := (cc & uartClkConfSclkDivNumMsk) >> uartClkConfSclkDivNumShift; got != 65 {
+		t.Fatalf("sclk_div_num = %d, want 65 (sclkDiv-1)", got)
+	}
+	if _, ok := uartPortClockSetBaud(r, 0, base, 0); ok {
+		t.Fatal("uartPortClockSetBaud(0) reported achievable")
+	}
+
+	// Port 2 (idx 1) lives in the CLK_EN1/RST_EN1 bits.
+	if _, ok := uartPortClockInit(r, 1, uartPortBase2, 115200); !ok {
+		t.Fatal("uartPortClockInit(idx 1) failed")
+	}
+	if r.words[systemBaseU+systemPeripClkEn1U]&systemUart2Bit == 0 {
+		t.Fatal("init did not gate the UART2 bus clock")
+	}
+	if r.words[systemBaseU+systemPeripRstEn1U]&systemUart2Bit != 0 {
+		t.Fatal("init left the UART2 reset asserted")
+	}
+
+	uartPortClockDeinit(r, 0, base)
+	if r.words[systemBaseU+systemPeripRstEn0U]&systemUart1Bit != 0 {
+		t.Fatal("deinit left the UART1 reset asserted")
+	}
+	if r.words[base+uartRegClkConf]&uartClkConfRstCore != 0 {
+		t.Fatal("deinit left rst_core set")
+	}
+	uartPortClockDeinit(r, 1, uartPortBase2)
+	if r.words[systemBaseU+systemPeripRstEn1U]&systemUart2Bit != 0 {
+		t.Fatal("deinit(idx 1) left the UART2 reset asserted")
+	}
+
+	uartSetRxTimeoutHw(r, base)
+	if got := (r.words[base+uartRegMemConf] & uartMemConfRxToutMsk) >> uartMemConfRxToutShift; got != 100 {
+		t.Fatalf("rx_tout_thrhd = %d, want 100 bit times", got)
+	}
+	if r.words[base+uartRegConf1]&uartConf1RxToutEn == 0 {
+		t.Fatal("uartSetRxTimeoutHw did not enable rx_tout_en")
+	}
+
+	uartUpdate(r, base) // no-op on the S3
+}

@@ -13,8 +13,6 @@
 //	include/soc/gpio_sig_map.h:35-36,41-42,283-284  UART1 13, UART2 16, UART3 137
 package uart
 
-import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
-
 const (
 	// Port bases (reg_base.h:31-34), stride 0x1000 (soc.h:19
 	// REG_UART_BASE(i) = DR_REG_UART_BASE + i*0x1000). The four HP ports;
@@ -190,13 +188,22 @@ func portOK(p Port) (int32, int32) {
 	return int32(p) - 1, 0
 }
 
+// uartReg is the register window the UART clock helpers drive: the baremetal
+// backend binds it to pkg/esp/internal/mmio, host tests bind a word map.
+type uartReg interface {
+	read(addr uintptr) uint32
+	write(addr uintptr, v uint32)
+	set(addr uintptr, mask uint32)
+	clear(addr uintptr, mask uint32)
+}
+
 // uartUpdate syncs the synchronous-register shadow into the core clock
 // domain (uart_ll_update, uart_ll.h:94 - write the bit, wait for the
 // hardware to clear it). The clear is bounded like every other wait here.
-func uartUpdate(base uintptr) {
-	mmio.Set32(base+uartRegRegUpdate, 1)
+func uartUpdate(reg uartReg, base uintptr) {
+	reg.set(base+uartRegRegUpdate, 1)
 	for i := 0; i < 4096; i++ {
-		if mmio.Read32(base+uartRegRegUpdate)&1 == 0 {
+		if reg.read(base+uartRegRegUpdate)&1 == 0 {
 			return
 		}
 	}
@@ -211,49 +218,49 @@ func uartPinOK(pin int32) bool {
 // uartPortClockInit configures the port's clock tree (HP_SYS_CLKRST source
 // REF_F80M, pre-divider from the baud math, gates on) and pulses the module
 // reset, as uart_module_enable's first enable does.
-func uartPortClockInit(idx int32, base uintptr, baud uint32) (uint32, bool) {
+func uartPortClockInit(reg uartReg, idx int32, base uintptr, baud uint32) (uint32, bool) {
 	_ = base
 	sclkDiv, ok := uartSclkDiv(baud)
 	if !ok {
 		return 0, false
 	}
 	ctrl := portClkCtrl(idx)
-	v := mmio.Read32(ctrl)
+	v := reg.read(ctrl)
 	v &^= hpUartClkSrcMsk | hpUartSclkDivMask
 	v |= hpUartSysClkEn | hpUartApbClkEn | hpUartClkSrcREF80M | hpUartClkEn |
 		(sclkDiv-1)<<uint(hpUartSclkDivShift)
-	mmio.Write32(ctrl, v)
-	mmio.Set32(ctrl, hpUartApbRstEn)
-	mmio.Clear32(ctrl, hpUartApbRstEn)
+	reg.write(ctrl, v)
+	reg.set(ctrl, hpUartApbRstEn)
+	reg.clear(ctrl, hpUartApbRstEn)
 	return sclkDiv, true
 }
 
 // uartPortClockSetBaud updates the HP_SYS_CLKRST pre-divider for a new baud.
-func uartPortClockSetBaud(idx int32, base uintptr, baud uint32) (uint32, bool) {
+func uartPortClockSetBaud(reg uartReg, idx int32, base uintptr, baud uint32) (uint32, bool) {
 	_ = base
 	sclkDiv, ok := uartSclkDiv(baud)
 	if !ok {
 		return 0, false
 	}
 	ctrl := portClkCtrl(idx)
-	v := mmio.Read32(ctrl)
+	v := reg.read(ctrl)
 	v &^= hpUartSclkDivMask
 	v |= (sclkDiv - 1) << uint(hpUartSclkDivShift)
-	mmio.Write32(ctrl, v)
+	reg.write(ctrl, v)
 	return sclkDiv, true
 }
 
 // uartPortClockDeinit pulses the module reset via HP_SYS_CLKRST.
-func uartPortClockDeinit(idx int32, base uintptr) {
+func uartPortClockDeinit(reg uartReg, idx int32, base uintptr) {
 	_ = base
 	ctrl := portClkCtrl(idx)
-	mmio.Set32(ctrl, hpUartApbRstEn)
-	mmio.Clear32(ctrl, hpUartApbRstEn)
+	reg.set(ctrl, hpUartApbRstEn)
+	reg.clear(ctrl, hpUartApbRstEn)
 }
 
 // uartSetRxTimeoutHw arms the RX idle timeout at the driver's default
 // threshold (100 bit times for 8N1) in the S31 TOUT_CONF register.
-func uartSetRxTimeoutHw(base uintptr) {
-	mmio.Set32(base+uartRegToutConf, 100<<2|1)
-	uartUpdate(base)
+func uartSetRxTimeoutHw(reg uartReg, base uintptr) {
+	reg.set(base+uartRegToutConf, 100<<2|1)
+	uartUpdate(reg, base)
 }

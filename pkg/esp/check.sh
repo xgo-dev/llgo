@@ -11,6 +11,9 @@
 #     register-sequence code; its coverage table is printed, the package list
 #     is not gated because several peripheral packages carry chip-tagged
 #     register helpers that only the baremetal backends call),
+#   - `go test -tags esp32s3` over the S3-ported packages, coverage-gated at
+#     the same threshold (their register helpers take an injectable register
+#     window, so host tests drive them with a fake word map),
 #   - a type-check of both baremetal profiles
 #     (`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile),
 #   - cross-target builds of a few demos through dev/test_esp_demos.sh,
@@ -75,19 +78,25 @@ fail=0
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/esp-check.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
-# host_tests LABEL TAGS GATE
-# Runs `go test -cover` over ./pkg/esp/... (with TAGS when set), prints one
-# line per package with its measured coverage, and fails (returns 1) when a
-# test failed or, with GATE=1, when a package with tests is below cover_min.
+# host_tests LABEL TAGS GATE [PKGS...]
+# Runs `go test -cover` over ./pkg/esp/... (or PKGS when given, with TAGS
+# when set), prints one line per package with its measured coverage, and
+# fails (returns 1) when a test failed or, with GATE=1, when a package with
+# tests is below cover_min.
 host_tests() {
 	local label=$1 tags=$2 gate=$3
+	shift 3
+	local -a pkgs=("$@")
+	if [[ ${#pkgs[@]} -eq 0 ]]; then
+		pkgs=(./pkg/esp/...)
+	fi
 	local log="$tmp/$label.log"
 	local -a args=(-count=1 -cover)
 	if [[ -n "$tags" ]]; then
 		args+=(-tags "$tags")
 	fi
 	local test_rc=0
-	go test "${args[@]}" ./pkg/esp/... >"$log" 2>&1 || test_rc=$?
+	go test "${args[@]}" "${pkgs[@]}" >"$log" 2>&1 || test_rc=$?
 
 	local cov_rc=0
 	awk -v gate="$gate" -v label="$label" -v min="$cover_min" '
@@ -172,13 +181,14 @@ if [[ "$quick" != 1 ]]; then
 	fi
 
 	echo
-	echo "== esp32s3-tagged host tests (S3-ported peripheral packages; listed, not gated)"
+	echo "== esp32s3-tagged host tests (S3-ported packages; coverage gated)"
 	s3_pkgs="./pkg/esp/gpio ./pkg/esp/uart ./pkg/esp/i2c ./pkg/esp/spi ./pkg/esp/wdt ./pkg/esp/internal/mmio ./pkg/esp/internal/flash ./pkg/esp/ledc ./pkg/esp/rmt ./pkg/esp/pcnt ./pkg/esp/temp ./pkg/esp/touch ./pkg/esp/i2s ./pkg/esp/internal/gdma ./pkg/esp/nvs ./pkg/esp/adc ./pkg/esp/sleep ./pkg/esp/pm ./pkg/esp/core1 ./pkg/esp/lpcore ./pkg/esp/sntp ./pkg/esp/ws ./pkg/esp/wallclock ./pkg/esp/net ./pkg/esp/wifi ./pkg/esp/tls ./pkg/esp/lwip ./pkg/esp/ble ./pkg/esp/espnow ./pkg/esp/opus ./pkg/esp/wakenet ./pkg/esp/internal/radio ./pkg/esp/internal/nimble ./pkg/esp/internal/mbedtls ./pkg/esp/internal/espsr ./pkg/esp/internal/opus"
 	if ! go vet -tags esp32s3 $s3_pkgs; then
 		echo "VET (esp32s3 tags) FAILED"
 		fail=1
 	fi
-	if ! go test -count=1 -cover -tags esp32s3 $s3_pkgs; then
+	# shellcheck disable=SC2086 # the package list is whitespace-separated
+	if ! host_tests esp32s3 esp32s3 1 $s3_pkgs; then
 		echo "TEST (esp32s3 tags) FAILED"
 		fail=1
 	fi

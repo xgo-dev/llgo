@@ -148,3 +148,44 @@ func TestSPI2PinOKS3(t *testing.T) {
 		}
 	}
 }
+
+// fakeSPIRegs is a plain word map standing in for the register window: set
+// and clear are the read-modify-write pairs the mmio accessors perform.
+type fakeSPIRegs struct{ words map[uintptr]uint32 }
+
+func newFakeSPIRegs() *fakeSPIRegs { return &fakeSPIRegs{words: map[uintptr]uint32{}} }
+
+func (f *fakeSPIRegs) read(addr uintptr) uint32        { return f.words[addr] }
+func (f *fakeSPIRegs) write(addr uintptr, v uint32)    { f.words[addr] = v }
+func (f *fakeSPIRegs) set(addr uintptr, mask uint32)   { f.words[addr] |= mask }
+func (f *fakeSPIRegs) clear(addr uintptr, mask uint32) { f.words[addr] &^= mask }
+
+// TestSPIClockSeqS3 drives the S3 SPI2 clock bring-up through the register
+// window: bus clock gate, reset pulse, clock gate and the CLOCK divider.
+func TestSPIClockSeqS3(t *testing.T) {
+	r := newFakeSPIRegs()
+	spiClockInit(r, 1_000_000)
+	if r.words[systemBaseSPI+systemPeripClkEn0]&systemSPI2ClkEn == 0 {
+		t.Fatal("spiClockInit did not gate the SPI2 bus clock")
+	}
+	if r.words[systemBaseSPI+systemPeripRstEn0]&systemSPI2RstBit != 0 {
+		t.Fatal("spiClockInit left the SPI2 reset asserted")
+	}
+	if got := r.words[spi2Base+spiRegClkGate]; got&(spiClkGateClkEn|spiClkGateMstClkActive|spiClkGateMstClkSel) !=
+		spiClkGateClkEn|spiClkGateMstClkActive|spiClkGateMstClkSel {
+		t.Fatalf("SPI_CLK_GATE = %#x, want clk_en|mst_clk_active|mst_clk_sel", got)
+	}
+	if got := r.words[spi2Base+spiRegClock]; got != spiClockReg(spiSourceHzAPB, 1_000_000) {
+		t.Fatalf("SPI_CLOCK = %#x, want %#x", got, spiClockReg(spiSourceHzAPB, 1_000_000))
+	}
+
+	spiClockSet(r, 10_000_000)
+	if got := r.words[spi2Base+spiRegClock]; got != spiClockReg(spiSourceHzAPB, 10_000_000) {
+		t.Fatalf("SPI_CLOCK after set = %#x, want %#x", got, spiClockReg(spiSourceHzAPB, 10_000_000))
+	}
+
+	spiBusReset(r)
+	if r.words[systemBaseSPI+systemPeripRstEn0]&systemSPI2RstBit != 0 {
+		t.Fatal("spiBusReset left the SPI2 reset asserted")
+	}
+}

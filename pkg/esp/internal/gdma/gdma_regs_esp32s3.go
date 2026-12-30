@@ -16,8 +16,6 @@ package gdma
 
 import (
 	"unsafe"
-
-	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 )
 
 const (
@@ -166,33 +164,42 @@ func Free(ch int) {
 	}
 }
 
+// gdmaReg is the register window the GDMA start helpers drive: the baremetal
+// backend binds it to pkg/esp/internal/mmio, host tests bind a word map.
+type gdmaReg interface {
+	read(addr uintptr) uint32
+	write(addr uintptr, v uint32)
+	set(addr uintptr, mask uint32)
+	clear(addr uintptr, mask uint32)
+}
+
 // gdmaChipInit brings the S3 GDMA controller up: bus clock gate on, module
 // reset pulse, and the register clock forced on (gdma_ll.h:82-118).
-func gdmaChipInit() {
-	mmio.Set32(sysBase+sysPeripClkEn1, sysDmaClkEn)
-	mmio.Set32(sysBase+sysPeripRstEn1, sysDmaRst)
-	mmio.Clear32(sysBase+sysPeripRstEn1, sysDmaRst)
-	mmio.Set32(gdmaBase+gdmaMiscConf, gdmaMiscClkEn)
+func gdmaChipInit(reg gdmaReg) {
+	reg.set(sysBase+sysPeripClkEn1, sysDmaClkEn)
+	reg.set(sysBase+sysPeripRstEn1, sysDmaRst)
+	reg.clear(sysBase+sysPeripRstEn1, sysDmaRst)
+	reg.set(gdmaBase+gdmaMiscConf, gdmaMiscClkEn)
 }
 
 // gdmaChipStartRX hands the head descriptor address to the RX engine and
 // starts the descriptor FSM (gdma_ll_rx_set_desc_addr + _rx_start): the
 // address lives in IN_LINK's low 20 bits next to the control bits.
-func gdmaChipStartRX(ch int, head *Desc) {
+func gdmaChipStartRX(reg gdmaReg, ch int, head *Desc) {
 	link := inBlk(ch, gdmaRegInLink)
-	v := mmio.Read32(link)
+	v := reg.read(link)
 	v &^= gdmaLinkAddrMsk
 	v |= uint32(uintptr(unsafe.Pointer(head))) & gdmaLinkAddrMsk
-	mmio.Write32(link, v)
-	mmio.Set32(link, gdmaInLinkStart)
+	reg.write(link, v)
+	reg.set(link, gdmaInLinkStart)
 }
 
 // gdmaChipStartTX is gdmaChipStartRX for the OUT direction.
-func gdmaChipStartTX(ch int, head *Desc) {
+func gdmaChipStartTX(reg gdmaReg, ch int, head *Desc) {
 	link := outBlk(ch, gdmaRegOutLink)
-	v := mmio.Read32(link)
+	v := reg.read(link)
 	v &^= gdmaLinkAddrMsk
 	v |= uint32(uintptr(unsafe.Pointer(head))) & gdmaLinkAddrMsk
-	mmio.Write32(link, v)
-	mmio.Set32(link, gdmaOutLinkStart)
+	reg.write(link, v)
+	reg.set(link, gdmaOutLinkStart)
 }

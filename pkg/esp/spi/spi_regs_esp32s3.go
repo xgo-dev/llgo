@@ -15,8 +15,6 @@
 //	include/soc/gpio_sig_map.h:185-204   FSPICLK 101, FSPIQ 102, FSPID 103, FSPICS0 110
 package spi
 
-import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
-
 const (
 	// spi2Base is the SPI2_HOST (GPSPI2) register window, the one
 	// general-purpose master (reg_base.h:38; SPI1_HOST is the flash
@@ -141,26 +139,35 @@ const (
 	spiFifoBytes = 64
 )
 
+// spiReg is the register window the SPI2 clock helpers drive: the baremetal
+// backend binds it to pkg/esp/internal/mmio, host tests bind a word map.
+type spiReg interface {
+	read(addr uintptr) uint32
+	write(addr uintptr, v uint32)
+	set(addr uintptr, mask uint32)
+	clear(addr uintptr, mask uint32)
+}
+
 // spiClockInit enables the SPI2 bus clock and resets the module through the
 // SYSTEM block, powers the SPI clock gate (APB source) and programs the
 // CLOCK divider register for hz.
-func spiClockInit(hz uint32) {
-	mmio.Set32(systemBaseSPI+systemPeripClkEn0, systemSPI2ClkEn)
-	mmio.Set32(systemBaseSPI+systemPeripRstEn0, systemSPI2RstBit)
-	mmio.Clear32(systemBaseSPI+systemPeripRstEn0, systemSPI2RstBit)
-	mmio.Set32(spi2Base+spiRegClkGate, spiClkGateClkEn|spiClkGateMstClkActive|spiClkGateMstClkSel)
-	mmio.Write32(spi2Base+spiRegClock, spiClockReg(spiSourceHzAPB, hz))
+func spiClockInit(reg spiReg, hz uint32) {
+	reg.set(systemBaseSPI+systemPeripClkEn0, systemSPI2ClkEn)
+	reg.set(systemBaseSPI+systemPeripRstEn0, systemSPI2RstBit)
+	reg.clear(systemBaseSPI+systemPeripRstEn0, systemSPI2RstBit)
+	reg.set(spi2Base+spiRegClkGate, spiClkGateClkEn|spiClkGateMstClkActive|spiClkGateMstClkSel)
+	reg.write(spi2Base+spiRegClock, spiClockReg(spiSourceHzAPB, hz))
 }
 
 // spiClockSet reprograms the CLOCK divider for hz.
-func spiClockSet(hz uint32) {
-	mmio.Write32(spi2Base+spiRegClock, spiClockReg(spiSourceHzAPB, hz))
+func spiClockSet(reg spiReg, hz uint32) {
+	reg.write(spi2Base+spiRegClock, spiClockReg(spiSourceHzAPB, hz))
 }
 
 // spiBusReset pulses the SPI2 module reset in the SYSTEM block.
-func spiBusReset() {
-	mmio.Set32(systemBaseSPI+systemPeripRstEn0, systemSPI2RstBit)
-	mmio.Clear32(systemBaseSPI+systemPeripRstEn0, systemSPI2RstBit)
+func spiBusReset(reg spiReg) {
+	reg.set(systemBaseSPI+systemPeripRstEn0, systemSPI2RstBit)
+	reg.clear(systemBaseSPI+systemPeripRstEn0, systemSPI2RstBit)
 }
 
 // spiActualFreqKHzChip reports the frequency the S3 CLOCK register image
