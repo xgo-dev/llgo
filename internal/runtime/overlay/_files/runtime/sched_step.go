@@ -233,16 +233,20 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 					if h != tail {
 						pp.runnextStreak++
 					} else {
-						pp.runnextStreak = 0
+						pp.runnextStreak, pp.runnextSliceStart = 0, 0
 					}
 					next = rn
 				} else if h != tail {
+					if pp.runnext != nil {
+						mp.scratchResumeStatus = coroChainCommitted
+						return
+					}
 					next = pp.runq[h&rtLocalQMask]
 					rtAtomicStoreRelaxed32(&pp.runqHead, h+1)
-					pp.runnextStreak = 0
+					pp.runnextStreak, pp.runnextSliceStart = 0, 0
 				} else if rn != nil {
 					rtAtomicStoreRelaxedPtr(&pp.runnext, nil)
-					pp.runnextStreak = 0
+					pp.runnextStreak, pp.runnextSliceStart = 0, 0
 					next = rn
 				} else {
 					mp.scratchResumeStatus = coroChainCommitted
@@ -277,9 +281,14 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 					pp.runnextStreak++
 					next = rn
 				} else if h != tail {
+					if pp.runnext != nil {
+						mp.scratchResumeStatus = coroChainCommitted
+						return
+					}
 					next = pp.runq[h&rtLocalQMask]
 					rtAtomicStoreRelaxed32(&pp.runqHead, h+1)
 					pp.runnextStreak = 0
+					pp.runnextSliceStart = 0
 				} else {
 					mp.scratchResumeStatus = coroChainCommitted
 					return
@@ -472,10 +481,8 @@ func rtStepG(gp *g) {
 			t.suspFrame = nil
 
 			if gp.hasFlag(gFlagGoexitForceKill) {
-				// Unlink root/active FIRST, free SECOND.
 				root := gp.rootFrame
-				gp.rootFrame = nil
-				gp.activeFrame = nil
+				gp.rootFrame, gp.activeFrame = nil, nil
 				rtClearRetBuf(mp)
 				rtFreeCoroChain(root)
 				rtFreeCoroChain(susp)
@@ -483,24 +490,19 @@ func rtStepG(gp *g) {
 				rtFinishGOnM(mp, gp)
 				break
 			}
-
 			if status == coroUnwind {
 				if rtStepGHandleUnwind(mp, gp, af) {
 					break
 				}
 				continue
 			}
-
 			if status == coroDone && susp != nil {
 				rtStepGHandleDoneSusp(mp, t, gp, af, susp, isRoot)
 				break
 			}
-
 			if status == coroDone {
-				// Root frame completed cleanly: unlink FIRST, free SECOND.
 				root := gp.rootFrame
-				gp.rootFrame = nil
-				gp.activeFrame = nil
+				gp.rootFrame, gp.activeFrame = nil, nil
 				rtClearRetBuf(mp)
 				rtFreeCoroChain(root)
 				gp.gcFrame = nil

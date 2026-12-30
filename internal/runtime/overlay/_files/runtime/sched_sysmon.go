@@ -32,6 +32,7 @@ var (
 	rtSysmonParked          uint32 // Atomic: 1 while sysmon sleeps at 0 Hz
 	rtSysmonFutex           uint32 // Atomic futex wake sequence for sysmon
 	rtSysmonInRetake        uint32 // Atomic: 1 while sysmon is inspecting/retaking Ms
+	rtSchedClockNs          uint64 // Monotonic timestamp refreshed by sysmon (0-call read for pRunqGet)
 	rtSysmonLastRunnext     [rtMaxP]unsafe.Pointer
 	rtSysmonLastRunnextGen  [rtMaxP]uint32
 	rtSysmonLastNetpollGen  uint32
@@ -81,6 +82,21 @@ func rtSysmonWake() {
 	if !rtAtomicCas32(&rtSysmonParked, 1, 0) {
 		return
 	}
+	rtAtomicXadd32(&rtSysmonFutex, 1)
+	if rtSchedStatsOn {
+		rtSchedStatIncFutexWake()
+	}
+	osFutexWake(&rtSysmonFutex, 1)
+}
+
+// rtSysmonWakeSpawn wakes sysmon unconditionally (whether parked at 0 Hz or
+// sleeping on its active tick timer) to drain delegated clean worker spawns.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func rtSysmonWakeSpawn() {
+	_ = rtAtomicCas32(&rtSysmonParked, 1, 0)
 	rtAtomicXadd32(&rtSysmonFutex, 1)
 	if rtSchedStatsOn {
 		rtSchedStatIncFutexWake()
@@ -139,7 +155,7 @@ func rtSysmonPollerStalled() bool {
 
 //go:nosplit
 func rtSysmonCanParkIdle() bool {
-	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 || rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
 		return false
 	}
 	if rtAtomicLoadSeq32(&rtMultiM) == 0 {
@@ -183,6 +199,12 @@ func rtSysmonLoop() {
 	sleepNs := rtSysmonMinSleepNs
 	idleTicks := 0
 	for {
+		if rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
+			rtDrainSpawnHandoffs()
+			idleTicks = 0
+			sleepNs = rtSysmonMinSleepNs
+			continue
+		}
 		if rtSysmonCanParkIdle() {
 			if rtAtomicLoadRelaxed32(&rtMultiM) == 0 && idleTicks < 2 {
 				idleTicks++
@@ -217,8 +239,15 @@ func rtSysmonLoop() {
 		}
 		idleTicks = 0
 
-		seq := rtAtomicLoad32(&rtSysmonFutex)
+		seq := rtAtomicLoadSeq32(&rtSysmonFutex)
+		if rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
+			rtDrainSpawnHandoffs()
+			continue
+		}
 		osFutexWait(&rtSysmonFutex, seq, sleepNs)
+		if rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
+			rtDrainSpawnHandoffs()
+		}
 
 		now := osNanotime()
 		retook, hasWork := rtSysmonTick(now)
@@ -239,6 +268,7 @@ func rtSysmonLoop() {
 //
 //go:nosplit
 func rtSysmonTick(now int64) (retook, hasWork bool) {
+	rtAtomicStoreRelaxed64(&rtSchedClockNs, uint64(now))
 	if rtAtomicLoadSeq32(&gcSTWRequested) != 0 || rtAtomicLoadSeq32(&gcInProgress) != 0 {
 		return false, false
 	}
@@ -343,6 +373,8 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 		}
 		pp := rtClearMP(mp)
 		mp.sysmonInCSince = 0
+		mp.preemptSinceNs = 0
+		rtPreemptClearM(mp)
 		if pp != nil {
 			if mp.id >= 0 {
 				rtAtomicStore32(&mp.inSyscallDetached, 1)
@@ -365,6 +397,8 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 	}
 	pp := rtClearMP(mp)
 	mp.sysmonInCSince = 0
+	mp.preemptSinceNs = 0
+	rtPreemptClearM(mp)
 	if pp != nil {
 		if mp.id >= 0 {
 			rtAtomicStore32(&mp.inSyscallDetached, 1)
@@ -478,6 +512,7 @@ func entersyscallblock() {
 	rtAtomicXadd32(&mp.retakePending, 1)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSysmon))
 	pp := rtClearMP(mp)
+	rtPreemptClearM(mp)
 	if pp != nil {
 		if mp.id >= 0 {
 			rtAtomicStore32(&mp.inSyscallDetached, 1)

@@ -90,3 +90,6 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 	}
 	return true
 }
+
+//go:nosplit
+func osThreadExit() {}

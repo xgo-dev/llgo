@@ -30,10 +30,8 @@ const (
 	rtPreemptQuantumNs int64 = 10_000_000 // 10ms per-M cooperative time slice
 )
 
-// rtPreemptFlag is polled via a single relaxed atomic load at eligible loop
-// headers; the hot path branches over preemptCheck() whenever it is 0.
-// Surrounded by cache-line padding globals to avoid false sharing with
-// neighboring writable scheduler globals on loop back-edges.
+// rtPreemptFlag is polled via a relaxed atomic load at eligible loop headers;
+// padded to avoid false sharing with neighboring scheduler globals.
 var (
 	_rtPreemptFlagPadPre  [64]byte
 	rtPreemptFlag         uint32
@@ -98,9 +96,7 @@ func rtAtomicAndNotBit32(p *uint32, bit uint32) {
 }
 
 // rtExtTLSGateTryPin pins mp's foreign-thread tlsGate (CAS 1->2) so remote
-// writers can safely dereference mp.tls without racing against Darwin _tlv_exit
-// or rtExtClearTLS. When pinned is true, the caller MUST unconditionally call
-// rtExtTLSGateUnpin(mp) after updating *t.
+// writers can safely dereference mp.tls; caller must call rtExtTLSGateUnpin.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -124,14 +120,45 @@ func rtExtTLSGateTryPin(mp *mState) (*tlsState, bool) {
 	}
 }
 
-// rtExtTLSGateUnpin releases the foreign-thread tlsGate acquired by
-// rtExtTLSGateTryPin.
+// rtExtTLSGateUnpin releases the foreign-thread tlsGate.
 //
 //go:nosplit
 //go:nowritebarrierrec
 func rtExtTLSGateUnpin(mp *mState) {
 	node := (*gcExtThreadNode)(mp.extNode)
 	rtAtomicStoreSeq32(&node.tlsGate, 1)
+}
+
+// rtWorkerTLSGateTryPin pins a dynamic worker M's tlsGate (CAS 1->2) so
+// remote writers never race against worker thread exit; caller must unpin.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtWorkerTLSGateTryPin(mp *mState) (*tlsState, bool) {
+	if mp == nil || mp.id <= 0 {
+		return nil, false
+	}
+	for {
+		st := rtAtomicLoadSeq32(&mp.tlsGate)
+		if st == 0 {
+			return nil, false
+		}
+		if st == 2 {
+			rtProcPause()
+			continue
+		}
+		if rtAtomicCas32(&mp.tlsGate, 1, 2) {
+			return (*tlsState)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)))), true
+		}
+	}
+}
+
+// rtWorkerTLSGateUnpin releases the worker tlsGate.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtWorkerTLSGateUnpin(mp *mState) {
+	rtAtomicStoreSeq32(&mp.tlsGate, 1)
 }
 
 //go:nosplit
@@ -153,6 +180,15 @@ func rtPreemptSetSTW() {
 					rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)
 				}
 				rtExtTLSGateUnpin(mp)
+			}
+			continue
+		}
+		if mp.id > 0 {
+			if t, pinned := rtWorkerTLSGateTryPin(mp); pinned {
+				if t != nil {
+					rtAtomicOrBit32(&t.preemptFlag, rtPreemptBitSTW)
+				}
+				rtWorkerTLSGateUnpin(mp)
 			}
 			continue
 		}
@@ -183,6 +219,15 @@ func rtPreemptClearSTW() {
 			}
 			continue
 		}
+		if mp.id > 0 {
+			if t, pinned := rtWorkerTLSGateTryPin(mp); pinned {
+				if t != nil {
+					rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)
+				}
+				rtWorkerTLSGateUnpin(mp)
+			}
+			continue
+		}
 		if t := mp.tls; t != nil {
 			rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptBitSTW)
 		}
@@ -202,6 +247,13 @@ func rtPreemptArmM(mp *mState) {
 					rtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)
 				}
 				rtExtTLSGateUnpin(mp)
+			}
+		} else if mp.id > 0 {
+			if t, pinned := rtWorkerTLSGateTryPin(mp); pinned {
+				if t != nil {
+					rtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)
+				}
+				rtWorkerTLSGateUnpin(mp)
 			}
 		} else if t := mp.tls; t != nil {
 			rtAtomicOrBit32(&t.preemptFlag, rtPreemptSchedInc)
@@ -227,6 +279,13 @@ func rtPreemptClearM(mp *mState) bool {
 					rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)
 				}
 				rtExtTLSGateUnpin(mp)
+			}
+		} else if mp.id > 0 {
+			if t, pinned := rtWorkerTLSGateTryPin(mp); pinned {
+				if t != nil {
+					rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)
+				}
+				rtWorkerTLSGateUnpin(mp)
 			}
 		} else if t := mp.tls; t != nil {
 			rtAtomicAndNotBit32(&t.preemptFlag, rtPreemptSchedInc)
@@ -648,11 +707,14 @@ func rtPreemptSysmonTick(now int64) bool {
 			}
 			continue
 		}
-		// Never arm preemption on an M that is not running Go code or does not
-		// own a P in multi-M mode: a P-less M executing runtime scheduler loops
-		// has no user loop backedge to clear preemptState and would otherwise
-		// hold rtPreemptFlag non-zero across all other Ms.
-		if st != mCStateGo || (multiM && pp == nil) {
+		// Never arm preemption on an M that is idle/detached or does not own a P
+		// in multi-M mode: a P-less M executing runtime scheduler loops has no
+		// user loop backedge to clear preemptState and would otherwise hold
+		// rtPreemptFlag non-zero across all other Ms. Keep tracking Ms in
+		// mCStateInC while they still own a P so tight loops of short syscalls
+		// (< rtSysmonRetakeNs) still hit their 10ms quantum and preempt right
+		// after exitsyscall.
+		if (st != mCStateGo && st != mCStateInC) || (multiM && pp == nil) {
 			mp.preemptSinceNs = 0
 			rtPreemptClearM(mp)
 			continue
@@ -679,7 +741,7 @@ func rtPreemptSysmonTick(now int64) bool {
 		if elapsed >= rtPreemptQuantumNs {
 			rtPreemptArmM(mp)
 			needFast = true
-		} else if elapsed >= rtPreemptQuantumNs/2 {
+		} else if elapsed >= rtPreemptQuantumNs/2 || runnableNeedsPreempt {
 			needFast = true
 		}
 	}

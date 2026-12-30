@@ -462,3 +462,6 @@ func darwinX509Syscall(fn, a1, a2, a3, a4, a5 uintptr, f1 float64) uintptr {
 	exitsyscall()
 	return r
 }
+
+//go:nosplit
+func osThreadExit() {}

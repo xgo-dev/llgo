@@ -38,133 +38,95 @@ func rtEnableMultiMForce()
 
 //go:linkname osNanotime runtime.osNanotime
 func osNanotime() int64
+//go:linkname osYield runtime.osYield
+func osYield()
 
 //go:linkname rtPWaitPush runtime.rtPWaitPush
 func rtPWaitPush(mp unsafe.Pointer) (uint32, bool)
-
 //go:linkname rtPWaitBeginWorkerHandoff runtime.rtPWaitBeginWorkerHandoff
 func rtPWaitBeginWorkerHandoff(mp unsafe.Pointer) bool
-
 //go:linkname rtPWaitEndWorkerHandoff runtime.rtPWaitEndWorkerHandoff
 func rtPWaitEndWorkerHandoff(mp unsafe.Pointer)
-
 //go:linkname rtPWaitTryClaimP runtime.rtPWaitTryClaimP
 func rtPWaitTryClaimP(mp, prefer unsafe.Pointer) unsafe.Pointer
-
 //go:linkname rtPWaitFinish runtime.rtPWaitFinish
 func rtPWaitFinish(mp unsafe.Pointer, chainWake bool)
-
 //go:linkname rtWakeOnePWaiter runtime.rtWakeOnePWaiter
 func rtWakeOnePWaiter()
 
 //go:linkname rtReleasePCommonMode runtime.rtReleasePCommonMode
 func rtReleasePCommonMode(mp, pp unsafe.Pointer, clearHandoffs, wakeOnWork, wakePWaiters bool) bool
-
 //go:linkname rtReleasePFairYield runtime.rtReleasePFairYield
 func rtReleasePFairYield(mp, pp unsafe.Pointer) bool
-
 //go:linkname rtHasEligibleNetpollOwner runtime.rtHasEligibleNetpollOwner
 func rtHasEligibleNetpollOwner(mp unsafe.Pointer) bool
-
 //go:linkname rtAcquireIdleP runtime.rtAcquireIdleP
 func rtAcquireIdleP(prefer unsafe.Pointer) unsafe.Pointer
-
 //go:linkname rtAcquireIdlePUncontended runtime.rtAcquireIdlePUncontended
 func rtAcquireIdlePUncontended(prefer unsafe.Pointer) unsafe.Pointer
-
 //go:linkname rtAcquireIdlePForWorker runtime.rtAcquireIdlePForWorker
 func rtAcquireIdlePForWorker(prefer unsafe.Pointer) unsafe.Pointer
-
 //go:linkname rtIdlePCount runtime.rtIdlePCount
 func rtIdlePCount() int32
-
 //go:linkname rtWakePForHandoff runtime.rtWakePForHandoff
 func rtWakePForHandoff(mp unsafe.Pointer) bool
-
 //go:linkname rtMWorkHandAckWait runtime.rtMWorkHandAckWait
 func rtMWorkHandAckWait(mp unsafe.Pointer, timeoutNs int64)
-
 //go:linkname rtAtomicXadd32 runtime.rtAtomicXadd32
 func rtAtomicXadd32(addr *uint32, delta int32) uint32
-
 //go:linkname osFutexWake runtime.osFutexWake
 func osFutexWake(addr *uint32, n int32)
 
 //go:linkname rtWorkerWakeSeq runtime.rtWorkerWakeSeq
 var rtWorkerWakeSeq uint32
-
 //go:linkname rtCurrentM runtime.rtCurrentM
 func rtCurrentM() unsafe.Pointer
-
 //go:linkname rtAtomicLoadSeq32 runtime.rtAtomicLoadSeq32
 func rtAtomicLoadSeq32(addr *uint32) uint32
-
 //go:linkname rtAtomicLoad64 runtime.rtAtomicLoad64
 func rtAtomicLoad64(addr *uint64) uint64
-
 //go:linkname rtAtomicStoreSeq32 runtime.rtAtomicStoreSeq32
 func rtAtomicStoreSeq32(addr *uint32, val uint32)
-
 //go:linkname rtAtomicStorePtr runtime.rtAtomicStorePtr
 func rtAtomicStorePtr(addr *unsafe.Pointer, val unsafe.Pointer)
-
 //go:linkname rtPWorkHandWaiters runtime.rtPWorkHandWaiters
 var rtPWorkHandWaiters uint32
-
 //go:linkname rtPWorkHandCommitSeq runtime.rtPWorkHandCommitSeq
 var rtPWorkHandCommitSeq uint64
-
 //go:linkname rtPWorkHandCommitM runtime.rtPWorkHandCommitM
 var rtPWorkHandCommitM uintptr
-
 //go:linkname rtPWorkHandCommitP runtime.rtPWorkHandCommitP
 var rtPWorkHandCommitP uintptr
-
 //go:linkname rtPWorkHandCommitY runtime.rtPWorkHandCommitY
 var rtPWorkHandCommitY uintptr
-
 //go:linkname rtPWaiters runtime.rtPWaiters
 var rtPWaiters uint32
-
 //go:linkname rtPReleaseTurn runtime.rtPReleaseTurn
 var rtPReleaseTurn uint32
-
 //go:linkname rtPWaitGrantM runtime.rtPWaitGrantM
 var rtPWaitGrantM uintptr
-
 //go:linkname rtWorkerPark runtime.rtWorkerPark
 var rtWorkerPark uint64
-
 //go:linkname rtWorkerWaking runtime.rtWorkerWaking
 var rtWorkerWaking uint32
-
 //go:linkname rtNetpollOwner runtime.rtNetpollOwner
 var rtNetpollOwner uint32
-
 //go:linkname rtNetpollOwnerM runtime.rtNetpollOwnerM
 var rtNetpollOwnerM unsafe.Pointer
-
 //go:linkname rtNeedWorkerMs runtime.rtNeedWorkerMs
 var rtNeedWorkerMs uint32
-
 //go:linkname rtWakeP runtime.rtWakeP
 func rtWakeP()
-
 //go:linkname rtActiveWorkers runtime.rtActiveWorkers
 var rtActiveWorkers uint32
-
 //go:linkname rtSpawningMs runtime.rtSpawningMs
 var rtSpawningMs uint32
-
 //go:linkname rtLockedMs runtime.rtLockedMs
 var rtLockedMs uint32
-
 //go:linkname rtPWaitLock runtime.rtPWaitLock
 var rtPWaitLock uint32
-
 //go:linkname rtPWaitLockAcquire runtime.(*rtMutex).lock
 func rtPWaitLockAcquire(mu *uint32)
-
 //go:linkname rtPWaitLockRelease runtime.(*rtMutex).unlock
 func rtPWaitLockRelease(mu *uint32)
 
@@ -623,6 +585,7 @@ func main() {
 	go func() {
 		occReady.Store(1)
 		for stopOcc.Load() == 0 {
+			osYield()
 		}
 		occDone.Store(1)
 	}()
@@ -677,7 +640,7 @@ func main() {
 	// rtWakePForHandoff issues 0 wake tokens (rtWorkerWakeSeq unchanged) while
 	// Worker 1 aborts park and acks mMain in < 500ms!
 	noTokenRounds := 0
-	for round := 0; round < 1500 && (round < 20 || noTokenRounds < 1); round++ {
+	for round := 0; round < 100 && (round < 20 || noTokenRounds < 1); round++ {
 		for (rtAtomicLoad64(&rtWorkerPark) >> 32) == 0 {
 		}
 		ppHold := acquireHoldP("expected ppHold in subcase 4b")
@@ -686,25 +649,61 @@ func main() {
 			releaseRealP(ppHold)
 			fail4("begin handoff 4 failed")
 		}
-		rtAtomicXadd32(&rtWorkerWakeSeq, 1)
-		osFutexWake(&rtWorkerWakeSeq, 1)
-		dlWake := osNanotime() + 200_000
-		for (rtAtomicLoad64(&rtWorkerPark)>>32) > 0 && osNanotime() < dlWake {
-		}
-		seqBefore := rtAtomicLoadSeq32(&rtWorkerWakeSeq)
-		releaseRealP(ppHold)
+		var seqBefore uint32
+		var postSeq4 uint64
 		calledWakePending := false
-		if preSeq4, _, _, _ := snapshotWorkHandCommit(); preSeq4 == cSeq4 {
-			calledWakePending = true
-			if !rtWakePForHandoff(mMain) {
-				if errSeq4, _, _, _ := snapshotWorkHandCommit(); errSeq4 == cSeq4 {
-					rtPWaitEndWorkerHandoff(mMain)
-					fail4("rtWakePForHandoff returned false despite live worker in subcase 4")
+		if round < 20 {
+			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+			osFutexWake(&rtWorkerWakeSeq, 1)
+			dlWake := osNanotime() + 200_000
+			for (rtAtomicLoad64(&rtWorkerPark)>>32) > 0 && osNanotime() < dlWake {
+			}
+			seqBefore = rtAtomicLoadSeq32(&rtWorkerWakeSeq)
+			releaseRealP(ppHold)
+			if preSeq4, _, _, _ := snapshotWorkHandCommit(); preSeq4 == cSeq4 {
+				calledWakePending = true
+				if !rtWakePForHandoff(mMain) {
+					if errSeq4, _, _, _ := snapshotWorkHandCommit(); errSeq4 == cSeq4 {
+						rtPWaitEndWorkerHandoff(mMain)
+						fail4("rtWakePForHandoff returned false despite live worker in subcase 4")
+					}
 				}
 			}
+			postSeq4, _, _, _ = snapshotWorkHandCommit()
+		} else {
+			// Deterministic fallback under CPU oversubscription: hold rtPWaitLock
+			// while waking Worker 1 so it enters rtWorkerWaking==1 and pauses on
+			// rtAcquireIdlePForWorker's rtPWaitLock before rtWakePForHandoff runs.
+			releaseRealP(ppHold)
+			rtPWaitLockAcquire(&rtPWaitLock)
+			rtAtomicXadd32(&rtWorkerWakeSeq, 1)
+			osFutexWake(&rtWorkerWakeSeq, 1)
+			dlWake := osNanotime() + 50_000_000
+			for (rtAtomicLoad64(&rtWorkerPark)>>32) > 0 && osNanotime() < dlWake {
+				osYield()
+			}
+			seqBefore = rtAtomicLoadSeq32(&rtWorkerWakeSeq)
+			woke := (rtAtomicLoad64(&rtWorkerPark) >> 32) == 0
+			okWake := true
+			if woke && rtAtomicLoad64(&rtPWorkHandCommitSeq) == cSeq4 {
+				calledWakePending = true
+				okWake = rtWakePForHandoff(mMain)
+			}
+			postSeq4 = rtAtomicLoad64(&rtPWorkHandCommitSeq)
+			rtPWaitLockRelease(&rtPWaitLock)
+			if !woke {
+				if preSeq4, _, _, _ := snapshotWorkHandCommit(); preSeq4 == cSeq4 {
+					calledWakePending = true
+					okWake = rtWakePForHandoff(mMain)
+				}
+				postSeq4, _, _, _ = snapshotWorkHandCommit()
+			}
+			if !okWake && postSeq4 == cSeq4 {
+				rtPWaitEndWorkerHandoff(mMain)
+				fail4("rtWakePForHandoff returned false despite live worker in subcase 4")
+			}
 		}
-		if postSeq4, _, _, _ := snapshotWorkHandCommit(); calledWakePending && postSeq4 == cSeq4 &&
-			rtAtomicLoadSeq32(&rtWorkerWakeSeq) == seqBefore {
+		if calledWakePending && postSeq4 == cSeq4 && rtAtomicLoadSeq32(&rtWorkerWakeSeq) == seqBefore {
 			noTokenRounds++
 		}
 		t0 := osNanotime()

@@ -91,6 +91,10 @@ func rtFreeUnstartedWorkerM(mp *mState) {
 	if mp == nil || mp.id <= 0 {
 		return
 	}
+	if mp.registered {
+		rtRecycleExitedWorkerM(mp)
+		return
+	}
 	gcWorkerMLock.lock()
 	mp.allNext = (*mState)(unsafe.Pointer(gcWorkerMFreeHead))
 	gcWorkerMFreeHead = uintptr(unsafe.Pointer(mp))
@@ -107,7 +111,7 @@ func rtSpawnWorkerM() bool {
 	if mp == nil {
 		return false
 	}
-	if !osThreadStart(entry, unsafe.Pointer(mp)) {
+	if !rtStartWorkerMThread(entry, mp) {
 		rtFreeUnstartedWorkerM(mp)
 		return false
 	}

@@ -40,7 +40,7 @@ type mState struct {
 	locks             int32
 	forkDepth         uint32
 	forkHeapLocked    uint32
-	inlineSpawnDepth  int32
+	exitAfterG        uint32
 	preemptStepDepth  int32
 	tls               *tlsState
 	p                 unsafe.Pointer // *pState (atomic)
@@ -86,6 +86,8 @@ type mState struct {
 	cframeReuses   uint64
 	sudogCache     unsafe.Pointer // *sudog
 	sudogCacheCnt  uint16
+	registered     bool
+	tlsGate        uint32
 
 	// Per-M scratch slots (zero heap allocation, zero cross-thread races).
 	scratchFV               uintptr
@@ -237,6 +239,7 @@ const (
 	waitReasonGosched    uint8 = 9
 
 	runnextStreakCap      = 4
+	rtRunnextQuantumNs    = int64(5_000_000) // 5ms runnext time-slice inheritance when FIFO runq is non-empty
 	rtMaxInlineSpawnDepth = 8
 	pGFreeCap             = 64
 	pGFreeChunk           = 32
