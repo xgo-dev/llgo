@@ -104,6 +104,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		}
 		pkg.ReplaceFunc(fb)
 	}
+	if goir.VerifyEnabled() {
+		if err := VerifySoundness(pkg, facts, opts.SpecFacts); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

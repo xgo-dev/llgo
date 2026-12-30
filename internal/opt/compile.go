@@ -227,6 +227,16 @@ func RunOn(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			if err := work.Verify(); err != nil {
 				return fmt.Errorf("opt: checkir after %s: %w", p.Name, err)
 			}
+			switch p.Name {
+			case "prove":
+				if err := prove.VerifyPackage(work); err != nil {
+					return fmt.Errorf("opt: checkir after %s: %w", p.Name, err)
+				}
+			case "escape":
+				if err := escape.VerifySoundness(work, facts, opts.SpecFacts); err != nil {
+					return fmt.Errorf("opt: checkir after %s: %w", p.Name, err)
+				}
+			}
 		}
 		if opts.SSAFuncDump != "" && opts.DumpWriter != nil {
 			if f := work.Func(opts.SSAFuncDump); f.Valid() {

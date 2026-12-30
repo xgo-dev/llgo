@@ -164,6 +164,9 @@ func (ft *factsTable) markNonNil(v ssa.ValueID) {
 	if v == ssa.NoValue || ft.nonNil[v] {
 		return
 	}
+	if fv := ft.fn.Value(v); fv.Valid() && (fv.Op() == goir.OpConstNil || fv.Op() == goir.OpConstZero) {
+		return
+	}
 	ft.nonNil[v] = true
 	ft.undoNonNil = append(ft.undoNonNil, v)
 }
@@ -443,7 +446,7 @@ func (ft *factsTable) isNonNeg(v ssa.ValueID) bool {
 	if isUnsignedKind(val.Type().Kind()) {
 		return true
 	}
-	if r, ok := ft.getRange(v); ok && r.min >= 0 {
+	if r, ok := ft.getRange(v); ok && r.min <= r.max && r.min >= 0 {
 		return true
 	}
 	// Walk incoming signed relations via endpoint adjacency index.
@@ -494,11 +497,11 @@ func (ft *factsTable) isLess(a, b ssa.ValueID, strict, unsigned bool) bool {
 		return res
 	}
 
-	// Direct constant/interval check.
+	// Direct constant/interval check (ignore contradictory empty intervals on dead branches).
 	if !unsigned {
 		ra, okA := ft.getRange(a)
 		rb, okB := ft.getRange(b)
-		if okA && okB {
+		if okA && okB && ra.min <= ra.max && rb.min <= rb.max {
 			if strict && ra.max < rb.min {
 				return true
 			}
@@ -549,8 +552,8 @@ func (ft *factsTable) isLess(a, b ssa.ValueID, strict, unsigned bool) bool {
 			if e.b == b && (!strict || nextStrict) {
 				return true
 			}
-			if !unsigned && okB {
-				if rw, okW := ft.getRange(e.b); okW {
+			if !unsigned && okB && rb.min <= rb.max {
+				if rw, okW := ft.getRange(e.b); okW && rw.min <= rw.max {
 					if rw.max < rb.min {
 						return true
 					}
@@ -583,8 +586,18 @@ func (ft *factsTable) isLess(a, b ssa.ValueID, strict, unsigned bool) bool {
 
 func (ft *factsTable) isInBounds(idx, length ssa.ValueID) bool {
 	idxVal := ft.fn.Value(idx)
-	if !idxVal.Valid() {
+	lenVal := ft.fn.Value(length)
+	if !idxVal.Valid() || !lenVal.Valid() {
 		return false
+	}
+	if lenVal.Op() == goir.OpConstInt {
+		if isUnsignedKind(lenVal.Type().Kind()) {
+			if unsignedConstVal(lenVal.Type(), lenVal.AuxInt()) == 0 {
+				return false
+			}
+		} else if lenVal.AuxInt() <= 0 {
+			return false
+		}
 	}
 	if isUnsignedKind(idxVal.Type().Kind()) {
 		return ft.isLess(idx, length, true, true)
@@ -720,24 +733,5 @@ func (ft *factsTable) applyCond(cond ssa.ValueID, truth bool) {
 		case goir.OpCmpGE:
 			recordRel(b, a, false)
 		}
-	}
-}
-
-func invertCmp(op goir.Op) goir.Op {
-	switch op {
-	case goir.OpCmpEQ:
-		return goir.OpCmpNE
-	case goir.OpCmpNE:
-		return goir.OpCmpEQ
-	case goir.OpCmpLT:
-		return goir.OpCmpGE
-	case goir.OpCmpLE:
-		return goir.OpCmpGT
-	case goir.OpCmpGT:
-		return goir.OpCmpLE
-	case goir.OpCmpGE:
-		return goir.OpCmpLT
-	default:
-		return op
 	}
 }

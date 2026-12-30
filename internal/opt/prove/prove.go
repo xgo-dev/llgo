@@ -117,6 +117,10 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 	}
 
 	ft := newFactsTable(fn)
+	var pv *proveVerifier
+	if goir.VerifyEnabled() {
+		pv = newProveVerifier(fn, dt, rpo, loops, ivFacts)
+	}
 	slc := newSliceLoadScope(fn, dt, loops, irred)
 	pls := newPureLoadScope(fn, !slc.enabled)
 	if pls.enabled {
@@ -264,6 +268,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 					s := slc.resolveSlice(pls.resolve(v.ArgID(0)))
 					idx := pls.resolve(v.ArgID(1))
 					if lenVal, ok := ft.sliceLenOf[s]; ok && ft.isInBounds(idx, lenVal) {
+						pv.check(ft, WitnessFlagInBounds, bid, vi, vid, idx, lenVal, ssa.NoValue)
 						if !v.HasFlag(goir.FlagInBounds) {
 							addFlags[vid] |= goir.FlagInBounds
 						}
@@ -275,6 +280,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 					s := slc.resolveSlice(pls.resolve(v.ArgID(0)))
 					idx := pls.resolve(v.ArgID(1))
 					if lenVal, ok := ft.sliceLenOf[s]; ok && ft.isInBounds(idx, lenVal) {
+						pv.check(ft, WitnessFlagInBounds, bid, vi, vid, idx, lenVal, ssa.NoValue)
 						if !v.HasFlag(goir.FlagInBounds) {
 							addFlags[vid] |= goir.FlagInBounds
 						}
@@ -552,6 +558,11 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 					ptr := v.ArgID(0)
 					resPtr := pls.resolve(ptr)
 					if ft.isNonNil(ptr) || ft.isNonNil(resPtr) {
+						nonNilArg := ptr
+						if !ft.isNonNil(ptr) {
+							nonNilArg = resPtr
+						}
+						pv.check(ft, WitnessNilCheck, bid, vi, vid, nonNilArg, ssa.NoValue, ssa.NoValue)
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant NilCheck %s on %s\n", fn.Sym(), vid, ptr)
@@ -570,6 +581,11 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 					idx, length := pls.resolve(v.ArgID(0)), pls.resolve(v.ArgID(1))
 					canonLen := ft.resolveCanon(length)
 					if ft.isInBounds(idx, length) || (canonLen != length && ft.isInBounds(idx, canonLen)) {
+						provedLen := length
+						if !ft.isInBounds(idx, length) {
+							provedLen = canonLen
+						}
+						pv.check(ft, WitnessBoundsCheck, bid, vi, vid, idx, provedLen, ssa.NoValue)
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant BoundsCheck %s (%s < %s)\n", fn.Sym(), vid, idx, length)
@@ -642,6 +658,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 				case 2:
 					high, limit := v.ArgID(0), v.ArgID(1)
 					if ft.isSliceInBounds(ssa.NoValue, high, limit) {
+						pv.check(ft, WitnessSliceBoundsCheck, bid, vi, vid, high, limit, ssa.NoValue)
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant SliceBoundsCheck %s (%s <= %s)\n", fn.Sym(), vid, high, limit)
@@ -657,6 +674,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 				case 3:
 					low, high, limit := v.ArgID(0), v.ArgID(1), v.ArgID(2)
 					if ft.isSliceInBounds(low, high, limit) {
+						pv.check(ft, WitnessSliceBoundsCheck, bid, vi, vid, low, high, limit)
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant SliceBoundsCheck %s (%s <= %s <= %s)\n", fn.Sym(), vid, low, high, limit)
@@ -703,6 +721,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 	}
 
 	dfs(fn.EntryBlock())
+	if pv != nil && pv.err != nil {
+		return pv.err
+	}
 
 	if len(eliminate) == 0 && len(addFlags) == 0 {
 		return nil
@@ -715,10 +736,10 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 			fb.Value(vid).AddFlags(flags)
 		}
 		pkg.ReplaceFunc(fb)
-		return nil
+		return pv.verifyPost(pkg, fn.Sym())
 	}
 
 	// Full RPO rebuild omitting eliminated checks and rewiring memory/data tokens cleanly.
 	rebuildFuncWithoutChecks(pkg, fn, dt, eliminate, replaceTupleData, addFlags)
-	return nil
+	return pv.verifyPost(pkg, fn.Sym())
 }
