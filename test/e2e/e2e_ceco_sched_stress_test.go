@@ -332,7 +332,7 @@ func makePipe() (*os.File, int) {
 }
 
 func foreignTimerCB() {
-	time.Sleep(25 * time.Millisecond)
+	time.Sleep(120 * time.Millisecond)
 	cbDone.Add(1)
 }
 
@@ -342,16 +342,36 @@ func spinForCB(target int32) {
 	}
 }
 
-func waitPollReady(wantWaiters int, wantExtTimers uint32) {
-	for i := 0; i < 2000; i++ {
+func waitPollReady(wantWaiters int, wantExtTimers uint32, target int32) bool {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
 		var owner, extPoll uint32
 		rtReadExtPollState(&owner, &extPoll)
 		if owner != 0 && rtPollWaiterCount() >= wantWaiters && rtReadExtTimerWaiterCount() >= wantExtTimers {
-			return
+			return true
+		}
+		if wantExtTimers > 0 && cbDone.Load() >= target {
+			return false
 		}
 		cSleepMs(1)
 	}
 	panic("timed out waiting for synchronized netpoll/foreign-timer preconditions")
+}
+
+func armForeignTimer(wantWaiters int) int32 {
+	for attempt := int32(1); attempt <= 8; attempt++ {
+		if startCB(0, VoidCB(foreignTimerCB)) != 0 {
+			panic("pthread_create failed")
+		}
+		if waitPollReady(wantWaiters, 1, attempt) {
+			cSleepMs(2)
+			if waitPollReady(wantWaiters, 1, attempt) && cbDone.Load() < attempt {
+				return attempt
+			}
+		}
+		joinCB(0)
+	}
+	panic("foreign timer repeatedly expired before handoff preconditions settled")
 }
 `
 		binFirstG := buildStress(t, "cecomixedfirstg", commonHead+`
@@ -377,20 +397,15 @@ func main() {
 		for stopBusy.Load() == 0 {
 		}
 	}()
-	waitPollReady(2, 0)
-	if startCB(0, VoidCB(foreignTimerCB)) != 0 {
-		panic("pthread_create failed")
-	}
-	waitPollReady(2, 1)
-	cSleepMs(2)
-	waitPollReady(2, 1)
+	waitPollReady(2, 0, 0)
+	target := armForeignTimer(2)
 	if _, err := syscall.Write(wWake, []byte("x")); err != nil {
 		panic(err)
 	}
 	for busyReady.Load() == 0 {
 		runtime.Gosched()
 	}
-	spinForCB(1)
+	spinForCB(target)
 	stopBusy.Store(1)
 	_, _ = syscall.Write(wOrd, []byte("y"))
 	joinCB(0)
@@ -408,13 +423,8 @@ func main() {
 		var buf [4]byte
 		_, _ = rOrd.Read(buf[:])
 	}()
-	waitPollReady(1, 0)
-	if startCB(0, VoidCB(foreignTimerCB)) != 0 {
-		panic("pthread_create failed")
-	}
-	waitPollReady(1, 1)
-	cSleepMs(2)
-	waitPollReady(1, 1)
+	waitPollReady(1, 0, 0)
+	target := armForeignTimer(1)
 	// Spawn a runnable G while rOrd keeps rtPollWaiterCount() == 1 and
 	// owner != 0, breaking worker M1 into rtNetpollReleaseOwner(true).
 	go func() {
@@ -425,7 +435,7 @@ func main() {
 	for busyReady.Load() == 0 {
 		runtime.Gosched()
 	}
-	spinForCB(1)
+	spinForCB(target)
 	stopBusy.Store(1)
 	_, _ = syscall.Write(wOrd, []byte("y"))
 	joinCB(0)
