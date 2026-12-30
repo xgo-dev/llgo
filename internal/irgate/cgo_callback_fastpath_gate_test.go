@@ -16,7 +16,7 @@ import (
 func TestCCallbackPureLeafO2IRAndASMGate(t *testing.T) {
 	t.Parallel()
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cbgate\n\ngo 1.24\n")
@@ -240,8 +240,8 @@ func extractObjdumpFunc(disasm, symSubstr string) string {
 //     previously registered non-leaf Go callback while m.cState == mCStateGo.
 func TestCCallbackWrongNonBlockingFailFast(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 
 	// Layer 1: direct callback parameter on //llgo:nonblocking fails at compile time.
 	directDir := t.TempDir()

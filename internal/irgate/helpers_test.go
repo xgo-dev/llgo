@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
@@ -16,7 +17,13 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-var e2eSharedCacheDir string
+var (
+	e2eSharedCacheDir string
+	sharedDrvOnce     sync.Once
+	sharedDrvInst     *dag.Driver
+	sharedDrvBE       *llvm.Backend
+	sharedDrvErr      error
+)
 
 func TestMain(m *testing.M) {
 	var tempCacheDir string
@@ -32,10 +39,59 @@ func TestMain(m *testing.M) {
 		e2eSharedCacheDir = dir
 	}
 	code := m.Run()
+	if sharedDrvInst != nil {
+		_ = sharedDrvInst.Close()
+	} else if sharedDrvBE != nil {
+		_ = sharedDrvBE.Close()
+	}
 	if tempCacheDir != "" {
 		_ = os.RemoveAll(tempCacheDir)
 	}
 	os.Exit(code)
+}
+
+// sharedTestDriver returns a process-wide dag.Driver backed by sharedE2ECache
+// so parallel E2E tests and subtests share L1/L2/plan caches, singleflight
+// deduplication, and one global worker pool without oversubscribing clang.
+// Callers must NOT call Close on the returned driver.
+func sharedTestDriver(t *testing.T) *dag.Driver {
+	t.Helper()
+	drv, _ := sharedTestDriverWithBackend(t)
+	return drv
+}
+
+func sharedTestDriverWithBackend(t *testing.T) (*dag.Driver, *llvm.Backend) {
+	t.Helper()
+	sharedDrvOnce.Do(func() {
+		be, err := llvm.New(llvm.Config{})
+		if err != nil {
+			sharedDrvErr = err
+			return
+		}
+		if be.ClangPath() == "" {
+			_ = be.Close()
+			return
+		}
+		drv, err := dag.NewDriver(dag.DriverConfig{
+			Backend:   be,
+			CacheDir:  e2eSharedCacheDir,
+			ClangPath: be.ClangPath(),
+		})
+		if err != nil {
+			_ = be.Close()
+			sharedDrvErr = err
+			return
+		}
+		sharedDrvBE = be
+		sharedDrvInst = drv
+	})
+	if sharedDrvErr != nil {
+		t.Fatalf("sharedTestDriver: %v", sharedDrvErr)
+	}
+	if sharedDrvInst == nil {
+		t.Skip("clang not found on PATH; skipping native E2E compile-link-run tests")
+	}
+	return sharedDrvInst, sharedDrvBE
 }
 
 func sharedE2ECache(t *testing.T) string {

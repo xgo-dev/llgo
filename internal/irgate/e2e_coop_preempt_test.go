@@ -15,8 +15,8 @@ import (
 // zero preemptCheck or sysmon references.
 func TestE2E_CoopPreemptZeroOverheadMinimalHello(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 
 	const src = `package main
 

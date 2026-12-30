@@ -18,7 +18,16 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-var fmvE2ESharedCacheDir string
+var (
+	fmvE2ESharedCacheDir string
+	fmvGoExpSIMDOnce     sync.Once
+	fmvGoExpSIMDOK       bool
+	fmvGoExpSIMDErr      string
+	fmvSharedDrvOnce     sync.Once
+	fmvSharedDrvInst     *dag.Driver
+	fmvSharedDrvBE       *llvm.Backend
+	fmvSharedDrvErr      error
+)
 
 func TestMain(m *testing.M) {
 	var tempCacheDir string
@@ -33,11 +42,67 @@ func TestMain(m *testing.M) {
 		tempCacheDir = dir
 		fmvE2ESharedCacheDir = dir
 	}
+	probeGoExperimentSIMD()
+	if fmvGoExpSIMDOK && os.Getenv("GOEXPERIMENT") == "" {
+		_ = os.Setenv("GOEXPERIMENT", "simd")
+	}
 	code := m.Run()
+	if fmvSharedDrvInst != nil {
+		_ = fmvSharedDrvInst.Close()
+	} else if fmvSharedDrvBE != nil {
+		_ = fmvSharedDrvBE.Close()
+	}
 	if tempCacheDir != "" {
 		_ = os.RemoveAll(tempCacheDir)
 	}
 	os.Exit(code)
+}
+
+func sharedFMVDriver(t *testing.T) (*dag.Driver, *llvm.Backend) {
+	t.Helper()
+	fmvSharedDrvOnce.Do(func() {
+		be, err := llvm.New(llvm.Config{})
+		if err != nil {
+			fmvSharedDrvErr = err
+			return
+		}
+		if be.ClangPath() == "" {
+			_ = be.Close()
+			return
+		}
+		drv, err := dag.NewDriver(dag.DriverConfig{
+			Backend:   be,
+			CacheDir:  fmvE2ESharedCacheDir,
+			ClangPath: be.ClangPath(),
+		})
+		if err != nil {
+			_ = be.Close()
+			fmvSharedDrvErr = err
+			return
+		}
+		fmvSharedDrvBE = be
+		fmvSharedDrvInst = drv
+	})
+	if fmvSharedDrvErr != nil {
+		t.Fatalf("sharedFMVDriver: %v", fmvSharedDrvErr)
+	}
+	if fmvSharedDrvInst == nil {
+		t.Skip("clang not found on PATH")
+	}
+	return fmvSharedDrvInst, fmvSharedDrvBE
+}
+
+func probeGoExperimentSIMD() {
+	fmvGoExpSIMDOnce.Do(func() {
+		cmd := exec.Command("go", "list", "simd/archsimd")
+		cmd.Env = append(os.Environ(), "GOEXPERIMENT=simd")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			fmvGoExpSIMDErr = fmt.Sprintf("host Go toolchain lacks GOEXPERIMENT=simd (%v): %s", err, out)
+			return
+		}
+		fmvGoExpSIMDOK = true
+	})
 }
 
 func sharedFMVE2ECache(t *testing.T) string {
@@ -90,10 +155,9 @@ func requireHostClangE2E(t *testing.T) *llvm.Backend {
 
 func requireGoExperimentSIMD(t *testing.T) {
 	t.Helper()
-	cmd := exec.Command("go", "list", "simd/archsimd")
-	cmd.Env = append(os.Environ(), "GOEXPERIMENT=simd")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Skipf("host Go toolchain lacks GOEXPERIMENT=simd (%v): %s", err, out)
+	probeGoExperimentSIMD()
+	if !fmvGoExpSIMDOK {
+		t.Skip(fmvGoExpSIMDErr)
 	}
 }
 
@@ -165,12 +229,12 @@ func clangCompileIR(t *testing.T, clangPath, triple, ir string, emitAsm bool) st
 // simd/archsimd workload with llgo (at both -O2 and -O0) and cross-checks every
 // output line byte-for-byte against the host Go compiler's output.
 func TestE2E_ArchSIMDNativeExecution(t *testing.T) {
+	t.Parallel()
 	if runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64" {
 		t.Skipf("simd/archsimd native test requires arm64 or amd64, got %s", runtime.GOARCH)
 	}
 	requireGoExperimentSIMD(t)
-	be := requireHostClangE2E(t)
-	t.Setenv("GOEXPERIMENT", "simd")
+	drv, _ := sharedFMVDriver(t)
 
 	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
 	if err != nil {
@@ -184,11 +248,7 @@ func TestE2E_ArchSIMDNativeExecution(t *testing.T) {
 	writeE2EFile(t, modDir, "extra_amd64.go", nativeArchSIMDAmd64ExtraSrc)
 
 	goEnv := append(os.Environ(), "GOEXPERIMENT=simd")
-	cacheDir := sharedFMVE2ECache(t)
 
-	// Run host Go reference concurrently while llgo warms LLGO_CACHE at -O2;
-	// keep llgo -O2 and -O0 sequential so -O0 reuses -O2's L1 cache without
-	// oversubscribing dag.Driver's internal worker pool under -race.
 	var refOut string
 	var refErr error
 	var refWG sync.WaitGroup
@@ -208,32 +268,29 @@ func TestE2E_ArchSIMDNativeExecution(t *testing.T) {
 	gotOuts := make([]string, len(cases))
 	gotErrs := make([]error, len(cases))
 	outDir := t.TempDir()
+	var buildWG sync.WaitGroup
 	for i, tc := range cases {
-		drv, err := dag.NewDriver(dag.DriverConfig{
-			Backend:   be,
-			CacheDir:  cacheDir,
-			ClangPath: be.ClangPath(),
-		})
-		if err != nil {
-			gotErrs[i] = fmt.Errorf("NewDriver: %w", err)
-			continue
-		}
-		binPath := filepath.Join(outDir, "archsimd_"+tc.name)
-		if runtime.GOOS == "windows" {
-			binPath += ".exe"
-		}
-		res, err := drv.Build(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: binPath,
-			Target:     spec,
-			OptLevel:   tc.opt,
-		}, ".")
-		if err != nil {
-			gotErrs[i] = fmt.Errorf("llgo Build(%s): %w", tc.name, err)
-			continue
-		}
-		gotOuts[i], gotErrs[i] = execE2ECmd(modDir, nil, res.OutputPath)
+		buildWG.Add(1)
+		go func(idx int, opt build.OptLevel, name string) {
+			defer buildWG.Done()
+			binPath := filepath.Join(outDir, "archsimd_"+name)
+			if runtime.GOOS == "windows" {
+				binPath += ".exe"
+			}
+			res, err := drv.Build(context.Background(), build.Config{
+				Dir:        modDir,
+				OutputPath: binPath,
+				Target:     spec,
+				OptLevel:   opt,
+			}, ".")
+			if err != nil {
+				gotErrs[idx] = fmt.Errorf("llgo Build(%s): %w", name, err)
+				return
+			}
+			gotOuts[idx], gotErrs[idx] = execE2ECmd(modDir, nil, res.OutputPath)
+		}(i, tc.opt, tc.name)
 	}
+	buildWG.Wait()
 	refWG.Wait()
 
 	if refErr != nil {
@@ -260,11 +317,10 @@ func TestE2E_ArchSIMDNativeExecution(t *testing.T) {
 // verifying pure-Go FMV IR emission, zero hoisting on baseline functions, COFF
 // object compilation, and real hardware vector instructions in clang assembly.
 func TestE2E_ArchSIMDCrossTargetFMVAndASM(t *testing.T) {
+	t.Parallel()
 	requireGoExperimentSIMD(t)
-	be := requireHostClangE2E(t)
-	t.Setenv("GOEXPERIMENT", "simd")
+	drv, be := sharedFMVDriver(t)
 
-	cacheDir := sharedFMVE2ECache(t)
 	emitMainIR := func(t *testing.T, goos, goarch, src string) string {
 		t.Helper()
 		spec, err := target.Resolve(goos, goarch, "")
@@ -274,14 +330,6 @@ func TestE2E_ArchSIMDCrossTargetFMVAndASM(t *testing.T) {
 		modDir := t.TempDir()
 		writeE2EFile(t, modDir, "go.mod", "module example.com/fmvxtarget\n\ngo 1.27\n")
 		writeE2EFile(t, modDir, "main.go", src)
-		drv, err := dag.NewDriver(dag.DriverConfig{
-			Backend:   be,
-			CacheDir:  cacheDir,
-			ClangPath: be.ClangPath(),
-		})
-		if err != nil {
-			t.Fatalf("NewDriver: %v", err)
-		}
 		artifacts, _, err := drv.InspectPackages(context.Background(), build.Config{
 			Dir:      modDir,
 			Target:   spec,
@@ -298,6 +346,7 @@ func TestE2E_ArchSIMDCrossTargetFMVAndASM(t *testing.T) {
 	}
 
 	t.Run("linux_amd64_fmv_and_asm", func(t *testing.T) {
+		t.Parallel()
 		mainIR := emitMainIR(t, "linux", "amd64", crossAmd64FMVSrc)
 		for _, want := range []string{
 			`"target-features"="+avx,+avx2"`,
@@ -358,6 +407,7 @@ func TestE2E_ArchSIMDCrossTargetFMVAndASM(t *testing.T) {
 	})
 
 	t.Run("windows_amd64_coff_obj", func(t *testing.T) {
+		t.Parallel()
 		mainIR := emitMainIR(t, "windows", "amd64", crossAmd64FMVSrc)
 		if !strings.Contains(mainIR, `target triple = "x86_64-pc-windows-msvc"`) {
 			t.Errorf("expected windows-msvc triple in IR")
@@ -372,6 +422,7 @@ func TestE2E_ArchSIMDCrossTargetFMVAndASM(t *testing.T) {
 	})
 
 	t.Run("linux_arm64_pmull_fmv", func(t *testing.T) {
+		t.Parallel()
 		mainIR := emitMainIR(t, "linux", "arm64", crossArm64FMVSrc)
 		baseIR := extractLLVMFunc(mainIR, "main.PmullKernel.__llgo_fmv_guard_base")
 		fastIR := extractLLVMFunc(mainIR, "main.PmullKernel.__llgo_fmv_guard_pmull")
@@ -394,6 +445,7 @@ func TestE2E_ArchSIMDCrossTargetFMVAndASM(t *testing.T) {
 	})
 
 	t.Run("darwin_arm64_pmull_inline", func(t *testing.T) {
+		t.Parallel()
 		mainIR := emitMainIR(t, "darwin", "arm64", crossArm64FMVSrc)
 		if strings.Contains(mainIR, "main.PmullKernel.__llgo_fmv_guard_") {
 			t.Errorf("darwin/arm64 should fold baseline PMULL inline without FMV clones")
@@ -410,9 +462,9 @@ func TestE2E_ArchSIMDCrossTargetFMVAndASM(t *testing.T) {
 // that archsimd.X86.* predicates load runtime internal/cpu.X86 flags rather
 // than folding to false.
 func TestE2E_X86RuntimeCPUFeatureInitIR(t *testing.T) {
+	t.Parallel()
 	requireGoExperimentSIMD(t)
-	be := requireHostClangE2E(t)
-	t.Setenv("GOEXPERIMENT", "simd")
+	drv, _ := sharedFMVDriver(t)
 
 	modDir := t.TempDir()
 	writeE2EFile(t, modDir, "go.mod", "module example.com/x86cpuinit\n\ngo 1.27\n")
@@ -429,20 +481,13 @@ func main() {
 }
 `)
 
-	cacheDir := sharedFMVE2ECache(t)
 	for _, goos := range []string{"linux", "windows", "darwin"} {
+		goos := goos
 		t.Run(goos+"_amd64", func(t *testing.T) {
+			t.Parallel()
 			spec, err := target.Resolve(goos, "amd64", "")
 			if err != nil {
 				t.Fatalf("target.Resolve(%s/amd64): %v", goos, err)
-			}
-			drv, err := dag.NewDriver(dag.DriverConfig{
-				Backend:   be,
-				CacheDir:  cacheDir,
-				ClangPath: be.ClangPath(),
-			})
-			if err != nil {
-				t.Fatalf("NewDriver: %v", err)
 			}
 			artifacts, _, err := drv.InspectPackages(context.Background(), build.Config{
 				Dir:      modDir,

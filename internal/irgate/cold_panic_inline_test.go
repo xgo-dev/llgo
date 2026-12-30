@@ -110,7 +110,7 @@ func main() {
 func TestE2E_ColdPanicInlineAndRuntimeHelpers(t *testing.T) {
 	t.Parallel()
 	_, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	drv := sharedTestDriver(t)
 
 	srcDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module example.com/coldpanicgate\n\ngo 1.24\n"), 0o644); err != nil {
@@ -134,7 +134,9 @@ func TestE2E_ColdPanicInlineAndRuntimeHelpers(t *testing.T) {
 	amd64HotForbidden := regexp.MustCompile(`(?i)^\s*(push[ql]?|sub[ql]?\s+\$[^,]+,\s*%rsp|call[q]?)\b`)
 
 	for _, tc := range targets {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			spec, err := target.Resolve(tc.goos, tc.goarch, "")
 			if err != nil {
 				t.Fatalf("target.Resolve(%s/%s): %v", tc.goos, tc.goarch, err)

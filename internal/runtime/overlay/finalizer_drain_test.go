@@ -15,9 +15,11 @@ import (
 //  2. Blocking (channel-parked) and CPU-bound finalizers never stall explicit
 //     runtime.GC() calls on either GOMAXPROCS=1 or GOMAXPROCS=4.
 func TestFinalizerDrainGOMAXPROCS1AndBlockingSafety(t *testing.T) {
+	t.Parallel()
 	llgoBin, cacheDir := getConcTestLLGO(t)
 
 	t.Run("FreshProcessDrainSingleProc", func(t *testing.T) {
+		t.Parallel()
 		const src = `package main
 
 import (
@@ -65,6 +67,7 @@ func main() {
 	})
 
 	t.Run("BlockingAndSlowFinalizerNoGCStall", func(t *testing.T) {
+		t.Parallel()
 		const src = `package main
 
 import (

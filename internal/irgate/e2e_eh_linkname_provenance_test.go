@@ -27,7 +27,7 @@ import (
 func TestE2E_EHLinknameProvenanceAndCoroOwner(t *testing.T) {
 	t.Parallel()
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/ehlinkprov\n\ngo 1.24\n")
@@ -693,6 +693,7 @@ func main() {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			outBin := filepath.Join(t.TempDir(), "eh_linkprov_"+tc.name)
 			if spec.IsWindows() {
 				outBin += ".exe"
