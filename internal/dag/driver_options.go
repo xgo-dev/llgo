@@ -138,6 +138,12 @@ func (t *pkgReleaseTracker) done(pkgPath string) {
 	releaseIfZero := func(p string) {
 		if c := t.remaining[p]; c != nil && c.Add(-1) == 0 {
 			if l2 := t.prep.l2ByPkg[p]; l2 != nil {
+				if t.prep.facts != nil && t.prep.facts.IsSharedStdPkg(p) {
+					if l2.exportSaved.Load() {
+						l2.releaseFullPkg()
+					}
+					return
+				}
 				l2.releasePkg()
 			}
 		}
@@ -162,7 +168,13 @@ func releaseAllL2Pkgs(prep *preparedBuild) {
 	if prep == nil {
 		return
 	}
-	for _, l2 := range prep.l2ByPkg {
+	for p, l2 := range prep.l2ByPkg {
+		if prep.facts != nil && prep.facts.IsSharedStdPkg(p) {
+			if l2.exportSaved.Load() {
+				l2.releaseFullPkg()
+			}
+			continue
+		}
 		l2.releasePkg()
 	}
 }

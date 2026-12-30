@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -180,7 +182,7 @@ func fileByteSize(path string, node *packages.GraphNode, overlay map[string][]by
 	return 0
 }
 
-// estimateSourceWorkBytes estimates Stage 1-2 work weight from actual Go and
+// estimateSourceWorkBytes estimates frontend work weight from actual Go and
 // Plan 9 assembly source sizes so heavy packages start earliest in LPT order.
 func estimateSourceWorkBytes(node *packages.GraphNode, overlay map[string][]byte) int64 {
 	if node == nil {
@@ -197,7 +199,7 @@ func estimateSourceWorkBytes(node *packages.GraphNode, overlay map[string][]byte
 }
 
 // estimatePkgCodegenWorkBytes computes an unclamped LPT priority weight for
-// Stage 4-7 midend+codegen combining GoIR size and Plan 9 assembly weight.
+// midend+codegen combining GoIR size and Plan 9 assembly weight.
 func estimatePkgCodegenWorkBytes(node *packages.GraphNode, l2 *l2Entry, overlay map[string][]byte) int64 {
 	var total int64
 	if l2 != nil {
@@ -257,12 +259,85 @@ func resolvePkgShardOpts(base lir.ShardOptions, pkgPath string, node *packages.G
 	return base
 }
 
+var (
+	hostMemOnce  sync.Once
+	hostMemBytes int64
+)
+
+func hostMemoryLimitBytes() int64 {
+	hostMemOnce.Do(func() {
+		hostMemBytes = detectHostMemoryLimitBytes()
+	})
+	return hostMemBytes
+}
+
+// parseLinuxMemoryLimits combines /proc/meminfo MemTotal with any finite
+// cgroup v2 or v1 memory ceiling so container limits are respected.
+func parseLinuxMemoryLimits(meminfo, cgroupV2, cgroupV1 string) int64 {
+	var total int64
+	for _, line := range strings.Split(meminfo, "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			if kib, err := strconv.ParseInt(fields[1], 10, 64); err == nil && kib > 0 {
+				total = kib << 10
+			}
+		}
+		break
+	}
+	clampLimit := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" || s == "max" {
+			return
+		}
+		val, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || val <= 0 || val >= (1<<60) {
+			return
+		}
+		if total <= 0 || val < total {
+			total = val
+		}
+	}
+	clampLimit(cgroupV2)
+	clampLimit(cgroupV1)
+	return total
+}
+
+// effectiveNativeCodegenMemLimit returns the OS RAM budget available for
+// native clang child processes. GOMEMLIMIT bounds the Go heap, whereas clang
+// subprocesses allocate OS RAM outside the Go runtime; on high-RAM multi-core
+// runners with GOMEMLIMIT=2GiB, native codegen must scale with host/cgroup RAM
+// instead of throttling to 1 core while genuinely tight containers stay safe.
+func effectiveNativeCodegenMemLimit() int64 {
+	return effectiveNativeCodegenMemLimitFor(debug.SetMemoryLimit(-1), hostMemoryLimitBytes())
+}
+
+func effectiveNativeCodegenMemLimitFor(goMemLimit, hostRAM int64) int64 {
+	if hostRAM <= 0 {
+		return goMemLimit
+	}
+	usable := (hostRAM * 3) / 4
+	var goReserve int64
+	if goMemLimit > 0 && goMemLimit < math.MaxInt64 {
+		goReserve = min(goMemLimit, hostRAM/2)
+	} else {
+		goReserve = min(hostRAM/4, 4<<30)
+	}
+	avail := usable - goReserve
+	if avail < 512<<20 {
+		avail = 512 << 20
+	}
+	return avail
+}
+
 func maybeReclaimBoundedShardMemory(weight int64) {
 	if weight < heavyShardWeightThreshold {
 		return
 	}
-	memLimit := debug.SetMemoryLimit(-1)
-	if memLimit <= 0 || memLimit == math.MaxInt64 {
+	memLimit := effectiveNativeCodegenMemLimit()
+	if memLimit <= 0 || memLimit == math.MaxInt64 || memLimit > giantShardLowMemLimit {
 		return
 	}
 	runtime.GC()
@@ -280,21 +355,17 @@ func maxWeightedTaskWeight(tasks []weightedCodegenTask) int64 {
 }
 
 func boundedHeavyParallelCap(memLimit int64) int {
-	capLimit := heavyShardMaxParallel
-	if memLimit > 0 && memLimit < math.MaxInt64 {
-		switch {
-		case memLimit <= giantShardTightMemLimit:
-			return 1
-		case memLimit <= giantShardLowMemLimit:
-			return min(capLimit, giantShardLowMemCap)
-		default:
-			byLimit := max(int(memLimit/heavyShardNativeEstBytes), 1)
-			if byLimit < capLimit {
-				capLimit = byLimit
-			}
-		}
+	if memLimit <= 0 || memLimit == math.MaxInt64 {
+		return heavyShardMaxParallel
 	}
-	return capLimit
+	switch {
+	case memLimit <= giantShardTightMemLimit:
+		return 1
+	case memLimit <= giantShardLowMemLimit:
+		return min(heavyShardMaxParallel, giantShardLowMemCap)
+	default:
+		return max(int(memLimit/heavyShardNativeEstBytes), 1)
+	}
 }
 
 func entrySourceBytes(node *packages.GraphNode, overlay map[string][]byte) int64 {
@@ -381,11 +452,11 @@ func maybeReclaimGiantPkgMemory(estBytes int64) {
 
 // codegenShardSlots returns the number of global codegenSem slots reserved by
 // a single shard compile of the given weight. Normal shards take 1 slot; giant
-// heavyweight shards reserve proportionally more slots based on GOMEMLIMIT so
-// concurrent native clang processes stay within the memory budget without any
-// serial barrier or forced runtime.GC() stall.
+// heavyweight shards reserve proportionally more slots based on available
+// native OS memory so concurrent clang processes stay within RAM limits
+// without throttling high-RAM multi-core runners.
 func codegenShardSlots(workerCap int, weight int64) int {
-	return codegenShardSlotsForLimit(workerCap, weight, debug.SetMemoryLimit(-1))
+	return codegenShardSlotsForLimit(workerCap, weight, effectiveNativeCodegenMemLimit())
 }
 
 func codegenShardSlotsForLimit(workerCap int, weight, memLimit int64) int {
@@ -393,23 +464,25 @@ func codegenShardSlotsForLimit(workerCap int, weight, memLimit int64) int {
 	if weight < heavyShardWeightThreshold*2 || workerCap <= 1 {
 		return 1
 	}
+	heavyCap := boundedHeavyParallelCap(memLimit)
 	if weight < giantShardWeightThreshold {
-		// Moderately large shards (128K..256K weight) take 2 slots on wide
-		// machines so normal large packages keep high parallelism while
-		// gently bounding peak native clang memory.
+		// On high-RAM machines that comfortably fit all workerCap heavy shards,
+		// avoid reserving extra slots; otherwise gently cap peak clang RSS.
+		if memLimit > 0 && memLimit < math.MaxInt64 && heavyCap >= workerCap {
+			return 1
+		}
 		return min(2, workerCap)
 	}
-	heavyCap := boundedHeavyParallelCap(memLimit)
 	slots := (workerCap + heavyCap - 1) / heavyCap
 	return max(1, min(slots, workerCap))
 }
 
 // codegenTaskParallelCap bounds intra-package shard parallelism for giant
 // heavyweight shards so concurrent native clang subprocesses stay below the
-// process memory limit, while keeping full workerCap parallelism on normal
-// packages.
+// available OS memory budget, while keeping full workerCap parallelism on
+// normal packages and high-RAM machines.
 func codegenTaskParallelCap(workerCap int, tasks []weightedCodegenTask) int {
-	return codegenTaskParallelCapForLimit(workerCap, tasks, debug.SetMemoryLimit(-1))
+	return codegenTaskParallelCapForLimit(workerCap, tasks, effectiveNativeCodegenMemLimit())
 }
 
 func codegenTaskParallelCapForLimit(workerCap int, tasks []weightedCodegenTask, memLimit int64) int {

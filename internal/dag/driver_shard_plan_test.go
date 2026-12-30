@@ -133,7 +133,7 @@ func runLazyPlanPipeline(
 		tasks = append(tasks, weightedCodegenTask{weight: weight, run: fn})
 	}
 	sem := newPrioritySem(4)
-	drv.appendLazyShardCodegenTasks(pl, dc, sem, beOpts, 100, &counters, nil, addTask)
+	drv.appendLazyShardCodegenTasks(pl, dc, sem, beOpts, nil, &counters, nil, addTask)
 	if len(tasks) > 0 {
 		if err := runBoundedTasks(context.Background(), 4, sortWeightedTasks(tasks)); err != nil {
 			t.Fatalf("runBoundedTasks(%s): %v", l2Tag, err)
@@ -317,7 +317,7 @@ func TestLazyShardPlanDriverErrorsAndFullCompileReachable(t *testing.T) {
 				t.Fatalf("planPackageShards: %v", err)
 			}
 			var tasks []weightedCodegenTask
-			drvFail.appendLazyShardCodegenTasks(pl, drvFail.diskCache, newPrioritySem(2), beOpts, 1, &counters, nil, func(w int64, fn func(context.Context) error) {
+			drvFail.appendLazyShardCodegenTasks(pl, drvFail.diskCache, newPrioritySem(2), beOpts, nil, &counters, nil, func(w int64, fn func(context.Context) error) {
 				tasks = append(tasks, weightedCodegenTask{weight: w, run: fn})
 			})
 			if len(tasks) == 0 {

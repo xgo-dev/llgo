@@ -37,8 +37,8 @@ func machoSymAddr(t *testing.T, binPath, name string) (uint64, bool) {
 // -O0 or -O2 with -pclntab=none (both unstripped and stripped -s -w).
 func TestE2E_CoroIterPullCallersOrderFile(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/coroorder\n\ngo 1.24\n")
@@ -167,6 +167,7 @@ func main() {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ldFlags := []string{"-extldflags", "-Wl,-sectorder,__TEXT,__text," + orderFile}
 			if tc.strip {
 				ldFlags = append([]string{"-s", "-w"}, ldFlags...)

@@ -319,6 +319,15 @@ func (p *ProgramFacts) UsesDynamicIfaceMethod() bool {
 	return p != nil && (p.caps.UsesDynamicIfaceMethod || p.caps.PluginHostOpenWorld)
 }
 
+// UsesDynamicIfaceMethodForPkg reports whether pkgPath must emit dynamic
+// itab closure-context propagation before interface calls. Shared stdlib
+// packages (KeepAllSafeStd) conservatively return true so a single compiled
+// object can be shared across both closed-world test binaries and test
+// binaries that register dynamic interface methods (e.g. reflect.MakeFunc).
+func (p *ProgramFacts) UsesDynamicIfaceMethodForPkg(pkgPath string) bool {
+	return p != nil && (p.UsesDynamicIfaceMethod() || p.IsSharedStdPkg(pkgPath))
+}
+
 // CanRejectInterfaceType reports whether a concrete non-interface type with
 // canonical key typeKey is provably absent from the program's closed interface
 // domain (so comma-ok x.(T) assertions always evaluate to (zero, false)).

@@ -14,7 +14,6 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -455,11 +454,8 @@ func llvmFuncBodyInstructions(fullFunc string) string {
 //     rtSchedStatsSnapshot without allocations or locks.
 //  3. Baremetal single-core targets compile cleanly in both modes.
 func TestOverlayBuildTagsSchedStatsZeroOverheadGate(t *testing.T) {
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	defer be.Close()
+	t.Parallel()
+	be := getSharedLLVMBackend(t)
 
 	for _, tc := range []struct {
 		goos, goarch string
@@ -469,162 +465,43 @@ func TestOverlayBuildTagsSchedStatsZeroOverheadGate(t *testing.T) {
 		{"darwin", "arm64", "arm64-apple-macosx", asmArchARM64},
 		{"linux", "amd64", "x86_64-unknown-linux-gnu", asmArchAMD64},
 	} {
+		tc := tc
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
 
 			// 1. Default unmodified runtime overlay must have zero rtSchedStats globals or references.
-			defaultCGU := compileRuntimeOverlayCGU(t, spec)
-			for _, g := range defaultCGU.Globals {
-				if strings.Contains(g.Sym, "rtSchedStats") {
-					t.Errorf("[%s] default CGU unexpectedly defines global %s", tc.triple, g.Sym)
+			t.Run("default", func(t *testing.T) {
+				t.Parallel()
+				defaultCGU := compileRuntimeOverlayCGU(t, spec)
+				for _, g := range defaultCGU.Globals {
+					if strings.Contains(g.Sym, "rtSchedStats") {
+						t.Errorf("[%s] default CGU unexpectedly defines global %s", tc.triple, g.Sym)
+					}
 				}
-			}
-			for _, fn := range defaultCGU.Funcs {
-				if fn == nil {
-					continue
-				}
-				for bi := range fn.NumBlocks() {
-					blk := fn.BlockAt(bi)
-					for vi := range blk.NumValues() {
-						if sym := blk.Value(vi).AuxSym; sym == "runtime.rtSchedStats" || strings.HasPrefix(sym, "runtime.rtSchedStat") {
-							t.Errorf("[%s] default CGU func %s unexpectedly references %s", tc.triple, fn.Spec.Sym, sym)
+				for _, fn := range defaultCGU.Funcs {
+					if fn == nil {
+						continue
+					}
+					for bi := range fn.NumBlocks() {
+						blk := fn.BlockAt(bi)
+						for vi := range blk.NumValues() {
+							if sym := blk.Value(vi).AuxSym; sym == "runtime.rtSchedStats" || strings.HasPrefix(sym, "runtime.rtSchedStat") {
+								t.Errorf("[%s] default CGU func %s unexpectedly references %s", tc.triple, fn.Spec.Sym, sym)
+							}
 						}
 					}
 				}
-			}
-			defaultOut, cerr := be.CompileCGU(defaultCGU, backend.Options{
-				Target: spec, OptLevel: backend.OptO2, EmitIR: true,
-			})
-			if cerr != nil {
-				t.Fatalf("CompileCGU(default %s): %v", tc.triple, cerr)
-			}
-			for _, e := range auditDefaultBuildNoSchedStatsIR(defaultOut.IR) {
-				t.Errorf("[%s] %s", tc.triple, e)
-			}
-
-			// 2. Default build WITH probe calling rtSchedStatsEnabled() and no-op helpers:
-			// LLVM -O2 must eliminate all calls and emit zero rtSchedStats globals/refs.
-			defaultProbeCGU := compileRuntimeOverlayWithTags(t, spec, gc.ProfilePrecise, coro.ModeStackless, nil, schedStatsGateProbeSrc)
-			for _, g := range defaultProbeCGU.Globals {
-				if strings.Contains(g.Sym, "rtSchedStats") {
-					t.Errorf("[%s] default probe CGU unexpectedly defines global %s", tc.triple, g.Sym)
+				defaultOut, cerr := be.CompileCGU(defaultCGU, backend.Options{Target: spec, OptLevel: backend.OptO2, EmitIR: true})
+				if cerr != nil {
+					t.Fatalf("CompileCGU(default %s): %v", tc.triple, cerr)
 				}
-			}
-			defaultProbeOut, cerr := be.CompileCGU(defaultProbeCGU, backend.Options{
-				Target: spec, OptLevel: backend.OptO2, EmitIR: true,
-			})
-			if cerr != nil {
-				t.Fatalf("CompileCGU(default probe %s): %v", tc.triple, cerr)
-			}
-			for _, e := range auditDefaultBuildNoSchedStatsIR(defaultProbeOut.IR) {
-				t.Errorf("[%s] default probe %s", tc.triple, e)
-			}
-			probeFull := extractLLVMFuncBody(defaultProbeOut.IR, `@"runtime.rtSchedStatsGateProbe"`)
-			if probeFull == "" {
-				t.Fatalf("[%s] missing runtime.rtSchedStatsGateProbe in default probe IR", tc.triple)
-			}
-			probeInsts := llvmFuncBodyInstructions(probeFull)
-			if strings.Contains(probeInsts, "call ") || strings.Contains(probeInsts, "atomicrmw") || strings.Contains(probeInsts, "rtSchedStat") {
-				t.Errorf("[%s] default -O2 probe did not eliminate sched stats hooks:\n%s", tc.triple, probeFull)
-			}
-
-			// 3. Enabled -tags=llgo_sched_stats build: verify global, atomic increments, and lock-free snapshot.
-			enabledCGU := compileRuntimeOverlayWithTags(t, spec, gc.ProfilePrecise, coro.ModeStackless, []string{"llgo_sched_stats"}, schedStatsGateProbeSrc)
-			hasGlobal := false
-			for _, g := range enabledCGU.Globals {
-				if g.Sym == "runtime.rtSchedStats" {
-					hasGlobal = true
-					break
+				for _, e := range auditDefaultBuildNoSchedStatsIR(defaultOut.IR) {
+					t.Errorf("[%s] %s", tc.triple, e)
 				}
-			}
-			if !hasGlobal {
-				t.Fatalf("[%s] llgo_sched_stats CGU missing runtime.rtSchedStats global", tc.triple)
-			}
-			snapFn := enabledCGU.Func("runtime.rtSchedStatsSnapshot")
-			if snapFn == nil {
-				t.Fatalf("[%s] llgo_sched_stats CGU missing runtime.rtSchedStatsSnapshot", tc.triple)
-			}
-			atomicLoads := 0
-			for bi := range snapFn.NumBlocks() {
-				blk := snapFn.BlockAt(bi)
-				for vi := range blk.NumValues() {
-					v := blk.Value(vi)
-					switch v.Op {
-					case lir.OpAtomicLoad:
-						atomicLoads++
-					case lir.OpAtomicRMW, lir.OpAtomicCmpXchg:
-						t.Errorf("[%s] rtSchedStatsSnapshot emitted unexpected RMW/CAS %v", tc.triple, v.Op)
-					case lir.OpCall:
-						t.Errorf("[%s] rtSchedStatsSnapshot emitted unexpected call to %s", tc.triple, v.AuxSym)
-					}
+				if !be.SupportsIR21Clang() {
+					return
 				}
-			}
-			if atomicLoads < 6 {
-				t.Errorf("[%s] rtSchedStatsSnapshot has %d atomic loads, want >= 6", tc.triple, atomicLoads)
-			}
-			readFn := enabledCGU.Func("runtime.rtReadSchedStats")
-			if readFn == nil {
-				t.Fatalf("[%s] llgo_sched_stats CGU missing runtime.rtReadSchedStats", tc.triple)
-			}
-			readLoads := 0
-			for bi := range readFn.NumBlocks() {
-				blk := readFn.BlockAt(bi)
-				for vi := range blk.NumValues() {
-					v := blk.Value(vi)
-					switch v.Op {
-					case lir.OpAtomicLoad:
-						readLoads++
-					case lir.OpAtomicRMW, lir.OpAtomicCmpXchg:
-						t.Errorf("[%s] rtReadSchedStats emitted unexpected RMW/CAS %v", tc.triple, v.Op)
-					case lir.OpCall:
-						t.Errorf("[%s] rtReadSchedStats emitted unexpected call to %s", tc.triple, v.AuxSym)
-					}
-				}
-			}
-			if readLoads < 6 {
-				t.Errorf("[%s] rtReadSchedStats has %d atomic loads, want >= 6", tc.triple, readLoads)
-			}
-			for _, hookSym := range []string{
-				"runtime.rtCommitParkedG",
-				"runtime.rtPreemptArmM",
-				"runtime.rtWakeP",
-				"runtime.rtWakePN",
-				"runtime.rtNetpollBreak",
-			} {
-				hfn := enabledCGU.Func(hookSym)
-				if hfn == nil {
-					t.Fatalf("[%s] llgo_sched_stats CGU missing hooked func %s", tc.triple, hookSym)
-				}
-				sawHook := false
-				for bi := range hfn.NumBlocks() {
-					blk := hfn.BlockAt(bi)
-					for vi := range blk.NumValues() {
-						sym := blk.Value(vi).AuxSym
-						if sym == "runtime.rtSchedStats" || strings.HasPrefix(sym, "runtime.rtSchedStatInc") {
-							sawHook = true
-						}
-					}
-				}
-				if !sawHook {
-					t.Errorf("[%s] llgo_sched_stats %s missing rtSchedStats counter update", tc.triple, hookSym)
-				}
-			}
-			enabledOut, cerr := be.CompileCGU(enabledCGU, backend.Options{
-				Target: spec, OptLevel: backend.OptO2, EmitIR: true,
-			})
-			if cerr != nil {
-				t.Fatalf("CompileCGU(llgo_sched_stats %s): %v", tc.triple, cerr)
-			}
-			if !strings.Contains(enabledOut.IR, `@"runtime.rtSchedStats"`) {
-				t.Errorf("[%s] llgo_sched_stats -O2 IR missing @\"runtime.rtSchedStats\"", tc.triple)
-			}
-			enabledProbeBody := llvmFuncBodyInstructions(extractLLVMFuncBody(enabledOut.IR, `@"runtime.rtSchedStatsGateProbe"`))
-			if !strings.Contains(enabledProbeBody, "atomicrmw add") || !strings.Contains(enabledProbeBody, `@"runtime.rtSchedStats"`) {
-				t.Errorf("[%s] llgo_sched_stats -O2 probe missing atomicrmw against runtime.rtSchedStats:\n%s", tc.triple, enabledProbeBody)
-			}
-
-			// 4. Optional -O2 ASM verification when LLVM >= 21 clang is present.
-			if be.SupportsIR21Clang() {
 				ctx, cancel := clangAsmTimeoutContext(t)
 				defer cancel()
 				asm, asmErr, err := be.CompileIRToAsm(ctx, defaultOut.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
@@ -659,9 +536,43 @@ func TestOverlayBuildTagsSchedStatsZeroOverheadGate(t *testing.T) {
 						t.Errorf("[%s] default -O2 ASM unexpectedly defines counter global: %s", tc.triple, trimmed)
 					}
 				}
+			})
 
+			// 2. Default build WITH probe calling rtSchedStatsEnabled() and no-op helpers:
+			// LLVM -O2 must eliminate all calls and emit zero rtSchedStats globals/refs.
+			t.Run("default_probe", func(t *testing.T) {
+				t.Parallel()
+				defaultProbeCGU := compileRuntimeOverlayWithTags(t, spec, gc.ProfilePrecise, coro.ModeStackless, nil, schedStatsGateProbeSrc)
+				for _, g := range defaultProbeCGU.Globals {
+					if strings.Contains(g.Sym, "rtSchedStats") {
+						t.Errorf("[%s] default probe CGU unexpectedly defines global %s", tc.triple, g.Sym)
+					}
+				}
+				defaultProbeOut, cerr := be.CompileCGU(defaultProbeCGU, backend.Options{Target: spec, OptLevel: backend.OptO2, EmitIR: true})
+				if cerr != nil {
+					t.Fatalf("CompileCGU(default probe %s): %v", tc.triple, cerr)
+				}
+				for _, e := range auditDefaultBuildNoSchedStatsIR(defaultProbeOut.IR) {
+					t.Errorf("[%s] default probe %s", tc.triple, e)
+				}
+				probeFull := extractLLVMFuncBody(defaultProbeOut.IR, `@"runtime.rtSchedStatsGateProbe"`)
+				if probeFull == "" {
+					t.Fatalf("[%s] missing runtime.rtSchedStatsGateProbe in default probe IR", tc.triple)
+				}
+				probeInsts := llvmFuncBodyInstructions(probeFull)
+				if strings.Contains(probeInsts, "call ") || strings.Contains(probeInsts, "atomicrmw") || strings.Contains(probeInsts, "rtSchedStat") {
+					t.Errorf("[%s] default -O2 probe did not eliminate sched stats hooks:\n%s", tc.triple, probeFull)
+				}
+				if !be.SupportsIR21Clang() {
+					return
+				}
+				ctx, cancel := clangAsmTimeoutContext(t)
+				defer cancel()
 				probeAsm, asmErr, err := be.CompileIRToAsm(ctx, defaultProbeOut.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
 				if err != nil {
+					if strings.Contains(asmErr, "unable to create target") || strings.Contains(asmErr, "unknown target") {
+						t.Skipf("clang lacks cross-target %s: %s", tc.triple, strings.TrimSpace(asmErr))
+					}
 					t.Fatalf("clang -O2 -S (probe %s) failed: %v\n%s", tc.triple, err, asmErr)
 				}
 				probeIdx := newAsmIndex(probeAsm, tc.arch)
@@ -687,9 +598,92 @@ func TestOverlayBuildTagsSchedStatsZeroOverheadGate(t *testing.T) {
 				if totalInsts > 4 {
 					t.Errorf("[%s] default -O2 rtSchedStatsGateProbe has %d instructions, want <= 4 (empty frame+ret)", tc.triple, totalInsts)
 				}
+			})
 
+			// 3. Enabled -tags=llgo_sched_stats build: verify global, atomic increments, and lock-free snapshot.
+			t.Run("enabled", func(t *testing.T) {
+				t.Parallel()
+				enabledCGU := compileRuntimeOverlayWithTags(t, spec, gc.ProfilePrecise, coro.ModeStackless, []string{"llgo_sched_stats"}, schedStatsGateProbeSrc)
+				hasGlobal := false
+				for _, g := range enabledCGU.Globals {
+					if g.Sym == "runtime.rtSchedStats" {
+						hasGlobal = true
+						break
+					}
+				}
+				if !hasGlobal {
+					t.Fatalf("[%s] llgo_sched_stats CGU missing runtime.rtSchedStats global", tc.triple)
+				}
+				for _, readSym := range []string{"runtime.rtSchedStatsSnapshot", "runtime.rtReadSchedStats"} {
+					rfn := enabledCGU.Func(readSym)
+					if rfn == nil {
+						t.Fatalf("[%s] llgo_sched_stats CGU missing %s", tc.triple, readSym)
+					}
+					loads := 0
+					for bi := range rfn.NumBlocks() {
+						blk := rfn.BlockAt(bi)
+						for vi := range blk.NumValues() {
+							v := blk.Value(vi)
+							switch v.Op {
+							case lir.OpAtomicLoad:
+								loads++
+							case lir.OpAtomicRMW, lir.OpAtomicCmpXchg:
+								t.Errorf("[%s] %s emitted unexpected RMW/CAS %v", tc.triple, readSym, v.Op)
+							case lir.OpCall:
+								t.Errorf("[%s] %s emitted unexpected call to %s", tc.triple, readSym, v.AuxSym)
+							}
+						}
+					}
+					if loads < 6 {
+						t.Errorf("[%s] %s has %d atomic loads, want >= 6", tc.triple, readSym, loads)
+					}
+				}
+				for _, hookSym := range []string{
+					"runtime.rtCommitParkedG",
+					"runtime.rtPreemptArmM",
+					"runtime.rtWakeP",
+					"runtime.rtWakePN",
+					"runtime.rtNetpollBreak",
+				} {
+					hfn := enabledCGU.Func(hookSym)
+					if hfn == nil {
+						t.Fatalf("[%s] llgo_sched_stats CGU missing hooked func %s", tc.triple, hookSym)
+					}
+					sawHook := false
+					for bi := range hfn.NumBlocks() {
+						blk := hfn.BlockAt(bi)
+						for vi := range blk.NumValues() {
+							sym := blk.Value(vi).AuxSym
+							if sym == "runtime.rtSchedStats" || strings.HasPrefix(sym, "runtime.rtSchedStatInc") {
+								sawHook = true
+							}
+						}
+					}
+					if !sawHook {
+						t.Errorf("[%s] llgo_sched_stats %s missing rtSchedStats counter update", tc.triple, hookSym)
+					}
+				}
+				enabledOut, cerr := be.CompileCGU(enabledCGU, backend.Options{Target: spec, OptLevel: backend.OptO2, EmitIR: true})
+				if cerr != nil {
+					t.Fatalf("CompileCGU(llgo_sched_stats %s): %v", tc.triple, cerr)
+				}
+				if !strings.Contains(enabledOut.IR, `@"runtime.rtSchedStats"`) {
+					t.Errorf("[%s] llgo_sched_stats -O2 IR missing @\"runtime.rtSchedStats\"", tc.triple)
+				}
+				enabledProbeBody := llvmFuncBodyInstructions(extractLLVMFuncBody(enabledOut.IR, `@"runtime.rtSchedStatsGateProbe"`))
+				if !strings.Contains(enabledProbeBody, "atomicrmw add") || !strings.Contains(enabledProbeBody, `@"runtime.rtSchedStats"`) {
+					t.Errorf("[%s] llgo_sched_stats -O2 probe missing atomicrmw against runtime.rtSchedStats:\n%s", tc.triple, enabledProbeBody)
+				}
+				if !be.SupportsIR21Clang() {
+					return
+				}
+				ctx, cancel := clangAsmTimeoutContext(t)
+				defer cancel()
 				enabledAsm, asmErr, err := be.CompileIRToAsm(ctx, enabledOut.IR, backend.Options{Target: spec, OptLevel: backend.OptO2})
 				if err != nil {
+					if strings.Contains(asmErr, "unable to create target") || strings.Contains(asmErr, "unknown target") {
+						t.Skipf("clang lacks cross-target %s: %s", tc.triple, strings.TrimSpace(asmErr))
+					}
 					t.Fatalf("clang -O2 -S (enabled %s) failed: %v\n%s", tc.triple, err, asmErr)
 				}
 				enabledIdx := newAsmIndex(enabledAsm, tc.arch)
@@ -713,11 +707,12 @@ func TestOverlayBuildTagsSchedStatsZeroOverheadGate(t *testing.T) {
 					t.Errorf("[%s] llgo_sched_stats -O2 rtSchedStatsGateProbe: sawCounterRef=%v atomics=%d, want true and >= 3",
 						tc.triple, sawCounterRef, enabledAtoms)
 				}
-			}
+			})
 		})
 	}
 
 	t.Run("baremetal_arm_both_modes", func(t *testing.T) {
+		t.Parallel()
 		bmSpec := &target.Spec{GOOS: "none", GOARCH: "arm", Triple: "thumbv7em-none-eabi", GC: "nogc", Scheduler: "none"}
 		_ = compileRuntimeOverlayWithTags(t, bmSpec, gc.ProfileNoGC, coro.ModeNone, nil, schedStatsGateProbeSrc)
 		_ = compileRuntimeOverlayWithTags(t, bmSpec, gc.ProfileNoGC, coro.ModeNone, []string{"llgo_sched_stats"}, schedStatsGateProbeSrc)

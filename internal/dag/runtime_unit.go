@@ -202,11 +202,12 @@ func (d *Driver) startRuntimeUnitAsync(
 	rtCh := make(chan synthRuntimeResult, 1)
 	go func() {
 		rtStart := time.Now()
-		refs, hasInit, rerr := d.getOrBuildRuntimeUnit(
+		refs, hasInit, rerr := d.getOrBuildRuntimeUnitWithTrace(
 			ctx, diskCache, prepared.spec, prepared.goTC, cfg, gcProf, coroMode,
-			baseCodegenCfg, backendOpts, maxWorkers, codegenSem,
+			baseCodegenCfg, backendOpts, maxWorkers, codegenSem, trace,
 		)
-		trace.recordSpan("runtime_unit", "stage7", 900, rtStart, time.Now(), map[string]any{"shards": len(refs)})
+		rtRef := trace.recordSpan("runtime_unit", "stage7", 0, rtStart, time.Now(), map[string]any{"shards": len(refs)})
+		prepared.traceState.recordRuntimeUnit(rtRef)
 		rtCh <- synthRuntimeResult{refs: refs, hasInit: hasInit, err: rerr}
 	}()
 	return rtCh
@@ -230,6 +231,23 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	backendOpts backend.Options,
 	maxWorkers int,
 	codegenSem *prioritySem,
+) ([]ArtifactRef, bool, error) {
+	return d.getOrBuildRuntimeUnitWithTrace(ctx, diskCache, spec, goTC, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, maxWorkers, codegenSem, nil)
+}
+
+func (d *Driver) getOrBuildRuntimeUnitWithTrace(
+	ctx context.Context,
+	diskCache *DiskCache,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	cfg build.Config,
+	gcProf gc.Profile,
+	coroMode coro.Mode,
+	baseCodegenCfg [32]byte,
+	backendOpts backend.Options,
+	maxWorkers int,
+	codegenSem *prioritySem,
+	trace *traceRecorder,
 ) ([]ArtifactRef, bool, error) {
 	rtGC, err := resolveRuntimeUnitGCFlags(cfg, goTC)
 	if err != nil {
@@ -331,12 +349,15 @@ func (d *Driver) getOrBuildRuntimeUnit(
 						return ref, nil
 					}
 					if codegenSem != nil {
-						release, aerr := codegenSem.Acquire(tCtx, taskWeight)
+						release, aerr := codegenSem.Acquire(tCtx, packCPUPriority(cpuPrioHeavyCodegen, 0, taskWeight))
 						if aerr != nil {
 							return ArtifactRef{}, aerr
 						}
 						defer release()
 					}
+					cgLane := trace.acquireLane()
+					defer trace.releaseLane(cgLane)
+					llvmStart := time.Now()
 					compiled, cerr := d.backend.CompileCGU(shardCGU, rtOpts)
 					if cerr != nil {
 						return ArtifactRef{}, fmt.Errorf("dag: stage 7 compile pure-Go runtime shard %s: %w", shardCGU.ID, cerr)
@@ -345,6 +366,7 @@ func (d *Driver) getOrBuildRuntimeUnit(
 					if perr != nil {
 						return ArtifactRef{}, fmt.Errorf("dag: pure-Go runtime shard %s artifact: %w", shardCGU.ID, perr)
 					}
+					trace.recordSpan("llvm:"+shardCGU.ID, "stage7", cgLane, llvmStart, time.Now(), map[string]any{"pkg": "runtime", "shard": shardCGU.ID, "bytes": len(payload)})
 					return putCachedObjectRef(diskCache, sk, payload, compiled.PCLN, needPCLN)
 				})
 				if err != nil {
@@ -612,10 +634,23 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		prunedL2 = newL2EntryFromDisk("runtime", srcDigest, prunedL2Key, diskL2)
 		d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
 	} else {
+		var releaseCPU func()
+		if pool := buildWorkerPoolFrom(ctx); pool != nil && pool.cpuSem != nil {
+			var aerr error
+			releaseCPU, aerr = pool.cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFront, 0, estimateSourceWorkBytes(&rtNode, prunedOverlay)))
+			if aerr != nil {
+				return aerr
+			}
+		}
+		lane := trace.acquireLane()
 		_, builtL2, _, _, cerr := d.compileStage12Package(
 			ctx, cfg, spec, prep.goTC, diskCache, prep.diskWriter, prunedOverlay, prunedDigest,
-			&rtNode, "runtime", srcDigest, prunedL2Key, prep.depExportsFor("runtime"), nil, trace, 2,
+			&rtNode, "runtime", srcDigest, prunedL2Key, prep.depExportsFor("runtime"), nil, trace, lane,
 		)
+		trace.releaseLane(lane)
+		if releaseCPU != nil {
+			releaseCPU()
+		}
 		if cerr != nil {
 			return cerr
 		}

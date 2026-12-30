@@ -110,6 +110,7 @@ type preparedBuild struct {
 	diskWriter         *asyncDiskWriter
 	gcDepIdxOnce       sync.Once
 	gcDepIdx           *gcFlagsDepIndex
+	traceState         *buildTraceState
 }
 
 func (p *preparedBuild) depExportsFor(pkgPath string) map[string][]byte {
@@ -133,6 +134,10 @@ func (d *Driver) prepareFrontendAndIPA(ctx context.Context, cfg build.Config, pa
 }
 
 func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.Config, patterns []string, preloaded *packages.Graph, diskCache *DiskCache, diskWriter *asyncDiskWriter, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder) (*preparedBuild, error) {
+	var frontSem *prioritySem
+	if pool := buildWorkerPoolFrom(ctx); pool != nil {
+		frontSem = pool.cpuSem
+	}
 	spec, err := d.resolveTarget(cfg.Target)
 	if err != nil {
 		return nil, err
@@ -170,7 +175,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	}
 	loadEnd := time.Now()
 	metrics.StageDurations.Load = loadEnd.Sub(loadStart)
-	trace.recordSpan("load", "stage0", 1, loadStart, loadEnd, map[string]any{"packages": len(graph.Nodes)})
+	trace.recordSpan("load", "stage0", 0, loadStart, loadEnd, map[string]any{"packages": len(graph.Nodes)})
 
 	if len(graph.Roots) == 0 {
 		return nil, errors.New("dag: pattern matched zero packages")
@@ -218,7 +223,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		}
 		specEnd := time.Now()
 		metrics.StageDurations.Specialize = specEnd.Sub(specStart)
-		trace.recordSpan("specialize", "stage1_5", 1, specStart, specEnd, map[string]any{"rewrites": metrics.SpecializeRewrites, "packages_pruned": metrics.SpecializePackagesPruned})
+		trace.recordSpan("specialize", "stage1_5", 0, specStart, specEnd, map[string]any{"rewrites": metrics.SpecializeRewrites, "packages_pruned": metrics.SpecializePackagesPruned})
 	}
 
 	rawTopo := graph.TopologicalOrder()
@@ -251,6 +256,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	l1Results := make([]*l1Entry, len(topo))
 	l2Results := make([]*l2Entry, len(topo))
 	diagResults := make([][]diag.Diagnostic, len(topo))
+	frontSpans := make([]traceSpanRef, len(topo))
 	var cgoNS, parseTypeNS, goirNS, compiledStage2 atomic.Int64
 
 	stage12Actions := make([]Action, len(topo))
@@ -305,51 +311,34 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
 				l2Key := mixL2InlineCostKey(computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir), inline.PGOInlineCostLimit(spec, pkgPath))
 
-				if !cfg.ForceRebuild {
-					if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
-						if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
-							l1Results[pkgIdx] = l1
-							l2Results[pkgIdx] = l2
-							return nil
+				depExportsFn := func() map[string][]byte {
+					depExports := make(map[string][]byte, len(transDeps))
+					for _, depPkgPath := range transDeps {
+						if depIdx, ok := idxByPkg[depPkgPath]; ok {
+							if depL1 := l1Results[depIdx]; depL1 != nil {
+								depExports[depPkgPath] = depL1.exportData
+							}
 						}
 					}
+					return depExports
 				}
-
-				if diskL1, ok1 := loadDiskL1(diskCache, l1Key); ok1 {
-					if diskL2, ok2 := loadDiskL2Index(diskCache, l2Key); ok2 {
-						l2 := newL2EntryFromDisk(pkgPath, srcDigest, l2Key, diskL2)
-						d.l1Cache.Put(l1Key, diskL1, int64(len(diskL1.exportData))+128)
-						d.l2Cache.Put(l2Key, l2, 1024)
-						l1Results[pkgIdx] = diskL1
-						l2Results[pkgIdx] = l2
-						return nil
-					}
-				}
-
-				depExports := make(map[string][]byte, len(transDeps))
-				for _, depPkgPath := range transDeps {
-					if depIdx, ok := idxByPkg[depPkgPath]; ok {
-						if depL1 := l1Results[depIdx]; depL1 != nil {
-							depExports[depPkgPath] = depL1.exportData
-						}
-					}
-				}
-
-				builtL1, builtL2, pkgDiags, s12Timings, err := d.compileStage12Package(runCtx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, overlayDigest, pkgNode, pkgPath, srcDigest, l2Key, depExports, localPreParsed, trace, 2+pkgIdx)
+				estBytes := estimateSourceWorkBytes(pkgNode, effectiveOverlay)
+				builtL1, builtL2, pkgDiags, s12Timings, compiled, err := d.getOrCompileFrontPkg(
+					runCtx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, overlayDigest,
+					pkgNode, pkgPath, srcDigest, l1Key, l2Key, depExportsFn, localPreParsed, frontSem, estBytes, trace,
+				)
 				localPreParsed = nil
 				diagResults[pkgIdx] = pkgDiags
 				if err != nil {
 					return err
 				}
-				cgoNS.Add(s12Timings.cgo.Nanoseconds())
-				parseTypeNS.Add(s12Timings.parseType.Nanoseconds())
-				goirNS.Add(s12Timings.goir.Nanoseconds())
-				compiledStage2.Add(1)
-
-				pkg := builtL2.pkg
-				d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
-				d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
-				enqueueSaveDiskL1L2(diskWriter, diskCache, l1Key, l2Key, builtL1, builtL2, pkg)
+				if compiled {
+					cgoNS.Add(s12Timings.cgo.Nanoseconds())
+					parseTypeNS.Add(s12Timings.parseType.Nanoseconds())
+					goirNS.Add(s12Timings.goir.Nanoseconds())
+					compiledStage2.Add(1)
+					frontSpans[pkgIdx] = s12Timings.endSpan
+				}
 				l1Results[pkgIdx] = builtL1
 				l2Results[pkgIdx] = builtL2
 				return nil
@@ -414,6 +403,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	}
 	planOpts := ipa.PlanOptions{
 		EntryID:             entryPkgPath,
+		KeepAllSafeStd:      selectTestSharedStdPkgs(ctx, cfg, prep),
 		PluginHostOpenWorld: cfg.Mode == build.ModePlugin,
 		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == coro.ModeStackless,
 		NeedPCLNBackground:  !spec.IsWasm() && !spec.IsBareMetal() && cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground,
@@ -470,10 +460,8 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	}
 	ipaEnd := time.Now()
 	metrics.StageDurations.IPA = ipaEnd.Sub(ipaStart)
-	trace.recordSpan("ipa", "stage3", 3, ipaStart, ipaEnd, map[string]any{
-		"plan_cache_hit":        metrics.PlanCacheHit,
-		"dep_summaries_decoded": metrics.DepSummariesDecoded,
-	})
+	ipaRef := trace.recordSpan("ipa", "stage3", 0, ipaStart, ipaEnd, map[string]any{"plan_cache_hit": metrics.PlanCacheHit, "dep_summaries_decoded": metrics.DepSummariesDecoded})
+	prep.traceState = newBuildTraceState(trace, ipaRef, frontSpans)
 
 	reachableOrder := make([]string, 0, len(topo))
 	for _, node := range topo {
@@ -504,6 +492,7 @@ type stage12Timings struct {
 	cgo       time.Duration
 	parseType time.Duration
 	goir      time.Duration
+	endSpan   traceSpanRef
 }
 
 func (d *Driver) compileStage12Package(
@@ -643,7 +632,7 @@ func (d *Driver) compileStage12Package(
 	s2End := time.Now()
 	timings.goir = s2End.Sub(s2Start)
 	if trace != nil {
-		trace.recordSpan("stage2:"+pkgPath, "stage2", tid, s2Start, s2End, map[string]any{"pkg": pkgPath})
+		timings.endSpan = trace.recordSpan("stage2:"+pkgPath, "stage2", tid, s2Start, s2End, map[string]any{"pkg": pkgPath})
 	}
 
 	l2 := &l2Entry{
@@ -664,7 +653,9 @@ func (d *Driver) compileStage12Package(
 		asmGoAsmH:     asmGoAsmH,
 		asmSymAliases: asmSymAliases,
 	}
-	enqueueSaveDiskL2Summary(diskWriter, diskCache, l2Key, rawSumBytes, l2)
+	if saveDiskL2Summary(diskCache, l2Key, rawSumBytes) {
+		l2.summarySaved.Store(true)
+	}
 	return l1, l2, pkgDiags, timings, nil
 }
 

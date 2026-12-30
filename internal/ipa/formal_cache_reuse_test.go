@@ -435,4 +435,91 @@ func TestFormalGroup2SharedStdlibDoubleEntryReuseSpec(t *testing.T) {
 			t.Fatal("shared std/pure SliceHash must invalidate when whole-program HasCCallback flips")
 		}
 	})
+
+	t.Run("SharedPkgInvariantAcrossDynamicIfaceMethodToggle", func(t *testing.T) {
+		stdIO := &goir.RawSummary{
+			PkgPath: "std/io",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "std/io.Copy", IfaceCallSlots: []string{"io.Reader.Read"}}},
+		}
+		entryClosed := &goir.RawSummary{
+			PkgPath: "entryClosed",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "entryClosed.Main", IsRoot: true, DirectCalls: []string{"std/io.Copy"}}},
+		}
+		entryDyn := &goir.RawSummary{
+			PkgPath: "entryDyn",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{{
+				Sym:                    "entryDyn.Main",
+				IsRoot:                 true,
+				DirectCalls:            []string{"std/io.Copy"},
+				UsesDynamicIfaceMethod: true,
+			}},
+		}
+		pfClosed := Analyze([]*goir.RawSummary{entryClosed, stdIO}, PlanOptions{
+			EntryID:         "entryClosed",
+			KeepAllSafeStd:  []string{"std/io"},
+			BuildConfigSalt: salt,
+		})
+		pfDyn := Analyze([]*goir.RawSummary{entryDyn, stdIO}, PlanOptions{
+			EntryID:         "entryDyn",
+			KeepAllSafeStd:  []string{"std/io"},
+			BuildConfigSalt: salt,
+		})
+		if !pfClosed.UsesDynamicIfaceMethodForPkg("std/io") || !pfDyn.UsesDynamicIfaceMethodForPkg("std/io") {
+			t.Fatal("shared std/io must always report UsesDynamicIfaceMethodForPkg=true")
+		}
+		if pfClosed.UsesDynamicIfaceMethodForPkg("entryClosed") || !pfDyn.UsesDynamicIfaceMethodForPkg("entryDyn") {
+			t.Fatal("non-shared entry packages must track whole-program UsesDynamicIfaceMethod")
+		}
+		if pfClosed.SliceHash("std/io") != pfDyn.SliceHash("std/io") {
+			t.Fatal("shared std/io SliceHash must remain reusable across UsesDynamicIfaceMethod toggle")
+		}
+	})
+
+	t.Run("SharedPkgPrefersSharedGenericInstantiation", func(t *testing.T) {
+		genSym := "slices.Sorted[string]"
+		genSummary := goir.FuncSummary{
+			Sym:           genSym,
+			ParamCallMask: 1,
+		}
+		stdTesting := &goir.RawSummary{
+			PkgPath: "testing",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "testing.Run", DirectCalls: []string{genSym}},
+				genSummary,
+			},
+		}
+		// Package path sorts lexicographically before "testing" (just like
+		// github.com/xgo-dev/llgo/test/std/slices) and also emits the same
+		// linkonce generic instantiation.
+		entryWithoutGen := &goir.RawSummary{
+			PkgPath: "a/entry_plain",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "a/entry_plain.Main", IsRoot: true, DirectCalls: []string{"testing.Run"}}},
+		}
+		entryWithGen := &goir.RawSummary{
+			PkgPath: "a/entry_gen",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "a/entry_gen.Main", IsRoot: true, DirectCalls: []string{"testing.Run", genSym}},
+				genSummary,
+			},
+		}
+		pfPlain := Analyze([]*goir.RawSummary{entryWithoutGen, stdTesting}, PlanOptions{
+			EntryID:         "a/entry_plain",
+			KeepAllSafeStd:  []string{"testing"},
+			BuildConfigSalt: salt,
+		})
+		pfGen := Analyze([]*goir.RawSummary{entryWithGen, stdTesting}, PlanOptions{
+			EntryID:         "a/entry_gen",
+			KeepAllSafeStd:  []string{"testing"},
+			BuildConfigSalt: salt,
+		})
+		if pfPlain.SliceHash("testing") != pfGen.SliceHash("testing") {
+			t.Fatal("shared testing SliceHash must not diverge when an entry package also instantiates the same generic function")
+		}
+	})
 }

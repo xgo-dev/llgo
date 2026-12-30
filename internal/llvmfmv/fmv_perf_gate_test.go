@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/dag"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -259,13 +258,13 @@ func clangOptIRToOptimizedLLAndAsm(t *testing.T, clangPath, triple, ir string) (
 }
 
 func TestSIMDPerfInstructionAndZeroAllocGates(t *testing.T) {
+	t.Parallel()
 	requireGoExperimentSIMD(t)
-	be := requireHostClangE2E(t)
-	t.Setenv("GOEXPERIMENT", "simd")
+	drv, be := sharedFMVDriver(t)
 	clangPath := be.ClangPath()
-	cacheDir := sharedFMVE2ECache(t)
 
 	t.Run("arm64_neon_pmull_and_portable_zero_penalty", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		writeE2EFile(t, dir, "go.mod", "module example.com/simdperfarm64\n\ngo 1.27\n")
 		writeE2EFile(t, dir, "main.go", simdPerfGateARM64Src)
@@ -278,18 +277,12 @@ func TestSIMDPerfInstructionAndZeroAllocGates(t *testing.T) {
 			{"darwin", "arm64-apple-macosx14.0.0", true},
 			{"linux", "aarch64-unknown-linux-gnu", false},
 		} {
+			tc := tc
 			t.Run(tc.goos+"/arm64", func(t *testing.T) {
+				t.Parallel()
 				spec, err := target.Resolve(tc.goos, "arm64", "")
 				if err != nil {
 					t.Fatalf("target.Resolve: %v", err)
-				}
-				drv, err := dag.NewDriver(dag.DriverConfig{
-					Backend:   be,
-					CacheDir:  cacheDir,
-					ClangPath: clangPath,
-				})
-				if err != nil {
-					t.Fatalf("NewDriver: %v", err)
 				}
 				arts, _, err := drv.InspectPackages(context.Background(), build.Config{
 					Dir:      dir,
@@ -361,6 +354,7 @@ func TestSIMDPerfInstructionAndZeroAllocGates(t *testing.T) {
 	})
 
 	t.Run("amd64_sse_avx2_avx512_vpclmul_and_portable_zero_penalty", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		writeE2EFile(t, dir, "go.mod", "module example.com/simdperfamd64\n\ngo 1.27\n")
 		writeE2EFile(t, dir, "main.go", simdPerfGateAMD64Src)
@@ -368,14 +362,6 @@ func TestSIMDPerfInstructionAndZeroAllocGates(t *testing.T) {
 		spec, err := target.Resolve("linux", "amd64", "")
 		if err != nil {
 			t.Fatalf("target.Resolve(linux/amd64): %v", err)
-		}
-		drv, err := dag.NewDriver(dag.DriverConfig{
-			Backend:   be,
-			CacheDir:  cacheDir,
-			ClangPath: clangPath,
-		})
-		if err != nil {
-			t.Fatalf("NewDriver: %v", err)
 		}
 		arts, _, err := drv.InspectPackages(context.Background(), build.Config{
 			Dir:      dir,

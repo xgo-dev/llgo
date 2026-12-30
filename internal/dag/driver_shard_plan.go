@@ -129,20 +129,25 @@ func (d *Driver) compileAndCachePlannedShard(
 	storeKey [32]byte,
 	aliasKey *[32]byte,
 	taskWeight int64,
+	prioWeight int64,
 	diskCache *DiskCache,
 	codegenSem *prioritySem,
 	backendOpts backend.Options,
-	cgTID int,
+	tState *buildTraceState,
+	onSpan func(traceSpanRef),
 	counters *codegenCounters,
 	trace *traceRecorder,
 ) (ArtifactRef, error) {
 	slots := codegenShardSlots(codegenSem.Cap(), taskWeight)
-	release, aerr := codegenSem.AcquireSlots(tCtx, taskWeight, slots)
+	release, aerr := codegenSem.AcquireSlots(tCtx, prioWeight, slots)
 	if aerr != nil {
 		lease.releaseOne()
 		return ArtifactRef{}, aerr
 	}
 	defer release()
+
+	cgLane := trace.acquireLane()
+	defer trace.releaseLane(cgLane)
 
 	shardCGU, shardID, merr := lease.materializeAndRelease(shardIdx)
 	if merr != nil {
@@ -172,17 +177,22 @@ func (d *Driver) compileAndCachePlannedShard(
 	}
 	llvmEnd := time.Now()
 	counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
+	var llvmRef traceSpanRef
 	if singleShard {
-		trace.recordSpan("llvm:"+pPath, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
+		llvmRef = trace.recordSpan("llvm:"+pPath, "stage7", cgLane, llvmStart, llvmEnd, map[string]any{
 			"pkg":   pPath,
 			"bytes": len(payload),
 		})
 	} else {
-		trace.recordSpan("llvm:"+shardID, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
+		llvmRef = trace.recordSpan("llvm:"+shardID, "stage7", cgLane, llvmStart, llvmEnd, map[string]any{
 			"pkg":   pPath,
 			"shard": shardID,
 			"bytes": len(payload),
 		})
+	}
+	tState.recordCodegen(pPath, false, llvmRef)
+	if onSpan != nil {
+		onSpan(llvmRef)
 	}
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	ref, serr := putCachedObjectRef(diskCache, storeKey, payload, out.PCLN, needPCLN)
@@ -209,7 +219,25 @@ func (d *Driver) appendLazyShardCodegenTasks(
 	diskCache *DiskCache,
 	codegenSem *prioritySem,
 	backendOpts backend.Options,
-	cgTID int,
+	tState *buildTraceState,
+	counters *codegenCounters,
+	trace *traceRecorder,
+	addTask func(weight int64, fn func(context.Context) error),
+) {
+	d.appendLazyShardCodegenTasksWithPrio(
+		pl, diskCache, codegenSem, backendOpts, tState, false, 0, nil, counters, trace, addTask,
+	)
+}
+
+func (d *Driver) appendLazyShardCodegenTasksWithPrio(
+	pl *pkgCodegenPlan,
+	diskCache *DiskCache,
+	codegenSem *prioritySem,
+	backendOpts backend.Options,
+	tState *buildTraceState,
+	isShared bool,
+	pkgAffinity int,
+	onSpan func(traceSpanRef),
 	counters *codegenCounters,
 	trace *traceRecorder,
 	addTask func(weight int64, fn func(context.Context) error),
@@ -228,6 +256,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 		preKey := pl.preObjKey
 		cguKey := pl.goShardKeys[0]
 		taskWeight := max(int64(plan.Weight(0)), 1)
+		prioWeight := codegenCPUPriority(isShared, pkgAffinity, taskWeight)
 		lease := &shardPlanLease{pl: pl, plan: plan, remaining: 1}
 		addTask(taskWeight, func(tCtx context.Context) error {
 			if err := tCtx.Err(); err != nil {
@@ -253,8 +282,8 @@ func (d *Driver) appendLazyShardCodegenTasks(
 				}
 				leasedToCompile = true
 				return d.compileAndCachePlannedShard(
-					tCtx, lease, 0, pPath, true, preKey, &cguKey, taskWeight,
-					diskCache, codegenSem, backendOpts, cgTID, counters, trace,
+					tCtx, lease, 0, pPath, true, preKey, &cguKey, taskWeight, prioWeight,
+					diskCache, codegenSem, backendOpts, tState, onSpan, counters, trace,
 				)
 			})
 			if err != nil {
@@ -284,6 +313,7 @@ func (d *Driver) appendLazyShardCodegenTasks(
 		shardIdx := si
 		shardKey := pl.goShardKeys[si]
 		taskWeight := max(int64(plan.Weight(si)), 1)
+		prioWeight := codegenCPUPriority(isShared, pkgAffinity, taskWeight)
 		addTask(taskWeight, func(tCtx context.Context) error {
 			if err := tCtx.Err(); err != nil {
 				lease.releaseOne()
@@ -302,8 +332,8 @@ func (d *Driver) appendLazyShardCodegenTasks(
 				}
 				leasedToCompile = true
 				return d.compileAndCachePlannedShard(
-					tCtx, lease, shardIdx, pPath, false, shardKey, nil, taskWeight,
-					diskCache, codegenSem, backendOpts, cgTID, counters, trace,
+					tCtx, lease, shardIdx, pPath, false, shardKey, nil, taskWeight, prioWeight,
+					diskCache, codegenSem, backendOpts, tState, onSpan, counters, trace,
 				)
 			})
 			if err != nil {

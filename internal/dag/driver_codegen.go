@@ -108,8 +108,10 @@ func (d *Driver) lowerPackageToCGU(
 	}
 	midEnd := time.Now()
 	midDur := midEnd.Sub(midStart)
+	var midRef traceSpanRef
 	if trace != nil {
-		trace.recordSpan("midend:"+pkgPath, "stage4_5", tid, midStart, midEnd, map[string]any{"pkg": pkgPath})
+		midRef = trace.recordSpan("midend:"+pkgPath, "stage4_5", tid, midStart, midEnd, map[string]any{"pkg": pkgPath})
+		trace.recordFlow(prep.traceState.ipaRef(), midRef)
 	}
 
 	lowStart := time.Now()
@@ -148,7 +150,9 @@ func (d *Driver) lowerPackageToCGU(
 	lowEnd := time.Now()
 	lowDur := lowEnd.Sub(lowStart)
 	if trace != nil {
-		trace.recordSpan("lower:"+pkgPath, "stage6", tid, lowStart, lowEnd, map[string]any{"pkg": pkgPath})
+		lowRef := trace.recordSpan("lower:"+pkgPath, "stage6", tid, lowStart, lowEnd, map[string]any{"pkg": pkgPath})
+		trace.recordFlow(midRef, lowRef)
+		prep.traceState.recordLower(pkgPath, lowRef)
 	}
 	return cgu, midDur, lowDur, nil
 }
@@ -241,14 +245,33 @@ func (d *Driver) buildReachableCodegenActions(
 	counters *codegenCounters,
 	trace *traceRecorder,
 ) ([]Action, []pkgCodegenPlan) {
+	return d.buildReachableCodegenActionsWithPool(cfg, prep, diskCache, maxWorkers, nil, codegenSem, 0, gcProf, coroMode, baseCodegenCfg, backendOpts, counters, trace)
+}
+
+func (d *Driver) buildReachableCodegenActionsWithPool(
+	cfg build.Config,
+	prep *preparedBuild,
+	diskCache *DiskCache,
+	maxWorkers int,
+	midGuard *prioritySem,
+	cpuSem *prioritySem,
+	pkgAffinity int,
+	gcProf gc.Profile,
+	coroMode coro.Mode,
+	baseCodegenCfg [32]byte,
+	backendOpts backend.Options,
+	counters *codegenCounters,
+	trace *traceRecorder,
+) ([]Action, []pkgCodegenPlan) {
 	plans := make([]pkgCodegenPlan, len(prep.reachableOrder))
 	actions := make([]Action, 0, len(prep.reachableOrder)*2)
-	irCompiler, _ := d.backend.(backend.IRCompiler)
 	workerCap := max(maxWorkers, 1)
-	if codegenSem == nil {
-		codegenSem = newPrioritySem(workerCap)
+	if cpuSem == nil {
+		cpuSem = newPrioritySem(workerCap)
 	}
-	midSem := newPrioritySem(midendWorkerCap(workerCap))
+	if midGuard == nil {
+		midGuard = newPrioritySem(midendGuardCap(workerCap))
+	}
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	relTracker := newPkgReleaseTracker(prep)
 
@@ -256,8 +279,6 @@ func (d *Driver) buildReachableCodegenActions(
 		idx := i
 		pPath := pkgPath
 		l2 := prep.l2ByPkg[pPath]
-		midTID := 10 + idx
-		cgTID := 100 + idx
 		estBytes := estimatePkgCodegenWorkBytes(prep.nodeByPkg[pPath], l2, prep.effectiveOverlay)
 
 		actions = append(actions, Action{
@@ -286,116 +307,23 @@ func (d *Driver) buildReachableCodegenActions(
 				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
 				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 
-				if tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, pl, counters) {
-				} else {
-					releaseMid, aerr := midSem.Acquire(runCtx, estBytes)
-					if aerr != nil {
-						return aerr
-					}
-					br := d.makeBodyReader(runCtx, cfg, prep, diskCache)
-					cgu, midDur, lowDur, err := d.lowerPackageToCGU(
-						runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, false, midTID, trace,
-					)
-					if err != nil {
-						releaseMid()
+				if cfg.ForceRebuild || !tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, pl, counters) {
+					if err := d.compileGoPkgWithFlight(
+						runCtx, cfg, prep, diskCache, pl, pPath, pkgShardOpts, needPCLN,
+						workerCap, midGuard, cpuSem, gcProf, coroMode, backendOpts,
+						estBytes, pkgAffinity, counters, trace,
+					); err != nil {
 						return err
-					}
-					counters.midEndNS.Add(midDur.Nanoseconds())
-					counters.lowerNS.Add(lowDur.Nanoseconds())
-
-					// Entry packages are never imported or cross-package inlined
-					// by other packages; release their GoIR immediately. For
-					// non-entry packages whose compact export snapshot is already
-					// persisted on disk, release the full GoIR package now so
-					// importers lazily load only the tiny inline-body snapshot.
-					if pPath == prep.entryPkgPath {
-						l2.releasePkg()
-						maybeReclaimGiantPkgMemory(estBytes)
-					} else if l2.exportSaved.Load() {
-						l2.releaseFullPkg()
-						maybeReclaimGiantPkgMemory(estBytes)
-					}
-
-					if pPath != "runtime" {
-						pl.needsRuntimeStartup = cguRequiresRuntimeStartup(cgu)
-						saveCGURuntimeReq(diskCache, pl.preObjKey, pl.needsRuntimeStartup)
-					}
-					recordWasmSigsIfNeeded(prep, diskCache, cgu, pl)
-					err = d.planPackageShards(cgu, pkgShardOpts, pl, diskCache, needPCLN, counters)
-					cgu = nil
-					releaseMid()
-					if err != nil {
-						return err
-					}
-					if pPath == prep.entryPkgPath {
-						maybeReclaimGiantPkgMemory(estBytes)
 					}
 				}
 				relTracker.done(pPath)
 
 				if l2.hasAsm {
-					asmSigs, asmGoAsmH, asmSymAliases := l2.asmMetaSnapshot()
-					var asmLiveSyms map[string]bool
-					var asmSalt [32]byte
-					if pPath == "reflect" && prep.facts != nil && !prep.facts.IsSharedStdPkg(pPath) && !prep.facts.ProgramCaps().PluginHostOpenWorld {
-						asmLiveSyms = make(map[string]bool, 2)
-						if prep.facts.Func("reflect.callReflect").Reachable() {
-							asmLiveSyms["reflect.callReflect"] = true
-							asmSalt[0] |= 1
-						}
-						if prep.facts.Func("reflect.callMethod").Reachable() {
-							asmLiveSyms["reflect.callMethod"] = true
-							asmSalt[0] |= 2
-						}
-						asmSalt[1] = 2
-					}
-					pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, asmSigs, asmGoAsmH, asmSymAliases), asmSalt, baseCodegenCfg)
-					if refs, hit := loadKeyManifestRefs(diskCache, pl.asmManifestKey, true); hit {
-						pl.asmHit = true
-						pl.asmReady = refs
-						counters.cacheHitCnt.Add(int64(len(refs)))
-					} else {
-						if _, ok := d.backend.(backend.IRCompiler); !ok {
-							return fmt.Errorf("dag: backend %q does not implement backend.IRCompiler required for Stage 7 plan9asm", d.backend.ID())
-						}
-						node := prep.nodeByPkg[pPath]
-						asmSrcs, serr := readAsmSources(node, prep.effectiveOverlay)
-						if serr != nil {
-							return serr
-						}
-						asmHeaders := readAsmHeaders(node, prep.goTC, prep.effectiveOverlay)
-						if asmGoAsmH != "" {
-							if asmHeaders == nil {
-								asmHeaders = make(map[string]string, 1)
-							}
-							if _, exists := asmHeaders["go_asm.h"]; !exists {
-								asmHeaders["go_asm.h"] = asmGoAsmH
-							}
-						}
-						asmStart := time.Now()
-						asmUnit, asmErr := plan9asm.Compile(plan9asm.Config{
-							PkgPath:    pPath,
-							Target:     prep.spec,
-							Headers:    asmHeaders,
-							Sigs:       asmSigs,
-							SymAliases: asmSymAliases,
-							LiveSyms:   asmLiveSyms,
-						}, asmSrcs)
-						if asmErr != nil {
-							return fmt.Errorf("dag: stage 7 plan9asm %s: %w", pPath, asmErr)
-						}
-						asmEnd := time.Now()
-						counters.plan9AsmNS.Add(asmEnd.Sub(asmStart).Nanoseconds())
-						trace.recordSpan("plan9asm:"+pPath, "stage7", midTID, asmStart, asmEnd, map[string]any{
-							"pkg":   pPath,
-							"files": len(asmUnit.Files),
-						})
-						pl.asmFiles = asmUnit.Files
-						pl.asmKeys = make([][32]byte, len(asmUnit.Files))
-						pl.asmRefs = make([]ArtifactRef, len(asmUnit.Files))
-						for ai, af := range asmUnit.Files {
-							pl.asmKeys[ai] = ObjectKey(d.backend, af.Hash, [32]byte{}, baseCodegenCfg)
-						}
+					if err := d.compileAsmPkgWithFlight(
+						runCtx, cfg, prep, diskCache, pl, pPath, l2, workerCap, cpuSem,
+						baseCodegenCfg, backendOpts, pkgAffinity, counters, trace,
+					); err != nil {
+						return err
 					}
 				}
 				return nil
@@ -409,96 +337,7 @@ func (d *Driver) buildReachableCodegenActions(
 			EstBytes: estBytes,
 			Deps:     []string{"midend:" + pPath},
 			Run: func(sCtx context.Context) error {
-				if err := sCtx.Err(); err != nil {
-					return err
-				}
-				pl := &plans[idx]
-				var tasks []weightedCodegenTask
-				addTask := func(weight int64, fn func(context.Context) error) {
-					tasks = append(tasks, weightedCodegenTask{weight: weight, run: fn})
-				}
-
-				pkgBackendOpts := backendOpts
-				if pl.disableOpt {
-					pkgBackendOpts.OptLevel = backend.OptO0
-				}
-				d.appendLazyShardCodegenTasks(pl, diskCache, codegenSem, pkgBackendOpts, cgTID, counters, trace, addTask)
-
-				if !pl.asmHit && len(pl.asmFiles) > 0 {
-					for ai, af := range pl.asmFiles {
-						asmIdx := ai
-						asmFile := af
-						asmKey := pl.asmKeys[ai]
-						taskWeight := max(int64(len(asmFile.IR))*4, 1)
-						addTask(taskWeight, func(tCtx context.Context) error {
-							if err := tCtx.Err(); err != nil {
-								return err
-							}
-							if ref, hit, gerr := diskCache.Get(asmKey); gerr == nil && hit {
-								counters.cacheHitCnt.Add(1)
-								pl.asmRefs[asmIdx] = ref
-								return nil
-							}
-							ref, err := d.objFlight.Do(asmKey, func() (ArtifactRef, error) {
-								if ref, hit, gerr := diskCache.Get(asmKey); gerr == nil && hit {
-									counters.cacheHitCnt.Add(1)
-									return ref, nil
-								}
-								release, aerr := codegenSem.Acquire(tCtx, taskWeight)
-								if aerr != nil {
-									return ArtifactRef{}, aerr
-								}
-								defer release()
-
-								llvmStart := time.Now()
-								out, cerr := irCompiler.CompileIR(asmFile.IR, backendOpts)
-								if cerr != nil {
-									return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm plan9asm %s (%s): %w", pPath, asmFile.Name, cerr)
-								}
-								payload, perr := selectBackendArtifact(out, backendOpts)
-								if perr != nil {
-									return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm plan9asm %s (%s): %w", pPath, asmFile.Name, perr)
-								}
-								llvmEnd := time.Now()
-								counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
-								trace.recordSpan("llvm:plan9asm:"+pPath+":"+asmFile.Name, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
-									"pkg":   pPath,
-									"file":  asmFile.Name,
-									"bytes": len(payload),
-								})
-								ref, serr := diskCache.PutBytes(asmKey, payload)
-								if serr != nil {
-									return ArtifactRef{}, fmt.Errorf("dag: cache L3 asm artifact %s (%s): %w", pPath, asmFile.Name, serr)
-								}
-								counters.rebuiltCnt.Add(1)
-								return ref, nil
-							})
-							if err != nil {
-								return err
-							}
-							pl.asmRefs[asmIdx] = ref
-							return nil
-						})
-					}
-				}
-
-				if len(tasks) > 0 {
-					if estBytes >= giantGoIRFreeThreshold || maxWeightedTaskWeight(tasks) >= giantShardWeightThreshold {
-						maybeReclaimGiantPkgMemory(giantGoIRFreeThreshold)
-					}
-					if err := runCodegenTasks(sCtx, workerCap, tasks); err != nil {
-						return err
-					}
-				}
-				if pl.goShardCount > 1 && pl.goNeedsManifest {
-					enqueueStoreKeyManifest(prep.diskWriter, diskCache, pl.manifestKey, pl.goShardKeys)
-				}
-				if l2.hasAsm && !pl.asmHit {
-					enqueueStoreKeyManifest(prep.diskWriter, diskCache, pl.asmManifestKey, pl.asmKeys)
-				}
-				pl.goShardPlan = nil
-				pl.asmFiles = nil
-				return nil
+				return sCtx.Err()
 			},
 		})
 	}
@@ -506,11 +345,9 @@ func (d *Driver) buildReachableCodegenActions(
 	return actions, plans
 }
 
-// compileReachableCGUs executes Stages 4-7 across all reachable packages in a
-// single Scheduler.Run where each package's Stage 7 codegen action depends only
-// on its own `midend:<pkg>` action (no global Phase A -> Phase B barrier).
-// Multi-shard packages run their shards in parallel bounded by the session
-// worker budget without oversubscription.
+// compileReachableCGUs executes midend, lower, plan9asm, and LLVM codegen
+// across all reachable packages in one bounded DAG where each package is
+// deduplicated via Driver-level pkgFlight/asmFlight and paced by cpuSem.
 func (d *Driver) compileReachableCGUs(
 	ctx context.Context,
 	cfg build.Config,
@@ -525,16 +362,21 @@ func (d *Driver) compileReachableCGUs(
 	metrics *BuildMetrics,
 	trace *traceRecorder,
 ) (map[string][]ArtifactRef, error) {
+	var midGuard *prioritySem
+	if pool := buildWorkerPoolFrom(ctx); pool != nil {
+		midGuard = pool.midGuard
+	}
+	pkgAffinity := pkgAffinityFrom(ctx)
 	var counters codegenCounters
-	actions, plans := d.buildReachableCodegenActions(
-		cfg, prep, diskCache, sched.maxWorkers, codegenSem, gcProf, coroMode, baseCodegenCfg, backendOpts, &counters, trace,
+	actions, plans := d.buildReachableCodegenActionsWithPool(
+		cfg, prep, diskCache, sched.maxWorkers, midGuard, codegenSem, pkgAffinity, gcProf, coroMode, baseCodegenCfg, backendOpts, &counters, trace,
 	)
 
 	if len(actions) > 0 {
 		// CPU concurrency across midend+lower and LLVM codegen is bounded by
-		// midSem and codegenSem. Bound the DAG container scheduler so
-		// codegenSem keeps a compact LPT lookahead buffer without pinning
-		// excessive uncompiled ShardPlans in Go heap under low GOMAXPROCS.
+		// midGuard and cpuSem. Bound the DAG container scheduler so cpuSem
+		// keeps a compact LPT lookahead buffer without pinning excessive
+		// uncompiled ShardPlans in Go heap under low GOMAXPROCS.
 		cgSched := NewScheduler(sched.budget, codegenSchedulerWorkers(sched.maxWorkers))
 		if _, err := cgSched.Run(ctx, actions); err != nil {
 			return nil, err

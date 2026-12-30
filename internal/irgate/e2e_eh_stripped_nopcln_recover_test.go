@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
@@ -18,8 +19,8 @@ import (
 // strictly return nil and propagate the panic.
 func TestE2E_EHStrippedNoPCLNRecover(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/ehstripped\n\ngo 1.24\n")
@@ -689,53 +690,58 @@ func main() {
 }
 `)
 
-	wantFaultLine := make(map[build.OptLevel]string, 2)
-	for _, tc := range []struct {
+	type modeCase struct {
 		name      string
 		opt       build.OptLevel
 		pcln      build.PCLNMode
 		debugInfo bool
 		ldFlags   []string
-	}{
+	}
+	cases := []modeCase{
 		{name: "O0_default", opt: build.OptO0, pcln: build.PCLNEmbedded, debugInfo: true},
 		{name: "O0_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: true},
 		{name: "O0_stripped_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
 		{name: "O2_default", opt: build.OptO2, pcln: build.PCLNEmbedded, debugInfo: true},
 		{name: "O2_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: true},
 		{name: "O2_stripped_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			outBin := filepath.Join(t.TempDir(), "eh_stripped_"+tc.name)
-			if spec.IsWindows() {
-				outBin += ".exe"
+	}
+	var mu sync.Mutex
+	gotLines := make(map[string]string, len(cases))
+	t.Run("modes", func(t *testing.T) {
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				outBin := filepath.Join(t.TempDir(), "eh_stripped_"+tc.name)
+				if spec.IsWindows() {
+					outBin += ".exe"
+				}
+				cfg := build.Config{
+					Dir: modDir, OutputPath: outBin, Target: spec, Mode: build.ModeExe,
+					OptLevel: tc.opt, GCProfile: "precise", CoroMode: "stackless",
+					PCLNMode: tc.pcln, DebugInfo: tc.debugInfo, LDFlags: tc.ldFlags,
+				}
+				res, err := drv.Build(context.Background(), cfg, ".")
+				if err != nil {
+					t.Fatalf("Build(%s): %v", tc.name, err)
+				}
+				gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
+				line := strings.TrimSpace(gotOut)
+				if !strings.HasPrefix(line, "STRIPPED_NOPCLN_EH_OK FAULT_NONLEAF=") || gotErr != "" {
+					t.Fatalf("%s: stdout=%q stderr=%q, want STRIPPED_NOPCLN_EH_OK FAULT_NONLEAF=... / \"\"", tc.name, gotOut, gotErr)
+				}
+				mu.Lock()
+				gotLines[tc.name] = line
+				mu.Unlock()
+			})
+		}
+	})
+	for _, grp := range [][]string{{"O0_default", "O0_nopcln", "O0_stripped_nopcln"}, {"O2_default", "O2_nopcln", "O2_stripped_nopcln"}} {
+		want := gotLines[grp[0]]
+		for _, name := range grp[1:] {
+			if got := gotLines[name]; want != "" && got != "" && got != want {
+				t.Fatalf("%s: fault Callers count diverged from %s: got %q, want %q", name, grp[0], got, want)
 			}
-			cfg := build.Config{
-				Dir:        modDir,
-				OutputPath: outBin,
-				Target:     spec,
-				Mode:       build.ModeExe,
-				OptLevel:   tc.opt,
-				GCProfile:  "precise",
-				CoroMode:   "stackless",
-				PCLNMode:   tc.pcln,
-				DebugInfo:  tc.debugInfo,
-				LDFlags:    tc.ldFlags,
-			}
-			res, err := drv.Build(context.Background(), cfg, ".")
-			if err != nil {
-				t.Fatalf("Build(%s): %v", tc.name, err)
-			}
-			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
-			line := strings.TrimSpace(gotOut)
-			if !strings.HasPrefix(line, "STRIPPED_NOPCLN_EH_OK FAULT_NONLEAF=") || gotErr != "" {
-				t.Fatalf("%s: stdout=%q stderr=%q, want STRIPPED_NOPCLN_EH_OK FAULT_NONLEAF=... / \"\"", tc.name, gotOut, gotErr)
-			}
-			if tc.pcln == build.PCLNEmbedded {
-				wantFaultLine[tc.opt] = line
-			} else if want := wantFaultLine[tc.opt]; want != "" && line != want {
-				t.Fatalf("%s: fault Callers count diverged from default PCLN: got %q, want %q", tc.name, line, want)
-			}
-		})
+		}
 	}
 }

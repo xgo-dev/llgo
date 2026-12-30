@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -243,6 +244,7 @@ func auditPrunedMemProfileAsmFunc(fn *asmFunc) []string {
 //  3. Strictly reduces gcAllocObject and gcAllocObjectMultiM instruction count
 //     compared to MemProfile-enabled builds.
 func TestOverlayMemProfilePrunedZeroOverheadIRAndAsm(t *testing.T) {
+	t.Parallel()
 	be := getSharedLLVMBackend(t)
 
 	for _, tc := range []struct {
@@ -254,7 +256,9 @@ func TestOverlayMemProfilePrunedZeroOverheadIRAndAsm(t *testing.T) {
 		{"linux", "amd64", asmArchAMD64, true},
 		{"windows", "amd64", asmArchAMD64, false},
 	} {
+		tc := tc
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
 			enabledArt := getSharedRuntimeIR(t, spec, fullClosedO2Config(), backend.OptO2)
 			prunedCGU, prunedIR := compilePrunedFullRuntimeO2(t, spec)
@@ -297,16 +301,30 @@ func TestOverlayMemProfilePrunedZeroOverheadIRAndAsm(t *testing.T) {
 			}
 			ctx, cancel := clangAsmTimeoutContext(t)
 			defer cancel()
-			enabledAsm, asmErr, err := be.CompileIRToAsm(ctx, enabledArt.ir, backend.Options{Target: spec, OptLevel: backend.OptO2})
-			if err != nil {
-				if strings.Contains(asmErr, "unable to create target") || strings.Contains(asmErr, "unknown target") {
-					t.Skipf("clang lacks cross-target %s/%s: %s", tc.goos, tc.goarch, strings.TrimSpace(asmErr))
+			var (
+				enabledAsm, enabledErrStr string
+				prunedAsm, prunedErrStr   string
+				enabledErr, prunedErr     error
+				asmWG                     sync.WaitGroup
+			)
+			asmWG.Add(2)
+			go func() {
+				defer asmWG.Done()
+				enabledAsm, enabledErrStr, enabledErr = be.CompileIRToAsm(ctx, enabledArt.ir, backend.Options{Target: spec, OptLevel: backend.OptO2})
+			}()
+			go func() {
+				defer asmWG.Done()
+				prunedAsm, prunedErrStr, prunedErr = be.CompileIRToAsm(ctx, prunedIR, backend.Options{Target: spec, OptLevel: backend.OptO2})
+			}()
+			asmWG.Wait()
+			if enabledErr != nil {
+				if strings.Contains(enabledErrStr, "unable to create target") || strings.Contains(enabledErrStr, "unknown target") {
+					t.Skipf("clang lacks cross-target %s/%s: %s", tc.goos, tc.goarch, strings.TrimSpace(enabledErrStr))
 				}
-				t.Fatalf("clang -O2 -S (enabled %s/%s): %v\n%s", tc.goos, tc.goarch, err, asmErr)
+				t.Fatalf("clang -O2 -S (enabled %s/%s): %v\n%s", tc.goos, tc.goarch, enabledErr, enabledErrStr)
 			}
-			prunedAsm, asmErr, err := be.CompileIRToAsm(ctx, prunedIR, backend.Options{Target: spec, OptLevel: backend.OptO2})
-			if err != nil {
-				t.Fatalf("clang -O2 -S (pruned %s/%s): %v\n%s", tc.goos, tc.goarch, err, asmErr)
+			if prunedErr != nil {
+				t.Fatalf("clang -O2 -S (pruned %s/%s): %v\n%s", tc.goos, tc.goarch, prunedErr, prunedErrStr)
 			}
 
 			for _, sym := range []string{"gcMProfBucketBoot", "gcMProfObjBoot", "gcMProfHashHeads", "gcMProfLog2Tab"} {

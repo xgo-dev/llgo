@@ -2,20 +2,23 @@ package testrun
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/cover"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
-
-const maxParallelTestPackages = 4
 
 type testHarnessKey struct {
 	goVersion   string
@@ -83,23 +86,261 @@ func (c *testHarnessCache) get(
 	return ent.graph, ent.err
 }
 
-func testPackageConcurrency(cfg build.Config, testableCount int) (workers, perPkgJobs int) {
-	if testableCount <= 2 || cfg.Jobs == 1 || cfg.Test.FailFast || cfg.DebugTrace != "" ||
-		cfg.OutputPath != "" || cfg.Test.CompileOnly || cfg.Test.JSON ||
-		cfg.Test.Verbose || cfg.Test.Bench != "" || cfg.Test.List != "" ||
-		hasTestProfileFlags(cfg.Test) {
-		return 1, cfg.Jobs
+// builtTestPackage holds a freshly linked test binary ready for decoupled
+// execution on the test-execution worker pool.
+type builtTestPackage struct {
+	tgt                *testTarget
+	binPath            string
+	tmpDir             string
+	compiledPath       string
+	perPkgCoverProfile string
+	buildRes           *build.Result
+}
+
+func (b *builtTestPackage) cleanup() {
+	if b != nil && b.tmpDir != "" {
+		_ = os.RemoveAll(b.tmpDir)
+		b.tmpDir = ""
 	}
-	totalJobs := cfg.Jobs
+}
+
+func buildSinglePackageTest(
+	ctx context.Context,
+	host Host,
+	cfg build.Config,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	effectiveOverlay map[string][]byte,
+	testsGraph *packages.Graph,
+	tgt *testTarget,
+	multiPkg bool,
+	harness *testHarnessCache,
+	covState *testCoverState,
+	perPkgCoverProfile string,
+) (*builtTestPackage, *build.TestResult, error) {
+	dt, err := discoverPackageTests(tgt, effectiveOverlay)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dag: inspect tests for %s: %w", tgt.pkgPath, err)
+	}
+
+	needCover := covState != nil && covState.enabled
+	needAtomic := needCover && covState.mode == cover.ModeAtomic
+	virtualDir := filepath.Join(tgt.dir, testMainVirtualDirName)
+	harnessGraph, err := harness.get(cfg, spec, goTC, effectiveOverlay, virtualDir, tgt.goVersion, dt.TestMain != nil, needCover, needAtomic)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dag: load test harness for %s: %w", tgt.pkgPath, err)
+	}
+	testGraph, err := assembleTestGraph(tgt, testsGraph, harnessGraph, dt, virtualDir, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dag: assemble test graph for %s: %w", tgt.pkgPath, err)
+	}
+
+	var covInfo *testMainCoverInfo
+	if needCover {
+		covInfo, err = instrumentTestGraph(testGraph, tgt, testsGraph, dt, effectiveOverlay, covState)
+		if err != nil {
+			return nil, nil, fmt.Errorf("dag: instrument coverage for %s: %w", tgt.pkgPath, err)
+		}
+	}
+	testMainSrc, err := generateTestMainSourceWithCover(dt, covInfo)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dag: generate testmain for %s: %w", tgt.pkgPath, err)
+	}
+	testMainPath := filepath.Join(virtualDir, "_testmain.go")
+	testGraph.Roots[0].SourceOverlay[testMainPath] = slices.Clone(testMainSrc)
+	if err := checkTestGraphAcyclic(testGraph); err != nil {
+		return nil, nil, fmt.Errorf("dag: assemble test graph for %s: %w", tgt.pkgPath, err)
+	}
+
+	outPath, tmpDir, keepBin, err := resolveTestOutputPath(cfg, tgt, spec, multiPkg)
+	if err != nil {
+		return nil, nil, err
+	}
+	keepTmp := false
+	defer func() {
+		if !keepTmp && tmpDir != "" {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	buildCfg := cfg
+	buildCfg.Mode = build.ModeExe
+	buildCfg.OutputPath = outPath
+	buildCfg.LDFlags = withTestBinaryLDFlags(cfg.LDFlags)
+	cmdPkgs := slices.Clone(cfg.CmdLinePkgs)
+	addCmdPkg := func(p string) {
+		if p != "" && !slices.Contains(cmdPkgs, p) {
+			cmdPkgs = append(cmdPkgs, p)
+		}
+	}
+	addCmdPkg(tgt.pkgPath)
+	if tgt.internalNode != nil {
+		addCmdPkg(tgt.internalNode.PkgPath)
+	}
+	if tgt.externalNode != nil {
+		addCmdPkg(tgt.externalNode.PkgPath)
+	}
+	if len(testGraph.Roots) > 0 && testGraph.Roots[0] != nil {
+		addCmdPkg(testGraph.Roots[0].PkgPath)
+	}
+	buildCfg.CmdLinePkgs = cmdPkgs
+	if needCover {
+		buildCfg.Cover = true
+		buildCfg.CoverMode = string(covState.mode)
+	}
+	buildRes, buildErr := host.BuildWithGraph(traceBuildContext(ctx, tgt.pkgPath), buildCfg, testGraph)
+	if buildErr != nil {
+		emitBuildFailedOutput(cfg.Test.Stdout, tgt.pkgPath, buildErr, cfg.Test.JSON)
+		return nil, &build.TestResult{
+			PkgPath: tgt.pkgPath,
+			Passed:  false,
+		}, fmt.Errorf("dag: build test %s: %w", tgt.pkgPath, buildErr)
+	}
+	if cfg.Test.OnCompiled != nil {
+		if err := cfg.Test.OnCompiled(tgt.pkgPath, buildRes.OutputPath); err != nil {
+			return nil, &build.TestResult{
+				PkgPath: tgt.pkgPath,
+				Passed:  false,
+			}, err
+		}
+	}
+
+	compiledPath := ""
+	if keepBin {
+		compiledPath = buildRes.OutputPath
+	}
+	if cfg.Test.CompileOnly {
+		return nil, &build.TestResult{
+			PkgPath:     tgt.pkgPath,
+			Passed:      true,
+			Compiled:    compiledPath,
+			Diagnostics: buildRes.Diagnostics,
+		}, nil
+	}
+
+	keepTmp = true
+	return &builtTestPackage{
+		tgt:                tgt,
+		binPath:            buildRes.OutputPath,
+		tmpDir:             tmpDir,
+		compiledPath:       compiledPath,
+		perPkgCoverProfile: perPkgCoverProfile,
+		buildRes:           buildRes,
+	}, nil, nil
+}
+
+func execBuiltPackageTest(ctx context.Context, host Host, cfg build.Config, built *builtTestPackage) (*build.TestResult, error) {
+	defer built.cleanup()
+
+	releaseExec, err := acquireTestExecSlot(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseExec()
+
+	execTestOpts := cfg.Test
+	execTestOpts.CoverProfile = built.perPkgCoverProfile
+	binArgs := buildTestBinaryArgsForDir(execTestOpts, cfg.Dir)
+	finishExec := startTraceExec(ctx, built.tgt.pkgPath)
+	outBytes, dur, passed, execErr := runTestBinaryWithOutput(ctx, cfg, built.tgt, built.binPath, binArgs)
+	finishExec(passed, execErr)
+	res := &build.TestResult{
+		PkgPath:  built.tgt.pkgPath,
+		Passed:   passed,
+		Compiled: built.compiledPath,
+		Duration: dur,
+		Output:   outBytes,
+	}
+	if built.buildRes != nil {
+		res.Diagnostics = built.buildRes.Diagnostics
+	}
+	return res, execErr
+}
+
+func testPackageConcurrency(host Host, cfg build.Config, testableCount int) (workers, perPkgJobs, totalJobs int) {
+	totalJobs = cfg.Jobs
 	if totalJobs <= 0 {
 		totalJobs = max(runtime.GOMAXPROCS(0), 1)
 	}
-	workers = min(testableCount-1, min(totalJobs, maxParallelTestPackages))
+	if testableCount <= 1 || cfg.Jobs == 1 || cfg.Test.FailFast ||
+		cfg.OutputPath != "" || cfg.Test.CompileOnly || cfg.Test.JSON ||
+		cfg.Test.Verbose || cfg.Test.Bench != "" || cfg.Test.List != "" ||
+		hasTestProfileFlags(cfg.Test) {
+		return 1, cfg.Jobs, totalJobs
+	}
+	workers = min(testableCount, totalJobs)
 	if workers <= 1 {
-		return 1, cfg.Jobs
+		return 1, cfg.Jobs, totalJobs
+	}
+	if _, sharedPool := host.(PoolHost); sharedPool {
+		// With a shared Driver concurrency pool, every package build keeps the
+		// full totalJobs budget so any remaining tail package immediately uses
+		// 100% of available cores without oversubscribing when many packages run.
+		return workers, totalJobs, totalJobs
 	}
 	perPkgJobs = max(totalJobs/workers, 1)
-	return workers, perPkgJobs
+	return workers, perPkgJobs, totalJobs
+}
+
+// estimateTestTargetWeight scores each test target by transitive package and
+// source file counts so heavy test packages start first (LPT dispatch) while
+// stdout and results still flush in original CLI order.
+func estimateTestTargetWeight(tgt *testTarget, g *packages.Graph) int {
+	if tgt == nil || g == nil {
+		return 0
+	}
+	seen := make(map[string]struct{}, 32)
+	var stack []string
+	if tgt.internalNode != nil {
+		stack = append(stack, tgt.internalNode.ID)
+	}
+	if tgt.externalNode != nil {
+		stack = append(stack, tgt.externalNode.ID)
+	}
+	weight := 0
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		n := g.Node(id)
+		if n == nil {
+			continue
+		}
+		weight += len(n.GoFiles)*4 + len(n.AsmFiles)*16 + len(n.NativeFiles)*8 + 1
+		stack = append(stack, n.Imports...)
+	}
+	return weight
+}
+
+func orderTestableIndicesLPT(testableIdx []int, targets []*testTarget, testsGraph *packages.Graph) []int {
+	if len(testableIdx) <= 1 {
+		return testableIdx
+	}
+	type weightedIdx struct {
+		idx    int
+		weight int
+	}
+	items := make([]weightedIdx, len(testableIdx))
+	for i, idx := range testableIdx {
+		items[i] = weightedIdx{
+			idx:    idx,
+			weight: estimateTestTargetWeight(targets[idx], testsGraph),
+		}
+	}
+	slices.SortStableFunc(items, func(a, b weightedIdx) int {
+		if a.weight != b.weight {
+			return cmp.Compare(b.weight, a.weight)
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+	out := make([]int, len(items))
+	for i, it := range items {
+		out[i] = it.idx
+	}
+	return out
 }
 
 type targetSlot struct {
@@ -107,6 +348,12 @@ type targetSlot struct {
 	res  *build.TestResult
 	out  []byte
 	err  error
+}
+
+type readyExecJob struct {
+	idx    int
+	built  *builtTestPackage
+	outBuf *bytes.Buffer
 }
 
 func runTargetsParallel(
@@ -124,6 +371,7 @@ func runTargetsParallel(
 	perPkgProfiles []string,
 	workers int,
 	perPkgJobs int,
+	totalJobs int,
 ) ([]*build.TestResult, error) {
 	slots := make([]targetSlot, len(targets))
 	testableIdx := make([]int, 0, len(targets))
@@ -181,90 +429,106 @@ func runTargetsParallel(
 		return out
 	}
 
-	// Warm shared stdlib caches with the first testable package before
-	// fanning out so workers reuse cached L1/L2/L3 stdlib artifacts.
-	warmIdx := testableIdx[0]
 	mu.Lock()
 	flushLocked()
 	mu.Unlock()
-
 	if err := ctx.Err(); err != nil {
 		return collectResults(), err
 	}
-	warmCfg := cfg
-	var warmOut bytes.Buffer
-	if cfg.Test.Stdout != nil {
-		warmCfg.Test.Stdout = &warmOut
-	}
-	warmRes, warmErr := runSinglePackageTest(ctx, host, warmCfg, spec, goTC, effectiveOverlay, testsGraph, targets[warmIdx], multiPkg, harness, covState, perPkgProfiles[warmIdx])
-	mu.Lock()
-	slots[warmIdx] = targetSlot{
-		done: true,
-		res:  warmRes,
-		out:  warmOut.Bytes(),
-		err:  warmErr,
-	}
-	if warmErr != nil {
-		firstErrIdx = warmIdx
-		firstErr = warmErr
-	}
-	flushLocked()
-	if warmErr != nil && cfg.Test.Stdout != nil && len(slots[warmIdx].out) > 0 {
-		_, _ = cfg.Test.Stdout.Write(slots[warmIdx].out)
-	}
-	mu.Unlock()
-	if warmErr != nil {
-		return collectResults(), warmErr
-	}
 
-	remaining := testableIdx[1:]
 	pCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	poolCtx := attachConcurrencyPool(pCtx, host, totalJobs)
+
+	recordResult := func(idx int, res *build.TestResult, out []byte, err error) {
+		mu.Lock()
+		slots[idx] = targetSlot{
+			done: true,
+			res:  res,
+			out:  out,
+			err:  err,
+		}
+		if err != nil {
+			isDerivedCancel := errors.Is(err, context.Canceled) && ctx.Err() == nil
+			if firstErr == nil || (!isDerivedCancel && (errors.Is(firstErr, context.Canceled) || idx < firstErrIdx)) {
+				firstErrIdx = idx
+				firstErr = err
+			}
+			cancel()
+		}
+		flushLocked()
+		mu.Unlock()
+	}
+
+	// Decouple test compilation+linking from binary execution: build workers
+	// push linked test binaries into execCh and immediately pick up the next
+	// package while a dedicated bounded exec pool runs test binaries in parallel.
+	workOrder := orderTestableIndicesLPT(testableIdx, targets, testsGraph)
+	execCh := make(chan readyExecJob, len(workOrder))
+	nExecWorkers := min(len(workOrder), max(totalJobs, 1))
+	var execWG sync.WaitGroup
+	execWG.Add(nExecWorkers)
+	for range nExecWorkers {
+		go func() {
+			defer execWG.Done()
+			for job := range execCh {
+				if pCtx.Err() != nil {
+					job.built.cleanup()
+					recordResult(job.idx, nil, nil, pCtx.Err())
+					continue
+				}
+				execCfg := cfg
+				if cfg.Test.Stdout != nil {
+					execCfg.Test.Stdout = job.outBuf
+				}
+				res, err := execBuiltPackageTest(poolCtx, host, execCfg, job.built)
+				recordResult(job.idx, res, job.outBuf.Bytes(), err)
+			}
+		}()
+	}
 
 	var nextWork atomic.Int64
-	var wg sync.WaitGroup
-	nWorkers := min(workers, len(remaining))
-	wg.Add(nWorkers)
-	for range nWorkers {
+	var buildWG sync.WaitGroup
+	nBuildWorkers := min(workers, len(workOrder))
+	buildWG.Add(nBuildWorkers)
+	for range nBuildWorkers {
 		go func() {
-			defer wg.Done()
+			defer buildWG.Done()
 			for {
 				if pCtx.Err() != nil {
 					return
 				}
 				pos := int(nextWork.Add(1) - 1)
-				if pos >= len(remaining) {
+				if pos >= len(workOrder) {
 					return
 				}
-				idx := remaining[pos]
+				idx := workOrder[pos]
 				pkgCfg := cfg
 				pkgCfg.Jobs = perPkgJobs
-				var outBuf bytes.Buffer
+				outBuf := &bytes.Buffer{}
 				if cfg.Test.Stdout != nil {
-					pkgCfg.Test.Stdout = &outBuf
+					pkgCfg.Test.Stdout = outBuf
 				}
-				res, err := runSinglePackageTest(pCtx, host, pkgCfg, spec, goTC, effectiveOverlay, testsGraph, targets[idx], multiPkg, harness, covState, perPkgProfiles[idx])
-				mu.Lock()
-				slots[idx] = targetSlot{
-					done: true,
-					res:  res,
-					out:  outBuf.Bytes(),
-					err:  err,
+				pkgCtx := attachPkgAffinity(poolCtx, host, pos+1)
+				built, res, err := buildSinglePackageTest(
+					pkgCtx, host, pkgCfg, spec, goTC, effectiveOverlay, testsGraph,
+					targets[idx], multiPkg, harness, covState, perPkgProfiles[idx],
+				)
+				if err != nil || built == nil {
+					recordResult(idx, res, outBuf.Bytes(), err)
+					continue
 				}
-				if err != nil {
-					isDerivedCancel := errors.Is(err, context.Canceled) && ctx.Err() == nil
-					if firstErr == nil || (!isDerivedCancel && (errors.Is(firstErr, context.Canceled) || idx < firstErrIdx)) {
-						firstErrIdx = idx
-						firstErr = err
-					}
-					cancel()
+				execCh <- readyExecJob{
+					idx:    idx,
+					built:  built,
+					outBuf: outBuf,
 				}
-				flushLocked()
-				mu.Unlock()
 			}
 		}()
 	}
-	wg.Wait()
+	buildWG.Wait()
+	close(execCh)
+	execWG.Wait()
 
 	mu.Lock()
 	flushLocked()

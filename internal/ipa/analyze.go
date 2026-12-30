@@ -238,8 +238,16 @@ func (a *analyzeState) indexSummaries(summaries []*goir.RawSummary) {
 			// A concrete definition (!IsDecl) must always win over a bodyless
 			// //go:linkname declaration (IsDecl) regardless of alphabetical
 			// package ordering (e.g. runtime defining sync.runtime_notifyListWait
-			// or time.Sleep while sync/time declare bodyless stubs).
-			if prev, exists := a.funcBySym[fs.Sym]; !exists || (prev.fs.IsDecl && !fs.IsDecl) {
+			// or time.Sleep while sync/time declare bodyless stubs). When two
+			// concrete definitions of the same linkonce generic instantiation
+			// exist across a shared stdlib package and a non-shared package,
+			// prefer the shared stdlib definition so shared stdlib SliceHash
+			// stays invariant across entry packages.
+			prev, exists := a.funcBySym[fs.Sym]
+			preferCur := !exists ||
+				(prev.fs.IsDecl && !fs.IsDecl) ||
+				(!prev.fs.IsDecl && !fs.IsDecl && !a.requestedSharedStd[prev.pkgPath] && a.requestedSharedStd[pkgPath])
+			if preferCur {
 				a.funcBySym[fs.Sym] = funcRecord{pkgPath: pkgPath, fs: fs}
 			}
 		}
