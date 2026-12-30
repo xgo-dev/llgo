@@ -542,13 +542,6 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 		rtWakeP()
 		return false
 	}
-	if rtMultiM != 0 {
-		if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
-			if uint32(ext>>32) > 0 || (uint32(ext) > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
-				rtWakeExtPoller()
-			}
-		}
-	}
 
 	var t *tlsState
 	if mp != nil && mp.tls != nil {
@@ -592,6 +585,13 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 	mp.pendingUnwindEx = nil
 
 	for hops := 0; hops < rtCoroChainMaxHops; hops++ {
+		if startMultiM != 0 {
+			if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 && rtAtomicLoadSeq32(&rtNetpollOwner) == 0 {
+				if uint32(ext>>32) > 0 || (uint32(ext) > 0 && rtAtomicLoadSeq64(&rtTimerActiveMask) != 0) {
+					rtWakeExtPoller()
+				}
+			}
+		}
 		if prevG != nil {
 			mp.lockedThread = int32(gp.lockedCount)
 		}

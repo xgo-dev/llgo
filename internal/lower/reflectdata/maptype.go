@@ -260,27 +260,9 @@ func (e *emitter) maybeEmitSyntheticPtrType(t goir.Type, methods []concreteMetho
 	if len(ptrMethods) == 0 {
 		return ""
 	}
-	emitMethods := ptrMethods
-	if !wantPtrToThis && e.opts.PruneMethodTables && !e.opts.KeepMethodMetadata {
-		emitMethods = nil
-		for _, m := range ptrMethods {
-			if e.isLiveConcreteMethod(m) {
-				emitMethods = append(emitMethods, m)
-			}
-		}
-		if len(emitMethods) == 0 {
-			return ""
-		}
-	} else if e.opts.PruneMethodTables && e.opts.KeepMethodMetadata {
-		emitMethods = nil
-		for _, m := range ptrMethods {
-			if isExportedName(m.name) || e.isLiveConcreteMethod(m) {
-				emitMethods = append(emitMethods, m)
-			}
-		}
-		if len(emitMethods) == 0 {
-			return ""
-		}
+	emitMethods := e.filterUncommonMethods(ptrMethods, true)
+	if len(emitMethods) == 0 {
+		return ""
 	}
 	ptrLinkage := lir.LinkOnceODR
 	if isAuthoritativeMethods || wantWeakPtr {

@@ -227,6 +227,7 @@ func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Op
 	var liveMethodNames map[string]bool
 	var dropStructFields func(string) bool
 	var typelinkVisible func(string) bool
+	var methodCallable func(string) bool
 	pruneMT := false
 	keepMethodMeta := false
 	skipTypelinks := false
@@ -245,12 +246,15 @@ func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Op
 		closedDomain := facts.ClosedTypeDomain()
 		skipTypelinks = !sharedStd && closedDomain && !facts.NeedsTypeLinksForPkg(pkgPath)
 		openWorldTypelinks = sharedStd || caps.PluginHostOpenWorld || caps.UsesDirectTypeLinks || !closedDomain
-		if !sharedStd && closedDomain && !caps.UsesDirectTypeLinks {
+		if !openWorldTypelinks {
 			dropStructFields = func(typeKey string) bool {
 				return facts.CanDropStructFieldsForPkg(pkgPath, typeKey)
 			}
 			typelinkVisible = func(typeKey string) bool {
 				return facts.IsReflectVisibleTypeForPkg(pkgPath, typeKey)
+			}
+			methodCallable = func(sym string) bool {
+				return !facts.HasFunc(sym) || facts.MethodBodyCallable(sym)
 			}
 		}
 	}
@@ -262,6 +266,7 @@ func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Op
 		DropStructFields:             dropStructFields,
 		SkipTypelinks:                skipTypelinks,
 		TypelinkVisible:              typelinkVisible,
+		MethodCallable:               methodCallable,
 		OpenWorldTypelinks:           openWorldTypelinks,
 		DemandDriven:                 facts != nil && !openWorldTypelinks,
 		LiveFuncs:                    liveFuncs,

@@ -382,9 +382,9 @@ jobs:
   macos:
     name: Packages (macOS arm64)
     needs: prepare
-    if: needs.prepare.outputs.run_code_ci == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -842,8 +842,6 @@ jobs:
       - name: Evaluate CI results
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_DRAFT: ${{ github.event.pull_request.draft }}
           PREPARE_RESULT: ${{ needs.prepare.result }}
           RUN_CODE_CI: ${{ needs.prepare.outputs.run_code_ci }}
           LINUX_RESULT: ${{ needs.linux.result }}
@@ -862,10 +860,6 @@ jobs:
             echo "PASS: doc-only PR skipped code CI cleanly."
             exit 0
           fi
-          IS_DRAFT_PR="false"
-          if [[ "$EVENT_NAME" == "pull_request" && "$PR_DRAFT" == "true" ]]; then
-            IS_DRAFT_PR="true"
-          fi
           failed=0
           for pair in \
             "linux:${LINUX_RESULT}" \
@@ -877,10 +871,6 @@ jobs:
             job="${pair%%:*}"
             res="${pair#*:}"
             echo "  ${job}: ${res}"
-            if [[ "$job" == "macos" && "$IS_DRAFT_PR" == "true" && "$res" == "skipped" ]]; then
-              echo "    (allowed: macOS job skipped on Draft PR)"
-              continue
-            fi
             if [[ "$res" != "success" ]]; then
               failed=1
             fi

@@ -88,6 +88,7 @@ type analyzeState struct {
 	visTypeReachable        map[string]bool
 	visUnexpMethodKeys      map[string]bool
 	visConcreteUnexpMethods map[string][]string
+	visConcreteUnexpEdges   map[string][]deferredUnexpEdge
 	validImmutableGlobals   map[string]goir.ImmutableGlobalBinding
 	trace                   *maySuspendTrace
 	attrTrace               *attrTraceSet

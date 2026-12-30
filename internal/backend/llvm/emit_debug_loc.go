@@ -166,18 +166,16 @@ func isNonStackRuntimeGlueSym(sym string) bool {
 	return false
 }
 
-// valueNeedsLineTableInlChain reports whether v can appear on a runtime call
-// stack or synchronously trap, requiring !dbg / inlinedAt metadata in
-// lineTableOnly mode. Pure arithmetic, address calculations, non-stack runtime
-// glue, and non-faulting loads/stores omit !dbg metadata to slash .ll IR size,
-// clang parse time, and PCLN line/inline-range payload.
-func (e *emitter) valueNeedsLineTableInlChain(fs *funcState, v *lir.Value) bool {
+// valueNeedsLineTableDebugLoc reports whether v can appear on a runtime call
+// stack or synchronously trap, requiring exact !dbg / inlinedAt metadata in
+// lineTableOnly mode and preventing MachineOutliner from stripping its call or
+// trap site DebugLoc under -Os/-Oz. Pure arithmetic, address calculations,
+// non-stack runtime glue, and non-faulting loads/stores return false so
+// lineTableOnly IR stays compact and pure leaf functions remain outlinable.
+func valueNeedsLineTableDebugLoc(v *lir.Value, asyncUnwind bool) bool {
 	switch v.Op {
 	case lir.OpCall:
-		if isNonStackRuntimeGlueSym(v.AuxSym) {
-			return false
-		}
-		return true
+		return !isNonStackRuntimeGlueSym(v.AuxSym)
 	case lir.OpCallIndirect, lir.OpInlineAsm, lir.OpResume,
 		lir.OpSDiv, lir.OpUDiv, lir.OpSRem, lir.OpURem:
 		return true
@@ -185,10 +183,17 @@ func (e *emitter) valueNeedsLineTableInlChain(fs *funcState, v *lir.Value) bool 
 		return v.AuxSym == "llvm.trap" || v.AuxSym == "llvm.ubsantrap" || v.AuxSym == "llvm.debugtrap"
 	case lir.OpLoad, lir.OpStore, lir.OpAtomicLoad, lir.OpAtomicStore,
 		lir.OpAtomicRMW, lir.OpAtomicCmpXchg, lir.OpMemcpy, lir.OpMemmove, lir.OpMemset:
-		return e.opts.AsyncUnwind || fs.fn.Spec.HasAttr(lir.AttrUWTableAsync)
+		return asyncUnwind
 	default:
 		return false
 	}
+}
+
+// valueNeedsLineTableInlChain reports whether v can appear on a runtime call
+// stack or synchronously trap, requiring !dbg / inlinedAt metadata in
+// lineTableOnly mode.
+func (e *emitter) valueNeedsLineTableInlChain(fs *funcState, v *lir.Value) bool {
+	return valueNeedsLineTableDebugLoc(v, e.opts.AsyncUnwind || fs.fn.Spec.HasAttr(lir.AttrUWTableAsync))
 }
 
 func (e *emitter) debugLocForValue(fs *funcState, v *lir.Value) int {

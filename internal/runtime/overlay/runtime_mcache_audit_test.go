@@ -607,22 +607,32 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		t.Error("pprof_sampling.go:gcMProfSweep first guard must return immediately when gcMProfObjLen == 0")
 	}
 
-	// 8. gcMProfSweep must run AFTER gcProcessFinalizers and BEFORE gcSweepAll
-	// (not inside weakSweepClear / weakSweepClearImpl) so finalizer-resurrected
-	// objects remain marked and markBits are still intact when gcMProfSweep checks them.
+	// 8. gcSynctestSweep and gcMProfSweep must run AFTER gcProcessFinalizers
+	// and BEFORE gcSweepAll (never inside weakSweepClear / weakSweepClearImpl)
+	// so finalizer-resurrected objects keep their bubble/profile records and
+	// dead synctest entries are swept even when package weak is unused.
 	weakFuncs := parseFileFuncs("weak_ptr.go")
 	if fn := weakFuncs["weakSweepClearImpl"]; fn == nil {
 		t.Fatal("weak_ptr.go missing weakSweepClearImpl")
-	} else if hasIdent(fn, "gcMProfSweep") {
-		t.Error("weak_ptr.go:weakSweepClearImpl must not call gcMProfSweep before gcProcessFinalizers")
+	} else {
+		for _, bad := range []string{"gcMProfSweep", "gcSynctestSweep"} {
+			if hasIdent(fn, bad) {
+				t.Errorf("weak_ptr.go:weakSweepClearImpl must not call %s", bad)
+			}
+		}
 	}
 	hookFuncs := parseFileFuncs("hooks_demand.go")
 	if fn := hookFuncs["weakSweepClear"]; fn == nil {
 		t.Fatal("hooks_demand.go missing weakSweepClear")
-	} else if hasIdent(fn, "gcMProfSweep") {
-		t.Error("hooks_demand.go:weakSweepClear must not call gcMProfSweep before gcProcessFinalizers")
+	} else {
+		for _, bad := range []string{"gcMProfSweep", "gcSynctestSweep"} {
+			if hasIdent(fn, bad) {
+				t.Errorf("hooks_demand.go:weakSweepClear must not call %s", bad)
+			}
+		}
 	}
 	multiMFuncs := parseFileFuncs("gc_collect_multim.go")
+	concMarkFuncs := parseFileFuncs("gc_mark_concurrent.go")
 	for _, spec := range []struct {
 		file  string
 		funcs map[string]*ast.FuncDecl
@@ -630,17 +640,20 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	}{
 		{"gc_sweep.go", sweepFuncs, "rtGCEndMarkAndSweepImpl"},
 		{"gc_collect_multim.go", multiMFuncs, "gcCollectMultiM"},
+		{"gc_mark_concurrent.go", concMarkFuncs, "gcFinishConcurrentMarkSTW"},
 	} {
 		fn := spec.funcs[spec.name]
 		if fn == nil {
 			t.Fatalf("%s missing %s", spec.file, spec.name)
 		}
-		finPos, mprofPos, sweepPos := token.NoPos, token.NoPos, token.NoPos
+		finPos, synctestPos, mprofPos, sweepPos := token.NoPos, token.NoPos, token.NoPos, token.NoPos
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if ce, ok := n.(*ast.CallExpr); ok {
 				switch callName(ce.Fun) {
 				case "gcProcessFinalizers":
 					finPos = ce.Pos()
+				case "gcSynctestSweep":
+					synctestPos = ce.Pos()
 				case "gcMProfSweep":
 					mprofPos = ce.Pos()
 				case "gcSweepAll":
@@ -649,6 +662,9 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 			}
 			return true
 		})
+		if finPos == token.NoPos || synctestPos == token.NoPos || sweepPos == token.NoPos || synctestPos <= finPos || synctestPos >= sweepPos {
+			t.Errorf("%s:%s must call gcSynctestSweep after gcProcessFinalizers and before gcSweepAll (fin=%v synctest=%v sweep=%v)", spec.file, spec.name, finPos, synctestPos, sweepPos)
+		}
 		if finPos == token.NoPos || mprofPos == token.NoPos || sweepPos == token.NoPos || mprofPos <= finPos || mprofPos >= sweepPos {
 			t.Errorf("%s:%s must call gcMProfSweep after gcProcessFinalizers and before gcSweepAll (fin=%v mprof=%v sweep=%v)", spec.file, spec.name, finPos, mprofPos, sweepPos)
 		}
