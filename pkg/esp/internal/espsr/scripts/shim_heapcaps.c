@@ -96,15 +96,41 @@ static hc_pool_t *hc_pick(uint32_t caps) {
     return (caps & HC_CAP_SPIRAM) ? &hc_pools[1] : &hc_pools[0];
 }
 
+/* The static pools above are sized for the engine's working buffers; the
+ * WakeNet10 model load additionally copies its ~780 KiB flatbuffer out of
+ * the srmodels container through heap_caps_aligned_alloc(MALLOC_CAP_DEFAULT),
+ * which the internal-RAM pool cannot carry. Requests the pools cannot serve
+ * fall back to the collector heap (__wrap_malloc -> tinygogc Alloc, which
+ * parks large blocks in PSRAM): the returned block starts at the Go object,
+ * so both heap_caps_aligned_free and plain free() release it correctly
+ * (the plain free path goes through the runtime's __wrap_free -> Free).
+ * Only 16-byte-aligned requests can use that path. */
+extern void *__wrap_malloc(size_t size);
+extern void llgo_gc_free_unhooked(void *ptr);
+
+static int hc_in_pools(const void *ptr) {
+    const uint8_t *p = (const uint8_t *)ptr;
+    return (p >= hc_int_pool && p < hc_int_pool + sizeof(hc_int_pool)) ||
+           (p >= hc_psram_pool && p < hc_psram_pool + sizeof(hc_psram_pool));
+}
+
 static void *hc_head_alloc(hc_pool_t *p, size_t size, size_t alignment) {
-    void *raw = hc_alloc(p, (uint32_t)size + sizeof(hc_head_t) + alignment);
+    uint32_t need = (uint32_t)size + (uint32_t)sizeof(hc_head_t) + (uint32_t)alignment;
+    uint32_t total = (need + HC_ALIGN - 1) & ~(HC_ALIGN - 1u);
+    uint8_t *raw = NULL;
+    if (p != NULL) {
+        raw = hc_alloc(p, total);
+    }
     if (raw == NULL) {
-        return NULL;
+        if (alignment > HC_ALIGN || size == 0) {
+            return NULL;
+        }
+        return __wrap_malloc(size);
     }
     uintptr_t addr = ((uintptr_t)raw + sizeof(hc_head_t) + alignment - 1) &
                      ~(uintptr_t)(alignment - 1);
     hc_head_t *h = (hc_head_t *)(addr - sizeof(hc_head_t));
-    h->size = (uint32_t)size;
+    h->size = total;
     h->pool = (p == &hc_pools[1]) ? 1u : 0u;
     return (void *)addr;
 }
@@ -128,9 +154,13 @@ void __wrap_heap_caps_aligned_free(void *ptr) {
     if (ptr == NULL) {
         return;
     }
+    if (!hc_in_pools(ptr)) {
+        llgo_gc_free_unhooked(ptr);
+        return;
+    }
     hc_head_t *h = (hc_head_t *)((uint8_t *)ptr - sizeof(hc_head_t));
+    uint32_t total = h->size;
     hc_pool_t *p = &hc_pools[h->pool & 1u];
-    uint32_t total = (h->size + sizeof(hc_head_t) + HC_ALIGN - 1) & ~(HC_ALIGN - 1u);
     for (int i = 0; i < p->nblocks; i++) {
         if (p->blocks[i].base == (uint8_t *)h) {
             return; /* double free guard */
@@ -149,8 +179,7 @@ size_t __wrap_heap_caps_get_largest_free_block(uint32_t caps) {
 }
 
 size_t __wrap_heap_caps_get_free_size(uint32_t caps) {
-    hc_pool_t *p = hc_pick(caps);
-    return p->size - p->used;
+    return __wrap_heap_caps_get_largest_free_block(caps);
 }
 
 size_t __wrap_heap_caps_get_minimum_free_size(uint32_t caps) {

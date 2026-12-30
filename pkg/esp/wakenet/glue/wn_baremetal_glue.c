@@ -44,16 +44,23 @@ static char s_model_name[SRMODEL_STRING_LENGTH + 1];
 
 static int32_t s_create_rc;
 
-/* The wakenet kernels are the PIE (AI-instruction) assembly members of
- * libdl_lib.a, and on this core that extension stays off until the custom
- * state CSRs are enabled - the same helper esp-dl's AI targets call. */
+/* On the esp32s31 the wakenet kernels are the PIE (AI-instruction) assembly
+ * members of libdl_lib.a, and that extension stays off until the custom
+ * state CSRs are enabled - the same helper esp-dl's AI targets call. The
+ * esp32s3 has no PIE coprocessor: its kernels run directly. */
+#if defined(__riscv)
 void dl_esp32p4_sr_enable_ai_ins(void);
+#define WN_ENABLE_AI() dl_esp32p4_sr_enable_ai_ins()
+#else
+#define WN_ENABLE_AI() ((void)0)
+#endif
 
-/* The three job bodies core1.Run executes on core 1 (the PIE coprocessor
- * and the engine's AI state live on that core only: CSR 0x7F2 reads back 0
- * and the kernels trap as illegal on core 0). */
+/* The three job bodies the engine runs: on the esp32s31 core1.Run executes
+ * them on core 1 (the PIE coprocessor and the engine's AI state live on that
+ * core only: CSR 0x7F2 reads back 0 and the kernels trap as illegal on core
+ * 0); on the esp32s3 they run directly on core 0. */
 void llgo_wn_job_create(void) {
-    dl_esp32p4_sr_enable_ai_ins();
+    WN_ENABLE_AI();
     printf("wn: create begin model=%s\n", s_model_name);
     s_engine = s_iface->create(s_model_name, DET_MODE_90);
     printf("wn: create done engine=%p\n", s_engine);
@@ -64,7 +71,7 @@ static int16_t *s_det_pcm;
 static wakenet_state_t s_det_state;
 
 void llgo_wn_job_detect(void) {
-    dl_esp32p4_sr_enable_ai_ins();
+    WN_ENABLE_AI();
     s_det_state = s_iface->detect(s_engine, s_det_pcm);
 }
 

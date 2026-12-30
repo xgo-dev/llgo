@@ -1,11 +1,10 @@
-//go:build llgo && baremetal && esp32s31
+//go:build llgo && baremetal && (esp32s31 || esp32s3)
 
 package wakenet
 
 import (
 	"unsafe"
 
-	"github.com/xgo-dev/llgo/pkg/esp/core1"
 	"github.com/xgo-dev/llgo/pkg/esp/internal/espsr"
 	"github.com/xgo-dev/llgo/pkg/esp/internal/flash"
 	"github.com/xgo-dev/llgo/pkg/esp/pm"
@@ -42,8 +41,9 @@ func cDetectPCM(pcm *int16)
 //go:linkname cDetectState C.llgo_wn_detect_state
 func cDetectState() int32
 
-// The three engine calls run on HP core 1, where the PIE kernels and the
-// engine's AI state live; core1.Run hands each job body over.
+// The three engine calls run through the target's job dispatch: on the
+// esp32s31 the engine's PIE kernels and AI state live on HP core 1 (core1.Run
+// hands each job body over), on the esp32s3 they run directly on core 0.
 //
 //go:linkname cJobCreate C.llgo_wn_job_create
 func cJobCreate()
@@ -53,10 +53,6 @@ func cJobDetect()
 
 //go:linkname cJobDestroy C.llgo_wn_job_destroy
 func cJobDestroy()
-
-func wnCreateJob()  { cJobCreate() }
-func wnDetectJob()  { cJobDetect() }
-func wnDestroyJob() { cJobDestroy() }
 
 var (
 	opened   bool
@@ -103,7 +99,7 @@ func bringUp(cfg Config) error {
 		return ErrNotFound
 	}
 
-	if !core1.Ensure() {
+	if !ensureCore() {
 		return ErrCore1
 	}
 
@@ -127,7 +123,7 @@ func bringUp(cfg Config) error {
 	// keep the container reachable for the engine's lifetime
 	modelBuf = buf
 
-	if !core1.Run(wnCreateJob) {
+	if !runCreate() {
 		return ErrCore1
 	}
 	if code := cEngineOpen(cfg.ThresholdMilli); code != 0 {
@@ -164,7 +160,7 @@ func Detect(pcm []int16) (int32, error) {
 		return 0, ErrBadValue
 	}
 	cDetectPCM((*int16)(unsafe.Pointer(&pcm[0])))
-	if !core1.Run(wnDetectJob) {
+	if !runDetect() {
 		return 0, ErrCore1
 	}
 	code := cDetectState()
@@ -181,7 +177,7 @@ func Close() error {
 	if !opened {
 		return ErrNotReady
 	}
-	if !core1.Run(wnDestroyJob) {
+	if !runDestroy() {
 		return ErrCore1
 	}
 	opened = false

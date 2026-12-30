@@ -1,4 +1,4 @@
-//go:build !(llgo && baremetal && esp32s31)
+//go:build !(llgo && baremetal && (esp32s31 || esp32s3))
 
 package espsr
 

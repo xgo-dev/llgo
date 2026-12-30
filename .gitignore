@@ -18,6 +18,7 @@
 !pkg/esp/internal/mbedtls/_lib-f/*.a
 !pkg/esp/internal/mbedtls/_lib-s3/*.a
 !pkg/esp/internal/espsr/_lib/*.a
+!pkg/esp/internal/espsr/_lib-s3/*.a
 !pkg/esp/internal/opus/_lib/*.a
 
 llgo
