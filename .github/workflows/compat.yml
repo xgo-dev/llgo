@@ -119,7 +119,10 @@ jobs:
   compat-goroot:
     name: Compatibility GOROOT/test (Linux ${{ matrix.label }})
     needs: prepare
-    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'goroot'
+    # Offloaded to llgo-compat/ci-dev (goroot.yml) while build/run pipeline
+    # parallelism optimization is in progress (#3677); keep definition intact
+    # and runnable via manual workflow_dispatch (suite=goroot).
+    if: needs.prepare.outputs.suite == 'goroot'
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
     timeout-minutes: 30
     strategy:
@@ -313,7 +316,7 @@ jobs:
   windows-goroot-e2e:
     name: Compatibility GOROOT + e2e + extras (Windows amd64)
     needs: prepare
-    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'windows'
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'windows' || needs.prepare.outputs.suite == 'goroot'
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -357,6 +360,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GOMEMLIMIT: 2GiB
           GOGC: "50"
+          SUITE: ${{ needs.prepare.outputs.suite }}
         run: |
           set -euo pipefail
           CACHE_CLEAN="${LLGO_CACHE:-}"
@@ -370,15 +374,22 @@ jobs:
           trap 'rm -rf "$TMP_DIR"' EXIT
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
           "$TMP_DIR/llgo.exe" version
-          bash ./chore/ci_compat_extras.sh \
-            --llgo "$TMP_DIR/llgo.exe" \
-            --cache-dir "$LLGO_CACHE" \
-            --mode windows
-          bash ./chore/ci_compat_goroot.sh \
-            --llgo "$TMP_DIR/llgo.exe" \
-            --cache-dir "$LLGO_CACHE" \
-            --mode windows \
-            --profile windows-smoke
+          if [[ "${SUITE:-}" != "goroot" ]]; then
+            bash ./chore/ci_compat_extras.sh \
+              --llgo "$TMP_DIR/llgo.exe" \
+              --cache-dir "$LLGO_CACHE" \
+              --mode windows
+          fi
+          # Offloaded to llgo-compat/ci-dev (goroot.yml) while build/run pipeline
+          # parallelism optimization is in progress (#3677); keep runnable via
+          # manual workflow_dispatch (suite=goroot).
+          if [[ "${SUITE:-}" == "goroot" ]]; then
+            bash ./chore/ci_compat_goroot.sh \
+              --llgo "$TMP_DIR/llgo.exe" \
+              --cache-dir "$LLGO_CACHE" \
+              --mode windows \
+              --profile windows-smoke
+          fi
 
   linux-arm64:
     name: Native Linux arm64 packages and curated gate
