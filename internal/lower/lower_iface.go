@@ -597,7 +597,7 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 	for i := 1; i < v.NumArgs(); i++ {
 		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
 	}
-	if fl.pl.facts != nil && fl.pl.facts.UsesDynamicIfaceMethod() {
+	if fl.pl.facts != nil && fl.pl.facts.UsesDynamicIfaceMethodForPkg(fl.pl.pkg.PkgPath()) {
 		fl.emitDynamicIfaceClosureCtx(itab, nMethods, methodIdx)
 	}
 	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, true)
