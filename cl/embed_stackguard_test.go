@@ -33,7 +33,7 @@ func TestFiberStackGuardEmu(t *testing.T) {
 			assertESPRAMLayout(t, tgt, elfPath)
 			raw := runEspEmuFirmwareExpectFatal(t, emu, tgt, elfPath,
 				"fatal error: goroutine stack overflow")
-			filtered := filterEspEmuOutput(cltest.FilterEmulatorOutput(raw))
+			filtered := stackOverflowGolden(filterEspEmuOutput(cltest.FilterEmulatorOutput(raw)))
 			_, expected, err := cltest.ReadGolden("./_testgo/stackover/expect.txt")
 			if err != nil {
 				t.Fatal("ReadGolden failed:", err)
@@ -59,6 +59,26 @@ func TestS31FiberStackSafe(t *testing.T) {
 	elfPath := buildESPEmuELF(t, esp32s31BasicTarget, "./_testgo/stacksafe", t.TempDir())
 	assertESPRAMLayout(t, esp32s31BasicTarget, elfPath)
 	runESPEmuGolden(t, emu, esp32s31BasicTarget, elfPath, "./_testgo/stacksafe/expect.txt")
+}
+
+// stackOverflowGolden cuts the fatal-run output down to the golden form:
+// the program lines up to and including the fatal line. The guard's "[c]"
+// diagnostic carries build-specific addresses, and the halt EBREAK that
+// ends exit(2) is not a clean semihosting exit, so the emulator prints a
+// "Guru Meditation" register dump after the fatal line; neither belongs in
+// the golden.
+func stackOverflowGolden(out string) string {
+	var kept []string
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(line, "[c] ") {
+			continue
+		}
+		kept = append(kept, line)
+		if strings.HasPrefix(line, "fatal error: goroutine stack overflow") {
+			break
+		}
+	}
+	return strings.Join(kept, "\n") + "\n"
 }
 
 // runEspEmuFirmwareExpectFatal boots the ELF expecting the runtime to die

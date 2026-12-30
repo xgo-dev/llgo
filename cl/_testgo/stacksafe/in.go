@@ -21,6 +21,8 @@ package main
 
 import "runtime"
 
+const LLGoFiles = "shim.c"
+
 //go:noinline
 func rec(n int) int {
 	runtime.Gosched()

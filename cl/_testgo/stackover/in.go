@@ -21,6 +21,8 @@ package main
 
 import "runtime"
 
+const LLGoFiles = "shim.c"
+
 // rec/recNext recurse through each other, both //go:noinline: a plain
 // self-recursive helper whose result nobody observes collapses into a
 // Gosched self-loop at -Oz (the optimizer drops the never-descending
