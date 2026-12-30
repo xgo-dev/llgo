@@ -152,10 +152,11 @@ func pkgAffinityFrom(ctx context.Context) int {
 	return v
 }
 
-// selectTestSharedStdPkgs selects entry-independent standard library
-// dependency packages for KeepAllSafeStd during `llgo test` builds so
-// concurrent and sequential test packages share compiled midend/lower/LLVM
-// artifacts instead of recompiling runtime/testing/fmt/strings per test binary.
+// selectSharedStdPkgs selects entry-independent standard library dependency
+// packages for KeepAllSafeStd during `llgo test` builds and unoptimized (-O0)
+// executable builds so programs share compiled midend/lower/LLVM artifacts
+// instead of recompiling runtime/fmt/os/reflect per binary. Optimized builds
+// (-O1/-O2/-O3/-Os/-Oz) and LTO builds keep full closed-world stdlib pruning.
 func effectiveCohortAffinity(prep *preparedBuild, isShared bool, pkgAffinity int) int {
 	cohortBase := 1024
 	if prep != nil && prep.facts != nil && prep.facts.HasCCallback() {
@@ -167,8 +168,19 @@ func effectiveCohortAffinity(prep *preparedBuild, isShared bool, pkgAffinity int
 	return cohortBase + min(max(pkgAffinity, 0), 1023)
 }
 
-func selectTestSharedStdPkgs(ctx context.Context, cfg build.Config, prep *preparedBuild) []string {
-	if !isTestBuildMode(ctx) || prep == nil || prep.spec == nil {
+func isHeavyAppOnlyStdPkg(pkgPath string) bool {
+	return pkgPath == "net/http" ||
+		len(pkgPath) > len("net/http/") && pkgPath[:len("net/http/")] == "net/http/" ||
+		pkgPath == "crypto/tls" ||
+		pkgPath == "crypto/x509"
+}
+
+func selectSharedStdPkgs(ctx context.Context, cfg build.Config, prep *preparedBuild) []string {
+	if prep == nil || prep.spec == nil {
+		return nil
+	}
+	testMode := isTestBuildMode(ctx)
+	if !testMode && cfg.OptLevel != build.OptO0 {
 		return nil
 	}
 	explicitSizeOpt := cfg.OptLevel == build.OptOz || (cfg.OptLevel == build.OptOs && !cfg.OptLevelAutoPGO)
@@ -192,6 +204,9 @@ func selectTestSharedStdPkgs(ctx context.Context, cfg build.Config, prep *prepar
 		}
 		p := prep.pkgPathByID[node.ID]
 		if p == "" || p == prep.entryPkgPath {
+			continue
+		}
+		if !testMode && isHeavyAppOnlyStdPkg(p) {
 			continue
 		}
 		if isCmdLinePkg(cfg, prep, p, node.PkgPath) {
@@ -382,6 +397,32 @@ func (d *Driver) compileGoPkgWithFlight(
 	return nil
 }
 
+func computePkgAsmKeyAndLiveSyms(
+	b backend.Backend,
+	prep *preparedBuild,
+	pPath string,
+	l2 *l2Entry,
+	baseCodegenCfg [32]byte,
+) (manifestKey [32]byte, asmSigs map[string]plan9asm.FuncSig, asmGoAsmH string, asmSymAliases map[string]string, asmLiveSyms map[string]bool) {
+	asmSigs, asmGoAsmH, asmSymAliases = l2.asmMetaSnapshot()
+	var asmSalt [32]byte
+	if pPath == "reflect" && prep.facts != nil && !prep.facts.IsSharedStdPkg(pPath) && !prep.facts.ProgramCaps().PluginHostOpenWorld {
+		asmLiveSyms = make(map[string]bool, 2)
+		callReflect, callMethod := prep.facts.ReflectAsmReachable()
+		if callReflect {
+			asmLiveSyms["reflect.callReflect"] = true
+			asmSalt[0] |= 1
+		}
+		if callMethod {
+			asmLiveSyms["reflect.callMethod"] = true
+			asmSalt[0] |= 2
+		}
+		asmSalt[1] = 2
+	}
+	manifestKey = ObjectKey(b, computePreAsmKey(l2.l2Key, asmSigs, asmGoAsmH, asmSymAliases), asmSalt, baseCodegenCfg)
+	return manifestKey, asmSigs, asmGoAsmH, asmSymAliases, asmLiveSyms
+}
+
 func (d *Driver) compileAsmPkgWithFlight(
 	ctx context.Context,
 	cfg build.Config,
@@ -398,22 +439,8 @@ func (d *Driver) compileAsmPkgWithFlight(
 	counters *codegenCounters,
 	trace *traceRecorder,
 ) error {
-	asmSigs, asmGoAsmH, asmSymAliases := l2.asmMetaSnapshot()
-	var asmLiveSyms map[string]bool
-	var asmSalt [32]byte
-	if pPath == "reflect" && prep.facts != nil && !prep.facts.IsSharedStdPkg(pPath) && !prep.facts.ProgramCaps().PluginHostOpenWorld {
-		asmLiveSyms = make(map[string]bool, 2)
-		if prep.facts.Func("reflect.callReflect").Reachable() {
-			asmLiveSyms["reflect.callReflect"] = true
-			asmSalt[0] |= 1
-		}
-		if prep.facts.Func("reflect.callMethod").Reachable() {
-			asmLiveSyms["reflect.callMethod"] = true
-			asmSalt[0] |= 2
-		}
-		asmSalt[1] = 2
-	}
-	pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, asmSigs, asmGoAsmH, asmSymAliases), asmSalt, baseCodegenCfg)
+	manifestKey, asmSigs, asmGoAsmH, asmSymAliases, asmLiveSyms := computePkgAsmKeyAndLiveSyms(d.backend, prep, pPath, l2, baseCodegenCfg)
+	pl.asmManifestKey = manifestKey
 	if !cfg.ForceRebuild {
 		if refs, hit := loadKeyManifestRefs(diskCache, pl.asmManifestKey, true); hit {
 			pl.asmHit = true

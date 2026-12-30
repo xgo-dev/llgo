@@ -19,10 +19,17 @@ import (
 )
 
 func runCase(t *testing.T, repoRoot, goroot, goCmd, llgoBin string, tc testCase, buildTimeout, runTimeout time.Duration) error {
+	return runCaseWithImportCfg(t, repoRoot, goroot, goCmd, llgoBin, "", tc, buildTimeout, runTimeout)
+}
+
+func runCaseWithImportCfg(t *testing.T, repoRoot, goroot, goCmd, llgoBin, stdlibImportCfg string, tc testCase, buildTimeout, runTimeout time.Duration) error {
 	t.Helper()
 	opts, err := parseDirectiveOptions(tc.Directive, tc.DirectiveArg, runTimeout)
 	if err != nil {
 		return err
+	}
+	if stdlibImportCfg != "" {
+		opts.ExtraEnv = upsertEnv(opts.ExtraEnv, "STDLIB_IMPORTCFG="+stdlibImportCfg)
 	}
 	externalBaseline, err := needsExternalCgoBaseline(runtime.GOOS, runtime.GOARCH, tc)
 	if err != nil {

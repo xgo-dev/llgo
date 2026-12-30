@@ -251,6 +251,23 @@ type ProgramFacts struct {
 	loopPreemptActive   bool            // True when cooperative loop-backedge preemption is enabled for this program
 	closedTypeDomain    bool            // True when Analyze proved closed-world interface/reflect type visibility
 	visibleTypes        map[string]bool // Whole-program reflect-visible / interface-domain canonical type keys
+
+	detailOnce              sync.Once
+	detailRaw               []byte
+	detailDecoded           bool
+	summaryQuickFlagsSet    bool
+	reflectCallReflectReach bool
+	reflectCallMethodReach  bool
+	mainMaySuspend          bool
+}
+
+func (p *ProgramFacts) ensureDetails() {
+	if p == nil || len(p.detailRaw) == 0 {
+		return
+	}
+	p.detailOnce.Do(func() {
+		_ = p.decodeDetails()
+	})
 }
 
 // unknownFuncFacts is the conservative fallback returned for any symbol
@@ -278,6 +295,7 @@ func (p *ProgramFacts) Func(sym string) FuncFacts {
 	if p == nil {
 		return unknownFuncFacts
 	}
+	p.ensureDetails()
 	if ff, ok := p.funcs[sym]; ok {
 		return ff
 	}
@@ -291,13 +309,18 @@ func (p *ProgramFacts) HasFunc(sym string) bool {
 	if p == nil {
 		return false
 	}
+	p.ensureDetails()
 	_, ok := p.funcs[sym]
 	return ok
 }
 
 // FuncSyms returns the sorted list of all function symbols indexed in p.
 func (p *ProgramFacts) FuncSyms() []string {
-	if p == nil || len(p.funcs) == 0 {
+	if p == nil {
+		return nil
+	}
+	p.ensureDetails()
+	if len(p.funcs) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(p.funcs))
@@ -307,14 +330,46 @@ func (p *ProgramFacts) FuncSyms() []string {
 	slices.Sort(out)
 	return out
 }
-func (p *ProgramFacts) IfaceSlot(slotKey string) IfaceSlotFacts { return p.ifaceSlots[slotKey] }
-func (p *ProgramFacts) HasCCallback() bool                      { return p.hasCCallback }
-func (p *ProgramFacts) HasPanicOnFault() bool                   { return p != nil && p.hasPanicOnFault }
-func (p *ProgramFacts) UsesMemProfile() bool                    { return p == nil || p.usesMemProfile }
-func (p *ProgramFacts) UsesNumCgoCall() bool                    { return p != nil && p.usesNumCgoCall }
-func (p *ProgramFacts) LoopPreemptActive() bool                 { return p != nil && p.loopPreemptActive }
-func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte       { return p.pkgSliceHash[pkgPath] }
-func (p *ProgramFacts) ClosedTypeDomain() bool                  { return p != nil && p.closedTypeDomain }
+func (p *ProgramFacts) IfaceSlot(slotKey string) IfaceSlotFacts {
+	if p == nil {
+		return IfaceSlotFacts{}
+	}
+	p.ensureDetails()
+	return p.ifaceSlots[slotKey]
+}
+func (p *ProgramFacts) HasCCallback() bool                { return p.hasCCallback }
+func (p *ProgramFacts) HasPanicOnFault() bool             { return p != nil && p.hasPanicOnFault }
+func (p *ProgramFacts) UsesMemProfile() bool              { return p == nil || p.usesMemProfile }
+func (p *ProgramFacts) UsesNumCgoCall() bool              { return p != nil && p.usesNumCgoCall }
+func (p *ProgramFacts) LoopPreemptActive() bool           { return p != nil && p.loopPreemptActive }
+func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte { return p.pkgSliceHash[pkgPath] }
+func (p *ProgramFacts) ClosedTypeDomain() bool            { return p != nil && p.closedTypeDomain }
+
+// ReflectAsmReachable reports whether reflect.callReflect and reflect.callMethod
+// are reachable, serving directly from compact summary metadata on lazy-decoded
+// cached plans without unpacking per-function detail tables.
+func (p *ProgramFacts) ReflectAsmReachable() (callReflect, callMethod bool) {
+	if p == nil {
+		return false, false
+	}
+	if p.summaryQuickFlagsSet {
+		return p.reflectCallReflectReach, p.reflectCallMethodReach
+	}
+	return p.Func("reflect.callReflect").Reachable(), p.Func("reflect.callMethod").Reachable()
+}
+
+// EntryMainMaySuspend reports whether the entry main function may suspend,
+// serving directly from compact summary metadata on lazy-decoded cached plans
+// for standard "main.main" entries without unpacking per-function detail tables.
+func (p *ProgramFacts) EntryMainMaySuspend(mainSym string) bool {
+	if p == nil {
+		return true
+	}
+	if p.summaryQuickFlagsSet && mainSym == "main.main" {
+		return p.mainMaySuspend
+	}
+	return p.Func(mainSym).MaySuspend()
+}
 func (p *ProgramFacts) UsesDynamicIfaceMethod() bool {
 	return p != nil && (p.caps.UsesDynamicIfaceMethod || p.caps.PluginHostOpenWorld)
 }
@@ -337,6 +392,7 @@ func (p *ProgramFacts) CanRejectInterfaceType(typeKey string) bool {
 	if p == nil || typeKey == "" || !p.closedTypeDomain || p.caps.UsesDirectTypeLinks {
 		return false
 	}
+	p.ensureDetails()
 	if p.visibleTypes[typeKey] {
 		return false
 	}
@@ -363,6 +419,7 @@ func (p *ProgramFacts) CanDropStructFields(typeKey string) bool {
 	if p == nil || typeKey == "" || !p.closedTypeDomain || p.caps.UsesDirectTypeLinks {
 		return false
 	}
+	p.ensureDetails()
 	if p.visibleTypes[typeKey] {
 		return false
 	}
@@ -388,6 +445,7 @@ func (p *ProgramFacts) IsReflectVisibleType(typeKey string) bool {
 	if p == nil || !p.closedTypeDomain || p.caps.UsesDirectTypeLinks {
 		return true
 	}
+	p.ensureDetails()
 	return p.visibleTypes[typeKey]
 }
 
@@ -434,6 +492,7 @@ func (p *ProgramFacts) IfaceSlotForPkg(pkgPath, slotKey string) IfaceSlotFacts {
 	if p == nil || p.IsSharedStdPkg(pkgPath) || p.UsesDynamicIfaceMethod() {
 		return IfaceSlotFacts{}
 	}
+	p.ensureDetails()
 	return p.ifaceSlots[slotKey]
 }
 
@@ -446,6 +505,7 @@ func (p *ProgramFacts) FuncSigMaySuspendForPkg(pkgPath, sigKey string) bool {
 	if p == nil || sigKey == "" || p.UsesDynamicIfaceMethod() || p.IsSharedStdPkg(pkgPath) || pkgPath == "runtime" {
 		return true
 	}
+	p.ensureDetails()
 	return !p.funcSigNoSuspend[sigKey]
 }
 
@@ -457,6 +517,7 @@ func (p *ProgramFacts) FuncSigMayPanicForPkg(pkgPath, sigKey string) bool {
 	if p == nil || sigKey == "" || p.UsesDynamicIfaceMethod() || p.IsSharedStdPkg(pkgPath) || pkgPath == "runtime" {
 		return true
 	}
+	p.ensureDetails()
 	return !p.funcSigNoPanic[sigKey]
 }
 
@@ -508,6 +569,7 @@ func (p *ProgramFacts) LiveMethodNamesForPkg(pkgPath string) []string {
 	if p == nil || p.NeedsAllMethodTablesForPkg(pkgPath) {
 		return nil
 	}
+	p.ensureDetails()
 	if len(p.liveMethodNames) == 0 {
 		return []string{}
 	}
@@ -522,6 +584,7 @@ func (p *ProgramFacts) InlineCandidate(sym string) (goir.FuncSummary, bool) {
 	if p == nil {
 		return goir.FuncSummary{}, false
 	}
+	p.ensureDetails()
 	fs, ok := p.inlineSummaries[sym]
 	if !ok || !fs.InlineCandidate {
 		return goir.FuncSummary{}, false
@@ -530,6 +593,10 @@ func (p *ProgramFacts) InlineCandidate(sym string) (goir.FuncSummary, bool) {
 }
 
 func (p *ProgramFacts) FactoryMethod(callSym, slotKey string) (string, bool) {
+	if p == nil {
+		return "", false
+	}
+	p.ensureDetails()
 	if len(p.factoryMethods) == 0 {
 		return "", false
 	}
@@ -541,6 +608,10 @@ func (p *ProgramFacts) FactoryMethod(callSym, slotKey string) (string, bool) {
 // existing factoryMethods entries once (thread-safe across concurrent Stage 4-7
 // workers). When factoryMethods is empty, returns (nil, nil) with zero allocations.
 func (p *ProgramFacts) ensureFactoryIndex() (map[string][]factorySlotEdge, map[string][]factoryCallEdge) {
+	if p == nil {
+		return nil, nil
+	}
+	p.ensureDetails()
 	if len(p.factoryMethods) == 0 {
 		return nil, nil
 	}
