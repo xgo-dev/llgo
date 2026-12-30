@@ -80,3 +80,4 @@ go.work*
 *.o
 *.obj
 pkg/esp/internal/espsr/scripts/obj/
+pkg/esp/internal/espsr/scripts/obj-s3/
