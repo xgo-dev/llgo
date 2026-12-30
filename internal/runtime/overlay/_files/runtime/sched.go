@@ -558,8 +558,11 @@ func rtWakeDirectParkedG(gp *g) {
 	wakeSeq := uint32(rtAtomicXadd32(&gp.mParkFutex, 1))
 	rtAtomicFence()
 	wokeLocked := rtLockedWorkerWake(gp, wakeSeq)
-	if wokeLocked || gp.usesDirectPark() || gp.role != gRoleNormal ||
-		rtAtomicLoadSeq32(&rtLockedMs) > 0 || rtAtomicLoadSeq64(&rtExtWaiters) != 0 {
+	// Publishing the wake lets gp resume and unlock its OS thread. Consult
+	// only atomic park state here. Go Ms register in rtLockedMs before
+	// sleeping. Direct foreign threads can also sleep without a poll ticket.
+	if wokeLocked || rtAtomicLoadSeq32(&rtLockedMs) > 0 || rtAtomicLoadSeq64(&rtExtWaiters) != 0 ||
+		rtAtomicLoadRelaxed32(&gp.execKind) != gExecStackless {
 		if rtSchedStatsOn {
 			rtSchedStatIncFutexWake()
 		}

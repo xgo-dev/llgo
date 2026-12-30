@@ -17,7 +17,10 @@ type semaWaiter struct {
 	next     *semaWaiter
 	woken    uint32
 	isInline bool
+	direct   bool // waiting on woken on the current M, not a suspended frame
 }
+
+const semaWakeDone = 2 // releasing M has finished accessing the direct waiter
 
 type leafSemaFrame struct {
 	hdr coroFrameHeader
@@ -183,7 +186,8 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 		lst.tail = w
 	}
 
-	if rtCanSuspend() {
+	w.direct = !rtCanSuspend()
+	if !w.direct {
 		gopark(waitReasonSema)
 		lst.lock.unlock()
 		var frameRaw unsafe.Pointer
@@ -204,8 +208,13 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	}
 	lst.lock.unlock()
 	rtMainWaitFlag(&w.woken)
+	// The flag can be observed before the waker finishes touching this G.
+	// Do not recycle the G or its inline waiter until the wake has returned.
+	for rtAtomicLoad32(&w.woken) != semaWakeDone {
+		rtProcPause()
+	}
 	if w.isInline {
-		w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false
 		gp.clearFlag(gFlagInlineSema)
 	}
 }
@@ -244,6 +253,18 @@ func rtSemaRelease(s *uint32, handoff bool) {
 			cur.next = nil
 			rtAtomicXadd32(&lst.nwait, -1)
 			gp := cur.g
+			if cur.direct {
+				lst.lock.unlock()
+				// Publish before waking so the waiter cannot go back to sleep.
+				// It is already waiting directly; do not inspect its lock depth
+				// again via goready after publishing the flag.
+				rtAtomicStore32(&cur.woken, 1)
+				if gp != nil && rtMultiM != 0 {
+					rtWakeDirectParkedG(gp)
+				}
+				rtAtomicStore32(&cur.woken, semaWakeDone)
+				return
+			}
 			rtAtomicStore32(&cur.woken, 1)
 			lst.lock.unlock()
 			if handoff {
