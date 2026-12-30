@@ -47,6 +47,9 @@ func compileWithConfig(
 	if err = os.MkdirAll(outputDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create compiled library cache %q: %w", outputDir, err)
 	}
+	if options.Archiver == "" {
+		options.Archiver = resolveArchiverForCC(options.CC)
+	}
 	ldflags = append(ldflags, "-nostdlib", "-L"+outputDir)
 
 	for _, group := range compileConfig.Groups {

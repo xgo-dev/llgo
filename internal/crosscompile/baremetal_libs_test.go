@@ -1,6 +1,9 @@
 package crosscompile
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/xgo-dev/llgo/target"
@@ -47,4 +50,87 @@ func TestResolveBareMetalLibsNoOpGuards(t *testing.T) {
 	if got, err := ResolveBareMetalLibs(cfg, noLibSpec, BareMetalLibOptions{}); err != nil || len(got.CFlags) != 0 || len(got.LDFlags) != 0 {
 		t.Fatalf("baremetal none libc/rtlib: got (%+v, %v), want empty nil", got, err)
 	}
+}
+
+func writeFakeTool(t *testing.T, dir, name string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" && filepath.Ext(name) == "" {
+		name += ".exe"
+	}
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestResolveArchiverForCCFallback(t *testing.T) {
+	// 1. Sibling llvm-ar next to CC wins over PATH candidates.
+	t.Run("sibling_preferred", func(t *testing.T) {
+		ccDir := t.TempDir()
+		pathDir := t.TempDir()
+		cc := writeFakeTool(t, ccDir, "clang")
+		sibAr := writeFakeTool(t, ccDir, "llvm-ar")
+		writeFakeTool(t, pathDir, "llvm-ar-23")
+		writeFakeTool(t, pathDir, "ar")
+		t.Setenv("PATH", pathDir)
+
+		if got := resolveArchiverForCC(cc); got != sibAr {
+			t.Fatalf("resolveArchiverForCC(%q) = %q, want sibling %q", cc, got, sibAr)
+		}
+	})
+
+	// 2. When sibling llvm-ar is absent, probe llvm-ar-23 -> llvm-ar -> ar in order.
+	t.Run("fallback_llvm_ar_23", func(t *testing.T) {
+		ccDir := t.TempDir()
+		pathDir := t.TempDir()
+		cc := writeFakeTool(t, ccDir, "clang")
+		ar23 := writeFakeTool(t, pathDir, "llvm-ar-23")
+		writeFakeTool(t, pathDir, "llvm-ar")
+		writeFakeTool(t, pathDir, "ar")
+		t.Setenv("PATH", pathDir)
+
+		if got := resolveArchiverForCC(cc); got != ar23 {
+			t.Fatalf("resolveArchiverForCC(%q) = %q, want %q", cc, got, ar23)
+		}
+	})
+
+	t.Run("fallback_llvm_ar", func(t *testing.T) {
+		ccDir := t.TempDir()
+		pathDir := t.TempDir()
+		cc := writeFakeTool(t, ccDir, "clang")
+		llvmAr := writeFakeTool(t, pathDir, "llvm-ar")
+		writeFakeTool(t, pathDir, "ar")
+		t.Setenv("PATH", pathDir)
+
+		if got := resolveArchiverForCC(cc); got != llvmAr {
+			t.Fatalf("resolveArchiverForCC(%q) = %q, want %q", cc, got, llvmAr)
+		}
+	})
+
+	t.Run("fallback_system_ar", func(t *testing.T) {
+		ccDir := t.TempDir()
+		pathDir := t.TempDir()
+		cc := writeFakeTool(t, ccDir, "clang")
+		// A directory named llvm-ar next to CC must be ignored.
+		if err := os.Mkdir(filepath.Join(ccDir, "llvm-ar"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sysAr := writeFakeTool(t, pathDir, "ar")
+		t.Setenv("PATH", pathDir)
+
+		if got := resolveArchiverForCC(cc); got != sysAr {
+			t.Fatalf("resolveArchiverForCC(%q) = %q, want %q", cc, got, sysAr)
+		}
+	})
+
+	t.Run("none_found", func(t *testing.T) {
+		ccDir := t.TempDir()
+		cc := writeFakeTool(t, ccDir, "clang")
+		t.Setenv("PATH", t.TempDir())
+
+		if got := resolveArchiverForCC(cc); got != "" {
+			t.Fatalf("resolveArchiverForCC(%q) = %q, want empty", cc, got)
+		}
+	})
 }

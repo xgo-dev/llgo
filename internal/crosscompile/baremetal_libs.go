@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/crosscompile/compile"
@@ -41,13 +42,22 @@ func bareMetalClangTriple(triple, cpu string) string {
 
 func resolveArchiverForCC(cc string) string {
 	if cc != "" {
-		cand := filepath.Join(filepath.Dir(cc), "llvm-ar")
-		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-			return cand
+		names := []string{"llvm-ar"}
+		if runtime.GOOS == "windows" {
+			names = []string{"llvm-ar.exe", "llvm-ar"}
+		}
+		dir := filepath.Dir(cc)
+		for _, name := range names {
+			cand := filepath.Join(dir, name)
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand
+			}
 		}
 	}
-	if p, err := exec.LookPath("llvm-ar"); err == nil {
-		return p
+	for _, name := range []string{"llvm-ar-23", "llvm-ar", "ar"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
 	}
 	return ""
 }
