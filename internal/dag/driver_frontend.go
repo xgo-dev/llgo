@@ -425,7 +425,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if planHit {
 		metrics.PlanCacheHit = true
 		for _, l2 := range l2ByPkg {
-			if l2 != nil && l2.summarySaved.Load() {
+			if l2 != nil && diskCache != nil && l2.summarySaved.Load() {
 				l2.clearRawSummary()
 			}
 		}
@@ -620,12 +620,9 @@ func (d *Driver) compileStage12Package(
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: goir %s: %w", pkgPath, err)
 	}
-	rawSum := gpkg.Summary()
-	if len(node.AsmFiles) > 0 && rawSum.Reach != nil {
-		rawSum.Reach.AsmRefs = extractNodeAsmRefs(pkgPath, node, effectiveOverlay, asmSymAliases)
-		if pkgPath == "reflect" {
-			attachReflectAsmStubEdges(rawSum)
-		}
+	rawSum := buildPackageRawSummary(gpkg, pkgPath, node, effectiveOverlay, asmSymAliases)
+	if rawSum == nil {
+		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: missing raw summary %s", pkgPath)
 	}
 	sumDigest := rawSum.Digest()
 	rawSumBytes, err := goir.EncodeRawSummary(rawSum)
