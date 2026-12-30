@@ -1,9 +1,12 @@
+//go:build !esp32s3
+
 package adc
 
 // The S31 calibration math, ported from the IDF's line-fitting scheme for
 // this chip (esp_adc/esp32s31/adc_cali_line_fitting.c) and its software
-// weight layer (esp_hal_ana_conv/adc_hal_sw_weight.c). No build tag: the
-// host test suite pins every step against the C formulas.
+// weight layer (esp_hal_ana_conv/adc_hal_sw_weight.c). The S31 side of the
+// build (!esp32s3); the host test suite pins every step against the C
+// formulas.
 //
 // The conversion chain for one raw sample:
 //

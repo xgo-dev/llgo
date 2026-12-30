@@ -1,6 +1,23 @@
-// Package adc drives the ESP32-S31 on-chip ADC (analog converter, the
-// esp_hal_ana_conv peripheral) from llgo-compiled Go code, in the IDF's
-// oneshot mode (esp_adc/adc_oneshot.h, the esp_adc component).
+// Package adc drives the ESP32-S31 and ESP32-S3 on-chip ADC (analog
+// converter, the esp_hal_ana_conv peripheral) from llgo-compiled Go code,
+// in the IDF's oneshot mode (esp_adc/adc_oneshot.h, the esp_adc
+// component).
+//
+// # The two chips
+//
+// The public API is the same on both chips; the guards (pad range,
+// attenuations, conversion width, default options) and the millivolt
+// calibration are per chip, in adc_chip_esp32s3.go / adc_chip_esp32s31.go
+// and the matching calibration files:
+//
+//   - S31: analog pads GPIO42..57 (ADC1 GPIO42..49 ch0..7, ADC2
+//     GPIO50..57 ch0..7), one attenuation (0 dB), 17-bit raw comparator
+//     vectors, line-fitting calibration.
+//   - S3: analog pads GPIO1..20 (ADC1 GPIO1..10 ch0..9, ADC2 GPIO11..20
+//     ch0..9), four attenuations (0 / 2.5 / 6 / 11 dB), 12-bit raw codes,
+//     curve-fitting calibration from the calibration eFuse (version 1).
+//
+// The S31's converter is documented first, then the S3's.
 //
 // It follows the pkg/esp package template (see pkg/esp/README.md): a
 // three-file Go split plus a thin C glue template. The driver is
@@ -69,6 +86,34 @@
 // undefined. Contentions the driver does detect surface as
 // ESP_ERR_TIMEOUT (0x107) — the driver's adc_lock_try_acquire and its
 // validity check both end there.
+//
+// # The S3's ADC, as the silicon defines it
+//
+// The S3 has the classic ESP32-generation SAR ADC: two units behind the
+// RTC controller in SENS (oneshot), with the APB digital controller left
+// to continuous mode (not bound):
+//
+//   - The analog pads are GPIO1..20: ADC1 owns GPIO1..10 (channels 0..9),
+//     ADC2 owns GPIO11..20 (channels 0..9). A pin outside that run is
+//     refused with ErrBadPin.
+//   - Four attenuations: Atten0dB (0 dB, ~950 mV full scale), Atten2_5dB,
+//     Atten6dB and Atten11dB (ADC_ATTEN_DB_12, ~3.1 V full scale).
+//   - The conversion width is fixed at 12 bits
+//     (ADC_LL_RTC_MIN/MAX_BITWIDTH = 12); Opts{Bitwidth} accepts Bitwidth12
+//     and BitwidthDefault (expanded to 12). DefaultOpts() picks Bitwidth12.
+//   - Read returns the raw 12-bit code the controller produces.
+//   - Calibration is the CURVE-FITTING scheme: the calibration eFuse
+//     (BLK_VERSION_MAJOR == 1) supplies the reference point (850 mV at the
+//     recorded digi code) for the linear first step, and per-unit /
+//     per-attenuation error-polynomial coefficients for the second step.
+//     An unburnt block has no scheme: ReadMillivolts reports
+//     ESP_ERR_NOT_SUPPORTED (0x106) exactly like the IDF scheme creation
+//     step. CaliEfuseVersion reports 1 when the block is burnt, 0 otherwise.
+//   - ADC2 shares the analog front end with the radio's power detector.
+//     The arbiter (fixed priority: PWDET 2 > RTC 1 > DIG 0) lets the radio
+//     win; a conversion stolen that way carries a non-zero flag in the
+//     result and Read/ReadMillivolts report ESP_ERR_TIMEOUT (0x107). ADC1
+//     is unaffected. Read ADC1 when the radio is active.
 //
 // # Lifecycle
 //
@@ -148,21 +193,23 @@ var ErrNotInit *esperr.Error
 // repeats the same segment value defensively.
 var ErrBadUnit *esperr.Error
 
-// ErrBadPin reports a pin that is not one of the S31's analog input pads
-// (GPIO42..57, see the package doc). The Go guard rejects the call before
-// anything crosses into C; the glue repeats the same segment value
-// defensively.
+// ErrBadPin reports a pin that is not one of the chip's analog input pads
+// (S31 GPIO42..57, S3 GPIO1..20; see the package doc). The Go guard
+// rejects the call before anything crosses into C; the glue repeats the
+// same segment value defensively.
 var ErrBadPin *esperr.Error
 
-// ErrBadAtten reports an attenuation the S31 does not have. The converter
-// supports exactly one attenuation (Atten0dB); anything else is refused by
-// the Go guard, and the glue repeats the same segment value defensively.
+// ErrBadAtten reports an attenuation the chip does not have: the S31
+// supports only Atten0dB, the S3 all four (Atten0dB .. Atten11dB). Anything
+// else is refused by the Go guard, and the glue repeats the same segment
+// value defensively.
 var ErrBadAtten *esperr.Error
 
-// ErrBadBitwidth reports a conversion width the S31 does not support. The
-// converter produces 17-bit results; Opts{Bitwidth} accepts Bitwidth17 and
-// BitwidthDefault (0, which the driver expands to 17), and refuses the
-// rest Go-side with the glue repeating the same segment value.
+// ErrBadBitwidth reports a conversion width the chip does not support: the
+// S31 produces 17-bit results (Bitwidth17), the S3 12-bit (Bitwidth12).
+// Opts{Bitwidth} accepts that width and BitwidthDefault (0, expanded to
+// the chip's width); the rest is refused Go-side with the glue repeating
+// the same segment value.
 var ErrBadBitwidth *esperr.Error
 
 // ErrCaliUnavailable reports that ReadMillivolts could not obtain the
@@ -219,82 +266,82 @@ func errOf(code int32) error {
 }
 
 // Unit identifies an ADC unit, numbered as the IDF numbers them
-// (ADC_UNIT_1 = 0, ADC_UNIT_2 = 1): Unit1 owns GPIO42..49, Unit2 owns
-// GPIO50..57. Each pkg/esp package is kept dependency-free, so this is a
-// separate type from the other packages' pin/unit types.
+// (ADC_UNIT_1 = 0, ADC_UNIT_2 = 1). Unit1 owns the first half of the
+// chip's analog pads (S31 GPIO42..49, S3 GPIO1..10), Unit2 the second (S31
+// GPIO50..57, S3 GPIO11..20). Each pkg/esp package is kept
+// dependency-free, so this is a separate type from the other packages'
+// pin/unit types.
 type Unit int32
 
 const (
-	// Unit1 is ADC_UNIT_1, the eight analog pads GPIO42..49. Reads on
-	// Unit1 are unaffected by WiFi activity.
+	// Unit1 is ADC_UNIT_1. On the S31 it is the eight analog pads
+	// GPIO42..49; on the S3 GPIO1..10. Reads on Unit1 are unaffected by
+	// WiFi activity.
 	Unit1 Unit = 0
-	// Unit2 is ADC_UNIT_2, the eight analog pads GPIO50..57. ADC2 shares
-	// the analog front end with the radio and there is no arbiter: while
-	// WiFi is active its conversion results are not guaranteed (see the
-	// package doc).
+	// Unit2 is ADC_UNIT_2. On the S31 it is GPIO50..57 (no arbiter:
+	// while WiFi is active its results are not guaranteed); on the S3
+	// GPIO11..20, where the arbiter arbitrates ADC2 between the RTC
+	// oneshot controller and the radio's power detector (a stolen
+	// conversion returns the invalid flag and the read reports
+	// ESP_ERR_TIMEOUT).
 	Unit2 Unit = 1
 )
 
 // Pin identifies a GPIO by number (same numbering as the gpio package;
 // each pkg/esp package is kept dependency-free, so this is a separate
-// type). The S31's analog pads are the contiguous run GPIO42..57:
-// Unit1 GPIO42..49 (channels 0..7), Unit2 GPIO50..57 (channels 0..7).
+// type). The analog pads are the chip's contiguous pad run: on the S31
+// GPIO42..57 (Unit1 GPIO42..49 ch0..7, Unit2 GPIO50..57 ch0..7), on the
+// S3 GPIO1..20 (Unit1 GPIO1..10 ch0..9, Unit2 GPIO11..20 ch0..9).
 type Pin int32
 
-// The S31 analog pad range, read off soc/adc_channel.h (the chip's own
-// pad table: ADC1_GPIO42_CHANNEL .. ADC2_CHANNEL_7_GPIO_NUM). The binding
-// pins it as the Go-side pin guard; the glue repeats the generic GPIO
-// range [0, 64) defensively and the driver's io->channel map answers for
-// anything in between.
-const (
-	minADCPin Pin = 42
-	maxADCPin Pin = 57
-)
-
-// validPin reports whether p is one of the S31's analog input pads.
-func validPin(p Pin) bool { return p >= minADCPin && p <= maxADCPin }
-
 // Atten selects an ADC attenuation. The S31's converter has exactly one
-// attenuation stage; the type and constant exist so the API matches the
-// IDF's per-channel config shape and future chips with a real selector
-// need no signature change.
+// attenuation stage (Atten0dB); the S3 has the classic four-tap selector
+// (Atten0dB .. Atten11dB).
 type Atten int32
 
-// Atten0dB is ADC_ATTEN_DB_0 - the only attenuation the S31's converter
-// implements (SOC_ADC_ATTEN_NUM = 1). The classic 2.5/6/11 dB recipe of
-// the ESP32-generation SAR ADC does not exist on this chip.
-const Atten0dB Atten = 0
+// The S3's attenuations, the IDF's ADC_ATTEN_DB_* values (adc_types.h:
+// 0 = 0 dB, 1 = 2.5 dB, 2 = 6 dB, 3 = 11/12 dB). The S31 accepts only
+// Atten0dB.
+const (
+	// Atten0dB is ADC_ATTEN_DB_0: no input attenuation, the narrowest
+	// full-scale range (about 950 mV on the S3).
+	Atten0dB Atten = 0
+	// Atten2_5dB is ADC_ATTEN_DB_2_5 (S3 only).
+	Atten2_5dB Atten = 1
+	// Atten6dB is ADC_ATTEN_DB_6 (S3 only).
+	Atten6dB Atten = 2
+	// Atten11dB is ADC_ATTEN_DB_12, the IDF v6 name for the classic
+	// 11 dB tap (S3 only; full scale about 3.1 V).
+	Atten11dB Atten = 3
+)
 
 // Bitwidth selects the oneshot conversion width. The S31 produces 17-bit
-// conversion results; the driver accepts exactly that width or the DEFAULT
-// placeholder, which it expands to 17 itself.
+// conversion results, the S3 12-bit; each chip accepts its own width or
+// the DEFAULT placeholder, which it expands to that width itself.
 type Bitwidth int32
 
 const (
 	// BitwidthDefault is ADC_BITWIDTH_DEFAULT: the driver picks its
-	// maximum width (17 on this chip).
+	// maximum width (17 on the S31, 12 on the S3).
 	BitwidthDefault Bitwidth = 0
 	// Bitwidth17 is the S31's oneshot conversion width
 	// (ADC_LL_RTC_MIN_BITWIDTH = ADC_LL_RTC_MAX_BITWIDTH = 17).
 	Bitwidth17 Bitwidth = 17
+	// Bitwidth12 is the S3's oneshot conversion width
+	// (ADC_LL_RTC_MIN_BITWIDTH = ADC_LL_RTC_MAX_BITWIDTH = 12).
+	Bitwidth12 Bitwidth = 12
 )
 
-// validBitwidth reports whether w is one of the two accepted widths.
-func validBitwidth(w Bitwidth) bool { return w == BitwidthDefault || w == Bitwidth17 }
-
-// Opts carries the per-unit options Init accepts. The S31 has no
-// attenuation selector and no width selector beyond the fixed 17-bit
-// conversion, so Bitwidth is the whole surface; the struct exists so a
-// future chip with real options needs no signature change.
+// Opts carries the per-unit options Init accepts. Neither chip has a
+// width selector beyond its fixed conversion width, so Bitwidth is the
+// whole surface; the struct exists so a future chip with real options
+// needs no signature change.
 type Opts struct {
 	// Bitwidth is the unit's oneshot conversion width (BitwidthDefault or
-	// Bitwidth17; anything else is refused with ErrBadBitwidth).
+	// the chip's width - Bitwidth17 on the S31, Bitwidth12 on the S3;
+	// anything else is refused with ErrBadBitwidth).
 	Bitwidth Bitwidth
 }
-
-// DefaultOpts returns the options a sensor-reading program wants: the
-// chip's real conversion width (17 bits), explicitly.
-func DefaultOpts() Opts { return Opts{Bitwidth: Bitwidth17} }
 
 // Init brings one ADC unit up: creates the driver's oneshot unit handle
 // (default clock source, ULP disabled) and records the unit's conversion
@@ -325,7 +372,7 @@ func Config(pin Pin, atten Atten) error {
 	if !validPin(pin) {
 		return errOf(errBadPin)
 	}
-	if atten != Atten0dB {
+	if !validAtten(atten) {
 		return errOf(errBadAtten)
 	}
 	return errOf(config_(int32(pin), int32(atten)))
@@ -353,15 +400,17 @@ func Read(pin Pin) (uint32, error) {
 }
 
 // ReadMillivolts runs one oneshot conversion on the pin's channel and
-// converts it through the chip's calibration: the LINE-FITTING scheme, the
-// only scheme the S31 compiles with, applied channel-aware (the scheme
-// keeps separate characteristics for the N and P sides; the classic
-// channel-blind adc_cali_raw_to_voltage is not supported on this chip).
-// The conversion values come from the chip's calibration eFuse when that
-// block is burnt and from the nominal scale otherwise - CaliEfuseVersion
-// tells the two regimes apart, and the binding never invents a number the
-// driver did not produce (a failed calibration-handle creation fails the
-// call with ErrCaliUnavailable).
+// converts it through the chip's calibration. On the S31 that is the
+// LINE-FITTING scheme (applied channel-aware: separate characteristics for
+// the N and P sides), which falls back to the nominal scale when the eFuse
+// block is unburnt. On the S3 it is the CURVE-FITTING scheme: the
+// calibration eFuse (version 1) supplies the reference point and the
+// error-polynomial coefficients; the conversion reports ESP_ERR_NOT_SUPPORTED
+// (0x106) when the eFuse calibration block is not burnt, exactly like the
+// IDF scheme's creation step. CaliEfuseVersion tells the two regimes apart,
+// and the binding never invents a number the driver did not produce (a
+// failed calibration-handle creation on the S31 fails the call with
+// ErrCaliUnavailable).
 //
 // The same Config-first and timeout semantics as Read apply.
 func ReadMillivolts(pin Pin) (int32, error) {
@@ -388,12 +437,12 @@ func Deinit(u Unit) error {
 }
 
 // CaliEfuseVersion reports the version of the chip's ADC calibration
-// eFuse block, the exact value the line-fitting scheme keys its
-// characteristics on: 0 means the block is not burnt (the scheme runs the
-// nominal scale - readings are model-corrected, not eFuse-corrected) and
-// >= 1 means the burnt characteristics are in use. It is a chip-level
-// query, independent of Init; on a host build it reports the stub's
-// errUnsupported like every other entry.
+// eFuse block: 0 means the block is not burnt and >= 1 means the burnt
+// characteristics are in use. On the S31 the line-fitting scheme falls back
+// to the nominal scale for 0; on the S3 the curve-fitting scheme requires
+// version 1 (the burnt calibration block). It is a chip-level query,
+// independent of Init; on a host build it reports the stub's errUnsupported
+// like every other entry.
 func CaliEfuseVersion() (int32, error) {
 	var ver int32
 	if e := efuseVersion(&ver); e != 0 {

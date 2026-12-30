@@ -134,10 +134,27 @@ __attribute__((used, noreturn)) void _exit(int status) {
  * an IDF build.  Sequence from ESP-IDF v6.1.1: rtc_clk_init ->
  * rtc_clk_cpu_freq_to_pll_mhz -> clk_ll_bbpll_*.
  */
-extern void _regi2c_impl_write(uint8_t block, uint8_t host_id, uint8_t reg_add, uint8_t data);
-extern void _regi2c_impl_write_mask(uint8_t block, uint8_t host_id, uint8_t reg_add,
-                                    uint8_t msb, uint8_t lsb, uint8_t data);
-extern void ets_update_cpu_frequency(uint32_t cpu_freq_mhz);
+/* The three ROM entries live in esp32s3.rom.ld, which only the radio
+ * package links (LLGoPackage); a baremetal program without WiFi/BT does
+ * not pull the script in, so call the ROM by address - the same shape the
+ * C3 clock code uses. Addresses from esp32s3.rom.ld:445,1395-1396. */
+#define S3_ROM_ETS_UPDATE_CPU_FREQ 0x40001a4cu
+#define S3_ROM_REGI2C_WRITE        0x40005d60u
+#define S3_ROM_REGI2C_WRITE_MASK   0x40005d6cu
+
+static void s3_rom_regi2c_write(uint8_t block, uint8_t host_id, uint8_t reg_add, uint8_t data) {
+  ((void (*)(uint8_t, uint8_t, uint8_t, uint8_t))(uintptr_t)S3_ROM_REGI2C_WRITE)(block, host_id, reg_add, data);
+}
+
+static void s3_rom_regi2c_write_mask(uint8_t block, uint8_t host_id, uint8_t reg_add,
+                                     uint8_t msb, uint8_t lsb, uint8_t data) {
+  ((void (*)(uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t))(uintptr_t)S3_ROM_REGI2C_WRITE_MASK)(
+      block, host_id, reg_add, msb, lsb, data);
+}
+
+static void s3_rom_update_cpu_freq(uint32_t cpu_freq_mhz) {
+  ((void (*)(uint32_t))(uintptr_t)S3_ROM_ETS_UPDATE_CPU_FREQ)(cpu_freq_mhz);
+}
 
 #define ESP_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -150,13 +167,13 @@ void esp_s3_clk_init(void) {
   /* analog part: 480 MHz from 40 MHz XTAL, self-calibrating */
   ESP_REG32(0x6000E040u) &= ~(1u << 2);
   ESP_REG32(0x6000E040u) |= (1u << 3);
-  _regi2c_impl_write(0x66, 1, 4, 0x6B);
-  _regi2c_impl_write(0x66, 1, 2, 0x50);
-  _regi2c_impl_write(0x66, 1, 3, 8);
-  _regi2c_impl_write_mask(0x66, 1, 5, 2, 0, 0);
-  _regi2c_impl_write_mask(0x66, 1, 5, 6, 4, 0);
-  _regi2c_impl_write(0x66, 1, 6, 0x73);
-  _regi2c_impl_write_mask(0x66, 1, 9, 1, 0, 3);
+  s3_rom_regi2c_write(0x66, 1, 4, 0x6B);
+  s3_rom_regi2c_write(0x66, 1, 2, 0x50);
+  s3_rom_regi2c_write(0x66, 1, 3, 8);
+  s3_rom_regi2c_write_mask(0x66, 1, 5, 2, 0, 0);
+  s3_rom_regi2c_write_mask(0x66, 1, 5, 6, 4, 0);
+  s3_rom_regi2c_write(0x66, 1, 6, 0x73);
+  s3_rom_regi2c_write_mask(0x66, 1, 9, 1, 0, 3);
   while (!(ESP_REG32(0x6000E040u) & (1u << 24))) {
   }
   ESP_REG32(0x6000E040u) &= ~(1u << 3);
@@ -166,5 +183,5 @@ void esp_s3_clk_init(void) {
   ESP_REG32(0x600C0010u) = (ESP_REG32(0x600C0010u) & ~3u) | 2u;
   ESP_REG32(0x600C0060u) &= ~0x3FFu;
   ESP_REG32(0x600C0060u) = (ESP_REG32(0x600C0060u) & ~0xC00u) | (1u << 10);
-  ets_update_cpu_frequency(240);
+  s3_rom_update_cpu_freq(240);
 }

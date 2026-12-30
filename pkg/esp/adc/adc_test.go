@@ -1,4 +1,7 @@
-// Host-build tests for the adc surface. A host build has no analog
+//go:build !esp32s3
+
+// Host-build tests for the adc surface (the S31 side; the S3 guards have
+// their own tests under the esp32s3 tag). A host build has no analog
 // converter and no glue, so nothing here claims a unit exists: the tests
 // pin what the pure-Go layer owns - the S31 analog pad table and its
 // guard, the unit/atten/bitwidth guards, the internal error segment, and
