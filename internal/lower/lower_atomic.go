@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"slices"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
@@ -36,6 +38,9 @@ func (fl *funcLowerer) runtimeAtomicLoadOrder(v goir.Value, elemT goir.Type, phy
 		return 0, false
 	}
 	if v.HasFlag(goir.FlagRelaxedAtomic) {
+		if physKind == lir.PhysPtr && fl.pl.opts.Target != nil && slices.Contains(fl.pl.opts.Target.CFlags, "-fsanitize=thread") {
+			return lir.AtomicAcquire, true
+		}
 		return lir.AtomicMonotonic, true
 	}
 	if fl.pl.pkg.PkgPath() != "internal/runtime/atomic" {

@@ -478,6 +478,7 @@ func rtLockedMYield(mp *mState) {
 	if prevPanic == nil {
 		mp.activePanic = ehActivePanicPtr()
 	}
+	rtSaveSTWFrame(mp)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	if handToWorker {
 		rtAtomicFence()
@@ -498,6 +499,7 @@ func rtLockedMYield(mp *mState) {
 	if counted {
 		rtAtomicXadd32(&rtLockedMs, -1)
 	}
+	rtClearSTWFrame(mp)
 	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, rtAtomicLoadRelaxed32(&mp.preemptRunSeq)+1)
 	rtPreemptClearM(mp)
 	mp.activePanic = prevPanic

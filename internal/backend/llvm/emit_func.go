@@ -551,6 +551,10 @@ func (e *emitter) emitStackAlloc(fs *funcState, v *lir.Value) {
 	if align == 0 {
 		size := v.AuxInt
 		switch {
+		case e.rt.isWasm && size >= 8:
+			// Wasm32 has 4-byte addresses but 8-byte Go words. Lowering
+			// leaves word alignment implicit, including for WASI timestamps.
+			align = 8
 		case size >= e.rt.addrSize || size <= 0:
 			align = e.rt.addrSize
 		case size >= 4:

@@ -116,6 +116,10 @@ func rtAtomicLoadPtr(p *unsafe.Pointer) unsafe.Pointer { return *p }
 
 //go:noinline
 //go:nosplit
+func rtAtomicLoadRelaxedPtr(p *unsafe.Pointer) unsafe.Pointer { return *p }
+
+//go:noinline
+//go:nosplit
 //go:nowritebarrierrec
 func rtAtomicStorePtr(p *unsafe.Pointer, v unsafe.Pointer) { *p = v }
 

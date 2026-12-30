@@ -14,6 +14,7 @@ import (
 
 func probeClangSanitizerRuntime(t *testing.T, clangPath, flag string) bool {
 	t.Helper()
+	failClosed := flag == "-fsanitize=thread" && os.Getenv("CI") != "" && runtime.GOOS == "linux"
 	dir := t.TempDir()
 	src := filepath.Join(dir, "probe.c")
 	bin := filepath.Join(dir, "probe")
@@ -29,6 +30,9 @@ func probeClangSanitizerRuntime(t *testing.T, clangPath, flag string) bool {
 		}
 	}
 	if out, err := exec.Command(clangPath, args...).CombinedOutput(); err != nil {
+		if failClosed {
+			t.Fatalf("CI on Linux requires working %s runtime (%v): %s", flag, err, strings.TrimSpace(string(out)))
+		}
 		t.Logf("host clang lacks %s runtime (%v): %s", flag, err, strings.TrimSpace(string(out)))
 		return false
 	}
@@ -38,6 +42,9 @@ func probeClangSanitizerRuntime(t *testing.T, clangPath, flag string) bool {
 		return exec.CommandContext(ctx, bin).Run()
 	})
 	if err != nil {
+		if failClosed {
+			t.Fatalf("CI on Linux %s probe binary failed to run (%v)", flag, err)
+		}
 		t.Logf("host %s probe binary failed to run (%v)", flag, err)
 		return false
 	}
@@ -375,6 +382,9 @@ func TestE2E_Sanitizer_Race_NativeCleanAndDetection(t *testing.T) {
 	t.Parallel()
 	clangPath := requireClang(t)
 	if !probeClangSanitizerRuntime(t, clangPath, "-fsanitize=thread") {
+		if os.Getenv("CI") != "" && runtime.GOOS == "linux" {
+			t.Fatal("CI on Linux requires working ThreadSanitizer runtime")
+		}
 		t.Skip("host clang lacks working ThreadSanitizer runtime")
 	}
 	symEnv := tsanSymbolizerEnv(clangPath)
@@ -492,6 +502,8 @@ func main() {
 			t.Fatalf("unexpected locked wait output:\n%s", got)
 		}
 	})
+
+	runTSanDirectWakeSubtests(t, symEnv)
 
 	t.Run("unsynchronized_data_race_detected", func(t *testing.T) {
 		t.Parallel()

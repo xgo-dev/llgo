@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
@@ -33,6 +34,7 @@ func TestE2E_EHFaultClobberAndLinknameProvenance(t *testing.T) {
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/ehprov\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "frameless_leaf.c", ehFaultNativeFixturesC)
+	writeTestFile(t, modDir, "fault_defer_callers.go", ehFaultDeferCallersFixtureGo)
 	writeTestFile(t, modDir, "main.go", `package main
 
 import (
@@ -538,7 +540,8 @@ func testIndirectClobberLeafFaults() {
 
 func main() {
 	testIndirectClobberLeafFaults()
-	fmt.Println("FAULT_PROVENANCE_OK")
+	nonLeafN, leafN := testHardwareFaultDeferCallers()
+	fmt.Printf("FAULT_PROVENANCE_OK FAULT_NONLEAF=%d FAULT_LEAF=%d\n", nonLeafN, leafN)
 }
 `)
 
@@ -564,10 +567,10 @@ func main() {
 	}
 	cases := []modeCase{
 		{name: "O0_default", opt: build.OptO0, pcln: build.PCLNEmbedded, debugInfo: true},
-		{name: "O0_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: true},
+		{name: "O0_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-w"}},
 		{name: "O0_stripped_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
 		{name: "O2_default", opt: build.OptO2, pcln: build.PCLNEmbedded, debugInfo: true},
-		{name: "O2_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: true},
+		{name: "O2_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-w"}},
 		{name: "O2_stripped_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
 	}
 	if runtime.GOOS == "darwin" && spec.IsDarwin() {
@@ -582,94 +585,110 @@ func main() {
 	}
 	checkUnixFaultBounds := (runtime.GOOS == "darwin" || runtime.GOOS == "linux") &&
 		(runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64")
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			outDir := t.TempDir()
-			outBin := filepath.Join(outDir, "eh_prov_"+tc.name)
-			if spec.IsWindows() {
-				outBin += ".exe"
-			}
-			cfg := build.Config{
-				Dir:        modDir,
-				OutputPath: outBin,
-				Target:     spec,
-				Mode:       build.ModeExe,
-				OptLevel:   tc.opt,
-				GCProfile:  "precise",
-				CoroMode:   "stackless",
-				PCLNMode:   tc.pcln,
-				LTO:        tc.lto,
-				DebugInfo:  tc.debugInfo,
-				LDFlags:    tc.ldFlags,
-			}
-			res, err := drv.Build(context.Background(), cfg, ".")
-			if err != nil {
-				t.Fatalf("Build(%s): %v", tc.name, err)
-			}
-			var symSizes map[string]uint64
-			symBinPath := res.OutputPath
-			if checkUnixFaultBounds {
-				if slices.Contains(tc.ldFlags, "-s") {
-					// Build an unstripped twin with identical codegen/debug settings
-					// so stripped subtests run standalone with exact symbol sizes.
-					unstrippedCfg := cfg
-					unstrippedCfg.OutputPath = filepath.Join(outDir, "eh_prov_"+tc.name+"_syms")
-					unstrippedCfg.LDFlags = nil
-					ures, uerr := drv.Build(context.Background(), unstrippedCfg, ".")
-					if uerr != nil {
-						t.Fatalf("Build(%s unstripped twin): %v", tc.name, uerr)
-					}
-					symBinPath = ures.OutputPath
+	var mu sync.Mutex
+	gotFaultLines := make(map[string]string, len(cases))
+	t.Run("modes", func(t *testing.T) {
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				outDir := t.TempDir()
+				outBin := filepath.Join(outDir, "eh_prov_"+tc.name)
+				if spec.IsWindows() {
+					outBin += ".exe"
 				}
-				symSizes = readBinaryFuncSizes(t, symBinPath, wantBoundSyms)
-				if runtime.GOARCH == "arm64" {
-					verifyArm64FramelessLeaf(t, symBinPath, "llgo_test_frameless_leaf", symSizes["llgo_test_frameless_leaf"])
-					verifyArm64StackAllocNonLRLeaf(t, symBinPath, "llgo_test_stack_alloc_leaf", symSizes["llgo_test_stack_alloc_leaf"])
+				cfg := build.Config{
+					Dir:        modDir,
+					OutputPath: outBin,
+					Target:     spec,
+					Mode:       build.ModeExe,
+					OptLevel:   tc.opt,
+					GCProfile:  "precise",
+					CoroMode:   "stackless",
+					PCLNMode:   tc.pcln,
+					LTO:        tc.lto,
+					DebugInfo:  tc.debugInfo,
+					LDFlags:    tc.ldFlags,
 				}
-				if runtime.GOOS == "linux" && tc.opt == build.OptO2 && !slices.Contains(tc.ldFlags, "-s") {
-					verifyLinuxELFEHFrameFDE(t, symBinPath, "main.leafFirstInsnFault")
-					verifyLinuxELFEHFrameFDE(t, symBinPath, "main.leafPureNoCallFault")
-					verifyLinuxELFEHFrameFDE(t, symBinPath, "runtime.memequal")
+				res, err := drv.Build(context.Background(), cfg, ".")
+				if err != nil {
+					t.Fatalf("Build(%s): %v", tc.name, err)
 				}
-			}
-			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
-			if gotErr != "" {
-				t.Fatalf("%s: unexpected stderr=%q stdout=%q", tc.name, gotErr, gotOut)
-			}
-			lines := strings.Split(strings.TrimSpace(gotOut), "\n")
-			if len(lines) == 0 || lines[len(lines)-1] != "FAULT_PROVENANCE_OK" {
-				t.Fatalf("%s: stdout=%q missing FAULT_PROVENANCE_OK", tc.name, gotOut)
-			}
-			if checkUnixFaultBounds {
-				checked := 0
-				for _, line := range lines[:len(lines)-1] {
-					if !strings.HasPrefix(line, "FRAMED_OFF ") {
-						continue
+				var symSizes map[string]uint64
+				symBinPath := res.OutputPath
+				if checkUnixFaultBounds {
+					if slices.Contains(tc.ldFlags, "-s") {
+						// Build an unstripped twin with identical codegen/debug settings
+						// (-w omits DWARF without stripping symbols) so stripped subtests
+						// reuse L3 objects and inspect exact symbol sizes.
+						unstrippedCfg := cfg
+						unstrippedCfg.OutputPath = filepath.Join(outDir, "eh_prov_"+tc.name+"_syms")
+						unstrippedCfg.LDFlags = []string{"-w"}
+						ures, uerr := drv.Build(context.Background(), unstrippedCfg, ".")
+						if uerr != nil {
+							t.Fatalf("Build(%s unstripped twin): %v", tc.name, uerr)
+						}
+						symBinPath = ures.OutputPath
 					}
-					parts := strings.Fields(line)
-					if len(parts) != 3 {
-						t.Fatalf("%s: malformed FRAMED_OFF line %q", tc.name, line)
+					symSizes = readBinaryFuncSizes(t, symBinPath, wantBoundSyms)
+					if runtime.GOARCH == "arm64" {
+						verifyArm64FramelessLeaf(t, symBinPath, "llgo_test_frameless_leaf", symSizes["llgo_test_frameless_leaf"])
+						verifyArm64StackAllocNonLRLeaf(t, symBinPath, "llgo_test_stack_alloc_leaf", symSizes["llgo_test_stack_alloc_leaf"])
 					}
-					sym := parts[1]
-					off, perr := strconv.ParseUint(parts[2], 16, 64)
-					if perr != nil {
-						t.Fatalf("%s: parse offset %q: %v", tc.name, line, perr)
+					if runtime.GOOS == "linux" && tc.opt == build.OptO2 && !slices.Contains(tc.ldFlags, "-s") {
+						verifyLinuxELFEHFrameFDE(t, symBinPath, "main.leafFirstInsnFault")
+						verifyLinuxELFEHFrameFDE(t, symBinPath, "main.leafPureNoCallFault")
+						verifyLinuxELFEHFrameFDE(t, symBinPath, "runtime.memequal")
 					}
-					sz := symSizes[sym]
-					if sz == 0 {
-						t.Fatalf("%s: missing binary symbol size for %s (sizes=%v)", tc.name, sym, symSizes)
-					}
-					if off == 0 || off > sz {
-						t.Fatalf("%s: %s fault offset %#x outside emitted function size %#x", tc.name, sym, off, sz)
-					}
-					checked++
 				}
-				if checked != len(wantBoundSyms) {
-					t.Fatalf("%s: verified %d/%d FRAMED_OFF bounds in stdout:\n%s", tc.name, checked, len(wantBoundSyms), gotOut)
+				gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
+				if gotErr != "" {
+					t.Fatalf("%s: unexpected stderr=%q stdout=%q", tc.name, gotErr, gotOut)
 				}
+				lines := strings.Split(strings.TrimSpace(gotOut), "\n")
+				if len(lines) == 0 || !strings.HasPrefix(lines[len(lines)-1], "FAULT_PROVENANCE_OK FAULT_NONLEAF=") {
+					t.Fatalf("%s: stdout=%q missing FAULT_PROVENANCE_OK FAULT_NONLEAF=...", tc.name, gotOut)
+				}
+				mu.Lock()
+				gotFaultLines[tc.name] = lines[len(lines)-1]
+				mu.Unlock()
+				if checkUnixFaultBounds {
+					checked := 0
+					for _, line := range lines[:len(lines)-1] {
+						if !strings.HasPrefix(line, "FRAMED_OFF ") {
+							continue
+						}
+						parts := strings.Fields(line)
+						if len(parts) != 3 {
+							t.Fatalf("%s: malformed FRAMED_OFF line %q", tc.name, line)
+						}
+						sym := parts[1]
+						off, perr := strconv.ParseUint(parts[2], 16, 64)
+						if perr != nil {
+							t.Fatalf("%s: parse offset %q: %v", tc.name, line, perr)
+						}
+						sz := symSizes[sym]
+						if sz == 0 {
+							t.Fatalf("%s: missing binary symbol size for %s (sizes=%v)", tc.name, sym, symSizes)
+						}
+						if off == 0 || off > sz {
+							t.Fatalf("%s: %s fault offset %#x outside emitted function size %#x", tc.name, sym, off, sz)
+						}
+						checked++
+					}
+					if checked != len(wantBoundSyms) {
+						t.Fatalf("%s: verified %d/%d FRAMED_OFF bounds in stdout:\n%s", tc.name, checked, len(wantBoundSyms), gotOut)
+					}
+				}
+			})
+		}
+	})
+	for _, grp := range [][]string{{"O0_default", "O0_nopcln", "O0_stripped_nopcln"}, {"O2_default", "O2_nopcln", "O2_stripped_nopcln"}} {
+		want := gotFaultLines[grp[0]]
+		for _, name := range grp[1:] {
+			if got := gotFaultLines[name]; want != "" && got != "" && got != want {
+				t.Fatalf("%s: fault Callers count diverged from %s: got %q, want %q", name, grp[0], got, want)
 			}
-		})
+		}
 	}
 }

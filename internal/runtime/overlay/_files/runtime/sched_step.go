@@ -241,7 +241,7 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 						mp.scratchResumeStatus = coroChainCommitted
 						return
 					}
-					next = pp.runq[h&rtLocalQMask]
+					next = pRunqSlotLoad(pp, h)
 					rtAtomicStoreRelaxed32(&pp.runqHead, h+1)
 					pp.runnextStreak, pp.runnextSliceStart = 0, 0
 				} else if rn != nil {
@@ -258,7 +258,7 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 				h := pp.runqHead
 				tail := pp.runqTail
 				if tail-h < rtLocalQSize {
-					pp.runq[tail&rtLocalQMask] = gp
+					pRunqSlotStore(pp, tail, gp)
 					tail++
 					rtAtomicStoreRelaxed32(&pp.runqTail, tail)
 				} else {
@@ -285,10 +285,9 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 						mp.scratchResumeStatus = coroChainCommitted
 						return
 					}
-					next = pp.runq[h&rtLocalQMask]
+					next = pRunqSlotLoad(pp, h)
 					rtAtomicStoreRelaxed32(&pp.runqHead, h+1)
-					pp.runnextStreak = 0
-					pp.runnextSliceStart = 0
+					pp.runnextStreak, pp.runnextSliceStart = 0, 0
 				} else {
 					mp.scratchResumeStatus = coroChainCommitted
 					return
@@ -309,9 +308,9 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 			return
 		}
 		gp = next
-		t.curG = unsafe.Pointer(gp)
-		t.closureCtx = nil
-		gp.m, gp.status, gp.parkState = mp, gRunning, gParkNone
+		t.curG, t.closureCtx = unsafe.Pointer(gp), nil
+		gp.m, gp.status = mp, gRunning
+		rtAtomicStoreRelaxed32(&gp.parkState, gParkNone)
 		if (fl & gFlagParked) != 0 {
 			gp.flags = fl &^ gFlagParked
 		}
@@ -429,8 +428,8 @@ func rtStepG(gp *g) {
 	}
 	t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
 	mp.activeLoop = true
-
-	gp.m, gp.status, gp.parkState = mp, gRunning, gParkNone
+	gp.m, gp.status = mp, gRunning
+	rtAtomicStoreRelaxed32(&gp.parkState, gParkNone)
 	gp.clearFlag(gFlagParked)
 	preemptTracked := false
 	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, mp.preemptRunSeq+1)

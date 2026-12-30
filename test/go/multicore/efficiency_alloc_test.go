@@ -5,7 +5,6 @@ package multicore
 import (
 	"iter"
 	"runtime"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,19 +28,6 @@ func effAssertZeroMallocs(t *testing.T, label string, ops int, delta uint64, rac
 		t.Fatalf("%s allocated %d times across %d ops under -race (%.3f/op), want 0/op (<=4 background noise)",
 			label, delta, ops, float64(delta)/float64(ops))
 	}
-}
-
-func effIsRaceEnabled() bool {
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return false
-	}
-	for _, s := range bi.Settings {
-		if s.Key == "-race" && s.Value == "true" {
-			return true
-		}
-	}
-	return false
 }
 
 type effAllocItem struct {

@@ -130,6 +130,9 @@ func TestMemoryHooksAlignedBoundaries(t *testing.T) {
 }
 
 func TestMemoryHooksAtomicWrites(t *testing.T) {
+	if isLLGoSanitizer() {
+		t.Skip("intentional non-atomic memmove vs atomic.LoadUintptr tearing check")
+	}
 	// An atomic reader may observe either complete pattern or zero, but never
 	// a partially copied/cleared pointer-sized word. The patterns work on both
 	// 32-bit and 64-bit targets.
@@ -194,6 +197,9 @@ func TestMemoryHooksLargeAlignedRanges(t *testing.T) {
 }
 
 func TestMemoryHooksLargeAtomicWrites(t *testing.T) {
+	if isLLGoSanitizer() {
+		t.Skip("intentional non-atomic memmove vs atomic.LoadUintptr tearing check")
+	}
 	const words = 1024
 	var a, b, dst [words]uintptr
 	patternA := ^uintptr(0) / 3

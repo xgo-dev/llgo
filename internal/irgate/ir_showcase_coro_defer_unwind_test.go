@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
@@ -449,6 +450,7 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 }
 
 func TestCoroDeferUnwindWin64SEHVerify(t *testing.T) {
+	t.Parallel()
 	env := newShowcaseEnv(t)
 	winSpec, err := target.Resolve("windows", "amd64", "")
 	if err != nil {
@@ -542,7 +544,6 @@ func init() {
 		Target:   winSpec,
 		OptLevel: build.OptO2,
 		TrimPath: true,
-		CacheDir: env.cacheDir,
 	}, false, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(windows/amd64 -O2): %v", err)
@@ -589,29 +590,47 @@ func init() {
 		}
 	}
 	// Verify both Win64 runtime and main compile cleanly to x86_64-pc-windows-msvc -O2 ASM.
-	for _, item := range []struct {
+	asmItems := []struct {
 		name string
 		ir   string
 	}{
 		{"runtime", rtIR},
 		{"main", mainIR},
-	} {
-		cmd := exec.Command(env.clangPath, "--target=x86_64-pc-windows-msvc", "-x", "ir", "-O2", "-S", "-Wno-override-module", "-", "-o", "-")
-		cmd.Stdin = strings.NewReader(item.ir)
-		var out, stderr bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("Win64 clang -O2 -S failed for %s: %v\n%s", item.name, err, stderr.String())
+	}
+	asmErrs := make([]string, len(asmItems))
+	asmLogs := make([]string, len(asmItems))
+	var asmWG sync.WaitGroup
+	for i, item := range asmItems {
+		asmWG.Add(1)
+		go func(idx int, name, ir string) {
+			defer asmWG.Done()
+			cmd := exec.Command(env.clangPath, "--target=x86_64-pc-windows-msvc", "-x", "ir", "-O2", "-S", "-Wno-override-module", "-", "-o", "-")
+			cmd.Stdin = strings.NewReader(ir)
+			var out, stderr bytes.Buffer
+			cmd.Stdout = &out
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				asmErrs[idx] = fmt.Sprintf("Win64 clang -O2 -S failed for %s: %v\n%s", name, err, stderr.String())
+				return
+			}
+			if out.Len() == 0 {
+				asmErrs[idx] = fmt.Sprintf("Win64 clang -O2 -S produced empty ASM for %s", name)
+				return
+			}
+			asmLogs[idx] = fmt.Sprintf("Win64 %s verified: %d bytes IR -> %d bytes x86_64-msvc -O2 ASM", name, len(ir), out.Len())
+		}(i, item.name, item.ir)
+	}
+	asmWG.Wait()
+	for i := range asmItems {
+		if asmErrs[i] != "" {
+			t.Fatal(asmErrs[i])
 		}
-		if out.Len() == 0 {
-			t.Fatalf("Win64 clang -O2 -S produced empty ASM for %s", item.name)
-		}
-		t.Logf("Win64 %s verified: %d bytes IR -> %d bytes x86_64-msvc -O2 ASM", item.name, len(item.ir), out.Len())
+		t.Log(asmLogs[i])
 	}
 }
 
 func TestIRShowcaseHasNoResumeRejectsSingleBody(t *testing.T) {
+	t.Parallel()
 	mod := &parsedIRModule{funcs: map[string]*parsedIRFunc{
 		"main.Pure":             {},
 		"main.PureSB$sb$resume": {},

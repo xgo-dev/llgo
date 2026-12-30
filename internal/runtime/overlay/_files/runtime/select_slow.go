@@ -9,16 +9,14 @@ import "unsafe"
 //go:noinline
 //go:nosplit
 func selectTrySendSlow(ch *rtChan, val unsafe.Pointer, mp *mState) bool {
-	sent, closed, wakeG := chansendTryLocked(ch, val)
+	sent, closed, wakeSG := chansendTryLocked(ch, val)
 	chanUnlockM(ch, mp)
 	if closed {
 		rtPanicSendClosed()
 		return true
 	}
 	if sent {
-		if wakeG != nil {
-			rtSynctestWakeAndReady(wakeG)
-		}
+		chanWakeSudog(wakeSG)
 		return true
 	}
 	return false
@@ -27,12 +25,10 @@ func selectTrySendSlow(ch *rtChan, val unsafe.Pointer, mp *mState) bool {
 //go:noinline
 //go:nosplit
 func selectTryRecvSlow(ch *rtChan, val unsafe.Pointer, mp *mState) (bool, bool) {
-	sel, ok, wakeG := chanrecvTryLocked(ch, val)
+	sel, ok, wakeSG := chanrecvTryLocked(ch, val)
 	chanUnlockM(ch, mp)
 	if sel {
-		if wakeG != nil {
-			rtSynctestWakeAndReady(wakeG)
-		}
+		chanWakeSudog(wakeSG)
 		return true, ok
 	}
 	return false, false
@@ -96,7 +92,7 @@ func selectReleaseUnusedSudogs(st *selectWaitState, mp *mState) {
 }
 
 //go:nosplit
-func selectTryLockedOrder(cas0, ordPtr unsafe.Pointer, n int) (done, closedPanic bool, idx int, ok bool, wakeG *g) {
+func selectTryLockedOrder(cas0, ordPtr unsafe.Pointer, n int) (done, closedPanic bool, idx int, ok bool, wakeSG *sudog) {
 	caseSz, intSz := unsafe.Sizeof(rtSelectCase{}), unsafe.Sizeof(int(0))
 	for k := 0; k < n; k++ {
 		idx := *(*int)(unsafe.Add(ordPtr, uintptr(k)*intSz))
@@ -106,12 +102,12 @@ func selectTryLockedOrder(cas0, ordPtr unsafe.Pointer, n int) (done, closedPanic
 		}
 		ch := (*rtChan)(c.ch)
 		if c.dir == 1 {
-			if sent, closed, wg := chansendTryLocked(ch, c.val); sent || closed {
-				return true, closed, idx, false, wg
+			if sent, closed, wsg := chansendTryLocked(ch, c.val); sent || closed {
+				return true, closed, idx, false, wsg
 			}
 		} else if c.dir == 2 {
-			if sel, recvOK, wg := chanrecvTryLocked(ch, c.val); sel {
-				return true, false, idx, recvOK, wg
+			if sel, recvOK, wsg := chanrecvTryLocked(ch, c.val); sel {
+				return true, false, idx, recvOK, wsg
 			}
 		}
 	}
@@ -129,15 +125,13 @@ func selectTryCaseNoPanic(c *rtSelectCase, mp *mState) (done, closedPanic, ok bo
 	}
 	if c.dir == 1 {
 		chanLockM(ch, mp)
-		sent, closed, wakeG := chansendTryLocked(ch, c.val)
+		sent, closed, wakeSG := chansendTryLocked(ch, c.val)
 		chanUnlockM(ch, mp)
 		if closed {
 			return true, true, false
 		}
 		if sent {
-			if wakeG != nil {
-				rtSynctestWakeAndReady(wakeG)
-			}
+			chanWakeSudog(wakeSG)
 			return true, false, false
 		}
 		return false, false, false
@@ -154,6 +148,7 @@ func selectTryCaseNoPanic(c *rtSelectCase, mp *mState) (done, closedPanic, ok bo
 func selectMainWait(gp *g, mp *mState, st *selectWaitState) (int, bool) {
 	_ = gp
 	rtMainWaitFlag(&st.done)
+	rtWaitDirectWakeDone(&st.done, rtDirectWakeDone)
 	winner := (*sudog)(rtAtomicLoadPtr(&st.winner))
 	rtAtomicStoreRelaxedPtrWB(&st.winner, nil)
 	chosen, recvOK, wasClosed := -1, false, false
@@ -278,7 +273,7 @@ func selectPass2aSmallReady(locksPtr unsafe.Pointer, nLocks int, mp *mState, st 
 		sg := (*sudog)(unsafe.Add(base, uintptr(si)*sgSz))
 		ch := sg.ch
 		if sg.isSend() {
-			if sent, closed, wakeG := chansendTryLocked(ch, sg.elem); sent || closed {
+			if sent, closed, wakeSG := chansendTryLocked(ch, sg.elem); sent || closed {
 				idx := sg.caseIdx()
 				selectUnlockOrderM(locksPtr, nLocks, mp)
 				selectReleaseUnusedSudogs(st, mp)
@@ -286,19 +281,15 @@ func selectPass2aSmallReady(locksPtr unsafe.Pointer, nLocks int, mp *mState, st 
 					rtPanicSendClosed()
 					return true, -1, false
 				}
-				if wakeG != nil {
-					rtSynctestWakeAndReady(wakeG)
-				}
+				chanWakeSudog(wakeSG)
 				return true, idx, false
 			}
 		} else {
-			if sel, ok, wakeG := chanrecvTryLocked(ch, sg.elem); sel {
+			if sel, ok, wakeSG := chanrecvTryLocked(ch, sg.elem); sel {
 				idx := sg.caseIdx()
 				selectUnlockOrderM(locksPtr, nLocks, mp)
 				selectReleaseUnusedSudogs(st, mp)
-				if wakeG != nil {
-					rtSynctestWakeAndReady(wakeG)
-				}
+				chanWakeSudog(wakeSG)
 				return true, idx, ok
 			}
 		}
@@ -371,16 +362,14 @@ func selectDefaultLockedSmall(cas0 unsafe.Pointer, ncases, defIdx int, mp *mStat
 		return defIdx, false
 	}
 	selectShuffleOrder(ordPtr, nReady, mp)
-	done, closedPanic, idx, ok, wakeG := selectTryLockedOrder(cas0, ordPtr, nReady)
+	done, closedPanic, idx, ok, wakeSG := selectTryLockedOrder(cas0, ordPtr, nReady)
 	selectUnlockOrderM(locksPtr, nLocks, mp)
 	if done {
 		if closedPanic {
 			rtPanicSendClosed()
 			return -1, false
 		}
-		if wakeG != nil {
-			rtSynctestWakeAndReady(wakeG)
-		}
+		chanWakeSudog(wakeSG)
 		return idx, ok
 	}
 	return defIdx, false
@@ -467,11 +456,11 @@ func selectDefaultLockedLarge(cas0, ordPtr, locksPtr unsafe.Pointer, ncases, def
 		return false, defIdx, false
 	}
 	selectLockOrderM(locksPtr, nLocks, mp)
-	done, closed, chosen, recvOK, wakeG := selectTryLockedOrder(cas0, ordPtr, ncases)
+	done, closed, chosen, recvOK, wakeSG := selectTryLockedOrder(cas0, ordPtr, ncases)
 	selectUnlockOrderM(locksPtr, nLocks, mp)
 	if done {
-		if !closed && wakeG != nil {
-			rtSynctestWakeAndReady(wakeG)
+		if !closed {
+			chanWakeSudog(wakeSG)
 		}
 		return closed, chosen, recvOK
 	}
@@ -587,12 +576,15 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		if c.dir == 1 {
 			meta |= sudogMetaSendBit
 		}
+		if !canSusp {
+			meta |= sudogMetaDirectBit
+		}
 		sg.completed, sg.meta = 0, meta
 		st.count++
 	}
 
 	selectLockOrderM(locksPtr, nLocks, mp)
-	if done, closedPanic, idx, ok, wakeG := selectTryLockedOrder(cas0, ordPtr, ncases); done {
+	if done, closedPanic, idx, ok, wakeSG := selectTryLockedOrder(cas0, ordPtr, ncases); done {
 		selectUnlockOrderM(locksPtr, nLocks, mp)
 		selectReleaseUnusedSudogs(st, mp)
 		selectReleaseScratch(scratchPtr, scratchCap, mp)
@@ -600,9 +592,7 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 			rtPanicSendClosed()
 			return -1, false
 		}
-		if wakeG != nil {
-			rtSynctestWakeAndReady(wakeG)
-		}
+		chanWakeSudog(wakeSG)
 		return idx, ok
 	}
 	for i := 0; i < st.count; i++ {
@@ -633,10 +623,10 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 			frame.st = st
 			frameRaw = unsafe.Pointer(frame)
 		}
-		pc := rtLeafSelectResumePC
+		pc := rtLoadPC(&rtLeafSelectResumePC)
 		if pc == 0 {
 			pc = rtResumeCodePtr(leafSelectResume)
-			rtLeafSelectResumePC = pc
+			rtStorePC(&rtLeafSelectResumePC, pc)
 		}
 		rtPublishLeafFrame(frameRaw, pc)
 		return -1, false

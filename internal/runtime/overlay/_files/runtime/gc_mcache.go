@@ -31,6 +31,26 @@ const (
 )
 
 //go:nosplit
+//go:nowritebarrierrec
+func gcSetTLABPtr(slot *unsafe.Pointer, v unsafe.Pointer) {
+	if rtSanitizerEnabled {
+		rtAtomicStoreRelaxedPtr(slot, v)
+		return
+	}
+	*slot = v
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcStoreLocalU64(p *uint64, v uint64) {
+	if rtSanitizerEnabled {
+		rtAtomicStoreRelaxed64(p, v)
+		return
+	}
+	*p = v
+}
+
+//go:nosplit
 func gcUpdateBitRange(bits *[gcBitmapWords]uint64, start, count uint16, set bool) {
 	for s, rem := start, count; rem > 0; {
 		w := s >> 6
@@ -40,10 +60,11 @@ func gcUpdateBitRange(bits *[gcBitmapWords]uint64, start, count uint16, set bool
 		if take < 64 {
 			mask = ((uint64(1) << uint64(take)) - 1) << uint64(lo)
 		}
+		old := rtAtomicLoadRelaxed64(&bits[w])
 		if set {
-			bits[w] |= mask
+			rtAtomicStore64(&bits[w], old|mask)
 		} else {
-			bits[w] &^= mask
+			rtAtomicStore64(&bits[w], old&^mask)
 		}
 		s += take
 		rem -= take
@@ -69,7 +90,9 @@ func gcAccountBatch(mp *mState, bytes uintptr, objs uint64) {
 	seq := mp.tlabSeq
 	rtAtomicStoreSeq32(&mp.tlabSeq, seq+1)
 	rtAtomicFence()
-	mp.localLiveBytes, mp.localTotalAlloc, mp.localAllocs = mp.localLiveBytes+uint64(bytes), mp.localTotalAlloc+uint64(bytes), mp.localAllocs+objs
+	gcStoreLocalU64(&mp.localLiveBytes, mp.localLiveBytes+uint64(bytes))
+	gcStoreLocalU64(&mp.localTotalAlloc, mp.localTotalAlloc+uint64(bytes))
+	gcStoreLocalU64(&mp.localAllocs, mp.localAllocs+objs)
 	rtAtomicStoreSeq32(&mp.tlabSeq, seq+2)
 	if mp.localLiveBytes >= gcLocalFlushThreshold {
 		gcFlushLocalCounters(mp)
@@ -91,11 +114,11 @@ func gcSubClamp(p *uint64, rem uint64) {
 //go:nosplit
 func gcRollbackOne(local, global *uint64, rem uint64) {
 	if *local >= rem {
-		*local -= rem
+		gcStoreLocalU64(local, *local-rem)
 		return
 	}
 	left := rem - *local
-	*local = 0
+	gcStoreLocalU64(local, 0)
 	if cur := rtAtomicLoad64(global); cur >= left {
 		rtAtomicStore64(global, cur-left)
 	} else {
@@ -274,15 +297,15 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 //go:nowritebarrierrec
 func gcSetTLABRange(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Pointer, elemSize uintptr, run uint16, dirty bool) {
 	if run > 1 {
-		mp.tlab[bin][0] = unsafe.Add(baseP, elemSize)
+		gcSetTLABPtr(&mp.tlab[bin][0], unsafe.Add(baseP, elemSize))
 		if dirty {
 			endP = unsafe.Pointer(uintptr(endP) | 1)
 		}
-		mp.tlab[bin][1] = endP
+		gcSetTLABPtr(&mp.tlab[bin][1], endP)
 		return
 	}
-	mp.tlab[bin][0] = nil
-	mp.tlab[bin][1] = nil
+	gcSetTLABPtr(&mp.tlab[bin][0], nil)
+	gcSetTLABPtr(&mp.tlab[bin][1], nil)
 	if sp.nalloc >= sp.nelems {
 		mp.mcache[bin] = nil
 	}
@@ -306,9 +329,9 @@ func gcCommitTLABRefill(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Poin
 	seq := mp.tlabSeq
 	rtAtomicStoreSeq32(&mp.tlabSeq, seq+1)
 	rtAtomicFence()
-	mp.localLiveBytes += uint64(runBytes)
-	mp.localTotalAlloc += uint64(runBytes)
-	mp.localAllocs += uint64(run)
+	gcStoreLocalU64(&mp.localLiveBytes, mp.localLiveBytes+uint64(runBytes))
+	gcStoreLocalU64(&mp.localTotalAlloc, mp.localTotalAlloc+uint64(runBytes))
+	gcStoreLocalU64(&mp.localAllocs, mp.localAllocs+uint64(run))
 	gcSetTLABRange(mp, sp, bin, baseP, endP, elemSize, run, dirty)
 	rtAtomicStoreSeq32(&mp.tlabSeq, seq+2)
 	if mp.localLiveBytes >= gcLocalFlushThreshold {
@@ -317,8 +340,8 @@ func gcCommitTLABRefill(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Poin
 }
 
 // gcRefillTLABFromSpan commits up to maxRun contiguous free slots from sp into
-// mp.tlab[bin], zeroing dirty scan spans (and <=512B noscan spans on needZero
-// refills) outside gcHeapLock while deferring uninit/>512B dirty noscan zeroing
+// mp.tlab[bin], zeroing dirty scan spans (and <=4096B noscan spans on needZero
+// refills) outside gcHeapLock while deferring uninit/>4096B dirty noscan zeroing
 // via bit 0 of tlab[bin][1], returning (firstSlot, dirty).
 //
 //go:nosplit
@@ -488,7 +511,7 @@ func gcAllocSmall(mp *mState, cls int, ns uint8) unsafe.Pointer {
 	p, endRaw := mp.tlab[bin][0], uintptr(mp.tlab[bin][1])
 	elemSize := gcClassSize(cls)
 	if uintptr(p) < (endRaw &^ 1) {
-		mp.tlab[bin][0] = unsafe.Add(p, elemSize)
+		gcSetTLABPtr(&mp.tlab[bin][0], unsafe.Add(p, elemSize))
 		if (endRaw & 1) != 0 {
 			memclrNoHeapPointers(p, elemSize)
 		}
@@ -542,7 +565,7 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool, mode uintptr) unsa
 		bin := (cls << 1) | int(ns)
 		p, endRaw := mp.tlab[bin][0], uintptr(mp.tlab[bin][1])
 		if uintptr(p) < (endRaw &^ 1) {
-			mp.tlab[bin][0] = unsafe.Add(p, elemSize)
+			gcSetTLABPtr(&mp.tlab[bin][0], unsafe.Add(p, elemSize))
 			dirty := (endRaw & 1) != 0
 			if needZero && dirty {
 				memclrNoHeapPointers(p, size)
@@ -630,7 +653,7 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 			}
 			p, end := tlab[bin][0], tlab[bin][1]
 			if (uintptr(end)&1) == 0 && uintptr(p) < uintptr(end) {
-				tlab[bin][0] = unsafe.Add(p, uintptr(gcClassSizeTab[cls]))
+				gcSetTLABPtr(&tlab[bin][0], unsafe.Add(p, uintptr(gcClassSizeTab[cls])))
 				return p
 			}
 		}
@@ -638,54 +661,6 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 		return unsafe.Pointer(&gcZeroBase)
 	}
 	return gcAllocObjectSlow(gTLS.m, size, noscan, 0)
-}
-
-// gcAllocNoScanUninit allocates a pointer-free object without zeroing dirty
-// spans or TLAB slots; pure leaf fast path with tail-call slow fallback.
-//
-//go:nosplit
-//go:nowritebarrierrec
-func gcAllocNoScanUninit(size uintptr) unsafe.Pointer {
-	if size-1 < 512 {
-		tlab := (*[gcNumBins][2]unsafe.Pointer)(gTLS.mcache)
-		if tlab != nil && !gcMProfDirect() {
-			cls := int(gcSmallClassTable[(size-1)>>3])
-			bin := (cls << 1) | 1
-			p := tlab[bin][0]
-			if uintptr(p) < (uintptr(tlab[bin][1]) &^ 1) {
-				tlab[bin][0] = unsafe.Add(p, uintptr(gcClassSizeTab[cls]))
-				return p
-			}
-		}
-	} else if size == 0 {
-		return unsafe.Pointer(&gcZeroBase)
-	}
-	return gcAllocObjectSlow(gTLS.m, size, true, 1)
-}
-
-// gcAllocNoScanRaw allocates a pointer-free object without zeroing dirty spans
-// or TLAB slots, returning (ptr, dirty) for callers that clear an uncopied tail.
-//
-//go:nosplit
-//go:nowritebarrierrec
-func gcAllocNoScanRaw(size uintptr) (unsafe.Pointer, bool) {
-	if size-1 < 512 {
-		tlab := (*[gcNumBins][2]unsafe.Pointer)(gTLS.mcache)
-		if tlab != nil && !gcMProfDirect() {
-			cls := int(gcSmallClassTable[(size-1)>>3])
-			bin := (cls << 1) | 1
-			p := tlab[bin][0]
-			endRaw := uintptr(tlab[bin][1])
-			if uintptr(p) < (endRaw &^ 1) {
-				tlab[bin][0] = unsafe.Add(p, uintptr(gcClassSizeTab[cls]))
-				return p, (endRaw & 1) != 0
-			}
-		}
-	} else if size == 0 {
-		return unsafe.Pointer(&gcZeroBase), false
-	}
-	raw := gcAllocObjectSlow(gTLS.m, size, true, 2)
-	return unsafe.Pointer(uintptr(raw) &^ 1), (uintptr(raw) & 1) != 0
 }
 
 // --- Exact TLAB Tail Rollback & Worker Retirement Flush ---
@@ -700,7 +675,8 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 	cur, end := mp.tlab[bin][0], unsafe.Pointer(uintptr(mp.tlab[bin][1])&^1)
 	sp := (*gcSpan)(mp.mcache[bin])
 	if cur == nil || end == nil || uintptr(cur) >= uintptr(end) || sp == nil {
-		mp.tlab[bin][0], mp.tlab[bin][1] = nil, nil
+		gcSetTLABPtr(&mp.tlab[bin][0], nil)
+		gcSetTLABPtr(&mp.tlab[bin][1], nil)
 		return
 	}
 	elemSize, cls := sp.elemSize, sp.class
@@ -714,7 +690,8 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 		endSlot = uint16((uintptr(end) - sp.start) / elemSize)
 	}
 	if endSlot <= curSlot {
-		mp.tlab[bin][0], mp.tlab[bin][1] = nil, nil
+		gcSetTLABPtr(&mp.tlab[bin][0], nil)
+		gcSetTLABPtr(&mp.tlab[bin][1], nil)
 		return
 	}
 	unused := endSlot - curSlot
@@ -739,12 +716,14 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 		seq := mp.tlabSeq
 		rtAtomicStoreSeq32(&mp.tlabSeq, seq+1)
 		rtAtomicFence()
-		mp.tlab[bin][0], mp.tlab[bin][1] = nil, nil
+		gcSetTLABPtr(&mp.tlab[bin][0], nil)
+		gcSetTLABPtr(&mp.tlab[bin][1], nil)
 		gcRollbackCounters(mp, unusedBytes, uint64(unused), false)
 		rtAtomicStoreSeq32(&mp.tlabSeq, seq+2)
 		gcStatsLock.unlock()
 		return
 	}
-	mp.tlab[bin][0], mp.tlab[bin][1] = nil, nil
+	gcSetTLABPtr(&mp.tlab[bin][0], nil)
+	gcSetTLABPtr(&mp.tlab[bin][1], nil)
 	gcRollbackCounters(mp, unusedBytes, uint64(unused), directGlobal)
 }
