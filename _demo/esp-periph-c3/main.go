@@ -1,6 +1,7 @@
 // esp-periph-c3 is the ESP32-C3 peripheral smoke test for the register-level
 // pkg/esp backends (no ESP-IDF, no FreeRTOS, no C glue): UART loopback, SPI
-// loopback, LEDC, RMT loopback, I2S channel setup and ADC oneshot.
+// loopback, LEDC, RMT loopback, I2S channel setup + full-duplex DMA loopback
+// (exercising the AHB-GDMA ring) and ADC oneshot.
 package main
 
 import (
@@ -44,7 +45,14 @@ func main() {
 	println("ledc timer ok:", ledc.ConfigureTimer(ledc.Timer0, ledc.TimerConfig{FreqHz: 1000, Resolution: 10}) == nil)
 	println("ledc channel ok:", ledc.ConfigureChannel(ledc.Channel0, 8, ledc.Timer0) == nil)
 	println("ledc duty ok:", ledc.SetDuty(ledc.Channel0, 512) == nil)
-	d, derr := ledc.Duty(ledc.Channel0)
+	// The active duty register (DUTY_R) follows the duty register at the
+	// next timer tick (1 ms at 1 kHz), so poll briefly before reading it
+	// back; the emulator model answers immediately.
+	var d uint32
+	var derr error
+	for i := 0; i < 20000; i++ {
+		d, derr = ledc.Duty(ledc.Channel0)
+	}
 	println("ledc duty read:", d, derr == nil)
 	println("ledc stop ok:", ledc.Stop(ledc.Channel0, false) == nil)
 	println("ledc ch6 refused:", ledc.ConfigureChannel(ledc.Channel6, 9, ledc.Timer0) != nil)
@@ -54,7 +62,8 @@ func main() {
 	// refused.
 	println("rmt tx ok:", rmt.ConfigureTX(rmt.TX0, 5) == nil)
 	println("rmt rx ok:", rmt.ConfigureRX(rmt.RX0, 5) == nil)
-	if e := rmt.Send(rmt.TX0, []rmt.Symbol{{Dur0: 10, Level0: true, Dur1: 10, Level1: false}}); e != nil {
+	sym := rmt.Symbol{Dur0: 10, Level0: true, Dur1: 10, Level1: false}
+	if e := rmt.Send(rmt.TX0, []rmt.Symbol{sym, sym}); e != nil {
 		println("rmt send err:", e.Error())
 	} else {
 		println("rmt send ok")
@@ -64,6 +73,12 @@ func main() {
 	println("rmt recv:", rn, re == nil)
 	if re != nil {
 		println("rmt recv err:", re.Error())
+	}
+	if rn > 0 {
+		println("rmt recv sym0:", rbuf[0].Dur0, rbuf[0].Level0, rbuf[0].Dur1, rbuf[0].Level1)
+	}
+	if rn > 1 {
+		println("rmt recv sym1:", rbuf[1].Dur0, rbuf[1].Level0, rbuf[1].Dur1, rbuf[1].Level1)
 	}
 	println("rmt tx2 refused:", rmt.ConfigureTX(rmt.TX2, 5) != nil)
 
@@ -78,6 +93,53 @@ func main() {
 		println("i2s enable ok:", ch.Enable() == nil)
 		println("i2s disable ok:", ch.Disable() == nil)
 		println("i2s close ok:", ch.Close() == nil)
+	}
+
+	// I2S full-duplex loopback: TX and RX share the single controller's
+	// BCLK/WS, and DOUT is routed to the pad DIN reads (GPIO12), so the RX
+	// DMA captures what TX sends (also exercises the AHB-GDMA path).
+	itx, terr := i2s.NewChannel(true)
+	irx, rerr := i2s.NewChannel(false)
+	println("i2s duplex new ok:", terr == nil, rerr == nil)
+	if terr == nil && rerr == nil {
+		tc := i2s.StdConfig{MCLK: -1, BCLK: 10, WS: 11, DOUT: 12, DIN: -1,
+			Bits: i2s.Bits16, Stereo: true, SampleRate: 16000}
+		rc := i2s.StdConfig{MCLK: -1, BCLK: 10, WS: 11, DOUT: -1, DIN: 12,
+			Bits: i2s.Bits16, Stereo: true, SampleRate: 16000}
+		terr = itx.ConfigureStd(tc)
+		rerr = irx.ConfigureStd(rc)
+		println("i2s duplex cfg ok:", terr == nil, rerr == nil)
+		if terr == nil && rerr == nil {
+			println("i2s duplex enable ok:", itx.Enable() == nil, irx.Enable() == nil)
+			pat := make([]byte, 256)
+			for i := range pat {
+				pat[i] = byte(i*7 + 3)
+			}
+			wn, werr := itx.Write(pat)
+			println("i2s duplex write:", wn, werr == nil)
+			rb := make([]byte, 512)
+			rn, rerr2 := irx.Read(rb)
+			println("i2s duplex read:", rn, rerr2 == nil)
+			// The serializer/deserializer pipeline delays the loopback by a
+			// few frames; look for the pattern anywhere in the readback.
+			hit := -1
+			for off := 0; off+16 <= rn; off++ {
+				ok := true
+				for k := 0; k < 16; k++ {
+					if rb[off+k] != pat[k] {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					hit = off
+					break
+				}
+			}
+			println("i2s duplex match:", hit >= 0, "offset:", hit)
+			println("i2s duplex disable ok:", itx.Disable() == nil, irx.Disable() == nil)
+			println("i2s duplex close ok:", itx.Close() == nil, irx.Close() == nil)
+		}
 	}
 
 	// ADC: ADC1 channel 0 is GPIO0.

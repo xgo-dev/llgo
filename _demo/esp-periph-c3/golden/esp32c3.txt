@@ -26,6 +26,14 @@ i2s cfg ok: true
 i2s enable ok: true
 i2s disable ok: true
 i2s close ok: true
+i2s duplex new ok: true true
+i2s duplex cfg ok: true true
+i2s duplex enable ok: true true
+i2s duplex write: 256 true
+i2s duplex read: 0 false
+i2s duplex match: false offset: -1
+i2s duplex disable ok: true true
+i2s duplex close ok: true true
 adc init ok: true
 adc cfg ok: true
 adc raw: 2048 true

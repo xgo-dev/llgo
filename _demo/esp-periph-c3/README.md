@@ -5,9 +5,12 @@ ESP32-C3 bare-metal register-level probes for `pkg/esp/uart`, `spi`, `ledc`,
 
 Each probe pins the C3 guards as well as the happy path: UART0 is refused
 (the console), UART1 loops TX into RX on one pad; SPI2 loops MOSI into MISO
-on one pad; LEDC refuses channel 6 (the C3 has six channels); RMT refuses
-TX2 (the C3 has two TX and two RX channels); I2S configures its single
-controller; ADC reads ADC1 channel 0 (GPIO0).
+on one pad; LEDC refuses channel 6 (the C3 has six channels) and reads the
+armed duty back once the low-speed update latches; RMT loops TX0 into RX0
+on one pad and checks the received symbols; I2S runs a full-duplex TX/RX
+loopback on its single controller (DOUT and DIN on the same pad), which
+also exercises the AHB-GDMA ring; ADC reads ADC1 channel 0 (GPIO0) with
+the eFuse calibration.
 
 ## Build and flash
 
@@ -25,5 +28,7 @@ The demo is in the `dev/test_esp_demos.sh` matrix as
 `cl/TestC3PeriphGolden` (golden file `golden/esp32c3.txt`).
 
 In the emulator the UART and ADC models answer deterministically while the
-SPI and RMT loopbacks are not modelled (SPI reads back 0xFF, RMT receive
-times out); on the board the same probes exercise the real loopbacks.
+SPI, RMT and I2S loopbacks are not modelled (SPI reads back 0xFF, RMT
+receive times out, the I2S duplex read times out); on the board the same
+probes exercise the real loopbacks (SPI echoes 0x55 0xAA, RMT receives the
+sent symbols, the I2S RX DMA returns the TX pattern).
