@@ -501,6 +501,7 @@ func main() {
 }
 
 func TestResolveELFSymbolsForTSanTrace(t *testing.T) {
+	t.Parallel()
 	clangPath := resolveX86ELFTestClang(t)
 	dir := t.TempDir()
 	src := filepath.Join(dir, "racebug.c")

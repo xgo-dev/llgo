@@ -14,11 +14,10 @@ func runSIMDShowcase(t *testing.T, env *showcaseEnv) {
 	if _, statErr := os.Stat(filepath.Join(runtime.GOROOT(), "src", "simd", "archsimd")); statErr != nil {
 		t.Skip("GOROOT lacks Go 1.27 simd/archsimd")
 	}
-	t.Setenv("GOEXPERIMENT", "simd")
 	simdDir := t.TempDir()
 	writeTestFile(t, simdDir, "go.mod", "module example.com/simdshowcase\n\ngo 1.27\n")
 	writeTestFile(t, simdDir, "main.go", simdShowcaseSrc)
-	simdArts := env.inspectO2(t, simdDir)
+	simdArts := env.inspectO2WithTags(t, simdDir, []string{"goexperiment.simd"})
 	simdVerifyErr := verifyArtifactsParallel(env.clangPath, simdArts)
 	simdMod := parseIRModule(simdArts["main"].IR)
 	simdDirectFn := simdMod.funcs["main.ShowcaseSIMDDirectAndMasks"]

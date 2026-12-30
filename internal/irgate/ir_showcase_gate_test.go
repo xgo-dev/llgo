@@ -7,14 +7,12 @@ import (
 	goparser "go/parser"
 	"go/token"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/dag"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/specialize"
@@ -31,7 +29,6 @@ func verifyArtifactsParallel(clangPath string, arts map[string]*dag.PackageArtif
 	}
 	slices.Sort(keys)
 
-	sem := make(chan struct{}, max(runtime.GOMAXPROCS(0), 2))
 	var (
 		wg   sync.WaitGroup
 		mu   sync.Mutex
@@ -46,10 +43,8 @@ func verifyArtifactsParallel(clangPath string, arts map[string]*dag.PackageArtif
 			continue
 		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(name, ir string) {
 			defer wg.Done()
-			defer func() { <-sem }()
 			if err := verifyLLVMIRModule(clangPath, name, ir); err != nil {
 				mu.Lock()
 				errs = append(errs, err.Error())
@@ -470,19 +465,11 @@ type showcaseEnv struct {
 	drv       *dag.Driver
 	clangPath string
 	linSpec   *target.Spec
-	cacheDir  string
 }
 
 func newShowcaseEnv(t *testing.T) *showcaseEnv {
 	t.Helper()
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
-	cacheDir := sharedE2ECache(t)
-	drv := newTestDriver(t, be, cacheDir)
-	t.Cleanup(func() { _ = drv.Close() })
+	drv, be := sharedTestDriverWithBackend(t)
 
 	// Pin linux/amd64 with TrimPath so normalized golden snapshots are 100%
 	// byte-identical across Linux, macOS arm64, and Windows amd64 CI hosts.
@@ -494,18 +481,22 @@ func newShowcaseEnv(t *testing.T) *showcaseEnv {
 		drv:       drv,
 		clangPath: be.ClangPath(),
 		linSpec:   linSpec,
-		cacheDir:  cacheDir,
 	}
 }
 
 func (env *showcaseEnv) inspectO2(t *testing.T, dir string) map[string]*dag.PackageArtifact {
 	t.Helper()
+	return env.inspectO2WithTags(t, dir, nil)
+}
+
+func (env *showcaseEnv) inspectO2WithTags(t *testing.T, dir string, buildTags []string) map[string]*dag.PackageArtifact {
+	t.Helper()
 	arts, _, err := env.drv.InspectPackages(context.Background(), build.Config{
-		Dir:      dir,
-		Target:   env.linSpec,
-		OptLevel: build.OptO2,
-		TrimPath: true,
-		CacheDir: env.cacheDir,
+		Dir:       dir,
+		Target:    env.linSpec,
+		OptLevel:  build.OptO2,
+		TrimPath:  true,
+		BuildTags: buildTags,
 	}, false, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(-O2): %v", err)
@@ -514,9 +505,11 @@ func (env *showcaseEnv) inspectO2(t *testing.T, dir string) map[string]*dag.Pack
 }
 
 func TestIRShowcaseFullSnapshot(t *testing.T) {
+	t.Parallel()
 	env := newShowcaseEnv(t)
 
 	t.Run("syntax_builtins", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		writeTestFile(t, dir, "go.mod", "module example.com/syntaxbuiltins\n\ngo 1.24\n")
 		writeTestFile(t, dir, "data.txt", "llgo-ir-embed-ok")
@@ -554,6 +547,7 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 	})
 
 	t.Run("control_defer_iter", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		writeTestFile(t, dir, "go.mod", "module example.com/controldeferiter\n\ngo 1.24\n")
 		writeTestFile(t, dir, "main.go", controlDeferIterShowcaseSrc)
@@ -591,10 +585,12 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 	})
 
 	t.Run("cgo_cinterop", func(t *testing.T) {
+		t.Parallel()
 		runCGoCInteropShowcase(t, env)
 	})
 
 	t.Run("intrinsics_specialfuncs", func(t *testing.T) {
+		t.Parallel()
 		var checks []irCheckResult
 		add := func(id string, passed bool, detail string) {
 			checks = append(checks, irCheckResult{id: id, passed: passed, detail: detail})
@@ -632,7 +628,6 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 			Target:   env.linSpec,
 			OptLevel: build.OptO0,
 			TrimPath: true,
-			CacheDir: env.cacheDir,
 		}, false, ".")
 		if err != nil {
 			t.Fatalf("InspectPackages(spec_zero_reflect -O0): %v", err)
@@ -723,18 +718,22 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 	})
 
 	t.Run("async_coloring", func(t *testing.T) {
+		t.Parallel()
 		runAsyncColoringShowcase(t, env)
 	})
 
 	t.Run("coro_defer_unwind", func(t *testing.T) {
+		t.Parallel()
 		runCoroDeferUnwindShowcase(t, env)
 	})
 
 	t.Run("simd_archsimd", func(t *testing.T) {
+		t.Parallel()
 		runSIMDShowcase(t, env)
 	})
 
 	t.Run("runtime_sched_core", func(t *testing.T) {
+		t.Parallel()
 		runRuntimeSchedCoreShowcase(t, env)
 	})
 }

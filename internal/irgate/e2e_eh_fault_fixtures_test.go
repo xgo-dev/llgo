@@ -214,3 +214,106 @@ unsigned char llgo_test_call_redzone_leaf(const unsigned char *p) {
 uintptr_t llgo_test_redzone_leaf_addr(void) { return 0; }
 #endif
 `
+
+const ehFaultDeferCallersFixtureGo = `package main
+
+import (
+	"fmt"
+	"iter"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"unsafe"
+)
+
+var (
+	faultHelperSink byte
+	faultSink       byte
+)
+
+//go:noinline
+func faultNoopHelper(v byte) byte {
+	faultHelperSink ^= v
+	return v
+}
+
+//go:noinline
+func hardwareFaultNonLeafSite(addr uintptr) byte {
+	// Side-effecting noinline call AFTER the load keeps a real frame live
+	// across the faulting instruction at both -O0 and -O2 on arm64 and amd64.
+	v := *(*byte)(unsafe.Pointer(addr))
+	return faultNoopHelper(v)
+}
+
+//go:noinline
+func triggerHardwareFaultLeaf(addr uintptr) byte {
+	// Leaf load deliberately exercises x86_64 -O2 shrink-wrapping (rsp%16==8
+	// entering runtime.rtPanicFault) and arm64 leaf fault handling.
+	return *(*byte)(unsafe.Pointer(addr))
+}
+
+// Hardware fault defer-before-recover traces inside iter.Pull must drop
+// runtime.rtPanicFault identically across default PCLN, unstripped
+// -pclntab=none, and stripped -s -w, while keeping the faulting user frame
+// intact (proving skip=4 never over-skips) and realigning misaligned SP on
+// shrink-wrapped x86_64 -O2 leaf faults.
+func testHardwareFaultDeferCallers() (int, int) {
+	if !supportsHardwareFault() {
+		return 0, 0
+	}
+	runFaultCase := func(label string, wantSiteName string, doFault func(uintptr) byte) int {
+		var n int
+		var recovered any
+		var sawSite bool
+		var hasSyms bool
+		next, stop := iter.Pull(func(yield func(int) bool) {
+			old := debug.SetPanicOnFault(true)
+			defer debug.SetPanicOnFault(old)
+			defer func() {
+				var pcs [64]uintptr
+				n = runtime.Callers(1, pcs[:])
+				frames := runtime.CallersFrames(pcs[:n])
+				for {
+					fr, more := frames.Next()
+					if fr.Function != "" {
+						hasSyms = true
+					}
+					if strings.Contains(fr.Function, "rtPanicFault") || strings.Contains(fr.Function, "ehRaiseFaultVal") {
+						panic(fmt.Sprintf("8 %s fault trace leaked internal trampoline %q", label, fr.Function))
+					}
+					if wantSiteName != "" && strings.Contains(fr.Function, wantSiteName) {
+						sawSite = true
+					}
+					if !more {
+						break
+					}
+				}
+				recovered = recover()
+			}()
+			if !yield(1) {
+				return
+			}
+			badAddr := uintptr(0x1000)
+			faultSink = doFault(badAddr)
+		})
+		if v, ok := next(); !ok || v != 1 {
+			panic(fmt.Sprintf("8 %s iter.Pull first yield got (%d,%v)", label, v, ok))
+		}
+		if _, ok := next(); ok {
+			panic(fmt.Sprintf("8 %s iter.Pull unexpectedly continued after recovered fault", label))
+		}
+		stop()
+		if recovered == nil || n < 3 {
+			panic(fmt.Sprintf("8 %s hardware fault defer got recovered=%v n=%d", label, recovered, n))
+		}
+		if wantSiteName != "" && hasSyms && !sawSite {
+			panic(fmt.Sprintf("8 %s fault trace over-skipped faulting frame %q (n=%d)", label, wantSiteName, n))
+		}
+		return n
+	}
+
+	nonLeafN := runFaultCase("nonleaf", "hardwareFaultNonLeafSite", hardwareFaultNonLeafSite)
+	leafN := runFaultCase("leaf", "", triggerHardwareFaultLeaf)
+	return nonLeafN, leafN
+}
+`
