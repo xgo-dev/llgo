@@ -74,8 +74,33 @@ static LLGO_NO_BUILTIN void *llgo_copy_forward(void *dstp, const void *srcp, siz
     }
 
     if (((uintptr_t)src & 3u) == 0u) {
-        /* Both pointers word aligned: bulk word blocks. */
-        while (n >= 16u) {
+        /* Both pointers word aligned: bulk word blocks, 32 bytes per
+         * iteration so the loop overhead (pointer adds + compare) is
+         * amortised over eight words. */
+        while (n >= 32u) {
+            const llgo_word *sw = (const llgo_word *)src;
+            llgo_word *dw = (llgo_word *)dst;
+            llgo_word w0 = sw[0];
+            llgo_word w1 = sw[1];
+            llgo_word w2 = sw[2];
+            llgo_word w3 = sw[3];
+            llgo_word w4 = sw[4];
+            llgo_word w5 = sw[5];
+            llgo_word w6 = sw[6];
+            llgo_word w7 = sw[7];
+            dw[0] = w0;
+            dw[1] = w1;
+            dw[2] = w2;
+            dw[3] = w3;
+            dw[4] = w4;
+            dw[5] = w5;
+            dw[6] = w6;
+            dw[7] = w7;
+            src += 32u;
+            dst += 32u;
+            n -= 32u;
+        }
+        if (n >= 16u) {
             const llgo_word *sw = (const llgo_word *)src;
             llgo_word *dw = (llgo_word *)dst;
             llgo_word w0 = sw[0];
@@ -164,17 +189,40 @@ static LLGO_NO_BUILTIN void *llgo_copy_backward(void *dstp, const void *srcp, si
     }
 
     if (((uintptr_t)src & 3u) == 0u) {
-        /* Both end pointers word aligned: bulk word blocks. */
-        while (n >= 16u) {
+        /* Both end pointers word aligned: bulk word blocks, 32 bytes per
+         * iteration (mirrors the ascending path). */
+        while (n >= 32u) {
             const llgo_word *sw = (const llgo_word *)src;
             llgo_word *dw = (llgo_word *)dst;
-            llgo_word w0, w1, w2, w3;
-            sw -= 4;
-            dw -= 4;
-            w0 = sw[0];
-            w1 = sw[1];
-            w2 = sw[2];
-            w3 = sw[3];
+            sw -= 8;
+            dw -= 8;
+            llgo_word w0 = sw[0];
+            llgo_word w1 = sw[1];
+            llgo_word w2 = sw[2];
+            llgo_word w3 = sw[3];
+            llgo_word w4 = sw[4];
+            llgo_word w5 = sw[5];
+            llgo_word w6 = sw[6];
+            llgo_word w7 = sw[7];
+            dw[0] = w0;
+            dw[1] = w1;
+            dw[2] = w2;
+            dw[3] = w3;
+            dw[4] = w4;
+            dw[5] = w5;
+            dw[6] = w6;
+            dw[7] = w7;
+            src -= 32u;
+            dst -= 32u;
+            n -= 32u;
+        }
+        if (n >= 16u) {
+            const llgo_word *sw = (const llgo_word *)src - 4;
+            llgo_word *dw = (llgo_word *)dst - 4;
+            llgo_word w0 = sw[0];
+            llgo_word w1 = sw[1];
+            llgo_word w2 = sw[2];
+            llgo_word w3 = sw[3];
             dw[0] = w0;
             dw[1] = w1;
             dw[2] = w2;
