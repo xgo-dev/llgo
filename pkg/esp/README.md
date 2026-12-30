@@ -38,7 +38,9 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 - **Target subsets**: `pkg/esp/pcnt` and `pkg/esp/touch` (S3 & S31; the C3 has
   no PCNT peripheral and answers `ErrUnsupported`), `pkg/esp/dac` (S3 RTC DAC
   on GPIO17/18 and S31 LP_DAC; the C3 has no DAC), `pkg/esp/lcd` (ST7789 /
-  ILI9341 SPI display over `pkg/esp/spi`), `pkg/esp/usbhost` (DWC2
+  ILI9341 SPI display over `pkg/esp/spi`), `pkg/esp/camera` (S3 LCD_CAM
+  DVP 8-bit capture over AHB-GDMA; the S31 path needs the AXI GDMA),
+  `pkg/esp/usbhost` (DWC2
   USB OTG host: enumeration, control/bulk/interrupt transfers, HID boot
   keyboard; S3 & S31), `pkg/esp/pm`, `pkg/esp/core1`, `pkg/esp/lpcore` and
   `pkg/esp/wakenet` (S3 & S31), `pkg/esp/bt` (Classic BR/EDR + SPP; S31).
@@ -154,6 +156,7 @@ pkg/esp/<name>/
 - `_demo/esp-hello-s3`: ESP32-S3 bare-metal runtime smoke (goroutines, channels, prints)
 - `_demo/esp-dac-s3`: ESP32-S3 RTC DAC register readback on GPIO17/18
 - `_demo/esp-lcd-s3`: ESP32-S3 ST7789 SPI display draw probe
+- `_demo/esp-camera-s3`: ESP32-S3 DVP camera init/timeout probe
 - `_demo/esp-periph-s3`: ESP32-S3 register-level GPIO / WDT / UART / I2C / SPI probes (emu golden: `cl.TestS3PeriphGolden`)
 - `_demo/esp-wifi-s3`: ESP32-S3 WiFi STA setup, scan, connect and DHCP
 - `_demo/esp-ble-s3`: ESP32-S3 NimBLE scan, advertising and GATT peripheral

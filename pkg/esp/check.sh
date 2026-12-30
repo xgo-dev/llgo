@@ -229,7 +229,7 @@ if [[ "$quick" != 1 ]]; then
 
 	echo
 	echo "== esp32s3-tagged host tests (S3-ported packages; coverage gated)"
-	s3_pkgs="./pkg/esp/gpio ./pkg/esp/uart ./pkg/esp/i2c ./pkg/esp/spi ./pkg/esp/wdt ./pkg/esp/internal/mmio ./pkg/esp/internal/flash ./pkg/esp/ledc ./pkg/esp/rmt ./pkg/esp/pcnt ./pkg/esp/temp ./pkg/esp/touch ./pkg/esp/i2s ./pkg/esp/internal/gdma ./pkg/esp/nvs ./pkg/esp/adc ./pkg/esp/sleep ./pkg/esp/pm ./pkg/esp/core1 ./pkg/esp/lpcore ./pkg/esp/sntp ./pkg/esp/ws ./pkg/esp/wallclock ./pkg/esp/net ./pkg/esp/wifi ./pkg/esp/tls ./pkg/esp/lwip ./pkg/esp/ble ./pkg/esp/espnow ./pkg/esp/opus ./pkg/esp/wakenet ./pkg/esp/usbhost ./pkg/esp/twai ./pkg/esp/dac ./pkg/esp/lcd ./pkg/esp/chipinfo ./pkg/esp/internal/radio ./pkg/esp/internal/nimble ./pkg/esp/internal/mbedtls ./pkg/esp/internal/espsr ./pkg/esp/internal/opus"
+	s3_pkgs="./pkg/esp/gpio ./pkg/esp/uart ./pkg/esp/i2c ./pkg/esp/spi ./pkg/esp/wdt ./pkg/esp/internal/mmio ./pkg/esp/internal/flash ./pkg/esp/ledc ./pkg/esp/rmt ./pkg/esp/pcnt ./pkg/esp/temp ./pkg/esp/touch ./pkg/esp/i2s ./pkg/esp/internal/gdma ./pkg/esp/nvs ./pkg/esp/adc ./pkg/esp/sleep ./pkg/esp/pm ./pkg/esp/core1 ./pkg/esp/lpcore ./pkg/esp/sntp ./pkg/esp/ws ./pkg/esp/wallclock ./pkg/esp/net ./pkg/esp/wifi ./pkg/esp/tls ./pkg/esp/lwip ./pkg/esp/ble ./pkg/esp/espnow ./pkg/esp/opus ./pkg/esp/wakenet ./pkg/esp/usbhost ./pkg/esp/twai ./pkg/esp/dac ./pkg/esp/lcd ./pkg/esp/camera ./pkg/esp/chipinfo ./pkg/esp/internal/radio ./pkg/esp/internal/nimble ./pkg/esp/internal/mbedtls ./pkg/esp/internal/espsr ./pkg/esp/internal/opus"
 	if ! go vet -tags esp32s3 $s3_pkgs; then
 		echo "VET (esp32s3 tags) FAILED"
 		fail=1
