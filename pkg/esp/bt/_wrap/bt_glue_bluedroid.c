@@ -328,7 +328,7 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         if (s_acl_links > 0) {
             s_acl_links--;
         }
-        ctrl_push(8, (int32_t)param->acl_disconn_cmpl_stat.reason,
+        ctrl_push(32, (int32_t)param->acl_disconn_cmpl_stat.reason,
                   (uint32_t)param->acl_disconn_cmpl_stat.handle, 0,
                   param->acl_disconn_cmpl_stat.bda);
         break;

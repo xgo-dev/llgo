@@ -304,8 +304,10 @@ const (
 	// connection tore down: Handle is the ACL handle, Addr the peer, and
 	// Status the disconnection reason (an esp_bt_status_t value in the
 	// HCI range 0x100+; ErrName names the common ones). An SPP
-	// EvSPPConnClose always accompanies or follows it.
-	EvACLDisconnect EventKind = 8
+	// EvSPPConnClose always accompanies or follows it. Keep it separate
+	// from EvSPPConnect (8): both are published by the same GAP/SPP
+	// callback and SPPConnect must not mistake an ACL loss for an open.
+	EvACLDisconnect EventKind = 32
 
 	// The A2DP kinds. The audio stream itself never crosses into Go - the
 	// glue pipes the decoded PCM straight into I2S (see A2DPEnable) - so

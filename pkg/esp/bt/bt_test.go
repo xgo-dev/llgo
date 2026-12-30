@@ -232,7 +232,7 @@ func TestStubReportsUnsupported(t *testing.T) {
 func TestEventKindSpace(t *testing.T) {
 	kinds := []EventKind{
 		EvSPPInit, EvSPPListen, EvSPPConnOpen, EvSPPConnClose,
-		EvSPPCong, EvSPPStop, EvSPPUninit, EvACLDisconnect,
+		EvSPPCong, EvSPPStop, EvSPPUninit, EvSPPConnect, EvACLDisconnect,
 		EvA2DPConnected, EvA2DPDisconnected, EvA2DPAudioCfg, EvA2DPVolume,
 	}
 	seen := make(map[EventKind]bool)
