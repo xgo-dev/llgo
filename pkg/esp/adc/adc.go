@@ -1,14 +1,14 @@
-// Package adc drives the ESP32-S31 and ESP32-S3 on-chip ADC (analog
-// converter, the esp_hal_ana_conv peripheral) from llgo-compiled Go code,
-// in the IDF's oneshot mode (esp_adc/adc_oneshot.h, the esp_adc
+// Package adc drives the ESP32-S31, ESP32-S3 and ESP32-C3 on-chip ADC
+// (analog converter, the esp_hal_ana_conv peripheral) from llgo-compiled Go
+// code, in the IDF's oneshot mode (esp_adc/adc_oneshot.h, the esp_adc
 // component).
 //
-// # The two chips
+// # The chips
 //
-// The public API is the same on both chips; the guards (pad range,
+// The public API is the same on every chip; the guards (pad range,
 // attenuations, conversion width, default options) and the millivolt
-// calibration are per chip, in adc_chip_esp32s3.go / adc_chip_esp32s31.go
-// and the matching calibration files:
+// calibration are per chip, in adc_chip_esp32*.go and the matching
+// calibration files:
 //
 //   - S31: analog pads GPIO42..57 (ADC1 GPIO42..49 ch0..7, ADC2
 //     GPIO50..57 ch0..7), one attenuation (0 dB), 17-bit raw comparator
@@ -16,6 +16,11 @@
 //   - S3: analog pads GPIO1..20 (ADC1 GPIO1..10 ch0..9, ADC2 GPIO11..20
 //     ch0..9), four attenuations (0 / 2.5 / 6 / 11 dB), 12-bit raw codes,
 //     curve-fitting calibration from the calibration eFuse (version 1).
+//   - C3: analog pads GPIO0..5 (ADC1 GPIO0..4 ch0..4, ADC2 GPIO5 ch0), four
+//     attenuations, 12-bit raw codes, curve-fitting calibration from the
+//     calibration eFuse (version 1, ADC1 reference data shared with ADC2).
+//     The oneshot path runs through the APB_SARADC digital controller (the
+//     C3 has no RTC SAR controller).
 //
 // The S31's converter is documented first, then the S3's.
 //

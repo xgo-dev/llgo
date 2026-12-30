@@ -1,4 +1,4 @@
-//go:build !esp32s3
+//go:build !esp32s3 && !esp32c3
 
 // Host-build tests for the adc surface (the S31 side; the S3 guards have
 // their own tests under the esp32s3 tag). A host build has no analog
