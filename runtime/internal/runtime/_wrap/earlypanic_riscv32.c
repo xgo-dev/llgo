@@ -215,6 +215,12 @@ __attribute__((naked, used)) static void llgo_early_trap_common(void) {
         /* Report only genuine exceptions, once; everything else chains. */
         "csrr a0, mcause\n"
         "bltz a0, 1f\n" /* interrupts chain silently */
+        /* The ESP32-S31 CLIC carries state in mcause's upper bits; the
+         * exception code itself stays in the low five bits, as on every
+         * RISC-V core. Normalise before comparing and reporting so the
+         * semihosting-exit breakpoint is recognised on both chips and the
+         * banner shows the same cause value the C3 prints. */
+        "andi a0, a0, 0x1f\n"
         "li t0, 3\n"
         "beq a0, t0, 1f\n" /* semihosting exit EBREAK chains silently */
         "lui t0, %hi(llgo_early_reporting)\n"

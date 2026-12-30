@@ -1,25 +1,28 @@
-//go:build llgo && baremetal && tinygo.riscv32 && esp && !nogc
+//go:build llgo && baremetal && !nogc && esp && (tinygo.riscv32 || (xtensa && llgo.baremetal.fiber && esp32s3))
 
 package runtime
 
-// Early panic diagnostics for the ESP RISC-V baremetal targets: the first
-// thing every fatal path prints, through the _wrap/earlypanic_riscv32.c
-// polled USB-Serial/JTAG FIFO writer, before any stdio, allocator, lock or
-// interrupt machinery is touched. Panics during package initialization -
-// before clite's Stdout/Stderr vars are even initialized - still produce
-// output, which is exactly the window where the old path died silently
-// (print → newlib fputc on a nil FILE → abort → semihosting exit).
+// Early panic diagnostics for the ESP baremetal targets (RISC-V esp32c3 /
+// esp32s31 and Xtensa esp32s3): the first thing every fatal path prints,
+// through the architecture's polled console writer (_wrap/earlypanic_riscv32.c
+// for RISC-V, _wrap/earlypanic_xtensa.c for Xtensa), before any stdio,
+// allocator, lock or interrupt machinery is touched. Panics during package
+// initialization - before clite's Stdout/Stderr vars are even initialized -
+// still produce output, which is exactly the window where the old path died
+// silently (print → newlib fputc on a nil FILE → abort → semihosting exit).
 //
 // Every fatal path on these targets routes through here:
 //
 //   - Go panics: Rethrow's terminal branch calls earlyPanicReport before
-//     the stdio-backed TracePanic, so the normal "panic: ..." output keeps
-//     its golden format and the banner rides in front of it.
+//     the stdio-backed TracePanic, so the banner, goroutine summary and
+//     scanned chain are printed even when stdio is not ready yet; with
+//     panicParksForJTAG the core then parks with the state frozen for a
+//     JTAG attach instead of entering the fatal exit path.
 //   - C-level faults (wild pointer writes, illegal instructions): the
-//     chained trap handler installed by init captures mcause/mepc/mtval/sp
-//     and calls llgoEarlyFaultReport, then chains to the device file's
-//     handler, so the semihosting exit path is untouched. Interrupts and
-//     the exit EBREAK chain without reporting.
+//     architecture's trap handler captures the exception CSRs/registers and
+//     calls llgoEarlyFaultReport. RISC-V chains onward to the device file's
+//     handler so the semihosting exit path is untouched; Xtensa enters from
+//     the exception vector directly (see earlypanic_xtensa.go).
 //
 // The call chain is a filtered stack scan, not an FP walk: baremetal Go
 // code is deliberately compiled without frame pointers
@@ -28,7 +31,9 @@ package runtime
 // slots under the conservative collector on ESP32-C3), so no FP chain
 // exists to walk. Each stack word is reported as a frame when it lies in
 // the linked text range and the instruction immediately before it decodes
-// as a call (jal, jalr, c.jr, c.jalr), which is the return-address
+// as a call (jal/jalr/c.jr/c.jalr on RISC-V; call0/4/8/12 and
+// callx0/4/8/12 on Xtensa, whose return addresses also carry the
+// call-window size in their top two bits), which is the return-address
 // fingerprint. The result is an ordered, symbolizable superset of the call
 // chain: real frames dominate, and false positives (locals holding text
 // pointers, e.g. setjmp buffers) still resolve to real code under the
@@ -40,7 +45,8 @@ package runtime
 //	at sp=0x...
 //	goroutine <goid> [running]:
 //	#N pc=0x...
-//	llgo fault: mcause=0x... mepc=0x... mtval=0x... s0=0x... sp=0x...
+//	llgo fault: mcause=... mepc=... mtval=... s0=... sp=...   (RISC-V)
+//	llgo fault: exccause=... excvaddr=... epc1=... ps=... sp=... (Xtensa)
 //
 // Host-side symbolization (the linked ELF keeps all symbols):
 //
@@ -61,33 +67,12 @@ import (
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 )
 
-// earlyPanicLLGoFiles links the early-console C helpers into every binary
-// (via the runtime core's LLGoFiles chain), mirroring fiberLLGoFiles.
-const earlyPanicLLGoFiles = "; _wrap/earlypanic_riscv32.c"
+// The architecture-specific files supply the writer binding (earlyWrite),
+// the text-range/call-site fingerprint helpers, and the fault-report export:
+// earlypanic_riscv32.go for RISC-V and earlypanic_xtensa.go for Xtensa.
 
 //go:linkname earlyWrite C.llgo_early_write
 func earlyWrite(p unsafe.Pointer, n uint32)
-
-//go:linkname earlyTrapInstall C.llgo_early_trap_install
-func earlyTrapInstall()
-
-// Text bounds from the ESP linker scripts (targets/esp32*.app.elf.ld):
-// _start anchors the first byte of .text and _etext is its PROVIDE'd end.
-// Read-only data lives above _etext, so the range test also rejects rodata
-// pointers that happen to sit on the stack.
-//
-//go:linkname earlyTextLo C._start
-var earlyTextLo [0]byte
-
-//go:linkname earlyTextHi C._etext
-var earlyTextHi [0]byte
-
-func init() {
-	// The device files install their trap in .init_array, which always runs
-	// before Go code; installing here chains behind them while still being
-	// ahead of every package init and the main fiber.
-	earlyTrapInstall()
-}
 
 // maxEarlyFrames caps every stack scan so a corrupt or oversized stack
 // cannot turn the report into an endless stream.
@@ -103,10 +88,11 @@ func earlyPuts(s string) {
 		return
 	}
 	earlyWrite(hdr.data, uint32(hdr.len))
-	// The ep1 FIFO holds only 64 bytes; a full panic report overflows it
-	// and everything past the first window is lost. Flush per call so the
-	// report streams out line by line.
-	*(*uint32)(unsafe.Pointer(uintptr(0x20391004))) = 1
+	// Flush per call: the USB-Serial/JTAG FIFO holds only 64 bytes and a
+	// full panic report overflows it, so the report streams out line by
+	// line. On targets whose writer does not need an explicit kick
+	// (UART0, Xtensa USB-Serial/JTAG) earlyFlush is a no-op.
+	earlyFlush()
 }
 
 func earlyPutUint(v uint64) {
@@ -214,47 +200,39 @@ func earlyGoroutineLine(gp *g) {
 	earlyPuts("]:\n")
 }
 
-// earlyStackHiFor returns the top of the stack a report should scan: the
-// running G's fiber bound when one exists, else the bootstrap stack's
-// linker symbol (the scheduler G before any fiber exists, or code running
-// before the scheduler was configured).
-func earlyStackHiFor(gp *g) uintptr {
+// earlyStackBoundsFor returns the [lo, hi) stack range a report should
+// scan: the running G's fiber bounds when one exists, else the bootstrap
+// stack's linker symbols (the scheduler G before any fiber exists, or code
+// running before the scheduler was configured). Requiring lo keeps a
+// corrupted sp from turning the scan into an unbounded memory walk.
+func earlyStackBoundsFor(gp *g) (lo, hi uintptr) {
 	if gp != nil && gp.context != nil {
-		if hi := gp.context.platform.context.stackHi; hi != 0 {
-			return hi
+		fc := &gp.context.platform.context
+		if fc.stackHi != 0 && fc.stackLo != 0 {
+			return fc.stackLo, fc.stackHi
 		}
 	}
-	return uintptr(unsafe.Pointer(&baremetalStackTop))
+	return uintptr(unsafe.Pointer(&baremetalStackEnd)), uintptr(unsafe.Pointer(&baremetalStackTop))
 }
 
-// earlyIsCallSite reports whether pc sits right after a call: the 4-byte
-// jal/jalr opcodes at pc-4 or a compressed c.jr/c.jalr halfword at pc-2.
-// Text is always mapped, so the instruction reads cannot fault.
-func earlyIsCallSite(pc uintptr) bool {
-	w := *(*uint32)(unsafe.Pointer(pc - 4))
-	if w&0x7f == 0x67 || w&0x7f == 0x6f {
-		return true
-	}
-	h := *(*uint16)(unsafe.Pointer(pc - 2))
-	return h&0xe003 == 0x8002
-}
-
-// earlyScanChain prints every return address on [sp, stackHi): the deepest
-// call site sits at the lowest address, so #N grows toward main. Loads are
-// bounded by stackHi, text-range filtered, and call-site verified.
-func earlyScanChain(sp, stackHi uintptr) {
-	if stackHi == 0 || sp == 0 || sp >= stackHi {
+// earlyScanChain prints every return address on [sp, stackHi) (bounded by
+// stackLo as well): the deepest call site sits at the lowest address, so #N
+// grows toward main. Loads are bounded by the stack range, text-range
+// filtered, and call-site verified.
+// The architecture supplies earlyNormalizePC (Xtensa return addresses carry
+// the call-window size in their top bits), earlyInText and earlyIsCallSite.
+func earlyScanChain(sp, stackLo, stackHi uintptr) {
+	if stackHi == 0 || sp == 0 || sp < stackLo || sp >= stackHi {
 		return
 	}
-	textLo := uintptr(unsafe.Pointer(&earlyTextLo))
-	textHi := uintptr(unsafe.Pointer(&earlyTextHi))
 	frames := 0
 	for w := sp &^ 3; w+4 <= stackHi && frames < maxEarlyFrames; w += 4 {
-		pc := *(*uintptr)(unsafe.Pointer(w))
-		if pc < textLo+4 || pc >= textHi {
+		raw := *(*uintptr)(unsafe.Pointer(w))
+		pc := earlyNormalizePC(raw)
+		if !earlyInText(pc) {
 			continue
 		}
-		if !earlyIsCallSite(pc) {
+		if !earlyIsCallSite(pc, raw) {
 			continue
 		}
 		earlyPuts("#")
@@ -264,6 +242,19 @@ func earlyScanChain(sp, stackHi uintptr) {
 		earlyPuts("\n")
 		frames++
 	}
+}
+
+// earlyReportChain prints the running goroutine's line and scanned chain
+// followed by the parked goroutines, sharing the exact shape between the Go
+// panic path and the fault reporter.
+func earlyReportChain(sp uintptr) {
+	gp := currentGRaw()
+	if gp != nil {
+		earlyGoroutineLine(gp)
+	}
+	lo, hi := earlyStackBoundsFor(gp)
+	earlyScanChain(sp, lo, hi)
+	earlyDumpParkedGs(gp)
 }
 
 // earlyDumpParkedGs reports every other registered goroutine with the call
@@ -285,7 +276,7 @@ func earlyDumpParkedGs(skip *g) {
 			continue
 		}
 		earlyGoroutineLine(current)
-		earlyScanChain(fc.sp, fc.stackHi)
+		earlyScanChain(fc.sp, fc.stackLo, fc.stackHi)
 	}
 }
 
@@ -298,25 +289,21 @@ const panicParksForJTAG = true
 
 // earlyPanicReport is the front of the baremetal panic path: it prints the
 // banner, the goroutine summary and the scanned chain before the stdio
-// path gets a chance to fail. It returns so the usual TracePanic/fatal
-// flow (and its exit semantics) runs unchanged afterwards.
+// path gets a chance to fail. With panicParksForJTAG it then parks the core
+// with the panicking state frozen; otherwise it returns into the usual
+// TracePanic/fatal flow.
 func earlyPanicReport(arg any) {
 	if earlyReporting {
 		return
 	}
 	earlyReporting = true
-	gp := currentGRaw()
 	ep := uintptr(baremetalGetSP())
 	earlyPuts("llgo panic: ")
 	earlyPanicValue(arg)
 	earlyPuts("\nat sp=")
 	earlyPutHex(ep)
 	earlyPuts("\n")
-	if gp != nil {
-		earlyGoroutineLine(gp)
-	}
-	earlyScanChain(ep, earlyStackHiFor(gp))
-	earlyDumpParkedGs(gp)
+	earlyReportChain(ep)
 	if !panicParksForJTAG {
 		earlyReporting = false
 		return
@@ -326,47 +313,7 @@ func earlyPanicReport(arg any) {
 	// evidence a JTAG attach would want. Everything above stays pristine.
 	earlyReporting = false
 	earlyPuts("\n[panic-park] state frozen for JTAG attach\n")
-	// llgo_early_write only fills the USB-Serial/JTAG ep1 FIFO; without
-	// this wr_done kick the whole report sits in the FIFO and the panic is
-	// silent on the host console (the trap path flushes its own reports).
-	*(*uint32)(unsafe.Pointer(uintptr(0x20391004))) = 1
+	earlyFlush()
 	for {
 	}
-}
-
-// captureRecord mirrors struct llgo_early_fault_capture in
-// _wrap/earlypanic_riscv32.c; the naked trap handler fills it.
-type captureRecord struct {
-	mepc   uint32
-	mcause uint32
-	mtval  uint32
-	s0     uint32
-	sp     uint32
-}
-
-//export llgoEarlyFaultReport
-func llgoEarlyFaultReport(cap unsafe.Pointer) unsafe.Pointer {
-	rec := (*captureRecord)(cap)
-	if rec != nil && !earlyReporting {
-		earlyReporting = true
-		earlyPuts("llgo fault: mcause=")
-		earlyPutHex(uintptr(rec.mcause))
-		earlyPuts(" mepc=")
-		earlyPutHex(uintptr(rec.mepc))
-		earlyPuts(" mtval=")
-		earlyPutHex(uintptr(rec.mtval))
-		earlyPuts(" s0=")
-		earlyPutHex(uintptr(rec.s0))
-		earlyPuts(" sp=")
-		earlyPutHex(uintptr(rec.sp))
-		earlyPuts("\n")
-		gp := currentGRaw()
-		if gp != nil {
-			earlyGoroutineLine(gp)
-		}
-		earlyScanChain(uintptr(rec.sp), earlyStackHiFor(gp))
-		earlyDumpParkedGs(gp)
-		earlyReporting = false
-	}
-	return nil
 }

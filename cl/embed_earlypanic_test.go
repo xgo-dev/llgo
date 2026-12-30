@@ -11,29 +11,35 @@ import (
 )
 
 // The early panic diagnostics (runtime/internal/runtime/earlypanic_baremetal.go
-// plus _wrap/earlypanic_riscv32.c) print through a polled UART0 FIFO writer
-// that works before stdio, the allocator or the trap setup exists. Every fatal path on the ESP baremetal targets must produce:
+// plus the per-architecture _wrap/earlypanic_*.c helpers) print through a
+// polled console writer that works before stdio, the allocator or the trap
+// setup exists. Every fatal path on the ESP baremetal targets must produce:
 //
 //   - a Go panic: "llgo panic: <value>", "at sp=0x...", the goroutine line
-//     and a "#N pc=0x..." chain, followed by the ordinary stdio panic line
-//     (exit semantics unchanged),
-//   - a C-level fault: "llgo fault: mcause=... mepc=... mtval=... sp=..."
-//     with the same chain, chained onward to the device trap so the
-//     semihosting exit keeps working.
+//     and a "#N pc=0x..." chain, then the "[panic-park]" marker: the core
+//     parks with the state intact for a JTAG attach,
+//   - a C-level fault: "llgo fault:" with the captured exception
+//     registers/cause (mcause/mepc/mtval on RISC-V, exccause/excvaddr/epc1
+//     on Xtensa) and the same chain.
 //
 // The reports carry build-specific PCs, so the fixtures carry no expect.txt
 // and these tests scan the emulator output for the markers instead. The
 // runner ignores the emulator's exit status: a guest that reported a panic
-// or a fault may terminate through the semihosting exit, through the chained
-// ROM handler or through the emulator timeout, and every one of those is a
-// valid ending for these fixtures. The --timeout bounds a guest that never
-// reports at all.
+// or a fault parks or may terminate through the device handler, and the
+// emulator timeout is a valid ending for these fixtures. The --timeout
+// bounds a guest that never reports at all.
 
 func runEspEmuAnyExit(t *testing.T, emu string, tgt espEmuTarget, imgPath string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, emu, "--chip", tgt.emuArg, "--firmware", imgPath, "--timeout", "15s")
+	// Keep the emulator's own log records out of the captured console: a
+	// record (for example the bus-fault warning the fault fixture provokes)
+	// would otherwise land in the middle of a console line while the UART
+	// drains at the simulated baud rate.
+	logPath := filepath.Join(t.TempDir(), "emu.log")
+	cmd := exec.CommandContext(ctx, emu, "--chip", tgt.emuArg, "--firmware", imgPath,
+		"--timeout", "15s", "--log-file", logPath)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -44,7 +50,12 @@ func runEspEmuAnyExit(t *testing.T, emu string, tgt espEmuTarget, imgPath string
 func runEarlyPanicFixture(t *testing.T, emu string, tgt espEmuTarget, pkg string, want []string) string {
 	t.Helper()
 	elfPath := buildESPEmuELF(t, tgt, pkg, t.TempDir())
-	assertESPRAMLayout(t, tgt, elfPath)
+	if len(tgt.ramWindows) > 0 {
+		// The SRAM-only targets keep every section inside their single
+		// address window; S3 also has flash-mapped IROM/DROM sections, so
+		// its image is validated by the emulator smoke tests instead.
+		assertESPRAMLayout(t, tgt, elfPath)
+	}
 
 	imgPath := filepath.Join(t.TempDir(), "flash.bin")
 	buildESPEmuFlashImage(t, tgt, elfPath, imgPath)
@@ -94,7 +105,7 @@ func TestEarlyPanicInitBanner(t *testing.T) {
 	if !ok {
 		t.Skip("esp-emu is not available; set ESP_EMU to the emulator path")
 	}
-	for _, tgt := range []espEmuTarget{esp32s31BasicTarget, esp32c3BasicTarget} {
+	for _, tgt := range []espEmuTarget{esp32s31BasicTarget, esp32c3BasicTarget, esp32s3ConsoleTarget} {
 		t.Run(tgt.target, func(t *testing.T) {
 			raw := runEarlyPanicFixture(t, emu, tgt, "./_testgo/earlypanicinit", []string{
 				// The early banner, printed before stdio exists.
@@ -103,9 +114,8 @@ func TestEarlyPanicInitBanner(t *testing.T) {
 				"goroutine ",
 				// The scanned, symbolizable chain.
 				"#0 pc=0x",
-				// The ordinary stdio panic line still follows: exit
-				// semantics unchanged.
-				"panic: runtime error: invalid memory address or nil pointer dereference",
+				// The terminal panic policy parks the core for JTAG attach.
+				"[panic-park] state frozen for JTAG attach",
 			})
 			assertPanicChainShape(t, raw, 3)
 		})
@@ -118,7 +128,7 @@ func TestEarlyPanicGoroutineDump(t *testing.T) {
 	if !ok {
 		t.Skip("esp-emu is not available; set ESP_EMU to the emulator path")
 	}
-	for _, tgt := range []espEmuTarget{esp32s31BasicTarget, esp32c3BasicTarget} {
+	for _, tgt := range []espEmuTarget{esp32s31BasicTarget, esp32c3BasicTarget, esp32s3ConsoleTarget} {
 		t.Run(tgt.target, func(t *testing.T) {
 			raw := runEarlyPanicFixture(t, emu, tgt, "./_testgo/earlypanicgs", []string{
 				// The current G reports running, with its chain.
@@ -143,23 +153,33 @@ func TestEarlyPanicFaultReport(t *testing.T) {
 	if !ok {
 		t.Skip("esp-emu is not available; set ESP_EMU to the emulator path")
 	}
-	// s31 only: the esp32c3 emulator accepts unmapped stores silently and
-	// turns the fault fixture into an emulator-specific heap-aliasing loop
-	// that never reaches the trap; the same fixture under a cli-built image
-	// faults and reports correctly on c3, so that is an emulator interaction
-	// to chase separately, not a runtime gap.
+	// The C3 emulator accepts unmapped stores silently and turns the fault
+	// fixture into an emulator-specific heap-aliasing loop that never reaches
+	// the trap; a cli-built image faults and reports correctly on c3, so that
+	// is an emulator interaction to chase separately, not a runtime gap.
 	t.Run(esp32s31BasicTarget.target, func(t *testing.T) {
 		tgt := esp32s31BasicTarget
 		raw := runEarlyPanicFixture(t, emu, tgt, "./_testgo/earlypanicfault", []string{
-			// The fault report from the chained trap handler. The markers are
-			// short fragments because the emulator's own log lines interleave
-			// into the console stream mid-line.
+			// The fault report from the chained trap handler.
 			"llgo fault:",
 			"mcause=0x",
 			"mepc=0x",
 			"mtval=0xe0000004",
 			"sp=0x",
 			// The scanned, symbolizable chain.
+			"#0 pc=0x",
+		})
+		assertPanicChainShape(t, raw, 1)
+	})
+	t.Run(esp32s3ConsoleTarget.target, func(t *testing.T) {
+		tgt := esp32s3ConsoleTarget
+		raw := runEarlyPanicFixture(t, emu, tgt, "./_testgo/earlypanicfault", []string{
+			"llgo fault:",
+			"exccause=0x3",
+			"excvaddr=0xe0000004",
+			"epc1=0x",
+			"ps=0x",
+			"sp=0x",
 			"#0 pc=0x",
 		})
 		assertPanicChainShape(t, raw, 1)

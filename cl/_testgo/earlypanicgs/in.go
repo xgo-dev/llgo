@@ -2,7 +2,7 @@
 // goroutine parks on an unbuffered channel send while the main goroutine
 // panics. The report must show the current G as [running] with its scanned
 // chain, and the parked G as [waiting] with the chain preserved on its fiber
-// swap frame, both through the early UART0 channel.
+// swap frame, both through the early console writer.
 //
 // No expect.txt: the report carries build-specific PCs and pointer-derived
 // goroutine ids, so the assertion lives in cl/embed_earlypanic_test.go.
@@ -10,6 +10,8 @@
 package main
 
 import "runtime"
+
+const LLGoFiles = "shim.c"
 
 func park() {
 	ch := make(chan int)

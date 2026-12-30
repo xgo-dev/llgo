@@ -25,6 +25,7 @@
  * file that owns a counter can still override it.
  */
 #include <stdint.h>
+#include <stdio.h>
 
 /* ROM ets_delay_us, called at its fixed address (pinned esp32c3.rom.ld) so
  * the runtime clock keeps linking without any blob package's rom.ld on the
@@ -101,9 +102,8 @@ __attribute__((weak)) unsigned int llgoRiscv32Cycle(void)
         }
     }
     if ((stalls & (stalls - 1)) == 0) {
-        extern int ets_printf(const char *, ...);
-        ets_printf("[CLK] stall n=%u rec=%u last=%08x\n", stalls,
-                   stalls_recovered, last);
+        fprintf(stderr, "[CLK] stall n=%u rec=%u last=%08x\n", stalls,
+                stalls_recovered, last);
     }
     return last;
 }

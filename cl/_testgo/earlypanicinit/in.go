@@ -1,8 +1,7 @@
 // Early-panic diagnostic fixture for the ESP baremetal targets: a nil
 // dereference during package init must still produce the runtime's early
-// USB-Serial/JTAG banner ("llgo panic: ..." plus the scanned pc chain)
-// even though stdio has not been set up yet, and the ordinary stdio panic
-// line must still follow it (exit semantics unchanged).
+// banner ("llgo panic: ..." plus the scanned pc chain) even though stdio
+// has not been set up yet, and then park the core for JTAG attach.
 //
 // No expect.txt: the banner carries build-specific PCs, so the assertion
 // lives in cl/embed_earlypanic_test.go, which boots this fixture under
@@ -10,6 +9,8 @@
 // treat a fixture without expect.txt as run-less (IR checks only).
 
 package main
+
+const LLGoFiles = "shim.c"
 
 func init() {
 	var p *int

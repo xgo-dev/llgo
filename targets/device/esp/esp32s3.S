@@ -440,7 +440,11 @@ _nmi_vector:
 
     .org _vector_table + 0x300
 _kernel_vector:
-    j _trap_halt
+    // Kernel-mode exception (fault while PS.EXCM=1 or PS.UM=0): report it
+    // through the same early-fault entry (a reentry there halts safely).
+    rsr a0, EXCCAUSE
+    rsr a2, EPC1
+    j _early_fault_dispatch
 
     .org _vector_table + 0x340
 _user_vector:
@@ -476,10 +480,11 @@ _handle_user_exc:
     bnei a0, 4, 3f
     j llgo_s3_level1_vector
 3:
-    // Unhandled exception: print the cause and EPC over the USB-Serial/JTAG
-    // console, then halt. a0 still holds EXCCAUSE here.
+    // Unhandled exception: route to the early fault diagnostics when the
+    // runtime links them in (the weak llgo_early_xtensa_fault fallback
+    // prints the minimal TRAP line below). a0 still holds EXCCAUSE here.
     rsr a2, EPC1
-    j _trap_report
+    j _early_fault_dispatch
 
 // Default level-1 interrupt target: the runtime's idle park overrides it with
 // its timer-0 handler when it is linked in.
@@ -545,6 +550,27 @@ _trap_emit_hex:
     addi a6, a6, -1
     bnez a6, 1b
     ret
+
+// Common entry for fatal exceptions: a0 = EXCCAUSE, a2 = EPC1, a1 = the
+// fault-time sp. Jump through a literal to the runtime's early-fault entry
+// (it lives out of j-range in the flash text window); builds without the
+// early reporter resolve the weak definition below instead.
+    .literal_position
+    .balign 4
+.Learly_fault_addr:
+    .long llgo_early_xtensa_fault
+    .balign 4
+_early_fault_dispatch:
+    l32r a3, .Learly_fault_addr
+    jx a3
+
+// Weak fallback used when the runtime early-fault reporter is not linked
+// (for example nogc builds): preserve the old behavior of the TRAP line and
+// parked core, with a0/a2 still holding EXCCAUSE/EPC1 from the dispatch.
+    .weak llgo_early_xtensa_fault
+    .type llgo_early_xtensa_fault,@function
+llgo_early_xtensa_fault:
+    j _trap_report
 
 // MOVSP alloca exception (ported from ESP-IDF _xt_alloca_exc). On entry the
 // interruptee's a0 is in EXCSAVE1, and the registers of the window being

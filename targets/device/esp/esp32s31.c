@@ -619,6 +619,7 @@ __attribute__((naked, aligned(64))) static void esp_trap_handler(void) {
         "sw t1, 16(sp)\n"
         "csrr a0, mcause\n"
         "bltz a0, 2f\n" // interrupts chain to the previous handler
+        "andi a0, a0, 0x1f\n" // CLIC keeps state in mcause's upper bits
         "li a1, 3\n" // EXCAUSE_BREAKPOINT
         "bne a0, a1, 2f\n"
         "csrr a0, mepc\n"

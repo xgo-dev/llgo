@@ -171,6 +171,14 @@ static void esp_usb_push(const uint8_t *buf, size_t len) {
   esp_usb_sj_flush();
 }
 
+/* Polled console write for the early panic/fault report
+ * (runtime/internal/runtime/_wrap/earlypanic_xtensa.c): reuses the same
+ * USB-Serial/JTAG EP1 + UART0 tee as _write, with no stdio, allocation or
+ * locks, so reports still print before the runtime console exists. */
+void llgo_early_s3_console_write(const char *s, unsigned int n) {
+  esp_usb_push((const uint8_t *)s, n);
+}
+
 ssize_t _write(int fd, const void *buf, size_t count) {
   if (fd != 1 && fd != 2) {
     errno = EBADF;
