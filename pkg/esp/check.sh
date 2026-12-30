@@ -23,8 +23,8 @@
 #   - a type-check of both baremetal profiles
 #     (`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile),
 #   - cross-target builds of a few demos through dev/test_esp_demos.sh,
-#   - an esp-emu smoke (TestS31InitSmokeGolden, TestS3HelloGolden,
-#     TestS3PeriphGolden) when
+#   - an esp-emu smoke (TestS31InitSmokeGolden, TestC3PeriphGolden,
+#     TestS3HelloGolden, TestS3PeriphGolden) when
 #     esp-emu is installed.
 #
 # Usage:
@@ -258,7 +258,7 @@ if [[ "$quick" != 1 ]]; then
 			echo "error: llgo binary is not executable: $llgo_bin" >&2
 			exit 2
 		fi
-		demos="${ESP_CHECK_DEMOS:-esp-baremetal-periph esp-bt-s31 esp-wifi-c3 esp-periph-s31 esp-sleep-s31 esp-fs-s31 esp-ota-s31 esp-twai-s31 esp-hello-s3 esp-usbhost-s3 esp-coex-s3 esp-wifips-s3 esp-chipinfo-s3}"
+		demos="${ESP_CHECK_DEMOS:-esp-baremetal-periph esp-bt-s31 esp-wifi-c3 esp-periph-c3 esp-periph-s31 esp-sleep-s31 esp-fs-s31 esp-ota-s31 esp-twai-s31 esp-hello-s3 esp-usbhost-s3 esp-coex-s3 esp-wifips-s3 esp-chipinfo-s3}"
 		# shellcheck disable=SC2086 # the demo list is whitespace-separated
 		if ! LLGO_TEST_COMPILER="$llgo_bin" bash "$root/dev/test_esp_demos.sh" $demos; then
 			echo "FAIL demo build smoke"
@@ -268,12 +268,12 @@ if [[ "$quick" != 1 ]]; then
 
 	if [[ "$no_emu" != 1 ]]; then
 		echo
-		echo "== esp-emu smoke (TestS31InitSmokeGolden, TestS3HelloGolden, TestS3PeriphGolden)"
+		echo "== esp-emu smoke (TestS31InitSmokeGolden, TestC3PeriphGolden, TestS3HelloGolden, TestS3PeriphGolden)"
 		emu="${ESP_EMU:-$(command -v esp-emu || true)}"
 		if [[ -z "$emu" || ! -x "$emu" ]]; then
 			echo "SKIP esp-emu smoke: esp-emu not found (set ESP_EMU)"
 		elif LLGO_EMBED_TESTS=1 LLGO_ROOT="$root" ESP_EMU="$emu" \
-			go test ./cl/ -run '^(TestS31InitSmokeGolden|TestS3HelloGolden|TestS3PeriphGolden)$' -count=1; then
+			go test ./cl/ -run '^(TestS31InitSmokeGolden|TestC3PeriphGolden|TestS3HelloGolden|TestS3PeriphGolden)$' -count=1; then
 			echo "PASS esp-emu smoke"
 		else
 			echo "FAIL esp-emu smoke"

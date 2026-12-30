@@ -344,6 +344,10 @@ type espEmuTarget struct {
 	imageID    uint16      // chip id recorded in the ESP image header
 	flashOff   int         // app image offset inside the merged flash dump
 	ramWindows [][2]uint64 // physical RAM windows an allocated section may occupy
+	// console is the esp-emu --console value; empty means usb-jtag, the
+	// console the S3 and S31 demos print to. The C3 demo console is UART0
+	// (auto lets the emulator follow the firmware's console choice).
+	console string
 }
 
 var (
@@ -359,6 +363,7 @@ var (
 			{0x3fc80000, 0x3fca0000},
 			{0x403a0000, 0x403e0000},
 		},
+		console: "auto",
 	}
 	// The ESP32-S31 baremetal target maps one 512 KiB DIRAM window for code
 	// and data, and esp-emu boots the app image from flash offset 0x2000.
@@ -1214,9 +1219,13 @@ func runEspEmuDemoGolden(t *testing.T, emu string, tgt espEmuTarget, elfPath, go
 
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
+	console := tgt.console
+	if console == "" {
+		console = "usb-jtag"
+	}
 	cmd := exec.CommandContext(ctx, emu,
 		"--chip", tgt.emuArg, "--firmware", imgPath,
-		"--console", "usb-jtag", "--timeout", "90s",
+		"--console", console, "--timeout", "90s",
 		"--exit-on", end)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf

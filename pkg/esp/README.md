@@ -26,7 +26,9 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 
 - **Bare-metal MMIO, reliability & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/fs` (copy-on-write flash filesystem on a data partition, all targets), `pkg/esp/wdt` (TIMG0 MWDT0 hardware watchdog, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
   `pkg/esp/uart`, `pkg/esp/spi`, `pkg/esp/i2s`, `pkg/esp/adc`, `pkg/esp/temp`,
-  `pkg/esp/touch`, `pkg/esp/ledc`, `pkg/esp/pcnt`, `pkg/esp/rmt`,
+  `pkg/esp/touch`, `pkg/esp/ledc`, `pkg/esp/pcnt` (S3 & S31; the C3 has no
+  PCNT peripheral and answers `ErrUnsupported`), `pkg/esp/rmt`
+  (uart, spi, i2s, adc, ledc and rmt cover C3, S3 and S31),
   `pkg/esp/usbhost` (DWC2 USB OTG host: enumeration, control/bulk/interrupt
   transfers, HID boot keyboard; S3 & S31),
   `pkg/esp/sleep` (PMU deep/light sleep + timer/GPIO wakeup, S31), `pkg/esp/bmperf`,
@@ -96,6 +98,7 @@ pkg/esp/<name>/
 - `_demo/esp-ble-c3`: ESP32-C3 bare-metal BLE (NimBLE scan + GATT + advertising)
 - `_demo/esp-coex-c3`: ESP32-C3 WiFi + BLE software coexistence (`libcoexist.a`)
 - `_demo/esp-nvs-c3`: ESP32-C3 bare-metal NVS v2 flash persistence
+- `_demo/esp-periph-c3`: ESP32-C3 UART / SPI / LEDC / RMT / I2S / ADC register-level smoke test (emu golden: `cl.TestC3PeriphGolden`)
 - `_demo/esp-tls-c3`: ESP32-C3 bare-metal Mbed TLS 4.1.1 HTTPS (X.509 CA + MITM check + `net.Conn`)
 - `_demo/esp-softap-c3`: ESP32-C3 bare-metal hardware WDT + SoftAP/DHCP Server + AutoReconnect probe
 - `_demo/esp-bt-s31`: ESP32-S31 shared Bluedroid BTDM Classic SPP + BLE dual-mode (`esp-emu` + `bumble_spp_peer.py`)

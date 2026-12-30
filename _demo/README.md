@@ -24,6 +24,7 @@ llgo build -target esp32s3-psram -goroutine-stack-size 8192 -obin -o app .
 | `_demo/esp-ble-c3` | ESP32-C3 | Bare-metal BLE (NimBLE GAP scan/advertising + GATT) |
 | `_demo/esp-coex-c3` | ESP32-C3 | ESP32-C3 WiFi + BLE software coexistence (`libcoexist.a`) |
 | `_demo/esp-nvs-c3` | ESP32-C3 | Pure bare-metal ESP-IDF NVS v2 flash persistence across reset |
+| `_demo/esp-periph-c3` | ESP32-C3 | Bare-metal UART / SPI / LEDC / RMT / I2S / ADC register probes (emu golden: `cl.TestC3PeriphGolden`) |
 | `_demo/esp-bt-s31` | ESP32-S31 | Shared Bluedroid BTDM Classic SPP + BLE dual-mode (`esp-emu` + `bumble_spp_peer.py`) |
 | `_demo/esp-baremetal-periph` | ESP32-S31 | Bare-metal MMIO peripheral probes (GPIO, I2C, UART, SPI, I2S, ADC, Temp, Touch) |
 | `_demo/esp-init-smoke` | ESP32-S31 | Package-init scheduling + var-init shape guard (golden-compared PASS lines; hosted mirror in `test/pkginit_test.go`) |
