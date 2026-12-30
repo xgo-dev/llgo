@@ -1,12 +1,13 @@
-// Package wakenet runs the ESP-SR WakeNet wake-word engine on the S31's
-// PIE coprocessor (core 1) from a bare-metal llgo build.
+// Package wakenet runs the ESP-SR WakeNet wake-word engine from a
+// bare-metal llgo build: on the esp32s31 the engine's PIE kernels run on
+// HP core 1 through pkg/esp/core1's work slot (the Go side posts the job
+// and waits for the acknowledgement); on the esp32s3 (Xtensa LX7, no PIE
+// coprocessor) the engine runs directly on core 0.
 //
 // The model partition ("model", srmodels.bin produced by esp-sr's
 // pack_model.py) is mapped into the flash MMU window in place - no copy -
 // and the closed-source engine resolves its coefficients through esp-sr's
-// own container parser (compiled into pkg/esp/internal/espsr). Engine
-// calls (create/detect/destroy) execute on core 1 through pkg/esp/core1's
-// work slot; the Go side posts the job and waits for the acknowledgement.
+// own container parser (compiled into pkg/esp/internal/espsr)
 //
 // The pump shape is deliberately explicit: the caller feeds 16 kHz 16-bit
 // mono chunks - one Detect call per chunk (512 samples = 32 ms, ~1.5 ms
@@ -69,9 +70,18 @@ type Config struct {
 	// first wn* model in the partition.
 	Model string
 
-	// ThresholdMilli overrides the model's detection threshold in
-	// milli-units (500 = 0.5; range 400..9999). Zero keeps the model's
-	// own value.
+	// ThresholdMilli overrides the detection threshold in milli-units
+	// (500 = 0.50, 550 = 0.55; range 400..9999).
+	//
+	// Zero - the default - keeps the thresholds from the model metadata
+	// (wn10_nihaoxiaozhi carries 0.5831 and 0.5959; the first is the one
+	// get_det_threshold reports and the engine compares against). A
+	// non-zero value calls the engine's set_det_threshold for word 1
+	// only, so for the single-word wake models it replaces the model
+	// threshold outright; multi-word models keep the model value on the
+	// other words. Lower it when the audio score sits just under the
+	// model threshold (the TTS "你好小智" sample peaks at ~0.56: 550
+	// wakes, the default does not); raise it to cut false wakes.
 	ThresholdMilli int32
 }
 
