@@ -108,6 +108,12 @@ var (
 )
 
 //go:nosplit
+func rtEnsureStepGResumePC() {}
+
+//go:nosplit
+func rtStepGResumeEntryPC() uintptr { return 0 }
+
+//go:nosplit
 func keepAlive(p unsafe.Pointer) { _ = p }
 
 func makeClosure(fnAddr unsafe.Pointer, envSize uintptr) unsafe.Pointer {
