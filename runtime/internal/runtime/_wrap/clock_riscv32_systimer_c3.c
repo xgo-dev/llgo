@@ -25,7 +25,34 @@
  * file that owns a counter can still override it.
  */
 #include <stdint.h>
-#include <stdio.h>
+
+/* The stall note goes through the early console writer (earlypanic_riscv32.c):
+ * a bare polled FIFO push with no stdio lock or buffer, so a stall hit inside
+ * an ISR or a trap can still report without deadlocking on stdio. */
+extern void llgo_early_write(const char *s, uint32_t n);
+
+static char *c3_clock_u32(char *p, uint32_t v)
+{
+    char tmp[10];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + v % 10u);
+        v /= 10u;
+    } while (v != 0);
+    while (n-- > 0) {
+        *p++ = tmp[n];
+    }
+    return p;
+}
+
+static char *c3_clock_hex32(char *p, uint32_t v)
+{
+    static const char digits[] = "0123456789abcdef";
+    for (int i = 28; i >= 0; i -= 4) {
+        *p++ = digits[(v >> i) & 0xfu];
+    }
+    return p;
+}
 
 /* ROM ets_delay_us, called at its fixed address (pinned esp32c3.rom.ld) so
  * the runtime clock keeps linking without any blob package's rom.ld on the
@@ -102,8 +129,25 @@ __attribute__((weak)) unsigned int llgoRiscv32Cycle(void)
         }
     }
     if ((stalls & (stalls - 1)) == 0) {
-        fprintf(stderr, "[CLK] stall n=%u rec=%u last=%08x\n", stalls,
-                stalls_recovered, last);
+        char line[64];
+        char *p = line;
+        const char *pre = "[CLK] stall n=";
+        while (*pre != 0) {
+            *p++ = *pre++;
+        }
+        p = c3_clock_u32(p, stalls);
+        pre = " rec=";
+        while (*pre != 0) {
+            *p++ = *pre++;
+        }
+        p = c3_clock_u32(p, stalls_recovered);
+        pre = " last=";
+        while (*pre != 0) {
+            *p++ = *pre++;
+        }
+        p = c3_clock_hex32(p, last);
+        *p++ = '\n';
+        llgo_early_write(line, (uint32_t)(p - line));
     }
     return last;
 }

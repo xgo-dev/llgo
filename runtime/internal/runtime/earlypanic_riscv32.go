@@ -29,17 +29,12 @@ func init() {
 	earlyTrapInstall()
 }
 
-// earlyFlushAddr is the USB-Serial/JTAG EP1_CONF wr_done register used to
-// flush the 64-byte FIFO after every write. Only the targets whose console
-// is the USB-Serial/JTAG FIFO set it (earlypanic_usbserial_s31.go); the
-// UART0 FIFO writer needs no kick.
-var earlyFlushAddr uintptr
-
-func earlyFlush() {
-	if earlyFlushAddr != 0 {
-		*(*uint32)(unsafe.Pointer(earlyFlushAddr)) = 1
-	}
-}
+// earlyFlush pushes a USB-Serial/JTAG packet out (EP1_CONF.wr_done) on the
+// targets whose console is that FIFO; the C writer decides from the
+// linker-provided console layout, so it also works before Go init runs.
+//
+//go:linkname earlyFlush C.llgo_early_flush
+func earlyFlush()
 
 // earlyNormalizePC returns the RISC-V return address unchanged: the call
 // instruction stores the exact next PC.
@@ -56,13 +51,19 @@ func earlyInText(pc uintptr) bool {
 // jal/jalr opcodes at pc-4 or a compressed c.jr/c.jalr halfword at pc-2.
 // Text is always mapped, so the instruction reads cannot fault. RISC-V
 // stores the bare return PC, so raw is not needed.
+//
+// The code is rv32imc, so a return address can be only 2-byte aligned and
+// pc-4 is then not a 4-byte-aligned address; the 32-bit instruction is read
+// as two 16-bit halfwords (pc-4 and pc-2 are always 2-byte aligned) and
+// combined, which avoids a misaligned word load on cores that trap on it.
 func earlyIsCallSite(pc, _ uintptr) bool {
-	w := *(*uint32)(unsafe.Pointer(pc - 4))
+	lo := uint32(*(*uint16)(unsafe.Pointer(pc - 4)))
+	hi := uint32(*(*uint16)(unsafe.Pointer(pc - 2)))
+	w := lo | hi<<16
 	if w&0x7f == 0x67 || w&0x7f == 0x6f {
 		return true
 	}
-	h := *(*uint16)(unsafe.Pointer(pc - 2))
-	return h&0xe003 == 0x8002
+	return uint16(hi)&0xe003 == 0x8002
 }
 
 // captureRecord mirrors struct llgo_early_fault_capture in

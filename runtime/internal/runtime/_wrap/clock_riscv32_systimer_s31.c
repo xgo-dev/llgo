@@ -75,14 +75,20 @@ static unsigned int s_source;   /* 0 = SYSTIMER, 1 = cycle CSR */
 static uint32_t s_ticks_per_us; /* calibrated ticks/us; 0 = not picked yet */
 static unsigned int s_stalls, s_stalls_recovered;
 static uint32_t s_sleep_ticks;  /* SYSTIMER ticks compensated for light sleep */
-/* The stall diagnostic goes through libc stderr - the same console PrintString
- * uses when the target has no direct builtin console. It must not reach for
- * ets_printf: the ROM symbol only links when a BT package drags the rom
- * linker script in, which would break every plain baremetal app. */
-#include <stdio.h>
+/* The stall diagnostic goes through the early console writer
+ * (earlypanic_riscv32.c): a bare polled FIFO push with no stdio lock or
+ * buffer, so a stall hit inside an ISR or a trap can still report without
+ * deadlocking on stdio. It must not reach for ets_printf either: the ROM
+ * symbol only links when a BT package drags the rom linker script in, which
+ * would break every plain baremetal app. */
+extern void llgo_early_write(const char *s, uint32_t n);
 static void clock_console(const char *s)
 {
-    fprintf(stderr, "%s", s);
+    uint32_t n = 0;
+    while (s[n] != 0) {
+        n++;
+    }
+    llgo_early_write(s, n);
 }
 
 static unsigned int systimer_read(void)

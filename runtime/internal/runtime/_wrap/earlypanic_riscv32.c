@@ -53,12 +53,20 @@ extern const uint8_t __uart0_status[];
 #define UART_FIFO_ROOM 120u
 #define UART_SPIN 500000
 
-/* Non-zero when the console behind the TX/STATUS slots is the USB-Serial/JTAG
- * CDC FIFO (esp32s31): the room flag is EP1_CONF bit 1
- * (serial_in_ep_data_free) and a packet holds 64 bytes, so writing without
- * waiting for room drops bytes and garbles the banner. The target's Go file
- * (earlypanic_usbserial_s31.go) sets this before any panic can happen. */
-int llgo_early_usbserial;
+/* Linker-provided console layout marker: value 1 when the TX/STATUS slots
+ * are the USB-Serial/JTAG FIFO (the S31 flash targets, see
+ * targets/esp32s31-flash.memory.ld), absent (weak, resolves to 0) when they
+ * are a real UART0. Reading it here keeps the writer on the right protocol
+ * before any Go init has run - a fault in a C constructor or early Go init
+ * lands in exactly that window, where a Go-side flag would still be zero.
+ * The USB FIFO's room flag is EP1_CONF bit 1 (serial_in_ep_data_free) and a
+ * packet holds 64 bytes, so writing without waiting for room drops bytes and
+ * garbles the banner. */
+extern const uint32_t __uart0_usbserial[] __attribute__((weak));
+
+static int early_usbserial(void) {
+    return (uintptr_t)__uart0_usbserial == 1u;
+}
 
 void llgo_early_write(const char *s, uint32_t n) {
     static int host_lost;
@@ -70,7 +78,7 @@ void llgo_early_write(const char *s, uint32_t n) {
     }
     fifo = (volatile uint8_t *)(uint32_t) * (const uint32_t *)&__uart0_tx_addr;
     status = (volatile uint32_t *)(uint32_t) * (const uint32_t *)&__uart0_status;
-    if (llgo_early_usbserial) {
+    if (early_usbserial()) {
         while (off < n) {
             int spin = UART_SPIN;
             while ((*status & 2u) == 0 && spin-- > 0) {
@@ -97,6 +105,16 @@ void llgo_early_write(const char *s, uint32_t n) {
          * garble the stream (observed under esp-emu). */
         *fifo = (uint8_t)s[off];
         off++;
+    }
+}
+
+/* Push the USB-Serial/JTAG packet out: EP1_CONF.wr_done (bit 0) is the
+ * STATUS slot on that layout; a no-op on UART0. */
+void llgo_early_flush(void) {
+    if (early_usbserial()) {
+        volatile uint32_t *status =
+            (volatile uint32_t *)(uint32_t) * (const uint32_t *)&__uart0_status;
+        *status = 1u;
     }
 }
 
