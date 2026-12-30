@@ -10,6 +10,8 @@
 
 package strconv
 
+import "unsafe"
+
 //llgo:skip formatBase10 AppendUint FormatUint FormatInt
 
 // LLGo patch: on 32-bit targets (RV32 baremetal among them) a uint64
@@ -173,24 +175,29 @@ func AppendUint(dst []byte, i uint64, base int) []byte {
 			}
 			m := len(dst)
 			if cap(dst)-m >= nd {
-				// Write the digits into the tail of dst directly.
+				// Write the digits into the tail of dst directly. The
+				// capacity check above already proved every store in
+				// [m, m+nd); pointer stores keep the hot loop free of
+				// per-digit bounds checks on targets that cannot fold
+				// them across the loop induction variable.
 				dst = dst[:m+nd]
+				base := unsafe.Pointer(unsafe.SliceData(dst))
 				p := m + nd
 				for u >= 100 {
 					x := (u % 100) * 2
 					u /= 100
 					p -= 2
-					dst[p] = smalls[x]
-					dst[p+1] = smalls[x+1]
+					*(*byte)(unsafe.Add(base, p)) = smalls[x]
+					*(*byte)(unsafe.Add(base, p+1)) = smalls[x+1]
 				}
 				if u >= 10 {
 					x := u * 2
 					p -= 2
-					dst[p] = smalls[x]
-					dst[p+1] = smalls[x+1]
+					*(*byte)(unsafe.Add(base, p)) = smalls[x]
+					*(*byte)(unsafe.Add(base, p+1)) = smalls[x+1]
 				} else {
 					p--
-					dst[p] = byte('0' + u)
+					*(*byte)(unsafe.Add(base, p)) = byte('0' + u)
 				}
 				return dst
 			}
@@ -200,11 +207,21 @@ func AppendUint(dst []byte, i uint64, base int) []byte {
 			formatUint32(a[len(a)-nd:], u)
 			return append(dst, a[p:]...)
 		}
-		var a [24]byte
-		nd := numDigits(i)
-		formatBase10(a[:nd], i)
-		return append(dst, a[:nd]...)
+		return appendUint64(dst, i)
 	}
+	return appendUintBase(dst, i, base)
+}
+
+//go:noinline
+func appendUint64(dst []byte, i uint64) []byte {
+	var a [24]byte
+	nd := numDigits(i)
+	formatBase10(a[:nd], i)
+	return append(dst, a[:nd]...)
+}
+
+//go:noinline
+func appendUintBase(dst []byte, i uint64, base int) []byte {
 	dst, _ = formatBits(dst, i, base, false, true)
 	return dst
 }
