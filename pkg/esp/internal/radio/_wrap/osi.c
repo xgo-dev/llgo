@@ -858,13 +858,14 @@ void espradio_wifi_delete_queue(void * queue);
 /* -------------------------------------------------------------------------
  * Software coexistence bridge.
  *
- * On ESP32-C3 (ESP-IDF v6.1.1) libcoexist.a lives in flash/IRAM and runs
- * cleanly bare-metal. Forwarding WiFi OSI coex hooks to libcoexist.a enables
- * real WiFi + BLE time-division arbitration (matching esp_wifi/esp32c3/esp_adapter.c).
- * Other targets retain safe no-op stubs until their coex path is verified.
+ * On ESP32-C3 and ESP32-S3 the ESP-IDF v6.1.1 libcoexist.a runs cleanly
+ * bare-metal. Forwarding the WiFi OSI coex hooks to libcoexist.a enables real
+ * WiFi + BLE time-division arbitration (matching the esp_wifi esp_adapter.c
+ * of both chips, whose coex wrapper tables are identical). Other targets
+ * retain safe no-op stubs until their coex path is verified.
  * ----------------------------------------------------------------------- */
 
-#if CONFIG_IDF_TARGET_ESP32C3
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
 extern void espradio_c3_set_kick(void);
 extern int  coex_pti_get(uint32_t event, uint8_t *pti);
 
@@ -915,10 +916,28 @@ static int espradio_coex_schm_register_cb(int type, int (*cb)(int)) {
 static int espradio_coex_register_start_cb(int (*cb)(void)) {
     return coex_register_start_cb(cb);
 }
+#if CONFIG_IDF_TARGET_ESP32S3
+/* Declared under CONFIG_ESP_COEX_POWER_MANAGEMENT in the vendored S3 header
+ * (off in the S3 sdkconfig), but the v6.1.1 S3 archive exports them and the
+ * IDF S3 wifi adapter forwards them the same way. */
+extern int coex_schm_flexible_period_set(uint8_t period);
+extern uint8_t coex_schm_flexible_period_get(void);
+#endif
+
 static int espradio_coex_schm_flexible_period_set(uint8_t period) {
+#if CONFIG_IDF_TARGET_ESP32S3
+    return coex_schm_flexible_period_set(period);
+#else
     (void)period; return 0;
+#endif
 }
-static uint8_t espradio_coex_schm_flexible_period_get(void) { return 1; }
+static uint8_t espradio_coex_schm_flexible_period_get(void) {
+#if CONFIG_IDF_TARGET_ESP32S3
+    return coex_schm_flexible_period_get();
+#else
+    return 1;
+#endif
+}
 static void *espradio_coex_schm_get_phase_by_idx(int idx) {
     return coex_schm_get_phase_by_idx(idx);
 }
@@ -1016,13 +1035,15 @@ static uint8_t espradio_coex_schm_flexible_period_get(void) { return 0; }
 static void *espradio_coex_schm_get_phase_by_idx(int idx) {
     (void)idx; return NULL;
 }
-#endif /* CONFIG_IDF_TARGET_ESP32C3 */
+#endif /* CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3 */
 
 /* Coexistence adapter (esp_coexist_adapter.h) ********************************************/
 
-#if CONFIG_IDF_TARGET_ESP32C3
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
 /* Pure-C ISR-safe counting semaphores for libcoexist.a so WiFi/BT hardware ISRs
- * never invoke Go runtime or scheduler functions. */
+ * never invoke Go runtime or scheduler functions. On S3 the blob ISRs run on
+ * the cooperative scheduler goroutine, so the c3_timer_lock() critical section
+ * is a no-op there (see osi_pure.c) and nothing preempts the updates. */
 #define COEX_SEM_SLOTS 8
 typedef struct {
     volatile uint32_t count;
@@ -1100,13 +1121,13 @@ static int32_t coex_c_sem_take(void *h, uint32_t block_time_tick) {
 
 /* Adapter wrappers with logging; most of them delegate to existing OSI functions. */
 static void espradio_coex_adapter_task_yield_from_isr(void) {
-#if CONFIG_IDF_TARGET_ESP32C3
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
     espradio_c3_set_kick();
 #endif
 }
 
 static void *espradio_coex_adapter_semphr_create(uint32_t max, uint32_t init) {
-#if CONFIG_IDF_TARGET_ESP32C3
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
     return coex_c_sem_create(max, init);
 #else
     return espradio_semphr_create(max, init);
@@ -1114,7 +1135,7 @@ static void *espradio_coex_adapter_semphr_create(uint32_t max, uint32_t init) {
 }
 
 static void espradio_coex_adapter_semphr_delete(void *semphr) {
-#if CONFIG_IDF_TARGET_ESP32C3
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
     coex_c_sem_delete(semphr);
 #else
     espradio_semphr_delete(semphr);
@@ -1122,7 +1143,7 @@ static void espradio_coex_adapter_semphr_delete(void *semphr) {
 }
 
 static int32_t espradio_coex_adapter_semphr_take_from_isr(void *semphr, void *hptw) {
-#if CONFIG_IDF_TARGET_ESP32C3
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
     return coex_c_sem_take_isr(semphr, hptw);
 #else
     (void)hptw;
@@ -1131,7 +1152,7 @@ static int32_t espradio_coex_adapter_semphr_take_from_isr(void *semphr, void *hp
 }
 
 static int32_t espradio_coex_adapter_semphr_give_from_isr(void *semphr, void *hptw) {
-#if CONFIG_IDF_TARGET_ESP32C3
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
     return coex_c_sem_give_isr(semphr, hptw);
 #else
     (void)hptw;
@@ -1140,7 +1161,7 @@ static int32_t espradio_coex_adapter_semphr_give_from_isr(void *semphr, void *hp
 }
 
 static int32_t espradio_coex_adapter_semphr_take(void *semphr, uint32_t block_time_tick) {
-#if CONFIG_IDF_TARGET_ESP32C3
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
     return coex_c_sem_take(semphr, block_time_tick);
 #else
     return espradio_semphr_take(semphr, block_time_tick);
@@ -1148,7 +1169,7 @@ static int32_t espradio_coex_adapter_semphr_take(void *semphr, uint32_t block_ti
 }
 
 static int32_t espradio_coex_adapter_semphr_give(void *semphr) {
-#if CONFIG_IDF_TARGET_ESP32C3
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
     return coex_c_sem_give_isr(semphr, NULL);
 #else
     return espradio_semphr_give(semphr);
@@ -1156,7 +1177,7 @@ static int32_t espradio_coex_adapter_semphr_give(void *semphr) {
 }
 
 static int espradio_coex_adapter_is_in_isr(void) {
-#if CONFIG_IDF_TARGET_ESP32C3
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
     return (espradio_in_hw_isr() || espradio_is_from_isr()) ? 1 : 0;
 #else
     return 0;

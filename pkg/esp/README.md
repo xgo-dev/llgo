@@ -13,12 +13,12 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 
 | Package | Bare-Metal Targets | Underlying Stack | Notes |
 |---|---|---|---|
-| `pkg/esp/wifi` | ESP32-C3, ESP32-S31 | `pkg/esp/internal/radio` (`v6.1.1` blobs) + `pkg/esp/lwip` | STA scan/connect, DHCP, SoftAP + bare-metal DHCP server (`192.168.4.1/24`), RSSI, exponential-backoff auto-reconnect, true `libcoexist.a` software coex with BLE |
-| Go stdlib `net` / `pkg/esp/net` | ESP32-C3, ESP32-S31 | `pkg/esp/lwip` (lwIP raw API) | `net.Dial`, `net.Listen`, `net.LookupHost`, `net.ListenPacket` (`TCP`/`UDP`/`DNS`) over bare-metal lwIP |
+| `pkg/esp/wifi` | ESP32-C3, ESP32-S3, ESP32-S31 | `pkg/esp/internal/radio` (`v6.1.1` blobs) + `pkg/esp/lwip` | STA scan/connect, DHCP, SoftAP + bare-metal DHCP server (`192.168.4.1/24`), RSSI, exponential-backoff auto-reconnect, true `libcoexist.a` software coex with BLE |
+| Go stdlib `net` / `pkg/esp/net` | ESP32-C3, ESP32-S3, ESP32-S31 | `pkg/esp/lwip` (lwIP raw API) | `net.Dial`, `net.Listen`, `net.LookupHost`, `net.ListenPacket` (`TCP`/`UDP`/`DNS`) over bare-metal lwIP |
 | `pkg/esp/tls` | ESP32-C3, ESP32-S31 | `pkg/esp/internal/mbedtls` (Mbed TLS 4.1.1, `v6.1.1`) | Client TLS 1.2/1.3, X.509 PEM/DER & SNI/SAN verification, certificate dates enforced once `pkg/esp/wallclock` is anchored, hardware TRNG, `DialNetConn` stdlib `net.Conn` adapter (~1.3 KiB BSS) |
 | `pkg/esp/sntp` | ESP32-C3, ESP32-S31 | `pkg/esp/net` UDP | Minimal SNTPv4 client (port 123); `Sync` anchors `pkg/esp/wallclock` so TLS validates certificate validity dates |
 | `pkg/esp/espnow` | ESP32-C3, ESP32-S31 | `pkg/esp/internal/radio` (`esp_now.h`) | Connectionless MAC-layer TX/RX over WiFi radio, peer table, broadcast, channel switch |
-| `pkg/esp/ble` | ESP32-C3 (NimBLE)<br>ESP32-S31 (Bluedroid) | C3: `pkg/esp/internal/nimble` (NimBLE)<br>S31: `pkg/esp/internal/bluedroid` (shared BTDM) | BLE GAP scan/adv + GATT client/server. Pure-BLE chips use lightweight NimBLE; dual-mode S31 shares Bluedroid with Classic BT (zero NimBLE linked) |
+| `pkg/esp/ble` | ESP32-C3, ESP32-S3 (NimBLE)<br>ESP32-S31 (Bluedroid) | C3/S3: `pkg/esp/internal/nimble` (NimBLE)<br>S31: `pkg/esp/internal/bluedroid` (shared BTDM) | BLE GAP scan/adv + GATT client/server. Pure-BLE chips use lightweight NimBLE; dual-mode S31 shares Bluedroid with Classic BT (zero NimBLE linked) |
 | `pkg/esp/bt` | ESP32-S31 | `pkg/esp/internal/bluedroid` (`libbluedroid_btdm.a`, `v6.1.1`) | Classic Bluetooth (BR/EDR) GAP + SPP server/stream; shares one BTDM controller & Bluedroid Host with `pkg/esp/ble` via refcounted lifecycle coordinator |
 | `pkg/esp/ws` | All | Pure Go RFC 6455 | Client/server WebSocket over caller-supplied `net.Conn` |
 
@@ -102,3 +102,4 @@ pkg/esp/<name>/
 - `_demo/esp-sleep-s31`: ESP32-S31 PMU light sleep + deep sleep timer/GPIO wakeup loop
 - `_demo/esp-fs-s31`: ESP32-S31 flash filesystem persistence across resets (write, large file, rename/remove, remount verify)
 - `_demo/esp-usbhost-s3`: ESP32-S3 USB OTG host enumeration + HID keyboard reports
+- `_demo/esp-coex-s3`: ESP32-S3 WiFi STA + stdlib `net` traffic concurrent with NimBLE BLE scan (`libcoexist.a`)
