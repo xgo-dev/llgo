@@ -634,4 +634,5 @@ func rtRegisterSynctestHooks() {
 	rtSetOptionalHook(&gcHookSynctestNotifyOne, *(*unsafe.Pointer)(unsafe.Pointer(&fNotOne)))
 	fNotAll := rtSynctestNotifyAllImpl
 	rtSetOptionalHook(&gcHookSynctestNotifyAll, *(*unsafe.Pointer)(unsafe.Pointer(&fNotAll)))
+	rtSetOptionalHook(&gcHookSynctestSweep, rtFuncVal0Ptr(gcSynctestSweepImpl))
 }
