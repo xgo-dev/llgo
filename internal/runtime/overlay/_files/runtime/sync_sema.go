@@ -121,7 +121,7 @@ func leafSemaResume(tls, frame, retOut unsafe.Pointer) int32 {
 	f.w = nil
 	if w.isInline {
 		gp := w.g
-		w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false
 		if gp != nil {
 			if frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
 				gp.inlineLeaf.cframeRaw[1] = 0
@@ -158,7 +158,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	if gp != nil && !gp.hasFlag(gFlagInlineSema|gFlagInlineSudog) {
 		gp.setFlag(gFlagInlineSema)
 		w = (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
-		w.addr, w.g, w.next, w.woken, w.isInline = s, gp, nil, 0, true
+		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = s, gp, nil, 0, true, false
 	} else {
 		// Allocate waiter outside lst.lock so lst.lock never nests with gcHeapLock.
 		w = (*semaWaiter)(rtAllocZeroed(unsafe.Sizeof(semaWaiter{})))
@@ -170,7 +170,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 		rtAtomicXadd32(&lst.nwait, -1)
 		lst.lock.unlock()
 		if w.isInline {
-			w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+			w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false
 			gp.clearFlag(gFlagInlineSema)
 		}
 		return
@@ -210,8 +210,12 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	rtMainWaitFlag(&w.woken)
 	// The flag can be observed before the waker finishes touching this G.
 	// Do not recycle the G or its inline waiter until the wake has returned.
-	for rtAtomicLoad32(&w.woken) != semaWakeDone {
-		rtProcPause()
+	for spin := 0; rtAtomicLoad32(&w.woken) != semaWakeDone; spin++ {
+		if spin < 32 {
+			rtProcPause()
+		} else {
+			osYield()
+		}
 	}
 	if w.isInline {
 		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false

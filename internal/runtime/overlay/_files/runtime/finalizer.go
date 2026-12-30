@@ -330,76 +330,57 @@ func gcInvokeFinalizer(e gcFinEntry) {
 		// before entersyscall for native C-ABI finalizers.
 		buf = gcAllocObject(e.outSRetBytes, !e.outHasPtrs)
 	}
-	if e.isNativeCABI {
-		entersyscall()
-		defer exitsyscall()
-	}
-	if buf != nil {
-		switch e.argMode {
-		case gcFinArgEface:
-			var arg any
-			*(*efaceWord)(unsafe.Pointer(&arg)) = efaceWord{
-				typ:  unsafe.Pointer(e.objTyp),
-				data: e.objPtr,
-			}
-			if win64NativeByPtr {
-				gcCallFinalizerSRetPtr(e.fn, buf, unsafe.Pointer(&arg))
-				KeepAlive(&arg)
-			} else {
-				gcCallFinalizerSRetIface(e.fn, buf, arg)
-			}
-		case gcFinArgIface:
-			var arg any
-			*(*ifaceWord)(unsafe.Pointer(&arg)) = ifaceWord{
-				tab:  e.fnArgIface,
-				data: e.objPtr,
-			}
-			if win64NativeByPtr {
-				gcCallFinalizerSRetPtr(e.fn, buf, unsafe.Pointer(&arg))
-				KeepAlive(&arg)
-			} else {
-				gcCallFinalizerSRetIface(e.fn, buf, arg)
-			}
-		default:
-			gcCallFinalizerSRetPtr(e.fn, buf, e.objPtr)
-		}
-		KeepAlive(buf)
-		return
-	}
+	// Prepare any interface value (and its Win64 by-pointer heap box) strictly
+	// before entersyscall so no gcAlloc / STW safepoint can run while
+	// m.cState == mCStateInC (gcSTWPark restores m.cState = mCStateGo).
+	var arg any
+	var ptrArg unsafe.Pointer
 	switch e.argMode {
 	case gcFinArgEface:
-		var arg any
 		*(*efaceWord)(unsafe.Pointer(&arg)) = efaceWord{
 			typ:  unsafe.Pointer(e.objTyp),
 			data: e.objPtr,
 		}
-		if win64NativeByPtr {
-			var f func(unsafe.Pointer)
-			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-			f(unsafe.Pointer(&arg))
-			KeepAlive(&arg)
-		} else {
-			var f func(any)
-			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-			f(arg)
-		}
 	case gcFinArgIface:
-		iv := ifaceWord{tab: e.fnArgIface, data: e.objPtr}
-		if win64NativeByPtr {
-			var f func(unsafe.Pointer)
-			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-			f(unsafe.Pointer(&iv))
-			KeepAlive(&iv)
-		} else {
-			var f func(ifaceWord)
-			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-			f(iv)
+		*(*ifaceWord)(unsafe.Pointer(&arg)) = ifaceWord{
+			tab:  e.fnArgIface,
+			data: e.objPtr,
 		}
 	default:
+		ptrArg = e.objPtr
+	}
+	if win64NativeByPtr && e.argMode != gcFinArgPtr {
+		argBox := new(any)
+		*argBox = arg
+		ptrArg = unsafe.Pointer(argBox)
+	}
+	if e.isNativeCABI {
+		// Register defer before entersyscall so defer setup stays in mCStateGo
+		// and nothing between entersyscall and the finalizer call can allocate
+		// or enter gcSTWPark.
+		defer exitsyscall()
+		entersyscall()
+	}
+	if buf != nil {
+		if e.argMode == gcFinArgPtr || win64NativeByPtr {
+			gcCallFinalizerSRetPtr(e.fn, buf, ptrArg)
+		} else {
+			gcCallFinalizerSRetIface(e.fn, buf, arg)
+		}
+		keepAlive(buf)
+		keepAlive(ptrArg)
+		return
+	}
+	if e.argMode == gcFinArgPtr || win64NativeByPtr {
 		var f func(unsafe.Pointer)
 		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
-		f(e.objPtr)
+		f(ptrArg)
+		keepAlive(ptrArg)
+		return
 	}
+	var f func(any)
+	*(*unsafe.Pointer)(unsafe.Pointer(&f)) = e.fn
+	f(arg)
 }
 
 func gcFinalizerLoop() {
