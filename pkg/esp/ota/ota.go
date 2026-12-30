@@ -15,9 +15,15 @@
 package ota
 
 import (
+	"sync"
+
 	"github.com/xgo-dev/llgo/pkg/esp/esperr"
 	"github.com/xgo-dev/llgo/pkg/esp/internal/flash"
 )
+
+// updateMu serialises Update: the update target and otadata selection are
+// single shared resources.
+var updateMu sync.Mutex
 
 // Device is the flash device an update reads from and programs. It is the
 // same device interface pkg/esp/fs and pkg/esp/internal/flash use, so
@@ -171,6 +177,11 @@ func Update(dev Device, url string, cfg *Config) (*Result, error) {
 	if dev == nil {
 		return nil, ErrInvalidArg
 	}
+	// OTA writes the one inactive partition and the one otadata pair: two
+	// concurrent updates would interleave flash writes, so they are
+	// serialised package-wide.
+	updateMu.Lock()
+	defer updateMu.Unlock()
 	lay, err := FindLayout(dev)
 	if err != nil {
 		return nil, err
@@ -193,12 +204,13 @@ func Update(dev Device, url string, cfg *Config) (*Result, error) {
 		partitionSize:   target.Size,
 		sink:            sink,
 	}
-	chipID, ok, err := readImageHeaderChipID(dev, running)
+	chipID, hdrSPIMode, ok, err := readImageHeader(dev, running)
 	if err != nil {
 		return nil, err
 	}
 	if ok {
 		opts.checkChip, opts.chipID = true, chipID
+		opts.checkHeaderSPIMode, opts.headerSPIMode = true, hdrSPIMode
 	} else if defaultChipID != 0 {
 		opts.checkChip, opts.chipID = true, defaultChipID
 	}

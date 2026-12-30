@@ -3,6 +3,7 @@ package ota
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"testing"
 )
 
@@ -317,6 +318,18 @@ func TestUpdateErrors(t *testing.T) {
 		t.Fatalf("spi mode mismatch err = %v", err)
 	}
 	checkOTADataUntouched(t, d)
+	// SPI flash mode mismatch in the image header (the descriptor agrees
+	// with the running image): the bootloader programs flash from the
+	// header, so the header byte must match too.
+	d = cloneMemDev(base)
+	s = defaultImgSpec()
+	s.spiMode = 3
+	wrongHdrMode := buildImage(s).data
+	queueDial(t, &fakeConn{data: okResponse(wrongHdrMode)})
+	if _, err := Update(d, "http://example.com/fw.bin", nil); !errors.Is(err, ErrFlashModeMismatch) {
+		t.Fatalf("spi header mode mismatch err = %v", err)
+	}
+	checkOTADataUntouched(t, d)
 
 	// Read-back parse failure: corrupt the final hash bytes once written.
 	d = cloneMemDev(base)
@@ -407,4 +420,57 @@ func (d *failOTADataReadDev) Read(offset uint32, dst []byte) error {
 		}
 	}
 	return d.memDev.Read(offset, dst)
+}
+
+// TestUpdateSerialised runs two Update calls concurrently on the same
+// device: Update holds a package-wide mutex, so the second waits for the
+// first and sees the slot the first selected (without the lock both would
+// write the same inactive slot and race on the flash contents).
+func TestUpdateSerialised(t *testing.T) {
+	base := newOTAFlash(otaTableEntries())
+	copy(base.data[testOTA0Off:], defaultImage().data)
+	dev := cloneMemDev(base)
+	img := defaultImage().data
+
+	var mu sync.Mutex
+	dials := 0
+	overrideDial(t, func(scheme, host string, port int, timeoutMs int32, cfg *TLSConfig) (Conn, error) {
+		mu.Lock()
+		dials++
+		mu.Unlock()
+		return &fakeConn{data: okResponse(img)}, nil
+	})
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = Update(dev, "http://example.com/fw.bin", nil)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("Update %d: %v", i, err)
+		}
+	}
+	mu.Lock()
+	gotDials := dials
+	mu.Unlock()
+	if gotDials != 2 {
+		t.Fatalf("dials = %d, want 2", gotDials)
+	}
+	// The first update selected slot 1 (seq 2) and the second, running from
+	// slot 1, selected slot 0 (seq 3).
+	e0 := decodeOtaSelectEntry(dev.data[testOTADataOff:])
+	e1 := decodeOtaSelectEntry(dev.data[testOTADataOff+4096:])
+	if !e0.valid() || e0.otaSeq != 2 || !e1.valid() || e1.otaSeq != 3 {
+		t.Fatalf("otadata after two updates: %+v %+v", e0, e1)
+	}
+	entries := [2]otaSelectEntry{e0, e1}
+	if idx := selectOtaEntry(&entries); idx != 1 {
+		t.Fatalf("active otadata = %d, want 1", idx)
+	}
 }

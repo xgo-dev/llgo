@@ -588,3 +588,67 @@ func TestMarkApp(t *testing.T) {
 		t.Fatal("expected MarkAppValid write error")
 	}
 }
+
+func TestSetBootSlotSeqWrap(t *testing.T) {
+	// The active entry is at 0xFFFFFFFE (the largest sequence that is not
+	// the erased sentinel) and selects slot 1: (seq-1)%2 = 1. The next
+	// sequence for slot 0 would be 0xFFFFFFFF, which is reserved, so the
+	// numbering restarts at 1 and the old entry is invalidated so the
+	// small sequence wins.
+	d := newOTAFlash(otaTableEntries())
+	writeOTASector(d, 0, 0xFFFFFFFE, otaImgValid)
+	lay, err := FindLayout(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run, err := lay.running(d); err != nil || run.Slot != 1 {
+		t.Fatalf("running before wrap = %+v, %v; want slot 1", run, err)
+	}
+	seq, err := setBootSlot(d, lay, 0)
+	if err != nil {
+		t.Fatalf("setBootSlot wrap: %v", err)
+	}
+	if seq != 1 {
+		t.Fatalf("wrapped seq = %d, want 1", seq)
+	}
+	e0 := decodeOtaSelectEntry(d.data[testOTADataOff:])
+	e1 := decodeOtaSelectEntry(d.data[testOTADataOff+4096:])
+	if e0.valid() {
+		t.Fatalf("old active entry still valid: %+v", e0)
+	}
+	if !e1.valid() || e1.otaSeq != 1 || e1.otaState != otaImgNew {
+		t.Fatalf("new entry = %+v", e1)
+	}
+	entries := [2]otaSelectEntry{e0, e1}
+	if idx := selectOtaEntry(&entries); idx != 1 {
+		t.Fatalf("selectOtaEntry = %d, want 1", idx)
+	}
+	if run, err := lay.running(d); err != nil || run.Slot != 0 {
+		t.Fatalf("running after wrap = %+v, %v; want slot 0", run, err)
+	}
+
+	// A failure before the old sector is erased keeps the old selection:
+	// the new small sequence loses to the huge one, so the board still
+	// boots the old slot.
+	d2 := newOTAFlash(otaTableEntries())
+	writeOTASector(d2, 0, 0xFFFFFFFE, otaImgValid)
+	d2.failEraseSec = int64(testOTADataOff / 4096)
+	if _, err := setBootSlot(d2, lay, 0); err == nil {
+		t.Fatal("expected invalidation erase failure")
+	}
+	var ent [2]otaSelectEntry
+	ent[0] = decodeOtaSelectEntry(d2.data[testOTADataOff:])
+	ent[1] = decodeOtaSelectEntry(d2.data[testOTADataOff+4096:])
+	if idx := selectOtaEntry(&ent); idx != 0 || ent[0].otaSeq != 0xFFFFFFFE {
+		t.Fatalf("torn wrap selected %d (%+v)", idx, ent)
+	}
+
+	// One step before the wrap: 0xFFFFFFFD selects slot 0 and the next
+	// sequence for slot 1 is 0xFFFFFFFE, still a normal increment.
+	d3 := newOTAFlash(otaTableEntries())
+	writeOTASector(d3, 0, 0xFFFFFFFD, otaImgValid)
+	seq, err = setBootSlot(d3, lay, 1)
+	if err != nil || seq != 0xFFFFFFFE {
+		t.Fatalf("pre-wrap seq = %d, %v; want 0xFFFFFFFE", seq, err)
+	}
+}

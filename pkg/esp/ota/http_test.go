@@ -362,6 +362,7 @@ func TestHTTPResponseParsing(t *testing.T) {
 		{"chunked overrides content-length", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", 200, -1, true, ""},
 		{"location", "HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n", 302, -1, false, "/next"},
 		{"ignored headers", "HTTP/1.1 200 OK\r\nServer: x\r\nX-Empty:\r\nContent-Length: 0\r\n\r\n", 200, 0, false, ""},
+		{"repeated identical content-length", "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n", 200, 7, false, ""},
 	}
 	for _, tc := range good {
 		br := newBufReader(&fakeConn{data: []byte(tc.raw)})
@@ -387,6 +388,8 @@ func TestHTTPResponseParsing(t *testing.T) {
 		"HTTP/1.1 200 OK\r\n: empty\r\n",
 		"HTTP/1.1 200 OK\r\nContent-Length: 1",
 		"HTTP/1.1 200 OK\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: abc\r\n\r\n",
 	}
 	for _, raw := range bad {
 		br := newBufReader(&fakeConn{data: []byte(raw)})
@@ -541,6 +544,18 @@ func TestChunkedReader(t *testing.T) {
 		if !errors.Is(err, tc.want) {
 			t.Errorf("%s: err = %v, want %v", tc.name, err, tc.want)
 		}
+	}
+
+	// Endless trailers are rejected like endless headers.
+	var trailers bytes.Buffer
+	trailers.WriteString("0\r\n")
+	for i := 0; i < maxHeaderLines+1; i++ {
+		trailers.WriteString("X: y\r\n")
+	}
+	trailers.WriteString("\r\n")
+	ch = &chunkedReader{br: newBufReader(&fakeConn{data: trailers.Bytes()})}
+	if _, err := ch.Read(make([]byte, 4)); !errors.Is(err, ErrHTTPProtocol) {
+		t.Fatalf("too many trailers err = %v", err)
 	}
 
 	// Non-EOF read errors in the size line, trailer line and data path.

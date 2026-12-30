@@ -321,6 +321,7 @@ func setBootSlot(dev Device, lay *Layout, targetSlot int) (uint32, error) {
 	activeIdx := selectOtaEntry(&od.entries)
 	idx := 0
 	seq := uint32(targetSlot) + 1
+	wrap := false
 	if activeIdx >= 0 {
 		active := od.entries[activeIdx]
 		slots, n := lay.otaSlotList()
@@ -342,9 +343,17 @@ func setBootSlot(dev Device, lay *Layout, targetSlot int) (uint32, error) {
 				seq64 = base + ((uint64(active.otaSeq)-base)/uint64(n)+1)*uint64(n)
 			}
 			if seq64 >= 0xFFFFFFFF {
-				seq64 = uint64(targetSlot) + 1
+				// 0xFFFFFFFF is the erased-entry sentinel, so the
+				// sequence cannot grow past 0xFFFFFFFE. Restart the
+				// numbering at the target slot's base value instead: the
+				// old active entry still has the larger sequence until it
+				// is invalidated below, so a torn wrap keeps booting the
+				// old slot.
+				wrap = true
+				seq = uint32(targetSlot) + 1
+			} else {
+				seq = uint32(seq64)
 			}
-			seq = uint32(seq64)
 		}
 	}
 	var e otaSelectEntry
@@ -356,6 +365,20 @@ func setBootSlot(dev Device, lay *Layout, targetSlot int) (uint32, error) {
 	e.crc = otaSelectCRC(seq)
 	if err := od.writeEntry(dev, idx, e); err != nil {
 		return 0, err
+	}
+	if wrap {
+		// The new small sequence only wins once the old active entry is
+		// gone: rewrite its sector as the erased entry (all 0xFF, which
+		// valid() rejects). A power loss before that sector is erased
+		// leaves the old selection active; after it is erased the new
+		// entry is the only valid one.
+		var dead [otaSelectEntrySize]byte
+		for i := range dead {
+			dead[i] = 0xFF
+		}
+		if err := od.writeEntry(dev, activeIdx, decodeOtaSelectEntry(dead[:])); err != nil {
+			return 0, err
+		}
 	}
 	return seq, nil
 }

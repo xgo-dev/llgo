@@ -64,7 +64,11 @@ so callers classify failures with `errors.Is`.
 8. Only then write a new otadata entry selecting the target slot with state
    `NEW`, placed in the inactive otadata sector with a sequence number above
    the active one. If the active entry already selects the target slot it is
-   rewritten in place.
+   rewritten in place. When the sequence would reach `0xFFFFFFFF` (the
+   erased-entry sentinel) the numbering restarts at the target slot's base
+   value and the old active entry is rewritten as the erased entry, so the
+   small sequence wins; a power loss before that erase keeps the old
+   selection active.
 
 A failure at any step before 8 leaves otadata untouched, so the bootloader
 keeps booting the previous firmware. A failed download may leave partial data
@@ -154,7 +158,11 @@ configuration.
   boot signature verification and no anti-rollback version enforcement
   (the `secure_version` field is read but not checked).
 - The new image must match the running image's chip id and SPI flash mode
-  when those are readable; otherwise the bootloader would reject it.
+  (both the header's `spi_mode` byte and the app descriptor's
+  `spi_flash_mode`) when those are readable; otherwise the bootloader would
+  reject it.
+- `Update` is serialised by a package-wide mutex: two concurrent calls run
+  one after the other, the second selecting the slot the first left inactive.
 - OTA is supported only on `esp32c3-flash` and `esp32s31-flash`. The S3 and
   non-flash targets have no bootloader OTA path.
 - `Update` requires the target OTA partition to be at least

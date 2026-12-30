@@ -440,9 +440,9 @@ func TestPartitionImageHelpers(t *testing.T) {
 	if d.Version != "1.0.0" {
 		t.Fatalf("version = %q", d.Version)
 	}
-	chip, ok, err := readImageHeaderChipID(dev, p)
-	if err != nil || !ok || chip != 5 {
-		t.Fatalf("readImageHeaderChipID = %#x, %v, %v", chip, ok, err)
+	chip, spiMode, ok, err := readImageHeader(dev, p)
+	if err != nil || !ok || chip != 5 || spiMode != 2 {
+		t.Fatalf("readImageHeader = %#x, %d, %v, %v", chip, spiMode, ok, err)
 	}
 	info, err := ValidatePartition(dev, p)
 	if err != nil {
@@ -466,7 +466,7 @@ func TestPartitionImageHelpers(t *testing.T) {
 	if d, ok, err := readAppDesc(dev, blank); ok || err != nil || d.Version != "" {
 		t.Fatalf("readAppDesc(blank) = %+v, %v, %v", d, ok, err)
 	}
-	if _, ok, err := readImageHeaderChipID(dev, blank); ok || err != nil {
+	if _, _, ok, err := readImageHeader(dev, blank); ok || err != nil {
 		t.Fatalf("blank header = %v, %v", ok, err)
 	}
 	if _, err := ValidatePartition(dev, blank); !errors.Is(err, ErrBadImage) {
@@ -485,12 +485,34 @@ func TestPartitionImageHelpers(t *testing.T) {
 		t.Fatalf("nil dev readAppDesc err = %v", err)
 	}
 	dev.failReadOff = testOTA0Off
-	if _, _, err := readImageHeaderChipID(dev, p); err == nil {
+	if _, _, _, err := readImageHeader(dev, p); err == nil {
 		t.Fatal("expected header read error")
 	}
-	if _, _, err := readImageHeaderChipID(nil, p); !errors.Is(err, ErrInvalidArg) {
+	if _, _, _, err := readImageHeader(nil, p); !errors.Is(err, ErrInvalidArg) {
 		t.Fatalf("nil dev header err = %v", err)
 	}
+	// A partition too small for the fixed-offset reads is rejected before
+	// any flash access: the header needs 24 bytes, the descriptor read ends
+	// at 24+8+256.
+	dev.failReadOff = ^uint32(0)
+	small := Partition{Label: "ota_0", Offset: testOTA0Off, Size: imageHeaderSize - 1, Slot: 0}
+	if _, _, _, err := readImageHeader(dev, small); !errors.Is(err, ErrInvalidPartition) {
+		t.Fatalf("small partition header err = %v", err)
+	}
+	small.Size = imageHeaderSize
+	if _, _, _, err := readImageHeader(dev, small); err != nil {
+		t.Fatalf("24-byte partition header err = %v", err)
+	}
+	if _, _, err := readAppDesc(dev, small); !errors.Is(err, ErrInvalidPartition) {
+		t.Fatalf("small partition desc err = %v", err)
+	}
+	if _, _, err := readAppDesc(dev, Partition{Offset: 0xFFFFFF00, Size: 0x1000}); !errors.Is(err, ErrInvalidPartition) {
+		t.Fatalf("overflow partition desc err = %v", err)
+	}
+	if _, _, _, err := readImageHeader(dev, Partition{Offset: 0xFFFFFFF0, Size: 0x100}); !errors.Is(err, ErrInvalidPartition) {
+		t.Fatalf("overflow partition header err = %v", err)
+	}
+	dev.failReadOff = testOTA0Off
 	if _, err := ValidatePartition(dev, p); err == nil {
 		t.Fatal("expected validate read error")
 	}

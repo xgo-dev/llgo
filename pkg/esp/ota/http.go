@@ -371,6 +371,11 @@ func readHTTPResponse(br *bufReader) (*httpResponse, error) {
 			if !ok {
 				return nil, esperr.Wrap("esp/ota: content-length", ErrHTTPProtocol)
 			}
+			// Two conflicting Content-Length headers are a response
+			// smuggling vector; only an identical repeat is tolerated.
+			if resp.contentLength >= 0 && resp.contentLength != n {
+				return nil, esperr.Wrap("esp/ota: conflicting content-length", ErrHTTPProtocol)
+			}
 			resp.contentLength = n
 		case asciiEqualFold(name, "transfer-encoding"):
 			if containsTokenFold(val, "chunked") {
@@ -494,6 +499,7 @@ func (c *chunkedReader) readChunkHeader() error {
 		return esperr.Wrap("esp/ota: chunk size", ErrHTTPProtocol)
 	}
 	if n == 0 {
+		lines := 0
 		for {
 			tl, err := c.br.readLine(maxHeaderLine)
 			if err != nil {
@@ -504,6 +510,13 @@ func (c *chunkedReader) readChunkHeader() error {
 			}
 			if tl == "" {
 				break
+			}
+			// Trailers are headers too: cap them like the response
+			// headers so a server cannot keep the parser busy with
+			// endless lines.
+			lines++
+			if lines > maxHeaderLines {
+				return esperr.Wrap("esp/ota: too many chunk trailers", ErrHTTPProtocol)
 			}
 		}
 		c.done = true

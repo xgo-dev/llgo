@@ -60,7 +60,14 @@ type imageOpts struct {
 	chipID          uint16
 	checkSPIMode    bool
 	spiMode         uint8
-	sink            imageSink
+	// checkHeaderSPIMode compares the image header's spi_mode byte with
+	// headerSPIMode (the running image's header byte). The app descriptor's
+	// spi_flash_mode is a different encoding (IDF stores CONFIG value 1..5
+	// there, llgo stores the header value), so the header comparison is the
+	// one that is always meaningful.
+	checkHeaderSPIMode bool
+	headerSPIMode      uint8
+	sink               imageSink
 }
 
 // imageSink receives every raw image byte in order as it is validated. A
@@ -197,6 +204,9 @@ func parseImage(r byteReader, opts *imageOpts) (*ImageInfo, error) {
 	chipID := le16(hdr[12:14])
 	if opts.checkChip && chipID != opts.chipID {
 		return nil, esperr.Wrap("esp/ota: image chip", ErrChipMismatch)
+	}
+	if opts.checkHeaderSPIMode && hdr[2] != opts.headerSPIMode {
+		return nil, esperr.Wrap("esp/ota: image flash mode", ErrFlashModeMismatch)
 	}
 
 	h := sha256.New()
@@ -442,8 +452,12 @@ func readAppDesc(dev Device, p Partition) (desc AppDesc, ok bool, err error) {
 	if dev == nil {
 		return AppDesc{}, false, ErrInvalidArg
 	}
+	const descOff = imageHeaderSize + segmentHeaderSize
+	if p.Size < descOff+appDescSize || uint64(p.Offset)+uint64(descOff+appDescSize) > 1<<32 {
+		return AppDesc{}, false, esperr.Wrap("esp/ota: app descriptor bounds", ErrInvalidPartition)
+	}
 	var b [appDescSize]byte
-	if err := dev.Read(p.Offset+imageHeaderSize+segmentHeaderSize, b[:]); err != nil {
+	if err := dev.Read(p.Offset+descOff, b[:]); err != nil {
 		return AppDesc{}, false, esperr.Wrap("esp/ota: read app descriptor", err)
 	}
 	d, perr := parseAppDesc(b[:])
@@ -465,18 +479,24 @@ func ReadAppDesc(dev Device, p Partition) (AppDesc, error) {
 	return d, nil
 }
 
-func readImageHeaderChipID(dev Device, p Partition) (chipID uint16, ok bool, err error) {
+// readImageHeader reads the chip id and the flash SPI mode byte from the
+// image header at the start of partition p. ok is false when the magic does
+// not match; a partition too small to hold a header is an error.
+func readImageHeader(dev Device, p Partition) (chipID uint16, spiMode uint8, ok bool, err error) {
 	if dev == nil {
-		return 0, false, ErrInvalidArg
+		return 0, 0, false, ErrInvalidArg
+	}
+	if p.Size < imageHeaderSize || uint64(p.Offset)+uint64(imageHeaderSize) > 1<<32 {
+		return 0, 0, false, esperr.Wrap("esp/ota: image header bounds", ErrInvalidPartition)
 	}
 	var hdr [imageHeaderSize]byte
 	if err := dev.Read(p.Offset, hdr[:]); err != nil {
-		return 0, false, esperr.Wrap("esp/ota: read image header", err)
+		return 0, 0, false, esperr.Wrap("esp/ota: read image header", err)
 	}
 	if hdr[0] != imageHeaderMagic {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
-	return le16(hdr[12:14]), true, nil
+	return le16(hdr[12:14]), hdr[2], true, nil
 }
 
 // ValidatePartition parses and validates the application image stored in
