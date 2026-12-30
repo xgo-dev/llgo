@@ -125,6 +125,58 @@ var Count int64
 	}
 }
 
+func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
+	excluded := []string{
+		"runtime.gcHeapMeta",
+		"runtime.cframePool",
+		"runtime.gMainM",
+		"runtime.rtAllM",
+		"runtime.rtNetpollOwnerM",
+		"runtime.ehCrashingM",
+		"runtime.rtSysmonLastRunnext",
+		"runtime.rtWorkerEntryPC",
+		"runtime.rtSysmonEntryPC",
+	}
+
+	buildRuntimePkg := func(includeTracked bool) *goir.Package {
+		pkg := goir.NewPackage("runtime", 8, 8)
+		unsafePtrT := pkg.AddBasicType(goir.TypeUnsafePtr)
+		for _, sym := range excluded {
+			pkg.AddGlobal(goir.Global{Sym: sym, TypeID: unsafePtrT})
+		}
+		if includeTracked {
+			pkg.AddGlobal(goir.Global{Sym: "runtime.rtTrackedGlobalPtr", TypeID: unsafePtrT})
+		}
+		pkg.Freeze()
+		return pkg
+	}
+
+	onlyExcluded := buildRuntimePkg(false)
+	if lower.HasGlobalGCRoots(onlyExcluded) {
+		t.Fatal("expected HasGlobalGCRoots == false when runtime only defines unmanaged/non-heap globals")
+	}
+
+	withTracked := buildRuntimePkg(true)
+	if !lower.HasGlobalGCRoots(withTracked) {
+		t.Fatal("expected HasGlobalGCRoots == true when runtime defines a tracked pointer global")
+	}
+	cgu, err := lower.Run(withTracked, nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	var got []string
+	for _, g := range cgu.Globals {
+		if g.Sym == "runtime.$gcRoots" {
+			for _, rel := range g.Relocs {
+				got = append(got, rel.Sym)
+			}
+		}
+	}
+	if len(got) != 1 || got[0] != "runtime.rtTrackedGlobalPtr" {
+		t.Fatalf("runtime.$gcRoots relocs = %v, want [runtime.rtTrackedGlobalPtr]", got)
+	}
+}
+
 func TestPhase2LowerRegressions_GoVariadicSliceArrayAndI2I(t *testing.T) {
 	const src = `package p2
 
