@@ -462,7 +462,9 @@ _trap_halt:
 // User exception vector (0x340). With PS.UM set, the MOVSP "alloca" exception
 // (EXCCAUSE 5) is delivered here: the windowed ABI relies on a handler that
 // rotates back to the MOVSP window, fixes PS.OWB and re-enters the matching
-// window-underflow vector. Other exceptions are fatal.
+// window-underflow vector. Level-1 interrupts (EXCCAUSE 4) are routed to
+// llgo_s3_level1_vector: the runtime's idle park installs one there (Xtensa
+// timer 0); without it the default target halts. Other exceptions are fatal.
 _handle_user_exc:
     rsr a0, EXCCAUSE
     bnei a0, 5, 1f
@@ -471,10 +473,20 @@ _handle_user_exc:
     bnei a0, 1, 2f
     j _xt_syscall_exc
 2:
+    bnei a0, 4, 3f
+    j llgo_s3_level1_vector
+3:
     // Unhandled exception: print the cause and EPC over the USB-Serial/JTAG
     // console, then halt. a0 still holds EXCCAUSE here.
     rsr a2, EPC1
     j _trap_report
+
+// Default level-1 interrupt target: the runtime's idle park overrides it with
+// its timer-0 handler when it is linked in.
+    .weak llgo_s3_level1_vector
+    .type llgo_s3_level1_vector,@function
+llgo_s3_level1_vector:
+    j _trap_halt
 
 // Print "TRAP <cause> <epc>\n" without using the stack or rotating the
 // register window (call0 only), so it is safe with PS.EXCM set. Uses the
