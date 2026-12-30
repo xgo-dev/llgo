@@ -500,6 +500,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		if opts.Race && !caller.IsNoRace() && (callee.IsNoRace() || (crossPkg && crossCache[callee.Sym()].noRace)) {
 			return false
 		}
+		if pkg.PkgPath() == "runtime" && callee.IsNoSplit() && !caller.IsNoSplit() && funcHasOpAlloc(callee) {
+			return false
+		}
 		// Never inline a loop-bearing callee that suppresses loop preemption
 		// (//go:nosplit, //go:nowritebarrier*, //go:systemstack, internal/bytealg,
 		// etc.) into a caller where downstream preempt would insert loop polls.

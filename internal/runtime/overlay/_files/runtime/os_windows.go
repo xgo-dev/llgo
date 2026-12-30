@@ -283,7 +283,9 @@ func winTimeoutMs(ns int64) uint32 {
 	return uint32(ms)
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
@@ -331,7 +333,9 @@ func winFutexBucketFor(addr *uint32) *winFutexBucket {
 	return &winFutexBuckets[h&winFutexBucketMask]
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 	if addr == nil || timeoutNs == 0 {
 		return

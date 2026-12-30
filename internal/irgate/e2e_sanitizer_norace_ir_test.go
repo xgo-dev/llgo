@@ -284,6 +284,43 @@ func main() {
 				}
 			}
 
+			// 2c. Verify detached pprof wake helper and osFutexWait emit ZERO Go-heap
+			// allocation calls (guarding against inlining //go:nosplit OpAlloc into a
+			// suspending runtime caller), and verify sanitizer-mode Linux page hooks
+			// route through libc mmap/munmap/madvise interceptors.
+			for _, sym := range []string{"runtime.rtProfWaitWake", "runtime.osFutexWait"} {
+				body, exists := parsedByPkg["runtime"].bodies[sym]
+				if !exists {
+					t.Errorf("%s: missing %s in runtime IR", oc.name, sym)
+					continue
+				}
+				for _, callee := range extractDirectCalleeSyms(body) {
+					if strings.HasPrefix(callee, "runtime.gcAlloc") || strings.HasPrefix(callee, "runtime.rtAlloc") {
+						t.Errorf("%s: %s MUST NOT emit heap allocation call %s:\n%s", oc.name, sym, callee, body)
+					}
+				}
+			}
+			for _, tc := range []struct {
+				fnSym   string
+				libcSym string
+				require bool
+			}{
+				{"runtime.osAllocPages", "mmap", true},
+				{"runtime.osFreePages", "munmap", true},
+				{"runtime.osScavengePages", "madvise", false},
+			} {
+				body, exists := parsedByPkg["runtime"].bodies[tc.fnSym]
+				if !exists {
+					if tc.require {
+						t.Errorf("%s: missing %s in runtime IR", oc.name, tc.fnSym)
+					}
+					continue
+				}
+				if !slices.Contains(extractDirectCalleeSyms(body), tc.libcSym) {
+					t.Errorf("%s: Linux -race %s must call libc @%s interceptor:\n%s", oc.name, tc.fnSym, tc.libcSym, body)
+				}
+			}
+
 			// 3. Normal functions MUST retain sanitize_thread.
 			for _, tc := range []struct{ pkg, sym string }{
 				{"runtime", "runtime.gcAllocObject"},

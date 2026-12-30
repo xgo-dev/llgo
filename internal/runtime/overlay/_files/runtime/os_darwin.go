@@ -234,7 +234,9 @@ func osGetRandom(dst *byte, n uintptr) {
 	}
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
@@ -284,7 +286,9 @@ func osNumCPU() int {
 	return 1
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 	if addr == nil || timeoutNs == 0 {
 		return

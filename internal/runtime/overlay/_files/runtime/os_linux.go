@@ -152,20 +152,6 @@ func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 func osAllocChunkSize() uintptr { return 1 << 20 }
 
 //go:nosplit
-func osFreePages(p unsafe.Pointer, size uintptr) {
-	if p != nil && size > 0 {
-		rawSyscall5(sysNrMunmap, uintptr(p), size, 0, 0, 0)
-	}
-}
-
-//go:nosplit
-func osScavengePages(p unsafe.Pointer, size uintptr) {
-	if p != nil && size > 0 {
-		rawSyscall5(sysNrMadvise, uintptr(p), size, linuxMadvDontNeed, 0, 0)
-	}
-}
-
-//go:nosplit
 func osNanotime() int64 {
 	var ts linuxTimespec
 	if !vdsoClockGettime(linuxClockMonotonic, (*linuxTimespec)(linuxNoEscape(unsafe.Pointer(&ts)))) {
@@ -207,7 +193,9 @@ func osGetRandom(dst *byte, n uintptr) {
 	}
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
@@ -267,7 +255,9 @@ func osNumCPU() int {
 	return n
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 	if addr == nil || timeoutNs == 0 {
 		return

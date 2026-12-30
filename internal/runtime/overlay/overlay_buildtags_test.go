@@ -194,7 +194,7 @@ func TestOverlayBuildTagsProtectedCannotSpoof(t *testing.T) {
 	spoofNames := sourceNames(spoofPS)
 	for _, forbid := range []string{
 		"os_linux.go", "os_windows.go", "freestanding.go",
-		"alloc_bump.go", "sched_baremetal.go", "os_linux_thread_pthread.go", "compat_map_go127.go",
+		"alloc_bump.go", "sched_baremetal.go", "os_linux_thread_pthread.go", "os_linux_pages_sanitizer.go", "compat_map_go127.go",
 	} {
 		if slices.Contains(spoofNames, forbid) {
 			t.Fatalf("protected tag spoof selected forbidden file %s", forbid)
@@ -219,6 +219,9 @@ func TestOverlayBuildTagsProtectedCannotSpoof(t *testing.T) {
 	linuxNames := sourceNames(linuxPS)
 	if !slices.Contains(linuxNames, "os_linux_thread_clone.go") || slices.Contains(linuxNames, "os_linux_thread_pthread.go") {
 		t.Fatalf("linux BuildTags spoof must not enable sanitizer pthread worker file")
+	}
+	if !slices.Contains(linuxNames, "os_linux_pages_raw.go") || slices.Contains(linuxNames, "os_linux_pages_sanitizer.go") {
+		t.Fatalf("linux BuildTags spoof must not enable sanitizer page allocator file")
 	}
 
 	// Baremetal target cannot be spoofed into selecting host OS files.

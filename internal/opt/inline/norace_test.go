@@ -148,3 +148,74 @@ func TestInlineRespectsNoRaceOnlyUnderRaceFlag(t *testing.T) {
 		t.Fatal("Race=false: normal caller should freely inline cross-package //go:norace callee")
 	}
 }
+
+func TestInlineRuntimeNoSplitOpAllocBoundary(t *testing.T) {
+	buildPkg := func(pkgPath string) *goir.Package {
+		p := goir.NewPackage(pkgPath, 8, 8)
+		i64 := p.AddBasicType(goir.TypeInt64)
+		i64Ptr := p.AddPointerType(i64)
+		sig := p.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+		// //go:nosplit callee containing goir.OpAlloc (stack local).
+		allocFB := p.NewFuncBuilder(pkgPath+".noSplitWithAlloc", sig)
+		allocFB.AddPolicy(goir.PolicyNoSplit)
+		ab := allocFB.NewBlock()
+		slot, m1 := ab.AddMemOp(goir.OpAlloc, allocFB.InitMem(), 0, 0, i64, []goir.TypeID{i64Ptr})
+		_, m2 := ab.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, slot[0].ID(), allocFB.Param(0))
+		loaded := ab.AddOp(goir.OpLoad, i64, m2.ID(), 0, 0, 0, slot[0].ID())
+		ab.Set(goir.Ret(loaded.ID()))
+		_ = p.AddFunc(allocFB)
+
+		// //go:nosplit callee without goir.OpAlloc.
+		pureFB := p.NewFuncBuilder(pkgPath+".noSplitPure", sig)
+		pureFB.AddPolicy(goir.PolicyNoSplit)
+		pb := pureFB.NewBlock()
+		one := pb.AddConstInt(i64, 1)
+		sum := pb.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, pureFB.Param(0), one.ID())
+		pb.Set(goir.Ret(sum.ID()))
+		_ = p.AddFunc(pureFB)
+
+		addCaller := func(name string, pol goir.FuncPolicy, targetSym string) {
+			fb := p.NewFuncBuilder(pkgPath+"."+name, sig)
+			fb.AddPolicy(pol | goir.PolicyExported)
+			b := fb.AddBlock()
+			mem := fb.InitMem()
+			res, _ := fb.AddCall(b, mem, p.AddSymbol(targetSym), []goir.TypeID{i64}, fb.Param(0))
+			fb.SetBlock(b, goir.Ret(res[0]))
+			_ = p.AddFunc(fb)
+		}
+
+		addCaller("NormalCallsAlloc", 0, pkgPath+".noSplitWithAlloc")
+		addCaller("NoSplitCallsAlloc", goir.PolicyNoSplit, pkgPath+".noSplitWithAlloc")
+		addCaller("NormalCallsPure", 0, pkgPath+".noSplitPure")
+
+		p.Freeze()
+		return p
+	}
+
+	run := func(pkgPath string) *goir.Package {
+		p := buildPkg(pkgPath)
+		facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{p.Summary()}, [32]byte{2})
+		work := p.Derive()
+		if err := inline.Run(work, facts, inline.Options{Cache: &ssa.Cache{}}); err != nil {
+			t.Fatalf("inline.Run(%s): %v", pkgPath, err)
+		}
+		return work
+	}
+
+	rt := run("runtime")
+	if !funcCallsSym(rt.Func("runtime.NormalCallsAlloc"), "runtime.noSplitWithAlloc") {
+		t.Fatal("runtime: non-nosplit caller must NOT inline //go:nosplit callee containing OpAlloc")
+	}
+	if funcCallsSym(rt.Func("runtime.NoSplitCallsAlloc"), "runtime.noSplitWithAlloc") {
+		t.Fatal("runtime: //go:nosplit caller should inline //go:nosplit callee containing OpAlloc")
+	}
+	if funcCallsSym(rt.Func("runtime.NormalCallsPure"), "runtime.noSplitPure") {
+		t.Fatal("runtime: non-nosplit caller should still inline //go:nosplit callee without OpAlloc")
+	}
+
+	user := run("example.com/user")
+	if funcCallsSym(user.Func("example.com/user.NormalCallsAlloc"), "example.com/user.noSplitWithAlloc") {
+		t.Fatal("non-runtime package should not be restricted by runtime //go:nosplit OpAlloc rule")
+	}
+}

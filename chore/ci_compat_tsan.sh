@@ -135,7 +135,25 @@ for pkg in "${TSAN_PKGS[@]}"; do
   else
     PKG_STATUSES+=("FAIL(rc=${RC})")
     FAILURES=$((FAILURES + 1))
-    echo "==> [compat-tsan] FAIL ${pkg} (rc=${RC}, ${DT}s) -- last 150 lines:" >&2
+    echo "==> [compat-tsan] FAIL ${pkg} (rc=${RC}, ${DT}s) -- failed tests summary:" >&2
+    grep -E '^--- FAIL:' "$LOG_FILE" >&2 || true
+    if grep -q 'WARNING: ThreadSanitizer:' "$LOG_FILE"; then
+      echo "==> [compat-tsan] First 2 ThreadSanitizer reports for ${pkg}:" >&2
+      awk '
+        /^WARNING: ThreadSanitizer:/ {
+          if (seen >= 2) exit
+          seen++
+          printing = 1
+          lines = 0
+        }
+        printing {
+          print
+          lines++
+          if (/^==================$/ || lines >= 120) printing = 0
+        }
+      ' "$LOG_FILE" >&2 || true
+    fi
+    echo "==> [compat-tsan] Last 150 lines for ${pkg}:" >&2
     tail -n 150 "$LOG_FILE" >&2 || true
   fi
 done
