@@ -413,6 +413,13 @@ _level2_vector:
 
     .org _vector_table + 0x1C0
 _level3_vector:
+    j llgo_s3_level3_vector
+
+// Default level-3 target: pkg/esp/core1 overrides it with its cross-core
+// wakeup (IPI) handler when it is linked in.
+    .weak llgo_s3_level3_vector
+    .type llgo_s3_level3_vector,@function
+llgo_s3_level3_vector:
     j _trap_halt
 
     .org _vector_table + 0x200

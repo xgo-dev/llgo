@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc && !esp32s31
+//go:build llgo && baremetal && llgo.baremetal.fiber && !nogc && !esp32s31 && !esp32s3
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
