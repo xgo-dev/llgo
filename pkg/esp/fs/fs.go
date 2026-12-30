@@ -349,10 +349,10 @@ func Mount(dev Device, offset, size uint32) (*FS, error) {
 		}
 		fs.applyRecord(rec)
 	}
+	// parseMeta rejects 0xFFFFFFFF, so maxSeq is at most 0xFFFFFFFE and
+	// nextSeq lands at most on the reserved value; writeMeta renumbers
+	// there instead of wrapping.
 	fs.nextSeq = maxSeq + 1
-	if fs.nextSeq == 0 {
-		fs.nextSeq = 1 // wrap: sequence 0 is reserved for "never written"
-	}
 
 	// Only the records owning a path in the final tree are live; mark
 	// their sectors and the chunks of live files as used.
@@ -550,6 +550,11 @@ func parseMeta(buf []byte, sector, secSize, sectors uint32) (*metaRecord, bool) 
 		return nil, false
 	}
 	seq := le32(buf[4:8])
+	if seq == 0 || seq == 0xFFFFFFFF {
+		// 0 is reserved for "never written" and 0xFFFFFFFF for the
+		// exhausted sequence (writeMeta renumbers before using it).
+		return nil, false
+	}
 	plen := int(le16(buf[8:10]))
 	op := buf[10]
 	if buf[11] != 0 || metaHeaderSize+plen > len(buf) {
@@ -692,11 +697,18 @@ func (fs *FS) writeFresh(sector uint32, data []byte) error {
 	return nil
 }
 
-// writeMeta encodes rec, allocates a sector, and writes it. The caller
-// must have set rec.seq = fs.nextSeq. On success the sequence number is
-// consumed and the record is appended to fs.recs; the caller then updates
-// the in-memory tree and runs cleanupMeta.
+// writeMeta encodes rec, allocates a sector, and writes it. It assigns
+// rec.seq = fs.nextSeq (renumbering first when the sequence reached the
+// reserved 0xFFFFFFFF). On success the sequence number is consumed and
+// the record is appended to fs.recs; the caller then updates the
+// in-memory tree and runs cleanupMeta.
 func (fs *FS) writeMeta(rec *metaRecord) error {
+	if fs.nextSeq >= 0xFFFFFFFF {
+		if err := fs.renumber(); err != nil {
+			return err
+		}
+	}
+	rec.seq = fs.nextSeq
 	plen, err := fs.encodeMeta(rec)
 	if err != nil {
 		return err
@@ -711,11 +723,54 @@ func (fs *FS) writeMeta(rec *metaRecord) error {
 	}
 	rec.sector = sector
 	fs.recs = append(fs.recs, rec)
-	fs.nextSeq++
-	if fs.nextSeq == 0 {
-		fs.nextSeq = 1
-	}
+	fs.nextSeq++ // at most 0xFFFFFFFF; writeMeta renumbers at that value
 	return nil
+}
+
+// renumber rewrites every live metadata record with a fresh sequence
+// number starting at 1, then erases the superseded copies. It runs when
+// the 32-bit sequence reaches the reserved value 0xFFFFFFFF: a new record
+// numbered 1 would otherwise replay before the existing 0xFFFFFFFx
+// records and be overridden by them. Each rewritten record carries the
+// same content as the live entry it replaces, so a power loss at any
+// point still replays to the same tree.
+func (fs *FS) renumber() error {
+	if err := fs.cleanupMeta(); err != nil {
+		return err
+	}
+	paths := make([]string, 0, len(fs.nodes))
+	for p := range fs.nodes {
+		paths = append(paths, p)
+	}
+	// Insertion sort: the path count is bounded by the metadata sectors
+	// and only a deterministic order is needed.
+	for i := 1; i < len(paths); i++ {
+		for j := i; j > 0 && paths[j] < paths[j-1]; j-- {
+			paths[j], paths[j-1] = paths[j-1], paths[j]
+		}
+	}
+	saved := fs.nextSeq
+	fs.nextSeq = 1
+	for _, p := range paths {
+		nd := fs.nodes[p]
+		rec := &metaRecord{op: opSetFile, path: p}
+		if nd.dir {
+			rec.op = opSetDir
+		} else {
+			rec.size = nd.size
+			rec.chunks = nd.chunks
+		}
+		if err := fs.writeMeta(rec); err != nil {
+			// The records already rewritten carry the same content, so
+			// the flash still replays to the same tree; restore the high
+			// sequence so later commits cannot be shadowed by the old
+			// copies that are still on flash.
+			fs.nextSeq = saved
+			return err
+		}
+		nd.meta = rec.sector
+	}
+	return fs.cleanupMeta()
 }
 
 // cleanupMeta erases every metadata record that is no longer the owner of
@@ -798,6 +853,11 @@ func (fs *FS) readDataCheck(sector uint32) (uint32, error) {
 // write, then frees the replaced chunk sectors and cleans stale records.
 // chunks includes unchanged chunks (same sector ids); replaced lists only
 // the old sectors this operation superseded.
+//
+// committed reports whether the new metadata record is on flash: it is
+// true even when the error comes from the cleanup step that follows, so
+// the caller must not roll back the chunks it allocated in that case (the
+// new record already references them).
 func (fs *FS) commitFile(nd *node, path string, size uint32, chunks []uint32, replaced []uint32) (committed bool, err error) {
 	rec := &metaRecord{
 		seq:    fs.nextSeq,
@@ -1016,7 +1076,10 @@ func (fs *FS) Mkdir(path string) error {
 }
 
 // Remove deletes a file or an empty directory. Erasing the entry's live
-// metadata sector is the commit point; its data chunks become free.
+// metadata sector is the commit point; its data chunks become free. Stale
+// records are cleaned before the erase (so no older record can resurrect
+// the path on replay), which also means no stale record is left behind
+// when Remove succeeds.
 func (fs *FS) Remove(path string) error {
 	if err := validatePath(path); err != nil {
 		return err

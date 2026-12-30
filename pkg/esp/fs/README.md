@@ -93,6 +93,15 @@ stored as chunk id 0 and read back as zeros.
   `ErrCorrupt` on mismatch.
 - **Wear**: allocation rotates through free sectors so repeated updates do not
   hammer the same sectors; there is no background wear-leveling task.
+- **Sequence numbers**: 0 is reserved for "never written" and `0xFFFFFFFF`
+  for the exhausted sequence. When the next record would take that value the
+  metadata is renumbered (every live record rewritten with sequences 1..N,
+  then the superseded copies erased) instead of wrapping to 1, so a new
+  record can never replay before an older high-sequence one.
+- **Cleanup errors**: if a metadata record is published and the cleanup of
+  stale records that follows fails, the operation returns the cleanup error
+  although the new data is already committed; a retry writes the same bytes
+  again.
 
 ## Errors
 

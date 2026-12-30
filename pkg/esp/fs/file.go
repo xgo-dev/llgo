@@ -200,6 +200,11 @@ func (fs *FS) readDataInto(sector uint32, dst []byte) error {
 // when Write returns nil the new bytes are durable. A write past the end
 // leaves a sparse hole that reads back as zeros. With O_APPEND every call
 // starts at the current file size.
+//
+// When the metadata record is written but the follow-up cleanup of stale
+// records fails, Write returns that error with n = 0 even though the new
+// data is already committed: the file holds the new bytes on the next read
+// or remount, and a retry writes the same bytes again.
 func (f *File) Write(p []byte) (int, error) {
 	f.fs.mu.Lock()
 	defer f.fs.mu.Unlock()

@@ -655,3 +655,119 @@ func TestMountIgnoresCorruptMetaAndCleansStale(t *testing.T) {
 		}
 	}
 }
+
+func TestParseMetaReservedSeq(t *testing.T) {
+	sectors := uint32(8)
+	for _, seq := range []uint32{0, 0xFFFFFFFF} {
+		d := newMemDev(32*testSec, testSec)
+		if err := Format(d, 0, 8*testSec); err != nil {
+			t.Fatal(err)
+		}
+		rec := &metaRecord{seq: seq, op: opSetDir, path: "/r"}
+		writeRawSector(d, 2, rawMeta(t, sectors, rec))
+		fs, err := Mount(d, 0, 8*testSec)
+		if err != nil {
+			t.Fatalf("Mount(seq=%#x): %v", seq, err)
+		}
+		if _, err := fs.Stat("/r"); !errors.Is(err, ErrNotExist) {
+			t.Fatalf("seq=%#x record accepted: %v", seq, err)
+		}
+		if fs.nextSeq != 1 {
+			t.Fatalf("seq=%#x nextSeq = %d, want 1", seq, fs.nextSeq)
+		}
+	}
+}
+
+func TestSeqWrapRenumbers(t *testing.T) {
+	d := newMemDev(32*testSec, testSec)
+	if err := Format(d, 0, 16*testSec); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := Mount(d, 0, 16*testSec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := fs.Open("/a", O_RDWR|O_CREATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Mkdir("/d"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drive the sequence to the reserved value: the next metadata write
+	// (Mkdir /e gets 0xFFFFFFFE) leaves nextSeq at 0xFFFFFFFF, and the
+	// write after that must renumber instead of wrapping to 1.
+	fs.nextSeq = 0xFFFFFFFE
+	if err := fs.Mkdir("/e"); err != nil {
+		t.Fatal(err)
+	}
+	if fs.nextSeq != 0xFFFFFFFF {
+		t.Fatalf("nextSeq = %#x, want 0xFFFFFFFF", fs.nextSeq)
+	}
+	if err := fs.Mkdir("/f"); err != nil {
+		t.Fatalf("write at the reserved seq: %v", err)
+	}
+	// After renumbering every live record has a small sequence.
+	for _, rec := range fs.recs {
+		if rec.seq >= 0xFFFFFFFF {
+			t.Fatalf("record %q still has seq %#x", rec.path, rec.seq)
+		}
+	}
+	if fs.nextSeq > 16 {
+		t.Fatalf("nextSeq after renumber = %d", fs.nextSeq)
+	}
+
+	// The old high-sequence copies must be gone: a remount replays the
+	// renumbered records and sees the same tree and contents.
+	fs2, err := Mount(d, 0, 16*testSec)
+	if err != nil {
+		t.Fatalf("remount: %v", err)
+	}
+	for _, p := range []string{"/a", "/d", "/e", "/f"} {
+		if _, err := fs2.Stat(p); err != nil {
+			t.Fatalf("after remount Stat(%q): %v", p, err)
+		}
+	}
+	rf, err := fs2.Open("/a", O_RDONLY)
+	if err != nil {
+		t.Fatalf("after remount Open(/a): %v", err)
+	}
+	rbuf := make([]byte, 8)
+	rn, err := rf.Read(rbuf)
+	rf.Close()
+	if err != nil || string(rbuf[:rn]) != "hello" {
+		t.Fatalf("after remount /a = %q, %v", rbuf[:rn], err)
+	}
+
+	// A failed renumber leaves the sequence at the reserved value and the
+	// tree intact; retrying after the I/O error succeeds.
+	fs2.nextSeq = 0xFFFFFFFF
+	d.failAt = d.calls
+	if err := fs2.Mkdir("/g"); err == nil {
+		t.Fatal("expected renumber write failure")
+	}
+	if fs2.nextSeq != 0xFFFFFFFF {
+		t.Fatalf("nextSeq after failed renumber = %#x", fs2.nextSeq)
+	}
+	if _, err := fs2.Stat("/g"); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("/g exists after failed write: %v", err)
+	}
+	d.failAt = -1
+	if err := fs2.Mkdir("/g"); err != nil {
+		t.Fatalf("retry after failed renumber: %v", err)
+	}
+	fs3, err := Mount(d, 0, 16*testSec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs3.Stat("/g"); err != nil {
+		t.Fatalf("after retry remount: %v", err)
+	}
+}
