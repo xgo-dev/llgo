@@ -53,6 +53,13 @@ extern const uint8_t __uart0_status[];
 #define UART_FIFO_ROOM 120u
 #define UART_SPIN 500000
 
+/* Non-zero when the console behind the TX/STATUS slots is the USB-Serial/JTAG
+ * CDC FIFO (esp32s31): the room flag is EP1_CONF bit 1
+ * (serial_in_ep_data_free) and a packet holds 64 bytes, so writing without
+ * waiting for room drops bytes and garbles the banner. The target's Go file
+ * (earlypanic_usbserial_s31.go) sets this before any panic can happen. */
+int llgo_early_usbserial;
+
 void llgo_early_write(const char *s, uint32_t n) {
     static int host_lost;
     volatile uint8_t *fifo;
@@ -63,6 +70,20 @@ void llgo_early_write(const char *s, uint32_t n) {
     }
     fifo = (volatile uint8_t *)(uint32_t) * (const uint32_t *)&__uart0_tx_addr;
     status = (volatile uint32_t *)(uint32_t) * (const uint32_t *)&__uart0_status;
+    if (llgo_early_usbserial) {
+        while (off < n) {
+            int spin = UART_SPIN;
+            while ((*status & 2u) == 0 && spin-- > 0) {
+            }
+            if (spin <= 0) {
+                host_lost = 1; /* no host draining the FIFO; drop the rest */
+                return;
+            }
+            *fifo = (uint8_t)s[off];
+            off++;
+        }
+        return;
+    }
     while (off < n) {
         int spin = UART_SPIN;
         while (UART_TXFIFO_CNT(*status) >= UART_FIFO_ROOM && spin-- > 0) {

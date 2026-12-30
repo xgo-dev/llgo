@@ -71,6 +71,9 @@ func tlsRead(h uintptr, buf *byte, length int32, n *int32) int32
 //go:linkname tlsWrite C.llgo_tls_write
 func tlsWrite(h uintptr, buf *byte, length int32, n *int32) int32
 
+//go:linkname tlsBytesAvail C.llgo_tls_bytes_avail
+func tlsBytesAvail(h uintptr) int32
+
 //go:linkname tlsCloseNotify C.llgo_tls_close_notify
 func tlsCloseNotify(h uintptr) int32
 

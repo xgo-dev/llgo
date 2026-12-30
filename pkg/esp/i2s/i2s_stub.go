@@ -18,6 +18,7 @@ var initStd = func(chan_ uintptr, mclk int32, bclk int32, ws int32, dout int32,
 	_, _, _, _, _, _, _, _, _ = chan_, mclk, bclk, ws, dout, din, bits, slotMode, sampleRateHz
 	return errUnsupported
 }
+var txRing = func(chan_ uintptr) (int32, int32, int32) { _ = chan_; return -1, -1, -1 }
 var enable = func(chan_ uintptr) int32 { _ = chan_; return errUnsupported }
 var disable = func(chan_ uintptr) int32 { _ = chan_; return errUnsupported }
 var write = func(chan_ uintptr, data *uint8, length int32, written *int32, timeoutMs int32) int32 {

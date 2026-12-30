@@ -61,16 +61,16 @@ import (
 // bmPortCount is the chip's I2S instance count (soc_caps.h: 2).
 const bmPortCount = 2
 
-// The DMA ring geometry: 4 descriptors of 800 words (3200 bytes) per
-// channel slot = 800 frames (50 ms at 16 kHz) per descriptor, 200 ms of
-// audio queued in the ring. A 120 ms ring (480-word descriptors) was not
-// enough to ride out the TTS stream's arrival pattern (frames arrive in
-// pairs: ~30 ms then ~90 ms), so the last descriptor ran dry and the
-// speaker warbled; 200 ms leaves ~2x headroom while still fitting SRAM.
+// The DMA ring geometry: 4 descriptors of 960 words (3840 bytes) per
+// channel slot. The playback frame is one 60 ms 16 kHz stereo block = 3840
+// bytes, so a descriptor is exactly one frame: the ring queues 4 frames
+// (240 ms) and the writer never splits a frame across two descriptors (the
+// old 3200-byte descriptor forced a 3200 + 640 split that left the ring at
+// one 640-byte remainder near the drain point).
 const (
 	bmDescNum   = 4
-	bmBufWords  = 800
-	bmBufBytes  = bmBufWords * 4  // 3200
+	bmBufWords  = 960
+	bmBufBytes  = bmBufWords * 4  // 3840 = one 60 ms stereo frame
 	bmSlotCount = 2 * bmPortCount // port0 TX, port0 RX, port1 TX, port1 RX
 )
 
@@ -289,6 +289,29 @@ func bmConf(port int8, tx bool) uintptr {
 		return bmChipReg(port, i2sRegTxConf)
 	}
 	return bmChipReg(port, i2sRegRxConf)
+}
+
+// txRing reports how many of the slot's descriptors are owned by the DMA
+// (queued, not yet transmitted), their total byte count, and the fill
+// cursor. Read-only state the caller uses to decide whether the ring still
+// has queued audio; (-1, -1, -1) for a non-TX or unused slot.
+func txRing(chan_ uintptr) (busy, bytes, fill int32) {
+	if chan_ == 0 || chan_ > bmSlotCount {
+		return -1, -1, -1
+	}
+	s := &bmSlots[chan_-1]
+	if !s.used || !s.tx {
+		return -1, -1, -1
+	}
+	si := int(chan_ - 1)
+	for i := 0; i < bmDescNum; i++ {
+		dw := mmio.Read32(uintptr(unsafe.Pointer(&bmDesc[si][i].Dw0)))
+		if dw&(1<<31) != 0 {
+			busy++
+			bytes += int32(dw>>12) & 0xfff
+		}
+	}
+	return busy, bytes, int32(s.fill)
 }
 
 // enable is the C.llgo_i2s_enable replacement (i2s_common.c:285-330):

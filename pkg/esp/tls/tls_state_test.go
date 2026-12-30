@@ -1049,6 +1049,24 @@ func TestTLSConnState(t *testing.T) {
 	})
 }
 
+func TestTLSConnBuffered(t *testing.T) {
+	if got := (*TLSConn)(nil).Buffered(); got != 0 {
+		t.Fatalf("nil Buffered = %d", got)
+	}
+	if got := (&TLSConn{fd: -1}).Buffered(); got != 0 {
+		t.Fatalf("closed Buffered = %d", got)
+	}
+	c := &TLSConn{h: 0x42, fd: 5}
+	var seen uintptr
+	override(t, &tlsBytesAvail, func(h uintptr) int32 {
+		seen = h
+		return 250
+	})
+	if got := c.Buffered(); got != 250 || seen != 0x42 {
+		t.Fatalf("Buffered = %d (h=%#x)", got, seen)
+	}
+}
+
 func TestTLSPace(t *testing.T) {
 	clock := uint32(0)
 	override(t, &nowMs, func() uint32 { return clock })

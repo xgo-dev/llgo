@@ -159,6 +159,18 @@ func (c *Channel) InitStd(mclk, bclk, ws, dout, din Pin, bits uint32, stereo boo
 	})
 }
 
+// TXRing reports how many of the TX DMA ring's descriptors are owned by the
+// DMA (queued, not yet transmitted), the queued byte count and the fill
+// cursor. Read-only diagnostic; (-1, -1, -1) on a host build or a non-TX /
+// unused channel.
+func (c *Channel) TXRing() (busy, bytes, fill int) {
+	if c == nil || c.handle == 0 {
+		return -1, -1, -1
+	}
+	b, n, f := txRing(c.handle)
+	return int(b), int(n), int(f)
+}
+
 // Enable starts the channel's DMA and clocks (i2s_channel_enable).
 func (c *Channel) Enable() error {
 	if c == nil || c.handle == 0 {

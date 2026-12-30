@@ -907,6 +907,18 @@ func (c *TLSConn) SetDeadline(ms int32) error {
 	return nil
 }
 
+// Buffered reports how many decrypted plaintext bytes are already sitting
+// in the record layer - the unread tail of the record the last Read
+// consumed - which a caller can drain without touching the socket. Bytes
+// still in the TCP receive queue are not included. Zero on a nil or closed
+// conn.
+func (c *TLSConn) Buffered() int32 {
+	if c == nil || c.fd < 0 {
+		return 0
+	}
+	return tlsBytesAvail(c.h)
+}
+
 // State reports the established session's negotiated parameters and the
 // peer certificate, for auditing and pinning: Version and CipherSuite as
 // mbedtls's names, PeerCerts with the peer's leaf certificate in DER form
