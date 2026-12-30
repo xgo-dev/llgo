@@ -420,12 +420,14 @@ func (d *Driver) buildWithGraph(
 			cgoLibs = append(cgoLibs, ldLibs...)
 			cgoExtraFlags = append(cgoExtraFlags, ldExtra...)
 			if len(cm.companionC) > 0 {
-				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap))
+				compRefs, cerr := d.getOrBuildCgoPreambleObjects(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap))
 				if cerr != nil {
 					return nil, metrics, cerr
 				}
-				inputs = append(inputs, linker.Input{Path: compRef.Path, Kind: linker.InputObject})
-				inputDigests = append(inputDigests, compRef.Digest)
+				for _, compRef := range compRefs {
+					inputs = append(inputs, linker.Input{Path: compRef.Path, Kind: linker.InputObject})
+					inputDigests = append(inputDigests, compRef.Digest)
+				}
 			}
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {

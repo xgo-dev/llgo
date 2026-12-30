@@ -60,23 +60,26 @@ type ExportFunc struct {
 	Results    []ExportParam
 }
 
-// PackageAnalysis holds Stage 1.5 analysis of a package's CGo usage.
+// PackageAnalysis holds CGo analysis for a single package.
 type PackageAnalysis struct {
-	Mode       Mode
-	DataModel  DataModel
-	Target     *target.Spec
-	Preamble   *PreambleDecls
-	Refs       []CRef
-	Exports    []ExportFunc
-	Helpers    map[string]bool
-	Funcs      map[string]*CFuncDecl
-	FuncPtrs   map[string]bool
-	ErrnoFuncs map[string]bool
-	Vars       map[string]*CVarDecl
-	Types      map[string]CRefKind
-	Consts     map[string]*CConstDecl
-	Macros     map[string]*CMacroDecl
-	Sizeofs    map[string]string
+	Mode            Mode
+	DataModel       DataModel
+	Target          *target.Spec
+	Preamble        *PreambleDecls
+	FilePreambles   []*FilePreamble
+	ScopedStaticKey map[string]map[string]string
+	StaticKeyOwner  map[string]*FilePreamble
+	Refs            []CRef
+	Exports         []ExportFunc
+	Helpers         map[string]bool
+	Funcs           map[string]*CFuncDecl
+	FuncPtrs        map[string]bool
+	ErrnoFuncs      map[string]bool
+	Vars            map[string]*CVarDecl
+	Types           map[string]CRefKind
+	Consts          map[string]*CConstDecl
+	Macros          map[string]*CMacroDecl
+	Sizeofs         map[string]string
 }
 
 type AnalyzeOptions struct {
@@ -106,12 +109,14 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 	ordered := sortedParsedFiles(files)
 
 	var preambleSpan diag.Span
+	fileSpans := make(map[string]diag.Span)
 	for _, pf := range ordered {
 		if pf == nil || pf.AST == nil {
 			continue
 		}
 		if raw := ExtractPreambleText(pf.AST); raw != "" {
 			sp := spanFromTokenPos(opts.Fset, pf.Filename, findImportCPreamble(pf.AST).Pos())
+			fileSpans[pf.Filename] = sp
 			if !preambleSpan.IsValid() {
 				preambleSpan = sp
 			}
@@ -120,6 +125,25 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 				bag.Add(diag.Diagnostic{Code: "LLGO0156", Severity: diag.SeverityError, Span: sp, Message: perr})
 			}
 			parsed.Errors = nil
+			fp := &FilePreamble{
+				File:            pf.Filename,
+				UnitIndex:       len(pa.FilePreambles),
+				Raw:             raw,
+				Decls:           parsed,
+				StaticFuncs:     make(map[string]*CFuncDecl),
+				OwnObjectMacros: make(map[string]bool, len(parsed.ObjectMacros)),
+			}
+			for name, fn := range parsed.Funcs {
+				if fn != nil && fn.IsStatic && fn.HasBody {
+					cp := *fn
+					cp.Params = slices.Clone(fn.Params)
+					fp.StaticFuncs[name] = &cp
+				}
+			}
+			for name := range parsed.ObjectMacros {
+				fp.OwnObjectMacros[name] = true
+			}
+			pa.FilePreambles = append(pa.FilePreambles, fp)
 			pa.Preamble.merge(parsed)
 		}
 		if pf.HasCgo() {
@@ -135,42 +159,48 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 	}
 
 	var probedPreprocessed string
-	needProbe := len(pa.Preamble.Includes) > 0 ||
-		hasUnresolvedSymbol(pa.Refs, pa.Preamble, opts.Target) ||
-		(len(preambleDefined) > 0 && preambleNeedsPreprocessing(pa.Preamble.RawPreamble, pa.Preamble.Consts))
-	if opts.HeaderProbe != nil && needProbe {
-		seen := make(map[string]bool)
-		var syms []string
-		for _, r := range pa.Refs {
-			if !seen[r.Name] {
-				seen[r.Name] = true
-				syms = append(syms, r.Name)
+	if len(pa.FilePreambles) > 1 {
+		probeMultiFilePreambles(ctx, pa, opts, fileSpans, &bag)
+		computeStaticScoping(pa)
+		resolveObjectMacrosMulti(ctx, pa, opts)
+	} else {
+		needProbe := len(pa.Preamble.Includes) > 0 ||
+			hasUnresolvedSymbol(pa.Refs, pa.Preamble, opts.Target) ||
+			(len(preambleDefined) > 0 && preambleNeedsPreprocessing(pa.Preamble.RawPreamble, pa.Preamble.Consts))
+		if opts.HeaderProbe != nil && needProbe {
+			seen := make(map[string]bool)
+			var syms []string
+			for _, r := range pa.Refs {
+				if !seen[r.Name] {
+					seen[r.Name] = true
+					syms = append(syms, r.Name)
+				}
+			}
+			slices.Sort(syms)
+			req := HeaderProbeRequest{
+				Target: opts.Target, Includes: slices.Clone(pa.Preamble.Includes),
+				Preamble: pa.Preamble.RawPreamble, Symbols: syms,
+			}
+			if opts.Flags != nil {
+				req.CFLAGS, req.CPPFLAGS = slices.Clone(opts.Flags.CFLAGS), slices.Clone(opts.Flags.CPPFLAGS)
+			}
+			if res, err := opts.HeaderProbe.Probe(ctx, req); err != nil {
+				bag.Add(diag.Diagnostic{Code: "LLGO0154", Severity: diag.SeverityError, Span: preambleSpan, Message: fmt.Sprintf("header probe failed: %v", err)})
+			} else if res != nil {
+				if res.PreprocessedSource != "" {
+					probedPreprocessed = res.PreprocessedSource
+					probed := parseProbedPreprocessed(res.PreprocessedSource, syms)
+					pa.Preamble.merge(probed)
+				}
+				if res.Decls != nil {
+					probed := filterProbedDecls(res.Decls, syms)
+					pa.Preamble.merge(probed)
+				}
 			}
 		}
-		slices.Sort(syms)
-		req := HeaderProbeRequest{
-			Target: opts.Target, Includes: slices.Clone(pa.Preamble.Includes),
-			Preamble: pa.Preamble.RawPreamble, Symbols: syms,
-		}
-		if opts.Flags != nil {
-			req.CFLAGS, req.CPPFLAGS = slices.Clone(opts.Flags.CFLAGS), slices.Clone(opts.Flags.CPPFLAGS)
-		}
-		if res, err := opts.HeaderProbe.Probe(ctx, req); err != nil {
-			bag.Add(diag.Diagnostic{Code: "LLGO0154", Severity: diag.SeverityError, Span: preambleSpan, Message: fmt.Sprintf("header probe failed: %v", err)})
-		} else if res != nil {
-			if res.PreprocessedSource != "" {
-				probedPreprocessed = res.PreprocessedSource
-				probed := parseProbedPreprocessed(res.PreprocessedSource, syms)
-				pa.Preamble.merge(probed)
-			}
-			if res.Decls != nil {
-				probed := filterProbedDecls(res.Decls, syms)
-				pa.Preamble.merge(probed)
-			}
-		}
+		computeStaticScoping(pa)
+		resolveObjectMacros(ctx, pa, opts, probedPreprocessed)
 	}
-
-	resolveObjectMacros(ctx, pa, opts, probedPreprocessed)
 
 	reportedUnknown := make(map[string]bool)
 	emittedTypes := make(map[string]bool)
@@ -190,7 +220,9 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 			}
 		}
 	}
-	if len(preambleDefined) > 0 {
+	if len(pa.FilePreambles) > 1 {
+		inferInlineNonBlockingMulti(pa, opts.Flags)
+	} else if len(preambleDefined) > 0 {
 		inferInlineNonBlocking(pa, opts.Flags, preambleDefined, probedPreprocessed)
 	}
 	return pa, bag.All()
@@ -284,8 +316,22 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 		pa.Consts[name] = c
 		return
 	}
+	if scopedKey := pa.scopedStaticKey(ref.File, name); scopedKey != "" {
+		if fp := pa.StaticKeyOwner[scopedKey]; fp != nil {
+			if fn, ok := fp.StaticFuncs[name]; ok {
+				registerFuncRef(ref, scopedKey, fn, pa, emitted, reportedArr, span, bag)
+				return
+			}
+		}
+	}
+	if fp := pa.filePreamble(ref.File); fp != nil {
+		if fn, ok := fp.Decls.Funcs[name]; ok {
+			registerFuncRef(ref, name, fn, pa, emitted, reportedArr, span, bag)
+			return
+		}
+	}
 	if fn, ok := pa.Preamble.Funcs[name]; ok {
-		registerFuncRef(ref, fn, pa, emitted, reportedArr, span, bag)
+		registerFuncRef(ref, name, fn, pa, emitted, reportedArr, span, bag)
 		return
 	}
 	if v, ok := pa.Preamble.Vars[name]; ok {
@@ -295,7 +341,7 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 		return
 	}
 	if fn, ok := builtinStdlibFunc(name); ok {
-		registerFuncRef(ref, fn, pa, emitted, reportedArr, span, bag)
+		registerFuncRef(ref, name, fn, pa, emitted, reportedArr, span, bag)
 		return
 	}
 	if ct, ok := pa.Preamble.ObjectMacroTypes[name]; ok {
@@ -317,9 +363,9 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 	}
 }
 
-func registerFuncRef(ref *CRef, fn *CFuncDecl, pa *PackageAnalysis, emitted, reportedArr map[string]bool, span diag.Span, bag *diag.Bag) {
+func registerFuncRef(ref *CRef, key string, fn *CFuncDecl, pa *PackageAnalysis, emitted, reportedArr map[string]bool, span diag.Span, bag *diag.Bag) {
 	ref.Kind = CRefFunc
-	pa.Funcs[ref.Name] = fn
+	pa.Funcs[key] = fn
 	if !fn.IsVoid {
 		ensureCTypeEmitted(fn.Return, pa, emitted, reportedArr, span, bag)
 	}
@@ -327,13 +373,13 @@ func registerFuncRef(ref *CRef, fn *CFuncDecl, pa *PackageAnalysis, emitted, rep
 		ensureCTypeEmitted(p.Type, pa, emitted, reportedArr, span, bag)
 	}
 	if !ref.InCall {
-		pa.FuncPtrs[ref.Name] = true
+		pa.FuncPtrs[key] = true
 	}
 	if fn.IsVoid && ref.InSingleAssign {
 		ref.UsesErrno = true
 	}
 	if ref.UsesErrno {
-		pa.ErrnoFuncs[ref.Name] = true
+		pa.ErrnoFuncs[key] = true
 	}
 }
 

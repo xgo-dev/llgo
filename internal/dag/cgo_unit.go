@@ -182,7 +182,9 @@ func (d *Driver) runStage15CGo(
 		}
 		saveCachedCgoCXXFlags(dc, meta.cgoHash, meta.cxxFlags)
 	}
-	if cgoRes.CompanionCSource != nil {
+	if len(cgoRes.CompanionCSources) > 0 {
+		meta.companionC = encodeCompanionCUnits(cgoRes.CompanionCSources)
+	} else if cgoRes.CompanionCSource != nil {
 		meta.companionC = slices.Clone(cgoRes.CompanionCSource.Content)
 	}
 	if cgoRes.ExportHeader != nil {
@@ -452,12 +454,30 @@ func (d *Driver) getOrBuildCgoPreambleObject(
 	disableShrinkWrap bool,
 	forceNoLTO bool,
 ) (ArtifactRef, error) {
+	return d.getOrBuildCgoPreambleObjectNamed(ctx, diskCache, spec, native, pkgPath, cm, "cgo_preamble.c", trimPath, disableShrinkWrap, forceNoLTO)
+}
+
+func (d *Driver) getOrBuildCgoPreambleObjectNamed(
+	ctx context.Context,
+	diskCache *DiskCache,
+	spec *target.Spec,
+	native *toolchain.NativeToolchain,
+	pkgPath string,
+	cm *cgoPkgMeta,
+	unitName string,
+	trimPath bool,
+	disableShrinkWrap bool,
+	forceNoLTO bool,
+) (ArtifactRef, error) {
 	clangPath, err := d.resolveClangPath(native)
 	if err != nil {
 		return ArtifactRef{}, err
 	}
 
 	key := mixNativeShrinkWrapAndNoLTO(computeCgoPreambleCacheKey(clangPath, spec, native, pkgPath, cm, trimPath), disableShrinkWrap, forceNoLTO)
+	if unitName != "" && unitName != "cgo_preamble.c" {
+		key = deriveDiskKey("llgo-cgo-preamble-unit:"+unitName, key)
+	}
 
 	if diskCache == nil {
 		diskCache = d.diskCache
@@ -476,24 +496,28 @@ func (d *Driver) getOrBuildCgoPreambleObject(
 		}
 		extra = append(extra, cm.cppFlags...)
 		extra = append(extra, cm.cFlags...)
-		extra = append(extra, nativeDisableShrinkWrapFlags("cgo_preamble.c", disableShrinkWrap, forceNoLTO)...)
-		return compileCgoSourceToObject(ctx, clangPath, spec, native, cm.companionC, extra, workDir, out)
+		extra = append(extra, nativeDisableShrinkWrapFlags(unitName, disableShrinkWrap, forceNoLTO)...)
+		return compileCgoSourceToObjectNamed(ctx, clangPath, spec, native, unitName, cm.companionC, extra, workDir, out)
 	})
 	return ref, err
 }
 
-func compileCgoSourceToObject(
+func compileCgoSourceToObjectNamed(
 	ctx context.Context,
 	clangPath string,
 	spec *target.Spec,
 	native *toolchain.NativeToolchain,
+	unitName string,
 	cSource []byte,
 	extraFlags []string,
 	workDir string,
 	out io.Writer,
 ) error {
-	srcPath := filepath.Join(workDir, "cgo_preamble.c")
-	objPath := filepath.Join(workDir, "cgo_preamble.o")
+	if unitName == "" {
+		unitName = "cgo_preamble.c"
+	}
+	srcPath := filepath.Join(workDir, unitName)
+	objPath := filepath.Join(workDir, strings.TrimSuffix(unitName, ".c")+".o")
 	if err := os.WriteFile(srcPath, cSource, 0o644); err != nil {
 		return fmt.Errorf("dag: write cgo C preamble: %w", err)
 	}
