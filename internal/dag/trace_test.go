@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -350,6 +352,15 @@ func TestDriverTestUnifiedChromeTraceFlowsAndLanes(t *testing.T) {
 	if summary.WallTime <= 0 || summary.TotalWorkerActiveTime <= 0 || summary.PeakConcurrency < 2 {
 		t.Fatalf("unexpected trace summary: %+v", summary)
 	}
+	if summary.PeakConcurrency > 4 || summary.OversubscribedPct > 0 {
+		t.Fatalf("expected zero oversubscription within 4 lanes, got peak=%d oversub=%.2f%%", summary.PeakConcurrency, summary.OversubscribedPct)
+	}
+	if summary.Stage45Count == 0 || summary.Stage45Repeats > 1.05 {
+		t.Fatalf("expected deduplicated stage4_5 across shared stdlib, got count=%d unique=%d repeats=%.2fx", summary.Stage45Count, summary.Stage45Unique, summary.Stage45Repeats)
+	}
+	if summary.Stage7Count == 0 || summary.Stage7Repeats > 1.05 {
+		t.Fatalf("expected deduplicated stage7 across shared stdlib, got count=%d unique=%d repeats=%.2fx", summary.Stage7Count, summary.Stage7Unique, summary.Stage7Repeats)
+	}
 
 	raw, err := os.ReadFile(tracePath)
 	if err != nil {
@@ -393,6 +404,175 @@ func TestDriverTestUnifiedChromeTraceFlowsAndLanes(t *testing.T) {
 	for id := range starts {
 		if _, ok := ends[id]; !ok {
 			t.Fatalf("flow start id=%d missing matching end", id)
+		}
+	}
+}
+
+func TestAnalyzeTraceClampedOversubscribedAndRepeats(t *testing.T) {
+	t.Parallel()
+
+	ms := func(v int64) int64 { return v * 1000 }
+	events := []TraceEvent{
+		{Name: "process_name", Ph: "M", PID: 1, TID: 0, Args: map[string]any{"name": "llgo", "workers": 2}},
+		{Name: "thread_name", Ph: "M", PID: 1, TID: 1, Args: map[string]any{"name": "worker 1"}},
+		{Name: "thread_name", Ph: "M", PID: 1, TID: 2, Args: map[string]any{"name": "worker 2"}},
+		{Name: "thread_name", Ph: "M", PID: 1, TID: 3, Args: map[string]any{"name": "worker aux 1"}},
+		{Name: "test", Cat: "pipeline", Ph: "X", PID: 1, TID: 0, TS: ms(0), Dur: ms(1000)},
+		// [0, 500ms): 3 active spans on 2 nominal lanes (oversubscribed 50% of wall time).
+		// Include a nested child span on TID 1 to confirm per-lane nesting does not double-count workers.
+		{Name: "midend:runtime", Cat: "stage4_5", Ph: "X", PID: 1, TID: 1, TS: ms(0), Dur: ms(250)},
+		{Name: "cgo:nested", Cat: "stage1_5", Ph: "X", PID: 1, TID: 1, TS: ms(50), Dur: ms(100)},
+		{Name: "midend:runtime", Cat: "stage4_5", Ph: "X", PID: 1, TID: 1, TS: ms(250), Dur: ms(250)},
+		{Name: "midend:runtime", Cat: "stage4_5", Ph: "X", PID: 1, TID: 2, TS: ms(0), Dur: ms(250)},
+		{Name: "midend:fmt", Cat: "stage4_5", Ph: "X", PID: 1, TID: 2, TS: ms(250), Dur: ms(250)},
+		{Name: "llvm:runtime#s0", Cat: "stage7", Ph: "X", PID: 1, TID: 3, TS: ms(0), Dur: ms(500)},
+		// [500ms, 1000ms): 1 active span.
+		{Name: "llvm:runtime#s0", Cat: "stage7", Ph: "X", PID: 1, TID: 1, TS: ms(500), Dur: ms(250)},
+		{Name: "llvm:fmt", Cat: "stage7", Ph: "X", PID: 1, TID: 1, TS: ms(750), Dur: ms(250)},
+	}
+
+	got := AnalyzeTrace(events)
+	if got.WorkerLanes != 2 {
+		t.Fatalf("WorkerLanes = %d, want 2", got.WorkerLanes)
+	}
+	if got.PeakConcurrency != 3 {
+		t.Fatalf("PeakConcurrency = %d, want 3", got.PeakConcurrency)
+	}
+	if math.Abs(got.CPUUtilizationPct-100.0) > 0.001 {
+		t.Fatalf("CPUUtilizationPct = %.4f, want 100.0", got.CPUUtilizationPct)
+	}
+	if math.Abs(got.ClampedCPUUtilizationPct-75.0) > 0.001 {
+		t.Fatalf("ClampedCPUUtilizationPct = %.4f, want 75.0", got.ClampedCPUUtilizationPct)
+	}
+	if math.Abs(got.OversubscribedPct-50.0) > 0.001 {
+		t.Fatalf("OversubscribedPct = %.4f, want 50.0", got.OversubscribedPct)
+	}
+	if got.Stage45Count != 4 || got.Stage45Unique != 2 || math.Abs(got.Stage45Repeats-2.0) > 0.001 {
+		t.Fatalf("stage4_5 stats = (%d, %d, %.3f), want (4, 2, 2.0)", got.Stage45Count, got.Stage45Unique, got.Stage45Repeats)
+	}
+	if got.Stage7Count != 3 || got.Stage7Unique != 2 || math.Abs(got.Stage7Repeats-1.5) > 0.001 {
+		t.Fatalf("stage7 stats = (%d, %d, %.3f), want (3, 2, 1.5)", got.Stage7Count, got.Stage7Unique, got.Stage7Repeats)
+	}
+}
+
+func TestSharedFlightCancellationIsolation(t *testing.T) {
+	t.Parallel()
+
+	var f sharedFlight[string, int]
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var runs atomic.Int32
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errACh := make(chan error, 1)
+	go func() {
+		_, _, err := f.Do(ctxA, "shared-key", func(runCtx context.Context) (int, error) {
+			runs.Add(1)
+			close(started)
+			select {
+			case <-release:
+				return 42, nil
+			case <-runCtx.Done():
+				return 0, runCtx.Err()
+			}
+		})
+		errACh <- err
+	}()
+
+	<-started
+	resBCh := make(chan struct {
+		val    int
+		shared bool
+		err    error
+	}, 1)
+	go func() {
+		val, shared, err := f.Do(context.Background(), "shared-key", func(context.Context) (int, error) {
+			runs.Add(1)
+			return 99, nil
+		})
+		resBCh <- struct {
+			val    int
+			shared bool
+			err    error
+		}{val, shared, err}
+	}()
+
+	// Wait until caller B is registered as a second waiter before cancelling A.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f.mu.Lock()
+		c := f.inFlight["shared-key"]
+		waiters := 0
+		if c != nil {
+			waiters = c.waiters
+		}
+		f.mu.Unlock()
+		if waiters >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for second waiter")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	cancelA()
+	if err := <-errACh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller A err = %v, want context.Canceled", err)
+	}
+	close(release)
+	resB := <-resBCh
+	if resB.err != nil || !resB.shared || resB.val != 42 {
+		t.Fatalf("caller B = %+v, want {val:42 shared:true err:nil}", resB)
+	}
+	if got := runs.Load(); got != 1 {
+		t.Fatalf("shared fn ran %d times, want 1", got)
+	}
+
+	// When every waiter cancels, the underlying flight context must cancel too.
+	allCanceled := make(chan struct{})
+	started2 := make(chan struct{})
+	ctxC, cancelC := context.WithCancel(context.Background())
+	errCCh := make(chan error, 1)
+	go func() {
+		_, _, err := f.Do(ctxC, "cancel-all", func(runCtx context.Context) (int, error) {
+			close(started2)
+			<-runCtx.Done()
+			close(allCanceled)
+			return 0, runCtx.Err()
+		})
+		errCCh <- err
+	}()
+	<-started2
+	cancelC()
+	if err := <-errCCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller C err = %v, want context.Canceled", err)
+	}
+	select {
+	case <-allCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("underlying flight context was not canceled after last waiter left")
+	}
+}
+
+func TestCodegenCPUPriorityOrdering(t *testing.T) {
+	t.Parallel()
+
+	pExec := packCPUPriority(cpuPrioExec, 0, 1)
+	pLink := packCPUPriority(cpuPrioLink, 0, 1)
+	pFront := packCPUPriority(cpuPrioFront, 0, 1)
+	pMid := packCPUPriority(cpuPrioMidEnd, 0, 1)
+	pHeavy := codegenCPUPriority(true, 0, sharedHeavyShardFloor)
+	pHeavyUnique := codegenCPUPriority(false, 1, sharedHeavyShardFloor+100)
+	pUniqueLight := codegenCPUPriority(false, 10, 500)
+	pSharedLight := codegenCPUPriority(true, 10, 1000)
+	pUniqueHeavy := codegenCPUPriority(false, 2, 5000)
+	pSharedHeavy := codegenCPUPriority(true, 2, 5000)
+
+	ordered := []int64{pExec, pLink, pFront, pMid, pHeavyUnique, pHeavy, pUniqueLight, pSharedLight, pUniqueHeavy, pSharedHeavy}
+	for i := 0; i+1 < len(ordered); i++ {
+		if ordered[i] <= ordered[i+1] {
+			t.Fatalf("priority[%d]=%d must exceed priority[%d]=%d", i, ordered[i], i+1, ordered[i+1])
 		}
 	}
 }

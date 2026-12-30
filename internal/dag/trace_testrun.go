@@ -122,6 +122,15 @@ func (s *buildTraceState) recordRuntimeUnit(ref traceSpanRef) {
 	s.mu.Unlock()
 }
 
+func (s *buildTraceState) addSharedCodegenSpan(ref traceSpanRef) {
+	if s == nil || ref.end.IsZero() {
+		return
+	}
+	s.mu.Lock()
+	s.codegenSpans = append(s.codegenSpans, ref)
+	s.mu.Unlock()
+}
+
 func (s *buildTraceState) recordLinkFlows(linkRef traceSpanRef) {
 	if s == nil || linkRef.end.IsZero() {
 		return

@@ -92,6 +92,8 @@ type Driver struct {
 	planCache   *ipa.PlanCache
 	objFlight   ArtifactFlight
 	frontFlight frontFlight
+	pkgFlight   sharedFlight[pkgCodegenFlightKey, pkgCodegenFlightResult]
+	asmFlight   sharedFlight[asmCodegenFlightKey, asmCodegenFlightResult]
 	clangPath   string
 	shardOpts   lir.ShardOptions
 
@@ -353,9 +355,9 @@ func (d *Driver) buildWithGraph(
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, false, true)
 	applyPreparedFaultBackendOpts(&backendOpts, prepared)
 
-	// Share the session/driver concurrency pools across package shards, runtime unit, and link.
-	rtCh := d.startRuntimeUnitAsync(ctx, diskCache, prepared, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, sched.maxWorkers, pool.codegenSem, trace)
-	pkgRefs, err := d.compileReachableCGUs(ctx, cfg, prepared, diskCache, sched, pool.codegenSem, gcProf, coroMode, baseCodegenCfg, backendOpts, metrics, trace)
+	// Share the unified CPU concurrency pool across package codegen, runtime unit, and link.
+	rtCh := d.startRuntimeUnitAsync(ctx, diskCache, prepared, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, sched.maxWorkers, pool.cpuSem, trace)
+	pkgRefs, err := d.compileReachableCGUs(ctx, cfg, prepared, diskCache, sched, pool.cpuSem, gcProf, coroMode, baseCodegenCfg, backendOpts, metrics, trace)
 	var rtRes synthRuntimeResult
 	if rtCh != nil {
 		rtRes = <-rtCh
@@ -370,9 +372,7 @@ func (d *Driver) buildWithGraph(
 
 	// Stage 7 Link: pure-Go runtime unit + synthesized LIR entry main (or
 	// llgo.entry.cinit for host-owned/library builds) + L4 LinkKey cache.
-	linkLane := trace.acquireLane()
-	defer func() { trace.releaseLane(linkLane) }()
-	linkStart := time.Now()
+	linkPrepStart := time.Now()
 	outPath, err := resolveOutputPath(cfg, prepared.spec, prepared.entryNode)
 	if err != nil {
 		return nil, metrics, err
@@ -600,26 +600,26 @@ func (d *Driver) buildWithGraph(
 	if linkSemErr != nil {
 		return nil, metrics, linkSemErr
 	}
+	linkLane := trace.acquireLane()
+	linkStart := time.Now()
 	relinked, artifactSize, err := linkAndFinalizeArtifact(
 		ctx, diskCache, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs,
 	)
+	linkEnd := time.Now()
+	trace.releaseLane(linkLane)
 	releaseLinkSlot()
 	if err != nil {
 		return nil, metrics, err
 	}
 
-	linkEnd := time.Now()
-	linkTID := linkLane
-	trace.releaseLane(linkLane)
-	linkLane = 0
 	metrics.Relinked = relinked
 	metrics.ArtifactSizeBytes = artifactSize
-	metrics.StageDurations.Link = linkEnd.Sub(linkStart)
+	metrics.StageDurations.Link = linkEnd.Sub(linkPrepStart)
 	metrics.StageDurations.Total = linkEnd.Sub(totalStart)
 	d.setLastMetrics(metrics)
 	diskWriter.Close()
 
-	if err := finishBuildTrace(trace, sharedTrace, testPkg, prepared.traceState, linkTID, totalStart, linkStart, linkEnd, outPath, metrics, cfg.DebugTrace); err != nil {
+	if err := finishBuildTrace(trace, sharedTrace, testPkg, prepared.traceState, linkLane, totalStart, linkStart, linkEnd, outPath, metrics, cfg.DebugTrace); err != nil {
 		return nil, metrics, err
 	}
 

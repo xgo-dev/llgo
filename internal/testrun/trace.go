@@ -28,11 +28,37 @@ type PoolHost interface {
 	WithConcurrencyPool(ctx context.Context, maxWorkers int) context.Context
 }
 
+// ExecSlotHost is an optional Host extension allowing test binary execution to
+// share the unified CPU concurrency budget with builds and links.
+type ExecSlotHost interface {
+	AcquireExecSlot(ctx context.Context) (func(), error)
+}
+
+// AffinityHost is an optional Host extension allowing parallel testrun to pass
+// per-package completion-affinity priority ranks into the shared Driver pool.
+type AffinityHost interface {
+	WithPkgAffinity(ctx context.Context, rank int) context.Context
+}
+
 func attachConcurrencyPool(ctx context.Context, host Host, maxWorkers int) context.Context {
 	if ph, ok := host.(PoolHost); ok {
 		return ph.WithConcurrencyPool(ctx, maxWorkers)
 	}
 	return ctx
+}
+
+func attachPkgAffinity(ctx context.Context, host Host, rank int) context.Context {
+	if ah, ok := host.(AffinityHost); ok {
+		return ah.WithPkgAffinity(ctx, rank)
+	}
+	return ctx
+}
+
+func acquireTestExecSlot(ctx context.Context, host Host) (func(), error) {
+	if eh, ok := host.(ExecSlotHost); ok {
+		return eh.AcquireExecSlot(ctx)
+	}
+	return func() {}, nil
 }
 
 type testTraceCtxKey struct{}

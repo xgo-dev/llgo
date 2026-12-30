@@ -2,7 +2,6 @@ package dag
 
 import (
 	"context"
-	"math"
 	"runtime"
 	"sync"
 
@@ -12,6 +11,51 @@ import (
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
+
+const (
+	// High-bit priority bands packed into prioritySem weights (higher wakes
+	// first). Every CPU-bound step shares one GOMAXPROCS-bounded cpuSem so
+	// total concurrent workers never oversubscribe the machine while critical
+	// work (test_exec, link, frontend, midend, heavy shared stdlib) runs first.
+	cpuWeightMask         int64 = (1 << 36) - 1
+	cpuAffinityMask       int64 = (1 << 12) - 1
+	cpuPrioExec           int64 = 7 << 48
+	cpuPrioLink           int64 = 6 << 48
+	cpuPrioFront          int64 = 5 << 48
+	cpuPrioMidEnd         int64 = 4 << 48
+	cpuPrioHeavyCodegen   int64 = 3 << 48
+	cpuPrioNormalCodegen  int64 = 2 << 48
+	sharedHeavyShardFloor int64 = 32768
+)
+
+func packCPUPriority(band int64, affinity int, weight int64) int64 {
+	w := min(max(weight, 0), cpuWeightMask)
+	aff := int64(min(max(affinity, 0), int(cpuAffinityMask)))
+	return band | (aff << 36) | w
+}
+
+func codegenCPUPriority(isShared bool, pkgAffinity int, taskWeight int64) int64 {
+	if taskWeight >= sharedHeavyShardFloor {
+		return packCPUPriority(cpuPrioHeavyCodegen, 0, taskWeight)
+	}
+	// Group normal shared and package-unique codegen in one affinity-ordered
+	// band (with a slight +1 affinity nudge for package-unique leaves within
+	// the same cohort) so an entire cohort completes, links, and executes
+	// progressively instead of stalling behind another cohort's shared deps.
+	aff := pkgAffinity * 2
+	if !isShared {
+		aff++
+	}
+	return packCPUPriority(cpuPrioNormalCodegen, aff, taskWeight)
+}
+
+func midendGuardCap(workerCap int) int {
+	return max(min(max(workerCap/4, 2), 4), 1)
+}
+
+func linkGuardCap(workerCap int) int {
+	return max(min(workerCap/2, 4), 1)
+}
 
 type frontFlightKey struct {
 	l1 [32]byte
@@ -70,24 +114,24 @@ func (f *frontFlight) Do(key frontFlightKey, buildFn func() frontFlightResult) (
 	return c.res, false
 }
 
-// buildWorkerPool coordinates global CPU concurrency across concurrent builds
-// sharing one Driver or one parallel `llgo test` invocation so all cores stay
-// saturated (including single-package tails) without oversubscribing clang or
-// midend workers.
+// buildWorkerPool coordinates one unified GOMAXPROCS-bounded CPU semaphore
+// across frontend, midend/lower, plan9asm, LLVM codegen, link, and test_exec,
+// paired with Go-heap midGuard and linker-contention linkGuard acquired
+// strictly outside cpuSem.
 type buildWorkerPool struct {
 	maxWorkers int
-	frontSem   *prioritySem
-	midSem     *prioritySem
-	codegenSem *prioritySem
+	midGuard   *prioritySem
+	linkGuard  *prioritySem
+	cpuSem     *prioritySem
 }
 
 func newBuildWorkerPool(maxWorkers int) *buildWorkerPool {
 	w := max(maxWorkers, 1)
 	return &buildWorkerPool{
 		maxWorkers: w,
-		frontSem:   newPrioritySem(w),
-		midSem:     newPrioritySem(midendWorkerCap(w)),
-		codegenSem: newPrioritySem(w),
+		midGuard:   newPrioritySem(midendGuardCap(w)),
+		linkGuard:  newPrioritySem(linkGuardCap(w)),
+		cpuSem:     newPrioritySem(w),
 	}
 }
 
@@ -115,6 +159,21 @@ func (h *testRunHost) WithConcurrencyPool(ctx context.Context, maxWorkers int) c
 	return withBuildWorkerPool(ctx, newBuildWorkerPool(maxWorkers))
 }
 
+func (h *testRunHost) WithPkgAffinity(ctx context.Context, rank int) context.Context {
+	return withPkgAffinity(ctx, rank)
+}
+
+func (h *testRunHost) AcquireExecSlot(ctx context.Context) (func(), error) {
+	pool := buildWorkerPoolFrom(ctx)
+	if pool == nil {
+		pool = h.d.resolveWorkerPool(ctx, 0)
+	}
+	if pool == nil || pool.cpuSem == nil {
+		return func() {}, nil
+	}
+	return pool.cpuSem.Acquire(ctx, packCPUPriority(cpuPrioExec, 0, 1))
+}
+
 var (
 	processPoolMu  sync.Mutex
 	processDefPool *buildWorkerPool
@@ -137,17 +196,35 @@ func (d *Driver) resolveWorkerPool(ctx context.Context, jobs int) *buildWorkerPo
 	return newBuildWorkerPool(jobs)
 }
 
-const linkSemPriorityWeight int64 = math.MaxInt64 / 2
-
 func (d *Driver) acquireLinkSlot(ctx context.Context, pool *buildWorkerPool) (func(), error) {
-	if pool == nil || pool.codegenSem == nil {
+	if pool == nil || pool.cpuSem == nil {
 		return func() {}, nil
 	}
-	return pool.codegenSem.Acquire(ctx, linkSemPriorityWeight)
+	var releaseGuard func()
+	if pool.linkGuard != nil {
+		var gerr error
+		releaseGuard, gerr = pool.linkGuard.Acquire(ctx, int64(pkgAffinityFrom(ctx)))
+		if gerr != nil {
+			return nil, gerr
+		}
+	}
+	releaseCPU, err := pool.cpuSem.Acquire(ctx, packCPUPriority(cpuPrioLink, pkgAffinityFrom(ctx), 1))
+	if err != nil {
+		if releaseGuard != nil {
+			releaseGuard()
+		}
+		return nil, err
+	}
+	return func() {
+		releaseCPU()
+		if releaseGuard != nil {
+			releaseGuard()
+		}
+	}, nil
 }
 
 // getOrCompileFrontPkg loads a package's L1/L2 frontend artifacts from memory
-// or disk cache, or compiles them once via frontFlight bounded by frontSem.
+// or disk cache, or compiles them once via frontFlight bounded by cpuSem.
 func (d *Driver) getOrCompileFrontPkg(
 	ctx context.Context,
 	cfg build.Config,
@@ -162,7 +239,7 @@ func (d *Driver) getOrCompileFrontPkg(
 	srcDigest, l1Key, l2Key [32]byte,
 	depExports func() map[string][]byte,
 	preParsed *parsedNodeFiles,
-	frontSem *prioritySem,
+	cpuSem *prioritySem,
 	estBytes int64,
 	trace *traceRecorder,
 ) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, bool, error) {
@@ -190,8 +267,8 @@ func (d *Driver) getOrCompileFrontPkg(
 				}
 			}
 		}
-		if frontSem != nil {
-			release, aerr := frontSem.Acquire(ctx, estBytes)
+		if cpuSem != nil {
+			release, aerr := cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFront, 0, estBytes))
 			if aerr != nil {
 				return frontFlightResult{err: aerr}
 			}
@@ -220,8 +297,6 @@ func (d *Driver) getOrCompileFrontPkg(
 
 	key := frontFlightKey{l1: l1Key, l2: l2Key}
 	res, shared := d.frontFlight.Do(key, compileOnce)
-	// If a sibling leader was cancelled while our own context is still live,
-	// retry once under our context.
 	if shared && res.err != nil && ctx.Err() == nil {
 		res, shared = d.frontFlight.Do(key, compileOnce)
 	}

@@ -230,8 +230,14 @@ func buildSinglePackageTest(
 	}, nil, nil
 }
 
-func execBuiltPackageTest(ctx context.Context, cfg build.Config, built *builtTestPackage) (*build.TestResult, error) {
+func execBuiltPackageTest(ctx context.Context, host Host, cfg build.Config, built *builtTestPackage) (*build.TestResult, error) {
 	defer built.cleanup()
+
+	releaseExec, err := acquireTestExecSlot(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseExec()
 
 	execTestOpts := cfg.Test
 	execTestOpts.CoverProfile = built.perPkgCoverProfile
@@ -473,7 +479,7 @@ func runTargetsParallel(
 				if cfg.Test.Stdout != nil {
 					execCfg.Test.Stdout = job.outBuf
 				}
-				res, err := execBuiltPackageTest(pCtx, execCfg, job.built)
+				res, err := execBuiltPackageTest(poolCtx, host, execCfg, job.built)
 				recordResult(job.idx, res, job.outBuf.Bytes(), err)
 			}
 		}()
@@ -501,8 +507,9 @@ func runTargetsParallel(
 				if cfg.Test.Stdout != nil {
 					pkgCfg.Test.Stdout = outBuf
 				}
+				pkgCtx := attachPkgAffinity(poolCtx, host, pos+1)
 				built, res, err := buildSinglePackageTest(
-					poolCtx, host, pkgCfg, spec, goTC, effectiveOverlay, testsGraph,
+					pkgCtx, host, pkgCfg, spec, goTC, effectiveOverlay, testsGraph,
 					targets[idx], multiPkg, harness, covState, perPkgProfiles[idx],
 				)
 				if err != nil || built == nil {

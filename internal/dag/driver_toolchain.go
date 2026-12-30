@@ -601,6 +601,6 @@ func (h *testRunHost) EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoT
 }
 
 func (h *testRunHost) BuildWithGraph(ctx context.Context, cfg build.Config, preloaded *packages.Graph) (*build.Result, error) {
-	res, _, err := h.d.buildWithGraph(ctx, cfg, preloaded)
+	res, _, err := h.d.buildWithGraph(withTestBuildMode(ctx), cfg, preloaded)
 	return res, err
 }

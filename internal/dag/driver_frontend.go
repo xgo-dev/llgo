@@ -136,7 +136,7 @@ func (d *Driver) prepareFrontendAndIPA(ctx context.Context, cfg build.Config, pa
 func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.Config, patterns []string, preloaded *packages.Graph, diskCache *DiskCache, diskWriter *asyncDiskWriter, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder) (*preparedBuild, error) {
 	var frontSem *prioritySem
 	if pool := buildWorkerPoolFrom(ctx); pool != nil {
-		frontSem = pool.frontSem
+		frontSem = pool.cpuSem
 	}
 	spec, err := d.resolveTarget(cfg.Target)
 	if err != nil {
@@ -403,6 +403,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	}
 	planOpts := ipa.PlanOptions{
 		EntryID:             entryPkgPath,
+		KeepAllSafeStd:      selectTestSharedStdPkgs(ctx, cfg, prep),
 		PluginHostOpenWorld: cfg.Mode == build.ModePlugin,
 		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == coro.ModeStackless,
 		NeedPCLNBackground:  !spec.IsWasm() && !spec.IsBareMetal() && cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground,

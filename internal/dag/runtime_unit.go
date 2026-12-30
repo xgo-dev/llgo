@@ -349,7 +349,7 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 						return ref, nil
 					}
 					if codegenSem != nil {
-						release, aerr := codegenSem.Acquire(tCtx, taskWeight)
+						release, aerr := codegenSem.Acquire(tCtx, packCPUPriority(cpuPrioHeavyCodegen, 0, taskWeight))
 						if aerr != nil {
 							return ArtifactRef{}, aerr
 						}
@@ -634,12 +634,23 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		prunedL2 = newL2EntryFromDisk("runtime", srcDigest, prunedL2Key, diskL2)
 		d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
 	} else {
+		var releaseCPU func()
+		if pool := buildWorkerPoolFrom(ctx); pool != nil && pool.cpuSem != nil {
+			var aerr error
+			releaseCPU, aerr = pool.cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFront, 0, estimateSourceWorkBytes(&rtNode, prunedOverlay)))
+			if aerr != nil {
+				return aerr
+			}
+		}
 		lane := trace.acquireLane()
 		_, builtL2, _, _, cerr := d.compileStage12Package(
 			ctx, cfg, spec, prep.goTC, diskCache, prep.diskWriter, prunedOverlay, prunedDigest,
 			&rtNode, "runtime", srcDigest, prunedL2Key, prep.depExportsFor("runtime"), nil, trace, lane,
 		)
 		trace.releaseLane(lane)
+		if releaseCPU != nil {
+			releaseCPU()
+		}
 		if cerr != nil {
 			return cerr
 		}

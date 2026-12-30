@@ -1,0 +1,587 @@
+package dag
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/plan9asm"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
+)
+
+// sharedFlightCall coordinates a ref-counted, cancellation-isolated singleflight
+// execution. Cancelling one waiter decrements active waiters without aborting
+// the shared work for remaining callers; only when every waiter cancels does
+// the underlying call context cancel.
+type sharedFlightCall[V any] struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	val     V
+	err     error
+}
+
+type sharedFlight[K comparable, V any] struct {
+	mu       sync.Mutex
+	inFlight map[K]*sharedFlightCall[V]
+}
+
+func (f *sharedFlight[K, V]) Do(ctx context.Context, key K, fn func(context.Context) (V, error)) (V, bool, error) {
+	var zero V
+	if err := ctx.Err(); err != nil {
+		return zero, false, err
+	}
+
+	f.mu.Lock()
+	if f.inFlight == nil {
+		f.inFlight = make(map[K]*sharedFlightCall[V])
+	}
+	if c, ok := f.inFlight[key]; ok {
+		c.waiters++
+		f.mu.Unlock()
+		return f.wait(ctx, c, true)
+	}
+	callCtx, callCancel := context.WithCancel(context.Background())
+	c := &sharedFlightCall[V]{
+		done:    make(chan struct{}),
+		cancel:  callCancel,
+		waiters: 1,
+	}
+	f.inFlight[key] = c
+	f.mu.Unlock()
+
+	go func() {
+		completed := false
+		defer func() {
+			if !completed {
+				c.val = zero
+				c.err = errInFlightAborted
+			}
+			callCancel()
+			f.mu.Lock()
+			if f.inFlight[key] == c {
+				delete(f.inFlight, key)
+			}
+			f.mu.Unlock()
+			close(c.done)
+		}()
+		c.val, c.err = fn(callCtx)
+		completed = true
+	}()
+
+	return f.wait(ctx, c, false)
+}
+
+func (f *sharedFlight[K, V]) wait(ctx context.Context, c *sharedFlightCall[V], shared bool) (V, bool, error) {
+	var zero V
+	select {
+	case <-c.done:
+		return c.val, shared, c.err
+	case <-ctx.Done():
+		f.mu.Lock()
+		c.waiters--
+		if c.waiters == 0 {
+			c.cancel()
+		}
+		f.mu.Unlock()
+		return zero, shared, ctx.Err()
+	}
+}
+
+type pkgCodegenFlightKey struct {
+	cacheDir    string
+	preObjKey   [32]byte
+	manifestKey [32]byte
+	needPCLN    bool
+}
+
+type asmCodegenFlightKey struct {
+	cacheDir       string
+	asmManifestKey [32]byte
+}
+
+type pkgCodegenFlightResult struct {
+	refs                []ArtifactRef
+	needsRuntimeStartup bool
+	wasmCallSigs        []string
+	codegenSpans        []traceSpanRef
+}
+
+type asmCodegenFlightResult struct {
+	refs         []ArtifactRef
+	codegenSpans []traceSpanRef
+}
+
+type testBuildModeCtxKey struct{}
+
+func withTestBuildMode(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, testBuildModeCtxKey{}, true)
+}
+
+func isTestBuildMode(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(testBuildModeCtxKey{}).(bool)
+	return v
+}
+
+type pkgAffinityCtxKey struct{}
+
+func withPkgAffinity(ctx context.Context, rank int) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, pkgAffinityCtxKey{}, rank)
+}
+
+func pkgAffinityFrom(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	v, _ := ctx.Value(pkgAffinityCtxKey{}).(int)
+	return v
+}
+
+// selectTestSharedStdPkgs selects entry-independent standard library
+// dependency packages for KeepAllSafeStd during `llgo test` builds so
+// concurrent and sequential test packages share compiled midend/lower/LLVM
+// artifacts instead of recompiling runtime/testing/fmt/strings per test binary.
+func effectiveCohortAffinity(prep *preparedBuild, isShared bool, pkgAffinity int) int {
+	cohortBase := 1024
+	if prep != nil && prep.facts != nil && prep.facts.HasCCallback() {
+		cohortBase = 0
+	}
+	if isShared {
+		return cohortBase
+	}
+	return cohortBase + min(max(pkgAffinity, 0), 1023)
+}
+
+func selectTestSharedStdPkgs(ctx context.Context, cfg build.Config, prep *preparedBuild) []string {
+	if !isTestBuildMode(ctx) || prep == nil || prep.spec == nil {
+		return nil
+	}
+	explicitSizeOpt := cfg.OptLevel == build.OptOz || (cfg.OptLevel == build.OptOs && !cfg.OptLevelAutoPGO)
+	if cfg.Mode != build.ModeExe || explicitSizeOpt {
+		return nil
+	}
+	if lto, err := parseLTOMode(cfg.LTO); err != nil || lto {
+		return nil
+	}
+	if prep.spec.IsBareMetal() || prep.spec.IsWasm() {
+		return nil
+	}
+	if cfg.Cover && len(cfg.CoverPkg) > 0 {
+		return nil
+	}
+	baseGC := build.GCFlagsPkgOptions{SaturatingFloatToInt: cfg.SaturatingFloatToInt}
+	out := make([]string, 0, len(prep.topo))
+	for _, node := range prep.topo {
+		if node == nil || !node.IsStd() || node.IsTest() {
+			continue
+		}
+		p := prep.pkgPathByID[node.ID]
+		if p == "" || p == prep.entryPkgPath {
+			continue
+		}
+		if isCmdLinePkg(cfg, prep, p, node.PkgPath) {
+			continue
+		}
+		if len(cfg.GCFlags) > 0 {
+			gcOpts, err := resolvePkgGCFlags(cfg, prep, p)
+			if err != nil || gcOpts != baseGC {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (d *Driver) compileGoPkgWithFlight(
+	ctx context.Context,
+	cfg build.Config,
+	prep *preparedBuild,
+	diskCache *DiskCache,
+	pl *pkgCodegenPlan,
+	pPath string,
+	pkgShardOpts lir.ShardOptions,
+	needPCLN bool,
+	workerCap int,
+	midGuard *prioritySem,
+	cpuSem *prioritySem,
+	gcProf gc.Profile,
+	coroMode coro.Mode,
+	backendOpts backend.Options,
+	estBytes int64,
+	pkgAffinity int,
+	counters *codegenCounters,
+	trace *traceRecorder,
+) error {
+	runBuild := func(runCtx context.Context) (pkgCodegenFlightResult, error) {
+		localPl := &pkgCodegenPlan{
+			pkgPath:     pPath,
+			preObjKey:   pl.preObjKey,
+			manifestKey: pl.manifestKey,
+			sliceHash:   pl.sliceHash,
+			pkgCfg:      pl.pkgCfg,
+			disableOpt:  pl.disableOpt,
+		}
+		if !cfg.ForceRebuild && tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, localPl, counters) {
+			return pkgCodegenFlightResult{
+				refs:                localPl.goReady,
+				needsRuntimeStartup: localPl.needsRuntimeStartup,
+				wasmCallSigs:        localPl.wasmCallSigs,
+			}, nil
+		}
+
+		isShared := prep.facts != nil && prep.facts.IsSharedStdPkg(pPath)
+		effAffinity := effectiveCohortAffinity(prep, isShared, pkgAffinity)
+		// Acquire Go-heap midGuard strictly outside cpuSem (DAG lock order) so
+		// total active CPU work across all steps stays <= maxWorkers.
+		releaseMidGuard, gerr := midGuard.Acquire(runCtx, estBytes)
+		if gerr != nil {
+			return pkgCodegenFlightResult{}, gerr
+		}
+		releaseCPU, aerr := cpuSem.Acquire(runCtx, packCPUPriority(cpuPrioMidEnd, effAffinity, estBytes))
+		if aerr != nil {
+			releaseMidGuard()
+			return pkgCodegenFlightResult{}, aerr
+		}
+
+		br := d.makeBodyReader(runCtx, cfg, prep, diskCache)
+		midLane := trace.acquireLane()
+		cgu, midDur, lowDur, err := d.lowerPackageToCGU(runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, false, midLane, trace)
+		trace.releaseLane(midLane)
+		if err != nil {
+			releaseCPU()
+			releaseMidGuard()
+			return pkgCodegenFlightResult{}, err
+		}
+		counters.midEndNS.Add(midDur.Nanoseconds())
+		counters.lowerNS.Add(lowDur.Nanoseconds())
+
+		l2 := prep.l2ByPkg[pPath]
+		if pPath == prep.entryPkgPath {
+			l2.releasePkg()
+			maybeReclaimGiantPkgMemory(estBytes)
+		} else if l2.exportSaved.Load() {
+			l2.releaseFullPkg()
+			maybeReclaimGiantPkgMemory(estBytes)
+		}
+		if pPath != "runtime" {
+			localPl.needsRuntimeStartup = cguRequiresRuntimeStartup(cgu)
+			saveCGURuntimeReq(diskCache, localPl.preObjKey, localPl.needsRuntimeStartup)
+		}
+		recordWasmSigsIfNeeded(prep, diskCache, cgu, localPl)
+		err = d.planPackageShards(cgu, pkgShardOpts, localPl, diskCache, needPCLN, counters)
+		cgu = nil
+		releaseCPU()
+		releaseMidGuard()
+		if err != nil {
+			return pkgCodegenFlightResult{}, err
+		}
+		if pPath == prep.entryPkgPath {
+			maybeReclaimGiantPkgMemory(estBytes)
+		}
+
+		var (
+			tasks      []weightedCodegenTask
+			spanMu     sync.Mutex
+			shardSpans []traceSpanRef
+		)
+		addTask := func(weight int64, fn func(context.Context) error) {
+			tasks = append(tasks, weightedCodegenTask{weight: weight, run: fn})
+		}
+		pkgBackendOpts := backendOpts
+		if localPl.disableOpt {
+			pkgBackendOpts.OptLevel = backend.OptO0
+		}
+		onSpan := func(ref traceSpanRef) {
+			if ref.end.IsZero() {
+				return
+			}
+			spanMu.Lock()
+			shardSpans = append(shardSpans, ref)
+			spanMu.Unlock()
+		}
+		d.appendLazyShardCodegenTasksWithPrio(
+			localPl, diskCache, cpuSem, pkgBackendOpts, prep.traceState, isShared, effAffinity, onSpan, counters, trace, addTask,
+		)
+		if len(tasks) > 0 {
+			if estBytes >= giantGoIRFreeThreshold || maxWeightedTaskWeight(tasks) >= giantShardWeightThreshold {
+				maybeReclaimGiantPkgMemory(giantGoIRFreeThreshold)
+			}
+			if err := runCodegenTasks(runCtx, workerCap, tasks); err != nil {
+				return pkgCodegenFlightResult{}, err
+			}
+		}
+		if localPl.goShardCount > 1 && localPl.goNeedsManifest {
+			storeKeyManifest(diskCache, localPl.manifestKey, localPl.goShardKeys)
+		}
+		localPl.goShardPlan = nil
+		refs := localPl.goReady
+		if len(refs) == 0 {
+			refs = localPl.goShardRefs
+		}
+		return pkgCodegenFlightResult{
+			refs:                refs,
+			needsRuntimeStartup: localPl.needsRuntimeStartup,
+			wasmCallSigs:        localPl.wasmCallSigs,
+			codegenSpans:        shardSpans,
+		}, nil
+	}
+
+	var (
+		res    pkgCodegenFlightResult
+		shared bool
+		err    error
+	)
+	if cfg.ForceRebuild {
+		res, err = runBuild(ctx)
+	} else {
+		cacheDir := ""
+		if diskCache != nil {
+			cacheDir = diskCache.Dir()
+		}
+		key := pkgCodegenFlightKey{
+			cacheDir:    cacheDir,
+			preObjKey:   pl.preObjKey,
+			manifestKey: pl.manifestKey,
+			needPCLN:    needPCLN,
+		}
+		res, shared, err = d.pkgFlight.Do(ctx, key, runBuild)
+	}
+	if err != nil {
+		return err
+	}
+	pl.goReady = res.refs
+	pl.needsRuntimeStartup = res.needsRuntimeStartup
+	pl.wasmCallSigs = res.wasmCallSigs
+	pl.goShardPlan = nil
+	if shared {
+		counters.cacheHitCnt.Add(int64(len(res.refs)))
+		for _, sp := range res.codegenSpans {
+			prep.traceState.addSharedCodegenSpan(sp)
+		}
+	}
+	return nil
+}
+
+func (d *Driver) compileAsmPkgWithFlight(
+	ctx context.Context,
+	cfg build.Config,
+	prep *preparedBuild,
+	diskCache *DiskCache,
+	pl *pkgCodegenPlan,
+	pPath string,
+	l2 *l2Entry,
+	workerCap int,
+	cpuSem *prioritySem,
+	baseCodegenCfg [32]byte,
+	backendOpts backend.Options,
+	pkgAffinity int,
+	counters *codegenCounters,
+	trace *traceRecorder,
+) error {
+	asmSigs, asmGoAsmH, asmSymAliases := l2.asmMetaSnapshot()
+	var asmLiveSyms map[string]bool
+	var asmSalt [32]byte
+	if pPath == "reflect" && prep.facts != nil && !prep.facts.IsSharedStdPkg(pPath) && !prep.facts.ProgramCaps().PluginHostOpenWorld {
+		asmLiveSyms = make(map[string]bool, 2)
+		if prep.facts.Func("reflect.callReflect").Reachable() {
+			asmLiveSyms["reflect.callReflect"] = true
+			asmSalt[0] |= 1
+		}
+		if prep.facts.Func("reflect.callMethod").Reachable() {
+			asmLiveSyms["reflect.callMethod"] = true
+			asmSalt[0] |= 2
+		}
+		asmSalt[1] = 2
+	}
+	pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, asmSigs, asmGoAsmH, asmSymAliases), asmSalt, baseCodegenCfg)
+	if !cfg.ForceRebuild {
+		if refs, hit := loadKeyManifestRefs(diskCache, pl.asmManifestKey, true); hit {
+			pl.asmHit = true
+			pl.asmReady = refs
+			counters.cacheHitCnt.Add(int64(len(refs)))
+			return nil
+		}
+	}
+	irCompiler, ok := d.backend.(backend.IRCompiler)
+	if !ok {
+		return fmt.Errorf("dag: backend %q does not implement backend.IRCompiler required for plan9asm", d.backend.ID())
+	}
+
+	isShared := prep.facts != nil && prep.facts.IsSharedStdPkg(pPath)
+	effAffinity := effectiveCohortAffinity(prep, isShared, pkgAffinity)
+	runAsm := func(runCtx context.Context) (asmCodegenFlightResult, error) {
+		if !cfg.ForceRebuild {
+			if refs, hit := loadKeyManifestRefs(diskCache, pl.asmManifestKey, true); hit {
+				counters.cacheHitCnt.Add(int64(len(refs)))
+				return asmCodegenFlightResult{refs: refs}, nil
+			}
+		}
+		node := prep.nodeByPkg[pPath]
+		asmSrcs, serr := readAsmSources(node, prep.effectiveOverlay)
+		if serr != nil {
+			return asmCodegenFlightResult{}, serr
+		}
+		asmHeaders := readAsmHeaders(node, prep.goTC, prep.effectiveOverlay)
+		if asmGoAsmH != "" {
+			if asmHeaders == nil {
+				asmHeaders = make(map[string]string, 1)
+			}
+			if _, exists := asmHeaders["go_asm.h"]; !exists {
+				asmHeaders["go_asm.h"] = asmGoAsmH
+			}
+		}
+		releaseAsm, aerr := cpuSem.Acquire(runCtx, packCPUPriority(cpuPrioMidEnd, 0, 64<<10))
+		if aerr != nil {
+			return asmCodegenFlightResult{}, aerr
+		}
+		asmLane := trace.acquireLane()
+		asmStart := time.Now()
+		asmUnit, asmErr := plan9asm.Compile(plan9asm.Config{
+			PkgPath:    pPath,
+			Target:     prep.spec,
+			Headers:    asmHeaders,
+			Sigs:       asmSigs,
+			SymAliases: asmSymAliases,
+			LiveSyms:   asmLiveSyms,
+		}, asmSrcs)
+		asmEnd := time.Now()
+		trace.releaseLane(asmLane)
+		releaseAsm()
+		if asmErr != nil {
+			return asmCodegenFlightResult{}, fmt.Errorf("dag: plan9asm %s: %w", pPath, asmErr)
+		}
+		counters.plan9AsmNS.Add(asmEnd.Sub(asmStart).Nanoseconds())
+		asmRef := trace.recordSpan("plan9asm:"+pPath, "stage7", asmLane, asmStart, asmEnd, map[string]any{"pkg": pPath, "files": len(asmUnit.Files)})
+		trace.recordFlow(prep.traceState.ipaRef(), asmRef)
+		prep.traceState.recordAsm(pPath, asmRef)
+
+		asmKeys := make([][32]byte, len(asmUnit.Files))
+		asmRefs := make([]ArtifactRef, len(asmUnit.Files))
+		tasks := make([]weightedCodegenTask, 0, len(asmUnit.Files))
+		var (
+			spanMu   sync.Mutex
+			asmSpans []traceSpanRef
+		)
+		for ai, af := range asmUnit.Files {
+			asmIdx := ai
+			asmFile := af
+			asmKey := ObjectKey(d.backend, af.Hash, [32]byte{}, baseCodegenCfg)
+			asmKeys[ai] = asmKey
+			taskWeight := max(int64(len(asmFile.IR))*4, 1)
+			prioWeight := codegenCPUPriority(isShared, effAffinity, taskWeight)
+			tasks = append(tasks, weightedCodegenTask{
+				weight: taskWeight,
+				run: func(tCtx context.Context) error {
+					if err := tCtx.Err(); err != nil {
+						return err
+					}
+					if ref, hit, gerr := diskCache.Get(asmKey); gerr == nil && hit {
+						counters.cacheHitCnt.Add(1)
+						asmRefs[asmIdx] = ref
+						return nil
+					}
+					ref, err := d.objFlight.Do(asmKey, func() (ArtifactRef, error) {
+						if ref, hit, gerr := diskCache.Get(asmKey); gerr == nil && hit {
+							counters.cacheHitCnt.Add(1)
+							return ref, nil
+						}
+						release, aerr := cpuSem.Acquire(tCtx, prioWeight)
+						if aerr != nil {
+							return ArtifactRef{}, aerr
+						}
+						defer release()
+						cgLane := trace.acquireLane()
+						llvmStart := time.Now()
+						out, cerr := irCompiler.CompileIR(asmFile.IR, backendOpts)
+						if cerr != nil {
+							trace.releaseLane(cgLane)
+							return ArtifactRef{}, fmt.Errorf("dag: llvm plan9asm %s (%s): %w", pPath, asmFile.Name, cerr)
+						}
+						payload, perr := selectBackendArtifact(out, backendOpts)
+						if perr != nil {
+							trace.releaseLane(cgLane)
+							return ArtifactRef{}, fmt.Errorf("dag: llvm plan9asm %s (%s): %w", pPath, asmFile.Name, perr)
+						}
+						llvmEnd := time.Now()
+						trace.releaseLane(cgLane)
+						counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
+						llvmRef := trace.recordSpan("llvm:plan9asm:"+pPath+":"+asmFile.Name, "stage7", cgLane, llvmStart, llvmEnd, map[string]any{"pkg": pPath, "file": asmFile.Name, "bytes": len(payload)})
+						prep.traceState.recordCodegen(pPath, true, llvmRef)
+						spanMu.Lock()
+						asmSpans = append(asmSpans, llvmRef)
+						spanMu.Unlock()
+						ref, serr := diskCache.PutBytes(asmKey, payload)
+						if serr != nil {
+							return ArtifactRef{}, fmt.Errorf("dag: cache L3 asm artifact %s (%s): %w", pPath, asmFile.Name, serr)
+						}
+						counters.rebuiltCnt.Add(1)
+						return ref, nil
+					})
+					if err != nil {
+						return err
+					}
+					asmRefs[asmIdx] = ref
+					return nil
+				},
+			})
+		}
+		if len(tasks) > 0 {
+			if err := runCodegenTasks(runCtx, workerCap, tasks); err != nil {
+				return asmCodegenFlightResult{}, err
+			}
+		}
+		storeKeyManifest(diskCache, pl.asmManifestKey, asmKeys)
+		return asmCodegenFlightResult{refs: asmRefs, codegenSpans: asmSpans}, nil
+	}
+
+	var (
+		res    asmCodegenFlightResult
+		shared bool
+		err    error
+	)
+	if cfg.ForceRebuild {
+		res, err = runAsm(ctx)
+	} else {
+		cacheDir := ""
+		if diskCache != nil {
+			cacheDir = diskCache.Dir()
+		}
+		key := asmCodegenFlightKey{
+			cacheDir:       cacheDir,
+			asmManifestKey: pl.asmManifestKey,
+		}
+		res, shared, err = d.asmFlight.Do(ctx, key, runAsm)
+	}
+	if err != nil {
+		return err
+	}
+	pl.asmHit = true
+	pl.asmReady = res.refs
+	if shared {
+		counters.cacheHitCnt.Add(int64(len(res.refs)))
+		for _, sp := range res.codegenSpans {
+			prep.traceState.addSharedCodegenSpan(sp)
+		}
+	}
+	return nil
+}

@@ -20,17 +20,26 @@ type TraceSpanSummary struct {
 	Duration time.Duration `json:"duration"`
 }
 
-// TraceSummary reports wall time, worker saturation, concurrency peaks, idle
-// gaps, and top critical spans computed from Chrome/Perfetto trace events.
+// TraceSummary reports wall time, worker saturation, oversubscription,
+// concurrency peaks, idle gaps, repeat ratios, and top critical spans computed
+// from Chrome/Perfetto trace events.
 type TraceSummary struct {
-	WallTime              time.Duration      `json:"wall_time"`
-	WorkerLanes           int                `json:"worker_lanes"`
-	TotalWorkerActiveTime time.Duration      `json:"total_worker_active_time"`
-	CPUUtilizationPct     float64            `json:"cpu_utilization_pct"`
-	PeakConcurrency       int                `json:"peak_concurrency"`
-	LongestIdleGap        time.Duration      `json:"longest_idle_gap"`
-	LongestZeroWorkerGap  time.Duration      `json:"longest_zero_worker_gap"`
-	TopCriticalSpans      []TraceSpanSummary `json:"top_critical_spans"`
+	WallTime                 time.Duration      `json:"wall_time"`
+	WorkerLanes              int                `json:"worker_lanes"`
+	TotalWorkerActiveTime    time.Duration      `json:"total_worker_active_time"`
+	CPUUtilizationPct        float64            `json:"cpu_utilization_pct"`
+	ClampedCPUUtilizationPct float64            `json:"clamped_cpu_utilization_pct"`
+	OversubscribedPct        float64            `json:"oversubscribed_pct"`
+	PeakConcurrency          int                `json:"peak_concurrency"`
+	LongestIdleGap           time.Duration      `json:"longest_idle_gap"`
+	LongestZeroWorkerGap     time.Duration      `json:"longest_zero_worker_gap"`
+	Stage45Count             int                `json:"stage45_count"`
+	Stage45Unique            int                `json:"stage45_unique"`
+	Stage45Repeats           float64            `json:"stage45_repeats"`
+	Stage7Count              int                `json:"stage7_count"`
+	Stage7Unique             int                `json:"stage7_unique"`
+	Stage7Repeats            float64            `json:"stage7_repeats"`
+	TopCriticalSpans         []TraceSpanSummary `json:"top_critical_spans"`
 }
 
 // AnalyzeTraceFile parses a Chrome/Perfetto trace JSON file (either the
@@ -62,11 +71,13 @@ func AnalyzeTraceFile(path string) (TraceSummary, error) {
 
 type sweepPoint struct {
 	ts    int64
+	tid   int
 	delta int
 }
 
-// AnalyzeTrace computes concurrency, CPU saturation, idle-gap, and top-5 span
-// metrics from Chrome/Perfetto trace events.
+// AnalyzeTrace computes concurrency, clamped and unclamped CPU saturation,
+// oversubscription, idle gaps, per-step repeat ratios, and top-5 spans from
+// Chrome/Perfetto trace events.
 func AnalyzeTrace(events []TraceEvent) TraceSummary {
 	var summary TraceSummary
 	if len(events) == 0 {
@@ -82,6 +93,8 @@ func AnalyzeTrace(events []TraceEvent) TraceSummary {
 		points     []sweepPoint
 		leafSpans  []TraceSpanSummary
 		workerTIDs = make(map[int]struct{})
+		s45Unique  = make(map[string]struct{})
+		s7Unique   = make(map[string]struct{})
 	)
 	for _, ev := range events {
 		if ev.Ph != "X" {
@@ -101,6 +114,14 @@ func AnalyzeTrace(events []TraceEvent) TraceSummary {
 				maxEnd = end
 			}
 		}
+		switch ev.Cat {
+		case "stage4_5":
+			summary.Stage45Count++
+			s45Unique[ev.Name] = struct{}{}
+		case "stage7":
+			summary.Stage7Count++
+			s7Unique[ev.Name] = struct{}{}
+		}
 		if ev.Cat != "pipeline" {
 			leafSpans = append(leafSpans, TraceSpanSummary{
 				Name:     ev.Name,
@@ -113,11 +134,20 @@ func AnalyzeTrace(events []TraceEvent) TraceSummary {
 			workerTIDs[ev.TID] = struct{}{}
 			if dur > 0 {
 				points = append(points,
-					sweepPoint{ts: ev.TS, delta: 1},
-					sweepPoint{ts: end, delta: -1},
+					sweepPoint{ts: ev.TS, tid: ev.TID, delta: 1},
+					sweepPoint{ts: end, tid: ev.TID, delta: -1},
 				)
 			}
 		}
+	}
+
+	summary.Stage45Unique = len(s45Unique)
+	if summary.Stage45Unique > 0 {
+		summary.Stage45Repeats = float64(summary.Stage45Count) / float64(summary.Stage45Unique)
+	}
+	summary.Stage7Unique = len(s7Unique)
+	if summary.Stage7Unique > 0 {
+		summary.Stage7Repeats = float64(summary.Stage7Count) / float64(summary.Stage7Unique)
 	}
 
 	if summary.WorkerLanes == 0 {
@@ -140,15 +170,18 @@ func AnalyzeTrace(events []TraceEvent) TraceSummary {
 		})
 
 		idleThreshold := max(1, summary.WorkerLanes/2)
+		tidDepth := make(map[int]int, len(workerTIDs))
 		var (
-			active       int
-			activeMicros int64
-			curIdle      int64
-			maxIdle      int64
-			curZero      int64
-			maxZero      int64
-			curTS        = minTS
-			pi           = 0
+			active        int
+			activeMicros  int64
+			clampedMicros int64
+			oversubMicros int64
+			curIdle       int64
+			maxIdle       int64
+			curZero       int64
+			maxZero       int64
+			curTS         = minTS
+			pi            = 0
 		)
 
 		advance := func(nextTS int64) {
@@ -161,6 +194,11 @@ func AnalyzeTrace(events []TraceEvent) TraceSummary {
 			}
 			if active > 0 {
 				activeMicros += int64(active) * dt
+				clamped := min(active, summary.WorkerLanes)
+				clampedMicros += int64(clamped) * dt
+			}
+			if active > summary.WorkerLanes {
+				oversubMicros += dt
 			}
 			if active < idleThreshold {
 				curIdle += dt
@@ -187,7 +225,18 @@ func AnalyzeTrace(events []TraceEvent) TraceSummary {
 				advance(ts)
 			}
 			for pi < len(points) && points[pi].ts == ts {
-				active += points[pi].delta
+				pt := points[pi]
+				if pt.delta > 0 {
+					if tidDepth[pt.tid] == 0 {
+						active++
+					}
+					tidDepth[pt.tid]++
+				} else if tidDepth[pt.tid] > 0 {
+					tidDepth[pt.tid]--
+					if tidDepth[pt.tid] == 0 {
+						active--
+					}
+				}
 				pi++
 			}
 		}
@@ -197,8 +246,11 @@ func AnalyzeTrace(events []TraceEvent) TraceSummary {
 
 		summary.TotalWorkerActiveTime = time.Duration(activeMicros) * time.Microsecond
 		if summary.WorkerLanes > 0 {
-			summary.CPUUtilizationPct = float64(activeMicros) / float64(wallMicros*int64(summary.WorkerLanes)) * 100.0
+			denom := float64(wallMicros * int64(summary.WorkerLanes))
+			summary.CPUUtilizationPct = float64(activeMicros) / denom * 100.0
+			summary.ClampedCPUUtilizationPct = float64(clampedMicros) / denom * 100.0
 		}
+		summary.OversubscribedPct = float64(oversubMicros) / float64(wallMicros) * 100.0
 		summary.LongestIdleGap = time.Duration(maxIdle) * time.Microsecond
 		summary.LongestZeroWorkerGap = time.Duration(maxZero) * time.Microsecond
 	}

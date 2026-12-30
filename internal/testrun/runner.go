@@ -254,7 +254,7 @@ func runSinglePackageTest(
 	if err != nil || built == nil {
 		return res, err
 	}
-	return execBuiltPackageTest(ctx, cfg, built)
+	return execBuiltPackageTest(ctx, host, cfg, built)
 }
 
 func withTestBinaryLDFlags(ldflags []string) []string {
