@@ -18,6 +18,8 @@
 #   - `go test -tags esp32s3` over the S3-ported packages, coverage-gated at
 #     the same threshold (their register helpers take an injectable register
 #     window, so host tests drive them with a fake word map),
+#   - `go test -tags esp32c3` over the C3-ported packages, coverage-gated at
+#     the same threshold (the same injectable-register-window shape),
 #   - a type-check of both baremetal profiles
 #     (`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile),
 #   - cross-target builds of a few demos through dev/test_esp_demos.sh,
@@ -209,6 +211,17 @@ if [[ "$quick" != 1 ]]; then
 	# shellcheck disable=SC2086 # the package list is whitespace-separated
 	if ! host_tests esp32s3 esp32s3 1 $s3_pkgs; then
 		echo "TEST (esp32s3 tags) FAILED"
+		fail=1
+	fi
+
+	echo
+	echo "== esp32c3-tagged host tests (C3-ported packages; coverage gated)"
+	if ! go vet -tags esp32c3 ./pkg/esp/...; then
+		echo "VET (esp32c3 tags) FAILED"
+		fail=1
+	fi
+	if ! host_tests esp32c3 esp32c3 1 ./pkg/esp/...; then
+		echo "TEST (esp32c3 tags) FAILED"
 		fail=1
 	fi
 

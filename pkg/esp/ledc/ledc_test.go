@@ -1,4 +1,4 @@
-//go:build !(llgo && baremetal && esp32s31)
+//go:build !(llgo && baremetal && (esp32c3 || esp32s31 || esp32s3))
 
 // Host-build tests for the LEDC surface. A host build has no LEDC register
 // window, so the tests pin what the pure-Go layer owns: the divider math, the

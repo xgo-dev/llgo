@@ -1,4 +1,4 @@
-// Package spi drives the ESP32-S31/ESP32-S3 general-purpose SPI master
+// Package spi drives the ESP32-S31/ESP32-S3/ESP32-C3 general-purpose SPI master
 // (SPI2_HOST, the GPSPI the IDF docs call the "general purpose" SPI) from
 // llgo-compiled Go code.
 //

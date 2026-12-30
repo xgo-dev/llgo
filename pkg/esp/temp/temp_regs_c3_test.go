@@ -177,3 +177,47 @@ func TestTempC3DeltaT(t *testing.T) {
 		t.Fatalf("milli shape = %d, want 32500", c10*100)
 	}
 }
+
+// fakeTempRegs is a plain word map standing in for the register window:
+// set and clear are the read-modify-write pairs the mmio accessors perform.
+type fakeTempRegs struct{ words map[uintptr]uint32 }
+
+func newFakeTempRegs() *fakeTempRegs { return &fakeTempRegs{words: map[uintptr]uint32{}} }
+
+func (f *fakeTempRegs) read(addr uintptr) uint32        { return f.words[addr] }
+func (f *fakeTempRegs) write(addr uintptr, v uint32)    { f.words[addr] = v }
+func (f *fakeTempRegs) set(addr uintptr, mask uint32)   { f.words[addr] |= mask }
+func (f *fakeTempRegs) clear(addr uintptr, mask uint32) { f.words[addr] &^= mask }
+
+// TestTempC3PowerSeq drives the C3 power and raw-read sequence through the
+// register window: the SYSTEM clock gate and reset pulse, the sensor power
+// bit, the XTAL clock select and the tsens_out field.
+func TestTempC3PowerSeq(t *testing.T) {
+	r := newFakeTempRegs()
+	bmChipPowerOn(r)
+	if r.words[systemBase+systemPeripClkEn1]&systemTsensClkEn == 0 {
+		t.Fatal("bmChipPowerOn did not gate the TSENS bus clock")
+	}
+	if r.words[systemBase+systemPeripRstEn1]&systemTsensRst != 0 {
+		t.Fatal("bmChipPowerOn left the TSENS reset asserted")
+	}
+	if r.words[tsensBase+tsensRegCtrl]&tsensPu == 0 {
+		t.Fatal("bmChipPowerOn did not power the sensor up")
+	}
+	if r.words[tsensBase+tsensRegCtrl2]&tsensClkSelXtal == 0 {
+		t.Fatal("bmChipPowerOn did not select the XTAL clock")
+	}
+
+	r.words[tsensBase+tsensRegCtrl] |= 0x5A
+	if got := bmChipReadRaw(r); got != 0x5A {
+		t.Fatalf("bmChipReadRaw = %#x, want 0x5A", got)
+	}
+
+	bmChipPowerOff(r)
+	if r.words[tsensBase+tsensRegCtrl]&tsensPu != 0 {
+		t.Fatal("bmChipPowerOff left the sensor powered")
+	}
+	if r.words[systemBase+systemPeripClkEn1]&systemTsensClkEn != 0 {
+		t.Fatal("bmChipPowerOff left the TSENS clock gate open")
+	}
+}

@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32s31 || esp32s3)
+//go:build llgo && baremetal && (esp32c3 || esp32s31 || esp32s3)
 
 // The register-level UART backend: no ESP-IDF, no FreeRTOS, no glue
 // template, and no interrupt handler either - the llgo baremetal runtime

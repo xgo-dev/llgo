@@ -1,4 +1,4 @@
-// Package ledc drives the ESP32-S31 LEDPWM controller (LEDC) from
+// Package ledc drives the ESP32-S31/ESP32-S3/ESP32-C3 LEDPWM controller (LEDC) from
 // llgo-compiled Go code.
 //
 // It follows the pkg/esp package template (see pkg/esp/README.md): a pure-Go

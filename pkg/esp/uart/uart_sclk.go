@@ -1,4 +1,4 @@
-//go:build esp32s31 || esp32s3
+//go:build esp32c3 || esp32s31 || esp32s3
 
 package uart
 

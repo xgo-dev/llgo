@@ -1,4 +1,4 @@
-// Package uart drives the ESP32-S31/ESP32-S3 UART serial ports from
+// Package uart drives the ESP32-S31/ESP32-S3/ESP32-C3 UART serial ports from
 // llgo-compiled Go code.
 //
 // It follows the pkg/esp package template (see pkg/esp/README.md): three-file

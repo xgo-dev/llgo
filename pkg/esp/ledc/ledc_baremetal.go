@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32s31 || esp32s3)
+//go:build llgo && baremetal && (esp32c3 || esp32s31 || esp32s3)
 
 // The register-level LEDC backend: no ESP-IDF, no FreeRTOS, no C glue. It
 // keeps the package's public API byte for byte (ledc.go) and drives the
