@@ -24,7 +24,7 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 
 ## Peripherals & Other Packages
 
-- **Bare-metal MMIO, reliability & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/wdt` (TIMG0 MWDT0 hardware watchdog, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
+- **Bare-metal MMIO, reliability & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/fs` (copy-on-write flash filesystem on a data partition, all targets), `pkg/esp/wdt` (TIMG0 MWDT0 hardware watchdog, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
   `pkg/esp/uart`, `pkg/esp/spi`, `pkg/esp/i2s`, `pkg/esp/adc`, `pkg/esp/temp`,
   `pkg/esp/touch`, `pkg/esp/ledc`, `pkg/esp/pcnt`, `pkg/esp/rmt`,
   `pkg/esp/sleep` (PMU deep/light sleep + timer/GPIO wakeup, S31), `pkg/esp/bmperf`.
@@ -91,3 +91,4 @@ pkg/esp/<name>/
 - `_demo/esp-baremetal-periph`: Bare-metal peripheral probes
 - `_demo/esp-periph-s31`: ESP32-S31 LEDC PWM + PCNT pulse counter + RMT TX/RX loopback smoke test
 - `_demo/esp-sleep-s31`: ESP32-S31 PMU light sleep + deep sleep timer/GPIO wakeup loop
+- `_demo/esp-fs-s31`: ESP32-S31 flash filesystem persistence across resets (write, large file, rename/remove, remount verify)

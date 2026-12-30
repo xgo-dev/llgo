@@ -33,6 +33,7 @@ demos=(
 	esp-baremetal-periph:esp32s31
 	esp-periph-s31:esp32s31-flash
 	esp-sleep-s31:esp32s31-flash
+	esp-fs-s31:esp32s31-flash
 	esp-lpcore-s31:esp32s31-flash
 	esp-sleep-c3:esp32c3-flash
 	esp-init-smoke:esp32s31
