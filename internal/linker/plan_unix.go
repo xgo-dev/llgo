@@ -66,6 +66,8 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		args = append(args, "-arch", arch)
 	}
 
+	ltoObjIdx, ltoObjPrefix := 0, ""
+	preserveDarwinDebug := !cfg.StripDebug && (!cfg.Strip || cfg.PreserveDebug)
 	if directLD {
 		tool = normalizeDirectLinker(cmp.Or(extLD, tools.Linker, "/usr/bin/ld"), platformDarwin)
 		args = append(args, "-platform_version", platform, minVer, minVer, "-syslibroot", tools.SDKPath)
@@ -78,6 +80,13 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 			args = append(args, "-map", cfg.MapFile)
 		}
 		if cfg.LTOMode != LTOOff {
+			if tools.LibLTO != "" && !isDarwinLLDLinker(tool) && !hasDarwinFlag(cfg, "-lto_library") {
+				args = append(args, "-lto_library", tools.LibLTO)
+			}
+			if preserveDarwinDebug && !isDarwinLLDLinker(tool) && !hasDarwinFlag(cfg, "-object_path_lto") {
+				args = append(args, "-object_path_lto", cfg.Output+".lto.o")
+				ltoObjIdx = len(args)
+			}
 			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
 				if isDarwinLLDLinker(tool) {
 					args = append(args, "--lto-O"+ltoNum)
@@ -109,6 +118,14 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		}
 		args = appendClangLTO(args, cfg, "-Wl,-cache_path_lto,")
 		if cfg.LTOMode != LTOOff {
+			if tools.LibLTO != "" && !isDarwinLLDLinker(cmp.Or(extLD, tools.Linker)) && !hasDarwinFlag(cfg, "-lto_library") {
+				args = append(args, "-Wl,-lto_library,"+tools.LibLTO)
+			}
+			if preserveDarwinDebug && !isDarwinLLDLinker(cmp.Or(extLD, tools.Linker)) && !hasDarwinFlag(cfg, "-object_path_lto") {
+				ltoObjPrefix = "-Wl,-object_path_lto,"
+				args = append(args, ltoObjPrefix+cfg.Output+".lto.o")
+				ltoObjIdx = len(args)
+			}
 			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
 				if isDarwinLLDLinker(cmp.Or(extLD, tools.Linker)) {
 					args = append(args, "-Wl,--lto-O"+ltoNum)
@@ -129,7 +146,10 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, false)
 	args = appendExtraFlags(args, cfg.ExtraFlags, directLD)
 	args = appendExtraFlags(args, cfg.ExtLDFlags, directLD)
-	return newDirectPlan(tool, args, outIdx, "")
+	plan := newDirectPlan(tool, args, outIdx, "")
+	plan.ltoObjArgPos = ltoObjIdx
+	plan.ltoObjArgPrefix = ltoObjPrefix
+	return plan
 }
 
 func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {
@@ -288,6 +308,16 @@ func hasCompressDebugFlag(cfg Config) bool {
 		return true
 	}
 	return forEachFlagToken(cfg.ExtraFlags, isCompress) || forEachFlagToken(cfg.ExtLDFlags, isCompress)
+}
+
+func hasDarwinFlag(cfg Config, name string) bool {
+	match := func(tok string) bool {
+		return tok == name || strings.HasPrefix(tok, name+"=")
+	}
+	if cfg.Target != nil && forEachFlagToken(cfg.Target.LDFlags, match) {
+		return true
+	}
+	return forEachFlagToken(cfg.ExtraFlags, match) || forEachFlagToken(cfg.ExtLDFlags, match)
 }
 
 func appendStripFlags(args []string, cfg Config, debugFlag, allFlag, keepDebugStripFlag string, stripNeedsBoth bool) []string {
