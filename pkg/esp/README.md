@@ -29,7 +29,8 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
   `pkg/esp/touch`, `pkg/esp/ledc`, `pkg/esp/pcnt`, `pkg/esp/rmt`,
   `pkg/esp/usbhost` (DWC2 USB OTG host: enumeration, control/bulk/interrupt
   transfers, HID boot keyboard; S3 & S31),
-  `pkg/esp/sleep` (PMU deep/light sleep + timer/GPIO wakeup, S31), `pkg/esp/bmperf`.
+  `pkg/esp/sleep` (PMU deep/light sleep + timer/GPIO wakeup, S31), `pkg/esp/bmperf`,
+  `pkg/esp/chipinfo` (chip model/revision, eFuse fields, factory MAC and flash JEDEC ID via RDID).
 - **Shared error base**: `pkg/esp/esperr` (Go-idiomatic `errors.Is` / `errors.As`
   sentinels preserving raw ESP/lwIP codes).
 
@@ -59,7 +60,8 @@ some peripheral packages still carry chip-tagged register helpers that only
 the baremetal backends call), type-checks both baremetal profiles
 (`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile), builds a
 few demos across targets through `dev/test_esp_demos.sh` and runs the
-`TestS31InitSmokeGolden` esp-emu smoke when `esp-emu` is installed.
+`TestS31InitSmokeGolden` / `TestS3HelloGolden` / `TestS3PeriphGolden` esp-emu
+smokes when `esp-emu` is installed.
 
 `LLGO_BIN` (or `LLGO_TEST_COMPILER`) names the llgo compiler for the demo
 builds; when unset one is built from the tree into `${TMPDIR:-/tmp}/llgo-esp-check`.
@@ -104,4 +106,5 @@ pkg/esp/<name>/
 - `_demo/esp-twai-s31`: ESP32-S31 TWAI (CAN) self-test probe (std/ext frames, bitrates, filter, listen-only)
 - `_demo/esp-usbhost-s3`: ESP32-S3 USB OTG host enumeration + HID keyboard reports
 - `_demo/esp-coex-s3`: ESP32-S3 WiFi STA + stdlib `net` traffic concurrent with NimBLE BLE scan (`libcoexist.a`)
+- `_demo/esp-chipinfo-s3`: ESP32-S3 chip identity from eFuse + flash RDID (model, revision, package, MAC, JEDEC ID)
 - `_demo/esp-wifips-s3`: ESP32-S3 WiFi station modem power-save probe (NONE/MIN_MODEM/MAX_MODEM latency, readback, scan/light-sleep interaction)

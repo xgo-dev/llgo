@@ -33,3 +33,23 @@ func TestS3HelloGolden(t *testing.T) {
 	runEspEmuDemoGolden(t, emu, esp32s3ConsoleTarget, elfPath, goldenPath,
 		"esp-hello-s3:", "esp-hello-s3: done")
 }
+
+// TestS3PeriphGolden runs _demo/esp-periph-s3 under esp-emu and pins the
+// gpio/wdt/uart/i2c/spi register sequence and the model's deterministic
+// answers against its golden file (the S3 counterpart of the S31
+// TestS31PeriphGolden smoke).
+func TestS3PeriphGolden(t *testing.T) {
+	requireEmbedTest(t)
+	emu, ok := findEspEmu()
+	if !ok {
+		t.Skip("esp-emu is not available; set ESP_EMU to the emulator path")
+	}
+	demoDir, err := filepath.Abs(filepath.Join("..", "_demo", "esp-periph-s3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goldenPath := filepath.Join(demoDir, "golden", "esp32s3.txt")
+	elfPath := buildDemoELF(t, "esp32s3", demoDir)
+	runEspEmuDemoGolden(t, emu, esp32s3ConsoleTarget, elfPath, goldenPath,
+		"m3 start", "m3 done")
+}
