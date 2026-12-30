@@ -133,16 +133,20 @@ _Static_assert(llgoFiberFrameFCSROff + 4 <= llgoFiberFrameSize, "fcsr slot must 
  * harmless and the results are ignored. */
 extern int _write(int fd, const void *buf, unsigned int len);
 /* Weak: libc variants that do not export the stdout global (llgo's own
- * newlib-esp32 builds keep it inside _reent) still link, and the guard below
- * folds to a never-taken branch. ESP-IDF's libc exports it, so IDF firmware
- * keeps flushing. */
+ * newlib-esp32 builds keep it inside _reent) still link. An unresolved weak
+ * symbol has address 0, so the helper below tests the symbol address before
+ * loading the FILE*: testing the value alone compiles to a load from address
+ * 0, which faults on exactly the images the weak declaration keeps
+ * linkable. ESP-IDF's libc exports stdout, so IDF firmware keeps flushing. */
 extern void *stdout __attribute__((weak));
 extern int fflush(void *streams);
-/* Weak: SRAM-direct links carry no libc stdio globals at all, and the fatal
- * path must stay linkable there. IDF firmware resolves it to the real FILE*. */
-extern void *stdout __attribute__((weak)); /* the libc's global FILE* (the actual type is opaque
-                         here; this file stays freestanding) */
 extern void exit(int status) __attribute__((noreturn));
+
+static void llgoFlushStdout(void)
+{
+    if (&stdout != 0 && stdout != 0)
+        fflush(stdout);
+}
 
 extern void *llgoFiberGoStart(void *arg);
 extern void *llgoFiberMainStart(void *arg);
@@ -315,14 +319,12 @@ void llgoFiberStackOverflow(unsigned int *from)
         buf[n++] = ' ';
     }
     buf[n++] = '\n';
-    if (stdout)
-        fflush(stdout);
+    llgoFlushStdout();
     _write(2, buf, n);
     /* fflush(stdout), not fflush(0): flushing every stream walks the full
      * FILE list and faults on these targets (measured on ESP-IDF, where the
      * list carries per-task TLS streams). */
-    if (stdout)
-        fflush(stdout);
+    llgoFlushStdout();
     _write(2, msg, sizeof msg - 1);
     exit(2);
 }

@@ -55,9 +55,19 @@ _Static_assert(llgoFiberGuardMargin == 304, "swap guard margin must cover the Xt
 _Static_assert(llgoFiberFrameSize == 32, "swap frame must stay 32 bytes");
 
 extern int _write(int fd, const void *buf, unsigned int len);
+/* Weak: libc variants that do not export the stdout global still link. An
+ * unresolved weak symbol has address 0, so llgoFlushStdout tests the symbol
+ * address before loading the FILE* (testing the value alone compiles to a
+ * load from address 0). */
 extern void *stdout __attribute__((weak));
 extern int fflush(void *streams);
 extern void exit(int status) __attribute__((noreturn));
+
+static void llgoFlushStdout(void)
+{
+    if (&stdout != 0 && stdout != 0)
+        fflush(stdout);
+}
 
 extern void *llgoFiberGoStart(void *arg);
 extern void *llgoFiberMainStart(void *arg);
@@ -210,11 +220,9 @@ void llgoFiberStackOverflow(unsigned int *from)
         buf[n++] = ' ';
     }
     buf[n++] = '\n';
-    if (stdout)
-        fflush(stdout);
+    llgoFlushStdout();
     _write(2, buf, n);
-    if (stdout)
-        fflush(stdout);
+    llgoFlushStdout();
     _write(2, msg, sizeof msg - 1);
     exit(2);
     __builtin_unreachable();
