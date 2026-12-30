@@ -30,7 +30,13 @@ extern void espradio_c3_int_restore(uint32_t prev);
 #define PAYLOAD_BLK(p) ((uint8_t *)(p) - HDR)
 #define FREE_NEXT(b)   (*(uint8_t **)((uint8_t *)(b) + HDR))
 
+#if defined(__riscv)
+/* ESP32-C3: a dedicated NOLOAD section outside the Go heap. */
 static uint8_t s_bt_arena_buf[BT_ARENA_SIZE] __attribute__((section(".wifiarena"), aligned(16)));
+#else
+/* ESP32-S3: plain .bss, same placement as the radio arena. */
+static uint8_t s_bt_arena_buf[BT_ARENA_SIZE] __attribute__((aligned(16)));
+#endif
 static uint8_t *s_base;
 static size_t s_cap;
 static uint8_t *s_free;

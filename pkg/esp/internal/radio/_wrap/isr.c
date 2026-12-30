@@ -98,10 +98,31 @@ static void *s_isr_arg[32] WIFIBSS;
  *
  * Nothing hits that today because only slot 0 is ever marked and it is always
  * written first, so this is a latch on a trap rather than a fix for a live fault. */
+/* Slots owned by the ESP32-S3 BT controller shim.  It registers its handler
+ * through the same cooperative slot table the WiFi blob uses, and WiFi init
+ * runs espradio_isr_tables_init() whenever it starts after BLE; keeping these
+ * entries preserves the controller handler across that reset. */
+static uint32_t s_bt_isr_slots;
+
 void espradio_isr_tables_init(void) {
     for (int i = 0; i < 32; i++) {
+        if (s_bt_isr_slots & (1u << i)) {
+            continue;
+        }
         s_isr_fn[i] = NULL;
         s_isr_arg[i] = NULL;
+    }
+}
+
+void espradio_mark_bt_isr_slot(int32_t n) {
+    if (n >= 0 && n < 32) {
+        s_bt_isr_slots |= (1u << n);
+    }
+}
+
+void espradio_clear_bt_isr_slot(int32_t n) {
+    if (n >= 0 && n < 32) {
+        s_bt_isr_slots &= ~(1u << n);
     }
 }
 
@@ -111,6 +132,15 @@ static uint32_t s_wifi_isr_slots;
 void espradio_mark_wifi_isr_slot(int32_t n) {
     if (n >= 0 && n < 32) {
         s_wifi_isr_slots |= (1u << n);
+    }
+}
+
+/* Clear a slot bit.  Used by the ESP32-S3 BT controller shim: it has no
+ * hardware interrupt dispatch, so its handler runs from the same cooperative
+ * slot pump as the WiFi blob ISR, and interrupt_enable/disable toggle the bit. */
+void espradio_clear_wifi_isr_slot(int32_t n) {
+    if (n >= 0 && n < 32) {
+        s_wifi_isr_slots &= ~(1u << n);
     }
 }
 

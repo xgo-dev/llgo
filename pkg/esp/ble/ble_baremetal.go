@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3flash || esp32s31)
+//go:build llgo && baremetal && (esp32c3flash || esp32s31 || esp32s3)
 
 // Bare-metal build: llgo_ble_* C ABI resolved by either NimBLE (ESP32-C3)
 // or shared Bluedroid BTDM (ESP32-S31).

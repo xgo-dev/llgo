@@ -24,6 +24,7 @@ const (
 var (
 	schedStarted    bool
 	wifiInitDone    atomic.Uint32
+	btSchedEnabled  atomic.Uint32
 	schedInProgress atomic.Uint32
 	schedPasses     atomic.Uint32
 
@@ -99,7 +100,7 @@ func schedOnce() bool {
 	cIntsOff(1 << wifiCPUInterrupt)
 	cRestoreRomPtrs()
 
-	if wifiInitDone.Load() != 0 {
+	if wifiInitDone.Load() != 0 || btSchedEnabled.Load() != 0 {
 		cCallWiFiISR()
 	}
 
@@ -144,6 +145,19 @@ func pumpSched() {
 //export espradio_pump_sched_once
 func espradio_pump_sched_once() {
 	pumpSched()
+}
+
+// espradio_bt_sched_start starts the cooperative scheduler pump for a BLE-only
+// firmware.  The S3 BT controller has no hardware interrupt dispatch, so its
+// ISR handlers run from the same slot pump (espradio_call_wifi_isr) that the
+// scheduler ticker drives; without WiFi the ticker would never start.
+//
+//export espradio_bt_sched_start
+func espradio_bt_sched_start() {
+	if !schedStarted {
+		startSchedTicker()
+	}
+	btSchedEnabled.Store(1)
 }
 
 //export espradio_panic

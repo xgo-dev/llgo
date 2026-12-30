@@ -259,13 +259,19 @@ typedef struct {
  * No RMW anywhere: RV32IMC has no A extension, so fetch_add would drag in
  * libatomic. A dropped counter belongs to its ring's producer alone; the
  * consumer keeps a last-seen snapshot instead of clearing it. */
+#if defined(__riscv)
+#define BW_MEM_BARRIER() __asm__ volatile("fence rw, rw" ::: "memory")
+#else
+#define BW_MEM_BARRIER() __asm__ volatile("memw" ::: "memory")
+#endif
+
 static inline void bw_publish_u32(uint32_t *p, uint32_t val) {
-    __asm__ volatile("fence rw, rw" ::: "memory");
+    BW_MEM_BARRIER();
     *(volatile uint32_t *)p = val;
 }
 static inline uint32_t bw_acquire_u32(const uint32_t *p) {
     uint32_t v = *(const volatile uint32_t *)p;
-    __asm__ volatile("fence rw, rw" ::: "memory");
+    BW_MEM_BARRIER();
     return v;
 }
 #define BW_PUBLISH(v, val) bw_publish_u32(&(v), (val))

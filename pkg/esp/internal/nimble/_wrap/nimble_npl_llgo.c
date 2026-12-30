@@ -15,6 +15,7 @@
 extern uint32_t espradio_c3_int_disable(void);
 extern void espradio_c3_int_restore(uint32_t prev);
 extern bool espradio_in_hw_isr(void);
+extern bool espradio_is_from_isr(void);
 extern uint64_t espradio_time_us_now(void);
 extern void espradio_task_yield_go(void);
 extern void *llgo_current_task(void);
@@ -43,7 +44,7 @@ void ble_npl_hw_exit_critical(uint32_t ctx) {
 }
 
 bool ble_npl_hw_is_in_critical(void) {
-    return s_crit_nest > 0u || espradio_in_hw_isr();
+    return s_crit_nest > 0u || espradio_in_hw_isr() || espradio_is_from_isr();
 }
 
 /* ---- Time (100 Hz ticks -> 10 ms/tick) ---- */
