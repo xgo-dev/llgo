@@ -137,6 +137,9 @@ const (
 	// bmChipDuplexSlave: on the S3 the second master channel of a
 	// full-duplex pair becomes the hardware slave (i2s_common.c:197-204).
 	bmChipDuplexSlave = true
+
+	// bmPortCount: the chip has two I2S controllers.
+	bmPortCount = 2
 )
 
 // i2sReg is the register window the I2S chip helpers drive: the baremetal

@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32s31 || esp32s3)
+//go:build llgo && baremetal && (esp32c3 || esp32s31 || esp32s3)
 
 // The register-level I2S backend: no ESP-IDF, no FreeRTOS, no glue
 // template. It keeps the package's public API byte for byte (i2s.go) and
@@ -70,9 +70,6 @@ func (hwRegs) write(addr uintptr, v uint32)    { mmio.Write32(addr, v) }
 func (hwRegs) set(addr uintptr, mask uint32)   { mmio.Set32(addr, mask) }
 func (hwRegs) clear(addr uintptr, mask uint32) { mmio.Clear32(addr, mask) }
 
-// bmPortCount is the chip's I2S instance count (soc_caps.h: 2).
-const bmPortCount = 2
-
 // The DMA ring geometry: 4 descriptors of 960 words (3840 bytes) per
 // channel slot. The playback frame is one 60 ms 16 kHz stereo block = 3840
 // bytes, so a descriptor is exactly one frame: the ring queues 4 frames
@@ -124,14 +121,15 @@ func newChannel(handle *uintptr, tx int32, slave int32) int32 {
 	if handle == nil {
 		return erInvalidArg
 	}
-	// Slots interleave per port: [p0tx p0rx p1tx p1rx] (bmSlotCount = 2
-	// ports * 2 directions); the lowest free slot of the wanted direction
-	// wins, the I2S_NUM_AUTO pick.
-	slots := [2]int{0, 2}
-	if tx == 0 {
-		slots = [2]int{1, 3}
+	// Slots interleave per port: [p0tx p0rx p1tx p1rx] (bmSlotCount =
+	// bmPortCount * 2 directions); the lowest free slot of the wanted
+	// direction wins, the I2S_NUM_AUTO pick.
+	dir := 1
+	if tx != 0 {
+		dir = 0
 	}
-	for _, i := range slots {
+	for p := 0; p < bmPortCount; p++ {
+		i := 2*p + dir
 		if bmSlots[i].used {
 			continue
 		}

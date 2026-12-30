@@ -159,6 +159,9 @@ const (
 	// bmChipDuplexSlave: the S31 full-duplex master pair keeps both
 	// directions master.
 	bmChipDuplexSlave = false
+
+	// bmPortCount: the chip has two I2S controllers.
+	bmPortCount = 2
 )
 
 // i2sReg is the register window the I2S chip helpers drive: the baremetal
