@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/dag"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -65,7 +66,11 @@ func assertSymbolsAbsent(t *testing.T, syms []string, forbidden ...string) {
 
 func TestE2E_FuncValStaticInitDCEShardingAndClosureGC(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
+	spec, _ := requireNativeToolchain(t)
+	localBE, err := llvm.New(llvm.Config{CacheDir: sharedE2ECache(t)})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
 	modDir := t.TempDir()
 	outBin := filepath.Join(t.TempDir(), "funcval-dce-app")
 	if spec.IsWindows() {
@@ -107,7 +112,6 @@ var DeadUnusedLit = func(x int) int { return DeadSecretSentinelFunc(x) + 1 }
 	writeTestFile(t, modDir, "main.go", `package main
 
 import (
-	"fmt"
 	"runtime"
 	_ "unsafe"
 
@@ -178,7 +182,8 @@ func main() {
 		escapeZeroCaptureLit()
 	}
 	if gcTotalAllocs != before {
-		panic(fmt.Sprintf("zero-sized closures allocated %d", gcTotalAllocs-before))
+		println("zero-sized closures allocated", gcTotalAllocs-before)
+		panic("zero-sized closures allocated")
 	}
 	if escEmptyFn(5) != 16 || escEmptyIf.(func(int) int)(6) != 19 || escZeroLit() != 77 {
 		panic("zero-sized closure call")
@@ -200,14 +205,14 @@ func main() {
 	if escPtrClos(7) != 160 {
 		panic("closure GC 2")
 	}
-	fmt.Println("FUNCVAL-DCE-OK")
+	println("FUNCVAL-DCE-OK")
 }
 `)
 
 	drv, err := dag.NewDriver(dag.DriverConfig{
-		Backend:   be,
+		Backend:   localBE,
 		CacheDir:  sharedE2ECache(t),
-		ClangPath: be.ClangPath(),
+		ClangPath: localBE.ClangPath(),
 		ShardOptions: lir.ShardOptions{
 			TargetShardWeight: 20, SoloFuncWeight: 10000, MaxShards: 4, MinFuncsToShard: 4, FixedBuckets: 3,
 		},

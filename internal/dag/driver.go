@@ -350,6 +350,31 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
+	if earlyCRT, cerr := toLinkerCRTMode(cfg.CRTMode); cerr == nil && earlyCRT == linker.CRTNone {
+		var earlyFW, earlyLibs, earlyExtra []string
+		for _, pkgPath := range prepared.reachableOrder {
+			if node := prepared.nodeByPkg[pkgPath]; node != nil {
+				earlyFW = appendUniqueStrings(earlyFW, node.DarwinFramework...)
+			}
+			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.cgoMeta != nil {
+				earlyFW = appendUniqueStrings(earlyFW, l2.cgoMeta.darwinFrameworks...)
+				fw, _, ldLibs, ldExtra := splitCgoLDFlags(l2.cgoMeta.ldFlags)
+				earlyFW = appendUniqueStrings(earlyFW, fw...)
+				earlyLibs = appendUniqueStrings(earlyLibs, ldLibs...)
+				earlyExtra = appendUniqueStrings(earlyExtra, ldExtra...)
+			}
+		}
+		allEarlyFlags := make([]string, 0, len(prepared.ldSpec.DirectExtra)+len(earlyExtra)+len(prepared.ldSpec.ExtLDFlags))
+		allEarlyFlags = append(allEarlyFlags, prepared.ldSpec.DirectExtra...)
+		allEarlyFlags = append(allEarlyFlags, earlyExtra...)
+		allEarlyFlags = append(allEarlyFlags, prepared.ldSpec.ExtLDFlags...)
+		if detectCInterop(prepared, earlyFW, earlyLibs, allEarlyFlags) {
+			return nil, metrics, fmt.Errorf(
+				"dag: CRTNone cannot be combined with CGo or external C libraries/objects requiring libc (mode=%d); use CRTSystem or CRTHostOwned",
+				cfg.Mode,
+			)
+		}
+	}
 	disableShrinkWrap := shouldDisableShrinkWrap(prepared)
 	ltoEnabled = effectiveLTOForShrinkWrap(cfg, ltoEnabled, disableShrinkWrap)
 	baseCodegenCfg := mixCodegenFaultOpts(computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest), disableShrinkWrap, shouldEnableAsyncUnwind(prepared))

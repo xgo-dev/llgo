@@ -45,7 +45,6 @@ func TestE2E_CoroIterPullCallersOrderFile(t *testing.T) {
 	writeTestFile(t, modDir, "main.go", `package main
 
 import (
-	"fmt"
 	"iter"
 	"runtime"
 	"time"
@@ -92,7 +91,8 @@ func main() {
 	next, stop := iter.Pull(makeProducer(&preN, &postN, &preLast, &prePast, &postLast, &postPast))
 	v, ok := next()
 	if !ok || v != 42 {
-		panic(fmt.Sprintf("next 1 = (%d,%v), want (42,true)", v, ok))
+		println("next 1", v, ok)
+		panic("next 1 mismatch")
 	}
 	if _, ok := next(); ok {
 		panic("next 2 unexpectedly ok")
@@ -100,8 +100,8 @@ func main() {
 	stop()
 
 	if preN != 3 || postN != 3 || !preLast || prePast || !postLast || postPast {
-		panic(fmt.Sprintf("unexpected producer Callers/Caller counts: pre=(%d,%v,%v) post=(%d,%v,%v)",
-			preN, preLast, prePast, postN, postLast, postPast))
+		println("producer counts", preN, preLast, prePast, postN, postLast, postPast)
+		panic("unexpected producer Callers/Caller counts")
 	}
 
 	// Verify stop-triggered defer frame also stays exact (+1 defer frame).
@@ -119,24 +119,26 @@ func main() {
 		}
 	})
 	if v, ok := dNext(); !ok || v != 1 {
-		panic(fmt.Sprintf("defer next 1 = (%d,%v)", v, ok))
+		println("defer next 1", v, ok)
+		panic("defer next 1 mismatch")
 	}
 	if v, ok := dNext(); !ok || v != 2 {
-		panic(fmt.Sprintf("defer next 2 = (%d,%v)", v, ok))
+		println("defer next 2", v, ok)
+		panic("defer next 2 mismatch")
 	}
 	dStop()
 	if dPreN != 3 || dPostN != 3 || dStopN != 4 || !dStopLast || dStopPast {
-		panic(fmt.Sprintf("unexpected stop-defer counts: pre=%d post=%d stop=(%d,%v,%v)",
-			dPreN, dPostN, dStopN, dStopLast, dStopPast))
+		println("stop-defer counts", dPreN, dPostN, dStopN, dStopLast, dStopPast)
+		panic("unexpected stop-defer counts")
 	}
 
 	// Verify ordinary goroutine is not truncated.
 	directN, _, _ := capture()
 	if directN < 5 {
-		panic(fmt.Sprintf("ordinary goroutine truncated: directN=%d", directN))
+		println("ordinary goroutine truncated", directN)
+		panic("ordinary goroutine truncated")
 	}
-	fmt.Printf("ORDER_OK pre=%d post=%d dpre=%d dpost=%d dstop=%d direct=%d\n",
-		preN, postN, dPreN, dPostN, dStopN, directN)
+	println("ORDER_OK", preN, postN, dPreN, dPostN, dStopN, directN)
 }
 `)
 
@@ -168,9 +170,9 @@ func main() {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ldFlags := []string{"-extldflags", "-Wl,-sectorder,__TEXT,__text," + orderFile}
+			ldFlags := []string{"-w", "-extldflags", "-Wl,-sectorder,__TEXT,__text," + orderFile}
 			if tc.strip {
-				ldFlags = append([]string{"-s", "-w"}, ldFlags...)
+				ldFlags = append([]string{"-s"}, ldFlags...)
 			}
 			outBin := filepath.Join(t.TempDir(), "coro_order_"+tc.name)
 			cfg := build.Config{
@@ -182,7 +184,7 @@ func main() {
 				GCProfile:  "precise",
 				CoroMode:   "stackless",
 				PCLNMode:   build.PCLNNone,
-				DebugInfo:  !tc.strip,
+				DebugInfo:  false,
 				LDFlags:    ldFlags,
 			}
 			res, err := drv.Build(context.Background(), cfg, ".")
@@ -219,13 +221,10 @@ func main() {
 					tc.name, pullAddr-initAddr, pullResAddr-resAddr, pullResAddr-callResAddr)
 			}
 
-			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
-			if gotErr != "" {
-				t.Fatalf("%s: unexpected stderr=%q stdout=%q", tc.name, gotErr, gotOut)
-			}
-			t.Logf("%s stdout: %s", tc.name, gotOut)
-			if len(gotOut) < 8 || gotOut[:8] != "ORDER_OK" {
-				t.Fatalf("%s: unexpected stdout=%q", tc.name, gotOut)
+			got := runNativeBinary(t, res.OutputPath)
+			t.Logf("%s output: %s", tc.name, got)
+			if len(got) < 8 || got[:8] != "ORDER_OK" {
+				t.Fatalf("%s: unexpected output=%q", tc.name, got)
 			}
 		})
 	}

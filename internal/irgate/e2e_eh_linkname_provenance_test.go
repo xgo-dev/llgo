@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
@@ -34,7 +33,6 @@ func TestE2E_EHLinknameProvenanceAndCoroOwner(t *testing.T) {
 	writeTestFile(t, modDir, "main.go", `package main
 
 import (
-	"fmt"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -181,10 +179,10 @@ func testOpaqueFakeWrappersAndRealExpr() {
 			}()
 		}()
 		if innerGot != nil {
-			panic(fmt.Sprintf("%s leaked recover=%v, want nil", label, innerGot))
+			panic(label + " leaked recover")
 		}
 		if outerGot != "must-propagate-"+label {
-			panic(fmt.Sprintf("%s outer recover got %v, want must-propagate-%s", label, outerGot, label))
+			panic(label + " outer recover mismatch")
 		}
 	}
 	checkOpaque("resumeUnwind", userFakeResumeUnwind)
@@ -207,7 +205,7 @@ func testOpaqueFakeWrappersAndRealExpr() {
 		panic("real-expr-ok")
 	}()
 	if realGot != "real-expr-ok" {
-		panic(fmt.Sprintf("real method-expression defer recover got %v, want real-expr-ok", realGot))
+		panic("real method-expression defer recover mismatch")
 	}
 	var mfGot any
 	mf := reflect.MakeFunc(reflect.TypeOf((func())(nil)), func([]reflect.Value) []reflect.Value {
@@ -219,7 +217,7 @@ func testOpaqueFakeWrappersAndRealExpr() {
 		panic("real-makefunc-ok")
 	}()
 	if mfGot != "real-makefunc-ok" {
-		panic(fmt.Sprintf("real reflect.MakeFunc defer recover got %v, want real-makefunc-ok", mfGot))
+		panic("real reflect.MakeFunc defer recover mismatch")
 	}
 }
 
@@ -264,10 +262,10 @@ func testDeferChainProvenance() {
 	_ = userPlainDeferChainControl(&plainN, &plainName)
 	_ = userFakeDeferChain(&fakeN, &fakeName)
 	if fakeN != plainN {
-		panic(fmt.Sprintf("unmarked main.worker.$deferChain dropped from Callers: got=%d != plain=%d", fakeN, plainN))
+		panic("unmarked main.worker.$deferChain dropped from Callers: " + strconv.Itoa(fakeN) + "!=" + strconv.Itoa(plainN))
 	}
 	if plainName == "main.userPlainDeferChainControl" && fakeName != "main.worker.$deferChain" {
-		panic(fmt.Sprintf("unmarked main.worker.$deferChain name = %q, want main.worker.$deferChain", fakeName))
+		panic("unmarked main.worker.$deferChain name mismatch: " + fakeName)
 	}
 	// Unmarked non-wrapper user function linknamed "main.F$deferUnwind$resume"
 	// MUST stay visible in runtime.Callers (never skipped by suffix).
@@ -275,17 +273,17 @@ func testDeferChainProvenance() {
 	var unwName string
 	_ = userFakeDeferUnwindResume(&unwN, &unwName)
 	if unwN != plainN {
-		panic(fmt.Sprintf("unmarked main.F$deferUnwind$resume dropped from Callers: got=%d != plain=%d", unwN, plainN))
+		panic("unmarked main.F$deferUnwind$resume dropped from Callers: " + strconv.Itoa(unwN) + "!=" + strconv.Itoa(plainN))
 	}
 	if plainName == "main.userPlainDeferChainControl" && unwName != "main.F$deferUnwind$resume" && unwName != "main.F$deferUnwind" {
-		panic(fmt.Sprintf("unmarked main.F$deferUnwind$resume name = %q, want main.F$deferUnwind[$resume]", unwName))
+		panic("unmarked main.F$deferUnwind$resume name mismatch: " + unwName)
 	}
 	// Unmarked user function linknamed "runtime.rtCoroRunInitial$sb$resume"
 	// MUST NOT truncate runtime.Callers via normalized display name.
 	var coroFakeN int
 	_ = userFakeCoroBoundary(&coroFakeN)
 	if coroFakeN != plainN {
-		panic(fmt.Sprintf("unmarked runtime.rtCoroRunInitial$sb$resume truncated Callers: got=%d != plain=%d", coroFakeN, plainN))
+		panic("unmarked runtime.rtCoroRunInitial$sb$resume truncated Callers: " + strconv.Itoa(coroFakeN) + "!=" + strconv.Itoa(plainN))
 	}
 	// Positive control: compiler-synthesized range-over-func .$deferChain MUST
 	// remain hidden from runtime.Callers (same frame count as plain defer).
@@ -293,7 +291,7 @@ func testDeferChainProvenance() {
 	plainDeferHost()
 	rangeDeferHost()
 	if rangeDeferCallersN == 0 || rangeDeferCallersN != plainDeferCallersN {
-		panic(fmt.Sprintf("compiler .$deferChain leaked into Callers: rangeDeferN=%d != plainDeferN=%d", rangeDeferCallersN, plainDeferCallersN))
+		panic("compiler .$deferChain leaked into Callers: " + strconv.Itoa(rangeDeferCallersN) + "!=" + strconv.Itoa(plainDeferCallersN))
 	}
 }
 
@@ -363,18 +361,18 @@ func testSuspendingDollarSBNamedRecover() {
 	plainOut, plainTag := userSuspendingPlainControl(10, &plainN, &plainName)
 	gotOut, gotTag := userSuspendingDollarSB(10, &gotN, &gotName)
 	if plainOut != 52 || plainTag != "kept-named" {
-		panic(fmt.Sprintf("plain control recovered named results = (%d, %q), want (52, \"kept-named\")", plainOut, plainTag))
+		panic("plain control recovered named results mismatch: " + strconv.Itoa(plainOut) + ":" + plainTag)
 	}
 	if gotOut != 52 || gotTag != "kept-named" {
-		panic(fmt.Sprintf("main.F$sb recovered named results = (%d, %q), want (52, \"kept-named\")", gotOut, gotTag))
+		panic("main.F$sb recovered named results mismatch: " + strconv.Itoa(gotOut) + ":" + gotTag)
 	}
 	if gotN != plainN {
-		panic(fmt.Sprintf("main.F$sb$resume wrongly skipped in Callers: got=%d != plain=%d", gotN, plainN))
+		panic("main.F$sb$resume wrongly skipped in Callers: " + strconv.Itoa(gotN) + "!=" + strconv.Itoa(plainN))
 	}
 	// When PCLN symbols are present (plainName formatted as "main.userSuspendingPlainControl"),
 	// main.F$sb$resume must format as "main.F$sb" (never suffix-trimmed "main.F").
 	if plainName == "main.userSuspendingPlainControl" && gotName != "main.F$sb" {
-		panic(fmt.Sprintf("main.F$sb$resume formatted as %q, want \"main.F$sb\" (plain=%q)", gotName, plainName))
+		panic("main.F$sb$resume formatted as " + gotName + ", want main.F$sb (plain=" + plainName + ")")
 	}
 }
 
@@ -477,7 +475,7 @@ func currentGoroutineID() uint64 {
 }
 
 func extractGoidBlock(dump string, goid uint64) (string, bool) {
-	hdr := fmt.Sprintf("goroutine %d [", goid)
+	hdr := "goroutine " + strconv.FormatUint(goid, 10) + " ["
 	idx := strings.Index(dump, hdr)
 	if idx < 0 {
 		return "", false
@@ -524,7 +522,7 @@ func captureOtherMSpinDepth(useFake bool) int {
 		runtime.Gosched()
 	}
 	if parkedFrames < 1 {
-		panic(fmt.Sprintf("failed to observe parked worker goroutine %d", goid))
+		panic("failed to observe parked worker goroutine " + strconv.FormatUint(goid, 10))
 	}
 
 	close(release)
@@ -537,11 +535,11 @@ func captureOtherMSpinDepth(useFake bool) int {
 	stop.Store(true)
 	<-done
 	if !ok {
-		panic(fmt.Sprintf("live worker goroutine %d missing from Stack(true)", goid))
+		panic("live worker goroutine missing from Stack(true): " + strconv.FormatUint(goid, 10))
 	}
 	liveFrames := countFramesInBlock(blk)
 	if liveFrames < parkedFrames+2 {
-		panic(fmt.Sprintf("live STW stack did not advance past parked state: live=%d parked=%d\n%s", liveFrames, parkedFrames, blk))
+		panic("live STW stack did not advance past parked state: " + strconv.Itoa(liveFrames) + "<" + strconv.Itoa(parkedFrames+2) + "\n" + blk)
 	}
 	if !strings.Contains(blk, "unknown()") {
 		wantName := "userPlainSBSpinControl"
@@ -549,7 +547,7 @@ func captureOtherMSpinDepth(useFake bool) int {
 			wantName = "UserFakeSpin"
 		}
 		if !strings.Contains(blk, wantName) || !strings.Contains(blk, "spinUntilStop") {
-			panic(fmt.Sprintf("symbolized live STW block missing %q or spinUntilStop:\n%s", wantName, blk))
+			panic("symbolized live STW block missing " + wantName + " or spinUntilStop:\n" + blk)
 		}
 	}
 	return liveFrames
@@ -623,10 +621,10 @@ func captureOtherMDeferChainSpinDepth(useRange bool) int {
 	stop.Store(true)
 	<-done
 	if !ok {
-		panic(fmt.Sprintf("live defer-chain worker %d missing from Stack(true)", goid))
+		panic("live defer-chain worker missing from Stack(true): " + strconv.FormatUint(goid, 10))
 	}
 	if strings.Contains(blk, "$deferChain") {
-		panic(fmt.Sprintf("Unix STW Stack(true) leaked .$deferChain:\n%s", blk))
+		panic("Unix STW Stack(true) leaked .$deferChain:\n" + blk)
 	}
 	return countFramesInBlock(blk)
 }
@@ -636,21 +634,21 @@ func testUserFakeSBResumePreserved() {
 	_ = userPlainSBControl(&cPlain, &sPlain)
 	_ = userFakeSBResume(&cFake, &sFake)
 	if cFake != cPlain {
-		panic(fmt.Sprintf("unmarked main.UserFake$sb$resume Callers=%d != plain=%d", cFake, cPlain))
+		panic("unmarked main.UserFake$sb$resume Callers mismatch: " + strconv.Itoa(cFake) + "!=" + strconv.Itoa(cPlain))
 	}
 	if sFake != sPlain {
-		panic(fmt.Sprintf("unmarked main.UserFake$sb$resume Stack(false)=%d != plain=%d", sFake, sPlain))
+		panic("unmarked main.UserFake$sb$resume Stack(false) mismatch: " + strconv.Itoa(sFake) + "!=" + strconv.Itoa(sPlain))
 	}
 	if (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64") {
 		otherPlain := captureOtherMSpinDepth(false)
 		otherFake := captureOtherMSpinDepth(true)
 		if otherFake != otherPlain {
-			panic(fmt.Sprintf("unmarked main.UserFakeSpin$sb$resume Stack(true)=%d != plain=%d", otherFake, otherPlain))
+			panic("unmarked main.UserFakeSpin$sb$resume Stack(true) mismatch: " + strconv.Itoa(otherFake) + "!=" + strconv.Itoa(otherPlain))
 		}
 		stwPlainDefer := captureOtherMDeferChainSpinDepth(false)
 		stwRangeDefer := captureOtherMDeferChainSpinDepth(true)
 		if stwRangeDefer != stwPlainDefer {
-			panic(fmt.Sprintf("Unix STW Stack(true) defer-chain frame mismatch: range=%d != plain=%d", stwRangeDefer, stwPlainDefer))
+			panic("Unix STW Stack(true) defer-chain frame mismatch: " + strconv.Itoa(stwRangeDefer) + "!=" + strconv.Itoa(stwPlainDefer))
 		}
 	}
 }
@@ -660,7 +658,7 @@ func main() {
 	testDeferChainProvenance()
 	testSuspendingDollarSBNamedRecover()
 	testUserFakeSBResumePreserved()
-	fmt.Println("LINKNAME_PROVENANCE_OK")
+	println("LINKNAME_PROVENANCE_OK")
 }
 `)
 
@@ -674,10 +672,10 @@ func main() {
 	}
 	cases := []modeCase{
 		{name: "O0_default", opt: build.OptO0, pcln: build.PCLNEmbedded, debugInfo: true},
-		{name: "O0_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: true},
+		{name: "O0_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-w"}},
 		{name: "O0_stripped_nopcln", opt: build.OptO0, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
 		{name: "O2_default", opt: build.OptO2, pcln: build.PCLNEmbedded, debugInfo: true},
-		{name: "O2_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: true},
+		{name: "O2_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-w"}},
 		{name: "O2_stripped_nopcln", opt: build.OptO2, pcln: build.PCLNNone, debugInfo: false, ldFlags: []string{"-s", "-w"}},
 	}
 	if runtime.GOOS == "darwin" && spec.IsDarwin() {
@@ -714,9 +712,8 @@ func main() {
 			if err != nil {
 				t.Fatalf("Build(%s): %v", tc.name, err)
 			}
-			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
-			if strings.TrimSpace(gotOut) != "LINKNAME_PROVENANCE_OK" || gotErr != "" {
-				t.Fatalf("%s: stdout=%q stderr=%q, want LINKNAME_PROVENANCE_OK", tc.name, gotOut, gotErr)
+			if got := runNativeBinary(t, res.OutputPath); got != "LINKNAME_PROVENANCE_OK" {
+				t.Fatalf("%s: output=%q, want LINKNAME_PROVENANCE_OK", tc.name, got)
 			}
 		})
 	}

@@ -177,17 +177,30 @@ expected_needs = set(jobs.keys()) - {"ci-gate"}
 assert gate_needs == expected_needs, f"ci-gate needs={sorted(gate_needs)} want={sorted(expected_needs)}"
 print(f"PASS [ci-gate]: needs={sorted(gate_needs)}")
 
-macos_jobs = [k for k, v in jobs.items() if "macos" in str(v.get("runs-on", "")).lower()]
-assert macos_jobs == ["macos"], f"ci.yml must use exactly one macos job to avoid runner queue starvation, got {macos_jobs}"
-mj_if = str(jobs.get("macos", {}).get("if", ""))
-assert mj_if == "needs.prepare.outputs.run_code_ci == 'true'", (
-    f"macos.if must run by default on all code PRs and pushes without skipping Draft PRs: {mj_if!r}"
+macos_jobs = sorted(k for k, v in jobs.items() if "macos" in str(v.get("runs-on", "")).lower())
+assert macos_jobs == ["macos", "macos-gate"], f"ci.yml must split macOS into parallel macos + macos-gate jobs, got {macos_jobs}"
+for mj in macos_jobs:
+    mj_if = str(jobs.get(mj, {}).get("if", ""))
+    assert mj_if == "needs.prepare.outputs.run_code_ci == 'true'", (
+        f"{mj}.if must run by default on all code PRs and pushes without skipping Draft PRs: {mj_if!r}"
+    )
+    assert "draft" not in mj_if.lower(), f"{mj}.if must not skip Draft PRs: {mj_if!r}"
+macos_run = "\n".join(str(s.get("run", "")) for s in jobs["macos"]["steps"])
+macos_gate_run = "\n".join(str(s.get("run", "")) for s in jobs["macos-gate"]["steps"])
+assert "ci_curated_gate.sh" not in macos_run, "macos package job must not also run curated gate (handled in parallel by macos-gate)"
+assert "ci_curated_gate.sh" in macos_gate_run and "--mode unix" in macos_gate_run, (
+    "macos-gate job must execute chore/ci_curated_gate.sh --mode unix"
 )
-assert "draft" not in mj_if.lower(), f"macos.if must not skip Draft PRs: {mj_if!r}"
-assert int(jobs.get("macos", {}).get("timeout-minutes", 0)) >= 45, (
-    f"macos timeout-minutes must be >= 45 for combined packages + curated gate, got {jobs.get('macos', {}).get('timeout-minutes')!r}"
+assert "llgo-macos-ok" in macos_gate_run, "macos-gate job must execute native macOS smoke build/run"
+print(f"PASS [macos split]: parallel macos (timeout={jobs['macos']['timeout-minutes']}m) + macos-gate (timeout={jobs['macos-gate']['timeout-minutes']}m)")
+
+assert "linux-e2e" in jobs, "ci.yml must run TestE2E_* in parallel linux-e2e job to keep wall-clock <= 14m and e2b RSS bounded"
+linux_e2e_run = "\n".join(str(s.get("run", "")) for s in jobs["linux-e2e"]["steps"])
+assert "-run '^TestE2E_'" in linux_e2e_run and "-p 2 -parallel 4" in linux_e2e_run, (
+    "linux-e2e must run -run '^TestE2E_' with bounded -p 2 -parallel 4 concurrency"
 )
-print(f"PASS [macos.if]: {mj_if} (single macOS job, timeout={jobs['macos']['timeout-minutes']}m)")
+assert jobs["linux-e2e"].get("if") == "needs.prepare.outputs.run_code_ci == 'true'"
+print(f"PASS [linux-e2e split]: parallel bounded-RSS E2E job (timeout={jobs['linux-e2e']['timeout-minutes']}m)")
 
 assert "formal-models" not in jobs, "formal-models job must be folded into linux (no duplicate runner)"
 linux_run = "\n".join(str(s.get("run", "")) for s in jobs["linux"]["steps"])
@@ -218,13 +231,13 @@ with tempfile.TemporaryDirectory() as td:
     empty_log = os.path.join(td, "empty.json")
     open(empty_log, "w", encoding="utf-8").close()
 
-    def run_audit(events, rcs=("0", "0", "0")):
+    def run_audit(events, rcs=("0", "0")):
         log_path = os.path.join(td, "run.json")
         with open(log_path, "w", encoding="utf-8") as fh:
             for ev in events:
                 fh.write(ev + "\n")
         return subprocess.run(
-            [sys.executable, "-c", audit_py, exp_path, *rcs, log_path, empty_log, empty_log],
+            [sys.executable, "-c", audit_py, exp_path, *rcs, log_path, empty_log],
             capture_output=True, text=True,
         )
 
@@ -259,7 +272,7 @@ with tempfile.TemporaryDirectory() as td:
         _json.dumps({"Action": "output", "Package": "example.com/p1", "Test": "TestOther", "Output": "boom-detail\n"}),
         _json.dumps({"Action": "fail", "Package": "example.com/p1", "Test": "TestOther"}),
         _json.dumps({"Action": "fail", "Package": "example.com/p1", "Elapsed": 0.1}),
-    ], rcs=("1", "0", "0"))
+    ], rcs=("1", "0"))
     assert p_fail.returncode != 0 and "boom-detail" in p_fail.stderr, (
         f"formal audit must preserve failing test output: rc={p_fail.returncode} err={p_fail.stderr}"
     )
@@ -273,80 +286,104 @@ gate_cases = [
     ("draft_pr_macos_skipped_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "success",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
+    }),
+    ("draft_pr_macos_gate_skipped_fail", 1, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "skipped",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("draft_pr_all_success_pass", 0, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("draft_pr_macos_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "failure",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "failure", "MACOS_GATE_RESULT": "success",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
+    }),
+    ("draft_pr_macos_gate_failure_fail", 1, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "failure",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("draft_pr_linux_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "failure", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success",
+        "LINUX_RESULT": "failure", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
+    }),
+    ("draft_pr_linux_e2e_failure_fail", 1, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "failure", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("draft_pr_windows_gate_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "failure",
         "LEAN4_RESULT": "success",
     }),
     ("ready_pr_macos_skipped_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("ready_pr_all_success_pass", 0, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("push_dev_macos_skipped_fail", 1, {
         "EVENT_NAME": "push", "PR_DRAFT": "",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("push_dev_all_success_pass", 0, {
         "EVENT_NAME": "push", "PR_DRAFT": "",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("doc_only_pr_all_skipped_pass", 0, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "false",
-        "LINUX_RESULT": "skipped", "LINUX_GATE_RESULT": "skipped",
-        "MACOS_RESULT": "skipped",
+        "LINUX_RESULT": "skipped", "LINUX_E2E_RESULT": "skipped", "LINUX_GATE_RESULT": "skipped",
+        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "skipped",
         "WINDOWS_RESULT": "skipped", "WINDOWS_GATE_RESULT": "skipped",
         "LEAN4_RESULT": "skipped",
     }),
@@ -359,7 +396,7 @@ for name, want_rc, env_overrides in gate_cases:
     print(f"PASS [ci-gate {name}]: rc={proc.returncode}")
 
 # Verify macOS, Windows, and Linux all discover packages cleanly via go list ./... (no hardcoded package exclusions).
-for jname in ("linux", "macos", "windows"):
+for jname in ("linux", "linux-e2e", "macos", "windows"):
     jrun = "\n".join(str(s.get("run", "")) for s in jobs[jname]["steps"])
     assert "<(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')" in jrun, (
         f"{jname} job must discover packages via go list ./... excluding only dev/"
@@ -722,10 +759,26 @@ assert "--prerelease" not in cmds[1]
 assert outs.get("created") == "true"
 print("PASS [release.yml publish unit tests]: existing-release clobber upload, new prerelease create, and new stable create verified")
 
-# 9) Verify PR/push cache parity in ci.yml (no pre-run push wipe; post-run ci_prune_cache.sh).
+# 9) Verify PR/push cache parity in ci.yml (no pre-run push wipe; unique scopes; post-run ci_prune_cache.sh).
 ci_raw = open(os.path.join(root, ".github/workflows/ci.yml"), encoding="utf-8").read()
 assert "mindepth 1 -delete" not in ci_raw, "ci.yml must not wipe LLGO_CACHE before push runs (breaks PR/push parity)"
 assert "ci_prune_cache.sh" in ci_raw, "ci.yml must prune stale push cache via chore/ci_prune_cache.sh after runs"
+cache_scopes = []
+want_cache_jobs = {"linux", "linux-e2e", "linux-gate", "macos", "macos-gate", "windows", "windows-gate"}
+seen_cache_jobs = set()
+for jname, jcfg in jobs.items():
+    jrun = "\n".join(str(s.get("run", "")) for s in (jcfg.get("steps") or []))
+    for st in jcfg.get("steps") or []:
+        if st.get("uses") == "./.github/actions/setup-llgo-cache":
+            seen_cache_jobs.add(jname)
+            w = st.get("with") or {}
+            cache_scopes.append(w.get("scope"))
+            assert w.get("mode") == "${{ github.event_name == 'pull_request' && 'restore' || 'both' }}", (
+                f"{jname} setup-llgo-cache mode must preserve PR/push parity, got {w.get('mode')!r}"
+            )
+            assert "ci_prune_cache.sh" in jrun, f"{jname} must prune stale push cache via ci_prune_cache.sh"
+assert seen_cache_jobs == want_cache_jobs, f"cache jobs={sorted(seen_cache_jobs)} want={sorted(want_cache_jobs)}"
+assert len(cache_scopes) == len(set(cache_scopes)), f"duplicate setup-llgo-cache scopes in ci.yml: {cache_scopes}"
 with tempfile.TemporaryDirectory() as td:
     cdir = os.path.join(td, "cache")
     os.makedirs(os.path.join(cdir, "olddir"), exist_ok=True)

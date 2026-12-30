@@ -70,7 +70,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -120,15 +120,14 @@ jobs:
             exit 1
           fi
 
-          # Discover all TestFormal* (zero-skip audit) and TestE2E_* packages dynamically.
-          python3 - "$TMP_DIR/expected_formal.txt" "$TMP_DIR/e2e_pkgs.txt" "${PKGS[@]}" <<'PYEOF'
+          # Discover all TestFormal* (zero-skip audit) functions dynamically.
+          python3 - "$TMP_DIR/expected_formal.txt" "${PKGS[@]}" <<'PYEOF'
           import json, os, re, subprocess, sys
-          formal_out, e2e_out, pkgs = sys.argv[1], sys.argv[2], sys.argv[3:]
+          formal_out, pkgs = sys.argv[1], sys.argv[2:]
           raw = subprocess.check_output(["go", "list", "-json", *pkgs], text=True)
           dec = json.JSONDecoder()
           formal_re = re.compile(r"^func (TestFormal\w+)\(", re.M)
-          e2e_re = re.compile(r"^func TestE2E_\w+\(", re.M)
-          formal_list, e2e_pkgs = [], []
+          formal_list = []
           i = 0
           while i < len(raw):
               while i < len(raw) and raw[i].isspace():
@@ -137,61 +136,61 @@ jobs:
                   break
               pkg, i = dec.raw_decode(raw, i)
               imp = pkg["ImportPath"]
-              has_e2e = False
               for fn in (pkg.get("TestGoFiles") or []) + (pkg.get("XTestGoFiles") or []):
                   with open(os.path.join(pkg["Dir"], fn), encoding="utf-8") as fh:
                       src = fh.read()
                   for name in formal_re.findall(src):
                       formal_list.append(f"{imp}\t{name}")
-                  if e2e_re.search(src):
-                      has_e2e = True
-              if has_e2e and imp != "github.com/xgo-dev/llgo/internal/runtime/overlay":
-                  e2e_pkgs.append(imp)
           with open(formal_out, "w", encoding="utf-8") as fh:
               fh.write("\n".join(sorted(set(formal_list))) + "\n")
-          with open(e2e_out, "w", encoding="utf-8") as fh:
-              fh.write("\n".join(sorted(set(e2e_pkgs))) + "\n")
           PYEOF
 
+          # Order heaviest non-E2E packages first (LPT) so Pass 1 has minimal tail latency.
           RACE_PKGS=()
           while IFS= read -r line; do
             [[ -n "$line" ]] && RACE_PKGS+=("$line")
-          done < <(printf '%s\n' "${PKGS[@]}" | grep -v '^github\.com/xgo-dev/llgo/internal/runtime/overlay$')
-
-          E2E_PKGS=()
-          while IFS= read -r line; do
-            [[ -n "$line" ]] && E2E_PKGS+=("$line")
-          done < "$TMP_DIR/e2e_pkgs.txt"
+          done < <(python3 - "${PKGS[@]}" <<'PYEOF'
+          import sys
+          pkgs = [p for p in sys.argv[1:] if p != "github.com/xgo-dev/llgo/internal/runtime/overlay"]
+          priority = [
+              "github.com/xgo-dev/llgo/internal/irgate",
+              "github.com/xgo-dev/llgo/internal/coro",
+              "github.com/xgo-dev/llgo/internal/runtime/gc",
+              "github.com/xgo-dev/llgo/internal/dag",
+              "github.com/xgo-dev/llgo/internal/lower",
+              "github.com/xgo-dev/llgo/internal/ipa",
+          ]
+          rank = {p: i for i, p in enumerate(priority)}
+          for p in sorted(pkgs, key=lambda x: (rank.get(x, len(priority)), x)):
+              print(p)
+          PYEOF
+          )
 
           # Pass 1: -race across all packages (excluding overlay IR audits and TestE2E_*).
           RC_RACE=0
           go test -json -race -buildvcs=false -count=1 -timeout 20m -skip '^TestE2E_' "${RACE_PKGS[@]}" \
             > "$TMP_DIR/race.json" 2>&1 || RC_RACE=$?
 
-          # Pass 2: run overlay IR audits first, then bounded-parallel full-compiler
-          # TestE2E_* without -race so cold-cache builds do not OOM self-hosted sandboxes.
+          # Pass 2: overlay IR audits without -race (TestE2E_* runs in parallel job linux-e2e
+          # so peak RSS per self-hosted sandbox stays safely bounded).
           PASS2_PAR=4
           if command -v nproc >/dev/null 2>&1 && [[ "$(nproc)" -ge 8 ]]; then
             PASS2_PAR=8
           fi
           RC_OVERLAY=0
-          RC_E2E=0
           go test -json -buildvcs=false -count=1 -parallel "$PASS2_PAR" -timeout 20m ./internal/runtime/overlay \
             > "$TMP_DIR/overlay.json" 2>&1 || RC_OVERLAY=$?
-          if [[ "${#E2E_PKGS[@]}" -gt 0 ]]; then
-            go test -json -buildvcs=false -count=1 -p 2 -parallel 4 -timeout 20m -run '^TestE2E_' "${E2E_PKGS[@]}" \
-              > "$TMP_DIR/e2e.json" 2>&1 || RC_E2E=$?
-          else
-            : > "$TMP_DIR/e2e.json"
-          fi
 
           # Print package summaries + failure diagnostics and enforce zero-skip formal verification.
-          python3 - "$TMP_DIR/expected_formal.txt" "$RC_RACE" "$RC_OVERLAY" "$RC_E2E" \
-            "$TMP_DIR/race.json" "$TMP_DIR/overlay.json" "$TMP_DIR/e2e.json" <<'PYEOF'
+          python3 - "$TMP_DIR/expected_formal.txt" "$RC_RACE" "$RC_OVERLAY" \
+            "$TMP_DIR/race.json" "$TMP_DIR/overlay.json" <<'PYEOF'
           import json, sys
           expected_path = sys.argv[1]
-          rcs = [int(x) for x in sys.argv[2:5]]
-          log_paths = sys.argv[5:]
+          rest = sys.argv[2:]
+          assert len(rest) >= 2 and len(rest) % 2 == 0, f"expected paired rcs and log paths, got {len(rest)}"
+          half = len(rest) // 2
+          rcs = [int(x) for x in rest[:half]]
+          log_paths = rest[half:]
 
           expected_formal = set()
           with open(expected_path, encoding="utf-8") as fh:
@@ -308,6 +307,146 @@ jobs:
             bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
           fi
 
+  linux-e2e:
+    name: Packages E2E (Linux)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang 23 and LLD 23
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: pr-linux-e2e
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
+
+      - name: Run full-compiler E2E package tests (bounded RSS)
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
+
+          PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && PKGS+=("$line")
+          done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+
+          # Dynamically discover all packages with TestE2E_* functions and schedule heaviest first (LPT).
+          E2E_PKGS=()
+          while IFS= read -r line; do
+            [[ -n "$line" ]] && E2E_PKGS+=("$line")
+          done < <(python3 - "${PKGS[@]}" <<'PYEOF'
+          import json, os, re, subprocess, sys
+          pkgs = sys.argv[1:]
+          raw = subprocess.check_output(["go", "list", "-json", *pkgs], text=True)
+          dec = json.JSONDecoder()
+          e2e_re = re.compile(r"^func TestE2E_\w+\(", re.M)
+          found = []
+          i = 0
+          while i < len(raw):
+              while i < len(raw) and raw[i].isspace():
+                  i += 1
+              if i >= len(raw):
+                  break
+              pkg, i = dec.raw_decode(raw, i)
+              imp = pkg["ImportPath"]
+              if imp == "github.com/xgo-dev/llgo/internal/runtime/overlay":
+                  continue
+              for fn in (pkg.get("TestGoFiles") or []) + (pkg.get("XTestGoFiles") or []):
+                  with open(os.path.join(pkg["Dir"], fn), encoding="utf-8") as fh:
+                      if e2e_re.search(fh.read()):
+                          found.append(imp)
+                          break
+          priority = [
+              "github.com/xgo-dev/llgo/internal/irgate",
+              "github.com/xgo-dev/llgo/cmd/llgo",
+              "github.com/xgo-dev/llgo/internal/dag",
+              "github.com/xgo-dev/llgo/internal/llvmfmv",
+          ]
+          rank = {p: idx for idx, p in enumerate(priority)}
+          for p in sorted(set(found), key=lambda x: (rank.get(x, len(priority)), x)):
+              print(p)
+          PYEOF
+          )
+
+          if [[ "${#E2E_PKGS[@]}" -eq 0 ]]; then
+            echo "FAIL: discovered zero TestE2E_* packages" >&2
+            exit 1
+          fi
+
+          RC_E2E=0
+          go test -json -buildvcs=false -count=1 -p 2 -parallel 4 -timeout 20m -run '^TestE2E_' "${E2E_PKGS[@]}" \
+            > "$TMP_DIR/e2e.json" 2>&1 || RC_E2E=$?
+
+          python3 - "$RC_E2E" "$TMP_DIR/e2e.json" <<'PYEOF'
+          import json, sys
+          rc = int(sys.argv[1])
+          log_path = sys.argv[2]
+          any_fail = rc != 0
+          test_out, pkg_out, build_out = {}, {}, {}
+          with open(log_path, encoding="utf-8", errors="replace") as fh:
+              for raw in fh:
+                  s = raw.strip()
+                  if not s:
+                      continue
+                  try:
+                      ev = json.loads(s)
+                  except json.JSONDecodeError:
+                      sys.stderr.write(raw)
+                      continue
+                  act = ev.get("Action", "")
+                  pkg = ev.get("Package", "")
+                  test = ev.get("Test", "")
+                  out = ev.get("Output", "")
+                  if act == "build-output":
+                      ip = ev.get("ImportPath", "")
+                      build_out.setdefault(ip, []).append(out)
+                  elif act == "build-fail":
+                      ip = ev.get("ImportPath", "")
+                      any_fail = True
+                      sys.stderr.write(f"FAIL [build] {ip}\n")
+                      sys.stderr.writelines(build_out.get(ip, []))
+                  elif act == "output":
+                      if test:
+                          test_out.setdefault((pkg, test), []).append(out)
+                      elif pkg:
+                          pkg_out.setdefault(pkg, []).append(out)
+                  elif act == "pass" and not test and pkg:
+                      print(f"ok  \t{pkg}\t{ev.get('Elapsed', 0.0):.3f}s")
+                  elif act == "fail":
+                      any_fail = True
+                      if test:
+                          sys.stderr.writelines(test_out.get((pkg, test), []))
+                      elif pkg:
+                          print(f"FAIL\t{pkg}\t{ev.get('Elapsed', 0.0):.3f}s")
+                          sys.stderr.writelines(pkg_out.get(pkg, []))
+          if any_fail:
+              sys.exit(1)
+          PYEOF
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
+
   linux-gate:
     name: Curated Gate (Linux)
     needs: prepare
@@ -379,7 +518,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.run_code_ci == 'true'
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -397,7 +536,7 @@ jobs:
           clang-version: ${{ steps.clang.outputs.clang-version }}
           mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
-      - name: Run macOS package tests, native smoke build, and curated gate
+      - name: Run macOS package tests
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -417,9 +556,75 @@ jobs:
             [[ -n "$line" ]] && PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
 
+          # Schedule heaviest packages first (LPT) so overlay, irgate, cmd/llgo, and dag
+          # start immediately while smaller packages pack into remaining CPU slots.
+          ORDERED_PKGS=()
+          while IFS= read -r line; do
+            [[ -n "$line" ]] && ORDERED_PKGS+=("$line")
+          done < <(python3 - "${PKGS[@]}" <<'PYEOF'
+          import sys
+          priority = [
+              "github.com/xgo-dev/llgo/internal/runtime/overlay",
+              "github.com/xgo-dev/llgo/internal/irgate",
+              "github.com/xgo-dev/llgo/cmd/llgo",
+              "github.com/xgo-dev/llgo/internal/dag",
+              "github.com/xgo-dev/llgo/internal/llvmfmv",
+          ]
+          rank = {p: i for i, p in enumerate(priority)}
+          for p in sorted(sys.argv[1:], key=lambda x: (rank.get(x, len(priority)), x)):
+              print(p)
+          PYEOF
+          )
+
+          NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+          PKG_P=2
+          if [[ "$NCPU" -ge 4 ]]; then
+            PKG_P=3
+          fi
+
           # Full -race, gofmt, go vet, and cross-builds run on the Linux job;
           # run all packages cleanly on host-native darwin/arm64.
-          go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
+          go test -buildvcs=false -count=1 -p "$PKG_P" -parallel 4 -timeout 20m "${ORDERED_PKGS[@]}"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
+
+  macos-gate:
+    name: Curated Gate (macOS arm64)
+    needs: prepare
+    if: needs.prepare.outputs.run_code_ci == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Set up Clang 23 and LLD 23
+        id: clang
+        uses: ./.github/actions/setup-clang
+
+      - name: Set up LLGo cache
+        uses: ./.github/actions/setup-llgo-cache
+        with:
+          scope: pr-macos-gate
+          clang-version: ${{ steps.clang.outputs.clang-version }}
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
+
+      - name: Build LLGo, run native smoke, and execute curated gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
 
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
@@ -824,7 +1029,7 @@ jobs:
 
   ci-gate:
     name: CI gate
-    needs: [prepare, linux, linux-gate, macos, windows, windows-gate, lean4-proofs]
+    needs: [prepare, linux, linux-e2e, linux-gate, macos, macos-gate, windows, windows-gate, lean4-proofs]
     if: always()
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_runner || (github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]')) }}
     timeout-minutes: 5
@@ -835,8 +1040,10 @@ jobs:
           PREPARE_RESULT: ${{ needs.prepare.result }}
           RUN_CODE_CI: ${{ needs.prepare.outputs.run_code_ci }}
           LINUX_RESULT: ${{ needs.linux.result }}
+          LINUX_E2E_RESULT: ${{ needs.linux-e2e.result }}
           LINUX_GATE_RESULT: ${{ needs.linux-gate.result }}
           MACOS_RESULT: ${{ needs.macos.result }}
+          MACOS_GATE_RESULT: ${{ needs.macos-gate.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           WINDOWS_GATE_RESULT: ${{ needs.windows-gate.result }}
           LEAN4_RESULT: ${{ needs.lean4-proofs.result }}
@@ -853,8 +1060,10 @@ jobs:
           failed=0
           for pair in \
             "linux:${LINUX_RESULT}" \
+            "linux-e2e:${LINUX_E2E_RESULT}" \
             "linux-gate:${LINUX_GATE_RESULT}" \
             "macos:${MACOS_RESULT}" \
+            "macos-gate:${MACOS_GATE_RESULT}" \
             "windows:${WINDOWS_RESULT}" \
             "windows-gate:${WINDOWS_GATE_RESULT}" \
             "lean4-proofs:${LEAN4_RESULT}"; do
