@@ -18,6 +18,7 @@ llgo build -target esp32s3-psram -goroutine-stack-size 8192 -obin -o app .
 | Demo | Target | What It Verifies |
 |---|---|---|
 | `_demo/esp-wifi-c3` | ESP32-C3 | Bare-metal WiFi STA + DHCP + Go stdlib `net` (`LookupIP`, TCP, UDP, `net.Listen`) |
+| `_demo/esp-stdlib-c3` | ESP32-C3 | Go stdlib availability: json, sha256/hmac, crypto/rand, strings/io/bufio/bytes, time, sort, math/rand, regexp, flag, log, os, stdlib `net` (three build variants; `net/http`/`crypto/tls` do not fit C3 SRAM) |
 | `_demo/esp-softap-c3` | ESP32-C3 | Hardware WDT (`pkg/esp/wdt`) + SoftAP/DHCP Server (`192.168.4.1/24`) + WiFi AutoReconnect |
 | `_demo/esp-tls-c3` | ESP32-C3 | Bare-metal Mbed TLS 4.1.1 HTTPS (X.509 CA + SNI/MITM check + `net.Conn` adapter) |
 | `_demo/esp-espnow-c3` | ESP32-C3 | Bare-metal ESP-NOW broadcast/peer TX & RX over WiFi radio |

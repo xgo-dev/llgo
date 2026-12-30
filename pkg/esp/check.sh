@@ -284,7 +284,7 @@ if [[ "$quick" != 1 ]]; then
 			echo "error: llgo binary is not executable: $llgo_bin" >&2
 			exit 2
 		fi
-		demos="${ESP_CHECK_DEMOS:-esp-baremetal-periph esp-bt-s31 esp-wifi-c3 esp-periph-c3 esp-periph-s31 esp-sleep-s31 esp-fs-s31 esp-ota-s31 esp-twai-s31 esp-hello-s3 esp-usbhost-s3 esp-coex-s3 esp-wifips-s3 esp-chipinfo-s3}"
+		demos="${ESP_CHECK_DEMOS:-esp-baremetal-periph esp-bt-s31 esp-wifi-c3 esp-stdlib-c3 esp-stdlib-c3-crypto esp-stdlib-c3-net esp-periph-c3 esp-periph-s31 esp-sleep-s31 esp-fs-s31 esp-ota-s31 esp-twai-s31 esp-hello-s3 esp-usbhost-s3 esp-coex-s3 esp-wifips-s3 esp-chipinfo-s3}"
 		# shellcheck disable=SC2086 # the demo list is whitespace-separated
 		if ! LLGO_TEST_COMPILER="$llgo_bin" bash "$root/dev/test_esp_demos.sh" $demos; then
 			echo "FAIL demo build smoke"

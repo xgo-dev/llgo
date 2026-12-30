@@ -18,7 +18,10 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# name:target — the S31 BT/wifi demos link the IDF v6.1.1 blobs, whose
+# Entry format: dir:target[:tags]. The optional tags field passes -tags to
+# llgo build and gives the entry the display name dir-tags, so one directory
+# can list several build variants (e.g. esp-stdlib-c3[:crypto|:net]).
+# The S31 BT/wifi demos link the IDF v6.1.1 blobs, whose
 # objects carry the single-float ABI, so they build for the -f profile;
 # plain esp32s31/esp32s31-flash are soft-float and cannot link them.
 demos=(
@@ -41,6 +44,9 @@ demos=(
 	esp-sleep-c3:esp32c3-flash
 	esp-init-smoke:esp32s31
 	esp-wifi-c3:esp32c3-flash
+	esp-stdlib-c3:esp32c3-flash
+	esp-stdlib-c3:esp32c3-flash:crypto
+	esp-stdlib-c3:esp32c3-flash:net
 	esp-apclient-c3:esp32c3-flash
 	esp-softap-c3:esp32c3-flash
 	esp-ble-c3:esp32c3-flash
@@ -71,12 +77,26 @@ if [[ "${1:-}" == "--list" ]]; then
 	exit 0
 fi
 
+# Entry format: dir:target[:tags].  The optional third field passes -tags to
+# llgo build; such an entry gets the display name dir-tags (e.g.
+# esp-stdlib-c3-net) so several build variants of one directory can be listed.
+entry_name() {
+	local entry=$1 rest tags
+	rest="${entry#*:}"
+	if [[ "$rest" == *:* ]]; then
+		tags="${rest#*:}"
+		echo "${entry%%:*}-$tags"
+	else
+		echo "${entry%%:*}"
+	fi
+}
+
 selected=("$@")
 if ((${#selected[@]} > 0)); then
 	for name in "${selected[@]}"; do
 		found=false
 		for entry in "${demos[@]}"; do
-			if [[ "${entry%%:*}" == "$name" ]]; then
+			if [[ "$(entry_name "$entry")" == "$name" ]]; then
 				found=true
 				break
 			fi
@@ -109,22 +129,29 @@ skipped=0
 failed=0
 
 for entry in "${demos[@]}"; do
-	name="${entry%%:*}"
-	target="${entry#*:}"
+	dir="${entry%%:*}"
+	rest="${entry#*:}"
+	target="${rest%%:*}"
+	tags=""
+	[[ "$rest" == *:* ]] && tags="${rest#*:}"
+	name="$(entry_name "$entry")"
 	is_selected "$name" || continue
+	label="$target${tags:+, tags=$tags}"
 
 	log="$out/$name.log"
-	if (cd "$root/_demo/$name" && "$root/dev/llgo.sh" build \
-		-target "$target" -goroutine-stack-size 8192 -obin \
+	extra=()
+	[[ -n "$tags" ]] && extra+=(-tags "$tags")
+	if (cd "$root/_demo/$dir" && "$root/dev/llgo.sh" build \
+		-target "$target" -goroutine-stack-size 8192 "${extra[@]}" -obin \
 		-o "$out/$name" .) >"$log" 2>&1; then
-		echo "PASS $name ($target)"
+		echo "PASS $name ($label)"
 		built=$((built + 1))
 	elif grep -qE 'cannot open .*/blobs/.*\.a: No such file or directory' "$log" &&
 		[[ "${ESP_DEMOS_REQUIRE_BLOBS:-0}" != 1 ]]; then
-		echo "SKIP $name ($target): ESP-IDF blob archive not extracted"
+		echo "SKIP $name ($label): ESP-IDF blob archive not extracted"
 		skipped=$((skipped + 1))
 	else
-		echo "FAIL $name ($target)"
+		echo "FAIL $name ($label)"
 		tail -n 20 "$log" | sed 's/^/  /'
 		failed=$((failed + 1))
 	fi
