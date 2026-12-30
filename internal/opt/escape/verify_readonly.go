@@ -382,13 +382,16 @@ func verifyFuncReadOnlyMask(
 							}
 						}
 					case goir.OpMakeTuple:
-						if idx := int(v.AuxInt()); idx >= 0 && idx < src.NumArgs() {
+						if idx := int(v.AuxInt()); idx >= 0 && idx < src.NumArgs() &&
+							(v.Type().HasPointers() || v.Type().Kind() == goir.TypeUintptr) {
 							orDirect(vid, directRO[src.ArgID(idx)])
 							orDeref(vid, derefRO[src.ArgID(idx)])
 						}
 					default:
-						orDirect(vid, directRO[src.ID()])
-						orDeref(vid, derefRO[src.ID()])
+						if v.Type().HasPointers() {
+							orDirect(vid, directRO[src.ID()])
+							orDeref(vid, derefRO[src.ID()])
+						}
 					}
 
 				case goir.OpLoad, goir.OpMapLookup:
@@ -413,22 +416,36 @@ func verifyFuncReadOnlyMask(
 					if v.NumArgs() > 0 {
 						src := v.Arg(0)
 						dstT := resultDataType(v)
-						if dstT.Valid() && dstT.Kind() == goir.TypeUintptr && src.Type().HasPointers() {
-							if (directRO[src.ID()] | derefRO[src.ID()]) != 0 {
-								if recons, ok := goir.IsPointerArithUintptr(fn, vid, ensureUsers()); ok {
+						if dstT.Valid() && dstT.Kind() == goir.TypeUintptr {
+							if src.Type().HasPointers() && (directRO[src.ID()]|derefRO[src.ID()]) != 0 {
+								u := ensureUsers()
+								if recons, ok := goir.IsPointerArithUintptr(fn, vid, u); ok {
 									for _, rid := range recons {
 										orDirect(rid, directRO[src.ID()])
 										orDeref(rid, derefRO[src.ID()])
 									}
+								} else if !goir.IsPureAddressCompareUintptr(fn, vid, u) {
+									orDirect(vid, directRO[src.ID()])
+									orDeref(vid, derefRO[src.ID()])
 								}
 							}
-						} else if !isStringToBytes(v) && !isBytesToString(v) {
+						} else if !isStringToBytes(v) && !isBytesToString(v) &&
+							(src.Type().HasPointers() || src.Type().Kind() == goir.TypeUintptr) &&
+							(!dstT.Valid() || dstT.HasPointers()) {
 							orDirect(vid, directRO[src.ID()])
 							orDeref(vid, derefRO[src.ID()])
 						}
 					}
 
-				case goir.OpPhi, goir.OpMakeTuple, goir.OpMakeIface:
+				case goir.OpPhi:
+					if !v.IsMemory() && (v.Type().HasPointers() || v.Type().Kind() == goir.TypeUintptr) {
+						for ai := range v.NumArgs() {
+							orDirect(vid, directRO[v.ArgID(ai)])
+							orDeref(vid, derefRO[v.ArgID(ai)])
+						}
+					}
+
+				case goir.OpMakeTuple, goir.OpMakeIface:
 					if !v.IsMemory() {
 						for ai := range v.NumArgs() {
 							orDirect(vid, directRO[v.ArgID(ai)])

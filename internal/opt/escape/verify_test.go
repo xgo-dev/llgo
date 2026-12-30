@@ -281,4 +281,132 @@ func TestFormalEscapeVerifySoundnessAndBugInjection(t *testing.T) {
 			t.Fatalf("expected VerifySoundness with bogus IPA ReadOnlyParamMask to fail, got: %v", err)
 		}
 	})
+
+	t.Run("TypeAssertScalarVsPointerReadOnlyParam", func(t *testing.T) {
+		t.Parallel()
+		pkg := goir.NewPackage("example.com/escta", 8, 8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		boolT := pkg.AddBasicType(goir.TypeBool)
+		uptrT := pkg.AddBasicType(goir.TypeUintptr)
+		unsafePtrT := pkg.AddBasicType(goir.TypeUnsafePtr)
+		pi64 := pkg.AddPointerType(i64)
+		ifaceT := pkg.AddInterfaceType("example.com/escta.Sig", nil)
+
+		sysSig := pkg.AddFuncType([]goir.TypeID{uptrT}, []goir.TypeID{uptrT}, directive.CallConvGo, false)
+		sysSym := pkg.AddSymbol("syscall.Syscall")
+		sysDecl := pkg.NewFuncBuilder("syscall.Syscall", sysSig)
+		sysDecl.SetPolicy(goir.PolicyUintptrEscapes)
+		pkg.AddFunc(sysDecl)
+
+		// Positive: (*os.Process).Signal pattern on Linux after inlining syscall.Kill.
+		// Extracting a non-pointer scalar int64 via OpTypeAssert and converting int64->uintptr
+		// for syscall.Syscall cannot mutate caller memory through the interface param.
+		sigScalar := pkg.AddFuncType([]goir.TypeID{ifaceT}, []goir.TypeID{uptrT}, directive.CallConvGo, false)
+		fbOK := pkg.NewFuncBuilder("example.com/escta.ScalarAssertToSyscall", sigScalar)
+		bOK := fbOK.NewBlock()
+		taOK, m1 := bOK.AddMemOp(goir.OpTypeAssert, fbOK.InitMem(), 0, 0, i64, []goir.TypeID{i64, boolT}, fbOK.Param(0))
+		asUptr := bOK.AddOp(goir.OpConvert, uptrT, ssa.NoValue, 0, 0, uptrT, taOK[0].ID())
+		callOK, _ := bOK.AddCall(m1.ID(), sysSym, []goir.TypeID{uptrT}, asUptr.ID())
+		bOK.Set(goir.Ret(callOK[0].ID()))
+		fnOK := pkg.AddFunc(fbOK)
+
+		if err := escape.VerifyFuncReadOnlyParamMask(pkg, fnOK, 1, nil, nil); err != nil {
+			t.Fatalf("scalar TypeAssert + int->uintptr syscall must pass ReadOnlyParamMask: %v", err)
+		}
+
+		// Negative 1: extracting a pointer *int64 via OpTypeAssert and converting ptr->uintptr
+		// for syscall.Syscall MUST fail ReadOnlyParamMask verification.
+		fbBadPtrSys := pkg.NewFuncBuilder("example.com/escta.PtrAssertToSyscall", sigScalar)
+		bBad1 := fbBadPtrSys.NewBlock()
+		taPtr1, m2 := bBad1.AddMemOp(goir.OpTypeAssert, fbBadPtrSys.InitMem(), 0, 0, pi64, []goir.TypeID{pi64, boolT}, fbBadPtrSys.Param(0))
+		asUnsafe := bBad1.AddOp(goir.OpConvert, unsafePtrT, ssa.NoValue, 0, 0, unsafePtrT, taPtr1[0].ID())
+		ptrAsUptr := bBad1.AddOp(goir.OpConvert, uptrT, ssa.NoValue, 0, 0, uptrT, asUnsafe.ID())
+		callBad, _ := bBad1.AddCall(m2.ID(), sysSym, []goir.TypeID{uptrT}, ptrAsUptr.ID())
+		bBad1.Set(goir.Ret(callBad[0].ID()))
+		fnBadPtrSys := pkg.AddFunc(fbBadPtrSys)
+
+		if err := escape.VerifyFuncReadOnlyParamMask(pkg, fnBadPtrSys, 1, nil, nil); err == nil || !strings.Contains(err.Error(), "non-readonly param 0 of syscall.Syscall") {
+			t.Fatalf("expected pointer TypeAssert -> uintptr -> syscall.Syscall violation, got: %v", err)
+		}
+
+		// Negative 2: extracting a pointer *int64 via OpTypeAssert and mutating via OpStore MUST fail.
+		sigVoid := pkg.AddFuncType([]goir.TypeID{ifaceT}, nil, directive.CallConvGo, false)
+		fbBadStore := pkg.NewFuncBuilder("example.com/escta.PtrAssertStore", sigVoid)
+		bBad2 := fbBadStore.NewBlock()
+		taPtr2, m3 := bBad2.AddMemOp(goir.OpTypeAssert, fbBadStore.InitMem(), 0, 0, pi64, []goir.TypeID{pi64, boolT}, fbBadStore.Param(0))
+		c9 := bBad2.AddConstInt(i64, 9)
+		_, _ = bBad2.AddMemOp(goir.OpStore, m3.ID(), 0, 0, 0, nil, taPtr2[0].ID(), c9.ID())
+		bBad2.Set(goir.Ret())
+		fnBadStore := pkg.AddFunc(fbBadStore)
+
+		if err := escape.VerifyFuncReadOnlyParamMask(pkg, fnBadStore, 1, nil, nil); err == nil || !strings.Contains(err.Error(), "mutates ReadOnlyParamMask param 0") {
+			t.Fatalf("expected pointer TypeAssert -> OpStore violation, got: %v", err)
+		}
+
+		// Positive: returning bool ok flag extracted via OpTypeAssert from local stack-tainted iface.
+		sigBool := pkg.AddFuncType(nil, []goir.TypeID{boolT}, directive.CallConvGo, false)
+		fbBool := pkg.NewFuncBuilder("example.com/escta.StackIfaceTypeAssertBoolOK", sigBool)
+		bBool := fbBool.NewBlock()
+		loc, m4 := bBool.AddMemOp(goir.OpAlloc, fbBool.InitMem(), 0, 0, i64, []goir.TypeID{pi64})
+		loc[0].Arg(0).AddFlags(goir.FlagNoScan)
+		mkIface := bBool.AddOp(goir.OpMakeIface, ifaceT, ssa.NoValue, 0, 0, pi64, loc[0].ID())
+		taBool, _ := bBool.AddMemOp(goir.OpTypeAssert, m4.ID(), 0, 0, pi64, []goir.TypeID{pi64, boolT}, mkIface.ID())
+		bBool.Set(goir.Ret(taBool[1].ID()))
+		pkg.AddFunc(fbBool)
+
+		if err := escape.VerifySoundness(pkg, nil, nil); err != nil {
+			t.Fatalf("returning bool ok flag from local stack-iface TypeAssert must pass VerifySoundness: %v", err)
+		}
+	})
+
+	t.Run("SliceAppendAndCopyScalarVsPointerElements", func(t *testing.T) {
+		t.Parallel()
+		pkg := goir.NewPackage("example.com/escapp", 8, 8)
+		u8 := pkg.AddBasicType(goir.TypeUint8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		pi64 := pkg.AddPointerType(i64)
+		arr32 := pkg.AddArrayType(u8, 32)
+		pArr32 := pkg.AddPointerType(arr32)
+		slU8 := pkg.AddSliceType(u8)
+		slPtr := pkg.AddSliceType(pi64)
+
+		// Positive: hmac.New pattern -- append(nil, stackByteArr[:]...) then copy(paramDst, appended)
+		// copies only scalar uint8 values and must NOT false-trigger stack escape.
+		sigScalar := pkg.AddFuncType([]goir.TypeID{slU8, slU8}, nil, directive.CallConvGo, false)
+		fbOK := pkg.NewFuncBuilder("example.com/escapp.CopyScalarStackAppend", sigScalar)
+		bOK := fbOK.NewBlock()
+		locArr, m1 := bOK.AddMemOp(goir.OpAlloc, fbOK.InitMem(), 0, 0, arr32, []goir.TypeID{pArr32})
+		locArr[0].Arg(0).AddFlags(goir.FlagNoScan)
+		c0 := bOK.AddConstInt(i64, 0)
+		c32 := bOK.AddConstInt(i64, 32)
+		sub := bOK.AddOp(goir.OpSliceSub, slU8, ssa.NoValue, 0, 0, 0, locArr[0].ID(), c0.ID(), c32.ID(), c32.ID())
+		app, m2 := bOK.AddMemOp(goir.OpSliceAppend, m1.ID(), 1, 0, 0, []goir.TypeID{slU8}, fbOK.Param(0), sub.ID())
+		_, _ = bOK.AddMemOp(goir.OpSliceCopy, m2.ID(), 0, 0, 0, []goir.TypeID{i64}, fbOK.Param(1), app[0].ID())
+		bOK.Set(goir.Ret())
+		pkg.AddFunc(fbOK)
+
+		if err := escape.VerifySoundness(pkg, nil, nil); err != nil {
+			t.Fatalf("scalar stack []uint8 append+copy must pass VerifySoundness: %v", err)
+		}
+
+		// Negative: appending a stack *int64 element into a []*int64 slice and copying into a param []*int64 MUST fail.
+		pkgBad := goir.NewPackage("example.com/escappbad", 8, 8)
+		i64b := pkgBad.AddBasicType(goir.TypeInt64)
+		pi64b := pkgBad.AddPointerType(i64b)
+		slPtrB := pkgBad.AddSliceType(pi64b)
+		sigPtr := pkgBad.AddFuncType([]goir.TypeID{slPtrB, slPtrB}, nil, directive.CallConvGo, false)
+		fbBad := pkgBad.NewFuncBuilder("example.com/escappbad.CopyPtrStackAppend", sigPtr)
+		bBad := fbBad.NewBlock()
+		locI, mb1 := bBad.AddMemOp(goir.OpAlloc, fbBad.InitMem(), 0, 0, i64b, []goir.TypeID{pi64b})
+		locI[0].Arg(0).AddFlags(goir.FlagNoScan)
+		appBad, mb2 := bBad.AddMemOp(goir.OpSliceAppend, mb1.ID(), 0, 0, 0, []goir.TypeID{slPtrB}, fbBad.Param(0), locI[0].ID())
+		_, _ = bBad.AddMemOp(goir.OpSliceCopy, mb2.ID(), 0, 0, 0, []goir.TypeID{i64b}, fbBad.Param(1), appBad[0].ID())
+		bBad.Set(goir.Ret())
+		pkgBad.AddFunc(fbBad)
+		_ = slPtr
+
+		if err := escape.VerifySoundness(pkgBad, nil, nil); err == nil || !strings.Contains(err.Error(), "escaping target") {
+			t.Fatalf("expected stack *int64 append+copy escape error, got: %v", err)
+		}
+	})
 }

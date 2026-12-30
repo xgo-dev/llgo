@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
+	"github.com/xgo-dev/llgo/target"
 )
 
 const postO2LowerBoundAuditSrc = `package main
@@ -252,4 +254,76 @@ func TestE2E_PostO2IRLowerBoundAudit(t *testing.T) {
 			})
 		}
 	})
+}
+
+const crossTargetOSVerifySrc = `package main
+
+import (
+	"os"
+	"syscall"
+)
+
+var (
+	gp   *os.Process
+	gps  *os.ProcessState
+	gsig os.Signal = syscall.Signal(0)
+)
+
+func main() {
+	if gp != nil {
+		_ = gp.Signal(gsig)
+	}
+	if gps != nil {
+		_ = gps.String()
+	}
+}
+`
+
+// TestE2E_CrossTargetOSVerifyRegression cross-compiles os + syscall + runtime
+// for linux/amd64 and windows/amd64 at -O2 with post-opt verifiers active so
+// host-platform test runs catch OS-specific escape/prove/coro verifier issues
+// (such as Linux (*os.Process).Signal and Windows (*os.ProcessState).String).
+func TestE2E_CrossTargetOSVerifyRegression(t *testing.T) {
+	t.Parallel()
+	if !goir.VerifyEnabled() {
+		t.Fatal("expected goir.VerifyEnabled() == true during go test")
+	}
+	requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
+
+	srcDir := t.TempDir()
+	writeTestFile(t, srcDir, "go.mod", "module example.com/crosstargetos\n\ngo 1.24\n")
+	writeTestFile(t, srcDir, "main.go", crossTargetOSVerifySrc)
+
+	targets := []struct {
+		goos   string
+		goarch string
+	}{
+		{"linux", "amd64"},
+		{"windows", "amd64"},
+	}
+	for _, tc := range targets {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
+			spec, err := target.Resolve(tc.goos, tc.goarch, "")
+			if err != nil {
+				t.Fatalf("target.Resolve(%s/%s): %v", tc.goos, tc.goarch, err)
+			}
+			cfg := build.Config{
+				Dir:       srcDir,
+				Mode:      build.ModeExe,
+				Target:    spec,
+				OptLevel:  build.OptO2,
+				GCProfile: "precise",
+				CoroMode:  "stackless",
+			}
+			arts, _, err := drv.InspectPackages(context.Background(), cfg, false, ".")
+			if err != nil {
+				t.Fatalf("InspectPackages(%s/%s -O2): %v", tc.goos, tc.goarch, err)
+			}
+			if arts["os"] == nil || strings.TrimSpace(arts["os"].IR) == "" {
+				t.Fatalf("missing os post-O2 IR artifact for %s/%s", tc.goos, tc.goarch)
+			}
+		})
+	}
 }

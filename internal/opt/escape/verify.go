@@ -211,13 +211,16 @@ func propagateAllocTaint(
 							}
 						}
 					case goir.OpMakeTuple:
-						if idx := int(v.AuxInt()); idx >= 0 && idx < src.NumArgs() {
+						if idx := int(v.AuxInt()); idx >= 0 && idx < src.NumArgs() &&
+							(v.Type().HasPointers() || v.Type().Kind() == goir.TypeUintptr) {
 							markTaint(vid, st.taint[src.ArgID(idx)])
 							markRO(vid, st.roBytesTaint[src.ArgID(idx)])
 						}
 					default:
-						markTaint(vid, st.taint[src.ID()])
-						markRO(vid, st.roBytesTaint[src.ID()])
+						if v.Type().HasPointers() {
+							markTaint(vid, st.taint[src.ID()])
+							markRO(vid, st.roBytesTaint[src.ID()])
+						}
 					}
 
 				case goir.OpLoad, goir.OpMapLookup:
@@ -242,21 +245,31 @@ func propagateAllocTaint(
 					if v.NumArgs() > 0 {
 						src := v.Arg(0)
 						dstT := resultDataType(v)
-						if dstT.Valid() && dstT.Kind() == goir.TypeUintptr && src.Type().HasPointers() {
-							if st.taint[src.ID()] {
+						if dstT.Valid() && dstT.Kind() == goir.TypeUintptr {
+							if src.Type().HasPointers() && st.taint[src.ID()] {
 								if recons, ok := goir.IsPointerArithUintptr(fn, vid, st.users(fn)); ok {
 									for _, rid := range recons {
 										markTaint(rid, true)
 									}
 								}
 							}
-						} else if !isStringToBytes(v) && !isBytesToString(v) {
+						} else if !isStringToBytes(v) && !isBytesToString(v) &&
+							(src.Type().HasPointers() || src.Type().Kind() == goir.TypeUintptr) &&
+							(!dstT.Valid() || dstT.HasPointers()) {
 							markTaint(vid, st.taint[src.ID()])
 							markRO(vid, st.roBytesTaint[src.ID()])
 						}
 					}
 
-				case goir.OpPhi, goir.OpMakeTuple:
+				case goir.OpPhi:
+					if !v.IsMemory() && (v.Type().HasPointers() || v.Type().Kind() == goir.TypeUintptr) {
+						for ai := range v.NumArgs() {
+							markTaint(vid, st.taint[v.ArgID(ai)])
+							markRO(vid, st.roBytesTaint[v.ArgID(ai)])
+						}
+					}
+
+				case goir.OpMakeTuple:
 					if !v.IsMemory() {
 						for ai := range v.NumArgs() {
 							markTaint(vid, st.taint[v.ArgID(ai)])
@@ -289,12 +302,30 @@ func propagateAllocTaint(
 				case goir.OpSliceAppend:
 					if v.NumArgs() > 0 {
 						markTaint(vid, st.taint[v.ArgID(0)])
-						for ai := 1; ai < v.NumArgs(); ai++ {
-							if st.taint[v.ArgID(ai)] {
-								markRootHolds(vid)
-								roots, _ := resolveStoreRoots(fn, v.ArgID(0))
-								for _, r := range roots {
-									markRootHolds(r)
+						dstT := v.Arg(0).Type()
+						elemHasPtrs := dstT.Kind() != goir.TypeSlice || dstT.Elem().HasPointers()
+						if elemHasPtrs {
+							if v.AuxInt() != 0 && v.NumArgs() >= 2 {
+								srcRoots, _ := resolveStoreRoots(fn, v.ArgID(1))
+								for _, sr := range srcRoots {
+									if st.rootHoldsTaint[sr] {
+										markRootHolds(vid)
+										dstRoots, _ := resolveStoreRoots(fn, v.ArgID(0))
+										for _, dr := range dstRoots {
+											markRootHolds(dr)
+										}
+										break
+									}
+								}
+							} else {
+								for ai := 1; ai < v.NumArgs(); ai++ {
+									if st.taint[v.ArgID(ai)] {
+										markRootHolds(vid)
+										roots, _ := resolveStoreRoots(fn, v.ArgID(0))
+										for _, r := range roots {
+											markRootHolds(r)
+										}
+									}
 								}
 							}
 						}
@@ -315,7 +346,7 @@ func propagateAllocTaint(
 					}
 
 				case goir.OpMemCopy, goir.OpSliceCopy:
-					if v.NumArgs() >= 2 {
+					if v.NumArgs() >= 2 && copyMayTransferPointers(v) {
 						srcRoots, _ := resolveStoreRoots(fn, v.ArgID(1))
 						for _, sr := range srcRoots {
 							if st.rootHoldsTaint[sr] {
@@ -399,13 +430,15 @@ func checkAllocSinks(
 					if st.hasROBytes && st.roBytesTaint[dst] {
 						return fmt.Errorf("escape verify: %s %s mutates zero-copy read-only []byte(s) via %s", fn.Sym(), vid, v.Op())
 					}
-					srcRoots, _ := resolveStoreRoots(fn, src)
-					for _, sr := range srcRoots {
-						if st.rootHoldsTaint[sr] {
-							if err := verifyLocalStoreTarget(fn, vid, dst, src, st.isNonEscRoot); err != nil {
-								return err
+					if copyMayTransferPointers(v) {
+						srcRoots, _ := resolveStoreRoots(fn, src)
+						for _, sr := range srcRoots {
+							if st.rootHoldsTaint[sr] {
+								if err := verifyLocalStoreTarget(fn, vid, dst, src, st.isNonEscRoot); err != nil {
+									return err
+								}
+								break
 							}
-							break
 						}
 					}
 				}
@@ -496,4 +529,31 @@ func checkAllocSinks(
 		}
 	}
 	return nil
+}
+
+func copyMayTransferPointers(v goir.Value) bool {
+	if v.NumArgs() < 2 {
+		return true
+	}
+	checkType := func(t goir.Type) (known bool, hasPtr bool) {
+		if !t.Valid() {
+			return false, true
+		}
+		switch t.Kind() {
+		case goir.TypeSlice, goir.TypePointer:
+			if elem := t.Elem(); elem.Valid() {
+				return true, elem.HasPointers()
+			}
+		case goir.TypeString:
+			return true, false
+		}
+		return false, true
+	}
+	if ok, hp := checkType(v.Arg(0).Type()); ok && !hp {
+		return false
+	}
+	if ok, hp := checkType(v.Arg(1).Type()); ok && !hp {
+		return false
+	}
+	return true
 }

@@ -221,4 +221,91 @@ func TestFormalProveVerifySoundnessAndBugInjection(t *testing.T) {
 			t.Fatalf("expected non-loop-header ivFact error, got: %v", err)
 		}
 	})
+
+	t.Run("DeadBranchContradictoryConstBoundsRegression", func(t *testing.T) {
+		t.Parallel()
+		pkg := goir.NewPackage("example.com/provedead", 8, 8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		iInt := pkg.AddBasicType(goir.TypeInt)
+		boolT := pkg.AddBasicType(goir.TypeBool)
+		pi64 := pkg.AddPointerType(i64)
+		arrT := pkg.AddArrayType(i64, 16)
+		pArrT := pkg.AddPointerType(arrT)
+		slT := pkg.AddSliceType(i64)
+
+		// Mirrors Windows (*os.ProcessState).String after inlining StopSignal() -> -1:
+		// if 0 <= -1 { if int(-1) < 16 { BoundsCheck(-1, 16); IndexAddr(arr, int(-1)) } }
+		sig1 := pkg.AddFuncType([]goir.TypeID{pArrT}, []goir.TypeID{i64}, directive.CallConvGo, false)
+		fb1 := pkg.NewFuncBuilder("example.com/provedead.ConstNegDeadBranch", sig1)
+		b0 := fb1.NewBlock()
+		b1 := fb1.NewBlock()
+		b2 := fb1.NewBlock()
+		bExit := fb1.NewBlock()
+		m0 := fb1.InitMem()
+		cNeg := b0.AddConstInt(i64, -1)
+		cZero := b0.AddConstInt(i64, 0)
+		cmp0 := b0.AddOp(goir.OpCmpLE, boolT, ssa.NoValue, 0, 0, 0, cZero.ID(), cNeg.ID())
+		b0.Set(goir.If(cmp0.ID(), b1.BlockID(), bExit.BlockID()))
+
+		conv1 := b1.AddOp(goir.OpConvert, iInt, ssa.NoValue, 0, 0, iInt, cNeg.ID())
+		c16Int := b1.AddConstInt(iInt, 16)
+		cmp1 := b1.AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, conv1.ID(), c16Int.ID())
+		b1.Set(goir.If(cmp1.ID(), b2.BlockID(), bExit.BlockID()))
+
+		c16 := b2.AddConstInt(i64, 16)
+		_, mBC := b2.AddMemOp(goir.OpBoundsCheck, m0, 0, 0, 0, nil, cNeg.ID(), c16.ID())
+		conv2 := b2.AddOp(goir.OpConvert, iInt, ssa.NoValue, 0, 0, iInt, cNeg.ID())
+		ep := b2.AddOp(goir.OpIndexAddr, pi64, ssa.NoValue, 0, 0, 0, fb1.Param(0), conv2.ID())
+		ld, _ := b2.AddMemOp(goir.OpLoad, mBC.ID(), 0, 0, 0, []goir.TypeID{i64}, ep.ID())
+		b2.Set(goir.Ret(ld[0].ID()))
+		bExit.Set(goir.Ret(cZero.ID()))
+		pkg.AddFunc(fb1)
+
+		// Mirrors runtime.rtReflectReadCCGoRegsToMem dead word-size branch (if 8 == 4):
+		// OpSliceLen + OpNilCheck inside a contradictory dead branch must preserve factsTable invariants.
+		sig2 := pkg.AddFuncType([]goir.TypeID{slT, pi64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+		fb2 := pkg.NewFuncBuilder("example.com/provedead.SliceLenInDeadBranch", sig2)
+		d0 := fb2.NewBlock()
+		dDead := fb2.NewBlock()
+		dExit := fb2.NewBlock()
+		dm0 := fb2.InitMem()
+		_, dmNC0 := d0.AddMemOp(goir.OpNilCheck, dm0, 0, 0, 0, nil, fb2.Param(1))
+		c8 := d0.AddConstInt(i64, 8)
+		c4 := d0.AddConstInt(i64, 4)
+		cmpWS := d0.AddOp(goir.OpCmpEQ, boolT, ssa.NoValue, 0, 0, 0, c8.ID(), c4.ID())
+		d0.Set(goir.If(cmpWS.ID(), dDead.BlockID(), dExit.BlockID()))
+
+		dLen := dDead.AddOp(goir.OpSliceLen, iInt, ssa.NoValue, 0, 0, 0, fb2.Param(0))
+		_, dmNC1 := dDead.AddMemOp(goir.OpNilCheck, dmNC0.ID(), 0, 0, 0, nil, fb2.Param(1))
+		dVal, _ := dDead.AddMemOp(goir.OpLoad, dmNC1.ID(), 0, 0, 0, []goir.TypeID{i64}, fb2.Param(1))
+		_ = dLen
+		dDead.Set(goir.Ret(dVal[0].ID()))
+		dExit.Set(goir.Ret(c8.ID()))
+		pkg.AddFunc(fb2)
+
+		if err := Run(pkg, Options{}); err != nil {
+			t.Fatalf("prove.Run failed on dead-branch constant contradiction: %v", err)
+		}
+		if err := VerifyPackage(pkg); err != nil {
+			t.Fatalf("VerifyPackage failed after dead-branch prove: %v", err)
+		}
+
+		fn1 := pkg.Func("example.com/provedead.ConstNegDeadBranch")
+		foundBC := false
+		for bi := range fn1.NumBlocks() {
+			b := fn1.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op() == goir.OpBoundsCheck {
+					foundBC = true
+				}
+				if v.Op() == goir.OpIndexAddr && v.HasFlag(goir.FlagInBounds) {
+					t.Fatalf("IndexAddr with constant -1 must NOT receive FlagInBounds in dead branch:\n%s", fn1.String())
+				}
+			}
+		}
+		if !foundBC {
+			t.Fatalf("BoundsCheck(-1, 16) in dead branch must NOT be eliminated:\n%s", fn1.String())
+		}
+	})
 }

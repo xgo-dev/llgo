@@ -555,3 +555,106 @@ func rebuildFuncWithoutChecks(
 
 	rw.Finish(pkg, nil, "")
 }
+
+func typeIntRange(t goir.Type) (intRange, bool) {
+	if !t.Valid() {
+		return intRange{}, false
+	}
+	switch t.Kind() {
+	case goir.TypeInt8:
+		return intRange{math.MinInt8, math.MaxInt8}, true
+	case goir.TypeInt16:
+		return intRange{math.MinInt16, math.MaxInt16}, true
+	case goir.TypeInt32:
+		return intRange{math.MinInt32, math.MaxInt32}, true
+	case goir.TypeInt64:
+		return intRange{math.MinInt64, math.MaxInt64}, true
+	case goir.TypeInt:
+		if t.Size() == 4 {
+			return intRange{math.MinInt32, math.MaxInt32}, true
+		}
+		return intRange{math.MinInt64, math.MaxInt64}, true
+	case goir.TypeUint8:
+		return intRange{0, math.MaxUint8}, true
+	case goir.TypeUint16:
+		return intRange{0, math.MaxUint16}, true
+	case goir.TypeUint32:
+		return intRange{0, math.MaxUint32}, true
+	case goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		if t.Size() == 4 {
+			return intRange{0, math.MaxUint32}, true
+		}
+		// 64-bit unsigned types exceed signed MaxInt64; do not fabricate a
+		// signed upper bound. Unsigned bounds live in typeUintRange / ubounds.
+		return intRange{}, false
+	}
+	return intRange{}, false
+}
+
+func typeUintRange(t goir.Type) (uintRange, bool) {
+	if !t.Valid() {
+		return uintRange{}, false
+	}
+	switch t.Kind() {
+	case goir.TypeUint8:
+		return uintRange{0, math.MaxUint8}, true
+	case goir.TypeUint16:
+		return uintRange{0, math.MaxUint16}, true
+	case goir.TypeUint32:
+		return uintRange{0, math.MaxUint32}, true
+	case goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		if t.Size() == 4 {
+			return uintRange{0, math.MaxUint32}, true
+		}
+		return uintRange{0, math.MaxUint64}, true
+	}
+	return uintRange{}, false
+}
+
+func unsignedConstVal(t goir.Type, raw int64) uint64 {
+	switch t.Kind() {
+	case goir.TypeUint8:
+		return uint64(uint8(raw))
+	case goir.TypeUint16:
+		return uint64(uint16(raw))
+	case goir.TypeUint32:
+		return uint64(uint32(raw))
+	case goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		if t.Size() == 4 {
+			return uint64(uint32(raw))
+		}
+		return uint64(raw)
+	default:
+		return uint64(raw)
+	}
+}
+
+func isUnsignedKind(k goir.TypeKind) bool {
+	switch k {
+	case goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		return true
+	}
+	return false
+}
+
+func isSignedIntKind(k goir.TypeKind) bool {
+	switch k {
+	case goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64, goir.TypeInt:
+		return true
+	}
+	return false
+}
+
+func maxSignedForType(t goir.Type) int64 {
+	if r, ok := typeIntRange(t); ok {
+		return r.max
+	}
+	return math.MaxInt64
+}
+
+func minSignedForType(t goir.Type) int64 {
+	if r, ok := typeIntRange(t); ok {
+		return r.min
+	}
+	return math.MinInt64
+}
