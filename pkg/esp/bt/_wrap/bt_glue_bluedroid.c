@@ -238,27 +238,18 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
                   (int32_t)param->start.scn, NULL);
         break;
     case ESP_SPP_SRV_OPEN_EVT: /* peer connected: peer address attached */
-        ets_printf("[SPP3] st=%d hdl=%d\n", (int)param->srv_open.status,
-                   (int)param->srv_open.handle);
         memcpy(s_last_peer, param->srv_open.rem_bda, 6);
         s_last_peer_valid = 1;
         ctrl_push(3, (int32_t)param->srv_open.status, param->srv_open.handle,
                   0, param->srv_open.rem_bda);
         break;
     case ESP_SPP_OPEN_EVT: /* client connection open: peer address attached */
-        ets_printf("[SPP8] st=%d hdl=%d\n", (int)param->open.status,
-                   (int)param->open.handle);
         memcpy(s_last_peer, param->open.rem_bda, 6);
         s_last_peer_valid = 1;
         ctrl_push(8, (int32_t)param->open.status, param->open.handle,
                   0, param->open.rem_bda);
         break;
-    case ESP_SPP_CL_INIT_EVT:
-        ets_printf("[SPPCLI] st=%d hdl=%d\n", (int)param->cl_init.status, (int)param->cl_init.handle);
-        ctrl_push(9, (int32_t)param->cl_init.status, param->cl_init.handle, 0, NULL);
-        break;
     case ESP_SPP_CLOSE_EVT: /* aux 1 = peer initiated (async FALSE is local) */
-        ets_printf("[SPP4] hdl=%d async=%d st=%d\n", (int)param->close.handle, (int)param->close.async, (int)param->close.status);
         ctrl_push(4, (int32_t)param->close.status, param->close.handle,
                   param->close.async ? 1 : 0, NULL);
         break;
