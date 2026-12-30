@@ -22,6 +22,7 @@ func (b *pkgBuilder) registerGlobals() error {
 			asmGlobals[sym] = true
 		}
 	}
+	seenExternal := make(map[string]int)
 	for _, v := range b.varOrder {
 		if b.varBuiltin(v) != directive.BuiltinNone {
 			continue
@@ -41,6 +42,14 @@ func (b *pkgBuilder) registerGlobals() error {
 		}
 		if !external && asmGlobals[v.Name()] && b.varExprs[v] == nil && len(b.varEmbeds[v]) == 0 {
 			external = true
+		}
+		if external {
+			if idx, dup := seenExternal[sym]; dup {
+				if align > b.pkg.globals[idx].Align {
+					b.pkg.globals[idx].Align = align
+				}
+				continue
+			}
 		}
 		g := Global{
 			Sym:      sym,
@@ -78,7 +87,10 @@ func (b *pkgBuilder) registerGlobals() error {
 				}
 			}
 		}
-		b.pkg.AddGlobal(g)
+		idx := b.pkg.AddGlobal(g)
+		if external {
+			seenExternal[sym] = idx
+		}
 		for _, bg := range extraGlobals {
 			b.pkg.AddGlobal(bg)
 		}

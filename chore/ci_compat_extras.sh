@@ -5,24 +5,25 @@
 #   chore/ci_compat_extras.sh --llgo <path> [--cache-dir <dir>] [--mode auto|unix|windows] [--skip-e2e]
 #
 # Runs all empirically passing active suites beyond test/std + test/go + test/goroot:
-#   1. test/cmd/llgo (-tags llgo, 8/9 tests; TestLogicalRuntimeCallerTail tracked separately)
-#   2. test/cgo/c11 (native C11 cgo interop via llgo test; Unix only)
-#   3. test/e2e/... (full black-box CLI end-to-end suite)
+#   1. test/cmd/llgo (-tags llgo, full suite including TestLogicalRuntimeCallerTail)
+#   2. test/cgo/c11 + non-lib/c root test/cgo suites (narrow, allocation, variadic, cgo core; Unix only)
+#   3. test/e2e/... (full black-box CLI end-to-end suite, including _demo/go/{export,failed} & #3622)
 #   4. test/installer (install_sh_test.sh, install_local_test.sh, install_shell_test.sh; Unix only)
 #   5. test/sizebuild Python harness unit tests (runtest_test.py)
-#   6. test/wasm native oracle Go tests (interface-domain, reflect-method-value)
+#   6. test/wasm native oracle Go tests (interface-domain, reflect-method-value, reflect-method-alias{,/named}) + asyncify-exports Node test
 #   7. _demo/c/cabisret (native C ABI sret demo via llgo run; Unix only)
 #   8. test/simd/... and test/std/simd (GOEXPERIMENT=simd, -O0/-O2 + GODEBUG=simd=0)
 #   9. test/ root package (builtin print formatting probe)
 #  10. test/debug (CLI validation, hardware opt-in guard, embedded cortex-m3 DWARF build, live LLDB/GDB sessions & plugin ABI guards)
+#  11. test/buildcache (DAG incremental cache matrix: ExportHash early-cutoff, multi-pkg llgo test L3 reuse, -ldflags -X isolation)
+#  12. test/cmptest (_cmptest/* 41 Go-vs-LLGo differential output fixtures)
 #
 # Suites audited and intentionally deferred until their underlying dev features land:
-#   - test/buildcache/test.sh     : expects legacy -compiler-verbose CACHE snapshots (dev uses -v + internal/diskcache)
-#   - test/cgo (root pkg)         : narrow.go unresolved C.narrow_s8 / testdata/allthreadsownership legacy LLGoFiles / lib/c c_test
+#   - test/cgo (lib/c & legacy)   : c_test/cgo_string_test depend on goplus/lib#76; allthreads_linux_test uses retired LLGoFiles/bdw-gc; foreigncallback/capi uses retired package C auto-export; linkname_vars/TestCFault depend on legacy implicit C-funcptr/unconditional C-fault semantics
 #   - test/llgoext{,/intrinsics}  : uses retired //llgo:type (LLGO0105) and llgo.umulOverflow (LLGO0106)
 #   - test/debug/{native,runtime,embedded/runtest.py,wasi,wasm} : sub-fixtures pending retired LLGoFiles/C.llgo_traceback_* cleanup, native __llgo_debugger_abi_v1 emission, embedded extra-files, or custom WASI/Chrome hosts
 #   - test/sizebuild/runtest.py   : requires -deadcodedrop / -globaldce flags not yet wired in dev cmd/llgo
-#   - test/wasm/{reflect-method-alias,frontendcache,optimization} : reflect alias mismatch or main-only fixtures
+#   - test/wasm/{frontendcache,optimization/test.py,workers,wasi-thread-exit,reflect-workers,reflect-native-convert} : depend on removed legacy internal/build/testdata, retired LLGoFiles, WASI/Emscripten pthreads, or //llgo:cdecl reflect.Convert
 #   - _demo/c/* (other 17 dirs)   : depend on retired github.com/goplus/lib/c, LLGoFiles, or LLGoPackage
 
 set -euo pipefail
@@ -107,28 +108,33 @@ START_TS="$(date +%s)"
 SUMMARY_ROWS=()
 echo "==> [compat-extras] mode=${MODE} llgo=${LLGO_NATIVE} cache=${CACHE_NATIVE}"
 
-# 1. test/cmd/llgo (8/9 passing tests; skip TestLogicalRuntimeCallerTail until rtCallRawFn0 frame tail matches runtime.main)
+# 1. test/cmd/llgo (full suite including TestLogicalRuntimeCallerTail)
 T0="$(date +%s)"
-echo "==> [compat-extras] 1. test/cmd/llgo (-tags llgo, 8 tests)"
+echo "==> [compat-extras] 1. test/cmd/llgo (-tags llgo, full suite)"
 (
   cd "$REPO_ROOT/test"
-  LLGO="$LLGO_NATIVE" go test -tags llgo -count=1 -skip '^TestLogicalRuntimeCallerTail$' ./cmd/llgo
+  LLGO="$LLGO_NATIVE" go test -tags llgo -count=1 ./cmd/llgo
 )
 SEC=$(( $(date +%s) - T0 ))
-SUMMARY_ROWS+=("| test/cmd/llgo (-tags llgo) | 8 tests | ${SEC}s |")
+SUMMARY_ROWS+=("| test/cmd/llgo (-tags llgo) | full suite | ${SEC}s |")
 echo "==> [compat-extras] test/cmd/llgo passed (${SEC}s)"
 
-# 2. test/cgo/c11 (Unix only)
+# 2. test/cgo/c11 + non-lib/c root test/cgo suites (Unix only)
 if [[ "$MODE" == "unix" ]]; then
   T0="$(date +%s)"
-  echo "==> [compat-extras] 2. test/cgo/c11"
+  echo "==> [compat-extras] 2. test/cgo/c11 + test/cgo root (narrow, allocation, variadic, cgo core)"
   (
     cd "$REPO_ROOT/test"
     "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" ./cgo/c11
+    cd "$REPO_ROOT/test/cgo"
+    "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" narrow.go narrow_test.go
+    "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" allocation.go allocation_test.go
+    "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" variadic.go variadic_test.go
+    "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" -run '^(TestCgoBasicCall|TestC2funcStructs|TestC2funcErrno|TestCgoMallocWrapperSymbols)$' cgo.go cgo_test.go
   )
   SEC=$(( $(date +%s) - T0 ))
-  SUMMARY_ROWS+=("| test/cgo/c11 | 1 package | ${SEC}s |")
-  echo "==> [compat-extras] test/cgo/c11 passed (${SEC}s)"
+  SUMMARY_ROWS+=("| test/cgo (c11 + narrow/alloc/variadic/core) | 5 suites | ${SEC}s |")
+  echo "==> [compat-extras] test/cgo passed (${SEC}s)"
 fi
 
 # 3. test/e2e/...
@@ -180,19 +186,24 @@ if [[ -n "$PYTHON_BIN" ]]; then
   echo "==> [compat-extras] test/sizebuild unit tests passed (${SEC}s)"
 fi
 
-# 6. test/wasm native oracle Go packages
+# 6. test/wasm native oracle Go packages + Node unit tests
 T0="$(date +%s)"
 WASM_ORACLE_PKGS=(
   ./wasm/interface-domain
   ./wasm/reflect-method-value
+  ./wasm/reflect-method-alias
+  ./wasm/reflect-method-alias/named
 )
 echo "==> [compat-extras] 6. test/wasm native oracle tests (${#WASM_ORACLE_PKGS[@]} packages)"
 (
   cd "$REPO_ROOT/test"
   "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${WASM_ORACLE_PKGS[@]}"
 )
+if command -v node >/dev/null 2>&1; then
+  node --test "$REPO_ROOT/test/wasm/optimization/asyncify-exports.test.mjs"
+fi
 SEC=$(( $(date +%s) - T0 ))
-SUMMARY_ROWS+=("| test/wasm native oracle | ${#WASM_ORACLE_PKGS[@]} packages | ${SEC}s |")
+SUMMARY_ROWS+=("| test/wasm native oracle + asyncify-exports | ${#WASM_ORACLE_PKGS[@]} pkgs + js | ${SEC}s |")
 echo "==> [compat-extras] test/wasm native oracle passed (${SEC}s)"
 
 # 7. _demo/c active samples (Unix only)
@@ -249,6 +260,31 @@ echo "==> [compat-extras] 10. test/debug"
 SEC=$(( $(date +%s) - T0 ))
 SUMMARY_ROWS+=("| test/debug | CLI + hardware + embedded + live debugger | ${SEC}s |")
 echo "==> [compat-extras] test/debug passed (${SEC}s)"
+
+# 11. test/buildcache (DAG incremental cache matrix)
+T0="$(date +%s)"
+echo "==> [compat-extras] 11. test/buildcache (DAG incremental cache matrix)"
+(
+  cd "$REPO_ROOT/test"
+  LLGO="$LLGO_NATIVE" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 ./buildcache
+)
+SEC=$(( $(date +%s) - T0 ))
+SUMMARY_ROWS+=("| test/buildcache | DAG cache matrix (4 suites) | ${SEC}s |")
+echo "==> [compat-extras] test/buildcache passed (${SEC}s)"
+
+# 12. test/cmptest (_cmptest/* 41 Go-vs-LLGo differential fixtures; plus _demo/go/{export,failed} when --skip-e2e)
+T0="$(date +%s)"
+echo "==> [compat-extras] 12. test/cmptest (_cmptest/* 41 differential fixtures)"
+(
+  cd "$REPO_ROOT/test"
+  LLGO="$LLGO_NATIVE" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 -parallel 4 -timeout 15m ./cmptest
+  if [[ "$SKIP_E2E" -ne 0 ]]; then
+    LLGO="$LLGO_NATIVE" LLGO_CACHE="$CACHE_NATIVE" go test -count=1 -run '^TestE2E_DemoGo_(Export|Failed)' ./e2e
+  fi
+)
+SEC=$(( $(date +%s) - T0 ))
+SUMMARY_ROWS+=("| test/cmptest (_cmptest/*) | 41 fixtures | ${SEC}s |")
+echo "==> [compat-extras] test/cmptest passed (${SEC}s)"
 
 TOTAL_SEC=$(( $(date +%s) - START_TS ))
 echo "==> [compat-extras] ALL EXTRAS PASSED (${TOTAL_SEC}s total)"

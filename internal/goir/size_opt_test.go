@@ -9,6 +9,7 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/types"
 )
@@ -112,6 +113,66 @@ func TestSummaryReflectMetadataVsLookupAndSlotKeys(t *testing.T) {
 	}
 	if !bySym["example.com/meta.Lookup"].UsesReflect {
 		t.Fatal("MethodByName must set Level 2 UsesReflect=true")
+	}
+}
+
+func TestSummaryReflectValueAliasLookupSlot(t *testing.T) {
+	pkg := goir.NewPackage("example.com/refalias", 8, 8)
+	intT := pkg.AddBasicType(goir.TypeInt)
+	strT := pkg.AddBasicType(goir.TypeString)
+	valT := pkg.DeclareNamedType("reflect.Value")
+	pkg.CompleteStructType(valT, nil)
+	seqT := pkg.DeclareNamedType("iter.Seq[reflect.Value]")
+	pkg.CompleteStructType(seqT, nil)
+
+	mSig := pkg.AddFuncType([]goir.TypeID{intT}, []goir.TypeID{valT}, directive.CallConvGo, false)
+	mbnSig := pkg.AddFuncType([]goir.TypeID{strT}, []goir.TypeID{valT}, directive.CallConvGo, false)
+	msSig := pkg.AddFuncType(nil, []goir.TypeID{seqT}, directive.CallConvGo, false)
+	otherSig := pkg.AddFuncType([]goir.TypeID{intT}, []goir.TypeID{intT}, directive.CallConvGo, false)
+
+	lookupIface := pkg.AddInterfaceType("example.com/refalias.lookup", []goir.MethodDesc{
+		{Name: "Method", SigID: mSig},
+		{Name: "MethodByName", SigID: mbnSig},
+		{Name: "Methods", SigID: msSig},
+	})
+	otherIface := pkg.AddInterfaceType("example.com/refalias.other", []goir.MethodDesc{
+		{Name: "Method", SigID: otherSig},
+	})
+
+	addIfaceCaller := func(sym string, ifc goir.TypeID, slot string, argTs []goir.TypeID, resT goir.TypeID) {
+		params := append([]goir.TypeID{ifc}, argTs...)
+		fb := pkg.NewFuncBuilder(sym, pkg.AddFuncType(params, []goir.TypeID{resT}, directive.CallConvGo, false))
+		b := fb.NewBlock()
+		args := make([]ssa.ValueID, len(params))
+		for i := range params {
+			args[i] = fb.Param(i)
+		}
+		res, _ := b.AddMemOp(goir.OpIfaceCall, fb.InitMem(), 0, pkg.InternSymbol(slot), 0, []goir.TypeID{resT}, args...)
+		b.Set(goir.Ret(res[0].ID()))
+		pkg.AddFunc(fb)
+	}
+
+	addIfaceCaller("example.com/refalias.CallMethod", lookupIface, "Method(int)(reflect.Value)", []goir.TypeID{intT}, valT)
+	addIfaceCaller("example.com/refalias.CallMethodByName", lookupIface, "MethodByName(string)(reflect.Value)", []goir.TypeID{strT}, valT)
+	addIfaceCaller("example.com/refalias.CallMethods", lookupIface, "Methods()(iter.Seq[reflect.Value])", nil, seqT)
+	addIfaceCaller("example.com/refalias.CallOther", otherIface, "Method(int)(int)", []goir.TypeID{intT}, intT)
+
+	sum := goir.ComputeSummary(pkg)
+	bySym := make(map[string]goir.FuncSummary, len(sum.Funcs))
+	for _, fs := range sum.Funcs {
+		bySym[fs.Sym] = fs
+	}
+	for _, sym := range []string{
+		"example.com/refalias.CallMethod",
+		"example.com/refalias.CallMethodByName",
+		"example.com/refalias.CallMethods",
+	} {
+		if !bySym[sym].UsesReflect {
+			t.Fatalf("%s must set UsesReflect=true for reflect.Value interface lookup slot", sym)
+		}
+	}
+	if bySym["example.com/refalias.CallOther"].UsesReflect {
+		t.Fatal("non-reflect Method(int)(int) interface call must NOT set UsesReflect")
 	}
 }
 
