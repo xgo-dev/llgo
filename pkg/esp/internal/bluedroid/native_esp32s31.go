@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	_ "github.com/xgo-dev/llgo/pkg/esp/core1" // core-1 boot owner called from _wrap/cpu1.c
+	_ "github.com/xgo-dev/llgo/pkg/esp/nvs"   // strong NVS exports for Bluedroid config/bond storage
 	_ "unsafe"
 )
 

@@ -139,6 +139,9 @@ func TestHostBindingDefaults(t *testing.T) {
 	if got := securityParams(0, 0, 0, 0, 16); got != errUnsupported {
 		t.Errorf("securityParams = %#x, want errUnsupported", got)
 	}
+	if got := securityRequest(1); got != errUnsupported {
+		t.Errorf("securityRequest = %#x, want errUnsupported", got)
+	}
 	var name [8]byte
 	if got := backendName(&name[0], int32(len(name))); got != 4 || string(name[:4]) != "none" {
 		t.Errorf("backendName = %d %q, want 4 \"none\"", got, name[:4])

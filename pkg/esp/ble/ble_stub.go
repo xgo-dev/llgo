@@ -133,6 +133,8 @@ var securityParams = func(ioCap, mitm, bond int32, passkey uint32, keySize int32
 	return errUnsupported
 }
 
+var securityRequest = func(connID uint32) int32 { _ = connID; return errUnsupported }
+
 // backendName reports "none": a host build carries no BT stack at all.
 var backendName = func(buf *byte, n int32) int32 {
 	const name = "none"

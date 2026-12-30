@@ -26,5 +26,8 @@
 #ifndef BIT
 #define BIT(nr) (1UL << (nr))
 #endif
+#ifndef IDF_DEPRECATED
+#define IDF_DEPRECATED(REASON)
+#endif
 
 #endif

@@ -1095,6 +1095,7 @@ enum {
     CMD_GATTS_DECLARE = 12,
     CMD_GATTS_NOTIFY = 13,
     CMD_GATTS_CLOSE = 14,
+    CMD_SECURITY = 15,
 };
 
 #define BW_CMD_SLOTS 4
@@ -1305,6 +1306,21 @@ static void bw_exec(const bw_cmd_t *c)
             bw_ctrl_push(EV_ERROR, 0, c->conn_id, BLE_HS_ENOENT);
         } else {
             rc = ble_gap_terminate((uint16_t)handle, BLE_ERR_REM_USER_CONN_TERM);
+            if (rc != 0) {
+                bw_ctrl_push(EV_ERROR, 0, c->conn_id, rc);
+            }
+        }
+        break;
+    }
+    case CMD_SECURITY: {
+        int handle = bw_conn_find(c->conn_id);
+        if (handle < 0) {
+            handle = bw_pconn_find(c->conn_id);
+        }
+        if (handle < 0) {
+            bw_ctrl_push(EV_ERROR, 0, c->conn_id, BLE_HS_ENOENT);
+        } else {
+            rc = ble_gap_security_initiate((uint16_t)handle);
             if (rc != 0) {
                 bw_ctrl_push(EV_ERROR, 0, c->conn_id, rc);
             }
@@ -1909,6 +1925,18 @@ int32_t llgo_ble_disconnect(uint32_t conn_id)
     return bw_submit(&c);
 }
 
+/* Starts pairing/encryption on a live connection (central or peripheral).
+ * With bond enabled via SetSecurityParams the resulting keys go through the
+ * NimBLE store configured in nimble_port_c3.c (NVS on bare-metal). */
+int32_t llgo_ble_security_request(uint32_t conn_id)
+{
+    bw_cmd_t c;
+    memset(&c, 0, sizeof c);
+    c.op = CMD_SECURITY;
+    c.conn_id = conn_id;
+    return bw_submit(&c);
+}
+
 /* ---- GATT client (Go task) ----
  *
  * Same contract as the GAP commands: 0 means "queued for the host task", a
@@ -2404,6 +2432,12 @@ int32_t llgo_ble_security(int32_t io_cap, int32_t mitm, int32_t bond, uint32_t p
                           int32_t key_size)
 {
     (void)io_cap; (void)mitm; (void)bond; (void)passkey; (void)key_size;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+int32_t llgo_ble_security_request(uint32_t conn_id)
+{
+    (void)conn_id;
     return ESP_ERR_NOT_SUPPORTED;
 }
 

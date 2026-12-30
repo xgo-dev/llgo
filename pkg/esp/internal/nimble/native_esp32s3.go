@@ -2,7 +2,10 @@
 
 package nimble
 
-import _ "github.com/xgo-dev/llgo/pkg/esp/internal/radio"
+import (
+	_ "github.com/xgo-dev/llgo/pkg/esp/internal/radio"
+	_ "github.com/xgo-dev/llgo/pkg/esp/nvs" // strong NVS exports for the NimBLE bond store
+)
 
 // LLGoFiles compiles the bare-metal S3 BTDM controller shim, cooperative fiber
 // NPL, VHCI bridge, NimBLE host/GAP/GATT services, and tinycrypt on demand.
@@ -16,7 +19,7 @@ const LLGoFiles = "-I${LLGO_PKG_DIR}/_inc " +
 	"-I${LLGO_PKG_DIR}/_src/nimble/nimble/host/util/include " +
 	"-I${LLGO_PKG_DIR}/_src/nimble/nimble/host/services/gap/include " +
 	"-I${LLGO_PKG_DIR}/_src/nimble/nimble/host/services/gatt/include " +
-	"-I${LLGO_PKG_DIR}/_src/nimble/nimble/host/store/ram/include " +
+	"-I${LLGO_PKG_DIR}/_src/nimble/nimble/host/store/config/include " +
 	"-I${LLGO_PKG_DIR}/_src/nimble/nimble/transport/include " +
 	"-I${LLGO_PKG_DIR}/_src/port/common/tinycrypt/include " +
 	"-I${LLGO_PKG_DIR}/_src/port/common/tinycrypt/port " +
@@ -28,7 +31,8 @@ const LLGoFiles = "-I${LLGO_PKG_DIR}/_inc " +
 	"_src/nimble/porting/nimble/src/endian.c; _src/nimble/porting/nimble/src/mem.c; _src/nimble/porting/nimble/src/os_mbuf.c; " +
 	"_src/nimble/nimble/transport/src/transport.c; " +
 	"_src/nimble/nimble/host/util/src/addr.c; " +
-	"_src/nimble/nimble/host/store/ram/src/ble_store_ram.c; " +
+	"_src/nimble/nimble/host/store/config/src/ble_store_config.c; " +
+	"_src/nimble/nimble/host/store/config/src/ble_store_nvs.c; " +
 	"_src/nimble/nimble/host/services/gap/src/ble_svc_gap.c; " +
 	"_src/nimble/nimble/host/services/gatt/src/ble_svc_gatt.c; " +
 	"_src/nimble/nimble/host/src/ble_aes_ccm.c; " +

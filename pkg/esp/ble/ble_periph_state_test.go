@@ -418,6 +418,23 @@ func TestSetSecurityParams(t *testing.T) {
 	}
 }
 
+func TestRequestSecurity(t *testing.T) {
+	setReady(t, 0)
+	if err := RequestSecurity(1); err != ErrNotReady {
+		t.Fatalf("RequestSecurity before ready = %v", err)
+	}
+	setReady(t, 1)
+	override(t, &securityRequest, func(connID uint32) int32 { return 0x07 })
+	if err := RequestSecurity(1); Status(err) != 0x07 {
+		t.Fatalf("RequestSecurity = %v, want status 0x07", err)
+	}
+	var gotConn uint32
+	override(t, &securityRequest, func(connID uint32) int32 { gotConn = connID; return 0 })
+	if err := RequestSecurity(0x10004); err != nil || gotConn != 0x10004 {
+		t.Fatalf("RequestSecurity = %v, conn=%#x", err, gotConn)
+	}
+}
+
 func TestEventAccessors(t *testing.T) {
 	ev := Event{Kind: EvAdv, Addr: [6]uint8{1, 2, 3, 4, 5, 6}, AddrType: 1, AdvLen: 3}
 	copy(ev.Adv[:], "abc")

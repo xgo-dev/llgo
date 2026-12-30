@@ -531,35 +531,9 @@ void *__wrap__sbrk(int incr) {
     return prev;
 }
 
-/* ==========================================================================
- * NVS shim: the classic link-key store (btc_config via common/osi/config.c)
- * reaches NVS directly. This build has no NVS: nvs_open reports
- * NOT_INITIALIZED, the stack's own config_new falls back to an empty
- * in-memory config (btc_config.c:93-96), which a no-bonding demo needs.
- * ========================================================================== */
-
-typedef uint32_t nvs_handle_t;
-#define NVS_READWRITE 1
-#define ESP_ERR_NVS_NOT_INITIALIZED 0x1101
-__attribute__((weak)) int nvs_flash_init(void) { return ESP_OK; }
-__attribute__((weak)) int nvs_open(const char *name, unsigned int open_mode, nvs_handle_t *out_handle) {
-    (void)name; (void)open_mode; (void)out_handle;
-    return ESP_ERR_NVS_NOT_INITIALIZED;
-}
-__attribute__((weak)) void nvs_close(nvs_handle_t handle) { (void)handle; }
-__attribute__((weak)) int nvs_commit(nvs_handle_t handle) { (void)handle; return 0; }
-__attribute__((weak)) int nvs_get_blob(nvs_handle_t handle, const char *key, void *out_value, size_t *length) {
-    (void)handle; (void)key; (void)out_value; (void)length; return ESP_ERR_NVS_NOT_INITIALIZED;
-}
-__attribute__((weak)) int nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t length) {
-    (void)handle; (void)key; (void)value; (void)length; return ESP_ERR_NVS_NOT_INITIALIZED;
-}
-__attribute__((weak)) int nvs_erase_key(nvs_handle_t handle, const char *key) {
-    (void)handle; (void)key; return ESP_ERR_NVS_NOT_INITIALIZED;
-}
-__attribute__((weak)) int nvs_erase_all(nvs_handle_t handle) {
-    (void)handle; return ESP_ERR_NVS_NOT_INITIALIZED;
-}
+/* NVS: btc_config (common/osi/config.c) and the GATTC cache call nvs_* directly.
+ * The strong C-ABI exports from pkg/esp/nvs back them with the bare-metal NVS
+ * store; native_esp32s31.go imports that package so they are always linked. */
 
 /* VFS stubs: the SPP profile runs in callback mode (ESP_SPP_MODE_CB), so the
  * VFS registration paths are dead; the stubs keep them linkable. */

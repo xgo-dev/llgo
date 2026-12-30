@@ -2089,6 +2089,18 @@ func SetSecurityParams(p SecurityParams) error {
 	return espErr(securityParams(int32(p.IoCap), mitm, bond, passkey, int32(keySize)))
 }
 
+// RequestSecurity starts pairing/encryption on a live connection (central or
+// peripheral). With SecurityParams.Bond enabled, the keys produced by the
+// procedure are stored in NVS and become visible through BondedPeers, and a
+// later reconnect uses them instead of pairing again. The call only submits
+// the request; the stack's pairing events are not exposed as mailbox events.
+func RequestSecurity(id ConnID) error {
+	if !Ready() {
+		return ErrNotReady
+	}
+	return nimbleErr(securityRequest(uint32(id)))
+}
+
 // svcRec and chrRec mirror the glue's discovery records byte for byte
 // (llgo_ble_svc_t / llgo_ble_chr_t in glue/ble_glue_nimble.c, whose
 // _Static_asserts pin the offsets): the UUID travels as a width plus 16

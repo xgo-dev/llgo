@@ -924,16 +924,18 @@ typedef struct {
     uint8_t used;
     uint32_t gen;
     uint16_t conn_id;
+    esp_bd_addr_t bda;
 } bw_pconn_t;
 
 static bw_pconn_t s_pconns[BW_PCONN_MAX];
 
-static uint32_t bw_pconn_add(uint16_t conn_id)
+static uint32_t bw_pconn_add(uint16_t conn_id, const esp_bd_addr_t bda)
 {
     for (int i = 0; i < BW_PCONN_MAX; i++) {
         if (!s_pconns[i].used) {
             s_pconns[i].used = 1;
             s_pconns[i].conn_id = conn_id;
+            memcpy(s_pconns[i].bda, bda, ESP_BD_ADDR_LEN);
             s_pconns[i].gen = ++s_conn_gen;
             return (s_pconns[i].gen << 16) | conn_id;
         }
@@ -960,6 +962,19 @@ static int bw_pconn_find(uint32_t conn_id)
     for (int i = 0; i < BW_PCONN_MAX; i++) {
         if (s_pconns[i].used && s_pconns[i].conn_id == raw && s_pconns[i].gen == gen) {
             return (int)raw;
+        }
+    }
+    return -1;
+}
+
+static int bw_pconn_bda_of(uint32_t conn_id, esp_bd_addr_t out)
+{
+    uint16_t raw = (uint16_t)(conn_id & 0xFFFF);
+    uint32_t gen = conn_id >> 16;
+    for (int i = 0; i < BW_PCONN_MAX; i++) {
+        if (s_pconns[i].used && s_pconns[i].conn_id == raw && s_pconns[i].gen == gen) {
+            memcpy(out, s_pconns[i].bda, ESP_BD_ADDR_LEN);
+            return 0;
         }
     }
     return -1;
@@ -1220,7 +1235,7 @@ static void bw_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
          * over by definition (the connect is the end - StopAdvertising after
          * this reports its refusal honestly through EV_ADV_DONE). */
         s_adv_running = 0;
-        uint32_t id = bw_pconn_add(param->connect.conn_id);
+        uint32_t id = bw_pconn_add(param->connect.conn_id, param->connect.remote_bda);
         if (id == 0) {
             /* Connection table full: drop the link rather than serve a
              * connection the application cannot address. */
@@ -1600,6 +1615,12 @@ static void bw_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *para
 {
 #if defined(CONFIG_BT_BLE_42_FEATURES_SUPPORTED)
     switch (event) {
+    case ESP_GAP_BLE_SEC_REQ_EVT:
+        /* Just Works: accept the peer's security request. The auth mode and
+         * key distribution were set by SetSecurityParams; with bonding on the
+         * keys are then persisted by Bluedroid's config store (NVS). */
+        (void)esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
+        break;
     case ESP_GAP_BLE_SCAN_PARAM_SET_COMPLETE_EVT:
         /* The legacy scan is a two-call procedure (set params, start); this
          * event is the first call's acknowledgement, nothing a program waits
@@ -2585,6 +2606,26 @@ int32_t llgo_ble_disconnect(uint32_t conn_id)
     return 0;
 }
 
+/* Starts pairing/encryption on a live connection (central or peripheral), using
+ * the configured security posture (SetSecurityParams). ESP_BLE_SEC_ENCRYPT
+ * uses the stored LTK if bonded and the configured auth request otherwise. */
+int32_t llgo_ble_security_request(uint32_t conn_id)
+{
+    if (!s_inited) {
+        return BW_EINVAL;
+    }
+    esp_bd_addr_t bda;
+    if (bw_conn_bda_of(conn_id, bda) != 0 && bw_pconn_bda_of(conn_id, bda) != 0) {
+        bw_ctrl_push(EV_ERROR, 0, conn_id, BW_ENOENT);
+        return 0;
+    }
+    esp_err_t e = esp_ble_set_encryption(bda, ESP_BLE_SEC_ENCRYPT);
+    if (e != ESP_OK) {
+        bw_ctrl_push(EV_ERROR, 0, conn_id, e);
+    }
+    return 0;
+}
+
 /* ---- GATT client (Go task) ----
  *
  * Same contract as the GAP commands: 0 means "the stack accepted the
@@ -3257,6 +3298,12 @@ int32_t llgo_ble_security(int32_t io_cap, int32_t mitm, int32_t bond, uint32_t p
                           int32_t key_size)
 {
     (void)io_cap; (void)mitm; (void)bond; (void)passkey; (void)key_size;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+int32_t llgo_ble_security_request(uint32_t conn_id)
+{
+    (void)conn_id;
     return ESP_ERR_NOT_SUPPORTED;
 }
 

@@ -108,6 +108,9 @@ func gattsClose(connID uint32) int32
 //go:linkname securityParams C.llgo_ble_security
 func securityParams(ioCap, mitm, bond int32, passkey uint32, keySize int32) int32
 
+//go:linkname securityRequest C.llgo_ble_security_request
+func securityRequest(connID uint32) int32
+
 //go:linkname cVTaskDelay C.vTaskDelay
 func cVTaskDelay(ticks uint32)
 

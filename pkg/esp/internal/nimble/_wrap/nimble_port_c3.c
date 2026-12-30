@@ -6,7 +6,7 @@
  *   - VHCI callbacks bridging libbtdm_app_flash.a <-> NimBLE host
  *   - nimble_port_{init,deinit,run,stop,get_dflt_eventq}
  *   - nimble_port_freertos_{init,deinit} running the host loop on an llgo fiber
- *   - ble_store_config_init (in-memory RAM store for bonds/keys)
+ *   - NVS-backed NimBLE bond/CCCD store (ble_store_config.c + ble_store_nvs.c)
  */
 
 #include <stdint.h>
@@ -31,7 +31,7 @@
 #include "host/ble_hs.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
-#include "store/ram/ble_store_ram.h"
+#include "store/config/ble_store_config.h"
 
 extern void *llgo_bt_malloc(size_t size);
 extern void *llgo_bt_calloc(size_t n, size_t size);
@@ -220,10 +220,6 @@ static void stop_ev_fn(struct ble_npl_event *ev) {
     }
 }
 
-void ble_store_config_init(void) {
-    ble_store_ram_init();
-}
-
 esp_err_t nimble_port_init(void) {
     if (s_port_inited) return ESP_OK;
 
@@ -262,6 +258,10 @@ esp_err_t nimble_port_init(void) {
 
     ble_svc_gap_init();
     ble_svc_gatt_init();
+
+    /* Install the NVS-backed bond/CCCD store callbacks and restore any keys
+     * persisted by a previous boot before the host starts. */
+    ble_store_config_init();
 
     s_port_inited = 1;
     return ESP_OK;

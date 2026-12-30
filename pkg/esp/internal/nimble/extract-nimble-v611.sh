@@ -31,9 +31,8 @@ git -C "$IDF_PATH/components/bt/host/nimble/nimble" archive "$NIMBLE_SHA" \
   nimble/host/services/gap/src \
   nimble/host/services/gatt/include \
   nimble/host/services/gatt/src \
-  nimble/host/store/ram/include \
-  nimble/host/store/ram/src \
-  nimble/host/store/config/src/ble_store_config_priv.h \
+  nimble/host/store/config/include \
+  nimble/host/store/config/src \
   nimble/transport/include \
   nimble/transport/src/transport.c \
   porting/nimble/include \
