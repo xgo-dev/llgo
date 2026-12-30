@@ -8,6 +8,14 @@
 #define ESPRADIO_TIMER_SHIM_DEBUG 0
 #endif
 
+/* On the device, timers may only fire callbacks that live in IRAM (the
+ * blob's timer callbacks). Host coverage harnesses override this predicate
+ * so ordinary test functions can be accepted or rejected on purpose. */
+#ifndef ESPRADIO_TIMER_CB_IN_RANGE
+#define ESPRADIO_TIMER_CB_IN_RANGE(addr) \
+    ((addr) >= (uintptr_t)0x40000000u && (addr) < (uintptr_t)0x42800000u)
+#endif
+
 extern uint64_t espradio_time_us_now(void);
 
 struct esp_timer {
@@ -138,7 +146,7 @@ int espradio_esp_timer_poll_due(int max_fire) {
                 continue;
             }
             uintptr_t cb_addr = (uintptr_t)t->callback;
-            if (cb_addr < 0x40000000u || cb_addr >= 0x42800000u) {
+            if (!ESPRADIO_TIMER_CB_IN_RANGE(cb_addr)) {
                 t->active = false;
                 continue;
             }

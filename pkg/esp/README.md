@@ -42,7 +42,14 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 
 `--quick` runs `go vet ./pkg/esp/...` and `go test -cover ./pkg/esp/...`, prints
 every package's measured coverage and fails when a package with tests drops
-below 90% (`ESP_COVER_MIN` overrides the gate).
+below 90% (`ESP_COVER_MIN` overrides the gate). It also runs the C glue
+coverage gate: host harnesses in `pkg/esp/internal/cwrap` compile the owned
+glue C with clang source-based coverage, run them with stub hardware symbols,
+and require >= 90% line coverage per file; every other owned C file is listed
+as excluded with a reason in `internal/cwrap/manifest.go`. See
+`pkg/esp/internal/cwrap/README.md` for the harness list, exclusion categories
+and how to add a harness (requires a clang/llvm-profdata/llvm-cov toolchain on
+`PATH`, e.g. Homebrew LLVM; `ESP_SKIP_C_COV=1` skips the C gate).
 
 The full mode additionally runs `go test -tags esp32s31 ./pkg/esp/...` (the
 chip-tagged host tests; its coverage table is printed for reference because

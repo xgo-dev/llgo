@@ -161,10 +161,12 @@ int __wrap_putchar(int c) {
     return c;
 }
 
-#ifdef __XTENSA__
+#if defined(__XTENSA__)
 #define ESPRADIO_HALT_LOOP() __asm__ volatile("waiti 0")
-#else
+#elif defined(__riscv)
 #define ESPRADIO_HALT_LOOP() __asm__ volatile("wfi")
+#else
+#define ESPRADIO_HALT_LOOP() __builtin_trap()
 #endif
 
 void __wrap_abort(void) {

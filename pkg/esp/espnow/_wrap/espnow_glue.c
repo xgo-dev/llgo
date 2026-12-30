@@ -46,8 +46,10 @@ static uint32_t s_dropped_seen;
  * the memw barrier instead. */
 #if defined(__riscv)
 #define EN_FENCE() __asm__ volatile("fence rw, rw" ::: "memory")
-#else
+#elif defined(__XTENSA__)
 #define EN_FENCE() __asm__ volatile("memw" ::: "memory")
+#else
+#define EN_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #endif
 
 static inline void en_publish(volatile uint32_t *p, uint32_t val)

@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Regression check for pkg/esp (the baremetal ESP packages).
 #
-# Quick mode (`--quick`) runs `go vet ./pkg/esp/...` and
-# `go test -cover ./pkg/esp/...`, parses the coverage of every package that
-# has tests and fails when any of them is below the gate (90% by default).
+# Quick mode (`--quick`) runs `go vet ./pkg/esp/...`,
+# `go test -cover ./pkg/esp/...` (parsing the coverage of every package that
+# has tests and failing when any of them is below the gate, 90% by default),
+# and the C glue coverage gate: host harnesses in pkg/esp/internal/cwrap are
+# compiled with clang -fprofile-instr-generate -fcoverage-mapping, run, and
+# measured with llvm-cov (every owned glue C file is either a harness target
+# at >= 90% line coverage or documented as excluded in the manifest).
 #
 # The full mode adds the rest of the regression surface the host suite does
 # not compile:
@@ -35,6 +39,9 @@
 #                           PATH; the smoke is skipped when it is missing)
 #   ESP_CHECK_DEMOS="a b"   override the demo build list
 #   ESP_COVER_MIN=90        coverage gate percentage
+#   ESP_SKIP_C_COV=1        skip the cwrap C coverage tests (set internally
+#                           for the package test sweeps; the dedicated step
+#                           clears it)
 #
 # esp-emu instances cannot run concurrently: do not run the emulator smoke
 # in parallel with another emulator session.
@@ -73,6 +80,10 @@ if [[ "$quick" == 1 ]]; then
 	no_emu=1
 	no_demos=1
 fi
+
+# The package test sweeps below run the cwrap tests too; skip the C coverage
+# harnesses there so they run once, in the dedicated step.
+export ESP_SKIP_C_COV=1
 
 fail=0
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/esp-check.XXXXXX")"
@@ -166,6 +177,13 @@ fi
 echo
 echo "== host unit tests + coverage gate (>= ${cover_min}%)"
 if ! host_tests host "" 1; then
+	fail=1
+fi
+
+echo
+echo "== C glue coverage (clang/llvm-cov harnesses, >= 90% per file)"
+if ! ESP_SKIP_C_COV=0 go test -count=1 -v ./pkg/esp/internal/cwrap/ -run '^(TestCScope|TestCCoverage)$'; then
+	echo "C COVERAGE FAILED"
 	fail=1
 fi
 

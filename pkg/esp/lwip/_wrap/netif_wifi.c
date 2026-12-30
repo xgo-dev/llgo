@@ -33,7 +33,12 @@ extern void llgo_dhcps_stop(void);
  * pbufs; no DMA descriptor points into lwip memory). The TX ring stays in
  * SRAM: its slot pointer is handed to esp_wifi_internal_tx, which DMAs
  * from it asynchronously. */
+#if defined(__ELF__)
 #define LWIP_PSRAM_BSS __attribute__((section(".psram_bss.lwipnetif")))
+#else
+/* Host coverage builds have no .psram_bss output section. */
+#define LWIP_PSRAM_BSS
+#endif
 static struct netif s_sta_netif LWIP_PSRAM_BSS;
 static int s_netif_added LWIP_PSRAM_BSS;
 static uint8_t s_mac[6] LWIP_PSRAM_BSS;

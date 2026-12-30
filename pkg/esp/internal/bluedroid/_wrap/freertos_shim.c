@@ -102,9 +102,14 @@ extern uint32_t llgo_osal_isr_ring_count(uint32_t handle);
 #define SHIM_CPU1_OWNER 0xC01D0001u
 
 static inline uint32_t shim_hart(void) {
+#if defined(__riscv)
     uintptr_t m;
     __asm__ volatile("csrr %0, mhartid" : "=r"(m) :: "memory");
     return (uint32_t)m;
+#else
+    /* Host coverage builds run as a single "CPU0" hart. */
+    return 0u;
+#endif
 }
 
 /* true where Go code may not run: CPU1 always, CPU0 inside interrupts */
@@ -287,7 +292,7 @@ const unsigned char _ctype_b[384] = {0};
  * (the fiber scheduler polls). */
 void *multi_heap_malloc(void *heap, unsigned size) {
     (void)heap;
-    extern void *llgo_osal_blob_malloc(unsigned bytes);
+    extern void *llgo_osal_blob_malloc(size_t bytes);
     return llgo_osal_blob_malloc(size);
 }
 void multi_heap_free(void *heap, void *p) {
@@ -302,7 +307,7 @@ void *multi_heap_aligned_alloc_impl_offs(void *heap, unsigned size,
     (void)heap;
     (void)alignment;
     (void)offset;
-    extern void *llgo_osal_blob_malloc(unsigned bytes);
+    extern void *llgo_osal_blob_malloc(size_t bytes);
     return llgo_osal_blob_malloc(size);
 }
 unsigned esp_heap_adjust_alignment_to_hw(unsigned size, unsigned alignment,
@@ -393,9 +398,13 @@ UBaseType_t uxQueueMessagesWaitingFromISR(QueueHandle_t q) {
 void xPortEnterCriticalTimeout(void *mux, unsigned timeout) {
     (void)mux;
     (void)timeout;
-    uint32_t old;
     if (shim_no_go()) {
+#if defined(__riscv)
+        uint32_t old;
         __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(old) :: "memory");
+#else
+        /* Host coverage builds have no interrupt-enable CSR to mask. */
+#endif
         return;
     }
     llgo_osal_crit_enter();
@@ -403,7 +412,9 @@ void xPortEnterCriticalTimeout(void *mux, unsigned timeout) {
 void vPortExitCriticalMultiCore(void *mux) {
     (void)mux;
     if (shim_no_go()) {
+#if defined(__riscv)
         __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+#endif
         return;
     }
     llgo_osal_crit_exit();
@@ -494,7 +505,10 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
  * definition: nothing references the symbol there, newlib's member is
  * never pulled, and this one survives --gc-sections for any future
  * caller. */
-__attribute__((weak)) int gettimeofday(struct timeval *tv, void *tz) {
+#if defined(__riscv) || defined(__XTENSA__)
+__attribute__((weak))
+#endif
+int gettimeofday(struct timeval *tv, void *tz) {
     extern long long llgo_osal_esp_timer_get_time(void);
     (void)tz;
     if (tv == NULL) {
@@ -734,7 +748,13 @@ static int llgo_idf_log_out(const char *fmt, char *ap) {
     char buf[256];
     extern int ets_printf(const char *, ...);
     extern void ets_delay_us(unsigned);
+#if defined(__riscv) || defined(__XTENSA__)
     int n = vsnprintf(buf, sizeof(buf), fmt, (va_list)ap);
+#else
+    /* Host builds pass a pointer to the va_list object (see the harness):
+     * the device ABI's va_list is a plain char pointer, the host's is not. */
+    int n = vsnprintf(buf, sizeof(buf), fmt, *(va_list *)ap);
+#endif
     (void)0;
     if (n > 0) {
         if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;

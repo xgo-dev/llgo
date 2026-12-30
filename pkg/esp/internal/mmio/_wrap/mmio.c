@@ -55,7 +55,7 @@ unsigned int llgo_mmio_cycles(void)
     __asm__ volatile ("rsr %0, ccount" : "=r"(cycles));
     return cycles;
 }
-#else
+#elif defined(__riscv)
 extern unsigned int llgoRiscv32Cycle(void) __attribute__((weak));
 
 unsigned int llgo_mmio_cycles(void)
@@ -68,5 +68,13 @@ unsigned int llgo_mmio_cycles(void)
     unsigned int cycles;
     __asm__ volatile ("csrr %0, cycle" : "=r"(cycles));
     return cycles;
+}
+#else
+/* Host builds have no cycle CSR; only the runtime clock (if any) exists. */
+extern unsigned int llgoRiscv32Cycle(void) __attribute__((weak));
+
+unsigned int llgo_mmio_cycles(void)
+{
+    return llgoRiscv32Cycle ? llgoRiscv32Cycle() : 0;
 }
 #endif
