@@ -382,13 +382,8 @@ func resolveX86ELFTestClang(t *testing.T) string {
 }
 
 func TestE2E_Sanitizer_LinuxAMD64_RuntimeAtomicTSanIR(t *testing.T) {
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
-	drv := newTestDriver(t, be, sharedE2ECache(t))
-	t.Cleanup(func() { _ = drv.Close() })
+	t.Parallel()
+	drv, be := sharedTestDriverWithBackend(t)
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/linuxamd64tsanatomic\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", `package main

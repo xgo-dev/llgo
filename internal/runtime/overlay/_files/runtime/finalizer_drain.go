@@ -65,6 +65,7 @@ func gcWaitFinalizersAfterGC(prevQueued uint64) {
 		return
 	}
 	newlyQueued := target > prevQueued
+	startDone := done
 	mp := gTLS.m
 	curG := (*g)(gTLS.curG)
 	if mp == nil || mp.id < 0 || mp.locks > 0 || mp.poolPinDepth > 0 || mp.completedRetSize != 0 {
@@ -85,11 +86,21 @@ func gcWaitFinalizersAfterGC(prevQueued uint64) {
 	}
 	const maxSteps = 16
 	const maxYields = 64
-	const maxWaitNs = 500 * 1000 // 500 us cap for another M running newly queued work
+	const maxWaitNs = 500 * 1000          // 500 us cap once finalizer execution is active
+	const maxStartWaitNs = 50 * 1000_000  // 50 ms cap while waiting for a booted worker to start gcFinG
+	const maxSpawnWaitNs = 500 * 1000_000 // 500 ms cap while a newly spawned OS worker thread is booting
+	const longYieldNs = 4 * 1000_000      // > 2 ms handoff timeout implies worker ran on P
+	startSteps := 0
 	steps := 0
 	yields := 0
 	wokeP := false
+	started := false
+	sawSpawning := false
 	startNs := osNanotime()
+	spawnStartNs := startNs
+	runStartNs := startNs
+	lastYieldStartNs := int64(0)
+	lastYieldDurNs := int64(0)
 	for {
 		gcSTWCheck()
 		gcFinLock.lock()
@@ -105,18 +116,81 @@ func gcWaitFinalizersAfterGC(prevQueued uint64) {
 		if curDone >= target || curFinG == nil || parked {
 			return
 		}
-		if !running || !multiP {
-			if steps >= maxSteps {
-				return
+		if running && !newlyQueued {
+			return
+		}
+		if !started && (running || curDone > startDone) {
+			started = true
+			if running && lastYieldStartNs != 0 && lastYieldDurNs >= longYieldNs {
+				runStartNs = lastYieldStartNs
+			} else {
+				runStartNs = osNanotime()
 			}
-			steps++
-			if rtAtomicLoad32(&rtMultiM) == 0 && osSupportsThreads() && rtLiveGoroutines() > 1 {
-				rtEnableMultiMForce()
-			}
-			if rtAtomicLoad32(&rtMultiM) != 0 {
-				if osNanotime()-startNs >= maxWaitNs {
+		}
+		if rtAtomicLoad32(&rtMultiM) == 0 && osSupportsThreads() && rtLiveGoroutines() > 1 {
+			rtEnableMultiMForce()
+			multiP = rtNumProcs() > 1 && rtAtomicLoad32(&rtMultiM) != 0
+			now := osNanotime()
+			startNs = now
+			spawnStartNs = now
+			runStartNs = now
+		}
+		if rtAtomicLoad32(&rtMultiM) != 0 {
+			multiP = rtNumProcs() > 1
+			if !started {
+				now := osNanotime()
+				spawning := rtAtomicLoad32(&rtSpawningMs) > 0
+				if spawning {
+					sawSpawning = true
+					if startSteps > 0 && now-spawnStartNs >= maxSpawnWaitNs {
+						return
+					}
+				} else {
+					if sawSpawning {
+						sawSpawning = false
+						startNs = now
+					}
+					startBudget := int64(maxWaitNs)
+					if newlyQueued {
+						startBudget = maxStartWaitNs
+					}
+					if startSteps > 0 && (now-startNs >= startBudget || now-spawnStartNs >= maxSpawnWaitNs) {
+						return
+					}
+				}
+				if multiP && rtHasIdleP() {
+					if !wokeP {
+						wokeP = true
+						rtWakeP()
+					}
+					startSteps++
+					if rtAtomicLoad32(&rtActiveWorkers) == 0 && rtAtomicLoad32(&rtSpawningMs) == 0 && startSteps >= maxSteps {
+						return
+					}
+					osYield()
+					continue
+				}
+				y0 := osNanotime()
+				rtLockedMYield(mp)
+				y1 := osNanotime()
+				lastYieldStartNs = y0
+				lastYieldDurNs = y1 - y0
+				startSteps++
+				if rtAtomicLoad32(&rtActiveWorkers) == 0 && rtAtomicLoad32(&rtSpawningMs) == 0 && startSteps >= maxSteps {
 					return
 				}
+				continue
+			}
+			// Finalizer worker has started executing; enforce tight wait budget
+			// so slow or CPU-bound finalizers never stall runtime.GC.
+			if osNanotime()-runStartNs >= maxWaitNs {
+				return
+			}
+			if !running || !multiP {
+				if steps >= maxSteps {
+					return
+				}
+				steps++
 				if multiP && rtHasIdleP() {
 					if !wokeP {
 						wokeP = true
@@ -125,30 +199,31 @@ func gcWaitFinalizersAfterGC(prevQueued uint64) {
 					osYield()
 					continue
 				}
+				y0 := osNanotime()
 				rtLockedMYield(mp)
+				y1 := osNanotime()
+				lastYieldStartNs = y0
+				lastYieldDurNs = y1 - y0
 				continue
 			}
-			mp.preemptStepDepth++
-			stepped := rtScheduleStep(false)
-			mp.preemptStepDepth--
-			if stepped {
-				continue
-			}
-			if !multiP || !newlyQueued {
+			yields++
+			if yields >= maxYields {
 				return
 			}
-			if !wokeP {
-				wokeP = true
-				rtWakeP()
-			}
-		} else if !newlyQueued {
+			osYield()
+			continue
+		}
+		if steps >= maxSteps {
 			return
 		}
-		yields++
-		if yields >= maxYields || osNanotime()-startNs >= maxWaitNs {
-			return
+		steps++
+		mp.preemptStepDepth++
+		stepped := rtScheduleStep(false)
+		mp.preemptStepDepth--
+		if stepped {
+			continue
 		}
-		osYield()
+		return
 	}
 }
 

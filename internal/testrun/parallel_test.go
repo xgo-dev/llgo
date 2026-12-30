@@ -177,3 +177,89 @@ func TestRunParallelTargetsOrderAndConcurrency(t *testing.T) {
 		t.Fatalf("expected build failed line in stdout:\n%s", stdout.String())
 	}
 }
+
+type fakePoolHost struct {
+	*fakeParallelHost
+	poolCalls atomic.Int32
+	poolMax   atomic.Int32
+	execSleep string
+}
+
+func (h *fakePoolHost) WithConcurrencyPool(ctx context.Context, maxWorkers int) context.Context {
+	h.poolCalls.Add(1)
+	h.poolMax.Store(int32(maxWorkers))
+	return ctx
+}
+
+func (h *fakePoolHost) BuildWithGraph(ctx context.Context, cfg build.Config, preloaded *packages.Graph) (*build.Result, error) {
+	res, err := h.fakeParallelHost.BuildWithGraph(ctx, cfg, preloaded)
+	if err != nil || h.execSleep == "" {
+		return res, err
+	}
+	script := "#!/bin/sh\nsleep " + h.execSleep + "\nexit 0\n"
+	if err := os.WriteFile(cfg.OutputPath, []byte(script), 0o755); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func TestRunParallelSharedPoolAndDecoupledBuildExec(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test script requires unix")
+	}
+	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{})
+	if err != nil {
+		t.Fatalf("ResolveGo: %v", err)
+	}
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	t.Setenv("GOWORK", "off")
+
+	dir := t.TempDir()
+	writeUnitFile(t, dir, "go.mod", "module example.com/parpool\n\ngo 1.24\n")
+	for _, pkg := range []string{"p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08"} {
+		writeUnitFile(t, dir, pkg+"/"+pkg+".go", "package "+pkg+"\nfunc V() int { return 1 }\n")
+		writeUnitFile(t, dir, pkg+"/"+pkg+"_test.go", "package "+pkg+"\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
+	}
+
+	// Verify PoolHost scales beyond legacy cap=4, passes full totalJobs to every
+	// package build (no static totalJobs/workers tail starvation), and decouples
+	// build from slow test execution.
+	base := &fakeParallelHost{spec: spec, goTC: goTC, delay: 40 * time.Millisecond}
+	host := &fakePoolHost{fakeParallelHost: base, execSleep: "0.15"}
+	var stdout bytes.Buffer
+	t0 := time.Now()
+	results, err := Run(context.Background(), host, build.Config{
+		Dir:    dir,
+		Target: spec,
+		Jobs:   8,
+		Test:   build.TestOptions{Stdout: &stdout},
+	}, "./...")
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("Run with PoolHost failed: %v\nstdout:\n%s", err, stdout.String())
+	}
+	if len(results) != 8 {
+		t.Fatalf("got %d results, want 8", len(results))
+	}
+	if host.poolCalls.Load() != 1 || host.poolMax.Load() != 8 {
+		t.Fatalf("WithConcurrencyPool calls=%d max=%d, want 1 and 8", host.poolCalls.Load(), host.poolMax.Load())
+	}
+	if base.maxActive.Load() <= 4 {
+		t.Fatalf("expected >4 concurrent package builds with Jobs=8, got maxActive=%d", base.maxActive.Load())
+	}
+	base.mu.Lock()
+	for i, j := range base.seenJobs {
+		if j != 8 {
+			t.Fatalf("pkg build %d received Jobs=%d, want full shared budget 8", i, j)
+		}
+	}
+	base.mu.Unlock()
+	// Verify decoupled execution: 8 builds (40ms parallel) + 8 execs (150ms parallel)
+	// completes well under serial build+exec coupling.
+	if elapsed > 3*time.Second {
+		t.Fatalf("decoupled parallel Run took %v, expected < 3s", elapsed)
+	}
+}

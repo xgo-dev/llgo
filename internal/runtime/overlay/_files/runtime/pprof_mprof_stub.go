@@ -45,6 +45,3 @@ func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate int) {
 
 //go:nosplit
 func gcMProfSweep() {}
-
-//go:nosplit
-func gcSynctestSweep() {}

@@ -19,6 +19,7 @@ type schedParityMutant struct {
 // live runtime overlay files, proving zero duplicated 5-flag predicates remain
 // and verifying all negative-control self-mutants are rejected.
 func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
+	t.Parallel()
 	modelBytes, err := os.ReadFile(filepath.Join("..", "gc", "sched_unified_core_model_test.go"))
 	if err != nil {
 		t.Fatalf("read formal model: %v", err)
@@ -664,7 +665,9 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 	}
 
 	for _, tc := range mutants {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			m, f := tc.mutate(t, crlfModel, crlfFiles)
 			if m == crlfModel && maps.Equal(f, crlfFiles) {
 				t.Fatalf("mutant %s was a no-op", tc.name)

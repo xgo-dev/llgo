@@ -541,6 +541,7 @@ func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
 	gcDrainMarkStack()
 	weakSweepClear()
 	gcProcessFinalizers()
+	gcSynctestSweep()
 	gcStackObjReset()
 	gcMProfSweep()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)

@@ -36,9 +36,8 @@ func runCommandOutput(t *testing.T, name string, args ...string) string {
 // C main() executes, and allows C main() to invoke exported Go functions.
 func TestE2E_CRTMode_HostOwnedExeWithCMain(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
-	t.Cleanup(func() { _ = drv.Close() })
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/hostexe\n\ngo 1.24\n")
@@ -103,9 +102,8 @@ func main() {}
 // c-archive builds at compile time with clear diagnostics.
 func TestE2E_CRTMode_CRTNoneGate(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
-	t.Cleanup(func() { _ = drv.Close() })
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 
 	t.Run("rejects_cgo", func(t *testing.T) {
 		t.Parallel()

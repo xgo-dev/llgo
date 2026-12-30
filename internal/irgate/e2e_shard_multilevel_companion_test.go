@@ -143,6 +143,7 @@ func main() {
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			// Use an isolated cold cache subdirectory (created 0700 by diskcache
 			// even under umask 0002 on Linux CI) so shared L3 cache hits can never
 			// bypass compileAndCachePlannedShard and omit shard DebugTrace IDs.

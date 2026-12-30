@@ -20,6 +20,7 @@ func TestConcurrentGCMarkRuntimeStressAndLatency(t *testing.T) {
 	llgoBin, cacheDir := getConcTestLLGO(t)
 
 	t.Run("MultiGoroutineMutationFinalizersWeakAndPinner", func(t *testing.T) {
+		t.Parallel()
 		const src = `package main
 
 import (
@@ -289,6 +290,7 @@ drained:
 	})
 
 	t.Run("GOMEMLIMITBoundedHeapAndMutatorAssist", func(t *testing.T) {
+		t.Parallel()
 		const src = `package main
 
 import (
@@ -535,6 +537,7 @@ func main() {
 	})
 
 	t.Run("GOMAXPROCS1FallbackAndExplicitGC", func(t *testing.T) {
+		t.Parallel()
 		const src = `package main
 
 import (
@@ -603,6 +606,7 @@ func main() {
 	// pool + waitq) and timer stop/reset churn across 4 Ps under GOGC=1 so any
 	// missing write barrier inside //go:nosplit runtime code surfaces rapidly.
 	t.Run("SelectSudogAndTimerPoolConcurrentGC", func(t *testing.T) {
+		t.Parallel()
 		const src = `package main
 
 import (

@@ -15,8 +15,8 @@ import (
 // that panicking string/rune runtime helpers are not marked nounwind.
 func TestE2E_EHLandingPadSelectorO0(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/ehlpad\n\ngo 1.24\n")

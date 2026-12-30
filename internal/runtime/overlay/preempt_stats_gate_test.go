@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
@@ -154,11 +153,8 @@ func auditHotFuncNoPreemptStatsAsm(fn *asmFunc) []string {
 //  3. rtPreemptSysmonTick checks rtRunningPMask and rtNextTimerDeadlinePeekNs.
 //  4. Negative self-test confirms hot-path leakage is caught deterministically.
 func TestPreemptStatsZeroHotPathOverheadGate(t *testing.T) {
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	defer be.Close()
+	t.Parallel()
+	be := getSharedLLVMBackend(t)
 
 	for _, tc := range []struct {
 		goos, goarch string
@@ -168,7 +164,9 @@ func TestPreemptStatsZeroHotPathOverheadGate(t *testing.T) {
 		{"darwin", "arm64", "arm64-apple-macosx", asmArchARM64},
 		{"linux", "amd64", "x86_64-unknown-linux-gnu", asmArchAMD64},
 	} {
+		tc := tc
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
 			cgu := compileRuntimeOverlayCGU(t, spec)
 			auditPreemptStatsLIR(t, tc.triple, cgu)

@@ -15,6 +15,7 @@ var (
 	gcHookScanExtThreadRoots  unsafe.Pointer
 	gcHookScanDynIfaceRoots   unsafe.Pointer
 	gcHookWeakSweepClear      unsafe.Pointer
+	gcHookSynctestSweep       unsafe.Pointer
 	gcHookTimersCleanZombies  unsafe.Pointer
 	gcHookCollectMultiM       unsafe.Pointer
 	gcHookMutatorAssist       unsafe.Pointer
@@ -110,6 +111,10 @@ func gcScanDynIfaceRoots() { rtInvokeOptionalHook(&gcHookScanDynIfaceRoots) }
 //go:nosplit
 //go:nowritebarrierrec
 func weakSweepClear() { rtInvokeOptionalHook(&gcHookWeakSweepClear) }
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcSynctestSweep() { rtInvokeOptionalHook(&gcHookSynctestSweep) }
 
 //go:nosplit
 //go:nowritebarrierrec

@@ -613,6 +613,7 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 
 	weakSweepClear()
 	gcProcessFinalizers()
+	gcSynctestSweep()
 	gcStackObjReset()
 	gcMProfSweep()
 

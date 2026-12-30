@@ -55,26 +55,41 @@ func TestDarwinYieldExtPollHandoffAndPanicTraceInvariants(t *testing.T) {
 		t.Error("runtime/os_darwin.go:osYield must yield via darwinNanosleep")
 	}
 
-	// 2. rtRunCoroChain must hand off to rtWakeExtPoller when foreign waiters
-	//    exist and no thread owns rtNetpollOwner.
+	// 2. rtRunCoroChain must hand off to rtWakeExtPoller inside its hop loop
+	//    using strong SeqCst owner visibility when foreign waiters exist and
+	//    no thread owns rtNetpollOwner.
 	runChainFn := parseOverlayFunc("sched_coro.go", "rtRunCoroChain")
-	sawExtWaiters, sawOwnerCheck, sawWakeExt := false, false, false
+	sawLoopExtWaiters, sawLoopSeqOwner, sawLoopWakeExt := false, false, false
 	ast.Inspect(runChainFn.Body, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok {
-			switch id.Name {
-			case "rtExtWaiters":
-				sawExtWaiters = true
-			case "rtNetpollOwner":
-				sawOwnerCheck = true
-			case "rtWakeExtPoller":
-				sawWakeExt = true
-			}
+		fl, ok := n.(*ast.ForStmt)
+		if !ok {
+			return true
 		}
+		ast.Inspect(fl.Body, func(bn ast.Node) bool {
+			if id, ok := bn.(*ast.Ident); ok {
+				switch id.Name {
+				case "rtExtWaiters":
+					sawLoopExtWaiters = true
+				case "rtWakeExtPoller":
+					sawLoopWakeExt = true
+				}
+			}
+			if call, ok := bn.(*ast.CallExpr); ok {
+				if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "rtAtomicLoadSeq32" && len(call.Args) == 1 {
+					if u, ok := call.Args[0].(*ast.UnaryExpr); ok {
+						if id, ok := u.X.(*ast.Ident); ok && id.Name == "rtNetpollOwner" {
+							sawLoopSeqOwner = true
+						}
+					}
+				}
+			}
+			return true
+		})
 		return true
 	})
-	if !sawExtWaiters || !sawOwnerCheck || !sawWakeExt {
-		t.Errorf("runtime/sched_coro.go:rtRunCoroChain missing ext-waiter handoff (ext=%v owner=%v wake=%v)",
-			sawExtWaiters, sawOwnerCheck, sawWakeExt)
+	if !sawLoopExtWaiters || !sawLoopSeqOwner || !sawLoopWakeExt {
+		t.Errorf("runtime/sched_coro.go:rtRunCoroChain missing hop-loop SeqCst ext-waiter handoff (ext=%v seqOwner=%v wake=%v)",
+			sawLoopExtWaiters, sawLoopSeqOwner, sawLoopWakeExt)
 	}
 
 	// 3. rtWorkerNetpollBlock else-branch must clear rtNetpollOwner with a
