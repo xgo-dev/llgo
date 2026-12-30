@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/build"
-	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/internal/cover"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
@@ -95,7 +94,7 @@ type builtTestPackage struct {
 	tmpDir             string
 	compiledPath       string
 	perPkgCoverProfile string
-	diagnostics        []diag.Diagnostic
+	buildRes           *build.Result
 }
 
 func (b *builtTestPackage) cleanup() {
@@ -226,7 +225,7 @@ func buildSinglePackageTest(
 		tmpDir:             tmpDir,
 		compiledPath:       compiledPath,
 		perPkgCoverProfile: perPkgCoverProfile,
-		diagnostics:        buildRes.Diagnostics,
+		buildRes:           buildRes,
 	}, nil, nil
 }
 
@@ -245,14 +244,17 @@ func execBuiltPackageTest(ctx context.Context, host Host, cfg build.Config, buil
 	finishExec := startTraceExec(ctx, built.tgt.pkgPath)
 	outBytes, dur, passed, execErr := runTestBinaryWithOutput(ctx, cfg, built.tgt, built.binPath, binArgs)
 	finishExec(passed, execErr)
-	return &build.TestResult{
-		PkgPath:     built.tgt.pkgPath,
-		Passed:      passed,
-		Compiled:    built.compiledPath,
-		Duration:    dur,
-		Output:      outBytes,
-		Diagnostics: built.diagnostics,
-	}, execErr
+	res := &build.TestResult{
+		PkgPath:  built.tgt.pkgPath,
+		Passed:   passed,
+		Compiled: built.compiledPath,
+		Duration: dur,
+		Output:   outBytes,
+	}
+	if built.buildRes != nil {
+		res.Diagnostics = built.buildRes.Diagnostics
+	}
+	return res, execErr
 }
 
 func testPackageConcurrency(host Host, cfg build.Config, testableCount int) (workers, perPkgJobs, totalJobs int) {
