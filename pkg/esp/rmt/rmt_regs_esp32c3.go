@@ -60,13 +60,13 @@ const (
 	rmtTxConfUpdate uint32 = 1 << 24
 
 	// RX CONF0 fields (rmt_struct.h rx_conf[].conf0): div_cnt [7:0],
-	// idle_thres [22:8], mem_size [25:24] (2 bits), carrier_en b28,
+	// idle_thres [22:8], mem_size [25:23] (3 bits), carrier_en b28,
 	// carrier_out_lv b29.
 	rmtRxDivMsk     uint32 = 0xFF
 	rmtRxIdleSh     uint   = 8
 	rmtRxIdleMsk    uint32 = 0x7FFF << 8
-	rmtRxMemSizeSh  uint   = 24
-	rmtRxMemSizeMsk uint32 = 0x3 << 24
+	rmtRxMemSizeSh  uint   = 23
+	rmtRxMemSizeMsk uint32 = 0x7 << 23
 	rmtRxCarrierEn  uint32 = 1 << 28
 
 	// RX CONF1 fields (rmt_struct.h rx_conf[].conf1): rx_en b0, mem_wr_rst

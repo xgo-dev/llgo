@@ -19,9 +19,23 @@ func TestRegisters(t *testing.T) {
 		rmtTxMemSizeMsk != 0x7<<16 {
 		t.Fatal("TX CONF0 field positions drifted")
 	}
-	if rmtRxIdleSh != 8 || rmtRxMemSizeSh != 24 || rmtRxMemSizeMsk != 0x3<<24 ||
+	if rmtRxIdleSh != 8 || rmtRxMemSizeSh != 23 || rmtRxMemSizeMsk != 0x7<<23 ||
 		rmtRxEn != 1<<0 || rmtRxMemOwnerHw != 1<<3 || rmtRxConfUpdate != 1<<15 {
 		t.Fatal("RX CONF field positions drifted")
+	}
+	// The RX CONF0 word configRX_ builds allocates one memory block. Start from
+	// the register reset value (rmt_reg.h:206-236: carrier bits set, mem_size 1)
+	// and decode the write result through the header layout (mem_size [25:23])
+	// so a wrong shift/mask pair cannot hide behind the constants it is built
+	// from.
+	conf0 := uint32(1<<29 | 1<<28 | 1<<23 | 0x7fff<<8 | 2)
+	conf0 &^= rmtRxDivMsk | rmtRxIdleMsk | rmtRxMemSizeMsk | rmtRxCarrierEn
+	conf0 |= 1 | (rmtRxIdleThres << rmtRxIdleSh) | 1<<rmtRxMemSizeSh
+	if got := (conf0 >> 23) & 0x7; got != 1 {
+		t.Fatalf("RX CONF0 mem_size field = %d, want 1 block", got)
+	}
+	if conf0&(3<<26|rmtRxCarrierEn) != 0 {
+		t.Fatalf("RX CONF0 write touched reserved/carrier bits: %#x", conf0)
 	}
 	if rmtIntTxEndBase != 0 || rmtIntRxEndBase != 2 {
 		t.Fatal("interrupt bit bases drifted")
