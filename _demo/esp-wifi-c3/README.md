@@ -28,4 +28,4 @@ Zero-script bare-metal ESP32-C3 WiFi + Go standard library `net` demo
   - `.data` 14.3 KiB + `.bss` 40.8 KiB + `.wifiarena` 64 KiB → **~105 KiB free Go GC Heap** (only +10.6 KiB SRAM overhead vs `pkg/esp/net`)
   - `.wifiiram` 34.0 KiB / 56 KiB
   - `_fiber_stack_pool` 72 KiB / 79.75 KiB (7 slots: 4×8K + 2×12K + 1×16K; 0 B taken from GC heap)
-- **Note on `net/http` on ESP32-C3**: Go stdlib `net/http` pulls in `crypto/tls`, `crypto/x509`, and HTTP/2 tables (~335 KiB `.data`), exceeding C3's 384 KiB internal SRAM. On C3, use stdlib `net` with a lightweight HTTP/MQTT/WS client; `net/http` targets chips with external PSRAM (such as ESP32-S31).
+- **Note on `net/http` on ESP32-C3**: Go stdlib `net/http` pulls in `crypto/tls`, `crypto/x509`, and HTTP/2 tables (~335 KiB `.data`), exceeding C3's 384 KiB internal SRAM. On C3, use stdlib `net` with a lightweight HTTP/MQTT/WS client. The same applies to the ESP32-S3 even with the `esp32s3-psram` target: PSRAM only backs the GC heap, while `net/http`'s static `.data`+`.bss` is ~620 KiB against 416 KiB SRAM (216 KiB over). See `artifacts/stdlib-support.md` / `artifacts/stdlib-http-s3.md`.
