@@ -12,17 +12,17 @@
 package camera
 
 const (
-	camS3Base        uintptr = 0x60041000
-	camS3Ctrl        uintptr = 0x04
-	camS3Ctrl1       uintptr = 0x08
-	camS3RgbYuv      uintptr = 0x0C
-	camS3SysBase     uintptr = 0x600C0000
-	camS3GpioBase    uintptr = 0x60004000
-	camS3IoMux       uintptr = 0x60009000
-	camS3PeripClkEn1 uintptr = 0x1C
-	camS3PeripRstEn1 uintptr = 0x24
-	camS3LcdCamClkEn uint32  = 1 << 8
-	camS3LcdCamRst   uint32  = 1 << 8
+	camS3Base          uintptr = 0x60041000
+	camS3Ctrl          uintptr = 0x04
+	camS3Ctrl1         uintptr = 0x08
+	camS3RgbYuv        uintptr = 0x0C
+	camS3SysBase       uintptr = 0x600C0000
+	camS3GpioBase      uintptr = 0x60004000
+	camS3IoMux         uintptr = 0x60009000
+	camS3PeripClkEn1   uintptr = 0x1C
+	camS3PeripRstEn1   uintptr = 0x24
+	camS3LcdCamClkEn   uint32  = 1 << 8
+	camS3SysBusInitBit uint32  = 1 << 8
 
 	camS3GpioEnW1TS     uintptr = 0x24
 	camS3GpioEnW1TC     uintptr = 0x28
@@ -108,8 +108,8 @@ func camS3Configure(reg camReg, cfg Config) int32 {
 	}
 	// Bus clock and module reset (cam_ll_enable_bus_clock / _reset_register).
 	reg.set(camS3SysBase+camS3PeripClkEn1, camS3LcdCamClkEn)
-	reg.set(camS3SysBase+camS3PeripRstEn1, camS3LcdCamRst)
-	reg.clear(camS3SysBase+camS3PeripRstEn1, camS3LcdCamRst)
+	reg.set(camS3SysBase+camS3PeripRstEn1, camS3SysBusInitBit)
+	reg.clear(camS3SysBase+camS3PeripRstEn1, camS3SysBusInitBit)
 
 	// Pins: data, PCLK, DE and VSYNC in; XCLK out.
 	for i := 0; i < 8; i++ {

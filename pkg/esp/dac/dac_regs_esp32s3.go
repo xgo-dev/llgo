@@ -41,7 +41,7 @@ const (
 	dacS3PadDacMask  uint32 = 0xFF << 3
 	dacS3XpdDac      uint32 = 1 << 11
 	dacS3DacXpdForce uint32 = 1 << 12
-	dacS3FunIE       uint32 = 1 << 13
+	dacS3PadIeBit    uint32 = 1 << 13
 	dacS3FunSelMask  uint32 = 0x3 << 17
 	dacS3MuxSel      uint32 = 1 << 19
 	dacS3Rue         uint32 = 1 << 27
@@ -86,7 +86,7 @@ func s3Enable(reg dacReg, ch int32) int32 {
 
 	pv := reg.read(pad)
 	pv &^= dacS3PadDacMask | dacS3XpdDac | dacS3DacXpdForce |
-		dacS3FunIE | dacS3FunSelMask | dacS3MuxSel | dacS3Rue | dacS3Rde
+		dacS3PadIeBit | dacS3FunSelMask | dacS3MuxSel | dacS3Rue | dacS3Rde
 	pv |= dacS3XpdDac | dacS3DacXpdForce
 	reg.write(pad, pv)
 	return 0

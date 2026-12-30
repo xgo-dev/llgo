@@ -25,7 +25,7 @@ func TestS3EnableWriteReadbackDisable(t *testing.T) {
 	}
 	pad := r[dacS3PadDac0]
 	if pad&dacS3XpdDac == 0 || pad&dacS3DacXpdForce == 0 ||
-		pad&dacS3MuxSel != 0 || pad&dacS3FunIE != 0 ||
+		pad&dacS3MuxSel != 0 || pad&dacS3PadIeBit != 0 ||
 		pad&dacS3Rue != 0 || pad&dacS3Rde != 0 {
 		t.Fatalf("pad cfg = %#x", pad)
 	}
