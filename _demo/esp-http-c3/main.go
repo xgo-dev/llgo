@@ -3,9 +3,11 @@
 // (DHCP) and then attempts the HTTP server/client gates below; on the current
 // C3 SRAM budget it runs out of heap during HTTP setup before serving.
 //
-// Build (flash profile):
+// Build (flash profile). The 6 KiB goroutine stack is what fits eleven
+// stacks (one 16 KiB main slot + ten singles) into the 80 KiB C3 fiber
+// arena; see artifacts/c3-memory.md.
 //
-//	llgo build -target esp32c3-flash -goroutine-stack-size 8192 -obin -o app.bin .
+//	llgo build -target esp32c3-flash -goroutine-stack-size 6144 -obin -o app.bin .
 //
 // Copy creds_local.go.example to creds_local.go (gitignored) to set the AP
 // credentials.
@@ -16,15 +18,28 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"time"
 
 	_ "github.com/xgo-dev/llgo/pkg/esp/lwip"
 	"github.com/xgo-dev/llgo/pkg/esp/wifi"
 )
 
+// heapLine reports the Go heap after a stage: HeapAlloc is the live set the
+// collector could not reclaim, Sys the window it has to work with. On the C3
+// the window is the whole GC budget, so the line is the diagnostic for how
+// close a stage runs to it.
+func heapLine(tag string) {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	println("heap", tag, int(m.HeapAlloc), "/", int(m.Sys),
+		"arenaFree", int(wifi.HeapFree()), "arenaMin", int(wifi.HeapMin()))
+}
+
 func main() {
 	defer wifi.Finish()
 	println("esp-http-c3: stdlib net/http (client + server)")
+	heapLine("boot")
 
 	if err := wifi.Setup(); err != nil {
 		println("FAIL wifi.Setup:", err.Error())
@@ -83,15 +98,27 @@ func main() {
 	}
 	boardIP := wifi.IPString(ip)
 	println("IP:", boardIP)
+	heapLine("wifi up")
 
-	// HTTP server: a JSON endpoint for the host curl.
+	// HTTP server: a JSON endpoint for the host curl. served signals the
+	// first request the server handles, so the host gate below can report
+	// the round trip without a client on the board.
+	served := make(chan string, 1)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, "{\"msg\":\"hello from esp32c3 net/http\",\"path\":%q}", r.URL.Path)
+		select {
+		case served <- r.URL.Path:
+		default:
+		}
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "esp32c3 net/http server, try /json\n")
+		select {
+		case served <- r.URL.Path:
+		default:
+		}
 	})
 	// Listen before starting the serve loop so the loopback client below can
 	// dial a bound socket (a goroutine that both listens and serves races the
@@ -109,6 +136,20 @@ func main() {
 		close(serverDone)
 	}()
 	println("HTTP server listening on :8080")
+	heapLine("serving")
+
+	// Server gate: wait for the host curl (the smallest possible request
+	// path: accept + one handler call). The C3 heap is the scarce resource,
+	// so the server is exercised before the client gates allocate a second
+	// HTTP stack on the same heap.
+	println("curl http://" + boardIP + ":8080/json")
+	select {
+	case path := <-served:
+		println("HTTP server served", path)
+		heapLine("served")
+	case <-time.After(45 * time.Second):
+		println("HTTP server: no host request within 45s")
+	}
 
 	// Client gate 1: loopback HTTP (no internet needed).
 	resp, err := http.Get("http://127.0.0.1:8080/json")
@@ -119,6 +160,7 @@ func main() {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	println("HTTP loopback:", resp.Status, len(body), string(body))
+	heapLine("loopback")
 
 	// Client gate 2: reach the same server through the station interface.
 	resp, err = http.Get("http://" + boardIP + ":8080/json")
@@ -140,7 +182,6 @@ func main() {
 	resp.Body.Close()
 	println("HTTP client example.com:", resp.Status, len(body))
 
-	println("curl http://" + boardIP + ":8080/json")
 	select {
 	case <-serverDone:
 		println("FAIL HTTP server exited")
@@ -148,7 +189,7 @@ func main() {
 	default:
 	}
 
-	// Keep serving for the host curl.
+	// Keep serving for a second host curl.
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		time.Sleep(1000 * time.Millisecond)

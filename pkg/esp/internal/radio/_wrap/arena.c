@@ -336,7 +336,7 @@ static void arena_lock_give(void) {
 }
 
 #if defined(__riscv)
-static uint8_t s_static_wifi_arena[60 * 1024] __attribute__((section(".wifiarena"), aligned(16)));
+static uint8_t s_static_wifi_arena[48 * 1024] __attribute__((section(".wifiarena"), aligned(16)));
 #elif defined(__xtensa__)
 /* Xtensa targets run the WiFi blob and mbedTLS out of this pool: the blob
  * keeps ~29 KiB live and a TLS handshake needs another ~40 KiB. */

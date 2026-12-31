@@ -125,6 +125,13 @@ is_selected() {
 	return 1
 }
 
+# Per-demo goroutine stack size (default 8192). The C3 http demo needs
+# eleven 6 KiB stacks to fit the 80 KiB fiber arena: at 8 KiB the arena
+# holds only nine slots.
+declare -A demo_stack=(
+	[esp-http-c3]=6144
+)
+
 out="$(mktemp -d "${TMPDIR:-/tmp}/esp-demos.XXXXXX")"
 trap 'rm -rf "$out"' EXIT
 
@@ -152,8 +159,9 @@ for entry in "${demos[@]}"; do
 	log="$out/$name.log"
 	extra=()
 	[[ -n "$tags" ]] && extra+=(-tags "$tags")
+	stack="${demo_stack[$name]:-8192}"
 	if (cd "$root/_demo/$dir" && "$root/dev/llgo.sh" build \
-		-target "$target" -goroutine-stack-size 8192 "${extra[@]}" -obin \
+		-target "$target" -goroutine-stack-size "$stack" "${extra[@]}" -obin \
 		-o "$out/$name" .) >"$log" 2>&1; then
 		# The Xtensa -bool workaround is not a feature the ARM target machine
 		# that runs the in-process LLVM pass pipeline knows; if it is stamped

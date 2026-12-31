@@ -187,8 +187,15 @@ void __wrap_exit(int code) {
 /* __assert_func is provided by newlib. */
 
 /* newlib stdio (fopen of /dev/stdout in clite) still allocates its FILE
- * buffers through _sbrk, so keep a small dedicated pool. */
+ * buffers through _sbrk, so keep a small dedicated pool. The C3 flash
+ * profile is the SRAM-starved one: clite opens stdout unbuffered (a FILE
+ * struct is ~100 B), and the 3 KiB saved here goes to the GC heap window.
+ * The Xtensa targets keep the 4 KiB pool. */
+#if defined(__riscv)
+static uint8_t s_sbrk_pool[1024] __attribute__((aligned(16)));
+#else
 static uint8_t s_sbrk_pool[4096] __attribute__((aligned(16)));
+#endif
 static size_t s_sbrk_off;
 void *__wrap__sbrk(ptrdiff_t incr) {
     if (incr < 0 || s_sbrk_off + (size_t)incr > sizeof(s_sbrk_pool)) {

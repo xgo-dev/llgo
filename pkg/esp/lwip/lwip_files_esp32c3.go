@@ -5,6 +5,12 @@ package lwip
 // LLGoFiles compiles the lwIP 2.2.0 core/IPv4/DHCP/DNS/socket stack and C glue
 // directly from package-relative paths via ${LLGO_PKG_DIR} (zero external scripts).
 const LLGoFiles = "-I${LLGO_PKG_DIR}/_src/include " +
+	// The C3 has no PSRAM and its SRAM band between .bss and the WiFi
+	// blob's IRAM view is the only GC heap window (42 KiB with the default
+	// 48 KiB lwIP pool). 24 KiB still covers the lwIP input path on this
+	// target (the pool serves pbuf/PCB allocations; overflow is the normal
+	// lwIP drop path) and the freed 24 KiB doubles the heap window.
+	"-DLP_SRAM_POOL_BYTES=24576u " +
 	"-I${LLGO_PKG_DIR}/_include " +
 	"-include sys/fcntl.h " +
 	"-Wno-unused-but-set-variable -Wno-unused-function -Wno-unused-variable -Wno-address-of-packed-member: " +

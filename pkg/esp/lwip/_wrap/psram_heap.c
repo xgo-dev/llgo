@@ -39,7 +39,9 @@ extern uint8_t __psram_bss_end[] __attribute__((weak));
 
 /* Fallback pool for targets without the PSRAM bring-up (esp32c3flash): a
  * static .bss carve so the stack's allocations still land OUTSIDE the Go GC
- * heap. Falling back to libc malloc would route through llgo's
+ * heap. The C3 flash profile passes a smaller LP_SRAM_POOL_BYTES (24 KiB)
+ * because its GC heap window is what net/http is short of; the default
+ * stays 48 KiB for the other targets. Falling back to libc malloc would route through llgo's
  * --wrap=malloc into GC-managed segments, where a pbuf referenced only from
  * a mailbox the collector does not root can be swept mid-flight - observed
  * as pbuf_realloc walking a clobbered chain 108 minutes into an overnight
