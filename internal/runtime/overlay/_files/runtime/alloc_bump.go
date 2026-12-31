@@ -9,10 +9,21 @@ import "unsafe"
 // cframe slabs to minimize Flash and SRAM footprint.
 
 const (
-	gcMaxSmallSize   uintptr = 0
-	gcPhaseMark      uint32  = 1
-	cframeFlagCFrame uint32  = 1
+	gcMaxSmallSize    uintptr = 0
+	gcPhaseMark       uint32  = 1
+	cframeFlagCFrame  uint32  = 1
+	cframeMagicInline uint32  = 0x4346524F // "CFRO" live inline g leaf frame
 )
+
+// cframeHeader mirrors the header layout used by the GC build so the inline
+// leaf-frame code shared with the stackless scheduler compiles with -gc=nogc.
+type cframeHeader struct {
+	magic  uint32
+	class  uint8
+	flags  uint8
+	_      uint16
+	parent unsafe.Pointer
+}
 
 var (
 	gcZeroBase     uintptr
@@ -31,6 +42,12 @@ func gcSTWPark() {}
 
 //go:nosplit
 func gcSTWWait(seq uint32) { _ = seq }
+
+//go:nosplit
+func gcStopTheWorld(self *mState) { _ = self }
+
+//go:nosplit
+func gcStartTheWorld(self *mState) { _ = self }
 
 //go:nosplit
 func gcBeforeFork() {}

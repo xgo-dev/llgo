@@ -34,6 +34,13 @@ func TestBareMetalRuntimeOverlayResolutionAndABIAudit(t *testing.T) {
 			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "gc_heap.go", "gc_mark.go", "gc_sweep.go", "gc_stw.go", "sched.go", "sched_m.go", "sched_runq.go", "atomic.go", "netpoll.go", "netpoll_batch.go", "netpoll_linux.go", "netpoll_darwin.go", "netpoll_other.go"},
 		},
 		{
+			name:        "minimal_nogc_sched_stackless",
+			gcProfile:   "none",
+			scheduler:   "stackless",
+			wantFiles:   []string{"os_baremetal.go", "alloc_bump.go", "chan_sudog.go", "sched_coro.go", "sched_step.go", "timer_poll.go", "freestanding.go"},
+			forbidFiles: []string{"sched_baremetal.go", "alloc.go", "gc_stw.go", "gc_heap.go", "gc_mark.go", "gc_sweep.go", "os_linux.go", "os_darwin.go", "os_windows.go", "eh_dwarf.go"},
+		},
+		{
 			name:        "compact_gc_cooperative",
 			gcProfile:   "compact",
 			scheduler:   "cooperative",
