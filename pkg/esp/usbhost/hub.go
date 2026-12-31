@@ -5,14 +5,21 @@ package usbhost
 import "sync"
 
 const (
-	hubClass             = 9
-	hubPortPowerFeature  = 8
-	hubPortResetFeature  = 4
+	hubClass            = 9
+	hubPortPowerFeature = 8
+	hubPortResetFeature = 4
+	// wPortChange bit positions (USB 2.0 11.14.1.2). A change bit is
+	// acknowledged with CLEAR_FEATURE using a *different* selector: the
+	// change-feature selectors are 16..20 (table 11-17), not the bit
+	// numbers 0..4. Clearing C_PORT_RESET therefore needs selector 20;
+	// selector 16 is C_PORT_CONNECTION.
 	hubCConnection       = 1 << 0
 	hubCEnable           = 1 << 1
 	hubCSuspend          = 1 << 2
 	hubCOverCurrent      = 1 << 3
 	hubCReset            = 1 << 4
+	hubCPortConnFeature  = 16
+	hubCPortResetFeature = 20
 	hubStatusConnected   = 1 << 0
 	hubStatusEnabled     = 1 << 1
 	hubStatusSuspended   = 1 << 2
@@ -102,6 +109,11 @@ type Hub struct {
 	dev  *Device
 	Desc HubDescriptor
 	mu   sync.Mutex
+	// portAddr remembers the bus address last given to each 1-based port
+	// (0 = none). Re-enumerating a port reuses it, so plug/unplug cycles do
+	// not leak addresses and the allocator's 7-bit space does not wrap onto
+	// a device that is still attached.
+	portAddr []uint8
 }
 
 // OpenHub reads the hub descriptor from a device with class 9. Port power
@@ -204,9 +216,18 @@ func (h *Hub) PowerPort(port int, on bool) error {
 	if err := h.setFeature(port, hubPortPowerFeature, on); err != nil {
 		return err
 	}
-	// A hub may not report the port powered until its power switch delay.
+	// A hub may not report the port powered until its power switch delay
+	// (bPwrOn2PwrGood is in 2 ms units). Yield between ticks on baremetal
+	// instead of spinning the cycle counter for up to half a second.
 	if on && h.Desc.PowerOnDelay > 0 {
-		h.dev.c.waitUS(uint32(h.Desc.PowerOnDelay) * 2000)
+		ms := int(h.Desc.PowerOnDelay) * 2
+		if h.dev.c.idle != nil {
+			for i := 0; i < ms; i++ {
+				h.dev.c.idle()
+			}
+		} else {
+			h.dev.c.waitUS(uint32(ms) * 1000)
+		}
 	}
 	return nil
 }
@@ -253,7 +274,7 @@ func (h *Hub) ResetPort(port int) (HubPortStatus, error) {
 			return HubPortStatus{}, err
 		}
 		if st.Change&hubCReset != 0 {
-			_ = h.setFeature(port, hubCReset, false)
+			_ = h.setFeature(port, hubCPortResetFeature, false)
 			return h.PortStatus(port)
 		}
 		h.dev.c.waitPollIdle()
@@ -286,10 +307,25 @@ func (h *Hub) EnumeratePort(port int) (*Device, error) {
 	if st.Speed != h.dev.Speed {
 		return nil, ErrHubSplit
 	}
-	addr, err := h.dev.c.allocateAddress()
-	if err != nil {
-		return nil, err
+	h.mu.Lock()
+	if h.portAddr == nil {
+		h.portAddr = make([]uint8, int(h.Desc.NumPorts)+1)
 	}
+	var addr uint8
+	if port < len(h.portAddr) {
+		addr = h.portAddr[port]
+	}
+	if addr == 0 {
+		addr, err = h.dev.c.allocateAddress()
+		if err != nil {
+			h.mu.Unlock()
+			return nil, err
+		}
+		if port < len(h.portAddr) {
+			h.portAddr[port] = addr
+		}
+	}
+	h.mu.Unlock()
 	return h.dev.c.enumerateDevice(st.Speed, addr, h, port)
 }
 

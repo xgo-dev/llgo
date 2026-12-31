@@ -38,6 +38,8 @@ type fakeDevice struct {
 
 	lineCoding    []byte
 	cdcLineState  uint16
+	ifaceAlt      uint8
+	ifaceAltNum   uint8
 	mscMaxLUN     byte
 	maxLUNStall   bool
 	hubDesc       []byte
@@ -633,6 +635,8 @@ func (f *fakeController) handleSetup(setup [8]byte) {
 	case typ == 0 && rcp == 0 && req == 0: // GET_STATUS
 		f.ctrl.resp = []byte{0, 0}
 	case typ == 0 && rcp == 1 && req == 11: // SET_INTERFACE
+		f.dev.ifaceAlt = uint8(wValue)
+		f.dev.ifaceAltNum = uint8(wIndex)
 	case typ == 1 && rcp == 1 && req == 0x0b: // HID SET_PROTOCOL
 		f.dev.hidProtocol = uint8(wValue)
 	case typ == 1 && rcp == 1 && req == 0x0a: // HID SET_IDLE
@@ -695,10 +699,13 @@ func (f *fakeController) handleSetup(setup [8]byte) {
 				}
 			}
 		case 1: // CLEAR_FEATURE
-			if feat == int(hubPortPowerFeature) {
+			switch feat {
+			case int(hubPortPowerFeature):
 				f.dev.hubStatus[i] &^= hubStatusPower
-			} else if feat == int(hubCReset) {
+			case int(hubCPortResetFeature):
 				f.dev.hubChange[i] &^= hubCReset
+			case int(hubCPortConnFeature):
+				f.dev.hubChange[i] &^= hubCConnection
 			}
 		}
 	case typ == 2:

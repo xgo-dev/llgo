@@ -442,14 +442,18 @@ func (m *MSC) Read(offset uint32, dst []byte) error {
 func (m *MSC) readBytesLocked(offset uint32, dst []byte) error {
 	bs := m.BlockSize
 	total := uint64(m.Blocks) * uint64(bs)
-	if bs == 0 || uint64(offset)+uint64(len(dst)) > total {
+	// The fs.Device adapter takes a 32-bit offset: the end of the range
+	// must also fit in 32 bits, otherwise the byte position below would
+	// wrap and silently read the wrong block on a disk larger than 4 GiB.
+	end := uint64(offset) + uint64(len(dst))
+	if bs == 0 || end > total || end > 0xffffffff {
 		return ErrInvalidDescriptor
 	}
 	tmp := make([]byte, bs)
 	for done := 0; done < len(dst); {
-		pos := offset + uint32(done)
-		lba := pos / bs
-		in := int(pos % bs)
+		pos := uint64(offset) + uint64(done)
+		lba := uint32(pos / uint64(bs))
+		in := int(pos % uint64(bs))
 		take := int(bs) - in
 		if take > len(dst)-done {
 			take = len(dst) - done
@@ -481,14 +485,15 @@ func (m *MSC) Write(offset uint32, src []byte) error {
 func (m *MSC) writeBytesLocked(offset uint32, src []byte) error {
 	bs := m.BlockSize
 	total := uint64(m.Blocks) * uint64(bs)
-	if bs == 0 || uint64(offset)+uint64(len(src)) > total {
+	end := uint64(offset) + uint64(len(src))
+	if bs == 0 || end > total || end > 0xffffffff {
 		return ErrInvalidDescriptor
 	}
 	tmp := make([]byte, bs)
 	for done := 0; done < len(src); {
-		pos := offset + uint32(done)
-		lba := pos / bs
-		in := int(pos % bs)
+		pos := uint64(offset) + uint64(done)
+		lba := uint32(pos / uint64(bs))
+		in := int(pos % uint64(bs))
 		take := int(bs) - in
 		if take > len(src)-done {
 			take = len(src) - done

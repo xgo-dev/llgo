@@ -126,6 +126,45 @@ func TestCDCACM(t *testing.T) {
 	}
 }
 
+// TestCDCAlternateSetting covers a CDC data interface whose bulk endpoints
+// live in alternate setting 1 (alt 0 has none): the driver must select that
+// setting before using the endpoints.
+func TestCDCAlternateSetting(t *testing.T) {
+	cfg := []byte{9, DescConfig, 50, 0, 1, 1, 0, 0x80, 50}
+	ctrl := []byte{9, DescInterface, 0, 0, 0, 2, 2, 1, 0}
+	alt0 := []byte{9, DescInterface, 1, 0, 0, 10, 0, 0, 0}
+	alt1 := []byte{9, DescInterface, 1, 1, 2, 10, 0, 0, 0}
+	epIn := []byte{7, DescEndpoint, 0x82, 2, 64, 0, 0}
+	epOut := []byte{7, DescEndpoint, 0x02, 2, 64, 0, 0}
+	blob := append([]byte{}, cfg...)
+	for _, part := range [][]byte{ctrl, alt0, alt1, epIn, epOut} {
+		blob = append(blob, part...)
+	}
+	f := newFakeDevice()
+	f.devDesc = hidDeviceDescriptor()
+	f.devDesc[4] = 2
+	f.cfgDesc = blob
+	fc := newFakeController(f)
+	dev := enumerateOK(t, fc)
+	s, err := OpenSerial(dev)
+	if err != nil {
+		t.Fatalf("OpenSerial: %v", err)
+	}
+	if fc.dev.ifaceAlt != 1 || fc.dev.ifaceAltNum != 1 {
+		t.Fatalf("SET_INTERFACE = (iface %d, alt %d), want (1, 1)", fc.dev.ifaceAltNum, fc.dev.ifaceAlt)
+	}
+	if s.epIn.Address != 0x82 || s.epOut.Address != 0x02 {
+		t.Fatalf("endpoints: %+v %+v", s.epIn, s.epOut)
+	}
+	// A SET_INTERFACE STALL is propagated out of OpenSerial.
+	f.stallReq = 11
+	fc2 := newFakeController(f)
+	dev2 := enumerateOK(t, fc2)
+	if _, err := OpenSerial(dev2); !errors.Is(err, ErrStall) {
+		t.Fatalf("stalled SET_INTERFACE err = %v", err)
+	}
+}
+
 func cdcACMConfigBlob() []byte {
 	cfg := []byte{9, DescConfig, 41, 0, 1, 1, 0, 0x80, 50}
 	ctrl := []byte{9, DescInterface, 0, 0, 0, 2, 2, 1, 0}

@@ -249,6 +249,16 @@ func TestMSCReadWriteAndBlockDevice(t *testing.T) {
 	if err := m.EraseSector(16); !errors.Is(err, ErrInvalidDescriptor) {
 		t.Fatalf("EraseSector range err = %v", err)
 	}
+	// On a disk larger than 4 GiB the byte adapter still takes a 32-bit
+	// offset: a range that runs past 0xffffffff must be rejected instead of
+	// wrapping to block 0.
+	huge := &MSC{dev: m.dev, Blocks: 0xffffffff, BlockSize: 512}
+	if err := huge.Read(0xffffff00, make([]byte, 512)); !errors.Is(err, ErrInvalidDescriptor) {
+		t.Fatalf("Read 32-bit wrap err = %v", err)
+	}
+	if err := huge.Write(0xffffff00, make([]byte, 512)); !errors.Is(err, ErrInvalidDescriptor) {
+		t.Fatalf("Write 32-bit wrap err = %v", err)
+	}
 }
 
 func TestMSCErrorsAndClose(t *testing.T) {

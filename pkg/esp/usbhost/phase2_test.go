@@ -176,6 +176,36 @@ func TestHubOpenPortsAndEnumerateAll(t *testing.T) {
 	if child.Address != 2 || child.parent != hub || child.Port != 1 {
 		t.Fatalf("child: addr=%d parent=%p port=%d", child.Address, child.parent, child.Port)
 	}
+	// Re-enumerating the same port reuses its address (plug/unplug cycles
+	// must not consume new addresses), while another port gets a new one.
+	again, err := hub.EnumeratePort(1)
+	if err != nil || again.Address != child.Address {
+		t.Fatalf("re-enumerate port 1: addr=%d err=%v, want %d", again.Address, err, child.Address)
+	}
+	f.dev.hubStatus[1] = hubStatusPower | hubStatusConnected | hubStatusEnabled
+	if _, err := hub.EnumeratePort(2); err != nil {
+		t.Fatalf("EnumeratePort(2): %v", err)
+	}
+	if hub.portAddr[2] != 3 {
+		t.Fatalf("port 2 address = %d, want 3", hub.portAddr[2])
+	}
+	// The power-on delay yields through the idle hook when installed and
+	// falls back to the cycle-counter wait otherwise.
+	f.dev.hubStatus[0] &^= hubStatusPower
+	idle := 0
+	h.c.idle = func() { idle++ }
+	hub.Desc.PowerOnDelay = 2 // bPwrOn2PwrGood is in 2 ms units -> 4 ms
+	if err := hub.PowerPort(1, true); err != nil || idle != 4 {
+		t.Fatalf("PowerPort delay: idle=%d err=%v, want 4", idle, err)
+	}
+	h.c.idle = nil
+	us := 0
+	h.c.waitUS = func(n uint32) { us += int(n) }
+	f.dev.hubStatus[0] &^= hubStatusPower
+	if err := hub.PowerPort(1, true); err != nil || us != 4000 {
+		t.Fatalf("PowerPort waitUS: us=%d err=%v, want 4000", us, err)
+	}
+	h.c.waitUS = func(uint32) {}
 	// Speed mismatch is rejected before enumeration.
 	f2 := newHIDFake()
 	f2.dev.devDesc[4] = 9
@@ -213,6 +243,16 @@ func TestHubOpenPortsAndEnumerateAll(t *testing.T) {
 	}
 	if _, err := hub3.ResetPort(1); err != nil {
 		t.Fatalf("ResetPort: %v", err)
+	}
+	// CLEAR_FEATURE must use the C_PORT_RESET change-feature selector (20),
+	// not the wPortChange bit position (16 = C_PORT_CONNECTION): the change
+	// bit has to be acknowledged or the next reset sees a stale bit and
+	// returns before the hub finishes resetting the port.
+	if f3.dev.hubChange[0]&hubCReset != 0 {
+		t.Fatalf("ResetPort left C_PORT_RESET set: change=%#x", f3.dev.hubChange[0])
+	}
+	if st, err := hub3.ResetPort(1); err != nil || st.Change&hubCReset != 0 {
+		t.Fatalf("second ResetPort: %+v %v", st, err)
 	}
 	// Disconnected port and stuck reset timeout.
 	f4 := newHIDFake()

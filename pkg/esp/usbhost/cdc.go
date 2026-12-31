@@ -67,11 +67,13 @@ func OpenSerial(dev *Device) (*Serial, error) {
 		return nil, ErrNotSupported
 	}
 	var ctrl *InterfaceDescriptor
+	ctrlCfg := -1
 	for ci := range dev.Configs {
 		for ii := range dev.Configs[ci].Interfaces {
 			it := &dev.Configs[ci].Interfaces[ii]
 			if it.Class == cdcClassComm && it.SubClass == cdcSubClass && it.Protocol == cdcProtocol {
 				ctrl = it
+				ctrlCfg = ci
 				break
 			}
 		}
@@ -82,28 +84,46 @@ func OpenSerial(dev *Device) (*Serial, error) {
 	if ctrl == nil {
 		return nil, ErrNoSerial
 	}
+	// The data interface must come from the same configuration as the
+	// control interface, and its bulk endpoints may live in a non-default
+	// alternate setting: prefer setting 0, otherwise remember the setting
+	// to select before the first transfer.
 	var epIn, epOut EndpointDescriptor
 	haveIn, haveOut := false, false
-	for ci := range dev.Configs {
-		for ii := range dev.Configs[ci].Interfaces {
-			it := &dev.Configs[ci].Interfaces[ii]
-			if it.Class != cdcClassData {
+	dataNum, dataAlt := uint8(0), uint8(0)
+	for ii := range dev.Configs[ctrlCfg].Interfaces {
+		it := &dev.Configs[ctrlCfg].Interfaces[ii]
+		if it.Class != cdcClassData {
+			continue
+		}
+		var in, out EndpointDescriptor
+		hin, hout := false, false
+		for _, ep := range it.Endpoints {
+			if ep.Type() != epTypeBulk {
 				continue
 			}
-			for _, ep := range it.Endpoints {
-				if ep.Type() != epTypeBulk {
-					continue
-				}
-				if ep.IsIn() && !haveIn {
-					epIn, haveIn = ep, true
-				} else if !ep.IsIn() && !haveOut {
-					epOut, haveOut = ep, true
-				}
+			if ep.IsIn() && !hin {
+				in, hin = ep, true
+			} else if !ep.IsIn() && !hout {
+				out, hout = ep, true
 			}
+		}
+		if !hin || !hout {
+			continue
+		}
+		epIn, epOut, haveIn, haveOut = in, out, true, true
+		dataNum, dataAlt = it.Number, it.AlternateSetting
+		if dataAlt == 0 {
+			break
 		}
 	}
 	if !haveIn || !haveOut {
 		return nil, ErrNoSerial
+	}
+	if dataAlt != 0 {
+		if err := dev.SetInterface(dataNum, dataAlt); err != nil {
+			return nil, err
+		}
 	}
 	s := &Serial{
 		dev:     dev,
