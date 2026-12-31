@@ -15,7 +15,7 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 
 | Package | Bare-Metal Targets | Underlying Stack | Notes |
 |---|---|---|---|
-| `pkg/esp/wifi` | ESP32-C3, ESP32-S3, ESP32-S31 | `pkg/esp/internal/radio` (`v6.1.1` blobs) + `pkg/esp/lwip` | STA scan/connect, DHCP, SoftAP + bare-metal DHCP server (`192.168.4.1/24`), RSSI, exponential-backoff auto-reconnect, true `libcoexist.a` software coex with BLE |
+| `pkg/esp/wifi` | ESP32-C3, ESP32-S3, ESP32-S31 | `pkg/esp/internal/radio` (`v6.1.1` blobs) + `pkg/esp/lwip` | STA scan/connect, DHCP, SoftAP + bare-metal DHCP server (`192.168.4.1/24`), RSSI, exponential-backoff auto-reconnect, promiscuous capture, true `libcoexist.a` software coex with BLE |
 | Go stdlib `net` / `pkg/esp/net` | ESP32-C3, ESP32-S3, ESP32-S31 | `pkg/esp/lwip` (lwIP raw API) | `net.Dial`, `net.Listen`, `net.LookupHost`, `net.ListenPacket` (`TCP`/`UDP`/`DNS`) over bare-metal lwIP |
 | `pkg/esp/tls` | ESP32-C3, ESP32-S3, ESP32-S31 | `pkg/esp/internal/mbedtls` (Mbed TLS 4.1.1, `v6.1.1`) | Client TLS 1.2/1.3, X.509 PEM/DER & SNI/SAN verification, certificate dates enforced once `pkg/esp/wallclock` is anchored, hardware TRNG, `DialNetConn` stdlib `net.Conn` adapter (~1.3 KiB BSS) |
 | `pkg/esp/sntp` | ESP32-C3, ESP32-S3, ESP32-S31 | `pkg/esp/net` UDP | Minimal SNTPv4 client (port 123); `Sync` anchors `pkg/esp/wallclock` so TLS validates certificate validity dates |
@@ -128,7 +128,7 @@ pkg/esp/<name>/
 
 - `pkg/esp/internal/blobs/esp32c3`: ESP-IDF `v6.1.1` ESP32-C3 WiFi/PHY/Coex/BT blobs + `MANIFEST.sha256`.
 - `pkg/esp/internal/blobs/esp32s31`: ESP-IDF `v6.1.1` ESP32-S31 BTDM blobs + prebuilt `libbluedroid_btdm.a` + reproducible `//go:generate` build script (`build-bluedroid-v611.sh`) + `llgo_bluedroid_cfg_hash` link-time guard.
-- `pkg/esp/internal/radio`: Bare-metal WiFi/Coex OSAL & ISR framework for ESP32-C3 and ESP32-S3 (the S31 path lives in its own chip files).
+- `pkg/esp/internal/radio`: Bare-metal WiFi/Coex framework for ESP32-C3, ESP32-S3 and ESP32-S31. Shared semantics live in `semantics/` (OSAL contracts, event post, WiFi config/event decoding, netif gating); per-target adapters keep the chip-specific OSAL/ISR/RF glue.
 - `pkg/esp/internal/nimble`: Bare-metal NimBLE NPL & BTDM VHCI bridge for ESP32-C3 and ESP32-S3.
 - `pkg/esp/internal/bluedroid`: Shared bare-metal BTDM/Bluedroid OSAL & refcounted lifecycle coordinator for ESP32-S31.
 - `pkg/esp/internal/regscheck`: Register-table cross-check tool (Go tables vs ESP-IDF SOC headers), run by `check.sh`.

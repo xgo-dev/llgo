@@ -3,7 +3,8 @@
 package radio
 
 // Bare-metal implementation of the llgo_wifi_* C ABI (ABI version 2) consumed
-// by pkg/esp/wifi on esp32c3-flash and esp32s31 without FreeRTOS or ESP-IDF.
+// by pkg/esp/wifi on esp32c3-flash, esp32s3 and esp32s31 without FreeRTOS or
+// ESP-IDF.
 
 import (
 	"sync/atomic"
@@ -373,10 +374,10 @@ func llgo_wifi_scan_fetch(out *glueApInfo, max int32, count *int32) int32 {
 }
 
 // psMode is the mode the last successful SetPowerSave selected (0 =
-// WIFI_PS_NONE, the mode Start leaves the driver in). Start and the scan
-// freeze have to force WIFI_PS_NONE for the blob's own reasons, so the
-// driver's copy is not authoritative across them; this mirror is what Start
-// re-applies once the radio is up.
+// WIFI_PS_NONE, the mode Start leaves the driver in). The target init forces
+// WIFI_PS_NONE for the blob's own reasons, so the driver's copy is not
+// authoritative after start; this mirror is what Start re-applies once the
+// radio is up.
 var psMode atomic.Int32
 
 //export llgo_wifi_set_ps
