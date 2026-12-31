@@ -16,15 +16,15 @@ import (
 // ScratchBuffer is the timing-noise scratch buffer of the SP 800-90B entropy
 // source. The stdlib declares it as 32 MiB of static .bss so that the access
 // pattern spreads over a huge address range; embedded targets cannot afford
-// that, so LLGo shrinks it to 64 KiB. Its contents do not matter.
-type ScratchBuffer [1 << 16]byte
+// that, so LLGo shrinks it to 4 KiB. Its contents do not matter.
+type ScratchBuffer [1 << 12]byte
 
 // scratchBits mirrors log2(len(ScratchBuffer{})) for the index mask in Sample.
-const scratchBits = 16
+const scratchBits = 12
 
 // Sample is the stdlib Sample with the index mask adapted to the shrunken
 // ScratchBuffer: the stdlib version masks the LCG output with 1<<25-1 and
-// would write out of bounds against the 64 KiB buffer.
+// would write out of bounds against the shrunken buffer.
 func (s *source) Sample() uint8 {
 	memory, lcgState := s.memory, s.lcgState
 	if memory == nil { // remove the nil check from the inlined touchMemory calls
