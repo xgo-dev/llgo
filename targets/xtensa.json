@@ -1,12 +1,11 @@
 {
 	"llvm-target": "xtensa",
 	"goos": "linux",
-	"goarch": "arm",
+	"goarch": "xtensa",
 	"build-tags": [
 		"xtensa",
 		"baremetal",
-		"linux",
-		"arm"
+		"linux"
 	],
 	"gc": "conservative",
 	"scheduler": "none",

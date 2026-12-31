@@ -119,7 +119,7 @@ func newBuildContext(cfg *Config, goMinor int) *buildContext {
 
 	if spec != nil {
 		for _, bt := range spec.BuildTags {
-			if bt == "" || (isBareMetal && isMaskedBareMetalTag(bt)) {
+			if bt == "" || (isBareMetal && isMaskedBareMetalTag(bt, goarch)) {
 				continue
 			}
 			tags[bt] = true
@@ -719,10 +719,16 @@ func isUnixOS(goos string) bool {
 	return false
 }
 
-// isMaskedBareMetalTag reports whether tag is a known GOOS or the derived
-// "unix" tag that must not leak from board JSON build-tags when GOOS is "none".
-func isMaskedBareMetalTag(tag string) bool {
-	return knownOS[tag] || tag == "unix"
+// isMaskedBareMetalTag reports whether tag is a known GOOS, the derived
+// "unix" tag, or an architecture tag other than goarch. Legacy TinyGo board
+// JSONs carry stale host tags (e.g. "linux" and "arm" on every MCU board),
+// and a leaked architecture tag would select GOROOT files naming a foreign
+// instruction set (internal/runtime/atomic/atomic_arm.s on riscv32).
+func isMaskedBareMetalTag(tag, goarch string) bool {
+	if knownOS[tag] || tag == "unix" {
+		return true
+	}
+	return knownArch[tag] && tag != goarch
 }
 
 var knownOS = map[string]bool{
@@ -735,9 +741,9 @@ var knownOS = map[string]bool{
 
 var knownArch = map[string]bool{
 	"386": true, "amd64": true, "amd64p32": true, "arm": true, "armbe": true,
-	"arm64": true, "arm64be": true, "loong64": true, "mips": true,
+	"arm64": true, "arm64be": true, "avr": true, "loong64": true, "mips": true,
 	"mipsle": true, "mips64": true, "mips64le": true, "mips64p32": true,
 	"mips64p32le": true, "ppc": true, "ppc64": true, "ppc64le": true,
-	"riscv": true, "riscv64": true, "s390": true, "s390x": true,
-	"sparc": true, "sparc64": true, "wasm": true,
+	"riscv": true, "riscv32": true, "riscv64": true, "s390": true, "s390x": true,
+	"sparc": true, "sparc64": true, "wasm": true, "xtensa": true,
 }

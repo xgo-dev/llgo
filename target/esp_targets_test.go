@@ -3,6 +3,7 @@ package target_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +17,14 @@ func TestESPTargetsBringUpMatrix(t *testing.T) {
 		"esp32s3", "esp32s3-psram",
 		"esp32s31", "esp32s31-flash", "esp32s31-f", "esp32s31-f-flash",
 	}
+	// GOARCH names the CPU family so GOROOT file selection and arch build
+	// tags line up with the codegen triple (legacy TinyGo JSONs used "arm").
+	wantGOARCH := map[string]string{
+		"esp32c3": "riscv32", "esp32c3-flash": "riscv32", "esp32c3-flash-basic": "riscv32", "esp32c3-emu": "riscv32",
+		"esp32s3": "xtensa", "esp32s3-psram": "xtensa",
+		"esp32s31": "riscv32", "esp32s31-flash": "riscv32", "esp32s31-f": "riscv32", "esp32s31-f-flash": "riscv32",
+		"esp32": "xtensa",
+	}
 	for _, name := range names {
 		spec, err := target.ResolveWithTargetsDir("", "", name, targetsDir)
 		if err != nil {
@@ -24,6 +33,12 @@ func TestESPTargetsBringUpMatrix(t *testing.T) {
 		}
 		if !spec.IsBareMetal() {
 			t.Errorf("%s: IsBareMetal = false", name)
+		}
+		if spec.GOARCH != wantGOARCH[name] {
+			t.Errorf("%s: GOARCH = %q, want %q", name, spec.GOARCH, wantGOARCH[name])
+		}
+		if slices.Contains(spec.BuildTags, "arm") {
+			t.Errorf("%s: stale arm build tag leaked into %v", name, spec.BuildTags)
 		}
 		for _, tag := range spec.BuildTags {
 			if tag == "llgo.baremetal.fiber" || tag == "llgo.baremetal.stdio" {

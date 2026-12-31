@@ -339,6 +339,22 @@ func TestUseTargetESPClangPathsOffline(t *testing.T) {
 	}
 }
 
+func TestNormalizeLibraryNameNoneSentinel(t *testing.T) {
+	cases := map[string]string{
+		"":             "",
+		"none":         "",
+		"None":         "",
+		"  none  ":     "",
+		"newlib-esp32": "newlib-esp32",
+		"picolibc":     "picolibc",
+	}
+	for in, want := range cases {
+		if got := normalizeLibraryName(in); got != want {
+			t.Errorf("normalizeLibraryName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestUseTargetESPClangDownloadError(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)

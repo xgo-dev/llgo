@@ -11,6 +11,17 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
+// normalizeLibraryName maps the bare-metal target sentinel "none" (meaning
+// "no libc" / "no runtime library", as the linker already interprets it) to
+// the empty name, so it is skipped instead of being resolved as a library.
+func normalizeLibraryName(name string) string {
+	name = strings.TrimSpace(name)
+	if strings.EqualFold(name, "none") {
+		return ""
+	}
+	return name
+}
+
 // getCanonicalArchName returns the canonical architecture name for a target triple.
 func getCanonicalArchName(triple string) string {
 	arch := strings.Split(triple, "-")[0]
@@ -267,9 +278,12 @@ func useTarget(
 		ldflags = append(ldflags, "-T", spec.LinkerScript)
 	}
 
+	libcName := normalizeLibraryName(spec.Libc)
+	rtlibName := normalizeLibraryName(spec.RTLib)
+
 	var libcIncludeDir []string
 	var compiledLibraryKey string
-	if spec.Libc != "" || spec.RTLib != "" {
+	if libcName != "" || rtlibName != "" {
 		var compilerKey string
 		compilerKey, err = compilerCacheKey(export.CC)
 		if err != nil {
@@ -280,12 +294,12 @@ func useTarget(
 	ldflags = append(ldflags, "-L", llgoRoot)
 
 	baseDir := cfg.CrosscompileCacheDir()
-	if spec.Libc != "" {
+	if libcName != "" {
 		var outputDir string
 		var libcLDFlags []string
 		var compileConfig compile.CompileConfig
 
-		outputDir, compileConfig, err = getLibcCompileConfigByName(baseDir, spec.Libc, llvmTarget, cpu, compiledLibraryKey)
+		outputDir, compileConfig, err = getLibcCompileConfigByName(baseDir, libcName, llvmTarget, cpu, compiledLibraryKey)
 		if err != nil {
 			return
 		}
@@ -302,10 +316,10 @@ func useTarget(
 		ldflags = append(ldflags, libcLDFlags...)
 
 		libcIncludeDir = compileConfig.ExportCFlags
-		export.Libc = spec.Libc
+		export.Libc = libcName
 	}
 
-	if spec.RTLib != "" {
+	if rtlibName != "" {
 		var outputDir string
 		var rtLibLDFlags []string
 		var compileConfig compile.CompileConfig
@@ -314,13 +328,13 @@ func useTarget(
 		// The archive identity must also cover the contents of repo-vendored
 		// rtlib sources (unlike the version-pinned downloads, those can change
 		// between builds): the compile step only stats the archive.
-		rtHashes, hashErr := rtlibVendoredHashes(baseDir, spec.RTLib, llvmTarget, llgoRoot)
+		rtHashes, hashErr := rtlibVendoredHashes(baseDir, rtlibName, llvmTarget, llgoRoot)
 		if hashErr != nil {
 			err = hashErr
 			return
 		}
 		rtKey = compiledLibraryCacheKey(rtKey, rtHashes)
-		outputDir, compileConfig, err = getRTCompileConfigByName(baseDir, spec.RTLib, llvmTarget, rtKey, llgoRoot)
+		outputDir, compileConfig, err = getRTCompileConfigByName(baseDir, rtlibName, llvmTarget, rtKey, llgoRoot)
 		if err != nil {
 			return
 		}
