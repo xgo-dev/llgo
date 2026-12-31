@@ -31,6 +31,7 @@ const (
 // STW scan words regardless of open FD count. rg/wg only store nil, static BSS
 // sentinels, or *g pointers already rooted in rtSched.allG / mainG / extNode.
 type pollDesc struct {
+	_          rtNotInHeap
 	fd         uintptr
 	atomicInfo uint32         // Atomic summary of closing / rd<0 / wd<0 (pollInfo* bits)
 	writeState uint32         // Atomic lazy write-arming state: 0=unarmed, 1=oneshot, 2=disarmed, 3=sticky

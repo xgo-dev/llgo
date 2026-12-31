@@ -208,7 +208,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	recordLoadFrom := func(ptr, loadedVal ssa.ValueID) {
-		if ptr == ssa.NoValue || !fn.Value(loadedVal).Type().HasPointers() {
+		if ptr == ssa.NoValue || !fn.Value(loadedVal).Type().HasAnyPointer() {
 			return
 		}
 		loadSites = append(loadSites, loadSite{ptr: ptr, loadedVal: loadedVal})
@@ -275,7 +275,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if v.NumArgs() > 0 {
 					src := v.Arg(0)
 					dstT := resultDataType(v)
-					if dstT.Valid() && dstT.Kind() == goir.TypeUintptr && src.Type().HasPointers() {
+					if dstT.Valid() && dstT.Kind() == goir.TypeUintptr && src.Type().HasAnyPointer() {
 						if lazyUsers == nil {
 							lazyUsers = goir.BuildValueUsers(fn)
 						}
@@ -312,7 +312,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					argID := v.ArgID(ai)
 					addAlias(argID, vid)
 					argT := v.Arg(ai).Type()
-					if argT.HasPointers() && !isDirectIfaceWordType(argT) {
+					if argT.HasAnyPointer() && !isDirectIfaceWordType(argT) {
 						storedIntoRoot[vid] = append(storedIntoRoot[vid], argID)
 					}
 				}
@@ -344,7 +344,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					addAlias(v.ArgID(0), vid)
 					elemHasPtrs := true
 					if st := v.Arg(0).Type(); st.Kind() == goir.TypeSlice {
-						elemHasPtrs = st.Elem().HasPointers()
+						elemHasPtrs = st.Elem().HasAnyPointer()
 					}
 					if elemHasPtrs {
 						baseOp := v.Arg(0).Op()
@@ -371,7 +371,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					src := v.ArgID(1)
 					mutated[dst] = true
 					srcT := fn.Value(src).Type()
-					if srcT.Kind() != goir.TypePointer || srcT.Elem().HasPointers() {
+					if srcT.Kind() != goir.TypePointer || srcT.Elem().HasAnyPointer() {
 						recordStore(dst, src)
 					}
 				}
@@ -390,7 +390,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 						srcT := fn.Value(src).Type()
 						// Copying between slices with pointer-bearing elements (e.g. copy([]*T, []*T))
 						// transfers stored pointers from src into dst; copying scalar bytes (e.g. string/[]byte) does not.
-						if srcT.Kind() != goir.TypeString && (srcT.Kind() != goir.TypeSlice || srcT.Elem().HasPointers()) {
+						if srcT.Kind() != goir.TypeString && (srcT.Kind() != goir.TypeSlice || srcT.Elem().HasAnyPointer()) {
 							recordStore(dst, src)
 						}
 					}
@@ -437,7 +437,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 						recordLoadFrom(dst, vid)
 					}
 					for ai := 1; ai < v.NumArgs(); ai++ {
-						if v.Arg(ai).Type().HasPointers() {
+						if v.Arg(ai).Type().HasAnyPointer() {
 							recordStore(dst, v.ArgID(ai))
 						}
 					}

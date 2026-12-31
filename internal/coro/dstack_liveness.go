@@ -21,7 +21,7 @@ type dstackSlotProj struct {
 }
 
 func canCarryDStackPtr(t goir.Type) bool {
-	return !t.Valid() || t.HasPointers() || t.Kind() == goir.TypeUintptr
+	return !t.Valid() || t.HasAnyPointer() || t.Kind() == goir.TypeUintptr
 }
 
 func lookupFuncMaySafepoint(pkg *goir.Package, facts *ipa.ProgramFacts, sym string) bool {

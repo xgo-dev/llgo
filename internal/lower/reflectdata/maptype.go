@@ -227,10 +227,16 @@ func (e *emitter) emitSyntheticSliceType(elem goir.Type, recordTypelink bool) st
 		return sym
 	}
 	ws, cs := e.wordSize, e.abiTypeSize
-	gcSym := e.internGCData([]byte{1})
+	ptrBytes := ws
+	var gcSym string
+	if elem.IsNotInHeap() {
+		ptrBytes = 0
+	} else {
+		gcSym = e.internGCData([]byte{1})
+	}
 	b := newTypeDescBuilder(e, e.kindDescriptorSize(goir.TypeSlice))
 	b.writeABITypeHeader(
-		3*ws, ws, typeHash32(desc),
+		3*ws, ptrBytes, typeHash32(desc),
 		0, uint8(ws), uint8(ws), goirToABIKind[goir.TypeSlice],
 		"", gcSym, strText, false,
 	)
@@ -292,7 +298,13 @@ func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []conc
 	e.symCanonical[sym] = desc
 
 	ws, cs := e.wordSize, e.abiTypeSize
-	gcSym := e.internGCData([]byte{1})
+	ptrBytes := ws
+	var gcSym string
+	if elem.IsNotInHeap() {
+		ptrBytes = 0
+	} else {
+		gcSym = e.internGCData([]byte{1})
+	}
 	kindEnd := e.kindDescriptorSize(goir.TypePointer)
 	uncommonOff := kindEnd
 	methodsOff := uncommonOff + 16
@@ -300,22 +312,24 @@ func (e *emitter) emitSyntheticPtrTypeWithMethods(elem goir.Type, methods []conc
 
 	var tflag uint8 = tflagRegularMemory | tflagUncommon
 	kind := goirToABIKind[goir.TypePointer]
-	if e.goMinor >= 26 {
-		tflag |= tflagDirectIface
-	} else {
-		kind |= abiKindDirectIface
+	if !elem.IsNotInHeap() {
+		if e.goMinor >= 26 {
+			tflag |= tflagDirectIface
+		} else {
+			kind |= abiKindDirectIface
+		}
 	}
 
 	strText := "*" + formatGoTypeString(elem, e.pkgNames, nil)
 	b := newTypeDescBuilder(e, fixedEnd)
 	b.writeABITypeHeader(
-		ws, ws, typeHash32(desc),
+		ws, ptrBytes, typeHash32(desc),
 		tflag, uint8(ws), uint8(ws), kind,
 		e.ensureRegularMemEqFuncVal(ws), gcSym, strText, isTypeNameExported(elem),
 	)
 	b.putPtr(cs, e.typeSym(elem))
 	ownerVisible := e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(elem)
-	e.writeUncommonMethods(b, goir.Type{}, typeDeclPkgPath(elem), methods, uncommonOff, methodsOff, ownerVisible)
+	e.writeUncommonMethods(b, goir.Type{}, elem, typeDeclPkgPath(elem), methods, uncommonOff, methodsOff, ownerVisible)
 	b.finishWithLinkage(sym, linkage, e.symVis())
 	e.recordSyntheticElemTypelink(elem, sym, strText)
 	return sym

@@ -677,6 +677,10 @@ func (fl *funcLowerer) computeNoInBounds(rpo []ssa.BlockID) {
 // emitHeapTempAlloc allocates a zeroed GC-managed buffer for an oversized
 // aggregate (> maxStackSlotBytes) at the point of use rather than on the stack.
 func (fl *funcLowerer) emitHeapTempAlloc(blk ssa.BlockID, elemT goir.Type, src goir.Value) ssa.ValueID {
+	if elemT.Valid() && elemT.IsNotInHeap() {
+		fl.recordErr(fl.notInHeapAllocErr(elemT))
+		return fl.lirFn.AddValue(blk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+	}
 	szVal := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.wordT, max(elemT.Size(), 1), "")
 	var callID ssa.ValueID
 	if !elemT.HasPointers() {
@@ -705,6 +709,12 @@ func (fl *funcLowerer) resolveSRetSlot(v goir.Value, ls loweredSig) ssa.ValueID 
 	resTypes := fl.dataResultTypes(v)
 	if len(resTypes) == 1 {
 		return fl.emitHeapTempAlloc(fl.curBlk, resTypes[0], v)
+	}
+	for _, rt := range resTypes {
+		if rt.Valid() && rt.IsNotInHeap() {
+			fl.recordErr(fl.notInHeapAllocErr(rt))
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+		}
 	}
 	rttiSym := fl.pl.internMultiSRetRTTI(resTypes, ls.sretResultOffset, ls.sretSize)
 	szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, max(ls.sretSize, 1), "")

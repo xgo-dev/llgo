@@ -131,8 +131,8 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 	}
 
 	excluded := []string{
-		"runtime.gcSmallSpans",
-		"runtime.cframeSlabs",
+		"runtime.gcMarkNewSpans",
+		"runtime.cframeFree",
 		"runtime.gMainM",
 		"runtime.rtAllM",
 		"runtime.rtNetpollOwnerM",
@@ -147,8 +147,6 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 		"runtime.rtAllGPtr",
 		"runtime.rtAllGDetachedPtr",
 		"runtime.rtTraceReaderG",
-		"runtime.rtPollAll",
-		"runtime.rtPollFree",
 		"runtime.darwinPollEvents",
 		"runtime.darwinPollEventsBlock",
 		"runtime.darwinBootEv",

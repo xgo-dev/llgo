@@ -125,6 +125,7 @@ const (
 	tflagNamed         uint8 = 1 << 2
 	tflagRegularMemory uint8 = 1 << 3
 	tflagDirectIface   uint8 = 1 << 5 // Used in TFlag on Go 1.26+
+	tflagNotInHeap     uint8 = 1 << 7 // LLGo private high bit (Go 1.24-1.27 uses bits 0..5)
 
 	abiMapGroupSlots     int64  = 8
 	abiMapMaxKeyBytes    int64  = 128

@@ -357,11 +357,11 @@ func noEscapeCallSafeAcrossSuspends(
 						if sv.Op() != goir.OpSelectN {
 							return false
 						}
-						if !sv.IsMemory() && sv.Type().HasPointers() && (len(users[selID]) > 0 || retControls[selID]) {
+						if !sv.IsMemory() && sv.Type().HasAnyPointer() && (len(users[selID]) > 0 || retControls[selID]) {
 							return false
 						}
 					}
-				} else if !uv.IsMemory() && uv.Type().HasPointers() && (len(users[uid]) > 0 || retControls[uid]) {
+				} else if !uv.IsMemory() && uv.Type().HasAnyPointer() && (len(users[uid]) > 0 || retControls[uid]) {
 					return false
 				}
 			default:

@@ -223,6 +223,7 @@ type funcLowerer struct {
 	lsig        loweredSig
 	meta        *funcLowerMeta
 	forceGoBody bool // true when lowering <sym>$go body of a native-exported func
+	firstErr    error
 
 	// Block & value mapping
 	entryBlk      []ssa.BlockID
@@ -478,7 +479,7 @@ func (fl *funcLowerer) run() error {
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
 			beforeVals := fl.lirFn.NumValues()
-			if err := fl.lowerValue(v); err != nil {
+			if err := fl.lowerValueChecked(v); err != nil {
 				return err
 			}
 			if fl.inColdBlock {

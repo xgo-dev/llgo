@@ -139,7 +139,7 @@ func (e *staticInitEncoder) encodeInterface(expr ast.Expr, dstType gotypes.Type,
 	}
 	srcTID := b.types.lower(srcGoT)
 	srcT := b.pkg.Type(srcTID)
-	if !srcT.Valid() || srcT.Kind() == TypeInterface || srcT.Size() <= 0 {
+	if !srcT.Valid() || srcT.Kind() == TypeInterface || srcT.Size() <= 0 || srcT.IsNotInHeap() {
 		return nil, nil, false
 	}
 	// Preserve reflect.TypeOf((*NonEmptyIface)(nil)) method-name discovery in

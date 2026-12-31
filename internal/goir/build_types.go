@@ -264,6 +264,7 @@ type typeLowerer struct {
 	pendingNamed []*gotypes.Named
 	pendingAnons []pendingAnon
 	anonInFlight map[gotypes.Type]TypeID
+	nih          types.NotInHeapChecker
 }
 
 func newTypeLowerer(b *pkgBuilder) *typeLowerer {
@@ -337,6 +338,19 @@ func (tl *typeLowerer) drainPending() {
 	}
 }
 
+func (tl *typeLowerer) declareAnon(x gotypes.Type) TypeID {
+	if id, ok := tl.anonInFlight[x]; ok {
+		return id
+	}
+	id := tl.b.pkg.declareAnonType()
+	if tl.nih.IsNotInHeap(x) {
+		tl.b.pkg.MarkTypeNotInHeap(id)
+	}
+	tl.anonInFlight[x] = id
+	tl.pendingAnons = append(tl.pendingAnons, pendingAnon{id: id, typ: x})
+	return id
+}
+
 func (tl *typeLowerer) lowerInner(t gotypes.Type, allowIncomplete bool) TypeID {
 	if t == nil {
 		return tl.basic(TypeVoid)
@@ -359,6 +373,9 @@ func (tl *typeLowerer) lowerInner(t gotypes.Type, allowIncomplete bool) TypeID {
 				}
 			}
 			id = tl.b.pkg.DeclareNamedType(name)
+			if tl.nih.IsNotInHeap(x) {
+				tl.b.pkg.MarkTypeNotInHeap(id)
+			}
 			tl.namedByKey[name] = id
 			tl.loweredNamed = append(tl.loweredNamed, x)
 			tl.pendingNamed = append(tl.pendingNamed, x)
@@ -369,23 +386,14 @@ func (tl *typeLowerer) lowerInner(t gotypes.Type, allowIncomplete bool) TypeID {
 		return id
 
 	case *gotypes.Pointer:
-		elem := tl.lowerInner(x.Elem(), true)
-		return tl.ptrTo(elem)
+		return tl.ptrTo(tl.lowerInner(x.Elem(), true))
 
 	case *gotypes.Slice:
-		elem := tl.lowerInner(x.Elem(), true)
-		return tl.sliceOf(elem)
+		return tl.sliceOf(tl.lowerInner(x.Elem(), true))
 
 	case *gotypes.Array:
 		if allowIncomplete {
-			if id, ok := tl.anonInFlight[x]; ok {
-				return id
-			}
-			// If element contains a cycle back to an incomplete named type, defer completion.
-			id := tl.b.pkg.declareAnonType()
-			tl.anonInFlight[x] = id
-			tl.pendingAnons = append(tl.pendingAnons, pendingAnon{id: id, typ: x})
-			return id
+			return tl.declareAnon(x)
 		}
 		elem := tl.lowerInner(x.Elem(), false)
 		key := arrayTypeKey{elem: elem, length: x.Len()}
@@ -423,13 +431,7 @@ func (tl *typeLowerer) lowerInner(t gotypes.Type, allowIncomplete bool) TypeID {
 
 	case *gotypes.Struct:
 		if allowIncomplete {
-			if id, ok := tl.anonInFlight[x]; ok {
-				return id
-			}
-			id := tl.b.pkg.declareAnonType()
-			tl.anonInFlight[x] = id
-			tl.pendingAnons = append(tl.pendingAnons, pendingAnon{id: id, typ: x})
-			return id
+			return tl.declareAnon(x)
 		}
 		return tl.lowerAnonStruct(x)
 

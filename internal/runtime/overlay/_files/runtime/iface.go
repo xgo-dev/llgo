@@ -17,6 +17,7 @@ const (
 	abiTFlagNamed         uint8 = 1 << 2
 	abiTFlagRegularMemory uint8 = 1 << 3
 	abiTFlagDirectIface   uint8 = 1 << 5
+	abiTFlagNotInHeap     uint8 = 1 << 7
 
 	abiKindInvalid    uint8 = 0
 	abiKindFloat32    uint8 = 13
@@ -704,6 +705,14 @@ func rtPanicWrap(recvRTTI unsafe.Pointer, methPtr *byte, methLen int) {
 		prefix = pkg + "." + short
 	}
 	gopanic(plainError("value method " + prefix + "." + meth + " called using nil *" + short + " pointer"))
+}
+
+// rtCheckReflectNotInHeap rejects reflection-driven Go-heap allocations of
+// NotInHeap types (internal/runtime/sys.NotInHeap / runtime/cgo.Incomplete).
+func rtCheckReflectNotInHeap(t *rtABIType, op string) {
+	if t != nil && (t.tflag&abiTFlagNotInHeap) != 0 {
+		gopanic(plainError("reflect: " + op + " of type that may not be allocated in heap"))
+	}
 }
 
 // PanicNilError happens when code calls panic(nil) (Go 1.21+).

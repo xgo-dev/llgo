@@ -270,6 +270,13 @@ func TestTLSLayoutMatchesSchedGo(t *testing.T) {
 			}
 		}
 	}
+	typeDecls = append(typeDecls, &ast.GenDecl{
+		Tok: token.TYPE,
+		Specs: []ast.Spec{&ast.TypeSpec{
+			Name: ast.NewIdent("rtNotInHeap"),
+			Type: &ast.StructType{Fields: &ast.FieldList{}},
+		}},
+	})
 	trimmed := &ast.File{
 		Name:    file.Name,
 		Imports: file.Imports,

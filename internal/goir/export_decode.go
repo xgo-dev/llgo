@@ -102,6 +102,8 @@ func decodeIR(d *bincodec.Decoder, full bool) (*Package, error) {
 			incomplete: flags&(1<<1) != 0,
 			variadic:   flags&(1<<2) != 0,
 			hasPtrs:    flags&(1<<3) != 0,
+			notInHeap:  flags&(1<<4) != 0,
+			hasAnyPtr:  flags&(1<<5) != 0,
 			callConv:   directive.CallConv(ccB),
 			chanDir:    chanDir,
 		}

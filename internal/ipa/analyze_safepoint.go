@@ -2,6 +2,7 @@ package ipa
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 )
@@ -291,6 +292,11 @@ func (a *analyzeState) walkSafepointGraph(
 			continue
 		}
 		for _, tgt := range targets {
+			if strings.HasPrefix(tgt, "(") && !strings.HasPrefix(tgt, "(*") {
+				// Value-receiver methods invoked through an interface (e.g. boxed *T)
+				// run a wrapper thunk that calls runtime.rtPanicWrap on nil *T.
+				onSeed(nid, spBitPanic, "value-receiver panicwrap", tgt)
+			}
 			if tid, ok := funcID[tgt]; ok {
 				onEdge(tid, nid, "impl", tgt)
 			} else {

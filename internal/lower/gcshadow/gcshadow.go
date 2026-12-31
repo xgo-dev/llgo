@@ -18,9 +18,10 @@ import (
 // liveness transitions each range between dead (Base = nil), strong (RTTI),
 // and demand-tagged (RTTI | 1) for address-taken stack objects.
 type StackRange struct {
-	Slot    ssa.ValueID
-	Offset  int64
-	RTTISym string
+	Slot     ssa.ValueID
+	Offset   int64
+	RTTISym  string
+	NoDemand bool // Never downgrade to demand-scanned (e.g. NotInHeap local whose &slot is not a GC root)
 }
 
 // Types supplies the pre-interned LIR physical types and target word/address

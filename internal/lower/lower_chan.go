@@ -192,6 +192,9 @@ func (fl *funcLowerer) lowerGoSpawn(v goir.Value) error {
 	hasPtrs := false
 	for i := range nArgs {
 		at := v.Arg(i).Type()
+		if at.IsNotInHeap() && at.Size() > 0 {
+			return fl.notInHeapAllocErr(at)
+		}
 		argTypes[i] = at
 		if at.HasPointers() {
 			hasPtrs = true
