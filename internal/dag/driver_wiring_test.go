@@ -503,7 +503,7 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 		}
 		// Include a unique per-tempdir symbol value so main always compiles
 		// through rec even on warm shared caches while runtime hits cache.
-		uniqueSrc := mainSrc + "\nvar swTestSalt = " + fmt.Sprintf("%q", filepath.Base(modDir)) + "\n"
+		uniqueSrc := mainSrc + "\nvar swTestSalt = " + fmt.Sprintf("%q", modDir) + "\n"
 		if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(uniqueSrc), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -568,7 +568,7 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/swcarch\n\ngo 1.24\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			carchMain := "package main\nimport \"runtime/debug\"\nvar swTestSalt = " + fmt.Sprintf("%q", filepath.Base(modDir)) + "\nfunc main() { debug.SetPanicOnFault(true) }\n"
+			carchMain := "package main\nimport \"runtime/debug\"\nvar swTestSalt = " + fmt.Sprintf("%q", modDir) + "\nfunc main() { debug.SetPanicOnFault(true) }\n"
 			if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(carchMain), 0o600); err != nil {
 				t.Fatal(err)
 			}
