@@ -152,8 +152,8 @@ func (g *TxGate) Stats() (attempts, failNoMem, failOther, notConnected, retries,
 }
 
 // Frame is one RX ring slot. It mirrors the C adapter's fixed-size frame
-// contract: a frame longer than the consumer buffer is dropped whole, never
-// truncated.
+// contract: producers clip to RxFrameMax, and Pop drops a whole frame when
+// the consumer buffer is smaller than the stored frame.
 type Frame struct {
 	Data [RxFrameMax]byte
 	Len  uint16

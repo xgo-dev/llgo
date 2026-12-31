@@ -209,8 +209,9 @@ func bringUpNetifAfterConnect(seq uint32) {
 	if abort() {
 		return
 	}
-	cNetifStartRx(0)
-	netifState.SetRxStarted(false)
+	if cNetifStartRx(0) == 0 {
+		netifState.SetRxStarted(false)
+	}
 	if netifLinkUpHook == nil {
 		return
 	}
