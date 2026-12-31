@@ -63,6 +63,13 @@ void lp_free(void *ptr);
 /* Input-path backlog bound: each queued INPKT msg holds a full pbuf
  * (PBUF_POOL_BUFSIZE), so the pool is sized against THIS depth, not 32. */
 #define MEMP_NUM_TCPIP_MSG_INPKT        8
+/* Incoming connection queue of a listening socket. lwIP's default is 0,
+ * and sys_mbox_new() turns a zero-length mbox into a one-slot queue, so
+ * only a single SYN could be pending: any second connection arriving
+ * before accept() runs got its SYN-ACK aborted (RST) in accept_function.
+ * Eight slots cost 8 pointers per listener and let a burst of clients
+ * (a browser opening parallel connections) connect. */
+#define DEFAULT_ACCEPTMBOX_SIZE         8
 /* lwIP's cyclic timers (TCP, ARP, DHCP coarse/fine, DNS) pin five slots
  * and the application registers no timeouts, so 8 leaves the same three
  * spare slots the default does. With MEMP_MEM_MALLOC the sys_timeo pool is
