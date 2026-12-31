@@ -68,6 +68,37 @@ go test -tags esp32s3 ./pkg/esp/...
 go test -tags esp32s31 ./pkg/esp/...
 ```
 
-A target build smoke (using a built `llgo` binary) can import `gpio`, `uart`,
-and `rmt` and build for `esp32c3` with `-force-esp-clang`; the generated ELF
-links the sibling `mmio.c` accessors and the board hooks.
+The ESP quality gates are gathered in `dev/check_esp_dev.sh`:
+
+```sh
+dev/check_esp_dev.sh            # full: vet + Go/C coverage + chip-tagged tests + llgo build matrix + emu smoke
+dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
+```
+
+- Go coverage: `go test -cover ./pkg/esp/...` gates every package with
+  statements at 90%; the same gate runs for `-tags esp32c3` and
+  `-tags esp32s3`, while `-tags esp32s31` is listed without a gate.
+  The touched compiler/runtime packages (`target`, `internal/dag`,
+  `internal/linker`, `internal/firmware`, `internal/crosscompile`,
+  `internal/runtime/overlay`, `internal/plan9asm`) get a coverage table
+  only.
+- C source coverage: `pkg/esp/internal/ccov` compiles small host harnesses
+  with clang `-fprofile-instr-generate -fcoverage-mapping` and gates every
+  measured C file on llvm-cov line coverage (90%). A harness measures the
+  host-compilable slice of its target (e.g. `mmio.c`'s Xtensa/RISC-V CSR
+  branch is preprocessed out on the host); owned C files without a host path
+  are listed with a reason in `ccov_test.go` (`cExcluded`), and `TestCScope`
+  keeps the list exhaustive. `ESP_SKIP_C_COV=1` skips the harnesses,
+  `ESP_REQUIRE_C_COV=1` turns a missing clang/llvm-cov into a failure.
+- Build matrix: `_demo/esp-hello-dev` and `_demo/esp-periph-dev` (a
+  gpio/i2c/spi/uart smoke) are built with `llgo build -force-esp-clang` for
+  `esp32c3-basic`, `esp32c3-emu`, `esp32c3-flash-basic`, `esp32c3-flash`,
+  `esp32s3`, `esp32s3-psram`, `esp32s31-flash` and `esp32s31-basic`.
+- Emulator smoke: `llgo run -force-esp-clang -target=esp32c3-emu
+  -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.
+  `esp32c3-emu` is `esp32c3-basic` plus the UART0 console hook in
+  `targets/device/esp/esp32c3-emu.c`.
+- Real-board checks stay manual: flash `_demo/esp-hello-dev` built with
+  `-target=esp32c3-flash-basic -obin` (the target's flash command writes
+  the app image at 0x10000 behind the IDF bootloader) and read
+  `hello esp baremetal` on the console.
