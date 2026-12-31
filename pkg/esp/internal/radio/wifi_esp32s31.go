@@ -14,14 +14,14 @@ func timeUsNow() uint64 {
 	return uint64(time.Now().UnixMicro())
 }
 
-func pumpSched() {
-	runtime.Gosched()
-}
-
 func targetEnsureBoot() { bluedroid.EnsureBoot() }
 
-func targetPreInit(logLevel uint32) {
-	_ = logLevel
+// targetInstallRadioHooks installs the S31-specific Bluedroid bridges before
+// the WiFi driver starts: the blob's association/auth timeout timer
+// addresses, the PP instance-table filler, periodic OSAL stats, and the
+// event-post callback that feeds the shared radio event entry. The shared
+// lifecycle calls this after EnsureBoot and before targetPreInit.
+func targetInstallRadioHooks() {
 	bluedroid.SetConnTimeoutCallbacks(cAssocTimeoutAddr, cAuthTimeoutAddr)
 	bluedroid.SetPPInstFillHook(cPPInstFill)
 	radioStatsHook = func() {
@@ -34,6 +34,22 @@ func targetPreInit(logLevel uint32) {
 		_ = size
 		handleRadioEvent(id, unsafe.Pointer(data))
 	})
+}
+
+// targetPreInit is empty on S31: the hardware/blob bring-up lives in
+// targetInitDriver (cS31WiFiInit), while the Bluedroid bridge installation
+// above runs from targetInstallRadioHooks in the shared lifecycle.
+func targetPreInit(logLevel uint32) {
+	_ = logLevel
+}
+
+// targetStartScheduler/targetDrainISR are no-ops on S31: Bluedroid's timer
+// service and the OSAL adapters drive the scheduler and drain their C rings.
+func targetStartScheduler() {}
+func targetDrainISR()       {}
+
+func targetPumpSched() {
+	runtime.Gosched()
 }
 
 func targetInitDriver() int32 { return cS31WiFiInit() }

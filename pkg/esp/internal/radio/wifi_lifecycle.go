@@ -18,6 +18,7 @@ func Enable(logLevel uint32) int32 {
 		return 0
 	}
 	targetEnsureBoot()
+	targetInstallRadioHooks()
 	targetPreInit(logLevel)
 	if rc := targetInitDriver(); rc != 0 {
 		wifiEnabled.Store(0)

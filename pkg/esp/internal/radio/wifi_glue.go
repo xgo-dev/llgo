@@ -6,10 +6,11 @@ package radio
 // by pkg/esp/wifi on esp32c3-flash and esp32s31 without FreeRTOS or ESP-IDF.
 
 import (
-	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/eventpost"
 )
 
 const (
@@ -37,8 +38,6 @@ const (
 	espErrNotSupported = 0x106
 	espErrWiFiMode     = 0x3005
 	espErrWiFiNotStart = 0x3002
-
-	eventQueueCap = 16
 )
 
 // glueApInfo matches pkg/esp/wifi.ApInfo layout identically.
@@ -50,22 +49,14 @@ type glueApInfo struct {
 	AuthMode int32
 }
 
-type glueEvent struct {
-	kind int32
-	aux  int32
-	ip   uint32
-	mac  [6]uint8
-	aid  uint16
-}
+type glueEvent = eventpost.Entry
 
 var (
-	evMu           sync.Mutex
-	evRing         [eventQueueCap]glueEvent
-	evHead         int
-	evTail         int
-	evCount        int
-	evOverflowFlag bool
-	evReg          atomic.Uint32
+	// glueEvents is the single mailbox drained by llgo_wifi_poll. Its shared
+	// eventpost queue copies entries by value, latches overflow once on a
+	// full queue, and never invokes a callback from Push.
+	glueEvents eventpost.Queue
+	evReg      atomic.Uint32
 
 	staIP       atomic.Uint32
 	linkSeq     atomic.Uint32
@@ -109,15 +100,7 @@ func pushGlueEventFull(kind, aux int32, ip uint32, mac [6]uint8, aid uint16) {
 	if evReg.Load() == 0 {
 		return
 	}
-	evMu.Lock()
-	if evCount >= eventQueueCap {
-		evOverflowFlag = true
-	} else {
-		evRing[evHead] = glueEvent{kind: kind, aux: aux, ip: ip, mac: mac, aid: aid}
-		evHead = (evHead + 1) % eventQueueCap
-		evCount++
-	}
-	evMu.Unlock()
+	glueEvents.Push(glueEvent{Kind: kind, Aux: aux, IP: ip, MAC: mac, AID: aid})
 }
 
 func pushGlueEvent(kind, aux int32, ip uint32) {
@@ -569,10 +552,10 @@ var wifiPollN uint32
 
 //export llgo_wifi_poll
 func llgo_wifi_poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16) int32 {
-	// the s31 TXQ pump runs on EVERY poll pass, not only on idle ones:
+	// The s31 TXQ pump runs on EVERY poll pass, not only on idle ones:
 	// during the connect window the event ring is rarely empty (a
 	// disconnect event per failed attempt), and an evCount-gated pump
-	// would never run (the assoc frames sat unpulled, dc12)
+	// would never run (the assoc frames sat unpulled, dc12).
 	if txqPumpHook != nil {
 		txqPumpHook()
 	}
@@ -580,37 +563,33 @@ func llgo_wifi_poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16
 	if wifiPollN%512 == 0 && radioStatsHook != nil {
 		radioStatsHook()
 	}
-	evMu.Lock()
-	defer evMu.Unlock()
-	if evOverflowFlag {
-		evOverflowFlag = false
+	ev, res := glueEvents.Poll()
+	switch res {
+	case eventpost.PollOverflow:
 		if kind != nil {
 			*kind = evOverflow
 		}
 		return 1
-	}
-	if evCount == 0 {
+	case eventpost.PollEvent:
+		if kind != nil {
+			*kind = ev.Kind
+		}
+		if aux != nil {
+			*aux = ev.Aux
+		}
+		if ip != nil {
+			*ip = ev.IP
+		}
+		if mac != nil {
+			copy(unsafe.Slice(mac, 6), ev.MAC[:])
+		}
+		if aid != nil {
+			*aid = ev.AID
+		}
+		return 1
+	default:
 		return 0
 	}
-	ev := evRing[evTail]
-	evTail = (evTail + 1) % eventQueueCap
-	evCount--
-	if kind != nil {
-		*kind = ev.kind
-	}
-	if aux != nil {
-		*aux = ev.aux
-	}
-	if ip != nil {
-		*ip = ev.ip
-	}
-	if mac != nil {
-		copy(unsafe.Slice(mac, 6), ev.mac[:])
-	}
-	if aid != nil {
-		*aid = ev.aid
-	}
-	return 1
 }
 
 //export llgo_wifi_get_mac

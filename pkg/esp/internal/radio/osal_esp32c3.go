@@ -63,6 +63,35 @@ func startSchedTicker() {
 	}()
 }
 
+// targetStartScheduler starts the C3/S3 cooperative scheduler once. The
+// shared scheduler contract calls this from targetPreInit and the BLE-only
+// pump startup; S31's implementation is a no-op because Bluedroid's timer
+// service drives its OSAL work.
+func targetStartScheduler() {
+	if !schedStarted {
+		startSchedTicker()
+	}
+}
+
+// targetDrainISR moves C3/S3 ISR-ring entries into the C queue. The caller
+// (schedOnce) already holds the scheduler interrupt mask; ISRs only post into
+// the C ring and never enter Go.
+func targetDrainISR() {
+	for cISRRingTail() != cISRRingHead() {
+		idx := cISRRingTail()
+		q := cISRRingEntryQueue(idx)
+		item := cISRRingEntryItem(idx)
+		cQueueSend(q, item, 0)
+		cISRRingAdvanceTail()
+	}
+}
+
+func targetPumpSched() {
+	if !schedOnce() {
+		runtime.Gosched()
+	}
+}
+
 // waitSchedKick waits up to schedTickerMs (2 ms) or wakes when a throttled
 // yield sets the kick flag. No Go channel ops are ever touched from ISR
 // context. The wait sleeps in short chunks instead of spinning with
@@ -113,14 +142,7 @@ func schedOnce() bool {
 	if wifiInitDone.Load() != 0 || btSchedEnabled.Load() != 0 {
 		cCallWiFiISR()
 	}
-
-	for cISRRingTail() != cISRRingHead() {
-		idx := cISRRingTail()
-		q := cISRRingEntryQueue(idx)
-		item := cISRRingEntryItem(idx)
-		cQueueSend(q, item, 0)
-		cISRRingAdvanceTail()
-	}
+	drainISR()
 
 	for range drainCap {
 		if cEventLoopRunOnce() == 0 {
@@ -146,12 +168,6 @@ func schedOnce() bool {
 	return true
 }
 
-func pumpSched() {
-	if !schedOnce() {
-		runtime.Gosched()
-	}
-}
-
 //export espradio_pump_sched_once
 func espradio_pump_sched_once() {
 	pumpSched()
@@ -164,9 +180,7 @@ func espradio_pump_sched_once() {
 //
 //export espradio_bt_sched_start
 func espradio_bt_sched_start() {
-	if !schedStarted {
-		startSchedTicker()
-	}
+	startScheduler()
 	btSchedEnabled.Store(1)
 }
 

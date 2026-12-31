@@ -16,11 +16,11 @@ func CheckPrevException() {
 
 func targetEnsureBoot() {}
 
+func targetInstallRadioHooks() {}
+
 func targetPreInit(logLevel uint32) {
 	cISRTablesInit()
-	if !schedStarted {
-		startSchedTicker()
-	}
+	startScheduler()
 	time.Sleep(schedTickerMs * time.Millisecond)
 
 	cInitHardware()

@@ -244,6 +244,11 @@ static void             *s_isr_ring_queue[ESPRADIO_ISR_RING_SIZE] WIFIBSS;
 static uint8_t           s_isr_ring_items[ESPRADIO_ISR_RING_SIZE][ESPRADIO_ISR_ITEM_SIZE] WIFIBSS;
 
 int32_t espradio_queue_send_from_isr(void *queue, void *item, void *hptw) {
+    /* Hardware-ISR-safe path: stage the queue pointer and a fixed-size copy of
+     * the item into the C ring, publish head with a barrier, and return.
+     * A full ring drops the post and counts it in espradio_isr_ring_drops
+     * instead of blocking or entering Go; the cooperative scheduler drains
+     * the ring through targetDrainISR/drainISR on CPU0. */
     if (hptw) {
         *(uint32_t *)hptw = 1;
     }
