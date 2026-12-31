@@ -100,7 +100,15 @@ var platformOverlays = []platformOverlay{
 		// runtime_hash32.go/runtime_hash64.go gate the map hash fallbacks on
 		// an enumerated GOARCH list that has no riscv32/xtensa entry;
 		// hash32_baremetal.go carries the 32-bit fallback for them.
+		//
+		// runtime.go/runtime_fast32.go/runtime_fast64.go/runtime_faststr.go
+		// push //go:linkname definitions of runtime.mapaccess*/mapassign*/
+		// mapdelete*, which collide with the map implementation in the
+		// freestanding runtime overlay (runtime/freestanding.go). They are
+		// removed for bare metal; runtime_baremetal.go keeps the external
+		// helper declarations the swissmap package still needs.
 		ImportPath: "internal/runtime/maps",
+		Delete:     []string{"runtime.go", "runtime_fast32.go", "runtime_fast64.go", "runtime_faststr.go"},
 		Applies:    needsBareMetalGoarch,
 	},
 	{

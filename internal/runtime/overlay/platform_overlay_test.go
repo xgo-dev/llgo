@@ -72,8 +72,8 @@ func TestBareMetalPlatformOverlayResolution(t *testing.T) {
 		if got := overlaySourceNames(t, "internal/bytealg", cfg); !slices.Equal(got, []string{"compare_baremetal.go"}) {
 			t.Errorf("internal/bytealg = %v, want [compare_baremetal.go]", got)
 		}
-		if got := overlaySourceNames(t, "internal/runtime/maps", cfg); !slices.Equal(got, []string{"hash32_baremetal.go"}) {
-			t.Errorf("internal/runtime/maps = %v, want [hash32_baremetal.go]", got)
+		if got := overlaySourceNames(t, "internal/runtime/maps", cfg); !slices.Equal(got, []string{"hash32_baremetal.go", "runtime_baremetal.go"}) {
+			t.Errorf("internal/runtime/maps = %v, want [hash32_baremetal.go runtime_baremetal.go]", got)
 		}
 	})
 
