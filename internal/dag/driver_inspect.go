@@ -52,6 +52,7 @@ func (d *Driver) InspectSelectedPackages(
 	if err != nil {
 		return nil, metrics, err
 	}
+	cacheStatsBefore := diskCache.Stats()
 	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
 	defer diskWriter.Close()
 	pool := d.resolveWorkerPool(ctx, cfg.Jobs)
@@ -164,6 +165,12 @@ func (d *Driver) InspectSelectedPackages(
 	metrics.StageDurations.LLVM = time.Duration(llvmNS.Load())
 	metrics.CGUsRebuilt = int(rebuilt.Load())
 	metrics.StageDurations.Total = time.Since(totalStart)
+	diskWriter.Close()
+	cacheStatsAfter := diskCache.Stats()
+	metrics.SysrootHits = cacheStatsAfter.SysrootHits - cacheStatsBefore.SysrootHits
+	metrics.RemoteHits = cacheStatsAfter.RemoteHits - cacheStatsBefore.RemoteHits
+	metrics.RemotePuts = cacheStatsAfter.RemotePuts - cacheStatsBefore.RemotePuts
+	metrics.RemoteErrors = cacheStatsAfter.RemoteErrors - cacheStatsBefore.RemoteErrors
 	d.setLastMetrics(metrics)
 	if err := trace.writeFile(cfg.DebugTrace); err != nil {
 		return nil, metrics, err

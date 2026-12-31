@@ -262,8 +262,11 @@ func (d *Driver) effectiveDiskCacheForConfig(cfg build.Config) (*DiskCache, erro
 		return d.diskCache, nil
 	}
 	return OpenDiskCache(clean, DiskCacheOptions{
-		Verify:      d.diskCache.Verify(),
-		BypassReads: cfg.ForceRebuild,
+		Verify:         d.diskCache.Verify(),
+		BypassReads:    cfg.ForceRebuild,
+		ReadOnlyLayers: d.diskCache.ReadOnlyLayers(),
+		Remote:         d.diskCache.Remote(),
+		RemoteReadOnly: d.diskCache.RemoteReadOnly(),
 	})
 }
 

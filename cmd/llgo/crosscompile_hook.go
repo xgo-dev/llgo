@@ -173,13 +173,31 @@ func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd s
 		_ = be.Close()
 		return nil, err
 	}
+	exePath := ""
+	if executablePath != nil {
+		exePath, _ = executablePath()
+	}
+	readOnlyLayers := dag.ResolveReadOnlyLayers(pickEnvValue("LLGO_SYSROOT_CACHE", fileEnv, ""), exePath)
+	remoteBackend, remoteReadOnly, err := dag.ResolveRemoteFromEnv(func(k string) string {
+		return pickEnvValue(k, fileEnv, "")
+	})
+	if err != nil {
+		if client != nil {
+			_ = client.Close()
+		}
+		_ = be.Close()
+		return nil, fmt.Errorf("configure remote cache: %w", err)
+	}
 	drv, err := dag.NewDriver(dag.DriverConfig{
-		ActionTrace: trace,
-		Compiler:    client,
-		Backend:     be,
-		CacheDir:    effCacheDir,
-		GoToolchain: goTC,
-		ClangPath:   be.ClangPath(),
+		ActionTrace:    trace,
+		Compiler:       client,
+		Backend:        be,
+		CacheDir:       effCacheDir,
+		GoToolchain:    goTC,
+		ClangPath:      be.ClangPath(),
+		ReadOnlyLayers: readOnlyLayers,
+		RemoteCache:    remoteBackend,
+		RemoteReadOnly: remoteReadOnly,
 	})
 	if err != nil {
 		if client != nil {

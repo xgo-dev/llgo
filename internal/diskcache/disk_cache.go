@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -64,14 +65,19 @@ type DiskCacheOptions struct {
 
 	// Now optionally overrides time.Now for deterministic tests.
 	Now func() time.Time
-}
 
-// TrimStats summarizes the result of a DiskCache.Trim invocation.
-type TrimStats struct {
-	Skipped       bool
-	RemovedFiles  int
-	RemovedBytes  int64
-	RetainedFiles int
+	// ReadOnlyLayers specifies ordered read-only DiskCache directories (such as
+	// precompiled stdlib/runtime sysroot caches) consulted after local misses.
+	// Read-only layers are never written to, locked, or touched with os.Chtimes.
+	ReadOnlyLayers []string
+
+	// Remote optionally configures a pluggable remote CAS backend consulted on
+	// local and read-only layer misses and populated on Put/Alias unless
+	// RemoteReadOnly is true.
+	Remote RemoteBackend
+
+	// RemoteReadOnly disables writes (PutBlob/PutAction) to Remote.
+	RemoteReadOnly bool
 }
 
 // DiskCache implements a Go-style two-tier content-addressed on-disk cache
@@ -80,16 +86,21 @@ type TrimStats struct {
 // (`<OutputID>-d`). Payloads are always published atomically with 0644 mode
 // before index entries, so concurrent builds never observe partial writes.
 type DiskCache struct {
-	dir           string
-	verify        bool
-	bypassReads   bool
-	mtimeInterval time.Duration
-	trimInterval  time.Duration
-	trimLimit     time.Duration
-	now           func() time.Time
-	customNow     bool
-	tmpCreated    atomic.Bool
-	shardCreated  [256]atomic.Bool
+	dir                 string
+	verify              bool
+	bypassReads         bool
+	mtimeInterval       time.Duration
+	trimInterval        time.Duration
+	trimLimit           time.Duration
+	now                 func() time.Time
+	customNow           bool
+	readOnlyLayers      []string
+	remote              RemoteBackend
+	remoteReadOnly      bool
+	stats               cacheStatsCounters
+	remoteUploadedBlobs sync.Map
+	tmpCreated          atomic.Bool
+	shardCreated        [256]atomic.Bool
 }
 
 // OpenDiskCache opens or initializes an on-disk artifact cache rooted at dir.
@@ -146,14 +157,17 @@ func OpenDiskCache(dir string, opts DiskCacheOptions) (*DiskCache, error) {
 	}
 
 	return &DiskCache{
-		dir:           clean,
-		verify:        opts.Verify,
-		bypassReads:   opts.BypassReads,
-		mtimeInterval: mtimeInt,
-		trimInterval:  trimInt,
-		trimLimit:     trimLim,
-		now:           nowFn,
-		customNow:     opts.Now != nil,
+		dir:            clean,
+		verify:         opts.Verify,
+		bypassReads:    opts.BypassReads,
+		mtimeInterval:  mtimeInt,
+		trimInterval:   trimInt,
+		trimLimit:      trimLim,
+		now:            nowFn,
+		customNow:      opts.Now != nil,
+		readOnlyLayers: normalizeReadOnlyLayers(clean, opts.ReadOnlyLayers),
+		remote:         opts.Remote,
+		remoteReadOnly: opts.RemoteReadOnly,
 	}, nil
 }
 
@@ -179,14 +193,20 @@ func IsDiskCacheDir(dir string) bool {
 		(strings.HasPrefix(text, "LLGo ") && strings.Contains(text, "content-addressed build cache."))
 }
 
-// Has reports whether actionID already has a valid action+payload entry on disk.
-// In Verify or BypassReads mode it returns false so callers still recompute outputs.
+// Has reports whether actionID already has a valid action+payload entry on disk
+// (or in a configured read-only sysroot layer). In Verify or BypassReads mode
+// it returns false so callers still recompute outputs.
 func (c *DiskCache) Has(actionID [32]byte) bool {
 	if c == nil || c.verify || c.bypassReads {
 		return false
 	}
-	_, hit, err := c.getUnchecked(actionID)
-	return err == nil && hit
+	if _, hit, err := c.getLocal(actionID, false); err == nil && hit {
+		return true
+	}
+	if len(c.readOnlyLayers) > 0 {
+		return c.hasInReadOnlyLayers(actionID)
+	}
+	return false
 }
 
 // LockKey acquires an in-process and cross-process exclusive lock scoped to
@@ -265,6 +285,18 @@ func (c *DiskCache) readAction(actionID [32]byte) (actionRecord, bool) {
 	return rec, ok
 }
 
+func (c *DiskCache) readActionForVerify(actionID [32]byte) (actionRecord, bool) {
+	if rec, ok := c.readAction(actionID); ok {
+		return rec, true
+	}
+	for _, layer := range c.readOnlyLayers {
+		if rec, ok := readActionInDir(layer, actionID); ok {
+			return rec, true
+		}
+	}
+	return actionRecord{}, false
+}
+
 func (c *DiskCache) publishActionEntry(actionID, outputID [32]byte, size int64, now time.Time) error {
 	aPath := c.actionPath(actionID)
 	if !c.customNow {
@@ -307,7 +339,7 @@ func (c *DiskCache) Get(actionID [32]byte) (ArtifactRef, bool, error) {
 	return c.getUnchecked(actionID)
 }
 
-func (c *DiskCache) getUnchecked(actionID [32]byte) (ArtifactRef, bool, error) {
+func (c *DiskCache) getLocal(actionID [32]byte, countHit bool) (ArtifactRef, bool, error) {
 	aPath := c.actionPath(actionID)
 	aInfo, err := lstatResilient(aPath)
 	if err != nil {
@@ -343,11 +375,35 @@ func (c *DiskCache) getUnchecked(actionID [32]byte) (ArtifactRef, bool, error) {
 	}
 	c.markUsed(aPath, aInfo)
 	c.markUsed(dPath, dInfo)
+	if countHit {
+		c.stats.localHits.Add(1)
+	}
 	return ArtifactRef{
 		Path:   dPath,
 		Digest: rec.outputID,
 		Size:   rec.size,
 	}, true, nil
+}
+
+func (c *DiskCache) getUnchecked(actionID [32]byte) (ArtifactRef, bool, error) {
+	ref, hit, err := c.getLocal(actionID, true)
+	if err != nil || hit {
+		return ref, hit, err
+	}
+	if len(c.readOnlyLayers) == 0 && c.remote == nil {
+		return ArtifactRef{}, false, nil
+	}
+	if len(c.readOnlyLayers) > 0 {
+		if lref, ok := c.getFromReadOnlyLayers(actionID); ok {
+			return lref, true, nil
+		}
+	}
+	if c.remote != nil {
+		if rref, ok := c.getFromRemote(actionID); ok {
+			return rref, true, nil
+		}
+	}
+	return ArtifactRef{}, false, nil
 }
 
 // PutBytes stores data under actionID atomically and returns its ArtifactRef.
@@ -368,6 +424,14 @@ func (c *DiskCache) Alias(dstActionID [32]byte, ref ArtifactRef) (ArtifactRef, e
 	}
 	dPath := c.dataPath(ref.Digest)
 	dInfo, err := lstatResilient(dPath)
+	if err != nil || !dInfo.Mode().IsRegular() || dInfo.Size() != ref.Size {
+		if ref.Path != "" || len(c.readOnlyLayers) > 0 {
+			if promoted, perr := c.promoteBlobForAlias(ref); perr == nil {
+				dPath = promoted
+				dInfo, err = lstatResilient(dPath)
+			}
+		}
+	}
 	if err != nil {
 		return ArtifactRef{}, fmt.Errorf("diskcache: stat alias payload %q: %w", dPath, err)
 	}
@@ -376,7 +440,7 @@ func (c *DiskCache) Alias(dstActionID [32]byte, ref ArtifactRef) (ArtifactRef, e
 			dPath, dInfo.Size(), ref.Size)
 	}
 	if c.verify {
-		if prev, ok := c.readAction(dstActionID); ok {
+		if prev, ok := c.readActionForVerify(dstActionID); ok {
 			if prev.outputID != ref.Digest || prev.size != ref.Size {
 				return ArtifactRef{}, fmt.Errorf("%w: action %x previously produced (%x, %d B), now aliased (%x, %d B)",
 					ErrCacheVerifyMismatch, dstActionID[:8], prev.outputID[:8], prev.size, ref.Digest[:8], ref.Size)
@@ -395,6 +459,9 @@ func (c *DiskCache) Alias(dstActionID [32]byte, ref ArtifactRef) (ArtifactRef, e
 	}
 	if c.customNow {
 		_ = touchFileTime(aPath, now)
+	}
+	if c.remote != nil && !c.remoteReadOnly {
+		c.putRemote(dstActionID, ref.Digest, ref.Size, dPath)
 	}
 	return ArtifactRef{
 		Path:   dPath,
@@ -474,7 +541,7 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 	copy(outputID[:], h.Sum(nil))
 
 	if c.verify {
-		if prev, ok := c.readAction(actionID); ok {
+		if prev, ok := c.readActionForVerify(actionID); ok {
 			if prev.outputID != outputID || prev.size != size {
 				return ArtifactRef{}, fmt.Errorf("%w: action %x previously produced (%x, %d B), now produced (%x, %d B)",
 					ErrCacheVerifyMismatch, actionID[:8], prev.outputID[:8], prev.size, outputID[:8], size)
@@ -559,6 +626,9 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 	if c.customNow {
 		_ = touchFileTime(aPath, now)
 	}
+	if c.remote != nil && !c.remoteReadOnly {
+		c.putRemote(actionID, outputID, size, dPath)
+	}
 
 	return ArtifactRef{
 		Path:   dPath,
@@ -612,126 +682,4 @@ func (c *DiskCache) GetOrBuildShared(actionID [32]byte, build func(workDir strin
 		return ArtifactRef{}, false, err
 	}
 	return ref, false, nil
-}
-
-// Trim expires stale cache entries safely in the presence of concurrent builds.
-// Following cmd/go/internal/cache:
-//  1. Coordinates via `trim.lock` and checks `trim.txt` against TrimInterval
-//     (treating timestamps more than MtimeInterval in the future as corrupt so
-//     clock skew cannot disable trimming indefinitely).
-//  2. Publishes the updated `trim.txt` timestamp BEFORE scanning shards so
-//     sibling processes skip redundant directory walks.
-//  3. Deletes only entries older than `now - TrimLimit - MtimeInterval`,
-//     including stale `.llgo-pub-*` files, `tmp/put-*` files, and crashed
-//     `work/build-*` directories, preserving all actively used files.
-func (c *DiskCache) Trim() (TrimStats, error) {
-	if c == nil {
-		return TrimStats{Skipped: true}, nil
-	}
-	now := c.now()
-	trimFile := filepath.Join(c.dir, "trim.txt")
-	trimLock := filepath.Join(c.dir, "locks", "trim.lock")
-
-	unlock, err := lockFile(trimLock)
-	if err != nil {
-		return TrimStats{}, fmt.Errorf("diskcache: lock trim state: %w", err)
-	}
-	shouldTrim := true
-	if raw, rerr := readFileResilient(trimFile); rerr == nil {
-		if sec, perr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); perr == nil {
-			d := now.Sub(time.Unix(sec, 0))
-			if d < c.trimInterval && d > -c.mtimeInterval {
-				shouldTrim = false
-			}
-		}
-	}
-	if shouldTrim {
-		ts := fmt.Appendf(nil, "%d\n", now.Unix())
-		if werr := PublishFile(trimFile, ts, cacheFilePerm); werr != nil {
-			_ = unlock()
-			return TrimStats{}, fmt.Errorf("diskcache: update trim.txt: %w", werr)
-		}
-	}
-	if uerr := unlock(); uerr != nil {
-		return TrimStats{}, uerr
-	}
-	if !shouldTrim {
-		return TrimStats{Skipped: true}, nil
-	}
-
-	cutoff := now.Add(-(c.trimLimit + c.mtimeInterval))
-	var stats TrimStats
-	for i := range 256 {
-		shardDir := filepath.Join(c.dir, fmt.Sprintf("%02x", i))
-		entries, err := os.ReadDir(shardDir)
-		if err != nil {
-			continue
-		}
-		for _, ent := range entries {
-			if ent.IsDir() {
-				continue
-			}
-			info, err := ent.Info()
-			if err != nil {
-				continue
-			}
-			name := ent.Name()
-			isCacheEntry := strings.HasSuffix(name, "-a") || strings.HasSuffix(name, "-d")
-			isPublishTmp := strings.HasPrefix(name, ".llgo-pub-")
-			if !isCacheEntry && !isPublishTmp {
-				continue
-			}
-			if info.ModTime().Before(cutoff) {
-				if os.Remove(filepath.Join(shardDir, name)) == nil {
-					stats.RemovedFiles++
-					stats.RemovedBytes += info.Size()
-				}
-			} else if isCacheEntry {
-				stats.RetainedFiles++
-			}
-		}
-	}
-
-	// Clean up orphaned `.llgo-pub-*` files in the cache root, stale `tmp/put-*`
-	// staging files, and crashed `work/build-*` directories using the same
-	// conservative cutoff so slow active builds are never unlinked.
-	if entries, err := os.ReadDir(c.dir); err == nil {
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasPrefix(ent.Name(), ".llgo-pub-") {
-				continue
-			}
-			if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
-				if os.Remove(filepath.Join(c.dir, ent.Name())) == nil {
-					stats.RemovedFiles++
-					stats.RemovedBytes += info.Size()
-				}
-			}
-		}
-	}
-	if entries, err := os.ReadDir(filepath.Join(c.dir, "tmp")); err == nil {
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasPrefix(ent.Name(), "put-") {
-				continue
-			}
-			if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
-				if os.Remove(filepath.Join(c.dir, "tmp", ent.Name())) == nil {
-					stats.RemovedFiles++
-					stats.RemovedBytes += info.Size()
-				}
-			}
-		}
-	}
-	if entries, err := os.ReadDir(filepath.Join(c.dir, "work")); err == nil {
-		for _, ent := range entries {
-			if !ent.IsDir() || !strings.HasPrefix(ent.Name(), "build-") {
-				continue
-			}
-			if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
-				if os.RemoveAll(filepath.Join(c.dir, "work", ent.Name())) == nil {
-					stats.RemovedFiles++
-				}
-			}
-		}
-	}
-	return stats, nil
 }
