@@ -25,7 +25,7 @@ import (
 const (
 	backendID       = "llvm-ir"
 	adapterVersion  = "v1"
-	emitterRevision = "llvm22-textual-ir-v14"
+	emitterRevision = "llvm22-textual-ir-v15"
 )
 
 // Config configures the pure-Go textual LLVM IR backend adapter.
@@ -66,7 +66,7 @@ type Backend struct {
 
 	cc1Mu      sync.Mutex
 	cc1Cache   map[string]cc1Template
-	cc1Probing map[string]bool
+	cc1Probing map[string]chan struct{}
 	probeWG    sync.WaitGroup
 }
 
@@ -379,14 +379,21 @@ func resolveClangProbeInfo(clangPath, cacheDir string) (string, clangStatIdentit
 
 	if rec, hit := loadDiskClangProbe(id, cacheDir); hit {
 		updated := false
-		if !rec.LLCChecked {
+		if !rec.LLCChecked || validateCachedLLC(rec) == "" {
 			major, isApple := parseClangMajorVersion(rec.Version)
 			if lp, ls, ok := discoverSiblingLLC(clangPath, id.RealPath, major, isApple); ok {
 				rec.LLCPath = lp
 				rec.LLCStat = ls
+				updated = true
+			} else if rec.LLCPath != "" {
+				rec.LLCPath = ""
+				rec.LLCStat = clangStatIdentity{}
+				updated = true
 			}
-			rec.LLCChecked = true
-			updated = true
+			if !rec.LLCChecked {
+				rec.LLCChecked = true
+				updated = true
+			}
 		}
 		memClangProbeMu.Lock()
 		memClangProbes[id] = clangProbeRecord{
