@@ -3,15 +3,17 @@
 //
 // # Scope
 //
-// The driver enumerates a single full-speed/low-speed (or high-speed on the
-// S31 UTMI PHY) device on the root port: bus reset, GET_DESCRIPTOR,
-// SET_ADDRESS, SET_CONFIGURATION and string descriptors, plus control,
-// bulk and interrupt transfers. It uses the controller's slave (PIO) mode
-// with polled completion, so it needs no interrupt handler and never enters
-// the Go scheduler from an ISR - the cooperative fiber runtime stays
-// uninterrupted, and a caller can poll from any goroutine.
+// The driver brings up the DWC2 host core and enumerates the root device,
+// plus one level of downstream ports of a USB hub (same-speed devices only;
+// split transactions are not implemented). It supports bus reset,
+// GET_DESCRIPTOR, SET_ADDRESS, SET_CONFIGURATION/SET_INTERFACE, string
+// descriptors, and control/bulk/interrupt transfers in the controller's
+// polled slave (PIO) mode. No interrupt handler is installed, so the
+// cooperative fiber runtime is never entered from an ISR.
 //
-// A small HID boot-keyboard class driver (hid.go) sits on top.
+// On top of the core live a HID boot keyboard (hid.go), a CDC ACM virtual
+// serial port (cdc.go), and a Bulk-Only Transport SCSI mass-storage block
+// device (msc.go; *MSC satisfies pkg/esp/fs's Device interface).
 //
 // # Usage
 //
@@ -34,8 +36,10 @@
 //
 // # Limits
 //
-//   - One device on the root port; no hubs, no split transactions, no
-//     isochronous transfers, no suspend/resume.
+//   - Hubs are enumerated one level deep; split transactions are not
+//     implemented, so a hub port device must run at the same speed as the
+//     hub (ErrHubSplit otherwise). No isochronous transfers or
+//     suspend/resume.
 //   - Transfers are PIO (slave mode) with a single channel active at a time
 //     per call; there is no DMA and no asynchronous queue. Buffers live in
 //     ordinary Go memory, which the core does not touch.
@@ -44,8 +48,12 @@
 //     dividing 32 frames.
 //   - Port reset holds for 10 ms and SetAddress waits 2 ms, both spun on the
 //     chip cycle counter (no goroutine yield during a single transfer).
-//   - Enumeration uses address 1 and the first configuration; it does not
-//     support multiple devices, hubs, or alternate settings.
+//   - Enumeration uses the first configuration; SetConfiguration and
+//     SetInterface can select another configuration or alternate setting.
+//     MSC exposes a single LUN and uses READ CAPACITY(10) (up to 2 TiB).
+//   - Hotplug helpers (WaitConnect/WaitDisconnect) poll the root port and
+//     yield the cooperative scheduler between polls on baremetal; transfers
+//     themselves remain synchronous.
 package usbhost
 
 import (
@@ -54,7 +62,7 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/esperr"
 )
 
-// Package error segment: 0x7B01..0x7B0F.
+// Package error segment: 0x7B01..0x7B13.
 const (
 	errNoController      = 0x7B01
 	errNoChannel         = 0x7B02
@@ -68,6 +76,13 @@ const (
 	errNoHID             = 0x7B0A
 	errNoDevice          = 0x7B0B
 	errTransferTooLarge  = 0x7B0C
+	errNoSerial          = 0x7B0D
+	errNoMSC             = 0x7B0E
+	errSCSI              = 0x7B0F
+	errCSW               = 0x7B10
+	errNoHub             = 0x7B11
+	errHubSplit          = 0x7B12
+	errClosed            = 0x7B13
 	errNotSupported      = 0x7F00
 )
 
@@ -87,6 +102,13 @@ var (
 	ErrNoHID             *esperr.Error
 	ErrNoDevice          *esperr.Error
 	ErrTransferTooLarge  *esperr.Error
+	ErrNoSerial          *esperr.Error
+	ErrNoMSC             *esperr.Error
+	ErrSCSI              *esperr.Error
+	ErrCSW               *esperr.Error
+	ErrNoHub             *esperr.Error
+	ErrHubSplit          *esperr.Error
+	ErrClosed            *esperr.Error
 	ErrNotSupported      *esperr.Error
 	// ErrTimeout is the shared esperr timeout sentinel, re-exported so
 	// callers can match timeouts inside this package's namespace.
@@ -112,8 +134,31 @@ func initSentinels() {
 	ErrNoHID = esperr.NewSentinel("esp/usbhost: no HID keyboard interface", errNoHID, "")
 	ErrNoDevice = esperr.NewSentinel("esp/usbhost: no device connected", errNoDevice, "")
 	ErrTransferTooLarge = esperr.NewSentinel("esp/usbhost: transfer too large", errTransferTooLarge, "")
+	ErrNoSerial = esperr.NewSentinel("esp/usbhost: no CDC ACM serial interface", errNoSerial, "")
+	ErrNoMSC = esperr.NewSentinel("esp/usbhost: no mass-storage interface", errNoMSC, "")
+	ErrSCSI = esperr.NewSentinel("esp/usbhost: SCSI command failed", errSCSI, "")
+	ErrCSW = esperr.NewSentinel("esp/usbhost: invalid mass-storage status", errCSW, "")
+	ErrNoHub = esperr.NewSentinel("esp/usbhost: no USB hub interface", errNoHub, "")
+	ErrHubSplit = esperr.NewSentinel("esp/usbhost: split transactions unsupported", errHubSplit, "")
+	ErrClosed = esperr.NewSentinel("esp/usbhost: device closed", errClosed, "")
 	ErrNotSupported = esperr.NewSentinel("esp/usbhost: not supported on this build", errNotSupported, "")
 	ErrTimeout = esperr.ErrTimeout
+}
+
+// isErr walks wrapped errors without importing the stdlib errors package
+// (which pulls reflect into small baremetal images).
+func isErr(err, target error) bool {
+	for err != nil {
+		if err == target {
+			return true
+		}
+		u, ok := err.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+		err = u.Unwrap()
+	}
+	return false
 }
 
 // Speed is the negotiated USB bus speed of the connected device.
@@ -182,6 +227,27 @@ func (h *Host) WaitConnect(timeout time.Duration) (PortStatus, error) {
 	return h.c.waitConnect(int(timeout / time.Millisecond))
 }
 
+// WaitDisconnect polls the root port until the device disconnects or the
+// timeout expires (ErrTimeout). A disconnected port returns success.
+func (h *Host) WaitDisconnect(timeout time.Duration) (PortStatus, error) {
+	initSentinels()
+	if h == nil || h.c == nil {
+		return PortStatus{}, ErrNotSupported
+	}
+	return h.c.waitDisconnect(int(timeout / time.Millisecond))
+}
+
+// ClearPortChanges acknowledges the latched HPRT connect/enable/overcurrent
+// change bits without changing port power, enable or reset state.
+func (h *Host) ClearPortChanges() error {
+	initSentinels()
+	if h == nil || h.c == nil {
+		return ErrNotSupported
+	}
+	h.c.hprtUpdate(hprtConnDet|hprtEnaChg|hprtOvCurChg, 0)
+	return nil
+}
+
 // ResetPort issues a USB bus reset on the root port and returns the port
 // status after the port enables.
 func (h *Host) ResetPort() (PortStatus, error) {
@@ -192,14 +258,61 @@ func (h *Host) ResetPort() (PortStatus, error) {
 	return h.c.resetPort()
 }
 
-// Device is one enumerated USB device on the root port.
+// SetConfiguration selects one of the device's configurations by
+// bConfigurationValue (0 returns to the address-only/default state).
+func (d *Device) SetConfiguration(value uint8) error {
+	initSentinels()
+	if d == nil || d.c == nil {
+		return ErrNotSupported
+	}
+	// 0 is allowed by the descriptor contract only if the device has a
+	// configuration with value 0; normally values are 1..n.
+	if err := d.c.setConfiguration(d.Address, uint16(d.MaxPacketSize0), d.Speed == SpeedLow, value); err != nil {
+		return err
+	}
+	d.Configuration = value
+	return nil
+}
+
+// SetInterface selects an alternate setting for an interface (standard
+// SET_INTERFACE host-to-interface request).
+func (d *Device) SetInterface(iface, alt uint8) error {
+	initSentinels()
+	if d == nil || d.c == nil {
+		return ErrNotSupported
+	}
+	_, err := d.Control(0x01, 0x0b, uint16(alt), uint16(iface), nil)
+	return err
+}
+
+// Connected reports whether the root port still sees a connected device.
+// A device on a hub port uses its parent hub's port state instead.
+func (d *Device) Connected() bool {
+	if d == nil || d.c == nil {
+		return false
+	}
+	if d.parent != nil {
+		return d.parent.PortConnected(d.Port)
+	}
+	return d.c.portStatus().Connected
+}
+
+// IsHub reports whether the device identifies itself as a USB hub (class 9).
+func (d *Device) IsHub() bool {
+	return d != nil && d.c != nil && d.Descriptor.Class == 9
+}
+
+// Device is one enumerated USB device on the root port or a hub port.
 type Device struct {
 	c              *controller
+	parent         *Hub
+	Port           int
 	Speed          Speed
 	Address        uint8
 	MaxPacketSize0 uint8
 	Descriptor     DeviceDescriptor
 	Configs        []ConfigDescriptor
+	Configuration  uint8
 	Manufacturer   string
 	Product        string
 	Serial         string

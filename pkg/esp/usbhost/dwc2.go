@@ -204,9 +204,12 @@ type controller struct {
 	// waitUS spins for approximately us microseconds. The baremetal backend
 	// points it at the chip cycle counter; host tests leave it as a no-op.
 	waitUS func(uint32)
+	// idle optionally yields the cooperative scheduler between port polls.
+	idle func()
 
-	chInUse uint32
-	closed  bool
+	chInUse  uint32
+	nextAddr uint8
+	closed   bool
 }
 
 // newController brings the DWC2 core up in host mode (slave/PIO transfers,
@@ -239,6 +242,7 @@ func newController(reg regWindow, base uintptr) (*controller, error) {
 		fifoP:     depth / 4,
 		frameAddr: frameListAddr(),
 		waitUS:    func(uint32) {},
+		nextAddr:  1,
 	}
 	if err := c.initHost(); err != nil {
 		return nil, err
@@ -389,15 +393,22 @@ type PortStatus struct {
 	Powered     bool
 	Overcurrent bool
 	Speed       Speed
+	// Latched HPRT change bits (cleared with ClearPortChanges or ResetPort).
+	ConnectChanged     bool
+	EnableChanged      bool
+	OvercurrentChanged bool
 }
 
 func portStatusFrom(v uint32) PortStatus {
 	return PortStatus{
-		Connected:   v&hprtConnSts != 0,
-		Enabled:     v&hprtEna != 0,
-		Powered:     v&hprtPwr != 0,
-		Overcurrent: v&hprtOvCurAct != 0,
-		Speed:       speedFromHPRT(v),
+		Connected:          v&hprtConnSts != 0,
+		Enabled:            v&hprtEna != 0,
+		Powered:            v&hprtPwr != 0,
+		Overcurrent:        v&hprtOvCurAct != 0,
+		Speed:              speedFromHPRT(v),
+		ConnectChanged:     v&hprtConnDet != 0,
+		EnableChanged:      v&hprtEnaChg != 0,
+		OvercurrentChanged: v&hprtOvCurChg != 0,
 	}
 }
 
@@ -470,9 +481,36 @@ func (c *controller) waitConnect(ms int) (PortStatus, error) {
 		if st.Connected {
 			return st, nil
 		}
-		c.waitUS(1000)
+		c.waitPollIdle()
 	}
 	return PortStatus{}, ErrNoDevice
+}
+
+// waitDisconnect polls until the root port reports no device. It returns
+// ErrTimeout if the device stays connected for the whole window.
+func (c *controller) waitDisconnect(ms int) (PortStatus, error) {
+	if ms < 1 {
+		ms = 1
+	}
+	for i := 0; i < ms; i++ {
+		st := c.portStatus()
+		if !st.Connected {
+			return st, nil
+		}
+		c.waitPollIdle()
+	}
+	return PortStatus{}, ErrTimeout
+}
+
+// waitPollIdle advances a port-poll interval. On baremetal the backend
+// installs an idle hook that parks the cooperative fiber until the next
+// millisecond tick; host tests leave it nil and stay fast.
+func (c *controller) waitPollIdle() {
+	if c.idle != nil {
+		c.idle()
+		return
+	}
+	c.waitUS(1000)
 }
 
 func (c *controller) allocChannel() int {
@@ -918,8 +956,8 @@ func (c *controller) readString(addr uint8, mps uint16, lspd bool, index uint8) 
 	return parseStringDescriptor(raw)
 }
 
-// enumerate resets the port, assigns address 1 and reads the device and
-// configuration descriptors, then selects the first configuration.
+// enumerate resets the root port, assigns address 1 and reads the device
+// and configuration descriptors, then selects the first configuration.
 func (c *controller) enumerate() (*Device, error) {
 	st := c.portStatus()
 	if !st.Connected {
@@ -929,7 +967,32 @@ func (c *controller) enumerate() (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	lspd := st.Speed == SpeedLow
+	c.nextAddr = 2 // root reset invalidates downstream hub addresses
+	return c.enumerateDevice(st.Speed, 1, nil, 0)
+}
+
+// allocateAddress returns the next free bus address for a downstream hub
+// device. Address 0 is reserved for enumeration and address 1 for the root
+// device; one-level hub enumeration needs only a few addresses.
+func (c *controller) allocateAddress() (uint8, error) {
+	for i := 0; i < 126; i++ {
+		a := c.nextAddr
+		c.nextAddr++
+		if c.nextAddr == 0 {
+			c.nextAddr = 2
+		}
+		if a >= 2 && a <= 127 {
+			return a, nil
+		}
+	}
+	return 0, ErrNoDevice
+}
+
+// enumerateDevice reads descriptors and initializes a device already given
+// a bus address. The caller resets the root port or hub port beforehand.
+func (c *controller) enumerateDevice(speed Speed, addr uint8, parent *Hub, port int) (*Device, error) {
+	st := PortStatus{Speed: speed}
+	lspd := speed == SpeedLow
 	mps := uint16(64)
 	if lspd {
 		mps = 8
@@ -956,7 +1019,6 @@ func (c *controller) enumerate() (*Device, error) {
 		return nil, err
 	}
 
-	const addr = 1
 	if err := c.setAddress(addr, mps, lspd); err != nil {
 		return nil, err
 	}
@@ -997,9 +1059,16 @@ func (c *controller) enumerate() (*Device, error) {
 		}
 	}
 
+	activeCfg := uint8(0)
+	if len(cfgs) > 0 {
+		activeCfg = cfgs[0].Value
+	}
 	d := &Device{
 		c:              c,
+		parent:         parent,
+		Port:           port,
 		Speed:          st.Speed,
+		Configuration:  activeCfg,
 		Address:        addr,
 		MaxPacketSize0: uint8(mps),
 		Descriptor:     dd,

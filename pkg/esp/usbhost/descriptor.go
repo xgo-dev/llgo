@@ -10,6 +10,7 @@ const (
 	DescEndpoint  = 5
 	DescHID       = 0x21
 	DescReport    = 0x22
+	DescHub       = 0x29
 )
 
 func le16(b []byte) uint16 { return uint16(b[0]) | uint16(b[1])<<8 }

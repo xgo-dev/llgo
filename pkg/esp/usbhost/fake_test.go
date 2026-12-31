@@ -36,6 +36,16 @@ type fakeDevice struct {
 	hidProtocol uint8
 	hidIdle     uint8
 
+	lineCoding    []byte
+	cdcLineState  uint16
+	mscMaxLUN     byte
+	maxLUNStall   bool
+	hubDesc       []byte
+	hubStatus     []uint16 // 1-based port status words
+	hubChange     []uint16
+	hubStuckReset bool
+	outHook       func(ep uint8, data []byte)
+
 	stallSetup  bool
 	stallReq    int // bRequest value that STALLs, -1 = none
 	stallData   bool
@@ -119,6 +129,7 @@ type fakeController struct {
 	noReset     bool
 	noComplete  bool
 	noTxSpace   bool
+	anyAddr     bool
 	stuckChDis  bool
 }
 
@@ -344,7 +355,7 @@ func (f *fakeController) startChannel(ch int, hcchar uint32) {
 	if f.noComplete {
 		return
 	}
-	if cfg.devAddr != f.dev.address {
+	if cfg.devAddr != f.dev.address && !f.anyAddr {
 		// The device does not answer tokens sent to another address.
 		f.setHCINT(ch, hcintNAK)
 		return
@@ -497,6 +508,9 @@ func (f *fakeController) completeOUT(ch int) {
 		return
 	}
 	f.dev.outData[ep] = append([]byte(nil), data...)
+	if f.dev.outHook != nil {
+		f.dev.outHook(ep, data)
+	}
 	next := exp ^ pidData1
 	f.dev.outToggle[ep] = next
 	tsizAddr := testBase + regChanBase + uintptr(ch)*regChanStride + chHCTSIZ
@@ -580,6 +594,7 @@ func (f *fakeController) handleSetup(setup [8]byte) {
 	rcp := setup[0] & 0x1f
 	req := setup[1]
 	wValue := uint16(setup[2]) | uint16(setup[3])<<8
+	wIndex := uint16(setup[4]) | uint16(setup[5])<<8
 	switch {
 	case typ == 0 && rcp == 0 && req == 6: // GET_DESCRIPTOR
 		dt := uint8(wValue >> 8)
@@ -598,6 +613,8 @@ func (f *fakeController) handleSetup(setup [8]byte) {
 			} else {
 				f.ctrl.stall = true
 			}
+		case DescHub:
+			data = f.dev.hubDesc
 		default:
 			f.ctrl.stall = true
 		}
@@ -626,6 +643,63 @@ func (f *fakeController) handleSetup(setup [8]byte) {
 			f.dev.inData[1] = q[1:]
 		} else {
 			f.ctrl.resp = make([]byte, 8)
+		}
+	case typ == 1 && rcp == 1 && req == 0x20: // CDC SET_LINE_CODING
+		// Data stage is captured in ctrl.outData.
+	case typ == 1 && rcp == 1 && req == 0x21: // CDC GET_LINE_CODING
+		if len(f.dev.lineCoding) >= 7 {
+			f.ctrl.resp = append([]byte(nil), f.dev.lineCoding[:7]...)
+		} else {
+			f.ctrl.resp = []byte{0x00, 0xc2, 0x01, 0x00, 0, 0, 8} // 115200 8N1
+		}
+	case typ == 1 && rcp == 1 && req == 0x22: // CDC SET_CONTROL_LINE_STATE
+		f.dev.cdcLineState = wValue
+	case typ == 1 && rcp == 1 && req == 0xFE: // MSC GET_MAX_LUN
+		if f.dev.maxLUNStall {
+			f.ctrl.stall = true
+		} else {
+			f.ctrl.resp = []byte{f.dev.mscMaxLUN}
+		}
+	case typ == 1 && rcp == 1 && req == 0xFF: // MSC Bulk-Only reset
+	case typ == 1 && rcp == 3 && req == 0: // hub GET_PORT_STATUS
+		port := int(wIndex)
+		if port < 1 || port > len(f.dev.hubStatus) {
+			f.ctrl.stall = true
+		} else {
+			st := f.dev.hubStatus[port-1]
+			ch := uint16(0)
+			if port-1 < len(f.dev.hubChange) {
+				ch = f.dev.hubChange[port-1]
+			}
+			f.ctrl.resp = []byte{byte(st), byte(st >> 8), byte(ch), byte(ch >> 8)}
+		}
+	case typ == 1 && rcp == 3 && (req == 1 || req == 3): // hub CLEAR/SET_FEATURE
+		port := int(wIndex)
+		if port < 1 || port > len(f.dev.hubStatus) {
+			f.ctrl.stall = true
+			break
+		}
+		i := port - 1
+		feat := int(wValue)
+		switch req {
+		case 3: // SET_FEATURE
+			if feat == int(hubPortPowerFeature) {
+				f.dev.hubStatus[i] |= hubStatusPower
+			} else if feat == int(hubPortResetFeature) {
+				if f.dev.hubStuckReset {
+					f.dev.hubStatus[i] |= hubStatusReset
+				} else {
+					f.dev.hubStatus[i] &^= hubStatusReset
+					f.dev.hubStatus[i] |= hubStatusEnabled
+					f.dev.hubChange[i] |= hubCReset
+				}
+			}
+		case 1: // CLEAR_FEATURE
+			if feat == int(hubPortPowerFeature) {
+				f.dev.hubStatus[i] &^= hubStatusPower
+			} else if feat == int(hubCReset) {
+				f.dev.hubChange[i] &^= hubCReset
+			}
 		}
 	case typ == 2:
 		// Vendor requests are accepted (the OUT data stage is captured in

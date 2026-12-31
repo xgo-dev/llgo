@@ -6,7 +6,11 @@
 // controller's delays at the cycle counter.
 package usbhost
 
-import "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
+import (
+	"time"
+
+	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
+)
 
 type hwRegs struct{}
 
@@ -36,5 +40,6 @@ var openController = func() (*controller, error) {
 		return nil, err
 	}
 	c.waitUS = chipDelayUS
+	c.idle = func() { time.Sleep(time.Millisecond) }
 	return c, nil
 }
