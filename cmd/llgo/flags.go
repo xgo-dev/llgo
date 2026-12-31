@@ -282,8 +282,12 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.BoolVar(&f.verify, "verify", false, "enable internal compiler IR verification passes")
 	fs.StringVar(&f.targetName, "target", "", "named target preset or target JSON path")
 	fs.StringVar(&f.triple, "triple", "", "override LLVM target triple")
-	fs.StringVar(&f.cpu, "cpu", "", "override target CPU")
-	fs.StringVar(&f.mcpu, "mcpu", "", "override target CPU (alias for -cpu)")
+	if includeVerbose {
+		fs.StringVar(&f.cpu, "cpu", "", "override target CPU")
+		fs.StringVar(&f.mcpu, "mcpu", "", "override target CPU (alias for -cpu)")
+	} else {
+		fs.StringVar(&f.mcpu, "mcpu", "", "override target CPU")
+	}
 	fs.StringVar(&f.features, "features", "", "override target CPU features")
 	fs.StringVar(&f.mattr, "mattr", "", "override target CPU features (alias for -features)")
 	fs.StringVar(&f.linkerScript, "T", "", "linker script path for embedded/bare-metal targets (forwarded to ld.lld)")

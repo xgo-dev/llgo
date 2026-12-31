@@ -594,10 +594,12 @@ func runRuntimeCompatNativeAndWasm(t Reporter) {
 	//    on both native and freestanding/Wasm targets.
 	mainID := parseGoroutineIDFromStack(t)
 	idCh := make(chan uint64, 1)
+	done := make(chan struct{})
 	var cnt atomic.Int32
 	cnt.Store(10)
 	go func() {
 		// 3. Non-void defer inside a suspending goroutine (signature_mismatch regression on Wasm).
+		defer close(done)
 		defer cnt.Add(-4)
 		idCh <- parseGoroutineIDFromStack(t)
 	}()
@@ -605,9 +607,7 @@ func runRuntimeCompatNativeAndWasm(t Reporter) {
 	if childID == mainID {
 		t.Fatalf("expected distinct goroutine IDs, got main=%d child=%d", mainID, childID)
 	}
-	for i := 0; i < 100000 && cnt.Load() != 6; i++ {
-		runtime.Gosched()
-	}
+	<-done
 	if got := cnt.Load(); got != 6 {
 		t.Fatalf("non-void defer atomic.Int32.Add: got %d, want 6", got)
 	}

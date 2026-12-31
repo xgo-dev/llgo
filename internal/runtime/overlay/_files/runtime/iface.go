@@ -229,6 +229,7 @@ func rtTypeName(t *rtABIType) string {
 	return s
 }
 
+//go:nosplit
 func rtTypeUncommon(t *rtABIType) *rtABIUncommonType {
 	if t == nil || (t.tflag&abiTFlagUncommon) == 0 {
 		return nil

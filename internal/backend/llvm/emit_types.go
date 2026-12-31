@@ -291,7 +291,13 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 	}
 	if isDef && e.opts.Race {
 		if spec.HasAttr(lir.AttrNoRace) {
-			attrs = append(attrs, "disable_sanitizer_instrumentation")
+			attrs = append(attrs,
+				"disable_sanitizer_instrumentation",
+				`"no-builtin-memset"`,
+				`"no-builtin-memcpy"`,
+				`"no-builtin-memmove"`,
+				`"no-builtin-bzero"`,
+			)
 		} else {
 			attrs = append(attrs, "sanitize_thread")
 		}
@@ -354,13 +360,17 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 		return -1, nil
 	}
 	key := strings.Join(attrs, " ")
+	return e.internRawAttrGroup(key), nil
+}
+
+func (e *emitter) internRawAttrGroup(key string) int {
 	if id, ok := e.attrGroupID[key]; ok {
-		return id, nil
+		return id
 	}
 	id := len(e.attrGroups)
 	e.attrGroups = append(e.attrGroups, key)
 	e.attrGroupID[key] = id
-	return id, nil
+	return id
 }
 
 func isEmbeddedNoBuiltinsSym(sym string) bool {

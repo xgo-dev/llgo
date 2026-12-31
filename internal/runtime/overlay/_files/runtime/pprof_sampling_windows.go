@@ -248,7 +248,13 @@ func winProfThreadEntry(arg unsafe.Pointer) unsafe.Pointer {
 				if n == 0 {
 					continue
 				}
-				rtProfRecordSample(&stk[0], n, nil)
+				rtAtomicXadd32(&rtProfInHandler, 1)
+				if rtAtomicLoadSeq32(&rtProfActive) != 0 &&
+					rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
+					rtAtomicLoadSeq32(&gcInProgress) == 0 {
+					rtProfRecordSample(&stk[0], n, nil)
+				}
+				rtAtomicXadd32(&rtProfInHandler, -1)
 			}
 		}
 	}

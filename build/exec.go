@@ -105,7 +105,11 @@ func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
 			args = append(args, "-triple="+triple)
 		}
 		if cpu := strings.TrimSpace(cfg.Target.CPU); cpu != "" {
-			args = append(args, "-cpu="+cpu)
+			if subcmd == "test" {
+				args = append(args, "-mcpu="+cpu)
+			} else {
+				args = append(args, "-cpu="+cpu)
+			}
 		}
 		if features := strings.TrimSpace(cfg.Target.Features); features != "" {
 			args = append(args, "-features="+features)
@@ -296,6 +300,9 @@ func appendTestExecArgs(args []string, opts TestOptions) []string {
 	}
 	if opts.HasCount || opts.Count > 0 {
 		args = append(args, "-count="+strconv.Itoa(opts.Count))
+	}
+	if opts.CPU != "" {
+		args = append(args, "-cpu="+opts.CPU)
 	}
 	if opts.Short {
 		args = append(args, "-short")

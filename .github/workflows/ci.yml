@@ -676,6 +676,45 @@ jobs:
       - name: Set up Go
         uses: ./.github/actions/setup-go
 
+      - name: Verify CI scripts with macOS /bin/bash (Bash 3.2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASH_VER="$(/bin/bash --version | head -n 1)"
+          echo "System /bin/bash: ${BASH_VER}"
+          if [[ "$(uname -s)" == "Darwin" && "$BASH_VER" != *"version 3.2."* ]]; then
+            echo "FAIL: expected macOS system /bin/bash 3.2, got: ${BASH_VER}" >&2
+            exit 1
+          fi
+          for sh in ./chore/ci_*.sh; do
+            /bin/bash -n "$sh"
+          done
+
+          ALL_SHARDS=""
+          for s in 1 2 3 4; do
+            SHARD_OUT="$(/bin/bash ./chore/ci_compat_std.sh --mode unix --shard "$s" --shards 4 --list-only)"
+            if [[ -z "$SHARD_OUT" ]]; then
+              echo "FAIL: ci_compat_std.sh unix shard ${s}/4 produced empty package list under /bin/bash" >&2
+              exit 1
+            fi
+            ALL_SHARDS+="${SHARD_OUT}"$'\n'
+          done
+          if ! grep -qx './go/sched' <<< "$ALL_SHARDS"; then
+            echo "FAIL: ci_compat_std.sh unix shards 1..4 missing ./go/sched under /bin/bash" >&2
+            exit 1
+          fi
+          if ! grep -q '^\./std/' <<< "$ALL_SHARDS"; then
+            echo "FAIL: ci_compat_std.sh unix shards 1..4 missing ./std/* packages under /bin/bash" >&2
+            exit 1
+          fi
+
+          EMPTY_OUT="$(/bin/bash ./chore/ci_compat_std.sh --mode unix --shard 500 --shards 500 --list-only)"
+          if [[ -n "$EMPTY_OUT" ]]; then
+            echo "FAIL: ci_compat_std.sh empty shard 500/500 expected empty output, got: ${EMPTY_OUT}" >&2
+            exit 1
+          fi
+          echo "PASS: macOS /bin/bash (Bash 3.2) CI script regression checks"
+
       - name: Set up Clang 23 and LLD 23
         id: clang
         uses: ./.github/actions/setup-clang

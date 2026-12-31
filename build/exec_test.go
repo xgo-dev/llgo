@@ -178,6 +178,15 @@ func TestBuildExecArgsForwardsFullTargetConfig(t *testing.T) {
 		t.Fatalf("expected explicit CoroMode override without duplicate, got %q", overrideArgs)
 	}
 
+	// For `llgo test`, Target.CPU uses -mcpu= so -cpu= stays Go's -test.cpu list.
+	testArgs := buildExecArgs("test", Config{
+		Target: spec,
+		Test:   TestOptions{CPU: "1,4"},
+	}, []string{"."})
+	if !slices.Contains(testArgs, "-mcpu=generic") || !slices.Contains(testArgs, "-cpu=1,4") {
+		t.Fatalf("expected -mcpu=generic and -cpu=1,4 for test subcmd, got %q", testArgs)
+	}
+
 	env := buildExecEnv(Config{Target: spec})
 	if !slices.Contains(env, "GOOS=wasip1") || !slices.Contains(env, "GOARCH=wasm") {
 		t.Fatalf("expected GOOS/GOARCH in env, got %v", env)

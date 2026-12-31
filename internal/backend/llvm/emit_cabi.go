@@ -228,7 +228,36 @@ func (e *emitter) emitCABIByteGEP(fs *funcState, basePtr string, off int64) stri
 	return tmp
 }
 
-func (e *emitter) emitCABIMemsetZero(dstPtr string, size, align int64) {
+func (e *emitter) emitCABIMemsetZero(fs *funcState, dstPtr string, size, align int64) {
+	if e.isNoRaceMemSafe(fs) {
+		if size >= 0 && size <= noRaceMemInlineLimit {
+			sym := "llvm.memset.inline.p0." + e.rt.addrIntType
+			e.registerIntrinsic(sym, "void", []string{"ptr", "i8", e.rt.addrIntType, "i1"}, []bool{false, false, true, true})
+			e.out.WriteString("  call void ")
+			e.out.WriteString(quoteSym(sym))
+			e.out.WriteString("(ptr align ")
+			e.out.WriteString(strconv.FormatInt(max(align, 1), 10))
+			e.out.WriteByte(' ')
+			e.out.WriteString(dstPtr)
+			e.out.WriteString(", i8 0, ")
+			e.out.WriteString(e.rt.addrIntType)
+			e.out.WriteByte(' ')
+			e.out.WriteString(strconv.FormatInt(size, 10))
+			e.out.WriteString(", i1 false)\n")
+			return
+		}
+		sym := e.registerNoRaceMemHelper("memset", e.rt.addrIntType, e.rt.addrIntType, false)
+		e.out.WriteString("  call void ")
+		e.out.WriteString(quoteSym(sym))
+		e.out.WriteString("(ptr ")
+		e.out.WriteString(dstPtr)
+		e.out.WriteString(", i8 0, ")
+		e.out.WriteString(e.rt.addrIntType)
+		e.out.WriteByte(' ')
+		e.out.WriteString(strconv.FormatInt(size, 10))
+		e.out.WriteString(")\n")
+		return
+	}
 	sym := "llvm.memset.p0." + e.rt.addrIntType
 	e.registerIntrinsic(sym, "void", []string{"ptr", "i8", e.rt.addrIntType, "i1"}, []bool{false, false, false, true})
 	e.out.WriteString("  call void ")
@@ -244,7 +273,42 @@ func (e *emitter) emitCABIMemsetZero(dstPtr string, size, align int64) {
 	e.out.WriteString(", i1 false)\n")
 }
 
-func (e *emitter) emitCABIMemcpy(dstPtr, srcPtr string, size, dstAlign, srcAlign int64) {
+func (e *emitter) emitCABIMemcpy(fs *funcState, dstPtr, srcPtr string, size, dstAlign, srcAlign int64) {
+	if e.isNoRaceMemSafe(fs) {
+		if size >= 0 && size <= noRaceMemInlineLimit {
+			sym := "llvm.memcpy.inline.p0.p0." + e.rt.addrIntType
+			e.registerIntrinsic(sym, "void", []string{"ptr", "ptr", e.rt.addrIntType, "i1"}, []bool{false, false, true, true})
+			e.out.WriteString("  call void ")
+			e.out.WriteString(quoteSym(sym))
+			e.out.WriteString("(ptr align ")
+			e.out.WriteString(strconv.FormatInt(max(dstAlign, 1), 10))
+			e.out.WriteByte(' ')
+			e.out.WriteString(dstPtr)
+			e.out.WriteString(", ptr align ")
+			e.out.WriteString(strconv.FormatInt(max(srcAlign, 1), 10))
+			e.out.WriteByte(' ')
+			e.out.WriteString(srcPtr)
+			e.out.WriteString(", ")
+			e.out.WriteString(e.rt.addrIntType)
+			e.out.WriteByte(' ')
+			e.out.WriteString(strconv.FormatInt(size, 10))
+			e.out.WriteString(", i1 false)\n")
+			return
+		}
+		sym := e.registerNoRaceMemHelper("memcpy", e.rt.addrIntType, e.rt.addrIntType, false)
+		e.out.WriteString("  call void ")
+		e.out.WriteString(quoteSym(sym))
+		e.out.WriteString("(ptr ")
+		e.out.WriteString(dstPtr)
+		e.out.WriteString(", ptr ")
+		e.out.WriteString(srcPtr)
+		e.out.WriteString(", ")
+		e.out.WriteString(e.rt.addrIntType)
+		e.out.WriteByte(' ')
+		e.out.WriteString(strconv.FormatInt(size, 10))
+		e.out.WriteString(")\n")
+		return
+	}
 	sym := "llvm.memcpy.p0.p0." + e.rt.addrIntType
 	e.registerIntrinsic(sym, "void", []string{"ptr", "ptr", e.rt.addrIntType, "i1"}, []bool{false, false, false, true})
 	e.out.WriteString("  call void ")
@@ -427,7 +491,7 @@ func (e *emitter) emitCABIRet(fs *funcState, b *lir.Block) error {
 
 	case cabi.RetCoerce:
 		bufSz, bufAl := cabi.CoerceBufferLayout(t, rp.Size, rp.Align, rp.CoerceTypes, rp.CoerceOffsets)
-		e.emitCABIMemsetZero("%cabi.ret", bufSz, bufAl)
+		e.emitCABIMemsetZero(fs, "%cabi.ret", bufSz, bufAl)
 		for i := 0; i < b.NumControls(); i++ {
 			rv := fs.fn.Value(b.Control(i))
 			if rv.Type().Size() == 0 {
