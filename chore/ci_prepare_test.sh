@@ -125,14 +125,27 @@ git -C "$R7" commit -q -m "mixed"
 HEAD="$(git -C "$R7" rev-parse HEAD)"
 assert_classify "pr_mixed_code_and_docs_runs_ci" "true" --event-name pull_request --base-sha "$BASE" --head-sha "$HEAD" --repo "$R7"
 
+# 7b. Editing chore/ci_compat_std.sh triggers code CI (including macOS PR jobs).
+R7B="$TMP_DIR/r7b"
+BASE_7B="$(new_repo "$R7B")"
+mkdir -p "$R7B/chore"
+printf '#!/usr/bin/env bash\necho ok\n' > "$R7B/chore/ci_compat_std.sh"
+git -C "$R7B" add chore/ci_compat_std.sh
+git -C "$R7B" commit -q -m "ci script"
+HEAD_7B="$(git -C "$R7B" rev-parse HEAD)"
+assert_classify "pr_chore_ci_script_runs_ci" "true" --event-name pull_request --base-sha "$BASE_7B" --head-sha "$HEAD_7B" --repo "$R7B"
+
 # 8. Empty diff and invalid SHAs fail open (true).
 assert_classify "pr_empty_diff_fail_open" "true" --event-name pull_request --base-sha "$BASE" --head-sha "$BASE" --repo "$R7"
 assert_classify "pr_bad_sha_fail_open" "true" --event-name pull_request --base-sha "0000000" --head-sha "1111111" --repo "$R7"
 assert_classify "pr_missing_sha_fail_open" "true" --event-name pull_request --repo "$R7"
 
-# 9. Validate all CI shell scripts with bash -n.
+# 9. Validate all CI shell scripts with bash -n (and system /bin/bash on macOS).
 for sh in "$REPO_ROOT"/chore/ci_*.sh; do
   bash -n "$sh"
+  if [[ "$(uname -s)" == "Darwin" && -x /bin/bash ]]; then
+    /bin/bash -n "$sh"
+  fi
   echo "PASS [bash -n]: $(basename "$sh")"
 done
 
@@ -601,12 +614,15 @@ for entry in merged_xfail["xfails"]:
     assert na_key not in na_keys, f"goroot xfail overlaps notapplicable.yaml: {na_key}"
 print(f"PASS [compat goroot xfail overlay]: {len(seen_xf)} xfails, zero duplicates, zero notapplicable overlap")
 
-# Verify ci_compat_std.sh deterministic shard coverage across Unix (4 shards) and Windows (3 shards).
+# Verify ci_compat_std.sh deterministic shard coverage across Unix (4 shards) and Windows (3 shards),
+# plus intentionally empty shard handling (using system /bin/bash on macOS to cover Bash 3.2).
+STD_SHARD_BASH = "/bin/bash" if (sys.platform == "darwin" and os.access("/bin/bash", os.X_OK)) else "bash"
+
 def check_std_sharding(mode, shards, goos, expected_excluded):
     all_assigned = []
     for s in range(1, shards + 1):
         cmd = [
-            "bash", os.path.join(root, "chore/ci_compat_std.sh"),
+            STD_SHARD_BASH, os.path.join(root, "chore/ci_compat_std.sh"),
             "--mode", mode, "--shard", str(s), "--shards", str(shards), "--list-only",
         ]
         if s == shards:
@@ -645,11 +661,42 @@ def check_std_sharding(mode, shards, goos, expected_excluded):
         assert "./windows" in assigned_set, "windows mode must include ./windows"
     else:
         assert "./std/runtime/abicall" in assigned_set, "unix mode must include ./std/runtime/abicall"
+        assert "./go/sched" in assigned_set, "unix mode must include ./go/sched"
     assert "./std/runtime/pprof" in assigned_set, f"{mode} mode must include ./std/runtime/pprof"
-    print(f"PASS [compat std sharding {mode}]: {shards} shards, {len(actual_std)} std pkgs + {len(assigned_set) - len(actual_std)} non-std pkgs, zero dupes/drops")
+
+    empty_proc = subprocess.run(
+        [
+            STD_SHARD_BASH, os.path.join(root, "chore/ci_compat_std.sh"),
+            "--mode", mode, "--shard", "500", "--shards", "500", "--list-only",
+        ],
+        env=env, capture_output=True, text=True,
+    )
+    assert empty_proc.returncode == 0 and empty_proc.stdout.strip() == "", (
+        f"{mode} empty shard 500/500 failed under {STD_SHARD_BASH}: "
+        f"rc={empty_proc.returncode} out={empty_proc.stdout!r} err={empty_proc.stderr!r}"
+    )
+    print(f"PASS [compat std sharding {mode}]: {shards} shards + empty shard ({STD_SHARD_BASH}), {len(actual_std)} std pkgs + {len(assigned_set) - len(actual_std)} non-std pkgs, zero dupes/drops")
 
 check_std_sharding("unix", 4, "linux", set())
 check_std_sharding("windows", 3, "windows", set())
+
+# Also verify ci_compat_std.sh --mode windows when GOOS/GOARCH are unset (exercises env GOOS=windows path).
+win_unset_env = os.environ.copy()
+win_unset_env.pop("GOOS", None)
+win_unset_env.pop("GOARCH", None)
+win_unset_env["GOWORK"] = "off"
+win_unset_proc = subprocess.run(
+    [
+        STD_SHARD_BASH, os.path.join(root, "chore/ci_compat_std.sh"),
+        "--mode", "windows", "--list-only",
+    ],
+    env=win_unset_env, capture_output=True, text=True,
+)
+assert win_unset_proc.returncode == 0 and "./windows" in win_unset_proc.stdout.splitlines(), (
+    f"windows mode with unset GOOS failed under {STD_SHARD_BASH}: "
+    f"rc={win_unset_proc.returncode} err={win_unset_proc.stderr!r}"
+)
+print(f"PASS [compat std windows unset GOOS ({STD_SHARD_BASH})]: ./windows discovered cleanly")
 
 # Verify native CGO_ENABLED=1 and CGO_ENABLED=0 `go list` under test/ never fail on non-cgo .c files.
 for cgo_val in ("1", "0"):
@@ -942,11 +989,50 @@ for jname, jcfg in jobs.items():
             assert "STEP_OK=0" in script and "STEP_OK=1" in script, (
                 f"{step_label} cleanup trap must guard with STEP_OK=0 .. STEP_OK=1"
             )
-        # Validate bash syntax via `bash -n` (replace GitHub Actions ${{ ... }} with safe identifier).
+        # Validate bash syntax via `bash -n` (and system `/bin/bash -n` on macOS).
         sanitized = _re.sub(r"\$\{\{[^}]*\}\}", "GA_EXPR", script)
         chk = subprocess.run(["bash", "-n"], input=sanitized, capture_output=True, text=True)
         assert chk.returncode == 0, f"{step_label} failed bash -n:\n{chk.stderr}"
+        if sys.platform == "darwin" and os.access("/bin/bash", os.X_OK):
+            chk32 = subprocess.run(["/bin/bash", "-n"], input=sanitized, capture_output=True, text=True)
+            assert chk32.returncode == 0, f"{step_label} failed /bin/bash -n:\n{chk32.stderr}"
 assert bash_blocks > 0
+# Verify macos-gate includes a real system /bin/bash (Bash 3.2) regression check for chore/ci_compat_std.sh.
+bash32_steps = [
+    s for s in jobs["macos-gate"]["steps"]
+    if "/bin/bash" in str(s.get("run", "")) and "ci_compat_std.sh" in str(s.get("run", ""))
+]
+assert len(bash32_steps) == 1, (
+    f"macos-gate must have a dedicated system /bin/bash (Bash 3.2) ci_compat_std.sh regression step, found {len(bash32_steps)}"
+)
+bash32_run = str(bash32_steps[0].get("run", ""))
+assert "/bin/bash --version" in bash32_run and "version 3.2." in bash32_run, (
+    "macos-gate Bash 3.2 step must check system /bin/bash version 3.2 on Darwin"
+)
+assert "/bin/bash -n" in bash32_run and "chore/ci_*.sh" in bash32_run, (
+    "macos-gate Bash 3.2 step must syntax-check chore/ci_*.sh with /bin/bash -n"
+)
+assert "--mode unix" in bash32_run and "--shards 4" in bash32_run and "--list-only" in bash32_run, (
+    "macos-gate Bash 3.2 step must run ci_compat_std.sh unix sharding under /bin/bash"
+)
+assert "./go/sched" in bash32_run and "^\\./std/" in bash32_run, (
+    "macos-gate Bash 3.2 step must verify ./go/sched and ./std/* across unix shards"
+)
+assert "--shard 500 --shards 500 --list-only" in bash32_run, (
+    "macos-gate Bash 3.2 step must verify empty shard 500/500 exits 0 with empty output under /bin/bash"
+)
+if os.access("/bin/bash", os.X_OK):
+    b32_proc = subprocess.run(
+        ["/bin/bash", "-c", bash32_run],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    assert b32_proc.returncode == 0, (
+        f"macos-gate Bash 3.2 regression step failed under /bin/bash: rc={b32_proc.returncode}\n"
+        f"stdout={b32_proc.stdout}\nstderr={b32_proc.stderr}"
+    )
+print("PASS [macos-gate Bash 3.2 regression check]: wired in ci.yml and verified under /bin/bash")
 # Verify fail-closed package count guards exist on macos, linux, and linux-e2e.
 assert '"${#ORDERED_PKGS[@]}" -ne "${#PKGS[@]}"' in macos_run, "macos must assert ORDERED_PKGS count matches PKGS"
 assert '"${#PKGS[@]}" -eq 0' in macos_run, "macos must fail closed when zero packages are discovered"
