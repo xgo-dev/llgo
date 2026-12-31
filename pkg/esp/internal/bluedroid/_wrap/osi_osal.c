@@ -612,8 +612,15 @@ volatile uint32_t llgo_osal_alloc_max;
  * Plain .bss placement keeps the pool in the 0x2f000000 SRAM window.
  * The measured watermark after Start + a 16-AP Scan is ~33.5 KiB, and the
  * WPA 4-way handshake adds another frame's worth of buffers on top: 60 KiB
- * covers association + handshake without starving the coex SRAM window. */
-#define WIFI_SRAM_SIZE (120u * 1024u)
+ * covers association + handshake without starving the coex SRAM window.
+ *
+ * The pool and the OSAL SRAM arena share whatever slack the linker has
+ * between .bss and the collector floor, so this size is a budget decision
+ * with the BT controller on the other side: its OLC/EMS buflink pointers
+ * are stored as 20-bit SRAM words and corrupt on the way back if their
+ * allocation spills into the PSRAM arena (osal_pure.c). With this pool at
+ * 60 KiB the coex build's arena is ~74 KiB, the measure the BT init needs. */
+#define WIFI_SRAM_SIZE (60u * 1024u)
 /* Two slot size classes so tiny objects cannot starve the 1 KiB class the
  * per-channel scan buffers need: 16 x 256 B for the small control
  * allocations, 8 x 1 KiB for the scan buffers themselves. Anything larger

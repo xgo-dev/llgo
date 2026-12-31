@@ -21,9 +21,9 @@ USB-Serial/JTAG has no host), so a CP2102N bridge board shows the log.
 
 | item | value |
 |------|-------|
-| .data | 105,296 B |
-| .bss (incl. the arena window) | 318,464 B |
-| OSAL SRAM arena window (`__osal_arena_start`..`__osal_arena_end`) | 87,320 B |
+| .data | 118,112 B |
+| .bss (incl. the arena window) | 305,664 B |
+| OSAL SRAM arena window (`__osal_arena_start`..`__osal_arena_end`) | 73,960 B |
 | collector SRAM heap (`_end`..`_stack_end`) | 24,576 B |
 | OSAL arena PSRAM overflow (`s_osal_arena_low_mem`) | 512 KiB |
 | .psram_bss total | 622,240 B |
@@ -32,7 +32,12 @@ The OSAL arena is two regions: the linker carves its SRAM window from the
 slack between .bss and the collector's SRAM floor
 (`OSAL_ARENA_HEAP_RESERVE`), because the BT controller stores the pointers
 it hands to OLC as 20-bit SRAM words; the 512 KiB PSRAM arena catches the
-rest (the WiFi init bulk outgrows any SRAM window).
+rest (the WiFi init bulk outgrows any SRAM window). The SRAM window is a
+hard budget: the WiFi SRAM bump pool and the fiber pool share the same
+slack, and once the arena's SRAM window runs out the EMS buflink pointers
+land in PSRAM, where the 20-bit pack/unpack turns them into wild SRAM
+addresses (load fault inside `r_olc_hal_buflink_set_data`). Keep
+`WIFI_SRAM_SIZE` at 60 KiB and the fiber pool at 13 slots for that reason.
 
 ## How the coex build fits
 
