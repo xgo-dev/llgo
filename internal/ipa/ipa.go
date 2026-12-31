@@ -174,6 +174,7 @@ type FuncFacts struct {
 	mayAlloc          bool
 	noNormalSafepoint bool
 	baseMaySuspend    bool   // MaySuspend excluding calls to own callback parameters (paramSuspendMask)
+	pkgInternal       bool   // Reachable defined non-method/non-root/non-inline-candidate with zero external refs
 	paramCount        uint8  // Signature parameter count (capped at 255)
 	paramSuspendMask  uint64 // Bitmask of function-typed parameters whose invocation can cause suspension
 	escape            EscapeSummary
@@ -187,6 +188,7 @@ func (f FuncFacts) MayRecover() bool         { return f.mayRecover }
 func (f FuncFacts) MayAlloc() bool           { return f.mayAlloc }
 func (f FuncFacts) IsPureLeaf() bool         { return f.noNormalSafepoint }
 func (f FuncFacts) BaseMaySuspend() bool     { return f.baseMaySuspend }
+func (f FuncFacts) PkgInternal() bool        { return f.pkgInternal }
 func (f FuncFacts) ParamCount() int          { return int(f.paramCount) }
 func (f FuncFacts) ParamSuspendMask() uint64 { return f.paramSuspendMask }
 func (f FuncFacts) Escape() EscapeSummary    { return f.escape }
