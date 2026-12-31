@@ -5,30 +5,32 @@ ESP32-C3 bare-metal probe of the Go stdlib `net/http` package on the flash
 client requests. It also serves as the build smoke that keeps the C3 DROM
 table relocation (`internal/build/espdrom.go`) linking against `net/http`.
 
-## Status: serves HTTP on the board
+## Status: all HTTP gates pass on the board
 
 The C3 SRAM band is 232 KiB for `.data` + `.bss` + `.wifiarena` + GC heap,
 plus an 80 KiB fiber stack arena. After the C3 memory work
 (`artifacts/c3-memory.md`) the image boots, gets an IP, starts the server,
-answers a host `curl` (when the host is on the AP network) and passes the
-loopback client gate:
+and passes the loopback, LAN-IP and example.com client gates:
 
 ```
-heap boot 48160 / 86144 arenaFree 49152 arenaMin 49152
+heap boot arenaFree 49152 arenaMin 49152
 IP: 192.168.1.100
-heap wifi up 53040 / 86144 arenaFree 17408 arenaMin 17408
+heap wifi up arenaFree 17408 arenaMin 17408
 HTTP server listening on :8080
-heap serving 55840 / 86144 arenaFree 17320 arenaMin 17320
+heap serving arenaFree 17320 arenaMin 17320
 HTTP loopback: 200 OK 52 {"msg":"hello from esp32c3 net/http","path":"/json"}
-heap loopback 87872 / 99936 arenaFree 17096 arenaMin 17096
-[gc] oom need=4096 window=86144 liveBlocks=5474 mallocs=6482 ...   <- client gate 2 (LAN IP) still OOMs
+heap loopback arenaFree 17096 arenaMin 17096
+HTTP LAN IP: 200 OK 52
+heap lan arenaFree 17032 arenaMin 17032
+HTTP client example.com: 200 OK 577
+esp-http-c3: done
 ```
 
-The heap diagnostics (`heap <stage> HeapAlloc / Sys arenaFree arenaMin`)
-are printed at each stage. `heapStats` is package-level so the diagnostic's
-`runtime.MemStats` does not escape to the GC heap as a 5792-byte allocation.
-The remaining client gates (LAN IP, example.com) need another ~10-20 KiB of
-contiguous GC heap and do not fit yet.
+The arena diagnostics (`heap <stage> arenaFree arenaMin`) avoid the 5.8 KiB
+`runtime.MemStats` object, which would otherwise escape to the GC heap or
+cost `.bss`. The client transport uses 1 KiB read/write buffers and disables
+transparent compression: the default 4 KiB client buffers plus the gzip
+reader's 4 KiB buffer do not fit in the fragmented C3 heap.
 
 ## Gates
 

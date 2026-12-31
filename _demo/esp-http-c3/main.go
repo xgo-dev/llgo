@@ -1,7 +1,7 @@
 // Command esp-http-c3 is a build/boot probe of the stdlib net/http package on
 // the ESP32-C3 bare-metal flash (XIP) profile. It brings up a WiFi STA link
 // (DHCP), serves /json on :8080, and then runs the loopback, LAN-IP and
-// example.com HTTP client gates; the heap lines show how each gate fits in
+// example.com HTTP client gates; the arena lines show how each gate fits in
 // the current C3 SRAM budget.
 //
 // Build (flash profile). The 6 KiB goroutine stack is what fits twelve
@@ -19,32 +19,23 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"runtime"
 	"time"
 
 	_ "github.com/xgo-dev/llgo/pkg/esp/lwip"
 	"github.com/xgo-dev/llgo/pkg/esp/wifi"
 )
 
-// heapStats is package-level so ReadMemStats does not heap-allocate the 5.8 KiB
-// MemStats object: llgo has no escape summary for the patched
-// runtime.ReadMemStats, so a local MemStats escapes as a 362-block allocation
-// that can OOM the fragmented C3 heap between the loopback and LAN gates.
-var heapStats runtime.MemStats
-
-// heapLine reports the Go heap after a stage: HeapAlloc is the live set the
-// collector could not reclaim, Sys the window it has to work with. On the C3
-// the window is the whole GC budget, so the line is the diagnostic for how
-// close a stage runs to it.
+// heapLine reports the C-side WiFi arena after a stage. A Go MemStats
+// diagnostic would need a 5.8 KiB runtime.MemStats object; keeping that off the
+// GC heap (or out of .bss) matters more than the heap-allocation breakdown on
+// the C3's tight SRAM budget.
 func heapLine(tag string) {
-	runtime.ReadMemStats(&heapStats)
-	println("heap", tag, int(heapStats.HeapAlloc), "/", int(heapStats.Sys),
-		"arenaFree", int(wifi.HeapFree()), "arenaMin", int(wifi.HeapMin()))
+	println("heap", tag, "arenaFree", int(wifi.HeapFree()), "arenaMin", int(wifi.HeapMin()))
 }
 
 // closeIdleConns drops the keep-alive connection the previous gate left in
-// the client transport. On the C3 the transport's idle connection holds two
-// 4 KiB bufio buffers, and the heap cannot hold two gates' worth at once.
+// the client transport. On the C3 the transport's idle connection holds the
+// per-connection HTTP state, and the heap cannot hold two gates' worth at once.
 func closeIdleConns() {
 	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr.CloseIdleConnections()
@@ -54,6 +45,11 @@ func closeIdleConns() {
 func main() {
 	defer wifi.Finish()
 	println("esp-http-c3: stdlib net/http (client + server)")
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr.ReadBufferSize = 1024
+		tr.WriteBufferSize = 1024
+		tr.DisableCompression = true
+	}
 	heapLine("boot")
 
 	if err := wifi.Setup(); err != nil {
