@@ -25,12 +25,12 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/wifi"
 )
 
-// heapLine reports the C-side WiFi arena after a stage. A Go MemStats
+// arenaLine reports the C-side WiFi arena after a stage. A Go MemStats
 // diagnostic would need a 5.8 KiB runtime.MemStats object; keeping that off the
 // GC heap (or out of .bss) matters more than the heap-allocation breakdown on
 // the C3's tight SRAM budget.
-func heapLine(tag string) {
-	println("heap", tag, "arenaFree", int(wifi.HeapFree()), "arenaMin", int(wifi.HeapMin()))
+func arenaLine(tag string) {
+	println("arena", tag, "arenaFree", int(wifi.HeapFree()), "arenaMin", int(wifi.HeapMin()))
 }
 
 // closeIdleConns drops the keep-alive connection the previous gate left in
@@ -50,7 +50,7 @@ func main() {
 		tr.WriteBufferSize = 1024
 		tr.DisableCompression = true
 	}
-	heapLine("boot")
+	arenaLine("boot")
 
 	if err := wifi.Setup(); err != nil {
 		println("FAIL wifi.Setup:", err.Error())
@@ -109,7 +109,7 @@ func main() {
 	}
 	boardIP := wifi.IPString(ip)
 	println("IP:", boardIP)
-	heapLine("wifi up")
+	arenaLine("wifi up")
 
 	// HTTP server: a JSON endpoint for the host curl. served signals the
 	// first request the server handles, so the host gate below can report
@@ -147,7 +147,7 @@ func main() {
 		close(serverDone)
 	}()
 	println("HTTP server listening on :8080")
-	heapLine("serving")
+	arenaLine("serving")
 
 	// Server gate: wait for the host curl (the smallest possible request
 	// path: accept + one handler call). The C3 heap is the scarce resource,
@@ -157,7 +157,7 @@ func main() {
 	select {
 	case path := <-served:
 		println("HTTP server served", path)
-		heapLine("served")
+		arenaLine("served")
 	case <-time.After(45 * time.Second):
 		println("HTTP server: no host request within 45s")
 	}
@@ -172,7 +172,7 @@ func main() {
 	resp.Body.Close()
 	closeIdleConns()
 	println("HTTP loopback:", resp.Status, len(body), string(body))
-	heapLine("loopback")
+	arenaLine("loopback")
 
 	// Client gate 2: reach the same server through the station interface.
 	resp, err = http.Get("http://" + boardIP + ":8080/json")
@@ -183,7 +183,7 @@ func main() {
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	println("HTTP LAN IP:", resp.Status, len(body))
-	heapLine("lan")
+	arenaLine("lan")
 	closeIdleConns()
 
 	// Client gate 3: plain HTTP to the internet.

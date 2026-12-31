@@ -13,20 +13,20 @@ plus an 80 KiB fiber stack arena. After the C3 memory work
 and passes the loopback, LAN-IP and example.com client gates:
 
 ```
-heap boot arenaFree 49152 arenaMin 49152
+arena boot arenaFree 49152 arenaMin 49152
 IP: 192.168.1.100
-heap wifi up arenaFree 17408 arenaMin 17408
+arena wifi up arenaFree 17408 arenaMin 17408
 HTTP server listening on :8080
-heap serving arenaFree 17320 arenaMin 17320
+arena serving arenaFree 17320 arenaMin 17320
 HTTP loopback: 200 OK 52 {"msg":"hello from esp32c3 net/http","path":"/json"}
-heap loopback arenaFree 17096 arenaMin 17096
+arena loopback arenaFree 17096 arenaMin 17096
 HTTP LAN IP: 200 OK 52
-heap lan arenaFree 17032 arenaMin 17032
+arena lan arenaFree 17032 arenaMin 17032
 HTTP client example.com: 200 OK 577
 esp-http-c3: done
 ```
 
-The arena diagnostics (`heap <stage> arenaFree arenaMin`) avoid the 5.8 KiB
+The arena diagnostics (`arena <stage> arenaFree arenaMin`) avoid the 5.8 KiB
 `runtime.MemStats` object, which would otherwise escape to the GC heap or
 cost `.bss`. The client transport uses 1 KiB read/write buffers and disables
 transparent compression: the default 4 KiB client buffers plus the gzip

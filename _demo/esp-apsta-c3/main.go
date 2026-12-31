@@ -26,9 +26,9 @@ const (
 	listenPort = ":8080"
 )
 
-// heapLine reports the WiFi blob arena after a stage.
-func heapLine(tag string) {
-	println("heap", tag, "arenaFree", int(wifi.HeapFree()), "arenaMin", int(wifi.HeapMin()))
+// arenaLine reports the WiFi blob arena after a stage.
+func arenaLine(tag string) {
+	println("arena", tag, "arenaFree", int(wifi.HeapFree()), "arenaMin", int(wifi.HeapMin()))
 }
 
 // waitEvents drains sub until both an AP-start and a station IP have been
@@ -130,7 +130,7 @@ func bringUp(tag string) (apIPStr, staIPStr string, ok bool) {
 func main() {
 	defer wifi.Finish()
 	println("=== esp32c3 APSTA probe (SoftAP + STA at the same time) ===")
-	heapLine("boot")
+	arenaLine("boot")
 	if err := wifi.Setup(); err != nil {
 		println("FAIL wifi.Setup:", err.Error())
 		return
@@ -145,7 +145,7 @@ func main() {
 	if !ok {
 		return
 	}
-	heapLine("apsta up")
+	arenaLine("apsta up")
 
 	// A2: read back both interfaces and the AP client list.
 	stas, err := wifi.APStations()
@@ -299,7 +299,7 @@ func main() {
 		return
 	}
 	time.Sleep(500 * time.Millisecond)
-	heapLine("stopped")
+	arenaLine("stopped")
 	if err := wifi.SetModeAPSTA(); err != nil {
 		println("A5 FAIL SetModeAPSTA(2):", err.Error())
 		return
