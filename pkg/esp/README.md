@@ -32,9 +32,11 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
   `pkg/esp/twai` (CAN), `pkg/esp/wdt` (TIMG0 MWDT0 hardware watchdog),
   `pkg/esp/sleep` (RTC/PMU light and deep sleep with timer/GPIO wakeup),
   `pkg/esp/nvs` (ESP-IDF NVS v2 flash format), `pkg/esp/fs` (copy-on-write
-  flash filesystem on a data partition), `pkg/esp/ota` (flash app-slot OTA
-  update), `pkg/esp/chipinfo` (chip model/revision, eFuse fields, factory MAC
-  and flash JEDEC ID via RDID), `pkg/esp/bmperf`, `pkg/esp/opus`.
+  flash filesystem on a data partition), `pkg/esp/sdcard` (SD/SDHC/SDXC card
+  over SPI, block device + `pkg/esp/fs` Device adapter), `pkg/esp/ota` (flash
+  app-slot OTA update), `pkg/esp/chipinfo` (chip model/revision, eFuse
+  fields, factory MAC and flash JEDEC ID via RDID), `pkg/esp/bmperf`,
+  `pkg/esp/opus`.
 - **Target subsets**: `pkg/esp/pcnt` and `pkg/esp/touch` (S3 & S31; the C3 has
   no PCNT peripheral and answers `ErrUnsupported`), `pkg/esp/dac` (S3 RTC DAC
   on GPIO17/18 and S31 LP_DAC; the C3 has no DAC), `pkg/esp/lcd` (ST7789 /
@@ -150,6 +152,7 @@ pkg/esp/<name>/
 - `_demo/esp-fs-s31`: ESP32-S31 flash filesystem persistence across resets (write, large file, rename/remove, remount verify)
 - `_demo/esp-twai-s31`: ESP32-S31 TWAI (CAN) self-test probe (std/ext frames, bitrates, filter, listen-only)
 - `_demo/esp-usbhost-s3`: ESP32-S3 USB OTG host enumeration + HID keyboard reports
+- `_demo/esp-sdcard-s3`: ESP32-S3 SD card over SPI (capacity, block round trip, `pkg/esp/fs` mount)
 - `_demo/esp-coex-s3`: ESP32-S3 WiFi STA + stdlib `net` traffic concurrent with NimBLE BLE scan (`libcoexist.a`)
 - `_demo/esp-chipinfo-s3`: ESP32-S3 chip identity from eFuse + flash RDID (model, revision, package, MAC, JEDEC ID)
 - `_demo/esp-wifips-s3`: ESP32-S3 WiFi station modem power-save probe (NONE/MIN_MODEM/MAX_MODEM latency, readback, scan/light-sleep interaction)

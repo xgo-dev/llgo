@@ -16,6 +16,7 @@ func TestSpiPreDiv(t *testing.T) {
 		{Freq40MHz, 6},
 		{Freq20MHz, 6},
 		{Freq10MHz, 6},
+		{Freq400KHz, 6},
 	} {
 		if got := spiPreDiv(tc.hz); got != tc.pre {
 			t.Fatalf("spiPreDiv(%d) = %d, want %d", tc.hz, got, tc.pre)
@@ -38,6 +39,7 @@ func TestSpiClockReg(t *testing.T) {
 		{Freq40MHz, 1<<0 | 0<<6 | 1<<12}, // l=2,h=1,n=2, pre=1
 		{Freq20MHz, 3<<0 | 1<<6 | 3<<12}, // l=4,h=2,n=4, pre=1
 		{Freq10MHz, 7<<0 | 3<<6 | 7<<12}, // l=8,h=4,n=8, pre=1
+		{Freq400KHz, 49<<0 | 24<<6 | 49<<12 | 3<<18}, // l=50,h=25,n=50, pre=4
 	} {
 		if got := spiClockReg(fapb, tc.hz); got != tc.reg {
 			t.Fatalf("spiClockReg(80MHz, %d) = 0x%08X, want 0x%08X", tc.hz, got, tc.reg)
@@ -56,6 +58,7 @@ func TestSpiActualFreqKHz(t *testing.T) {
 		{Freq40MHz, 40000},
 		{Freq20MHz, 20000},
 		{Freq10MHz, 10000},
+		{Freq400KHz, 400},
 	} {
 		if got := spiActualFreqKHz(tc.hz); got != tc.khz {
 			t.Fatalf("spiActualFreqKHz(%d) = %d, want %d", tc.hz, got, tc.khz)

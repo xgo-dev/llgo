@@ -75,6 +75,7 @@ demos=(
 	esp-net-s3:esp32s3-psram
 	esp-http-s3:esp32s3-psram
 	esp-http-c3:esp32c3-flash:wifiarena48k
+	esp-sdcard-s3:esp32s3
 )
 
 if [[ "${1:-}" == "--list" ]]; then

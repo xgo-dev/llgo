@@ -200,16 +200,20 @@ const NoCS Pin = -1
 // neighbor. (The driver itself rounds any request down to the nearest
 // divider step; the binding refuses the inexact ones.)
 const (
-	Freq10MHz uint32 = 10_000_000
-	Freq20MHz uint32 = 20_000_000
-	Freq40MHz uint32 = 40_000_000
-	Freq80MHz uint32 = 80_000_000
+	Freq400KHz uint32 = 400_000
+	Freq10MHz  uint32 = 10_000_000
+	Freq20MHz  uint32 = 20_000_000
+	Freq40MHz  uint32 = 40_000_000
+	Freq80MHz  uint32 = 80_000_000
 )
 
-// validFreq reports whether hz is one of the four exact rates.
+// validFreq reports whether hz is one of the exact rates. Freq400KHz is the
+// SD card SPI-mode identification clock (the spec allows 100-400 kHz while
+// the card is in its idle/init state); the divider math lands on it exactly
+// (80 MHz / 4 / 50), like the four high rates.
 func validFreq(hz uint32) bool {
 	switch hz {
-	case Freq10MHz, Freq20MHz, Freq40MHz, Freq80MHz:
+	case Freq400KHz, Freq10MHz, Freq20MHz, Freq40MHz, Freq80MHz:
 		return true
 	}
 	return false
