@@ -114,7 +114,14 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.
   `esp32c3-emu` is `esp32c3-basic` plus the UART0 console hook in
   `targets/device/esp/esp32c3-emu.c`.
-- Real-board checks stay manual: flash `_demo/esp-hello-dev` built with
-  `-target=esp32c3-flash-basic -obin` (the target's flash command writes
-  the app image at 0x10000 behind the IDF bootloader) and read
-  `hello esp baremetal` on the console.
+- Real-board smoke: `dev/esp_hw_smoke.sh` builds `_demo/esp-hello-dev`
+  with `-target=esp32c3-flash-basic -obin`, flashes the app image at 0x10000
+  behind the IDF bootloader and asserts the serial console prints
+  `hello esp baremetal` (`--port`, `--target`, `--chip`, `--offset`,
+  `--timeout`, `--no-flash` to only monitor). It is optional and not part of
+  `dev/check_esp_dev.sh` since it needs a board.
+- Register tables: `pkg/esp/internal/regscheck` cross-checks the Go
+  `*_regs_esp32*.go` constants against the ESP-IDF SOC headers (`~/esp/idf-v611`
+  by default, `ESP_IDF_DIR` to override); `dev/check_esp_dev.sh` runs it and
+  skips it when no IDF tree is found (`ESP_REQUIRE_REGSCHECK=1` makes that a
+  failure).
