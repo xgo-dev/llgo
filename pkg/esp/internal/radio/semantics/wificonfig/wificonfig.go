@@ -126,3 +126,13 @@ func ClampScanCount(n, maxOut int32) int32 {
 	}
 	return n
 }
+
+// ValidatePromChannel checks the 2.4 GHz channel used by the shared
+// promiscuous-capture entry point. Zero and values above 14 are rejected
+// before the target RF adapter is called.
+func ValidatePromChannel(channel int32) int32 {
+	if channel < 1 || channel > 14 {
+		return ErrInvalidArg
+	}
+	return 0
+}

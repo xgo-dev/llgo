@@ -18,6 +18,14 @@ func targetEnsureBoot() {}
 
 func targetInstallRadioHooks() {}
 
+func targetSetDebug(on bool) { _ = on }
+
+// Promiscuous-capture target adapter for the C3/S3 PHY/sniff implementation.
+func targetPromiscuousBegin(channel int32) int32 { return cSniffBegin(uint8(channel)) }
+func targetPromiscuousEnd() int32                { return cSniffEnd() }
+func targetPromiscuousCycle() int32              { return 0 }
+func targetPromiscuousCount() uint32             { return cSniffCount() }
+
 func targetPreInit(logLevel uint32) {
 	cISRTablesInit()
 	startScheduler()

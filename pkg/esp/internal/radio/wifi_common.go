@@ -2,7 +2,11 @@
 
 package radio
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+
+	"github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/netif"
+)
 
 // Shared state between the per-target WiFi bring-up code
 // (wifi_esp32c3.go / wifi_esp32s31.go) and the shared ABI glue (wifi_glue.go).
@@ -34,6 +38,11 @@ var (
 	wifiStarted  atomic.Uint32
 	wifiMode     atomic.Int32 // 0=unset, 1=STA, 2=AP, 3=APSTA
 	wifiModeLock atomic.Uint32
+
+	// netifState mirrors the shared connected/TX/RX gate for the Go glue's
+	// bring-up abort checks. The C netif adapters remain authoritative for
+	// their hardware TX/RX paths; target hooks keep this mirror in sync.
+	netifState netif.State
 )
 
 // txqPumpHook drives the S31 TXQ pump from the event poll pass; the c3
@@ -53,5 +62,10 @@ var radioStatsHook func()
 var radioDebug bool
 
 // SetRadioDebug toggles target diagnostic probes (including the periodic
-// Bluedroid OSAL stats and S31 TXQ trace). They are off by default.
-func SetRadioDebug(on bool) { radioDebug = on }
+// Bluedroid OSAL stats, S31 TXQ trace, and S31 hot-path trace). They are off
+// by default; the hooks let a target wire additional trace switches without
+// making the shared radio package import its adapter.
+func SetRadioDebug(on bool) {
+	radioDebug = on
+	targetSetDebug(on)
+}

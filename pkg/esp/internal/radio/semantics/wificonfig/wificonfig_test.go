@@ -143,4 +143,14 @@ func TestScanValidation(t *testing.T) {
 			t.Fatalf("ClampScanCount(%d,%d)=%d, want %d", tc.n, tc.max, got, tc.want)
 		}
 	}
+	for _, ch := range []int32{1, 6, 14} {
+		if rc := ValidatePromChannel(ch); rc != 0 {
+			t.Fatalf("ValidatePromChannel(%d)=0x%X", ch, rc)
+		}
+	}
+	for _, ch := range []int32{-1, 0, 15} {
+		if rc := ValidatePromChannel(ch); rc != ErrInvalidArg {
+			t.Fatalf("ValidatePromChannel(%d)=0x%X", ch, rc)
+		}
+	}
 }

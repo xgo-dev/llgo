@@ -16,6 +16,20 @@ func timeUsNow() uint64 {
 
 func targetEnsureBoot() { bluedroid.EnsureBoot() }
 
+func targetSetDebug(on bool) {
+	if on {
+		cS31HotTrace(1)
+	} else {
+		cS31HotTrace(0)
+	}
+}
+
+// Promiscuous-capture target adapter for the S31 RF/sniffer implementation.
+func targetPromiscuousBegin(channel int32) int32 { return cSniffBegin(channel) }
+func targetPromiscuousEnd() int32                { return cSniffEnd() }
+func targetPromiscuousCycle() int32              { return cPromCycle() }
+func targetPromiscuousCount() uint32             { return cSniffCount() }
+
 // targetInstallRadioHooks installs the S31-specific Bluedroid bridges before
 // the WiFi driver starts: the blob's association/auth timeout timer
 // addresses, the PP instance-table filler, periodic OSAL stats, and the

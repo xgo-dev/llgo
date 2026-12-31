@@ -56,8 +56,10 @@ func parseAPSTAEvent(data unsafe.Pointer, macOut *uint8, aidOut *uint16, reasonO
 func handleRadioEvent(eventID int32, data unsafe.Pointer) {
 	switch eventID {
 	case wifiEventSTAConnected:
+		netifState.SetConnected(true)
 		cNetifSetConnected(1)
 	case wifiEventSTADisconnected, wifiEventSTAStop:
+		netifState.SetConnected(false)
 		cNetifSetConnected(0)
 	}
 	onWifiEventGlue(eventID, data)

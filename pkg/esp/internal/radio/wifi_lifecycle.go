@@ -63,6 +63,7 @@ func Start() int32 {
 		wifiStarted.Store(1)
 	}
 	cNetifSetTxEnabled(1)
+	netifState.SetTxEnabled(true)
 	return 0
 }
 

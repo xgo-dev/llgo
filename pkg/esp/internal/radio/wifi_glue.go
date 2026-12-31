@@ -192,7 +192,7 @@ func bringUpAPNetif(seq uint32) {
 
 func bringUpNetifAfterConnect(seq uint32) {
 	abort := func() bool {
-		return linkSeq.Load() != seq || cNetifConnected() == 0
+		return linkSeq.Load() != seq || !netifState.Connected()
 	}
 	for range connectSettleMaxPasses {
 		if abort() {
@@ -209,6 +209,7 @@ func bringUpNetifAfterConnect(seq uint32) {
 		return
 	}
 	cNetifStartRx(0)
+	netifState.SetRxStarted(false)
 	if netifLinkUpHook == nil {
 		return
 	}
@@ -263,6 +264,7 @@ func llgo_wifi_stop() int32 {
 	}
 	cNetifSetConnected(0)
 	cNetifSetTxEnabled(0)
+	netifState.Reset()
 	wifiStarted.Store(0)
 	return cWiFiStop()
 }

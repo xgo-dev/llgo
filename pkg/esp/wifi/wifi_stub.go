@@ -103,6 +103,14 @@ var promProbe = func(en int32) int32 { return errUnsupported }
 
 func PromProbe(en bool) {}
 
+var promBegin = func(channel int32) int32 {
+	_ = channel
+	return errUnsupported
+}
+var promEnd = func() int32 { return errUnsupported }
+var promToggle = func() int32 { return errUnsupported }
+var promCount = func() uint32 { return 0 }
+
 var txProbe = func() int32 { return errUnsupported }
 
 func TxProbe() {}

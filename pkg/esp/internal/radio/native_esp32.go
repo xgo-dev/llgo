@@ -138,3 +138,12 @@ func cRunTask(taskFunc, param unsafe.Pointer)
 
 //go:linkname cPuts C.puts
 func cPuts(s *byte) int32
+
+//go:linkname cSniffBegin C.espradio_sniff_begin
+func cSniffBegin(channel uint8) int32
+
+//go:linkname cSniffEnd C.espradio_sniff_end
+func cSniffEnd() int32
+
+//go:linkname cSniffCount C.espradio_sniff_count
+func cSniffCount() uint32

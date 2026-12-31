@@ -77,6 +77,18 @@ func maxSTA() int32
 //go:linkname deauthSta C.llgo_wifi_deauth_sta
 func deauthSta(mac *uint8) int32
 
+//go:linkname promBegin C.llgo_wifi_prom_begin
+func promBegin(channel int32) int32
+
+//go:linkname promEnd C.llgo_wifi_prom_end
+func promEnd() int32
+
+//go:linkname promToggle C.llgo_wifi_prom_toggle
+func promToggle() int32
+
+//go:linkname promCount C.llgo_wifi_prom_count
+func promCount() uint32
+
 //go:linkname defaultSTA C.llgo_wifi_default_sta
 func defaultSTA(ssid *uint8, ssidMax int32, ssidLen *int32,
 	pass *uint8, passMax int32, passLen *int32)

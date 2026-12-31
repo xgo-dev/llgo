@@ -2052,6 +2052,30 @@ static uint8_t llgo_pm_tx_data_guard(uint32_t inst) {
  * route frames through the nan/promis plumbing instead of the direct
  * tx path - the auth frame parks. Trim to station-only before
  * connecting. */
+/* ---- shared promiscuous capture adapter (llgo_wifi_prom_*) ---- */
+static volatile uint32_t s_sniff_packets;
+static void s31_sniff_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
+    (void)buf; (void)type;
+    s_sniff_packets++;
+}
+int32_t llgo_wifi_sniff_begin(int32_t channel) {
+    wifi_promiscuous_filter_t filter;
+    filter.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_CTRL | WIFI_PROMIS_FILTER_MASK_DATA;
+    s_sniff_packets = 0;
+    esp_wifi_set_promiscuous(false);
+    esp_err_t rc = esp_wifi_set_channel((uint8_t)channel, WIFI_SECOND_CHAN_NONE);
+    if (rc != ESP_OK) return (int32_t)rc;
+    rc = esp_wifi_set_promiscuous_filter(&filter);
+    if (rc != ESP_OK) return (int32_t)rc;
+    rc = esp_wifi_set_promiscuous_rx_cb(s31_sniff_rx_cb);
+    if (rc != ESP_OK) return (int32_t)rc;
+    return (int32_t)esp_wifi_set_promiscuous(true);
+}
+int32_t llgo_wifi_sniff_end(void) {
+    return (int32_t)esp_wifi_set_promiscuous(false);
+}
+uint32_t llgo_wifi_sniff_count(void) { return s_sniff_packets; }
+
 /* Board restart: the rx-config activation is a per-boot lottery
  * (~50%); a deaf boot reboots itself and draws again. */
 int32_t llgo_wifi_reboot(void) {

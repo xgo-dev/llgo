@@ -55,4 +55,19 @@ var cAuthTimeoutAddr uintptr
 //go:linkname cPPInstFill C.llgo_pp_inst_fill
 func cPPInstFill() int32
 
+//go:linkname cS31HotTrace C.s31_hot_trace_set
+func cS31HotTrace(on int32)
+
+//go:linkname cSniffBegin C.llgo_wifi_sniff_begin
+func cSniffBegin(channel int32) int32
+
+//go:linkname cSniffEnd C.llgo_wifi_sniff_end
+func cSniffEnd() int32
+
+//go:linkname cSniffCount C.llgo_wifi_sniff_count
+func cSniffCount() uint32
+
+//go:linkname cPromCycle C.llgo_wifi_prom_cycle
+func cPromCycle() int32
+
 var lastCnt23 uint32 = 0xffffffff
