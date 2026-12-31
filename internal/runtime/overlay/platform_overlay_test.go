@@ -72,6 +72,9 @@ func TestBareMetalPlatformOverlayResolution(t *testing.T) {
 		if got := overlaySourceNames(t, "internal/bytealg", cfg); !slices.Equal(got, []string{"compare_baremetal.go"}) {
 			t.Errorf("internal/bytealg = %v, want [compare_baremetal.go]", got)
 		}
+		if got := overlaySourceNames(t, "internal/runtime/maps", cfg); !slices.Equal(got, []string{"hash32_baremetal.go"}) {
+			t.Errorf("internal/runtime/maps = %v, want [hash32_baremetal.go]", got)
+		}
 	})
 
 	t.Run("xtensa_legacy_host_goos", func(t *testing.T) {
@@ -95,7 +98,7 @@ func TestBareMetalPlatformOverlayResolution(t *testing.T) {
 		if got := overlaySourceNames(t, "internal/goos", cfg); !slices.Equal(got, []string{"zgoos_none.go"}) {
 			t.Errorf("internal/goos = %v, want [zgoos_none.go]", got)
 		}
-		for _, pkg := range []string{"internal/goarch", "internal/cpu", "internal/runtime/atomic", "internal/abi", "internal/bytealg"} {
+		for _, pkg := range []string{"internal/goarch", "internal/cpu", "internal/runtime/atomic", "internal/abi", "internal/bytealg", "internal/runtime/maps"} {
 			if _, err := overlay.Resolve(pkg, cfg); err == nil {
 				t.Errorf("overlay.Resolve(%q, cortex-m0) succeeded, want no-overlay error (GOROOT has an arm port)", pkg)
 			}
@@ -104,7 +107,7 @@ func TestBareMetalPlatformOverlayResolution(t *testing.T) {
 
 	t.Run("non_baremetal_has_no_platform_overlay", func(t *testing.T) {
 		host := hostTarget()
-		for _, pkg := range []string{"internal/goos", "internal/goarch", "internal/cpu", "internal/runtime/atomic", "internal/abi", "internal/bytealg"} {
+		for _, pkg := range []string{"internal/goos", "internal/goarch", "internal/cpu", "internal/runtime/atomic", "internal/abi", "internal/bytealg", "internal/runtime/maps"} {
 			if _, err := overlay.Resolve(pkg, overlay.Config{Target: host, GoMinor: 27}); err == nil {
 				t.Errorf("overlay.Resolve(%q, host) succeeded, want no-overlay error", pkg)
 			}

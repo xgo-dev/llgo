@@ -94,6 +94,13 @@ var platformOverlays = []platformOverlay{
 		Delete:     []string{"compare_generic.go"},
 		Applies:    needsBareMetalGoarch,
 	},
+	{
+		// runtime_hash32.go/runtime_hash64.go gate the map hash fallbacks on
+		// an enumerated GOARCH list that has no riscv32/xtensa entry;
+		// hash32_baremetal.go carries the 32-bit fallback for them.
+		ImportPath: "internal/runtime/maps",
+		Applies:    needsBareMetalGoarch,
+	},
 }
 
 // needsBareMetalGoarch reports whether a bare-metal target's GOARCH has no
@@ -119,7 +126,7 @@ func platformOverlayFor(pkgPath string) (platformOverlay, bool) {
 	return platformOverlay{}, false
 }
 
-//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go
+//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go _files/internal/runtime/maps/*.go
 var embeddedFS embed.FS
 
 // IsOverlaid reports whether pkgPath is one of the three overlaid stdlib packages.
