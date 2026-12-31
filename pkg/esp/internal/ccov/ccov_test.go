@@ -127,6 +127,18 @@ var cExcluded = []cExclusion{
 		reason: "core-1 entry asm, static stack, IPI vector and windowed-ABI setup on fixed SoC addresses; the runner loop calls exported Go, no host path",
 	},
 	{
+		path:   "pkg/esp/pm/pm_s3.c",
+		reason: "ROM ets_update_cpu_frequency call at a fixed Xtensa ROM address; no host path",
+	},
+	{
+		path:   "pkg/esp/pm/pm_s31.c",
+		reason: "ROM ets_update_cpu_frequency call at a fixed RISC-V ROM address; no host path",
+	},
+	{
+		path:   "pkg/esp/sleep/sleep_s3.c",
+		reason: "S3 light-sleep clock switch: BBPLL setup, ROM regi2c writes and analog calibration on fixed SoC MMIO/ROM addresses; no host path",
+	},
+	{
 		path:   "pkg/esp/internal/flash/flash_esp32c3.c",
 		reason: "IRAM-resident flash driver calling ROM spiflash/cache primitives at fixed addresses with RISC-V CSR interrupt masking; no host path",
 	},

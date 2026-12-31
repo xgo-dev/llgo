@@ -2,7 +2,8 @@
 
 Baremetal peripheral smoke for the llgo dev tree: `gpio`, `i2c`, `spi` and
 `uart` from `pkg/esp`, plus compile/link probes for `wdt`, `twai`, `lpcore`,
-`core1`, the storage stack (`fs`, `nvs`, `sdcard`) and `usbhost`, no
+`core1`, the storage stack (`fs`, `nvs`, `sdcard`), `usbhost` and the
+display/camera/low-power packages (`lcd`, `camera`, `sleep`, `pm`), no
 `goplus/lib` and no ESP-IDF.
 
 ```sh
@@ -17,5 +18,6 @@ read-back check. Output on the console (USB-Serial/JTAG) is one line per
 driver: `gpio ok`, `i2c ...`, `spi ...`, `uart ...`, then `wdt enabled: ...`,
 `twai ok`, `lpcore ok` (or `lpcore run: err` on the C3, which has no LP core),
 `core1 idle: true`, `storage probes ok`, `sdcard probe ok`, `usbhost probe ok`,
-then `esp-periph-dev: done`. An error line names the step that failed; an I2C
+`lcd probe ok`, `camera probe ok`, `sleep probe ok`, `pm probe ok`, then
+`esp-periph-dev: done`. An error line names the step that failed; an I2C
 transfer without a device on the bus is expected to report an error.

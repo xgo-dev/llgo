@@ -31,14 +31,26 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `fs` | C3, S3, S31 | Copy-on-write flash filesystem: Format/Mount on a partition or explicit offset, Open/Read/Write/Seek/Stat/Remove/Rename/Mkdir/ReadDir |
 | `sdcard` | C3, S3, S31 | SD/SDHC/SDXC card over SPI (CMD17/CMD24, CMD6 high-speed for 40 MHz); `*Card` is a `fs` Device |
 | `usbhost` | S3, S31 | USB OTG host (DWC2): enumeration, HID keyboard, hub, CDC ACM, MSC/SCSI; C3 returns `ErrNotSupported` |
+| `lcd` | C3, S3, S31 | SPI TFT panel driver (ST7789, ILI9341), framebuffer-free RGB565 streaming on `spi` + `gpio` |
+| `camera` | S3 | LCD_CAM DVP camera capture via AHB-GDMA; other targets return `ErrUnsupported` |
+| `sleep` | C3, S3, S31 | Deep/light sleep with timer/GPIO/touch/UART/WiFi/BLE wakeups (per-chip), wake cause, retention memory |
+| `pm` | S3, S31 | Reference-counted PM locks and CPU frequency scaling (S3/S31 clock backends); other targets return `ErrUnsupported` |
 | `wdt` | C3, S3, S31 | Main watchdog timer (TIMG0 MWDT0) enable/feed/disable |
 | `twai` | C3, S3, S31 | CAN controller (classic TWAI on C3/S3, TWAIFD in classic mode on S31); timeouts in milliseconds |
 | `lpcore` | S3, S31 | LP core (ULP-RISC-V on S3, LP core on S31) image load, run, stop and wakeup sources |
 | `core1` | S3, S31 | Second HP core boot and one-job work slot; hardware side only (the runtime has no core-1 worker binding yet) |
 
-The remaining higher-level packages from the old branch (`lcd`, `camera`,
-`ota`, network/radio and Bluetooth) are not ported yet: they still need
-stdlib that the bare-metal runtime does not provide yet.
+The remaining higher-level packages from the old branch (`ota`, network/radio
+and Bluetooth) are not ported yet: they still need stdlib that the bare-metal
+runtime does not provide yet.
+
+`sleep` and `pm` carry the register tables, the sleep flow and the policy
+layer (host-testable with fake register windows). The old runtime hooks that
+compensate the monotonic clock after a CPU clock switch or a light sleep
+(`llgo_s31_set_idle_light_sleep_hook`, `llgo_s31_clock_add_ticks`,
+`llgoS3SetTicksPerUs`) have no counterpart in the dev runtime yet: `pm`'s
+`hwSetIdleLightSleep` is a no-op and the S3/S31 clock switch updates only
+the ROM tick variable, so the runtime clock stays at its boot rate.
 `wdt` drops the `sync.Mutex` (the bare-metal scheduler is cooperative and
 the driver sequences contain no scheduling point; `sync/atomic` is
 available), and `twai` takes timeout budgets in milliseconds instead of
@@ -106,7 +118,7 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   `ESP_REQUIRE_C_COV=1` turns a missing clang/llvm-cov into a failure.
 - Build matrix: `_demo/esp-hello-dev` and `_demo/esp-periph-dev` (a
   gpio/i2c/spi/uart smoke plus link probes for wdt/twai/lpcore/core1/fs/nvs/
-  sdcard/usbhost)
+  sdcard/usbhost/lcd/camera/sleep/pm)
   are built with `llgo build -force-esp-clang` for
   `esp32c3-basic`, `esp32c3-emu`, `esp32c3-flash-basic`, `esp32c3-flash`,
   `esp32s3`, `esp32s3-psram`, `esp32s31-flash` and `esp32s31-basic`.

@@ -2,7 +2,8 @@
 // through pkg/esp on the ESP32-C3/S3/S31 targets, plus the link probes for the
 // register-level packages the llgo build matrix must keep compiling (wdt,
 // twai, lpcore, core1), the storage stack (fs, nvs, internal/flash),
-// sdcard and usbhost.
+// sdcard, usbhost and the display/camera/low-power packages (lcd, camera,
+// sleep, pm).
 //
 // It is the build-matrix companion to esp-hello-dev: one init / transfer /
 // deinit walk per driver, with no ESP-IDF and no FreeRTOS in the link.
@@ -13,13 +14,17 @@
 package main
 
 import (
+	"github.com/xgo-dev/llgo/pkg/esp/camera"
 	"github.com/xgo-dev/llgo/pkg/esp/core1"
 	"github.com/xgo-dev/llgo/pkg/esp/fs"
 	"github.com/xgo-dev/llgo/pkg/esp/gpio"
 	"github.com/xgo-dev/llgo/pkg/esp/i2c"
+	"github.com/xgo-dev/llgo/pkg/esp/lcd"
 	"github.com/xgo-dev/llgo/pkg/esp/lpcore"
 	"github.com/xgo-dev/llgo/pkg/esp/nvs"
+	"github.com/xgo-dev/llgo/pkg/esp/pm"
 	"github.com/xgo-dev/llgo/pkg/esp/sdcard"
+	"github.com/xgo-dev/llgo/pkg/esp/sleep"
 	"github.com/xgo-dev/llgo/pkg/esp/spi"
 	"github.com/xgo-dev/llgo/pkg/esp/twai"
 	"github.com/xgo-dev/llgo/pkg/esp/uart"
@@ -55,6 +60,10 @@ func main() {
 	checkStorage()
 	checkSDCard()
 	checkUSBHost()
+	checkLCD()
+	checkCamera()
+	checkSleep()
+	checkPM()
 	println("esp-periph-dev: done")
 }
 
@@ -200,4 +209,40 @@ func checkUSBHost() {
 		println("usbhost parse: unexpected nil err")
 	}
 	println("usbhost probe ok")
+}
+
+// checkLCD keeps lcd in the link: RGB565 packs a pixel in pure Go and never
+// touches the SPI bus or a panel.
+func checkLCD() {
+	if lcd.RGB565(0, 0, 0) != 0 {
+		println("lcd rgb565: unexpected value")
+	}
+	println("lcd probe ok")
+}
+
+// checkCamera keeps camera in the link: a zero config fails Go-side
+// validation before the LCD_CAM/GDMA blocks are touched.
+func checkCamera() {
+	if err := camera.Init(camera.Config{}); err == nil {
+		println("camera init: unexpected nil err")
+	}
+	println("camera probe ok")
+}
+
+// checkSleep keeps sleep in the link: a zero duration is rejected in the
+// Go-side validation and no wakeup source is armed.
+func checkSleep() {
+	if err := sleep.EnableTimer(0); err == nil {
+		println("sleep enable timer: unexpected nil err")
+	}
+	println("sleep probe ok")
+}
+
+// checkPM keeps pm in the link: 0 MHz is not in the chip's divider table, so
+// SetCPUFreq refuses it before the hardware hook runs.
+func checkPM() {
+	if err := pm.SetCPUFreq(0); err == nil {
+		println("pm set freq: unexpected nil err")
+	}
+	println("pm probe ok")
 }
