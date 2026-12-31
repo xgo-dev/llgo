@@ -141,6 +141,9 @@ SECTIONS
   .rodata : ALIGN(4)
   {
     _drom_start = .;
+    /* Read-only Go tables the build moved out of SRAM .data (allow-list in
+       internal/build/espdrom.go); they are read straight from flash. */
+    *(.dromdata .dromdata.*)
     *(.rodata .rodata.* .gnu.linkonce.r.*)
     *(.rodata_wlog*)
     *(.rodata1)
