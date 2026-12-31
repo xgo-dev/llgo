@@ -76,14 +76,14 @@ void lp_free(void *ptr);
  * carved from the lwIP pool at run time, so this bounds the pool peak
  * (8 x 16 bytes) rather than .bss. */
 #define MEMP_NUM_SYS_TIMEOUT            8
-/* dns_table is static .bss: 4 entries x 276 bytes. Two entries with a
- * 128-byte name limit cover a device that resolves a handful of hosts and
- * shrink the table to 296 bytes (the SRAM-starved esp32c3flash image's GC
- * heap window gets the 808 bytes). lwIP rejects names >= 128 bytes with
- * ERR_ARG (dns.c dns_gethostbyname), so HTTP hosts must stay below the
- * limit; this shared header applies the tradeoff to every lwIP target. */
+/* dns_table is static .bss: 4 entries x 276 bytes. Two entries keep the
+ * table at 552 bytes (a 256-byte name each) while trimming the default
+ * four-entry table; the SRAM-starved esp32c3flash image's GC heap window
+ * still has room for the 256-byte names. lwIP rejects names >= 256 bytes
+ * with ERR_ARG (dns.c dns_gethostbyname); this shared header applies the
+ * tradeoff to every lwIP target. */
 #define DNS_TABLE_SIZE                  2
-#define DNS_MAX_NAME_LENGTH             128
+#define DNS_MAX_NAME_LENGTH             256
 
 /* ---- TCP sizing ---- */
 #define TCP_MSS                         1460

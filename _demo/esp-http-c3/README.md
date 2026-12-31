@@ -19,9 +19,9 @@ arena wifi up arenaFree 17408 arenaMin 17408
 HTTP server listening on :8080
 arena serving arenaFree 17320 arenaMin 17320
 HTTP loopback: 200 OK 52 {"msg":"hello from esp32c3 net/http","path":"/json"}
-arena loopback arenaFree 17096 arenaMin 17096
+arena loopback arenaFree 16968 arenaMin 16968
 HTTP LAN IP: 200 OK 52
-arena lan arenaFree 17032 arenaMin 17032
+arena lan arenaFree 16904 arenaMin 16904
 HTTP client example.com: 200 OK 577
 esp-http-c3: done
 ```
@@ -96,9 +96,9 @@ the 6 KiB stack the linked sections are:
 | section | bytes |
 |---|---:|
 | `.data` | 28,128 |
-| `.bss` | 66,248 |
+| `.bss` | 66,504 |
 | `.wifiarena` | 49,152 |
-| GC heap window (`_heapStart 0x3fca30b0` .. `_heapEnd 0x3fcba000`) | 94,032 (Sys 91,920) |
+| GC heap window (`_heapStart 0x3fca31b0` .. `_heapEnd 0x3fcba000`) | 93,776 (Sys 91,664) |
 
 The `.wifiiram` band (48 KiB) holds 35,284; `.stack` is 16 KiB and the fiber
 stack pool 80 KiB.
@@ -113,8 +113,8 @@ What makes it fit:
   remove 38,400 bytes of `.bss`.
 - The FIPS entropy scratch buffer is 4 KiB.
 - The lwIP SRAM pool is 24 KiB on the C3, and static trims (lazy
-  `math/big.cacheBase10`, 32-entry symbol caches, 2-entry DNS table, 512 B
-  stdio pool) bring `.bss` to 66,248.
+  `math/big.cacheBase10`, 32-entry symbol caches, 2-entry DNS table with the
+  full 256-byte name limit, 512 B stdio pool) bring `.bss` to 66,504.
 
 The GC heap is a non-moving block allocator (16-byte blocks): a 4 KiB
 request needs 256 contiguous blocks, and after the loopback gate the heap
