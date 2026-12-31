@@ -725,11 +725,33 @@ func TestTransportErrorPropagation(t *testing.T) {
 	f := newFakeSD(1024, true)
 	c := openFake(t, f)
 	f.transferErr = errors.New("wire broken")
-	if err := c.ReadBlocks(0, make([]byte, blockSize)); err == nil {
-		t.Fatal("ReadBlocks with broken transport = nil")
+	err := c.ReadBlocks(0, make([]byte, blockSize))
+	if err == nil || !errors.Is(err, ErrTransport) {
+		t.Fatalf("ReadBlocks with broken transport = %v, want ErrTransport", err)
 	}
-	if err := c.WriteBlocks(0, make([]byte, blockSize)); err == nil {
-		t.Fatal("WriteBlocks with broken transport = nil")
+	if !errors.Is(err, f.transferErr) {
+		t.Fatalf("transport error lost underlying error: %v", err)
+	}
+	if err := c.WriteBlocks(0, make([]byte, blockSize)); err == nil || !errors.Is(err, ErrTransport) {
+		t.Fatalf("WriteBlocks with broken transport = %v, want ErrTransport", err)
+	}
+}
+
+func TestPollLimit(t *testing.T) {
+	for _, tc := range []struct {
+		freq uint32
+		want uint32
+	}{
+		{0, tokenPollBase},
+		{400_000, tokenPollBase},
+		{10_000_000, 312_500},
+		{20_000_000, 625_000},
+		{80_000_000, 2_500_000},
+	} {
+		c := &Card{freq: tc.freq}
+		if got := c.pollLimit(tokenPollBase); got != tc.want {
+			t.Errorf("pollLimit(freq=%d) = %d, want %d", tc.freq, got, tc.want)
+		}
 	}
 }
 

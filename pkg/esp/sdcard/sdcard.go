@@ -97,10 +97,12 @@ const (
 	dataRespAccept  = 0x05
 
 	// Bounds on the polling loops. Every wait is bounded: a card that
-	// never answers produces a timeout, never an infinite loop.
+	// never answers produces a timeout, never an infinite loop. The token /
+	// busy byte bases are also scaled to at least 250 ms at the configured
+	// clock (pollLimit).
 	r1PollMax      = 8       // bytes clocked while waiting for R1
-	tokenPollMax   = 1 << 16 // bytes clocked while waiting for a data token
-	busyPollMax    = 1 << 16 // bytes clocked while the card is busy
+	tokenPollBase  = 1 << 16 // minimum bytes for a data-token wait
+	busyPollBase   = 1 << 16 // minimum bytes for a busy wait
 	initPollMax    = 2000    // CMD55+ACMD41 pairs during initialization
 	cmd0Retries    = 5
 	tokenPollChunk = 16 // bytes per token-poll transfer (multiple of 4)
@@ -123,6 +125,7 @@ type Card struct {
 	closeFn func() error
 
 	blocks  uint32 // capacity in 512-byte blocks
+	freq    uint32 // current SPI clock (400 kHz during identify)
 	highCap bool   // SDHC/SDXC block addressing
 	v2      bool   // card answered CMD8 (SD spec 2.00+)
 	closed  bool
@@ -141,6 +144,7 @@ type Card struct {
 func newCard(t transport) (*Card, error) {
 	c := &Card{
 		t:    t,
+		freq: 400_000,
 		tx:   make([]byte, blockSize+3),
 		wr:   make([]byte, blockSize+3),
 		poll: make([]byte, tokenPollChunk),
@@ -218,12 +222,48 @@ func (c *Card) Close() error {
 
 // ---- SPI framing helpers ----
 
+// transportError tags a transport failure with ErrTransport while keeping the
+// underlying SPI error reachable through Unwrap (errors.Is / errors.As /
+// esperr.Code).
+type transportError struct {
+	op  string
+	err error
+}
+
+func (e *transportError) Error() string { return e.op + ": " + e.err.Error() }
+func (e *transportError) Unwrap() error { return e.err }
+func (e *transportError) Is(target error) bool {
+	return target == ErrTransport
+}
+
+func wrapTransport(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &transportError{op: op, err: err}
+}
+
+// pollLimit returns the byte budget for a token or busy poll: at least base
+// bytes, and at least 250 ms at the current SPI clock. Byte-count limits
+// alone become too short as Freq rises.
+func (c *Card) pollLimit(base uint32) uint32 {
+	freq := c.freq
+	if freq == 0 {
+		freq = 400_000
+	}
+	want := freq / 8 * 25 / 100
+	if want < base {
+		return base
+	}
+	return want
+}
+
 // xfer1 clocks one byte and returns the byte received in the same slot.
 func (c *Card) xfer1(v byte) (byte, error) {
 	var tx, rx [1]byte
 	tx[0] = v
 	if err := c.t.xfer(tx[:], rx[:]); err != nil {
-		return 0, esperr.Wrap("esp/sdcard: spi", err)
+		return 0, wrapTransport("esp/sdcard: spi", err)
 	}
 	return rx[0], nil
 }
@@ -237,7 +277,7 @@ func (c *Card) readBytes(dst []byte) error {
 			n = len(c.tx)
 		}
 		if err := c.t.xfer(c.tx[:n], dst[i:i+n]); err != nil {
-			return esperr.Wrap("esp/sdcard: spi", err)
+			return wrapTransport("esp/sdcard: spi", err)
 		}
 	}
 	return nil
@@ -249,7 +289,7 @@ func (c *Card) readBytes(dst []byte) error {
 // but the two commands that need it (CMD0/CMD8) are always valid.
 func (c *Card) cmdStart(cmd uint8, arg uint32) (uint8, error) {
 	if err := c.t.selectCard(); err != nil {
-		return 0, esperr.Wrap("esp/sdcard: select", err)
+		return 0, wrapTransport("esp/sdcard: select", err)
 	}
 	var frame [6]byte
 	frame[0] = 0x40 | cmd
@@ -261,7 +301,7 @@ func (c *Card) cmdStart(cmd uint8, arg uint32) (uint8, error) {
 	var echo [6]byte
 	if err := c.t.xfer(frame[:], echo[:]); err != nil {
 		c.t.deselect()
-		return 0, esperr.Wrap("esp/sdcard: spi", err)
+		return 0, wrapTransport("esp/sdcard: spi", err)
 	}
 	for i := 0; i < r1PollMax; i++ {
 		b, err := c.xfer1(0xFF)
@@ -284,7 +324,7 @@ func (c *Card) cmdEnd() error {
 		return err
 	}
 	if err := c.t.deselect(); err != nil {
-		return esperr.Wrap("esp/sdcard: deselect", err)
+		return wrapTransport("esp/sdcard: deselect", err)
 	}
 	return nil
 }
@@ -307,9 +347,10 @@ func (c *Card) command(cmd uint8, arg uint32) (uint8, error) {
 // payload) and must be copied before the next transfer.
 func (c *Card) waitToken(tok byte) ([]byte, error) {
 	const chunk = tokenPollChunk
-	for i := 0; i < tokenPollMax; i += chunk {
+	limit := c.pollLimit(tokenPollBase)
+	for i := uint32(0); i < limit; i += chunk {
 		if err := c.t.xfer(c.tx[:chunk], c.poll); err != nil {
-			return nil, esperr.Wrap("esp/sdcard: spi", err)
+			return nil, wrapTransport("esp/sdcard: spi", err)
 		}
 		for j := 0; j < chunk; j++ {
 			if c.poll[j] == tok {
@@ -328,7 +369,7 @@ func (c *Card) waitToken(tok byte) ([]byte, error) {
 func (c *Card) identify() error {
 	// Power-up: at least 74 clocks with CS high and MOSI high.
 	if err := c.t.deselect(); err != nil {
-		return esperr.Wrap("esp/sdcard: deselect", err)
+		return wrapTransport("esp/sdcard: deselect", err)
 	}
 	for i := 0; i < 10; i++ {
 		if _, err := c.xfer1(0xFF); err != nil {
@@ -657,7 +698,7 @@ func (c *Card) writeBlockLocked(lba uint32, src []byte) error {
 	}
 	if err != nil {
 		c.cmdEnd()
-		return esperr.Wrap("esp/sdcard: spi", err)
+		return wrapTransport("esp/sdcard: spi", err)
 	}
 	resp, err := c.xfer1(0xFF)
 	if err != nil {
@@ -670,7 +711,8 @@ func (c *Card) writeBlockLocked(lba uint32, src []byte) error {
 	}
 	// Busy: the card holds DO low while programming the block.
 	busy := true
-	for i := 0; i < busyPollMax; i++ {
+	limit := c.pollLimit(busyPollBase)
+	for i := uint32(0); i < limit; i++ {
 		b, err := c.xfer1(0xFF)
 		if err != nil {
 			c.cmdEnd()

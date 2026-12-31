@@ -29,6 +29,10 @@ accepted). CS is driven as a GPIO by the driver (the SPI peripheral runs in
 three-wire mode) so the 74 power-up clocks are issued with CS high and each
 command/response sequence holds CS low unbroken. One card per SPI bus.
 
+**Speed**: 40/80 MHz are raw SPI clock settings above the default SD SPI
+limit (25 MHz); the driver does not issue CMD6, so no high-speed mode is
+negotiated. Use 10/20 MHz unless the card is known to tolerate more.
+
 ```go
 card, err := sdcard.Open(sdcard.Config{
     MOSI: 11, MISO: 13, SCLK: 12, CS: 10,
@@ -67,6 +71,8 @@ on a card is limited to 4 GiB even when the card is larger.
   stops at a 4 GiB partition end (offsets are uint32).
 - **Bounds**: every polling loop is bounded (R1, data token, busy); a card
   that stops answering returns `ErrTimeout`/`ErrNoCard` rather than hanging.
+  Token/busy polls use at least 65,536 bytes or 250 ms at the configured
+  clock (e.g. 312,500 bytes at 10 MHz, 2.5 MB at 80 MHz).
 - **Concurrency**: all operations are serialized by one mutex on `Card`.
 - **No card-detect / write-protect pins**; call `Open` after the card is
   inserted and powered.
@@ -78,7 +84,7 @@ on a card is limited to 4 GiB even when the card is larger.
 All errors are `*esperr.Error` values matched with `errors.Is`:
 `ErrNotInit`, `ErrNoCard`, `ErrBadResponse`, `ErrBadCard`, `ErrTimeout`,
 `ErrInvalidArg`, `ErrTransport`, `ErrUnsupported`. SPI transport failures
-are wrapped with the operation name.
+match `ErrTransport` and still unwrap to the underlying SPI error.
 
 ## Host tests
 

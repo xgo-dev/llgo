@@ -83,5 +83,6 @@ func Open(cfg Config) (*Card, error) {
 		spi.Deinit()
 		return nil, err
 	}
+	c.freq = cfg.Freq
 	return c, nil
 }
