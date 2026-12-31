@@ -62,7 +62,7 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/esperr"
 )
 
-// Package error segment: 0x7B01..0x7B13.
+// Package error segment: 0x7B01..0x7B14.
 const (
 	errNoController      = 0x7B01
 	errNoChannel         = 0x7B02
@@ -83,6 +83,7 @@ const (
 	errNoHub             = 0x7B11
 	errHubSplit          = 0x7B12
 	errClosed            = 0x7B13
+	errInvalidArg        = 0x7B14
 	errNotSupported      = 0x7F00
 )
 
@@ -109,6 +110,7 @@ var (
 	ErrNoHub             *esperr.Error
 	ErrHubSplit          *esperr.Error
 	ErrClosed            *esperr.Error
+	ErrInvalidArg        *esperr.Error
 	ErrNotSupported      *esperr.Error
 	// ErrTimeout is the shared esperr timeout sentinel, re-exported so
 	// callers can match timeouts inside this package's namespace.
@@ -141,22 +143,30 @@ func initSentinels() {
 	ErrNoHub = esperr.NewSentinel("esp/usbhost: no USB hub interface", errNoHub, "")
 	ErrHubSplit = esperr.NewSentinel("esp/usbhost: split transactions unsupported", errHubSplit, "")
 	ErrClosed = esperr.NewSentinel("esp/usbhost: device closed", errClosed, "")
+	ErrInvalidArg = esperr.NewSentinel("esp/usbhost: invalid argument", errInvalidArg, "")
 	ErrNotSupported = esperr.NewSentinel("esp/usbhost: not supported on this build", errNotSupported, "")
 	ErrTimeout = esperr.ErrTimeout
 }
 
 // isErr walks wrapped errors without importing the stdlib errors package
-// (which pulls reflect into small baremetal images).
+// (which pulls reflect into small baremetal images). Besides pointer
+// identity it matches the pipeline code, because initSentinels() re-creates
+// every sentinel on each entry point: a pointer comparison alone would only
+// hold while no entry ran between the error's creation and the check.
 func isErr(err, target error) bool {
+	orig := err
 	for err != nil {
 		if err == target {
 			return true
 		}
 		u, ok := err.(interface{ Unwrap() error })
 		if !ok {
-			return false
+			break
 		}
 		err = u.Unwrap()
+	}
+	if c := esperr.Code(target); c != 0 {
+		return esperr.Code(orig) == c
 	}
 	return false
 }

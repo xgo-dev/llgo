@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/xgo-dev/llgo/pkg/esp/esperr"
 )
 
 func TestHotplugAndPortChanges(t *testing.T) {
@@ -320,5 +322,31 @@ func TestDeviceConfigurationAndInterface(t *testing.T) {
 	}
 	if err := nilDev.SetInterface(0, 0); !errors.Is(err, ErrNotSupported) {
 		t.Fatalf("nil SetInterface err = %v", err)
+	}
+}
+
+// TestIsErrMatchesCode covers the code-based half of isErr: sentinels are
+// re-created by initSentinels() on every entry point, so a value carrying the
+// same pipeline code must match even though it is a different pointer.
+func TestIsErrMatchesCode(t *testing.T) {
+	initSentinels()
+	if !isErr(ErrStall, ErrStall) {
+		t.Fatal("pointer match failed")
+	}
+	same := esperr.Coded(errStall, "")
+	if same == ErrStall {
+		t.Fatal("expected a distinct pointer")
+	}
+	if !isErr(same, ErrStall) {
+		t.Fatal("code match failed")
+	}
+	if !isErr(esperr.Wrap("op", same), ErrStall) {
+		t.Fatal("wrapped code match failed")
+	}
+	if isErr(ErrTransaction, ErrStall) || isErr(nil, ErrStall) {
+		t.Fatal("unexpected match")
+	}
+	if isErr(ErrStall, ErrNotSupported) {
+		t.Fatal("unexpected match against a different code")
 	}
 }

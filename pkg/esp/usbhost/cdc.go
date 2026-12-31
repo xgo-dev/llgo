@@ -158,6 +158,9 @@ func (s *Serial) SetLineCoding(c LineCoding) error {
 	if s == nil || s.dev == nil || s.dev.c == nil {
 		return ErrNotSupported
 	}
+	if !c.valid() {
+		return ErrInvalidArg
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -169,6 +172,20 @@ func (s *Serial) SetLineCoding(c LineCoding) error {
 	}
 	s.line = c
 	return nil
+}
+
+// valid reports whether the line parameters fit the CDC ACM fields: a
+// non-zero baud rate, bCharFormat 0..2 (1, 1.5, 2 stop bits), bParityType
+// 0..4 and bDataBits one of 5/6/7/8/16.
+func (c LineCoding) valid() bool {
+	if c.Baud == 0 || c.StopBits > 2 || c.Parity > 4 {
+		return false
+	}
+	switch c.DataBits {
+	case 5, 6, 7, 8, 16:
+		return true
+	}
+	return false
 }
 
 // GetLineCoding reads GET_LINE_CODING from the ACM control interface.

@@ -40,6 +40,10 @@ type MSC struct {
 	tag       uint32
 	timeout   time.Duration
 	closed    bool
+	// scratch is the one-block buffer the byte adapter (Read/Write) uses for
+	// read-modify-write, kept across calls so a block-sized allocation does
+	// not happen per transfer. Guarded by mu like the rest of the state.
+	scratch []byte
 }
 
 func be32(b []byte) uint32 {
@@ -449,7 +453,7 @@ func (m *MSC) readBytesLocked(offset uint32, dst []byte) error {
 	if bs == 0 || end > total || end > 0xffffffff {
 		return ErrInvalidDescriptor
 	}
-	tmp := make([]byte, bs)
+	tmp := m.scratchBuf(bs)
 	for done := 0; done < len(dst); {
 		pos := uint64(offset) + uint64(done)
 		lba := uint32(pos / uint64(bs))
@@ -489,7 +493,7 @@ func (m *MSC) writeBytesLocked(offset uint32, src []byte) error {
 	if bs == 0 || end > total || end > 0xffffffff {
 		return ErrInvalidDescriptor
 	}
-	tmp := make([]byte, bs)
+	tmp := m.scratchBuf(bs)
 	for done := 0; done < len(src); {
 		pos := uint64(offset) + uint64(done)
 		lba := uint32(pos / uint64(bs))
@@ -510,6 +514,15 @@ func (m *MSC) writeBytesLocked(offset uint32, src []byte) error {
 		done += take
 	}
 	return nil
+}
+
+// scratchBuf returns a BlockSize-byte buffer for the byte adapter. The
+// caller holds m.mu.
+func (m *MSC) scratchBuf(bs uint32) []byte {
+	if len(m.scratch) < int(bs) {
+		m.scratch = make([]byte, bs)
+	}
+	return m.scratch[:bs]
 }
 
 // EraseSector zero-fills one logical block (FS erase semantics).

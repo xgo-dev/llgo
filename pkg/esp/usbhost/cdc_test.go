@@ -113,6 +113,17 @@ func TestCDCACM(t *testing.T) {
 	if _, err := parseLineCoding([]byte{1, 2, 3}); !errors.Is(err, ErrInvalidDescriptor) {
 		t.Fatalf("short line coding err = %v", err)
 	}
+	// Line coding parameters are validated before the control transfer.
+	for _, bad := range []LineCoding{
+		{Baud: 0, StopBits: 0, Parity: 0, DataBits: 8},
+		{Baud: 9600, StopBits: 3, Parity: 0, DataBits: 8},
+		{Baud: 9600, StopBits: 0, Parity: 5, DataBits: 8},
+		{Baud: 9600, StopBits: 0, Parity: 0, DataBits: 9},
+	} {
+		if err := s.SetLineCoding(bad); !errors.Is(err, ErrInvalidArg) {
+			t.Fatalf("SetLineCoding(%+v) = %v, want ErrInvalidArg", bad, err)
+		}
+	}
 	// STALL propagated from line coding request.
 	f3 := newFakeDevice()
 	f3.devDesc = hidDeviceDescriptor()

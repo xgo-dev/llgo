@@ -253,7 +253,7 @@ func Connect(addr [6]uint8, timeoutMs int32) error {
 	if err := errOf(connect(&addr[0])); err != nil {
 		return err
 	}
-	deadline := nowMs() + bound(timeoutMs)
+	deadline := int64(nowMs()) + int64(bound(timeoutMs))
 	for {
 		ev, err := sub.Next(0)
 		if err == nil && ev.Kind == int32(EvConnState) {
@@ -265,7 +265,7 @@ func Connect(addr [6]uint8, timeoutMs int32) error {
 				return esperr.Wrap("hfpclient: connect", errOf(0x103))
 			}
 		}
-		if int32(nowMs())-deadline >= 0 {
+		if int64(nowMs())-deadline >= 0 {
 			return ErrTimeout
 		}
 		pollRest()
@@ -284,14 +284,14 @@ func Disconnect(addr [6]uint8, timeoutMs int32) error {
 	if err := errOf(disconnect(&addr[0])); err != nil {
 		return err
 	}
-	deadline := nowMs() + bound(timeoutMs)
+	deadline := int64(nowMs()) + int64(bound(timeoutMs))
 	for {
 		ev, err := sub.Next(0)
 		if err == nil && ev.Kind == int32(EvConnState) &&
 			(addr == [6]uint8{} || ev.Addr == addr) && ev.Status == 0 {
 			return nil
 		}
-		if int32(nowMs())-deadline >= 0 {
+		if int64(nowMs())-deadline >= 0 {
 			return ErrTimeout
 		}
 		pollRest()
@@ -310,7 +310,7 @@ func ConnectAudio(addr [6]uint8, timeoutMs int32) error {
 	if err := errOf(connectAudio(&addr[0])); err != nil {
 		return err
 	}
-	deadline := nowMs() + bound(timeoutMs)
+	deadline := int64(nowMs()) + int64(bound(timeoutMs))
 	for {
 		ev, err := sub.Next(0)
 		if err == nil && ev.Kind == int32(EvAudioState) &&
@@ -322,7 +322,7 @@ func ConnectAudio(addr [6]uint8, timeoutMs int32) error {
 				return esperr.Wrap("hfpclient: connect audio", errOf(0x103))
 			}
 		}
-		if int32(nowMs())-deadline >= 0 {
+		if int64(nowMs())-deadline >= 0 {
 			return ErrTimeout
 		}
 		pollRest()
@@ -341,14 +341,14 @@ func DisconnectAudio(addr [6]uint8, timeoutMs int32) error {
 	if err := errOf(disconnectAudio(&addr[0])); err != nil {
 		return err
 	}
-	deadline := nowMs() + bound(timeoutMs)
+	deadline := int64(nowMs()) + int64(bound(timeoutMs))
 	for {
 		ev, err := sub.Next(0)
 		if err == nil && ev.Kind == int32(EvAudioState) &&
 			(addr == [6]uint8{} || ev.Addr == addr) && ev.Status == 0 {
 			return nil
 		}
-		if int32(nowMs())-deadline >= 0 {
+		if int64(nowMs())-deadline >= 0 {
 			return ErrTimeout
 		}
 		pollRest()
@@ -578,7 +578,7 @@ func ReadAudio(pcm []byte, timeoutMs int32) (int, error) {
 	if len(pcm) == 0 {
 		return 0, nil
 	}
-	deadline := nowMs() + bound(timeoutMs)
+	deadline := int64(nowMs()) + int64(bound(timeoutMs))
 	for {
 		n := int(audioRead(&pcm[0], int32(len(pcm))))
 		if n < 0 {
@@ -590,7 +590,7 @@ func ReadAudio(pcm []byte, timeoutMs int32) (int, error) {
 		if timeoutMs <= 0 {
 			return 0, nil
 		}
-		if int32(nowMs())-deadline >= 0 {
+		if int64(nowMs())-deadline >= 0 {
 			return 0, ErrTimeout
 		}
 		pollRest()
