@@ -97,6 +97,8 @@ type resumeEmitter struct {
 	sharedResusp         *sharedResuspCollector
 	singleBody           bool
 	sbSave               *singleBodySaveCollector
+	saveBuf              *saveBufState
+	curSegSaveVals       map[ssa.ValueID]ssa.ValueID
 	namedResCellSlots    map[ssa.ValueID]ssa.ValueID
 }
 
@@ -148,6 +150,11 @@ func (e *resumeEmitter) lookupAt(nid int, segTuples map[ssa.ValueID]ssa.ValueID,
 			return id, nil
 		}
 	}
+	if e.curSegSaveVals != nil {
+		if id, ok := e.curSegSaveVals[origID]; ok {
+			return id, nil
+		}
+	}
 	if av, ok := e.ssa.curDef[nid][origID]; ok {
 		return e.goirValForAbs(av)
 	}
@@ -182,6 +189,19 @@ func (e *resumeEmitter) wireEdge(spec goir.BlockSpec, edgeIdx, fromID int, edge 
 			return spec, err
 		}
 		inc = append(inc, goir.PhiIncoming{Phi: e.absGoIR[phi.id], Value: v})
+	}
+	if e.saveBuf != nil {
+		if targetPhis := e.saveBuf.emittedOrigPhis[edge.to]; len(targetPhis) > 0 && edge.origPredIdx >= 0 {
+			if edgeArgs := e.saveBuf.predOrigPhiArgs[fromID][edge.origPredIdx]; len(edgeArgs) > 0 {
+				for _, origPhi := range e.saveBuf.origPhisByBlock[e.g.nodes[edge.to].origB] {
+					if emittedPhi, ok := targetPhis[origPhi]; ok {
+						if val, okV := edgeArgs[origPhi]; okV {
+							inc = append(inc, goir.PhiIncoming{Phi: emittedPhi, Value: val})
+						}
+					}
+				}
+			}
+		}
 	}
 	if len(inc) > 0 {
 		spec = spec.WithEdgePhis(edgeIdx, inc...)
@@ -272,7 +292,7 @@ func buildResumeFunc(
 
 	mCur := emitDeferUnwindPush(work, fn, plan, h, fb, b0, m0, pTLS, pFrameRaw, framePtr, slotTIDs, baseOccupied)
 	siteRetSlotPtr, siteRetSlotType, siteRetSlotAllocType, mDispatch := emitHoistedChildDrive(
-		work, fn, plan, h, fb, g, b0, mCur, pTLS, childField, stateField, false,
+		work, fn, plan, h, fb, g, b0, mCur, pTLS, childField, stateField, false, nil,
 	)
 
 	nodeReachesSafepoint := computeResumeSafepointReach(fn, g)
@@ -471,6 +491,7 @@ func emitHoistedChildDrive(
 	dispBlk ssa.BlockID,
 	mCur, pTLS, childField, stateField ssa.ValueID,
 	singleBody bool,
+	onChildDone func(ssa.BlockID, ssa.ValueID) ssa.ValueID,
 ) ([]ssa.ValueID, []goir.TypeID, []goir.TypeID, ssa.ValueID) {
 	fl := plan.layout
 	nSites := len(plan.sites)
@@ -517,6 +538,9 @@ func emitHoistedChildDrive(
 	_, mUnlink := fb.Block(bDoneCommon).AddMemOp(goir.OpStore, mInv.ID(), 0, 0, 0, nil, childField, nilChild)
 	_, mFree := fb.Block(bDoneCommon).AddCall(mUnlink.ID(), h.symCoroFreeFrame, nil, childVal)
 	mDispatch := mFree.ID()
+	if onChildDone != nil {
+		mDispatch = onChildDone(bDoneCommon, mDispatch)
+	}
 
 	if nSites == 1 {
 		fb.SetBlock(bDoneCommon, goir.Plain(g.nodes[g.childDoneIDs[0]].fbBlock))

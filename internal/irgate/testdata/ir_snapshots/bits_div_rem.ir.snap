@@ -148,7 +148,7 @@ bb0:
   %v3 = alloca [8 x i8], align 8
   %v4 = alloca [64 x i8], align 8
   %v5 = alloca [8 x i8], align 8
-  %v6 = alloca [48 x i8], align 8
+  %v6 = alloca [48 x i8], align 16
   %v7 = getelementptr i8, ptr %v6, i64 8
   store i32 0, ptr %v7, align 4
   %v8 = getelementptr i8, ptr %v6, i64 12

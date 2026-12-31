@@ -242,6 +242,18 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 		}
 		s[child] = struct{}{}
 	}
+	embedSets := make(map[string]map[string]struct{})
+	addEmbed := func(parent, child string) {
+		if parent == "" || child == "" || parent == child {
+			return
+		}
+		s := embedSets[parent]
+		if s == nil {
+			s = make(map[string]struct{}, 2)
+			embedSets[parent] = s
+		}
+		s[child] = struct{}{}
+	}
 
 	visited := make(map[gotypes.Type]bool)
 	var worklist []gotypes.Type
@@ -308,7 +320,29 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 			visitChild(x.Elem())
 		case *gotypes.Struct:
 			for i := range x.NumFields() {
-				visitChild(x.Field(i).Type())
+				fld := x.Field(i)
+				visitChild(fld.Type())
+				if fld.Embedded() {
+					if ck := encode(fld.Type(), nil); ck != "" {
+						addEmbed(pk, ck)
+					}
+					if iface, ok := fld.Type().Underlying().(*gotypes.Interface); ok && iface.NumMethods() > 0 {
+						for mi := range iface.NumMethods() {
+							m := iface.Method(mi)
+							if !m.Exported() {
+								continue
+							}
+							if sig, ok := m.Type().(*gotypes.Signature); ok {
+								if ms := b.canonicalGoTypesFuncSigKey(sig); ms != "" {
+									raw.ExportedMethodSigs = append(raw.ExportedMethodSigs, MethodFuncSig{
+										Receiver:     pk,
+										NoRecvSigKey: ms,
+									})
+								}
+							}
+						}
+					}
+				}
 			}
 		case *gotypes.Interface:
 			for i := range x.NumMethods() {
@@ -328,26 +362,56 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 		}
 	}
 
-	if len(childSets) == 0 {
+	if len(childSets) == 0 && len(embedSets) == 0 {
 		return false
 	}
-	if raw.TypeChildren == nil {
-		raw.TypeChildren = make(map[string][]string, len(childSets))
-	}
 	changed := false
-	for pk, cset := range childSets {
-		if existing := raw.TypeChildren[pk]; len(existing) > 0 {
-			for _, c := range existing {
-				cset[c] = struct{}{}
+	if len(childSets) > 0 {
+		if raw.TypeChildren == nil {
+			raw.TypeChildren = make(map[string][]string, len(childSets))
+		}
+		for pk, cset := range childSets {
+			if existing := raw.TypeChildren[pk]; len(existing) > 0 {
+				for _, c := range existing {
+					cset[c] = struct{}{}
+				}
+			}
+			merged := sortedKeys(cset)
+			if !slices.Equal(raw.TypeChildren[pk], merged) {
+				raw.TypeChildren[pk] = merged
+				changed = true
 			}
 		}
-		merged := sortedKeys(cset)
-		if !slices.Equal(raw.TypeChildren[pk], merged) {
-			raw.TypeChildren[pk] = merged
-			changed = true
+	}
+	if len(embedSets) > 0 {
+		if raw.EmbeddedFields == nil {
+			raw.EmbeddedFields = make(map[string][]string, len(embedSets))
+		}
+		for pk, eset := range embedSets {
+			if existing := raw.EmbeddedFields[pk]; len(existing) > 0 {
+				for _, c := range existing {
+					eset[c] = struct{}{}
+				}
+			}
+			merged := sortedKeys(eset)
+			if !slices.Equal(raw.EmbeddedFields[pk], merged) {
+				raw.EmbeddedFields[pk] = merged
+				changed = true
+			}
 		}
 	}
 	return changed
+}
+
+func (b *pkgBuilder) canonicalGoTypesFuncSigKey(sig *gotypes.Signature) string {
+	if sig == nil {
+		return ""
+	}
+	tid := b.types.lower(sig)
+	if tid == 0 || !b.pkg.validTypeID(tid) {
+		return ""
+	}
+	return CanonicalFuncSigKey(b.pkg.Type(tid))
 }
 
 func isHostLayoutStruct(st *gotypes.Struct) bool {

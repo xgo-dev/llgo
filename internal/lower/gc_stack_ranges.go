@@ -29,16 +29,21 @@ func (fl *funcLowerer) registerStackRange(slot ssa.ValueID, offset int64, goT go
 			return
 		}
 	}
-	fl.registerRawStackRange(slot, offset, sym)
+	fl.registerSizedStackRange(slot, offset, goT.Size(), sym)
 }
 
 func (fl *funcLowerer) registerRawStackRange(slot ssa.ValueID, offset int64, rttiSym string) {
+	fl.registerSizedStackRange(slot, offset, 0, rttiSym)
+}
+
+func (fl *funcLowerer) registerSizedStackRange(slot ssa.ValueID, offset, size int64, rttiSym string) {
 	if slot == ssa.NoValue || rttiSym == "" || !fl.pl.seenGlobals[rttiSym] {
 		return
 	}
 	fl.meta.stackRanges = append(fl.meta.stackRanges, gcshadow.StackRange{
 		Slot:    slot,
 		Offset:  offset,
+		Size:    size,
 		RTTISym: rttiSym,
 	})
 }

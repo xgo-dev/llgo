@@ -78,13 +78,14 @@ func (a *analyzeState) propagateCallFacts() {
 		}
 	}
 
-	paramMeta := a.buildParamCallMeta(reachFuncs, funcID, calledSlots, funcSigIdx, sigIdxByKey)
+	paramMeta := a.buildParamCallMeta(reachFuncs, funcID, calledSlots, funcSigIdx, sigIdxByKey, escRes)
+	paramIface := a.buildParamIfaceIndex(reachFuncs, funcID)
 
-	// 1. Solve whole-program atomic-operation reachability to resolve
+	// 1. Solve whole-program parametric atomic-operation reachability to resolve
 	//    LoopsNoSuspendIfNoAtomicCall and LoopExitParamMask without
-	//    misclassifying wrapped atomic spins.
+	//    misclassifying wrapped atomic spins or poisoning non-atomic helpers.
 	loopsNoSusp := a.solveLoopsNoSuspend(
-		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey, &paramMeta,
+		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey, &paramMeta, &paramIface,
 	)
 
 	// 2. Solve MaySafepoint, MayPanic, MayRecover, and MayAlloc via flat O(V+E) CSR worklist.
@@ -96,14 +97,15 @@ func (a *analyzeState) propagateCallFacts() {
 	}
 
 	// 3. Solve parametric and closure-factory MaySuspend fixed point.
-	suspRes := a.solveParametricMaySuspend(
-		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey, loopsNoSusp, &paramMeta,
+	suspRes := a.solveParametricEffect(
+		effectModeSuspend,
+		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey, loopsNoSusp, &paramMeta, &paramIface,
 	)
 
 	slotBase := numFuncs
 	sigBase := numFuncs + len(calledSlots)
 	for si, sl := range calledSlots {
-		a.slotMaySusp[sl] = suspRes.slotMaySusp[si]
+		a.slotMaySusp[sl] = suspRes.slotMay[si]
 		a.slotMayPanic[sl] = spBits[slotBase+si]&spBitPanic != 0
 		a.slotMayRecover[sl] = spBits[slotBase+si]&spBitRecover != 0
 	}
@@ -123,7 +125,7 @@ func (a *analyzeState) propagateCallFacts() {
 				continue
 			}
 			tid, ok := funcID[sv.TargetSym]
-			if !ok || suspRes.maySusp[tid] {
+			if !ok || suspRes.may[tid] {
 				scopedSigSusp[sv.SigKey] = true
 			}
 			if !ok || spBits[tid]&spBitPanic != 0 {
@@ -133,7 +135,7 @@ func (a *analyzeState) propagateCallFacts() {
 	}
 
 	for gi, sk := range funcSigIdx.sigs {
-		if !suspRes.sigMaySusp[gi] && !scopedSigSusp[sk] {
+		if !suspRes.sigMay[gi] && !scopedSigSusp[sk] {
 			if a.pf.funcSigNoSuspend == nil {
 				a.pf.funcSigNoSuspend = make(map[string]bool)
 			}
@@ -149,7 +151,7 @@ func (a *analyzeState) propagateCallFacts() {
 
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
-		ms := suspRes.maySusp[uid]
+		ms := suspRes.may[uid]
 		b := spBits[uid]
 		sp := b&spBitSafepoint != 0 || ms
 		pureLeaf := !sp && (fs.IsLocallyPureLeaf() || isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)))
@@ -161,11 +163,161 @@ func (a *analyzeState) propagateCallFacts() {
 			mayRecover:        b&spBitRecover != 0,
 			mayAlloc:          b&spBitAlloc != 0,
 			noNormalSafepoint: pureLeaf,
-			baseMaySuspend:    suspRes.baseMaySusp[uid],
-			paramSuspendMask:  suspRes.paramSuspMask[uid],
+			baseMaySuspend:    suspRes.base[uid],
+			paramSuspendMask:  suspRes.paramMask[uid],
 			paramCount:        fs.ParamCount,
 			escape:            escRes.summaryFor(uid, fs.Escape),
 		}
+	}
+	a.publishParametricFacts(reachFuncs, funcID, slotID, &paramMeta, &paramIface, suspRes)
+}
+
+// publishParametricFacts exports the minimal parametric interface/factory/invoke
+// metadata needed by ipa.ValueMaySuspend so coro call-site classification
+// matches IPA's parametric MaySuspend solver identically.
+func (a *analyzeState) publishParametricFacts(
+	reachFuncs []funcRecord,
+	funcID map[string]int,
+	slotID map[string]int,
+	paramMeta *paramCallMeta,
+	paramIface *paramIfaceIndex,
+	suspRes parametricEffectResult,
+) {
+	if a.isOpenIfaceWorld() || a.anyMissingReach {
+		return
+	}
+	neededSuspSlots := make(map[string]bool)
+	for uid, rec := range reachFuncs {
+		fs := rec.fs
+		if a.effectiveSharedStd[rec.pkgPath] {
+			continue
+		}
+		if fs.FactoryClosureSym != "" && fs.FactoryClosureParamMask == 0 {
+			if c1ID, ok := funcID[fs.FactoryClosureSym]; ok && !suspRes.base[c1ID] {
+				if a.pf.factoryClosures == nil {
+					a.pf.factoryClosures = make(map[string]string)
+				}
+				a.pf.factoryClosures[fs.Sym] = fs.FactoryClosureSym
+			}
+		}
+		if suspRes.base[uid] || suspRes.paramMask[uid] == 0 {
+			continue
+		}
+		// Publish read-only-verified parametric interface slots.
+		if slotMap := paramIface.funcSlots[uid]; len(slotMap) > 0 {
+			var list []ParamIfaceSlotFact
+			for pIdx, refs := range slotMap {
+				if suspRes.paramMask[uid]&(uint64(1)<<pIdx) == 0 {
+					continue
+				}
+				allSound := true
+				for _, ref := range refs {
+					if !paramMeta.paramSlotSound(uid, pIdx, ref.viaSliceElem, ref.fieldIdxPlus1) {
+						allSound = false
+						break
+					}
+				}
+				if !allSound {
+					continue
+				}
+				for _, ref := range refs {
+					list = append(list, ParamIfaceSlotFact{
+						ParamIdx:      pIdx,
+						FieldIdxPlus1: ref.fieldIdxPlus1,
+						ViaTypeAssert: ref.viaTypeAssert,
+						ViaSliceElem:  ref.viaSliceElem,
+						SlotKey:       ref.slotKey,
+					})
+					if si, ok := slotID[ref.slotKey]; ok && suspRes.slotMay[si] {
+						neededSuspSlots[ref.slotKey] = true
+					}
+				}
+			}
+			if len(list) > 0 {
+				slices.SortFunc(list, func(x, y ParamIfaceSlotFact) int {
+					if x.ParamIdx != y.ParamIdx {
+						return int(x.ParamIdx) - int(y.ParamIdx)
+					}
+					if x.FieldIdxPlus1 != y.FieldIdxPlus1 {
+						return int(x.FieldIdxPlus1) - int(y.FieldIdxPlus1)
+					}
+					if x.SlotKey < y.SlotKey {
+						return -1
+					}
+					if x.SlotKey > y.SlotKey {
+						return 1
+					}
+					return 0
+				})
+				if a.pf.paramIfaceSlots == nil {
+					a.pf.paramIfaceSlots = make(map[string][]ParamIfaceSlotFact)
+				}
+				a.pf.paramIfaceSlots[fs.Sym] = list
+			}
+		}
+		// Publish pure-invoke bits for complete 2nd-order callback consumers
+		// (e.g. slices.Sorted / slices.AppendSeq passing a pure yield).
+		var pureMask uint64
+		for pIdx := uint8(0); pIdx < 64; pIdx++ {
+			bit := uint64(1) << pIdx
+			if suspRes.paramMask[uid]&bit == 0 {
+				continue
+			}
+			if len(paramIface.funcSlots[uid][pIdx]) > 0 {
+				continue
+			}
+			sites, complete := paramMeta.paramInvokeComplete(uid, pIdx)
+			if !complete {
+				continue
+			}
+			allPure := true
+			for _, site := range sites {
+				if len(site.callArgs.ForwardParams) > 0 || len(site.callArgs.IfaceArgs) > 0 || len(site.callArgs.StaticArgs) == 0 {
+					allPure = false
+					break
+				}
+				for _, sa := range site.callArgs.StaticArgs {
+					sym, ok := paramMeta.resolveStaticSym(sa)
+					if !ok {
+						allPure = false
+						break
+					}
+					if sym == "" {
+						continue
+					}
+					if tid, okT := funcID[sym]; !okT || suspRes.may[tid] {
+						allPure = false
+						break
+					}
+				}
+				if !allPure {
+					break
+				}
+			}
+			if allPure {
+				pureMask |= bit
+			}
+		}
+		if pureMask != 0 {
+			if a.pf.paramPureInvoke == nil {
+				a.pf.paramPureInvoke = make(map[string]uint64)
+			}
+			a.pf.paramPureInvoke[fs.Sym] = pureMask
+		}
+	}
+	for sl := range neededSuspSlots {
+		var recvs []string
+		ref := paramIfaceSlotRef{slotKey: sl, viaTypeAssert: true}
+		for recv := range a.liveRecvSlots {
+			if eff, _, _ := a.ifaceSlotEffectForRecv(ref, recv, funcID, slotID, suspRes.may, suspRes.slotMay, paramMeta.boxedConcrete); eff {
+				recvs = append(recvs, recv)
+			}
+		}
+		slices.Sort(recvs)
+		if a.pf.slotSuspRecvs == nil {
+			a.pf.slotSuspRecvs = make(map[string][]string)
+		}
+		a.pf.slotSuspRecvs[sl] = recvs
 	}
 }
 
@@ -308,6 +460,9 @@ func (a *analyzeState) walkSafepointGraph(
 		if funcSigIdx.unknown[sk] {
 			onSeed(nid, spBitPanic|spBitRecover|spBitAlloc, "open indirect signature", "")
 			continue
+		}
+		if funcSigIdx.mayPanic[sk] {
+			onSeed(nid, spBitPanic, "reflect pointer-promoted method", sk)
 		}
 		for _, tid := range funcSigIdx.targets[sk] {
 			onEdge(tid, nid, "target", reachFuncs[tid].fs.Sym)

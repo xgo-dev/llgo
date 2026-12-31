@@ -432,6 +432,15 @@ func newShadowFrameEmitter(
 	return e
 }
 
+func (e *shadowFrameEmitter) allocFrame(nb ssa.BlockID, frameBytes int64) ssa.ValueID {
+	id := e.postFn.AddValue(nb, lir.OpStackAlloc, e.types.PtrT, frameBytes, "gc_shadow_frame")
+	if e.types.WordSize == 8 && frameBytes >= 32 {
+		e.postFn.Value(id).AddFlags(lir.EncodeAlignFlag(16))
+	}
+	e.frameVal = id
+	return id
+}
+
 func (e *shadowFrameEmitter) enterBlock(origBID ssa.BlockID, isFreshRegionEntry bool) {
 	if e.physSlots > 0 {
 		if e.slotInStates != nil && len(e.slotInStates[origBID]) > 0 {

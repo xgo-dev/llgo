@@ -329,6 +329,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			writeBool(false)
 		}
 	}
+	p.writeParametricSliceHash(h, sharedStd, callees)
 
 	slots := make([]string, 0, len(slotSet))
 	for sl := range slotSet {

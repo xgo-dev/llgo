@@ -454,6 +454,7 @@ type closedFuncSigIndex struct {
 	targets         map[string][]int
 	unknown         map[string]bool
 	makeFuncUnknown map[string]bool
+	mayPanic        map[string]bool
 }
 
 // collectClosedFuncSigs indexes reachable typed OpCallIndirect signatures and
@@ -570,6 +571,6 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 	if a.funcReachable["reflect.MakeFunc"] {
 		a.markMakeFuncUnknownSigs(&idx, reachFuncs)
 	}
-	a.markReflectMethodFuncUnknownSigs(&idx)
+	a.markReflectMethodFuncUnknownSigs(&idx, funcID, seenEdge)
 	return idx
 }

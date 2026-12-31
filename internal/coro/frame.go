@@ -50,6 +50,18 @@ type funcPlan struct {
 	deferStateByParam bool // true when fn is $deferUnwind taking *F$deferState by param (lazy heap-copy on suspend)
 	dstackAnchorVal   ssa.ValueID
 	tailPassthrough   bool // true when all suspend sites are pure tail calls (no $resume)
+	useSaveBuf        bool // true when single-body wide/multi-site func uses O(S+V) saveBuf hub
+}
+
+func (p *funcPlan) isSaveBufVal(origV ssa.ValueID) bool {
+	if p == nil || !p.useSaveBuf || origV == ssa.NoValue {
+		return false
+	}
+	if origV == p.deferStateVal || origV == p.dstackAnchorVal {
+		return false
+	}
+	slotIdx, ok := p.valToSlot[origV]
+	return ok && slotIdx >= 0 && slotIdx < len(p.slotCast) && p.slotCast[slotIdx] != slotCastHeapBox
 }
 
 // FrameAnalyzer caches a single lazily-derived scratch Package for read-only
@@ -512,7 +524,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	allowAddrCast := len(sites) < 3
 	valToSlot, slotCast, usedLinear := colorAndPackSlots(
 		fn, fl, allSpilled, siteLiveLists, maxInterf, allowAddrCast, preservedVals,
-		inlineDeferVal, inlineDeferType,
+		inlineDeferVal, inlineDeferType, deferStateVal, dstackAnchorVal, nil,
 	)
 	fl.linearSlotFallback = usedLinear
 

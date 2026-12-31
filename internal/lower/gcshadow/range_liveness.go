@@ -159,6 +159,8 @@ func analyzeStackRangeLiveness(
 	var slotIDs []ssa.ValueID
 	var slotCount []int
 	var slotOffsetZero []bool
+	var slotCoverBytes []int64
+	var slotCoverUnknown []bool
 	for _, sr := range activeRanges {
 		idx, ok := slotIdx[sr.Slot]
 		if !ok {
@@ -167,11 +169,29 @@ func analyzeStackRangeLiveness(
 			slotIDs = append(slotIDs, sr.Slot)
 			slotCount = append(slotCount, 1)
 			slotOffsetZero = append(slotOffsetZero, sr.Offset == 0)
+			if sr.Size > 0 {
+				slotCoverBytes = append(slotCoverBytes, sr.Offset+sr.Size)
+				slotCoverUnknown = append(slotCoverUnknown, false)
+			} else {
+				slotCoverBytes = append(slotCoverBytes, preFn.Value(sr.Slot).AuxInt)
+				slotCoverUnknown = append(slotCoverUnknown, true)
+			}
 		} else {
 			slotCount[idx]++
 			if sr.Offset != 0 {
 				slotOffsetZero[idx] = false
 			}
+			if sr.Size <= 0 {
+				slotCoverUnknown[idx] = true
+				slotCoverBytes[idx] = preFn.Value(sr.Slot).AuxInt
+			} else if !slotCoverUnknown[idx] && sr.Offset+sr.Size > slotCoverBytes[idx] {
+				slotCoverBytes[idx] = sr.Offset + sr.Size
+			}
+		}
+	}
+	for i, sid := range slotIDs {
+		if sb := preFn.Value(sid).AuxInt; slotCoverBytes[i] <= 0 || slotCoverBytes[i] > sb {
+			slotCoverBytes[i] = sb
 		}
 	}
 	numSlots := len(slotIDs)
@@ -248,8 +268,8 @@ func analyzeStackRangeLiveness(
 	}
 
 	isFullOverwrite := func(v *lir.Value, sid ssa.ValueID, sIdx int) bool {
-		slotBytes := preFn.Value(sid).AuxInt
-		if slotBytes <= 0 {
+		reqBytes := slotCoverBytes[sIdx]
+		if reqBytes <= 0 {
 			return false
 		}
 		switch v.Op {
@@ -262,7 +282,7 @@ func analyzeStackRangeLiveness(
 				if valSlots[val] != nil && bitsHas(valSlots[val], sIdx) {
 					return false
 				}
-				return cgu.Type(preFn.Value(val).TypeID).Size() >= slotBytes
+				return cgu.Type(preFn.Value(val).TypeID).Size() >= reqBytes
 			}
 		case lir.OpMemset:
 			if v.NumArgs() == 3 && v.ArgID(0) == sid {
@@ -271,7 +291,7 @@ func analyzeStackRangeLiveness(
 					return false
 				}
 				szV := preFn.Value(szID)
-				return szV.Op == lir.OpConstInt && szV.AuxInt >= slotBytes
+				return szV.Op == lir.OpConstInt && szV.AuxInt >= reqBytes
 			}
 		case lir.OpMemcpy, lir.OpMemmove:
 			if v.NumArgs() == 3 && v.ArgID(0) == sid {
@@ -284,10 +304,56 @@ func analyzeStackRangeLiveness(
 					return false
 				}
 				szV := preFn.Value(szID)
-				return szV.Op == lir.OpConstInt && szV.AuxInt >= slotBytes
+				return szV.Op == lir.OpConstInt && szV.AuxInt >= reqBytes
 			}
 		}
 		return false
+	}
+
+	// goSRetOutArg reports whether v is a CCGo call whose ParamSRet argument
+	// writes directly into a tracked StackRange slot covering all StackRange
+	// bytes on that slot without aliasing any other call argument, KeepAlive,
+	// or unwind defer-drain read. CCGo callees only populate sretParam right
+	// before BlockRet/bRecRet (with zero subsequent safepoints), so the sret
+	// slot is dead before and during v and does not escape via ParamSRet.
+	goSRetOutArg := func(v *lir.Value, deferDrainLive []uint64) (sretArgIdx int, k int, ok bool) {
+		if v == nil || (v.Op != lir.OpCall && v.Op != lir.OpCallIndirect) {
+			return -1, -1, false
+		}
+		csig, hasSig := preFn.CallSig(v.ID)
+		if !hasSig || csig.CallConv != lir.CCGo || len(csig.Params) == 0 || (csig.Params[0].Attr&lir.ParamSRet) == 0 {
+			return -1, -1, false
+		}
+		sretArgIdx = 0
+		if v.Op == lir.OpCallIndirect {
+			sretArgIdx = 1
+		}
+		if v.NumArgs() <= sretArgIdx {
+			return -1, -1, false
+		}
+		sid := v.ArgID(sretArgIdx)
+		k, ok = slotIdx[sid]
+		if !ok || slotCoverBytes[k] <= 0 || csig.Params[0].ByValSize < slotCoverBytes[k] {
+			return -1, -1, false
+		}
+		if deferDrainLive != nil && !v.HasFlag(lir.FlagNoUnwind) && bitsHas(deferDrainLive, k) {
+			return -1, -1, false
+		}
+		for _, ka := range in.RootInput.KeepAlives[v.ID] {
+			if int(ka) < nVals && valSlots[ka] != nil && bitsHas(valSlots[ka], k) {
+				return -1, -1, false
+			}
+		}
+		for ai := range v.NumArgs() {
+			if ai == sretArgIdx {
+				continue
+			}
+			a := v.ArgID(ai)
+			if int(a) < nVals && valSlots[a] != nil && bitsHas(valSlots[a], k) {
+				return -1, -1, false
+			}
+		}
+		return sretArgIdx, k, true
 	}
 
 	hasDeferDrain := in.HasDefer && in.DeferDrainBlk != 0 && int(in.DeferDrainBlk) < preFn.NumBlocks() && reachable[in.DeferDrainBlk]
@@ -371,8 +437,17 @@ func analyzeStackRangeLiveness(
 			if v.Op == lir.OpPhi {
 				continue
 			}
+			var deferDrainLive []uint64
 			if hasDeferDrain && (v.Op == lir.OpCall || v.Op == lir.OpCallIndirect) && !v.HasFlag(lir.FlagNoUnwind) {
-				bitsOR(cur, directIn[in.DeferDrainBlk])
+				deferDrainLive = directIn[in.DeferDrainBlk]
+				bitsOR(cur, deferDrainLive)
+			}
+			sretArgIdx, sretSlotK, isSRetOut := goSRetOutArg(v, deferDrainLive)
+			if isSRetOut {
+				bitsClear(cur, sretSlotK)
+				if recordSP {
+					fullOverwriteSeen[sretSlotK] = true
+				}
 			}
 			var kaMask []uint64
 			if kas := in.RootInput.KeepAlives[v.ID]; len(kas) > 0 {
@@ -391,6 +466,9 @@ func analyzeStackRangeLiveness(
 			if recordSP && in.RootInput.Safepoints[v.ID] {
 				copy(spTmp, cur)
 				for ai := range v.NumArgs() {
+					if isSRetOut && ai == sretArgIdx {
+						continue
+					}
 					arg := v.ArgID(ai)
 					if int(arg) >= nVals || valSlots[arg] == nil {
 						continue
@@ -411,6 +489,18 @@ func analyzeStackRangeLiveness(
 				spDirect[v.ID] = cp
 			}
 			// Apply kills and direct uses moving before v.
+			if isSRetOut {
+				for ai := range v.NumArgs() {
+					if ai == sretArgIdx {
+						continue
+					}
+					a := v.ArgID(ai)
+					if int(a) < nVals && valSlots[a] != nil {
+						bitsOR(cur, valSlots[a])
+					}
+				}
+				continue
+			}
 			if isChanRecvOutCall(v) {
 				if k, ok := slotIdx[v.ArgID(1)]; ok {
 					bitsClear(cur, k)
@@ -522,7 +612,15 @@ func analyzeStackRangeLiveness(
 					spEsc[v.ID] = cp
 				}
 				if !(v.Op == lir.OpCall && isNonEscapingRuntimeCall(v.AuxSym)) {
+					var deferDrainLive []uint64
+					if hasDeferDrain && !v.HasFlag(lir.FlagNoUnwind) {
+						deferDrainLive = directIn[in.DeferDrainBlk]
+					}
+					sretArgIdx, _, isSRetOut := goSRetOutArg(v, deferDrainLive)
 					for ai := range v.NumArgs() {
+						if isSRetOut && ai == sretArgIdx {
+							continue
+						}
 						a := v.ArgID(ai)
 						if int(a) < nVals && valSlots[a] != nil {
 							bitsOR(cur, valSlots[a])

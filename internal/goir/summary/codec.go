@@ -67,6 +67,7 @@ func Encode(s *RawSummary) ([]byte, error) {
 		len(s.FuncTypes) > 0,
 		len(s.ExportedMethodSigs) > 0,
 		len(s.BoxedTypeNodes) > 0,
+		len(s.EmbeddedFields) > 0,
 	))
 
 	if s.Reach != nil {
@@ -104,6 +105,9 @@ func Encode(s *RawSummary) ([]byte, error) {
 	if len(s.BoxedTypeNodes) > 0 {
 		w.boxedTypeNodes(s.BoxedTypeNodes)
 	}
+	if len(s.EmbeddedFields) > 0 {
+		w.WriteInternedStringSliceMap(s.EmbeddedFields)
+	}
 	return w.FinishEnvelope(rawSummaryCodecMagic[:], rawSummaryCodecVersion)
 }
 
@@ -121,7 +125,7 @@ func Decode(data []byte) (*RawSummary, error) {
 	}
 
 	topFlags := r.ReadUvarint()
-	if r.Err() == nil && topFlags&^uint64(0xff) != 0 {
+	if r.Err() == nil && topFlags&^uint64(0x1ff) != 0 {
 		r.Failf("invalid top summary flags 0x%x", topFlags)
 	}
 	s.HasFuncBoxedImpls = topFlags&(1<<1) != 0
@@ -131,6 +135,7 @@ func Decode(data []byte) (*RawSummary, error) {
 	hasFuncTypes := topFlags&(1<<5) != 0
 	hasExportedMethodSigs := topFlags&(1<<6) != 0
 	hasBoxedTypeNodes := topFlags&(1<<7) != 0
+	hasEmbeddedFields := topFlags&(1<<8) != 0
 
 	if r.Err() == nil && topFlags&(1<<0) != 0 {
 		s.Reach = r.reachSummary()
@@ -179,6 +184,9 @@ func Decode(data []byte) (*RawSummary, error) {
 	if hasBoxedTypeNodes {
 		s.BoxedTypeNodes = r.boxedTypeNodes()
 	}
+	if hasEmbeddedFields {
+		s.EmbeddedFields = r.ReadInternedStringSliceMap()
+	}
 	if err := r.ExpectEOF(); err != nil {
 		return nil, err
 	}
@@ -214,14 +222,31 @@ func (w *sumWriter) paramCallEdge(e *ParamCallEdge) {
 	}
 	w.WriteCount(len(e.ForwardParams))
 	for _, fp := range e.ForwardParams {
+		f := bincodec.PackBits8(fp.ViaSliceElem, fp.FieldIdxPlus1 != 0, fp.CalleeFieldP1 != 0)
+		w.WriteUint8(f)
 		w.WriteUint8(fp.CallerParam)
 		w.WriteUint8(fp.CalleeParam)
+		if fp.FieldIdxPlus1 != 0 {
+			w.WriteUvarint(uint64(fp.FieldIdxPlus1))
+		}
+		if fp.CalleeFieldP1 != 0 {
+			w.WriteUvarint(uint64(fp.CalleeFieldP1))
+		}
 	}
 	w.WriteCount(len(e.IfaceArgs))
 	for _, ia := range e.IfaceArgs {
+		f := bincodec.PackBits8(ia.IsSliceLit, ia.FieldIdxPlus1 != 0)
+		w.WriteUint8(f)
 		w.WriteUint8(ia.ParamIdx)
-		w.WriteInternedString(ia.ConcreteRecv)
-		w.WriteInternedString(ia.IfaceSetHash)
+		if ia.FieldIdxPlus1 != 0 {
+			w.WriteUvarint(uint64(ia.FieldIdxPlus1))
+		}
+		if ia.IsSliceLit {
+			w.WriteInternedStrings(ia.ElemRecvs)
+		} else {
+			w.WriteInternedString(ia.ConcreteRecv)
+			w.WriteInternedString(ia.IfaceSetHash)
+		}
 	}
 }
 
@@ -337,7 +362,8 @@ func (w *sumWriter) localEscape(le *LocalEscape) {
 func (w *sumWriter) funcSummary(fs *FuncSummary) {
 	hasBodyHash := fs.InlineBodyHash != ([32]byte{})
 	hasParamInfo := fs.ParamCallMask != 0 || len(fs.ParamCallSigs) > 0 ||
-		len(fs.ParamIfaceCalls) > 0 || len(fs.ParamCallEdges) > 0 || len(fs.ScopedFuncValSigs) > 0
+		len(fs.ParamIfaceCalls) > 0 || len(fs.ParamCallEdges) > 0 || len(fs.ScopedFuncValSigs) > 0 ||
+		len(fs.ParamInvokeEdges) > 0 || fs.ParamInvokeIncompleteMask != 0
 	hasFactoryInfo := fs.FactoryClosureSym != "" || fs.FactoryClosureParamMask != 0 || len(fs.FactoryClosureCalls) > 0 ||
 		fs.FactoryOwnerSym != "" || fs.FactoryOwnerParamMask != 0
 	hasLoopExitInfo := len(fs.LoopExitDirectCalls) > 0 || fs.LoopExitParamMask != 0
@@ -398,6 +424,8 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		w.paramSigs(fs.ParamCallSigs)
 		w.paramIfaceCalls(fs.ParamIfaceCalls)
 		w.paramCallEdges(fs.ParamCallEdges)
+		w.paramInvokeEdges(fs.ParamInvokeEdges)
+		w.WriteUvarint(fs.ParamInvokeIncompleteMask)
 	}
 	if hasFactoryInfo {
 		w.WriteInternedString(fs.FactoryClosureSym)
@@ -442,13 +470,26 @@ func (r *sumReader) paramCallEdge() ParamCallEdge {
 			}
 		}
 	}
-	if nFP := r.ReadCountMin(2); r.Err() == nil && nFP > 0 {
+	if nFP := r.ReadCountMin(3); r.Err() == nil && nFP > 0 {
 		e.ForwardParams = make([]ParamForward, nFP)
 		for j := range nFP {
-			e.ForwardParams[j] = ParamForward{
-				CallerParam: r.ReadUint8(),
-				CalleeParam: r.ReadUint8(),
+			f := r.ReadUint8()
+			if r.Err() == nil && f & ^uint8(0x07) != 0 {
+				r.Failf("invalid param forward flags 0x%x", f)
+				return ParamCallEdge{}
 			}
+			fp := ParamForward{
+				CallerParam:  r.ReadUint8(),
+				CalleeParam:  r.ReadUint8(),
+				ViaSliceElem: f&(1<<0) != 0,
+			}
+			if f&(1<<1) != 0 {
+				fp.FieldIdxPlus1 = r.readU16()
+			}
+			if f&(1<<2) != 0 {
+				fp.CalleeFieldP1 = r.readU16()
+			}
+			e.ForwardParams[j] = fp
 			if r.Err() != nil {
 				return ParamCallEdge{}
 			}
@@ -457,11 +498,25 @@ func (r *sumReader) paramCallEdge() ParamCallEdge {
 	if nIA := r.ReadCountMin(3); r.Err() == nil && nIA > 0 {
 		e.IfaceArgs = make([]ParamIfaceArg, nIA)
 		for j := range nIA {
-			e.IfaceArgs[j] = ParamIfaceArg{
-				ParamIdx:     r.ReadUint8(),
-				ConcreteRecv: r.ReadInternedString(),
-				IfaceSetHash: r.ReadInternedString(),
+			f := r.ReadUint8()
+			if r.Err() == nil && f & ^uint8(0x03) != 0 {
+				r.Failf("invalid param iface arg flags 0x%x", f)
+				return ParamCallEdge{}
 			}
+			ia := ParamIfaceArg{
+				ParamIdx:   r.ReadUint8(),
+				IsSliceLit: f&(1<<0) != 0,
+			}
+			if f&(1<<1) != 0 {
+				ia.FieldIdxPlus1 = r.readU16()
+			}
+			if ia.IsSliceLit {
+				ia.ElemRecvs = r.ReadInternedStrings()
+			} else {
+				ia.ConcreteRecv = r.ReadInternedString()
+				ia.IfaceSetHash = r.ReadInternedString()
+			}
+			e.IfaceArgs[j] = ia
 			if r.Err() != nil {
 				return ParamCallEdge{}
 			}
@@ -674,6 +729,8 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 		fs.ParamCallSigs = r.paramSigs()
 		fs.ParamIfaceCalls = r.paramIfaceCalls()
 		fs.ParamCallEdges = r.paramCallEdges()
+		fs.ParamInvokeEdges = r.paramInvokeEdges()
+		fs.ParamInvokeIncompleteMask = r.ReadUvarint()
 	}
 	if hasFactoryInfo {
 		fs.FactoryClosureSym = r.ReadInternedString()

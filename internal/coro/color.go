@@ -13,6 +13,7 @@ type rawSlot struct {
 	hasPtr         bool
 	singlePtr      bool
 	preserved      bool
+	hubSpecial     bool // deferStateVal or dstackAnchorVal: packed strictly before saveBuf slots
 	allSameInt     bool
 	cast           slotCastMode
 	typ            goir.Type
@@ -43,6 +44,9 @@ func colorAndPackSlots(
 	preservedVals map[ssa.ValueID]bool,
 	inlineVal ssa.ValueID,
 	inlineType goir.Type,
+	deferStateVal ssa.ValueID,
+	dstackAnchorVal ssa.ValueID,
+	extraInterf func(a, b ssa.ValueID) bool,
 ) (map[ssa.ValueID]int, []slotCastMode, bool) {
 	valToSlot := make(map[ssa.ValueID]int, len(allSpilled))
 	wordSize := fl.ABI.WordSize
@@ -123,7 +127,10 @@ func colorAndPackSlots(
 	var typeClassIDs []int32
 
 	for i, t := range types {
-		if allSpilled[i] == inlineVal && inlineType.Valid() {
+		vid := allSpilled[i]
+		if (vid == inlineVal && inlineType.Valid()) ||
+			(deferStateVal != ssa.NoValue && vid == deferStateVal) ||
+			(dstackAnchorVal != ssa.NoValue && vid == dstackAnchorVal) {
 			classOf[i] = nextClass
 			nextClass++
 			continue
@@ -190,7 +197,10 @@ func colorAndPackSlots(
 			if va == vb {
 				return false
 			}
-			return coLive(va, vb)
+			if coLive(va, vb) {
+				return true
+			}
+			return extraInterf != nil && extraInterf(va, vb)
 		},
 	)
 
@@ -227,6 +237,10 @@ func colorAndPackSlots(
 		if preservedVals[vid] {
 			sl.preserved = true
 		}
+		if (deferStateVal != ssa.NoValue && vid == deferStateVal) ||
+			(dstackAnchorVal != ssa.NoValue && vid == dstackAnchorVal) {
+			sl.hubSpecial = true
+		}
 		sl.values = append(sl.values, vid)
 	}
 	for i := range slots {
@@ -258,6 +272,12 @@ func colorAndPackSlots(
 	//    and smallest first ValueID.
 	// 2. All scalar slots second (largest align first to minimize padding).
 	slices.SortFunc(ptrSlots, func(a, b rawSlot) int {
+		if a.hubSpecial != b.hubSpecial {
+			if a.hubSpecial {
+				return -1
+			}
+			return 1
+		}
 		if a.preserved != b.preserved {
 			if a.preserved {
 				return -1

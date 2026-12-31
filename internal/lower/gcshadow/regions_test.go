@@ -616,3 +616,77 @@ func TestApplyMultiRegionRejectsCyclicCrossRegionTransition(t *testing.T) {
 		t.Fatalf("cyclic cross-region CFG emitted %d gcPush1 calls, want 1 (single-region fallback)", n)
 	}
 }
+
+func TestApplyIrreducibleAllIterSafepointLoopHoistsShadowPush(t *testing.T) {
+	cgu := lir.NewCGU("example.com/irredloop", 8)
+	ty := newTestCGUTypes(cgu, 8)
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+
+	// Single-body coroutine shape: b0 branches to cold resume bDisp (jumping
+	// into bAfter inside the loop) or bFastCheck (fast return on empty input).
+	// Every iteration of bHdr -> bBody(SP) -> bAfter -> bHdr hits a safepoint,
+	// so gcPush must be hoisted out of the irreducible loop (not pushed inside bBody).
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/irredloop.EvalLoop",
+		Linkage: lir.LinkExternal,
+		Sig: lir.FuncSig{
+			Params:  []lir.ParamSpec{{TypeID: ty.PtrT}, {TypeID: i1T}, {TypeID: i1T}, {TypeID: i1T}},
+			Results: []lir.TypeID{ty.PtrT},
+		},
+	})
+	b0 := fn.AddBlock()
+	bDisp := fn.AddBlock()
+	bFastCheck := fn.AddBlock()
+	bHdr := fn.AddBlock()
+	bBody := fn.AddBlock()
+	bAfter := fn.AddBlock()
+	bRet := fn.AddBlock()
+
+	root := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "root")
+	isRes := fn.AddValue(b0, lir.OpParam, i1T, 1, "isRes")
+	empty := fn.AddValue(b0, lir.OpParam, i1T, 2, "empty")
+	more := fn.AddValue(b0, lir.OpParam, i1T, 3, "more")
+	fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{isRes}, []ssa.BlockID{bDisp, bFastCheck})
+	fn.SetBlock(bDisp, lir.BlockPlain, nil, []ssa.BlockID{bAfter})
+	fn.SetBlock(bFastCheck, lir.BlockIf, []ssa.ValueID{empty}, []ssa.BlockID{bRet, bHdr})
+	fn.SetBlock(bHdr, lir.BlockIf, []ssa.ValueID{more}, []ssa.BlockID{bBody, bRet})
+	sp := fn.AddValue(bBody, lir.OpCall, ty.VoidT, 0, "pkg.Step", root)
+	fn.Value(sp).AddFlags(lir.FlagNoUnwind)
+	fn.SetBlock(bBody, lir.BlockPlain, nil, []ssa.BlockID{bAfter})
+	fn.SetBlock(bAfter, lir.BlockPlain, nil, []ssa.BlockID{bHdr})
+	fn.SetBlock(bRet, lir.BlockRet, []ssa.ValueID{root}, nil)
+
+	in := gcshadow.Input{
+		RootInput: liveness.RootInput{
+			GCRoots:    map[ssa.ValueID]bool{root: true},
+			Safepoints: map[ssa.ValueID]bool{sp: true},
+		},
+	}
+	if err := gcshadow.Apply(cgu, 0, ty, in, gc.GCModeCaps{NeedsShadowRoots: true}, nil); err != nil {
+		t.Fatalf("gcshadow.Apply: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	got := cgu.Funcs[0]
+	verifyShadowBalance(t, got, map[string]bool{"pkg.Step": true})
+	// bBody must not contain gcPush/gcPop (hoisted out of the irreducible loop).
+	for bi := range got.NumBlocks() {
+		b := got.Block(ssa.BlockID(bi))
+		hasStep, hasPush := false, false
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op == lir.OpCall {
+				if v.AuxSym == "pkg.Step" {
+					hasStep = true
+				}
+				if v.AuxSym == "runtime.gcPush1" || v.AuxSym == "runtime.gcPop" {
+					hasPush = true
+				}
+			}
+		}
+		if hasStep && hasPush {
+			t.Fatalf("gcPush/gcPop must not execute inside irreducible loop body b%d", bi)
+		}
+	}
+}

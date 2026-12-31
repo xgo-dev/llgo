@@ -12,17 +12,26 @@ func isRuntimeSyncPollSym(sym string) bool {
 	return sym == "runtime.NumGoroutine" || sym == "runtime.GC" || sym == "runtime.ReadMemStats"
 }
 
+type paramInvokeSite struct {
+	ownerUID int
+	callArgs goir.ParamCallEdge
+}
+
 // paramCallMeta holds shared per-function callback/parameter metadata built
-// once in propagateCallFacts and reused by both computeParamArgMayAtomic and
-// maySuspendSolver.
+// once in propagateCallFacts and reused by BOTH parametric MayAtomic and
+// parametric MaySuspend passes (single authority).
 type paramCallMeta struct {
 	a                *analyzeState
 	reachFuncs       []funcRecord
 	funcID           map[string]int
 	funcSigIdx       closedFuncSigIndex
+	escRes           escapeFactsResult
 	dynCalled        []bool
 	paramSigID       []map[uint8]int
 	paramEdgeCallees []map[int]bool
+	paramInvokeSites []map[uint8][]paramInvokeSite
+	invokeIncomplete []uint64
+	boxedConcrete    map[string]bool
 }
 
 func (m *paramCallMeta) resolveStaticSym(sa goir.ParamStaticArg) (string, bool) {
@@ -53,12 +62,62 @@ func (m *paramCallMeta) paramSigFlag(uid int, pIdx uint8, sigFlags []bool) (bool
 	return sigFlags[gi], m.funcSigIdx.sigs[gi]
 }
 
+func (m *paramCallMeta) paramReadOnly(uid int, pIdx uint8) bool {
+	return uid >= 0 && uid < len(m.escRes.ro) && pIdx < 64 && m.escRes.ro[uid]&(uint64(1)<<pIdx) != 0
+}
+
+func (m *paramCallMeta) paramNoEscape(uid int, pIdx uint8) bool {
+	return uid >= 0 && uid < len(m.escRes.noEsc) && pIdx < 64 && m.escRes.noEsc[uid]&(uint64(1)<<pIdx) != 0
+}
+
+// paramSlotSound enforces the single-authority soundness guard for slice-element
+// (non-escaping []Iface whose backing array is locally proven unmodified) and
+// scratch receiver-field (non-escaping receiver whose field is loaded before
+// any call/mutation) parametric interface slots.
+func (m *paramCallMeta) paramSlotSound(uid int, pIdx uint8, viaSliceElem bool, fieldIdxPlus1 uint16) bool {
+	if viaSliceElem || fieldIdxPlus1 != 0 {
+		return m.paramNoEscape(uid, pIdx)
+	}
+	return true
+}
+
+func (m *paramCallMeta) paramInvokeComplete(uid int, pIdx uint8) ([]paramInvokeSite, bool) {
+	if uid < 0 || uid >= len(m.invokeIncomplete) || pIdx >= 64 {
+		return nil, false
+	}
+	if m.invokeIncomplete[uid]&(uint64(1)<<pIdx) != 0 {
+		return nil, false
+	}
+	sites := m.paramInvokeSites[uid][pIdx]
+	return sites, len(sites) > 0
+}
+
+func canonicalRecvToBoxedKey(recv string) string {
+	if recv == "" {
+		return ""
+	}
+	if goir.IsBasicTypeKey(recv) {
+		return recv
+	}
+	ptr := ""
+	base := recv
+	if len(base) > 0 && base[0] == '*' {
+		ptr = "*"
+		base = base[1:]
+	}
+	if isNamedFuncSigFrag(base) {
+		return ptr + `N("` + base + `")`
+	}
+	return recv
+}
+
 func (a *analyzeState) buildParamCallMeta(
 	reachFuncs []funcRecord,
 	funcID map[string]int,
 	calledSlots []string,
 	funcSigIdx closedFuncSigIndex,
 	sigIdxByKey map[string]int,
+	escRes escapeFactsResult,
 ) paramCallMeta {
 	numFuncs := len(reachFuncs)
 	meta := paramCallMeta{
@@ -66,9 +125,13 @@ func (a *analyzeState) buildParamCallMeta(
 		reachFuncs:       reachFuncs,
 		funcID:           funcID,
 		funcSigIdx:       funcSigIdx,
+		escRes:           escRes,
 		dynCalled:        make([]bool, numFuncs),
 		paramSigID:       make([]map[uint8]int, numFuncs),
 		paramEdgeCallees: make([]map[int]bool, numFuncs),
+		paramInvokeSites: make([]map[uint8][]paramInvokeSite, numFuncs),
+		invokeIncomplete: make([]uint64, numFuncs),
+		boxedConcrete:    make(map[string]bool),
 	}
 	markDyn := func(sym string) {
 		if tid, ok := funcID[sym]; ok {
@@ -93,9 +156,17 @@ func (a *analyzeState) buildParamCallMeta(
 			meta.dynCalled[tid] = true
 		}
 	}
+	for recv := range a.liveRecvSlots {
+		meta.boxedConcrete[recv] = true
+	}
 
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
+		for _, bt := range fs.BoxedTypes {
+			if bt != "" {
+				meta.boxedConcrete[bt] = true
+			}
+		}
 		for _, fvt := range fs.FuncValSigs {
 			markDyn(fvt.TargetSym)
 		}
@@ -106,6 +177,9 @@ func (a *analyzeState) buildParamCallMeta(
 		}
 		for _, e := range fs.ParamCallEdges {
 			markStaticArgs(e.StaticArgs)
+		}
+		for _, ie := range fs.ParamInvokeEdges {
+			markStaticArgs(ie.CallArgs.StaticArgs)
 		}
 		for _, fc := range fs.FactoryClosureCalls {
 			markStaticArgs(fc.FactoryEdge.StaticArgs)
@@ -144,6 +218,24 @@ func (a *analyzeState) buildParamCallMeta(
 			}
 			meta.paramEdgeCallees[uid] = m
 		}
+		meta.invokeIncomplete[uid] = fs.ParamInvokeIncompleteMask
+		if a.effectiveSharedStd[rec.pkgPath] || a.isOpenIfaceWorld() || a.anyMissingReach || fs.IsDecl {
+			meta.invokeIncomplete[uid] = ^uint64(0)
+		} else {
+			// Any function parameter that escapes cannot rely on closed invoke-site enumeration.
+			meta.invokeIncomplete[uid] |= ^escRes.noEsc[uid]
+			for _, ie := range fs.ParamInvokeEdges {
+				if ie.ParamIdx < 64 {
+					if meta.paramInvokeSites[uid] == nil {
+						meta.paramInvokeSites[uid] = make(map[uint8][]paramInvokeSite)
+					}
+					meta.paramInvokeSites[uid][ie.ParamIdx] = append(meta.paramInvokeSites[uid][ie.ParamIdx], paramInvokeSite{
+						ownerUID: uid,
+						callArgs: ie.CallArgs,
+					})
+				}
+			}
+		}
 	}
 	for _, pkgPath := range a.sortedPkgPaths {
 		if !a.pkgReachable[pkgPath] {
@@ -164,30 +256,76 @@ func (a *analyzeState) buildParamCallMeta(
 		}
 	}
 
-	// Backward-propagate ParamCallSigs across forwarding edges so multi-level
-	// wrappers inherit exact signature lookup for dynamic args.
+	// Backward-propagate ParamCallSigs and ParamInvokeSites across direct
+	// func-param ForwardParams chains (e.g. slices.Sorted -> slices.AppendSeq).
 	for fwdChanged := true; fwdChanged; {
 		fwdChanged = false
 		for uid, rec := range reachFuncs {
 			for _, e := range rec.fs.ParamCallEdges {
 				cid, ok := funcID[e.Callee]
-				if !ok || meta.paramSigID[cid] == nil {
+				if !ok {
+					for _, pf := range e.ForwardParams {
+						if !pf.ViaSliceElem && pf.FieldIdxPlus1 == 0 && pf.CalleeFieldP1 == 0 && pf.CallerParam < 64 {
+							bit := uint64(1) << pf.CallerParam
+							if meta.invokeIncomplete[uid]&bit == 0 {
+								meta.invokeIncomplete[uid] |= bit
+								fwdChanged = true
+							}
+						}
+					}
 					continue
 				}
 				for _, pf := range e.ForwardParams {
-					gi, okSig := meta.paramSigID[cid][pf.CalleeParam]
-					if !okSig {
+					if pf.ViaSliceElem || pf.FieldIdxPlus1 != 0 || pf.CalleeFieldP1 != 0 || pf.CallerParam >= 64 || pf.CalleeParam >= 64 {
 						continue
 					}
-					if meta.paramSigID[uid] == nil {
-						meta.paramSigID[uid] = make(map[uint8]int)
+					if meta.paramSigID[cid] != nil {
+						if gi, okSig := meta.paramSigID[cid][pf.CalleeParam]; okSig {
+							if meta.paramSigID[uid] == nil {
+								meta.paramSigID[uid] = make(map[uint8]int)
+							}
+							if prev, exists := meta.paramSigID[uid][pf.CallerParam]; !exists {
+								meta.paramSigID[uid][pf.CallerParam] = gi
+								fwdChanged = true
+							} else if prev != gi && prev >= 0 {
+								meta.paramSigID[uid][pf.CallerParam] = -1
+								fwdChanged = true
+							}
+						}
 					}
-					if prev, exists := meta.paramSigID[uid][pf.CallerParam]; !exists {
-						meta.paramSigID[uid][pf.CallerParam] = gi
-						fwdChanged = true
-					} else if prev != gi && prev >= 0 {
-						meta.paramSigID[uid][pf.CallerParam] = -1
-						fwdChanged = true
+					cBit := uint64(1) << pf.CalleeParam
+					uBit := uint64(1) << pf.CallerParam
+					if meta.invokeIncomplete[cid]&cBit != 0 {
+						if meta.invokeIncomplete[uid]&uBit == 0 {
+							meta.invokeIncomplete[uid] |= uBit
+							fwdChanged = true
+						}
+						continue
+					}
+					for _, site := range meta.paramInvokeSites[cid][pf.CalleeParam] {
+						// Only compose sites whose invoked args don't depend on cid's own ForwardParams.
+						if len(site.callArgs.ForwardParams) > 0 {
+							if meta.invokeIncomplete[uid]&uBit == 0 {
+								meta.invokeIncomplete[uid] |= uBit
+								fwdChanged = true
+							}
+							continue
+						}
+						if meta.paramInvokeSites[uid] == nil {
+							meta.paramInvokeSites[uid] = make(map[uint8][]paramInvokeSite)
+						}
+						cur := meta.paramInvokeSites[uid][pf.CallerParam]
+						dup := false
+						for _, existing := range cur {
+							if sameParamInvokeSite(existing, site) {
+								dup = true
+								break
+							}
+						}
+						if !dup {
+							meta.paramInvokeSites[uid][pf.CallerParam] = append(cur, site)
+							fwdChanged = true
+						}
 					}
 				}
 			}
@@ -196,200 +334,43 @@ func (a *analyzeState) buildParamCallMeta(
 	return meta
 }
 
-func (a *analyzeState) computeMayAtomic(
-	reachFuncs []funcRecord,
-	funcID map[string]int,
-	calledSlots []string,
-	slotID map[string]int,
-	slotDelegIDs [][]int,
-	funcSigIdx closedFuncSigIndex,
-	sigIdxByKey map[string]int,
-) (mayAtFuncs []bool, mayAtSigs []bool) {
-	numFuncs := len(reachFuncs)
-	slotBase := numFuncs
-	sigBase := numFuncs + len(calledSlots)
-	total := sigBase + len(funcSigIdx.sigs)
-
-	mayAt := make([]bool, total)
-	pairs := make([]revEdgePair, 0, total*2)
-	addRev := func(src, dst int) {
-		pairs = append(pairs, revEdgePair{src: int32(src), dst: int32(dst)})
+func sameParamInvokeSite(a, b paramInvokeSite) bool {
+	if a.ownerUID != b.ownerUID || a.callArgs.Callee != b.callArgs.Callee ||
+		len(a.callArgs.StaticArgs) != len(b.callArgs.StaticArgs) ||
+		len(a.callArgs.ForwardParams) != len(b.callArgs.ForwardParams) ||
+		len(a.callArgs.IfaceArgs) != len(b.callArgs.IfaceArgs) {
+		return false
 	}
-
-	for si, sl := range calledSlots {
-		nid := slotBase + si
-		targets := a.sortedSlotTargets[sl]
-		if len(targets) == 0 && !a.slotHasEmbeddedDeleg[sl] && a.anyMissingReach {
-			mayAt[nid] = true
-		}
-		for _, tgt := range targets {
-			if tid, ok := funcID[tgt]; ok {
-				addRev(tid, nid)
-			} else {
-				mayAt[nid] = true
-			}
-		}
-		for _, esi := range slotDelegIDs[si] {
-			addRev(slotBase+esi, nid)
+	for i := range a.callArgs.StaticArgs {
+		if a.callArgs.StaticArgs[i] != b.callArgs.StaticArgs[i] {
+			return false
 		}
 	}
-	for gi, sk := range funcSigIdx.sigs {
-		nid := sigBase + gi
-		if funcSigIdx.unknown[sk] {
-			mayAt[nid] = true
-			continue
-		}
-		for _, tid := range funcSigIdx.targets[sk] {
-			addRev(tid, nid)
+	for i := range a.callArgs.ForwardParams {
+		if a.callArgs.ForwardParams[i] != b.callArgs.ForwardParams[i] {
+			return false
 		}
 	}
-	for uid, rec := range reachFuncs {
-		fs := rec.fs
-		if isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)) {
-			continue
+	for i := range a.callArgs.IfaceArgs {
+		ai, bi := a.callArgs.IfaceArgs[i], b.callArgs.IfaceArgs[i]
+		if ai.ParamIdx != bi.ParamIdx || ai.ConcreteRecv != bi.ConcreteRecv ||
+			ai.IfaceSetHash != bi.IfaceSetHash || ai.IsSliceLit != bi.IsSliceLit ||
+			ai.FieldIdxPlus1 != bi.FieldIdxPlus1 || len(ai.ElemRecvs) != len(bi.ElemRecvs) {
+			return false
 		}
-		if rec.pkgPath == "runtime" {
-			if isRuntimeSyncPollSym(fs.Sym) {
-				mayAt[uid] = true
-			}
-			continue
-		}
-		if fs.HasAtomicOp || fs.HasIndirectCall || fs.FactoryOwnerParamMask != 0 {
-			mayAt[uid] = true
-		}
-		isShared := a.effectiveSharedStd[rec.pkgPath]
-		for _, c := range fs.DirectCalls {
-			if c == "" || isPureStdIntrinsic(c) || goir.IsNoReturnTrapSym(c) {
-				continue
-			}
-			if cid, ok := funcID[c]; ok {
-				addRev(cid, uid)
-			} else if !isArchSIMDIntrinsic(c) {
-				mayAt[uid] = true
-			}
-		}
-		var globalNilIfaceSlots map[string]bool
-		if len(fs.GlobalIfaceCalls) > 0 && !a.isOpenIfaceWorld() && !isShared {
-			allNilBySlot := make(map[string]bool, len(fs.GlobalIfaceCalls))
-			for _, gi := range fs.GlobalIfaceCalls {
-				b, ok := a.validImmutableGlobals[gi.GlobalSym]
-				isNil := ok && b.IsIface && b.Kind == goir.ImmutableGlobalNil
-				if prev, exists := allNilBySlot[gi.SlotKey]; exists {
-					allNilBySlot[gi.SlotKey] = prev && isNil
-				} else {
-					allNilBySlot[gi.SlotKey] = isNil
-				}
-			}
-			for sl, ok := range allNilBySlot {
-				if ok {
-					if globalNilIfaceSlots == nil {
-						globalNilIfaceSlots = make(map[string]bool)
-					}
-					globalNilIfaceSlots[sl] = true
-				}
-			}
-		}
-		visitIfaceSlot := func(sl string) {
-			if sl == "" {
-				return
-			}
-			if a.isOpenIfaceWorld() || isShared {
-				mayAt[uid] = true
-			} else if si, ok := slotID[sl]; ok {
-				addRev(slotBase+si, uid)
-			} else {
-				mayAt[uid] = true
-			}
-		}
-		for _, sl := range fs.IfaceCallSlots {
-			if !globalNilIfaceSlots[sl] {
-				visitIfaceSlot(sl)
-			}
-		}
-		for _, pic := range fs.ParamIfaceCalls {
-			visitIfaceSlot(pic.SlotKey)
-		}
-		visitSig := func(sk string) {
-			if !funcSigIdx.enabled || isShared || sk == "" {
-				mayAt[uid] = true
-			} else if gi, ok := sigIdxByKey[sk]; ok {
-				addRev(sigBase+gi, uid)
-			} else {
-				mayAt[uid] = true
-			}
-		}
-		for _, sk := range fs.IndirectCallSigs {
-			if sk == "" || isNonSuspendingRuntimeSig(fs.Sym, rec.pkgPath, sk) {
-				continue
-			}
-			visitSig(sk)
-		}
-		for _, ps := range fs.ParamCallSigs {
-			if ps.SigKey != "" {
-				visitSig(ps.SigKey)
-			}
-		}
-		for _, fc := range fs.FactoryClosureCalls {
-			if fid, ok := funcID[fc.FactoryEdge.Callee]; ok {
-				if c1 := reachFuncs[fid].fs.FactoryClosureSym; c1 != "" {
-					if c1ID, okC := funcID[c1]; okC {
-						addRev(c1ID, uid)
-						continue
-					}
-				}
-			}
-			visitSig(fc.CallArgs.Callee)
-		}
-		for _, gc := range fs.GlobalFuncCalls {
-			if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared {
-				switch b.Kind {
-				case goir.ImmutableGlobalNil:
-					continue
-				case goir.ImmutableGlobalFunc:
-					if cid, okC := funcID[b.StaticSym]; okC {
-						addRev(cid, uid)
-					} else {
-						mayAt[uid] = true
-					}
-					continue
-				case goir.ImmutableGlobalFactory:
-					if fid, okF := funcID[b.FactoryEdge.Callee]; okF {
-						if c1 := reachFuncs[fid].fs.FactoryClosureSym; c1 != "" {
-							if c1ID, okC := funcID[c1]; okC {
-								addRev(c1ID, uid)
-								continue
-							}
-						}
-					}
-				}
-			}
-			visitSig(gc.SigKey)
-		}
-	}
-
-	csr := buildRevCSR(total, pairs)
-	queue := make([]int, 0, total)
-	for id := range total {
-		if mayAt[id] {
-			queue = append(queue, id)
-		}
-	}
-	for head := 0; head < len(queue); head++ {
-		nid := queue[head]
-		for _, p32 := range csr.parents(nid) {
-			parent := int(p32)
-			if !mayAt[parent] {
-				mayAt[parent] = true
-				queue = append(queue, parent)
+		for k := range ai.ElemRecvs {
+			if ai.ElemRecvs[k] != bi.ElemRecvs[k] {
+				return false
 			}
 		}
 	}
-	if a.diag != nil {
-		a.recordAtomicDiag(reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey, mayAt, pairs)
-	}
-	return mayAt[:numFuncs], mayAt[sigBase : sigBase+len(funcSigIdx.sigs)]
+	return true
 }
 
+// solveLoopsNoSuspend runs the unified parametric solver in atomic-effect mode
+// to resolve LoopsNoSuspendIfNoAtomicCall and LoopExitParamMask accurately
+// (e.g. keeping os.ignoringEINTR non-atomic when every caller passes non-atomic
+// syscall closures, while staying sound whenever any caller passes an atomic spin).
 func (a *analyzeState) solveLoopsNoSuspend(
 	reachFuncs []funcRecord,
 	funcID map[string]int,
@@ -399,27 +380,18 @@ func (a *analyzeState) solveLoopsNoSuspend(
 	funcSigIdx closedFuncSigIndex,
 	sigIdxByKey map[string]int,
 	paramMeta *paramCallMeta,
+	paramIface *paramIfaceIndex,
 ) []bool {
-	numFuncs := len(reachFuncs)
-	mayAtFuncs, mayAtSigs := a.computeMayAtomic(
-		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey,
+	atRes := a.solveParametricEffect(
+		effectModeAtomic,
+		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs,
+		funcSigIdx, sigIdxByKey, nil, paramMeta, paramIface,
 	)
-
-	// Determine whether any caller passes a mayAtomic callback into any
-	// LoopExitParamMask slot (e.g. `retry(func() bool { return stop.Load() })`
-	// vs `os.ignoringEINTR(syscall.Open)`).
-	needParamAtomic := false
-	for _, rec := range reachFuncs {
-		if rec.fs.LoopsNoSuspendIfNoAtomicCall && !rec.fs.LoopExitDynamic && rec.fs.LoopExitParamMask != 0 {
-			needParamAtomic = true
-			break
-		}
-	}
-	var paramArgMayAtomic []uint64
-	if needParamAtomic {
-		paramArgMayAtomic = a.computeParamArgMayAtomic(reachFuncs, funcID, paramMeta, mayAtFuncs, mayAtSigs)
+	if a.diag != nil {
+		a.recordAtomicDiag(reachFuncs, atRes)
 	}
 
+	numFuncs := len(reachFuncs)
 	loopsNoSusp := make([]bool, numFuncs)
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
@@ -431,13 +403,13 @@ func (a *analyzeState) solveLoopsNoSuspend(
 			allNoAtomic := true
 			for _, c := range fs.LoopExitDirectCalls {
 				cid, ok := funcID[c]
-				if !ok || mayAtFuncs[cid] {
+				if !ok || atRes.may[cid] {
 					allNoAtomic = false
 					break
 				}
 			}
 			if allNoAtomic && fs.LoopExitParamMask != 0 {
-				if paramArgMayAtomic == nil || paramArgMayAtomic[uid]&fs.LoopExitParamMask != 0 {
+				if atRes.actualArg[uid]&fs.LoopExitParamMask != 0 {
 					allNoAtomic = false
 				}
 			}
@@ -445,121 +417,4 @@ func (a *analyzeState) solveLoopsNoSuspend(
 		}
 	}
 	return loopsNoSusp
-}
-
-func (a *analyzeState) computeParamArgMayAtomic(
-	reachFuncs []funcRecord,
-	funcID map[string]int,
-	paramMeta *paramCallMeta,
-	mayAtFuncs []bool,
-	mayAtSigs []bool,
-) []uint64 {
-	numFuncs := len(reachFuncs)
-	paramArgAt := make([]uint64, numFuncs)
-	paramSigAt := func(uid int, pIdx uint8) bool {
-		at, _ := paramMeta.paramSigFlag(uid, pIdx, mayAtSigs)
-		return at
-	}
-
-	// Track which parameter bits matter for loop-exit atomic checking (seeded from
-	// LoopExitParamMask and propagated backward along ForwardParams).
-	watchMask := make([]uint64, numFuncs)
-	for uid, rec := range reachFuncs {
-		watchMask[uid] = rec.fs.LoopExitParamMask
-	}
-	for changed := true; changed; {
-		changed = false
-		for uid, rec := range reachFuncs {
-			for _, e := range rec.fs.ParamCallEdges {
-				cid, ok := funcID[e.Callee]
-				if !ok || watchMask[cid] == 0 {
-					continue
-				}
-				for _, pf := range e.ForwardParams {
-					if watchMask[cid]&(1<<pf.CalleeParam) != 0 {
-						bit := uint64(1) << pf.CallerParam
-						if watchMask[uid]&bit == 0 {
-							watchMask[uid] |= bit
-							changed = true
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Propagate actual mayAtomic arguments forward into watchMask bits.
-	for changed := true; changed; {
-		changed = false
-		for uid, rec := range reachFuncs {
-			fs := rec.fs
-			if paramMeta.dynCalled[uid] && watchMask[uid] != 0 {
-				m := watchMask[uid]
-				for k := uint8(0); m != 0 && k < 64; k++ {
-					bit := uint64(1) << k
-					if m&bit == 0 {
-						continue
-					}
-					m &^= bit
-					if paramArgAt[uid]&bit == 0 && paramSigAt(uid, k) {
-						paramArgAt[uid] |= bit
-						changed = true
-					}
-				}
-			}
-			peMap := paramMeta.paramEdgeCallees[uid]
-			for _, c := range fs.DirectCalls {
-				cid, ok := funcID[c]
-				if !ok || peMap[cid] || watchMask[cid] == 0 {
-					continue
-				}
-				if paramArgAt[cid]|watchMask[cid] != paramArgAt[cid] {
-					paramArgAt[cid] |= watchMask[cid]
-					changed = true
-				}
-			}
-			for _, e := range fs.ParamCallEdges {
-				cid, ok := funcID[e.Callee]
-				if !ok || watchMask[cid] == 0 {
-					continue
-				}
-				m := watchMask[cid]
-				for j := uint8(0); m != 0 && j < 64; j++ {
-					bit := uint64(1) << j
-					if m&bit == 0 || paramArgAt[cid]&bit != 0 {
-						m &^= bit
-						continue
-					}
-					m &^= bit
-					if sa, hasStatic := findStaticArg(e.StaticArgs, j); hasStatic {
-						if sa.TargetSym == "" {
-							continue
-						}
-						target, resolved := paramMeta.resolveStaticSym(sa)
-						if !resolved {
-							if paramSigAt(cid, j) {
-								paramArgAt[cid] |= bit
-								changed = true
-							}
-							continue
-						}
-						tid, okT := funcID[target]
-						if !okT || mayAtFuncs[tid] {
-							paramArgAt[cid] |= bit
-							changed = true
-						}
-					} else if pf, hasFwd := findForwardParam(e.ForwardParams, j); hasFwd {
-						if paramArgAt[uid]&(1<<pf.CallerParam) != 0 {
-							paramArgAt[cid] |= bit
-							changed = true
-						}
-					} else if paramSigAt(cid, j) {
-						paramArgAt[cid] |= bit
-						changed = true
-					}
-				}
-			}
-		}
-	}
-	return paramArgAt
 }

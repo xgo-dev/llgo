@@ -375,14 +375,19 @@ func canUseSharedSuspendBlock(plan *funcPlan) bool {
 // dead slots per edge would otherwise emit excessive zero-init register copies
 // on every edge and enlarge ShadowFrame across OpCoroAllocFrame.
 func canFullMergeSuspendSpills(plan *funcPlan) bool {
-	return canFullMergeSpillsBounded(plan, 3, 24, 10)
+	return canFullMergeSpillsBounded(plan, 3, 24, 10, 0)
 }
 
 func canFullMergeSingleBodySpills(plan *funcPlan) bool {
-	return canFullMergeSpillsBounded(plan, 2, 18, 8)
+	// Bound total O(S*V) cold Phi-edge traffic (nSites * phiWords <= 768) so
+	// narrow/medium multi-site hot functions (e.g. decoderState.ReadToken with
+	// 33 sites x 7 slots, Transport.roundTrip with 38 sites x 14 slots) stay on
+	// zero-hot-path fullMerge while truly wide/high-site functions route to the
+	// O(S+V) saveBuf hub.
+	return canFullMergeSpillsBounded(plan, 2, 64, 32, 768)
 }
 
-func canFullMergeSpillsBounded(plan *funcPlan, minSites int, maxPhiWords, maxDeadPerSite int64) bool {
+func canFullMergeSpillsBounded(plan *funcPlan, minSites int, maxPhiWords, maxDeadPerSite, maxTotalPhiEdgeWords int64) bool {
 	if plan == nil || plan.layout == nil || len(plan.sites) < minSites {
 		return false
 	}
@@ -442,6 +447,9 @@ func canFullMergeSpillsBounded(plan *funcPlan, minSites int, maxPhiWords, maxDea
 	// Keep cold-edge Phi fan-in and dead-pointer zero-init traffic bounded so
 	// hoisting OpCoroAllocFrame + header init + spills strictly shrinks __text.
 	if phiWords > maxPhiWords {
+		return false
+	}
+	if maxTotalPhiEdgeWords > 0 && int64(nSites)*phiWords > maxTotalPhiEdgeWords {
 		return false
 	}
 	return deadEdgeWords <= int64(nSites-1)*maxDeadPerSite

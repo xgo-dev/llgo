@@ -20,6 +20,7 @@ import (
 type StackRange struct {
 	Slot    ssa.ValueID
 	Offset  int64
+	Size    int64
 	RTTISym string
 }
 
@@ -520,8 +521,7 @@ func Apply(
 			}
 			if needShadow {
 				frameBytes := sfLayout.HeaderSize + int64(physSlots)*types.WordSize + int64(sp.maxRangeCount)*2*types.WordSize
-				frameVal = postFn.AddValue(nb, lir.OpStackAlloc, types.PtrT, frameBytes, "gc_shadow_frame")
-				shadowEmit.frameVal = frameVal
+				frameVal = shadowEmit.allocFrame(nb, frameBytes)
 			}
 			emitZeroSlots(nb, sp.entryZero)
 		} else if vi < ob.NumValues() && ob.Value(vi).Op == lir.OpLandingPad {

@@ -26,6 +26,14 @@ const (
 	// so their fast-path loops remain 100% reducible.
 	singleBodyMaxHotLoopInsts = 20
 	singleBodyMaxHotLoopSites = 2
+	// Under -O2, keep only compact suspend-free fast-path functions and compact
+	// hot loop-suspending primitives on dual-body lowering, sized by
+	// post-suspend instructions (the actual body duplicated into $resume) so
+	// fast-path wrappers with tiny $resume tails stay fast while medium/large
+	// functions use single-body lowering with a single shared suspend hub.
+	singleBodyO2FastPathTinyPostInsts = 40
+	singleBodyO2CompactMaxPostInsts   = 72
+	singleBodyO2CompactMaxSites       = 3
 )
 
 func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan, opts Options) bool {
@@ -63,37 +71,27 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan, opts 
 	}
 
 	totalInsts := countReachableNonPlumbingInsts(fn, plan.dt.RPO())
+	postInsts := plan.layout.PostSuspendInsts()
 	if !opts.OptimizeSize && plan.deferUnwindSym != "" && totalInsts < singleBodyDeferMinInsts {
 		return false
 	}
-	// Keep -O2 functions with a suspend-free entry-to-BlockRet fast path on
-	// dual-body lowering (bounded by site count and post-suspend size) so hot
-	// fast paths (e.g., switch dispatchers with cold I/O cases or error-only
-	// suspend branches) avoid entry tls.suspFrame dispatch, merge Phis, and
-	// entry GC shadow frames while cold $resume bodies stay Cold+MinSize.
-	if !opts.OptimizeSize && len(plan.sites) <= 64 && hasSuspendFreeFastPath(fn, plan) {
-		rpo := plan.dt.RPO()
-		reachable := make([]bool, fn.NumBlocks())
-		for _, bid := range rpo {
-			reachable[bid] = true
-		}
-		postBlocks := computePostSuspendBlocks(fn, plan.sites, reachable)
-		if countPostSuspendInsts(fn, plan.sites, plan.sitesByBlock, postBlocks) <= 2048 {
-			return false
-		}
+	// Under -O2, keep compact suspend-free fast-path functions (sync.Pool.Get,
+	// sync.Map.Load, bufio.Reader.ReadByte, fast-path dispatchers whose $resume
+	// tail is tiny) on dual-body lowering; medium/large functions use
+	// single-body lowering to eliminate full-body $resume duplication.
+	if !opts.OptimizeSize && hasSuspendFreeFastPath(fn, plan) &&
+		(postInsts <= singleBodyO2FastPathTinyPostInsts ||
+			(postInsts <= singleBodyO2CompactMaxPostInsts && len(plan.sites) <= singleBodyO2CompactMaxSites)) {
+		return false
 	}
 	if plan.layout.HasLoopSuspend() {
 		if opts.OptimizeSize {
-			// Under -Os/-Oz, keep only tiny hot loop-suspending functions on
-			// dual-body; switch medium/large loop-suspending functions to
-			// single-body so their bodies are not duplicated into $resume clones.
 			return totalInsts > singleBodyMaxHotLoopInsts || len(plan.sites) > singleBodyMaxHotLoopSites
 		}
-		// Keep loop-suspending functions (up to 128 sites) on dual-body lowering
-		// so hot interpreter/dispatch loops stay 100% reducible for LLVM loop
-		// optimizations and register allocation; their cold $resume bodies use
-		// Cold+MinSize.
-		return len(plan.sites) > 128
+		// Under -O2, keep compact hot loop-suspending primitives (tight
+		// channel/select loops, sync.Mutex.lockSlow) on dual-body; route
+		// medium/large loop-suspending functions to single-body lowering.
+		return postInsts > singleBodyO2CompactMaxPostInsts || len(plan.sites) > singleBodyO2CompactMaxSites
 	}
 	if opts.OptimizeSize {
 		// Under -Os/-Oz, route all eligible acyclic coroutines to single-body
@@ -280,6 +278,11 @@ func lowerSingleBodyFunc(
 		}
 	}
 
+	var saveBuf *saveBufState
+	if plan.useSaveBuf {
+		saveBuf, mAfterEntry = newSaveBufState(work, fn, plan, h, fb, b0, mAfterEntry, slotTIDs)
+	}
+
 	nilUptr0 := fb.AddConstNil(b0, h.uptrTID)
 	isResumeVal := fb.Block(b0).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, inFrameRaw, nilUptr0)
 	isResumeVal.AddFlags(goir.FlagUnlikely)
@@ -306,14 +309,27 @@ func lowerSingleBodyFunc(
 	}
 
 	mCur = emitDeferUnwindPush(work, fn, plan, h, fb, bDisp, mCur, tlsRaw, inFrameRaw, inFramePtr, slotTIDs, baseOccupied)
+	nodeReachesSafepoint := computeResumeSafepointReach(fn, g)
+	var onChildDone func(blk ssa.BlockID, m ssa.ValueID) ssa.ValueID
+	if saveBuf != nil {
+		anyChildDoneSafepoint := false
+		for _, cid := range g.childDoneIDs {
+			if nodeReachesSafepoint[cid] {
+				anyChildDoneSafepoint = true
+				break
+			}
+		}
+		onChildDone = func(blk ssa.BlockID, m ssa.ValueID) ssa.ValueID {
+			return saveBuf.emitRestoreFromFrameAndClear(fb, blk, m, inFramePtr, anyChildDoneSafepoint)
+		}
+	}
 	siteRetSlotPtr, siteRetSlotType, siteRetSlotAllocType, mDispatch := emitHoistedChildDrive(
-		work, fn, plan, h, fb, g, bDisp, mCur, tlsRaw, childField, stateField, true,
+		work, fn, plan, h, fb, g, bDisp, mCur, tlsRaw, childField, stateField, true, onChildDone,
 	)
 
-	nodeReachesSafepoint := computeResumeSafepointReach(fn, g)
 	symResume := h.internSym(fl.resumeSym)
 
-	sbSave := newSingleBodySaveCollector(fb, fn, plan, h, framePtrTID, slotTIDs, symResume, suspSlot, inFrameRaw, inFramePtr)
+	sbSave := newSingleBodySaveCollector(fb, fn, plan, h, framePtrTID, slotTIDs, symResume, suspSlot, inFrameRaw, inFramePtr, saveBuf)
 
 	em := &resumeEmitter{
 		work:                 work,
@@ -343,6 +359,7 @@ func lowerSingleBodyFunc(
 		nodeReachesSafepoint: nodeReachesSafepoint,
 		singleBody:           true,
 		sbSave:               sbSave,
+		saveBuf:              saveBuf,
 		namedResCellSlots:    namedResCellSlots,
 	}
 

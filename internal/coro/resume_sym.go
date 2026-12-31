@@ -95,6 +95,9 @@ func applySingleBodyLayout(pkg *goir.Package, baseOccupied map[string]bool, fn g
 	if !shouldUseSingleBody(pkg, fn, plan, opts) {
 		return false
 	}
+	if len(plan.sites) >= 2 && !canFullMergeSingleBodySpills(plan) {
+		plan.enableSaveBufLayout(pkg, fn, opts)
+	}
 	plan.layout.isSingleBody = true
 	plan.layout.resumeSym = allocateResumeSym(baseOccupied, fn.Sym(), true)
 	return true

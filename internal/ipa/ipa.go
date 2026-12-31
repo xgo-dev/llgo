@@ -230,6 +230,17 @@ type factoryCallEdge struct {
 	target string
 }
 
+// ParamIfaceSlotFact publishes one parametric interface-receiver slot
+// requirement for a pure parametric function (!BaseMaySuspend && ParamSuspendMask != 0)
+// so ipa.ValueMaySuspend evaluates call-site arguments identically to IPA.
+type ParamIfaceSlotFact struct {
+	ParamIdx      uint8
+	FieldIdxPlus1 uint16
+	ViaTypeAssert bool
+	ViaSliceElem  bool
+	SlotKey       string
+}
+
 // ProgramFacts is the FROZEN, READ-ONLY output of Stage 3 whole-program IPA.
 type ProgramFacts struct {
 	packages            map[string]PkgFacts
@@ -238,8 +249,12 @@ type ProgramFacts struct {
 	ifaceSlots          map[string]IfaceSlotFacts
 	funcSigNoSuspend    map[string]bool // Closed-world canonical Go func signatures proven non-suspending
 	funcSigNoPanic      map[string]bool // Closed-world canonical Go func signatures proven non-panicking
-	liveMethodNames     []string        // Sorted reachable interface method keys when !caps.NeedsAllMethodTables()
-	liveMethodNamesHash [32]byte        // Canonical digest of liveMethodNames for SliceHash invalidation
+	paramIfaceSlots     map[string][]ParamIfaceSlotFact
+	slotSuspRecvs       map[string][]string
+	factoryClosures     map[string]string
+	paramPureInvoke     map[string]uint64
+	liveMethodNames     []string // Sorted reachable interface method keys when !caps.NeedsAllMethodTables()
+	liveMethodNamesHash [32]byte // Canonical digest of liveMethodNames for SliceHash invalidation
 	factoryMethods      map[FactoryKey]string
 	factoryIdxOnce      sync.Once
 	factoryByCall       map[string][]factorySlotEdge
@@ -633,4 +648,34 @@ func (p *ProgramFacts) ensureFactoryIndex() (map[string][]factorySlotEdge, map[s
 		p.factoryBySlot = bySlot
 	})
 	return p.factoryByCall, p.factoryBySlot
+}
+
+// ParamIfaceSlots returns the verified parametric interface-receiver slot
+// requirements for sym, if any.
+func (p *ProgramFacts) ParamIfaceSlots(sym string) []ParamIfaceSlotFact {
+	if p == nil {
+		return nil
+	}
+	p.ensureDetails()
+	return p.paramIfaceSlots[sym]
+}
+
+// FactoryClosureSym returns the single closure body symbol returned by
+// zero-func-param closure factory sym when that closure has !BaseMaySuspend.
+func (p *ProgramFacts) FactoryClosureSym(sym string) string {
+	if p == nil {
+		return ""
+	}
+	p.ensureDetails()
+	return p.factoryClosures[sym]
+}
+
+// ParamHasPureInvoke reports whether sym's invocations of callback parameter
+// paramIdx are completely enumerated and pass strictly non-suspending static args.
+func (p *ProgramFacts) ParamHasPureInvoke(sym string, paramIdx uint8) bool {
+	if p == nil || paramIdx >= 64 {
+		return false
+	}
+	p.ensureDetails()
+	return p.paramPureInvoke[sym]&(uint64(1)<<paramIdx) != 0
 }

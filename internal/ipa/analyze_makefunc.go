@@ -236,7 +236,7 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 			}
 		}
 	} else {
-		visibleMethodNoRecvSigs := make(map[string]bool)
+		mIdx := a.buildVisibleExportedMethodIndex(canSynthesizePtr)
 		for _, pkgPath := range a.sortedPkgPaths {
 			s := a.pkgByPath[pkgPath]
 			if s == nil {
@@ -247,14 +247,12 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 					continue
 				}
 				producible[ft.SigKey] = true
-				visibleMethodNoRecvSigs[ft.SigKey] = true
 			}
 			for _, ms := range s.ExportedMethodSigs {
 				if !isRecvVisible(ms.Receiver) {
 					continue
 				}
 				producible[ms.NoRecvSigKey] = true
-				visibleMethodNoRecvSigs[ms.NoRecvSigKey] = true
 				if rtypeMethodReachable && ms.RecvSigKey != "" {
 					producible[ms.RecvSigKey] = true
 				}
@@ -271,15 +269,15 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 					producible[sk] = true
 				}
 			}
-		} else if rtypeMethodReachable && len(visibleMethodNoRecvSigs) > 0 {
+		} else if rtypeMethodReachable {
 			for _, sk := range idx.sigs {
 				if producible[sk] {
 					continue
 				}
-				if recv0, tailSig, ok := stripFirstFuncSigParam(sk); ok &&
-					visibleMethodNoRecvSigs[tailSig] &&
-					isFuncSigMethodRecvVisible(recv0, a.pf.visibleTypes) {
-					producible[sk] = true
+				if recv0, tailSig, ok := stripFirstFuncSigParam(sk); ok {
+					if syms, hasDyn, _ := mIdx.resolveForRecvFrag(recv0, tailSig, a.pf.caps.UsesStructOf); hasDyn || len(syms) > 0 {
+						producible[sk] = true
+					}
 				}
 			}
 		}
@@ -292,19 +290,151 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 	}
 }
 
-// markReflectMethodFuncUnknownSigs marks every canonical indirect-call
-// signature in idx that reachable reflect method-value or Type.Method helpers
-// can synthesize as a callable Go function value without a static GoIR
-// OpFuncVal:
+type visibleExportedMethodIndex struct {
+	visibleTypes        map[string]bool
+	directByRecv        map[string][]goir.MethodFuncSig
+	embeddedByType      map[string][]string
+	anyVisibleNoRecvSig map[string]bool
+}
+
+func (a *analyzeState) buildVisibleExportedMethodIndex(allowSynthPtr bool) visibleExportedMethodIndex {
+	mIdx := visibleExportedMethodIndex{
+		visibleTypes:        a.pf.visibleTypes,
+		directByRecv:        make(map[string][]goir.MethodFuncSig),
+		embeddedByType:      make(map[string][]string),
+		anyVisibleNoRecvSig: make(map[string]bool),
+	}
+	isVisible := func(rk string) bool {
+		if a.pf.visibleTypes[rk] {
+			return true
+		}
+		return (allowSynthPtr || strings.HasPrefix(rk, "*")) && strings.HasPrefix(rk, "*") && a.pf.visibleTypes[rk[1:]]
+	}
+	for _, pkgPath := range a.sortedPkgPaths {
+		s := a.pkgByPath[pkgPath]
+		if s == nil {
+			continue
+		}
+		for parent, embeds := range s.EmbeddedFields {
+			if len(embeds) > 0 {
+				mIdx.embeddedByType[parent] = append(mIdx.embeddedByType[parent], embeds...)
+			}
+		}
+		for _, ms := range s.ExportedMethodSigs {
+			mIdx.directByRecv[ms.Receiver] = append(mIdx.directByRecv[ms.Receiver], ms)
+			if isVisible(ms.Receiver) && ms.NoRecvSigKey != "" {
+				mIdx.anyVisibleNoRecvSig[ms.NoRecvSigKey] = true
+			}
+		}
+	}
+	return mIdx
+}
+
+// resolveForRecvFrag resolves concrete exported methods (direct or transitively
+// promoted through embedded struct fields) on receiver type fragment recvFrag
+// whose receiverless method signature equals tailSig.
+func (m *visibleExportedMethodIndex) resolveForRecvFrag(
+	recvFrag, tailSig string,
+	usesStructOf bool,
+) (syms []string, hasDynamic bool, hasPtrDeref bool) {
+	recvFrag = strings.TrimSpace(recvFrag)
+	if recvFrag == "" || tailSig == "" {
+		return nil, false, false
+	}
+	isPtr := strings.HasPrefix(recvFrag, "*")
+	base := strings.TrimPrefix(recvFrag, "*")
+	if base == "" {
+		return nil, false, false
+	}
+	if strings.HasPrefix(base, "struct{") {
+		if (usesStructOf || strings.ContainsRune(base, '!')) && m.anyVisibleNoRecvSig[tailSig] {
+			return nil, true, isPtr
+		}
+		return nil, false, false
+	}
+	if !isNamedFuncSigFrag(base) {
+		return nil, false, false
+	}
+	nk := "N(" + strconv.Quote(base) + ")"
+	if !m.visibleTypes[nk] && !m.visibleTypes["*"+nk] {
+		return nil, false, false
+	}
+
+	type walkItem struct {
+		tk     string
+		viaPtr bool
+	}
+	start := nk
+	if isPtr {
+		start = "*" + nk
+	}
+	visited := make(map[walkItem]bool, 8)
+	queue := []walkItem{{tk: start, viaPtr: isPtr}}
+	visited[queue[0]] = true
+	enqueue := func(tk string, viaPtr bool) {
+		it := walkItem{tk: tk, viaPtr: viaPtr}
+		if !visited[it] {
+			visited[it] = true
+			queue = append(queue, it)
+		}
+	}
+	seenSym := make(map[string]bool)
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		if strings.HasPrefix(cur.tk, "*") {
+			enqueue(cur.tk[1:], true)
+		}
+		for _, ms := range m.directByRecv[cur.tk] {
+			if ms.NoRecvSigKey != tailSig {
+				continue
+			}
+			if ms.TargetSym == "" {
+				hasDynamic = true
+				continue
+			}
+			if cur.viaPtr && !strings.HasPrefix(cur.tk, "*") {
+				hasPtrDeref = true
+			}
+			if !seenSym[ms.TargetSym] {
+				seenSym[ms.TargetSym] = true
+				syms = append(syms, ms.TargetSym)
+			}
+		}
+		baseKey := strings.TrimPrefix(cur.tk, "*")
+		for _, emb := range m.embeddedByType[baseKey] {
+			if strings.HasPrefix(emb, "*") {
+				enqueue(emb, true)
+			} else if cur.viaPtr {
+				enqueue("*"+emb, true)
+				enqueue(emb, true)
+			} else {
+				enqueue(emb, false)
+			}
+		}
+	}
+	return syms, hasDynamic, hasPtrDeref
+}
+
+// markReflectMethodFuncUnknownSigs models callable Go function values produced
+// by reachable reflect method-value or Type.Method helpers without a static
+// GoIR OpFuncVal:
 //  1. Value.Method / MethodByName / Methods combined with makeMethodValue /
 //     methodValueCall / callMethod wraps exported methods on visible receivers
 //     as *methodValue closures (receiverless NoRecvSigKey) whose thunk
 //     dispatches through reflect.callMethod (which may suspend, panic, alloc,
 //     and execute atomics even when the underlying target method is pure).
 //  2. (*reflect.rtype).Method / MethodByName / Methods exposes concrete
-//     exported method code pointers via m.Func (receiver-prepended RecvSigKey
-//     and promoted receiver signatures).
-func (a *analyzeState) markReflectMethodFuncUnknownSigs(idx *closedFuncSigIndex) {
+//     exported method code pointers directly via m.Func (without calling
+//     reflect.callMethod). For each indirect-call signature func(Recv, ...)->(...),
+//     it wires ONLY the exact concrete exported methods (direct or promoted
+//     through embedded fields) that actually exist on Recv into idx.targets[sk],
+//     marking idx.unknown[sk] only for embedded-interface / unindexed targets
+//     and idx.mayPanic[sk] for pointer-promoted nil-deref thunks.
+func (a *analyzeState) markReflectMethodFuncUnknownSigs(
+	idx *closedFuncSigIndex,
+	funcID map[string]int,
+	seenEdge map[uint64]struct{},
+) {
 	if len(idx.sigs) == 0 {
 		return
 	}
@@ -340,48 +470,50 @@ func (a *analyzeState) markReflectMethodFuncUnknownSigs(idx *closedFuncSigIndex)
 		return
 	}
 
-	isMethodRecvVisible := func(rk string) bool {
-		if a.pf.visibleTypes[rk] {
-			return true
-		}
-		return strings.HasPrefix(rk, "*") && a.pf.visibleTypes[rk[1:]]
-	}
-
-	producible := make(map[string]bool)
-	visibleMethodNoRecvSigs := make(map[string]bool)
-	for _, pkgPath := range a.sortedPkgPaths {
-		s := a.pkgByPath[pkgPath]
-		if s == nil {
-			continue
-		}
-		for _, ms := range s.ExportedMethodSigs {
-			if !isMethodRecvVisible(ms.Receiver) {
-				continue
-			}
-			visibleMethodNoRecvSigs[ms.NoRecvSigKey] = true
-			if hasMethodValue {
-				producible[ms.NoRecvSigKey] = true
-			}
-			if hasRTypeMethod && ms.RecvSigKey != "" {
-				producible[ms.RecvSigKey] = true
-			}
-		}
-	}
-	if hasRTypeMethod && len(visibleMethodNoRecvSigs) > 0 {
+	mIdx := a.buildVisibleExportedMethodIndex(false)
+	if hasMethodValue {
 		for _, sk := range idx.sigs {
-			if producible[sk] {
-				continue
-			}
-			if recv0, tailSig, ok := stripFirstFuncSigParam(sk); ok &&
-				visibleMethodNoRecvSigs[tailSig] &&
-				isFuncSigMethodRecvVisible(recv0, a.pf.visibleTypes) {
-				producible[sk] = true
+			if mIdx.anyVisibleNoRecvSig[sk] {
+				markUnknown(sk)
 			}
 		}
 	}
-	for _, sk := range idx.sigs {
-		if producible[sk] {
-			markUnknown(sk)
+	if hasRTypeMethod {
+		for _, sk := range idx.sigs {
+			if idx.unknown[sk] {
+				continue
+			}
+			recv0, tailSig, ok := stripFirstFuncSigParam(sk)
+			if !ok {
+				continue
+			}
+			syms, hasDyn, hasPtrDeref := mIdx.resolveForRecvFrag(recv0, tailSig, a.pf.caps.UsesStructOf)
+			if hasDyn {
+				markUnknown(sk)
+				continue
+			}
+			if len(syms) == 0 {
+				continue
+			}
+			if hasPtrDeref {
+				if idx.mayPanic == nil {
+					idx.mayPanic = make(map[string]bool)
+				}
+				idx.mayPanic[sk] = true
+			}
+			sid := idx.nodeID[sk]
+			for _, sym := range syms {
+				if tid, okT := funcID[sym]; okT {
+					ek := (uint64(sid) << 32) | uint64(uint32(tid))
+					if _, dup := seenEdge[ek]; !dup {
+						seenEdge[ek] = struct{}{}
+						idx.targets[sk] = append(idx.targets[sk], tid)
+					}
+				} else {
+					markUnknown(sk)
+					break
+				}
+			}
 		}
 	}
 }
