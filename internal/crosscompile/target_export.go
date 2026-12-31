@@ -122,6 +122,7 @@ func useTarget(
 	export.BuildTags = slices.Clone(spec.BuildTags)
 	export.GOOS = spec.GOOS
 	export.GOARCH = spec.GOARCH
+	export.DefaultStackSize = spec.DefaultStackSize
 	export.WasmProfile = wasmProfile
 	export.WasmProvider = wasmProvider
 	export.ExtraFiles = slices.Clone(spec.ExtraFiles)
@@ -197,11 +198,26 @@ func useTarget(
 	case "avr":
 		ccflags = append(ccflags, "-mdouble=64")
 	case "riscv32":
-		if llvmTarget == "riscv32-esp-elf" {
-			ccflags = append(ccflags, "-march=rv32imc")
-		} else {
-			ccflags = append(ccflags, "-march=rv32imac")
+		// ESP series (riscv32-esp-elf) defaults to RV32IMC (no A/D/F
+		// extensions); other RISC-V32 targets default to RV32IMAC (with A
+		// extension). A target whose cflags carry an explicit -march= (e.g.
+		// a hard-float rv32imafc variant) overrides the default: target
+		// inheritance appends child cflags after the parent's, so the last
+		// -march= is the effective one.
+		march := ""
+		for _, flag := range cflags {
+			if strings.HasPrefix(flag, "-march=") {
+				march = strings.TrimPrefix(flag, "-march=")
+			}
 		}
+		if march == "" {
+			if llvmTarget == "riscv32-esp-elf" {
+				march = "rv32imc"
+			} else {
+				march = "rv32imac"
+			}
+		}
+		ccflags = append(ccflags, "-march="+march)
 		ccflags = append(ccflags, "-fforce-enable-int128")
 	case "riscv64":
 		ccflags = append(ccflags, "-march=rv64gc")
@@ -295,7 +311,16 @@ func useTarget(
 		var compileConfig compile.CompileConfig
 
 		rtKey := compiledLibraryCacheKey(compiledLibraryKey, libcIncludeDir)
-		outputDir, compileConfig, err = getRTCompileConfigByName(baseDir, spec.RTLib, llvmTarget, rtKey)
+		// The archive identity must also cover the contents of repo-vendored
+		// rtlib sources (unlike the version-pinned downloads, those can change
+		// between builds): the compile step only stats the archive.
+		rtHashes, hashErr := rtlibVendoredHashes(baseDir, spec.RTLib, llvmTarget, llgoRoot)
+		if hashErr != nil {
+			err = hashErr
+			return
+		}
+		rtKey = compiledLibraryCacheKey(rtKey, rtHashes)
+		outputDir, compileConfig, err = getRTCompileConfigByName(baseDir, spec.RTLib, llvmTarget, rtKey, llgoRoot)
 		if err != nil {
 			return
 		}

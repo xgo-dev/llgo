@@ -208,22 +208,23 @@ func TestGetRTCompileConfigByName(t *testing.T) {
 	needSkipDownload = true
 	t.Cleanup(func() { needSkipDownload = prevSkip })
 
+	llgoRoot := filepath.FromSlash("/test/llgo")
 	t.Run("EmptyName", func(t *testing.T) {
-		_, _, err := getRTCompileConfigByName(baseDir, "", target, testCompilerKey)
+		_, _, err := getRTCompileConfigByName(baseDir, "", target, testCompilerKey, llgoRoot)
 		if err == nil || err.Error() != "rt name cannot be empty" {
 			t.Errorf("Expected empty name error, got: %v", err)
 		}
 	})
 
 	t.Run("UnsupportedRT", func(t *testing.T) {
-		_, _, err := getRTCompileConfigByName(baseDir, "invalid", target, testCompilerKey)
+		_, _, err := getRTCompileConfigByName(baseDir, "invalid", target, testCompilerKey, llgoRoot)
 		if err == nil || err.Error() != "unsupported rt: invalid" {
 			t.Errorf("Expected unsupported rt error, got: %v", err)
 		}
 	})
 
 	t.Run("CompilerRT", func(t *testing.T) {
-		outputDir, cfg, err := getRTCompileConfigByName(baseDir, "compiler-rt", target, testCompilerKey)
+		outputDir, cfg, err := getRTCompileConfigByName(baseDir, "compiler-rt", target, testCompilerKey, llgoRoot)
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}
@@ -243,7 +244,7 @@ func TestGetRTCompileConfigByName(t *testing.T) {
 			t.Errorf("Expected files [%s], got: %v", expectedFile, group.Files)
 		}
 
-		thumbDir, thumb, err := getRTCompileConfigByName(baseDir, "compiler-rt", "thumbv7m-unknown-unknown-eabi", testCompilerKey)
+		thumbDir, thumb, err := getRTCompileConfigByName(baseDir, "compiler-rt", "thumbv7m-unknown-unknown-eabi", testCompilerKey, llgoRoot)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -255,6 +256,45 @@ func TestGetRTCompileConfigByName(t *testing.T) {
 			t.Fatalf("Thumb compiler-rt needs %s, got %v", thumbFile, thumb.Groups)
 		}
 	})
+}
+
+func TestRTCompileConfigCacheKeyTracksVendoredSource(t *testing.T) {
+	root := t.TempDir()
+	baseDir := t.TempDir()
+	rel := filepath.FromSlash(rtlib.EspAtomicRiscv32RelPath)
+	file := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("/* first */\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := rtlibVendoredHashes(baseDir, "compiler-rt", "riscv32-esp-elf", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 1 {
+		t.Fatalf("vendored hashes = %v, want one digest for the vendored atomic source", first)
+	}
+	if err := os.WriteFile(file, []byte("/* changed */\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second, err := rtlibVendoredHashes(baseDir, "compiler-rt", "riscv32-esp-elf", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compiledLibraryCacheKey(testCompilerKey, first) == compiledLibraryCacheKey(testCompilerKey, second) {
+		t.Fatal("rtlib cache key ignores vendored source content changes")
+	}
+
+	arm, err := rtlibVendoredHashes(baseDir, "compiler-rt", "thumbv7m-unknown-unknown-eabi", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(arm) != 0 {
+		t.Errorf("arm target vendored hashes = %v, want none", arm)
+	}
 }
 
 func TestCompilerRTCompileConfigPaths(t *testing.T) {
@@ -296,9 +336,10 @@ func TestCompilerRTCompileConfigPaths(t *testing.T) {
 		},
 	}
 
+	root := repoRootDir(t)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := rtlib.GetCompilerRTCompileConfig(tt.baseDir, tt.target)
+			cfg := rtlib.GetCompilerRTCompileConfig(tt.baseDir, tt.target, root)
 			if len(cfg.Groups) == 0 {
 				t.Fatal("CompileConfig has no groups")
 			}
@@ -306,6 +347,15 @@ func TestCompilerRTCompileConfigPaths(t *testing.T) {
 			group := cfg.Groups[0]
 			found := false
 			for _, file := range group.Files {
+				// LLGo-vendored platform files (the riscv32 atomic fallback)
+				// ship from the llgo root rather than the downloaded
+				// compiler-rt tree; they must exist on disk.
+				if strings.HasPrefix(file, root) {
+					if _, err := os.Stat(file); err != nil {
+						t.Errorf("vendored file %q does not exist: %v", file, err)
+					}
+					continue
+				}
 				if !strings.HasPrefix(file, tt.baseDir) {
 					t.Errorf("File path %q should start with baseDir %q", file, tt.baseDir)
 				}

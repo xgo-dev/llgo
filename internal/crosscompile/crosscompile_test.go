@@ -139,6 +139,7 @@ func targetConfiguration(t *testing.T, name string, level OptLevel, mode LTOMode
 	t.Helper()
 	fakeRoot := safeTempDir(t)
 	writeFakeESPClangFixture(t, fakeRoot)
+	writeVendoredRTFixture(t, fakeRoot)
 	cfg := EnvConfig{
 		CacheDir:   t.TempDir(),
 		LLGORoot:   fakeRoot,
@@ -257,6 +258,45 @@ func TestUseTarget(t *testing.T) {
 				t.Errorf("Expected %s in CCFLAGS, got %v", tc.expectMarch, export.CCFLAGS)
 			}
 		})
+	}
+}
+
+func TestUseTargetRISCV32HardFloatFlags(t *testing.T) {
+	fakeRoot := safeTempDir(t)
+	writeFakeESPClangFixture(t, fakeRoot)
+	cfg := EnvConfig{CacheDir: t.TempDir(), LLGORoot: fakeRoot}
+	spec := &target.Spec{
+		Name:             "rv32-hardfloat",
+		Triple:           "riscv32-esp-elf",
+		CPU:              "generic-rv32",
+		TargetABI:        "ilp32f",
+		CFlags:           []string{"-march=rv32imafc"},
+		DefaultStackSize: 4096,
+	}
+	export, err := useTarget(cfg, spec.Name, spec, OptOz, LTOOff, func(compile.CompileConfig, string, compile.CompileOptions) ([]string, error) {
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(export.CCFLAGS, "-march=rv32imafc") || slices.Contains(export.CCFLAGS, "-march=rv32imc") {
+		t.Errorf("CCFLAGS = %v, want the target's -march=rv32imafc in place of the ESP default", export.CCFLAGS)
+	}
+	if !slices.Contains(export.CCFLAGS, "-mabi=ilp32f") {
+		t.Errorf("CCFLAGS = %v, want -mabi=ilp32f", export.CCFLAGS)
+	}
+	if export.DefaultStackSize != 4096 {
+		t.Errorf("DefaultStackSize = %d, want 4096", export.DefaultStackSize)
+	}
+}
+
+func TestUseTargetExportsDefaultStackSize(t *testing.T) {
+	export, err := targetConfiguration(t, "esp32c3-basic", OptOz, LTOOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if export.DefaultStackSize != 2048 {
+		t.Errorf("DefaultStackSize = %d, want the target's 2048", export.DefaultStackSize)
 	}
 }
 

@@ -45,8 +45,11 @@ type Export struct {
 	ExtraFiles     []string // Extra files to compile and link (e.g., .s, .c files)
 	ClangRoot      string   // Root directory of custom/ESP clang installation
 	ClangBinPath   string   // Path to clang binary directory
-	SDKPath        string   // Resolved macOS SDK, Linux sysroot, or WASI sysroot path
-	Sysroot        string   // Resolved Linux/WASI sysroot path when set
+	// DefaultStackSize is the target's default-stack-size, used by baremetal
+	// schedulers as the goroutine stack default.
+	DefaultStackSize int64
+	SDKPath          string // Resolved macOS SDK, Linux sysroot, or WASI sysroot path
+	Sysroot          string // Resolved Linux/WASI sysroot path when set
 
 	LLVMTarget   string   // LLVM Target triple
 	TargetABI    string   // RISC-V Target ABI (e.g., "lp64", "lp64d")

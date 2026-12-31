@@ -103,27 +103,67 @@ func getLibcCompileConfigByName(baseDir, libcName, targetTriple, mcpu, compiledL
 		return
 	}
 
+	if config.Name == "newlib-esp32" {
+		// Rewrite the RISC-V setjmp.S F-register displacements to literal
+		// offsets so hard-float targets assemble with LLVM's integrated
+		// assembler (see newlibsetjmp.go). Soft-float targets preprocess the
+		// block out, so the rewrite is inert for them.
+		if err = patchNewlibRVSetjmp(sourceDir); err != nil {
+			return
+		}
+	}
+
 	return outputDir, compileConfig, nil
+}
+
+// rtCompileConfigByName builds the rtlib compile configuration by name.
+// Pure path construction: it never downloads or compiles.
+func rtCompileConfigByName(baseDir, rtName, targetTriple, llgoRoot string) (config compile.LibConfig, compileConfig compile.CompileConfig, err error) {
+	switch rtName {
+	case "compiler-rt":
+		config = rtlib.GetCompilerRTConfig()
+		compileConfig = rtlib.GetCompilerRTCompileConfig(filepath.Join(baseDir, config.String()), targetTriple, llgoRoot)
+	default:
+		err = fmt.Errorf("unsupported rt: %s", rtName)
+	}
+	return
+}
+
+// rtlibVendoredHashes returns content digests of the rtlib sources that ship
+// in the llgo root rather than the version-pinned download. The compile step
+// only stats the output archive, so editing a repo-vendored source would
+// otherwise keep serving a stale archive.
+func rtlibVendoredHashes(baseDir, rtName, targetTriple, llgoRoot string) ([]string, error) {
+	_, compileConfig, err := rtCompileConfigByName(baseDir, rtName, targetTriple, llgoRoot)
+	if err != nil {
+		return nil, err
+	}
+	var hashes []string
+	for _, group := range compileConfig.Groups {
+		for _, file := range group.Files {
+			if llgoRoot == "" || !strings.HasPrefix(file, llgoRoot) {
+				continue // downloaded sources are pinned by the version tag
+			}
+			content, err := os.ReadFile(file)
+			if err != nil {
+				return nil, err
+			}
+			sum := sha256.Sum256(content)
+			hashes = append(hashes, fmt.Sprintf("content:%x", sum))
+		}
+	}
+	return hashes, nil
 }
 
 // getRTCompileConfigByName retrieves runtime library compilation configuration by name.
 // Returns the compiled library output dir, compilation config, and any error.
-func getRTCompileConfigByName(baseDir, rtName, targetTriple, compiledLibraryKey string) (outputDir string, cfg compile.CompileConfig, err error) {
+func getRTCompileConfigByName(baseDir, rtName, targetTriple, compiledLibraryKey, llgoRoot string) (outputDir string, cfg compile.CompileConfig, err error) {
 	if rtName == "" {
 		err = fmt.Errorf("rt name cannot be empty")
 		return
 	}
-	var sourceDir string
-	var config compile.LibConfig
-	var compileConfig compile.CompileConfig
-
-	switch rtName {
-	case "compiler-rt":
-		config = rtlib.GetCompilerRTConfig()
-		sourceDir = filepath.Join(baseDir, config.String())
-		compileConfig = rtlib.GetCompilerRTCompileConfig(sourceDir, targetTriple)
-	default:
-		err = fmt.Errorf("unsupported rt: %s", rtName)
+	config, compileConfig, err := rtCompileConfigByName(baseDir, rtName, targetTriple, llgoRoot)
+	if err != nil {
 		return
 	}
 	outputDir = compiledLibraryDir(baseDir, config, compiledLibraryKey, compileConfig)
@@ -131,6 +171,7 @@ func getRTCompileConfigByName(baseDir, rtName, targetTriple, compiledLibraryKey 
 		return outputDir, compileConfig, nil
 	}
 
+	sourceDir := filepath.Join(baseDir, config.String())
 	if err = checkDownloadAndExtractLib(config.Url, sourceDir, config.ResourceSubDir); err != nil {
 		return
 	}
