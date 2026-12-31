@@ -4369,7 +4369,7 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 		Wasm:       ctx.buildConf.Goarch == "wasm",
 	})
 	applySizeOptimizationAttributes(ret.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
-	applyESP32S3DromDataSections(ctx, ret.Module())
+	applyESPDromDataSections(ctx, ret.Module())
 	applyXtensaTargetFeatures(ctx, ret.Module())
 	printCmds := ctx.shouldPrintCommands(verbose)
 	if ctx.mode != ModeGen {
@@ -4511,7 +4511,7 @@ func printCompletedPackage(conf *Config, pkg *aPackage) {
 func exportObject(ctx *context, pkgPath string, exportFile string, pkg llssa.Package) (string, error) {
 	prepareWasmGCGlobals(pkg.Module(), pkg.Prog.GCRootsEnabled(), pkgPath+"/"+filepath.Base(exportFile), ctx.buildConf.goGlobalDCEEnabled())
 	applySizeOptimizationAttributes(pkg.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
-	applyESP32S3DromDataSections(ctx, pkg.Module())
+	applyESPDromDataSections(ctx, pkg.Module())
 	applyXtensaTargetFeatures(ctx, pkg.Module())
 	applyWASIFeatures(ctx, pkg.Module())
 	applyEmscriptenEHFeature(ctx, pkg.Module())

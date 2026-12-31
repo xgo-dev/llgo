@@ -30,6 +30,9 @@ SECTIONS
   .rodata 0x3C000000 + 0x20 :
   {
     KEEP(*(.appdesc))
+    /* Read-only Go tables the build moved out of SRAM .data (allow-list in
+       internal/build/espdrom.go); they are read straight from flash. */
+    *(.dromdata .dromdata.*)
     *(.rodata .rodata.* .gnu.linkonce.r.*)
     *(.rodata_wlog*)
     *(.srodata .srodata.*)

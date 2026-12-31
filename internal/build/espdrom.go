@@ -2,25 +2,26 @@ package build
 
 import (
 	"slices"
+	"strings"
 
 	gllvm "github.com/xgo-dev/llvm"
 )
 
-// esp32s3DromDataSection is the input section assigned to the Go tables in
-// esp32s3DromDataSymbols. The ESP32-S3 linker script places it in .rodata,
-// which lives in the DROM (flash XIP) window: the read-only data is fetched
-// from flash through the cache instead of occupying SRAM. A stray write
-// faults instead of silently modifying a table, which is why the list is an
-// explicit allow-list of tables that are never written after init.
-const esp32s3DromDataSection = ".dromdata"
+// espDromDataSection is the input section assigned to the Go tables in
+// espDromDataSymbols. The ESP32-S3 and ESP32-C3 flash linker scripts place it
+// in .rodata, which lives in the DROM (flash XIP) window: the read-only data
+// is fetched from flash through the cache instead of occupying SRAM. A stray
+// write faults instead of silently modifying a table, which is why the list
+// is an explicit allow-list of tables that are never written after init.
+const espDromDataSection = ".dromdata"
 
-// esp32s3DromDataSymbols are stdlib lookup tables (crypto precomputation,
+// espDromDataSymbols are stdlib lookup tables (crypto precomputation,
 // Unicode/IDNA tables, strconv digit tables) that cost ~250 KiB of SRAM on
 // the ESP32-S3 net/http image. All of them are package-level arrays with a
 // compile-time initializer that no code assigns to; the names are the
 // generated global symbol names (llgo emits the backing array of a Go table
 // as "<pkg>.<name>" or "<pkg>.<name>$data").
-var esp32s3DromDataSymbols = map[string]struct{}{
+var espDromDataSymbols = map[string]struct{}{
 	// crypto/internal/fips140/nistec: P-256 basepoint precomputation.
 	"crypto/internal/fips140/nistec.p256PrecomputedEmbed": {},
 	// crypto/internal/fips140/aes: T-tables.
@@ -84,29 +85,101 @@ var esp32s3DromDataSymbols = map[string]struct{}{
 	"compress/flate.offsetCodes14": {},
 	// vendor/golang.org/x/net/http2/hpack: Huffman code lengths.
 	"vendor/golang.org/x/net/http2/hpack.huffmanCodes": {},
+	// Remaining small read-only lookup tables of the stdlib net/http
+	// closure (~13.6 KiB of SRAM on the ESP32-C3 flash profile, whose GC
+	// heap window is otherwise too small to initialise the packages).
+	"crypto/internal/fips140/aes.sbox0":                                   {},
+	"crypto/internal/fips140/aes.sbox1":                                   {},
+	"crypto/internal/fips140/mlkem.gammas":                                {},
+	"crypto/internal/fips140/mlkem.zetas":                                 {},
+	"crypto/internal/fips140/sha256._K":                                   {},
+	"crypto/internal/fips140/sha512._K":                                   {},
+	"crypto/internal/fips140/sha3.rc":                                     {},
+	"crypto/internal/fips140/ecdh.p521Order$data":                         {},
+	"crypto/internal/fips140/ecdsa.p521Order$data":                        {},
+	"crypto/internal/entropy/v1.0.0._K":                                   {},
+	"crypto/des.sBoxes":                                                   {},
+	"crypto/tls.signaturePadding$data":                                    {},
+	"crypto/tls.cipherSuites$data":                                        {},
+	"math/rand.fn":                                                        {},
+	"math/rand.kn":                                                        {},
+	"math/rand.wn":                                                        {},
+	"math/bits.deBruijn64tab":                                             {},
+	"internal/runtime/sys.deBruijn64tab":                                  {},
+	"github.com/xgo-dev/llgo/runtime/internal/runtime.boundsErrorFmts":    {},
+	"github.com/xgo-dev/llgo/runtime/internal/runtime.boundsNegErrorFmts": {},
+	"github.com/xgo-dev/llgo/runtime/abi.kindNames$data":                  {},
+	"internal/abi.kindNames$data":                                         {},
+	"reflect.kindNames$data":                                              {},
+	"internal/godebugs.All$data":                                          {},
+	"bytes.asciiSpace":                                                    {},
+	"strings.asciiSpace":                                                  {},
+	"unicode.asciiFold":                                                   {},
+	"unicode.properties":                                                  {},
+	"unicode/utf8.first":                                                  {},
+	"net/url.table":                                                       {},
+	"net/http/internal/http2.frameNames":                                  {},
+	"vendor/golang.org/x/net/http/httpguts.isTokenTable":                  {},
+	"vendor/golang.org/x/net/http/httpguts.validHostByte":                 {},
+	"vendor/golang.org/x/net/http2/hpack.huffmanCodeLen":                  {},
+	"vendor/golang.org/x/text/unicode/bidi.controlByteToClass":            {},
+	"vendor/golang.org/x/text/unicode/norm.nfcSparseOffset$data":          {},
+	"vendor/golang.org/x/text/unicode/norm.nfkcSparseOffset$data":         {},
+	"compress/flate.lengthCodes1":                                         {},
+	"compress/flate.codeOrder":                                            {},
+	"strconv.isNotPrint16$data":                                           {},
+	"strconv.isNotPrint32$data":                                           {},
+	"internal/strconv.uint64pow10":                                        {},
+	"internal/strconv.float64pow10$data":                                  {},
+	"time.longMonthNames$data":                                            {},
+	"time.shortMonthNames$data":                                           {},
+	"syscall.errors":                                                      {},
+	"syscall.signals":                                                     {},
 }
 
-// esp32s3FlashDataTarget reports whether the build targets the ESP32-S3 flash
-// profile, whose linker script routes esp32s3DromDataSection to the DROM.
-func esp32s3FlashDataTarget(ctx *context) bool {
-	return ctx.crossCompile.LLVMTarget == "xtensa" &&
-		slices.Contains(ctx.crossCompile.BuildTags, "esp32s3")
+// espDromDataSafeName reports whether a global may live in the flash DROM:
+// an exact allow-list entry, or a compiler-generated composite-literal
+// backing array of the unicode package ("unicode._X$data",
+// "unicode._X$data$value$N"). The unicode tables are ~38 KiB of static
+// read-only data; they are never assigned after package init. The unicode
+// map variables (Categories/Scripts/Properties) have no "$data" suffix and
+// stay in SRAM, as do the small pointer variables that init fills in.
+func espDromDataSafeName(name string) bool {
+	if _, ok := espDromDataSymbols[name]; ok {
+		return true
+	}
+	return strings.HasPrefix(name, "unicode.") && strings.Contains(name, "$data")
 }
 
-// applyESP32S3DromDataSections moves the allow-listed read-only Go tables of
-// mod into esp32s3DromDataSection so the ESP32-S3 linker script can place
-// them in the flash DROM window instead of SRAM .data. Only the exact
-// allow-listed global names are touched.
-func applyESP32S3DromDataSections(ctx *context, mod gllvm.Module) {
-	if !esp32s3FlashDataTarget(ctx) {
+// espDromDataTarget reports whether the selected profile's linker script
+// routes espDromDataSection into a flash DROM (XIP) window: the ESP32-S3
+// flash profile and the ESP32-C3 flash (XIP) profile. The SRAM-only C3 and
+// S31 profiles have no DROM window, so their .rodata stays in SRAM.
+func espDromDataTarget(ctx *context) bool {
+	tags := ctx.crossCompile.BuildTags
+	switch ctx.crossCompile.LLVMTarget {
+	case "xtensa":
+		return slices.Contains(tags, "esp32s3")
+	case "riscv32-esp-elf":
+		return slices.Contains(tags, "esp32c3flash")
+	}
+	return false
+}
+
+// applyESPDromDataSections moves the allow-listed read-only Go tables of mod
+// into espDromDataSection so the target linker script can place them in the
+// flash DROM window instead of SRAM .data. Only the exact allow-listed global
+// names are touched.
+func applyESPDromDataSections(ctx *context, mod gllvm.Module) {
+	if !espDromDataTarget(ctx) {
 		return
 	}
 	for g := mod.FirstGlobal(); !g.IsNil(); g = gllvm.NextGlobal(g) {
 		if g.IsDeclaration() {
 			continue
 		}
-		if _, ok := esp32s3DromDataSymbols[g.Name()]; ok {
-			g.SetSection(esp32s3DromDataSection)
+		if espDromDataSafeName(g.Name()) {
+			g.SetSection(espDromDataSection)
 		}
 	}
 }
