@@ -232,8 +232,26 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 
 	args := make([]string, 0, 16+len(cfg.Inputs)+len(cfg.Libs))
 	if useClang {
-		if triple := effectiveTriple(cfg.Target); triple != "" {
+		triple := effectiveTriple(cfg.Target)
+		if isXtensaSpec(cfg.Target) && strings.EqualFold(strings.TrimSpace(triple), "xtensa") {
+			// esp-clang's driver only accepts a full Xtensa triple for the
+			// link step; the LLVM backend still uses EffectiveTriple()'s
+			// "xtensa" value in the object/module target machine.
+			triple = "xtensa-esp-elf"
+		}
+		if triple != "" {
 			args = append(args, "--target="+triple)
+		}
+		if isXtensaSpec(cfg.Target) {
+			if cpu := strings.TrimSpace(cfg.Target.CPU); cpu != "" {
+				args = append(args, "-mcpu="+cpu)
+			}
+			if features := strings.TrimSpace(cfg.Target.Features); features != "" {
+				// -mattr is an LLVM backend option; the clang driver accepts it
+				// through -mllvm for LTO links and warns it is unused on plain
+				// link-only invocations, so silence that expected warning.
+				args = append(args, "-mllvm", "-mattr="+features, "-Wno-unused-command-line-argument")
+			}
 		}
 	}
 	args = append(args, "-o")
@@ -274,6 +292,15 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
+func isXtensaSpec(spec *target.Spec) bool {
+	if spec == nil {
+		return false
+	}
+	return spec.Caps().Has(target.CapXtensa) ||
+		strings.EqualFold(spec.GOARCH, "xtensa") ||
+		strings.HasPrefix(strings.ToLower(spec.Triple), "xtensa")
+}
+
 func resolveEmbeddedTool(cfg Config, tools toolchain.NativeToolchain) (string, bool) {
 	if extLD := strings.TrimSpace(cfg.ExtLD); extLD != "" {
 		if isDirectLinkerTool(extLD) {
@@ -281,9 +308,7 @@ func resolveEmbeddedTool(cfg Config, tools toolchain.NativeToolchain) (string, b
 		}
 		return extLD, true
 	}
-	isXtensa := cfg.Target.Caps().Has(target.CapXtensa) ||
-		strings.EqualFold(cfg.Target.GOARCH, "xtensa") ||
-		strings.HasPrefix(strings.ToLower(cfg.Target.Triple), "xtensa")
+	isXtensa := isXtensaSpec(cfg.Target)
 	switch {
 	case isXtensa && tools.EspClang != "":
 		return tools.EspClang, true
