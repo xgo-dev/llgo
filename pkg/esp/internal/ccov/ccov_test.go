@@ -1,0 +1,365 @@
+// Package ccov measures line coverage of the repository's own C sources with
+// clang's source-based coverage (llvm-cov).
+//
+// The Go coverage gate (`go test -cover ./pkg/esp/...`) only counts Go
+// statements. This package is the C counterpart: host harnesses in src/
+// include the C file they measure, stub the hardware side and are built with
+// -fprofile-instr-generate -fcoverage-mapping; llvm-cov then reports line
+// coverage of each measured file.
+//
+// A harness only measures the host-compilable slice of its target: an
+// `#if defined(__riscv)` branch that the host preprocessor removes has no
+// line entries in the coverage map. Owned C files without a host-compilable
+// path (register drivers against fixed SoC addresses, startup and board glue)
+// are listed in cExcluded with the reason; TestCScope requires every owned C
+// file to be either a harness target or documented there, so a new C file
+// cannot silently skip the gate.
+//
+// Set ESP_SKIP_C_COV=1 to skip the harnesses (the check script runs the
+// package test sweeps that way and runs the C gate once explicitly).
+// Set ESP_REQUIRE_C_COV=1 to fail instead of skip when no clang/llvm-cov
+// toolchain is found.
+package ccov
+
+import (
+	"encoding/json"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// cHarness describes one host C coverage harness in src/<name>.c.
+type cHarness struct {
+	name    string   // harness source is src/<name>.c
+	min     float64  // minimum line coverage for every target
+	targets []string // repo-relative paths of the C files the harness exercises
+	flags   []string // extra clang flags for this harness
+}
+
+// cExcluded lists owned C files that are intentionally outside the host
+// coverage gate, with the reason.
+type cExclusion struct {
+	path   string
+	reason string
+}
+
+var cHarnesses = []cHarness{
+	{
+		// Host build of mmio.c: the four volatile 32-bit accessors and the
+		// weak-clock fallback of llgo_mmio_cycles (the Xtensa/RISC-V CSR
+		// branches are preprocessed out on the host).
+		name:    "mmio_test",
+		min:     90,
+		targets: []string{"pkg/esp/internal/mmio/mmio.c"},
+		// HAVE_CYCLE installs a strong llgoRiscv32Cycle so the host build of
+		// llgo_mmio_cycles links: an undefined weak function declaration is
+		// a hard link error on Mach-O, unlike ELF.
+		flags: []string{"-DHAVE_CYCLE"},
+	},
+	{
+		// The emulator console hook is plain C: argument guards plus the
+		// forward to newlib's _write (the harness supplies _write).
+		name:    "esp32c3_emu_test",
+		min:     90,
+		targets: []string{"targets/device/esp/esp32c3-emu.c"},
+	},
+}
+
+var cExcluded = []cExclusion{
+	{
+		path:   "pkg/esp/chipinfo/chipinfo_esp32c3.c",
+		reason: "bare-metal SPI flash RDID sequence on fixed SoC MMIO addresses, RISC-V CSR interrupt masking and ROM cache calls; no host path",
+	},
+	{
+		path:   "pkg/esp/chipinfo/chipinfo_esp32s3.c",
+		reason: "bare-metal SPI flash RDID sequence on fixed SoC MMIO addresses and ROM cache calls; no host path",
+	},
+	{
+		path:   "pkg/esp/chipinfo/chipinfo_esp32s31.c",
+		reason: "bare-metal SPI flash RDID sequence on fixed SoC MMIO addresses and ROM cache calls; no host path",
+	},
+	{
+		path:   "targets/device/esp/esp32c3.c",
+		reason: "board bring-up: startup clock/PLL, USB-Serial/JTAG console, watchdog and trap glue on fixed SoC MMIO addresses",
+	},
+	{
+		path:   "targets/device/esp/esp32c3-flash.c",
+		reason: "flash-boot (XIP) SYSTIMER clock: register polling on fixed SoC MMIO addresses",
+	},
+	{
+		path:   "targets/device/esp/esp32c3-flash-appdesc.c",
+		reason: "const esp_app_desc_t data (no executable code); the linker script places it at image offset 0x20",
+	},
+	{
+		path:   "targets/device/esp/esp32s3.c",
+		reason: "board bring-up: startup, USB-Serial/JTAG console, watchdog and trap glue on fixed SoC MMIO addresses",
+	},
+	{
+		path:   "targets/device/esp/esp32s3-psram.c",
+		reason: "PSRAM bring-up and cache configuration on fixed SoC MMIO addresses",
+	},
+	{
+		path:   "targets/device/esp/esp32s31.c",
+		reason: "board bring-up: startup, USB-Serial/JTAG console, watchdog and trap glue on fixed SoC MMIO addresses",
+	},
+	{
+		path:   "targets/device/esp/esp32s31-f.c",
+		reason: "FPU enable (mstatus.FS) in C constructors: RISC-V CSR access, no host path",
+	},
+	{
+		path:   "targets/device/esp/esp32s31-flash-appdesc.c",
+		reason: "const esp_app_desc_t data (no executable code); the linker script places it at image offset 0x20",
+	},
+	{
+		path:   "targets/device/esp/esp32s31-psram.c",
+		reason: "PSRAM bring-up and cache configuration on fixed SoC MMIO addresses",
+	},
+}
+
+type toolchain struct {
+	clang    string
+	profdata string
+	cov      string
+}
+
+// findToolchain locates a clang and the llvm-profdata/llvm-cov tools matching
+// it. It skips the test when no usable LLVM installation is available.
+func findToolchain(t *testing.T) toolchain {
+	t.Helper()
+	var candidates []string
+	if cc := os.Getenv("CC"); cc != "" {
+		candidates = append(candidates, cc)
+	}
+	for _, name := range []string{"llvm-profdata", "clang"} {
+		if p, err := exec.LookPath(name); err == nil {
+			if name == "clang" {
+				candidates = append(candidates, p)
+			} else {
+				candidates = append(candidates, filepath.Join(filepath.Dir(p), "clang"))
+			}
+		}
+	}
+	candidates = append(candidates, "clang")
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		clang, err := exec.LookPath(c)
+		if err != nil {
+			continue
+		}
+		dir := filepath.Dir(clang)
+		pd := sibling(dir, "llvm-profdata")
+		cv := sibling(dir, "llvm-cov")
+		if pd != "" && cv != "" {
+			return toolchain{clang: clang, profdata: pd, cov: cv}
+		}
+	}
+	if os.Getenv("ESP_REQUIRE_C_COV") == "1" {
+		t.Fatal("clang/llvm-profdata/llvm-cov not found; ESP_REQUIRE_C_COV=1 requires the C coverage harness")
+	}
+	t.Skip("clang/llvm-profdata/llvm-cov not found; skipping C coverage harness")
+	return toolchain{}
+}
+
+func sibling(dir, name string) string {
+	p := filepath.Join(dir, name)
+	if _, err := os.Stat(p); err == nil {
+		return p
+	}
+	return ""
+}
+
+type covSummary struct {
+	Data []struct {
+		Files []struct {
+			Filename string `json:"filename"`
+			Summary  struct {
+				Lines struct {
+					Count   int64   `json:"count"`
+					Covered int64   `json:"covered"`
+					Percent float64 `json:"percent"`
+				} `json:"lines"`
+			} `json:"summary"`
+		} `json:"files"`
+	} `json:"data"`
+}
+
+type covResult struct {
+	covered int64
+	count   int64
+	percent float64
+}
+
+// runCovHarness compiles src/<name>.c with coverage instrumentation, runs it,
+// and returns line coverage keyed by the repo-relative target path.
+func runCovHarness(t *testing.T, tc toolchain, h cHarness) map[string]covResult {
+	t.Helper()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, h.name)
+	src := filepath.Join("src", h.name+".c")
+	args := []string{"-O0", "-g", "-fprofile-instr-generate", "-fcoverage-mapping",
+		"-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
+		"-Wno-unused-parameter", "-Wno-deprecated-declarations"}
+	args = append(args, h.flags...)
+	args = append(args, src, "-o", bin)
+	if out, err := exec.Command(tc.clang, args...).CombinedOutput(); err != nil {
+		t.Fatalf("compile %s: %v\n%s", src, err, out)
+	}
+	profraw := filepath.Join(dir, h.name+".profraw")
+	cmd := exec.Command(bin)
+	cmd.Env = append(os.Environ(), "LLVM_PROFILE_FILE="+profraw)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("run %s: %v\n%s", h.name, err, out)
+	}
+	profdata := filepath.Join(dir, h.name+".profdata")
+	if out, err := exec.Command(tc.profdata, "merge", "-sparse", profraw, "-o", profdata).CombinedOutput(); err != nil {
+		t.Fatalf("llvm-profdata merge: %v\n%s", err, out)
+	}
+	out, err := exec.Command(tc.cov, "export", bin, "-instr-profile="+profdata).Output()
+	if err != nil {
+		t.Fatalf("llvm-cov export: %v", err)
+	}
+	var rep covSummary
+	if err := json.Unmarshal(out, &rep); err != nil {
+		t.Fatalf("parse llvm-cov export: %v", err)
+	}
+	res := map[string]covResult{}
+	for _, d := range rep.Data {
+		for _, f := range d.Files {
+			name := filepath.ToSlash(filepath.Clean(f.Filename))
+			for _, target := range h.targets {
+				if name == target || strings.HasSuffix(name, "/"+target) {
+					res[target] = covResult{
+						covered: f.Summary.Lines.Covered,
+						count:   f.Summary.Lines.Count,
+						percent: f.Summary.Lines.Percent,
+					}
+				}
+			}
+		}
+	}
+	return res
+}
+
+// skipC reports whether the coverage harnesses are skipped in this run.
+func skipC(t *testing.T) bool {
+	if os.Getenv("ESP_SKIP_C_COV") == "1" {
+		t.Skip("ESP_SKIP_C_COV=1: the check script runs the C coverage step explicitly")
+		return true
+	}
+	return false
+}
+
+// TestCCoverage runs every host C harness and gates each target file on line
+// coverage.
+func TestCCoverage(t *testing.T) {
+	if skipC(t) {
+		return
+	}
+	tc := findToolchain(t)
+	for _, h := range cHarnesses {
+		h := h
+		t.Run(h.name, func(t *testing.T) {
+			res := runCovHarness(t, tc, h)
+			for _, target := range h.targets {
+				r, ok := res[target]
+				if !ok {
+					t.Errorf("%s: no coverage data for %s", h.name, target)
+					continue
+				}
+				t.Logf("%-46s %4d/%-4d %6.1f%%", target, r.covered, r.count, r.percent)
+				if r.percent < h.min {
+					t.Errorf("%s: %s line coverage %.1f%% < %.0f%%", h.name, target, r.percent, h.min)
+				}
+			}
+		})
+	}
+}
+
+// ownedCFiles enumerates the C sources that belong to this repository's own
+// ESP support: everything under pkg/esp (except the harness sources in
+// ccov/src) and the device target C files.
+func ownedCFiles(t *testing.T) []string {
+	t.Helper()
+	root := filepath.Join("..", "..", "..", "..")
+	var files []string
+	collect := func(dir string) {
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".c") {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if strings.Contains(rel, "/ccov/src/") {
+				return nil
+			}
+			files = append(files, rel)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", dir, err)
+		}
+	}
+	collect(filepath.Join(root, "pkg", "esp"))
+	collect(filepath.Join(root, "targets", "device", "esp"))
+	sort.Strings(files)
+	return files
+}
+
+// TestCScope enforces the coverage scope contract: every owned C file is
+// either a target of a host harness or listed in cExcluded with a reason.
+func TestCScope(t *testing.T) {
+	tested := map[string]string{}
+	for _, h := range cHarnesses {
+		for _, target := range h.targets {
+			if prev, ok := tested[target]; ok {
+				t.Errorf("%s is targeted by both %s and %s", target, prev, h.name)
+			}
+			tested[target] = h.name
+			if _, err := os.Stat(filepath.Join("..", "..", "..", "..", target)); err != nil {
+				t.Errorf("%s: target %s does not exist: %v", h.name, target, err)
+			}
+		}
+	}
+	excluded := map[string]string{}
+	for _, ex := range cExcluded {
+		if ex.reason == "" {
+			t.Errorf("exclusion %s has no reason", ex.path)
+		}
+		if _, err := os.Stat(filepath.Join("..", "..", "..", "..", ex.path)); err != nil {
+			t.Errorf("exclusion %s does not exist: %v", ex.path, err)
+		}
+		if prev, ok := excluded[ex.path]; ok {
+			t.Errorf("exclusion %s is duplicated (reasons %q and %q)", ex.path, prev, ex.reason)
+		}
+		if h, ok := tested[ex.path]; ok {
+			t.Errorf("%s is both a target of %s and excluded", ex.path, h)
+		}
+		excluded[ex.path] = ex.reason
+	}
+	var missing []string
+	for _, f := range ownedCFiles(t) {
+		if _, ok := tested[f]; ok {
+			continue
+		}
+		if _, ok := excluded[f]; ok {
+			continue
+		}
+		missing = append(missing, f)
+	}
+	if len(missing) > 0 {
+		t.Errorf("%d owned C file(s) are neither host-tested nor documented as excluded:\n  %s",
+			len(missing), strings.Join(missing, "\n  "))
+	}
+}
