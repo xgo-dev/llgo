@@ -36,6 +36,15 @@ func heapLine(tag string) {
 		"arenaFree", int(wifi.HeapFree()), "arenaMin", int(wifi.HeapMin()))
 }
 
+// closeIdleConns drops the keep-alive connection the previous gate left in
+// the client transport. On the C3 the transport's idle connection holds two
+// 4 KiB bufio buffers, and the heap cannot hold two gates' worth at once.
+func closeIdleConns() {
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
 func main() {
 	defer wifi.Finish()
 	println("esp-http-c3: stdlib net/http (client + server)")
@@ -159,6 +168,7 @@ func main() {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	closeIdleConns()
 	println("HTTP loopback:", resp.Status, len(body), string(body))
 	heapLine("loopback")
 
@@ -171,6 +181,8 @@ func main() {
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	println("HTTP LAN IP:", resp.Status, len(body))
+	heapLine("lan")
+	closeIdleConns()
 
 	// Client gate 3: plain HTTP to the internet.
 	resp, err = http.Get("http://example.com/")
