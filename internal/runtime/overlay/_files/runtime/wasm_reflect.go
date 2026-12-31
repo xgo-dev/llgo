@@ -5,8 +5,9 @@ package runtime
 import "unsafe"
 
 // WebAssembly runtime bridge for unmodified GOROOT reflect.MakeFunc,
-// reflect.makeMethodValue, dynamic interface methods, and runtime.reflectcall
-// using compile-time normalized Wasm signature adapters (rtWasmSigTable).
+// reflect.makeMethodValue, and dynamic interface methods using compile-time
+// normalized Wasm signature adapters (rtWasmSigTable). runtime.reflectcall
+// lives in wasm_reflect_call.go.
 
 // rtWasmSigEntry matches the 48-byte table record emitted by
 // internal/lower/wasm_makefunc.go BuildWasmMakeFuncCGU.
@@ -118,6 +119,7 @@ func rtWasmRegisterFuncLayout(frameType *rtABIType, ftyp *rtABIFuncType, rcvr *r
 	rtWasmLayoutLock.unlock()
 }
 
+//go:nosplit
 func rtWasmLookupFuncLayout(frameType *rtABIType) (*rtABIFuncType, bool, bool) {
 	if frameType == nil {
 		return nil, false, false
@@ -152,14 +154,17 @@ func rtWasmSigTablePtr() unsafe.Pointer { return nil }
 func rtWasmSigTableLen() uint32 { return 0 }
 
 //go:nosplit
-func rtWasmSigHash(sig []byte) uint64 {
+func rtWasmSigHash(sig *rtWasmSigBuf) uint64 {
 	const (
 		offset64 uint64 = 14695981039346656037
 		prime64  uint64 = 1099511628211
 	)
 	h := offset64
-	for i := 0; i < len(sig); i++ {
-		h ^= uint64(sig[i])
+	if sig == nil {
+		return h
+	}
+	for i := 0; i < sig.n; i++ {
+		h ^= uint64(sig.data[i])
 		h *= prime64
 	}
 	return h
@@ -171,15 +176,19 @@ func rtWasmEntryAt(base unsafe.Pointer, idx int) *rtWasmSigEntry {
 }
 
 //go:nosplit
-func rtWasmEntrySigCmp(e *rtWasmSigEntry, sig []byte) int {
+func rtWasmEntrySigCmp(e *rtWasmSigEntry, sig *rtWasmSigBuf) int {
 	el := int(e.sigLen)
+	sl := 0
+	if sig != nil {
+		sl = sig.n
+	}
 	n := el
-	if len(sig) < n {
-		n = len(sig)
+	if sl < n {
+		n = sl
 	}
 	for i := 0; i < n; i++ {
 		a := *(*byte)(unsafe.Add(unsafe.Pointer(e.sigPtr), uintptr(i)))
-		b := sig[i]
+		b := sig.data[i]
 		if a < b {
 			return -1
 		}
@@ -187,20 +196,20 @@ func rtWasmEntrySigCmp(e *rtWasmSigEntry, sig []byte) int {
 			return 1
 		}
 	}
-	if el < len(sig) {
+	if el < sl {
 		return -1
 	}
-	if el > len(sig) {
+	if el > sl {
 		return 1
 	}
 	return 0
 }
 
 //go:nosplit
-func rtWasmLookupSig(sig []byte) *rtWasmSigEntry {
+func rtWasmLookupSig(sig *rtWasmSigBuf) *rtWasmSigEntry {
 	base := rtWasmSigTablePtr()
 	n := int(rtWasmSigTableLen())
-	if base == nil || n <= 0 {
+	if base == nil || n <= 0 || sig == nil {
 		return nil
 	}
 	h := rtWasmSigHash(sig)
@@ -253,6 +262,8 @@ func rtWasmMatchAdapter(codePtr unsafe.Pointer) (isMF, isMV bool) {
 
 // rtWasmPatchMakeFunc is injected right before return in reflect.MakeFunc on
 // Wasm to replace reflect.makeFuncStub with the exact normalized Wasm adapter.
+//
+//go:nosplit
 func rtWasmPatchMakeFunc(ftyp *rtABIFuncType, impl unsafe.Pointer, callReflectFn unsafe.Pointer) {
 	if callReflectFn != nil {
 		rtWasmCallReflectFn = callReflectFn
@@ -264,15 +275,17 @@ func rtWasmPatchMakeFunc(ftyp *rtABIFuncType, impl unsafe.Pointer, callReflectFn
 	if rtWasmMakeFuncStubP == 0 && ctxt.fn != 0 {
 		rtWasmMakeFuncStubP = ctxt.fn
 	}
-	var sigBuf [96]byte
-	sig, _, _, _ := rtWasmPlanFuncABI(ftyp, false, sigBuf[:0])
-	if ent := rtWasmLookupSig(sig); ent != nil && ent.mfAddr != nil {
+	var sigBuf rtWasmSigBuf
+	rtWasmPlanFuncABI(ftyp, false, &sigBuf)
+	if ent := rtWasmLookupSig(&sigBuf); ent != nil && ent.mfAddr != nil {
 		ctxt.fn = uintptr(ent.mfAddr)
 	}
 }
 
 // rtWasmPatchMethodValue is injected right before return in
 // reflect.makeMethodValue on Wasm to install the exact normalized Wasm adapter.
+//
+//go:nosplit
 func rtWasmPatchMethodValue(ftyp *rtABIFuncType, fv unsafe.Pointer, callMethodFn unsafe.Pointer) {
 	if callMethodFn != nil {
 		rtWasmCallMethodFn = callMethodFn
@@ -284,13 +297,14 @@ func rtWasmPatchMethodValue(ftyp *rtABIFuncType, fv unsafe.Pointer, callMethodFn
 	if rtWasmMethodValPC == 0 && ctxt.fn != 0 {
 		rtWasmMethodValPC = ctxt.fn
 	}
-	var sigBuf [96]byte
-	sig, _, _, _ := rtWasmPlanFuncABI(ftyp, false, sigBuf[:0])
-	if ent := rtWasmLookupSig(sig); ent != nil && ent.mvAddr != nil {
+	var sigBuf rtWasmSigBuf
+	rtWasmPlanFuncABI(ftyp, false, &sigBuf)
+	if ent := rtWasmLookupSig(&sigBuf); ent != nil && ent.mvAddr != nil {
 		ctxt.fn = uintptr(ent.mvAddr)
 	}
 }
 
+//go:nosplit
 func rtWasmMethodValueFuncType(mv *rtWasmMethodValue) *rtABIFuncType {
 	if mv == nil || mv.rcvr.typ == nil || mv.method < 0 {
 		return nil
@@ -301,7 +315,12 @@ func rtWasmMethodValueFuncType(mv *rtWasmMethodValue) *rtABIFuncType {
 		if mv.method >= len(it.methods) {
 			return nil
 		}
-		return (*rtABIFuncType)(rtReflectResolveOff(unsafe.Pointer(rt), it.methods[mv.method].typ))
+		data := unsafe.Pointer(unsafe.SliceData(it.methods))
+		if data == nil {
+			return nil
+		}
+		im := (*rtABIImethod)(unsafe.Add(data, uintptr(mv.method)*unsafe.Sizeof(rtABIImethod{})))
+		return (*rtABIFuncType)(rtReflectResolveOff(unsafe.Pointer(rt), im.typ))
 	}
 	ut := rtTypeUncommon(rt)
 	if ut == nil || mv.method >= int(ut.xcount) {
@@ -311,6 +330,7 @@ func rtWasmMethodValueFuncType(mv *rtWasmMethodValue) *rtABIFuncType {
 	return (*rtABIFuncType)(rtReflectResolveOff(unsafe.Pointer(rt), m.mtyp))
 }
 
+//go:nosplit
 func rtWasmFuncFrameLayout(ft *rtABIFuncType, prependRecvPtr bool) (retOff, totalSize uintptr) {
 	nIn, nOut := rtWasmFuncCounts(ft)
 	base := rtWasmFuncParamBase(ft)
@@ -344,38 +364,90 @@ func rtWasmFuncFrameLayout(ft *rtABIFuncType, prependRecvPtr bool) (retOff, tota
 	return retOff, totalSize
 }
 
+// rtWasmInvokeReflectCallback dispatches a 4-arg reflect callback without
+// heap-allocating a funcval closure (re-entrant via per-M scratch slots).
+// Intentionally non-nosplit so it owns a shadow frame and supports coroutine
+// suspension inside user callbacks.
+//
+//go:noinline
 func rtWasmInvokeReflectCallback(cbAddr, ctx, frame unsafe.Pointer, retValid *bool, regs unsafe.Pointer) {
-	fv := [1]unsafe.Pointer{cbAddr}
-	var fn func(unsafe.Pointer, unsafe.Pointer, *bool, unsafe.Pointer)
-	*(*unsafe.Pointer)(unsafe.Pointer(&fn)) = unsafe.Pointer(&fv[0])
+	if cbAddr == nil {
+		return
+	}
+	mp := rtCurrentM()
+	if mp == nil {
+		mp = &gMainM
+	}
+	mp.scratchFV = uintptr(cbAddr)
+	mp.scratchPtr = unsafe.Pointer(&mp.scratchFV)
+	fn := *(*func(unsafe.Pointer, unsafe.Pointer, *bool, unsafe.Pointer))(unsafe.Pointer(&mp.scratchPtr))
+	mp.scratchPtr = nil
 	fn(ctx, frame, retValid, regs)
 }
 
-// rtWasmMakeFuncCall is invoked by generated __llgo.wasm.mf.<S> and
-// __llgo.wasm.mv.<S> adapters and by reflect.makeFuncStub / methodValueCall.
-func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, rawRet *uint64, isMethod bool) {
-	if ctx == nil {
-		gopanic(plainError("runtime.rtWasmMakeFuncCall: nil closure context"))
+// rtWasmCallInvoker4 dispatches a 4-pointer compiled __llgo.wasm.rc.<S>
+// adapter without heap-allocating a funcval closure. Intentionally non-nosplit
+// so it owns a shadow frame and supports coroutine suspension inside callees.
+//
+//go:noinline
+func rtWasmCallInvoker4(rcAddr, codePtr, ctx, args, ret unsafe.Pointer) {
+	if rcAddr == nil {
+		return
 	}
-	var ftyp *rtABIFuncType
-	var cbAddr unsafe.Pointer
+	mp := rtCurrentM()
+	if mp == nil {
+		mp = &gMainM
+	}
+	mp.scratchFV = uintptr(rcAddr)
+	mp.scratchPtr = unsafe.Pointer(&mp.scratchFV)
+	invoke := *(*func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer, unsafe.Pointer))(unsafe.Pointer(&mp.scratchPtr))
+	mp.scratchPtr = nil
+	invoke(codePtr, ctx, args, ret)
+}
+
+//go:noinline
+func rtWasmPanicNilCtx() {
+	gopanic(plainError("runtime.rtWasmMakeFuncCall: nil closure context"))
+}
+
+//go:noinline
+func rtWasmPanicMissingCallback() {
+	gopanic(plainError("runtime.rtWasmMakeFuncCall: missing reflect callback or func type"))
+}
+
+//go:noinline
+func rtWasmPanicMissingAdapter(ftyp *rtABIFuncType) {
+	var sigBuf rtWasmSigBuf
+	rtWasmPlanFuncABI(ftyp, false, &sigBuf)
+	gopanic(plainError("runtime.rtWasmMakeFuncCall: missing adapter for signature " + string(sigBuf.data[:sigBuf.n])))
+}
+
+// rtWasmPrepareMakeFuncFrame resolves the target callback/type, plans the ABI
+// on stack, allocates the GC-scanned Go argument frame via rtAllocZeroed
+// (no GC trigger), and unpacks rawArgs before any GC safepoint can run.
+//
+//go:noinline
+//go:nosplit
+func rtWasmPrepareMakeFuncFrame(
+	ctx unsafe.Pointer,
+	rawArgs *uint64,
+	nRawArgs int32,
+	isMethod bool,
+) (
+	cbAddr, resolvedCtx unsafe.Pointer,
+	ftyp *rtABIFuncType,
+	frame, sretPtr unsafe.Pointer,
+	retOff, frameSize uintptr,
+	explicitSRet, hiddenSRet bool,
+	retChar byte,
+) {
 	directIfaceRecv := false
+	resolvedCtx = ctx
 	if isMethod {
 		ftyp = rtWasmMethodValueFuncType((*rtWasmMethodValue)(ctx))
 		cbAddr = rtWasmCallMethodFn
-	} else if w := rtWasmLookupDynIfaceWrap(ctx); w != nil {
-		if !w.isMakeFunc {
-			var expanded [65]uint64
-			rcAddr, origCode, origCtx := rtWasmPrepareCompiledDynIfaceCall(w, rawArgs, nRawArgs, &expanded)
-			prevCtx := gTLS.closureCtx
-			fv := [1]unsafe.Pointer{rcAddr}
-			var invoke func(codePtr, ctx, args, ret unsafe.Pointer)
-			*(*unsafe.Pointer)(unsafe.Pointer(&invoke)) = unsafe.Pointer(&fv[0])
-			invoke(origCode, origCtx, unsafe.Pointer(&expanded[0]), unsafe.Pointer(rawRet))
-			gTLS.closureCtx = prevCtx
-			return
-		}
-		ctx = w.orig
+	} else if w := rtWasmLookupDynIfaceWrap(ctx); w != nil && w.isMakeFunc {
+		resolvedCtx = w.orig
 		ftyp = w.ftyp
 		cbAddr = rtWasmCallReflectFn
 		directIfaceRecv = true
@@ -384,16 +456,17 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 		cbAddr = rtWasmCallReflectFn
 	}
 	if ftyp == nil || cbAddr == nil {
-		gopanic(plainError("runtime.rtWasmMakeFuncCall: missing reflect callback or func type"))
+		return nil, nil, nil, nil, nil, 0, 0, false, false, 0
 	}
 
-	var sigBuf [96]byte
-	_, explicitSRet, hiddenSRet, retChar := rtWasmPlanFuncABIWithRecv(ftyp, false, directIfaceRecv, sigBuf[:0])
-	retOff, frameSize := rtWasmFuncFrameLayout(ftyp, false)
-	frame := rtAllocZeroed(frameSize)
+	var sigBuf rtWasmSigBuf
+	explicitSRet, hiddenSRet, retChar = rtWasmPlanFuncABIWithRecv(ftyp, false, directIfaceRecv, &sigBuf)
+	retOff, frameSize = rtWasmFuncFrameLayout(ftyp, false)
+	// Reserve 8 tail bytes inside the GC-scanned frame for retValid and
+	// emptyRegs so rtWasmMakeFuncCall has zero address-taken locals.
+	frame = rtAllocZeroed(frameSize + 8)
 
 	argIdx := 0
-	var sretPtr unsafe.Pointer
 	if explicitSRet || hiddenSRet {
 		if rawArgs != nil && nRawArgs > 0 {
 			sretPtr = unsafe.Pointer(uintptr(*rawArgs))
@@ -401,7 +474,7 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 		argIdx = 1
 	}
 
-	nIn, nOut := rtWasmFuncCounts(ftyp)
+	nIn, _ := rtWasmFuncCounts(ftyp)
 	base := rtWasmFuncParamBase(ftyp)
 	var goOff uintptr
 	for i := 0; i < nIn; i++ {
@@ -432,11 +505,21 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 		}
 		goOff += pt.size
 	}
+	return cbAddr, resolvedCtx, ftyp, frame, sretPtr, retOff, frameSize, explicitSRet, hiddenSRet, retChar
+}
 
-	var retValid bool
-	var emptyRegs struct{}
-	rtWasmInvokeReflectCallback(cbAddr, ctx, frame, &retValid, unsafe.Pointer(&emptyRegs))
-
+//go:noinline
+//go:nosplit
+func rtWasmFinishMakeFuncReturn(
+	ftyp *rtABIFuncType,
+	frame unsafe.Pointer,
+	retOff uintptr,
+	explicitSRet, hiddenSRet bool,
+	retChar byte,
+	sretPtr unsafe.Pointer,
+	rawRet *uint64,
+) {
+	nIn, nOut := rtWasmFuncCounts(ftyp)
 	if nOut == 0 {
 		return
 	}
@@ -448,6 +531,7 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 	}
 	if retChar != 'v' && rawRet != nil {
 		// Single-leaf scalar return (possibly alongside zero-sized results).
+		base := rtWasmFuncParamBase(ftyp)
 		outOff := retOff
 		retIdx := 0
 		for i := 0; i < nOut; i++ {
@@ -465,234 +549,41 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 	}
 }
 
-// rtWasmFindFuncTypeBySig searches compiled typelinks, interface/concrete
-// method tables, and dynamic reflectOff tables for an *rtABIFuncType matching
-// wantSig (e.g. "func([]uint8) (int, error)").
-func rtWasmFindFuncTypeBySig(wantSig string) *rtABIFuncType {
-	if wantSig == "" {
-		return nil
-	}
-	all := rtBuildSortedTypelinks()
-	for i := 0; i < len(all); i++ {
-		t := (*rtABIType)(all[i])
-		if t == nil {
-			continue
-		}
-		if (t.kind&abiKindMask) == abiKindFunc && rtTypeName(t) == wantSig {
-			return (*rtABIFuncType)(unsafe.Pointer(t))
-		}
-	}
-	for i := 0; i < len(all); i++ {
-		t := (*rtABIType)(all[i])
-		if t == nil {
-			continue
-		}
-		if (t.kind & abiKindMask) == abiKindInterface {
-			it := (*rtABIInterfaceType)(unsafe.Pointer(t))
-			for j := range it.methods {
-				mt := (*rtABIType)(rtReflectResolveOff(unsafe.Pointer(t), it.methods[j].typ))
-				if mt != nil && (mt.kind&abiKindMask) == abiKindFunc && rtTypeName(mt) == wantSig {
-					return (*rtABIFuncType)(unsafe.Pointer(mt))
-				}
-			}
-		}
-		if ut := rtTypeUncommon(t); ut != nil && ut.mcount > 0 {
-			for j := 0; j < int(ut.mcount); j++ {
-				m := (*rtABIMethod)(unsafe.Add(unsafe.Pointer(ut), uintptr(ut.moff)+uintptr(j)*unsafe.Sizeof(rtABIMethod{})))
-				mt := (*rtABIType)(rtReflectResolveOff(unsafe.Pointer(t), m.mtyp))
-				if mt != nil && (mt.kind&abiKindMask) == abiKindFunc && rtTypeName(mt) == wantSig {
-					return (*rtABIFuncType)(unsafe.Pointer(mt))
-				}
-			}
-		}
-	}
-	if table := rtAtomicLoadPtr(&reflectOffPtrs); table != nil {
-		limit := int(rtAtomicLoad32(&reflectOffNext))
-		if capN := int(reflectOffCapN); limit > capN {
-			limit = capN
-		}
-		ptrSz := unsafe.Sizeof(unsafe.Pointer(nil))
-		for i := 1; i < limit; i++ {
-			p := *(*unsafe.Pointer)(unsafe.Add(table, uintptr(i)*ptrSz))
-			if p == nil {
-				continue
-			}
-			mt := (*rtABIType)(p)
-			if (mt.kind&abiKindMask) == abiKindFunc && rtTypeName(mt) == wantSig {
-				return (*rtABIFuncType)(p)
-			}
-		}
-	}
-	return nil
-}
-
-func rtWasmParseStackArgsSig(stackArgsType *rtABIType) (wantSig string, isMethod bool) {
-	if stackArgsType == nil {
-		return "", false
-	}
-	name := rtTypeName(stackArgsType)
-	if len(name) > 10 && name[:9] == "funcargs(" && name[len(name)-1] == ')' {
-		return name[9 : len(name)-1], false
-	}
-	if len(name) > 12 && name[:11] == "methodargs(" && name[len(name)-1] == ')' {
-		// methodargs(<rcvr>)(func(...))
-		depth := 0
-		for i := 10; i < len(name); i++ {
-			if name[i] == '(' {
-				depth++
-			} else if name[i] == ')' {
-				depth--
-				if depth == 0 {
-					if i+2 < len(name) && name[i+1] == '(' {
-						return name[i+2 : len(name)-1], true
-					}
-					break
-				}
-			}
-		}
-	}
-	return "", false
-}
-
-// reflectcall implements runtime.reflectcall on WebAssembly targets for
-// unmodified GOROOT reflect.Value.Call / Method.Call / reflect.callMethod.
-func reflectcall(stackArgsType *rtABIType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer) {
-	_, _ = stackArgsSize, frameSize
-	if fn == nil {
-		gopanic(plainError("runtime.reflectcall: call of nil function"))
-	}
-	fn = rtResolveReflectCallFn(fn)
-	var wrappedFtyp *rtABIFuncType
-	if w := rtWasmLookupDynIfaceWrap(fn); w != nil {
-		fn = w.orig
-		if !w.isMakeFunc {
-			wrappedFtyp = w.ftyp
-		}
-	}
-	codePtr := *(*unsafe.Pointer)(fn)
-	isMF, isMV := rtWasmMatchAdapter(codePtr)
-	if isMF && rtWasmCallReflectFn != nil {
-		var retValid bool
-		rtWasmInvokeReflectCallback(rtWasmCallReflectFn, fn, stackArgs, &retValid, regArgs)
+// rtWasmMakeFuncCall is invoked by generated __llgo.wasm.mf.<S> and
+// __llgo.wasm.mv.<S> adapters and by reflect.makeFuncStub / methodValueCall.
+// Intentionally non-nosplit with zero address-taken locals so it owns a full
+// shadow frame across user callbacks while triggering zero GC allocations
+// before rawArgs are copied into GC-scanned memory.
+func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, rawRet *uint64, isMethod bool) {
+	if ctx == nil {
+		rtWasmPanicNilCtx()
 		return
 	}
-	if isMV && rtWasmCallMethodFn != nil {
-		var retValid bool
-		rtWasmInvokeReflectCallback(rtWasmCallMethodFn, fn, stackArgs, &retValid, regArgs)
-		return
-	}
-
-	var ftyp *rtABIFuncType
-	var isMethod bool
-	var found bool
-	if wrappedFtyp != nil {
-		ftyp = wrappedFtyp
-		isMethod = false
-		found = true
-	} else {
-		ftyp, isMethod, found = rtWasmLookupFuncLayout(stackArgsType)
-	}
-	var wantSig string
-	if !found {
-		wantSig, isMethod = rtWasmParseStackArgsSig(stackArgsType)
-		ftyp = rtWasmFindFuncTypeBySig(wantSig)
-	}
-	if ftyp == nil {
-		ftyp = rtLookupDynMethodFuncType(fn)
-		if ftyp != nil {
-			isMethod = false
-		}
-	}
-	if ftyp == nil {
-		if wantSig == "" && stackArgsType != nil {
-			wantSig = rtTypeName(stackArgsType)
-		}
-		gopanic(plainError("runtime.reflectcall(wasm): unknown callee signature " + wantSig))
-	}
-
-	var sigBuf [96]byte
-	sig, explicitSRet, hiddenSRet, retChar := rtWasmPlanFuncABI(ftyp, isMethod, sigBuf[:0])
-	ent := rtWasmLookupSig(sig)
-	if ent == nil || ent.rcAddr == nil {
-		gopanic(plainError("runtime.reflectcall(wasm): missing adapter for signature " + string(sig)))
-	}
-
-	var rawArgs [64]uint64
-	var rawRet uint64
-	argIdx := 0
-
-	var sretBuf unsafe.Pointer
-	if explicitSRet || hiddenSRet {
-		// Compute conservative sret buffer size >= both Go & LLVM result size.
-		nIn, nOut := rtWasmFuncCounts(ftyp)
-		base := rtWasmFuncParamBase(ftyp)
-		var sz uintptr = 64
-		for i := 0; i < nOut; i++ {
-			rt := rtWasmFuncParamAt(base, nIn+i)
-			sz += rt.size + 16
-		}
-		sretBuf = rtAllocZeroed(sz)
-		rawArgs[0] = uint64(uintptr(sretBuf))
-		argIdx = 1
-	}
-
-	var goOff uintptr
-	if isMethod {
-		if rtWasmAddr32 {
-			rawArgs[argIdx] = uint64(*(*uint32)(stackArgs))
-		} else {
-			rawArgs[argIdx] = *(*uint64)(stackArgs)
-		}
-		argIdx++
-		goOff = unsafe.Sizeof(uintptr(0))
-	}
-
-	nIn, nOut := rtWasmFuncCounts(ftyp)
-	base := rtWasmFuncParamBase(ftyp)
-	for i := 0; i < nIn; i++ {
-		pt := rtWasmFuncParamAt(base, i)
-		al := uintptr(pt.align)
-		if al < 1 {
-			al = 1
-		}
-		goOff = rtWasmAlignUp(goOff, al)
-		if rtWasmIsLargeAgg(pt) {
-			rawArgs[argIdx] = uint64(uintptr(unsafe.Add(stackArgs, goOff)))
-			argIdx++
-		} else {
-			rtWasmPackFromGo(pt, true, unsafe.Add(stackArgs, goOff), &rawArgs[0], len(rawArgs), &argIdx)
-		}
-		goOff += pt.size
-	}
-
-	prevCtx := gTLS.closureCtx
-	fv := [1]unsafe.Pointer{ent.rcAddr}
-	var invoke func(codePtr, ctx, args, ret unsafe.Pointer)
-	*(*unsafe.Pointer)(unsafe.Pointer(&invoke)) = unsafe.Pointer(&fv[0])
-	invoke(codePtr, fn, unsafe.Pointer(&rawArgs[0]), unsafe.Pointer(&rawRet))
-	gTLS.closureCtx = prevCtx
-
-	if nOut == 0 {
-		return
-	}
-	if explicitSRet || hiddenSRet {
-		rtWasmCopyResultSRetToGo(ftyp, sretBuf, explicitSRet, stackArgs, uintptr(stackRetOffset))
-		return
-	}
-	if retChar != 'v' {
-		outOff := uintptr(stackRetOffset)
-		retIdx := 0
-		for i := 0; i < nOut; i++ {
-			rt := rtWasmFuncParamAt(base, nIn+i)
-			al := uintptr(rt.align)
-			if al < 1 {
-				al = 1
+	if !isMethod {
+		if w := rtWasmLookupDynIfaceWrap(ctx); w != nil && !w.isMakeFunc {
+			expanded := (*[65]uint64)(rtAllocZeroed(65 * 8))
+			rcAddr, origCode, origCtx := rtWasmPrepareCompiledDynIfaceCall(w, rawArgs, nRawArgs, expanded)
+			if rcAddr == nil {
+				rtWasmPanicMissingAdapter(w.ftyp)
+				return
 			}
-			outOff = rtWasmAlignUp(outOff, al)
-			if rt.size > 0 {
-				rtWasmUnpackToGo(rt, true, &rawRet, 1, &retIdx, unsafe.Add(stackArgs, outOff))
-			}
-			outOff += rt.size
+			prevCtx := gTLS.closureCtx
+			rtWasmCallInvoker4(rcAddr, origCode, origCtx, unsafe.Pointer(expanded), unsafe.Pointer(rawRet))
+			gTLS.closureCtx = prevCtx
+			keepAlive(unsafe.Pointer(expanded))
+			return
 		}
 	}
+
+	cbAddr, resolvedCtx, ftyp, frame, sretPtr, retOff, frameSize, explicitSRet, hiddenSRet, retChar :=
+		rtWasmPrepareMakeFuncFrame(ctx, rawArgs, nRawArgs, isMethod)
+	if ftyp == nil || cbAddr == nil {
+		rtWasmPanicMissingCallback()
+		return
+	}
+	retValid := (*bool)(unsafe.Add(frame, frameSize))
+	emptyRegs := unsafe.Add(frame, frameSize+4)
+	rtWasmInvokeReflectCallback(cbAddr, resolvedCtx, frame, retValid, emptyRegs)
+	rtWasmFinishMakeFuncReturn(ftyp, frame, retOff, explicitSRet, hiddenSRet, retChar, sretPtr, rawRet)
+	keepAlive(frame)
 }

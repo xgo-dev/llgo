@@ -136,6 +136,38 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 		"runtime.rtSysmonLastRunnext",
 		"runtime.rtWorkerEntryPC",
 		"runtime.rtSysmonEntryPC",
+		"runtime.rtMainLockedParkG",
+		"runtime.rtAllP",
+		"runtime.rtSched",
+		"runtime.rtAllGBoot",
+		"runtime.rtAllGPtr",
+		"runtime.rtAllGDetachedPtr",
+		"runtime.rtTraceReaderG",
+		"runtime.rtPollAll",
+		"runtime.rtPollFree",
+		"runtime.darwinPollEvents",
+		"runtime.darwinPollEventsBlock",
+		"runtime.darwinBootEv",
+		"runtime.darwinBootOut",
+		"runtime.rtWinSigWaitG",
+		"runtime.rtWinSTWSnapPtr",
+		"runtime.rtWinVEHHandle",
+		"runtime.winProfEntryPC",
+		"runtime.rtCgoSetenvPtr",
+		"runtime.rtCgoUnsetenvPtr",
+		"runtime.rtSelectActiveOSHead",
+		"runtime.rtSelectScratchCache",
+		"runtime.vgetrandomAlloc",
+		"runtime.rtPanicRing",
+		"runtime.rtPanicOverflowRing",
+	}
+	tracked := []string{
+		"runtime.rtArgs",
+		"runtime.rtEnvs",
+		"runtime.rtTypelinkSortedPtr",
+		"runtime.rtTypelinkOffPtr",
+		"runtime.rtDynItabSnapPtr",
+		"runtime.rtProfTagsBuf",
 	}
 
 	buildRuntimePkg := func(includeTracked bool) *goir.Package {
@@ -145,7 +177,9 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 			pkg.AddGlobal(goir.Global{Sym: sym, TypeID: unsafePtrT})
 		}
 		if includeTracked {
-			pkg.AddGlobal(goir.Global{Sym: "runtime.rtTrackedGlobalPtr", TypeID: unsafePtrT})
+			for _, sym := range tracked {
+				pkg.AddGlobal(goir.Global{Sym: sym, TypeID: unsafePtrT})
+			}
 		}
 		pkg.Freeze()
 		return pkg
@@ -158,7 +192,7 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 
 	withTracked := buildRuntimePkg(true)
 	if !lower.HasGlobalGCRoots(withTracked) {
-		t.Fatal("expected HasGlobalGCRoots == true when runtime defines a tracked pointer global")
+		t.Fatal("expected HasGlobalGCRoots == true when runtime defines tracked Go-heap pointer globals")
 	}
 	cgu, err := lower.Run(withTracked, nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
 	if err != nil {
@@ -172,8 +206,13 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 			}
 		}
 	}
-	if len(got) != 1 || got[0] != "runtime.rtTrackedGlobalPtr" {
-		t.Fatalf("runtime.$gcRoots relocs = %v, want [runtime.rtTrackedGlobalPtr]", got)
+	if len(got) != len(tracked) {
+		t.Fatalf("runtime.$gcRoots relocs = %v, want %v", got, tracked)
+	}
+	for i := range tracked {
+		if got[i] != tracked[i] {
+			t.Fatalf("runtime.$gcRoots relocs = %v, want %v", got, tracked)
+		}
 	}
 }
 
