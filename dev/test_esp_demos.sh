@@ -33,6 +33,7 @@ demos=(
 	esp-bt-a2dp-battery:esp32s31-f-flash
 	esp-wifi-bt-coex:esp32s31-f-flash
 	esp-softap-s31:esp32s31-f-flash
+	esp-wifi-pool-s31:esp32s31-f-flash
 	esp-espnow-s31:esp32s31-f-flash
 	esp-baremetal-periph:esp32s31
 	esp-periph-s31:esp32s31-flash
