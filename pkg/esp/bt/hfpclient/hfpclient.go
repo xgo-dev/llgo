@@ -21,6 +21,18 @@
 // and ConnectAudio waits for the audio state event. Dial/Answer/Reject and
 // the other call-control commands return once the stack queued the AT
 // command; their results arrive through the event kinds below.
+//
+// # SCO audio
+//
+// This build uses the HCI SCO data path with wideband speech off, so the
+// audio is 8 kHz/16-bit mono CVSD PCM and Bluedroid's legacy pull callbacks
+// (esp_hf_client_register_data_callback) are the active interface. StartAudio
+// registers those callbacks and enables two 1 KiB static SPSC rings (2 KiB
+// total SRAM; no heap allocation). ReadAudio drains received PCM and
+// WriteAudio queues PCM for outgoing packets (non-blocking; retry the
+// remainder when the ring is full). The callbacks run on the BTC/BTA tasks
+// and only memcpy into/out of the rings - they never enter Go or block.
+// StopAudio gates and clears the path; HFP Disable also stops it.
 package hfpclient
 
 import (
@@ -29,23 +41,25 @@ import (
 )
 
 const (
-	codeGlueABI      = 0x7811
-	codeNotReady     = 0x7812
-	codeInitFailed   = 0x7813
-	codeDeinitFailed = 0x7814
-	codeTimeout      = 0x107
-	codeInvalidArg   = 0x102
-	codeUnsupport    = 0x7F00
+	codeGlueABI         = 0x7811
+	codeNotReady        = 0x7812
+	codeInitFailed      = 0x7813
+	codeDeinitFailed    = 0x7814
+	codeAudioNotStarted = 0x7815
+	codeTimeout         = 0x107
+	codeInvalidArg      = 0x102
+	codeUnsupport       = 0x7F00
 )
 
 var (
-	ErrGlueABI      *esperr.Error
-	ErrNotReady     *esperr.Error
-	ErrInitFailed   *esperr.Error
-	ErrDeinitFailed *esperr.Error
-	ErrTimeout      *esperr.Error
-	ErrInvalidArg   *esperr.Error
-	ErrUnsupported  *esperr.Error
+	ErrGlueABI         *esperr.Error
+	ErrNotReady        *esperr.Error
+	ErrInitFailed      *esperr.Error
+	ErrDeinitFailed    *esperr.Error
+	ErrAudioNotStarted *esperr.Error
+	ErrTimeout         *esperr.Error
+	ErrInvalidArg      *esperr.Error
+	ErrUnsupported     *esperr.Error
 )
 
 func initSentinels() {
@@ -53,6 +67,7 @@ func initSentinels() {
 	ErrNotReady = newSentinel("esp/bt/hfpclient: not ready", codeNotReady)
 	ErrInitFailed = newSentinel("esp/bt/hfpclient: init failed", codeInitFailed)
 	ErrDeinitFailed = newSentinel("esp/bt/hfpclient: deinit failed", codeDeinitFailed)
+	ErrAudioNotStarted = newSentinel("esp/bt/hfpclient: audio not started", codeAudioNotStarted)
 	ErrTimeout = newSentinel("esp/bt/hfpclient: timeout", codeTimeout)
 	ErrInvalidArg = newSentinel("esp/bt/hfpclient: invalid argument", codeInvalidArg)
 	ErrUnsupported = newSentinel("esp/bt/hfpclient: unsupported", codeUnsupport)
@@ -68,6 +83,8 @@ func errOf(code int32) error {
 		return nil
 	case codeTimeout:
 		return ErrTimeout
+	case codeAudioNotStarted:
+		return ErrAudioNotStarted
 	case codeInvalidArg:
 		return ErrInvalidArg
 	case codeUnsupport:
@@ -503,6 +520,106 @@ func RequestLastVoiceTag() error {
 		return ErrNotReady
 	}
 	return errOf(requestLastVoiceTag())
+}
+
+// StartAudio registers the SCO HCI data callbacks and enables the PCM rings.
+// With WBS off and the HCI data path configured for this S31 profile, the
+// stream is 8 kHz, 16-bit, mono CVSD PCM. It can be called before or after
+// ConnectAudio; use AudioConnected/EvAudioState to know when audio is live.
+func StartAudio() error {
+	initSentinels()
+	if !btReady() {
+		return ErrNotReady
+	}
+	return errOf(audioStart())
+}
+
+// StopAudio disables the PCM rings (the legacy callbacks cannot be
+// unregistered in IDF, so the glue gates them off) and clears buffered audio.
+func StopAudio() error {
+	initSentinels()
+	if !btReady() {
+		return ErrNotReady
+	}
+	return errOf(audioStop())
+}
+
+// AudioConnected reports whether the (e)SCO audio link is currently up.
+func AudioConnected() bool {
+	initSentinels()
+	return audioConnected() != 0
+}
+
+// audioError maps a negative C audio return to a sentinel/error. The C glue
+// returns -ESP_ERR_INVALID_STATE when audio was not started and
+// -ESP_ERR_INVALID_ARG for a bad pointer.
+func audioError(rc int32) error {
+	if rc >= 0 {
+		return nil
+	}
+	switch -rc {
+	case codeInvalidArg:
+		return ErrInvalidArg
+	case codeUnsupport:
+		return ErrUnsupported
+	case 0x103, codeAudioNotStarted:
+		return ErrAudioNotStarted
+	default:
+		return esperr.Coded(-rc, bt.ErrName(-rc))
+	}
+}
+
+// ReadAudio drains received SCO PCM into pcm. A non-positive timeout is
+// non-blocking (returns 0, nil when no data); a positive timeout waits up to
+// timeoutMs and returns ErrTimeout if no audio arrives. The return value is
+// the number of bytes copied.
+func ReadAudio(pcm []byte, timeoutMs int32) (int, error) {
+	initSentinels()
+	if len(pcm) == 0 {
+		return 0, nil
+	}
+	deadline := nowMs() + bound(timeoutMs)
+	for {
+		n := int(audioRead(&pcm[0], int32(len(pcm))))
+		if n < 0 {
+			return 0, audioError(int32(n))
+		}
+		if n > 0 {
+			return n, nil
+		}
+		if timeoutMs <= 0 {
+			return 0, nil
+		}
+		if int32(nowMs())-deadline >= 0 {
+			return 0, ErrTimeout
+		}
+		pollRest()
+	}
+}
+
+// WriteAudio queues PCM samples for the next outgoing SCO packet(s). It is
+// non-blocking and may accept fewer than len(pcm) bytes when the small TX
+// ring is full; callers should retry the remainder after the audio task pulls
+// data. It returns the number of bytes copied into the ring.
+func WriteAudio(pcm []byte) (int, error) {
+	initSentinels()
+	if len(pcm) == 0 {
+		return 0, nil
+	}
+	n := int(audioWrite(&pcm[0], int32(len(pcm))))
+	if n < 0 {
+		return 0, audioError(int32(n))
+	}
+	return n, nil
+}
+
+// AudioStats reports byte counters since StartAudio (or the last reset):
+// bytes received from the stack, bytes ReadAudio delivered, bytes dropped
+// when the RX ring was full, bytes queued by WriteAudio, and bytes sent to
+// the stack by the outgoing callback.
+func AudioStats() (rxReceived, rxDelivered, rxDropped, txQueued, txSent uint32) {
+	audioStats(&rxReceived, &rxDelivered, &rxDropped, &txQueued, &txSent)
+	return
 }
 
 // LastText returns the most recent number/operator string reported by the

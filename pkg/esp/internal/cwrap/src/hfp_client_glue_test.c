@@ -52,6 +52,10 @@ static int last_dial_memory, last_chld_cmd, last_chld_idx, last_btrh_cmd;
 static int last_volume_target, last_volume;
 static char last_dtmf;
 static uint8_t last_connect_addr[6];
+static esp_hf_client_incoming_data_cb_t data_in_cb;
+static esp_hf_client_outgoing_data_cb_t data_out_cb;
+static esp_err_t reg_data_rc;
+static int reg_data_calls, ready_calls;
 
 static void reset_fakes(void)
 {
@@ -78,14 +82,25 @@ static void reset_fakes(void)
     ctrl_calls = 0;
     delay_calls = 0;
     clear_deinit_on_delay = 0;
+    data_in_cb = NULL;
+    data_out_cb = NULL;
+    reg_data_rc = ESP_OK;
+    reg_data_calls = 0;
+    ready_calls = 0;
     s_ready = 1;
     s_hfp_on = 0;
     s_hfp_pending = 0;
     s_hfp_deiniting = 0;
     s_slc_connected = 0;
+    s_audio_on = 0;
+    s_audio_connected = 0;
+    s_audio_cb_registered = 0;
+    s_audio_gen = 0;
+    s_audio_active = 0;
     s_text[0] = 0;
     s_text_len = 0;
     s_text_seq = 0;
+    hfp_audio_clear();
 }
 
 esp_err_t esp_hf_client_register_callback(esp_hf_client_cb_t callback)
@@ -170,6 +185,16 @@ esp_err_t esp_hf_client_retrieve_subscriber_info(void) { subscriber_calls++; ret
 esp_err_t esp_hf_client_send_dtmf(char code) { dtmf_calls++; last_dtmf = code; return dtmf_rc; }
 esp_err_t esp_hf_client_send_nrec(void) { nrec_calls++; return nrec_rc; }
 esp_err_t esp_hf_client_request_last_voice_tag_number(void) { tag_calls++; return tag_rc; }
+
+esp_err_t esp_hf_client_register_data_callback(esp_hf_client_incoming_data_cb_t recv,
+                                               esp_hf_client_outgoing_data_cb_t send)
+{
+    reg_data_calls++;
+    data_in_cb = recv;
+    data_out_cb = send;
+    return reg_data_rc;
+}
+void esp_hf_client_outgoing_data_ready(void) { ready_calls++; }
 
 static void cb_event(esp_hf_client_cb_event_t ev, esp_hf_client_cb_param_t *p)
 {
@@ -471,10 +496,157 @@ static void test_lifecycle_and_commands(void)
     assert(deinit_calls == 1);
 }
 
+static void audio_state_event(esp_hf_client_audio_state_t st,
+                              uint16_t hdl)
+{
+    esp_hf_client_cb_param_t p;
+    memset(&p, 0, sizeof p);
+    p.audio_stat.state = st;
+    p.audio_stat.sync_conn_handle = hdl;
+    p.audio_stat.preferred_frame_size = 60;
+    cb_event(ESP_HF_CLIENT_AUDIO_STATE_EVT, &p);
+}
+
+static void test_audio_path(void)
+{
+    reset_fakes();
+    enable_ok();
+    s_audio_active = 0;
+
+    /* Start/stop preconditions and registration failure. */
+    s_ready = 0;
+    assert(llgo_hfpclient_audio_start() == ESP_ERR_INVALID_STATE);
+    s_ready = 1;
+    s_hfp_on = 0;
+    assert(llgo_hfpclient_audio_start() == ESP_ERR_INVALID_STATE);
+    s_hfp_on = 1;
+    reg_data_rc = 0x104;
+    assert(llgo_hfpclient_audio_start() == 0x104);
+    assert(s_audio_on == 0 && reg_data_calls == 1);
+    reg_data_rc = ESP_OK;
+    assert(llgo_hfpclient_audio_start() == ESP_OK);
+    assert(s_audio_on == 1 && data_in_cb != NULL && data_out_cb != NULL);
+    assert(llgo_hfpclient_audio_start() == ESP_ERR_INVALID_STATE);
+    assert(llgo_hfpclient_audio_connected() == 0);
+    assert(llgo_hfpclient_audio_read(NULL, 1) == 0);
+    assert(llgo_hfpclient_audio_read((uint8_t *)"x", 0) == 0);
+    assert(llgo_hfpclient_audio_read((uint8_t *)"x", -1) == 0);
+    assert(llgo_hfpclient_audio_write(NULL, 1) == -ESP_ERR_INVALID_ARG);
+    assert(llgo_hfpclient_audio_write((const uint8_t *)"a", 0) == 0);
+    assert(llgo_hfpclient_audio_write((const uint8_t *)"a", 1) ==
+           -ESP_ERR_INVALID_STATE);
+
+    /* Audio state tracks the link and gates TX. */
+    audio_state_event(ESP_HF_CLIENT_AUDIO_STATE_CONNECTING, 5);
+    assert(llgo_hfpclient_audio_connected() == 0);
+    audio_state_event(ESP_HF_CLIENT_AUDIO_STATE_CONNECTED, 5);
+    assert(llgo_hfpclient_audio_connected() == 1);
+
+    /* Incoming PCM: copy, deliver, wrap, overflow. */
+    data_in_cb(NULL, 0);
+    const uint8_t in[4] = {1, 2, 3, 4};
+    data_in_cb(in, 4);
+    uint8_t buf[2048];
+    assert(llgo_hfpclient_audio_read(buf, 2) == 2 && buf[0] == 1 && buf[1] == 2);
+    assert(llgo_hfpclient_audio_read(buf, sizeof buf) == 2 &&
+           buf[0] == 3 && buf[1] == 4);
+    assert(llgo_hfpclient_audio_read(buf, sizeof buf) == 0);
+    uint32_t rrx, rdel, rdrop, tqueued, tsent;
+    llgo_hfpclient_audio_stats(&rrx, &rdel, &rdrop, &tqueued, &tsent);
+    assert(rrx == 4 && rdel == 4 && rdrop == 0 && tqueued == 0 && tsent == 0);
+
+    /* Fill past ring capacity (1023 usable) to exercise drop and wrap. */
+    uint8_t big[HFP_AUDIO_RING_SIZE + 10];
+    for (int i = 0; i < (int)sizeof big; i++) {
+        big[i] = (uint8_t)i;
+    }
+    data_in_cb(big, (uint32_t)sizeof big);
+    assert(llgo_hfpclient_audio_read(buf, 1000) == 1000);
+    /* Now ring head is near 1024; push across the wrap boundary. */
+    data_in_cb(big, 60);
+    assert(llgo_hfpclient_audio_read(buf, 60) == 60);
+    llgo_hfpclient_audio_stats(&rrx, &rdel, &rdrop, &tqueued, &tsent);
+    assert(rdrop > 0 && rdel == 1064);
+
+    /* Outgoing PCM: exact-size pull, partial pull, ring wrap, underflow. */
+    uint8_t out[1024];
+    assert(data_out_cb(NULL, 1) == 0);
+    assert(data_out_cb(out, 0) == 0);
+    assert(data_out_cb(out, 10) == 0);
+    uint8_t tx[20];
+    for (int i = 0; i < 20; i++) {
+        tx[i] = (uint8_t)(0x80 + i);
+    }
+    assert(llgo_hfpclient_audio_write(tx, 10) == 10 && ready_calls == 1);
+    assert(data_out_cb(out, 5) == 5 && out[0] == 0x80 && out[4] == 0x84);
+    assert(data_out_cb(out, 10) == 0);
+    assert(data_out_cb(out, 5) == 5 && out[0] == 0x85);
+    /* Queue past capacity to get a partial write, then drain across wrap. */
+    uint8_t fill[HFP_AUDIO_RING_SIZE + 32];
+    memset(fill, 0xA5, sizeof fill);
+    assert(llgo_hfpclient_audio_write(tx, 10) == 10);
+    int accepted = llgo_hfpclient_audio_write(fill, (int32_t)sizeof fill);
+    assert(accepted > 0 && accepted < (int)sizeof fill);
+    uint32_t done = 0;
+    /* Drain all bytes: 60/10-byte packet pulls, then 1-byte for the tail. */
+    for (;;) {
+        uint32_t n = data_out_cb(out, 60);
+        if (n == 0) {
+            n = data_out_cb(out, 10);
+        }
+        if (n == 0) {
+            n = data_out_cb(out, 1);
+        }
+        if (n == 0) {
+            break;
+        }
+        done += n;
+    }
+    llgo_hfpclient_audio_stats(&rrx, &rdel, &rdrop, &tqueued, &tsent);
+    assert(tqueued == tsent && tqueued > 0);
+    /* Stats accepts NULL pointers. */
+    assert(llgo_hfpclient_audio_stats(NULL, NULL, NULL, NULL, NULL) == 0);
+
+    /* Stop preserves the audio link flag, clears buffers and gates access. */
+    assert(llgo_hfpclient_audio_stop() == ESP_OK);
+    assert(s_audio_on == 0 && llgo_hfpclient_audio_connected() == 1);
+    assert(llgo_hfpclient_audio_stop() == ESP_ERR_INVALID_STATE);
+    assert(llgo_hfpclient_audio_read(buf, 4) == -ESP_ERR_INVALID_STATE);
+    assert(llgo_hfpclient_audio_write(tx, 4) == -ESP_ERR_INVALID_STATE);
+    assert(llgo_hfpclient_audio_start() == ESP_OK && reg_data_calls == 2);
+    audio_state_event(ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED, 5);
+    assert(llgo_hfpclient_audio_connected() == 0);
+
+    /* Active-callback wait paths (start timeout, stop wait). */
+    llgo_hfpclient_audio_stop();
+    s_audio_on = 0;
+    s_audio_cb_registered = 1;
+    s_audio_active = 1;
+    delay_calls = 0;
+    assert(llgo_hfpclient_audio_start() == ESP_ERR_TIMEOUT);
+    assert(delay_calls == 100 && s_audio_on == 0);
+    s_audio_active = 0;
+    s_audio_on = 1;
+    s_audio_active = 1;
+    delay_calls = 0;
+    llgo_hfpclient_audio_stop();
+    assert(delay_calls == 100 && s_audio_on == 0 && s_audio_active == 1);
+    s_audio_active = 0;
+
+    /* Disable tears down the audio path as well. */
+    enable_ok();
+    assert(llgo_hfpclient_audio_start() == ESP_OK);
+    audio_state_event(ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC, 6);
+    assert(llgo_hfpclient_disable() == ESP_OK);
+    assert(s_audio_on == 0 && s_audio_connected == 0);
+    s_hfp_deiniting = 0;
+}
+
 int main(void)
 {
     test_callback_events();
     test_lifecycle_and_commands();
+    test_audio_path();
     puts("hfp_client_glue_test: ok");
     return 0;
 }

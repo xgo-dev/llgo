@@ -605,3 +605,110 @@ func TestBundleCommandsNotReadyWhenBTFalse(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAudioAPI(t *testing.T) {
+	initSentinels()
+	override(t, &btReady, func() bool { return false })
+	if err := StartAudio(); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("StartAudio(not ready) = %v", err)
+	}
+	if err := StopAudio(); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("StopAudio(not ready) = %v", err)
+	}
+	override(t, &btReady, func() bool { return true })
+	override(t, &audioStart, func() int32 { return 0 })
+	override(t, &audioStop, func() int32 { return 0 })
+	override(t, &audioConnected, func() int32 { return 0 })
+	override(t, &audioRead, func(buf *uint8, n int32) int32 { return 0 })
+	override(t, &audioWrite, func(buf *uint8, n int32) int32 { return 0 })
+	override(t, &audioStats, func(rxr, rxd, rxdropped, txq, txs *uint32) int32 {
+		*rxr, *rxd, *rxdropped, *txq, *txs = 1, 2, 3, 4, 5
+		return 0
+	})
+	if err := StartAudio(); err != nil {
+		t.Fatalf("StartAudio = %v", err)
+	}
+	if err := StopAudio(); err != nil {
+		t.Fatalf("StopAudio = %v", err)
+	}
+	if AudioConnected() {
+		t.Fatal("AudioConnected = true")
+	}
+	override(t, &audioConnected, func() int32 { return 1 })
+	if !AudioConnected() {
+		t.Fatal("AudioConnected = false")
+	}
+	if rx, rxd, drop, q, sent := AudioStats(); rx != 1 || rxd != 2 || drop != 3 || q != 4 || sent != 5 {
+		t.Fatalf("AudioStats = %d %d %d %d %d", rx, rxd, drop, q, sent)
+	}
+	if n, err := ReadAudio(nil, 10); n != 0 || err != nil {
+		t.Fatalf("ReadAudio empty = %d, %v", n, err)
+	}
+	if n, err := WriteAudio(nil); n != 0 || err != nil {
+		t.Fatalf("WriteAudio empty = %d, %v", n, err)
+	}
+	if err := audioError(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := audioError(5); err != nil {
+		t.Fatal(err)
+	}
+	for rc, want := range map[int32]error{
+		-codeInvalidArg:      ErrInvalidArg,
+		-codeUnsupport:       ErrUnsupported,
+		-codeAudioNotStarted: ErrAudioNotStarted,
+		-0x103:               ErrAudioNotStarted,
+	} {
+		if got := audioError(rc); !errors.Is(got, want) {
+			t.Errorf("audioError(%d) = %v, want %v", rc, got, want)
+		}
+	}
+	if got := audioError(-0x105); codeOf(got) != 0x105 {
+		t.Errorf("audioError raw = %v", got)
+	}
+
+	t.Run("start and stop errors", func(t *testing.T) {
+		override(t, &audioStart, func() int32 { return 0x105 })
+		if err := StartAudio(); codeOf(err) != 0x105 {
+			t.Fatalf("StartAudio err = %v", err)
+		}
+		override(t, &audioStop, func() int32 { return 0x106 })
+		if err := StopAudio(); codeOf(err) != 0x106 {
+			t.Fatalf("StopAudio err = %v", err)
+		}
+	})
+	t.Run("read nonblocking, timeout, negative error", func(t *testing.T) {
+		noWait(t)
+		override(t, &audioRead, func(buf *uint8, n int32) int32 { return 0 })
+		buf := make([]byte, 4)
+		if n, err := ReadAudio(buf, 0); n != 0 || err != nil {
+			t.Fatalf("ReadAudio nonblocking = %d, %v", n, err)
+		}
+		advancingClock(t, 100)
+		if n, err := ReadAudio(buf, 10); n != 0 || !errors.Is(err, ErrTimeout) {
+			t.Fatalf("ReadAudio timeout = %d, %v", n, err)
+		}
+		override(t, &audioRead, func(buf *uint8, n int32) int32 { return -codeUnsupport })
+		if n, err := ReadAudio(buf, 10); n != 0 || !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("ReadAudio err = %d, %v", n, err)
+		}
+		override(t, &audioRead, func(buf *uint8, n int32) int32 { return -codeAudioNotStarted })
+		if n, err := ReadAudio(buf, 10); n != 0 || !errors.Is(err, ErrAudioNotStarted) {
+			t.Fatalf("ReadAudio not started = %d, %v", n, err)
+		}
+	})
+	t.Run("write success and error", func(t *testing.T) {
+		override(t, &audioWrite, func(buf *uint8, n int32) int32 { return n })
+		if n, err := WriteAudio([]byte{1, 2, 3}); n != 3 || err != nil {
+			t.Fatalf("WriteAudio = %d, %v", n, err)
+		}
+		override(t, &audioWrite, func(buf *uint8, n int32) int32 { return -codeAudioNotStarted })
+		if n, err := WriteAudio([]byte{1}); n != 0 || !errors.Is(err, ErrAudioNotStarted) {
+			t.Fatalf("WriteAudio not started = %d, %v", n, err)
+		}
+		override(t, &audioWrite, func(buf *uint8, n int32) int32 { return -0x106 })
+		if n, err := WriteAudio([]byte{1}); n != 0 || codeOf(err) != 0x106 {
+			t.Fatalf("WriteAudio raw err = %d, %v", n, err)
+		}
+	})
+}

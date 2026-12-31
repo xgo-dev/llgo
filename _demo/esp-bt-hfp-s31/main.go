@@ -35,6 +35,10 @@ func main() {
 		println("FAIL hfpclient.Enable:", err.Error())
 		return
 	}
+	if err := hfpclient.StartAudio(); err != nil {
+		println("FAIL hfpclient.StartAudio:", err.Error())
+		return
+	}
 	println("HFP client ready, connected=", hfpclient.IsConnected())
 
 	events := bt.Subscribe()
@@ -51,11 +55,17 @@ func main() {
 		if err != nil {
 			continue
 		}
+		pcm := make([]byte, 320)
+		if n, err := hfpclient.ReadAudio(pcm, 0); err == nil && n > 0 {
+			// A speaker/I2S pump would write pcm[:n] here (8 kHz, S16 LE mono).
+		}
 		switch bt.EventKind(ev.Kind) {
 		case hfpclient.EvConnState:
 			println("EVT conn state", int(ev.Status), "peer_feat", int(ev.Aux), "addr", ev.AddrString())
 		case hfpclient.EvAudioState:
 			println("EVT audio state", int(ev.Status), "handle", int(ev.Handle), "frame", int(ev.Aux))
+			rx, del, drop, queued, sent := hfpclient.AudioStats()
+			println("audio stats", int(rx), int(del), int(drop), int(queued), int(sent))
 		case hfpclient.EvCall:
 			println("EVT call", int(ev.Status))
 		case hfpclient.EvCallSetup:

@@ -86,6 +86,24 @@ func sendNREC() int32
 //go:linkname requestLastVoiceTag C.llgo_hfpclient_request_last_voice_tag
 func requestLastVoiceTag() int32
 
+//go:linkname audioStart C.llgo_hfpclient_audio_start
+func audioStart() int32
+
+//go:linkname audioStop C.llgo_hfpclient_audio_stop
+func audioStop() int32
+
+//go:linkname audioConnected C.llgo_hfpclient_audio_connected
+func audioConnected() int32
+
+//go:linkname audioRead C.llgo_hfpclient_audio_read
+func audioRead(buf *uint8, len int32) int32
+
+//go:linkname audioWrite C.llgo_hfpclient_audio_write
+func audioWrite(buf *uint8, len int32) int32
+
+//go:linkname audioStats C.llgo_hfpclient_audio_stats
+func audioStats(rxReceived, rxDelivered, rxDropped, txQueued, txSent *uint32) int32
+
 //go:linkname lastText C.llgo_hfpclient_last_text
 func lastText(buf *uint8, cap int32) int32
 

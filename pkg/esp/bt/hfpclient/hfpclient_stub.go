@@ -30,6 +30,15 @@ var retrieveSubscriber = func() int32 { return codeUnsupport }
 var sendDTMF = func(code int32) int32 { _ = code; return codeUnsupport }
 var sendNREC = func() int32 { return codeUnsupport }
 var requestLastVoiceTag = func() int32 { return codeUnsupport }
+var audioStart = func() int32 { return codeUnsupport }
+var audioStop = func() int32 { return codeUnsupport }
+var audioConnected = func() int32 { return 0 }
+var audioRead = func(buf *uint8, len int32) int32 { _, _ = buf, len; return -codeUnsupport }
+var audioWrite = func(buf *uint8, len int32) int32 { _, _ = buf, len; return -codeUnsupport }
+var audioStats = func(rxReceived, rxDelivered, rxDropped, txQueued, txSent *uint32) int32 {
+	*rxReceived, *rxDelivered, *rxDropped, *txQueued, *txSent = 0, 0, 0, 0, 0
+	return 0
+}
 var lastText = func(buf *uint8, cap int32) int32 { _, _ = buf, cap; return 0 }
 
 var nowMs = func() int32 { return int32(time.Now().UnixMilli()) }

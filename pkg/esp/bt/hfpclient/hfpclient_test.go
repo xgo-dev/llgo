@@ -18,6 +18,7 @@ func TestErrorSegments(t *testing.T) {
 		{ErrNotReady, 0x7812},
 		{ErrInitFailed, 0x7813},
 		{ErrDeinitFailed, 0x7814},
+		{ErrAudioNotStarted, 0x7815},
 		{ErrTimeout, 0x107},
 		{ErrInvalidArg, 0x102},
 		{ErrUnsupported, 0x7F00},
@@ -29,7 +30,8 @@ func TestErrorSegments(t *testing.T) {
 			t.Errorf("sentinel code = %#x, want %#x", got, tc.code)
 		}
 	}
-	if codeGlueABI&0xFF00 != 0x7800 || codeDeinitFailed&0xFF00 != 0x7800 {
+	if codeGlueABI&0xFF00 != 0x7800 || codeDeinitFailed&0xFF00 != 0x7800 ||
+		codeAudioNotStarted&0xFF00 != 0x7800 {
 		t.Error("sentinel left the 0x78xx segment")
 	}
 }
@@ -46,8 +48,16 @@ func TestHostBindingDefaults(t *testing.T) {
 		requestLastVoiceTag() != codeUnsupport {
 		t.Error("control defaults wrong")
 	}
-	if connected() != 0 {
+	if connected() != 0 || audioConnected() != 0 {
 		t.Error("connected default nonzero")
+	}
+	if audioStart() != codeUnsupport || audioStop() != codeUnsupport ||
+		audioRead(nil, 0) != -codeUnsupport || audioWrite(nil, 0) != -codeUnsupport {
+		t.Error("audio defaults wrong")
+	}
+	var ar, ad, aq, at uint32
+	if audioStats(&ar, &ad, &aq, &at, &at) != 0 || ar != 0 || ad != 0 || aq != 0 || at != 0 {
+		t.Error("audioStats default wrong")
 	}
 	if connect(nil) != codeUnsupport || disconnect(nil) != codeUnsupport ||
 		connectAudio(nil) != codeUnsupport || disconnectAudio(nil) != codeUnsupport ||
@@ -73,9 +83,10 @@ func TestErrOf(t *testing.T) {
 		t.Fatal("errOf(0) != nil")
 	}
 	for code, want := range map[int32]error{
-		codeTimeout:    ErrTimeout,
-		codeInvalidArg: ErrInvalidArg,
-		codeUnsupport:  ErrUnsupported,
+		codeTimeout:         ErrTimeout,
+		codeInvalidArg:      ErrInvalidArg,
+		codeUnsupport:       ErrUnsupported,
+		codeAudioNotStarted: ErrAudioNotStarted,
 	} {
 		if got := errOf(code); !errors.Is(got, want) {
 			t.Errorf("errOf(%#x) = %v, want %v", code, got, want)
@@ -139,6 +150,24 @@ func TestStubNotReady(t *testing.T) {
 	}
 	if got := LastText(); got != "" {
 		t.Errorf("LastText = %q, want empty", got)
+	}
+	if err := StartAudio(); !errors.Is(err, ErrNotReady) {
+		t.Errorf("StartAudio = %v, want ErrNotReady", err)
+	}
+	if err := StopAudio(); !errors.Is(err, ErrNotReady) {
+		t.Errorf("StopAudio = %v, want ErrNotReady", err)
+	}
+	if AudioConnected() {
+		t.Error("AudioConnected on host stub = true")
+	}
+	if n, err := ReadAudio([]byte{1}, 10); n != 0 || !errors.Is(err, ErrUnsupported) {
+		t.Errorf("ReadAudio stub = %d, %v", n, err)
+	}
+	if n, err := WriteAudio([]byte{1}); n != 0 || !errors.Is(err, ErrUnsupported) {
+		t.Errorf("WriteAudio stub = %d, %v", n, err)
+	}
+	if rx, del, drop, q, sent := AudioStats(); rx != 0 || del != 0 || drop != 0 || q != 0 || sent != 0 {
+		t.Error("AudioStats stub nonzero")
 	}
 }
 

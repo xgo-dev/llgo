@@ -33,6 +33,14 @@
  *
  * Text fields (numbers/operator) are copied into a seqlock snapshot read by
  * llgo_hfpclient_last_text; the ctrl ring itself stays integer-only.
+ *
+ * SCO audio: with WBS off and HCI SCO path (config below), Bluedroid uses the
+ * legacy pull callbacks (esp_hf_client_register_data_callback): incoming CVSD
+ * PCM is copied into a 1 KiB RX ring, outgoing packets are pulled into the
+ * stack's buffer from a 1 KiB TX ring. Both rings are ordinary static SRAM
+ * (2 KiB total) and callbacks only memcpy; Go drains/fills them from the app
+ * task. No Go scheduler entry, allocation, or blocking happens on the BTC/BTA
+ * task. 8 kHz / 16-bit / mono CVSD PCM is the wire format.
  */
 #if defined(ESP_PLATFORM)
 
@@ -64,6 +72,132 @@ static volatile int32_t s_slc_connected;
 static char s_text[HFP_TEXT_CAP];
 static volatile uint32_t s_text_len;
 static volatile uint32_t s_text_seq;
+
+/* ---- SCO CVSD PCM rings (HCI path, legacy pull callbacks) ---- */
+#define HFP_AUDIO_RING_SIZE 1024
+static uint8_t s_rx_ring[HFP_AUDIO_RING_SIZE];
+static uint8_t s_tx_ring[HFP_AUDIO_RING_SIZE];
+static volatile uint32_t s_rx_head; /* producer: BTC task */
+static volatile uint32_t s_rx_tail; /* consumer: Go AudioRead */
+static volatile uint32_t s_tx_head; /* producer: Go AudioWrite */
+static volatile uint32_t s_tx_tail; /* consumer: BTA task */
+static volatile uint32_t s_rx_received;
+static volatile uint32_t s_rx_delivered;
+static volatile uint32_t s_rx_dropped;
+static volatile uint32_t s_tx_queued;
+static volatile uint32_t s_tx_sent;
+static volatile int32_t s_audio_on;
+static volatile int32_t s_audio_connected;
+static volatile int32_t s_audio_cb_registered;
+static volatile uint32_t s_audio_gen;
+static volatile uint32_t s_audio_active;
+
+static uint32_t audio_free(uint32_t head, uint32_t tail)
+{
+    return (tail > head) ? (tail - head - 1)
+                         : (HFP_AUDIO_RING_SIZE - head + tail - 1);
+}
+
+static uint32_t audio_avail(uint32_t head, uint32_t tail)
+{
+    return (head >= tail) ? (head - tail)
+                          : (HFP_AUDIO_RING_SIZE - tail + head);
+}
+
+/* BTC task context: copy incoming CVSD PCM into the RX ring, never block. */
+static void hfp_audio_in_cb(const uint8_t *buf, uint32_t len)
+{
+    if (buf == NULL || len == 0 || !s_audio_on) {
+        return;
+    }
+    uint32_t gen = __atomic_load_n(&s_audio_gen, __ATOMIC_ACQUIRE);
+    __atomic_add_fetch(&s_audio_active, 1u, __ATOMIC_ACQ_REL);
+    if (!s_audio_on || __atomic_load_n(&s_audio_gen, __ATOMIC_ACQUIRE) != gen) {
+        __atomic_sub_fetch(&s_audio_active, 1u, __ATOMIC_ACQ_REL);
+        return;
+    }
+    s_rx_received += len;
+    uint32_t head = s_rx_head;
+    uint32_t tail = __atomic_load_n(&s_rx_tail, __ATOMIC_ACQUIRE);
+    uint32_t free_bytes = audio_free(head, tail);
+    uint32_t n = (len < free_bytes) ? len : free_bytes;
+    if (n > 0) {
+        uint32_t first = HFP_AUDIO_RING_SIZE - head;
+        if (first > n) {
+            first = n;
+        }
+        memcpy(&s_rx_ring[head], buf, first);
+        if (n > first) {
+            memcpy(&s_rx_ring[0], buf + first, n - first);
+        }
+        __atomic_store_n(&s_rx_head, (head + n) % HFP_AUDIO_RING_SIZE,
+                         __ATOMIC_RELEASE);
+    }
+    if (n < len) {
+        s_rx_dropped += (len - n);
+    }
+    __atomic_sub_fetch(&s_audio_active, 1u, __ATOMIC_ACQ_REL);
+}
+
+/* BTA task context: fill one outgoing SCO packet from the TX ring. The stack
+ * expects either the full requested size or 0; partial data is left queued. */
+static uint32_t hfp_audio_out_cb(uint8_t *buf, uint32_t len)
+{
+    if (buf == NULL || len == 0 || !s_audio_on || !s_audio_connected) {
+        return 0;
+    }
+    uint32_t gen = __atomic_load_n(&s_audio_gen, __ATOMIC_ACQUIRE);
+    __atomic_add_fetch(&s_audio_active, 1u, __ATOMIC_ACQ_REL);
+    if (!s_audio_on || !s_audio_connected ||
+        __atomic_load_n(&s_audio_gen, __ATOMIC_ACQUIRE) != gen) {
+        __atomic_sub_fetch(&s_audio_active, 1u, __ATOMIC_ACQ_REL);
+        return 0;
+    }
+    uint32_t head = __atomic_load_n(&s_tx_head, __ATOMIC_ACQUIRE);
+    uint32_t tail = s_tx_tail;
+    uint32_t avail = audio_avail(head, tail);
+    uint32_t n = 0;
+    if (avail >= len) {
+        n = len;
+        uint32_t first = HFP_AUDIO_RING_SIZE - tail;
+        if (first > n) {
+            first = n;
+        }
+        memcpy(buf, &s_tx_ring[tail], first);
+        if (n > first) {
+            memcpy(buf + first, &s_tx_ring[0], n - first);
+        }
+        __atomic_store_n(&s_tx_tail, (tail + n) % HFP_AUDIO_RING_SIZE,
+                         __ATOMIC_RELEASE);
+        s_tx_sent += n;
+    }
+    __atomic_sub_fetch(&s_audio_active, 1u, __ATOMIC_ACQ_REL);
+    return n;
+}
+
+static void hfp_audio_clear(void)
+{
+    s_rx_head = s_rx_tail = 0;
+    s_tx_head = s_tx_tail = 0;
+    s_rx_received = s_rx_delivered = s_rx_dropped = 0;
+    s_tx_queued = s_tx_sent = 0;
+}
+
+static void hfp_audio_stop(void)
+{
+    if (!s_audio_on) {
+        return;
+    }
+    s_audio_on = 0;
+    __atomic_add_fetch(&s_audio_gen, 1u, __ATOMIC_ACQ_REL);
+    for (int i = 0; i < 100; i++) {
+        if (__atomic_load_n(&s_audio_active, __ATOMIC_ACQUIRE) == 0) {
+            break;
+        }
+        vTaskDelay(1);
+    }
+    hfp_audio_clear();
+}
 
 static void hfp_set_text(const char *s)
 {
@@ -106,6 +240,7 @@ static void hfp_cb(esp_hf_client_cb_event_t event,
             s_hfp_pending = 0;
             s_hfp_deiniting = 0;
             s_slc_connected = 0;
+            s_audio_connected = 0;
         } else if (st == ESP_HF_INIT_FAIL) {
             s_hfp_on = 0;
             s_hfp_pending = 0;
@@ -129,6 +264,14 @@ static void hfp_cb(esp_hf_client_cb_event_t event,
                   param->conn_stat.remote_bda);
         break;
     case ESP_HF_CLIENT_AUDIO_STATE_EVT:
+        if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED ||
+            param->audio_stat.state ==
+                ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC) {
+            s_audio_connected = 1;
+        } else if (param->audio_stat.state ==
+                   ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED) {
+            s_audio_connected = 0;
+        }
         ctrl_push(42, (int32_t)param->audio_stat.state,
                   (uint32_t)param->audio_stat.sync_conn_handle,
                   (int32_t)param->audio_stat.preferred_frame_size,
@@ -222,6 +365,9 @@ int32_t llgo_hfpclient_enable(void)
     }
     s_hfp_pending = 1;
     s_slc_connected = 0;
+    s_audio_on = 0;
+    s_audio_connected = 0;
+    s_audio_cb_registered = 0;
     esp_err_t err = esp_hf_client_register_callback(hfp_cb);
     if (err == ESP_OK) {
         err = esp_hf_client_init();
@@ -242,9 +388,11 @@ int32_t llgo_hfpclient_disable(void)
     if (!s_hfp_on && !s_hfp_pending) {
         return ESP_ERR_INVALID_STATE;
     }
+    hfp_audio_stop();
     s_hfp_on = 0;
     s_hfp_pending = 0;
     s_slc_connected = 0;
+    s_audio_connected = 0;
     s_hfp_deiniting = 1;
     esp_err_t err = esp_hf_client_deinit();
     if (err != ESP_OK) {
@@ -441,6 +589,141 @@ int32_t llgo_hfpclient_request_last_voice_tag(void)
     return esp_hf_client_request_last_voice_tag_number();
 }
 
+int32_t llgo_hfpclient_audio_start(void)
+{
+    if (!s_ready || !s_hfp_on) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_audio_on) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_audio_cb_registered) {
+        esp_err_t err = esp_hf_client_register_data_callback(
+            hfp_audio_in_cb, hfp_audio_out_cb);
+        if (err != ESP_OK) {
+            return err;
+        }
+        s_audio_cb_registered = 1;
+    }
+    __atomic_add_fetch(&s_audio_gen, 1u, __ATOMIC_ACQ_REL);
+    for (int i = 0; i < 100; i++) {
+        if (__atomic_load_n(&s_audio_active, __ATOMIC_ACQUIRE) == 0) {
+            break;
+        }
+        vTaskDelay(1);
+    }
+    if (__atomic_load_n(&s_audio_active, __ATOMIC_ACQUIRE) != 0) {
+        return ESP_ERR_TIMEOUT;
+    }
+    hfp_audio_clear();
+    s_audio_on = 1;
+    return ESP_OK;
+}
+
+int32_t llgo_hfpclient_audio_stop(void)
+{
+    if (!s_audio_on) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    hfp_audio_stop();
+    return ESP_OK;
+}
+
+int32_t llgo_hfpclient_audio_connected(void)
+{
+    return s_audio_connected;
+}
+
+int32_t llgo_hfpclient_audio_read(uint8_t *buf, int32_t len)
+{
+    if (buf == NULL || len <= 0) {
+        return 0;
+    }
+    if (!s_audio_on) {
+        return -ESP_ERR_INVALID_STATE;
+    }
+    uint32_t head = __atomic_load_n(&s_rx_head, __ATOMIC_ACQUIRE);
+    uint32_t tail = s_rx_tail;
+    uint32_t avail = audio_avail(head, tail);
+    uint32_t n = (uint32_t)len;
+    if (n > avail) {
+        n = avail;
+    }
+    if (n > 0) {
+        uint32_t first = HFP_AUDIO_RING_SIZE - tail;
+        if (first > n) {
+            first = n;
+        }
+        memcpy(buf, &s_rx_ring[tail], first);
+        if (n > first) {
+            memcpy(buf + first, &s_rx_ring[0], n - first);
+        }
+        __atomic_store_n(&s_rx_tail, (tail + n) % HFP_AUDIO_RING_SIZE,
+                         __ATOMIC_RELEASE);
+        s_rx_delivered += n;
+    }
+    return (int32_t)n;
+}
+
+int32_t llgo_hfpclient_audio_write(const uint8_t *buf, int32_t len)
+{
+    if (len <= 0) {
+        return 0;
+    }
+    if (buf == NULL) {
+        return -ESP_ERR_INVALID_ARG;
+    }
+    if (!s_audio_on || !s_audio_connected) {
+        return -ESP_ERR_INVALID_STATE;
+    }
+    uint32_t head = s_tx_head;
+    uint32_t tail = __atomic_load_n(&s_tx_tail, __ATOMIC_ACQUIRE);
+    uint32_t free_bytes = audio_free(head, tail);
+    uint32_t n = (uint32_t)len;
+    if (n > free_bytes) {
+        n = free_bytes;
+    }
+    if (n > 0) {
+        uint32_t first = HFP_AUDIO_RING_SIZE - head;
+        if (first > n) {
+            first = n;
+        }
+        memcpy(&s_tx_ring[head], buf, first);
+        if (n > first) {
+            memcpy(&s_tx_ring[0], buf + first, n - first);
+        }
+        __atomic_store_n(&s_tx_head, (head + n) % HFP_AUDIO_RING_SIZE,
+                         __ATOMIC_RELEASE);
+        s_tx_queued += n;
+        esp_hf_client_outgoing_data_ready();
+    }
+    return (int32_t)n;
+}
+
+int32_t llgo_hfpclient_audio_stats(uint32_t *rx_received,
+                                   uint32_t *rx_delivered,
+                                   uint32_t *rx_dropped,
+                                   uint32_t *tx_queued,
+                                   uint32_t *tx_sent)
+{
+    if (rx_received) {
+        *rx_received = s_rx_received;
+    }
+    if (rx_delivered) {
+        *rx_delivered = s_rx_delivered;
+    }
+    if (rx_dropped) {
+        *rx_dropped = s_rx_dropped;
+    }
+    if (tx_queued) {
+        *tx_queued = s_tx_queued;
+    }
+    if (tx_sent) {
+        *tx_sent = s_tx_sent;
+    }
+    return 0;
+}
+
 int32_t llgo_hfpclient_last_text(uint8_t *buf, int32_t cap)
 {
     if (buf == NULL || cap <= 0) {
@@ -515,6 +798,19 @@ int32_t llgo_hfpclient_retrieve_subscriber(void) { return HFP_UNSUPPORTED; }
 int32_t llgo_hfpclient_send_dtmf(int32_t code) { (void)code; return HFP_UNSUPPORTED; }
 int32_t llgo_hfpclient_send_nrec(void) { return HFP_UNSUPPORTED; }
 int32_t llgo_hfpclient_request_last_voice_tag(void) { return HFP_UNSUPPORTED; }
+int32_t llgo_hfpclient_audio_start(void) { return HFP_UNSUPPORTED; }
+int32_t llgo_hfpclient_audio_stop(void) { return HFP_UNSUPPORTED; }
+int32_t llgo_hfpclient_audio_connected(void) { return 0; }
+int32_t llgo_hfpclient_audio_read(uint8_t *buf, int32_t len) { (void)buf; (void)len; return 0; }
+int32_t llgo_hfpclient_audio_write(const uint8_t *buf, int32_t len) { (void)buf; (void)len; return HFP_UNSUPPORTED; }
+int32_t llgo_hfpclient_audio_stats(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e) {
+    if (a) *a = 0;
+    if (b) *b = 0;
+    if (c) *c = 0;
+    if (d) *d = 0;
+    if (e) *e = 0;
+    return 0;
+}
 int32_t llgo_hfpclient_last_text(uint8_t *buf, int32_t cap) { (void)buf; (void)cap; return 0; }
 int32_t bt_hfp_teardown(void) { return 0; }
 

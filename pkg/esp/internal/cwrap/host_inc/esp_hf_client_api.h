@@ -259,6 +259,11 @@ typedef union {
 typedef void (*esp_hf_client_cb_t)(esp_hf_client_cb_event_t event,
                                    esp_hf_client_cb_param_t *param);
 
+typedef void (*esp_hf_client_incoming_data_cb_t)(const uint8_t *buf,
+                                                 uint32_t len);
+typedef uint32_t (*esp_hf_client_outgoing_data_cb_t)(uint8_t *buf,
+                                                     uint32_t len);
+
 esp_err_t esp_hf_client_register_callback(esp_hf_client_cb_t callback);
 esp_err_t esp_hf_client_init(void);
 esp_err_t esp_hf_client_deinit(void);
@@ -281,3 +286,6 @@ esp_err_t esp_hf_client_retrieve_subscriber_info(void);
 esp_err_t esp_hf_client_send_dtmf(char code);
 esp_err_t esp_hf_client_send_nrec(void);
 esp_err_t esp_hf_client_request_last_voice_tag_number(void);
+esp_err_t esp_hf_client_register_data_callback(esp_hf_client_incoming_data_cb_t recv,
+                                               esp_hf_client_outgoing_data_cb_t send);
+void esp_hf_client_outgoing_data_ready(void);
