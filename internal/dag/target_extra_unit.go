@@ -148,6 +148,7 @@ func (d *Driver) appendTargetExtraObjects(
 	native *toolchain.NativeToolchain,
 	cfg build.Config,
 	debugInfo bool,
+	libcFlags []string,
 	inputs *[]linker.Input,
 	inputDigests *[][32]byte,
 ) error {
@@ -183,7 +184,7 @@ func (d *Driver) appendTargetExtraObjects(
 		incDigest := digestTargetExtraIncludes(srcPath, srcData, target.ResolveLLGORoot())
 		key := computeNativeUnitCacheKey(
 			compilerPath, spec, native, "target.extra", filepath.Dir(srcPath), filepath.Base(srcPath),
-			srcData, incDigest, nil, nil, isCXX, debugInfo, false,
+			srcData, incDigest, nil, nil, isCXX, debugInfo, false, libcFlags,
 		)
 		ref, _, err := diskCache.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
 			localSrc := filepath.Join(workDir, filepath.Base(srcPath))
@@ -199,6 +200,7 @@ func (d *Driver) appendTargetExtraObjects(
 			if dir := filepath.Dir(srcPath); dir != "" {
 				extra = append(extra, "-I", dir)
 			}
+			extra = append(extra, libcFlags...)
 			return compileNativeUnitToObject(ctx, compilerPath, spec, native, localSrc, extra, debugInfo, workDir, out)
 		})
 		if err != nil {

@@ -455,7 +455,7 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 	if mixNativeShrinkWrapAndNoLTO(cgoKeyBase, true, true) == mixNativeShrinkWrapAndNoLTO(cgoKeyBase, true, false) {
 		t.Fatal("CGo preamble cache key must differ when forceNoLTO flips")
 	}
-	natKeyBase := computeNativeUnitCacheKey("clang", darwinSpec, nil, "example.com/p", "/tmp", "helper.c", []byte("int x(void){return 1;}"), [32]byte{}, nil, nil, false, false, false)
+	natKeyBase := computeNativeUnitCacheKey("clang", darwinSpec, nil, "example.com/p", "/tmp", "helper.c", []byte("int x(void){return 1;}"), [32]byte{}, nil, nil, false, false, false, nil)
 	if mixNativeShrinkWrapAndNoLTO(natKeyBase, true, false) == mixNativeShrinkWrapAndNoLTO(natKeyBase, false, false) {
 		t.Fatal("sibling native object cache key must differ when DisableShrinkWrap flips")
 	}

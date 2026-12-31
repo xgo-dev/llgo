@@ -407,6 +407,10 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
+	libc, err := resolveBaremetalLibc(prepared.spec, cfg)
+	if err != nil {
+		return nil, metrics, err
+	}
 
 	artifactKind := linker.InputObject
 	if ltoEnabled {
@@ -456,7 +460,7 @@ func (d *Driver) buildWithGraph(
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
 			hasNativeOrCgo = true
-			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap))
+			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap), libc.CFlags)
 			if nerr != nil {
 				return nil, metrics, nerr
 			}
@@ -506,6 +510,11 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
+	if effectiveCRT == linker.CRTNone {
+		// The target opted out of the C runtime (freestanding tag, -nostdlib
+		// in target LDFlags, libc "none"): do not drag libc archives back in.
+		libc.LDFlags = nil
+	}
 	allExtraLinkFlags := append(extraLinkFlags[:len(extraLinkFlags):len(extraLinkFlags)], prepared.ldSpec.ExtLDFlags...)
 	hasCInterop := detectCInterop(prepared, cgoFrameworks, cgoLibs, allExtraLinkFlags)
 	if effectiveCRT == linker.CRTNone && hasCInterop {
@@ -548,7 +557,7 @@ func (d *Driver) buildWithGraph(
 				pclnRefs = append(pclnRefs, entryRef)
 			}
 		}
-		if err := d.appendTargetExtraObjects(ctx, diskCache, prepared.spec, nativeTC, cfg, effDbg, &inputs, &inputDigests); err != nil {
+		if err := d.appendTargetExtraObjects(ctx, diskCache, prepared.spec, nativeTC, cfg, effDbg, libc.CFlags, &inputs, &inputDigests); err != nil {
 			return nil, metrics, err
 		}
 	}
@@ -560,6 +569,14 @@ func (d *Driver) buildWithGraph(
 
 	if !hasBuildIDFlag(prepared.ldSpec.ExtLDFlags) {
 		extraLinkFlags = ensureLinuxExternalBuildIDFlag(prepared.spec, cfg.PCLNMode, extraLinkFlags)
+	}
+	// The libc/rtlib archive flags stay out of the CRT probe above: the
+	// export's -nostdlib would make ResolveCRTMode report CRTNone for a
+	// target that does link against newlib. They still belong on the final
+	// link line (after the objects) so crt0, libc and compiler-rt resolve.
+	linkExtraFlags := extraLinkFlags
+	if len(libc.LDFlags) > 0 {
+		linkExtraFlags = append(append([]string{}, extraLinkFlags...), libc.LDFlags...)
 	}
 
 	wasmDeferStrip := prepared.spec.IsWasm() && cfg.PCLNMode == build.PCLNExternal
@@ -590,7 +607,7 @@ func (d *Driver) buildWithGraph(
 		ASan:              cfg.ASan,
 		MSan:              cfg.MSan,
 		PthreadStackSize:  cfg.PthreadStackSize,
-		ExtraFlags:        extraLinkFlags,
+		ExtraFlags:        linkExtraFlags,
 		ExtLD:             prepared.ldSpec.ExtLD,
 		ExtLDFlags:        prepared.ldSpec.ExtLDFlags,
 		NoDefaultLibs:     noDefaultLibs,
