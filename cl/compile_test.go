@@ -140,6 +140,12 @@ var embedTargetConfigs = []embedTargetConfig{
 				// The Ed25519 lazy-table fixture needs a GC heap and
 				// goroutines; the C3-basic budget cannot hold it.
 				"./_testgo/ed25519lazy",
+				// The DES/flate lazy-table fixture is another S3-emu
+				// fixture; the C3-basic budget cannot hold it either.
+				"./_testgo/desflate_lazy",
+				// mainstack ends in an early panic; the dedicated emu test
+				// runs it with the 6 KiB stack configuration.
+				"./_testgo/mainstack",
 			},
 			"./_testlibc": {
 				"./_testlibc/atomic", // output mismatch: baremetal newlib printf is the nano variant, which has no %lld support (fixture itself links; llgo's i64 vararg lowering is verified correct)
@@ -231,7 +237,9 @@ var embedTargetConfigs = []embedTargetConfig{
 				"./_testgo/osfile",
 				"./_testgo/fmtall",
 				"./_testgo/jsonpkg",
-				"./_testgo/ed25519lazy", // xtensa classic has no fiber goroutine scheduler
+				"./_testgo/ed25519lazy",   // xtensa classic has no fiber goroutine scheduler
+				"./_testgo/desflate_lazy", // xtensa classic has no fiber goroutine scheduler
+				"./_testgo/mainstack",     // ends in an early panic; dedicated emu test
 			},
 			"./_testlibc": {
 				"./_testlibc/atomic",  // output mismatch: baremetal newlib nano printf has no %lld support
