@@ -11,6 +11,10 @@
 #     `./internal/runtime/overlay/...`, `./internal/plan9asm/...`); their
 #     coverage is listed, not gated, since they are mostly shared upstream
 #     code,
+#   - the register-table cross-check (`pkg/esp/internal/regscheck`): every Go
+#     `*_regs_esp32*.go` constant that names an ESP-IDF SOC register or field
+#     is compared with the ESP-IDF headers; skipped when no IDF tree is found
+#     (set ESP_REQUIRE_REGSCHECK=1 to make that a failure),
 #   - the C source coverage gate (`pkg/esp/internal/ccov`): host harnesses
 #     built with clang `-fprofile-instr-generate -fcoverage-mapping` and
 #     measured with llvm-cov (>= 90% line coverage per measured C file; owned
@@ -37,7 +41,12 @@
 #                           ${TMPDIR:-/tmp}/llgo-esp-gate-dev
 #   ESP_COVER_MIN=90        Go coverage gate percentage (pkg/esp packages)
 #   ESP_REQUIRE_C_COV=1     fail instead of skip when clang/llvm-cov is missing
+#   ESP_REQUIRE_REGSCHECK=1 fail instead of skip when no ESP-IDF tree is found
+#   ESP_IDF_DIR=path        ESP-IDF tree for regscheck (default: ~/esp/idf-v611)
 #   ESP_EMU_TARGET=...      target used for the emu smoke (esp32c3-emu)
+#
+# Real-board smoke is a separate, optional script: dev/esp_hw_smoke.sh
+# (build + flash _demo/esp-hello-dev to a board and assert the console).
 #
 # The build matrix needs network/cache access for the crosscompile SDK
 # (newlib + compiler-rt bundles); once the cache is warm it is offline.
@@ -190,6 +199,22 @@ echo "== go vet (host)"
 if ! go vet ./pkg/esp/... ./target/...; then
 	echo "VET FAILED"
 	fail=1
+fi
+
+echo
+echo "== register tables vs ESP-IDF SOC headers (regscheck)"
+regs_rc=0
+regs_out="$(go run ./pkg/esp/internal/regscheck 2>&1)" || regs_rc=$?
+printf '%s\n' "$regs_out"
+if [[ "$regs_rc" != 0 ]]; then
+	echo "REGSCHECK FAILED"
+	fail=1
+elif [[ "$regs_out" == *"no ESP-IDF tree found"* ]]; then
+	echo "SKIP regscheck: no ESP-IDF tree (set ESP_IDF_DIR or pass an IDF tree in ~/esp/idf-v611)"
+	if [[ "${ESP_REQUIRE_REGSCHECK:-0}" == 1 ]]; then
+		echo "FAIL regscheck: ESP_REQUIRE_REGSCHECK=1"
+		fail=1
+	fi
 fi
 
 echo
