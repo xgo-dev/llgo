@@ -30,7 +30,10 @@ The arena diagnostics (`heap <stage> arenaFree arenaMin`) avoid the 5.8 KiB
 `runtime.MemStats` object, which would otherwise escape to the GC heap or
 cost `.bss`. The client transport uses 1 KiB read/write buffers and disables
 transparent compression: the default 4 KiB client buffers plus the gzip
-reader's 4 KiB buffer do not fit in the fragmented C3 heap.
+reader's 4 KiB buffer do not fit in the fragmented C3 heap, so a plain
+`http.Get` with the default transport still runs out of memory at the LAN
+gate on the C3 (the S3 PSRAM profile fits the defaults, see
+`_demo/esp-http-s3`).
 
 ## Gates
 
@@ -66,7 +69,7 @@ The demo is in the `dev/test_esp_demos.sh` matrix as
 
 ## Flash layout
 
-The image is 3,845,296 bytes (3.67 MiB), so it needs a 4 MiB flash layout
+The image is 3,851,536 bytes (3.67 MiB), so it needs a 4 MiB flash layout
 that the stock 1 MiB factory table (and the 2 MiB-configured bootloader on
 the dev board) cannot hold. Flash a 4 MiB-configured ESP-IDF second-stage
 bootloader at 0x0, and a partition table with a 0x3E0000 factory partition:
@@ -85,19 +88,38 @@ esptool --chip esp32c3 -p /dev/cu.usbmodem1201 --baud 921600 --after hard-reset 
 
 ## SRAM budget
 
-`net/http` pulls `crypto/tls` → `crypto/x509` → the FIPS crypto tables into
-the image: on the ESP32-C3 that is ~290 KiB of static `.data`/`.bss` against
-a 232 KiB SRAM band (`.data` + `.bss` + `.wifiarena` below `0x3FCBA000`).
+`net/http` pulls `crypto/tls` -> `crypto/x509` -> the FIPS crypto tables into
+the image. The C3 SRAM band below `0x3FCBA000` is 232 KiB for `.data` +
+`.bss` + `.wifiarena` + the Go GC heap window. With `-tags wifiarena48k` and
+the 6 KiB stack the linked sections are:
 
-- `internal/build/espdrom.go` moves the read-only Go tables (P-256
-  precomputation, x/text Unicode/IDNA, strconv, unicode, rand, cipher
-  tables...) into the flash DROM window: `.data` drops from 29,504 to
-  15,872 bytes.
+| section | bytes |
+|---|---:|
+| `.data` | 28,128 |
+| `.bss` | 66,248 |
+| `.wifiarena` | 49,152 |
+| GC heap window (`_heapStart 0x3fca30b0` .. `_heapEnd 0x3fcba000`) | 94,032 (Sys 91,920) |
+
+The `.wifiiram` band (48 KiB) holds 35,284; `.stack` is 16 KiB and the fiber
+stack pool 80 KiB.
+
+What makes it fit:
+
+- `internal/build/espdrom.go` moves the read-only, pointer-free Go tables
+  (P-256 precomputation, x/text Unicode/IDNA, strconv, unicode, cipher
+  tables...) into the flash DROM window; pointer-bearing tables stay in
+  `.data` so the collector still sees them.
 - The lazy Ed25519 basepoint tables (`runtime/_patch/crypto/internal/fips140/edwards25519`)
-  remove 38,400 bytes of `.bss` (`.bss` 143,296 → 104,896).
+  remove 38,400 bytes of `.bss`.
 - The FIPS entropy scratch buffer is 4 KiB.
+- The lwIP SRAM pool is 24 KiB on the C3, and static trims (lazy
+  `math/big.cacheBase10`, 32-entry symbol caches, 2-entry DNS table, 512 B
+  stdio pool) bring `.bss` to 66,248.
 
-That leaves `.data` 15,872 + `.bss` 104,896 + `.wifiarena` 61,440 =
-182,208 bytes, i.e. 55,360 bytes of GC heap (53,248 usable after the runtime's
-2 KiB libc reserve and guard gap) — enough for WiFi/DHCP and the start of the
-HTTP setup, but not enough to reach `http.Serve` or serve a connection.
+The GC heap is a non-moving block allocator (16-byte blocks): a 4 KiB
+request needs 256 contiguous blocks, and after the loopback gate the heap
+has ~13 KiB free but no such run. The default `http.Transport` allocates
+4 KiB read/write `bufio` buffers per connection and `compress/gzip` a 4 KiB
+reader, so a plain `http.Get` with the default transport still OOMs at the
+LAN gate on the C3. The demo sets `ReadBufferSize`/`WriteBufferSize` to
+1 KiB and `DisableCompression = true` to fit in the window.
