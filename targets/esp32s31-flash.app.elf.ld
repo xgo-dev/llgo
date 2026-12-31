@@ -21,8 +21,13 @@
 STACK_SIZE = 8K;
 
 /* SRAM kept for the Go collector heap above the OSAL SRAM arena (the arena
-   window is carved from the slack between .bss and this reserve). */
-OSAL_ARENA_HEAP_RESERVE = 24K;
+   window is carved from the slack between .bss and this reserve). The
+   collector's first heap segment is this reserve; once the heap outgrows it
+   the next segment comes from PSRAM (gc_segment_esp32s31flash.go), so 8 KiB
+   is enough for the boot-time objects and the rest of the SRAM goes to the
+   OSAL arena, which now holds the BT controller's SRAM-only objects (packed
+   20-bit buflinks, Bluedroid task stacks, DMA-caps allocations). */
+OSAL_ARENA_HEAP_RESERVE = 8K;
 
 /* Default entry point */
 ENTRY(_start)

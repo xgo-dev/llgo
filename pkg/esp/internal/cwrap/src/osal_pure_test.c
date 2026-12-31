@@ -209,6 +209,15 @@ static int test_osal_arena(void) {
     s_osal_arena.free_list = NULL;
     CHECK(osal_arena_malloc_sram(16) == NULL);
     s_osal_arena.free_list = sfl;
+    /* the SRAM-only calloc variant zeroes too, and fails without touching
+     * the PSRAM arena when the SRAM window is empty */
+    void *sc = osal_arena_calloc_sram(4, 8);
+    CHECK(sc != NULL);
+    for (int i = 0; i < 32; i++) CHECK(((uint8_t *)sc)[i] == 0);
+    osal_arena_free(sc);
+    s_osal_arena.free_list = NULL;
+    CHECK(osal_arena_calloc_sram(4, 8) == NULL);
+    s_osal_arena.free_list = sfl;
 
     /* realloc growth failure returns NULL and leaves the block intact */
     void *keep = osal_arena_malloc(16);

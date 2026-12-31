@@ -778,9 +778,16 @@ __attribute__((constructor)) static void llgo_idf_log_route(void) {
  * not have (add_region fails with ESP_ERR_NOT_FOUND without the soc
  * reserved-region table), so wrap the allocator entry points straight
  * onto the OSAL arena. */
+/* heap_caps.h (freertos shim): MALLOC_CAP_INTERNAL = 1<<7, MALLOC_CAP_DMA = 1<<8.
+ * A controller pool allocated with either cap is a DMA / internal-SRAM
+ * object; the PSRAM arena must not serve it. */
+#define LLGO_MALLOC_CAP_SRAM ((1u << 7) | (1u << 8))
 void *__wrap_heap_caps_malloc(unsigned long size, unsigned int caps) {
-    (void)caps;
     extern void *llgo_osal_blob_malloc(size_t);
+    extern void *llgo_osal_blob_malloc_sram(size_t);
+    if (caps & LLGO_MALLOC_CAP_SRAM) {
+        return llgo_osal_blob_malloc_sram((size_t)size);
+    }
     return llgo_osal_blob_malloc((size_t)size);
 }
 void __wrap_heap_caps_free(void *p) {
@@ -788,8 +795,11 @@ void __wrap_heap_caps_free(void *p) {
     llgo_osal_blob_free(p);
 }
 void *__wrap_heap_caps_calloc(unsigned long n, unsigned long size, unsigned int caps) {
-    (void)caps;
     extern void *llgo_osal_blob_calloc(size_t, size_t);
+    extern void *llgo_osal_blob_calloc_sram(size_t, size_t);
+    if (caps & LLGO_MALLOC_CAP_SRAM) {
+        return llgo_osal_blob_calloc_sram((size_t)n, (size_t)size);
+    }
     return llgo_osal_blob_calloc((size_t)n, (size_t)size);
 }
 

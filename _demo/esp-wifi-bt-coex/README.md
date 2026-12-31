@@ -22,9 +22,9 @@ USB-Serial/JTAG has no host), so a CP2102N bridge board shows the log.
 | item | value |
 |------|-------|
 | .data | 118,112 B |
-| .bss (incl. the arena window) | 305,664 B |
-| OSAL SRAM arena window (`__osal_arena_start`..`__osal_arena_end`) | 73,960 B |
-| collector SRAM heap (`_end`..`_stack_end`) | 24,576 B |
+| .bss (incl. the arena window) | 322,048 B |
+| OSAL SRAM arena window (`__osal_arena_start`..`__osal_arena_end`) | 131,304 B |
+| collector SRAM heap (`_end`..`_stack_end`) | 8,192 B |
 | OSAL arena PSRAM overflow (`s_osal_arena_low_mem`) | 512 KiB |
 | .psram_bss total | 622,240 B |
 
@@ -37,7 +37,10 @@ hard budget: the WiFi SRAM bump pool and the fiber pool share the same
 slack, and once the arena's SRAM window runs out the EMS buflink pointers
 land in PSRAM, where the 20-bit pack/unpack turns them into wild SRAM
 addresses (load fault inside `r_olc_hal_buflink_set_data`). Keep
-`WIFI_SRAM_SIZE` at 60 KiB and the fiber pool at 13 slots for that reason.
+`WIFI_SRAM_SIZE` at 60 KiB and the fiber pool at 8 x 8 KiB for that reason:
+the arena also carries the controller's SRAM-only set (btdm 64,656 B, six
+task stacks 45,568 B, elem mempool 2,804 B = 114,028 B), which leaves about
+17 KiB of slack in the 131,304 B window.
 
 ## How the coex build fits
 
@@ -51,20 +54,21 @@ addresses (load fault inside `r_olc_hal_buflink_set_data`). Keep
   another frame's worth of buffers on top
 - lwip FD table 16 (C side caps sockets at MEMP_NUM_NETCONN=12), the S31
   lwip SRAM fallback pool compiled out (`LP_SRAM_POOL_BYTES=0`), fiber
-  pool 13 x 8 KiB
+  pool 8 x 8 KiB (5 slots: one double + four single)
 - coex is armed once: the BT path arms it (`coex_pti_tab_ptr` non-zero),
   WiFi init skips its own coex_init; the coex schm osi slots forward to
   the coex library (the scheduler calls `_coex_schm_get_phase_by_idx`)
-- `OSAL_ARENA_HEAP_RESERVE` 24 KiB
+- `OSAL_ARENA_HEAP_RESERVE` 8 KiB (the collector's first SRAM segment; the
+  next segment comes from PSRAM)
 
 ## Verified stages (board run)
 
 ```
-stage0 boot:             arena: 472 / 611608   gcHeap: 13232 / 22464
-stage1 bt.Init:          arena: 110368 / 611608
-stage2 a2dpsrc.Enable:   arena: 114296 / 611608
+stage0 boot:             arena: 472 / 655592   gcHeap: 13152 / 15734720
+stage1 bt.Init:          arena: 112216 / 655592
+stage2 a2dpsrc.Enable:   arena: 115104 / 655592
 PASS wifi associated, ip 192.168.1.103
-stage3 wifi up:          arena: 129560 / 611608
+stage3 wifi up:          arena: 130688 / 655592
 ```
 
 with a2dpsrc.Connect still timing out on S31 (the BT ACL/AVDTP link is not

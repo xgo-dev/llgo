@@ -22,17 +22,15 @@ import (
 //
 // The pool lives in .bss next to the OSAL blob arena (which holds the blobs'
 // own allocations), so the GC window keeps only the Go-object share. The
-// size is capped by the SRAM window left between the BT modem's bottom
-// reserve and the ROM's top reserve (targets/esp32s31-flash.memory.ld):
-// 144 KiB pushed the DRAM totals past that window, so 112 KiB (a double
-// slot plus 12 single slots, matching the dozen-plus radio fibers) is the
-// largest pool that still leaves the collector a usable SRAM share; slots
-// that run out fall back to the collector heap.
-// 13 slots of the configured 8 KiB goroutine stack (1 double + 12 single):
-// the coexistence build needs the SRAM for the GC seed window. A spawn
-// beyond the pool falls back to the collector heap with the loud
-// [fiberpool] hint.
-var s31FiberPool [13 * 8192]byte
+// size is a budget decision inside the SRAM window between the BT modem's
+// bottom reserve and the ROM's top reserve (targets/esp32s31-flash.memory.ld):
+// the OSAL arena has to hold the BT controller's SRAM-only objects (the
+// packed 20-bit buflinks, the Bluedroid task backing stacks, DMA caps
+// allocations), so the pool is 64 KiB: one double slot (32 KiB, the main
+// goroutine) plus four single slots of the configured 8 KiB goroutine
+// stack. A spawn beyond the pool falls back to the collector heap with the
+// loud [fiberpool] hint.
+var s31FiberPool [8 * 8192]byte
 
 // Slot layout is derived from goroutineStackSize at init, so one array
 // serves every -goroutine-stack-size build: one double-size slot hosts the

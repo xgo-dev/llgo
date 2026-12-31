@@ -62,6 +62,7 @@ static int timer_arm_remote_calls, timer_arm_remote_rc = 1;
 static uint32_t last_remote_us;
 static int32_t last_remote_repeat;
 static int blob_mallocs, blob_frees, blob_callocs;
+static int blob_sram_mallocs, blob_sram_callocs;
 static int blob_malloc_fail;
 static int esp_timer_ms_rc = 1234;
 static int64_t esp_timer_us_rc = 1234567;
@@ -179,6 +180,12 @@ void *llgo_osal_blob_malloc(size_t size) {
 }
 void llgo_osal_blob_free(void *p) { blob_frees++; free(p); }
 void *llgo_osal_blob_calloc(size_t n, size_t s) { blob_callocs++; return calloc(n, s); }
+void *llgo_osal_blob_malloc_sram(size_t size) {
+    blob_sram_mallocs++;
+    if (blob_malloc_fail) return NULL;
+    return malloc(size);
+}
+void *llgo_osal_blob_calloc_sram(size_t n, size_t s) { blob_sram_callocs++; return calloc(n, s); }
 void esp_log_set_vprintf(int (*func)(const char *, char *)) {
     log_vprintf_set_calls++; log_vprintf_fn = func;
 }
@@ -645,6 +652,26 @@ int main(void) {
     CHECK(hcc != NULL && blob_callocs == 1);
     __wrap_heap_caps_free(hcc);
     CHECK(blob_frees == 2);
+
+    /* MALLOC_CAP_INTERNAL (1<<7) and MALLOC_CAP_DMA (1<<8) route to the
+     * SRAM-only blob allocators; caps without either bit keep the general
+     * PSRAM-first path. */
+    blob_mallocs = blob_callocs = blob_sram_mallocs = blob_sram_callocs = 0;
+    void *hci = __wrap_heap_caps_malloc(24, 1u << 7);
+    CHECK(hci != NULL && blob_sram_mallocs == 1 && blob_mallocs == 0);
+    __wrap_heap_caps_free(hci);
+    void *hcd = __wrap_heap_caps_malloc(24, 1u << 8);
+    CHECK(hcd != NULL && blob_sram_mallocs == 2 && blob_mallocs == 0);
+    __wrap_heap_caps_free(hcd);
+    void *hco = __wrap_heap_caps_malloc(24, 1u << 3);
+    CHECK(hco != NULL && blob_mallocs == 1 && blob_sram_mallocs == 2);
+    __wrap_heap_caps_free(hco);
+    void *hcs = __wrap_heap_caps_calloc(3, 8, (1u << 7) | (1u << 8));
+    CHECK(hcs != NULL && blob_sram_callocs == 1 && blob_callocs == 0);
+    __wrap_heap_caps_free(hcs);
+    void *hcp = __wrap_heap_caps_calloc(3, 8, 0);
+    CHECK(hcp != NULL && blob_callocs == 1 && blob_sram_callocs == 1);
+    __wrap_heap_caps_free(hcp);
     api_adv_hci_enableScanReqRxdVsEvent(true);
     api_conn_hci_enableChanMapUpdCompVsEvent(true);
     api_scan_hci_enableAdvDiscardVsEvent(true);

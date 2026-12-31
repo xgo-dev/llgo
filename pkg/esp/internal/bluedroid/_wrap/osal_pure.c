@@ -602,6 +602,13 @@ static void *osal_arena_calloc(size_t n, size_t size) {
     return p;
 }
 
+static void *osal_arena_calloc_sram(size_t n, size_t size) {
+    size_t total = n * size;
+    void *p = osal_arena_malloc_sram(total);
+    if (p) memset(p, 0, total);
+    return p;
+}
+
 static void *osal_arena_realloc(void *ptr, size_t size) {
     if (!ptr) return osal_arena_malloc(size);
     if (size == 0) {

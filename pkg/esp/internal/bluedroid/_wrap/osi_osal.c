@@ -911,33 +911,89 @@ static int osal_in_arena(const void *p) {
  * Arena blocks are never freed, matching the library task lifecycle. */
 extern void ets_delay_us(unsigned);
 void *llgo_osal_task_stack_alloc(unsigned long size) {
-    void *p = osal_arena_malloc((size_t)size);
+    /* Bluedroid task stacks stay in internal SRAM: the radio runs tasks
+     * while the flash cache can be off (NVS/OTA writes), and the OSAL
+     * context-switch path touches the stack without going through the
+     * cache. */
+    void *p = osal_arena_malloc_sram((size_t)size);
     extern int ets_printf(const char *, ...);
     ets_printf("[ARN] stack req=%u p=%p\n", (unsigned)size, p);
     return p;
 }
 
 /* The BT controller's own allocator (r_orca_* / btdm osal). Its objects
- * carry the pointers the controller packs into 20-bit SRAM words, so it
+ * carry the pointers the controller packs into 20-bit SRAM words, so they
  * must be served from the internal SRAM arena and never the PSRAM one
  * (a PSRAM buflink decodes to a wild SRAM address; see osal_pure.c). The
- * wrapper replaces the blob's wr_btdm_osal_malloc (linked with --wrap);
- * the generic malloc hook stays on the general PSRAM-first path. */
-void *__wrap_wr_btdm_osal_malloc(size_t size) {
-    void *p = osal_arena_malloc_sram(size);
+ * wrapper replaces the blob's wr_btdm_osal_malloc (linked with --wrap).
+ *
+ * The v6.1.1 signature is (uint32_t size, btdm_osal_malloc_flag_t flags):
+ * BTDM_OSAL_MALLOC_F_ALLOW_SPIRAM (bit 0) marks a request whose object is
+ * not a packed-pointer/DMA one and may live in PSRAM; everything else is
+ * SRAM-only. All callers in the linked blobs pass flags 0, so the SRAM-only
+ * path is what actually runs today. */
+#define BTDM_OSAL_MALLOC_F_ALLOW_SPIRAM 1u
+void *__wrap_wr_btdm_osal_malloc(uint32_t size, uint32_t flags) {
+    void *p;
+    if (flags & BTDM_OSAL_MALLOC_F_ALLOW_SPIRAM) {
+        p = osal_arena_malloc((size_t)size);
+    } else {
+        p = osal_arena_malloc_sram((size_t)size);
+    }
     if (p == NULL) {
         extern int ets_printf(const char *, ...);
-        ets_printf("[sram] btdm alloc FAIL %u\n", (unsigned)size);
+        ets_printf("[sram] btdm alloc FAIL %u flags=%u\n",
+                   (unsigned)size, (unsigned)flags);
         ets_delay_us(3000);
     }
     return p;
 }
 
+/* >0 while a blob path that allocates BTDM_OSAL_MALLOC_F_INTERNAL objects
+ * through plain malloc runs (btdm_osal_elem_mempool_init). */
+static int s_blob_sram_scope;
+
+/* btdm_osal_elem_mempool_init (329_btdm_osal_freertos.o) builds the
+ * controller's evt/evtq/co/sem/mutex mempools with plain malloc rather than
+ * wr_btdm_osal_malloc, although IDF asks for BTDM_OSAL_MALLOC_F_INTERNAL
+ * (MALLOC_CAP_INTERNAL|DMA). Run it under the SRAM-only scope. */
+int __real_btdm_osal_elem_mempool_init(void *elem_num);
+int __wrap_btdm_osal_elem_mempool_init(void *elem_num) {
+    int rc;
+    s_blob_sram_scope++;
+    rc = __real_btdm_osal_elem_mempool_init(elem_num);
+    s_blob_sram_scope--;
+    return rc;
+}
+
 void *llgo_osal_blob_malloc(size_t size) {
-    void *p = osal_arena_malloc(size);
+    void *p = s_blob_sram_scope ? osal_arena_malloc_sram(size)
+                                : osal_arena_malloc(size);
     extern int ets_printf(const char *, ...);
     if (p == NULL) {
         ets_printf("[M] FAIL %u\n", (unsigned)size);
+        ets_delay_us(3000);
+    }
+    return p;
+}
+
+/* heap_caps_malloc/calloc with MALLOC_CAP_INTERNAL or MALLOC_CAP_DMA:
+ * SRAM-only, never the PSRAM arena. */
+void *llgo_osal_blob_malloc_sram(size_t size) {
+    void *p = osal_arena_malloc_sram(size);
+    if (p == NULL) {
+        extern int ets_printf(const char *, ...);
+        ets_printf("[sram] caps alloc FAIL %u\n", (unsigned)size);
+        ets_delay_us(3000);
+    }
+    return p;
+}
+
+void *llgo_osal_blob_calloc_sram(size_t n, size_t size) {
+    void *p = osal_arena_calloc_sram(n, size);
+    if (p == NULL) {
+        extern int ets_printf(const char *, ...);
+        ets_printf("[sram] caps calloc FAIL %u*%u\n", (unsigned)n, (unsigned)size);
         ets_delay_us(3000);
     }
     return p;
