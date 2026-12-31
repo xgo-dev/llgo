@@ -79,8 +79,11 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	// Go funcval directly to a blocking foreign C call (entering CStateInC),
 	// root every incoming pointer-bearing parameter (both scalar/small-aggregate
 	// slots and by-value large-aggregate ShadowRanges) in a balanced shadow
-	// frame BEFORE calling C and pop it AFTER returning on both normal return
-	// and unwind exits.
+	// frame BEFORE calling C, root pointer-bearing C return values (both direct
+	// SSA return slots and sret ShadowRanges) BEFORE emitCCallExit /
+	// runtime.exitsyscall, and pop the frame AFTER returning on both normal
+	// return and unwind exits.
+	elideCCallState := pl.canElideCCallState()
 	type wrapPtrRef struct {
 		idx  int
 		path []int
@@ -89,8 +92,14 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		idx     int
 		rttiSym string
 	}
-	var paramPtrs []wrapPtrRef
+	type wrapRetRangeRef struct {
+		offset  int64
+		rttiSym string
+	}
+	var paramPtrs, retPtrs []wrapPtrRef
 	var paramRanges []wrapRangeRef
+	var retRanges []wrapRetRangeRef
+	var nSlots, nRanges int
 	var wrapFrame ssa.ValueID
 	if !nonBlock && pl.opts.GCCaps.NeedsShadowRoots {
 		for i := range sigType.NumParams() {
@@ -111,10 +120,39 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 				paramPtrs = append(paramPtrs, wrapPtrRef{idx: i, path: p})
 			}
 		}
-		if len(paramPtrs) > 0 || len(paramRanges) > 0 {
+		if !elideCCallState {
+			if !goLS.hasSRet {
+				for i := range sigType.NumResults() {
+					rt := sigType.Result(i)
+					for _, p := range pl.tl.ptrExtractPaths(rt) {
+						retPtrs = append(retPtrs, wrapPtrRef{idx: i, path: p})
+					}
+				}
+			} else {
+				for i := range sigType.NumResults() {
+					rt := sigType.Result(i)
+					if !rt.HasPointers() {
+						continue
+					}
+					sym := reflectdata.TypeSymbol(pl.pkg.PkgPath(), rt)
+					if sym == "" || !pl.seenGlobals[sym] {
+						sym = pl.internTypeGCRTTI(rt)
+					}
+					if sym != "" {
+						retRanges = append(retRanges, wrapRetRangeRef{
+							offset:  goLS.sretResultOffset[i],
+							rttiSym: sym,
+						})
+					}
+				}
+			}
+		}
+		nSlots = max(len(paramPtrs), len(retPtrs))
+		nRanges = max(len(paramRanges), len(retRanges))
+		if nSlots > 0 || nRanges > 0 {
 			frameSz := pl.tl.shadowHeaderSize() +
-				int64(len(paramPtrs))*pl.tl.wordSize +
-				int64(len(paramRanges))*2*pl.tl.wordSize
+				int64(nSlots)*pl.tl.wordSize +
+				int64(nRanges)*2*pl.tl.wordSize
 			wrapFrame = wrapFn.AddValue(b0, lir.OpStackAlloc, pl.tl.ptrT, frameSz, "gowrap_gc_frame")
 			wrapFn.Value(wrapFrame).AddFlags(lir.EncodeAlignFlag(pl.tl.wordSize))
 		}
@@ -123,31 +161,97 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		if wrapFrame == ssa.NoValue {
 			return
 		}
-		for s, pr := range paramPtrs {
-			pv := emitExtractLIRPtrPath(wrapFn, b0, params[pr.idx+goLS.paramOffset], pr.path, pl.tl.ptrT)
+		var nullPtr ssa.ValueID
+		getNull := func() ssa.ValueID {
+			if nullPtr == ssa.NoValue {
+				nullPtr = wrapFn.AddValue(b0, lir.OpConstNull, pl.tl.ptrT, 0, "")
+			}
+			return nullPtr
+		}
+		// Zero-initialize any extra result-only slots BEFORE pushing the shadow
+		// frame so GC during the C call never scans uninitialized stack garbage.
+		for s := range nSlots {
+			var pv ssa.ValueID
+			if s < len(paramPtrs) {
+				pr := paramPtrs[s]
+				pv = emitExtractLIRPtrPath(wrapFn, b0, params[pr.idx+goLS.paramOffset], pr.path, pl.tl.ptrT)
+			} else {
+				pv = getNull()
+			}
 			sp := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, pl.tl.shadowSlotOffset(int32(s)), "", wrapFrame)
 			_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", sp, pv)
 		}
-		pushSym := gcshadow.PushHelperName(int32(len(paramPtrs)))
-		if len(paramPtrs) > 4 || len(paramRanges) > 0 {
+		pushSym := gcshadow.PushHelperName(int32(nSlots))
+		if nSlots > 4 || nRanges > 0 {
 			nsPtr := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, pl.tl.sfLayout.NSlotsOffset, "", wrapFrame)
-			_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, 4, "", nsPtr, wrapFn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, int64(len(paramPtrs)), ""))
+			_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, 4, "", nsPtr, wrapFn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, int64(nSlots), ""))
 			nrPtr := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, pl.tl.sfLayout.NRangesOffset, "", wrapFrame)
-			_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, 4, "", nrPtr, wrapFn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, int64(len(paramRanges)), ""))
-			rangesOff := pl.tl.shadowSlotOffset(int32(len(paramPtrs)))
-			for ri, rr := range paramRanges {
-				basePtr := params[rr.idx+goLS.paramOffset]
-				rttiPtr := wrapFn.AddValue(b0, lir.OpSymAddr, pl.tl.ptrT, 0, rr.rttiSym)
+			_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, 4, "", nrPtr, wrapFn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, int64(nRanges), ""))
+			rangesOff := pl.tl.shadowSlotOffset(int32(nSlots))
+			for ri := range nRanges {
 				rrOff := rangesOff + int64(ri)*2*pl.tl.wordSize
 				bDst := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, rrOff, "shadow.range.base", wrapFrame)
-				_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", bDst, basePtr)
 				rDst := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, rrOff+pl.tl.wordSize, "shadow.range.rtti", wrapFrame)
-				_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", rDst, rttiPtr)
+				if ri < len(paramRanges) {
+					rr := paramRanges[ri]
+					basePtr := params[rr.idx+goLS.paramOffset]
+					rttiPtr := wrapFn.AddValue(b0, lir.OpSymAddr, pl.tl.ptrT, 0, rr.rttiSym)
+					_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", bDst, basePtr)
+					_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", rDst, rttiPtr)
+				} else {
+					_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", bDst, getNull())
+					_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", rDst, getNull())
+				}
 			}
 			pushSym = "runtime.gcPushN"
 		}
 		pushCall := wrapFn.AddValue(b0, lir.OpCall, pl.tl.voidT, 0, pushSym, tlsVal, wrapFrame)
 		wrapFn.Value(pushCall).AddFlags(lir.FlagNoUnwind)
+	}
+	emitRootWrapResults := func(blk ssa.BlockID, retVals []ssa.ValueID) {
+		if wrapFrame == ssa.NoValue || (len(retPtrs) == 0 && len(retRanges) == 0) {
+			return
+		}
+		var nullPtr ssa.ValueID
+		getNull := func() ssa.ValueID {
+			if nullPtr == ssa.NoValue {
+				nullPtr = wrapFn.AddValue(blk, lir.OpConstNull, pl.tl.ptrT, 0, "")
+			}
+			return nullPtr
+		}
+		if len(retPtrs) > 0 {
+			for s := range nSlots {
+				var val ssa.ValueID
+				if s < len(retPtrs) {
+					rp := retPtrs[s]
+					val = emitExtractLIRPtrPath(wrapFn, blk, retVals[rp.idx], rp.path, pl.tl.ptrT)
+				} else {
+					val = getNull()
+				}
+				sp := wrapFn.AddValue(blk, lir.OpFieldPtr, pl.tl.ptrT, pl.tl.shadowSlotOffset(int32(s)), "", wrapFrame)
+				_ = wrapFn.AddValue(blk, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", sp, val)
+			}
+		}
+		if len(retRanges) > 0 {
+			rangesOff := pl.tl.shadowSlotOffset(int32(nSlots))
+			for ri := range nRanges {
+				rrOff := rangesOff + int64(ri)*2*pl.tl.wordSize
+				bDst := wrapFn.AddValue(blk, lir.OpFieldPtr, pl.tl.ptrT, rrOff, "shadow.range.base", wrapFrame)
+				if ri < len(retRanges) {
+					rr := retRanges[ri]
+					basePtr := params[0]
+					if rr.offset > 0 {
+						basePtr = wrapFn.AddValue(blk, lir.OpFieldPtr, pl.tl.ptrT, rr.offset, "", params[0])
+					}
+					rttiPtr := wrapFn.AddValue(blk, lir.OpSymAddr, pl.tl.ptrT, 0, rr.rttiSym)
+					_ = wrapFn.AddValue(blk, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", bDst, basePtr)
+					rDst := wrapFn.AddValue(blk, lir.OpFieldPtr, pl.tl.ptrT, rrOff+pl.tl.wordSize, "shadow.range.rtti", wrapFrame)
+					_ = wrapFn.AddValue(blk, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", rDst, rttiPtr)
+				} else {
+					_ = wrapFn.AddValue(blk, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", bDst, getNull())
+				}
+			}
+		}
 	}
 	emitPopWrapFrame := func(blk ssa.BlockID, tlsVal ssa.ValueID) {
 		if wrapFrame == ssa.NoValue {
@@ -167,19 +271,21 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		}
 	}
 
-	emitRet := func(blk ssa.BlockID, callVal ssa.ValueID) {
+	extractRetVals := func(blk ssa.BlockID, callVal ssa.ValueID) []ssa.ValueID {
 		if goLS.hasSRet || len(goLS.sig.Results) == 0 {
-			wrapFn.SetBlock(blk, lir.BlockRet, nil, nil)
-			return
+			return nil
 		}
 		if len(goLS.sig.Results) == 1 {
-			wrapFn.SetBlock(blk, lir.BlockRet, []ssa.ValueID{callVal}, nil)
-			return
+			return []ssa.ValueID{callVal}
 		}
 		retVals := make([]ssa.ValueID, len(goLS.sig.Results))
 		for i, rt := range goLS.sig.Results {
 			retVals[i] = wrapFn.AddValue(blk, lir.OpSelectN, rt, int64(i), "", callVal)
 		}
+		return retVals
+	}
+	emitRet := func(blk ssa.BlockID, callVal ssa.ValueID) {
+		retVals := extractRetVals(blk, callVal)
 		wrapFn.SetBlock(blk, lir.BlockRet, retVals, nil)
 	}
 
@@ -197,7 +303,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		return pl.internFuncVal(wrapSym), nil
 	}
 
-	if pl.canElideCCallState() {
+	if elideCCallState {
 		if wrapFrame == ssa.NoValue {
 			cid := wrapFn.AddValue(b0, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
 			if cLS.needsCallSig() {
@@ -254,9 +360,18 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	bResume := wrapFn.AddBlock()
 	wrapFn.SetBlock(bCall, lir.BlockInvoke, []ssa.ValueID{cid}, []ssa.BlockID{bNorm, bUnw})
 
+	var retVals []ssa.ValueID
+	if len(retPtrs) > 0 {
+		retVals = extractRetVals(bNorm, cid)
+	}
+	emitRootWrapResults(bNorm, retVals)
 	_, _, _ = emitCCallExit(wrapFn, pl.tl, bNorm, bRet, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, true, asymTarget)
 	emitPopWrapFrame(bRet, tlsVal)
-	emitRet(bRet, cid)
+	if len(retPtrs) > 0 {
+		wrapFn.SetBlock(bRet, lir.BlockRet, retVals, nil)
+	} else {
+		emitRet(bRet, cid)
+	}
 
 	ex := wrapFn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
 	if asymTarget {

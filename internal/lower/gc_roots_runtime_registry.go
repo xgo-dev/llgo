@@ -54,14 +54,6 @@ type RuntimeGCRootEntry struct {
 	Reason     string // Required non-empty rationale
 }
 
-// LookupRuntimeGCRoot returns the registry entry for sym (full GoIR symbol
-// name such as "runtime.rtArgs", "os.executablePath", or
-// "internal/runtime/maps.errNilAssign").
-func LookupRuntimeGCRoot(sym string) (RuntimeGCRootEntry, bool) {
-	e, ok := runtimeGCRootRegistry[sym]
-	return e, ok
-}
-
 // RuntimeGCRootRegistry returns a fresh copy of the exhaustive runtime global
 // GC-root classification table for compile-time and test audits.
 func RuntimeGCRootRegistry() map[string]RuntimeGCRootEntry {
@@ -127,6 +119,17 @@ func isCompilerSynthesizedRuntimeGlobal(g goir.Global) bool {
 	return strings.HasPrefix(g.Sym, "rtti.")
 }
 
+func classifyRuntimeGCRootEntry(sym string, entry RuntimeGCRootEntry) (bool, error) {
+	switch entry.Class {
+	case RuntimeGCRootCompiler:
+		return true, nil
+	case RuntimeGCRootExplicitScanner, RuntimeGCRootUnmanaged:
+		return false, nil
+	default:
+		return false, fmt.Errorf("lower: invalid GC-root class %s (%d) for runtime global %q in runtimeGCRootRegistry", entry.Class, entry.Class, sym)
+	}
+}
+
 // classifyGCTrackedGlobal determines whether g belongs in <pkg>.$gcRoots.
 // For package runtime, every non-synthesized mutable pointer-bearing global
 // must be explicitly classified in runtimeGCRootRegistry; an unclassified
@@ -148,7 +151,7 @@ func classifyGCTrackedGlobal(pkg *goir.Package, g goir.Global) (tracked bool, er
 	if !ok {
 		return false, fmt.Errorf("lower: unclassified mutable pointer-bearing runtime global %q; classify in runtimeGCRootRegistry", g.Sym)
 	}
-	return entry.Class == RuntimeGCRootCompiler, nil
+	return classifyRuntimeGCRootEntry(g.Sym, entry)
 }
 
 func rtCompiler(reason string) RuntimeGCRootEntry {

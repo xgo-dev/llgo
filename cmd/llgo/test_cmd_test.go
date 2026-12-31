@@ -75,6 +75,18 @@ func TestCLITestHelpAndUsage(t *testing.T) {
 			t.Fatalf("llgo help test missing %q:\n%s", want, helpText)
 		}
 	}
+	if strings.Contains(helpText, "alias for -cpu") {
+		t.Fatalf("llgo help test must not describe -mcpu as alias for -cpu:\n%s", helpText)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"help", "build"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("llgo help build exited %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "override target CPU (alias for -cpu)") {
+		t.Fatalf("llgo help build missing -mcpu alias help:\n%s", out.String())
+	}
 }
 
 func TestParseTestCLIArgs(t *testing.T) {
@@ -243,6 +255,35 @@ func TestParseTestCLIArgs(t *testing.T) {
 		}
 		if !cfgRace.Cover || cfgRace.CoverMode != "atomic" || cfgRace.Test.CoverProfile != "race.out" {
 			t.Fatalf("unexpected race cover config: cover=%v mode=%q profile=%q", cfgRace.Cover, cfgRace.CoverMode, cfgRace.Test.CoverProfile)
+		}
+	})
+
+	t.Run("goflags_cpu_and_mcpu_disambiguation", func(t *testing.T) {
+		t.Setenv("LLGOENV", "off")
+		t.Setenv("GOFLAGS", "-cpu=1,4 -mcpu=cortex-m4")
+		var errBuf bytes.Buffer
+		cfg, _, _, err := parseTestCLIArgsWithEnv([]string{"."}, wd, map[string]string{}, &errBuf)
+		if err != nil {
+			t.Fatalf("parseTestCLIArgsWithEnv(GOFLAGS=-cpu=1,4 -mcpu=cortex-m4): %v", err)
+		}
+		if cfg.Test.CPU != "1,4" || cfg.Target.CPU != "cortex-m4" {
+			t.Fatalf("got Test.CPU=%q Target.CPU=%q, want 1,4 / cortex-m4", cfg.Test.CPU, cfg.Target.CPU)
+		}
+
+		// -test.cpu in GOFLAGS routes to llgo test -cpu.
+		t.Setenv("GOFLAGS", "-test.cpu=2,8")
+		cfg, _, _, err = parseTestCLIArgsWithEnv([]string{"."}, wd, map[string]string{}, &errBuf)
+		if err != nil {
+			t.Fatalf("parseTestCLIArgsWithEnv(GOFLAGS=-test.cpu=2,8): %v", err)
+		}
+		if cfg.Test.CPU != "2,8" || cfg.Target.CPU != "" {
+			t.Fatalf("got Test.CPU=%q Target.CPU=%q, want 2,8 / empty", cfg.Test.CPU, cfg.Target.CPU)
+		}
+
+		// Target-CPU name in GOFLAGS=-cpu=... fails closed in llgo test with -mcpu hint.
+		t.Setenv("GOFLAGS", "-cpu=cortex-m4")
+		if _, _, _, err := parseTestCLIArgsWithEnv([]string{"."}, wd, map[string]string{}, &errBuf); err == nil || !strings.Contains(err.Error(), "-mcpu") {
+			t.Fatalf("expected -mcpu hint error for GOFLAGS=-cpu=cortex-m4 in llgo test, got %v", err)
 		}
 	})
 

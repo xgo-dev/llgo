@@ -58,8 +58,14 @@ func rtSTWSnapPrepare() {
 //go:nowritebarrierrec
 func rtSTWSnapRelease() {
 	rtAtomicStoreSeq32(&rtWinSTWSnapActive, 0)
+	spins := 0
 	for rtAtomicLoadSeq32(&rtWinSTWSnapBusy) != 0 {
-		rtProcPause()
+		spins++
+		if spins < 64 {
+			rtProcPause()
+		} else {
+			osYield()
+		}
 	}
 	raw := rtAtomicXchgPtr(&rtWinSTWSnapPtr, nil)
 	bytes := rtWinSTWSnapBytes

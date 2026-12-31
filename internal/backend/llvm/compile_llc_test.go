@@ -87,7 +87,7 @@ func TestConcurrentDirectLLCO0WaitsForCC1ProbeAndPreservesELFRelocModel(t *testi
 		t.Skip("direct -cc1 probe is Unix-only")
 	}
 
-	// Clear process-wide probe cache so the first concurrent -O0 wave forces a
+	// Clear process-wide probe cache so the first concurrent -O0 burst forces a
 	// fresh clang -### probe under high contention.
 	memClangProbeMu.Lock()
 	clear(memClangProbes)
@@ -102,6 +102,9 @@ func TestConcurrentDirectLLCO0WaitsForCC1ProbeAndPreservesELFRelocModel(t *testi
 	defer b.Close()
 	if b.ClangPath() == "" {
 		t.Skip("clang not found on PATH")
+	}
+	if b.llcPath == "" {
+		t.Skip("sibling llc unavailable")
 	}
 
 	spec := &target.Spec{GOOS: "linux", GOARCH: "arm64"}
@@ -121,9 +124,13 @@ func TestConcurrentDirectLLCO0WaitsForCC1ProbeAndPreservesELFRelocModel(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantReloc := ""
-	if probe := b.probeCC1Template(baseArgs, false, false); probe.Valid {
-		wantReloc = extractCC1ValueFlag(probe.Args, "-mrelocation-model")
+	probe := b.probeCC1Template(baseArgs, false, false)
+	if !probe.Valid {
+		t.Fatalf("probeCC1Template(%v) returned Valid=false", baseArgs)
+	}
+	wantReloc := extractCC1ValueFlag(probe.Args, "-mrelocation-model")
+	if wantReloc == "" {
+		t.Fatalf("probeCC1Template missing -mrelocation-model in %v", probe.Args)
 	}
 
 	// Build a CGU mirroring read-only RTTI descriptors (constant global with an
@@ -142,6 +149,9 @@ func TestConcurrentDirectLLCO0WaitsForCC1ProbeAndPreservesELFRelocModel(t *testi
 			{Offset: 0, Sym: "rtti.gcdata.01", Kind: lir.RelocAbsPtr},
 		},
 	})
+	if !b.canUseDirectLLC(cgu, rt, opts) {
+		t.Fatalf("expected canUseDirectLLC=true with sibling llc %q for %s", b.llcPath, rt.triple)
+	}
 
 	// 1. Concurrent syncProbe callers must singleflight and all observe Valid=true.
 	const workers = 16
@@ -171,8 +181,9 @@ func TestConcurrentDirectLLCO0WaitsForCC1ProbeAndPreservesELFRelocModel(t *testi
 		}
 	})
 
-	// 2. Concurrent -O0 CompileCGU on a cold cc1Cache must never emit non-PIC
-	//    .rodata relocations when clang defaults to PIC/PIE.
+	// 2. Concurrent -O0 CompileCGU on a cold cc1Cache must use direct llc with
+	//    the probed relocation model and never emit non-PIC .rodata relocations
+	//    when clang defaults to PIC/PIE.
 	t.Run("ConcurrentCompileCGU", func(t *testing.T) {
 		b.cc1Mu.Lock()
 		clear(b.cc1Cache)
@@ -197,12 +208,14 @@ func TestConcurrentDirectLLCO0WaitsForCC1ProbeAndPreservesELFRelocModel(t *testi
 		close(startCompile)
 		wg.Wait()
 
+		llcArgs, ok := b.lookupLLCArgs(baseArgs, rt, opts, "/tmp/out.o")
+		if !ok || !slices.Contains(llcArgs, "-relocation-model="+wantReloc) {
+			t.Fatalf("lookupLLCArgs = (%v, %v), want ok=true with -relocation-model=%s", llcArgs, ok, wantReloc)
+		}
+
 		for i := range workers {
 			if errs[i] != nil {
 				t.Fatalf("worker %d CompileCGU failed: %v", i, errs[i])
-			}
-			if wantReloc != "pic" {
-				continue
 			}
 			ef, err := elf.NewFile(bytes.NewReader(objs[i]))
 			if err != nil {
@@ -212,7 +225,7 @@ func TestConcurrentDirectLLCO0WaitsForCC1ProbeAndPreservesELFRelocModel(t *testi
 			for _, sec := range ef.Sections {
 				if strings.Contains(sec.Name, "rtti.type.func.llcpic") && sec.Type == elf.SHT_PROGBITS {
 					found = true
-					if strings.HasPrefix(sec.Name, ".rodata") || sec.Flags&elf.SHF_WRITE == 0 {
+					if wantReloc == "pic" && (strings.HasPrefix(sec.Name, ".rodata") || sec.Flags&elf.SHF_WRITE == 0) {
 						t.Fatalf("worker %d emitted non-PIC read-only section %q (flags=%v) for relocated constant global under -mrelocation-model pic", i, sec.Name, sec.Flags)
 					}
 				}
