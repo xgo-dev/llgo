@@ -69,7 +69,7 @@ func (g *EventGroup) Wait(h Hooks, bitsToWaitFor uint32, clearOnExit, waitForAll
 	if g == nil || h == nil {
 		return 0
 	}
-	start := h.NowUs()
+	budget := StartWait(h, timeoutUs, forever)
 	for {
 		g.mu.Lock()
 		if g.deleted {
@@ -91,7 +91,7 @@ func (g *EventGroup) Wait(h Hooks, bitsToWaitFor uint32, clearOnExit, waitForAll
 			return snapshot
 		}
 		g.mu.Unlock()
-		if !block || (!forever && h.NowUs()-start >= timeoutUs) {
+		if !block || budget.Expired(h) {
 			return snapshot
 		}
 		if !h.Yield() {

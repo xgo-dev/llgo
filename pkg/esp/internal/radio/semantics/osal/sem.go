@@ -82,7 +82,7 @@ func (s *Semaphore) Take(h Hooks, timeoutUs uint64, forever, block bool) bool {
 		h.Yield()
 		return false
 	}
-	start := h.NowUs()
+	budget := StartWait(h, timeoutUs, forever)
 	for {
 		if s.TryTake() {
 			return true
@@ -90,7 +90,7 @@ func (s *Semaphore) Take(h Hooks, timeoutUs uint64, forever, block bool) bool {
 		if s.deleted.Load() {
 			return false
 		}
-		if !forever && h.NowUs()-start >= timeoutUs {
+		if budget.Expired(h) {
 			return false
 		}
 		if !h.Yield() {

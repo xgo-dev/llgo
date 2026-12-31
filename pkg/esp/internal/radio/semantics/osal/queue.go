@@ -96,7 +96,7 @@ func (q *Queue) Send(h Hooks, item []byte, timeoutUs uint64, forever, block, fro
 		h.Yield()
 		return false
 	}
-	start := h.NowUs()
+	budget := StartWait(h, timeoutUs, forever)
 	for {
 		if q.trySend(item, front) {
 			return true
@@ -104,7 +104,7 @@ func (q *Queue) Send(h Hooks, item []byte, timeoutUs uint64, forever, block, fro
 		if q.deleted {
 			return false
 		}
-		if !forever && h.NowUs()-start >= timeoutUs {
+		if budget.Expired(h) {
 			return false
 		}
 		if !h.Yield() {
@@ -145,7 +145,7 @@ func (q *Queue) Recv(h Hooks, out []byte, timeoutUs uint64, forever, block bool)
 		h.Yield()
 		return false
 	}
-	start := h.NowUs()
+	budget := StartWait(h, timeoutUs, forever)
 	for {
 		if q.tryRecv(out) {
 			return true
@@ -153,7 +153,7 @@ func (q *Queue) Recv(h Hooks, out []byte, timeoutUs uint64, forever, block bool)
 		if q.deleted {
 			return false
 		}
-		if !forever && h.NowUs()-start >= timeoutUs {
+		if budget.Expired(h) {
 			return false
 		}
 		if !h.Yield() {

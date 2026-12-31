@@ -451,3 +451,27 @@ func TestPreserveTask(t *testing.T) {
 		t.Fatalf("Set calls=%d, want 2", len(id.set))
 	}
 }
+
+func TestWaitBudget(t *testing.T) {
+	h := &fakeHooks{now: 100}
+	b := StartWait(h, 50, false)
+	if b.Expired(h) {
+		t.Fatal("budget should not expire at start")
+	}
+	h.now = 149
+	if b.Expired(h) {
+		t.Fatal("budget should not expire just before deadline")
+	}
+	h.now = 150
+	if !b.Expired(h) {
+		t.Fatal("budget should expire at deadline")
+	}
+	forever := StartWait(h, 1, true)
+	h.now = 1 << 60
+	if forever.Expired(h) {
+		t.Fatal("forever budget should never expire")
+	}
+	if StartWait(nil, 1, false).Expired(h) || forever.Expired(nil) {
+		t.Fatal("nil hooks should not expire")
+	}
+}

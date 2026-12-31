@@ -404,13 +404,14 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 	// allocate inside the GC's critical window (the concurrent allocation
 	// that tore heap metadata - nil queue items, Alloc panics, random
 	// pointers in registers).
-	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
+	hooks := s31OSALHooks{}
+	budget := osal.StartWait(hooks, uint64(tickMs)*1000, false)
 	for {
 		if cSemTake(h) != 0 {
 			slotSet(prev)
 			return true
 		}
-		if !time.Now().Before(deadline) {
+		if budget.Expired(hooks) {
 			slotSet(prev)
 			return false
 		}
@@ -520,13 +521,17 @@ func mutexLock(h uintptr, tickMs uint32) bool {
 	// Bounded sleep-poll on the shared mirror (see semTake): the CPU1
 	// controller holds these cells across hart boundaries, so the wait is
 	// poll-based, never a Go channel.
-	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
+	hooks := s31OSALHooks{}
+	var budget osal.WaitBudget
+	if tickMs != timeBlocking {
+		budget = osal.StartWait(hooks, uint64(tickMs)*1000, false)
+	}
 	for {
 		parkIdle()
 		if cMutLock(h, uint32(self)) != 0 {
 			return true
 		}
-		if tickMs != timeBlocking && !time.Now().Before(deadline) {
+		if tickMs != timeBlocking && budget.Expired(hooks) {
 			return false
 		}
 		owner := uintptr(0)
@@ -697,7 +702,8 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	}
 	buf := queueBufGet(q.itemSize)
 	queueCopy(uintptr(unsafe0(buf)), item, uintptr(q.itemSize))
-	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
+	hooks := s31OSALHooks{}
+	budget := osal.StartWait(hooks, uint64(tickMs)*1000, tickMs == timeBlocking)
 	for {
 		q.mu.Lock()
 		if len(q.items) < q.cap {
@@ -718,7 +724,7 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 		if tickMs == 0 {
 			return false
 		}
-		if tickMs != timeBlocking && !time.Now().Before(deadline) {
+		if budget.Expired(hooks) {
 			return false
 		}
 		parkIdle()
@@ -805,7 +811,8 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 	}
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
-	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
+	hooks := s31OSALHooks{}
+	budget := osal.StartWait(hooks, uint64(tickMs)*1000, tickMs == timeBlocking)
 	for {
 		// ISR-staged items first: the MAC ISR posts into the C staging ring
 		// (it must not touch Go state), so the bounded park below re-checks
@@ -846,7 +853,7 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 		if tickMs == 0 {
 			return false
 		}
-		if tickMs != timeBlocking && !time.Now().Before(deadline) {
+		if budget.Expired(hooks) {
 			return false
 		}
 		// Zero-allocation sleep-poll (blob-task fiber - see semTake). The

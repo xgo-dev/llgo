@@ -44,7 +44,7 @@ func (m *Mutex) Lock(h Hooks, timeoutUs uint64) bool {
 		return false
 	}
 	me := h.CurrentTask()
-	start := h.NowUs()
+	budget := StartWait(h, timeoutUs, false)
 	for {
 		m.state.Lock()
 		if m.deleted {
@@ -61,7 +61,7 @@ func (m *Mutex) Lock(h Hooks, timeoutUs uint64) bool {
 		if !h.Yield() {
 			return false
 		}
-		if h.NowUs()-start >= timeoutUs {
+		if budget.Expired(h) {
 			return false
 		}
 	}
