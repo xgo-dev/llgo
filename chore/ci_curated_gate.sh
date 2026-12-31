@@ -184,6 +184,43 @@ else
       "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${CURATED_PKGS[@]}"
     )
     echo "==> [gate] curated test/std + test/go passed ($(( $(date +%s) - T0 ))s)"
+
+    # High-density multi-CPU concurrency stress across -O0 and -O2 (GOGC=10).
+    T0="$(date +%s)"
+    echo "==> [gate] high-density ./go/concurrency (-O0 and -O2 GOGC=10, -cpu=1,4 -count=2)"
+    (
+      cd "$REPO_ROOT/test"
+      "$LLGO_ABS" test -O0 -cpu=1,4 -count=2 -cache-dir="$CACHE_NATIVE" ./go/concurrency
+      GOGC=10 "$LLGO_ABS" test -O2 -cpu=1,4 -count=2 -cache-dir="$CACHE_NATIVE" ./go/concurrency
+    )
+    echo "==> [gate] high-density ./go/concurrency passed ($(( $(date +%s) - T0 ))s)"
+
+    # On macOS arm64 (ARM64 weak memory model), also run TSan high-density concurrency.
+    if [[ "$MODE" == "unix" && "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+      T0="$(date +%s)"
+      echo "==> [gate] macOS arm64 TSan ./go/concurrency (-race -cpu=1,4)"
+      TSAN_SYM=""
+      if [[ "${TSAN_OPTIONS:-}" != *external_symbolizer_path=* ]]; then
+        clang_bin="$(command -v clang 2>/dev/null || true)"
+        if [[ -n "$clang_bin" && -x "$(dirname "$clang_bin")/llvm-symbolizer" ]]; then
+          TSAN_SYM="$(dirname "$clang_bin")/llvm-symbolizer"
+        elif command -v llvm-symbolizer >/dev/null 2>&1; then
+          TSAN_SYM="$(command -v llvm-symbolizer)"
+        fi
+      fi
+      (
+        cd "$REPO_ROOT/test"
+        if [[ -n "$TSAN_SYM" ]]; then
+          if [[ -n "${TSAN_OPTIONS:-}" ]]; then
+            export TSAN_OPTIONS="${TSAN_OPTIONS}:external_symbolizer_path=${TSAN_SYM}"
+          else
+            export TSAN_OPTIONS="external_symbolizer_path=${TSAN_SYM}"
+          fi
+        fi
+        "$LLGO_ABS" test -race -cpu=1,4 -count=1 -cache-dir="$CACHE_NATIVE" ./go/concurrency
+      )
+      echo "==> [gate] macOS arm64 TSan ./go/concurrency passed ($(( $(date +%s) - T0 ))s)"
+    fi
   fi
 
   if [[ "$STAGE" == "all" || "$STAGE" == "fast" ]]; then

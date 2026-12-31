@@ -18,6 +18,7 @@ func TestBuildTestBinaryArgsStandardFlags(t *testing.T) {
 		JSON:              true,
 		Verbose:           true,
 		Run:               "TestA",
+		CPU:               "1,4",
 		FullPath:          true,
 		Shuffle:           "123",
 		OutputDir:         "profiles",
@@ -35,6 +36,7 @@ func TestBuildTestBinaryArgsStandardFlags(t *testing.T) {
 	want := []string{
 		"-test.v=test2json",
 		"-test.run=TestA",
+		"-test.cpu=1,4",
 		"-test.timeout=10m0s",
 		"-test.fullpath",
 		"-test.shuffle=123",
@@ -76,6 +78,15 @@ func TestBuildTestExecCommandAndValidation(t *testing.T) {
 	}
 	if err := validateTestOptions(build.TestOptions{Exec: `env "unterminated`}); err == nil {
 		t.Fatal("expected invalid -exec quote error")
+	}
+	if err := validateTestOptions(build.TestOptions{CPU: "1,4"}); err != nil {
+		t.Fatalf("unexpected error for -cpu=1,4: %v", err)
+	}
+	if err := validateTestOptions(build.TestOptions{CPU: "1,0"}); err == nil {
+		t.Fatal("expected invalid -cpu=1,0 error")
+	}
+	if err := validateTestOptions(build.TestOptions{CPU: "generic"}); err == nil {
+		t.Fatal("expected invalid -cpu=generic error")
 	}
 }
 

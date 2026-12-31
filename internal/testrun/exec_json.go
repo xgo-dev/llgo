@@ -26,6 +26,20 @@ func hasTestProfileFlags(opts build.TestOptions) bool {
 		strings.TrimSpace(opts.Trace) != ""
 }
 
+func validateTestCPUOption(cpu string) error {
+	s := strings.TrimSpace(cpu)
+	if s == "" {
+		return nil
+	}
+	for _, part := range strings.Split(s, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || n <= 0 {
+			return fmt.Errorf("dag: invalid test -cpu %q (expected comma-separated positive integers)", cpu)
+		}
+	}
+	return nil
+}
+
 func validateShuffleOption(shuffle string) error {
 	s := strings.TrimSpace(shuffle)
 	if s == "" || s == "off" || s == "on" {
@@ -95,6 +109,9 @@ func buildTestBinaryArgsForDir(opts build.TestOptions, cfgDir string) []string {
 	}
 	if opts.HasCount || opts.Count > 0 {
 		args = append(args, "-test.count="+strconv.Itoa(opts.Count))
+	}
+	if s := strings.TrimSpace(opts.CPU); s != "" {
+		args = append(args, "-test.cpu="+s)
 	}
 	if opts.Short {
 		args = append(args, "-test.short")

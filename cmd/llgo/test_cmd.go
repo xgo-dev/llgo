@@ -24,6 +24,7 @@ type testCLIFlags struct {
 	benchTime      string
 	benchMem       bool
 	count          int
+	cpu            string
 	short          bool
 	timeout        string
 	parallel       int
@@ -64,6 +65,7 @@ func (f *testCLIFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&f.benchTime, "benchtime", "", "run enough iterations of each benchmark to take d")
 	fs.BoolVar(&f.benchMem, "benchmem", false, "print memory allocation statistics for benchmarks")
 	fs.IntVar(&f.count, "count", 0, "run each test and benchmark n times")
+	fs.StringVar(&f.cpu, "cpu", "", "comma-separated list of GOMAXPROCS values for which tests or benchmarks should be executed")
 	fs.BoolVar(&f.short, "short", false, "tell long-running tests to shorten their run time")
 	fs.StringVar(&f.timeout, "timeout", "", "panic test binary after duration d (default 10m, 0 disables)")
 	fs.IntVar(&f.parallel, "parallel", 0, "allow parallel execution of test functions up to n")
@@ -101,6 +103,7 @@ var testPrefixAliases = map[string]bool{
 	"benchtime":      true,
 	"benchmem":       true,
 	"count":          true,
+	"cpu":            true,
 	"short":          true,
 	"timeout":        true,
 	"parallel":       true,
@@ -203,6 +206,14 @@ func parseTestCLIArgsWithEnv(args []string, wd string, fileEnv map[string]string
 	if hasCount && fl.count < 0 {
 		return build.Config{}, nil, testCLIExtras{}, fmt.Errorf("-count must be >= 0 (got %d)", fl.count)
 	}
+	if s := strings.TrimSpace(fl.cpu); s != "" {
+		for _, part := range strings.Split(s, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil || n <= 0 {
+				return build.Config{}, nil, testCLIExtras{}, fmt.Errorf("invalid -cpu %q (expected comma-separated positive integers)", fl.cpu)
+			}
+		}
+	}
 	if hasParallel && fl.parallel <= 0 {
 		return build.Config{}, nil, testCLIExtras{}, fmt.Errorf("-parallel must be > 0 (got %d)", fl.parallel)
 	}
@@ -242,6 +253,7 @@ func parseTestCLIArgsWithEnv(args []string, wd string, fileEnv map[string]string
 		BenchMem:          fl.benchMem,
 		Count:             fl.count,
 		HasCount:          hasCount,
+		CPU:               strings.TrimSpace(fl.cpu),
 		Short:             fl.short,
 		Timeout:           strings.TrimSpace(fl.timeout),
 		Parallel:          fl.parallel,

@@ -41,6 +41,7 @@ TSAN_PKGS=(
   ./std/sync
   ./std/runtime
   ./go/sched
+  ./go/concurrency
   ./go/multicore
 )
 
@@ -115,7 +116,19 @@ for pkg in "${TSAN_PKGS[@]}"; do
   T0="$(date +%s)"
   LOG_FILE="$TMP_WORK/pkg_${PKG_IDX}.log"
   PKG_IDX=$((PKG_IDX + 1))
-  TEST_CMD=("$LLGO_ABS" test -race -v -count=1 -timeout 4m -cache-dir="$CACHE_ABS" "$pkg")
+  TEST_CMD=("$LLGO_ABS" test -race -v -timeout 4m -cache-dir="$CACHE_ABS")
+  case "$pkg" in
+    ./go/concurrency)
+      TEST_CMD+=(-cpu=1,4 -count=2)
+      ;;
+    ./go/sched)
+      TEST_CMD+=(-cpu=1,4 -count=1)
+      ;;
+    *)
+      TEST_CMD+=(-count=1)
+      ;;
+  esac
+  TEST_CMD+=("$pkg")
   if command -v timeout >/dev/null 2>&1; then
     TEST_CMD=(timeout --signal=ABRT --kill-after=15s 5m "${TEST_CMD[@]}")
   fi

@@ -548,6 +548,29 @@ jobs:
         id: clang
         uses: ./.github/actions/setup-clang
 
+      - name: Ensure llvm-symbolizer is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v llvm-symbolizer >/dev/null 2>&1 \
+            && ! command -v llvm-symbolizer-23 >/dev/null 2>&1 \
+            && [[ ! -x /usr/lib/llvm-23/bin/llvm-symbolizer ]]; then
+            if ! grep -rq "llvm-toolchain-.*-23" /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null; then
+              codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-noble}")"
+              llvm_key="$(mktemp)"
+              trap 'rm -f "$llvm_key"' EXIT
+              sudo timeout --kill-after=30s 5m apt-get update -qq
+              sudo timeout --kill-after=30s 5m apt-get install -y --no-install-recommends ca-certificates curl gnupg
+              curl -4fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
+                -o "$llvm_key" https://apt.llvm.org/llvm-snapshot.gpg.key
+              sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
+              echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" \
+                | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+            fi
+            sudo timeout --kill-after=30s 5m apt-get update -qq
+            sudo timeout --kill-after=30s 5m apt-get install -y --no-install-recommends llvm-23
+          fi
+
       - name: Set up LLGo cache
         uses: ./.github/actions/setup-llgo-cache
         with:
@@ -555,7 +578,7 @@ jobs:
           clang-version: ${{ steps.clang.outputs.clang-version }}
           mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
-      - name: Build llgo and run native Linux arm64 smoke, curated gate, and SIMD
+      - name: Build llgo and run native Linux arm64 smoke, curated gate, TSan, and SIMD
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -592,6 +615,24 @@ jobs:
             [[ "$OUT" == "llgo-linux-arm64-ok" ]]
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
+          TSAN_SYM=""
+          for cand in \
+            "$(command -v llvm-symbolizer 2>/dev/null || true)" \
+            "$(command -v llvm-symbolizer-23 2>/dev/null || true)" \
+            "/usr/lib/llvm-23/bin/llvm-symbolizer"; do
+            if [[ -n "$cand" && -x "$cand" ]]; then
+              TSAN_SYM="$cand"
+              break
+            fi
+          done
+          (
+            cd test
+            go mod download
+            if [[ -n "$TSAN_SYM" && "${TSAN_OPTIONS:-}" != *external_symbolizer_path=* ]]; then
+              export TSAN_OPTIONS="${TSAN_OPTIONS:+${TSAN_OPTIONS}:}external_symbolizer_path=${TSAN_SYM}"
+            fi
+            "$TMP_DIR/llgo" test -race -cpu=1,4 -count=1 -timeout 4m -cache-dir="$LLGO_CACHE" ./go/concurrency ./go/sched
+          )
           (
             cd test
             GOEXPERIMENT=simd "$TMP_DIR/llgo" test -O0 -count=1 -cache-dir="$LLGO_CACHE" ./simd/... ./std/simd
