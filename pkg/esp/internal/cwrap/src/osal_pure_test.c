@@ -198,6 +198,18 @@ static int test_osal_arena(void) {
     CHECK(hr != NULL);
     free(hr);
 
+    /* SRAM-only path (wr_btdm_osal_malloc on the device): serves the
+     * internal-SRAM arena and never falls back to the PSRAM overflow. On the
+     * host build the PSRAM arena is empty, so this exercises the same two
+     * outcomes the device sees: a block, or NULL when the window is full. */
+    void *sram = osal_arena_malloc_sram(32);
+    CHECK(sram != NULL);
+    osal_arena_free(sram);
+    uint8_t *sfl = s_osal_arena.free_list;
+    s_osal_arena.free_list = NULL;
+    CHECK(osal_arena_malloc_sram(16) == NULL);
+    s_osal_arena.free_list = sfl;
+
     /* realloc growth failure returns NULL and leaves the block intact */
     void *keep = osal_arena_malloc(16);
     CHECK(keep != NULL);

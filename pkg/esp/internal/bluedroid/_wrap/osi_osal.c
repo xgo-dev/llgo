@@ -907,6 +907,22 @@ void *llgo_osal_task_stack_alloc(unsigned long size) {
     return p;
 }
 
+/* The BT controller's own allocator (r_orca_* / btdm osal). Its objects
+ * carry the pointers the controller packs into 20-bit SRAM words, so it
+ * must be served from the internal SRAM arena and never the PSRAM one
+ * (a PSRAM buflink decodes to a wild SRAM address; see osal_pure.c). The
+ * wrapper replaces the blob's wr_btdm_osal_malloc (linked with --wrap);
+ * the generic malloc hook stays on the general PSRAM-first path. */
+void *__wrap_wr_btdm_osal_malloc(size_t size) {
+    void *p = osal_arena_malloc_sram(size);
+    if (p == NULL) {
+        extern int ets_printf(const char *, ...);
+        ets_printf("[sram] btdm alloc FAIL %u\n", (unsigned)size);
+        ets_delay_us(3000);
+    }
+    return p;
+}
+
 void *llgo_osal_blob_malloc(size_t size) {
     void *p = osal_arena_malloc(size);
     extern int ets_printf(const char *, ...);

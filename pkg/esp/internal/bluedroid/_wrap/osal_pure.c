@@ -327,8 +327,8 @@ __attribute__((weak)) int hexstr2bin(const char *hex, uint8_t *buf, size_t len) 
  *
  * The v6.1.1 element/transport pools (evt/evtq/co/sem/mutex + the HCI
  * buffer pools) all ride this arena, and the controller stores the buflink
- * / packet pointers it hands to OLC as 20-bit SRAM words - so the first
- * region must live in internal SRAM. Its window is linker-defined (see
+ * / packet pointers it hands to OLC as 20-bit SRAM words - so those
+ * allocations must live in internal SRAM. Its window is linker-defined (see
  * __osal_arena_start/__osal_arena_end below); a2dpsrc.ArenaStats() streams
  * the live usage so starvation (compressed assert 711) is evidence-backed.
  */
@@ -347,15 +347,27 @@ __attribute__((weak)) int hexstr2bin(const char *hex, uint8_t *buf, size_t len) 
 #define OSAL_PAYLOAD_BLK(p)    ((uint8_t *)(p) - OSAL_BLK_HDR)
 #define OSAL_FREE_NEXT(b)      (*(uint8_t **)((uint8_t *)(b) + OSAL_BLK_HDR))
 
-/* Two boundary-tag arenas back the OSAL C heap. The SRAM arena is the
- * primary one: the controller blob stores the pointers it hands to the
- * OLC/EMS layer as 20-bit words (0x2f000000 | ((p & 0xfffff) << 2)), i.e.
- * only the internal SRAM window [0x2f000000, 0x2f400000) fits the encoding.
- * The linker script carves its window between .bss and the collector's SRAM
- * floor (__osal_arena_start/__osal_arena_end), so every target gets as much
- * arena as its own SRAM budget affords. The PSRAM arena catches whatever
- * overflows that window (the WiFi-side init bulk outgrows any SRAM window).
- * Host builds carry a single static array and an empty overflow arena. */
+/* Two boundary-tag arenas back the OSAL C heap. The controller blob stores
+ * the pointers it hands to the OLC/EMS layer as 20-bit words
+ * (0x2f000000 | ((p & 0xfffff) << 2)), i.e. only the internal SRAM window
+ * [0x2f000000, 0x2f400000) fits the encoding: a buflink allocated out of
+ * the PSRAM arena decodes into a wild SRAM address and the next push
+ * faults (0x50f20070 -> 0x2f320070). The linker script carves the SRAM
+ * window between .bss and the collector's SRAM floor
+ * (__osal_arena_start/__osal_arena_end), so every target gets as much
+ * arena as its own SRAM budget affords.
+ *
+ * Allocation policy follows that constraint:
+ *  - osal_arena_malloc_sram(): the BT controller's own allocator
+ *    (wr_btdm_osal_malloc) - SRAM only, NULL when the window is full, so a
+ *    packed-pointer object can never silently land in PSRAM;
+ *  - osal_arena_malloc(): everything else (WiFi/coex/lwip/Go-hooked C
+ *    malloc) - PSRAM first, the SRAM window only as a fallback. They must
+ *    not take SRAM space away from the packed-pointer allocations.
+ *
+ * The PSRAM arena is 512 KiB in .psram_bss; host builds carry a single
+ * static array and an empty overflow arena (the PSRAM-first order then
+ * falls through to the static array). */
 typedef struct {
     uint8_t *base;
     uint8_t *end;
@@ -364,8 +376,8 @@ typedef struct {
     int ready;
 } osal_arena_t;
 
-static osal_arena_t s_osal_arena;      /* SRAM, primary */
-static osal_arena_t s_osal_arena_low;  /* PSRAM overflow */
+static osal_arena_t s_osal_arena;      /* SRAM: packed-pointer objects only */
+static osal_arena_t s_osal_arena_low;  /* PSRAM: general allocations */
 
 #if defined(__riscv)
 extern uint8_t __osal_arena_start[];
@@ -504,13 +516,29 @@ static void *osal_arena_try_alloc(osal_arena_t *A, size_t req) {
     return NULL;
 }
 
+/* General allocations: PSRAM first so they cannot consume the internal
+ * SRAM window that the BT controller's packed-pointer objects need (the
+ * SRAM arena falls back last, e.g. host builds with no PSRAM arena). */
 static void *osal_arena_malloc(size_t req) {
     uint32_t irq = osal_arena_irq_lock();
     osal_arena_ensure_init();
-    void *p = osal_arena_try_alloc(&s_osal_arena, req);
+    void *p = osal_arena_try_alloc(&s_osal_arena_low, req);
     if (p == NULL) {
-        p = osal_arena_try_alloc(&s_osal_arena_low, req);
+        p = osal_arena_try_alloc(&s_osal_arena, req);
     }
+    osal_arena_irq_unlock(irq);
+    return p;
+}
+
+/* BT controller allocations (wr_btdm_osal_malloc): internal SRAM only.
+ * The controller packs pointers it gets from here into 20-bit SRAM words,
+ * so a PSRAM address would decode to a wild SRAM pointer later; returning
+ * NULL (and letting the caller's wrapper log it) is the only safe overflow
+ * behaviour. */
+void *osal_arena_malloc_sram(size_t req) {
+    uint32_t irq = osal_arena_irq_lock();
+    osal_arena_ensure_init();
+    void *p = osal_arena_try_alloc(&s_osal_arena, req);
     osal_arena_irq_unlock(irq);
     return p;
 }
