@@ -45,15 +45,18 @@ example.com) need another ~10-20 KiB of GC heap and do not fit yet.
 2. Build for the flash (XIP) profile:
 
 ```
-llgo build -target esp32c3-flash -goroutine-stack-size 6144 -obin -o app.bin .
+llgo build -target esp32c3-flash -goroutine-stack-size 6144 -tags wifiarena48k -obin -o app.bin .
 ```
 
-`-goroutine-stack-size 6144` is what fits eleven goroutine stacks (one
-16 KiB main slot + ten 6 KiB singles) into the 80 KiB fiber arena;
-`dev/test_esp_demos.sh` carries the same per-demo override.
+`-goroutine-stack-size 6144` is what fits twelve goroutine stacks (one
+12 KiB main slot + eleven 6 KiB singles) into the 80 KiB fiber arena.
+`-tags wifiarena48k` shrinks the C3 WiFi blob arena from its 60 KiB default
+to 48 KiB, giving the 12 KiB to the GC heap window (the default keeps ~26 KiB
+of arena headroom for apps like c3-power). `dev/test_esp_demos.sh` carries
+both per-demo settings.
 
 The demo is in the `dev/test_esp_demos.sh` matrix as
-`esp-http-c3:esp32c3-flash` (build smoke only).
+`esp-http-c3-wifiarena48k` (build smoke only).
 
 ## Flash layout
 

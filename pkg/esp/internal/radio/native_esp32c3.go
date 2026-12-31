@@ -3,7 +3,7 @@
 package radio
 
 // LLGoFiles compiles the clean espradio C layer against the vendored ESP-IDF v6.1.1 C3 headers.
-const LLGoFiles = "-I${LLGO_PKG_DIR}/../blobs/esp32c3/_include: " +
+const LLGoFiles = "-I${LLGO_PKG_DIR}/../blobs/esp32c3/_include " + wifiArenaCFLAGS + ": " +
 	"_wrap/arena.c; _wrap/osi.c; _wrap/isr.c; _wrap/esp_timer_shim.c; " +
 	"_wrap/netif.c; _wrap/radio.c; _wrap/c3_phy_adapter.c; _wrap/c3_isr_base.c; " +
 	"_wrap/c3_hal.c; _wrap/c3_trap.c; _wrap/lib.c"

@@ -336,7 +336,14 @@ static void arena_lock_give(void) {
 }
 
 #if defined(__riscv)
-static uint8_t s_static_wifi_arena[48 * 1024] __attribute__((section(".wifiarena"), aligned(16)));
+/* The C3 WiFi blob arena. The blob keeps ~34 KiB live, so 60 KiB leaves
+ * ~26 KiB of headroom for scans, HTTP and TLS. A build whose GC heap
+ * window is the scarcer resource (the net/http image) passes
+ * -DLLGO_WIFI_ARENA_BYTES=49152 through the wifiarena48k build tag. */
+#ifndef LLGO_WIFI_ARENA_BYTES
+#define LLGO_WIFI_ARENA_BYTES (60 * 1024)
+#endif
+static uint8_t s_static_wifi_arena[LLGO_WIFI_ARENA_BYTES] __attribute__((section(".wifiarena"), aligned(16)));
 #elif defined(__xtensa__)
 /* Xtensa targets run the WiFi blob and mbedTLS out of this pool: the blob
  * keeps ~29 KiB live and a TLS handshake needs another ~40 KiB. */

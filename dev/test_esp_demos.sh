@@ -73,7 +73,7 @@ demos=(
 	esp-ble-s3:esp32s3-psram
 	esp-net-s3:esp32s3-psram
 	esp-http-s3:esp32s3-psram
-	esp-http-c3:esp32c3-flash
+	esp-http-c3:esp32c3-flash:wifiarena48k
 )
 
 if [[ "${1:-}" == "--list" ]]; then
@@ -131,7 +131,7 @@ is_selected() {
 # macOS's /bin/bash is 3.2 and has no `declare -A`.
 demo_stack_size() {
 	case "$1" in
-	esp-http-c3) echo 6144 ;;
+	esp-http-c3*) echo 6144 ;;
 	*) echo 8192 ;;
 	esac
 }
