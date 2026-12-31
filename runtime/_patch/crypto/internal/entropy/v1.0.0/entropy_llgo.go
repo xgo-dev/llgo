@@ -13,14 +13,19 @@ import (
 	"crypto/internal/fips140deps/time"
 )
 
-// ScratchBuffer is the timing-noise scratch buffer of the SP 800-90B entropy
-// source. The stdlib declares it as 32 MiB of static .bss so that the access
-// pattern spreads over a huge address range; embedded targets cannot afford
-// that, so LLGo shrinks it to 4 KiB. Its contents do not matter.
-type ScratchBuffer [1 << 12]byte
-
-// scratchBits mirrors log2(len(ScratchBuffer{})) for the index mask in Sample.
+// scratchBits is the log2 size of the timing-noise scratch buffer. Upstream
+// declares ScratchBuffer as 32 MiB (1<<25) because the SP 800-90B startup
+// health tests assume the memory-access timing noise of that huge spread.
+// Bare-metal images cannot afford 32 MiB of static .bss, so LLGo shrinks it
+// to 1<<12 bytes (4 KiB). The shrunken buffer is NOT the certified 32 MiB
+// source: it only keeps the timing-noise shape, and a bare-metal image must
+// not be credited with FIPS-compliant entropy collection from it. Its
+// contents do not matter.
 const scratchBits = 12
+
+// ScratchBuffer is the timing-noise scratch buffer of the SP 800-90B entropy
+// source, sized from scratchBits (see the note there).
+type ScratchBuffer [1 << scratchBits]byte
 
 // Sample is the stdlib Sample with the index mask adapted to the shrunken
 // ScratchBuffer: the stdlib version masks the LCG output with 1<<25-1 and
