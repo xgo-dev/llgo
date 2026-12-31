@@ -562,19 +562,13 @@ func dialIP(ip uint32, port uint16, timeoutMs int32, hostname string,
 		return nil, errOf(e)
 	}
 	e := netConnect(fd, ip, int32(port))
-	println("[tlsdbg] sock fd", fd, "connect e", e)
 	if e != 0 && e != einprogress && e != ealready {
 		netClose(fd)
 		return nil, errOf(e)
 	}
 	deadline := nowMs() + uint32(timeoutMs)
 	if e != 0 { // connect in flight: select for writability, then SO_ERROR
-		n := 0
 		for {
-			n++
-			if n%25 == 0 {
-				println("[tlsdbg] connect wait n", n, "past", past(deadline))
-			}
 			var ready int32
 			if pe := netPoll(fd, 1, quantumMs, &ready); pe != 0 {
 				netClose(fd)
@@ -615,34 +609,21 @@ func dialIP(ip uint32, port uint16, timeoutMs int32, hostname string,
 		hostPtr = unsafe.StringData(hostname) // read-only bytes, len-bound
 		hostLen = int32(len(hostname))
 	}
-	println("[tlsdbg] tcp connected, tlsNew begin")
 	var h uintptr
 	if e := tlsNew(fd, caPtr, caLen, hostPtr, hostLen,
 		boolToInt32(insecure), int32(minVersion), &h); e != 0 {
-		println("[tlsdbg] tlsNew err", e)
 		netClose(fd)
 		return nil, errOf(e) // ErrCaParseFailed, ErrNoRootCAs or a raw negative mbedtls code (setup)
 	}
 
 	// Handshake by quanta: one handshake_step per loop, a poll quantum for
 	// the WANT direction, the same total deadline as the TCP phase.
-	hn := 0
-	readyN := 0
-	wrN := 0
 	for {
-		hn++
-		if hn%50 == 0 {
-			println("[tlsdbg] handshake iter", hn, "past", past(deadline))
-		}
 		r := tlsHandstep(h)
 		if r == 0 {
-			println("[tlsdbg] handshake done at iter", hn)
 			return &TLSConn{h: h, fd: fd}, nil
 		}
 		if r == mbErrWantRead || r == mbErrWantWrite {
-			if r == mbErrWantWrite {
-				wrN++
-			}
 			var ready int32
 			w := int32(0)
 			if r == mbErrWantWrite {
@@ -653,11 +634,7 @@ func dialIP(ip uint32, port uint16, timeoutMs int32, hostname string,
 				netClose(fd)
 				return nil, errOf(pe)
 			}
-			if ready != 0 {
-				readyN++
-			}
 			if past(deadline) {
-				println("[tlsdbg] handshake timeout hn", hn, "ready", readyN, "ww", wrN)
 				tlsFree(h)
 				netClose(fd)
 				return nil, ErrHandshakeTimeout
