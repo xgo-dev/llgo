@@ -218,6 +218,12 @@ var cHarnesses = []cHarness{
 		targets: []string{"pkg/esp/bt/avrc/_wrap/avrc_glue.c"},
 		flags:   []string{"-DESP_PLATFORM=1", "-Ihost_inc"},
 	},
+	{
+		name:    "hfp_client_glue_test",
+		min:     90,
+		targets: []string{"pkg/esp/bt/hfpclient/_wrap/hfp_client_glue.c"},
+		flags:   []string{"-DESP_PLATFORM=1", "-Ihost_inc"},
+	},
 }
 
 // cExcluded documents the owned glue C that the host gate does not

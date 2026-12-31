@@ -6,6 +6,7 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/bt"
 	"github.com/xgo-dev/llgo/pkg/esp/bt/a2dpsink"
 	"github.com/xgo-dev/llgo/pkg/esp/bt/avrc"
+	"github.com/xgo-dev/llgo/pkg/esp/bt/hfpclient"
 )
 
 // TestChildProfileKinds pins the event-kind space shared by the bt package
@@ -52,5 +53,38 @@ func TestChildProfileKinds(t *testing.T) {
 	}
 	if _, ok := seen[avrc.EvAvrcConn]; ok {
 		t.Error("avrc shared kind 22 collides with a uniquely owned kind")
+	}
+	hfpKinds := []struct {
+		k    bt.EventKind
+		name string
+	}{
+		{hfpclient.EvProfState, "hfp.prof_state"},
+		{hfpclient.EvConnState, "hfp.conn_state"},
+		{hfpclient.EvAudioState, "hfp.audio_state"},
+		{hfpclient.EvCall, "hfp.call"},
+		{hfpclient.EvCallSetup, "hfp.call_setup"},
+		{hfpclient.EvCallHeld, "hfp.call_held"},
+		{hfpclient.EvService, "hfp.service"},
+		{hfpclient.EvSignal, "hfp.signal"},
+		{hfpclient.EvRoaming, "hfp.roaming"},
+		{hfpclient.EvBattery, "hfp.battery"},
+		{hfpclient.EvVolumeControl, "hfp.volume_control"},
+		{hfpclient.EvAtResponse, "hfp.at_response"},
+		{hfpclient.EvBTRH, "hfp.btrh"},
+		{hfpclient.EvRing, "hfp.ring"},
+		{hfpclient.EvVoiceRecognition, "hfp.voice_recognition"},
+		{hfpclient.EvInBandRing, "hfp.in_band_ring"},
+		{hfpclient.EvClip, "hfp.clip"},
+		{hfpclient.EvCcwa, "hfp.ccwa"},
+		{hfpclient.EvCnum, "hfp.cnum"},
+		{hfpclient.EvOperator, "hfp.operator"},
+		{hfpclient.EvBinp, "hfp.binp"},
+		{hfpclient.EvCurrentCall, "hfp.current_call"},
+	}
+	for _, e := range hfpKinds {
+		if prev, ok := seen[e.k]; ok {
+			t.Errorf("kind %d used by both %s and %s", e.k, prev, e.name)
+		}
+		seen[e.k] = e.name
 	}
 }

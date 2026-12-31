@@ -85,11 +85,12 @@ extern esp_err_t llgo_bluedroid_release(void);
 #define BT_LOAD_ACQ(var) ({ __typeof__(var) _v = *(volatile __typeof__(var) *)&(var); BT_FENCE(); _v; })
 #define BT_STORE_REL(var, val) do { BT_FENCE(); *(volatile __typeof__(var) *)&(var) = (val); } while (0)
 
-/* Weak profile teardown defaults; the a2dpsrc/a2dpsink/avrc glues provide
- * strong overrides when they are linked. */
+/* Weak profile teardown defaults; the a2dpsrc/a2dpsink/avrc/hfpclient
+ * glues provide strong overrides when they are linked. */
 __attribute__((weak)) int32_t bt_a2dp_teardown(void) { return ESP_OK; }
 __attribute__((weak)) int32_t bt_a2dp_sink_teardown(void) { return ESP_OK; }
 __attribute__((weak)) int32_t bt_avrc_teardown(void) { return ESP_OK; }
+__attribute__((weak)) int32_t bt_hfp_teardown(void) { return ESP_OK; }
 __attribute__((weak)) int32_t llgo_bt_a2dp_enable(int32_t mclk, int32_t bclk, int32_t ws, int32_t dout, int32_t dma_desc, int32_t dma_frames) {
     (void)mclk; (void)bclk; (void)ws; (void)dout; (void)dma_desc; (void)dma_frames;
     return ESP_ERR_NOT_SUPPORTED;
@@ -409,6 +410,9 @@ static int32_t bt_teardown(void)
             first = err;
         }
         if ((err = bt_avrc_teardown()) != ESP_OK && first == ESP_OK) {
+            first = err;
+        }
+        if ((err = bt_hfp_teardown()) != ESP_OK && first == ESP_OK) {
             first = err;
         }
         /* Bluedroid auto-closes an idle ACL about five seconds after its

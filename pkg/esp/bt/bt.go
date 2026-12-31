@@ -86,12 +86,12 @@
 //
 // # Profiles and the shared plumbing
 //
-// The ctrl-ring kinds are the profile-shared vocabulary: SPP owns 1..8 and
-// the A2DP sink (same package, glue/bt_glue_a2dp.c) owns 9..12; the
-// internal error segment 0x77xx belongs to the A2DP domain (0x78 stays
-// reserved for further classic-audio profiles, like an HFP stage). A new
-// profile adds API functions, glue cases and kinds - the lifecycle, the
-// mailbox and the fan-out below do not change shape.
+// The ctrl-ring kinds are the profile-shared vocabulary: SPP owns 1..8,
+// the A2DP/AVRCP child packages own 9..14 and 21..32, and the HFP
+// hands-free client (pkg/esp/bt/hfpclient) owns 40..61. The internal error
+// segment 0x77xx belongs to the A2DP/AVRCP domain and 0x78xx belongs to the
+// HFP client. A new profile adds API functions, glue cases and kinds - the
+// lifecycle, the mailbox and the fan-out below do not change shape.
 //
 // # Glue integration
 //
@@ -259,8 +259,9 @@ const glueABIVersion = 2
 // ---- events ----
 //
 // EventKind values are the ctrl-ring kinds. They are the profile-shared
-// vocabulary: SPP owns 1..8, the A2DP sink 9..12; a further profile
-// continues after them without renumbering anything.
+// vocabulary: SPP owns 1..8, A2DP/AVRCP 9..14 and 21..32, and the HFP
+// client 40..61; a further profile continues after them without
+// renumbering anything.
 type EventKind int32
 
 const (

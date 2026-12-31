@@ -26,6 +26,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # plain esp32s31/esp32s31-flash are soft-float and cannot link them.
 demos=(
 	esp-bt-s31:esp32s31-f-flash
+	esp-bt-hfp-s31:esp32s31-f-flash
 	esp-bt-spp-client:esp32s31-f-flash
 	esp-bt-spp-server:esp32s31-f-flash
 	esp-bt-a2dp-src:esp32s31-f-flash
