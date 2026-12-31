@@ -238,6 +238,10 @@ func instantiateCC1Args(tmpl cc1Template, outPath string) []string {
 }
 
 func (b *Backend) lookupOrProbeCC1(baseArgs []string, emitBitcode, ltoThin bool) (cc1Template, bool) {
+	return b.lookupOrProbeCC1WithSync(baseArgs, emitBitcode, ltoThin, b.clangIsApple)
+}
+
+func (b *Backend) lookupOrProbeCC1WithSync(baseArgs []string, emitBitcode, ltoThin, syncProbe bool) (cc1Template, bool) {
 	key := cc1CacheKey(baseArgs, emitBitcode, ltoThin)
 	b.cc1Mu.Lock()
 	if tmpl, ok := b.cc1Cache[key]; ok {
@@ -253,11 +257,10 @@ func (b *Backend) lookupOrProbeCC1(baseArgs []string, emitBitcode, ltoThin bool)
 	}
 	b.cc1Probing[key] = true
 
-	// On Apple clang (/usr/bin/clang xcrun shim), direct -cc1 cuts per-CGU
-	// launch overhead in half (~9ms saved), so probe synchronously once.
-	// On integrated-cc1 toolchains (e.g. Homebrew LLVM 22), probe in the
-	// background so single-CGU or first-wave calls pay zero probe latency.
-	if b.clangIsApple {
+	// On Apple clang (/usr/bin/clang xcrun shim) or when synchronous probing is
+	// requested to populate the direct llc -O0 triple once, probe synchronously.
+	// Otherwise probe in the background so single-CGU calls pay zero probe latency.
+	if syncProbe {
 		b.cc1Mu.Unlock()
 		tmpl := b.probeCC1Template(baseArgs, emitBitcode, ltoThin)
 		b.storeCC1Template(key, tmpl)
@@ -290,14 +293,17 @@ func (b *Backend) storeCC1Template(key string, tmpl cc1Template) {
 
 	if snapshot != nil {
 		rec := clangProbeRecord{
-			Identity: b.clangID,
-			Version:  b.clangVersion,
-			CC1:      snapshot,
+			Identity:   b.clangID,
+			Version:    b.clangVersion,
+			CC1:        snapshot,
+			LLCPath:    b.llcPath,
+			LLCStat:    b.llcStat,
+			LLCChecked: true,
 		}
 		memClangProbeMu.Lock()
 		memClangProbes[b.clangID] = rec
 		memClangProbeMu.Unlock()
-		saveDiskClangProbe(rec)
+		saveDiskClangProbe(rec, b.cacheDir)
 	}
 }
 

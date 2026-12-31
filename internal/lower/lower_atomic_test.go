@@ -253,4 +253,38 @@ func TestLowerFlagRelaxedAtomicToMonotonicLoad(t *testing.T) {
 	if p, _, a, _ := countFuncOps(wasmCGU.Func("example.com/relaxed.ReadRelaxed")); p != 1 || len(a) != 0 {
 		t.Fatalf("wasm ReadRelaxed: plain=%d atomic=%v, want plain=1 atomic=[]", p, a)
 	}
+
+	// Pointer load tagged with FlagRelaxedAtomic (sync.Pool.pin load-consume):
+	// lowers to AtomicMonotonic normally (zero barrier cost on ARM64/AMD64) and
+	// AtomicAcquire under -fsanitize=thread so TSan models consume-to-acquire.
+	buildPtrPkg := func() *goir.Package {
+		pkg := goir.NewPackage("example.com/relaxedptr", 8, 8)
+		upT := pkg.AddBasicType(goir.TypeUnsafePtr)
+		pUpT := pkg.AddPointerType(upT)
+		sig := pkg.AddFuncType([]goir.TypeID{pUpT}, []goir.TypeID{upT}, directive.CallConvGo, false)
+		fb := pkg.NewFuncBuilder("example.com/relaxedptr.ReadPtr", sig)
+		b := fb.NewBlock()
+		res, _ := b.AddMemOp(goir.OpLoad, fb.InitMem(), 0, 0, 0, []goir.TypeID{upT}, fb.Param(0))
+		res[0].Arg(0).AddFlags(goir.FlagRelaxedAtomic)
+		b.Set(goir.Ret(res[0].ID()))
+		pkg.AddFunc(fb)
+		pkg.Freeze()
+		return pkg
+	}
+	ptrCGU, err := lower.Run(buildPtrPkg(), nil, lower.Options{Target: specAMD64, GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(ptr normal): %v", err)
+	}
+	if p, _, a, _ := countFuncOps(ptrCGU.Func("example.com/relaxedptr.ReadPtr")); p != 0 || len(a) != 1 || a[0] != lir.AtomicMonotonic {
+		t.Fatalf("normal ReadPtr: plain=%d atomic=%v, want plain=0 atomic=[%d]", p, a, lir.AtomicMonotonic)
+	}
+	tsanSpec := *specAMD64
+	tsanSpec.CFlags = append([]string{"-fsanitize=thread"}, specAMD64.CFlags...)
+	ptrTSanCGU, err := lower.Run(buildPtrPkg(), nil, lower.Options{Target: &tsanSpec, GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(ptr tsan): %v", err)
+	}
+	if p, _, a, _ := countFuncOps(ptrTSanCGU.Func("example.com/relaxedptr.ReadPtr")); p != 0 || len(a) != 1 || a[0] != lir.AtomicAcquire {
+		t.Fatalf("tsan ReadPtr: plain=%d atomic=%v, want plain=0 atomic=[%d]", p, a, lir.AtomicAcquire)
+	}
 }

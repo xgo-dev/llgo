@@ -495,6 +495,8 @@ func applyShadowAndTLS(
 	}
 	in := gcshadow.Input{
 		RootInput:              meta.rootInput,
+		SafepointHoldBlocks:    meta.safepointHoldBlocks,
+		NoEdgeSyncBlocks:       meta.noEdgeSyncBlocks,
 		TLSCalls:               meta.tlsCalls,
 		StackRanges:            meta.stackRanges,
 		HasDefer:               meta.hasDefer,
@@ -724,12 +726,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 		Vis:     vis,
 		Attr:    lir.AttrPreserveFPNonLeaf,
 	}
-	if fn.IsNoInline() {
-		spec.Attr |= lir.AttrNoInline
-		if fn.IsDefined() && !fn.IsWrapper() && pl.pkg.PkgPath() != "runtime" {
-			spec.Attr |= lir.AttrNoTailCalls
-		}
-	}
+	applyGoFuncPolicyAttrs(&spec, pl.pkg.PkgPath(), fn)
 	applyEmbeddedFuncSpec(&spec, fn, pl.opts.Target)
 	cand := pl.cgu.NewDetachedFunc(spec)
 	if !targetlower.TryLowerStdIntrinsicBody(pl.opts.Target, cand, fn.Sym(), pl.tl.f64T) {

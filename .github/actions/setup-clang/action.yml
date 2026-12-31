@@ -26,21 +26,34 @@ runs:
         if [[ -f /etc/os-release ]] && grep -qi '^ID=ubuntu' /etc/os-release; then
           sudo python3 "$GITHUB_ACTION_PATH/ubuntu_apt.py" /etc/apt "$(dpkg --print-architecture)"
         fi
-        if [[ ! -x "/usr/lib/llvm-${LLVM_MAJOR}/bin/clang" || ! -x "/usr/lib/llvm-${LLVM_MAJOR}/bin/ld.lld" ]]; then
-          codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-noble}")"
-          llvm_key="$(mktemp)"
-          trap 'rm -f "$llvm_key"' EXIT
+        has_tsan_rt=0
+        if [[ -d "/usr/lib/llvm-${LLVM_MAJOR}/lib/clang/${LLVM_MAJOR}/lib" ]] && \
+           find "/usr/lib/llvm-${LLVM_MAJOR}/lib/clang/${LLVM_MAJOR}/lib" -name 'libclang_rt.tsan*.a' -print -quit 2>/dev/null | grep -q .; then
+          has_tsan_rt=1
+        fi
+        if [[ ! -x "/usr/lib/llvm-${LLVM_MAJOR}/bin/clang" || ! -x "/usr/lib/llvm-${LLVM_MAJOR}/bin/ld.lld" || "$has_tsan_rt" -eq 0 ]]; then
+          if ! grep -rq "llvm-toolchain-.*-${LLVM_MAJOR}" /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null; then
+            codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-noble}")"
+            llvm_key="$(mktemp)"
+            trap 'rm -f "$llvm_key"' EXIT
+            sudo timeout --kill-after=30s 10m apt-get update -qq
+            sudo timeout --kill-after=30s 10m apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            # Use IPv4 explicitly because some Linux runners have no IPv6 route.
+            curl -4fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
+              -o "$llvm_key" https://apt.llvm.org/llvm-snapshot.gpg.key
+            sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
+            echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${LLVM_MAJOR} main" \
+              | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          fi
           sudo timeout --kill-after=30s 10m apt-get update -qq
-          sudo timeout --kill-after=30s 10m apt-get install -y --no-install-recommends ca-certificates curl gnupg
-          # Use IPv4 explicitly because some Linux runners have no IPv6 route.
-          curl -4fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
-            -o "$llvm_key" https://apt.llvm.org/llvm-snapshot.gpg.key
-          sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
-          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${LLVM_MAJOR} main" \
-            | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
-          sudo timeout --kill-after=30s 10m apt-get update -qq
-          pkgs=("clang-${LLVM_MAJOR}" "lld-${LLVM_MAJOR}")
-          if [[ "$(dpkg --print-architecture)" == "amd64" ]]; then
+          pkgs=()
+          if [[ ! -x "/usr/lib/llvm-${LLVM_MAJOR}/bin/clang" ]]; then
+            pkgs+=("clang-${LLVM_MAJOR}")
+          fi
+          if [[ ! -x "/usr/lib/llvm-${LLVM_MAJOR}/bin/ld.lld" ]]; then
+            pkgs+=("lld-${LLVM_MAJOR}")
+          fi
+          if [[ "$has_tsan_rt" -eq 0 ]]; then
             pkgs+=("libclang-rt-${LLVM_MAJOR}-dev")
           fi
           sudo timeout --kill-after=30s 10m apt-get install -y --no-install-recommends "${pkgs[@]}"

@@ -61,9 +61,11 @@ func rtSynctestSleepNsImpl(ns int64) {
 		rtSynctestParkOnFlag(&tm.fired, waitReasonSleep)
 		return
 	}
+	tm.direct = true
 	b.mu.unlock()
 	rtSynctestDurableBlock(b, gp, &tm.fired)
 	rtMainWaitFlag(&tm.fired)
+	rtWaitDirectWakeDone(&tm.fired, rtDirectWakeDone)
 }
 
 //go:noinline
@@ -397,9 +399,11 @@ func rtSynctestSemaAcquireWGImpl(s *uint32, synctestDurable bool) {
 		rtSynctestParkOnFlag(&w.woken, waitReasonSema)
 		return
 	}
+	w.direct = true
 	rtSynctestSemaLock.unlock()
 	rtSynctestDurableBlock(b, gp, &w.woken)
 	rtMainWaitFlag(&w.woken)
+	rtWaitDirectWakeDone(&w.woken, rtDirectWakeDone)
 }
 
 func rtSynctestSemaReleaseImpl(s *uint32, handoff bool) {
@@ -423,6 +427,11 @@ func rtSynctestSemaReleaseImpl(s *uint32, handoff bool) {
 				}
 				cur.next = nil
 				gp := cur.g
+				if cur.direct {
+					rtSynctestSemaLock.unlock()
+					rtSynctestWakeDirectFlag(gp, &cur.woken)
+					return
+				}
 				rtAtomicStore32(&cur.woken, 1)
 				rtSynctestSemaLock.unlock()
 				rtSynctestWakeG(gp)
@@ -479,9 +488,11 @@ func rtSynctestNotifyWaitImpl(l unsafe.Pointer, t uint32) {
 		rtSynctestParkOnFlag(&w.woken, waitReasonNotifyList)
 		return
 	}
+	w.direct = true
 	rtSynctestCondLock.unlock()
 	rtSynctestDurableBlock(b, gp, &w.woken)
 	rtMainWaitFlag(&w.woken)
+	rtWaitDirectWakeDone(&w.woken, rtDirectWakeDone)
 }
 
 func rtSynctestNotifyOneImpl(l unsafe.Pointer) {
@@ -515,6 +526,11 @@ func rtSynctestNotifyOneImpl(l unsafe.Pointer) {
 				}
 				cur.next = nil
 				gp := cur.g
+				if cur.direct {
+					rtSynctestCondLock.unlock()
+					rtSynctestWakeDirectFlag(gp, &cur.woken)
+					return
+				}
 				rtAtomicStore32(&cur.woken, 1)
 				rtSynctestCondLock.unlock()
 				rtSynctestWakeG(gp)
@@ -582,6 +598,10 @@ func rtSynctestNotifyAllImpl(l unsafe.Pointer) {
 				wakeHead = node.next
 				node.next = nil
 				gp := node.g
+				if node.direct {
+					rtSynctestWakeDirectFlag(gp, &node.woken)
+					continue
+				}
 				rtAtomicStore32(&node.woken, 1)
 				rtSynctestWakeG(gp)
 				rtSynctestReadyG(gp)
@@ -624,6 +644,8 @@ func rtRegisterSynctestHooks() {
 	rtSetOptionalHook(&gcHookSynctestSelectBlock, *(*unsafe.Pointer)(unsafe.Pointer(&fSelBlock)))
 	fWakeReady := rtSynctestWakeAndReadyImpl
 	rtSetOptionalHook(&gcHookSynctestWakeAndReady, *(*unsafe.Pointer)(unsafe.Pointer(&fWakeReady)))
+	fWakeOnly := rtSynctestWakeG
+	rtSetOptionalHook(&gcHookSynctestWakeOnly, *(*unsafe.Pointer)(unsafe.Pointer(&fWakeOnly)))
 	fSemaAcq := rtSynctestSemaAcquireWGImpl
 	rtSetOptionalHook(&gcHookSynctestSemaAcquire, *(*unsafe.Pointer)(unsafe.Pointer(&fSemaAcq)))
 	fSemaRel := rtSynctestSemaReleaseImpl

@@ -538,6 +538,8 @@ func (b *pkgBuilder) indexDeclarations() {
 						pol |= PolicyNoInline
 					case directive.KindGoNoSplit:
 						pol |= PolicyNoSplit | PolicyNoLoopPreempt
+					case directive.KindGoNoRace:
+						pol |= PolicyNoRace
 					case directive.KindGoNoEscape:
 						pol |= PolicyNoEscape
 					case directive.KindGoUintptrEscapes, directive.KindGoUintptrKeepAlive:
@@ -560,6 +562,16 @@ func (b *pkgBuilder) indexDeclarations() {
 						pol |= PolicyYesWriteBarrierRec
 					case directive.KindGoSystemStack:
 						pol |= PolicyNoLoopPreempt
+					}
+				}
+				if b.cfg.Scope == directive.ScopeStdPatch && b.rawPkg.Path() == "syscall" && d.Recv == nil {
+					// Go stdlib syscall post-fork child functions must never receive
+					// TSan instrumentation or cooperative loop preemption polls (e.g.
+					// doCheckClonePidfd and capToIndex/capToMask lack //go:norace, and
+					// forkAndExecInChild1/doCheckClonePidfd loops run in the raw child).
+					switch d.Name.Name {
+					case "forkAndExecInChild", "forkAndExecInChild1", "doCheckClonePidfd", "capToIndex", "capToMask":
+						pol |= PolicyNoRace | PolicyNoLoopPreempt
 					}
 				}
 				if obj := b.tpkg.Object(fn); obj != nil {

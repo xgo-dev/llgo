@@ -17,7 +17,7 @@ func TestE2E_HybridCGUShardingParallelBuildAndWarmEdit(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
 
 	modDir := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedE2ECache(t)
 	outBin := filepath.Join(t.TempDir(), "sharded-app")
 	if spec.IsWindows() {
 		outBin += ".exe"

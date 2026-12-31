@@ -198,6 +198,32 @@ func estimateSourceWorkBytes(node *packages.GraphNode, overlay map[string][]byte
 	return max(total, 16<<10)
 }
 
+// estimateSourceWorkBytesFast computes an LPT scheduling priority estimate
+// using in-memory overlay sizes and cached StatIndex metadata without issuing
+// filesystem stat syscalls on the coordinator goroutine.
+func estimateSourceWorkBytesFast(node *packages.GraphNode, ovIdx *overlayIndex, statIdx *StatIndex) int64 {
+	if node == nil {
+		return 16 << 10
+	}
+	lookupSize := func(p string, fallback int64) int64 {
+		if data, ok := ovIdx.lookup(p, node); ok {
+			return int64(len(data))
+		}
+		if sz, ok := statIdx.CachedSize(p); ok {
+			return sz
+		}
+		return fallback
+	}
+	var total int64
+	for _, gf := range node.GoFiles {
+		total += lookupSize(gf, 8<<10) * 8
+	}
+	for _, af := range node.AsmFiles {
+		total += lookupSize(af, 8<<10) * 64
+	}
+	return max(total, 16<<10)
+}
+
 // estimatePkgCodegenWorkBytes computes an unclamped LPT priority weight for
 // midend+codegen combining GoIR size and Plan 9 assembly weight.
 func estimatePkgCodegenWorkBytes(node *packages.GraphNode, l2 *l2Entry, overlay map[string][]byte) int64 {
@@ -205,6 +231,8 @@ func estimatePkgCodegenWorkBytes(node *packages.GraphNode, l2 *l2Entry, overlay 
 	if l2 != nil {
 		if pkg := l2.pkgSnapshot(); pkg != nil {
 			total = estimateGoIRBytes(pkg)
+		} else if l2.srcBytes > 0 {
+			total = l2.srcBytes * 16
 		}
 	}
 	if total == 0 && node != nil {
@@ -248,10 +276,20 @@ const (
 )
 
 func resolvePkgShardOpts(base lir.ShardOptions, pkgPath string, node *packages.GraphNode, overlay map[string][]byte) lir.ShardOptions {
+	return resolvePkgShardOptsWithL2(base, pkgPath, node, nil, overlay)
+}
+
+func resolvePkgShardOptsWithL2(base lir.ShardOptions, pkgPath string, node *packages.GraphNode, l2 *l2Entry, overlay map[string][]byte) lir.ShardOptions {
 	if base != (lir.ShardOptions{}) || pkgPath == "runtime" {
 		return base
 	}
-	if entrySourceBytes(node, overlay) >= giantEntrySourceThreshold {
+	var srcBytes int64
+	if l2 != nil && l2.srcBytes > 0 {
+		srcBytes = l2.srcBytes
+	} else {
+		srcBytes = entrySourceBytes(node, overlay)
+	}
+	if srcBytes >= giantEntrySourceThreshold {
 		return lir.ShardOptions{
 			MaxShards: giantPkgMaxShards,
 		}

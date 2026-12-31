@@ -14,6 +14,7 @@ func osWasmArgs() []string { return nil }
 func osWasmEnvs() []string { return nil }
 
 //go:nosplit
+//go:norace
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	_, _, _ = fd, p, n
 	return n
@@ -38,6 +39,7 @@ func osNanotime() int64 { return 0 }
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func osSignalNanotime() int64 { return osNanotime() }
 
 //go:nosplit

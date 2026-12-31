@@ -151,6 +151,7 @@ func gcAfterFork() {
 // rawVforkSyscall wrapper invokes gcAfterCOWForkInChild separately.
 //
 //go:nosplit
+//go:norace
 func gcAfterForkInChild() {
 	_ = rtAtomicLoadRelaxed32(&gcForkState)
 }
@@ -167,10 +168,15 @@ func gcAfterForkInChild() {
 // only and never acquire those locks.
 //
 //go:nosplit
+//go:norace
 func gcAfterCOWForkInChild() {
-	// Capture current M BEFORE clearing rtSingleMainM so single-main-M parents
-	// still resolve &gMainM and preserve mp.locks >= 1 in the child.
-	mp := rtCurrentM()
+	// Capture current M directly from TLS BEFORE clearing rtSingleMainM so
+	// single-main-M parents still resolve &gMainM and preserve mp.locks >= 1
+	// in the child without invoking rtCurrentMSlow/rtInitMainThread.
+	mp := gTLS.m
+	if mp == nil && rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
+		mp = &gMainM
+	}
 	rtAtomicStoreSeq32(&rtMultiM, 0)
 	rtAtomicStoreSeq32(&rtSingleMainM, 0)
 	rtAtomicStoreSeq32(&gcForkState, 0)
@@ -382,6 +388,8 @@ func gcStopTheWorld(self *mState) {
 	if asym {
 		_ = osAsymBarrier(false)
 	}
+	// Drain any active SIGPROF handlers before STW root scanning reads rtProfTagsBuf.
+	gcProfDrainSTW()
 	// Acquire fence ensuring all prior mutator memory writes are visible to STW.
 	rtAtomicFence()
 }
@@ -430,7 +438,8 @@ func gcScanOneM(mp *mState) {
 				gcScanCoroFrameChain(gp.rootFrame)
 			}
 		}
-		if t.closureCtx != nil {
+		st := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
+		if (st == mCStateGo || st == mCStateSTWParked) && t.closureCtx != nil {
 			gcShade(t.closureCtx)
 		}
 	}
@@ -489,15 +498,15 @@ func gcFlushLocalCounters(mp *mState) {
 	rtAtomicStoreSeq32(&mp.tlabSeq, seq+1)
 	rtAtomicFence()
 	if lb := mp.localLiveBytes; lb > 0 {
-		mp.localLiveBytes = 0
+		gcStoreLocalU64(&mp.localLiveBytes, 0)
 		rtAtomicXadd64(&gcLiveBytes, int64(lb))
 	}
 	if ta := mp.localTotalAlloc; ta > 0 {
-		mp.localTotalAlloc = 0
+		gcStoreLocalU64(&mp.localTotalAlloc, 0)
 		rtAtomicXadd64(&gcTotalAlloc, int64(ta))
 	}
 	if ao := mp.localAllocs; ao > 0 {
-		mp.localAllocs = 0
+		gcStoreLocalU64(&mp.localAllocs, 0)
 		rtAtomicXadd64(&gcTotalAllocs, int64(ao))
 	}
 	rtAtomicStoreSeq32(&mp.tlabSeq, seq+2)

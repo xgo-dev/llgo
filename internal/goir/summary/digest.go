@@ -429,6 +429,7 @@ func (s *RawSummary) Digest() [32]byte {
 		writeBool(f.HasAtomicOp)
 		writeBool(f.SuppressLoopPreempt)
 		writeBool(f.IsNoSplit)
+		writeBool(f.IsNoRace)
 		writeU8(f.ParamCount)
 		writeBool(f.IsRoot)
 		writeBool(f.IsDecl)

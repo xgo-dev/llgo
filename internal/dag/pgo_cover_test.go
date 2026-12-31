@@ -57,36 +57,7 @@ func makePGODemoSource() string {
 
 func newNativePGOCoverDriver(t *testing.T, needClang bool) (*Driver, *target.Spec, *toolchain.GoToolchain, *llvm.Backend) {
 	t.Helper()
-	if runtime.GOARCH == "wasm" || (needClang && runtime.GOOS == "windows") {
-		t.Skip("native execution required")
-	}
-	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{})
-	if err != nil {
-		t.Fatalf("ResolveGo: %v", err)
-	}
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = be.Close() })
-	if needClang && be.ClangPath() == "" {
-		t.Skip("clang not available")
-	}
-	drv, err := NewDriver(DriverConfig{
-		Backend:     be,
-		CacheDir:    filepath.Join(t.TempDir(), "cache"),
-		GoToolchain: goTC,
-		ClangPath:   be.ClangPath(),
-	})
-	if err != nil {
-		t.Fatalf("NewDriver: %v", err)
-	}
-	t.Cleanup(func() { _ = drv.Close() })
-	return drv, spec, goTC, be
+	return sharedPkgDriver(t, needClang)
 }
 
 func extractLLVMFuncBody(ir, funcName string) string {
@@ -115,6 +86,7 @@ func extractLLVMFuncBody(ir, funcName string) string {
 }
 
 func TestPGOInliningAutoAndCacheInvalidation(t *testing.T) {
+	t.Parallel()
 	drv, spec, _, be := newNativePGOCoverDriver(t, false)
 
 	modDir := t.TempDir()
@@ -169,13 +141,14 @@ func TestPGOInliningAutoAndCacheInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	onlyMain := map[string]bool{"main": true}
 	// 1. Without PGO (-pgo=off): main.hotKernel stays out-of-line in both runHot and runCold.
-	artOff, _, err := drv.InspectPackages(context.Background(), build.Config{
+	artOff, _, err := drv.InspectSelectedPackages(context.Background(), build.Config{
 		Dir:        modDir,
 		Target:     spec,
 		OptLevel:   build.OptO0,
 		PGOProfile: "off",
-	}, false, ".")
+	}, false, onlyMain, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(off): %v", err)
 	}
@@ -186,12 +159,12 @@ func TestPGOInliningAutoAndCacheInvalidation(t *testing.T) {
 
 	// 2. Explicit -pgo=hot.pprof: main.hotKernel IS inlined into main.runHot,
 	//    while main.runCold (0.1% edge) keeps its call out-of-line.
-	artExplicit, _, err := drv.InspectPackages(context.Background(), build.Config{
+	artExplicit, _, err := drv.InspectSelectedPackages(context.Background(), build.Config{
 		Dir:        modDir,
 		Target:     spec,
 		OptLevel:   build.OptO0,
 		PGOProfile: "hot.pprof",
-	}, false, ".")
+	}, false, onlyMain, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(hot.pprof): %v", err)
 	}
@@ -205,12 +178,12 @@ func TestPGOInliningAutoAndCacheInvalidation(t *testing.T) {
 	}
 
 	// 3. -pgo=auto with NO default.pgo succeeds without error and does not inline.
-	artAutoMiss, _, err := drv.InspectPackages(context.Background(), build.Config{
+	artAutoMiss, _, err := drv.InspectSelectedPackages(context.Background(), build.Config{
 		Dir:        modDir,
 		Target:     spec,
 		OptLevel:   build.OptO0,
 		PGOProfile: "auto",
-	}, false, ".")
+	}, false, onlyMain, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(auto without default.pgo): %v", err)
 	}
@@ -223,12 +196,12 @@ func TestPGOInliningAutoAndCacheInvalidation(t *testing.T) {
 	if err := os.WriteFile(defPGO, hotProfBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	artAutoHit, _, err := drv.InspectPackages(context.Background(), build.Config{
+	artAutoHit, _, err := drv.InspectSelectedPackages(context.Background(), build.Config{
 		Dir:        modDir,
 		Target:     spec,
 		OptLevel:   build.OptO0,
 		PGOProfile: "auto",
-	}, false, ".")
+	}, false, onlyMain, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(auto with default.pgo): %v", err)
 	}
@@ -270,6 +243,7 @@ func TestPGOInliningAutoAndCacheInvalidation(t *testing.T) {
 	outBin := filepath.Join(t.TempDir(), "pgodemo")
 	buildCfg := build.Config{
 		Dir:        modDir,
+		CacheDir:   filepath.Join(t.TempDir(), "cache"),
 		OutputPath: outBin,
 		Target:     spec,
 		OptLevel:   build.OptO1,
@@ -452,143 +426,149 @@ func TestDeadlineParity(t *testing.T) {
 		return string(out)
 	}
 
-	t.Run("set_mode_and_go_tool_cover", func(t *testing.T) {
-		var stdout, stderr bytes.Buffer
-		profPath := filepath.Join(modDir, "cov_set.out")
-		res, err := drv.Test(context.Background(), build.Config{
-			Dir:       modDir,
-			Target:    spec,
-			Toolchain: &toolchain.Set{Go: goTC},
-			Cover:     true,
-			Test: build.TestOptions{
-				CoverProfile: profPath,
-				Stdout:       &stdout,
-				Stderr:       &stderr,
-			},
-		}, "./calc")
-		if err != nil || len(res) != 1 || !res[0].Passed {
-			t.Fatalf("Test(-cover) failed: res=%+v err=%v\nstdout:\n%s\nstderr:\n%s", res, err, stdout.String(), stderr.String())
-		}
-		if !strings.Contains(stdout.String(), "coverage: ") || !strings.Contains(stdout.String(), "% of statements") {
-			t.Fatalf("expected coverage summary in stdout, got:\n%s", stdout.String())
-		}
-		prof, err := cover.ParseProfileFile(profPath)
-		if err != nil {
-			t.Fatalf("ParseProfileFile: %v", err)
-		}
-		if prof.Mode != cover.ModeSet {
-			t.Fatalf("profile mode = %q, want set", prof.Mode)
-		}
-		for _, b := range prof.Blocks {
-			if b.Count > 1 {
-				t.Fatalf("set mode block has count %d > 1: %+v", b.Count, b)
+	t.Run("modes", func(t *testing.T) {
+		t.Run("set_mode_and_go_tool_cover", func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			profPath := filepath.Join(modDir, "cov_set.out")
+			res, err := drv.Test(context.Background(), build.Config{
+				Dir:       modDir,
+				Target:    spec,
+				Toolchain: &toolchain.Set{Go: goTC},
+				Cover:     true,
+				Test: build.TestOptions{
+					CoverProfile: profPath,
+					Stdout:       &stdout,
+					Stderr:       &stderr,
+				},
+			}, "./calc")
+			if err != nil || len(res) != 1 || !res[0].Passed {
+				t.Fatalf("Test(-cover) failed: res=%+v err=%v\nstdout:\n%s\nstderr:\n%s", res, err, stdout.String(), stderr.String())
 			}
-		}
-		funcOut := runGoToolCoverFunc(t, profPath)
-		if !strings.Contains(funcOut, "Add") || !strings.Contains(funcOut, "100.0%") ||
-			!strings.Contains(funcOut, "Sub") || !strings.Contains(funcOut, "0.0%") {
-			t.Fatalf("unexpected go tool cover -func output:\n%s", funcOut)
-		}
-	})
+			if !strings.Contains(stdout.String(), "coverage: ") || !strings.Contains(stdout.String(), "% of statements") {
+				t.Fatalf("expected coverage summary in stdout, got:\n%s", stdout.String())
+			}
+			prof, err := cover.ParseProfileFile(profPath)
+			if err != nil {
+				t.Fatalf("ParseProfileFile: %v", err)
+			}
+			if prof.Mode != cover.ModeSet {
+				t.Fatalf("profile mode = %q, want set", prof.Mode)
+			}
+			for _, b := range prof.Blocks {
+				if b.Count > 1 {
+					t.Fatalf("set mode block has count %d > 1: %+v", b.Count, b)
+				}
+			}
+			funcOut := runGoToolCoverFunc(t, profPath)
+			if !strings.Contains(funcOut, "Add") || !strings.Contains(funcOut, "100.0%") ||
+				!strings.Contains(funcOut, "Sub") || !strings.Contains(funcOut, "0.0%") {
+				t.Fatalf("unexpected go tool cover -func output:\n%s", funcOut)
+			}
+		})
 
-	t.Run("count_mode_exact_loop_counts", func(t *testing.T) {
-		var stdout, stderr bytes.Buffer
-		profPath := filepath.Join(modDir, "cov_count.out")
-		res, err := drv.Test(context.Background(), build.Config{
-			Dir:       modDir,
-			Target:    spec,
-			Toolchain: &toolchain.Set{Go: goTC},
-			Cover:     true,
-			CoverMode: "count",
-			Test: build.TestOptions{
-				CoverProfile: profPath,
-				Stdout:       &stdout,
-				Stderr:       &stderr,
-			},
-		}, "./calc")
-		if err != nil || len(res) != 1 || !res[0].Passed {
-			t.Fatalf("Test(-covermode=count) failed: res=%+v err=%v\nstdout:\n%s\nstderr:\n%s", res, err, stdout.String(), stderr.String())
-		}
-		prof, err := cover.ParseProfileFile(profPath)
-		if err != nil {
-			t.Fatalf("ParseProfileFile: %v", err)
-		}
-		if prof.Mode != cover.ModeCount {
-			t.Fatalf("profile mode = %q, want count", prof.Mode)
-		}
-		foundCount3 := false
-		for _, b := range prof.Blocks {
-			if b.Count == 3 {
-				foundCount3 = true
-				break
+		t.Run("count_mode_exact_loop_counts", func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			profPath := filepath.Join(modDir, "cov_count.out")
+			res, err := drv.Test(context.Background(), build.Config{
+				Dir:       modDir,
+				Target:    spec,
+				Toolchain: &toolchain.Set{Go: goTC},
+				Cover:     true,
+				CoverMode: "count",
+				Test: build.TestOptions{
+					CoverProfile: profPath,
+					Stdout:       &stdout,
+					Stderr:       &stderr,
+				},
+			}, "./calc")
+			if err != nil || len(res) != 1 || !res[0].Passed {
+				t.Fatalf("Test(-covermode=count) failed: res=%+v err=%v\nstdout:\n%s\nstderr:\n%s", res, err, stdout.String(), stderr.String())
 			}
-		}
-		if !foundCount3 {
-			raw, _ := os.ReadFile(profPath)
-			t.Fatalf("expected CountLoop body block count == 3 in count mode:\n%s", raw)
-		}
-		_ = runGoToolCoverFunc(t, profPath)
-	})
+			prof, err := cover.ParseProfileFile(profPath)
+			if err != nil {
+				t.Fatalf("ParseProfileFile: %v", err)
+			}
+			if prof.Mode != cover.ModeCount {
+				t.Fatalf("profile mode = %q, want count", prof.Mode)
+			}
+			foundCount3 := false
+			for _, b := range prof.Blocks {
+				if b.Count == 3 {
+					foundCount3 = true
+					break
+				}
+			}
+			if !foundCount3 {
+				raw, _ := os.ReadFile(profPath)
+				t.Fatalf("expected CountLoop body block count == 3 in count mode:\n%s", raw)
+			}
+			_ = runGoToolCoverFunc(t, profPath)
+		})
 
-	t.Run("atomic_mode_and_coverpkg_merged", func(t *testing.T) {
-		var stdout, stderr bytes.Buffer
-		profPath := filepath.Join(modDir, "cov_atomic.out")
-		res, err := drv.Test(context.Background(), build.Config{
-			Dir:       modDir,
-			Target:    spec,
-			Toolchain: &toolchain.Set{Go: goTC},
-			Cover:     true,
-			CoverMode: "atomic",
-			CoverPkg:  []string{"./calc", "./util"},
-			Test: build.TestOptions{
-				CoverProfile: profPath,
-				Stdout:       &stdout,
-				Stderr:       &stderr,
-			},
-		}, "./calc", "./util")
-		if err != nil || len(res) != 2 || !res[0].Passed || !res[1].Passed {
-			t.Fatalf("Test(-covermode=atomic -coverpkg) failed: res=%+v err=%v\nstdout:\n%s\nstderr:\n%s", res, err, stdout.String(), stderr.String())
-		}
-		prof, err := cover.ParseProfileFile(profPath)
-		if err != nil {
-			t.Fatalf("ParseProfileFile: %v", err)
-		}
-		if prof.Mode != cover.ModeAtomic {
-			t.Fatalf("profile mode = %q, want atomic", prof.Mode)
-		}
-		funcOut := runGoToolCoverFunc(t, profPath)
-		for _, want := range []string{"calc.go:", "Add", "Sub", "util.go:", "Double", "Unused"} {
-			if !strings.Contains(funcOut, want) {
-				t.Fatalf("merged go tool cover -func output missing %q:\n%s", want, funcOut)
+		t.Run("atomic_mode_and_coverpkg_merged", func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			profPath := filepath.Join(modDir, "cov_atomic.out")
+			res, err := drv.Test(context.Background(), build.Config{
+				Dir:       modDir,
+				Target:    spec,
+				Toolchain: &toolchain.Set{Go: goTC},
+				Cover:     true,
+				CoverMode: "atomic",
+				CoverPkg:  []string{"./calc", "./util"},
+				Test: build.TestOptions{
+					CoverProfile: profPath,
+					Stdout:       &stdout,
+					Stderr:       &stderr,
+				},
+			}, "./calc", "./util")
+			if err != nil || len(res) != 2 || !res[0].Passed || !res[1].Passed {
+				t.Fatalf("Test(-covermode=atomic -coverpkg) failed: res=%+v err=%v\nstdout:\n%s\nstderr:\n%s", res, err, stdout.String(), stderr.String())
 			}
-		}
-	})
+			prof, err := cover.ParseProfileFile(profPath)
+			if err != nil {
+				t.Fatalf("ParseProfileFile: %v", err)
+			}
+			if prof.Mode != cover.ModeAtomic {
+				t.Fatalf("profile mode = %q, want atomic", prof.Mode)
+			}
+			funcOut := runGoToolCoverFunc(t, profPath)
+			for _, want := range []string{"calc.go:", "Add", "Sub", "util.go:", "Double", "Unused"} {
+				if !strings.Contains(funcOut, want) {
+					t.Fatalf("merged go tool cover -func output missing %q:\n%s", want, funcOut)
+				}
+			}
+		})
 
-	t.Run("coverpkg_dotdotdot_and_external_only_test", func(t *testing.T) {
-		var stdout, stderr bytes.Buffer
-		profPath := filepath.Join(modDir, "cov_all.out")
-		res, err := drv.Test(context.Background(), build.Config{
-			Dir:       modDir,
-			Target:    spec,
-			Toolchain: &toolchain.Set{Go: goTC},
-			Cover:     true,
-			CoverMode: "set",
-			CoverPkg:  []string{"./..."},
-			Test: build.TestOptions{
-				CoverProfile: profPath,
-				Stdout:       &stdout,
-				Stderr:       &stderr,
-			},
-		}, "./extonly")
-		if err != nil || len(res) != 1 || !res[0].Passed {
-			t.Fatalf("Test(-coverpkg=./... ./extonly) failed: res=%+v err=%v\nstdout:\n%s\nstderr:\n%s", res, err, stdout.String(), stderr.String())
-		}
-		funcOut := runGoToolCoverFunc(t, profPath)
-		for _, want := range []string{"ext.go:", "Inc", "Dec", "calc.go:", "util.go:"} {
-			if !strings.Contains(funcOut, want) {
-				t.Fatalf("-coverpkg=./... go tool cover -func output missing %q:\n%s", want, funcOut)
+		t.Run("coverpkg_dotdotdot_and_external_only_test", func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			profPath := filepath.Join(modDir, "cov_all.out")
+			res, err := drv.Test(context.Background(), build.Config{
+				Dir:       modDir,
+				Target:    spec,
+				Toolchain: &toolchain.Set{Go: goTC},
+				Cover:     true,
+				CoverMode: "set",
+				CoverPkg:  []string{"./..."},
+				Test: build.TestOptions{
+					CoverProfile: profPath,
+					Stdout:       &stdout,
+					Stderr:       &stderr,
+				},
+			}, "./extonly")
+			if err != nil || len(res) != 1 || !res[0].Passed {
+				t.Fatalf("Test(-coverpkg=./... ./extonly) failed: res=%+v err=%v\nstdout:\n%s\nstderr:\n%s", res, err, stdout.String(), stderr.String())
 			}
-		}
+			funcOut := runGoToolCoverFunc(t, profPath)
+			for _, want := range []string{"ext.go:", "Inc", "Dec", "calc.go:", "util.go:"} {
+				if !strings.Contains(funcOut, want) {
+					t.Fatalf("-coverpkg=./... go tool cover -func output missing %q:\n%s", want, funcOut)
+				}
+			}
+		})
 	})
 
 	t.Run("default_timeout_10m_vs_zero", func(t *testing.T) {
@@ -626,6 +606,7 @@ func TestDeadlineParity(t *testing.T) {
 }
 
 func TestCoverBuildExecutableAndCacheIsolation(t *testing.T) {
+	t.Parallel()
 	drv, spec, goTC, _ := newNativePGOCoverDriver(t, true)
 
 	modDir := t.TempDir()
@@ -645,6 +626,7 @@ func main() {
 }
 `)
 
+	coverCacheDir := filepath.Join(t.TempDir(), "cache")
 	for _, tc := range []struct {
 		name  string
 		cover bool
@@ -659,6 +641,7 @@ func main() {
 			binPath := filepath.Join(t.TempDir(), tc.name)
 			cfg := build.Config{
 				Dir:        modDir,
+				CacheDir:   coverCacheDir,
 				OutputPath: binPath,
 				Target:     spec,
 				Toolchain:  &toolchain.Set{Go: goTC},

@@ -35,6 +35,9 @@ func rtSynctestSelectBlock(cas0 unsafe.Pointer, ncases int, gp *g, doneFlag *uin
 func rtSynctestWakeG(gp *g) { _ = gp }
 
 //go:nosplit
+func rtSynctestWakeOnly(gp *g) { _ = gp }
+
+//go:nosplit
 func rtSynctestWakeAndReady(gp *g) {
 	if gp != nil {
 		goready(gp)

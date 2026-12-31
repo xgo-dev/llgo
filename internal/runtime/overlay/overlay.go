@@ -230,6 +230,10 @@ type PackageSet struct {
 // "plugin", or "runtime/cgo") matching cfg.Target and the detected Go minor
 // version (>= 1.24).
 func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
+	return resolvePackageSet(pkgPath, cfg, true)
+}
+
+func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, error) {
 	if !IsOverlaid(pkgPath) {
 		return nil, fmt.Errorf("overlay: package %q is not overlaid (only runtime, plugin, runtime/cgo)", pkgPath)
 	}
@@ -343,7 +347,9 @@ const (
 		}
 	}
 
-	ps.Hash = computePackageHash(ps)
+	if needHash {
+		ps.Hash = computePackageHash(ps)
+	}
 	return ps, nil
 }
 
@@ -365,7 +371,7 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 
 	ov := make(map[string][]byte, 256)
 	for _, pkgPath := range OverlaidPackages {
-		ps, err := Resolve(pkgPath, cfg)
+		ps, err := resolvePackageSet(pkgPath, cfg, false)
 		if err != nil {
 			return nil, err
 		}

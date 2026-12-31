@@ -5,8 +5,7 @@ package runtime
 import "unsafe"
 
 // Pure-Go per-thread TLS, GC shadow stack, closure context, goroutine pool,
-// and M:N stackless coroutine scheduler matching the exact runtime.tlsState
-// hot prefix and 2-symbol coroutine frame ABI lowered by Stage 5 and Stage 6.
+// and M:N stackless coroutine scheduler matching runtime.tlsState and coro/lower ABI.
 
 type shadowFrame struct {
 	prev    *shadowFrame
@@ -24,10 +23,8 @@ const (
 	mCStateDetachedBoth   int32 = 6 // P detached by sysmon/entersyscallblock and confirmed by STW
 )
 
-// mState holds per-OS-thread runtime state. cState MUST remain at offset 0 to
-// match cabi atomic inCSince transitions. Keep field types limited to
-// built-ins, unsafe.Pointer, and self-contained types so standalone layout
-// checks on sched.go type-check cleanly.
+// mState holds per-OS-thread runtime state (cState MUST remain at offset 0).
+// Keep field types built-ins/unsafe.Pointer/self-contained for standalone checks.
 type mState struct {
 	cState            int32
 	id                int32
@@ -350,6 +347,7 @@ func rtCurrentMSlow() *mState {
 }
 
 //go:nosplit
+//go:norace
 func rtCurrentM() *mState {
 	if mp := gTLS.m; mp != nil {
 		return mp
@@ -424,6 +422,7 @@ func gcWriteBarrierRange(dst unsafe.Pointer, size uintptr) {
 
 //go:noinline
 //go:nosplit
+//go:norace
 func keepAlive(p unsafe.Pointer) { _ = p }
 
 func makeClosure(fnAddr unsafe.Pointer, envSize uintptr) unsafe.Pointer {
@@ -558,8 +557,11 @@ func rtWakeDirectParkedG(gp *g) {
 	wakeSeq := uint32(rtAtomicXadd32(&gp.mParkFutex, 1))
 	rtAtomicFence()
 	wokeLocked := rtLockedWorkerWake(gp, wakeSeq)
-	if wokeLocked || gp.usesDirectPark() || gp.role != gRoleNormal ||
-		rtAtomicLoadSeq32(&rtLockedMs) > 0 || rtAtomicLoadSeq64(&rtExtWaiters) != 0 {
+	// Publishing the wake lets gp resume and unlock its OS thread. Consult
+	// only atomic park state here. Go Ms register in rtLockedMs before
+	// sleeping. Direct foreign threads can also sleep without a poll ticket.
+	if wokeLocked || rtAtomicLoadSeq32(&rtLockedMs) > 0 || rtAtomicLoadSeq64(&rtExtWaiters) != 0 ||
+		rtAtomicLoadRelaxed32(&gp.execKind) != gExecStackless {
 		if rtSchedStatsOn {
 			rtSchedStatIncFutexWake()
 		}

@@ -5,7 +5,6 @@ package multicore
 import (
 	"iter"
 	"runtime"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,19 +28,6 @@ func effAssertZeroMallocs(t *testing.T, label string, ops int, delta uint64, rac
 		t.Fatalf("%s allocated %d times across %d ops under -race (%.3f/op), want 0/op (<=4 background noise)",
 			label, delta, ops, float64(delta)/float64(ops))
 	}
-}
-
-func effIsRaceEnabled() bool {
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return false
-	}
-	for _, s := range bi.Settings {
-		if s.Key == "-race" && s.Value == "true" {
-			return true
-		}
-	}
-	return false
 }
 
 type effAllocItem struct {
@@ -507,13 +493,14 @@ func TestEfficiencyExactAllocGates(t *testing.T) {
 	})
 
 	t.Run("GoSpawnJoinSteadyState", func(t *testing.T) {
-		const spawns = 200
+		const spawns = 600
+		const warmup = 256
 		var ms runtime.MemStats
 		for _, procs := range []int{1, 4} {
 			runtime.GOMAXPROCS(procs)
 			joinCh := make(chan uint64, 1)
 			var sink uint64
-			for range 64 {
+			for range warmup {
 				go effDirectJoinWorker(joinCh, sink)
 				sink = <-joinCh
 			}
@@ -527,11 +514,13 @@ func TestEfficiencyExactAllocGates(t *testing.T) {
 			delta := ms.Mallocs - before
 			t.Logf("DirectGoSpawn(GOMAXPROCS=%d, %d): mallocs=%d (%.2f/op)", procs, spawns, delta, float64(delta)/float64(spawns))
 			// Tight ceiling: direct goroutine spawn allocates <= 1 arg/closure
-			// object per spawn (plus small bounded multi-P worker/pool slack).
-			// A +1 alloc/spawn regression jumps to ~400 and fails immediately.
+			// object per spawn. On multi-P, up to (procs-1)*(pGFreeCap-1) = 189
+			// freed *g structs can sit un-flushed in remote P gFree lists before
+			// returning to rtSched.freeG; a +1 alloc/spawn regression jumps to
+			// ~1200 and fails immediately.
 			maxAllowed := uint64(spawns + 4)
 			if procs > 1 {
-				maxAllowed = uint64(spawns + 32)
+				maxAllowed = uint64(spawns + 192)
 			}
 			if delta > maxAllowed {
 				t.Fatalf("DirectGoSpawn(GOMAXPROCS=%d) allocated %d times across %d spawns (%.2f/op), ceiling <= %d",

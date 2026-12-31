@@ -2,6 +2,7 @@ package irgate_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"os"
@@ -20,8 +21,19 @@ var (
 
 	irVerifierMu    sync.Mutex
 	irVerifierCache = make(map[string][2]string)
+	verifiedIRCache sync.Map // map[[32]byte]struct{} (only records passing IR digests)
+	irVerifySemOnce sync.Once
+	irVerifySem     chan struct{}
 	reLLVMMajor     = regexp.MustCompile(`version\s+(\d+)\.`)
 )
+
+func acquireIRVerifySlot() func() {
+	irVerifySemOnce.Do(func() {
+		irVerifySem = make(chan struct{}, max(runtime.GOMAXPROCS(0)/2, 2))
+	})
+	irVerifySem <- struct{}{}
+	return func() { <-irVerifySem }
+}
 
 type irGapEntry struct {
 	id       string
@@ -251,12 +263,34 @@ func verifyLLVMIRWithTool(kind, path, modName, irText string) error {
 // verifyLLVMIRModule runs LLVM `opt -passes=verify -disable-output` (including
 // versioned opt-23..opt-18, falling back to llvm-as or `clang -x ir -O0 -S
 // -emit-llvm -o <DevNull> -` when opt is absent on the host).
+// Byte-identical IR modules verified by the same tool binary are memoized
+// process-wide so parallel showcase tests do not re-verify identical stdlib IR.
 func verifyLLVMIRModule(clangPath, modName, irText string) error {
 	kind, path := resolveLLVMIRVerifier(clangPath)
 	if path == "" {
 		return fmt.Errorf("no LLVM IR verifier (opt/llvm-as/clang) found on host")
 	}
-	return verifyLLVMIRWithTool(kind, path, modName, irText)
+	h := sha256.New()
+	_, _ = h.Write([]byte(kind))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(path))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(irText))
+	var key [32]byte
+	h.Sum(key[:0])
+	if _, ok := verifiedIRCache.Load(key); ok {
+		return nil
+	}
+	release := acquireIRVerifySlot()
+	defer release()
+	if _, ok := verifiedIRCache.Load(key); ok {
+		return nil
+	}
+	if err := verifyLLVMIRWithTool(kind, path, modName, irText); err != nil {
+		return err
+	}
+	verifiedIRCache.Store(key, struct{}{})
+	return nil
 }
 
 type parsedIRFunc struct {
@@ -496,6 +530,7 @@ func assertOrUpdateIRSnapshot(t *testing.T, snapPath, got string) {
 }
 
 func TestIRGateRatchetCounterexamples(t *testing.T) {
+	t.Parallel()
 	_, _, vFail := evaluateIRRatchet("demo", []irCheckResult{{id: "ok", passed: false, detail: "bad"}}, nil, "linux", "amd64")
 	if len(vFail) != 1 || !strings.Contains(vFail[0], "unexpected-fail:") {
 		t.Fatalf("expected unexpected-fail, got %v", vFail)
@@ -511,6 +546,7 @@ func TestIRGateRatchetCounterexamples(t *testing.T) {
 }
 
 func TestLLVMIRVerifierPaths(t *testing.T) {
+	t.Parallel()
 	const validIR = "target triple = \"wasm32-unknown-wasi\"\ndefine i32 @ok(i32 %a) {\n  ret i32 %a\n}\n"
 	const badTypeIR = "define i64 @bad_type(i32 %a) {\n  ret i32 %a\n}\n"
 	const badDomIR = "define i32 @bad_dom(i1 %c) {\nentry:\n  br i1 %c, label %a, label %b\na:\n  %x = add i32 1, 2\n  br label %b\nb:\n  ret i32 %x\n}\n"
@@ -532,14 +568,22 @@ func TestLLVMIRVerifierPaths(t *testing.T) {
 	for _, cand := range llvmToolCandidates("opt", "", "") {
 		if p, err := exec.LookPath(cand); err == nil {
 			testedAny = true
-			t.Run("opt", func(t *testing.T) { checkTool(t, "opt", p) })
+			p := p
+			t.Run("opt", func(t *testing.T) {
+				t.Parallel()
+				checkTool(t, "opt", p)
+			})
 			break
 		}
 	}
 	for _, cand := range llvmToolCandidates("clang", "", "") {
 		if p, err := exec.LookPath(cand); err == nil {
 			testedAny = true
-			t.Run("clang_fallback", func(t *testing.T) { checkTool(t, "clang", p) })
+			p := p
+			t.Run("clang_fallback", func(t *testing.T) {
+				t.Parallel()
+				checkTool(t, "clang", p)
+			})
 			break
 		}
 	}

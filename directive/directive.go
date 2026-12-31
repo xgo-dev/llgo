@@ -187,6 +187,7 @@ const (
 	KindGoNoInline           // //go:noinline
 	KindGoNoEscape           // //go:noescape
 	KindGoNoSplit            // //go:nosplit
+	KindGoNoRace             // //go:norace
 	KindGoNoInterface        // //go:nointerface
 	KindGoNoWriteBarrier     // //go:nowritebarrier
 	KindGoNoWriteBarrierRec  // //go:nowritebarrierrec

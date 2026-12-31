@@ -44,8 +44,8 @@ func TestRegression_L4LinkCacheExternalStaticArchive(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("POSIX static archive test runs on darwin/linux")
 	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	spec, _ := requireNativeToolchain(t)
+	drv, be := sharedTestDriverWithBackend(t)
 	modDir := t.TempDir()
 	libDir := t.TempDir()
 	archivePath := filepath.Join(libDir, "libextver.a")
@@ -70,11 +70,13 @@ func main() {
 		forceFlags = []string{"-Wl,--whole-archive," + archivePath + ",--no-whole-archive"}
 	}
 
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	// 1. Build with archive V1 via -Wl,-force_load / --whole-archive.
 	buildStaticCArchive(t, be.ClangPath(), libDir, archivePath, 1)
 	bin1 := filepath.Join(t.TempDir(), "app1")
 	res1, m1, err := drv.BuildWithMetrics(context.Background(), build.Config{
 		Dir:        modDir,
+		CacheDir:   cacheDir,
 		OutputPath: bin1,
 		Target:     spec,
 		OptLevel:   build.OptO2,
@@ -94,6 +96,7 @@ func main() {
 	bin1Hit := filepath.Join(t.TempDir(), "app1_hit")
 	res1Hit, m1Hit, err := drv.BuildWithMetrics(context.Background(), build.Config{
 		Dir:        modDir,
+		CacheDir:   cacheDir,
 		OutputPath: bin1Hit,
 		Target:     spec,
 		OptLevel:   build.OptO2,
@@ -114,6 +117,7 @@ func main() {
 	bin2 := filepath.Join(t.TempDir(), "app2")
 	res2, m2, err := drv.BuildWithMetrics(context.Background(), build.Config{
 		Dir:        modDir,
+		CacheDir:   cacheDir,
 		OutputPath: bin2,
 		Target:     spec,
 		OptLevel:   build.OptO2,
@@ -134,6 +138,7 @@ func main() {
 	bin3a := filepath.Join(t.TempDir(), "app3a")
 	res3a, _, err := drv.BuildWithMetrics(context.Background(), build.Config{
 		Dir:        modDir,
+		CacheDir:   cacheDir,
 		OutputPath: bin3a,
 		Target:     spec,
 		OptLevel:   build.OptO2,
@@ -150,6 +155,7 @@ func main() {
 	bin3b := filepath.Join(t.TempDir(), "app3b")
 	res3b, m3b, err := drv.BuildWithMetrics(context.Background(), build.Config{
 		Dir:        modDir,
+		CacheDir:   cacheDir,
 		OutputPath: bin3b,
 		Target:     spec,
 		OptLevel:   build.OptO2,
@@ -171,11 +177,11 @@ func main() {
 // the pre-assembled Plan9Asm cache (StageDurations.Plan9Asm == 0).
 func TestE2E_Plan9Asm_NativeRunAndCache(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
+	spec, _ := requireNativeToolchain(t)
 	if spec.GOARCH != "arm64" && spec.GOARCH != "amd64" {
 		t.Skipf("plan9asm native test requires arm64 or amd64 host, got %s", spec.GOARCH)
 	}
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/asmdemo\n\ngo 1.24\n")

@@ -293,6 +293,10 @@ func rtSplicePanicStack(curPCs, curEntries, curFPs []uintptr) ([]uintptr, []uint
 			prefixEnd--
 			continue
 		}
+		if rtIsCoroBoundaryEntry(curEntries[prefixEnd-1], 0) || rtIsSchedResumeEntry(curEntries[prefixEnd-1]) {
+			prefixEnd--
+			continue
+		}
 		if prefixEnd-1 < len(curFPs) {
 			k := ehWrapCursorKindDesc(mp, &trimCur, curFPs[prefixEnd-1])
 			if k == ehWrapKindDeferUnwind || k == ehWrapKindCoroRecoverWrap {

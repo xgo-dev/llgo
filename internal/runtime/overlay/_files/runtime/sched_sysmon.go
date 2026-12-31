@@ -180,6 +180,7 @@ func rtSysmonCanParkIdle() bool {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtSysmonEntry(arg unsafe.Pointer) unsafe.Pointer {
 	_ = arg
 	gTLS.m = nil

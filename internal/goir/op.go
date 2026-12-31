@@ -378,6 +378,7 @@ const (
 	PolicyWrapper            // Compiler-synthesized transparent EH wrapper (defer/mval/expr/promoted/single-body resume)
 	PolicyCoroResume         // Stage 5 synthesized coroutine $resume / $sb$resume companion
 	PolicyCoroResumeUnwind   // Stage 5 synthesized coroutine $resumeUnwind companion
+	PolicyNoRace             // //go:norace (omit LLVM ThreadSanitizer instrumentation)
 )
 
 // IsLinkOnce reports whether f should be emitted with LinkOnceODR linkage so

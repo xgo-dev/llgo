@@ -20,6 +20,10 @@ func TestInteropScenarios(t *testing.T) {
 	RunInteropScenarios(t)
 }
 
+func TestDirectIfaceDynamicMethods(t *testing.T) {
+	RunDirectIfaceScenarios(t)
+}
+
 func TestConcurrencyAndSuspension(t *testing.T) {
 	// 1. Concurrent goroutines constructing distinct dynamic types/itabs and
 	//    invoking dynamic methods simultaneously (verifies lock safety and
