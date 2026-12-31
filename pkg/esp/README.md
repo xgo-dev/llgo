@@ -26,21 +26,23 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `pcnt` | S3, S31 | Pulse counter; C3 returns `ErrUnsupported` |
 | `chipinfo` | C3, S3, S31 | eFuse model/revision/MAC and SPI flash JEDEC ID via RDID |
 | `dac` | S3, S31 | 8-bit DAC API (S3 RTC DAC on GPIO17/18; S31 LP_DAC) |
+| `internal/flash` | C3, S3, S31 | Cache-safe SPI flash read/write/erase (ROM primitives in sibling C) and ESP-IDF partition table lookup |
+| `nvs` | C3, S3, S31 | NVS v2 key-value store on a flash partition (pure-Go store engine, fixed default offsets when no partition table entry names an NVS partition) |
+| `fs` | C3, S3, S31 | Copy-on-write flash filesystem: Format/Mount on a partition or explicit offset, Open/Read/Write/Seek/Stat/Remove/Rename/Mkdir/ReadDir |
 | `wdt` | C3, S3, S31 | Main watchdog timer (TIMG0 MWDT0) enable/feed/disable |
 | `twai` | C3, S3, S31 | CAN controller (classic TWAI on C3/S3, TWAIFD in classic mode on S31); timeouts in milliseconds |
 | `lpcore` | S3, S31 | LP core (ULP-RISC-V on S3, LP core on S31) image load, run, stop and wakeup sources |
 | `core1` | S3, S31 | Second HP core boot and one-job work slot; hardware side only (the runtime has no core-1 worker binding yet) |
 
 The remaining higher-level packages from the old branch (`lcd`, `camera`,
-`nvs`, `fs`, `sdcard`, `usbhost`, `ota`, network/radio and Bluetooth) are not
-ported yet: they import `time` or `sync` (or other stdlib the bare-metal
-runtime does not provide yet). `wdt` and `twai` ported without them: `wdt`
-drops the `sync.Mutex` (the bare-metal scheduler is cooperative and the
-driver sequences contain no scheduling point; `sync/atomic` is available),
-and `twai` takes timeout budgets in milliseconds instead of `time.Duration`.
-`core1` ported the hardware side (`Ensure`, the work slot and the C glue);
-its old `runtime.Core1Worker` binding has no counterpart in this tree, so a
-core-1 job must not allocate or enter the scheduler.
+`sdcard`, `usbhost`, `ota`, network/radio and Bluetooth) are not ported yet:
+they still need stdlib that the bare-metal runtime does not provide yet.
+`wdt` drops the `sync.Mutex` (the bare-metal scheduler is cooperative and
+the driver sequences contain no scheduling point; `sync/atomic` is
+available), and `twai` takes timeout budgets in milliseconds instead of
+`time.Duration`. `core1` ported the hardware side (`Ensure`, the work slot
+and the C glue); its old `runtime.Core1Worker` binding has no counterpart in
+this tree, so a core-1 job must not allocate or enter the scheduler.
 
 ## Source layout and build tags
 
@@ -101,8 +103,8 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   keeps the list exhaustive. `ESP_SKIP_C_COV=1` skips the harnesses,
   `ESP_REQUIRE_C_COV=1` turns a missing clang/llvm-cov into a failure.
 - Build matrix: `_demo/esp-hello-dev` and `_demo/esp-periph-dev` (a
-  gpio/i2c/spi/uart smoke plus link probes for wdt/twai/lpcore/core1) are
-  built with `llgo build -force-esp-clang` for
+  gpio/i2c/spi/uart smoke plus link probes for wdt/twai/lpcore/core1/fs/nvs)
+  are built with `llgo build -force-esp-clang` for
   `esp32c3-basic`, `esp32c3-emu`, `esp32c3-flash-basic`, `esp32c3-flash`,
   `esp32s3`, `esp32s3-psram`, `esp32s31-flash` and `esp32s31-basic`.
 - Emulator smoke: `llgo run -force-esp-clang -target=esp32c3-emu

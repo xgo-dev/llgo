@@ -126,6 +126,18 @@ var cExcluded = []cExclusion{
 		path:   "pkg/esp/core1/core1_esp32s3.c",
 		reason: "core-1 entry asm, static stack, IPI vector and windowed-ABI setup on fixed SoC addresses; the runner loop calls exported Go, no host path",
 	},
+	{
+		path:   "pkg/esp/internal/flash/flash_esp32c3.c",
+		reason: "IRAM-resident flash driver calling ROM spiflash/cache primitives at fixed addresses with RISC-V CSR interrupt masking; no host path",
+	},
+	{
+		path:   "pkg/esp/internal/flash/flash_esp32s3.c",
+		reason: "IRAM-resident flash driver calling ROM spiflash/cache primitives at fixed addresses; no host path",
+	},
+	{
+		path:   "pkg/esp/internal/flash/flash_esp32s31.c",
+		reason: "IRAM-resident flash driver calling ROM spiflash/cache primitives at fixed addresses with RISC-V CSR interrupt masking; no host path",
+	},
 }
 
 type toolchain struct {

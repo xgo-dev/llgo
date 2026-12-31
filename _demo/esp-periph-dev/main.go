@@ -1,7 +1,7 @@
 // Baremetal peripheral smoke for the llgo dev tree: GPIO, I2C, SPI and UART
 // through pkg/esp on the ESP32-C3/S3/S31 targets, plus the link probes for the
 // register-level packages the llgo build matrix must keep compiling (wdt,
-// twai, lpcore, core1).
+// twai, lpcore, core1) and for the storage stack (fs, nvs, internal/flash).
 //
 // It is the build-matrix companion to esp-hello-dev: one init / transfer /
 // deinit walk per driver, with no ESP-IDF and no FreeRTOS in the link.
@@ -13,9 +13,11 @@ package main
 
 import (
 	"github.com/xgo-dev/llgo/pkg/esp/core1"
+	"github.com/xgo-dev/llgo/pkg/esp/fs"
 	"github.com/xgo-dev/llgo/pkg/esp/gpio"
 	"github.com/xgo-dev/llgo/pkg/esp/i2c"
 	"github.com/xgo-dev/llgo/pkg/esp/lpcore"
+	"github.com/xgo-dev/llgo/pkg/esp/nvs"
 	"github.com/xgo-dev/llgo/pkg/esp/spi"
 	"github.com/xgo-dev/llgo/pkg/esp/twai"
 	"github.com/xgo-dev/llgo/pkg/esp/uart"
@@ -47,6 +49,7 @@ func main() {
 	checkTWAI()
 	checkLPCore()
 	checkCore1()
+	checkStorage()
 	println("esp-periph-dev: done")
 }
 
@@ -89,6 +92,19 @@ func checkLPCore() {
 func checkCore1() {
 	// Idle reads the work slot without booting core 1.
 	println("core1 idle:", core1.Idle())
+}
+
+// checkStorage keeps fs, nvs and internal/flash in the link without touching
+// the flash: a nil device and an empty namespace name both fail in Go-side
+// validation before any flash transaction.
+func checkStorage() {
+	if err := fs.Format(nil, 0, 0); err == nil {
+		println("fs format: unexpected nil err")
+	}
+	if _, err := nvs.Open(""); err == nil {
+		println("nvs open: unexpected nil err")
+	}
+	println("storage probes ok")
 }
 
 func checkGPIO() {

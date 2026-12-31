@@ -20,7 +20,7 @@
 # The full run adds the chip-tagged host test sweeps (`-tags esp32c3` and
 # `-tags esp32s3` coverage-gated, `-tags esp32s31` listed like the old branch),
 # an llgo build matrix of `_demo/esp-hello-dev` and `_demo/esp-periph-dev`
-# (gpio + i2c + spi + uart plus link probes for wdt/twai/lpcore/core1)
+# (gpio + i2c + spi + uart plus link probes for wdt/twai/lpcore/core1/fs/nvs)
 # across the ESP32-C3/S3/S31 targets, and the
 # esp32c3-emu smoke (the emulator must print `hello esp baremetal`).
 #
