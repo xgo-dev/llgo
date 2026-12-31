@@ -261,6 +261,9 @@ func filterActiveStackRanges(
 				}
 				recordUse(v.ArgID(ai), bid, vi, escaped)
 			}
+			for _, ka := range in.RootInput.KeepAlives[v.ID] {
+				recordUse(ka, bid, vi, true)
+			}
 		}
 		termPos := b.NumValues()
 		for ci := range b.NumControls() {

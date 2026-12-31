@@ -603,7 +603,7 @@ func planExeEntryMain(
 		if coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec); err == nil && coroMode == coro.ModeStackless {
 			mainSym := prepared.entryPkgPath + ".main"
 			caps := prepared.facts.ProgramCaps()
-			if prepared.facts.Func(mainSym).MaySuspend() ||
+			if prepared.facts.EntryMainMaySuspend(mainSym) ||
 				(caps.RuntimeInitFlags&goir.UsesConcurrency) != 0 ||
 				cfg.PCLNLoad == build.PCLNLoadBackground ||
 				!prepared.facts.ClosedTypeDomain() {
@@ -644,7 +644,7 @@ func (d *Driver) getOrBuildEntryMain(
 	if ref, hit := getCachedObjectRef(diskCache, key, needPCLN); hit {
 		return ref, nil
 	}
-	return d.objFlight.Do(key, func() (ArtifactRef, error) {
+	return d.doObjFlight(diskCache, key, func() (ArtifactRef, error) {
 		if ref, hit := getCachedObjectRef(diskCache, key, needPCLN); hit {
 			return ref, nil
 		}

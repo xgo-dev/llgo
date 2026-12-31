@@ -7,7 +7,10 @@ extern int32_t llgo_debug_grow_memory(void);
 */
 import "C"
 
-import "runtime"
+import (
+	"runtime"
+	"time"
+)
 
 func cppProbe(v int32) int32 {
 	return int32(C.llgo_debug_cpp_probe(C.int32_t(v)))
@@ -65,6 +68,7 @@ func debugPanicLeaf() { panic("parked panic snapshot") }
 
 func main() {
 	prepareDebugViews()
+	baseG := runtime.NumGoroutine()
 	ready, release, done := make(chan bool, 2), make(chan bool), make(chan bool, 2)
 	spawnDebugG(func() { debugWaiter(3, ready, release, done) })
 	spawnDebugG(func() { debugWaiter(4, ready, release, done) })
@@ -84,10 +88,18 @@ func main() {
 	<-done
 	<-done
 	<-done
-	// Allow the senders to return and retire their runtime contexts before
-	// the second debugger snapshot checks that their records were removed.
-	for i := 0; i < 32; i++ {
-		runtime.Gosched()
+	// Wait for the senders to return and retire their runtime records before
+	// the second debugger snapshot checks that they were removed.
+	deadline := time.Now().Add(5 * time.Second)
+	for i := 0; runtime.NumGoroutine() > baseG && time.Now().Before(deadline); i++ {
+		if i < 16 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if runtime.NumGoroutine() > baseG {
+		panic("debug waiter goroutines did not exit")
 	}
 	runtime.GC()
 	if cppProbe(14) != 21 {

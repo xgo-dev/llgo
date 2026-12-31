@@ -606,13 +606,22 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 	} else {
 		// Clear rtNetpollOwner with a Dekker fence before checking handoff so a
 		// concurrent work producer cannot see stale owner != 0 while we miss
-		// runnable work and skip external waiter handoff.
+		// runnable work and skip external waiter handoff. Never call
+		// rtNetpollReleaseOwner here because a peer M may already have claimed
+		// rtNetpollOwner via CAS immediately after the store above.
 		rtAtomicStore32(&rtNetpollOwner, 0)
 		rtAtomicFence()
 		if exitingMain ||
 			rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 || rtAnyIdlePHasWork() ||
 			(rtIdleWorkerCount() == 0 && rtAnyStealableWork()) {
-			rtNetpollReleaseOwner(true)
+			if rtPollWaiterCount() > 0 {
+				rtWakeP()
+			}
+			if ext := rtAtomicLoadRelaxed64(&rtExtWaiters); ext != 0 {
+				if uint32(ext>>32) > 0 || (uint32(ext) > 0 && rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0) {
+					rtWakeExtPoller()
+				}
+			}
 		}
 	}
 	gcSTWCheck()

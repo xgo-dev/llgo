@@ -149,6 +149,9 @@ func isSyncablePlainPred(
 	if in.HasDefer && pred == in.DeferDrainBlk {
 		return false
 	}
+	if in.NoEdgeSyncBlocks[pred] {
+		return false
+	}
 	pb := preFn.Block(pred)
 	if pb.Kind() != lir.BlockPlain || pb.NumSuccs() != 1 || pb.Succ(0) != succ {
 		return false
@@ -179,6 +182,9 @@ func isHoistablePreheaderPred(
 		return false
 	}
 	if in.HasDefer && pred == in.DeferDrainBlk {
+		return false
+	}
+	if in.NoEdgeSyncBlocks[pred] {
 		return false
 	}
 	pb := preFn.Block(pred)

@@ -73,6 +73,7 @@ func (d *Driver) lowerPackageToCGU(
 		return nil, 0, 0, gcErr
 	}
 	pkgOptO0 := cfg.OptLevel == build.OptO0 || pkgGC.DisableOpt
+	fastO0 := pkgOptO0 && pkgPath != "runtime"
 	var readFn, readRuntimeFn func(string) (goir.Func, bool)
 	if br != nil && !pkgGC.DisableInline && !pkgGC.DisableOpt {
 		readFn = wrapCrossPkgBodyReader(cfg, prep, pkgPath, pkgGC, br.read)
@@ -87,7 +88,9 @@ func (d *Driver) lowerPackageToCGU(
 		ReadBody:        readFn,
 		ReadRuntimeBody: readRuntimeFn,
 		DisableInline:   pkgGC.DisableInline || pkgGC.DisableOpt,
+		FastO0:          fastO0,
 		OptimizeSize:    pkgOptSize,
+		Race:            cfg.Race,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 4 opt %s: %w", pkgPath, err)
 	}
@@ -263,8 +266,38 @@ func (d *Driver) buildReachableCodegenActionsWithPool(
 	counters *codegenCounters,
 	trace *traceRecorder,
 ) ([]Action, []pkgCodegenPlan) {
-	plans := make([]pkgCodegenPlan, len(prep.reachableOrder))
-	actions := make([]Action, 0, len(prep.reachableOrder)*2)
+	return d.buildCodegenActionsForIndices(
+		cfg, prep, diskCache, maxWorkers, midGuard, cpuSem, pkgAffinity, gcProf, coroMode,
+		baseCodegenCfg, backendOpts, counters, trace, nil, nil,
+	)
+}
+
+func (d *Driver) buildCodegenActionsForIndices(
+	cfg build.Config,
+	prep *preparedBuild,
+	diskCache *DiskCache,
+	maxWorkers int,
+	midGuard *prioritySem,
+	cpuSem *prioritySem,
+	pkgAffinity int,
+	gcProf gc.Profile,
+	coroMode coro.Mode,
+	baseCodegenCfg [32]byte,
+	backendOpts backend.Options,
+	counters *codegenCounters,
+	trace *traceRecorder,
+	existingPlans []pkgCodegenPlan,
+	indices []int,
+) ([]Action, []pkgCodegenPlan) {
+	plans := existingPlans
+	if plans == nil {
+		plans = make([]pkgCodegenPlan, len(prep.reachableOrder))
+	}
+	nTarget := len(prep.reachableOrder)
+	if indices != nil {
+		nTarget = len(indices)
+	}
+	actions := make([]Action, 0, nTarget*2)
 	workerCap := max(maxWorkers, 1)
 	if cpuSem == nil {
 		cpuSem = newPrioritySem(workerCap)
@@ -273,11 +306,13 @@ func (d *Driver) buildReachableCodegenActionsWithPool(
 		midGuard = newPrioritySem(midendGuardCap(workerCap))
 	}
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
-	relTracker := newPkgReleaseTracker(prep)
+	var relTracker *pkgReleaseTracker
+	if indices == nil {
+		relTracker = newPkgReleaseTracker(prep)
+	}
 
-	for i, pkgPath := range prep.reachableOrder {
-		idx := i
-		pPath := pkgPath
+	addIndex := func(idx int) {
+		pPath := prep.reachableOrder[idx]
 		l2 := prep.l2ByPkg[pPath]
 		estBytes := estimatePkgCodegenWorkBytes(prep.nodeByPkg[pPath], l2, prep.effectiveOverlay)
 
@@ -292,22 +327,24 @@ func (d *Driver) buildReachableCodegenActionsWithPool(
 				}
 				pl := &plans[idx]
 				pl.pkgPath = pPath
-				pkgGC, gcErr := resolvePkgGCFlags(cfg, prep, pPath)
-				if gcErr != nil {
-					return gcErr
+				pkgShardOpts := resolvePkgShardOptsWithL2(d.shardOpts, pPath, prep.nodeByPkg[pPath], l2, prep.effectiveOverlay)
+				if pl.preObjKey == ([32]byte{}) {
+					pkgGC, gcErr := resolvePkgGCFlags(cfg, prep, pPath)
+					if gcErr != nil {
+						return gcErr
+					}
+					pl.disableOpt = pkgGC.DisableOpt
+					pkgCfg, scErr := computePkgCodegenConfig(baseCodegenCfg, cfg, prep, diskCache, pPath)
+					if scErr != nil {
+						return scErr
+					}
+					pl.pkgCfg = pkgCfg
+					pl.sliceHash = prep.facts.SliceHash(pPath)
+					pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
+					pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 				}
-				pl.disableOpt = pkgGC.DisableOpt
-				pkgCfg, scErr := computePkgCodegenConfig(baseCodegenCfg, cfg, prep, diskCache, pPath)
-				if scErr != nil {
-					return scErr
-				}
-				pl.pkgCfg = pkgCfg
-				pl.sliceHash = prep.facts.SliceHash(pPath)
-				pkgShardOpts := resolvePkgShardOpts(d.shardOpts, pPath, prep.nodeByPkg[pPath], prep.effectiveOverlay)
-				pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
-				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 
-				if cfg.ForceRebuild || !tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, pl, counters) {
+				if len(pl.goReady) == 0 && (cfg.ForceRebuild || !tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, pl, counters)) {
 					if err := d.compileGoPkgWithFlight(
 						runCtx, cfg, prep, diskCache, pl, pPath, pkgShardOpts, needPCLN,
 						workerCap, midGuard, cpuSem, gcProf, coroMode, backendOpts,
@@ -318,7 +355,7 @@ func (d *Driver) buildReachableCodegenActionsWithPool(
 				}
 				relTracker.done(pPath)
 
-				if l2.hasAsm {
+				if l2.hasAsm && !pl.asmHit {
 					if err := d.compileAsmPkgWithFlight(
 						runCtx, cfg, prep, diskCache, pl, pPath, l2, workerCap, cpuSem,
 						baseCodegenCfg, backendOpts, pkgAffinity, counters, trace,
@@ -342,7 +379,131 @@ func (d *Driver) buildReachableCodegenActionsWithPool(
 		})
 	}
 
+	if indices != nil {
+		for _, idx := range indices {
+			addIndex(idx)
+		}
+	} else {
+		for i := range prep.reachableOrder {
+			addIndex(i)
+		}
+	}
+
 	return actions, plans
+}
+
+// probeCachedReachableCGUs checks L3 cache hits across all reachable packages
+// concurrently without allocating DAG scheduler structures or running serial
+// filesystem stat scans, returning the indices of packages that still need
+// compilation. On warm no-op builds all packages hit and the scheduler is
+// bypassed completely; on incremental edits only missed packages enter the DAG.
+func (d *Driver) probeCachedReachableCGUs(
+	ctx context.Context,
+	cfg build.Config,
+	prep *preparedBuild,
+	diskCache *DiskCache,
+	maxWorkers int,
+	baseCodegenCfg [32]byte,
+	needPCLN bool,
+	counters *codegenCounters,
+) ([]pkgCodegenPlan, []int, error) {
+	n := len(prep.reachableOrder)
+	plans := make([]pkgCodegenPlan, n)
+	missedFlags := make([]bool, n)
+
+	workers := min(max(maxWorkers, 1), n)
+	var (
+		nextIdx  atomic.Int64
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	probeOne := func(idx int) error {
+		pPath := prep.reachableOrder[idx]
+		l2 := prep.l2ByPkg[pPath]
+		pl := &plans[idx]
+		pl.pkgPath = pPath
+		pkgGC, gcErr := resolvePkgGCFlags(cfg, prep, pPath)
+		if gcErr != nil {
+			return gcErr
+		}
+		pl.disableOpt = pkgGC.DisableOpt
+		pkgCfg, scErr := computePkgCodegenConfig(baseCodegenCfg, cfg, prep, diskCache, pPath)
+		if scErr != nil {
+			return scErr
+		}
+		pl.pkgCfg = pkgCfg
+		pl.sliceHash = prep.facts.SliceHash(pPath)
+		pkgShardOpts := resolvePkgShardOptsWithL2(d.shardOpts, pPath, prep.nodeByPkg[pPath], l2, prep.effectiveOverlay)
+		pl.preObjKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, pl.pkgCfg)
+		pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
+
+		goHit := tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, pl, counters)
+		asmHit := !l2.hasAsm
+		if l2.hasAsm {
+			asmManifestKey, _, _, _, _ := computePkgAsmKeyAndLiveSyms(d.backend, prep, pPath, l2, baseCodegenCfg)
+			pl.asmManifestKey = asmManifestKey
+			if refs, hit := loadKeyManifestRefs(diskCache, asmManifestKey, true); hit {
+				pl.asmHit = true
+				pl.asmReady = refs
+				counters.cacheHitCnt.Add(int64(len(refs)))
+				asmHit = true
+			}
+		}
+		if !goHit || !asmHit {
+			missedFlags[idx] = true
+		}
+		return nil
+	}
+
+	if workers == 1 {
+		for i := range n {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			if err := probeOne(i); err != nil {
+				return nil, nil, err
+			}
+		}
+	} else {
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= n {
+						return
+					}
+					if err := probeOne(idx); err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+						}
+						errMu.Unlock()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	if firstErr != nil {
+		return nil, nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	var missed []int
+	for i, m := range missedFlags {
+		if m {
+			missed = append(missed, i)
+		}
+	}
+	return plans, missed, nil
 }
 
 // compileReachableCGUs executes midend, lower, plan9asm, and LLVM codegen
@@ -368,9 +529,29 @@ func (d *Driver) compileReachableCGUs(
 	}
 	pkgAffinity := pkgAffinityFrom(ctx)
 	var counters codegenCounters
-	actions, plans := d.buildReachableCodegenActionsWithPool(
-		cfg, prep, diskCache, sched.maxWorkers, midGuard, codegenSem, pkgAffinity, gcProf, coroMode, baseCodegenCfg, backendOpts, &counters, trace,
-	)
+	var plans []pkgCodegenPlan
+	var actions []Action
+
+	if !cfg.ForceRebuild && len(prep.reachableOrder) > 0 {
+		probedPlans, missed, perr := d.probeCachedReachableCGUs(
+			ctx, cfg, prep, diskCache, sched.maxWorkers, baseCodegenCfg, needsPerCGUPCLNUnits(backendOpts), &counters,
+		)
+		if perr != nil {
+			return nil, perr
+		}
+		plans = probedPlans
+		if len(missed) > 0 {
+			actions, plans = d.buildCodegenActionsForIndices(
+				cfg, prep, diskCache, sched.maxWorkers, midGuard, codegenSem, pkgAffinity, gcProf, coroMode,
+				baseCodegenCfg, backendOpts, &counters, trace, plans, missed,
+			)
+		}
+	} else {
+		actions, plans = d.buildReachableCodegenActionsWithPool(
+			cfg, prep, diskCache, sched.maxWorkers, midGuard, codegenSem, pkgAffinity, gcProf, coroMode,
+			baseCodegenCfg, backendOpts, &counters, trace,
+		)
+	}
 
 	if len(actions) > 0 {
 		// CPU concurrency across midend+lower and LLVM codegen is bounded by

@@ -14,6 +14,7 @@ import (
 
 func probeClangSanitizerRuntime(t *testing.T, clangPath, flag string) bool {
 	t.Helper()
+	failClosed := flag == "-fsanitize=thread" && os.Getenv("CI") != "" && runtime.GOOS == "linux"
 	dir := t.TempDir()
 	src := filepath.Join(dir, "probe.c")
 	bin := filepath.Join(dir, "probe")
@@ -29,6 +30,9 @@ func probeClangSanitizerRuntime(t *testing.T, clangPath, flag string) bool {
 		}
 	}
 	if out, err := exec.Command(clangPath, args...).CombinedOutput(); err != nil {
+		if failClosed {
+			t.Fatalf("CI on Linux requires working %s runtime (%v): %s", flag, err, strings.TrimSpace(string(out)))
+		}
 		t.Logf("host clang lacks %s runtime (%v): %s", flag, err, strings.TrimSpace(string(out)))
 		return false
 	}
@@ -38,6 +42,9 @@ func probeClangSanitizerRuntime(t *testing.T, clangPath, flag string) bool {
 		return exec.CommandContext(ctx, bin).Run()
 	})
 	if err != nil {
+		if failClosed {
+			t.Fatalf("CI on Linux %s probe binary failed to run (%v)", flag, err)
+		}
 		t.Logf("host %s probe binary failed to run (%v)", flag, err)
 		return false
 	}
@@ -375,6 +382,9 @@ func TestE2E_Sanitizer_Race_NativeCleanAndDetection(t *testing.T) {
 	t.Parallel()
 	clangPath := requireClang(t)
 	if !probeClangSanitizerRuntime(t, clangPath, "-fsanitize=thread") {
+		if os.Getenv("CI") != "" && runtime.GOOS == "linux" {
+			t.Fatal("CI on Linux requires working ThreadSanitizer runtime")
+		}
 		t.Skip("host clang lacks working ThreadSanitizer runtime")
 	}
 	symEnv := tsanSymbolizerEnv(clangPath)
@@ -436,6 +446,64 @@ func main() {
 			t.Fatalf("unexpected race clean output: %q", got)
 		}
 	})
+
+	t.Run("locked_waitgroup_direct_wake", func(t *testing.T) {
+		t.Parallel()
+		modDir := t.TempDir()
+		writeTestFile(t, modDir, "go.mod", "module example.com/lockedwait\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+	_ "unsafe"
+)
+
+//go:linkname lockedMs runtime.rtLockedMs
+var lockedMs uint32
+
+func main() {
+	const rounds = 128
+	runtime.GOMAXPROCS(2)
+	var wg sync.WaitGroup
+	var turn atomic.Int32
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		for i := int32(1); i <= rounds; i++ {
+			// Make Done race with neither Add nor a Wait fast path. The only
+			// other locked thread must have entered its direct park first.
+			for turn.Load() != i || atomic.LoadUint32(&lockedMs) == 0 {
+			}
+			wg.Done()
+		}
+	}()
+	for i := int32(1); i <= rounds; i++ {
+		runtime.LockOSThread()
+		wg.Add(1)
+		turn.Store(i)
+		wg.Wait()
+		runtime.UnlockOSThread()
+	}
+	println("LOCKED_WAIT_OK")
+}
+`)
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "lockedwait"),
+			Opt:    "-O1",
+			GC:     "precise",
+			Coro:   "stackless",
+			Race:   true,
+		})
+		got := runSanitizerBinary(t, binPath, symEnv...)
+		if strings.Contains(got, "ThreadSanitizer") || !strings.Contains(got, "LOCKED_WAIT_OK") {
+			t.Fatalf("unexpected locked wait output:\n%s", got)
+		}
+	})
+
+	runTSanDirectWakeSubtests(t, symEnv)
 
 	t.Run("unsynchronized_data_race_detected", func(t *testing.T) {
 		t.Parallel()

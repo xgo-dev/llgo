@@ -23,20 +23,23 @@ var (
 	sharedDrvInst     *dag.Driver
 	sharedDrvBE       *llvm.Backend
 	sharedDrvErr      error
+	hostSpecOnce      sync.Once
+	hostSpecInst      *target.Spec
+	hostSpecErr       error
 )
 
 func TestMain(m *testing.M) {
 	var tempCacheDir string
 	if envCache := strings.TrimSpace(os.Getenv("LLGO_CACHE")); envCache != "" {
 		if absCache, err := filepath.Abs(envCache); err == nil {
-			e2eSharedCacheDir = absCache
+			e2eSharedCacheDir = filepath.Clean(absCache)
 		} else {
-			e2eSharedCacheDir = envCache
+			e2eSharedCacheDir = filepath.Clean(envCache)
 		}
 		_ = os.MkdirAll(e2eSharedCacheDir, 0o700)
 	} else if dir, err := os.MkdirTemp("", "llgo-irgate-cache-*"); err == nil {
 		tempCacheDir = dir
-		e2eSharedCacheDir = dir
+		e2eSharedCacheDir = filepath.Clean(dir)
 	}
 	code := m.Run()
 	if sharedDrvInst != nil {
@@ -63,7 +66,7 @@ func sharedTestDriver(t *testing.T) *dag.Driver {
 func sharedTestDriverWithBackend(t *testing.T) (*dag.Driver, *llvm.Backend) {
 	t.Helper()
 	sharedDrvOnce.Do(func() {
-		be, err := llvm.New(llvm.Config{})
+		be, err := llvm.New(llvm.Config{CacheDir: e2eSharedCacheDir})
 		if err != nil {
 			sharedDrvErr = err
 			return
@@ -110,33 +113,14 @@ func requireNativeToolchain(t *testing.T) (*target.Spec, *llvm.Backend) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX native E2E harness skipped on windows")
 	}
-	spec, err := target.Resolve("", "", "")
-	if err != nil {
-		t.Fatalf("target.Resolve host: %v", err)
-	}
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	if be.ClangPath() == "" {
-		_ = be.Close()
-		t.Skip("clang not found on PATH; skipping native E2E compile-link-run tests")
-	}
-	t.Cleanup(func() { _ = be.Close() })
-	return spec, be
-}
-
-func newTestDriver(t *testing.T, be *llvm.Backend, cacheDir string) *dag.Driver {
-	t.Helper()
-	drv, err := dag.NewDriver(dag.DriverConfig{
-		Backend:   be,
-		CacheDir:  cacheDir,
-		ClangPath: be.ClangPath(),
+	hostSpecOnce.Do(func() {
+		hostSpecInst, hostSpecErr = target.Resolve("", "", "")
 	})
-	if err != nil {
-		t.Fatalf("dag.NewDriver: %v", err)
+	if hostSpecErr != nil {
+		t.Fatalf("target.Resolve host: %v", hostSpecErr)
 	}
-	return drv
+	_, be := sharedTestDriverWithBackend(t)
+	return hostSpecInst, be
 }
 
 func writeTestFile(t *testing.T, root, rel, content string) string {

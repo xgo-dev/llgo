@@ -182,6 +182,7 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 		d.nativeByID["default"] = cfg.NativeToolchain
 	}
 	_ = d.statIndex.LoadFile(filepath.Join(dc.Dir(), "statindex.bin"))
+	warmCompilerDigest(d.statIndex)
 	d.scheduleTrim(dc)
 	return d, nil
 }
@@ -348,6 +349,31 @@ func (d *Driver) buildWithGraph(
 	ltoEnabled, err := parseLTOMode(cfg.LTO)
 	if err != nil {
 		return nil, metrics, err
+	}
+	if earlyCRT, cerr := toLinkerCRTMode(cfg.CRTMode); cerr == nil && earlyCRT == linker.CRTNone {
+		var earlyFW, earlyLibs, earlyExtra []string
+		for _, pkgPath := range prepared.reachableOrder {
+			if node := prepared.nodeByPkg[pkgPath]; node != nil {
+				earlyFW = appendUniqueStrings(earlyFW, node.DarwinFramework...)
+			}
+			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.cgoMeta != nil {
+				earlyFW = appendUniqueStrings(earlyFW, l2.cgoMeta.darwinFrameworks...)
+				fw, _, ldLibs, ldExtra := splitCgoLDFlags(l2.cgoMeta.ldFlags)
+				earlyFW = appendUniqueStrings(earlyFW, fw...)
+				earlyLibs = appendUniqueStrings(earlyLibs, ldLibs...)
+				earlyExtra = appendUniqueStrings(earlyExtra, ldExtra...)
+			}
+		}
+		allEarlyFlags := make([]string, 0, len(prepared.ldSpec.DirectExtra)+len(earlyExtra)+len(prepared.ldSpec.ExtLDFlags))
+		allEarlyFlags = append(allEarlyFlags, prepared.ldSpec.DirectExtra...)
+		allEarlyFlags = append(allEarlyFlags, earlyExtra...)
+		allEarlyFlags = append(allEarlyFlags, prepared.ldSpec.ExtLDFlags...)
+		if detectCInterop(prepared, earlyFW, earlyLibs, allEarlyFlags) {
+			return nil, metrics, fmt.Errorf(
+				"dag: CRTNone cannot be combined with CGo or external C libraries/objects requiring libc (mode=%d); use CRTSystem or CRTHostOwned",
+				cfg.Mode,
+			)
+		}
 	}
 	disableShrinkWrap := shouldDisableShrinkWrap(prepared)
 	ltoEnabled = effectiveLTOForShrinkWrap(cfg, ltoEnabled, disableShrinkWrap)
@@ -602,8 +628,8 @@ func (d *Driver) buildWithGraph(
 	}
 	linkLane := trace.acquireLane()
 	linkStart := time.Now()
-	relinked, artifactSize, err := linkAndFinalizeArtifact(
-		ctx, diskCache, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs,
+	relinked, artifactSize, err := linkAndFinalizeArtifactWithStat(
+		ctx, diskCache, d.statIndex, diskWriter, prepared.spec, cfg, nativeTC, linkCfg, linkPlan, linkKey, linkCacheable, pclnRefs,
 	)
 	linkEnd := time.Now()
 	trace.releaseLane(linkLane)
@@ -611,6 +637,7 @@ func (d *Driver) buildWithGraph(
 	if err != nil {
 		return nil, metrics, err
 	}
+	diskWriter.Go(func() { _ = d.statIndex.SaveFile(statIndexPath) })
 
 	metrics.Relinked = relinked
 	metrics.ArtifactSizeBytes = artifactSize
@@ -632,99 +659,4 @@ func (d *Driver) buildWithGraph(
 		},
 	}
 	return res, metrics, nil
-}
-
-// InspectPackages runs Stages 1-6 (sharing lowerPackageToCGU with BuildWithMetrics)
-// and Stage 7 IR/object emission without linking.
-func (d *Driver) InspectPackages(
-	ctx context.Context,
-	cfg build.Config,
-	emitObject bool,
-	patterns ...string,
-) (map[string]*PackageArtifact, *BuildMetrics, error) {
-	if d == nil || d.closed.Load() {
-		return nil, nil, errors.New("dag: driver is nil or closed")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := validateBuildConfig(cfg); err != nil {
-		return nil, nil, err
-	}
-	defer pushBuildVerifyIR(cfg.VerifyIR)()
-
-	totalStart := time.Now()
-	metrics := &BuildMetrics{}
-
-	diskCache, err := d.effectiveDiskCacheForConfig(cfg)
-	if err != nil {
-		return nil, metrics, err
-	}
-	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
-	defer diskWriter.Close()
-	sched := d.newSessionScheduler(cfg.Jobs)
-	trace := newTraceRecorderWithLanes(cfg.DebugTrace != "", sched.maxWorkers)
-	prepared, err := d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, nil, diskCache, diskWriter, sched, metrics, trace)
-	if err != nil {
-		return nil, metrics, err
-	}
-	if prepared.pgoUnbind != nil {
-		defer prepared.pgoUnbind()
-	}
-	cfg.OptLevel = prepared.optLevel
-	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, true); err != nil {
-		return nil, metrics, err
-	}
-	if err := build.ValidateDebugArtifactConfig(prepared.spec, cfg.Mode, cfg.DebugArtifact, prepared.ldSpec, true); err != nil {
-		return nil, metrics, err
-	}
-
-	gcProf, _, err := parseGCProfile(cfg.GCProfile, prepared.spec)
-	if err != nil {
-		return nil, metrics, err
-	}
-	coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec)
-	if err != nil {
-		return nil, metrics, err
-	}
-	ltoEnabled, err := parseLTOMode(cfg.LTO)
-	if err != nil {
-		return nil, metrics, err
-	}
-	ltoEnabled = effectiveLTOForShrinkWrap(cfg, ltoEnabled, shouldDisableShrinkWrap(prepared))
-	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, true, emitObject)
-
-	out := make(map[string]*PackageArtifact, len(prepared.reachableOrder))
-	for _, pkgPath := range prepared.reachableOrder {
-		pkgBackendOpts, gcErr := pkgBackendOptions(backendOpts, cfg, prepared, pkgPath)
-		if gcErr != nil {
-			return nil, metrics, gcErr
-		}
-		br := d.makeBodyReader(ctx, cfg, prepared, diskCache)
-		lane := trace.acquireLane()
-		cgu, midDur, lowDur, err := d.lowerPackageToCGU(ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, lane, trace)
-		trace.releaseLane(lane)
-		if err != nil {
-			return nil, metrics, err
-		}
-		metrics.StageDurations.MidEnd += midDur
-		metrics.StageDurations.Lower += lowDur
-
-		llvmStart := time.Now()
-		compiled, err := d.backend.CompileCGU(cgu, pkgBackendOpts)
-		if err != nil {
-			return nil, metrics, fmt.Errorf("dag: stage 7 llvm %s: %w", pkgPath, err)
-		}
-		metrics.StageDurations.LLVM += time.Since(llvmStart)
-		metrics.CGUsRebuilt++
-
-		out[pkgPath] = &PackageArtifact{PkgPath: pkgPath, Facts: prepared.facts, CGU: cgu, IR: compiled.IR, Object: compiled.Object, Bitcode: compiled.Bitcode}
-	}
-
-	metrics.StageDurations.Total = time.Since(totalStart)
-	d.setLastMetrics(metrics)
-	if err := trace.writeFile(cfg.DebugTrace); err != nil {
-		return nil, metrics, err
-	}
-	return out, metrics, nil
 }

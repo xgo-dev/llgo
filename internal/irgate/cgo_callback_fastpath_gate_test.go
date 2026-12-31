@@ -105,7 +105,6 @@ func main() {
 		OptLevel:  build.OptO2,
 		GCProfile: "precise",
 		CoroMode:  "stackless",
-		CacheDir:  sharedE2ECache(t),
 	}, false, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(-O2): %v", err)

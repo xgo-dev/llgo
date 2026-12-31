@@ -522,6 +522,9 @@ func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) 
 		if c.dir == 1 {
 			meta |= sudogMetaSendBit
 		}
+		if !canSusp {
+			meta |= sudogMetaDirectBit
+		}
 		sg.completed, sg.meta = 0, meta
 		sgPtr = unsafe.Add(sgPtr, sgSz)
 		cnt++
@@ -598,10 +601,10 @@ func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) 
 			frame.st = st
 			frameRaw = unsafe.Pointer(frame)
 		}
-		pc := rtLeafSelectResumePC
+		pc := rtLoadPC(&rtLeafSelectResumePC)
 		if pc == 0 {
 			pc = rtResumeCodePtr(leafSelectResume)
-			rtLeafSelectResumePC = pc
+			rtStorePC(&rtLeafSelectResumePC, pc)
 		}
 		hdr := (*coroFrameHeader)(frameRaw)
 		hdr.child, hdr.resume, hdr.state, hdr.flags = nil, pc, 1, cframeFlagCFrame|cframeFlagLeaf

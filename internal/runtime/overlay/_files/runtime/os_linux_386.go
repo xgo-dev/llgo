@@ -44,7 +44,7 @@ type linux386MmapArg struct {
 }
 
 //go:nosplit
-func osAllocPages(size uintptr) unsafe.Pointer {
+func linuxRawAllocPages(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return nil
 	}

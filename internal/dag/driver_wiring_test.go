@@ -248,29 +248,14 @@ func TestResolveNativeToolchainPartialOverlay(t *testing.T) {
 }
 
 func TestE2EPCLNLoadPoliciesAndPthreadStackSize(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("external PCLN runtime load test requires darwin or linux")
 	}
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
 		t.Skip("external PCLN runtime load test requires amd64 or arm64")
 	}
-	if _, err := exec.LookPath("clang"); err != nil {
-		t.Skip("clang not found")
-	}
-
-	be, err := llvm.New(llvm.Config{})
-	if err != nil {
-		t.Fatalf("llvm.New: %v", err)
-	}
-	drv, err := NewDriver(DriverConfig{
-		Backend:  be,
-		CacheDir: filepath.Join(t.TempDir(), "cache"),
-	})
-	if err != nil {
-		_ = be.Close()
-		t.Fatalf("NewDriver: %v", err)
-	}
-	defer drv.Close()
+	drv, _, _, _ := sharedPkgDriver(t, true)
 
 	modDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/pclnload\n\ngo 1.24\n"), 0o644); err != nil {
@@ -319,57 +304,67 @@ func main() {
 	}
 
 	// 1. required: succeeds when sidecar exists, aborts fatally when removed.
-	reqBin := buildBin("app_req", build.PCLNLoadRequired, 4<<20)
-	out, err := exec.Command(reqBin).CombinedOutput()
-	if err != nil {
-		t.Fatalf("required with sidecar failed: %v\n%s", err, out)
-	}
-	if got := strings.TrimSpace(string(out)); got != "true:true:12" {
-		t.Fatalf("required output = %q, want %q", got, "true:true:12")
-	}
-	if err := os.Remove(reqBin + ".pclntab"); err != nil {
-		t.Fatal(err)
-	}
-	outMissing, errMissing := exec.Command(reqBin).CombinedOutput()
-	if errMissing == nil {
-		t.Fatalf("required without sidecar unexpectedly succeeded: %s", outMissing)
-	}
-	if !strings.Contains(string(outMissing), "failed to load required external pclntab") {
-		t.Fatalf("required missing sidecar stderr = %q, want fatal message", outMissing)
-	}
+	t.Run("required", func(t *testing.T) {
+		t.Parallel()
+		reqBin := buildBin("app_req", build.PCLNLoadRequired, 4<<20)
+		out, err := exec.Command(reqBin).CombinedOutput()
+		if err != nil {
+			t.Fatalf("required with sidecar failed: %v\n%s", err, out)
+		}
+		if got := strings.TrimSpace(string(out)); got != "true:true:12" {
+			t.Fatalf("required output = %q, want %q", got, "true:true:12")
+		}
+		if err := os.Remove(reqBin + ".pclntab"); err != nil {
+			t.Fatal(err)
+		}
+		outMissing, errMissing := exec.Command(reqBin).CombinedOutput()
+		if errMissing == nil {
+			t.Fatalf("required without sidecar unexpectedly succeeded: %s", outMissing)
+		}
+		if !strings.Contains(string(outMissing), "failed to load required external pclntab") {
+			t.Fatalf("required missing sidecar stderr = %q, want fatal message", outMissing)
+		}
+	})
 
 	// 2. background: resolves with sidecar present and soft-fails when removed.
-	bgBin := buildBin("app_bg", build.PCLNLoadBackground, 0)
-	out, err = exec.Command(bgBin).CombinedOutput()
-	if err != nil {
-		t.Fatalf("background with sidecar failed: %v\n%s", err, out)
-	}
-	if got := strings.TrimSpace(string(out)); got != "true:true:12" {
-		t.Fatalf("background output = %q, want %q", got, "true:true:12")
-	}
-	if err := os.Remove(bgBin + ".pclntab"); err != nil {
-		t.Fatal(err)
-	}
-	outNoSide, errNoSide := exec.Command(bgBin).CombinedOutput()
-	if errNoSide != nil {
-		t.Fatalf("background without sidecar must soft-fail, got error %v: %s", errNoSide, outNoSide)
-	}
-	if got := strings.TrimSpace(string(outNoSide)); got != "true:false:0" {
-		t.Fatalf("background without sidecar output = %q, want %q", got, "true:false:0")
-	}
+	t.Run("background", func(t *testing.T) {
+		t.Parallel()
+		bgBin := buildBin("app_bg", build.PCLNLoadBackground, 0)
+		out, err := exec.Command(bgBin).CombinedOutput()
+		if err != nil {
+			t.Fatalf("background with sidecar failed: %v\n%s", err, out)
+		}
+		if got := strings.TrimSpace(string(out)); got != "true:true:12" {
+			t.Fatalf("background output = %q, want %q", got, "true:true:12")
+		}
+		if err := os.Remove(bgBin + ".pclntab"); err != nil {
+			t.Fatal(err)
+		}
+		outNoSide, errNoSide := exec.Command(bgBin).CombinedOutput()
+		if errNoSide != nil {
+			t.Fatalf("background without sidecar must soft-fail, got error %v: %s", errNoSide, outNoSide)
+		}
+		if got := strings.TrimSpace(string(outNoSide)); got != "true:false:0" {
+			t.Fatalf("background without sidecar output = %q, want %q", got, "true:false:0")
+		}
+	})
 
 	// 3. none: sidecar exists on disk, but runtime never loads it.
-	noneBin := buildBin("app_none", build.PCLNLoadNone, 0)
-	out, err = exec.Command(noneBin).CombinedOutput()
-	if err != nil {
-		t.Fatalf("none with sidecar failed: %v\n%s", err, out)
-	}
-	if got := strings.TrimSpace(string(out)); got != "true:false:0" {
-		t.Fatalf("none output = %q, want %q", got, "true:false:0")
-	}
+	t.Run("none", func(t *testing.T) {
+		t.Parallel()
+		noneBin := buildBin("app_none", build.PCLNLoadNone, 0)
+		out, err := exec.Command(noneBin).CombinedOutput()
+		if err != nil {
+			t.Fatalf("none with sidecar failed: %v\n%s", err, out)
+		}
+		if got := strings.TrimSpace(string(out)); got != "true:false:0" {
+			t.Fatalf("none output = %q, want %q", got, "true:false:0")
+		}
+	})
 }
 
 func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
+	t.Parallel()
 	darwinSpec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
 		t.Fatal(err)
@@ -487,7 +482,7 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		return
 	}
-	realBe, err := llvm.New(llvm.Config{})
+	realBe, err := llvm.New(llvm.Config{CacheDir: sharedPkgCache(t)})
 	if err != nil || realBe.ClangPath() == "" {
 		return
 	}

@@ -131,9 +131,16 @@ func computeShadowPlan(
 			if !need || isNoCallerFrameTrap(preFn, bid, vid, in.HasDefer) {
 				continue
 			}
-			isSPBlk[bid] = true
-			spBlocks = append(spBlocks, bid)
-			break
+			if !isSPBlk[bid] {
+				isSPBlk[bid] = true
+				spBlocks = append(spBlocks, bid)
+			}
+			for _, hb := range in.SafepointHoldBlocks[vid] {
+				if int(hb) < nBlocks && reachable[hb] && !isSPBlk[hb] {
+					isSPBlk[hb] = true
+					spBlocks = append(spBlocks, hb)
+				}
+			}
 		}
 	}
 	if len(spBlocks) == 0 {

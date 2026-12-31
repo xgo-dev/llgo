@@ -34,25 +34,28 @@ type rtSynctestTimer struct {
 	wakeG    *g
 	fired    uint32
 	active   bool
+	direct   bool
 	next     *rtSynctestTimer
 }
 
 type rtSynctestBubble struct {
-	mu          rtMutex
-	now         int64
-	rootG       *g
-	total       int
-	running     int
-	active      int
-	firing      int
-	rootDone    bool
-	dead        bool
-	deadlock    bool
-	waiterG     *g
-	waiterFlag  uint32
-	doneWaiterG *g
-	doneFlag    uint32
-	timers      *rtSynctestTimer
+	mu           rtMutex
+	now          int64
+	rootG        *g
+	total        int
+	running      int
+	active       int
+	firing       int
+	rootDone     bool
+	dead         bool
+	deadlock     bool
+	waiterDirect bool
+	doneDirect   bool
+	waiterG      *g
+	waiterFlag   uint32
+	doneWaiterG  *g
+	doneFlag     uint32
+	timers       *rtSynctestTimer
 }
 
 type rtSynctestGEntry struct {
@@ -76,6 +79,7 @@ type rtSynctestSemaWaiter struct {
 	bubble *rtSynctestBubble
 	g      *g
 	woken  uint32
+	direct bool
 	next   *rtSynctestSemaWaiter
 }
 
@@ -85,6 +89,7 @@ type rtSynctestCondWaiter struct {
 	bubble *rtSynctestBubble
 	g      *g
 	woken  uint32
+	direct bool
 	next   *rtSynctestCondWaiter
 }
 
@@ -96,6 +101,7 @@ type leafSynctestFlagFrame struct {
 type rtSynctestFiredItem struct {
 	wakeG  *g
 	wakeTm *rtSynctestTimer
+	direct bool
 	f      func(any, uintptr, int64)
 	arg    any
 }
@@ -314,45 +320,39 @@ func rtSynctestSetGDurable(gp *g, durable bool) (changed bool, b *rtSynctestBubb
 // Caller holds b.mu. Collects actions to perform strictly OUTSIDE b.mu.
 //
 //go:nosplit
-func rtSynctestStepIdleLocked(b *rtSynctestBubble, fired *[rtSynctestMaxFireCount]rtSynctestFiredItem) (nFire int, wakeWaiter *g, wakeDone *g) {
+func rtSynctestStepIdleLocked(b *rtSynctestBubble, fired *[rtSynctestMaxFireCount]rtSynctestFiredItem) (nFire int, wakeWaiter *g, waiterDirect bool, wakeDone *g, doneDirect bool) {
 	if b.dead || b.firing > 0 || b.active > 0 {
-		return 0, nil, nil
+		return 0, nil, false, nil, false
 	}
-	// If synctest.Wait() is pending, wake it as soon as all OTHER goroutines
-	// are durably blocked (b.running == 1) WITHOUT advancing the fake clock.
 	if b.waiterG != nil {
 		if b.running <= 1 {
-			w := b.waiterG
-			b.waiterG = nil
-			rtAtomicStore32(&b.waiterFlag, 1)
-			return 0, w, nil
+			w, wd := b.waiterG, b.waiterDirect
+			b.waiterG, b.waiterDirect = nil, false
+			if !wd {
+				rtAtomicStore32(&b.waiterFlag, 1)
+			}
+			return 0, w, wd, nil, false
 		}
-		return 0, nil, nil
+		return 0, nil, false, nil, false
 	}
-	// Root goroutine exited: wake it when all children exited or deadlocked.
 	if b.rootDone {
-		if b.total <= 1 {
-			if b.doneWaiterG != nil {
-				w := b.doneWaiterG
-				b.doneWaiterG = nil
-				rtAtomicStore32(&b.doneFlag, 1)
-				return 0, nil, w
+		if b.total <= 1 || b.running == 0 {
+			if b.total > 1 {
+				b.deadlock = true
 			}
-			return 0, nil, nil
-		}
-		if b.running == 0 {
-			b.deadlock = true
 			if b.doneWaiterG != nil {
-				w := b.doneWaiterG
-				b.doneWaiterG = nil
-				rtAtomicStore32(&b.doneFlag, 1)
-				return 0, nil, w
+				w, dd := b.doneWaiterG, b.doneDirect
+				b.doneWaiterG, b.doneDirect = nil, false
+				if !dd {
+					rtAtomicStore32(&b.doneFlag, 1)
+				}
+				return 0, nil, false, w, dd
 			}
 		}
-		return 0, nil, nil
+		return 0, nil, false, nil, false
 	}
 	if b.running > 0 {
-		return 0, nil, nil
+		return 0, nil, false, nil, false
 	}
 	// All goroutines in bubble are durably blocked: find earliest active timer.
 	var earliest *rtSynctestTimer
@@ -366,7 +366,7 @@ func rtSynctestStepIdleLocked(b *rtSynctestBubble, fired *[rtSynctestMaxFireCoun
 	}
 	if earliest == nil {
 		b.deadlock = true
-		return 0, nil, nil
+		return 0, nil, false, nil, false
 	}
 	if earliest.when > b.now {
 		b.now = earliest.when
@@ -386,19 +386,24 @@ func rtSynctestStepIdleLocked(b *rtSynctestBubble, fired *[rtSynctestMaxFireCoun
 			tm.active = false
 		}
 		item := (*rtSynctestFiredItem)(unsafe.Add(unsafe.Pointer(&fired[0]), uintptr(n)*unsafe.Sizeof(rtSynctestFiredItem{})))
-		item.wakeG = tm.wakeG
-		item.wakeTm = tm
-		item.f = tm.f
-		item.arg = tm.arg
-		if tm.wakeG != nil {
-			tm.wakeG = nil
-		}
+		item.wakeG, item.wakeTm, item.direct, item.f, item.arg = tm.wakeG, tm, tm.direct, tm.f, tm.arg
+		tm.wakeG, tm.direct = nil, false
 		n++
 	}
 	if n > 0 {
 		b.firing++
 	}
-	return n, nil, nil
+	return n, nil, false, nil, false
+}
+
+//go:nosplit
+func rtSynctestWakeDirectFlag(gp *g, flag *uint32) {
+	rtAtomicStore32(flag, 1)
+	rtSynctestWakeG(gp)
+	if gp != nil && rtMultiM != 0 {
+		rtWakeDirectParkedG(gp)
+	}
+	rtAtomicStore32(flag, rtDirectWakeDone)
 }
 
 //go:nosplit
@@ -409,14 +414,22 @@ func rtSynctestDriveIdle(b *rtSynctestBubble) {
 	var fired [rtSynctestMaxFireCount]rtSynctestFiredItem
 	for {
 		b.mu.lock()
-		nFire, wakeWaiter, wakeDone := rtSynctestStepIdleLocked(b, &fired)
+		nFire, wakeWaiter, waiterDirect, wakeDone, doneDirect := rtSynctestStepIdleLocked(b, &fired)
 		b.mu.unlock()
 
 		if wakeWaiter != nil {
-			rtSynctestReadyG(wakeWaiter)
+			if waiterDirect {
+				rtWakeDirectFlag(wakeWaiter, &b.waiterFlag, 1, rtDirectWakeDone)
+			} else {
+				rtSynctestReadyG(wakeWaiter)
+			}
 		}
 		if wakeDone != nil {
-			rtSynctestReadyG(wakeDone)
+			if doneDirect {
+				rtWakeDirectFlag(wakeDone, &b.doneFlag, 1, rtDirectWakeDone)
+			} else {
+				rtSynctestReadyG(wakeDone)
+			}
 		}
 		if nFire == 0 {
 			return
@@ -424,9 +437,13 @@ func rtSynctestDriveIdle(b *rtSynctestBubble) {
 		for i := 0; i < nFire; i++ {
 			item := (*rtSynctestFiredItem)(unsafe.Add(unsafe.Pointer(&fired[0]), uintptr(i)*unsafe.Sizeof(rtSynctestFiredItem{})))
 			if item.wakeG != nil {
-				rtAtomicStore32(&item.wakeTm.fired, 1)
-				rtSynctestWakeG(item.wakeG)
-				rtSynctestReadyG(item.wakeG)
+				if item.direct {
+					rtSynctestWakeDirectFlag(item.wakeG, &item.wakeTm.fired)
+				} else {
+					rtAtomicStore32(&item.wakeTm.fired, 1)
+					rtSynctestWakeG(item.wakeG)
+					rtSynctestReadyG(item.wakeG)
+				}
 			}
 			if item.f != nil {
 				rtCallTimerFunc(item.f, item.arg, 0, 0)
@@ -628,8 +645,10 @@ func rtSynctestWaitExit(b *rtSynctestBubble) {
 		rtSynctestParkOnFlag(&b.doneFlag, waitReasonSema)
 		return
 	}
+	b.doneDirect = true
 	b.mu.unlock()
 	rtMainWaitFlag(&b.doneFlag)
+	rtWaitDirectWakeDone(&b.doneFlag, rtDirectWakeDone)
 }
 
 func rtSynctestFinishBubble(b *rtSynctestBubble) {
@@ -674,8 +693,10 @@ func rtSynctestWait() {
 		rtSynctestParkOnFlag(&b.waiterFlag, waitReasonSema)
 		return
 	}
+	b.waiterDirect = true
 	b.mu.unlock()
 	rtMainWaitFlag(&b.waiterFlag)
+	rtWaitDirectWakeDone(&b.waiterFlag, rtDirectWakeDone)
 }
 
 func rtSynctestAcquire() any {

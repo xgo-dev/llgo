@@ -73,6 +73,7 @@ func rtPanicFault(addr uintptr) {
 }
 
 //go:nosplit
+//go:norace
 func rtFaultPanicCodePtr() uintptr {
 	fn := rtPanicFault
 	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
@@ -86,6 +87,7 @@ func rtFaultPanicCodePtr() uintptr {
 // debug.SetPanicOnFault(true) using strictly async-signal-safe TLS reads.
 //
 //go:nosplit
+//go:norace
 func rtFaultCurrentGPanicOnFault() bool {
 	if gp := rtResolveCurrentG(&gTLS, gTLS.m); gp != nil {
 		return gp.panicOnFault

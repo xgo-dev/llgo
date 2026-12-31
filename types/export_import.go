@@ -26,6 +26,8 @@ type inFlightImport struct {
 type exportImporter struct {
 	mu             sync.RWMutex
 	blobs          map[string][]byte
+	knownPaths     []string
+	lookup         func(pkgPath string) ([]byte, bool)
 	fallback       gotypes.Importer
 	pkgs           map[string]*gotypes.Package
 	inFlight       map[string]*inFlightImport
@@ -186,7 +188,7 @@ func (imp *exportImporter) getOrCreatePkg(path, name string) *gotypes.Package {
 		return p
 	}
 	if name == "" {
-		if blob, ok := imp.blobs[path]; ok {
+		if blob, ok := imp.loadBlobLocked(path); ok {
 			name = peekExportPkgName(blob)
 		}
 	}
@@ -269,7 +271,10 @@ func (imp *exportImporter) resolveVendoredBlobPath(path string) (string, bool) {
 			}
 		}
 	}
-	return best, best != ""
+	if best != "" {
+		return best, true
+	}
+	return imp.resolveVendoredKnownPath(path)
 }
 
 func (imp *exportImporter) importLocked(path string, owner *importOwner, stack map[string]bool) (retPkg *gotypes.Package, retErr error) {
@@ -301,7 +306,7 @@ func (imp *exportImporter) importLocked(path string, owner *importOwner, stack m
 		close(call.done)
 	}()
 
-	blob, ok := imp.blobs[path]
+	blob, ok := imp.loadBlobLocked(path)
 	if !ok {
 		if vendored, vOK := imp.resolveVendoredBlobPath(path); vOK {
 			return imp.importLocked(vendored, owner, stack)
@@ -439,7 +444,7 @@ func (imp *exportImporter) importLocked(path string, owner *importOwner, stack m
 			if gImpPath == "" || gImpPath == "unsafe" || gImpPath == pkg.Path() {
 				continue
 			}
-			_, hasBlob := imp.blobs[gImpPath]
+			_, hasBlob := imp.loadBlobLocked(gImpPath)
 			if !hasBlob && imp.fallback == nil {
 				continue
 			}
@@ -543,7 +548,7 @@ func (re *typeReconstructor) resolveExternalPkg(pPath, pName string) (*gotypes.P
 	if re.stack[pPath] {
 		return nil, fmt.Errorf("types: cyclic package import %q in export data", pPath)
 	}
-	if _, hasBlob := re.imp.blobs[pPath]; hasBlob || re.imp.fallback != nil {
+	if _, hasBlob := re.imp.loadBlobLocked(pPath); hasBlob || re.imp.fallback != nil {
 		imported, err := re.imp.importLocked(pPath, re.owner, re.stack)
 		if err == nil && imported != nil {
 			re.recordImport(imported)

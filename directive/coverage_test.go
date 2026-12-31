@@ -319,6 +319,17 @@ func TestDirectiveCoverageRatchet(t *testing.T) {
 			wantKind: directive.KindGoNoSplit,
 		},
 		{
+			id:       "kind:KindGoNoRace",
+			goos:     "linux",
+			goarch:   "amd64",
+			scope:    directive.ScopeUser,
+			src:      "package p\n//go:norace // trailing comment\nfunc f() {}\n",
+			wantKind: directive.KindGoNoRace,
+			verify: func(fd *directive.FileDirectives) bool {
+				return verifyFuncPragmaAttachment("norace", fd, directive.KindGoNoRace)
+			},
+		},
+		{
 			id:       "kind:KindGoNoInterface",
 			goos:     "linux",
 			goarch:   "amd64",

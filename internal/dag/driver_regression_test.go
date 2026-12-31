@@ -87,7 +87,7 @@ func cguMainCallOrder(cgu *lir.CGU) []string {
 func TestRegression_WarmL2CacheDoesNotCaptureStaleContext(t *testing.T) {
 	t.Parallel()
 	spec, be := requireNativeToolchain(t)
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedE2ECache(t)
 	modDir := t.TempDir()
 
 	writeTestFile(t, modDir, "go.mod", "module example.com/stalectx\n\ngo 1.24\n")
@@ -169,8 +169,8 @@ func TestRegression_WarmL2CacheDoesNotCaptureStaleContext(t *testing.T) {
 // and forces CGo + Stage 2 + L3 recompilation with the updated header constant.
 func TestRegression_SiblingHeaderEditInvalidatesSourceDigest(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 	modDir := t.TempDir()
 
 	writeTestFile(t, modDir, "go.mod", "module example.com/hdrtest\n\ngo 1.24\n")
@@ -191,6 +191,7 @@ func main() {
 	binPath := filepath.Join(t.TempDir(), "hdrtest")
 	cfg := build.Config{
 		Dir:        modDir,
+		CacheDir:   filepath.Join(t.TempDir(), "cache"),
 		OutputPath: binPath,
 		Target:     spec,
 		OptLevel:   build.OptO2,

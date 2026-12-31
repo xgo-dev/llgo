@@ -32,10 +32,10 @@ func goschedNeedsSysPoll() bool {
 //go:noinline
 //go:nosplit
 func goschedAllocFallback() (unsafe.Pointer, uintptr) {
-	pc := rtLeafYieldResumePC
+	pc := rtLoadPC(&rtLeafYieldResumePC)
 	if pc == 0 {
 		pc = rtResumeCodePtr(leafYieldResume)
-		rtLeafYieldResumePC = pc
+		rtStorePC(&rtLeafYieldResumePC, pc)
 	}
 	return coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc
 }
@@ -57,7 +57,7 @@ func goschedSlow(mp *mState, gp *g) {
 	if rtCanSuspend() {
 		gp.clearFlag(gFlagParked)
 		gp.waitReason = waitReasonGosched
-		pc := rtLeafYieldResumePC
+		pc := rtLoadPC(&rtLeafYieldResumePC)
 		if !gp.hasFlag(gFlagInlineLeaf) && pc != 0 {
 			gTLS.suspFrame = initInlineYieldLeaf(gp, pc)
 			return
@@ -110,7 +110,7 @@ func goschedSoloTick64(mp *mState, gp *g) {
 	}
 	gp.clearFlag(gFlagParked)
 	gp.waitReason = waitReasonGosched
-	pc := rtLeafYieldResumePC
+	pc := rtLoadPC(&rtLeafYieldResumePC)
 	if !gp.hasFlag(gFlagInlineLeaf) && pc != 0 {
 		gTLS.suspFrame = initInlineYieldLeaf(gp, pc)
 		return
@@ -172,7 +172,7 @@ func Gosched() {
 	}
 	gp.clearFlag(gFlagParked)
 	gp.waitReason = waitReasonGosched
-	pc := rtLeafYieldResumePC
+	pc := rtLoadPC(&rtLeafYieldResumePC)
 	if !gp.hasFlag(gFlagInlineLeaf) && pc != 0 {
 		t.suspFrame = initInlineYieldLeaf(gp, pc)
 		return
@@ -332,7 +332,7 @@ func rtChainPopNext(mp *mState, t *tlsState, done *uint32, startMultiM uint32) (
 			}
 			next = rn
 		} else if h != tail {
-			next = pp.runq[h&rtLocalQMask]
+			next = pRunqSlotLoad(pp, h)
 			rtAtomicStoreRelaxed32(&pp.runqHead, h+1)
 			pp.runnextStreak = 0
 			pp.runnextSliceStart = 0
@@ -430,7 +430,7 @@ func rtChainCommitAndPopMultiM(mp *mState, t *tlsState, gp *g, done *uint32, sta
 		h = rtAtomicLoad32(&pp.runqHead)
 		tail = pp.runqTail
 		if tail-h < rtLocalQSize {
-			pp.runq[tail&rtLocalQMask] = gp
+			pRunqSlotStore(pp, tail, gp)
 			tail++
 			rtAtomicStore32(&pp.runqTail, tail)
 			pushedFast = true
@@ -469,7 +469,7 @@ func rtChainCommitAndPopMultiM(mp *mState, t *tlsState, gp *g, done *uint32, sta
 			if h == tail {
 				break
 			}
-			cand := pp.runq[h&rtLocalQMask]
+			cand := pRunqSlotLoad(pp, h)
 			if rtAtomicCas32(&pp.runqHead, h, h+1) {
 				h++
 				pp.schedTick = tick + 1
@@ -596,7 +596,8 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 			mp.lockedThread = int32(gp.lockedCount)
 		}
 		t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
-		gp.m, gp.status, gp.parkState = mp, gRunning, gParkNone
+		gp.m, gp.status = mp, gRunning
+		rtAtomicStoreRelaxed32(&gp.parkState, gParkNone)
 		if fl := gp.flags; (fl & gFlagParked) != 0 {
 			gp.flags = fl &^ gFlagParked
 		}

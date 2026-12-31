@@ -120,6 +120,12 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 	}
 
 	effectiveTags := effectiveTestBuildTags(cfg.BuildTags, cfg.GCProfile, spec)
+	cacheDir := strings.TrimSpace(cfg.CacheDir)
+	if ch, ok := host.(interface{ CacheDir(build.Config) string }); ok {
+		if c := strings.TrimSpace(ch.CacheDir(cfg)); c != "" {
+			cacheDir = c
+		}
+	}
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
@@ -132,6 +138,7 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 		ModFile:     cfg.ModFile,
 		ModCacheRW:  cfg.ModCacheRW,
 		Overlay:     effectiveOverlay,
+		CacheDir:    cacheDir,
 		Tests:       true,
 	}
 	testsGraph, err := pkgCfg.LoadGraph(patterns...)
@@ -407,6 +414,7 @@ func loadTestHarnessGraphWithCover(
 		ModFile:     cfg.ModFile,
 		ModCacheRW:  cfg.ModCacheRW,
 		Overlay:     ov,
+		CacheDir:    cfg.CacheDir,
 	}
 	return pkgCfg.LoadGraph(virtualDir)
 }

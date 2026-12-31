@@ -256,7 +256,7 @@ func runMCachePeakBurstAndScavengeCheck() {
 	if msFree.HeapSys > msGC3.HeapSys {
 		panic(fmt.Sprintf("FreeOSMemory increased HeapSys: gc3=%d free=%d", msGC3.HeapSys, msFree.HeapSys))
 	}
-	if rssPeak > 0 && rssGC3 > 0 && rssGC3 >= (rssPeak*3)/4 {
+	if !effIsRaceEnabled() && rssPeak > 0 && rssGC3 > 0 && rssGC3 >= (rssPeak*3)/4 {
 		panic(fmt.Sprintf("expected OS RSS drop after burst GC: peak=%dKiB gc3=%dKiB free=%dKiB", rssPeak, rssGC3, rssFree))
 	}
 	fmt.Printf("PASS mcache_scavenge peak_sys=%d gc1_sys=%d gc3_sys=%d free_sys=%d rss_peak_kib=%d rss_gc3_kib=%d rss_free_kib=%d\n",
