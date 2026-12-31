@@ -571,10 +571,29 @@ want_tsan_pkgs = [
     "./std/sync",
     "./std/runtime",
     "./go/sched",
+    "./go/concurrency",
     "./go/multicore",
 ]
 assert tsan_list == want_tsan_pkgs, f"ci_compat_tsan.sh --list-only={tsan_list}, want {want_tsan_pkgs}"
-print(f"PASS [compat-tsan]: wired in compat.yml and covers {len(tsan_list)} core concurrency packages")
+tsan_script = open(os.path.join(root, "chore/ci_compat_tsan.sh"), encoding="utf-8").read()
+assert "./go/concurrency" in tsan_script and "-cpu=1,4 -count=2" in tsan_script, (
+    "ci_compat_tsan.sh must run ./go/concurrency with -cpu=1,4 -count=2"
+)
+assert "./go/sched" in tsan_script and "-cpu=1,4 -count=1" in tsan_script, (
+    "ci_compat_tsan.sh must run ./go/sched with -cpu=1,4 -count=1"
+)
+curated_script = open(os.path.join(root, "chore/ci_curated_gate.sh"), encoding="utf-8").read()
+assert "-O0 -cpu=1,4 -count=2" in curated_script and "GOGC=10" in curated_script and "-O2 -cpu=1,4 -count=2" in curated_script, (
+    "ci_curated_gate.sh must run ./go/concurrency at -O0 and -O2 GOGC=10 with -cpu=1,4 -count=2"
+)
+assert "-race -cpu=1,4 -count=1" in curated_script and "Darwin" in curated_script and "arm64" in curated_script, (
+    "ci_curated_gate.sh must run macOS arm64 TSan -race -cpu=1,4 on ./go/concurrency"
+)
+arm64_gate_run = "\n".join(str(s.get("run", "")) for s in compat_jobs["linux-arm64-gate"]["steps"])
+assert "-race -cpu=1,4" in arm64_gate_run and "./go/concurrency ./go/sched" in arm64_gate_run, (
+    "compat.yml linux-arm64-gate must run ARM64 TSan -race -cpu=1,4 on ./go/concurrency ./go/sched"
+)
+print(f"PASS [compat-tsan & high-density concurrency gates]: wired in compat.yml, ci_compat_tsan.sh ({len(tsan_list)} pkgs), ci_curated_gate.sh, and linux-arm64-gate")
 
 # Verify minimal macOS runner policy: no macOS job runs on push or pull_request, and no macOS matrix fan-out.
 for jname, jcfg in compat_jobs.items():

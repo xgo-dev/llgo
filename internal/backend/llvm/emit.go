@@ -77,8 +77,9 @@ type emitter struct {
 	hiddenExtGlobals map[string]bool
 	hiddenExtFuncs   map[string]bool
 
-	attrGroups  []string
-	attrGroupID map[string]int
+	attrGroups       []string
+	attrGroupID      map[string]int
+	noRaceMemHelpers map[string]noRaceMemHelper
 
 	ctors []ctorEntry
 
@@ -179,6 +180,7 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 	}
 	e.emitArm64FaultTrampoline()
 	e.emitWasmCoroOwners()
+	e.emitNoRaceMemHelpers()
 	// Auto-declared external globals (deterministic sorted order) as unsized
 	// [0 x i8] so LLVM AA/InstCombine never treats cross-module GEPs as poison.
 	e.emitExternalGlobals()
