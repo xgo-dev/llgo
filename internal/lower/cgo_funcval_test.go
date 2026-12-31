@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
@@ -74,8 +76,15 @@ func UseDeferAndFuncVal(p unsafe.Pointer) (func(unsafe.Pointer) int32, func(int3
 	if countCallSym(wBlock, "runtime.exitsyscall") != 2 {
 		t.Fatalf("expected 2 exitsyscall calls (normal + unwind), got %d", countCallSym(wBlock, "runtime.exitsyscall"))
 	}
+	if countCallSym(wBlock, "runtime.gcPush1") != 1 || countCallSym(wBlock, "runtime.gcPop") != 2 {
+		t.Fatalf("blocking $gowrap with pointer param must root param across C call (want gcPush1=1, gcPop=2, got %d/%d)",
+			countCallSym(wBlock, "runtime.gcPush1"), countCallSym(wBlock, "runtime.gcPop"))
+	}
+	if err := verifyLIRShadowFrameBalance(wBlock, map[string]bool{"c_blocking_fn": true}); err != nil {
+		t.Fatalf("c_blocking_fn$gowrap shadow-frame balance failed: %v", err)
+	}
 
-	// 2. Non-blocking C wrapper: direct OpCall with AttrNoUnwind, no exitsyscall.
+	// 2. Non-blocking C wrapper: direct OpCall with AttrNoUnwind, no exitsyscall, no shadow frame.
 	wFast := cgu.Func("c_fast_fn$gowrap")
 	if wFast == nil {
 		t.Fatal("missing c_fast_fn$gowrap")
@@ -88,6 +97,9 @@ func UseDeferAndFuncVal(p unsafe.Pointer) (func(unsafe.Pointer) int32, func(int3
 	}
 	if countCallSym(wFast, "runtime.exitsyscall") != 0 {
 		t.Fatalf("non-blocking C wrapper must not call exitsyscall, got %d", countCallSym(wFast, "runtime.exitsyscall"))
+	}
+	if countCallPrefix(wFast, "runtime.gcPush") != 0 {
+		t.Fatalf("non-blocking scalar $gowrap must omit shadow frame, got %d gcPush", countCallPrefix(wFast, "runtime.gcPush"))
 	}
 
 	// 3. Large >64B SRet wrapper forwards ParamSRet at index 0.
@@ -121,6 +133,174 @@ func UseDeferAndFuncVal(p unsafe.Pointer) (func(unsafe.Pointer) int32, func(int3
 	} {
 		if !globals[want] {
 			t.Errorf("missing funcval global %s", want)
+		}
+	}
+}
+
+func TestInternNativeGoFuncValElidedUnwindAndLargeAggregate(t *testing.T) {
+	src := `package main
+
+import "unsafe"
+
+type BigPtr80 struct {
+	Head unsafe.Pointer
+	Pad  [8]int64
+	Tail *int
+}
+
+//llgo:link cElidedPtr C.c_elided_ptr
+func cElidedPtr(p unsafe.Pointer) int32 { return 0 }
+
+//llgo:link cElidedScalar C.c_elided_scalar
+func cElidedScalar(x int32) int32 { return 0 }
+
+//llgo:link cBigPtrArg C.c_big_ptr_arg
+func cBigPtrArg(arg BigPtr80) int32 { return 0 }
+
+var sinkPtr func(unsafe.Pointer) int32
+var sinkScalar func(int32) int32
+var sinkBig func(BigPtr80) int32
+
+func main() {
+	sinkPtr = cElidedPtr
+	sinkScalar = cElidedScalar
+	sinkBig = cBigPtrArg
+}
+`
+	// (a) Single-M elided C-call state on native target (darwin/arm64).
+	nativeSpec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := buildGoIRFromSource(t, "main", src, nativeSpec, directive.ScopeUser)
+	facts := ipa.Analyze([]*goir.RawSummary{pkg.Summary()}, ipa.PlanOptions{
+		EntryID: "main",
+	})
+	if (facts.ProgramCaps().RuntimeInitFlags & goir.UsesGoSpawn) != 0 {
+		t.Fatal("unexpected UsesGoSpawn in single-goroutine program")
+	}
+	cgu, err := lower.Run(pkg, facts, lower.Options{
+		Target: nativeSpec,
+		GCCaps: gc.ProfilePrecise.Caps(),
+	})
+	if err != nil {
+		t.Fatalf("lower.Run(native): %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify(native): %v", err)
+	}
+
+	// Pointer-bearing elided wrapper: zero cState/exitsyscall, balanced BlockInvoke + OpLandingPad + gcPop + OpResume.
+	wPtr := cgu.Func("c_elided_ptr$gowrap")
+	if wPtr == nil {
+		t.Fatal("missing c_elided_ptr$gowrap")
+	}
+	if countCallSym(wPtr, "runtime.exitsyscall") != 0 || countOp(wPtr, lir.OpAtomicStore) != 0 {
+		t.Fatalf("elided c_elided_ptr$gowrap must omit cState/exitsyscall, got exitsyscall=%d atomicStore=%d",
+			countCallSym(wPtr, "runtime.exitsyscall"), countOp(wPtr, lir.OpAtomicStore))
+	}
+	if countBlockKind(wPtr, lir.BlockInvoke) != 1 || countOp(wPtr, lir.OpLandingPad) != 1 || countOp(wPtr, lir.OpResume) != 1 {
+		t.Fatalf("elided c_elided_ptr$gowrap with shadow frame must use BlockInvoke+OpLandingPad+OpResume, got invoke=%d lpad=%d resume=%d",
+			countBlockKind(wPtr, lir.BlockInvoke), countOp(wPtr, lir.OpLandingPad), countOp(wPtr, lir.OpResume))
+	}
+	if countCallSym(wPtr, "runtime.gcPush1") != 1 || countCallSym(wPtr, "runtime.gcPop") != 2 {
+		t.Fatalf("elided c_elided_ptr$gowrap expected gcPush1=1 gcPop=2, got %d/%d",
+			countCallSym(wPtr, "runtime.gcPush1"), countCallSym(wPtr, "runtime.gcPop"))
+	}
+	if err := verifyLIRShadowFrameBalance(wPtr, map[string]bool{"c_elided_ptr": true}); err != nil {
+		t.Fatalf("c_elided_ptr$gowrap shadow balance failed: %v", err)
+	}
+
+	// Scalar-only elided wrapper stays a plain OpCall with zero shadow frame / EH overhead.
+	wScalar := cgu.Func("c_elided_scalar$gowrap")
+	if wScalar == nil {
+		t.Fatal("missing c_elided_scalar$gowrap")
+	}
+	if countBlockKind(wScalar, lir.BlockInvoke) != 0 || countOp(wScalar, lir.OpLandingPad) != 0 || countCallPrefix(wScalar, "runtime.gcPush") != 0 {
+		t.Fatalf("scalar elided $gowrap must omit BlockInvoke/gcPush, got invoke=%d lpad=%d gcPush=%d",
+			countBlockKind(wScalar, lir.BlockInvoke), countOp(wScalar, lir.OpLandingPad), countCallPrefix(wScalar, "runtime.gcPush"))
+	}
+
+	// (b) Large-aggregate pointer-bearing param emits ShadowRange + runtime.gcPushN + runtime.gcPop.
+	wBig := cgu.Func("c_big_ptr_arg$gowrap")
+	if wBig == nil {
+		t.Fatal("missing c_big_ptr_arg$gowrap")
+	}
+	if countCallSym(wBig, "runtime.gcPushN") != 1 || countCallSym(wBig, "runtime.gcPop") != 2 {
+		t.Fatalf("c_big_ptr_arg$gowrap expected gcPushN=1 gcPop=2, got %d/%d",
+			countCallSym(wBig, "runtime.gcPushN"), countCallSym(wBig, "runtime.gcPop"))
+	}
+	if countBlockKind(wBig, lir.BlockInvoke) != 1 || countOp(wBig, lir.OpLandingPad) != 1 || countOp(wBig, lir.OpResume) != 1 {
+		t.Fatalf("c_big_ptr_arg$gowrap expected BlockInvoke+OpLandingPad+OpResume, got invoke=%d lpad=%d resume=%d",
+			countBlockKind(wBig, lir.BlockInvoke), countOp(wBig, lir.OpLandingPad), countOp(wBig, lir.OpResume))
+	}
+	globals := make(map[string]bool, len(cgu.Globals))
+	for _, g := range cgu.Globals {
+		globals[g.Sym] = true
+	}
+	var rangeBases, rangeRTTIs int
+	var foundRTTISym string
+	for bi := range wBig.NumBlocks() {
+		blk := wBig.Block(ssa.BlockID(bi))
+		for vi := range blk.NumValues() {
+			v := wBig.Value(blk.ValueID(vi))
+			if v.Op == lir.OpFieldPtr && v.AuxSym == "shadow.range.base" {
+				rangeBases++
+			}
+			if v.Op == lir.OpFieldPtr && v.AuxSym == "shadow.range.rtti" {
+				rangeRTTIs++
+			}
+			if v.Op == lir.OpSymAddr && strings.HasPrefix(v.AuxSym, "rtti.") {
+				foundRTTISym = v.AuxSym
+			}
+		}
+	}
+	if rangeBases != 1 || rangeRTTIs != 1 || foundRTTISym == "" || !globals[foundRTTISym] {
+		t.Fatalf("c_big_ptr_arg$gowrap expected 1 ShadowRange with emitted RTTI global, got bases=%d rttis=%d sym=%q present=%v",
+			rangeBases, rangeRTTIs, foundRTTISym, globals[foundRTTISym])
+	}
+	if err := verifyLIRShadowFrameBalance(wBig, map[string]bool{"c_big_ptr_arg": true}); err != nil {
+		t.Fatalf("c_big_ptr_arg$gowrap shadow balance failed: %v", err)
+	}
+
+	// (c) Verify return-flag EH lowering on Wasm (wasip1/wasm) rewrites the
+	//     elided BlockInvoke cleanly with balanced gcPush/gcPop and zero DWARF EH.
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wPkg := buildGoIRFromSource(t, "main", src, wasmSpec, directive.ScopeUser)
+	wFacts := ipa.Analyze([]*goir.RawSummary{wPkg.Summary()}, ipa.PlanOptions{
+		EntryID: "main",
+	})
+	wCGU, err := lower.Run(wPkg, wFacts, lower.Options{
+		Target: wasmSpec,
+		GCCaps: gc.ProfilePrecise.Caps(),
+	})
+	if err != nil {
+		t.Fatalf("lower.Run(wasm): %v", err)
+	}
+	if err := wCGU.Verify(); err != nil {
+		t.Fatalf("cgu.Verify(wasm): %v", err)
+	}
+	for _, tc := range []struct {
+		sym     string
+		pushSym string
+	}{
+		{"c_elided_ptr$gowrap", "runtime.gcPush1"},
+		{"c_big_ptr_arg$gowrap", "runtime.gcPushN"},
+	} {
+		wf := wCGU.Func(tc.sym)
+		if wf == nil {
+			t.Fatalf("wasm missing %s", tc.sym)
+		}
+		if countBlockKind(wf, lir.BlockInvoke) != 0 || countOp(wf, lir.OpLandingPad) != 0 || countOp(wf, lir.OpResume) != 0 {
+			t.Fatalf("wasm %s must lower away DWARF EH ops, got invoke=%d lpad=%d resume=%d",
+				tc.sym, countBlockKind(wf, lir.BlockInvoke), countOp(wf, lir.OpLandingPad), countOp(wf, lir.OpResume))
+		}
+		if countCallSym(wf, tc.pushSym) != 1 || countCallSym(wf, "runtime.gcPop") != 2 {
+			t.Fatalf("wasm %s expected %s=1 gcPop=2, got %d/%d",
+				tc.sym, tc.pushSym, countCallSym(wf, tc.pushSym), countCallSym(wf, "runtime.gcPop"))
 		}
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
+	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -72,6 +74,89 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	}
 	callArgs = append(callArgs, params[goLS.paramOffset:]...)
 
+	// Go->Go indirect callers elide caller shadow slots for dead-after-call
+	// pointer arguments (callee-handoff contract). Because `$gowrap` bridges a
+	// Go funcval directly to a blocking foreign C call (entering CStateInC),
+	// root every incoming pointer-bearing parameter (both scalar/small-aggregate
+	// slots and by-value large-aggregate ShadowRanges) in a balanced shadow
+	// frame BEFORE calling C and pop it AFTER returning on both normal return
+	// and unwind exits.
+	type wrapPtrRef struct {
+		idx  int
+		path []int
+	}
+	type wrapRangeRef struct {
+		idx     int
+		rttiSym string
+	}
+	var paramPtrs []wrapPtrRef
+	var paramRanges []wrapRangeRef
+	var wrapFrame ssa.ValueID
+	if !nonBlock && pl.opts.GCCaps.NeedsShadowRoots {
+		for i := range sigType.NumParams() {
+			pt := sigType.Param(i)
+			if isLargeAggregate(pt) {
+				if pt.HasPointers() {
+					sym := reflectdata.TypeSymbol(pl.pkg.PkgPath(), pt)
+					if sym == "" || !pl.seenGlobals[sym] {
+						sym = pl.internTypeGCRTTI(pt)
+					}
+					if sym != "" {
+						paramRanges = append(paramRanges, wrapRangeRef{idx: i, rttiSym: sym})
+					}
+				}
+				continue
+			}
+			for _, p := range pl.tl.ptrExtractPaths(pt) {
+				paramPtrs = append(paramPtrs, wrapPtrRef{idx: i, path: p})
+			}
+		}
+		if len(paramPtrs) > 0 || len(paramRanges) > 0 {
+			frameSz := pl.tl.shadowHeaderSize() +
+				int64(len(paramPtrs))*pl.tl.wordSize +
+				int64(len(paramRanges))*2*pl.tl.wordSize
+			wrapFrame = wrapFn.AddValue(b0, lir.OpStackAlloc, pl.tl.ptrT, frameSz, "gowrap_gc_frame")
+			wrapFn.Value(wrapFrame).AddFlags(lir.EncodeAlignFlag(pl.tl.wordSize))
+		}
+	}
+	emitPushWrapFrame := func(tlsVal ssa.ValueID) {
+		if wrapFrame == ssa.NoValue {
+			return
+		}
+		for s, pr := range paramPtrs {
+			pv := emitExtractLIRPtrPath(wrapFn, b0, params[pr.idx+goLS.paramOffset], pr.path, pl.tl.ptrT)
+			sp := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, pl.tl.shadowSlotOffset(int32(s)), "", wrapFrame)
+			_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", sp, pv)
+		}
+		pushSym := gcshadow.PushHelperName(int32(len(paramPtrs)))
+		if len(paramPtrs) > 4 || len(paramRanges) > 0 {
+			nsPtr := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, pl.tl.sfLayout.NSlotsOffset, "", wrapFrame)
+			_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, 4, "", nsPtr, wrapFn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, int64(len(paramPtrs)), ""))
+			nrPtr := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, pl.tl.sfLayout.NRangesOffset, "", wrapFrame)
+			_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, 4, "", nrPtr, wrapFn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, int64(len(paramRanges)), ""))
+			rangesOff := pl.tl.shadowSlotOffset(int32(len(paramPtrs)))
+			for ri, rr := range paramRanges {
+				basePtr := params[rr.idx+goLS.paramOffset]
+				rttiPtr := wrapFn.AddValue(b0, lir.OpSymAddr, pl.tl.ptrT, 0, rr.rttiSym)
+				rrOff := rangesOff + int64(ri)*2*pl.tl.wordSize
+				bDst := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, rrOff, "shadow.range.base", wrapFrame)
+				_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", bDst, basePtr)
+				rDst := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, rrOff+pl.tl.wordSize, "shadow.range.rtti", wrapFrame)
+				_ = wrapFn.AddValue(b0, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", rDst, rttiPtr)
+			}
+			pushSym = "runtime.gcPushN"
+		}
+		pushCall := wrapFn.AddValue(b0, lir.OpCall, pl.tl.voidT, 0, pushSym, tlsVal, wrapFrame)
+		wrapFn.Value(pushCall).AddFlags(lir.FlagNoUnwind)
+	}
+	emitPopWrapFrame := func(blk ssa.BlockID, tlsVal ssa.ValueID) {
+		if wrapFrame == ssa.NoValue {
+			return
+		}
+		popCall := wrapFn.AddValue(blk, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPop", tlsVal, wrapFrame)
+		wrapFn.Value(popCall).AddFlags(lir.FlagNoUnwind)
+	}
+
 	callRetType := pl.tl.voidT
 	switch len(cLS.sig.Results) {
 	case 1:
@@ -113,11 +198,32 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	}
 
 	if pl.canElideCCallState() {
+		if wrapFrame == ssa.NoValue {
+			cid := wrapFn.AddValue(b0, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
+			if cLS.needsCallSig() {
+				wrapFn.SetCallSig(cid, cLS.sig)
+			}
+			emitRet(b0, cid)
+			return pl.internFuncVal(wrapSym), nil
+		}
+		tlsVal := wrapFn.AddValue(b0, lir.OpCall, pl.tl.ptrT, 0, "runtime.tlsPtr")
+		wrapFn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
+		emitPushWrapFrame(tlsVal)
 		cid := wrapFn.AddValue(b0, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
 		if cLS.needsCallSig() {
 			wrapFn.SetCallSig(cid, cLS.sig)
 		}
-		emitRet(b0, cid)
+		bNorm := wrapFn.AddBlock()
+		bUnw := wrapFn.AddBlock()
+		wrapFn.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{cid}, []ssa.BlockID{bNorm, bUnw})
+
+		emitPopWrapFrame(bNorm, tlsVal)
+		emitRet(bNorm, cid)
+
+		ex := wrapFn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
+		emitPopWrapFrame(bUnw, tlsVal)
+		_ = wrapFn.AddValue(bUnw, lir.OpResume, pl.tl.voidT, 0, "", ex)
+		wrapFn.SetBlock(bUnw, lir.BlockUnreachable, nil, nil)
 		return pl.internFuncVal(wrapSym), nil
 	}
 
@@ -125,6 +231,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	tlsLayout := gc.TLSLayoutForTarget(pl.tl.wordSize, pl.tl.addrSize)
 	tlsVal := wrapFn.AddValue(b0, lir.OpCall, pl.tl.ptrT, 0, "runtime.tlsPtr")
 	wrapFn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
+	emitPushWrapFrame(tlsVal)
 	mFieldPtr := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, tlsLayout.CurMOffset, "tls.m", tlsVal)
 	mPtr := wrapFn.AddValue(b0, lir.OpLoad, pl.tl.ptrT, pl.tl.addrSize, "", mFieldPtr)
 	cStatePtr := wrapFn.AddValue(b0, lir.OpFieldPtr, pl.tl.ptrT, tlsLayout.MCStateOffset, "m.cState", mPtr)
@@ -148,6 +255,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	wrapFn.SetBlock(bCall, lir.BlockInvoke, []ssa.ValueID{cid}, []ssa.BlockID{bNorm, bUnw})
 
 	_, _, _ = emitCCallExit(wrapFn, pl.tl, bNorm, bRet, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, true, asymTarget)
+	emitPopWrapFrame(bRet, tlsVal)
 	emitRet(bRet, cid)
 
 	ex := wrapFn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
@@ -169,6 +277,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	suspPtr := wrapFn.AddValue(bResume, lir.OpFieldPtr, pl.tl.ptrT, tlsLayout.SuspFrameOffset, "tls.suspFrame", tlsVal)
 	nullPtr := wrapFn.AddValue(bResume, lir.OpConstNull, pl.tl.ptrT, 0, "")
 	_ = wrapFn.AddValue(bResume, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", suspPtr, nullPtr)
+	emitPopWrapFrame(bResume, tlsVal)
 	_ = wrapFn.AddValue(bResume, lir.OpResume, pl.tl.voidT, 0, "", ex)
 	wrapFn.SetBlock(bResume, lir.BlockUnreachable, nil, nil)
 

@@ -68,7 +68,10 @@ var (
 // rtWasmRegisterFuncLayout is injected before return in reflect.funcLayout on
 // Wasm so runtime.reflectcall can recover the exact *rtABIFuncType (including
 // dynamically constructed named func types) in O(1) without parsing strings.
-// Uses rtAllocZeroed directly so the call site stays unwind-free (FlagNoUnwind).
+// Uses //go:nosplit + rtAllocZeroed directly so the call site stays unwind-free
+// (FlagNoUnwind) and GC-safepoint-free (zero checkNil/convT emission).
+//
+//go:nosplit
 func rtWasmRegisterFuncLayout(frameType *rtABIType, ftyp *rtABIFuncType, rcvr *rtABIType) {
 	if frameType == nil || ftyp == nil {
 		return
