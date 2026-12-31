@@ -1,8 +1,8 @@
 // Baremetal peripheral smoke for the llgo dev tree: GPIO, I2C, SPI and UART
 // through pkg/esp on the ESP32-C3/S3/S31 targets, plus the link probes for the
 // register-level packages the llgo build matrix must keep compiling (wdt,
-// twai, lpcore, core1), the storage stack (fs, nvs, internal/flash) and
-// sdcard.
+// twai, lpcore, core1), the storage stack (fs, nvs, internal/flash),
+// sdcard and usbhost.
 //
 // It is the build-matrix companion to esp-hello-dev: one init / transfer /
 // deinit walk per driver, with no ESP-IDF and no FreeRTOS in the link.
@@ -23,6 +23,7 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/spi"
 	"github.com/xgo-dev/llgo/pkg/esp/twai"
 	"github.com/xgo-dev/llgo/pkg/esp/uart"
+	"github.com/xgo-dev/llgo/pkg/esp/usbhost"
 	"github.com/xgo-dev/llgo/pkg/esp/wdt"
 )
 
@@ -53,6 +54,7 @@ func main() {
 	checkCore1()
 	checkStorage()
 	checkSDCard()
+	checkUSBHost()
 	println("esp-periph-dev: done")
 }
 
@@ -188,4 +190,14 @@ func checkSDCard() {
 		println("sdcard open: unexpected nil err")
 	}
 	println("sdcard probe ok")
+}
+
+// checkUSBHost keeps usbhost in the link: an empty boot-keyboard report fails
+// in the descriptor parser without touching the OTG controller (which shares
+// the USB pins with the serial console on the S3/S31 boards).
+func checkUSBHost() {
+	if _, err := usbhost.ParseKeyboardReport(nil); err == nil {
+		println("usbhost parse: unexpected nil err")
+	}
+	println("usbhost probe ok")
 }
