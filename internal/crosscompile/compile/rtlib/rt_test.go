@@ -91,6 +91,43 @@ func TestRiscv32UsesVendoredAtomic(t *testing.T) {
 	}
 }
 
+func TestLlgoDivFiles(t *testing.T) {
+	llgoRoot := filepath.FromSlash("/test/llgo")
+	for _, target := range []string{"riscv32-unknown-elf", "riscv32-esp-elf", "xtensa"} {
+		t.Run(target, func(t *testing.T) {
+			input := []string{
+				filepath.FromSlash("/builtins/divdi3.c"),
+				filepath.FromSlash("/builtins/udivdi3.c"),
+				filepath.FromSlash("/builtins/udivmoddi4.c"),
+				filepath.FromSlash("/builtins/adddf3.c"),
+			}
+			got := llgoDivFiles(target, input, llgoRoot)
+			var hasVendored bool
+			for _, f := range got {
+				base := filepath.Base(f)
+				if divExcludedBuiltins[base] {
+					t.Errorf("%s still includes compiler-rt %s", target, base)
+				}
+				if f == div64File(llgoRoot) {
+					hasVendored = true
+				}
+			}
+			if !hasVendored {
+				t.Errorf("%s missing vendored division file", target)
+			}
+			if len(got) != 2 {
+				t.Errorf("%s got %d files, want adddf3 + vendored div", target, len(got))
+			}
+		})
+	}
+	for _, target := range []string{"riscv64-unknown-elf", "arm-none-eabi", "x86_64-linux-gnu"} {
+		input := []string{"divdi3.c"}
+		if got := llgoDivFiles(target, input, llgoRoot); len(got) != 1 || got[0] != input[0] {
+			t.Errorf("%s: unexpected replacement: %v", target, got)
+		}
+	}
+}
+
 func TestWithPlatformSpecifiedFiles(t *testing.T) {
 	baseDir := filepath.FromSlash("/test/base")
 	target := "riscv32-unknown-elf"

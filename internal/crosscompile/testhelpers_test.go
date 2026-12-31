@@ -103,17 +103,22 @@ func writeFakeESPClangFixture(t *testing.T, root string) string {
 // a fake LLGO root resolves them exactly like a real checkout.
 func writeVendoredRTFixture(t *testing.T, root string) {
 	t.Helper()
-	rel := filepath.FromSlash(rtlib.EspAtomicRiscv32RelPath)
-	data, err := os.ReadFile(filepath.Join(repoRootDir(t), rel))
-	if err != nil {
-		t.Fatal(err)
-	}
-	dst := filepath.Join(root, rel)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(dst, data, 0o644); err != nil {
-		t.Fatal(err)
+	for _, rel := range []string{
+		rtlib.EspAtomicRiscv32RelPath,
+		"internal/crosscompile/rtlib/divdi3_riscv32.c",
+	} {
+		rel = filepath.FromSlash(rel)
+		data, err := os.ReadFile(filepath.Join(repoRootDir(t), rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

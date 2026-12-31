@@ -263,10 +263,17 @@ func TestRTCompileConfigCacheKeyTracksVendoredSource(t *testing.T) {
 	baseDir := t.TempDir()
 	rel := filepath.FromSlash(rtlib.EspAtomicRiscv32RelPath)
 	file := filepath.Join(root, rel)
-	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
-		t.Fatal(err)
+	divRel := filepath.FromSlash("internal/crosscompile/rtlib/divdi3_riscv32.c")
+	divFile := filepath.Join(root, divRel)
+	for _, p := range []string{file, divFile} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(file, []byte("/* first */\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(divFile, []byte("/* first */\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -274,8 +281,8 @@ func TestRTCompileConfigCacheKeyTracksVendoredSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first) != 1 {
-		t.Fatalf("vendored hashes = %v, want one digest for the vendored atomic source", first)
+	if len(first) != 2 {
+		t.Fatalf("vendored hashes = %v, want two digests for the vendored atomic and division sources", first)
 	}
 	if err := os.WriteFile(file, []byte("/* changed */\n"), 0o644); err != nil {
 		t.Fatal(err)

@@ -20,6 +20,43 @@ func espAtomicRiscv32File(llgoRoot string) string {
 	return filepath.Join(llgoRoot, filepath.FromSlash(EspAtomicRiscv32RelPath))
 }
 
+// div64File returns the vendored 64-bit integer division implementation for
+// targets with a 32-bit divider (riscv32 and xtensa). compiler-rt's
+// divdi3/udivdi3 builtins use a bit-serial shift/subtract loop; this file
+// uses the hardware 32-bit divider (with Knuth D for full-width divisors)
+// and exports the same weak libcall set.
+func div64File(llgoRoot string) string {
+	return filepath.Join(llgoRoot, filepath.FromSlash("internal/crosscompile/rtlib/divdi3_riscv32.c"))
+}
+
+// divExcludedBuiltins lists the compiler-rt members replaced by div64File.
+// Excluding them is required: lld resolves lazy archive members in link-line
+// order, and the builtins archive precedes the vendored weak symbols.
+var divExcludedBuiltins = map[string]bool{
+	"divdi3.c":     true,
+	"divmoddi4.c":  true,
+	"moddi3.c":     true,
+	"udivdi3.c":    true,
+	"udivmoddi4.c": true,
+	"umoddi3.c":    true,
+}
+
+// llgoDivFiles swaps the compiler-rt di-division builtins for div64File on
+// riscv32 and xtensa, which only have a 32-bit hardware divider.
+func llgoDivFiles(target string, files []string, llgoRoot string) []string {
+	if !strings.Contains(target, "riscv32") && target != "xtensa" {
+		return files
+	}
+	out := make([]string, 0, len(files)+1)
+	for _, f := range files {
+		if divExcludedBuiltins[filepath.Base(f)] {
+			continue
+		}
+		out = append(out, f)
+	}
+	return append(out, div64File(llgoRoot))
+}
+
 func platformSpecifiedFiles(builtinsDir, target, llgoRoot string) []string {
 	switch {
 	case strings.Contains(target, "riscv32"):
@@ -134,7 +171,7 @@ func GetCompilerRTCompileConfig(baseDir, target, llgoRoot string) compile.Compil
 		Groups: []compile.CompileGroup{
 			{
 				OutputFileName: fmt.Sprintf("libclang_builtins-%s.a", target),
-				Files: withPlatformSpecifiedFiles(baseDir, target, llgoRoot, []string{
+				Files: llgoDivFiles(target, withPlatformSpecifiedFiles(baseDir, target, llgoRoot, []string{
 					filepath.Join(baseDir, "lib", "builtins", "absvdi2.c"),
 					filepath.Join(baseDir, "lib", "builtins", "absvsi2.c"),
 					filepath.Join(baseDir, "lib", "builtins", "absvti2.c"),
@@ -282,7 +319,7 @@ func GetCompilerRTCompileConfig(baseDir, target, llgoRoot string) compile.Compil
 					filepath.Join(baseDir, "lib", "builtins", "trunctfdf2.c"),
 					filepath.Join(baseDir, "lib", "builtins", "trunctfhf2.c"),
 					filepath.Join(baseDir, "lib", "builtins", "trunctfsf2.c"),
-				}),
+				}), llgoRoot),
 				CFlags: []string{
 					"-DNDEBUG",
 					"-DVISIBILITY_HIDDEN",
