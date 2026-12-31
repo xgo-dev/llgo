@@ -137,6 +137,9 @@ var embedTargetConfigs = []embedTargetConfig{
 				// the vendored riscv32 memmove and 64-bit-division shims pushed it
 				// ~2.5 KiB over. It runs in the S31 emu smoke suite instead.
 				"./_testgo/reflectconv",
+				// The Ed25519 lazy-table fixture needs a GC heap and
+				// goroutines; the C3-basic budget cannot hold it.
+				"./_testgo/ed25519lazy",
 			},
 			"./_testlibc": {
 				"./_testlibc/atomic", // output mismatch: baremetal newlib printf is the nano variant, which has no %lld support (fixture itself links; llgo's i64 vararg lowering is verified correct)
@@ -228,6 +231,7 @@ var embedTargetConfigs = []embedTargetConfig{
 				"./_testgo/osfile",
 				"./_testgo/fmtall",
 				"./_testgo/jsonpkg",
+				"./_testgo/ed25519lazy", // xtensa classic has no fiber goroutine scheduler
 			},
 			"./_testlibc": {
 				"./_testlibc/atomic",  // output mismatch: baremetal newlib nano printf has no %lld support

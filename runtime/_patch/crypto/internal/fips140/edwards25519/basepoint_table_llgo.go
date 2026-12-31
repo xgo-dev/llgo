@@ -1,4 +1,4 @@
-//go:build baremetal && go1.27 && !go1.28
+//go:build baremetal && !nogc && go1.27 && !go1.28
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -36,6 +36,9 @@ import "sync"
 //
 // The table types and the fill order are identical to upstream, so
 // ScalarBaseMult and VarTimeDoubleScalarBaseMult produce the same points.
+// The !nogc gate keeps the static upstream tables on no-GC targets, whose
+// allocation/scheduler contract is different and where the SRAM trade-off
+// has not been validated.
 
 var basepointTablePrecomp struct {
 	initOnce sync.Once
@@ -54,7 +57,13 @@ func basepointTable() *[32]affineLookupTable {
 		}
 		basepointTablePrecomp.table = table
 	})
-	return basepointTablePrecomp.table
+	table := basepointTablePrecomp.table
+	if table == nil {
+		// sync.Once considers a panicking init function complete; report a
+		// clear failure instead of dereferencing a nil table on retry.
+		panic("edwards25519: basepoint table initialization failed")
+	}
+	return table
 }
 
 var basepointNafTablePrecomp struct {
@@ -68,5 +77,9 @@ func basepointNafTable() *nafLookupTable8 {
 		table.FromP3(NewGeneratorPoint())
 		basepointNafTablePrecomp.table = table
 	})
-	return basepointNafTablePrecomp.table
+	table := basepointNafTablePrecomp.table
+	if table == nil {
+		panic("edwards25519: basepoint NAF table initialization failed")
+	}
+	return table
 }

@@ -294,11 +294,11 @@ if [[ "$quick" != 1 ]]; then
 
 	if [[ "$no_emu" != 1 ]]; then
 		echo
-		echo "== esp-emu smoke (golden + early-panic + stack-guard suites)"
+		echo "== esp-emu smoke (golden + early-panic + stack-guard + ed25519 suites)"
 		emu="${ESP_EMU:-$(command -v esp-emu || true)}"
-		emu_tests='^(TestS31InitSmokeGolden|TestC3PeriphGolden|TestS3HelloGolden|TestS3PeriphGolden|TestEarlyPanicInitBanner|TestEarlyPanicGoroutineDump|TestEarlyPanicFaultReport|TestFiberStackGuardEmu|TestS31FiberStackSafe)$'
+		emu_tests='^(TestS31InitSmokeGolden|TestC3PeriphGolden|TestS3HelloGolden|TestS3PeriphGolden|TestEarlyPanicInitBanner|TestEarlyPanicGoroutineDump|TestEarlyPanicFaultReport|TestFiberStackGuardEmu|TestS31FiberStackSafe|TestEd25519LazyTableEmu)$'
 		if [[ -z "$emu" || ! -x "$emu" ]]; then
-			echo "SKIP esp-emu smoke: esp-emu not found (set ESP_EMU); 9 emu tests not run"
+			echo "SKIP esp-emu smoke: esp-emu not found (set ESP_EMU); 10 emu tests not run"
 			if [[ "${ESP_REQUIRE_EMU:-0}" == 1 ]]; then
 				echo "FAIL esp-emu smoke: ESP_REQUIRE_EMU=1"
 				fail=1
