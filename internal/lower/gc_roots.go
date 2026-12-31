@@ -27,23 +27,49 @@ func isGCTrackedGlobal(pkg *goir.Package, g goir.Global) bool {
 		return false
 	}
 	// Skip runtime's own unmanaged GC metadata, cframe slab pointers, and
-	// unmanaged M / sysmon / code-pointer globals (their targets are not Go
-	// heap objects, and live runtime structures are scanned explicitly in
-	// gc_mark.go without racing non-atomic global scans against atomic/sysmon
-	// writers).
+	// unmanaged scheduler / netpoll / OS-slab / code-pointer globals whose
+	// targets are either non-Go-heap memory or explicitly scanned in
+	// gcScanAllRoots() / gcScanSchedRoots() / gcScanSelectRoots() / ehScanRoots()
+	// without racing non-atomic global scans against atomic/sysmon/idle writers.
 	if pkg.PkgPath() == "runtime" {
-		if strings.HasPrefix(g.Sym, "runtime.gc") || strings.HasPrefix(g.Sym, "runtime.cframe") {
-			return false
-		}
-		switch g.Sym {
-		case "runtime.gMainM",
-			"runtime.rtAllM",
-			"runtime.rtNetpollOwnerM",
-			"runtime.ehCrashingM",
-			"runtime.rtSysmonLastRunnext",
-			"runtime.rtWorkerEntryPC",
-			"runtime.rtSysmonEntryPC":
-			return false
+		if name, ok := strings.CutPrefix(g.Sym, "runtime."); ok {
+			if strings.HasPrefix(name, "gc") || strings.HasPrefix(name, "cframe") {
+				return false
+			}
+			switch name {
+			case "gMainM",
+				"rtAllM",
+				"rtNetpollOwnerM",
+				"ehCrashingM",
+				"rtSysmonLastRunnext",
+				"rtWorkerEntryPC",
+				"rtSysmonEntryPC",
+				"rtMainLockedParkG",
+				"rtAllP",
+				"rtSched",
+				"rtAllGBoot",
+				"rtAllGPtr",
+				"rtAllGDetachedPtr",
+				"rtTraceReaderG",
+				"rtPollAll",
+				"rtPollFree",
+				"darwinPollEvents",
+				"darwinPollEventsBlock",
+				"darwinBootEv",
+				"darwinBootOut",
+				"rtWinSigWaitG",
+				"rtWinSTWSnapPtr",
+				"rtWinVEHHandle",
+				"winProfEntryPC",
+				"rtCgoSetenvPtr",
+				"rtCgoUnsetenvPtr",
+				"rtSelectActiveOSHead",
+				"rtSelectScratchCache",
+				"vgetrandomAlloc",
+				"rtPanicRing",
+				"rtPanicOverflowRing":
+				return false
+			}
 		}
 	}
 	return true

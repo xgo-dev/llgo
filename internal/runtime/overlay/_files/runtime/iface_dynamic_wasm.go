@@ -45,6 +45,7 @@ func rtIsDirectIfaceAgg(t *rtABIType) bool {
 	return k == abiKindStruct || k == abiKindArray
 }
 
+//go:nosplit
 func rtWasmDynIfaceWrapInsertLocked(w *rtWasmDynIfaceWrap) bool {
 	if w == nil {
 		return false
@@ -130,6 +131,8 @@ func rtWasmDynIfaceWrapInsertLocked(w *rtWasmDynIfaceWrap) bool {
 // rtWasmWrapDynIfaceMethodLocked returns a GC-rooted rtWasmDynIfaceWrap when
 // closurePtr takes a direct-interface aggregate receiver on wasm32, or
 // closurePtr unchanged otherwise. Caller holds rtDynMethodLock.
+//
+//go:nosplit
 func rtWasmWrapDynIfaceMethodLocked(closurePtr unsafe.Pointer, ftyp *rtABIFuncType) unsafe.Pointer {
 	if !rtWasmAddr32 || closurePtr == nil || ftyp == nil {
 		return closurePtr
@@ -145,10 +148,10 @@ func rtWasmWrapDynIfaceMethodLocked(closurePtr unsafe.Pointer, ftyp *rtABIFuncTy
 	origCode := *(*unsafe.Pointer)(closurePtr)
 	isMF, _ := rtWasmMatchAdapter(origCode)
 
-	var sigBuf [96]byte
-	ifnSig, _, _, _ := rtWasmPlanFuncABIWithRecv(ftyp, false, true, sigBuf[:0])
+	var sigBuf rtWasmSigBuf
+	rtWasmPlanFuncABIWithRecv(ftyp, false, true, &sigBuf)
 	wrapCode := origCode
-	if ent := rtWasmLookupSig(ifnSig); ent != nil && ent.mfAddr != nil {
+	if ent := rtWasmLookupSig(&sigBuf); ent != nil && ent.mfAddr != nil {
 		wrapCode = ent.mfAddr
 	}
 
@@ -193,13 +196,17 @@ func rtWasmLookupDynIfaceWrap(p unsafe.Pointer) *rtWasmDynIfaceWrap {
 
 // rtWasmPrepareCompiledDynIfaceCall expands the 1-i32 interface receiver into
 // the 2-i32 GoPtrMemT receiver expected by a compiled Go function or closure
-// taking a direct-interface aggregate value receiver.
+// taking a direct-interface aggregate value receiver. Returns nil rcAddr when
+// no adapter exists so the caller can panic cleanly on a cold non-nosplit path.
+//
+//go:noinline
+//go:nosplit
 func rtWasmPrepareCompiledDynIfaceCall(w *rtWasmDynIfaceWrap, rawArgs *uint64, nRawArgs int32, expanded *[65]uint64) (rcAddr, origCode, origCtx unsafe.Pointer) {
-	var sigBuf [96]byte
-	origSig, explicitSRet, hiddenSRet, _ := rtWasmPlanFuncABI(w.ftyp, false, sigBuf[:0])
-	ent := rtWasmLookupSig(origSig)
+	var sigBuf rtWasmSigBuf
+	explicitSRet, hiddenSRet, _ := rtWasmPlanFuncABI(w.ftyp, false, &sigBuf)
+	ent := rtWasmLookupSig(&sigBuf)
 	if ent == nil || ent.rcAddr == nil {
-		gopanic(plainError("runtime.rtWasmMakeFuncCall: missing adapter for signature " + string(origSig)))
+		return nil, nil, nil
 	}
 	srcIdx := 0
 	dstIdx := 0

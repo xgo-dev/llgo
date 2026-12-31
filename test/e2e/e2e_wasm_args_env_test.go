@@ -343,27 +343,32 @@ func TestE2E_WasmIxgoWasmCheck(t *testing.T) {
 			if err != nil {
 				t.Skip("wasmtime unavailable; wasip1/wasm wasmcheck build passed")
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, wasmtime,
-				"--env", "IXGO_WASMCHECK_ENV=wasi-ixgo",
-				outPath, "-mode=wasi", "argA", "argB",
-			)
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil {
-				t.Fatalf("wasmtime ixgo wasmcheck (%s) failed: %v\nstdout=%q\nstderr=%q", opt, err, stdout.String(), stderr.String())
-			}
-			combined := stdout.String() + "\n" + stderr.String()
-			for _, want := range []string{
-				"IXGO_WASM_CLI mode=wasi env=wasi-ixgo argc=4 args=[argA argB]",
-				"direct-iface: embedded *P promoted value interface ok",
-				"IXGO_WASM_ALL_OK",
-			} {
-				if !strings.Contains(combined, want) {
-					t.Fatalf("wasmtime ixgo wasmcheck (%s) missing %q in output:\n%s", opt, want, combined)
+			runWasmtime := func(label string, extraArgs ...string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				args := append([]string{"--env", "IXGO_WASMCHECK_ENV=wasi-ixgo"}, extraArgs...)
+				args = append(args, outPath, "-mode=wasi", "argA", "argB")
+				cmd := exec.CommandContext(ctx, wasmtime, args...)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("wasmtime ixgo wasmcheck (%s, %s) failed: %v\nstdout=%q\nstderr=%q", opt, label, err, stdout.String(), stderr.String())
 				}
+				combined := stdout.String() + "\n" + stderr.String()
+				for _, want := range []string{
+					"IXGO_WASM_CLI mode=wasi env=wasi-ixgo argc=4 args=[argA argB]",
+					"direct-iface: embedded *P promoted value interface ok",
+					"IXGO_WASM_ALL_OK",
+				} {
+					if !strings.Contains(combined, want) {
+						t.Fatalf("wasmtime ixgo wasmcheck (%s, %s) missing %q in output:\n%s", opt, label, want, combined)
+					}
+				}
+			}
+			runWasmtime("default")
+			if opt == "-O2" {
+				runWasmtime("GOGC=1", "--env", "GOGC=1")
 			}
 		})
 	}
@@ -384,25 +389,29 @@ func TestE2E_WasmIxgoWasmCheck(t *testing.T) {
 		if err != nil || wasmExecNode == "" {
 			t.Skip("node or GOROOT wasm_exec_node.js unavailable; js/wasm wasmcheck build passed")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), wasmNodeExecTimeout())
-		defer cancel()
-		cmd := exec.CommandContext(ctx, nodePath, wasmExecNode, outPath, "-mode=js", "argX", "argY")
-		cmd.Env = wasmNodeMinimalEnv("IXGO_WASMCHECK_ENV=js-ixgo")
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("node ixgo wasmcheck failed: %v\nstdout=%q\nstderr=%q", err, stdout.String(), stderr.String())
-		}
-		combined := stdout.String() + "\n" + stderr.String()
-		for _, want := range []string{
-			"IXGO_WASM_CLI mode=js env=js-ixgo argc=4 args=[argX argY]",
-			"direct-iface: embedded *P promoted value interface ok",
-			"IXGO_WASM_ALL_OK",
-		} {
-			if !strings.Contains(combined, want) {
-				t.Fatalf("node ixgo wasmcheck missing %q in output:\n%s", want, combined)
+		runNode := func(label string, extraEnv ...string) {
+			ctx, cancel := context.WithTimeout(context.Background(), wasmNodeExecTimeout())
+			defer cancel()
+			cmd := exec.CommandContext(ctx, nodePath, wasmExecNode, outPath, "-mode=js", "argX", "argY")
+			cmd.Env = wasmNodeMinimalEnv(append([]string{"IXGO_WASMCHECK_ENV=js-ixgo"}, extraEnv...)...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("node ixgo wasmcheck (%s) failed: %v\nstdout=%q\nstderr=%q", label, err, stdout.String(), stderr.String())
+			}
+			combined := stdout.String() + "\n" + stderr.String()
+			for _, want := range []string{
+				"IXGO_WASM_CLI mode=js env=js-ixgo argc=4 args=[argX argY]",
+				"direct-iface: embedded *P promoted value interface ok",
+				"IXGO_WASM_ALL_OK",
+			} {
+				if !strings.Contains(combined, want) {
+					t.Fatalf("node ixgo wasmcheck (%s) missing %q in output:\n%s", label, want, combined)
+				}
 			}
 		}
+		runNode("default")
+		runNode("GOGC=1", "GOGC=1")
 	})
 }
