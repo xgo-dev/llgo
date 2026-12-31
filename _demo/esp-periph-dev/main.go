@@ -1,7 +1,8 @@
 // Baremetal peripheral smoke for the llgo dev tree: GPIO, I2C, SPI and UART
 // through pkg/esp on the ESP32-C3/S3/S31 targets, plus the link probes for the
 // register-level packages the llgo build matrix must keep compiling (wdt,
-// twai, lpcore, core1) and for the storage stack (fs, nvs, internal/flash).
+// twai, lpcore, core1), the storage stack (fs, nvs, internal/flash) and
+// sdcard.
 //
 // It is the build-matrix companion to esp-hello-dev: one init / transfer /
 // deinit walk per driver, with no ESP-IDF and no FreeRTOS in the link.
@@ -18,6 +19,7 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/i2c"
 	"github.com/xgo-dev/llgo/pkg/esp/lpcore"
 	"github.com/xgo-dev/llgo/pkg/esp/nvs"
+	"github.com/xgo-dev/llgo/pkg/esp/sdcard"
 	"github.com/xgo-dev/llgo/pkg/esp/spi"
 	"github.com/xgo-dev/llgo/pkg/esp/twai"
 	"github.com/xgo-dev/llgo/pkg/esp/uart"
@@ -50,6 +52,7 @@ func main() {
 	checkLPCore()
 	checkCore1()
 	checkStorage()
+	checkSDCard()
 	println("esp-periph-dev: done")
 }
 
@@ -176,4 +179,13 @@ func checkUART() {
 		return
 	}
 	println("uart ok")
+}
+
+// checkSDCard keeps sdcard in the link: an unsupported frequency fails in
+// Go-side validation before the SPI bus is touched.
+func checkSDCard() {
+	if _, err := sdcard.Open(sdcard.Config{Freq: 1}); err == nil {
+		println("sdcard open: unexpected nil err")
+	}
+	println("sdcard probe ok")
 }
