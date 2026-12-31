@@ -57,6 +57,7 @@
 package usbhost
 
 import (
+	"sync"
 	"time"
 
 	"github.com/xgo-dev/llgo/pkg/esp/esperr"
@@ -326,7 +327,11 @@ type Device struct {
 	Manufacturer   string
 	Product        string
 	Serial         string
-	pid            [32]uint32
+	// mu serializes control/transfer calls on this device: the PID toggle
+	// table is updated after each transfer, and the DWC2 PIO path assumes
+	// one channel transfer at a time per device.
+	mu  sync.Mutex
+	pid [32]uint32
 }
 
 // Enumerate resets the root port if needed, assigns address 1, reads the
@@ -352,6 +357,8 @@ func (d *Device) Control(bmRequestType, bRequest uint8, wValue, wIndex uint16, d
 	if len(data) > 0xffff {
 		return 0, ErrTransferTooLarge
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	var setup [8]byte
 	setup[0] = bmRequestType
 	setup[1] = bRequest
@@ -395,6 +402,8 @@ func (d *Device) Transfer(ep EndpointDescriptor, data []byte, timeout time.Durat
 	if ep.Number() == 0 {
 		return 0, ErrNotSupported
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	key := int(ep.Address & 0x0f)
 	if ep.IsIn() {
 		key += 16
