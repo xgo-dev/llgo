@@ -17,11 +17,12 @@ import (
 // declares ScratchBuffer as 32 MiB (1<<25) because the SP 800-90B startup
 // health tests assume the memory-access timing noise of that huge spread.
 // Bare-metal images cannot afford 32 MiB of static .bss, so LLGo shrinks it
-// to 1<<12 bytes (4 KiB). The shrunken buffer is NOT the certified 32 MiB
+// to 1<<10 bytes (1 KiB). The shrunken buffer is NOT the certified 32 MiB
 // source: it only keeps the timing-noise shape, and a bare-metal image must
 // not be credited with FIPS-compliant entropy collection from it. Its
-// contents do not matter.
-const scratchBits = 12
+// contents do not matter, and every KiB of .bss is a KiB the C3 GC heap
+// window does not have.
+const scratchBits = 10
 
 // ScratchBuffer is the timing-noise scratch buffer of the SP 800-90B entropy
 // source, sized from scratchBits (see the note there).

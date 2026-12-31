@@ -98,6 +98,8 @@ func SourcePatchReplacesAsm(path, goarch string, tags []string) bool {
 var sourcePatchPkgs = map[string]struct{}{
 	"crypto/internal/boring/sig":           {},
 	"crypto/internal/entropy/v1.0.0":       {},
+	"crypto/des":                           {},
+	"compress/flate":                       {},
 	"crypto/internal/fips140/aes":          {},
 	"crypto/internal/fips140/edwards25519": {},
 	"crypto/internal/constanttime":         {},
