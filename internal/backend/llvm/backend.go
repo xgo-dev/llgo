@@ -25,7 +25,7 @@ import (
 const (
 	backendID       = "llvm-ir"
 	adapterVersion  = "v1"
-	emitterRevision = "llvm22-textual-ir-v14"
+	emitterRevision = "llvm22-textual-ir-v15"
 )
 
 // Config configures the pure-Go textual LLVM IR backend adapter.
@@ -66,7 +66,7 @@ type Backend struct {
 
 	cc1Mu      sync.Mutex
 	cc1Cache   map[string]cc1Template
-	cc1Probing map[string]bool
+	cc1Probing map[string]chan struct{}
 	probeWG    sync.WaitGroup
 }
 

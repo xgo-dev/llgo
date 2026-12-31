@@ -108,4 +108,11 @@ func TestBuildNodeTrimPathAndL2CacheKey(t *testing.T) {
 	if dNoTrim == dTrim {
 		t.Fatal("computeCodegenConfigDigest must distinguish cfg.TrimPath")
 	}
+
+	specLarge := *spec
+	specLarge.CodeModel = "large"
+	dLarge := computeCodegenConfigDigest(&specLarge, build.Config{TrimPath: false}, "precise", coro.ModeStackless)
+	if dNoTrim == dLarge {
+		t.Fatal("computeCodegenConfigDigest must distinguish spec.CodeModel")
+	}
 }

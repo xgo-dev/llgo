@@ -86,6 +86,9 @@ func TestDirectCC1MatchesClangDriverByteForByteAndCachesOnDisk(t *testing.T) {
 	if b.ClangPath() == "" {
 		t.Skip("clang not found on PATH")
 	}
+	// Exercise the direct -cc1 fast path even when a sibling llc binary is
+	// installed alongside clang (llc omits ELF .llvm_addrsig at -O0).
+	b.llcPath = ""
 
 	// Build a non-trivial CGU with a loop and external call.
 	cgu := lir.NewCGU("example.com/cc1eq", 8)
