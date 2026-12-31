@@ -8,35 +8,37 @@ import "unsafe"
 // in internal/lower/gc_roots_runtime_registry.go because all stored *funcval
 // pointers refer strictly to immutable static globals.
 var (
-	gcHookScanFinRoots        unsafe.Pointer
-	gcHookProcessFinalizers   unsafe.Pointer
-	gcHookScheduleFinalizers  unsafe.Pointer
-	gcHookScanPinnedRoots     unsafe.Pointer
-	gcHookScanExtThreadRoots  unsafe.Pointer
-	gcHookScanDynIfaceRoots   unsafe.Pointer
-	gcHookScanTypelinkRoots   unsafe.Pointer
-	gcHookScanReflectRoots    unsafe.Pointer
-	gcHookScanProfRoots       unsafe.Pointer
-	gcHookScanOSRoots         unsafe.Pointer
-	gcHookCollectOSStackObjs  unsafe.Pointer
-	gcHookWeakSweepClear      unsafe.Pointer
-	gcHookSynctestSweep       unsafe.Pointer
-	gcHookTimersCleanZombies  unsafe.Pointer
-	gcHookProfDrain           unsafe.Pointer
-	gcHookCollectMultiM       unsafe.Pointer
-	gcHookMutatorAssist       unsafe.Pointer
-	gcHookDriveConcCycle      unsafe.Pointer
-	gcHookSyncProcPinSlow     unsafe.Pointer
-	gcHookNetpollBreak        unsafe.Pointer
-	gcHookNetpollPollNonBlock unsafe.Pointer
-	gcHookNetpollPollDispatch unsafe.Pointer
-	gcHookTimersPoll          unsafe.Pointer
-	gcHookNextTimerDeadline   unsafe.Pointer
-	gcHookWorkerLoop          unsafe.Pointer
-	gcHookEnableMultiM        unsafe.Pointer
-	gcHookChainCommitMultiM   unsafe.Pointer
-	gcHookLockedMParkWaitFlag unsafe.Pointer
-	gcHookWaitForIdleP        unsafe.Pointer
+	gcHookScanFinRoots         unsafe.Pointer
+	gcHookProcessFinalizers    unsafe.Pointer
+	gcHookScheduleFinalizers   unsafe.Pointer
+	gcHookScanPinnedRoots      unsafe.Pointer
+	gcHookScanExtThreadRoots   unsafe.Pointer
+	gcHookScanDynIfaceRoots    unsafe.Pointer
+	gcHookScanTypelinkRoots    unsafe.Pointer
+	gcHookScanReflectRoots     unsafe.Pointer
+	gcHookScanProfRoots        unsafe.Pointer
+	gcHookScanOSRoots          unsafe.Pointer
+	gcHookScanSelectRoots      unsafe.Pointer
+	gcHookSelectReleaseExtraOS unsafe.Pointer
+	gcHookCollectOSStackObjs   unsafe.Pointer
+	gcHookWeakSweepClear       unsafe.Pointer
+	gcHookSynctestSweep        unsafe.Pointer
+	gcHookTimersCleanZombies   unsafe.Pointer
+	gcHookProfDrain            unsafe.Pointer
+	gcHookCollectMultiM        unsafe.Pointer
+	gcHookMutatorAssist        unsafe.Pointer
+	gcHookDriveConcCycle       unsafe.Pointer
+	gcHookSyncProcPinSlow      unsafe.Pointer
+	gcHookNetpollBreak         unsafe.Pointer
+	gcHookNetpollPollNonBlock  unsafe.Pointer
+	gcHookNetpollPollDispatch  unsafe.Pointer
+	gcHookTimersPoll           unsafe.Pointer
+	gcHookNextTimerDeadline    unsafe.Pointer
+	gcHookWorkerLoop           unsafe.Pointer
+	gcHookEnableMultiM         unsafe.Pointer
+	gcHookChainCommitMultiM    unsafe.Pointer
+	gcHookLockedMParkWaitFlag  unsafe.Pointer
+	gcHookWaitForIdleP         unsafe.Pointer
 )
 
 //go:nosplit
@@ -129,6 +131,10 @@ func gcScanProfRoots() { rtInvokeOptionalHook(&gcHookScanProfRoots) }
 //go:nosplit
 //go:nowritebarrierrec
 func gcScanOSRoots() { rtInvokeOptionalHook(&gcHookScanOSRoots) }
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcScanSelectRoots() { rtInvokeOptionalHook(&gcHookScanSelectRoots) }
 
 //go:nosplit
 //go:nowritebarrierrec

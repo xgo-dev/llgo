@@ -1,0 +1,35 @@
+; LLGo Canonical Normalized Freestanding Minimal LLVM IR Snapshot (target: linux/amd64, -O2)
+; Regenerate intentionally with: go test ./internal/irgate -run TestFreestandingMinimalIRSnapshot -update-ir-snapshots
+
+; === freestanding: println("hello") ===
+; Globals:
+@"main.$str.0" = private unnamed_addr constant [5 x i8] c"hello", align 1
+; Declares:
+declare void @"runtime.printnl"(ptr swiftself nonnull dereferenceable(64))
+declare void @"runtime.printstring"(ptr, i64, ptr swiftself nonnull dereferenceable(64))
+; Defines:
+define void @"main.main"(ptr swiftself nonnull dereferenceable(64) %arg0) {
+bb0:
+  %v0 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
+  %v1 = insertvalue { ptr, i64 } %v0, i64 5, 1
+  %v2 = extractvalue { ptr, i64 } %v1, 0
+  %v3 = extractvalue { ptr, i64 } %v1, 1
+  call void @"runtime.printstring"(ptr %v2, i64 %v3, ptr swiftself nonnull dereferenceable(64) %arg0) nounwind
+  call void @"runtime.printnl"(ptr swiftself nonnull dereferenceable(64) %arg0) nounwind
+  ret void
+}
+
+; === freestanding: fmt_const ===
+; Globals:
+@"main.$str.0" = private unnamed_addr constant [6 x i8] c"42 ok\0A", align 1
+; Declares:
+declare void @"runtime.writeStdout"({ ptr, i64 }, ptr swiftself nonnull dereferenceable(64))
+; Defines:
+define void @"main.main"(ptr swiftself nonnull dereferenceable(64) %arg0) {
+bb0:
+  %v0 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
+  %v1 = insertvalue { ptr, i64 } %v0, i64 6, 1
+  call void @"runtime.writeStdout"({ ptr, i64 } %v1, ptr swiftself nonnull dereferenceable(64) %arg0)
+  ret void
+}
+

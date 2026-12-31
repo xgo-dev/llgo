@@ -2,34 +2,32 @@ package objpcln
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"slices"
 	"strings"
 )
 
-// compactAtom describes one compound or data-section string atom referenced by
-// 4-byte PC-relative int32 offsets from compact function payloads (or other
-// compound atoms). Atoms are emitted in topological order (parents before
-// children) inside __TEXT,__llgo_pcln_data (Mach-O) or .rdata (COFF).
-type compactAtom struct {
-	SymKey       string // deterministic key for weak coalescing ("D\x00..", "F\x00..", "I\x00..")
-	Tag          byte   // 0 = plain C-string in data section, 1 = '.' join, 2 = '/' join
-	ParentIsAtom bool
-	ParentIdx    int
-	Text         string
-}
-
-type compactRelocTarget struct {
-	IsAtom bool
-	Idx    int
-}
-
-type compactStringGraph struct {
-	RawStrings []string
-	rawIndex   map[string]int
-	Atoms      []compactAtom
-	atomIndex  map[string]int
-	// Targets[funcIdx][relocIdx] gives the resolved target in RawStrings or Atoms.
-	Targets [][]compactRelocTarget
+// compactPool is a single front-coded, dict-compressed string pool shared by
+// all functions in a CGU (embedded mode) or across an external .pclntab image.
+//
+// Binary layout:
+//
+//	+0: int32   rootRel   (PC-rel from pool+0 to NUL-terminated root C-string, or 0)
+//	+4: byte    poolFlags (bit 0 = wideOff: uint32 block offsets instead of uint16)
+//	+5: ULEB128 count     (number of entries)
+//	    if count > 16: (numBlocks-1) little-endian uint16/uint32 offsets from blocksBase
+//	    blocksBase: count entries in sorted order (16 entries per restart block):
+//	      i%16 == 0: [ULEB128(encLen)][dict-encoded bytes]
+//	      i%16 != 0: [byte lcp][ULEB128(encLen)][dict-encoded bytes]
+//
+// Entries starting with 0x01 represent root-relative file paths: decoding
+// replaces the leading 0x01 with (root + "/"), or "/" when root == "/".
+type compactPool struct {
+	Root    string
+	Entries []string
+	Index   map[string]uint32
+	Bytes   []byte
 }
 
 func pclnHashTag(prefix, key string) string {
@@ -42,19 +40,9 @@ func pclnHashTag(prefix, key string) string {
 	return prefix + hex.EncodeToString(sum[:12])
 }
 
-func splitFileDirBase(path string) (string, string) {
-	if i := strings.LastIndexByte(path, '/'); i >= 0 {
-		if i == 0 {
-			return "/", path[1:]
-		}
-		return path[:i], path[i+1:]
-	}
-	return "", path
-}
-
-func splitDirSrcRoot(dir string) (root, sub string, ok bool) {
-	if idx := strings.Index(dir, "/src/"); idx >= 6 {
-		return dir[:idx+4], dir[idx+5:], true
+func splitDirSrcRoot(path string) (root, rel string, ok bool) {
+	if idx := strings.Index(path, "/src/"); idx >= 6 && idx+5 < len(path) {
+		return path[:idx+4], path[idx+5:], true
 	}
 	return "", "", false
 }
@@ -95,102 +83,177 @@ func splitSymPrefix(sym string) (string, string) {
 	return "", sym
 }
 
-func (g *compactStringGraph) internRaw(s string) int {
-	if idx, ok := g.rawIndex[s]; ok {
-		return idx
+func (p *compactPool) fileKey(fp string) string {
+	if p != nil && p.Root != "" && strings.HasPrefix(fp, p.Root+"/") {
+		return "\x01" + fp[len(p.Root)+1:]
 	}
-	idx := len(g.RawStrings)
-	g.RawStrings = append(g.RawStrings, s)
-	g.rawIndex[s] = idx
-	return idx
+	return fp
 }
 
-func (g *compactStringGraph) internAtom(a compactAtom) int {
-	if idx, ok := g.atomIndex[a.SymKey]; ok {
-		return idx
+func (p *compactPool) lookup(s string) (uint32, bool) {
+	if p == nil || p.Index == nil {
+		return 0, false
 	}
-	idx := len(g.Atoms)
-	g.Atoms = append(g.Atoms, a)
-	g.atomIndex[a.SymKey] = idx
-	return idx
+	idx, ok := p.Index[s]
+	return idx, ok
 }
 
-func (g *compactStringGraph) internDir(dir string) compactRelocTarget {
-	if root, sub, ok := splitDirSrcRoot(dir); ok && sub != "" {
-		rawRoot := g.internRaw(root)
-		idx := g.internAtom(compactAtom{
-			SymKey:       "D\x00" + dir,
-			Tag:          compactStrTagSlash,
-			ParentIsAtom: false,
-			ParentIdx:    rawRoot,
-			Text:         sub,
-		})
-		return compactRelocTarget{IsAtom: true, Idx: idx}
+// buildCompactPool constructs a sorted front-coded + dict-compressed string
+// pool for funcs. When shareAllInl is false (embedded per-CGU objects), only
+// multi-use names (count >= 2) enter the pool so single-use inlined names live
+// inside their owning function payload and dead-strip cleanly with it.
+func buildCompactPool(funcs []*FuncRecord, shareAllInl bool) *compactPool {
+	if len(funcs) == 0 {
+		return &compactPool{}
 	}
-	return compactRelocTarget{IsAtom: false, Idx: g.internRaw(dir)}
-}
 
-// buildCompactStringGraph builds deduplicated raw C-strings and (when
-// allowNestedAtoms is true) compound dir/file/inlName atoms for batch.
-func buildCompactStringGraph(batch CompactBatch, allowNestedAtoms bool) *compactStringGraph {
-	g := &compactStringGraph{
-		rawIndex:  make(map[string]int),
-		atomIndex: make(map[string]int),
-		Targets:   make([][]compactRelocTarget, len(batch.Payloads)),
-	}
-	for fi, cp := range batch.Payloads {
-		if len(cp.Relocs) == 0 {
-			continue
+	// Pick the dominant /src/ root directory across unique file paths.
+	rootCounts := make(map[string]int)
+	seenFiles := make(map[string]struct{})
+	nameCounts := make(map[string]int, len(funcs))
+	for _, f := range funcs {
+		if f.GoName != "" {
+			nameCounts[f.GoName]++
 		}
-		tgts := make([]compactRelocTarget, len(cp.Relocs))
-		for ri, rel := range cp.Relocs {
-			if !allowNestedAtoms {
-				tgts[ri] = compactRelocTarget{IsAtom: false, Idx: g.internRaw(rel.Value)}
+		for _, fp := range f.Files {
+			if _, ok := seenFiles[fp]; !ok {
+				seenFiles[fp] = struct{}{}
+				if root, _, ok := splitDirSrcRoot(fp); ok {
+					rootCounts[root]++
+				}
+			}
+		}
+		for _, nm := range f.InlNames {
+			if nm != "" {
+				nameCounts[nm]++
+			}
+		}
+	}
+
+	var bestRoot string
+	bestRootCnt := 0
+	for root, cnt := range rootCounts {
+		if cnt > bestRootCnt || (cnt == bestRootCnt && root < bestRoot) {
+			bestRoot = root
+			bestRootCnt = cnt
+		}
+	}
+
+	p := &compactPool{Root: bestRoot}
+	strSet := make(map[string]struct{}, len(seenFiles)+len(funcs))
+	addStr := func(s string) {
+		strSet[s] = struct{}{}
+	}
+	addSymOrPfx := func(sym string, forceFull bool) {
+		if sym == "" {
+			return
+		}
+		if forceFull || nameCounts[sym] >= 2 {
+			addStr(sym)
+			return
+		}
+		if pfx, rest := splitSymPrefix(sym); len(pfx) >= 5 && rest != "" {
+			addStr(pfx)
+		}
+	}
+
+	for _, f := range funcs {
+		addSymOrPfx(f.GoName, false)
+		for _, fp := range f.Files {
+			// Guard against any synthetic path starting with 0x01.
+			if strings.HasPrefix(fp, "\x01") {
 				continue
 			}
-			switch rel.Kind {
-			case CompactStrRaw:
-				tgts[ri] = compactRelocTarget{IsAtom: false, Idx: g.internRaw(rel.Value)}
-			case CompactStrFile:
-				dir, base := splitFileDirBase(rel.Value)
-				if len(dir) >= 6 && base != "" {
-					par := g.internDir(dir)
-					idx := g.internAtom(compactAtom{
-						SymKey:       "F\x00" + rel.Value,
-						Tag:          compactStrTagSlash,
-						ParentIsAtom: par.IsAtom,
-						ParentIdx:    par.Idx,
-						Text:         base,
-					})
-					tgts[ri] = compactRelocTarget{IsAtom: true, Idx: idx}
-				} else {
-					tgts[ri] = compactRelocTarget{IsAtom: false, Idx: g.internRaw(rel.Value)}
-				}
-			case CompactStrInl:
-				// Only split an inlined name when its prefix appears >= 2 times
-				// among unique inlined names in this CGU so single-use names stay
-				// verbatim inside __llgo_pcln_data.
-				if pfx, rest := splitSymPrefix(rel.Value); len(pfx) >= 6 && rest != "" && batch.InlPfxCounts[pfx] >= 2 {
-					rawPfx := g.internRaw(pfx)
-					idx := g.internAtom(compactAtom{
-						SymKey:       "I\x00" + rel.Value,
-						Tag:          compactStrTagDot,
-						ParentIsAtom: false,
-						ParentIdx:    rawPfx,
-						Text:         rest,
-					})
-					tgts[ri] = compactRelocTarget{IsAtom: true, Idx: idx}
-				} else {
-					idx := g.internAtom(compactAtom{
-						SymKey: "I\x00" + rel.Value,
-						Tag:    0,
-						Text:   rel.Value,
-					})
-					tgts[ri] = compactRelocTarget{IsAtom: true, Idx: idx}
-				}
+			addStr(p.fileKey(fp))
+		}
+		for _, nm := range f.InlNames {
+			if nm == "" {
+				addStr("")
+				continue
+			}
+			addSymOrPfx(nm, shareAllInl)
+		}
+	}
+
+	if len(strSet) == 0 {
+		p.Root = ""
+		return p
+	}
+
+	entries := make([]string, 0, len(strSet))
+	for s := range strSet {
+		entries = append(entries, s)
+	}
+	slices.Sort(entries)
+	p.Entries = entries
+	p.Index = make(map[string]uint32, len(entries))
+	for i, s := range entries {
+		p.Index[s] = uint32(i)
+	}
+
+	// Only keep Root if at least one pool entry actually uses it.
+	usesRoot := false
+	for _, s := range entries {
+		if strings.HasPrefix(s, "\x01") {
+			usesRoot = true
+			break
+		}
+	}
+	if !usesRoot {
+		p.Root = ""
+	}
+
+	numBlocks := (len(entries) + compactPoolBlockSz - 1) / compactPoolBlockSz
+	blockOffs := make([]uint32, numBlocks)
+	var dataBuf []byte
+	var encTmp []byte
+	var prev string
+	for i, s := range entries {
+		if i%compactPoolBlockSz == 0 {
+			blockOffs[i/compactPoolBlockSz] = uint32(len(dataBuf))
+			encTmp = encodeCompactDict(encTmp[:0], s)
+			dataBuf = appendULEB128(dataBuf, uint64(len(encTmp)))
+			dataBuf = append(dataBuf, encTmp...)
+		} else {
+			lcp := 0
+			lim := min(len(prev), len(s), 255)
+			for lcp < lim && prev[lcp] == s[lcp] {
+				lcp++
+			}
+			encTmp = encodeCompactDict(encTmp[:0], s[lcp:])
+			dataBuf = append(dataBuf, byte(lcp))
+			dataBuf = appendULEB128(dataBuf, uint64(len(encTmp)))
+			dataBuf = append(dataBuf, encTmp...)
+		}
+		prev = s
+	}
+
+	var flags byte
+	wideOff := numBlocks > 1 && blockOffs[numBlocks-1] > 0xffff
+	if wideOff {
+		flags |= compactPoolFlagWide
+	}
+
+	var buf []byte
+	buf = append(buf, 0, 0, 0, 0) // int32 rootRel placeholder
+	buf = append(buf, flags)
+	buf = appendULEB128(buf, uint64(len(entries)))
+	if numBlocks > 1 {
+		if wideOff {
+			var u32 [4]byte
+			for b := 1; b < numBlocks; b++ {
+				binary.LittleEndian.PutUint32(u32[:], blockOffs[b])
+				buf = append(buf, u32[:]...)
+			}
+		} else {
+			var u16 [2]byte
+			for b := 1; b < numBlocks; b++ {
+				binary.LittleEndian.PutUint16(u16[:], uint16(blockOffs[b]))
+				buf = append(buf, u16[:]...)
 			}
 		}
-		g.Targets[fi] = tgts
 	}
-	return g
+	buf = append(buf, dataBuf...)
+	p.Bytes = buf
+	return p
 }

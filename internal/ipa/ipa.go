@@ -700,3 +700,11 @@ func (p *ProgramFacts) ParamHasPureInvoke(sym string, paramIdx uint8) bool {
 	p.ensureDetails()
 	return p.paramPureInvoke[sym]&(uint64(1)<<paramIdx) != 0
 }
+
+// IsPrunedReflectCall reports whether a direct call to sym inside pkgPath is
+// dynamically unreachable under closed-world IPA (deferred reflect.makeMethodValue
+// with no reachable flagMethod producer) and is lowered to a cold trap.
+func (p *ProgramFacts) IsPrunedReflectCall(pkgPath, sym string) bool {
+	return p != nil && pkgPath == "reflect" && sym == "reflect.makeMethodValue" &&
+		p.HasFunc(sym) && !p.Func(sym).Reachable()
+}

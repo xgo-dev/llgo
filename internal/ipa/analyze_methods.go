@@ -148,6 +148,32 @@ func (a *analyzeState) markSlotCalled(slot string) {
 	}
 }
 
+func (a *analyzeState) isVisReceiverForMethod(mSym string) bool {
+	nk, named := methodRecvNamedKey(mSym)
+	if !named {
+		return true
+	}
+	_, _, isPtr, _, ok := parseMethodSym(mSym)
+	if ok && isPtr {
+		return a.visTypeReachable["*"+nk] ||
+			(a.visTypeReachable[nk] && (a.pf.caps.UsesReflectTypeSynth || a.pf.caps.NeedsTypeLinks))
+	}
+	return a.visTypeReachable[nk] || a.visTypeReachable["*"+nk]
+}
+
+func (a *analyzeState) isMethodMatchedByLiveNames(mSym, pkgPath string, fs *goir.FuncSummary) bool {
+	if len(a.liveMethodNames) == 0 {
+		return false
+	}
+	if mk, ok := methodKeyForSym(mSym, pkgPath); ok && a.liveMethodNames[mk] {
+		return true
+	}
+	if fs != nil && fs.MethodSlotKey != "" && a.liveMethodNames[fs.MethodSlotKey] {
+		return true
+	}
+	return false
+}
+
 func (a *analyzeState) addLiveMethodName(mk string) {
 	if mk == "" || a.liveMethodNames[mk] {
 		return
@@ -163,6 +189,31 @@ func (a *analyzeState) addLiveMethodName(mk string) {
 	if a.allMTActivated {
 		return
 	}
+	// A concrete type from an otherwise unreached dependency package may be
+	// boxed into a live interface in a reachable package (e.g. interface/embed1
+	// boxing p.T into main.PI). Retain matching boxed concrete methods so
+	// itab/thunk references always link against a defined symbol.
+	for sym := range a.liveBoxedByMethodKey[mk] {
+		a.markSymReachable(sym)
+	}
+	if a.isClosedLiveMT() && !a.openLiveMTActivated {
+		a.ensureClosedVisTypeTracking()
+		a.replayDeferredLiveMethodKey(mk)
+		if bare := bareMethodKey(mk); bare != "" && bare != mk {
+			a.replayDeferredLiveMethodKey(bare)
+		}
+		for _, pkgPath := range a.sortedPkgPaths {
+			if !a.pkgReachable[pkgPath] {
+				continue
+			}
+			for _, sym := range a.pkgMethodsByKey[pkgPath][mk] {
+				if a.isVisReceiverForMethod(sym) {
+					a.markFuncReachable(sym)
+				}
+			}
+		}
+		return
+	}
 	for _, pkgPath := range a.sortedPkgPaths {
 		if !a.pkgReachable[pkgPath] {
 			continue
@@ -172,13 +223,6 @@ func (a *analyzeState) addLiveMethodName(mk string) {
 				a.markFuncReachable(sym)
 			}
 		}
-	}
-	// A concrete type from an otherwise unreached dependency package may be
-	// boxed into a live interface in a reachable package (e.g. interface/embed1
-	// boxing p.T into main.PI). Retain matching boxed concrete methods so
-	// itab/thunk references always link against a defined symbol.
-	for sym := range a.liveBoxedByMethodKey[mk] {
-		a.markSymReachable(sym)
 	}
 }
 
@@ -190,11 +234,14 @@ func (a *analyzeState) markPkgLiveMethodNames(pkgPath string) {
 	if len(byKey) == 0 {
 		return
 	}
+	closed := a.isClosedLiveMT() && !a.openLiveMTActivated
 	if len(byKey) <= len(a.liveMethodNames) {
 		for mk, syms := range byKey {
 			if a.liveMethodNames[mk] {
 				for _, sym := range syms {
-					a.markFuncReachable(sym)
+					if !closed || a.isVisReceiverForMethod(sym) {
+						a.markFuncReachable(sym)
+					}
 				}
 			}
 		}
@@ -202,7 +249,9 @@ func (a *analyzeState) markPkgLiveMethodNames(pkgPath string) {
 	}
 	for mk := range a.liveMethodNames {
 		for _, sym := range byKey[mk] {
-			a.markFuncReachable(sym)
+			if !closed || a.isVisReceiverForMethod(sym) {
+				a.markFuncReachable(sym)
+			}
 		}
 	}
 }
@@ -409,6 +458,47 @@ func (a *analyzeState) markPkgMethodsReachable(pkgPath string) {
 	}
 }
 
+func isReflectMethodValProducer(sym string) bool {
+	switch sym {
+	case "(reflect.Value).Method", "(*reflect.Value).Method",
+		"(reflect.Value).MethodByName", "(*reflect.Value).MethodByName",
+		"(reflect.Value).Methods", "(*reflect.Value).Methods":
+		return true
+	}
+	return false
+}
+
+func (a *analyzeState) wakeDeferredMakeMethodVal() {
+	if a.deferredMakeMethodVal {
+		a.deferredMakeMethodVal = false
+		a.markSymReachable("reflect.makeMethodValue")
+	}
+}
+
+func (a *analyzeState) shouldDeferMakeMethodVal(pkgPath, callee string) bool {
+	if pkgPath != "reflect" || callee != "reflect.makeMethodValue" {
+		return false
+	}
+	if a.hasMethodValProd || a.opts.PluginHostOpenWorld || a.anyMissingReach ||
+		a.pkgSeedAll["reflect"] || a.effectiveSharedStd["reflect"] {
+		return false
+	}
+	a.deferredMakeMethodVal = true
+	return true
+}
+
+func (a *analyzeState) finalizeSortedSlotTargets() {
+	a.sortedSlotTargets = make(map[string][]string, len(a.liveBoxedBySlot))
+	for sl, mset := range a.liveBoxedBySlot {
+		tgts := make([]string, 0, len(mset))
+		for m := range mset {
+			tgts = append(tgts, m)
+		}
+		slices.Sort(tgts)
+		a.sortedSlotTargets[sl] = tgts
+	}
+}
+
 // activateMethodMetadata records Level 1 method-metadata observability:
 // owning packages of boxed concrete types are marked pkgReachable so their
 // authoritative LinkOnceODR RTTI descriptors (with accurate UncommonType
@@ -423,6 +513,27 @@ func (a *analyzeState) activateMethodMetadata() {
 		for m := range methods {
 			if rec, ok := a.funcBySym[m]; ok {
 				a.markPkgReachable(rec.pkgPath)
+			}
+		}
+	}
+	if !a.allMTActivated && len(a.visConcreteLiveEdges) > 0 {
+		canSynth := a.pf.caps.UsesReflectTypeSynth || a.pf.caps.NeedsTypeLinks
+		for mk, edges := range a.visConcreteLiveEdges {
+			if !isExportedMethodKey(mk) {
+				continue
+			}
+			for _, de := range edges {
+				if de.ownerPkg != "" {
+					a.markPkgReachable(de.ownerPkg)
+				}
+				if canSynth {
+					for _, mt := range de.types {
+						a.enqueueVisType(mt)
+					}
+				}
+			}
+			if canSynth {
+				delete(a.visConcreteLiveEdges, mk)
 			}
 		}
 	}
@@ -490,6 +601,10 @@ func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[s
 				switch v.Op() {
 				case goir.OpCall, goir.OpFuncAddr, goir.OpMakeClosure, goir.OpGoSpawn, goir.OpDeferPush:
 					if sym := v.SymName(); sym != "" {
+						if pkgPath == "reflect" && sym == "reflect.makeMethodValue" &&
+							v.Op() == goir.OpCall && p.HasFunc(sym) && !p.Func(sym).Reachable() {
+							continue
+						}
 						if _, isDef := defined[sym]; isDef {
 							enqueue(sym)
 						}

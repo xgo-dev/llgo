@@ -398,7 +398,7 @@ func gcScanSchedRoots() {
 func rtResetGInlineSlow(gp *g) {
 	if gp.hasFlag(gFlagHasCachedSelect) && gp.fn != nil {
 		if st := (*selectWaitState)(gp.fn); st.extraOSBytes != 0 {
-			selectReleaseExtraOS(st, nil)
+			rtInvokeSelectReleaseExtraOSHook(st, nil)
 		}
 	}
 	if gp.hasFlag(gFlagInlineSudog) {

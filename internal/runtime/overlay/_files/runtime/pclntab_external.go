@@ -107,75 +107,6 @@ func extReadULEB128Checked(p, end uintptr) (uint64, uintptr, bool) {
 	return 0, p, false
 }
 
-func extSkipStringChecked(p, end uintptr) (uintptr, bool) {
-	n, next, ok := extReadULEB128Checked(p, end)
-	if !ok || n > uint64(end-next) {
-		return 0, false
-	}
-	return next + uintptr(n), true
-}
-
-func extValidatePayload(base, length uintptr) bool {
-	p := base
-	end := base + length
-	if end < base {
-		return false
-	}
-	var ok bool
-	if p, ok = extSkipStringChecked(p, end); !ok {
-		return false
-	}
-	numFiles, next, ok := extReadULEB128Checked(p, end)
-	if !ok {
-		return false
-	}
-	p = next
-	for i := uint64(0); i < numFiles; i++ {
-		if p, ok = extSkipStringChecked(p, end); !ok {
-			return false
-		}
-	}
-	numLines, next, ok := extReadULEB128Checked(p, end)
-	if !ok {
-		return false
-	}
-	p = next
-	for i := uint64(0); i < numLines; i++ {
-		if _, p, ok = extReadULEB128Checked(p, end); !ok {
-			return false
-		}
-		if _, p, ok = extReadULEB128Checked(p, end); !ok {
-			return false
-		}
-		if _, p, ok = extReadULEB128Checked(p, end); !ok {
-			return false
-		}
-	}
-	numInlNames, next, ok := extReadULEB128Checked(p, end)
-	if !ok {
-		return false
-	}
-	p = next
-	for i := uint64(0); i < numInlNames; i++ {
-		if p, ok = extSkipStringChecked(p, end); !ok {
-			return false
-		}
-	}
-	numInlRanges, next, ok := extReadULEB128Checked(p, end)
-	if !ok {
-		return false
-	}
-	p = next
-	for i := uint64(0); i < numInlRanges; i++ {
-		for k := 0; k < 6; k++ {
-			if _, p, ok = extReadULEB128Checked(p, end); !ok {
-				return false
-			}
-		}
-	}
-	return p == end
-}
-
 //go:noinline
 func rtLoadExternalPCLN() *rtPCLNTable {
 	var pathBuf [4096]byte
@@ -258,17 +189,22 @@ func rtLoadExternalPCLN() *rtPCLNTable {
 
 	entBase := base + extPCLNHeaderSize
 	payBase := entBase + entryCount*extPCLNEntrySize
+	payEnd := payBase + payloadBytes
 	var prevPC uint64
+	var cachedPoolAddr uintptr
+	var cachedPoolCount uint64
 	for i := uintptr(0); i < entryCount; i++ {
 		ep := entBase + i*extPCLNEntrySize
 		linkedPC := extReadU64LE(ep)
+		flags := extReadU32LE(ep + 12)
 		payOff := uintptr(extReadU32LE(ep + 16))
 		payLen := uintptr(extReadU32LE(ep + 20))
 		if i > 0 && linkedPC <= prevPC {
 			osFreePages(buf, allocSz)
 			return &rtPCLNTable{}
 		}
-		if payOff > payloadBytes || payLen > payloadBytes-payOff || !extValidatePayload(payBase+payOff, payLen) {
+		if payOff > payloadBytes || payLen > payloadBytes-payOff ||
+			!extValidateCompactPayload(payBase, payEnd, payBase+payOff, payLen, flags, &cachedPoolAddr, &cachedPoolCount) {
 			osFreePages(buf, allocSz)
 			return &rtPCLNTable{}
 		}

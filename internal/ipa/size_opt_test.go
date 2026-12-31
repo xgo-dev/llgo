@@ -19,9 +19,9 @@ func TestSignatureAwareMethodPruningAndReflectFallback(t *testing.T) {
 		if extraLiveKey != "" {
 			mainNames = append(mainNames, extraLiveKey)
 		}
-		var boxed []string
-		if callMethodByName {
-			boxed = []string{`*N("example.com/lib.Config")`}
+		boxed := []string{
+			`*N("example.com/lib.Digest")`,
+			`*N("example.com/lib.Config")`,
 		}
 		mainSum := &goir.RawSummary{
 			PkgPath: "main",
