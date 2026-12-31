@@ -63,7 +63,7 @@ func init() {
 	// The main goroutine's stack is max(2*flag, 16 KiB floor); size the
 	// double slot for that exact demand so every stack fits the pool and
 	// none falls back to the collector heap.
-	double := 4 * s
+	double := s * baremetalMainStackFactor
 	if double < defaultBaremetalMainStack {
 		double = defaultBaremetalMainStack
 	}

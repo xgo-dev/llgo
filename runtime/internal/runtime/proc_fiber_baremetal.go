@@ -67,6 +67,15 @@ const (
 	defaultBaremetalMainStack      = 16 << 10
 )
 
+// baremetalMainStackFactor scales the goroutine stack size for the main
+// fiber. The main fiber hosts package initialization and the program's
+// main.main, including deep C codec calls (opus takes ~13 KiB of frame plus
+// alloca scratch), so the default is 4x. A target whose SRAM budget cannot
+// afford the extra stack lowers it before RunMain (see
+// z_fiberstack_esp32c3flash.go); the defaultBaremetalMainStack floor still
+// applies.
+var baremetalMainStackFactor uintptr = 4
+
 // fiberStackCanary marks the floor word of every guarded fiber stack (the
 // word at stackLo). tinygogc zeroes fresh stacks, so any other value proves
 // that a frame wrote at or below the floor since the last swap - including
@@ -219,8 +228,9 @@ func RunMain() {
 	addBaremetalAll(gp)
 	// The main fiber hosts package initialization and the deep C codec
 	// calls (opus takes ~13 KiB of frame plus alloca scratch), so it runs
-	// with four times the goroutine stack size, floor 16 KiB.
-	mainStack := goroutineStackSize * 4
+	// with baremetalMainStackFactor times the goroutine stack size, floor
+	// 16 KiB.
+	mainStack := goroutineStackSize * baremetalMainStackFactor
 	if mainStack < defaultBaremetalMainStack {
 		mainStack = defaultBaremetalMainStack
 	}
