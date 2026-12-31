@@ -1,5 +1,7 @@
 // Baremetal peripheral smoke for the llgo dev tree: GPIO, I2C, SPI and UART
-// through pkg/esp on the ESP32-C3/S3/S31 targets.
+// through pkg/esp on the ESP32-C3/S3/S31 targets, plus the link probes for the
+// register-level packages the llgo build matrix must keep compiling (wdt,
+// twai, lpcore, core1).
 //
 // It is the build-matrix companion to esp-hello-dev: one init / transfer /
 // deinit walk per driver, with no ESP-IDF and no FreeRTOS in the link.
@@ -10,10 +12,14 @@
 package main
 
 import (
+	"github.com/xgo-dev/llgo/pkg/esp/core1"
 	"github.com/xgo-dev/llgo/pkg/esp/gpio"
 	"github.com/xgo-dev/llgo/pkg/esp/i2c"
+	"github.com/xgo-dev/llgo/pkg/esp/lpcore"
 	"github.com/xgo-dev/llgo/pkg/esp/spi"
+	"github.com/xgo-dev/llgo/pkg/esp/twai"
 	"github.com/xgo-dev/llgo/pkg/esp/uart"
+	"github.com/xgo-dev/llgo/pkg/esp/wdt"
 )
 
 const (
@@ -37,7 +43,52 @@ func main() {
 	checkI2C()
 	checkSPI()
 	checkUART()
+	checkWDT()
+	checkTWAI()
+	checkLPCore()
+	checkCore1()
 	println("esp-periph-dev: done")
+}
+
+// The next four probes keep the register-level packages in the llgo build
+// matrix. They touch as little hardware as possible: the watchdog read and
+// the core-1 slot query do not write anything, the TWAI controller comes up
+// in listen-only with both pins mapped to constants, and the LP core is only
+// configured (not started).
+
+func checkWDT() {
+	println("wdt enabled:", wdt.Enabled())
+}
+
+func checkTWAI() {
+	b, err := twai.New(twai.Config{
+		TXPin:   -1,
+		RXPin:   -1,
+		Mode:    twai.ModeListenOnly,
+		Bitrate: 125000,
+	})
+	if err != nil {
+		println("twai new: err")
+		return
+	}
+	b.Close()
+	println("twai ok")
+}
+
+func checkLPCore() {
+	// The LP core only exists on the S31 and the S3; the C3 stub reports
+	// ErrUnsupported, the expected answer there.
+	if err := lpcore.Run(lpcore.WakeupGPIO); err != nil {
+		println("lpcore run: err")
+		return
+	}
+	lpcore.Stop()
+	println("lpcore ok")
+}
+
+func checkCore1() {
+	// Idle reads the work slot without booting core 1.
+	println("core1 idle:", core1.Idle())
 }
 
 func checkGPIO() {

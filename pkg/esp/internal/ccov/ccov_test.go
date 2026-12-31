@@ -118,6 +118,14 @@ var cExcluded = []cExclusion{
 		path:   "targets/device/esp/esp32s31-psram.c",
 		reason: "PSRAM bring-up and cache configuration on fixed SoC MMIO addresses",
 	},
+	{
+		path:   "pkg/esp/core1/core1_esp32s31.c",
+		reason: "core-1 entry asm, static stack and CLIC trap vector on fixed SoC addresses; the runner loop calls exported Go (llgoCore1Main), no host path",
+	},
+	{
+		path:   "pkg/esp/core1/core1_esp32s3.c",
+		reason: "core-1 entry asm, static stack, IPI vector and windowed-ABI setup on fixed SoC addresses; the runner loop calls exported Go, no host path",
+	},
 }
 
 type toolchain struct {

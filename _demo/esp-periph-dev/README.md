@@ -1,7 +1,8 @@
 # esp-periph-dev
 
 Baremetal peripheral smoke for the llgo dev tree: `gpio`, `i2c`, `spi` and
-`uart` from `pkg/esp`, no `goplus/lib` and no ESP-IDF.
+`uart` from `pkg/esp`, plus compile/link probes for `wdt`, `twai`, `lpcore`
+and `core1`, no `goplus/lib` and no ESP-IDF.
 
 ```sh
 LLGO_ROOT=$PWD/../.. llgo build -force-esp-clang -target=esp32c3-flash-basic -obin -o periph-c3.bin .
@@ -12,6 +13,7 @@ LLGO_ROOT=$PWD/../.. llgo build -force-esp-clang -target=esp32s31-flash -obin -o
 The pins are the ESP-IDF example defaults (I2C SDA 8 / SCL 9, SPI MOSI 11 /
 MISO 12 / SCLK 13 / CS 10, UART1 TX 17 / RX 18) plus GPIO 4 for the GPIO
 read-back check. Output on the console (USB-Serial/JTAG) is one line per
-driver: `gpio ok`, `i2c ...`, `spi ...`, `uart ...`, then
-`esp-periph-dev: done`. An error line names the step that failed; an I2C
+driver: `gpio ok`, `i2c ...`, `spi ...`, `uart ...`, then `wdt enabled: ...`,
+`twai ok`, `lpcore ok` (or `lpcore run: err` on the C3, which has no LP core),
+`core1 idle: true`, then `esp-periph-dev: done`. An error line names the step that failed; an I2C
 transfer without a device on the bus is expected to report an error.
