@@ -356,7 +356,7 @@ bb30:
   %v163 = phi ptr [ %arg0, %bb31 ], [ %v56, %bb32 ], [ null, %bb33 ]
   %v164 = phi { ptr, i64, i64 } [ zeroinitializer, %bb31 ], [ zeroinitializer, %bb32 ], [ %v91, %bb33 ]
   %v165 = phi i64 [ %v23, %bb31 ], [ %v58, %bb32 ], [ %v90, %bb33 ]
-  %v166 = phi i32 [ %arg1, %bb31 ], [ %v57, %bb32 ], [ undef, %bb33 ]
+  %v166 = phi i32 [ %arg1, %bb31 ], [ %v57, %bb32 ], [ 0, %bb33 ]
   %v167 = icmp eq ptr %v7, null
   br i1 %v167, label %bb34, label %bb35
 bb31:
