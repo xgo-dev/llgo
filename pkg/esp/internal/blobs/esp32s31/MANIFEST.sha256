@@ -1,10 +1,9 @@
 # ESP32-S31 baremetal BT/Bluedroid blobs — ESP-IDF v6.1.1
 # Regenerate closed-source libs: bash ./extract-idf-v611.sh
 # Regenerate libbluedroid_btdm.a: go generate ./pkg/esp/internal/blobs/esp32s31
-# Regenerate libwpa_supplicant.a: bash ./build-wpa-supplicant.sh
-# sdkconfig_bt.h + bluedroid-srcs.txt hash: 0xb0cc13cbu (b0cc13cbedcc6089cb68271c9944167f69bcc861e5f937dba033413db57cef70)
+# sdkconfig_bt.h + bluedroid-srcs.txt hash: 0x63cc3649u (63cc3649c610dd1fb9b863a298c98851396befec7f6b0d4c419d9cc3804f2e23)
 dea0b8a567cb060d4497e7a8c1cfaea07b535c5a311d1dd499ef202253e94751  libble_app.a
-7c74d25b71274f9cffffcdbabcbe3f8cde0799296b78d96bea9345742b4fe04c  libbluedroid_btdm.a
+db45360d3d08b1f9b752e832c4068a4c201574155a503a49d958d9731f6fd89b  libbluedroid_btdm.a
 1718e4f6449b796a5776e587135fa799c681d4a91d03b328502c3b62ad5f5cff  libbredr_app.a
 1a50e77b4b0eaab1682214f386231efcb530b756a0101a916c37201a490e5dde  libbtbb.a
 110b8ac08bb11da928e99905a6499250ba92cf357137ccdd15d78530fb7f9c4b  libbtdm_common.a
@@ -15,6 +14,7 @@ c2e8c6aee6e78bdbd9546218a3d60ba1c9f3c5513f51204a29d6c6093a8d5785  libcoexist.a
 063e833fceaf03845f4db3f50652c601b06f2d4df2ae59ed8bb65976d797cb65  libidf_libc.a
 0dca920b026610c7c7e9303b444de0598860e5b7ce36a8febb797075fd906f01  libidf_log.a
 09d883816b2203d6f60016cc02f52c7ca46c0b2e4df3769294d6054cbd9a6894  libidf_soc.a
+e1bde2eaf98940022ee029a691589e0af10b9bfea1f2a8cf42fbfd21d040a1c4  libnet80211_nomerge.a
 a005d8cab486f7bd644a76d5c90670e707deb5fbdb9f48458ff5566b24a504b1  libnet80211.a
 75c204e1740c6281e82eb271885bb73e12afa4a4cf6c2ff16ffd3b10c0599a2c  libphy.a
 0895b6763719d08bffce63f774b4ba26c3c21c25f73921eedf6fc253f5a51bb0  libpp.a

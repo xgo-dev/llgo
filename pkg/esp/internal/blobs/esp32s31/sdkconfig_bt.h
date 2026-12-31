@@ -6,8 +6,10 @@
 // After editing any option here, run:
 //     go generate ./pkg/esp/internal/blobs/esp32s31
 //
-// Optional profiles (kept off by default to avoid unused static BSS):
-//   - A2DP/AVRCP audio: add CONFIG_BT_A2DP_ENABLE=1 (adds ~8-12 KiB static BSS).
+// Classic profiles compiled into the shared Bluedroid archive:
+//   - A2DP/AVRCP audio (CONFIG_BT_A2DP_ENABLE=1) adds ~8-12 KiB static BSS.
+//   - HFP hands-free client (CONFIG_BT_HFP_ENABLE + CONFIG_BT_HFP_CLIENT_ENABLE)
+//     is enabled below with the AG side off and the HCI SCO data path.
 #ifndef ESP_BT_SDKCONFIG_H
 #define ESP_BT_SDKCONFIG_H
 
@@ -103,6 +105,17 @@
  * a BlueZ sink sits at record 4) and stays far below BTA_AV_NUM_SEPS=32, so
  * bta_av's sep_info memcpy remains in bounds. */
 #define CONFIG_BT_A2DP_SEP_NUM_MAX 8
+
+/* HFP hands-free unit (client) role. The audio gateway side pulls in a
+ * second profile state machine and is not needed for connecting to a phone;
+ * keep it off to conserve SRAM. The SCO path is HCI (no PCM/I2S codec);
+ * wideband speech stays off so the minimal build needs no mSBC stack. */
+#define CONFIG_BT_HFP_ENABLE 1
+#define CONFIG_BT_HFP_CLIENT_ENABLE 1
+#define CONFIG_BT_HFP_AG_ENABLE 0
+#define CONFIG_BT_HFP_AUDIO_DATA_PATH_HCI 1
+#define CONFIG_BT_HFP_USE_EXTERNAL_CODEC 0
+#define CONFIG_BT_HFP_WBS_ENABLE 0
 
 /* BLE (shared Bluedroid Host — zero NimBLE needed when coexisting with Classic) */
 #define CONFIG_BT_BLE_ENABLED 1

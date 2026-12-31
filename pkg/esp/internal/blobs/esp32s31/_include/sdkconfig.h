@@ -6,8 +6,10 @@
 // After editing any option here, run:
 //     go generate ./pkg/esp/internal/blobs/esp32s31
 //
-// Optional profiles (kept off by default to avoid unused static BSS):
-//   - A2DP/AVRCP audio: add CONFIG_BT_A2DP_ENABLE=1 (adds ~8-12 KiB static BSS).
+// Classic profiles compiled into the shared Bluedroid archive:
+//   - A2DP/AVRCP audio (CONFIG_BT_A2DP_ENABLE=1) adds ~8-12 KiB static BSS.
+//   - HFP hands-free client (CONFIG_BT_HFP_ENABLE + CONFIG_BT_HFP_CLIENT_ENABLE)
+//     is enabled below with the AG side off and the HCI SCO data path.
 #ifndef ESP_BT_SDKCONFIG_H
 #define ESP_BT_SDKCONFIG_H
 
@@ -95,6 +97,25 @@
  * encoder in external/sbc/encoder feeds the AVDTP stream). */
 #define CONFIG_BT_A2DP_ENABLE 1
 #define CONFIG_BT_AVRCP_ENABLED 1
+/* Peer-SEP discovery cap = local stream table size (AVDT_NUM_SEPS sizes both).
+ * The bluedroid_user_config default is 1, which truncates the AVDTP DISCOVER
+ * response to the peer's first SEP record - against sinks whose first SEP is
+ * a source (e.g. BlueZ), the source role then finds no usable sink SEP and
+ * the open fails. 8 covers every realistic peer layout (the first sink SEP of
+ * a BlueZ sink sits at record 4) and stays far below BTA_AV_NUM_SEPS=32, so
+ * bta_av's sep_info memcpy remains in bounds. */
+#define CONFIG_BT_A2DP_SEP_NUM_MAX 8
+
+/* HFP hands-free unit (client) role. The audio gateway side pulls in a
+ * second profile state machine and is not needed for connecting to a phone;
+ * keep it off to conserve SRAM. The SCO path is HCI (no PCM/I2S codec);
+ * wideband speech stays off so the minimal build needs no mSBC stack. */
+#define CONFIG_BT_HFP_ENABLE 1
+#define CONFIG_BT_HFP_CLIENT_ENABLE 1
+#define CONFIG_BT_HFP_AG_ENABLE 0
+#define CONFIG_BT_HFP_AUDIO_DATA_PATH_HCI 1
+#define CONFIG_BT_HFP_USE_EXTERNAL_CODEC 0
+#define CONFIG_BT_HFP_WBS_ENABLE 0
 
 /* BLE (shared Bluedroid Host — zero NimBLE needed when coexisting with Classic) */
 #define CONFIG_BT_BLE_ENABLED 1
@@ -132,12 +153,12 @@
 #define CONFIG_BT_LOG_HCI_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_BTM_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_BTM_TRACE_LEVEL 2
-#define CONFIG_BT_LOG_L2CAP_TRACE_LEVEL_WARNING 0
+#define CONFIG_BT_LOG_L2CAP_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_L2CAP_TRACE_LEVEL_DEBUG 1
-#define CONFIG_BT_LOG_L2CAP_TRACE_LEVEL 5
-#define CONFIG_BT_LOG_RFCOMM_TRACE_LEVEL_WARNING 0
+#define CONFIG_BT_LOG_L2CAP_TRACE_LEVEL 2
+#define CONFIG_BT_LOG_RFCOMM_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_RFCOMM_TRACE_LEVEL_DEBUG 1
-#define CONFIG_BT_LOG_RFCOMM_TRACE_LEVEL 5
+#define CONFIG_BT_LOG_RFCOMM_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_SDP_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_SDP_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_GAP_TRACE_LEVEL_WARNING 1
@@ -157,22 +178,27 @@
 #define CONFIG_BT_LOG_GOEPS_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_GOEPS_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_MCA_TRACE_LEVEL_WARNING 1
+/* L2CAP/RFCOMM/APPL/BTIF/BTC stay at WARNING: the A2DP-era DEBUG bump
+ * floods the console at ~190 lines/s, and the shared UART ring drops and
+ * garbles bytes under that load (the campaign's console-flooding rule:
+ * only sequence-level anchors survive). The measured A2DP tick stall has
+ * other causes; this is about keeping the console legible. */
 #define CONFIG_BT_LOG_MCA_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_HID_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_HID_TRACE_LEVEL 2
-#define CONFIG_BT_LOG_APPL_TRACE_LEVEL_WARNING 0
+#define CONFIG_BT_LOG_APPL_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_APPL_TRACE_LEVEL_DEBUG 1
-#define CONFIG_BT_LOG_APPL_TRACE_LEVEL 5
+#define CONFIG_BT_LOG_APPL_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_GATT_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_GATT_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_SMP_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_SMP_TRACE_LEVEL 2
-#define CONFIG_BT_LOG_BTIF_TRACE_LEVEL_WARNING 0
+#define CONFIG_BT_LOG_BTIF_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_BTIF_TRACE_LEVEL_DEBUG 1
-#define CONFIG_BT_LOG_BTIF_TRACE_LEVEL 5
-#define CONFIG_BT_LOG_BTC_TRACE_LEVEL_WARNING 0
+#define CONFIG_BT_LOG_BTIF_TRACE_LEVEL 2
+#define CONFIG_BT_LOG_BTC_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_BTC_TRACE_LEVEL_DEBUG 1
-#define CONFIG_BT_LOG_BTC_TRACE_LEVEL 5
+#define CONFIG_BT_LOG_BTC_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_OSI_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_OSI_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_BLUFI_TRACE_LEVEL_WARNING 1
