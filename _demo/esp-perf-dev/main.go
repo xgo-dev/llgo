@@ -86,6 +86,11 @@ func strconvBench() (uint64, uint32) {
 	return rdcycle() - c0, sum
 }
 
+//go:noinline
+func copySlice(dst, src []byte) {
+	copy(dst, src)
+}
+
 func memmoveBench() (uint64, uint32) {
 	const iters = 512
 	a := make([]byte, 1024)
@@ -95,8 +100,8 @@ func memmoveBench() (uint64, uint32) {
 	}
 	c0 := rdcycle()
 	for i := 0; i < iters; i++ {
-		copy(b, a)
-		copy(a, b)
+		copySlice(b, a)
+		copySlice(a, b)
 	}
 	return rdcycle() - c0, uint32(a[7]) + uint32(b[9])
 }
