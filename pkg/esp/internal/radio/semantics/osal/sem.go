@@ -28,6 +28,19 @@ func (s *Semaphore) Init(maxCount, initCount uint32) {
 	s.deleted.Store(false)
 }
 
+// InitUnbounded resets a semaphore whose give side has no configured upper
+// bound. C3/S3 thread semaphores are zero-valued records in the fixed slot
+// table, so their historical contract has maxCount == 0 (unlimited); ordinary
+// espradio_semphr_create uses Init's max=0 => 1 normalization instead.
+func (s *Semaphore) InitUnbounded(initCount uint32) {
+	if s == nil {
+		return
+	}
+	s.maxCount = 0
+	s.count.Store(initCount)
+	s.deleted.Store(false)
+}
+
 // Delete releases the semantic state. A stale handle is rejected until Init
 // reinitializes the slot; this makes delete/reuse deterministic for both
 // targets' fixed slot tables.

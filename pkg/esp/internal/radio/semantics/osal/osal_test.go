@@ -116,6 +116,18 @@ func TestSemaphoreTake(t *testing.T) {
 	if !z.Give() || z.Count() != 1 || !z.TryTake() {
 		t.Fatal("zero-value semaphore should still support Give/TryTake")
 	}
+	var ub Semaphore
+	ub.InitUnbounded(0)
+	if !ub.Give() || !ub.Give() || ub.Count() != 2 {
+		t.Fatal("unbounded semaphore should accept multiple gives")
+	}
+	ub.Delete()
+	ub.InitUnbounded(0)
+	if ub.Count() != 0 || !ub.Give() {
+		t.Fatal("InitUnbounded should reset deleted slot")
+	}
+	var nilUB *Semaphore
+	nilUB.InitUnbounded(0)
 }
 
 func TestMutexBasic(t *testing.T) {
