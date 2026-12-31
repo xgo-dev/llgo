@@ -418,21 +418,23 @@ func TestBoundedCaseEnv(t *testing.T) {
 	rangegen := testCase{RelPath: "rangegen.go", Directive: "runoutput"}
 	for _, tt := range []struct {
 		goos, goarch string
+		maxProcs     int
 		tc           testCase
 		initial      []string
 		want         []string
 	}{
-		{"linux", "amd64", rangegen, nil, []string{"GOMEMLIMIT=2GiB"}},
-		{"linux", "amd64", rangegen, []string{"GOMEMLIMIT=1GiB"}, []string{"GOMEMLIMIT=2GiB"}},
-		{"windows", "arm64", rangegen, nil, []string{"GOMEMLIMIT=1GiB"}},
-		{"windows", "arm64", rangegen, []string{"GOMEMLIMIT=4GiB"}, []string{"GOMEMLIMIT=1GiB"}},
-		{"linux", "arm64", rangegen, nil, []string{"GOMEMLIMIT=1GiB"}},
-		{"darwin", "arm64", rangegen, nil, []string{"GOMEMLIMIT=2GiB"}},
-		{"darwin", "arm64", rangegen, []string{"GOMEMLIMIT=4GiB"}, []string{"GOMEMLIMIT=2GiB"}},
-		{"linux", "amd64", testCase{RelPath: "other.go", Directive: "runoutput"}, nil, nil},
+		{"linux", "amd64", 4, rangegen, nil, []string{"GOMEMLIMIT=1GiB"}},
+		{"linux", "amd64", 8, rangegen, []string{"GOMEMLIMIT=2GiB"}, []string{"GOMEMLIMIT=1GiB", "GOMAXPROCS=4"}},
+		{"windows", "amd64", 8, rangegen, nil, []string{"GOMEMLIMIT=1GiB", "GOMAXPROCS=4"}},
+		{"windows", "arm64", 4, rangegen, nil, []string{"GOMEMLIMIT=1GiB"}},
+		{"windows", "arm64", 4, rangegen, []string{"GOMEMLIMIT=4GiB"}, []string{"GOMEMLIMIT=1GiB"}},
+		{"linux", "arm64", 4, rangegen, nil, []string{"GOMEMLIMIT=1GiB"}},
+		{"darwin", "arm64", 4, rangegen, nil, []string{"GOMEMLIMIT=2GiB"}},
+		{"darwin", "arm64", 10, rangegen, []string{"GOMEMLIMIT=4GiB"}, []string{"GOMEMLIMIT=2GiB", "GOMAXPROCS=4"}},
+		{"linux", "amd64", 8, testCase{RelPath: "other.go", Directive: "runoutput"}, nil, nil},
 	} {
-		if got := boundedCaseEnv(tt.goos, tt.goarch, tt.tc, tt.initial); !reflect.DeepEqual(got, tt.want) {
-			t.Errorf("%s/%s %s: env=%v, want %v", tt.goos, tt.goarch, tt.tc.RelPath, got, tt.want)
+		if got := boundedCaseEnvFor(tt.goos, tt.goarch, tt.maxProcs, tt.tc, tt.initial); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s/%s p=%d %s: env=%v, want %v", tt.goos, tt.goarch, tt.maxProcs, tt.tc.RelPath, got, tt.want)
 		}
 	}
 }
