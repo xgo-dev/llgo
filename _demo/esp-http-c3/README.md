@@ -5,37 +5,33 @@ ESP32-C3 bare-metal probe of the Go stdlib `net/http` package on the flash
 client requests. It also serves as the build smoke that keeps the C3 DROM
 table relocation (`internal/build/espdrom.go`) linking against `net/http`.
 
-## Status: builds and boots, runs out of SRAM on the way
+## Status: serves HTTP on the board
 
-The image links and boots on the C3 flash profile: the DROM table relocation
-plus the lazy Ed25519 basepoint tables bring the `.data` + `.bss` +
-`.wifiarena` footprint down to 182,208 bytes (55,360 bytes of GC heap), the
-WiFi STA gets an IP, and then the package init/HTTP setup runs out of heap:
+The C3 SRAM band is 232 KiB for `.data` + `.bss` + `.wifiarena` + GC heap,
+plus an 80 KiB fiber stack arena. After the C3 memory work
+(`artifacts/c3-memory.md`) the image boots, gets an IP, starts the server,
+answers a host `curl` with 200 OK and passes the loopback client gate:
 
 ```
-esp-http-c3: stdlib net/http (client + server)
+heap boot 54336 / 87584 arenaFree 49152
 IP: 192.168.1.100
-[gc] oom need=256 window=53248 liveBlocks=6068 mallocs=995]
-out of memory
+HTTP server listening on :8080
+curl http://192.168.1.100:8080/json
+HTTP server served /json
+HTTP loopback: 200 OK 52 {"msg":"hello from esp32c3 net/http","path":"/json"}
+[gc] oom need=5792 window=87584 ...   <- client gate 2 (LAN IP) still OOMs
 ```
 
-Shrinking the lwip SRAM pool from 48 KiB to 24 KiB (an experiment, not
-committed) moves the failure later: the server reaches `HTTP server
-listening on :8080`, then exhausts the 80 KiB fiber stack pool (7 slots at
-8 KiB stacks; `net/http` creates ~11 goroutines) and the 8 KiB fallback
-stack allocation runs out of the 77.8 KiB heap.
+The heap diagnostics (`heap <stage> HeapAlloc / Sys arenaFree arenaMin`)
+are printed at each stage. The remaining client gates (LAN IP,
+example.com) need another ~10-20 KiB of GC heap and do not fit yet.
 
-i.e. `net/http` needs more goroutine stacks and more GC heap than the C3
-SRAM band can give. See `artifacts/stdlib-http-c3.md` for the measurements
-of every knob that was tried.
-
-## Intended gates (currently blocked by SRAM)
+## Gates
 
 1. WiFi connect + DHCP (`IP:` line).
 2. HTTP server: `net.Listen("tcp", ":8080")` + `http.Serve(ln, mux)` with a
-   `/json` endpoint.
-   The console prints `curl http://<ip>:8080/json`; curl it from the host
-   while the demo keeps serving (30 s after the client gates).
+   `/json` endpoint. The console prints `curl http://<ip>:8080/json`; curl
+   it from the host (the demo waits up to 45 s for that request).
 3. HTTP client gate 1: `http.Get("http://127.0.0.1:8080/json")` loopback to
    the board's own server.
 4. HTTP client gate 2: `http.Get("http://<own ip>:8080/json")` through the
@@ -49,7 +45,11 @@ of every knob that was tried.
 2. Build for the flash (XIP) profile:
 
 ```
-llgo build -target esp32c3-flash -goroutine-stack-size 8192 -obin -o app.bin .
+llgo build -target esp32c3-flash -goroutine-stack-size 6144 -obin -o app.bin .
+
+`-goroutine-stack-size 6144` is what fits eleven goroutine stacks (one
+16 KiB main slot + ten 6 KiB singles) into the 80 KiB fiber arena;
+`dev/test_esp_demos.sh` carries the same per-demo override.
 ```
 
 The demo is in the `dev/test_esp_demos.sh` matrix as
