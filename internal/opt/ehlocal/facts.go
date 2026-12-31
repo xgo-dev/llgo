@@ -141,6 +141,9 @@ func (ac *analyzeCtx) canInlineInnerClosure(caller, d goir.Func) bool {
 	if d.IsNoWriteBarrier() != caller.IsNoWriteBarrier() {
 		return false
 	}
+	if ac.opts.Race && !caller.IsNoRace() && d.IsNoRace() {
+		return false
+	}
 	if d.HasFeature(goir.FeatHasDefer | goir.FeatHasCoroOp | goir.FeatHasInvalidOp) {
 		return false
 	}

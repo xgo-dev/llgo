@@ -137,11 +137,12 @@ func DefaultPasses() []Pass {
 		{
 			Name: "ehlocal",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
-				if opts.DisableInline {
+				if opts.FastO0 || opts.DisableInline {
 					return nil
 				}
 				return ehlocal.Run(work, facts, ehlocal.Options{
 					OptimizeSize: opts.OptimizeSize,
+					Race:         opts.Race,
 					ReadBody:     opts.ReadBody,
 					Debug:        opts.DebugOpt,
 					DiagWriter:   opts.DiagWriter,

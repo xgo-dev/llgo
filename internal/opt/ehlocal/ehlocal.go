@@ -40,6 +40,7 @@ type Stats struct {
 // Options configures local panic/recover devirtualization.
 type Options struct {
 	OptimizeSize bool
+	Race         bool
 	ReadBody     func(sym string) (goir.Func, bool)
 	Debug        int
 	DiagWriter   io.Writer

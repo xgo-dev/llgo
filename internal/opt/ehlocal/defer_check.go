@@ -19,6 +19,9 @@ func (ac *analyzeCtx) validateRecoverDefer(fn goir.Func, rec *deferInfo) (anyTID
 	if d.IsNoWriteBarrier() != fn.IsNoWriteBarrier() {
 		return 0, ssa.NoValue, false
 	}
+	if ac.opts.Race && !fn.IsNoRace() && d.IsNoRace() {
+		return 0, ssa.NoValue, false
+	}
 	maxVals := maxRecoverDeferValues
 	if ac.opts.OptimizeSize {
 		maxVals = maxSizeDeferValues
@@ -361,6 +364,9 @@ func (ac *analyzeCtx) isEligiblePanicHelper(caller, helper goir.Func, recAnyTID 
 		return false
 	}
 	if helper.IsNoWriteBarrier() != caller.IsNoWriteBarrier() {
+		return false
+	}
+	if ac.opts.Race && !caller.IsNoRace() && helper.IsNoRace() {
 		return false
 	}
 	if helper.HasFeature(goir.FeatHasDefer | goir.FeatHasCoroOp | goir.FeatHasInvalidOp) {
