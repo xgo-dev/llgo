@@ -233,6 +233,8 @@ const (
 	OpInlineAsm
 	OpLandingPad // Must be first non-phi instruction in unwind target block
 	OpResume     // Re-propagate uncaught foreign/Go exception
+
+	numOps // Keep last.
 )
 
 // Value flags stored in Value.Flags.
