@@ -202,6 +202,19 @@ func rtSysmonLoop() {
 	sleepNs := rtSysmonMinSleepNs
 	idleTicks := 0
 	for {
+		if rtDSimOn {
+			if dsimSysmonShouldPark() {
+				if rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
+					rtDrainSpawnHandoffs()
+					continue
+				}
+				seq := rtAtomicLoadSeq32(&rtSysmonFutex)
+				if rtAtomicLoadSeq32(&rtSpawnHandoffCount) == 0 && dsimSysmonShouldPark() {
+					osFutexWait(&rtSysmonFutex, seq, -1)
+				}
+				continue
+			}
+		}
 		if rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
 			rtDrainSpawnHandoffs()
 			idleTicks = 0

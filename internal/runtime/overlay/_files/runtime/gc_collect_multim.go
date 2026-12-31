@@ -89,6 +89,9 @@ func gcCollectMultiM(fromExplicit bool) {
 		prevPanic := self.activePanic
 		self.activePanic = ehActivePanicPtr()
 		gcStopTheWorld(self)
+		if rtDSimOn {
+			dsimOnSTW(dsimSTW1, true)
+		}
 		gcFlushAllTLABs()
 		if gcPoolCleanup != nil && !rtHasAnyProcPin() {
 			prevCtx := gTLS.closureCtx
@@ -96,10 +99,18 @@ func gcCollectMultiM(fromExplicit bool) {
 			gTLS.closureCtx = prevCtx
 		}
 		extraMarks := gcConcSetupMarkSTW(self, startNs, fromExplicit)
+		if rtDSimOn {
+			dsimOnSTW(dsimSTW1, false)
+		}
 		gcStartTheWorld(self)
 		self.activePanic = prevPanic
 		rtAtomicStoreSeq32(&gcInProgress, 0)
 		gcConcPostSTW1(self, extraMarks, cycleSeq, fromExplicit)
+		if rtDSimOn {
+			if !fromExplicit {
+				dsimWorkerTurn(self, dsimPtPostSTW1)
+			}
+		}
 		return
 	}
 
@@ -144,6 +155,9 @@ func gcCollectMultiM(fromExplicit bool) {
 	startNs := osNanotime()
 	self.activePanic = ehActivePanicPtr()
 	gcStopTheWorld(self)
+	if rtDSimOn {
+		dsimOnSTW(dsimSTWFull, true)
+	}
 
 	// All other Ms are stopped outside all runtime locks.
 	gcFlushAllTLABs()
@@ -171,6 +185,9 @@ func gcCollectMultiM(fromExplicit bool) {
 	gcLimiterRecordCycle(startNs, osNanotime(), gcNumCycles, fromExplicit)
 	gcUpdateTrigger()
 	rtAtomicXadd32(&gcScavengeInFlight, 1)
+	if rtDSimOn {
+		dsimOnSTW(dsimSTWFull, false)
+	}
 	gcStartTheWorld(self)
 	self.activePanic = nil
 	rtAtomicStore32(&gcInProgress, 0)

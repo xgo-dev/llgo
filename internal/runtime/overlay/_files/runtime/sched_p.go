@@ -258,6 +258,9 @@ func rtAttachP(mp *mState, pp *pState) {
 	rtAtomicStorePtr(&pp.m, unsafe.Pointer(mp))
 	rtSetMP(mp, pp)
 	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, rtAtomicLoadRelaxed32(&mp.preemptRunSeq)+1)
+	if rtDSimOn {
+		dsimOnPAttach(mp, pp)
+	}
 }
 
 // rtReleasePCommonMode releases pp to idle, drains retired Ps (id >= GOMAXPROCS)
@@ -301,6 +304,9 @@ func rtReleasePCommonMode(mp *mState, pp *pState, clearHandoffs, wakeOnWork, wak
 		rtAtomicAnd64(&rtActivePMask, ^bit)
 	}
 	rtReleaseRunningBitWithGrantRefresh(bit, pid, np)
+	if rtDSimOn {
+		dsimOnPRelease(mp, pp)
+	}
 	if wakePWaiters && pid < np {
 		rtAtomicFence()
 		if rtAtomicLoadSeq32(&rtPWaiters) > 0 {
