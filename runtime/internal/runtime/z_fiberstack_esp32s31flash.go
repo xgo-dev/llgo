@@ -64,8 +64,8 @@ func init() {
 	// floor) (4x by default); size the double slot for that exact demand so
 	// every stack fits the pool and none falls back to the collector heap.
 	double := s * baremetalMainStackFactor
-	if double < defaultBaremetalMainStack {
-		double = defaultBaremetalMainStack
+	if double < baremetalMainStackMin {
+		double = baremetalMainStackMin
 	}
 	if double > pool {
 		return

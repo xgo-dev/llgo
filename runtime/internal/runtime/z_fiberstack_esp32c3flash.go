@@ -21,7 +21,7 @@ var _fiberStackPoolEnd [0]byte
 
 // fiberPoolCap bounds the slot tables; the runtime package init runs before
 // the collector heap is usable, so they cannot be slices.
-const fiberPoolCap = 64
+const fiberPoolCap = 16
 
 var (
 	fiberPoolSlots     int
@@ -32,16 +32,18 @@ var (
 
 // init carves slotBase/slotCap from the arena. The slot layout is derived
 // from goroutineStackSize so one arena serves every -goroutine-stack-size
-// build: the main fiber runs with a 2x stack (max(2*flag, 16 KiB floor)),
-// the rest host radio fibers one per goroutine at the flag size.
+// build: the main fiber runs with a 2x stack, the rest host radio fibers
+// one per goroutine at the flag size.
 //
 // The 80 KiB arena is the whole C3 fiber budget (no PSRAM, and the band is
 // fenced by the ROM lock counter), so the main fiber takes 2x instead of the
-// generic 4x: the C3 image links no opus, and every 8 KiB the main slot
-// gives back is another goroutine slot. At a 6 KiB goroutine stack that is
-// one 16 KiB main slot + ten single slots.
+// generic 4x and the 16 KiB floor is lowered to 12 KiB: the C3 image links
+// no opus, and at a 6 KiB goroutine stack that is one 12 KiB main slot plus
+// eleven single slots (net/http can hold eleven goroutines plus the one
+// that is being started).
 func init() {
 	baremetalMainStackFactor = 2
+	baremetalMainStackMin = 12 << 10
 	start := uintptr(unsafe.Pointer(&_fiberStackPoolStart))
 	end := uintptr(unsafe.Pointer(&_fiberStackPoolEnd))
 	if end <= start || end-start < fiberStackPoolArenaBytes {
@@ -53,8 +55,8 @@ func init() {
 		s = 8192
 	}
 	double := s * baremetalMainStackFactor
-	if double < defaultBaremetalMainStack {
-		double = defaultBaremetalMainStack
+	if double < baremetalMainStackMin {
+		double = baremetalMainStackMin
 	}
 	if double > pool {
 		return

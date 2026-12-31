@@ -76,6 +76,13 @@ const (
 // applies.
 var baremetalMainStackFactor uintptr = 4
 
+// baremetalMainStackMin is the floor under the main fiber's stack size
+// (goroutineStackSize * baremetalMainStackFactor). The 16 KiB default is
+// sized for the deepest main.main frames (opus); a target whose arena is
+// the entire goroutine-stack budget lowers it before RunMain, so the main
+// slot pays only for its own scale factor and the arena gains a slot.
+var baremetalMainStackMin uintptr = defaultBaremetalMainStack
+
 // fiberStackCanary marks the floor word of every guarded fiber stack (the
 // word at stackLo). tinygogc zeroes fresh stacks, so any other value proves
 // that a frame wrote at or below the floor since the last swap - including
@@ -228,11 +235,11 @@ func RunMain() {
 	addBaremetalAll(gp)
 	// The main fiber hosts package initialization and the deep C codec
 	// calls (opus takes ~13 KiB of frame plus alloca scratch), so it runs
-	// with baremetalMainStackFactor times the goroutine stack size, floor
-	// 16 KiB.
+	// with baremetalMainStackFactor times the goroutine stack size, floored
+	// at baremetalMainStackMin (16 KiB unless the target lowered it).
 	mainStack := goroutineStackSize * baremetalMainStackFactor
-	if mainStack < defaultBaremetalMainStack {
-		mainStack = defaultBaremetalMainStack
+	if mainStack < baremetalMainStackMin {
+		mainStack = baremetalMainStackMin
 	}
 	if !initBaremetalFiber(gp, fiberMainStartAddr(), unsafe.Pointer(gp), mainStack) {
 		panic("runtime: failed to allocate baremetal main stack")
