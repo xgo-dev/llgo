@@ -57,6 +57,7 @@ type preserveMostTarget struct {
 	thunkSym     string
 	noUnwind     bool
 	checkGCPhase bool
+	preserveFP   bool
 }
 
 func preserveMostTargetForInlineHook(inlineSym string) (preserveMostTarget, bool) {
@@ -110,6 +111,26 @@ func preserveMostTargetForColdCall(v *lir.Value) (preserveMostTarget, bool) {
 			thunkSym:  "__llgo.pm.growsliceNoScan",
 			noUnwind:  false,
 		}, true
+	case "runtime.gcAlloc":
+		if v.HasFlag(lir.FlagCold) {
+			return preserveMostTarget{
+				targetSym:  "runtime.gcAllocFromPM",
+				thunkSym:   "__llgo.pm.gcAlloc",
+				noUnwind:   true,
+				preserveFP: true,
+			}, true
+		}
+		return preserveMostTarget{}, false
+	case "runtime.gcAllocNoScan":
+		if v.HasFlag(lir.FlagCold) {
+			return preserveMostTarget{
+				targetSym:  "runtime.gcAllocNoScanFromPM",
+				thunkSym:   "__llgo.pm.gcAllocNoScan",
+				noUnwind:   true,
+				preserveFP: true,
+			}, true
+		}
+		return preserveMostTarget{}, false
 	case "runtime.gcWriteBarrier":
 		if v.HasFlag(lir.FlagCold) {
 			return preserveMostTarget{
@@ -202,7 +223,7 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 						continue
 					}
 				}
-				goSig := callSigForValue(cgu, fn, v, existing[tgt.targetSym])
+				goSig := callSigForValue(cgu, fn, v, existing[v.AuxSym])
 				if len(goSig.Results) > 1 {
 					continue
 				}
@@ -257,6 +278,9 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 		if len(pt.pmSig.Results) == 1 && cgu.Type(pt.pmSig.Results[0]).Kind() == lir.PhysPtr &&
 			rtcontract.Lookup(pt.target.targetSym).Has(rtcontract.AttrRetNonNull) {
 			attr |= lir.AttrRetNonNull
+		}
+		if pt.target.preserveFP {
+			attr |= lir.AttrPreserveFPNonLeaf
 		}
 		thunk := cgu.AddFunc(lir.FuncSpec{
 			Sym:     pt.target.thunkSym,

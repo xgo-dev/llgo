@@ -403,7 +403,7 @@ func countShadowFrameStores(blocks map[string][]string, order []string) (hotStor
 	}
 	for _, blk := range order {
 		text := strings.Join(blocks[blk], "\n")
-		isCold := strings.Contains(text, "runtime.gcPush") || strings.Contains(text, "runtime.gcAlloc")
+		isCold := strings.Contains(text, "runtime.gcPush") || strings.Contains(text, "runtime.gcAlloc") || strings.Contains(text, "__llgo.pm.gcAlloc")
 		for _, inst := range blocks[blk] {
 			if !strings.HasPrefix(inst, "store ptr ") {
 				continue

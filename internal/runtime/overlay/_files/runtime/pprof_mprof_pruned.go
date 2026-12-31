@@ -46,8 +46,8 @@ func gcMProfCharge(mp *mState, charge uintptr, rate int, carryOvershoot bool) bo
 }
 
 //go:nosplit
-func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate int) {
-	_, _, _, _ = mp, p, size, rate
+func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate, extraSkip int) {
+	_, _, _, _, _ = mp, p, size, rate, extraSkip
 }
 
 //go:nosplit

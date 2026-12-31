@@ -126,6 +126,23 @@ func gcAlloc(size uintptr, rtti unsafe.Pointer) unsafe.Pointer {
 //go:nosplit
 func gcAllocNoScan(size uintptr) unsafe.Pointer { return gcAllocObject(size, true) }
 
+// gcAllocFromPM and gcAllocNoScanFromPM are called exclusively by compiler-emitted
+// preserve_mostcc cold allocation thunks (__llgo.pm.gcAlloc*), passing mode=4 so
+// MemProfile backtracing skips the synthetic thunk frame and attributes samples
+// directly to the user leaf caller.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocFromPM(size uintptr, rtti unsafe.Pointer) unsafe.Pointer {
+	return gcAllocObjectSlow(gTLS.m, size, rtti != nil && (*rtABIType)(rtti).ptrBytes == 0, 4)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocNoScanFromPM(size uintptr) unsafe.Pointer {
+	return gcAllocObjectSlow(gTLS.m, size, true, 4)
+}
+
 //go:nosplit
 func cframeInSlabFast(addr uintptr) bool {
 	slot := (addr >> cframeSlabShift) & (cframeSlabCacheLen - 1)

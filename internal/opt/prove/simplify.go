@@ -667,7 +667,7 @@ func scanInterestingProveOps(fn goir.Func, rpo []ssa.BlockID) (interesting, hasC
 			case goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
 				goir.OpIndexAddr, goir.OpStringIndex:
 				return true, true
-			case goir.OpLoad, goir.OpStore, goir.OpIfaceCall, goir.OpCallIndirect:
+			case goir.OpLoad, goir.OpStore, goir.OpIfaceCall, goir.OpCallIndirect, goir.OpSliceCopy:
 				interesting = true
 			}
 		}

@@ -19,11 +19,8 @@ const (
 	rtMaxAlloc = (uintptr(1) << (31 + 17*rtIs64Bit)) - (1 - rtIs64Bit)
 )
 
-// rtDivMod10U64 computes (u/10, u%10) via bit-by-bit restoring shift-subtract
-// using only constant-1-bit shifts, additions, and subtractions so 32-bit
-// freestanding bare-metal targets (Cortex-M0/M4F, RV32I) never reference
-// compiler-rt helpers (__aeabi_lmul, __aeabi_uldivmod, __aeabi_llsr/llsl,
-// __udivdi3, __mulsi3).
+// rtDivMod10U64 computes (u/10, u%10) via shift-subtract using only shifts,
+// adds, and subs so 32-bit freestanding targets avoid compiler-rt libcalls.
 //
 //go:nosplit
 func rtDivMod10U64(u uint64) (uint64, uint64) {
@@ -207,6 +204,19 @@ func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {
 		rtRuntimeErrorPanic("makeslice: cap out of range")
 	}
 	return gcAllocObject(elemSz*uintptr(capacity), noscan)
+}
+
+func makesliceNoScanUninit(elemSize uintptr, length int) unsafe.Pointer {
+	if length < 0 {
+		rtRuntimeErrorPanic("makeslice: len out of range")
+	}
+	if elemSize == 0 || length == 0 {
+		return unsafe.Pointer(&gcZeroBase)
+	}
+	if total := uintptr(length); (elemSize != 1 && total > (^uintptr(0))/elemSize) || total*elemSize > rtMaxAlloc {
+		rtRuntimeErrorPanic("makeslice: len out of range")
+	}
+	return gcAllocNoScanUninit(uintptr(length) * elemSize)
 }
 
 func growsliceImpl(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int, noscan bool) unsafe.Pointer {

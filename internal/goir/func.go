@@ -219,7 +219,7 @@ func computeFuncFeatures(rec *funcData) FuncFeatures {
 		case OpHeapAlloc, OpSliceMake, OpMapMake, OpMakeClosure, OpMakeIface, OpConvert:
 			mask |= FeatHasAllocSite
 		case OpNilCheck, OpBoundsCheck, OpSliceBoundsCheck,
-			OpLoad, OpStore, OpIndexAddr, OpStringIndex:
+			OpLoad, OpStore, OpIndexAddr, OpStringIndex, OpSliceCopy:
 			mask |= FeatHasCheckOrMem
 		case OpDeferPush:
 			mask |= FeatHasDefer

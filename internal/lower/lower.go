@@ -53,6 +53,7 @@ type Options struct {
 	DisableOpt                      bool // Honor per-package -gcflags=-N (AttrOptNone | AttrNoInline across LTO)
 	OptimizeSize                    bool // -Os/-Oz: outline non-loop write barriers and range WB guards
 	MinSize                         bool // -Oz: outline all write barriers and range WB guards
+	Sanitizer                       bool // -race/-asan/-msan: keep allocations on runtime entrypoints
 	DisableSingleThreadCCallElision bool // Force full m.cState isolation even when !UsesGoSpawn
 	SaturatingFloatToInt            bool // Use saturating float-to-int lowering (-gcflags=-d=converthash=qy)
 }

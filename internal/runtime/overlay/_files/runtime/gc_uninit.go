@@ -15,13 +15,13 @@ import "unsafe"
 //go:nowritebarrierrec
 func gcAllocNoScanUninit(size uintptr) unsafe.Pointer {
 	if size-1 < 512 {
-		tlab := (*[gcNumBins][2]unsafe.Pointer)(gTLS.mcache)
+		tlab := (*[2][gcNumBins]unsafe.Pointer)(gTLS.mcache)
 		if tlab != nil && !gcMProfDirect() {
 			cls := int(gcSmallClassTable[(size-1)>>3])
 			bin := (cls << 1) | 1
-			p := tlab[bin][0]
-			if uintptr(p) < (uintptr(tlab[bin][1]) &^ 1) {
-				gcSetTLABPtr(&tlab[bin][0], unsafe.Add(p, uintptr(gcClassSizeTab[cls])))
+			p := tlab[0][bin]
+			if uintptr(p) < (uintptr(tlab[1][bin]) &^ 1) {
+				gcSetTLABPtr(&tlab[0][bin], unsafe.Add(p, uintptr(gcClassSizeTab[cls])))
 				return p
 			}
 		}
@@ -38,14 +38,14 @@ func gcAllocNoScanUninit(size uintptr) unsafe.Pointer {
 //go:nowritebarrierrec
 func gcAllocNoScanRaw(size uintptr) (unsafe.Pointer, bool) {
 	if size-1 < 512 {
-		tlab := (*[gcNumBins][2]unsafe.Pointer)(gTLS.mcache)
+		tlab := (*[2][gcNumBins]unsafe.Pointer)(gTLS.mcache)
 		if tlab != nil && !gcMProfDirect() {
 			cls := int(gcSmallClassTable[(size-1)>>3])
 			bin := (cls << 1) | 1
-			p := tlab[bin][0]
-			endRaw := uintptr(tlab[bin][1])
+			p := tlab[0][bin]
+			endRaw := uintptr(tlab[1][bin])
 			if uintptr(p) < (endRaw &^ 1) {
-				gcSetTLABPtr(&tlab[bin][0], unsafe.Add(p, uintptr(gcClassSizeTab[cls])))
+				gcSetTLABPtr(&tlab[0][bin], unsafe.Add(p, uintptr(gcClassSizeTab[cls])))
 				return p, (endRaw & 1) != 0
 			}
 		}
