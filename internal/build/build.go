@@ -4369,6 +4369,7 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 		Wasm:       ctx.buildConf.Goarch == "wasm",
 	})
 	applySizeOptimizationAttributes(ret.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
+	applyXtensaTargetFeatures(ctx, ret.Module())
 	printCmds := ctx.shouldPrintCommands(verbose)
 	if ctx.mode != ModeGen {
 		if aPkg.AltPkg == nil || llruntime.HasAdditiveAltPkg(pkgPath) {
@@ -4509,6 +4510,7 @@ func printCompletedPackage(conf *Config, pkg *aPackage) {
 func exportObject(ctx *context, pkgPath string, exportFile string, pkg llssa.Package) (string, error) {
 	prepareWasmGCGlobals(pkg.Module(), pkg.Prog.GCRootsEnabled(), pkgPath+"/"+filepath.Base(exportFile), ctx.buildConf.goGlobalDCEEnabled())
 	applySizeOptimizationAttributes(pkg.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
+	applyXtensaTargetFeatures(ctx, pkg.Module())
 	applyWASIFeatures(ctx, pkg.Module())
 	applyEmscriptenEHFeature(ctx, pkg.Module())
 	if useInMemoryNativeCodegen(ctx) {
@@ -5443,6 +5445,25 @@ func applySizeOptimizationAttributes(mod gllvm.Module, level optlevel.Level, llv
 		if !minSize.IsNil() {
 			fn.AddFunctionAttr(minSize)
 		}
+	}
+}
+
+// applyXtensaTargetFeatures turns off the Xtensa Boolean Option for Go
+// functions. LLVM 23's Xtensa backend miscompiles code with two live i1
+// values: it writes the second one into the boolean register (wsr br) but
+// reads back the first one (the stale rsr result), e.g. the SLP-vectorized
+// byte-table checks in net/textproto reject every valid header byte. Keeping
+// i1 values in general registers is correct and only marginally larger.
+func applyXtensaTargetFeatures(ctx *context, mod gllvm.Module) {
+	if !strings.HasPrefix(ctx.crossCompile.LLVMTarget, "xtensa") {
+		return
+	}
+	attr := mod.Context().CreateStringAttribute("target-features", "-bool")
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
+		if fn.IsDeclaration() {
+			continue
+		}
+		fn.AddFunctionAttr(attr)
 	}
 }
 
