@@ -178,6 +178,7 @@ func winCloseHandle(h uintptr) int32
 func winGetCurrentThreadStackLimits(low, high *uintptr)
 
 //go:nosplit
+//go:norace
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
 		return 0
@@ -236,6 +237,7 @@ func osNanotime() int64 {
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func osSignalNanotime() int64 {
 	return osNanotime()
 }
@@ -281,7 +283,9 @@ func winTimeoutMs(ns int64) uint32 {
 	return uint32(ms)
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
@@ -329,7 +333,9 @@ func winFutexBucketFor(addr *uint32) *winFutexBucket {
 	return &winFutexBuckets[h&winFutexBucketMask]
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 	if addr == nil || timeoutNs == 0 {
 		return
@@ -406,6 +412,7 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 }
 
 //go:nosplit
+//go:norace
 func osThreadStackBounds(curFP uintptr) (uintptr, uintptr) {
 	if curFP == 0 {
 		return 0, 0

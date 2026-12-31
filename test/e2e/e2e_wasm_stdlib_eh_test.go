@@ -76,31 +76,6 @@ func main() {
 	writeTestFile(t, modDir, "go.mod", "module example.com/wasistdlib\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", stdlibSrc)
 
-	wasiOut := filepath.Join(modDir, "stdlib_wasi.wasm")
-	llgoBuild(t, buildOpts{
-		Dir:    modDir,
-		Output: wasiOut,
-		Opt:    "-O2",
-		Env:    []string{"GOOS=wasip1", "GOARCH=wasm"},
-	})
-	wasiBytes, err := os.ReadFile(wasiOut)
-	if err != nil || len(wasiBytes) < 8 || string(wasiBytes[:4]) != "\x00asm" {
-		t.Fatalf("invalid wasip1/wasm output %s (len=%d err=%v)", wasiOut, len(wasiBytes), err)
-	}
-
-	jsOut := filepath.Join(modDir, "stdlib_js.wasm")
-	llgoBuild(t, buildOpts{
-		Dir:    modDir,
-		Output: jsOut,
-		Opt:    "-O2",
-		Env:    []string{"GOOS=js", "GOARCH=wasm"},
-	})
-	jsBytes, err := os.ReadFile(jsOut)
-	if err != nil || len(jsBytes) < 8 || string(jsBytes[:4]) != "\x00asm" {
-		t.Fatalf("invalid js/wasm output %s (len=%d err=%v)", jsOut, len(jsBytes), err)
-	}
-
-	// Also verify standalone hash/maphash links without duplicate mapaccess1.
 	mhDir := t.TempDir()
 	writeTestFile(t, mhDir, "go.mod", "module example.com/wasimaphash\n\ngo 1.24\n")
 	writeTestFile(t, mhDir, "main.go", `package main
@@ -116,19 +91,8 @@ func main() {
 	println("WASI-MAPHASH-OK")
 }
 `)
-	mhOut := filepath.Join(mhDir, "maphash.wasm")
-	llgoBuild(t, buildOpts{
-		Dir:    mhDir,
-		Output: mhOut,
-		Opt:    "-O2",
-		Env:    []string{"GOOS=wasip1", "GOARCH=wasm"},
-	})
 
-	if wasmtime == "" {
-		t.Skip("wasmtime unavailable; wasip1/wasm and js/wasm link checks passed")
-	}
-
-	runWasm := func(wasmPath string) string {
+	runWasm := func(t *testing.T, wasmPath string) string {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -142,17 +106,63 @@ func main() {
 		return strings.TrimSpace(stdout.String() + "\n" + stderr.String())
 	}
 
-	got := runWasm(wasiOut)
-	want := `json={"name":"llgo-wasi","counts":[1,2,3],"meta":{"a":1,"b":2}} match=llgo-wasi b64=bGxnby13YXNp cloned_a=1 cloned_b=2 counts=[1 2 3] rand=5`
-	if !strings.Contains(got, want) {
-		t.Fatalf("wasmtime stdlib output = %q, want substring %q", got, want)
-	}
-	t.Logf("wasmtime stdlib PASS: %s", got)
+	t.Run("wasip1_stdlib", func(t *testing.T) {
+		t.Parallel()
+		wasiOut := filepath.Join(t.TempDir(), "stdlib_wasi.wasm")
+		llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: wasiOut,
+			Opt:    "-O2",
+			Env:    []string{"GOOS=wasip1", "GOARCH=wasm"},
+		})
+		wasiBytes, err := os.ReadFile(wasiOut)
+		if err != nil || len(wasiBytes) < 8 || string(wasiBytes[:4]) != "\x00asm" {
+			t.Fatalf("invalid wasip1/wasm output %s (len=%d err=%v)", wasiOut, len(wasiBytes), err)
+		}
+		if wasmtime == "" {
+			return
+		}
+		got := runWasm(t, wasiOut)
+		want := `json={"name":"llgo-wasi","counts":[1,2,3],"meta":{"a":1,"b":2}} match=llgo-wasi b64=bGxnby13YXNp cloned_a=1 cloned_b=2 counts=[1 2 3] rand=5`
+		if !strings.Contains(got, want) {
+			t.Fatalf("wasmtime stdlib output = %q, want substring %q", got, want)
+		}
+		t.Logf("wasmtime stdlib PASS: %s", got)
+	})
 
-	mhGot := runWasm(mhOut)
-	if !strings.Contains(mhGot, "WASI-MAPHASH-OK") {
-		t.Fatalf("wasmtime maphash output = %q, want WASI-MAPHASH-OK", mhGot)
-	}
+	t.Run("js_stdlib", func(t *testing.T) {
+		t.Parallel()
+		jsOut := filepath.Join(t.TempDir(), "stdlib_js.wasm")
+		llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: jsOut,
+			Opt:    "-O2",
+			Env:    []string{"GOOS=js", "GOARCH=wasm"},
+		})
+		jsBytes, err := os.ReadFile(jsOut)
+		if err != nil || len(jsBytes) < 8 || string(jsBytes[:4]) != "\x00asm" {
+			t.Fatalf("invalid js/wasm output %s (len=%d err=%v)", jsOut, len(jsBytes), err)
+		}
+	})
+
+	// Also verify standalone hash/maphash links without duplicate mapaccess1.
+	t.Run("wasip1_maphash", func(t *testing.T) {
+		t.Parallel()
+		mhOut := filepath.Join(t.TempDir(), "maphash.wasm")
+		llgoBuild(t, buildOpts{
+			Dir:    mhDir,
+			Output: mhOut,
+			Opt:    "-O2",
+			Env:    []string{"GOOS=wasip1", "GOARCH=wasm"},
+		})
+		if wasmtime == "" {
+			return
+		}
+		mhGot := runWasm(t, mhOut)
+		if !strings.Contains(mhGot, "WASI-MAPHASH-OK") {
+			t.Fatalf("wasmtime maphash output = %q, want WASI-MAPHASH-OK", mhGot)
+		}
+	})
 }
 
 // TestE2E_WasmPanicDeferRecover exercises full panic + defer + recover()
@@ -445,27 +455,6 @@ func main() {
 	writeTestFile(t, modDir, "go.mod", "module example.com/wasieh\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", ehSrc)
 
-	wasiOut := filepath.Join(modDir, "eh_wasi.wasm")
-	llgoBuild(t, buildOpts{
-		Dir:    modDir,
-		Output: wasiOut,
-		Opt:    "-O2",
-		Env:    []string{"GOOS=wasip1", "GOARCH=wasm"},
-	})
-
-	jsOut := filepath.Join(modDir, "eh_js.wasm")
-	llgoBuild(t, buildOpts{
-		Dir:    modDir,
-		Output: jsOut,
-		Opt:    "-O2",
-		Env:    []string{"GOOS=js", "GOARCH=wasm"},
-	})
-	jsBytes, err := os.ReadFile(jsOut)
-	if err != nil || len(jsBytes) < 8 || string(jsBytes[:4]) != "\x00asm" {
-		t.Fatalf("invalid js/wasm EH output %s (len=%d err=%v)", jsOut, len(jsBytes), err)
-	}
-
-	// Build unrecovered panic program to confirm non-zero exit + panic message.
 	uncaughtDir := t.TempDir()
 	writeTestFile(t, uncaughtDir, "go.mod", "module example.com/wasiuncaught\n\ngo 1.24\n")
 	writeTestFile(t, uncaughtDir, "main.go", `package main
@@ -477,48 +466,78 @@ func main() {
 	panic("uncaught-boom")
 }
 `)
-	uncaughtOut := filepath.Join(uncaughtDir, "uncaught.wasm")
-	llgoBuild(t, buildOpts{
-		Dir:    uncaughtDir,
-		Output: uncaughtOut,
-		Opt:    "-O2",
-		Env:    []string{"GOOS=wasip1", "GOARCH=wasm"},
+
+	t.Run("wasip1_eh", func(t *testing.T) {
+		t.Parallel()
+		wasiOut := filepath.Join(t.TempDir(), "eh_wasi.wasm")
+		llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: wasiOut,
+			Opt:    "-O2",
+			Env:    []string{"GOOS=wasip1", "GOARCH=wasm"},
+		})
+		if wasmtime == "" {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, wasmtime, wasiOut)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("wasmtime EH suite failed: %v\nstdout=%q\nstderr=%q", err, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "WASI-PANIC-RECOVER-ALL-PASS") {
+			t.Fatalf("unexpected EH output: stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
 	})
 
-	if wasmtime == "" {
-		t.Skip("wasmtime unavailable; wasip1/wasm and js/wasm EH builds passed")
-	}
+	t.Run("js_eh", func(t *testing.T) {
+		t.Parallel()
+		jsOut := filepath.Join(t.TempDir(), "eh_js.wasm")
+		llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: jsOut,
+			Opt:    "-O2",
+			Env:    []string{"GOOS=js", "GOARCH=wasm"},
+		})
+		jsBytes, err := os.ReadFile(jsOut)
+		if err != nil || len(jsBytes) < 8 || string(jsBytes[:4]) != "\x00asm" {
+			t.Fatalf("invalid js/wasm EH output %s (len=%d err=%v)", jsOut, len(jsBytes), err)
+		}
+	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, wasmtime, wasiOut)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("wasmtime EH suite failed: %v\nstdout=%q\nstderr=%q", err, stdout.String(), stderr.String())
-	}
-	if !strings.Contains(stdout.String(), "WASI-PANIC-RECOVER-ALL-PASS") {
-		t.Fatalf("unexpected EH output: stdout=%q stderr=%q", stdout.String(), stderr.String())
-	}
-
-	uctx, ucancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer ucancel()
-	ucmd := exec.CommandContext(uctx, wasmtime, uncaughtOut)
-	var uOut, uErr bytes.Buffer
-	ucmd.Stdout = &uOut
-	ucmd.Stderr = &uErr
-	uRunErr := ucmd.Run()
-	if uRunErr == nil {
-		t.Fatalf("uncaught panic unexpectedly exited 0: stdout=%q stderr=%q", uOut.String(), uErr.String())
-	}
-	var exitErr *exec.ExitError
-	if !errors.As(uRunErr, &exitErr) || exitErr.ExitCode() == 0 {
-		t.Fatalf("expected non-zero exit status for uncaught panic, got %v", uRunErr)
-	}
-	combined := uOut.String() + "\n" + uErr.String()
-	if !strings.Contains(combined, "defer-before-crash") || !strings.Contains(combined, "panic: uncaught-boom") {
-		t.Fatalf("uncaught panic output missing defer or message: %q", combined)
-	}
-	t.Logf("wasmtime EH PASS + uncaught exit=%d", exitErr.ExitCode())
+	t.Run("wasip1_uncaught", func(t *testing.T) {
+		t.Parallel()
+		uncaughtOut := filepath.Join(t.TempDir(), "uncaught.wasm")
+		llgoBuild(t, buildOpts{
+			Dir:    uncaughtDir,
+			Output: uncaughtOut,
+			Opt:    "-O2",
+			Env:    []string{"GOOS=wasip1", "GOARCH=wasm"},
+		})
+		if wasmtime == "" {
+			return
+		}
+		uctx, ucancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer ucancel()
+		ucmd := exec.CommandContext(uctx, wasmtime, uncaughtOut)
+		var uOut, uErr bytes.Buffer
+		ucmd.Stdout = &uOut
+		ucmd.Stderr = &uErr
+		uRunErr := ucmd.Run()
+		if uRunErr == nil {
+			t.Fatalf("uncaught panic unexpectedly exited 0: stdout=%q stderr=%q", uOut.String(), uErr.String())
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(uRunErr, &exitErr) || exitErr.ExitCode() == 0 {
+			t.Fatalf("expected non-zero exit status for uncaught panic, got %v", uRunErr)
+		}
+		combined := uOut.String() + "\n" + uErr.String()
+		if !strings.Contains(combined, "defer-before-crash") || !strings.Contains(combined, "panic: uncaught-boom") {
+			t.Fatalf("uncaught panic output missing defer or message: %q", combined)
+		}
+		t.Logf("wasmtime EH PASS + uncaught exit=%d", exitErr.ExitCode())
+	})
 }

@@ -161,6 +161,12 @@ func (p *ProgramFacts) EstimatedBytes() int64 {
 			n += 16 + int64(len(sym))
 		}
 	}
+	for k := range p.pkgSliceHash {
+		n += 64 + int64(len(k))
+	}
+	if len(p.detailRaw) > 0 && !p.detailDecoded {
+		return n + int64(len(p.detailRaw))*4
+	}
 	for k, ff := range p.funcs {
 		n += 96 + int64(len(k)) + int64(len(ff.escape.retSlotParamMasks))*8
 	}

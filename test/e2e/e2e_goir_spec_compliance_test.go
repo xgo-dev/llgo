@@ -213,6 +213,7 @@ func main() {
 `)
 
 	t.Run("caller_go127", func(t *testing.T) {
+		t.Parallel()
 		want := strings.Join([]string{
 			"mod121.range: [3 3 3]",
 			"mod121.for: [3 3 3]",
@@ -249,6 +250,7 @@ func main() {
 	})
 
 	t.Run("caller_go121_file_override_go122", func(t *testing.T) {
+		t.Parallel()
 		want := "mod121.range: [3 3 3]\nmod121.ov122: [1 2 3]"
 		goCmd := exec.Command("go", "run", ".")
 		goCmd.Dir = app121OverrideDir
@@ -276,6 +278,7 @@ func main() {
 	})
 
 	t.Run("caller_go121_imports_go122", func(t *testing.T) {
+		t.Parallel()
 		want := "mod122.range: [1 2 3]\nmod122.for: [0 1 2]\nmod122.ov121: [3 3 3]"
 		for _, opt := range []string{"-O0", "-O2"} {
 			bin, _ := llgoBuild(t, buildOpts{
@@ -292,6 +295,7 @@ func main() {
 	})
 
 	t.Run("dep_go117_with_go118_generics_and_untagged_var", func(t *testing.T) {
+		t.Parallel()
 		dep117Dir := filepath.Join(root, "dep117")
 		app117Dir := filepath.Join(root, "app117")
 

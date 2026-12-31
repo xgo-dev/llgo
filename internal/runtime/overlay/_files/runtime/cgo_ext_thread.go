@@ -221,6 +221,7 @@ func gcExtEnableMultiM() {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtAttachForeignM() *mState {
 	if gTLS.m != nil {
 		return gTLS.m
@@ -594,6 +595,7 @@ func gcExtDrainMCaches(mp *mState) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtExtThreadDestructor(raw unsafe.Pointer) {
 	if raw == nil {
 		return

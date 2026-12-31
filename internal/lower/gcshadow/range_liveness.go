@@ -531,6 +531,13 @@ func analyzeStackRangeLiveness(
 				}
 				continue
 			}
+			if kas := in.RootInput.KeepAlives[v.ID]; len(kas) > 0 {
+				for _, ka := range kas {
+					if int(ka) < nVals && valSlots[ka] != nil {
+						bitsOR(cur, valSlots[ka])
+					}
+				}
+			}
 			if recordSP && in.RootInput.Safepoints[v.ID] {
 				cp := make([]uint64, words)
 				copy(cp, cur)

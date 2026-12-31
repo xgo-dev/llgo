@@ -189,6 +189,7 @@ var symTable = map[string]SymAttr{
 	"runtime.rtSynctestChanBlock":             AttrNonSuspendingIndirect,
 	"runtime.rtSynctestSelectBlock":           AttrNonSuspendingIndirect,
 	"runtime.rtSynctestWakeAndReady":          AttrNonSuspendingIndirect,
+	"runtime.rtSynctestWakeOnly":              AttrNonSuspendingIndirect,
 	"runtime.rtSynctestSemaRelease":           AttrNonSuspendingIndirect,
 	"runtime.rtSynctestNotifyOne":             AttrNonSuspendingIndirect,
 	"runtime.rtSynctestNotifyAll":             AttrNonSuspendingIndirect,

@@ -3,6 +3,7 @@
 package runtime
 
 //go:nosplit
+//go:norace
 func rtFaultArm64TrampolineCodePtr() uintptr { return 0 }
 
 //go:nosplit

@@ -83,3 +83,73 @@ func TestLLVMTSanInstrumentsAllFuncsWithoutSymbolNameSpoofing(t *testing.T) {
 		}
 	}
 }
+
+func TestLLVMTSanAttrNoRaceOmitsSanitizeThread(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgu := lir.NewCGU("norace.mod", 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i32T := cgu.AddType(lir.PhysI32, 4, 4)
+
+	addLoadFunc := func(sym string, attr lir.FuncAttr) {
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:  sym,
+			Attr: attr,
+			Sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params:   []lir.ParamSpec{{TypeID: ptrT}},
+				Results:  []lir.TypeID{i32T},
+			},
+		})
+		b0 := fn.AddBlock()
+		p := fn.AddValue(b0, lir.OpParam, ptrT, 0, "")
+		ld := fn.AddValue(b0, lir.OpLoad, i32T, 4, "", p)
+		fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{ld}, nil)
+	}
+
+	addLoadFunc("example.com/pkg.instrumented", 0)
+	addLoadFunc("example.com/pkg.uninstrumented", lir.AttrNoRace)
+
+	ir, err := EmitIR(cgu, backend.Options{Target: spec, EmitIR: true, Race: true})
+	if err != nil {
+		t.Fatalf("EmitIR: %v", err)
+	}
+
+	// Collect attribute groups by ID.
+	attrGroups := make(map[string]string)
+	for _, line := range strings.Split(ir, "\n") {
+		if strings.HasPrefix(line, "attributes #") {
+			parts := strings.SplitN(line, "=", 2)
+			if len(parts) == 2 {
+				id := strings.TrimSpace(strings.TrimPrefix(parts[0], "attributes "))
+				attrGroups[id] = strings.TrimSpace(parts[1])
+			}
+		}
+	}
+
+	funcAttrGroup := func(sym string) string {
+		marker := `@"` + sym + `"(ptr %p0)`
+		for _, line := range strings.Split(ir, "\n") {
+			if strings.HasPrefix(line, "define ") && strings.Contains(line, marker) {
+				if idx := strings.Index(line, " #"); idx >= 0 {
+					rest := line[idx+1:]
+					if sp := strings.IndexByte(rest, ' '); sp > 0 {
+						return attrGroups[rest[:sp]]
+					}
+				}
+				return ""
+			}
+		}
+		t.Fatalf("missing define for %s in IR:\n%s", sym, ir)
+		return ""
+	}
+
+	if got := funcAttrGroup("example.com/pkg.instrumented"); !strings.Contains(got, "sanitize_thread") || strings.Contains(got, "disable_sanitizer_instrumentation") {
+		t.Fatalf("instrumented func missing sanitize_thread or unexpectedly disabled: attrs=%q\n%s", got, ir)
+	}
+	if got := funcAttrGroup("example.com/pkg.uninstrumented"); strings.Contains(got, "sanitize_thread") || !strings.Contains(got, "disable_sanitizer_instrumentation") {
+		t.Fatalf("AttrNoRace func must omit sanitize_thread and set disable_sanitizer_instrumentation: attrs=%q\n%s", got, ir)
+	}
+}

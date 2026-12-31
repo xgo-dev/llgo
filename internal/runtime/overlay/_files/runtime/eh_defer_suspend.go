@@ -26,8 +26,9 @@ func ehAttachDStackPopIf(susp, frame unsafe.Pointer) bool {
 		return false
 	}
 	pc := (*coroFrameHeader)(susp).resume
-	if (rtPanicDeferResumePC != 0 && pc == rtPanicDeferResumePC) ||
-		(rtGoexitDeferResumePC != 0 && pc == rtGoexitDeferResumePC) {
+	pPC := rtLoadPC(&rtPanicDeferResumePC)
+	gPC := rtLoadPC(&rtGoexitDeferResumePC)
+	if (pPC != 0 && pc == pPC) || (gPC != 0 && pc == gPC) {
 		(*panicDeferWrapFrame)(susp).dstackPop = (*dstackFrame)(frame)
 		return true
 	}
@@ -71,10 +72,10 @@ func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 func ehWrapSuspendedGoexitDefer(e *llgoUnwindException) {
 	wrap := (*panicDeferWrapFrame)(coroAllocFrame(unsafe.Sizeof(panicDeferWrapFrame{})))
 	wrap.hdr.child = gTLS.suspFrame
-	pc := rtGoexitDeferResumePC
+	pc := rtLoadPC(&rtGoexitDeferResumePC)
 	if pc == 0 {
 		pc = rtResumeCodePtr(goexitDeferResume)
-		rtGoexitDeferResumePC = pc
+		rtStorePC(&rtGoexitDeferResumePC, pc)
 	}
 	wrap.hdr.resume = pc
 	wrap.hdr.state = 1
@@ -92,10 +93,10 @@ func ehWrapSuspendedGoexitDefer(e *llgoUnwindException) {
 func ehWrapSuspendedPanicDefer(e *llgoUnwindException, fromDeferChain uint16) {
 	wrap := (*panicDeferWrapFrame)(coroAllocFrame(unsafe.Sizeof(panicDeferWrapFrame{})))
 	wrap.hdr.child = gTLS.suspFrame
-	pc := rtPanicDeferResumePC
+	pc := rtLoadPC(&rtPanicDeferResumePC)
 	if pc == 0 {
 		pc = rtResumeCodePtr(panicDeferResume)
-		rtPanicDeferResumePC = pc
+		rtStorePC(&rtPanicDeferResumePC, pc)
 	}
 	wrap.hdr.resume = pc
 	wrap.hdr.state = 1
@@ -111,7 +112,7 @@ func ehWrapSuspendedPanicDefer(e *llgoUnwindException, fromDeferChain uint16) {
 //go:nosplit
 //go:nowritebarrierrec
 func ehClearDeferChainWrapHost(frame unsafe.Pointer) {
-	if frame != nil && rtPanicDeferResumePC != 0 && (*coroFrameHeader)(frame).resume == rtPanicDeferResumePC {
+	if pPC := rtLoadPC(&rtPanicDeferResumePC); frame != nil && pPC != 0 && (*coroFrameHeader)(frame).resume == pPC {
 		(*panicDeferWrapFrame)(frame).fromDeferChain = 0
 	}
 }
@@ -122,8 +123,9 @@ func ehClearDeferChainWrapHost(frame unsafe.Pointer) {
 //go:nosplit
 //go:nowritebarrierrec
 func ehFreePanicDeferWrapIf(frame unsafe.Pointer, resumePC uintptr) {
-	if frame != nil && ((rtPanicDeferResumePC != 0 && resumePC == rtPanicDeferResumePC) ||
-		(rtGoexitDeferResumePC != 0 && resumePC == rtGoexitDeferResumePC)) {
+	pPC := rtLoadPC(&rtPanicDeferResumePC)
+	gPC := rtLoadPC(&rtGoexitDeferResumePC)
+	if frame != nil && ((pPC != 0 && resumePC == pPC) || (gPC != 0 && resumePC == gPC)) {
 		w := (*panicDeferWrapFrame)(frame)
 		if w.ex != nil {
 			ehUnlinkInFlight(w.ex)

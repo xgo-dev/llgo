@@ -318,7 +318,7 @@ func (d *Driver) getOrBuildLibraryInit(
 	if ref, hit, gerr := diskCache.Get(key); gerr == nil && hit {
 		return ref, nil
 	}
-	return d.objFlight.Do(key, func() (ArtifactRef, error) {
+	return d.doObjFlight(diskCache, key, func() (ArtifactRef, error) {
 		if ref, hit, gerr := diskCache.Get(key); gerr == nil && hit {
 			return ref, nil
 		}

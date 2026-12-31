@@ -220,7 +220,7 @@ func rtPollServerInit() {
 	}
 	rtPollInitLock.lock()
 	if rtAtomicLoad32(&rtPollInited) == 0 {
-		rtLeafPollWaitResumePC = rtResumeCodePtr(leafPollWaitResume)
+		rtStorePC(&rtLeafPollWaitResumePC, rtResumeCodePtr(leafPollWaitResume))
 		netpollInit()
 		rtAtomicStore32(&rtPollInited, 1)
 	}
@@ -550,9 +550,10 @@ func rtPollWait(ctx uintptr, mode int) int {
 			}
 			netpollArm(pd, mode)
 			rtPollWakeIfNoOwner(t, mp)
-			pc := rtLeafPollWaitResumePC
+			pc := rtLoadPC(&rtLeafPollWaitResumePC)
 			if pc == 0 {
 				pc = rtResumeCodePtr(leafPollWaitResume)
+				rtStorePC(&rtLeafPollWaitResumePC, pc)
 			}
 			rtPublishLeafFrame(frame, pc)
 			if mode == 'w' {

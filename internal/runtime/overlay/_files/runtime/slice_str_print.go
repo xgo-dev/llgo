@@ -251,14 +251,40 @@ func growsliceImpl(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize u
 			newCap = int(rounded)
 		}
 	}
-	newPtr := gcAllocObject(totalBytes, noscan)
-	if oldPtr != nil && oldLen > 0 {
-		memmove(newPtr, oldPtr, elemSize*uintptr(oldLen))
+	var newPtr unsafe.Pointer
+	if noscan && oldPtr != nil && oldLen > 0 && totalBytes > 512 {
+		var dirty bool
+		newPtr, dirty = gcAllocNoScanRaw(totalBytes)
+		oldBytes := elemSize * uintptr(oldLen)
+		memmove(newPtr, oldPtr, oldBytes)
+		if dirty && totalBytes > oldBytes {
+			memclrNoHeapPointers(unsafe.Add(newPtr, oldBytes), totalBytes-oldBytes)
+		}
+	} else {
+		newPtr = gcAllocObject(totalBytes, noscan)
+		if oldPtr != nil && oldLen > 0 {
+			memmove(newPtr, oldPtr, elemSize*uintptr(oldLen))
+		}
 	}
 	if outCap != nil {
 		*outCap = newCap
 	}
 	return newPtr
+}
+
+func makeByteNoZero(n int) []byte {
+	if n < 0 || uintptr(n) > rtMaxAlloc {
+		rtRuntimeErrorPanic("makeslice: len out of range")
+	}
+	if n == 0 {
+		return nil
+	}
+	c := uintptr(n)
+	if c <= gcMaxSmallSize {
+		c = gcClassSize(gcSizeToClass(c))
+	}
+	p := gcAllocNoScanUninit(c)
+	return unsafe.Slice((*byte)(p), int(c))[:n]
 }
 
 func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int) unsafe.Pointer {
@@ -295,12 +321,20 @@ func concatstrings(aPtr unsafe.Pointer, aLen int, bPtr unsafe.Pointer, bLen int)
 	if na+nb == 0 {
 		return unsafe.Pointer(&gcZeroBase)
 	}
-	dst := gcAllocObject(na+nb, true)
-	if na > 0 && aPtr != nil {
-		memmove(dst, aPtr, na)
+	dst := gcAllocNoScanUninit(na + nb)
+	if na > 0 {
+		if aPtr != nil {
+			memmove(dst, aPtr, na)
+		} else {
+			memclrNoHeapPointers(dst, na)
+		}
 	}
-	if nb > 0 && bPtr != nil {
-		memmove(unsafe.Add(dst, na), bPtr, nb)
+	if nb > 0 {
+		if bPtr != nil {
+			memmove(unsafe.Add(dst, na), bPtr, nb)
+		} else {
+			memclrNoHeapPointers(unsafe.Add(dst, na), nb)
+		}
 	}
 	return dst
 }
@@ -313,9 +347,11 @@ func stringtoslicebyte(sPtr unsafe.Pointer, sLen int) unsafe.Pointer {
 	if n == 0 {
 		return unsafe.Pointer(&gcZeroBase)
 	}
-	dst := gcAllocObject(n, true)
+	dst := gcAllocNoScanUninit(n)
 	if sPtr != nil {
 		memmove(dst, sPtr, n)
+	} else {
+		memclrNoHeapPointers(dst, n)
 	}
 	return dst
 }
@@ -328,9 +364,11 @@ func slicebytetostring(bPtr unsafe.Pointer, bLen int) unsafe.Pointer {
 	if n == 0 {
 		return unsafe.Pointer(&gcZeroBase)
 	}
-	dst := gcAllocObject(n, true)
+	dst := gcAllocNoScanUninit(n)
 	if bPtr != nil {
 		memmove(dst, bPtr, n)
+	} else {
+		memclrNoHeapPointers(dst, n)
 	}
 	return dst
 }
@@ -384,7 +422,7 @@ func stringtoslicerune(sPtr unsafe.Pointer, sLen int, outLen *int) unsafe.Pointe
 	if uintptr(n) > (^uintptr(0))/4 {
 		rtRuntimeErrorPanic("stringtoslicerune: len out of range")
 	}
-	dst := gcAllocNoScan(uintptr(n) * 4)
+	dst := gcAllocNoScanUninit(uintptr(n) * 4)
 	idx := 0
 	for pos := 0; pos < sLen; {
 		var next int
@@ -426,7 +464,7 @@ func slicerunetostring(rPtr unsafe.Pointer, rLen int, outLen *int) unsafe.Pointe
 	if outLen != nil {
 		*outLen = int(total)
 	}
-	dst := gcAllocNoScan(total + 1)
+	dst := gcAllocNoScanUninit(total + 1)
 	off := uintptr(0)
 	for i := 0; i < rLen; i++ {
 		r := *(*rune)(unsafe.Add(rPtr, uintptr(i)*4))

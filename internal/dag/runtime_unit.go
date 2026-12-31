@@ -34,8 +34,8 @@ import (
 const runtimeUnitRevision = "llgo-purego-runtime-unit-v12"
 
 type cachedOverlay struct {
-	files  map[string][]byte
-	digest [32]byte
+	files map[string][]byte
+	index *overlayIndex
 }
 
 func cguDefinesExternalFunc(cgu *lir.CGU, sym string) bool {
@@ -139,6 +139,7 @@ func (d *Driver) buildRuntimeUnitCGU(
 	if err := opt.RunOn(work, facts, opt.Options{
 		Target:        spec,
 		DisableInline: rtGC.DisableInline || rtGC.DisableOpt,
+		Race:          cfg.Race,
 	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 4 opt pure-Go runtime: %w", err)
 	}
@@ -344,7 +345,7 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 				if err := tCtx.Err(); err != nil {
 					return err
 				}
-				ref, err := d.objFlight.Do(sk, func() (ArtifactRef, error) {
+				ref, err := d.doObjFlight(diskCache, sk, func() (ArtifactRef, error) {
 					if ref, hit := getCachedObjectRef(diskCache, sk, needPCLN); hit {
 						return ref, nil
 					}
@@ -477,29 +478,32 @@ func (d *Driver) effectiveOverlayMapWithRuntime(spec *target.Spec, goTC *toolcha
 	return d.effectiveOverlayMapWithMemProfile(spec, goTC, gcProf, sched, sanitizer, buildTags, false, user)
 }
 
-func (d *Driver) effectiveOverlayMapWithMemProfile(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool, user map[string][]byte) (map[string][]byte, [32]byte, error) {
+func (d *Driver) effectiveOverlayWithIndex(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool, user map[string][]byte) (map[string][]byte, *overlayIndex, error) {
 	var base cachedOverlay
 	if goTC != nil && goTC.GOROOT != "" && spec != nil {
 		var err error
 		base, err = d.cachedRuntimeOverlayWithMemProfile(spec, goTC, gcProf, sched, sanitizer, buildTags, disableMemProfile)
 		if err != nil {
-			return nil, [32]byte{}, fmt.Errorf("dag: build runtime overlay map: %w", err)
+			return nil, nil, fmt.Errorf("dag: build runtime overlay map: %w", err)
 		}
 	}
 	if len(base.files) == 0 {
-		return user, computeOverlayDigest(user), nil
+		idx := newOverlayIndex(user)
+		return user, idx, nil
 	}
 	if len(user) == 0 {
-		return base.files, base.digest, nil
+		return base.files, base.index, nil
 	}
-	out := make(map[string][]byte, len(base.files)+len(user))
-	for k, v := range base.files {
-		out[k] = v
+	idx := mergeOverlayIndex(base.index, user)
+	return idx.files, idx, nil
+}
+
+func (d *Driver) effectiveOverlayMapWithMemProfile(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool, user map[string][]byte) (map[string][]byte, [32]byte, error) {
+	files, idx, err := d.effectiveOverlayWithIndex(spec, goTC, gcProf, sched, sanitizer, buildTags, disableMemProfile, user)
+	if err != nil {
+		return nil, [32]byte{}, err
 	}
-	for k, v := range user {
-		out[k] = v
-	}
-	return out, computeOverlayDigest(out), nil
+	return files, idx.Digest(), nil
 }
 
 func (d *Driver) cachedRuntimeOverlay(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string) (cachedOverlay, error) {
@@ -521,9 +525,10 @@ func (d *Driver) cachedRuntimeOverlayWithMemProfile(spec *target.Spec, goTC *too
 	if err != nil {
 		return cachedOverlay{}, err
 	}
+	idx := newOverlayIndex(built)
 	entry := cachedOverlay{
-		files:  built,
-		digest: computeOverlayDigest(built),
+		files: built,
+		index: idx,
 	}
 	d.overlayMu.Lock()
 	d.overlayMaps[key] = entry
@@ -578,7 +583,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	if userOverlayTouchesDir(cfg.Overlay, rtOverlayDir, origRTNode.Dir) {
 		return nil
 	}
-	prunedOverlay, prunedDigest, err := d.effectiveOverlayMapWithMemProfile(
+	prunedOverlay, prunedIndex, err := d.effectiveOverlayWithIndex(
 		spec, prep.goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, true, cfg.Overlay,
 	)
 	if err != nil {
@@ -588,8 +593,8 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	seen := make(map[string]bool, len(origRTNode.GoFiles)+2)
 	goFiles := make([]string, 0, len(origRTNode.GoFiles))
 	for _, gf := range origRTNode.GoFiles {
-		if data, inOrig := lookupOverlay(gf, nil, prep.effectiveOverlay); inOrig && data != nil {
-			if next, inPruned := lookupOverlay(gf, nil, prunedOverlay); !inPruned || next == nil {
+		if data, inOrig := prep.overlayIndex.lookup(gf, nil); inOrig && data != nil {
+			if next, inPruned := prunedIndex.lookup(gf, nil); !inPruned || next == nil {
 				continue
 			}
 		}
@@ -614,7 +619,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	rtNode := *origRTNode
 	rtNode.GoFiles = goFiles
 
-	srcDigest, err := d.computeNodeSourceDigest(&rtNode, "runtime", spec, prep.goTC, effectiveTags, prunedOverlay)
+	srcDigest, srcBytes, err := d.computeNodeSourceDigestWithIndex(&rtNode, "runtime", spec, prep.goTC, effectiveTags, prunedIndex)
 	if err != nil {
 		return fmt.Errorf("dag: digest pruned runtime: %w", err)
 	}
@@ -627,25 +632,31 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	}
 	prunedL2Key := computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, rtNode.PkgPath, rtNode.Dir)
 
+	useMemCache := d.usesDriverMemCache(cfg, diskCache)
 	var prunedL2 *l2Entry
-	if cached, ok := d.l2Cache.Get(prunedL2Key); ok && !cfg.ForceRebuild {
+	if cached, ok := d.l2Cache.Get(prunedL2Key); ok && useMemCache {
 		prunedL2 = cached
 	} else if diskL2, ok := loadDiskL2Index(diskCache, prunedL2Key); ok {
 		prunedL2 = newL2EntryFromDisk("runtime", srcDigest, prunedL2Key, diskL2)
-		d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
+		if prunedL2.srcBytes <= 0 {
+			prunedL2.srcBytes = srcBytes
+		}
+		if useMemCache {
+			d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
+		}
 	} else {
 		var releaseCPU func()
 		if pool := buildWorkerPoolFrom(ctx); pool != nil && pool.cpuSem != nil {
 			var aerr error
-			releaseCPU, aerr = pool.cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFront, 0, estimateSourceWorkBytes(&rtNode, prunedOverlay)))
+			releaseCPU, aerr = pool.cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFront, 0, max(srcBytes*8, 16<<10)))
 			if aerr != nil {
 				return aerr
 			}
 		}
 		lane := trace.acquireLane()
 		_, builtL2, _, _, cerr := d.compileStage12Package(
-			ctx, cfg, spec, prep.goTC, diskCache, prep.diskWriter, prunedOverlay, prunedDigest,
-			&rtNode, "runtime", srcDigest, prunedL2Key, prep.depExportsFor("runtime"), nil, trace, lane,
+			ctx, cfg, spec, prep.goTC, diskCache, prep.diskWriter, prunedOverlay, prunedIndex,
+			&rtNode, "runtime", srcDigest, prunedL2Key, srcBytes, prep.depExportLookupFor("runtime"), nil, trace, lane,
 		)
 		trace.releaseLane(lane)
 		if releaseCPU != nil {
@@ -655,13 +666,15 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 			return cerr
 		}
 		pkg := builtL2.pkg
-		d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		if useMemCache {
+			d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		}
 		enqueueSaveDiskL1L2(prep.diskWriter, diskCache, [32]byte{}, prunedL2Key, nil, builtL2, pkg)
 		prunedL2 = builtL2
 	}
 
 	prep.effectiveOverlay = prunedOverlay
-	prep.overlayDigest = prunedDigest
+	prep.overlayIndex = prunedIndex
 	prep.nodeByPkg["runtime"] = &rtNode
 	prep.l2ByPkg["runtime"] = prunedL2
 	return nil

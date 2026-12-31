@@ -1,7 +1,6 @@
 package dag
 
 import (
-	"encoding/json"
 	"slices"
 	"sync"
 
@@ -88,6 +87,7 @@ func snapshotDiskL2Index(e *l2Entry) diskL2Index {
 	return diskL2Index{
 		Version:       diskFrontendCacheVersion,
 		SummaryDigest: e.summaryDigest,
+		SrcBytes:      e.srcBytes,
 		HasPkgInit:    e.hasPkgInit,
 		DefinesMain:   e.definesMain,
 		HasGCRoots:    e.hasGCRoots,
@@ -99,17 +99,6 @@ func snapshotDiskL2Index(e *l2Entry) diskL2Index {
 		AsmGoAsmH:     asmGoAsmH,
 		AsmSymAliases: asmSymAliases,
 	}
-}
-
-func saveDiskL2IndexRecord(dc *DiskCache, l2Key [32]byte, rec diskL2Index) {
-	if dc == nil {
-		return
-	}
-	raw, err := json.Marshal(rec)
-	if err != nil {
-		return
-	}
-	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-l2idx-v2", l2Key), raw)
 }
 
 func enqueueSaveDiskL1L2(w *asyncDiskWriter, dc *DiskCache, l1Key, l2Key [32]byte, l1 *l1Entry, l2 *l2Entry, pkg *goir.Package) {

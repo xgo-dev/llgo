@@ -155,6 +155,7 @@ func darwinPthreadGetStackAddr(thread uintptr) uintptr
 func darwinPthreadGetStackSize(thread uintptr) uintptr
 
 //go:nosplit
+//go:norace
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
 		return 0
@@ -200,8 +201,18 @@ func osNanotime() int64 {
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func osSignalNanotime() int64 {
-	return osNanotime()
+	ep := darwinErrnoPtr()
+	var saved int32
+	if ep != nil {
+		saved = *ep
+	}
+	ns := int64(darwinClockGettimeNsec(darwinClockUptimeRaw))
+	if ep != nil {
+		*ep = saved
+	}
+	return ns
 }
 
 //go:nosplit
@@ -223,7 +234,9 @@ func osGetRandom(dst *byte, n uintptr) {
 	}
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
@@ -246,6 +259,7 @@ func osYield() {
 }
 
 //go:nosplit
+//go:norace
 func osExit(code int32) { darwinExit(code) }
 
 //go:nosplit
@@ -272,7 +286,9 @@ func osNumCPU() int {
 	return 1
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 	if addr == nil || timeoutNs == 0 {
 		return

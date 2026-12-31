@@ -120,6 +120,7 @@ var intrinsicTable = map[string]IntrinsicKind{
 	"runtime.rtAtomicXadd64":          IntrinsicNativeAtomic,
 	"runtime.rtAtomicXchg64":          IntrinsicNativeAtomic,
 	"runtime.rtAtomicLoadPtr":         IntrinsicNativeAtomic,
+	"runtime.rtAtomicLoadRelaxedPtr":  IntrinsicNativeAtomic,
 	"runtime.rtAtomicStorePtr":        IntrinsicNativeAtomic,
 	"runtime.rtAtomicStoreRelaxedPtr": IntrinsicNativeAtomic,
 	"runtime.rtAtomicCasPtr":          IntrinsicNativeAtomic,

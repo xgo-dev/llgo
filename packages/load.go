@@ -46,12 +46,14 @@ func (c *Config) LoadGraph(patterns ...string) (*Graph, error) {
 	}
 
 	loader := &graphLoader{
-		cfg:     c,
-		ws:      ws,
-		bc:      bc,
-		nodes:   make(map[string]*GraphNode),
-		pending: make(map[string]*resolvedPkg),
+		cfg:      c,
+		ws:       ws,
+		bc:       bc,
+		stdCache: openStdScanCache(c.CacheDir, goTC, bc),
+		nodes:    make(map[string]*GraphNode),
+		pending:  make(map[string]*resolvedPkg),
 	}
+	defer loader.stdCache.flushDisk()
 
 	var roots []*GraphNode
 	seenRoot := make(map[string]bool)
@@ -185,12 +187,29 @@ func cloneGraphNode(n *GraphNode) GraphNode {
 }
 
 type graphLoader struct {
-	cfg     *Config
-	ws      *workspace
-	bc      *buildContext
-	nodes   map[string]*GraphNode
-	pending map[string]*resolvedPkg
-	queue   []*resolvedPkg
+	cfg      *Config
+	ws       *workspace
+	bc       *buildContext
+	stdCache *stdScanCache
+	nodes    map[string]*GraphNode
+	pending  map[string]*resolvedPkg
+	queue    []*resolvedPkg
+}
+
+func (l *graphLoader) scanDepDir(rp *resolvedPkg) (*scannedDir, error) {
+	if rp.isStd && l.stdCache != nil {
+		if sd, hit := l.stdCache.lookup(rp.dir, l.bc); hit {
+			return sd, nil
+		}
+	}
+	sd, err := l.bc.scanDir(rp.dir, false)
+	if err != nil {
+		return nil, err
+	}
+	if rp.isStd && l.stdCache != nil {
+		l.stdCache.store(rp.dir, l.bc, sd)
+	}
+	return sd, nil
 }
 
 func trimRecursivePattern(pat string) (string, bool) {
@@ -515,7 +534,7 @@ func (l *graphLoader) drainDeps() error {
 		results := make([]scanResult, len(wave))
 		if len(wave) == 1 || workers == 1 {
 			for i, rp := range wave {
-				sd, err := l.bc.scanDir(rp.dir, false)
+				sd, err := l.scanDepDir(rp)
 				results[i] = scanResult{rp: rp, sd: sd, err: err}
 			}
 		} else {
@@ -535,7 +554,7 @@ func (l *graphLoader) drainDeps() error {
 					defer wg.Done()
 					for idx := range jobs {
 						rp := wave[idx]
-						sd, err := l.bc.scanDir(rp.dir, false)
+						sd, err := l.scanDepDir(rp)
 						results[idx] = scanResult{rp: rp, sd: sd, err: err}
 					}
 				}()

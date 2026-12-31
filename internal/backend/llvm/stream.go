@@ -279,6 +279,21 @@ func (b *Backend) compileCGUWithClangStream(
 
 	if opts.EmitObject {
 		outPath := filepath.Join(tmpDir, "out.o")
+		if b.canUseDirectLLC(cgu, rt, opts) {
+			if llcArgs, ok := b.lookupLLCArgs(baseArgs, rt, opts, outPath); ok {
+				startErr, runErr := b.runCommandStream(b.llcPath, llcArgs, emitFn)
+				if runErr == nil {
+					obj, err = os.ReadFile(outPath)
+					if err != nil {
+						return nil, nil, fmt.Errorf("llvm: read compiled object: %w", err)
+					}
+					return obj, nil, nil
+				}
+				if startErr == nil || !errors.Is(startErr, os.ErrNotExist) {
+					return nil, nil, runErr
+				}
+			}
+		}
 		if err := b.compileArtifactStream(baseArgs, false, false, outPath, allowCC1, emitFn); err != nil {
 			return nil, nil, err
 		}

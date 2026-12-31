@@ -149,10 +149,14 @@ func rtRecycleExitedWorkerM(mp *mState) {
 	if mp == nil || mp.id <= 0 || !mp.registered {
 		return
 	}
-	gcWorkerMLock.lock()
+	lockM := gTLS.m
+	if lockM == mp {
+		lockM = nil
+	}
+	gcWorkerMLock.lockWithM(lockM)
 	mp.pWaitNext = gcWorkerMExitedHead
 	gcWorkerMExitedHead = uintptr(unsafe.Pointer(mp))
-	gcWorkerMLock.unlock()
+	gcWorkerMLock.unlockWithM(lockM)
 }
 
 // rtPopRecycledWorkerM pops and resets a previously exited worker mState
@@ -173,7 +177,6 @@ func rtPopRecycledWorkerM() *mState {
 	mp.pWaitPrev = 0
 	gcWorkerMLock.unlock()
 
-	mp.isMain = false
 	mp.spinning = false
 	mp.activeLoop = false
 	mp.inWorkerLoop = false
@@ -187,15 +190,11 @@ func rtPopRecycledWorkerM() *mState {
 	rtAtomicStoreRelaxed32(&mp.parkFutex, 0)
 	mp.schedPollTicks = 0
 	rtAtomicStoreRelaxed32(&mp.syscallTick, 0)
-	mp.sysmonSyscallTick = 0
 	rtAtomicStoreSeq32(&mp.retakePending, 0)
 	rtAtomicStoreSeq32(&mp.inSyscallDetached, 0)
-	mp.sysmonInCSince = 0
 	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, 0)
 	rtAtomicStoreSeq32(&mp.preemptState, rtPreemptStateClear)
 	rtAtomicStoreRelaxed32(&mp.preemptInStepG, 0)
-	mp.preemptLastSeq = 0
-	mp.preemptSinceNs = 0
 	mp.goidCache = 0
 	mp.goidCacheEnd = 0
 	mp.stackLo = 0
@@ -214,14 +213,14 @@ func rtPopRecycledWorkerM() *mState {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtExitWorkerMPrepare(mp *mState) {
 	if mp == nil || mp.isMain || mp.id <= 0 {
 		return
 	}
 	rtStopSpinning(mp, false)
 	rtPreemptClearM(mp)
-	mp.preemptInStepG = 0
-	mp.preemptSinceNs = 0
+	rtAtomicStoreRelaxed32(&mp.preemptInStepG, 0)
 	mp.lockedThread = 0
 	// Keep mp.exitAfterG == 1 through rtExitWorkerMFinish so any rtWakeP
 	// spawn delegates to the clean sysmon template thread rather than cloning
@@ -253,6 +252,7 @@ func rtExitWorkerMPrepare(mp *mState) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtExitWorkerMFinish(mp *mState) {
 	if mp == nil || mp.isMain || mp.id <= 0 {
 		return

@@ -290,8 +290,15 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		nRealUnits = len(units)
 	}
 
-	// Small/medium-package bypass.
-	if len(soloUnits) == 0 && (nRealUnits < opts.MinFuncsToShard || totalCodeWeight <= opts.TargetShardWeight) {
+	// Small/medium-package bypass. Heavy default-option packages (e.g.
+	// crypto/x509) whose combined codegen weight is well above
+	// TargetShardWeight still shard across buckets even with fewer than
+	// DefaultMinFuncsToShard units so they do not become single-core tails
+	// while keeping medium -O2 packages unsplit to preserve cross-function
+	// inlining and binary size.
+	heavyDefaultPkg := opts.MinFuncsToShard == DefaultMinFuncsToShard &&
+		nRealUnits >= 24 && totalCodeWeight >= opts.TargetShardWeight*2
+	if len(soloUnits) == 0 && (totalCodeWeight <= opts.TargetShardWeight || (nRealUnits < opts.MinFuncsToShard && !heavyDefaultPkg)) {
 		return makeBypassPlan(cgu, fc)
 	}
 	if len(soloUnits) == 1 && len(ordinaryUnits) == 0 && fc.NumGlobals() == 0 {
