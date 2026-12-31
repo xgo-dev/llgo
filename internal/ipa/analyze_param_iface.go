@@ -265,8 +265,7 @@ func (s *maySuspendSolver) applyCalleeIfaceArg(
 				susp, lbl, tk = s.a.ifaceSlotMaySuspForSetHash(&s.paramIface, ref, ia.IfaceSetHash, s.funcID, s.slotID, s.maySusp, s.slotMaySusp)
 			}
 			if susp {
-				if s.actualArgMaySusp[cid]&bit == 0 {
-					s.actualArgMaySusp[cid] |= bit
+				if s.markParamArgSusp(cid, j, lbl, tk) {
 					didChange = true
 				}
 				if s.setBase(uid, lbl, tk) {
@@ -283,8 +282,7 @@ func (s *maySuspendSolver) applyCalleeIfaceArg(
 			s.paramSuspMask[uid] |= pBit
 			didChange = true
 		}
-		if s.actualArgMaySusp[uid]&pBit != 0 && s.actualArgMaySusp[cid]&bit == 0 {
-			s.actualArgMaySusp[cid] |= bit
+		if s.forwardParamArgSusp(uid, pf.CallerParam, cid, j) {
 			didChange = true
 		}
 		return didChange
@@ -292,11 +290,14 @@ func (s *maySuspendSolver) applyCalleeIfaceArg(
 	for _, ref := range ifaceSlots {
 		si, okS := s.slotID[ref.slotKey]
 		if !okS || s.slotMaySusp[si] {
-			if s.actualArgMaySusp[cid]&bit == 0 {
-				s.actualArgMaySusp[cid] |= bit
+			nextKey := ""
+			if okS {
+				nextKey = "slot:" + ref.slotKey
+			}
+			if s.markParamArgSusp(cid, j, "iface:"+ref.slotKey, nextKey) {
 				didChange = true
 			}
-			if s.setBase(uid, "iface:"+ref.slotKey, "slot:"+ref.slotKey) {
+			if s.setBase(uid, "iface:"+ref.slotKey, nextKey) {
 				didChange = true
 			}
 			break
@@ -318,13 +319,12 @@ func (s *maySuspendSolver) applyCalleeFuncArg(
 		if !resolved {
 			suspSig, sk := s.paramSigIsSusp(cid, j)
 			if suspSig {
-				if s.actualArgMaySusp[cid]&bit == 0 {
-					s.actualArgMaySusp[cid] |= bit
-					didChange = true
-				}
 				srcKey, label := "", "dynamic-cb:"+calleeLabel
 				if sk != "" {
 					srcKey, label = "sig:"+sk, "funcsig:"+sk
+				}
+				if s.markParamArgSusp(cid, j, label, srcKey) {
+					didChange = true
 				}
 				if s.setBase(uid, label, srcKey) {
 					didChange = true
@@ -337,8 +337,7 @@ func (s *maySuspendSolver) applyCalleeFuncArg(
 		}
 		tid, okT := s.funcID[targetSym]
 		if !okT {
-			if s.actualArgMaySusp[cid]&bit == 0 {
-				s.actualArgMaySusp[cid] |= bit
+			if s.markParamArgSusp(cid, j, "unknown-cb:"+targetSym, "") {
 				didChange = true
 			}
 			if s.setBase(uid, "unknown-cb:"+targetSym, "") {
@@ -346,8 +345,7 @@ func (s *maySuspendSolver) applyCalleeFuncArg(
 			}
 			return didChange
 		}
-		if s.maySusp[tid] && s.actualArgMaySusp[cid]&bit == 0 {
-			s.actualArgMaySusp[cid] |= bit
+		if s.maySusp[tid] && s.markParamArgSusp(cid, j, "cb:"+targetSym, "fn:"+targetSym) {
 			didChange = true
 		}
 		if s.baseMaySusp[tid] {
@@ -371,21 +369,19 @@ func (s *maySuspendSolver) applyCalleeFuncArg(
 			s.paramSuspMask[uid] |= pBit
 			didChange = true
 		}
-		if s.actualArgMaySusp[uid]&pBit != 0 && s.actualArgMaySusp[cid]&bit == 0 {
-			s.actualArgMaySusp[cid] |= bit
+		if s.forwardParamArgSusp(uid, pf.CallerParam, cid, j) {
 			didChange = true
 		}
 		return didChange
 	}
 	suspSig, sk := s.paramSigIsSusp(cid, j)
 	if suspSig {
-		if s.actualArgMaySusp[cid]&bit == 0 {
-			s.actualArgMaySusp[cid] |= bit
-			didChange = true
-		}
 		srcKey, label := "", "dynamic-cb:"+calleeLabel
 		if sk != "" {
 			srcKey, label = "sig:"+sk, "funcsig:"+sk
+		}
+		if s.markParamArgSusp(cid, j, label, srcKey) {
+			didChange = true
 		}
 		if s.setBase(uid, label, srcKey) {
 			didChange = true
@@ -415,13 +411,17 @@ func (s *maySuspendSolver) feedFactoryArgs(uid, cid int, fMask uint64, e goir.Pa
 				continue
 			}
 			tid, okT := s.funcID[targetSym]
-			if (!okT || s.maySusp[tid]) && s.actualArgMaySusp[cid]&bit == 0 {
-				s.actualArgMaySusp[cid] |= bit
-				changed = true
+			if !okT {
+				if s.markParamArgSusp(cid, j, "unknown-cb:"+targetSym, "") {
+					changed = true
+				}
+			} else if s.maySusp[tid] {
+				if s.markParamArgSusp(cid, j, "cb:"+targetSym, "fn:"+targetSym) {
+					changed = true
+				}
 			}
 		} else if pf, hasFwd := findForwardParam(e.ForwardParams, j); hasFwd {
-			if s.actualArgMaySusp[uid]&(1<<pf.CallerParam) != 0 && s.actualArgMaySusp[cid]&bit == 0 {
-				s.actualArgMaySusp[cid] |= bit
+			if s.forwardParamArgSusp(uid, pf.CallerParam, cid, j) {
 				changed = true
 			}
 		} else if s.actualArgMaySusp[cid]&bit == 0 {

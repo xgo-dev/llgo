@@ -186,6 +186,8 @@ func init() {
 				fl.bind(fs)
 			},
 		},
+		sizeCommand(),
+		ipaCommand(),
 		{
 			name:    "env",
 			usage:   "llgo env [-C dir] [-json] [-changed] [-target name] [-w NAME=VALUE ...] [-u NAME ...] [var ...]",

@@ -33,6 +33,61 @@ type maySuspendSolver struct {
 	paramIface       paramIfaceIndex
 	specialIfaceSlot []map[string]bool
 	slotTargetIDs    [][]int
+	paramArgLabel    map[uint64]string
+	paramArgNext     map[uint64]string
+}
+
+func (s *maySuspendSolver) markParamArgSusp(uid int, pIdx uint8, label, nextKey string) bool {
+	bit := uint64(1) << pIdx
+	if s.actualArgMaySusp[uid]&bit != 0 {
+		return false
+	}
+	s.actualArgMaySusp[uid] |= bit
+	if s.a.trace != nil && label != "" {
+		k := (uint64(uid) << 6) | uint64(pIdx)
+		if s.paramArgLabel == nil {
+			s.paramArgLabel = make(map[uint64]string)
+			s.paramArgNext = make(map[uint64]string)
+		}
+		if _, exists := s.paramArgLabel[k]; !exists {
+			s.paramArgLabel[k] = label
+			s.paramArgNext[k] = nextKey
+		}
+	}
+	return true
+}
+
+func (s *maySuspendSolver) forwardParamArgSusp(uid int, uIdx uint8, cid int, cIdx uint8) bool {
+	if s.actualArgMaySusp[uid]&(1<<uIdx) == 0 {
+		return false
+	}
+	lbl, nextKey := "param-cb-susp", ""
+	if s.a.trace != nil {
+		uk := (uint64(uid) << 6) | uint64(uIdx)
+		if l := s.paramArgLabel[uk]; l != "" {
+			lbl = l
+			nextKey = s.paramArgNext[uk]
+		}
+	}
+	return s.markParamArgSusp(cid, cIdx, lbl, nextKey)
+}
+
+func (s *maySuspendSolver) lookupParamArgTrace(uid int, mask uint64) (string, string) {
+	if s.a.trace == nil || s.paramArgLabel == nil || mask == 0 {
+		return "", ""
+	}
+	for k := uint8(0); mask != 0 && k < 64; k++ {
+		bit := uint64(1) << k
+		if mask&bit == 0 {
+			continue
+		}
+		mask &^= bit
+		key := (uint64(uid) << 6) | uint64(k)
+		if lbl := s.paramArgLabel[key]; lbl != "" {
+			return lbl, s.paramArgNext[key]
+		}
+	}
+	return "", ""
 }
 
 func (s *maySuspendSolver) resolveStaticSym(sa goir.ParamStaticArg) (string, bool) {
@@ -509,16 +564,26 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 				if slots := uIfaceMap[k]; len(slots) > 0 {
 					for _, ref := range slots {
 						if si, okS := s.slotID[ref.slotKey]; !okS || s.slotMaySusp[si] {
-							s.actualArgMaySusp[uid] |= bit
-							changed = true
+							nextKey := ""
+							if okS {
+								nextKey = "slot:" + ref.slotKey
+							}
+							if s.markParamArgSusp(uid, k, "iface:"+ref.slotKey, nextKey) {
+								changed = true
+							}
 							break
 						}
 					}
 					continue
 				}
-				if suspSig, _ := s.paramSigIsSusp(uid, k); suspSig {
-					s.actualArgMaySusp[uid] |= bit
-					changed = true
+				if suspSig, sk := s.paramSigIsSusp(uid, k); suspSig {
+					lbl, nextKey := "param-cb-susp", ""
+					if sk != "" {
+						lbl, nextKey = "funcsig:"+sk, "sig:"+sk
+					}
+					if s.markParamArgSusp(uid, k, lbl, nextKey) {
+						changed = true
+					}
 				}
 			}
 		}
@@ -531,9 +596,14 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 					continue
 				}
 				fMask &^= bit
-				if suspSig, _ := s.paramSigIsSusp(uid, k); suspSig {
-					s.actualArgMaySusp[uid] |= bit
-					changed = true
+				if suspSig, sk := s.paramSigIsSusp(uid, k); suspSig {
+					lbl, nextKey := "factory-param-susp", ""
+					if sk != "" {
+						lbl, nextKey = "funcsig:"+sk, "sig:"+sk
+					}
+					if s.markParamArgSusp(uid, k, lbl, nextKey) {
+						changed = true
+					}
 				}
 			}
 		}
@@ -547,7 +617,22 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 		s.maySusp[uid] = true
 		if a.trace != nil && !s.baseMaySusp[uid] {
 			if s.factoryOwner[uid] >= 0 {
-				a.trace.recordFuncSeed(fs.Sym, "factory-param-susp:"+s.reachFuncs[s.factoryOwner[uid]].fs.Sym)
+				oid := s.factoryOwner[uid]
+				if lbl, nextKey := s.lookupParamArgTrace(oid, s.factoryOwnerMask[uid]&s.actualArgMaySusp[oid]); lbl != "" {
+					if nextKey != "" {
+						a.trace.recordFuncEdge(fs.Sym, lbl, nextKey)
+					} else {
+						a.trace.recordFuncSeed(fs.Sym, lbl)
+					}
+				} else {
+					a.trace.recordFuncSeed(fs.Sym, "factory-param-susp:"+s.reachFuncs[oid].fs.Sym)
+				}
+			} else if lbl, nextKey := s.lookupParamArgTrace(uid, s.paramSuspMask[uid]&s.actualArgMaySusp[uid]); lbl != "" {
+				if nextKey != "" {
+					a.trace.recordFuncEdge(fs.Sym, lbl, nextKey)
+				} else {
+					a.trace.recordFuncSeed(fs.Sym, lbl)
+				}
 			} else {
 				a.trace.recordFuncSeed(fs.Sym, "param-cb-susp")
 			}

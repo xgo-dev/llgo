@@ -55,6 +55,22 @@ func (r *nameResolver) resolve(sym string) string {
 	return base
 }
 
+func (r *nameResolver) resolvePackage(sym string) string {
+	symbol := trimSymbolForMatch(sym)
+	if pkg := r.matchPackage(symbol); pkg != "" {
+		return pkg
+	}
+	return moduleNameFromSymbol(sym)
+}
+
+func (r *nameResolver) resolveModule(sym string) string {
+	symbol := trimSymbolForMatch(sym)
+	if mod := r.matchModule(symbol); mod != "" {
+		return mod
+	}
+	return moduleNameFromSymbol(sym)
+}
+
 func (r *nameResolver) matchPackage(symbol string) string {
 	if symbol == "" {
 		return ""
@@ -120,6 +136,17 @@ func moduleNameFromSymbol(raw string) string {
 	if trimmed == "" {
 		return name
 	}
+	switch {
+	case strings.HasPrefix(trimmed, "$lp$"), strings.HasPrefix(trimmed, "$ls$"):
+		return "(pcln)"
+	case strings.HasPrefix(trimmed, "rtti."), strings.HasPrefix(trimmed, "itab."):
+		return "(rtti)"
+	case strings.HasPrefix(trimmed, "GCC_except_table"):
+		return "(unwind)"
+	case strings.HasPrefix(trimmed, "l_.str"), strings.HasPrefix(trimmed, "L_.str"):
+		return "(strings)"
+	}
+	trimmed = unwrapMethodReceiver(trimmed)
 	pkgPath := trimmed
 	firstDot := strings.Index(pkgPath, ".")
 	if firstDot < 0 {
@@ -157,5 +184,17 @@ func trimSymbolForMatch(sym string) string {
 	if idx := strings.Index(name, "@"); idx >= 0 {
 		name = name[:idx]
 	}
-	return name
+	return unwrapMethodReceiver(name)
+}
+
+func unwrapMethodReceiver(sym string) string {
+	if strings.HasPrefix(sym, "(") {
+		if end := strings.Index(sym, ")."); end > 1 {
+			recv := strings.TrimPrefix(sym[1:end], "*")
+			if recv != "" {
+				return recv
+			}
+		}
+	}
+	return sym
 }

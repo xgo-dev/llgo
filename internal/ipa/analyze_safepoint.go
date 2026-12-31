@@ -344,7 +344,7 @@ func (a *analyzeState) walkSafepointGraph(
 			onSeed(uid, spBitPanic, "missing package reach summary", "")
 		}
 		if fs.LocalRecover {
-			onSeed(uid, spBitRecover, "", "")
+			onSeed(uid, spBitRecover, "local recover", "")
 		}
 		if fs.HasIndirectCall {
 			onSeed(uid, spBitAll, "unresolved indirect call", "")
