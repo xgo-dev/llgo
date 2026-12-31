@@ -366,7 +366,10 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp, uint32_t fram
                       : frame == OSAL_EXC_FRAME_EXC ? f[0]
                       : sp + 64u; /* the direct frame's interrupted sp */
         uintptr_t *st = (uintptr_t *)sp0;
-        if (sp0 >= 0x2f000000u && sp0 < 0x2f080000u) {
+        /* The dump reads 96 words; keep the whole window inside SRAM so a
+         * fault near the top of the segment cannot cause a nested fault. */
+        if (sp0 >= 0x2f000000u &&
+            sp0 <= (uintptr_t)0x2f080000u - 96u * sizeof(uintptr_t)) {
             for (int k = 0; k < 96; k += 4) {
                 i = 0;
                 b[i++] = 'S';
@@ -788,6 +791,7 @@ __attribute__((naked, aligned(64), section(".iram1.osal_isr"))) void llgo_osal_i
         "   mv a0, sp\n"
         "   li a1, 1\n" /* OSAL_EXC_FRAME_PORT */
         "   call llgo_osal_exc_report_full\n"
+        "   csrr a0, mcause\n" /* report clobbers a0; restore the cause for dispatch */
         "5:\n"
         /* Dispatch directly through s_rom_slots[] in C — avoids relying on a
          * hardcoded ROM _global_interrupt_handler address that varies across
