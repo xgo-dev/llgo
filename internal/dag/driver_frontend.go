@@ -14,6 +14,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -304,7 +305,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 				if err != nil {
 					return fmt.Errorf("dag: digest package %s: %w", pkgPath, err)
 				}
-				srcDigest, err = mixBuildOptionsDigest(srcDigest, cfg)
+				srcDigest, err = mixBuildOptionsDigest(d.compilerKey(srcDigest), cfg)
 				if err != nil {
 					return fmt.Errorf("dag: digest build options %s: %w", pkgPath, err)
 				}
@@ -418,7 +419,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		PluginHostOpenWorld: cfg.Mode == build.ModePlugin,
 		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == coro.ModeStackless,
 		NeedPCLNBackground:  !spec.IsWasm() && !spec.IsBareMetal() && cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground,
-		BuildConfigSalt:     computePlanConfigSalt(spec, cfg.Mode),
+		BuildConfigSalt:     d.compilerKey(computePlanConfigSalt(spec, cfg.Mode)),
 	}
 	planKey := ipa.PlanKey(depDigests, l2ByPkg[entryPkgPath].summaryDigest, planOpts)
 	useMemCache := d.usesDriverMemCache(cfg, diskCache)
@@ -464,15 +465,20 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		if err := runBoundedTasks(ctx, sched.maxWorkers, tasks); err != nil {
 			return nil, err
 		}
-		var ipaErr error
-		facts, ipaErr = ipa.AnalyzeChecked(summaries, planOpts)
-		if ipaErr != nil {
-			return nil, fmt.Errorf("dag: ipa verify: %w", ipaErr)
+		result, err := d.compilerAPI().AnalyzeProgram(ctx, &compiler.AnalyzeRequest{
+			Summaries: summaries, Options: planOpts,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("dag: analyze %s: %w", entryPkgPath, err)
 		}
+		if result == nil || result.Facts == nil {
+			return nil, fmt.Errorf("dag: analyze %s: compiler returned no facts", entryPkgPath)
+		}
+		facts = result.Facts
 		if useMemCache {
 			d.planCache.Put(planKey, facts)
 		}
-		enqueueSaveDiskPlan(diskWriter, diskCache, planKey, facts)
+		enqueueSaveDiskPlan(diskWriter, diskCache, planKey, result)
 	}
 	ipaEnd := time.Now()
 	metrics.StageDurations.IPA = ipaEnd.Sub(ipaStart)

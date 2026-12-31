@@ -13,6 +13,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -543,11 +544,8 @@ func loadDiskPlan(dc *DiskCache, planKey [32]byte) (*ipa.ProgramFacts, bool) {
 	return facts, true
 }
 
-func saveDiskPlan(dc *DiskCache, planKey [32]byte, facts *ipa.ProgramFacts) {
-	if dc == nil || facts == nil {
-		return
-	}
-	raw, err := facts.MarshalBinary()
+func saveDiskPlan(dc *DiskCache, planKey [32]byte, result *compiler.AnalyzeResult) {
+	raw, err := result.EncodedFacts()
 	if err != nil {
 		return
 	}

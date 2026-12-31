@@ -75,6 +75,9 @@ var packageLayerRules = map[string]layerRule{
 		allowLLVM: true,
 	},
 
+	"cmd/llgo-compile":  {allowedModuleImports: []string{"internal/compiler"}},
+	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "internal/lir"}},
+
 	// Internal strictly one-way compiler pipeline
 	"internal/pgo":                        {stdlibOnly: true},
 	"internal/cover":                      {stdlibOnly: true},
@@ -141,7 +144,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"internal/linker":          {allowedModuleImports: []string{"diag", "target", "toolchain"}},
 	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain", "internal/cover", "internal/test2json"}},
-	"internal/dag":             {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/midway", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/cover", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay", "internal/wasmpack"}},
+	"internal/dag":             {allowedModuleImports: []string{"internal/compiler", "diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/midway", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/cover", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay", "internal/wasmpack"}},
 	"internal/toolcompile":     {allowedModuleImports: []string{"directive", "target", "toolchain", "types", "internal/diskcache"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
