@@ -12,7 +12,7 @@ import (
 func TestESPTargetsBringUpMatrix(t *testing.T) {
 	targetsDir := filepath.Join("..", "targets")
 	names := []string{
-		"esp32c3", "esp32c3-flash", "esp32c3-flash-basic",
+		"esp32c3", "esp32c3-flash", "esp32c3-flash-basic", "esp32c3-emu",
 		"esp32s3", "esp32s3-psram",
 		"esp32s31", "esp32s31-flash", "esp32s31-f", "esp32s31-f-flash",
 	}
