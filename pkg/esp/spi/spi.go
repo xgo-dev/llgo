@@ -78,11 +78,12 @@
 //
 // The S31 pre-divides BBPLL down to at most 80 MHz into the peripheral and
 // the S3 feeds GPSPI from the 80 MHz APB clock, so 80 MHz is the
-// working-frequency ceiling on both. The binding accepts exactly the integer power-of-two divisions
-// of that ceiling - Freq80MHz, Freq40MHz, Freq20MHz, Freq10MHz - the four
-// rates the driver's integer divider reproduces exactly; anything else is
-// refused with ErrBadFrequency instead of being silently rounded to a
-// neighbor. SetFrequency rebinds the device at the new rate (remove +
+// working-frequency ceiling on both. The binding accepts the integer
+// power-of-two divisions of that ceiling - Freq80MHz, Freq40MHz, Freq20MHz,
+// Freq10MHz - plus Freq400KHz for SD card identification, the rates the
+// driver's integer divider reproduces exactly; anything else is refused with
+// ErrBadFrequency instead of being silently rounded to a neighbor.
+// SetFrequency rebinds the device at the new rate (remove +
 // re-add, the driver has no in-place speed change that survives all
 // paths), which also re-picks the CS slot.
 //
@@ -133,8 +134,8 @@ const (
 // reported and code-style checks against the segment value keep working.
 var ErrNotInit *esperr.Error
 
-// ErrBadFrequency reports a frequency outside the four exact rates the
-// binding accepts (Freq10MHz .. Freq80MHz). The Go guard rejects the call
+// ErrBadFrequency reports a frequency outside the exact rates the binding
+// accepts (Freq400KHz, Freq10MHz .. Freq80MHz). The Go guard rejects the call
 // before anything crosses into C; the glue repeats the same segment value
 // defensively. Like ErrNotInit it keeps the segment code on Error.Code.
 var ErrBadFrequency *esperr.Error
@@ -193,12 +194,13 @@ type Pin int32
 // NoCS is the cs argument for a bus without a CS line (three-wire mode).
 const NoCS Pin = -1
 
-// The four working frequencies the binding accepts: the 80 MHz peripheral
-// ceiling divided by 1, 2, 4 and 8 - the power-of-two divisions the
-// driver's integer clock divider reproduces exactly. Any other value is
-// refused with ErrBadFrequency rather than silently rounded to a
-// neighbor. (The driver itself rounds any request down to the nearest
-// divider step; the binding refuses the inexact ones.)
+// The working frequencies the binding accepts: the 80 MHz peripheral
+// ceiling divided by 1, 2, 4 and 8 (the power-of-two divisions the driver's
+// integer clock divider reproduces exactly), plus the 400 kHz SD card
+// identification rate (80 MHz / 4 / 50). Any other value is refused with
+// ErrBadFrequency rather than silently rounded to a neighbor. (The driver
+// itself rounds any request down to the nearest divider step; the binding
+// refuses the inexact ones.)
 const (
 	Freq400KHz uint32 = 400_000
 	Freq10MHz  uint32 = 10_000_000
@@ -230,8 +232,8 @@ func validPin(p Pin) bool { return p >= 0 && p < 64 }
 // drives (SPI mode 0, hardware CS on cs, or no CS line when cs is NoCS)
 // at clock rate hz, and leaves everything idle until the first transfer.
 //
-// hz must be one of Freq10MHz/Freq20MHz/Freq40MHz/Freq80MHz (ErrBadFrequency
-// otherwise). A second Init without Deinit reports the driver's
+// hz must be one of Freq400KHz/Freq10MHz/Freq20MHz/Freq40MHz/Freq80MHz
+// (ErrBadFrequency otherwise). A second Init without Deinit reports the driver's
 // ESP_ERR_INVALID_STATE (0x103). The driver can also report ESP_ERR_NO_MEM
 // (0x101, DMA channel or state memory), ESP_ERR_INVALID_ARG (0x102) for
 // pins it cannot route, and ESP_ERR_NOT_FOUND (0x105) if its CS slots are

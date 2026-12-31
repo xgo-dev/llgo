@@ -40,6 +40,9 @@ type fakeSD struct {
 	args   []uint32
 	crcerr int
 
+	// protocol checks
+	badMosi int // MOSI bytes that were not 0xFF while the card drove a read response
+
 	// fault injection
 	noReply       bool
 	badToken      bool
@@ -144,6 +147,9 @@ func (f *fakeSD) step(b byte) byte {
 		return 0xFF
 	}
 	if len(f.out) > 0 {
+		if !f.writing && b != 0xFF {
+			f.badMosi++
+		}
 		v := f.out[0]
 		f.out = f.out[1:]
 		return v
@@ -404,6 +410,9 @@ func TestIdentifyHighCapacityAndIO(t *testing.T) {
 	if !bytes.Equal(got, data) {
 		t.Fatal("ReadBlocks mismatch")
 	}
+	if f.badMosi != 0 {
+		t.Fatalf("read after write clocked %d non-0xFF MOSI bytes, want 0", f.badMosi)
+	}
 
 	// The fs Device adapter: unaligned byte reads and writes.
 	out := make([]byte, 100)
@@ -635,6 +644,27 @@ func TestBlockIOErrors(t *testing.T) {
 			t.Fatalf("WriteBlocks R1 error = %v", err)
 		}
 	})
+}
+
+func TestCheckRange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset uint32
+		n      int
+		total  uint64
+		want   bool
+	}{
+		{"zero length at total", 0xFFFFFFFF, 0, 1 << 32, true},
+		{"last byte of 4 GiB", 0xFFFFFFFF, 1, 1 << 32, true},
+		{"past 4 GiB", 0xFFFFFFFF, 2, 1 << 32, false},
+		{"past card total", 1024 * blockSize, 1, 1024 * blockSize, false},
+		{"last byte of card", 1024*blockSize - 1, 1, 1024 * blockSize, true},
+		{"empty at card end", 1024 * blockSize, 0, 1024 * blockSize, true},
+	} {
+		if got := checkRange(tc.offset, tc.n, tc.total); got != tc.want {
+			t.Errorf("%s: checkRange(%#x, %d, %d) = %v, want %v", tc.name, tc.offset, tc.n, tc.total, got, tc.want)
+		}
+	}
 }
 
 func TestLifecycleAndNil(t *testing.T) {

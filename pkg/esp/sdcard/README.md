@@ -25,7 +25,9 @@ Four wires plus power:
 `Open` initializes the bus at 400 kHz (the SD identification rate), runs the
 card's initialization sequence, then switches the bus to `Config.Freq`
 (10 MHz when zero; the spi package's exact rates 10/20/40/80 MHz are
-accepted). One card per SPI bus.
+accepted). CS is driven as a GPIO by the driver (the SPI peripheral runs in
+three-wire mode) so the 74 power-up clocks are issued with CS high and each
+command/response sequence holds CS low unbroken. One card per SPI bus.
 
 ```go
 card, err := sdcard.Open(sdcard.Config{
@@ -57,6 +59,12 @@ on a card is limited to 4 GiB even when the card is larger.
   whatever the card returns on reads.
 - **Erase** writes 0xFF to the block (NOR-flash erase semantics) — the fs
   only relies on its own magic/CRC fields.
+- **Filesystem sectors**: `SectorSize()` is 512, so `pkg/esp/fs` uses
+  512-byte sectors on a card (not the 4 KiB sectors used on internal flash).
+  File size and metadata capacity follow from that sector size.
+- **Capacity**: `Blocks()` is uint32; a card with exactly 2^32 blocks (the
+  2 TB maximum) is rejected as `ErrBadCard`, and the fs Device adapter
+  stops at a 4 GiB partition end (offsets are uint32).
 - **Bounds**: every polling loop is bounded (R1, data token, busy); a card
   that stops answering returns `ErrTimeout`/`ErrNoCard` rather than hanging.
 - **Concurrency**: all operations are serialized by one mutex on `Card`.

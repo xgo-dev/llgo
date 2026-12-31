@@ -8,13 +8,17 @@ package sdcard
 
 import (
 	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+	"github.com/xgo-dev/llgo/pkg/esp/gpio"
 	"github.com/xgo-dev/llgo/pkg/esp/spi"
 )
 
-// hwTransport adapts pkg/esp/spi to the transport interface: AcquireBus
-// keeps CS asserted across the command/response sequence (ReleaseBus drops
-// it), and Transfer is the full-duplex byte exchange.
-type hwTransport struct{}
+// hwTransport adapts pkg/esp/spi to the transport interface. CS is driven as
+// a GPIO (the SPI bus runs in three-wire mode) so the 74 power-up clocks are
+// issued with CS high and the whole command response sequence sees one
+// unbroken CS low period. Transfer is the full-duplex byte exchange.
+type hwTransport struct {
+	cs gpio.Pin
+}
 
 func (hwTransport) xfer(tx, rx []byte) error {
 	if _, err := spi.Transfer(tx, rx); err != nil {
@@ -23,15 +27,15 @@ func (hwTransport) xfer(tx, rx []byte) error {
 	return nil
 }
 
-func (hwTransport) selectCard() error {
-	if err := spi.AcquireBus(); err != nil {
+func (h hwTransport) selectCard() error {
+	if err := h.cs.SetLevel(false); err != nil {
 		return esperr.Wrap("esp/sdcard: select", err)
 	}
 	return nil
 }
 
-func (hwTransport) deselect() error {
-	if err := spi.ReleaseBus(); err != nil {
+func (h hwTransport) deselect() error {
+	if err := h.cs.SetLevel(true); err != nil {
 		return esperr.Wrap("esp/sdcard: deselect", err)
 	}
 	return nil
@@ -49,15 +53,32 @@ func Open(cfg Config) (*Card, error) {
 	default:
 		return nil, ErrInvalidArg
 	}
-	if err := spi.Init(cfg.MOSI, cfg.MISO, cfg.SCLK, cfg.CS, spi.Freq400KHz); err != nil {
+	if cfg.CS < 0 {
+		return nil, ErrInvalidArg
+	}
+	cs := gpio.Pin(cfg.CS)
+	if err := cs.SetDirection(gpio.Output, gpio.PullNone); err != nil {
+		return nil, esperr.Wrap("esp/sdcard: cs", err)
+	}
+	if err := cs.SetLevel(true); err != nil {
+		return nil, esperr.Wrap("esp/sdcard: cs", err)
+	}
+	if err := spi.Init(cfg.MOSI, cfg.MISO, cfg.SCLK, spi.NoCS, spi.Freq400KHz); err != nil {
 		return nil, err
 	}
-	c, err := newCard(hwTransport{})
+	c, err := newCard(hwTransport{cs: cs})
 	if err != nil {
+		_ = cs.SetLevel(true)
 		spi.Deinit()
 		return nil, err
 	}
-	c.closeFn = func() error { return spi.Deinit() }
+	c.closeFn = func() error {
+		if err := cs.SetLevel(true); err != nil {
+			_ = spi.Deinit()
+			return esperr.Wrap("esp/sdcard: deselect", err)
+		}
+		return spi.Deinit()
+	}
 	if err := spi.SetFrequency(cfg.Freq); err != nil {
 		spi.Deinit()
 		return nil, err

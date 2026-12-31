@@ -287,7 +287,7 @@ func writeRead(tx *byte, txLen int32, rx *byte, rxLen int32) int32 {
 }
 
 // actualFreq echoes the configured rate's real divider output in kHz (the
-// four accepted rates are exact; see spi_timing.go).
+// accepted rates are exact; see spi_timing.go).
 func actualFreq(outKHz *int32) int32 {
 	if !s_bmInit {
 		return bmErrNotInit

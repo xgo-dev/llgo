@@ -649,7 +649,13 @@ func (c *Card) writeBlockLocked(lba uint32, src []byte) error {
 	crc := crc16(src)
 	frame[blockSize+1] = byte(crc >> 8)
 	frame[blockSize+2] = byte(crc)
-	if err := c.t.xfer(frame, c.wr); err != nil {
+	err = c.t.xfer(frame, c.wr)
+	// tx is also the all-0xFF MOSI scratch used by readBytes/waitToken;
+	// restore it after the write frame so later reads clock 0xFF on DI.
+	for i := range c.tx {
+		c.tx[i] = 0xFF
+	}
+	if err != nil {
 		c.cmdEnd()
 		return esperr.Wrap("esp/sdcard: spi", err)
 	}
@@ -730,10 +736,18 @@ func (c *Card) Read(offset uint32, dst []byte) error {
 	return c.readBytesLocked(offset, dst)
 }
 
+// maxByteOffset is the exclusive byte-offset end of the fs Device contract:
+// offsets are uint32, so a 4 GiB filesystem ends at 1<<32, not at MaxUint32.
+const maxByteOffset = uint64(1) << 32
+
+func checkRange(offset uint32, n int, total uint64) bool {
+	end := uint64(offset) + uint64(n)
+	return end <= total && end <= maxByteOffset
+}
+
 func (c *Card) readBytesLocked(offset uint32, dst []byte) error {
 	total := uint64(c.blocks) * blockSize
-	end := uint64(offset) + uint64(len(dst))
-	if end > total || end > 0xffffffff {
+	if !checkRange(offset, len(dst), total) {
 		return ErrInvalidArg
 	}
 	for done := 0; done < len(dst); {
@@ -775,8 +789,7 @@ func (c *Card) Write(offset uint32, src []byte) error {
 
 func (c *Card) writeBytesLocked(offset uint32, src []byte) error {
 	total := uint64(c.blocks) * blockSize
-	end := uint64(offset) + uint64(len(src))
-	if end > total || end > 0xffffffff {
+	if !checkRange(offset, len(src), total) {
 		return ErrInvalidArg
 	}
 	if len(src) == 0 {

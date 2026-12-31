@@ -1,8 +1,8 @@
 package spi
 
 // The master clock divider, ported from the ESP-IDF driver so the baremetal
-// backend produces exactly the four rates the binding accepts (Freq10MHz ..
-// Freq80MHz) with the same register values the IDF path programs.
+// backend produces exactly the rates the binding accepts (Freq400KHz and
+// Freq10MHz .. Freq80MHz) with the same register values the IDF path programs.
 //
 // Two stages, matching the S31 clock tree:
 //
@@ -21,7 +21,7 @@ package spi
 // the smallest divisor that brings the peripheral input to or below the
 // 80 MHz hardware ceiling (SPI_PERIPH_SRC_FREQ_MAX, spi_master.c:154) and
 // divides the source-to-target ratio exactly, so the periph divider lands
-// on the exact rate. For the four accepted rates this always selects
+// on the exact rate. For the accepted rates this always selects
 // hs_div 6 (480/6 = 80 MHz into the peripheral, master divider 1).
 const (
 	spiSourceHz       uint32 = 480_000_000
@@ -62,7 +62,7 @@ func spiPreDiv(targetHz uint32) uint32 {
 // spiClockReg is one CLOCK register image: fapb divided down to targetHz by
 // the peripheral's integer divider, or the clk_equ_sysclk bypass when the
 // target is the full peripheral input rate. The algorithm (and the values it
-// produces for the four accepted rates) is spi_ll_master_cal_clock
+// produces for the accepted rates) is spi_ll_master_cal_clock
 // (spi_ll.h:849) at the driver's 128/256 duty cycle; "In hw, n, h and l are
 // 1-64, pre is 1-8K. Value written to register is one lower than used value."
 func spiClockReg(fapb, targetHz uint32) uint32 {
@@ -106,7 +106,7 @@ func spiClockReg(fapb, targetHz uint32) uint32 {
 
 // spiActualFreqKHz reports the frequency the CLOCK register image actually
 // produces, in kHz - the baremetal counterpart of spi_device_get_actual_freq
-// (the configured rate is exact for the four accepted values, so this echoes
+// (the configured rate is exact for the accepted values, so this echoes
 // the configuration; the call exists to pin the clock math in tests).
 func spiActualFreqKHz(hz uint32) int32 {
 	fapb := spiSourceHz / spiPreDiv(hz)
