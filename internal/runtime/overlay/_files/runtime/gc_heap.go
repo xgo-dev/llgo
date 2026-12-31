@@ -94,6 +94,8 @@ type gcSpan struct {
 
 	allocBits [gcBitmapWords]uint64
 	markBits  [gcBitmapWords]uint64
+	heapBits  *uint64        // Inline tail pointer bitmap for small ns==0 spans (1 bit/word)
+	elemType  unsafe.Pointer // *rtABIType for large ns==0 spans (nil = untyped word scan)
 }
 
 // gcSpanRange is one sorted interval entry in the unmanaged span directory.
@@ -535,13 +537,8 @@ func gcPopIdleLargeLocked(spanBytes uintptr) *gcSpan {
 //go:nowritebarrierrec
 func gcReleaseLargeSpan(sp *gcSpan) {
 	rtAtomicStore32(&sp.active, 0)
-	sp.nalloc = 0
-	sp.allocBits[0] = 0
-	sp.markBits[0] = 0
-	sp.dead = 0
-	sp.dirty = 1
-	sp.idleCycles = 0
-	sp.scavenged = 0
+	sp.nalloc, sp.allocBits[0], sp.markBits[0], sp.elemType = 0, 0, 0, nil
+	sp.dead, sp.dirty, sp.idleCycles, sp.scavenged = 0, 1, 0, 0
 	if gcIdleLargeBucket(sp.spanBytes) < 0 {
 		gcQueueDeadSpan(sp)
 		return
@@ -618,11 +615,14 @@ func gcIdleWarmBudget() uint64 {
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcActivateLargeSpanLocked(sp *gcSpan, reqSize, spanBytes uintptr, ns uint8) {
+func gcActivateLargeSpanLocked(sp *gcSpan, reqSize, spanBytes uintptr, ns uint8, elemType unsafe.Pointer) {
 	sp.spanBytes, sp.elemSize, sp.reqSize = spanBytes, spanBytes, reqSize
 	sp.nelems, sp.nalloc, sp.freeCur, sp.bitmapW = 1, 1, 0, 1
 	sp.kind, sp.class, sp.noscan = gcSpanLarge, 0, ns
-	sp.dead, sp.dirty, sp.idleCycles, sp.scavenged = 0, 0, 0, 0
+	sp.dead, sp.dirty, sp.idleCycles, sp.scavenged, sp.heapBits, sp.elemType = 0, 0, 0, 0, nil, nil
+	if ns == 0 {
+		sp.elemType = elemType
+	}
 	var mark uint64
 	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
 		mark = 1
@@ -636,7 +636,7 @@ func gcActivateLargeSpanLocked(sp *gcSpan, reqSize, spanBytes uintptr, ns uint8)
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8, needZero bool) (unsafe.Pointer, bool) {
+func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8, needZero bool, elemType unsafe.Pointer) (unsafe.Pointer, bool) {
 	spanBytes, ok := gcAlignPage(reqSize)
 	if !ok {
 		rtOOM()
@@ -648,7 +648,7 @@ func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8, needZero bool) (unsafe.
 		gcHeapLock.lock()
 		if sp := gcPopIdleLargeLocked(spanBytes); sp != nil {
 			dirty = sp.dirty != 0
-			gcActivateLargeSpanLocked(sp, reqSize, spanBytes, ns)
+			gcActivateLargeSpanLocked(sp, reqSize, spanBytes, ns, elemType)
 			recycled = sp
 		}
 		gcHeapLock.unlock()
@@ -687,7 +687,7 @@ func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8, needZero bool) (unsafe.
 	sp.base = raw
 	sp.start = uintptr(raw)
 	sp.limit = sp.start + spanBytes
-	gcActivateLargeSpanLocked(sp, reqSize, spanBytes, ns)
+	gcActivateLargeSpanLocked(sp, reqSize, spanBytes, ns, elemType)
 	if inMark {
 		gcRegisterNewSpanDuringMarkLocked(sp)
 	} else {

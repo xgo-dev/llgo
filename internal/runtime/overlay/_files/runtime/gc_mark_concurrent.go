@@ -609,29 +609,30 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	oldIdxBuf, oldIdxBytes := gcMergeNewSpansSTW()
 	gcFlushAllTLABs()
 
-	// Drain residual concurrent grey buffers, re-scan live roots (which also
-	// collects demand-tagged stack objects), then drain per-M WB buffers and
-	// finish draining the STW mark stack to full quiescence.
+	// Drain residual grey buffers, re-scan roots (including demand-tagged
+	// stack objects), drain WB buffers, and drain STW mark stack to quiescence.
+	rescanStart := osNanotime()
 	gcWorkDrainAllToMarkStackSTW()
 	gcScanAllRoots()
 	gcWBDrainAllMsSTW()
+	drainStart := osNanotime()
 	if rtAtomicXchg32(&gcMarkOverflowFlag, 0) != 0 {
 		gcMarkOverflow = true
 	}
 	gcDrainMarkStack()
-
 	weakSweepClear()
 	gcProcessFinalizers()
 	gcSynctestSweep()
 	gcStackObjReset()
 	gcMProfSweep()
-
+	sweepStart := osNanotime()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	deadList, scavList := gcSweepAll()
 	extraMarks := gcMarkDetachExtraChunks()
 	extraWorkSlabs := gcWorkTrimSlabsSTW()
 	allGPtr, allGOSB := rtAllGDetachOS()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
+	gcRecordSTW2Breakdown(rescanStart, drainStart, sweepStart, osNanotime())
 
 	forced := rtAtomicLoadRelaxed32(&gcConcCycleForced) != 0
 	gcRecordCycleEnd(forced)

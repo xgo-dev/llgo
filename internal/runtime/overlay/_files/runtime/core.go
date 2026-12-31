@@ -214,7 +214,12 @@ func convT(rtti, src unsafe.Pointer) unsafe.Pointer {
 		memmove(p, src, sz)
 		return p
 	}
-	p := gcAllocObject(sz, noscan)
+	var p unsafe.Pointer
+	if !noscan && rtti != nil {
+		p = gcAlloc(sz, rtti)
+	} else {
+		p = gcAllocObject(sz, noscan)
+	}
 	if sz > 0 && src != nil {
 		memmove(p, src, sz)
 	}

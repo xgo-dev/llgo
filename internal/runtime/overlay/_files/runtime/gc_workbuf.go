@@ -620,27 +620,12 @@ func gcWorkFreeDetachedSlabs(head unsafe.Pointer) {
 	}
 }
 
-// gcMarkScanOne scans one grey heap object concurrently, loading each aligned
-// pointer word atomically and shading non-nil targets via lock-free gcMarkShadeOne.
+// gcMarkScanOne scans one grey heap object concurrently through the unified
+// precise/untyped heap scanner.
 //
 //go:nosplit
 func gcMarkScanOne(mp *mState, sp *gcSpan, slot uint16) uintptr {
-	if sp.noscan != 0 {
-		return 0
-	}
-	base := unsafe.Add(sp.base, uintptr(slot)*sp.elemSize)
-	scanSize := sp.elemSize
-	if sp.kind == gcSpanLarge && sp.reqSize > 0 && sp.reqSize < scanSize {
-		scanSize = sp.reqSize
-	}
-	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
-	for off := uintptr(0); off+ptrSz <= scanSize; off += ptrSz {
-		p := rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Add(base, off)))
-		if p != nil {
-			gcMarkShadeOne(mp, p)
-		}
-	}
-	return scanSize
+	return gcScanSpanObject(mp, sp, slot, true)
 }
 
 // gcFlushAllTLABs flushes all local counters, rolls back every M's unused TLAB

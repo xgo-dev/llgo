@@ -577,7 +577,7 @@ func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int {
 func reflectGrowslice(elemT *_type, old rtSliceHdr, num int) rtSliceHdr {
 	rtCheckReflectNotInHeap((*rtABIType)(unsafe.Pointer(elemT)), "Growslice")
 	var newCap int
-	nd := growsliceImpl(old.Data, old.Len, old.Cap, num, elemT.Size_, &newCap, elemT.PtrBytes == 0)
+	nd := growsliceImpl(old.Data, old.Len, old.Cap, num, elemT.Size_, unsafe.Pointer(elemT), &newCap, elemT.PtrBytes == 0)
 	return rtSliceHdr{Data: nd, Len: old.Len, Cap: newCap}
 }
 

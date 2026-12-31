@@ -212,7 +212,15 @@ func gcSpanFindFreeRun(sp *gcSpan, maxRun uint16) (uint16, uint16, bool) {
 //go:nowritebarrierrec
 func gcInitSmallSpanLocked(sp *gcSpan, cls int, ns uint8, dirty uint8) {
 	elemSize := gcClassSize(cls)
-	nelems := uint16(sp.spanBytes / elemSize)
+	usable := sp.spanBytes
+	if ns == 0 {
+		usable -= gcSmallHeapBitsBytes(sp.spanBytes)
+		sp.heapBits = (*uint64)(unsafe.Add(sp.base, usable))
+	} else {
+		sp.heapBits = nil
+	}
+	sp.elemType = nil
+	nelems := uint16(usable / elemSize)
 	bw := uint8((nelems + 63) >> 6)
 	sp.elemSize, sp.reqSize, sp.nelems, sp.nalloc, sp.freeCur = elemSize, elemSize, nelems, 0, 0
 	sp.bumpCur, sp.bumpEnd = sp.base, unsafe.Add(sp.base, uintptr(nelems)*elemSize)
@@ -259,6 +267,9 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 	if sp != nil {
 		gcInitSmallSpanLocked(sp, cls, ns, 1)
 		gcHeapLock.unlock()
+		if ns == 0 {
+			gcFillHeapBitsAllOnes(sp)
+		}
 		return sp
 	}
 	raw, excessPtr, excessBytes, dirty := gcCarveSmallSpanPagesLocked(spanBytes)
@@ -290,12 +301,16 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 	if oldIdxBuf != nil {
 		osFreePages(oldIdxBuf, oldIdxBytes)
 	}
+	if ns == 0 {
+		gcFillHeapBitsAllOnes(sp)
+	}
 	return sp
 }
 
 //go:nosplit
 //go:nowritebarrierrec
 func gcSetTLABRange(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Pointer, elemSize uintptr, run uint16, dirty bool) {
+	_ = sp
 	if run > 1 {
 		gcSetTLABPtr(&mp.tlab[bin][0], unsafe.Add(baseP, elemSize))
 		if dirty {
@@ -306,9 +321,6 @@ func gcSetTLABRange(mp *mState, sp *gcSpan, bin int, baseP, endP unsafe.Pointer,
 	}
 	gcSetTLABPtr(&mp.tlab[bin][0], nil)
 	gcSetTLABPtr(&mp.tlab[bin][1], nil)
-	if sp.nalloc >= sp.nelems {
-		mp.mcache[bin] = nil
-	}
 }
 
 // gcCommitTLABRefill publishes the pre-committed counter increment and the new
@@ -557,7 +569,7 @@ func gcAllocObjectNoTrigger(size uintptr, noscan bool) unsafe.Pointer {
 		cls := gcSizeToClass(size)
 		return gcAllocSmall(mp, cls, ns)
 	}
-	p, _ := gcAllocLarge(mp, size, ns, true)
+	p, _ := gcAllocLarge(mp, size, ns, true, nil)
 	return p
 }
 
@@ -627,35 +639,7 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool, mode uintptr) unsa
 		}
 		return p
 	}
-	if canCollect {
-		gcSTWCheck()
-	}
-	if rtMultiM != 0 {
-		gcFlushLocalCounters(mp)
-	}
-	spanBytes, ok := gcAlignPage(size)
-	if !ok {
-		rtOOM()
-	}
-	if canCollect {
-		gcMaybeTrigger(spanBytes)
-		if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
-			gcAccountAssist(mp, spanBytes)
-		}
-	}
-	p, dirty := gcAllocLarge(mp, size, ns, needZero)
-	if rtDSimOn && canCollect {
-		dsimOnGCAllocSlow(mp, spanBytes)
-	}
-	if rate := gcMProfRate(); rate > 0 {
-		if profSize := gcMProfSize(size, spanBytes, noscan); gcMProfCharge(mp, profSize, rate, false) {
-			gcMProfSample(mp, p, profSize, rate)
-		}
-	}
-	if mode == 2 && dirty {
-		return unsafe.Pointer(uintptr(p) | 1)
-	}
-	return p
+	return gcAllocLargeWithTrigger(mp, size, noscan, mode, nil)
 }
 
 // gcAllocObject is the lock-free per-M TLAB fast path for small (<= 512 B)

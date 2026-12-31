@@ -404,6 +404,7 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 				slotIdx := (uint16(w) << 6) + bit
 				if sp.noscan == 0 {
 					memclrNoHeapPointers(unsafe.Add(sp.base, uintptr(slotIdx)*sp.elemSize), sp.elemSize)
+					gcHeapBitsSetSlotOnes(sp, slotIdx)
 				}
 				freed++
 				if slotIdx < firstFreed {

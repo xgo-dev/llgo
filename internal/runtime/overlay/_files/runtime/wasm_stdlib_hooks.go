@@ -504,7 +504,7 @@ func wasmReflectTypedslicecopy(elemT *rtABIType, dst, src wasmSliceHdr) int {
 func wasmReflectGrowslice(elemT *rtABIType, old wasmSliceHdr, num int) wasmSliceHdr {
 	rtCheckReflectNotInHeap(elemT, "Growslice")
 	var newCap int
-	nd := growsliceImpl(old.Data, old.Len, old.Cap, num, elemT.size, &newCap, elemT.ptrBytes == 0)
+	nd := growsliceImpl(old.Data, old.Len, old.Cap, num, elemT.size, unsafe.Pointer(elemT), &newCap, elemT.ptrBytes == 0)
 	return wasmSliceHdr{Data: nd, Len: old.Len, Cap: newCap}
 }
 

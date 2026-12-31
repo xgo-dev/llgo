@@ -693,15 +693,7 @@ func gcClearAllMarks() {
 
 //go:nosplit
 func gcScanObjectSlot(sp *gcSpan, slot uint16) {
-	if sp.noscan != 0 {
-		return
-	}
-	base := unsafe.Add(sp.base, uintptr(slot)*sp.elemSize)
-	scanSize := sp.elemSize
-	if sp.kind == gcSpanLarge && sp.reqSize > 0 && sp.reqSize < scanSize {
-		scanSize = sp.reqSize
-	}
-	gcShadeRangeWords(base, scanSize)
+	gcScanSpanObject(nil, sp, slot, false)
 }
 
 //go:nosplit
