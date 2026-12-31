@@ -853,7 +853,44 @@ jobs:
             [[ -n "$line" ]] && PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
 
-          go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
+          # Schedule heaviest packages first (LPT) so dag, irgate, overlay, and cmd/llgo
+          # start immediately while smaller packages pack into remaining CPU slots.
+          PRIORITY_PKGS=(
+            "github.com/xgo-dev/llgo/internal/dag"
+            "github.com/xgo-dev/llgo/internal/irgate"
+            "github.com/xgo-dev/llgo/internal/runtime/overlay"
+            "github.com/xgo-dev/llgo/cmd/llgo"
+            "github.com/xgo-dev/llgo/internal/llvmfmv"
+            "github.com/xgo-dev/llgo/internal/audit"
+            "github.com/xgo-dev/llgo/internal/lower"
+          )
+          ORDERED_PKGS=()
+          for pri in "${PRIORITY_PKGS[@]}"; do
+            for p in "${PKGS[@]}"; do
+              if [[ "$p" == "$pri" ]]; then
+                ORDERED_PKGS+=("$p")
+                break
+              fi
+            done
+          done
+          for p in "${PKGS[@]}"; do
+            seen=0
+            for pri in "${PRIORITY_PKGS[@]}"; do
+              if [[ "$p" == "$pri" ]]; then
+                seen=1
+                break
+              fi
+            done
+            if [[ "$seen" -eq 0 ]]; then
+              ORDERED_PKGS+=("$p")
+            fi
+          done
+          if [[ "${#ORDERED_PKGS[@]}" -ne "${#PKGS[@]}" ]]; then
+            echo "FAIL: Windows package ordering mismatch (ordered=${#ORDERED_PKGS[@]}, discovered=${#PKGS[@]})" >&2
+            exit 1
+          fi
+
+          go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${ORDERED_PKGS[@]}"
 
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
           "$TMP_DIR/llgo.exe" version
