@@ -196,6 +196,20 @@ func emitBuildFailedOutput(stdout io.Writer, pkgPath string, buildErr error, jso
 	_ = conv.Close()
 }
 
+func shouldPrintTestExitErr(outBytes []byte, runErr error) bool {
+	if runErr == nil {
+		return false
+	}
+	if len(outBytes) == 0 {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() != 1 {
+		return true
+	}
+	return false
+}
+
 func runTestBinaryWithOutput(
 	ctx context.Context,
 	cfg build.Config,
@@ -272,6 +286,9 @@ func runTestBinaryWithOutput(
 		if passed {
 			fmt.Fprintf(conv, "ok  \t%s\t%.3fs\n", tgt.pkgPath, dur.Seconds())
 		} else {
+			if shouldPrintTestExitErr(outBytes, runErr) {
+				fmt.Fprintf(conv, "%s\n", runErr)
+			}
 			fmt.Fprintf(conv, "\x16FAIL\t%s\t%.3fs\n", tgt.pkgPath, dur.Seconds())
 		}
 		conv.Exited(runErr)
@@ -285,6 +302,8 @@ func runTestBinaryWithOutput(
 			if outBytes[len(outBytes)-1] != '\n' {
 				_, _ = io.WriteString(cfg.Test.Stdout, "\n")
 			}
+		} else if !passed && stream && len(outBytes) > 0 && outBytes[len(outBytes)-1] != '\n' {
+			_, _ = io.WriteString(cfg.Test.Stdout, "\n")
 		}
 		if passed {
 			if !stream && isTestCoverageEnabled(cfg) {
@@ -295,6 +314,9 @@ func runTestBinaryWithOutput(
 			}
 			fmt.Fprintf(cfg.Test.Stdout, "ok  \t%s\t%.3fs\n", tgt.pkgPath, dur.Seconds())
 		} else {
+			if shouldPrintTestExitErr(outBytes, runErr) {
+				fmt.Fprintf(cfg.Test.Stdout, "%s\n", runErr)
+			}
 			fmt.Fprintf(cfg.Test.Stdout, "FAIL\t%s\t%.3fs\n", tgt.pkgPath, dur.Seconds())
 		}
 	}
