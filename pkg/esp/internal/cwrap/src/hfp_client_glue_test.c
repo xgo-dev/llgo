@@ -347,9 +347,14 @@ static void test_callback_events(void)
     p.prof_stat.state = ESP_HF_INIT_FAIL;
     cb_event(ESP_HF_CLIENT_PROF_STATE_EVT, &p);
     assert(s_hfp_on == 0 && s_hfp_pending == 0);
+    enable_ok();
+    s_hfp_on = 0;
+    s_hfp_pending = 0;
+    s_hfp_deiniting = 1;
     p.prof_stat.state = ESP_HF_DEINIT_FAIL;
     cb_event(ESP_HF_CLIENT_PROF_STATE_EVT, &p);
-    assert(s_hfp_deiniting == 0);
+    assert(s_hfp_deiniting == 0 && s_hfp_on == 1 && s_hfp_pending == 0);
+    assert(last_kind == 40 && last_status == ESP_HF_DEINIT_FAIL);
 
     enable_ok();
     assert(llgo_hfpclient_disable() == ESP_OK);

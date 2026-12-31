@@ -247,6 +247,10 @@ static void hfp_cb(esp_hf_client_cb_event_t event,
         } else if (st == ESP_HF_INIT_FAIL) {
             s_hfp_on = 0;
             s_hfp_pending = 0;
+        } else if (st == ESP_HF_DEINIT_FAIL) {
+            /* Deinit failed: the profile is still initialized. */
+            s_hfp_deiniting = 0;
+            s_hfp_on = 1;
         } else {
             s_hfp_deiniting = 0;
         }
