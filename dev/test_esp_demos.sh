@@ -126,6 +126,13 @@ is_selected() {
 out="$(mktemp -d "${TMPDIR:-/tmp}/esp-demos.XXXXXX")"
 trap 'rm -rf "$out"' EXIT
 
+# The DROM table check reads the finished image; build the checker once so
+# each demo build only pays for the scan.
+dromcheck=""
+if (cd "$root" && go build -o "$out/dromcheck" ./dev/dromcheck) 2>/dev/null; then
+	dromcheck="$out/dromcheck"
+fi
+
 built=0
 skipped=0
 failed=0
@@ -146,6 +153,17 @@ for entry in "${demos[@]}"; do
 	if (cd "$root/_demo/$dir" && "$root/dev/llgo.sh" build \
 		-target "$target" -goroutine-stack-size 8192 "${extra[@]}" -obin \
 		-o "$out/$name" .) >"$log" 2>&1; then
+		# The ESP32-S3 and ESP32-C3 flash profiles route the allow-listed Go
+		# tables into the DROM window: verify in the image that the section
+		# stayed read-only and that no pointer table was moved there.
+		if [[ -n "$dromcheck" && ( "$target" == esp32s3 || "$target" == esp32c3-flash ) ]]; then
+			if ! "$dromcheck" "$out/$name.elf" >>"$log" 2>&1; then
+				echo "FAIL $name ($label): DROM table check"
+				grep "FAIL" "$log" | head -5 | sed 's/^/  /'
+				failed=$((failed + 1))
+				continue
+			fi
+		fi
 		echo "PASS $name ($label)"
 		built=$((built + 1))
 	elif grep -qE 'cannot open .*/blobs/.*\.a: No such file or directory' "$log" &&

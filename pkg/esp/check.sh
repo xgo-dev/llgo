@@ -26,7 +26,10 @@
 #     turns the skip into a failure),
 #   - a type-check of both baremetal profiles
 #     (`go build -tags "llgo baremetal esp32s31"` and the esp32c3 profile),
-#   - cross-target builds of a few demos through dev/test_esp_demos.sh,
+#   - cross-target builds of a few demos through dev/test_esp_demos.sh; the
+#     ESP32-S3/ESP32-C3 flash images also go through dev/dromcheck, which
+#     verifies that the DROM window section is read-only and holds only
+#     value tables (no pointer table can be moved out of the GC root range),
 #   - an esp-emu smoke (the golden demos plus the early-panic and
 #     stack-guard suites) when esp-emu is installed; a skipped test is
 #     reported and fails the run, and ESP_REQUIRE_EMU=1 turns a missing

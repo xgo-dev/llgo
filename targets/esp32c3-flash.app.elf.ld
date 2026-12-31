@@ -51,6 +51,21 @@ SECTIONS
     __uart0_status = .;
     LONG(UART0_STATUS);
     . = ALIGN(4);
+  } > drom_seg
+
+  _data_off = 0x20
+            + SIZEOF(.rodata)
+            + 8;
+
+  /* Writable data: RAM segment, copied (not mapped) by the bootloader. */
+  .data ORIGIN(sram_seg) :
+  {
+    _data_start = .;
+    /* newlib's crt objects mark .init_array/.fini_array as WA, so they must
+       live in the writable RAM segment: placing them in .rodata made the
+       whole flash DROM output section W and dropped the read-only protection
+       of the DROM tables. */
+    . = ALIGN(4);
     __preinit_array_start = .;
     KEEP (*(.preinit_array))
     __preinit_array_end = .;
@@ -65,16 +80,6 @@ SECTIONS
     KEEP (*(.fini_array.*))
     __fini_array_end = .;
     . = ALIGN(4);
-  } > drom_seg
-
-  _data_off = 0x20
-            + SIZEOF(.rodata)
-            + 8;
-
-  /* Writable data: RAM segment, copied (not mapped) by the bootloader. */
-  .data ORIGIN(sram_seg) :
-  {
-    _data_start = .;
     *(.data .data.* .gnu.linkonce.d.*)
     *(.dram1 .dram1.*)
     SORT(CONSTRUCTORS)
