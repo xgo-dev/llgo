@@ -46,11 +46,11 @@ example.com) need another ~10-20 KiB of GC heap and do not fit yet.
 
 ```
 llgo build -target esp32c3-flash -goroutine-stack-size 6144 -obin -o app.bin .
+```
 
 `-goroutine-stack-size 6144` is what fits eleven goroutine stacks (one
 16 KiB main slot + ten 6 KiB singles) into the 80 KiB fiber arena;
 `dev/test_esp_demos.sh` carries the same per-demo override.
-```
 
 The demo is in the `dev/test_esp_demos.sh` matrix as
 `esp-http-c3:esp32c3-flash` (build smoke only).
