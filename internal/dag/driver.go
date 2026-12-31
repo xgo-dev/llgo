@@ -586,7 +586,7 @@ func (d *Driver) buildWithGraph(
 		Output:            outPath,
 		WorkDir:           cfg.Dir,
 		BuildMode:         toLinkerBuildMode(cfg.Mode),
-		CRTMode:           linkerCRT,
+		CRTMode:           effectiveCRT,
 		WindowsCRT:        linkerWinCRT,
 		HasCInterop:       hasCInterop,
 		LTOMode:           effectiveLinkerLTOMode(cfg, ltoEnabled),
