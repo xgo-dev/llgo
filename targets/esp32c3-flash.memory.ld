@@ -27,16 +27,17 @@ UART0_BAUD = 115200;
 
 /* The application console is the USB-Serial/JTAG CDC-ACM FIFO (esp-emu
  * follows --console usb-jtag). The early-panic writer
- * (runtime/internal/runtime/_wrap/earlypanic_riscv32.c) polls a 10-bit FIFO
- * fill count at bits 16..25 of the STATUS slot and writes bytes to the TX
- * slot; pointing both at the USJ EP1 pair makes the room count read as the
- * data-free flag (0 or 2), so the writer never blocks - bytes dropped when
- * the 64-byte packet is full are acceptable for a panic banner. UART0 at
- * 0x60000000 has no host-side listener on this target. */
+ * (runtime/internal/runtime/_wrap/earlypanic_riscv32.c) writes bytes to the
+ * TX slot and reads the room flag from the STATUS slot; point both at the
+ * USJ EP1 pair and mark the layout as USB-Serial/JTAG so the writer waits on
+ * EP1_CONF.serial_in_ep_data_free and flushes with wr_done. Without that
+ * flag the writer only fills the FIFO and never sends a short panic banner.
+ * UART0 at 0x60000000 has no host-side listener on this target. */
 UART0_CLKDIV_REG = 0x60000014;
 UART0_CLKDIV_VAL = CPU_FREQUENCY / UART0_BAUD;
 UART0_STATUS = 0x60043004;
 UART0_TX_ADDR = 0x60043000;
+__uart0_usbserial = 1;
 
 PROVIDE ( USB_SERIAL_JTAG = 0x60043000 );
 

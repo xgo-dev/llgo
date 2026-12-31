@@ -62,7 +62,10 @@ extern const uint8_t __uart0_status[];
  * The USB FIFO's room flag is EP1_CONF bit 1 (serial_in_ep_data_free) and a
  * packet holds 64 bytes, so writing without waiting for room drops bytes and
  * garbles the banner. */
-extern const uint32_t __uart0_usbserial[] __attribute__((weak));
+/* Use a byte-typed declaration: a uint32_t[] symbol has 4-byte alignment, so
+ * the optimizer may fold an address comparison against 1 (the absolute
+ * marker value in the flash linker scripts) to false. */
+extern const uint8_t __uart0_usbserial[] __attribute__((weak));
 
 static int early_usbserial(void) {
     return (uintptr_t)__uart0_usbserial == 1u;
@@ -79,6 +82,7 @@ void llgo_early_write(const char *s, uint32_t n) {
     fifo = (volatile uint8_t *)(uint32_t) * (const uint32_t *)&__uart0_tx_addr;
     status = (volatile uint32_t *)(uint32_t) * (const uint32_t *)&__uart0_status;
     if (early_usbserial()) {
+        volatile uint32_t *fifo32 = (volatile uint32_t *)fifo;
         while (off < n) {
             int spin = UART_SPIN;
             while ((*status & 2u) == 0 && spin-- > 0) {
@@ -87,7 +91,10 @@ void llgo_early_write(const char *s, uint32_t n) {
                 host_lost = 1; /* no host draining the FIFO; drop the rest */
                 return;
             }
-            *fifo = (uint8_t)s[off];
+            /* ep1.rdwr_byte is a 32-bit register: a byte store to the USJ
+             * FIFO is dropped on silicon, while the UART0 FIFO needs a byte
+             * store (a wider store garbles the stream under esp-emu). */
+            *fifo32 = (uint32_t)(uint8_t)s[off];
             off++;
         }
         return;
