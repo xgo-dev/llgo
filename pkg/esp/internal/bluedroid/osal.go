@@ -88,6 +88,8 @@ import (
 	"unsafe"
 
 	_ "unsafe"
+
+	"github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/osal"
 )
 
 // assocTimeoutAddr / authTimeoutAddr are the runtime addresses of the
@@ -871,26 +873,31 @@ func queueMsgWaiting(h uintptr) uint32 {
 // event groups
 // ---------------------------------------------------------------------------
 
-type eventGroup struct {
-	mu   sync.Mutex
-	bits uint32
-	wake chan struct{}
-}
-
 var (
 	egMu   sync.Mutex
-	egs    []*eventGroup
+	egs    []*osal.EventGroup
 	egDead = make(map[uintptr]bool, 64)
 )
+
+type s31OSALHooks struct{}
+
+func (s31OSALHooks) NowUs() uint64 { return uint64(time.Now().UnixMicro()) }
+func (s31OSALHooks) Yield() bool {
+	// Match the old egWaitBits park: a bounded sleep lets the timer/other
+	// fibers run without touching channels or Go timer objects.
+	time.Sleep(queuePollSlice)
+	return true
+}
+func (s31OSALHooks) CurrentTask() osal.TaskID { return osal.TaskID(curTaskValue()) }
 
 func allocEventGroup() uintptr {
 	egMu.Lock()
 	defer egMu.Unlock()
-	egs = append(egs, &eventGroup{wake: make(chan struct{})})
+	egs = append(egs, &osal.EventGroup{})
 	return uintptr(len(egs))
 }
 
-func egByHandle(h uintptr) *eventGroup {
+func egByHandle(h uintptr) *osal.EventGroup {
 	egMu.Lock()
 	defer egMu.Unlock()
 	if h == 0 || int(h) > len(egs) || egDead[h] {
@@ -910,12 +917,7 @@ func egSetBits(h uintptr, bits uint32) uint32 {
 	if eg == nil {
 		return 0
 	}
-	eg.mu.Lock()
-	eg.bits |= bits
-	// waiters poll (no channel broadcast - it allocated per set on the
-	// blob-task fibers)
-	eg.mu.Unlock()
-	return eg.bits
+	return eg.SetBits(bits)
 }
 
 func egClearBits(h uintptr, bits uint32) uint32 {
@@ -923,10 +925,7 @@ func egClearBits(h uintptr, bits uint32) uint32 {
 	if eg == nil {
 		return 0
 	}
-	eg.mu.Lock()
-	eg.bits &^= bits
-	eg.mu.Unlock()
-	return eg.bits
+	return eg.ClearBits(bits)
 }
 
 func egWaitBits(h uintptr, bitsToWait uint32, clear bool, all bool, tickMs uint32) uint32 {
@@ -936,32 +935,24 @@ func egWaitBits(h uintptr, bitsToWait uint32, clear bool, all bool, tickMs uint3
 	}
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
-	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
-	for {
-		eg.mu.Lock()
-		satisfied := eg.bits&bitsToWait != 0
-		if all {
-			satisfied = eg.bits&bitsToWait == bitsToWait
-		}
-		if satisfied {
-			got := eg.bits & bitsToWait
-			if clear {
-				eg.bits &^= bitsToWait
-			}
-			eg.mu.Unlock()
-			return got
-		}
-		eg.mu.Unlock()
-
-		if tickMs == 0 {
-			return 0
-		}
-		if tickMs != timeBlocking && !time.Now().Before(deadline) {
-			return 0
-		}
-		// Zero-allocation sleep-poll (blob-task fiber - see semTake).
-		time.Sleep(queuePollSlice)
+	forever := tickMs == timeBlocking
+	var timeoutUs uint64
+	if !forever {
+		timeoutUs = uint64(tickMs) * 1000
 	}
+	got := eg.Wait(s31OSALHooks{}, bitsToWait, clear, all, timeoutUs, forever, tickMs != 0)
+	// S31 historically returns the waited-bit subset (not the full mask) and
+	// zero on timeout, unlike the C3 helper's full-snapshot return.
+	if all {
+		if got&bitsToWait == bitsToWait {
+			return got & bitsToWait
+		}
+		return 0
+	}
+	if got&bitsToWait != 0 {
+		return got & bitsToWait
+	}
+	return 0
 }
 
 // ---------------------------------------------------------------------------
