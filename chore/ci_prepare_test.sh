@@ -420,7 +420,21 @@ win_gate_run = "\n".join(str(s.get("run", "")) for s in jobs["windows-gate"]["st
 assert "--stage fast" in win_run and "--stage curated" in win_gate_run, (
     "windows and windows-gate must together cover --stage fast and --stage curated"
 )
-print("PASS [package discovery & windows split]: clean go list ./... and balanced windows fast+curated stages verified")
+assert "ORDERED_PKGS" in win_run and "Windows package ordering mismatch" in win_run, (
+    "windows job must apply fail-closed LPT package ordering"
+)
+setup_go_raw = open(os.path.join(root, ".github/actions/setup-go/action.yml"), encoding="utf-8").read()
+assert "Add-MpPreference -ExclusionPath" in setup_go_raw, (
+    "setup-go must configure best-effort Windows Defender exclusions on Windows runners"
+)
+setup_clang_raw = open(os.path.join(root, ".github/actions/setup-clang/action.yml"), encoding="utf-8").read()
+assert "llgo-llvm-slim-" in setup_clang_raw and "llgo-llvm-archives" not in setup_clang_raw, (
+    "setup-clang must cache the extracted slim Windows LLVM directory rather than re-extracting the .tar.xz archive"
+)
+assert '"llvm-config.exe"' in setup_clang_raw and "llvm-config --version" in setup_clang_raw, (
+    "setup-clang must keep and verify llvm-config.exe in the slim Windows toolchain"
+)
+print("PASS [package discovery, windows LPT & defender/slim-llvm]: verified")
 
 # 11. Validate compat.yml workflow invariants and sharded compat runners.
 compat_path = os.path.join(root, ".github/workflows/compat.yml")
@@ -480,7 +494,7 @@ compat_gate_base = {
     "SUITE": "all",
     "COMPAT_STD_RESULT": "success",
     "COMPAT_TSAN_RESULT": "success",
-    "COMPAT_GOROOT_RESULT": "skipped",
+    "COMPAT_GOROOT_RESULT": "success",
     "COMPAT_EXTRAS_RESULT": "success",
     "WINDOWS_STD_RESULT": "success",
     "WINDOWS_GOROOT_E2E_RESULT": "success",
@@ -493,15 +507,16 @@ compat_gate_base = {
 compat_gate_cases = [
     ("pr_all_required_success_pass", 0, {}),
     ("pr_tsan_failure_fail", 1, {"COMPAT_TSAN_RESULT": "failure"}),
+    ("pr_goroot_skipped_fail", 1, {"COMPAT_GOROOT_RESULT": "skipped"}),
     ("pr_arm64_gate_skipped_fail", 1, {"LINUX_ARM64_GATE_RESULT": "skipped"}),
     ("pr_cancelled_fail", 1, {"SELF_HOST_RESULT": "cancelled"}),
     ("pr_doc_only_skip_pass", 0, {
         "RUN_CODE_CI": "false", "SUITE": "none",
         "COMPAT_STD_RESULT": "skipped", "COMPAT_TSAN_RESULT": "skipped",
-        "COMPAT_EXTRAS_RESULT": "skipped", "WINDOWS_STD_RESULT": "skipped",
-        "WINDOWS_GOROOT_E2E_RESULT": "skipped", "LINUX_ARM64_PACKAGES_RESULT": "skipped",
-        "LINUX_ARM64_GATE_RESULT": "skipped", "EMBEDDED_WASM_RESULT": "skipped",
-        "SELF_HOST_RESULT": "skipped",
+        "COMPAT_GOROOT_RESULT": "skipped", "COMPAT_EXTRAS_RESULT": "skipped",
+        "WINDOWS_STD_RESULT": "skipped", "WINDOWS_GOROOT_E2E_RESULT": "skipped",
+        "LINUX_ARM64_PACKAGES_RESULT": "skipped", "LINUX_ARM64_GATE_RESULT": "skipped",
+        "EMBEDDED_WASM_RESULT": "skipped", "SELF_HOST_RESULT": "skipped",
     }),
     ("schedule_macos_skipped_fail", 1, {"EVENT_NAME": "schedule", "MACOS_COMPAT_RESULT": "skipped"}),
     ("schedule_all_including_macos_pass", 0, {"EVENT_NAME": "schedule", "MACOS_COMPAT_RESULT": "success"}),
@@ -518,12 +533,12 @@ print(f"PASS [compat-gate]: needs={sorted(compat_gate_needs)} and {len(compat_ga
 assert compat_jobs["compat-std"]["strategy"]["matrix"]["shard"] == [1, 2, 3, 4], "compat-std must have 4 shards"
 assert compat_jobs["windows-std"]["strategy"]["matrix"]["shard"] == [1, 2, 3], "windows-std must have 3 shards"
 goroot_inc = compat_jobs["compat-goroot"]["strategy"]["matrix"]["include"]
-assert len(goroot_inc) == 4, f"compat-goroot must have 4 shards, got {len(goroot_inc)}"
+assert len(goroot_inc) == 5, f"compat-goroot must have 5 shards, got {len(goroot_inc)}"
 assert {e["profile"] for e in goroot_inc} == {"compile-errorcheck-nonrun", "run-shard"}
 run_shards = sorted((e["shard"], e["shards"]) for e in goroot_inc if e["profile"] == "run-shard")
-assert run_shards == [(1, 3), (2, 3), (3, 3)], f"unexpected compat-goroot run shards: {run_shards}"
-assert compat_jobs["compat-goroot"]["if"] == "needs.prepare.outputs.suite == 'goroot'", (
-    f"compat-goroot must be shielded on default all runs and enabled on suite=goroot, got {compat_jobs['compat-goroot'].get('if')!r}"
+assert run_shards == [(1, 4), (2, 4), (3, 4), (4, 4)], f"unexpected compat-goroot run shards: {run_shards}"
+assert compat_jobs["compat-goroot"]["if"] == "needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'goroot'", (
+    f"compat-goroot must run on default all and suite=goroot runs, got {compat_jobs['compat-goroot'].get('if')!r}"
 )
 win_goroot_job = compat_jobs["windows-goroot-e2e"]
 assert win_goroot_job["if"] == "needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'windows' || needs.prepare.outputs.suite == 'goroot'", (
@@ -540,7 +555,7 @@ assert 'if [[ "${SUITE:-}" != "goroot" ]]; then' in win_goroot_run, (
 assert 'if [[ "${SUITE:-}" == "goroot" ]]; then' in win_goroot_run, (
     "windows-goroot-e2e must gate ci_compat_goroot.sh behind SUITE == goroot"
 )
-print("PASS [compat.yml matrices & goroot shielding]: compat-std=4, compat-goroot=4 (suite=goroot only), windows-std=3, windows-goroot-e2e gated")
+print("PASS [compat.yml matrices & goroot gating]: compat-std=4, compat-goroot=5 (all+goroot, required in gate), windows-std=3, windows-goroot-e2e gated")
 
 # Verify blocking promotions (no continue-on-error on self-host or embedded-wasm WASI smoke).
 assert not compat_jobs["self-host"].get("continue-on-error"), "self-host must be blocking (no continue-on-error)"

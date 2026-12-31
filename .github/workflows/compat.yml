@@ -218,10 +218,7 @@ jobs:
   compat-goroot:
     name: Compatibility GOROOT/test (Linux ${{ matrix.label }})
     needs: prepare
-    # Offloaded to llgo-compat/ci-dev (goroot.yml) while build/run pipeline
-    # parallelism optimization is in progress (#3677); keep definition intact
-    # and runnable via manual workflow_dispatch (suite=goroot).
-    if: needs.prepare.outputs.suite == 'goroot'
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'goroot'
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
     timeout-minutes: 30
     strategy:
@@ -232,18 +229,22 @@ jobs:
             profile: compile-errorcheck-nonrun
             shard: 1
             shards: 1
-          - label: run-1-of-3
+          - label: run-1-of-4
             profile: run-shard
             shard: 1
-            shards: 3
-          - label: run-2-of-3
+            shards: 4
+          - label: run-2-of-4
             profile: run-shard
             shard: 2
-            shards: 3
-          - label: run-3-of-3
+            shards: 4
+          - label: run-3-of-4
             profile: run-shard
             shard: 3
-            shards: 3
+            shards: 4
+          - label: run-4-of-4
+            profile: run-shard
+            shard: 4
+            shards: 4
     steps:
       - uses: actions/checkout@v7
 
@@ -1011,6 +1012,7 @@ jobs:
             required=(
               "compat-std:${COMPAT_STD_RESULT}"
               "compat-tsan:${COMPAT_TSAN_RESULT}"
+              "compat-goroot:${COMPAT_GOROOT_RESULT}"
               "compat-extras:${COMPAT_EXTRAS_RESULT}"
               "windows-std:${WINDOWS_STD_RESULT}"
               "windows-goroot-e2e:${WINDOWS_GOROOT_E2E_RESULT}"
