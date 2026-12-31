@@ -1,0 +1,9 @@
+package main
+
+// Copy to creds_local.go (gitignored) and set your AP credentials and the
+// base URL of the HTTP server that hosts app-v2.bin and app-bad.bin.
+func init() {
+	wifiSSID = "h"
+	wifiPassword = "YOUR_WIFI_PASSWORD"
+	otaBaseURL = "http://YOUR_MAC_IP:8000"
+}

@@ -1,0 +1,43 @@
+c3 start
+uart0 refused: true
+uart1 init ok: true
+uart write: 4 true
+uart read: 4 true
+uart data: loop
+uart1 deinit ok: true
+spi init ok: true
+spi xfer ok: true rx0: 255 rx1: 255
+spi actual kHz: 10000 true
+spi deinit ok: true
+ledc timer ok: true
+ledc channel ok: true
+ledc duty ok: true
+ledc duty read: 512 true
+ledc stop ok: true
+ledc ch6 refused: true
+rmt tx ok: true
+rmt rx ok: true
+rmt send ok
+rmt recv: 0 false
+rmt recv err: esp/rmt: timeout (code 263)
+rmt tx2 refused: true
+i2s new ok: true
+i2s cfg ok: true
+i2s enable ok: true
+i2s disable ok: true
+i2s close ok: true
+i2s duplex new ok: true true
+i2s duplex cfg ok: true true
+i2s duplex enable ok: true true
+i2s duplex write: 256 true
+i2s duplex read: 0 false
+i2s duplex match: false offset: -1
+i2s duplex disable ok: true true
+i2s duplex close ok: true true
+adc init ok: true
+adc cfg ok: true
+adc raw: 2048 true
+adc mv: 1398 true
+adc efuse ver: 1 true
+adc deinit ok: true
+c3 done

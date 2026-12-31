@@ -1,4 +1,4 @@
-//go:build !llgo || baremetal
+//go:build !llgo || (baremetal && !esp32s31 && !esp32s3)
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -37,4 +37,13 @@ func setg(gp *g) {
 
 func currentGUsesLifecycle() bool {
 	return false
+}
+
+// currentGRaw returns the G published on this hart without getg's bootstrap
+// allocation. The collector's stack scan and the early panic reporter run in
+// contexts where that lazy creation must not happen. Single-hart targets
+// answer from their only slot; the ESP32-S31 keeps one slot per HP core
+// (g_esp32s31.go).
+func currentGRaw() *g {
+	return currentG
 }

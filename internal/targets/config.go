@@ -1,5 +1,7 @@
 package targets
 
+import "strconv"
+
 // Config represents a complete target configuration after inheritance resolution
 type Config struct {
 	// Target identification
@@ -25,6 +27,11 @@ type Config struct {
 	WasmMaxMemory     uint64 `json:"wasm-max-memory"`
 	WasmStackSize     uint64 `json:"wasm-stack-size"`
 
+	// DefaultStackSize is the target's default goroutine/pthread stack size
+	// (TinyGo heritage). Zero inherits the parent's value. The baremetal fiber
+	// scheduler uses it as its goroutine stack default.
+	DefaultStackSize uint64 `json:"default-stack-size"`
+
 	// Compiler and linker configuration
 	Libc         string   `json:"libc"`
 	RTLib        string   `json:"rtlib"`
@@ -43,6 +50,11 @@ type Config struct {
 	BinaryFormat string `json:"binary-format"`
 	// UF2 configuration
 	UF2FamilyID string `json:"uf2-family-id"`
+
+	// FlashSize is the flash capacity in MiB that the ESP image header
+	// advertises (spi_speed_size high nibble). Zero keeps the format
+	// default.
+	FlashSize int `json:"flash-size"`
 
 	// Flash and deployment configuration
 	FlashMethod       string `json:"flash-method"`  // values: command, openocd, msd
@@ -82,9 +94,15 @@ func (c *Config) IsEmpty() bool {
 	return c.Name == "" && c.LLVMTarget == "" && c.GOOS == "" && c.GOARCH == ""
 }
 
+// FormatDetail returns the per-format detail string: the UF2 family ID for
+// uf2 targets, and the flash size in MiB (e.g. "16") for ESP image formats
+// when the target sets flash-size.
 func (c *Config) FormatDetail() string {
 	if c.BinaryFormat == "uf2" {
 		return c.UF2FamilyID
+	}
+	if c.FlashSize > 0 {
+		return strconv.Itoa(c.FlashSize)
 	}
 	return ""
 }

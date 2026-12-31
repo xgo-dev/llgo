@@ -575,7 +575,9 @@ func (p *TypeInfoRiscv32) SupportByVal() bool {
 }
 
 func (p *TypeInfoRiscv32) SkipEmptyParams() bool {
-	return true
+	// Keep the first zero-sized parameter in a register slot (like Xtensa)
+	// so a zero-sized method receiver matches the interface data-word ABI.
+	return false
 }
 
 func (p *TypeInfoRiscv32) IsWrapType(ctx llvm.Context, ftyp llvm.Type, typ llvm.Type, index int) bool {
@@ -596,6 +598,19 @@ func (p *TypeInfoRiscv32) GetTypeInfo(ctx llvm.Context, ftyp llvm.Type, typ llvm
 	}
 	info.Size = p.Sizeof(typ)
 	info.Align = p.Alignof(typ)
+	if info.Size == 0 {
+		if index == 0 {
+			return info
+		}
+		if index == 1 {
+			info.Kind = AttrPointer
+			info.Type1 = llvm.PointerType(typ, 0)
+			return info
+		}
+		info.Kind = AttrVoid
+		info.Type1 = ctx.VoidType()
+		return info
+	}
 	switch typ.TypeKind() {
 	case llvm.StructTypeKind, llvm.ArrayTypeKind:
 		n := elementTypesCount(typ)

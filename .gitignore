@@ -10,7 +10,22 @@
 *.a
 !runtime/internal/clite/ffi/wasm32/libffi.a
 !runtime/internal/clite/ffi/wasm64/libffi.a
+!runtime/internal/clite/ffi/riscv32/libffi.a
+!runtime/internal/clite/ffi/riscv32-f/libffi.a
+# Closed-source ESP-IDF/wakenet/opus/mbedtls archives shipped for baremetal builds
+!pkg/esp/internal/blobs/esp32c3/_lib/*.a
+!pkg/esp/internal/blobs/esp32s3/_lib/*.a
+!pkg/esp/internal/blobs/esp32s31/_lib/*.a
+!pkg/esp/internal/mbedtls/_lib/*.a
+!pkg/esp/internal/mbedtls/_lib-f/*.a
+!pkg/esp/internal/mbedtls/_lib-s3/*.a
+!pkg/esp/internal/espsr/_lib/*.a
+!pkg/esp/internal/espsr/_lib-s3/*.a
+!pkg/esp/internal/opus/_lib/*.a
+!pkg/esp/internal/opus/_lib-s3/*.a
 
+llgo
+llgo.local
 test.db
 demo.ll
 llgo_autogen*.ll
@@ -63,3 +78,10 @@ go.work*
 *.uf2
 *.img
 *.zip
+*.stamp
+
+# Build intermediates
+*.o
+*.obj
+pkg/esp/internal/espsr/scripts/obj/
+pkg/esp/internal/espsr/scripts/obj-s3/

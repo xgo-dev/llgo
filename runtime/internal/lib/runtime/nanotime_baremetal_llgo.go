@@ -1,4 +1,4 @@
-//go:build baremetal
+//go:build baremetal && go1.23 && (!llgo || !llgo.baremetal.fiber || nogc)
 
 package runtime
 

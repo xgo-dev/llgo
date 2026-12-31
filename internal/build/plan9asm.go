@@ -154,7 +154,7 @@ func compileSelectedPkgSFiles(ctx *context, aPkg *aPackage, pkg *packages.Packag
 			lowerLargeAggregates(ctx.prog, mod)
 			ctx.cTransformer.TransformModule(pkg.PkgPath, mod)
 		}
-		applySizeOptimizationAttributes(mod, ctx.buildConf.OptLevel)
+		applySizeOptimizationAttributes(mod, ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
 		if err := externalizePlan9DataGlobals(aPkg.LPkg.Module(), mod, ctx.prog.TargetData()); err != nil {
 			mod.Dispose()
 			return nil, fmt.Errorf("%s: bind DATA globals from %s: %w", pkg.PkgPath, sfile, err)

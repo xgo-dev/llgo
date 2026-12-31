@@ -1,0 +1,22 @@
+m3 start
+gpio dir ok: true
+gpio set hi ok: true read: true
+gpio set lo ok: true read: false
+gpio toggle ok: true read: true
+gpio gap rejected: true
+wdt enable ok: true enabled: true
+wdt after disable: false
+uart0 refused: true
+uart1 init ok: true
+uart write: 4 true
+uart read: 4 true
+uart data: loop
+uart1 deinit ok: true
+i2c bus ok: true
+i2c scan ok: true
+i2c close ok: true
+spi init ok: true
+spi xfer ok: true rx0: 255 rx1: 255
+spi actual kHz: 10000 true
+spi deinit ok: true
+m3 done

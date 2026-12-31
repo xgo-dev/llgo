@@ -33,10 +33,10 @@ func TestBoundsCheckModesIR(t *testing.T) {
 	if !strings.Contains(unchecked, "AssertNilDeref") {
 		t.Error("unchecked *array slice lost its nil check")
 	}
-	panicPath := regexp.MustCompile(`(?m)^[ \t]+br i1 %[0-9]+, label %(_llgo_[0-9]+), label %_llgo_[0-9]+\n\n(_llgo_[0-9]+):.*\n[ \t]+call void @"[^"]*PanicIndex"\([^\n]*\)\n[ \t]+br label %(_llgo_[0-9]+)$`)
+	panicPath := regexp.MustCompile(`(?m)^[ \t]+br i1 %[0-9]+, label %(_llgo_[0-9]+), label %_llgo_[0-9]+\n\n(_llgo_[0-9]+):.*\n[ \t]+call void @"[^"]*PanicIndex(?:Site)?"\([^\n]*\)\n[ \t]+unreachable$`)
 	match := panicPath.FindStringSubmatch(checked)
-	if len(match) == 0 || match[1] != match[2] || match[2] != match[3] {
-		t.Error("checked IR does not isolate PanicIndex in a non-returning failure branch")
+	if len(match) == 0 || match[1] != match[2] {
+		t.Error("checked IR does not isolate PanicIndexSite in a non-returning failure branch")
 	}
 	if got := strings.Count(unchecked, "select i1"); got < 4 {
 		t.Errorf("unchecked IR contains %d select operations, want at least 4", got)
@@ -203,11 +203,10 @@ func TestSignedIndexUsesUnsignedCompare(t *testing.T) {
 	if got := strings.Count(ir, "icmp uge"); got != 3 {
 		t.Errorf("signed/unsigned index IR contains %d icmp uge, want 3:\n%s", got, ir)
 	}
-	if !strings.Contains(ir, "PanicIndex\"") {
-		t.Errorf("signed index IR does not call PanicIndex:\n%s", ir)
-	}
-	if !strings.Contains(ir, "PanicIndexU\"") {
-		t.Errorf("unsigned index IR does not call PanicIndexU:\n%s", ir)
+	// Both the signed and the unsigned site carry the fail block's address
+	// through PanicIndexSite (see checkIndex's non-extended emit).
+	if !strings.Contains(ir, "PanicIndexSite\"") {
+		t.Errorf("index IR does not call PanicIndexSite:\n%s", ir)
 	}
 }
 
@@ -346,4 +345,57 @@ func boundsCheckModeIR(t *testing.T, disable bool) string {
 	b.Return()
 	b.EndBuild()
 	return pkg.String()
+}
+
+func TestBoundsCheckFallbackWithoutPanicIndexSite(t *testing.T) {
+	// Older runtime roots may not define the optional PanicIndexSite entry.
+	// Bounds checks must still lower to the standard signed/unsigned panic
+	// helpers instead of panicking during compilation.
+	prog := ssa.NewProgram(&ssa.Target{GOOS: "linux", GOARCH: "386"})
+	t.Cleanup(prog.Dispose)
+	rt := types.NewPackage(ssa.PkgRuntime, "runtime")
+	addPanic := func(name string, idxType types.Type) {
+		params := types.NewTuple(
+			types.NewVar(0, nil, "x", idxType),
+			types.NewVar(0, nil, "y", types.Typ[types.Int]),
+		)
+		sig := types.NewSignatureType(nil, nil, nil, params, nil, false)
+		rt.Scope().Insert(types.NewFunc(0, rt, name, sig))
+	}
+	addPanic("PanicIndex", types.Typ[types.Int])
+	addPanic("PanicIndexU", types.Typ[types.Uint])
+	nilSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(types.NewVar(0, nil, "b", types.Typ[types.Bool])), nil, false)
+	rt.Scope().Insert(types.NewFunc(0, rt, "AssertNilDeref", nilSig))
+	prog.SetRuntime(rt)
+
+	pkg := prog.NewPackage("bounds", "example.com/bounds")
+	for _, tc := range []struct {
+		name string
+		idx  types.Type
+		want string
+	}{
+		{"signed", types.Typ[types.Int], "PanicIndex\""},
+		{"unsigned", types.Typ[types.Uint], "PanicIndexU\""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := types.NewTuple(
+				types.NewVar(0, nil, "a", types.NewPointer(types.NewArray(types.Typ[types.Byte], 4))),
+				types.NewVar(0, nil, "i", tc.idx),
+			)
+			sig := types.NewSignatureType(nil, nil, nil, params, nil, false)
+			fn := pkg.NewFunc("check_"+tc.name, sig, ssa.GoDecl)
+			b := fn.MakeBody(1)
+			b.IndexAddr(fn.Param(0), fn.Param(1))
+			b.Return()
+			b.EndBuild()
+			ir := pkg.String()
+			if !strings.Contains(ir, tc.want) {
+				t.Fatalf("fallback IR missing %s:\n%s", tc.want, ir)
+			}
+			if strings.Contains(ir, "PanicIndexSite") {
+				t.Fatalf("fallback IR unexpectedly references PanicIndexSite:\n%s", ir)
+			}
+		})
+	}
 }

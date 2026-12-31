@@ -1609,3 +1609,24 @@ entry:
 		t.Fatalf("lowered width-return module is invalid: %v\n%s", err, mod.String())
 	}
 }
+
+func TestRiscv32ZeroSizeFirstParamKeepsRegisterSlot(t *testing.T) {
+	llvm.InitializeAllTargets()
+	llvm.InitializeAllTargetMCs()
+	llvm.InitializeAllTargetInfos()
+	prog := llssa.NewProgram(nil)
+	defer prog.Dispose()
+	tr := NewTransformer(prog, "riscv32-unknown-elf", "ilp32", false)
+	if tr.sys.SkipEmptyParams() {
+		t.Fatal("RV32 must keep the first empty parameter slot for zero-size receivers")
+	}
+	ctx := llvm.NewContext()
+	defer ctx.Dispose()
+	empty := ctx.StructType(nil, false)
+	ftyp := llvm.FunctionType(ctx.VoidType(), []llvm.Type{empty, ctx.Int32Type(), empty}, false)
+	checkTypeInfo(t, tr, empty, 1, AttrPointer, "ptr")
+	checkTypeInfo(t, tr, empty, 3, AttrVoid, "void")
+	if info := tr.GetTypeInfo(ctx, ftyp, empty, 0); info.Kind != AttrNone {
+		t.Fatalf("empty return changed kind: %v", info.Kind)
+	}
+}

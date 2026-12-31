@@ -1,6 +1,10 @@
 {
-	"inherits": ["esp32c3-basic"],
-	"extra-files": ["targets/device/esp/esp32c3.S"],
-	"linkerscript": "targets/esp32c3-flash.ld",
-	"binary-format": "esp32c3-flash"
+	"inherits": [
+		"esp32c3-flash-basic"
+	],
+	"default-stack-size": 8192,
+	"extra-files": [
+		"targets/device/esp/esp32c3.c",
+		"targets/device/esp/esp32c3-flash.c"
+	]
 }

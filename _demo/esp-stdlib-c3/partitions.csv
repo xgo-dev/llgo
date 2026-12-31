@@ -1,0 +1,9 @@
+# ESP32-C3 layout for the stdlib demo: the bootloader on this board is
+# configured for a 2 MiB flash (SPI Flash Size : 2MB) and rejects any
+# partition beyond 0x200000, so the factory app partition is enlarged from
+# the default 1 MiB to 0x1F0000 (ends at 0x200000). nvs and phy_init stay at
+# their default offsets, so the other demos and pkg/esp/nvs keep working.
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x6000,
+phy_init, data, phy,     0xf000,  0x1000,
+factory,  app,  factory, 0x10000, 0x1F0000,

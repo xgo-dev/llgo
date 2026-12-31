@@ -735,6 +735,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err := validatePCLNMode(conf); err != nil {
 		return nil, err
 	}
+	if err := validateBaremetalFiber(conf, &export); err != nil {
+		return nil, err
+	}
 	resolveTestPthreadStackSize(conf)
 	if err := validateWASIThreads(conf); err != nil {
 		return nil, err
@@ -754,6 +757,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if conf.AppExt == "" {
 		conf.AppExt = defaultAppExt(conf)
 	}
+	purgeStaleOutputs(conf)
 	applyBuildModeCompileFlags(conf.BuildMode, export.Toolchain, &export)
 	if err := resolveDebugArtifactMode(conf, &export); err != nil {
 		return nil, err
@@ -827,6 +831,37 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 	goBuildFlags = append(goBuildFlags, loaderFlags...)
 	ownsOverlay := conf.sourceOverlayFile == ""
+	// Resolve the source toolchain before the overlay is materialized: the
+	// driver-visible runtime patches (//llgo:driver) join conf.SourceOverlay
+	// and must be part of this one materialization. The result is reused for
+	// the patch wiring below, so both views select identical files.
+	sourceGo, err := resolveSourceGoConfig(commandEnv{dir: dir, environ: withEnv(commands.environ, "GOOS="+conf.Goos, "GOARCH="+conf.Goarch)}, conf.GOEXPERIMENT, conf.GoFlagsParsed, goBuildFlags...)
+	if err != nil {
+		return nil, err
+	}
+	sourceCgoEnabled := sourceGo.CGO_ENABLED == "1"
+	driverPatchFiles, driverDelivered, err := driverPatchOverlayForRuntime(env.LLGoRuntimeDir(), sourceGo.GOROOT, sourcePatchBuildContext{
+		goos:       conf.Goos,
+		goarch:     conf.Goarch,
+		goversion:  sourceGo.GOVERSION,
+		toolTags:   sourceGo.toolTags,
+		buildFlags: goBuildFlags,
+		targetTags: export.BuildTags,
+		cgoEnabled: &sourceCgoEnabled,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(driverPatchFiles) != 0 {
+		merged := make(map[string]SourceOverlayFile, len(conf.SourceOverlay)+len(driverPatchFiles))
+		for name, file := range conf.SourceOverlay {
+			merged[name] = file
+		}
+		for name, file := range driverPatchFiles {
+			merged[name] = file
+		}
+		conf.SourceOverlay = merged
+	}
 	overlayFile, err := prepareSourceOverlay(conf)
 	if err != nil {
 		return nil, err
@@ -889,6 +924,10 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	prog.EnableCooperativeSafepoints(wasmGC || wasmWorkers.Enabled())
 	if conf.PthreadStackSize > 0 {
 		prog.SetPthreadStackSize(uint64(conf.PthreadStackSize))
+	} else if stack := fiberDefaultGoroutineStackSize(conf, &export); stack > 0 {
+		// Baremetal fiber targets take their goroutine stack size from the
+		// target default-stack-size; an explicit stack size always wins.
+		prog.SetPthreadStackSize(stack)
 	}
 	prog.EnableLTOPluginMarkers(conf.LTOPlugin.Enabled())
 	prog.EnableCodeViewDebugInfo(emitCodeView)
@@ -899,6 +938,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	prog.EnableFuncInfoSites(shouldEnablePCLNSites(conf, funcInfo))
 	sizes := func(sizes types.Sizes, _, _ string) types.Sizes {
 		sizes = effectiveTypeSizes(sizes, export.WasmProfile)
+		sizes = targetTypeSizes(prog, sizes)
 		return prog.TypeSizes(sizes)
 	}
 	dedup := packages.NewDeduper()
@@ -935,7 +975,10 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if patterns == nil {
 		patterns = []string{"."}
 	}
-	sourceGo, err := resolveSourceGoConfig(commandEnv{dir: cfg.Dir, environ: cfg.Env}, conf.GOEXPERIMENT, conf.GoFlagsParsed, cfg.BuildFlags...)
+	if conf.GoFlagsParsed {
+		cfg.Env = withEnv(cfg.Env, "GOFLAGS= ")
+	}
+	sourceGo, err = resolveSourceGoConfig(commandEnv{dir: cfg.Dir, environ: cfg.Env}, conf.GOEXPERIMENT, conf.GoFlagsParsed, cfg.BuildFlags...)
 	if err != nil {
 		return nil, err
 	}
@@ -990,7 +1033,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		}
 	}
 	var llgoFiles map[string][]string
-	sourceCgoEnabled := sourceGo.CGO_ENABLED == "1"
+	// sourceCgoEnabled was resolved above for the driver patch view; the same
+	// pointer is shared with the GOROOT patch view below.
 	sourceTargetTags := slices.Clone(export.BuildTags)
 	if embeddedSizePruningConfig(conf, export, frontendOptions) {
 		sourceTargetTags = append(sourceTargetTags, "llgo.size.embedded")
@@ -1028,6 +1072,23 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		return nil, err
 	}
 	dedup.SetLLGoFiles(llgoFiles)
+
+	// Patch files marked //llgo:driver were already folded into the driver's
+	// -overlay view before it materialized (see the sourceGo hoist above);
+	// the driver delivers them to the parser through CompiledGoFiles, so the
+	// LLGo-only llgoFiles list must not repeat them - a second copy would
+	// redeclare the declarations.
+	if len(driverDelivered) != 0 {
+		if files := llgoFiles["runtime"]; len(files) != 0 {
+			kept := files[:0]
+			for _, file := range files {
+				if !slices.Contains(driverDelivered, file) {
+					kept = append(kept, file)
+				}
+			}
+			llgoFiles["runtime"] = kept
+		}
+	}
 	cfg.ParseFile = func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
 		if data, ok := conf.Overlay[filename]; ok {
 			src = data
@@ -1137,6 +1198,12 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		return nil, err
 	}
 
+	if len(altPkgs) == 0 {
+		// Loading the runtime normally fails loudly; a silent empty result
+		// would index out of range three lines down.
+		return nil, fmt.Errorf("runtime packages %s: no packages loaded (build tags %q)",
+			strings.Join(altPkgPaths, " "), conf.Tags)
+	}
 	prog.SetRuntime(altPkgs[0].Types)
 	var pythonPackage *types.Package
 	if python := dedup.Check(llssa.PkgPython); python != nil {
@@ -1155,6 +1222,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		buildMode |= ssa.NaiveForm
 	}
 	prog.SetDebugInfoOptimized(passOpt && conf.OptLevel != optlevel.O0)
+	if len(initial) == 0 {
+		return nil, fmt.Errorf("no Go packages loaded for build (check go.mod Go version and package path)")
+	}
 	progSSA := ssa.NewProgram(initial[0].Fset, buildMode)
 	// Register codec declarations before creating SSA packages.
 	var binaryCodecPackages map[*types.Package]bool
@@ -2057,6 +2127,21 @@ func applyWasmGCLinkFlags(conf *Config, export *crosscompile.Export) {
 	}
 }
 
+// targetTypeSizes reconciles the go/types layout with the target ABI. On
+// 32-bit targets whose ABI aligns 64-bit scalars to eight bytes (arm, riscv32)
+// LLVM lays out ordinary Go aggregates with that alignment while gc's arm
+// sizes record four-byte alignment. unsafe.Sizeof/Offsetof constants, the
+// runtime type metadata and map buckets must describe the same bytes the code
+// generator writes, so use the eight-byte alignment gc's amd64p32 port records
+// for the same word size.
+func targetTypeSizes(prog llssa.Program, sizes types.Sizes) types.Sizes {
+	if prog.GoWordSize() == 4 && sizes != nil &&
+		prog.AlignOf(prog.Int64()) > uint64(sizes.Alignof(types.Typ[types.Int64])) {
+		return types.SizesFor("gc", "amd64p32")
+	}
+	return sizes
+}
+
 func effectiveTypeSizes(sizes types.Sizes, profile crosscompile.WasmProfile) types.Sizes {
 	switch profile {
 	case crosscompile.WasmProfileJ32, crosscompile.WasmProfileJ64, crosscompile.WasmProfileW32:
@@ -2542,12 +2627,14 @@ func buildAllPkgs(ctx *context, pkgs []*aPackage, verbose bool) ([]*aPackage, er
 
 	// Cross builds still defer all runtime preparation until ordinary package
 	// results show it is needed; unused target runtimes must remain untouched.
+	// The baremetal fiber scheduler always links the runtime for RunMain, so
+	// its targets always build it.
 	if err := buildPackageGroup(ctx, normalTasks, verbose); err != nil {
 		return nil, err
 	}
 	needRuntime, needPyInit := packageRuntimeNeeds(normalTasks)
 
-	if needRuntime || needPyInit {
+	if needRuntime || needPyInit || needsBaremetalFiberScheduler(ctx) {
 		if err := buildPackageGroup(ctx, runtimeTasks, verbose); err != nil {
 			return nil, err
 		}
@@ -2646,15 +2733,53 @@ func publishPackageArchive(ctx *context, task *packageBuildTask, verbose bool) e
 	return nil
 }
 
+func hasPkgDirVar(s string) bool {
+	return strings.Contains(s, "$LLGO_PKG_DIR") || strings.Contains(s, "${LLGO_PKG_DIR}")
+}
+
+func expandPkgDirArgs(s, pkgDir string, environ []string) []string {
+	expanded := os.Expand(s, func(key string) string {
+		if key == "LLGO_PKG_DIR" {
+			return filepath.ToSlash(pkgDir)
+		}
+		if environ != nil {
+			prefix := key + "="
+			for i := len(environ) - 1; i >= 0; i-- {
+				if strings.HasPrefix(environ[i], prefix) {
+					return strings.TrimPrefix(environ[i], prefix)
+				}
+			}
+			return ""
+		}
+		return os.Getenv(key)
+	})
+	expanded = strings.TrimSpace(expanded)
+	if expanded == "" {
+		return nil
+	}
+	args, err := quoted.Split(expanded)
+	if err != nil {
+		return strings.Fields(expanded)
+	}
+	return args
+}
+
 func appendExternalLinkArgs(ctx *context, aPkg *aPackage, spec string) {
 	// need to be linked with external library
 	// format: ';' separated alternative link methods. e.g.
 	//   link: $LLGO_LIB_PYTHON; $(pkg-config --libs python3-embed); -lpython3
+	pkgDir := aPkg.Dir
+	if pkgDir == "" && len(aPkg.GoFiles) > 0 {
+		pkgDir = filepath.Dir(aPkg.GoFiles[0])
+	}
 	altParts := strings.Split(spec, ";")
 	expdArgs := make([]string, 0, len(altParts))
 	for _, alt := range altParts {
 		alt = strings.TrimSpace(alt)
-		if strings.ContainsRune(alt, '$') {
+		if hasPkgDirVar(alt) && pkgDir != "" {
+			expdArgs = append(expdArgs, expandPkgDirArgs(alt, pkgDir, ctx.commands.environ)...)
+			atomic.AddInt32(&ctx.nLibdir, 1)
+		} else if strings.ContainsRune(alt, '$') {
 			expdArgs = append(expdArgs, xenv.ExpandEnvToArgsWith(alt, ctx.commands.dir, ctx.commands.environ)...)
 			atomic.AddInt32(&ctx.nLibdir, 1)
 		} else {
@@ -2999,7 +3124,9 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 		configureEmbeddedPrintf(ctx, linkedOrder, needRuntime, rtLinkArgs)
 
 	// Only link runtime objects when needed (or for host builds where runtime is always required).
-	linkRuntime := needRuntime || needPyInit || ctx.buildConf.Target == ""
+	// The baremetal fiber scheduler's RunMain lives in the runtime package, so
+	// its targets always link it.
+	linkRuntime := needRuntime || needPyInit || needsBaremetalFiberScheduler(ctx) || ctx.buildConf.Target == ""
 	if linkRuntime {
 		linkArgs = append(linkArgs, rtLinkArgs...)
 		archiveInputs = append(archiveInputs, rtLinkInputs...)
@@ -3019,7 +3146,7 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 		// rather than by the presence of those archives on the link command.
 		// genMainModule supplies runtime.main/runtime.goexit records separately.
 		metadataOrder := linkedOrder
-		if !needRuntime && !needPyInit && !needsWasmRuntimeScheduler(ctx) && (ctx.prog == nil || !ctx.prog.NeedsLocalContext()) {
+		if !needRuntime && !needPyInit && !needsWasmRuntimeScheduler(ctx) && !needsBaremetalFiberScheduler(ctx) && (ctx.prog == nil || !ctx.prog.NeedsLocalContext()) {
 			metadataOrder = filterOutRuntimePkgs(linkedOrder)
 		}
 		funcInfo = prepareFuncInfoTableRecords(collectFuncInfo(metadataOrder), nil)
@@ -3137,7 +3264,7 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 	if ctx.pclnEmbedded != nil {
 		// Retain Go-owned IR, never an LLVM module: native builds release their
 		// backend before linking, and test DAG links run concurrently.
-		applySizeOptimizationAttributes(entryPkg.LPkg.Module(), ctx.buildConf.OptLevel)
+		applySizeOptimizationAttributes(entryPkg.LPkg.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
 		entryIR = entryPkg.LPkg.String()
 	}
 	entryObjFile, err := exportObject(ctx, "entry_main", entryPkg.ExportFile, entryPkg.LPkg)
@@ -4121,7 +4248,7 @@ func lowerMainCExportModule(ctx *context, pkg llssa.Package, exports []cExport) 
 	if ctx.buildConf.Goarch != "wasm" {
 		return true, nil
 	}
-	applySizeOptimizationAttributes(mod, ctx.buildConf.OptLevel)
+	applySizeOptimizationAttributes(mod, ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
 	if _, err := optimizeLLVMModule(ctx, pkg.Path(), mod); err != nil {
 		return true, err
 	}
@@ -4186,6 +4313,9 @@ func optimizeLLVMModule(ctx *context, pkgPath string, mod gllvm.Module) (int, er
 	mod.SetTarget(ctx.prog.Target().Spec().Triple)
 	limitEmscriptenSetjmpInlining(ctx, mod)
 	if err := gllvm.VerifyModule(mod, gllvm.ReturnStatusAction); err != nil {
+		if os.Getenv("LLGO_DUMP_BAD_IR") != "" {
+			_ = os.WriteFile("/tmp/llgo-bad-ir.ll", []byte(mod.String()), 0o644)
+		}
 		return 0, fmt.Errorf("verify LLVM module for %v failed: %w", pkgPath, err)
 	}
 	pipeline := llvmPassPipeline(ctx.buildConf.OptLevel, ctx.buildConf.ltoMode())
@@ -4238,7 +4368,8 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 		GCRoots:    ctx.prog.GCRootsEnabled(),
 		Wasm:       ctx.buildConf.Goarch == "wasm",
 	})
-	applySizeOptimizationAttributes(ret.Module(), ctx.buildConf.OptLevel)
+	applySizeOptimizationAttributes(ret.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
+	applyESPDromDataSections(ctx, ret.Module())
 	printCmds := ctx.shouldPrintCommands(verbose)
 	if ctx.mode != ModeGen {
 		if aPkg.AltPkg == nil || llruntime.HasAdditiveAltPkg(pkgPath) {
@@ -4272,6 +4403,13 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	dropUnusedWindowsTestMain(ctx, aPkg, ret.Module())
 	emitFuncInfoEntrySites(ctx, ret)
 	ret.ApplyTargetBaseline()
+	// The Xtensa -bool workaround is a feature flag only the Xtensa code
+	// generator knows. The in-process pass pipeline runs on the host LLVM
+	// target machine (the embedded target keeps the armv7 backend triple
+	// there, see ssa/target.go), so the attribute has to be stamped after
+	// those passes: before them every package compilation printed
+	// "'-bool' is not a recognized feature for this target".
+	applyXtensaTargetFeatures(ctx, ret.Module())
 	// ModeGen callers consume the in-memory LLVM module directly. They do not
 	// need cgo/link objects or a package archive for a later link step.
 	if ctx.mode == ModeGen {
@@ -4378,7 +4516,9 @@ func printCompletedPackage(conf *Config, pkg *aPackage) {
 
 func exportObject(ctx *context, pkgPath string, exportFile string, pkg llssa.Package) (string, error) {
 	prepareWasmGCGlobals(pkg.Module(), pkg.Prog.GCRootsEnabled(), pkgPath+"/"+filepath.Base(exportFile), ctx.buildConf.goGlobalDCEEnabled())
-	applySizeOptimizationAttributes(pkg.Module(), ctx.buildConf.OptLevel)
+	applySizeOptimizationAttributes(pkg.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
+	applyESPDromDataSections(ctx, pkg.Module())
+	applyXtensaTargetFeatures(ctx, pkg.Module())
 	applyWASIFeatures(ctx, pkg.Module())
 	applyEmscriptenEHFeature(ctx, pkg.Module())
 	if useInMemoryNativeCodegen(ctx) {
@@ -5237,6 +5377,14 @@ func isEnvOn(env string, defVal bool) bool {
 	return envVal == "1" || envVal == "true" || envVal == "on"
 }
 
+// isEnvExplicitlyOn reports whether env is set to an affirmative value.
+// Unlike isEnvOn with a default, leaving the variable unset fails the check,
+// letting callers distinguish the documented default from an explicit opt-in.
+func isEnvExplicitlyOn(env string) bool {
+	envVal := strings.ToLower(os.Getenv(env))
+	return envVal == "1" || envVal == "true" || envVal == "on"
+}
+
 // cacheEnabled checks if build cache is enabled.
 // Cache can be disabled by setting LLGO_BUILD_CACHE=off|0
 func cacheEnabled() bool {
@@ -5281,14 +5429,20 @@ func effectiveOptLevel(conf *Config) optlevel.Level {
 // LLVM preserves in bitcode and consumes during both ordinary and LTO
 // optimization/code generation. LLVM 23 uses the O2 pipeline for both Os and
 // Oz, with these attributes carrying the size policy.
-func applySizeOptimizationAttributes(mod gllvm.Module, level optlevel.Level) {
+//
+// Xtensa carries optsize only: with minsize the Xtensa backend exhausts its
+// register scavenger on functions that make large byval calls
+// ("Incomplete scavenging after 2nd pass", e.g. the 1024-bit
+// crypto/internal/fips140/mlkem pkeDecrypt/pkeEncrypt; upstream
+// llvm/llvm-project#252540). optsize keeps the size policy without the crash.
+func applySizeOptimizationAttributes(mod gllvm.Module, level optlevel.Level, llvmTarget string) {
 	if level != optlevel.Os && level != optlevel.Oz {
 		return
 	}
 	ctx := mod.Context()
 	optSize := ctx.CreateEnumAttribute(gllvm.AttributeKindID("optsize"), 0)
 	var minSize gllvm.Attribute
-	if level == optlevel.Oz {
+	if level == optlevel.Oz && !strings.HasPrefix(llvmTarget, "xtensa") {
 		minSize = ctx.CreateEnumAttribute(gllvm.AttributeKindID("minsize"), 0)
 	}
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
@@ -5299,6 +5453,39 @@ func applySizeOptimizationAttributes(mod gllvm.Module, level optlevel.Level) {
 		if !minSize.IsNil() {
 			fn.AddFunctionAttr(minSize)
 		}
+	}
+}
+
+// applyXtensaTargetFeatures turns off the Xtensa Boolean Option for Go
+// functions. LLVM 23's Xtensa backend miscompiles code with two live i1
+// values: it writes the second one into the boolean register (wsr br) but
+// reads back the first one (the stale rsr result), e.g. the SLP-vectorized
+// byte-table checks in net/textproto reject every valid header byte. Keeping
+// i1 values in general registers is correct and only marginally larger.
+func applyXtensaTargetFeatures(ctx *context, mod gllvm.Module) {
+	if !strings.HasPrefix(ctx.crossCompile.LLVMTarget, "xtensa") {
+		return
+	}
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
+		if fn.IsDeclaration() {
+			continue
+		}
+		// Merge with an existing target-features string instead of replacing
+		// it: LLVM's attribute set keeps one value per key.
+		features := "-bool"
+		for _, attr := range fn.GetFunctionAttributes() {
+			if attr.IsString() && attr.GetStringKind() == "target-features" {
+				existing := attr.GetStringValue()
+				switch {
+				case slices.Contains(strings.Split(existing, ","), "-bool"):
+					features = existing
+				case existing != "":
+					features = existing + ",-bool"
+				}
+				break
+			}
+		}
+		fn.AddFunctionAttr(mod.Context().CreateStringAttribute("target-features", features))
 	}
 }
 
@@ -5410,9 +5597,14 @@ func parseLLGoFileInputs(ctx *context, files string, pkg *packages.Package) []ll
 	}
 	dir := filepath.Dir(pkg.GoFiles[0])
 	args := make([]string, 0, 16)
-	if strings.HasPrefix(files, "$") { // has cflags
-		if pos := strings.IndexByte(files, ':'); pos > 0 {
-			cflags := xenv.ExpandEnvToArgsWith(files[:pos], ctx.commands.dir, ctx.commands.environ)
+	if pos := strings.IndexByte(files, ':'); pos > 0 {
+		prefix := files[:pos]
+		if hasPkgDirVar(prefix) {
+			cflags := expandPkgDirArgs(prefix, dir, ctx.commands.environ)
+			files = files[pos+1:]
+			args = append(args, cflags...)
+		} else if strings.HasPrefix(prefix, "$") { // has cflags
+			cflags := xenv.ExpandEnvToArgsWith(prefix, ctx.commands.dir, ctx.commands.environ)
 			files = files[pos+1:]
 			args = append(args, cflags...)
 		}

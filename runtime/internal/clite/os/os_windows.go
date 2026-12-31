@@ -30,6 +30,9 @@ const LLGoPackage = "link"
 //go:linkname Getenv C.getenv
 func Getenv(name *c.Char) *c.Char
 
+//go:linkname Errno C.llgo_errno
+func Errno() c.Int
+
 // ExitProcess terminates the process and all of its threads.
 //
 //go:linkname ExitProcess stdcall.ExitProcess

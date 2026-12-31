@@ -10,7 +10,7 @@ import (
 func makeFirmwareImage(infile, outfile, format, fmtDetail string) error {
 	fmt.Fprintf(os.Stderr, "Generating firmware image: %s -> %s (format: %s, detail: %s)\n", infile, outfile, format, fmtDetail)
 	if strings.HasPrefix(format, "esp") {
-		return makeESPFirmareImage(infile, outfile, format)
+		return makeESPFirmareImage(infile, outfile, format, fmtDetail)
 	} else if format == "uf2" {
 		uf2Family := fmtDetail
 		return convertELFFileToUF2File(infile, outfile, uf2Family)

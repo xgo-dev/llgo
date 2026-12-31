@@ -32,6 +32,7 @@ func AllocU(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zerobase)
 	}
+	callAllocGuard()
 	ret := allocNormalMedium(size)
 	if ret == nil {
 		ret = bdwgc.Malloc(size)
@@ -71,6 +72,7 @@ func AllocAtomicZ(size uintptr) unsafe.Pointer {
 }
 
 func allocUAligned(size, alignment uintptr) unsafe.Pointer {
+	callAllocGuard()
 	ret := bdwgc.Memalign(alignment, size)
 	if ret == nil {
 		// GC_memalign rejects alignments above the collector's heap-block
@@ -92,6 +94,7 @@ func AllocRoot(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zerobase)
 	}
+	callAllocGuard()
 	if ret := allocRootCached(size); ret != nil {
 		return ret
 	}

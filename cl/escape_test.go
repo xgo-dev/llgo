@@ -356,7 +356,7 @@ func receiver(v I)byte{a:=new([65536]byte);x:=full(a);v.M();return x}
 	if body := llvmFunction(t, ir, "stackbudget.maps"); strings.Contains(body, "MakeMapBuffer") {
 		t.Fatalf("map header/bucket ignored the budget:\n%s", body)
 	}
-	if body := llvmFunction(t, ir, "stackbudget.receiver"); strings.Contains(body, "IfacePtrDataBuffer") || !strings.Contains(body, "IfacePtrData") {
-		t.Fatalf("receiver adapter ignored the shared budget:\n%s", body)
+	if body := llvmFunction(t, ir, "stackbudget.receiver"); strings.Contains(body, "IfacePtrDataBuffer") || strings.Contains(body, "IfacePtrData") {
+		t.Fatalf("receiver adapter unexpectedly retained legacy IfacePtrData helper:\n%s", body)
 	}
 }

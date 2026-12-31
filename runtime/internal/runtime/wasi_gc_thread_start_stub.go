@@ -1,4 +1,4 @@
-//go:build !windows && (!llgo || !wasm || (wasip1 && llgo.wasi_threads)) && (!llgo || !wasip1 || !wasm || !llgo.wasi_threads || !llgo.wasm.gc.linear)
+//go:build !windows && (!llgo || !wasm || (wasip1 && llgo.wasi_threads)) && (!llgo || !wasip1 || !wasm || !llgo.wasi_threads || !llgo.wasm.gc.linear) && !(llgo && baremetal && llgo.baremetal.fiber && !nogc)
 
 package runtime
 

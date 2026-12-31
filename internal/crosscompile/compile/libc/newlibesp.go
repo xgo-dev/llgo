@@ -55,7 +55,16 @@ func getNewlibESP32ConfigRISCV(baseDir, target string) compile.CompileConfig {
 		"-I" + libcDir,
 	}
 
+	// The riscv fenv.h that defines FE_RMODE_MASK (and the other RISC-V
+	// rounding/exception macros) lives under libc/machine/riscv; upstream
+	// multilib installs overlay it over libc/include/sys/fenv.h, which this
+	// source build reproduces by putting the directory ahead of the -isystem
+	// libc include. Without it, hard-float builds fail compiling the
+	// __riscv_flen fenv code paths (e.g. libm/machine/riscv/fesetround.c).
+	// Soft-float builds preprocess those paths out, so the extra -I is inert
+	// for them.
 	libmCommonCFlags := []string{
+		"-I" + filepath.Join(libcDir, "machine", "riscv"),
 		"-DHAVE_CONFIG_H",
 		"-D_LIBC",
 		"-DHAVE_NANOSLEEP",
@@ -1515,6 +1524,14 @@ func getNewlibESP32ConfigRISCV(baseDir, target string) compile.CompileConfig {
 }
 
 func getNewlibESP32ConfigXtensa(baseDir, target string) compile.CompileConfig {
+	return getNewlibESP32ConfigXtensaBoard(baseDir, target, "esp32")
+}
+
+// getNewlibESP32ConfigXtensaBoard builds the Xtensa newlib configuration for
+// one board directory under libgloss/xtensa/boards. The board supplies
+// soc/uart.h and board.c; esp32s3 has its own UART0 register map, so using
+// the esp32 board directory would write an invalid address during board_init.
+func getNewlibESP32ConfigXtensaBoard(baseDir, target, board string) compile.CompileConfig {
 	libcDir := filepath.Join(baseDir, "newlib", "libc")
 
 	libcIncludeDir := []string{
@@ -1532,7 +1549,7 @@ func getNewlibESP32ConfigXtensa(baseDir, target string) compile.CompileConfig {
 					filepath.Join(baseDir, "libgloss", "xtensa", "clibrary_init.c"),
 					filepath.Join(baseDir, "libgloss", "xtensa", "syscalls.c"),
 					filepath.Join(baseDir, "libgloss", "xtensa", "sim-call.S"),
-					filepath.Join(baseDir, "libgloss", "xtensa", "boards", "esp32", "board.c"),
+					filepath.Join(baseDir, "libgloss", "xtensa", "boards", board, "board.c"),
 					filepath.Join(baseDir, "libgloss", "xtensa", "crt1-boards.S"),
 					filepath.Join(baseDir, "libgloss", "xtensa", "sleep.S"),
 					filepath.Join(baseDir, "libgloss", "xtensa", "window-vectors.S"),
@@ -1545,7 +1562,7 @@ func getNewlibESP32ConfigXtensa(baseDir, target string) compile.CompileConfig {
 					"-I" + filepath.Join(baseDir, "libgloss"),
 					// TODO(MeteorsLiu): support riscv
 					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "include"),
-					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "boards", "esp32", "include"),
+					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "boards", board, "include"),
 				},
 				LDFlags: _libcLDFlags,
 				CCFlags: _libcCCFlags,
@@ -1739,7 +1756,7 @@ func getNewlibESP32ConfigXtensa(baseDir, target string) compile.CompileConfig {
 					"-I" + filepath.Join(baseDir, "libgloss"),
 					// TODO(MeteorsLiu): support riscv
 					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "include"),
-					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "boards", "esp32", "include"),
+					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "boards", board, "include"),
 				},
 				LDFlags: _libcLDFlags,
 				CCFlags: _libcCCFlags,
@@ -2498,5 +2515,9 @@ func GetNewlibESP32CompileConfig(baseDir, target, mcpu string) compile.CompileCo
 	if strings.Contains(target, "riscv32") {
 		return getNewlibESP32ConfigRISCV(baseDir, target)
 	}
-	return getNewlibESP32ConfigXtensa(baseDir, target)
+	board := "esp32"
+	if mcpu == "esp32s3" {
+		board = "esp32s3"
+	}
+	return getNewlibESP32ConfigXtensaBoard(baseDir, target, board)
 }

@@ -1,0 +1,11 @@
+esp-init-smoke: package-init + var-init shapes, no esp-idf
+init order markers (b,a,main): PASS
+spec order (vars before init): PASS
+shape pointer-call: PASS
+shape iface-assert: PASS
+shape assert-annotate: PASS
+shape plain-error: PASS
+shape composite-literal: PASS
+runtime-call control: PASS
+smoke PASS
+smoke done
