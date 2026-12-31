@@ -2,6 +2,7 @@ package llvm
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -120,6 +121,29 @@ func (e *emitter) intrinsicTypeSuffix(id lir.TypeID) (string, error) {
 		return "", fmt.Errorf("llvm: cannot derive intrinsic type suffix for %s", pt.Kind())
 	}
 }
+func (e *emitter) funcReturnHeader(spec *lir.FuncSpec) (string, error) {
+	retTy, err := e.funcReturnType(spec.Sig)
+	if err != nil {
+		return "", err
+	}
+	if spec.HasAttr(lir.AttrRetNonNull) && retTy == "ptr" {
+		return "nonnull ptr", nil
+	}
+	return retTy, nil
+}
+
+func blockLabel(bi int) string {
+	if bi == 0 {
+		return "entry"
+	}
+	return "b" + strconv.Itoa(bi)
+}
+
+func (fs *funcState) nextTmp(prefix string) string {
+	fs.tmpCounter++
+	return fmt.Sprintf("%%%s.%d", prefix, fs.tmpCounter)
+}
+
 func (e *emitter) funcReturnType(sig lir.FuncSig) (string, error) {
 	switch len(sig.Results) {
 	case 0:

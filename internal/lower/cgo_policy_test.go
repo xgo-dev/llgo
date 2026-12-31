@@ -189,8 +189,13 @@ func CallBlocking(p unsafe.Pointer) int32 {
 func TestCGOCallbackUsesTargetDwarfEH(t *testing.T) {
 	src := `package cbeh
 
+var cbState int32
+
 //export ExportCB
-func ExportCB(x int32) int32 { return x + 1 }
+func ExportCB(x int32) int32 {
+	cbState += x
+	return cbState
+}
 `
 	cases := []struct {
 		name   string
