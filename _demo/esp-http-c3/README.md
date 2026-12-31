@@ -10,21 +10,25 @@ table relocation (`internal/build/espdrom.go`) linking against `net/http`.
 The C3 SRAM band is 232 KiB for `.data` + `.bss` + `.wifiarena` + GC heap,
 plus an 80 KiB fiber stack arena. After the C3 memory work
 (`artifacts/c3-memory.md`) the image boots, gets an IP, starts the server,
-answers a host `curl` with 200 OK and passes the loopback client gate:
+answers a host `curl` (when the host is on the AP network) and passes the
+loopback client gate:
 
 ```
-heap boot 54336 / 87584 arenaFree 49152
+heap boot 48160 / 86144 arenaFree 49152 arenaMin 49152
 IP: 192.168.1.100
+heap wifi up 53040 / 86144 arenaFree 17408 arenaMin 17408
 HTTP server listening on :8080
-curl http://192.168.1.100:8080/json
-HTTP server served /json
+heap serving 55840 / 86144 arenaFree 17320 arenaMin 17320
 HTTP loopback: 200 OK 52 {"msg":"hello from esp32c3 net/http","path":"/json"}
-[gc] oom need=5792 window=87584 ...   <- client gate 2 (LAN IP) still OOMs
+heap loopback 87872 / 99936 arenaFree 17096 arenaMin 17096
+[gc] oom need=4096 window=86144 liveBlocks=5474 mallocs=6482 ...   <- client gate 2 (LAN IP) still OOMs
 ```
 
 The heap diagnostics (`heap <stage> HeapAlloc / Sys arenaFree arenaMin`)
-are printed at each stage. The remaining client gates (LAN IP,
-example.com) need another ~10-20 KiB of GC heap and do not fit yet.
+are printed at each stage. `heapStats` is package-level so the diagnostic's
+`runtime.MemStats` does not escape to the GC heap as a 5792-byte allocation.
+The remaining client gates (LAN IP, example.com) need another ~10-20 KiB of
+contiguous GC heap and do not fit yet.
 
 ## Gates
 
