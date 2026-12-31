@@ -624,15 +624,16 @@ jobs:
             exit 1
           fi
 
-          # Schedule heaviest packages first (LPT) so overlay, irgate, cmd/llgo, and dag
-          # start immediately while smaller packages pack into remaining CPU slots.
+          # Schedule heaviest packages first (LPT from measured darwin/arm64 timings)
+          # so irgate, overlay, dag, and cmd/llgo start immediately while smaller
+          # packages pack into remaining CPU slots.
           python3 - "${PKGS[@]}" > "$TMP_DIR/ordered_pkgs.txt" <<'PYEOF'
           import sys
           priority = [
-              "github.com/xgo-dev/llgo/internal/runtime/overlay",
               "github.com/xgo-dev/llgo/internal/irgate",
-              "github.com/xgo-dev/llgo/cmd/llgo",
+              "github.com/xgo-dev/llgo/internal/runtime/overlay",
               "github.com/xgo-dev/llgo/internal/dag",
+              "github.com/xgo-dev/llgo/cmd/llgo",
               "github.com/xgo-dev/llgo/internal/llvmfmv",
           ]
           rank = {p: i for i, p in enumerate(priority)}

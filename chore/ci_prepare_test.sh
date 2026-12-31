@@ -546,7 +546,14 @@ print("PASS [compat.yml matrices & goroot shielding]: compat-std=4, compat-goroo
 assert not compat_jobs["self-host"].get("continue-on-error"), "self-host must be blocking (no continue-on-error)"
 for step in compat_jobs["embedded-wasm"]["steps"]:
     assert not step.get("continue-on-error"), f"embedded-wasm step {step.get('name')!r} must be blocking"
-print("PASS [compat.yml blocking]: self-host and embedded-wasm WASI smoke are blocking")
+compat_raw = open(compat_path, encoding="utf-8").read()
+assert "mindepth 1 -delete" not in compat_raw, "compat.yml must not wipe LLGO_CACHE before push runs (breaks PR/push parity)"
+assert "ci_prune_cache.sh" in compat_raw, "compat.yml must prune stale push cache via chore/ci_prune_cache.sh after runs"
+embed_wasm_run = "\n".join(str(s.get("run", "")) for s in compat_jobs["embedded-wasm"]["steps"])
+assert "-parallel 4 -run \"$PATTERN\"" in embed_wasm_run, (
+    "compat.yml embedded-wasm must bound TestE2E_(Embedded|Wasm) to -parallel 4 on e2b sandboxes"
+)
+print("PASS [compat.yml blocking, cache parity & embedded-wasm -parallel 4]: verified")
 
 # Verify compat-tsan Linux concurrency gate wiring and package list.
 tsan_job = compat_jobs["compat-tsan"]
