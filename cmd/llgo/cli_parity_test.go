@@ -168,6 +168,40 @@ func TestGOFLAGSQuotingPrecedenceAndValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("goflags_test_cpu_ignored_by_build", func(t *testing.T) {
+		t.Setenv("LLGOENV", "off")
+		t.Setenv("GOFLAGS", "-cpu=1,4 -test.cpu=2")
+		fs := flag.NewFlagSet("build", flag.ContinueOnError)
+		var fl cliFlags
+		fl.bind(fs)
+		if err := applyGOFLAGS(fs, map[string]string{}); err != nil {
+			t.Fatalf("applyGOFLAGS(build, -cpu=1,4): %v", err)
+		}
+		cfg, err := fl.toBuildConfigWithEnv(t.TempDir(), false, map[string]string{})
+		if err != nil {
+			t.Fatalf("toBuildConfigWithEnv: %v", err)
+		}
+		if cfg.Target.CPU != "" {
+			t.Fatalf("build unexpectedly treated test GOFLAGS=-cpu=1,4 as Target.CPU=%q", cfg.Target.CPU)
+		}
+
+		// Target CPU names in GOFLAGS=-cpu=<name> still apply to llgo build.
+		t.Setenv("GOFLAGS", "-cpu=cortex-m4")
+		fs2 := flag.NewFlagSet("build", flag.ContinueOnError)
+		var fl2 cliFlags
+		fl2.bind(fs2)
+		if err := applyGOFLAGS(fs2, map[string]string{}); err != nil {
+			t.Fatalf("applyGOFLAGS(build, -cpu=cortex-m4): %v", err)
+		}
+		cfg2, err := fl2.toBuildConfigWithEnv(t.TempDir(), false, map[string]string{})
+		if err != nil {
+			t.Fatalf("toBuildConfigWithEnv(cortex-m4): %v", err)
+		}
+		if cfg2.Target.CPU != "cortex-m4" {
+			t.Fatalf("build Target.CPU = %q, want cortex-m4", cfg2.Target.CPU)
+		}
+	})
+
 	t.Run("rejects_invalid_goflags", func(t *testing.T) {
 		badCases := []string{
 			"-C=/tmp",

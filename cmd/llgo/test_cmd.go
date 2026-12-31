@@ -206,13 +206,8 @@ func parseTestCLIArgsWithEnv(args []string, wd string, fileEnv map[string]string
 	if hasCount && fl.count < 0 {
 		return build.Config{}, nil, testCLIExtras{}, fmt.Errorf("-count must be >= 0 (got %d)", fl.count)
 	}
-	if s := strings.TrimSpace(fl.cpu); s != "" {
-		for _, part := range strings.Split(s, ",") {
-			n, err := strconv.Atoi(strings.TrimSpace(part))
-			if err != nil || n <= 0 {
-				return build.Config{}, nil, testCLIExtras{}, fmt.Errorf("invalid -cpu %q (expected comma-separated positive integers)", fl.cpu)
-			}
-		}
+	if s := strings.TrimSpace(fl.cpu); s != "" && !isValidTestCPUList(s) {
+		return build.Config{}, nil, testCLIExtras{}, fmt.Errorf("invalid -cpu %q (expected comma-separated positive integers; use -mcpu to override target CPU)", fl.cpu)
 	}
 	if hasParallel && fl.parallel <= 0 {
 		return build.Config{}, nil, testCLIExtras{}, fmt.Errorf("-parallel must be > 0 (got %d)", fl.parallel)

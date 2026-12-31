@@ -190,7 +190,7 @@ else
     echo "==> [gate] high-density ./go/concurrency (-O0 and -O2 GOGC=10, -cpu=1,4 -count=2)"
     (
       cd "$REPO_ROOT/test"
-      "$LLGO_ABS" test -O0 -cpu=1,4 -count=2 -cache-dir="$CACHE_NATIVE" ./go/concurrency
+      GOGC=10 "$LLGO_ABS" test -O0 -cpu=1,4 -count=2 -cache-dir="$CACHE_NATIVE" ./go/concurrency
       GOGC=10 "$LLGO_ABS" test -O2 -cpu=1,4 -count=2 -cache-dir="$CACHE_NATIVE" ./go/concurrency
     )
     echo "==> [gate] high-density ./go/concurrency passed ($(( $(date +%s) - T0 ))s)"

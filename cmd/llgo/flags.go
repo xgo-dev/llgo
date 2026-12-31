@@ -284,8 +284,10 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.StringVar(&f.triple, "triple", "", "override LLVM target triple")
 	if includeVerbose {
 		fs.StringVar(&f.cpu, "cpu", "", "override target CPU")
+		fs.StringVar(&f.mcpu, "mcpu", "", "override target CPU (alias for -cpu)")
+	} else {
+		fs.StringVar(&f.mcpu, "mcpu", "", "override target CPU")
 	}
-	fs.StringVar(&f.mcpu, "mcpu", "", "override target CPU (alias for -cpu)")
 	fs.StringVar(&f.features, "features", "", "override target CPU features")
 	fs.StringVar(&f.mattr, "mattr", "", "override target CPU features (alias for -features)")
 	fs.StringVar(&f.linkerScript, "T", "", "linker script path for embedded/bare-metal targets (forwarded to ld.lld)")

@@ -279,7 +279,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	if err := verifyNoWriteBarrierContracts(pkg, cgu); err != nil {
 		return nil, err
 	}
-	if pkg.PkgPath() == "runtime" && opts.GCCaps.NeedsShadowRoots && lir.VerifyEnabled() {
+	if pkg.PkgPath() == "runtime" && opts.GCCaps.NeedsShadowRoots {
 		if err := VerifyPreHandoffSafepoints(cgu); err != nil {
 			return nil, err
 		}

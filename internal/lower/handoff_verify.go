@@ -47,6 +47,11 @@ type PreHandoffRule struct {
 // naked-adapter entrypoints, pre-handoff marshaling helpers, non-triggering
 // allocator internals, and non-GC //go:nosplit boundary helpers audited by
 // VerifyPreHandoffSafepoints.
+//
+// Contract on cold trap/panic exits: calls to no-return trap/panic callees
+// (runtime.rtOOM, rtcontract.AttrNoReturn, and rtcontract.AttrPrePopTrap) never
+// return to the audited function, so pre-handoff arguments are dead on those
+// paths; only returning paths are checked for safepoint reachability.
 func DefaultRuntimePreHandoffRules() []PreHandoffRule {
 	whole := func(syms ...string) []PreHandoffRule {
 		out := make([]PreHandoffRule, len(syms))
@@ -271,8 +276,10 @@ func isGCSafepointSeed(sym string) bool {
 	if sym == "" || sym == "runtime.rtAllocZeroed" || sym == "runtime.gcAllocObjectNoTrigger" {
 		return false
 	}
-	if strings.HasPrefix(sym, "__llgo.pm.") {
-		sym = "runtime." + strings.TrimPrefix(sym, "__llgo.pm.")
+	if rest, ok := strings.CutPrefix(sym, "__llgo.pm."); ok {
+		sym = "runtime." + rest
+	} else if rest, ok := strings.CutPrefix(sym, "__llgo.inline."); ok {
+		sym = "runtime." + rest
 	}
 	if gcSafepointSeedSyms[sym] {
 		return true
@@ -297,6 +304,11 @@ func isUnguardedGoIndirectCall(enclosingSym string, v *lir.Value) bool {
 	return true
 }
 
+// isNoReturnTrapCallSym reports whether sym is a non-returning trap or panic
+// callee (runtime.rtOOM, rtcontract.AttrNoReturn, or rtcontract.AttrPrePopTrap).
+// Because such callees never return to the audited function, pre-handoff
+// arguments are dead on those paths and only returning paths are checked for
+// safepoint reachability.
 func isNoReturnTrapCallSym(sym string) bool {
 	return sym == "runtime.rtOOM" || rtcontract.Lookup(sym).HasAny(rtcontract.AttrNoReturn|rtcontract.AttrPrePopTrap)
 }

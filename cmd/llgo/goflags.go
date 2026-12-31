@@ -6,8 +6,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
+
+func isValidTestCPUList(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	for _, part := range strings.Split(s, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || n <= 0 {
+			return false
+		}
+	}
+	return true
+}
 
 func isGOFlagsSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
@@ -156,8 +171,18 @@ func applyGOFLAGS(fs *flag.FlagSet, fileEnv map[string]string) error {
 		if name == "C" {
 			return errors.New("parsing GOFLAGS: cannot use -C in GOFLAGS")
 		}
-		if !knownGOFlags[name] {
+		if shortName, ok := strings.CutPrefix(name, "test."); ok && testPrefixAliases[shortName] {
+			if fs.Name() != "test" {
+				continue
+			}
+			name = shortName
+		} else if !knownGOFlags[name] {
 			return fmt.Errorf("parsing GOFLAGS: unknown flag -%s", name)
+		}
+		if name == "cpu" && fs.Name() != "test" && hasEq && isValidTestCPUList(val) {
+			// Standard Go treats GOFLAGS=-cpu=1,4 as a `go test` flag and
+			// ignores it on non-test commands such as `go build`.
+			continue
 		}
 		f := fs.Lookup(name)
 		if f == nil {
