@@ -26,7 +26,7 @@ var (
 	rtProfDataBuf [rtProfDataCap]uint64
 	rtProfDataLen uint32
 	rtProfTagsBuf [rtProfTagsCap]unsafe.Pointer
-	rtProfTagsLen int
+	rtProfTagsLen uint32
 
 	// Drain scratch buffers (owned exclusively by rtPprofReadProfile under rtProfLock).
 	rtProfDrainData [rtProfDataCap]uint64
@@ -103,7 +103,8 @@ func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
 	}
 	need := uint32(3 + n)
 	dLen := rtAtomicLoadRelaxed32(&rtProfDataLen)
-	if dLen+need <= rtProfDataCap && rtProfTagsLen < rtProfTagsCap {
+	tLen := rtAtomicLoadRelaxed32(&rtProfTagsLen)
+	if dLen+need <= rtProfDataCap && tLen < rtProfTagsCap {
 		base := unsafe.Pointer(&rtProfDataBuf[0])
 		off := uintptr(dLen)
 		*(*uint64)(unsafe.Add(base, off*8)) = uint64(need)
@@ -114,13 +115,35 @@ func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
 			pc := *(*uintptr)(unsafe.Add(unsafe.Pointer(pcs), uintptr(i)*ptrSz))
 			*(*uint64)(unsafe.Add(base, (off+3+uintptr(i))*8)) = uint64(pc)
 		}
-		*(*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&rtProfTagsBuf[0]), uintptr(rtProfTagsLen)*ptrSz)) = tag
-		rtProfTagsLen++
+		tagSlot := (*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&rtProfTagsBuf[0]), uintptr(tLen)*ptrSz))
+		rtAtomicStorePtr(tagSlot, tag)
+		rtAtomicStoreSeq32(&rtProfTagsLen, tLen+1)
 		rtAtomicStoreSeq32(&rtProfDataLen, dLen+need)
 	} else {
 		rtAtomicXadd32(&rtProfLostSamples, 1)
 	}
 	rtAtomicStoreSeq32(&rtProfBufBusy, 0)
+}
+
+// gcScanProfRootsImpl explicitly shades buffered CPU profile label tags during
+// GC mark after draining any active SIGPROF / Win32 sampler handlers (covering
+// both multi-M STW and single-M GC paths).
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcScanProfRootsImpl() {
+	rtProfWaitHandlersDone()
+	n := rtAtomicLoad32(&rtProfTagsLen)
+	if n > rtProfTagsCap {
+		n = rtProfTagsCap
+	}
+	ptrSz := unsafe.Sizeof(unsafe.Pointer(nil))
+	for i := uint32(0); i < n; i++ {
+		slot := (*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&rtProfTagsBuf[0]), uintptr(i)*ptrSz))
+		if tag := rtAtomicLoadPtr(slot); tag != nil {
+			gcShade(tag)
+		}
+	}
 }
 
 //go:nosplit
@@ -155,6 +178,7 @@ func rtSetCPUProfileRate(hz int) {
 
 	// Start a new profiling session.
 	rtSetOptionalHook(&gcHookProfDrain, rtFuncVal0Ptr(rtProfWaitHandlersDone))
+	rtSetOptionalHook(&gcHookScanProfRoots, rtFuncVal0Ptr(gcScanProfRootsImpl))
 	rtAtomicStoreSeq32(&rtProfActive, 0)
 	rtProfStopTimer()
 	for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
@@ -164,7 +188,7 @@ func rtSetCPUProfileRate(hz int) {
 		osYield()
 	}
 	rtAtomicStoreSeq32(&rtProfDataLen, 0)
-	rtProfTagsLen = 0
+	rtAtomicStoreSeq32(&rtProfTagsLen, 0)
 	rtAtomicStore32(&rtProfLostSamples, 0)
 	rtAtomicStoreSeq32(&rtProfBufBusy, 0)
 
@@ -192,14 +216,14 @@ func rtPprofReadProfile() ([]uint64, []unsafe.Pointer, bool) {
 			osYield()
 		}
 		dLen := int(rtAtomicLoadRelaxed32(&rtProfDataLen))
-		tLen := rtProfTagsLen
+		tLen := int(rtAtomicLoadRelaxed32(&rtProfTagsLen))
 		if dLen > 0 {
 			memmove(unsafe.Pointer(&rtProfDrainData[0]), unsafe.Pointer(&rtProfDataBuf[0]), uintptr(dLen)*8)
 			rtAtomicStoreSeq32(&rtProfDataLen, 0)
 		}
 		if tLen > 0 {
 			memmove(unsafe.Pointer(&rtProfDrainTags[0]), unsafe.Pointer(&rtProfTagsBuf[0]), uintptr(tLen)*unsafe.Sizeof(unsafe.Pointer(nil)))
-			rtProfTagsLen = 0
+			rtAtomicStoreSeq32(&rtProfTagsLen, 0)
 		}
 		rtAtomicStoreSeq32(&rtProfBufBusy, 0)
 

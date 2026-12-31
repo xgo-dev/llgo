@@ -1,98 +1,20 @@
 package overlay_test
 
 import (
-	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 )
-
-// trackedRuntimeGlobalAllowlist enumerates the ONLY pointer-bearing runtime
-// globals that are permitted to remain in runtime.$gcRoots despite having
-// in-place atomic writes or referencing runtime.g. Every entry MUST own genuine
-// Go-heap pointers AND be mutated strictly in mCStateGo (never in mCStateIdle,
-// sysmon, or async signal handlers) or on single-threaded js/wasm.
-var trackedRuntimeGlobalAllowlist = map[string]string{
-	"itabCache":                 "Go-heap itab cache mutated under itabCacheLock strictly in mCStateGo",
-	"jsEventG":                  "single-threaded js/wasm event-loop g (no multi-M / no TSan)",
-	"reflectOffPtrs":            "Go-heap reflect offset table published with WB strictly in mCStateGo",
-	"rtDynItabSnapPtr":          "Go-heap dynamic itab snapshot published with WB strictly in mCStateGo",
-	"rtDynMethodPtrs":           "Go-heap dynamic method table published with WB strictly in mCStateGo",
-	"rtDynMethodSetPtr":         "Go-heap dynamic method-set snapshot published with WB strictly in mCStateGo",
-	"rtPCLNTablePtr":            "Go-heap pclntab table published once strictly in mCStateGo",
-	"rtReflectSigCache":         "Go-heap reflect signature cache mutated under rtReflectSigCacheLock strictly in mCStateGo",
-	"rtSemaTable":               "Go-heap semaphore waiter table with embedded rtMutex mutated strictly in mCStateGo",
-	"rtTypelinkOffPtr":          "Go-heap typelink offset cache published strictly in mCStateGo",
-	"rtTypelinkSortedPtr":       "Go-heap sorted typelink cache published strictly in mCStateGo",
-	"rtWasmDynIfaceWrapSnapPtr": "Go-heap wasm dynamic-iface wrapper snapshot published strictly in mCStateGo",
-	"rtWasmLayoutPtr":           "Go-heap wasm reflect layout cache published strictly in mCStateGo",
-}
-
-// unmanagedRuntimeStructNames identifies runtime structs whose instances live
-// in unmanaged BSS/OS-mmap memory or are explicitly scanned by gcScanAllRoots()
-// / gcScanSchedRoots() / gcScanSelectRoots(). Any package-level global whose
-// type transitively references one of these structs must be excluded from
-// runtime.$gcRoots (or explicitly allowlisted above).
-var unmanagedRuntimeStructNames = map[string]bool{
-	"g":               true,
-	"mState":          true,
-	"pState":          true,
-	"pollDesc":        true,
-	"darwinKeventT":   true,
-	"selectWaitState": true,
-}
-
-type rtGlobalDecl struct {
-	name     string
-	file     string
-	line     int
-	typeExpr ast.Expr
-	isTLS    bool
-	isGLS    bool
-}
-
-type gcRootsAuditResult struct {
-	allVars        map[string][]*rtGlobalDecl
-	trackedPtrVars map[string]bool
-	atomicWritten  map[string][]string
-	unmanagedTyped map[string][]string
-	violations     []string
-	allowlistHits  map[string]bool
-	staleAllowlist []string
-}
-
-func isRuntimeAtomicWriteHelper(name string) bool {
-	if strings.HasPrefix(name, "rtAtomic") {
-		return !strings.HasPrefix(name, "rtAtomicLoad") && name != "rtAtomicFence" && name != "rtAtomicByteWord"
-	}
-	switch name {
-	case "atomicStorePointer", "atomicSwapPointer", "atomicCompareAndSwapPointer",
-		"internalAtomicStorePointer", "internalAtomicCasPointer",
-		"rtStorePC", "rtSetOptionalHook":
-		return true
-	}
-	return false
-}
-
-func isRuntimeGlobalTrackedByLower(name string) bool {
-	pkg := goir.NewPackage("runtime", 8, 8)
-	ptrT := pkg.AddBasicType(goir.TypeUnsafePtr)
-	pkg.AddGlobal(goir.Global{Sym: "runtime." + name, TypeID: ptrT})
-	pkg.Freeze()
-	return lower.HasGlobalGCRoots(pkg)
-}
 
 func loadAllRuntimeOverlaySources(t *testing.T) map[string]string {
 	t.Helper()
@@ -118,459 +40,542 @@ func loadAllRuntimeOverlaySources(t *testing.T) map[string]string {
 	return sources
 }
 
-func auditRuntimeGCRootsAST(sources map[string]string, allowlist map[string]string) (*gcRootsAuditResult, error) {
-	fset := token.NewFileSet()
-	typeDefs := make(map[string][]ast.Expr)
-	allVars := make(map[string][]*rtGlobalDecl)
-	parsed := make(map[string]*ast.File, len(sources))
-
-	names := make([]string, 0, len(sources))
-	for name := range sources {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-
-	hasDirective := func(cg *ast.CommentGroup, key string) bool {
-		if cg == nil {
-			return false
-		}
-		for _, c := range cg.List {
-			if strings.Contains(c.Text, key) {
-				return true
-			}
-		}
-		return false
-	}
-
-	for _, name := range names {
-		f, err := parser.ParseFile(fset, name, sources[name], parser.ParseComments)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", name, err)
-		}
-		parsed[name] = f
-		for _, decl := range f.Decls {
-			gd, ok := decl.(*ast.GenDecl)
-			if !ok {
-				continue
-			}
-			declTLS := hasDirective(gd.Doc, "llgointernal:tls")
-			declGLS := hasDirective(gd.Doc, "llgointernal:gls")
-			for _, spec := range gd.Specs {
-				switch s := spec.(type) {
-				case *ast.TypeSpec:
-					typeDefs[s.Name.Name] = append(typeDefs[s.Name.Name], s.Type)
-				case *ast.ValueSpec:
-					if gd.Tok != token.VAR {
-						continue
-					}
-					specTLS := declTLS || hasDirective(s.Doc, "llgointernal:tls")
-					specGLS := declGLS || hasDirective(s.Doc, "llgointernal:gls")
-					for i, id := range s.Names {
-						if id.Name == "_" {
-							continue
-						}
-						te := s.Type
-						if te == nil && i < len(s.Values) {
-							te = s.Values[i]
-						}
-						allVars[id.Name] = append(allVars[id.Name], &rtGlobalDecl{
-							name:     id.Name,
-							file:     name,
-							line:     fset.Position(id.Pos()).Line,
-							typeExpr: te,
-							isTLS:    specTLS,
-							isGLS:    specGLS,
-						})
-					}
-				}
-			}
-		}
-	}
-
-	// directUnmanagedTarget unwraps pointer/array indirections directly on an
-	// expression (e.g. *g, **g, [N]*g, *mState, *pollDesc, *selectWaitState)
-	// without dereferencing through unrelated Go-heap structs like *sudog or
-	// *notifyWaiter that merely hold a *g field.
-	var directUnmanagedTarget func(e ast.Expr) string
-	directUnmanagedTarget = func(e ast.Expr) string {
-		for {
-			switch x := e.(type) {
-			case *ast.ParenExpr:
-				e = x.X
-			case *ast.StarExpr:
-				e = x.X
-			case *ast.ArrayType:
-				e = x.Elt
-			case *ast.Ident:
-				if unmanagedRuntimeStructNames[x.Name] {
-					return x.Name
-				}
-				return ""
-			default:
-				return ""
-			}
-		}
-	}
-
-	var inspectType func(e ast.Expr, seen map[string]bool) (hasPtr bool, unmanaged []string)
-	inspectType = func(e ast.Expr, seen map[string]bool) (bool, []string) {
-		if e == nil {
-			return false, nil
-		}
-		switch x := e.(type) {
-		case *ast.StarExpr:
-			if um := directUnmanagedTarget(x.X); um != "" {
-				return true, []string{um}
-			}
-			return true, nil
-		case *ast.SelectorExpr:
-			if id, ok := x.X.(*ast.Ident); ok && id.Name == "unsafe" && x.Sel.Name == "Pointer" {
-				return true, nil
-			}
-			return false, nil
-		case *ast.FuncType, *ast.InterfaceType, *ast.MapType, *ast.ChanType:
-			return true, nil
-		case *ast.ArrayType:
-			hp, um := inspectType(x.Elt, seen)
-			if x.Len == nil {
-				return true, um
-			}
-			return hp, um
-		case *ast.StructType:
-			if x.Fields == nil {
-				return false, nil
-			}
-			var found bool
-			var allUM []string
-			for _, fld := range x.Fields.List {
-				hp, um := inspectType(fld.Type, seen)
-				if hp {
-					found = true
-				}
-				allUM = append(allUM, um...)
-			}
-			return found, allUM
-		case *ast.Ident:
-			var um []string
-			if unmanagedRuntimeStructNames[x.Name] {
-				um = append(um, x.Name)
-			}
-			switch x.Name {
-			case "string", "any", "error":
-				return true, um
-			case "bool", "byte", "rune", "int", "int8", "int16", "int32", "int64",
-				"uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
-				"float32", "float64", "complex64", "complex128":
-				return false, um
-			}
-			if seen[x.Name] {
-				return false, um
-			}
-			seen[x.Name] = true
-			var found bool
-			for _, td := range typeDefs[x.Name] {
-				hp, subUM := inspectType(td, seen)
-				if hp {
-					found = true
-				}
-				um = append(um, subUM...)
-			}
-			return found, um
-		case *ast.BasicLit:
-			return x.Kind == token.STRING, nil
-		case *ast.CompositeLit:
-			return inspectType(x.Type, seen)
-		case *ast.UnaryExpr:
-			if x.Op == token.AND {
-				if um := directUnmanagedTarget(x.X); um != "" {
-					return true, []string{um}
-				}
-				return true, nil
-			}
-		case *ast.CallExpr:
-			if id, ok := x.Fun.(*ast.Ident); ok {
-				if id.Name == "string" {
-					return true, nil
-				}
-				return inspectType(id, seen)
-			}
-		}
-		return false, nil
-	}
-
-	// storageRootGlobal resolves an addressable lvalue (g, g.field, g[i], or
-	// alias.field / alias[i] where alias holds an address inside a global's BSS
-	// storage) to the set of backing runtime globals. Plain value loads of a
-	// pointer global (e.g. w := rtSigIdleHead; &w.flag) do NOT enter addrAliases
-	// because they point to heap objects rather than the global's own BSS bytes.
-	var storageRootGlobals func(e ast.Expr, addrAliases map[string]map[string]bool) map[string]bool
-	storageRootGlobals = func(e ast.Expr, addrAliases map[string]map[string]bool) map[string]bool {
-		switch x := e.(type) {
-		case *ast.ParenExpr:
-			return storageRootGlobals(x.X, addrAliases)
-		case *ast.SelectorExpr:
-			return storageRootGlobals(x.X, addrAliases)
-		case *ast.IndexExpr:
-			return storageRootGlobals(x.X, addrAliases)
-		case *ast.Ident:
-			if al, ok := addrAliases[x.Name]; ok {
-				return al
-			}
-			if _, ok := allVars[x.Name]; ok {
-				return map[string]bool{x.Name: true}
-			}
-		}
-		return nil
-	}
-
-	// addrExprGlobals resolves an address-valued expression (&g, &g[i].f,
-	// unsafe.Pointer(&g), unsafe.Add(p, off), (*T)(p), or a local alias holding
-	// such an address) to the backing global(s) whose own BSS storage is
-	// addressed.
-	var addrExprGlobals func(e ast.Expr, addrAliases map[string]map[string]bool) map[string]bool
-	addrExprGlobals = func(e ast.Expr, addrAliases map[string]map[string]bool) map[string]bool {
-		switch x := e.(type) {
-		case *ast.ParenExpr:
-			return addrExprGlobals(x.X, addrAliases)
-		case *ast.UnaryExpr:
-			if x.Op == token.AND {
-				return storageRootGlobals(x.X, addrAliases)
-			}
-		case *ast.CallExpr:
-			if len(x.Args) == 1 && isPointerConversionCall(x) {
-				return addrExprGlobals(x.Args[0], addrAliases)
-			}
-			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && len(x.Args) >= 1 {
-				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "unsafe" && sel.Sel.Name == "Add" {
-					return addrExprGlobals(x.Args[0], addrAliases)
-				}
-			}
-		case *ast.Ident:
-			if al, ok := addrAliases[x.Name]; ok {
-				return al
-			}
-		}
-		return nil
-	}
-
-	atomicWrites := make(map[string]map[string]bool)
-	recordWrite := func(gname, op string) {
-		if atomicWrites[gname] == nil {
-			atomicWrites[gname] = make(map[string]bool)
-		}
-		atomicWrites[gname][op] = true
-	}
-
-	for _, name := range names {
-		for _, decl := range parsed[name].Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			addrAliases := make(map[string]map[string]bool)
-			for range 3 {
-				ast.Inspect(fd.Body, func(n ast.Node) bool {
-					as, ok := n.(*ast.AssignStmt)
-					if !ok {
-						return true
-					}
-					for i := 0; i < len(as.Lhs) && i < len(as.Rhs); i++ {
-						id, ok := as.Lhs[i].(*ast.Ident)
-						if !ok || id.Name == "_" {
-							continue
-						}
-						gs := addrExprGlobals(as.Rhs[i], addrAliases)
-						if len(gs) > 0 {
-							if addrAliases[id.Name] == nil {
-								addrAliases[id.Name] = make(map[string]bool)
-							}
-							for g := range gs {
-								addrAliases[id.Name][g] = true
-							}
-						}
-					}
-					return true
-				})
-			}
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-					switch sel.Sel.Name {
-					case "lock", "lockWithM", "unlock", "unlockWithM":
-						for g := range storageRootGlobals(sel.X, addrAliases) {
-							recordWrite(g, "rtMutex."+sel.Sel.Name)
-						}
-					}
-					return true
-				}
-				if len(call.Args) == 0 {
-					return true
-				}
-				fnName := callFuncIdent(call.Fun)
-				if !isRuntimeAtomicWriteHelper(fnName) {
-					return true
-				}
-				for g := range addrExprGlobals(call.Args[0], addrAliases) {
-					recordWrite(g, fnName)
-				}
-				return true
-			})
-		}
-	}
-
-	res := &gcRootsAuditResult{
-		allVars:        allVars,
-		trackedPtrVars: make(map[string]bool),
-		atomicWritten:  make(map[string][]string),
-		unmanagedTyped: make(map[string][]string),
-		allowlistHits:  make(map[string]bool),
-	}
-
-	varNames := make([]string, 0, len(allVars))
-	for name := range allVars {
-		varNames = append(varNames, name)
-	}
-	sort.Strings(varNames)
-
-	for _, name := range varNames {
-		decls := allVars[name]
-		var anyPtr, anyTLSOrGLS bool
-		umSet := make(map[string]bool)
-		for _, d := range decls {
-			if d.isTLS || d.isGLS {
-				anyTLSOrGLS = true
-			}
-			hp, um := inspectType(d.typeExpr, make(map[string]bool))
-			if hp {
-				anyPtr = true
-			}
-			for _, u := range um {
-				umSet[u] = true
-			}
-		}
-		if !anyPtr || anyTLSOrGLS {
+func collectMutablePointerGlobals(pkg *goir.Package) []string {
+	var out []string
+	for i := range pkg.NumGlobals() {
+		g := pkg.Global(i)
+		if g.External || g.Const || g.IsTLS() || g.IsGLS() || g.Sym == "" {
 			continue
 		}
-		tracked := isRuntimeGlobalTrackedByLower(name)
-		if tracked {
-			res.trackedPtrVars[name] = true
-		}
-
-		var wops []string
-		for op := range atomicWrites[name] {
-			wops = append(wops, op)
-		}
-		sort.Strings(wops)
-		if len(wops) > 0 {
-			res.atomicWritten[name] = wops
-		}
-
-		var ums []string
-		for u := range umSet {
-			ums = append(ums, u)
-		}
-		sort.Strings(ums)
-		if len(ums) > 0 {
-			res.unmanagedTyped[name] = ums
-		}
-
-		if !tracked || (len(wops) == 0 && len(ums) == 0) {
+		if uint64(g.TypeID) >= uint64(pkg.NumTypes()) {
 			continue
 		}
-		if _, allowed := allowlist[name]; allowed {
-			res.allowlistHits[name] = true
+		typ := pkg.Type(g.TypeID)
+		if !typ.IsComplete() || typ.Size() <= 0 || !typ.HasPointers() {
 			continue
 		}
-		var reasons []string
-		if len(wops) > 0 {
-			reasons = append(reasons, fmt.Sprintf("in-place atomic writes %v", wops))
+		if g.Internal && (strings.HasPrefix(g.Sym, "runtime.$") || strings.HasPrefix(g.Sym, "runtime.init$")) {
+			continue
 		}
-		if len(ums) > 0 {
-			reasons = append(reasons, fmt.Sprintf("unmanaged runtime type(s) %v", ums))
+		if strings.HasPrefix(g.Sym, "rtti.") {
+			continue
 		}
-		res.violations = append(res.violations, fmt.Sprintf(
-			"runtime.%s (%s:%d) is tracked in runtime.$gcRoots despite %s; exclude it in internal/lower/gc_roots.go (if unmanaged/explicitly scanned) or document & allowlist it if Go-heap-owning and mutated strictly in mCStateGo",
-			name, decls[0].file, decls[0].line, strings.Join(reasons, " + "),
-		))
+		out = append(out, g.Sym)
 	}
-
-	for name := range allowlist {
-		if !res.allowlistHits[name] {
-			res.staleAllowlist = append(res.staleAllowlist, name)
-		}
-	}
-	sort.Strings(res.staleAllowlist)
-	return res, nil
+	sort.Strings(out)
+	return out
 }
 
-// TestRuntimeGCRootsAtomicAndUnmanagedAudit is a compile-time/AST ratchet that
-// prevents non-atomic STW runtime.$gcRoots scanning from ever racing against
-// atomically-written or unmanaged runtime globals across all targets.
-func TestRuntimeGCRootsAtomicAndUnmanagedAudit(t *testing.T) {
-	sources := loadAllRuntimeOverlaySources(t)
-	res, err := auditRuntimeGCRootsAST(sources, trackedRuntimeGlobalAllowlist)
-	if err != nil {
-		t.Fatalf("auditRuntimeGCRootsAST: %v", err)
+// TestRuntimeGCRootsExhaustiveRegistryAudit enforces the single-source-of-truth
+// 3-way classification registry across all 6 primary targets (darwin/arm64,
+// linux/amd64, linux/arm64, windows/amd64, wasip1/wasm, js/wasm):
+//  1. Exhaustiveness: every compiled mutable pointer-bearing runtime global on
+//     all 6 targets is explicitly classified, and zero stale/dead registry
+//     entries exist across the 6-target matrix.
+//  2. Exact runtime.$gcRoots parity: compiled runtime.$gcRoots contains ONLY
+//     RuntimeGCRootCompiler globals (never ExplicitScanner or Unmanaged).
+//  3. ExplicitScanner verification: every ScannerSym is reachable from
+//     runtime.gcScanAllRoots (including wired optional hooks) and passes a
+//     pointer derived from that global into gcShade or an audited shade helper.
+//  4. Compiler quiescence: every RuntimeGCRootCompiler global has zero atomic
+//     writes, zero unmanaged runtime struct types, and zero plain writes in
+//     non-quiescent / idle-M / detached-M / sysmon / signal-handler functions.
+func TestRuntimeGCRootsExhaustiveRegistryAudit(t *testing.T) {
+	if err := lower.ValidateRuntimeGCRootRegistry(); err != nil {
+		t.Fatalf("ValidateRuntimeGCRootRegistry: %v", err)
 	}
-	for _, v := range res.violations {
-		t.Errorf("runtime.$gcRoots ratchet violation: %s", v)
-	}
-	for _, stale := range res.staleAllowlist {
-		t.Errorf("stale trackedRuntimeGlobalAllowlist entry %q (not a tracked pointer global with atomic writes or unmanaged runtime type)", stale)
-	}
-	if len(res.violations) == 0 && len(res.staleAllowlist) == 0 {
-		t.Logf("runtime.$gcRoots AST ratchet PASSED: %d overlay files, %d tracked pointer globals, %d allowlisted mCStateGo caches, 0 violations",
-			len(sources), len(res.trackedPtrVars), len(res.allowlistHits))
+	reg := lower.RuntimeGCRootRegistry()
+	compilerSyms := make(map[string]bool)
+	for sym, e := range reg {
+		if e.Class == lower.RuntimeGCRootCompiler {
+			compilerSyms[sym] = true
+		}
 	}
 
-	// Negative mutants: prove new unexcluded atomic pointer globals, aliased
-	// atomic struct/array globals, and unmanaged *g/*mState/*pState globals fail.
-	mutants := []struct {
-		name      string
-		src       string
-		wantMatch string
-	}{
-		{
-			name: "Mutant_NewAtomicPointerGlobal",
-			src: `package runtime
+	// Whole-overlay AST quiescence audit across all runtime overlay files.
+	allSources := loadAllRuntimeOverlaySources(t)
+	allProg, err := parseGCRootsASTProgram(allSources)
+	if err != nil {
+		t.Fatalf("parseGCRootsASTProgram(all): %v", err)
+	}
+	qrep := allProg.auditCompilerQuiescence(compilerSyms)
+	for _, v := range qrep.violations {
+		t.Errorf("runtime.$gcRoots quiescence violation: %s", v)
+	}
+
+	primaryTargets := [][2]string{
+		{"darwin", "arm64"},
+		{"linux", "amd64"},
+		{"linux", "arm64"},
+		{"windows", "amd64"},
+		{"wasip1", "wasm"},
+		{"js", "wasm"},
+	}
+
+	var seenMu sync.Mutex
+	seenAcrossTargets := make(map[string]bool, len(reg))
+
+	t.Run("Targets", func(t *testing.T) {
+		for _, tp := range primaryTargets {
+			goos, goarch := tp[0], tp[1]
+			t.Run(goos+"_"+goarch, func(t *testing.T) {
+				t.Parallel()
+				spec := resolveSpec(t, goos, goarch)
+				cfg := fullOpenWorldConfig(backend.OptO2)
+				fe := getSharedRuntimeFrontend(t, spec, cfg)
+				art := getSharedRuntimePipeline(t, spec, cfg)
+
+				compiledSyms := collectMutablePointerGlobals(fe.goPkg)
+				if len(compiledSyms) == 0 {
+					t.Fatalf("%s/%s: found 0 mutable pointer-bearing runtime globals", goos, goarch)
+				}
+
+				// Resolve the exact overlay AST for this target (passing GOROOT so
+				// Wasm targets resolve the full non-freestanding runtime matching fe).
+				targetSources := resolveOverlaySources(t, overlay.Config{
+					Target:       spec,
+					GOROOT:       runtime.GOROOT(),
+					GoMinor:      27,
+					Freestanding: false,
+					GCProfile:    "precise",
+					Scheduler:    "stackless",
+				})
+				prog, perr := parseGCRootsASTProgram(targetSources)
+				if perr != nil {
+					t.Fatalf("%s/%s parseGCRootsASTProgram: %v", goos, goarch, perr)
+				}
+				if tq := prog.auditCompilerQuiescence(compilerSyms); len(tq.violations) > 0 {
+					for _, v := range tq.violations {
+						t.Errorf("%s/%s quiescence violation: %s", goos, goarch, v)
+					}
+				}
+
+				// Inspect actual lowered runtime.$gcRoots relocations and defined CGU globals.
+				rootSet := make(map[string]bool)
+				definedInCGU := make(map[string]bool)
+				foundTable := false
+				for _, g := range art.cgu.Globals {
+					if g.Sym == "runtime.$gcRoots" {
+						foundTable = true
+						for _, rel := range g.Relocs {
+							rootSet[rel.Sym] = true
+						}
+					} else if !g.ExternDecl {
+						definedInCGU[g.Sym] = true
+					}
+				}
+				if !foundTable {
+					t.Fatalf("%s/%s: missing runtime.$gcRoots in compiled CGU", goos, goarch)
+				}
+
+				seenMu.Lock()
+				for _, sym := range compiledSyms {
+					seenAcrossTargets[sym] = true
+				}
+				seenMu.Unlock()
+
+				var nCompiler, nScanner, nUnmanaged int
+				for _, sym := range compiledSyms {
+					entry, ok := reg[sym]
+					if !ok {
+						t.Errorf("%s/%s: unclassified mutable pointer-bearing runtime global %q", goos, goarch, sym)
+						continue
+					}
+					switch entry.Class {
+					case lower.RuntimeGCRootCompiler:
+						nCompiler++
+						if definedInCGU[sym] && !rootSet[sym] {
+							t.Errorf("%s/%s: RuntimeGCRootCompiler global %s is defined in CGU but missing from runtime.$gcRoots", goos, goarch, sym)
+						}
+					case lower.RuntimeGCRootExplicitScanner:
+						nScanner++
+						if rootSet[sym] {
+							t.Errorf("%s/%s: RuntimeGCRootExplicitScanner global %s must NOT appear in runtime.$gcRoots", goos, goarch, sym)
+						}
+						if err := prog.verifyExplicitScannerEntry(sym, entry); err != nil {
+							t.Errorf("%s/%s: ExplicitScanner verification failed: %v", goos, goarch, err)
+						}
+					case lower.RuntimeGCRootUnmanaged:
+						nUnmanaged++
+						if rootSet[sym] {
+							t.Errorf("%s/%s: RuntimeGCRootUnmanaged global %s must NOT appear in runtime.$gcRoots", goos, goarch, sym)
+						}
+					}
+				}
+
+				// Reverse check: every entry in runtime.$gcRoots must be a
+				// RuntimeGCRootCompiler global (or compiler-synthesized runtime.$*).
+				for sym := range rootSet {
+					if strings.HasPrefix(sym, "runtime.$") || strings.HasPrefix(sym, "runtime.init$") {
+						continue
+					}
+					entry, ok := reg[sym]
+					if !ok || entry.Class != lower.RuntimeGCRootCompiler {
+						t.Errorf("%s/%s: runtime.$gcRoots contains non-Compiler global %s (ok=%v class=%v)", goos, goarch, sym, ok, entry.Class)
+					}
+				}
+
+				t.Logf("%s/%s verified: %d compiled ptr globals (%d Compiler [%d in $gcRoots], %d ExplicitScanner, %d Unmanaged)",
+					goos, goarch, len(compiledSyms), nCompiler, len(rootSet), nScanner, nUnmanaged)
+			})
+		}
+	})
+
+	// Stale/dead registry entry check across the full 6-target matrix.
+	var stale []string
+	for sym := range reg {
+		if !seenAcrossTargets[sym] {
+			stale = append(stale, sym)
+		}
+	}
+	sort.Strings(stale)
+	for _, sym := range stale {
+		t.Errorf("stale/dead runtimeGCRootRegistry entry %q (not compiled on any of the 6 primary targets)", sym)
+	}
+}
+
+// TestRuntimeGCRootsNegativeControlMutants proves every ratchet invariant
+// catches real regressions:
+//   - Mutant A / A2: deleting gcShade in a scanner (keeping dummy `_ = global`)
+//     or deleting gcShade in a shade helper fails shade-action verification.
+//   - Mutant B / B2: making ScannerSym unreachable from gcScanAllRoots or
+//     dropping rtSetOptionalHook wiring fails reachability verification.
+//   - Mutant C: adding an unclassified mutable pointer global in package runtime
+//     fails closed at compile time in emitGlobalGCRoots.
+//   - Mutant D1 / D2 / D3: atomic write OR plain write in an idle/detached-M,
+//     sysmon, or signal-handler function (directly or transitively) on a
+//     RuntimeGCRootCompiler global fails quiescence verification.
+//   - Mutant E: aliased atomic array, embedded mutex, and unmanaged *g/*mState
+//     types on RuntimeGCRootCompiler globals fail quiescence verification.
+func TestRuntimeGCRootsNegativeControlMutants(t *testing.T) {
+	t.Parallel()
+	baseSources := resolveOverlaySources(t, overlay.Config{
+		Target:       resolveSpec(t, "linux", "amd64"),
+		GoMinor:      27,
+		Freestanding: false,
+		GCProfile:    "precise",
+		Scheduler:    "stackless",
+	})
+	cloneWith := func(tb testing.TB, file, oldText, newText string) map[string]string {
+		tb.Helper()
+		cp := make(map[string]string, len(baseSources))
+		for k, v := range baseSources {
+			cp[k] = v
+		}
+		if !strings.Contains(cp[file], oldText) {
+			tb.Fatalf("mutant setup failed: %s missing %q", file, oldText)
+		}
+		cp[file] = strings.Replace(cp[file], oldText, newText, 1)
+		return cp
+	}
+	reg := lower.RuntimeGCRootRegistry()
+
+	t.Run("MutantA_DeletedGcShadeWithDummyRead", func(t *testing.T) {
+		t.Parallel()
+		mut := cloneWith(t, "typelinks.go",
+			`func gcScanTypelinkRootsImpl() {
+	if p := rtAtomicLoadPtr(&rtTypelinkSortedPtr); p != nil {
+		gcShade(p)
+	}
+	if p := rtAtomicLoadPtr(&rtTypelinkOffPtr); p != nil {
+		gcShade(p)
+	}
+}`,
+			`func gcScanTypelinkRootsImpl() {
+	_ = rtTypelinkSortedPtr
+	if p := rtAtomicLoadPtr(&rtTypelinkSortedPtr); p != nil {
+		_ = p
+	}
+	if p := rtAtomicLoadPtr(&rtTypelinkOffPtr); p != nil {
+		gcShade(p)
+	}
+}`)
+		prog, err := parseGCRootsASTProgram(mut)
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		err = prog.verifyExplicitScannerEntry("runtime.rtTypelinkSortedPtr", reg["runtime.rtTypelinkSortedPtr"])
+		if err == nil || !strings.Contains(err.Error(), "does not pass any pointer derived from rtTypelinkSortedPtr into gcShade") {
+			t.Fatalf("MutantA was NOT caught: got err=%v", err)
+		}
+	})
+
+	t.Run("MutantA2_DeletedGcShadeInsideHelper", func(t *testing.T) {
+		t.Parallel()
+		mut := cloneWith(t, "eh_dwarf.go",
+			`func ehScanPanicPtr(raw unsafe.Pointer) {
+	if !ehIsGoException(raw) {
+		return
+	}
+	for e := (*llgoUnwindException)(raw); e != nil; e = e.prevPanic {
+		gcShade(unsafe.Pointer(e))
+		if e.panicVal.data != nil {
+			gcShade(e.panicVal.data)
+		}
+		if e.trace != nil {
+			gcShade(unsafe.Pointer(e.trace))
+		}
+	}
+}`,
+			`func ehScanPanicPtr(raw unsafe.Pointer) {
+	_ = raw
+}`)
+		prog, err := parseGCRootsASTProgram(mut)
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		err = prog.verifyExplicitScannerEntry("runtime.gInFlightPanic", reg["runtime.gInFlightPanic"])
+		if err == nil || !strings.Contains(err.Error(), "does not pass any pointer derived from gInFlightPanic into gcShade") {
+			t.Fatalf("MutantA2 was NOT caught: got err=%v", err)
+		}
+	})
+
+	t.Run("MutantA3_OverwriteVarBeforeGcShade", func(t *testing.T) {
+		t.Parallel()
+		mut := cloneWith(t, "typelinks.go",
+			`func gcScanTypelinkRootsImpl() {
+	if p := rtAtomicLoadPtr(&rtTypelinkSortedPtr); p != nil {
+		gcShade(p)
+	}
+	if p := rtAtomicLoadPtr(&rtTypelinkOffPtr); p != nil {
+		gcShade(p)
+	}
+}`,
+			`func gcScanTypelinkRootsImpl() {
+	p := rtAtomicLoadPtr(&rtTypelinkSortedPtr)
+	_ = p
+	p = rtAtomicLoadPtr(&rtTypelinkOffPtr)
+	if p != nil {
+		gcShade(p)
+	}
+}`)
+		prog, err := parseGCRootsASTProgram(mut)
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		err = prog.verifyExplicitScannerEntry("runtime.rtTypelinkSortedPtr", reg["runtime.rtTypelinkSortedPtr"])
+		if err == nil || !strings.Contains(err.Error(), "does not pass any pointer derived from rtTypelinkSortedPtr into gcShade") {
+			t.Fatalf("MutantA3 was NOT caught: got err=%v", err)
+		}
+	})
+
+	t.Run("MutantA4_MarkOnlyNotSufficientForRoot", func(t *testing.T) {
+		t.Parallel()
+		mut := cloneWith(t, "typelinks.go",
+			`	if p := rtAtomicLoadPtr(&rtTypelinkSortedPtr); p != nil {
+		gcShade(p)
+	}`,
+			`	if p := rtAtomicLoadPtr(&rtTypelinkSortedPtr); p != nil {
+		gcMarkOnly(p)
+	}`)
+		prog, err := parseGCRootsASTProgram(mut)
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		err = prog.verifyExplicitScannerEntry("runtime.rtTypelinkSortedPtr", reg["runtime.rtTypelinkSortedPtr"])
+		if err == nil || !strings.Contains(err.Error(), "does not pass any pointer derived from rtTypelinkSortedPtr into gcShade") {
+			t.Fatalf("MutantA4 was NOT caught: got err=%v", err)
+		}
+	})
+
+	t.Run("MutantA5_DeletedOneStructFieldShade", func(t *testing.T) {
+		t.Parallel()
+		mut := cloneWith(t, "gc_mark.go",
+			`			if tab := itabCache[i].tab; tab != nil {
+				gcShade(tab)
+			}`,
+			`			_ = itabCache[i].tab`)
+		prog, err := parseGCRootsASTProgram(mut)
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		err = prog.verifyExplicitScannerEntry("runtime.itabCache", reg["runtime.itabCache"])
+		if err == nil || !strings.Contains(err.Error(), "failed to shade struct pointer field itabCache.tab") {
+			t.Fatalf("MutantA5 was NOT caught: got err=%v", err)
+		}
+	})
+
+	t.Run("MutantB_UnreachableScanner", func(t *testing.T) {
+		t.Parallel()
+		mut := cloneWith(t, "gc_mark.go", "\tehScanRoots()\n", "\t// ehScanRoots omitted\n")
+		prog, err := parseGCRootsASTProgram(mut)
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		err = prog.verifyExplicitScannerEntry("runtime.gInFlightPanic", reg["runtime.gInFlightPanic"])
+		if err == nil || !strings.Contains(err.Error(), "NOT reachable from runtime.gcScanAllRoots") {
+			t.Fatalf("MutantB was NOT caught: got err=%v", err)
+		}
+	})
+
+	t.Run("MutantB2_UnwiredOptionalHookScanner", func(t *testing.T) {
+		t.Parallel()
+		mut := cloneWith(t, "pprof_cpu.go",
+			"\trtSetOptionalHook(&gcHookScanProfRoots, rtFuncVal0Ptr(gcScanProfRootsImpl))\n",
+			"\t// hook omitted\n")
+		prog, err := parseGCRootsASTProgram(mut)
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		err = prog.verifyExplicitScannerEntry("runtime.rtProfTagsBuf", reg["runtime.rtProfTagsBuf"])
+		if err == nil || !strings.Contains(err.Error(), "NOT reachable from runtime.gcScanAllRoots") {
+			t.Fatalf("MutantB2 was NOT caught: got err=%v", err)
+		}
+	})
+
+	t.Run("MutantB3_BrokenAliasRegistration", func(t *testing.T) {
+		t.Parallel()
+		mut := cloneWith(t, "sched_pool.go",
+			"rtAllGPtr = &rtAllGBoot[0]",
+			"rtAllGPtr = nil")
+		mut["sched_pool.go"] = strings.ReplaceAll(mut["sched_pool.go"], "&rtAllGBoot[0]", "nil")
+		prog, err := parseGCRootsASTProgram(mut)
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		err = prog.verifyExplicitScannerEntry("runtime.rtAllGBoot", reg["runtime.rtAllGBoot"])
+		if err == nil || !strings.Contains(err.Error(), "could not verify registration of &rtAllGBoot into rtAllGPtr") {
+			t.Fatalf("MutantB3 was NOT caught: got err=%v", err)
+		}
+	})
+
+	t.Run("MutantB4_BareHookLoadNotInvocation", func(t *testing.T) {
+		t.Parallel()
+		mut := cloneWith(t, "hooks_demand.go",
+			"func gcScanProfRoots() { rtInvokeOptionalHook(&gcHookScanProfRoots) }",
+			"func gcScanProfRoots() { _ = rtAtomicLoadPtr(&gcHookScanProfRoots) }")
+		prog, err := parseGCRootsASTProgram(mut)
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		err = prog.verifyExplicitScannerEntry("runtime.rtProfTagsBuf", reg["runtime.rtProfTagsBuf"])
+		if err == nil || !strings.Contains(err.Error(), "NOT reachable from runtime.gcScanAllRoots") {
+			t.Fatalf("MutantB4 was NOT caught: got err=%v", err)
+		}
+	})
+
+	t.Run("MutantC_UnclassifiedRuntimeGlobalFailClosed", func(t *testing.T) {
+		t.Parallel()
+		for _, sym := range []string{"runtime.rtUnclassifiedMutant", "runtime.gcUnclassifiedMutant"} {
+			pkg := goir.NewPackage("runtime", 8, 8)
+			ptrT := pkg.AddBasicType(goir.TypeUnsafePtr)
+			pkg.AddGlobal(goir.Global{Sym: sym, TypeID: ptrT})
+			pkg.Freeze()
+			_, err := lower.Run(pkg, nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+			if err == nil || !strings.Contains(err.Error(), "unclassified mutable pointer-bearing runtime global") || !strings.Contains(err.Error(), sym) {
+				t.Fatalf("MutantC (%s) was NOT rejected by emitGlobalGCRoots: err=%v", sym, err)
+			}
+		}
+	})
+
+	t.Run("MutantD1_CompilerGlobalAtomicWrite", func(t *testing.T) {
+		t.Parallel()
+		src := `package runtime
 import "unsafe"
-var rtNewAtomicParkG unsafe.Pointer
-func bad(gp unsafe.Pointer) { rtAtomicStorePtr(&rtNewAtomicParkG, gp) }
-`,
-			wantMatch: "runtime.rtNewAtomicParkG",
-		},
-		{
-			name: "Mutant_NewAliasedAtomicArrayGlobal",
-			src: `package runtime
+var rtNewAtomicGlobal unsafe.Pointer
+func bad(p unsafe.Pointer) { rtAtomicStorePtr(&rtNewAtomicGlobal, p) }
+`
+		prog, err := parseGCRootsASTProgram(map[string]string{"mutant.go": src})
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		rep := prog.auditCompilerQuiescence(map[string]bool{"runtime.rtNewAtomicGlobal": true})
+		if len(rep.violations) == 0 || !strings.Contains(rep.violations[0], "atomic writes") {
+			t.Fatalf("MutantD1 was NOT caught: violations=%v", rep.violations)
+		}
+	})
+
+	t.Run("MutantD2_CompilerGlobalPlainWriteInIdleAndSignalFuncs", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			fn   string
+		}{
+			{"rtLockedParkEnd", `func rtLockedParkEnd() { rtArgs = nil }`},
+			{"rtSysmonTick", `func rtSysmonTick() { rtArgs = nil }`},
+			{"rtWorkerParkEnterFromWaking", `func rtWorkerParkEnterFromWaking() { rtArgs = nil }`},
+			{"entersyscall", `func entersyscall() { rtArgs = nil }`},
+			{"exitsyscall", `func exitsyscall() { rtArgs = nil }`},
+			{"rtProfSigHandler", `func rtProfSigHandler() { rtArgs = nil }`},
+			{"mCStateIdleWriter", `type mState struct { cState int32 }
+const mCStateIdle = 1
+func customIdleHelper(mp *mState) { mp.cState = mCStateIdle; rtArgs = nil }`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				src := "package runtime\nvar rtArgs []string\n" + tc.fn + "\n"
+				prog, err := parseGCRootsASTProgram(map[string]string{"mutant.go": src})
+				if err != nil {
+					t.Fatalf("parse mutant: %v", err)
+				}
+				rep := prog.auditCompilerQuiescence(map[string]bool{"runtime.rtArgs": true})
+				if len(rep.violations) == 0 || !strings.Contains(rep.violations[0], "non-quiescent/idle/signal writes") {
+					t.Fatalf("MutantD2/%s was NOT caught: violations=%v", tc.name, rep.violations)
+				}
+			})
+		}
+	})
+
+	t.Run("MutantD3_CompilerGlobalTransitiveIdleMPlainWrite", func(t *testing.T) {
+		t.Parallel()
+		for _, root := range []string{"rtSysmonTick", "rtSysmonScanMs"} {
+			src := "package runtime\nvar rtArgs []string\nfunc sneakyHelper() { rtArgs = nil }\nfunc " + root + "() { sneakyHelper() }\n"
+			prog, err := parseGCRootsASTProgram(map[string]string{"mutant.go": src})
+			if err != nil {
+				t.Fatalf("parse mutant (%s): %v", root, err)
+			}
+			rep := prog.auditCompilerQuiescence(map[string]bool{"runtime.rtArgs": true})
+			if len(rep.violations) == 0 || !strings.Contains(rep.violations[0], "sneakyHelper") {
+				t.Fatalf("MutantD3 (%s) was NOT caught: violations=%v", root, rep.violations)
+			}
+		}
+	})
+
+	t.Run("MutantD4_AccessorPointerWriteInSignalHandler", func(t *testing.T) {
+		t.Parallel()
+		src := `package runtime
+import "unsafe"
+var rtTraceQueue [64][]byte
+func rtTraceQueueSlot(idx int) *[]byte {
+	return (*[]byte)(unsafe.Add(unsafe.Pointer(&rtTraceQueue[0]), uintptr(idx)*unsafe.Sizeof([]byte(nil))))
+}
+func rtProfSigHandler() {
+	*rtTraceQueueSlot(0) = nil
+}
+`
+		prog, err := parseGCRootsASTProgram(map[string]string{"mutant.go": src})
+		if err != nil {
+			t.Fatalf("parse mutant: %v", err)
+		}
+		rep := prog.auditCompilerQuiescence(map[string]bool{"runtime.rtTraceQueue": true})
+		if len(rep.violations) == 0 || !strings.Contains(rep.violations[0], "non-quiescent/idle/signal writes") {
+			t.Fatalf("MutantD4 was NOT caught: violations=%v", rep.violations)
+		}
+	})
+
+	t.Run("MutantE_AliasedAtomicEmbeddedMutexAndUnmanagedTypes", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name      string
+			sym       string
+			src       string
+			wantMatch string
+		}{
+			{
+				name: "AliasedAtomicArray",
+				sym:  "runtime.rtNewAtomicSlots",
+				src: `package runtime
 import "unsafe"
 type fakeSlot struct { ptr unsafe.Pointer }
 var rtNewAtomicSlots [8]fakeSlot
 func bad(i int, p unsafe.Pointer) { s := &rtNewAtomicSlots[i]; rtAtomicCasPtr(&s.ptr, nil, p) }
 `,
-			wantMatch: "runtime.rtNewAtomicSlots",
-		},
-		{
-			name: "Mutant_NewUnmanagedGPointerGlobal",
-			src: `package runtime
-type g struct { next *g }
-var rtNewSideG *g
-`,
-			wantMatch: "runtime.rtNewSideG",
-		},
-		{
-			name: "Mutant_NewUnmanagedMStateGlobal",
-			src: `package runtime
-type mState struct { id int32; next *mState }
-var rtNewSideM *mState
-`,
-			wantMatch: "runtime.rtNewSideM",
-		},
-		{
-			name: "Mutant_NewEmbeddedMutexPointerGlobal",
-			src: `package runtime
+				wantMatch: "atomic writes",
+			},
+			{
+				name: "EmbeddedMutex",
+				sym:  "runtime.rtNewLockedTable",
+				src: `package runtime
 import "unsafe"
 type rtMutex struct { state uint32 }
 func (m *rtMutex) lock() {}
@@ -578,99 +583,38 @@ type fakeBucket struct { mu rtMutex; head unsafe.Pointer }
 var rtNewLockedTable [4]fakeBucket
 func bad(i int) { b := &rtNewLockedTable[i]; b.mu.lock() }
 `,
-			wantMatch: "runtime.rtNewLockedTable",
-		},
-	}
-	for _, tc := range mutants {
-		t.Run(tc.name, func(t *testing.T) {
-			mres, merr := auditRuntimeGCRootsAST(map[string]string{"mutant.go": tc.src}, nil)
-			if merr != nil {
-				t.Fatalf("parse mutant: %v", merr)
-			}
-			for _, v := range mres.violations {
-				if strings.Contains(v, tc.wantMatch) {
-					return
+				wantMatch: "rtMutex.lock",
+			},
+			{
+				name: "UnmanagedGPtr",
+				sym:  "runtime.rtNewSideG",
+				src: `package runtime
+type g struct { next *g }
+var rtNewSideG *g
+`,
+				wantMatch: "unmanaged runtime type(s) [g]",
+			},
+			{
+				name: "UnmanagedMStatePtr",
+				sym:  "runtime.rtNewSideM",
+				src: `package runtime
+type mState struct { id int32; next *mState }
+var rtNewSideM *mState
+`,
+				wantMatch: "unmanaged runtime type(s) [mState]",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				prog, err := parseGCRootsASTProgram(map[string]string{"mutant.go": tc.src})
+				if err != nil {
+					t.Fatalf("parse mutant: %v", err)
 				}
-			}
-			t.Fatalf("%s was NOT caught (want %q, got violations=%v)", tc.name, tc.wantMatch, mres.violations)
-		})
-	}
-
-	// Cross-check the ACTUAL lowered runtime.$gcRoots table emitted on real
-	// compiled multi-M runtime CGUs (reusing sharedPipelineCache targets).
-	targetPairs := [][2]string{
-		{"darwin", "arm64"},
-		{"windows", "amd64"},
-	}
-	if runtime.GOOS == "linux" {
-		targetPairs = append(targetPairs, [2]string{runtime.GOOS, runtime.GOARCH})
-	}
-	mustExclude := []string{
-		"runtime.gMainM",
-		"runtime.rtAllM",
-		"runtime.rtNetpollOwnerM",
-		"runtime.rtMainLockedParkG",
-		"runtime.rtAllP",
-		"runtime.rtSched",
-		"runtime.rtAllGBoot",
-		"runtime.rtAllGPtr",
-		"runtime.rtAllGDetachedPtr",
-		"runtime.rtPollAll",
-		"runtime.rtPollFree",
-		"runtime.rtSelectActiveOSHead",
-		"runtime.rtSelectScratchCache",
-		"runtime.rtPanicRing",
-		"runtime.rtPanicOverflowRing",
-	}
-	mustInclude := []string{
-		"runtime.rtArgs",
-		"runtime.rtEnvs",
-		"runtime.rtTypelinkSortedPtr",
-		"runtime.rtTypelinkOffPtr",
-		"runtime.rtProfTagsBuf",
-	}
-	for _, tp := range targetPairs {
-		t.Run("CompiledGCRoots_"+tp[0]+"_"+tp[1], func(t *testing.T) {
-			spec, serr := target.Resolve(tp[0], tp[1], "")
-			if serr != nil {
-				t.Fatalf("target.Resolve(%s/%s): %v", tp[0], tp[1], serr)
-			}
-			art := getSharedRuntimePipeline(t, spec, fullOpenWorldConfig(backend.OptO2))
-			rootSet := make(map[string]bool)
-			foundTable := false
-			for _, g := range art.cgu.Globals {
-				if g.Sym == "runtime.$gcRoots" {
-					foundTable = true
-					for _, rel := range g.Relocs {
-						rootSet[rel.Sym] = true
-					}
+				rep := prog.auditCompilerQuiescence(map[string]bool{tc.sym: true})
+				if len(rep.violations) == 0 || !strings.Contains(rep.violations[0], tc.wantMatch) {
+					t.Fatalf("MutantE/%s was NOT caught (want %q): violations=%v", tc.name, tc.wantMatch, rep.violations)
 				}
-			}
-			if !foundTable {
-				t.Fatalf("missing runtime.$gcRoots global in compiled %s/%s runtime CGU", tp[0], tp[1])
-			}
-			for _, sym := range mustExclude {
-				if rootSet[sym] {
-					t.Errorf("%s/%s compiled runtime.$gcRoots unexpectedly contains excluded global %s", tp[0], tp[1], sym)
-				}
-			}
-			for _, sym := range mustInclude {
-				if !rootSet[sym] {
-					t.Errorf("%s/%s compiled runtime.$gcRoots is missing required Go-heap global %s", tp[0], tp[1], sym)
-				}
-			}
-			for sym := range rootSet {
-				short := strings.TrimPrefix(sym, "runtime.")
-				if short == sym {
-					continue
-				}
-				if (len(res.atomicWritten[short]) > 0 || len(res.unmanagedTyped[short]) > 0) &&
-					trackedRuntimeGlobalAllowlist[short] == "" {
-					t.Errorf("%s/%s compiled runtime.$gcRoots contains unallowlisted atomic/unmanaged global %s (atomic=%v unmanaged=%v)",
-						tp[0], tp[1], sym, res.atomicWritten[short], res.unmanagedTyped[short])
-				}
-			}
-			t.Logf("%s/%s compiled runtime.$gcRoots verified (%d entries)", tp[0], tp[1], len(rootSet))
-		})
-	}
+			})
+		}
+	})
 }

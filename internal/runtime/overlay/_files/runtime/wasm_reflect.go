@@ -73,6 +73,7 @@ func rtWasmRegisterFuncLayout(frameType *rtABIType, ftyp *rtABIFuncType, rcvr *r
 	if frameType == nil || ftyp == nil {
 		return
 	}
+	rtSetOptionalHook(&gcHookScanDynIfaceRoots, rtFuncVal0Ptr(gcScanDynIfaceRootsImpl))
 	isMethod := rcvr != nil
 	entSz := unsafe.Sizeof(rtWasmFuncLayoutEnt{})
 	rtWasmLayoutLock.lock()

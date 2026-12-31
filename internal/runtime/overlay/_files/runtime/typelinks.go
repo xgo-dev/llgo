@@ -154,6 +154,7 @@ func rtBuildSortedTypelinks() []unsafe.Pointer {
 	}
 	all = all[:out]
 	entry := &rtTypelinkSortedCache{gen: gen, types: all}
+	rtSetOptionalHook(&gcHookScanTypelinkRoots, rtFuncVal0Ptr(gcScanTypelinkRootsImpl))
 	atomicStorePointer(&rtTypelinkSortedPtr, unsafe.Pointer(entry))
 	return all
 }
@@ -207,8 +208,23 @@ func reflectTypelinks() ([]unsafe.Pointer, [][]int32) {
 		}
 	}
 	entry := &rtTypelinkOffCache{gen: gen, sections: secs, offsets: offs}
+	rtSetOptionalHook(&gcHookScanTypelinkRoots, rtFuncVal0Ptr(gcScanTypelinkRootsImpl))
 	atomicStorePointer(&rtTypelinkOffPtr, unsafe.Pointer(entry))
 	return secs, offs
+}
+
+// gcScanTypelinkRootsImpl explicitly shades the atomically published Go-heap
+// typelink caches during STW mark without racing against non-atomic global scans.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcScanTypelinkRootsImpl() {
+	if p := rtAtomicLoadPtr(&rtTypelinkSortedPtr); p != nil {
+		gcShade(p)
+	}
+	if p := rtAtomicLoadPtr(&rtTypelinkOffPtr); p != nil {
+		gcShade(p)
+	}
 }
 
 //go:linkname reflectResolveNameOff reflect.resolveNameOff

@@ -126,9 +126,13 @@ var Count int64
 }
 
 func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
+	if err := lower.ValidateRuntimeGCRootRegistry(); err != nil {
+		t.Fatalf("ValidateRuntimeGCRootRegistry: %v", err)
+	}
+
 	excluded := []string{
-		"runtime.gcHeapMeta",
-		"runtime.cframePool",
+		"runtime.gcSmallSpans",
+		"runtime.cframeSlabs",
 		"runtime.gMainM",
 		"runtime.rtAllM",
 		"runtime.rtNetpollOwnerM",
@@ -160,14 +164,26 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 		"runtime.vgetrandomAlloc",
 		"runtime.rtPanicRing",
 		"runtime.rtPanicOverflowRing",
+		"runtime.itabCache",
+		"runtime.rtSemaTable",
+		"runtime.rtDynItabSnapPtr",
+		"runtime.rtTypelinkSortedPtr",
+		"runtime.rtTypelinkOffPtr",
+		"runtime.rtProfTagsBuf",
+		"runtime.rtWasmDynIfaceWrapSnapPtr",
+		"runtime.rtWasmLayoutPtr",
+		"runtime.rtReflectSigCache",
+		"runtime.rtPCLNTablePtr",
+		"runtime.jsEventG",
+		"rtti.runtime$synthetic",
 	}
 	tracked := []string{
 		"runtime.rtArgs",
 		"runtime.rtEnvs",
-		"runtime.rtTypelinkSortedPtr",
-		"runtime.rtTypelinkOffPtr",
-		"runtime.rtDynItabSnapPtr",
-		"runtime.rtProfTagsBuf",
+		"os.executablePath",
+		"internal/runtime/maps.errNilAssign",
+		"runtime.rtProfDrainTags",
+		"runtime.rtTraceQueue",
 	}
 
 	buildRuntimePkg := func(includeTracked bool) *goir.Package {
@@ -180,6 +196,7 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 			for _, sym := range tracked {
 				pkg.AddGlobal(goir.Global{Sym: sym, TypeID: unsafePtrT})
 			}
+			pkg.AddGlobal(goir.Global{Sym: "runtime.$static.0", TypeID: unsafePtrT, Internal: true})
 		}
 		pkg.Freeze()
 		return pkg
@@ -187,7 +204,7 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 
 	onlyExcluded := buildRuntimePkg(false)
 	if lower.HasGlobalGCRoots(onlyExcluded) {
-		t.Fatal("expected HasGlobalGCRoots == false when runtime only defines unmanaged/non-heap globals")
+		t.Fatal("expected HasGlobalGCRoots == false when runtime only defines unmanaged/explicitly-scanned globals")
 	}
 
 	withTracked := buildRuntimePkg(true)
@@ -206,12 +223,33 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 			}
 		}
 	}
-	if len(got) != len(tracked) {
-		t.Fatalf("runtime.$gcRoots relocs = %v, want %v", got, tracked)
+	want := append(append([]string{}, tracked...), "runtime.$static.0")
+	if len(got) != len(want) {
+		t.Fatalf("runtime.$gcRoots relocs = %v, want %v", got, want)
 	}
-	for i := range tracked {
-		if got[i] != tracked[i] {
-			t.Fatalf("runtime.$gcRoots relocs = %v, want %v", got, tracked)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("runtime.$gcRoots relocs = %v, want %v", got, want)
+		}
+	}
+
+	// Fail-closed compile-time error: any unclassified mutable pointer-bearing
+	// global in package runtime (including gc*/cframe* names!) must be rejected.
+	for _, badSym := range []string{
+		"runtime.rtUnclassifiedTestPtr",
+		"runtime.gcUnclassifiedTestPtr",
+		"runtime.cframeUnclassifiedTestPtr",
+	} {
+		pkg := goir.NewPackage("runtime", 8, 8)
+		unsafePtrT := pkg.AddBasicType(goir.TypeUnsafePtr)
+		pkg.AddGlobal(goir.Global{Sym: badSym, TypeID: unsafePtrT})
+		pkg.Freeze()
+		_, err := lower.Run(pkg, nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+		if err == nil {
+			t.Fatalf("expected fail-closed compile error for unclassified runtime global %s", badSym)
+		}
+		if !strings.Contains(err.Error(), "unclassified mutable pointer-bearing runtime global") || !strings.Contains(err.Error(), badSym) {
+			t.Fatalf("unexpected error for %s: %v", badSym, err)
 		}
 	}
 }

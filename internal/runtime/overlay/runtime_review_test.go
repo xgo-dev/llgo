@@ -320,7 +320,7 @@ func TestCompilerEmittedPanicSymbolsRegisteredInABIContract(t *testing.T) {
 			t.Fatalf("ReadDir(%s): %v", dir, err)
 		}
 		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") || ent.Name() == "gc_roots_runtime_registry.go" {
 				continue
 			}
 			data, rerr := os.ReadFile(filepath.Join(dir, ent.Name()))

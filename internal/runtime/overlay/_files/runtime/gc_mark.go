@@ -613,11 +613,21 @@ func gcScanAllRoots() {
 
 	// 4. Built-in runtime global pointer tables (iface, timers, netpoll, sudog, sync).
 	for i := 0; i < itabCacheSize; i++ {
-		if p := itabCache[i].tab; p != nil {
-			gcShade(p)
+		if inter := rtAtomicLoadPtr(&itabCache[i].inter); inter != nil {
+			gcShade(inter)
+			if typ := itabCache[i].typ; typ != nil {
+				gcShade(unsafe.Pointer(typ))
+			}
+			if tab := itabCache[i].tab; tab != nil {
+				gcShade(tab)
+			}
 		}
 	}
 	gcScanDynIfaceRoots()
+	gcScanTypelinkRoots()
+	gcScanReflectRoots()
+	gcScanProfRoots()
+	gcScanOSRoots()
 	rtTimersCleanZombiesSTW()
 	for i := 0; i < rtMaxP; i++ {
 		if buf := rtAllP[i].timers.heapBuf; buf != nil {
@@ -634,8 +644,11 @@ func gcScanAllRoots() {
 		gcShade(unsafe.Pointer(rtSudogPool))
 	}
 	for i := 0; i < syncTableBuckets; i++ {
-		if w := rtSemaTable[i].head; w != nil {
+		for w := rtSemaTable[i].head; w != nil; w = w.next {
 			gcShade(unsafe.Pointer(w))
+			if w.addr != nil {
+				gcShade(unsafe.Pointer(w.addr))
+			}
 		}
 		if w := rtNotifyTable[i]; w != nil {
 			gcShade(unsafe.Pointer(w))
