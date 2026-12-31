@@ -78,10 +78,10 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 	if cfg.Target == nil {
 		return nil, diagError("", "plan9asm: missing target spec")
 	}
-	arch, err := p9irArchFor(cfg.Target.GOARCH)
-	if err != nil {
-		return nil, diagError("", err.Error())
-	}
+	// archErr is deferred to the per-file loop: an unsupported GOARCH can still
+	// compile marker-only and tail-jump-trampoline .s files, which contain no
+	// architecture-specific instructions (see trampoline.go).
+	arch, archErr := p9irArchFor(cfg.Target.GOARCH)
 
 	triple := effectiveTriple(cfg.Target)
 	if cfg.Target.GOARCH == "386" {
@@ -153,6 +153,30 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 			return nil, diagError(fileName, fmt.Sprintf("preprocess: %v", err))
 		}
 		if strings.TrimSpace(ppSrc) == "" {
+			continue
+		}
+
+		if archErr != nil {
+			funcs, perr := parseArchAgnosticAsm(ppSrc, resolveSym)
+			if perr != nil {
+				return nil, diagError(fileName, fmt.Sprintf("%v; %v", archErr, perr))
+			}
+			if len(funcs) == 0 {
+				continue
+			}
+			irText := emitTrampolineFile(triple, funcs, baseSigs, wordSize)
+			funcSyms := make([]string, 0, len(funcs))
+			for _, fn := range funcs {
+				funcSyms = append(funcSyms, fn.sym)
+			}
+			slices.Sort(funcSyms)
+			irText = ensureExternalCallDecls(irText)
+			unit.Files = append(unit.Files, CompiledFile{
+				Name:  fileName,
+				IR:    irText,
+				Hash:  hashCompiledFile(triple, cfg.PkgPath, fileName, irText),
+				Funcs: funcSyms,
+			})
 			continue
 		}
 
