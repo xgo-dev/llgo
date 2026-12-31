@@ -14,15 +14,12 @@ func CheckPrevException() {
 	cCheckRTCExc()
 }
 
-// Enable brings up the ESP32-C3 WiFi hardware, clocks, cooperative scheduler pump,
-// and closed-source driver stack once.
-func Enable(logLevel uint32) int32 {
-	if !wifiEnabled.CompareAndSwap(0, 1) {
-		return 0
-	}
+type c3s3Target struct{}
 
+func (c3s3Target) ensureBoot() {}
+
+func (c3s3Target) preInit(logLevel uint32) {
 	cISRTablesInit()
-
 	if !schedStarted {
 		startSchedTicker()
 	}
@@ -30,7 +27,6 @@ func Enable(logLevel uint32) int32 {
 
 	cInitHardware()
 	cEnsureOSIPtr()
-
 	cEnableWiFiISR()
 	cWiFiIntRaisePriority()
 	cPrewireWiFiInterrupts()
@@ -40,56 +36,24 @@ func Enable(logLevel uint32) int32 {
 	mask := cIntDisable()
 	cHalInitClocks()
 	cIntRestore(mask)
-	rc := cWiFiInit()
-	if rc != 0 {
-		wifiEnabled.Store(0)
-		return rc
-	}
+}
+
+func (c3s3Target) initDriver() int32 { return cWiFiInit() }
+
+func (c3s3Target) postInit() {
 	cWiFiInitCompleted()
 	cWiFiIntToLevel()
 	wifiInitDone.Store(1)
 	schedOnce()
 	cNetifInitNetstackCB()
-	return 0
 }
 
-// Start configures STA mode if unset, starts the WiFi radio, and settles ROM pointers.
-func Start() int32 {
-	if wifiMode.Load() == 0 {
-		if rc := cStartSTAMode(); rc != 0 {
-			return rc
-		}
-		wifiMode.Store(1)
-	}
-	cSetCountryEU()
-	if rc := cEspWiFiStart(); rc != 0 {
-		return rc
-	}
-	if ps := psMode.Load(); ps != 0 {
-		cSetPS(ps)
-	}
-	for range postStartMaxPasses {
-		pumpSched()
-		time.Sleep(2 * time.Millisecond)
-		cSaveRomPtrs()
-		if cRomPtrsReady() != 0 {
-			break
-		}
-	}
-	cSaveRomPtrs()
-	wifiStarted.Store(1)
-	cNetifSetTxEnabled(1)
-	return 0
-}
+func (c3s3Target) startSettlePasses() int    { return postStartMaxPasses }
+func (c3s3Target) startedBeforeSettle() bool { return false }
+
+var wifiTargetOps wifiTarget = c3s3Target{}
 
 //export espradio_on_wifi_event
 func espradio_on_wifi_event(eventID int32, data unsafe.Pointer) {
 	handleRadioEvent(eventID, data)
-}
-
-// MAC returns the station interface MAC address.
-func MAC() ([6]byte, int32) {
-	var mac [6]byte
-	rc := cNetifGetMAC(&mac[0])
-	return mac, rc
 }
