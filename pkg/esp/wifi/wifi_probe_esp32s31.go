@@ -378,7 +378,9 @@ func BssListHas(bssid [6]uint8) bool {
 func TxProbe() { n := txProbe(); println("[wifi] tx probe sent", n) }
 
 // BlockStats and TaskStats surface the bluedroid OSAL's blocking/queue
-// and per-task counters for the wifi bring-up diagnostics.
+// and per-task counters for the wifi bring-up diagnostics. They are on-demand
+// probes, independent of SetDebug (which toggles the periodic automatic
+// dumps: TaskStats + SigHistDump every 512 polls and the TXQ pump trace).
 func BlockStats() { bluedroidBlkStats() }
 func TaskStats()  { bluedroidTaskStats() }
 

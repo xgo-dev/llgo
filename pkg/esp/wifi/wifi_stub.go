@@ -124,6 +124,10 @@ func LockBSSID(bssid [6]uint8, channel int) {}
 func BlockStats() {}
 func TaskStats()  {}
 
+// setRadioDebug has no host counterpart: the radio debug probes only exist
+// in the bare-metal glue. The stub keeps SetDebug type-checking.
+var setRadioDebug = func(bool) {}
+
 // gosched is a no-op on the host: the stub build never runs the subscriber
 // poller, and the host scheduler has no fibers to hand off to.
 var gosched = func() {}

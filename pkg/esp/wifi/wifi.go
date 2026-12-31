@@ -450,6 +450,15 @@ func EventsRegister() error { return errOf(eventsRegister()) }
 // side; the string never crosses into Go (integer-only boundary).
 func PrintVersion() error { return errOf(printVersion()) }
 
+// SetDebug toggles the radio's periodic diagnostic probes. On ESP32-S31 they
+// are the Bluedroid OSAL task stats and signal histogram dumped every 512
+// polls and the TXQ pump trace; on the C3/S3 targets no such probe is
+// installed, so the call has no effect there. The probes are off by default.
+//
+// The on-demand diagnostics (TaskStats, SigHistDump, BlockStats) are
+// independent of this switch: they print only when called.
+func SetDebug(on bool) { setRadioDebug(on) }
+
 // Driver modes handed to esp_wifi_set_mode. The numbers are IDF's
 // wifi_mode_t values, passed through unchanged.
 const (
