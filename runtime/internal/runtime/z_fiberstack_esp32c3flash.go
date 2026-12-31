@@ -42,8 +42,6 @@ var (
 // eleven single slots (net/http can hold eleven goroutines plus the one
 // that is being started).
 func init() {
-	baremetalMainStackFactor = 2
-	baremetalMainStackMin = 12 << 10
 	start := uintptr(unsafe.Pointer(&_fiberStackPoolStart))
 	end := uintptr(unsafe.Pointer(&_fiberStackPoolEnd))
 	if end <= start || end-start < fiberStackPoolArenaBytes {
@@ -54,13 +52,20 @@ func init() {
 	if s == 0 {
 		s = 8192
 	}
-	double := s * baremetalMainStackFactor
-	if double < baremetalMainStackMin {
-		double = baremetalMainStackMin
+	const mainFactor uintptr = 2
+	const mainMin uintptr = 12 << 10
+	double := s * mainFactor
+	if double < mainMin {
+		double = mainMin
 	}
 	if double > pool {
 		return
 	}
+	// Only apply the C3-specific main-stack policy once the linker pool is
+	// known to be present and large enough for the main slot; otherwise the
+	// generic 4x/16 KiB policy remains in force.
+	baremetalMainStackFactor = mainFactor
+	baremetalMainStackMin = mainMin
 	nSingle := int((pool - double) / s)
 	fiberPoolSlots = nSingle + 1
 	if fiberPoolSlots > fiberPoolCap {
