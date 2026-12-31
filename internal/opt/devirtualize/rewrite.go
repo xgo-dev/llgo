@@ -31,6 +31,12 @@ func emitUnboxReceiver(
 	src goir.Value,
 ) (goir.Value, goir.Value) {
 	recvTID := mapReceiverTypeID(tIdx, recvType, crossPkg)
+	if recvType.Valid() && recvType.Size() == 0 && !forceDeref {
+		// A zero-sized value receiver has no data to load and is passed by
+		// the value-receiver method ABI as an empty struct; avoid the
+		// interface data-word load and nil check on this hot path.
+		return blk.AddOp(goir.OpConstZero, recvTID, ssa.NoValue, 0, 0, 0), curMem
+	}
 	if !forceDeref && isDirectIfaceReceiver(recvType) {
 		return blk.AddOp(goir.OpIfaceData, recvTID, ssa.NoValue, 0, 0, 0, ifc.ID()), curMem
 	}
