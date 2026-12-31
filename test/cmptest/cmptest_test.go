@@ -102,11 +102,15 @@ func TestCmpTestDifferentialMatrix(t *testing.T) {
 			t.Fatalf("llgo build %s failed: %v\n%s", name, err, out)
 		}
 
-		goStdout, goStderr, goCode, err := runCompiledBinary(dir, goOutBin)
+		runDir := filepath.Join(work, "run")
+		if err := os.MkdirAll(runDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", runDir, err)
+		}
+		goStdout, goStderr, goCode, err := runCompiledBinary(runDir, goOutBin)
 		if err != nil {
 			t.Fatalf("exec go binary %s failed: %v", name, err)
 		}
-		llgoStdout, llgoStderr, llgoCode, err := runCompiledBinary(dir, llgoOutBin)
+		llgoStdout, llgoStderr, llgoCode, err := runCompiledBinary(runDir, llgoOutBin)
 		if err != nil {
 			t.Fatalf("exec llgo binary %s failed: %v", name, err)
 		}

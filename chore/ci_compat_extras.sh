@@ -200,7 +200,7 @@ echo "==> [compat-extras] 6. test/wasm native oracle tests (${#WASM_ORACLE_PKGS[
   "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" "${WASM_ORACLE_PKGS[@]}"
 )
 if command -v node >/dev/null 2>&1; then
-  node --test "$REPO_ROOT/test/wasm/optimization/asyncify-exports.test.mjs"
+  node --test "$(to_native_path "$REPO_ROOT/test/wasm/optimization/asyncify-exports.test.mjs")"
 fi
 SEC=$(( $(date +%s) - T0 ))
 SUMMARY_ROWS+=("| test/wasm native oracle + asyncify-exports | ${#WASM_ORACLE_PKGS[@]} pkgs + js | ${SEC}s |")
