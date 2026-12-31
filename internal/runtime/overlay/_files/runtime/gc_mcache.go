@@ -24,8 +24,8 @@ const (
 	gcNumBins = gcNumSizeClasses * 2
 
 	gcLocalFlushThreshold   uint64  = 65536 // Batch cross-M atomic counter flush at 64 KiB
-	gcTLABSmallBytes        uintptr = 8192  // 8 KiB TLAB refill for <= 256 B classes
-	gcTLABMedBytes          uintptr = 16384 // 16 KiB TLAB refill for 257..4096 B classes
+	gcTLABSmallBytes        uintptr = 8192  // 8 KiB TLAB refill for < 128 B classes
+	gcTLABMedBytes          uintptr = 65536 // 64 KiB TLAB refill for 128..4096 B classes (matches gcSmallSpan64K)
 	gcTLABFreestandingBytes uintptr = 2048  // Compact 2 KiB TLAB refill on freestanding heaps
 	gcTLABMaxSlots          uint16  = 512   // Cap slots per refill so STW safepoints stay <1us
 )
@@ -444,7 +444,7 @@ func gcAllocSmallRefillNoTrigger(mp *mState, cls int, ns uint8, needZero, single
 	var tlabBytes uintptr
 	if !gcIsNativeOS() {
 		tlabBytes = gcTLABFreestandingBytes
-	} else if elemSize <= 256 {
+	} else if elemSize < 128 {
 		tlabBytes = gcTLABSmallBytes
 	} else if elemSize <= 4096 {
 		tlabBytes = gcTLABMedBytes

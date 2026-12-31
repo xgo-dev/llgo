@@ -78,20 +78,104 @@ func (pl *pkgLowerer) lowerNativeDefinedFunc(fn goir.Func, esc ipa.EscapeSummary
 	}
 	// Scenario 1 (Exported C-ABI: //export, //go:linkname ... C.* with body,
 	// //llgo:cdecl defined func):
-	//   - Always keeps C-to-Go runtime entry/exit/unwind guards for user
-	//     packages (even when marked //go:nosplit or //llgo:nonblocking),
-	//     because external C callers (including c-archive/c-shared ctors or
-	//     unattached threads) may invoke exported C symbols before Go main or
-	//     directly from Go code.
-	//   - Passes expectInC=0 to runtime.cgocallbackEnter so direct Go calls to
-	//     an exported C-ABI function (m.cState == mCStateGo) remain legal.
-	// Only compiler-owned runtime wrappers or freestanding/non-shadow-GC
-	// targets omit the entry guard.
+	//   - Keeps C-to-Go runtime entry/exit/unwind guards (expectInC=0) whenever
+	//     the function touches Go globals, TLS, memory/pointers, heap, calls,
+	//     loops, or panics, even when marked //go:nosplit or //llgo:nonblocking.
+	//   - Uses cbGuardZeroDirect ONLY when strictly proven a pure scalar
+	//     register-only leaf (cannot observe Go init(), GC, or m.cState even if
+	//     invoked from an unattached C thread before Go main()).
 	noGuard := pl.opts.Target.IsFreestanding() || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime"
-	if err := pl.emitCToGoWrapper(cSym, implSym, &fn, fn.Sig(), fn.Sig().CallConv(), linkage, vis, extraAttr, noGuard, false, false); err != nil {
+	pureLeafDirect := !noGuard && isPureScalarLeafExport(fn, implFn, meta)
+	if pureLeafDirect {
+		noGuard = true
+		implFn.Spec.Attr &^= lir.AttrPreserveFP
+		implFn.Spec.Attr |= lir.AttrNoUnwind
+	}
+	if err := pl.emitCToGoWrapper(cSym, implSym, &fn, fn.Sig(), fn.Sig().CallConv(), linkage, vis, extraAttr, noGuard, false, pureLeafDirect); err != nil {
 		return -1, nil, fmt.Errorf("lower %s C export wrapper: %w", cSym, err)
 	}
 	return implIdx, meta, nil
+}
+
+func isPureScalarGoIRType(t goir.Type) bool {
+	if !t.Valid() || t.IsTuple() {
+		return false
+	}
+	switch t.Kind() {
+	case goir.TypeBool,
+		goir.TypeInt, goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64,
+		goir.TypeUint, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64, goir.TypeUintptr,
+		goir.TypeFloat32, goir.TypeFloat64:
+		return true
+	}
+	return false
+}
+
+// isPureScalarLeafExport strictly proves a Scenario-1 //export function is a
+// pure scalar register-only leaf: zero Go globals read/written, zero pointer
+// params/returns, zero memory ops, zero TLS access, zero heap allocs, zero
+// panics/traps, zero safepoints, zero loops, and zero calls.
+func isPureScalarLeafExport(fn goir.Func, implFn *lir.Func, meta *funcLowerMeta) bool {
+	if !fn.Valid() || !fn.IsDefined() || fn.IsWeak() || fn.HasLoops() || implFn == nil || implFn.NumBlocks() == 0 {
+		return false
+	}
+	sig := fn.Sig()
+	if !sig.Valid() || sig.IsVariadic() || sig.NumResults() > 1 {
+		return false
+	}
+	for i := range sig.NumParams() {
+		if !isPureScalarGoIRType(sig.Param(i)) {
+			return false
+		}
+	}
+	for i := range sig.NumResults() {
+		if !isPureScalarGoIRType(sig.Result(i)) {
+			return false
+		}
+	}
+	if meta != nil && (len(meta.rootInput.Safepoints) != 0 || len(meta.rootInput.GCRoots) != 0 || meta.hasDefer) {
+		return false
+	}
+	for bi := range fn.NumBlocks() {
+		gb := fn.BlockAt(bi)
+		if gb.Kind() == goir.BlockExit {
+			return false
+		}
+		for vi := range gb.NumValues() {
+			v := gb.Value(vi)
+			switch v.Op() {
+			case goir.OpInitMem, goir.OpParam, goir.OpPhi,
+				goir.OpConstInt, goir.OpConstFloat, goir.OpConstZero,
+				goir.OpAdd, goir.OpSub, goir.OpMul, goir.OpNeg,
+				goir.OpAnd, goir.OpOr, goir.OpXor, goir.OpAndNot, goir.OpShl, goir.OpShr, goir.OpNot,
+				goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE,
+				goir.OpDiv, goir.OpRem:
+			case goir.OpConvert:
+				if !isPureScalarGoIRType(v.Type()) || v.NumArgs() != 1 || !isPureScalarGoIRType(v.Arg(0).Type()) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	for bi := range implFn.NumBlocks() {
+		b := implFn.BlockAt(bi)
+		if b.Kind() == lir.BlockInvoke || b.Kind() == lir.BlockUnreachable {
+			return false
+		}
+		for vi := range b.NumValues() {
+			switch b.Value(vi).Op {
+			case lir.OpCall, lir.OpCallIndirect, lir.OpInlineAsm,
+				lir.OpLandingPad, lir.OpResume, lir.OpSymAddr,
+				lir.OpLoad, lir.OpStore, lir.OpStackAlloc,
+				lir.OpAtomicLoad, lir.OpAtomicStore, lir.OpAtomicRMW, lir.OpAtomicCmpXchg,
+				lir.OpMemset, lir.OpMemcpy, lir.OpMemmove, lir.OpLLVMIntrinsic:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // pendingCCallbackTrampoline records a Scenario-2 internal Go->C callback

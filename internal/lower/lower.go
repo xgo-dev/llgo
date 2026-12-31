@@ -323,26 +323,6 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	return cgu, nil
 }
 
-func runtimeDeclAttrs(sym string, spec *target.Spec) (lir.FuncAttr, bool) {
-	a := rtcontract.Lookup(sym)
-	if a.Has(rtcontract.AttrNoReturn) {
-		if targetHasNoReturnTrap(spec) {
-			return lir.AttrCold | lir.AttrNoReturn, true
-		}
-		return lir.AttrCold, true
-	}
-	if a.Has(rtcontract.AttrCold) && a.Has(rtcontract.AttrNoPanic) {
-		return lir.AttrCold | lir.AttrNoUnwind, true
-	}
-	if a.Has(rtcontract.AttrCold) {
-		return lir.AttrCold, true
-	}
-	if a.Has(rtcontract.AttrReadOnly) {
-		return lir.AttrReadOnly | lir.AttrNoUnwind, true
-	}
-	return 0, false
-}
-
 func attachRuntimeDeclAttrs(cgu *lir.CGU, pl *pkgLowerer) {
 	type declCall struct {
 		ret    lir.TypeID
@@ -354,6 +334,10 @@ func attachRuntimeDeclAttrs(cgu *lir.CGU, pl *pkgLowerer) {
 	mismatched := make(map[string]bool)
 	var order []string
 	for _, fn := range cgu.Funcs {
+		if len(fn.Spec.Sig.Results) == 1 && cgu.Type(fn.Spec.Sig.Results[0]).Kind() == lir.PhysPtr &&
+			rtcontract.Lookup(fn.Spec.Sym).Has(rtcontract.AttrRetNonNull) {
+			fn.Spec.Attr |= lir.AttrRetNonNull
+		}
 		if fn.NumBlocks() == 0 {
 			continue
 		}

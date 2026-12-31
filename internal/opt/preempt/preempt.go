@@ -222,6 +222,15 @@ func rewriteFuncWithPolls(
 	// Index which strip-mined loop (if any) owns each body block.
 	bodyOwner := make(map[ssa.BlockID]*stripMineState)
 	stripStates := make(map[ssa.BlockID]*stripMineState, len(stripPlans))
+	var stridedByLatch map[ssa.BlockID]*stridedPollPlan
+	for _, sp := range stridedPlans {
+		if sp != nil && sp.latchBackEdge {
+			if stridedByLatch == nil {
+				stridedByLatch = make(map[ssa.BlockID]*stridedPollPlan)
+			}
+			stridedByLatch[sp.latch] = sp
+		}
+	}
 
 	fb := fn.CloneInto(work)
 	fb.ResetCFG()
@@ -278,16 +287,26 @@ func rewriteFuncWithPolls(
 			}
 			tailBlk[ob] = hb
 		} else if polled[ob] != pollNone {
-			if stridedPlans[ob] != nil {
-				flagChkBlk[ob] = fb.AddBlock()
+			if sp := stridedPlans[ob]; sp != nil && sp.latchBackEdge {
+				tailBlk[ob] = hb
+			} else {
+				if sp != nil {
+					flagChkBlk[ob] = fb.AddBlock()
+				}
+				pb := fb.AddBlock()
+				cb := fb.AddBlock()
+				preemptBlk[ob] = pb
+				contBlk[ob] = cb
+				tailBlk[ob] = cb
 			}
-			pb := fb.AddBlock()
-			cb := fb.AddBlock()
-			preemptBlk[ob] = pb
-			contBlk[ob] = cb
-			tailBlk[ob] = cb
 		} else {
 			tailBlk[ob] = hb
+		}
+		if lsp := stridedByLatch[ob]; lsp != nil {
+			lsp.latchChkBlk = fb.AddBlock()
+			lsp.flagChkBlk = fb.AddBlock()
+			lsp.preemptBlk = fb.AddBlock()
+			lsp.latchJoinBlk = fb.AddBlock()
 		}
 	}
 
@@ -391,7 +410,7 @@ func rewriteFuncWithPolls(
 		//     or stride-gated check `if (iv & 1023) == 0 { if rtPreemptFlag != 0 { poll } }`
 		//     for unit-stride counted call-bearing loops.
 		bodyBlk := hb
-		if mode := polled[ob]; mode != pollNone {
+		if mode := polled[ob]; mode != pollNone && (stridedPlans[ob] == nil || !stridedPlans[ob].latchBackEdge) {
 			pb := preemptBlk[ob]
 			cb := contBlk[ob]
 			if sp := stridedPlans[ob]; sp != nil {
@@ -544,39 +563,122 @@ func rewriteFuncWithPolls(
 			continue
 		}
 
-		// 4b. Emit origBlk's terminator on tailBlk[ob], attaching NewEdgePhis for
-		//     any already-visited successor blocks (loop back-edges / cross-edges).
-		rw.WireTerminatorWith(ob, tailBlk[ob], goir.TermWireOpts{
-			Lookup: blockLookup,
-			ExtraEdgePhis: func(tgtOld ssa.BlockID, dst []goir.PhiIncoming) []goir.PhiIncoming {
-				if visited[tgtOld] {
-					if mp := memPhiOf[tgtOld]; mp != ssa.NoValue {
-						dst = append(dst, goir.PhiIncoming{Phi: mp, Value: curMem})
-					}
-					if sp := stridedPlans[tgtOld]; sp != nil && sp.synthPhi != ssa.NoValue {
-						switch sp.kind {
-						case stridedPollSynthCounter:
-							val := synthOneU32
-							if sp.inLoop[ob] {
-								val = sp.synthNextCnt
-							}
-							dst = append(dst, goir.PhiIncoming{Phi: sp.synthPhi, Value: val})
-						case stridedPollBackEdgeOnly:
-							val := synthFalseBool
-							if sp.inLoop[ob] {
-								val = synthTrueBool
-							}
-							dst = append(dst, goir.PhiIncoming{Phi: sp.synthPhi, Value: val})
+		edgeExtraPhis := func(tgtOld ssa.BlockID, dst []goir.PhiIncoming) []goir.PhiIncoming {
+			if visited[tgtOld] {
+				if mp := memPhiOf[tgtOld]; mp != ssa.NoValue {
+					dst = append(dst, goir.PhiIncoming{Phi: mp, Value: curMem})
+				}
+				if sp := stridedPlans[tgtOld]; sp != nil && sp.synthPhi != ssa.NoValue {
+					switch sp.kind {
+					case stridedPollSynthCounter:
+						val := synthOneU32
+						if sp.inLoop[ob] {
+							val = sp.synthNextCnt
 						}
+						dst = append(dst, goir.PhiIncoming{Phi: sp.synthPhi, Value: val})
+					case stridedPollBackEdgeOnly:
+						val := synthFalseBool
+						if sp.inLoop[ob] {
+							val = synthTrueBool
+						}
+						dst = append(dst, goir.PhiIncoming{Phi: sp.synthPhi, Value: val})
 					}
 				}
-				return dst
-			},
+			}
+			return dst
+		}
+
+		// 4b. Latch back-edge strided IV poll: redirect the latch -> header
+		//     back-edge through latchChkBlk -> {flagChkBlk -> preemptBlk, latchJoinBlk} -> header
+		//     so the hot path falls straight through to the loop exit compare.
+		if lsp := stridedByLatch[ob]; lsp != nil {
+			emitStridedLatchBackEdge(rw, fb, origBlk, ob, tailBlk[ob], curMem, lsp, pt, visited, memPhiOf, blockLookup, edgeExtraPhis)
+			continue
+		}
+
+		// 4c. Emit origBlk's terminator on tailBlk[ob], attaching NewEdgePhis for
+		//     any already-visited successor blocks (loop back-edges / cross-edges).
+		rw.WireTerminatorWith(ob, tailBlk[ob], goir.TermWireOpts{
+			Lookup:        blockLookup,
+			ExtraEdgePhis: edgeExtraPhis,
 		})
 	}
 
 	rw.Finish(work, nil, "")
 	return nil
+}
+
+func emitStridedLatchBackEdge(
+	rw *goir.CFGRewriter,
+	fb *goir.FuncBuilder,
+	origBlk goir.Block,
+	ob, tb ssa.BlockID,
+	curMem ssa.ValueID,
+	lsp *stridedPollPlan,
+	pt *pollTypes,
+	visited []bool,
+	memPhiOf []ssa.ValueID,
+	blockLookup func(ssa.ValueID) ssa.ValueID,
+	edgeExtraPhis func(ssa.BlockID, []goir.PhiIncoming) []goir.PhiIncoming,
+) {
+	if origBlk.Kind() == goir.BlockPlain {
+		fb.SetBlock(tb, goir.Plain(lsp.latchChkBlk))
+	} else {
+		condNew := blockLookup(origBlk.Control(0))
+		t0, t1 := rw.Block(origBlk.Succ(0)), rw.Block(origBlk.Succ(1))
+		if lsp.latchSuccIdx == 0 {
+			t0 = lsp.latchChkBlk
+		} else {
+			t1 = lsp.latchChkBlk
+		}
+		spec := goir.If(condNew, t0, t1)
+		otherIdx := 1 - lsp.latchSuccIdx
+		otherEdge := origBlk.SuccEdge(otherIdx)
+		otherOld := otherEdge.Block()
+		if !visited[otherOld] {
+			rw.RecordPredEdge(otherOld, ob, otherEdge.Index())
+		} else {
+			phis := rw.AppendEdgePhis(otherOld, otherEdge.Index(), blockLookup, edgeExtraPhis(otherOld, nil))
+			if len(phis) > 0 {
+				spec = spec.WithEdgePhis(otherIdx, phis...)
+			}
+		}
+		fb.SetBlock(tb, spec)
+	}
+	fb.SetBlockLoc(tb, origBlk.TermLoc(), origBlk.TermInlSite())
+
+	ivNextNew := blockLookup(lsp.ivNext)
+	cMask := fb.AddConstInt(lsp.latchChkBlk, lsp.ivTID, pollStrideMask)
+	cZeroIV := fb.AddConstInt(lsp.latchChkBlk, lsp.ivTID, 0)
+	chkB := fb.Block(lsp.latchChkBlk)
+	rem := chkB.AddOp(goir.OpAnd, lsp.ivTID, ssa.NoValue, 0, 0, 0, ivNextNew, cMask)
+	hit := chkB.AddOp(goir.OpCmpEQ, pt.boolTID, ssa.NoValue, 0, 0, 0, rem.ID(), cZeroIV)
+	hit.AddFlags(goir.FlagUnlikely)
+	fb.SetBlock(lsp.latchChkBlk, goir.If(hit.ID(), lsp.flagChkBlk, lsp.latchJoinBlk))
+
+	fBuilder := fb.Block(lsp.flagChkBlk)
+	flagAddr := fBuilder.AddOp(goir.OpGlobalAddr, pt.u32PtrID, ssa.NoValue, 0, pt.flagSym, 0)
+	loadRes, mAtomic := fBuilder.AddMemOp(goir.OpAtomic, curMem, atomicMonotonic, 0, 0, []goir.TypeID{pt.u32TID}, flagAddr.ID())
+	zero32 := fb.AddConstInt(lsp.flagChkBlk, pt.u32TID, 0)
+	need := fBuilder.AddOp(goir.OpCmpNE, pt.boolTID, ssa.NoValue, 0, 0, 0, loadRes[0].ID(), zero32)
+	need.AddFlags(goir.FlagUnlikely)
+	fb.SetBlock(lsp.flagChkBlk, goir.If(need.ID(), lsp.preemptBlk, lsp.latchJoinBlk))
+
+	pBuilder := fb.Block(lsp.preemptBlk)
+	_, mPreempt := pBuilder.AddMemOp(goir.OpPreemptCheck, mAtomic.ID(), 0, 0, 0, nil)
+	if lsp.mode == pollNoSuspend {
+		mPreempt.AddFlags(goir.FlagNonBlock)
+	}
+	fb.SetBlock(lsp.preemptBlk, goir.Plain(lsp.latchJoinBlk))
+
+	// Predecessors of latchJoinBlk are [latchChkBlk (0), flagChkBlk (1), preemptBlk (2)].
+	ljoinMem := fb.AddPhi(lsp.latchJoinBlk, pt.memTID, curMem, mAtomic.ID(), mPreempt.ID())
+	var backPhis []goir.PhiIncoming
+	if mp := memPhiOf[lsp.header]; mp != ssa.NoValue {
+		backPhis = append(backPhis, goir.PhiIncoming{Phi: mp, Value: ljoinMem})
+	}
+	backPhis = rw.AppendEdgePhis(lsp.header, lsp.latchPredIdx, blockLookup, backPhis)
+	fb.SetBlock(lsp.latchJoinBlk, goir.Plain(rw.Block(lsp.header), backPhis...))
 }
 
 func clonePreemptInst(

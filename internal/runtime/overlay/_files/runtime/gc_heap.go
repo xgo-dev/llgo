@@ -133,8 +133,8 @@ var (
 	gcSpanIdxLen  uintptr
 	gcSpanIdxCap  uintptr
 	gcSpanIdxOSB  uintptr
-	gcHeapMinAddr uintptr
-	gcHeapMaxAddr uintptr
+	gcHeapMinAddr uint64 = ^uint64(0)
+	gcHeapMaxAddr uint64
 	gcPageCache   [gcPageCacheSize]unsafe.Pointer
 )
 
@@ -287,8 +287,7 @@ func gcRegisterSpanLocked(sp *gcSpan) {
 	sp.dead = 0
 	gcSpanIdxLen++
 
-	gcHeapMinAddr = gcSpanIdxEntry(0).start
-	gcHeapMaxAddr = gcSpanIdxEntry(gcSpanIdxLen - 1).limit
+	gcExpandHeapBoundsLocked(sp.start, sp.limit)
 
 	firstP := sp.start >> gcPageCacheShift
 	lastP := (sp.limit - 1) >> gcPageCacheShift
@@ -343,21 +342,25 @@ func gcCompactSpanIdx() {
 	}
 	gcSpanIdxLen = out
 	if gcSpanIdxLen == 0 {
-		gcHeapMinAddr = 0
-		gcHeapMaxAddr = 0
+		rtAtomicStore64(&gcHeapMinAddr, ^uint64(0))
+		rtAtomicStore64(&gcHeapMaxAddr, 0)
 	} else {
-		gcHeapMinAddr = gcSpanIdxEntry(0).start
-		gcHeapMaxAddr = gcSpanIdxEntry(gcSpanIdxLen - 1).limit
+		rtAtomicStore64(&gcHeapMinAddr, uint64(gcSpanIdxEntry(0).start))
+		rtAtomicStore64(&gcHeapMaxAddr, uint64(gcSpanIdxEntry(gcSpanIdxLen-1).limit))
 	}
 }
 
 //go:nosplit
 func gcFindSpan(addr uintptr) *gcSpan {
+	a64 := uint64(addr)
+	if a64 < rtAtomicLoadRelaxed64(&gcHeapMinAddr) || a64 >= rtAtomicLoadRelaxed64(&gcHeapMaxAddr) {
+		return nil
+	}
 	slot := (addr >> gcPageCacheShift) & (gcPageCacheSize - 1)
 	if sp := (*gcSpan)(rtAtomicLoadPtr(&gcPageCache[slot])); sp != nil && addr >= sp.start && addr < sp.limit {
 		return sp
 	}
-	if gcSpanIdxLen != 0 && addr >= gcHeapMinAddr && addr < gcHeapMaxAddr {
+	if gcSpanIdxLen != 0 {
 		lo := uintptr(0)
 		hi := gcSpanIdxLen
 		for lo < hi {
