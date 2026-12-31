@@ -224,7 +224,7 @@ func rtAllocGSlow(mp *mState, pp *pState) *g {
 		}
 		rtGPoolLock.unlock()
 	}
-	gp := &(*rtGAlloc)(rtAllocZeroed(unsafe.Sizeof(rtGAlloc{}))).base
+	gp := &(*rtGAlloc)(gcAllocObjectNoTrigger(unsafe.Sizeof(rtGAlloc{}), true)).base
 	rtAtomicStoreRelaxed32(&gp.execKind, gExecStackless)
 	rtRegisterG(gp)
 	gp.goid = rtNextGoid(mp)
@@ -274,12 +274,11 @@ func gcScanGAuxRoots(gp *g) {
 		}
 	}
 	if gp.hasFlag(gFlagInlineSudog) {
-		if gp.inlineWait.elem != nil {
-			gcShade(gp.inlineWait.elem)
-		}
-		if gp.inlineWait.ch != nil {
-			gcShade(unsafe.Pointer(gp.inlineWait.ch))
-		}
+		sg := &gp.inlineWait
+		gcShade(sg.elem)
+		gcShade(unsafe.Pointer(sg.ch))
+		gcShade(unsafe.Pointer(sg.next))
+		gcShade(unsafe.Pointer(sg.prev))
 	} else if gp.hasFlag(gFlagInlineSema) {
 		w := (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
 		if w.addr != nil {
@@ -473,7 +472,10 @@ func rtFreeGOnP(pp *pState, gp *g) {
 	gp.fn, gp.profLabels = nil, nil
 	rtDStackReleaseAll(gp)
 	rtClearGAllocMeta(gp)
-	gp.parkState, gp.lockedParked, gp.mParkFutex, gp.flags = gParkNone, 0, 0, 0
+	rtAtomicStoreRelaxed32(&gp.parkState, gParkNone)
+	rtAtomicStoreRelaxed32(&gp.lockedParked, 0)
+	rtAtomicStoreRelaxed32(&gp.mParkFutex, 0)
+	gp.flags = 0
 	gp.lockedCount, gp.status, gp.waitReason = 0, gDead, waitReasonZero
 	gp.isFuncVal, gp.isCoro, gp.panicOnFault = false, false, false
 	if pp != nil {

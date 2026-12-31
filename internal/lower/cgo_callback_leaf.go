@@ -62,8 +62,14 @@ func (pl *pkgLowerer) emitPendingCCallbackTrampolines() error {
 
 	for _, p := range pending {
 		delete(pl.seenFuncs, p.wrapSym)
+		var noRaceAttr lir.FuncAttr
+		if srcLIR := cguBySym[p.targetSym]; srcLIR != nil && srcLIR.Spec.HasAttr(lir.AttrNoRace) {
+			noRaceAttr = lir.AttrNoRace
+		} else if goFn := pl.pkg.Func(p.targetSym); goFn.Valid() && goFn.IsNoRace() {
+			noRaceAttr = lir.AttrNoRace
+		}
 		if pl.opts.Target.IsFreestanding() || !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg.PkgPath() == "runtime" {
-			if err := pl.emitCToGoWrapper(p.wrapSym, p.targetSym, nil, p.goSigType, p.cc, lir.LinkInternal, lir.VisHidden, 0, true, false, false); err != nil {
+			if err := pl.emitCToGoWrapper(p.wrapSym, p.targetSym, nil, p.goSigType, p.cc, lir.LinkInternal, lir.VisHidden, noRaceAttr, true, false, false); err != nil {
 				return err
 			}
 			continue
@@ -71,7 +77,7 @@ func (pl *pkgLowerer) emitPendingCCallbackTrampolines() error {
 		mode := pl.classifyCCallbackGuard(p.targetSym, p.goSigType, p.cc, cguBySym, tlsGlobals)
 		switch mode {
 		case cbGuardZeroDirect:
-			if err := pl.emitCToGoWrapper(p.wrapSym, p.targetSym, nil, p.goSigType, p.cc, lir.LinkInternal, lir.VisHidden, 0, true, false, true); err != nil {
+			if err := pl.emitCToGoWrapper(p.wrapSym, p.targetSym, nil, p.goSigType, p.cc, lir.LinkInternal, lir.VisHidden, noRaceAttr, true, false, true); err != nil {
 				return err
 			}
 		case cbGuardZeroColdTrap:
@@ -80,7 +86,7 @@ func (pl *pkgLowerer) emitPendingCCallbackTrampolines() error {
 				return err
 			}
 		default:
-			if err := pl.emitCToGoWrapper(p.wrapSym, p.targetSym, nil, p.goSigType, p.cc, lir.LinkInternal, lir.VisHidden, 0, false, true, false); err != nil {
+			if err := pl.emitCToGoWrapper(p.wrapSym, p.targetSym, nil, p.goSigType, p.cc, lir.LinkInternal, lir.VisHidden, noRaceAttr, false, true, false); err != nil {
 				return err
 			}
 		}
@@ -402,6 +408,9 @@ func (pl *pkgLowerer) emitZeroGuardColdTrapTrampoline(
 	}
 
 	var wrapAttr lir.FuncAttr
+	if rootLIR != nil && rootLIR.Spec.HasAttr(lir.AttrNoRace) {
+		wrapAttr |= lir.AttrNoRace
+	}
 	if pl.opts.Target != nil && pl.opts.Target.IsBareMetal() {
 		wrapAttr |= lir.AttrNoUnwind
 	}

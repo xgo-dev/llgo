@@ -166,15 +166,14 @@ func rtGoreadyCoro(gp *g, next bool) {
 	}
 	caller := (*g)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&c.caller))))
 	rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
-	rtAtomicStoreSeq32(&c.waitDone, 1)
-	if caller == nil {
-		return
-	}
 	if mode == coroWaitStackless {
-		goreadyMode(caller, next)
+		rtAtomicStoreSeq32(&c.waitDone, 1)
+		if caller != nil {
+			goreadyMode(caller, next)
+		}
 		return
 	}
-	rtWakeDirectParkedG(caller)
+	rtWakeDirectFlag(caller, &c.waitDone, 1, rtDirectWakeDone)
 }
 
 //go:noinline
@@ -194,14 +193,14 @@ func rtGoreadyCoroNoWake(gp *g, next bool) bool {
 	}
 	caller := (*g)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&c.caller))))
 	rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
-	rtAtomicStoreSeq32(&c.waitDone, 1)
-	if caller == nil {
-		return false
-	}
 	if mode == coroWaitStackless {
+		rtAtomicStoreSeq32(&c.waitDone, 1)
+		if caller == nil {
+			return false
+		}
 		return goreadyNoWake(caller, next)
 	}
-	rtWakeDirectParkedG(caller)
+	rtWakeDirectFlag(caller, &c.waitDone, 1, rtDirectWakeDone)
 	return false
 }
 
@@ -228,6 +227,10 @@ func rtGoreadyCoroSingleM(gp *g, next bool) {
 	}
 	caller := c.caller
 	rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
+	if mode == coroWaitDirect {
+		rtAtomicStoreSeq32(&c.waitDone, rtDirectWakeDone)
+		return
+	}
 	rtAtomicStoreSeq32(&c.waitDone, 1)
 	if caller != nil && mode == coroWaitStackless {
 		goreadyMode(caller, next)
@@ -277,14 +280,14 @@ func rtCoroRunResume(mp *mState, t *tlsState, gp *g) {
 //
 //go:nosplit
 func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
-	if rtCoroRunInitialPC == 0 {
+	if rtLoadPC(&rtCoroRunInitialPC) == 0 {
 		fnCoroInit := rtCoroRunInitial
 		if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCoroInit)); fv != nil {
-			rtCoroRunInitialPC = *(*uintptr)(fv)
+			rtStorePC(&rtCoroRunInitialPC, *(*uintptr)(fv))
 		}
 		fnCoroRes := rtCoroRunResume
 		if fv := *(*unsafe.Pointer)(unsafe.Pointer(&fnCoroRes)); fv != nil {
-			rtCoroRunResumePC = *(*uintptr)(fv)
+			rtStorePC(&rtCoroRunResumePC, *(*uintptr)(fv))
 		}
 	}
 	c.caller = caller
@@ -499,6 +502,7 @@ func rtCoroDrive(c *coro, caller *g, mp *mState, t *tlsState) int32 {
 				continue
 			}
 			rtMainWaitFlag(&c.waitDone)
+			rtWaitDirectWakeDone(&c.waitDone, rtDirectWakeDone)
 			rtAtomicStoreRelaxed32(&c.coroWaitActive, coroWaitNone)
 			continue
 		}
@@ -565,10 +569,10 @@ func coroswitch(c *coro) {
 	}
 	rtCoroCheckLock(c, mp, cur)
 	if rtCoroDrive(c, cur, mp, t) == coroSuspended {
-		pc := rtCoroSwitchWaitResumePC
+		pc := rtLoadPC(&rtCoroSwitchWaitResumePC)
 		if pc == 0 {
 			pc = rtResumeCodePtr(coroSwitchWaitResume)
-			rtCoroSwitchWaitResumePC = pc
+			rtStorePC(&rtCoroSwitchWaitResumePC, pc)
 		}
 		wf := (*coroSwitchWaitFrame)(coroPoolAlloc(unsafe.Sizeof(coroSwitchWaitFrame{})))
 		wf.c = c

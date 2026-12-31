@@ -19,11 +19,12 @@ const (
 	rtTimerPollBoth
 
 	// Go 1.23+ per-timer state bits (protected by t.mu, mirrored to t.astate).
-	timerHeaped   uint32 = 1 << 0
-	timerModified uint32 = 1 << 1
-	timerZombie   uint32 = 1 << 2
-	timerSending  uint32 = 1 << 3
-	timerDraining uint32 = 1 << 4
+	timerHeaped     uint32 = 1 << 0
+	timerModified   uint32 = 1 << 1
+	timerZombie     uint32 = 1 << 2
+	timerSending    uint32 = 1 << 3
+	timerDraining   uint32 = 1 << 4
+	timerDirectWake uint32 = 1 << 5
 
 	// Packed pTimers.counts deltas: low 32 bits = active, high 32 bits = zombies.
 	rtTimerCntAddActive      int64 = 1
@@ -56,17 +57,18 @@ type pTimers struct {
 }
 
 type poppedTimer struct {
-	t        *rtTimer
-	wakeG    *g
-	rawArg   unsafe.Pointer
-	ch       *rtChan
-	f        func(any, uintptr, int64)
-	arg      any
-	seq      uintptr
-	pollSeq  uint64
-	delay    int64
-	pollMode uint8
-	sendThis bool
+	t          *rtTimer
+	wakeG      *g
+	rawArg     unsafe.Pointer
+	ch         *rtChan
+	f          func(any, uintptr, int64)
+	arg        any
+	seq        uintptr
+	pollSeq    uint64
+	delay      int64
+	pollMode   uint8
+	sendThis   bool
+	directWake bool
 }
 
 //go:nosplit
@@ -508,6 +510,7 @@ func (ts *pTimers) popDueLocked(mp *mState, now int64, out *poppedTimer) bool {
 		*out = poppedTimer{
 			t: cand, wakeG: cand.wakeG, rawArg: cand.rawArg, ch: cand.ch,
 			f: cand.f, arg: cand.arg, seq: cand.seq, pollSeq: cand.pollSeq, delay: delay, pollMode: cand.pollMode,
+			directWake: (cand.state & timerDirectWake) != 0,
 		}
 		if p := cand.period; p > 0 {
 			next := cand.when + p
@@ -528,11 +531,11 @@ func (ts *pTimers) popDueLocked(mp *mState, now int64, out *poppedTimer) bool {
 			ts.updateMinWhenHeapLocked()
 		} else {
 			cand.when = 0
-			cand.state &^= timerHeaped | timerModified | timerZombie
+			cand.state &^= timerHeaped | timerModified | timerZombie | timerDirectWake
 			cand.ts = nil
 			ts.deleteMinLocked()
 			ts.addCounts(rtTimerCntSubActive)
-			if out.wakeG != nil {
+			if out.wakeG != nil && !out.directWake {
 				rtAtomicStore32(&cand.fired, 1)
 			}
 		}

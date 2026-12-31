@@ -20,6 +20,7 @@ func rtArm64FaultTrampoline()
 func rtArm64FaultTrampolineRetOff() uintptr
 
 //go:nosplit
+//go:norace
 func rtFaultArm64TrampolineCodePtr() uintptr {
 	fn := rtArm64FaultTrampoline
 	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))

@@ -240,6 +240,9 @@ func auditBeforeForkHookWiring(sources map[string]string) []string {
 		if !funcDocContains(fn, "//go:nosplit") {
 			fail("gcAfterForkInChild missing //go:nosplit")
 		}
+		if !funcDocContains(fn, "//go:norace") {
+			fail("gcAfterForkInChild missing //go:norace")
+		}
 		if funcCallsAny(fn, "osFutexWake") {
 			fail("gcAfterForkInChild must not call osFutexWake on parent futex state")
 		}
@@ -268,13 +271,16 @@ func auditBeforeForkHookWiring(sources map[string]string) []string {
 	}
 
 	// 4b. gcAfterCOWForkInChild resets runtime state in provably isolated COW
-	//     children without waking parent futexes, capturing rtCurrentM() BEFORE
-	//     clearing rtSingleMainM.
+	//     children without waking parent futexes, capturing gTLS.m directly BEFORE
+	//     clearing rtSingleMainM (never calling rtCurrentM/rtCurrentMSlow).
 	if fn := idx.funcs["gcAfterCOWForkInChild"]; fn == nil || fn.Body == nil {
 		fail("missing gcAfterCOWForkInChild implementation")
 	} else {
 		if !funcDocContains(fn, "//go:nosplit") {
 			fail("gcAfterCOWForkInChild missing //go:nosplit")
+		}
+		if !funcDocContains(fn, "//go:norace") {
+			fail("gcAfterCOWForkInChild missing //go:norace")
 		}
 		for _, want := range []string{"rtMultiM", "gcForkState", "gcSTWRequested", "rtPreemptFlag", "rtSysmonStarted", "gcHeapLock"} {
 			if !funcHasIdent(fn, want) {
@@ -284,9 +290,16 @@ func auditBeforeForkHookWiring(sources map[string]string) []string {
 		if funcCallsAny(fn, "osFutexWake") {
 			fail("gcAfterCOWForkInChild must not call osFutexWake on parent futex state")
 		}
+		if funcCallsAny(fn, "rtCurrentM") || funcCallsAny(fn, "rtCurrentMSlow") || funcCallsAny(fn, "rtInitMainThread") {
+			fail("gcAfterCOWForkInChild must read gTLS.m directly without calling rtCurrentM/rtCurrentMSlow/rtInitMainThread")
+		}
 		curMIdx := firstStmtIndexMatching(fn, func(n ast.Node) bool {
-			ce, ok := n.(*ast.CallExpr)
-			return ok && hookCallName(ce.Fun) == "rtCurrentM"
+			se, ok := n.(*ast.SelectorExpr)
+			if !ok || se.Sel == nil || se.Sel.Name != "m" {
+				return false
+			}
+			id, ok := se.X.(*ast.Ident)
+			return ok && id.Name == "gTLS"
 		})
 		clearSingleIdx := firstStmtIndexMatching(fn, func(n ast.Node) bool {
 			ce, ok := n.(*ast.CallExpr)
@@ -303,7 +316,7 @@ func auditBeforeForkHookWiring(sources map[string]string) []string {
 			return found
 		})
 		if curMIdx < 0 || clearSingleIdx < 0 || curMIdx >= clearSingleIdx {
-			fail("gcAfterCOWForkInChild must capture rtCurrentM() (stmt %d) before clearing rtSingleMainM (stmt %d)", curMIdx, clearSingleIdx)
+			fail("gcAfterCOWForkInChild must capture gTLS.m (stmt %d) before clearing rtSingleMainM (stmt %d)", curMIdx, clearSingleIdx)
 		}
 	}
 

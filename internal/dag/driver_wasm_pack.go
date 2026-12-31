@@ -98,6 +98,7 @@ func writeWasmSidecarAtomic(path string, data []byte, mode os.FileMode) error {
 func linkAndFinalizeWasmArtifact(
 	ctx context.Context,
 	diskCache *DiskCache,
+	statIndex *StatIndex,
 	spec *target.Spec,
 	cfg build.Config,
 	linkCfg linker.Config,
@@ -144,30 +145,34 @@ func linkAndFinalizeWasmArtifact(
 				allOK = allOK && dHit
 			}
 			if allOK {
-				if !fileMatchesDigest(outPath, outRef.Digest, outRef.Size) {
+				if !fileMatchesDigestWithStat(statIndex, outPath, outRef.Digest, outRef.Size) {
 					if err := PublishFromFile(outPath, outRef.Path, 0o644); err != nil {
 						return false, 0, fmt.Errorf("dag: restore cached link artifact %q: %w", outPath, err)
 					}
+					statIndex.Invalidate(outPath)
 				}
-				if wasmPath != outPath && !fileMatchesDigest(wasmPath, wasmRef.Digest, wasmRef.Size) {
+				if wasmPath != outPath && !fileMatchesDigestWithStat(statIndex, wasmPath, wasmRef.Digest, wasmRef.Size) {
 					if err := PublishFromFile(wasmPath, wasmRef.Path, 0o644); err != nil {
 						return false, 0, fmt.Errorf("dag: restore cached wasm module %q: %w", wasmPath, err)
 					}
+					statIndex.Invalidate(wasmPath)
 				}
 				if isExternalDebug {
-					if !fileMatchesDigest(debugPath, debugRef.Digest, debugRef.Size) {
+					if !fileMatchesDigestWithStat(statIndex, debugPath, debugRef.Digest, debugRef.Size) {
 						if err := PublishFromFile(debugPath, debugRef.Path, 0o644); err != nil {
 							return false, 0, fmt.Errorf("dag: restore cached debug wasm %q: %w", debugPath, err)
 						}
+						statIndex.Invalidate(debugPath)
 					}
 				} else {
 					_ = os.Remove(debugPath)
 				}
 				if isExternalPCLN {
-					if !fileMatchesDigest(pclnPath, pclnRef.Digest, pclnRef.Size) {
+					if !fileMatchesDigestWithStat(statIndex, pclnPath, pclnRef.Digest, pclnRef.Size) {
 						if err := PublishFromFile(pclnPath, pclnRef.Path, 0o644); err != nil {
 							return false, 0, fmt.Errorf("dag: restore cached wasm pclntab %q: %w", pclnPath, err)
 						}
+						statIndex.Invalidate(pclnPath)
 					}
 					js := wasmpack.RenderPclntabJSLoader(url.PathEscape(filepath.Base(pclnPath)), cfg.PCLNLoad.String())
 					if err := writeWasmSidecarAtomic(pclnJSPath, []byte(js), 0o644); err != nil {
@@ -189,6 +194,10 @@ func linkAndFinalizeWasmArtifact(
 	linkRes, lerr := linker.LinkWithPlan(ctx, linkCfg, linkPlan)
 	if lerr != nil {
 		return false, 0, lerr
+	}
+	statIndex.Invalidate(outPath)
+	if wasmPath != outPath {
+		statIndex.Invalidate(wasmPath)
 	}
 
 	var (

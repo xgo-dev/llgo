@@ -182,7 +182,7 @@ func newDriverForBuildConfigMode(cfg *build.Config, fileEnv map[string]string, w
 	if clangPath == "" {
 		clangPath = pickEnvValue("LLGO_CLANG", fileEnv, "")
 	}
-	be, err := llvm.New(llvm.Config{ClangPath: clangPath})
+	be, err := llvm.New(llvm.Config{ClangPath: clangPath, CacheDir: effCacheDir})
 	if err != nil {
 		return nil, err
 	}

@@ -129,9 +129,11 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 	}
 	gcTriggerCalls := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject":     true,
-		"runtime.gcAllocObjectSlow": true,
-		"runtime.gcCollect":         true, "runtime.gcCollectImpl": true,
+		"runtime.gcAllocNoScanUninit": true,
+		"runtime.gcAllocNoScanRaw":    true,
+		"runtime.gcAllocObject":       true,
+		"runtime.gcAllocObjectSlow":   true,
+		"runtime.gcCollect":           true, "runtime.gcCollectImpl": true,
 		"runtime.gcSTWPark": true, "runtime.gcStopTheWorld": true,
 	}
 
@@ -144,7 +146,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.rtAtomicLoad64", "runtime.rtAtomicLoadSeq64", "runtime.rtAtomicLoadRelaxed64",
 		"runtime.rtAtomicStore64", "runtime.rtAtomicStoreSeq64", "runtime.rtAtomicStoreRelaxed64",
 		"runtime.rtAtomicCas64", "runtime.rtAtomicXadd64", "runtime.rtAtomicXchg64",
-		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicStorePtr", "runtime.rtAtomicStoreRelaxedPtr",
+		"runtime.rtAtomicLoadPtr", "runtime.rtAtomicLoadRelaxedPtr", "runtime.rtAtomicStorePtr", "runtime.rtAtomicStoreRelaxedPtr",
 		"runtime.rtAtomicCasPtr", "runtime.rtAtomicXchgPtr", "runtime.rtAtomicFence",
 		"runtime.gcPush", "runtime.gcPush1", "runtime.gcPush2",
 		"runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN", "runtime.gcPop",
@@ -219,7 +221,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.entersyscall", "runtime.entersyscallblock", "runtime.exitsyscall",
 		"runtime.exitsyscallSlow", "runtime.rtSysmonRetakeOne", "runtime.rtSysmonLoop",
 		"runtime.rtReacquirePFromSyscall", "runtime.rtAcquirePForForeignPin", "runtime.rtEnsurePForGo",
-		"runtime.rtTryYieldPForWaiter", "runtime.rtLockedMParkWaitFlag",
+		"runtime.rtPublishIdleAfterSTWSave", "runtime.rtTryYieldPForWaiter", "runtime.rtLockedMParkWaitFlag",
 	}
 	for _, sym := range color2 {
 		fn := out.cgu.Func(sym)
@@ -338,14 +340,17 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 					t.Errorf("[Color 1 AST] %s: %s (%s) must not reference rtExitIdleM", label, name, info.file)
 				}
 			case *ast.CallExpr:
-				if id, ok := x.Fun.(*ast.Ident); ok &&
-					(id.Name == "rtAtomicStore32" || id.Name == "rtAtomicStoreSeq32" || id.Name == "rtAtomicCas32") {
-					ast.Inspect(x, func(an ast.Node) bool {
-						if aid, ok := an.(*ast.Ident); ok && aid.Name == "mCStateIdle" {
-							t.Errorf("[Color 1 AST] %s: %s (%s) must not transition into mCStateIdle", label, name, info.file)
-						}
-						return true
-					})
+				if id, ok := x.Fun.(*ast.Ident); ok {
+					if id.Name == "rtPublishIdleAfterSTWSave" {
+						t.Errorf("[Color 1 AST] %s: %s (%s) must not transition into mCStateIdle via rtPublishIdleAfterSTWSave", label, name, info.file)
+					} else if isCStateAtomicWriteHelper(id.Name) {
+						ast.Inspect(x, func(an ast.Node) bool {
+							if aid, ok := an.(*ast.Ident); ok && aid.Name == "mCStateIdle" {
+								t.Errorf("[Color 1 AST] %s: %s (%s) must not transition into mCStateIdle", label, name, info.file)
+							}
+							return true
+						})
+					}
 				}
 			case *ast.AssignStmt:
 				for _, rhs := range x.Rhs {
@@ -366,28 +371,53 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 		"cgocallbackEnter": true, "cgocallbackExit": true, "cgocallbackUnwind": true,
 	}
 	allowedCStateWriters := map[string]bool{
-		"gcStopTheWorld": true, "gcStartTheWorld": true, "gcSTWPark": true,
-		"rtInitMainThread": true, "rtAttachForeignM": true, "rtSpawnWorkerM": true,
+		"gcStopTheWorld": true, "gcSTWPark": true,
+		"rtInitMainThread": true, "rtAttachForeignM": true,
 		"rtAllocWorkerM": true, "rtWorkerEntry": true, "rtWorkerLoop": true,
-		"rtExitIdleM": true, "rtFinishMainG": true, "netpollPoll": true, "netpollPollDispatch": true,
+		"rtExitIdleM": true, "rtFinishMainG": true, "netpollPollDispatch": true,
 		"entersyscall": true, "entersyscallblock": true,
 		"exitsyscall": true, "exitsyscallSlow": true,
 		"rtSysmonRetakeOne": true, "rtReacquirePFromSyscall": true,
-		"rtAcquirePForForeignPin": true,
-		"rtEnsurePForGo":          true, "rtTryYieldPForWaiter": true,
-		"rtLockedMParkWaitFlag": true,
-		"rtLockedMParkPoll":     true, "rtLockedMYield": true,
-		"cgocallbackEnter": true, "cgocallbackExit": true, "cgocallbackUnwind": true,
-		"darwinSyscallN": true, "darwinX509Syscall": true,
+		"rtPublishIdleAfterSTWSave": true,
+		"rtAcquirePForForeignPin":   true, // post-save retry mCStateIdle publish only
+		"cgocallbackExit":           true, "cgocallbackUnwind": true,
+	}
+	if _, isBaremetal := idx.sources["sched_baremetal.go"]; isBaremetal {
+		allowedCStateWriters["cgocallbackEnter"] = true
 	}
 	var badCurG, badCState []string
+	totalPublishCalls := 0
 	for _, info := range idx.all {
 		if info.decl.Body == nil {
 			continue
 		}
 		writesCurG, writesCState := false, false
+		fnPublishCalls, fnCheckedPublishCalls := 0, 0
+		checkBlockStmts := func(stmts []ast.Stmt) {
+			for i, st := range stmts {
+				recv, ok := singleIdentCallArg(st, "rtPublishIdleAfterSTWSave")
+				if !ok {
+					continue
+				}
+				fnCheckedPublishCalls++
+				if i == 0 {
+					t.Errorf("[Color 2 STW Adjacency] %s: %s (%s) calls rtPublishIdleAfterSTWSave(%s) without immediately preceding rtSaveSTWFrame(%s)", label, info.name, info.file, recv, recv)
+					continue
+				}
+				prevRecv, prevOk := singleIdentCallArg(stmts[i-1], "rtSaveSTWFrame")
+				if !prevOk || prevRecv != recv {
+					t.Errorf("[Color 2 STW Adjacency] %s: %s (%s) calls rtPublishIdleAfterSTWSave(%s) without immediately preceding rtSaveSTWFrame(%s) in same block", label, info.name, info.file, recv, recv)
+				}
+			}
+		}
 		ast.Inspect(info.decl.Body, func(n ast.Node) bool {
 			switch x := n.(type) {
+			case *ast.BlockStmt:
+				checkBlockStmts(x.List)
+			case *ast.CaseClause:
+				checkBlockStmts(x.Body)
+			case *ast.CommClause:
+				checkBlockStmts(x.Body)
 			case *ast.AssignStmt:
 				for _, lhs := range x.Lhs {
 					if sel, ok := lhs.(*ast.SelectorExpr); ok {
@@ -399,24 +429,64 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 					}
 				}
 			case *ast.CallExpr:
-				if id, ok := x.Fun.(*ast.Ident); ok &&
-					(id.Name == "rtAtomicStore32" || id.Name == "rtAtomicStoreSeq32" || id.Name == "rtAtomicCas32") &&
-					len(x.Args) > 0 {
-					ast.Inspect(x.Args[0], func(an ast.Node) bool {
-						if sel, ok := an.(*ast.SelectorExpr); ok && sel.Sel.Name == "cState" {
-							writesCState = true
-						}
-						return true
-					})
+				if id, ok := x.Fun.(*ast.Ident); ok {
+					if id.Name == "rtPublishIdleAfterSTWSave" {
+						fnPublishCalls++
+					}
+					if isCStateAtomicWriteHelper(id.Name) && len(x.Args) > 0 && exprHasSelector(x.Args[0], "cState") {
+						writesCState = true
+					}
 				}
 			}
 			return true
 		})
+		totalPublishCalls += fnPublishCalls
+		if fnCheckedPublishCalls != fnPublishCalls {
+			t.Errorf("[Color 2 STW Adjacency] %s: %s (%s) calls rtPublishIdleAfterSTWSave outside a direct identifier-arg statement (%d/%d checked)", label, info.name, info.file, fnCheckedPublishCalls, fnPublishCalls)
+		}
 		if writesCurG && !allowedCurGWriters[info.name] {
 			badCurG = append(badCurG, info.name+"("+info.file+")")
 		}
 		if writesCState && !allowedCStateWriters[info.name] {
 			badCState = append(badCState, info.name+"("+info.file+")")
+		}
+	}
+	if idx.byName["rtPublishIdleAfterSTWSave"] != nil && totalPublishCalls < 6 {
+		t.Errorf("[Color 2 STW Adjacency] %s: expected >= 6 rtPublishIdleAfterSTWSave call sites, got %d", label, totalPublishCalls)
+	}
+	if info := idx.byName["rtAcquirePForForeignPin"]; info != nil && info.decl.Body != nil {
+		saveIdx, saveRecv := -1, ""
+		for i, st := range info.decl.Body.List {
+			if r, ok := singleIdentCallArg(st, "rtSaveSTWFrame"); ok {
+				saveIdx, saveRecv = i, r
+				break
+			}
+		}
+		retryStores := 0
+		for i, st := range info.decl.Body.List {
+			ast.Inspect(st, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					for _, lhs := range x.Lhs {
+						if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "cState" {
+							t.Errorf("[Color 2 STW Adjacency] %s: rtAcquirePForForeignPin must not plain-assign cState", label)
+						}
+					}
+				case *ast.CallExpr:
+					id, ok := x.Fun.(*ast.Ident)
+					if !ok || !isCStateAtomicWriteHelper(id.Name) || len(x.Args) < 2 || !exprHasSelector(x.Args[0], "cState") {
+						return true
+					}
+					retryStores++
+					if saveIdx < 0 || i <= saveIdx || !exprHasIdent(x.Args[0], saveRecv) || !exprHasIdent(x.Args[len(x.Args)-1], "mCStateIdle") {
+						t.Errorf("[Color 2 STW Adjacency] %s: rtAcquirePForForeignPin retry cState store must be dominated by top-level rtSaveSTWFrame(%s) and write mCStateIdle", label, saveRecv)
+					}
+				}
+				return true
+			})
+		}
+		if retryStores != 1 {
+			t.Errorf("[Color 2 STW Adjacency] %s: rtAcquirePForForeignPin expected 1 post-save retry cState store, got %d", label, retryStores)
 		}
 	}
 	slices.Sort(badCurG)
@@ -427,6 +497,42 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 	if len(badCState) > 0 {
 		t.Errorf("[Color 2 Allowlist] %s: unexpected cState writers: %v", label, badCState)
 	}
+}
+
+func isCStateAtomicWriteHelper(name string) bool {
+	return strings.HasPrefix(name, "rtAtomicStore") ||
+		strings.HasPrefix(name, "rtAtomicCas") ||
+		strings.HasPrefix(name, "rtAtomicXchg") ||
+		strings.HasPrefix(name, "rtAtomicXadd")
+}
+
+func singleIdentCallArg(st ast.Stmt, fnName string) (string, bool) {
+	es, ok := st.(*ast.ExprStmt)
+	if !ok {
+		return "", false
+	}
+	ce, ok := es.X.(*ast.CallExpr)
+	if !ok || len(ce.Args) != 1 {
+		return "", false
+	}
+	fn, ok1 := ce.Fun.(*ast.Ident)
+	arg, ok2 := ce.Args[0].(*ast.Ident)
+	if !ok1 || !ok2 || fn.Name != fnName {
+		return "", false
+	}
+	return arg.Name, true
+}
+
+func exprHasIdent(e ast.Expr, name string) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Name == name {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func auditPostLLVMIRInvariants(t *testing.T, optName, ir string) {

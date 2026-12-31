@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -298,238 +299,243 @@ func main() {
 		return strings.TrimSpace(string(out))
 	}
 
-	// 1. Default build: embedded PCLN + DWARF preserved by default.
-	var embeddedBinSize int64
-	t.Run("DefaultEmbeddedWithDWARF", func(t *testing.T) {
-		bin, _ := llgoBuild(t, buildOpts{
-			Dir:    modDir,
-			Output: filepath.Join(t.TempDir(), "app_default"),
-			Opt:    "-O2",
-		})
-		if got := runWithDeadline(t, bin); got != wantFullSym {
-			t.Fatalf("output = %q, want %q", got, wantFullSym)
-		}
-		if !hasPCLNSection(t, bin) {
-			t.Fatal("default embedded build missing .llgo_pcln section")
-		}
-		if _, err := os.Stat(bin + ".pclntab"); !os.IsNotExist(err) {
-			t.Fatalf("default embedded build unexpectedly wrote .pclntab: %v", err)
-		}
-		if !hasDWARFDebugInfo(t, bin, "hiddenHelper") {
-			t.Fatal("default native build did not preserve DWARF debug info for hiddenHelper")
-		}
-		if hasLocalSymbol(t, bin, "rtLoadExternalPCLN") {
-			t.Fatal("embedded build failed to dead-strip rtLoadExternalPCLN")
-		}
-	})
-
-	// 2. -ldflags="-s -w" + -pclntab=embedded: DWARF & symtab stripped, symbolization still exact.
-	t.Run("StrippedEmbedded", func(t *testing.T) {
-		bin, _ := llgoBuild(t, buildOpts{
-			Dir:        modDir,
-			Output:     filepath.Join(t.TempDir(), "app_strip_emb"),
-			Opt:        "-O2",
-			RawLDFlags: []string{"-s -w"},
-			PCLNTab:    "embedded",
-		})
-		if got := runWithDeadline(t, bin); got != wantFullSym {
-			t.Fatalf("output = %q, want %q", got, wantFullSym)
-		}
-		if !hasPCLNSection(t, bin) {
-			t.Fatal("-s -w embedded build missing .llgo_pcln section")
-		}
-		if hasDWARFDebugInfo(t, bin, "hiddenHelper") {
-			t.Fatal("-s -w build unexpectedly kept DWARF debug info")
-		}
-		if hasLocalSymbol(t, bin, "hiddenHelper") {
-			t.Fatal("-s -w build unexpectedly kept hiddenHelper in symtab")
-		}
-		st, err := os.Stat(bin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		embeddedBinSize = st.Size()
-	})
-
-	// 3. -ldflags="-s -w=false" and "-w=false -s": symtab stripped, DWARF explicitly preserved!
-	for _, tc := range []struct {
-		name string
-		flag string
-	}{
-		{"StripSymPreserveDWARF_s_first", "-s -w=false"},
-		{"StripSymPreserveDWARF_w_first", "-w=false -s"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	// 1-5: run independent PCLN packaging modes in parallel, then compare sizes.
+	var embeddedBinSize, noneBinSize atomic.Int64
+	t.Run("modes", func(t *testing.T) {
+		t.Run("DefaultEmbeddedWithDWARF", func(t *testing.T) {
+			t.Parallel()
 			bin, _ := llgoBuild(t, buildOpts{
-				Dir:        modDir,
-				Output:     filepath.Join(t.TempDir(), "app_"+tc.name),
-				Opt:        "-O2",
-				RawLDFlags: []string{tc.flag},
+				Dir:    modDir,
+				Output: filepath.Join(t.TempDir(), "app_default"),
+				Opt:    "-O2",
 			})
 			if got := runWithDeadline(t, bin); got != wantFullSym {
 				t.Fatalf("output = %q, want %q", got, wantFullSym)
 			}
+			if !hasPCLNSection(t, bin) {
+				t.Fatal("default embedded build missing .llgo_pcln section")
+			}
+			if _, err := os.Stat(bin + ".pclntab"); !os.IsNotExist(err) {
+				t.Fatalf("default embedded build unexpectedly wrote .pclntab: %v", err)
+			}
 			if !hasDWARFDebugInfo(t, bin, "hiddenHelper") {
-				t.Fatalf("%q must preserve DWARF debug info", tc.flag)
+				t.Fatal("default native build did not preserve DWARF debug info for hiddenHelper")
 			}
-			if runtime.GOOS == "darwin" && hasLocalSymbol(t, bin, "hiddenHelper") {
-				t.Fatalf("%q on darwin must strip hiddenHelper from normal symtab", tc.flag)
+			if hasLocalSymbol(t, bin, "rtLoadExternalPCLN") {
+				t.Fatal("embedded build failed to dead-strip rtLoadExternalPCLN")
 			}
 		})
-	}
 
-	// 4. -ldflags="-s -w" + -pclntab=external: no .llgo_pcln in binary, sidecar works + soft-fail modes!
-	t.Run("StrippedExternalAndSoftFails", func(t *testing.T) {
-		dir := t.TempDir()
-		bin := filepath.Join(dir, "app_ext")
-		sidecar := bin + ".pclntab"
-
-		llgoBuild(t, buildOpts{
-			Dir:        modDir,
-			Output:     bin,
-			Opt:        "-O2",
-			RawLDFlags: []string{"-s -w"},
-			PCLNTab:    "external",
-		})
-		if hasPCLNSection(t, bin) {
-			t.Fatal("external build unexpectedly embedded .llgo_pcln section in binary")
-		}
-		if hasDWARFDebugInfo(t, bin, "hiddenHelper") {
-			t.Fatal("-s -w external build unexpectedly kept DWARF")
-		}
-
-		// Verify sidecar format, O(1) build ID fingerprint kind, and SHA-256 checksum.
-		scBytes, err := os.ReadFile(sidecar)
-		if err != nil {
-			t.Fatalf("missing external sidecar %s: %v", sidecar, err)
-		}
-		verifyExternalPCLNSidecar(t, scBytes)
-
-		// 4a. Present valid sidecar: exact file:line, inline expansion, init(), and panic stack!
-		if got := runWithDeadline(t, bin); got != wantFullSym {
-			t.Fatalf("external valid sidecar output = %q, want %q", got, wantFullSym)
-		}
-
-		// 4b. Warm L4 cache restore: delete binary & sidecar, rebuild with same config -> both restored!
-		_ = os.Remove(bin)
-		_ = os.Remove(sidecar)
-		_, warmStderr := llgoBuild(t, buildOpts{
-			Dir:        modDir,
-			Output:     bin,
-			Opt:        "-O2",
-			RawLDFlags: []string{"-s -w"},
-			PCLNTab:    "external",
-			Verbose:    true,
-		})
-		if !strings.Contains(warmStderr, "relinked=false") {
-			t.Fatalf("expected L4 cache hit (relinked=false) on warm external rebuild:\n%s", warmStderr)
-		}
-		if got := runWithDeadline(t, bin); got != wantFullSym {
-			t.Fatalf("warm-restored external output = %q, want %q", got, wantFullSym)
-		}
-
-		// 4c. World-writable sidecar -> rejected cleanly (soft-fail without crash)!
-		if err := os.Chmod(sidecar, 0o666); err != nil {
-			t.Fatal(err)
-		}
-		if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
-			t.Fatalf("world-writable sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
-		}
-		if err := os.Chmod(sidecar, 0o644); err != nil {
-			t.Fatal(err)
-		}
-
-		// 4d. Corrupt sidecar -> clean soft-fail without crash!
-		corrupt := bytes.Clone(scBytes)
-		corrupt[len(corrupt)-1] ^= 0xff
-		if err := os.WriteFile(sidecar, corrupt, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
-			t.Fatalf("corrupt sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
-		}
-
-		// 4e. Stale sidecar (valid checksum, wrong binary fingerprint) -> clean soft-fail!
-		if err := os.WriteFile(sidecar, makeStaleSidecar(scBytes), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
-			t.Fatalf("stale sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
-		}
-
-		// 4f. Missing sidecar -> clean soft-fail!
-		if err := os.Remove(sidecar); err != nil {
-			t.Fatal(err)
-		}
-		if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
-			t.Fatalf("missing sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
-		}
-
-		// 4g. FIFO at sidecar path -> must NOT hang, soft-fails immediately!
-		if err := makeTestFIFO(sidecar); err == nil {
-			if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
-				t.Fatalf("FIFO sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
+		t.Run("StrippedEmbedded", func(t *testing.T) {
+			t.Parallel()
+			bin, _ := llgoBuild(t, buildOpts{
+				Dir:        modDir,
+				Output:     filepath.Join(t.TempDir(), "app_strip_emb"),
+				Opt:        "-O2",
+				RawLDFlags: []string{"-s -w"},
+				PCLNTab:    "embedded",
+			})
+			if got := runWithDeadline(t, bin); got != wantFullSym {
+				t.Fatalf("output = %q, want %q", got, wantFullSym)
 			}
+			if !hasPCLNSection(t, bin) {
+				t.Fatal("-s -w embedded build missing .llgo_pcln section")
+			}
+			if hasDWARFDebugInfo(t, bin, "hiddenHelper") {
+				t.Fatal("-s -w build unexpectedly kept DWARF debug info")
+			}
+			if hasLocalSymbol(t, bin, "hiddenHelper") {
+				t.Fatal("-s -w build unexpectedly kept hiddenHelper in symtab")
+			}
+			st, err := os.Stat(bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			embeddedBinSize.Store(st.Size())
+		})
+
+		for _, tc := range []struct {
+			name string
+			flag string
+		}{
+			{"StripSymPreserveDWARF_s_first", "-s -w=false"},
+			{"StripSymPreserveDWARF_w_first", "-w=false -s"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				bin, _ := llgoBuild(t, buildOpts{
+					Dir:        modDir,
+					Output:     filepath.Join(t.TempDir(), "app_"+tc.name),
+					Opt:        "-O2",
+					RawLDFlags: []string{tc.flag},
+				})
+				if got := runWithDeadline(t, bin); got != wantFullSym {
+					t.Fatalf("output = %q, want %q", got, wantFullSym)
+				}
+				if !hasDWARFDebugInfo(t, bin, "hiddenHelper") {
+					t.Fatalf("%q must preserve DWARF debug info", tc.flag)
+				}
+				if runtime.GOOS == "darwin" && hasLocalSymbol(t, bin, "hiddenHelper") {
+					t.Fatalf("%q on darwin must strip hiddenHelper from normal symtab", tc.flag)
+				}
+			})
+		}
+
+		t.Run("StrippedExternalAndSoftFails", func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "app_ext")
+			sidecar := bin + ".pclntab"
+
+			llgoBuild(t, buildOpts{
+				Dir:        modDir,
+				Output:     bin,
+				Opt:        "-O2",
+				RawLDFlags: []string{"-s -w"},
+				PCLNTab:    "external",
+			})
+			if hasPCLNSection(t, bin) {
+				t.Fatal("external build unexpectedly embedded .llgo_pcln section in binary")
+			}
+			if hasDWARFDebugInfo(t, bin, "hiddenHelper") {
+				t.Fatal("-s -w external build unexpectedly kept DWARF")
+			}
+
+			// Verify sidecar format, O(1) build ID fingerprint kind, and SHA-256 checksum.
+			scBytes, err := os.ReadFile(sidecar)
+			if err != nil {
+				t.Fatalf("missing external sidecar %s: %v", sidecar, err)
+			}
+			verifyExternalPCLNSidecar(t, scBytes)
+
+			// 4a. Present valid sidecar: exact file:line, inline expansion, init(), and panic stack!
+			if got := runWithDeadline(t, bin); got != wantFullSym {
+				t.Fatalf("external valid sidecar output = %q, want %q", got, wantFullSym)
+			}
+
+			// 4b. Warm L4 cache restore: delete binary & sidecar, rebuild with same config -> both restored!
+			_ = os.Remove(bin)
 			_ = os.Remove(sidecar)
-		}
+			_, warmStderr := llgoBuild(t, buildOpts{
+				Dir:        modDir,
+				Output:     bin,
+				Opt:        "-O2",
+				RawLDFlags: []string{"-s -w"},
+				PCLNTab:    "external",
+				Verbose:    true,
+			})
+			if !strings.Contains(warmStderr, "relinked=false") {
+				t.Fatalf("expected L4 cache hit (relinked=false) on warm external rebuild:\n%s", warmStderr)
+			}
+			if got := runWithDeadline(t, bin); got != wantFullSym {
+				t.Fatalf("warm-restored external output = %q, want %q", got, wantFullSym)
+			}
 
-		// 4h. Unstripped external build exercises native LC_SYMTAB / ELF .symtab path.
-		binUnstripped, _ := llgoBuild(t, buildOpts{
-			Dir:     modDir,
-			Output:  filepath.Join(t.TempDir(), "app_ext_unstripped"),
-			Opt:     "-O2",
-			PCLNTab: "external",
-		})
-		if hasPCLNSection(t, binUnstripped) {
-			t.Fatal("unstripped external build unexpectedly embedded .llgo_pcln")
-		}
-		if got := runWithDeadline(t, binUnstripped); got != wantFullSym {
-			t.Fatalf("unstripped external output = %q, want %q", got, wantFullSym)
-		}
+			// 4c. World-writable sidecar -> rejected cleanly (soft-fail without crash)!
+			if err := os.Chmod(sidecar, 0o666); err != nil {
+				t.Fatal(err)
+			}
+			if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
+				t.Fatalf("world-writable sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
+			}
+			if err := os.Chmod(sidecar, 0o644); err != nil {
+				t.Fatal(err)
+			}
 
-		// 4i. Rebuilding same output path in embedded mode removes stale sidecar!
-		if err := os.WriteFile(sidecar, scBytes, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		llgoBuild(t, buildOpts{
-			Dir:        modDir,
-			Output:     bin,
-			Opt:        "-O2",
-			RawLDFlags: []string{"-s -w"},
-			PCLNTab:    "embedded",
+			// 4d. Corrupt sidecar -> clean soft-fail without crash!
+			corrupt := bytes.Clone(scBytes)
+			corrupt[len(corrupt)-1] ^= 0xff
+			if err := os.WriteFile(sidecar, corrupt, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
+				t.Fatalf("corrupt sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
+			}
+
+			// 4e. Stale sidecar (valid checksum, wrong binary fingerprint) -> clean soft-fail!
+			if err := os.WriteFile(sidecar, makeStaleSidecar(scBytes), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
+				t.Fatalf("stale sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
+			}
+
+			// 4f. Missing sidecar -> clean soft-fail!
+			if err := os.Remove(sidecar); err != nil {
+				t.Fatal(err)
+			}
+			if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
+				t.Fatalf("missing sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
+			}
+
+			// 4g. FIFO at sidecar path -> must NOT hang, soft-fails immediately!
+			if err := makeTestFIFO(sidecar); err == nil {
+				if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
+					t.Fatalf("FIFO sidecar soft-fail output = %q, want prefix %q", got, wantNoSymPrefix)
+				}
+				_ = os.Remove(sidecar)
+			}
+
+			// 4h. Unstripped external build exercises native LC_SYMTAB / ELF .symtab path.
+			binUnstripped, _ := llgoBuild(t, buildOpts{
+				Dir:     modDir,
+				Output:  filepath.Join(t.TempDir(), "app_ext_unstripped"),
+				Opt:     "-O2",
+				PCLNTab: "external",
+			})
+			if hasPCLNSection(t, binUnstripped) {
+				t.Fatal("unstripped external build unexpectedly embedded .llgo_pcln")
+			}
+			if got := runWithDeadline(t, binUnstripped); got != wantFullSym {
+				t.Fatalf("unstripped external output = %q, want %q", got, wantFullSym)
+			}
+
+			// 4i. Rebuilding same output path in embedded mode removes stale sidecar!
+			if err := os.WriteFile(sidecar, scBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			llgoBuild(t, buildOpts{
+				Dir:        modDir,
+				Output:     bin,
+				Opt:        "-O2",
+				RawLDFlags: []string{"-s -w"},
+				PCLNTab:    "embedded",
+			})
+			if _, err := os.Stat(sidecar); !os.IsNotExist(err) {
+				t.Fatalf("embedded rebuild did not remove stale sidecar %s", sidecar)
+			}
 		})
-		if _, err := os.Stat(sidecar); !os.IsNotExist(err) {
-			t.Fatalf("embedded rebuild did not remove stale sidecar %s", sidecar)
-		}
+
+		t.Run("StrippedNone", func(t *testing.T) {
+			t.Parallel()
+			bin, _ := llgoBuild(t, buildOpts{
+				Dir:        modDir,
+				Output:     filepath.Join(t.TempDir(), "app_none"),
+				Opt:        "-O2",
+				RawLDFlags: []string{"-s -w"},
+				PCLNTab:    "none",
+			})
+			if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
+				t.Fatalf("-pclntab=none output = %q, want prefix %q", got, wantNoSymPrefix)
+			}
+			if hasPCLNSection(t, bin) {
+				t.Fatal("-pclntab=none unexpectedly embedded .llgo_pcln section")
+			}
+			if _, err := os.Stat(bin + ".pclntab"); !os.IsNotExist(err) {
+				t.Fatal("-pclntab=none unexpectedly wrote .pclntab sidecar")
+			}
+			if hasLocalSymbol(t, bin, "rtLoadExternalPCLN") {
+				t.Fatal("-pclntab=none failed to dead-strip rtLoadExternalPCLN")
+			}
+			st, err := os.Stat(bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			noneBinSize.Store(st.Size())
+		})
 	})
 
-	// 5. -pclntab=none: no .llgo_pcln, no sidecar, no external loader, smaller than embedded!
-	t.Run("StrippedNone", func(t *testing.T) {
-		bin, _ := llgoBuild(t, buildOpts{
-			Dir:        modDir,
-			Output:     filepath.Join(t.TempDir(), "app_none"),
-			Opt:        "-O2",
-			RawLDFlags: []string{"-s -w"},
-			PCLNTab:    "none",
-		})
-		if got := runWithDeadline(t, bin); !strings.HasPrefix(got, wantNoSymPrefix) {
-			t.Fatalf("-pclntab=none output = %q, want prefix %q", got, wantNoSymPrefix)
-		}
-		if hasPCLNSection(t, bin) {
-			t.Fatal("-pclntab=none unexpectedly embedded .llgo_pcln section")
-		}
-		if _, err := os.Stat(bin + ".pclntab"); !os.IsNotExist(err) {
-			t.Fatal("-pclntab=none unexpectedly wrote .pclntab sidecar")
-		}
-		if hasLocalSymbol(t, bin, "rtLoadExternalPCLN") {
-			t.Fatal("-pclntab=none failed to dead-strip rtLoadExternalPCLN")
-		}
-		st, err := os.Stat(bin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if embeddedBinSize > 0 && st.Size() >= embeddedBinSize {
-			t.Fatalf("expected -pclntab=none (%d B) < -pclntab=embedded (%d B)", st.Size(), embeddedBinSize)
-		}
-	})
+	if emb, none := embeddedBinSize.Load(), noneBinSize.Load(); emb > 0 && none > 0 && none >= emb {
+		t.Fatalf("expected -pclntab=none (%d B) < -pclntab=embedded (%d B)", none, emb)
+	}
 }

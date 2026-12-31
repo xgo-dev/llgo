@@ -416,6 +416,29 @@ func countNonLoopDirectCalls(caller goir.Func, dt *ssa.DomTree, liveBlks []bool,
 	return counts
 }
 
+// funcHasOpAlloc reports whether fn contains any goir.OpAlloc instruction.
+// Package runtime relies on //go:nosplit functions never being coroutine-split
+// (escape/suspend.go), so inlining a //go:nosplit callee with OpAlloc into a
+// non-nosplit runtime caller could promote stack-local syscall structs to heap
+// allocations inside entersyscallblock/exitsyscall windows.
+func funcHasOpAlloc(fn goir.Func) bool {
+	if fn.HasFeature(goir.FeatHasStackAlloc) {
+		return true
+	}
+	if !fn.HasFeature(goir.FeatHasAllocSite) {
+		return false
+	}
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if fn.Value(b.ValueID(vi)).Op() == goir.OpAlloc {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func calleeHasExplicitPanic(fn goir.Func) bool {
 	for bi := range fn.NumBlocks() {
 		b := fn.BlockAt(bi)

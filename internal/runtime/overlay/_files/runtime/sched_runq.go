@@ -9,6 +9,18 @@ import "unsafe"
 
 //go:nosplit
 //go:nowritebarrierrec
+func pRunqSlotLoad(pp *pState, idx uint32) *g {
+	return (*g)(rtAtomicLoadRelaxedPtr((*unsafe.Pointer)(unsafe.Pointer(&pp.runq[idx&rtLocalQMask]))))
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func pRunqSlotStore(pp *pState, idx uint32, gp *g) {
+	rtAtomicStoreRelaxedPtr((*unsafe.Pointer)(unsafe.Pointer(&pp.runq[idx&rtLocalQMask])), unsafe.Pointer(gp))
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func globRunqPush(gp *g) {
 	gp.schedNext = nil
 	rtSchedLock.lock()
@@ -102,7 +114,7 @@ func globRunqPop(pp *pState, maxPop uint32) *g {
 						rtSched.globTail = nil
 					}
 					g2.schedNext = nil
-					pp.runq[t&rtLocalQMask] = g2
+					pRunqSlotStore(pp, t, g2)
 					t++
 					pulled++
 				}
@@ -164,7 +176,7 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 		h := pp.runqHead
 		t := pp.runqTail
 		if t-h < rtLocalQSize {
-			pp.runq[t&rtLocalQMask] = gp
+			pRunqSlotStore(pp, t, gp)
 			rtAtomicStoreRelaxed32(&pp.runqTail, t+1)
 			return false
 		}
@@ -201,7 +213,7 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 		h := rtAtomicLoad32(&pp.runqHead)
 		t := pp.runqTail
 		if t-h < rtLocalQSize {
-			pp.runq[t&rtLocalQMask] = gp
+			pRunqSlotStore(pp, t, gp)
 			rtAtomicStore32(&pp.runqTail, t+1)
 			return !next && h == t && rtAtomicLoadPtr(&pp.runnext) == nil
 		}
@@ -221,7 +233,7 @@ func pRunqPutSlow(pp *pState, gp *g, h, t uint32) bool {
 	}
 	var batch [rtLocalQSize/2 + 1]*g
 	for i := uint32(0); i < n; i++ {
-		batch[i] = pp.runq[(h+i)&rtLocalQMask]
+		batch[i] = pRunqSlotLoad(pp, h+i)
 	}
 	if rtMultiM != 0 {
 		if !rtAtomicCas32(&pp.runqHead, h, h+n) {
@@ -250,7 +262,7 @@ func pRunqGet(pp *pState) *g {
 			return rn
 		}
 		if pp.runqHead != pp.runqTail {
-			gp := pp.runq[pp.runqHead&rtLocalQMask]
+			gp := pRunqSlotLoad(pp, pp.runqHead)
 			rtAtomicStoreRelaxed32(&pp.runqHead, pp.runqHead+1)
 			pp.runnextStreak = 0
 			pp.runnextSliceStart = 0
@@ -290,7 +302,7 @@ func pRunqGet(pp *pState) *g {
 		if t == h {
 			break
 		}
-		gp := pp.runq[h&rtLocalQMask]
+		gp := pRunqSlotLoad(pp, h)
 		if rtAtomicCas32(&pp.runqHead, h, h+1) {
 			pp.runnextStreak = 0
 			pp.runnextSliceStart = 0
@@ -466,9 +478,9 @@ func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
 			n = 1
 		}
 		for i := uint32(0); i < n-1; i++ {
-			dst.runq[(dstTail+i)&rtLocalQMask] = victim.runq[(h+i)&rtLocalQMask]
+			pRunqSlotStore(dst, dstTail+i, pRunqSlotLoad(victim, h+i))
 		}
-		last := victim.runq[(h+n-1)&rtLocalQMask]
+		last := pRunqSlotLoad(victim, h+n-1)
 		if rtAtomicCas32(&victim.runqHead, h, h+n) {
 			if n > 1 {
 				rtAtomicStore32(&dst.runqTail, dstTail+n-1)

@@ -551,12 +551,22 @@ func TestFormalSchedCoreZeroBrainSplitParity(t *testing.T) {
 			wantMatch: "rtCoroDrive must check c.switched, ehInUnwind(), set coroWaitActive, wait via rtMainWaitFlag(&c.waitDone)",
 		},
 		{
+			name: "Mutant_WakeDirectRereadsLockAfterPublish",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched.go", "if wokeLocked ||", "if wokeLocked || gp.usesDirectPark() ||")
+				return model, f
+			},
+			wantMatch: "rtWakeDirectParkedG must not read the goroutine's non-atomic lock state or role",
+		},
+		{
 			name: "Mutant_WakeDirectOmitsExtAndLockedResult",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
+				replaceOnce(t, f, "sched.go", "wokeLocked := rtLockedWorkerWake(gp, wakeSeq)", "rtLockedWorkerWake(gp, wakeSeq)")
 				replaceOnce(t, f, "sched.go",
-					"\twokeLocked := rtLockedWorkerWake(gp, wakeSeq)\n\tif wokeLocked || gp.usesDirectPark() || gp.role != gRoleNormal ||\n\t\trtAtomicLoadSeq32(&rtLockedMs) > 0 || rtAtomicLoadSeq64(&rtExtWaiters) != 0 {",
-					"\trtLockedWorkerWake(gp, wakeSeq)\n\tif gp.usesDirectPark() || gp.role != gRoleNormal || rtAtomicLoadSeq32(&rtLockedMs) > 0 {")
+					"if wokeLocked || rtAtomicLoadSeq32(&rtLockedMs) > 0 || rtAtomicLoadSeq64(&rtExtWaiters) != 0 ||",
+					"if rtAtomicLoadSeq32(&rtLockedMs) > 0 ||")
 				return model, f
 			},
 			wantMatch: "rtWakeDirectParkedG must capture rtLockedWorkerWake result and check rtExtWaiters",

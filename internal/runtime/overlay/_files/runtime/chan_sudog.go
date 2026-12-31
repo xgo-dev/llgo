@@ -11,13 +11,15 @@ import "unsafe"
 const (
 	sudogCacheCap = 32
 
-	sudogDoneBit    uint32 = 1 << 0
-	sudogSuccessBit uint32 = 1 << 1
-	sudogClosedBit  uint32 = 1 << 2
+	sudogDoneBit     uint32 = 1 << 0
+	sudogSuccessBit  uint32 = 1 << 1
+	sudogClosedBit   uint32 = 1 << 2
+	sudogWakeDoneBit uint32 = 1 << 3
 
+	sudogMetaDirectBit uint32 = 1 << 29
 	sudogMetaSendBit   uint32 = 1 << 30
 	sudogMetaInlineBit uint32 = 1 << 31
-	sudogMetaCaseMask  uint32 = (1 << 30) - 1
+	sudogMetaCaseMask  uint32 = (1 << 29) - 1
 )
 
 type sudog struct {
@@ -29,6 +31,9 @@ type sudog struct {
 	completed   uint32
 	meta        uint32
 }
+
+//go:nosplit
+func (sg *sudog) isDirect() bool { return (sg.meta & sudogMetaDirectBit) != 0 }
 
 //go:nosplit
 func (sg *sudog) isSend() bool { return (sg.meta & sudogMetaSendBit) != 0 }
@@ -53,44 +58,44 @@ var (
 //go:nosplit
 //go:nowritebarrierrec
 func rtGetLeafChanNilResumePC() uintptr {
-	if pc := rtLeafChanNilResumePC; pc != 0 {
+	if pc := rtLoadPC(&rtLeafChanNilResumePC); pc != 0 {
 		return pc
 	}
 	pc := rtResumeCodePtr(leafChanNilResume)
-	rtLeafChanNilResumePC = pc
+	rtStorePC(&rtLeafChanNilResumePC, pc)
 	return pc
 }
 
 //go:nosplit
 //go:nowritebarrierrec
 func rtGetLeafChanSendResumePC() uintptr {
-	if pc := rtLeafChanSendResumePC; pc != 0 {
+	if pc := rtLoadPC(&rtLeafChanSendResumePC); pc != 0 {
 		return pc
 	}
 	pc := rtResumeCodePtr(leafChanSendResume)
-	rtLeafChanSendResumePC = pc
+	rtStorePC(&rtLeafChanSendResumePC, pc)
 	return pc
 }
 
 //go:nosplit
 //go:nowritebarrierrec
 func rtGetLeafChanRecvResumePC() uintptr {
-	if pc := rtLeafChanRecvResumePC; pc != 0 {
+	if pc := rtLoadPC(&rtLeafChanRecvResumePC); pc != 0 {
 		return pc
 	}
 	pc := rtResumeCodePtr(leafChanRecvResume)
-	rtLeafChanRecvResumePC = pc
+	rtStorePC(&rtLeafChanRecvResumePC, pc)
 	return pc
 }
 
 //go:nosplit
 //go:nowritebarrierrec
 func rtGetLeafChanRecvGoResumePC() uintptr {
-	if pc := rtLeafChanRecvGoResumePC; pc != 0 {
+	if pc := rtLoadPC(&rtLeafChanRecvGoResumePC); pc != 0 {
 		return pc
 	}
 	pc := rtResumeCodePtr(leafChanRecvGoResume)
-	rtLeafChanRecvGoResumePC = pc
+	rtStorePC(&rtLeafChanRecvGoResumePC, pc)
 	return pc
 }
 
@@ -184,6 +189,59 @@ func completeSudog(sg *sudog, success, closed bool) *g {
 		rtAtomicStore32(&st.done, 1)
 	}
 	return gp
+}
+
+//go:noinline
+//go:nosplit
+func chanWakeDirectSudog(sg *sudog, val uint32) {
+	gp := sg.g
+	st := sg.selectState
+	rtAtomicStore32(&sg.completed, val)
+	if st != nil {
+		rtAtomicStore32(&st.done, 1)
+	}
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		rtSynctestWakeOnly(gp)
+	}
+	if gp != nil && rtMultiM != 0 {
+		rtWakeDirectParkedG(gp)
+	}
+	if st != nil {
+		rtAtomicStore32(&st.done, rtDirectWakeDone)
+	} else {
+		rtAtomicStore32(&sg.completed, val|sudogWakeDoneBit)
+	}
+}
+
+//go:nosplit
+func chanWakeSudog(sg *sudog) {
+	if sg == nil {
+		return
+	}
+	if sg.isDirect() {
+		chanWakeDirectSudog(sg, sudogDoneBit|sudogSuccessBit)
+		return
+	}
+	rtSynctestWakeAndReady(completeSudog(sg, true, false))
+}
+
+//go:nosplit
+func chanWakeClosedDirectSudog(sg *sudog) {
+	val := sudogDoneBit
+	if sg.isSend() {
+		val |= sudogClosedBit
+	}
+	chanWakeDirectSudog(sg, val)
+}
+
+//go:nosplit
+func chanAppendWakeSudog(head, tail **sudog, sg *sudog) {
+	if *tail != nil {
+		(*tail).next = sg
+	} else {
+		*head = sg
+	}
+	*tail = sg
 }
 
 //go:nosplit

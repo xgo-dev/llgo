@@ -173,6 +173,7 @@ func (r *MaySuspendReport) ReachableMaySuspend() []string {
 	if r == nil || r.Facts == nil {
 		return nil
 	}
+	r.Facts.ensureDetails()
 	var out []string
 	for sym, ff := range r.Facts.funcs {
 		if ff.Reachable() && ff.MaySuspend() {

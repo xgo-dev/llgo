@@ -1,7 +1,5 @@
-// Package gcshadow implements Stage 6.4 precise-shadow GC stack lowering,
-// single-dominating TLS hoisting, cold-branch entry/exit shrink-wrapping,
-// dynamic NSlots packing, forward spill elision, pre-pop trap lowering, and
-// Stage 6 alwaysinline runtime GC/TLS hook attachment over Layer-2 LIR.
+// Package gcshadow implements precise-shadow GC stack lowering, dominating TLS
+// hoisting, cold-branch shrink-wrapping, and runtime GC/TLS hook attachment.
 package gcshadow
 
 import (
@@ -41,6 +39,8 @@ type Types struct {
 // from Stage 6.2/6.3 into Stage 6.4 shadow-stack lowering.
 type Input struct {
 	RootInput              liveness.RootInput
+	SafepointHoldBlocks    map[ssa.ValueID][]ssa.BlockID
+	NoEdgeSyncBlocks       map[ssa.BlockID]bool
 	TLSCalls               []ssa.ValueID
 	StackRanges            []StackRange
 	HasDefer               bool

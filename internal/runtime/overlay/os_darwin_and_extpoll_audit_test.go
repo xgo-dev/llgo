@@ -93,10 +93,15 @@ func TestDarwinYieldExtPollHandoffAndPanicTraceInvariants(t *testing.T) {
 	}
 
 	// 3. rtWorkerNetpollBlock else-branch must clear rtNetpollOwner with a
-	//    Dekker fence before calling rtNetpollReleaseOwner(true).
+	//    Dekker fence before checking handoff, and must not clear rtNetpollOwner
+	//    a second time via rtNetpollReleaseOwner(true).
 	netpollSrc := readOverlaySrc("netpoll_batch.go")
-	if !strings.Contains(netpollSrc, "rtAtomicStore32(&rtNetpollOwner, 0)\n\t\trtAtomicFence()\n\t\tif exitingMain") {
+	elseNeedle := "rtAtomicStore32(&rtNetpollOwner, 0)\n\t\trtAtomicFence()\n\t\tif exitingMain"
+	idx := strings.Index(netpollSrc, elseNeedle)
+	if idx < 0 {
 		t.Error("runtime/netpoll_batch.go:rtWorkerNetpollBlock must clear rtNetpollOwner + rtAtomicFence before checking handoff")
+	} else if end := strings.Index(netpollSrc[idx:], "\n\t}\n"); end > 0 && strings.Contains(netpollSrc[idx:idx+end], "rtNetpollReleaseOwner") {
+		t.Error("runtime/netpoll_batch.go:rtWorkerNetpollBlock else-branch must not call rtNetpollReleaseOwner after clearing rtNetpollOwner")
 	}
 
 	// 4. callers.go must clamp return PCs at pe.fnAddr+pe.fnSize so raw return

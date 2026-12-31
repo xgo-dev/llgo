@@ -402,7 +402,9 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 				bit := gcTrailingZeros64(dead)
 				dead &^= uint64(1) << uint64(bit)
 				slotIdx := (uint16(w) << 6) + bit
-				memclrNoHeapPointers(unsafe.Add(sp.base, uintptr(slotIdx)*sp.elemSize), sp.elemSize)
+				if sp.noscan == 0 {
+					memclrNoHeapPointers(unsafe.Add(sp.base, uintptr(slotIdx)*sp.elemSize), sp.elemSize)
+				}
 				freed++
 				if slotIdx < firstFreed {
 					firstFreed = slotIdx
@@ -433,11 +435,15 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 			}
 			gcFreedSpans++
 		} else if sp.nalloc < sp.nelems {
-			if sp.dirty != 0 {
-				if uintptr(sp.bumpCur) < uintptr(sp.bumpEnd) {
-					memclrNoHeapPointers(sp.bumpCur, uintptr(sp.bumpEnd)-uintptr(sp.bumpCur))
+			if sp.noscan == 0 {
+				if sp.dirty != 0 {
+					if uintptr(sp.bumpCur) < uintptr(sp.bumpEnd) {
+						memclrNoHeapPointers(sp.bumpCur, uintptr(sp.bumpEnd)-uintptr(sp.bumpCur))
+					}
+					sp.dirty = 0
 				}
-				sp.dirty = 0
+			} else if freed > 0 {
+				sp.dirty = 1
 			}
 			sp.bumpCur = nil
 			sp.bumpEnd = nil

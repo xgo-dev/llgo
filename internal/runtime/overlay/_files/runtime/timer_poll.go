@@ -250,7 +250,9 @@ func rtTimersPoll(now int64) int {
 				for ts.heapLen > 0 && ts.popDueLocked(mp, now, &item) {
 					totalFired++
 					if item.wakeG != nil {
-						if item.f == nil && item.pollMode == rtTimerPollNone {
+						if item.directWake {
+							rtWakeDirectFlag(item.wakeG, &item.t.fired, 1, rtDirectWakeDone)
+						} else if item.f == nil && item.pollMode == rtTimerPollNone {
 							if goreadyNoWake(item.wakeG, rtAtomicLoadRelaxed32(&ts.len) == 0) {
 								batchWake++
 							}
@@ -388,7 +390,10 @@ func rtSleepArmTimer(mp *mState, gp *g, t *rtTimer, deadline int64, reused, park
 			t.wakeG = gp
 			rtAtomicStoreRelaxed32(&t.fired, 0)
 			wasZombie := (t.state & timerZombie) != 0
-			st := (t.state | timerModified) &^ timerZombie
+			st := (t.state | timerModified) &^ (timerZombie | timerDirectWake)
+			if !parkG {
+				st |= timerDirectWake
+			}
 			t.state = st
 			if ots := t.ts; ots != nil {
 				w := uint64(deadline)
@@ -408,7 +413,11 @@ func rtSleepArmTimer(mp *mState, gp *g, t *rtTimer, deadline int64, reused, park
 			t.when = deadline
 			t.wakeG = gp
 			rtAtomicStoreRelaxed32(&t.fired, 0)
-			t.state = timerHeaped
+			st := timerHeaped
+			if !parkG {
+				st |= timerDirectWake
+			}
+			t.state = st
 			t.ts = ts
 			if parkG {
 				goparkOnG(gp, waitReasonSleep)
@@ -424,8 +433,12 @@ func rtSleepArmTimer(mp *mState, gp *g, t *rtTimer, deadline int64, reused, park
 		if parkG {
 			goparkOnG(gp, waitReasonSleep)
 		}
-		t.state = timerHeaped
-		rtAtomicStoreRelaxed32(&t.astate, timerHeaped)
+		st := timerHeaped
+		if !parkG {
+			st |= timerDirectWake
+		}
+		t.state = st
+		rtAtomicStoreRelaxed32(&t.astate, st)
 		t.ts = ts
 		ts.addHeapLocked(t)
 		rtAtomicStoreRelaxed32(&ts.len, uint32(ts.heapLen))
@@ -472,10 +485,10 @@ func rtSleepNs(ns int64) {
 			frameRaw = unsafe.Pointer(frame)
 		}
 		rtSleepArmTimer(mp, gp, t, deadline, reused, true)
-		pc := rtLeafSleepResumePC
+		pc := rtLoadPC(&rtLeafSleepResumePC)
 		if pc == 0 {
 			pc = rtResumeCodePtr(leafSleepResume)
-			rtLeafSleepResumePC = pc
+			rtStorePC(&rtLeafSleepResumePC, pc)
 		}
 		rtPublishLeafFrame(frameRaw, pc)
 		return
@@ -492,6 +505,7 @@ func rtSleepNs(ns int64) {
 		}
 		rtSleepArmTimer(mp, gp, t, deadline, reused, false)
 		rtMainWaitFlag(&t.fired)
+		rtWaitDirectWakeDone(&t.fired, rtDirectWakeDone)
 		return
 	}
 	osSleepNs(ns)

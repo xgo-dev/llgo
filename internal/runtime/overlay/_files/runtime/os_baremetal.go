@@ -87,6 +87,7 @@ func bmInitHeap() {
 func bmNoEscape(p unsafe.Pointer) unsafe.Pointer
 
 //go:nosplit
+//go:norace
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if p == nil || n <= 0 {
 		return 0
@@ -132,6 +133,7 @@ func osNanotime() int64 { return bmNanotimeHook() }
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func osSignalNanotime() int64 { return osNanotime() }
 
 //go:nosplit

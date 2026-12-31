@@ -71,16 +71,7 @@ func wasmABIFuncPCABIInternal(f any) uintptr {
 }
 
 //go:linkname wasmBytealgMakeNoZero internal/bytealg.MakeNoZero
-func wasmBytealgMakeNoZero(n int) []byte {
-	if n < 0 || uintptr(n) > rtMaxAlloc {
-		rtRuntimeErrorPanic("makeslice: len out of range")
-	}
-	if n == 0 {
-		return nil
-	}
-	p := gcAllocNoScan(uintptr(n))
-	return unsafe.Slice((*byte)(p), n)
-}
+func wasmBytealgMakeNoZero(n int) []byte { return makeByteNoZero(n) }
 
 //go:linkname wasmSysGetCallerPC internal/runtime/sys.GetCallerPC
 //go:nosplit
@@ -508,7 +499,7 @@ func wasmReflectTypedslicecopy(elemT *rtABIType, dst, src wasmSliceHdr) int {
 //go:linkname wasmReflectGrowslice reflect.growslice
 func wasmReflectGrowslice(elemT *rtABIType, old wasmSliceHdr, num int) wasmSliceHdr {
 	var newCap int
-	nd := growslice(old.Data, old.Len, old.Cap, num, elemT.size, &newCap)
+	nd := growsliceImpl(old.Data, old.Len, old.Cap, num, elemT.size, &newCap, elemT.ptrBytes == 0)
 	return wasmSliceHdr{Data: nd, Len: old.Len, Cap: newCap}
 }
 

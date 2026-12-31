@@ -367,6 +367,7 @@ func AssertFuncAttrs(facts *ProgramFacts, expectations []FuncAttrExpectation) er
 	if facts == nil {
 		return fmt.Errorf("attribute assertion failed: nil ProgramFacts")
 	}
+	facts.ensureDetails()
 	var failures []string
 	for _, exp := range expectations {
 		ff, ok := facts.funcs[exp.Sym]

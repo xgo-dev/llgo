@@ -43,6 +43,9 @@ func (pl *pkgLowerer) lowerNativeDefinedFunc(fn goir.Func, esc ipa.EscapeSummary
 	if fn.IsNoInline() {
 		implSpec.Attr |= lir.AttrNoInline
 	}
+	if fn.IsNoRace() {
+		implSpec.Attr |= lir.AttrNoRace
+	}
 	if pl.opts.Target != nil && pl.opts.Target.IsBareMetal() {
 		implSpec.Attr &^= lir.AttrPreserveFP
 		implSpec.Attr |= lir.AttrNoUnwind
@@ -71,6 +74,9 @@ func (pl *pkgLowerer) lowerNativeDefinedFunc(fn goir.Func, esc ipa.EscapeSummary
 		extraAttr |= lir.AttrNoInline
 	} else if fn.IsExported() && pl.pkg.PkgPath() != "runtime" {
 		extraAttr |= lir.AttrUsed
+	}
+	if fn.IsNoRace() {
+		extraAttr |= lir.AttrNoRace
 	}
 	// Scenario 1 (Exported C-ABI: //export, //go:linkname ... C.* with body,
 	// //llgo:cdecl defined func):
