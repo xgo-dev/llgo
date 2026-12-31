@@ -1,7 +1,8 @@
 // Command esp-http-c3 is a build/boot probe of the stdlib net/http package on
 // the ESP32-C3 bare-metal flash (XIP) profile. It brings up a WiFi STA link
-// (DHCP) and then attempts the HTTP server/client gates below; on the current
-// C3 SRAM budget it runs out of heap during HTTP setup before serving.
+// (DHCP), serves /json on :8080, and then runs the loopback, LAN-IP and
+// example.com HTTP client gates; the heap lines show how each gate fits in
+// the current C3 SRAM budget.
 //
 // Build (flash profile). The 6 KiB goroutine stack is what fits eleven
 // stacks (one 16 KiB main slot + ten singles) into the 80 KiB C3 fiber
