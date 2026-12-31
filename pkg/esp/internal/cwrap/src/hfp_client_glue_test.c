@@ -349,7 +349,11 @@ static void test_lifecycle_and_commands(void)
     assert(llgo_hfpclient_abi() == 1);
     s_ready = 0;
     assert(llgo_hfpclient_enable() == ESP_ERR_INVALID_STATE);
-    assert(llgo_hfpclient_disable() == ESP_ERR_INVALID_STATE);
+    s_ready = 1;
+    enable_ok();
+    s_ready = 0;
+    assert(llgo_hfpclient_disable() == ESP_OK);
+    s_hfp_deiniting = 0;
     s_ready = 1;
     reset_fakes();
     reg_rc = 0x104;

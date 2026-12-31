@@ -236,9 +236,9 @@ int32_t llgo_hfpclient_enable(void)
 
 int32_t llgo_hfpclient_disable(void)
 {
-    if (!s_ready) {
-        return ESP_ERR_INVALID_STATE;
-    }
+    /* Teardown runs after bt_teardown clears s_ready; deinit only needs the
+     * profile state, not the shared ready flag (the host is still enabled
+     * until llgo_bluedroid_release). */
     if (!s_hfp_on && !s_hfp_pending) {
         return ESP_ERR_INVALID_STATE;
     }
