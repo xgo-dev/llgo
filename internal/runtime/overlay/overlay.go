@@ -6,6 +6,10 @@
 // go/build/constraint against the target (GOOS, GOARCH, go1.24..go1.N) instead
 // of hardcoded driver file tables, and unmodified self-contained pure-Go GOROOT
 // src/runtime files (complex.go, float.go, utf8.go) are reused directly.
+//
+// Bare-metal targets additionally receive platform overlays for the GOROOT
+// packages whose GOOS=none / riscv32 / xtensa selection has no upstream port
+// (internal/goos, internal/goarch, internal/cpu, internal/runtime/atomic).
 package overlay
 
 import (
@@ -13,6 +17,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"go/build/constraint"
 	"io/fs"
@@ -36,7 +41,85 @@ var OverlaidPackages = []string{
 	"runtime/cgo",
 }
 
-//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go
+// platformOverlay describes a GOROOT platform package that LLGo augments on
+// bare-metal targets: GOROOT's own GOOS=none file selection stays in place,
+// overlay sources under _files/<ImportPath>/ are added on top, and Delete
+// lists conflicting GOROOT files (basenames) that are removed first.
+//
+// Neither GOOS=none nor the bare-metal GOARCH values riscv32/xtensa have an
+// upstream GOROOT port: internal/goos ships zgoos_<os>.go only for known
+// operating systems and internal/goarch ships goarch_<arch>.go only for
+// Go-supported architectures.
+type platformOverlay struct {
+	ImportPath string
+	Delete     []string
+	Applies    func(spec *target.Spec) bool
+}
+
+var platformOverlays = []platformOverlay{
+	{
+		ImportPath: "internal/goos",
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
+		ImportPath: "internal/goarch",
+		Applies:    needsBareMetalGoarch,
+	},
+	{
+		ImportPath: "internal/cpu",
+		Applies:    needsBareMetalGoarch,
+	},
+	{
+		ImportPath: "internal/runtime/atomic",
+		// stubs.go declares the primitives without bodies (assembly backends
+		// provide them); atomic_baremetal.go defines them in pure Go.
+		Delete:  []string{"stubs.go"},
+		Applies: needsBareMetalGoarch,
+	},
+	{
+		// abi_test.s defines FuncPCTestFn/FuncPCTestFnAddr, referenced only
+		// from internal/abi's own tests. Its hand-written PTRSIZE switch has
+		// no riscv32/xtensa case (it would emit an 8-byte pointer slot) and
+		// its GLOBL/DATA pointer relocations need an assembler backend.
+		ImportPath: "internal/abi",
+		Delete:     []string{"abi_test.s"},
+		Applies:    needsBareMetalGoarch,
+	},
+	{
+		// compare_generic.go is selected for GOARCH values Go has no port
+		// for and pushes a //go:linkname definition of runtime.cmpstring that
+		// collides with LLGo's runtime overlay; compare_baremetal.go supplies
+		// Compare and CompareString without the linkname push.
+		ImportPath: "internal/bytealg",
+		Delete:     []string{"compare_generic.go"},
+		Applies:    needsBareMetalGoarch,
+	},
+}
+
+// needsBareMetalGoarch reports whether a bare-metal target's GOARCH has no
+// upstream GOROOT port, so internal/goarch, internal/cpu and
+// internal/runtime/atomic need LLGo's bare-metal sources.
+func needsBareMetalGoarch(spec *target.Spec) bool {
+	if spec == nil || !spec.IsBareMetal() {
+		return false
+	}
+	switch spec.GOARCH {
+	case "riscv32", "xtensa":
+		return true
+	}
+	return false
+}
+
+func platformOverlayFor(pkgPath string) (platformOverlay, bool) {
+	for _, po := range platformOverlays {
+		if po.ImportPath == pkgPath {
+			return po, true
+		}
+	}
+	return platformOverlay{}, false
+}
+
+//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go
 var embeddedFS embed.FS
 
 // IsOverlaid reports whether pkgPath is one of the three overlaid stdlib packages.
@@ -131,8 +214,8 @@ var protectedArch = map[string]bool{
 	"arm64": true, "arm64be": true, "avr": true, "loong64": true, "mips": true,
 	"mipsle": true, "mips64": true, "mips64le": true, "mips64p32": true,
 	"mips64p32le": true, "ppc": true, "ppc64": true, "ppc64le": true,
-	"riscv": true, "riscv64": true, "s390": true, "s390x": true,
-	"sparc": true, "sparc64": true, "wasm": true,
+	"riscv": true, "riscv32": true, "riscv64": true, "s390": true, "s390x": true,
+	"sparc": true, "sparc64": true, "wasm": true, "xtensa": true,
 }
 
 var protectedRuntimeTags = map[string]bool{
@@ -227,18 +310,22 @@ type PackageSet struct {
 }
 
 // Resolve selects and materializes the Go source files for pkgPath ("runtime",
-// "plugin", or "runtime/cgo") matching cfg.Target and the detected Go minor
-// version (>= 1.24).
+// "plugin", "runtime/cgo", or an applicable bare-metal platform package)
+// matching cfg.Target and the detected Go minor version (>= 1.24).
 func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
 	return resolvePackageSet(pkgPath, cfg, true)
 }
 
 func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, error) {
-	if !IsOverlaid(pkgPath) {
+	po, isPlatform := platformOverlayFor(pkgPath)
+	if !IsOverlaid(pkgPath) && !isPlatform {
 		return nil, fmt.Errorf("overlay: package %q is not overlaid (only runtime, plugin, runtime/cgo)", pkgPath)
 	}
 	if cfg.Target == nil {
 		return nil, fmt.Errorf("overlay: missing target.Spec")
+	}
+	if isPlatform && !po.Applies(cfg.Target) {
+		return nil, fmt.Errorf("overlay: platform package %q has no overlay for target %s/%s", pkgPath, cfg.Target.GOOS, cfg.Target.GOARCH)
 	}
 
 	goMinor, goVer, err := resolveGoVersion(cfg)
@@ -263,11 +350,19 @@ func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, 
 		embedDir = "_files/plugin"
 	case "runtime/cgo":
 		embedDir = "_files/runtime_cgo"
+	default:
+		if isPlatform {
+			embedDir = "_files/" + pkgPath
+		}
 	}
 
 	entries, err := fs.ReadDir(embeddedFS, embedDir)
 	if err != nil {
-		return nil, fmt.Errorf("overlay: read embedded %s: %w", embedDir, err)
+		// Platform overlays that only delete GOROOT files have no _files dir.
+		if !isPlatform || !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("overlay: read embedded %s: %w", embedDir, err)
+		}
+		entries = nil
 	}
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int {
 		return strings.Compare(a.Name(), b.Name())
@@ -405,6 +500,26 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 			ov[vpath] = stripLeadingBuildTag(sf.Src)
 		}
 	}
+
+	for _, po := range platformOverlays {
+		if !po.Applies(cfg.Target) {
+			continue
+		}
+		ps, err := resolvePackageSet(po.ImportPath, cfg, false)
+		if err != nil {
+			return nil, err
+		}
+		pkgDir := filepath.Join(cfg.GOROOT, "src", filepath.FromSlash(po.ImportPath))
+		for _, name := range po.Delete {
+			ov[filepath.Join(pkgDir, name)] = nil
+		}
+		for _, sf := range ps.Sources {
+			if sf.FromGOROOT {
+				continue
+			}
+			ov[filepath.Join(pkgDir, "llgo_overlay_"+sf.Name)] = stripLeadingBuildTag(sf.Src)
+		}
+	}
 	return ov, nil
 }
 
@@ -512,6 +627,12 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 	isEmscripten := isEmscriptenWasmSpec(spec)
 	isEmbedded := spec.IsBareMetal()
 	isAVR := strings.EqualFold(spec.GOARCH, "avr") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Triple)), "avr")
+	// Bare-metal builds compile with GOOS=none even when a legacy board JSON
+	// still names a host GOOS.
+	goos := spec.GOOS
+	if isEmbedded {
+		goos = "none"
+	}
 	isNoGC := isEmbedded && (gcProfile == "none" || gcProfile == "nogc" || gcProfile == "bump" || gcProfile == "leaking")
 	isSchedNone := isNoGC && (scheduler == "none" || scheduler == "single")
 	var userTags map[string]bool
@@ -533,7 +654,7 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 		switch tag {
 		case "llgo":
 			return true
-		case spec.GOOS, spec.GOARCH:
+		case goos, spec.GOARCH:
 			return true
 		case "unix":
 			switch spec.GOOS {
