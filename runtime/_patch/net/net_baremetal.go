@@ -96,9 +96,9 @@ const (
 
 	lwipPollQuantumMs = 20
 	// The C side's socket table caps out at MEMP_NUM_NETCONN (12, lwipopts.h),
-	// so 16 slots cover every descriptor with margin; the array is static
-	// .bss and the coexistence build's SRAM budget is tight.
-	lwipMaxFDs = 16
+	// so 12 slots cover every descriptor; the array is static .bss and the
+	// ESP32-C3 net/http image's GC heap window is the scarce resource.
+	lwipMaxFDs = 12
 )
 
 type lwipFDState struct {

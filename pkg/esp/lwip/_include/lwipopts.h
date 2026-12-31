@@ -63,7 +63,19 @@ void lp_free(void *ptr);
 /* Input-path backlog bound: each queued INPKT msg holds a full pbuf
  * (PBUF_POOL_BUFSIZE), so the pool is sized against THIS depth, not 32. */
 #define MEMP_NUM_TCPIP_MSG_INPKT        8
-#define MEMP_NUM_SYS_TIMEOUT            16
+/* lwIP's cyclic timers (TCP, ARP, DHCP coarse/fine, DNS) pin five slots
+ * and the application registers no timeouts, so 8 leaves the same three
+ * spare slots the default does. With MEMP_MEM_MALLOC the sys_timeo pool is
+ * carved from the lwIP pool at run time, so this bounds the pool peak
+ * (8 x 16 bytes) rather than .bss. */
+#define MEMP_NUM_SYS_TIMEOUT            8
+/* dns_table is static .bss: 4 entries x 276 bytes. Two entries with a
+ * 128-byte name limit cover a device that resolves a handful of hosts and
+ * shrink the table to 296 bytes (the SRAM-starved esp32c3flash image's GC
+ * heap window gets the 808 bytes). Longer names still resolve, they are
+ * just not cached. */
+#define DNS_TABLE_SIZE                  2
+#define DNS_MAX_NAME_LENGTH             128
 
 /* ---- TCP sizing ---- */
 #define TCP_MSS                         1460
