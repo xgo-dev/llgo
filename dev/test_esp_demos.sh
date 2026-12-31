@@ -71,6 +71,7 @@ demos=(
 	esp-ble-s3:esp32s3-psram
 	esp-net-s3:esp32s3-psram
 	esp-http-s3:esp32s3-psram
+	esp-http-c3:esp32c3-flash
 )
 
 if [[ "${1:-}" == "--list" ]]; then
