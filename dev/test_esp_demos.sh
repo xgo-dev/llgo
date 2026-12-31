@@ -127,10 +127,14 @@ is_selected() {
 
 # Per-demo goroutine stack size (default 8192). The C3 http demo needs
 # eleven 6 KiB stacks to fit the 80 KiB fiber arena: at 8 KiB the arena
-# holds only nine slots.
-declare -A demo_stack=(
-	[esp-http-c3]=6144
-)
+# holds only nine slots. Keep this a case instead of an associative array:
+# macOS's /bin/bash is 3.2 and has no `declare -A`.
+demo_stack_size() {
+	case "$1" in
+	esp-http-c3) echo 6144 ;;
+	*) echo 8192 ;;
+	esac
+}
 
 out="$(mktemp -d "${TMPDIR:-/tmp}/esp-demos.XXXXXX")"
 trap 'rm -rf "$out"' EXIT
@@ -159,7 +163,7 @@ for entry in "${demos[@]}"; do
 	log="$out/$name.log"
 	extra=()
 	[[ -n "$tags" ]] && extra+=(-tags "$tags")
-	stack="${demo_stack[$name]:-8192}"
+	stack="$(demo_stack_size "$name")"
 	if (cd "$root/_demo/$dir" && "$root/dev/llgo.sh" build \
 		-target "$target" -goroutine-stack-size "$stack" "${extra[@]}" -obin \
 		-o "$out/$name" .) >"$log" 2>&1; then
