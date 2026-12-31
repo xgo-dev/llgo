@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/osal"
 )
 
 const (
@@ -36,6 +38,14 @@ var (
 
 func timeUsNow() uint64 {
 	return uint64(time.Now().UnixMicro())
+}
+
+type c3OSALHooks struct{}
+
+func (c3OSALHooks) NowUs() uint64 { return timeUsNow() }
+func (c3OSALHooks) Yield() bool   { return safeGosched() }
+func (c3OSALHooks) CurrentTask() osal.TaskID {
+	return osal.TaskID(uintptr(unsafe.Pointer(cCurrentTask())))
 }
 
 func ticksToMicroseconds(ticks uint32) uint64 {
@@ -263,14 +273,8 @@ func espradio_spin_lock_create() unsafe.Pointer {
 //export espradio_spin_lock_delete
 func espradio_spin_lock_delete(lock unsafe.Pointer) {}
 
-type recursiveMutex struct {
-	state sync.Mutex
-	owner unsafe.Pointer
-	count uint32
-}
-
 var (
-	mutexes    [24]recursiveMutex
+	mutexes    [24]osal.Mutex
 	mutexInUse [24]atomic.Uint32
 )
 
@@ -278,6 +282,7 @@ var (
 func espradio_recursive_mutex_create() unsafe.Pointer {
 	for i := range mutexes {
 		if mutexInUse[i].CompareAndSwap(0, 1) {
+			mutexes[i].Init()
 			return unsafe.Pointer(&mutexes[i])
 		}
 	}
@@ -286,11 +291,11 @@ func espradio_recursive_mutex_create() unsafe.Pointer {
 
 //export espradio_mutex_delete
 func espradio_mutex_delete(cmut unsafe.Pointer) {
-	mut := (*recursiveMutex)(cmut)
-	mut.state.Lock()
-	mut.owner = nil
-	mut.count = 0
-	mut.state.Unlock()
+	if cmut == nil {
+		return
+	}
+	mut := (*osal.Mutex)(cmut)
+	mut.Delete()
 	for i := range mutexes {
 		if mut == &mutexes[i] {
 			mutexInUse[i].Store(0)
@@ -301,53 +306,32 @@ func espradio_mutex_delete(cmut unsafe.Pointer) {
 
 //export espradio_mutex_lock
 func espradio_mutex_lock(cmut unsafe.Pointer) int32 {
-	mut := (*recursiveMutex)(cmut)
-	me := cCurrentTask()
-	startUs := timeUsNow()
-	for {
-		mut.state.Lock()
-		if mut.count == 0 || mut.owner == me {
-			mut.owner = me
-			mut.count++
-			mut.state.Unlock()
-			return 1
-		}
-		mut.state.Unlock()
-		if !safeGosched() {
-			return 0
-		}
-		if timeUsNow()-startUs >= mutexLockTimeoutUs {
-			return 0
-		}
+	if cmut == nil {
+		return 0
 	}
+	mut := (*osal.Mutex)(cmut)
+	if mut.Lock(c3OSALHooks{}, mutexLockTimeoutUs) {
+		return 1
+	}
+	return 0
 }
 
 //export espradio_mutex_unlock
 func espradio_mutex_unlock(cmut unsafe.Pointer) int32 {
-	mut := (*recursiveMutex)(cmut)
-	me := cCurrentTask()
-	mut.state.Lock()
-	if mut.count > 0 && mut.owner == me {
-		mut.count--
-		if mut.count == 0 {
-			mut.owner = nil
-		}
-		mut.state.Unlock()
+	if cmut == nil {
+		return 0
+	}
+	mut := (*osal.Mutex)(cmut)
+	if mut.Unlock(c3OSALHooks{}) {
 		return 1
 	}
-	mut.state.Unlock()
 	return 0
 }
 
 // ─── Event groups ────────────────────────────────────────────────────────────
 
-type eventGroup struct {
-	mu   sync.Mutex
-	bits uint32
-}
-
 var (
-	eventGroups     [8]eventGroup
+	eventGroups     [8]osal.EventGroup
 	eventGroupInUse [8]atomic.Uint32
 )
 
@@ -355,7 +339,7 @@ var (
 func espradio_event_group_create() unsafe.Pointer {
 	for i := range eventGroups {
 		if eventGroupInUse[i].CompareAndSwap(0, 1) {
-			eventGroups[i].bits = 0
+			eventGroups[i].Init()
 			return unsafe.Pointer(&eventGroups[i])
 		}
 	}
@@ -364,10 +348,11 @@ func espradio_event_group_create() unsafe.Pointer {
 
 //export espradio_event_group_delete
 func espradio_event_group_delete(ptr unsafe.Pointer) {
-	eg := (*eventGroup)(ptr)
-	eg.mu.Lock()
-	eg.bits = 0
-	eg.mu.Unlock()
+	if ptr == nil {
+		return
+	}
+	eg := (*osal.EventGroup)(ptr)
+	eg.Delete()
 	for i := range eventGroups {
 		if eg == &eventGroups[i] {
 			eventGroupInUse[i].Store(0)
@@ -378,91 +363,40 @@ func espradio_event_group_delete(ptr unsafe.Pointer) {
 
 //export espradio_event_group_set_bits
 func espradio_event_group_set_bits(ptr unsafe.Pointer, bits uint32) uint32 {
-	eg := (*eventGroup)(ptr)
-	eg.mu.Lock()
-	eg.bits |= bits
-	cur := eg.bits
-	eg.mu.Unlock()
-	return cur
+	return (*osal.EventGroup)(ptr).SetBits(bits)
 }
 
 //export espradio_event_group_clear_bits
 func espradio_event_group_clear_bits(ptr unsafe.Pointer, bits uint32) uint32 {
-	eg := (*eventGroup)(ptr)
-	eg.mu.Lock()
-	eg.bits &^= bits
-	cur := eg.bits
-	eg.mu.Unlock()
-	return cur
+	return (*osal.EventGroup)(ptr).ClearBits(bits)
 }
 
 //export espradio_event_group_wait_bits
 func espradio_event_group_wait_bits(ptr unsafe.Pointer, bitsToWaitFor uint32, clearOnExit int32, waitForAllBits int32, blockTimeTick uint32) uint32 {
-	eg := (*eventGroup)(ptr)
+	eg := (*osal.EventGroup)(ptr)
 	forever := blockTimeTick == osiTimeBlocking
-	startUs := timeUsNow()
 	var timeoutUs uint64
 	if !forever {
 		timeoutUs = ticksToMicroseconds(blockTimeTick)
 	}
-	for {
-		eg.mu.Lock()
-		snapshot := eg.bits
-		var ok bool
-		if waitForAllBits != 0 {
-			ok = snapshot&bitsToWaitFor == bitsToWaitFor
-		} else {
-			ok = snapshot&bitsToWaitFor != 0
-		}
-		if ok {
-			if clearOnExit != 0 {
-				eg.bits &^= bitsToWaitFor
-			}
-			eg.mu.Unlock()
-			return snapshot
-		}
-		eg.mu.Unlock()
-		if blockTimeTick == 0 || (!forever && timeUsNow()-startUs >= timeoutUs) {
-			return snapshot
-		}
-		if !safeGosched() {
-			return snapshot
-		}
-	}
+	return eg.Wait(c3OSALHooks{}, bitsToWaitFor, clearOnExit != 0, waitForAllBits != 0, timeoutUs, forever, blockTimeTick != 0)
 }
 
 // ─── Semaphores ──────────────────────────────────────────────────────────────
 
-type semaphore struct {
-	count    atomic.Uint32
-	maxCount uint32
-}
-
 type threadSemSlot struct {
 	task unsafe.Pointer
-	sem  semaphore
+	sem  osal.Semaphore
 	used bool
 }
 
 var (
-	semaphores      [64]semaphore
+	semaphores      [64]osal.Semaphore
 	semaphoreInUse  [64]atomic.Uint32
 	threadSemMu     sync.Mutex
 	threadSemSlots  [16]threadSemSlot
-	wifiThreadSemFB semaphore
+	wifiThreadSemFB osal.Semaphore
 )
-
-func semTryTake(sem *semaphore) bool {
-	for {
-		cur := sem.count.Load()
-		if cur == 0 {
-			return false
-		}
-		if sem.count.CompareAndSwap(cur, cur-1) {
-			return true
-		}
-	}
-}
 
 //export espradio_semphr_create
 func espradio_semphr_create(maxCount, initCount uint32) unsafe.Pointer {
@@ -474,8 +408,7 @@ func espradio_semphr_create(maxCount, initCount uint32) unsafe.Pointer {
 	}
 	for i := range semaphores {
 		if semaphoreInUse[i].CompareAndSwap(0, 1) {
-			semaphores[i].maxCount = maxCount
-			semaphores[i].count.Store(initCount)
+			semaphores[i].Init(maxCount, initCount)
 			return unsafe.Pointer(&semaphores[i])
 		}
 	}
@@ -484,32 +417,19 @@ func espradio_semphr_create(maxCount, initCount uint32) unsafe.Pointer {
 
 //export espradio_semphr_take
 func espradio_semphr_take(semphr unsafe.Pointer, blockTimeTick uint32) int32 {
-	sem := (*semaphore)(semphr)
-	if blockTimeTick == 0 {
-		if semTryTake(sem) {
-			return 1
-		}
-		safeGosched()
+	if semphr == nil {
 		return 0
 	}
-
+	sem := (*osal.Semaphore)(semphr)
 	forever := blockTimeTick == osiTimeBlocking
-	startUs := timeUsNow()
 	var timeoutUs uint64
 	if !forever {
 		timeoutUs = ticksToMicroseconds(blockTimeTick)
 	}
-	for {
-		if semTryTake(sem) {
-			return 1
-		}
-		if !forever && timeUsNow()-startUs >= timeoutUs {
-			return 0
-		}
-		if !safeGosched() {
-			return 0
-		}
+	if sem.Take(c3OSALHooks{}, timeoutUs, forever, blockTimeTick != 0) {
+		return 1
 	}
+	return 0
 }
 
 //export espradio_semphr_give
@@ -517,23 +437,19 @@ func espradio_semphr_give(semphr unsafe.Pointer) int32 {
 	if semphr == nil {
 		return 0
 	}
-	sem := (*semaphore)(semphr)
-	limit := sem.maxCount
-	for {
-		cur := sem.count.Load()
-		if limit > 0 && cur >= limit {
-			return 0
-		}
-		if sem.count.CompareAndSwap(cur, cur+1) {
-			return 1
-		}
+	if (*osal.Semaphore)(semphr).Give() {
+		return 1
 	}
+	return 0
 }
 
 //export espradio_semphr_delete
 func espradio_semphr_delete(semphr unsafe.Pointer) {
-	sem := (*semaphore)(semphr)
-	sem.count.Store(0)
+	if semphr == nil {
+		return
+	}
+	sem := (*osal.Semaphore)(semphr)
+	sem.Delete()
 	for i := range semaphores {
 		if sem == &semaphores[i] {
 			semaphoreInUse[i].Store(0)
@@ -559,7 +475,7 @@ func espradio_wifi_thread_semphr_get() unsafe.Pointer {
 		if !threadSemSlots[i].used {
 			threadSemSlots[i].used = true
 			threadSemSlots[i].task = task
-			threadSemSlots[i].sem.count.Store(0)
+			threadSemSlots[i].sem.InitUnbounded(0)
 			return unsafe.Pointer(&threadSemSlots[i].sem)
 		}
 	}
@@ -576,7 +492,7 @@ func releaseThreadSem(task unsafe.Pointer) {
 		if threadSemSlots[i].used && threadSemSlots[i].task == task {
 			threadSemSlots[i].used = false
 			threadSemSlots[i].task = nil
-			threadSemSlots[i].sem.count.Store(0)
+			threadSemSlots[i].sem.InitUnbounded(0)
 			return
 		}
 	}
