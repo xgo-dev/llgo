@@ -26,14 +26,19 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/wifi"
 )
 
+// heapStats is package-level so ReadMemStats does not heap-allocate the 5.8 KiB
+// MemStats object: llgo has no escape summary for the patched
+// runtime.ReadMemStats, so a local MemStats escapes as a 362-block allocation
+// that can OOM the fragmented C3 heap between the loopback and LAN gates.
+var heapStats runtime.MemStats
+
 // heapLine reports the Go heap after a stage: HeapAlloc is the live set the
 // collector could not reclaim, Sys the window it has to work with. On the C3
 // the window is the whole GC budget, so the line is the diagnostic for how
 // close a stage runs to it.
 func heapLine(tag string) {
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	println("heap", tag, int(m.HeapAlloc), "/", int(m.Sys),
+	runtime.ReadMemStats(&heapStats)
+	println("heap", tag, int(heapStats.HeapAlloc), "/", int(heapStats.Sys),
 		"arenaFree", int(wifi.HeapFree()), "arenaMin", int(wifi.HeapMin()))
 }
 
