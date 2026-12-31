@@ -64,6 +64,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(ff.mayRecover)
 		writeBool(ff.noNormalSafepoint)
 		writeBool(ff.baseMaySuspend)
+		writeBool(ff.pkgInternal)
 		writeU64(ff.paramSuspendMask)
 		writeEscape(ff.escape)
 	}

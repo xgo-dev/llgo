@@ -2,6 +2,7 @@ package ipa
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 )
@@ -444,9 +445,122 @@ func (a *analyzeState) finalizePackagesAndCaps() {
 		a.pf.liveMethodNamesHash = computeLiveMethodNamesHash(names)
 	}
 
+	a.markPkgInternalFuncs()
+
 	for _, pkgPath := range a.sortedPkgPaths {
 		s := a.pkgByPath[pkgPath]
 		a.pf.pkgSliceHash[pkgPath] = a.pf.ComputeSliceHash(s, a.opts.BuildConfigSalt)
+	}
+}
+
+// markPkgInternalFuncs marks reachable defined non-method, non-root,
+// non-inline-candidate functions that have zero cross-package, assembly, or
+// cross-package-inline-candidate references so lowering can emit LLVM internal
+// linkage on unexported top-level helpers without breaking linkname, Plan 9
+// assembly, or cross-package inlining.
+func (a *analyzeState) markPkgInternalFuncs() {
+	if a.pf.caps.PluginHostOpenWorld || a.anyMissingReach {
+		return
+	}
+	extRef := make(map[string]bool)
+	mark := func(sym string) {
+		if sym != "" {
+			extRef[sym] = true
+		}
+	}
+	for _, pkgPath := range a.sortedPkgPaths {
+		s := a.pkgByPath[pkgPath]
+		if s == nil {
+			continue
+		}
+		markIfCrossPkg := func(ref string) {
+			if ref == "" {
+				return
+			}
+			if rec, ok := a.funcBySym[ref]; ok && rec.pkgPath != pkgPath {
+				mark(ref)
+			}
+		}
+		if r := s.Reach; r != nil {
+			for _, sym := range r.AsmRefs {
+				mark(sym)
+			}
+			for _, refs := range r.SymbolRefs {
+				for _, ref := range refs {
+					markIfCrossPkg(ref)
+				}
+			}
+			for _, fvts := range r.GlobalFuncValSigs {
+				for _, fvt := range fvts {
+					markIfCrossPkg(fvt.TargetSym)
+				}
+			}
+			for _, stmt := range r.InitStmts {
+				for _, ref := range stmt.Refs {
+					markIfCrossPkg(ref)
+				}
+			}
+		}
+		for _, bi := range s.BoxedImpls {
+			markIfCrossPkg(bi.ConcreteMethod)
+		}
+		for _, ig := range s.ImmutableGlobals {
+			markIfCrossPkg(ig.StaticSym)
+		}
+		for i := range s.Funcs {
+			fs := &s.Funcs[i]
+			_, publishedInl := a.pf.inlineSummaries[fs.Sym]
+			checkRef := func(ref string) {
+				if ref == "" {
+					return
+				}
+				if publishedInl {
+					mark(ref)
+					return
+				}
+				markIfCrossPkg(ref)
+			}
+			for _, c := range fs.DirectCalls {
+				checkRef(c)
+			}
+			for _, d := range fs.DataRefs {
+				checkRef(d)
+			}
+			for _, fvt := range fs.FuncValSigs {
+				checkRef(fvt.TargetSym)
+			}
+			for _, sfvt := range fs.ScopedFuncValSigs {
+				checkRef(sfvt.TargetSym)
+			}
+			checkRef(fs.FactoryClosureSym)
+			for _, c := range fs.LoopExitDirectCalls {
+				checkRef(c)
+			}
+		}
+	}
+	for sym, rec := range a.funcBySym {
+		if !a.funcReachable[sym] || extRef[sym] {
+			continue
+		}
+		if rec.pkgPath == "" || rec.pkgPath == "runtime" || strings.HasPrefix(rec.pkgPath, "internal/runtime/") {
+			continue
+		}
+		if !strings.HasPrefix(sym, rec.pkgPath+".") {
+			continue
+		}
+		if a.effectiveSharedStd[rec.pkgPath] || a.pkgSeedAll[rec.pkgPath] {
+			continue
+		}
+		if rec.fs.IsRoot || rec.fs.IsDecl || rec.fs.MethodSlotKey != "" || rec.fs.InlineCandidate {
+			continue
+		}
+		if _, published := a.pf.inlineSummaries[sym]; published {
+			continue
+		}
+		if ff, ok := a.pf.funcs[sym]; ok && ff.reachable {
+			ff.pkgInternal = true
+			a.pf.funcs[sym] = ff
+		}
 	}
 }
 

@@ -36,6 +36,7 @@ const (
 	sizeThinWrapperMaxCallSites = 1
 	sizeFollowUpRoundMaxCost    = sizeSharedMaxCost
 	sizeRuntimeHelperMaxCost    = 15
+	singleUseLoopHelperMaxCost  = 240
 )
 
 type inlinePolicyLimits struct {
@@ -52,6 +53,7 @@ type inlinePolicyLimits struct {
 	thinWrapperBudgetFactor int32
 	thinWrapperMaxBudget    int32
 	thinWrapperMaxCallSites int
+	singleUseLoopMaxCost    int32
 	followUpRoundMaxCost    int32
 	runtimeHelperMaxCost    int32
 }
@@ -106,6 +108,7 @@ func resolveInlineLimits(opts Options) inlinePolicyLimits {
 		thinWrapperBudgetFactor: thinWrapperBudgetFactor,
 		thinWrapperMaxBudget:    thinWrapperMaxBudget,
 		thinWrapperMaxCallSites: thinWrapperMaxCallSites,
+		singleUseLoopMaxCost:    singleUseLoopHelperMaxCost,
 		followUpRoundMaxCost:    25,
 		runtimeHelperMaxCost:    25,
 	}
@@ -404,6 +407,65 @@ func sizeInlineSiteBudget(
 		return min(baseBudget, sizeSharedMaxCost)
 	}
 	return baseBudget
+}
+
+// singleUseLoopHelperBudget raises the speed-mode site budget for a
+// non-suspending, non-deferring, non-address-taken unexported helper whose sole
+// intra-package call site lies inside a loop, exposing caller stack objects to
+// prove, escape analysis, and LLVM SROA without duplicating machine code.
+func singleUseLoopHelperBudget(
+	callee goir.Func,
+	crossPkg bool,
+	localCalls int,
+	addrTaken bool,
+	loopDepth int,
+	lim inlinePolicyLimits,
+	budget int32,
+	facts *ipa.ProgramFacts,
+) int32 {
+	if lim.singleUseLoopMaxCost <= 0 || crossPkg || loopDepth <= 0 || localCalls != 1 || addrTaken || callee.IsExported() {
+		return budget
+	}
+	if callee.HasFeature(goir.FeatHasDefer) || funcMaySuspendQuick(callee, facts) {
+		return budget
+	}
+	if facts != nil {
+		if ff := facts.Func(callee.Sym()); ff.Reachable() && !ff.PkgInternal() {
+			return budget
+		}
+	}
+	return max(budget, min(lim.maxCost*3, lim.singleUseLoopMaxCost))
+}
+
+func callForwardsParam(fn goir.Func, callVal goir.Value) bool {
+	if callVal.NumArgs() == 0 {
+		return false
+	}
+	visited := make([]bool, fn.NumValues())
+	stack := make([]ssa.ValueID, 0, callVal.NumArgs()+thinWrapperMaxOps)
+	for i := range callVal.NumArgs() {
+		aid := callVal.ArgID(i)
+		if int(aid) >= 0 && int(aid) < len(visited) && !visited[aid] {
+			visited[aid] = true
+			stack = append(stack, aid)
+		}
+	}
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		v := fn.Value(id)
+		if v.Op() == goir.OpParam {
+			return true
+		}
+		for i := range v.NumArgs() {
+			aid := v.ArgID(i)
+			if int(aid) >= 0 && int(aid) < len(visited) && !visited[aid] {
+				visited[aid] = true
+				stack = append(stack, aid)
+			}
+		}
+	}
+	return false
 }
 
 var _ = ssa.NoValue

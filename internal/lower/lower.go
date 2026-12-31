@@ -168,6 +168,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 		applyDeferRecoverCallAttrs(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, pl.mayRecover)
 		applyFuncNoUnwindAttr(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts)
+		applyNoInlineTailCallAttr(pkg, cgu.Funcs[job.fnIdx], job.fn)
 		return nil
 	}
 	shadowJobs := make([]shadowJob, 0, pkg.NumFuncs())
@@ -286,7 +287,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	}
 
 	// Pin &runtime.gTLS in swiftself register on 64-bit native-TLS targets.
-	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target)
+	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target, collectTLSFreeLocalFuncs(pkg, facts, opts, cgu))
 
 	// Route cold runtime helpers through preserve_mostcc thunks in optimized builds.
 	if opts.InlineRuntimeHooks && !opts.DisableOpt {
@@ -731,7 +732,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 		Vis:     vis,
 		Attr:    lir.AttrPreserveFPNonLeaf,
 	}
-	applyGoFuncPolicyAttrs(&spec, pl.pkg.PkgPath(), fn)
+	applyGoFuncPolicyAttrs(&spec, fn)
 	applyEmbeddedFuncSpec(&spec, fn, pl.opts.Target)
 	cand := pl.cgu.NewDetachedFunc(spec)
 	if !targetlower.TryLowerStdIntrinsicBody(pl.opts.Target, cand, fn.Sym(), pl.tl.f64T) {

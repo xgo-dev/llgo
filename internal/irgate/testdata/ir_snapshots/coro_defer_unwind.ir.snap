@@ -2536,7 +2536,7 @@ bb2:
   %v13 = and i64 %v10, -3
   store volatile i64 %v13, ptr %v0, align 8
   %v14 = load i64, ptr %v3, align 8
-  invoke void @"main.pureCleanup"(i64 %v14, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  invoke void @"main.pureCleanup"(i64 %v14) noinline
           to label %bb3 unwind label %bb4
 bb3:
   %v15 = load volatile i64, ptr %v0, align 8
@@ -2561,7 +2561,7 @@ bb6:
   %v25 = and i64 %v15, -2
   store volatile i64 %v25, ptr %v0, align 8
   %v26 = load i64, ptr %v2, align 8
-  invoke void @"main.pureCleanup"(i64 %v26, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  invoke void @"main.pureCleanup"(i64 %v26) noinline
           to label %bb7 unwind label %bb8
 bb7:
   ret i64 %v9
@@ -2577,7 +2577,7 @@ bb9:
   %v28 = and i64 %v22, -3
   store volatile i64 %v28, ptr %v0, align 8
   %v29 = load i64, ptr %v3, align 8
-  invoke void @"main.pureCleanup"(i64 %v29, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  invoke void @"main.pureCleanup"(i64 %v29) noinline
           to label %bb10 unwind label %bb11
 bb10:
   %v30 = phi ptr [ %v20, %bb5 ], [ %v20, %bb9 ], [ %v31, %bb11 ]
@@ -2597,7 +2597,7 @@ bb12:
   %v36 = and i64 %v32, -2
   store volatile i64 %v36, ptr %v0, align 8
   %v37 = load i64, ptr %v2, align 8
-  invoke void @"main.pureCleanup"(i64 %v37, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  invoke void @"main.pureCleanup"(i64 %v37) noinline
           to label %bb13 unwind label %bb14
 bb13:
   %v38 = phi ptr [ %v30, %bb10 ], [ %v30, %bb12 ], [ %v39, %bb14 ]
