@@ -1,7 +1,7 @@
-// Command esp-http-c3 verifies the stdlib net/http package on the ESP32-C3
-// bare-metal flash (XIP) profile: a WiFi STA link (DHCP), an HTTP server on
-// :8080 that answers a JSON endpoint for a host curl, and an HTTP client
-// request (board → own server loopback, then board → the internet).
+// Command esp-http-c3 is a build/boot probe of the stdlib net/http package on
+// the ESP32-C3 bare-metal flash (XIP) profile. It brings up a WiFi STA link
+// (DHCP) and then attempts the HTTP server/client gates below; on the current
+// C3 SRAM budget it runs out of heap during HTTP setup before serving.
 //
 // Build (flash profile):
 //

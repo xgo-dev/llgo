@@ -29,7 +29,7 @@ i.e. `net/http` needs more goroutine stacks and more GC heap than the C3
 SRAM band can give. See `artifacts/stdlib-http-c3.md` for the measurements
 of every knob that was tried.
 
-## Gates
+## Intended gates (currently blocked by SRAM)
 
 1. WiFi connect + DHCP (`IP:` line).
 2. HTTP server: `net.Listen("tcp", ":8080")` + `http.Serve(ln, mux)` with a
@@ -74,7 +74,7 @@ esptool --chip esp32c3 -p /dev/cu.usbmodem1201 --baud 921600 --after hard-reset 
     write-flash 0x0 bootloader-4mb.bin 0x8000 partition-table.bin 0x10000 app.bin
 ```
 
-## Why it fits (SRAM)
+## SRAM budget
 
 `net/http` pulls `crypto/tls` → `crypto/x509` → the FIPS crypto tables into
 the image: on the ESP32-C3 that is ~290 KiB of static `.data`/`.bss` against
@@ -90,5 +90,5 @@ a 232 KiB SRAM band (`.data` + `.bss` + `.wifiarena` below `0x3FCBA000`).
 
 That leaves `.data` 15,872 + `.bss` 104,896 + `.wifiarena` 61,440 =
 182,208 bytes, i.e. 55,360 bytes of GC heap (53,248 usable after the runtime's
-2 KiB libc reserve and guard gap) — enough to reach `http.Serve` but not
-enough to serve a connection.
+2 KiB libc reserve and guard gap) — enough for WiFi/DHCP and the start of the
+HTTP setup, but not enough to reach `http.Serve` or serve a connection.

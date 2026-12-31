@@ -37,7 +37,7 @@ llgo build -target esp32s3-psram -goroutine-stack-size 8192 -obin -o app .
 | `_demo/esp-ble-s3` | ESP32-S3 | Bare-metal BLE (NimBLE GAP scan/advertising, GATT) |
 | `_demo/esp-net-s3` | ESP32-S3 | WiFi STA + SNTP -> `pkg/esp/wallclock` + WebSocket echo (`pkg/esp/ws`) |
 | `_demo/esp-http-s3` | ESP32-S3 | stdlib `net/http` client + server on the PSRAM profile |
-| `_demo/esp-http-c3` | ESP32-C3 | stdlib `net/http` client + server on the flash (XIP) profile |
+| `_demo/esp-http-c3` | ESP32-C3 | stdlib `net/http` build/boot probe on the flash (XIP) profile (currently OOM before serving) |
 | `_demo/esp-chipinfo-s3` | ESP32-S3 | Chip identity from eFuse + flash RDID: model, wafer revision, package, base MAC, JEDEC ID |
 
 For demos that connect to a WiFi AP, copy `creds_local.go.example` to `creds_local.go` (gitignored) and set `wifiSSID` / `wifiPassword`.
