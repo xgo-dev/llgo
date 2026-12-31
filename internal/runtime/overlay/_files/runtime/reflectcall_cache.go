@@ -61,6 +61,7 @@ func rtReflectComputeDirectRegOnly(info *rtReflectSigInfo) bool {
 
 //go:noinline
 func rtReflectSigLookupSlow(key unsafe.Pointer, stackArgsType *_type) rtReflectSigInfo {
+	rtSetOptionalHook(&gcHookScanReflectRoots, rtFuncVal0Ptr(gcScanReflectSigCacheImpl))
 	info := rtParseReflectSig(stackArgsType)
 	info.directRegOnly = rtReflectComputeDirectRegOnly(&info)
 	h := ((uintptr(key) >> 4) * 2654435761) & (rtReflectSigCacheSize - 1)
@@ -80,6 +81,29 @@ func rtReflectSigLookupSlow(key unsafe.Pointer, stackArgsType *_type) rtReflectS
 	}
 	rtReflectSigCacheLock.unlock()
 	return info
+}
+
+// gcScanReflectSigCacheImpl explicitly shades all atomically published entries
+// in rtReflectSigCache during STW mark without racing non-atomic global scans.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcScanReflectSigCacheImpl() {
+	for i := 0; i < rtReflectSigCacheSize; i++ {
+		e := &rtReflectSigCache[i]
+		if k := rtAtomicLoadPtr(&e.key); k != nil {
+			gcShade(k)
+			if e.info.ftyp != nil {
+				gcShade(unsafe.Pointer(e.info.ftyp))
+			}
+			if e.info.paramsStr != "" {
+				gcShade(unsafe.Pointer(unsafe.StringData(e.info.paramsStr)))
+			}
+			if e.info.retStr != "" {
+				gcShade(unsafe.Pointer(unsafe.StringData(e.info.retStr)))
+			}
+		}
+	}
 }
 
 func rtReflectSigLookup(stackArgsType *_type) rtReflectSigInfo {

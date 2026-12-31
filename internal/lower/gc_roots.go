@@ -2,7 +2,6 @@ package lower
 
 import (
 	"encoding/binary"
-	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -16,63 +15,13 @@ func GCRootRegisterSym(pkgPath string) string {
 }
 
 func isGCTrackedGlobal(pkg *goir.Package, g goir.Global) bool {
-	if g.External || g.Const || g.IsTLS() || g.IsGLS() || g.Sym == "" {
-		return false
+	tracked, err := classifyGCTrackedGlobal(pkg, g)
+	if err != nil {
+		// Fail-safe for L2 HasGlobalGCRoots; Stage 6 emitGlobalGCRoots fails
+		// closed with the explicit classification error.
+		return true
 	}
-	if uint64(g.TypeID) >= uint64(pkg.NumTypes()) {
-		return false
-	}
-	t := pkg.Type(g.TypeID)
-	if !t.IsComplete() || t.Size() <= 0 || !t.HasPointers() {
-		return false
-	}
-	// Skip runtime's own unmanaged GC metadata, cframe slab pointers, and
-	// unmanaged scheduler / netpoll / OS-slab / code-pointer globals whose
-	// targets are either non-Go-heap memory or explicitly scanned in
-	// gcScanAllRoots() / gcScanSchedRoots() / gcScanSelectRoots() / ehScanRoots()
-	// without racing non-atomic global scans against atomic/sysmon/idle writers.
-	if pkg.PkgPath() == "runtime" {
-		if name, ok := strings.CutPrefix(g.Sym, "runtime."); ok {
-			if strings.HasPrefix(name, "gc") || strings.HasPrefix(name, "cframe") {
-				return false
-			}
-			switch name {
-			case "gMainM",
-				"rtAllM",
-				"rtNetpollOwnerM",
-				"ehCrashingM",
-				"rtSysmonLastRunnext",
-				"rtWorkerEntryPC",
-				"rtSysmonEntryPC",
-				"rtMainLockedParkG",
-				"rtAllP",
-				"rtSched",
-				"rtAllGBoot",
-				"rtAllGPtr",
-				"rtAllGDetachedPtr",
-				"rtTraceReaderG",
-				"rtPollAll",
-				"rtPollFree",
-				"darwinPollEvents",
-				"darwinPollEventsBlock",
-				"darwinBootEv",
-				"darwinBootOut",
-				"rtWinSigWaitG",
-				"rtWinSTWSnapPtr",
-				"rtWinVEHHandle",
-				"winProfEntryPC",
-				"rtCgoSetenvPtr",
-				"rtCgoUnsetenvPtr",
-				"rtSelectActiveOSHead",
-				"rtSelectScratchCache",
-				"vgetrandomAlloc",
-				"rtPanicRing",
-				"rtPanicOverflowRing":
-				return false
-			}
-		}
-	}
-	return true
+	return tracked
 }
 
 // HasGlobalGCRoots reports whether pkg defines at least one mutable
@@ -106,7 +55,11 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 	var hasAnyTracked bool
 	for i := range pkg.NumGlobals() {
 		g := pkg.Global(i)
-		if !isGCTrackedGlobal(pkg, g) {
+		tracked, err := classifyGCTrackedGlobal(pkg, g)
+		if err != nil {
+			return err
+		}
+		if !tracked {
 			continue
 		}
 		hasAnyTracked = true
