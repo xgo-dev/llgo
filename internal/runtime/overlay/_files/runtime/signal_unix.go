@@ -61,6 +61,7 @@ var (
 )
 
 //go:nosplit
+//go:norace
 func rtSigAtomicOr32(addr *uint32, bit uint32) {
 	for {
 		old := rtAtomicLoad32(addr)
@@ -113,6 +114,7 @@ func rtSigSetWanted(sig uint32, on bool) {
 }
 
 //go:nosplit
+//go:norace
 func rtSigIsWanted(sig uint32) bool {
 	if sig == 0 || sig >= rtNumSig {
 		return false
@@ -153,6 +155,7 @@ func rtSigSetIgnored(sig uint32, on bool) {
 }
 
 //go:nosplit
+//go:norace
 func rtSigIsIgnored(sig uint32) bool {
 	if sig == 0 || sig >= rtNumSig {
 		return false
@@ -179,6 +182,7 @@ func rtSigIsIgnored(sig uint32) bool {
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func rtSigHandler(sig int32) {
 	if sig <= 0 || sig >= rtNumSig {
 		return

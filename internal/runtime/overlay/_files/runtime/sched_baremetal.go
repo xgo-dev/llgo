@@ -114,6 +114,7 @@ func rtEnsureStepGResumePC() {}
 func rtStepGResumeEntryPC() uintptr { return 0 }
 
 //go:nosplit
+//go:norace
 func keepAlive(p unsafe.Pointer) { _ = p }
 
 func makeClosure(fnAddr unsafe.Pointer, envSize uintptr) unsafe.Pointer {

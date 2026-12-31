@@ -293,6 +293,18 @@ type funcLowerer struct {
 	dstackAnchorSlot     ssa.ValueID   // Entry-block OpStackAlloc holding current owned *dstackFrame
 }
 
+func applyGoFuncPolicyAttrs(spec *lir.FuncSpec, pkgPath string, fn goir.Func) {
+	if fn.IsNoInline() {
+		spec.Attr |= lir.AttrNoInline
+		if fn.IsDefined() && !fn.IsWrapper() && pkgPath != "runtime" {
+			spec.Attr |= lir.AttrNoTailCalls
+		}
+	}
+	if fn.IsNoRace() {
+		spec.Attr |= lir.AttrNoRace
+	}
+}
+
 func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if pl.seenFuncs[fn.Sym()] {
 		return -1, nil, nil
@@ -330,12 +342,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	} else if rtcontract.HasAttr(fn.Sym(), rtcontract.AttrReadOnly) {
 		spec.Attr |= lir.AttrReadOnly | lir.AttrNoUnwind
 	}
-	if fn.IsNoInline() {
-		spec.Attr |= lir.AttrNoInline
-		if fn.IsDefined() && !fn.IsWrapper() && pl.pkg.PkgPath() != "runtime" {
-			spec.Attr |= lir.AttrNoTailCalls
-		}
-	}
+	applyGoFuncPolicyAttrs(&spec, pl.pkg.PkgPath(), fn)
 	if fn.IsWrapper() {
 		spec.Attr |= lir.AttrWrapper
 	}

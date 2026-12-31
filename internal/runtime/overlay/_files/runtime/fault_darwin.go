@@ -83,6 +83,7 @@ func rtFaultSigHandlerCodePtr() uintptr {
 // than a user-sent kill/raise signal (si_code == 0 or SI_USER == 0x10001).
 //
 //go:nosplit
+//go:norace
 func rtDarwinIsSyncFault(info unsafe.Pointer) bool {
 	if info == nil {
 		return true
@@ -93,6 +94,7 @@ func rtDarwinIsSyncFault(info unsafe.Pointer) bool {
 }
 
 //go:nosplit
+//go:norace
 func rtDarwinChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *darwinFaultSigactionT) {
 	if prev.handler != 0 && prev.handler != 1 {
 		p := unsafe.Pointer(&prev.handler)
@@ -130,6 +132,7 @@ func rtDarwinChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *darwinF
 }
 
 //go:nosplit
+//go:norace
 func rtDarwinFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
 	if sig == darwinSIGBUS {
 		rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevBUS)
@@ -139,6 +142,7 @@ func rtDarwinFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
 }
 
 //go:nosplit
+//go:norace
 func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 	if !rtFaultCurrentGPanicOnFault() || uctx == nil {
 		rtDarwinFallbackFatal(sig, info, uctx)

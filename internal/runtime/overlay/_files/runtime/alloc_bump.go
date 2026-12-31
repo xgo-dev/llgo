@@ -43,9 +43,11 @@ func gcAfterFork() {}
 func gcRegisterMultiMCollectHook() {}
 
 //go:nosplit
+//go:norace
 func gcAfterForkInChild() {}
 
 //go:nosplit
+//go:norace
 func gcAfterCOWForkInChild() {}
 
 //go:nosplit

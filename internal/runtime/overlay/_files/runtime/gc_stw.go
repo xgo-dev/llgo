@@ -151,6 +151,7 @@ func gcAfterFork() {
 // rawVforkSyscall wrapper invokes gcAfterCOWForkInChild separately.
 //
 //go:nosplit
+//go:norace
 func gcAfterForkInChild() {
 	_ = rtAtomicLoadRelaxed32(&gcForkState)
 }
@@ -167,10 +168,15 @@ func gcAfterForkInChild() {
 // only and never acquire those locks.
 //
 //go:nosplit
+//go:norace
 func gcAfterCOWForkInChild() {
-	// Capture current M BEFORE clearing rtSingleMainM so single-main-M parents
-	// still resolve &gMainM and preserve mp.locks >= 1 in the child.
-	mp := rtCurrentM()
+	// Capture current M directly from TLS BEFORE clearing rtSingleMainM so
+	// single-main-M parents still resolve &gMainM and preserve mp.locks >= 1
+	// in the child without invoking rtCurrentMSlow/rtInitMainThread.
+	mp := gTLS.m
+	if mp == nil && rtAtomicLoadRelaxed32(&rtSingleMainM) != 0 {
+		mp = &gMainM
+	}
 	rtAtomicStoreSeq32(&rtMultiM, 0)
 	rtAtomicStoreSeq32(&rtSingleMainM, 0)
 	rtAtomicStoreSeq32(&gcForkState, 0)

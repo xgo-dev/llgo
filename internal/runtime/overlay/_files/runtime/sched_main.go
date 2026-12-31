@@ -18,6 +18,7 @@ var (
 )
 
 //go:nosplit
+//go:norace
 func rtResolveCurrentG(t *tlsState, mp *mState) *g {
 	gp := (*g)(t.curG)
 	if gp == nil && mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.execKind) != gExecStackless {

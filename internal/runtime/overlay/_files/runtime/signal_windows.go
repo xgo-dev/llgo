@@ -54,6 +54,7 @@ var (
 )
 
 //go:nosplit
+//go:norace
 func rtSigAtomicOr32(addr *uint32, bit uint32) {
 	for {
 		old := rtAtomicLoad32(addr)
@@ -106,6 +107,7 @@ func rtSigSetWanted(sig uint32, on bool) {
 }
 
 //go:nosplit
+//go:norace
 func rtSigIsWanted(sig uint32) bool {
 	if sig == 0 || sig >= rtNumSig {
 		return false
@@ -146,6 +148,7 @@ func rtSigSetIgnored(sig uint32, on bool) {
 }
 
 //go:nosplit
+//go:norace
 func rtSigIsIgnored(sig uint32) bool {
 	if sig == 0 || sig >= rtNumSig {
 		return false
@@ -209,6 +212,7 @@ func rtSigClearPending(sig uint32) {
 }
 
 //go:nosplit
+//go:norace
 func rtSigWinWakeIOCP() {
 	iocp := uintptr(rtAtomicLoad64(&winIOCP))
 	if iocp != 0 {
@@ -226,6 +230,7 @@ func rtSigWinWakeIOCP() {
 //
 //go:noinline
 //go:nosplit
+//go:norace
 func rtSigHandler(ctrlType uint32) int32 {
 	var s uint32
 	switch ctrlType {

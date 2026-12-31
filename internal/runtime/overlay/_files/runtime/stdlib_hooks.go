@@ -407,6 +407,7 @@ func syscallAfterFork() { gcAfterFork() }
 
 //go:linkname syscallAfterForkInChild syscall.runtime_AfterForkInChild
 //go:nosplit
+//go:norace
 func syscallAfterForkInChild() { gcAfterForkInChild() }
 
 //go:linkname syscallBeforeExec syscall.runtime_BeforeExec
