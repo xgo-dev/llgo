@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/eventpost"
+	"github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/wificonfig"
 )
 
 const (
@@ -144,7 +145,7 @@ func onWifiEventGlue(eventID int32, data unsafe.Pointer) {
 		go bringUpNetifAfterConnect(seq)
 	case wifiEventSTADisconnected:
 		linkSeq.Add(1)
-		reason := int32(cParseDisconnectedReason(data))
+		reason := int32(parseDisconnectedReason(data))
 		hadIP := staIP.Swap(0) != 0
 		if netifLinkDownHook != nil {
 			go netifLinkDownHook()
@@ -168,13 +169,13 @@ func onWifiEventGlue(eventID int32, data unsafe.Pointer) {
 	case wifiEventAPSTAConnected:
 		var mac [6]uint8
 		var aid uint16
-		cParseAPSTAEvent(data, &mac[0], &aid, nil)
+		parseAPSTAEvent(data, &mac[0], &aid, nil)
 		pushGlueEventFull(evAPStaConnected, 0, 0, mac, aid)
 	case wifiEventAPSTADisconn:
 		var mac [6]uint8
 		var aid uint16
 		var reason int32
-		cParseAPSTAEvent(data, &mac[0], &aid, &reason)
+		parseAPSTAEvent(data, &mac[0], &aid, &reason)
 		pushGlueEventFull(evAPStaDisconnected, reason, 0, mac, aid)
 	}
 }
@@ -268,8 +269,8 @@ func llgo_wifi_stop() int32 {
 
 //export llgo_wifi_set_mode
 func llgo_wifi_set_mode(mode int32) int32 {
-	if mode < 1 || mode > 3 {
-		return espErrInvalidArg
+	if rc := wificonfig.ValidateMode(mode); rc != 0 {
+		return rc
 	}
 	if rc := cSetMode(mode); rc != 0 {
 		return rc
@@ -281,6 +282,9 @@ func llgo_wifi_set_mode(mode int32) int32 {
 
 //export llgo_wifi_set_sta
 func llgo_wifi_set_sta(ssid *uint8, ssidLen int32, pass *uint8, passLen int32) int32 {
+	if rc := wificonfig.ValidateSTA(ssidLen, passLen, ssid == nil, pass == nil); rc != 0 {
+		return rc
+	}
 	if wifiModeLock.Load() == 0 {
 		if rc := cSetMode(1); rc != 0 {
 			return rc
@@ -293,6 +297,9 @@ func llgo_wifi_set_sta(ssid *uint8, ssidLen int32, pass *uint8, passLen int32) i
 //export llgo_wifi_set_ap
 func llgo_wifi_set_ap(ssid *uint8, ssidLen int32, pass *uint8, passLen int32,
 	channel int32, hidden int32, maxSTA int32, authMode int32) int32 {
+	if rc := wificonfig.ValidateAP(ssidLen, passLen, ssid == nil, pass == nil, channel, hidden, maxSTA, authMode); rc != 0 {
+		return rc
+	}
 	if wifiModeLock.Load() == 0 {
 		if rc := cSetMode(2); rc != 0 {
 			return rc
@@ -318,9 +325,10 @@ func llgo_wifi_get_ap_config(ssid *uint8, ssidMax int32, ssidLen *int32,
 
 //export llgo_wifi_scan
 func llgo_wifi_scan(blocking int32) int32 {
-	if wifiStarted.Load() == 0 {
-		return espErrWiFiNotStart
+	if rc := wificonfig.ValidateScan(wifiStarted.Load() != 0); rc != 0 {
+		return rc
 	}
+	blocking = wificonfig.NormalizeScanBlocking(blocking)
 	if t0 := startTimeUs.Load(); t0 != 0 {
 		if elapsed := timeUsNow() - t0; elapsed < 250_000 {
 			time.Sleep(time.Duration(250_000-elapsed) * time.Microsecond)
@@ -333,7 +341,7 @@ func llgo_wifi_scan(blocking int32) int32 {
 
 //export llgo_wifi_scan_fetch
 func llgo_wifi_scan_fetch(out *glueApInfo, max int32, count *int32) int32 {
-	if max <= 0 || out == nil {
+	if wificonfig.ScanFetchEmpty(max, out == nil) {
 		if count != nil {
 			*count = 0
 		}
@@ -345,9 +353,7 @@ func llgo_wifi_scan_fetch(out *glueApInfo, max int32, count *int32) int32 {
 	if rc != 0 {
 		return rc
 	}
-	if n > max {
-		n = max
-	}
+	n = wificonfig.ClampScanCount(n, max)
 	dst := unsafe.Slice(out, n)
 	for i := range n {
 		dst[i] = glueApInfo{
@@ -373,14 +379,8 @@ var psMode atomic.Int32
 
 //export llgo_wifi_set_ps
 func llgo_wifi_set_ps(ps int32) int32 {
-	if ps < 0 || ps > 2 {
-		return espErrInvalidArg
-	}
-	// The driver's esp_wifi_set_ps accepts the call without a station
-	// interface and reports success, so the guard belongs here: a mode
-	// without a station half (NULL or AP) is ESP_ERR_WIFI_MODE.
-	if m := wifiMode.Load(); m != 1 && m != 3 {
-		return espErrWiFiMode
+	if rc := wificonfig.ValidatePowerSave(ps, wifiMode.Load()); rc != 0 {
+		return rc
 	}
 	if rc := cSetPS(ps); rc != 0 {
 		return rc
@@ -394,8 +394,8 @@ func llgo_wifi_get_ps(ps *int32) int32 {
 	if ps == nil {
 		return espErrInvalidArg
 	}
-	if m := wifiMode.Load(); m != 1 && m != 3 {
-		return espErrWiFiMode
+	if rc := wificonfig.ValidateStationInterface(wifiMode.Load()); rc != 0 {
+		return rc
 	}
 	*ps = 0
 	return cGetPS(ps)

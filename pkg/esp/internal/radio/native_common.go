@@ -72,9 +72,6 @@ func cScanFetch(out unsafe.Pointer, maxOut int32, outCount *int32) int32
 //go:linkname cFlushStdout C.espradio_c3_flush_stdout
 func cFlushStdout()
 
-//go:linkname cParseDisconnectedReason C.espradio_c3_parse_disconnected_reason
-func cParseDisconnectedReason(data unsafe.Pointer) uint8
-
 //go:linkname cSetMode C.espradio_set_mode
 func cSetMode(mode int32) int32
 
@@ -91,9 +88,6 @@ func cAPGetSTAList(out unsafe.Pointer, max int32, outCount *int32) int32
 
 //go:linkname cAPDeauthSTA C.espradio_ap_deauth_sta
 func cAPDeauthSTA(mac *uint8) int32
-
-//go:linkname cParseAPSTAEvent C.espradio_parse_ap_sta_event
-func cParseAPSTAEvent(data unsafe.Pointer, macOut *uint8, aidOut *uint16, reasonOut *int32)
 
 //go:linkname cNetifGetAPMAC C.espradio_netif_get_ap_mac
 func cNetifGetAPMAC(mac *uint8) int32
