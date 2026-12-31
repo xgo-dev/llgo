@@ -203,10 +203,12 @@ func (b Builder) itabFunEntry(concrete types.Type, m *types.Selection, ifn, tfn 
 		// supported at all is the cvariadic wrapper validation's verdict.
 		return ifn
 	}
-	if b.Prog.Target().LLVMTarget == "xtensa" && b.Prog.SizeOf(b.Prog.Type(concrete, GoDecl)) == 0 {
-		// On Xtensa a zero-sized receiver is passed as a plain register
-		// pointer (see TypeInfoEsp32), so the method's own ABI already
-		// matches the interface data-word entry. Skip the $dfn adapter.
+	target := b.Prog.Target().LLVMTarget
+	if (target == "xtensa" || strings.HasPrefix(target, "riscv32")) && b.Prog.SizeOf(b.Prog.Type(concrete, GoDecl)) == 0 {
+		// On Xtensa and RV32 a zero-sized receiver is passed as a plain
+		// register pointer (see TypeInfoEsp32/TypeInfoRiscv32), so the
+		// method's own ABI already matches the interface data-word entry.
+		// Skip the $dfn adapter.
 		return tfn
 	}
 	// Boxed concrete values: MakeInterface always allocates the box, so a

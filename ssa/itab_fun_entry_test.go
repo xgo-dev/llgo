@@ -153,3 +153,54 @@ func TestItabFunEntryDataWord(t *testing.T) {
 		t.Fatalf("caller must forward the raw data word:\n%s", fn.impl.String())
 	}
 }
+
+// TestItabFunEntryZeroSizeRiscv32 verifies that RV32 uses the same direct
+// zero-sized receiver ABI as Xtensa: the receiver slot stays in a register, so
+// the static itab can point at the method itself instead of a $dfn adapter.
+func TestItabFunEntryZeroSizeRiscv32(t *testing.T) {
+	prog := NewProgram(&Target{GOOS: "linux", GOARCH: "riscv32", LLVMTarget: "riscv32-esp-elf"})
+	// go/types has no gc/riscv32 entry; use the 32-bit 386 sizes for layout.
+	prog.sizes = types.SizesFor("gc", "386")
+	prog.SetRuntime(func() *types.Package {
+		pkg, err := importer.For("source", nil).Import(PkgRuntime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pkg
+	})
+	pkgTypes := types.NewPackage("example.com/itabentry", "itabentry")
+	methSig := types.NewSignatureType(nil, nil, nil, nil, nil, false)
+	meth := types.NewFunc(0, pkgTypes, "M", methSig)
+	rawIface := types.NewInterfaceType([]*types.Func{meth}, nil)
+	rawIface.Complete()
+	named := types.NewNamed(types.NewTypeName(0, pkgTypes, "B", nil), types.NewStruct(nil, nil), nil)
+	recv := types.NewVar(0, pkgTypes, "", named)
+	named.AddMethod(types.NewFunc(0, pkgTypes, "M", types.NewSignatureType(recv, nil, nil, nil, nil, false)))
+
+	pkg := prog.NewPackageEx("itabentry", "example.com/itabentry", true)
+	fn := pkg.NewFunc("make", types.NewSignatureType(nil, nil, nil, nil, nil, false), GoDecl)
+	b := fn.MakeBody(1)
+	iface := b.MakeInterface(prog.Type(rawIface, GoDecl), prog.Zero(prog.Type(named, GoDecl)))
+	b.Call(b.Imethod(iface, meth))
+	b.Return()
+	b.EndBuild()
+	pkg.MaterializePreserveSyms()
+
+	ir := pkg.String()
+	found := false
+	for _, line := range strings.Split(ir, "\n") {
+		if !strings.HasPrefix(line, `@"_llgo_itab$`) || !strings.Contains(line, `itabentry.B"`) {
+			continue
+		}
+		found = true
+		if !strings.Contains(line, `B.M"`) {
+			t.Fatalf("RV32 zero-size itab must point directly at B.M:\n%s", line)
+		}
+	}
+	if !found {
+		t.Fatalf("missing RV32 static itab for B:\n%s", ir)
+	}
+	if pkg.FuncOf("example.com/itabentry.B.M$dfn") != nil {
+		t.Fatalf("RV32 zero-size receiver must not emit a $dfn adapter:\n%s", ir)
+	}
+}
