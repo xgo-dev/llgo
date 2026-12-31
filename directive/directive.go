@@ -390,6 +390,20 @@ func (fd *FileDirectives) ForNode(n ast.Node) []Directive {
 
 func (fd *FileDirectives) HasCgo() bool { return fd != nil && fd.cgo != nil }
 
+// HasKind reports whether the file contains a directive of the given kind
+// without copying the directives returned by All.
+func (fd *FileDirectives) HasKind(kind Kind) bool {
+	if fd == nil {
+		return false
+	}
+	for i := range fd.all {
+		if fd.all[i].Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
 func (fd *FileDirectives) CgoFlags() *CgoFlags {
 	if fd == nil {
 		return nil
