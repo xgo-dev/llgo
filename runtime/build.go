@@ -124,6 +124,7 @@ var sourcePatchPkgs = map[string]struct{}{
 	"internal/strconv":                     {},
 	"internal/sync":                        {},
 	"iter":                                 {},
+	"math/big":                             {},
 	"math/bits":                            {},
 	"net":                                  {},
 	"net/http":                             {},
