@@ -72,8 +72,9 @@ void lp_free(void *ptr);
 /* dns_table is static .bss: 4 entries x 276 bytes. Two entries with a
  * 128-byte name limit cover a device that resolves a handful of hosts and
  * shrink the table to 296 bytes (the SRAM-starved esp32c3flash image's GC
- * heap window gets the 808 bytes). Longer names still resolve, they are
- * just not cached. */
+ * heap window gets the 808 bytes). lwIP rejects names >= 128 bytes with
+ * ERR_ARG (dns.c dns_gethostbyname), so HTTP hosts must stay below the
+ * limit; this shared header applies the tradeoff to every lwIP target. */
 #define DNS_TABLE_SIZE                  2
 #define DNS_MAX_NAME_LENGTH             128
 

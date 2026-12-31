@@ -186,8 +186,9 @@ void __wrap_exit(int code) {
 
 /* __assert_func is provided by newlib. */
 
-/* newlib stdio (clite opens stdin and stdout as unbuffered streams) still
- * allocates its FILE structs through _sbrk, so keep a small dedicated pool.
+/* newlib stdio (clite opens stdin and stdout streams, with stdout explicitly
+ * unbuffered) still allocates its FILE structs through _sbrk, so keep a small
+ * dedicated pool.
  * The C3 flash profile is the SRAM-starved one: each FILE struct is ~100
  * bytes, and 512 bytes hold the two console handles plus the other few
  * streams the image opens; the rest of the SRAM goes to the GC heap window.

@@ -4,11 +4,11 @@
 // example.com HTTP client gates; the heap lines show how each gate fits in
 // the current C3 SRAM budget.
 //
-// Build (flash profile). The 6 KiB goroutine stack is what fits eleven
-// stacks (one 16 KiB main slot + ten singles) into the 80 KiB C3 fiber
-// arena; see artifacts/c3-memory.md.
+// Build (flash profile). The 6 KiB goroutine stack is what fits twelve
+// stacks (one 12 KiB main slot + eleven 6 KiB singles) into the 80 KiB C3
+// fiber arena; -tags wifiarena48k shrinks the WiFi blob arena to 48 KiB.
 //
-//	llgo build -target esp32c3-flash -goroutine-stack-size 6144 -obin -o app.bin .
+//	llgo build -target esp32c3-flash -goroutine-stack-size 6144 -tags wifiarena48k -obin -o app.bin .
 //
 // Copy creds_local.go.example to creds_local.go (gitignored) to set the AP
 // credentials.

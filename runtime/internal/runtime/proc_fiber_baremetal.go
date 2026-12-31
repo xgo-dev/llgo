@@ -72,7 +72,7 @@ const (
 // main.main, including deep C codec calls (opus takes ~13 KiB of frame plus
 // alloca scratch), so the default is 4x. A target whose SRAM budget cannot
 // afford the extra stack lowers it before RunMain (see
-// z_fiberstack_esp32c3flash.go); the defaultBaremetalMainStack floor still
+// z_fiberstack_esp32c3flash.go); the baremetalMainStackMin floor still
 // applies.
 var baremetalMainStackFactor uintptr = 4
 
