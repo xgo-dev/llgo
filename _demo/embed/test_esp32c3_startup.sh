@@ -263,7 +263,13 @@ else
             FOUND_SEG=1
             break
         fi
-    done < <(echo "$BIN_INFO" | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^0x/ && $3 ~ /^0x/ {print $1, $2, $3}')
+    done < <(echo "$BIN_INFO" | awk '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^0x/ && $3 ~ /^0x/ { print $1, $2, $3; next }
+        $1 == "Segment" && $2 ~ /^[0-9]+:$/ && $3 == "len" && $4 ~ /^0x/ && $5 == "load" && $6 ~ /^0x/ {
+            sub(/:$/, "", $2)
+            print $2, $4, $6
+        }
+    ')
 
     if [ $FOUND_SEG -eq 0 ]; then
         echo "✗ FAIL: .init_array payload is NOT within any BIN segment"

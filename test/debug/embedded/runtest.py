@@ -42,9 +42,9 @@ def main():
     # Exercise the target's production server template, including on Windows
     # where the isolated QEMU installation is selected by QEMU_SYSTEM_ARM.
     os.environ["PATH"] += os.pathsep + str(Path(qemu).parent)
-    objcopy = tool("llvm-objcopy", os.getenv("LLVM_OBJCOPY"), "llvm-objcopy", "llvm-objcopy-22")
-    dwarfutil = tool("llvm-dwarfutil", os.getenv("LLVM_DWARFUTIL"), "llvm-dwarfutil", "llvm-dwarfutil-22")
-    dwarfdump = tool("llvm-dwarfdump", os.getenv("LLVM_DWARFDUMP"), "llvm-dwarfdump", "llvm-dwarfdump-22")
+    objcopy = tool("llvm-objcopy", os.getenv("LLVM_OBJCOPY"), "llvm-objcopy", "llvm-objcopy-23", "llvm-objcopy-22")
+    dwarfutil = tool("llvm-dwarfutil", os.getenv("LLVM_DWARFUTIL"), "llvm-dwarfutil", "llvm-dwarfutil-23", "llvm-dwarfutil-22")
+    dwarfdump = tool("llvm-dwarfdump", os.getenv("LLVM_DWARFDUMP"), "llvm-dwarfdump", "llvm-dwarfdump-23", "llvm-dwarfdump-22")
     backends = ("gdb", "lldb") if args.backend == "all" else (args.backend,)
     with tempfile.TemporaryDirectory(prefix="llgo-embedded-debug-") as directory:
         tmp = Path(directory)
