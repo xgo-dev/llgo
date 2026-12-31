@@ -20,7 +20,7 @@ const (
 	cframeLargeHdrSize uintptr = 48         // 32B cframeLargeNode prefix + 16B cframeHeader (16B aligned)
 	cframeSlabSize     uintptr = 16384
 	cframeSlabShift    uintptr = 14
-	cframeSlabCacheLen         = 512 // O(1) direct-mapped slab cache covering 8 MiB of cframe slabs
+	cframeSlabCacheLen         = 128 // O(1) direct-mapped slab cache covering 2 MiB of cframe slabs
 	cframeSlabHdrSize  uintptr = 32
 	cframeMinPayload   uintptr = 32
 	cframeMaxPayload   uintptr = 4096

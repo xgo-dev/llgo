@@ -4,12 +4,9 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go thread-safe parked semaphores (64-bucket striped locks padded to 128B
-// cache lines, atomic nwait fast path, inline waiter/leaf frames) and notifyList
-// (sync.Cond). Timer heaps and public timer APIs live in timer_heap.go and
-// timer_api.go.
-
-const syncTableBuckets = 64
+// Pure-Go thread-safe parked semaphores (bucket-striped locks, atomic nwait
+// fast path, inline waiter/leaf frames) and notifyList (sync.Cond). Timer heaps
+// and public timer APIs live in timer_heap.go and timer_api.go.
 
 type semaWaiter struct {
 	addr     *uint32
