@@ -395,7 +395,7 @@ static void test_lifecycle_and_commands(void)
     enable_ok();
     deinit_rc = 0x106;
     assert(llgo_hfpclient_disable() == 0x106);
-    assert(s_hfp_deiniting == 0);
+    assert(s_hfp_deiniting == 0 && s_hfp_on == 1);
 
     enable_ok();
     uint8_t addr[6] = {1, 2, 3, 4, 5, 6};
@@ -629,8 +629,12 @@ static void test_audio_path(void)
     s_audio_on = 1;
     s_audio_active = 1;
     delay_calls = 0;
+    s_rx_head = 5;
+    s_rx_tail = 0;
     llgo_hfpclient_audio_stop();
     assert(delay_calls == 100 && s_audio_on == 0 && s_audio_active == 1);
+    /* The wait timed out: the rings must be left untouched. */
+    assert(s_rx_head == 5 && s_rx_tail == 0);
     s_audio_active = 0;
 
     /* Disable tears down the audio path as well. */

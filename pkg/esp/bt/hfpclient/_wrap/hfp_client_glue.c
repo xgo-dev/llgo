@@ -192,11 +192,14 @@ static void hfp_audio_stop(void)
     __atomic_add_fetch(&s_audio_gen, 1u, __ATOMIC_ACQ_REL);
     for (int i = 0; i < 100; i++) {
         if (__atomic_load_n(&s_audio_active, __ATOMIC_ACQUIRE) == 0) {
-            break;
+            hfp_audio_clear();
+            return;
         }
         vTaskDelay(1);
     }
-    hfp_audio_clear();
+    /* A callback is still active after the wait: leave the ring indices
+     * alone so it cannot race the reset. The next audio_start clears them
+     * once the callbacks have drained. */
 }
 
 static void hfp_set_text(const char *s)
@@ -396,7 +399,11 @@ int32_t llgo_hfpclient_disable(void)
     s_hfp_deiniting = 1;
     esp_err_t err = esp_hf_client_deinit();
     if (err != ESP_OK) {
+        /* The profile is still initialized: restore the flag so commands
+         * keep working and a later enable() does not re-init a live
+         * profile. */
         s_hfp_deiniting = 0;
+        s_hfp_on = 1;
     }
     return err;
 }
