@@ -277,6 +277,12 @@ func osFcntl(fd, cmd, arg int32) (int32, int32) { _, _, _ = fd, cmd, arg; return
 
 func osPageSize() int { return 4096 }
 
+// osWasmArgs and osWasmEnvs are the freestanding hooks' args/env providers
+// (freestanding_stdlib_hooks.go links them into os.runtime_args and
+// syscall.runtime_envs). A bare-metal image has neither.
+func osWasmArgs() []string { return nil }
+func osWasmEnvs() []string { return nil }
+
 //go:nosplit
 func osNumCPU() int { return 1 }
 

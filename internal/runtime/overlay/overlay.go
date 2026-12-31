@@ -64,6 +64,37 @@ var platformOverlays = []platformOverlay{
 		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
 	},
 	{
+		// GOOS=none has no syscall port; syscall_baremetal.go supplies the
+		// types, errno table and process/file stubs os and time need.
+		ImportPath: "syscall",
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
+		// path_unix.go is gated on the unix GOOS tag, so GOOS=none leaves
+		// Separator/IsPathSeparator/IsAbs/volumeNameLen undefined.
+		ImportPath: "internal/filepathlite",
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
+		// time's zoneinfo file hooks (initLocal, platformZoneSources,
+		// open/read/closefd) are gated on the unix GOOS tag.
+		ImportPath: "time",
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
+		// internal/poll's FD type lives in platform files that GOOS=none has
+		// none of; a minimal FD keeps the package compiling for os.
+		ImportPath: "internal/poll",
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
+		// os's platform layer (file_posix.go, file_unix.go, stat_unix.go,
+		// exec_posix.go, root_unix.go, ...) is tagged unix; GOOS=none needs
+		// its own implementation.
+		ImportPath: "os",
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
 		ImportPath: "internal/goarch",
 		Applies:    needsBareMetalGoarch,
 	},
@@ -112,6 +143,26 @@ var platformOverlays = []platformOverlay{
 		Applies:    needsBareMetalGoarch,
 	},
 	{
+		// native_endian_little.go/native_endian_big.go gate NativeEndian on an
+		// enumerated GOARCH list with no riscv32/xtensa entry.
+		ImportPath: "encoding/binary",
+		Applies:    needsBareMetalGoarch,
+	},
+	{
+		// crypto/internal/sysrand's read is implemented per GOOS (getrandom,
+		// arc4random, ...); GOOS=none has none.
+		ImportPath: "crypto/internal/sysrand",
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
+		// arith_decl.go declares the vector arithmetic helpers without bodies
+		// (arith_$GOARCH.s); riscv32 and xtensa have no assembly file, so the
+		// overlay routes them to the pure-Go *_g implementations in arith.go.
+		ImportPath: "math/big",
+		Delete:     []string{"arith_decl.go"},
+		Applies:    needsBareMetalGoarch,
+	},
+	{
 		// Go 1.27's internal/strconv decimal helpers use uint64 division and
 		// generic slice growth; the overlay keeps the same output bytes while
 		// routing 32-bit values through uint32 hardware division and direct
@@ -146,7 +197,7 @@ func platformOverlayFor(pkgPath string) (platformOverlay, bool) {
 	return platformOverlay{}, false
 }
 
-//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go _files/internal/runtime/maps/*.go _files/internal/strconv/*.go
+//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go _files/internal/runtime/maps/*.go _files/internal/strconv/*.go _files/syscall/*.go _files/internal/filepathlite/*.go _files/time/*.go _files/internal/poll/*.go _files/os/*.go _files/encoding/binary/*.go _files/crypto/internal/sysrand/*.go _files/math/big/*.go
 var embeddedFS embed.FS
 
 // IsOverlaid reports whether pkgPath is one of the three overlaid stdlib packages.

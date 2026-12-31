@@ -1,11 +1,11 @@
-//go:build llgo && freestanding && wasm
+//go:build llgo && freestanding && !darwin && !linux && !windows
 
 package runtime
 
 import "unsafe"
 
-// Zero-dependency stdlib and reflect linkname hooks for WebAssembly
-// freestanding targets (wasip1/wasm and js/wasm), enabling unmodified GOROOT
+// Zero-dependency stdlib and reflect linkname hooks for freestanding targets
+// (wasip1/wasm, js/wasm and bare-metal embedded), enabling unmodified GOROOT
 // reflect, fmt, io, sort, encoding/json, errors, bytes, sync, time, and os
 // without introducing external package imports into freestanding runtime.
 
@@ -85,19 +85,6 @@ func wasmInternalSyncFatal(s string) { gopanic(plainError(s)) }
 //go:linkname wasmInternalSyncThrow internal/sync.throw
 func wasmInternalSyncThrow(s string) { gopanic(plainError(s)) }
 
-//go:linkname wasmInternalSyncSemacquireMutex internal/sync.runtime_SemacquireMutex
-//go:nosplit
-func wasmInternalSyncSemacquireMutex(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
-//go:linkname wasmInternalSyncSemrelease internal/sync.runtime_Semrelease
-func wasmInternalSyncSemrelease(s *uint32, handoff bool, skipframes int) {
-	_ = skipframes
-	rtSemaRelease(s, handoff)
-}
-
 //go:linkname wasmInternalSyncCanSpin internal/sync.runtime_canSpin
 //go:nosplit
 func wasmInternalSyncCanSpin(i int) bool { _ = i; return false }
@@ -115,44 +102,6 @@ func wasmSyncFatal(s string) { gopanic(plainError(s)) }
 //go:linkname wasmSyncThrow sync.throw
 func wasmSyncThrow(s string) { gopanic(plainError(s)) }
 
-//go:linkname wasmSyncSemacquire sync.runtime_Semacquire
-//go:nosplit
-func wasmSyncSemacquire(s *uint32) { rtSemaAcquire(s, false) }
-
-//go:linkname wasmSyncSemacquireMutex sync.runtime_SemacquireMutex
-//go:nosplit
-func wasmSyncSemacquireMutex(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
-//go:linkname wasmSyncSemacquireWaitGroup sync.runtime_SemacquireWaitGroup
-//go:nosplit
-func wasmSyncSemacquireWaitGroup(s *uint32, synctestDurable bool) {
-	_ = synctestDurable
-	rtSemaAcquire(s, false)
-}
-
-//go:linkname wasmSyncSemacquireRWMutex sync.runtime_SemacquireRWMutex
-//go:nosplit
-func wasmSyncSemacquireRWMutex(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
-//go:linkname wasmSyncSemacquireRWMutexR sync.runtime_SemacquireRWMutexR
-//go:nosplit
-func wasmSyncSemacquireRWMutexR(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
-//go:linkname wasmSyncSemrelease sync.runtime_Semrelease
-func wasmSyncSemrelease(s *uint32, handoff bool, skipframes int) {
-	_ = skipframes
-	rtSemaRelease(s, handoff)
-}
-
 //go:linkname wasmSyncCanSpin sync.runtime_canSpin
 //go:nosplit
 func wasmSyncCanSpin(i int) bool { _ = i; return false }
@@ -163,27 +112,6 @@ func wasmSyncDoSpin() {}
 
 //go:linkname wasmSyncNanotime sync.runtime_nanotime
 func wasmSyncNanotime() int64 { return osNanotime() }
-
-//go:linkname wasmSyncNotifyListAdd sync.runtime_notifyListAdd
-func wasmSyncNotifyListAdd(l unsafe.Pointer) uint32 { return rtNotifyAdd(l) }
-
-//go:linkname wasmSyncNotifyListWait sync.runtime_notifyListWait
-//go:nosplit
-func wasmSyncNotifyListWait(l unsafe.Pointer, t uint32) { rtNotifyWait(l, t) }
-
-//go:linkname wasmSyncNotifyListNotifyAll sync.runtime_notifyListNotifyAll
-func wasmSyncNotifyListNotifyAll(l unsafe.Pointer) { rtNotifyAll(l) }
-
-//go:linkname wasmSyncNotifyListNotifyOne sync.runtime_notifyListNotifyOne
-func wasmSyncNotifyListNotifyOne(l unsafe.Pointer) { rtNotifyOne(l) }
-
-//go:linkname wasmSyncProcPin sync.runtime_procPin
-//go:nosplit
-func wasmSyncProcPin() int { return rtSyncProcPin() }
-
-//go:linkname wasmSyncProcUnpin sync.runtime_procUnpin
-//go:nosplit
-func wasmSyncProcUnpin() { rtSyncProcUnpin() }
 
 // --- time, os, syscall, internal/poll, internal/godebug ---
 
@@ -203,33 +131,6 @@ func wasmTimeRuntimeNow() (sec int64, nsec int32, mono int64) {
 //go:linkname wasmTimeIsBubbled time.runtimeIsBubbled
 func wasmTimeIsBubbled() bool { return false }
 
-//go:linkname wasmTimeSleep time.Sleep
-//go:nosplit
-func wasmTimeSleep(ns int64) { rtSleepNs(ns) }
-
-//go:linkname wasmTimeNewTimer time.newTimer
-//go:nosplit
-func wasmTimeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
-	return rtTimerNewWithChan(when, period, f, arg, 0, cp)
-}
-
-//go:linkname wasmTimeStopTimer time.stopTimer
-//go:nosplit
-func wasmTimeStopTimer(p unsafe.Pointer) bool { return rtTimerStop(p) }
-
-//go:linkname wasmTimeResetTimer time.resetTimer
-//go:nosplit
-func wasmTimeResetTimer(p unsafe.Pointer, when, period int64) bool {
-	return rtTimerReset(p, when, period)
-}
-
-//go:linkname wasmPollSemacquire internal/poll.runtime_Semacquire
-//go:nosplit
-func wasmPollSemacquire(sema *uint32) { rtSemaAcquire(sema, false) }
-
-//go:linkname wasmPollSemrelease internal/poll.runtime_Semrelease
-func wasmPollSemrelease(sema *uint32) { rtSemaRelease(sema, false) }
-
 //go:linkname wasmPollServerInit internal/poll.runtime_pollServerInit
 func wasmPollServerInit() {}
 
@@ -241,10 +142,6 @@ func wasmPollClose(ctx uintptr) { _ = ctx }
 
 //go:linkname wasmPollReset internal/poll.runtime_pollReset
 func wasmPollReset(ctx uintptr, mode int) int { _, _ = ctx, mode; return 0 }
-
-//go:linkname wasmPollWait internal/poll.runtime_pollWait
-//go:nosplit
-func wasmPollWait(ctx uintptr, mode int) int { return rtPollWait(ctx, mode) }
 
 //go:linkname wasmPollWaitCanceled internal/poll.runtime_pollWaitCanceled
 func wasmPollWaitCanceled(ctx uintptr, mode int) { _, _ = ctx, mode }
@@ -272,6 +169,11 @@ func wasmOSIgnoreSIGSYS() {}
 
 //go:linkname wasmOSRestoreSIGSYS os.restoreSIGSYS
 func wasmOSRestoreSIGSYS() {}
+
+//go:linkname wasmOSWriteConsole os.writeConsole
+func wasmOSWriteConsole(fd uintptr, p unsafe.Pointer, n int32) int32 {
+	return osWriteFD(fd, p, n)
+}
 
 //go:linkname wasmSyscallEnvs syscall.runtime_envs
 func wasmSyscallEnvs() []string { return osWasmEnvs() }
@@ -304,6 +206,46 @@ func wasmGodebugSetNewInc(fn func(string) func()) { _ = fn }
 
 //go:linkname wasmGodebugRegisterMetric internal/godebug.registerMetric
 func wasmGodebugRegisterMetric(name string, read func() uint64) { _, _ = name, read }
+
+// --- crypto/fips140, crypto/rand, crypto/subtle ---
+
+var (
+	wasmFipsBypassed  bool
+	wasmFipsIndicator uint8
+)
+
+//go:linkname wasmFipsIsBypassed crypto/fips140.isBypassed
+func wasmFipsIsBypassed() bool { return wasmFipsBypassed }
+
+//go:linkname wasmFipsSetBypass crypto/fips140.setBypass
+func wasmFipsSetBypass() { wasmFipsBypassed = true }
+
+//go:linkname wasmFipsUnsetBypass crypto/fips140.unsetBypass
+func wasmFipsUnsetBypass() { wasmFipsBypassed = false }
+
+//go:linkname wasmFipsInternalFatal crypto/internal/fips140.fatal
+func wasmFipsInternalFatal(s string) { gopanic(plainError(s)) }
+
+//go:linkname wasmFipsGetIndicator crypto/internal/fips140.getIndicator
+func wasmFipsGetIndicator() uint8 { return wasmFipsIndicator }
+
+//go:linkname wasmFipsSetIndicator crypto/internal/fips140.setIndicator
+func wasmFipsSetIndicator(v uint8) { wasmFipsIndicator = v }
+
+//go:linkname wasmFipsMonoTime crypto/internal/fips140deps/time.monoTime
+func wasmFipsMonoTime() int64 { return osNanotime() }
+
+//go:linkname wasmSysrandFatal crypto/internal/sysrand.fatal
+func wasmSysrandFatal(s string) { gopanic(plainError(s)) }
+
+//go:linkname wasmRandFatal crypto/rand.fatal
+func wasmRandFatal(s string) { gopanic(plainError(s)) }
+
+//go:linkname wasmSubtleSetDITEnabled crypto/subtle.setDITEnabled
+func wasmSubtleSetDITEnabled() bool { return false }
+
+//go:linkname wasmSubtleSetDITDisabled crypto/subtle.setDITDisabled
+func wasmSubtleSetDITDisabled() {}
 
 // --- internal/reflectlite, reflect, maps, internal/runtime/maps ---
 
@@ -379,9 +321,6 @@ func wasmIfaceE2I(t *rtABIType, src any, dst unsafe.Pointer) {
 
 //go:linkname wasmReflectliteChanlen internal/reflectlite.chanlen
 func wasmReflectliteChanlen(p unsafe.Pointer) int { return chanlen(p) }
-
-//go:linkname wasmReflectliteMaplen internal/reflectlite.maplen
-func wasmReflectliteMaplen(m unsafe.Pointer) int { return maplen(m) }
 
 //go:linkname wasmReflectliteUnsafeNew internal/reflectlite.unsafe_New
 func wasmReflectliteUnsafeNew(t *rtABIType) unsafe.Pointer { return wasmNewobject(t) }
@@ -530,13 +469,31 @@ func wasmReflectChansend0(ch, val unsafe.Pointer, nb bool) bool {
 	return chansend(ch, val, !nb)
 }
 
+// wasmSelectCase mirrors the compiler's 4-word select case layout
+// (dir, typ, ch, val). rtSelectCase lives in select.go, which is not
+// compiled in sched_none builds.
+type wasmSelectCase struct {
+	dir int // 1=Send, 2=Recv, 0 or 3=Default
+	typ unsafe.Pointer
+	ch  unsafe.Pointer
+	val unsafe.Pointer
+}
+
 //go:linkname wasmReflectRselect reflect.rselect
-func wasmReflectRselect(cases []rtSelectCase) (int, bool) {
+func wasmReflectRselect(cases []wasmSelectCase) (int, bool) {
 	if len(cases) == 0 {
 		return selectgo(nil, 0)
 	}
 	return selectgo(unsafe.Pointer(&cases[0]), len(cases))
 }
+
+// Map linkname hooks for the standalone pure-Go map implementation of
+// freestanding targets. Bare-metal builds use the SwissMap bridge in
+// map_swiss.go instead, where reflect's own map helpers and the runtime's
+// map entrypoints share one map representation.
+
+//go:linkname wasmReflectliteMaplen internal/reflectlite.maplen
+func wasmReflectliteMaplen(m unsafe.Pointer) int { return maplen(m) }
 
 //go:linkname wasmReflectMakemap reflect.makemap
 func wasmReflectMakemap(t unsafe.Pointer, cap int) unsafe.Pointer {
@@ -604,12 +561,6 @@ func wasmReflectMapiterinit(t, m, it unsafe.Pointer) { mapiterinit(t, m, it) }
 
 //go:linkname wasmReflectMapiternext reflect.mapiternext
 func wasmReflectMapiternext(it unsafe.Pointer) { mapiternext(it) }
-
-//go:linkname wasmReflectMapIterStart reflect.mapIterStart
-func wasmReflectMapIterStart(t, m, it unsafe.Pointer) { mapiterinit(t, m, it) }
-
-//go:linkname wasmReflectMapIterNext reflect.mapIterNext
-func wasmReflectMapIterNext(it unsafe.Pointer) { mapiternext(it) }
 
 //go:linkname wasmReflectMapiterkey reflect.mapiterkey
 func wasmReflectMapiterkey(it unsafe.Pointer) unsafe.Pointer {
