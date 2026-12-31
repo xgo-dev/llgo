@@ -418,3 +418,12 @@ func PromProbe(en bool) {
 // blob abandons without freeing.
 func ScratchMark() uint32 { return bluedroidPoolMark() }
 func SramHistReset()      { bluedroidSramHistReset() }
+
+//go:linkname sramProbe C.llgo_sram_probe
+func sramProbe(size, rounds uint32) uint32
+
+// SramProbe drives the SRAM pool recycler directly: rounds of a
+// malloc_internal(size)+free round trip, the shape the blob's TX ebs take
+// (size 1694 asks the pool for 2462 bytes with the 0x300 pad). Returns the
+// failed allocation count; 0 means every round came back out of the pool.
+func SramProbe(size, rounds uint32) uint32 { return sramProbe(size, rounds) }

@@ -659,6 +659,10 @@ uint32_t llgo_sram_pool_mark(void) {
 void llgo_sram_pool_reset(uint32_t off) {
     if (off <= s_wifi_sram_off) {
         s_wifi_sram_off = off;
+        /* Drop the recycler's parked blocks and ring notes in the discarded
+         * tail: the bump allocator will hand those bytes out again, and a
+         * bucket still holding them would alias the new owner. */
+        osal_rec_drop_from((uint32_t)(uintptr_t)&s_wifi_sram[off]);
     }
 }
 
@@ -727,7 +731,13 @@ static void *osal_sram_malloc(size_t req) {
                     (s_bigfull), __builtin_return_address(0));
         }
     }
-    if (req <= 2048u) {
+    /* Let the recycler's bucket table decide which classes it can serve
+     * (up to OSAL_REC_MAX_SIZE). A fixed req <= 2048 gate parked the 2496
+     * class forever: the blob's malloc_internal TX eb (1694 + the 0x300
+     * pad = 2462) recycled into bucket 2496 on free, never taken back on
+     * alloc, so every such frame bumped a fresh block until the 60 KiB
+     * pool ran out and the session died on EXHAUSTED. */
+    {
         void *hit = osal_rec_take((uint32_t)req);
         if (hit != 0) {
             llgo_osal_rec_hits++;
@@ -1409,6 +1419,23 @@ void *llgo_osal_wifi_zalloc(size_t size) {
     if (p == 0) llgo_osal_alloc_fail++;
     probe_size_ra(size, __builtin_return_address(0));
     return p;
+}
+
+/* Diagnostic probe for the SRAM pool recycler: `rounds` rounds of a
+ * malloc_internal(size) + free pair, the shape the WiFi blob's TX ebs take
+ * (size 1694 asks the pool for 2462 bytes with the 0x300 pad). Returns the
+ * failed allocation count: 0 means every round came back out of the pool. */
+uint32_t llgo_sram_probe(uint32_t size, uint32_t rounds) {
+    uint32_t fails = 0;
+    for (uint32_t i = 0; i < rounds; i++) {
+        void *p = llgo_osal_malloc_internal((size_t)size);
+        if (p == NULL) {
+            fails++;
+            continue;
+        }
+        llgo_osal_free(p);
+    }
+    return fails;
 }
 
 /* _get_free_heap_size: non-GC arena free bytes (blob uses it for flow control). */

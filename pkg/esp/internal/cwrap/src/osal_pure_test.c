@@ -295,6 +295,37 @@ static int test_rec(void) {
 
     /* ring wrap-around */
     for (uint32_t i = 0; i < OSAL_REC_RING_N + 8; i++) osal_rec_note(0x8000 + i, 256);
+
+    /* classes above the old 2048 take gate: a 2462-byte request (the
+     * blob's malloc_internal TX eb: 1694 + the 0x300 pad) rounds to the
+     * 2496 class and must recycle like the smaller ones */
+    osal_rec_note(0x9000, 2462);
+    CHECK(osal_rec_free(0x9000) == 1);
+    CHECK(s_rec_buckets[39].top == 1);
+    CHECK((uintptr_t)osal_rec_take(2462) == 0x9000);
+    CHECK(osal_rec_take(2462) == 0);
+    /* the top class still recycles; past the table it is rejected */
+    CHECK(OSAL_REC_MAX_SIZE == 4032);
+    osal_rec_note(0x9100, OSAL_REC_MAX_SIZE);
+    CHECK(osal_rec_free(0x9100) == 1);
+    CHECK((uintptr_t)osal_rec_take(OSAL_REC_MAX_SIZE) == 0x9100);
+    osal_rec_note(0x9200, OSAL_REC_MAX_SIZE + 64);
+    CHECK(osal_rec_free(0x9200) == 0);
+
+    /* drop_from: blocks at or above the new watermark lose their recycler
+     * state, blocks below it keep it */
+    osal_rec_note(0xa000, 128);
+    osal_rec_note(0xb000, 128);
+    CHECK(osal_rec_free(0xa000) == 1);
+    CHECK(osal_rec_free(0xb000) == 1);
+    osal_rec_drop_from(0xb000);
+    /* the 128 class already holds 0x3000 from the double-free test below it */
+    CHECK((uintptr_t)osal_rec_take(128) == 0xa000);
+    CHECK((uintptr_t)osal_rec_take(128) == 0x3000);
+    CHECK(osal_rec_take(128) == 0);
+    for (int k = 0; k < OSAL_REC_RING_N; k++) {
+        CHECK(!(s_rec_ring[k].ptr == 0xb000 && s_rec_ring[k].size != 0));
+    }
     return 0;
 }
 

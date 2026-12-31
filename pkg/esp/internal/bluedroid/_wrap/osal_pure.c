@@ -656,6 +656,9 @@ static uint32_t s_rec_ring_i;
  * that falls in it; the allocation itself is rounded to the same class,
  * so a reused block is never smaller than the request. */
 #define OSAL_REC_GRAN 64u
+/* Largest request the recycler can park or serve: the bucket table tops
+ * out at bucket OSAL_REC_BUCKET_N - 1 = 4032 bytes. */
+#define OSAL_REC_MAX_SIZE ((OSAL_REC_BUCKET_N - 1u) * OSAL_REC_GRAN)
 /* Bookkeeping only (the parked blocks stay in SRAM), so the table lives in
  * PSRAM: 16 size buckets filled up after connect and every later size (the
  * 242-byte TX ebs) then fell back to leaking in the bump pool. */
@@ -711,6 +714,28 @@ static int osal_rec_free(uint32_t ptr) {
         }
     }
     return 0;
+}
+
+/* Drop recycler bookkeeping for blocks at or above `lo`, the new bump
+ * watermark after a pool reset: the bump allocator is about to re-issue
+ * those bytes, so a bucket or ring entry still holding them would alias a
+ * live allocation. */
+void osal_rec_drop_from(uint32_t lo) {
+    for (uint32_t k = 0; k < OSAL_REC_RING_N; k++) {
+        if (s_rec_ring[k].ptr >= lo) {
+            s_rec_ring[k].size = 0;
+        }
+    }
+    for (int b = 0; b < OSAL_REC_BUCKET_N; b++) {
+        int n = 0;
+        for (int j = 0; j < s_rec_buckets[b].top; j++) {
+            uint32_t p = s_rec_buckets[b].blocks[j];
+            if (p < lo) {
+                s_rec_buckets[b].blocks[n++] = p;
+            }
+        }
+        s_rec_buckets[b].top = n;
+    }
 }
 
 /* malloc-side: same exact size only, pop one block. */
