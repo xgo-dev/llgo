@@ -300,6 +300,9 @@ func applyGoFuncPolicyAttrs(spec *lir.FuncSpec, pkgPath string, fn goir.Func) {
 			spec.Attr |= lir.AttrNoTailCalls
 		}
 	}
+	if fn.IsDefined() && rtcontract.HasAttr(fn.Sym(), rtcontract.AttrNeedsUnwindTable) {
+		spec.Attr |= lir.AttrNoTailCalls
+	}
 	if fn.IsNoRace() {
 		spec.Attr |= lir.AttrNoRace
 	}

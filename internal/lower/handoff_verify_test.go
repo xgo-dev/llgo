@@ -323,3 +323,59 @@ func osSleepNs(ns int64) {
 		}
 	})
 }
+
+func TestRuntimeUnwindTableEntrypointsDisableTailCalls(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `package runtime
+
+//go:noinline
+func ehRaisePanicVal(x int) int { return x + 1 }
+
+//go:noinline
+func gopanic(x int) { _ = ehRaisePanicVal(x) }
+
+//go:noinline
+func Goexit() { _ = ehRaisePanicVal(0) }
+
+//go:noinline
+func Callers(skip int) int { return ehRaisePanicVal(skip) }
+
+//go:noinline
+func Caller(skip int) int { return ehRaisePanicVal(skip) }
+
+//go:noinline
+func Stack(all bool) int {
+	if all {
+		return ehRaisePanicVal(1)
+	}
+	return 0
+}
+`
+	pkg := buildGoIRFromSource(t, "runtime", src, spec, directive.ScopeRuntime)
+	cgu, err := lower.Run(pkg, nil, lower.Options{
+		Target: spec,
+		GCCaps: gc.ProfilePrecise.Caps(),
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	for _, sym := range []string{
+		"runtime.gopanic",
+		"runtime.Goexit",
+		"runtime.ehRaisePanicVal",
+		"runtime.Callers",
+		"runtime.Caller",
+		"runtime.Stack",
+	} {
+		fn := cgu.Func(sym)
+		if fn == nil || fn.NumBlocks() == 0 {
+			t.Fatalf("missing defined function %s", sym)
+		}
+		if !fn.Spec.HasAttr(lir.AttrNoTailCalls) {
+			t.Errorf("%s missing lir.AttrNoTailCalls (attrs=%#x)", sym, fn.Spec.Attr)
+		}
+	}
+}

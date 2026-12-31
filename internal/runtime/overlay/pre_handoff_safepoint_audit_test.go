@@ -158,7 +158,26 @@ func TestRuntimePreHandoffSafepointAudit(t *testing.T) {
 				}
 			}
 
-			// 5. On Wasm, also confirm reflectcall itself makes zero direct calls to
+			// 5. Verify AttrNeedsUnwindTable runtime stack-walk / panic boundary
+			//    entrypoints always disable tail calls so LLVM never erases frames
+			//    like runtime.gopanic from runtime.Callers / runtime.Caller.
+			for _, sym := range []string{
+				"runtime.gopanic",
+				"runtime.Goexit",
+				"runtime.ehRaisePanicVal",
+				"runtime.ehRaiseGoexit",
+				"runtime.ehBacktrace",
+				"runtime.ehBacktraceWithFP",
+				"runtime.Callers",
+				"runtime.Caller",
+				"runtime.Stack",
+			} {
+				if fn := cgu.Func(sym); fn != nil && fn.NumBlocks() > 0 && !fn.Spec.HasAttr(lir.AttrNoTailCalls) {
+					t.Errorf("%s/%s: %s missing lir.AttrNoTailCalls", tc.goos, tc.goarch, sym)
+				}
+			}
+
+			// 6. On Wasm, also confirm reflectcall itself makes zero direct calls to
 			//    GC-triggering allocators (cold signature lookup stays in helpers).
 			if tc.isWasm {
 				if rc := cgu.Func("runtime.reflectcall"); rc != nil {
