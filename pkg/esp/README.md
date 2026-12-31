@@ -21,7 +21,7 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 | `pkg/esp/sntp` | ESP32-C3, ESP32-S3, ESP32-S31 | `pkg/esp/net` UDP | Minimal SNTPv4 client (port 123); `Sync` anchors `pkg/esp/wallclock` so TLS validates certificate validity dates |
 | `pkg/esp/espnow` | ESP32-C3, ESP32-S3, ESP32-S31 | `pkg/esp/internal/radio` (`esp_now.h`) | Connectionless MAC-layer TX/RX over WiFi radio, peer table, broadcast, channel switch |
 | `pkg/esp/ble` | ESP32-C3, ESP32-S3 (NimBLE)<br>ESP32-S31 (Bluedroid) | C3/S3: `pkg/esp/internal/nimble` (NimBLE)<br>S31: `pkg/esp/internal/bluedroid` (shared BTDM) | BLE GAP scan/adv + GATT client/server. Pure-BLE chips use lightweight NimBLE; dual-mode S31 shares Bluedroid with Classic BT (zero NimBLE linked) |
-| `pkg/esp/bt` | ESP32-S31 | `pkg/esp/internal/bluedroid` (`libbluedroid_btdm.a`, `v6.1.1`) | Classic Bluetooth (BR/EDR) GAP + SPP server/stream; shares one BTDM controller & Bluedroid Host with `pkg/esp/ble` via refcounted lifecycle coordinator |
+| `pkg/esp/bt` | ESP32-S31 | `pkg/esp/internal/bluedroid` (`libbluedroid_btdm.a`, `v6.1.1`) | Classic Bluetooth (BR/EDR) GAP, SPP server/client, A2DP source/sink, AVRCP controller, HFP Hands-Free client (including SCO PCM), and NVS-backed bond persistence; shares one BTDM controller & Bluedroid Host with `pkg/esp/ble` via refcounted lifecycle coordinator |
 | `pkg/esp/ws` | All | Pure Go RFC 6455 | Client/server WebSocket over caller-supplied `net.Conn` |
 
 ## Peripherals & Other Packages
@@ -43,9 +43,12 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
   ILI9341 SPI display over `pkg/esp/spi`), `pkg/esp/camera` (S3 LCD_CAM
   DVP 8-bit capture over AHB-GDMA; the S31 path needs the AXI GDMA),
   `pkg/esp/usbhost` (DWC2
-  USB OTG host: enumeration, control/bulk/interrupt transfers, HID boot
-  keyboard; S3 & S31), `pkg/esp/pm`, `pkg/esp/core1`, `pkg/esp/lpcore` and
-  `pkg/esp/wakenet` (S3 & S31), `pkg/esp/bt` (Classic BR/EDR + SPP; S31).
+  USB OTG host: hot-plug port polling, hub with one downstream level,
+  control/bulk/interrupt transfers, HID boot keyboard, CDC ACM serial and
+  MSC bulk-only SCSI; S3 & S31), `pkg/esp/pm`, `pkg/esp/core1`,
+  `pkg/esp/lpcore` and `pkg/esp/wakenet` (S3 & S31), `pkg/esp/bt`
+  (Classic BR/EDR GAP, SPP, A2DP source/sink, AVRCP, HFP client, NVS bonds;
+  S31).
 - **Shared error base**: `pkg/esp/esperr` (Go-idiomatic `errors.Is` / `errors.As`
   sentinels preserving raw ESP/lwIP codes).
 
@@ -137,44 +140,7 @@ pkg/esp/<name>/
 
 ## Demos
 
-- `_demo/esp-wifi-c3`: ESP32-C3 WiFi STA + DHCP + Go stdlib `net` (DNS/TCP/UDP)
-- `_demo/esp-espnow-c3`: ESP32-C3 bare-metal ESP-NOW
-- `_demo/esp-ble-c3`: ESP32-C3 bare-metal BLE (NimBLE scan + GATT + advertising)
-- `_demo/esp-coex-c3`: ESP32-C3 WiFi + BLE software coexistence (`libcoexist.a`)
-- `_demo/esp-nvs-c3`: ESP32-C3 bare-metal NVS v2 flash persistence
-- `_demo/esp-periph-c3`: ESP32-C3 UART / SPI / LEDC / RMT / I2S / ADC register-level smoke test (emu golden: `cl.TestC3PeriphGolden`)
-- `_demo/esp-tls-c3`: ESP32-C3 bare-metal Mbed TLS 4.1.1 HTTPS (X.509 CA + MITM check + `net.Conn`)
-- `_demo/esp-softap-c3`: ESP32-C3 bare-metal hardware WDT + SoftAP/DHCP Server + AutoReconnect probe
-- `_demo/esp-bt-s31`: ESP32-S31 shared Bluedroid BTDM Classic SPP + BLE dual-mode (`esp-emu` + `bumble_spp_peer.py`)
-- `_demo/esp-baremetal-periph`: Bare-metal peripheral probes
-- `_demo/esp-periph-s31`: ESP32-S31 LEDC PWM + PCNT pulse counter + RMT TX/RX loopback smoke test
-- `_demo/esp-sleep-s31`: ESP32-S31 PMU light sleep + deep sleep timer/GPIO wakeup loop
-- `_demo/esp-fs-s31`: ESP32-S31 flash filesystem persistence across resets (write, large file, rename/remove, remount verify)
-- `_demo/esp-twai-s31`: ESP32-S31 TWAI (CAN) self-test probe (std/ext frames, bitrates, filter, listen-only)
-- `_demo/esp-usbhost-s3`: ESP32-S3 USB OTG host enumeration + HID keyboard reports
-- `_demo/esp-sdcard-s3`: ESP32-S3 SD card over SPI (capacity, block round trip, `pkg/esp/fs` mount)
-- `_demo/esp-coex-s3`: ESP32-S3 WiFi STA + stdlib `net` traffic concurrent with NimBLE BLE scan (`libcoexist.a`)
-- `_demo/esp-chipinfo-s3`: ESP32-S3 chip identity from eFuse + flash RDID (model, revision, package, MAC, JEDEC ID)
-- `_demo/esp-wifips-s3`: ESP32-S3 WiFi station modem power-save probe (NONE/MIN_MODEM/MAX_MODEM latency, readback, scan/light-sleep interaction)
-- `_demo/esp-hello-s3`: ESP32-S3 bare-metal runtime smoke (goroutines, channels, prints)
-- `_demo/esp-dac-s3`: ESP32-S3 RTC DAC register readback on GPIO17/18
-- `_demo/esp-lcd-s3`: ESP32-S3 ST7789 SPI display draw probe
-- `_demo/esp-camera-s3`: ESP32-S3 DVP camera init/timeout probe
-- `_demo/esp-periph-s3`: ESP32-S3 register-level GPIO / WDT / UART / I2C / SPI probes (emu golden: `cl.TestS3PeriphGolden`)
-- `_demo/esp-wifi-s3`: ESP32-S3 WiFi STA setup, scan, connect and DHCP
-- `_demo/esp-ble-s3`: ESP32-S3 NimBLE scan, advertising and GATT peripheral
-- `_demo/esp-net-s3`: ESP32-S3 network-layer (net/lwIP) probe
-- `_demo/esp-tls-s3`: ESP32-S3 Mbed TLS + X.509 CA verification probe
-- `_demo/esp-sleep-c3`: ESP32-C3 deep sleep + RTC timer wakeup
-- `_demo/esp-temp-c3`: ESP32-C3 register-level temperature sensor smoke test
-- `_demo/esp-espnow-s31`: ESP32-S31 ESP-NOW probe (unassociated WiFi driver)
-- `_demo/esp-espnow-c3-peer`: ESP32-C3 ESP-NOW peer probe
-- `_demo/esp-softap-s31`: ESP32-S31 SoftAP + HTTP probe
-- `_demo/esp-apclient-c3`: ESP32-C3 SoftAP client probe (associates with the S31's SoftAP)
-- `_demo/esp-lpcore-s31`: ESP32-S31 LP-core program load + LP-core wakeup
-- `_demo/esp-ota-s31`: ESP32-S31 OTA update demo
-- `_demo/esp-wifi-bt-coex`: ESP32-S31 WiFi + Classic-BT coexistence probe
-- `_demo/esp-ble-bond` / `_demo/esp-ble-bond-central`: NVS-backed BLE bonding probes (peripheral + central pair)
-- `_demo/esp-bt-spp-server` / `_demo/esp-bt-spp-client`: ESP32-S31 SPP server (SCN 1 echo) and client
-- `_demo/esp-bt-a2dp-src` / `_demo/esp-bt-a2dp-battery`: ESP32-S31 A2DP source stream and link-establishment battery
-- `_demo/esp-init-smoke`: package-init scheduling + var-init shape guard (emu: `TestS31InitSmokeGolden`)
+See [`_demo/README.md`](../_demo/README.md) for the complete index of all
+ESP demos with targets and expected output. `dev/test_esp_demos.sh --list`
+prints the build matrix; each demo directory has its own README with wiring
+and output details.
