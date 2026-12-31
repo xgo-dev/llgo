@@ -152,4 +152,121 @@ func TestLLVMTSanAttrNoRaceOmitsSanitizeThread(t *testing.T) {
 	if got := funcAttrGroup("example.com/pkg.uninstrumented"); strings.Contains(got, "sanitize_thread") || !strings.Contains(got, "disable_sanitizer_instrumentation") {
 		t.Fatalf("AttrNoRace func must omit sanitize_thread and set disable_sanitizer_instrumentation: attrs=%q\n%s", got, ir)
 	}
+	for _, attr := range []string{`"no-builtin-memset"`, `"no-builtin-memcpy"`, `"no-builtin-memmove"`, `"no-builtin-bzero"`} {
+		if got := funcAttrGroup("example.com/pkg.uninstrumented"); !strings.Contains(got, attr) {
+			t.Fatalf("AttrNoRace func missing %s under -race: attrs=%q\n%s", attr, got, ir)
+		}
+		if got := funcAttrGroup("example.com/pkg.instrumented"); strings.Contains(got, attr) {
+			t.Fatalf("instrumented func unexpectedly carries %s: attrs=%q\n%s", attr, got, ir)
+		}
+	}
+}
+
+func TestLLVMTSanAttrNoRaceAvoidsLibcMemIntrinsics(t *testing.T) {
+	spec, err := target.Resolve("linux", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgu := lir.NewCGU("noracemem.mod", 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i8T := cgu.AddType(lir.PhysI8, 1, 1)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+
+	addMemFunc := func(sym string, attr lir.FuncAttr) {
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:  sym,
+			Attr: attr,
+			Sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params: []lir.ParamSpec{
+					{TypeID: ptrT},
+					{TypeID: ptrT},
+					{TypeID: i64T},
+				},
+			},
+		})
+		b0 := fn.AddBlock()
+		dst := fn.AddValue(b0, lir.OpParam, ptrT, 0, "")
+		src := fn.AddValue(b0, lir.OpParam, ptrT, 1, "")
+		dynN := fn.AddValue(b0, lir.OpParam, i64T, 2, "")
+		c256 := fn.AddValue(b0, lir.OpConstInt, i64T, 256, "")
+		zero8 := fn.AddValue(b0, lir.OpConstInt, i8T, 0, "")
+		// Constant-length memset & memcpy (e.g. signal handler stack array zeroing).
+		fn.AddValue(b0, lir.OpMemset, voidT, 8, "", dst, zero8, c256)
+		fn.AddValue(b0, lir.OpMemcpy, voidT, 8, "", dst, src, c256)
+		// Dynamic-length memset/memcpy and memmove.
+		fn.AddValue(b0, lir.OpMemset, voidT, 1, "", dst, zero8, dynN)
+		fn.AddValue(b0, lir.OpMemcpy, voidT, 1, "", dst, src, dynN)
+		fn.AddValue(b0, lir.OpMemmove, voidT, 1, "", dst, src, dynN)
+		fn.SetBlock(b0, lir.BlockRet, nil, nil)
+	}
+
+	addMemFunc("example.com/pkg.normalMem", 0)
+	addMemFunc("example.com/pkg.noRaceMem", lir.AttrNoRace)
+
+	ir, err := EmitIR(cgu, backend.Options{Target: spec, EmitIR: true, Race: true})
+	if err != nil {
+		t.Fatalf("EmitIR: %v", err)
+	}
+
+	extractBody := func(sym string) string {
+		marker := `define void @"` + sym + `"`
+		idx := strings.Index(ir, marker)
+		if idx < 0 {
+			t.Fatalf("missing define for %s in IR:\n%s", sym, ir)
+		}
+		end := strings.Index(ir[idx:], "\n}\n")
+		if end < 0 {
+			t.Fatalf("unterminated define for %s", sym)
+		}
+		return ir[idx : idx+end+3]
+	}
+
+	noRaceBody := extractBody("example.com/pkg.noRaceMem")
+	for _, want := range []string{
+		`call void @"llvm.memset.inline.p0.i64"(ptr align 8 %p0, i8 0, i64 256, i1 false)`,
+		`call void @"llvm.memcpy.inline.p0.p0.i64"(ptr align 8 %p0, ptr align 8 %p1, i64 256, i1 false)`,
+		`call void @__llgo_norace_memset_i64(ptr %p0, i8 0, i64 %p2)`,
+		`call void @__llgo_norace_memcpy_i64(ptr %p0, ptr %p1, i64 %p2)`,
+		`call void @__llgo_norace_memmove_i64(ptr %p0, ptr %p1, i64 %p2)`,
+	} {
+		if !strings.Contains(noRaceBody, want) {
+			t.Fatalf("AttrNoRace body missing %q:\n%s", want, noRaceBody)
+		}
+	}
+	for _, forbid := range []string{
+		`@"llvm.memset.p0.`,
+		`@"llvm.memcpy.p0.`,
+		`@"llvm.memmove.p0.`,
+	} {
+		if strings.Contains(noRaceBody, forbid) {
+			t.Fatalf("AttrNoRace body unexpectedly emitted libc-lowerable intrinsic %q:\n%s", forbid, noRaceBody)
+		}
+	}
+
+	// Verify inline intrinsic declarations mark both length and volatile as immarg.
+	for _, wantDecl := range []string{
+		`declare void @"llvm.memset.inline.p0.i64"(ptr, i8, i64 immarg, i1 immarg)`,
+		`declare void @"llvm.memcpy.inline.p0.p0.i64"(ptr, ptr, i64 immarg, i1 immarg)`,
+		`define internal void @__llgo_norace_memset_i64(ptr %dst, i8 %val, i64 %n)`,
+		`define internal void @__llgo_norace_memcpy_i64(ptr %dst, ptr %src, i64 %n)`,
+		`define internal void @__llgo_norace_memmove_i64(ptr %dst, ptr %src, i64 %n)`,
+	} {
+		if !strings.Contains(ir, wantDecl) {
+			t.Fatalf("IR missing expected declaration/helper %q:\n%s", wantDecl, ir)
+		}
+	}
+
+	// Normal instrumented functions stay unchanged and keep standard intrinsics.
+	normalBody := extractBody("example.com/pkg.normalMem")
+	for _, want := range []string{
+		`call void @"llvm.memset.p0.i64"(ptr align 8 %p0, i8 0, i64 256, i1 false)`,
+		`call void @"llvm.memcpy.p0.p0.i64"(ptr align 8 %p0, ptr align 8 %p1, i64 256, i1 false)`,
+		`call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %p0, ptr align 1 %p1, i64 %p2, i1 false)`,
+	} {
+		if !strings.Contains(normalBody, want) {
+			t.Fatalf("instrumented normalMem body missing %q:\n%s", want, normalBody)
+		}
+	}
 }
