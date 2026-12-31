@@ -1,0 +1,264 @@
+// CDC ACM (USB virtual serial) class driver.
+package usbhost
+
+import (
+	"sync"
+	"time"
+)
+
+const (
+	cdcClassComm    = 2
+	cdcSubClass     = 2
+	cdcProtocol     = 1
+	cdcClassData    = 10
+	cdcSetLine      = 0x20
+	cdcGetLine      = 0x21
+	cdcSetCtrl      = 0x22
+	cdcLineStateDTR = 1 << 0
+	cdcLineStateRTS = 1 << 1
+)
+
+// LineCoding describes the CDC ACM line parameters (7-byte USB format).
+type LineCoding struct {
+	Baud     uint32
+	StopBits uint8
+	Parity   uint8
+	DataBits uint8
+}
+
+func (c LineCoding) bytes() [7]byte {
+	return [7]byte{
+		byte(c.Baud), byte(c.Baud >> 8), byte(c.Baud >> 16), byte(c.Baud >> 24),
+		c.StopBits, c.Parity, c.DataBits,
+	}
+}
+
+func parseLineCoding(b []byte) (LineCoding, error) {
+	if len(b) < 7 {
+		return LineCoding{}, ErrInvalidDescriptor
+	}
+	return LineCoding{
+		Baud:     uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24,
+		StopBits: b[4],
+		Parity:   b[5],
+		DataBits: b[6],
+	}, nil
+}
+
+// Serial is a CDC ACM virtual serial port bound to one control interface
+// and its bulk IN/OUT data endpoints.
+type Serial struct {
+	dev     *Device
+	ctrlNum uint8
+	epIn    EndpointDescriptor
+	epOut   EndpointDescriptor
+	mu      sync.Mutex
+	line    LineCoding
+	timeout time.Duration
+	closed  bool
+}
+
+// OpenSerial finds a CDC ACM control interface and its data interface,
+// applies 115200 8N1 and asserts DTR/RTS. It returns ErrNoSerial when the
+// device has no suitable CDC ACM interface.
+func OpenSerial(dev *Device) (*Serial, error) {
+	initSentinels()
+	if dev == nil || dev.c == nil {
+		return nil, ErrNotSupported
+	}
+	var ctrl *InterfaceDescriptor
+	for ci := range dev.Configs {
+		for ii := range dev.Configs[ci].Interfaces {
+			it := &dev.Configs[ci].Interfaces[ii]
+			if it.Class == cdcClassComm && it.SubClass == cdcSubClass && it.Protocol == cdcProtocol {
+				ctrl = it
+				break
+			}
+		}
+		if ctrl != nil {
+			break
+		}
+	}
+	if ctrl == nil {
+		return nil, ErrNoSerial
+	}
+	var epIn, epOut EndpointDescriptor
+	haveIn, haveOut := false, false
+	for ci := range dev.Configs {
+		for ii := range dev.Configs[ci].Interfaces {
+			it := &dev.Configs[ci].Interfaces[ii]
+			if it.Class != cdcClassData {
+				continue
+			}
+			for _, ep := range it.Endpoints {
+				if ep.Type() != epTypeBulk {
+					continue
+				}
+				if ep.IsIn() && !haveIn {
+					epIn, haveIn = ep, true
+				} else if !ep.IsIn() && !haveOut {
+					epOut, haveOut = ep, true
+				}
+			}
+		}
+	}
+	if !haveIn || !haveOut {
+		return nil, ErrNoSerial
+	}
+	s := &Serial{
+		dev:     dev,
+		ctrlNum: ctrl.Number,
+		epIn:    epIn,
+		epOut:   epOut,
+		line:    LineCoding{Baud: 115200, StopBits: 0, Parity: 0, DataBits: 8},
+		timeout: time.Second,
+	}
+	if err := s.SetLineCoding(s.line); err != nil {
+		return nil, err
+	}
+	if err := s.SetControlLineState(cdcLineStateDTR | cdcLineStateRTS); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// SetTimeout sets the timeout applied to Read and Write transfers.
+func (s *Serial) SetTimeout(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.timeout = d
+	s.mu.Unlock()
+}
+
+// SetLineCoding sends SET_LINE_CODING to the ACM control interface.
+func (s *Serial) SetLineCoding(c LineCoding) error {
+	initSentinels()
+	if s == nil || s.dev == nil || s.dev.c == nil {
+		return ErrNotSupported
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	b := c.bytes()
+	if _, err := s.dev.Control(0x21, cdcSetLine, 0, uint16(s.ctrlNum), b[:]); err != nil {
+		return err
+	}
+	s.line = c
+	return nil
+}
+
+// GetLineCoding reads GET_LINE_CODING from the ACM control interface.
+func (s *Serial) GetLineCoding() (LineCoding, error) {
+	initSentinels()
+	if s == nil || s.dev == nil || s.dev.c == nil {
+		return LineCoding{}, ErrNotSupported
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return LineCoding{}, ErrClosed
+	}
+	buf := make([]byte, 7)
+	n, err := s.dev.Control(0xA1, cdcGetLine, 0, uint16(s.ctrlNum), buf)
+	if err != nil {
+		return LineCoding{}, err
+	}
+	if n != 7 {
+		return LineCoding{}, ErrInvalidDescriptor
+	}
+	c, err := parseLineCoding(buf)
+	if err != nil {
+		return LineCoding{}, err
+	}
+	s.line = c
+	return c, nil
+}
+
+// SetControlLineState sends SET_CONTROL_LINE_STATE (bit 0 DTR, bit 1 RTS).
+func (s *Serial) SetControlLineState(state uint16) error {
+	initSentinels()
+	if s == nil || s.dev == nil || s.dev.c == nil {
+		return ErrNotSupported
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	_, err := s.dev.Control(0x21, cdcSetCtrl, state, uint16(s.ctrlNum), nil)
+	return err
+}
+
+// Read receives one bulk IN packet. A timeout returns ErrTimeout.
+func (s *Serial) Read(p []byte) (int, error) {
+	initSentinels()
+	if s == nil || s.dev == nil || s.dev.c == nil {
+		return 0, ErrNotSupported
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, ErrClosed
+	}
+	n, err := s.dev.Transfer(s.epIn, p, s.timeout)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// Write sends p over the bulk OUT endpoint, splitting large writes into
+// bounded transfers.
+func (s *Serial) Write(p []byte) (int, error) {
+	initSentinels()
+	if s == nil || s.dev == nil || s.dev.c == nil {
+		return 0, ErrNotSupported
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, ErrClosed
+	}
+	total := 0
+	for total < len(p) {
+		n := len(p) - total
+		if n > 16384 {
+			n = 16384
+		}
+		got, err := s.dev.Transfer(s.epOut, p[total:total+n], s.timeout)
+		if err != nil {
+			return total, err
+		}
+		if got != n {
+			return total + got, ErrTransaction
+		}
+		total += got
+	}
+	return total, nil
+}
+
+// Close deasserts DTR/RTS and marks the port closed. It is idempotent.
+func (s *Serial) Close() error {
+	initSentinels()
+	if s == nil || s.dev == nil || s.dev.c == nil {
+		return ErrNotSupported
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	_, err := s.dev.Control(0x21, cdcSetCtrl, 0, uint16(s.ctrlNum), nil)
+	return err
+}
