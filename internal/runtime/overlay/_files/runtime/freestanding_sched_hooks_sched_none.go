@@ -80,6 +80,13 @@ func wasmSyncProcUnpin() {}
 //go:nosplit
 func wasmTimeSleep(ns int64) { _ = ns }
 
+// rtSleepNs is the scheduler sleep/yield entry point used by the freestanding
+// hooks (time.Sleep, internal/synctest.Wait). With a single goroutine there is
+// nothing to yield to, so sleeping is a no-op.
+
+//go:nosplit
+func rtSleepNs(ns int64) { _ = ns }
+
 //go:linkname wasmTimeNewTimer time.newTimer
 //go:nosplit
 func wasmTimeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
