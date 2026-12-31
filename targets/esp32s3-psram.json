@@ -1,0 +1,9 @@
+{
+	"inherits": ["esp32s3"],
+	"build-tags": ["esp32s3.psram"],
+	"flash-size": 16,
+	"linkerscript": "targets/esp32s3-psram.memory.ld",
+	"extra-files": [
+		"targets/device/esp/esp32s3-psram.c"
+	]
+}
