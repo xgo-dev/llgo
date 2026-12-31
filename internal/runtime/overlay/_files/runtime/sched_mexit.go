@@ -36,7 +36,11 @@ func rtCallerMustHandoffSpawn() bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtSpawnHandoffPush(mp *mState) bool {
-	if mp == nil || rtAtomicLoadSeq32(&rtSysmonStarted) == 0 {
+	// Require rtSysmonStarted == 2 (sysmon OS thread confirmed started) so an
+	// in-flight/failed osThreadStart or test-suppressed sysmon (state 1) never
+	// strands an unstarted worker mState in rtSpawnHandoffHead and leaks
+	// rtSpawningMs.
+	if mp == nil || rtAtomicLoadSeq32(&rtSysmonStarted) != 2 {
 		return false
 	}
 	rtSpawnHandoffLock.lock()

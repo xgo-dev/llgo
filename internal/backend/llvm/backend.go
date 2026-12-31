@@ -379,14 +379,21 @@ func resolveClangProbeInfo(clangPath, cacheDir string) (string, clangStatIdentit
 
 	if rec, hit := loadDiskClangProbe(id, cacheDir); hit {
 		updated := false
-		if !rec.LLCChecked {
+		if !rec.LLCChecked || validateCachedLLC(rec) == "" {
 			major, isApple := parseClangMajorVersion(rec.Version)
 			if lp, ls, ok := discoverSiblingLLC(clangPath, id.RealPath, major, isApple); ok {
 				rec.LLCPath = lp
 				rec.LLCStat = ls
+				updated = true
+			} else if rec.LLCPath != "" {
+				rec.LLCPath = ""
+				rec.LLCStat = clangStatIdentity{}
+				updated = true
 			}
-			rec.LLCChecked = true
-			updated = true
+			if !rec.LLCChecked {
+				rec.LLCChecked = true
+				updated = true
+			}
 		}
 		memClangProbeMu.Lock()
 		memClangProbes[id] = clangProbeRecord{

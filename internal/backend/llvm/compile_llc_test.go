@@ -224,3 +224,41 @@ func TestConcurrentDirectLLCO0WaitsForCC1ProbeAndPreservesELFRelocModel(t *testi
 		}
 	})
 }
+
+func TestResolveClangProbeRediscoversNewlyInstalledSiblingLLC(t *testing.T) {
+	memClangProbeMu.Lock()
+	clear(memClangProbes)
+	memClangProbeMu.Unlock()
+
+	cacheDir := t.TempDir()
+	b0, err := New(Config{TempDir: t.TempDir(), CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("New(0): %v", err)
+	}
+	defer b0.Close()
+	if b0.ClangPath() == "" || b0.llcPath == "" || !b0.clangIDValid {
+		t.Skip("sibling llc not installed alongside cacheable clang binary")
+	}
+
+	// Simulate a warm cache written before llc was installed (LLCChecked=true,
+	// LLCPath=""). A fresh Backend must re-probe sibling llc via stat so warm
+	// PR caches and cold builds never diverge onto different -O0 backends.
+	saveDiskClangProbe(clangProbeRecord{
+		Identity:   b0.clangID,
+		Version:    b0.clangVersion,
+		LLCChecked: true,
+	}, cacheDir)
+
+	memClangProbeMu.Lock()
+	clear(memClangProbes)
+	memClangProbeMu.Unlock()
+
+	b1, err := New(Config{TempDir: t.TempDir(), CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("New(1): %v", err)
+	}
+	defer b1.Close()
+	if b1.llcPath != b0.llcPath {
+		t.Fatalf("b1.llcPath = %q, want rediscovered %q", b1.llcPath, b0.llcPath)
+	}
+}
