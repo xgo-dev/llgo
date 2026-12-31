@@ -522,6 +522,10 @@ func TestOptionsFromSpecAndCommandHelpers(t *testing.T) {
 	if (OptionsFromSpec(nil) != Options{}) {
 		t.Fatal("OptionsFromSpec(nil) must return zero Options")
 	}
+	espOpts := OptionsFromSpec(&target.Spec{BinaryFormat: "esp32s3", FlashSize: 16})
+	if espOpts.FormatDetail != "16" {
+		t.Fatalf("OptionsFromSpec(esp32s3 flash-size=16).FormatDetail = %q, want 16", espOpts.FormatDetail)
+	}
 
 	if got := BinaryFormatToEnvName("esp32c3-flash"); got != "bin" {
 		t.Fatalf("BinaryFormatToEnvName(esp32c3-flash) = %q, want bin", got)
