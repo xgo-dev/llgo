@@ -2301,7 +2301,7 @@ bb40:
   %v171 = phi i32 [ 1, %bb41 ], [ 2, %bb42 ]
   %v172 = phi ptr [ %arg1, %bb41 ], [ null, %bb42 ]
   %v173 = phi i64 [ %v31, %bb41 ], [ %v54, %bb42 ]
-  %v174 = phi i64 [ %arg2, %bb41 ], [ undef, %bb42 ]
+  %v174 = phi i64 [ %arg2, %bb41 ], [ 0, %bb42 ]
   %v175 = icmp eq ptr %v7, null
   br i1 %v175, label %bb43, label %bb44
 bb41:
@@ -3122,7 +3122,7 @@ bb37:
   %v153 = phi ptr [ %v154, %bb38 ], [ %v155, %bb39 ]
   %v156 = phi i32 [ 1, %bb38 ], [ 2, %bb39 ]
   %v157 = phi i64 [ %v27, %bb38 ], [ %v45, %bb39 ]
-  %v158 = phi i64 [ %arg1, %bb38 ], [ undef, %bb39 ]
+  %v158 = phi i64 [ %arg1, %bb38 ], [ 0, %bb39 ]
   %v159 = icmp eq ptr %v7, null
   br i1 %v159, label %bb40, label %bb41
 bb38:
@@ -3613,7 +3613,7 @@ bb1:
   %v15 = phi ptr [ %v12, %bb2 ], [ %v16, %bb4 ], [ %v17, %bb6 ]
   %v18 = phi i32 [ 1, %bb2 ], [ 2, %bb4 ], [ 3, %bb6 ]
   %v19 = phi ptr [ %arg0, %bb2 ], [ %arg0, %bb4 ], [ null, %bb6 ]
-  %v20 = phi i64 [ %arg1, %bb2 ], [ %arg1, %bb4 ], [ undef, %bb6 ]
+  %v20 = phi i64 [ %arg1, %bb2 ], [ %arg1, %bb4 ], [ 0, %bb6 ]
   %v21 = getelementptr i8, ptr %v1, i64 16
   store ptr %v15, ptr %v21, align 8
   %v22 = getelementptr i8, ptr %v1, i64 24
@@ -3887,7 +3887,7 @@ bb0:
 bb1:
   %v12 = phi ptr [ %v9, %bb2 ], [ %v13, %bb4 ], [ %v14, %bb6 ]
   %v15 = phi i32 [ 1, %bb2 ], [ 2, %bb4 ], [ 3, %bb6 ]
-  %v16 = phi i32 [ %arg0, %bb2 ], [ %arg0, %bb4 ], [ undef, %bb6 ]
+  %v16 = phi i32 [ %arg0, %bb2 ], [ %arg0, %bb4 ], [ 0, %bb6 ]
   %v17 = getelementptr i8, ptr %v1, i64 16
   store ptr null, ptr %v17, align 8
   call void @"runtime.gcPush1"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind

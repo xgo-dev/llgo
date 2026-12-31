@@ -256,7 +256,7 @@ bb20:
   %v127 = phi ptr [ %v128, %bb21 ], [ %v91, %bb22 ], [ %v115, %bb23 ]
   %v129 = phi i32 [ 1, %bb21 ], [ 2, %bb22 ], [ 3, %bb23 ]
   %v130 = phi ptr [ %v0, %bb21 ], [ %v72, %bb22 ], [ %v96, %bb23 ]
-  %v131 = phi i64 [ undef, %bb21 ], [ %v73, %bb22 ], [ %v97, %bb23 ]
+  %v131 = phi i64 [ 0, %bb21 ], [ %v73, %bb22 ], [ %v97, %bb23 ]
   %v132 = icmp eq ptr %v25, null
   br i1 %v132, label %bb24, label %bb25
 bb21:
