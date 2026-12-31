@@ -75,6 +75,9 @@ func TestHubDescriptorAndPortStatus(t *testing.T) {
 	if err != nil || d.NumPorts != 4 || d.Characteristics != 0x0009 || d.PowerOnDelay != 1 {
 		t.Fatalf("parseHubDescriptor: %+v %v", d, err)
 	}
+	if len(d.Removable) != 1 || d.Removable[0] != 0x0f {
+		t.Fatalf("Removable = %v, want the 1-byte bitmap [0x0f]", d.Removable)
+	}
 	for _, bad := range [][]byte{
 		nil,
 		make([]byte, 8),

@@ -48,7 +48,8 @@ func parseHubDescriptor(b []byte) (HubDescriptor, error) {
 	if n == 0 || n > 127 {
 		return HubDescriptor{}, ErrInvalidDescriptor
 	}
-	need := 7 + 2*((n+7)/8)
+	remLen := (n + 7) / 8
+	need := 7 + 2*remLen
 	if int(b[0]) < need || len(b) < need {
 		return HubDescriptor{}, ErrInvalidDescriptor
 	}
@@ -58,7 +59,7 @@ func parseHubDescriptor(b []byte) (HubDescriptor, error) {
 		Characteristics: le16(b[3:5]),
 		PowerOnDelay:    b[5],
 		DeviceCurrent:   b[6],
-		Removable:       append([]byte(nil), b[7:len(b)]...),
+		Removable:       append([]byte(nil), b[7:7+remLen]...),
 	}, nil
 }
 
