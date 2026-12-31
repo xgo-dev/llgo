@@ -15,12 +15,16 @@ type Info struct {
 	Saddr c.Pointer
 }
 
+// Freestanding targets have no symbol table or stack unwinder: Address and
+// Addrinfo report "unavailable" (like the wasm stub), so symbolization
+// helpers fall back to their cached/embedded tables instead of panicking.
 func Address() unsafe.Pointer {
-	panic("not implemented")
+	return nil
 }
 
 func Addrinfo(addr unsafe.Pointer, info *Info) c.Int {
-	panic("not implemented")
+	_, _ = addr, info
+	return 0
 }
 
 // Symbol lookup is unavailable on freestanding targets.
@@ -33,11 +37,16 @@ type Frame struct {
 	Name   string
 }
 
+// StackTrace reports no frames: there is no CFI/FP chain to walk on the
+// baremetal targets, so runtime.Callers returns 0 and callers such as
+// net/http's ServeMux.Handle degrade to "unknown location". Fatal panics
+// still get the heuristic stack-scan report in earlypanic_baremetal.go.
 func StackTrace(skip int, fn func(fr *Frame) bool) {
-	panic("not implemented")
+	_, _ = skip, fn
 }
 
+// PrintStack has no symbol names to print; fatal paths use the early-panic
+// report instead.
 func PrintStack(skip int) {
-	panic("not implemented")
-
+	_ = skip
 }
