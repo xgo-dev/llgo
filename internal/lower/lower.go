@@ -279,6 +279,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	if err := verifyNoWriteBarrierContracts(pkg, cgu); err != nil {
 		return nil, err
 	}
+	if pkg.PkgPath() == "runtime" && opts.GCCaps.NeedsShadowRoots && lir.VerifyEnabled() {
+		if err := VerifyPreHandoffSafepoints(cgu); err != nil {
+			return nil, err
+		}
+	}
 
 	// Pin &runtime.gTLS in swiftself register on 64-bit native-TLS targets.
 	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target)
