@@ -8,7 +8,6 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -439,48 +438,35 @@ func gcFlagsOptionsByte(opts build.GCFlagsPkgOptions) byte {
 	return b
 }
 
-// wrapCrossPkgBodyReader blocks cross-package inlining whenever the callee
-// package is compiled with -gcflags=-l or uses a different converthash mode
-// than the caller package.
-func wrapCrossPkgBodyReader(
-	cfg build.Config,
-	prep *preparedBuild,
-	callerPkg string,
-	callerGC build.GCFlagsPkgOptions,
-	baseRead func(string) (goir.Func, bool),
-) func(string) (goir.Func, bool) {
-	if baseRead == nil || len(cfg.GCFlags) == 0 || prep == nil {
-		return baseRead
-	}
-	pkgSet := make(map[string]bool, len(prep.l2ByPkg))
-	for p := range prep.l2ByPkg {
-		pkgSet[p] = true
-	}
-	return func(sym string) (goir.Func, bool) {
-		if p, ok := resolveSymOwnerPkg(sym, nil, pkgSet); ok && p != callerPkg {
-			calleeGC, err := resolvePkgGCFlags(cfg, prep, p)
-			if err != nil || calleeGC.DisableInline || calleeGC.DisableOpt || calleeGC.SaturatingFloatToInt != callerGC.SaturatingFloatToInt {
-				return goir.Func{}, false
-			}
-		}
-		return baseRead(sym)
-	}
-}
-
-// wrapRuntimeBodyReader applies the same caller/callee -l and converthash
-// compatibility gate to ReadRuntimeBody inline helpers from "runtime".
-func wrapRuntimeBodyReader(
-	cfg build.Config,
-	prep *preparedBuild,
-	callerGC build.GCFlagsPkgOptions,
-	baseRead func(string) (goir.Func, bool),
-) func(string) (goir.Func, bool) {
-	if baseRead == nil || len(cfg.GCFlags) == 0 || prep == nil {
-		return baseRead
-	}
-	rtGC, err := resolveEffectiveRuntimeGCFlags(cfg, prep)
-	if err != nil || rtGC.DisableInline || rtGC.DisableOpt || rtGC.SaturatingFloatToInt != callerGC.SaturatingFloatToInt {
+// Resolve per-package -gcflags in the driver. Both compiler modes receive
+// the same restrictions, including the boundary between converthash modes.
+// Keep blocked paths in the symbol lookup so a longer path such as foo.v2
+// cannot accidentally fall back to the shorter package prefix foo.
+func blockedInlinePackages(cfg build.Config, prep *preparedBuild, callerPkg string, callerGC build.GCFlagsPkgOptions) map[string]bool {
+	if len(cfg.GCFlags) == 0 || prep == nil {
 		return nil
 	}
-	return baseRead
+	var blocked map[string]bool
+	for p := range prep.l2ByPkg {
+		if p == callerPkg {
+			continue
+		}
+		calleeGC, err := resolvePkgGCFlags(cfg, prep, p)
+		if err != nil || calleeGC.DisableInline || calleeGC.DisableOpt || calleeGC.SaturatingFloatToInt != callerGC.SaturatingFloatToInt {
+			if blocked == nil {
+				blocked = make(map[string]bool)
+			}
+			blocked[p] = true
+		}
+	}
+	return blocked
+}
+
+// Runtime helpers use the effective runtime flags, including standalone units.
+func allowRuntimeBody(cfg build.Config, prep *preparedBuild, callerGC build.GCFlagsPkgOptions) bool {
+	if len(cfg.GCFlags) == 0 || prep == nil {
+		return true
+	}
+	rtGC, err := resolveEffectiveRuntimeGCFlags(cfg, prep)
+	return err == nil && !rtGC.DisableInline && !rtGC.DisableOpt && rtGC.SaturatingFloatToInt == callerGC.SaturatingFloatToInt
 }

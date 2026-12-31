@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/compiler"
 )
 
 // InspectPackages runs frontend, IPA, midend, lowering, and IR/object emission
@@ -44,7 +45,8 @@ func (d *Driver) InspectSelectedPackages(
 	defer pushBuildVerifyIR(cfg.VerifyIR)()
 
 	totalStart := time.Now()
-	metrics := &BuildMetrics{}
+	metrics := &BuildMetrics{CompilerStats: new(compiler.ExecStats)}
+	ctx = compiler.WithExecStats(ctx, metrics.CompilerStats)
 
 	diskCache, err := d.effectiveDiskCacheForConfig(cfg)
 	if err != nil {
@@ -95,12 +97,13 @@ func (d *Driver) InspectSelectedPackages(
 	}
 
 	var (
-		outMu   sync.Mutex
-		out     = make(map[string]*PackageArtifact, len(selected))
-		midNS   atomic.Int64
-		lowNS   atomic.Int64
-		llvmNS  atomic.Int64
-		rebuilt atomic.Int64
+		outMu      sync.Mutex
+		out        = make(map[string]*PackageArtifact, len(selected))
+		overheadNS atomic.Int64
+		midNS      atomic.Int64
+		lowNS      atomic.Int64
+		llvmNS     atomic.Int64
+		rebuilt    atomic.Int64
 	)
 	tasks := make([]func(context.Context) error, len(selected))
 	for i, p := range selected {
@@ -121,16 +124,17 @@ func (d *Driver) InspectSelectedPackages(
 			}
 			br := d.makeBodyReader(tCtx, cfg, prepared, diskCache)
 			lane := trace.acquireLane()
-			cgu, midDur, lowDur, lerr := d.lowerPackageToCGU(tCtx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, lane, trace)
+			cgu, timing, lerr := d.lowerPackageToCGU(tCtx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, true, lane, trace)
 			trace.releaseLane(lane)
 			if lerr != nil {
 				return lerr
 			}
-			midNS.Add(midDur.Nanoseconds())
-			lowNS.Add(lowDur.Nanoseconds())
+			overheadNS.Add(timing.overhead.Nanoseconds())
+			midNS.Add(timing.midEnd.Nanoseconds())
+			lowNS.Add(timing.lower.Nanoseconds())
 
 			llvmStart := time.Now()
-			compiled, cerr := d.backend.CompileCGU(cgu, pkgBackendOpts)
+			compiled, cerr := d.emitCGU(tCtx, cgu, pkgBackendOpts)
 			if cerr != nil {
 				return fmt.Errorf("dag: llvm %s: %w", pkgPath, cerr)
 			}
@@ -154,6 +158,7 @@ func (d *Driver) InspectSelectedPackages(
 		return nil, metrics, err
 	}
 
+	metrics.StageDurations.CodegenOverhead = time.Duration(overheadNS.Load())
 	metrics.StageDurations.MidEnd = time.Duration(midNS.Load())
 	metrics.StageDurations.Lower = time.Duration(lowNS.Load())
 	metrics.StageDurations.LLVM = time.Duration(llvmNS.Load())

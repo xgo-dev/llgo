@@ -12,11 +12,9 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/opt"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/packages"
@@ -47,6 +45,33 @@ type pkgCodegenPlan struct {
 	wasmCallSigs        []string
 }
 
+type loweringTime struct {
+	midEnd, lower, overhead time.Duration
+}
+
+// Use the worker's actual start time for both local and subprocess calls.
+// The enclosing action also covers driver setup, serialization and IPC.
+func recordLoweringTime(trace *traceRecorder, state *buildTraceState, pkgPath string, tid int, start, end time.Time, result *compiler.CodegenResult) loweringTime {
+	timing := loweringTime{
+		midEnd:   result.MidEnd,
+		lower:    result.Lower,
+		overhead: max(0, end.Sub(start)-result.MidEnd-result.Lower),
+	}
+	if trace != nil && trace.enabled {
+		args := map[string]any{"pkg": pkgPath}
+		trace.recordSpan("lower-package:"+pkgPath, "compiler", tid, start, end, args)
+		if !result.MidStart.IsZero() {
+			midEnd := result.MidStart.Add(result.MidEnd)
+			midRef := trace.recordSpan("midend:"+pkgPath, "stage4_5", tid, result.MidStart, midEnd, args)
+			lowRef := trace.recordSpan("lower:"+pkgPath, "stage6", tid, midEnd, midEnd.Add(result.Lower), args)
+			trace.recordFlow(state.ipaRef(), midRef)
+			trace.recordFlow(midRef, lowRef)
+			state.recordLower(pkgPath, lowRef)
+		}
+	}
+	return timing
+}
+
 // lowerPackageToCGU runs Stages 4, 5, and 6 for one package. Shared by both
 // compileReachableCGUs and InspectPackages to eliminate duplicate pipelines.
 func (d *Driver) lowerPackageToCGU(
@@ -55,69 +80,25 @@ func (d *Driver) lowerPackageToCGU(
 	prep *preparedBuild,
 	pkgPath string,
 	diskCache *DiskCache,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	gcProf gc.Profile,
-	br *bodyReader,
+	br *compiler.BodySource,
 	isIR bool,
 	tid int,
 	trace *traceRecorder,
-) (*lir.CGU, time.Duration, time.Duration, error) {
-	midStart := time.Now()
+) (*lir.CGU, loweringTime, error) {
+	start := time.Now()
 	gpkg, err := d.materializeGoIR(ctx, cfg, prep, pkgPath, diskCache)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("dag: materialize goir %s: %w", pkgPath, err)
+		return nil, loweringTime{}, fmt.Errorf("dag: materialize goir %s: %w", pkgPath, err)
 	}
-	work := gpkg.Derive()
 	pkgGC, gcErr := resolvePkgGCFlags(cfg, prep, pkgPath)
 	if gcErr != nil {
-		return nil, 0, 0, gcErr
+		return nil, loweringTime{}, gcErr
 	}
 	pkgOptO0 := cfg.OptLevel == build.OptO0 || pkgGC.DisableOpt
-	fastO0 := pkgOptO0 && pkgPath != "runtime"
-	var readFn, readRuntimeFn func(string) (goir.Func, bool)
-	if br != nil && !pkgGC.DisableInline && !pkgGC.DisableOpt {
-		readFn = wrapCrossPkgBodyReader(cfg, prep, pkgPath, pkgGC, br.read)
-		if !pkgOptO0 && pkgUsesRuntimeInlineHelpers(prep, pkgPath) {
-			readRuntimeFn = wrapRuntimeBodyReader(cfg, prep, pkgGC, br.readRuntime)
-		}
-	}
 	optimizeSize := (cfg.OptLevel == build.OptOs || cfg.OptLevel == build.OptOz) && !pkgGC.DisableOpt
 	pkgOptSize := optimizeSize && pkgPath != "runtime"
-	if err := opt.RunOn(work, prep.facts, opt.Options{
-		Target:          prep.spec,
-		ReadBody:        readFn,
-		ReadRuntimeBody: readRuntimeFn,
-		DisableInline:   pkgGC.DisableInline || pkgGC.DisableOpt,
-		FastO0:          fastO0,
-		OptimizeSize:    pkgOptSize,
-		Race:            cfg.Race,
-	}); err != nil {
-		return nil, 0, 0, fmt.Errorf("dag: stage 4 opt %s: %w", pkgPath, err)
-	}
-	if err := br.err(); err != nil {
-		return nil, 0, 0, err
-	}
-	if err := coro.LowerInto(work, prep.facts, coro.Options{
-		Mode:         coroMode,
-		OptimizeSize: pkgOptSize,
-		DisableDStack: prep.spec.IsFreestanding() || prep.spec.GOARCH == "wasm" ||
-			prep.spec.GOOS == "wasip1" || prep.spec.GOOS == "js" ||
-			prep.spec.WordSize() != 8 || prep.spec.PtrSize() != 8,
-	}); err != nil {
-		return nil, 0, 0, fmt.Errorf("dag: stage 5 coro %s: %w", pkgPath, err)
-	}
-	if err := work.VerifyAndFreeze(); err != nil {
-		return nil, 0, 0, fmt.Errorf("dag: midend verify %s: %w", pkgPath, err)
-	}
-	midEnd := time.Now()
-	midDur := midEnd.Sub(midStart)
-	var midRef traceSpanRef
-	if trace != nil {
-		midRef = trace.recordSpan("midend:"+pkgPath, "stage4_5", tid, midStart, midEnd, map[string]any{"pkg": pkgPath})
-		trace.recordFlow(prep.traceState.ipaRef(), midRef)
-	}
-
-	lowStart := time.Now()
 	l2 := prep.l2ByPkg[pkgPath]
 	abiGoVersion := l2.goVersion
 	if prep.goTC != nil && prep.goTC.Version != "" {
@@ -129,40 +110,68 @@ func (d *Driver) lowerPackageToCGU(
 		var rtErr error
 		rtHooksDisabled, rtErr = resolveRuntimeHooksDisabled(cfg, prep)
 		if rtErr != nil {
-			return nil, midDur, 0, rtErr
+			return nil, loweringTime{}, rtErr
 		}
 	}
 	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
 	lowerOpts.SaturatingFloatToInt = pkgGC.SaturatingFloatToInt
 	lowerOpts.DisableInline = pkgGC.DisableInline
 	lowerOpts.DisableOpt = pkgGC.DisableOpt
+	lowerOpts.FastO0 = pkgOptO0 && pkgPath != "runtime"
+	lowerOpts.Race = cfg.Race
 	lowerOpts.OptimizeSize = pkgOptSize
 	lowerOpts.MinSize = cfg.OptLevel == build.OptOz && !pkgGC.DisableOpt && pkgPath != "runtime"
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = !pkgOptO0 && !pkgGC.DisableInline && !rtHooksDisabled
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||
-		coroMode != coro.ModeStackless ||
+		coroMode != compiler.CoroStackless ||
 		(cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground)
-	cgu, err := lower.Run(work, prep.facts, lowerOpts)
+	lowerOpts.CoroMode = coroMode
+	lowerOpts.DisableDStack = prep.disableDStack
+	lowerOpts.PGO = prep.pgoProfile
+	if br != nil && !pkgGC.DisableInline && !pkgGC.DisableOpt {
+		lowerOpts.BlockedInlinePkgs = blockedInlinePackages(cfg, prep, pkgPath, pkgGC)
+		lowerOpts.ReadRuntimeBody = !pkgOptO0 && prep.l2ByPkg["runtime"] != nil &&
+			pkgUsesRuntimeInlineHelpers(prep, pkgPath) && allowRuntimeBody(cfg, prep, pkgGC)
+	}
+	result, err := d.compilerAPI().GenerateCode(ctx, &compiler.CodegenRequest{
+		Package: gpkg, Facts: prep.facts, FactsEncoding: prep.factsEncoding, Options: lowerOpts, Bodies: br,
+	})
 	if err != nil {
-		return nil, midDur, 0, fmt.Errorf("dag: stage 6 lower %s: %w", pkgPath, err)
+		return nil, loweringTime{}, fmt.Errorf("dag: %w", err)
 	}
-	if err := cgu.VerifyAndFreeze(); err != nil {
-		return nil, midDur, 0, fmt.Errorf("dag: freeze CGU %s: %w", pkgPath, err)
+	if result == nil || result.CGU == nil {
+		return nil, loweringTime{}, fmt.Errorf("dag: missing lowered CGU for %s", pkgPath)
 	}
-	lowEnd := time.Now()
-	lowDur := lowEnd.Sub(lowStart)
-	if trace != nil {
-		lowRef := trace.recordSpan("lower:"+pkgPath, "stage6", tid, lowStart, lowEnd, map[string]any{"pkg": pkgPath})
-		trace.recordFlow(midRef, lowRef)
-		prep.traceState.recordLower(pkgPath, lowRef)
+	return result.CGU, recordLoweringTime(trace, prep.traceState, pkgPath, tid, start, time.Now(), result), nil
+}
+
+func (d *Driver) emitCGU(ctx context.Context, cgu *lir.CGU, opts backend.Options) (*backend.CompileOutput, error) {
+	return d.emit(ctx, cgu, "", opts)
+}
+
+func (d *Driver) emit(ctx context.Context, cgu *lir.CGU, ir string, opts backend.Options) (*backend.CompileOutput, error) {
+	var cfg backend.ActionConfig
+	if b, ok := d.backend.(backend.ActionConfigurer); ok {
+		cfg = b.ActionConfig()
 	}
-	return cgu, midDur, lowDur, nil
+	res, err := d.compilerAPI().GenerateCode(ctx, &compiler.CodegenRequest{Emit: &compiler.EmitRequest{
+		Config: cfg,
+		CGU:    cgu, IR: ir, Options: opts, BackendID: d.backend.ID(), Fingerprint: d.backend.Fingerprint(),
+	}})
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || res.Output == nil {
+		return nil, fmt.Errorf("dag: missing backend output")
+	}
+	return res.Output, nil
 }
 
 type codegenCounters struct {
 	rebuiltCnt  atomic.Int64
 	cacheHitCnt atomic.Int64
+	overheadNS  atomic.Int64
 	midEndNS    atomic.Int64
 	lowerNS     atomic.Int64
 	plan9AsmNS  atomic.Int64
@@ -242,7 +251,7 @@ func (d *Driver) buildReachableCodegenActions(
 	maxWorkers int,
 	codegenSem *prioritySem,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	counters *codegenCounters,
@@ -260,7 +269,7 @@ func (d *Driver) buildReachableCodegenActionsWithPool(
 	cpuSem *prioritySem,
 	pkgAffinity int,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	counters *codegenCounters,
@@ -281,7 +290,7 @@ func (d *Driver) buildCodegenActionsForIndices(
 	cpuSem *prioritySem,
 	pkgAffinity int,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	counters *codegenCounters,
@@ -517,7 +526,7 @@ func (d *Driver) compileReachableCGUs(
 	sched *Scheduler,
 	codegenSem *prioritySem,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	metrics *BuildMetrics,
@@ -589,11 +598,12 @@ func (d *Driver) compileReachableCGUs(
 		pkgRefs[pl.pkgPath] = objs
 	}
 
-	if err := d.maybeAppendWasmMakeFuncObj(prep, plans, pkgRefs, diskCache, baseCodegenCfg, backendOpts); err != nil {
+	if err := d.maybeAppendWasmMakeFuncObj(ctx, prep, plans, pkgRefs, diskCache, baseCodegenCfg, backendOpts); err != nil {
 		return nil, err
 	}
 	metrics.CGUsRebuilt = int(counters.rebuiltCnt.Load())
 	metrics.CGUsCacheHit = int(counters.cacheHitCnt.Load())
+	metrics.StageDurations.CodegenOverhead = time.Duration(counters.overheadNS.Load())
 	metrics.StageDurations.MidEnd = time.Duration(counters.midEndNS.Load())
 	metrics.StageDurations.Lower = time.Duration(counters.lowerNS.Load())
 	metrics.StageDurations.Plan9Asm = time.Duration(counters.plan9AsmNS.Load())
@@ -601,40 +611,12 @@ func (d *Driver) compileReachableCGUs(
 	return pkgRefs, nil
 }
 
-type bodyReader struct {
-	mu          sync.Mutex
-	firstErr    error
-	read        func(sym string) (goir.Func, bool)
-	readRuntime func(sym string) (goir.Func, bool)
-}
-
-func (b *bodyReader) err() error {
-	if b == nil {
-		return nil
-	}
-	b.mu.Lock()
-	err := b.firstErr
-	b.mu.Unlock()
-	return err
-}
-
-func (b *bodyReader) recordErr(err error) {
-	if b == nil || err == nil {
-		return
-	}
-	b.mu.Lock()
-	if b.firstErr == nil {
-		b.firstErr = err
-	}
-	b.mu.Unlock()
-}
-
 func (d *Driver) makeBodyReader(
 	ctx context.Context,
 	cfg build.Config,
 	prep *preparedBuild,
 	diskCache *DiskCache,
-) *bodyReader {
+) *compiler.BodySource {
 	pkgPaths := make([]string, 0, len(prep.l2ByPkg))
 	for p := range prep.l2ByPkg {
 		pkgPaths = append(pkgPaths, p)
@@ -645,54 +627,9 @@ func (d *Driver) makeBodyReader(
 		}
 		return strings.Compare(a, b)
 	})
-	br := &bodyReader{}
-	br.read = func(sym string) (goir.Func, bool) {
-		if br.err() != nil {
-			return goir.Func{}, false
-		}
-		for _, p := range pkgPaths {
-			if strings.HasPrefix(sym, p+".") ||
-				strings.HasPrefix(sym, "(*"+p+".") ||
-				strings.HasPrefix(sym, "("+p+".") {
-				gpkg, err := d.loadExportGoIR(ctx, cfg, prep, p, diskCache)
-				if err != nil {
-					br.recordErr(fmt.Errorf("dag: materialize body %s (%s): %w", sym, p, err))
-					return goir.Func{}, false
-				}
-				if gpkg == nil {
-					return goir.Func{}, false
-				}
-				if fn := gpkg.Func(sym); fn.Valid() {
-					return fn, true
-				}
-				return goir.Func{}, false
-			}
-		}
-		return goir.Func{}, false
-	}
-	if prep.l2ByPkg["runtime"] != nil {
-		var rtOnce sync.Once
-		var rtPkg *goir.Package
-		br.readRuntime = func(sym string) (goir.Func, bool) {
-			if br.err() != nil || !goir.IsRuntimeInlineHelper(sym) {
-				return goir.Func{}, false
-			}
-			rtOnce.Do(func() {
-				p, err := d.loadExportGoIR(ctx, cfg, prep, "runtime", diskCache)
-				if err != nil {
-					br.recordErr(fmt.Errorf("dag: materialize runtime body %s: %w", sym, err))
-					return
-				}
-				rtPkg = p
-			})
-			if rtPkg == nil {
-				return goir.Func{}, false
-			}
-			fn := rtPkg.Func(sym)
-			return fn, fn.Valid() && fn.IsDefined()
-		}
-	}
-	return br
+	return &compiler.BodySource{Paths: pkgPaths, Load: func(p string) (*goir.Package, error) {
+		return d.loadExportGoIR(ctx, cfg, prep, p, diskCache)
+	}}
 }
 
 func readAsmSources(node *packages.GraphNode, overlay map[string][]byte) ([]plan9asm.SourceFile, error) {

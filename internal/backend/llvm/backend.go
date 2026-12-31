@@ -76,6 +76,16 @@ var (
 	_ backend.ClangLocator = (*Backend)(nil)
 )
 
+// ActionConfig preserves the resolved toolchain and flags for child compilers.
+func (b *Backend) ActionConfig() backend.ActionConfig {
+	return backend.ActionConfig{ClangPath: b.clangPath, ExtraArgs: slices.Clone(b.extraArgs), TempDir: b.tempDir, CacheDir: b.cacheDir}
+}
+
+// NewForAction binds the LLVM implementation at the executable entry point.
+func NewForAction(cfg backend.ActionConfig) (backend.Backend, error) {
+	return New(Config(cfg))
+}
+
 // New creates a pure-Go textual LLVM IR backend adapter.
 // If cfg.ClangPath is explicitly set and cannot be located, New returns an error.
 // If cfg.ClangPath is empty and clang is not on PATH, New still succeeds so

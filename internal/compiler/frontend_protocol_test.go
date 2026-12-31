@@ -21,7 +21,7 @@ func TestServeCompileABIAndDiagnostics(t *testing.T) {
 		if err := send(&in, "compile", req); err != nil {
 			t.Fatal(err)
 		}
-		if err := Serve(t.Context(), &in, &out); err != nil {
+		if err := Serve(t.Context(), &in, &out, nil); err != nil {
 			t.Fatal(err)
 		}
 		reply, err := receive(&out)

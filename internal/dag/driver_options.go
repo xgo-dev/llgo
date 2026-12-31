@@ -15,15 +15,23 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/cover"
 	"github.com/xgo-dev/llgo/internal/linker"
-	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
+
+// Resolve the environment once, before looking up objects or starting
+// workers. Lowering and replay must use the same value as the cache key.
+func disableDStackForBuild(spec *target.Spec, mode compiler.CoroMode) bool {
+	return mode != compiler.CoroStackless || spec.IsFreestanding() || spec.GOARCH == "wasm" ||
+		spec.GOOS == "wasip1" || spec.GOOS == "js" || spec.WordSize() != 8 || spec.PtrSize() != 8 ||
+		os.Getenv("LLGO_NO_DSTACK") != ""
+}
 
 type parsedNodeFiles struct {
 	node       *packages.GraphNode
@@ -186,6 +194,7 @@ func releasePreparedForLink(prep *preparedBuild) {
 	releaseAllL2Pkgs(prep)
 	prep.l2ByPkg = nil
 	prep.facts = nil
+	prep.factsEncoding = nil
 	prep.nodeByPkg = nil
 	prep.transDepsByPkg = nil
 	prep.effectiveOverlay = nil
@@ -434,7 +443,7 @@ func bindBuildPGO(spec *target.Spec, prof *pgo.Profile) (*target.Spec, func()) {
 		return spec, func() {}
 	}
 	cp := *spec
-	return &cp, inline.BindPGO(&cp, prof)
+	return &cp, compiler.BindPGO(&cp, prof)
 }
 
 func setupBuildPGOAndCover(

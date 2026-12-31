@@ -11,11 +11,36 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
+
+// ExecStats accounts for child calls within a single build, including
+// concurrent package and runtime actions. It is never part of a cache key.
+type ExecStats struct {
+	Processes, BytesSent, BytesReceived atomic.Int64
+	SpawnNanos                          atomic.Int64 // Cumulative time in cmd.Start across all compiler children.
+}
+
+type statsKey struct{}
+
+func WithExecStats(ctx context.Context, stats *ExecStats) context.Context {
+	return context.WithValue(ctx, statsKey{}, stats)
+}
+
+type countedWriter struct {
+	io.Writer
+	bytes *atomic.Int64
+}
+
+func (w countedWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.bytes.Add(int64(n))
+	return n, err
+}
 
 // Exec runs one action per process using a matching compiler from the same
 // toolchain. A failed action is never retried in the driver process.
@@ -28,7 +53,7 @@ func (*Exec) Close() error { return nil }
 
 // The wire format is private to a pair of tools. Protocol changes must not
 // change any of the driver's semantic cache keys.
-const protocolVersion = 8
+const protocolVersion = 9
 
 // Keep the envelope separate from the payload. In particular, never put a
 // complete plan or an already encoded gob inside another gob message.
@@ -105,6 +130,10 @@ func (m *frame) decode(v any) error {
 }
 
 func (e *Exec) invoke(ctx context.Context, kind string, input, output any) error {
+	return e.exchange(ctx, kind, input, output, nil)
+}
+
+func (e *Exec) exchange(ctx context.Context, kind string, input, output any, bodies *BodySource) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -131,15 +160,31 @@ func (e *Exec) invoke(ctx context.Context, kind string, input, output any) error
 		return err
 	}
 	defer out.Close()
+	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("compiler: start %s: %w", kind, err)
 	}
-	err = send(in, kind, input)
-	var msg *frame
-	in.Close()
-	if err == nil {
-		msg, err = receive(out)
+	var writer io.Writer = in
+	var reader io.Reader = out
+	if stats, _ := ctx.Value(statsKey{}).(*ExecStats); stats != nil {
+		stats.Processes.Add(1)
+		stats.SpawnNanos.Add(time.Since(start).Nanoseconds())
+		writer = countedWriter{in, &stats.BytesSent}
+		reader = io.TeeReader(out, countedWriter{io.Discard, &stats.BytesReceived})
 	}
+	enc, dec := writer, reader
+	var msg *frame
+	err = send(enc, kind, input)
+	for err == nil {
+		msg, err = receive(dec)
+		if err != nil || msg.Kind != "body" {
+			break
+		}
+		err = bodies.respond(msg, enc)
+	}
+	// End the conversation even if a body lookup failed. Do not return an
+	// apparently successful result until the child has also exited cleanly.
+	in.Close()
 	out.Close()
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
@@ -158,14 +203,20 @@ func (e *Exec) invoke(ctx context.Context, kind string, input, output any) error
 }
 
 // Serve executes exactly one action. stdin and stdout are reserved for the
-// protocol. Tool failures go to stderr and must cause a non-zero exit.
-func Serve(ctx context.Context, in io.Reader, out io.Writer) error {
-	msg, err := receive(in)
+// protocol. Only emission uses open, which may be nil for other actions.
+// Tool failures go to stderr and must cause a non-zero exit.
+func Serve(ctx context.Context, in io.Reader, out io.Writer, open BackendFactory) error {
+	dec := in
+	msg, err := receive(dec)
 	if err != nil {
 		return err
 	}
 	enc := out
 	switch msg.Kind {
+	case "lower":
+		return serveLower(ctx, msg, dec, enc)
+	case "emit":
+		return serveEmit(ctx, msg, enc, open)
 	case "compile":
 		return serveCompile(ctx, msg, enc)
 	case "analyze":

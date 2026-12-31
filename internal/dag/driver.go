@@ -54,10 +54,14 @@ type StageDurations struct {
 	LLVM           time.Duration
 	Link           time.Duration
 	Total          time.Duration
+
+	// GoIR materialization, action setup and IPC outside Stages 4–6.
+	CodegenOverhead time.Duration
 }
 
 // BuildMetrics exposes cache-hit and stage-timing observability for a build.
 type BuildMetrics struct {
+	CompilerStats            *compiler.ExecStats
 	PlanCacheHit             bool
 	DepSummariesDecoded      int
 	PackagesLoaded           int
@@ -128,7 +132,7 @@ func (d *Driver) compilerAPI() compiler.Compiler {
 	if d.compiler != nil {
 		return d.compiler
 	}
-	return new(compiler.Local)
+	return &compiler.Local{Backend: d.backend}
 }
 
 var _ build.Driver = (*Driver)(nil)
@@ -170,7 +174,7 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 	}
 	var external [32]byte
 	if cfg.Compiler == nil {
-		cfg.Compiler = new(compiler.Local)
+		cfg.Compiler = &compiler.Local{Backend: cfg.Backend}
 	} else if cc, ok := cfg.Compiler.(*compiler.Exec); ok {
 		var err error
 		external, err = externalCompilerID(cc.Path)
@@ -325,7 +329,8 @@ func (d *Driver) buildWithGraph(
 	defer pushBuildVerifyIR(cfg.VerifyIR)()
 
 	totalStart := time.Now()
-	metrics := &BuildMetrics{}
+	metrics := &BuildMetrics{CompilerStats: new(compiler.ExecStats)}
+	ctx = compiler.WithExecStats(ctx, metrics.CompilerStats)
 
 	diskCache, err := d.effectiveDiskCacheForConfig(cfg)
 	if err != nil {
@@ -401,7 +406,10 @@ func (d *Driver) buildWithGraph(
 	}
 	disableShrinkWrap := shouldDisableShrinkWrap(prepared)
 	ltoEnabled = effectiveLTOForShrinkWrap(cfg, ltoEnabled, disableShrinkWrap)
-	baseCodegenCfg := mixCodegenFaultOpts(computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest), disableShrinkWrap, shouldEnableAsyncUnwind(prepared))
+	baseCodegenCfg := computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest, prepared.disableDStack)
+	baseCodegenCfg = mixCodegenFaultOpts(baseCodegenCfg, disableShrinkWrap, shouldEnableAsyncUnwind(prepared))
+	// Synthetic runtime and entry objects bypass the source and IPA caches.
+	baseCodegenCfg = d.compilerKey(baseCodegenCfg)
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, false, true)
 	applyPreparedFaultBackendOpts(&backendOpts, prepared)
 
@@ -546,7 +554,7 @@ func (d *Driver) buildWithGraph(
 
 	if !emitMain {
 		initSyms := collectInitSyms(prepared, gcProf, synthRuntimeHasInit)
-		libInitRef, err := d.getOrBuildLibraryInit(
+		libInitRef, err := d.getOrBuildLibraryInit(ctx,
 			diskCache, prepared.spec, cfg.Mode, initSyms, baseCodegenCfg, backendOpts,
 		)
 		if err != nil {
@@ -560,7 +568,7 @@ func (d *Driver) buildWithGraph(
 		initSyms, entryOpts := planExeEntryMain(prepared, diskCache, cfg, gcProf, synthRuntimeHasInit, hasNativeOrCgo)
 		// Skip synthesizing C `main` if the entry package already exports its own C `main`.
 		if entryL2 := prepared.l2ByPkg[prepared.entryPkgPath]; entryL2 == nil || !entryL2.definesMain {
-			entryRef, err := d.getOrBuildEntryMain(
+			entryRef, err := d.getOrBuildEntryMain(ctx,
 				diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", entryOpts, baseCodegenCfg, backendOpts,
 			)
 			if err != nil {

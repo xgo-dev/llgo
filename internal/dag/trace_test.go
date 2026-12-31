@@ -464,7 +464,8 @@ func TestSharedFlightCancellationIsolation(t *testing.T) {
 	release := make(chan struct{})
 	var runs atomic.Int32
 
-	ctxA, cancelA := context.WithCancel(context.Background())
+	type buildKey struct{}
+	ctxA, cancelA := context.WithCancel(context.WithValue(context.Background(), buildKey{}, "leader"))
 	errACh := make(chan error, 1)
 	go func() {
 		_, _, err := f.Do(ctxA, "shared-key", func(runCtx context.Context) (int, error) {
@@ -472,6 +473,9 @@ func TestSharedFlightCancellationIsolation(t *testing.T) {
 			close(started)
 			select {
 			case <-release:
+				if got := runCtx.Value(buildKey{}); got != "leader" {
+					t.Errorf("shared work lost initiating build context, got %v", got)
+				}
 				return 42, nil
 			case <-runCtx.Done():
 				return 0, runCtx.Err()
