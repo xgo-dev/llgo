@@ -139,6 +139,7 @@ func (d *Driver) buildRuntimeUnitCGU(
 	if err := opt.RunOn(work, facts, opt.Options{
 		Target:        spec,
 		DisableInline: rtGC.DisableInline || rtGC.DisableOpt,
+		Race:          cfg.Race,
 	}); err != nil {
 		return nil, fmt.Errorf("dag: stage 4 opt pure-Go runtime: %w", err)
 	}

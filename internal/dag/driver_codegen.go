@@ -90,6 +90,7 @@ func (d *Driver) lowerPackageToCGU(
 		DisableInline:   pkgGC.DisableInline || pkgGC.DisableOpt,
 		FastO0:          fastO0,
 		OptimizeSize:    pkgOptSize,
+		Race:            cfg.Race,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 4 opt %s: %w", pkgPath, err)
 	}

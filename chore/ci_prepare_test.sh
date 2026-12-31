@@ -414,6 +414,17 @@ compat_path = os.path.join(root, ".github/workflows/compat.yml")
 with open(compat_path, "r", encoding="utf-8") as fh:
     compat_data = yaml.safe_load(fh)
 compat_on = compat_data.get("on", compat_data.get(True, {}))
+compat_pr = compat_on.get("pull_request") or {}
+assert compat_pr.get("branches") == ["dev"], f"compat.yml pull_request.branches={compat_pr.get('branches')!r} want ['dev']"
+compat_pr_types = set(compat_pr.get("types") or [])
+assert compat_pr_types == want_pr_types, f"compat.yml pull_request.types={sorted(compat_pr_types)} want={sorted(want_pr_types)}"
+assert "ready_for_review" not in compat_pr_types, "compat.yml pull_request.types must not include ready_for_review"
+compat_conc = compat_data.get("concurrency") or {}
+assert "pull_request" in str(compat_conc.get("cancel-in-progress", "")) and "push" in str(compat_conc.get("cancel-in-progress", "")), (
+    f"compat.yml concurrency.cancel-in-progress must cancel both push and pull_request: {compat_conc!r}"
+)
+print(f"PASS [compat.yml PR alignment]: pull_request branches=['dev'], types={sorted(compat_pr_types)}, concurrency aligned")
+
 suite_opts = set(
     ((compat_on.get("workflow_dispatch") or {}).get("inputs") or {})
     .get("suite", {})
@@ -425,6 +436,72 @@ assert required_suites.issubset(suite_opts), f"compat.yml missing suite options:
 print(f"PASS [compat.yml suites]: {sorted(suite_opts)}")
 
 compat_jobs = compat_data.get("jobs", {})
+prep_out = compat_jobs["prepare"].get("outputs") or {}
+assert "run_code_ci" in prep_out and "suite" in prep_out, f"compat.yml prepare outputs missing run_code_ci/suite: {prep_out}"
+prep_run = "\n".join(str(s.get("run", "")) for s in compat_jobs["prepare"]["steps"])
+assert "ci_prepare_classify.sh" in prep_run and "suite=none" in prep_run, (
+    "compat.yml prepare must call ci_prepare_classify.sh and set suite=none on doc-only PRs"
+)
+assert "linux-arm64" not in compat_jobs, "linux-arm64 must be split into parallel linux-arm64-packages and linux-arm64-gate"
+for arm_job in ("linux-arm64-packages", "linux-arm64-gate"):
+    assert arm_job in compat_jobs, f"compat.yml missing {arm_job}"
+    assert compat_jobs[arm_job].get("if") == "needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'arm64'", (
+        f"{arm_job}.if unexpected: {compat_jobs[arm_job].get('if')!r}"
+    )
+    assert compat_jobs[arm_job].get("runs-on") == "ubuntu-24.04-arm", f"{arm_job} must run on ubuntu-24.04-arm"
+print("PASS [compat.yml linux-arm64 split]: parallel linux-arm64-packages + linux-arm64-gate verified")
+
+compat_gate = compat_jobs.get("compat-gate") or {}
+assert compat_gate.get("name") == "Full Compatibility gate", f"unexpected compat-gate name: {compat_gate.get('name')!r}"
+assert compat_gate.get("if") == "always()", f"compat-gate.if must be always(), got {compat_gate.get('if')!r}"
+compat_gate_needs = set(compat_gate.get("needs") or [])
+want_compat_gate_needs = set(compat_jobs.keys()) - {"compat-gate"}
+assert compat_gate_needs == want_compat_gate_needs, (
+    f"compat-gate needs={sorted(compat_gate_needs)} want={sorted(want_compat_gate_needs)}"
+)
+compat_gate_run = str(compat_gate["steps"][0]["run"])
+compat_gate_base = {
+    "EVENT_NAME": "pull_request",
+    "PREPARE_RESULT": "success",
+    "RUN_CODE_CI": "true",
+    "SUITE": "all",
+    "COMPAT_STD_RESULT": "success",
+    "COMPAT_TSAN_RESULT": "success",
+    "COMPAT_GOROOT_RESULT": "skipped",
+    "COMPAT_EXTRAS_RESULT": "success",
+    "WINDOWS_STD_RESULT": "success",
+    "WINDOWS_GOROOT_E2E_RESULT": "success",
+    "LINUX_ARM64_PACKAGES_RESULT": "success",
+    "LINUX_ARM64_GATE_RESULT": "success",
+    "EMBEDDED_WASM_RESULT": "success",
+    "SELF_HOST_RESULT": "success",
+    "MACOS_COMPAT_RESULT": "skipped",
+}
+compat_gate_cases = [
+    ("pr_all_required_success_pass", 0, {}),
+    ("pr_tsan_failure_fail", 1, {"COMPAT_TSAN_RESULT": "failure"}),
+    ("pr_arm64_gate_skipped_fail", 1, {"LINUX_ARM64_GATE_RESULT": "skipped"}),
+    ("pr_cancelled_fail", 1, {"SELF_HOST_RESULT": "cancelled"}),
+    ("pr_doc_only_skip_pass", 0, {
+        "RUN_CODE_CI": "false", "SUITE": "none",
+        "COMPAT_STD_RESULT": "skipped", "COMPAT_TSAN_RESULT": "skipped",
+        "COMPAT_EXTRAS_RESULT": "skipped", "WINDOWS_STD_RESULT": "skipped",
+        "WINDOWS_GOROOT_E2E_RESULT": "skipped", "LINUX_ARM64_PACKAGES_RESULT": "skipped",
+        "LINUX_ARM64_GATE_RESULT": "skipped", "EMBEDDED_WASM_RESULT": "skipped",
+        "SELF_HOST_RESULT": "skipped",
+    }),
+    ("schedule_macos_skipped_fail", 1, {"EVENT_NAME": "schedule", "MACOS_COMPAT_RESULT": "skipped"}),
+    ("schedule_all_including_macos_pass", 0, {"EVENT_NAME": "schedule", "MACOS_COMPAT_RESULT": "success"}),
+]
+for name, want_rc, overrides in compat_gate_cases:
+    env = os.environ.copy()
+    env.update(compat_gate_base)
+    env.update(overrides)
+    proc = subprocess.run(["bash", "-c", compat_gate_run], env=env, capture_output=True, text=True)
+    assert proc.returncode == want_rc, (
+        f"compat-gate [{name}]: rc={proc.returncode} want={want_rc}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+print(f"PASS [compat-gate]: needs={sorted(compat_gate_needs)} and {len(compat_gate_cases)} evaluation cases verified")
 assert compat_jobs["compat-std"]["strategy"]["matrix"]["shard"] == [1, 2, 3, 4], "compat-std must have 4 shards"
 assert compat_jobs["windows-std"]["strategy"]["matrix"]["shard"] == [1, 2, 3], "windows-std must have 3 shards"
 goroot_inc = compat_jobs["compat-goroot"]["strategy"]["matrix"]["include"]
@@ -486,18 +563,18 @@ want_tsan_pkgs = [
 assert tsan_list == want_tsan_pkgs, f"ci_compat_tsan.sh --list-only={tsan_list}, want {want_tsan_pkgs}"
 print(f"PASS [compat-tsan]: wired in compat.yml and covers {len(tsan_list)} core concurrency packages")
 
-# Verify minimal macOS runner policy: no macOS job runs on push, and no macOS matrix fan-out.
+# Verify minimal macOS runner policy: no macOS job runs on push or pull_request, and no macOS matrix fan-out.
 for jname, jcfg in compat_jobs.items():
     runs_on = str(jcfg.get("runs-on", ""))
     if "macos" in runs_on.lower():
         jif = str(jcfg.get("if", ""))
-        assert "schedule" in jif and "push" not in jif, (
-            f"macOS job {jname!r} must only run on schedule/workflow_dispatch, not push: {jif!r}"
+        assert "schedule" in jif and "workflow_dispatch" in jif and "push" not in jif and "pull_request" not in jif, (
+            f"macOS job {jname!r} must only run on schedule/workflow_dispatch (never push or pull_request): {jif!r}"
         )
         assert "matrix" not in (jcfg.get("strategy") or {}), (
             f"macOS job {jname!r} must not fan out a matrix"
         )
-print("PASS [compat.yml macOS policy]: zero macOS jobs on push, no macOS matrix fan-out")
+print("PASS [compat.yml macOS policy]: zero macOS jobs on push/pull_request, no macOS matrix fan-out")
 
 # Verify ci_compat_goroot.sh --print-xfail produces valid YAML with zero duplicates and zero overlap with notapplicable.yaml.
 xfail_proc = subprocess.run(

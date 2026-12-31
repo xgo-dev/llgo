@@ -8,7 +8,7 @@ import "unsafe"
 func rawSyscall6(num, a1, a2, a3, a4, a5, a6 uintptr) uintptr
 
 //go:nosplit
-func osAllocPages(size uintptr) unsafe.Pointer {
+func linuxRawAllocPages(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return nil
 	}

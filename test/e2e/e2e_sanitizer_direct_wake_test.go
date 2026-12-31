@@ -1,7 +1,9 @@
 package e2e
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -450,4 +452,133 @@ func main() {
 	println("LOCKED_FIN_GC_OK", total.Load())
 }
 `, "LOCKED_FIN_GC_OK")
+}
+
+// TestSanitizerTSanSubprocessExecUnderConcurrency guards concurrent os/exec
+// subprocess spawning (Linux COW clone + execve, Darwin fork + execve) under
+// ThreadSanitizer while background goroutines actively churn channels, heap
+// allocations, and GC cycles.
+func TestSanitizerTSanSubprocessExecUnderConcurrency(t *testing.T) {
+	t.Parallel()
+	clangPath := requireClang(t)
+	if !probeClangSanitizerRuntime(t, clangPath, "-fsanitize=thread") {
+		if os.Getenv("CI") != "" && runtime.GOOS == "linux" {
+			t.Fatal("CI on Linux requires working ThreadSanitizer runtime")
+		}
+		t.Skip("host clang lacks working ThreadSanitizer runtime")
+	}
+	symEnv := tsanSymbolizerEnv(clangPath)
+
+	modDir := t.TempDir()
+	writeTestFile(t, modDir, "go.mod", "module example.com/tsanexec\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+func main() {
+	if os.Getenv("LLGO_TSAN_SUBPROC_CHILD") == "1" {
+		fmt.Println("CHILD_OK")
+		return
+	}
+
+	runtime.GOMAXPROCS(4)
+	exe, err := os.Executable()
+	if err != nil {
+		panic(err)
+	}
+
+	var stop atomic.Bool
+	var churnWG sync.WaitGroup
+	ch := make(chan []byte, 16)
+
+	// Background goroutine/channel/allocation/GC churn so rtMultiM, gcPhase,
+	// and concurrent marking are active during every fork/clone + execve.
+	for range 2 {
+		churnWG.Add(1)
+		go func() {
+			defer churnWG.Done()
+			for i := 0; !stop.Load(); i++ {
+				buf := make([]byte, 256)
+				buf[0] = byte(i)
+				select {
+				case ch <- buf:
+				default:
+				}
+				if i&63 == 63 {
+					runtime.GC()
+				}
+			}
+		}()
+	}
+	churnWG.Add(1)
+	go func() {
+		defer churnWG.Done()
+		var mu sync.Mutex
+		var sink int
+		for !stop.Load() {
+			select {
+			case b := <-ch:
+				mu.Lock()
+				sink += len(b)
+				mu.Unlock()
+			default:
+				runtime.Gosched()
+			}
+		}
+		_ = sink
+	}()
+
+	const workers = 4
+	const iters = 4
+	var execWG sync.WaitGroup
+	var completed atomic.Int32
+	for w := range workers {
+		execWG.Add(1)
+		go func(id int) {
+			defer execWG.Done()
+			for i := range iters {
+				cmd := exec.Command(exe)
+				cmd.Env = append(os.Environ(), "LLGO_TSAN_SUBPROC_CHILD=1")
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					panic(fmt.Sprintf("worker %d iter %d exec failed: %v\n%s", id, i, err, string(out)))
+				}
+				if !strings.Contains(string(out), "CHILD_OK") {
+					panic(fmt.Sprintf("worker %d iter %d unexpected child output: %q", id, i, string(out)))
+				}
+				completed.Add(1)
+			}
+		}(w)
+	}
+	execWG.Wait()
+	stop.Store(true)
+	churnWG.Wait()
+
+	if completed.Load() != workers*iters {
+		panic("subprocess count mismatch")
+	}
+	println("SUBPROC_EXEC_OK", completed.Load())
+}
+`)
+
+	binPath, _ := llgoBuild(t, buildOpts{
+		Dir:    modDir,
+		Output: filepath.Join(t.TempDir(), "tsanexec"),
+		Opt:    "-O1",
+		GC:     "precise",
+		Coro:   "stackless",
+		Race:   true,
+	})
+	got := runSanitizerBinary(t, binPath, symEnv...)
+	if strings.Contains(got, "ThreadSanitizer") || !strings.Contains(got, "SUBPROC_EXEC_OK") {
+		t.Fatalf("TestSanitizerTSanSubprocessExecUnderConcurrency unexpected output:\n%s", got)
+	}
 }

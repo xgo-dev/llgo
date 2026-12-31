@@ -22,6 +22,7 @@ type rtASTFunc struct {
 	decl     *ast.FuncDecl
 	noSplit  bool
 	noInline bool
+	noRace   bool
 	noWB     bool
 	noWBRec  bool
 }

@@ -75,8 +75,31 @@ mkdir -p "$CACHE_DIR"
 LLGO_ABS="$(cd "$(dirname "$LLGO_BIN")" && pwd)/$(basename "$LLGO_BIN")"
 CACHE_ABS="$(cd "$CACHE_DIR" && pwd)"
 
+# Auto-detect llvm-symbolizer so any ThreadSanitizer warning prints symbolized
+# Go/runtime stack frames rather than raw module offsets.
+if [[ "${TSAN_OPTIONS:-}" != *external_symbolizer_path=* ]]; then
+  TSAN_SYMBOLIZER=""
+  for cand in \
+    "$(command -v llvm-symbolizer 2>/dev/null || true)" \
+    "$(command -v llvm-symbolizer-23 2>/dev/null || true)" \
+    "/usr/lib/llvm-23/bin/llvm-symbolizer" \
+    "$(clang_bin="$(command -v clang 2>/dev/null || true)"; [[ -n "$clang_bin" ]] && printf '%s/llvm-symbolizer' "$(dirname "$clang_bin")" || true)"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      TSAN_SYMBOLIZER="$cand"
+      break
+    fi
+  done
+  if [[ -n "$TSAN_SYMBOLIZER" ]]; then
+    if [[ -n "${TSAN_OPTIONS:-}" ]]; then
+      export TSAN_OPTIONS="${TSAN_OPTIONS}:external_symbolizer_path=${TSAN_SYMBOLIZER}"
+    else
+      export TSAN_OPTIONS="external_symbolizer_path=${TSAN_SYMBOLIZER}"
+    fi
+  fi
+fi
+
 START_TS="$(date +%s)"
-echo "==> [compat-tsan] pkgs=${#TSAN_PKGS[@]} llgo=${LLGO_ABS} cache=${CACHE_ABS}"
+echo "==> [compat-tsan] pkgs=${#TSAN_PKGS[@]} llgo=${LLGO_ABS} cache=${CACHE_ABS} symbolizer=${TSAN_SYMBOLIZER:-preset/none}"
 
 (
   cd "$REPO_ROOT/test"
@@ -112,7 +135,25 @@ for pkg in "${TSAN_PKGS[@]}"; do
   else
     PKG_STATUSES+=("FAIL(rc=${RC})")
     FAILURES=$((FAILURES + 1))
-    echo "==> [compat-tsan] FAIL ${pkg} (rc=${RC}, ${DT}s) -- last 150 lines:" >&2
+    echo "==> [compat-tsan] FAIL ${pkg} (rc=${RC}, ${DT}s) -- failed tests summary:" >&2
+    grep -E '^--- FAIL:' "$LOG_FILE" >&2 || true
+    if grep -q 'WARNING: ThreadSanitizer:' "$LOG_FILE"; then
+      echo "==> [compat-tsan] First 2 ThreadSanitizer reports for ${pkg}:" >&2
+      awk '
+        /^WARNING: ThreadSanitizer:/ {
+          if (seen >= 2) exit
+          seen++
+          printing = 1
+          lines = 0
+        }
+        printing {
+          print
+          lines++
+          if (/^==================$/ || lines >= 120) printing = 0
+        }
+      ' "$LOG_FILE" >&2 || true
+    fi
+    echo "==> [compat-tsan] Last 150 lines for ${pkg}:" >&2
     tail -n 150 "$LOG_FILE" >&2 || true
   fi
 done

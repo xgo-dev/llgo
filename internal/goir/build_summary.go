@@ -251,6 +251,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 		IsRoot:      isMain || f.IsExported() || f.IsWeak() || p.Policy().SeedAllFuncsInReach(),
 		NoInterface: f.IsNoInterface(),
 		IsNoSplit:   f.IsNoSplit(),
+		IsNoRace:    f.IsNoRace(),
 		ParamCount:  paramCount,
 	}
 	if !f.IsDecl() && !f.IsNoInterface() {
