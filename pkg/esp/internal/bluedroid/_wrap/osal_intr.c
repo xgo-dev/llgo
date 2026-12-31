@@ -256,7 +256,54 @@ __attribute__((used)) void llgo_osal_exc_report(uintptr_t sp) {
     }
 }
 
-__attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
+/* Stack frames handed to llgo_osal_exc_report_full. Three RISC-V entries
+ * pass their saved frame here and each saves a different register set at
+ * different word slots, so the reporter walks a per-entry table instead of
+ * a fixed name list: the fixed list mis-named the 16-word direct trap frame
+ * (its first word is ra, not sp0) and read past it into the interrupted
+ * stack, printing stack words as s0..t6. Keep these tables in lockstep
+ * with the entry asm below. */
+#define OSAL_EXC_FRAME_TRAP 0u /* llgo_osal_trap_entry: [ra,a0..a7,t0..t6] */
+#define OSAL_EXC_FRAME_PORT 1u /* llgo_osal_isr_port_entry: 0x90 bytes */
+#define OSAL_EXC_FRAME_EXC  2u /* llgo_osal_exc_entry: sp0 first, 30 words */
+
+typedef struct {
+    const char *name;
+    uint8_t word;
+} osal_exc_reg_t;
+
+static const osal_exc_reg_t s_exc_regs_trap[] = {
+    {"ra", 0}, {"a0", 1}, {"a1", 2}, {"a2", 3}, {"a3", 4}, {"a4", 5},
+    {"a5", 6}, {"a6", 7}, {"a7", 8}, {"t0", 9}, {"t1", 10}, {"t2", 11},
+    {"t3", 12}, {"t4", 13}, {"t5", 14}, {"t6", 15},
+};
+
+/* The port entry saves all of x1-x31: word 0 is padding, the interrupted
+ * sp sits at word 2, mepc/mstatus at 0x80/0x84. */
+static const osal_exc_reg_t s_exc_regs_port[] = {
+    {"ra", 1}, {"sp0", 2}, {"gp", 3}, {"tp", 4},
+    {"t0", 5}, {"t1", 6}, {"t2", 7}, {"s0", 8}, {"s1", 9},
+    {"a0", 10}, {"a1", 11}, {"a2", 12}, {"a3", 13}, {"a4", 14},
+    {"a5", 15}, {"a6", 16}, {"a7", 17},
+    {"s2", 18}, {"s3", 19}, {"s4", 20}, {"s5", 21}, {"s6", 22},
+    {"s7", 23}, {"s8", 24}, {"s9", 25}, {"s10", 26}, {"s11", 27},
+    {"t3", 28}, {"t4", 29}, {"t5", 30}, {"t6", 31},
+    {"mepc", 32}, {"mstatus", 33},
+};
+
+/* The exc entry's words 12/13 hold the two scratch registers its asm used
+ * to switch onto s_exc_stack, not the interrupted t0..t2. */
+static const osal_exc_reg_t s_exc_regs_exc[] = {
+    {"sp0", 0}, {"ra", 1}, {"gp", 2}, {"tp", 3},
+    {"a0", 4}, {"a1", 5}, {"a2", 6}, {"a3", 7}, {"a4", 8}, {"a5", 9},
+    {"a6", 10}, {"a7", 11}, {"scr12", 12}, {"scr13", 13},
+    {"s0", 14}, {"s1", 15}, {"s2", 16}, {"s3", 17}, {"s4", 18},
+    {"s5", 19}, {"s6", 20}, {"s7", 21}, {"s8", 22}, {"s9", 23},
+    {"s10", 24}, {"s11", 25}, {"t3", 26}, {"t4", 27}, {"t5", 28},
+    {"t6", 29},
+};
+
+__attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp, uint32_t frame) {
     static const char hex[] = "0123456789abcdef";
     extern void llgo_early_write(const char *s, uint32_t n);
     uint32_t mcause, mepc, mtval, mtvec;
@@ -265,12 +312,15 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
     __asm__ volatile("csrr %0, mtval" : "=r"(mtval));
     __asm__ volatile("csrr %0, mtvec" : "=r"(mtvec));
     uintptr_t *f = (uintptr_t *)sp;
-    static const char *names[32] = {
-        "sp0", "ra", "gp", "tp", "a0", "a1", "a2", "a3",
-        "a4", "a5", "a6", "a7", "t1", "t2", "s0", "s1",
-        "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9",
-        "s10", "s11", "t3", "t4", "t5", "t6", "x30", "x31",
-    };
+    const osal_exc_reg_t *regs = s_exc_regs_trap;
+    uint32_t nregs = (uint32_t)(sizeof(s_exc_regs_trap) / sizeof(s_exc_regs_trap[0]));
+    if (frame == OSAL_EXC_FRAME_PORT) {
+        regs = s_exc_regs_port;
+        nregs = (uint32_t)(sizeof(s_exc_regs_port) / sizeof(s_exc_regs_port[0]));
+    } else if (frame == OSAL_EXC_FRAME_EXC) {
+        regs = s_exc_regs_exc;
+        nregs = (uint32_t)(sizeof(s_exc_regs_exc) / sizeof(s_exc_regs_exc[0]));
+    }
     char b[64];
     int i = 0;
     const char *p = "EXC mc=";
@@ -282,31 +332,17 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
     }
     b[i++] = '\n';
     write(1, b, (size_t)i);
-    for (int k = 0; k < 30; k++) {
-        static const char *vnames[30] = {
-            "sp0", "ra", "gp", "tp", "a0", "a1", "a2", "a3",
-            "a4", "a5", "a6", "a7", "t0", "t1", "t2", "s0",
-            "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8",
-            "s9", "s10", "s11", "t3", "t4", "t5",
-        };
+    for (uint32_t k = 0; k < nregs; k++) {
         int idx = 0;
-        const char *nm = vnames[k];
+        const char *nm = regs[k].name;
         while (*nm) b[idx++] = *nm++;
         b[idx++] = '=';
-        uint32_t v = (uint32_t)f[k];
+        uint32_t v = (uint32_t)f[regs[k].word];
         for (int d = 7; d >= 0; d--) b[idx++] = hex[(v >> (4 * d)) & 0xf];
-        b[idx++] = ((k & 1) == 1) ? '\n' : ' ';
+        b[idx++] = ((k & 1u) == 1u) ? '\n' : ' ';
         write(1, b, (size_t)idx);
     }
-    for (int k = 30; k < 32; k++) {
-        int idx = 0;
-        b[idx++] = 't'; b[idx++] = '0' + (k - 30) + 5; /* t5/t6 */
-        b[idx++] = '=';
-        uint32_t v = (uint32_t)f[k];
-        for (int d = 7; d >= 0; d--) b[idx++] = hex[(v >> (4 * d)) & 0xf];
-        b[idx++] = '\n';
-        write(1, b, (size_t)idx);
-    }
+    if ((nregs & 1u) != 0u) write(1, "\n", 1);
     /* Faulting code window: 64 bytes before and after mepc, so the ROM
      * function that dereferenced the NULL pointer can be disassembled
      * offline (the ROM region is readable, just not symbolized). */
@@ -323,41 +359,31 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
             write(1, b, 21);
         }
     }
-    for (int k = 0; k < 32; k += 4) {
-        i = 0;
-        for (int j = 0; j < 4; j++) {
-            int idx = k + j;
-            const char *nm = names[idx];
-            while (*nm) b[i++] = *nm++;
-            b[i++] = '=';
-            uint32_t v = (uint32_t)f[idx];
-            for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
-            b[i++] = ' ';
-        }
-        b[i++] = '\n';
-        write(1, b, (size_t)i);
-        }
     /* Interrupted-context stack window: the return-address chain lives at
      * sp0; the registers alone can carry a corrupted ra. */
     {
-        uintptr_t sp0 = f[0];
+        uintptr_t sp0 = frame == OSAL_EXC_FRAME_PORT ? f[2]
+                      : frame == OSAL_EXC_FRAME_EXC ? f[0]
+                      : sp + 64u; /* the direct frame's interrupted sp */
         uintptr_t *st = (uintptr_t *)sp0;
-        for (int k = 0; k < 96; k += 4) {
-            i = 0;
-            b[i++] = 'S';
-            b[i++] = 'T';
-            b[i++] = ' ';
-            b[i++] = hex[(k >> 8) & 0xf];
-            b[i++] = hex[(k >> 4) & 0xf];
-            b[i++] = hex[k & 0xf];
-            b[i++] = ':';
-            for (int j = 0; j < 4; j++) {
-                uint32_t v = (uint32_t)st[k + j];
+        if (sp0 >= 0x2f000000u && sp0 < 0x2f080000u) {
+            for (int k = 0; k < 96; k += 4) {
+                i = 0;
+                b[i++] = 'S';
+                b[i++] = 'T';
                 b[i++] = ' ';
-                for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
+                b[i++] = hex[(k >> 8) & 0xf];
+                b[i++] = hex[(k >> 4) & 0xf];
+                b[i++] = hex[k & 0xf];
+                b[i++] = ':';
+                for (int j = 0; j < 4; j++) {
+                    uint32_t v = (uint32_t)st[k + j];
+                    b[i++] = ' ';
+                    for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
+                }
+                b[i++] = '\n';
+                write(1, b, (size_t)i);
             }
-            b[i++] = '\n';
-            write(1, b, (size_t)i);
         }
     }
     /* Fault-time coexist dispatch state: ROM coex_hw_timer_set jumps through
@@ -648,6 +674,7 @@ __attribute__((naked, aligned(64), section(".iram1.osal_isr"))) void llgo_osal_t
         "   mret\n"
         "1: j 1b\n"
         "2: mv a0, sp\n"
+        "   li a1, 0\n" /* OSAL_EXC_FRAME_TRAP */
         "   call llgo_osal_exc_report_full\n"
         "   la t0, llgo_osal_prev_mtvec\n"
         "lw t0, 0(t0)\n"
@@ -759,6 +786,7 @@ __attribute__((naked, aligned(64), section(".iram1.osal_isr"))) void llgo_osal_i
          * table produced exactly the mid-instruction jumps we chased). */
         "bltz a0, 5f\n"
         "   mv a0, sp\n"
+        "   li a1, 1\n" /* OSAL_EXC_FRAME_PORT */
         "   call llgo_osal_exc_report_full\n"
         "5:\n"
         /* Dispatch directly through s_rom_slots[] in C — avoids relying on a
@@ -1126,6 +1154,7 @@ __asm__(
 "    sw   t5, 112(sp)\n"
 "    sw   t6, 116(sp)\n"
 "    mv   a0, sp\n"
+"    li   a1, 2\n" /* OSAL_EXC_FRAME_EXC */
 "    lui  t1, %hi(llgo_osal_exc_report_full)\n"
 "    addi t1, t1, %lo(llgo_osal_exc_report_full)\n"
 "    jalr ra, 0(t1)\n"
