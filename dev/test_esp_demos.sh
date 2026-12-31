@@ -153,6 +153,16 @@ for entry in "${demos[@]}"; do
 	if (cd "$root/_demo/$dir" && "$root/dev/llgo.sh" build \
 		-target "$target" -goroutine-stack-size 8192 "${extra[@]}" -obin \
 		-o "$out/$name" .) >"$log" 2>&1; then
+		# The Xtensa -bool workaround is not a feature the ARM target machine
+		# that runs the in-process LLVM pass pipeline knows; if it is stamped
+		# before that pipeline every function warns.  Treat the warning as a
+		# build failure so a regression cannot hide in the log.
+		if grep -q "not a recognized feature" "$log"; then
+			echo "FAIL $name ($label): target-features warning in build log"
+			grep -m 3 "not a recognized feature" "$log" | sed 's/^/  /'
+			failed=$((failed + 1))
+			continue
+		fi
 		# The ESP32-S3 and ESP32-C3 flash profiles route the allow-listed Go
 		# tables into the DROM window: verify in the image that the section
 		# stayed read-only and that no pointer table was moved there.

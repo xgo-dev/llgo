@@ -4370,7 +4370,6 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	})
 	applySizeOptimizationAttributes(ret.Module(), ctx.buildConf.OptLevel, ctx.crossCompile.LLVMTarget)
 	applyESPDromDataSections(ctx, ret.Module())
-	applyXtensaTargetFeatures(ctx, ret.Module())
 	printCmds := ctx.shouldPrintCommands(verbose)
 	if ctx.mode != ModeGen {
 		if aPkg.AltPkg == nil || llruntime.HasAdditiveAltPkg(pkgPath) {
@@ -4404,6 +4403,13 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	dropUnusedWindowsTestMain(ctx, aPkg, ret.Module())
 	emitFuncInfoEntrySites(ctx, ret)
 	ret.ApplyTargetBaseline()
+	// The Xtensa -bool workaround is a feature flag only the Xtensa code
+	// generator knows. The in-process pass pipeline runs on the host LLVM
+	// target machine (the embedded target keeps the armv7 backend triple
+	// there, see ssa/target.go), so the attribute has to be stamped after
+	// those passes: before them every package compilation printed
+	// "'-bool' is not a recognized feature for this target".
+	applyXtensaTargetFeatures(ctx, ret.Module())
 	// ModeGen callers consume the in-memory LLVM module directly. They do not
 	// need cgo/link objects or a package archive for a later link step.
 	if ctx.mode == ModeGen {
@@ -5460,12 +5466,26 @@ func applyXtensaTargetFeatures(ctx *context, mod gllvm.Module) {
 	if !strings.HasPrefix(ctx.crossCompile.LLVMTarget, "xtensa") {
 		return
 	}
-	attr := mod.Context().CreateStringAttribute("target-features", "-bool")
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
 		if fn.IsDeclaration() {
 			continue
 		}
-		fn.AddFunctionAttr(attr)
+		// Merge with an existing target-features string instead of replacing
+		// it: LLVM's attribute set keeps one value per key.
+		features := "-bool"
+		for _, attr := range fn.GetFunctionAttributes() {
+			if attr.IsString() && attr.GetStringKind() == "target-features" {
+				existing := attr.GetStringValue()
+				switch {
+				case slices.Contains(strings.Split(existing, ","), "-bool"):
+					features = existing
+				case existing != "":
+					features = existing + ",-bool"
+				}
+				break
+			}
+		}
+		fn.AddFunctionAttr(mod.Context().CreateStringAttribute("target-features", features))
 	}
 }
 
