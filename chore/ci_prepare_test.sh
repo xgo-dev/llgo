@@ -431,6 +431,9 @@ setup_clang_raw = open(os.path.join(root, ".github/actions/setup-clang/action.ym
 assert "llgo-llvm-slim-" in setup_clang_raw and "llgo-llvm-archives" not in setup_clang_raw, (
     "setup-clang must cache the extracted slim Windows LLVM directory rather than re-extracting the .tar.xz archive"
 )
+assert '"llvm-config.exe"' in setup_clang_raw and "llvm-config --version" in setup_clang_raw, (
+    "setup-clang must keep and verify llvm-config.exe in the slim Windows toolchain"
+)
 print("PASS [package discovery, windows LPT & defender/slim-llvm]: verified")
 
 # 11. Validate compat.yml workflow invariants and sharded compat runners.

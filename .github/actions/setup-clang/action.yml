@@ -140,7 +140,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ runner.tool_cache }}\llgo-llvm\clang+llvm-${{ inputs.windows-llvm-version }}-${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}-pc-windows-msvc
-        key: llgo-llvm-slim-${{ inputs.windows-llvm-version }}-${{ runner.arch }}-16af0591-fa5a25df-v1
+        key: llgo-llvm-slim-${{ inputs.windows-llvm-version }}-${{ runner.arch }}-16af0591-fa5a25df-v2
 
     - name: Install LLVM 23 on Windows
       if: runner.os == 'Windows'
@@ -211,7 +211,7 @@ runs:
             "llvm-nm.exe", "llvm-objcopy.exe", "llvm-strip.exe", "llvm-objdump.exe",
             "llvm-readobj.exe", "llvm-readelf.exe", "llvm-dwarfdump.exe", "llvm-symbolizer.exe",
             "llvm-profdata.exe", "llvm-cov.exe", "llvm-as.exe", "llvm-dis.exe",
-            "llvm-extract.exe", "llc.exe", "opt.exe"
+            "llvm-extract.exe", "llvm-config.exe", "llc.exe", "opt.exe"
           )
           $srcBin = Join-Path $extractedRoot.FullName "bin"
           foreach ($name in $keepBins) {
@@ -255,6 +255,9 @@ runs:
           ld.lld --version
         elif command -v lld-link >/dev/null 2>&1; then
           lld-link --version
+        fi
+        if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+          llvm-config --version
         fi
         key="$(printf '%s' "$raw" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//; s/-$//' | cut -c1-48)"
         echo "clang-version=${key:-clang-${LLVM_MAJOR}}" >> "$GITHUB_OUTPUT"
