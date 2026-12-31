@@ -14,11 +14,9 @@ func CheckPrevException() {
 	cCheckRTCExc()
 }
 
-type c3s3Target struct{}
+func targetEnsureBoot() {}
 
-func (c3s3Target) ensureBoot() {}
-
-func (c3s3Target) preInit(logLevel uint32) {
+func targetPreInit(logLevel uint32) {
 	cISRTablesInit()
 	if !schedStarted {
 		startSchedTicker()
@@ -38,9 +36,9 @@ func (c3s3Target) preInit(logLevel uint32) {
 	cIntRestore(mask)
 }
 
-func (c3s3Target) initDriver() int32 { return cWiFiInit() }
+func targetInitDriver() int32 { return cWiFiInit() }
 
-func (c3s3Target) postInit() {
+func targetPostInit() {
 	cWiFiInitCompleted()
 	cWiFiIntToLevel()
 	wifiInitDone.Store(1)
@@ -48,10 +46,8 @@ func (c3s3Target) postInit() {
 	cNetifInitNetstackCB()
 }
 
-func (c3s3Target) startSettlePasses() int    { return postStartMaxPasses }
-func (c3s3Target) startedBeforeSettle() bool { return false }
-
-var wifiTargetOps wifiTarget = c3s3Target{}
+func targetStartSettlePasses() int    { return postStartMaxPasses }
+func targetStartedBeforeSettle() bool { return false }
 
 //export espradio_on_wifi_event
 func espradio_on_wifi_event(eventID int32, data unsafe.Pointer) {

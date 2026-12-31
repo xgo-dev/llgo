@@ -4,32 +4,26 @@ package radio
 
 import "time"
 
-// wifiTarget is the thin per-target half of the WiFi lifecycle. Hardware
-// clocks, ISR setup, blob/supplicant bring-up and the start-phase settle
-// timing stay in the target implementation; the CAS/rollback and shared
-// mode/country/PS/TX-gate ordering live here.
-type wifiTarget interface {
-	ensureBoot()
-	preInit(logLevel uint32)
-	initDriver() int32
-	postInit()
-	startSettlePasses() int
-	startedBeforeSettle() bool
-}
+// The thin per-target half of the WiFi lifecycle is a set of build-tag
+// selected hooks rather than a package-level interface value: this package is
+// only blank-imported by pkg/esp/wifi, and the bare-metal image omits
+// radio.init, so a non-constant global such as an interface table would stay
+// nil. Hardware clocks, ISR setup, blob/supplicant bring-up and the
+// start-phase settle timing stay in the target file; the CAS/rollback and
+// shared mode/country/PS/TX-gate ordering live here.
 
 // Enable brings up the WiFi hardware and closed-source driver once.
 func Enable(logLevel uint32) int32 {
 	if !wifiEnabled.CompareAndSwap(0, 1) {
 		return 0
 	}
-	t := wifiTargetOps
-	t.ensureBoot()
-	t.preInit(logLevel)
-	if rc := t.initDriver(); rc != 0 {
+	targetEnsureBoot()
+	targetPreInit(logLevel)
+	if rc := targetInitDriver(); rc != 0 {
 		wifiEnabled.Store(0)
 		return rc
 	}
-	t.postInit()
+	targetPostInit()
 	return 0
 }
 
@@ -51,12 +45,11 @@ func Start() int32 {
 	if ps := psMode.Load(); ps != 0 {
 		cSetPS(ps)
 	}
-	t := wifiTargetOps
-	before := t.startedBeforeSettle()
+	before := targetStartedBeforeSettle()
 	if before {
 		wifiStarted.Store(1)
 	}
-	for range t.startSettlePasses() {
+	for range targetStartSettlePasses() {
 		pumpSched()
 		time.Sleep(2 * time.Millisecond)
 		cSaveRomPtrs()

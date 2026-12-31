@@ -18,11 +18,9 @@ func pumpSched() {
 	runtime.Gosched()
 }
 
-type s31Target struct{}
+func targetEnsureBoot() { bluedroid.EnsureBoot() }
 
-func (s31Target) ensureBoot() { bluedroid.EnsureBoot() }
-
-func (s31Target) preInit(logLevel uint32) {
+func targetPreInit(logLevel uint32) {
 	_ = logLevel
 	bluedroid.SetConnTimeoutCallbacks(cAssocTimeoutAddr, cAuthTimeoutAddr)
 	bluedroid.SetPPInstFillHook(cPPInstFill)
@@ -38,9 +36,9 @@ func (s31Target) preInit(logLevel uint32) {
 	})
 }
 
-func (s31Target) initDriver() int32 { return cS31WiFiInit() }
+func targetInitDriver() int32 { return cS31WiFiInit() }
 
-func (s31Target) postInit() {
+func targetPostInit() {
 	txqPumpHook = func() int32 {
 		v0 := cCnt23()
 		rc := cTxqPumpPoll()
@@ -58,7 +56,5 @@ func (s31Target) postInit() {
 // The S31 path publishes wifiStarted before the settle loop. The settle loop
 // lets the blob finish posting start-phase ROM pointers before opening the
 // lwIP TX gate; leaving it later would drop the first DHCP DISCOVER.
-func (s31Target) startSettlePasses() int    { return connectSettleMaxPasses }
-func (s31Target) startedBeforeSettle() bool { return true }
-
-var wifiTargetOps wifiTarget = s31Target{}
+func targetStartSettlePasses() int    { return connectSettleMaxPasses }
+func targetStartedBeforeSettle() bool { return true }
