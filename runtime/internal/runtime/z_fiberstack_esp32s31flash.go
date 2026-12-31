@@ -60,9 +60,9 @@ func init() {
 		s = 8192
 	}
 	pool := uintptr(len(s31FiberPool))
-	// The main goroutine's stack is max(2*flag, 16 KiB floor); size the
-	// double slot for that exact demand so every stack fits the pool and
-	// none falls back to the collector heap.
+	// The main goroutine's stack is max(baremetalMainStackFactor*flag, 16 KiB
+	// floor) (4x by default); size the double slot for that exact demand so
+	// every stack fits the pool and none falls back to the collector heap.
 	double := s * baremetalMainStackFactor
 	if double < defaultBaremetalMainStack {
 		double = defaultBaremetalMainStack
