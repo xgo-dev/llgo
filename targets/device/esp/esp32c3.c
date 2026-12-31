@@ -738,3 +738,11 @@ void llgo_baremetal_sleep_ns(int64_t ns) {
         }
     }
 }
+
+/* Cycle-source rate for drivers (rmt) that convert millisecond budgets to
+ * mmio.Cycles ticks. If the XIP clock helper supplies the 40 MHz SYSTIMER
+ * source, use it; otherwise mmio.c falls back to the CPU cycle CSR (160 MHz). */
+extern unsigned int llgoRiscv32Cycle(void) __attribute__((weak));
+unsigned int llgoTimeTicksPerUs(void) {
+    return llgoRiscv32Cycle ? 40u : 160u;
+}

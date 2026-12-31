@@ -326,3 +326,8 @@ void llgo_baremetal_sleep_ns(int64_t ns) {
         }
     }
 }
+
+/* mmio.Cycles uses CCOUNT at the 240 MHz boot clock. */
+unsigned int llgoTimeTicksPerUs(void) {
+    return 240u;
+}

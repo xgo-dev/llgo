@@ -833,3 +833,8 @@ void llgo_baremetal_sleep_ns(int64_t ns) {
         }
     }
 }
+
+/* mmio.Cycles uses the S31 cycle CSR at the 320 MHz boot clock. */
+unsigned int llgoTimeTicksPerUs(void) {
+    return 320u;
+}
