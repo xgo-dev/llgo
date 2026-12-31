@@ -16,8 +16,12 @@ const (
 	gcSmallSpan64K   = 65536 // Classes 18..23 (6144..32768 B), 2..10 slots
 	gcBitmapWords    = 32    // 32 * 64 = 2048 max slots per small span
 
-	gcPageCacheShift = 14   // 16 KiB page granularity
-	gcPageCacheSize  = 8192 // Power of two; covers 128 MiB working set
+	gcPageCacheShift = 14 // 16 KiB page granularity
+	// 1024 direct-mapped entries cover the ESP SRAM/PSRAM address windows
+	// while keeping 28 KiB of static .bss free for the linker heap. A cache
+	// collision falls through to the span directory search, so this is only
+	// a lookup-speed tradeoff.
+	gcPageCacheSize = 1024
 
 	gcSpanSmall uint8 = 0
 	gcSpanLarge uint8 = 1
@@ -123,7 +127,9 @@ var (
 	gcIdleLargeBytes uint64
 
 	// Unmanaged gcSpan header pool (static bootstrap + osAllocPages slabs).
-	gcSpanBoot     [32]gcSpan
+	// A small bootstrap keeps static .bss down on bare-metal targets; when it
+	// is exhausted, headers are carved from an osAllocPages slab on demand.
+	gcSpanBoot     [8]gcSpan
 	gcSpanBootUsed uintptr
 	gcFreeSpanHdrs *gcSpan
 
