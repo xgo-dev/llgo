@@ -25,13 +25,31 @@ if err != nil { ... }
 fmt.Println(dev.Descriptor.VendorID, dev.Product, dev.Configs[0].Interfaces)
 ```
 
-* `Host`: `Open`, `Close`, `PortStatus`, `WaitConnect`, `ResetPort`, `Enumerate`.
+* `Host`: `Open`, `Close`, `PortStatus`, `WaitConnect`, `WaitDisconnect`,
+  `ClearPortChanges`, `ResetPort`, `Enumerate`, `EnumerateAll`. `PortStatus`
+  includes the latched connect/enable/overcurrent change bits; the poll
+  helpers yield the cooperative scheduler between polls on baremetal.
 * `Device`: `Control` (raw setup fields), `Transfer` (bulk and interrupt
-  endpoints, data toggle tracked per endpoint), plus the parsed descriptor
-  fields and strings.
+  endpoints, data toggle tracked per endpoint), `SetConfiguration`,
+  `SetInterface`, `Connected`, `IsHub`, plus the parsed descriptor fields
+  and strings.
+* `OpenHub(dev)` opens a class-9 hub, reads its descriptor, and provides
+  `PortStatus`, `PowerPort`, `PowerAll`, `ResetPort`, and `EnumeratePort`
+  for one level of downstream devices. `Host.EnumerateAll` enumerates the
+  root device and connected hub ports. Same-speed devices only; split
+  transactions return `ErrHubSplit`.
 * `OpenKeyboard(dev)` returns a `Keyboard` when the device has a HID boot
   keyboard interface (class 3 / subclass 1 / protocol 1). `Keyboard.Poll`
   waits for one 8-byte boot report; `ParseKeyboardReport` decodes a report.
+* `OpenSerial(dev)` opens a CDC ACM interface (class 2 / subclass 2 /
+  protocol 1) and returns `Serial` with `Read`, `Write`, `Close`,
+  `SetLineCoding`, `GetLineCoding`, `SetControlLineState`, and `SetTimeout`.
+* `OpenMSC(dev)` opens a USB mass-storage Bulk-Only/SCSI interface (class 8 /
+  subclass 6 / protocol 0x50). It runs INQUIRY and READ CAPACITY(10), then
+  exposes `ReadBlocks`/`WriteBlocks` (512-byte or device block size) and
+  `TestUnitReady`. `*MSC` also implements `pkg/esp/fs`'s `Device` interface
+  (`Read`, `Write`, `EraseSector`, `SectorSize`) so a USB disk can be passed
+  directly to `fs.Format`/`fs.Mount`.
 
 Errors are `*esperr.Error` sentinels (`ErrNoController`, `ErrStall`,
 `ErrTimeout`, ...) and work with `errors.Is`.
@@ -52,15 +70,19 @@ needs a powered OTG adapter.
 
 ## Limits
 
-* One device on the root port: no hubs, no split transactions, no
-  isochronous endpoints, no suspend/resume.
+* Hubs are supported one level deep and same-speed only: no split
+  transactions, no hub-under-hub recursion, no isochronous endpoints, no
+  suspend/resume.
 * PIO/slave mode only: no DMA, no asynchronous request queue; a transfer
-  blocks its caller until it completes or times out.
+  blocks its caller until it completes or times out. Hotplug poll helpers
+  yield the scheduler between polls, but individual transfers do not.
 * The periodic frame list is a fixed 32-entry, 512-byte-aligned buffer;
   interrupt endpoints are scheduled at the largest power-of-two interval that
   divides it.
-* Enumeration uses address 1 and the first configuration; alternate settings
-  are not selected automatically.
+* Enumeration uses the first configuration; `Device.SetConfiguration` and
+  `Device.SetInterface` expose manual selection. MSC supports one LUN and
+  READ CAPACITY(10) (up to 2 TiB); USB disks need read-modify-write for
+  unaligned FS writes and zero-filling `EraseSector`.
 * Timeouts poll the `HCINT`/`HPRT` registers with a short cycle-counter busy
   wait; a single transfer never yields the goroutine.
 * The RX FIFO is drained in every direction: the core queues status entries
