@@ -721,6 +721,10 @@ func TestByteAtATimeTransport(t *testing.T) {
 	_, b := newPipePair(true) // every transport Read delivers 1 byte
 	srv := startServer(t, b, false, false, false)
 	w := dial(t, srv, 5000)
+	// The server goroutine echoes asynchronously; a deadline makes
+	// ReadMessage wait for the payload instead of polling and returning
+	// ErrWouldBlock before the echo has been written.
+	w.SetDeadline(5000)
 
 	msg := make([]byte, 200)
 	for i := range msg {
