@@ -5,6 +5,7 @@ import (
 	"context"
 	"debug/macho"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -488,10 +489,10 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = realBe.Close() })
 
-	runBuildCheck := func(name, mainSrc string, mode build.BuildMode, lto string, wantDisable, wantBitcode bool) {
+	runBuildCheck := func(t *testing.T, name, mainSrc string, mode build.BuildMode, lto string, wantDisable, wantBitcode bool) {
 		t.Helper()
 		rec := &shrinkWrapRecBackend{inner: realBe}
-		drv, err := NewDriver(DriverConfig{Backend: rec, CacheDir: filepath.Join(t.TempDir(), "cache")})
+		drv, err := NewDriver(DriverConfig{Backend: rec, CacheDir: sharedPkgCache(t)})
 		if err != nil {
 			t.Fatalf("%s NewDriver: %v", name, err)
 		}
@@ -500,7 +501,10 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/"+name+"\n\ngo 1.24\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(mainSrc), 0o600); err != nil {
+		// Include a unique per-tempdir symbol value so main always compiles
+		// through rec even on warm shared caches while runtime hits cache.
+		uniqueSrc := mainSrc + "\nvar swTestSalt = " + fmt.Sprintf("%q", filepath.Base(modDir)) + "\n"
+		if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(uniqueSrc), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		outPath := filepath.Join(t.TempDir(), name)
@@ -534,129 +538,140 @@ func TestDisableShrinkWrapWiringAndCacheKey(t *testing.T) {
 			t.Fatalf("%s Build: got EmitBitcode=%d, want 0 (LTO must be disabled)", name, nBC)
 		}
 	}
-	runBuildCheck("swplain", "package main\nfunc main() {}\n", build.ModeExe, "", false, false)
-	runBuildCheck("swfault", "package main\nimport \"runtime/debug\"\nfunc main() { debug.SetPanicOnFault(true) }\n", build.ModeExe, "", true, false)
 
-	// Darwin c-archive + LTO + Spec.CFlags containing -flto=thin + sibling .c
-	// must emit ONLY native Mach-O object members in the .a archive (never
-	// LLVM bitcode), with shrink-wrap disabled on the native .c leaf too.
 	cCode := "extern void cold_trap(void) __attribute__((noreturn, cold));\nunsigned char c_leaf_load(const unsigned char *p) { if (!p) cold_trap(); return *p; }\n"
 	isFrameStore := func(w uint32) bool { return (w & 0xff407c1f) == 0xa900781d }
-	{
-		specCFlagsLTO := *darwinSpec
-		specCFlagsLTO.CFlags = append(slices.Clone(darwinSpec.CFlags), "-flto=thin")
-		rec := &shrinkWrapRecBackend{inner: realBe}
-		drv, err := NewDriver(DriverConfig{Backend: rec, CacheDir: filepath.Join(t.TempDir(), "cache")})
-		if err != nil {
-			t.Fatalf("swcarch NewDriver: %v", err)
-		}
-		t.Cleanup(func() { _ = drv.Close() })
-		modDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/swcarch\n\ngo 1.24\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte("package main\nimport \"runtime/debug\"\nfunc main() { debug.SetPanicOnFault(true) }\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(modDir, "leaf.c"), []byte(cCode), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		arPath := filepath.Join(t.TempDir(), "libswcarch.a")
-		_, err = drv.Build(context.Background(), build.Config{
-			Dir:        modDir,
-			OutputPath: arPath,
-			Target:     &specCFlagsLTO,
-			Mode:       build.ModeCArchive,
-			OptLevel:   build.OptO2,
-			LTO:        "thin",
-			GCProfile:  "precise",
-			CoroMode:   "stackless",
-			PCLNMode:   build.PCLNEmbedded,
-		}, ".")
-		if err != nil {
-			t.Fatalf("swcarch Build: %v", err)
-		}
-		if rec.disableTrue.Load() == 0 || rec.disableFalse.Load() != 0 || rec.emitBitcode.Load() != 0 {
-			t.Fatalf("swcarch Build: disableTrue=%d disableFalse=%d emitBitcode=%d", rec.disableTrue.Load(), rec.disableFalse.Load(), rec.emitBitcode.Load())
-		}
-		// Inspect every .o member of libswcarch.a: ALL must be Mach-O (never bitcode),
-		// and leaf.c's _c_leaf_load must start with stp x29, x30.
-		arBytes, err := os.ReadFile(arPath)
-		if err != nil {
-			t.Fatalf("read archive: %v", err)
-		}
-		if !bytes.HasPrefix(arBytes, []byte("!<arch>\n")) {
-			t.Fatalf("unexpected archive header in %s", arPath)
-		}
-		sawCLeaf := false
-		objMembers := 0
-		for pos := 8; pos+60 <= len(arBytes); {
-			hdr := arBytes[pos : pos+60]
-			if hdr[58] != '`' || hdr[59] != '\n' {
-				t.Fatalf("malformed ar member header at %d", pos)
+
+	t.Run("darwin_builds", func(t *testing.T) {
+		t.Run("swplain", func(t *testing.T) {
+			t.Parallel()
+			runBuildCheck(t, "swplain", "package main\nfunc main() {}\n", build.ModeExe, "", false, false)
+		})
+		t.Run("swfault", func(t *testing.T) {
+			t.Parallel()
+			runBuildCheck(t, "swfault", "package main\nimport \"runtime/debug\"\nfunc main() { debug.SetPanicOnFault(true) }\n", build.ModeExe, "", true, false)
+		})
+		// Darwin c-archive + LTO + Spec.CFlags containing -flto=thin + sibling .c
+		// must emit ONLY native Mach-O object members in the .a archive (never
+		// LLVM bitcode), with shrink-wrap disabled on the native .c leaf too.
+		t.Run("swcarch", func(t *testing.T) {
+			t.Parallel()
+			specCFlagsLTO := *darwinSpec
+			specCFlagsLTO.CFlags = append(slices.Clone(darwinSpec.CFlags), "-flto=thin")
+			rec := &shrinkWrapRecBackend{inner: realBe}
+			drv, err := NewDriver(DriverConfig{Backend: rec, CacheDir: sharedPkgCache(t)})
+			if err != nil {
+				t.Fatalf("swcarch NewDriver: %v", err)
 			}
-			name := strings.TrimSpace(string(hdr[0:16]))
-			szStr := strings.TrimSpace(string(hdr[48:58]))
-			var msz int
-			for _, ch := range szStr {
-				if ch >= '0' && ch <= '9' {
-					msz = msz*10 + int(ch-'0')
+			t.Cleanup(func() { _ = drv.Close() })
+			modDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/swcarch\n\ngo 1.24\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			carchMain := "package main\nimport \"runtime/debug\"\nvar swTestSalt = " + fmt.Sprintf("%q", filepath.Base(modDir)) + "\nfunc main() { debug.SetPanicOnFault(true) }\n"
+			if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(carchMain), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(modDir, "leaf.c"), []byte(cCode), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			arPath := filepath.Join(t.TempDir(), "libswcarch.a")
+			_, err = drv.Build(context.Background(), build.Config{
+				Dir:        modDir,
+				OutputPath: arPath,
+				Target:     &specCFlagsLTO,
+				Mode:       build.ModeCArchive,
+				OptLevel:   build.OptO2,
+				LTO:        "thin",
+				GCProfile:  "precise",
+				CoroMode:   "stackless",
+				PCLNMode:   build.PCLNEmbedded,
+			}, ".")
+			if err != nil {
+				t.Fatalf("swcarch Build: %v", err)
+			}
+			if rec.disableTrue.Load() == 0 || rec.disableFalse.Load() != 0 || rec.emitBitcode.Load() != 0 {
+				t.Fatalf("swcarch Build: disableTrue=%d disableFalse=%d emitBitcode=%d", rec.disableTrue.Load(), rec.disableFalse.Load(), rec.emitBitcode.Load())
+			}
+			// Inspect every .o member of libswcarch.a: ALL must be Mach-O (never bitcode),
+			// and leaf.c's _c_leaf_load must start with stp x29, x30.
+			arBytes, err := os.ReadFile(arPath)
+			if err != nil {
+				t.Fatalf("read archive: %v", err)
+			}
+			if !bytes.HasPrefix(arBytes, []byte("!<arch>\n")) {
+				t.Fatalf("unexpected archive header in %s", arPath)
+			}
+			sawCLeaf := false
+			objMembers := 0
+			for pos := 8; pos+60 <= len(arBytes); {
+				hdr := arBytes[pos : pos+60]
+				if hdr[58] != '`' || hdr[59] != '\n' {
+					t.Fatalf("malformed ar member header at %d", pos)
 				}
-			}
-			dataStart := pos + 60
-			dataEnd := dataStart + msz
-			if dataEnd > len(arBytes) {
-				t.Fatalf("ar member %q size %d out of bounds", name, msz)
-			}
-			member := arBytes[dataStart:dataEnd]
-			if strings.HasPrefix(name, "#1/") {
-				var nlen int
-				for _, ch := range name[3:] {
+				name := strings.TrimSpace(string(hdr[0:16]))
+				szStr := strings.TrimSpace(string(hdr[48:58]))
+				var msz int
+				for _, ch := range szStr {
 					if ch >= '0' && ch <= '9' {
-						nlen = nlen*10 + int(ch-'0')
+						msz = msz*10 + int(ch-'0')
 					}
 				}
-				if nlen <= len(member) {
-					name = strings.TrimRight(string(member[:nlen]), "\x00")
-					member = member[nlen:]
+				dataStart := pos + 60
+				dataEnd := dataStart + msz
+				if dataEnd > len(arBytes) {
+					t.Fatalf("ar member %q size %d out of bounds", name, msz)
 				}
-			}
-			pos = dataEnd + (msz & 1)
-			if strings.HasPrefix(name, "__.SYMDEF") || name == "/" || name == "//" {
-				continue
-			}
-			objMembers++
-			if len(member) < 4 {
-				t.Fatalf("archive member %q too small (%d B)", name, len(member))
-			}
-			magic := binary.LittleEndian.Uint32(member[:4])
-			if magic == 0x0b17c0de || bytes.HasPrefix(member, []byte{'B', 'C', 0xc0, 0xde}) {
-				t.Fatalf("archive member %q is LLVM bitcode (magic=%#08x), want native Mach-O", name, magic)
-			}
-			mf, merr := macho.NewFile(bytes.NewReader(member))
-			if merr != nil {
-				t.Fatalf("archive member %q is not valid Mach-O (magic=%#08x): %v", name, magic, merr)
-			}
-			if sec := mf.Section("__text"); sec != nil && mf.Symtab != nil {
-				if secData, derr := sec.Data(); derr == nil {
-					for _, sym := range mf.Symtab.Syms {
-						if sym.Name == "_c_leaf_load" {
-							off := sym.Value - sec.Addr
-							w := binary.LittleEndian.Uint32(secData[off : off+4])
-							if !isFrameStore(w) {
-								t.Fatalf("archive native _c_leaf_load first insn %#08x is not stp x29, x30", w)
+				member := arBytes[dataStart:dataEnd]
+				if strings.HasPrefix(name, "#1/") {
+					var nlen int
+					for _, ch := range name[3:] {
+						if ch >= '0' && ch <= '9' {
+							nlen = nlen*10 + int(ch-'0')
+						}
+					}
+					if nlen <= len(member) {
+						name = strings.TrimRight(string(member[:nlen]), "\x00")
+						member = member[nlen:]
+					}
+				}
+				pos = dataEnd + (msz & 1)
+				if strings.HasPrefix(name, "__.SYMDEF") || name == "/" || name == "//" {
+					continue
+				}
+				objMembers++
+				if len(member) < 4 {
+					t.Fatalf("archive member %q too small (%d B)", name, len(member))
+				}
+				magic := binary.LittleEndian.Uint32(member[:4])
+				if magic == 0x0b17c0de || bytes.HasPrefix(member, []byte{'B', 'C', 0xc0, 0xde}) {
+					t.Fatalf("archive member %q is LLVM bitcode (magic=%#08x), want native Mach-O", name, magic)
+				}
+				mf, merr := macho.NewFile(bytes.NewReader(member))
+				if merr != nil {
+					t.Fatalf("archive member %q is not valid Mach-O (magic=%#08x): %v", name, magic, merr)
+				}
+				if sec := mf.Section("__text"); sec != nil && mf.Symtab != nil {
+					if secData, derr := sec.Data(); derr == nil {
+						for _, sym := range mf.Symtab.Syms {
+							if sym.Name == "_c_leaf_load" {
+								off := sym.Value - sec.Addr
+								w := binary.LittleEndian.Uint32(secData[off : off+4])
+								if !isFrameStore(w) {
+									t.Fatalf("archive native _c_leaf_load first insn %#08x is not stp x29, x30", w)
+								}
+								sawCLeaf = true
 							}
-							sawCLeaf = true
 						}
 					}
 				}
+				_ = mf.Close()
 			}
-			_ = mf.Close()
-		}
-		if objMembers < 2 || !sawCLeaf {
-			t.Fatalf("archive check incomplete: objMembers=%d sawCLeaf=%v", objMembers, sawCLeaf)
-		}
-	}
+			if objMembers < 2 || !sawCLeaf {
+				t.Fatalf("archive check incomplete: objMembers=%d sawCLeaf=%v", objMembers, sawCLeaf)
+			}
+		})
+	})
 
 	// Negative control: native C compilation without DisableShrinkWrap shrink-wraps.
 	cSrcDir := t.TempDir()

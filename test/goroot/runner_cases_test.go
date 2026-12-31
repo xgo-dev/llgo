@@ -356,17 +356,37 @@ func runOutputCase(t *testing.T, repoRoot, goroot, goCmd, llgoBin string, tc tes
 		return err
 	}
 
-	goStdout, goStderr, goExit, goBuildDur, goRunDur, err := runGeneratedProgram(goWS, goCmd, env, goGen, "go", buildTimeout, opts.Timeout)
+	var (
+		goStdout, goStderr     []byte
+		goExit                 int
+		goBuildDur, goRunDur   time.Duration
+		goErr                  error
+		llgoStdout, llgoStderr []byte
+		llgoExit               int
+		llgoBuildDur           time.Duration
+		llgoRunDur             time.Duration
+		llgoErr                error
+		genWG                  sync.WaitGroup
+	)
+	genWG.Add(2)
+	go func() {
+		defer genWG.Done()
+		goStdout, goStderr, goExit, goBuildDur, goRunDur, goErr = runGeneratedProgram(goWS, goCmd, env, goGen, "go", buildTimeout, opts.Timeout)
+	}()
+	go func() {
+		defer genWG.Done()
+		llgoStdout, llgoStderr, llgoExit, llgoBuildDur, llgoRunDur, llgoErr = runGeneratedProgram(llgoWS, llgoBin, env, goGen, "llgo", buildTimeout, opts.Timeout)
+	}()
+	genWG.Wait()
 	metrics.goBuild += goBuildDur
 	metrics.goRun += goRunDur
-	if err != nil {
-		return err
-	}
-	llgoStdout, llgoStderr, llgoExit, llgoBuildDur, llgoRunDur, err := runGeneratedProgram(llgoWS, llgoBin, env, goGen, "llgo", buildTimeout, opts.Timeout)
 	metrics.llgoBuild += llgoBuildDur
 	metrics.llgoRun += llgoRunDur
-	if err != nil {
-		return err
+	if goErr != nil {
+		return goErr
+	}
+	if llgoErr != nil {
+		return llgoErr
 	}
 
 	logSlowCase(t, tc.RelPath, metrics.goBuild, metrics.llgoBuild, metrics.goRun, metrics.llgoRun)
