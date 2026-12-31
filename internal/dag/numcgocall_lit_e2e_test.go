@@ -15,8 +15,8 @@ func TestE2E_StaticLitSoundness(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("POSIX E2E test runs on darwin/linux")
 	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 	modDir := t.TempDir()
 
 	writeTestFile(t, modDir, "go.mod", "module example.com/litsound\n\ngo 1.24\n")
@@ -117,8 +117,8 @@ func TestE2E_RuntimeNumCgoCall(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("POSIX CGo E2E test runs on darwin/linux")
 	}
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 	modDir := t.TempDir()
 
 	writeTestFile(t, modDir, "go.mod", "module example.com/cgocount\n\ngo 1.24\n")

@@ -44,6 +44,7 @@ func rtLinuxFaultSigHandlerCodePtr() uintptr {
 // asynchronous signal delivered via kill/tgkill/sigqueue (si_code <= 0).
 //
 //go:nosplit
+//go:norace
 func rtLinuxIsSyncFault(info unsafe.Pointer) bool {
 	if info == nil {
 		return true
@@ -54,6 +55,7 @@ func rtLinuxIsSyncFault(info unsafe.Pointer) bool {
 }
 
 //go:nosplit
+//go:norace
 func rtLinuxChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *linuxKernelSigactionT) {
 	if prev.handler != 0 && prev.handler != 1 {
 		p := unsafe.Pointer(&prev.handler)
@@ -88,6 +90,7 @@ func rtLinuxChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *linuxKer
 }
 
 //go:nosplit
+//go:norace
 func rtLinuxFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
 	if uintptr(sig) == linuxSIGBUS {
 		rtLinuxChainOldHandler(sig, info, uctx, &rtFaultPrevBUS)
@@ -97,6 +100,7 @@ func rtLinuxFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
 }
 
 //go:nosplit
+//go:norace
 func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 	if !rtFaultCurrentGPanicOnFault() || uctx == nil {
 		rtLinuxFallbackFatal(sig, info, uctx)

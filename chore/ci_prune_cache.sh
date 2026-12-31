@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Prune stale LLGO_CACHE files written prior to mark_file when total cache size
+# exceeds max_mb. Called after push CI jobs complete so push and pull_request
+# execute against identical restored caches while saved dev caches stay slim.
+
+set -euo pipefail
+
+CACHE_DIR="${1:-}"
+MARK_FILE="${2:-}"
+MAX_MB="${3:-512}"
+
+if [[ -z "$CACHE_DIR" || -z "$MARK_FILE" ]]; then
+  exit 0
+fi
+if command -v cygpath >/dev/null 2>&1; then
+  CACHE_DIR="$(cygpath -u "$CACHE_DIR")"
+fi
+if [[ ! -d "$CACHE_DIR" || ! -f "$MARK_FILE" ]]; then
+  exit 0
+fi
+
+SIZE_MB="$(du -sm "$CACHE_DIR" | awk '{print $1}')"
+if [[ "${SIZE_MB:-0}" -gt "$MAX_MB" ]]; then
+  find "$CACHE_DIR" -type f ! -newer "$MARK_FILE" -delete
+  find "$CACHE_DIR" -mindepth 1 -type d -empty -delete
+fi

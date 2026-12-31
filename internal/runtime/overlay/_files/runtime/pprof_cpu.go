@@ -89,6 +89,7 @@ func rtPCLNTextBounds() (lo, hi uintptr) {
 //
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
 	if pcs == nil || n <= 0 || rtAtomicLoadRelaxed32(&rtProfActive) == 0 {
 		return
@@ -122,6 +123,14 @@ func rtProfRecordSample(pcs *uintptr, n int, tag unsafe.Pointer) {
 	rtAtomicStoreSeq32(&rtProfBufBusy, 0)
 }
 
+//go:nosplit
+//go:nowritebarrierrec
+func rtProfWaitHandlersDone() {
+	for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
+		rtProcPause()
+	}
+}
+
 func rtSetCPUProfileRate(hz int) {
 	if hz < 0 {
 		hz = 0
@@ -145,6 +154,7 @@ func rtSetCPUProfileRate(hz int) {
 	}
 
 	// Start a new profiling session.
+	rtSetOptionalHook(&gcHookProfDrain, rtFuncVal0Ptr(rtProfWaitHandlersDone))
 	rtAtomicStoreSeq32(&rtProfActive, 0)
 	rtProfStopTimer()
 	for rtAtomicLoadSeq32(&rtProfInHandler) != 0 {
@@ -241,9 +251,21 @@ func rtPprofReadProfile() ([]uint64, []unsafe.Pointer, bool) {
 		}
 		seq := rtAtomicLoadSeq32(&rtProfWakeSeq)
 		if rtAtomicLoadSeq32(&rtProfStopped) == 0 && rtAtomicLoadSeq32(&rtProfDataLen) == 0 {
-			entersyscallblock()
-			osFutexWait(&rtProfWakeSeq, seq, 25_000_000)
-			exitsyscall()
+			rtProfWaitWake(seq)
 		}
 	}
+}
+
+// rtProfWaitWake detaches the current M from STW and sleeps on rtProfWakeSeq
+// for up to 25ms. Keeping the detached syscall window in a non-inlined
+// //go:nosplit helper prevents escape/suspend from promoting osFutexWait's
+// stack-local timespec into a Go heap allocation while detached from STW.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func rtProfWaitWake(seq uint32) {
+	entersyscallblock()
+	osFutexWait(&rtProfWakeSeq, seq, 25_000_000)
+	exitsyscall()
 }

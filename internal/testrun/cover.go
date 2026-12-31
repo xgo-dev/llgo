@@ -79,6 +79,7 @@ func prepareTestCoverState(
 		ModFile:     cfg.ModFile,
 		ModCacheRW:  cfg.ModCacheRW,
 		Overlay:     effectiveOverlay,
+		CacheDir:    cfg.CacheDir,
 	}
 	g, err := pkgCfg.LoadGraph(cfg.CoverPkg...)
 	if err != nil {

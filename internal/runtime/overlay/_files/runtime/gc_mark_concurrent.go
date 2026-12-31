@@ -49,7 +49,7 @@ var (
 //
 //go:nosplit
 func gcCanRunConcurrentMark() bool {
-	return gcIsNativeOS() && osSupportsThreads() && rtAtomicLoadSeq32(&rtMultiM) != 0 && rtNumProcs() > 1
+	return !rtSanitizerEnabled && gcIsNativeOS() && osSupportsThreads() && rtAtomicLoadSeq32(&rtMultiM) != 0 && rtNumProcs() > 1
 }
 
 // gcHasPendingMarkWork reports whether concurrent marking has pending work.

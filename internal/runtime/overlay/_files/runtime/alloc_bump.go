@@ -43,9 +43,11 @@ func gcAfterFork() {}
 func gcRegisterMultiMCollectHook() {}
 
 //go:nosplit
+//go:norace
 func gcAfterForkInChild() {}
 
 //go:nosplit
+//go:norace
 func gcAfterCOWForkInChild() {}
 
 //go:nosplit
@@ -102,6 +104,26 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 	}
 	memclrNoHeapPointers(p, size)
 	return p
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocNoScanUninit(size uintptr) unsafe.Pointer {
+	p, _ := gcAllocNoScanRaw(size)
+	return p
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocNoScanRaw(size uintptr) (unsafe.Pointer, bool) {
+	if size == 0 {
+		return unsafe.Pointer(&gcZeroBase), false
+	}
+	p := osAllocPages(size)
+	if p == nil {
+		rtOOM()
+	}
+	return p, true
 }
 
 //go:nosplit

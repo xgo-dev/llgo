@@ -108,6 +108,9 @@ func rtAtomicXchg64(p *uint64, newVal uint64) uint64 {
 func rtAtomicLoadPtr(p *unsafe.Pointer) unsafe.Pointer { return *p }
 
 //go:nosplit
+func rtAtomicLoadRelaxedPtr(p *unsafe.Pointer) unsafe.Pointer { return *p }
+
+//go:nosplit
 //go:nowritebarrierrec
 func rtAtomicStorePtr(p *unsafe.Pointer, v unsafe.Pointer) { *p = v }
 

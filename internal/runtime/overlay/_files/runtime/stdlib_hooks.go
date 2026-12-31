@@ -407,6 +407,7 @@ func syscallAfterFork() { gcAfterFork() }
 
 //go:linkname syscallAfterForkInChild syscall.runtime_AfterForkInChild
 //go:nosplit
+//go:norace
 func syscallAfterForkInChild() { gcAfterForkInChild() }
 
 //go:linkname syscallBeforeExec syscall.runtime_BeforeExec
@@ -565,7 +566,7 @@ func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int {
 //go:linkname reflectGrowslice reflect.growslice
 func reflectGrowslice(elemT *_type, old rtSliceHdr, num int) rtSliceHdr {
 	var newCap int
-	nd := growslice(old.Data, old.Len, old.Cap, num, elemT.Size_, &newCap)
+	nd := growsliceImpl(old.Data, old.Len, old.Cap, num, elemT.Size_, &newCap, elemT.PtrBytes == 0)
 	return rtSliceHdr{Data: nd, Len: old.Len, Cap: newCap}
 }
 
@@ -726,16 +727,7 @@ func abiFuncPCABIInternal(f any) uintptr {
 }
 
 //go:linkname bytealgMakeNoZero internal/bytealg.MakeNoZero
-func bytealgMakeNoZero(n int) []byte {
-	if n < 0 || uintptr(n) > rtMaxAlloc {
-		rtRuntimeErrorPanic("makeslice: len out of range")
-	}
-	if n == 0 {
-		return nil
-	}
-	p := gcAllocNoScan(uintptr(n))
-	return unsafe.Slice((*byte)(p), n)
-}
+func bytealgMakeNoZero(n int) []byte { return makeByteNoZero(n) }
 
 //go:linkname sysGetCallerPC internal/runtime/sys.GetCallerPC
 //go:nosplit

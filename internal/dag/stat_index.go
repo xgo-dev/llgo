@@ -103,9 +103,34 @@ func (s *StatIndex) Invalidate(path string) {
 	}
 }
 
+// CachedSize returns the last recorded byte size of path from in-memory stat
+// metadata without performing a filesystem stat syscall. Used for scheduling
+// priority estimates only (never for cache soundness).
+func (s *StatIndex) CachedSize(path string) (int64, bool) {
+	if s == nil || path == "" {
+		return 0, false
+	}
+	clean := filepath.Clean(path)
+	s.mu.Lock()
+	ent, ok := s.entries[clean]
+	s.mu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	return ent.meta.size, true
+}
+
 // Digest returns the SHA-256 content digest of path and reports whether file
 // bytes were re-hashed (`rehashed == false` indicates a verified stat hit).
 func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err error) {
+	digest, _, rehashed, err = s.DigestAndSize(path)
+	return digest, rehashed, err
+}
+
+// DigestAndSize returns the SHA-256 content digest and verified byte size of
+// path, reporting whether file bytes were re-hashed (`rehashed == false`
+// indicates a verified stat hit).
+func (s *StatIndex) DigestAndSize(path string) (digest [32]byte, size int64, rehashed bool, err error) {
 	clean := filepath.Clean(path)
 
 	// Capture generation and prior entry before statMeta so any concurrent
@@ -118,7 +143,7 @@ func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err err
 
 	meta, err := s.statMeta(clean)
 	if err != nil {
-		return [32]byte{}, false, err
+		return [32]byte{}, 0, false, err
 	}
 	nowNS := s.now().UnixNano()
 	marginNS := s.tickMargin.Nanoseconds()
@@ -143,23 +168,23 @@ func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err err
 		}
 		s.mu.Unlock()
 		if stillValid {
-			return prev.digest, false, nil
+			return prev.digest, meta.size, false, nil
 		}
 		meta, err = s.statMeta(clean)
 		if err != nil {
-			return [32]byte{}, false, err
+			return [32]byte{}, 0, false, err
 		}
 		nowNS = s.now().UnixNano()
 	}
 
 	sum, err := hashFileSHA256(clean)
 	if err != nil {
-		return [32]byte{}, true, err
+		return [32]byte{}, 0, true, err
 	}
 	// Re-stat after hashing so concurrent in-flight edits are captured.
 	postMeta, err := s.statMeta(clean)
 	if err != nil {
-		return [32]byte{}, true, err
+		return [32]byte{}, 0, true, err
 	}
 	recordNS := s.now().UnixNano()
 
@@ -197,7 +222,7 @@ func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err err
 	if markDirty {
 		s.dirty.Store(true)
 	}
-	return sum, true, nil
+	return sum, postMeta.size, true, nil
 }
 
 // LoadFile merges settled stat entries from a persisted binary index file into

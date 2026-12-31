@@ -375,6 +375,15 @@ func rtTryClaimPYieldTicket() bool {
 	}
 }
 
+// rtPublishIdleAfterSTWSave publishes mCStateIdle after the immediate caller
+// has saved its live STW frame via rtSaveSTWFrame(mp) in the same stack frame.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtPublishIdleAfterSTWSave(mp *mState) {
+	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+}
+
 // rtTryYieldPForWaiter yields mp's P when a P waiter posted a yield ticket.
 //
 //go:nosplit
@@ -390,12 +399,14 @@ func rtTryYieldPForWaiter(mp *mState) bool {
 		if prevPanic == nil {
 			mp.activePanic = ehActivePanicPtr()
 		}
-		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+		rtSaveSTWFrame(mp)
+		rtPublishIdleAfterSTWSave(mp)
 		rtAtomicFence()
 		if rtAtomicLoadSeq32(&rtPWaiters) > 0 && rtHasIdleP() && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 			osFutexWait(&rtPWaitersSeq, wseq, 250_000)
 		}
 		rtExitIdleM(mp)
+		rtClearSTWFrame(mp)
 		mp.activePanic = prevPanic
 	} else {
 		osYield()
@@ -477,16 +488,19 @@ func rtAcquirePForForeignPin(mp *mState) *pState {
 	if prevPanic == nil {
 		mp.activePanic = ehActivePanicPtr()
 	}
-	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	rtSaveSTWFrame(mp)
+	rtPublishIdleAfterSTWSave(mp)
 	for {
 		got := rtWaitForIdlePLoop(nil)
 		rtExitIdleM(mp)
 		if got.id < rtNumProcs() {
 			rtAttachP(mp, got)
+			rtClearSTWFrame(mp)
 			mp.activePanic = prevPanic
 			return got
 		}
 		rtReleasePCommon(mp, got, false, false)
+		// Retry publish: mp.stwFP was already saved in this frame above.
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	}
 }
@@ -515,8 +529,10 @@ func rtEnsurePForGo(mp *mState) {
 	if prevPanic == nil {
 		mp.activePanic = ehActivePanicPtr()
 	}
-	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	rtSaveSTWFrame(mp)
+	rtPublishIdleAfterSTWSave(mp)
 	rtReacquirePFromSyscall(mp)
+	rtClearSTWFrame(mp)
 	mp.activePanic = prevPanic
 }
 
@@ -622,7 +638,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 		mp.activePanic = p
 	}
 	rtSaveSTWFrame(mp)
-	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	rtPublishIdleAfterSTWSave(mp)
 	for rtAtomicLoadSeq32(done) == 0 {
 		seq := rtAtomicLoadSeq32(&gp.mParkFutex)
 		if !rtLockedWorkerTryCommit(mp, gp, done, seq) {
@@ -657,9 +673,9 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 		rtAtomicXadd64(&rtExtWaiters, -rtExtWaitersTimerInc)
 	}
 	rtLockedParkEnd(mp, counted, prevMainParkG)
+	rtReacquirePFromSyscall(mp)
 	gp.clearFlag(gFlagParked)
 	gp.status = gRunning
-	rtReacquirePFromSyscall(mp)
 	rtClearSTWFrame(mp)
 	mp.activePanic = prevActivePanic
 	mp.mainWaitRoot = prevRoot
@@ -693,7 +709,7 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 		mp.activePanic = p
 	}
 	rtSaveSTWFrame(mp)
-	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
+	rtPublishIdleAfterSTWSave(mp)
 	if rtLockedWorkerTryCommit(mp, gp, nil, seq) {
 		if !pollNet {
 			rtNotifyMainIfAllIdle()
@@ -710,9 +726,9 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 		rtAtomicXadd64(&rtExtWaiters, -rtExtWaitersPollInc)
 	}
 	rtLockedParkEnd(mp, counted, prevMainParkG)
+	rtReacquirePFromSyscall(mp)
 	gp.clearFlag(gFlagParked)
 	gp.status = gRunning
-	rtReacquirePFromSyscall(mp)
 	rtClearSTWFrame(mp)
 	mp.activePanic = prevActivePanic
 }

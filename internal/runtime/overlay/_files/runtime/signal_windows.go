@@ -22,9 +22,10 @@ const (
 )
 
 type rtSigIdleWaiter struct {
-	g     *g
-	next  *rtSigIdleWaiter
-	woken uint32
+	g      *g
+	next   *rtSigIdleWaiter
+	woken  uint32
+	direct bool
 }
 
 type leafSignalIdleFrame struct {
@@ -53,6 +54,7 @@ var (
 )
 
 //go:nosplit
+//go:norace
 func rtSigAtomicOr32(addr *uint32, bit uint32) {
 	for {
 		old := rtAtomicLoad32(addr)
@@ -105,6 +107,7 @@ func rtSigSetWanted(sig uint32, on bool) {
 }
 
 //go:nosplit
+//go:norace
 func rtSigIsWanted(sig uint32) bool {
 	if sig == 0 || sig >= rtNumSig {
 		return false
@@ -145,6 +148,7 @@ func rtSigSetIgnored(sig uint32, on bool) {
 }
 
 //go:nosplit
+//go:norace
 func rtSigIsIgnored(sig uint32) bool {
 	if sig == 0 || sig >= rtNumSig {
 		return false
@@ -208,6 +212,7 @@ func rtSigClearPending(sig uint32) {
 }
 
 //go:nosplit
+//go:norace
 func rtSigWinWakeIOCP() {
 	iocp := uintptr(rtAtomicLoad64(&winIOCP))
 	if iocp != 0 {
@@ -225,6 +230,7 @@ func rtSigWinWakeIOCP() {
 //
 //go:noinline
 //go:nosplit
+//go:norace
 func rtSigHandler(ctrlType uint32) int32 {
 	var s uint32
 	switch ctrlType {
@@ -303,8 +309,12 @@ func rtSigWakeIdleWaiters() {
 		next := head.next
 		head.next = nil
 		gp := head.g
-		rtAtomicStore32(&head.woken, 1)
-		goready(gp)
+		if head.direct {
+			rtWakeDirectFlag(gp, &head.woken, 1, rtDirectWakeDone)
+		} else {
+			rtAtomicStore32(&head.woken, 1)
+			goready(gp)
+		}
 		head = next
 	}
 }
@@ -496,7 +506,8 @@ func rtSignalWaitUntilIdle() {
 	}
 	w.next = rtSigIdleHead
 	rtSigIdleHead = w
-	if rtCanSuspend() {
+	w.direct = !rtCanSuspend()
+	if !w.direct {
 		gopark(waitReasonSema)
 		rtSigIdleLock.unlock()
 		frame := (*leafSignalIdleFrame)(coroPoolAlloc(unsafe.Sizeof(leafSignalIdleFrame{})))
@@ -505,10 +516,11 @@ func rtSignalWaitUntilIdle() {
 		return
 	}
 	rtSigIdleLock.unlock()
-	for !rtSigIsIdle() {
+	for {
 		if rtAtomicLoad32(&w.woken) == 0 {
 			rtMainWaitFlag(&w.woken)
 		}
+		rtWaitDirectWakeDone(&w.woken, rtDirectWakeDone)
 		if rtSigIsIdle() {
 			return
 		}

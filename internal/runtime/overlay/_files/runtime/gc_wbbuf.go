@@ -354,6 +354,7 @@ func rtReadGCConcStats(cycles, markedBytes, bgBytes, assistBytes, lastSTW1Ns, la
 // child process (invoked from gcAfterCOWForkInChild).
 //
 //go:nosplit
+//go:norace
 func gcConcResetAfterCOWFork() {
 	rtAtomicStoreSeq32(&gcConcState, gcConcIdle)
 	rtAtomicStoreSeq32(&gcConcMarkingFlag, 0)

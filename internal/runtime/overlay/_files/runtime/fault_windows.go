@@ -116,6 +116,7 @@ func rtPanicFault(addr uintptr, kind uint32) {
 }
 
 //go:nosplit
+//go:norace
 func rtFaultPanicCodePtr() uintptr {
 	fn := rtPanicFault
 	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
@@ -139,6 +140,7 @@ func rtWinVEHHandlerCodePtr() unsafe.Pointer {
 // debug.SetPanicOnFault(true) using strictly exception-safe TLS reads.
 //
 //go:nosplit
+//go:norace
 func rtFaultCurrentGPanicOnFault() bool {
 	if gp := rtResolveCurrentG(&gTLS, gTLS.m); gp != nil {
 		return gp.panicOnFault
@@ -179,6 +181,7 @@ func rtWinInitExeBounds() {
 }
 
 //go:nosplit
+//go:norace
 func rtWinIsExePC(pc uintptr) bool {
 	lo := uintptr(rtAtomicLoad64(&rtWinExeImageBase))
 	hi := uintptr(rtAtomicLoad64(&rtWinExeImageEnd))
@@ -193,6 +196,7 @@ func rtWinIsExePC(pc uintptr) bool {
 // RtlVirtualUnwind restores caller RSP from the frame register rather than RSP.
 //
 //go:nosplit
+//go:norace
 func rtWinHasActiveFrameReg(fn *winRuntimeFunction, imageBase, pc uintptr) bool {
 	if fn == nil || imageBase == 0 || fn.unwindData == 0 || (fn.unwindData&1) != 0 {
 		return false
@@ -215,6 +219,7 @@ func rtWinHasActiveFrameReg(fn *winRuntimeFunction, imageBase, pc uintptr) bool 
 // without mutating ctx if unwinding leaves the Go executable or thread stack.
 //
 //go:nosplit
+//go:norace
 func rtWinUnwindLeafToAligned(ctx *winContext, fn *winRuntimeFunction, imageBase, faultPC, stackLo, stackHi uintptr) bool {
 	scratch, slot, page := winAcquireContext()
 	if scratch == nil {
@@ -260,6 +265,7 @@ func rtWinUnwindLeafToAligned(ctx *winContext, fn *winRuntimeFunction, imageBase
 
 //go:noinline
 //go:nosplit
+//go:norace
 func rtWinVEHHandler(ep *winExceptionPointers) int32 {
 	if ep == nil || ep.record == nil || ep.context == nil {
 		return winExceptionContinueSearch

@@ -233,17 +233,19 @@ func (d *Driver) getOrCompileFrontPkg(
 	diskCache *DiskCache,
 	diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte,
-	overlayDigest [32]byte,
+	ovIdx *overlayIndex,
 	pkgNode *packages.GraphNode,
 	pkgPath string,
 	srcDigest, l1Key, l2Key [32]byte,
-	depExports func() map[string][]byte,
+	srcBytes int64,
+	depLookup depExportLookup,
 	preParsed *parsedNodeFiles,
 	cpuSem *prioritySem,
 	estBytes int64,
 	trace *traceRecorder,
 ) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, bool, error) {
-	if !cfg.ForceRebuild {
+	useMemCache := d.usesDriverMemCache(cfg, diskCache)
+	if useMemCache {
 		if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
 			if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
 				return l1, l2, nil, stage12Timings{}, false, nil
@@ -253,14 +255,19 @@ func (d *Driver) getOrCompileFrontPkg(
 	if diskL1, ok1 := loadDiskL1(diskCache, l1Key); ok1 {
 		if diskL2, ok2 := loadDiskL2Index(diskCache, l2Key); ok2 {
 			l2 := newL2EntryFromDisk(pkgPath, srcDigest, l2Key, diskL2)
-			d.l1Cache.Put(l1Key, diskL1, int64(len(diskL1.exportData))+128)
-			d.l2Cache.Put(l2Key, l2, 1024)
+			if l2.srcBytes <= 0 {
+				l2.srcBytes = srcBytes
+			}
+			if useMemCache {
+				d.l1Cache.Put(l1Key, diskL1, 256)
+				d.l2Cache.Put(l2Key, l2, 1024)
+			}
 			return diskL1, l2, nil, stage12Timings{}, false, nil
 		}
 	}
 
 	compileOnce := func() frontFlightResult {
-		if !cfg.ForceRebuild {
+		if useMemCache {
 			if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
 				if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
 					return frontFlightResult{l1: l1, l2: l2}
@@ -276,21 +283,23 @@ func (d *Driver) getOrCompileFrontPkg(
 		}
 		lane := trace.acquireLane()
 		builtL1, builtL2, pkgDiags, timings, err := d.compileStage12Package(
-			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, overlayDigest,
-			pkgNode, pkgPath, srcDigest, l2Key, depExports(), preParsed, trace, lane,
+			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+			pkgNode, pkgPath, srcDigest, l2Key, srcBytes, depLookup, preParsed, trace, lane,
 		)
 		trace.releaseLane(lane)
 		if err != nil {
 			return frontFlightResult{diags: pkgDiags, err: err}
 		}
 		pkg := builtL2.pkg
-		d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
-		d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		if useMemCache {
+			d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
+			d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		}
 		enqueueSaveDiskL1L2(diskWriter, diskCache, l1Key, l2Key, builtL1, builtL2, pkg)
 		return frontFlightResult{l1: builtL1, l2: builtL2, diags: pkgDiags, timings: timings}
 	}
 
-	if cfg.ForceRebuild {
+	if !useMemCache {
 		res := compileOnce()
 		return res.l1, res.l2, res.diags, res.timings, res.err == nil, res.err
 	}

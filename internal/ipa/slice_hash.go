@@ -14,6 +14,7 @@ import (
 // and b.test sharing package p) may reuse p's .o/.bc if and only if their
 // ComputeSliceHash values match.
 func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [32]byte) [32]byte {
+	p.ensureDetails()
 	h := sha256.New()
 	h.Write(buildConfigSalt[:])
 	writeStr := func(s string) {

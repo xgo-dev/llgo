@@ -26,11 +26,23 @@ func isGCTrackedGlobal(pkg *goir.Package, g goir.Global) bool {
 	if !t.IsComplete() || t.Size() <= 0 || !t.HasPointers() {
 		return false
 	}
-	// Skip runtime's own unmanaged GC metadata and cframe slab pointers
-	// (their memory is allocated via osAllocPages, not the Go heap, and
-	// runtime bootstrap tables are already scanned explicitly in gc_mark.go).
+	// Skip runtime's own unmanaged GC metadata, cframe slab pointers, and
+	// unmanaged M / sysmon / code-pointer globals (their targets are not Go
+	// heap objects, and live runtime structures are scanned explicitly in
+	// gc_mark.go without racing non-atomic global scans against atomic/sysmon
+	// writers).
 	if pkg.PkgPath() == "runtime" {
 		if strings.HasPrefix(g.Sym, "runtime.gc") || strings.HasPrefix(g.Sym, "runtime.cframe") {
+			return false
+		}
+		switch g.Sym {
+		case "runtime.gMainM",
+			"runtime.rtAllM",
+			"runtime.rtNetpollOwnerM",
+			"runtime.ehCrashingM",
+			"runtime.rtSysmonLastRunnext",
+			"runtime.rtWorkerEntryPC",
+			"runtime.rtSysmonEntryPC":
 			return false
 		}
 	}

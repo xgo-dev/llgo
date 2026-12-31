@@ -332,11 +332,12 @@ func syscallCgoCaller(fn unsafe.Pointer, args ...uintptr) uintptr {
 	if len(args) > 0 {
 		as.args = unsafe.Pointer(&args[0])
 	}
-	exited := false
+	inSyscall := false
+	defer rtExitSyscallIfActive(&inSyscall)
 	entersyscall()
-	defer rtExitSyscallIfNotExited(&exited)
+	inSyscall = true
 	rtRawCCallPtrVoid(fn, unsafe.Pointer(&as))
-	exited = true
+	inSyscall = false
 	exitsyscall()
 	return as.retval
 }

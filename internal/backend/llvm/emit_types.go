@@ -290,7 +290,11 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 		attrs = append(attrs, "memory(read)")
 	}
 	if isDef && e.opts.Race {
-		attrs = append(attrs, "sanitize_thread")
+		if spec.HasAttr(lir.AttrNoRace) {
+			attrs = append(attrs, "disable_sanitizer_instrumentation")
+		} else {
+			attrs = append(attrs, "sanitize_thread")
+		}
 	}
 	if isDef && e.opts.ASan {
 		attrs = append(attrs, "sanitize_address")

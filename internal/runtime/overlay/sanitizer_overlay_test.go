@@ -22,6 +22,9 @@ func TestLinuxSanitizerOverlaySelectsPthreadWorkers(t *testing.T) {
 		"pthread_attr_setstacksize":   true,
 		"pthread_attr_setdetachstate": true,
 		"pthread_attr_destroy":        true,
+		"mmap":                        true,
+		"munmap":                      true,
+		"madvise":                     true,
 	}
 
 	for _, arch := range []string{"amd64", "arm64"} {
@@ -55,13 +58,19 @@ func TestLinuxSanitizerOverlaySelectsPthreadWorkers(t *testing.T) {
 		if slices.Contains(plainNames, "os_linux_thread_pthread.go") {
 			t.Fatalf("linux/%s plain must not include os_linux_thread_pthread.go", arch)
 		}
+		if !slices.Contains(plainNames, "os_linux_pages_raw.go") {
+			t.Fatalf("linux/%s plain missing os_linux_pages_raw.go", arch)
+		}
+		if slices.Contains(plainNames, "os_linux_pages_sanitizer.go") {
+			t.Fatalf("linux/%s plain must not include os_linux_pages_sanitizer.go", arch)
+		}
 
 		sanNames := make([]string, 0, len(san.Sources))
 		fset := token.NewFileSet()
-		var sawPthreadCreate bool
+		seenC := make(map[string]bool)
 		for _, sf := range san.Sources {
 			sanNames = append(sanNames, sf.Name)
-			if sf.Name != "os_linux_thread_pthread.go" {
+			if sf.Name != "os_linux_thread_pthread.go" && sf.Name != "os_linux_pages_sanitizer.go" {
 				continue
 			}
 			file, perr := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
@@ -79,9 +88,7 @@ func TestLinuxSanitizerOverlaySelectsPthreadWorkers(t *testing.T) {
 				if !allowedSanitizerC[d.LinkTarget] {
 					t.Fatalf("%s used non-allowlisted C symbol %q", sf.Name, d.LinkTarget)
 				}
-				if d.LinkTarget == "pthread_create" {
-					sawPthreadCreate = true
-				}
+				seenC[d.LinkTarget] = true
 			}
 		}
 		if !slices.Contains(sanNames, "os_linux_thread_pthread.go") {
@@ -90,8 +97,16 @@ func TestLinuxSanitizerOverlaySelectsPthreadWorkers(t *testing.T) {
 		if slices.Contains(sanNames, "os_linux_thread_clone.go") {
 			t.Fatalf("linux/%s sanitizer must not include os_linux_thread_clone.go", arch)
 		}
-		if !sawPthreadCreate {
-			t.Fatalf("linux/%s sanitizer os_linux_thread_pthread.go missing C.pthread_create linkname", arch)
+		if !slices.Contains(sanNames, "os_linux_pages_sanitizer.go") {
+			t.Fatalf("linux/%s sanitizer missing os_linux_pages_sanitizer.go", arch)
+		}
+		if slices.Contains(sanNames, "os_linux_pages_raw.go") {
+			t.Fatalf("linux/%s sanitizer must not include os_linux_pages_raw.go", arch)
+		}
+		for _, req := range []string{"pthread_create", "mmap", "munmap", "madvise"} {
+			if !seenC[req] {
+				t.Fatalf("linux/%s sanitizer overlay missing C.%s linkname", arch, req)
+			}
 		}
 	}
 }

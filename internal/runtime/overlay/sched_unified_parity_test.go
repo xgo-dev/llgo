@@ -555,6 +555,9 @@ func auditSchedCoreZeroBrainSplit(modelSrc string, rtFiles map[string]string) []
 	})
 	checkFunc("rtWakeDirectParkedG", func(idents, sels, calls map[string]bool) {
 		fn := funcs["rtWakeDirectParkedG"]
+		if calls["usesDirectPark"] || sels["lockedCount"] || sels["role"] {
+			errs = append(errs, "rtWakeDirectParkedG must not read the goroutine's non-atomic lock state or role")
+		}
 		if !calls["rtLockedWorkerWake"] || !idents["rtExtWaiters"] {
 			errs = append(errs, "rtWakeDirectParkedG must capture rtLockedWorkerWake result and check rtExtWaiters before skipping osFutexWake")
 		}

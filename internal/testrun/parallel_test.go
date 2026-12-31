@@ -20,15 +20,18 @@ import (
 )
 
 type fakeParallelHost struct {
-	spec       *target.Spec
-	goTC       *toolchain.GoToolchain
-	active     atomic.Int32
-	maxActive  atomic.Int32
-	buildCalls atomic.Int32
-	failPkg    string
-	mu         sync.Mutex
-	seenJobs   []int
-	delay      time.Duration
+	spec          *target.Spec
+	goTC          *toolchain.GoToolchain
+	active        atomic.Int32
+	maxActive     atomic.Int32
+	buildCalls    atomic.Int32
+	failPkg       string
+	mu            sync.Mutex
+	seenJobs      []int
+	delay         time.Duration
+	waitForActive int32
+	activeReady   chan struct{}
+	activeOnce    sync.Once
 }
 
 func (h *fakeParallelHost) ValidateConfig(build.Config) error { return nil }
@@ -56,12 +59,24 @@ func (h *fakeParallelHost) BuildWithGraph(ctx context.Context, cfg build.Config,
 			break
 		}
 	}
+	if h.waitForActive > 0 && cur >= h.waitForActive && h.activeReady != nil {
+		h.activeOnce.Do(func() { close(h.activeReady) })
+	}
 	defer h.active.Add(-1)
 
 	h.buildCalls.Add(1)
 	h.mu.Lock()
 	h.seenJobs = append(h.seenJobs, cfg.Jobs)
 	h.mu.Unlock()
+
+	if h.waitForActive > 0 && h.activeReady != nil {
+		select {
+		case <-h.activeReady:
+		case <-time.After(15 * time.Second):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 
 	if h.delay > 0 {
 		select {
@@ -111,7 +126,12 @@ func TestRunParallelTargetsOrderAndConcurrency(t *testing.T) {
 		writeUnitFile(t, dir, pkg+"/"+pkg+"_test.go", "package "+pkg+"\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
 	}
 
-	host := &fakeParallelHost{spec: spec, goTC: goTC, delay: 40 * time.Millisecond}
+	host := &fakeParallelHost{
+		spec:          spec,
+		goTC:          goTC,
+		waitForActive: 2,
+		activeReady:   make(chan struct{}),
+	}
 	var stdout bytes.Buffer
 	results, err := Run(context.Background(), host, build.Config{
 		Dir:    dir,
@@ -180,9 +200,11 @@ func TestRunParallelTargetsOrderAndConcurrency(t *testing.T) {
 
 type fakePoolHost struct {
 	*fakeParallelHost
-	poolCalls atomic.Int32
-	poolMax   atomic.Int32
-	execSleep string
+	poolCalls        atomic.Int32
+	poolMax          atomic.Int32
+	fastPkg          string
+	execMarker       string
+	sawDecoupledExec atomic.Bool
 }
 
 func (h *fakePoolHost) WithConcurrencyPool(ctx context.Context, maxWorkers int) context.Context {
@@ -193,14 +215,35 @@ func (h *fakePoolHost) WithConcurrencyPool(ctx context.Context, maxWorkers int) 
 
 func (h *fakePoolHost) BuildWithGraph(ctx context.Context, cfg build.Config, preloaded *packages.Graph) (*build.Result, error) {
 	res, err := h.fakeParallelHost.BuildWithGraph(ctx, cfg, preloaded)
-	if err != nil || h.execSleep == "" {
+	if err != nil || h.execMarker == "" {
 		return res, err
 	}
-	script := "#!/bin/sh\nsleep " + h.execSleep + "\nexit 0\n"
-	if err := os.WriteFile(cfg.OutputPath, []byte(script), 0o755); err != nil {
-		return nil, err
+	rootID := ""
+	if preloaded != nil && len(preloaded.Roots) > 0 && preloaded.Roots[0] != nil {
+		rootID = preloaded.Roots[0].ID
 	}
-	return res, nil
+	if h.fastPkg != "" && strings.Contains(rootID, h.fastPkg) {
+		script := "#!/bin/sh\n: > '" + strings.ReplaceAll(h.execMarker, "'", "'\\''") + "'\nexit 0\n"
+		if err := os.WriteFile(cfg.OutputPath, []byte(script), 0o755); err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, statErr := os.Stat(h.execMarker); statErr == nil {
+			h.sawDecoupledExec.Store(true)
+			return res, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("timed out waiting for decoupled test execution while peer builds remained active")
+		}
+		select {
+		case <-time.After(5 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func TestRunParallelSharedPoolAndDecoupledBuildExec(t *testing.T) {
@@ -226,18 +269,28 @@ func TestRunParallelSharedPoolAndDecoupledBuildExec(t *testing.T) {
 
 	// Verify PoolHost scales beyond legacy cap=4, passes full totalJobs to every
 	// package build (no static totalJobs/workers tail starvation), and decouples
-	// build from slow test execution.
-	base := &fakeParallelHost{spec: spec, goTC: goTC, delay: 40 * time.Millisecond}
-	host := &fakePoolHost{fakeParallelHost: base, execSleep: "0.15"}
+	// build from test execution deterministically: p01 finishes building and
+	// runs its test binary (writing execMarker) while p02..p08 remain blocked
+	// inside BuildWithGraph waiting for execMarker.
+	marker := filepath.Join(t.TempDir(), "p01_executed")
+	base := &fakeParallelHost{
+		spec:          spec,
+		goTC:          goTC,
+		waitForActive: 5,
+		activeReady:   make(chan struct{}),
+	}
+	host := &fakePoolHost{
+		fakeParallelHost: base,
+		fastPkg:          "p01",
+		execMarker:       marker,
+	}
 	var stdout bytes.Buffer
-	t0 := time.Now()
 	results, err := Run(context.Background(), host, build.Config{
 		Dir:    dir,
 		Target: spec,
 		Jobs:   8,
 		Test:   build.TestOptions{Stdout: &stdout},
 	}, "./...")
-	elapsed := time.Since(t0)
 	if err != nil {
 		t.Fatalf("Run with PoolHost failed: %v\nstdout:\n%s", err, stdout.String())
 	}
@@ -257,9 +310,7 @@ func TestRunParallelSharedPoolAndDecoupledBuildExec(t *testing.T) {
 		}
 	}
 	base.mu.Unlock()
-	// Verify decoupled execution: 8 builds (40ms parallel) + 8 execs (150ms parallel)
-	// completes well under serial build+exec coupling.
-	if elapsed > 3*time.Second {
-		t.Fatalf("decoupled parallel Run took %v, expected < 3s", elapsed)
+	if !host.sawDecoupledExec.Load() {
+		t.Fatalf("expected p01 test binary to execute while peer package builds were still active")
 	}
 }

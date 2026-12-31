@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/build"
 )
@@ -21,13 +22,16 @@ import (
 //     calls (verifying OpFuncAddr emits a Go funcval for user $resume symbols).
 func TestE2E_ShardMultiLevelCompanionLinkname(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
+	// Per-run salt ensures main's CGU shards always miss L3 and record DebugTrace
+	// shard IDs even on a warm shared LLGO_CACHE, while stdlib packages hit cache.
+	runSalt := int((time.Now().UnixNano() ^ int64(os.Getpid())<<16) & 0x7fff)
 
 	var sb strings.Builder
 	sb.WriteString(`package main
 
 import (
-	"fmt"
 	"runtime"
 	"time"
 	_ "unsafe"
@@ -42,7 +46,7 @@ func F(x int) int {
 //go:noinline
 func fResume(ch chan int) int {
 	// Loop-free and defer-free with >=2 suspension sites and >=40 non-plumbing
-	// instructions so Stage 5 unconditionally selects single-body ($sb$resume),
+	// instructions so coro lowering unconditionally selects single-body ($sb$resume),
 	// creating the 3rd-level companion main.F$resume$sb$resume.
 	a := <-ch
 	x1 := a + 1
@@ -80,7 +84,7 @@ func getFResume() func(chan int) int {
 	const numHelpers = 240
 	for i := range numHelpers {
 		fmt.Fprintf(&sb, "\n//go:noinline\nfunc helper%03d(x int) int {\n", i)
-		fmt.Fprintf(&sb, "\ts := x + %d\n", i+1)
+		fmt.Fprintf(&sb, "\ts := x + %d\n", i+1+runSalt)
 		for k := range 40 {
 			fmt.Fprintf(&sb, "\ts = (s*3 + %d) ^ (s >> 1)\n", k+i)
 		}
@@ -115,7 +119,7 @@ func main() {
 	r3 := fn(ch3)
 
 	h := runHelpers(7)
-	fmt.Printf("SHARD_LINKNAME_OK r1=%d r2=%d r3=%d h=%d\n", r1, r2, r3, h)
+	println("SHARD_LINKNAME_OK", r1, r2, r3, h)
 }
 `)
 
@@ -130,8 +134,8 @@ func main() {
 		t.Fatalf("go run . failed: %v\n%s", err, goOutBytes)
 	}
 	wantOut := strings.TrimSpace(string(goOutBytes))
-	if !strings.HasPrefix(wantOut, "SHARD_LINKNAME_OK r1=15 r2=42 r3=123 h=") {
-		t.Fatalf("unexpected Go reference stdout: %q", wantOut)
+	if !strings.HasPrefix(wantOut, "SHARD_LINKNAME_OK 15 42 123 ") {
+		t.Fatalf("unexpected Go reference output: %q", wantOut)
 	}
 
 	for _, tc := range []struct {
@@ -144,10 +148,6 @@ func main() {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			// Use an isolated cold cache subdirectory (created 0700 by diskcache
-			// even under umask 0002 on Linux CI) so shared L3 cache hits can never
-			// bypass compileAndCachePlannedShard and omit shard DebugTrace IDs.
-			coldDrv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 			tmp := t.TempDir()
 			outBin := filepath.Join(tmp, "shard_linkname_"+tc.name)
 			if spec.IsWindows() {
@@ -164,7 +164,7 @@ func main() {
 				CoroMode:   "stackless",
 				DebugTrace: tracePath,
 			}
-			res, err := coldDrv.Build(context.Background(), cfg, ".")
+			res, err := drv.Build(context.Background(), cfg, ".")
 			if err != nil {
 				t.Fatalf("Build(%s): %v", tc.name, err)
 			}
@@ -192,9 +192,9 @@ func main() {
 			}
 
 			// 3. Confirm direct and indirect funcval calls produce exact Go output.
-			gotOut, gotErr := runNativeBinaryStreams(t, res.OutputPath)
-			if gotErr != "" || strings.TrimSpace(gotOut) != wantOut {
-				t.Fatalf("%s mismatch:\ngot:  %q (stderr=%q)\nwant: %q", tc.name, gotOut, gotErr, wantOut)
+			gotErr := runNativeBinary(t, res.OutputPath)
+			if gotErr != wantOut {
+				t.Fatalf("%s mismatch:\ngot:  %q\nwant: %q", tc.name, gotErr, wantOut)
 			}
 		})
 	}
