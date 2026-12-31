@@ -9,7 +9,8 @@
 //
 // Bare-metal targets additionally receive platform overlays for the GOROOT
 // packages whose GOOS=none / riscv32 / xtensa selection has no upstream port
-// (internal/goos, internal/goarch, internal/cpu, internal/runtime/atomic).
+// (internal/goos, internal/goarch, internal/cpu, internal/runtime/atomic)
+// and the Go 1.27 internal/strconv decimal fast path.
 package overlay
 
 import (
@@ -54,6 +55,7 @@ type platformOverlay struct {
 	ImportPath string
 	Delete     []string
 	Applies    func(spec *target.Spec) bool
+	MinGoMinor int
 }
 
 var platformOverlays = []platformOverlay{
@@ -101,6 +103,16 @@ var platformOverlays = []platformOverlay{
 		ImportPath: "internal/runtime/maps",
 		Applies:    needsBareMetalGoarch,
 	},
+	{
+		// Go 1.27's internal/strconv decimal helpers use uint64 division and
+		// generic slice growth; the overlay keeps the same output bytes while
+		// routing 32-bit values through uint32 hardware division and direct
+		// digit stores on bare metal.
+		ImportPath: "internal/strconv",
+		Delete:     []string{"itoa.go"},
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+		MinGoMinor: 27,
+	},
 }
 
 // needsBareMetalGoarch reports whether a bare-metal target's GOARCH has no
@@ -126,7 +138,7 @@ func platformOverlayFor(pkgPath string) (platformOverlay, bool) {
 	return platformOverlay{}, false
 }
 
-//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go _files/internal/runtime/maps/*.go
+//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go _files/internal/runtime/maps/*.go _files/internal/strconv/*.go
 var embeddedFS embed.FS
 
 // IsOverlaid reports whether pkgPath is one of the three overlaid stdlib packages.
@@ -339,6 +351,9 @@ func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, 
 	if err != nil {
 		return nil, err
 	}
+	if isPlatform && goMinor < po.MinGoMinor {
+		return nil, fmt.Errorf("overlay: platform package %q requires Go 1.%d+", pkgPath, po.MinGoMinor)
+	}
 	freestanding := isFreestandingConfig(cfg)
 	gcProfile := strings.ToLower(strings.TrimSpace(cfg.GCProfile))
 	if gcProfile == "" {
@@ -508,8 +523,12 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 		}
 	}
 
+	goMinor, _, err := resolveGoVersion(cfg)
+	if err != nil {
+		return nil, err
+	}
 	for _, po := range platformOverlays {
-		if !po.Applies(cfg.Target) {
+		if !po.Applies(cfg.Target) || goMinor < po.MinGoMinor {
 			continue
 		}
 		ps, err := resolvePackageSet(po.ImportPath, cfg, false)
