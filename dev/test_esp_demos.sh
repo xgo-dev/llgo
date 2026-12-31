@@ -75,6 +75,7 @@ demos=(
 	esp-net-s3:esp32s3-psram
 	esp-http-s3:esp32s3-psram
 	esp-http-c3:esp32c3-flash:wifiarena48k
+	esp-fiberpool-c3:esp32c3-flash
 	esp-sdcard-s3:esp32s3
 )
 
@@ -127,13 +128,13 @@ is_selected() {
 	return 1
 }
 
-# Per-demo goroutine stack size (default 8192). The C3 http demo needs
-# eleven 6 KiB stacks to fit the 80 KiB fiber arena: at 8 KiB the arena
-# holds only nine slots. Keep this a case instead of an associative array:
-# macOS's /bin/bash is 3.2 and has no `declare -A`.
+# Per-demo goroutine stack size (default 8192). The C3 flash demos need a
+# 12 KiB main slot plus eleven 6 KiB singles to fit the 80 KiB fiber arena:
+# at 8 KiB the arena holds only nine slots. Keep this a case instead of an
+# associative array: macOS's /bin/bash is 3.2 and has no `declare -A`.
 demo_stack_size() {
 	case "$1" in
-	esp-http-c3*|esp-apsta-c3*) echo 6144 ;;
+	esp-http-c3*|esp-apsta-c3*|esp-fiberpool-c3*) echo 6144 ;;
 	*) echo 8192 ;;
 	esac
 }

@@ -40,6 +40,7 @@ packages and test gates.
 | `_demo/esp-sleep-c3` | ESP32-C3 | deep sleep + RTC timer wakeup |
 | `_demo/esp-periph-c3` | ESP32-C3 | UART / SPI / LEDC / RMT / I2S / ADC probes (emu golden: `cl.TestC3PeriphGolden`) |
 | `_demo/esp-http-c3` | ESP32-C3 (`-tags wifiarena48k`) | stdlib `net/http` server + client on the 48 KiB WiFi-arena C3 profile |
+| `_demo/esp-fiberpool-c3` | ESP32-C3 | 12 KiB main stack + 11×6 KiB fiber pool runtime probe (recursion, >12 goroutines heap fallback, panic report) |
 | `_demo/esp-bt-s31` | ESP32-S31 (`-f-flash`) | shared Bluedroid BTDM Classic SPP + BLE dual-mode (`esp-emu` + silicon) |
 | `_demo/esp-bt-hfp-s31` | ESP32-S31 (`-f-flash`) | HFP Hands-Free client, call/indicator events and SCO audio path |
 | `_demo/esp-bt-spp-server` | ESP32-S31 (`-f-flash`) | SPP server on SCN 1, echo loop |
