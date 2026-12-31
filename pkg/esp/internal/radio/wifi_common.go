@@ -42,3 +42,16 @@ var (
 // bare-metal init call list skips such packages (radio.init never
 // appears in the ELF), so a func init here would never run.
 var txqPumpHook func() int32
+
+// radioStatsHook is installed by the S31 target for periodic Bluedroid OSAL
+// diagnostics. The C3/S3 path leaves it nil, so the shared glue does not
+// depend on the Bluedroid package.
+var radioStatsHook func()
+
+// radioDebug gates historical S31 probes that are noisy on the default
+// console but remain available when a target debug session enables them.
+var radioDebug bool
+
+// SetRadioDebug toggles target diagnostic probes (including the periodic
+// Bluedroid OSAL stats and S31 TXQ trace). They are off by default.
+func SetRadioDebug(on bool) { radioDebug = on }

@@ -84,13 +84,7 @@ func Start() int32 {
 
 //export espradio_on_wifi_event
 func espradio_on_wifi_event(eventID int32, data unsafe.Pointer) {
-	switch eventID {
-	case wifiEventSTAConnected:
-		cNetifSetConnected(1)
-	case wifiEventSTADisconnected, wifiEventSTAStop:
-		cNetifSetConnected(0)
-	}
-	onWifiEventGlue(eventID, data)
+	handleRadioEvent(eventID, data)
 }
 
 // MAC returns the station interface MAC address.

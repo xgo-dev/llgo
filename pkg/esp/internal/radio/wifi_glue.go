@@ -10,8 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
-
-	"github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid"
 )
 
 const (
@@ -579,9 +577,8 @@ func llgo_wifi_poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16
 		txqPumpHook()
 	}
 	wifiPollN++
-	if wifiPollN%512 == 0 {
-		bluedroid.TaskStats()
-		bluedroid.SigHistDump()
+	if wifiPollN%512 == 0 && radioStatsHook != nil {
+		radioStatsHook()
 	}
 	evMu.Lock()
 	defer evMu.Unlock()

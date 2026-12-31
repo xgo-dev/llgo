@@ -28,18 +28,15 @@ func Enable(logLevel uint32) int32 {
 	bluedroid.EnsureBoot()
 	bluedroid.SetConnTimeoutCallbacks(cAssocTimeoutAddr, cAuthTimeoutAddr)
 	bluedroid.SetPPInstFillHook(cPPInstFill)
+	radioStatsHook = func() {
+		if radioDebug {
+			bluedroid.TaskStats()
+			bluedroid.SigHistDump()
+		}
+	}
 	bluedroid.RegisterEventPostHook(func(id int32, data uintptr, size uintptr) {
 		_ = size
-		// Track the station link state for the lwIP netif bring-up gate
-		// (bringUpNetifAfterConnect refuses to run while cNetifConnected()
-		// reads 0). Same semantics as the esp32c3 event entry.
-		switch id {
-		case wifiEventSTAConnected:
-			cNetifSetConnected(1)
-		case wifiEventSTADisconnected, wifiEventSTAStop:
-			cNetifSetConnected(0)
-		}
-		onWifiEventGlue(id, unsafe.Pointer(data))
+		handleRadioEvent(id, unsafe.Pointer(data))
 	})
 	if rc := cS31WiFiInit(); rc != 0 {
 		wifiEnabled.Store(0)
@@ -51,7 +48,9 @@ func Enable(logLevel uint32) int32 {
 		v1 := cCnt23()
 		if v0 != lastCnt23 || v1 != lastCnt23 {
 			lastCnt23 = v1
-			println("[b23] go pre=", v0, " post=", v1)
+			if radioDebug {
+				println("[b23] go pre=", v0, " post=", v1)
+			}
 		}
 		return rc
 	}
