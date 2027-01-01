@@ -10,12 +10,110 @@ import (
 )
 
 func (e *emitter) useDemandDriven() bool {
-	return e.opts.DemandDriven && !e.opts.OpenWorldTypelinks
+	return e.opts.DemandDriven
+}
+
+func (e *emitter) isReachableForeignOwnedType(t goir.Type) bool {
+	if len(e.foreignCalledPkgs) == 0 || !isForeignNonGenericNamed(t, e.pkg.PkgPath()) {
+		return false
+	}
+	declPkg := typeDeclPkgPath(t)
+	return declPkg != "" && e.foreignCalledPkgs[declPkg]
+}
+
+func externalSymPkgPath(sym string) string {
+	if sym == "" || strings.HasPrefix(sym, "rtti.") || strings.HasPrefix(sym, "__llgo") {
+		return ""
+	}
+	if recv, _, ok := parseMethodSym(sym); ok {
+		if strings.ContainsRune(recv, '[') {
+			return ""
+		}
+		return parseRecvPkgPath(recv, "")
+	}
+	if strings.ContainsRune(sym, '[') || strings.ContainsRune(sym, '$') {
+		return ""
+	}
+	pkg, _ := parseNamedTypeIdentity(sym)
+	return pkg
+}
+
+func (e *emitter) recordExternalCalledPkg(sym string) {
+	if e.foreignCalledPkgs == nil || sym == "" || e.pkg.Func(sym).IsDefined() {
+		return
+	}
+	calleePkg := externalSymPkgPath(sym)
+	if calleePkg == "" || calleePkg == e.pkg.PkgPath() || calleePkg == "runtime" || calleePkg == "unsafe" {
+		return
+	}
+	e.foreignCalledPkgs[calleePkg] = true
+}
+
+func (e *emitter) promoteOwnedTypelink(t goir.Type) {
+	if !isDataType(t) || isInternalAuxType(t) {
+		return
+	}
+	sym := e.typeSym(t)
+	if _, emitted := e.symCanonical[sym]; emitted {
+		e.recordTypeForTypelinks(t, sym, formatGoTypeString(t, e.pkgNames, nil))
+	}
+	if e.isReachableForeignOwnedType(t) {
+		return
+	}
+	visit := func(ch goir.Type) {
+		if !isDataType(ch) || isInternalAuxType(ch) || e.typelinkOwned[ch.ID()] {
+			return
+		}
+		e.typelinkOwned[ch.ID()] = true
+		if e.demandQueued[ch.ID()] {
+			e.promoteOwnedTypelink(ch)
+		}
+	}
+	switch t.Kind() {
+	case goir.TypePointer, goir.TypeSlice, goir.TypeChan, goir.TypeVector:
+		visit(t.Elem())
+	case goir.TypeArray:
+		elem := t.Elem()
+		visit(elem)
+		if st, ok := e.sliceToElem[e.typeDesc(elem)]; ok {
+			visit(st)
+		} else if isDataType(elem) {
+			desc := "[]" + e.typeDesc(elem)
+			sSym := "rtti.type." + keyFromHintDesc(goir.TypeSlice.String(), desc)
+			if e.seenGlobals[sSym] && !e.opts.SkipTypelinks {
+				e.recordEmittedTypeSym(sSym, "[]"+formatGoTypeString(elem, e.pkgNames, nil))
+			}
+		}
+	case goir.TypeMap:
+		visit(t.Key())
+		visit(t.Elem())
+	case goir.TypeStruct:
+		for i := range t.NumFields() {
+			visit(t.FieldType(i))
+		}
+	case goir.TypeInterface:
+		for i := range t.NumMethods() {
+			visit(t.MethodSig(i))
+		}
+	case goir.TypeFunc:
+		for i := range t.NumParams() {
+			visit(t.Param(i))
+		}
+		for i := range t.NumResults() {
+			visit(t.Result(i))
+		}
+	}
 }
 
 func (e *emitter) enqueueType(t goir.Type) {
 	if !e.useDemandDriven() || !isDataType(t) {
 		return
+	}
+	if e.curEnqueueOwned && e.typelinkOwned != nil && !e.typelinkOwned[t.ID()] {
+		e.typelinkOwned[t.ID()] = true
+		if e.demandQueued[t.ID()] {
+			e.promoteOwnedTypelink(t)
+		}
 	}
 	if e.demandQueued[t.ID()] {
 		return
@@ -125,6 +223,8 @@ func (e *emitter) scanFuncRTTI(fn goir.Func, byRecv map[string][]goir.Type) {
 						_ = e.synthesizeEq(argT)
 					}
 				}
+			case goir.OpCall, goir.OpFuncAddr, goir.OpMakeClosure:
+				e.recordExternalCalledPkg(v.SymName())
 			case goir.OpGlobalAddr:
 				if recv, ok := strings.CutPrefix(v.SymName(), "$type."); ok {
 					for _, t := range byRecv[recv] {
@@ -139,6 +239,10 @@ func (e *emitter) scanFuncRTTI(fn goir.Func, byRecv map[string][]goir.Type) {
 func (e *emitter) emitDemandTypes() error {
 	e.demandQueued = make(map[goir.TypeID]bool, e.pkg.NumTypes()/4+1)
 	e.scannedLiveFuncs = make(map[string]bool, e.pkg.NumFuncs()/4+1)
+	if e.opts.OpenWorldTypelinks && !e.opts.SharedStd {
+		e.foreignCalledPkgs = make(map[string]bool)
+		e.typelinkOwned = make(map[goir.TypeID]bool, e.pkg.NumTypes()/4+1)
+	}
 	if e.opts.LiveFuncs != nil {
 		e.liveFuncs = make(map[string]bool, len(e.opts.LiveFuncs)+16)
 		for sym, ok := range e.opts.LiveFuncs {
@@ -151,6 +255,7 @@ func (e *emitter) emitDemandTypes() error {
 	e.byRecvTypes = byRecv
 
 	// 1. Seed RTTI types directly referenced by live package functions.
+	e.curEnqueueOwned = true
 	for fi := range e.pkg.NumFuncs() {
 		fn := e.pkg.FuncAt(fi)
 		if !fn.Valid() || !fn.IsDefined() {
@@ -162,12 +267,26 @@ func (e *emitter) emitDemandTypes() error {
 		e.scanFuncRTTI(fn, byRecv)
 	}
 
-	// 2. Seed reflect-visible package-owned types (for authoritative method tables
-	//    and cross-package reflect lookups) plus eligible $typelinks entries.
+	// 2. Seed package-owned types (and closed-world reflect-visible / eligible
+	//    $typelinks entries). Under OpenWorldTypelinks we seed only declared
+	//    named types (plus predeclared types in runtime) and types reachable
+	//    from live RTTI-using operations in Step 1, never dumping arbitrary
+	//    SSA-internal function signatures, alloca/GEP pointers, or synthetic
+	//    compiler auxiliary structs.
 	pkgPath := e.pkg.PkgPath()
 	for i := range e.pkg.NumTypes() {
 		t := e.pkg.Type(goir.TypeID(i))
-		if !isDataType(t) {
+		if !isDataType(t) || isInternalAuxType(t) {
+			continue
+		}
+		if e.opts.OpenWorldTypelinks {
+			if pkgPath == "runtime" && isRuntimeOwnedPredeclaredType(t) {
+				e.enqueueType(t)
+				continue
+			}
+			if t.Name() != "" && typeDeclPkgPath(t) == pkgPath {
+				e.enqueueType(t)
+			}
 			continue
 		}
 		declPkg := typeDeclPkgPath(t)
@@ -195,6 +314,7 @@ func (e *emitter) emitDemandTypes() error {
 			}
 		}
 	}
+	e.curEnqueueOwned = false
 
 	if err := e.drainDemandQueue(); err != nil {
 		return err
@@ -206,7 +326,17 @@ func (e *emitter) drainDemandQueue() error {
 	for e.demandHead < len(e.demandQueue) {
 		t := e.demandQueue[e.demandHead]
 		e.demandHead++
-		if err := e.emitTypeDescriptor(t); err != nil {
+		prevOwned := e.curEnqueueOwned
+		if e.typelinkOwned != nil {
+			owned := e.typelinkOwned[t.ID()]
+			if owned && e.isReachableForeignOwnedType(t) {
+				owned = false
+			}
+			e.curEnqueueOwned = owned
+		}
+		err := e.emitTypeDescriptor(t)
+		e.curEnqueueOwned = prevOwned
+		if err != nil {
 			return err
 		}
 	}
@@ -255,9 +385,11 @@ func (e *emitter) drainNewlyLiveFuncs() error {
 		if len(newlyLive) == 0 {
 			return nil
 		}
+		e.curEnqueueOwned = true
 		for _, fn := range newlyLive {
 			e.scanFuncRTTI(fn, e.byRecvTypes)
 		}
+		e.curEnqueueOwned = false
 		if err := e.drainDemandQueue(); err != nil {
 			return err
 		}

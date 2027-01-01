@@ -244,6 +244,7 @@ func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 		ehBufEquals(buf, n, "runtime.checkBounds") ||
 		ehBufEquals(buf, n, "runtime.checkSliceBounds") ||
 		ehBufEquals(buf, n, "runtime.panicdivide") ||
+		ehBufEquals(buf, n, "runtime.panicoverflow") ||
 		ehBufEquals(buf, n, "runtime.panicshift") ||
 		ehBufEquals(buf, n, "runtime.panicSliceConvert") ||
 		ehBufEquals(buf, n, "runtime.panicunsafeslicelen") ||

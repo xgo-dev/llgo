@@ -38,6 +38,9 @@ type DriverConfig struct {
 	NativeToolchain *toolchain.NativeToolchain
 	ClangPath       string
 	VerifyCache     bool
+	ReadOnlyLayers  []string
+	RemoteCache     RemoteBackend
+	RemoteReadOnly  bool
 	ShardOptions    lir.ShardOptions
 }
 
@@ -71,6 +74,10 @@ type BuildMetrics struct {
 	SpecializePackagesPruned int
 	CGUsRebuilt              int
 	CGUsCacheHit             int
+	SysrootHits              int64
+	RemoteHits               int64
+	RemotePuts               int64
+	RemoteErrors             int64
 	Relinked                 bool
 	StageDurations           StageDurations
 	ArtifactSizeBytes        int64
@@ -195,7 +202,12 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 			return nil, fmt.Errorf("dag: identify compiler: %w", err)
 		}
 	}
-	dc, err := OpenDiskCache(cacheDir, DiskCacheOptions{Verify: cfg.VerifyCache})
+	dc, err := OpenDiskCache(cacheDir, DiskCacheOptions{
+		Verify:         cfg.VerifyCache,
+		ReadOnlyLayers: cfg.ReadOnlyLayers,
+		Remote:         cfg.RemoteCache,
+		RemoteReadOnly: cfg.RemoteReadOnly,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +312,9 @@ func (d *Driver) Close() error {
 		return nil
 	}
 	d.trimWG.Wait()
+	if d.diskCache != nil {
+		_ = d.diskCache.Close()
+	}
 	err := d.compilerAPI().Close()
 	if d.backend != nil {
 		return errors.Join(err, d.backend.Close())
@@ -362,6 +377,10 @@ func (d *Driver) buildWithGraphAndDiag(
 	if err != nil {
 		return nil, metrics, err
 	}
+	if diskCache != d.diskCache {
+		defer diskCache.Close()
+	}
+	cacheStatsBefore := diskCache.Stats()
 	d.scheduleTrim(diskCache)
 
 	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
@@ -708,8 +727,14 @@ func (d *Driver) buildWithGraphAndDiag(
 	metrics.ArtifactSizeBytes = artifactSize
 	metrics.StageDurations.Link = linkEnd.Sub(linkPrepStart)
 	metrics.StageDurations.Total = linkEnd.Sub(totalStart)
-	d.setLastMetrics(metrics)
 	diskWriter.Close()
+	diskCache.FlushRemote()
+	cacheStatsAfter := diskCache.Stats()
+	metrics.SysrootHits = cacheStatsAfter.SysrootHits - cacheStatsBefore.SysrootHits
+	metrics.RemoteHits = cacheStatsAfter.RemoteHits - cacheStatsBefore.RemoteHits
+	metrics.RemotePuts = cacheStatsAfter.RemotePuts - cacheStatsBefore.RemotePuts
+	metrics.RemoteErrors = cacheStatsAfter.RemoteErrors - cacheStatsBefore.RemoteErrors
+	d.setLastMetrics(metrics)
 
 	if err := finishBuildTrace(trace, sharedTrace, testPkg, prepared.traceState, linkLane, totalStart, linkStart, linkEnd, outPath, metrics, cfg.DebugTrace); err != nil {
 		return nil, metrics, err

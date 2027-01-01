@@ -9,10 +9,12 @@ import (
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 )
 
-// isPureStdIntrinsic reports whether sym is lowered to a pure, non-allocating,
-// non-trapping, non-suspending hardware LLVM intrinsic or straight-line pure
-// IEEE-754/Plan9-asm leaf function across all targets (backed by
-// internal/rtcontract/intrinsics.go, excluding runtime memory/atomic helpers).
+// isPureStdIntrinsic reports whether sym is lowered to a non-allocating,
+// non-suspending hardware LLVM intrinsic or straight-line IEEE-754/Plan9-asm
+// leaf function across targets (backed by internal/rtcontract/intrinsics.go,
+// excluding runtime memory/atomic helpers). Panicking math/bits intrinsics
+// (see isStdIntrinsicMayPanic) retain MayPanic=true in safepoint/slice-hash
+// analysis while staying non-suspending and free of normal GC safepoints.
 func isPureStdIntrinsic(sym string) bool {
 	switch sym {
 	case "internal/abi.NoEscape", "runtime.gcTrailingZeros64", "internal/runtime/sys.OnesCount16",
@@ -25,6 +27,10 @@ func isPureStdIntrinsic(sym string) bool {
 		strings.HasPrefix(sym, "math/bits.") ||
 		strings.HasPrefix(sym, "internal/runtime/sys.")) &&
 		rtcontract.HasHardwareIntrinsic(sym, nil)
+}
+
+func isStdIntrinsicMayPanic(sym string) bool {
+	return rtcontract.IntrinsicMayPanic(sym)
 }
 
 // isArchSIMDIntrinsic reports whether sym names a hardware vector operation in

@@ -84,22 +84,8 @@ func (d *Driver) runFrontendDAG(
 
 	frontCtx, cancelFront := context.WithCancel(ctx)
 	defer cancelFront()
-	var (
-		frontWG       sync.WaitGroup
-		frontErrMu    sync.Mutex
-		firstFrontErr error
-	)
-	recordFrontErr := func(err error) {
-		if err == nil {
-			return
-		}
-		frontErrMu.Lock()
-		if firstFrontErr == nil {
-			firstFrontErr = err
-			cancelFront()
-		}
-		frontErrMu.Unlock()
-	}
+	var frontWG sync.WaitGroup
+	errLatch := newDAGErrLatch(ctx, cancelFront)
 
 	frontActions := make([]Action, len(topo))
 	for i, node := range topo {
@@ -257,7 +243,7 @@ func (d *Driver) runFrontendDAG(
 						defer releaseInFlight()
 						<-call.done
 						if err := finish(call, shared); err != nil {
-							recordFrontErr(err)
+							errLatch.Record(err)
 						}
 					}()
 					return nil
@@ -279,15 +265,13 @@ func (d *Driver) runFrontendDAG(
 
 	entryParsed = nil
 	_, schedErr := sched.Run(frontCtx, frontActions)
-	if schedErr != nil {
-		cancelFront()
-	}
+	// Record schedErr before canceling frontCtx (via errLatch) so decoupled
+	// background GoIR workers observing frontCtx cancellation cannot mask the
+	// root diagnostic error with a derived context.Canceled.
+	errLatch.Record(schedErr)
 	frontWG.Wait()
-	if firstFrontErr != nil {
-		return nil, firstFrontErr
-	}
-	if schedErr != nil {
-		return nil, schedErr
+	if err := errLatch.Err(); err != nil {
+		return nil, err
 	}
 	return &frontendDAGResult{
 		l1Results:      l1Results,

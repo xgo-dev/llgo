@@ -35,3 +35,34 @@ func BenchmarkDiv64(b *testing.B) {
 		b.Fatalf("sum should be non-zero")
 	}
 }
+
+func BenchmarkRem64(b *testing.B) {
+	var sum uint64
+	for i := 0; i < b.N; i++ {
+		sum += bits.Rem64(1, uint64(i)+12345, 37)
+	}
+	if sum == 0 {
+		b.Fatalf("sum should be non-zero")
+	}
+}
+
+func BenchmarkDiv32(b *testing.B) {
+	var sum uint32
+	for i := 0; i < b.N; i++ {
+		q, r := bits.Div32(1, uint32(i)+12345, 37)
+		sum += q + r
+	}
+	if sum == 0 {
+		b.Fatalf("sum should be non-zero")
+	}
+}
+
+func BenchmarkRem32(b *testing.B) {
+	var sum uint32
+	for i := 0; i < b.N; i++ {
+		sum += bits.Rem32(1, uint32(i)+12345, 37)
+	}
+	if sum == 0 {
+		b.Fatalf("sum should be non-zero")
+	}
+}

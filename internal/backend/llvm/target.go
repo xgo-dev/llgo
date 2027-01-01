@@ -42,6 +42,7 @@ type resolvedTarget struct {
 	isCOFF             bool
 	isWasm             bool
 	isAArch64          bool
+	isX86_64           bool
 	isEmbedded         bool
 	isBigEndian        bool
 	defaultPersonality string
@@ -110,6 +111,7 @@ func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
 	}
 	rt.isAArch64 = archPrefix == "arm64" || archPrefix == "arm64e" || archPrefix == "arm64_32" ||
 		archPrefix == "aarch64" || archPrefix == "aarch64_be"
+	rt.isX86_64 = archPrefix == "x86_64" || archPrefix == "amd64"
 	if archPrefix == "avr" {
 		rt.progAddrSpace = 1
 	}

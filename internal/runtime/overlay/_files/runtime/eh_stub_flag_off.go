@@ -1,4 +1,4 @@
-//go:build llgo && !darwin && !linux && !(windows && amd64) && !embedded && !wasm
+//go:build llgo && !darwin && !linux && !windows && !embedded && !wasm
 
 package runtime
 
