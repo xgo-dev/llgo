@@ -56,6 +56,10 @@ func lowerReturnFlagEH(
 	if !hasFaultB1 {
 		cguNoUnwind = computeCGUNoUnwind(cgu, facts, implicitNilFuncs)
 	}
+	var cguDef, cguMayNilFault map[string]bool
+	if implicitNilActive && !hasFaultB1 {
+		cguDef, cguMayNilFault = computeCGUMayNilFault(cgu, pkg, facts, implicitNilFuncs)
+	}
 
 	usedGTLS := false
 	usedGlobalDepth := false
@@ -92,9 +96,11 @@ func lowerReturnFlagEH(
 		needs := scanRetFlagEHNeeds(preFn, facts, cguNoUnwind)
 
 		usedImplicitNil := implicitNilFuncs[sym]
-		fnMayNilFault := implicitNilActive && (usedImplicitNil || isRuntimePkg || funcMayNilFaultForSym(pkg, facts, preFn, implicitNilFuncs, sym))
+		_, factsKnown := factsMayNilFaultForSym(pkg, facts, sym)
+		fnMayNilFault := implicitNilActive && (usedImplicitNil || isRuntimePkg || funcMayNilFaultForSym(pkg, facts, preFn, implicitNilFuncs, sym) ||
+			(!factsKnown && cguMayNilFault[sym]))
 		fnFaultB1 := (hasFaultB1 && !isRuntimePkg) || (implicitNilActive && (isRuntimePkg || usedImplicitNil ||
-			(fnMayNilFault && needs.hasTier2LPad && hasNilFaultingTier2Invoke(preFn, pkg, facts, implicitNilFuncs))))
+			(fnMayNilFault && needs.hasTier2LPad && hasNilFaultingTier2Invoke(preFn, cguDef, cguMayNilFault, facts, implicitNilFuncs))))
 		fnFaultUWAttr := faultUWAttr
 		if !hasFaultB1 {
 			if usedImplicitNil {

@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -224,12 +226,12 @@ func isPassThroughUnwindCall(preFn *lir.Func, origBID ssa.BlockID, callPos, shad
 // runtime.makemap or runtime.mapassign_fast{str,64,32} is provably non-panicking
 // at this call site without stamping LLVM FlagNoUnwind (preserving formal
 // unconditional-nounwind audits on the runtime callees):
-//   - runtime.makemap with constant hint in [0, 8] (or [0, 65536] on 64-bit
-//     where maxMapAlloc = 1<<46) cannot overflow maxMapAlloc.
+//   - runtime.makemap with constant hint in [0, 8] (at most 1 bucket, Go's
+//     bucketCnt) cannot overflow maxMapAlloc regardless of map element size.
 //   - runtime.mapassign_fast{str,64,32} only panics on a nil map; when the map
 //     operand comes directly from runtime.makemap / OpStackAlloc or an earlier
 //     assignment in the same block, it cannot panic.
-func isCallSiteSafeNoPanicMapOp(preFn *lir.Func, v *lir.Value, addrSize int64, blkNonNilMaps map[ssa.ValueID]bool) bool {
+func isCallSiteSafeNoPanicMapOp(preFn *lir.Func, v *lir.Value, _ int64, blkNonNilMaps map[ssa.ValueID]bool) bool {
 	if v == nil || v.Op != lir.OpCall {
 		return false
 	}
@@ -239,13 +241,7 @@ func isCallSiteSafeNoPanicMapOp(preFn *lir.Func, v *lir.Value, addrSize int64, b
 			return false
 		}
 		hv := preFn.Value(v.ArgID(1))
-		if hv.Op != lir.OpConstInt || hv.AuxInt < 0 {
-			return false
-		}
-		if hv.AuxInt <= 8 {
-			return true
-		}
-		return addrSize >= 8 && hv.AuxInt <= 65536
+		return hv.Op == lir.OpConstInt && hv.AuxInt >= 0 && hv.AuxInt <= 8
 	case "runtime.mapassign_faststr", "runtime.mapassign_fast64", "runtime.mapassign_fast32":
 		if v.NumArgs() < 2 {
 			return false
@@ -261,4 +257,79 @@ func isCallSiteSafeNoPanicMapOp(preFn *lir.Func, v *lir.Value, addrSize int64, b
 		return mv.Op == lir.OpCall && (mv.AuxSym == "runtime.makemap" || mv.AuxSym == "runtime.makemap_small")
 	}
 	return false
+}
+
+// computeCGUMayNilFault computes the transitive set of CGU-defined functions
+// that may trigger a hardware nil-pointer fault (either directly via an elided
+// implicit nil check, via IPA facts, or transitively through same-CGU,
+// indirect, or external calls).
+func computeCGUMayNilFault(
+	cgu *lir.CGU,
+	pkg *goir.Package,
+	facts *ipa.ProgramFacts,
+	implicitNilFuncs map[string]bool,
+) (map[string]bool, map[string]bool) {
+	cguDef := make(map[string]bool, len(cgu.Funcs))
+	mayNil := make(map[string]bool, len(cgu.Funcs))
+	factsProvenNoNil := make(map[string]bool, len(cgu.Funcs))
+	for _, fn := range cgu.Funcs {
+		if fn == nil || fn.NumBlocks() == 0 {
+			continue
+		}
+		sym := fn.Spec.Sym
+		cguDef[sym] = true
+		if implicitNilFuncs[sym] {
+			mayNil[sym] = true
+		} else if mn, known := factsMayNilFaultForSym(pkg, facts, sym); known {
+			if mn {
+				mayNil[sym] = true
+			} else {
+				factsProvenNoNil[sym] = true
+			}
+		}
+	}
+	for _, fn := range cgu.Funcs {
+		if fn == nil || fn.NumBlocks() == 0 || mayNil[fn.Spec.Sym] || factsProvenNoNil[fn.Spec.Sym] {
+			continue
+		}
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op == lir.OpCall && cguDef[v.AuxSym] {
+					continue
+				}
+				if externalCallMayNilFault(v, facts, implicitNilFuncs) {
+					mayNil[fn.Spec.Sym] = true
+					break
+				}
+			}
+			if mayNil[fn.Spec.Sym] {
+				break
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range cgu.Funcs {
+			if fn == nil || fn.NumBlocks() == 0 || mayNil[fn.Spec.Sym] || factsProvenNoNil[fn.Spec.Sym] {
+				continue
+			}
+			for bi := range fn.NumBlocks() {
+				b := fn.BlockAt(bi)
+				for vi := range b.NumValues() {
+					v := b.Value(vi)
+					if v.Op == lir.OpCall && cguDef[v.AuxSym] && mayNil[v.AuxSym] {
+						mayNil[fn.Spec.Sym] = true
+						changed = true
+						break
+					}
+				}
+				if mayNil[fn.Spec.Sym] {
+					break
+				}
+			}
+		}
+	}
+	return cguDef, mayNil
 }

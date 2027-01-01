@@ -700,9 +700,11 @@ func (fl *funcLowerer) emitLoweredStore(v goir.Value, dstPtr, srcVal ssa.ValueID
 		}
 		if isLargeAggregate(valT) {
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+			mm := fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+			fl.setValDebug(mm, v)
 		} else {
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+			st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+			fl.setValDebug(st, v)
 		}
 		if flush, ok := fl.freshRangeFlush[v.ID()]; ok {
 			base := fl.getVal(flush.baseGoID)
@@ -718,9 +720,11 @@ func (fl *funcLowerer) emitLoweredStore(v goir.Value, dstPtr, srcVal ssa.ValueID
 	if fl.freshPostOnlyWB[v.ID()] {
 		if isLargeAggregate(valT) {
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+			mm := fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+			fl.setValDebug(mm, v)
 		} else {
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+			st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+			fl.setValDebug(st, v)
 		}
 		fl.emitFreshRangeWB(dstPtr, 0, valT.Size())
 		return

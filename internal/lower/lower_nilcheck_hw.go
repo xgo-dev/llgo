@@ -170,9 +170,25 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 
 	derivedOff := map[ssa.ValueID]int64{ptrID: 0}
 	markDerivedNoInBounds := func() {
-		if len(derivedOff) > 1 {
-			for id := range derivedOff {
-				fl.markGoNoInBounds(id)
+		for id := range derivedOff {
+			fl.markGoNoInBounds(id)
+		}
+		cur := argV
+		for depth := 0; depth < 8 && cur.Valid(); depth++ {
+			switch cur.Op() {
+			case goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd:
+				fl.markGoNoInBounds(cur.ID())
+				if cur.NumArgs() == 0 {
+					return
+				}
+				cur = cur.Arg(0)
+			case goir.OpConvert:
+				if cur.NumArgs() == 0 {
+					return
+				}
+				cur = cur.Arg(0)
+			default:
+				return
 			}
 		}
 	}

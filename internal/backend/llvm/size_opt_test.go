@@ -129,15 +129,15 @@ func TestEmitMinSizeUnnamedAddrAndELFSections(t *testing.T) {
 	if !slices.Contains(darwinOsArgs, "-enable-machine-outliner=always") {
 		t.Fatalf("Darwin arm64 -Os args missing -enable-machine-outliner=always: %v", darwinOsArgs)
 	}
-	if !slices.Contains(darwinOsArgs, "-fmerge-functions") {
-		t.Fatalf("Darwin arm64 -Os args missing -Xclang -fmerge-functions: %v", darwinOsArgs)
+	if slices.Contains(darwinOsArgs, "-fmerge-functions") {
+		t.Fatalf("Darwin arm64 -Os args must not enable -fmerge-functions: %v", darwinOsArgs)
 	}
 	darwinOzArgs, err := be.buildClangBaseArgs(rtDarwin, backend.Options{Target: darwinSpec, OptLevel: backend.OptOz})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(darwinOzArgs, "-fmerge-functions") {
-		t.Fatalf("Darwin arm64 -Oz args missing -Xclang -fmerge-functions: %v", darwinOzArgs)
+	if slices.Contains(darwinOzArgs, "-fmerge-functions") {
+		t.Fatalf("Darwin arm64 -Oz args must not enable -fmerge-functions: %v", darwinOzArgs)
 	}
 }
 
@@ -523,7 +523,7 @@ func TestEmitOsNoOutlinePreservesStackVisibleCallsAndTraps(t *testing.T) {
 	}
 }
 
-func TestOsMergeFunctionsPreservesNoInlineFrameIdentityAndOutlinesSBResume(t *testing.T) {
+func TestOsOutlinesNoDbgAndSBResumeWithoutMergeFunctions(t *testing.T) {
 	darwinSpec, err := target.Resolve("darwin", "arm64", "")
 	if err != nil {
 		t.Fatal(err)
@@ -554,8 +554,6 @@ func TestOsMergeFunctionsPreservesNoInlineFrameIdentityAndOutlinesSBResume(t *te
 		r.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 10})
 		b.Set(lir.BlockRet, []lir.ValueID{r.ID}, nil)
 	}
-	addIdentical("example.com/mfsafe.NoInlA", lir.AttrPreserveFPNonLeaf|lir.AttrNoInline)
-	addIdentical("example.com/mfsafe.NoInlB", lir.AttrPreserveFPNonLeaf|lir.AttrNoInline)
 	addIdentical("example.com/mfsafe.PlainA", lir.AttrPreserveFPNonLeaf)
 	addIdentical("example.com/mfsafe.PlainB", lir.AttrPreserveFPNonLeaf)
 
@@ -591,8 +589,6 @@ func TestOsMergeFunctionsPreservesNoInlineFrameIdentityAndOutlinesSBResume(t *te
 		GOOS: "darwin", GOARCH: "arm64", AddrSize: 8, DWARFVersion: 4,
 		Files: []string{"/work/main.go"},
 		Subprograms: []lir.DebugSubprogram{
-			{Sym: "example.com/mfsafe.NoInlA", Name: "example.com/mfsafe.NoInlA", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 10}, Line: 10},
-			{Sym: "example.com/mfsafe.NoInlB", Name: "example.com/mfsafe.NoInlB", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 20}, Line: 20},
 			{Sym: "example.com/mfsafe.PlainA", Name: "example.com/mfsafe.PlainA", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 30}, Line: 30},
 			{Sym: "example.com/mfsafe.PlainB", Name: "example.com/mfsafe.PlainB", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 40}, Line: 40},
 			{Sym: "example.com/mfsafe.Owner$sb$resume", Name: "example.com/mfsafe.Owner", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 50}, Line: 50},
@@ -603,17 +599,21 @@ func TestOsMergeFunctionsPreservesNoInlineFrameIdentityAndOutlinesSBResume(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
+	b := &Backend{}
+	for _, opt := range []backend.OptLevel{backend.OptOs, backend.OptOz} {
+		args, err := b.buildClangBaseArgs(rt, backend.Options{Target: darwinSpec, OptLevel: opt})
+		if err != nil {
+			t.Fatalf("buildClangBaseArgs(%v): %v", opt, err)
+		}
+		for _, a := range args {
+			if a == "-fmerge-functions" {
+				t.Fatalf("buildClangBaseArgs(%v) must not enable -fmerge-functions (breaks distinct user panic frames): %v", opt, args)
+			}
+		}
+	}
 	irOs, err := emitModuleIRLineTables(cgu, rt, backend.Options{Target: darwinSpec, OptLevel: backend.OptOs}, irCompat{enumNoOutline: true})
 	if err != nil {
 		t.Fatalf("emitModuleIRLineTables(-Os): %v", err)
-	}
-	if !strings.Contains(irOs, `"llgo.frame-id"="example.com/mfsafe.NoInlA"`) ||
-		!strings.Contains(irOs, `"llgo.frame-id"="example.com/mfsafe.NoInlB"`) {
-		t.Fatalf("-Os IR missing distinct llgo.frame-id on //go:noinline functions:\n%s", irOs)
-	}
-	if strings.Contains(irOs, `"llgo.frame-id"="example.com/mfsafe.PlainA"`) ||
-		strings.Contains(irOs, `"llgo.frame-id"="example.com/mfsafe.Owner$sb$resume"`) {
-		t.Fatalf("-Os IR must not block MergeFunctions on plain functions or $sb$resume:\n%s", irOs)
 	}
 	attrByID := make(map[string]string)
 	for _, line := range strings.Split(irOs, "\n") {

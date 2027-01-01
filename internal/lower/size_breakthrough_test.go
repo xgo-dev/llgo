@@ -386,8 +386,11 @@ func StoreFour(q *Quad, a, b, c, d *int) {
 		t.Fatalf("lower.Run(-Os): %v", err)
 	}
 	fnOs := cguOs.Func("example.com/wbcoal.StoreFour")
-	if got := countSymCalls(fnOs, "runtime.gcWriteBarrier"); got != 0 {
-		t.Fatalf("-Os StoreFour expected 0 individual gcWriteBarrier calls, got %d", got)
+	// Store 0 (s.A) absorbs the implicit HW nil check (FlagVolatile) and stays
+	// uncoalesced; the remaining 3 consecutive stores (s.B, s.C, s.D) coalesce
+	// into 1 pre + 1 post gcWriteBarrierRange.
+	if got := countSymCalls(fnOs, "runtime.gcWriteBarrier"); got != 1 {
+		t.Fatalf("-Os StoreFour expected 1 individual gcWriteBarrier (implicit-nil first store), got %d", got)
 	}
 	if got := countSymCalls(fnOs, "runtime.gcWriteBarrierRange"); got != 2 {
 		t.Fatalf("-Os StoreFour expected 2 coalesced range WBs (1 pre + 1 post), got %d", got)
@@ -458,5 +461,58 @@ func TestExpandedImplicitHWNilCheckCrossBlockAndNoInBounds(t *testing.T) {
 	}
 	if !foundVolatileLoad {
 		t.Fatalf("CrossBlockFieldLoad missing FlagVolatile on implicit-nil guard load")
+	}
+}
+
+func TestTransitiveCGUMayNilFaultKeepsFaultAnchorWithoutFacts(t *testing.T) {
+	const src = `package transnil
+
+type Box struct {
+	A int
+	B int
+}
+
+//go:noinline
+func leafNilDeref(p *Box) int {
+	return p.B
+}
+
+//go:noinline
+func midForward(p *Box) int {
+	return leafNilDeref(p)
+}
+
+//go:noinline
+func CatchTransitive(p *Box) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = true
+		}
+	}()
+	_ = midForward(p)
+	return false
+}
+`
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpkg, _ := buildLowerFromGoSrc(t, "example.com/transnil", src, gc.ProfilePrecise)
+	// Pass nil IPA facts to verify same-CGU transitive propagation catches
+	// CatchTransitive -> midForward -> leafNilDeref (implicit HW nil check).
+	cgu, err := lower.Run(gpkg, nil, lower.Options{
+		Target: spec,
+		GCCaps: gc.ProfilePrecise.Caps(),
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	leaf := cgu.Func("example.com/transnil.leafNilDeref")
+	if got := countSymCalls(leaf, "runtime.panicNil"); got != 0 {
+		t.Fatalf("leafNilDeref expected implicit HW nil check (0 panicNil), got %d", got)
+	}
+	catcher := cgu.Func("example.com/transnil.CatchTransitive")
+	if got := countSymCalls(catcher, "runtime.ehFaultAnchor"); got == 0 {
+		t.Fatalf("CatchTransitive must retain ehFaultAnchor for transitive same-CGU implicit HW nil fault")
 	}
 }

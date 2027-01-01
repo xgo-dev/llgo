@@ -6,7 +6,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -490,15 +489,12 @@ func funcHasDeferFaultPath(pkg *goir.Package, facts *ipa.ProgramFacts, opts Opti
 	return (pkg != nil && pkg.PkgPath() == "runtime") || funcMayNilFaultForSym(pkg, facts, fn, implicitNilFuncs, sym)
 }
 
-func funcMayNilFaultForSym(pkg *goir.Package, facts *ipa.ProgramFacts, preFn *lir.Func, implicitNilFuncs map[string]bool, sym string) bool {
-	if implicitNilFuncs[sym] {
-		return true
-	}
+func factsMayNilFaultForSym(pkg *goir.Package, facts *ipa.ProgramFacts, sym string) (mayNil, known bool) {
 	if facts == nil {
-		return funcMayNilFaultLocal(preFn, pkg, implicitNilFuncs)
+		return false, false
 	}
 	if ff := facts.Func(sym); ff.Reachable() {
-		return ff.MayNilFault()
+		return ff.MayNilFault(), true
 	}
 	base := sym
 	if strings.HasSuffix(base, "$resume") {
@@ -514,8 +510,21 @@ func funcMayNilFaultForSym(pkg *goir.Package, facts *ipa.ProgramFacts, preFn *li
 	base = strings.TrimSuffix(base, "$go")
 	if base != "" && base != sym {
 		if ff := facts.Func(base); ff.Reachable() {
-			return ff.MayNilFault()
+			return ff.MayNilFault(), true
 		}
+	}
+	return false, false
+}
+
+func funcMayNilFaultForSym(pkg *goir.Package, facts *ipa.ProgramFacts, preFn *lir.Func, implicitNilFuncs map[string]bool, sym string) bool {
+	if implicitNilFuncs[sym] {
+		return true
+	}
+	if facts == nil {
+		return funcMayNilFaultLocal(preFn, pkg, implicitNilFuncs)
+	}
+	if mayNil, known := factsMayNilFaultForSym(pkg, facts, sym); known {
+		return mayNil
 	}
 	if pkg != nil && pkg.Func(sym).IsDefined() {
 		return funcMayNilFaultLocal(preFn, pkg, implicitNilFuncs)
@@ -534,7 +543,10 @@ func funcMayNilFaultLocal(preFn *lir.Func, pkg *goir.Package, implicitNilFuncs m
 		b := preFn.BlockAt(bi)
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
-			if callValMayNilFault(v, pkg, nil, implicitNilFuncs) {
+			if v.Op == lir.OpCall && pkg != nil && pkg.Func(v.AuxSym).IsDefined() && !implicitNilFuncs[v.AuxSym] {
+				continue
+			}
+			if externalCallMayNilFault(v, nil, implicitNilFuncs) {
 				return true
 			}
 		}
@@ -542,19 +554,22 @@ func funcMayNilFaultLocal(preFn *lir.Func, pkg *goir.Package, implicitNilFuncs m
 	return false
 }
 
-func callValMayNilFault(v *lir.Value, pkg *goir.Package, facts *ipa.ProgramFacts, implicitNilFuncs map[string]bool) bool {
+func externalCallMayNilFault(v *lir.Value, facts *ipa.ProgramFacts, implicitNilFuncs map[string]bool) bool {
 	switch v.Op {
 	case lir.OpCallIndirect:
 		return !v.HasFlag(lir.FlagNoUnwind)
 	case lir.OpCall:
-		if v.HasFlag(lir.FlagNoUnwind) || v.AuxSym == "" {
+		csym := v.AuxSym
+		if csym == "" {
 			return false
 		}
-		csym := v.AuxSym
 		if implicitNilFuncs[csym] {
 			return true
 		}
-		if strings.HasPrefix(csym, "llvm.") || strings.HasPrefix(csym, "__llgo_eh_") {
+		if v.HasFlag(lir.FlagNoUnwind) {
+			return false
+		}
+		if strings.HasPrefix(csym, "runtime.") || strings.HasPrefix(csym, "__llgo") || strings.HasPrefix(csym, "llvm.") {
 			return false
 		}
 		if facts != nil {
@@ -568,22 +583,23 @@ func callValMayNilFault(v *lir.Value, pkg *goir.Package, facts *ipa.ProgramFacts
 				}
 			}
 		}
-		if strings.HasPrefix(csym, "runtime.") || strings.HasPrefix(csym, "__llgo") {
-			return rtcontract.HasAttr(csym, rtcontract.AttrDirectPanic) && !rtcontract.HasAttr(csym, rtcontract.AttrNoReturn)
-		}
-		if pkg != nil && pkg.Func(csym).IsDefined() {
-			return false
-		}
 		return true
 	}
 	return false
+}
+
+func callValMayNilFault(v *lir.Value, cguDef, cguMayNilFault map[string]bool, facts *ipa.ProgramFacts, implicitNilFuncs map[string]bool) bool {
+	if v.Op == lir.OpCall && cguDef[v.AuxSym] {
+		return cguMayNilFault[v.AuxSym]
+	}
+	return externalCallMayNilFault(v, facts, implicitNilFuncs)
 }
 
 // hasNilFaultingTier2Invoke reports whether preFn has at least one Tier-2
 // BlockInvoke whose callee may trigger a hardware nil-pointer fault. Used when
 // !HasPanicOnFault to avoid emitting ehFaultAnchor + native LSDA on defer
 // frames whose protected region only invokes non-faulting calls.
-func hasNilFaultingTier2Invoke(preFn *lir.Func, pkg *goir.Package, facts *ipa.ProgramFacts, implicitNilFuncs map[string]bool) bool {
+func hasNilFaultingTier2Invoke(preFn *lir.Func, cguDef, cguMayNilFault map[string]bool, facts *ipa.ProgramFacts, implicitNilFuncs map[string]bool) bool {
 	if preFn == nil {
 		return false
 	}
@@ -596,7 +612,7 @@ func hasNilFaultingTier2Invoke(preFn *lir.Func, pkg *goir.Package, facts *ipa.Pr
 		if cv.HasFlag(lir.FlagNativeEH) {
 			continue
 		}
-		if callValMayNilFault(cv, pkg, facts, implicitNilFuncs) {
+		if callValMayNilFault(cv, cguDef, cguMayNilFault, facts, implicitNilFuncs) {
 			return true
 		}
 	}

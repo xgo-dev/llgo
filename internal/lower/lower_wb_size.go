@@ -197,7 +197,8 @@ func resolveConstBaseOffset(v goir.Value) (ssa.ValueID, int64, bool) {
 // on the first store) into 1 pre + 1 post runtime.gcWriteBarrierRange under
 // -Os/-Oz only (zero -O2/-O3 codegen change).
 func (fl *funcLowerer) planSizeCoalescedWBs(gb goir.Block) {
-	if !(fl.pl.opts.OptimizeSize || fl.pl.opts.MinSize) || fl.isCurGoBlockInLoop() {
+	if !fl.pl.opts.GCCaps.NeedsWriteBarrier || fl.suppressWriteBarrier() ||
+		!(fl.pl.opts.OptimizeSize || fl.pl.opts.MinSize) || fl.isCurGoBlockInLoop() {
 		return
 	}
 	type runStore struct {
@@ -219,7 +220,9 @@ func (fl *funcLowerer) planSizeCoalescedWBs(gb goir.Block) {
 				}
 			}
 			span := maxEnd - minOff
-			if minOff >= 0 && span > 0 && span <= sizeCoalesceWBMaxSpan && maxEnd <= implicitNilPageBytes {
+			ws := fl.tl.wordSize
+			if minOff >= 0 && span > 0 && span <= sizeCoalesceWBMaxSpan && maxEnd <= implicitNilPageBytes &&
+				ws > 0 && minOff%ws == 0 && span%ws == 0 {
 				for _, rs := range run {
 					fl.markFreshSkipWB(rs.id)
 				}
@@ -264,7 +267,7 @@ func (fl *funcLowerer) planSizeCoalescedWBs(gb goir.Block) {
 				}
 				continue
 			}
-			if fl.freshSkipWB[w.ID()] || fl.freshPostOnlyWB[w.ID()] {
+			if fl.freshSkipWB[w.ID()] || fl.freshPostOnlyWB[w.ID()] || fl.implicitNilGuard[w.ID()] {
 				flush()
 				continue
 			}

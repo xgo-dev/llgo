@@ -116,6 +116,62 @@ func rtClearSTWFrame(mp *mState) {
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
+func rtWinPCLNFindEntryNoAlloc(pc uintptr) (pclnRawEntry, bool) {
+	if pc == 0 {
+		return pclnRawEntry{}, false
+	}
+	if raw := rtAtomicLoadPtr(&rtPCLNTablePtr); raw != nil {
+		if e := rtPCLNBSearch((*rtPCLNTable)(raw), pc); e != nil {
+			return *e, true
+		}
+		return pclnRawEntry{}, false
+	}
+	start, end := rtPCLNStart(), rtPCLNEnd()
+	entSz := unsafe.Sizeof(pclnDiskEntry{})
+	if start == 0 || end <= start {
+		return pclnRawEntry{}, false
+	}
+	count := int((end - start) / entSz)
+	var best pclnRawEntry
+	found := false
+	for i := 0; i < count; i++ {
+		e, ok := rtPCLNDecodeDiskEntry(start + uintptr(i)*entSz)
+		if !ok {
+			continue
+		}
+		if (e.fnSize == 0 && pc == e.fnAddr) || (e.fnSize != 0 && pc >= e.fnAddr && pc < e.fnAddr+uintptr(e.fnSize)) {
+			if !found || e.fnSize > best.fnSize {
+				best = e
+				found = true
+			}
+		}
+	}
+	return best, found
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtWinPCLNEntryNamesEqual(a, b pclnRawEntry) bool {
+	if a.payload == nil || b.payload == nil {
+		return false
+	}
+	var bufA, bufB [pclnStrBufCap]byte
+	nA := pclnFormatFuncName(&bufA, uintptr(a.payload))
+	nB := pclnFormatFuncName(&bufB, uintptr(b.payload))
+	if nA != nB || nA <= 0 {
+		return false
+	}
+	for i := 0; i < nA; i++ {
+		if bufA[i] != bufB[i] {
+			return false
+		}
+	}
+	return true
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked bool) int {
 	_ = dropMarked
 	if mp == nil || dst == nil || maxN <= 0 || mp.stwFP == 0 || mp.id < 0 || mp.id >= rtMaxM {
@@ -126,18 +182,50 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked
 		return 0
 	}
 	slot := (*rtWinSTWSlot)(unsafe.Add(raw, uintptr(mp.id)*unsafe.Sizeof(rtWinSTWSlot{})))
-	n := int(slot.n)
-	if n <= 0 {
+	total := int(slot.n)
+	if total <= 0 {
 		return 0
 	}
-	if n > maxN {
-		n = maxN
+	if total > rtWinSTWMaxFrames {
+		total = rtWinSTWMaxFrames
 	}
-	memmove(unsafe.Pointer(dst), unsafe.Pointer(&slot.pcs[0]), uintptr(n)*unsafe.Sizeof(uintptr(0)))
-	if flags != nil {
-		for i := 0; i < n; i++ {
-			*(*byte)(unsafe.Add(unsafe.Pointer(flags), uintptr(i))) = 0
+	const ptrSz = unsafe.Sizeof(uintptr(0))
+	base := unsafe.Pointer(dst)
+	fbase := unsafe.Pointer(flags)
+	var prevOutline pclnRawEntry
+	hasPrevOutline := false
+	out := 0
+	for i := 0; i < total && out < maxN; i++ {
+		pc := slot.pcs[i]
+		if pc == 0 {
+			continue
 		}
+		q := pc
+		if q > 1 {
+			q--
+		}
+		if pe, ok := rtWinPCLNFindEntryNoAlloc(q); ok {
+			if pe.flags&pclnFlagSkip != 0 {
+				continue
+			}
+			if hasPrevOutline {
+				hasPrevOutline = false
+				if rtWinPCLNEntryNamesEqual(pe, prevOutline) {
+					continue
+				}
+			}
+			if pe.flags&pclnFlagOutline != 0 {
+				prevOutline = pe
+				hasPrevOutline = true
+			}
+		} else {
+			hasPrevOutline = false
+		}
+		*(*uintptr)(unsafe.Add(base, uintptr(out)*ptrSz)) = pc
+		if fbase != nil {
+			*(*byte)(unsafe.Add(fbase, uintptr(out))) = 0
+		}
+		out++
 	}
-	return n
+	return out
 }

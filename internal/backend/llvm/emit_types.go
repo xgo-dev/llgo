@@ -285,32 +285,6 @@ func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind, disableShrinkWrap bo
 	return !hasRet
 }
 
-func funcNeedsDistinctFrameID(fn *lir.Func) bool {
-	if fn == nil {
-		return false
-	}
-	if strings.HasSuffix(fn.Spec.Sym, "$sb$resume") {
-		return false
-	}
-	if fn.Spec.HasAttr(lir.AttrNoInline) {
-		return true
-	}
-	var valBuf lir.Value
-	for bi := range fn.NumBlocks() {
-		bid := lir.BlockID(bi)
-		for vi := range fn.BlockNumValues(bid) {
-			fn.FillValue(fn.BlockValueID(bid, vi), &valBuf)
-			if valBuf.Op == lir.OpCall {
-				switch valBuf.AuxSym {
-				case "runtime.Caller", "runtime.Callers", "runtime.Stack":
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Func, hasFuncDbg bool) (int, error) {
 	var attrs []string
 	optNone := spec.HasAttr(lir.AttrOptNone)
@@ -412,13 +386,6 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 				attrs = append(attrs, `"nooutline"`)
 			}
 		}
-	}
-	if isDef && hasFuncDbg && (e.opts.OptLevel == backend.OptOs || e.opts.OptLevel == backend.OptOz) &&
-		!e.opts.Race && !e.opts.ASan && !e.opts.MSan && funcNeedsDistinctFrameID(fn) {
-		// Prevent LLVM's MergeFunctions pass (-Xclang -fmerge-functions) from
-		// folding distinct //go:noinline or stack-inspecting Go functions onto
-		// another symbol's frame (preserving MemProfile/pprof/Caller attribution).
-		attrs = append(attrs, fmt.Sprintf(`"llgo.frame-id"="%s"`, escapeLLVMString(spec.Sym)))
 	}
 	if isDef && e.rt.cpu != "" && e.rt.cpu != "generic" {
 		attrs = append(attrs, fmt.Sprintf(`"target-cpu"="%s"`, escapeLLVMString(e.rt.cpu)))
