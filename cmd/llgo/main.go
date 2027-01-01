@@ -476,7 +476,22 @@ func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
-	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode)
+	var trace *dag.ActionTrace
+	if fl.work || fl.printActions {
+		trace = &dag.ActionTrace{}
+		if fl.work {
+			trace.WorkDir, err = os.MkdirTemp("", "llgo-work-*")
+			if err != nil {
+				fmt.Fprintf(stderr, "llgo build: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stderr, "WORK=%s\n", trace.WorkDir)
+		}
+		if fl.printActions {
+			trace.Log = stderr
+		}
+	}
+	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode, trace)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
@@ -601,7 +616,7 @@ func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr i
 	binPath := filepath.Join(tmpDir, runBinaryFileName(cfg.Target))
 	cfg.OutputPath = binPath
 
-	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode)
+	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
@@ -664,7 +679,7 @@ func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
-	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode)
+	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1

@@ -9,6 +9,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/compiler"
+	"github.com/xgo-dev/llgo/internal/dag"
 	"github.com/xgo-dev/llgo/internal/toolcompile"
 )
 
@@ -50,6 +51,34 @@ func (m compilerMode) client() (compiler.Compiler, error) {
 func serveCompilerAction(stdin io.Reader, stdout, stderr io.Writer) int {
 	err := compiler.Serve(toolcompile.WithChecks(context.Background()), stdin, stdout, llvm.NewForAction)
 	if err != nil {
+		fmt.Fprintf(stderr, "llgo tool compile: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func replayCompilerAction(fs *flag.FlagSet, fl toolCompileFlags, stderr io.Writer) int {
+	invalid := ""
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "replay", "emit", "o", "compiler-mode":
+		default:
+			invalid = f.Name
+		}
+	})
+	if invalid != "" || fs.NArg() != 0 || fl.output == "" {
+		fmt.Fprintln(stderr, "usage: llgo tool compile -replay manifest.json [-compiler-mode=inprocess|exec] [-emit=package|plan|llvm] -o file")
+		return 2
+	}
+	cc, err := fl.compilerMode.client()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if cc != nil {
+		defer cc.Close()
+	}
+	if err := dag.Replay(context.Background(), cc, llvm.NewForAction, fl.replay, fl.emit, fl.output); err != nil {
 		fmt.Fprintf(stderr, "llgo tool compile: %v\n", err)
 		return 1
 	}

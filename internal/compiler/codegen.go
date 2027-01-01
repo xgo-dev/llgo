@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -62,7 +63,10 @@ type CodegenRequest struct {
 	Facts         *ipa.ProgramFacts
 	FactsEncoding *FactsEncoding // Optional shared read-only encoding for one build.
 	Options       LowerOptions
-	Bodies        *BodySource
+	// Effective backend settings at the lowering site. Used only when
+	// recording a package, before its shards are selected for emission.
+	BackendOptions backend.Options
+	Bodies         *BodySource
 
 	Emit *EmitRequest
 }
@@ -70,8 +74,10 @@ type CodegenRequest struct {
 // FactsEncoding shares the immutable IPA snapshot across concurrent package
 // actions. Release it before linking to keep it out of the persistent plan cache.
 type FactsEncoding struct {
-	source *ipa.ProgramFacts
-	encode func() ([]byte, error)
+	source     *ipa.ProgramFacts
+	encode     func() ([]byte, error)
+	digestOnce sync.Once
+	digest     [sha256.Size]byte
 }
 
 // NewFactsEncoding defers serialization until the first transport or recording.
@@ -86,6 +92,19 @@ func (r *CodegenRequest) EncodedFacts() ([]byte, error) {
 		return cache.encode()
 	}
 	return r.Facts.MarshalBinary()
+}
+
+// FactsSnapshot also caches the content digest for a shared work directory.
+func (r *CodegenRequest) FactsSnapshot() ([]byte, [sha256.Size]byte, error) {
+	data, err := r.EncodedFacts()
+	if err != nil {
+		return nil, [sha256.Size]byte{}, err
+	}
+	if c := r.FactsEncoding; c != nil && c.source == r.Facts {
+		c.digestOnce.Do(func() { c.digest = sha256.Sum256(data) })
+		return data, c.digest, nil
+	}
+	return data, sha256.Sum256(data), nil
 }
 
 type EmitRequest struct {

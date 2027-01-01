@@ -72,6 +72,7 @@ func (m *multiStringFlag) Set(v string) error {
 }
 
 type cliFlags struct {
+	work, printActions  bool
 	compilerMode        compilerMode
 	dir                 string
 	output              string
@@ -244,6 +245,10 @@ func (f *cliFlags) bindWithOutput(fs *flag.FlagSet, allowOutput bool) {
 }
 
 func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool) {
+	if fs.Name() == "build" {
+		fs.BoolVar(&f.work, "work", false, "save compiler inputs for replay and print WORK")
+		fs.BoolVar(&f.printActions, "x", false, "print executed compiler actions or replay commands with -work")
+	}
 	switch fs.Name() {
 	case "build", "run", "install", "ir", "test":
 		f.compilerMode.bind(fs)

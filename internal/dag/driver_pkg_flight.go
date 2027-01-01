@@ -280,9 +280,13 @@ func (d *Driver) compileGoPkgWithFlight(
 			return pkgCodegenFlightResult{}, aerr
 		}
 
+		pkgBackendOpts := backendOpts
+		if localPl.disableOpt {
+			pkgBackendOpts.OptLevel = backend.OptO0
+		}
 		br := d.makeBodyReader(runCtx, cfg, prep, diskCache)
 		midLane := trace.acquireLane()
-		cgu, timing, err := d.lowerPackageToCGU(runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, false, midLane, trace)
+		cgu, timing, err := d.lowerPackageToCGU(runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, pkgBackendOpts, false, midLane, trace)
 		trace.releaseLane(midLane)
 		if err != nil {
 			releaseCPU()
@@ -324,10 +328,6 @@ func (d *Driver) compileGoPkgWithFlight(
 		)
 		addTask := func(weight int64, fn func(context.Context) error) {
 			tasks = append(tasks, weightedCodegenTask{weight: weight, run: fn})
-		}
-		pkgBackendOpts := backendOpts
-		if localPl.disableOpt {
-			pkgBackendOpts.OptLevel = backend.OptO0
 		}
 		onSpan := func(ref traceSpanRef) {
 			if ref.end.IsZero() {

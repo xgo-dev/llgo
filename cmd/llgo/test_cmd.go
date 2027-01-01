@@ -314,7 +314,7 @@ func runTest(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		return err
 	}
 
-	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, extras.buildFlags.compilerMode)
+	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, extras.buildFlags.compilerMode, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo test: %v\n", err)
 		return 1
