@@ -35,7 +35,7 @@ func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, befor
 					if lv := fl.lirFn.Value(id); lv.Op == lir.OpCall && lv.AuxSym == "runtime.panicAssert" && lv.NumArgs() == 3 {
 						wantArg, tabArg := lv.ArgID(0), lv.ArgID(2)
 						srcRTTI := fl.lirFn.AddValue(fl.entryBlk[0], lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), st))
-						fl.lirFn.Value(id).AuxSym = "runtime.rtPanicAssertIface"
+						fl.lirFn.SetValueAuxSym(id, "runtime.rtPanicAssertIface")
 						fl.lirFn.SetValueArgs(id, srcRTTI, wantArg, tabArg)
 					}
 				}
@@ -95,7 +95,7 @@ func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, befor
 		recvRTTI := fl.lirFn.AddValue(b0, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), recvT))
 		methPtr := fl.lirFn.AddValue(b0, lir.OpSymAddr, fl.tl.ptrT, 0, fl.pl.internStringLit(meth))
 		methLen := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.wordT, int64(len(meth)), "")
-		fl.lirFn.Value(checkID).AuxSym = "runtime.rtPanicWrap"
+		fl.lirFn.SetValueAuxSym(checkID, "runtime.rtPanicWrap")
 		fl.lirFn.SetValueArgs(checkID, recvRTTI, methPtr, methLen)
 	}
 }

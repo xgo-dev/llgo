@@ -214,7 +214,9 @@ func (e *emitter) debugLocForBlock(fs *funcState, b *lir.Block) int {
 		return -1
 	}
 	if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
-		return e.debugLocForValue(fs, fs.fn.Value(b.Control(0)))
+		var cv lir.Value
+		fs.fn.FillValue(b.Control(0), &cv)
+		return e.debugLocForValue(fs, &cv)
 	}
 	if e.lineTableOnly {
 		return -1

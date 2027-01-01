@@ -186,3 +186,115 @@ func (t PhysType) String() string {
 	}
 	return t.Kind().String()
 }
+
+// verifyTypes validates CGU.AddrSize and every physical type record in c.types,
+// including fixed scalar storage widths, PhysPtr width consistency, non-zero
+// scalar-element PhysVec lanes, array/vector element-size multiplication
+// overflow, and struct minimum field-layout size/alignment bounds.
+func (c *CGU) verifyTypes() error {
+	if c == nil {
+		return fmt.Errorf("lir: nil CGU")
+	}
+	if c.AddrSize != 2 && c.AddrSize != 4 && c.AddrSize != 8 {
+		return fmt.Errorf("lir: invalid CGU AddrSize %d (expected 2, 4, or 8)", c.AddrSize)
+	}
+	for i := range c.types {
+		r := &c.types[i]
+		if r.id != TypeID(i) {
+			return fmt.Errorf("lir: type[%d] has mismatched id %d", i, r.id)
+		}
+		if r.kind != PhysVoid && (r.align < 1 || r.align&(r.align-1) != 0) {
+			return fmt.Errorf("lir: type[%d] (%s) has invalid align %d", i, r.kind, r.align)
+		}
+		if r.kind != PhysStruct && len(r.padFields) != 0 {
+			return fmt.Errorf("lir: non-struct type[%d] (%s) has padFields", i, r.kind)
+		}
+		switch r.kind {
+		case PhysVoid:
+			if r.size != 0 {
+				return fmt.Errorf("lir: type[%d] (void) has non-zero size %d", i, r.size)
+			}
+		case PhysI1, PhysI8, PhysI16, PhysI32, PhysI64, PhysF32, PhysF64:
+			wantSize, _ := fixedScalarWidth(r.kind)
+			if r.size != wantSize {
+				return fmt.Errorf("lir: type[%d] (%s) declared size %d != fixed scalar width %d", i, r.kind, r.size, wantSize)
+			}
+		case PhysPtr:
+			validAlign := r.align == c.AddrSize || (c.AddrSize == 2 && r.align == 1)
+			if r.size != c.AddrSize || !validAlign {
+				return fmt.Errorf("lir: type[%d] PhysPtr (size=%d, align=%d) disagrees with CGU AddrSize %d",
+					i, r.size, r.align, c.AddrSize)
+			}
+		case PhysVec, PhysArray:
+			if !c.ValidTypeID(r.elemID) || r.elemID >= r.id || c.types[r.elemID].kind == PhysVoid {
+				return fmt.Errorf("lir: type[%d] (%s) has invalid elem TypeID %d", i, r.kind, r.elemID)
+			}
+			elem := &c.types[r.elemID]
+			if r.kind == PhysVec {
+				if r.arrayLen <= 0 {
+					return fmt.Errorf("lir: type[%d] (vec) requires positive lane count, got %d", i, r.arrayLen)
+				}
+				if elem.kind < PhysI1 || elem.kind > PhysPtr {
+					return fmt.Errorf("lir: type[%d] (vec) requires scalar elem kind, got %s", i, elem.kind)
+				}
+			} else if r.arrayLen < 0 {
+				return fmt.Errorf("lir: type[%d] (%s) has negative len %d", i, r.kind, r.arrayLen)
+			}
+			var wantSize int64
+			if r.arrayLen > 0 && elem.size > 0 {
+				if r.arrayLen > math.MaxInt64/elem.size {
+					return fmt.Errorf("lir: type[%d] (%s) size overflow (%d * %d)", i, r.kind, r.arrayLen, elem.size)
+				}
+				wantSize = r.arrayLen * elem.size
+			}
+			if r.size != wantSize {
+				return fmt.Errorf("lir: type[%d] (%s) declared size %d != %d", i, r.kind, r.size, wantSize)
+			}
+			if r.align < elem.align {
+				return fmt.Errorf("lir: type[%d] (%s) align %d < elem align %d", i, r.kind, r.align, elem.align)
+			}
+		case PhysStruct:
+			if r.size < 0 {
+				return fmt.Errorf("lir: type[%d] (struct) has negative size %d", i, r.size)
+			}
+			if len(r.padFields) != 0 && len(r.padFields) != len(r.fields) {
+				return fmt.Errorf("lir: struct type[%d] padFields len %d != fields len %d", i, len(r.padFields), len(r.fields))
+			}
+			var offset int64
+			var maxFieldAlign int64 = 1
+			for fi, fid := range r.fields {
+				if !c.ValidTypeID(fid) || fid >= r.id || c.types[fid].kind == PhysVoid {
+					return fmt.Errorf("lir: struct type[%d] field %d has invalid TypeID %d", i, fi, fid)
+				}
+				ft := &c.types[fid]
+				fa := int64(1)
+				if !r.packed {
+					fa = max(ft.align, 1)
+					maxFieldAlign = max(maxFieldAlign, fa)
+				}
+				var ok bool
+				offset, ok = alignUpChecked(offset, fa)
+				if !ok || ft.size > math.MaxInt64-offset {
+					return fmt.Errorf("lir: struct type[%d] field %d layout size overflow", i, fi)
+				}
+				offset += ft.size
+			}
+			if !r.packed && r.align < maxFieldAlign {
+				return fmt.Errorf("lir: struct type[%d] align %d < max field align %d", i, r.align, maxFieldAlign)
+			}
+			minSize, ok := alignUpChecked(offset, r.align)
+			if !ok {
+				return fmt.Errorf("lir: struct type[%d] aligned size overflow", i)
+			}
+			if r.size < minSize {
+				return fmt.Errorf("lir: struct type[%d] declared size %d < required layout size %d", i, r.size, minSize)
+			}
+			if r.size%r.align != 0 {
+				return fmt.Errorf("lir: struct type[%d] declared size %d is not a multiple of align %d", i, r.size, r.align)
+			}
+		default:
+			return fmt.Errorf("lir: type[%d] has unknown PhysKind %d", i, r.kind)
+		}
+	}
+	return nil
+}

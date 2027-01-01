@@ -5,12 +5,12 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-func copyValDebug(dst, src *lir.Value) {
+func copyValDebugID(dstFn *lir.Func, dstID ssa.ValueID, src *lir.Value) {
 	if src.Loc.FileIdx != 0 || src.Loc.Line != 0 || src.Loc.Col != 0 {
-		dst.SetLoc(src.Loc)
+		dstFn.SetValueLoc(dstID, src.Loc)
 	}
 	if src.InlSite != 0 {
-		dst.SetInlSite(src.InlSite)
+		dstFn.SetValueInlSite(dstID, src.InlSite)
 	}
 }
 

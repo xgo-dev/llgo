@@ -2,8 +2,6 @@ package lir
 
 import (
 	"slices"
-
-	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 // FuncWeight returns the deterministic compilation-cost weight of f combining
@@ -18,11 +16,11 @@ func FuncWeight(f *Func) int {
 	invokes := 0
 	backEdges := 0
 	for bi := range nBlocks {
-		b := f.Block(ssa.BlockID(bi))
+		b := &f.blocks[bi]
 		if b.kind == BlockInvoke {
 			invokes++
 		}
-		for _, succ := range b.succs {
+		for _, succ := range f.blockSuccsSlice(b) {
 			if int(succ) <= bi {
 				backEdges++
 			}

@@ -14,7 +14,7 @@ func hasAnyLandingPad(preFn *lir.Func) bool {
 			return true
 		}
 		for vi := range b.NumValues() {
-			op := b.Value(vi).Op
+			op := preFn.ValOp(b.ValueID(vi))
 			if op == lir.OpPhi {
 				continue
 			}
@@ -34,7 +34,7 @@ func collectReachableLandingPads(preFn *lir.Func, rpo []ssa.BlockID) []ssa.Block
 	for _, bid := range rpo {
 		b := preFn.Block(bid)
 		for vi := range b.NumValues() {
-			op := b.Value(vi).Op
+			op := preFn.ValOp(b.ValueID(vi))
 			if op == lir.OpPhi {
 				continue
 			}

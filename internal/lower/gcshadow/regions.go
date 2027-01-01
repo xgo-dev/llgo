@@ -67,7 +67,8 @@ func isNoCallerFrameTrap(preFn *lir.Func, bid ssa.BlockID, sp ssa.ValueID, hasDe
 		return false
 	}
 	ob := preFn.Block(bid)
-	v := preFn.Value(sp)
+	var v lir.Value
+	preFn.FillValue(sp, &v)
 	if v.Op != lir.OpCall {
 		return false
 	}
@@ -77,8 +78,8 @@ func isNoCallerFrameTrap(preFn *lir.Func, bid ssa.BlockID, sp ssa.ValueID, hasDe
 	if v.AuxSym == "internal/runtime/maps.fatal" {
 		return true
 	}
-	if ob.Kind() == lir.BlockUnreachable && ob.NumValues() > 0 && ob.Value(ob.NumValues()-1).ID == sp {
-		return isPrePopTrapCall(v)
+	if ob.Kind() == lir.BlockUnreachable && ob.NumValues() > 0 && ob.ValueID(ob.NumValues()-1) == sp {
+		return isPrePopTrapCall(&v)
 	}
 	return false
 }
@@ -87,9 +88,12 @@ func hasManualShadowPushPop(preFn *lir.Func, rpo []ssa.BlockID) bool {
 	for _, b := range rpo {
 		blk := preFn.Block(b)
 		for vi := range blk.NumValues() {
-			v := blk.Value(vi)
-			if v.Op == lir.OpCall && (v.AuxSym == "runtime.gcPop" || strings.HasPrefix(v.AuxSym, "runtime.gcPush")) {
-				return true
+			vid := blk.ValueID(vi)
+			if preFn.ValOp(vid) == lir.OpCall {
+				sym := preFn.ValAuxSym(vid)
+				if sym == "runtime.gcPop" || strings.HasPrefix(sym, "runtime.gcPush") {
+					return true
+				}
 			}
 		}
 	}
@@ -260,7 +264,7 @@ func tryMultiRegionPlan(
 		pb := preFn.Block(p)
 		return pb.Kind() == lir.BlockIf && pb.NumSuccs() == 2 &&
 			pb.Succ(0) == succ && pb.Succ(1) != succ &&
-			pb.NumControls() > 0 && preFn.Value(pb.Control(0)).HasFlag(lir.FlagUnlikely)
+			pb.NumControls() > 0 && preFn.ValHasFlag(pb.Control(0), lir.FlagUnlikely)
 	}
 	fwdFree := make([]bool, nBlocks)
 	fwdFree[0] = true
@@ -493,8 +497,9 @@ func attachEnclosedPrePopTraps(preFn *lir.Func, rpo []ssa.BlockID, reachable []b
 		if ob.Kind() != lir.BlockUnreachable || ob.NumValues() == 0 {
 			continue
 		}
-		last := ob.Value(ob.NumValues() - 1)
-		if !IsNoHeapArgTrapCall(last) {
+		var last lir.Value
+		preFn.FillValue(ob.ValueID(ob.NumValues()-1), &last)
+		if !IsNoHeapArgTrapCall(&last) {
 			continue
 		}
 		shared := 0

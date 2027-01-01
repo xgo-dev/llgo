@@ -220,7 +220,7 @@ func TestAutoDeclaredCalls32BitRelocsAndMiscOps(t *testing.T) {
 	b32 := fn32.AddBlock()
 	n32 := fn32.AddValue(b32, lir.OpParam, i32, 0, "")
 	dynAlloc := fn32.AddValue(b32, lir.OpStackAlloc, ptrT, 0, "", n32)
-	fn32.Value(dynAlloc).Flags = llvm.EncodeAlignFlag(16)
+	fn32.SetValueFlags(dynAlloc, llvm.EncodeAlignFlag(16))
 	fn32.SetBlock(b32, lir.BlockRet, []ssa.ValueID{dynAlloc}, nil)
 
 	ir32, err := llvm.EmitIR(cgu32, backend.Options{
@@ -271,7 +271,7 @@ func TestAutoDeclaredCalls32BitRelocsAndMiscOps(t *testing.T) {
 	_ = fn.AddValue(bOk, lir.OpCall, voidT, 0, "ext.AutoVar", p)
 	_ = fn.AddValue(bOk, lir.OpCall, voidT, 0, "ext.AutoVar", p, sum)
 	res := fn.AddValue(bOk, lir.OpCall, i64, 0, "ext.AutoFixed", sum)
-	fn.Value(res).Flags = llvm.FlagTail | llvm.FlagNoUnwind
+	fn.SetValueFlags(res, llvm.FlagTail|llvm.FlagNoUnwind)
 	fn.SetBlock(bOk, lir.BlockRet, []ssa.ValueID{res}, nil)
 
 	ir, err := llvm.EmitIR(cgu, backend.Options{
@@ -649,5 +649,42 @@ func TestEmitNoTailCallsAndNoInlineCallFlag(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("clang rejected frame-preservation IR: %v\nIR:\n%s", err, ir)
 		}
+	}
+}
+
+func TestWasm32StackSlotAlignment(t *testing.T) {
+	cgu := lir.NewCGU("slots", 4)
+	ptr := cgu.AddType(lir.PhysPtr, 4, 4)
+	fn := cgu.AddFunc(lir.FuncSpec{Sym: "pkg.slots"})
+	b := fn.AddBlock()
+	for _, size := range []int64{4, 8, 32, 48} {
+		fn.AddValue(b, lir.OpStackAlloc, ptr, size, "")
+	}
+	slot := fn.AddValue(b, lir.OpStackAlloc, ptr, 16, "")
+	fn.SetValueFlags(slot, lir.EncodeAlignFlag(16))
+	fn.SetBlock(b, lir.BlockRet, nil, nil)
+
+	for _, tc := range []struct{ goos, goarch, align string }{
+		{"wasip1", "wasm", "8"},
+		{"js", "wasm", "8"},
+		{"linux", "386", "4"},
+	} {
+		t.Run(tc.goos, func(t *testing.T) {
+			spec, err := target.Resolve(tc.goos, tc.goarch, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec})
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertContainsAll(t, ir,
+				"alloca [4 x i8], align 4",
+				"alloca [8 x i8], align "+tc.align,
+				"alloca [32 x i8], align "+tc.align,
+				"alloca [48 x i8], align "+tc.align,
+				"alloca [16 x i8], align 16",
+			)
+		})
 	}
 }

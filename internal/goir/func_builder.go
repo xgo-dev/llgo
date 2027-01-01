@@ -479,7 +479,7 @@ func (f *FuncBuilder) SetBlock(blk ssa.BlockID, spec BlockSpec) {
 			retained[i] = true
 			continue
 		}
-		removed = append(removed, removedEdge{tgt: oldEdge.b, predIdx: oldEdge.i})
+		removed = append(removed, removedEdge{tgt: oldEdge.b, predIdx: int(oldEdge.i)})
 	}
 
 	addedPhiMaps := make([]map[ssa.ValueID]ssa.ValueID, 0, len(spec.Targets))
@@ -603,7 +603,7 @@ func (f *FuncBuilder) removeIncomingEdges(removed []removedEdge) {
 		for w, j := range keptIdx {
 			pe := tb.preds[j]
 			newPreds[w] = pe
-			f.rec.blocks[pe.b].succs[pe.i].i = w
+			f.rec.blocks[pe.b].succs[pe.i].i = int32(w)
 		}
 		tb.preds = newPreds
 		for _, pid := range f.blockPhis(tgt) {
@@ -640,8 +640,8 @@ func (f *FuncBuilder) addIncomingEdges(from ssa.BlockID, added []addedEdge, phiM
 		items := byTarget[tgt]
 		for _, item := range items {
 			pIdx := len(tb.preds)
-			tb.preds = append(tb.preds, Edge{b: from, i: item.slot})
-			newSuccs[item.slot] = Edge{b: tgt, i: pIdx}
+			tb.preds = append(tb.preds, Edge{b: from, i: int32(item.slot)})
+			newSuccs[item.slot] = Edge{b: tgt, i: int32(pIdx)}
 		}
 		for _, pid := range f.blockPhis(tgt) {
 			vd := &f.rec.values[pid]
@@ -684,7 +684,7 @@ func (f *FuncBuilder) KeepSucc(blk ssa.BlockID, succIdx int) {
 		if i == succIdx {
 			continue
 		}
-		removed = append(removed, removedEdge{tgt: e.b, predIdx: e.i})
+		removed = append(removed, removedEdge{tgt: e.b, predIdx: int(e.i)})
 	}
 	f.removeIncomingEdges(removed)
 

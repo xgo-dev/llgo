@@ -278,18 +278,18 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 
 		// Verify exact bidirectional Edge cross-links (cmd/compile/internal/ssa/check.go).
 		for i, pe := range b.preds {
-			if uint64(pe.b) >= uint64(len(r.blocks)) || pe.i < 0 || pe.i >= len(r.blocks[pe.b].succs) {
+			if uint64(pe.b) >= uint64(len(r.blocks)) || pe.i < 0 || int(pe.i) >= len(r.blocks[pe.b].succs) {
 				return fmt.Errorf("goir: %s %s pred[%d] edge %s out of range", f.Sym(), bid, i, pe)
 			}
-			if se := r.blocks[pe.b].succs[pe.i]; se.b != bid || se.i != i {
+			if se := r.blocks[pe.b].succs[pe.i]; se.b != bid || int(se.i) != i {
 				return fmt.Errorf("goir: %s %s pred/succ not crosslinked (%d:%s vs %d:%s)", f.Sym(), bid, i, pe, se.i, se.b)
 			}
 		}
 		for i, se := range b.succs {
-			if uint64(se.b) >= uint64(len(r.blocks)) || se.i < 0 || se.i >= len(r.blocks[se.b].preds) {
+			if uint64(se.b) >= uint64(len(r.blocks)) || se.i < 0 || int(se.i) >= len(r.blocks[se.b].preds) {
 				return fmt.Errorf("goir: %s %s succ[%d] edge %s out of range", f.Sym(), bid, i, se)
 			}
-			if pe := r.blocks[se.b].preds[se.i]; pe.b != bid || pe.i != i {
+			if pe := r.blocks[se.b].preds[se.i]; pe.b != bid || int(pe.i) != i {
 				return fmt.Errorf("goir: %s %s succ/pred not crosslinked (%d:%s vs %d:%s)", f.Sym(), bid, i, se, pe.i, pe.b)
 			}
 		}

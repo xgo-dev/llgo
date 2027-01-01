@@ -136,7 +136,7 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugS
 				}
 			case lir.DebugLocAddr:
 				if vm.ValueID == lir.NoValue || uint64(vm.ValueID) >= uint64(fn.NumValues()) ||
-					fn.Value(vm.ValueID).Type().Kind() != lir.PhysPtr {
+					fn.ValType(vm.ValueID).Kind() != lir.PhysPtr {
 					continue
 				}
 			case lir.DebugLocCoroFrame:
@@ -172,11 +172,13 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugS
 	var coroFrameVal lir.ValueID
 	seenCoroSlot := make(map[int64]bool)
 
+	var vVal lir.Value
 	for bi := range fn.NumBlocks() {
 		blk := fn.BlockAt(bi)
 		for vi := range blk.NumValues() {
-			v := blk.Value(vi)
-			vid := v.ID
+			vid := blk.ValueID(vi)
+			fn.FillValue(vid, &vVal)
+			v := &vVal
 			if v.Loc.IsValid() {
 				if !sp.Loc.IsValid() {
 					sp.Loc = v.Loc
@@ -276,9 +278,9 @@ func appendCoroFrameVars(fn *lir.Func, sp *lir.DebugSubprogram) {
 	var coroFrameVal lir.ValueID
 	b0 := fn.BlockAt(0)
 	for vi := range b0.NumValues() {
-		v := b0.Value(vi)
-		if v.Op == lir.OpParam && (v.AuxSym == "frame" || v.AuxInt == 1) {
-			coroFrameVal = v.ID
+		vid := b0.ValueID(vi)
+		if fn.ValOp(vid) == lir.OpParam && (fn.ValAuxSym(vid) == "frame" || fn.ValAuxInt(vid) == 1) {
+			coroFrameVal = vid
 			break
 		}
 	}
@@ -294,22 +296,23 @@ func appendCoroFrameVars(fn *lir.Func, sp *lir.DebugSubprogram) {
 	for bi := range fn.NumBlocks() {
 		blk := fn.BlockAt(bi)
 		for vi := range blk.NumValues() {
-			v := blk.Value(vi)
-			if v.Op == lir.OpFieldPtr && v.NumArgs() == 1 && v.ArgID(0) == coroFrameVal && v.AuxInt >= 0 {
-				if seenCoroSlot[v.AuxInt] {
+			vid := blk.ValueID(vi)
+			if fn.ValOp(vid) == lir.OpFieldPtr && fn.NumValueArgs(vid) == 1 && fn.ValueArg(vid, 0) == coroFrameVal {
+				auxInt := fn.ValAuxInt(vid)
+				if auxInt < 0 || seenCoroSlot[auxInt] {
 					continue
 				}
-				seenCoroSlot[v.AuxInt] = true
-				name := v.AuxSym
+				seenCoroSlot[auxInt] = true
+				name := fn.ValAuxSym(vid)
 				if name == "" {
-					name = fmt.Sprintf("coro_slot_%d", v.AuxInt)
+					name = fmt.Sprintf("coro_slot_%d", auxInt)
 				}
 				sp.Vars = append(sp.Vars, lir.DebugVar{
 					Name:    name,
-					TypeID:  v.TypeID,
+					TypeID:  fn.ValTypeID(vid),
 					ArgIdx:  0,
 					LocKind: lir.DebugLocCoroFrame,
-					Offset:  v.AuxInt,
+					Offset:  auxInt,
 				})
 			}
 		}

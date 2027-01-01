@@ -57,14 +57,19 @@ func initRegionRangePlans(
 				invokeCtrlID = ob.Control(0)
 			}
 			for vi := range ob.NumValues() {
-				pv := ob.Value(vi)
-				prePopTrap := !in.HasDefer && ob.Kind() == lir.BlockUnreachable &&
-					vi == ob.NumValues()-1 && pv.ID != invokeCtrlID && isPrePopTrapCall(pv)
-				if prePopTrap || !in.RootInput.Safepoints[pv.ID] {
+				vid := ob.ValueID(vi)
+				if !in.RootInput.Safepoints[vid] {
 					continue
 				}
+				if !in.HasDefer && ob.Kind() == lir.BlockUnreachable && vi == ob.NumValues()-1 && vid != invokeCtrlID {
+					var pv lir.Value
+					preFn.FillValue(vid, &pv)
+					if isPrePopTrapCall(&pv) {
+						continue
+					}
+				}
 				for ri, sr := range r.ranges {
-					switch rplan.stateAt(pv.ID, sr) {
+					switch rplan.stateAt(vid, sr) {
 					case rangeDead:
 						seenDead[ri] = true
 					case rangeStrong:
@@ -191,14 +196,19 @@ func initRegionRangePlans(
 				invokeCtrlID = ob.Control(0)
 			}
 			for vi := range ob.NumValues() {
-				pv := ob.Value(vi)
-				prePopTrap := !in.HasDefer && ob.Kind() == lir.BlockUnreachable &&
-					vi == ob.NumValues()-1 && pv.ID != invokeCtrlID && isPrePopTrapCall(pv)
-				if prePopTrap || !in.RootInput.Safepoints[pv.ID] {
+				vid := ob.ValueID(vi)
+				if !in.RootInput.Safepoints[vid] {
 					continue
 				}
+				if !in.HasDefer && ob.Kind() == lir.BlockUnreachable && vi == ob.NumValues()-1 && vid != invokeCtrlID {
+					var pv lir.Value
+					preFn.FillValue(vid, &pv)
+					if isPrePopTrapCall(&pv) {
+						continue
+					}
+				}
 				for ri, sr := range r.ranges {
-					cur[ri] = rplan.stateAt(pv.ID, sr)
+					cur[ri] = rplan.stateAt(vid, sr)
 				}
 			}
 			if rangeSyncs != nil && int(bid) < len(rangeSyncs) {

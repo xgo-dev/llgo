@@ -260,21 +260,27 @@ func funcNeedsSwiftSelfBodyRewrite(
 	calleeUsesSwiftSelf func(*lir.Func, *lir.Value) bool,
 	indirectUsesSwiftSelf func(*lir.Func, *lir.Value) bool,
 ) bool {
+	var v lir.Value
 	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			switch v.Op {
+		bid := ssa.BlockID(bi)
+		for vi := range fn.BlockNumValues(bid) {
+			vid := fn.BlockValueID(bid, vi)
+			op := fn.ValOp(vid)
+			if op != lir.OpSymAddr && op != lir.OpCall && op != lir.OpCallIndirect {
+				continue
+			}
+			fn.FillValue(vid, &v)
+			switch op {
 			case lir.OpSymAddr:
 				if v.AuxSym == "runtime.gTLS" {
 					return true
 				}
 			case lir.OpCall:
-				if isInlineTLSHookCall(v) || calleeUsesSwiftSelf(fn, v) {
+				if isInlineTLSHookCall(&v) || calleeUsesSwiftSelf(fn, &v) {
 					return true
 				}
 			case lir.OpCallIndirect:
-				if indirectUsesSwiftSelf(fn, v) {
+				if indirectUsesSwiftSelf(fn, &v) {
 					return true
 				}
 			}
@@ -290,11 +296,13 @@ func collectReferencedCallSyms(cgu *lir.CGU) map[string]bool {
 			continue
 		}
 		for bi := range fn.NumBlocks() {
-			b := fn.BlockAt(bi)
-			for vi := range b.NumValues() {
-				v := b.Value(vi)
-				if v.Op == lir.OpCall && v.AuxSym != "" {
-					refs[v.AuxSym] = true
+			bid := ssa.BlockID(bi)
+			for vi := range fn.BlockNumValues(bid) {
+				vid := fn.BlockValueID(bid, vi)
+				if fn.ValOp(vid) == lir.OpCall {
+					if sym := fn.ValAuxSym(vid); sym != "" {
+						refs[sym] = true
+					}
 				}
 			}
 		}
@@ -320,23 +328,29 @@ func funcNeedsRealTLSReload(
 	}
 	visited := map[string]bool{root.Spec.Sym: true}
 	queue := []*lir.Func{root}
+	var v lir.Value
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
 		for bi := range cur.NumBlocks() {
-			b := cur.BlockAt(bi)
-			for vi := range b.NumValues() {
-				v := b.Value(vi)
-				switch v.Op {
+			bid := ssa.BlockID(bi)
+			for vi := range cur.BlockNumValues(bid) {
+				vid := cur.BlockValueID(bid, vi)
+				op := cur.ValOp(vid)
+				if op != lir.OpSymAddr && op != lir.OpCall && op != lir.OpCallIndirect {
+					continue
+				}
+				cur.FillValue(vid, &v)
+				switch op {
 				case lir.OpSymAddr:
 					if v.AuxSym == "runtime.gTLS" {
 						return true
 					}
 				case lir.OpCall:
-					if isInlineTLSHookCall(v) {
+					if isInlineTLSHookCall(&v) {
 						return true
 					}
-					if calleeUsesSwiftSelf(cur, v) {
+					if calleeUsesSwiftSelf(cur, &v) {
 						callee := bySym[v.AuxSym]
 						if callee == nil || callee.NumBlocks() == 0 {
 							return true
@@ -347,7 +361,7 @@ func funcNeedsRealTLSReload(
 						}
 					}
 				case lir.OpCallIndirect:
-					if indirectUsesSwiftSelf(cur, v) {
+					if indirectUsesSwiftSelf(cur, &v) {
 						return true
 					}
 				}
@@ -385,7 +399,7 @@ func rewriteFuncWithSwiftSelfTLSInPlace(
 	b0 := ssa.BlockID(0)
 	b0View := fn.Block(b0)
 	insertPos := 0
-	for insertPos < b0View.NumValues() && b0View.Value(insertPos).Op == lir.OpParam {
+	for insertPos < b0View.NumValues() && fn.ValOp(b0View.ValueID(insertPos)) == lir.OpParam {
 		insertPos++
 	}
 
@@ -403,7 +417,7 @@ func rewriteFuncWithSwiftSelfTLSInPlace(
 			wordT = findOrAddScalarType(cgu, lir.PhysI64, 8, 8)
 		}
 		tlsVal = fn.InsertValueAt(b0, insertPos, lir.OpStackAlloc, ptrT, tlsLayout.Size, "local_dummy_tls")
-		fn.Value(tlsVal).AddFlags(lir.EncodeAlignFlag(tlsLayout.Align))
+		fn.AddValueFlags(tlsVal, lir.EncodeAlignFlag(tlsLayout.Align))
 		zeroB := fn.InsertValueAt(b0, insertPos+1, lir.OpConstInt, i8T, 0, "")
 		szVal := fn.InsertValueAt(b0, insertPos+2, lir.OpConstInt, wordT, tlsLayout.Size, "")
 		fn.InsertValueAt(b0, insertPos+3, lir.OpMemset, voidT, tlsLayout.Align, "", tlsVal, zeroB, szVal)
@@ -466,6 +480,7 @@ func rewriteFuncWithSwiftSelfTLSInPlace(
 		repl[oldID] = tlsVal
 	}
 
+	var vVal lir.Value
 	for bi := range nBlocks {
 		bid := ssa.BlockID(bi)
 		b := fn.Block(bid)
@@ -474,7 +489,12 @@ func rewriteFuncWithSwiftSelfTLSInPlace(
 				continue
 			}
 			vid := b.ValueID(vi)
-			v := fn.Value(vid)
+			op := fn.ValOp(vid)
+			if op != lir.OpSymAddr && op != lir.OpCall && op != lir.OpCallIndirect {
+				continue
+			}
+			fn.FillValue(vid, &vVal)
+			v := &vVal
 
 			if v.Op == lir.OpSymAddr && v.AuxSym == "runtime.gTLS" {
 				if v.AuxInt == 0 {

@@ -220,7 +220,7 @@ func filterShardDebugFromPlanWithMove(
 	// on functions retained in this shard so every FileIdx matches out.Files.
 	for _, fn := range sc.Funcs {
 		for vi := range fn.values {
-			fn.values[vi].Loc = dr.mapLoc(fn.values[vi].Loc)
+			fn.values[vi].loc = dr.mapLoc(fn.values[vi].loc)
 		}
 		for bi := range fn.blocks {
 			fn.blocks[bi].termLoc = dr.mapLoc(fn.blocks[bi].termLoc)
@@ -336,7 +336,7 @@ func compactShardSrcFiles(srcCGU, sc *CGU) {
 	}
 	for _, fn := range sc.Funcs {
 		for vi := range fn.values {
-			fn.values[vi].Loc = mapLoc(fn.values[vi].Loc)
+			fn.values[vi].loc = mapLoc(fn.values[vi].loc)
 		}
 		for bi := range fn.blocks {
 			fn.blocks[bi].termLoc = mapLoc(fn.blocks[bi].termLoc)

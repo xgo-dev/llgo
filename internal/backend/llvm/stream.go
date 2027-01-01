@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -75,6 +76,24 @@ func (w *irWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (w *irWriter) WriteInt(n int64) {
+	if w.bw == nil {
+		w.buf = strconv.AppendInt(w.buf, n, 10)
+		return
+	}
+	var buf [24]byte
+	_, _ = w.Write(strconv.AppendInt(buf[:0], n, 10))
+}
+
+func (w *irWriter) WriteUint(n uint64) {
+	if w.bw == nil {
+		w.buf = strconv.AppendUint(w.buf, n, 10)
+		return
+	}
+	var buf [24]byte
+	_, _ = w.Write(strconv.AppendUint(buf[:0], n, 10))
+}
+
 func (w *irWriter) Grow(n int) {
 	if w.bw == nil && n > 0 {
 		w.buf = slices.Grow(w.buf, n)
@@ -109,12 +128,17 @@ func (w *irWriter) Flush() error {
 }
 
 func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, cabiReg *cabi.Registry) (string, error) {
-	irText, _, err := emitModuleIRToWriter(cgu, rt, opts, compat, false, cabiReg, nil)
+	irText, _, err := emitModuleIRToWriter(cgu, rt, opts, compat, false, false, cabiReg, nil)
 	return irText, err
 }
 
 func emitModuleIRLineTables(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat) (string, error) {
-	irText, _, err := emitModuleIRToWriter(cgu, rt, opts, compat, true, nil, nil)
+	irText, _, err := emitModuleIRToWriter(cgu, rt, opts, compat, true, false, nil, nil)
+	return irText, err
+}
+
+func emitModuleIRUnnamed(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, lineTableOnly bool, cabiReg *cabi.Registry) (string, error) {
+	irText, _, err := emitModuleIRToWriter(cgu, rt, opts, compat, lineTableOnly, true, cabiReg, nil)
 	return irText, err
 }
 
@@ -143,7 +167,7 @@ func EmitIRToWriter(cgu *lir.CGU, opts backend.Options, w io.Writer) error {
 	if !ok {
 		bw = bufio.NewWriterSize(w, streamIRBufBytes)
 	}
-	_, writeErr, emitErr := emitModuleIRToWriter(cgu, rt, opts, irCompat{}, false, nil, bw)
+	_, writeErr, emitErr := emitModuleIRToWriter(cgu, rt, opts, irCompat{}, false, false, nil, bw)
 	if emitErr != nil {
 		return emitErr
 	}
@@ -257,8 +281,9 @@ func (b *Backend) compileCGUWithClangStream(
 	defer os.RemoveAll(tmpDir)
 
 	allowCC1 := b.canUseDirectCC1(opts)
+	unnamedSSA := !opts.EmitIR
 	emitFn := func(bw *bufio.Writer) (error, error) {
-		_, writeErr, emitErr := emitModuleIRToWriter(cgu, rt, opts, compat, lineTableOnly, nil, bw)
+		_, writeErr, emitErr := emitModuleIRToWriter(cgu, rt, opts, compat, lineTableOnly, unnamedSSA, nil, bw)
 		return writeErr, emitErr
 	}
 

@@ -46,36 +46,36 @@ func buildSlotProvenance(
 		for _, bid := range rpo {
 			b := preFn.Block(bid)
 			for vi := range b.NumValues() {
-				v := b.Value(vi)
-				if base, ok := in.RootInput.BaseOf[v.ID]; ok && int(base) < nVals && valSlots[base] != nil {
-					if bitsOR(ensure(v.ID), valSlots[base]) {
+				vid := b.ValueID(vi)
+				if base, ok := in.RootInput.BaseOf[vid]; ok && int(base) < nVals && valSlots[base] != nil {
+					if bitsOR(ensure(vid), valSlots[base]) {
 						changed = true
 					}
 				}
-				switch v.Op {
+				switch preFn.ValOp(vid) {
 				case lir.OpFieldPtr, lir.OpGEP, lir.OpBitCast, lir.OpSelectN, lir.OpPtrToInt:
-					if v.NumArgs() > 0 {
-						a := v.ArgID(0)
+					if preFn.NumValueArgs(vid) > 0 {
+						a := preFn.ValueArg(vid, 0)
 						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensure(v.ID), valSlots[a]) {
+							if bitsOR(ensure(vid), valSlots[a]) {
 								changed = true
 							}
 						}
 					}
 				case lir.OpInsertValue, lir.OpPhi:
-					for ai := range v.NumArgs() {
-						a := v.ArgID(ai)
+					for ai := range preFn.NumValueArgs(vid) {
+						a := preFn.ValueArg(vid, ai)
 						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensure(v.ID), valSlots[a]) {
+							if bitsOR(ensure(vid), valSlots[a]) {
 								changed = true
 							}
 						}
 					}
 				case lir.OpSelect:
-					for ai := 1; ai < v.NumArgs(); ai++ {
-						a := v.ArgID(ai)
+					for ai := 1; ai < preFn.NumValueArgs(vid); ai++ {
+						a := preFn.ValueArg(vid, ai)
 						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensure(v.ID), valSlots[a]) {
+							if bitsOR(ensure(vid), valSlots[a]) {
 								changed = true
 							}
 						}
@@ -248,20 +248,22 @@ func filterActiveStackRanges(
 	for _, bid := range rpo {
 		b := preFn.Block(bid)
 		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			for ai := range v.NumArgs() {
+			vid := b.ValueID(vi)
+			op := preFn.ValOp(vid)
+			nArgs := preFn.NumValueArgs(vid)
+			for ai := range nArgs {
 				escaped := false
-				switch v.Op {
+				switch op {
 				case lir.OpStore, lir.OpAtomicStore, lir.OpAtomicRMW:
 					escaped = ai == 1
 				case lir.OpAtomicCmpXchg:
 					escaped = ai == 1 || ai == 2
 				case lir.OpCall, lir.OpCallIndirect:
-					escaped = !(v.Op == lir.OpCall && isNonEscapingRuntimeCall(v.AuxSym))
+					escaped = !(op == lir.OpCall && isNonEscapingRuntimeCall(preFn.ValAuxSym(vid)))
 				}
-				recordUse(v.ArgID(ai), bid, vi, escaped)
+				recordUse(preFn.ValueArg(vid, ai), bid, vi, escaped)
 			}
-			for _, ka := range in.RootInput.KeepAlives[v.ID] {
+			for _, ka := range in.RootInput.KeepAlives[vid] {
 				recordUse(ka, bid, vi, true)
 			}
 		}
@@ -340,9 +342,9 @@ func collectExclusiveHeaderSlotBlocks(
 	for _, bid := range rpo {
 		b := preFn.Block(bid)
 		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			for ai := range v.NumArgs() {
-				recordUse(v.ArgID(ai), bid)
+			vid := b.ValueID(vi)
+			for ai := range preFn.NumValueArgs(vid) {
+				recordUse(preFn.ValueArg(vid, ai), bid)
 			}
 		}
 		for ci := range b.NumControls() {
@@ -395,9 +397,9 @@ func partitionRegionRangesAndZeros(
 	for _, bid := range rpo {
 		b := preFn.Block(bid)
 		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			for ai := range v.NumArgs() {
-				recordUse(v.ArgID(ai), bid)
+			vid := b.ValueID(vi)
+			for ai := range preFn.NumValueArgs(vid) {
+				recordUse(preFn.ValueArg(vid, ai), bid)
 			}
 		}
 		for ci := range b.NumControls() {
