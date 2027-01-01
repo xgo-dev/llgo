@@ -282,7 +282,7 @@ bb26:
   store ptr %v97, ptr %v98, align 8
   %v99 = getelementptr i8, ptr %v5, i64 48
   store ptr null, ptr %v99, align 8
-  %v100 = call preserve_mostcc ptr @"__llgo.pm.growslice"(ptr %v33, i64 %v34, i64 %v35, i64 1, i64 16, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) cold
+  %v100 = call preserve_mostcc ptr @"__llgo.pm.growslice"(ptr %v33, i64 %v34, i64 %v35, i64 1, ptr @"rtti.type.string.<hash>", ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) cold
   %v101 = load i64, ptr %v4, align 8
   br label %bb27
 bb27:
@@ -342,7 +342,7 @@ bb0:
   %v26 = invoke { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v18, ptr swiftself nonnull dereferenceable(64) %arg1)
           to label %bb3 unwind label %bb4
 bb1:
-  %v27 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v27 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$4$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v28 = getelementptr inbounds i8, ptr %v27, i64 0
   store ptr %v29, ptr %v28, align 8
   %v30 = ptrtoint ptr @"main.SuspVariadicCaller$resume" to i64
@@ -574,7 +574,7 @@ bb7:
   store ptr %v116, ptr %v20, align 8
   ret { ptr, i64 } undef
 bb8:
-  %v116 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 40, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v116 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 40, ptr @"main.$5$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v121 = getelementptr inbounds i8, ptr %v116, i64 24
   store { ptr, i64 } %v45, ptr %v121, align 8
   call void @"runtime.gcPop"(ptr %arg2, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
@@ -1032,7 +1032,7 @@ bb22:
   %v352 = phi i64 [ %v20, %bb23 ], [ %v208, %bb24 ], [ %v224, %bb25 ], [ %v240, %bb26 ], [ %v256, %bb27 ], [ %v272, %bb28 ], [ %v298, %bb29 ], [ %v312, %bb30 ]
   %v353 = phi i64 [ %v21, %bb23 ], [ %v209, %bb24 ], [ %v225, %bb25 ], [ %v241, %bb26 ], [ %v257, %bb27 ], [ %v273, %bb28 ], [ %v289, %bb29 ], [ %v314, %bb30 ]
   %v354 = phi i64 [ %v22, %bb23 ], [ %v210, %bb24 ], [ %v226, %bb25 ], [ %v242, %bb26 ], [ %v258, %bb27 ], [ %v274, %bb28 ], [ %v290, %bb29 ], [ %v306, %bb30 ]
-  %v355 = call ptr @"__llgo.coro.ensureFrame"(ptr %v3, i64 96, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v355 = call ptr @"__llgo.coro.ensureFrame"(ptr %v3, i64 96, ptr @"main.$7$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v356 = getelementptr inbounds i8, ptr %v355, i64 24
   store ptr %v346, ptr %v356, align 8
   %v357 = getelementptr inbounds i8, ptr %v355, i64 32

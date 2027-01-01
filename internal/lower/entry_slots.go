@@ -539,7 +539,7 @@ func (fl *funcLowerer) lowerCoroAllocFrame(v goir.Value) {
 		sz = gc.CoroFrameABIForTarget(fl.tl.wordSize, fl.tl.addrSize).HeaderSize
 	}
 	szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, sz, "")
-	callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrame", szVal)
+	callID := fl.emitCoroAllocCall(szVal)
 	fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 	fl.noWBSet[callID] = true
 	resTypes := fl.dataResultTypes(v)

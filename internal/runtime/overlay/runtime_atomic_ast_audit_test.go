@@ -77,6 +77,7 @@ var auditedStructFields = []structFieldRule{
 	{structName: "pollDesc", fieldName: "wg", mode: atomicReadWrite, unambiguousField: true, initAllowedFuncs: map[string]bool{"rtPollSlot": true}},
 	{structName: "waitq", fieldName: "head", mode: atomicWriteOnly, crossMReadMustAtom: map[string]bool{"chanCanSendHint": true, "chanCanRecvHint": true}},
 	{structName: "gcSpan", fieldName: "active", mode: atomicReadWrite, unambiguousField: true},
+	{structName: "gcSpan", fieldName: "sweepGen", mode: atomicReadWrite, unambiguousField: true},
 }
 
 // auditedGlobals lists cross-M shared scheduler and STW globals that must
@@ -84,13 +85,12 @@ var auditedStructFields = []structFieldRule{
 var auditedGlobals = []string{
 	"gcSTWRequested", "gcSTWSeq", "gcSTWWaiters", "gcForkState", "gcForkWaiters",
 	"gcConcState", "gcConcMarkingFlag", "gcConcCycleSeq", "gcConcWorkersActive", "gcScavengeInFlight",
-	"gcConcBgWorkers", "gcConcTargetWorkers", "gcConcTermWanted",
-	"gcWorkFullTop", "gcWorkFreeTop", "gcWorkFullCnt", "gcMarkOverflowFlag", "gcMarkNewSpans",
-	"rtSysmonStarted", "rtSysmonParked", "rtSysmonInRetake",
-	"rtRunningPMask", "rtActivePMask", "rtPWaiters", "rtPYieldTickets",
-	"rtMainParked", "rtSpinningMs", "rtWatchdogArmed",
-	"rtLockedMs", "rtLockedWorkerMs", "rtRunnableExtCallbacks", "rtMainLockedParkG", "rtExtWaiters", "rtTimedParkers",
-	"rtWorkerPark", "rtAllM", "rtTimerActiveMask", "rtTimerNextWhen",
+	"gcConcBgWorkers", "gcConcTargetWorkers", "gcConcTermWanted", "gcWorkFullTop", "gcWorkFreeTop", "gcWorkFullCnt",
+	"gcMarkOverflowFlag", "gcNewSpanCross", "gcMarkNewSpanCount", "gcSweepGen", "gcUnsweptSmallMask", "gcUnsweptLargeFlag",
+	"gcSweepInFlight", "gcSweepIdleTrimNeeded", "gcSweepBgActive", "gcMarksClean", "gcCycleMarkedBytes", "gcFreedObjects",
+	"rtSysmonStarted", "rtSysmonParked", "rtSysmonInRetake", "rtRunningPMask", "rtActivePMask", "rtPWaiters", "rtPYieldTickets",
+	"rtMainParked", "rtSpinningMs", "rtWatchdogArmed", "rtLockedMs", "rtLockedWorkerMs", "rtRunnableExtCallbacks",
+	"rtMainLockedParkG", "rtExtWaiters", "rtTimedParkers", "rtWorkerPark", "rtAllM", "rtTimerActiveMask", "rtTimerNextWhen",
 }
 
 type runtimeDeclIndex struct {

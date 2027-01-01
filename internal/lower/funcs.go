@@ -39,6 +39,7 @@ type pkgLowerer struct {
 	mayRecover               map[string]bool
 	cfenceSiteCount          int
 	needEnsureCoroFrame      bool
+	coroDescs                *coroDescTable
 }
 
 func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opts Options, tl *typeLowerer) *pkgLowerer {

@@ -477,6 +477,10 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 				cachesFlushed = false
 				continue
 			}
+			if gcWorkerRunBgSweep(mp, curP, done) {
+				rechecked = false
+				continue
+			}
 			hasPollWaiters := rtPollWaiterCount() > 0
 			wantNetpollBlock := hasPollWaiters && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0
 			selfBit := uint64(1) << uint32(curP.id)
@@ -667,7 +671,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		canSleep := waitNs != 0 &&
 			rtAtomicLoadSeq32(&gcSTWRequested) == 0 &&
 			(rtPollWaiterCount() == 0 || rtAtomicLoad32(&rtNetpollOwner) != 0) &&
-			(needWork || !workerHasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyIdlePHasWork() && !rtAnyStealableWork() && !gcHasPendingMarkWork()))
+			(needWork || !workerHasIdleP || (rtAtomicLoad32(&rtSched.globLen) == 0 && !rtAnyIdlePHasWork() && !rtAnyStealableWork() && !gcHasPendingMarkWork() && !gcHasPendingBgSweep()))
 		if canSleep {
 			if mp.isMain {
 				stillActive := rtHasActiveNonMainWork() || needWork || nextDeadline > 0 || rtPollWaiterCount() > 0

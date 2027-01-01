@@ -205,6 +205,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	if err := emitGlobalGCRoots(pkg, cgu, pl, tl, opts.GCCaps, prunedGlobals); err != nil {
 		return nil, fmt.Errorf("lower gcroots: %w", err)
 	}
+	if err := emitCoroFrameDescs(pkg, cgu, pl, tl, opts.GCCaps); err != nil {
+		return nil, fmt.Errorf("lower coro descs: %w", err)
+	}
 	pl.emitCoroEnsureFrameHelper()
 	lowerFreestandingEH(cgu, pkg, facts, opts, pl.mayRecover)
 	attachRuntimeDeclAttrs(cgu, pl)
@@ -632,8 +635,7 @@ func computePrunedStaticGlobals(pkg *goir.Package, facts *ipa.ProgramFacts, opts
 
 	pruned := make(map[string]bool)
 	for i := range pkg.NumGlobals() {
-		sym := pkg.Global(i).Sym
-		if !retained[sym] {
+		if sym := pkg.Global(i).Sym; !retained[sym] {
 			pruned[sym] = true
 		}
 	}
@@ -647,8 +649,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 	if pl.seenFuncs[fn.Sym()] || !fn.IsDefined() || fn.Sig().IsNativeFunc() {
 		return false, nil
 	}
-	esc := pl.funcEscape(fn.Sym())
-	lsig, err := pl.tl.lowerFuncSig(fn.Sig(), esc, pl.opts.CallConv)
+	lsig, err := pl.tl.lowerFuncSig(fn.Sig(), pl.funcEscape(fn.Sym()), pl.opts.CallConv)
 	if err != nil {
 		return false, fmt.Errorf("lower %s sig: %w", fn.Sym(), err)
 	}
@@ -657,11 +658,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 		vis = lir.VisHidden
 	}
 	spec := lir.FuncSpec{
-		Sym:     fn.Sym(),
-		Sig:     lsig.sig,
-		Linkage: lir.LinkExternal,
-		Vis:     vis,
-		Attr:    lir.AttrPreserveFPNonLeaf,
+		Sym: fn.Sym(), Sig: lsig.sig, Linkage: lir.LinkExternal, Vis: vis, Attr: lir.AttrPreserveFPNonLeaf,
 	}
 	applyGoFuncPolicyAttrs(&spec, fn)
 	applyEmbeddedFuncSpec(&spec, fn, pl.opts.Target)

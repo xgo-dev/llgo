@@ -983,7 +983,7 @@ bb51:
   %v692 = phi double [ %arg0, %bb52 ], [ %v373, %bb53 ], [ %v421, %bb54 ], [ %v469, %bb55 ], [ %v496, %bb56 ], [ %v530, %bb57 ], [ %v581, %bb58 ], [ %v610, %bb59 ]
   %v693 = phi i64 [ %arg1, %bb52 ], [ %v374, %bb53 ], [ %v422, %bb54 ], [ %v470, %bb55 ], [ %v497, %bb56 ], [ %v531, %bb57 ], [ %v582, %bb58 ], [ %v611, %bb59 ]
   %v694 = phi double [ 0.0, %bb52 ], [ 0.0, %bb53 ], [ 0.0, %bb54 ], [ 0.0, %bb55 ], [ 0.0, %bb56 ], [ 0.0, %bb57 ], [ %v626, %bb58 ], [ %v629, %bb59 ]
-  %v695 = call ptr @"__llgo.coro.ensureFrame"(ptr %v23, i64 280, ptr swiftself nonnull dereferenceable(64) %arg5) cold nounwind
+  %v695 = call ptr @"__llgo.coro.ensureFrame"(ptr %v23, i64 280, ptr @"main.$1$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg5) cold nounwind
   %v696 = getelementptr inbounds i8, ptr %v695, i64 24
   store { ptr, ptr } %v679, ptr %v696, align 8
   %v697 = getelementptr inbounds i8, ptr %v695, i64 40
