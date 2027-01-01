@@ -30,6 +30,10 @@ func main() {
 		println("FAIL SetName:", err.Error())
 		return
 	}
+	if err := bt.SetDiscoverable(true); err != nil {
+		println("FAIL SetDiscoverable:", err.Error())
+		return
+	}
 	// Bluedroid requires AVRCP to initialize before A2DP.
 	if err := avrc.Enable(); err != nil {
 		println("FAIL avrc.Enable:", err.Error())
@@ -37,18 +41,6 @@ func main() {
 	}
 	if err := a2dpsink.Enable(); err != nil {
 		println("FAIL a2dpsink.Enable:", err.Error())
-		return
-	}
-	// Enable page/inquiry scan after the profiles are up; profile init can
-	// reset the controller's scan-enable state. Give the profile init a
-	// moment to settle and force a fresh scan-mode command.
-	time.Sleep(time.Second)
-	if err := bt.SetDiscoverable(false); err != nil {
-		println("FAIL SetDiscoverable(false):", err.Error())
-		return
-	}
-	if err := bt.SetDiscoverable(true); err != nil {
-		println("FAIL SetDiscoverable:", err.Error())
 		return
 	}
 	println("a2dp: READY name =", name, "waiting for a source")

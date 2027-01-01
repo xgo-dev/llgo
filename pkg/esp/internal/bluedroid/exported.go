@@ -146,9 +146,13 @@ func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int3
 	go func() {
 		prev := setCurTask(t.id)
 		t.ready.Store(1) // creator may proceed once identity is installed
+		// Bluedroid's SSP/auth callbacks run C and Go frames on this fixed
+		// vendor stack (unlike the old growable fiber stack). The 8 KiB floor
+		// starved the pairing path in practice; 16 KiB covers BTC/CPU/HCI
+		// tasks while staying within the S31 SRAM arena.
 		depth := depth
-		if depth < 8192 {
-			depth = 8192
+		if depth < 16384 {
+			depth = 16384
 		}
 		vendortask.Run(unsafe.Pointer(t.fn), unsafe.Pointer(t.arg), depth)
 		setCurTask(prev)
