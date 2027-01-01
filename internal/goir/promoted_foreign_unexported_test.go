@@ -110,12 +110,14 @@ func (w Wrapper) Encode(v int) int { return w.Encoder.Encode(v + 1) }
 type Inner struct{ N int }
 
 func (i Inner) String() string { return "inner" }
+func (i Inner) secret() int    { return i.N }
 
 type Config struct {
 	Inner
 }
 
 func (c *Config) String() string { return "config" }
+func (c *Config) secret() int    { return c.N + 1 }
 
 type EmbedOnly struct {
 	Inner
@@ -147,12 +149,13 @@ func UseLocal(c LocalConfig) any { return c }
 	uTPkg, uFset, uFiles, uDirs, uInfo := checkPkgForGenericsTest(t, spec, "example.com/user", userSrc, imp)
 	uPkg, _, _ := buildPkgForGenericsTest(t, spec, uTPkg, uFset, uFiles, uDirs, uInfo, nil)
 
-	// Foreign direct methods on embedded structs must have bodyless external
-	// declarations (without PolicyWrapper) so Stage 6 reflectdata sees them as
-	// overriding/shadowing direct methods.
+	// Foreign direct methods on embedded structs (including colliding unexported
+	// pointer-receiver methods) must have bodyless external declarations without
+	// PolicyWrapper so Stage 6 reflectdata sees them as overriding/shadowing.
 	for _, sym := range []string{
 		"(example.com/foreign.Wrapper).Encode",
 		"(*example.com/foreign.Config).String",
+		"(*example.com/foreign.Config).secret",
 		"(example.com/foreign.Inner).String",
 	} {
 		fn := uPkg.Func(sym)

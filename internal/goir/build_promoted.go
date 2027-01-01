@@ -339,7 +339,7 @@ func (b *pkgBuilder) declareEmbeddedStructPromotedTargets() {
 	// boxed in b.pkg. Non-overriding direct methods on unboxed foreign structs
 	// (such as reflect.Value) are skipped to avoid unrelated external decls.
 	for _, named := range b.types.loweredNamed {
-		if named == nil || named.NumMethods() == 0 || named.TypeParams().Len() > 0 {
+		if named == nil || named.NumMethods() == 0 || containsUninstantiatedTypeParam(named, nil) {
 			continue
 		}
 		if obj := named.Obj(); obj != nil && obj.Pkg() == b.rawPkg {

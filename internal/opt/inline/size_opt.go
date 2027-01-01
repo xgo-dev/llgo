@@ -385,17 +385,18 @@ func computeGuardedFuncParamMask(fn goir.Func, rpo []ssa.BlockID, liveBlks []boo
 }
 
 // callPassesLocalClosure reports whether callVal passes a locally constructed
-// OpMakeClosure value in any parameter slot selected by paramMask.
-func callPassesLocalClosure(caller goir.Func, callVal goir.Value, paramMask uint64) bool {
-	if paramMask == 0 {
+// OpMakeClosure value in any parameter slot selected by paramMask, skipping
+// argOffset leading operands (e.g. 1 for OpCallIndirect's callee operand).
+func callPassesLocalClosure(caller goir.Func, callVal goir.Value, argOffset int, paramMask uint64) bool {
+	if paramMask == 0 || argOffset < 0 || argOffset >= callVal.NumArgs() {
 		return false
 	}
-	nArgs := min(callVal.NumArgs(), 64)
-	for ai := range nArgs {
-		if paramMask&(1<<uint(ai)) == 0 {
+	nParams := min(callVal.NumArgs()-argOffset, 64)
+	for pi := range nParams {
+		if paramMask&(1<<uint(pi)) == 0 {
 			continue
 		}
-		v := caller.Value(callVal.ArgID(ai))
+		v := caller.Value(callVal.ArgID(pi + argOffset))
 		for range 4 {
 			if !v.Valid() {
 				break
@@ -448,9 +449,11 @@ func funcHasPointerParam(fn goir.Func) bool {
 	return false
 }
 
-// isTailReturnCall reports whether callVal is immediately followed by BlockRet
-// (with only SelectN plumbing between the call and return). Keeping suspending
-// tail calls out-of-line preserves coro zero-$resume tail-passthrough.
+// isTailReturnCall reports whether callVal is a tail-return call whose results
+// are returned verbatim by BlockRet (with only SelectN plumbing between the
+// call and return). Keeping suspending tail calls out-of-line preserves coro
+// zero-$resume tail-passthrough, while calls like `once.Do(f); return p` whose
+// caller returns values unrelated to callVal are not tail-passthrough sites.
 func isTailReturnCall(caller goir.Func, callVal goir.Value) bool {
 	b := caller.Block(callVal.BlockID())
 	if b.Kind() != goir.BlockRet {
@@ -471,7 +474,40 @@ func isTailReturnCall(caller goir.Func, callVal goir.Value) bool {
 			return false
 		}
 	}
-	return seenCall
+	if !seenCall {
+		return false
+	}
+	callT := callVal.Type()
+	var nCallRes int
+	isTuple := false
+	if callT.Valid() && !callT.IsMemory() && callT.Kind() != goir.TypeVoid {
+		if callT.IsTuple() {
+			isTuple = true
+			for i := range callT.NumTupleElems() {
+				if et := callT.TupleElem(i); et.Valid() && !et.IsMemory() {
+					nCallRes++
+				}
+			}
+		} else {
+			nCallRes = 1
+		}
+	}
+	if b.NumControls() != nCallRes {
+		return false
+	}
+	if nCallRes == 0 {
+		return true
+	}
+	if !isTuple {
+		return b.Control(0) == callVal.ID()
+	}
+	for ri := range nCallRes {
+		cv := caller.Value(b.Control(ri))
+		if !cv.Valid() || cv.Op() != goir.OpSelectN || cv.NumArgs() == 0 || cv.ArgID(0) != callVal.ID() || cv.AuxInt() != int64(ri) {
+			return false
+		}
+	}
+	return true
 }
 
 // funcMaySuspendQuick reports whether caller already suspends (via IPA facts or
@@ -505,6 +541,7 @@ func funcMaySuspendQuick(fn goir.Func, facts *ipa.ProgramFacts) bool {
 func sizeInlineSiteBudget(
 	caller goir.Func,
 	callVal goir.Value,
+	argOffset int,
 	callee goir.Func,
 	info sizeCalleeInfo,
 	crossPkg bool,
@@ -532,23 +569,24 @@ func sizeInlineSiteBudget(
 	isFastPathClosureGuard := info.guardedFuncParamMask != 0 &&
 		!info.hasPanicOrCold && !info.hasContainerAlloc && !callee.HasLoops() &&
 		info.callCount <= 2 && info.cost <= sizeFastPathGuardMaxCost &&
-		callPassesLocalClosure(caller, callVal, info.guardedFuncParamMask)
+		callPassesLocalClosure(caller, callVal, argOffset, info.guardedFuncParamMask)
 	if info.maySuspend {
 		if isDevirtWrapper {
 			return min(baseBudget, sizeDevirtWrapperMaxCost)
 		}
-		if isFastPathClosureGuard && funcMaySuspendQuick(caller, facts) {
-			return min(baseBudget, sizeFastPathGuardMaxCost)
-		}
 		// Under -Os/-Oz, never inline a suspending callee into a non-suspending
 		// caller, across packages, into a loop, or at a tail-return site
-		// (preserving zero-$resume tail-passthrough). Allow single-use private
-		// helpers (eliminating the helper and its $resume) and compact 2-use
+		// (preserving zero-$resume tail-passthrough). Allow compact fast-path
+		// closure guards at local OpMakeClosure sites, single-use private
+		// helpers (eliminating the helper and its $resume), and compact 2-use
 		// non-panicking local closures (avoiding an extra out-of-line cframe
 		// allocation on warmup+measured helper closures inside an already-
 		// suspending caller).
 		if loopDepth > 0 || !funcMaySuspendQuick(caller, facts) || isTailReturnCall(caller, callVal) {
 			return -1
+		}
+		if isFastPathClosureGuard {
+			return min(baseBudget, sizeFastPathGuardMaxCost)
 		}
 		if singleUsePrivate {
 			return baseBudget
