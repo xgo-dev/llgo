@@ -38,7 +38,7 @@ func (a *analyzeState) propagateCallFacts() {
 	escRes := a.computeEscapeFacts(reachFuncs, funcID)
 
 	var calledSlots []string
-	if !a.isOpenIfaceWorld() {
+	if !a.opts.PluginHostOpenWorld {
 		slotSet := make(map[string]struct{}, len(a.slotCalled)+len(a.slotHasEmbeddedDeleg))
 		for sl := range a.slotCalled {
 			slotSet[sl] = struct{}{}
@@ -169,7 +169,7 @@ func (a *analyzeState) propagateCallFacts() {
 // of an unexported global (including generic instantiations and //go:linkname),
 // or any assembly reference, disqualifies that global.
 func (a *analyzeState) computeValidImmutableGlobals(reachFuncs []funcRecord) map[string]goir.ImmutableGlobalBinding {
-	if a.isOpenIfaceWorld() || a.anyMissingReach {
+	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
 		return nil
 	}
 	written := make(map[string]bool)
@@ -384,6 +384,10 @@ func (s *safepointSolver) initSeeds() {
 	a := cr.a
 
 	for si, sl := range cr.calledSlots {
+		if !cr.slotClosedUnderDynIface[si] {
+			s.addSlotBits(si, spBitAll, "open-or-shared-iface", sl, "")
+			continue
+		}
 		if a.slotHasEmbeddedDeleg[sl] {
 			s.addSlotBits(si, spBitPanic, "embedded interface delegation", "", "")
 		} else if a.slotNoDevirt[sl] {
@@ -484,7 +488,9 @@ func (s *safepointSolver) initSeeds() {
 				continue
 			}
 			if _, ok := cr.funcID[c]; !ok {
-				if isArchSIMDIntrinsic(c) {
+				if a.shouldDeferMakeMethodVal(rec.pkgPath, fs.Sym, c) {
+					s.addBase(uid, spBitPanic, "pruned reflect trap", c, "")
+				} else if isArchSIMDIntrinsic(c) {
 					if isArchSIMDMayPanic(c) {
 						s.addBase(uid, spBitPanic, "SIMD intrinsic trap", c, "")
 					}

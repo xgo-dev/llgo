@@ -449,7 +449,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 								ViaSliceElem:  viaSl,
 								FieldIdxPlus1: fldP1,
 							})
-						} else if gSym := resolveLocalUnexportedIfaceGlobal(v.Arg(0)); gSym != "" {
+						} else if gSym := resolveLocalIfaceGlobalOrFactory(p, f, v.Arg(0)); gSym != "" {
 							globalIfaceCalls = append(globalIfaceCalls, GlobalIfaceCall{
 								GlobalSym: gSym,
 								SlotKey:   slot,

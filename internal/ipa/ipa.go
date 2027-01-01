@@ -272,6 +272,7 @@ type ProgramFacts struct {
 	funcSigNoPanic      map[string]bool // Closed-world canonical Go func signatures proven non-panicking
 	paramIfaceSlots     map[string][]ParamIfaceSlotFact
 	slotSuspRecvs       map[string][]string
+	slotSafeRecvs       map[string][]string
 	factoryClosures     map[string]string
 	paramPureInvoke     map[string]uint64
 	liveMethodNames     []string // Sorted reachable interface method keys when !caps.NeedsAllMethodTables()
@@ -530,7 +531,7 @@ func (p *ProgramFacts) IsSharedStdPkg(pkgPath string) bool {
 // IfaceSlotFacts so Stage 4-6 codegen and ComputeSliceHash consume the exact
 // same conservative assumptions across entries.
 func (p *ProgramFacts) IfaceSlotForPkg(pkgPath, slotKey string) IfaceSlotFacts {
-	if p == nil || p.IsSharedStdPkg(pkgPath) || p.UsesDynamicIfaceMethod() {
+	if p == nil || p.IsSharedStdPkg(pkgPath) || p.caps.PluginHostOpenWorld {
 		return IfaceSlotFacts{}
 	}
 	p.ensureDetails()
@@ -543,7 +544,7 @@ func (p *ProgramFacts) IfaceSlotForPkg(pkgPath, slotKey string) IfaceSlotFacts {
 // pointers to synthetic ABI signatures in reflectcall/finalizer trampolines),
 // and unknown signatures conservatively return true.
 func (p *ProgramFacts) FuncSigMaySuspendForPkg(pkgPath, sigKey string) bool {
-	if p == nil || sigKey == "" || p.UsesDynamicIfaceMethod() || p.IsSharedStdPkg(pkgPath) || pkgPath == "runtime" {
+	if p == nil || sigKey == "" || p.caps.PluginHostOpenWorld || p.IsSharedStdPkg(pkgPath) || pkgPath == "runtime" {
 		return true
 	}
 	p.ensureDetails()
@@ -555,7 +556,7 @@ func (p *ProgramFacts) FuncSigMaySuspendForPkg(pkgPath, sigKey string) bool {
 // packages, open-world hosts, package runtime, and unknown signatures
 // conservatively return true.
 func (p *ProgramFacts) FuncSigMayPanicForPkg(pkgPath, sigKey string) bool {
-	if p == nil || sigKey == "" || p.UsesDynamicIfaceMethod() || p.IsSharedStdPkg(pkgPath) || pkgPath == "runtime" {
+	if p == nil || sigKey == "" || p.caps.PluginHostOpenWorld || p.IsSharedStdPkg(pkgPath) || pkgPath == "runtime" {
 		return true
 	}
 	p.ensureDetails()
@@ -565,7 +566,7 @@ func (p *ProgramFacts) FuncSigMayPanicForPkg(pkgPath, sigKey string) bool {
 // FactoryMethodForPkg returns the factory-devirtualized target permitted when
 // compiling pkgPath (always false for shared stdlib packages).
 func (p *ProgramFacts) FactoryMethodForPkg(pkgPath, callSym, slotKey string) (string, bool) {
-	if p == nil || p.IsSharedStdPkg(pkgPath) || p.UsesDynamicIfaceMethod() {
+	if p == nil || p.IsSharedStdPkg(pkgPath) || p.caps.PluginHostOpenWorld {
 		return "", false
 	}
 	return p.FactoryMethod(callSym, slotKey)
@@ -708,6 +709,6 @@ func (p *ProgramFacts) ParamHasPureInvoke(sym string, paramIdx uint8) bool {
 // dynamically unreachable under closed-world IPA (deferred reflect.makeMethodValue
 // with no reachable flagMethod producer) and is lowered to a cold trap.
 func (p *ProgramFacts) IsPrunedReflectCall(pkgPath, sym string) bool {
-	return p != nil && pkgPath == "reflect" && sym == "reflect.makeMethodValue" &&
+	return p != nil && sym == "reflect.makeMethodValue" &&
 		p.HasFunc(sym) && !p.Func(sym).Reachable()
 }

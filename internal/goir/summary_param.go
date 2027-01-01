@@ -80,17 +80,47 @@ func classifyLocalFuncVals(f Func) funcValClassification {
 						originOf[v.ID()] = src.ID()
 					}
 				}
+			case OpConvert:
+				if v.NumArgs() == 1 && v.Type().Kind() == TypeFunc && v.Arg(0).Type().Kind() == TypeFunc {
+					srcID := v.ArgID(0)
+					if o, ok := originOf[srcID]; ok {
+						srcID = o
+					}
+					if _, isCand := candSym[srcID]; isCand {
+						originOf[v.ID()] = srcID
+					}
+				}
 			}
 		}
 	}
 	if len(candSym) == 0 {
 		return funcValClassification{}
 	}
+	for bi := range f.NumBlocks() {
+		blk := f.BlockAt(bi)
+		for vi := range blk.NumValues() {
+			v := f.Value(blk.ValueID(vi))
+			if v.Op() == OpConvert && v.NumArgs() == 1 && v.Type().Kind() == TypeFunc && v.Arg(0).Type().Kind() == TypeFunc {
+				cur := v.ArgID(0)
+				for range 4 {
+					if o, ok := originOf[cur]; ok {
+						cur = o
+					} else {
+						break
+					}
+				}
+				if _, isCand := candSym[cur]; isCand {
+					originOf[v.ID()] = cur
+				}
+			}
+		}
+	}
 
 	type scopedTarget struct {
 		callee        string
 		paramIdx      uint8
 		viaFactoryRet bool
+		sigOverride   string
 	}
 	escaped := make(map[ssa.ValueID]bool)
 	usedStatic := make(map[ssa.ValueID]bool)
@@ -107,6 +137,10 @@ func classifyLocalFuncVals(f Func) funcValClassification {
 			return
 		}
 		switch consumer.Op() {
+		case OpConvert:
+			if consumer.NumArgs() == 1 && consumer.Type().Kind() == TypeFunc && consumer.Arg(0).Type().Kind() == TypeFunc {
+				return
+			}
 		case OpSelectN:
 			if consumer.ArgID(0) == orig {
 				if consumer.IsMemory() || consumer.AuxInt() == 0 {
@@ -151,7 +185,11 @@ func classifyLocalFuncVals(f Func) funcValClassification {
 			}
 		case OpCall:
 			if callee := consumer.SymName(); callee != "" && argIdx >= 0 && argIdx < 64 {
-				scopedUses[orig] = append(scopedUses[orig], scopedTarget{callee: callee, paramIdx: uint8(argIdx)})
+				argSig := ""
+				if consumer.Arg(argIdx).Op() == OpConvert {
+					argSig = CanonicalFuncSigKey(consumer.Arg(argIdx).Type())
+				}
+				scopedUses[orig] = append(scopedUses[orig], scopedTarget{callee: callee, paramIdx: uint8(argIdx), sigOverride: argSig})
 				return
 			}
 		}
@@ -199,8 +237,12 @@ func classifyLocalFuncVals(f Func) funcValClassification {
 			if scopedSet == nil {
 				scopedSet = make(map[ScopedFuncSigTarget]struct{})
 			}
+			useSig := sk
+			if su.sigOverride != "" {
+				useSig = su.sigOverride
+			}
 			scopedSet[ScopedFuncSigTarget{
-				SigKey:        sk,
+				SigKey:        useSig,
 				TargetSym:     sym,
 				Callee:        su.callee,
 				ParamIdx:      su.paramIdx,

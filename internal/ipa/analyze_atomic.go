@@ -179,7 +179,7 @@ func (a *analyzeState) buildParamCallMeta(
 		if isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)) {
 			continue
 		}
-		if fs.IsRoot || fs.IsDecl || a.effectiveSharedStd[rec.pkgPath] || a.isOpenIfaceWorld() || a.anyMissingReach ||
+		if fs.IsRoot || fs.IsDecl || a.effectiveSharedStd[rec.pkgPath] || a.opts.PluginHostOpenWorld || a.anyMissingReach ||
 			(a.allMTActivated && a.isReflectCallableMethod(fs)) {
 			meta.dynCalled[uid] = true
 		}
@@ -204,7 +204,7 @@ func (a *analyzeState) buildParamCallMeta(
 			meta.paramEdgeCallees[uid] = m
 		}
 		meta.invokeIncomplete[uid] = fs.ParamInvokeIncompleteMask
-		if a.effectiveSharedStd[rec.pkgPath] || a.isOpenIfaceWorld() || a.anyMissingReach || fs.IsDecl {
+		if a.effectiveSharedStd[rec.pkgPath] || a.opts.PluginHostOpenWorld || a.anyMissingReach || fs.IsDecl {
 			meta.invokeIncomplete[uid] = ^uint64(0)
 		} else {
 			// Any function parameter that escapes cannot rely on closed invoke-site enumeration.

@@ -204,6 +204,13 @@ func (a *analyzeState) replayDeferredLiveMethodKey(key string) {
 	delete(a.visConcreteLiveEdges, key)
 }
 
+func (a *analyzeState) replayDeferredNoSlotMethodKey(bare string) {
+	for _, mSym := range a.visConcreteNoSlotMethods[bare] {
+		a.markFuncReachable(mSym)
+	}
+	delete(a.visConcreteNoSlotMethods, bare)
+}
+
 func (a *analyzeState) activateAllMethodTables() {
 	if a.allMTActivated {
 		return
@@ -347,11 +354,14 @@ func (a *analyzeState) processVisType(tk string) {
 				a.markFuncReachable(mSym)
 				continue
 			}
-			if mk, hasMK := methodKeyForSym(mSym, rec.pkgPath); hasMK && mk != "" {
-				a.visConcreteLiveMethods[mk] = append(a.visConcreteLiveMethods[mk], mSym)
-			}
 			if rec.fs.MethodSlotKey != "" {
 				a.visConcreteLiveMethods[rec.fs.MethodSlotKey] = append(a.visConcreteLiveMethods[rec.fs.MethodSlotKey], mSym)
+				if mk, hasMK := methodKeyForSym(mSym, rec.pkgPath); hasMK && mk != "" && mk != rec.fs.MethodSlotKey {
+					a.visConcreteLiveMethods[mk] = append(a.visConcreteLiveMethods[mk], mSym)
+				}
+			} else if mk, hasMK := methodKeyForSym(mSym, rec.pkgPath); hasMK && mk != "" {
+				a.visConcreteLiveMethods[mk] = append(a.visConcreteLiveMethods[mk], mSym)
+				a.visConcreteNoSlotMethods[mk] = append(a.visConcreteNoSlotMethods[mk], mSym)
 			}
 			continue
 		}
@@ -451,6 +461,7 @@ func (a *analyzeState) processVisType(tk string) {
 //     MethodTypeChildren (methods retained in UncommonType), and T -> *T when
 //     dynamic pointer synthesis (PointerTo / New / Addr) is reachable.
 func (a *analyzeState) analyzeTypeDomain() {
+	a.actualDirectTypeLinks = a.pf.caps.UsesDirectTypeLinks
 	openWorld := a.isOpenIfaceWorld() || a.anyMissingReach
 	if openWorld {
 		a.pf.closedTypeDomain = false
@@ -577,6 +588,9 @@ func (a *analyzeState) analyzeTypeDomain() {
 	}
 
 	openWorld = a.isOpenIfaceWorld() || a.anyMissingReach
+	if len(visible) > 0 && !a.opts.PluginHostOpenWorld && !a.anyMissingReach {
+		a.reachableVisibleTypes = visible
+	}
 	if openWorld {
 		a.pf.closedTypeDomain = false
 		a.pf.caps.NeedsTypeLinks = true

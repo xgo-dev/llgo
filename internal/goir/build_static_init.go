@@ -25,6 +25,7 @@ type staticInitEncoder struct {
 	u8TID                TypeID
 	hasU8TID             bool
 	pendingCstr          map[string]string
+	pendingStr           map[string]string
 	pendingIfaceBox      map[string]string
 	pendingBoxed         []pendingStaticBoxed
 	funcValSigs          map[string]TypeID
@@ -49,6 +50,14 @@ func (e *staticInitEncoder) commit() []Global {
 	b.staticFuncCount = e.nextFuncSeq
 	for cstr, sym := range e.pendingCstr {
 		b.staticCstrSyms[cstr] = sym
+	}
+	if len(e.pendingStr) > 0 {
+		if b.staticIface.strSyms == nil {
+			b.staticIface.strSyms = make(map[string]string, len(e.pendingStr))
+		}
+		for s, sym := range e.pendingStr {
+			b.staticIface.strSyms[s] = sym
+		}
 	}
 	if len(e.pendingIfaceBox) > 0 {
 		if b.staticIface.boxSyms == nil {
@@ -319,6 +328,12 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 			return hdr, nil, true
 		}
 		e.putWord(hdr[ws:2*ws], uint64(len(s)))
+		if sym, found := e.pendingStr[s]; found {
+			return hdr, []GlobalReloc{{Offset: 0, Sym: sym}}, true
+		}
+		if sym, found := b.staticIface.strSyms[s]; found {
+			return hdr, []GlobalReloc{{Offset: 0, Sym: sym}}, true
+		}
 		sym := e.allocSym()
 		bg := Global{
 			Sym:       sym,
@@ -330,6 +345,10 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 		}
 		bg.SetData([]byte(s))
 		e.pending = append(e.pending, bg)
+		if e.pendingStr == nil {
+			e.pendingStr = make(map[string]string)
+		}
+		e.pendingStr[s] = sym
 		return hdr, []GlobalReloc{{Offset: 0, Sym: sym}}, true
 	}
 	return nil, nil, false

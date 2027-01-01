@@ -110,6 +110,10 @@ func receiverFactorySym(recv goir.Value) (string, bool) {
 }
 
 func staticFuncArgSym(arg goir.Value) (string, bool) {
+	for arg.Valid() && arg.Op() == goir.OpConvert && arg.NumArgs() == 1 &&
+		arg.Type().Kind() == goir.TypeFunc && arg.Arg(0).Type().Kind() == goir.TypeFunc {
+		arg = arg.Arg(0)
+	}
 	if !arg.Valid() {
 		return "", false
 	}
