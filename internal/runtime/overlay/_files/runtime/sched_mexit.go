@@ -179,9 +179,13 @@ func rtRecycleExitedWorkerM(mp *mState) {
 	gcWorkerMLock.unlockWithM(lockM)
 }
 
-// rtPopRecycledWorkerM pops and resets a previously exited worker mState
-// already linked in rtAllM, keeping id, allNext, registered, cState, and
-// tlabSeq intact so concurrent rtAllM walkers and GC stats readers stay safe.
+// rtPopRecycledWorkerM pops a previously exited worker mState already linked
+// in rtAllM, keeping id, allNext, registered, cState, and tlabSeq intact so
+// concurrent rtAllM walkers and GC STW passes never race with non-atomic resets.
+// All non-atomic per-M fields (including GC/STW-scanned fields such as stackLo,
+// stackHi, tlabCharged, poolPinP, poolPinDepth, and completedRetSize) are
+// cleared in rtExitWorkerMPrepare before publishing mCStateIdle (and oldP /
+// exitAfterG in rtExitWorkerMFinish before recycling).
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -197,39 +201,21 @@ func rtPopRecycledWorkerM() *mState {
 	mp.pWaitPrev = 0
 	gcWorkerMLock.unlock()
 
-	mp.spinning = false
-	mp.activeLoop = false
-	mp.inWorkerLoop = false
-	mp.lockedThread = 0
-	mp.locks = 0
-	mp.forkDepth = 0
-	mp.forkHeapLocked = 0
-	mp.exitAfterG = 0
-	mp.preemptStepDepth = 0
-	mp.oldP = nil
 	rtAtomicStoreRelaxed32(&mp.parkFutex, 0)
-	mp.schedPollTicks = 0
 	rtAtomicStoreRelaxed32(&mp.syscallTick, 0)
 	rtAtomicStoreSeq32(&mp.retakePending, 0)
 	rtAtomicStoreSeq32(&mp.inSyscallDetached, 0)
 	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, 0)
 	rtAtomicStoreSeq32(&mp.preemptState, rtPreemptStateClear)
 	rtAtomicStoreRelaxed32(&mp.preemptInStepG, 0)
-	mp.goidCache = 0
-	mp.goidCacheEnd = 0
-	mp.stackLo = 0
-	mp.stackHi = 0
-	mp.tlabCharged = 0
-	mp.poolPinP = 0
-	mp.poolPinDepth = 0
-	mp.completedRetSize = 0
-	rtAtomicStoreSeq32(&mp.cSlow, 0)
+	rtAtomicAndNotBit32(&mp.cSlow, ^uint32(mCSlowSTW))
 	rtAtomicStoreSeq32(&mp.tlsGate, 0)
 	return mp
 }
 
-// rtExitWorkerMPrepare drains all per-M caches, releases P, and closes
-// mp.tlsGate before rtWorkerEntry publishes mCStateIdle.
+// rtExitWorkerMPrepare drains all per-M caches, zeroes non-atomic per-M fields
+// before publishing mCStateIdle so subsequent STW passes and recycled-M pops
+// cannot race, releases P, and closes mp.tlsGate.
 //
 //go:noinline
 //go:nosplit
@@ -259,10 +245,22 @@ func rtExitWorkerMPrepare(mp *mState) {
 	mp.stackLo = 0
 	mp.stackHi = 0
 	mp.tlabCharged = 0
+	mp.poolPinP = 0
+	mp.poolPinDepth = 0
 
 	if pp := rtClearMP(mp); pp != nil {
 		rtReleasePCommon(mp, pp, true, true)
 	}
+	mp.spinning = false
+	mp.activeLoop = false
+	mp.inWorkerLoop = false
+	mp.locks = 0
+	mp.forkDepth = 0
+	mp.forkHeapLocked = 0
+	mp.preemptStepDepth = 0
+	mp.schedPollTicks = 0
+	mp.goidCache = 0
+	mp.goidCacheEnd = 0
 	rtWorkerClearTLS(mp)
 }
 

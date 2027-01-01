@@ -239,6 +239,10 @@ func rtPollCollectOne(pd *pollDesc, mode int) (*g, *g, int32) {
 	if pd == nil {
 		return nil, nil, 0
 	}
+	// Acquire-load pd.atomicInfo (published with seq_cst by rtPollOpen's
+	// publishInfoLocked before epoll_ctl/kevent) so raw-syscall poller handoff
+	// establishes a happens-before edge from osAllocPages(mmap) under TSan.
+	_ = rtAtomicLoad32(&pd.atomicInfo)
 	var rg, wg *g
 	var d1, d2 int32
 	if mode == 'r' || mode == 'r'+'w' {
