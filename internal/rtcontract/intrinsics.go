@@ -282,6 +282,8 @@ func HasHardwareIntrinsic(sym string, spec *target.Spec) bool {
 	case IntrinsicARM64:
 		return spec == nil || IsARM64(spec)
 	case IntrinsicAMD64:
+		// Matches IntrinsicARM64: target-agnostic callers (spec == nil) treat
+		// arch-specific intrinsics as available; target-aware lowering gates on IsAMD64.
 		return spec == nil || IsAMD64(spec)
 	case IntrinsicAMD64Or32Bit:
 		return spec == nil || !isWordSize64(spec) || IsAMD64(spec)

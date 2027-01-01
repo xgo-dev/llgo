@@ -10,7 +10,7 @@ import (
 
 // This format is private to the compiler tools. Bump the version whenever
 // the record layout or an enum changes, including newly added values.
-const cguHeader = "LLGOLIR\x04"
+const cguHeader = "LLGOLIR\x05"
 
 var errInvalidCGU = errors.New("lir: invalid CGU encoding")
 

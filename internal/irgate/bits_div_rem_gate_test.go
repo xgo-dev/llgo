@@ -181,10 +181,10 @@ func TestBitsDivRemIntrinsicSnapshotAndAsmGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InspectPackages(darwin/arm64): %v", err)
 	}
-	if err := verifyArtifactsParallel(env.clangPath, armArts); err != nil {
-		t.Fatalf("darwin/arm64 IR verify failed: %v", err)
-	}
 	armMod := parseIRModule(armArts["main"].IR)
+	if armPoison := checkPoisonAndNonCoroUndef(map[string]*parsedIRModule{"armO2": armMod}); len(armPoison) > 0 {
+		t.Fatalf("darwin/arm64 poison/undef errors: %s", strings.Join(armPoison, "; "))
+	}
 	if fn := armMod.funcs["main.BitsDiv32"]; fn == nil || !strings.Contains(fn.raw, "udiv i64") || strings.Contains(fn.raw, "math/bits.Div32") {
 		t.Fatalf("darwin/arm64 BitsDiv32 must lower inline to i64 udiv:\n%v", fn)
 	}
