@@ -125,6 +125,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		StringOverrides:     opts.StringOverrides,
 		HideInternalSymbols: opts.HideInternalSymbols,
 		Types:               tm,
+		Target:              opts.Target,
 		DisableTLS:          opts.Target != nil && !targetSupportsNativeTLS(opts.Target),
 	}
 	if facts != nil {

@@ -66,6 +66,11 @@ type Mapper struct {
 	GoPtrAlign int64
 	PtrAlign   int64
 
+	// llvmWideAlign is the LLVM DataLayout alignment of i64/f64 when it is
+	// wider than the Go alignment (RV32 uses i64:64). Zero keeps the
+	// legacy PhysType.LLVMNaturalAlign() rule.
+	llvmWideAlign int64
+
 	VoidT          lir.TypeID
 	I1T            lir.TypeID
 	I8T            lir.TypeID
@@ -111,6 +116,14 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 	wordAlign := min(ws, i64Align)
 	ptrAlign := min(as, i64Align)
 
+	llvmWideAlign := int64(0)
+	if spec != nil && spec.Caps().Has(target.CapRISCV32) && i64Align < 8 {
+		// LLVM's RV32 DataLayout uses i64:64 (and f64:64) even though Go
+		// types align 64-bit values to 4. Keeping both values lets the
+		// mapper choose an explicit-padding LIR layout without changing
+		// either ABI.
+		llvmWideAlign = 8
+	}
 	m := &Mapper{
 		Pkg:                pkg,
 		CGU:                cgu,
@@ -120,6 +133,7 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 		WordAlign:          wordAlign,
 		GoPtrAlign:         ws,
 		PtrAlign:           ptrAlign,
+		llvmWideAlign:      llvmWideAlign,
 		memCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
 		ssaCache:           make(map[goir.TypeID]lir.TypeID, pkg.NumTypes()),
 		arrayCache:         make(map[arrayKey]lir.TypeID),
@@ -209,6 +223,71 @@ func (m *Mapper) InternVecType(elem lir.TypeID, n int64) lir.TypeID {
 	id := m.CGU.AddVecType(elem, n)
 	m.vecCache[key] = id
 	return id
+}
+
+// llvmNaturalAlign returns the alignment LLVM assigns to a physical type
+// under this mapper's target DataLayout. Go and LLVM disagree on RV32 for
+// 64-bit scalars; the LIR scalar alignment stays at the Go value so emitted
+// loads/allocas remain no stricter than the Go ABI allows.
+func (m *Mapper) llvmNaturalAlign(pt lir.PhysType) int64 {
+	if m.llvmWideAlign <= 0 {
+		return pt.LLVMNaturalAlign()
+	}
+	if !pt.Valid() {
+		return 1
+	}
+	switch pt.Kind() {
+	case lir.PhysStruct:
+		if pt.IsPacked() {
+			return 1
+		}
+		var maxAl int64 = 1
+		for i := range pt.NumFields() {
+			if fa := m.llvmNaturalAlign(pt.FieldType(i)); fa > maxAl {
+				maxAl = fa
+			}
+		}
+		return maxAl
+	case lir.PhysArray:
+		return m.llvmNaturalAlign(pt.Elem())
+	case lir.PhysI64, lir.PhysF64:
+		return max(pt.Align(), m.llvmWideAlign)
+	default:
+		return pt.LLVMNaturalAlign()
+	}
+}
+
+// llvmAllocSize returns the allocation size LLVM assigns to pt, including
+// padding from its own ABI layout (e.g. an unpacked RV32 { i64, i64 } is 16
+// bytes and 8-aligned).
+func (m *Mapper) llvmAllocSize(pt lir.PhysType) int64 {
+	if m.llvmWideAlign <= 0 {
+		return pt.Size()
+	}
+	switch pt.Kind() {
+	case lir.PhysArray:
+		return pt.ArrayLen() * m.llvmAllocSize(pt.Elem())
+	case lir.PhysStruct:
+		if pt.IsPacked() {
+			var off int64
+			for i := range pt.NumFields() {
+				off += m.llvmAllocSize(pt.FieldType(i))
+			}
+			return off
+		}
+		var off, maxAl int64 = 0, 1
+		for i := range pt.NumFields() {
+			ft := pt.FieldType(i)
+			fa := m.llvmNaturalAlign(ft)
+			if fa > maxAl {
+				maxAl = fa
+			}
+			off = AlignUp(off, fa) + m.llvmAllocSize(ft)
+		}
+		return AlignUp(off, maxAl)
+	default:
+		return pt.Size()
+	}
 }
 
 // InternStructType returns a deduplicated physical LIR struct type.
@@ -471,13 +550,13 @@ func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 		fields[i] = ftID
 		physIdx[i] = i
 		ft := m.CGU.Type(ftID)
-		fa := ft.LLVMNaturalAlign()
+		fa := m.llvmNaturalAlign(ft)
 		maxFA = max(maxFA, fa)
 		aligned := AlignUp(natOff, fa)
 		if aligned != f.Offset {
 			naturalOK = false
 		}
-		natOff = aligned + ft.Size()
+		natOff = aligned + m.llvmAllocSize(ft)
 	}
 	if naturalOK && align >= maxFA && t.Size()%align == 0 {
 		natSize := AlignUp(natOff, maxFA)
