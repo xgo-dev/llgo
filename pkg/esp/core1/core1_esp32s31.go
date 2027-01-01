@@ -123,7 +123,42 @@ func Ensure() bool {
 // visible to core 0 once Run returns (or Idle/Wait reports completion), and
 // core 0's writes before the post are visible to the job at entry.
 func Run(fn func()) bool {
-	return Post(fn) && jobSlot.wait(waitSpins)
+	return Post(fn) && rawWait(waitSpins)
+}
+
+// rawPost/rawWait/rawIdle use direct C accessors instead of slot's injected
+// func values. Calling a func value writes gTLS.closureCtx, which is a single
+// global shared by both harts; a core-0 poll loop doing that would clobber
+// the closure context core 1 needs while it runs the posted closure.
+func rawPost(fn func()) bool {
+	if fn == nil {
+		return false
+	}
+	seq := cLoad32(&jobSlot.seq)
+	if seq != cLoad32(&jobSlot.done) {
+		return false
+	}
+	jobSlot.job = fn
+	cFence()
+	cStore32(&jobSlot.seq, seq+1)
+	return true
+}
+
+func rawIdle() bool {
+	return cLoad32(&jobSlot.seq) == cLoad32(&jobSlot.done)
+}
+
+func rawWait(spins uint32) bool {
+	for {
+		if rawIdle() {
+			cFence()
+			return true
+		}
+		if spins == 0 {
+			return false
+		}
+		spins--
+	}
 }
 
 // Post hands fn to HP core 1 and returns immediately, so core 0 can do other
@@ -136,7 +171,7 @@ func Post(fn func()) bool {
 	if !Ensure() {
 		return false
 	}
-	if !jobSlot.post(fn) {
+	if !rawPost(fn) {
 		return false
 	}
 	cWake()
@@ -146,14 +181,14 @@ func Post(fn func()) bool {
 // Idle reports whether the job last handed to HP core 1 has finished. It is
 // true before any job is posted.
 func Idle() bool {
-	return jobSlot.idle()
+	return rawIdle()
 }
 
 // Wait blocks until the posted job has finished, with the same wait bound as
 // Run. It returns true when the slot is idle (including when nothing was
 // posted) and false when the bound expires.
 func Wait() bool {
-	return jobSlot.wait(waitSpins)
+	return rawWait(waitSpins)
 }
 
 // core1Ensure is the C-callable entry (exported as llgo_core1_ensure) for

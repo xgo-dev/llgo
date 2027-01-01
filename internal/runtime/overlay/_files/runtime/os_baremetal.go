@@ -176,6 +176,15 @@ func bmInitPsram() {
 	if limit <= base {
 		return
 	}
+	// Fixed PSRAM layout shared with the wake-word glue: [0, 1 MiB) holds
+	// the srmodels container read through llgo_psram_heap_start, [1 MiB,
+	// 5 MiB) is espsr's newlib sbrk arena, and the collector heap starts at
+	// 5 MiB. Keep the three ranges disjoint.
+	const psramReserve = uintptr(5 << 20)
+	if limit-base <= psramReserve {
+		return
+	}
+	base += psramReserve
 	bmPsramBase = base
 	bmPsramCur = base
 	bmPsramLimit = limit

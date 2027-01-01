@@ -27,7 +27,8 @@
 #include <string.h>
 
 #define HC_ALIGN 16u
-#define HC_CAP_SPIRAM (1u << 7)
+/* MALLOC_CAP_SPIRAM in ESP-IDF heap_caps.h is bit 10 (older IDFs used bit 7). */
+#define HC_CAP_SPIRAM (1u << 10)
 
 /* Both pools live in the linker's .psram_bss window
  * (targets/esp32s31-f-flash.memory.ld, 512 KiB at the PSRAM top): the

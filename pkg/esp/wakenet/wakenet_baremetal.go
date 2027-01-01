@@ -111,10 +111,6 @@ func bringUp(cfg Config) error {
 		return ErrNotFound
 	}
 
-	if !ensureCore() {
-		return ErrCore1
-	}
-
 	// the container span: 1 MiB covers two wn9 models (~580 KiB) with
 	// headroom; the runtime parks blocks this large in the PSRAM segment,
 	// so the engine reads its coefficients over the data cache
@@ -147,6 +143,12 @@ func bringUp(cfg Config) error {
 	// keep the container reachable for the engine's lifetime
 	modelBuf = buf
 
+	// Bring core 1 up after PSRAM is mapped: the wake-word engine's PSRAM
+	// pools are accessed by the core-1 job, and the boot sequence mirrors
+	// the IDF PMA setup that assumes external memory is already configured.
+	if !ensureCore() {
+		return ErrCore1
+	}
 	if !runCreate() {
 		return ErrCore1
 	}

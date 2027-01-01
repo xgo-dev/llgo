@@ -322,10 +322,11 @@ static unsigned char s_espsr_sbrk_pool[LLGO_ESPSR_SBRK_BYTES]
 static size_t s_espsr_sbrk_off;
 
 /* On PSRAM targets give newlib's malloc (model_path, cJSON, the engine's
- * C++ objects) a large arena after the wakenet model window instead of
- * exhausting the tiny internal SRAM sbrk pool.  The first 2 MiB of the
- * PSRAM window are left to the board's model container; the rest is a bump
- * arena for newlib.  Targets without PSRAM fall back to the SRAM pool. */
+ * C++ objects) a fixed arena after the 1 MiB wakenet model window instead of
+ * exhausting the tiny internal SRAM sbrk pool.  [1 MiB, 5 MiB) is reserved
+ * for this arena; the Go collector heap starts at 5 MiB (see
+ * os_baremetal.go bmInitPsram).  Targets without PSRAM fall back to the SRAM
+ * pool. */
 extern uintptr_t llgo_psram_heap_start(void) __attribute__((weak));
 extern uintptr_t llgo_psram_heap_end(void) __attribute__((weak));
 static uintptr_t s_psram_sbrk_base, s_psram_sbrk_end;
@@ -338,7 +339,11 @@ static int psram_sbrk_init(void) {
         if (llgo_psram_heap_start && llgo_psram_heap_end) {
             uintptr_t start = llgo_psram_heap_start();
             uintptr_t end = llgo_psram_heap_end();
-            uintptr_t base = start + 2u * 1024u * 1024u;
+            uintptr_t base = start + 1u * 1024u * 1024u;
+            uintptr_t limit = start + 5u * 1024u * 1024u;
+            if (limit < end) {
+                end = limit;
+            }
             if (start != 0 && end > base) {
                 s_psram_sbrk_base = base;
                 s_psram_sbrk_end = end;

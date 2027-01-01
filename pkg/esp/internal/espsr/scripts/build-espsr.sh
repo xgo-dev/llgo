@@ -70,7 +70,8 @@ cp "$DIR/esp_log_shim.h" "$GEN/esp_log.h"
 # 3. Include set: esp-dl's own dirs + the generated selection header +
 #    every IDF component's include dir (esp-dl touches a long tail of IDF
 #    headers; enumerating them by hand is whack-a-mole).
-INC=( -I "$ED" -I "$ED/dl" -I "$ED/dl/tool/include" -I "$ED/dl/tensor/include"
+INC=( -I "$(cd "$(dirname "$0")/.." && pwd)/_inc"
+  -I "$ED" -I "$ED/dl" -I "$ED/dl/tool/include" -I "$ED/dl/tensor/include"
   -I "$ED/dl/base" -I "$ED/dl/base/isa" -I "$ED/dl/base/isa/c"
   -I "$ED/dl/base/isa/c" -I "$ED/dl/base/isa/riscv"
   -I "$ED/dl/math/include" -I "$ED/dl/model/include" -I "$ED/dl/module/include"

@@ -66,13 +66,13 @@ __asm__(
     ".type llgo_core1_entry,@function\n"
     "llgo_core1_entry:\n"
     "  la gp, __global_pointer$\n"
-    /* Core 1 boots with the reset PMA table (the boot ROM only programs core
-     * 0), which has no PSRAM window: entry 0 = NAPOT over
-     * 0x50000000..0x54000000 (64 MiB), RWX, unlocked. */
+    /* Mirror IDF S31's EXTRAM PMA entry: entry 7 covers
+     * 0x50000000..0x54000000 (64 MiB), RWX, locked. */
     "  li t0, 0x147fffff\n"
-    "  csrw 0xbd0, t0\n"
-    "  li t0, 0xc000001d\n"
-    "  csrw 0xbc0, t0\n"
+    "  csrw 0xbd7, t0\n"
+    "  li t0, 0xe000001d\n"
+    "  csrw 0xbc7, t0\n"
+
     "  la sp, llgo_core1_stack\n"
     "  li t0, 16384\n"
     "  add sp, sp, t0\n"
