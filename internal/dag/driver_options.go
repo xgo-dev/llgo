@@ -231,38 +231,105 @@ func resolveConfigFilePath(dir, p string) string {
 	return filepath.Clean(p)
 }
 
+var sourceDigestCGoEnvKeys = [...]string{
+	"CGO_ENABLED", "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS",
+	"CGO_LDFLAGS", "PKG_CONFIG", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR",
+}
+
+// sourceDigestEnv pins build-wide CGo environment variables and module-resolution
+// options (-mod, -modcacherw, -modfile content digest) once at build setup so
+// per-package source digests never re-scan env vars or re-read -modfile N times.
+type sourceDigestEnv struct {
+	cgoEnvDigest [32]byte
+	hasBuildOpts bool
+	modMode      string
+	modCacheRW   bool
+	hasModFile   bool
+	modFileAbs   string
+	modFileSum   [32]byte
+}
+
+func captureCGoEnvDigest() [32]byte {
+	h := sha256.New()
+	writeLenStr(h, "llgo-cgo-env-v1")
+	for _, envKey := range sourceDigestCGoEnvKeys {
+		writeLenStr(h, envKey)
+		writeLenStr(h, os.Getenv(envKey))
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func newSourceDigestEnv(cfg build.Config, statIdx *StatIndex) (*sourceDigestEnv, error) {
+	env := &sourceDigestEnv{
+		cgoEnvDigest: captureCGoEnvDigest(),
+	}
+	modMode := strings.TrimSpace(cfg.ModMode)
+	modFile := strings.TrimSpace(cfg.ModFile)
+	if modMode == "" && modFile == "" && !cfg.ModCacheRW {
+		return env, nil
+	}
+	env.hasBuildOpts = true
+	env.modMode = modMode
+	env.modCacheRW = cfg.ModCacheRW
+	if modFile != "" {
+		abs := resolveConfigFilePath(cfg.Dir, modFile)
+		var (
+			sum [32]byte
+			err error
+		)
+		if statIdx != nil {
+			sum, _, err = statIdx.Digest(abs)
+		} else {
+			var raw []byte
+			raw, err = os.ReadFile(abs)
+			if err == nil {
+				sum = sha256.Sum256(raw)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("dag: digest modfile %q: %w", modFile, err)
+		}
+		env.hasModFile = true
+		env.modFileAbs = abs
+		env.modFileSum = sum
+	}
+	return env, nil
+}
+
+func (e *sourceDigestEnv) mixBuildOptions(base [32]byte) [32]byte {
+	if e == nil || !e.hasBuildOpts {
+		return base
+	}
+	h := sha256.New()
+	writeLenStr(h, "llgo-build-opts-v2")
+	h.Write(base[:])
+	writeLenStr(h, e.modMode)
+	h.Write([]byte{boolByte(e.modCacheRW)})
+	writeLenStr(h, "modfile")
+	if !e.hasModFile {
+		h.Write([]byte{0})
+	} else {
+		h.Write([]byte{1})
+		writeLenStr(h, e.modFileAbs)
+		h.Write(e.modFileSum[:])
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
 // mixBuildOptionsDigest folds module-resolution build flags into a package
 // source digest. Per-package overlay files are already hashed individually in
 // computeNodeSourceDigestWithIndex, so -overlay never invalidates untouched
 // packages globally.
 func mixBuildOptionsDigest(base [32]byte, cfg build.Config) ([32]byte, error) {
-	modMode := strings.TrimSpace(cfg.ModMode)
-	modFile := strings.TrimSpace(cfg.ModFile)
-	if modMode == "" && modFile == "" && !cfg.ModCacheRW {
-		return base, nil
+	env, err := newSourceDigestEnv(cfg, nil)
+	if err != nil {
+		return [32]byte{}, err
 	}
-	h := sha256.New()
-	writeLenStr(h, "llgo-build-opts-v2")
-	h.Write(base[:])
-	writeLenStr(h, modMode)
-	h.Write([]byte{boolByte(cfg.ModCacheRW)})
-	writeLenStr(h, "modfile")
-	if modFile == "" {
-		h.Write([]byte{0})
-	} else {
-		abs := resolveConfigFilePath(cfg.Dir, modFile)
-		raw, err := os.ReadFile(abs)
-		if err != nil {
-			return [32]byte{}, fmt.Errorf("dag: digest modfile %q: %w", modFile, err)
-		}
-		h.Write([]byte{1})
-		writeLenStr(h, abs)
-		sum := sha256.Sum256(raw)
-		h.Write(sum[:])
-	}
-	var out [32]byte
-	h.Sum(out[:0])
-	return out, nil
+	return env.mixBuildOptions(base), nil
 }
 
 func hasBuildIDFlag(flags []string) bool {

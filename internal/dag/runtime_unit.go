@@ -576,10 +576,11 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	rtNode := *origRTNode
 	rtNode.GoFiles = goFiles
 
-	srcDigest, srcBytes, err := d.computeNodeSourceDigestWithIndex(&rtNode, "runtime", spec, prep.goTC, effectiveTags, prunedIndex)
+	srcDigest, srcBytes, err := d.computeNodeSourceDigestWithEnv(&rtNode, "runtime", spec, prep.goTC, effectiveTags, prunedIndex, prep.sourceDigestEnv)
 	if err != nil {
 		return fmt.Errorf("dag: digest pruned runtime: %w", err)
 	}
+	srcDigest = prep.sourceDigestEnv.mixBuildOptions(srcDigest)
 	transDeps := prep.transDepsByPkg["runtime"]
 	depExportHashes := make([][32]byte, 0, len(transDeps))
 	for _, depPkgPath := range transDeps {

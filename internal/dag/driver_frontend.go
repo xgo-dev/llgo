@@ -91,6 +91,7 @@ type preparedBuild struct {
 	userOverlay        map[string][]byte
 	effectiveOverlay   map[string][]byte
 	overlayIndex       *overlayIndex
+	sourceDigestEnv    *sourceDigestEnv
 	graph              *packages.Graph
 	entryNode          *packages.GraphNode
 	entryPkgPath       string
@@ -291,9 +292,13 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	}
 	entryPkgPath := pkgPathByID[entryNode.ID]
 	transDepsByPkg := computeTransitiveDeps(topo, pkgPathByID, nodeByPkg)
+	srcEnv, err := newSourceDigestEnv(cfg, d.statIndex)
+	if err != nil {
+		return nil, err
+	}
 
 	frontRes, err := d.runFrontendDAG(
-		ctx, cfg, spec, goTC, effectiveTags, effectiveOverlay, ovIndex, diskCache, diskWriter,
+		ctx, cfg, spec, goTC, effectiveTags, effectiveOverlay, ovIndex, srcEnv, diskCache, diskWriter,
 		sched, frontSem, topo, pkgPathByID, idxByPkg, transDepsByPkg, entryParsed, trace,
 	)
 	entryParsed = nil
@@ -329,6 +334,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		userOverlay:      userOverlay,
 		effectiveOverlay: effectiveOverlay,
 		overlayIndex:     ovIndex,
+		sourceDigestEnv:  srcEnv,
 		graph:            graph,
 		entryNode:        entryNode,
 		entryPkgPath:     entryPkgPath,

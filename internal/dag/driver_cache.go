@@ -25,7 +25,7 @@ import (
 
 const (
 	driverConfigRevision     = "llgo-driver-v56"
-	diskFrontendCacheVersion = 27
+	diskFrontendCacheVersion = 28
 )
 
 func writeLenStr(w io.Writer, s string) {
@@ -78,8 +78,20 @@ func (d *Driver) computeNodeSourceDigestWithIndex(
 	buildTags []string,
 	ovIdx *overlayIndex,
 ) ([32]byte, int64, error) {
+	return d.computeNodeSourceDigestWithEnv(node, pkgPath, spec, goTC, buildTags, ovIdx, nil)
+}
+
+func (d *Driver) computeNodeSourceDigestWithEnv(
+	node *packages.GraphNode,
+	pkgPath string,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	buildTags []string,
+	ovIdx *overlayIndex,
+	srcEnv *sourceDigestEnv,
+) ([32]byte, int64, error) {
 	h := sha256.New()
-	writeLenStr(h, "llgo-pkg-src-v2")
+	writeLenStr(h, "llgo-pkg-src-v3")
 	writeLenStr(h, pkgPath)
 	writeLenStr(h, node.GoVersion)
 	goMinor := 0
@@ -106,10 +118,13 @@ func (d *Driver) computeNodeSourceDigestWithIndex(
 		writeLenStr(h, tag)
 	}
 
-	for _, envKey := range []string{"CGO_ENABLED", "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS", "PKG_CONFIG", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"} {
-		writeLenStr(h, envKey)
-		writeLenStr(h, os.Getenv(envKey))
+	var cgoEnvDigest [32]byte
+	if srcEnv != nil {
+		cgoEnvDigest = srcEnv.cgoEnvDigest
+	} else {
+		cgoEnvDigest = captureCGoEnvDigest()
 	}
+	h.Write(cgoEnvDigest[:])
 
 	hashFileList := func(paths []string) (int64, error) {
 		sorted := slices.Clone(paths)
@@ -148,8 +163,9 @@ func (d *Driver) computeNodeSourceDigestWithIndex(
 		return [32]byte{}, 0, err
 	}
 
-	// Collect all sibling native/header/asm files in node.Dir (plus node metadata
-	// and virtual overlay entries) so editing any local .h/.c/.s invalidates L1/L2.
+	// Collect all sibling native/header files in node.Dir (plus node metadata
+	// and virtual overlay entries) so editing any local .h/.c/.S invalidates
+	// L1/L2 without re-hashing Plan 9 .s files already covered by node.AsmFiles.
 	siblings := collectSiblingNativeFilesWithIndex(node, ovIdx)
 	if _, err := hashFileList(siblings); err != nil {
 		return [32]byte{}, 0, err
@@ -181,8 +197,12 @@ func (d *Driver) computeNodeSourceDigestWithIndex(
 }
 
 func isSiblingNativeExt(name string) bool {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx", ".s", ".m", ".mm", ".asm":
+	ext := filepath.Ext(name)
+	if ext == ".S" {
+		return true
+	}
+	switch strings.ToLower(ext) {
+	case ".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".asm":
 		return true
 	default:
 		return false
@@ -194,7 +214,7 @@ func collectSiblingNativeFiles(node *packages.GraphNode, overlay map[string][]by
 }
 
 func collectSiblingNativeFilesWithIndex(node *packages.GraphNode, ovIdx *overlayIndex) []string {
-	seen := make(map[string]struct{}, len(node.HeaderFiles)+len(node.NativeFiles)+len(node.AsmFiles))
+	seen := make(map[string]struct{}, len(node.HeaderFiles)+len(node.NativeFiles))
 	add := func(p string) {
 		if p == "" {
 			return
@@ -205,9 +225,6 @@ func collectSiblingNativeFilesWithIndex(node *packages.GraphNode, ovIdx *overlay
 		add(p)
 	}
 	for _, p := range node.NativeFiles {
-		add(p)
-	}
-	for _, p := range node.AsmFiles {
 		add(p)
 	}
 	if node.Dir != "" {

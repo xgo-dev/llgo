@@ -441,6 +441,7 @@ func (d *Driver) runFrontendDAG(
 	effectiveTags []string,
 	effectiveOverlay map[string][]byte,
 	ovIndex *overlayIndex,
+	srcEnv *sourceDigestEnv,
 	diskCache *DiskCache,
 	diskWriter *asyncDiskWriter,
 	sched *Scheduler,
@@ -546,14 +547,11 @@ func (d *Driver) runFrontendDAG(
 				if err := runCtx.Err(); err != nil {
 					return err
 				}
-				srcDigest, srcBytes, err := d.computeNodeSourceDigestWithIndex(pkgNode, pkgPath, spec, goTC, effectiveTags, ovIndex)
+				srcDigest, srcBytes, err := d.computeNodeSourceDigestWithEnv(pkgNode, pkgPath, spec, goTC, effectiveTags, ovIndex, srcEnv)
 				if err != nil {
 					return fmt.Errorf("dag: digest package %s: %w", pkgPath, err)
 				}
-				srcDigest, err = mixBuildOptionsDigest(srcDigest, cfg)
-				if err != nil {
-					return fmt.Errorf("dag: digest build options %s: %w", pkgPath, err)
-				}
+				srcDigest = srcEnv.mixBuildOptions(srcDigest)
 
 				transDeps := transDepsByPkg[pkgPath]
 				depExportHashes := make([][32]byte, 0, len(transDeps))
