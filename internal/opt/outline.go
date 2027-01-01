@@ -238,7 +238,7 @@ func runOutlineWithConfig(work *goir.Package, facts *ipa.ProgramFacts, opts Opti
 		if liveSet != nil && !liveSet[fn.Sym()] {
 			continue
 		}
-		if opts.Target != nil && fn.NumValues() > outlineHugeOptNoneVals && inline.IsPGOHotFunc(opts.Target, fn.Sym()) {
+		if fn.NumValues() > outlineHugeOptNoneVals && inline.IsPGOHotFunc(opts.PGO, fn.Sym()) {
 			work.SetPGOHot(fn.Sym())
 		}
 		if fn.NumValues() < cfg.minFuncVals && fn.NumBlocks() < cfg.minFuncBlocks {

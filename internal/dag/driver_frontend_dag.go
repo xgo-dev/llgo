@@ -12,6 +12,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/internal/compiler"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -441,6 +442,8 @@ func (d *Driver) runFrontendDAG(
 	effectiveTags []string,
 	effectiveOverlay map[string][]byte,
 	ovIndex *overlayIndex,
+	srcEnv *sourceDigestEnv,
+	pgoProf *pgo.Profile,
 	diskCache *DiskCache,
 	diskWriter *asyncDiskWriter,
 	sched *Scheduler,
@@ -546,14 +549,11 @@ func (d *Driver) runFrontendDAG(
 				if err := runCtx.Err(); err != nil {
 					return err
 				}
-				srcDigest, srcBytes, err := d.computeNodeSourceDigestWithIndex(pkgNode, pkgPath, spec, goTC, effectiveTags, ovIndex)
+				srcDigest, srcBytes, err := d.computeNodeSourceDigestWithEnv(pkgNode, pkgPath, spec, goTC, effectiveTags, ovIndex, srcEnv)
 				if err != nil {
 					return fmt.Errorf("dag: digest package %s: %w", pkgPath, err)
 				}
-				srcDigest, err = mixBuildOptionsDigest(srcDigest, cfg)
-				if err != nil {
-					return fmt.Errorf("dag: digest build options %s: %w", pkgPath, err)
-				}
+				srcDigest = srcEnv.mixBuildOptions(srcDigest)
 
 				transDeps := transDepsByPkg[pkgPath]
 				depExportHashes := make([][32]byte, 0, len(transDeps))
@@ -566,7 +566,7 @@ func (d *Driver) runFrontendDAG(
 				}
 
 				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
-				l2Key := mixL2InlineCostKey(computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir), compiler.PGOInlineCostLimit(spec, pkgPath))
+				l2Key := mixL2InlineCostKey(computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir), compiler.PGOInlineCostLimit(pgoProf, pkgPath))
 
 				depLookup := newFrontDepExportLookup(transDeps, idxByPkg, l1Results)
 				goirPrio := max(srcBytes*8, 16<<10)
@@ -613,7 +613,7 @@ func (d *Driver) runFrontendDAG(
 						compileFn = d.compileFrontPkgAfterMiss
 					}
 					builtL1, builtL2, pkgDiags, tms, compiled, err := compileFn(
-						runCtx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIndex,
+						runCtx, cfg, spec, goTC, pgoProf, diskCache, diskWriter, effectiveOverlay, ovIndex,
 						pkgNode, pkgPath, srcDigest, l1Key, l2Key, srcBytes, depLookup, localPreParsed, frontSem, exportPrio, trace,
 					)
 					localPreParsed = nil
@@ -638,7 +638,7 @@ func (d *Driver) runFrontendDAG(
 					return gerr
 				}
 				call, shared := d.startDecoupledFrontPkg(
-					frontCtx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIndex,
+					frontCtx, cfg, spec, goTC, pgoProf, diskCache, diskWriter, effectiveOverlay, ovIndex,
 					pkgNode, pkgPath, srcDigest, l1Key, l2Key, srcBytes, depLookup, localPreParsed,
 					frontSem, exportPrio, goirPrio, trace,
 				)
@@ -647,7 +647,7 @@ func (d *Driver) runFrontendDAG(
 					res := c.res
 					if isShared && res.err != nil && frontCtx.Err() == nil {
 						bL1, bL2, pDiags, tms, comp, rerr := d.getOrCompileFrontPkg(
-							frontCtx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIndex,
+							frontCtx, cfg, spec, goTC, pgoProf, diskCache, diskWriter, effectiveOverlay, ovIndex,
 							pkgNode, pkgPath, srcDigest, l1Key, l2Key, srcBytes, depLookup, nil, frontSem, exportPrio, trace,
 						)
 						diagResults[pkgIdx] = pDiags

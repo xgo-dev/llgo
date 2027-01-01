@@ -56,7 +56,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		// suspending defer followed by another defer on unwind, desugar
 		// OpDeferPush/OpDeferRun into $deferState + LIFO drain before splitting.
 		if fn.HasFeature(goir.FeatHasDefer) {
-			if rpo := fn.DomTree().RPO(); len(rpo) > 0 {
+			if rpo := fn.DomTreeWithCache(opts.Cache).RPO(); len(rpo) > 0 {
 				preScan := scanFuncSuspendInfoWithLocal(work, fn, rpo, facts, localMaySusp)
 				if len(preScan.sites) == 0 && !needsUnwindSuspendDesugar(fn, preScan) {
 					continue

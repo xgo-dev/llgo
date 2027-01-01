@@ -59,7 +59,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	}
 
 	unboxDeferOnlyClosures(pkg, facts, opts.SpecFacts)
-	promoteReadOnlyClosureCaptures(pkg, facts)
+	promoteReadOnlyClosureCaptures(pkg, facts, opts.Cache)
 
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
@@ -72,7 +72,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 			fn = pkg.FuncAt(fi)
 		}
-		if sinkColdClosures(pkg, fn) {
+		if sinkColdClosures(pkg, fn, opts.Cache) {
 			fn = pkg.FuncAt(fi)
 		}
 		edits, splitPlans := analyzeFunc(pkg, fn, facts, opts, true)
@@ -118,7 +118,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		return nil, nil
 	}
 
-	dt := fn.DomTree()
+	dt := fn.DomTreeWithCache(opts.Cache)
 	rpo := goir.ConstReachableRPO(fn, dt.RPO())
 
 	var allocSites []ssa.ValueID
@@ -177,9 +177,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// Build loop membership table for loop-carried and cross-suspend escape detection.
+	// Build loop membership table only when fn contains natural loops.
 	loops := fn.Loops()
-	blockLoops := buildBlockLoops(fn.NumBlocks(), loops)
+	var blockLoops [][]*ssa.Loop
+	if len(loops) > 0 {
+		blockLoops = buildBlockLoops(fn.NumBlocks(), loops)
+	}
 
 	// Track per-source store destination roots (only needed for loop-carried escape)
 	// and per-root stored/loaded pointers so loading a pointer back out of a

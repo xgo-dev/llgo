@@ -220,6 +220,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			OptimizeSize: opts.OptimizeSize,
 			MinSize:      opts.MinSize,
 			SkipVerify:   true,
+			Cache:        opts.Cache,
 		}); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}

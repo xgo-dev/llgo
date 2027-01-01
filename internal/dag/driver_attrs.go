@@ -101,9 +101,6 @@ func (d *Driver) prepareProgramSummaries(
 
 	summaries, err := d.loadPreparedSummaries(ctx, cfg, prep, diskCache, sched.maxWorkers)
 	if err != nil {
-		if prep.pgoUnbind != nil {
-			prep.pgoUnbind()
-		}
 		return nil, nil, metrics, err
 	}
 	return prep, summaries, metrics, nil
@@ -122,9 +119,6 @@ func (d *Driver) InspectPackageAttrs(
 	if err != nil {
 		return nil, "", metrics, err
 	}
-	if prep.pgoUnbind != nil {
-		defer prep.pgoUnbind()
-	}
 	report := ipa.ExplainFuncAttrs(summaries, prep.planOpts)
 	metrics.StageDurations.Total = time.Since(totalStart)
 	return report, prep.entryPkgPath, metrics, nil
@@ -142,9 +136,6 @@ func (d *Driver) InspectProgramDiag(
 	prep, summaries, metrics, err := d.prepareProgramSummaries(ctx, cfg, patterns...)
 	if err != nil {
 		return nil, "", metrics, err
-	}
-	if prep.pgoUnbind != nil {
-		defer prep.pgoUnbind()
 	}
 	diag := ipa.ExplainProgram(summaries, prep.planOpts)
 	metrics.StageDurations.Total = time.Since(totalStart)

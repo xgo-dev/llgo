@@ -12,10 +12,11 @@ import (
 
 // InlineHookOptions configures target-dependent inline runtime hooks.
 type InlineHookOptions struct {
-	UseNativeTLS bool // Emit TLSInitialExec on external runtime.gTLS decl.
-	OptimizeSize bool // -Os/-Oz: outline non-loop write barriers while keeping loop WBs inlined.
-	MinSize      bool // -Oz: outline all write barriers.
-	SkipVerify   bool // Skip redundant cgu.Verify+ComputeHash when caller verifies immediately after.
+	UseNativeTLS bool       // Emit TLSInitialExec on external runtime.gTLS decl.
+	OptimizeSize bool       // -Os/-Oz: outline non-loop write barriers while keeping loop WBs inlined.
+	MinSize      bool       // -Oz: outline all write barriers.
+	SkipVerify   bool       // Skip redundant cgu.Verify+ComputeHash when caller verifies immediately after.
+	Cache        *ssa.Cache // Optional caller-owned scratch cache reused across functions.
 }
 
 // AttachRuntimeInlineHooks attaches alwaysinline LIR fast-path bodies onto a
@@ -58,6 +59,10 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 
 	wantHooks := make(map[string]bool)
 	wantLocalHooks := make(map[string]bool)
+	domCache := opts.Cache
+	if domCache == nil && opts.OptimizeSize {
+		domCache = new(ssa.Cache)
+	}
 	var wbCalls []*lir.Value
 	var localHookCalls []*lir.Value
 	for _, fn := range cgu.Funcs {
@@ -115,7 +120,7 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		if len(fnWBCalls) > 0 {
 			var loopBlks []bool
 			if opts.OptimizeSize {
-				loopBlks = computeLIRLoopBlocks(fn)
+				loopBlks = computeLIRLoopBlocks(fn, domCache)
 			}
 			for i, v := range fnWBCalls {
 				if loopBlks != nil && !loopBlks[fnWBBlks[i]] {
@@ -509,13 +514,16 @@ func skipInlineWBForFunc(fn *lir.Func) bool {
 		strings.Contains(sym, ".init$p") || strings.HasSuffix(sym, "$resumeUnwind")
 }
 
-func computeLIRLoopBlocks(fn *lir.Func) []bool {
+func computeLIRLoopBlocks(fn *lir.Func, cache *ssa.Cache) []bool {
 	n := fn.NumBlocks()
 	inLoop := make([]bool, n)
 	if n <= 1 {
 		return inLoop
 	}
-	dt := ssa.BuildDomTree(fn)
+	if cache != nil {
+		cache.Reset()
+	}
+	dt := ssa.BuildDomTreeWithCache(fn, cache)
 	for _, lp := range dt.Loops(fn) {
 		for _, b := range lp.Blocks {
 			inLoop[b] = true

@@ -250,32 +250,32 @@ type funcLowerer struct {
 	transientRetSlots     map[ssa.ValueID]bool
 
 	// Pre-allocated b0 slots keyed by GoIR ValueID
-	preAllocSlot      map[ssa.ValueID]ssa.ValueID
-	preSRetSlot       map[ssa.ValueID]ssa.ValueID
-	preBoxSlot        map[ssa.ValueID]ssa.ValueID
-	preWordSlot       map[ssa.ValueID]ssa.ValueID
-	preMapSlots       map[ssa.ValueID]mapOpSlots
-	preChanSlot       map[ssa.ValueID]ssa.ValueID
-	preCmpSlot        map[ssa.ValueID][2]ssa.ValueID
-	fusedMakeSlice    map[ssa.ValueID]bool
-	fusedAppendMake   map[ssa.ValueID]ssa.ValueID
-	nextGoWrap        int
-	itabCacheSeq      int
-	blockTLS          map[ssa.BlockID]ssa.ValueID
-	uintptrBaseOf     map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
-	slicePtrCache     map[ssa.ValueID]ssa.ValueID // slice LIR value -> canonical dominating data-ptr OpSelectN
-	goUseCounts       []int                       // Lazy per-value use counts for single-use FMA contraction
-	goNoInBounds      []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
-	coldBlocks        []bool                      // Reachable GoIR blocks terminating strictly in panic/trap/unreachable
-	inColdBlock       bool                        // True while lowering a block in coldBlocks
-	curGoBlk          ssa.BlockID
-	goLoopBlocks      []bool // Lazy natural-loop block set for size-aware WB guard outlining
-	goLoopBlocksReady bool
-	constGlobals      map[string]bool              // Package Const globals for static non-heap WB elision
-	freshSkipWB       map[ssa.ValueID]bool         // OpStore IDs skipping WB (static/coalesced fresh alloc)
-	freshPostOnlyWB   map[ssa.ValueID]bool         // OpStore IDs needing only post-store Dijkstra range WB
-	freshRangeFlush   map[ssa.ValueID]freshRangeWB // OpStore IDs emitting a coalesced trailing range WB
-	elidedNilCheck    map[ssa.ValueID]bool         // Dominator-proved non-nil checks/calls
+	preAllocSlot    map[ssa.ValueID]ssa.ValueID
+	preSRetSlot     map[ssa.ValueID]ssa.ValueID
+	preBoxSlot      map[ssa.ValueID]ssa.ValueID
+	preWordSlot     map[ssa.ValueID]ssa.ValueID
+	preMapSlots     map[ssa.ValueID]mapOpSlots
+	preChanSlot     map[ssa.ValueID]ssa.ValueID
+	preCmpSlot      map[ssa.ValueID][2]ssa.ValueID
+	fusedMakeSlice  map[ssa.ValueID]bool
+	fusedAppendMake map[ssa.ValueID]ssa.ValueID
+	nextGoWrap      int
+	itabCacheSeq    int
+	blockTLS        map[ssa.BlockID]ssa.ValueID
+	uintptrBaseOf   map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
+	slicePtrCache   map[ssa.ValueID]ssa.ValueID // slice LIR value -> canonical dominating data-ptr OpSelectN
+	goUseCounts     []int                       // Lazy per-value use counts for single-use FMA contraction
+	goNoInBounds    []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
+	coldBlocks      []bool                      // Reachable GoIR blocks terminating strictly in panic/trap/unreachable
+	inColdBlock     bool                        // True while lowering a block in coldBlocks
+	curGoBlk        ssa.BlockID
+	goLoopInfo      goir.LoopInfo // Strongly-held per-function read-only loop handle for WB guard outlining
+	goLoopInfoReady bool
+	constGlobals    map[string]bool              // Package Const globals for static non-heap WB elision
+	freshSkipWB     map[ssa.ValueID]bool         // OpStore IDs skipping WB (static/coalesced fresh alloc)
+	freshPostOnlyWB map[ssa.ValueID]bool         // OpStore IDs needing only post-store Dijkstra range WB
+	freshRangeFlush map[ssa.ValueID]freshRangeWB // OpStore IDs emitting a coalesced trailing range WB
+	elidedNilCheck  map[ssa.ValueID]bool         // Dominator-proved non-nil checks/calls
 
 	// Defer / EH state
 	hasDefer             bool
@@ -398,7 +398,7 @@ func (fl *funcLowerer) run() error {
 	b0 := fl.entryBlk[0]
 
 	// Compute RPO and cold panic/trap blocks once for entry-slot scanning and lowering.
-	rpo := fl.goFn.DomTree().RPO()
+	rpo := fl.goFn.DomTreeWithCache(fl.pl.opts.Cache).RPO()
 	fl.coldBlocks = goir.ColdPanicBlocks(fl.goFn, goir.ConstReachableBlocks(fl.goFn))
 
 	// 1. Emit ParamSRet at physical index 0 (if present), followed by GoIR OpParams.

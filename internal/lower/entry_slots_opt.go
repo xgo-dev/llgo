@@ -34,7 +34,7 @@ func (fl *funcLowerer) planSingleBodyAggSlotCoalesce(rpo []ssa.BlockID) map[ssa.
 	if dispBlk.NumPreds() != 1 || dispBlk.Pred(0) != 0 {
 		return nil
 	}
-	dt := fl.goFn.DomTree()
+	dt := fl.goFn.DomTreeWithCache(fl.pl.opts.Cache)
 
 	// Count non-memory data uses of every GoIR value so we only coalesce
 	// single-use bChildDone OpLoads (and their OpSelectN(0) data projection).

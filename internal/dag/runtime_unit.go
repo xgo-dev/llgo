@@ -576,10 +576,11 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	rtNode := *origRTNode
 	rtNode.GoFiles = goFiles
 
-	srcDigest, srcBytes, err := d.computeNodeSourceDigestWithIndex(&rtNode, "runtime", spec, prep.goTC, effectiveTags, prunedIndex)
+	srcDigest, srcBytes, err := d.computeNodeSourceDigestWithEnv(&rtNode, "runtime", spec, prep.goTC, effectiveTags, prunedIndex, prep.sourceDigestEnv)
 	if err != nil {
 		return fmt.Errorf("dag: digest pruned runtime: %w", err)
 	}
+	srcDigest = prep.sourceDigestEnv.mixBuildOptions(srcDigest)
 	transDeps := prep.transDepsByPkg["runtime"]
 	depExportHashes := make([][32]byte, 0, len(transDeps))
 	for _, depPkgPath := range transDeps {
@@ -587,7 +588,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 			depExportHashes = append(depExportHashes, depL1.exportHash)
 		}
 	}
-	prunedL2Key := computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, rtNode.PkgPath, rtNode.Dir)
+	prunedL2Key := mixL2InlineCostKey(computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, rtNode.PkgPath, rtNode.Dir), compiler.PGOInlineCostLimit(prep.pgoProfile, "runtime"))
 
 	useMemCache := d.usesDriverMemCache(cfg, diskCache)
 	var prunedL2 *l2Entry
@@ -612,7 +613,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		}
 		lane := trace.acquireLane()
 		_, builtL2, _, _, cerr := d.compileStage12Package(
-			ctx, cfg, spec, prep.goTC, diskCache, prep.diskWriter, prunedOverlay, prunedIndex,
+			ctx, cfg, spec, prep.goTC, prep.pgoProfile, diskCache, prep.diskWriter, prunedOverlay, prunedIndex,
 			&rtNode, "runtime", srcDigest, prunedL2Key, srcBytes, prep.depExportLookupFor("runtime"), nil, trace, lane,
 		)
 		trace.releaseLane(lane)

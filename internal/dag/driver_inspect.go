@@ -69,9 +69,6 @@ func (d *Driver) InspectSelectedPackages(
 	if prepared.factsEncoding != nil {
 		defer prepared.factsEncoding.Close()
 	}
-	if prepared.pgoUnbind != nil {
-		defer prepared.pgoUnbind()
-	}
 	cfg.OptLevel = prepared.optLevel
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, true); err != nil {
 		return nil, metrics, err
