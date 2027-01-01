@@ -2,21 +2,6 @@
 # specific windows-msvc/ARCH and windows-mingw/ARCH forms.
 host_skips:
 timeouts:
-  - platform: darwin/amd64
-    directive: run
-    case: recover.go
-    timeout: 10m
-    reason: the complete panic/recover compiler stress exceeded the 3m build budget on paired Intel macOS
-  - platform: wasip1/wasm
-    directive: run
-    case: cmplxdivide.go
-    timeout: 10m
-    reason: the complete complex division table passed in 249s with time spent in LLVM WebAssembly register stackification
-  - platform: darwin/amd64
-    directive: run
-    case: abi/uglyfib.go
-    timeout: 90s
-    reason: the full recursive ABI stress passed in 35-46s but exceeded 60s on a hosted Intel runner where adjacent cases also took twice as long
   - platform: js/wasm
     directive: run
     case: winbatch.go
@@ -27,11 +12,6 @@ timeouts:
     case: fixedbugs/issue78081.go
     timeout: 6m
     reason: the 1.6 million-iteration stack and GC stress loop took 147s on a passing GoJS run and exceeded 180s on another runner
-  - platform: wasip1/wasm
-    directive: run
-    case: fixedbugs/issue78081.go
-    timeout: 6m
-    reason: the full 1.6 million-iteration stack and GC stress exceeded 60s on the paired WASI runner and took 125s with the qualified Wasmer
   - platform: js/wasm
     directive: run
     case: fixedbugs/issue79186.go
@@ -42,89 +22,6 @@ timeouts:
     case: fixedbugs/issue5162.go
     timeout: 7m
     reason: building the 768 generated array-comparison functions exhausted the 5m budget while Go 1.26 and Go 1.27 shards shared a loaded GoJS runner
-  - platform: darwin/arm64
-    directive: run
-    case: fixedbugs/issue79186.go
-    timeout: 90s
-    reason: the 51.2 million-operation RWMutex stress loop needs load-dependent runtime slack
-  - platform: linux/amd64
-    directive: run
-    case: fixedbugs/issue79186.go
-    timeout: 90s
-    reason: the 51.2 million-operation RWMutex stress loop needs load-dependent runtime slack
-  - platform: windows/amd64
-    directive: run
-    case: fixedbugs/issue79186.go
-    timeout: 90s
-    reason: the 51.2 million-operation RWMutex stress loop needs load-dependent runtime slack
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue79186.go
-    timeout: 90s
-    reason: the 51.2 million-operation RWMutex stress loop needs load-dependent runtime slack
-  - platform: windows/386
-    directive: run
-    case: fixedbugs/issue79186.go
-    timeout: 90s
-    reason: the 51.2 million-operation RWMutex stress loop needs load-dependent runtime slack
-  - version: go1.26
-    platform: darwin/arm64
-    directive: run
-    case: fixedbugs/issue19658.go
-    timeout: 2m
-    reason: the test launches 19 nested go run commands and needs load-dependent runtime slack
-  - version: go1.26
-    platform: linux/amd64
-    directive: run
-    case: abi/uglyfib.go
-    timeout: 1m
-    reason: uglyfib runs close to the default timeout on loaded linux/amd64 runners
-  - platform: windows/386
-    directive: run
-    case: abi/uglyfib.go
-    timeout: 90s
-    reason: uglyfib can exceed the default timeout on loaded Windows 386 runners
-  - platform: windows/386
-    directive: runoutput
-    case: index0.go
-    timeout: 120s
-    reason: the generated index stress program passed in 93-95s on a hosted Windows 386 runner, exceeding the previous 90s budget
-  - version: go1.26
-    platform: windows/386
-    directive: run
-    case: fixedbugs/issue16037_run.go
-    timeout: 3m
-    reason: the test builds generated source with 5000 fields and getter methods at runtime; its LLGo artifact exceeded the default one-minute run limit on loaded Windows MSVC and MinGW 386 runners
-  - platform: windows/amd64
-    directive: run
-    case: fixedbugs/issue25897a.go
-    timeout: 90s
-    reason: the single-P continuous-GC loop needs load-dependent runtime slack on Windows amd64
-  - platform: windows/386
-    directive: run
-    case: fixedbugs/issue25897a.go
-    timeout: 90s
-    reason: the single-P continuous-GC loop needs load-dependent runtime slack on Windows 386
-  - platform: windows/arm64
-    directive: run
-    case: fixedbugs/issue25897a.go
-    timeout: 90s
-    reason: the single-P continuous-GC loop needs load-dependent runtime slack on Windows ARM64
-  - platform: windows/386
-    directive: run
-    case: fixedbugs/issue30041.go
-    timeout: 90s
-    reason: the continuous-GC and reflect.MakeFunc stress loop needs load-dependent runtime slack on Windows 386
-  - platform: windows/386
-    directive: run
-    case: fixedbugs/issue39541.go
-    timeout: 2m
-    reason: the one-million reflect.MakeFunc loop passes isolated replays but exceeded 90s beside the paired Go-version compiler on Windows MSVC 386; retain a bounded run with all output and exit checks
-  - platform: windows/amd64
-    directive: run
-    case: fixedbugs/issue39541.go
-    timeout: 2m
-    reason: the one-million reflect.MakeFunc concurrent call loop exceeded the default minute on a paired Windows MSVC/amd64 runner; retain a bounded run with all output and exit checks
   - platform: darwin/amd64
     directive: runoutput
     case: rangegen.go
@@ -149,7 +46,7 @@ timeouts:
     directive: runoutput
     case: rangegen.go
     timeout: 10m
-    reason: rangegen generates a 6.4 MB compiler torture test; allow bounded build time while its 3 GiB heap target stays under the 4 GiB host guard
+    reason: rangegen generates a 6.4 MB compiler torture test; bound the Go heap to 1 GiB and cap parallel codegen workers to stay under the 4 GiB host guard on high-core runners
   - platform: linux/arm64
     directive: runoutput
     case: rangegen.go
@@ -165,12 +62,6 @@ timeouts:
     case: rangegen.go
     timeout: 10m
     reason: the generated build still reached the 4 GiB guard with a 2 GiB Go heap target on Windows MSVC/ARM64; allow bounded build time with a case-local 1 GiB target while retaining the host resource guard
-  - version: go1.26
-    platform: linux/amd64
-    directive: run
-    case: nosplit.go
-    timeout: 2m
-    reason: nosplit run runs past the default timeout on linux/amd64
 flakes:
 xfails:
   - directive: errorcheck

@@ -359,7 +359,7 @@ func gcWorkerRunDedicatedMark(mp *mState, curP *pState, done *uint32) bool {
 		maxObjs = gcDedicatedMaxObjs
 		deadline = osNanotime() + gcDedicatedSliceNs
 	}
-	scanned, wantTerm, hitSTW := gcConcScanSlice(mp, curP, 0, maxObjs, deadline, false, done)
+	scanned, wantTerm, hitSTW := gcConcScanSlice(mp, curP, 0, dsimConcScanBudget(maxObjs), deadline, false, done)
 	if scanned > 0 {
 		rtAtomicXadd64(&gcConcBgMarkBytes, int64(scanned))
 	}
@@ -367,6 +367,9 @@ func gcWorkerRunDedicatedMark(mp *mState, curP *pState, done *uint32) bool {
 	if hitSTW {
 		gcSTWCheck()
 		return true
+	}
+	if rtDSimOn {
+		dsimAfterConcMarkSlice(mp, scanned, wantTerm)
 	}
 	if wantTerm || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
 		gcConcTryMarkTerm(mp)
@@ -404,13 +407,16 @@ func gcWorkerRunIdleMark(mp *mState, curP *pState, done *uint32) bool {
 		}
 		return false
 	}
-	scanned, wantTerm, hitSTW := gcConcScanSlice(mp, curP, 0, 0, 0, true, done)
+	scanned, wantTerm, hitSTW := gcConcScanSlice(mp, curP, 0, dsimConcScanBudget(0), 0, true, done)
 	if scanned > 0 {
 		rtAtomicXadd64(&gcConcBgMarkBytes, int64(scanned))
 	}
 	if hitSTW {
 		gcSTWCheck()
 		return true
+	}
+	if rtDSimOn {
+		dsimAfterConcMarkSlice(mp, scanned, wantTerm)
 	}
 	if wantTerm || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
 		gcConcTryMarkTerm(mp)
@@ -593,6 +599,9 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	prevPanic := self.activePanic
 	self.activePanic = ehActivePanicPtr()
 	gcStopTheWorld(self)
+	if rtDSimOn {
+		dsimOnSTW(dsimSTW2, true)
+	}
 
 	// World completely stopped: disable concurrent write-barrier buffering and
 	// merge newly mapped OS spans before root rescan and sweep.
@@ -660,6 +669,9 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	rtAtomicXadd32(&gcScavengeInFlight, 1)
 	rtAtomicXadd32(&gcConcCycleSeq, 1)
 	rtAtomicStoreSeq32(&gcConcState, gcConcIdle)
+	if rtDSimOn {
+		dsimOnSTW(dsimSTW2, false)
+	}
 
 	gcStartTheWorld(self)
 	self.activePanic = prevPanic

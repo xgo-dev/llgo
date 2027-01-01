@@ -19,6 +19,7 @@ type shardPlanLease struct {
 	pl        *pkgCodegenPlan
 	plan      *lir.ShardPlan
 	remaining int
+	onRelease func()
 }
 
 func (l *shardPlanLease) materializeAndRelease(shardIdx int) (*lir.CGU, string, error) {
@@ -38,6 +39,7 @@ func (l *shardPlanLease) releaseOne() {
 	if l == nil {
 		return
 	}
+	var cb func()
 	l.mu.Lock()
 	if l.remaining > 0 {
 		l.remaining--
@@ -46,9 +48,14 @@ func (l *shardPlanLease) releaseOne() {
 			if l.pl != nil {
 				l.pl.goShardPlan = nil
 			}
+			cb = l.onRelease
+			l.onRelease = nil
 		}
 	}
 	l.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 // planPackageShards builds a read-only lir.ShardPlan for cgu, computes every
@@ -116,7 +123,7 @@ func (d *Driver) planPackageShards(
 
 // compileAndCachePlannedShard acquires codegenSem, materializes shardIdx from
 // lease (releasing the underlying ShardPlan as soon as the final missed shard
-// materializes), compiles it with d.backend, records tracing/timing metrics,
+// materializes), emits it through the compiler, records tracing/timing metrics,
 // and stores the artifact under storeKey (optionally aliasing aliasKey on
 // single-shard packages). Shared by single-shard and multi-shard codegen tasks
 // so both paths stay consistent.
@@ -160,7 +167,7 @@ func (d *Driver) compileAndCachePlannedShard(
 		shardID = shardCGU.ID
 	}
 	llvmStart := time.Now()
-	out, cerr := d.backend.CompileCGU(shardCGU, backendOpts)
+	out, cerr := d.emitCGU(tCtx, shardCGU, backendOpts)
 	shardCGU = nil
 	if cerr != nil {
 		if singleShard {
@@ -225,8 +232,19 @@ func (d *Driver) appendLazyShardCodegenTasks(
 	addTask func(weight int64, fn func(context.Context) error),
 ) {
 	d.appendLazyShardCodegenTasksWithPrio(
-		pl, diskCache, codegenSem, backendOpts, tState, false, 0, nil, counters, trace, addTask,
+		pl, diskCache, codegenSem, backendOpts, tState, false, 0, nil, nil, counters, trace,
+		func(schedWeight, _ int64, fn func(context.Context) error) {
+			addTask(schedWeight, fn)
+		},
 	)
+}
+
+func shardSchedulingWeight(plan *lir.ShardPlan, si int, linearWeight int64) int64 {
+	w := max(plan.ScheduleWeight(si), linearWeight)
+	if plan.Entry(si).Kind == lir.ShardSolo && w < criticalShardFloor {
+		w = criticalShardFloor
+	}
+	return w
 }
 
 func (d *Driver) appendLazyShardCodegenTasksWithPrio(
@@ -238,12 +256,16 @@ func (d *Driver) appendLazyShardCodegenTasksWithPrio(
 	isShared bool,
 	pkgAffinity int,
 	onSpan func(traceSpanRef),
+	onPlanRelease func(),
 	counters *codegenCounters,
 	trace *traceRecorder,
-	addTask func(weight int64, fn func(context.Context) error),
+	addTask func(schedWeight, linearWeight int64, fn func(context.Context) error),
 ) {
 	plan := pl.goShardPlan
 	if plan == nil {
+		if onPlanRelease != nil {
+			onPlanRelease()
+		}
 		return
 	}
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
@@ -251,14 +273,18 @@ func (d *Driver) appendLazyShardCodegenTasksWithPrio(
 	if plan.NumShards() == 1 {
 		if len(pl.goShardHits) > 0 && pl.goShardHits[0] {
 			pl.goShardPlan = nil
+			if onPlanRelease != nil {
+				onPlanRelease()
+			}
 			return
 		}
 		preKey := pl.preObjKey
 		cguKey := pl.goShardKeys[0]
-		taskWeight := max(int64(plan.Weight(0)), 1)
-		prioWeight := codegenCPUPriority(isShared, pkgAffinity, taskWeight)
-		lease := &shardPlanLease{pl: pl, plan: plan, remaining: 1}
-		addTask(taskWeight, func(tCtx context.Context) error {
+		linearWeight := max(int64(plan.Weight(0)), 1)
+		schedWeight := shardSchedulingWeight(plan, 0, linearWeight)
+		prioWeight := codegenCPUPriority(isShared, pkgAffinity, schedWeight)
+		lease := &shardPlanLease{pl: pl, plan: plan, remaining: 1, onRelease: onPlanRelease}
+		addTask(schedWeight, linearWeight, func(tCtx context.Context) error {
 			if err := tCtx.Err(); err != nil {
 				lease.releaseOne()
 				return err
@@ -282,7 +308,7 @@ func (d *Driver) appendLazyShardCodegenTasksWithPrio(
 				}
 				leasedToCompile = true
 				return d.compileAndCachePlannedShard(
-					tCtx, lease, 0, pPath, true, preKey, &cguKey, taskWeight, prioWeight,
+					tCtx, lease, 0, pPath, true, preKey, &cguKey, linearWeight, prioWeight,
 					diskCache, codegenSem, backendOpts, tState, onSpan, counters, trace,
 				)
 			})
@@ -303,18 +329,22 @@ func (d *Driver) appendLazyShardCodegenTasksWithPrio(
 	}
 	if missed == 0 {
 		pl.goShardPlan = nil
+		if onPlanRelease != nil {
+			onPlanRelease()
+		}
 		return
 	}
-	lease := &shardPlanLease{pl: pl, plan: plan, remaining: missed}
+	lease := &shardPlanLease{pl: pl, plan: plan, remaining: missed, onRelease: onPlanRelease}
 	for si := range plan.NumShards() {
 		if si < len(pl.goShardHits) && pl.goShardHits[si] {
 			continue // Already satisfied from L3 cache without materialization.
 		}
 		shardIdx := si
 		shardKey := pl.goShardKeys[si]
-		taskWeight := max(int64(plan.Weight(si)), 1)
-		prioWeight := codegenCPUPriority(isShared, pkgAffinity, taskWeight)
-		addTask(taskWeight, func(tCtx context.Context) error {
+		linearWeight := max(int64(plan.Weight(si)), 1)
+		schedWeight := shardSchedulingWeight(plan, si, linearWeight)
+		prioWeight := codegenCPUPriority(isShared, pkgAffinity, schedWeight)
+		addTask(schedWeight, linearWeight, func(tCtx context.Context) error {
 			if err := tCtx.Err(); err != nil {
 				lease.releaseOne()
 				return err
@@ -332,7 +362,7 @@ func (d *Driver) appendLazyShardCodegenTasksWithPrio(
 				}
 				leasedToCompile = true
 				return d.compileAndCachePlannedShard(
-					tCtx, lease, shardIdx, pPath, false, shardKey, nil, taskWeight, prioWeight,
+					tCtx, lease, shardIdx, pPath, false, shardKey, nil, linearWeight, prioWeight,
 					diskCache, codegenSem, backendOpts, tState, onSpan, counters, trace,
 				)
 			})

@@ -79,7 +79,7 @@ func isAsyncSignalSafeNoTLSEntry(sym string) bool {
 //     to all CCGo callees.
 //  4. Unreferenced available_externally TLS/closureCtx hooks and unused
 //     ExternDecl runtime.gTLS globals are pruned from non-runtime CGUs.
-func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec) {
+func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec, omitTLS map[string]bool) {
 	if cgu == nil || !TargetSupportsSwiftSelfTLS(spec) {
 		return
 	}
@@ -109,7 +109,7 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec) {
 		if len(fn.Spec.Sig.Results) > 0 {
 			origResults[fn.Spec.Sym] = slices.Clone(fn.Spec.Sig.Results)
 		}
-		if fn.Spec.Sig.CallConv == lir.CCGo && !isSwiftSelfReloadEntrySym(fn.Spec.Sym) {
+		if fn.Spec.Sig.CallConv == lir.CCGo && !isSwiftSelfReloadEntrySym(fn.Spec.Sym) && !omitTLS[fn.Spec.Sym] {
 			funcReceivesTLS[fn.Spec.Sym] = true
 		}
 	}

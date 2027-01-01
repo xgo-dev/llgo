@@ -168,6 +168,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 		applyDeferRecoverCallAttrs(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, pl.mayRecover)
 		applyFuncNoUnwindAttr(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts)
+		applyNoInlineTailCallAttr(pkg, cgu.Funcs[job.fnIdx], job.fn)
 		return nil
 	}
 	shadowJobs := make([]shadowJob, 0, pkg.NumFuncs())
@@ -279,9 +280,14 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	if err := verifyNoWriteBarrierContracts(pkg, cgu); err != nil {
 		return nil, err
 	}
+	if pkg.PkgPath() == "runtime" && opts.GCCaps.NeedsShadowRoots {
+		if err := VerifyPreHandoffSafepoints(cgu); err != nil {
+			return nil, err
+		}
+	}
 
 	// Pin &runtime.gTLS in swiftself register on 64-bit native-TLS targets.
-	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target)
+	applySwiftSelfTLS(cgu, pkg.WordSize(), opts.Target, collectTLSFreeLocalFuncs(pkg, facts, opts, cgu))
 
 	// Route cold runtime helpers through preserve_mostcc thunks in optimized builds.
 	if opts.InlineRuntimeHooks && !opts.DisableOpt {
@@ -318,26 +324,6 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	return cgu, nil
 }
 
-func runtimeDeclAttrs(sym string, spec *target.Spec) (lir.FuncAttr, bool) {
-	a := rtcontract.Lookup(sym)
-	if a.Has(rtcontract.AttrNoReturn) {
-		if targetHasNoReturnTrap(spec) {
-			return lir.AttrCold | lir.AttrNoReturn, true
-		}
-		return lir.AttrCold, true
-	}
-	if a.Has(rtcontract.AttrCold) && a.Has(rtcontract.AttrNoPanic) {
-		return lir.AttrCold | lir.AttrNoUnwind, true
-	}
-	if a.Has(rtcontract.AttrCold) {
-		return lir.AttrCold, true
-	}
-	if a.Has(rtcontract.AttrReadOnly) {
-		return lir.AttrReadOnly | lir.AttrNoUnwind, true
-	}
-	return 0, false
-}
-
 func attachRuntimeDeclAttrs(cgu *lir.CGU, pl *pkgLowerer) {
 	type declCall struct {
 		ret    lir.TypeID
@@ -349,6 +335,10 @@ func attachRuntimeDeclAttrs(cgu *lir.CGU, pl *pkgLowerer) {
 	mismatched := make(map[string]bool)
 	var order []string
 	for _, fn := range cgu.Funcs {
+		if len(fn.Spec.Sig.Results) == 1 && cgu.Type(fn.Spec.Sig.Results[0]).Kind() == lir.PhysPtr &&
+			rtcontract.Lookup(fn.Spec.Sym).Has(rtcontract.AttrRetNonNull) {
+			fn.Spec.Attr |= lir.AttrRetNonNull
+		}
 		if fn.NumBlocks() == 0 {
 			continue
 		}
@@ -727,7 +717,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 		Vis:     vis,
 		Attr:    lir.AttrPreserveFPNonLeaf,
 	}
-	applyGoFuncPolicyAttrs(&spec, pl.pkg.PkgPath(), fn)
+	applyGoFuncPolicyAttrs(&spec, fn)
 	applyEmbeddedFuncSpec(&spec, fn, pl.opts.Target)
 	cand := pl.cgu.NewDetachedFunc(spec)
 	if !targetlower.TryLowerStdIntrinsicBody(pl.opts.Target, cand, fn.Sym(), pl.tl.f64T) {

@@ -153,6 +153,11 @@ func osAllocChunkSize() uintptr { return 1 << 20 }
 
 //go:nosplit
 func osNanotime() int64 {
+	if rtDSimOn {
+		if ns, ok := dsimNanotime(); ok {
+			return ns
+		}
+	}
 	var ts linuxTimespec
 	if !vdsoClockGettime(linuxClockMonotonic, (*linuxTimespec)(linuxNoEscape(unsafe.Pointer(&ts)))) {
 		rawSyscall5(sysNrClockGettime, linuxClockMonotonic, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
@@ -175,6 +180,11 @@ func osSignalNanotime() int64 {
 
 //go:nosplit
 func osWalltimeNs() int64 {
+	if rtDSimOn {
+		if ns, ok := dsimWalltimeNs(); ok {
+			return ns
+		}
+	}
 	var ts linuxTimespec
 	if !vdsoClockGettime(linuxClockRealtime, (*linuxTimespec)(linuxNoEscape(unsafe.Pointer(&ts)))) {
 		rawSyscall5(sysNrClockGettime, linuxClockRealtime, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
@@ -183,6 +193,11 @@ func osWalltimeNs() int64 {
 }
 
 func osGetRandom(dst *byte, n uintptr) {
+	if rtDSimOn {
+		if dsimGetRandom(dst, n) {
+			return
+		}
+	}
 	var off uintptr
 	for off < n {
 		r := rawSyscall5(sysNrGetrandom, uintptr(unsafe.Add(unsafe.Pointer(dst), off)), n-off, 0, 0, 0)
@@ -200,6 +215,11 @@ func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
 	}
+	if rtDSimOn {
+		if dsimSleepNs(ns) {
+			return
+		}
+	}
 	var req, rem linuxTimespec
 	req.sec = int(ns / 1_000_000_000)
 	req.nsec = int(ns % 1_000_000_000)
@@ -214,12 +234,22 @@ func osSleepNs(ns int64) {
 
 //go:nosplit
 func osYield() {
+	if rtDSimOn {
+		if dsimYield() {
+			return
+		}
+	}
 	rawSyscall5(sysNrSchedYield, 0, 0, 0, 0, 0)
 }
 
 //go:nosplit
 //go:norace
 func osExit(code int32) {
+	if rtDSimOn {
+		if code != 0 && dsimActive() {
+			dsimFail("runtime exited with non-zero status", uint64(uint32(code)), 0)
+		}
+	}
 	rawSyscall5(sysNrExitGroup, uintptr(code), 0, 0, 0, 0)
 }
 
@@ -262,6 +292,11 @@ func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 	if addr == nil || timeoutNs == 0 {
 		return
 	}
+	if rtDSimOn {
+		if dsimFutexWait(addr, val, timeoutNs) {
+			return
+		}
+	}
 	if timeoutNs > 0 {
 		var ts linuxTimespec
 		ts.sec = int(timeoutNs / 1_000_000_000)
@@ -276,6 +311,11 @@ func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 func osFutexWake(addr *uint32, count int32) {
 	if addr == nil || count <= 0 {
 		return
+	}
+	if rtDSimOn {
+		if dsimFutexWake(addr, count) {
+			return
+		}
 	}
 	rawSyscall5(sysNrFutex, uintptr(unsafe.Pointer(addr)), linuxFutexWakePrivate, uintptr(count), 0, 0)
 }

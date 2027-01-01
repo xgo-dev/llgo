@@ -16,6 +16,26 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: Exclude build paths from Windows Defender
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Continue"
+        try {
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            $env:RUNNER_TOOL_CACHE,
+            $env:LOCALAPPDATA
+          ) | Where-Object { $_ -and $_.Trim() -ne "" }
+          foreach ($p in $paths) {
+            Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue
+          }
+          Write-Host "Configured Windows Defender exclusions for $($paths.Count) build paths."
+        } catch {
+          Write-Host "Skipping Windows Defender exclusions: $($_.Exception.Message)"
+        }
+
     - name: Configure Go environment
       shell: bash
       run: |

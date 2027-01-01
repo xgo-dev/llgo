@@ -275,6 +275,9 @@ func validateTestOptions(opts build.TestOptions) error {
 	if opts.Count < 0 {
 		return fmt.Errorf("dag: invalid test -count %d (must be >= 0)", opts.Count)
 	}
+	if err := validateTestCPUOption(opts.CPU); err != nil {
+		return err
+	}
 	if opts.Parallel < 0 {
 		return fmt.Errorf("dag: invalid test -parallel %d (must be >= 0)", opts.Parallel)
 	}

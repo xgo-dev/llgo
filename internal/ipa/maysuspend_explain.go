@@ -88,7 +88,7 @@ func (t *maySuspendTrace) recordSigEdge(sig, reason, nextNode string) {
 // interface slot, or indirect-call signature was classified MaySuspend=true.
 func ExplainMaySuspend(summaries []*goir.RawSummary, opts PlanOptions) *MaySuspendReport {
 	tr := newMaySuspendTrace()
-	pf := runAnalyzeWithTrace(summaries, opts, tr)
+	pf := runAnalyzeState(summaries, opts, tr, nil, nil).pf
 	return &MaySuspendReport{
 		Facts:      pf,
 		funcReason: tr.funcReason,

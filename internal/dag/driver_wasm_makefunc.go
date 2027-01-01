@@ -1,6 +1,7 @@
 package dag
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -8,8 +9,8 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
 )
 
 func tryLoadCachedPkgObjs(
@@ -54,7 +55,7 @@ func recordWasmSigsIfNeeded(prep *preparedBuild, dc *DiskCache, cgu *lir.CGU, pl
 	if prep == nil || prep.spec == nil || !prep.spec.IsWasm() {
 		return
 	}
-	pl.wasmCallSigs = lower.CollectWasmCallSigs(cgu, prep.spec)
+	pl.wasmCallSigs = compiler.CollectWasmCallSigs(cgu, prep.spec)
 	saveCachedWasmCallSigs(dc, pl.preObjKey, pl.wasmCallSigs)
 }
 
@@ -92,6 +93,7 @@ func saveCachedWasmCallSigs(dc *DiskCache, preObjKey [32]byte, sigs []string) {
 }
 
 func (d *Driver) maybeAppendWasmMakeFuncObj(
+	ctx context.Context,
 	prep *preparedBuild,
 	plans []pkgCodegenPlan,
 	pkgRefs map[string][]ArtifactRef,
@@ -118,7 +120,7 @@ func (d *Driver) maybeAppendWasmMakeFuncObj(
 	}
 	slices.Sort(allSigs)
 
-	cgu, err := lower.BuildWasmMakeFuncCGU(prep.spec, allSigs)
+	cgu, err := compiler.BuildWasmMakeFuncCGU(prep.spec, allSigs)
 	if err != nil {
 		return fmt.Errorf("dag: build wasm makefunc CGU: %w", err)
 	}
@@ -130,7 +132,7 @@ func (d *Driver) maybeAppendWasmMakeFuncObj(
 		}
 	}
 	if ref.Path == "" {
-		out, cerr := d.backend.CompileCGU(cgu, backendOpts)
+		out, cerr := d.emitCGU(ctx, cgu, backendOpts)
 		if cerr != nil {
 			return fmt.Errorf("dag: compile wasm makefunc CGU: %w", cerr)
 		}

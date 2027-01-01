@@ -472,3 +472,63 @@ func verifyFrameLayout(fn goir.Func, plan *funcPlan) error {
 	}
 	return nil
 }
+
+// verifyLoweredCoroFrameStores is a fail-closed post-lowering check verifying
+// that no OpStore to a coroutine frame field (header, pointer slot, scalar
+// slot, or sunk dstack anchor) can receive OpUndef directly or through
+// OpPhi/OpConvert/OpSelectN/OpMakeTuple plumbing.
+func verifyLoweredCoroFrameStores(fn goir.Func, framePtrTID goir.TypeID) error {
+	if !fn.Valid() || !fn.IsDefined() || framePtrTID == 0 {
+		return nil
+	}
+	numVals := fn.NumValues()
+	// tri-state memo: 0 = unvisited, 1 = visiting/clean, 2 = clean verified
+	clean := make([]uint8, numVals+1)
+	var findUndef func(vid ssa.ValueID) ssa.ValueID
+	findUndef = func(vid ssa.ValueID) ssa.ValueID {
+		if vid == ssa.NoValue || int(vid) >= len(clean) {
+			return ssa.NoValue
+		}
+		if clean[vid] != 0 {
+			return ssa.NoValue
+		}
+		clean[vid] = 1
+		v := fn.Value(vid)
+		switch v.Op() {
+		case goir.OpUndef:
+			return vid
+		case goir.OpPhi, goir.OpConvert, goir.OpSelectN, goir.OpMakeTuple:
+			for i := range v.NumArgs() {
+				if u := findUndef(v.ArgID(i)); u != ssa.NoValue {
+					return u
+				}
+			}
+		}
+		clean[vid] = 2
+		return ssa.NoValue
+	}
+
+	for bi := range fn.NumBlocks() {
+		b := fn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			vid := b.ValueID(vi)
+			v := fn.Value(vid)
+			if v.Op() != goir.OpStore || v.NumArgs() < 2 {
+				continue
+			}
+			dst := fn.Value(v.ArgID(0))
+			if dst.Op() != goir.OpFieldAddr || dst.NumArgs() < 1 {
+				continue
+			}
+			base := fn.Value(dst.ArgID(0))
+			if base.TypeID() != framePtrTID {
+				continue
+			}
+			if u := findUndef(v.ArgID(1)); u != ssa.NoValue {
+				return fmt.Errorf("coro verify %s: OpUndef (%s) reaches coroutine frame store %s (field %d)",
+					fn.Sym(), u, vid, dst.AuxInt())
+			}
+		}
+	}
+	return nil
+}

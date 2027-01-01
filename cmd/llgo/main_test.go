@@ -189,7 +189,7 @@ func TestCLIBuildRunIRAndTrace(t *testing.T) {
 	}
 
 	modDir := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedCmdCache(t)
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/clitest\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatalf("write go.mod: %v", err)
 	}
@@ -408,17 +408,10 @@ func TestE2E_CmdLLGO_And_ExecDriver(t *testing.T) {
 		}
 	}
 
-	llgoBin := filepath.Join(t.TempDir(), "llgo")
-	if runtime.GOOS == "windows" {
-		llgoBin += ".exe"
-	}
-	buildCLI := exec.Command("go", "build", "-o", llgoBin, ".")
-	if out, err := buildCLI.CombinedOutput(); err != nil {
-		t.Fatalf("go build cmd/llgo failed: %v\n%s", err, out)
-	}
+	llgoBin := sharedLLGOBinary(t)
 
 	modDir := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedCmdCache(t)
 	writeFile := func(rel, body string) {
 		t.Helper()
 		full := filepath.Join(modDir, rel)

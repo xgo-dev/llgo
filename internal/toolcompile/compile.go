@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/diskcache"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -26,9 +27,12 @@ import (
 // and export-data compilation mode.
 type Options struct {
 	Dir             string
+	TrimPath        string
 	Files           []string
 	PkgPath         string
 	OutputPath      string
+	Emit            string            // Empty uses the Go-compatible diagnostic path.
+	Compiler        compiler.Compiler // Used only with Emit. The caller owns Close.
 	IncludeDirs     []string
 	LocalImportDir  string
 	ImportCfg       string
@@ -68,11 +72,14 @@ type Result struct {
 // Compile runs LLGo's Go parser, directive checker, typechecker (with full
 // multi-file package and import resolution via -I, -importcfg, workspace go.mod,
 // and cached GOROOT L1 export data), and emits L1 ExportData when -o is set.
+// With Emit, the caller provides explicit files and dependency packagefiles.
+// "export" writes L1 data and "package" writes a frozen Stage 2 snapshot.
 func Compile(ctx context.Context, opts Options) (*Result, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if len(opts.Files) == 0 {
 		return nil, errors.New("compile: no source files specified")
@@ -115,6 +122,18 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("compile: resolve Go toolchain: %w", err)
 	}
 
+	explicitLang := strings.TrimSpace(opts.Lang)
+	effGoVersion := explicitLang
+	if effGoVersion == "" && goTC.Minor > 0 {
+		effGoVersion = fmt.Sprintf("go1.%d", goTC.Minor)
+	}
+
+	fieldtrack := hasGoExperiment(envGet("GOEXPERIMENT"), "fieldtrack")
+	if opts.Emit != "" {
+		opts.Dir = wd
+		return emitToolPackage(ctx, opts, spec, effGoVersion, fieldtrack)
+	}
+
 	explicitCacheDir := strings.TrimSpace(opts.CacheDir) != "" || strings.TrimSpace(envGet("LLGO_CACHE")) != ""
 	cacheDir := strings.TrimSpace(opts.CacheDir)
 	if cacheDir == "" {
@@ -127,7 +146,6 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	scope := compileScope(opts.PkgPath, opts.Std, opts.CompilingRT)
-	fieldtrack := hasGoExperiment(envGet("GOEXPERIMENT"), "fieldtrack")
 	fset := token.NewFileSet()
 	parseMode := goparser.ParseComments
 	if opts.UnlimitedErrs {
@@ -208,12 +226,6 @@ func Compile(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	info := newTypesInfo(len(astFiles))
-
-	explicitLang := strings.TrimSpace(opts.Lang)
-	effGoVersion := explicitLang
-	if effGoVersion == "" && goTC.Minor > 0 {
-		effGoVersion = fmt.Sprintf("go1.%d", goTC.Minor)
-	}
 
 	tcfg := &types.Config{
 		Target:    spec,

@@ -22,12 +22,7 @@ func buildFreshLLGOBinary(t *testing.T) string {
 	if _, err := exec.LookPath("clang"); err != nil {
 		t.Skip("clang unavailable on PATH")
 	}
-	bin := filepath.Join(t.TempDir(), "llgo")
-	cmd := exec.Command("go", "build", "-o", bin, ".")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build cmd/llgo failed: %v\n%s", err, out)
-	}
-	return bin
+	return sharedLLGOBinary(t)
 }
 
 func runFreshLLGO(t *testing.T, llgoBin, dir string, extraEnv []string, stdin string, args ...string) (int, string, string) {
@@ -56,8 +51,9 @@ func runFreshLLGO(t *testing.T, llgoBin, dir string, extraEnv []string, stdin st
 }
 
 func TestE2E_GoCLIParity_TestJSONExecTraceAndSubcommands(t *testing.T) {
+	t.Parallel()
 	llgoBin := buildFreshLLGOBinary(t)
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedCmdCache(t)
 	modDir := t.TempDir()
 
 	writeFile := func(rel, body string) {
@@ -252,6 +248,7 @@ func TestFailOnEnv(t *testing.T) {
 }
 
 func TestE2E_GoCLIParity_BuildFlagsCacheOverlayExtLDLangAndSymbolize(t *testing.T) {
+	t.Parallel()
 	llgoBin := buildFreshLLGOBinary(t)
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	modDir := t.TempDir()

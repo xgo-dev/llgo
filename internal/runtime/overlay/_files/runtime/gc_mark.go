@@ -164,6 +164,12 @@ func gcShade(ptr unsafe.Pointer) {
 		gcWBBufferPtr(ptr)
 		return
 	}
+	if a64 := uint64(uintptr(ptr)); a64 < rtAtomicLoadRelaxed64(&gcHeapMinAddr) || a64 >= rtAtomicLoadRelaxed64(&gcHeapMaxAddr) {
+		if gcStackObjLen > 0 {
+			gcShadeStackObject(ptr)
+		}
+		return
+	}
 	sp, slot, _, ok := gcFindObject(ptr)
 	if !ok {
 		if gcStackObjLen > 0 {
@@ -216,9 +222,13 @@ func gcShadeRangeWords(base unsafe.Pointer, size uintptr) {
 	if rem != 0 {
 		off = ptrSz - rem
 	}
+	minAddr, rangeLen, soMin, soLen := gcSTWRangeBounds()
+	if rangeLen == 0 && soLen == 0 {
+		return
+	}
 	for off <= size && size-off >= ptrSz {
 		p := *(*unsafe.Pointer)(unsafe.Add(base, off))
-		if p != nil {
+		if p != nil && (uint64(uintptr(p))-minAddr < rangeLen || uintptr(p)-soMin < soLen) {
 			gcShade(p)
 		}
 		off += ptrSz
@@ -437,14 +447,23 @@ func gcScanMaskWords(base unsafe.Pointer, ptrData uintptr, ptrMask *byte, maskBy
 			nWords = maxWords
 		}
 	}
-	for w := uintptr(0); w < nWords; w++ {
+	minAddr, rangeLen, soMin, soLen := gcSTWRangeBounds()
+	if rangeLen == 0 && soLen == 0 {
+		return
+	}
+	for w := uintptr(0); w < nWords; {
 		b := *(*byte)(unsafe.Add(unsafe.Pointer(ptrMask), w>>3))
+		if b == 0 {
+			w += 8 - (w & 7)
+			continue
+		}
 		if (b & (byte(1) << byte(w&7))) != 0 {
 			p := *(*unsafe.Pointer)(unsafe.Add(base, w*ptrSz))
-			if p != nil {
+			if p != nil && (uint64(uintptr(p))-minAddr < rangeLen || uintptr(p)-soMin < soLen) {
 				gcShade(p)
 			}
 		}
+		w++
 	}
 }
 
@@ -452,12 +471,16 @@ func gcScanMaskWords(base unsafe.Pointer, ptrData uintptr, ptrMask *byte, maskBy
 func gcScanShadowStack(top *shadowFrame) {
 	hdrSz := unsafe.Sizeof(shadowFrame{})
 	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
+	minAddr, rangeLen, soMin, soLen := gcSTWRangeBounds()
+	if rangeLen == 0 && soLen == 0 {
+		return
+	}
 	for f := top; f != nil; f = f.prev {
 		slotsBase := unsafe.Add(unsafe.Pointer(f), hdrSz)
 		n := uintptr(f.nslots)
 		for i := uintptr(0); i < n; i++ {
 			p := *(*unsafe.Pointer)(unsafe.Add(slotsBase, i*ptrSz))
-			if p != nil {
+			if p != nil && (uint64(uintptr(p))-minAddr < rangeLen || uintptr(p)-soMin < soLen) {
 				gcShade(p)
 			}
 		}
@@ -584,40 +607,32 @@ func gcScanAllRoots() {
 	gcScanSchedRoots()
 
 	// 3. Registered global roots (dynamic + compiler-emitted package root tables).
-	if gcRootsPtr != nil {
-		for i := uintptr(0); i < gcRootsLen; i++ {
-			e := gcRootEntryAt(i)
-			if e.addr == nil || e.size == 0 {
-				continue
-			}
-			if e.ptrMask != nil {
-				gcScanMaskWords(e.addr, e.size, e.ptrMask, 0)
-			} else {
-				gcShadeRangeWords(e.addr, e.size)
-			}
+	if _, rLen, _, soLen := gcSTWRangeBounds(); rLen != 0 || soLen != 0 {
+		if gcRootsPtr != nil {
+			gcScanRootEntries(unsafe.Pointer(gcRootsPtr), gcRootsLen)
 		}
-	}
-	for tbl := gcRootTables; tbl != nil; tbl = tbl.next {
-		for i := uintptr(0); i < tbl.count; i++ {
-			e := (*gcRootEntry)(unsafe.Add(tbl.entries, i*unsafe.Sizeof(gcRootEntry{})))
-			if e.addr == nil || e.size == 0 {
-				continue
-			}
-			if e.ptrMask != nil {
-				gcScanMaskWords(e.addr, e.size, e.ptrMask, 0)
-			} else {
-				gcShadeRangeWords(e.addr, e.size)
-			}
+		for tbl := gcRootTables; tbl != nil; tbl = tbl.next {
+			gcScanRootEntries(tbl.entries, tbl.count)
 		}
 	}
 
 	// 4. Built-in runtime global pointer tables (iface, timers, netpoll, sudog, sync).
 	for i := 0; i < itabCacheSize; i++ {
-		if p := itabCache[i].tab; p != nil {
-			gcShade(p)
+		if inter := rtAtomicLoadPtr(&itabCache[i].inter); inter != nil {
+			gcShade(inter)
+			if typ := itabCache[i].typ; typ != nil {
+				gcShade(unsafe.Pointer(typ))
+			}
+			if tab := itabCache[i].tab; tab != nil {
+				gcShade(tab)
+			}
 		}
 	}
 	gcScanDynIfaceRoots()
+	gcScanTypelinkRoots()
+	gcScanReflectRoots()
+	gcScanProfRoots()
+	gcScanOSRoots()
 	rtTimersCleanZombiesSTW()
 	for i := 0; i < rtMaxP; i++ {
 		if buf := rtAllP[i].timers.heapBuf; buf != nil {
@@ -634,8 +649,11 @@ func gcScanAllRoots() {
 		gcShade(unsafe.Pointer(rtSudogPool))
 	}
 	for i := 0; i < syncTableBuckets; i++ {
-		if w := rtSemaTable[i].head; w != nil {
+		for w := rtSemaTable[i].head; w != nil; w = w.next {
 			gcShade(unsafe.Pointer(w))
+			if w.addr != nil {
+				gcShade(unsafe.Pointer(w.addr))
+			}
 		}
 		if w := rtNotifyTable[i]; w != nil {
 			gcShade(unsafe.Pointer(w))

@@ -2,7 +2,6 @@ package lower
 
 import (
 	"encoding/binary"
-	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -16,37 +15,13 @@ func GCRootRegisterSym(pkgPath string) string {
 }
 
 func isGCTrackedGlobal(pkg *goir.Package, g goir.Global) bool {
-	if g.External || g.Const || g.IsTLS() || g.IsGLS() || g.Sym == "" {
-		return false
+	tracked, err := classifyGCTrackedGlobal(pkg, g)
+	if err != nil {
+		// Fail-safe for L2 HasGlobalGCRoots; Stage 6 emitGlobalGCRoots fails
+		// closed with the explicit classification error.
+		return true
 	}
-	if uint64(g.TypeID) >= uint64(pkg.NumTypes()) {
-		return false
-	}
-	t := pkg.Type(g.TypeID)
-	if !t.IsComplete() || t.Size() <= 0 || !t.HasPointers() {
-		return false
-	}
-	// Skip runtime's own unmanaged GC metadata, cframe slab pointers, and
-	// unmanaged M / sysmon / code-pointer globals (their targets are not Go
-	// heap objects, and live runtime structures are scanned explicitly in
-	// gc_mark.go without racing non-atomic global scans against atomic/sysmon
-	// writers).
-	if pkg.PkgPath() == "runtime" {
-		if strings.HasPrefix(g.Sym, "runtime.gc") || strings.HasPrefix(g.Sym, "runtime.cframe") {
-			return false
-		}
-		switch g.Sym {
-		case "runtime.gMainM",
-			"runtime.rtAllM",
-			"runtime.rtNetpollOwnerM",
-			"runtime.ehCrashingM",
-			"runtime.rtSysmonLastRunnext",
-			"runtime.rtWorkerEntryPC",
-			"runtime.rtSysmonEntryPC":
-			return false
-		}
-	}
-	return true
+	return tracked
 }
 
 // HasGlobalGCRoots reports whether pkg defines at least one mutable
@@ -80,7 +55,11 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 	var hasAnyTracked bool
 	for i := range pkg.NumGlobals() {
 		g := pkg.Global(i)
-		if !isGCTrackedGlobal(pkg, g) {
+		tracked, err := classifyGCTrackedGlobal(pkg, g)
+		if err != nil {
+			return err
+		}
+		if !tracked {
 			continue
 		}
 		hasAnyTracked = true

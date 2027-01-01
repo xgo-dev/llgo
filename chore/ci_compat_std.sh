@@ -146,21 +146,23 @@ DEMO_GO_PKGS=(
 # Discover all test-bearing packages under test/std, test/go,
 # test/coverageprobe, and (on Windows) test/windows.
 discover_all_pkgs() {
-  local list_env=()
-  if [[ "$MODE" == "windows" && -z "${GOOS:-}" ]]; then
-    list_env=(GOOS=windows GOARCH="${GOARCH:-amd64}")
-  fi
-
   local targets=(./std/... ./go/... ./coverageprobe)
   if [[ "$MODE" == "windows" ]]; then
     targets+=(./windows)
   fi
 
+  local list_cmd=(
+    go list -tags llgo
+    -f '{{if or (gt (len .TestGoFiles) 0) (gt (len .XTestGoFiles) 0)}}{{.ImportPath}}{{end}}'
+    "${targets[@]}"
+  )
+  if [[ "$MODE" == "windows" && -z "${GOOS:-}" ]]; then
+    list_cmd=(env GOOS=windows "GOARCH=${GOARCH:-amd64}" "${list_cmd[@]}")
+  fi
+
   (
     cd "$REPO_ROOT/test"
-    env "${list_env[@]}" go list -tags llgo \
-      -f '{{if or (gt (len .TestGoFiles) 0) (gt (len .XTestGoFiles) 0)}}{{.ImportPath}}{{end}}' \
-      "${targets[@]}"
+    "${list_cmd[@]}"
   ) | tr -d '\r' \
     | sed 's|^github.com/xgo-dev/llgo/test/|./|' \
     | grep -v '^$' \
@@ -198,9 +200,11 @@ for pkg in "${ELIGIBLE_PKGS[@]}"; do
 done
 
 if [[ "$LIST_ONLY" -eq 1 ]]; then
-  for pkg in "${SHARD_PKGS[@]}"; do
-    printf '%s\n' "$pkg"
-  done
+  if [[ "${#SHARD_PKGS[@]}" -gt 0 ]]; then
+    for pkg in "${SHARD_PKGS[@]}"; do
+      printf '%s\n' "$pkg"
+    done
+  fi
   if [[ "$WITH_MULTICORE" -eq 1 ]]; then
     printf 'SOLO ./go/multicore\n'
   fi

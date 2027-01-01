@@ -92,6 +92,7 @@ type analyzeState struct {
 	validImmutableGlobals   map[string]goir.ImmutableGlobalBinding
 	trace                   *maySuspendTrace
 	attrTrace               *attrTraceSet
+	diag                    *diagTrace
 }
 
 func (a *analyzeState) isOpenIfaceWorld() bool {
@@ -99,14 +100,10 @@ func (a *analyzeState) isOpenIfaceWorld() bool {
 }
 
 func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
-	return runAnalyzeFull(summaries, opts, nil, nil)
+	return runAnalyzeState(summaries, opts, nil, nil, nil).pf
 }
 
-func runAnalyzeWithTrace(summaries []*goir.RawSummary, opts PlanOptions, trace *maySuspendTrace) *ProgramFacts {
-	return runAnalyzeFull(summaries, opts, trace, nil)
-}
-
-func runAnalyzeFull(summaries []*goir.RawSummary, opts PlanOptions, trace *maySuspendTrace, attrTrace *attrTraceSet) *ProgramFacts {
+func runAnalyzeState(summaries []*goir.RawSummary, opts PlanOptions, trace *maySuspendTrace, attrTrace *attrTraceSet, diag *diagTrace) *analyzeState {
 	totalFuncs := 0
 	for _, s := range summaries {
 		if s != nil {
@@ -163,11 +160,12 @@ func runAnalyzeFull(summaries []*goir.RawSummary, opts PlanOptions, trace *maySu
 		rtSeeded:                make(map[string]bool, 16),
 		trace:                   trace,
 		attrTrace:               attrTrace,
+		diag:                    diag,
 	}
 
 	a.indexSummaries(summaries)
 	if len(a.sortedPkgPaths) == 0 {
-		return a.pf
+		return a
 	}
 
 	a.seedRoots()
@@ -196,7 +194,7 @@ func runAnalyzeFull(summaries []*goir.RawSummary, opts PlanOptions, trace *maySu
 	a.buildFactoryMethods()
 	a.publishInlineCandidates()
 	a.finalizePackagesAndCaps()
-	return a.pf
+	return a
 }
 
 func (a *analyzeState) indexSummaries(summaries []*goir.RawSummary) {

@@ -4,6 +4,7 @@ package coro
 
 import (
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,30 @@ import (
 
 //go:linkname readCFrameStats runtime.rtReadCFrameStats
 func readCFrameStats(inUse, freeSlots, reused, osBytes *uint64)
+
+func waitCFrameBaselineSettled(baseG int, timeout time.Duration) {
+	var buf [32768]byte
+	deadline := time.Now().Add(timeout)
+	for i := 0; ; i++ {
+		if runtime.NumGoroutine() <= baseG {
+			n := runtime.Stack(buf[:], true)
+			st := string(buf[:n])
+			if strings.Count(st, "[running]:") == 1 &&
+				!strings.Contains(st, "[runnable]:") &&
+				!strings.Contains(st, "[syscall]:") {
+				return
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		if i < 64 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
 
 //go:noinline
 func runCFrameChurnPass(t *testing.T) {
@@ -55,14 +80,7 @@ func TestCoroUnifiedCFramePoolReuseNoLeak(t *testing.T) {
 	// helper goroutines are already established before taking the baseline.
 	baseG := runtime.NumGoroutine()
 	runCFrameChurnPass(t)
-	deadline := time.Now().Add(2 * time.Second)
-	for i := 0; runtime.NumGoroutine() > baseG && time.Now().Before(deadline); i++ {
-		if i < 64 {
-			runtime.Gosched()
-		} else {
-			time.Sleep(time.Millisecond)
-		}
-	}
+	waitCFrameBaselineSettled(baseG, 2*time.Second)
 
 	var inUse0, free0, reused0, osBytes0 uint64
 	readCFrameStats(&inUse0, &free0, &reused0, &osBytes0)
@@ -70,7 +88,7 @@ func TestCoroUnifiedCFramePoolReuseNoLeak(t *testing.T) {
 	runCFrameChurnPass(t)
 
 	var inUse1, free1, reused1, osBytes1 uint64
-	deadline = time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for i := 0; ; i++ {
 		readCFrameStats(&inUse1, &free1, &reused1, &osBytes1)
 		if (inUse1 <= inUse0 && runtime.NumGoroutine() <= baseG) || !time.Now().Before(deadline) {

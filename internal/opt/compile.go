@@ -14,6 +14,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/opt/devirtualize"
+	"github.com/xgo-dev/llgo/internal/opt/ehlocal"
 	"github.com/xgo-dev/llgo/internal/opt/escape"
 	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/opt/preempt"
@@ -130,6 +131,22 @@ func DefaultPasses() []Pass {
 					Debug:      opts.DebugOpt,
 					DiagWriter: opts.DiagWriter,
 					SpecFacts:  opts.SpecFacts,
+				})
+			},
+		},
+		{
+			Name: "ehlocal",
+			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				if opts.FastO0 || opts.DisableInline {
+					return nil
+				}
+				return ehlocal.Run(work, facts, ehlocal.Options{
+					OptimizeSize: opts.OptimizeSize,
+					Race:         opts.Race,
+					ReadBody:     opts.ReadBody,
+					Debug:        opts.DebugOpt,
+					DiagWriter:   opts.DiagWriter,
+					SpecFacts:    opts.SpecFacts,
 				})
 			},
 		},

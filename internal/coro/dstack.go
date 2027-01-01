@@ -1,7 +1,6 @@
 package coro
 
 import (
-	"os"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/bitvec"
@@ -28,7 +27,7 @@ func canUseDStack(work *goir.Package, opts Options) bool {
 	if pp == "runtime" || strings.HasPrefix(pp, "internal/runtime/") {
 		return false
 	}
-	return os.Getenv("LLGO_NO_DSTACK") == ""
+	return true
 }
 
 type dstackItemKind uint8

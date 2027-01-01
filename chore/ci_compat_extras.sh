@@ -259,9 +259,11 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     echo ""
     echo "| Suite | Targets | Wall Time |"
     echo "| --- | ---: | ---: |"
-    for row in "${SUMMARY_ROWS[@]}"; do
-      echo "$row"
-    done
+    if [[ "${#SUMMARY_ROWS[@]}" -gt 0 ]]; then
+      for row in "${SUMMARY_ROWS[@]}"; do
+        echo "$row"
+      done
+    fi
     echo "| **Total** | | **${TOTAL_SEC}s** |"
   } >> "$GITHUB_STEP_SUMMARY"
 fi

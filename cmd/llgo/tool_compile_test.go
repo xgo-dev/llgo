@@ -298,7 +298,7 @@ func TestCountFlagAndTrimPathHelpers(t *testing.T) {
 
 func TestToolCompileCLIEndToEndAndDiagnostics(t *testing.T) {
 	dir := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedCmdCache(t)
 
 	// 1. Multi-package compilation: compile dep -> dep.o, then compile main with -I.
 	depSrc := filepath.Join(dir, "dep.go")

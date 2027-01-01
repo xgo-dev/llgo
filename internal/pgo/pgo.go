@@ -317,6 +317,26 @@ func selectCPUSampleIndex(raw *rawProfile) (int, string, error) {
 	return 0, "", errors.New("pgo: profile is not a CPU profile (expected cpu/nanoseconds or samples/count sample_type)")
 }
 
+// WithIndexes restores the derived profile indexes omitted when a compiler
+// request is serialized. The input may be shared by concurrent actions. Never
+// modify it, and reuse a parsed profile when its indexes are already present.
+func (p *Profile) WithIndexes() *Profile {
+	if p == nil || p.edgesWithLines != nil && p.hotCDFEdges != nil && p.hotPkgs != nil {
+		return p
+	}
+	cp := *p
+	cp.edgesWithLines = make(map[EdgeKey]bool)
+	for k := range p.CallSites {
+		if k.Line > 0 {
+			cp.edgesWithLines[EdgeKey{Caller: k.Caller, Callee: k.Callee}] = true
+		}
+	}
+	cp.hotCDFEdges = make(map[EdgeKey]bool)
+	cp.hotPkgs = make(map[string]bool)
+	cp.computeHotSets()
+	return &cp
+}
+
 func (p *Profile) computeHotSets() {
 	if p == nil || p.TotalWeight == 0 || len(p.Edges) == 0 {
 		return

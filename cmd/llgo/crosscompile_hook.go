@@ -10,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
+
 	"github.com/xgo-dev/llgo/internal/crosscompile"
 	"github.com/xgo-dev/llgo/internal/dag"
 	"github.com/xgo-dev/llgo/target"
@@ -152,14 +153,18 @@ func configureBareMetalLibs(cfg *build.Config, fileEnv map[string]string, wd, cl
 }
 
 func newDriverForBuildConfig(cfg *build.Config, fileEnv map[string]string, wd string) (*dag.Driver, error) {
-	return newDriverForBuildConfigMode(cfg, fileEnv, wd, true)
+	return newDriverForCompilerMode(cfg, fileEnv, wd, modeInProcess, nil)
 }
 
-func newDriverForIRConfig(cfg *build.Config, fileEnv map[string]string, wd string) (*dag.Driver, error) {
-	return newDriverForBuildConfigMode(cfg, fileEnv, wd, false)
+func newDriverForIRConfig(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode) (*dag.Driver, error) {
+	return newDriverForCompilerModeOpts(cfg, fileEnv, wd, mode, nil, false)
 }
 
-func newDriverForBuildConfigMode(cfg *build.Config, fileEnv map[string]string, wd string, resolveBareMetalLibs bool) (*dag.Driver, error) {
+func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode, trace *dag.ActionTrace) (*dag.Driver, error) {
+	return newDriverForCompilerModeOpts(cfg, fileEnv, wd, mode, trace, true)
+}
+
+func newDriverForCompilerModeOpts(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode, trace *dag.ActionTrace, resolveBareMetalLibs bool) (*dag.Driver, error) {
 	clangOverride, err := configureCrossCompileToolchain(cfg, fileEnv, wd)
 	if err != nil {
 		return nil, err
@@ -200,13 +205,23 @@ func newDriverForBuildConfigMode(cfg *build.Config, fileEnv map[string]string, w
 			return nil, err
 		}
 	}
+	client, err := mode.client()
+	if err != nil {
+		_ = be.Close()
+		return nil, err
+	}
 	drv, err := dag.NewDriver(dag.DriverConfig{
+		ActionTrace: trace,
+		Compiler:    client,
 		Backend:     be,
 		CacheDir:    effCacheDir,
 		GoToolchain: goTC,
 		ClangPath:   be.ClangPath(),
 	})
 	if err != nil {
+		if client != nil {
+			_ = client.Close()
+		}
 		_ = be.Close()
 		return nil, err
 	}

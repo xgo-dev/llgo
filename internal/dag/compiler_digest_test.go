@@ -65,3 +65,21 @@ func TestCacheKeysIncludeCompilerBinaryDigest(t *testing.T) {
 		t.Fatalf("processCompilerDigest not stable: %x != %x", p1, p2)
 	}
 }
+
+func TestCodegenDigestUsesResolvedDStack(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := build.Config{OptLevel: build.OptO2}
+	t.Setenv("LLGO_NO_DSTACK", "")
+	enabled := computeCodegenConfigDigest(spec, cfg, "precise", coro.ModeStackless)
+	disabled := computeCodegenConfigDigest(spec, cfg, "precise", coro.ModeNone)
+	t.Setenv("LLGO_NO_DSTACK", "1")
+	if enabled == computeCodegenConfigDigest(spec, cfg, "precise", coro.ModeStackless) {
+		t.Fatal("DStack change reused the stackless object key")
+	}
+	if disabled != computeCodegenConfigDigest(spec, cfg, "precise", coro.ModeNone) {
+		t.Fatal("DStack setting invalidated a mode that cannot use it")
+	}
+}

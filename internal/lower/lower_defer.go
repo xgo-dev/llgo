@@ -50,6 +50,20 @@ func (fl *funcLowerer) lowerDeferPush(v goir.Value) error {
 	return nil
 }
 
+// lowerDisarmDefer clears the static open-coded defer bitmask bits encoded in
+// v.AuxInt() before entering a devirtualized local recover handler so any
+// subsequent repanic unwinds only remaining outer defers without re-entering
+// the already-disarmed recovering or inner defers.
+func (fl *funcLowerer) lowerDisarmDefer(v goir.Value) error {
+	if fl.hasDefer && !fl.useDynamicDefer() {
+		mask := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.i64T, fl.tl.i64Align, "", fl.deferMask)
+		keep := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i64T, ^v.AuxInt(), "")
+		nextMask := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i64T, 0, "", mask, keep)
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.i64Align, "", fl.deferMask, nextMask)
+	}
+	return nil
+}
+
 func (fl *funcLowerer) routeUnwindToDeferDrain(fromBlk ssa.BlockID, exVal ssa.ValueID) {
 	if fl.unwindDrainBlk == 0 {
 		fl.unwindDrainBlk = fl.lirFn.AddBlock()
