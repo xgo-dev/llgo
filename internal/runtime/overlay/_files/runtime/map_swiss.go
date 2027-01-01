@@ -299,6 +299,10 @@ func reflectMaplen(m *maps.Map) int { return maplen(m) }
 
 //go:linkname reflectMakemap reflect.makemap
 func reflectMakemap(t *abiMapType, cap int) *maps.Map {
+	if t != nil {
+		rtCheckReflectNotInHeap((*rtABIType)(unsafe.Pointer(t.Key)), "MakeMap")
+		rtCheckReflectNotInHeap((*rtABIType)(unsafe.Pointer(t.Elem)), "MakeMap")
+	}
 	if t.Key.Equal == nil {
 		gopanic(plainError("runtime.reflect_makemap: unsupported map key type"))
 	}

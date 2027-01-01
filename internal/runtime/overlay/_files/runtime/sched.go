@@ -24,8 +24,8 @@ const (
 )
 
 // mState holds per-OS-thread runtime state (cState MUST remain at offset 0).
-// Keep field types built-ins/unsafe.Pointer/self-contained for standalone checks.
 type mState struct {
+	_                 rtNotInHeap
 	cState            int32
 	id                int32
 	isMain            bool
@@ -130,12 +130,10 @@ type mState struct {
 	vgetrandomState uintptr
 }
 
-// tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache
-// line on 64-bit targets, 36 bytes on 32-bit), pinned in LLVM swiftself
-// (ARM64 x20, AMD64 r13) across Go and runtime functions:
-//
-//	gcFrame @0, suspFrame @ws, m @2*ws, curG @3*ws, closureCtx @4*ws,
-//	p @5*ws, mcache @6*ws, preemptFlag @7*ws, _pad @7*ws+4.
+const _ uintptr = 0 - unsafe.Offsetof(mState{}.cState)
+
+// tlsState matches internal/runtime/gc.TLSLayoutForTarget (64B on 64-bit, 36B
+// on 32-bit), pinned in LLVM swiftself (ARM64 x20, AMD64 r13).
 type tlsState struct {
 	gcFrame     *shadowFrame
 	suspFrame   unsafe.Pointer

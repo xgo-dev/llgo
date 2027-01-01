@@ -29,17 +29,22 @@ func (fl *funcLowerer) registerStackRange(slot ssa.ValueID, offset int64, goT go
 			return
 		}
 	}
-	fl.registerRawStackRange(slot, offset, sym)
+	fl.registerRawStackRangeOpts(slot, offset, sym, goT.IsNotInHeap())
 }
 
 func (fl *funcLowerer) registerRawStackRange(slot ssa.ValueID, offset int64, rttiSym string) {
+	fl.registerRawStackRangeOpts(slot, offset, rttiSym, false)
+}
+
+func (fl *funcLowerer) registerRawStackRangeOpts(slot ssa.ValueID, offset int64, rttiSym string, noDemand bool) {
 	if slot == ssa.NoValue || rttiSym == "" || !fl.pl.seenGlobals[rttiSym] {
 		return
 	}
 	fl.meta.stackRanges = append(fl.meta.stackRanges, gcshadow.StackRange{
-		Slot:    slot,
-		Offset:  offset,
-		RTTISym: rttiSym,
+		Slot:     slot,
+		Offset:   offset,
+		RTTISym:  rttiSym,
+		NoDemand: noDemand,
 	})
 }
 

@@ -43,6 +43,7 @@ type cframeHeader struct {
 
 // cframeSlab is an unmanaged OS page slab carved into fixed-size cframe blocks.
 type cframeSlab struct {
+	_     rtNotInHeap
 	next  *cframeSlab
 	base  unsafe.Pointer
 	limit uintptr
@@ -53,6 +54,7 @@ type cframeSlab struct {
 // dedicated osAllocPages mappings. cframeHeader sits at offset +32 inside the
 // 48-byte prefix so frame - 16 always points to cframeHeader.
 type cframeLargeNode struct {
+	_     rtNotInHeap
 	prev  *cframeLargeNode
 	next  *cframeLargeNode
 	total uintptr

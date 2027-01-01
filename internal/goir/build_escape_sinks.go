@@ -56,11 +56,11 @@ func collectEscapeSinks(
 		if cv.Type().IsTuple() {
 			for _, u := range users[callID] {
 				uv := f.Value(u)
-				if uv.Op() == OpSelectN && !uv.IsMemory() && uv.Type().HasPointers() {
+				if uv.Op() == OpSelectN && !uv.IsMemory() && uv.Type().HasAnyPointer() {
 					ptrRets = append(ptrRets, u)
 				}
 			}
-		} else if !cv.IsMemory() && cv.Type().HasPointers() {
+		} else if !cv.IsMemory() && cv.Type().HasAnyPointer() {
 			ptrRets = append(ptrRets, callID)
 		}
 		for _, rid := range ptrRets {
@@ -147,7 +147,7 @@ func collectEscapeSinks(
 				if v.NumArgs() > 0 {
 					dst := v.ArgID(0)
 					res.mutated |= ep.valMutatedParam(dst)
-					if st := v.Arg(0).Type(); (st.Kind() != TypeSlice || st.Elem().HasPointers()) && ep.localRoot[dst] == ssa.NoValue {
+					if st := v.Arg(0).Type(); (st.Kind() != TypeSlice || st.Elem().HasAnyPointer()) && ep.localRoot[dst] == ssa.NoValue {
 						if v.AuxInt() != 0 && v.NumArgs() >= 2 {
 							markContentEscape(v.ArgID(1))
 						} else {
@@ -158,7 +158,7 @@ func collectEscapeSinks(
 					}
 				}
 			case OpConvert:
-				if v.NumArgs() > 0 && v.Arg(0).Type().HasPointers() && v.Type().Kind() == TypeUintptr {
+				if v.NumArgs() > 0 && v.Arg(0).Type().HasAnyPointer() && v.Type().Kind() == TypeUintptr {
 					u := ensureUsers()
 					if !IsPureAddressCompareUintptr(f, vid, u) {
 						if _, ok := IsPointerArithUintptr(f, vid, u); ok {

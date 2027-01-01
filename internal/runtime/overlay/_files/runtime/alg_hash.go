@@ -144,7 +144,7 @@ func ifaceEq(ta *rtABIType, da unsafe.Pointer, tb *rtABIType, db unsafe.Pointer)
 		return true
 	}
 	kind := ta.kind & abiKindMask
-	if kind == abiKindPointer || kind == abiKindChan || kind == abiKindUnsafePtr {
+	if (kind == abiKindPointer && rtypeIsDirectIface(ta)) || kind == abiKindChan || kind == abiKindUnsafePtr {
 		return da == db
 	}
 	direct := rtypeIsDirectIface(ta)
@@ -229,7 +229,7 @@ func nilinterequal(a, b unsafe.Pointer) bool {
 	if t == nil {
 		return true
 	}
-	if k := t.kind & abiKindMask; k == abiKindPointer || k == abiKindChan || k == abiKindUnsafePtr {
+	if k := t.kind & abiKindMask; (k == abiKindPointer && rtypeIsDirectIface(t)) || k == abiKindChan || k == abiKindUnsafePtr {
 		return x.data == y.data
 	}
 	return ifaceEq(t, x.data, t, y.data)
@@ -254,7 +254,7 @@ func nilinterequalVal(xTyp, xData, yTyp, yData unsafe.Pointer) bool {
 	if t == nil {
 		return true
 	}
-	if k := t.kind & abiKindMask; k == abiKindPointer || k == abiKindChan || k == abiKindUnsafePtr {
+	if k := t.kind & abiKindMask; (k == abiKindPointer && rtypeIsDirectIface(t)) || k == abiKindChan || k == abiKindUnsafePtr {
 		return xData == yData
 	}
 	return ifaceEq(t, xData, t, yData)
@@ -387,7 +387,7 @@ func ifaceHashValue(t *rtABIType, data unsafe.Pointer, seed uintptr) uintptr {
 		return rtHashRegular(data, t.size, s)
 	}
 	kind := t.kind & abiKindMask
-	if kind == abiKindPointer || kind == abiKindChan || kind == abiKindUnsafePtr {
+	if (kind == abiKindPointer && rtypeIsDirectIface(t)) || kind == abiKindChan || kind == abiKindUnsafePtr {
 		u := uint64(uintptr(data))
 		return wyFinish(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
 	}
@@ -420,7 +420,7 @@ func interhash(p unsafe.Pointer, seed uintptr) uintptr {
 	if t == nil {
 		return trimHash(seed)
 	}
-	if k := t.kind & abiKindMask; k == abiKindPointer || k == abiKindChan || k == abiKindUnsafePtr {
+	if k := t.kind & abiKindMask; (k == abiKindPointer && rtypeIsDirectIface(t)) || k == abiKindChan || k == abiKindUnsafePtr {
 		u := uint64(uintptr(a.data))
 		return wyFinish(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
 	}
@@ -448,7 +448,7 @@ func nilinterhash(p unsafe.Pointer, seed uintptr) uintptr {
 		}
 		return rtHashRegular(a.data, t.size, s)
 	}
-	if k := t.kind & abiKindMask; k == abiKindPointer || k == abiKindChan || k == abiKindUnsafePtr {
+	if k := t.kind & abiKindMask; (k == abiKindPointer && rtypeIsDirectIface(t)) || k == abiKindChan || k == abiKindUnsafePtr {
 		u := uint64(uintptr(a.data))
 		return wyFinish(wyMix(u^0xa0761d6478bd642f, uint64(seed^uintptr(t.hash))^0xe7037ed1a0b428db))
 	}

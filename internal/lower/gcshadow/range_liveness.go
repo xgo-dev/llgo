@@ -159,6 +159,7 @@ func analyzeStackRangeLiveness(
 	var slotIDs []ssa.ValueID
 	var slotCount []int
 	var slotOffsetZero []bool
+	var slotNoDemand []bool
 	for _, sr := range activeRanges {
 		idx, ok := slotIdx[sr.Slot]
 		if !ok {
@@ -167,10 +168,14 @@ func analyzeStackRangeLiveness(
 			slotIDs = append(slotIDs, sr.Slot)
 			slotCount = append(slotCount, 1)
 			slotOffsetZero = append(slotOffsetZero, sr.Offset == 0)
+			slotNoDemand = append(slotNoDemand, sr.NoDemand)
 		} else {
 			slotCount[idx]++
 			if sr.Offset != 0 {
 				slotOffsetZero[idx] = false
+			}
+			if sr.NoDemand {
+				slotNoDemand[idx] = true
 			}
 		}
 	}
@@ -178,7 +183,7 @@ func analyzeStackRangeLiveness(
 	words := (numSlots + 63) / 64
 	demandEligible := make([]bool, numSlots)
 	for i := range numSlots {
-		demandEligible[i] = slotCount[i] == 1 && slotOffsetZero[i]
+		demandEligible[i] = slotCount[i] == 1 && slotOffsetZero[i] && !slotNoDemand[i]
 	}
 
 	// Build slot provenance bitsets for non-GCRoot LIR values derived from any

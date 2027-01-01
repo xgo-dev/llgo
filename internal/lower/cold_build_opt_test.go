@@ -1,7 +1,6 @@
 package lower_test
 
 import (
-	"encoding/binary"
 	"fmt"
 	"strings"
 	"testing"
@@ -66,30 +65,19 @@ var Box = &Holder{
 		t.Fatalf("expected backing symbols for Names=%q Box=%q Box.Ranges=%q", namesArrSym, boxBackingSym, boxRangesArrSym)
 	}
 
-	var rootTable *lir.Global
-	for i := range cgu.Globals {
-		if cgu.Globals[i].Sym == "example.com/compgc.$gcRoots" {
-			rootTable = &cgu.Globals[i]
-			break
-		}
-	}
-	if rootTable == nil {
-		t.Fatal("missing example.com/compgc.$gcRoots")
-	}
+	entries, _ := decodeGCRootsTable(t, cgu, "example.com/compgc", 8)
 
-	entrySize := make(map[string]uint64, len(rootTable.Relocs))
-	for _, r := range rootTable.Relocs {
-		sz := binary.LittleEndian.Uint64(rootTable.Data[r.Offset+8 : r.Offset+16])
-		entrySize[r.Sym] = sz
+	// Names backing array is [2]string (32B total): words 0 and 2 are pointers,
+	// so exact ptrData is 24 bytes with mask 0b101 (0x05).
+	if got := entries[namesArrSym]; got.ptrData != 24 || len(got.maskBytes) != 1 || got.maskBytes[0] != 0x05 {
+		t.Fatalf("Names backing array %q GC root = %+v, want ptrData=24 mask=[0x05]", namesArrSym, got)
 	}
-
-	if got := entrySize[namesArrSym]; got != 32 {
-		t.Fatalf("Names backing array %q GC root size = %d, want 32 (entries=%v)", namesArrSym, got, entrySize)
+	// Box backing struct Holder{Ranges []Range16; Label string} (40B total):
+	// word 0 (Ranges.ptr) and word 3 (Label.ptr) are pointers -> ptrData=32, mask=0b1001 (0x09).
+	if got := entries[boxBackingSym]; got.ptrData != 32 || len(got.maskBytes) != 1 || got.maskBytes[0] != 0x09 {
+		t.Fatalf("Box backing struct %q GC root = %+v, want ptrData=32 mask=[0x09]", boxBackingSym, got)
 	}
-	if got := entrySize[boxBackingSym]; got != 40 {
-		t.Fatalf("Box backing struct %q GC root size = %d, want 40 (entries=%v)", boxBackingSym, got, entrySize)
-	}
-	if _, found := entrySize[boxRangesArrSym]; found {
+	if _, found := entries[boxRangesArrSym]; found {
 		t.Fatalf("pointer-free Box.Ranges backing array %q must not be in $gcRoots", boxRangesArrSym)
 	}
 	const rangesBackingSym = "example.com/compgc.Ranges$slicedata"
@@ -103,7 +91,7 @@ var Box = &Holder{
 	if !foundRangesBacking {
 		t.Fatalf("missing expected LIR global %q (cannot vacuously verify $gcRoots exclusion)", rangesBackingSym)
 	}
-	if _, found := entrySize[rangesBackingSym]; found {
+	if _, found := entries[rangesBackingSym]; found {
 		t.Fatalf("pointer-free %q backing array must not be in $gcRoots", rangesBackingSym)
 	}
 }

@@ -88,6 +88,14 @@ func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) stri
 		e.ensurePromotedMethodWrapper(m)
 	}
 	if !m.isValRecv {
+		if concreteT.Valid() && concreteT.Kind() == goir.TypePointer && !e.isDirectIface(concreteT) &&
+			m.sig != 0 && uint64(m.sig) < uint64(e.pkg.NumTypes()) {
+			fnSig := e.pkg.Type(m.sig)
+			sigHasRecv := !m.sigNoRecv
+			if fnSig.Valid() && fnSig.Kind() == goir.TypeFunc && (!sigHasRecv || fnSig.NumParams() >= 1) {
+				return e.ensureIndirectPtrRecvThunk(m.sym, fnSig, sigHasRecv)
+			}
+		}
 		return m.sym
 	}
 	if m.sig == 0 || uint64(m.sig) >= uint64(e.pkg.NumTypes()) {
@@ -119,6 +127,9 @@ func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) stri
 	}
 	if !recvT.Valid() {
 		return m.sym
+	}
+	if concreteT.Valid() && concreteT.Kind() == goir.TypePointer && !e.isDirectIface(concreteT) {
+		return e.ensureIndirectPtrValueRecvThunk(m.sym, m.name, recvT, fnSig, sigHasRecv)
 	}
 	return e.ensurePromotedPtrValueRecvThunk(m.sym, m.name, recvT, fnSig, sigHasRecv)
 }
@@ -583,11 +594,17 @@ func (e *emitter) emitItables() {
 					break
 				}
 				ifnSym := rawSym
-				if promotedFromVal && srcT.Kind() == goir.TypePointer && srcT.Elem().Valid() {
+				isDirect := e.isDirectIface(srcT)
+				switch {
+				case promotedFromVal && srcT.Kind() == goir.TypePointer && srcT.Elem().Valid() && !isDirect:
+					ifnSym = e.ensureIndirectPtrValueRecvThunk(rawSym, m.Name, srcT.Elem(), dstT.MethodSig(mi), false)
+				case promotedFromVal && srcT.Kind() == goir.TypePointer && srcT.Elem().Valid():
 					ifnSym = e.ensurePromotedPtrValueRecvThunk(rawSym, m.Name, srcT.Elem(), dstT.MethodSig(mi), false)
-				} else if !strings.HasPrefix(recvKey, "*") && !e.isDirectIface(srcT) {
+				case strings.HasPrefix(recvKey, "*") && !isDirect:
+					ifnSym = e.ensureIndirectPtrRecvThunk(rawSym, dstT.MethodSig(mi), false)
+				case !strings.HasPrefix(recvKey, "*") && !isDirect:
 					ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT, dstT.MethodSig(mi), false)
-				} else if !strings.HasPrefix(recvKey, "*") && e.isDirectIfaceAggregate(srcT) {
+				case !strings.HasPrefix(recvKey, "*") && e.isDirectIfaceAggregate(srcT):
 					ifnSym = e.ensureDirectIfaceValueRecvThunk(rawSym, srcT, dstT.MethodSig(mi), false)
 				}
 				cand = append(cand, ifnSym)
@@ -630,7 +647,9 @@ func (e *emitter) emitItables() {
 					break
 				}
 				ifnSym := rawSym
-				if srcT.Kind() != goir.TypePointer && !e.isDirectIface(srcT) {
+				if srcT.Kind() == goir.TypePointer && !e.isDirectIface(srcT) {
+					ifnSym = e.ensureIndirectPtrRecvThunk(rawSym, mSig, false)
+				} else if srcT.Kind() != goir.TypePointer && !e.isDirectIface(srcT) {
 					ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT, mSig, false)
 				} else if srcT.Kind() != goir.TypePointer && e.isDirectIfaceAggregate(srcT) {
 					ifnSym = e.ensureDirectIfaceValueRecvThunk(rawSym, srcT, mSig, false)
@@ -650,10 +669,7 @@ func (e *emitter) emitItables() {
 	}
 	for fi := range e.pkg.NumFuncs() {
 		fn := e.pkg.FuncAt(fi)
-		if !fn.IsDefined() {
-			continue
-		}
-		if e.liveFuncs != nil && !e.liveFuncs[fn.Sym()] {
+		if !fn.IsDefined() || (e.liveFuncs != nil && !e.liveFuncs[fn.Sym()]) {
 			continue
 		}
 		for bi := range fn.NumBlocks() {
@@ -685,13 +701,9 @@ func (e *emitter) emitItables() {
 		}
 		for ri := range g.RelocsLen() {
 			rel := g.Reloc(ri)
-			if rel.Kind != goir.GlobalRelocITab {
-				continue
+			if rel.Kind == goir.GlobalRelocITab && rel.IfaceTypeID != 0 && uint64(rel.IfaceTypeID) < nTypes && rel.TypeID != 0 && uint64(rel.TypeID) < nTypes {
+				addBoxedItab(e.pkg.Type(rel.IfaceTypeID), e.pkg.Type(rel.TypeID))
 			}
-			if rel.IfaceTypeID == 0 || uint64(rel.IfaceTypeID) >= nTypes || rel.TypeID == 0 || uint64(rel.TypeID) >= nTypes {
-				continue
-			}
-			addBoxedItab(e.pkg.Type(rel.IfaceTypeID), e.pkg.Type(rel.TypeID))
 		}
 	}
 

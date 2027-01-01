@@ -166,6 +166,11 @@ func (fl *funcLowerer) uniqueDynamicDeferSites() (siteOf []int, reps []int) {
 
 func (fl *funcLowerer) lowerDeferPushDynamic(v goir.Value, idx int) error {
 	d := fl.defers[idx]
+	for _, at := range d.argTypes {
+		if at.IsNotInHeap() && at.Size() > 0 {
+			return fl.notInHeapAllocErr(at)
+		}
+	}
 	siteOf, _ := fl.uniqueDynamicDeferSites()
 	argOffs, totalSize, rttiSym := fl.deferRecLayout(idx)
 	ws := fl.tl.wordSize

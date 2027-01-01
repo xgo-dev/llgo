@@ -242,7 +242,7 @@ func TestEncodeStaticAddrOrFuncAVRTwoBytePointer(t *testing.T) {
 	u8TID := pkg.AddBasicType(TypeUint8)
 	ptr2TID := TypeID(len(pkg.types))
 	pkg.types = append(pkg.types, typeRecord{
-		id: ptr2TID, kind: TypePointer, size: 2, align: 2, hasPtrs: true, elemID: u8TID,
+		id: ptr2TID, kind: TypePointer, size: 2, align: 2, hasPtrs: true, hasAnyPtr: true, elemID: u8TID,
 	})
 	addrExpr := &ast.BasicLit{Value: "0x0025"}
 	b := &pkgBuilder{

@@ -9,8 +9,12 @@ package runtime
 import (
 	"internal/abi"
 	"internal/chacha8rand"
+	"internal/runtime/sys"
 	"unsafe"
 )
+
+// rtNotInHeap aliases internal/runtime/sys.NotInHeap on full GOROOT builds.
+type rtNotInHeap = sys.NotInHeap
 
 // Compiler is the name of the compiler toolchain that built the running binary.
 const Compiler = "gc"

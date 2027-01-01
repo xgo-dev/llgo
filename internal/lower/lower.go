@@ -110,6 +110,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			return nil, fmt.Errorf("lower: target WordSize %d disagrees with package WordSize %d", ws, pkg.WordSize())
 		}
 	}
+	if err := validateNotInHeapAllocs(pkg); err != nil {
+		return nil, err
+	}
 
 	cgu := lir.NewCGU(pkg.PkgPath(), addrSize)
 	tm := typelayout.NewMapper(pkg, cgu, opts.Target)
@@ -667,10 +670,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 		return false, nil
 	}
 	if pl.opts.DebugInfo {
-		cand.DebugMeta = &lir.FuncDebugMeta{
-			Name: fn.Sym(),
-			Loc:  pl.mapLoc(fn.Loc()),
-		}
+		cand.DebugMeta = &lir.FuncDebugMeta{Name: fn.Sym(), Loc: pl.mapLoc(fn.Loc())}
 	}
 	pl.cgu.Funcs = append(pl.cgu.Funcs, cand)
 	pl.seenFuncs[fn.Sym()] = true

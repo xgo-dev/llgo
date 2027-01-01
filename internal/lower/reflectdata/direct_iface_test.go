@@ -194,3 +194,106 @@ func TestIsDirectIfaceAggregatesAndDirectThunk(t *testing.T) {
 		}
 	}
 }
+
+func TestNotInHeapIndirectPointerABIAndTFlag(t *testing.T) {
+	pkg := goir.NewPackage("main", 8, 8)
+	tInt := pkg.AddBasicType(goir.TypeInt)
+	tNIH := pkg.DeclareNamedType("main.NIH")
+	pkg.MarkTypeNotInHeap(tNIH)
+	pkg.CompleteStructType(tNIH, []goir.FieldDesc{{Name: "X", TypeID: tInt}})
+	tPtrNIH := pkg.AddPointerType(tNIH)
+	tPtrPtrNIH := pkg.AddPointerType(tPtrNIH)
+	tArr1PtrNIH := pkg.AddArrayType(tPtrNIH, 1)
+	tStructPtrNIH := pkg.AddStructType("main.WrapPtrNIH", []goir.FieldDesc{{Name: "P", TypeID: tPtrNIH}})
+	tReg := pkg.AddStructType("main.Reg", []goir.FieldDesc{{Name: "X", TypeID: tInt}})
+
+	if goir.IsDirectIface(pkg.Type(tPtrNIH)) || !goir.IsDirectIface(pkg.Type(tPtrPtrNIH)) ||
+		goir.IsDirectIface(pkg.Type(tArr1PtrNIH)) || goir.IsDirectIface(pkg.Type(tStructPtrNIH)) {
+		t.Fatal("IsDirectIface mismatch for *NIH / **NIH / [1]*NIH / struct{P *NIH}")
+	}
+
+	mGetSig := pkg.AddFuncType(nil, []goir.TypeID{tInt}, directive.CallConvGo, false)
+	_ = pkg.AddInterfaceType("main.Getter", []goir.MethodDesc{{Name: "Get", SigID: mGetSig}})
+	_ = pkg.AddInterfaceType("main.ValGetter", []goir.MethodDesc{{Name: "Val", SigID: mGetSig}})
+
+	fbPtr := pkg.NewFuncBuilder("(*main.NIH).Get", pkg.AddFuncType([]goir.TypeID{tPtrNIH}, []goir.TypeID{tInt}, directive.CallConvGo, false))
+	bPtr := fbPtr.AddBlock()
+	fbPtr.SetBlock(bPtr, goir.Ret(fbPtr.AddConstInt(bPtr, tInt, 42)))
+	pkg.AddFunc(fbPtr)
+
+	fbVal := pkg.NewFuncBuilder("(main.NIH).Val", pkg.AddFuncType([]goir.TypeID{tNIH}, []goir.TypeID{tInt}, directive.CallConvGo, false))
+	bVal := fbVal.AddBlock()
+	fbVal.SetBlock(bVal, goir.Ret(fbVal.AddConstInt(bVal, tInt, 7)))
+	pkg.AddFunc(fbVal)
+	pkg.Freeze()
+
+	cgu := lir.NewCGU("main", 8)
+	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{
+		Types:           typelayout.NewMapper(pkg, cgu, nil),
+		TypelinkVisible: func(string) bool { return true },
+		GoVersion:       "go1.27",
+	}); err != nil || cgu.Verify() != nil {
+		t.Fatalf("reflectdata.Lower/Verify: err=%v verify=%v", err, cgu.Verify())
+	}
+
+	findGlobal := func(c *lir.CGU, tid goir.TypeID) *lir.Global {
+		t.Helper()
+		sym := reflectdata.TypeSymbol("main", pkg.Type(tid))
+		for i := range c.Globals {
+			if c.Globals[i].Sym == sym {
+				return &c.Globals[i]
+			}
+		}
+		t.Fatalf("missing descriptor %q", sym)
+		return nil
+	}
+
+	const directBit, nihBit = 1 << 5, 1 << 7
+	if g := findGlobal(cgu, tNIH); g.Data[20]&nihBit == 0 {
+		t.Errorf("NIH TFlag=%#x missing TFlagNotInHeap", g.Data[20])
+	}
+	if g := findGlobal(cgu, tReg); g.Data[20]&nihBit != 0 {
+		t.Errorf("Reg TFlag=%#x unexpectedly sets TFlagNotInHeap", g.Data[20])
+	}
+	gPtr := findGlobal(cgu, tPtrNIH)
+	if gPtr.Data[20]&(directBit|nihBit) != 0 || string(gPtr.Data[8:16]) != "\x00\x00\x00\x00\x00\x00\x00\x00" {
+		t.Errorf("*NIH Go 1.27 descriptor: TFlag=%#x PtrBytes=%x", gPtr.Data[20], gPtr.Data[8:16])
+	}
+	cgu125 := lir.NewCGU("main", 8)
+	if err := reflectdata.Lower(pkg, cgu125, reflectdata.Options{GoVersion: "go1.25"}); err != nil {
+		t.Fatalf("reflectdata.Lower go1.25: %v", err)
+	}
+	if g := findGlobal(cgu125, tPtrNIH); g.Data[23]&directBit != 0 {
+		t.Errorf("*NIH Go 1.25 Kind_=%#x must clear KindDirectIface", g.Data[23])
+	}
+
+	ptrThunk := cgu.Func(reflectdata.ThunkSymbol("(*main.NIH).Get"))
+	if ptrThunk == nil {
+		t.Fatal("missing indirect pointer-receiver thunk")
+	}
+	hasPtrCall := false
+	for _, sym := range collectFuncCallSyms(ptrThunk) {
+		if sym == "runtime.rtPanicWrap" {
+			t.Fatal("pointer-receiver thunk must not call runtime.rtPanicWrap")
+		}
+		if sym == "(*main.NIH).Get" {
+			hasPtrCall = true
+		}
+	}
+	if !hasPtrCall {
+		t.Fatal("pointer-receiver thunk did not call (*main.NIH).Get")
+	}
+
+	valThunk := cgu.Func(reflectdata.PtrIndirectThunkSymbol("(main.NIH).Val"))
+	if valThunk == nil {
+		t.Fatal("missing indirect promoted value-receiver thunk")
+	}
+	var hasWrap, hasValCall bool
+	for _, sym := range collectFuncCallSyms(valThunk) {
+		hasWrap = hasWrap || sym == "runtime.rtPanicWrap"
+		hasValCall = hasValCall || sym == "(main.NIH).Val"
+	}
+	if !hasWrap || !hasValCall {
+		t.Fatalf("promoted val thunk: hasWrap=%v hasValCall=%v, want true/true", hasWrap, hasValCall)
+	}
+}

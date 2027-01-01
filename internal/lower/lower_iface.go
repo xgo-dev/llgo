@@ -215,7 +215,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 			// zero stack box slot, and zero runtime.convT call.
 			dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.gcZeroBase")
 			isStaticBox = true
-		} else if isSingleGoPtrKind(argGo.Type()) {
+		} else if goir.IsDirectIface(argGo.Type()) && isSingleGoPtrKind(argGo.Type()) {
 			dataPtr = argVal
 		} else if goir.IsDirectIface(argGo.Type()) {
 			if path, ok := fl.tl.tm.DirectIfaceLeafPath(argGo.Type()); ok {
@@ -249,6 +249,9 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 				// Non-escaping interface boxing: reuse entry-block stack boxSlot directly.
 				dataPtr = boxSlot
 			} else {
+				if srcT.Valid() && srcT.IsNotInHeap() {
+					return fl.notInHeapBoxErr(srcT)
+				}
 				dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.convT", rttiPtr, boxSlot)
 				fl.lirFn.Value(dataPtr).AddFlags(lir.FlagNoUnwind)
 				var ka []ssa.ValueID
@@ -258,6 +261,9 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 				fl.markSafepoint(dataPtr, ka)
 			}
 		} else {
+			if srcT.Valid() && srcT.IsNotInHeap() {
+				return fl.notInHeapBoxErr(srcT)
+			}
 			// Large aggregate boxing: argVal is already a pointer to the value.
 			dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.convT", rttiPtr, argVal)
 			fl.lirFn.Value(dataPtr).AddFlags(lir.FlagNoUnwind)
@@ -450,7 +456,7 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		if targetT.Size() == 0 {
 			return fl.lirFn.AddValue(blk, lir.OpConstZero, dstPhys, 0, "")
 		}
-		if isSingleGoPtrKind(targetT) {
+		if goir.IsDirectIface(targetT) && isSingleGoPtrKind(targetT) {
 			return data
 		}
 		if goir.IsDirectIface(targetT) {
