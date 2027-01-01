@@ -127,7 +127,11 @@ func gcReleaseSmallSpan(sp *gcSpan) {
 	sp.idleCycles = 0
 	sp.scavenged = 0
 	if !gcIsNativeOS() {
-		if sp.spanBytes == gcSmallSpan16K {
+		if sp.spanBytes == gcSmallSpan4K {
+			sp.poolNext = gcIdleSmall4K
+			gcIdleSmall4K = sp
+			gcIdleSmall4KCount++
+		} else if sp.spanBytes == gcSmallSpan16K {
 			sp.poolNext = gcIdleSmall16K
 			gcIdleSmall16K = sp
 			gcIdleSmall16KCount++
@@ -234,6 +238,10 @@ func gcScavengeDetachedSpansUnlocked(scavList *gcSpan) {
 		sp.poolNext = nil
 		if sp.kind == gcSpanLarge {
 			gcPushIdleLargeLocked(sp)
+		} else if sp.spanBytes == gcSmallSpan4K {
+			sp.poolNext = gcIdleSmall4K
+			gcIdleSmall4K = sp
+			gcIdleSmall4KCount++
 		} else if sp.spanBytes == gcSmallSpan16K {
 			sp.poolNext = gcIdleSmall16K
 			gcIdleSmall16K = sp
@@ -254,6 +262,8 @@ func gcScavengeDetachedSpansUnlocked(scavList *gcSpan) {
 //go:nosplit
 //go:nowritebarrierrec
 func gcDrainNativeIdleSpans() {
+	gcDrainIdleSpanList(&gcIdleSmall4K)
+	gcIdleSmall4KCount = 0
 	gcDrainIdleSpanList(&gcIdleSmall16K)
 	gcIdleSmall16KCount = 0
 	gcDrainIdleSpanList(&gcIdleSmall64K)

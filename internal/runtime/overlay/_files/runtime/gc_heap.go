@@ -12,7 +12,8 @@ import "unsafe"
 const (
 	gcNumSizeClasses = 24
 	gcMaxSmallSize   = 32768
-	gcSmallSpan16K   = 16384 // Classes 0..17 (8..4096 B), max 2048 slots
+	gcSmallSpan4K    = 4096  // Bare-metal classes 0..17, compact spans
+	gcSmallSpan16K   = 16384 // Native classes 0..17 (8..4096 B), max 2048 slots
 	gcSmallSpan64K   = 65536 // Classes 18..23 (6144..32768 B), 2..10 slots
 	gcBitmapWords    = 32    // 32 * 64 = 2048 max slots per small span
 
@@ -115,8 +116,10 @@ var (
 	gcLargeSpans *gcSpan
 
 	// Empty small-span recycle lists (protected by gcHeapLock).
+	gcIdleSmall4K       *gcSpan
 	gcIdleSmall16K      *gcSpan
 	gcIdleSmall64K      *gcSpan
+	gcIdleSmall4KCount  uint32
 	gcIdleSmall16KCount uint32
 	gcIdleSmall64KCount uint32
 
@@ -157,6 +160,9 @@ func gcSmallSpanBytes(cls int) uintptr {
 		return gcSmallSpan64K
 	}
 	if cls <= 17 {
+		if gcCompactSmallSpanBytes != 0 {
+			return gcCompactSmallSpanBytes
+		}
 		return gcSmallSpan16K
 	}
 	return gcSmallSpan64K

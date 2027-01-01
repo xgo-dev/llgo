@@ -254,7 +254,8 @@ func gcMemLimitHeadroom(goal uint64) uint64 {
 //
 //go:nosplit
 func gcIdlePoolBytesLocked() uint64 {
-	return uint64(gcIdleSmall16KCount)*uint64(gcSmallSpan16K) +
+	return uint64(gcIdleSmall4KCount)*uint64(gcSmallSpan4K) +
+		uint64(gcIdleSmall16KCount)*uint64(gcSmallSpan16K) +
 		uint64(gcIdleSmall64KCount)*uint64(gcSmallSpan64K) +
 		gcIdleLargeBytes
 }
@@ -485,6 +486,7 @@ func gcTrimIdleToBudgetLocked(budget uint64) {
 		gcDrainNativeIdleSpans()
 		return
 	}
+	gcIdleSmall4KCount, budget = gcTrimListToBudgetLocked(&gcIdleSmall4K, budget)
 	gcIdleSmall16KCount, budget = gcTrimListToBudgetLocked(&gcIdleSmall16K, budget)
 	gcIdleSmall64KCount, budget = gcTrimListToBudgetLocked(&gcIdleSmall64K, budget)
 	mask := gcIdleLargeMask

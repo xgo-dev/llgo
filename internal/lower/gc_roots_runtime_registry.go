@@ -289,6 +289,7 @@ var runtimeGCRootRegistry = map[string]RuntimeGCRootEntry{
 	"runtime.gcFinObjIdx":         rtUnmanaged("unmanaged osAllocPages hash index mapping object addresses to finalizer table slots"),
 	"runtime.gcFreeSpanHdrs":      rtUnmanaged("unmanaged GC span header free list"),
 	"runtime.gcIdleLarge":         rtUnmanaged("unmanaged GC large-span idle page cache"),
+	"runtime.gcIdleSmall4K":       rtUnmanaged("unmanaged bare-metal GC 4KiB idle span cache"),
 	"runtime.gcIdleSmall16K":      rtUnmanaged("unmanaged GC 16KiB idle span cache"),
 	"runtime.gcIdleSmall64K":      rtUnmanaged("unmanaged GC 64KiB idle span cache"),
 	"runtime.gcLargeSpans":        rtUnmanaged("unmanaged GC large-span metadata list"),

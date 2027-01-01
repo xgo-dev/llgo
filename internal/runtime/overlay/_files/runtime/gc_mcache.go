@@ -241,7 +241,14 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 		return sp
 	}
 	var sp *gcSpan
-	if spanBytes == gcSmallSpan16K && gcIdleSmall16K != nil {
+	if spanBytes == gcSmallSpan4K && gcIdleSmall4K != nil {
+		sp = gcIdleSmall4K
+		gcIdleSmall4K = sp.poolNext
+		sp.poolNext = nil
+		if gcIdleSmall4KCount > 0 {
+			gcIdleSmall4KCount--
+		}
+	} else if spanBytes == gcSmallSpan16K && gcIdleSmall16K != nil {
 		sp = gcIdleSmall16K
 		gcIdleSmall16K = sp.poolNext
 		sp.poolNext = nil

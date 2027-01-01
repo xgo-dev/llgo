@@ -8,6 +8,22 @@ import (
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 )
 
+func TestRuntimeIdleSpanCachesAreUnmanaged(t *testing.T) {
+	for _, sym := range []string{
+		"runtime.gcIdleSmall4K",
+		"runtime.gcIdleSmall16K",
+		"runtime.gcIdleSmall64K",
+	} {
+		entry, ok := runtimeGCRootRegistry[sym]
+		if !ok {
+			t.Fatalf("runtimeGCRootRegistry missing %s", sym)
+		}
+		if entry.Class != RuntimeGCRootUnmanaged {
+			t.Fatalf("%s class = %s, want Unmanaged", sym, entry.Class)
+		}
+	}
+}
+
 func TestClassifyGCTrackedGlobalRejectsZeroOrInvalidClass(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
