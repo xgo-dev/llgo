@@ -163,6 +163,9 @@ func (c *cancelRaceFrontCompiler) CompilePackage(ctx context.Context, req *compi
 	}
 	res, err := c.Local.CompilePackage(ctx, req)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			c.onceCanceled.Do(func() { close(c.depGoIRCanceled) })
+		}
 		return res, err
 	}
 	// After L1 export has unblocked main, stay busy in GoIR until frontCtx
