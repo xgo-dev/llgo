@@ -305,6 +305,13 @@ static const osal_exc_reg_t s_exc_regs_exc[] = {
     {"t6", 29},
 };
 
+static int osal_exc_readable(uint32_t addr, uint32_t len) {
+    if (addr >= 0x2f000000u && addr < 0x2f080000u && len <= 0x2f080000u - addr) return 1;
+    if (addr >= 0x2f800000u && addr < 0x2f850000u && len <= 0x2f850000u - addr) return 1;
+    if (addr >= 0x40000000u && addr < 0x44000000u && len <= 0x44000000u - addr) return 1;
+    return 0;
+}
+
 __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp, uint32_t frame) {
     static const char hex[] = "0123456789abcdef";
     extern void llgo_early_write(const char *s, uint32_t n);
@@ -334,7 +341,7 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp, uint32_t fram
     }
     b[i++] = '\n';
     write(1, b, (size_t)i);
-    {
+    if (osal_exc_readable(mepc & ~1u, 2) && osal_exc_readable(mepc & ~3u, 4)) {
         uint32_t hw = *(volatile uint16_t *)(mepc & ~1u);
         uint32_t w = *(volatile uint32_t *)(mepc & ~3u);
         i = 0;
@@ -346,6 +353,8 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp, uint32_t fram
         for (int d = 7; d >= 0; d--) b[i++] = hex[(w >> (4 * d)) & 0xf];
         b[i++] = '\n';
         write(1, b, (size_t)i);
+    } else {
+        write(1, "IN unavailable\n", 15);
     }
     for (uint32_t k = 0; k < nregs; k++) {
         int idx = 0;
@@ -361,7 +370,7 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp, uint32_t fram
     /* Faulting code window: 64 bytes before and after mepc, so the ROM
      * function that dereferenced the NULL pointer can be disassembled
      * offline (the ROM region is readable, just not symbolized). */
-    {
+    if (mepc >= 0x40u && osal_exc_readable((mepc & ~3u) - 0x40u, 48u * 4u)) {
         uint32_t win = (mepc & ~3u) - 0x40u;
         for (int k = 0; k < 48; k++) {
             uint32_t addr = win + k * 4u;
