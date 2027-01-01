@@ -26,10 +26,17 @@ var bmHeapStart byte
 //llgointernal:weak
 var bmHeapEnd byte
 
+type bmFreeBlock struct {
+	next *bmFreeBlock
+	size uintptr
+}
+
 var (
+	bmHeapBase   uintptr
 	bmHeapCur    uintptr
 	bmHeapLimit  uintptr
 	bmHeapInited bool
+	bmFreeHead   uintptr
 	bmRandState  uint64 = 0x9e3779b97f4a7c15
 )
 
@@ -86,12 +93,14 @@ func bmInitHeap() {
 	start := uintptr(unsafe.Pointer(&bmHeapStart))
 	end := uintptr(unsafe.Pointer(&bmHeapEnd))
 	if start != 0 && end > start {
-		bmHeapCur = (start + 7) &^ 7
+		bmHeapBase = (start + 7) &^ 7
+		bmHeapCur = bmHeapBase
 		bmHeapLimit = end &^ 7
 		return
 	}
 	base := uintptr(unsafe.Pointer(&bmFallbackHeap[0]))
-	bmHeapCur = (base + 7) &^ 7
+	bmHeapBase = (base + 7) &^ 7
+	bmHeapCur = bmHeapBase
 	bmHeapLimit = base + uintptr(len(bmFallbackHeap))
 }
 
@@ -104,14 +113,51 @@ func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	return bmWriteHook(fd, p, n)
 }
 
+// osAllocPages allocates 8-byte-aligned memory from the bare-metal bump heap.
+// Freed ranges are kept in an address-sorted free list and coalesced, so a
+// trimmed GC span can be reused by any later allocation (including 16/64 KiB
+// spans or metadata slabs) instead of stranding the fixed bump heap. Reused
+// memory is zeroed to preserve the fresh-bump memory contract.
+//
 //go:nosplit
+//go:nowritebarrier
 func osAllocPages(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return nil
 	}
 	bmInitHeap()
 	aligned := (size + 7) &^ 7
-	if aligned < size || bmHeapCur > bmHeapLimit || aligned > bmHeapLimit-bmHeapCur {
+	if aligned < size {
+		return nil
+	}
+	minBlock := unsafe.Sizeof(bmFreeBlock{})
+	var prev *bmFreeBlock
+	for b := (*bmFreeBlock)(unsafe.Pointer(bmFreeHead)); b != nil; prev, b = b, b.next {
+		if b.size < aligned {
+			continue
+		}
+		base := unsafe.Pointer(b)
+		if b.size >= aligned+minBlock {
+			rem := (*bmFreeBlock)(unsafe.Add(base, aligned))
+			rem.next = b.next
+			rem.size = b.size - aligned
+			if prev != nil {
+				prev.next = rem
+			} else {
+				bmFreeHead = uintptr(unsafe.Pointer(rem))
+			}
+			memclrNoHeapPointers(base, aligned)
+			return base
+		}
+		if prev != nil {
+			prev.next = b.next
+		} else {
+			bmFreeHead = uintptr(unsafe.Pointer(b.next))
+		}
+		memclrNoHeapPointers(base, b.size)
+		return base
+	}
+	if bmHeapCur > bmHeapLimit || aligned > bmHeapLimit-bmHeapCur {
 		return nil
 	}
 	p := unsafe.Pointer(bmHeapCur)
@@ -122,8 +168,46 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 //go:nosplit
 func osAllocChunkSize() uintptr { return 4096 }
 
+// osFreePages returns a bump-heap range to the address-sorted free list and
+// coalesces adjacent free ranges. It is a no-op for invalid/foreign pointers.
+//
 //go:nosplit
-func osFreePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
+//go:nowritebarrier
+func osFreePages(p unsafe.Pointer, size uintptr) {
+	if p == nil || size == 0 {
+		return
+	}
+	bmInitHeap()
+	addr := uintptr(p)
+	aligned := (size + 7) &^ 7
+	if aligned < size || addr < bmHeapBase || addr >= bmHeapCur || aligned > bmHeapCur-addr {
+		return
+	}
+	if aligned < unsafe.Sizeof(bmFreeBlock{}) {
+		return
+	}
+	var prev *bmFreeBlock
+	cur := (*bmFreeBlock)(unsafe.Pointer(bmFreeHead))
+	for cur != nil && uintptr(unsafe.Pointer(cur)) < addr {
+		prev = cur
+		cur = cur.next
+	}
+	blk := (*bmFreeBlock)(p)
+	blk.next, blk.size = cur, aligned
+	if prev != nil {
+		prev.next = blk
+	} else {
+		bmFreeHead = uintptr(unsafe.Pointer(blk))
+	}
+	if cur != nil && addr+aligned == uintptr(unsafe.Pointer(cur)) {
+		blk.size += cur.size
+		blk.next = cur.next
+	}
+	if prev != nil && uintptr(unsafe.Pointer(prev))+prev.size == addr {
+		prev.size += blk.size
+		prev.next = blk.next
+	}
+}
 
 //go:nosplit
 //go:nowritebarrierrec

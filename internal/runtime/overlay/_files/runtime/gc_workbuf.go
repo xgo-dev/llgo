@@ -278,6 +278,12 @@ func gcMergeNewSpansSTW() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 		}
 		gcSpanIdxCap = actualCap
 		gcSpanIdxOSB = newBytes
+		if uint64(oldBytes) <= gcOSHeapBytes {
+			gcOSHeapBytes -= uint64(oldBytes)
+		} else {
+			gcOSHeapBytes = 0
+		}
+		gcOSHeapBytes += uint64(newBytes)
 	}
 	rtAtomicStorePtr(&gcMarkNewSpans, nil)
 	rtAtomicStore32(&gcMarkNewSpanCount, 0)

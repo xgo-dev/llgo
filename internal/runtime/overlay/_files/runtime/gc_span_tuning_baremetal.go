@@ -2,6 +2,15 @@
 
 package runtime
 
-// gcCompactSmallSpanBytes selects the compact small-object span size for
-// classes 0..17 on bare-metal heaps. Native heaps retain the 16 KiB span.
-const gcCompactSmallSpanBytes uintptr = 4096
+// Compact bare-metal small-object spans and metadata sizing. On 32-bit
+// embedded targets a 4 KiB span has at most 512 slots, so eight bitmap words
+// per alloc/mark bitmap suffice; the smaller gcSpan header and header slab
+// keep the per-span metadata budget proportional to 4 KiB spans.
+const (
+	gcCompactSmallSpanBytes uintptr = 4096
+	gcSpanHdrSlabBytes      uintptr = 4096
+	gcBitmapWords                   = 8
+	gcSpanBootLen                   = 16
+	gcSpanIdxBootLen                = 512
+	gcPageCacheShift                = 12 // 4 KiB page granularity for compact spans
+)

@@ -483,7 +483,7 @@ func gcTrimListToBudgetLocked(head **gcSpan, budget uint64) (uint32, uint64) {
 //go:nosplit
 func gcTrimIdleToBudgetLocked(budget uint64) {
 	if budget == 0 {
-		gcDrainNativeIdleSpans()
+		gcDrainIdleSpans()
 		return
 	}
 	gcIdleSmall4KCount, budget = gcTrimListToBudgetLocked(&gcIdleSmall4K, budget)
@@ -499,7 +499,7 @@ func gcTrimIdleToBudgetLocked(budget uint64) {
 		kept, budget = gcTrimListToBudgetLocked(&gcIdleLarge[b], budget)
 		if kept > 0 {
 			newMask |= uint64(1) << uint64(b)
-			keptBytes += uint64(kept) * (uint64(b+1) << gcPageCacheShift)
+			keptBytes += uint64(kept) * (uint64(b+1) << gcIdleLargeBucketShift)
 		}
 	}
 	gcIdleLargeMask = newMask
@@ -661,7 +661,7 @@ func rtSetMemoryLimit(in int64) int64 {
 	var deadList *gcSpan
 	needGC := false
 	if newLim < gcMemLimitOff && lowered {
-		if gcIsNativeOS() && rtAtomicLoad32(&gcPhase) == gcPhaseOff && gcPendingMappedBytesLocked() > newLim {
+		if gcShouldTrimIdleSpans() && rtAtomicLoad32(&gcPhase) == gcPhaseOff && gcPendingMappedBytesLocked() > newLim {
 			idleCap := gcMemLimitIdleCapLocked(newLim)
 			if gcIdlePoolBytesLocked() > idleCap {
 				gcTrimIdleToBudgetLocked(idleCap)

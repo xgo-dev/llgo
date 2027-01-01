@@ -11,10 +11,13 @@ const (
 	gcMinTargetNative       uint64 = 4 << 20  // 4 MiB minimum trigger on native (matches Go runtime floor)
 	gcMinTargetFreestanding uint64 = 64 << 10 // 64 KiB minimum trigger on Wasm/freestanding
 
-	gcIdleWarmMinBytes  uint64 = 4 << 20   // 4 MiB hot churn headroom on native OS
-	gcIdleWarmMaxBytes  uint64 = 64 << 20  // 64 MiB warm cap (scales with live * GOGC; drops on burst collapse)
-	gcIdleAgedFloorByte uint64 = 512 << 10 // 512 KiB steady-state floor after >=2 idle cycles
-	gcScavBatchCap      uint32 = 32        // Cap per-cycle madvise batch so STW #2 never stalls
+	gcIdleWarmMinBytes          uint64 = 4 << 20   // 4 MiB hot churn headroom on native OS
+	gcIdleWarmMaxBytes          uint64 = 64 << 20  // 64 MiB warm cap (scales with live * GOGC; drops on burst collapse)
+	gcIdleAgedFloorByte         uint64 = 512 << 10 // 512 KiB steady-state floor after >=2 idle cycles
+	gcIdleWarmMinFreestanding   uint64 = 32 << 10  // 32 KiB bounded idle headroom on compact bare metal
+	gcIdleWarmMaxFreestanding   uint64 = 32 << 10  // 32 KiB hard warm cap
+	gcIdleAgedFloorFreestanding uint64 = 8 << 10   // 8 KiB steady-state floor after >=2 idle cycles
+	gcScavBatchCap              uint32 = 32        // Cap per-cycle madvise batch so STW #2 never stalls
 )
 
 var (
@@ -127,19 +130,41 @@ func gcReleaseSmallSpan(sp *gcSpan) {
 	sp.idleCycles = 0
 	sp.scavenged = 0
 	if !gcIsNativeOS() {
-		if sp.spanBytes == gcSmallSpan4K {
+		if gcCompactSmallSpanBytes == 0 {
+			if sp.spanBytes == gcSmallSpan4K {
+				sp.poolNext = gcIdleSmall4K
+				gcIdleSmall4K = sp
+				gcIdleSmall4KCount++
+			} else if sp.spanBytes == gcSmallSpan16K {
+				sp.poolNext = gcIdleSmall16K
+				gcIdleSmall16K = sp
+				gcIdleSmall16KCount++
+			} else {
+				sp.poolNext = gcIdleSmall64K
+				gcIdleSmall64K = sp
+				gcIdleSmall64KCount++
+			}
+			return
+		}
+		if sp.spanBytes == gcSmallSpan4K && gcIdleSmall4KCount < gcBaremetalIdle4KCap {
 			sp.poolNext = gcIdleSmall4K
 			gcIdleSmall4K = sp
 			gcIdleSmall4KCount++
-		} else if sp.spanBytes == gcSmallSpan16K {
+			return
+		}
+		if sp.spanBytes == gcSmallSpan16K && gcIdleSmall16KCount < gcBaremetalIdle16KCap {
 			sp.poolNext = gcIdleSmall16K
 			gcIdleSmall16K = sp
 			gcIdleSmall16KCount++
-		} else {
+			return
+		}
+		if sp.spanBytes == gcSmallSpan64K && gcIdleSmall64KCount < gcBaremetalIdle64KCap {
 			sp.poolNext = gcIdleSmall64K
 			gcIdleSmall64K = sp
 			gcIdleSmall64KCount++
+			return
 		}
+		gcQueueDeadSpan(sp)
 		return
 	}
 	if sp.spanBytes == gcSmallSpan16K && gcIdleSmall16KCount < gcNativeIdle16KCap {
@@ -256,12 +281,12 @@ func gcScavengeDetachedSpansUnlocked(scavList *gcSpan) {
 	gcHeapLock.unlock()
 }
 
-// gcDrainNativeIdleSpans moves all pooled idle spans onto gcDeadSpans.
+// gcDrainIdleSpans moves all pooled idle spans onto gcDeadSpans.
 // Caller holds gcHeapLock or STW.
 //
 //go:nosplit
 //go:nowritebarrierrec
-func gcDrainNativeIdleSpans() {
+func gcDrainIdleSpans() {
 	gcDrainIdleSpanList(&gcIdleSmall4K)
 	gcIdleSmall4KCount = 0
 	gcDrainIdleSpanList(&gcIdleSmall16K)
@@ -279,7 +304,7 @@ func gcScavengeAllIdleUnlocked() {
 	gcHeapLock.lock()
 	var deadList *gcSpan
 	if rtAtomicLoad32(&gcPhase) == gcPhaseOff {
-		gcDrainNativeIdleSpans()
+		gcDrainIdleSpans()
 		deadList = gcDetachDeadSpansLocked()
 	}
 	gcHeapLock.unlock()
@@ -321,7 +346,7 @@ func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *
 				agedFloor -= sz
 				warmBudget -= sz
 				sp.idleCycles++
-			} else if sp.scavenged == 0 && scavCount < gcScavBatchCap {
+			} else if gcIsNativeOS() && sp.scavenged == 0 && scavCount < gcScavBatchCap {
 				warmBudget -= sz
 				sp.idleCycles++
 				sp.poolNext = scavOut
@@ -494,12 +519,15 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 	}
 
 	var scavList *gcSpan
-	if gcIsNativeOS() {
+	if gcShouldTrimIdleSpans() {
 		warmBudget := gcIdleWarmBudget()
 		if gcLiveBytes == 0 || warmBudget == 0 {
-			gcDrainNativeIdleSpans()
+			gcDrainIdleSpans()
 		} else {
 			agedFloor := gcIdleAgedFloorByte
+			if gcCompactSmallSpanBytes != 0 {
+				agedFloor = gcIdleAgedFloorFreestanding
+			}
 			if gcMemLimitUnderPressureLocked() {
 				agedFloor = 0
 			} else if agedFloor > warmBudget {
@@ -508,7 +536,8 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 			var scavCount uint32
 			warmBudget, agedFloor, scavList, scavCount = gcTrimIdleLargeLocked(warmBudget, agedFloor, scavList, scavCount)
 			gcIdleSmall64KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall64K, warmBudget, agedFloor, scavList, scavCount)
-			gcIdleSmall16KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount)
+			gcIdleSmall16KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount)
+			gcIdleSmall4KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall4K, warmBudget, agedFloor, scavList, scavCount)
 		}
 	}
 	rtAtomicStore64(&gcMarkedBytes, gcLiveBytes)
