@@ -4,7 +4,7 @@
  *
  * Designed for low-SRAM embedded targets:
  *   - Client-only (no server / DTLS / debug strings / error tables)
- *   - 16 KiB RX buffer (standards-compliant for public HTTPS servers) +
+ *   - 8 KiB RX buffer (fits the C3 WiFi arena shared with the radio blob) +
  *     4 KiB TX buffer + variable buffer length (saves ~12 KiB SRAM/conn)
  *   - Hardware TRNG via MBEDTLS_PSA_CRYPTO_EXTERNAL_RNG (near-zero static BSS)
  *   - Certificate date checks are compiled in (MBEDTLS_HAVE_TIME_DATE in
@@ -43,7 +43,7 @@
 #define MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED
 
 /* Memory-tuned I/O buffers */
-#define MBEDTLS_SSL_IN_CONTENT_LEN  16384
+#define MBEDTLS_SSL_IN_CONTENT_LEN  8192
 #define MBEDTLS_SSL_OUT_CONTENT_LEN 4096
 #define MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH
 

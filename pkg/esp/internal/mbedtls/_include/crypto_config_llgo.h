@@ -59,6 +59,7 @@
 #define PSA_WANT_KEY_TYPE_RSA_PUBLIC_KEY    1
 #define PSA_WANT_KEY_TYPE_RSA_KEY_PAIR_BASIC 1
 #define PSA_WANT_ALG_RSA_PKCS1V15_SIGN      1
+#define PSA_WANT_ALG_RSA_PKCS1V15_CRYPT     1
 #define PSA_WANT_ALG_RSA_PSS                1
 #define PSA_WANT_ALG_RSA_OAEP               1
 
