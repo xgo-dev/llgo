@@ -1,3 +1,5 @@
+//go:build llgo && baremetal && esp32s31
+
 #if defined(__riscv) && defined(ESPRADIO_S31)
 /* Link-time address of the blob's assoc-timeout timer callback.
  * Exposed as a data word so the Go osal timer arm path can compare the

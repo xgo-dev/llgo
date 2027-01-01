@@ -1,3 +1,5 @@
+//go:build llgo && baremetal && esp32s31
+
 #if defined(__riscv) && defined(ESPRADIO_S31)
 /* Bare-metal ESP32-S31 WiFi 6 driver glue and lwIP OSAL bridge.
  *

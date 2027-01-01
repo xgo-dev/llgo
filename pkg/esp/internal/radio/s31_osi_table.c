@@ -1,3 +1,5 @@
+//go:build llgo && baremetal && esp32s31
+
 #if defined(__riscv) && defined(ESPRADIO_S31)
 /* The wifi_osi_funcs v9 table for the S31 WiFi link.
  *

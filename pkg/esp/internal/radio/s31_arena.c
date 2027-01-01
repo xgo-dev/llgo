@@ -1,3 +1,5 @@
+//go:build llgo && baremetal && esp32s31
+
 #if defined(__riscv) && defined(ESPRADIO_S31)
 #include <stdint.h>
 

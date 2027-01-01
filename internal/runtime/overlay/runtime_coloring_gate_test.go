@@ -368,6 +368,7 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 		"rtStepG": true, "rtStepGResume": true, "rtRunCoroChain": true, "coroswitch": true, "rtCoroStepOnce": true, "rtInitMainThread": true,
 		"rtCurrentG": true, "rtWorkerEntry": true, "rtSysmonEntry": true,
 		"rtRunMain": true, "rtAttachForeignM": true,
+		"rtVendorCallbackSuspend": true, "rtVendorCallbackResume": true,
 		"cgocallbackEnter": true, "cgocallbackExit": true, "cgocallbackUnwind": true,
 	}
 	allowedCStateWriters := map[string]bool{

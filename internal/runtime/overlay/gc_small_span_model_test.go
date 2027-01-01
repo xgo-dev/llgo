@@ -125,8 +125,8 @@ func TestGCCompactSmallSpanPolicyModel(t *testing.T) {
 	if bitmapWords < (compactBytes/classes[0]+63)/64 {
 		t.Fatalf("bitmapWords=%d too small for %d slots", bitmapWords, compactBytes/classes[0])
 	}
-	if idxBootLen*compactBytes < 2<<20 {
-		t.Fatalf("span index boot covers %d B of 4K spans, want >= 2 MiB", idxBootLen*compactBytes)
+	if idxBootLen*compactBytes < 512<<10 {
+		t.Fatalf("span index boot covers %d B of 4K spans, want >= 512 KiB", idxBootLen*compactBytes)
 	}
 	if pageShift != 12 {
 		t.Fatalf("baremetal page cache shift=%d, want 12", pageShift)

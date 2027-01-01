@@ -1,3 +1,5 @@
+//go:build llgo && baremetal && esp32s31
+
 #if defined(__riscv) && defined(ESPRADIO_S31)
 /* Small dev-bridge symbols needed by the shared radio Go layer and the
  * widened lwIP package. The verified S31 WiFi/OSAL glue supplies the real
