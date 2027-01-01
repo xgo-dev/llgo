@@ -8,7 +8,6 @@ package bluedroid
 // queries, the esp-timer wall clock aliases).
 
 import (
-	"sync"
 	"time"
 	"unsafe"
 )
@@ -46,7 +45,7 @@ func osalSemCount(h uintptr) int32 {
 // pointer value alone).
 
 var (
-	timerBoxMu sync.Mutex
+	timerBoxMu coopLock
 	timerBoxes [][]byte
 )
 

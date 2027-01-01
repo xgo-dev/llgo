@@ -3,7 +3,6 @@
 package bluedroid
 
 import (
-	"sync"
 	_ "unsafe"
 )
 
@@ -29,7 +28,7 @@ func rtCurrentGoid() uint64
 // taskSlots maps goroutine identity -> the blob task handle this goroutine is
 // currently masquerading as (set by the task trampoline and by apiCall).
 var taskSlots = make(map[uintptr]uintptr, 128)
-var taskSlotsMu sync.Mutex
+var taskSlotsMu coopLock
 
 func gid() uintptr {
 	return uintptr(rtCurrentGoid())

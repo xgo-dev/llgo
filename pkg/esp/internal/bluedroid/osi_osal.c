@@ -1708,25 +1708,18 @@ uint32_t llgo_osal_slowclk_cal_get(void) {
 
 /* ---- random ---- */
 
-/* TRNG data register (DR_REG_TRNG_BASE + 0x0, pinned IDF reg_base.h
- * 0x20814000). Each read yields entropy once the TRNG clock is on; the WiFi
- * stack calls these around PHY enable, whose clock gates ride the PHY port
- * (see the phy_enable stub note). The emu synthesizes TRNG data.
- */
 #define OSAL_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
-/* Random source. The blob pulls draws back to back and expects two
- * properties at once:
- *   - consecutive draws must differ: the ESP-NOW vendor action frame
- *     builder (ieee80211_add_action_vendor_spec_esp) retries until a draw
- *     differs from the previous one, so a constant source spins there
- *     forever;
- *   - the low 16 bits must stay all ones: ROM lmacTxFrame derives each
- *     frame's TXOP grant width from (rand & ((1 << w) - 1)) and stores it
- *     in a halfword, so a zero draw for the queue's width drops frames
- *     (a uniform random source lost about 1/8 of the frames with w = 3).
- * A 16-bit sequence counter in the high half satisfies both without
- * trusting the TRNG register. Non-security use only. */
+/* OSI random callbacks.  _get_random/_random and the direct esp_random /
+ * esp_fill_random symbols feed the WPA supplicant and use the trusted LP TRNG
+ * provider (entropy_s31.c).  _rand is the net80211 TXOP/ESP-NOW jitter slot:
+ * its low 16 bits must stay all ones because ROM lmacTxFrame derives the
+ * TXOP grant width from rand & ((1<<w)-1), and consecutive draws must differ
+ * because the ESP-NOW action builder retries until they do.  Keep the proven
+ * sequence here; it is not a security source. */
+extern int espradio_entropy_fill(void *buf, size_t len);
+extern uint32_t espradio_entropy_u32(void);
+
 uint32_t llgo_osal_rand(void) {
     static uint32_t s_seq;
     s_seq++;
@@ -1734,17 +1727,17 @@ uint32_t llgo_osal_rand(void) {
 }
 
 unsigned long llgo_osal_random(void) {
-    return llgo_osal_rand();
+    return (unsigned long)llgo_osal_rand();
 }
 
 int llgo_osal_get_random(uint8_t *buf, size_t len) {
-    for (size_t i = 0; i < len; i += 4) {
-        uint32_t w = llgo_osal_rand();
-        for (size_t j = 0; j < 4 && i + j < len; j++) {
-            buf[i + j] = (uint8_t)(w >> (8 * j));
-        }
+    if (len == 0) {
+        return 0;
     }
-    return 0;
+    if (buf == NULL) {
+        return -1;
+    }
+    return espradio_entropy_fill(buf, len) == 0 ? 0 : -1;
 }
 
 /* ---- MAC ---- */
@@ -3061,10 +3054,6 @@ extern int __real_phy_change_channel(uint8_t chan, uint8_t second, uint8_t mode)
 unsigned llgo_chm_chan_calls;
 
 int __wrap_phy_change_channel(uint8_t chan, uint8_t second, uint8_t mode) {
-    extern int ets_printf(const char *, ...);
     llgo_chm_chan_calls++;
-    int rc = __real_phy_change_channel(chan, second, mode);
-    ets_printf("[chm] call n=%u chan=%u sec=%u mode=%u rc=%d\n",
-        llgo_chm_chan_calls, chan, second, mode, rc);
-    return rc;
+    return __real_phy_change_channel(chan, second, mode);
 }

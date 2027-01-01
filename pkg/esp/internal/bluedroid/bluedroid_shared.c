@@ -62,15 +62,9 @@ static void bd_unlock(void) {
 }
 
 void llgo_bluedroid_idle(void) {
-    /* On esp-emu (eFuse MAC words == 0 or emulator test prefix 24:0a:c4:00:00:xx),
-     * wfi yields to the emulator's virtual HCI controller. On real silicon without
-     * a periodic timer IRQ, wfi would stall the cooperative Go scheduler forever. */
-    uint32_t mac0 = *(volatile uint32_t *)0x20715050u;
-    uint32_t mac1 = *(volatile uint32_t *)0x20715054u;
-    if ((mac0 | (mac1 & 0xFFFFu)) == 0 ||
-        ((mac1 & 0xFFFFu) == 0x240au && (mac0 >> 8) == 0xc40000u)) {
-        __asm__ volatile("wfi");
-    }
+    /* The cooperative scheduler has no periodic timer interrupt on S31; wfi
+     * here parks the calling vendor task until some unrelated interrupt
+     * arrives, which stalls the timer service. Yield explicitly instead. */
 }
 
 /* Scheduler run-queue lock: the blob's host-side tasks run on the second

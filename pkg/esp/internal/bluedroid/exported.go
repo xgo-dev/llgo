@@ -3,8 +3,6 @@
 package bluedroid
 
 import (
-	"runtime"
-	"sync"
 	"time"
 	"unsafe"
 
@@ -46,11 +44,7 @@ func osalCritExit() { critExit() }
 //export llgo_osal_yield
 func osalYield() {
 	if critDepth == 0 {
-		if vendortask.Active() {
-			vendortask.Yield()
-		} else {
-			runtime.Gosched()
-		}
+		cgoCallbackStep()
 	}
 }
 
@@ -145,9 +139,14 @@ func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int3
 	t.fn, t.arg = fn, param
 	_, top := backingStack(depth)
 	t.tcb = &taskTCB{topOfStack: top}
+	t.ready.Store(0)
 	go func() {
 		prev := setCurTask(t.id)
-		close(t.started) // creator may proceed once identity is installed
+		t.ready.Store(1) // creator may proceed once identity is installed
+		depth := depth
+		if depth < 8192 {
+			depth = 8192
+		}
 		vendortask.Run(unsafe.Pointer(t.fn), unsafe.Pointer(t.arg), depth)
 		setCurTask(prev)
 		// Library task body exited (e.g. osi_thread_run after osi_thread_stop).
@@ -155,7 +154,11 @@ func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int3
 		// reclaimed on repeated Init/Deinit cycles.
 		tombstone(t)
 	}()
-	<-t.started
+	// A synchronous C->Go export cannot park on a channel: step the
+	// scheduler until the new task goroutine has installed its identity.
+	for t.ready.Load() == 0 {
+		cgoCallbackWait()
+	}
 	storeHandle(handleOut, uintptr(unsafe.Pointer(t.tcb)))
 	return 1 // true, matching IDF's adapter return convention
 }
@@ -196,10 +199,11 @@ func osalTaskDelay(tickMs uint32) {
 	}
 	prev := curTaskValue()
 	parkIdle()
+	ns := int64(tickMs) * int64(time.Millisecond)
 	if vendortask.Active() {
-		vendortask.Sleep(int64(time.Duration(tickMs) * time.Millisecond))
+		vendortask.Sleep(ns)
 	} else {
-		time.Sleep(time.Duration(tickMs) * time.Millisecond)
+		rtCgoCallbackSleep(ns)
 	}
 	slotSet(prev)
 }
@@ -433,7 +437,7 @@ func osalTimerDone(h uintptr) { timerDrop(h) }
 // Event histogram for unattended observation (no breakpoints): counts every
 // (id, size) pair the blob posts. Dumped once at the end by EventHistogram.
 var (
-	evHistoMu sync.Mutex
+	evHistoMu coopLock
 	evHisto   = make(map[int32]int32, 64)
 )
 
@@ -508,203 +512,6 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 	evHisto[id]++
 	evPostCount++
 	evHistoMu.Unlock()
-	if evPostCount <= 40 {
-		println("[ev] post id=", int(id), "size=", int(size), "n=", int(evPostCount))
-		c0 := *(*uint32)(unsafe.Pointer(uintptr(0x10801000) + 16*4))
-		c1 := *(*uint32)(unsafe.Pointer(uintptr(0x10801000) + 17*4))
-		c2 := *(*uint32)(unsafe.Pointer(uintptr(0x10801000) + 18*4))
-		println("[ev] clic 16=", hexU(uintptr(c0)), " 17=", hexU(uintptr(c1)), " 18=", hexU(uintptr(c2)),
-			"trapcount=", int(cTrapCount))
-		if id == 43 {
-			// internal events (twice per connect attempt): dump the MAC
-			// statistics words so the auth-timeout runs can be compared -
-			// growing TX counters prove the auth request left the engine,
-			// growing RX counters would prove the response came back.
-			// full counter-candidate sweep: the tx ring pointers live at
-			// 0x88/0x8c, the 0xa0..0xec band is the per-queue frame/byte/
-			// retry counter territory the IDF working dump also covers
-			for _, off := range []uint32{
-				0x20, 0x24, 0x28, 0x2c,
-				0x80, 0x84, 0x88, 0x8c,
-				0xa0, 0xa4, 0xa8, 0xac,
-				0xc0, 0xc4, 0xc8, 0xcc,
-				0xd0, 0xd4, 0xd8, 0xdc,
-				0xe0, 0xe4, 0xe8, 0xec} {
-				v := *(*uint32)(unsafe.Pointer(uintptr(0x20104000 + off)))
-				println("[macstat] ", hexU(uintptr(off)), "=", hexU(uintptr(v)))
-			}
-			// the second id=43 event sits inside the auth window, where the
-			// blob has just rewritten MAC 0x40a8/0x40ac with values the IDF
-			// working dump never shows (4263ffff/a70d0dc5 vs 0240ffff/
-			// df000000). 0x40a8 is the rx-accumulate config the response
-			// path reads - force the IDF auth-window values here and see
-			// whether the auth response finally lands.
-			// FE and BB windows across the auth attempt: TX-enable /
-			// power-amp chain state lives in FE (0x20100000), modem
-			// config in BB (0x20107000). 8 words per line, rfdump format.
-			for _, win := range []struct {
-				name string
-				base uint32
-			}{{"FE", 0x20100000}, {"BB", 0x20107000}} {
-				for off := uint32(0); off < 0x60; off += 32 {
-					line := win.name + hexU(uintptr(off)) + ":"
-					for k := uint32(0); k < 32; k += 4 {
-						v := *(*uint32)(unsafe.Pointer(uintptr(win.base + off + k)))
-						line += " " + hexU(uintptr(v))
-					}
-					println("[w43] ", line)
-				}
-			}
-			// TXQ control/status: hal_mac_txq_enable sets bits 22..23 of
-			// the word at 0x20104D70+q*16; the mtx activity counters live
-			// at 0x20104C00..0x4CFF. Both read from the MAC-active id=43
-			// context.
-			for off := uint32(0); off < 0x50; off += 32 {
-				line := "TXQ" + hexU(uintptr(off)) + ":"
-				for k := uint32(0); k < 32; k += 4 {
-					v := *(*uint32)(unsafe.Pointer(uintptr(0x20104d70 + off + k)))
-					line += " " + hexU(uintptr(v))
-				}
-				println("[w43] ", line)
-			}
-			for off := uint32(0); off < 0x40; off += 32 {
-				line := "MTX" + hexU(uintptr(off)) + ":"
-				for k := uint32(0); k < 32; k += 4 {
-					v := *(*uint32)(unsafe.Pointer(uintptr(0x20104c00 + off + k)))
-					line += " " + hexU(uintptr(v))
-				}
-				println("[w43] ", line)
-			}
-			if id == 43 {
-				s43Count++
-				// BB words that differ from the IDF working dump: 0x704c
-				// reads 01efefef (three 0xef bytes = never-initialized
-				// filler) where IDF has 01000000, and 0x7000 carries extra
-				// bits (0x47 vs 0x00 in byte 2). Both writes are safe
-				// config words; force IDF values before the auth frame.
-				*(*uint32)(unsafe.Pointer(uintptr(0x2010704c))) = 0x01000000
-				v := *(*uint32)(unsafe.Pointer(uintptr(0x20107000)))
-				*(*uint32)(unsafe.Pointer(uintptr(0x20107000))) = v &^ 0x00470000
-				println("[bbpin] 704c=01000000 7000&=~0x470000 ->",
-					hexU(uintptr(*(*uint32)(unsafe.Pointer(uintptr(0x20107000))))))
-			}
-		}
-		if id == 2 {
-			// STA_START: the blob wrote MAC 0x40a8/0x40ac at start, but the IDF
-			// reference differs there (6251ffff/a1000000 vs 4a53ffff/ab000000)
-			// and it is the only config-bearing delta left. Pin the reference
-			// values now - after this the blob only reads them.
-			p := unsafe.Pointer(uintptr(0x201040a8))
-			println("[rxacc] pre a8=", hexU(uintptr(*(*uint32)(p))), " ac=", hexU(uintptr(*(*uint32)(unsafe.Pointer(uintptr(0x201040ac))))))
-			*(*uint32)(p) = 0x6251ffff
-			*(*uint32)(unsafe.Pointer(uintptr(0x201040ac))) = 0xa1000000
-			// PMU +0x34 is the one word that differs from the IDF reference
-			// state in the full-window dump (d00475a0 vs d0042ff0): the HP
-			// regulator dbias target. Pin the IDF value here, after the blob's
-			// start sequence, and watch whether the RF comes alive.
-			pm34 := unsafe.Pointer(uintptr(0x20704034))
-			println("[pmu34] pre=", hexU(uintptr(*(*uint32)(pm34))))
-			*(*uint32)(pm34) = 0xd0042ff0
-			println("[pmu34] pinned idf value")
-		}
-		if id == 1 {
-			// RX descriptor ring pointers: the mi ring records every
-			// _malloc_internal result (the ROM derives descriptor buffers as
-			// ret-0x300), and the MAC window is scanned wider for any
-			// 0x50xxxxxx word - whether the blob ever hands a PSRAM pointer
-			// to the MAC hardware.
-			cMiRingDump()
-			// RF-window dump at SCAN_DONE, rfdump format (8 words/line) for
-			// diff against artifacts/s31-rf/idf-rfdump.txt.
-			for _, win := range []struct {
-				name string
-				base uint32
-			}{{"MAC base=20104000", 0x20104000}, {"BB base=20107000", 0x20107000}, {"FE base=20100000", 0x20100000}} {
-				println(win.name)
-				for off := uint32(0); off < 0x100; off += 32 {
-					line := win.name[:3] + " " + hexU(uintptr(win.base+off)) + ":"
-					for k := uint32(0); k < 32; k += 4 {
-						v := *(*uint32)(unsafe.Pointer(uintptr(win.base + off + k)))
-						line += " " + hexU(uintptr(v))
-					}
-					println(line)
-				}
-			}
-			// blob wrap-thunk table (flash XIP window): ic_mac_deinit/init
-			// and the pm sleep family all jump through these slots on the
-			// per-channel pm_wake_up path. If a slot is 0/garbage the MAC
-			// never gets re-initialized at channel change.
-			for _, slot := range []struct {
-				name string
-				addr uint32
-			}{{"ic_mac_deinit", 0x2f800d98}, {"ic_mac_init", 0x2f800d9c},
-				{"pm_dslp_dly_tmr", 0x2f800e6c}, {"pm_dream", 0x2f800e70},
-				{"pm_sleep", 0x2f800ed0}, {"pm_disc_wake", 0x2f800ef0},
-				{"pm_is_twt_start", 0x2f800f08}, {"pm_upd_next_bcn", 0x2f800f40}} {
-				v := *(*uint32)(unsafe.Pointer(uintptr(slot.addr)))
-				println("[thunk] ", slot.name, "=0x", hexU(uintptr(v)))
-			}
-			pm := uintptr(0x2f028f28)
-			println("[pm] b0=", hexU(uintptr(*(*uint32)(unsafe.Pointer(pm)))),
-				" b4=", hexU(uintptr(*(*uint32)(unsafe.Pointer(pm + 4)))),
-				" sleep_type=", hexU(uintptr(*(*uint32)(unsafe.Pointer(pm + 36)))),
-				" b14=", hexU(uintptr(*(*uint32)(unsafe.Pointer(pm + 12)))),
-				" wakect=", hexU(uintptr(*(*uint32)(unsafe.Pointer(pm + 292)))))
-			// PMU operating-state snapshot (same 4-block layout as the
-			// phy-enable-time dump in osi_osal.c) for the IDF diff.
-			pmu := uintptr(0x20704000)
-			nms := [4]string{"PMU-A", "PMU-M", "PMU-S", "PMU-L"}
-			for blk := uint32(0); blk < 4; blk++ {
-				base := blk * 0x3C
-				for off := uint32(0); off < 0x3C; off += 16 {
-					line := nms[blk] + " " + hexU(uintptr(base+off)) + ":"
-					for k := uint32(0); k < 16; k += 4 {
-						v := *(*uint32)(unsafe.Pointer(pmu + uintptr(base+off+k)))
-						line += " " + hexU(uintptr(v))
-					}
-					println(line)
-				}
-			}
-			// regi2c analog-block sweep, C-side (s31_ana_dump in s31_trace.c:
-			// native volatile spins) - diffs against idf-ana-full.txt.
-			cAnaDump()
-			println("[chm] total phy_change_channel calls=", int(cChanCalls))
-			println("[sram] big allocs=", int(cBigAllocs()), " frees=", int(cBigFrees()))
-			// allocation ring: where the wifi buffer requests actually land
-			// (arena base is in .psram_bss; the MAC DMA reachability question
-			// is whether these pointers ever come out 0x50xxxxxx).
-			n := int(cAllocRingN)
-			if n > 64 {
-				n = 64
-			}
-			psramN, sramN := 0, 0
-			for i := 0; i < n; i++ {
-				ptr := cAllocRing[i][2]
-				domain := "PSRAM"
-				if ptr >= 0x2f000000 && ptr < 0x2f080000 {
-					domain = "SRAM"
-					sramN++
-				} else if ptr >= 0x50000000 {
-					psramN++
-				}
-				if i < 8 || domain == "SRAM" {
-					println("[alloc] ", i, " size=", int(cAllocRing[i][1]), " ptr=", hexU(uintptr(ptr)), " ", domain)
-				}
-			}
-			println("[alloc] total=", n, " sram=", sramN, " psram=", psramN)
-		}
-		if id == 5 {
-			println("[ev] disc data=0x", hexU(data))
-			if size >= 41 && data != 0 {
-				b := make([]byte, 44)
-				*(*uint32)(unsafe.Pointer(&b[0])) = *(*uint32)(unsafe.Pointer(data))
-				*(*uint32)(unsafe.Pointer(&b[4])) = *(*uint32)(unsafe.Pointer(data + 4))
-				*(*uint32)(unsafe.Pointer(&b[32])) = *(*uint32)(unsafe.Pointer(data + 32))
-				*(*uint32)(unsafe.Pointer(&b[36])) = *(*uint32)(unsafe.Pointer(data + 36))
-				println("[ev] disc ssidlen=", int(b[32]), "reason=", int(b[39]), "rssi=", int32(int8(b[40])))
-			}
-		}
-	}
 	if fn := eventPostHook; fn != nil {
 		fn(id, data, size)
 	}

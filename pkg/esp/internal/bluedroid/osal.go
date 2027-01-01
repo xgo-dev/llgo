@@ -83,7 +83,7 @@ package bluedroid
 
 import (
 	"runtime"
-	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -143,7 +143,7 @@ type taskRecord struct {
 	id        uintptr
 	name      string
 	user      bool
-	started   chan struct{}
+	ready     atomic.Uint32
 	threadSem uintptr // _wifi_thread_semphr_get, allocated on first use
 	fn        uintptr
 	arg       uintptr
@@ -153,7 +153,7 @@ type taskRecord struct {
 }
 
 var (
-	taskMu sync.Mutex
+	taskMu coopLock
 	tasks  []*taskRecord
 )
 
@@ -161,10 +161,9 @@ func allocTask(name string, user bool) *taskRecord {
 	taskMu.Lock()
 	defer taskMu.Unlock()
 	t := &taskRecord{
-		id:      uintptr(len(tasks) + 1),
-		name:    name,
-		user:    user,
-		started: make(chan struct{}),
+		id:   uintptr(len(tasks) + 1),
+		name: name,
+		user: user,
 	}
 	tasks = append(tasks, t)
 	return t
@@ -231,7 +230,7 @@ type semaphore struct {
 }
 
 var (
-	semMu   sync.Mutex
+	semMu   coopLock
 	sems    []*semaphore
 	semDead = make(map[uintptr]bool, 64)
 	// semFree lists the indices of deleted semaphores available for reuse.
@@ -436,13 +435,13 @@ func semGive(h uintptr) bool {
 // ---------------------------------------------------------------------------
 
 type mutex struct {
-	mu    sync.Mutex
+	mu    coopLock
 	owner uintptr
 	count int
 }
 
 var (
-	mutexMu   sync.Mutex
+	mutexMu   coopLock
 	mutexes   []*mutex
 	mutexDead = make(map[uintptr]bool, 64)
 )
@@ -570,11 +569,11 @@ type queue struct {
 	// wake is closed-and-replaced whenever an item arrives; timed receivers
 	// wait on it so a recv can wake early.
 	wake chan struct{}
-	mu   sync.Mutex
+	mu   coopLock
 }
 
 var (
-	queueMu   sync.Mutex
+	queueMu   coopLock
 	queues    []*queue
 	queueDead = make(map[uintptr]bool, 64)
 )
@@ -740,6 +739,9 @@ const queuePollSlice = time.Millisecond
 //go:linkname rtCgoCallbackStep runtime.rtCgoCallbackStep
 func rtCgoCallbackStep() bool
 
+//go:linkname rtCgoCallbackSleep runtime.rtCgoCallbackSleep
+func rtCgoCallbackSleep(ns int64)
+
 // cgoCallbackStep advances another runnable goroutine without publishing a
 // stackless suspend frame. Blob callbacks enter Go synchronously through C
 // frames that the stackless scheduler cannot resume, so the wait loops must
@@ -776,7 +778,7 @@ const queueBufSlots = 32
 // headers do not survive the global-variable lowering): any queued buffer
 // serves any request with a small enough itemSize.
 var (
-	queueBufMu    sync.Mutex
+	queueBufMu    coopLock
 	queueBufPtrs  [queueBufSlots]*byte
 	queueBufCaps  [queueBufSlots]int
 	queueBufLen   int
@@ -905,7 +907,7 @@ func queueMsgWaiting(h uintptr) uint32 {
 // ---------------------------------------------------------------------------
 
 var (
-	egMu   sync.Mutex
+	egMu   coopLock
 	egs    []*osal.EventGroup
 	egDead = make(map[uintptr]bool, 64)
 )
@@ -1015,12 +1017,12 @@ var (
 	timerFree     [63]uintptr
 	timerFreeN    int
 	timerFreeInit bool
-	timerTLock    sync.Mutex
+	timerTLock    coopLock
 )
 
 // Blocking-primitive accounting: which OSI calls go in but never come out.
 var (
-	blkMu  sync.Mutex
+	blkMu  coopLock
 	blkIn  = make(map[string]int, 32)
 	blkOut = make(map[string]int, 32)
 )
@@ -1236,7 +1238,7 @@ func BlkStats() {
 
 // queue_send observation ring: (queue handle, first word of item, ret).
 var (
-	qmu   sync.Mutex
+	qmu   coopLock
 	qRing [64]struct {
 		qh  uintptr
 		sig uintptr
@@ -1331,10 +1333,10 @@ func TimerStats() {
 }
 
 var (
-	timerMu  sync.Mutex
-	timers   = map[uintptr]*timerState{}
-	timerSrv = make(chan struct{}, 1)
-	timerRun bool
+	timerMu     coopLock
+	timers      = map[uintptr]*timerState{}
+	timerKicked atomic.Uint32
+	timerRun    bool
 )
 
 func timerRecord(h uintptr) *timerState {
@@ -1375,105 +1377,117 @@ func timerKick() {
 	timerRun = true
 	timerMu.Unlock()
 	if run {
-		go timerService()
+		go func() {
+			vendortask.Run(unsafe.Pointer(cTimerTaskFn), nil, 8192)
+		}()
 	}
-	select {
-	case timerSrv <- struct{}{}:
-	default:
-	}
+	timerKicked.Store(1)
 }
+
+// cTimerTaskFn is the C trampoline that loops timerServiceIter on the
+// stackful timer vendor task. The C blob timer callbacks must not run on a
+// stackless Go goroutine: their OSAL waits can otherwise publish a suspend
+// frame through a C frame the Go scheduler cannot resume.
+//
+//go:linkname cTimerTaskFn C.llgo_timer_task_fn
+var cTimerTaskFn uintptr
+
+// timerFireBuf and timerArmReq are scratch storage for the single timer
+// service loop. Keeping them in globals avoids a per-iteration Go heap
+// allocation: with the GC deferred during the radio session, an escaped
+// arming record every millisecond exhausted the small S31 heap.
+var timerFireBuf [64]timerState
+var timerArmReq armReq
 
 // timerService serially fires expired ets_timer callbacks in its own task
 // context. Callbacks may arm/disarm/setfn timers (that is the ets_timer
 // contract), which the single service goroutine serializes by construction.
-func timerService() {
+//
+//export llgo_timer_service_iter
+func timerServiceIter() {
+	tsvcLoops++
+	now := time.Now()
+	var next time.Time
+	haveNext := false
+	fire := timerFireBuf[:0]
+	timerMu.Lock()
+	for _, t := range timers {
+		if !t.dead && t.armed && !t.deadline.After(now) {
+			fire = append(fire, *t)
+			if t.repeat && t.period > 0 {
+				t.deadline = now.Add(t.period)
+			} else {
+				t.armed = false
+			}
+		}
+		if !t.dead && t.armed && (!haveNext || t.deadline.Before(next)) {
+			next = t.deadline
+			haveNext = true
+		}
+	}
+	timerMu.Unlock()
+	_ = timerLastDump
+	for i := range fire {
+		// Guard: a timer armed before its fn was registered (or a
+		// handle the library never bound) fires with fn=0 - a wild
+		// jump into unmapped memory. Drop and count instead.
+		if fire[i].fn == 0 {
+			timerNilFnCount++
+			continue
+		}
+		// Latency accounting (unattended): how late the callback runs
+		// relative to its deadline.
+		late := now.Sub(fire[i].deadline)
+		if late > timerMaxLate {
+			timerMaxLate = late
+		}
+		timerFireCount++
+		callVoidPtr(fire[i].fn, fire[i].arg)
+	}
+
+	// Drain CPU1-staged arm/stop requests (remote callout ring): the
+	// controller arms its own callouts from hart 1 and must not enter
+	// the Go timer registry from there.
 	for {
-		tsvcLoops++
-		now := time.Now()
-		var next time.Time
-		haveNext := false
-		var fire []timerState
-		timerMu.Lock()
-		for _, t := range timers {
-			if !t.dead && t.armed && !t.deadline.After(now) {
-				fire = append(fire, *t)
-				if t.repeat && t.period > 0 {
-					t.deadline = now.Add(t.period)
-				} else {
-					t.armed = false
-				}
-			}
-			if !t.dead && t.armed && (!haveNext || t.deadline.Before(next)) {
-				next = t.deadline
-				haveNext = true
-			}
+		if cTimerArmPop(&timerArmReq) == 0 {
+			break
 		}
-		timerMu.Unlock()
-		_ = timerLastDump
-		for i := range fire {
-			// Guard: a timer armed before its fn was registered (or a
-			// handle the library never bound) fires with fn=0 - a wild
-			// jump into unmapped memory. Drop and count instead.
-			if fire[i].fn == 0 {
-				timerNilFnCount++
-				continue
-			}
-			// Latency accounting (unattended): how late the callback runs
-			// relative to its deadline.
-			late := now.Sub(fire[i].deadline)
-			if late > timerMaxLate {
-				timerMaxLate = late
-			}
-			timerFireCount++
-			if fire[i].fn == authTimeoutAddr {
-				println("[tfire] cnx_auth_timeout fired")
-			}
-			callVoidPtr(fire[i].fn, fire[i].arg)
+		req := timerArmReq
+		if req.repeat < 0 {
+			timerDisarm(req.h)
+			continue
 		}
+		timerArmUs(req.h, req.us, req.repeat == 1)
+	}
 
-		// Drain CPU1-staged arm/stop requests (remote callout ring): the
-		// controller arms its own callouts from hart 1 and must not enter
-		// the Go timer registry from there.
-		for {
-			var req armReq
-			if cTimerArmPop(&req) == 0 {
-				break
-			}
-			if req.repeat < 0 {
-				timerDisarm(req.h)
-				continue
-			}
-			timerArmUs(req.h, req.us, req.repeat == 1)
+	// Park at most timerPollSlice so a deadline is always consumed even
+	// if a kick is lost or arrives between the scan above and this park
+	// (the same bounded-park discipline queueRecv uses for ISR posts).
+	// A missed wake-up would otherwise park the service goroutine past
+	// its own deadline forever - observed as blob timers armed 26 times
+	// with zero callbacks fired.
+	d := timerPollSlice
+	if haveNext {
+		if r := time.Until(next); r < d {
+			d = r
 		}
-
-		// Park at most timerPollSlice so a deadline is always consumed even
-		// if a kick is lost or arrives between the scan above and this park
-		// (the same bounded-park discipline queueRecv uses for ISR posts).
-		// A missed wake-up would otherwise park the service goroutine past
-		// its own deadline forever - observed as blob timers armed 26 times
-		// with zero callbacks fired.
-		d := timerPollSlice
-		if haveNext {
-			if r := time.Until(next); r < d {
-				d = r
-			}
-		}
-		if d < time.Millisecond {
-			d = time.Millisecond
-		}
-		stuckNote(3, "timersvc", 0, 0)
-		parkIdle()
-		// Sleep-poll only. The runtime time.NewTimer/Stop/Reset machinery
-		// races the runtime's own timer list across scheduling bubbles and
-		// corrupts it (downstream: bogus timer wakes, "Stop called on
-		// uninitialized Timer", garbage goroutines pushed into the run
-		// queue). time.Sleep is tick-driven on baremetal and touches none
-		// of that; the poll slice bounds timer latency instead of a
-		// deadline-armed park.
-		select {
-		case <-timerSrv:
-		default:
-		}
+	}
+	if d < time.Millisecond {
+		d = time.Millisecond
+	}
+	stuckNote(3, "timersvc", 0, 0)
+	parkIdle()
+	// Sleep-poll only. The runtime time.NewTimer/Stop/Reset machinery
+	// races the runtime's own timer list across scheduling bubbles and
+	// corrupts it (downstream: bogus timer wakes, "Stop called on
+	// uninitialized Timer", garbage goroutines pushed into the run
+	// queue). time.Sleep is tick-driven on baremetal and touches none
+	// of that; the poll slice bounds timer latency instead of a
+	// deadline-armed park.
+	timerKicked.Store(0)
+	if vendortask.Active() {
+		vendortask.Sleep(int64(d))
+	} else {
 		time.Sleep(d)
 	}
 }

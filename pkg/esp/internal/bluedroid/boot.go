@@ -31,7 +31,6 @@ func Boot() {
 	queueDead = make(map[uintptr]bool, 64)
 	egDead = make(map[uintptr]bool, 64)
 	timers = make(map[uintptr]*timerState, 64)
-	timerSrv = make(chan struct{}, 1)
 	evHisto = make(map[int32]int32, 64)
 	blkIn = make(map[string]int, 32)
 	blkOut = make(map[string]int, 32)

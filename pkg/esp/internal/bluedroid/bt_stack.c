@@ -319,25 +319,21 @@ int esp_read_mac(uint8_t *mac, unsigned int type) {
     return 0;
 }
 
-/* Hardware RNG: the S31 RNG data register (S31 TRM; also emu-modeled). */
-#define RNG_DATA_REG 0x20110010u
-static inline uint32_t rng_read(void) {
-    return *(volatile uint32_t *)(uintptr_t)RNG_DATA_REG;
-}
-
-static uint32_t btdm_prng_state;
+/* All S31 random draws, including the WPA supplicant's os_get_random path
+ * (os_get_random -> esp_fill_random -> esp_random), go through the trusted LP
+ * TRNG provider.  A missing/failed source aborts instead of returning a
+ * software PRNG. */
+extern uint32_t espradio_entropy_u32(void);
 
 uint32_t esp_random(void) {
-    /* Hardware RNG sampled at call time; a residual LCG term keeps output
-     * moving even if a host build serves a constant register. */
-    btdm_prng_state = btdm_prng_state * 1664525u + 1013904223u;
-    return rng_read() ^ btdm_prng_state;
+    return espradio_entropy_u32();
 }
 
 int llgo_bt_read_efuse_mac(uint8_t *mac) { return esp_read_mac(mac, ESP_MAC_BT); }
 
 int llgo_bt_srand(uint32_t seed) {
-    btdm_prng_state = seed;
+    /* Kept for the BT stack ABI; draws are sourced from hardware entropy. */
+    (void)seed;
     return 0;
 }
 

@@ -8,16 +8,6 @@ import (
 	"unsafe"
 )
 
-type task struct {
-	ctx     unsafe.Pointer
-	base    unsafe.Pointer
-	keep    []byte
-	size    uint32
-	delayNs int64
-}
-
-var current *task
-
 //go:linkname cTaskCreate C.espradio_vtask_create
 func cTaskCreate(fn, param, stackLo, stackHi unsafe.Pointer) unsafe.Pointer
 
@@ -36,11 +26,32 @@ func cTaskDone(ctx unsafe.Pointer) int32
 //go:linkname cOnStack C.espradio_vtask_on_stack
 func cOnStack(ctx unsafe.Pointer) int32
 
+//go:linkname cTaskCurrent C.espradio_vtask_current
+func cTaskCurrent() unsafe.Pointer
+
+//go:linkname cTaskSetDelay C.espradio_vtask_set_delay
+func cTaskSetDelay(ctx unsafe.Pointer, ns uint64)
+
+//go:linkname cTaskTakeDelay C.espradio_vtask_take_delay
+func cTaskTakeDelay(ctx unsafe.Pointer) uint64
+
+//go:linkname cTaskStackLo C.espradio_vtask_stack_lo
+func cTaskStackLo(ctx unsafe.Pointer) uintptr
+
+//go:linkname cTaskStackHi C.espradio_vtask_stack_hi
+func cTaskStackHi(ctx unsafe.Pointer) uintptr
+
 //go:linkname cStackAlloc C.espradio_vtask_stack_alloc
 func cStackAlloc(size uint32) unsafe.Pointer
 
 //go:linkname cStackFree C.espradio_vtask_stack_free
 func cStackFree(p unsafe.Pointer, size uint32)
+
+//go:linkname rtVendorCallbackSuspend runtime.rtVendorCallbackSuspend
+func rtVendorCallbackSuspend(buf unsafe.Pointer, stackLo, stackHi uintptr) int32
+
+//go:linkname rtVendorCallbackResume runtime.rtVendorCallbackResume
+func rtVendorCallbackResume(buf unsafe.Pointer)
 
 func allocStack(size uint32) (base, top unsafe.Pointer, keep []byte) {
 	if p := cStackAlloc(size); p != nil {
@@ -61,10 +72,12 @@ func freeStack(base unsafe.Pointer, size uint32, keep []byte) {
 
 // Run executes fn(param) on a dedicated stack. The calling goroutine becomes
 // the scheduler proxy for this vendor task: when the C task yields, Run
-// resumes on the Go stack and can suspend via runtime.Gosched or time.Sleep;
-// entering again resumes the C stack at the yield point.
+// resumes on the Go stack and lets the Go scheduler run via Gosched/Sleep
+// before re-entering the vendor stack. The stackless scheduler discards
+// machine-stack shadow-frame pointers on suspension; vendor callback state
+// is saved/restored around the context switch in Yield/Sleep.
 func Run(fn, param unsafe.Pointer, stackDepth uint32) {
-	if current != nil {
+	if Active() {
 		panic("vendortask: nested Run on a vendor stack")
 	}
 	size := normalizeStackSize(stackDepth)
@@ -77,18 +90,13 @@ func Run(fn, param unsafe.Pointer, stackDepth uint32) {
 		freeStack(base, size, keep)
 		panic("vendortask: create context failed")
 	}
-	t := &task{ctx: ctx, base: base, keep: keep, size: size}
-	prev := current
-	defer cleanupRun(prev, ctx, base, size, keep)
+	defer cleanupRun(ctx, base, size, keep)
 	for {
-		current = t
 		cTaskEnter(ctx)
-		current = nil
 		if cTaskDone(ctx) != 0 {
 			break
 		}
-		if d := t.delayNs; d > 0 {
-			t.delayNs = 0
+		if d := int64(cTaskTakeDelay(ctx)); d > 0 {
 			time.Sleep(time.Duration(d))
 		} else {
 			runtime.Gosched()
@@ -96,16 +104,14 @@ func Run(fn, param unsafe.Pointer, stackDepth uint32) {
 	}
 }
 
-func cleanupRun(prev *task, ctx, base unsafe.Pointer, size uint32, keep []byte) {
-	current = prev
+func cleanupRun(ctx, base unsafe.Pointer, size uint32, keep []byte) {
 	cTaskDestroy(ctx)
 	freeStack(base, size, keep)
 }
 
 // Active reports whether execution is currently on a vendor task stack.
 func Active() bool {
-	t := current
-	return t != nil && cOnStack(t.ctx) != 0
+	return cTaskCurrent() != nil
 }
 
 // OnStack reports whether the current machine stack belongs to a vendor task.
@@ -114,11 +120,16 @@ func OnStack() bool { return Active() }
 // Yield switches a running vendor task back to the Go scheduler stack. It
 // returns false when called outside a vendor task or from an unrelated stack.
 func Yield() bool {
-	t := current
-	if t == nil || cOnStack(t.ctx) == 0 {
+	ctx := cTaskCurrent()
+	if ctx == nil {
 		return false
 	}
-	cTaskYield(t.ctx)
+	var save [256]byte
+	suspended := rtVendorCallbackSuspend(unsafe.Pointer(&save[0]), cTaskStackLo(ctx), cTaskStackHi(ctx))
+	cTaskYield(ctx)
+	if suspended != 0 {
+		rtVendorCallbackResume(unsafe.Pointer(&save[0]))
+	}
 	return true
 }
 
@@ -126,11 +137,16 @@ func Yield() bool {
 // ns nanoseconds before resuming the vendor stack. It returns false outside a
 // vendor task.
 func Sleep(ns int64) bool {
-	t := current
-	if t == nil || cOnStack(t.ctx) == 0 {
+	ctx := cTaskCurrent()
+	if ctx == nil {
 		return false
 	}
-	t.delayNs = ns
-	cTaskYield(t.ctx)
+	cTaskSetDelay(ctx, uint64(ns))
+	var save [256]byte
+	suspended := rtVendorCallbackSuspend(unsafe.Pointer(&save[0]), cTaskStackLo(ctx), cTaskStackHi(ctx))
+	cTaskYield(ctx)
+	if suspended != 0 {
+		rtVendorCallbackResume(unsafe.Pointer(&save[0]))
+	}
 	return true
 }

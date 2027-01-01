@@ -8,6 +8,7 @@
  * These are intentionally weak so a future runtime implementation can replace
  * them without duplicate-symbol errors. */
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 __attribute__((weak)) void llgo_gc_set_deferred(int deferred) { (void)deferred; }
@@ -31,3 +32,33 @@ __attribute__((weak)) unsigned int llgoRiscv32Cycle(void)
     return v;
 }
 #endif
+
+
+/* The OSAL timer service runs on a stackful vendor task so a timer callback
+ * can block/yield without publishing a stackless suspend frame. */
+extern void llgo_timer_service_iter(void);
+static void llgo_bluedroid_timer_task(void *arg) {
+    (void)arg;
+    for (;;) {
+        llgo_timer_service_iter();
+    }
+}
+void *llgo_timer_task_fn = (void *)llgo_bluedroid_timer_task;
+
+/* BT-only builds link bluedroid without the radio package. The real S31
+ * entropy provider lives in internal/radio; keep these weak fail-closed
+ * fallbacks so an unpaired build cannot return predictable bytes. */
+__attribute__((weak)) int espradio_entropy_fill(void *buf, size_t len) {
+    (void)buf;
+    (void)len;
+    return -1;
+}
+
+__attribute__((weak)) uint32_t espradio_entropy_u32(void) {
+    extern void llgo_baremetal_abort(int32_t) __attribute__((weak));
+    if (llgo_baremetal_abort != 0) {
+        llgo_baremetal_abort(1);
+    }
+    for (;;) {
+    }
+}

@@ -850,11 +850,12 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                    (unsigned)ent[0],
                    (unsigned)*(volatile uint32_t *)(uintptr_t)((uint8_t *)ent + 52u));
     }
-    extern int phy_change_channel(uint8_t, uint8_t, uint8_t);
+    extern int phy_change_channel(uint32_t, uint32_t, uint32_t);
     extern void *chm_get_chan_info(uint8_t);
     extern void chm_set_current_channel(void *);
     extern void *chm_get_current_channel(void);
-    phy_change_channel((uint8_t)channel, 0u, 0u);
+    uint32_t freq = (channel == 14) ? 2484u : 2407u + 5u * (uint32_t)channel;
+    phy_change_channel(freq, 1u, 0u);
     chm_set_current_channel(chm_get_chan_info((uint8_t)channel));
     S31LOG("[dc] pre-csa ch=%d cur=%d\n", (int)channel,
                (int)*(volatile uint8_t *)chm_get_current_channel());
@@ -1327,8 +1328,11 @@ int32_t llgo_txq_probe(void) {
                (int)llgo_wifi_lmac_idle(), (unsigned)base,
                (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
     {
-        extern uint8_t g_wifi_nvs[];
+        extern uint8_t *g_wifi_nvs;
         volatile uint8_t *nvs = (volatile uint8_t *)g_wifi_nvs;
+        if (nvs == 0) {
+            return 1;
+        }
         uint32_t slen = *(volatile uint32_t *)(uintptr_t)(nvs + 4);
         S31LOG("[nvs] len=%u ssid=", (unsigned)slen);
         for (uint32_t i = 0; i < slen && i < 32; i++) {
@@ -1462,15 +1466,15 @@ int32_t espradio_sta_set_config(const uint8_t *ssid, int32_t ssid_len,
      * reuse check) fails while general scans still work - the exact
      * asymmetry the sweeps showed. Mirror the fields here. */
     {
-        extern uint8_t g_wifi_nvs[];
+        extern uint8_t *g_wifi_nvs;
         volatile uint8_t *nvs = (volatile uint8_t *)g_wifi_nvs;
-        if (ssid && ssid_len > 0) {
+        if (nvs != 0 && ssid && ssid_len > 0) {
             int32_t l = ssid_len > 32 ? 32 : ssid_len;
             *(volatile uint32_t *)(nvs + 4) = (uint32_t)l;
             for (int32_t i = 0; i < 32; i++) nvs[8 + i] = 0;
             for (int32_t i = 0; i < l; i++) nvs[8 + i] = ssid[i];
         }
-        if (s_bssid_lock_en) {
+        if (nvs != 0 && s_bssid_lock_en) {
             nvs[146] = 1;
             for (int32_t i = 0; i < 6; i++) nvs[147 + i] = s_bssid_lock[i];
         }

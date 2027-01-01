@@ -26,6 +26,11 @@
 extern char _fiber_stack_pool_start[] __attribute__((weak));
 extern char _fiber_stack_pool_end[] __attribute__((weak));
 extern void llgo_baremetal_abort(int32_t code) __attribute__((weak));
+/* Radio/Bluedroid builds provide an SRAM arena allocator for permanent
+ * vendor-task stacks. The C3 fiber pool is the primary source; on S31 the
+ * linker has no fiber pool, so fall back to the OSAL SRAM arena instead of
+ * a Go-heap slice (a 4 KiB stack allocation exhausted the S31 Go heap). */
+extern void *llgo_osal_task_stack_alloc(unsigned long size) __attribute__((weak));
 
 void espradio_vtask_swap(uintptr_t *from_sp, uintptr_t *to_sp);
 
@@ -38,6 +43,7 @@ typedef struct espradio_vtask {
     uint32_t *stack_hi;
     volatile uint32_t done;
     uint32_t in_use;
+    uint64_t delay_ns;
 } espradio_vtask_t;
 
 static espradio_vtask_t vtask_pool[VTASK_MAX_TASKS];
@@ -236,6 +242,45 @@ int32_t espradio_vtask_done(void *ctx) {
     return t != NULL ? (int32_t)t->done : 1;
 }
 
+uintptr_t espradio_vtask_stack_lo(void *ctx) {
+    espradio_vtask_t *t = (espradio_vtask_t *)ctx;
+    return t != NULL ? (uintptr_t)t->stack_lo : 0;
+}
+
+uintptr_t espradio_vtask_stack_hi(void *ctx) {
+    espradio_vtask_t *t = (espradio_vtask_t *)ctx;
+    return t != NULL ? (uintptr_t)t->stack_hi : 0;
+}
+
+void *espradio_vtask_current(void) {
+    uintptr_t sp = vtask_sp();
+    for (uint32_t i = 0; i < VTASK_MAX_TASKS; i++) {
+        espradio_vtask_t *t = &vtask_pool[i];
+        if (t->in_use && t->stack_lo != NULL && t->stack_hi > t->stack_lo &&
+            sp > (uintptr_t)t->stack_lo && sp <= (uintptr_t)t->stack_hi) {
+            return t;
+        }
+    }
+    return NULL;
+}
+
+void espradio_vtask_set_delay(void *ctx, uint64_t ns) {
+    espradio_vtask_t *t = (espradio_vtask_t *)ctx;
+    if (t != NULL) {
+        t->delay_ns = ns;
+    }
+}
+
+uint64_t espradio_vtask_take_delay(void *ctx) {
+    espradio_vtask_t *t = (espradio_vtask_t *)ctx;
+    if (t == NULL) {
+        return 0;
+    }
+    uint64_t d = t->delay_ns;
+    t->delay_ns = 0;
+    return d;
+}
+
 int espradio_vtask_on_stack(void *ctx) {
     espradio_vtask_t *t = (espradio_vtask_t *)ctx;
     if (t == NULL || t->stack_lo == NULL || t->stack_hi <= t->stack_lo) {
@@ -253,6 +298,14 @@ void *espradio_vtask_stack_alloc(uint32_t size) {
     uintptr_t start = (uintptr_t)_fiber_stack_pool_start;
     uintptr_t end = (uintptr_t)_fiber_stack_pool_end;
     if (start == 0 || end <= start) {
+        if (llgo_osal_task_stack_alloc != NULL) {
+            void *raw = llgo_osal_task_stack_alloc(size + VTASK_STACK_ALIGN - 1u);
+            if (raw == NULL) {
+                return NULL;
+            }
+            uintptr_t aligned = align_up((uintptr_t)raw, VTASK_STACK_ALIGN);
+            return (void *)aligned;
+        }
         return NULL;
     }
     start = align_up(start, VTASK_STACK_ALIGN);
