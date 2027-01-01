@@ -31,6 +31,10 @@ func sinkColdClosures(pkg *goir.Package, fn goir.Func, cache *ssa.Cache) bool {
 
 	useIdx := goir.BuildUseIndex(fn, rpo)
 	origInMem := goir.ComputeBlockInMem(fn, rpo)
+	var (
+		loopInfo      goir.LoopInfo
+		loopInfoReady bool
+	)
 
 	var cands []closureSinkPlan
 	for _, bid := range rpo {
@@ -68,7 +72,11 @@ func sinkColdClosures(pkg *goir.Package, fn goir.Func, cache *ssa.Cache) bool {
 			if targetBlk == ssa.NoBlock || targetBlk == bid || !dt.Dominates(bid, targetBlk) {
 				continue
 			}
-			if !fn.SameOrOuterLoops(bid, targetBlk) {
+			if !loopInfoReady {
+				loopInfoReady = true
+				loopInfo = fn.LoopInfoWithCache(cache)
+			}
+			if !loopInfo.SameOrOuterLoops(bid, targetBlk) {
 				continue
 			}
 			if targetBlk != 0 && origInMem[targetBlk] == ssa.NoValue {

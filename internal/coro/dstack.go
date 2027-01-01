@@ -73,9 +73,12 @@ func dstackAllocElemType(pkg *goir.Package, v goir.Value) goir.Type {
 func computeCycleBlocks(fn goir.Func, rpo []ssa.BlockID) []bool {
 	n := fn.NumBlocks()
 	inCycle := make([]bool, n)
-	for bi := range n {
-		if fn.IsInLoop(ssa.BlockID(bi)) {
-			inCycle[bi] = true
+	loopInfo := fn.LoopInfo()
+	if loopInfo.HasNaturalLoops() {
+		for bi := range n {
+			if loopInfo.IsInLoop(ssa.BlockID(bi)) {
+				inCycle[bi] = true
+			}
 		}
 	}
 	state := make([]uint8, n)

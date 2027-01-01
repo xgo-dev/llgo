@@ -194,7 +194,11 @@ func isStartupFuncSym(pkgPath, sym string) bool {
 }
 
 func (fl *funcLowerer) isCurGoBlockInLoop() bool {
-	return fl.goFn.IsInLoop(fl.curGoBlk)
+	if !fl.goLoopInfoReady {
+		fl.goLoopInfoReady = true
+		fl.goLoopInfo = fl.goFn.LoopInfoWithCache(fl.pl.opts.Cache)
+	}
+	return fl.goLoopInfo.IsInLoop(fl.curGoBlk)
 }
 
 func (fl *funcLowerer) skipInlineRangeWBGuard() bool {

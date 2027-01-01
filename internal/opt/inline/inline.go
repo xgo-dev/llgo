@@ -549,6 +549,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 
 			dt := caller.DomTreeWithCache(opts.Cache)
+			loopInfo := caller.LoopInfoWithCache(opts.Cache)
 			liveBlks := goir.ConstReachableBlocks(caller)
 			wrapperCallID, isThinWrapper := ssa.NoValue, false
 			if round == 0 {
@@ -558,7 +559,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			// panic-bearing error helpers called >= 3 times (e.g. switch error
 			// arms in a validator) are not multiplied across the caller and do
 			// not bloat the caller past DefaultMaxCost for its own callers.
-			nonLoopCallCounts := countNonLoopDirectCalls(caller, dt, liveBlks)
+			nonLoopCallCounts := countNonLoopDirectCalls(caller, dt, liveBlks, loopInfo)
 			sites := make(map[ssa.ValueID]inlineTarget)
 			estValues := caller.NumValues()
 			callerHasDefer := caller.HasFeature(goir.FeatHasDefer)
@@ -567,7 +568,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					continue
 				}
 				b := caller.Block(bid)
-				depth := caller.LoopDepth(bid)
+				depth := loopInfo.LoopDepth(bid)
 				for vi := range b.NumValues() {
 					v := caller.Value(b.ValueID(vi))
 					if inlinedTotal+len(sites) >= lim.maxTinyLeafInlines || estValues >= lim.maxTinyLeafCallerValues {

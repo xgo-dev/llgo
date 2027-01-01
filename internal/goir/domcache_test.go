@@ -1,6 +1,7 @@
 package goir_test
 
 import (
+	"runtime"
 	"sync"
 	"testing"
 
@@ -254,7 +255,14 @@ func TestFuncReadOnlyLoopQueriesMatchLoopsAndConcurrentMutation(t *testing.T) {
 		if dtCached != fn.DomTree() {
 			t.Fatalf("%s: DomTreeWithCache returned distinct pointer from DomTree", name)
 		}
+		li := fn.LoopInfoWithCache(&cache)
 		loops := fn.Loops()
+		if li.HasNaturalLoops() != (len(loops) > 0) {
+			t.Fatalf("%s: LoopInfo.HasNaturalLoops()=%v, want %v", name, li.HasNaturalLoops(), len(loops) > 0)
+		}
+		if li.HasLoops() != fn.HasLoops() {
+			t.Fatalf("%s: LoopInfo.HasLoops()=%v, want %v", name, li.HasLoops(), fn.HasLoops())
+		}
 		nBlks := fn.NumBlocks()
 		wantDepth := make([]int, nBlks)
 		wantHdr := make([]ssa.BlockID, nBlks)
@@ -276,12 +284,22 @@ func TestFuncReadOnlyLoopQueriesMatchLoopsAndConcurrentMutation(t *testing.T) {
 			if got := fn.LoopDepth(bid); got != wantDepth[bi] {
 				t.Fatalf("%s b%d: LoopDepth=%d, want %d", name, bi, got, wantDepth[bi])
 			}
+			if got := li.LoopDepth(bid); got != wantDepth[bi] {
+				t.Fatalf("%s b%d: LoopInfo.LoopDepth=%d, want %d", name, bi, got, wantDepth[bi])
+			}
 			if got := fn.IsInLoop(bid); got != (wantDepth[bi] > 0) {
 				t.Fatalf("%s b%d: IsInLoop=%v, want %v", name, bi, got, wantDepth[bi] > 0)
+			}
+			if got := li.IsInLoop(bid); got != (wantDepth[bi] > 0) {
+				t.Fatalf("%s b%d: LoopInfo.IsInLoop=%v, want %v", name, bi, got, wantDepth[bi] > 0)
 			}
 			gotHdr, gotOK := fn.LoopHeader(bid)
 			if wantOK := wantHdr[bi] != ssa.NoBlock; gotOK != wantOK || gotHdr != wantHdr[bi] {
 				t.Fatalf("%s b%d: LoopHeader=(%v,%v), want (%v,%v)", name, bi, gotHdr, gotOK, wantHdr[bi], wantOK)
+			}
+			gotLiHdr, gotLiOK := li.LoopHeader(bid)
+			if gotLiOK != gotOK || gotLiHdr != gotHdr {
+				t.Fatalf("%s b%d: LoopInfo.LoopHeader=(%v,%v), want (%v,%v)", name, bi, gotLiHdr, gotLiOK, gotHdr, gotOK)
 			}
 			for bj := range nBlks {
 				dst := ssa.BlockID(bj)
@@ -301,6 +319,9 @@ func TestFuncReadOnlyLoopQueriesMatchLoopsAndConcurrentMutation(t *testing.T) {
 				}
 				if got := fn.SameOrOuterLoops(bid, dst); got != wantSameOrOuter {
 					t.Fatalf("%s SameOrOuterLoops(b%d, b%d)=%v, want %v", name, bi, bj, got, wantSameOrOuter)
+				}
+				if got := li.SameOrOuterLoops(bid, dst); got != wantSameOrOuter {
+					t.Fatalf("%s LoopInfo.SameOrOuterLoops(b%d, b%d)=%v, want %v", name, bi, bj, got, wantSameOrOuter)
 				}
 			}
 		}
@@ -329,28 +350,36 @@ func TestFuncReadOnlyLoopQueriesMatchLoopsAndConcurrentMutation(t *testing.T) {
 		t.Fatalf("self-loop expected IsInLoop(0)=false IsInLoop(1)=true depth=1, got %v/%v/%d", fnSelf.IsInLoop(0), fnSelf.IsInLoop(1), fnSelf.LoopDepth(1))
 	}
 
-	// Verify 0 allocations on warm read-only queries.
+	// Verify 0 allocations on warm read-only queries (both Func helpers and
+	// strongly-held LoopInfo handle, even across GC cycles).
 	var sinkBool bool
 	var sinkInt int
 	var sinkBlk ssa.BlockID
+	held := fnNested.LoopInfo()
+	runtime.GC()
 	if allocs := testing.AllocsPerRun(100, func() {
 		sinkBool = fnNested.IsInLoop(bInnerBody.BlockID())
 		sinkInt = fnNested.LoopDepth(bInnerBody.BlockID())
 		sinkBlk, _ = fnNested.LoopHeader(bInnerBody.BlockID())
 		sinkBool = fnNested.SameOrOuterLoops(bInnerBody.BlockID(), bOuter.BlockID())
+		sinkBool = held.IsInLoop(bInnerBody.BlockID())
+		sinkInt = held.LoopDepth(bInnerBody.BlockID())
+		sinkBlk, _ = held.LoopHeader(bInnerBody.BlockID())
+		sinkBool = held.SameOrOuterLoops(bInnerBody.BlockID(), bOuter.BlockID())
 	}); allocs != 0 {
 		t.Fatalf("read-only loop queries allocated %v allocs/op, want 0", allocs)
 	}
 	_, _, _ = sinkBool, sinkInt, sinkBlk
 
-	// Concurrent Loops() mutation alongside read-only queries must be race-free
-	// and never corrupt cached loop metadata.
+	// Concurrent Loops() mutation alongside strongly-held LoopInfo queries must
+	// be race-free and never corrupt cached loop metadata.
 	const workers = 16
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for w := range workers {
 		go func(idx int) {
 			defer wg.Done()
+			li := fnNested.LoopInfo()
 			for range 50 {
 				if idx%2 == 0 {
 					ls := fnNested.Loops()
@@ -362,7 +391,7 @@ func TestFuncReadOnlyLoopQueriesMatchLoopsAndConcurrentMutation(t *testing.T) {
 					ls[0].Blocks = append(ls[0].Blocks, ssa.BlockID(99))
 					ls[0] = nil
 				} else {
-					if fnNested.LoopDepth(bInnerBody.BlockID()) != 2 || !fnNested.IsInLoop(bSibBody.BlockID()) || fnNested.IsInLoop(bExit.BlockID()) {
+					if li.LoopDepth(bInnerBody.BlockID()) != 2 || !li.IsInLoop(bSibBody.BlockID()) || li.IsInLoop(bExit.BlockID()) {
 						t.Errorf("worker %d observed corrupted read-only loop query", idx)
 						return
 					}
@@ -371,4 +400,97 @@ func TestFuncReadOnlyLoopQueriesMatchLoopsAndConcurrentMutation(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+}
+
+func BenchmarkLoopQuery(b *testing.B) {
+	pkg := goir.NewPackage("example.com/loopbench", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	sig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("example.com/loopbench.Nested", sig)
+	b0 := fb.NewBlock()
+	bOuter := fb.NewBlock()
+	bInner := fb.NewBlock()
+	bInnerBody := fb.NewBlock()
+	bOuterLatch := fb.NewBlock()
+	bExit := fb.NewBlock()
+	n := fb.Param(0)
+	c0 := b0.AddConstInt(i64, 0)
+	c1 := b0.AddConstInt(i64, 1)
+	b0.Set(goir.Plain(bOuter.BlockID()))
+	iPhi := bOuter.AddPhi(i64, c0.ID())
+	oCond := bOuter.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, iPhi.ID(), n)
+	bOuter.Set(goir.If(oCond.ID(), bInner.BlockID(), bExit.BlockID()))
+	jPhi := bInner.AddPhi(i64, c0.ID())
+	iCond := bInner.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, jPhi.ID(), n)
+	bInner.Set(goir.If(iCond.ID(), bInnerBody.BlockID(), bOuterLatch.BlockID()))
+	jNext := bInnerBody.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, jPhi.ID(), c1.ID())
+	bInnerBody.Set(goir.Plain(bInner.BlockID(), goir.PhiIncoming{Phi: jPhi.ID(), Value: jNext.ID()}))
+	iNext := bOuterLatch.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, iPhi.ID(), c1.ID())
+	bOuterLatch.Set(goir.Plain(bOuter.BlockID(), goir.PhiIncoming{Phi: iPhi.ID(), Value: iNext.ID()}))
+	bExit.Set(goir.Ret(iPhi.ID()))
+	fn := pkg.AddFunc(fb)
+	if err := pkg.VerifyAndFreeze(); err != nil {
+		b.Fatal(err)
+	}
+	targetBlk := bInnerBody.BlockID()
+	li := fn.LoopInfo()
+
+	b.Run("DomTreeLoops", func(b *testing.B) {
+		b.ReportAllocs()
+		var sink bool
+		for range b.N {
+			inLoop := false
+			for _, lp := range fn.DomTree().Loops(fn) {
+				for _, bid := range lp.Blocks {
+					if bid == targetBlk {
+						inLoop = true
+					}
+				}
+			}
+			sink = inLoop
+		}
+		_ = sink
+	})
+	b.Run("LoopsClone", func(b *testing.B) {
+		b.ReportAllocs()
+		var sink int
+		for range b.N {
+			loops := fn.Loops()
+			depths := make([]int, fn.NumBlocks())
+			for _, lp := range loops {
+				for _, bid := range lp.Blocks {
+					if lp.Depth > depths[bid] {
+						depths[bid] = lp.Depth
+					}
+				}
+			}
+			sink = depths[targetBlk]
+		}
+		_ = sink
+	})
+	b.Run("FuncLoopDepth", func(b *testing.B) {
+		b.ReportAllocs()
+		var sink int
+		for range b.N {
+			sink = fn.LoopDepth(targetBlk)
+		}
+		_ = sink
+	})
+	b.Run("LoopInfoDepth", func(b *testing.B) {
+		b.ReportAllocs()
+		var sink int
+		for range b.N {
+			sink = li.LoopDepth(targetBlk)
+		}
+		_ = sink
+	})
+	b.Run("LoopInfoIsInLoop", func(b *testing.B) {
+		b.ReportAllocs()
+		var sink bool
+		for range b.N {
+			sink = li.IsInLoop(targetBlk)
+		}
+		_ = sink
+	})
 }

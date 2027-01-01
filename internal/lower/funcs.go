@@ -268,6 +268,8 @@ type funcLowerer struct {
 	coldBlocks      []bool                      // Reachable GoIR blocks terminating strictly in panic/trap/unreachable
 	inColdBlock     bool                        // True while lowering a block in coldBlocks
 	curGoBlk        ssa.BlockID
+	goLoopInfo      goir.LoopInfo // Strongly-held per-function read-only loop handle for WB guard outlining
+	goLoopInfoReady bool
 	constGlobals    map[string]bool              // Package Const globals for static non-heap WB elision
 	freshSkipWB     map[ssa.ValueID]bool         // OpStore IDs skipping WB (static/coalesced fresh alloc)
 	freshPostOnlyWB map[ssa.ValueID]bool         // OpStore IDs needing only post-store Dijkstra range WB

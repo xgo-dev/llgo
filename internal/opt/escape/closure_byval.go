@@ -348,6 +348,10 @@ func planCallerByValCells(
 	}
 
 	wordSize := pkg.WordSize()
+	var (
+		loopInfo      goir.LoopInfo
+		loopInfoReady bool
+	)
 	var plans []byValCellPlan
 	droppedLoads := make(map[ssa.ValueID]bool)
 	promoBySym := make(map[string]map[int]goir.TypeID)
@@ -432,7 +436,14 @@ func planCallerByValCells(
 				// Ensure the single OpStore executes at most once per dynamic
 				// instance of allocID and strictly dominates every closure
 				// creation and load of the cell.
-				if !dt.Dominates(bid, storeBlk) || !fn.SameOrOuterLoops(bid, storeBlk) {
+				if !dt.Dominates(bid, storeBlk) {
+					continue
+				}
+				if !loopInfoReady {
+					loopInfoReady = true
+					loopInfo = fn.LoopInfoWithCache(cache)
+				}
+				if !loopInfo.SameOrOuterLoops(bid, storeBlk) {
 					continue
 				}
 				for _, cu := range cloUses {

@@ -225,6 +225,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	uncondRemat := scan.uncondRemat
 
 	// 2. Natural loop analysis (HasLoopSuspend + post-suspend loop/body policy).
+	loopInfo := fn.LoopInfoWithCache(opts.Cache)
 	loops := fn.Loops()
 
 	postSuspendBlocks := computePostSuspendBlocks(fn, sites, reachable)
@@ -439,7 +440,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 			StateID:    int32(si + 1),
 			CallValue:  sites[si].callVal,
 			Block:      sites[si].block,
-			inLoop:     fn.IsInLoop(sites[si].block),
+			inLoop:     loopInfo.IsInLoop(sites[si].block),
 			LiveAcross: siteLiveLists[si],
 		}
 	}

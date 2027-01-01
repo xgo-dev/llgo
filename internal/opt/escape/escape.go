@@ -177,14 +177,11 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// Build loop membership table only when fn has natural loops.
-	var loops []*ssa.Loop
+	// Build loop membership table only when fn contains natural loops.
+	loops := fn.Loops()
 	var blockLoops [][]*ssa.Loop
-	if fn.HasLoops() {
-		loops = fn.Loops()
-		if len(loops) > 0 {
-			blockLoops = buildBlockLoops(fn.NumBlocks(), loops)
-		}
+	if len(loops) > 0 {
+		blockLoops = buildBlockLoops(fn.NumBlocks(), loops)
 	}
 
 	// Track per-source store destination roots (only needed for loop-carried escape)

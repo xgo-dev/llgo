@@ -415,36 +415,57 @@ func (f Func) loopEntry(cache *ssa.Cache) *loopCacheEntry {
 	return lc
 }
 
-// IsInLoop reports whether block b belongs to at least one natural loop in f
-// without cloning the cached loop forest.
-func (f Func) IsInLoop(b ssa.BlockID) bool {
-	return f.LoopDepth(b) > 0
+// LoopInfo is an immutable, strongly-held read-only handle over a function's
+// cached natural-loop metadata. Acquiring LoopInfo once per function via
+// Func.LoopInfo (or Func.LoopInfoWithCache) avoids per-block weak-pointer
+// lookups and prevents mid-scan GC eviction while keeping zero cloning cost.
+type LoopInfo struct {
+	entry *loopCacheEntry
 }
 
-// LoopDepth returns the maximum natural-loop nesting depth of block b in f
-// (0 when b is not inside any natural loop) without cloning the loop forest.
-func (f Func) LoopDepth(b ssa.BlockID) int {
-	if f.rec == nil || uint64(b) >= uint64(len(f.rec.blocks)) {
-		return 0
-	}
-	lc := f.loopEntry(nil)
-	if lc == nil || uint64(b) >= uint64(len(lc.blockDepth)) {
-		return 0
-	}
-	return int(lc.blockDepth[b])
+// LoopInfo returns a strongly-held read-only loop query handle for f without
+// cloning the cached loop forest.
+func (f Func) LoopInfo() LoopInfo {
+	return f.LoopInfoWithCache(nil)
 }
 
-// LoopHeader returns the header of the innermost natural loop containing block
-// b in f without cloning the cached loop forest.
-func (f Func) LoopHeader(b ssa.BlockID) (ssa.BlockID, bool) {
-	if f.rec == nil || uint64(b) >= uint64(len(f.rec.blocks)) {
+// LoopInfoWithCache behaves like LoopInfo while reusing caller-owned scratch
+// slices from cache when computing a fresh dominator tree on cache miss.
+func (f Func) LoopInfoWithCache(cache *ssa.Cache) LoopInfo {
+	return LoopInfo{entry: f.loopEntry(cache)}
+}
+
+// HasLoops reports whether f's reachable CFG contains at least one directed
+// cycle (including irreducible cycles).
+func (li LoopInfo) HasLoops() bool {
+	return li.entry != nil && li.entry.hasCycle
+}
+
+// HasNaturalLoops reports whether f contains at least one natural loop.
+func (li LoopInfo) HasNaturalLoops() bool {
+	return li.entry != nil && len(li.entry.loops) > 0
+}
+
+// IsInLoop reports whether block b belongs to at least one natural loop.
+func (li LoopInfo) IsInLoop(b ssa.BlockID) bool {
+	return li.LoopDepth(b) > 0
+}
+
+// LoopDepth returns the maximum natural-loop nesting depth of block b (0 when
+// b is not inside any natural loop).
+func (li LoopInfo) LoopDepth(b ssa.BlockID) int {
+	if li.entry == nil || uint64(b) >= uint64(len(li.entry.blockDepth)) {
+		return 0
+	}
+	return int(li.entry.blockDepth[b])
+}
+
+// LoopHeader returns the header of the innermost natural loop containing b.
+func (li LoopInfo) LoopHeader(b ssa.BlockID) (ssa.BlockID, bool) {
+	if li.entry == nil || uint64(b) >= uint64(len(li.entry.loopHeader)) {
 		return ssa.NoBlock, false
 	}
-	lc := f.loopEntry(nil)
-	if lc == nil || uint64(b) >= uint64(len(lc.loopHeader)) {
-		return ssa.NoBlock, false
-	}
-	h := lc.loopHeader[b]
+	h := li.entry.loopHeader[b]
 	if h == ssa.NoBlock {
 		return ssa.NoBlock, false
 	}
@@ -452,31 +473,54 @@ func (f Func) LoopHeader(b ssa.BlockID) (ssa.BlockID, bool) {
 }
 
 // SameOrOuterLoops reports whether every natural loop containing targetBlk
-// also contains srcBlk without cloning the cached loop forest.
-func (f Func) SameOrOuterLoops(srcBlk, targetBlk ssa.BlockID) bool {
-	if f.rec == nil || uint64(targetBlk) >= uint64(len(f.rec.blocks)) {
+// also contains srcBlk.
+func (li LoopInfo) SameOrOuterLoops(srcBlk, targetBlk ssa.BlockID) bool {
+	e := li.entry
+	if e == nil || len(e.blockDepth) == 0 || uint64(targetBlk) >= uint64(len(e.blockDepth)) {
 		return true
 	}
-	lc := f.loopEntry(nil)
-	if lc == nil || len(lc.blockDepth) == 0 {
-		return true
-	}
-	tDepth := lc.blockDepth[targetBlk]
+	tDepth := e.blockDepth[targetBlk]
 	if tDepth == 0 {
 		return true
 	}
-	if uint64(srcBlk) >= uint64(len(lc.blockDepth)) || lc.blockDepth[srcBlk] < tDepth {
+	if uint64(srcBlk) >= uint64(len(e.blockDepth)) || e.blockDepth[srcBlk] < tDepth {
 		return false
 	}
 	if srcBlk == targetBlk {
 		return true
 	}
-	for _, l := range lc.loops {
+	for _, l := range e.loops {
 		if l.Contains(targetBlk) && !l.Contains(srcBlk) {
 			return false
 		}
 	}
 	return true
+}
+
+// IsInLoop reports whether block b belongs to at least one natural loop in f
+// without cloning the cached loop forest. Callers scanning multiple blocks
+// should acquire f.LoopInfo() once per function.
+func (f Func) IsInLoop(b ssa.BlockID) bool {
+	return f.LoopInfo().IsInLoop(b)
+}
+
+// LoopDepth returns the maximum natural-loop nesting depth of block b in f
+// (0 when b is not inside any natural loop) without cloning the loop forest.
+// Callers scanning multiple blocks should acquire f.LoopInfo() once per function.
+func (f Func) LoopDepth(b ssa.BlockID) int {
+	return f.LoopInfo().LoopDepth(b)
+}
+
+// LoopHeader returns the header of the innermost natural loop containing block
+// b in f without cloning the cached loop forest.
+func (f Func) LoopHeader(b ssa.BlockID) (ssa.BlockID, bool) {
+	return f.LoopInfo().LoopHeader(b)
+}
+
+// SameOrOuterLoops reports whether every natural loop containing targetBlk
+// also contains srcBlk without cloning the cached loop forest.
+func (f Func) SameOrOuterLoops(srcBlk, targetBlk ssa.BlockID) bool {
+	return f.LoopInfo().SameOrOuterLoops(srcBlk, targetBlk)
 }
 
 // Loops returns natural loops in f, lazily computed and weakly cached on
