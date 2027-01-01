@@ -1,0 +1,256 @@
+//go:build llgo && baremetal && esp32c3
+
+/* Minimal stackful context for vendor C tasks on ESP32-C3.
+ *
+ * Vendor Wi-Fi/OSAL tasks are long-lived C loops that call back into Go to
+ * yield (espradio_task_yield_go). A stackless coroutine cannot suspend the
+ * C frames on the current machine stack, so each vendor task gets its own
+ * small RISC-V stack. The scheduler stack switches to it through
+ * espradio_vtask_swap; yielding swaps back and lets the Go task goroutine
+ * suspend normally on the scheduler stack.
+ *
+ * Only callee-saved integer registers are preserved: C3 is rv32imc with
+ * soft-float, so there are no F registers to save.
+ */
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+#define VTASK_FRAME_SIZE 64u
+#define VTASK_MAX_TASKS 16u
+#define VTASK_POOL_MAX 16u
+#define VTASK_CANARY 0xA5B35705u
+#define VTASK_STACK_ALIGN 16u
+
+extern char _fiber_stack_pool_start[] __attribute__((weak));
+extern char _fiber_stack_pool_end[] __attribute__((weak));
+extern void llgo_baremetal_abort(int32_t code) __attribute__((weak));
+
+void espradio_vtask_swap(uintptr_t *from_sp, uintptr_t *to_sp);
+
+typedef struct espradio_vtask {
+    uintptr_t task_sp;
+    uintptr_t sched_sp;
+    void (*fn)(void *);
+    void *param;
+    uint32_t *stack_lo;
+    uint32_t *stack_hi;
+    volatile uint32_t done;
+    uint32_t in_use;
+} espradio_vtask_t;
+
+static espradio_vtask_t vtask_pool[VTASK_MAX_TASKS];
+static uintptr_t pool_allocs[VTASK_POOL_MAX];
+static uint32_t pool_sizes[VTASK_POOL_MAX];
+
+static inline uintptr_t align_up(uintptr_t v, uintptr_t a) {
+    return (v + (a - 1)) & ~(a - 1);
+}
+
+static void vtask_fail(void) {
+    if (llgo_baremetal_abort) {
+        llgo_baremetal_abort(1);
+    }
+    for (;;) {
+    }
+}
+
+static void vtask_check_stack(espradio_vtask_t *t, uintptr_t sp) {
+    if (t->stack_lo == NULL) {
+        return;
+    }
+    if (sp < (uintptr_t)t->stack_lo + VTASK_FRAME_SIZE + 32u) {
+        vtask_fail();
+    }
+    if (*(volatile uint32_t *)t->stack_lo != VTASK_CANARY) {
+        vtask_fail();
+    }
+}
+
+static void espradio_vtask_entry(void *arg) {
+    espradio_vtask_t *t = (espradio_vtask_t *)arg;
+    t->fn(t->param);
+    t->done = 1;
+    espradio_vtask_swap(&t->task_sp, &t->sched_sp);
+    for (;;) {
+    }
+}
+
+__attribute__((naked))
+void espradio_vtask_swap(uintptr_t *from_sp, uintptr_t *to_sp) {
+    __asm__ volatile(
+        "addi sp, sp, -64\n"
+        "sw ra, 0(sp)\n"
+        "sw s0, 4(sp)\n"
+        "sw s1, 8(sp)\n"
+        "sw s2, 12(sp)\n"
+        "sw s3, 16(sp)\n"
+        "sw s4, 20(sp)\n"
+        "sw s5, 24(sp)\n"
+        "sw s6, 28(sp)\n"
+        "sw s7, 32(sp)\n"
+        "sw s8, 36(sp)\n"
+        "sw s9, 40(sp)\n"
+        "sw s10, 44(sp)\n"
+        "sw s11, 48(sp)\n"
+        "sw a0, 52(sp)\n"
+        "sw sp, 0(a0)\n"
+        "lw sp, 0(a1)\n"
+        "lw ra, 0(sp)\n"
+        "lw s0, 4(sp)\n"
+        "lw s1, 8(sp)\n"
+        "lw s2, 12(sp)\n"
+        "lw s3, 16(sp)\n"
+        "lw s4, 20(sp)\n"
+        "lw s5, 24(sp)\n"
+        "lw s6, 28(sp)\n"
+        "lw s7, 32(sp)\n"
+        "lw s8, 36(sp)\n"
+        "lw s9, 40(sp)\n"
+        "lw s10, 44(sp)\n"
+        "lw s11, 48(sp)\n"
+        "lw a0, 52(sp)\n"
+        "addi sp, sp, 64\n"
+        "ret\n"
+        ::: "memory"
+    );
+}
+
+void *espradio_vtask_create(void *fn, void *param, void *stack_lo, void *stack_hi) {
+    if (fn == NULL || stack_lo == NULL || stack_hi == NULL) {
+        return NULL;
+    }
+    uintptr_t lo = (uintptr_t)stack_lo;
+    uintptr_t hi = (uintptr_t)stack_hi;
+    if (hi <= lo || hi - lo < VTASK_FRAME_SIZE + 32u || (hi & (VTASK_STACK_ALIGN - 1u)) != 0) {
+        return NULL;
+    }
+    espradio_vtask_t *t = NULL;
+    for (uint32_t i = 0; i < VTASK_MAX_TASKS; i++) {
+        if (!vtask_pool[i].in_use) {
+            t = &vtask_pool[i];
+            break;
+        }
+    }
+    if (t == NULL) {
+        return NULL;
+    }
+    memset(t, 0, sizeof(*t));
+    t->fn = (void (*)(void *))fn;
+    t->param = param;
+    t->stack_lo = (uint32_t *)lo;
+    t->stack_hi = (uint32_t *)hi;
+    t->in_use = 1u;
+    *(volatile uint32_t *)t->stack_lo = VTASK_CANARY;
+    uintptr_t sp = hi - VTASK_FRAME_SIZE;
+    memset((void *)sp, 0, VTASK_FRAME_SIZE);
+    ((uint32_t *)sp)[0] = (uint32_t)(uintptr_t)&espradio_vtask_entry; /* ra */
+    ((uint32_t *)sp)[13] = (uint32_t)(uintptr_t)t;                      /* a0 */
+    t->task_sp = sp;
+    return t;
+}
+
+void espradio_vtask_destroy(void *ctx) {
+    espradio_vtask_t *t = (espradio_vtask_t *)ctx;
+    if (t == NULL) {
+        return;
+    }
+    t->in_use = 0;
+}
+
+void espradio_vtask_enter(void *ctx) {
+    espradio_vtask_t *t = (espradio_vtask_t *)ctx;
+    if (t == NULL) {
+        return;
+    }
+    espradio_vtask_swap(&t->sched_sp, &t->task_sp);
+}
+
+void espradio_vtask_yield(void *ctx) {
+    espradio_vtask_t *t = (espradio_vtask_t *)ctx;
+    if (t == NULL) {
+        return;
+    }
+    uintptr_t marker = 0;
+    vtask_check_stack(t, (uintptr_t)&marker);
+    espradio_vtask_swap(&t->task_sp, &t->sched_sp);
+}
+
+int32_t espradio_vtask_done(void *ctx) {
+    espradio_vtask_t *t = (espradio_vtask_t *)ctx;
+    return t != NULL ? (int32_t)t->done : 1;
+}
+
+void *espradio_vtask_stack_alloc(uint32_t size) {
+    if (size < VTASK_FRAME_SIZE + 64u) {
+        return NULL;
+    }
+    size = (uint32_t)align_up(size, VTASK_STACK_ALIGN);
+    uintptr_t start = (uintptr_t)_fiber_stack_pool_start;
+    uintptr_t end = (uintptr_t)_fiber_stack_pool_end;
+    if (start == 0 || end <= start) {
+        return NULL;
+    }
+    start = align_up(start, VTASK_STACK_ALIGN);
+    if (end <= start || (uintptr_t)size > end - start) {
+        return NULL;
+    }
+    uintptr_t cursor = start;
+    for (;;) {
+        uintptr_t next = end;
+        for (uint32_t i = 0; i < VTASK_POOL_MAX; i++) {
+            if (pool_sizes[i] != 0 && pool_allocs[i] >= cursor && pool_allocs[i] < next) {
+                next = pool_allocs[i];
+            }
+        }
+        if (next - cursor >= (uintptr_t)size) {
+            for (uint32_t i = 0; i < VTASK_POOL_MAX; i++) {
+                if (pool_sizes[i] == 0) {
+                    pool_allocs[i] = cursor;
+                    pool_sizes[i] = size;
+                    return (void *)cursor;
+                }
+            }
+            return NULL;
+        }
+        if (next == end) {
+            return NULL;
+        }
+        cursor = next;
+        uint32_t next_size = 0;
+        for (uint32_t i = 0; i < VTASK_POOL_MAX; i++) {
+            if (pool_allocs[i] == next) {
+                next_size = pool_sizes[i];
+                break;
+            }
+        }
+        cursor = align_up(cursor + next_size, VTASK_STACK_ALIGN);
+        if (cursor > end) {
+            return NULL;
+        }
+    }
+}
+
+void espradio_vtask_stack_free(void *ptr, uint32_t size) {
+    (void)size;
+    if (ptr == NULL) {
+        return;
+    }
+    uintptr_t start = (uintptr_t)_fiber_stack_pool_start;
+    uintptr_t end = (uintptr_t)_fiber_stack_pool_end;
+    if (start == 0 || end <= start) {
+        return;
+    }
+    uintptr_t p = (uintptr_t)ptr;
+    if (p < start || p >= end) {
+        return;
+    }
+    for (uint32_t i = 0; i < VTASK_POOL_MAX; i++) {
+        if (pool_sizes[i] != 0 && pool_allocs[i] == p) {
+            pool_allocs[i] = 0;
+            pool_sizes[i] = 0;
+            return;
+        }
+    }
+}

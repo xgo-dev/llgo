@@ -5,6 +5,8 @@ package radio
 import (
 	"time"
 	"unsafe"
+
+	"github.com/xgo-dev/llgo/pkg/esp/internal/vendortask"
 )
 
 // Gap-fillers required by libnet80211.a / libwpa_supplicant.a (ported from espradio/lib.go).
@@ -20,7 +22,11 @@ func __wrap_gettimeofday(tv, tz unsafe.Pointer) int32 {
 }
 
 func blobSleep(d time.Duration) {
-	rtCgoCallbackSleep(int64(max(d, time.Millisecond)))
+	ns := int64(max(d, time.Millisecond))
+	if vendortask.Sleep(ns) {
+		return
+	}
+	rtCgoCallbackSleep(ns)
 }
 
 //export __wrap_sleep

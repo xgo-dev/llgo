@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/osal"
+	"github.com/xgo-dev/llgo/pkg/esp/internal/vendortask"
 )
 
 const (
@@ -223,9 +224,9 @@ func espradio_task_create_pinned_to_core(taskFunc unsafe.Pointer, name *byte, st
 		}
 		ready.Store(1)
 		// Park at the ready boundary so task_create returns its handle before
-		// cRunTask enters a long-running vendor C loop.
+		// the vendor C task starts running on its own stack.
 		<-start
-		cRunTask(taskFunc, param)
+		vendortask.Run(taskFunc, param, stackDepth)
 	}()
 	for ready.Load() == 0 {
 		rtCgoCallbackStep()
@@ -248,6 +249,9 @@ func safeGosched() bool {
 	if wifiIntsOff > 0 || cInHWISR() {
 		return false
 	}
+	if vendortask.Yield() {
+		return true
+	}
 	rtCgoCallbackStep()
 	return true
 }
@@ -255,6 +259,9 @@ func safeGosched() bool {
 //export espradio_task_yield_go
 func espradio_task_yield_go() {
 	kickSchedThrottled()
+	if vendortask.Yield() {
+		return
+	}
 	rtCgoCallbackStep()
 }
 
@@ -262,7 +269,11 @@ func espradio_task_yield_go() {
 func espradio_task_delay(ticks uint32) {
 	const ticksPerMs = ticksPerSecond / 1000
 	ms := (ticks + ticksPerMs - 1) / ticksPerMs
-	rtCgoCallbackSleep(int64(ms) * int64(time.Millisecond))
+	d := int64(ms) * int64(time.Millisecond)
+	if vendortask.Sleep(d) {
+		return
+	}
+	rtCgoCallbackSleep(d)
 }
 
 //export espradio_task_ms_to_tick
