@@ -276,6 +276,9 @@ func llgo_wifi_set_mode(mode int32) int32 {
 	if rc := wificonfig.ValidateMode(mode); rc != 0 {
 		return rc
 	}
+	if mode != 1 {
+		return espErrNotSupported
+	}
 	if rc := cSetMode(mode); rc != 0 {
 		return rc
 	}
@@ -304,17 +307,7 @@ func llgo_wifi_set_ap(ssid *uint8, ssidLen int32, pass *uint8, passLen int32,
 	if rc := wificonfig.ValidateAP(ssidLen, passLen, ssid == nil, pass == nil, channel, hidden, maxSTA, authMode); rc != 0 {
 		return rc
 	}
-	if wifiModeLock.Load() == 0 {
-		if rc := cSetMode(2); rc != 0 {
-			return rc
-		}
-		wifiMode.Store(2)
-	}
-	rc := cAPSetConfigExt(ssid, ssidLen, pass, passLen, channel, hidden, maxSTA, authMode)
-	if rc == 0 {
-		apConfigured.Store(1)
-	}
-	return rc
+	return espErrNotSupported
 }
 
 //export llgo_wifi_get_ap_config
