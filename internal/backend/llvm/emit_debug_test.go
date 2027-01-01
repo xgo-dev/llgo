@@ -678,12 +678,15 @@ func TestEmitIRDebugO0LocalHomesGlobalVarsAndABIRecord(t *testing.T) {
 		"= alloca { i32, i32 }, align 4",
 		"call void @llvm.dbg.declare(metadata ptr %dbg.l.",
 		"store { i32, i32 }",
-		`distinct !DIGlobalVariable(name: "DebugSink", linkageName: "example.com/embdbg.DebugSink"`,
+		`distinct !DIGlobalVariable(name: "DebugSink", scope: !`,
 		"!DIGlobalVariableExpression(var: !",
 		"globals: !",
 		`@__llgo_debugger_abi_v1 = linkonce_odr constant [16 x i8] c"LLGODBG\00\01\01\04\01\00\04\01\00"`,
 		"@llvm.used = appending global [2 x ptr] [ptr @__llgo_debugger_abi_v1, ptr @Reset_Handler]",
 	)
+	if strings.Contains(irO0, `name: "DebugSink", linkageName:`) {
+		t.Fatalf("DW_LANG_C DIGlobalVariable must omit linkageName so GDB resolves DebugSink directly:\n%s", irO0)
+	}
 
 	irO2, err := llvm.EmitIR(cgu, backend.Options{Target: cmSpec, OptLevel: backend.OptO2, DebugInfo: true})
 	if err != nil {

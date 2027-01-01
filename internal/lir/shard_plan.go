@@ -500,6 +500,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 	// 6. Assemble read-only entries and compute exact canonical ContentHashes.
 	entries := make([]ShardPlanEntry, len(shards))
 	scratch := newShardHashScratch(cgu)
+	debugGlobalIdxBySym := buildDebugGlobalIndex(cgu)
 	for sIdx := range shards {
 		rs := &shards[sIdx]
 		e := ShardPlanEntry{
@@ -557,7 +558,6 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		if len(shardCrossRefs[sIdx]) > 0 {
 			e.crossShardRefs = sortedMapKeys(shardCrossRefs[sIdx])
 		}
-
 		subprogs, derr := planShardDebugSubprograms(
 			cgu, rs.id, sIdx, funcToShard, repFuncIdxBySym, shardNeedHelper[sIdx], shardNeedDecl[sIdx],
 		)
@@ -565,7 +565,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 			return nil, derr
 		}
 		e.debugSubprogIdxs = subprogs
-		e.debugGlobalIdxs = planShardDebugGlobals(cgu, e.globalIndices)
+		e.debugGlobalIdxs = planShardDebugGlobals(cgu, debugGlobalIdxBySym, e.globalIndices)
 		e.Weight = computePlannedShardWeight(fc, &e, cachedFuncWeight)
 		e.ScheduleWeight = computePlannedShardScheduleWeight(fc, &e, cachedFuncWeight)
 		e.ContentHash = hashPlannedShard(cgu, &e, promotedSym, scratch)

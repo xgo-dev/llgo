@@ -139,3 +139,23 @@ func TestLLVMEmbeddedAEABIMemNoBuiltins(t *testing.T) {
 		t.Fatalf("ordinary embedded function unexpectedly received \"no-builtins\":\n%s", ir)
 	}
 }
+
+func TestEmitNativeDebuggerABIRecordBigEndian(t *testing.T) {
+	em := &emitter{
+		rt: resolvedTarget{
+			addrSize:    8,
+			isELF:       true,
+			isBigEndian: true,
+		},
+		dbg:            &debugState{},
+		definedGlobals: map[string]bool{},
+	}
+	if sym := em.emitNativeDebuggerABIRecord(); sym == "" {
+		t.Fatal("emitNativeDebuggerABIRecord returned empty symbol")
+	}
+	got := em.out.String()
+	want := `@__llgo_debugger_abi_v1 = linkonce_odr constant [16 x i8] c"LLGODBG\00\01\01\04\01\00\08\02\00"`
+	if !strings.Contains(got, want) {
+		t.Fatalf("big-endian debugger ABI record = %q, want substring %q", got, want)
+	}
+}

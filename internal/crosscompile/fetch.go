@@ -280,7 +280,7 @@ func downloadAndExtractArchiveWithPrefix(url, destDir, description, expectedSHA2
 			return fmt.Errorf("failed to extract %s archive: %w", description, err)
 		}
 	case strings.HasSuffix(filename, ".tar.xz"):
-		if err := extractTarXz(localFile, tempDir); err != nil {
+		if err := extractTarXzWithPrefix(localFile, tempDir, subdirPrefix); err != nil {
 			return fmt.Errorf("failed to extract %s archive: %w", description, err)
 		}
 	case strings.HasSuffix(filename, ".zip"):
@@ -458,6 +458,37 @@ func ExtractTarXz(tarXzFile, dest string) error {
 
 func extractTarXz(tarXzFile, dest string) error {
 	return extractTarXzForGOOS(runtime.GOOS, os.Getenv("ProgramFiles"), os.Getenv("SystemRoot"), tarXzFile, dest)
+}
+
+func extractTarXzWithPrefix(tarXzFile, dest, subdirPrefix string) error {
+	if subdirPrefix == "" {
+		return extractTarXz(tarXzFile, dest)
+	}
+	cleanPrefix := strings.Trim(path.Clean(filepath.ToSlash(subdirPrefix)), "/")
+	relPrefix := filepath.FromSlash(cleanPrefix)
+	if cleanPrefix == "" || cleanPrefix == "." || !filepath.IsLocal(relPrefix) {
+		return fmt.Errorf("%s: illegal archive subdir prefix %q", tarXzFile, subdirPrefix)
+	}
+	extractDir, err := os.MkdirTemp(filepath.Dir(dest), ".tarxz-extract-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(extractDir)
+	if err := extractTarXz(tarXzFile, extractDir); err != nil {
+		return err
+	}
+	src := filepath.Join(extractDir, relPrefix)
+	if _, err := os.Stat(src); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dst := filepath.Join(dest, relPrefix)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
 }
 
 func extractTarXzForGOOS(goos, programFiles, systemRoot, tarXzFile, dest string) error {

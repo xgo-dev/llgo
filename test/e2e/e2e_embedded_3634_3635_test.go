@@ -262,9 +262,10 @@ func main() {
 
 // TestE2E_Embedded_CooperativeGoroutines3635 verifies issue #3635:
 // cooperative goroutines, buffered/unbuffered channels, select, and recover
-// inside a goroutine run cleanly on 64 KiB Cortex-M3 (-gc=none -coro=cooperative),
-// cortex-m-qemu default preset, and riscv32-none (-gc=none -coro=cooperative),
-// while explicit -coro=none cleanly reports the cooperative scheduler requirement.
+// inside a goroutine run cleanly on 64 KiB Cortex-M3 (thumbv7m-none-eabi,
+// -gc=none -coro=cooperative) and riscv32-none (-gc=none -coro=cooperative),
+// while explicit -coro=none cleanly reports the cooperative scheduler requirement
+// (the cortex-m-qemu named preset is exercised in chore/ci_compat_targets.sh).
 func TestE2E_Embedded_CooperativeGoroutines3635(t *testing.T) {
 	t.Parallel()
 

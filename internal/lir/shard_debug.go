@@ -252,19 +252,29 @@ func planShardDebugSubprograms(
 	return out, nil
 }
 
-func planShardDebugGlobals(srcCGU *CGU, ownedGlobalIndices []int) []int {
-	if srcCGU.Debug == nil || len(srcCGU.Debug.Globals) == 0 || len(ownedGlobalIndices) == 0 {
+func buildDebugGlobalIndex(srcCGU *CGU) map[string]int {
+	if srcCGU.Debug == nil || len(srcCGU.Debug.Globals) == 0 {
 		return nil
 	}
-	owned := make(map[string]bool, len(ownedGlobalIndices))
-	for _, gi := range ownedGlobalIndices {
-		owned[srcCGU.Globals[gi].Sym] = true
+	idxBySym := make(map[string]int, len(srcCGU.Debug.Globals))
+	for i := range srcCGU.Debug.Globals {
+		idxBySym[srcCGU.Debug.Globals[i].Sym] = i
+	}
+	return idxBySym
+}
+
+func planShardDebugGlobals(srcCGU *CGU, debugGlobalIdxBySym map[string]int, ownedGlobalIndices []int) []int {
+	if len(debugGlobalIdxBySym) == 0 || len(ownedGlobalIndices) == 0 {
+		return nil
 	}
 	var out []int
-	for i := range srcCGU.Debug.Globals {
-		if owned[srcCGU.Debug.Globals[i].Sym] {
-			out = append(out, i)
+	for _, gi := range ownedGlobalIndices {
+		if dgIdx, ok := debugGlobalIdxBySym[srcCGU.Globals[gi].Sym]; ok {
+			out = append(out, dgIdx)
 		}
+	}
+	if len(out) > 1 {
+		slices.Sort(out)
 	}
 	return out
 }

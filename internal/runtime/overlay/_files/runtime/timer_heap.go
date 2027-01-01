@@ -450,14 +450,18 @@ func rtTimersCleanZombiesSTWImpl() {
 	}
 }
 
-// timerDivPos64 computes n / d for n >= 0 and d > 0 using pure bit-shift
-// restoring division so it never emits an implicit integer-divide panic check
-// or a 32-bit __aeabi_ldivmod / __divdi3 libcall.
+// timerDivPos64 computes n / d for n >= 0 and d > 0. On 64-bit targets it uses
+// a single native hardware division; on 32-bit targets it uses bit-shift
+// restoring division so it never emits a 64-bit __aeabi_ldivmod / __divdi3
+// libcall or implicit divide-by-zero panic check.
 //
 //go:nosplit
 func timerDivPos64(n, d int64) int64 {
 	if d <= 0 || n < d {
 		return 0
+	}
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		return int64(uint64(n) / uint64(d))
 	}
 	un := uint64(n)
 	ud := uint64(d)

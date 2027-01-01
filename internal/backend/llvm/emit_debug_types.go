@@ -549,9 +549,12 @@ func (e *emitter) emitGlobalDebugMD(g *lir.Global) int {
 	if line == 0 {
 		line = 1
 	}
+	// Omit linkageName under DW_LANG_C so GNU GDB indexes the global by its
+	// Go source name (DW_AT_name) instead of overriding it with the mangled
+	// symbol; DW_AT_location still binds directly to the ELF symbol address.
 	gvID := ds.addMD(fmt.Sprintf(
-		`distinct !DIGlobalVariable(name: "%s", linkageName: "%s", scope: !%d, file: !%d, line: %d, type: !%d, isLocal: %t, isDefinition: true)`,
-		escapeLLVMString(dg.Name), escapeLLVMString(dg.Sym), ds.cuID, fileID, line, typeMD, dg.IsLocal,
+		`distinct !DIGlobalVariable(name: "%s", scope: !%d, file: !%d, line: %d, type: !%d, isLocal: %t, isDefinition: true)`,
+		escapeLLVMString(dg.Name), ds.cuID, fileID, line, typeMD, dg.IsLocal,
 	))
 	exprID := ds.addMD(fmt.Sprintf(`!DIGlobalVariableExpression(var: !%d, expr: !DIExpression())`, gvID))
 	ds.globalExprMD = append(ds.globalExprMD, exprID)
@@ -572,7 +575,11 @@ func (e *emitter) emitNativeDebuggerABIRecord() string {
 	if !e.needsNativeDebuggerABIRecord() {
 		return ""
 	}
-	raw, err := debugabi.NewRecord(uint8(e.rt.addrSize), debugabi.ByteOrderLittle).MarshalBinary()
+	byteOrder := debugabi.ByteOrderLittle
+	if e.rt.isBigEndian {
+		byteOrder = debugabi.ByteOrderBig
+	}
+	raw, err := debugabi.NewRecord(uint8(e.rt.addrSize), byteOrder).MarshalBinary()
 	if err != nil {
 		return ""
 	}
