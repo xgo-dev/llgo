@@ -37,6 +37,13 @@ var (
 	bmHeapLimit  uintptr
 	bmHeapInited bool
 	bmFreeHead   uintptr
+	// Optional PSRAM extension of the bare-metal heap (S31). The SRAM bump
+	// window stays the primary segment; when it fills, osAllocPages falls
+	// back to this range and adds it to gcHeapCapacity.
+	bmPsramBase  uintptr
+	bmPsramCur   uintptr
+	bmPsramLimit uintptr
+	bmPsramTried bool
 	bmRandState  uint64 = 0x9e3779b97f4a7c15
 	// Bare-metal wall clock anchor. When bmWallSet is true,
 	// osWalltimeNs returns bmWallBase + the current monotonic reading;
@@ -100,6 +107,22 @@ func bmSleepNsHook(ns int64) {
 //go:nosplit
 func bmTicksPerUsHook() uint32 { return 0 }
 
+// Optional external RAM range supplied by boards that bring up PSRAM. The
+// weak defaults return 0, so other bare-metal targets keep the SRAM-only
+// bump heap. S31's esp32s31-psram.c provides the strong C hooks.
+//
+//go:linkname bmPsramHeapStart C.llgo_psram_heap_start
+//llgointernal:weak
+//go:noinline
+//go:nosplit
+func bmPsramHeapStart() uintptr { return 0 }
+
+//go:linkname bmPsramHeapEnd C.llgo_psram_heap_end
+//llgointernal:weak
+//go:noinline
+//go:nosplit
+func bmPsramHeapEnd() uintptr { return 0 }
+
 // llgo_baremetal_idle_wait_ns is the optional board idle wait. Boards that
 // can light-sleep (S3/S31) provide a strong C implementation that calls the
 // weak llgo_baremetal_idle_light_sleep hook exported by pkg/esp/pm and falls
@@ -127,12 +150,36 @@ func bmInitHeap() {
 		bmHeapBase = (start + 7) &^ 7
 		bmHeapCur = bmHeapBase
 		bmHeapLimit = end &^ 7
+		bmSetHeapCapacity(bmHeapLimit - bmHeapBase)
 		return
 	}
 	base := uintptr(unsafe.Pointer(&bmFallbackHeap[0]))
 	bmHeapBase = (base + 7) &^ 7
 	bmHeapCur = bmHeapBase
 	bmHeapLimit = base + uintptr(len(bmFallbackHeap))
+	bmSetHeapCapacity(bmHeapLimit - bmHeapBase)
+}
+
+//go:nosplit
+func bmInitPsram() {
+	if bmPsramTried {
+		return
+	}
+	bmPsramTried = true
+	start := bmPsramHeapStart()
+	end := bmPsramHeapEnd()
+	if start == 0 || end <= start {
+		return
+	}
+	base := (start + 7) &^ 7
+	limit := end &^ 7
+	if limit <= base {
+		return
+	}
+	bmPsramBase = base
+	bmPsramCur = base
+	bmPsramLimit = limit
+	bmSetHeapCapacity((bmHeapLimit - bmHeapBase) + (limit - base))
 }
 
 //go:nosplit
@@ -188,12 +235,20 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 		memclrNoHeapPointers(base, b.size)
 		return base
 	}
-	if bmHeapCur > bmHeapLimit || aligned > bmHeapLimit-bmHeapCur {
-		return nil
+	if bmHeapCur <= bmHeapLimit && aligned <= bmHeapLimit-bmHeapCur {
+		p := unsafe.Pointer(bmHeapCur)
+		bmHeapCur += aligned
+		return p
 	}
-	p := unsafe.Pointer(bmHeapCur)
-	bmHeapCur += aligned
-	return p
+	bmInitPsram()
+	if bmPsramBase != 0 && bmPsramCur <= bmPsramLimit && aligned <= bmPsramLimit-bmPsramCur {
+		p := unsafe.Pointer(bmPsramCur)
+		bmPsramCur += aligned
+		memclrNoHeapPointers(p, aligned)
+		return p
+	}
+	println("osAllocPages fail size/used/cap", int(aligned), int((bmHeapCur-bmHeapBase)+(bmPsramCur-bmPsramBase)), int((bmHeapLimit-bmHeapBase)+(bmPsramLimit-bmPsramBase)))
+	return nil
 }
 
 //go:nosplit
@@ -211,7 +266,9 @@ func osFreePages(p unsafe.Pointer, size uintptr) {
 	bmInitHeap()
 	addr := uintptr(p)
 	aligned := (size + 7) &^ 7
-	if aligned < size || addr < bmHeapBase || addr >= bmHeapCur || aligned > bmHeapCur-addr {
+	inSRAM := addr >= bmHeapBase && addr < bmHeapCur && aligned <= bmHeapCur-addr
+	inPSRAM := bmPsramBase != 0 && addr >= bmPsramBase && addr < bmPsramCur && aligned <= bmPsramCur-addr
+	if aligned < size || (!inSRAM && !inPSRAM) {
 		return
 	}
 	if aligned < unsafe.Sizeof(bmFreeBlock{}) {
