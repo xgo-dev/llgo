@@ -300,11 +300,12 @@ func main() {
 	if elapsedNS <= 0 {
 		elapsedNS = 1
 	}
+	elapsedSec := float64(elapsedNS) / 1e9
 	summary := runSummary{
 		Requests:    *requests,
 		Workers:     *workers,
 		ElapsedNS:   elapsedNS,
-		ReqPerSec:   float64(*requests) / elapsed.Seconds(),
+		ReqPerSec:   float64(*requests) / elapsedSec,
 		NSPerOp:     float64(elapsedNS) / float64(*requests),
 		P50NS:       percentileSorted(latencies, 0.50),
 		P95NS:       percentileSorted(latencies, 0.95),

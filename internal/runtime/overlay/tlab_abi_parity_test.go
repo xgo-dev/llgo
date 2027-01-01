@@ -270,7 +270,7 @@ func TestTLABABIRuntimeLayoutParity(t *testing.T) {
 	}
 
 	// 4. Verify concurrent-mark TLAB empty invariant & mcache attachment points.
-	mcacheSrc := srcByName["gc_mcache.go"]
+	mcacheSrc := strings.ReplaceAll(srcByName["gc_mcache.go"], "\r\n", "\n")
 	if !strings.Contains(mcacheSrc, "inMark := rtAtomicLoad32(&gcPhase) == gcPhaseMark") ||
 		!strings.Contains(mcacheSrc, "if inMark {\n\t\tmaxRun = 1\n\t}") {
 		t.Fatal("gc_mcache.go:gcRefillTLABFromSpan lost mark-phase maxRun = 1 invariant")
