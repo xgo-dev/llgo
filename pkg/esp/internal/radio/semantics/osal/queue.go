@@ -28,10 +28,14 @@ func (q *Queue) Init(capacity, itemSize int) {
 	if itemSize < 1 {
 		itemSize = 1
 	}
+	// Allocate before taking the spinlock: a Go allocation can trigger the
+	// collector or a scheduler step, and a spinning peer on this cooperative
+	// runtime must never be blocked behind a lock holder that can yield.
+	storage := make([]byte, capacity*itemSize)
 	q.mu.Lock()
 	q.capacity = capacity
 	q.itemSize = itemSize
-	q.storage = make([]byte, capacity*itemSize)
+	q.storage = storage
 	q.head = 0
 	q.tail = 0
 	q.count = 0

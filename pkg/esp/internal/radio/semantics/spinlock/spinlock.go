@@ -4,6 +4,11 @@
 // blocking sync.Mutex slow path (which can park the Go goroutine and publish a
 // stackless suspend frame). Critical sections using this lock are short and
 // never yield; spinning is therefore bounded.
+//
+// On RV32 targets without the A extension, sync/atomic lowers to compiler-rt
+// __atomic_* helpers that mask mstatus.MIE on the local hart. That is safe for
+// the single-hart bare-metal scheduler this package runs under; a job running
+// on ESP32-S31 core1 must not share a Lock with core 0.
 package spinlock
 
 import "sync/atomic"
