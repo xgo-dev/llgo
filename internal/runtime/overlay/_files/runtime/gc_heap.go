@@ -16,8 +16,7 @@ const (
 	gcSmallSpan64K   = 65536 // Classes 18..23 (6144..32768 B), 2..10 slots
 	gcBitmapWords    = 32    // 32 * 64 = 2048 max slots per small span
 
-	gcPageCacheShift = 14    // 16 KiB page granularity
-	gcPageCacheSize  = 16384 // Power of two; covers 256 MiB working set
+	gcPageCacheShift = 14 // 16 KiB page granularity (gcPageCacheSize in tables_*.go)
 
 	gcSpanSmall uint8 = 0
 	gcSpanLarge uint8 = 1

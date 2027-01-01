@@ -26,7 +26,6 @@ const (
 	gcWorkL2Shift   uint = 14 - gcWorkPtrShift           // 11 on 64-bit (2048/page), 12 on 32-bit (4096/page)
 	gcWorkL2Entries      = 1 << gcWorkL2Shift
 	gcWorkL2Mask         = gcWorkL2Entries - 1
-	gcWorkL1Cap          = 256
 	gcWorkMaxSlabs       = gcWorkL1Cap * gcWorkL2Entries
 
 	gcWorkWarmSlabs = 16 // Retain up to 16 slabs (256 KiB) warm across cycles

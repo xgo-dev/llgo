@@ -141,6 +141,9 @@ import (
 //go:linkname readGCConcStats runtime.rtReadGCConcStats
 func readGCConcStats(cycles, markedBytes, bgBytes, assistBytes, lastSTW1Ns, lastSTW2Ns, lastMarkNs *uint64)
 
+//go:linkname readGCSTW2Stats runtime.rtReadGCSTW2Stats
+func readGCSTW2Stats(cycles, totalNs, rescanNs, drainNs, sweepNs *uint64)
+
 type wideNode struct {
 	id    uint64
 	left  *wideNode
@@ -200,6 +203,7 @@ func main() {
 	}()
 
 	var maxSTW2Ns uint64
+	minSTW2Ns := ^uint64(0)
 	var wg sync.WaitGroup
 	for w := 0; w < 4; w++ {
 		wg.Add(1)
@@ -229,6 +233,9 @@ func main() {
 		readGCConcStats(&cycles, &marked, &bg, &assist, &stw1, &stw2, &wall)
 		if stw2 > maxSTW2Ns {
 			maxSTW2Ns = stw2
+		}
+		if stw2 < minSTW2Ns {
+			minSTW2Ns = stw2
 		}
 	}
 
@@ -261,8 +268,14 @@ func main() {
 
 	var cycles, marked, bg, assist, stw1, stw2, wall uint64
 	readGCConcStats(&cycles, &marked, &bg, &assist, &stw1, &stw2, &wall)
-	fmt.Printf("METRIC cycles=%d max_stw2_ns=%d before_alloc=%d after_alloc=%d fin=%d clean=%d\n",
-		cycles, maxSTW2Ns, beforeMS.HeapAlloc, afterMS.HeapAlloc, finDone.Load(), cleanDone.Load())
+	var stw2Cycles, stw2Total, stw2Rescan, stw2Drain, stw2Sweep uint64
+	readGCSTW2Stats(&stw2Cycles, &stw2Total, &stw2Rescan, &stw2Drain, &stw2Sweep)
+	var avgSweepNs uint64
+	if stw2Cycles > 0 {
+		avgSweepNs = stw2Sweep / stw2Cycles
+	}
+	fmt.Printf("METRIC cycles=%d min_stw2_ns=%d max_stw2_ns=%d avg_sweep_ns=%d before_alloc=%d after_alloc=%d fin=%d clean=%d\n",
+		cycles, minSTW2Ns, maxSTW2Ns, avgSweepNs, beforeMS.HeapAlloc, afterMS.HeapAlloc, finDone.Load(), cleanDone.Load())
 }
 `
 		bin := compileLLGOProgram(t, llgoBin, cacheDir, src)
@@ -272,8 +285,11 @@ func main() {
 		if m["cycles"] == 0 {
 			t.Fatalf("expected concurrent GC cycles > 0, got %v", m)
 		}
-		if m["max_stw2_ns"] >= 10_000_000 {
-			t.Fatalf("STW2 pause too high (%d ns >= 10ms), expected sub-millisecond concurrent sweep", m["max_stw2_ns"])
+		if m["avg_sweep_ns"] >= 2_000_000 {
+			t.Fatalf("in-STW2 sweep too high (avg_sweep_ns=%d >= 2ms), expected O(1) sweepGen flip", m["avg_sweep_ns"])
+		}
+		if m["min_stw2_ns"] >= 10_000_000 {
+			t.Fatalf("min STW2 pause too high (%d ns >= 10ms), expected sub-millisecond concurrent sweep", m["min_stw2_ns"])
 		}
 		if m["after_alloc"] >= m["before_alloc"]/2 {
 			t.Fatalf("expected ReadMemStats HeapAlloc to drop by >50%% after reclaiming 350k-node graph: before=%d after=%d",

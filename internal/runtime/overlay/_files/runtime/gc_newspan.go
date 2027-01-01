@@ -12,9 +12,11 @@ import "unsafe"
 // runtimeGCRootRegistry. All arithmetic is shift/mask-only (zero division).
 
 const (
-	gcNewSpanBucketCount = 512 // Power of two; 4 KiB static BSS on 64-bit
-	gcNewSpanBucketMask  = gcNewSpanBucketCount - 1
-	gcNewSpanBucketShift = 20 // 1 MiB region granularity (<=16 x 64 KiB spans per bucket)
+	gcNewSpanBucketMask    = gcNewSpanBucketCount - 1
+	gcNewSpanBucketShift   = 20 // 1 MiB region granularity (<=16 x 64 KiB spans per bucket)
+	gcNewSpanBloomWordMask = gcNewSpanBloomWords - 1
+	gcNewSpanBloomBits     = gcNewSpanBloomWords * 64
+	gcNewSpanBloomBitMask  = gcNewSpanBloomBits - 1
 )
 
 var (
@@ -23,17 +25,17 @@ var (
 	gcMarkNewSpanCount uint32                               // Atomic count of spans mapped during concurrent mark
 	gcNewSpanMinAddr   uint64                               // Atomic min start address across new mark spans
 	gcNewSpanMaxAddr   uint64                               // Atomic max limit address across new mark spans
-	gcNewSpanBloom     [256]uint64                          // 16384-bit atomic bloom filter on (addr >> gcPageCacheShift)
+	gcNewSpanBloom     [gcNewSpanBloomWords]uint64          // Atomic bloom filter on (addr >> gcPageCacheShift)
 )
 
 //go:nosplit
 func gcNewSpanBloomWord(idx uintptr) *uint64 {
-	return (*uint64)(unsafe.Add(unsafe.Pointer(&gcNewSpanBloom[0]), (idx&255)*unsafe.Sizeof(uint64(0))))
+	return (*uint64)(unsafe.Add(unsafe.Pointer(&gcNewSpanBloom[0]), (idx&gcNewSpanBloomWordMask)*unsafe.Sizeof(uint64(0))))
 }
 
 //go:nosplit
 func gcNewSpanBloomHas(addr uintptr) bool {
-	p := (addr >> gcPageCacheShift) & 16383
+	p := (addr >> gcPageCacheShift) & gcNewSpanBloomBitMask
 	w := rtAtomicLoadRelaxed64(gcNewSpanBloomWord(p >> 6))
 	return (w & (uint64(1) << uint64(p&63))) != 0
 }
@@ -62,13 +64,13 @@ func gcRegisterNewSpanDuringMarkLocked(sp *gcSpan) {
 	}
 	firstP := sp.start >> gcPageCacheShift
 	lastP := (sp.limit - 1) >> gcPageCacheShift
-	if lastP-firstP >= 16384 {
-		for i := uintptr(0); i < 256; i++ {
+	if lastP-firstP >= gcNewSpanBloomBits {
+		for i := uintptr(0); i < gcNewSpanBloomWords; i++ {
 			rtAtomicStore64(gcNewSpanBloomWord(i), ^uint64(0))
 		}
 	} else {
 		for p := firstP; p <= lastP; p++ {
-			b := p & 16383
+			b := p & gcNewSpanBloomBitMask
 			rtAtomicOr64(gcNewSpanBloomWord(b>>6), uint64(1)<<uint64(b&63))
 		}
 	}
@@ -296,7 +298,7 @@ func gcMergeNewSpansSTW() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 	rtAtomicStore32(&gcMarkNewSpanCount, 0)
 	rtAtomicStore64(&gcNewSpanMinAddr, 0)
 	rtAtomicStore64(&gcNewSpanMaxAddr, 0)
-	for i := uintptr(0); i < 256; i++ {
+	for i := uintptr(0); i < gcNewSpanBloomWords; i++ {
 		rtAtomicStore64(gcNewSpanBloomWord(i), 0)
 	}
 

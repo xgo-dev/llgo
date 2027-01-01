@@ -282,7 +282,7 @@ bb26:
   store ptr %v97, ptr %v98, align 8
   %v99 = getelementptr i8, ptr %v5, i64 48
   store ptr null, ptr %v99, align 8
-  %v100 = call preserve_mostcc ptr @"__llgo.pm.growslice"(ptr %v33, i64 %v34, i64 %v35, i64 1, i64 16, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) cold
+  %v100 = call preserve_mostcc ptr @"__llgo.pm.growslice"(ptr %v33, i64 %v34, i64 %v35, i64 1, ptr @"rtti.type.string.<hash>", ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) cold
   %v101 = load i64, ptr %v4, align 8
   br label %bb27
 bb27:

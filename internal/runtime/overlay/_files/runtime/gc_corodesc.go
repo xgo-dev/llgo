@@ -13,8 +13,7 @@ import "unsafe"
 // gcScanCoroFrameChain looks up every compiled coroutine frame in O(1).
 
 const (
-	gcCoroPtrShift   uint = uint(2 + (^uintptr(0) >> 63)) // 3 on 64-bit, 2 on 32-bit
-	gcCoroHashMinCap      = 256
+	gcCoroPtrShift uint = uint(2 + (^uintptr(0) >> 63)) // 3 on 64-bit, 2 on 32-bit
 )
 
 // gcCoroFrameDesc associates a coroutine resume PC with its exact pointer
@@ -49,7 +48,7 @@ var (
 	gcCoroDescHashDirty uint32
 
 	// Dynamic registration array (used by runtime unit tests or dynamic hooks).
-	gcCoroDescsBoot [128]gcCoroFrameDesc
+	gcCoroDescsBoot [gcCoroDescsBootCap]gcCoroFrameDesc
 	gcCoroDescsPtr  *gcCoroFrameDesc
 	gcCoroDescsLen  uintptr
 	gcCoroDescsCap  uintptr
