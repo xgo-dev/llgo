@@ -479,6 +479,25 @@ func typeParamMask(t gotypes.Type, tpIdx map[*gotypes.TypeParam]int, seen map[go
 			m |= typeParamMask(x.Field(i).Type(), tpIdx, seen)
 		}
 		return m
+	case *gotypes.Interface:
+		if seen == nil {
+			seen = make(map[gotypes.Type]bool)
+		}
+		seen[u] = true
+		var m uint64
+		for i := range x.NumMethods() {
+			m |= typeParamMask(x.Method(i).Type(), tpIdx, seen)
+		}
+		for i := range x.NumEmbeddeds() {
+			m |= typeParamMask(x.EmbeddedType(i), tpIdx, seen)
+		}
+		return m
+	case *gotypes.Union:
+		var m uint64
+		for i := range x.Len() {
+			m |= typeParamMask(x.Term(i).Type(), tpIdx, seen)
+		}
+		return m
 	case *gotypes.Named:
 		if x.TypeArgs().Len() == 0 {
 			return 0
@@ -494,4 +513,124 @@ func typeParamMask(t gotypes.Type, tpIdx map[*gotypes.TypeParam]int, seen map[go
 		return m
 	}
 	return 0
+}
+
+func unpackShapeExprTypes(exprs []ast.Expr, exprType func(ast.Expr) gotypes.Type) []gotypes.Type {
+	if len(exprs) == 1 {
+		if tup, ok := exprType(exprs[0]).(*gotypes.Tuple); ok {
+			out := make([]gotypes.Type, tup.Len())
+			for i := range tup.Len() {
+				out[i] = tup.At(i).Type()
+			}
+			return out
+		}
+	}
+	out := make([]gotypes.Type, len(exprs))
+	for i, e := range exprs {
+		out[i] = exprType(e)
+	}
+	return out
+}
+
+func checkCompositeLitShapeAssign(
+	cl *ast.CompositeLit,
+	info *gotypes.Info,
+	exprType func(ast.Expr) gotypes.Type,
+	checkAssign func(srcT, dstT gotypes.Type),
+	forbidExpr func(ast.Expr),
+) {
+	litT := exprType(cl)
+	if litT == nil {
+		return
+	}
+	u := gotypes.Unalias(litT).Underlying()
+	if ptr, ok := u.(*gotypes.Pointer); ok {
+		u = gotypes.Unalias(ptr.Elem()).Underlying()
+	}
+	switch c := u.(type) {
+	case *gotypes.Slice:
+		elemT := c.Elem()
+		for _, elt := range cl.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				checkAssign(exprType(kv.Value), elemT)
+			} else {
+				checkAssign(exprType(elt), elemT)
+			}
+		}
+	case *gotypes.Array:
+		elemT := c.Elem()
+		for _, elt := range cl.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				checkAssign(exprType(kv.Value), elemT)
+			} else {
+				checkAssign(exprType(elt), elemT)
+			}
+		}
+	case *gotypes.Map:
+		kT, vT := c.Key(), c.Elem()
+		for _, elt := range cl.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				checkAssign(exprType(kv.Key), kT)
+				checkAssign(exprType(kv.Value), vT)
+			}
+		}
+	case *gotypes.Struct:
+		for i, elt := range cl.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if id, okID := kv.Key.(*ast.Ident); okID {
+					if f, okF := info.Uses[id].(*gotypes.Var); okF && f != nil {
+						checkAssign(exprType(kv.Value), f.Type())
+						continue
+					}
+				}
+				forbidExpr(kv.Value)
+			} else if i < c.NumFields() {
+				checkAssign(exprType(elt), c.Field(i).Type())
+			}
+		}
+	}
+}
+
+func rangeKeyValTypes(
+	xType gotypes.Type,
+	sig *gotypes.Signature,
+	tpIdx map[*gotypes.TypeParam]int,
+	caps []tpShapeCaps,
+) (keyT, valT gotypes.Type) {
+	if xType == nil {
+		return nil, nil
+	}
+	u := gotypes.Unalias(xType)
+	if tp, isTP := u.(*gotypes.TypeParam); isTP {
+		if idx, ok := tpIdx[tp]; ok && caps[idx].role == tpRoleSliceOf && caps[idx].elemTPIdx >= 0 {
+			return gotypes.Typ[gotypes.Int], sig.TypeParams().At(caps[idx].elemTPIdx)
+		}
+		return nil, nil
+	}
+	switch c := u.Underlying().(type) {
+	case *gotypes.Slice:
+		return gotypes.Typ[gotypes.Int], c.Elem()
+	case *gotypes.Array:
+		return gotypes.Typ[gotypes.Int], c.Elem()
+	case *gotypes.Pointer:
+		if arr, ok := gotypes.Unalias(c.Elem()).Underlying().(*gotypes.Array); ok {
+			return gotypes.Typ[gotypes.Int], arr.Elem()
+		}
+	case *gotypes.Map:
+		return c.Key(), c.Elem()
+	case *gotypes.Chan:
+		return c.Elem(), nil
+	case *gotypes.Signature:
+		if c.Params().Len() == 1 {
+			if ySig, ok := gotypes.Unalias(c.Params().At(0).Type()).Underlying().(*gotypes.Signature); ok {
+				if ySig.Params().Len() >= 1 {
+					keyT = ySig.Params().At(0).Type()
+				}
+				if ySig.Params().Len() >= 2 {
+					valT = ySig.Params().At(1).Type()
+				}
+			}
+		}
+	}
+	return keyT, valT
 }

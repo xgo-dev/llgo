@@ -291,7 +291,7 @@ func (fl *funcLowerer) emitTemplatedMapRun(
 		return false
 	}
 
-	enc := fl.b.newStaticInitEncoder(fl.allowPkgVarRead, disallowFresh)
+	enc := fl.b.newStaticInitEncoder(false, disallowFresh)
 	kBuf := make([]byte, runN*keySz)
 	var kRelocs []GlobalReloc
 	colBufs := make([][]byte, nLeaves)

@@ -341,3 +341,161 @@ func UseAll(
 		t.Errorf("UseAll missing scoped ParamCallEdge for shaped callback cmpAlpha: %+v", useFS.ParamCallEdges)
 	}
 }
+
+// TestGenericShapingRejectsImplicitBoxingAndCycles verifies that every implicit
+// interface-boxing site (==/!= against interface, switch case against interface,
+// composite literal element/key/field, FuncLit return, range-assign into any,
+// multi-value tuple forwarding) and mutual recursion cycles stay unshaped.
+func TestGenericShapingRejectsImplicitBoxingAndCycles(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `package shapebox
+
+type A struct{ V int }
+type B struct{ S string }
+
+//go:noinline
+func EqAny[T comparable](a any, x T) bool { return a == x }
+
+//go:noinline
+func SwitchAny[T comparable](a any, x T) bool {
+	switch a {
+	case x:
+		return true
+	}
+	return false
+}
+
+//go:noinline
+func SliceLitAny[T any](x T) []any { return []any{x} }
+
+//go:noinline
+func StructLitAny[T any](x T) any {
+	s := struct{ v any }{v: x}
+	return s.v
+}
+
+//go:noinline
+func FuncLitRetAny[T any](x T) any {
+	g := func() any { return x }
+	return g()
+}
+
+//go:noinline
+func RangeAssignAny[T any](s []T) any {
+	var v any
+	for _, v = range s {
+	}
+	return v
+}
+
+//go:noinline
+func pair[T any](x T) (T, int) { return x, 1 }
+
+//go:noinline
+func RetTupleAny[T any](x T) (any, int) { return pair(x) }
+
+//go:noinline
+func mutA[T any](x T, n int) any {
+	if n > 0 {
+		return mutB(x, n-1)
+	}
+	return x
+}
+
+//go:noinline
+func mutB[T any](x T, n int) any {
+	if n > 0 {
+		return mutA(x, n-1)
+	}
+	return nil
+}
+
+func UseAll(a *A, b *B, as []*A, bs []*B) {
+	_ = EqAny(any(a), a)
+	_ = EqAny(any(b), b)
+	_ = SwitchAny(any(a), a)
+	_ = SwitchAny(any(b), b)
+	_ = SliceLitAny(a)
+	_ = SliceLitAny(b)
+	_ = StructLitAny(a)
+	_ = StructLitAny(b)
+	_ = FuncLitRetAny(a)
+	_ = FuncLitRetAny(b)
+	_ = RangeAssignAny(as)
+	_ = RangeAssignAny(bs)
+	_, _ = RetTupleAny(a)
+	_, _ = RetTupleAny(b)
+	_ = mutB(a, 1)
+	_ = mutB(b, 1)
+}
+`
+	tpkg, fset, files, dirs, info := checkPkgForGenericsTest(t, spec, "example.com/shapebox", src, nil)
+	pkg, _, _ := buildPkgForGenericsTest(t, spec, tpkg, fset, files, dirs, info, nil)
+
+	for _, name := range []string{
+		"EqAny",
+		"SwitchAny",
+		"SliceLitAny",
+		"StructLitAny",
+		"FuncLitRetAny",
+		"RangeAssignAny",
+		"RetTupleAny",
+		"mutB",
+	} {
+		symA := "example.com/shapebox." + name + "[*example.com/shapebox.A]"
+		symB := "example.com/shapebox." + name + "[*example.com/shapebox.B]"
+		symShaped := "example.com/shapebox." + name + "[*uint8]"
+		if !pkg.Func(symA).Valid() || !pkg.Func(symB).Valid() {
+			t.Errorf("%s must keep distinct instantiations (%q and %q)", name, symA, symB)
+		}
+		if pkg.Func(symShaped).Valid() {
+			t.Errorf("%s must NOT be shaped to %q", name, symShaped)
+		}
+	}
+}
+
+// TestTemplatedMapLitPreservesLivePkgVarMutation verifies that reads of mutable
+// package variables inside templated map literals with runtime calls are never
+// folded into .rodata columns or hoisted across mutating calls.
+func TestTemplatedMapLitPreservesLivePkgVarMutation(t *testing.T) {
+	src := `package mapmut
+
+var Counter = 10
+
+//go:noinline
+func Bump(cur int) int {
+	Counter++
+	return cur * 2
+}
+
+var MutMap = map[int]int{
+	1: Bump(Counter),
+	2: Bump(Counter),
+	3: Bump(Counter),
+	4: Bump(Counter),
+	5: Bump(Counter),
+	6: Bump(Counter),
+}
+`
+	pkg := buildFromSource(t, "example.com/mapmut", src, nil, directive.ScopeUser, nil, nil)
+
+	for i := range pkg.NumFuncs() {
+		sym := pkg.FuncAt(i).Sym()
+		if strings.Contains(sym, ".$mapfill.") || strings.Contains(sym, ".$mapinit.") {
+			t.Fatalf("mutable pkg var read across Bump() must not fold into table helper %q", sym)
+		}
+	}
+	initFn := pkg.Func("example.com/mapmut.init")
+	if !initFn.Valid() {
+		t.Fatal("missing example.com/mapmut.init")
+	}
+	if got := countOp(initFn, goir.OpMapAssign); got != 6 {
+		t.Fatalf("init emitted %d OpMapAssign, want 6 inline assignments", got)
+	}
+	if got := countOp(initFn, goir.OpLoad); got < 6 {
+		t.Fatalf("init emitted %d OpLoad, want >= 6 live loads of Counter", got)
+	}
+}

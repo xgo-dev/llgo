@@ -489,7 +489,11 @@ func (fl *funcLowerer) tryLowerTemplatedMapLit(
 	}
 
 	disallowFresh := !fl.isTopLevelPkgInit
-	probe := fl.b.newStaticInitEncoder(fl.allowPkgVarRead, disallowFresh)
+	// Disable folding reads of mutable package vars in templated map literals:
+	// inline entries or tplCall/tplMethodCall evaluations can mutate package
+	// variables between map entries, so folding or hoisting their initial
+	// payloads into .rodata columns would observe stale values.
+	probe := fl.b.newStaticInitEncoder(false, disallowFresh)
 
 	entries := make([]parsedMapEntry, totalN)
 	var keyPrefix strings.Builder

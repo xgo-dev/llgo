@@ -283,12 +283,8 @@ func (b *pkgBuilder) getGenericShapeInfo(orig *gotypes.Func) *genericShapeInfo {
 	if b.staticIface.genericShapeCache == nil {
 		b.staticIface.genericShapeCache = make(map[string]*genericShapeInfo)
 	}
-	visiting := make(map[string]*genericShapeInfo)
-	res := b.computeGenericShapeInfo(orig, visiting)
-	for k, v := range visiting {
-		b.staticIface.genericShapeCache[k] = v
-	}
-	b.staticIface.genericShapeCache[key] = res
+	visiting := make(map[string]bool)
+	res, _ := b.computeGenericShapeInfo(orig, visiting)
 	return res
 }
 
@@ -302,22 +298,24 @@ func (b *pkgBuilder) resolveGenericBodyForShape(orig *gotypes.Func) (*gotypes.Fu
 	return nil, nil, nil, false
 }
 
-func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[string]*genericShapeInfo) *genericShapeInfo {
+func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[string]bool) (*genericShapeInfo, bool) {
 	key := canonicalFuncSym(orig)
 	if cached, ok := b.staticIface.genericShapeCache[key]; ok {
-		return cached
-	}
-	if inProg, ok := visiting[key]; ok {
-		return inProg
+		return cached, false
 	}
 	fail := &genericShapeInfo{valid: false}
+	if visiting[key] {
+		return fail, true
+	}
 	bodyFn, decl, info, ok := b.resolveGenericBodyForShape(orig)
 	if !ok || bodyFn == nil || decl == nil || decl.Body == nil || info == nil {
-		return fail
+		b.staticIface.genericShapeCache[key] = fail
+		return fail, false
 	}
 	sig, ok := bodyFn.Type().(*gotypes.Signature)
 	if !ok || sig.Recv() != nil || sig.TypeParams().Len() == 0 {
-		return fail
+		b.staticIface.genericShapeCache[key] = fail
+		return fail, false
 	}
 	nTP := sig.TypeParams().Len()
 	tpIdx := make(map[*gotypes.TypeParam]int, nTP)
@@ -336,7 +334,8 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 	}
 
 	res := &genericShapeInfo{valid: true, params: caps}
-	visiting[key] = res
+	visiting[key] = true
+	defer delete(visiting, key)
 
 	typeMentions := func(t gotypes.Type) uint64 {
 		return typeParamMask(t, tpIdx, nil)
@@ -391,11 +390,10 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 		targs  []gotypes.Type
 	}
 	var calleeChecks []deferredCalleeCheck
+	sigStack := []*gotypes.Signature{sig}
+	var pushedSig []bool
 
-	ast.Inspect(decl.Body, func(n ast.Node) bool {
-		if n == nil || hasLocalType {
-			return false
-		}
+	visitNode := func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.TypeSpec:
 			hasLocalType = true
@@ -424,6 +422,9 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 			}
 		case *ast.CompositeLit:
 			forbidMask(typeMentions(exprType(x)))
+			checkCompositeLitShapeAssign(x, info, exprType, checkAssign, func(e ast.Expr) {
+				forbidMask(typeMentions(exprType(e)))
+			})
 		case *ast.UnaryExpr:
 			m := typeMentions(exprType(x.X))
 			if m != 0 {
@@ -435,20 +436,36 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 				}
 			}
 		case *ast.BinaryExpr:
-			lm := typeMentions(exprType(x.X))
-			rm := typeMentions(exprType(x.Y))
-			m := lm | rm
+			lt, rt := exprType(x.X), exprType(x.Y)
+			m := typeMentions(lt) | typeMentions(rt)
 			if m != 0 {
 				switch x.Op {
 				case token.EQL, token.NEQ:
 					markEqMask(m)
+					checkAssign(lt, rt)
+					checkAssign(rt, lt)
 				default:
 					markOrdMask(m)
 				}
 			}
 		case *ast.SwitchStmt:
 			if x.Tag != nil {
-				markEqMask(typeMentions(exprType(x.Tag)))
+				tagT := exprType(x.Tag)
+				markEqMask(typeMentions(tagT))
+				if x.Body != nil {
+					for _, stmt := range x.Body.List {
+						cc, ok := stmt.(*ast.CaseClause)
+						if !ok {
+							continue
+						}
+						for _, ce := range cc.List {
+							ceT := exprType(ce)
+							markEqMask(typeMentions(ceT))
+							checkAssign(ceT, tagT)
+							checkAssign(tagT, ceT)
+						}
+					}
+				}
 			}
 		case *ast.IndexExpr:
 			if tv, ok := info.Types[x]; ok && !tv.IsType() {
@@ -465,26 +482,39 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 				}
 			}
 		case *ast.RangeStmt:
-			if tp, isTP := gotypes.Unalias(exprType(x.X)).(*gotypes.TypeParam); isTP {
+			xT := exprType(x.X)
+			if tp, isTP := gotypes.Unalias(xT).(*gotypes.TypeParam); isTP {
 				if idx, ok := tpIdx[tp]; ok && caps[idx].role != tpRoleSliceOf {
 					caps[idx].role = tpRoleNone
 				}
 			}
+			keyT, valT := rangeKeyValTypes(xT, sig, tpIdx, caps)
+			if x.Key != nil && keyT != nil {
+				checkAssign(keyT, exprType(x.Key))
+			}
+			if x.Value != nil && valT != nil {
+				checkAssign(valT, exprType(x.Value))
+			}
 		case *ast.AssignStmt:
-			if len(x.Lhs) == len(x.Rhs) {
+			rhs := unpackShapeExprTypes(x.Rhs, exprType)
+			if len(x.Lhs) == len(rhs) {
 				for i := range x.Lhs {
-					checkAssign(exprType(x.Rhs[i]), exprType(x.Lhs[i]))
+					checkAssign(rhs[i], exprType(x.Lhs[i]))
 				}
 			}
 		case *ast.ValueSpec:
 			dstT := exprType(x.Type)
-			for _, v := range x.Values {
-				checkAssign(exprType(v), dstT)
+			for _, rt := range unpackShapeExprTypes(x.Values, exprType) {
+				checkAssign(rt, dstT)
 			}
 		case *ast.ReturnStmt:
-			if sig.Results() != nil && len(x.Results) == sig.Results().Len() {
-				for i, r := range x.Results {
-					checkAssign(exprType(r), sig.Results().At(i).Type())
+			curSig := sigStack[len(sigStack)-1]
+			if curSig != nil && curSig.Results() != nil && len(x.Results) > 0 {
+				rhs := unpackShapeExprTypes(x.Results, exprType)
+				if len(rhs) == curSig.Results().Len() {
+					for i, rt := range rhs {
+						checkAssign(rt, curSig.Results().At(i).Type())
+					}
 				}
 			}
 		case *ast.SendStmt:
@@ -546,10 +576,11 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 					return true
 				}
 			}
-			// Check interface boxing on call arguments.
+			// Check interface boxing on call arguments (unpacking multi-value call tuples).
 			if calleeSig, ok := gotypes.Unalias(exprType(funExpr)).Underlying().(*gotypes.Signature); ok && calleeSig != nil {
 				nP := calleeSig.Params().Len()
-				for i, a := range x.Args {
+				argTs := unpackShapeExprTypes(x.Args, exprType)
+				for i, at := range argTs {
 					var pT gotypes.Type
 					if calleeSig.Variadic() && !x.Ellipsis.IsValid() && i >= nP-1 {
 						if sl, ok := gotypes.Unalias(calleeSig.Params().At(nP - 1).Type()).Underlying().(*gotypes.Slice); ok {
@@ -558,7 +589,7 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 					} else if i < nP {
 						pT = calleeSig.Params().At(i).Type()
 					}
-					checkAssign(exprType(a), pT)
+					checkAssign(at, pT)
 				}
 			}
 		case *ast.Ident:
@@ -585,13 +616,44 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 			}
 		}
 		return true
+	}
+
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		if n == nil {
+			if len(pushedSig) > 0 {
+				if pushedSig[len(pushedSig)-1] {
+					sigStack = sigStack[:len(sigStack)-1]
+				}
+				pushedSig = pushedSig[:len(pushedSig)-1]
+			}
+			return false
+		}
+		if hasLocalType {
+			return false
+		}
+		pushed := false
+		if flit, ok := n.(*ast.FuncLit); ok {
+			if fsig, ok := gotypes.Unalias(exprType(flit)).Underlying().(*gotypes.Signature); ok && fsig != nil {
+				sigStack = append(sigStack, fsig)
+				pushed = true
+			}
+		}
+		cont := visitNode(n)
+		if cont {
+			pushedSig = append(pushedSig, pushed)
+		} else if pushed {
+			sigStack = sigStack[:len(sigStack)-1]
+		}
+		return cont
 	})
 
 	if hasLocalType {
 		res.valid = false
-		return res
+		b.staticIface.genericShapeCache[key] = res
+		return res, false
 	}
 	// Interprocedurally verify every generic callee instantiated with our type params!
+	sawCycle := false
 	for _, cc := range calleeChecks {
 		var mask uint64
 		for _, ta := range cc.targs {
@@ -607,7 +669,10 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 			}
 			continue
 		}
-		subInfo := b.computeGenericShapeInfo(cc.callee, visiting)
+		subInfo, subCycle := b.computeGenericShapeInfo(cc.callee, visiting)
+		if subCycle {
+			sawCycle = true
+		}
 		if subInfo == nil || !subInfo.valid || len(subInfo.params) != len(cc.targs) {
 			forbidMask(mask)
 			continue
@@ -658,5 +723,8 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 		}
 	}
 	res.valid = anyShapeable
-	return res
+	if !sawCycle {
+		b.staticIface.genericShapeCache[key] = res
+	}
+	return res, sawCycle
 }

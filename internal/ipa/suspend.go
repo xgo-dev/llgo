@@ -34,7 +34,7 @@ func (p *ProgramFacts) SlotRecvMaySuspend(pkgPath, slotKey string, viaTypeAssert
 		}
 		return true
 	}
-	if goir.IsBasicTypeKey(concreteRecv) || viaTypeAssert {
+	if goir.IsBasicTypeKey(concreteRecv) || (viaTypeAssert && !p.caps.UsesDirectTypeLinks) {
 		return false
 	}
 	if safeRecvs := p.slotSafeRecvs[slotKey]; len(safeRecvs) > 0 {
@@ -66,6 +66,7 @@ func (p *ProgramFacts) writeParametricSliceHash(h hash.Hash, sharedStd bool, cal
 	}
 	writeBool(!sharedStd && p.closedTypeDomain)
 	writeBool(!sharedStd && !p.caps.PluginHostOpenWorld)
+	writeBool(!sharedStd && !p.caps.UsesDirectTypeLinks)
 	if sharedStd {
 		return
 	}
