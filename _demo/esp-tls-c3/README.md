@@ -5,7 +5,7 @@ handshake against a TLS server on the same LAN, prints the negotiated
 version/cipher and does one HTTPS-style request/read.
 
 Copy `creds_local.go.example` to `creds_local.go` (gitignored), fill in local
-Wi-Fi credentials, and start a TLS server such as:
+Wi-Fi credentials, build with `-tags creds_local`, and start a TLS server such as:
 
 ```sh
 # on the LAN peer (example: 192.168.1.101)

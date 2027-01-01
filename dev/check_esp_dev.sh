@@ -313,7 +313,11 @@ if [[ "$quick" != 1 ]]; then
 		done
 		for demo in esp-net-c3 esp-tls-c3 esp-sntp-c3 esp-ws-c3; do
 			log="$tmp/build-$demo-esp32s31-f-flash.log"
-			if (cd "$root/_demo/$demo" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s31-f-flash -o "$tmp/$demo-esp32s31-f-flash.elf" .) >"$log" 2>&1; then
+			tag_args=()
+			if [[ -f "$root/_demo/$demo/creds_local.go" ]]; then
+				tag_args=(-tags creds_local)
+			fi
+			if (cd "$root/_demo/$demo" && env LLGO_ROOT="$root" "$llgo_bin" build "${tag_args[@]}" -force-esp-clang -target=esp32s31-f-flash -o "$tmp/$demo-esp32s31-f-flash.elf" .) >"$log" 2>&1; then
 				echo "PASS build $demo (esp32s31-f-flash)"
 			else
 				echo "FAIL build $demo (esp32s31-f-flash)"

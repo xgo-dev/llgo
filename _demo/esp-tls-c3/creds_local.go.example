@@ -1,3 +1,5 @@
+//go:build creds_local
+
 package main
 
 var wifiSSID = "your-ssid"
