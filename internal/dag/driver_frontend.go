@@ -158,7 +158,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, ovIndex, err := d.effectiveOverlayWithIndex(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race, cfg.BuildTags, false, userOverlay)
+	effectiveOverlay, ovIndex, err := d.effectiveOverlayWithIndex(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.SanitizerEnabled(), cfg.BuildTags, false, userOverlay)
 	if err != nil {
 		return nil, err
 	}

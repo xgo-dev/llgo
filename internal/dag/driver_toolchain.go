@@ -584,7 +584,7 @@ func (h *testRunHost) EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoT
 	if err != nil {
 		return nil, err
 	}
-	ov, _, err := h.d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, userOverlay)
+	ov, _, err := h.d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.SanitizerEnabled(), cfg.BuildTags, userOverlay)
 	return ov, err
 }
 

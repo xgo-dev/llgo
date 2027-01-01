@@ -215,7 +215,7 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 	}
 	ovCfg := buildOverlayConfig(
 		spec, goTC, gcProfileOverlayTag(gcProf), coroMode.String(),
-		cfg.ASan || cfg.Race || cfg.MSan, true, cfg.BuildTags,
+		cfg.SanitizerEnabled(), true, cfg.BuildTags,
 	)
 	ps, err := overlay.Resolve("runtime", ovCfg)
 	if err != nil {
@@ -547,7 +547,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		return nil
 	}
 	prunedOverlay, prunedIndex, err := d.effectiveOverlayWithIndex(
-		spec, prep.goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, true, userOv,
+		spec, prep.goTC, cfg.GCProfile, cfg.CoroMode, cfg.SanitizerEnabled(), cfg.BuildTags, true, userOv,
 	)
 	if err != nil {
 		return err

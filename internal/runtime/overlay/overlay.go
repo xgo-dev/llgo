@@ -53,7 +53,7 @@ type Config struct {
 	Freestanding      bool     // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
 	GCProfile         string   // Optional GC profile ("none", "compact", "precise"); defaults to Target.GC
 	Scheduler         string   // Optional scheduler mode ("none", "stackless", "cooperative"); defaults to Target.Scheduler
-	Sanitizer         bool     // True for -asan/-race builds (selects pthread_create workers on Linux)
+	Sanitizer         bool     // True for -asan/-race/-msan builds (selects pthread_create workers on Linux)
 	DisableMemProfile bool     // True when closed-world IPA proves MemProfile is unreachable (selects llgo_mprof_pruned)
 	BuildTags         []string // Optional user build tags (normalized; protected target/runtime tags are ignored)
 }

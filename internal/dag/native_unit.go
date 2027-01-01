@@ -26,7 +26,7 @@ import (
 // compile with matching sanitizer instrumentation without mutating shared
 // *target.Spec values.
 func applySanitizerCFlags(spec *target.Spec, cfg build.Config) *target.Spec {
-	if spec == nil || (!cfg.ASan && !cfg.Race && !cfg.MSan) {
+	if spec == nil || !cfg.SanitizerEnabled() {
 		return spec
 	}
 	cp := *spec
