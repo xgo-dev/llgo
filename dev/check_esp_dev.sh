@@ -440,6 +440,22 @@ if [[ "$quick" != 1 ]]; then
 			tail -n 20 "$log" | sed 's/^/  /'
 			fail=1
 		fi
+		for apsta in 0 1; do
+			label="esp-softap-s3"
+			args=()
+			if [[ "$apsta" == 1 ]]; then
+				label="esp-softap-s3-apsta"
+				args=(-tags apsta)
+			fi
+			log="$tmp/build-$label.log"
+			if (cd "$root/_demo/esp-softap-s3" && env LLGO_ROOT="$root" "$llgo_bin" build "${args[@]}" -force-esp-clang -target=esp32s3 -o "$tmp/$label.elf" .) >"$log" 2>&1; then
+				echo "PASS build $label (esp32s3)"
+			else
+				echo "FAIL build $label (esp32s3)"
+				tail -n 20 "$log" | sed 's/^/  /'
+				fail=1
+			fi
+		done
 		for target in esp32c3-flash-basic esp32s31-f-flash; do
 			log="$tmp/build-espnow-probe-$target.log"
 			if (cd "$root/_demo/espnow-probe" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -o "$tmp/espnow-probe-$target.elf" .) >"$log" 2>&1; then

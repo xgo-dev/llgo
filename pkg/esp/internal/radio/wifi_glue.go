@@ -352,7 +352,7 @@ func llgo_wifi_scan(blocking int32) int32 {
 
 //export llgo_wifi_scan_stop
 func llgo_wifi_scan_stop() int32 {
-    return cScanStop()
+	return cScanStop()
 }
 
 //export llgo_wifi_scan_fetch
@@ -433,7 +433,7 @@ func llgo_wifi_connect() int32 {
 	if wifiStarted.Load() == 0 {
 		return espErrWiFiNotStart
 	}
-	if wifiMode.Load() != 1 {
+	if mode := wifiMode.Load(); mode != 1 && mode != 3 {
 		return espErrWiFiMode
 	}
 	// The C entropy provider stays fail-closed: every esp_random /
