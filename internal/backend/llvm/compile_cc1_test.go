@@ -136,7 +136,12 @@ func TestDirectCC1MatchesClangDriverByteForByteAndCachesOnDisk(t *testing.T) {
 				legacyNoCapture: b.useLegacyNoCapture(),
 				enumNoOutline:   b.useEnumNoOutline(),
 			}
-			irText, err := emitModuleIR(cgu, rt, tc.opts, compat, nil)
+			var irText string
+			if tc.opts.EmitIR {
+				irText, err = emitModuleIR(cgu, rt, tc.opts, compat, nil)
+			} else {
+				irText, err = emitModuleIRUnnamed(cgu, rt, tc.opts, compat, false, nil)
+			}
 			if err != nil {
 				t.Fatalf("emitModuleIR: %v", err)
 			}

@@ -976,12 +976,19 @@ with tempfile.TemporaryDirectory() as td:
     cdir = os.path.join(td, "cache")
     os.makedirs(os.path.join(cdir, "olddir"), exist_ok=True)
     os.makedirs(os.path.join(cdir, "newdir"), exist_ok=True)
+    cc_bin = os.path.join(cdir, "crosscompile", "esp-clang-test", "bin")
+    os.makedirs(cc_bin, exist_ok=True)
     oldf = os.path.join(cdir, "olddir", "stale.bin")
     with open(oldf, "wb") as fh:
         fh.write(b"x" * (2 * 1024 * 1024))
+    cc_clang = os.path.join(cc_bin, "clang-23")
+    with open(cc_clang, "wb") as fh:
+        fh.write(b"clang")
+    os.symlink("clang-23", os.path.join(cc_bin, "clang"))
     mark = os.path.join(td, "cache.mark")
     open(mark, "wb").close()
     os.utime(oldf, (1700000000, 1700000000))
+    os.utime(cc_clang, (1700000000, 1700000000))
     os.utime(mark, (1700000100, 1700000100))
     newf = os.path.join(cdir, "newdir", "fresh.bin")
     with open(newf, "wb") as fh:
@@ -991,6 +998,7 @@ with tempfile.TemporaryDirectory() as td:
     assert not os.path.exists(oldf), "stale file must be pruned when over threshold"
     assert not os.path.exists(os.path.join(cdir, "olddir")), "empty stale dir must be pruned"
     assert os.path.exists(newf), "fresh file newer than mark must be preserved"
+    assert os.path.exists(os.path.join(cc_bin, "clang")), "crosscompile toolchain files must never be pruned"
 print("PASS [ci.yml cache parity & ci_prune_cache.sh]: verified")
 
 # 10) Bash 3.2 compatibility & syntax check for every `shell: bash` run block in ci.yml.

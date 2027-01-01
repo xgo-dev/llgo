@@ -158,6 +158,26 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 			t.Fatalf("%s flags = %#x, want FlagSkip clear", sym, meta.flags)
 		}
 	}
+
+	// Verify Subprograms line fallback works identically after dwarfgen clears fn.DebugMeta.
+	cguSub := lir.NewCGU("example.com/pkg", 8)
+	cguSub.Debug = &lir.DebugInfo{
+		Subprograms: []lir.DebugSubprogram{
+			{Sym: "(*example.com/pkg.Wrap).UserMethod", IsDefined: true, Line: 42},
+			{Sym: "(*example.com/pkg.Wrap).Catch", IsDefined: true, Line: 0},
+		},
+	}
+	for _, sym := range []string{"(*example.com/pkg.Wrap).UserMethod", "(*example.com/pkg.Wrap).Catch"} {
+		fn := cguSub.AddFunc(lir.FuncSpec{Sym: sym, Sig: voidSig})
+		fn.SetBlock(fn.AddBlock(), lir.BlockRet, nil, nil)
+	}
+	mSub := buildCGUFuncMap(FormatMachO, 8, cguSub)
+	if meta := mSub["_(*example.com/pkg.Wrap).UserMethod"]; meta.flags&FlagWrapper != 0 {
+		t.Fatalf("UserMethod with Subprogram line=42 and nil DebugMeta unexpectedly got FlagWrapper: %+v", meta)
+	}
+	if meta := mSub["_(*example.com/pkg.Wrap).Catch"]; meta.flags&FlagWrapper == 0 {
+		t.Fatalf("Catch wrapper with Subprogram line=0 and nil DebugMeta missing FlagWrapper: %+v", meta)
+	}
 }
 
 func TestPayloadUnitAndExternalContainerRoundTrip(t *testing.T) {

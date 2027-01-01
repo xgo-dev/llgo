@@ -157,13 +157,14 @@ func markNoUnwindCalls(fn *lir.Func, facts *ipa.ProgramFacts) {
 			invokeCtrl = b.Control(0)
 		}
 		for vi := range b.NumValues() {
-			v := fn.Value(b.ValueID(vi))
-			if v.Op != lir.OpCall || v.ID == invokeCtrl || v.HasFlag(lir.FlagNoUnwind) {
+			vid := b.ValueID(vi)
+			if fn.ValOp(vid) != lir.OpCall || vid == invokeCtrl || fn.ValHasFlag(vid, lir.FlagNoUnwind) {
 				continue
 			}
-			if isNoUnwindRuntimeCall(v.AuxSym) ||
-				(facts != nil && facts.Func(v.AuxSym).Reachable() && !facts.Func(v.AuxSym).MayPanic()) {
-				v.AddFlags(lir.FlagNoUnwind)
+			sym := fn.ValAuxSym(vid)
+			if isNoUnwindRuntimeCall(sym) ||
+				(facts != nil && facts.Func(sym).Reachable() && !facts.Func(sym).MayPanic()) {
+				fn.AddValueFlags(vid, lir.FlagNoUnwind)
 			}
 		}
 	}
@@ -568,13 +569,12 @@ func isDerivedFromSlot(fn *lir.Func, id ssa.ValueID, slots map[ssa.ValueID]bool)
 		if slots[id] {
 			return true
 		}
-		v := fn.Value(id)
-		switch v.Op {
+		switch fn.ValOp(id) {
 		case lir.OpFieldPtr, lir.OpGEP, lir.OpBitCast:
-			if v.NumArgs() == 0 {
+			if fn.NumValueArgs(id) == 0 {
 				return false
 			}
-			id = v.Arg(0).ID
+			id = fn.ValueArg(id, 0)
 		default:
 			return false
 		}
@@ -583,16 +583,10 @@ func isDerivedFromSlot(fn *lir.Func, id ssa.ValueID, slots map[ssa.ValueID]bool)
 }
 
 // applyDeferRecoverCallAttrs enforces call-site frame and fault-recovery
-// preservation at -O2 (called explicitly from shadowJobs in lower.go):
-//   - Deferred invokes inside defer-bearing functions, non-runtime calls in
-//     $deferUnwind/$resumeUnwind helpers, and recover-reaching target calls in
-//     $expr method-expression wrappers receive lir.FlagNoInline so LLVM cannot
-//     collapse a deferred callee into its panicking caller or inline a
-//     recover-capable target method into a transparent wrapper.
-//   - Loads and stores touching defer_mask always receive lir.FlagVolatile;
-//     named-return and defer-arg stack slots receive lir.FlagVolatile only when
-//     fault recovery (runtime/debug.SetPanicOnFault) is reachable in facts so
-//     normal hot loops keep full register promotion, forwarding, and LICM.
+// preservation at -O2 (called from shadowJobs in lower.go): marks deferred
+// invokes and unwind/recover-wrapper calls FlagNoInline, marks defer_mask
+// volatile, and under SetPanicOnFault also marks deferLiveSlots and
+// gc_shadow_frame accesses volatile.
 func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts, mayRecover map[string]bool) {
 	if fn == nil || fn.NumBlocks() == 0 {
 		return
@@ -628,43 +622,40 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 			for _, slot := range meta.deferLiveSlots {
 				addSlot(slot)
 			}
-			// Mark gc_shadow_frame accesses volatile under SetPanicOnFault so
-			// LLVM cannot CSE slot addresses from normal defer-exit blocks into
-			// landingpads reached directly by a mid-body hardware fault.
-			for bi := range fn.NumBlocks() {
-				b := fn.Block(ssa.BlockID(bi))
-				for vi := range b.NumValues() {
-					if v := fn.Value(b.ValueID(vi)); v.Op == lir.OpStackAlloc && v.AuxSym == "gc_shadow_frame" {
-						addSlot(v.ID)
-					}
+			// Mark gc_shadow_frame volatile under SetPanicOnFault so LLVM
+			// cannot CSE slot addresses from normal defer-exit into fault lpad.
+			for vi := range fn.Block(0).NumValues() {
+				if vid := fn.Block(0).ValueID(vi); fn.ValOp(vid) == lir.OpStackAlloc && fn.ValAuxSym(vid) == "gc_shadow_frame" {
+					addSlot(vid)
 				}
 			}
 		}
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))
 			if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
-				cv := fn.Value(b.Control(0))
-				if cv.Op == lir.OpCallIndirect || (cv.Op == lir.OpCall && deferSyms[cv.AuxSym]) {
-					cv.AddFlags(lir.FlagNoInline)
+				cid := b.Control(0)
+				cop := fn.ValOp(cid)
+				if cop == lir.OpCallIndirect || (cop == lir.OpCall && deferSyms[fn.ValAuxSym(cid)]) {
+					fn.AddValueFlags(cid, lir.FlagNoInline)
 				}
 			}
 			if len(liveSlots) == 0 {
 				continue
 			}
 			for vi := range b.NumValues() {
-				v := fn.Value(b.ValueID(vi))
-				switch v.Op {
+				vid := b.ValueID(vi)
+				switch fn.ValOp(vid) {
 				case lir.OpLoad, lir.OpStore:
-					if v.NumArgs() > 0 && isDerivedFromSlot(fn, v.Arg(0).ID, liveSlots) {
-						v.AddFlags(lir.FlagVolatile)
+					if fn.NumValueArgs(vid) > 0 && isDerivedFromSlot(fn, fn.ValueArg(vid, 0), liveSlots) {
+						fn.AddValueFlags(vid, lir.FlagVolatile)
 					}
 				case lir.OpMemmove, lir.OpMemcpy:
-					if v.NumArgs() == 3 && (isDerivedFromSlot(fn, v.Arg(0).ID, liveSlots) || isDerivedFromSlot(fn, v.Arg(1).ID, liveSlots)) {
-						v.AddFlags(lir.FlagVolatile)
+					if fn.NumValueArgs(vid) == 3 && (isDerivedFromSlot(fn, fn.ValueArg(vid, 0), liveSlots) || isDerivedFromSlot(fn, fn.ValueArg(vid, 1), liveSlots)) {
+						fn.AddValueFlags(vid, lir.FlagVolatile)
 					}
 				case lir.OpMemset:
-					if v.NumArgs() == 3 && isDerivedFromSlot(fn, v.Arg(0).ID, liveSlots) {
-						v.AddFlags(lir.FlagVolatile)
+					if fn.NumValueArgs(vid) == 3 && isDerivedFromSlot(fn, fn.ValueArg(vid, 0), liveSlots) {
+						fn.AddValueFlags(vid, lir.FlagVolatile)
 					}
 				}
 			}
@@ -682,26 +673,31 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
-				v := fn.Value(b.ValueID(vi))
-				if v.Op == lir.OpCallIndirect {
-					v.AddFlags(lir.FlagNoInline)
+				vid := b.ValueID(vi)
+				op := fn.ValOp(vid)
+				if op == lir.OpCallIndirect {
+					fn.AddValueFlags(vid, lir.FlagNoInline)
 					continue
 				}
-				if v.Op != lir.OpCall || isInternalDeferRuntimeHelper(v.AuxSym) {
+				if op != lir.OpCall {
+					continue
+				}
+				sym := fn.ValAuxSym(vid)
+				if isInternalDeferRuntimeHelper(sym) {
 					continue
 				}
 				if isUnwindHelper || hasEHWrap {
 					// Never inline a user callee into an ehEnterWrap-instrumented
 					// transparent wrapper (would erase the user callee's frame
 					// boundary and allow indirect recover() to swallow panics).
-					v.AddFlags(lir.FlagNoInline)
+					fn.AddValueFlags(vid, lir.FlagNoInline)
 					continue
 				}
 				// In $expr method-expression wrappers, only block inlining when
 				// the target method can reach recover() (in pkg or externally).
-				if mayRecover[v.AuxSym] ||
-					(pkg != nil && !pkg.Func(v.AuxSym).IsDefined() && !isKnownNoRecoverCall(v.AuxSym)) {
-					v.AddFlags(lir.FlagNoInline)
+				if mayRecover[sym] ||
+					(pkg != nil && !pkg.Func(sym).IsDefined() && !isKnownNoRecoverCall(sym)) {
+					fn.AddValueFlags(vid, lir.FlagNoInline)
 				}
 			}
 		}
@@ -735,12 +731,12 @@ func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta
 			return
 		}
 		for vi := range b.NumValues() {
-			v := fn.Value(b.ValueID(vi))
-			switch v.Op {
+			vid := b.ValueID(vi)
+			switch fn.ValOp(vid) {
 			case lir.OpLandingPad, lir.OpResume, lir.OpInlineAsm:
 				return
 			case lir.OpCall, lir.OpCallIndirect:
-				if !v.HasFlag(lir.FlagNoUnwind) || rtcontract.IsDirectPanicSym(v.AuxSym) {
+				if !fn.ValHasFlag(vid, lir.FlagNoUnwind) || rtcontract.IsDirectPanicSym(fn.ValAuxSym(vid)) {
 					return
 				}
 			}

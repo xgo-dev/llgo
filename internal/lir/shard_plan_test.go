@@ -618,3 +618,104 @@ func TestShardPlanErrorsAccessorsAndConcurrentMaterialize(t *testing.T) {
 		t.Fatal("MaterializeShard(bypass) must reject source tampered after PlanShards")
 	}
 }
+
+func TestMaterializeShardMoveEquivalenceConcurrencyAndDiscard(t *testing.T) {
+	opts := lir.ShardOptions{
+		TargetShardWeight:  40,
+		SoloFuncWeight:     100,
+		MaxShards:          8,
+		MinFuncsToShard:    4,
+		FixedBuckets:       3,
+		MinDataShardWeight: 1,
+	}
+
+	refCGU := buildRichDebugMultiShardCGU(100, 1, false, 0)
+	if err := refCGU.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze(ref): %v", err)
+	}
+	refPlan, err := lir.PlanShards(refCGU, opts)
+	if err != nil {
+		t.Fatalf("PlanShards(ref): %v", err)
+	}
+
+	// Concurrent MaterializeShardMove across all shards must match ContentHash,
+	// ComputeHash, and EncodeCGU/DecodeCGU round-trip while nilling moved slots.
+	moveCGU := buildRichDebugMultiShardCGU(100, 1, false, 0)
+	if err := moveCGU.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze(move): %v", err)
+	}
+	movePlan, err := lir.PlanShards(moveCGU, opts)
+	if err != nil {
+		t.Fatalf("PlanShards(move): %v", err)
+	}
+	n := movePlan.NumShards()
+	if n != refPlan.NumShards() || n < 5 {
+		t.Fatalf("unexpected shard count %d vs ref %d", n, refPlan.NumShards())
+	}
+
+	moved := make([]*lir.CGU, n)
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for sIdx := range n {
+		wg.Add(1)
+		go func(si int) {
+			defer wg.Done()
+			sc, merr := movePlan.MaterializeMove(si)
+			if merr != nil {
+				errs <- fmt.Errorf("shard %d: %w", si, merr)
+				return
+			}
+			moved[si] = sc
+		}(sIdx)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+
+	for si, sc := range moved {
+		wantHash := refPlan.ContentHash(si)
+		if !sc.IsFrozen() || sc.Hash != wantHash || sc.ComputeHash() != wantHash {
+			t.Fatalf("moved shard %d (%s) hash mismatch", si, sc.ID)
+		}
+		wire, encErr := lir.EncodeCGU(sc)
+		if encErr != nil {
+			t.Fatalf("EncodeCGU(moved shard %d): %v", si, encErr)
+		}
+		dec, decErr := lir.DecodeCGU(wire)
+		if decErr != nil || dec.Hash != wantHash {
+			t.Fatalf("DecodeCGU(moved shard %d): err=%v hash match=%v", si, decErr, dec != nil && dec.Hash == wantHash)
+		}
+		for _, fi := range movePlan.Entry(si).FuncIndices() {
+			if moveCGU.Funcs[fi] != nil {
+				t.Fatalf("source Funcs[%d] was not cleared after MaterializeShardMove", fi)
+			}
+		}
+	}
+	if _, err := lir.MaterializeShardMove(movePlan, 0); err == nil {
+		t.Fatal("second MaterializeShardMove on claimed shard must fail")
+	}
+	if _, err := lir.MaterializeShard(movePlan, 0); err == nil {
+		t.Fatal("non-destructive MaterializeShard after move must fail")
+	}
+
+	// DiscardShard clears owned functions without materializing.
+	discCGU := buildRichDebugMultiShardCGU(100, 1, false, 0)
+	if err := discCGU.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze(disc): %v", err)
+	}
+	discPlan, err := lir.PlanShards(discCGU, opts)
+	if err != nil {
+		t.Fatalf("PlanShards(disc): %v", err)
+	}
+	discPlan.DiscardShard(0)
+	for _, fi := range discPlan.Entry(0).FuncIndices() {
+		if discCGU.Funcs[fi] != nil {
+			t.Fatalf("source Funcs[%d] was not cleared after DiscardShard", fi)
+		}
+	}
+	if sc, err := lir.MaterializeShardMove(discPlan, 1); err != nil || sc.Hash != discPlan.ContentHash(1) {
+		t.Fatalf("MaterializeShardMove(1) after DiscardShard(0) failed: err=%v", err)
+	}
+}

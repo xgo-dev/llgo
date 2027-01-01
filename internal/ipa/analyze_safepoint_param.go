@@ -152,8 +152,11 @@ func (s *safepointSolver) applyCalleeIfaceArg(uid, cid int, j uint8, args goir.P
 		if ia, hasIface := findIfaceArg(args.IfaceArgs, j, ref.fieldIdxPlus1); hasIface {
 			cr.visitIfaceArgTargets(ref, ia, func(kind ifaceTargetKind, id int, label, traceKey string) bool {
 				switch kind {
-				case ifaceTargetFunc:
+				case ifaceTargetFunc, ifaceTargetFuncWrap:
 					tb := s.totalBits[id]
+					if kind == ifaceTargetFuncWrap {
+						tb |= spBitPanic
+					}
 					effBits |= tb
 					if s.addActualArg(cid, j, tb, label, "", traceKey) {
 						changed = true

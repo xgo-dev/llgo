@@ -48,12 +48,12 @@ func checkDownloadAndExtractWasiSDK(dir string) (wasiSdkRoot string, err error) 
 
 // checkDownloadAndExtractESPClang downloads and extracts ESP Clang binaries and libraries.
 func checkDownloadAndExtractESPClang(baseURL, asset, expectedSHA256, dir string) error {
-	return checkDownloadAndExtractESPClangWithConfig(EnvConfig{}, baseURL, asset, expectedSHA256, dir)
+	return checkDownloadAndExtractESPClangWithConfig(EnvConfig{}, baseURL, asset, expectedSHA256, dir, runtime.GOOS)
 }
 
-func checkDownloadAndExtractESPClangWithConfig(cfg EnvConfig, baseURL, asset, expectedSHA256, dir string) error {
+func checkDownloadAndExtractESPClangWithConfig(cfg EnvConfig, baseURL, asset, expectedSHA256, dir, goos string) error {
 	description := "ESP Clang " + strings.TrimSuffix(strings.TrimPrefix(asset, "clang-esp-"), ".tar.xz")
-	return installESPClang(cfg, dir, func(extracted string) error {
+	return installESPClang(cfg, dir, goos, func(extracted string) error {
 		return downloadAndExtractArchiveWithChecksum(baseURL+"/"+asset, extracted, description, expectedSHA256)
 	})
 }
@@ -62,11 +62,11 @@ func checkDownloadAndExtractESPClangWithConfig(cfg EnvConfig, baseURL, asset, ex
 // aliases stored as tar hard links. Extract into a writable per-user cache;
 // installation directories can be read-only (WinGet, DEB and RPM).
 func checkInstallESPClangArchive(archive, expectedSHA256, dir string) error {
-	return checkInstallESPClangArchiveWithConfig(EnvConfig{}, archive, expectedSHA256, dir)
+	return checkInstallESPClangArchiveWithConfig(EnvConfig{}, archive, expectedSHA256, dir, runtime.GOOS)
 }
 
-func checkInstallESPClangArchiveWithConfig(cfg EnvConfig, archive, expectedSHA256, dir string) error {
-	return installESPClang(cfg, dir, func(extracted string) error {
+func checkInstallESPClangArchiveWithConfig(cfg EnvConfig, archive, expectedSHA256, dir, goos string) error {
+	return installESPClang(cfg, dir, goos, func(extracted string) error {
 		actual, err := fileSHA256(archive)
 		if err != nil {
 			return fmt.Errorf("read bundled ESP Clang archive: %w", err)
@@ -84,9 +84,9 @@ func checkInstallESPClangArchiveWithConfig(cfg EnvConfig, archive, expectedSHA25
 	})
 }
 
-func installESPClang(cfg EnvConfig, dir string, extract func(string) error) error {
-	// Check if already exists.
-	if _, err := os.Stat(dir); err == nil {
+func installESPClang(cfg EnvConfig, dir, goos string, extract func(string) error) error {
+	// Check if an intact installation already exists.
+	if usable, err := espClangUsable(dir, goos); err == nil && usable {
 		return nil
 	}
 
@@ -99,7 +99,7 @@ func installESPClang(cfg EnvConfig, dir string, extract func(string) error) erro
 	defer releaseLock(lockFile)
 
 	// Double-check after acquiring lock.
-	if _, err := os.Stat(dir); err == nil {
+	if usable, err := espClangUsable(dir, goos); err == nil && usable {
 		return nil
 	}
 
@@ -113,10 +113,15 @@ func installESPClang(cfg EnvConfig, dir string, extract func(string) error) erro
 		return err
 	}
 
-	// Move esp-clang subdirectory to final destination.
+	// Move esp-clang subdirectory to final destination, replacing any hollow
+	// or incomplete cache directory left behind by interrupted extraction or
+	// external pruning.
 	espClangDir := filepath.Join(tempExtractDir, "esp-clang")
 	if err := installESPClangLicenseWithConfig(cfg, espClangDir); err != nil {
 		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("failed to remove incomplete esp-clang directory: %w", err)
 	}
 	if err := os.Rename(espClangDir, dir); err != nil {
 		return fmt.Errorf("failed to rename esp-clang directory: %w", err)

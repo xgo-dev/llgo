@@ -312,6 +312,16 @@ func (p *Package) NumInitSyms() int         { return len(p.initSyms) }
 func (p *Package) InitSym(i int) SymID      { return p.initSyms[i] }
 func (p *Package) Summary() *RawSummary     { return p.summary.Clone() }
 
+// SummaryView returns a read-only pointer to p's RawSummary without cloning.
+// Callers must treat the returned summary and all nested slices/maps as
+// strictly immutable.
+func (p *Package) SummaryView() *RawSummary {
+	if p == nil {
+		return nil
+	}
+	return p.summary
+}
+
 // IsSummaryInlineCandidate reports whether sym is marked InlineCandidate in
 // p's immutable RawSummary without cloning the summary.
 func (p *Package) IsSummaryInlineCandidate(sym string) bool {

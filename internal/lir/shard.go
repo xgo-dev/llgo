@@ -3,7 +3,6 @@ package lir
 import (
 	"fmt"
 	"hash/fnv"
-	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -12,6 +11,7 @@ import (
 // Default thresholds for deterministic hybrid CGU sharding.
 const (
 	DefaultTargetShardWeight  = 49152 // Combined weighted codegen cost threshold per shard
+	DefaultMaxBucketWeight    = 98304 // Target upper LIR weight per bucket for wide-sharded giant packages (~6-8 MiB .ll)
 	DefaultSoloFuncWeight     = 24576 // Single-unit weighted cost threshold for dedicated solo shard
 	DefaultMaxShards          = 4     // Maximum hash-bucket shards (excluding data & solo shards)
 	DefaultMinFuncsToShard    = 220   // Small/medium-package bypass when no oversized solo unit exists
@@ -24,8 +24,9 @@ type ShardOptions struct {
 	TargetShardWeight  int
 	SoloFuncWeight     int
 	MaxShards          int
+	MaxShardWeight     int // Optional target upper LIR weight per bucket (0 = DefaultMaxBucketWeight when MaxShards > DefaultMaxShards)
 	MinFuncsToShard    int
-	FixedBuckets       int // Optional explicit bucket count K (0 = stable tier by ordinary unit count)
+	FixedBuckets       int // Optional explicit bucket count K (0 = stable tier by ordinary unit count and weight)
 	MinDataShardWeight int // Minimum shared-global weight for a separate #data shard (0 = default)
 }
 
@@ -221,41 +222,100 @@ func remapFuncSpec(spec FuncSpec, tr *typeRemapper) FuncSpec {
 
 func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 	nf := dst.AddFunc(spec)
-	nf.blocks = make([]Block, len(src.blocks))
+	nf.blocks = make([]blockData, len(src.blocks))
+	var totalVals, totalPreds, totalSuccs, totalCtrls, totalCases int
 	for i := range src.blocks {
 		sb := &src.blocks[i]
-		nf.blocks[i] = Block{
-			id:       sb.id,
-			fn:       nf,
-			preds:    slices.Clone(sb.preds),
-			succs:    slices.Clone(sb.succs),
-			values:   slices.Clone(sb.values),
-			kind:     sb.kind,
-			controls: slices.Clone(sb.controls),
-			swCases:  slices.Clone(sb.swCases),
-			termLoc:  sb.termLoc,
-			termInl:  sb.termInl,
+		totalVals += int(sb.valLen)
+		totalPreds += int(sb.predLen)
+		totalSuccs += int(sb.succLen)
+		totalCtrls += int(sb.ctrlLen)
+		totalCases += int(sb.caseLen)
+	}
+	if totalVals > 0 {
+		nf.blockVals = make([]ssa.ValueID, 0, totalVals)
+	}
+	if totalPreds > 0 {
+		nf.blockPreds = make([]ssa.BlockID, 0, totalPreds)
+	}
+	if totalSuccs > 0 {
+		nf.blockSuccs = make([]ssa.BlockID, 0, totalSuccs)
+	}
+	if totalCtrls > 0 {
+		nf.blockControls = make([]ssa.ValueID, 0, totalCtrls)
+	}
+	if totalCases > 0 {
+		nf.blockSwCases = make([]int64, 0, totalCases)
+	}
+	for i := range src.blocks {
+		sb := &src.blocks[i]
+		db := blockData{
+			termLoc: sb.termLoc,
+			termInl: sb.termInl,
+			kind:    sb.kind,
+		}
+		if sb.valLen > 0 {
+			db.valOff = uint32(len(nf.blockVals))
+			db.valLen = sb.valLen
+			db.valCap = sb.valLen
+			nf.blockVals = append(nf.blockVals, src.blockVals[sb.valOff:sb.valOff+sb.valLen]...)
+		}
+		if sb.predLen > 0 {
+			db.predOff = uint32(len(nf.blockPreds))
+			db.predLen = sb.predLen
+			db.predCap = sb.predLen
+			nf.blockPreds = append(nf.blockPreds, src.blockPreds[sb.predOff:sb.predOff+sb.predLen]...)
+		}
+		if sb.succLen > 0 {
+			db.succOff = uint32(len(nf.blockSuccs))
+			db.succLen = sb.succLen
+			nf.blockSuccs = append(nf.blockSuccs, src.blockSuccs[sb.succOff:sb.succOff+sb.succLen]...)
+		}
+		if sb.ctrlLen > 0 {
+			db.ctrlOff = uint32(len(nf.blockControls))
+			db.ctrlLen = sb.ctrlLen
+			nf.blockControls = append(nf.blockControls, src.blockControls[sb.ctrlOff:sb.ctrlOff+sb.ctrlLen]...)
+		}
+		if sb.caseLen > 0 {
+			db.caseOff = uint32(len(nf.blockSwCases))
+			db.caseLen = sb.caseLen
+			nf.blockSwCases = append(nf.blockSwCases, src.blockSwCases[sb.caseOff:sb.caseOff+sb.caseLen]...)
+		}
+		nf.blocks[i] = db
+	}
+	if len(src.args) > 0 {
+		nf.args = make([]ssa.ValueID, len(src.args))
+		copy(nf.args, src.args)
+	}
+	if len(src.syms) > 0 {
+		nf.syms = make([]string, len(src.syms))
+		copy(nf.syms, src.syms)
+	}
+	if len(src.values) > 0 {
+		nf.values = make([]valueData, len(src.values))
+		for i := range src.values {
+			sv := src.values[i]
+			if sv.op != OpInvalid {
+				sv.typeID = tr.remap(sv.typeID)
+			}
+			nf.values[i] = sv
 		}
 	}
-	nf.args = slices.Clone(src.args)
-	nf.values = make([]Value, len(src.values))
-	for i := range src.values {
-		sv := src.values[i]
-		if sv.Op != OpInvalid {
-			sv.TypeID = tr.remap(sv.TypeID)
-		}
-		sv.fn = nf
-		nf.values[i] = sv
-	}
-	if len(src.callSigs) > 0 {
-		ids := make([]ssa.ValueID, 0, len(src.callSigs))
-		for vid := range src.callSigs {
-			ids = append(ids, vid)
-		}
-		slices.Sort(ids)
-		nf.callSigs = make(map[ssa.ValueID]FuncSig, len(ids))
-		for _, vid := range ids {
-			nf.callSigs[vid] = remapFuncSig(src.callSigs[vid], tr)
+	if len(src.callSigRefs) > 0 {
+		// Remap each unique signature in first-seen callSigRefs (ValueID) order so
+		// deterministic TypeID assignment matches hashPlannedShard bit-for-bit.
+		sigMap := make([]uint32, len(src.callSigPool))
+		nf.callSigPool = make([]FuncSig, 0, len(src.callSigPool))
+		nf.callSigRefs = make([]callSigRef, len(src.callSigRefs))
+		for i, ref := range src.callSigRefs {
+			enc := sigMap[ref.sigID]
+			if enc == 0 {
+				nid := uint32(len(nf.callSigPool))
+				nf.callSigPool = append(nf.callSigPool, remapFuncSig(src.callSigPool[ref.sigID], tr))
+				enc = nid + 1
+				sigMap[ref.sigID] = enc
+			}
+			nf.callSigRefs[i] = callSigRef{valID: ref.valID, sigID: enc - 1}
 		}
 	}
 	if src.DebugMeta != nil {
@@ -266,4 +326,51 @@ func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 		nf.DebugMeta = dm
 	}
 	return nf
+}
+
+func remapFuncSigInPlace(sig *FuncSig, tr *typeRemapper) {
+	for i := range sig.Params {
+		sig.Params[i].TypeID = tr.remap(sig.Params[i].TypeID)
+		if sig.Params[i].LogicalType != 0 {
+			sig.Params[i].LogicalType = tr.remap(sig.Params[i].LogicalType)
+		}
+	}
+	for i := range sig.Results {
+		sig.Results[i] = tr.remap(sig.Results[i])
+	}
+	for i := range sig.ResultSpecs {
+		sig.ResultSpecs[i].TypeID = tr.remap(sig.ResultSpecs[i].TypeID)
+		if sig.ResultSpecs[i].LogicalType != 0 {
+			sig.ResultSpecs[i].LogicalType = tr.remap(sig.ResultSpecs[i].LogicalType)
+		}
+	}
+}
+
+func moveFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
+	dst.requireMutable()
+	src.cgu = dst
+	src.Spec = spec
+	for i := range src.values {
+		if src.values[i].op != OpInvalid {
+			src.values[i].typeID = tr.remap(src.values[i].typeID)
+		}
+	}
+	if len(src.callSigRefs) > 0 {
+		// Remap unique signatures in first-seen callSigRefs (ValueID) order so
+		// deterministic TypeID assignment matches hashPlannedShard bit-for-bit.
+		remapped := make([]bool, len(src.callSigPool))
+		for _, ref := range src.callSigRefs {
+			if !remapped[ref.sigID] {
+				remapped[ref.sigID] = true
+				remapFuncSigInPlace(&src.callSigPool[ref.sigID], tr)
+			}
+		}
+	}
+	if src.DebugMeta != nil {
+		for i := range src.DebugMeta.Vars {
+			src.DebugMeta.Vars[i].TypeID = tr.remap(src.DebugMeta.Vars[i].TypeID)
+		}
+	}
+	dst.Funcs = append(dst.Funcs, src)
+	return src
 }

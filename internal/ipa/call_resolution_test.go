@@ -37,7 +37,7 @@ type PureImpl struct{}
 func (PureImpl) Do(x int) int { return x + 2 }
 
 //go:noinline
-func (PureImpl) Step(x int) int { return x + 3 }
+func (*PureImpl) Step(x int) int { return x + 3 }
 
 type PanicImpl struct{}
 
@@ -146,6 +146,7 @@ var (
 	ifaceRunnerHook   = runIfaceChecked
 	deadHook          func(int) int
 	deadIface         Doer
+	purePtrIface      Doer = (*PureImpl)(nil)
 	mutHook           = pureInc
 	globalPureStep    = makeCapturedStep(pureInc)
 	globalPanicStep   = makeCapturedStep(panicInc)
@@ -172,6 +173,14 @@ func CallRecoverCB(x int) int { return applyChecked(recoverInc, x) }
 
 //go:noinline
 func CallPureIface(x int) int { return runIfaceChecked(PureImpl{}, x) }
+
+//go:noinline
+func CallPtrToValRecvIface(x int) int {
+	if d := purePtrIface; d != nil {
+		return d.Do(x)
+	}
+	return x
+}
 
 //go:noinline
 func CallOptPureIface(x int) int { return runOptIface(PureImpl{}, x) }
@@ -284,6 +293,7 @@ func main() {
 	_ = lib.CallPanicCB(x)
 	_ = lib.CallRecoverCB(x)
 	_ = lib.CallPureIface(x)
+	_ = lib.CallPtrToValRecvIface(x)
 	_ = lib.CallOptPureIface(x)
 	_ = lib.CallPanicIface(x)
 	_ = lib.CallRecoverIface(x)
@@ -296,7 +306,7 @@ func main() {
 	_ = lib.CallImmNilFunc(x)
 	_ = lib.CallImmNilIface(x)
 	_ = lib.CallMutGlobalFunc(x)
-	var po lib.PureOnly = lib.PureImpl{}
+	var po lib.PureOnly = &lib.PureImpl{}
 	_ = lib.CallPureOnlySlot(po, x)
 }
 `
@@ -319,6 +329,7 @@ func main() {
 		{"example.com/lib.CallPanicCB", wantFacts{sp: true, pan: true}},
 		{"example.com/lib.CallRecoverCB", wantFacts{sp: true, rec: true, alloc: true}},
 		{"example.com/lib.CallPureIface", wantFacts{}},
+		{"example.com/lib.CallPtrToValRecvIface", wantFacts{pan: true}},
 		{"example.com/lib.CallOptPureIface", wantFacts{sp: true}},
 		{"example.com/lib.CallPanicIface", wantFacts{sp: true, pan: true}},
 		{"example.com/lib.CallRecoverIface", wantFacts{sp: true, rec: true, alloc: true}},

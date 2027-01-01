@@ -220,3 +220,29 @@ func TestESPClangRejectsMissingAsset(t *testing.T) {
 		t.Fatalf("missing asset = %q, %v", root, err)
 	}
 }
+
+func TestHollowCachedESPClangReinstalls(t *testing.T) {
+	_, cached, requests := bundledESPFixture(t)
+	binDir := filepath.Join(cached, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a cache directory shredded by external file pruning: directory
+	// still exists, but bin/clang is a dangling symlink (or missing).
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink("clang-23", filepath.Join(binDir, "clang")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := getESPClangRoot(true)
+	if err != nil || root != cached {
+		t.Fatalf("self-healed toolchain = %q, %v; want %q", root, err, cached)
+	}
+	content, err := os.ReadFile(filepath.Join(root, "bin", "clang"))
+	if err != nil || string(content) != "bundled compiler" {
+		t.Fatalf("reinstalled bin/clang = %q, %v", content, err)
+	}
+	if requests.Load() != 0 {
+		t.Fatal("self-heal attempted an ESP network download instead of bundled archive")
+	}
+}

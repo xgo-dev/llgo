@@ -189,7 +189,7 @@ func (cr *callResolution) buildParamIfaceIndex() paramIfaceIndex {
 func (cr *callResolution) ifaceSlotHasEffectForRecv(ref paramIfaceSlotRef, concreteRecv string, may, slotMay []bool) (eff bool, lbl, tk string) {
 	cr.visitIfaceSlotForRecv(ref, concreteRecv, func(kind ifaceTargetKind, id int, label, traceKey string) bool {
 		switch kind {
-		case ifaceTargetFunc:
+		case ifaceTargetFunc, ifaceTargetFuncWrap:
 			if may[id] {
 				eff, lbl, tk = true, label, traceKey
 				return false
@@ -270,7 +270,7 @@ func (s *parametricEffectSolver) applyCalleeIfaceArg(
 			cr.visitIfaceArgTargets(ref, ia, func(kind ifaceTargetKind, id int, label, traceKey string) bool {
 				hit := false
 				switch kind {
-				case ifaceTargetFunc:
+				case ifaceTargetFunc, ifaceTargetFuncWrap:
 					hit = s.may[id]
 				case ifaceTargetSlot:
 					hit = s.slotMay[id]

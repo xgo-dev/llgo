@@ -316,9 +316,16 @@ func (fl *funcLowerer) lowerInterfaceCompare(v goir.Value, argT goir.Type, x, y 
 		cChan := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.i8T, 18, "")
 		cUPtr := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.i8T, 26, "")
 		isP := fl.lirFn.AddValue(blk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", kind, cPtr)
+		// Pointer-to-NotInHeap has PtrBytes == 0 and is stored indirectly (**T),
+		// so direct pointer equality applies only when PtrBytes != 0.
+		ptrBytesPtr := fl.lirFn.AddValue(blk, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "abi.Type.ptrBytes", typPtr)
+		ptrBytes := fl.lirFn.AddValue(blk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", ptrBytesPtr)
+		zeroW := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.wordT, 0, "")
+		hasPtrBytes := fl.lirFn.AddValue(blk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", ptrBytes, zeroW)
+		isDirectP := fl.lirFn.AddValue(blk, lir.OpAnd, fl.tl.i1T, 0, "", isP, hasPtrBytes)
 		isC := fl.lirFn.AddValue(blk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", kind, cChan)
 		isU := fl.lirFn.AddValue(blk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", kind, cUPtr)
-		pOrC := fl.lirFn.AddValue(blk, lir.OpOr, fl.tl.i1T, 0, "", isP, isC)
+		pOrC := fl.lirFn.AddValue(blk, lir.OpOr, fl.tl.i1T, 0, "", isDirectP, isC)
 		return fl.lirFn.AddValue(blk, lir.OpOr, fl.tl.i1T, 0, "", pOrC, isU)
 	}
 

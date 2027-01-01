@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -19,11 +21,12 @@ import (
 
 const streamIRBufBytes = 256 << 10
 
-// irWriter either buffers emitted LLVM textual IR into a strings.Builder (for
-// EmitIR) or streams it directly into a bufio.Writer (for clang stdin pipes or
-// temp files) without materializing the full module text in Go heap.
+// irWriter either buffers emitted LLVM textual IR into a reusable byte slice
+// (for EmitIR or scratch debug-location capture) or streams it directly into a
+// bufio.Writer (for clang stdin pipes or temp files) without materializing the
+// full module text in Go heap.
 type irWriter struct {
-	sb  strings.Builder
+	buf []byte
 	bw  *bufio.Writer
 	err error
 }
@@ -39,7 +42,8 @@ func (w *irWriter) WriteString(s string) (int, error) {
 		}
 		return n, err
 	}
-	return w.sb.WriteString(s)
+	w.buf = append(w.buf, s...)
+	return len(s), nil
 }
 
 func (w *irWriter) WriteByte(c byte) error {
@@ -53,7 +57,8 @@ func (w *irWriter) WriteByte(c byte) error {
 		}
 		return nil
 	}
-	return w.sb.WriteByte(c)
+	w.buf = append(w.buf, c)
+	return nil
 }
 
 func (w *irWriter) Write(p []byte) (int, error) {
@@ -67,22 +72,45 @@ func (w *irWriter) Write(p []byte) (int, error) {
 		}
 		return n, err
 	}
-	return w.sb.Write(p)
+	w.buf = append(w.buf, p...)
+	return len(p), nil
+}
+
+func (w *irWriter) WriteInt(n int64) {
+	if w.bw == nil {
+		w.buf = strconv.AppendInt(w.buf, n, 10)
+		return
+	}
+	var buf [24]byte
+	_, _ = w.Write(strconv.AppendInt(buf[:0], n, 10))
+}
+
+func (w *irWriter) WriteUint(n uint64) {
+	if w.bw == nil {
+		w.buf = strconv.AppendUint(w.buf, n, 10)
+		return
+	}
+	var buf [24]byte
+	_, _ = w.Write(strconv.AppendUint(buf[:0], n, 10))
 }
 
 func (w *irWriter) Grow(n int) {
-	if w.bw == nil {
-		w.sb.Grow(n)
+	if w.bw == nil && n > 0 {
+		w.buf = slices.Grow(w.buf, n)
 	}
 }
 
 func (w *irWriter) Reset() {
-	w.sb.Reset()
+	w.buf = w.buf[:0]
 	w.err = nil
 }
 
+func (w *irWriter) Bytes() []byte {
+	return w.buf
+}
+
 func (w *irWriter) String() string {
-	return w.sb.String()
+	return string(w.buf)
 }
 
 func (w *irWriter) Flush() error {
@@ -100,12 +128,17 @@ func (w *irWriter) Flush() error {
 }
 
 func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, cabiReg *cabi.Registry) (string, error) {
-	irText, _, err := emitModuleIRToWriter(cgu, rt, opts, compat, false, cabiReg, nil)
+	irText, _, err := emitModuleIRToWriter(cgu, rt, opts, compat, false, false, cabiReg, nil)
 	return irText, err
 }
 
 func emitModuleIRLineTables(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat) (string, error) {
-	irText, _, err := emitModuleIRToWriter(cgu, rt, opts, compat, true, nil, nil)
+	irText, _, err := emitModuleIRToWriter(cgu, rt, opts, compat, true, false, nil, nil)
+	return irText, err
+}
+
+func emitModuleIRUnnamed(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, lineTableOnly bool, cabiReg *cabi.Registry) (string, error) {
+	irText, _, err := emitModuleIRToWriter(cgu, rt, opts, compat, lineTableOnly, true, cabiReg, nil)
 	return irText, err
 }
 
@@ -134,7 +167,7 @@ func EmitIRToWriter(cgu *lir.CGU, opts backend.Options, w io.Writer) error {
 	if !ok {
 		bw = bufio.NewWriterSize(w, streamIRBufBytes)
 	}
-	_, writeErr, emitErr := emitModuleIRToWriter(cgu, rt, opts, irCompat{}, false, nil, bw)
+	_, writeErr, emitErr := emitModuleIRToWriter(cgu, rt, opts, irCompat{}, false, false, nil, bw)
 	if emitErr != nil {
 		return emitErr
 	}
@@ -248,8 +281,9 @@ func (b *Backend) compileCGUWithClangStream(
 	defer os.RemoveAll(tmpDir)
 
 	allowCC1 := b.canUseDirectCC1(opts)
+	unnamedSSA := !opts.EmitIR
 	emitFn := func(bw *bufio.Writer) (error, error) {
-		_, writeErr, emitErr := emitModuleIRToWriter(cgu, rt, opts, compat, lineTableOnly, nil, bw)
+		_, writeErr, emitErr := emitModuleIRToWriter(cgu, rt, opts, compat, lineTableOnly, unnamedSSA, nil, bw)
 		return writeErr, emitErr
 	}
 

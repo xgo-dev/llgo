@@ -1,6 +1,10 @@
 package ipa
 
-import "github.com/xgo-dev/llgo/internal/goir"
+import (
+	"strings"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+)
 
 type globalFuncKind uint8
 
@@ -74,9 +78,14 @@ type ifaceTargetKind uint8
 const (
 	ifaceTargetNil ifaceTargetKind = iota
 	ifaceTargetFunc
+	ifaceTargetFuncWrap // pointer receiver calling promoted value-receiver method (may rtPanicWrap on nil)
 	ifaceTargetSlot
 	ifaceTargetUnknown
 )
+
+func isValueRecvMethodSym(sym string) bool {
+	return strings.HasPrefix(sym, "(") && !strings.HasPrefix(sym, "(*")
+}
 
 // callResolution is the single-authority whole-program call-target and
 // call-site resolution view built once in propagateCallFacts and shared by
@@ -717,7 +726,11 @@ func (cr *callResolution) visitIfaceSlotForRecv(
 			visit(ifaceTargetUnknown, -1, "iface-unindexed:"+tgt.method, "")
 			return
 		}
-		visit(ifaceTargetFunc, tid, "iface-cb:"+tgt.method, "fn:"+tgt.method)
+		kind := ifaceTargetFunc
+		if strings.HasPrefix(concreteRecv, "*") && isValueRecvMethodSym(tgt.method) {
+			kind = ifaceTargetFuncWrap
+		}
+		visit(kind, tid, "iface-cb:"+tgt.method, "fn:"+tgt.method)
 		return
 	}
 	if tgt.embeddedSlot != "" {

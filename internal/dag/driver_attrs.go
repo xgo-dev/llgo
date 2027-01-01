@@ -293,11 +293,14 @@ func buildPackageRawSummary(
 	if gpkg == nil {
 		return nil
 	}
+	if node == nil || len(node.AsmFiles) == 0 {
+		return gpkg.SummaryView()
+	}
 	rawSum := gpkg.Summary()
 	if rawSum == nil {
 		return nil
 	}
-	if node != nil && len(node.AsmFiles) > 0 && rawSum.Reach != nil {
+	if rawSum.Reach != nil {
 		rawSum.Reach.AsmRefs = extractNodeAsmRefs(pkgPath, node, overlay, asmSymAliases)
 		if pkgPath == "reflect" {
 			attachReflectAsmStubEdges(rawSum)

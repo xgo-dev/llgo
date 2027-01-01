@@ -366,6 +366,9 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	if e.goMinor >= 26 && e.isDirectIface(t) {
 		tflag |= tflagDirectIface
 	}
+	if t.IsNotInHeap() {
+		tflag |= tflagNotInHeap
+	}
 
 	typeObservable := e.isTypeReflectObservable(t)
 	keepMethods := typeObservable || (t.Name() == "" && t.Kind() != goir.TypePointer && !e.shouldDropStructFields(t))
@@ -532,7 +535,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 
 	// Optional abi.UncommonType + [Mcount]abi.Method right after kind extension.
 	if hasUncommon {
-		e.writeUncommonMethods(b, t, declPkgPath, methods, uncommonOff, methodsOff, typeObservable)
+		e.writeUncommonMethods(b, t, goir.Type{}, declPkgPath, methods, uncommonOff, methodsOff, typeObservable)
 	}
 	b.writePtrToThis(ptrToThisSym)
 	linkage := lir.LinkOnceODR
@@ -547,7 +550,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	return nil
 }
 
-func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, pkgPath string, methods []concreteMethod, uncommonOff, methodsOff int64, ownerVisible bool) {
+func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT, synthPtrElem goir.Type, pkgPath string, methods []concreteMethod, uncommonOff, methodsOff int64, ownerVisible bool) {
 	if pkgPath == "" && len(methods) > 0 && methods[0].pkgPath != "" {
 		pkgPath = methods[0].pkgPath
 	}
@@ -592,11 +595,21 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 			if m.promoted != nil {
 				e.ensurePromotedMethodWrapper(m)
 			}
-			ifnSym = e.methodIfaceCallSym(concreteT, m)
+			isIndirectPtr := (concreteT.Valid() && concreteT.Kind() == goir.TypePointer && !e.isDirectIface(concreteT)) ||
+				(!concreteT.Valid() && synthPtrElem.Valid() && synthPtrElem.IsNotInHeap())
+			if isIndirectPtr && !concreteT.Valid() {
+				ifnSym = e.synthIndirectPtrMethodIfn(synthPtrElem, m)
+			} else {
+				ifnSym = e.methodIfaceCallSym(concreteT, m)
+			}
 			e.recordUncommonMethodSig(concreteT, m, ifnSym)
 			tfnSym = m.sym
 			if m.isValRecv && (!concreteT.Valid() || concreteT.Kind() == goir.TypePointer) {
-				tfnSym = ifnSym
+				if isIndirectPtr {
+					tfnSym = e.indirectPtrMethodTfn(concreteT, synthPtrElem, m, ifnSym)
+				} else {
+					tfnSym = ifnSym
+				}
 			}
 			e.recordUncommonMethodSig(concreteT, m, tfnSym)
 		}

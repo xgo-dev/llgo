@@ -154,11 +154,14 @@ func TestRuntimeGCRootsExhaustiveRegistryAudit(t *testing.T) {
 				rootSet := make(map[string]bool)
 				definedInCGU := make(map[string]bool)
 				foundTable := false
+				entrySz := 3 * spec.WordSize()
 				for _, g := range art.cgu.Globals {
 					if g.Sym == "runtime.$gcRoots" {
 						foundTable = true
 						for _, rel := range g.Relocs {
-							rootSet[rel.Sym] = true
+							if rel.Offset%entrySz == 0 {
+								rootSet[rel.Sym] = true
+							}
 						}
 					} else if !g.ExternDecl {
 						definedInCGU[g.Sym] = true

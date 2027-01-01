@@ -38,7 +38,11 @@ func IsSingleGoPtrKind(t Type) bool {
 func IsDirectIface(t Type) bool {
 	for t.Valid() {
 		switch t.Kind() {
-		case TypePointer, TypeUnsafePtr, TypeMap, TypeChan:
+		case TypePointer:
+			// Pointers to NotInHeap types have PtrBytes == 0 and are stored
+			// indirectly in interfaces (matching Go's cmd/compile/internal/types.IsDirectIface).
+			return t.HasPointers()
+		case TypeUnsafePtr, TypeMap, TypeChan:
 			return true
 		case TypeFunc:
 			return !t.IsNativeFunc()
@@ -633,7 +637,7 @@ func summarizeDeclEscape(f Func) LocalEscape {
 	// Mark non-pointer parameters as trivially non-escaping & read-only.
 	var nonPtrMask uint64
 	for i := range nParams {
-		if !sig.Param(i).HasPointers() {
+		if !sig.Param(i).HasAnyPointer() {
 			nonPtrMask |= 1 << i
 		}
 	}
@@ -693,7 +697,7 @@ func isScalarCopySource(v Value) bool {
 	}
 	srcT := v.Arg(1).Type()
 	if v.Op() == OpSliceCopy {
-		return srcT.Kind() == TypeString || (srcT.Kind() == TypeSlice && !srcT.Elem().HasPointers())
+		return srcT.Kind() == TypeString || (srcT.Kind() == TypeSlice && !srcT.Elem().HasAnyPointer())
 	}
-	return srcT.Kind() == TypePointer && !srcT.Elem().HasPointers()
+	return srcT.Kind() == TypePointer && !srcT.Elem().HasAnyPointer()
 }

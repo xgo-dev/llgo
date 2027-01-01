@@ -5,9 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
-	"slices"
-
-	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 type bufferedHasher struct {
@@ -94,8 +91,7 @@ var cguHashDomainTagBytes = []byte(cguHashDomainTag)
 // planned shard. When the optional 1-based remap slices (typeMap, fileMap,
 // dbgTypeMap) are nil, IDs are hashed verbatim (identity mapping).
 type cguHasher struct {
-	bh         bufferedHasher
-	callSigIDs []ssa.ValueID
+	bh bufferedHasher
 
 	typeMap    []uint32      // 1-based mapped TypeID+1 (0 = unmapped); nil => identity
 	fileMap    []uint32      // 1-based mapped FileIdx+1 (0 = unmapped); nil => identity
@@ -261,33 +257,37 @@ func (h *cguHasher) writeFunc(f *Func, link Linkage, vis Visibility, includeBody
 	for bi := range f.blocks {
 		b := &f.blocks[bi]
 		bh.writeU64(uint64(b.kind))
-		bh.writeU64(uint64(len(b.values)))
-		for _, vid := range b.values {
+		bvals := f.blockValues(b)
+		bh.writeU64(uint64(len(bvals)))
+		for _, vid := range bvals {
 			v := &f.values[vid]
-			bh.writeU64(uint64(v.Op))
-			bh.writeU64(uint64(h.mapType(v.TypeID)))
-			bh.writeU64(uint64(v.AuxInt))
-			bh.writeStr(v.AuxSym)
-			bh.writeU64(uint64(v.Flags))
+			bh.writeU64(uint64(v.op))
+			bh.writeU64(uint64(h.mapType(v.typeID)))
+			bh.writeU64(uint64(v.auxInt))
+			bh.writeStr(f.symName(v.auxSymID))
+			bh.writeU64(uint64(v.flags))
 			if hasDebug {
-				h.writeLoc(v.Loc)
-				bh.writeU64(uint64(v.InlSite))
+				h.writeLoc(v.loc)
+				bh.writeU64(uint64(v.inlSite))
 			}
 			bh.writeU64(uint64(v.argLen))
 			for _, aid := range f.args[v.argOff : v.argOff+uint32(v.argLen)] {
 				bh.writeU64(uint64(aid))
 			}
 		}
-		bh.writeU64(uint64(len(b.controls)))
-		for _, cid := range b.controls {
+		ctrls := f.blockControlsSlice(b)
+		bh.writeU64(uint64(len(ctrls)))
+		for _, cid := range ctrls {
 			bh.writeU64(uint64(cid))
 		}
-		bh.writeU64(uint64(len(b.succs)))
-		for _, sid := range b.succs {
+		succs := f.blockSuccsSlice(b)
+		bh.writeU64(uint64(len(succs)))
+		for _, sid := range succs {
 			bh.writeU64(uint64(sid))
 		}
-		bh.writeU64(uint64(len(b.swCases)))
-		for _, cv := range b.swCases {
+		cases := f.blockSwCasesSlice(b)
+		bh.writeU64(uint64(len(cases)))
+		for _, cv := range cases {
 			bh.writeU64(uint64(cv))
 		}
 		if hasDebug {
@@ -295,17 +295,10 @@ func (h *cguHasher) writeFunc(f *Func, link Linkage, vis Visibility, includeBody
 			bh.writeU64(uint64(b.termInl))
 		}
 	}
-	bh.writeU64(uint64(len(f.callSigs)))
-	if len(f.callSigs) > 0 {
-		h.callSigIDs = h.callSigIDs[:0]
-		for id := range f.callSigs {
-			h.callSigIDs = append(h.callSigIDs, id)
-		}
-		slices.Sort(h.callSigIDs)
-		for _, id := range h.callSigIDs {
-			bh.writeU64(uint64(id))
-			h.writeFuncSig(f.callSigs[id])
-		}
+	bh.writeU64(uint64(len(f.callSigRefs)))
+	for _, ref := range f.callSigRefs {
+		bh.writeU64(uint64(ref.valID))
+		h.writeFuncSig(f.callSigPool[ref.sigID])
 	}
 }
 

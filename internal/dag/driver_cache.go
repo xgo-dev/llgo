@@ -590,6 +590,9 @@ func shardManifestConfig(pkgCfg [32]byte, opts lir.ShardOptions) [32]byte {
 	for _, v := range []int{opts.TargetShardWeight, opts.SoloFuncWeight, opts.MaxShards, opts.MinFuncsToShard, opts.FixedBuckets, opts.MinDataShardWeight} {
 		writeU64(h, uint64(v))
 	}
+	if opts.MaxShardWeight != 0 {
+		writeU64(h, uint64(opts.MaxShardWeight))
+	}
 	var out [32]byte
 	h.Sum(out[:0])
 	return out

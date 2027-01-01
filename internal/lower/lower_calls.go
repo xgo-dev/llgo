@@ -442,30 +442,30 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		fl.noWBSet[dstackSlot] = true
 		clo = dstackSlot
 	} else if slot, ok := fl.preAllocSlot[v.ID()]; ok {
-		// Non-escaping closure: allocate funcval directly on the stack.
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", slot, fnAddr)
 		clo = slot
-	} else if !hasPtrs {
-		// Escaping scalar-only closure: allocate from a NoScan span (zero false
-		// pointer retention and faster bump allocation) and write fnAddr at offset 0.
-		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, totalSz, "")
-		clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAllocNoScan", szVal)
-		fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
-		fl.markSafepoint(clo, nil)
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", clo, fnAddr)
 	} else {
+		if err := checkHeapClosureNotInHeap(fl.goFn.Sym(), v, nCaps); err != nil {
+			return err
+		}
 		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, totalSz, "")
-		clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeClosure", fnAddr, szVal)
-		fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
-		fl.markSafepoint(clo, nil)
+		if !hasPtrs {
+			clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAllocNoScan", szVal)
+			fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
+			fl.markSafepoint(clo, nil)
+			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", clo, fnAddr)
+		} else {
+			clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeClosure", fnAddr, szVal)
+			fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
+			fl.markSafepoint(clo, nil)
+		}
 	}
 	freshHeapClo := fl.pl.opts.GCCaps.NeedsWriteBarrier && !fl.suppressWriteBarrier() &&
 		!fl.stackAllocSet[clo] && !fl.noWBSet[clo] && hasPtrs
 	var (
-		heapCapCount  int
-		heapCapSingle bool
-		minPtrOff     int64
-		maxPtrEnd     int64
+		heapCapCount         int
+		heapCapSingle        bool
+		minPtrOff, maxPtrEnd int64
 	)
 	if freshHeapClo {
 		for i := range nCaps {

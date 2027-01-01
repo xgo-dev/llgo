@@ -3,12 +3,21 @@ package goir
 import (
 	"slices"
 	"sync/atomic"
+	"weak"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
+type domCacheSlot struct {
+	wp weak.Pointer[ssa.DomTree]
+}
+
 type loopCacheEntry struct {
 	loops []*ssa.Loop
+}
+
+type loopCacheSlot struct {
+	wp weak.Pointer[loopCacheEntry]
 }
 
 // FuncFeatures is a compact bitmask summarizing op families present in a
@@ -51,9 +60,29 @@ type funcData struct {
 	pkg            *Package
 	committed      bool   // Shared commit flag so copying FuncBuilder cannot bypass sealing
 	cfgGen         uint64 // Incremented on ResetCFG to invalidate old FuncView/BlockView handles
-	domCache       atomic.Pointer[ssa.DomTree]
-	loopCache      atomic.Pointer[loopCacheEntry]
+	domCache       atomic.Pointer[domCacheSlot]
+	loopCache      atomic.Pointer[loopCacheSlot]
 	featCache      atomic.Uint32
+}
+
+func (r *funcData) cachedDomTree() *ssa.DomTree {
+	if r == nil {
+		return nil
+	}
+	if slot := r.domCache.Load(); slot != nil {
+		return slot.wp.Value()
+	}
+	return nil
+}
+
+func (r *funcData) cachedLoops() *loopCacheEntry {
+	if r == nil {
+		return nil
+	}
+	if slot := r.loopCache.Load(); slot != nil {
+		return slot.wp.Value()
+	}
+	return nil
 }
 
 // Func is an immutable, read-only value handle to one Go-semantic SSA function
@@ -215,33 +244,40 @@ func computeFuncFeatures(rec *funcData) FuncFeatures {
 
 // DomTree returns the shared read-only Cooper-Harvey-Kennedy dominator tree
 // for f. Once f is committed to a Package (making its CFG permanently immutable),
-// the result is lazily cached lock-free via atomic.Pointer on first real query
-// (Package.Verify does not populate the cache eagerly) so repeated queries across
-// Stage 4, 5, and 6 and concurrent workers reuse the same *ssa.DomTree.
+// the result is lazily cached lock-free via a weak pointer on first real query
+// (Package.Verify does not populate the cache eagerly) so concurrent passes
+// reuse the same *ssa.DomTree while idle frozen cached packages release it on GC.
 // Callers must treat the returned *ssa.DomTree and its slice views as read-only.
 func (f Func) DomTree() *ssa.DomTree {
 	if !f.rec.committed {
 		return ssa.BuildDomTree(f)
 	}
-	if dt := f.rec.domCache.Load(); dt != nil {
-		return dt
+	slot := f.rec.domCache.Load()
+	if slot != nil {
+		if dt := slot.wp.Value(); dt != nil {
+			return dt
+		}
 	}
 	dt := ssa.BuildDomTree(f)
-	if f.rec.domCache.CompareAndSwap(nil, dt) {
+	next := &domCacheSlot{wp: weak.Make(dt)}
+	if f.rec.domCache.CompareAndSwap(slot, next) {
 		return dt
 	}
-	return f.rec.domCache.Load()
+	if cur := f.rec.domCache.Load(); cur != nil {
+		if existing := cur.wp.Value(); existing != nil {
+			return existing
+		}
+	}
+	return dt
 }
 
-// Loops returns the natural loop nesting forest for f. Once f is committed to
-// a Package, the computed forest is lazily cached lock-free and each call
 // HasLoops reports whether f's reachable CFG contains at least one directed
 // cycle without constructing or pinning a DomTree or Loop cache.
 func (f Func) HasLoops() bool {
 	if f.rec == nil || len(f.rec.blocks) == 0 {
 		return false
 	}
-	if lc := f.rec.loopCache.Load(); lc != nil {
+	if lc := f.rec.cachedLoops(); lc != nil {
 		return len(lc.loops) > 0
 	}
 	n := len(f.rec.blocks)
@@ -279,22 +315,32 @@ func (f Func) HasLoops() bool {
 	return false
 }
 
-// Loops returns natural loops in f, lazily computed and cached on committed
-// functions. To preserve read-only immutability on frozen Packages, Loops
+// Loops returns natural loops in f, lazily computed and weakly cached on
+// committed functions so GC can reclaim cached loop forests on idle frozen
+// packages. To preserve read-only immutability on frozen Packages, Loops
 // returns a defensive deep copy of the slice, *ssa.Loop structs, and Parent
 // links so callers cannot mutate or race on shared cache state.
 func (f Func) Loops() []*ssa.Loop {
 	if !f.rec.committed {
 		return f.DomTree().Loops(f)
 	}
-	if lc := f.rec.loopCache.Load(); lc != nil {
-		return cloneLoops(lc.loops)
+	slot := f.rec.loopCache.Load()
+	if slot != nil {
+		if lc := slot.wp.Value(); lc != nil {
+			return cloneLoops(lc.loops)
+		}
 	}
 	lc := &loopCacheEntry{loops: f.DomTree().Loops(f)}
-	if f.rec.loopCache.CompareAndSwap(nil, lc) {
+	next := &loopCacheSlot{wp: weak.Make(lc)}
+	if f.rec.loopCache.CompareAndSwap(slot, next) {
 		return cloneLoops(lc.loops)
 	}
-	return cloneLoops(f.rec.loopCache.Load().loops)
+	if cur := f.rec.loopCache.Load(); cur != nil {
+		if existing := cur.wp.Value(); existing != nil {
+			return cloneLoops(existing.loops)
+		}
+	}
+	return cloneLoops(lc.loops)
 }
 
 func cloneLoops(src []*ssa.Loop) []*ssa.Loop {

@@ -24,7 +24,7 @@ func IsPointerArithUintptr(fn Func, vid ssa.ValueID, users [][]ssa.ValueID) (rec
 				// Pure comparison produces bool; address does not escape.
 			case OpAdd, OpSub:
 				rt := uv.Type()
-				if !rt.Valid() || rt.HasPointers() {
+				if !rt.Valid() || rt.HasAnyPointer() {
 					return nil, false
 				}
 				if !seen[uid] {
@@ -43,7 +43,7 @@ func IsPointerArithUintptr(fn Func, vid ssa.ValueID, users [][]ssa.ValueID) (rec
 					reconstructed = append(reconstructed, uid)
 					continue
 				}
-				if rt.HasPointers() {
+				if rt.HasAnyPointer() {
 					return nil, false
 				}
 				if !seen[uid] {

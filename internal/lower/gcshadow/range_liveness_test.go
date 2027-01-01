@@ -278,4 +278,48 @@ func TestStackRangePerSafepointTrimmingAndDemandTagging(t *testing.T) {
 			t.Fatalf("sret slot must be strongly rooted at safepoint after ParamSRet call, got hasGC=%v hasRTTI=%v", hasGC, hasRTTI)
 		}
 	})
+
+	t.Run("NotInHeapNoDemandStaysStrongAtCallHandoff", func(t *testing.T) {
+		cgu := lir.NewCGU("example.com/rangelive_nih", 8)
+		ty := newTestCGUTypes(cgu, 8)
+
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     "example.com/rangelive_nih.Caller",
+			Linkage: lir.LinkExternal,
+			Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ty.PtrT}}},
+		})
+		b0 := fn.AddBlock()
+		p := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "p")
+		slot := fn.AddValue(b0, lir.OpStackAlloc, ty.PtrT, 8, "nih")
+		_ = fn.AddValue(b0, lir.OpStore, ty.VoidT, 8, "", slot, p)
+		ptrCall := fn.AddValue(b0, lir.OpCall, ty.VoidT, int64(lir.CCGo), "example.com/rangelive_nih.ConsumeNIH", slot)
+		fn.Value(ptrCall).AddFlags(lir.FlagNoUnwind)
+		gcCall := fn.AddValue(b0, lir.OpCall, ty.VoidT, 0, "runtime.GC")
+		fn.Value(gcCall).AddFlags(lir.FlagNoUnwind)
+		fn.SetBlock(b0, lir.BlockRet, nil, nil)
+
+		in := gcshadow.Input{
+			RootInput: liveness.RootInput{
+				Safepoints: map[ssa.ValueID]bool{ptrCall: true, gcCall: true},
+			},
+			StackRanges: []gcshadow.StackRange{{Slot: slot, Offset: 0, RTTISym: "rtti.nih", NoDemand: true}},
+		}
+		if err := gcshadow.Apply(cgu, 0, ty, in, gc.ProfilePrecise.Caps(), nil); err != nil {
+			t.Fatalf("gcshadow.Apply: %v", err)
+		}
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("cgu.Verify: %v", err)
+		}
+		got := cgu.Funcs[0]
+		_, rttiPtr, _, hasPtr := rangeStoresBeforeCall(got, "example.com/rangelive_nih.ConsumeNIH")
+		if !hasPtr || !isStrongRTTI(got, rttiPtr, "rtti.nih") {
+			t.Fatalf("NoDemand (NotInHeap) range MUST stay strong at Go call handoff, got has=%v demand=%v",
+				hasPtr, isDemandTaggedRTTI(got, rttiPtr, "rtti.nih"))
+		}
+		_, rttiGC, _, hasGC := rangeStoresBeforeCall(got, "runtime.GC")
+		if !hasGC || !isStrongRTTI(got, rttiGC, "rtti.nih") {
+			t.Fatalf("NoDemand (NotInHeap) range MUST stay strong at subsequent safepoint, got has=%v demand=%v",
+				hasGC, isDemandTaggedRTTI(got, rttiGC, "rtti.nih"))
+		}
+	})
 }

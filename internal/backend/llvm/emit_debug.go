@@ -56,12 +56,12 @@ func funcHasValidLoc(fn *lir.Func) bool {
 		return false
 	}
 	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		if b.TermLoc().IsValid() {
+		bid := lir.BlockID(bi)
+		if fn.BlockTermLoc(bid).IsValid() {
 			return true
 		}
-		for vi := range b.NumValues() {
-			if b.Value(vi).Loc.IsValid() {
+		for vi := range fn.BlockNumValues(bid) {
+			if fn.ValLoc(fn.BlockValueID(bid, vi)).IsValid() {
 				return true
 			}
 		}
@@ -313,8 +313,8 @@ func (e *emitter) emitDebugPrologue(fs *funcState) error {
 			}
 
 		case lir.DebugLocAddr:
-			if dv.ValueID != lir.NoValue && int(dv.ValueID) < len(fs.isHoistedAlloca) && fs.isHoistedAlloca[int(dv.ValueID)] {
-				e.emitDbgDeclare(fs.valExpr[int(dv.ValueID)], varMD, "!DIExpression()", locID)
+			if dv.ValueID != lir.NoValue && int(dv.ValueID) < len(fs.valKind) && fs.isHoistedAllocaVal(dv.ValueID) {
+				e.emitDbgDeclare(e.valExprString(fs, dv.ValueID), varMD, "!DIExpression()", locID)
 			}
 
 		case lir.DebugLocValue:
@@ -325,7 +325,8 @@ func (e *emitter) emitDebugPrologue(fs *funcState) error {
 			if vid >= fs.fn.NumValues() {
 				continue
 			}
-			lv := fs.fn.Value(dv.ValueID)
+			var lv lir.Value
+			fs.fn.FillValue(dv.ValueID, &lv)
 			if lv.Op == lir.OpParam {
 				if isO0 {
 					if h := fds.paramHomes[vid]; h != nil {
@@ -333,23 +334,23 @@ func (e *emitter) emitDebugPrologue(fs *funcState) error {
 						continue
 					}
 				}
-				if err := e.emitOptimizedParamDebugValue(fs, dv, lv, varMD, locID); err != nil {
+				if err := e.emitOptimizedParamDebugValue(fs, dv, &lv, varMD, locID); err != nil {
 					return err
 				}
 			} else if isO0 && fds.localHomes[vid] != nil {
 				h := fds.localHomes[vid]
-				if fs.isInlineVal[vid] && !emittedStore[h.slot] {
+				if fs.isSkipEmitVal(dv.ValueID) && !emittedStore[h.slot] {
 					emittedStore[h.slot] = true
-					e.emitDebugStore(h.tyStr, fs.valExpr[vid], h.slot, h.align, locID)
+					e.emitDebugStore(h.tyStr, e.valExprString(fs, dv.ValueID), h.slot, h.align, locID)
 				}
 				e.emitDbgDeclare(h.slot, varMD, "!DIExpression()", locID)
-			} else if fs.isInlineVal[vid] && lv.Type().Kind() != lir.PhysVoid {
+			} else if fs.isSkipEmitVal(dv.ValueID) && e.cgu.Type(lv.TypeID).Kind() != lir.PhysVoid {
 				// Inline constant local variable.
 				tyStr, err := e.llvmType(lv.TypeID)
 				if err != nil {
 					return err
 				}
-				e.emitDbgValue(tyStr, fs.valExpr[vid], varMD, "!DIExpression()", locID)
+				e.emitDbgValue(tyStr, e.valExprString(fs, dv.ValueID), varMD, "!DIExpression()", locID)
 			}
 		}
 	}
@@ -516,15 +517,15 @@ func (e *emitter) emitPostDefDebug(fs *funcState, v *lir.Value) error {
 		dv := fs.dbg.sp.Vars[vi]
 		switch dv.LocKind {
 		case lir.DebugLocAddr:
-			if !fs.isHoistedAlloca[int(v.ID)] {
-				e.emitDbgDeclare(fs.valExpr[int(v.ID)], varMD, "!DIExpression()", locID)
+			if !fs.isHoistedAllocaVal(v.ID) {
+				e.emitDbgDeclare(e.valExprString(fs, v.ID), varMD, "!DIExpression()", locID)
 			}
 		case lir.DebugLocValue:
-			if v.Op != lir.OpParam && v.Type().Kind() != lir.PhysVoid {
+			if v.Op != lir.OpParam && e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid {
 				if localH != nil {
 					if !storedLocal {
 						storedLocal = true
-						e.emitDebugStore(localH.tyStr, fs.valExpr[int(v.ID)], localH.slot, localH.align, locID)
+						e.emitDebugStore(localH.tyStr, e.valExprString(fs, v.ID), localH.slot, localH.align, locID)
 					}
 					continue
 				}
@@ -532,7 +533,7 @@ func (e *emitter) emitPostDefDebug(fs *funcState, v *lir.Value) error {
 				if err != nil {
 					return err
 				}
-				e.emitDbgValue(tyStr, fs.valExpr[int(v.ID)], varMD, "!DIExpression()", locID)
+				e.emitDbgValue(tyStr, e.valExprString(fs, v.ID), varMD, "!DIExpression()", locID)
 			}
 		}
 	}

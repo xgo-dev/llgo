@@ -125,6 +125,7 @@ const (
 	tflagNamed         uint8 = 1 << 2
 	tflagRegularMemory uint8 = 1 << 3
 	tflagDirectIface   uint8 = 1 << 5 // Used in TFlag on Go 1.26+
+	tflagNotInHeap     uint8 = 1 << 7 // LLGo private high bit (Go 1.24-1.27 uses bits 0..5)
 
 	abiMapGroupSlots     int64  = 8
 	abiMapMaxKeyBytes    int64  = 128
@@ -304,7 +305,7 @@ func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
 		cgu:               cgu,
 		tm:                opts.Types,
 		opts:              opts,
-		summary:           pkg.Summary(),
+		summary:           pkg.SummaryView(),
 		pkgNames:          pkg.PkgNames(),
 		goMinor:           resolveGoMinor(opts.GoVersion),
 		callConv:          typelayout.LowerCallConv(opts.CallConv),

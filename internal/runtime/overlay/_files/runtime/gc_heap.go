@@ -60,6 +60,7 @@ var gcZeroBase gcZeroSentinel
 // gcSpan describes one contiguous small-object or large-object page run.
 // Always passed by pointer (exceeds 64-byte scalar aggregate limit).
 type gcSpan struct {
+	_         rtNotInHeap
 	base      unsafe.Pointer
 	bumpCur   unsafe.Pointer
 	bumpEnd   unsafe.Pointer

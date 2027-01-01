@@ -12,8 +12,8 @@ import (
 
 // shardPlanLease reference-counts pending shard materializations for one
 // package so pl.goShardPlan (and its underlying source *lir.CGU) is cleared as
-// soon as the last missed shard finishes lir.MaterializeShard, BEFORE the final
-// clang subprocess compiles it.
+// soon as the last missed shard finishes lir.MaterializeShardMove, BEFORE the
+// final clang subprocess compiles it.
 type shardPlanLease struct {
 	mu        sync.Mutex
 	pl        *pkgCodegenPlan
@@ -29,10 +29,23 @@ func (l *shardPlanLease) materializeAndRelease(shardIdx int) (*lir.CGU, string, 
 	if plan == nil {
 		return nil, "", fmt.Errorf("dag: shard plan already released")
 	}
-	shardCGU, err := lir.MaterializeShard(plan, shardIdx)
 	shardID := plan.ShardID(shardIdx)
+	shardCGU, err := lir.MaterializeShardMove(plan, shardIdx)
 	l.releaseOne()
 	return shardCGU, shardID, err
+}
+
+func (l *shardPlanLease) discardAndRelease(shardIdx int) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	plan := l.plan
+	l.mu.Unlock()
+	if plan != nil {
+		plan.DiscardShard(shardIdx)
+	}
+	l.releaseOne()
 }
 
 func (l *shardPlanLease) releaseOne() {
@@ -105,6 +118,7 @@ func (d *Driver) planPackageShards(
 			counters.cacheHitCnt.Add(1)
 			pl.goShardRefs[si] = ref
 			pl.goShardHits[si] = true
+			plan.DiscardShard(si)
 			continue
 		}
 		misses++
@@ -148,7 +162,7 @@ func (d *Driver) compileAndCachePlannedShard(
 	slots := codegenShardSlots(codegenSem.Cap(), taskWeight)
 	release, aerr := codegenSem.AcquireSlots(tCtx, prioWeight, slots)
 	if aerr != nil {
-		lease.releaseOne()
+		lease.discardAndRelease(shardIdx)
 		return ArtifactRef{}, aerr
 	}
 	defer release()
@@ -286,13 +300,13 @@ func (d *Driver) appendLazyShardCodegenTasksWithPrio(
 		lease := &shardPlanLease{pl: pl, plan: plan, remaining: 1, onRelease: onPlanRelease}
 		addTask(schedWeight, linearWeight, func(tCtx context.Context) error {
 			if err := tCtx.Err(); err != nil {
-				lease.releaseOne()
+				lease.discardAndRelease(0)
 				return err
 			}
 			leasedToCompile := false
 			defer func() {
 				if !leasedToCompile {
-					lease.releaseOne()
+					lease.discardAndRelease(0)
 				}
 			}()
 			ref, err := d.doObjFlight(diskCache, preKey, func() (ArtifactRef, error) {
@@ -346,13 +360,13 @@ func (d *Driver) appendLazyShardCodegenTasksWithPrio(
 		prioWeight := codegenCPUPriority(isShared, pkgAffinity, schedWeight)
 		addTask(schedWeight, linearWeight, func(tCtx context.Context) error {
 			if err := tCtx.Err(); err != nil {
-				lease.releaseOne()
+				lease.discardAndRelease(shardIdx)
 				return err
 			}
 			leasedToCompile := false
 			defer func() {
 				if !leasedToCompile {
-					lease.releaseOne()
+					lease.discardAndRelease(shardIdx)
 				}
 			}()
 			ref, err := d.doObjFlight(diskCache, shardKey, func() (ArtifactRef, error) {

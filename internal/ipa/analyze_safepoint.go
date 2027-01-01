@@ -386,13 +386,21 @@ func (s *safepointSolver) initSeeds() {
 		} else if a.slotNoDevirt[sl] {
 			s.addSlotBits(si, spBitPanic, "promoted embedded deref", "", "")
 		}
-		if len(a.sortedSlotTargets[sl]) == 0 && !a.slotHasEmbeddedDeleg[sl] {
+		targets := a.sortedSlotTargets[sl]
+		if len(targets) == 0 && !a.slotHasEmbeddedDeleg[sl] {
 			if a.anyMissingReach {
 				s.addSlotBits(si, spBitAll, "missing reach summary on empty slot", "", "")
 			} else {
 				s.addSlotBits(si, spBitPanic, "no closed-world concrete target", "", "")
 			}
 			continue
+		}
+		for _, tgt := range targets {
+			if isValueRecvMethodSym(tgt) {
+				// Value-receiver methods invoked through an interface (e.g. boxed *T)
+				// run a wrapper thunk that calls runtime.rtPanicWrap on nil *T.
+				s.addSlotBits(si, spBitPanic, "value-receiver panicwrap", tgt, "")
+			}
 		}
 		if unres := cr.slotUnresolved[si]; unres != "" {
 			s.addSlotBits(si, spBitAll, "unresolved impl", unres, "")
@@ -597,8 +605,12 @@ func (s *safepointSolver) stepFunc(uid int, rec funcRecord) bool {
 				cr.visitIfaceSlotForRecv(paramIfaceSlotRef{slotKey: rg.slotKey}, rg.concreteRecv,
 					func(kind ifaceTargetKind, id int, label, traceKey string) bool {
 						switch kind {
-						case ifaceTargetFunc:
-							if s.addBase(uid, s.totalBits[id], label, "", traceKey) {
+						case ifaceTargetFunc, ifaceTargetFuncWrap:
+							tb := s.totalBits[id]
+							if kind == ifaceTargetFuncWrap {
+								tb |= spBitPanic
+							}
+							if s.addBase(uid, tb, label, "", traceKey) {
 								changed = true
 							}
 						case ifaceTargetSlot:

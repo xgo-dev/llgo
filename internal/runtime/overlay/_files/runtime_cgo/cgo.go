@@ -1,15 +1,18 @@
 //go:build llgo
 
-// Package cgo provides LLGo NewGen's minimal runtime/cgo overlay (Incomplete
-// marker and Handle registry) so import "C" and CGo handles compile cleanly
-// while direct C calls bypass _cgo_runtime_cgocall.
+// Package cgo provides LLGo's minimal runtime/cgo overlay (Incomplete marker
+// and Handle registry) so import "C" and CGo handles compile cleanly while
+// direct C calls bypass _cgo_runtime_cgocall.
 package cgo
 
-import "sync"
+import (
+	"internal/runtime/sys"
+	"sync"
+)
 
 // Incomplete is used by cmd/cgo to mark incomplete C struct types.
 type Incomplete struct {
-	_ [0]byte
+	_ sys.NotInHeap
 }
 
 // Handle provides a way to pass Go values safely across C boundaries.

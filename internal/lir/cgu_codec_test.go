@@ -113,7 +113,7 @@ func testCGUCodecRoundTrip(t *testing.T, dwarf bool) {
 		t.Fatal("CGU arenas or metadata changed across the round trip")
 	}
 	fn := got.Func("p.F")
-	if fn.Block(join).Pred(0) != right || fn.Value(phi).Arg(0) != fn.Value(x) || fn.Value(x).Block() != fn.Block(right) {
+	if fn.Block(join).Pred(0) != right || fn.Value(phi).Arg(0).ID != fn.Value(x).ID || fn.Value(x).Block().BlockID() != fn.Block(right).BlockID() {
 		t.Fatal("incorrect predecessor order or stale SSA owner pointers")
 	}
 	opts := ShardOptions{SoloFuncWeight: 1}
@@ -172,12 +172,12 @@ func TestCGUCodecRejectsInvalidInput(t *testing.T) {
 	v := f.AddValue(b, OpConstInt, i32, 1, "")
 	f.SetBlock(b, BlockRet, nil, nil)
 	c.Hash = c.ComputeHash()
-	f.Value(v).AuxInt = 2
+	f.SetValueAuxInt(v, 2)
 	if _, err := EncodeCGU(c); err == nil || !strings.Contains(err.Error(), "stale content hash") {
 		t.Fatalf("encoding with stale hash: %v", err)
 	}
 
-	f.Value(v).Op = numOps
+	f.values[v].op = numOps
 	if err := c.Verify(); err == nil || !strings.Contains(err.Error(), "unknown opcode") {
 		t.Fatalf("verifying unknown opcode: %v", err)
 	}

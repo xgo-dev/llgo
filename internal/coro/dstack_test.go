@@ -610,3 +610,91 @@ func TestCoroDStackExtendedWindowPushOff(t *testing.T) {
 			pushOffs, heapLeft, gotBaseWord)
 	}
 }
+
+func TestCoroDStackNotInHeapAliasPreserved(t *testing.T) {
+	// A dstack NotInHeap struct with an outgoing *int64 aliased via AliasNIH(*NIH)*NIH
+	// (HasPointers()==false, HasAnyPointer()==true) must stay live across Yield #1 and
+	// clear its bitmap only before Yield #2 after its last use.
+	p := goir.NewPackage("example.com/coronih", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	ptrI64 := p.AddPointerType(i64)
+	nihID := p.DeclareNamedType("example.com/coronih.MixedNIH")
+	p.MarkTypeNotInHeap(nihID)
+	p.CompleteStructType(nihID, []goir.FieldDesc{{Name: "P", TypeID: ptrI64}})
+	ptrNIH := p.AddPointerType(nihID)
+
+	p.NewFunc("example.com/coronih.Yield", p.AddFuncType(nil, nil, directive.CallConvGo, false))
+	symYield := p.AddSymbol("example.com/coronih.Yield")
+	p.NewFunc("example.com/coronih.AliasNIH", p.AddFuncType([]goir.TypeID{ptrNIH}, []goir.TypeID{ptrNIH}, directive.CallConvGo, false))
+	symAlias := p.AddSymbol("example.com/coronih.AliasNIH")
+
+	fnSig := p.AddFuncType([]goir.TypeID{ptrI64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	addFn := func(sym string, secondYield bool) {
+		fb := p.NewFuncBuilder(sym, fnSig)
+		b := fb.NewBlock()
+		s, m1 := b.AddMemOp(goir.OpHeapAlloc, fb.InitMem(), 0, 0, nihID, []goir.TypeID{ptrNIH})
+		s[0].Arg(0).SetFlags(goir.FlagCrossSuspend)
+		fp := b.AddOp(goir.OpFieldAddr, p.AddPointerType(ptrI64), 0, 0, 0, 0, s[0].ID())
+		_, m2 := b.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, fp.ID(), fb.Param(0))
+		al, m3 := b.AddCall(m2.ID(), symAlias, []goir.TypeID{ptrNIH}, s[0].ID())
+		_, m4 := b.AddCall(m3.ID(), symYield, nil)
+		af := b.AddOp(goir.OpFieldAddr, p.AddPointerType(ptrI64), 0, 0, 0, 0, al[0].ID())
+		ld, m5 := b.AddMemOp(goir.OpLoad, m4.ID(), 0, 0, 0, []goir.TypeID{ptrI64}, af.ID())
+		iv, m6 := b.AddMemOp(goir.OpLoad, m5.ID(), 0, 0, 0, []goir.TypeID{i64}, ld[0].ID())
+		if secondYield {
+			_, _ = b.AddCall(m6.ID(), symYield, nil)
+		}
+		b.Set(goir.Ret(iv[0].ID()))
+		_ = p.AddFunc(fb)
+	}
+	addFn("example.com/coronih.LiveAcrossYield", false)
+	addFn("example.com/coronih.DeadBeforeSecondYield", true)
+	p.Freeze()
+
+	var salt [32]byte
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{{
+		PkgPath: "example.com/coronih",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/coronih.Yield", LocalSuspend: true},
+			{Sym: "example.com/coronih.AliasNIH", Escape: goir.LocalEscape{NoEscapeParamMask: 1, RetAliasParamMask: 1}},
+			{Sym: "example.com/coronih.LiveAcrossYield", DirectCalls: []string{"example.com/coronih.AliasNIH", "example.com/coronih.Yield"}},
+			{Sym: "example.com/coronih.DeadBeforeSecondYield", DirectCalls: []string{"example.com/coronih.AliasNIH", "example.com/coronih.Yield"}},
+		},
+	}}, salt)
+
+	out, err := coro.Lower(p, facts, coro.Options{Mode: coro.ModeStackless})
+	if err != nil || out.Verify() != nil {
+		t.Fatalf("coro.Lower/Verify: err=%v verify=%v", err, out.Verify())
+	}
+	countZero := func(sym string) int {
+		n := 0
+		for _, fn := range []goir.Func{out.Func(sym), out.Func(sym + "$resume")} {
+			if !fn.Valid() {
+				continue
+			}
+			for bi := range fn.NumBlocks() {
+				b := fn.Block(ssa.BlockID(bi))
+				for vi := range b.NumValues() {
+					v := fn.Value(b.ValueID(vi))
+					if v.Op() != goir.OpStore || v.NumArgs() != 2 || v.Arg(1).Op() != goir.OpConstInt || v.Arg(1).AuxInt() != 0 || v.Arg(1).Type().Kind() != goir.TypeUint64 {
+						continue
+					}
+					dst := v.Arg(0)
+					if dst.Op() == goir.OpConvert && dst.NumArgs() == 1 {
+						dst = dst.Arg(0)
+					}
+					if dst.Op() == goir.OpPtrAdd && dst.NumArgs() == 2 && dst.Arg(1).Op() == goir.OpConstInt && dst.Arg(1).AuxInt() == gc.DStackFrameBitmapOffset {
+						n++
+					}
+				}
+			}
+		}
+		return n
+	}
+	if got := countZero("example.com/coronih.LiveAcrossYield"); got != 0 {
+		t.Fatalf("LiveAcrossYield prematurely cleared dstack bitmap (%d stores)", got)
+	}
+	if got := countZero("example.com/coronih.DeadBeforeSecondYield"); got == 0 {
+		t.Fatal("DeadBeforeSecondYield did not clear dstack bitmap before Yield #2")
+	}
+}

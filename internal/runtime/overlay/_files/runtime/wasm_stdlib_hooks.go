@@ -379,7 +379,10 @@ func wasmReflectliteChanlen(p unsafe.Pointer) int { return chanlen(p) }
 func wasmReflectliteMaplen(m unsafe.Pointer) int { return maplen(m) }
 
 //go:linkname wasmReflectliteUnsafeNew internal/reflectlite.unsafe_New
-func wasmReflectliteUnsafeNew(t *rtABIType) unsafe.Pointer { return wasmNewobject(t) }
+func wasmReflectliteUnsafeNew(t *rtABIType) unsafe.Pointer {
+	rtCheckReflectNotInHeap(t, "New")
+	return wasmNewobject(t)
+}
 
 //go:linkname wasmReflectliteTypedmemmove internal/reflectlite.typedmemmove
 func wasmReflectliteTypedmemmove(t *rtABIType, dst, src unsafe.Pointer) {
@@ -392,10 +395,16 @@ func wasmReflectliteIfaceE2I(t *rtABIType, src any, dst unsafe.Pointer) {
 }
 
 //go:linkname wasmReflectUnsafeNew reflect.unsafe_New
-func wasmReflectUnsafeNew(t *rtABIType) unsafe.Pointer { return wasmNewobject(t) }
+func wasmReflectUnsafeNew(t *rtABIType) unsafe.Pointer {
+	rtCheckReflectNotInHeap(t, "New")
+	return wasmNewobject(t)
+}
 
 //go:linkname wasmReflectUnsafeNewArray reflect.unsafe_NewArray
-func wasmReflectUnsafeNewArray(t *rtABIType, n int) unsafe.Pointer { return wasmNewarray(t, n) }
+func wasmReflectUnsafeNewArray(t *rtABIType, n int) unsafe.Pointer {
+	rtCheckReflectNotInHeap(t, "NewArray")
+	return wasmNewarray(t, n)
+}
 
 //go:linkname wasmReflectTypedmemmove reflect.typedmemmove
 func wasmReflectTypedmemmove(t *rtABIType, dst, src unsafe.Pointer) {
@@ -493,6 +502,7 @@ func wasmReflectTypedslicecopy(elemT *rtABIType, dst, src wasmSliceHdr) int {
 
 //go:linkname wasmReflectGrowslice reflect.growslice
 func wasmReflectGrowslice(elemT *rtABIType, old wasmSliceHdr, num int) wasmSliceHdr {
+	rtCheckReflectNotInHeap(elemT, "Growslice")
 	var newCap int
 	nd := growsliceImpl(old.Data, old.Len, old.Cap, num, elemT.size, &newCap, elemT.ptrBytes == 0)
 	return wasmSliceHdr{Data: nd, Len: old.Len, Cap: newCap}
@@ -504,7 +514,12 @@ func wasmReflectIfaceE2I(t *rtABIType, src any, dst unsafe.Pointer) {
 }
 
 //go:linkname wasmReflectMakechan reflect.makechan
-func wasmReflectMakechan(t unsafe.Pointer, size int) unsafe.Pointer { return makechan(t, size) }
+func wasmReflectMakechan(t unsafe.Pointer, size int) unsafe.Pointer {
+	if t != nil {
+		rtCheckReflectNotInHeap((*rtABIChanType)(t).elem, "MakeChan")
+	}
+	return makechan(t, size)
+}
 
 //go:linkname wasmReflectChancap reflect.chancap
 func wasmReflectChancap(ch unsafe.Pointer) int { return chancap(ch) }
@@ -537,6 +552,8 @@ func wasmReflectRselect(cases []rtSelectCase) (int, bool) {
 func wasmReflectMakemap(t unsafe.Pointer, cap int) unsafe.Pointer {
 	if t != nil {
 		mt := (*rtABIMapTypeHead)(t)
+		rtCheckReflectNotInHeap(mt.key, "MakeMap")
+		rtCheckReflectNotInHeap(mt.elem, "MakeMap")
 		if mt.key != nil && mt.key.equal == nil {
 			gopanic(plainError("runtime.reflect_makemap: unsupported map key type"))
 		}

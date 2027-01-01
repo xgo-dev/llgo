@@ -25,10 +25,16 @@ func x86NeedsTransform(cgu *lir.CGU, spec *target.Spec) bool {
 		}
 		fnFeats := x86FuncFeatures(fn, baseline)
 		fnRegBits := x86TargetRegBits(spec, fn.Spec.Platform.TargetFeatures)
+		var v lir.Value
 		for bi := range fn.NumBlocks() {
-			b := fn.Block(ssa.BlockID(bi))
-			for vi := range b.NumValues() {
-				v := fn.Value(b.ValueID(vi))
+			bid := ssa.BlockID(bi)
+			for vi := range fn.BlockNumValues(bid) {
+				vid := fn.BlockValueID(bid, vi)
+				op := fn.ValOp(vid)
+				if op != lir.OpCall && op != lir.OpCallIndirect && op != lir.OpLLVMIntrinsic {
+					continue
+				}
+				fn.FillValue(vid, &v)
 				if v.Op == lir.OpCall && x86QuerySymToBit[v.AuxSym] != 0 {
 					return true
 				}
@@ -37,7 +43,7 @@ func x86NeedsTransform(cgu *lir.CGU, spec *target.Spec) bool {
 						return true
 					}
 				}
-				if x86CallWideBits(cgu, fn, v) > fnRegBits {
+				if x86CallWideBits(cgu, fn, &v) > fnRegBits {
 					return true
 				}
 			}
@@ -106,27 +112,28 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 		if usedQueries != 0 {
 			guards = blockGuards(fn, dynamicQueries)
 		}
+		var v lir.Value
 		for bi := range fn.NumBlocks() {
 			var facts uint64
 			if guards != nil {
 				facts = guards[bi]
 			}
 			factsRegBits := x86MaskRegBits(facts)
-			b := fn.Block(ssa.BlockID(bi))
-			for vi := range b.NumValues() {
-				v := fn.Value(b.ValueID(vi))
-				req := x86OpRequirement(v)
+			bid := ssa.BlockID(bi)
+			for vi := range fn.BlockNumValues(bid) {
+				fn.FillValue(fn.BlockValueID(bid, vi), &v)
+				req := x86OpRequirement(&v)
 				if facts != 0 {
 					guardedISA |= req & facts
 					// Guarded 128-bit or wider vector work under AVX/AVX2/AVX-512
 					// benefits from VEX/EVEX encoding in the specialized clone.
-					if isVectorWork(v) {
+					if isVectorWork(&v) {
 						guardedISA |= facts & x86VecGuardFeatures
 					}
 				} else if v.Op == lir.OpLLVMIntrinsic {
 					unguardedIntrReq |= x86IntrinsicSymRequirement(v.AuxSym)
 				}
-				if callW := x86CallWideBits(cgu, fn, v); callW > max(fnRegBits, factsRegBits) {
+				if callW := x86CallWideBits(cgu, fn, &v); callW > max(fnRegBits, factsRegBits) {
 					if callW > unguardedCallWideBits {
 						unguardedCallWideBits = callW
 					}

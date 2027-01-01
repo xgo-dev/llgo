@@ -397,6 +397,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					matched := false
 					for _, candSym := range candidateMethodSyms(concT, slotKey) {
 						if recvT, crossPkg, ok := resolveMethodTarget(pkg, v, candSym, opts.ReadBody, tIdx); ok {
+							if concT.Kind() == goir.TypePointer && !isDirectIfaceReceiver(concT) && recvT.Kind() != goir.TypePointer {
+								continue
+							}
 							if plan.monoSites == nil {
 								plan.monoSites = make(map[uint32]monoRewrite)
 							}
@@ -420,10 +423,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if factorySym, ok := receiverFactorySym(v.Arg(0)); ok {
 					if targetSym, found := facts.FactoryMethodForPkg(pkgPath, factorySym, slotKey); found {
 						if recvT, crossPkg, ok := resolveMethodTarget(pkg, v, targetSym, opts.ReadBody, tIdx); ok {
-							// Decline unguarded devirtualization for direct-iface value receivers:
-							// boxed T and boxed *T both map to (T).M but carry incompatible
-							// interface data words (T directly vs *T needing nil-check + load).
-							if recvT.Kind() != goir.TypePointer && isDirectIfaceReceiver(recvT) {
+							// Decline unguarded devirtualization for direct-iface or NotInHeap
+							// value receivers: boxed T and boxed *T both map to (T).M but carry
+							// incompatible interface data words (T vs *T, or *T vs **T).
+							if recvT.Kind() != goir.TypePointer && (isDirectIfaceReceiver(recvT) || recvT.IsNotInHeap()) {
 								continue
 							}
 							if plan.monoSites == nil {
@@ -444,7 +447,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				sf := facts.IfaceSlotForPkg(pkgPath, slotKey)
 				if monoSym, ok := sf.MonomorphicTarget(); ok {
 					if recvT, crossPkg, ok := resolveMethodTarget(pkg, v, monoSym, opts.ReadBody, tIdx); ok {
-						if recvT.Kind() != goir.TypePointer && isDirectIfaceReceiver(recvT) {
+						if recvT.Kind() != goir.TypePointer && (isDirectIfaceReceiver(recvT) || recvT.IsNotInHeap()) {
 							continue
 						}
 						if plan.monoSites == nil {

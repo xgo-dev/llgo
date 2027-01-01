@@ -9,7 +9,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
-func (e *emitter) prepareCABICallValue(fs *funcState, bi int, b *lir.Block, v *lir.Value) error {
+func (e *emitter) prepareCABICallValue(fs *funcState, bi int, bid lir.BlockID, v *lir.Value) error {
 	plan, err := e.cabiPlanForCall(fs.fn, v)
 	if err != nil {
 		return err
@@ -22,8 +22,8 @@ func (e *emitter) prepareCABICallValue(fs *funcState, bi int, b *lir.Block, v *l
 	}
 	fs.cabiCallPlans[int(v.ID)] = plan
 
-	if v.Type().Kind() != lir.PhysVoid && plan.Ret.Kind == cabi.RetVoid {
-		fs.valExpr[int(v.ID)] = formatZeroVal(v.Type().Kind())
+	if e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid && plan.Ret.Kind == cabi.RetVoid {
+		fs.valKind[int(v.ID)] = (fs.valKind[int(v.ID)] &^ vkMask) | vkInlineZero | vfNoDefSlot
 	}
 
 	t := plan.Target
@@ -33,7 +33,7 @@ func (e *emitter) prepareCABICallValue(fs *funcState, bi int, b *lir.Block, v *l
 			size:  max(plan.Ret.Size, 1),
 			align: max(plan.Ret.Align, 1),
 		})
-	} else if plan.Ret.Kind == cabi.RetCoerce && v.Type().Kind() != lir.PhysVoid {
+	} else if plan.Ret.Kind == cabi.RetCoerce && e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid {
 		rp := plan.Ret
 		bufSz, bufAl := cabi.CoerceBufferLayout(t, rp.Size, rp.Align, rp.CoerceTypes, rp.CoerceOffsets)
 		fs.cabiAllocas = append(fs.cabiAllocas, cabiAlloca{
@@ -47,27 +47,27 @@ func (e *emitter) prepareCABICallValue(fs *funcState, bi int, b *lir.Block, v *l
 	if v.Op == lir.OpCallIndirect {
 		argBase = 1
 	}
-	numActual := max(v.NumArgs()-argBase, 0)
+	numActual := max(fs.fn.NumValueArgs(v.ID)-argBase, 0)
 	for i := 0; i < len(plan.Params) && i < numActual; i++ {
 		e.addCABICallArgAlloca(fs, int(v.ID), i, t, plan.Params[i])
 	}
 	for i := len(plan.Params); i < numActual; i++ {
-		argVal := v.Arg(argBase + i)
-		vpp, err := cabi.ClassifyVariadicArgWithRegistry(e.cabiReg, t, plan.CallConv, e.cgu, argVal.TypeID, lir.SignUnknown)
+		argTyID := fs.fn.ValTypeID(fs.fn.ValueArg(v.ID, argBase+i))
+		vpp, err := cabi.ClassifyVariadicArgWithRegistry(e.cabiReg, t, plan.CallConv, e.cgu, argTyID, lir.SignUnknown)
 		if err != nil {
 			return err
 		}
 		e.addCABICallArgAlloca(fs, int(v.ID), i, t, vpp)
 	}
 
-	if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 && b.Control(0) == v.ID {
-		if v.Type().Kind() != lir.PhysVoid && plan.Ret.NeedsPostCallUnmarshal() {
+	if fs.fn.BlockKind(bid) == lir.BlockInvoke && fs.fn.BlockNumControls(bid) > 0 && fs.fn.BlockControl(bid, 0) == v.ID {
+		if e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid && plan.Ret.NeedsPostCallUnmarshal() {
 			if fs.invokeSplitLabel == nil {
 				fs.invokeSplitLabel = make(map[int]string)
 				fs.invokeSplitNorm = make(map[int]int)
 			}
 			fs.invokeSplitLabel[bi] = fmt.Sprintf("%s.cabi.%d", blockLabel(bi), v.ID)
-			fs.invokeSplitNorm[bi] = int(b.Succ(0))
+			fs.invokeSplitNorm[bi] = int(fs.fn.BlockSucc(bid, 0))
 		}
 	}
 	return nil
@@ -89,7 +89,7 @@ func (e *emitter) addCABICallArgAlloca(fs *funcState, vid, idx int, t cabi.Targe
 }
 
 func (e *emitter) marshalCABIArg(fs *funcState, vid, argIdx int, t cabi.Target, pp cabi.ParamPlan, llvmAttrs string, argVal *lir.Value, callArgs *[]string, usesAlloca *bool) error {
-	valStr := fs.valExpr[int(argVal.ID)]
+	valStr := e.valExprString(fs, argVal.ID)
 	switch pp.Kind {
 	case cabi.PassIgnore:
 		return nil
@@ -278,13 +278,13 @@ func (e *emitter) emitCABIPostCallUnmarshal(fs *funcState, v *lir.Value, plan *c
 		slot := fmt.Sprintf("%%cabi.call.%d.sret", v.ID)
 		al := min(max(rp.Align, 1), vAlign)
 		e.out.WriteString("  ")
-		e.out.WriteString(fs.valExpr[int(v.ID)])
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = load ")
 		e.out.WriteString(vTyStr)
 		e.out.WriteString(", ptr ")
 		e.out.WriteString(slot)
 		e.out.WriteString(", align ")
-		e.out.WriteString(strconv.FormatInt(max(al, 1), 10))
+		e.out.WriteInt(max(al, 1))
 		e.out.WriteByte('\n')
 		return nil
 	}
@@ -334,13 +334,13 @@ func (e *emitter) emitCABIPostCallUnmarshal(fs *funcState, v *lir.Value, plan *c
 		}
 		al := min(bufAl, vAlign)
 		e.out.WriteString("  ")
-		e.out.WriteString(fs.valExpr[int(v.ID)])
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = load ")
 		e.out.WriteString(vTyStr)
 		e.out.WriteString(", ptr ")
 		e.out.WriteString(slot)
 		e.out.WriteString(", align ")
-		e.out.WriteString(strconv.FormatInt(max(al, 1), 10))
+		e.out.WriteInt(max(al, 1))
 		e.out.WriteByte('\n')
 	}
 	return nil
@@ -392,7 +392,7 @@ func (e *emitter) emitCABICall(fs *funcState, bi int, v *lir.Value, plan *cabi.P
 
 	calleeExpr := ""
 	if isIndirect {
-		calleeExpr = fs.valExpr[int(v.Arg(0).ID)]
+		calleeExpr = e.valExprString(fs, fs.fn.ValueArg(v.ID, 0))
 		if e.rt.progAddrSpace != 0 {
 			castTmp := fs.nextTmp("cabi.fnptr")
 			fmt.Fprintf(&e.out, "  %s = addrspacecast ptr %s to ptr addrspace(%d)\n", castTmp, calleeExpr, e.rt.progAddrSpace)
@@ -400,17 +400,19 @@ func (e *emitter) emitCABICall(fs *funcState, bi int, v *lir.Value, plan *cabi.P
 		}
 	}
 
-	needsUnmarshal := v.Type().Kind() != lir.PhysVoid && plan.Ret.NeedsPostCallUnmarshal()
+	needsUnmarshal := e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid && plan.Ret.NeedsPostCallUnmarshal()
 	rawRes := ""
 	e.out.WriteString("  ")
-	if v.Type().Kind() != lir.PhysVoid && plan.Ret.Kind != cabi.RetVoid && !plan.Ret.HiddenSRet {
+	if e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid && plan.Ret.Kind != cabi.RetVoid && !plan.Ret.HiddenSRet {
 		if plan.Ret.Kind == cabi.RetCoerce {
 			rawRes = fmt.Sprintf("%%cabi.call.%d.raw", v.ID)
 			e.out.WriteString(rawRes)
 		} else {
-			e.out.WriteString(fs.valExpr[int(v.ID)])
+			e.writeValDef(fs, v.ID)
 		}
 		e.out.WriteString(" = ")
+	} else if fs.unnamed && e.cgu.Type(v.TypeID).Kind() == lir.PhysVoid && plan.Ret.Kind != cabi.RetVoid && !plan.Ret.HiddenSRet {
+		fs.emittedSlot++
 	}
 	if isInvoke {
 		e.out.WriteString("invoke ")
@@ -467,23 +469,23 @@ func (e *emitter) emitCABICall(fs *funcState, bi int, v *lir.Value, plan *cabi.P
 			splitLabel := fs.invokeSplitLabel[bi]
 			e.out.WriteString("\n          to label %")
 			e.out.WriteString(splitLabel)
-			e.out.WriteString(" unwind label %")
-			e.out.WriteString(blockLabel(unwBlk))
+			e.out.WriteString(" unwind label ")
+			e.writeBlockRef(fs, unwBlk)
 			e.out.WriteByte('\n')
 			e.out.WriteString(splitLabel)
 			e.out.WriteString(":\n")
 			if err := e.emitCABIPostCallUnmarshal(fs, v, plan, rawRes); err != nil {
 				return err
 			}
-			e.out.WriteString("  br label %")
-			e.out.WriteString(blockLabel(normBlk))
+			e.out.WriteString("  br label ")
+			e.writeBlockRef(fs, normBlk)
 			e.out.WriteByte('\n')
 			return nil
 		}
-		e.out.WriteString("\n          to label %")
-		e.out.WriteString(blockLabel(normBlk))
-		e.out.WriteString(" unwind label %")
-		e.out.WriteString(blockLabel(unwBlk))
+		e.out.WriteString("\n          to label ")
+		e.writeBlockRef(fs, normBlk)
+		e.out.WriteString(" unwind label ")
+		e.writeBlockRef(fs, unwBlk)
 		e.out.WriteByte('\n')
 		return nil
 	}

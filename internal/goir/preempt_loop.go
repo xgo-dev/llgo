@@ -241,7 +241,7 @@ func FuncHasStackAllocPressure(fn Func, esc LocalEscape) bool {
 		sig := fn.Sig()
 		n := min(sig.NumParams(), 64)
 		for i := range n {
-			if noEscMask&(1<<uint(i)) != 0 && sig.Param(i).HasPointers() {
+			if noEscMask&(1<<uint(i)) != 0 && sig.Param(i).HasAnyPointer() {
 				return true
 			}
 		}
@@ -288,7 +288,7 @@ func funcHasPointerEnvField(fn Func, noEscMask uint64) bool {
 			st := envT.Elem()
 			n := min(st.NumFields(), 64)
 			for fi := range n {
-				if noEscMask&(1<<uint(fi)) != 0 && st.FieldType(fi).HasPointers() {
+				if noEscMask&(1<<uint(fi)) != 0 && st.FieldType(fi).HasAnyPointer() {
 					return true
 				}
 			}

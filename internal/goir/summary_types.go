@@ -82,6 +82,18 @@ func encodeCanonicalType(t Type, active map[TypeID]int) string {
 		return "chan(" + strconv.Itoa(int(t.ChanDir())) + ")" + encodeCanonicalType(t.Elem(), active)
 	case TypeStruct:
 		var sb strings.Builder
+		if t.IsNotInHeap() {
+			hasNIHField := false
+			for i := range t.NumFields() {
+				if t.FieldType(i).IsNotInHeap() {
+					hasNIHField = true
+					break
+				}
+			}
+			if !hasNIHField {
+				sb.WriteString("nih")
+			}
+		}
 		if t.HasHostLayout() {
 			sb.WriteString("hoststruct{")
 		} else {
@@ -311,6 +323,7 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 		if (t.Kind() == TypeInterface && t.NumMethods() > 0) ||
 			t.Kind() == TypeVector ||
 			t.HasHostLayout() ||
+			t.IsNotInHeap() ||
 			(t.Kind() == TypeFunc && t.IsNativeFunc()) {
 			leafSet[pk] = struct{}{}
 		}

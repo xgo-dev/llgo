@@ -223,6 +223,7 @@ type funcLowerer struct {
 	lsig        loweredSig
 	meta        *funcLowerMeta
 	forceGoBody bool // true when lowering <sym>$go body of a native-exported func
+	firstErr    error
 
 	// Block & value mapping
 	entryBlk      []ssa.BlockID
@@ -478,7 +479,7 @@ func (fl *funcLowerer) run() error {
 		for vi := range gb.NumValues() {
 			v := gb.Value(vi)
 			beforeVals := fl.lirFn.NumValues()
-			if err := fl.lowerValue(v); err != nil {
+			if err := fl.lowerValueChecked(v); err != nil {
 				return err
 			}
 			if fl.inColdBlock {
@@ -595,10 +596,9 @@ func (fl *funcLowerer) markSafepoint(callID ssa.ValueID, keepAlives []ssa.ValueI
 	// slicebytetostring, stringtoslicebyte, convT, mapassign, newproc). Keep
 	// every GC-traceable argument rooted in the caller's shadow stack across
 	// runtime.* safepoint calls so dead-after-call inputs cannot be swept.
-	lv := fl.lirFn.Value(callID)
-	if lv.Op == lir.OpCall && strings.HasPrefix(lv.AuxSym, "runtime.") {
-		for ai := range lv.NumArgs() {
-			arg := lv.ArgID(ai)
+	if fl.lirFn.ValOp(callID) == lir.OpCall && strings.HasPrefix(fl.lirFn.ValAuxSym(callID), "runtime.") {
+		for ai := range fl.lirFn.NumValueArgs(callID) {
+			arg := fl.lirFn.ValueArg(callID, ai)
 			var ka ssa.ValueID
 			if fl.meta.rootInput.GCRoots[arg] {
 				ka = arg
@@ -619,12 +619,12 @@ func (fl *funcLowerer) ensureLocalSafepointsMarked(fromVal int) {
 		if fl.meta.rootInput.Safepoints[id] || fl.meta.noSafepointCalls[id] {
 			continue
 		}
-		lv := fl.lirFn.Value(id)
-		if lv.Op != lir.OpCall && lv.Op != lir.OpCallIndirect {
+		op := fl.lirFn.ValOp(id)
+		if op != lir.OpCall && op != lir.OpCallIndirect {
 			continue
 		}
-		if lv.Op == lir.OpCall {
-			switch lv.AuxSym {
+		if op == lir.OpCall {
+			switch fl.lirFn.ValAuxSym(id) {
 			case "runtime.tlsPtr", "runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange",
 				"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
 				"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
@@ -641,7 +641,7 @@ func (fl *funcLowerer) emitTLSLoad(blk ssa.BlockID) ssa.ValueID {
 		return id
 	}
 	id := fl.lirFn.AddValue(blk, lir.OpCall, fl.tl.ptrT, 0, "runtime.tlsPtr")
-	fl.lirFn.Value(id).AddFlags(lir.FlagNoUnwind)
+	fl.lirFn.AddValueFlags(id, lir.FlagNoUnwind)
 	fl.noWBSet[id] = true
 	fl.blockTLS[blk] = id
 	fl.meta.tlsCalls = append(fl.meta.tlsCalls, id)

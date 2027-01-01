@@ -49,7 +49,7 @@ func TestDStackLayoutMatchesRuntimeGo(t *testing.T) {
 	}
 	var typeDecls []ast.Decl
 	// Stub opaque pointer targets referenced by g and rtGAlloc fields.
-	for _, stub := range []string{"rtTimer", "coro", "rtChan", "selectWaitState"} {
+	for _, stub := range []string{"rtNotInHeap", "rtTimer", "coro", "rtChan", "selectWaitState"} {
 		typeDecls = append(typeDecls, &ast.GenDecl{
 			Tok: token.TYPE,
 			Specs: []ast.Spec{&ast.TypeSpec{

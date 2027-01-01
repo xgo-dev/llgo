@@ -10,6 +10,61 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 )
 
+// MarkTypeNotInHeap marks a mutable type entry as not-in-heap (internal/runtime/sys.NotInHeap
+// / runtime/cgo.Incomplete). Must be called before AddPointerType/AddSliceType referencing id
+// so incoming *T pointers immediately observe elem.IsNotInHeap() == true and set HasPointers() == false.
+func (p *Package) MarkTypeNotInHeap(id TypeID) {
+	p.requireMutable()
+	if !p.validTypeID(id) {
+		panic("goir: MarkTypeNotInHeap TypeID out of range")
+	}
+	p.types[id].notInHeap = true
+}
+
+// HasAnyPointer reports whether values of type t can carry any Go memory
+// address, including pointers or slices targeting NotInHeap types. Unlike
+// HasPointers() (which reports GC-scannable heap pointers for write barriers,
+// shadow stacks, $gcRoots, and RTTI PtrBytes), HasAnyPointer() is used by
+// escape, alias, coroutine dstack, and mutation analyses so stack-allocated
+// NotInHeap addresses are never misclassified as pointer-free scalars.
+func (t Type) HasAnyPointer() bool {
+	return t.Valid() && t.rec().hasAnyPtr
+}
+
+// CompletePointerType completes a forward-declared named pointer type.
+func (p *Package) CompletePointerType(id TypeID, elem TypeID) {
+	name, _ := p.requireIncompleteNamed(id)
+	p.validateDataTypeID(elem, true, "CompletePointerType")
+	ws, _ := p.layoutWidths()
+	p.types[id] = typeRecord{
+		id:        id,
+		kind:      TypePointer,
+		name:      name,
+		size:      ws,
+		align:     p.ptrAlign(),
+		hasPtrs:   !p.types[elem].notInHeap,
+		hasAnyPtr: true,
+		elemID:    elem,
+	}
+}
+
+// CompleteSliceType completes a forward-declared named slice type.
+func (p *Package) CompleteSliceType(id TypeID, elem TypeID) {
+	name, _ := p.requireIncompleteNamed(id)
+	p.validateDataTypeID(elem, true, "CompleteSliceType")
+	ws, _ := p.layoutWidths()
+	p.types[id] = typeRecord{
+		id:        id,
+		kind:      TypeSlice,
+		name:      name,
+		size:      3 * ws,
+		align:     p.ptrAlign(),
+		hasPtrs:   !p.types[elem].notInHeap,
+		hasAnyPtr: true,
+		elemID:    elem,
+	}
+}
+
 // AddPointerType appends *elem to p.
 func (p *Package) AddPointerType(elem TypeID) TypeID {
 	p.requireMutable()
@@ -17,12 +72,13 @@ func (p *Package) AddPointerType(elem TypeID) TypeID {
 	ws, _ := p.layoutWidths()
 	id := TypeID(len(p.types))
 	p.types = append(p.types, typeRecord{
-		id:      id,
-		kind:    TypePointer,
-		size:    ws,
-		align:   p.ptrAlign(),
-		hasPtrs: true,
-		elemID:  elem,
+		id:        id,
+		kind:      TypePointer,
+		size:      ws,
+		align:     p.ptrAlign(),
+		hasPtrs:   !p.types[elem].notInHeap,
+		hasAnyPtr: true,
+		elemID:    elem,
 	})
 	return id
 }
@@ -34,12 +90,13 @@ func (p *Package) AddSliceType(elem TypeID) TypeID {
 	ws, _ := p.layoutWidths()
 	id := TypeID(len(p.types))
 	p.types = append(p.types, typeRecord{
-		id:      id,
-		kind:    TypeSlice,
-		size:    3 * ws,
-		align:   p.ptrAlign(),
-		hasPtrs: true,
-		elemID:  elem,
+		id:        id,
+		kind:      TypeSlice,
+		size:      3 * ws,
+		align:     p.ptrAlign(),
+		hasPtrs:   !p.types[elem].notInHeap,
+		hasAnyPtr: true,
+		elemID:    elem,
 	})
 	return id
 }
@@ -52,13 +109,14 @@ func (p *Package) AddMapType(key, elem TypeID) TypeID {
 	ws, _ := p.layoutWidths()
 	id := TypeID(len(p.types))
 	p.types = append(p.types, typeRecord{
-		id:      id,
-		kind:    TypeMap,
-		size:    ws,
-		align:   p.ptrAlign(),
-		hasPtrs: true,
-		keyID:   key,
-		elemID:  elem,
+		id:        id,
+		kind:      TypeMap,
+		size:      ws,
+		align:     p.ptrAlign(),
+		hasPtrs:   true,
+		hasAnyPtr: true,
+		keyID:     key,
+		elemID:    elem,
 	})
 	return id
 }
@@ -73,13 +131,14 @@ func (p *Package) AddChanType(elem TypeID, dir uint8) TypeID {
 	ws, _ := p.layoutWidths()
 	id := TypeID(len(p.types))
 	p.types = append(p.types, typeRecord{
-		id:      id,
-		kind:    TypeChan,
-		size:    ws,
-		align:   p.ptrAlign(),
-		hasPtrs: true,
-		elemID:  elem,
-		chanDir: dir,
+		id:        id,
+		kind:      TypeChan,
+		size:      ws,
+		align:     p.ptrAlign(),
+		hasPtrs:   true,
+		hasAnyPtr: true,
+		elemID:    elem,
+		chanDir:   dir,
 	})
 	return id
 }
@@ -130,7 +189,7 @@ func isSyncAtomicAlign64(name, pkgPath string, numFields int) bool {
 	return name == "align64" && (pkgPath == "sync/atomic" || pkgPath == "internal/runtime/atomic")
 }
 
-func (p *Package) buildStructRecord(id TypeID, name string, minAlign int64, fields []FieldDesc) typeRecord {
+func (p *Package) buildStructRecord(id TypeID, name string, minAlign int64, fields []FieldDesc, initNotInHeap bool) typeRecord {
 	if minAlign < 1 || minAlign&(minAlign-1) != 0 {
 		panic("goir: struct minAlign must be a positive power of two")
 	}
@@ -141,6 +200,8 @@ func (p *Package) buildStructRecord(id TypeID, name string, minAlign int64, fiel
 		maxAlign = max(maxAlign, 8)
 	}
 	hasPtrs := false
+	hasAnyPtr := false
+	notInHeap := initNotInHeap
 	for i := range cloned {
 		f := &cloned[i]
 		p.validateDataTypeID(f.TypeID, false, "AddStructType field")
@@ -165,16 +226,24 @@ func (p *Package) buildStructRecord(id TypeID, name string, minAlign int64, fiel
 		if ft.hasPtrs {
 			hasPtrs = true
 		}
+		if ft.hasAnyPtr {
+			hasAnyPtr = true
+		}
+		if ft.notInHeap {
+			notInHeap = true
+		}
 	}
 	size := alignUpChecked(offset, maxAlign)
 	return typeRecord{
-		id:      id,
-		kind:    TypeStruct,
-		name:    name,
-		size:    size,
-		align:   maxAlign,
-		hasPtrs: hasPtrs,
-		fields:  cloned,
+		id:        id,
+		kind:      TypeStruct,
+		name:      name,
+		size:      size,
+		align:     maxAlign,
+		hasPtrs:   hasPtrs,
+		hasAnyPtr: hasAnyPtr,
+		notInHeap: notInHeap,
+		fields:    cloned,
 	}
 }
 
@@ -217,7 +286,7 @@ func (p *Package) hostFieldSize(ft *typeRecord) int64 {
 	return ft.size
 }
 
-func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int64, fields []FieldDesc) typeRecord {
+func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int64, fields []FieldDesc, initNotInHeap bool) typeRecord {
 	if size < 0 {
 		panic("goir: AddHostStructType size must be non-negative")
 	}
@@ -230,6 +299,8 @@ func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int6
 	cloned := slices.Clone(fields)
 	var prevEnd int64
 	hasPtrs := false
+	hasAnyPtr := false
+	notInHeap := initNotInHeap
 	for i := range cloned {
 		f := &cloned[i]
 		p.validateDataTypeID(f.TypeID, false, "AddHostStructType field")
@@ -251,6 +322,12 @@ func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int6
 		if ft.hasPtrs {
 			hasPtrs = true
 		}
+		if ft.hasAnyPtr {
+			hasAnyPtr = true
+		}
+		if ft.notInHeap {
+			notInHeap = true
+		}
 	}
 	return typeRecord{
 		id:         id,
@@ -260,6 +337,8 @@ func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int6
 		align:      align,
 		hostLayout: true,
 		hasPtrs:    hasPtrs,
+		hasAnyPtr:  hasAnyPtr,
+		notInHeap:  notInHeap,
 		fields:     cloned,
 	}
 }
@@ -273,7 +352,7 @@ func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int6
 func (p *Package) AddStructType(name string, fields []FieldDesc) TypeID {
 	p.requireMutable()
 	id := TypeID(len(p.types))
-	p.types = append(p.types, p.buildStructRecord(id, name, 1, fields))
+	p.types = append(p.types, p.buildStructRecord(id, name, 1, fields, false))
 	return id
 }
 
@@ -283,7 +362,7 @@ func (p *Package) AddStructType(name string, fields []FieldDesc) TypeID {
 func (p *Package) AddAlignedStructType(name string, minAlign int64, fields []FieldDesc) TypeID {
 	p.requireMutable()
 	id := TypeID(len(p.types))
-	p.types = append(p.types, p.buildStructRecord(id, name, minAlign, fields))
+	p.types = append(p.types, p.buildStructRecord(id, name, minAlign, fields, false))
 	return id
 }
 
@@ -292,7 +371,7 @@ func (p *Package) AddAlignedStructType(name string, minAlign int64, fields []Fie
 func (p *Package) AddHostStructType(name string, size, align int64, fields []FieldDesc) TypeID {
 	p.requireMutable()
 	id := TypeID(len(p.types))
-	p.types = append(p.types, p.buildHostStructRecord(id, name, size, align, fields))
+	p.types = append(p.types, p.buildHostStructRecord(id, name, size, align, fields, false))
 	return id
 }
 
@@ -321,13 +400,14 @@ func (p *Package) buildInterfaceRecord(id TypeID, name string, methods []MethodD
 		}
 	}
 	return typeRecord{
-		id:      id,
-		kind:    TypeInterface,
-		name:    name,
-		size:    2 * ws,
-		align:   p.ptrAlign(),
-		hasPtrs: true,
-		methods: cloned,
+		id:        id,
+		kind:      TypeInterface,
+		name:      name,
+		size:      2 * ws,
+		align:     p.ptrAlign(),
+		hasPtrs:   true,
+		hasAnyPtr: true,
+		methods:   cloned,
 	}
 }
 
@@ -370,16 +450,17 @@ func (p *Package) buildFuncRecord(id TypeID, name string, params, results []Type
 		size, align, hasPtrs = as, min(as, ma), false
 	}
 	return typeRecord{
-		id:       id,
-		kind:     TypeFunc,
-		name:     name,
-		size:     size,
-		align:    align,
-		callConv: cc,
-		variadic: variadic,
-		hasPtrs:  hasPtrs,
-		params:   slices.Clone(params),
-		results:  slices.Clone(results),
+		id:        id,
+		kind:      TypeFunc,
+		name:      name,
+		size:      size,
+		align:     align,
+		callConv:  cc,
+		variadic:  variadic,
+		hasPtrs:   hasPtrs,
+		hasAnyPtr: hasPtrs,
+		params:    slices.Clone(params),
+		results:   slices.Clone(results),
 	}
 }
 
