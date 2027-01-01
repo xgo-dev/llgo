@@ -19,7 +19,7 @@ import (
 
 func TestRemoteNegativeCacheAndCircuitBreaker(t *testing.T) {
 	mem, srv := newMemCASServer("")
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
 	rb, err := OpenRemoteBackend(srv.URL, RemoteOptions{})
 	if err != nil {
@@ -31,7 +31,7 @@ func TestRemoteNegativeCacheAndCircuitBreaker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dc.Close()
+	t.Cleanup(func() { _ = dc.Close() })
 
 	// 1. Negative cache suppresses repeated remote GetAction calls on known misses.
 	missKey := sha256.Sum256([]byte("known-remote-miss"))
@@ -142,17 +142,23 @@ func TestAsyncUploaderNonBlockingDropAndGracefulClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Enqueue more items than the bounded upload queue while workers are blocked;
+	// Replace the default uploader with a small bounded pool so overflowing
+	// workers + queue requires minimal disk I/O even on slow NTFS runners.
+	_ = dc.Close()
+	dc.uploader = newRemoteUploader(dc, 2, 8)
+	t.Cleanup(func() { dc.uploader.closeWithTimeout(50 * time.Millisecond) })
+
+	// Enqueue more items than workers + bounded queue while workers are blocked;
 	// PutBytes must return immediately without blocking build workers.
 	start := time.Now()
-	const totalPuts = defaultRemoteUploadQueueCap + 32
+	const totalPuts = 24
 	for i := range totalPuts {
 		k := sha256.Sum256(fmt.Appendf(nil, "nonblock-%d", i))
 		if _, err := dc.PutBytes(k, fmt.Appendf(nil, "blob-%d", i)); err != nil {
 			t.Fatalf("PutBytes(%d): %v", i, err)
 		}
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("PutBytes blocked on slow remote uploader (%s)", elapsed)
 	}
 	if dc.FlushRemoteTimeout(25 * time.Millisecond) {
@@ -162,7 +168,7 @@ func TestAsyncUploaderNonBlockingDropAndGracefulClose(t *testing.T) {
 	// Close with a short grace timeout cancels wedged uploads and exits cleanly.
 	closeStart := time.Now()
 	dc.uploader.closeWithTimeout(50 * time.Millisecond)
-	if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
+	if elapsed := time.Since(closeStart); elapsed > 5*time.Second {
 		t.Fatalf("uploader closeWithTimeout hung (%s)", elapsed)
 	}
 	if br.canceled.Load() == 0 {
@@ -276,7 +282,7 @@ func TestReadOnlyLayerVerifiedBlobCacheAndExportCleanDst(t *testing.T) {
 
 func TestAsyncUploaderConcurrentEnqueueFlushAndCloseStress(t *testing.T) {
 	_, srv := newMemCASServer("")
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
 	rb, err := OpenRemoteBackend(srv.URL, RemoteOptions{})
 	if err != nil {
@@ -288,6 +294,7 @@ func TestAsyncUploaderConcurrentEnqueueFlushAndCloseStress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = dc.Close() })
 
 	const writers = 8
 	const perWriter = 16

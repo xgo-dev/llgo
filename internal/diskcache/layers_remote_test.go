@@ -355,7 +355,7 @@ func (s *memCASServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 	mem, srv := newMemCASServer("secret-token")
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
 	remoteA, err := OpenRemoteBackend(srv.URL, RemoteOptions{Token: "secret-token"})
 	if err != nil {
@@ -373,7 +373,7 @@ func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dcA.Close()
+	t.Cleanup(func() { _ = dcA.Close() })
 	k1 := sha256.Sum256([]byte("remote-action-1"))
 	k2 := sha256.Sum256([]byte("remote-action-2"))
 	remotePayload := []byte("remote-compiled-cgu-bytes-v1")
@@ -398,6 +398,7 @@ func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = dcB.Close() })
 	refB, hit, err := dcB.Get(k1)
 	if err != nil || !hit || refB.Digest != refA.Digest || refB.Size != refA.Size {
 		t.Fatalf("dcB.Get(k1) = (%+v, %v, %v), want remote hit", refB, hit, err)
@@ -444,7 +445,7 @@ func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dcC.Close()
+	t.Cleanup(func() { _ = dcC.Close() })
 	if _, hit, err := dcC.Get(k1); err != nil || hit {
 		t.Fatalf("tampered remote Get(k1) = (%v, %v), want clean miss", hit, err)
 	}
@@ -465,7 +466,7 @@ func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dcD.Close()
+	t.Cleanup(func() { _ = dcD.Close() })
 	if _, hit, err := dcD.Get(k1); err != nil || hit {
 		t.Fatalf("HTTP 500 Get = (%v, %v), want fail-open miss", hit, err)
 	}
@@ -495,7 +496,7 @@ func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dcDead.Close()
+	t.Cleanup(func() { _ = dcDead.Close() })
 	if _, hit, err := dcDead.Get(k1); err != nil || hit {
 		t.Fatalf("unreachable remote Get = (%v, %v), want fail-open miss", hit, err)
 	}
@@ -528,7 +529,7 @@ func TestFileRemoteCASAndEnvResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dcA.Close()
+	t.Cleanup(func() { _ = dcA.Close() })
 	k := sha256.Sum256([]byte("file-cas-action"))
 	want := []byte("shared-file-cas-blob-payload")
 	if _, err := dcA.PutBytes(k, want); err != nil {
@@ -547,6 +548,7 @@ func TestFileRemoteCASAndEnvResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = dcB.Close() })
 	got, hit, err := dcB.GetBytes(k)
 	if err != nil || !hit || !bytes.Equal(got, want) {
 		t.Fatalf("dcB.GetBytes = (%q, %v, %v), want %q", got, hit, err, want)
