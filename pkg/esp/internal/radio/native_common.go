@@ -69,6 +69,9 @@ func cScanStart(blocking int32) int32
 //go:linkname cScanFetch C.espradio_c3_scan_fetch
 func cScanFetch(out unsafe.Pointer, maxOut int32, outCount *int32) int32
 
+//go:linkname cScanStop C.espradio_c3_scan_stop
+func cScanStop() int32
+
 //go:linkname cFlushStdout C.espradio_c3_flush_stdout
 func cFlushStdout()
 

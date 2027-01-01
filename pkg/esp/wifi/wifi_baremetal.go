@@ -46,6 +46,9 @@ func scanStart(blocking int32) int32
 //go:linkname scanFetch C.llgo_wifi_scan_fetch
 func scanFetch(out *ApInfo, max int32, count *int32) int32
 
+//go:linkname scanStop C.llgo_wifi_scan_stop
+func scanStop() int32
+
 //go:linkname setPowerSave C.llgo_wifi_set_ps
 func setPowerSave(ps int32) int32
 

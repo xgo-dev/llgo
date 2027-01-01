@@ -487,6 +487,7 @@ func Scan(opts ScanOptions) ([]ScanResult, error) {
 	for {
 		ev, err := sub.Next(timeoutMs)
 		if err != nil {
+			_ = scanStop()
 			return nil, esperr.Wrap("wifi: scan", ErrTimeout)
 		}
 		if ev.Kind == EvOverflow {
@@ -495,6 +496,7 @@ func Scan(opts ScanOptions) ([]ScanResult, error) {
 		if ev.Kind == EvScanDone {
 			break
 		}
+		_ = scanStop()
 		return nil, esperr.Wrap("wifi: scan", ErrTimeout)
 	}
 	return ScanFetch(max)

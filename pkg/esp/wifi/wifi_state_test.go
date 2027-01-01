@@ -50,8 +50,8 @@ func TestHostBindingDefaults(t *testing.T) {
 	if getAPConfig(&b[0], 32, &i1, &i2, &i3, &i4, &i5) != errUnsupported {
 		t.Error("getAPConfig default wrong")
 	}
-	if scanStart(1) != errUnsupported {
-		t.Error("scanStart default wrong")
+	if scanStart(1) != errUnsupported || scanStop() != errUnsupported {
+		t.Error("scanStart/scanStop default wrong")
 	}
 	var ap ApInfo
 	if scanFetch(&ap, 1, &i1) != errUnsupported {
@@ -255,9 +255,14 @@ func TestScanStateMachine(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		override(t, &vTaskDelay, func(uint32) {})
 		override(t, &scanStart, func(b int32) int32 { return 0 })
+		stopped := 0
+		override(t, &scanStop, func() int32 { stopped++; return 0 })
 		_, err := Scan(ScanOptions{TimeoutMs: 100})
 		if !errors.Is(err, ErrTimeout) || codeOf(err) != 0x107 {
 			t.Fatalf("Scan timeout = %v", err)
+		}
+		if stopped != 1 {
+			t.Fatalf("Scan timeout called scanStop %d times, want 1", stopped)
 		}
 	})
 	t.Run("unexpected event kind", func(t *testing.T) {
@@ -269,9 +274,14 @@ func TestScanStateMachine(t *testing.T) {
 			}
 			return 0
 		})
+		stopped := 0
+		override(t, &scanStop, func() int32 { stopped++; return 0 })
 		_, err := Scan(ScanOptions{TimeoutMs: 100})
 		if !errors.Is(err, ErrTimeout) {
 			t.Fatalf("Scan unexpected = %v, want ErrTimeout", err)
+		}
+		if stopped != 1 {
+			t.Fatalf("Scan unexpected called scanStop %d times, want 1", stopped)
 		}
 	})
 	t.Run("fetch error", func(t *testing.T) {

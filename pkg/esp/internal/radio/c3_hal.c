@@ -233,6 +233,10 @@ int espradio_c3_scan_start(int blocking) {
     return (int)esp_wifi_scan_start(&cfg, blocking != 0);
 }
 
+int espradio_c3_scan_stop(void) {
+    return (int)esp_wifi_scan_stop();
+}
+
 int espradio_c3_scan_fetch(espradio_ap_summary_t *out, int max_out, int *out_count) {
     uint16_t num = 0;
     esp_err_t rc = esp_wifi_scan_get_ap_num(&num);

@@ -49,6 +49,7 @@ func ScratchMark() uint32 { return 0 }
 // SramProbe is a no-op on the stub build (no SRAM scratch pool).
 func SramProbe(size, rounds uint32) uint32 { return 0 }
 
+var scanStop = func() int32 { return errUnsupported }
 var scanFetch = func(out *ApInfo, max int32, count *int32) int32 {
 	_, _, _ = out, max, count
 	return errUnsupported

@@ -350,6 +350,11 @@ func llgo_wifi_scan(blocking int32) int32 {
 	return cScanStart(blocking)
 }
 
+//export llgo_wifi_scan_stop
+func llgo_wifi_scan_stop() int32 {
+    return cScanStop()
+}
+
 //export llgo_wifi_scan_fetch
 func llgo_wifi_scan_fetch(out unsafe.Pointer, max int32, count *int32) int32 {
 	if wificonfig.ScanFetchEmpty(max, out == nil) {

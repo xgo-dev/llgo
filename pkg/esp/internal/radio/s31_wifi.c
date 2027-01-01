@@ -1553,6 +1553,10 @@ int32_t llgo_wifi_last_scan_num(void) {
     return (int32_t)s_fill_apnum;
 }
 
+int32_t espradio_c3_scan_stop(void) {
+    return (int32_t)esp_wifi_scan_stop();
+}
+
 int32_t espradio_c3_scan_fetch(void *out, int32_t max_out, int32_t *out_count) {
     if (out_count) *out_count = 0;
     uint16_t num = 0;
