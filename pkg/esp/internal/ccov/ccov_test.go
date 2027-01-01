@@ -91,8 +91,7 @@ var cHarnesses = []cHarness{
 		flags: []string{"-DHAVE_CYCLE"},
 	},
 	{
-		// The emulator console hook is plain C: argument guards plus the
-		// forward to newlib's _write (the harness supplies _write).
+		// Host console forwarding plus scripted SYSTIMER MMIO snapshots.
 		name:    "esp32c3_emu_test",
 		min:     90,
 		targets: []string{"targets/device/esp/esp32c3-emu.c"},
@@ -265,6 +264,41 @@ type covResult struct {
 	percent float64
 }
 
+// writeC3EmuHostInclude redirects only the SYSTIMER addresses and its status
+// read. Keep all production statements and their original line locations for
+// llvm-cov; fail if the MMIO expressions drift instead of testing stale code.
+func writeC3EmuHostInclude(t *testing.T, dir, target string) {
+	t.Helper()
+	path, err := filepath.Abs(filepath.Join("..", "..", "..", "..", target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(data)
+	for _, operand := range [][2]string{
+		{"(volatile uint32_t *)0x60023000u", "&regs[0]"},
+		{"(volatile uint32_t *)0x60023004u", "&regs[1]"},
+		{"(volatile uint32_t *)0x60023040u", "&regs[0x40 / 4]"},
+		{"(volatile uint32_t *)0x60023044u", "&regs[0x44 / 4]"},
+		{"if (*op &", "if (timer_poll(op) &"},
+	} {
+		if strings.Count(source, operand[0]) != 1 {
+			t.Fatalf("C3 emulator MMIO operand not unique: %q", operand[0])
+		}
+		source = strings.Replace(source, operand[0], operand[1], 1)
+	}
+	include := filepath.Join(dir, target)
+	if err := os.MkdirAll(filepath.Dir(include), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(include, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // runCovHarness compiles src/<name>.c with coverage instrumentation, runs it,
 // and returns line coverage keyed by the repo-relative target path.
 func runCovHarness(t *testing.T, tc toolchain, h cHarness) map[string]covResult {
@@ -276,6 +310,10 @@ func runCovHarness(t *testing.T, tc toolchain, h cHarness) map[string]covResult 
 		"-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
 		"-Wno-unused-parameter", "-Wno-deprecated-declarations"}
 	args = append(args, h.flags...)
+	if h.name == "esp32c3_emu_test" {
+		writeC3EmuHostInclude(t, dir, h.targets[0])
+		args = append(args, "-I", dir)
+	}
 	args = append(args, src, "-o", bin)
 	if out, err := exec.Command(tc.clang, args...).CombinedOutput(); err != nil {
 		t.Fatalf("compile %s: %v\n%s", src, err, out)
