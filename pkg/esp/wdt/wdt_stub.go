@@ -2,7 +2,10 @@
 
 package wdt
 
-func hwEnable(timeoutMs uint32) int32 {
+// hwEnable is a package-level variable so host tests can substitute a
+// scripted backend and exercise Enable's success path, the same pattern the
+// pcnt and ledc stubs use.
+var hwEnable = func(timeoutMs uint32) int32 {
 	_ = timeoutMs
 	return errUnsupported
 }

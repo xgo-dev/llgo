@@ -17,9 +17,16 @@ const (
 	wdtClkEnBit            uint32  = 1 << 11
 )
 
-func hwInitClock() {
-	v := mmio.Read32(hpClkrstTimerGrp0Ctrl0)
-	v &^= wdtSrcSelMask // select 40 MHz XTAL (src=0)
+// encodeTimerGrpCtrl applies the TIMERGRP0_CTRL0 WDT clock selection to a
+// control word: clear the WDT source select (0 = 40 MHz XTAL) and set the WDT
+// clock enable. It is the read-modify-write body, kept separate so the bit
+// arithmetic can be pinned on a host build.
+func encodeTimerGrpCtrl(v uint32) uint32 {
+	v &^= wdtSrcSelMask
 	v |= wdtClkEnBit
-	mmio.Write32(hpClkrstTimerGrp0Ctrl0, v)
+	return v
+}
+
+func hwInitClock() {
+	mmio.Write32(hpClkrstTimerGrp0Ctrl0, encodeTimerGrpCtrl(mmio.Read32(hpClkrstTimerGrp0Ctrl0)))
 }
