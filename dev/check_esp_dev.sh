@@ -395,6 +395,16 @@ if [[ "$quick" != 1 ]]; then
 			tail -n 20 "$log" | sed 's/^/  /'
 			fail=1
 		fi
+		for target in esp32c3-flash-basic esp32s31-f-flash; do
+			log="$tmp/build-espnow-probe-$target.log"
+			if (cd "$root/_demo/espnow-probe" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -o "$tmp/espnow-probe-$target.elf" .) >"$log" 2>&1; then
+				echo "PASS build espnow-probe ($target)"
+			else
+				echo "FAIL build espnow-probe ($target)"
+				tail -n 20 "$log" | sed 's/^/  /'
+				fail=1
+			fi
+		done
 		log="$tmp/build-esp-voice-net-s31.log"
 		vn_tags=()
 		if [[ -f "$root/_demo/esp-voice-net-s31/creds_local.go" ]]; then

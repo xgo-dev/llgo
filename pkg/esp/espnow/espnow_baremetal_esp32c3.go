@@ -13,3 +13,5 @@ import (
 //
 //go:linkname vTaskDelay C.vTaskDelay
 func vTaskDelay(ticks uint32)
+
+func ensureRadioPoller() {}

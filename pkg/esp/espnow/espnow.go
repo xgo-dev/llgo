@@ -10,16 +10,18 @@
 // The package follows the dev bare-metal layout (no LLGoFiles):
 //
 //	espnow.go                      public API, no build tag
-//	espnow_baremetal.go            C3 linkname bindings and runtime.Gosched
+//	espnow_baremetal.go            C3/S31 linkname bindings and runtime.Gosched
 //	espnow_baremetal_esp32c3.go    C3 radio import and C vTaskDelay binding
+//	espnow_baremetal_esp32s31.go   S31 radio import, vTaskDelay and wifi poller start
 //	espnow_cgo_esp32c3.go          C3 vendor include path for the sibling C
-//	espnow_glue_esp32c3.c          sibling C glue over libespnow.a
-//	espnow_stub.go                 host and non-C3 bare-metal stubs
+//	espnow_cgo_esp32s31.go         S31 vendor include path for the sibling C
+//	espnow_glue_esp32c3.c          shared sibling C glue over libespnow.a (C3/S31)
+//	espnow_stub.go                 host and non-ESP-NOW bare-metal stubs
 //
-// ESP32-C3 flash (llgo && baremetal && esp32c3flash) links the real C3
-// vendor esp_now stack through internal/radio. S31, S3, esp32c3-basic and
-// host builds use the stub: bindings report errUnsupported and no pump
-// goroutine starts, so `go build` / `go vet` / gopls stay clean.
+// ESP32-C3 flash and ESP32-S31 (llgo && baremetal && (esp32c3flash || esp32s31))
+// link the real vendor esp_now stack through internal/radio. S3, non-flash
+// profiles and host builds use the stub: bindings report errUnsupported and
+// no pump goroutine starts, so `go build` / `go vet` / gopls stay clean.
 //
 // # Initialization order: ESP-NOW rides a started WiFi driver
 //
@@ -37,7 +39,10 @@
 //
 // esp_now_init before the driver runs reports ESP_ERR_ESPNOW_INTERNAL
 // (0x306a); before esp_wifi_init it fails outright. Init after Deinit is
-// legal (esp_now_init re-initializes).
+// legal (esp_now_init re-initializes). On S31 Init also starts the shared
+// wifi event poller (through a throwaway subscription) because the S31 TXQ
+// service only runs from llgo_wifi_poll; C3 drives it from its scheduler
+// ticker.
 //
 // # Events: static ring, Go-side pump
 //
@@ -386,6 +391,7 @@ func Init() error {
 	if err != nil {
 		return err
 	}
+	ensureRadioPoller()
 	if !pumpRunning {
 		pumpRunning = true
 		go pumpEvents()

@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
 /* Bare-metal C glue between pkg/esp/espnow and ESP-IDF v6.1.1 libespnow.a.
  *

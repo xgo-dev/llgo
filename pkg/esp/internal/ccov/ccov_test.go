@@ -192,7 +192,7 @@ var cExcluded = []cExclusion{
 	},
 	{
 		path:   "pkg/esp/espnow/espnow_glue_esp32c3.c",
-		reason: "C3 ESP-NOW glue over the vendor libespnow.a stack and esp_wifi/esp_now headers; callbacks copy into a static SPSC ring and require C3 radio/ROM linking, no host path",
+		reason: "C3/S31 ESP-NOW glue over the vendor libespnow.a stack and esp_wifi/esp_now headers; callbacks copy into a static SPSC ring and require radio/ROM linking, no host path",
 	},
 	{path: "pkg/esp/opus/opus_glue.c", reason: "Opus handle-table/glue over the prebuilt bare-metal fixed-point archive; requires a target codec archive and bare-metal allocation, no host path"},
 	{path: "pkg/esp/wakenet/wn_glue.c", reason: "WakeNet engine glue over the prebuilt esp-sr archives; requires the target codec archives, flash model partition and S31 core1/PSRAM, no host path"},

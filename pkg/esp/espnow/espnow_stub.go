@@ -1,6 +1,6 @@
-//go:build !llgo || !baremetal || !esp32c3flash
+//go:build !llgo || !baremetal || (!esp32c3flash && !esp32s31)
 
-// Host and non-C3 bare-metal builds: the C3 vendor esp_now glue is not linked,
+// Host and non-ESP-NOW bare-metal builds: the vendor esp_now glue is not linked,
 // so every binding returns errUnsupported (or a zero value) and vTaskDelay is a
 // no-op. Host tests replace the package-level function values to drive the
 // pure-Go layer. Init must never start the pump goroutine here: vTaskDelay is a
@@ -65,3 +65,5 @@ var (
 	// scheduler has no bare-metal fibers to hand off to.
 	gosched = func() {}
 )
+
+func ensureRadioPoller() {}
