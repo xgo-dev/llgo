@@ -222,34 +222,19 @@ func PatchCOFF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, err
 			comdatFlag = coffScnLnkComdat
 		}
 		batch := EncodeCompactBatch(group)
-		graph := buildCompactStringGraph(batch, true)
 		var payBuf bytes.Buffer
-		rawOffs := make([]int64, len(graph.RawStrings))
-		for i, s := range graph.RawStrings {
-			rawOffs[i] = int64(payBuf.Len())
-			payBuf.WriteString(s)
+		hasRoot := batch.Pool != nil && batch.Pool.Root != ""
+		if hasRoot {
+			payBuf.WriteString(batch.Pool.Root)
 			payBuf.WriteByte(0)
 		}
-		atomOffs := make([]int64, len(graph.Atoms))
-		for ai, a := range graph.Atoms {
-			atomOff := int64(payBuf.Len())
-			atomOffs[ai] = atomOff
-			if a.Tag == 0 {
-				payBuf.WriteString(a.Text)
-				payBuf.WriteByte(0)
-				continue
+		poolOff := int64(payBuf.Len())
+		if batch.Pool != nil && len(batch.Pool.Bytes) > 0 {
+			poolBytes := slices.Clone(batch.Pool.Bytes)
+			if hasRoot {
+				le.PutUint32(poolBytes[0:4], uint32(int32(0-poolOff)))
 			}
-			payBuf.WriteByte(a.Tag)
-			var parOff int64
-			if a.ParentIsAtom {
-				parOff = atomOffs[a.ParentIdx]
-			} else {
-				parOff = rawOffs[a.ParentIdx]
-			}
-			rel := int32(parOff - (atomOff + 1))
-			_ = binary.Write(&payBuf, le, uint32(rel))
-			payBuf.WriteString(a.Text)
-			payBuf.WriteByte(0)
+			payBuf.Write(poolBytes)
 		}
 		payOffs := make([]uint64, len(group))
 		for i := range group {
@@ -257,16 +242,8 @@ func PatchCOFF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, err
 			payOff := int64(payBuf.Len())
 			payOffs[i] = uint64(payOff)
 			pBytes := slices.Clone(cp.Bytes)
-			tgts := graph.Targets[i]
-			for ri, r := range cp.Relocs {
-				var tgtOff int64
-				if tgts[ri].IsAtom {
-					tgtOff = atomOffs[tgts[ri].Idx]
-				} else {
-					tgtOff = rawOffs[tgts[ri].Idx]
-				}
-				slotOff := payOff + int64(r.Offset)
-				le.PutUint32(pBytes[r.Offset:r.Offset+4], uint32(int32(tgtOff-slotOff)))
+			if cp.HasPoolRel {
+				le.PutUint32(pBytes[1:5], uint32(int32(poolOff-(payOff+1))))
 			}
 			payBuf.Write(pBytes)
 		}

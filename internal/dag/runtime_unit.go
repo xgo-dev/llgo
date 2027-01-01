@@ -630,6 +630,9 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		prunedL2 = builtL2
 	}
 
+	if origL2 := prep.l2ByPkg["runtime"]; origL2 != nil && origL2 != prunedL2 && origL2.hasExportBackup() {
+		origL2.releaseFullPkg()
+	}
 	prep.effectiveOverlay = prunedOverlay
 	prep.overlayIndex = prunedIndex
 	prep.nodeByPkg["runtime"] = &rtNode

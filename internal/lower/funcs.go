@@ -349,7 +349,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if fn.IsWrapper() {
 		spec.Attr |= lir.AttrWrapper
 	}
-	if attr := hugeLoopFreeInitAttr(pl.pkg.PkgPath(), fn); attr != 0 {
+	if attr := hugeLoopFreeOptAttr(pl.pkg, fn); attr != 0 {
 		spec.Attr |= attr
 	}
 	if fn.IsDefined() && isStartupFuncSym(pl.pkg.PkgPath(), fn.Sym()) {

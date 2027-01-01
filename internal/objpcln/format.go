@@ -17,10 +17,11 @@ import (
 const (
 	FlagSkip         uint32 = 1 << 0
 	FlagMainEntry    uint32 = 1 << 1
-	FlagCompact      uint32 = 1 << 2 // payload uses v2 compact format
+	FlagCompact      uint32 = 1 << 2 // payload uses canonical compact format
 	FlagPCShift2     uint32 = 1 << 3 // all PC offsets & inline ranges are 4-byte aligned (shifted >> 2)
 	FlagWrapper      uint32 = 1 << 4 // compiler-synthesized wrapper transparent to direct-defer recover()
 	FlagCoroBoundary uint32 = 1 << 5 // runtime coroutine entry boundary (rtCoroRunInitial / rtCoroRunResume)
+	FlagOutline      uint32 = 1 << 6 // compiler-synthesized $outline#N / .init$pN helper sharing parent Go function identity
 
 	// Compact read-only embedded .llgo_pcln entry layout:
 	//   +0: int32  fnRel        (PC-relative offset from entry+0 to function entry)
@@ -181,6 +182,9 @@ func FormatGoFuncName(cguID, sym string) string {
 		}
 	}
 doneCoro:
+	if base, ok := stripOutlineSuffix(s); ok {
+		s = base
+	}
 	if strings.HasPrefix(s, "(") {
 		if closeIdx := findMatchingParen(s); closeIdx > 1 && closeIdx+1 < len(s) && s[closeIdx+1] == '.' {
 			recv := s[1:closeIdx]

@@ -30,6 +30,7 @@ type l1Entry struct {
 	goVersion  string
 	diskPath   string
 	dataOff    int64
+	diskLoc    atomic.Pointer[l1DiskLoc]
 	loadOnce   sync.Once
 }
 
@@ -43,6 +44,7 @@ type l2Entry struct {
 	pkgMu           sync.Mutex
 	pkg             *goir.Package
 	exportPkg       *goir.Package
+	exportRaw       []byte
 	rawSummary      *goir.RawSummary
 	exportSaved     atomic.Bool
 	summarySaved    atomic.Bool
@@ -129,6 +131,29 @@ func (p *preparedBuild) depExportLookupFor(pkgPath string) depExportLookup {
 				return l1.ExportData(), true
 			}
 			return nil, false
+		},
+		fileLookup: func(dp string) (compiler.ExportFileRef, bool) {
+			return p.l1ByPkg[dp].diskLocation()
+		},
+	}
+}
+
+func newFrontDepExportLookup(transDeps []string, idxByPkg map[string]int, l1Results []*l1Entry) depExportLookup {
+	return depExportLookup{
+		knownPaths: transDeps,
+		lookup: func(dp string) ([]byte, bool) {
+			if depIdx, ok := idxByPkg[dp]; ok {
+				if depL1 := l1Results[depIdx]; depL1 != nil {
+					return depL1.ExportData(), true
+				}
+			}
+			return nil, false
+		},
+		fileLookup: func(dp string) (compiler.ExportFileRef, bool) {
+			if depIdx, ok := idxByPkg[dp]; ok {
+				return l1Results[depIdx].diskLocation()
+			}
+			return compiler.ExportFileRef{}, false
 		},
 	}
 }
@@ -341,17 +366,23 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	planKey := ipa.PlanKey(depDigests, l2ByPkg[entryPkgPath].summaryDigest, planOpts)
 	useMemCache := d.usesDriverMemCache(cfg, diskCache)
 	var facts *ipa.ProgramFacts
+	var planRef ArtifactRef
 	var planHit bool
 	if useMemCache {
 		facts, planHit = d.planCache.Get(planKey)
 	}
-	if !planHit {
-		if diskFacts, ok := loadDiskPlan(diskCache, planKey); ok {
-			facts = diskFacts
-			planHit = true
-			if useMemCache {
-				d.planCache.Put(planKey, facts)
+	if planHit {
+		if diskCache != nil {
+			if ref, hit, err := diskCache.Get(deriveDiskKey("llgo-disk-plan-v2", planKey)); err == nil && hit {
+				planRef = ref
 			}
+		}
+	} else if diskFacts, ref, ok := loadDiskPlanWithRef(diskCache, planKey); ok {
+		facts = diskFacts
+		planRef = ref
+		planHit = true
+		if useMemCache {
+			d.planCache.Put(planKey, facts)
 		}
 	}
 	if planHit {
@@ -416,11 +447,16 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 
 	prep.planOpts = planOpts
 	prep.facts = facts
-	prep.factsEncoding = compiler.NewFactsEncoding(facts)
+	if planRef.Path != "" {
+		prep.factsEncoding = compiler.NewFactsEncodingWithFile(facts, planRef.Path, planRef.Digest)
+	} else {
+		prep.factsEncoding = compiler.NewFactsEncoding(facts)
+	}
 	prep.reachableOrder = reachableOrder
 	if err := d.maybePruneRuntimeMemProfile(ctx, cfg, spec, prep, diskCache, effectiveTags, trace); err != nil {
 		return nil, err
 	}
+	releaseUnreachableL2Pkgs(prep)
 	prep.spec, prep.pgoUnbind = finalizeBuildSpecPGO(spec, cfg, pgoProf, pgoUnbind)
 	prep.pgoProfile, prep.pgoDigest = pgoProf, pgoDigest
 	keepPGO = true
@@ -467,6 +503,9 @@ func (d *Driver) compileStage12PackageWithHook(
 		TrimPath:      d.buildNodeTrimPath(cfg.TrimPath, node, goTC),
 	}
 	req.SetDepExportLookup(depLookup.knownPaths, depLookup.lookup)
+	if depLookup.fileLookup != nil {
+		req.SetDepExportFileLookup(depLookup.fileLookup)
+	}
 	if preParsed != nil && (preParsed.node == nil || preParsed.node.ID != node.ID || preParsed.fset == nil || len(preParsed.files) != len(node.GoFiles)) {
 		preParsed = nil
 	}
@@ -648,22 +687,7 @@ func (d *Driver) loadExportGoIR(ctx context.Context, cfg build.Config, prep *pre
 	if l2 == nil {
 		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)
 	}
-	l2.pkgMu.Lock()
-	p := l2.pkg
-	if p == nil {
-		p = l2.exportPkg
-	}
-	l2.pkgMu.Unlock()
-	if p != nil {
-		return p, nil
-	}
-	if exp, ok := loadDiskL2ExportIR(diskCache, l2.l2Key); ok {
-		l2.pkgMu.Lock()
-		if l2.exportPkg == nil {
-			l2.exportPkg = exp
-		}
-		p := l2.exportPkg
-		l2.pkgMu.Unlock()
+	if p := l2.loadExportOrDiskPkg(diskCache); p != nil {
 		return p, nil
 	}
 	return d.materializeGoIR(ctx, cfg, prep, pkgPath, diskCache)

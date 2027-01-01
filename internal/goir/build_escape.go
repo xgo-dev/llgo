@@ -548,6 +548,12 @@ type escapeSinkResult struct {
 	edges             []EscapeCallEdge
 }
 
+// AnalyzeLocalEscape computes sound intra-procedural LocalEscape masks over f's
+// SSA graph using knownCallee summaries for direct callees when provided.
+func AnalyzeLocalEscape(p *Package, f Func, knownCallee map[string]LocalEscape) LocalEscape {
+	return analyzeLocalEscape(p, f, knownCallee)
+}
+
 // analyzeLocalEscape computes sound intra-procedural LocalEscape masks over f's
 // SSA graph (NoEscapeParamMask, ContentEscapeParamMask, ReadOnlyParamMask,
 // RetAliasParamMask, RetSlotParamMasks, and EnvFieldNoEscapeMask). When

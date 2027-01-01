@@ -76,6 +76,22 @@ func escapeSummaryFromLocal(e goir.LocalEscape) EscapeSummary {
 // conservative missing-summary fallback.
 func (e EscapeSummary) Known() bool { return e.known }
 
+// ToLocalEscape converts an analyzed EscapeSummary back into a goir.LocalEscape
+// representation for intra-package escape queries in Stage 4 optimization passes.
+func (e EscapeSummary) ToLocalEscape() goir.LocalEscape {
+	if !e.known {
+		return goir.LocalEscape{}
+	}
+	return goir.LocalEscape{
+		NoEscapeParamMask:      e.noEscapeParamMask,
+		ContentEscapeParamMask: e.contentEscapeParamMask,
+		ReadOnlyParamMask:      e.readOnlyParamMask,
+		RetAliasParamMask:      e.retAliasParamMask,
+		RetSlotParamMasks:      slices.Clone(e.retSlotParamMasks),
+		EnvFieldNoEscapeMask:   e.envFieldNoEscapeMask,
+	}
+}
+
 func (e EscapeSummary) ParamEscapes(idx int) bool {
 	if !e.known || idx < 0 || idx >= 64 {
 		return true
@@ -683,4 +699,12 @@ func (p *ProgramFacts) ParamHasPureInvoke(sym string, paramIdx uint8) bool {
 	}
 	p.ensureDetails()
 	return p.paramPureInvoke[sym]&(uint64(1)<<paramIdx) != 0
+}
+
+// IsPrunedReflectCall reports whether a direct call to sym inside pkgPath is
+// dynamically unreachable under closed-world IPA (deferred reflect.makeMethodValue
+// with no reachable flagMethod producer) and is lowered to a cold trap.
+func (p *ProgramFacts) IsPrunedReflectCall(pkgPath, sym string) bool {
+	return p != nil && pkgPath == "reflect" && sym == "reflect.makeMethodValue" &&
+		p.HasFunc(sym) && !p.Func(sym).Reachable()
 }

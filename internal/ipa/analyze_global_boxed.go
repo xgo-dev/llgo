@@ -57,7 +57,7 @@ func (a *analyzeState) activateGlobalSym(ownerPkg, sym string) {
 			a.recordGlobalBoxedImpls(ownerPkg, s, roots)
 		}
 	}
-	if a.allMTActivated && !a.openMTActivated {
+	if a.trackClosedVisTypes() {
 		for _, tk := range s.Reach.GlobalBoxedTypes[sym] {
 			a.enqueueVisType(tk)
 		}
@@ -78,7 +78,7 @@ func (a *analyzeState) activateAllPkgGlobalBoxed(pkgPath string, s *goir.RawSumm
 			a.recordGlobalBoxedImpls(pkgPath, s, s.Reach.GlobalBoxedTypeRoots[sym])
 		}
 	}
-	if a.allMTActivated && !a.openMTActivated && len(s.Reach.GlobalBoxedTypes) > 0 {
+	if a.trackClosedVisTypes() && len(s.Reach.GlobalBoxedTypes) > 0 {
 		syms := make([]string, 0, len(s.Reach.GlobalBoxedTypes))
 		for sym := range s.Reach.GlobalBoxedTypes {
 			syms = append(syms, sym)

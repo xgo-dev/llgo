@@ -2,60 +2,20 @@ package objpcln
 
 import "slices"
 
-// V2 compact embedded PCLN payload format constants (kept in lockstep with
-// internal/runtime/overlay/_files/runtime/pclntab.go).
-const (
-	// Payload header byte flags.
-	compactHdrNamePfx    byte = 1 << 0 // 4-byte pfxRel precedes rest string
-	compactHdrHasLines   byte = 1 << 1 // compact line table present
-	compactHdrHasInl     byte = 1 << 2 // compact inline tree present
-	compactHdrFileShift       = 3      // bits 3..4: 0,1,2 direct; 3 = ULEB128 follows
-	compactHdrInlShift        = 5      // bits 5..6: 0,1,2 direct; 3 = ULEB128 follows
-	compactHdrSingleLine byte = 1 << 7 // single line at pc=0, file=0 encoded as ULEB128(line)
-
-	// Self-relative string atom prefix tags (plain C-strings start with >= 0x03).
-	compactStrTagDot   byte = 0x01 // [0x01][int32 pfxRel][rest\x00] => pfx + "." + rest
-	compactStrTagSlash byte = 0x02 // [0x02][int32 dirRel][base\x00] => dir + "/" + base
-
-	// Line stream opcodes.
-	compactLineEnd      byte = 0x00
-	compactLineSetFile  byte = 0x01 // + uleb(fileIdx)
-	compactLineSwapAlt  byte = 0x02 // swap (curFile, curLine) <-> (altFile, altLine)
-	compactLineStepFull byte = 0x03 // + uleb(pcSteps) + zigzag(lineDelta)
-	compactLineVarBase  byte = 0x04 // 0x04..0x1F => pcSteps=1..28 + zigzag(lineDelta)
-	compactLineFastBase byte = 0x20 // 0x20..0xFF => pcSteps(1..14) x lineDelta(-4..+11)
-)
-
-// CompactStrKind classifies a string referenced by a 4-byte PC-relative slot.
-type CompactStrKind uint8
-
-const (
-	CompactStrRaw CompactStrKind = iota
-	CompactStrFile
-	CompactStrInl
-)
-
-// CompactStrReloc records one 4-byte little-endian signed PC-relative string
-// reference slot inside a compact payload.
-type CompactStrReloc struct {
-	Offset uint32
-	Kind   CompactStrKind
-	Value  string
-}
-
-// CompactPayload holds one encoded v2 function payload and its string relocs.
+// CompactPayload holds one encoded canonical compact PCLN function payload.
+// When HasPoolRel is true, Bytes[1:5] is the 4-byte little-endian signed
+// PC-relative slot targeting the CGU/container compactPool.
 type CompactPayload struct {
-	Flags  uint32
-	Bytes  []byte
-	Relocs []CompactStrReloc
+	Flags      uint32
+	Bytes      []byte
+	HasPoolRel bool
 }
 
-// CompactBatch holds encoded v2 payloads for a CGU along with per-CGU prefix
-// statistics used by object patchers when deciding whether to split atoms.
+// CompactBatch holds the shared string pool and encoded payloads for a CGU or
+// external .pclntab container.
 type CompactBatch struct {
-	Payloads      []CompactPayload
-	InlPfxCounts  map[string]int
-	FileDirCounts map[string]int
+	Pool     *compactPool
+	Payloads []CompactPayload
 }
 
 func zigzagEncode(v int64) uint64 {
@@ -267,56 +227,36 @@ func compactSortedLines(raw []LineEntry) []LineEntry {
 	return out
 }
 
-// EncodeCompactBatch encodes all functions of a CGU into v2 compact payloads.
+// EncodeCompactBatch encodes all functions of a CGU into the canonical compact
+// format with a single per-CGU front-coded string pool.
 func EncodeCompactBatch(funcs []*FuncRecord) CompactBatch {
+	return encodeCompactBatch(funcs, false)
+}
+
+// EncodeCompactBatchForExternal encodes all linked functions of an external
+// .pclntab sidecar with a single global front-coded string pool.
+func EncodeCompactBatchForExternal(funcs []*FuncRecord) CompactBatch {
+	return encodeCompactBatch(funcs, true)
+}
+
+func encodeCompactBatch(funcs []*FuncRecord, shareAllInl bool) CompactBatch {
+	pool := buildCompactPool(funcs, shareAllInl)
 	batch := CompactBatch{
-		Payloads:      make([]CompactPayload, len(funcs)),
-		InlPfxCounts:  make(map[string]int),
-		FileDirCounts: make(map[string]int),
-	}
-	seenInl := make(map[string]bool)
-	seenFiles := make(map[string]bool)
-	goNameCounts := make(map[string]int, len(funcs))
-	for _, f := range funcs {
-		if f.GoName != "" {
-			goNameCounts[f.GoName]++
-		}
-		for _, fp := range f.Files {
-			if fp != "" && !seenFiles[fp] {
-				seenFiles[fp] = true
-				if d, _ := splitFileDirBase(fp); d != "" {
-					batch.FileDirCounts[d]++
-				}
-			}
-		}
-		for _, nm := range f.InlNames {
-			if nm != "" && !seenInl[nm] {
-				seenInl[nm] = true
-				if pfx, _ := splitSymPrefix(nm); len(pfx) >= 6 {
-					batch.InlPfxCounts[pfx]++
-				}
-			}
-		}
+		Pool:     pool,
+		Payloads: make([]CompactPayload, len(funcs)),
 	}
 	for i, f := range funcs {
-		shareName := goNameCounts[f.GoName] >= 2 || seenInl[f.GoName]
-		if shareName {
-			if pfx, rest := splitSymPrefix(f.GoName); len(pfx) >= 6 && rest != "" && !seenInl[f.GoName] {
-				seenInl[f.GoName] = true
-				batch.InlPfxCounts[pfx]++
-			}
-		}
-		batch.Payloads[i] = encodeCompactPayload(f, shareName)
+		batch.Payloads[i] = encodeCompactPayloadWithPool(f, pool)
 	}
 	return batch
 }
 
-// EncodeCompactPayload encodes one FuncRecord into the v2 compact binary format.
-func EncodeCompactPayload(f *FuncRecord) CompactPayload {
-	return encodeCompactPayload(f, false)
+// EncodeCompactPayload encodes a single FuncRecord as a standalone compact batch.
+func EncodeCompactPayload(f *FuncRecord) CompactBatch {
+	return encodeCompactBatch([]*FuncRecord{f}, false)
 }
 
-func encodeCompactPayload(f *FuncRecord, shareGoName bool) CompactPayload {
+func encodeCompactPayloadWithPool(f *FuncRecord, pool *compactPool) CompactPayload {
 	lines := compactSortedLines(f.Lines)
 	inlNodes, inlRanges := buildCompactInlTree(f.InlRanges)
 
@@ -382,115 +322,154 @@ func encodeCompactPayload(f *FuncRecord, shareGoName bool) CompactPayload {
 		flags |= FlagPCShift2
 	}
 
-	goPfx, goRest := splitSymPrefix(f.GoName)
-	useSharedName := shareGoName && f.GoName != "" && (len(goRest) >= 6 || len(f.GoName) >= 12)
-	useNamePfx := !useSharedName && len(goPfx) >= 5 && goRest != ""
-
 	hasLines := len(lines) > 0
 	hasInl := len(inlNodes) > 0 && len(inlRanges) > 0
 	singleLine := hasLines && len(lines) == 1 && lines[0].PCOff == 0 && lines[0].FileIdx == 0
 
-	var hdr byte
-	if useSharedName || useNamePfx {
-		hdr |= compactHdrNamePfx
+	// Decide name encoding against pool.
+	var (
+		nameInPool   bool
+		nameIsShared bool
+		namePoolIdx  uint32
+		nameRest     string
+	)
+	if idx, ok := pool.lookup(f.GoName); ok && f.GoName != "" {
+		nameInPool = true
+		nameIsShared = true
+		namePoolIdx = idx
+	} else if pfx, rest := splitSymPrefix(f.GoName); len(pfx) >= 5 && rest != "" {
+		if idx, ok := pool.lookup(pfx); ok {
+			nameInPool = true
+			namePoolIdx = idx
+			nameRest = rest
+		}
 	}
-	if hasLines {
-		hdr |= compactHdrHasLines
+
+	// Determine whether this payload references the pool at all.
+	usesPool := nameInPool || len(usedFiles) > 0
+	if !usesPool && hasInl {
+		for _, nm := range usedInlNames {
+			if _, ok := pool.lookup(nm); ok {
+				usesPool = true
+				break
+			}
+			if pfx, rest := splitSymPrefix(nm); len(pfx) >= 5 && rest != "" {
+				if _, ok := pool.lookup(pfx); ok {
+					usesPool = true
+					break
+				}
+			}
+		}
+	}
+
+	var hdr byte
+	if usesPool {
+		hdr |= compactHdrHasPool
+	}
+	if nameInPool {
+		hdr |= compactHdrNamePfx
+		if nameIsShared {
+			hdr |= compactHdrNameShared
+		}
 	}
 	if hasInl {
 		hdr |= compactHdrHasInl
+	}
+	if hasLines {
+		hdr |= compactHdrHasLines
 	}
 	if singleLine {
 		hdr |= compactHdrSingleLine
 	}
 	fileCode := min(len(usedFiles), 3)
-	inlCode := min(len(usedInlNames), 3)
 	hdr |= byte(fileCode) << compactHdrFileShift
-	hdr |= byte(inlCode) << compactHdrInlShift
 
 	var buf []byte
-	var relocs []CompactStrReloc
-	buf = append(buf, hdr)
+	var encTmp []byte
+	appendDictStr := func(s string) {
+		encTmp = encodeCompactDict(encTmp[:0], s)
+		buf = appendULEB128(buf, uint64(len(encTmp)))
+		buf = append(buf, encTmp...)
+	}
 
-	if useSharedName {
-		relocs = append(relocs, CompactStrReloc{
-			Offset: uint32(len(buf)),
-			Kind:   CompactStrInl,
-			Value:  f.GoName,
-		})
-		buf = append(buf, 0, 0, 0, 0, 0) // 4-byte atom ref + empty rest (len=0)
-	} else if useNamePfx {
-		relocs = append(relocs, CompactStrReloc{
-			Offset: uint32(len(buf)),
-			Kind:   CompactStrRaw,
-			Value:  goPfx,
-		})
-		buf = append(buf, 0, 0, 0, 0)
-		buf = appendPCLNString(buf, goRest)
+	buf = append(buf, hdr)
+	if usesPool {
+		buf = append(buf, 0, 0, 0, 0) // int32 poolRel placeholder at offset 1..4
+	}
+
+	if nameInPool {
+		buf = appendULEB128(buf, uint64(namePoolIdx))
+		if !nameIsShared {
+			appendDictStr(nameRest)
+		}
 	} else {
-		buf = appendPCLNString(buf, f.GoName)
+		appendDictStr(f.GoName)
 	}
 
 	if fileCode == 3 {
 		buf = appendULEB128(buf, uint64(len(usedFiles)))
 	}
 	for _, fp := range usedFiles {
-		if fp != "" {
-			relocs = append(relocs, CompactStrReloc{
-				Offset: uint32(len(buf)),
-				Kind:   CompactStrFile,
-				Value:  fp,
-			})
-		}
-		buf = append(buf, 0, 0, 0, 0)
-	}
-
-	if inlCode == 3 {
-		buf = appendULEB128(buf, uint64(len(usedInlNames)))
-	}
-	for _, nm := range usedInlNames {
-		if nm != "" {
-			relocs = append(relocs, CompactStrReloc{
-				Offset: uint32(len(buf)),
-				Kind:   CompactStrInl,
-				Value:  nm,
-			})
-		}
-		buf = append(buf, 0, 0, 0, 0)
-	}
-
-	var initFile uint32
-	var initLine int64
-	if hasLines {
-		initFile = lines[0].FileIdx
-		initLine = int64(lines[0].Line)
-		if singleLine {
-			buf = appendULEB128(buf, uint64(lines[0].Line))
-		} else {
-			buf = encodeCompactLines(buf, lines, len(usedFiles), pcShift)
-		}
+		idx, _ := pool.lookup(pool.fileKey(fp))
+		buf = appendULEB128(buf, uint64(idx))
 	}
 
 	if hasInl {
-		buf = encodeCompactInlTree(buf, inlNodes, inlRanges, initFile, initLine, pcShift)
+		buf = appendULEB128(buf, uint64(len(usedInlNames)))
+		for _, nm := range usedInlNames {
+			if idx, ok := pool.lookup(nm); ok {
+				buf = appendULEB128(buf, uint64(idx)<<1)
+				continue
+			}
+			if pfx, rest := splitSymPrefix(nm); len(pfx) >= 5 && rest != "" {
+				if idx, ok := pool.lookup(pfx); ok {
+					buf = appendULEB128(buf, ((uint64(idx)+1)<<1)|1)
+					appendDictStr(rest)
+					continue
+				}
+			}
+			buf = appendULEB128(buf, 1) // inline standalone (pfxPlus1 = 0, bit 0 = 1)
+			appendDictStr(nm)
+		}
+	}
+
+	if hasLines || hasInl {
+		var bw compactBitWriter
+		var initFile uint32
+		var initLine int64
+		if hasLines {
+			initFile = lines[0].FileIdx
+			initLine = int64(lines[0].Line)
+			if singleLine {
+				bw.writeQuant(huffEncQWide, uint64(lines[0].Line))
+			} else {
+				encodeCompactLinesBits(&bw, lines, len(usedFiles), pcShift)
+			}
+		}
+		if hasInl {
+			encodeCompactInlBits(&bw, inlNodes, inlRanges, initFile, initLine, pcShift)
+		}
+		buf = append(buf, bw.flush()...)
 	}
 
 	return CompactPayload{
-		Flags:  flags,
-		Bytes:  buf,
-		Relocs: relocs,
+		Flags:      flags,
+		Bytes:      buf,
+		HasPoolRel: usesPool,
 	}
 }
 
-func encodeCompactLines(buf []byte, lines []LineEntry, numFiles int, pcShift uint) []byte {
+func encodeCompactLinesBits(bw *compactBitWriter, lines []LineEntry, numFiles int, pcShift uint) {
 	l0 := lines[0]
-	if l0.PCOff > 0 || l0.Line == 0 {
-		buf = append(buf, 0x00)
-		buf = appendULEB128(buf, uint64(l0.PCOff>>pcShift))
+	if l0.PCOff == 0 {
+		bw.writeBit(0)
+	} else {
+		bw.writeBit(1)
+		bw.writeQuant(huffEncQSmall, uint64(l0.PCOff>>pcShift))
 	}
-	buf = appendULEB128(buf, uint64(l0.Line))
+	bw.writeQuant(huffEncQWide, uint64(l0.Line))
 	if numFiles > 1 {
-		buf = appendULEB128(buf, uint64(l0.FileIdx))
+		bw.writeQuant(huffEncQSmall, uint64(l0.FileIdx))
 	}
 
 	var lastLine [16]int32
@@ -516,7 +495,7 @@ func encodeCompactLines(buf []byte, lines []LineEntry, numFiles int, pcShift uin
 			if le.FileIdx == altFile {
 				altFile, curFile = curFile, altFile
 				altLine, curLine = curLine, altLine
-				buf = append(buf, compactLineSwapAlt)
+				bw.writeHuff(huffEncLine, compactLineSwapAlt)
 			} else {
 				altFile, altLine = curFile, curLine
 				curFile = le.FileIdx
@@ -525,108 +504,98 @@ func encodeCompactLines(buf []byte, lines []LineEntry, numFiles int, pcShift uin
 				} else {
 					curLine = 0
 				}
-				buf = append(buf, compactLineSetFile)
-				buf = appendULEB128(buf, uint64(curFile))
+				if curFile < 7 {
+					bw.writeHuff(huffEncLine, compactLineSetFile0+int(curFile))
+				} else {
+					bw.writeHuff(huffEncLine, compactLineSetFileN)
+					bw.writeQuant(huffEncQSmall, uint64(curFile-7))
+				}
 			}
 		}
 		ld := int64(le.Line) - curLine
-		if steps >= 1 && steps <= 14 && ld >= -4 && ld <= 11 {
-			buf = append(buf, compactLineFastBase+byte(((steps-1)<<4)|uint64(ld+4)))
-		} else if steps >= 1 && steps <= 28 {
-			buf = append(buf, compactLineVarBase+byte(steps-1))
-			buf = appendULEB128(buf, zigzagEncode(ld))
+		if steps >= 1 && steps <= 12 && ld >= -4 && ld <= 9 {
+			bw.writeHuff(huffEncLine, int(steps-1)*14+int(ld+4))
 		} else {
-			buf = append(buf, compactLineStepFull)
-			buf = appendULEB128(buf, steps)
-			buf = appendULEB128(buf, zigzagEncode(ld))
+			bw.writeHuff(huffEncLine, compactLineStepEsc)
+			bw.writeQuant(huffEncQSmall, steps-1)
+			bw.writeQuant(huffEncQWide, zigzagEncode(ld))
 		}
 		curPC = le.PCOff
 		curLine = int64(le.Line)
 	}
-	return append(buf, compactLineEnd)
+	bw.writeHuff(huffEncLine, compactLineEnd)
 }
 
-func encodeCompactInlTree(buf []byte, nodes []compactInlNode, ranges []compactInlRange, initFile uint32, initLine int64, pcShift uint) []byte {
-	buf = appendULEB128(buf, uint64(len(nodes)))
+func encodeCompactInlBits(bw *compactBitWriter, nodes []compactInlNode, ranges []compactInlRange, initFile uint32, initLine int64, pcShift uint) {
+	bw.writeQuant(huffEncQSmall, uint64(len(nodes)))
 	curCF := initFile
 	prevCL := initLine
 	for i, nd := range nodes {
-		ld := int64(nd.callLine) - prevCL
-		sameCF := nd.callFileIdx == curCF
-		var tag byte
-		if sameCF {
-			tag |= 0x80
-		}
-		parMode := byte(0)
+		pm := 0
 		if nd.parent >= 0 {
 			if int(nd.parent) == i-1 {
-				parMode = 1
+				pm = 1
 			} else {
-				parMode = 2
+				pm = 2
 			}
 		}
-		tag |= parMode << 5
-		nameCode := byte(7)
-		if nd.nameIdx < 7 {
-			nameCode = byte(nd.nameIdx)
+		sameFile := 0
+		if nd.callFileIdx == curCF {
+			sameFile = 1
 		}
-		tag |= nameCode << 2
-		clCode := byte(3)
-		if ld >= 0 && ld <= 2 {
-			clCode = byte(ld)
+		bw.writeHuff(huffEncNode, pm*2+sameFile)
+		if pm == 2 {
+			bw.writeQuant(huffEncQSmall, uint64(i-1-int(nd.parent)))
 		}
-		tag |= clCode
-		buf = append(buf, tag)
-		if parMode == 2 {
-			buf = appendULEB128(buf, uint64(nd.parent))
-		}
-		if !sameCF {
-			buf = appendULEB128(buf, uint64(nd.callFileIdx))
+		if sameFile == 0 {
+			bw.writeQuant(huffEncQSmall, uint64(nd.callFileIdx))
 			curCF = nd.callFileIdx
 		}
-		if nameCode == 7 {
-			buf = appendULEB128(buf, uint64(nd.nameIdx))
-		}
-		if clCode == 3 {
-			buf = appendULEB128(buf, zigzagEncode(ld))
-		}
+		bw.writeQuant(huffEncQSmall, uint64(nd.nameIdx))
+		bw.writeQuant(huffEncQWide, zigzagEncode(int64(nd.callLine)-prevCL))
 		prevCL = int64(nd.callLine)
 	}
 
-	buf = appendULEB128(buf, uint64(len(ranges)))
+	bw.writeQuant(huffEncQSmall, uint64(len(ranges)))
 	var prevHi uint32
 	prevNid := int32(-1)
+	prev2Nid := int32(-1)
 	for _, rg := range ranges {
 		lo := rg.lo >> pcShift
 		hi := rg.hi >> pcShift
 		gap := lo - prevHi
 		rlen := hi - lo
-		isSame := prevNid >= 0 && rg.nodeIdx == prevNid
-		isNext := rg.nodeIdx == prevNid+1
+		parPrev := int32(-1)
+		if prevNid >= 0 && int(prevNid) < len(nodes) {
+			parPrev = nodes[prevNid].parent
+		}
+		var nm int
 		switch {
-		case isSame && gap <= 7 && rlen >= 1 && rlen <= 8:
-			buf = append(buf, byte((gap<<3)|(rlen-1)))
-		case isNext && gap <= 7 && rlen >= 1 && rlen <= 8:
-			buf = append(buf, 0x40|byte((gap<<3)|(rlen-1)))
-		case gap <= 14 && rlen >= 1 && rlen <= 8:
-			buf = append(buf, 0x80+byte((gap<<3)|(rlen-1)))
-			buf = appendULEB128(buf, uint64(rg.nodeIdx))
-		case isSame:
-			buf = append(buf, 0xfd)
-			buf = appendULEB128(buf, uint64(gap))
-			buf = appendULEB128(buf, uint64(rlen))
-		case isNext:
-			buf = append(buf, 0xfe)
-			buf = appendULEB128(buf, uint64(gap))
-			buf = appendULEB128(buf, uint64(rlen))
+		case prevNid >= 0 && rg.nodeIdx == prevNid:
+			nm = 0
+		case rg.nodeIdx == prevNid+1:
+			nm = 1
+		case parPrev >= 0 && rg.nodeIdx == parPrev:
+			nm = 2
+		case prev2Nid >= 0 && rg.nodeIdx == prev2Nid:
+			nm = 3
 		default:
-			buf = append(buf, 0xff)
-			buf = appendULEB128(buf, uint64(gap))
-			buf = appendULEB128(buf, uint64(rlen))
-			buf = appendULEB128(buf, uint64(rg.nodeIdx))
+			nm = 4
+		}
+		if gap <= 3 && rlen >= 1 && rlen <= 6 {
+			bw.writeHuff(huffEncRng, nm*24+int(gap)*6+int(rlen-1))
+		} else {
+			bw.writeHuff(huffEncRng, compactRngFastMax+nm)
+			bw.writeQuant(huffEncQSmall, uint64(gap))
+			bw.writeQuant(huffEncQSmall, uint64(rlen-1))
+		}
+		if nm == 4 {
+			bw.writeQuant(huffEncQSmall, uint64(rg.nodeIdx))
+		}
+		if rg.nodeIdx != prevNid {
+			prev2Nid = prevNid
 		}
 		prevHi = hi
 		prevNid = rg.nodeIdx
 	}
-	return buf
 }

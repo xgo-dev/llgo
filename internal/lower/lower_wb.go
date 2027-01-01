@@ -189,6 +189,7 @@ func isStartupFuncSym(pkgPath, sym string) bool {
 	}
 	return sym == pkgPath+".init" ||
 		strings.HasPrefix(sym, pkgPath+".init#") ||
+		strings.HasPrefix(sym, pkgPath+".init$p") ||
 		strings.HasPrefix(sym, pkgPath+".$mapinit.")
 }
 
@@ -225,7 +226,7 @@ func (fl *funcLowerer) skipInlineRangeWBGuard() bool {
 	}
 	sym := fl.lirFn.Spec.Sym
 	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
-		fl.isResumeUnwindFn
+		strings.Contains(sym, ".init$p") || fl.isResumeUnwindFn
 }
 
 // emitGuardedRangeWBStore wraps pre-Yuasa + store/memmove + post-Dijkstra

@@ -245,15 +245,21 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 		return
 	}
 
+	seenSlotMark := make([]uint32, len(fl.slots))
+	var blkEpoch uint32
 	for _, blk := range fl.blocks {
-		seenInBlk := make(map[int]bool)
+		blkEpoch++
+		if blkEpoch == 0 {
+			clear(seenSlotMark)
+			blkEpoch = 1
+		}
 		for _, vid := range blk.values {
 			v := fl.vals[vid]
 			if v.dead || v.op != OpStore || len(v.args) < 2 {
 				continue
 			}
-			if sid, ok := ptrToSlot[v.args[0]]; ok && promotable[sid] && !seenInBlk[sid] {
-				seenInBlk[sid] = true
+			if sid, ok := ptrToSlot[v.args[0]]; ok && promotable[sid] && seenSlotMark[sid] != blkEpoch {
+				seenSlotMark[sid] = blkEpoch
 				defBlocks[sid] = append(defBlocks[sid], blk.id)
 			}
 		}
@@ -274,12 +280,20 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 
 	nBlocks := len(fl.blocks)
 	slotPhi := make([][]slotPhiEntry, nBlocks)
+	hasPhiMark := make([]uint32, nBlocks)
+	inWorkMark := make([]uint32, nBlocks)
+	var work []int
+	var epoch uint32
 	for _, sid := range promotableIDs {
-		hasPhi := make([]bool, nBlocks)
-		inWork := make([]bool, nBlocks)
-		work := make([]int, 0, len(defBlocks[sid]))
+		epoch++
+		if epoch == 0 {
+			clear(hasPhiMark)
+			clear(inWorkMark)
+			epoch = 1
+		}
+		work = work[:0]
 		for _, db := range defBlocks[sid] {
-			inWork[db] = true
+			inWorkMark[db] = epoch
 			work = append(work, db)
 		}
 		for len(work) > 0 {
@@ -287,14 +301,14 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 			work = work[:len(work)-1]
 			for _, yID := range dt.Frontier(ssa.BlockID(x)) {
 				y := int(yID)
-				if hasPhi[y] {
+				if hasPhiMark[y] == epoch {
 					continue
 				}
-				hasPhi[y] = true
+				hasPhiMark[y] = epoch
 				phiID := fl.prependPhi(y, fl.slots[sid].elemType)
 				slotPhi[y] = append(slotPhi[y], slotPhiEntry{sid: sid, phiID: phiID})
-				if !inWork[y] {
-					inWork[y] = true
+				if inWorkMark[y] != epoch {
+					inWorkMark[y] = epoch
 					work = append(work, y)
 				}
 			}
@@ -502,35 +516,50 @@ func (fl *funcLowerer) applyReplacementsAndSimplifyPhis(replace map[int]int) {
 			rewriteAll()
 		}
 
-		// Prune Phis with zero live uses.
-		used := make([]bool, len(fl.vals))
+		// Prune Phis with no path to any non-Phi instruction or block control
+		// (eliminates both unused Phis and dead Phi-to-Phi cycles across nested
+		// loops/merges left behind by minimal Cytron IDF placement).
+		livePhi := make([]bool, len(fl.vals))
+		var phiWork []int
+		markPhi := func(id int) {
+			if id > 0 && !fl.vals[id].dead && fl.vals[id].op == OpPhi && !livePhi[id] {
+				livePhi[id] = true
+				phiWork = append(phiWork, id)
+			}
+		}
 		for _, blk := range fl.blocks {
 			for _, vid := range blk.values {
 				v := fl.vals[vid]
-				if v.dead {
+				if v.dead || v.op == OpPhi {
 					continue
 				}
 				for _, a := range v.args {
-					if a != v.id {
-						used[a] = true
-					}
+					markPhi(a)
+				}
+				if v.hasMem {
+					markPhi(v.mem)
 				}
 			}
 			for _, ctrl := range blk.controls {
-				used[ctrl] = true
+				markPhi(ctrl)
 			}
 		}
-		deadPhi := false
+		for len(phiWork) > 0 {
+			pid := phiWork[len(phiWork)-1]
+			phiWork = phiWork[:len(phiWork)-1]
+			for _, a := range fl.vals[pid].args {
+				markPhi(a)
+			}
+		}
 		for _, blk := range fl.blocks {
 			for _, vid := range blk.values {
 				v := fl.vals[vid]
-				if !v.dead && v.op == OpPhi && !used[v.id] {
+				if !v.dead && v.op == OpPhi && !livePhi[v.id] {
 					v.dead = true
-					deadPhi = true
 				}
 			}
 		}
-		if !changed && !deadPhi {
+		if !changed {
 			break
 		}
 	}

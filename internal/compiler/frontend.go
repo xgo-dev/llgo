@@ -40,38 +40,55 @@ func (s SourceFile) Contents() []byte {
 	return s.Data
 }
 
+// ExportFileRef locates an immutable L1 ExportData payload inside an on-disk
+// cache file so Exec workers can read cached exports directly without piping
+// them across processes.
+type ExportFileRef struct {
+	Path   string
+	Offset int64
+}
+
 // CompileRequest describes one package, with files in the driver's chosen
 // order. DepExports includes the transitive exports needed to decode types.
 type CompileRequest struct {
-	PkgPath       string
-	GoVersion     string
-	Target        *target.Spec
-	Scope         directive.PackageScope
-	Files         []SourceFile
-	Embeds        map[string][]byte
-	DepExports    map[string][]byte
-	HasAsm        bool
-	AsmGlobalDefs []string
-	ExportOnly    bool // Stop after type checking and exporting type information.
-	SnapshotOnly  bool // Return the encoded package directly for artifact publication.
-	RejectEmbed   bool // The caller cannot supply embedded assets.
-	MaxInlineCost int32
-	TrimPath      string
-	ToolChecks    *ToolCheckOptions // nil for normal builds
+	PkgPath        string
+	GoVersion      string
+	Target         *target.Spec
+	Scope          directive.PackageScope
+	Files          []SourceFile
+	Embeds         map[string][]byte
+	DepExports     map[string][]byte
+	DepExportFiles map[string]ExportFileRef // Wire-only on-disk L1 locations for Exec workers.
+	LazyDepPaths   []string                 // Wire-only sorted paths fetched on demand by Exec workers.
+	HasAsm         bool
+	AsmGlobalDefs  []string
+	ExportOnly     bool // Stop after type checking and exporting type information.
+	SnapshotOnly   bool // Return the encoded package directly for artifact publication.
+	RejectEmbed    bool // The caller cannot supply embedded assets.
+	MaxInlineCost  int32
+	TrimPath       string
+	ToolChecks     *ToolCheckOptions // nil for normal builds
 
 	// These local hints never enter the wire format or replay recordings.
-	fset       *token.FileSet
-	parsed     []*parser.ParsedFile
-	parseHook  func(string)
-	exportHook func(data []byte, hash [32]byte) error
-	depPaths   []string
-	depLookup  func(string) ([]byte, bool)
+	fset          *token.FileSet
+	parsed        []*parser.ParsedFile
+	parseHook     func(string)
+	exportHook    func(data []byte, hash [32]byte) error
+	depPaths      []string
+	depLookup     func(string) ([]byte, bool)
+	depFileLookup func(string) (ExportFileRef, bool)
 }
 
 // SetDepExportLookup lets local compiles load L1 data on demand. The driver
 // supplies the sorted transitive dependency paths and keeps them immutable.
 func (r *CompileRequest) SetDepExportLookup(paths []string, lookup func(string) ([]byte, bool)) {
 	r.depPaths, r.depLookup = paths, lookup
+}
+
+// SetDepExportFileLookup supplies optional on-disk L1 cache locations for paths
+// in depPaths so Exec workers can read cached L1 exports directly from disk.
+func (r *CompileRequest) SetDepExportFileLookup(lookup func(string) (ExportFileRef, bool)) {
+	r.depFileLookup = lookup
 }
 
 // HasDepExport checks graph membership without loading a dependency from disk.
@@ -102,6 +119,27 @@ func (r *CompileRequest) importer() gotypes.Importer {
 		}
 		return r.depLookup(path)
 	}, nil)
+}
+
+// WithDepExportObserver returns a shallow copy of r whose lazy dependency
+// lookup invokes onRead whenever a dependency export is fetched. It disables
+// direct on-disk file bypass so every actually-read dependency is observed for
+// self-contained replay captures. Returns r unchanged if r has no lazy lookup.
+func (r *CompileRequest) WithDepExportObserver(onRead func(path string, data []byte)) *CompileRequest {
+	if r == nil || r.depLookup == nil || onRead == nil {
+		return r
+	}
+	orig := r.depLookup
+	out := *r
+	out.depFileLookup = nil
+	out.depLookup = func(path string) ([]byte, bool) {
+		data, ok := orig(path)
+		if ok {
+			onRead(path, data)
+		}
+		return data, ok
+	}
+	return &out
 }
 
 // WithResolvedExports materializes the complete input for a subprocess or

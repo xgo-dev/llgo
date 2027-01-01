@@ -79,6 +79,7 @@ func selectScratchUnlock(mp *mState) {
 
 //go:nosplit
 func selectAcquireScratch(needBytes uintptr, mp *mState) (unsafe.Pointer, uintptr) {
+	rtRegisterSelectHooks()
 	if !selectCanFreeOSPages() {
 		selectScratchLock(mp)
 		ptr, capB := rtSelectManagedScratch, rtSelectManagedScratchCap
@@ -192,6 +193,7 @@ func selectReleaseScratch(ptr unsafe.Pointer, capB uintptr, mp *mState) {
 //
 //go:nosplit
 func selectAcquireExtra(st *selectWaitState, needExtra int, mp *mState) {
+	rtRegisterSelectHooks()
 	ptrSz := unsafe.Sizeof(uintptr(0))
 	if selectCanFreeOSPages() {
 		needBytes := uintptr(needExtra) * ptrSz
@@ -285,12 +287,12 @@ func selectReleaseExtraManaged(ptr unsafe.Pointer, capN int, mp *mState) {
 	selectScratchUnlock(mp)
 }
 
-// gcScanSelectRoots shades GC-managed reusable select scratch/spill arrays and
-// all live *sudog pointers inside active OS-backed oversized st.extra arrays
-// during STW mark. Called from gcScanSchedRoots.
+// gcScanSelectRootsImpl shades GC-managed reusable select scratch/spill arrays
+// and all live *sudog pointers inside active OS-backed oversized st.extra
+// arrays during STW mark. Invoked via gcScanSelectRoots optional hook.
 //
 //go:nosplit
-func gcScanSelectRoots() {
+func gcScanSelectRootsImpl() {
 	if rtSelectManagedScratch != nil {
 		gcShade(rtSelectManagedScratch)
 	}

@@ -449,30 +449,30 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(p.IsReflectVisibleTypeForPkg(pkg.PkgPath, tk))
 	}
 
-	var boxedUnexpSyms []string
+	var boxedForeignSyms []string
 	if !sharedStd && !openWorldTypelinks && len(pkg.BoxedImpls) > 0 {
-		seenBoxedUnexp := make(map[string]struct{})
+		seenBoxedForeign := make(map[string]struct{})
 		for _, bi := range pkg.BoxedImpls {
 			sym := bi.ConcreteMethod
 			if sym == "" {
 				continue
 			}
-			recv, mname, ok := parseDefinedMethodSym(sym)
-			if !ok || isExportedMethodKey(mname) {
+			recv, _, ok := parseDefinedMethodSym(sym)
+			if !ok {
 				continue
 			}
 			if mPkg := recvPkgPath(recv, pkg.PkgPath); mPkg == "" || mPkg == pkg.PkgPath {
 				continue
 			}
-			if _, dup := seenBoxedUnexp[sym]; !dup {
-				seenBoxedUnexp[sym] = struct{}{}
-				boxedUnexpSyms = append(boxedUnexpSyms, sym)
+			if _, dup := seenBoxedForeign[sym]; !dup {
+				seenBoxedForeign[sym] = struct{}{}
+				boxedForeignSyms = append(boxedForeignSyms, sym)
 			}
 		}
-		slices.Sort(boxedUnexpSyms)
+		slices.Sort(boxedForeignSyms)
 	}
-	writeU64(uint64(len(boxedUnexpSyms)))
-	for _, sym := range boxedUnexpSyms {
+	writeU64(uint64(len(boxedForeignSyms)))
+	for _, sym := range boxedForeignSyms {
 		writeStr(sym)
 		writeBool(!p.HasFunc(sym) || p.Func(sym).Reachable())
 	}

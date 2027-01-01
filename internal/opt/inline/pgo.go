@@ -56,6 +56,17 @@ func PGOInlineCostLimit(spec *target.Spec, pkgPath string) int32 {
 	return 0
 }
 
+// IsPGOHotFunc reports whether sym has hot CPU profile weight in the PGO
+// profile bound to spec.
+func IsPGOHotFunc(spec *target.Spec, sym string) bool {
+	prof := lookupBoundPGO(spec)
+	if prof == nil || sym == "" {
+		return false
+	}
+	return prof.FuncSelfFraction(sym) >= pgo.DefaultHotEdgeThreshold ||
+		prof.FuncCumFraction(sym) >= pgo.DefaultHotEdgeThreshold
+}
+
 func applyPGOBudget(
 	prof *pgo.Profile,
 	hotEdges map[string]uint64,

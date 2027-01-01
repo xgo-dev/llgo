@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
@@ -108,108 +107,6 @@ func toLinkerOptLevel(lvl build.OptLevel) string {
 	default:
 		return ""
 	}
-}
-
-// pkgReleaseTracker reference-counts live GoIR package consumers during Stage
-// 4-6 codegen so each package's frozen *goir.Package is released as soon as
-// both its own midend and every importing midend finish, reusing prep.transDepsByPkg.
-type pkgReleaseTracker struct {
-	prep       *preparedBuild
-	remaining  map[string]*atomic.Int32
-	hasRuntime bool
-}
-
-func newPkgReleaseTracker(prep *preparedBuild) *pkgReleaseTracker {
-	if prep == nil || len(prep.reachableOrder) == 0 {
-		return nil
-	}
-	rem := make(map[string]*atomic.Int32, len(prep.reachableOrder))
-	for _, p := range prep.reachableOrder {
-		c := &atomic.Int32{}
-		c.Store(1) // Package's own midend action.
-		rem[p] = c
-	}
-	hasRuntime := rem["runtime"] != nil
-	for _, p := range prep.reachableOrder {
-		sawRT := p == "runtime"
-		for _, dep := range prep.transDepsByPkg[p] {
-			if dep == p {
-				continue
-			}
-			if c := rem[dep]; c != nil {
-				c.Add(1)
-				if dep == "runtime" {
-					sawRT = true
-				}
-			}
-		}
-		if hasRuntime && !sawRT {
-			rem["runtime"].Add(1)
-		}
-	}
-	return &pkgReleaseTracker{prep: prep, remaining: rem, hasRuntime: hasRuntime}
-}
-
-func (t *pkgReleaseTracker) done(pkgPath string) {
-	if t == nil {
-		return
-	}
-	releaseIfZero := func(p string) {
-		if c := t.remaining[p]; c != nil && c.Add(-1) == 0 {
-			if l2 := t.prep.l2ByPkg[p]; l2 != nil {
-				if t.prep.facts != nil && t.prep.facts.IsSharedStdPkg(p) {
-					if l2.exportSaved.Load() {
-						l2.releaseFullPkg()
-					}
-					return
-				}
-				l2.releasePkg()
-			}
-		}
-	}
-	releaseIfZero(pkgPath)
-	sawRT := pkgPath == "runtime"
-	for _, dep := range t.prep.transDepsByPkg[pkgPath] {
-		if dep == pkgPath {
-			continue
-		}
-		releaseIfZero(dep)
-		if dep == "runtime" {
-			sawRT = true
-		}
-	}
-	if t.hasRuntime && !sawRT {
-		releaseIfZero("runtime")
-	}
-}
-
-func releaseAllL2Pkgs(prep *preparedBuild) {
-	if prep == nil {
-		return
-	}
-	for p, l2 := range prep.l2ByPkg {
-		if prep.facts != nil && prep.facts.IsSharedStdPkg(p) {
-			if l2.exportSaved.Load() {
-				l2.releaseFullPkg()
-			}
-			continue
-		}
-		l2.releasePkg()
-	}
-}
-
-func releasePreparedForLink(prep *preparedBuild) {
-	if prep == nil {
-		return
-	}
-	releaseAllL2Pkgs(prep)
-	prep.l2ByPkg = nil
-	prep.facts = nil
-	prep.factsEncoding = nil
-	prep.nodeByPkg = nil
-	prep.transDepsByPkg = nil
-	prep.effectiveOverlay = nil
-	prep.pkgOverrides = nil
 }
 
 func validateBuildConfig(cfg build.Config) error {

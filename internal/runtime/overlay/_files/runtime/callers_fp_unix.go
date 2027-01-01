@@ -73,6 +73,7 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 	remSkip := skip
 	written := 0
 	seenWorkerEntry := false
+	skipOutlineParent := ""
 	var logical [rtMaxInlineDepth]rtLogicalFrame
 
 	// Single-entry stack-local cache collapses repeated identical return PCs
@@ -99,7 +100,7 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 			break
 		}
 
-		if retPC == lastRetPC && lastKind != 0 {
+		if skipOutlineParent == "" && retPC == lastRetPC && lastKind != 0 {
 			if lastWorker {
 				seenWorkerEntry = true
 			}
@@ -138,7 +139,7 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 			}
 		} else {
 			rpc64 := uint64(retPC)
-			canCache := rpc64 <= rtCallersPCMask
+			canCache := skipOutlineParent == "" && rpc64 <= rtCallersPCMask
 			var cacheSlot uintptr
 			cacheHit := false
 			if canCache {
@@ -208,8 +209,12 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 						if canCache {
 							rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindCoroStop<<rtCallersKindShift)|rtCallersFlagSchedResume)
 						}
-						rtAppendResumedGoroutineTail(pc, &remSkip, &written)
+						rtAppendResumedGoroutineTailSkip(pc, &remSkip, &written, skipOutlineParent)
 						return written, true
+					}
+					isOutline := pe.flags&pclnFlagOutline != 0
+					if isOutline {
+						canCache = false
 					}
 					isWorker := workerEntry != 0 && pe.fnAddr == workerEntry
 					if isWorker {
@@ -241,26 +246,46 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 
 					// Fast path: compact v2 PCLN entry with no inlined calls (hdr & 4 == 0).
 					if pe.flags&pclnFlagCompact != 0 && pe.payload != nil && (*(*byte)(pe.payload)&4) == 0 {
-						lastRetPC = retPC
-						lastEmitPC = outPC
-						lastMain = isMain
-						lastWorker = isWorker
+						if isOutline || skipOutlineParent != "" {
+							lastRetPC = 0
+							lastKind = 0
+						} else {
+							lastRetPC = retPC
+							lastEmitPC = outPC
+							lastMain = isMain
+							lastWorker = isWorker
+						}
 						if pe.flags&pclnFlagSkip == 0 {
-							lastKind = 1
-							if canCacheEmit {
-								rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindEmit<<rtCallersKindShift)|emitFlags)
+							suppressed := false
+							if skipOutlineParent != "" {
+								curName := rtPCLNEntryName(pe)
+								suppressed = curName == skipOutlineParent
+								skipOutlineParent = ""
 							}
-							if remSkip > 0 {
-								remSkip--
-							} else {
-								pc[written] = outPC
-								written++
-								if written >= len(pc) {
-									return written, true
+							if !suppressed {
+								if !isOutline && canCacheEmit {
+									lastKind = 1
+									rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindEmit<<rtCallersKindShift)|emitFlags)
+								} else if !isOutline && lastRetPC != 0 {
+									lastKind = 1
+								}
+								if remSkip > 0 {
+									remSkip--
+								} else {
+									pc[written] = outPC
+									written++
+									if written >= len(pc) {
+										return written, true
+									}
+								}
+								if isOutline {
+									skipOutlineParent = rtPCLNEntryName(pe)
 								}
 							}
 						} else {
-							lastKind = 2
+							if lastRetPC != 0 {
+								lastKind = 2
+							}
 							if canCache {
 								rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindSkip<<rtCallersKindShift)|cflags)
 							}
@@ -276,25 +301,39 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 						}
 					} else {
 						nLog := rtPCLNExpandAt(pe, queryPC, &logical)
-						lastRetPC = retPC
-						lastEmitPC = outPC
-						lastMain = isMain
-						lastWorker = isWorker
+						if isOutline || skipOutlineParent != "" {
+							lastRetPC = 0
+							lastKind = 0
+						} else {
+							lastRetPC = retPC
+							lastEmitPC = outPC
+							lastMain = isMain
+							lastWorker = isWorker
+						}
 						if nLog > 1 {
 							nVPC := 0
 							for k := 0; k < nLog; k++ {
 								if rtIsSkipLogicalFunc(logical[k].name) {
 									continue
 								}
+								if skipOutlineParent != "" {
+									dup := logical[k].name == skipOutlineParent
+									skipOutlineParent = ""
+									if dup {
+										continue
+									}
+								}
 								vPC := rtInternVirtFrame(queryPC, uint32(k), logical[k]) + 1
 								lastVPCs[nVPC] = vPC
 								nVPC++
 							}
 							lastNVPC = nVPC
-							if nVPC > 0 {
-								lastKind = 3
-							} else {
-								lastKind = 2
+							if lastRetPC != 0 {
+								if nVPC > 0 {
+									lastKind = 3
+								} else {
+									lastKind = 2
+								}
 							}
 							for k := 0; k < nVPC; k++ {
 								if remSkip > 0 {
@@ -307,6 +346,9 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 									}
 								}
 							}
+							if isOutline && pe.flags&pclnFlagSkip == 0 {
+								skipOutlineParent = rtPCLNEntryName(pe)
+							}
 						} else {
 							var name string
 							if nLog == 1 {
@@ -315,21 +357,35 @@ func rtCallersFastFP(skip int, pc []uintptr) (int, bool) {
 								name = rtPCLNEntryName(pe)
 							}
 							if pe.flags&pclnFlagSkip == 0 && !rtIsSkipLogicalFunc(name) {
-								lastKind = 1
-								if canCacheEmit {
-									rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindEmit<<rtCallersKindShift)|emitFlags)
+								suppressed := false
+								if skipOutlineParent != "" {
+									suppressed = name == skipOutlineParent
+									skipOutlineParent = ""
 								}
-								if remSkip > 0 {
-									remSkip--
-								} else {
-									pc[written] = outPC
-									written++
-									if written >= len(pc) {
-										return written, true
+								if !suppressed {
+									if lastRetPC != 0 {
+										lastKind = 1
+									}
+									if canCacheEmit {
+										rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindEmit<<rtCallersKindShift)|emitFlags)
+									}
+									if remSkip > 0 {
+										remSkip--
+									} else {
+										pc[written] = outPC
+										written++
+										if written >= len(pc) {
+											return written, true
+										}
+									}
+									if isOutline {
+										skipOutlineParent = name
 									}
 								}
 							} else {
-								lastKind = 2
+								if lastRetPC != 0 {
+									lastKind = 2
+								}
 								if canCache {
 									rtAtomicStoreRelaxed64(&rtCallersFastCache[cacheSlot], rpc64|(rtCallersKindSkip<<rtCallersKindShift)|cflags)
 								}
