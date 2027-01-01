@@ -229,3 +229,28 @@ func TestCGUCodecRejectsCorruptInput(t *testing.T) {
 	reject(seal(bad))
 	reject(seal(binary.AppendVarint(bytes.Clone(payload[:typeCount]), 1<<32)))
 }
+
+func TestCGULLVMI64AlignCodecAndClone(t *testing.T) {
+	c := NewCGU("arm32", 4)
+	c.LLVMI64Align = 8
+	f64 := c.AddType(PhysF64, 8, 4)
+	if got := c.Type(f64).LLVMNaturalAlign(); got != 8 {
+		t.Fatalf("PhysF64.LLVMNaturalAlign = %d, want 8", got)
+	}
+	cloned := c.CloneMutable()
+	if cloned.LLVMI64Align != 8 || cloned.Type(f64).LLVMNaturalAlign() != 8 {
+		t.Fatalf("CloneMutable lost LLVMI64Align: got %d", cloned.LLVMI64Align)
+	}
+	c.Freeze()
+	raw, err := EncodeCGU(c)
+	if err != nil {
+		t.Fatalf("EncodeCGU: %v", err)
+	}
+	got, err := DecodeCGU(raw)
+	if err != nil {
+		t.Fatalf("DecodeCGU: %v", err)
+	}
+	if got.LLVMI64Align != 8 || got.Type(f64).LLVMNaturalAlign() != 8 {
+		t.Fatalf("DecodeCGU LLVMI64Align = %d, want 8", got.LLVMI64Align)
+	}
+}

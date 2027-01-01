@@ -512,3 +512,123 @@ func TestLowerStdAtomicIntrinsics(t *testing.T) {
 		t.Fatal("wasip1/wasm must not lower sync/atomic.LoadInt32")
 	}
 }
+
+func TestTryLowerMathBitsDivRemTargetGating(t *testing.T) {
+	type targetCase struct {
+		goos, goarch string
+		want64       bool
+		wantWord     bool
+		want32       bool
+	}
+	for _, tc := range []targetCase{
+		{"linux", "amd64", true, true, true},
+		{"darwin", "arm64", false, false, true},
+		{"wasip1", "wasm", false, false, true},
+		{"linux", "386", false, true, true},
+	} {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			spec, err := target.Resolve(tc.goos, tc.goarch, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, sym := range []string{
+				"math/bits.Div64", "math/bits.Rem64",
+				"math/bits.Div32", "math/bits.Rem32",
+				"math/bits.Div", "math/bits.Rem",
+			} {
+				pkg, cgu, lirFn, b0, em, vm, _ := buildRuntimeIntrinsicTestEmitter(t, spec)
+				u64Pair := cgu.AddStructType(16, 8, false, em.I64T, em.I64T)
+				em.U64Pair = func() lir.TypeID { return u64Pair }
+				tuples := make(map[ssa.ValueID][]ssa.ValueID)
+				em.BindTuple = func(v goir.Value, vals []ssa.ValueID) { tuples[v.ID()] = vals }
+
+				u64T := pkg.AddBasicType(goir.TypeUint64)
+				u32T := pkg.AddBasicType(goir.TypeUint32)
+				uintT := pkg.AddBasicType(goir.TypeUint)
+				var argT goir.TypeID
+				var lirT lir.TypeID
+				var want bool
+				isRem := strings.Contains(sym, ".Rem")
+				switch sym {
+				case "math/bits.Div64", "math/bits.Rem64":
+					argT, lirT, want = u64T, em.I64T, tc.want64
+				case "math/bits.Div32", "math/bits.Rem32":
+					argT, lirT, want = u32T, em.I32T, tc.want32
+				default:
+					argT, lirT, want = uintT, em.WordT, tc.wantWord
+				}
+				sig := pkg.AddFuncType([]goir.TypeID{argT, argT, argT}, nil, directive.CallConvGo, false)
+				fb := pkg.NewFuncBuilder("example.divCaller", sig)
+				gb := fb.NewBlock()
+				var resTypes []goir.TypeID
+				if isRem {
+					resTypes = []goir.TypeID{argT}
+				} else {
+					resTypes = []goir.TypeID{argT, argT}
+				}
+				p0, p1, p2 := fb.Param(0), fb.Param(1), fb.Param(2)
+				_, _ = gb.AddCall(fb.InitMem(), pkg.AddSymbol(sym), resTypes, p0, p1, p2)
+				gb.Set(goir.Ret())
+				pkg.AddFunc(fb)
+				pkg.Freeze()
+				goFn := pkg.Func("example.divCaller")
+				var callVal goir.Value
+				for vi := range goFn.BlockAt(0).NumValues() {
+					if v := goFn.BlockAt(0).Value(vi); v.Op() == goir.OpCall {
+						callVal = v
+						break
+					}
+				}
+				vm[p0] = lirFn.AddValue(b0, lir.OpParam, lirT, 0, "hi")
+				vm[p1] = lirFn.AddValue(b0, lir.OpParam, lirT, 1, "lo")
+				vm[p2] = lirFn.AddValue(b0, lir.OpParam, lirT, 2, "y")
+
+				got := em.TryLowerStdIntrinsic(callVal, sym)
+				if got != want {
+					t.Fatalf("%s/%s TryLowerStdIntrinsic(%s) = %v, want %v", tc.goos, tc.goarch, sym, got, want)
+				}
+				if !want {
+					continue
+				}
+				var hasDivide, hasOverflow, hasHWDiv, hasUDiv, hasURem bool
+				for bi := range lirFn.NumBlocks() {
+					blk := lirFn.BlockAt(bi)
+					for vi := range blk.NumValues() {
+						v := blk.Value(vi)
+						if v.Op == lir.OpCall && v.AuxSym == "runtime.panicdivide" {
+							hasDivide = true
+						}
+						if v.Op == lir.OpCall && v.AuxSym == "runtime.panicoverflow" {
+							hasOverflow = true
+						}
+						if v.Op == lir.OpHWIntrinsic && lir.HWIntrinsic(v.AuxInt) == lir.HWUDivRemFull {
+							hasHWDiv = true
+						}
+						if v.Op == lir.OpUDiv {
+							hasUDiv = true
+						}
+						if v.Op == lir.OpURem {
+							hasURem = true
+						}
+					}
+				}
+				if !hasDivide {
+					t.Fatalf("%s/%s %s missing runtime.panicdivide guard", tc.goos, tc.goarch, sym)
+				}
+				if isRem && hasOverflow {
+					t.Fatalf("%s/%s %s must NOT emit runtime.panicoverflow", tc.goos, tc.goarch, sym)
+				}
+				if !isRem && !hasOverflow {
+					t.Fatalf("%s/%s %s missing runtime.panicoverflow guard", tc.goos, tc.goarch, sym)
+				}
+				is64Op := lirT == em.I64T
+				if is64Op && !hasHWDiv {
+					t.Fatalf("%s/%s %s expected HWUDivRemFull", tc.goos, tc.goarch, sym)
+				}
+				if !is64Op && (hasHWDiv || !hasURem || (!isRem && !hasUDiv)) {
+					t.Fatalf("%s/%s %s expected portable i64 udiv/urem (hw=%v udiv=%v urem=%v)", tc.goos, tc.goarch, sym, hasHWDiv, hasUDiv, hasURem)
+				}
+			}
+		})
+	}
+}

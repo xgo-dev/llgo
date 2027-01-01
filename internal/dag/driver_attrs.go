@@ -87,6 +87,9 @@ func (d *Driver) prepareProgramSummaries(
 	if err != nil {
 		return nil, nil, metrics, err
 	}
+	if diskCache != d.diskCache {
+		defer diskCache.Close()
+	}
 	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
 	defer diskWriter.Close()
 	sched := d.newSessionScheduler(cfg.Jobs)

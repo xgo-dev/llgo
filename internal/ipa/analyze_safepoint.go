@@ -317,6 +317,9 @@ func (a *analyzeState) walkSafepointGraph(
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
 		if isPureStdIntrinsic(fs.Sym) {
+			if isStdIntrinsicMayPanic(fs.Sym) {
+				onSeed(uid, spBitPanic, "std intrinsic trap", "")
+			}
 			continue
 		}
 		if fs.IsDecl && isArchSIMDIntrinsic(fs.Sym) {
@@ -360,6 +363,9 @@ func (a *analyzeState) walkSafepointGraph(
 
 		for _, c := range fs.DirectCalls {
 			if c == "" || isPureStdIntrinsic(c) {
+				if isStdIntrinsicMayPanic(c) {
+					onSeed(uid, spBitPanic, "std intrinsic trap", c)
+				}
 				continue
 			}
 			if goir.IsNoReturnTrapSym(c) {

@@ -265,6 +265,8 @@ func (e *emitter) emitHWIntrinsic(fs *funcState, v *lir.Value) error {
 	switch base {
 	case "umul.full":
 		return e.emitUMulFull(fs, v, retTy)
+	case "udivrem.full":
+		return e.emitUDivRemFull(fs, v, retTy)
 	case "trap", "debugtrap":
 		sym = "llvm." + base
 		if err := appendArgs(); err != nil {
@@ -418,5 +420,25 @@ func (e *emitter) emitUMulFull(fs *funcState, v *lir.Value, retTy string) error 
 	fmt.Fprintf(&e.out, "  %s = trunc %s %s to %s\n", loVal, wideTy, prod, opTy)
 	fmt.Fprintf(&e.out, "  %s = insertvalue %s poison, %s %s, 0\n", s0, retTy, opTy, hiVal)
 	fmt.Fprintf(&e.out, "  %s = insertvalue %s %s, %s %s, 1\n", fs.valExpr[int(v.ID)], retTy, s0, opTy, loVal)
+	return nil
+}
+
+// emitUDivRemFull lowers HWUDivRemFull(hi, lo, y) -> { quo, rem } to a single
+// x86-64 hardware 128-by-64 unsigned `divq` instruction. Callers in Stage 6
+// guarantee y != 0 and hi < y before reaching this op so `divq` cannot #DE.
+func (e *emitter) emitUDivRemFull(fs *funcState, v *lir.Value, retTy string) error {
+	if !e.rt.isX86_64 {
+		return fmt.Errorf("llvm: %s %s udivrem.full requires x86_64 target (triple=%s)", fs.fn.Spec.Sym, v, e.rt.triple)
+	}
+	if v.NumArgs() != 3 {
+		return fmt.Errorf("llvm: %s %s udivrem.full requires 3 args (hi, lo, y), got %d", fs.fn.Spec.Sym, v, v.NumArgs())
+	}
+	hi, lo, y := v.Arg(0), v.Arg(1), v.Arg(2)
+	if hi.Type().Kind() != lir.PhysI64 || lo.Type().Kind() != lir.PhysI64 || y.Type().Kind() != lir.PhysI64 {
+		return fmt.Errorf("llvm: %s %s udivrem.full requires i64 operands", fs.fn.Spec.Sym, v)
+	}
+	fmt.Fprintf(&e.out,
+		"  %s = call %s asm \"divq $4\", \"={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}\"(i64 %s, i64 %s, i64 %s) nounwind memory(none)\n",
+		fs.valExpr[int(v.ID)], retTy, fs.valExpr[int(lo.ID)], fs.valExpr[int(hi.ID)], fs.valExpr[int(y.ID)])
 	return nil
 }

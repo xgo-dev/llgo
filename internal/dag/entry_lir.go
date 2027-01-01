@@ -197,7 +197,7 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		declareVoidGoFunc(sym)
 	}
 	declareVoidGoFunc(mainSym)
-	wantCheckUncaughtEH := opts.checkUncaughtEH && spec != nil && spec.IsFreestanding()
+	wantCheckUncaughtEH := opts.checkUncaughtEH && spec != nil && spec.UsesReturnFlagEH()
 	if wantCheckUncaughtEH {
 		declared["runtime.ehCheckUncaught"] = true
 		cgu.AddFunc(lir.FuncSpec{
@@ -337,6 +337,9 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	if opts.runMainSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
 		mainPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, mainSym)
 		callGo(opts.runMainSym, mainPtr.ID)
+		if wantCheckUncaughtEH {
+			callGo("runtime.ehCheckUncaught")
+		}
 	} else if opts.goJSMode && spec != nil && spec.IsWasm() {
 		mainPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, mainSym)
 		callGo("runtime.rtJSRunMain", mainPtr.ID)
@@ -577,7 +580,7 @@ func planExeEntryMain(
 	if isGoJSWasmSpec(prepared.spec) {
 		opts.goJSMode = true
 	}
-	if prepared.spec != nil && prepared.spec.IsFreestanding() &&
+	if prepared.spec != nil && prepared.spec.UsesReturnFlagEH() &&
 		(prepared.facts == nil || !prepared.facts.ClosedTypeDomain() ||
 			prepared.facts.ProgramCaps().RuntimeInitFlags&(goir.UsesPanic|goir.UsesConcurrency) != 0) {
 		opts.checkUncaughtEH = true

@@ -32,6 +32,9 @@ type rtMakeFuncRawArgs struct {
 //
 //	64-bit: ints@0 (64B), floats@64 (64B) = 128B
 //	32-bit: ints@0 (32B), floats@32 (64B) = 96B
+//
+// On 386, ints[7] (offset 28) carries the x87 float-return count (0..2)
+// read by emitReflectMakeFunc386 to push floats[0..n-1] onto st(0)/st(1).
 type rtMakeFuncRawRets struct {
 	ints   [8]uintptr
 	floats [8]uint64

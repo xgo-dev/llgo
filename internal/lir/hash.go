@@ -86,7 +86,7 @@ func (b *bufferedHasher) writeStr(s string) {
 // cguHashDomainTag versions the canonical CGU digest wire format.
 // Both (*CGU).ComputeHash and hashPlannedShard stream through cguHasher below,
 // guaranteeing bit-for-bit identical digests without duplicated wire encoders.
-const cguHashDomainTag = "llgo-lir-cgu-v7\x00"
+const cguHashDomainTag = "llgo-lir-cgu-v8\x00"
 
 var cguHashDomainTagBytes = []byte(cguHashDomainTag)
 
@@ -154,11 +154,12 @@ func (h *cguHasher) writeLoc(loc SrcLoc) {
 	h.bh.writeU64(uint64(loc.Col))
 }
 
-func (h *cguHasher) writeHeader(id string, addrSize int64, types []physTypeRecord) {
+func (h *cguHasher) writeHeader(id string, addrSize, llvmI64Align int64, types []physTypeRecord) {
 	bh := &h.bh
 	bh.writeBytes(cguHashDomainTagBytes)
 	bh.writeStr(id)
 	bh.writeU64(uint64(addrSize))
+	bh.writeU64(uint64(llvmI64Align))
 	bh.writeU64(uint64(len(types)))
 	for ti := range types {
 		r := &types[ti]
@@ -405,7 +406,7 @@ func (h *cguHasher) sum() [32]byte {
 // optional DWARF DebugInfo).
 func (c *CGU) ComputeHash() [32]byte {
 	h := newCGUHasher()
-	h.writeHeader(c.ID, c.AddrSize, c.types)
+	h.writeHeader(c.ID, c.AddrSize, c.LLVMI64Align, c.types)
 	h.bh.writeU64(uint64(len(c.Globals)))
 	for i := range c.Globals {
 		g := &c.Globals[i]
