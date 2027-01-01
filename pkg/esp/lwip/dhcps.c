@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
 /* Minimal bare-metal RFC 2131 DHCP Server over lwIP raw UDP PCB (port 67).
  *

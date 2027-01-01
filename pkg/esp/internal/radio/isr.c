@@ -1,4 +1,5 @@
 //go:build llgo && baremetal && esp32c3flash
+#if !defined(ESPRADIO_S31)
 
 #if defined(__riscv)
 #include <stdint.h>
@@ -282,5 +283,7 @@ void    *espradio_isr_ring_entry_queue(uint32_t idx) { return s_isr_ring_queue[i
 void    *espradio_isr_ring_entry_item(uint32_t idx)  { return s_isr_ring_items[idx]; }
 uint32_t espradio_isr_ring_drops(void) { return s_isr_ring_drops; }
 
+
+#endif
 
 #endif

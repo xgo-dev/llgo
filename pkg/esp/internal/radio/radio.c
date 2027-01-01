@@ -1,4 +1,5 @@
 //go:build llgo && baremetal && esp32c3flash
+#if !defined(ESPRADIO_S31)
 
 #if defined(__riscv)
 #include "sdkconfig.h"
@@ -666,5 +667,7 @@ esp_err_t espradio_raw_tx_track(void) {
 
 uint32_t espradio_raw_frames_sent(void) { return espradio_tx_ok; }
 uint32_t espradio_raw_frames_failed(void) { return espradio_tx_fail; }
+
+#endif
 
 #endif

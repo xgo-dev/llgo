@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
 /* sys_arch.c - lwIP OS-mode adapter for the ESP32-C3 bare-metal espradio OSAL.
  *

@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
 /* lwip's PSRAM heap: the pool the mem.c mem_clib_* seam routes the stack's
  * allocations through (lwipopts.h defines mem_clib_malloc/free/calloc to the

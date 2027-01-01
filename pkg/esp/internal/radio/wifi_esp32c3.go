@@ -14,6 +14,8 @@ func CheckPrevException() {
 	cCheckRTCExc()
 }
 
+func targetAllowAP() bool { return false }
+
 func targetEnsureBoot() {}
 
 func targetInstallRadioHooks() {}

@@ -1,9 +1,10 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
 package radio
 
 // Bare-metal implementation of the llgo_wifi_* C ABI (ABI version 2) consumed
-// by pkg/esp/wifi on the esp32c3-flash target without FreeRTOS or ESP-IDF.
+// by pkg/esp/wifi on the C3 flash and S31 flash targets without FreeRTOS or
+// ESP-IDF.
 
 import (
 	_ "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
@@ -276,7 +277,7 @@ func llgo_wifi_set_mode(mode int32) int32 {
 	if rc := wificonfig.ValidateMode(mode); rc != 0 {
 		return rc
 	}
-	if mode != 1 {
+	if mode != 1 && !targetAllowAP() {
 		return espErrNotSupported
 	}
 	if rc := cSetMode(mode); rc != 0 {
@@ -307,7 +308,20 @@ func llgo_wifi_set_ap(ssid *uint8, ssidLen int32, pass *uint8, passLen int32,
 	if rc := wificonfig.ValidateAP(ssidLen, passLen, ssid == nil, pass == nil, channel, hidden, maxSTA, authMode); rc != 0 {
 		return rc
 	}
-	return espErrNotSupported
+	if !targetAllowAP() {
+		return espErrNotSupported
+	}
+	if wifiModeLock.Load() == 0 {
+		if rc := cSetMode(2); rc != 0 {
+			return rc
+		}
+		wifiMode.Store(2)
+	}
+	rc := cAPSetConfigExt(ssid, ssidLen, pass, passLen, channel, hidden, maxSTA, authMode)
+	if rc == 0 {
+		apConfigured.Store(1)
+	}
+	return rc
 }
 
 //export llgo_wifi_get_ap_config
@@ -408,9 +422,6 @@ func cSetMaxTxPower(qdbm int32) int32
 func llgo_wifi_set_max_tx_power(qdbm int32) int32 {
 	return cSetMaxTxPower(qdbm)
 }
-
-//go:linkname cEntropyReady C.espradio_entropy_ready
-func cEntropyReady() int32
 
 //export llgo_wifi_connect
 func llgo_wifi_connect() int32 {

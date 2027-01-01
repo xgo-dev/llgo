@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && esp32c3
+//go:build llgo && baremetal && (esp32c3 || esp32s31)
 
 /* Minimal stackful context for vendor C tasks on ESP32-C3.
  *
@@ -9,15 +9,15 @@
  * espradio_vtask_swap; yielding swaps back and lets the Go task goroutine
  * suspend normally on the scheduler stack.
  *
- * Only callee-saved integer registers are preserved: C3 is rv32imc with
- * soft-float, so there are no F registers to save.
+ * Callee-saved integer registers are always preserved; on RV32F targets
+ * (ESP32-S31) the callee-saved F registers and fcsr are saved too.
  */
 
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 
-#define VTASK_FRAME_SIZE 64u
+#define VTASK_FRAME_SIZE 112u
 #define VTASK_MAX_TASKS 16u
 #define VTASK_POOL_MAX 16u
 #define VTASK_CANARY 0xA5B35705u
@@ -93,7 +93,7 @@ static void espradio_vtask_entry(void *arg) {
 __attribute__((naked))
 void espradio_vtask_swap(uintptr_t *from_sp, uintptr_t *to_sp) {
     __asm__ volatile(
-        "addi sp, sp, -64\n"
+        "addi sp, sp, -112\n"
         "sw ra, 0(sp)\n"
         "sw s0, 4(sp)\n"
         "sw s1, 8(sp)\n"
@@ -108,6 +108,22 @@ void espradio_vtask_swap(uintptr_t *from_sp, uintptr_t *to_sp) {
         "sw s10, 44(sp)\n"
         "sw s11, 48(sp)\n"
         "sw a0, 52(sp)\n"
+#if defined(__riscv_flen) && __riscv_flen >= 32
+        "fsw fs0, 56(sp)\n"
+        "fsw fs1, 60(sp)\n"
+        "fsw fs2, 64(sp)\n"
+        "fsw fs3, 68(sp)\n"
+        "fsw fs4, 72(sp)\n"
+        "fsw fs5, 76(sp)\n"
+        "fsw fs6, 80(sp)\n"
+        "fsw fs7, 84(sp)\n"
+        "fsw fs8, 88(sp)\n"
+        "fsw fs9, 92(sp)\n"
+        "fsw fs10, 96(sp)\n"
+        "fsw fs11, 100(sp)\n"
+        "frcsr t0\n"
+        "sw t0, 104(sp)\n"
+#endif
         "sw sp, 0(a0)\n"
         "lw sp, 0(a1)\n"
         "lw ra, 0(sp)\n"
@@ -124,7 +140,23 @@ void espradio_vtask_swap(uintptr_t *from_sp, uintptr_t *to_sp) {
         "lw s10, 44(sp)\n"
         "lw s11, 48(sp)\n"
         "lw a0, 52(sp)\n"
-        "addi sp, sp, 64\n"
+#if defined(__riscv_flen) && __riscv_flen >= 32
+        "lw t0, 104(sp)\n"
+        "fscsr t0\n"
+        "flw fs0, 56(sp)\n"
+        "flw fs1, 60(sp)\n"
+        "flw fs2, 64(sp)\n"
+        "flw fs3, 68(sp)\n"
+        "flw fs4, 72(sp)\n"
+        "flw fs5, 76(sp)\n"
+        "flw fs6, 80(sp)\n"
+        "flw fs7, 84(sp)\n"
+        "flw fs8, 88(sp)\n"
+        "flw fs9, 92(sp)\n"
+        "flw fs10, 96(sp)\n"
+        "flw fs11, 100(sp)\n"
+#endif
+        "addi sp, sp, 112\n"
         "ret\n"
         ::: "memory"
     );

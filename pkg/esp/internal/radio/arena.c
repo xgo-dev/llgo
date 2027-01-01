@@ -1,4 +1,5 @@
 //go:build llgo && baremetal && esp32c3flash
+#if !defined(ESPRADIO_S31)
 
 #if defined(__riscv) || defined(ESPRADIO_HOST_TEST)
 #include <stdint.h>
@@ -406,5 +407,7 @@ void espradio_arena_stats(uint32_t *used, uint32_t *capacity) {
 }
 
 /* Note: malloc/calloc/free/realloc are already wrapped by llgo tinygogc. */
+
+#endif
 
 #endif

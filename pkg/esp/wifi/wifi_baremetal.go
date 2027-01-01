@@ -1,6 +1,6 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
-// The llgo_wifi_* symbols are exported by the C3 flash radio backend.
+// The llgo_wifi_* symbols are exported by the C3/S31 radio backend.
 package wifi
 
 import (

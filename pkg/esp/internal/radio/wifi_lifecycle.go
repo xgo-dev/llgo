@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
 package radio
 
@@ -34,7 +34,7 @@ func Enable(logLevel uint32) int32 {
 // in the target implementation.
 func Start() int32 {
 	mode := wifiMode.Load()
-	if mode != 0 && mode != 1 {
+	if mode != 0 && mode != 1 && !targetAllowAP() {
 		// Do not accept clients until the AP authentication path has entropy.
 		return espErrNotSupported
 	}

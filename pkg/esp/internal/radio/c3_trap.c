@@ -1,4 +1,5 @@
 //go:build llgo && baremetal && esp32c3flash
+#if !defined(ESPRADIO_S31)
 
 #if defined(__riscv)
 #include <stdint.h>
@@ -305,5 +306,7 @@ void espradio_c3_enable_wifi_isr(void) {
     }
     __asm__ volatile("fence iorw, iorw" ::: "memory");
 }
+
+#endif
 
 #endif

@@ -1,4 +1,5 @@
 //go:build llgo && baremetal && esp32c3flash
+#if !defined(ESPRADIO_S31)
 
 #if defined(__riscv) || defined(ESPRADIO_HOST_TEST)
 #include <stdarg.h>
@@ -237,5 +238,7 @@ void *__wrap__sbrk_r(void *reent, ptrdiff_t incr) {
     (void)reent;
     return __wrap__sbrk(incr);
 }
+
+#endif
 
 #endif

@@ -3,8 +3,8 @@
 package radio
 
 import (
-	_ "unsafe"
 	"unsafe"
+	_ "unsafe"
 )
 
 // The old bare-metal runtime exported llgo_current_task as getg(). The WiFi

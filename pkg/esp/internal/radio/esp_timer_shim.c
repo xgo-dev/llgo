@@ -1,4 +1,5 @@
 //go:build llgo && baremetal && esp32c3flash
+#if !defined(ESPRADIO_S31)
 
 #if defined(__riscv) || defined(ESPRADIO_HOST_TEST)
 #include <stdbool.h>
@@ -170,5 +171,7 @@ int espradio_esp_timer_poll_due(int max_fire) {
     }
     return fired;
 }
+
+#endif
 
 #endif

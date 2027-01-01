@@ -1,4 +1,5 @@
 //go:build llgo && baremetal && esp32c3flash
+#if !defined(ESPRADIO_S31)
 
 #if defined(__riscv)
 #include <stdint.h>
@@ -300,3 +301,5 @@ void *__wrap_malloc(size_t size) { return espradio_arena_alloc(size); }
 void *__wrap_calloc(size_t n, size_t size) { return espradio_arena_calloc(n, size); }
 void *__wrap_realloc(void *ptr, size_t size) { return espradio_arena_realloc(ptr, size); }
 void __wrap_free(void *ptr) { espradio_arena_free(ptr); }
+
+#endif

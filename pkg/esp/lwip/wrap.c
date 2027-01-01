@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
 /* wrap.c - tiny C entries the Go bridge calls; the bodies are one-liners so
  * the Go side does not need to know lwIP's headers. */

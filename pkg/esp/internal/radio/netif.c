@@ -1,4 +1,5 @@
 //go:build llgo && baremetal && esp32c3flash
+#if !defined(ESPRADIO_S31)
 
 #if defined(__riscv)
 #include "espradio.h"
@@ -291,5 +292,7 @@ void espradio_restore_rom_ptrs(void) {
 #endif
 }
 #include "netif_pure.c"
+
+#endif
 
 #endif

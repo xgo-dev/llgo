@@ -1,4 +1,5 @@
 //go:build llgo && baremetal && esp32c3flash
+#if !defined(ESPRADIO_S31)
 
 #if defined(__riscv)
 #include "esp_coexist_internal.h"
@@ -1488,5 +1489,7 @@ wifi_osi_funcs_t espradio_osi_funcs = {
     ._magic = ESP_WIFI_OS_ADAPTER_MAGIC,
 };
 
+
+#endif
 
 #endif

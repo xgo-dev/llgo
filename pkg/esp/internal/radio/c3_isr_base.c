@@ -1,4 +1,5 @@
 //go:build llgo && baremetal && esp32c3flash
+#if !defined(ESPRADIO_S31)
 
 #include <stdint.h>
 #include "espradio.h"
@@ -183,3 +184,5 @@ void espradio_bt_enable_hw_interrupts(void) {
 
     __asm__ volatile ("fence" ::: "memory");
 }
+
+#endif
