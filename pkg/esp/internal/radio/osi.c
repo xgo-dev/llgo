@@ -468,14 +468,10 @@ static uint32_t espradio_get_free_heap_size(void) {
     return 256 * 1024;
 }
 
+extern uint32_t esp_random(void);
+
 static uint32_t espradio_rand(void) {
-    static uint32_t s_rng = 0x9e3779b9u;
-    uint32_t t = (uint32_t)espradio_time_us_now();
-    s_rng ^= t + 0x85ebca6bu + (s_rng << 6) + (s_rng >> 2);
-    s_rng ^= s_rng << 13;
-    s_rng ^= s_rng >> 17;
-    s_rng ^= s_rng << 5;
-    return s_rng;
+    return esp_random();
 }
 
 static void espradio_dport_access_stall_other_cpu_start_wrap(void) {
@@ -674,17 +670,9 @@ static int espradio_nvs_erase_key(uint32_t handle, const char* key) {
 }
 
 static int espradio_get_random(uint8_t *buf, size_t len) {
-    if (!buf) {
-        return -1;
-    }
-    size_t i = 0;
-    while (i < len) {
-        uint32_t r = espradio_rand();
-        for (unsigned j = 0; j < 4 && i < len; j++, i++) {
-            buf[i] = (uint8_t)(r >> (j * 8));
-        }
-    }
-    return 0;
+    (void)buf;
+    /* Unlike esp_fill_random, the OSI callback can report failure. */
+    return len == 0 ? 0 : -1;
 }
 
 static int espradio_get_time(void *t) {

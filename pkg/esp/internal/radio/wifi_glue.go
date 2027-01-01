@@ -418,7 +418,8 @@ func llgo_wifi_set_max_tx_power(qdbm int32) int32 {
 
 //export llgo_wifi_connect
 func llgo_wifi_connect() int32 {
-	return cWiFiConnectInternal()
+	// The supplicant cannot authenticate without a trusted entropy source.
+	return espErrNotSupported
 }
 
 //export llgo_wifi_disconnect

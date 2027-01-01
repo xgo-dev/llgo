@@ -172,10 +172,23 @@ int __wrap_putchar(int c) {
 #define ESPRADIO_HALT_LOOP() __builtin_trap()
 #endif
 
-void __wrap_abort(void) {
+_Noreturn void __wrap_abort(void) {
     const char msg[] = "\n*** ABORT ***\n";
     raw_emit(msg, sizeof(msg) - 1);
     for (;;) { ESPRADIO_HALT_LOOP(); }
+}
+
+/* The supplicant uses these for authentication. Neither ABI has an
+ * error return, so a nonempty request must not return without entropy. */
+void esp_fill_random(void *buf, size_t len) {
+    (void)buf;
+    if (len != 0) {
+        __wrap_abort();
+    }
+}
+
+uint32_t esp_random(void) {
+    __wrap_abort();
 }
 
 void __wrap__exit(int code) {

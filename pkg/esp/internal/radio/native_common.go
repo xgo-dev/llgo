@@ -57,9 +57,6 @@ func cWiFiStop() int32
 //go:linkname cSTASetConfig C.espradio_sta_set_config
 func cSTASetConfig(ssid *byte, ssidLen int32, pwd *byte, pwdLen int32) int32
 
-//go:linkname cWiFiConnectInternal C.esp_wifi_connect_internal
-func cWiFiConnectInternal() int32
-
 //go:linkname cWiFiDisconnectInternal C.espradio_c3_wifi_disconnect
 func cWiFiDisconnectInternal() int32
 

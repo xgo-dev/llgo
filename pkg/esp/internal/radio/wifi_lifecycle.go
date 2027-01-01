@@ -33,7 +33,12 @@ func Enable(logLevel uint32) int32 {
 // published before or after the settle are target timing choices and are kept
 // in the target implementation.
 func Start() int32 {
-	if wifiMode.Load() == 0 {
+	mode := wifiMode.Load()
+	if mode != 0 && mode != 1 {
+		// Do not accept clients until the AP authentication path has entropy.
+		return espErrNotSupported
+	}
+	if mode == 0 {
 		if rc := cStartSTAMode(); rc != 0 {
 			return rc
 		}

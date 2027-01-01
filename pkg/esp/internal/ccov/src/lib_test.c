@@ -4,12 +4,15 @@
 #include "../../radio/lib.c"
 #include <assert.h>
 #include <limits.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 
 static char cap[4096];
 static size_t cap_len;
 static int write_calls;
+static jmp_buf abort_jump;
+static int expect_abort;
 
 ssize_t _write(int fd, const void *buf, size_t count) {
     (void)fd;
@@ -19,6 +22,7 @@ ssize_t _write(int fd, const void *buf, size_t count) {
         cap_len += count;
         cap[cap_len] = 0;
     }
+    if (expect_abort) longjmp(abort_jump, 1);
     return (ssize_t)count;
 }
 
@@ -159,6 +163,25 @@ int main(void) {
     CHECK(__wrap__sbrk(-1) == (void *)-1);
     CHECK(__wrap__sbrk(1 << 20) == (void *)-1);
     CHECK(__wrap__sbrk_r(NULL, 8) == (char *)a + 16);
+
+    /* Escape through the capture writer before the terminal halt. */
+    reset();
+    esp_fill_random(NULL, 0);
+    CHECK(write_calls == 0);
+    expect_abort = 1;
+    if (setjmp(abort_jump) == 0) {
+        uint8_t byte;
+        esp_fill_random(&byte, sizeof byte);
+        CHECK(0);
+    }
+    CHECK(expect("\n*** ABORT ***\n") == 0);
+    reset();
+    if (setjmp(abort_jump) == 0) {
+        (void)esp_random();
+        CHECK(0);
+    }
+    expect_abort = 0;
+    CHECK(expect("\n*** ABORT ***\n") == 0);
 
     printf("lib_test ok\n");
     return 0;
