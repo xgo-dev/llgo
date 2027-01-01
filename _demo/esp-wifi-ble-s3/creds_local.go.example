@@ -1,0 +1,9 @@
+//go:build creds_local
+
+package main
+
+var wifiSSID = "your-ssid"
+var wifiPass = "your-passphrase"
+
+var peerHost = "192.168.1.101"
+var sntpHost = "192.168.1.101"
