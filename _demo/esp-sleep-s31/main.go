@@ -15,8 +15,8 @@ func main() {
 		for i := 0; i < 5000; i++ {
 			time.Sleep(time.Millisecond)
 		}
-		close(done)
 		println("esp-sleep-s31: ticker done")
+		close(done)
 	}()
 	time.Sleep(10 * time.Millisecond)
 	println("esp-sleep-s31: 10ms done")
