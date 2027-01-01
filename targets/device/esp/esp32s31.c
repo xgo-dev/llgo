@@ -374,8 +374,6 @@ static inline int usb_serial_jtag_ll_write_txfifo(const uint8_t *buf, uint32_t w
 #define ESP_MWDT_FEED_REG (0x20580000u + 0x60)
 #define ESP_MWDT_WPROTECT_REG (0x20580000u + 0x64)
 
-// USB_SERIAL_JTAG base: ep1_conf.serial_in_ep_data_free lives at +0x4 bit 1.
-#define ESP_USB_SJ_BASE 0x20391000u
 
 // UART0 fallback: boards whose only host link is the UART bridge wired to
 // UART0 never see a USB-Serial/JTAG packet. The ROM has already programmed
@@ -508,7 +506,8 @@ static void usb_serial_jtag_push(const uint8_t *buf, size_t len) {
  * Output is batched into stack chunks of up to 63 bytes instead of writing
  * byte by byte: each chunk needs one wr_done handshake with the host, so
  * batching removes most of that per-byte overhead. Chunks flush on newline
- * for interactive output, and _exit flushes anything left over.
+ * for interactive output, and the final partial chunk is flushed before
+ * returning.
  *
  * @param fd File descriptor (only 1 and 2 supported)
  * @param buf Data buffer to write
@@ -555,104 +554,26 @@ ssize_t _write(int fd, const void *buf, size_t count) {
 }
 
 // ============================================================================
-// Exit path fallback for real hardware
+// Final termination on ESP32-S31
 // ============================================================================
-// _exit comes from newlib's libsemihost archive (RISC-V semihosting
-// SYS_EXIT: a0=0x18 SYS_EXIT, a1=0x20026 ADP_Stopped_ApplicationExit, with
-// the uncompressed slli/ebreak/srai trap sequence). esp-emu and QEMU
-// (-semihosting) intercept that EBREAK and terminate cleanly.
-//
-// On real hardware there is no semihosting host: the EBREAK raises a
-// breakpoint exception (mcause=3). This device file installs a chained trap
-// at boot that recognizes the semihosting sequence by the magic slli in
-// front of the faulting EBREAK and parks the core in a clean WFI halt with
-// every watchdog disarmed, instead of falling into the ROM exception
-// handler (which spins until a watchdog reset reboots the program). Every
-// other exception/interrupt chains to the handler that was in mtvec at
-// boot, so ordinary traps keep their existing behavior.
-//
-// The link order puts the libc archives before the extra-file objects, so a
-// strong _exit here would collide with the archive's definition; the trap
-// below is the device-side complement to the archive's exit.
-
-// The semihosting pair opens with the uncompressed 0x01f01013 (slli zero,
-// zero, 0x1f). Its high halfword 0x01f0 identifies the sequence: the trap
-// loads it with a 2-byte-aligned lhu because RISC-V only guarantees 2-byte
-// instruction alignment, so the sequence may start at an address that is not
-// 4-byte aligned when preceded by compressed instructions.
-#define ESP_SEMIHOST_SLII_HIGH 0x01f0u
-
-// Bounded host-drain window in the exit trap (same rationale as
-// USB_SJ_FLUSH_SPIN: a few USB frames, and it never runs under esp-emu/QEMU
-// because the semihosting host terminates the process at the EBREAK).
-#define ESP_TRAP_DRAIN_SPIN 1500000
-
-// Clean halt on real hardware: the exit trap lands here once the last USB
-// packet has had its bounded drain window. Re-disarm every watchdog the
-// boot constructor disarmed and sleep the core with WFI, so the board
-// stays powered and quiet with its state intact instead of rebooting into
-// a reset loop. Emulator runs never reach it: their semihosting host ends
-// the process at the EBREAK itself.
-__attribute__((used, noreturn)) static void esp_baremetal_halt(void) {
+// crt0 calls newlib's exit when main returns. Keep its cleanup, but provide
+// the final _exit here: the libsemihost fallback executes ebreak, which is
+// not a valid way to terminate on a board without a debugger.
+__attribute__((noreturn)) static void esp_baremetal_halt(void) {
     esp_disable_hp_wdt();
-    // Commit the MMIO writes before sleeping: the WDT config registers
-    // latch asynchronously, and the WFI park must not be cut short by a
-    // watchdog that is still counting down.
     __asm__ volatile("fence iorw, iorw" ::: "memory");
     for (;;) {
         __asm__ volatile("wfi");
     }
 }
 
-// Previous (ROM) mtvec, saved at boot for chaining. `used` keeps the
-// definition in the object: the only reader is the naked trap's assembly,
-// which the optimizer cannot see.
-__attribute__((used)) static uint32_t esp_prev_mtvec;
-
-__attribute__((naked, aligned(64))) static void esp_trap_handler(void) {
-    __asm__ volatile(
-        "addi sp, sp, -24\n"
-        "sw a0, 0(sp)\n"
-        "sw a1, 4(sp)\n"
-        "sw a2, 8(sp)\n"
-        "sw t0, 12(sp)\n"
-        "sw t1, 16(sp)\n"
-        "csrr a0, mcause\n"
-        "bltz a0, 2f\n" // interrupts chain to the previous handler
-        "andi a0, a0, 0x1f\n" // CLIC keeps state in mcause's upper bits
-        "li a1, 3\n" // EXCAUSE_BREAKPOINT
-        "bne a0, a1, 2f\n"
-        "csrr a0, mepc\n"
-        "lhu a1, -2(a0)\n" // high half of the slli in front of the EBREAK
-        "li a2, %0\n"
-        "bne a1, a2, 2f\n" // not our semihosting exit: chain
-        // Semihosting exit without a semihosting host. Give the USB host a
-        // bounded window to drain the last flushed packet (ep1_conf
-        // serial_in_ep_data_free), then clean-halt the core.
-        "li a0, %1\n"
-        "li a3, %2\n"
-        "3: lw a1, 4(a0)\n"
-        "andi a1, a1, 2\n" // serial_in_ep_data_free
-        "bnez a1, 4f\n"
-        "addi a3, a3, -1\n"
-        "bnez a3, 3b\n"
-        "4: andi sp, sp, -16\n" // the interrupted frame is never resumed
-        "call esp_baremetal_halt\n"
-        "1: wfi\n" // unreachable park, keeps the fallthrough defined
-        "j 1b\n"
-        "2: la t0, esp_prev_mtvec\n"
-        "lw t0, 0(t0)\n"
-        "sw t0, 20(sp)\n" // park the chain target above the saved set
-        "lw a0, 0(sp)\n"
-        "lw a1, 4(sp)\n"
-        "lw a2, 8(sp)\n"
-        "lw t0, 12(sp)\n"
-        "lw t1, 16(sp)\n"
-        "lw t0, 20(sp)\n" // reload the chain target last: t0 jumps
-        "addi sp, sp, 24\n"
-        "jr t0\n"
-        :
-        : "i"(ESP_SEMIHOST_SLII_HIGH), "i"(ESP_USB_SJ_BASE), "i"(ESP_TRAP_DRAIN_SPIN));
+__attribute__((noreturn)) void _exit(int status) {
+    (void)status;
+    // Give the host a bounded window to drain the final USB packet before
+    // parking, even if nothing is attached to the console.
+    for (uint32_t i = 0; i < 1500000u && !usb_serial_jtag_ll_txfifo_writable(); i++) {
+    }
+    esp_baremetal_halt();
 }
 
 // ============================================================================
@@ -765,7 +686,7 @@ static void esp_s31_boot_cpu_320mhz(void) {
     ((void (*)(uint32_t))ESP_S31_ROM_ETS_UPDATE_CPU_FREQ)(320u);
 }
 
-// Boot hook: disarm the ROM-armed watchdogs and install the exit trap.
+// Boot hook: disarm the ROM-armed watchdogs.
 // crt0 runs .init_array constructors before main, so this happens before
 // any Go code - the earliest hook the device C file can install.
 __attribute__((constructor)) static void esp_boot_early(void) {
@@ -773,13 +694,6 @@ __attribute__((constructor)) static void esp_boot_early(void) {
     esp_open_apm_pms();
     esp_probe_cycle_count();
     esp_disable_hp_wdt();
-    uint32_t prev;
-    __asm__ volatile("csrr %0, mtvec" : "=r"(prev));
-    // Chaining assumes the boot-time mtvec is a direct-mode handler (the ROM
-    // installs one). If a vectored handler ever ran before this constructor,
-    // the chained jump would lose its per-cause offset dispatch.
-    esp_prev_mtvec = prev & ~3u;
-    __asm__ volatile("csrw mtvec, %0" : : "r"(esp_trap_handler));
 }
 
 #ifdef __cplusplus
@@ -800,11 +714,7 @@ int32_t llgo_baremetal_write(uintptr_t fd, const void *p, int32_t n) {
 
 void llgo_baremetal_abort(int32_t code) {
     (void)code;
-    esp_disable_hp_wdt();
-    __asm__ volatile("fence iorw, iorw" ::: "memory");
-    for (;;) {
-        __asm__ volatile("wfi");
-    }
+    esp_baremetal_halt();
 }
 
 static uint32_t esp_s31_board_cycle(void) {
