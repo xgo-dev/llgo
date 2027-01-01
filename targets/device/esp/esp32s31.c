@@ -733,7 +733,22 @@ static uint32_t s31_clock_rem;
 static uint64_t s31_clock_ns;
 static int s31_clock_started;
 
-static void s31_clock_advance(void) {
+/* Mask local interrupts while the clock state is updated. The helpers are
+ * core-0 only: core-1 jobs must not call time.Now/clock helpers (the S31
+ * scheduler contract already keeps core 1 out of Go runtime code). */
+static uint32_t s31_clock_lock(void) {
+    uint32_t prev;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(prev) :: "memory");
+    return prev & 8u;
+}
+
+static void s31_clock_unlock(uint32_t prev) {
+    if (prev & 8u) {
+        __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+    }
+}
+
+static void s31_clock_advance_locked(void) {
     uint32_t now = esp_s31_board_cycle();
     uint32_t rate = s31_ticks_per_us ? s31_ticks_per_us : 320u;
     if (!s31_clock_started) {
@@ -753,15 +768,20 @@ void llgoS31SetTicksPerUs(unsigned int mhz) {
     if (mhz == 0) {
         return;
     }
+    uint32_t state = s31_clock_lock();
     if (s31_clock_started) {
-        s31_clock_advance();
+        s31_clock_advance_locked();
     }
     s31_ticks_per_us = mhz;
+    s31_clock_unlock(state);
 }
 
 int64_t llgo_baremetal_nanotime(void) {
-    s31_clock_advance();
-    return (int64_t)s31_clock_ns;
+    uint32_t state = s31_clock_lock();
+    s31_clock_advance_locked();
+    int64_t ns = (int64_t)s31_clock_ns;
+    s31_clock_unlock(state);
+    return ns;
 }
 
 void llgo_baremetal_sleep_ns(int64_t ns) {

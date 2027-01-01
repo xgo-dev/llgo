@@ -352,7 +352,19 @@ static uint32_t s3_clock_rem;
 static uint64_t s3_clock_ns;
 static int s3_clock_started;
 
-static void s3_clock_advance(void) {
+/* Mask interrupts while the 32-bit CCOUNT accumulator and rate are updated:
+ * the level-2 BT ISR can reach the timer hook through the vendor blob. */
+static uint32_t s3_clock_lock(void) {
+    uint32_t state;
+    __asm__ volatile("rsil %0, 15" : "=r"(state) :: "memory");
+    return state;
+}
+
+static void s3_clock_unlock(uint32_t state) {
+    __asm__ volatile("wsr %0, ps; rsync" :: "r"(state) : "memory");
+}
+
+static void s3_clock_advance_locked(void) {
     uint32_t now = esp_s3_board_ccount();
     uint32_t rate = llgoS3TicksPerUs ? llgoS3TicksPerUs : 240u;
     if (!s3_clock_started) {
@@ -372,15 +384,20 @@ void llgoS3SetTicksPerUs(unsigned int mhz) {
     if (mhz == 0) {
         return;
     }
+    uint32_t state = s3_clock_lock();
     if (s3_clock_started) {
-        s3_clock_advance();
+        s3_clock_advance_locked();
     }
     llgoS3TicksPerUs = mhz;
+    s3_clock_unlock(state);
 }
 
 int64_t llgo_baremetal_nanotime(void) {
-    s3_clock_advance();
-    return (int64_t)s3_clock_ns;
+    uint32_t state = s3_clock_lock();
+    s3_clock_advance_locked();
+    int64_t ns = (int64_t)s3_clock_ns;
+    s3_clock_unlock(state);
+    return ns;
 }
 
 void llgo_baremetal_sleep_ns(int64_t ns) {
