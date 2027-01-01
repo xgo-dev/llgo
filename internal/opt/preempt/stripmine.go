@@ -18,6 +18,11 @@ const stripMineChunkDefault int64 = 65536
 // (> 64 SSA values) so each strip still finishes well under 1ms.
 const stripMineChunkLargeBody int64 = 4096
 
+// stripMineChunkNonBlockCall caps the strip chunk for counted loops whose
+// only calls are //llgo:nonblocking OpForeignCall so tight C-FFI loops compile
+// to a 3-instruction inner strip while remaining responsive to STW/sysmon.
+const stripMineChunkNonBlockCall int64 = 1024
+
 const stripMineLargeBodyMaxVals = 64
 
 type stripMineMode uint8
@@ -218,9 +223,10 @@ func analyzeStripMineLoop(
 		}
 	}
 
-	// Verify every body block is free of calls, safepoints, atomics, and panics
-	// that could delay completion of a strip, and size the chunk adaptively.
+	// Verify every body block is free of blocking calls, safepoints, atomics,
+	// and panics that could delay completion of a strip, and size the chunk.
 	bodyMemOp := false
+	hasNonBlockForeign := false
 	bodyVals := 0
 	for vi := range hBlk.NumValues() {
 		if hBlk.Value(vi).Op() != goir.OpPhi {
@@ -240,6 +246,10 @@ func analyzeStripMineLoop(
 			if !isStripMineSafeOp(v) {
 				return nil
 			}
+			if v.Op() == goir.OpForeignCall && v.HasFlag(goir.FlagNonBlock) {
+				hasNonBlockForeign = true
+				bodyMemOp = true
+			}
 			if v.Op() != goir.OpPhi {
 				bodyVals++
 				if v.IsMemory() {
@@ -249,7 +259,9 @@ func analyzeStripMineLoop(
 		}
 	}
 	chunk := stripMineChunkDefault
-	if bodyVals > stripMineLargeBodyMaxVals {
+	if hasNonBlockForeign {
+		chunk = stripMineChunkNonBlockCall
+	} else if bodyVals > stripMineLargeBodyMaxVals {
 		chunk = stripMineChunkLargeBody
 	}
 
@@ -344,8 +356,9 @@ func isStripMineSafeOp(v goir.Value) bool {
 		return false
 	}
 	switch v.Op() {
+	case goir.OpForeignCall:
+		return v.HasFlag(goir.FlagNonBlock) && v.SymName() != ""
 	case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect,
-		goir.OpForeignCall,
 		goir.OpAtomic, goir.OpIntrinsic, goir.OpLLVMIntrinsic,
 		goir.OpMapLookup, goir.OpMemCopy, goir.OpMemZero, goir.OpSliceCopy:
 		return false

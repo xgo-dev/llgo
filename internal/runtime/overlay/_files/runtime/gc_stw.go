@@ -281,6 +281,11 @@ func gcHasWakingMutators(self *mState) bool {
 		if mp == self {
 			continue
 		}
+		if rtDSimOn {
+			if dsimIsYieldParked(mp) {
+				continue
+			}
+		}
 		if int32(rtAtomicLoad32((*uint32)(unsafe.Pointer(&mp.cState)))) == mCStateSTWParked {
 			return true
 		}

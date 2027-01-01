@@ -2,6 +2,11 @@ package cgo
 
 import (
 	"context"
+	"go/ast"
+	"go/importer"
+	goparser "go/parser"
+	"go/token"
+	gotypes "go/types"
 	"os/exec"
 	"strings"
 	"testing"
@@ -89,14 +94,19 @@ static int local_cb(int x) { return x + 1; }
 static int invoke(callback_t cb, int v) { return cb(v); }
 */
 import "C"
+import "unsafe"
 
 //export GoCallback
 func GoCallback(v C.int) C.int { return v + 2 }
 
+func takeUnsafePtr(p unsafe.Pointer) C.callback_t { return (*[0]byte)(p) }
+
 func run() C.int {
-	a := C.invoke((C.callback_t)(C.GoCallback), 40)
+	var raw unsafe.Pointer = C.GoCallback
+	_ = uintptr(C.c_callback)
+	a := C.invoke((C.callback_t)(raw), 40)
 	b := C.invoke((C.callback_t)(C.c_callback), 39)
-	c := C.invoke((C.callback_t)(C.local_cb), 41)
+	c := C.invoke(takeUnsafePtr(C.local_cb), 41)
 	d := C.local_cb(10)
 	return a + b + c + d
 }
@@ -118,31 +128,48 @@ func run() C.int {
 	}
 	rw := string(res.RewrittenFiles[0].Content)
 	for _, want := range []string{
-		"_Cfunc_invoke((_Ctype_callback_t)(_Cfpvar_fp_GoCallback), 40)",
+		"var raw unsafe.Pointer = _Cfpvar_fp_GoCallback",
+		"uintptr(_Cfpvar_fp_c_callback)",
 		"_Cfunc_invoke((_Ctype_callback_t)(_Cfpvar_fp_c_callback), 39)",
-		"_Cfunc_invoke((_Ctype_callback_t)(_Cfpvar_fp_local_cb), 41)",
+		"_Cfunc_invoke(takeUnsafePtr(_Cfpvar_fp_local_cb), 41)",
 		"_Cfunc_local_cb(10)",
 	} {
 		if !strings.Contains(rw, want) {
 			t.Errorf("rewritten Go missing %q:\n%s", want, rw)
 		}
 	}
-	gotypes := string(res.GeneratedGoFile.Content)
+	gotypesSrc := string(res.GeneratedGoFile.Content)
 	for _, want := range []string{
 		"type _Cfp_t_GoCallback func(",
-		"var _Cfpvar_fp_GoCallback = func() *[0]byte",
+		"var _Cfpvar_fp_GoCallback = func() unsafe.Pointer",
 		"type _Cfp_t_c_callback func(",
-		"var _Cfpvar_fp_c_callback = func() *[0]byte",
+		"var _Cfpvar_fp_c_callback = func() unsafe.Pointer",
 		"type _Cfp_t_local_cb func(",
-		"var _Cfpvar_fp_local_cb = func() *[0]byte",
+		"var _Cfpvar_fp_local_cb = func() unsafe.Pointer",
 		"func _Cfunc_local_cb(",
 	} {
-		if !strings.Contains(gotypes, want) {
-			t.Errorf("gotypes missing %q:\n%s", want, gotypes)
+		if !strings.Contains(gotypesSrc, want) {
+			t.Errorf("gotypes missing %q:\n%s", want, gotypesSrc)
 		}
 	}
 	if res.CompanionCSource == nil {
 		t.Fatal("expected CompanionCSource")
+	}
+	// Typecheck rewritten Go + generated gotypes together to verify C.func
+	// value expressions match cmd/cgo's unsafe.Pointer typing across direct
+	// assignment, uintptr conversion, unsafe.Pointer args, and *[0]byte casts.
+	tcFset := token.NewFileSet()
+	f1, err := goparser.ParseFile(tcFset, "p.go", res.RewrittenFiles[0].Content, 0)
+	if err != nil {
+		t.Fatalf("parse rewritten p.go: %v", err)
+	}
+	f2, err := goparser.ParseFile(tcFset, res.GeneratedGoFile.Filename, res.GeneratedGoFile.Content, 0)
+	if err != nil {
+		t.Fatalf("parse generated gotypes: %v", err)
+	}
+	conf := gotypes.Config{Importer: importer.Default()}
+	if _, err := conf.Check("example.com/p", tcFset, []*ast.File{f1, f2}, nil); err != nil {
+		t.Fatalf("typecheck rewritten+generated cgo package failed: %v\n--- p.go ---\n%s\n--- gotypes ---\n%s", err, rw, gotypesSrc)
 	}
 }
 

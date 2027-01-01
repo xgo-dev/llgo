@@ -36,7 +36,11 @@ func rtCallerMustHandoffSpawn() bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtSpawnHandoffPush(mp *mState) bool {
-	if mp == nil || rtAtomicLoadSeq32(&rtSysmonStarted) == 0 {
+	// Require rtSysmonStarted == 2 (sysmon OS thread confirmed started) so an
+	// in-flight/failed osThreadStart or test-suppressed sysmon (state 1) never
+	// strands an unstarted worker mState in rtSpawnHandoffHead and leaks
+	// rtSpawningMs.
+	if mp == nil || rtAtomicLoadSeq32(&rtSysmonStarted) != 2 {
 		return false
 	}
 	rtSpawnHandoffLock.lock()
@@ -55,10 +59,23 @@ func rtSpawnHandoffPush(mp *mState) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtStartWorkerMThread(entry unsafe.Pointer, mp *mState) bool {
-	if rtCallerMustHandoffSpawn() {
-		return rtSpawnHandoffPush(mp)
+	if rtDSimOn {
+		dsimPreSpawnWorker(mp)
 	}
-	return osThreadStart(entry, unsafe.Pointer(mp))
+	var ok bool
+	if rtCallerMustHandoffSpawn() {
+		ok = rtSpawnHandoffPush(mp)
+	} else {
+		ok = osThreadStart(entry, unsafe.Pointer(mp))
+	}
+	if rtDSimOn {
+		if ok {
+			dsimWaitWorkerSpawned(mp)
+		} else {
+			dsimCancelSpawnWorker(mp)
+		}
+	}
+	return ok
 }
 
 // rtDrainSpawnHandoffs runs exclusively on the clean sysmon template thread
@@ -84,6 +101,9 @@ func rtDrainSpawnHandoffs() {
 		rtSpawnHandoffLock.unlock()
 
 		if entry == nil || !osThreadStart(entry, unsafe.Pointer(mp)) {
+			if rtDSimOn {
+				dsimCancelSpawnWorker(mp)
+			}
 			rtFreeUnstartedWorkerM(mp)
 			rtAtomicXadd32(&rtActiveWorkers, -1)
 			rtAtomicXadd32(&rtSpawningMs, -1)

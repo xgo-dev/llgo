@@ -101,6 +101,9 @@ func runSteppedTarget() {
 }
 
 func foreignSteppedShrinkCB() {
+	mp := rtCurrentM()
+	_ = rtAcquirePForForeignPin(mp)
+	defer rtReleasePIdle(mp)
 	go runSteppedTarget()
 	for stepDone.Load() == 0 {
 		runtime.Gosched()

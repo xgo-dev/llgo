@@ -624,15 +624,16 @@ jobs:
             exit 1
           fi
 
-          # Schedule heaviest packages first (LPT) so overlay, irgate, cmd/llgo, and dag
-          # start immediately while smaller packages pack into remaining CPU slots.
+          # Schedule heaviest packages first (LPT from measured darwin/arm64 timings)
+          # so irgate, overlay, dag, and cmd/llgo start immediately while smaller
+          # packages pack into remaining CPU slots.
           python3 - "${PKGS[@]}" > "$TMP_DIR/ordered_pkgs.txt" <<'PYEOF'
           import sys
           priority = [
-              "github.com/xgo-dev/llgo/internal/runtime/overlay",
               "github.com/xgo-dev/llgo/internal/irgate",
-              "github.com/xgo-dev/llgo/cmd/llgo",
+              "github.com/xgo-dev/llgo/internal/runtime/overlay",
               "github.com/xgo-dev/llgo/internal/dag",
+              "github.com/xgo-dev/llgo/cmd/llgo",
               "github.com/xgo-dev/llgo/internal/llvmfmv",
           ]
           rank = {p: i for i, p in enumerate(priority)}
@@ -675,6 +676,45 @@ jobs:
 
       - name: Set up Go
         uses: ./.github/actions/setup-go
+
+      - name: Verify CI scripts with macOS /bin/bash (Bash 3.2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASH_VER="$(/bin/bash --version | head -n 1)"
+          echo "System /bin/bash: ${BASH_VER}"
+          if [[ "$(uname -s)" == "Darwin" && "$BASH_VER" != *"version 3.2."* ]]; then
+            echo "FAIL: expected macOS system /bin/bash 3.2, got: ${BASH_VER}" >&2
+            exit 1
+          fi
+          for sh in ./chore/ci_*.sh; do
+            /bin/bash -n "$sh"
+          done
+
+          ALL_SHARDS=""
+          for s in 1 2 3 4; do
+            SHARD_OUT="$(/bin/bash ./chore/ci_compat_std.sh --mode unix --shard "$s" --shards 4 --list-only)"
+            if [[ -z "$SHARD_OUT" ]]; then
+              echo "FAIL: ci_compat_std.sh unix shard ${s}/4 produced empty package list under /bin/bash" >&2
+              exit 1
+            fi
+            ALL_SHARDS+="${SHARD_OUT}"$'\n'
+          done
+          if ! grep -qx './go/sched' <<< "$ALL_SHARDS"; then
+            echo "FAIL: ci_compat_std.sh unix shards 1..4 missing ./go/sched under /bin/bash" >&2
+            exit 1
+          fi
+          if ! grep -q '^\./std/' <<< "$ALL_SHARDS"; then
+            echo "FAIL: ci_compat_std.sh unix shards 1..4 missing ./std/* packages under /bin/bash" >&2
+            exit 1
+          fi
+
+          EMPTY_OUT="$(/bin/bash ./chore/ci_compat_std.sh --mode unix --shard 500 --shards 500 --list-only)"
+          if [[ -n "$EMPTY_OUT" ]]; then
+            echo "FAIL: ci_compat_std.sh empty shard 500/500 expected empty output, got: ${EMPTY_OUT}" >&2
+            exit 1
+          fi
+          echo "PASS: macOS /bin/bash (Bash 3.2) CI script regression checks"
 
       - name: Set up Clang 23 and LLD 23
         id: clang
@@ -813,7 +853,44 @@ jobs:
             [[ -n "$line" ]] && PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
 
-          go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${PKGS[@]}"
+          # Schedule heaviest packages first (LPT) so dag, irgate, overlay, and cmd/llgo
+          # start immediately while smaller packages pack into remaining CPU slots.
+          PRIORITY_PKGS=(
+            "github.com/xgo-dev/llgo/internal/dag"
+            "github.com/xgo-dev/llgo/internal/irgate"
+            "github.com/xgo-dev/llgo/internal/runtime/overlay"
+            "github.com/xgo-dev/llgo/cmd/llgo"
+            "github.com/xgo-dev/llgo/internal/llvmfmv"
+            "github.com/xgo-dev/llgo/internal/audit"
+            "github.com/xgo-dev/llgo/internal/lower"
+          )
+          ORDERED_PKGS=()
+          for pri in "${PRIORITY_PKGS[@]}"; do
+            for p in "${PKGS[@]}"; do
+              if [[ "$p" == "$pri" ]]; then
+                ORDERED_PKGS+=("$p")
+                break
+              fi
+            done
+          done
+          for p in "${PKGS[@]}"; do
+            seen=0
+            for pri in "${PRIORITY_PKGS[@]}"; do
+              if [[ "$p" == "$pri" ]]; then
+                seen=1
+                break
+              fi
+            done
+            if [[ "$seen" -eq 0 ]]; then
+              ORDERED_PKGS+=("$p")
+            fi
+          done
+          if [[ "${#ORDERED_PKGS[@]}" -ne "${#PKGS[@]}" ]]; then
+            echo "FAIL: Windows package ordering mismatch (ordered=${#ORDERED_PKGS[@]}, discovered=${#PKGS[@]})" >&2
+            exit 1
+          fi
+
+          go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${ORDERED_PKGS[@]}"
 
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
           "$TMP_DIR/llgo.exe" version

@@ -2,6 +2,7 @@ package llvm
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -120,6 +121,29 @@ func (e *emitter) intrinsicTypeSuffix(id lir.TypeID) (string, error) {
 		return "", fmt.Errorf("llvm: cannot derive intrinsic type suffix for %s", pt.Kind())
 	}
 }
+func (e *emitter) funcReturnHeader(spec *lir.FuncSpec) (string, error) {
+	retTy, err := e.funcReturnType(spec.Sig)
+	if err != nil {
+		return "", err
+	}
+	if spec.HasAttr(lir.AttrRetNonNull) && retTy == "ptr" {
+		return "nonnull ptr", nil
+	}
+	return retTy, nil
+}
+
+func blockLabel(bi int) string {
+	if bi == 0 {
+		return "entry"
+	}
+	return "b" + strconv.Itoa(bi)
+}
+
+func (fs *funcState) nextTmp(prefix string) string {
+	fs.tmpCounter++
+	return fmt.Sprintf("%%%s.%d", prefix, fs.tmpCounter)
+}
+
 func (e *emitter) funcReturnType(sig lir.FuncSig) (string, error) {
 	switch len(sig.Results) {
 	case 0:
@@ -291,7 +315,13 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 	}
 	if isDef && e.opts.Race {
 		if spec.HasAttr(lir.AttrNoRace) {
-			attrs = append(attrs, "disable_sanitizer_instrumentation")
+			attrs = append(attrs,
+				"disable_sanitizer_instrumentation",
+				`"no-builtin-memset"`,
+				`"no-builtin-memcpy"`,
+				`"no-builtin-memmove"`,
+				`"no-builtin-bzero"`,
+			)
 		} else {
 			attrs = append(attrs, "sanitize_thread")
 		}
@@ -354,13 +384,17 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 		return -1, nil
 	}
 	key := strings.Join(attrs, " ")
+	return e.internRawAttrGroup(key), nil
+}
+
+func (e *emitter) internRawAttrGroup(key string) int {
 	if id, ok := e.attrGroupID[key]; ok {
-		return id, nil
+		return id
 	}
 	id := len(e.attrGroups)
 	e.attrGroups = append(e.attrGroups, key)
 	e.attrGroupID[key] = id
-	return id, nil
+	return id
 }
 
 func isEmbeddedNoBuiltinsSym(sym string) bool {

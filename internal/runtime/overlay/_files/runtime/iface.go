@@ -666,3 +666,11 @@ type PanicNilError struct{ _ [0]*PanicNilError }
 
 func (*PanicNilError) Error() string { return panicNilErrorMsg }
 func (*PanicNilError) RuntimeError() {}
+
+// ehPanicNilError materializes a boxed *PanicNilError for devirtualized local
+// panic(nil) sites without invoking DWARF unwinding (matching gopanic(nil)).
+//
+//go:nosplit
+func ehPanicNilError() any {
+	return new(PanicNilError)
+}

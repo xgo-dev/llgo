@@ -328,13 +328,21 @@ func initArgsEnv(argc int32, argv **byte, envp **byte) {
 		godebugNotify(false)
 	}
 	rtInitProcsFromEnv(rtEnvs)
+	if rtDSimOn {
+		dsimInitFromEnv(rtEnvs)
+	}
 }
 
 //go:linkname osRuntimeArgs os.runtime_args
 func osRuntimeArgs() []string { return rtGetArgs() }
 
 //go:linkname osBeforeExit os.runtime_beforeExit
-func osBeforeExit(exitCode int) { _ = exitCode }
+func osBeforeExit(exitCode int) {
+	if rtDSimOn {
+		dsimBeforeExit(exitCode)
+	}
+	_ = exitCode
+}
 
 //go:linkname osSigpipe os.sigpipe
 func osSigpipe() { rtSignalSigpipe() }

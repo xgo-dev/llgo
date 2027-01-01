@@ -133,7 +133,7 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 			needUnsafe = true
 			fpType := "_Cfp_t_" + name
 			fmt.Fprintf(&body, "//llgo:cdecl\ntype %s func(%s)%s\n\n", fpType, paramsSig, retGo)
-			fmt.Fprintf(&body, "var _Cfpvar_fp_%s = func() *[0]byte {\n\tvar fn %s = %s\n\treturn (*[0]byte)(*(*unsafe.Pointer)(unsafe.Pointer(&fn)))\n}()\n\n",
+			fmt.Fprintf(&body, "var _Cfpvar_fp_%s = func() unsafe.Pointer {\n\tvar fn %s = %s\n\treturn *(*unsafe.Pointer)(unsafe.Pointer(&fn))\n}()\n\n",
 				name, fpType, localSym)
 		}
 	}

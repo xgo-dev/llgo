@@ -536,6 +536,12 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers, facts *
 				continue
 			}
 
+			if v.Op() == goir.OpIntrinsic && v.SymName() == "__llgo.eh.disarmDefer" && !dl.useDynList {
+				curMem = emitDeferDisarmInState(fb, h, dl, curBlk, curMem, stVal, v.AuxInt())
+				rw.mapVal(vid, curMem)
+				continue
+			}
+
 			if v.Op() == goir.OpDeferRun {
 				if mk, ok := blockDeferRetKey[origB]; ok && pos == blockDeferRetPos[origB] && mergeGroups[mk] != nil {
 					if v.IsMemory() {

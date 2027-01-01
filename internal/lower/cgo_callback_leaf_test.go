@@ -73,6 +73,7 @@ func cTakeScalar(cb ScalarCb) int32
 func cTakePtrStore(cb PtrStoreCb) int32
 
 var globalPtr *int32
+var globalBias int32 = 7
 var globalCh chan int32
 
 type adder interface {
@@ -84,6 +85,11 @@ var globalAdder adder
 //export ExportPureAdd
 func ExportPureAdd(a, b int32) int32 {
 	return a + b
+}
+
+//export ExportReadsGlobal
+func ExportReadsGlobal(a int32) int32 {
+	return a + globalBias
 }
 
 //go:noinline
@@ -174,16 +180,30 @@ func main() {
 		t.Fatalf("cgu.Verify: %v", err)
 	}
 
-	// 1. Exported C-ABI wrapper always keeps cgocallbackEnter(0) + Exit + Unwind.
+	// 1a. Pure scalar leaf //export wrapper uses cbGuardZeroDirect (0 guards, AttrNoUnwind).
 	expFn := cgu.Func("ExportPureAdd")
 	if expFn == nil {
 		t.Fatal("missing ExportPureAdd wrapper")
 	}
-	if arg, ok := firstCGOCallbackEnterArg(t, expFn); !ok || arg != 0 {
-		t.Fatalf("ExportPureAdd cgocallbackEnter arg = (%d, %v), want (0, true)", arg, ok)
+	if !expFn.Spec.IsNoUnwind() || expFn.Spec.HasAttr(lir.AttrPreserveFP) {
+		t.Fatalf("ExportPureAdd attrs = %v, want AttrNoUnwind without AttrPreserveFP", expFn.Spec.Attr)
 	}
-	if countCallSym(expFn, "runtime.cgocallbackExit") != 1 || countCallSym(expFn, "runtime.cgocallbackUnwind") != 1 {
-		t.Fatalf("ExportPureAdd missing Exit/Unwind guards")
+	for _, sym := range []string{"runtime.cgocallbackEnter", "runtime.cgocallbackExit", "runtime.cgocallbackUnwind", "runtime.tlsPtr"} {
+		if countCallSym(expFn, sym) != 0 {
+			t.Fatalf("ExportPureAdd unexpectedly called %s", sym)
+		}
+	}
+
+	// 1b. Global-reading //export retains full cgocallbackEnter(0) + Exit + Unwind.
+	ef := cgu.Func("ExportReadsGlobal")
+	if ef == nil {
+		t.Fatal("missing ExportReadsGlobal wrapper")
+	}
+	if arg, ok := firstCGOCallbackEnterArg(t, ef); !ok || arg != 0 {
+		t.Fatalf("ExportReadsGlobal cgocallbackEnter arg = (%d, %v), want (0, true)", arg, ok)
+	}
+	if countCallSym(ef, "runtime.cgocallbackExit") != 1 || countCallSym(ef, "runtime.cgocallbackUnwind") != 1 {
+		t.Fatalf("ExportReadsGlobal missing Exit/Unwind guards")
 	}
 
 	// 2a. Strict panic-free pure-leaf callback calling pure-leaf helper:

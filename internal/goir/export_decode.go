@@ -3,6 +3,8 @@ package goir
 import (
 	"errors"
 	"fmt"
+	"math"
+	"unsafe"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/bincodec"
@@ -22,6 +24,21 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 		return nil, d.Err()
 	}
 
+	p, err := decodeIR(d, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.ExpectEOF(); err != nil {
+		return nil, err
+	}
+	p.exportOnly = true
+	p.frozen.Store(true)
+	return p, nil
+}
+
+// decodeIR restores the shared type, symbol, source and SSA arenas. The
+// caller restores any package-specific metadata before publishing the IR.
+func decodeIR(d *bincodec.Decoder, full bool) (*Package, error) {
 	pkgPath := d.ReadString(0)
 	ws, as := int64(d.ReadUint8()), int64(d.ReadUint8())
 	if d.Err() != nil {
@@ -98,7 +115,14 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 			tr.keyID = checkTypeID(d.ReadUvarint())
 			tr.elemID = checkTypeID(d.ReadUvarint())
 		case TypeStruct:
-			if nf := d.ReadCount(1<<16, 6); nf > 0 {
+			fieldLimit := 1 << 16
+			if full {
+				// A full snapshot must also represent large source structs.
+				// Bound the allocation in host bytes as well as the six
+				// minimum wire bytes per field checked by ReadCount.
+				fieldLimit = math.MaxInt / int(unsafe.Sizeof(FieldDesc{}))
+			}
+			if nf := d.ReadCount(fieldLimit, 6); nf > 0 {
 				tr.fields = make([]FieldDesc, nf)
 				for fi := range nf {
 					tr.fields[fi] = FieldDesc{
@@ -144,8 +168,12 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 	if d.Err() != nil {
 		return nil, d.Err()
 	}
-	p.symbols = make([]string, nSyms+1)
-	for i := 1; i <= nSyms; i++ {
+	firstSym := 1
+	if full {
+		firstSym = 0
+	}
+	p.symbols = make([]string, nSyms+firstSym)
+	for i := firstSym; i < len(p.symbols); i++ {
 		p.symbols[i] = d.ReadString(0)
 		if d.Err() != nil {
 			return nil, d.Err()
@@ -222,9 +250,5 @@ func DecodeExportedBodies(data []byte) (*Package, error) {
 		p.funcIndex[sym] = fi
 	}
 
-	if err := d.ExpectEOF(); err != nil {
-		return nil, err
-	}
-	p.frozen.Store(true)
 	return p, nil
 }

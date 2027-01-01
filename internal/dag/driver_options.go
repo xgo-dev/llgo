@@ -15,15 +15,23 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/cover"
 	"github.com/xgo-dev/llgo/internal/linker"
-	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
+
+// Resolve the environment once, before looking up objects or starting
+// workers. Lowering and replay must use the same value as the cache key.
+func disableDStackForBuild(spec *target.Spec, mode compiler.CoroMode) bool {
+	return mode != compiler.CoroStackless || spec.IsFreestanding() || spec.GOARCH == "wasm" ||
+		spec.GOOS == "wasip1" || spec.GOOS == "js" || spec.WordSize() != 8 || spec.PtrSize() != 8 ||
+		os.Getenv("LLGO_NO_DSTACK") != ""
+}
 
 type parsedNodeFiles struct {
 	node       *packages.GraphNode
@@ -186,6 +194,7 @@ func releasePreparedForLink(prep *preparedBuild) {
 	releaseAllL2Pkgs(prep)
 	prep.l2ByPkg = nil
 	prep.facts = nil
+	prep.factsEncoding = nil
 	prep.nodeByPkg = nil
 	prep.transDepsByPkg = nil
 	prep.effectiveOverlay = nil
@@ -304,34 +313,29 @@ func resolveConfigFilePath(dir, p string) string {
 	return filepath.Clean(p)
 }
 
+// mixBuildOptionsDigest folds module-resolution build flags into a package
+// source digest. Per-package overlay files are already hashed individually in
+// computeNodeSourceDigestWithIndex, so -overlay never invalidates untouched
+// packages globally.
 func mixBuildOptionsDigest(base [32]byte, cfg build.Config) ([32]byte, error) {
 	modMode := strings.TrimSpace(cfg.ModMode)
 	modFile := strings.TrimSpace(cfg.ModFile)
-	overlayFile := strings.TrimSpace(cfg.OverlayFile)
-	if modMode == "" && modFile == "" && !cfg.ModCacheRW && overlayFile == "" {
+	if modMode == "" && modFile == "" && !cfg.ModCacheRW {
 		return base, nil
 	}
 	h := sha256.New()
-	writeLenStr(h, "llgo-build-opts-v1")
+	writeLenStr(h, "llgo-build-opts-v2")
 	h.Write(base[:])
 	writeLenStr(h, modMode)
 	h.Write([]byte{boolByte(cfg.ModCacheRW)})
-	for _, item := range []struct {
-		tag  string
-		path string
-	}{
-		{"modfile", modFile},
-		{"overlay", overlayFile},
-	} {
-		writeLenStr(h, item.tag)
-		if item.path == "" {
-			h.Write([]byte{0})
-			continue
-		}
-		abs := resolveConfigFilePath(cfg.Dir, item.path)
+	writeLenStr(h, "modfile")
+	if modFile == "" {
+		h.Write([]byte{0})
+	} else {
+		abs := resolveConfigFilePath(cfg.Dir, modFile)
 		raw, err := os.ReadFile(abs)
 		if err != nil {
-			return [32]byte{}, fmt.Errorf("dag: digest %s %q: %w", item.tag, item.path, err)
+			return [32]byte{}, fmt.Errorf("dag: digest modfile %q: %w", modFile, err)
 		}
 		h.Write([]byte{1})
 		writeLenStr(h, abs)
@@ -434,7 +438,7 @@ func bindBuildPGO(spec *target.Spec, prof *pgo.Profile) (*target.Spec, func()) {
 		return spec, func() {}
 	}
 	cp := *spec
-	return &cp, inline.BindPGO(&cp, prof)
+	return &cp, compiler.BindPGO(&cp, prof)
 }
 
 func setupBuildPGOAndCover(

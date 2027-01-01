@@ -24,8 +24,8 @@ const (
 	gcNumBins = gcNumSizeClasses * 2
 
 	gcLocalFlushThreshold   uint64  = 65536 // Batch cross-M atomic counter flush at 64 KiB
-	gcTLABSmallBytes        uintptr = 8192  // 8 KiB TLAB refill for <= 256 B classes
-	gcTLABMedBytes          uintptr = 16384 // 16 KiB TLAB refill for 257..4096 B classes
+	gcTLABSmallBytes        uintptr = 8192  // 8 KiB TLAB refill for < 128 B classes
+	gcTLABMedBytes          uintptr = 65536 // 64 KiB TLAB refill for 128..4096 B classes (matches gcSmallSpan64K)
 	gcTLABFreestandingBytes uintptr = 2048  // Compact 2 KiB TLAB refill on freestanding heaps
 	gcTLABMaxSlots          uint16  = 512   // Cap slots per refill so STW safepoints stay <1us
 )
@@ -419,15 +419,9 @@ func gcRefillTLABFromSpan(mp *mState, sp *gcSpan, bin int, maxRun uint16, needZe
 	return baseP, dirty
 }
 
-//go:noinline
 //go:nosplit
 //go:nowritebarrierrec
-func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect, needZero bool) (unsafe.Pointer, bool) {
-	if canCollect {
-		gcSTWCheck()
-	}
-	elemSize := gcClassSize(cls)
-	const maxU64 = ^uint64(0)
+func gcLoadNextTarget() uint64 {
 	target := rtAtomicLoad64(&gcNextTarget)
 	if target == 0 {
 		gcHeapLock.lock()
@@ -437,24 +431,20 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect, needZero bool
 		target = gcNextTarget
 		gcHeapLock.unlock()
 	}
-	if canCollect && target != maxU64 {
-		live := rtAtomicLoad64(&gcLiveBytes) + mp.localLiveBytes
-		if live > maxU64-uint64(elemSize) || live+uint64(elemSize) >= target {
-			if rtMultiM != 0 {
-				gcFlushLocalCounters(mp)
-			}
-			gcMaybeTrigger(elemSize)
-			target = rtAtomicLoad64(&gcNextTarget)
-		}
-	}
-	if canCollect && rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
-		gcAccountAssist(mp, elemSize)
-	}
+	return target
+}
 
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocSmallRefillNoTrigger(mp *mState, cls int, ns uint8, needZero, singleSlotIfProf bool) (unsafe.Pointer, bool) {
+	elemSize := gcClassSize(cls)
+	const maxU64 = ^uint64(0)
+	target := gcLoadNextTarget()
 	var tlabBytes uintptr
 	if !gcIsNativeOS() {
 		tlabBytes = gcTLABFreestandingBytes
-	} else if elemSize <= 256 {
+	} else if elemSize < 128 {
 		tlabBytes = gcTLABSmallBytes
 	} else if elemSize <= 4096 {
 		tlabBytes = gcTLABMedBytes
@@ -473,7 +463,7 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect, needZero bool
 			}
 		}
 	}
-	if !canCollect && gcMProfRate() > 0 {
+	if singleSlotIfProf && gcMProfRate() > 0 {
 		// Internal no-trigger refills (rtAllocZeroed/select) do not charge
 		// MemProfile; keep them single-slot so gcAllocObject never consumes an
 		// uncharged TLAB and gcFlushTLABBin never credits uncharged tails.
@@ -504,6 +494,31 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect, needZero bool
 	return gcRefillTLABFromSpan(mp, sp, bin, maxRun, needZero)
 }
 
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect, needZero bool) (unsafe.Pointer, bool) {
+	if canCollect {
+		gcSTWCheck()
+		elemSize := gcClassSize(cls)
+		const maxU64 = ^uint64(0)
+		target := gcLoadNextTarget()
+		if target != maxU64 {
+			live := rtAtomicLoad64(&gcLiveBytes) + mp.localLiveBytes
+			if live > maxU64-uint64(elemSize) || live+uint64(elemSize) >= target {
+				if rtMultiM != 0 {
+					gcFlushLocalCounters(mp)
+				}
+				gcMaybeTrigger(elemSize)
+			}
+		}
+		if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+			gcAccountAssist(mp, elemSize)
+		}
+	}
+	return gcAllocSmallRefillNoTrigger(mp, cls, ns, needZero, !canCollect)
+}
+
 //go:nosplit
 //go:nowritebarrierrec
 func gcAllocSmall(mp *mState, cls int, ns uint8) unsafe.Pointer {
@@ -517,7 +532,7 @@ func gcAllocSmall(mp *mState, cls int, ns uint8) unsafe.Pointer {
 		}
 		return p
 	}
-	p, dirty := gcAllocSmallRefill(mp, cls, ns, false, true)
+	p, dirty := gcAllocSmallRefillNoTrigger(mp, cls, ns, true, true)
 	if dirty {
 		memclrNoHeapPointers(p, elemSize)
 	}
@@ -583,6 +598,9 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool, mode uintptr) unsa
 			return p
 		}
 		p, dirty := gcAllocSmallRefill(mp, cls, ns, canCollect, needZero)
+		if rtDSimOn && canCollect {
+			dsimOnGCAllocSlow(mp, elemSize)
+		}
 		if needZero && dirty {
 			memclrNoHeapPointers(p, size)
 			dirty = false
@@ -626,6 +644,9 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool, mode uintptr) unsa
 		}
 	}
 	p, dirty := gcAllocLarge(mp, size, ns, needZero)
+	if rtDSimOn && canCollect {
+		dsimOnGCAllocSlow(mp, spanBytes)
+	}
 	if rate := gcMProfRate(); rate > 0 {
 		if profSize := gcMProfSize(size, spanBytes, noscan); gcMProfCharge(mp, profSize, rate, false) {
 			gcMProfSample(mp, p, profSize, rate)

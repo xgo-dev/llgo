@@ -229,9 +229,9 @@ func TestPGOInliningAutoAndCacheInvalidation(t *testing.T) {
 	var dZero, dHot, dCold [32]byte
 	dHot[0] = 1
 	dCold[0] = 2
-	base0 := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "off"}, "precise", coro.ModeStackless, dZero)
-	baseHot := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "auto"}, "precise", coro.ModeStackless, dHot)
-	baseCold := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "auto"}, "precise", coro.ModeStackless, dCold)
+	base0 := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "off"}, "precise", coro.ModeStackless, dZero, false)
+	baseHot := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "auto"}, "precise", coro.ModeStackless, dHot, false)
+	baseCold := computeCodegenConfigDigestWithPGO(spec, build.Config{PGOProfile: "auto"}, "precise", coro.ModeStackless, dCold, false)
 	if base0 == baseHot || baseHot == baseCold {
 		t.Fatal("computeCodegenConfigDigestWithPGO failed to distinguish PGO content digests")
 	}
@@ -289,6 +289,7 @@ func TestPGOInliningAutoAndCacheInvalidation(t *testing.T) {
 }
 
 func TestCoverTestModesPkgProfileAndDefaultTimeout(t *testing.T) {
+	t.Parallel()
 	drv, spec, goTC, _ := newNativePGOCoverDriver(t, true)
 
 	modDir := t.TempDir()
@@ -389,26 +390,24 @@ func TestIncExternal(t *testing.T) {
 	writePGOCoverFile(t, modDir, "deadline/deadline_test.go", `package deadline
 
 import (
-	"os"
 	"testing"
 	"time"
 )
 
-func TestDeadlineParity(t *testing.T) {
+func TestDeadlineDefault(t *testing.T) {
 	dl, ok := t.Deadline()
-	wantNoDeadline := os.Getenv("LLGO_EXPECT_NO_DEADLINE") == "1"
-	if wantNoDeadline {
-		if ok {
-			t.Fatalf("expected no deadline with -timeout=0, got %v", dl)
-		}
-		return
-	}
 	if !ok {
 		t.Fatal("test binary has no deadline")
 	}
 	rem := time.Until(dl)
 	if rem <= 5*time.Minute || rem > 11*time.Minute {
 		t.Fatalf("unexpected default deadline remaining %v", rem)
+	}
+}
+
+func TestDeadlineZero(t *testing.T) {
+	if dl, ok := t.Deadline(); ok {
+		t.Fatalf("expected no deadline with -timeout=0, got %v", dl)
 	}
 }
 `)
@@ -572,12 +571,14 @@ func TestDeadlineParity(t *testing.T) {
 	})
 
 	t.Run("default_timeout_10m_vs_zero", func(t *testing.T) {
+		t.Parallel()
 		var stdout, stderr bytes.Buffer
 		res, err := drv.Test(context.Background(), build.Config{
 			Dir:       modDir,
 			Target:    spec,
 			Toolchain: &toolchain.Set{Go: goTC},
 			Test: build.TestOptions{
+				Run:    "^TestDeadlineDefault$",
 				Stdout: &stdout,
 				Stderr: &stderr,
 			},
@@ -586,7 +587,6 @@ func TestDeadlineParity(t *testing.T) {
 			t.Fatalf("default 10m0s deadline test failed: res=%+v err=%v\nstdout:\n%s\nstderr:\n%s", res, err, stdout.String(), stderr.String())
 		}
 
-		t.Setenv("LLGO_EXPECT_NO_DEADLINE", "1")
 		stdout.Reset()
 		stderr.Reset()
 		resZero, err := drv.Test(context.Background(), build.Config{
@@ -594,6 +594,7 @@ func TestDeadlineParity(t *testing.T) {
 			Target:    spec,
 			Toolchain: &toolchain.Set{Go: goTC},
 			Test: build.TestOptions{
+				Run:     "^TestDeadlineZero$",
 				Timeout: "0",
 				Stdout:  &stdout,
 				Stderr:  &stderr,
@@ -627,49 +628,59 @@ func main() {
 `)
 
 	coverCacheDir := filepath.Join(t.TempDir(), "cache")
-	for _, tc := range []struct {
-		name  string
-		cover bool
-		mode  string
-	}{
-		{"plain", false, ""},
-		{"cover_set", true, "set"},
-		{"cover_count", true, "count"},
-		{"cover_atomic", true, "atomic"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			binPath := filepath.Join(t.TempDir(), tc.name)
-			cfg := build.Config{
-				Dir:        modDir,
-				CacheDir:   coverCacheDir,
-				OutputPath: binPath,
-				Target:     spec,
-				Toolchain:  &toolchain.Set{Go: goTC},
-				Cover:      tc.cover,
-				CoverMode:  tc.mode,
-			}
-			_, m1, err := drv.BuildWithMetrics(context.Background(), cfg, ".")
-			if err != nil {
-				t.Fatalf("Build(%s): %v", tc.name, err)
-			}
-			out, err := exec.Command(binPath).CombinedOutput()
-			if err != nil {
-				t.Fatalf("exec %s: %v\n%s", tc.name, err, out)
-			}
-			if !strings.Contains(string(out), "sum= 55") {
-				t.Fatalf("%s output = %q, want sum= 55", tc.name, out)
-			}
-			if tc.cover && m1.CGUsRebuilt == 0 {
-				t.Fatalf("%s unexpectedly reused plain non-cover cache", tc.name)
-			}
-			// Second build with identical cover config must hit cache cleanly.
-			_, m2, err := drv.BuildWithMetrics(context.Background(), cfg, ".")
-			if err != nil {
-				t.Fatalf("warm Build(%s): %v", tc.name, err)
-			}
-			if m2.CGUsRebuilt != 0 || m2.Relinked {
-				t.Fatalf("warm Build(%s) missed cache: rebuilt=%d relinked=%v", tc.name, m2.CGUsRebuilt, m2.Relinked)
-			}
-		})
+	runCase := func(t *testing.T, name string, cover bool, mode string) {
+		t.Helper()
+		binPath := filepath.Join(t.TempDir(), name)
+		cfg := build.Config{
+			Dir:        modDir,
+			CacheDir:   coverCacheDir,
+			OutputPath: binPath,
+			Target:     spec,
+			Toolchain:  &toolchain.Set{Go: goTC},
+			Cover:      cover,
+			CoverMode:  mode,
+		}
+		_, m1, err := drv.BuildWithMetrics(context.Background(), cfg, ".")
+		if err != nil {
+			t.Fatalf("Build(%s): %v", name, err)
+		}
+		out, err := exec.Command(binPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("exec %s: %v\n%s", name, err, out)
+		}
+		if !strings.Contains(string(out), "sum= 55") {
+			t.Fatalf("%s output = %q, want sum= 55", name, out)
+		}
+		if cover && m1.CGUsRebuilt == 0 {
+			t.Fatalf("%s unexpectedly reused plain non-cover cache", name)
+		}
+		// Second build with identical cover config must hit cache cleanly.
+		_, m2, err := drv.BuildWithMetrics(context.Background(), cfg, ".")
+		if err != nil {
+			t.Fatalf("warm Build(%s): %v", name, err)
+		}
+		if m2.CGUsRebuilt != 0 || m2.Relinked {
+			t.Fatalf("warm Build(%s) missed cache: rebuilt=%d relinked=%v", name, m2.CGUsRebuilt, m2.Relinked)
+		}
 	}
+	// Populate plain non-cover cache first, then verify all 3 cover modes in parallel.
+	t.Run("plain", func(t *testing.T) {
+		runCase(t, "plain", false, "")
+	})
+	t.Run("cover_modes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mode string
+		}{
+			{"cover_set", "set"},
+			{"cover_count", "count"},
+			{"cover_atomic", "atomic"},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				runCase(t, tc.name, true, tc.mode)
+			})
+		}
+	})
 }

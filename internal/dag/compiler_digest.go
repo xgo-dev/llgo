@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 )
@@ -83,4 +84,44 @@ func writeCompilerRevision(w io.Writer) {
 	writeLenStr(w, driverConfigRevision)
 	digest := compilerDigestFunc()
 	_, _ = w.Write(digest[:])
+}
+
+// externalCompilerID isolates a separately installed compiler from the
+// driver's caches. The CLI starts its own executable, which is already
+// covered by writeCompilerRevision and shares keys with direct calls.
+func externalCompilerID(path string) ([32]byte, error) {
+	var id [32]byte
+	name, err := exec.LookPath(path)
+	if err != nil {
+		return id, err
+	}
+	f, err := os.Open(name)
+	if err != nil {
+		return id, err
+	}
+	defer f.Close()
+	if exe, err := os.Executable(); err == nil {
+		self, err1 := os.Stat(exe)
+		other, err2 := f.Stat()
+		if err1 == nil && err2 == nil && os.SameFile(self, other) {
+			return id, nil
+		}
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return id, err
+	}
+	h.Sum(id[:0])
+	return id, nil
+}
+
+func (d *Driver) compilerKey(key [32]byte) [32]byte {
+	if d.externalCompiler == ([32]byte{}) {
+		return key
+	}
+	h := sha256.New()
+	h.Write(key[:])
+	h.Write(d.externalCompiler[:])
+	h.Sum(key[:0])
+	return key
 }

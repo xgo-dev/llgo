@@ -25,6 +25,19 @@ func findGoWasmExecFile(t *testing.T, filename string) string {
 	return ""
 }
 
+// wasmtimeEnv returns the process environment with RAYON_NUM_THREADS bounded
+// when unset so Cranelift parallel JIT does not spawn nproc threads and spike
+// peak RSS when compiling large -O0 Wasm modules alongside parallel tests.
+func wasmtimeEnv() []string {
+	env := os.Environ()
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "RAYON_NUM_THREADS=") {
+			return env
+		}
+	}
+	return append(env, "RAYON_NUM_THREADS=2")
+}
+
 // wasmNodeMinimalEnv builds a small environment for Node.js running Go's
 // standard wasm_exec_node.js, whose Go.run enforces an 8 KiB combined limit on
 // argv + env (default Windows CI runner environments exceed 10 KiB).
@@ -180,6 +193,7 @@ func main() {
 			wasiOut,
 			"-mode=wasi", "-count=7", "-file=/fixture.txt", "pos1", "pos2",
 		)
+		cmd.Env = wasmtimeEnv()
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -335,6 +349,7 @@ func TestE2E_WasmIxgoWasmCheck(t *testing.T) {
 				Dir:      testModDir,
 				Output:   outPath,
 				Opt:      opt,
+				Jobs:     2,
 				Env:      []string{"GOOS=wasip1", "GOARCH=wasm"},
 				Patterns: []string{"./ixgo/wasmcheck"},
 			})
@@ -344,16 +359,18 @@ func TestE2E_WasmIxgoWasmCheck(t *testing.T) {
 				t.Skip("wasmtime unavailable; wasip1/wasm wasmcheck build passed")
 			}
 			runWasmtime := func(label string, extraArgs ...string) {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer cancel()
 				args := append([]string{"--env", "IXGO_WASMCHECK_ENV=wasi-ixgo"}, extraArgs...)
 				args = append(args, outPath, "-mode=wasi", "argA", "argB")
 				cmd := exec.CommandContext(ctx, wasmtime, args...)
+				cmd.Env = wasmtimeEnv()
 				var stdout, stderr bytes.Buffer
 				cmd.Stdout = &stdout
 				cmd.Stderr = &stderr
 				if err := cmd.Run(); err != nil {
-					t.Fatalf("wasmtime ixgo wasmcheck (%s, %s) failed: %v\nstdout=%q\nstderr=%q", opt, label, err, stdout.String(), stderr.String())
+					t.Fatalf("wasmtime ixgo wasmcheck (%s, %s) failed: %v (ctx=%v)\nstdout=%q\nstderr=%q",
+						opt, label, err, ctx.Err(), stdout.String(), stderr.String())
 				}
 				combined := stdout.String() + "\n" + stderr.String()
 				for _, want := range []string{
@@ -380,6 +397,7 @@ func TestE2E_WasmIxgoWasmCheck(t *testing.T) {
 			Dir:      testModDir,
 			Output:   outPath,
 			Opt:      "-O2",
+			Jobs:     2,
 			Env:      []string{"GOOS=js", "GOARCH=wasm"},
 			Patterns: []string{"./ixgo/wasmcheck"},
 		})

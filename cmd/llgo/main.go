@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
@@ -25,10 +26,13 @@ func printMetrics(w io.Writer, m *dag.BuildMetrics) {
 	if m == nil {
 		return
 	}
+	if stats := m.CompilerStats; stats != nil && stats.Processes.Load() > 0 {
+		fmt.Fprintf(w, "llgo: compiler_execs=%d compiler_sent=%d compiler_received=%d compiler_spawn=%s\n", stats.Processes.Load(), stats.BytesSent.Load(), stats.BytesReceived.Load(), time.Duration(stats.SpawnNanos.Load()))
+	}
 	d := m.StageDurations
 	fmt.Fprintf(
 		w,
-		"llgo: plan_cache_hit=%v dep_summaries_decoded=%d pkgs_loaded=%d pkgs_stage2=%d spec_rewrites=%d spec_pruned=%d cgus_rebuilt=%d cgus_cache_hit=%d relinked=%v size=%d total=%s (load=%s spec=%s cgo=%s stage1=%s stage2=%s ipa=%s midend=%s lower=%s asm=%s llvm=%s link=%s)\n",
+		"llgo: plan_cache_hit=%v dep_summaries_decoded=%d pkgs_loaded=%d pkgs_stage2=%d spec_rewrites=%d spec_pruned=%d cgus_rebuilt=%d cgus_cache_hit=%d relinked=%v size=%d total=%s (load=%s spec=%s cgo=%s stage1=%s stage2=%s ipa=%s codegen_overhead=%s midend=%s lower=%s asm=%s llvm=%s link=%s)\n",
 		m.PlanCacheHit,
 		m.DepSummariesDecoded,
 		m.PackagesLoaded,
@@ -46,6 +50,7 @@ func printMetrics(w io.Writer, m *dag.BuildMetrics) {
 		d.ParseTypecheck,
 		d.GoIR,
 		d.IPA,
+		d.CodegenOverhead,
 		d.MidEnd,
 		d.Lower,
 		d.Plan9Asm,
@@ -181,6 +186,8 @@ func init() {
 				fl.bind(fs)
 			},
 		},
+		sizeCommand(),
+		ipaCommand(),
 		{
 			name:    "env",
 			usage:   "llgo env [-C dir] [-json] [-changed] [-target name] [-w NAME=VALUE ...] [-u NAME ...] [var ...]",
@@ -471,7 +478,22 @@ func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
-	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
+	var trace *dag.ActionTrace
+	if fl.work || fl.printActions {
+		trace = &dag.ActionTrace{}
+		if fl.work {
+			trace.WorkDir, err = os.MkdirTemp("", "llgo-work-*")
+			if err != nil {
+				fmt.Fprintf(stderr, "llgo build: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stderr, "WORK=%s\n", trace.WorkDir)
+		}
+		if fl.printActions {
+			trace.Log = stderr
+		}
+	}
+	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode, trace)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return 1
@@ -603,7 +625,7 @@ func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr i
 	binPath := filepath.Join(tmpDir, runBinaryFileName(cfg.Target))
 	cfg.OutputPath = binPath
 
-	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
+	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
@@ -666,7 +688,7 @@ func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
-	drv, err := newDriverForBuildConfig(&cfg, fileEnv, wd)
+	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1

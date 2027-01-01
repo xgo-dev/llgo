@@ -18,6 +18,7 @@ type rtWinSTWSlot struct {
 
 var (
 	rtWinSTWSnapActive uint32
+	rtWinSTWSnapBusy   uint32
 	rtWinSTWSnapPtr    unsafe.Pointer
 	rtWinSTWSnapBytes  uintptr
 )
@@ -57,6 +58,15 @@ func rtSTWSnapPrepare() {
 //go:nowritebarrierrec
 func rtSTWSnapRelease() {
 	rtAtomicStoreSeq32(&rtWinSTWSnapActive, 0)
+	spins := 0
+	for rtAtomicLoadSeq32(&rtWinSTWSnapBusy) != 0 {
+		spins++
+		if spins < 64 {
+			rtProcPause()
+		} else {
+			osYield()
+		}
+	}
 	raw := rtAtomicXchgPtr(&rtWinSTWSnapPtr, nil)
 	bytes := rtWinSTWSnapBytes
 	rtWinSTWSnapBytes = 0
@@ -72,8 +82,14 @@ func rtSaveSTWFrame(mp *mState) {
 	if mp == nil || mp.id < 0 || mp.id >= rtMaxM || rtAtomicLoadRelaxed32(&rtWinSTWSnapActive) == 0 {
 		return
 	}
+	rtAtomicXadd32(&rtWinSTWSnapBusy, 1)
+	if rtAtomicLoadSeq32(&rtWinSTWSnapActive) == 0 {
+		rtAtomicXadd32(&rtWinSTWSnapBusy, -1)
+		return
+	}
 	raw := rtAtomicLoadPtr(&rtWinSTWSnapPtr)
 	if raw == nil || !ehBacktraceSupported() {
+		rtAtomicXadd32(&rtWinSTWSnapBusy, -1)
 		return
 	}
 	slot := (*rtWinSTWSlot)(unsafe.Add(raw, uintptr(mp.id)*unsafe.Sizeof(rtWinSTWSlot{})))
@@ -87,6 +103,7 @@ func rtSaveSTWFrame(mp *mState) {
 	}
 	slot.n = int32(n)
 	mp.stwFP = 1
+	rtAtomicXadd32(&rtWinSTWSnapBusy, -1)
 }
 
 //go:nosplit

@@ -516,7 +516,7 @@ func TestCLIToolingEndToEndBuildRunTestDebug(t *testing.T) {
 	}
 
 	modDir := t.TempDir()
-	cacheDir := filepath.Join(t.TempDir(), "cache")
+	cacheDir := sharedCmdCache(t)
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/clitooling\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

@@ -238,30 +238,40 @@ func rtWasmPrepareCompiledDynIfaceCall(w *rtWasmDynIfaceWrap, rawArgs *uint64, n
 
 //go:nosplit
 func gcScanWasmDynIfaceWraps() {
-	snapRaw := rtAtomicLoadPtr(&rtWasmDynIfaceWrapSnapPtr)
-	if snapRaw == nil {
-		return
-	}
-	gcShade(snapRaw)
-	snap := (*rtWasmDynIfaceWrapSnap)(snapRaw)
-	if snap.data == nil {
-		return
-	}
-	gcShade(snap.data)
-	ptrSz := unsafe.Sizeof(unsafe.Pointer(nil))
-	n := snap.mask + 1
-	for i := uintptr(0); i < n; i++ {
-		raw := *(*unsafe.Pointer)(unsafe.Add(snap.data, i*ptrSz))
-		if raw == nil {
-			continue
+	if snapRaw := rtAtomicLoadPtr(&rtWasmDynIfaceWrapSnapPtr); snapRaw != nil {
+		gcShade(snapRaw)
+		snap := (*rtWasmDynIfaceWrapSnap)(snapRaw)
+		if snap.data != nil {
+			gcShade(snap.data)
+			ptrSz := unsafe.Sizeof(unsafe.Pointer(nil))
+			n := snap.mask + 1
+			for i := uintptr(0); i < n; i++ {
+				raw := *(*unsafe.Pointer)(unsafe.Add(snap.data, i*ptrSz))
+				if raw == nil {
+					continue
+				}
+				gcShade(raw)
+				w := (*rtWasmDynIfaceWrap)(raw)
+				if w.orig != nil {
+					gcShade(w.orig)
+				}
+				if w.ftyp != nil {
+					gcShade(unsafe.Pointer(w.ftyp))
+				}
+			}
 		}
-		gcShade(raw)
-		w := (*rtWasmDynIfaceWrap)(raw)
-		if w.orig != nil {
-			gcShade(w.orig)
-		}
-		if w.ftyp != nil {
-			gcShade(unsafe.Pointer(w.ftyp))
+	}
+	if base := rtAtomicLoadPtr(&rtWasmLayoutPtr); base != nil {
+		gcShade(base)
+		entSz := unsafe.Sizeof(rtWasmFuncLayoutEnt{})
+		for i := uintptr(0); i < rtWasmLayoutLen; i++ {
+			e := (*rtWasmFuncLayoutEnt)(unsafe.Add(base, i*entSz))
+			if e.frameType != nil {
+				gcShade(unsafe.Pointer(e.frameType))
+			}
+			if e.ftyp != nil {
+				gcShade(unsafe.Pointer(e.ftyp))
+			}
 		}
 	}
 }

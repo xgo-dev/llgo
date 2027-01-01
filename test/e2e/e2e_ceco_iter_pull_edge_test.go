@@ -222,9 +222,9 @@ func main() {
 		}()
 		d := make(chan struct{})
 		go func() {
+			defer close(d)
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()
-			defer close(d)
 			n, s := iter.Pull(func(y func(int) bool) {
 				applyCB(CB(cbWait))
 				y(7)

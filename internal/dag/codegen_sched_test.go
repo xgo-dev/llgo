@@ -11,8 +11,11 @@ import (
 	"time"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/packages"
@@ -232,14 +235,14 @@ func TestRuntimeUnitCrossDriverManifestLock(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		refs1, _, err1 = drv1.getOrBuildRuntimeUnit(
-			context.Background(), drv1.diskCache, spec, nil, build.Config{},
+			context.Background(), drv1.diskCache, spec, nil, nil, build.Config{},
 			gc.ProfilePrecise, coro.ModeStackless, baseCfg, backend.Options{}, 4, nil,
 		)
 	}()
 	go func() {
 		defer wg.Done()
 		refs2, _, err2 = drv2.getOrBuildRuntimeUnit(
-			context.Background(), drv2.diskCache, spec, nil, build.Config{},
+			context.Background(), drv2.diskCache, spec, nil, nil, build.Config{},
 			gc.ProfilePrecise, coro.ModeStackless, baseCfg, backend.Options{}, 4, nil,
 		)
 	}()
@@ -279,7 +282,7 @@ func TestRuntimeUnitRespectsSharedCodegenSem(t *testing.T) {
 	defer releaseHeld()
 
 	refs, _, err := drv.getOrBuildRuntimeUnit(
-		context.Background(), drv.diskCache, spec, nil, build.Config{},
+		context.Background(), drv.diskCache, spec, nil, nil, build.Config{},
 		gc.ProfilePrecise, coro.ModeStackless, sha256.Sum256([]byte("rt-sem-test")), backend.Options{}, 4, sem,
 	)
 	if err != nil {
@@ -290,5 +293,231 @@ func TestRuntimeUnitRespectsSharedCodegenSem(t *testing.T) {
 	}
 	if got := be.maxInFlight.Load(); got > 1 {
 		t.Fatalf("runtime unit exceeded shared codegenSem budget: maxInFlight=%d, want <= 1", got)
+	}
+}
+
+func TestSuperlinearPkgCostAndAdaptiveGuards(t *testing.T) {
+	// Package with 1 giant function (~8k values) must rank strictly above a
+	// package with 200 small functions (~100 values each = 20k total values).
+	mkPkg := func(path string, nFuncs, nOps int) *goir.Package {
+		pkg := goir.NewPackage(path, 8, 8)
+		intT := pkg.AddBasicType(goir.TypeInt64)
+		sigT := pkg.AddFuncType(nil, []goir.TypeID{intT}, directive.CallConvGo, false)
+		for i := range nFuncs {
+			fb := pkg.NewFuncBuilder(path+".F"+string(rune('A'+i%26))+string(rune('0'+i/26)), sigT)
+			b := fb.AddBlock()
+			acc := fb.AddConstInt(b, intT, 1)
+			for j := range nOps {
+				acc = fb.AddConstInt(b, intT, int64(j+2))
+			}
+			fb.SetBlock(b, goir.Ret(acc))
+			pkg.AddFunc(fb)
+		}
+		pkg.Freeze()
+		return pkg
+	}
+	giantPkg := mkPkg("example.com/giant", 1, 8000)
+	manySmallPkg := mkPkg("example.com/many", 200, 100)
+
+	if estimateGoIRBytes(manySmallPkg) <= estimateGoIRBytes(giantPkg) {
+		t.Fatalf("expected linear bytes of manySmall (%d) > giant (%d)", estimateGoIRBytes(manySmallPkg), estimateGoIRBytes(giantPkg))
+	}
+	if estimateGoIRCodegenCost(giantPkg) <= estimateGoIRCodegenCost(manySmallPkg) {
+		t.Fatalf("expected superlinear cost of giant (%d) > manySmall (%d)",
+			estimateGoIRCodegenCost(giantPkg), estimateGoIRCodegenCost(manySmallPkg))
+	}
+
+	// Adaptive midGuard and pendingPlans caps.
+	if got := midendGuardCapForLimit(16, 2<<30); got != 4 {
+		t.Fatalf("low-RAM midendGuardCapForLimit(16, 2GiB) = %d, want 4", got)
+	}
+	if got := midendGuardCapForLimit(16, 32<<30); got != 16 {
+		t.Fatalf("high-RAM midendGuardCapForLimit(16, 32GiB) = %d, want 16", got)
+	}
+	if got := midendGuardSlots(16, 1<<20, false, 4, 16); got != 1 {
+		t.Fatalf("idle cpuSem small pkg midendGuardSlots = %d, want 1", got)
+	}
+	if got := midendGuardSlots(16, 1<<20, false, 15, 16); got <= 1 {
+		t.Fatalf("saturated cpuSem small pkg midendGuardSlots = %d, want > 1", got)
+	}
+	if got := midendGuardSlots(16, 20<<20, false, 0, 16); got < 4 {
+		t.Fatalf("giant pkg midendGuardSlots = %d, want >= 4", got)
+	}
+	if got := midendGuardSlots(16, 20<<20, true, 16, 16); got != 1 {
+		t.Fatalf("exec mode midendGuardSlots = %d, want 1", got)
+	}
+	if got := pendingPlanCapForLimit(16, 2<<30); got > 4 {
+		t.Fatalf("low-RAM pendingPlanCapForLimit(16, 2GiB) = %d, want <= 4", got)
+	}
+	if got := pendingPlanCapForLimit(16, 32<<30); got != 8 {
+		t.Fatalf("high-RAM pendingPlanCapForLimit(16, 32GiB) = %d, want 8", got)
+	}
+
+	// Action.WorkCost orders ready actions independently of EstBytes without
+	// inflating MemoryBudget admission into solo execution.
+	var (
+		mu    sync.Mutex
+		order []string
+	)
+	sched := NewScheduler(MemoryBudget{WorkBytes: 1000}, 1)
+	_, err := sched.Run(context.Background(), []Action{
+		{
+			ID:       "low-work",
+			Priority: PriorityMidEnd,
+			EstBytes: 500,
+			WorkCost: 500,
+			Run: func(context.Context) error {
+				mu.Lock()
+				order = append(order, "low-work")
+				mu.Unlock()
+				return nil
+			},
+		},
+		{
+			ID:       "high-work",
+			Priority: PriorityMidEnd,
+			EstBytes: 100,
+			WorkCost: 10_000_000,
+			Run: func(context.Context) error {
+				mu.Lock()
+				order = append(order, "high-work")
+				mu.Unlock()
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Scheduler.Run(WorkCost): %v", err)
+	}
+	if len(order) != 2 || order[0] != "high-work" {
+		t.Fatalf("WorkCost run order = %v, want [high-work low-work]", order)
+	}
+}
+
+type decoupledFrontTestCompiler struct {
+	compiler.Local
+	depExported   chan struct{}
+	mainStarted   chan struct{}
+	depGoIRBlocks chan struct{}
+	onceMain      sync.Once
+}
+
+func (c *decoupledFrontTestCompiler) CompilePackage(ctx context.Context, req *compiler.CompileRequest) (*compiler.CompileResult, error) {
+	if req.PkgPath == "main" {
+		c.onceMain.Do(func() { close(c.mainStarted) })
+		return c.Local.CompilePackage(ctx, req)
+	}
+	if req.PkgPath == "example.com/decouple/dep" {
+		origReq := *req
+		// Pause dep right after its L1 export hook returns until main has
+		// actually started compiling (proving L1 unblocked main before GoIR).
+		res, err := c.Local.CompilePackage(ctx, &origReq)
+		if err != nil {
+			return res, err
+		}
+		select {
+		case <-c.mainStarted:
+		case <-time.After(10 * time.Second):
+			return nil, context.DeadlineExceeded
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return res, nil
+	}
+	return c.Local.CompilePackage(ctx, req)
+}
+
+func TestFrontendDecouplesExportFromGoIR(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	modDir := t.TempDir()
+	writeUnitFile(t, modDir, "go.mod", "module example.com/decouple\n\ngo 1.24\n")
+	writeUnitFile(t, modDir, "dep/dep.go", "package dep\n\nfunc Answer() int { return 42 }\n")
+	writeUnitFile(t, modDir, "main.go", "package main\n\nimport \"example.com/decouple/dep\"\n\nfunc main() { println(dep.Answer()) }\n")
+
+	cc := &decoupledFrontTestCompiler{
+		Local:         compiler.Local{Backend: &stubUnitBackend{}},
+		depExported:   make(chan struct{}),
+		mainStarted:   make(chan struct{}),
+		depGoIRBlocks: make(chan struct{}),
+	}
+	drv, err := NewDriver(DriverConfig{
+		Backend:  &stubUnitBackend{},
+		Compiler: cc,
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	defer drv.Close()
+
+	cfg := build.Config{Dir: modDir, Target: spec, OptLevel: build.OptO0, Jobs: 4}
+	sched := drv.newSessionScheduler(4)
+	metrics := &BuildMetrics{}
+	prep, err := drv.prepareFrontendAndIPA(context.Background(), cfg, []string{"."}, drv.diskCache, sched, metrics, nil)
+	if err != nil {
+		t.Fatalf("prepareFrontendAndIPA (decoupled L1 export): %v", err)
+	}
+	if prep.l2ByPkg["main"] == nil || prep.l2ByPkg["example.com/decouple/dep"] == nil {
+		t.Fatalf("expected both main and dep L2 entries after decoupled frontend")
+	}
+}
+
+func TestCodegenActionsLaunchPlan9AsmIndependently(t *testing.T) {
+	spec, err := target.Resolve("linux", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	modDir := t.TempDir()
+	writeUnitFile(t, modDir, "go.mod", "module example.com/asmdag\n\ngo 1.24\n")
+	writeUnitFile(t, modDir, "main.go", "package main\n\nfunc noopAsm()\n\nfunc main() { noopAsm() }\n")
+	writeUnitFile(t, modDir, "noop_arm64.s", "#include \"textflag.h\"\nTEXT \u00b7noopAsm(SB), NOSPLIT, $0-0\n\tRET\n")
+
+	drv, err := NewDriver(DriverConfig{
+		Backend:  &stubUnitBackend{},
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	defer drv.Close()
+
+	cfg := build.Config{Dir: modDir, Target: spec, OptLevel: build.OptO2, Jobs: 4}
+	sched := drv.newSessionScheduler(4)
+	prep, err := drv.prepareFrontendAndIPA(context.Background(), cfg, []string{"."}, drv.diskCache, sched, &BuildMetrics{}, nil)
+	if err != nil {
+		t.Fatalf("prepareFrontendAndIPA: %v", err)
+	}
+	baseCfg := computeCodegenConfigDigest(spec, cfg, "precise", coro.ModeStackless)
+	backendOpts := makeBackendOptions(spec, cfg, false, false, true)
+	var counters codegenCounters
+	actions, _ := drv.buildReachableCodegenActions(
+		cfg, prep, drv.diskCache, 4, nil, gc.ProfilePrecise, coro.ModeStackless, baseCfg, backendOpts, &counters, nil,
+	)
+
+	var foundAsm, foundMid, foundCG bool
+	for _, a := range actions {
+		switch a.ID {
+		case "plan9asm:main":
+			foundAsm = true
+			if len(a.Deps) != 0 {
+				t.Fatalf("plan9asm:main must have no deps on Go midend, got %v", a.Deps)
+			}
+			if a.Priority >= PriorityMidEnd {
+				t.Fatalf("plan9asm:main Priority=%d, want < PriorityMidEnd(%d)", a.Priority, PriorityMidEnd)
+			}
+		case "midend:main":
+			foundMid = true
+		case "codegen:main":
+			foundCG = true
+			if a.Priority <= PriorityMidEnd {
+				t.Fatalf("codegen:main joiner Priority=%d, want > PriorityMidEnd(%d) so waiting joins never starve lowers", a.Priority, PriorityMidEnd)
+			}
+		}
+	}
+	if !foundAsm || !foundMid || !foundCG {
+		t.Fatalf("expected plan9asm/midend/codegen actions for main, got asm=%v mid=%v cg=%v", foundAsm, foundMid, foundCG)
 	}
 }

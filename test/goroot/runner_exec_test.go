@@ -65,18 +65,26 @@ func runCaseWithImportCfg(t *testing.T, repoRoot, goroot, goCmd, llgoBin, stdlib
 }
 
 func boundedCaseEnv(goos, goarch string, tc testCase, extra []string) []string {
-	if (goos == "linux" && (goarch == "amd64" || goarch == "arm64") || goos == "windows" && goarch == "arm64" || goos == "darwin" && goarch == "arm64") &&
+	return boundedCaseEnvFor(goos, goarch, runtime.GOMAXPROCS(0), tc, extra)
+}
+
+func boundedCaseEnvFor(goos, goarch string, maxProcs int, tc testCase, extra []string) []string {
+	if (goos == "linux" && (goarch == "amd64" || goarch == "arm64") || goos == "windows" && (goarch == "amd64" || goarch == "arm64") || goos == "darwin" && goarch == "arm64") &&
 		tc.Directive == "runoutput" && tc.RelPath == "rangegen.go" {
-		// The generated compiler torture test exceeded the 4 GiB hosted
-		// runner guard. Bound Go and LLGo's heaps for this case only so
-		// native LLVM clang processes stay comfortably below 4 GiB RSS.
-		limit := "2GiB"
-		if goos == "windows" || goos == "linux" && goarch == "arm64" {
-			// Leave room for native LLVM allocations, which are outside Go's
-			// soft memory limit.
-			limit = "1GiB"
+		// The generated 6.4 MB compiler torture test exceeded the 4 GiB
+		// process-group RSS guard on high-core runners where llgo spawns
+		// GOMAXPROCS parallel clang subprocesses outside Go's GOMEMLIMIT.
+		// Bound both Go's heap and parallel codegen workers for this case
+		// so total process-group RSS stays comfortably below 4 GiB.
+		limit := "1GiB"
+		if goos == "darwin" && goarch == "arm64" {
+			limit = "2GiB"
 		}
-		return upsertEnv(extra, "GOMEMLIMIT="+limit)
+		out := upsertEnv(extra, "GOMEMLIMIT="+limit)
+		if maxProcs > 4 {
+			out = upsertEnv(out, "GOMAXPROCS=4")
+		}
+		return out
 	}
 	return extra
 }

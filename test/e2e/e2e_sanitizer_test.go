@@ -505,6 +505,150 @@ func main() {
 
 	runTSanDirectWakeSubtests(t, symEnv)
 
+	t.Run("l4_pointer_graph_lockosthread_cleanup_gomaxprocs", func(t *testing.T) {
+		t.Parallel()
+		modDir := t.TempDir()
+		writeTestFile(t, modDir, "go.mod", "module example.com/tsanl4matrix\n\ngo 1.24\n")
+		writeTestFile(t, modDir, "main.go", `package main
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+)
+
+const tsanCanaryMagic uint64 = 0x51a7c0de99887766
+
+type tsanNode struct {
+	id     uint64
+	canary uint64
+	next   *tsanNode
+	tag    string
+}
+
+func makeNode(id uint64) *tsanNode {
+	return &tsanNode{id: id, canary: tsanCanaryMagic ^ (id * 37), tag: "n"}
+}
+
+func validNode(n *tsanNode) bool {
+	return n != nil && n.canary == (tsanCanaryMagic^(n.id*37)) && len(n.tag) == 1
+}
+
+//go:noinline
+func allocCleanedNode(id uint64, cnt *atomic.Int64) {
+	nd := makeNode(id)
+	runtime.AddCleanup(nd, func(c *atomic.Int64) { c.Add(1) }, cnt)
+}
+
+func main() {
+	runtime.GOMAXPROCS(2)
+	const slotsN = 8
+	var slots [slotsN]atomic.Pointer[tsanNode]
+	for i := range slots {
+		slots[i].Store(makeNode(uint64(i + 1)))
+	}
+
+	var mu sync.Mutex
+	root := makeNode(100)
+	root.next = makeNode(101)
+
+	var stop atomic.Bool
+	var cleanups, reads atomic.Int64
+	var wg sync.WaitGroup
+
+	// Concurrent lock-free + mutex pointer-graph reader under GOMAXPROCS churn.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stop.Load(); i++ {
+			if !validNode(slots[i%slotsN].Load()) {
+				panic("corrupted atomic graph node")
+			}
+			mu.Lock()
+			ok := validNode(root) && validNode(root.next)
+			mu.Unlock()
+			if !ok {
+				panic("corrupted mutex graph node")
+			}
+			reads.Add(1)
+			if i&15 == 15 {
+				runtime.Gosched()
+			}
+		}
+	}()
+
+	// Locked-thread mutator + AddCleanup + channel exchange worker.
+	const rounds = 32
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for r := uint64(1); r <= rounds; r++ {
+			runtime.LockOSThread()
+			nd := makeNode(r + 200)
+			nd.next = makeNode(r + 400)
+			slots[r%slotsN].Store(nd)
+
+			mu.Lock()
+			nd2 := makeNode(r + 600)
+			nd2.next = root.next
+			root.next = nd2
+			mu.Unlock()
+
+			ch := make(chan uint64, 1)
+			peerDone := make(chan struct{})
+			go func(v uint64) {
+				defer close(peerDone)
+				ch <- v + 1
+			}(r)
+			if got := <-ch; got != r+1 {
+				panic("locked channel mismatch")
+			}
+			<-peerDone
+			allocCleanedNode(r+800, &cleanups)
+			runtime.UnlockOSThread()
+			if r&3 == 0 {
+				runtime.GC()
+			}
+		}
+		stop.Store(true)
+	}()
+
+	for i := 0; i < 16 && !stop.Load(); i++ {
+		if i&1 == 0 {
+			runtime.GOMAXPROCS(1)
+		} else {
+			runtime.GOMAXPROCS(2)
+		}
+		runtime.Gosched()
+	}
+	runtime.GOMAXPROCS(2)
+	wg.Wait()
+
+	for attempt := 0; attempt < 30 && cleanups.Load() < rounds; attempt++ {
+		runtime.GC()
+		runtime.Gosched()
+	}
+	if cleanups.Load() != rounds || reads.Load() == 0 {
+		println("FAIL_TSAN_L4", cleanups.Load(), rounds, reads.Load())
+		panic("L4 TSan cleanup or reader count mismatch")
+	}
+	println("TSAN_L4_MATRIX_OK", cleanups.Load(), reads.Load())
+}
+`)
+		binPath, _ := llgoBuild(t, buildOpts{
+			Dir:    modDir,
+			Output: filepath.Join(t.TempDir(), "tsanl4matrix"),
+			Opt:    "-O1",
+			GC:     "precise",
+			Coro:   "stackless",
+			Race:   true,
+		})
+		got := runSanitizerBinary(t, binPath, symEnv...)
+		if strings.Contains(got, "ThreadSanitizer") || !strings.Contains(got, "TSAN_L4_MATRIX_OK") {
+			t.Fatalf("unexpected L4 TSan matrix output:\n%s", got)
+		}
+	})
+
 	t.Run("unsynchronized_data_race_detected", func(t *testing.T) {
 		t.Parallel()
 		modDir := t.TempDir()

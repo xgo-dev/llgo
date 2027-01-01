@@ -25,7 +25,7 @@ import (
 const (
 	backendID       = "llvm-ir"
 	adapterVersion  = "v1"
-	emitterRevision = "llvm22-textual-ir-v14"
+	emitterRevision = "llvm22-textual-ir-v15"
 )
 
 // Config configures the pure-Go textual LLVM IR backend adapter.
@@ -66,7 +66,7 @@ type Backend struct {
 
 	cc1Mu      sync.Mutex
 	cc1Cache   map[string]cc1Template
-	cc1Probing map[string]bool
+	cc1Probing map[string]chan struct{}
 	probeWG    sync.WaitGroup
 }
 
@@ -75,6 +75,36 @@ var (
 	_ backend.IRCompiler   = (*Backend)(nil)
 	_ backend.ClangLocator = (*Backend)(nil)
 )
+
+// ActionConfig preserves the resolved toolchain and flags for child compilers.
+func (b *Backend) ActionConfig() backend.ActionConfig {
+	return backend.ActionConfig{ClangPath: b.clangPath, ExtraArgs: slices.Clone(b.extraArgs), TempDir: b.tempDir, CacheDir: b.cacheDir}
+}
+
+// IRReplayConfig captures the toolchain identity without its local paths.
+func (b *Backend) IRReplayConfig() backend.IRReplayConfig {
+	return backend.IRReplayConfig{ClangVersion: b.clangVersion, ExtraArgs: slices.Clone(b.extraArgs)}
+}
+
+// NewForAction binds the LLVM implementation at the executable entry point.
+func NewForAction(cfg backend.ActionConfig) (backend.Backend, error) {
+	if replay := cfg.Replay; replay != nil {
+		// Textual IR needs no clang. Recompute the fingerprint with this
+		// emitter's revision and the recorded version and arguments.
+		if replay.ClangVersion == "" {
+			return nil, errors.New("llvm: missing recorded clang version")
+		}
+		return &Backend{
+			clangVersion: replay.ClangVersion,
+			extraArgs:    slices.Clone(replay.ExtraArgs),
+			fingerprint:  computeFingerprint(replay.ClangVersion, replay.ExtraArgs),
+		}, nil
+	}
+	return New(Config{
+		ClangPath: cfg.ClangPath, ExtraArgs: cfg.ExtraArgs,
+		TempDir: cfg.TempDir, CacheDir: cfg.CacheDir,
+	})
+}
 
 // New creates a pure-Go textual LLVM IR backend adapter.
 // If cfg.ClangPath is explicitly set and cannot be located, New returns an error.
@@ -379,14 +409,21 @@ func resolveClangProbeInfo(clangPath, cacheDir string) (string, clangStatIdentit
 
 	if rec, hit := loadDiskClangProbe(id, cacheDir); hit {
 		updated := false
-		if !rec.LLCChecked {
+		if !rec.LLCChecked || validateCachedLLC(rec) == "" {
 			major, isApple := parseClangMajorVersion(rec.Version)
 			if lp, ls, ok := discoverSiblingLLC(clangPath, id.RealPath, major, isApple); ok {
 				rec.LLCPath = lp
 				rec.LLCStat = ls
+				updated = true
+			} else if rec.LLCPath != "" {
+				rec.LLCPath = ""
+				rec.LLCStat = clangStatIdentity{}
+				updated = true
 			}
-			rec.LLCChecked = true
-			updated = true
+			if !rec.LLCChecked {
+				rec.LLCChecked = true
+				updated = true
+			}
 		}
 		memClangProbeMu.Lock()
 		memClangProbes[id] = clangProbeRecord{

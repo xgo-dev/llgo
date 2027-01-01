@@ -353,7 +353,8 @@ func (imp *importer) ImportFrom(path, srcDir string, _ gotypes.ImportMode) (*got
 	}
 
 	// 4. Sibling subdir in working directory (e.g. GOROOT nested .dir cases).
-	if imp.wd != "" {
+	// Never let a working-directory subdir shadow GOROOT internal imports.
+	if imp.wd != "" && !imp.isGorootSrcDir(srcDir) {
 		if p, ok, err := imp.tryImportFromIncludeDir(path, imp.wd); ok || err != nil {
 			if err != nil {
 				return nil, err
@@ -378,6 +379,17 @@ func (imp *importer) ImportFrom(path, srcDir string, _ gotypes.ImportMode) (*got
 
 	// 6. GOROOT standard library (with hardened content-addressed L1 DiskCache).
 	if stdDir, stdPath, ok := imp.resolveGorootDir(path); ok {
+		if p, cached := imp.pkgs[stdPath]; cached {
+			imp.pkgs[path] = p
+			return p, nil
+		}
+		if stdPath != path {
+			if imp.loading[stdPath] {
+				return nil, fmt.Errorf("import cycle not allowed (importing %q)", stdPath)
+			}
+			imp.loading[stdPath] = true
+			defer delete(imp.loading, stdPath)
+		}
 		scope := directive.ScopeStdPatch
 		if isStdRuntimePkg(stdPath) {
 			scope = directive.ScopeRuntime
@@ -420,6 +432,19 @@ func (imp *importer) importFromExportFile(pkgPath, filePath string) (*gotypes.Pa
 		return nil, fmt.Errorf("unsupported object format in %s for %q (expected LLGo export data)", filePath, pkgPath)
 	}
 	return imp.metaImp.ImportExportData(pkgPath, data)
+}
+
+func (imp *importer) isGorootSrcDir(dir string) bool {
+	if dir == "" || imp.goTC == nil || imp.goTC.GOROOT == "" {
+		return false
+	}
+	gorootSrc := filepath.Clean(filepath.Join(imp.goTC.GOROOT, "src"))
+	cleanDir := filepath.Clean(dir)
+	if cleanDir == gorootSrc {
+		return true
+	}
+	rel, err := filepath.Rel(gorootSrc, cleanDir)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func (imp *importer) resolveGorootDir(path string) (string, string, bool) {

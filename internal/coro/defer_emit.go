@@ -201,6 +201,29 @@ func emitDeferPushToState(
 	return mHead.ID()
 }
 
+// emitDeferDisarmInState clears the static bitmask bits encoded in clearBits
+// from $deferState.mask0 before entering a devirtualized local recover handler.
+func emitDeferDisarmInState(
+	fb *goir.FuncBuilder,
+	h *coroHelpers,
+	dl *deferStateLayout,
+	blk ssa.BlockID,
+	curMem ssa.ValueID,
+	stVal ssa.ValueID,
+	clearBits int64,
+) ssa.ValueID {
+	if dl.useDynList || dl.nMaskWords == 0 {
+		return curMem
+	}
+	b := fb.Block(blk)
+	maskPtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(dl.u64TID), ssa.NoValue, 0, 0, 0, stVal).ID()
+	maskRes, mLoad := b.AddMemOp(goir.OpLoad, curMem, 0, 0, 0, []goir.TypeID{dl.u64TID}, maskPtr)
+	keepConst := fb.AddConstInt(blk, dl.u64TID, ^clearBits)
+	nextMask := b.AddOp(goir.OpAnd, dl.u64TID, ssa.NoValue, 0, 0, 0, maskRes[0].ID(), keepConst).ID()
+	_, mStore := b.AddMemOp(goir.OpStore, mLoad.ID(), 0, 0, 0, nil, maskPtr, nextMask)
+	return mStore.ID()
+}
+
 func emitDeferDrainFromState(
 	work *goir.Package,
 	fb *goir.FuncBuilder,

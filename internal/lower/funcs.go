@@ -293,12 +293,12 @@ type funcLowerer struct {
 	dstackAnchorSlot     ssa.ValueID   // Entry-block OpStackAlloc holding current owned *dstackFrame
 }
 
-func applyGoFuncPolicyAttrs(spec *lir.FuncSpec, pkgPath string, fn goir.Func) {
+func applyGoFuncPolicyAttrs(spec *lir.FuncSpec, fn goir.Func) {
 	if fn.IsNoInline() {
 		spec.Attr |= lir.AttrNoInline
-		if fn.IsDefined() && !fn.IsWrapper() && pkgPath != "runtime" {
-			spec.Attr |= lir.AttrNoTailCalls
-		}
+	}
+	if fn.IsDefined() && rtcontract.HasAttr(fn.Sym(), rtcontract.AttrNeedsUnwindTable) {
+		spec.Attr |= lir.AttrNoTailCalls
 	}
 	if fn.IsNoRace() {
 		spec.Attr |= lir.AttrNoRace
@@ -342,7 +342,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	} else if rtcontract.HasAttr(fn.Sym(), rtcontract.AttrReadOnly) {
 		spec.Attr |= lir.AttrReadOnly | lir.AttrNoUnwind
 	}
-	applyGoFuncPolicyAttrs(&spec, pl.pkg.PkgPath(), fn)
+	applyGoFuncPolicyAttrs(&spec, fn)
 	if fn.IsWrapper() {
 		spec.Attr |= lir.AttrWrapper
 	}
@@ -357,6 +357,8 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		// cannot discard a generic instantiation that Stage 4 cross-package inlining
 		// causes a downstream package to reference, while still deduplicating across TUs.
 		spec.Linkage = lir.LinkWeakODR
+	} else if canUsePkgInternalLinkage(pl.pkg, pl.facts, pl.opts, fn, &spec) {
+		spec.Linkage = lir.LinkInternal
 	}
 	applyResumeFuncAttrs(pl.pkg, fn, &spec, pl.opts.OptimizeSize)
 	applyRecoverDeferFuncAttrs(fn, &spec, pl.mayRecover)
