@@ -72,6 +72,19 @@ func shouldUseSingleBody(work *goir.Package, fn goir.Func, plan *funcPlan, opts 
 
 	totalInsts := countReachableNonPlumbingInsts(fn, plan.dt.RPO())
 	postInsts := plan.layout.PostSuspendInsts()
+	if opts.DisableOpt {
+		// Under -O0 / -gcflags=-N, FastISel/RegAllocFast gives every SSA value
+		// and Phi its own stack slot; keep loop-suspending, fast-path, and
+		// large functions on dual-body lowering to avoid recursive stack-frame
+		// bloat while preserving compact acyclic single-body lowering.
+		if plan.layout.HasLoopSuspend() || hasSuspendFreeFastPath(fn, plan) || postInsts > 256 {
+			return false
+		}
+		if len(plan.sites) >= 2 {
+			return totalInsts >= singleBodyMultiSiteMinInsts
+		}
+		return totalInsts >= singleBodyMinInsts
+	}
 	if !opts.OptimizeSize && plan.deferUnwindSym != "" && totalInsts < singleBodyDeferMinInsts {
 		return false
 	}

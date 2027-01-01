@@ -634,7 +634,7 @@ func (fl *funcLowerer) applyCallNoUnwind(v goir.Value, sym string, op lir.Op, ca
 		}
 	case goir.OpCallIndirect:
 		if !v.HasFlag(goir.FlagDirectCall) && v.NumArgs() > 0 {
-			if fl.enclosingFuncNoPanic() || (pkgPath != "runtime" && !fl.pl.facts.FuncSigMayPanicForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type()))) {
+			if pkgPath != "runtime" && (fl.enclosingFuncNoPanic() || !fl.pl.facts.FuncSigMayPanicForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type()))) {
 				fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 			}
 		} else if v.HasFlag(goir.FlagDirectCall) {

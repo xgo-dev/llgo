@@ -628,6 +628,17 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 			for _, slot := range meta.deferLiveSlots {
 				addSlot(slot)
 			}
+			// Mark gc_shadow_frame accesses volatile under SetPanicOnFault so
+			// LLVM cannot CSE slot addresses from normal defer-exit blocks into
+			// landingpads reached directly by a mid-body hardware fault.
+			for bi := range fn.NumBlocks() {
+				b := fn.Block(ssa.BlockID(bi))
+				for vi := range b.NumValues() {
+					if v := fn.Value(b.ValueID(vi)); v.Op == lir.OpStackAlloc && v.AuxSym == "gc_shadow_frame" {
+						addSlot(v.ID)
+					}
+				}
+			}
 		}
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))

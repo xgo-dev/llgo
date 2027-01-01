@@ -187,7 +187,12 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := coro.LowerInto(work, r.Facts, coro.Options{Mode: o.CoroMode, OptimizeSize: o.OptimizeSize, DisableDStack: o.DisableDStack}); err != nil {
+	if err := coro.LowerInto(work, r.Facts, coro.Options{
+		Mode:          o.CoroMode,
+		OptimizeSize:  o.OptimizeSize,
+		DisableOpt:    o.DisableOpt || o.FastO0,
+		DisableDStack: o.DisableDStack,
+	}); err != nil {
 		return nil, fmt.Errorf("stage 5 coro %s: %w", path, err)
 	}
 	if err := work.VerifyAndFreeze(); err != nil {

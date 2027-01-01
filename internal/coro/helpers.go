@@ -258,6 +258,28 @@ func emitTypedZero(pkg *goir.Package, fb *goir.FuncBuilder, blk ssa.BlockID, tid
 	return fb.Block(blk).AddOp(goir.OpConstZero, tid, ssa.NoValue, 0, 0, 0).ID()
 }
 
+func emitHeapBoxValue(
+	h *coroHelpers,
+	fb *goir.FuncBuilder,
+	blk ssa.BlockID,
+	curMem ssa.ValueID,
+	slotTID goir.TypeID,
+	valID ssa.ValueID,
+) (ssa.ValueID, ssa.ValueID) {
+	b := fb.Block(blk)
+	valT := fb.Value(valID).Type()
+	valTID := valT.ID()
+	valPtrTID := h.ptrTo(valTID)
+	boxRes, mBox := b.AddMemOp(goir.OpHeapAlloc, curMem, 0, 0, valTID, []goir.TypeID{valPtrTID})
+	if !valT.HasPointers() {
+		boxRes[0].Arg(0).AddFlags(goir.FlagNoScan)
+	}
+	boxPtr := boxRes[0].ID()
+	_, mVal := b.AddMemOp(goir.OpStore, mBox.ID(), 0, 0, 0, nil, boxPtr, valID)
+	rawBox := b.AddOp(goir.OpConvert, slotTID, ssa.NoValue, 0, 0, slotTID, boxPtr).ID()
+	return rawBox, mVal.ID()
+}
+
 func emitStoreSlot(
 	h *coroHelpers,
 	fb *goir.FuncBuilder,
@@ -271,20 +293,12 @@ func emitStoreSlot(
 ) ssa.ValueID {
 	b := fb.Block(blk)
 	slotPtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(slotTID), ssa.NoValue, int64(4+slotIdx), 0, 0, framePtr).ID()
-	valT := fb.Value(valID).Type()
 	if cast == slotCastHeapBox {
-		valTID := valT.ID()
-		valPtrTID := h.ptrTo(valTID)
-		boxRes, mBox := b.AddMemOp(goir.OpHeapAlloc, curMem, 0, 0, valTID, []goir.TypeID{valPtrTID})
-		if !valT.HasPointers() {
-			boxRes[0].Arg(0).AddFlags(goir.FlagNoScan)
-		}
-		boxPtr := boxRes[0].ID()
-		_, mVal := b.AddMemOp(goir.OpStore, mBox.ID(), 0, 0, 0, nil, boxPtr, valID)
-		rawBox := b.AddOp(goir.OpConvert, slotTID, ssa.NoValue, 0, 0, slotTID, boxPtr).ID()
-		_, nextMem := b.AddMemOp(goir.OpStore, mVal.ID(), 0, 0, 0, nil, slotPtr, rawBox)
+		rawBox, mVal := emitHeapBoxValue(h, fb, blk, curMem, slotTID, valID)
+		_, nextMem := b.AddMemOp(goir.OpStore, mVal, 0, 0, 0, nil, slotPtr, rawBox)
 		return nextMem.ID()
 	}
+	valT := fb.Value(valID).Type()
 	storeVal := valID
 	if !valT.Identical(h.pkg.Type(slotTID)) {
 		if cast == slotCastAddrPtr {

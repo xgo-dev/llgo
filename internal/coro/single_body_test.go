@@ -687,4 +687,19 @@ func TestO2SuspendFreeFastPathAndLargeLoopResumePolicy(t *testing.T) {
 	if !layoutsOs["example.com/o2coro.LargeLoop"].IsSingleBody() {
 		t.Fatal("-Os large loop-suspending function must use single-body")
 	}
+
+	layoutsO0 := make(map[string]*coro.FrameLayout)
+	if _, err := coro.Lower(pkg, facts, coro.Options{Mode: coro.ModeStackless, DisableOpt: true, Layouts: layoutsO0}); err != nil {
+		t.Fatalf("coro.Lower(-O0): %v", err)
+	}
+	for _, sym := range []string{
+		"example.com/o2coro.CompactFastOrSuspend",
+		"example.com/o2coro.LargeFastOrSuspend",
+		"example.com/o2coro.CompactHotLoop",
+		"example.com/o2coro.LargeLoop",
+	} {
+		if layoutsO0[sym].IsSingleBody() {
+			t.Fatalf("-O0 (%s) must stay dual-body to avoid FastISel stack-frame bloat", sym)
+		}
+	}
 }

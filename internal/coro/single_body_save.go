@@ -290,7 +290,6 @@ func (c *singleBodySaveCollector) addEdge(
 	if c.saveBuf != nil {
 		// O(S+V) saveBuf hub: every site jumps straight into ONE shared bCommon
 		// with ZERO per-site ensureFrame calls and ZERO per-site slot spills.
-		c.inMem = append(c.inMem, curMem)
 		c.inChild = append(c.inChild, newChildVal)
 		c.inState = append(c.inState, c.fb.AddConstInt(bEdge, h.i32TID, int64(site.StateID)))
 
@@ -342,12 +341,18 @@ func (c *singleBodySaveCollector) addEdge(
 			}
 		}
 		for _, slotIdx := range c.extraPhiSlots {
+			// Over-aligned values sharing a slotCastHeapBox slot may have
+			// distinct GoIR types across sites; box on the cold edge so bCommon
+			// merges uniform unsafe.Pointer (slotTIDs[slotIdx]) Phis.
 			if v, ok := extraLive[slotIdx]; ok {
-				c.extraPhiVals[slotIdx] = append(c.extraPhiVals[slotIdx], v)
+				var rawBox ssa.ValueID
+				rawBox, curMem = emitHeapBoxValue(h, c.fb, bEdge, curMem, c.slotTIDs[slotIdx], v)
+				c.extraPhiVals[slotIdx] = append(c.extraPhiVals[slotIdx], rawBox)
 			} else {
-				c.extraPhiVals[slotIdx] = append(c.extraPhiVals[slotIdx], emitTypedZero(h.pkg, c.fb, bEdge, fl.Slots[slotIdx].Type.ID()))
+				c.extraPhiVals[slotIdx] = append(c.extraPhiVals[slotIdx], c.fb.AddConstNil(bEdge, c.slotTIDs[slotIdx]))
 			}
 		}
+		c.inMem = append(c.inMem, curMem)
 		if len(c.clearablePtrSlots) > 0 {
 			nWords := len(c.inDeadPtrMasks)
 			masks := make([]uint64, nWords)
@@ -491,7 +496,7 @@ func (c *singleBodySaveCollector) finalize(e *resumeEmitter) error {
 		if c.saveBuf != nil && len(c.extraPhiSlots) > 0 {
 			extraVals = make(map[int]ssa.ValueID, len(c.extraPhiSlots))
 			for _, slotIdx := range c.extraPhiSlots {
-				extraVals[slotIdx] = phiOrSingle(c.fb, blk, fl.Slots[slotIdx].Type.ID(), c.extraPhiVals[slotIdx])
+				extraVals[slotIdx] = phiOrSingle(c.fb, blk, c.slotTIDs[slotIdx], c.extraPhiVals[slotIdx])
 			}
 		}
 		var deadPtrMasks []ssa.ValueID
@@ -544,7 +549,7 @@ func (c *singleBodySaveCollector) finalize(e *resumeEmitter) error {
 				m = emitStoreSlot(h, c.fb, curBlk, m, framePtr, c.dstackSlot, c.slotTIDs[c.dstackSlot], dstackVal, c.plan.slotCast[c.dstackSlot])
 			}
 			for _, slotIdx := range c.extraPhiSlots {
-				m = emitStoreSlot(h, c.fb, curBlk, m, framePtr, slotIdx, c.slotTIDs[slotIdx], extraVals[slotIdx], c.plan.slotCast[slotIdx])
+				m = emitStoreSlot(h, c.fb, curBlk, m, framePtr, slotIdx, c.slotTIDs[slotIdx], extraVals[slotIdx], slotCastNone)
 			}
 			m = c.saveBuf.emitSaveToFrame(c.fb, curBlk, m, framePtr)
 			if len(c.clearablePtrSlots) > 0 {
