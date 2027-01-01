@@ -77,14 +77,8 @@ func (d *Driver) InspectSelectedPackages(
 		return nil, metrics, err
 	}
 
-	gcProf, _, err := parseGCProfile(cfg.GCProfile, prepared.spec)
-	if err != nil {
-		return nil, metrics, err
-	}
-	coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec)
-	if err != nil {
-		return nil, metrics, err
-	}
+	gcProf := prepared.rtCap.GCProfile
+	coroMode := coroModeFromCapability(prepared.rtCap)
 	ltoEnabled, err := parseLTOMode(cfg.LTO)
 	if err != nil {
 		return nil, metrics, err

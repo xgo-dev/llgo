@@ -557,7 +557,12 @@ func finalizeSpec(spec *Spec) {
 	}
 	if spec.Scheduler == "" {
 		if caps.Has(CapEmbedded) && !caps.Has(CapWasm) {
-			spec.Scheduler = "none"
+			gcLower := strings.ToLower(strings.TrimSpace(spec.GC))
+			if gcLower == "" || gcLower == "none" || gcLower == "nogc" || gcLower == "bump" || gcLower == "leaking" {
+				spec.Scheduler = "none"
+			} else {
+				spec.Scheduler = "cooperative"
+			}
 		} else {
 			spec.Scheduler = "stackless"
 		}

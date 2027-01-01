@@ -142,3 +142,22 @@ func TestCoverModeAndPkgParsing(t *testing.T) {
 		t.Fatalf("ParseCoverPkg = %q", got)
 	}
 }
+
+func TestConfigSanitizerEnabled(t *testing.T) {
+	for _, asan := range []bool{false, true} {
+		for _, race := range []bool{false, true} {
+			for _, msan := range []bool{false, true} {
+				cfg := Config{ASan: asan, Race: race, MSan: msan}
+				want := asan || race || msan
+				if got := cfg.SanitizerEnabled(); got != want {
+					t.Errorf("Config{ASan:%v, Race:%v, MSan:%v}.SanitizerEnabled() = %v, want %v",
+						asan, race, msan, got, want)
+				}
+				if got := (&cfg).SanitizerEnabled(); got != want {
+					t.Errorf("(&Config{ASan:%v, Race:%v, MSan:%v}).SanitizerEnabled() = %v, want %v",
+						asan, race, msan, got, want)
+				}
+			}
+		}
+	}
+}

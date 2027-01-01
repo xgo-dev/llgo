@@ -26,7 +26,10 @@ func TestBuildOverlayConfigSingleSourceOfTruth(t *testing.T) {
 	}
 
 	bmSpec := &target.Spec{GOOS: "none", GOARCH: "arm", Triple: "thumbv7em-none-eabi"}
-	bmFull := buildOverlayConfig(bmSpec, goTC, "", "", false, false, []string{" z_tag ", "linux", "llgo_sched_stats", "z_tag"})
+	bmFull, err := buildOverlayConfig(bmSpec, goTC, "", "", false, false, []string{" z_tag ", "linux", "llgo_sched_stats", "z_tag"})
+	if err != nil {
+		t.Fatalf("buildOverlayConfig(bmFull): %v", err)
+	}
 	if bmFull.GCProfile != "nogc" || bmFull.Scheduler != "none" {
 		t.Fatalf("baremetal defaults = (%q, %q), want (nogc, none)", bmFull.GCProfile, bmFull.Scheduler)
 	}
@@ -37,11 +40,14 @@ func TestBuildOverlayConfigSingleSourceOfTruth(t *testing.T) {
 		t.Fatalf("normalized BuildTags = %v, want [llgo_sched_stats z_tag]", bmFull.BuildTags)
 	}
 
-	bmFS := buildOverlayConfig(bmSpec, goTC, "precise", "stackless", true, true, []string{"llgo_sched_stats"})
+	bmFS, err := buildOverlayConfig(bmSpec, goTC, "precise", "stackless", true, true, []string{"llgo_sched_stats"})
+	if err != nil {
+		t.Fatalf("buildOverlayConfig(bmFS): %v", err)
+	}
 	if bmFS.GOROOT != "" {
 		t.Fatalf("freestanding overlay config must leave GOROOT empty, got %q", bmFS.GOROOT)
 	}
-	if bmFS.GCProfile != "precise" || bmFS.Scheduler != "stackless" || !bmFS.Sanitizer || !bmFS.Freestanding {
+	if bmFS.GCProfile != "precise" || bmFS.Scheduler != "cooperative" || !bmFS.Sanitizer || !bmFS.Freestanding {
 		t.Fatalf("explicit freestanding overlay config mismatch: %+v", bmFS)
 	}
 }

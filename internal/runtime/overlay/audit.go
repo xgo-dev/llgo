@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 )
 
 // LinknameRef describes one //go:linkname directive found during auditing.
@@ -234,7 +236,11 @@ func scanGOROOTRuntimeLinknames(cfg Config, goMinor int) (pulls, pushes []Linkna
 		return nil, nil, fmt.Errorf("overlay: stat GOROOT src %s: %w", srcRoot, serr)
 	}
 
-	eval := makeTagEvaluator(cfg.Target, goMinor, isFreestandingConfig(cfg), cfg.GCProfile, cfg.Scheduler, cfg.Sanitizer, cfg.DisableMemProfile, NormalizeBuildTags(cfg.BuildTags))
+	rtCap, err := rtcontract.ResolveRuntimeCapability(cfg.Target, cfg.GCProfile, cfg.Scheduler)
+	if err != nil {
+		return nil, nil, fmt.Errorf("overlay: %w", err)
+	}
+	eval := makeTagEvaluator(cfg.Target, goMinor, isFreestandingConfig(cfg), rtCap, cfg.Sanitizer, cfg.DisableMemProfile, NormalizeBuildTags(cfg.BuildTags))
 	fset := token.NewFileSet()
 	asmRuntimeDefs := make(map[string]map[string]bool)
 

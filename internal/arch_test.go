@@ -76,7 +76,7 @@ var packageLayerRules = map[string]layerRule{
 	},
 
 	"cmd/llgo-compile":  {allowedModuleImports: []string{"internal/compiler", "internal/toolcompile", "internal/backend", "internal/backend/llvm"}, allowLLVM: true},
-	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/midway", "internal/plan9asm", "internal/backend", "internal/lir", "internal/coro", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/lower", "internal/runtime/gc"}},
+	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/midway", "internal/plan9asm", "internal/backend", "internal/lir", "internal/coro", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/lower", "internal/rtcontract", "internal/runtime/gc"}},
 
 	// Internal strictly one-way compiler pipeline
 	"internal/pgo":                        {stdlibOnly: true},
@@ -102,7 +102,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/monitor":                    {allowedModuleImports: []string{"target", "internal/flash", "internal/objpcln"}},
 	"internal/wasmpack":                   {stdlibOnly: true},
 	"internal/wasmworkers":                {allowedModuleImports: []string{"target", "internal/wasmpack"}},
-	"internal/rtcontract":                 {allowedModuleImports: []string{"target"}},
+	"internal/rtcontract":                 {allowedModuleImports: []string{"target", "internal/runtime/gc"}},
 	"internal/specialize":                 {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
 	"internal/midway":                     {stdlibOnly: true},
 	"internal/parser":                     {allowedModuleImports: []string{"diag", "directive"}},
@@ -144,11 +144,11 @@ var packageLayerRules = map[string]layerRule{
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"internal/linker":          {allowedModuleImports: []string{"diag", "target", "toolchain"}},
 	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain", "internal/cover", "internal/test2json"}},
-	"internal/dag":             {allowedModuleImports: []string{"internal/compiler", "diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/pgo", "internal/cover", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay", "internal/wasmpack"}},
+	"internal/dag":             {allowedModuleImports: []string{"internal/compiler", "diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/pgo", "internal/cover", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/rtcontract", "internal/runtime/gc", "internal/runtime/overlay", "internal/wasmpack"}},
 	"internal/reduce":          {allowedModuleImports: []string{"internal/compiler", "internal/goir"}},
 	"internal/toolcompile":     {allowedModuleImports: []string{"internal/compiler", "internal/goir", "diag", "directive", "target", "toolchain", "types", "internal/diskcache"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
-	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
+	"internal/runtime/overlay": {allowedModuleImports: []string{"target", "internal/rtcontract"}},
 	"internal/dsim":            {stdlibOnly: true},
 	"internal/irgate":          {stdlibOnly: true},
 	"internal/audit":           {stdlibOnly: true},

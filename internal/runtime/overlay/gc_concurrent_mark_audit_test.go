@@ -27,9 +27,10 @@ import (
 )
 
 // TestConcurrentGCMarkStaticInvariants verifies cross-target overlay selection,
-// bare-metal freestanding compilation (-gc=compact -scheduler=none and
-// -gc=compact -scheduler=cooperative), lock/syscall safety, division-free math,
-// lock-free write-barrier hot paths, and zero fast-path allocation regression.
+// bare-metal freestanding compilation (-gc=compact -scheduler=cooperative and
+// -gc=precise -scheduler=cooperative, rejecting unsupported tracing GC +
+// -scheduler=none), lock/syscall safety, division-free math, lock-free
+// write-barrier hot paths, and zero fast-path allocation regression.
 func TestConcurrentGCMarkStaticInvariants(t *testing.T) {
 	t.Parallel()
 
@@ -78,10 +79,10 @@ func TestConcurrentGCMarkStaticInvariants(t *testing.T) {
 			compileLIR  bool
 		}{
 			{
-				name:        "compact_sched_none",
-				gcProfile:   "compact",
-				scheduler:   "none",
-				capsProfile: gc.ProfileTiny,
+				name:        "precise_cooperative",
+				gcProfile:   "precise",
+				scheduler:   "cooperative",
+				capsProfile: gc.ProfilePrecise,
 				wantFiles:   []string{"gc_heap.go", "gc_workbuf.go", "gc_wbbuf.go", "gc_mark_concurrent.go"},
 				forbidFiles: []string{"gc_conc_stub.go", "alloc_bump.go"},
 				compileLIR:  true,
@@ -161,6 +162,19 @@ func TestConcurrentGCMarkStaticInvariants(t *testing.T) {
 					}
 				}
 			})
+		}
+
+		// Bare-metal tracing GC with -scheduler=none must fail fast rather than
+		// silently pulling in sched.go while lowering disables coroutine splitting.
+		for _, gcProf := range []string{"compact", "precise"} {
+			if _, err := overlay.Resolve("runtime", overlay.Config{
+				Target:    cm4,
+				GoMinor:   27,
+				GCProfile: gcProf,
+				Scheduler: "none",
+			}); err == nil {
+				t.Errorf("cortex-m4/%s+sched_none: expected error, got nil", gcProf)
+			}
 		}
 	})
 

@@ -404,7 +404,7 @@ func shouldUseMinimalDirectMain(
 	if prepared == nil || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() || prepared.cguRequiresRuntime || hasGCRoots || hasPkgInits || hasNativeOrCgo || isGoJSWasmSpec(prepared.spec) {
 		return false
 	}
-	if cfg.Race || cfg.ASan || cfg.MSan || cfg.PthreadStackSize > 0 {
+	if cfg.SanitizerEnabled() || cfg.PthreadStackSize > 0 {
 		return false
 	}
 	if cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad != build.PCLNLoadLazy {
