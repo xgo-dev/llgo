@@ -330,7 +330,7 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 			return
 		}
 	}
-	if fn, ok := pa.Preamble.Funcs[name]; ok {
+	if fn, ok := pa.Preamble.Funcs[name]; ok && (!fn.IsStatic || !fn.HasBody) {
 		registerFuncRef(ref, name, fn, pa, emitted, reportedArr, span, bag)
 		return
 	}
@@ -354,11 +354,15 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 	ref.Kind = CRefUnknown
 	if !reported[name] {
 		reported[name] = true
+		msg := fmt.Sprintf("unresolved C symbol C.%s: add the required #include or declaration to the import \"C\" preamble", name)
+		if fn, ok := pa.Preamble.Funcs[name]; ok && fn != nil && fn.IsStatic && fn.HasBody {
+			msg = fmt.Sprintf("unresolved C symbol C.%s: static function defined in another file's import \"C\" preamble is not visible from %s", name, ref.File)
+		}
 		bag.Add(diag.Diagnostic{
 			Code:     "LLGO0155",
 			Severity: diag.SeverityError,
 			Span:     span,
-			Message:  fmt.Sprintf("unresolved C symbol C.%s: add the required #include or declaration to the import \"C\" preamble", name),
+			Message:  msg,
 		})
 	}
 }

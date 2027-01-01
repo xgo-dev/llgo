@@ -167,3 +167,88 @@ func ExternWork(x int) int { return int(C.work(C.int(x))) }
 		t.Fatalf("expected 1 companion C unit (only a.go has code), got %d", len(res.CompanionCSources))
 	}
 }
+
+func TestMultiFilePreamble_RejectsCrossFileStaticRef(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("resolve target: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		bSrc string
+	}{
+		{
+			name: "other_file_with_preamble",
+			bSrc: `package cross
+
+/*
+static int other(int x) { return x * 2; }
+*/
+import "C"
+
+func CallFromB(x int) int { return int(C.helper(C.int(x))) + int(C.other(C.int(x))) }
+`,
+		},
+		{
+			name: "other_file_without_preamble",
+			bSrc: `package cross
+
+import "C"
+
+func CallFromB(x int) int { return int(C.helper(C.int(x))) }
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srcs := map[string]string{
+				"a.go": `package cross
+
+/*
+static int helper(int x) { return x + 1; }
+*/
+import "C"
+
+func CallFromA(x int) int { return int(C.helper(C.int(x))) }
+`,
+				"b.go": tc.bSrc,
+			}
+
+			fset, files, raw := parseCgoTestFiles(t, spec, srcs)
+			res, err := Process(context.Background(), files, Options{
+				PkgPath: "example.com/cross",
+				PkgName: "cross",
+				Target:  spec,
+				Fset:    fset,
+				Sources: raw,
+			})
+			if err != nil {
+				t.Fatalf("Process failed: %v", err)
+			}
+
+			foundDiag := false
+			for _, d := range res.Diagnostics {
+				if d.Code == "LLGO0155" && d.IsError() &&
+					strings.Contains(d.Message, "C.helper") &&
+					d.Span.File == "b.go" {
+					foundDiag = true
+				}
+			}
+			if !foundDiag {
+				t.Fatalf("expected LLGO0155 error for C.helper in b.go, got diagnostics: %+v", res.Diagnostics)
+			}
+
+			if res.GeneratedGoFile != nil {
+				gotypes := string(res.GeneratedGoFile.Content)
+				if strings.Contains(gotypes, "C._llgo_cgo_static_helper") {
+					t.Fatalf("generated gotypes leaked dangling unscoped static wrapper:\n%s", gotypes)
+				}
+			}
+			if _, leaked := res.Analysis.Funcs["helper"]; leaked {
+				t.Fatalf("unexpected unscoped helper entry in Analysis.Funcs: %+v", res.Analysis.Funcs)
+			}
+		})
+	}
+}

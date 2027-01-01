@@ -55,13 +55,6 @@ func computeStaticScoping(pa *PackageAnalysis) {
 	if pa.StaticKeyOwner == nil {
 		pa.StaticKeyOwner = make(map[string]*FilePreamble)
 	}
-	if len(pa.FilePreambles) == 1 {
-		fp := pa.FilePreambles[0]
-		for name := range fp.StaticFuncs {
-			pa.StaticKeyOwner[name] = fp
-		}
-		return
-	}
 
 	staticOwners := make(map[string][]*FilePreamble)
 	otherDeclFiles := make(map[string]map[string]bool)
