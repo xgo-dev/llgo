@@ -559,6 +559,7 @@ func Callers(skip int, pc []uintptr) int {
 		remSkip := skip
 		written := 0
 		hitStop := false
+		skipOutlineParent := ""
 		var wrapCur uint32
 		if mp != nil {
 			wrapCur = mp.ehWrap.n
@@ -576,14 +577,14 @@ func Callers(skip int, pc []uintptr) int {
 			}
 			pe := rtPCLNFindEntry(queryPC)
 			if pe != nil {
-				if rtStopAtCoroOrSchedResume(pe.fnAddr, pe.flags, pc, &remSkip, &written) {
+				if rtStopAtCoroOrSchedResumeSkip(pe.fnAddr, pe.flags, pc, &remSkip, &written, skipOutlineParent) {
 					hitStop = true
 					break
 				}
 				nLog := rtPCLNExpandAt(pe, queryPC, &logical)
 				if nLog > 1 {
 					for k := 0; k < nLog; k++ {
-						if rtIsSkipLogicalFunc(logical[k].name) {
+						if rtIsSkipLogicalFunc(logical[k].name) || rtConsumeOutlineParent(&skipOutlineParent, logical[k].name) {
 							continue
 						}
 						vPC := rtInternVirtFrame(queryPC, uint32(k), logical[k])
@@ -591,41 +592,39 @@ func Callers(skip int, pc []uintptr) int {
 							return written
 						}
 					}
-				} else {
-					var name string
+					if pe.flags&pclnFlagOutline != 0 && pe.flags&pclnFlagSkip == 0 {
+						skipOutlineParent = rtPCLNEntryName(pe)
+					}
+				} else if pe.flags&pclnFlagSkip == 0 {
+					name := ""
 					if nLog == 1 {
 						name = logical[0].name
 					} else {
 						name = rtPCLNEntryName(pe)
 					}
-					if pe.flags&pclnFlagSkip == 0 {
-						if rtIsSkipLogicalFunc(name) {
-							if pe.flags&pclnFlagMainEntry != 0 {
-								_ = rtAppendCallerPC(pc, &remSkip, &written, rtGoexitVirtPC()+1, 0)
-								hitStop = true
-								break
-							}
-							continue
+					if rtIsSkipLogicalFunc(name) || rtConsumeOutlineParent(&skipOutlineParent, name) {
+						if pe.flags&pclnFlagMainEntry != 0 {
+							_ = rtAppendCallerPC(pc, &remSkip, &written, rtGoexitVirtPC()+1, 0)
+							hitStop = true
+							break
 						}
-						// When a trailing noreturn call ends right at pe.fnAddr+pe.fnSize,
-						// clamp retPC by 1 byte so FuncForPC(pc) and CallersFrames(pcs)
-						// (pc-1, inside the >=2-byte call instruction) both resolve here.
-						outPC := retPC
-						if pe.fnSize >= 2 && outPC >= pe.fnAddr+uintptr(pe.fnSize) {
-							outPC = pe.fnAddr + uintptr(pe.fnSize) - 1
-						}
-						if remSkip == 0 && nLog == 1 {
-							cachePC := outPC
-							if cachePC > 1 {
-								cachePC--
-							}
-							rtStorePCFileLine(cachePC, pe.fnAddr, logical[0].file, logical[0].line)
-							if !rtAppendCallerPC(pc, &remSkip, &written, outPC, 0) {
-								return written
-							}
-						} else if !rtAppendCallerPC(pc, &remSkip, &written, outPC, pe.fnAddr) {
+						continue
+					}
+					// Clamp retPC by 1 byte when a trailing noreturn call ends at fnAddr+fnSize.
+					outPC := retPC
+					if pe.fnSize >= 2 && outPC >= pe.fnAddr+uintptr(pe.fnSize) {
+						outPC = pe.fnAddr + uintptr(pe.fnSize) - 1
+					}
+					if remSkip == 0 && nLog == 1 {
+						rtStorePCFileLine(max(outPC-1, 1), pe.fnAddr, logical[0].file, logical[0].line)
+						if !rtAppendCallerPC(pc, &remSkip, &written, outPC, 0) {
 							return written
 						}
+					} else if !rtAppendCallerPC(pc, &remSkip, &written, outPC, pe.fnAddr) {
+						return written
+					}
+					if pe.flags&pclnFlagOutline != 0 {
+						skipOutlineParent = name
 					}
 				}
 				if pe.flags&pclnFlagMainEntry != 0 {
@@ -635,6 +634,7 @@ func Callers(skip int, pc []uintptr) int {
 				}
 				continue
 			}
+			skipOutlineParent = ""
 			// Skip module-level DWARF-CFI arm64 fault trampoline unconditionally
 			// across PCLN, -pclntab=none, and stripped -s -w builds.
 			if rtIsFaultTrampolinePC(retPC, entry) {

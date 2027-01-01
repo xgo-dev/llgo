@@ -76,6 +76,22 @@ func escapeSummaryFromLocal(e goir.LocalEscape) EscapeSummary {
 // conservative missing-summary fallback.
 func (e EscapeSummary) Known() bool { return e.known }
 
+// ToLocalEscape converts an analyzed EscapeSummary back into a goir.LocalEscape
+// representation for intra-package escape queries in Stage 4 optimization passes.
+func (e EscapeSummary) ToLocalEscape() goir.LocalEscape {
+	if !e.known {
+		return goir.LocalEscape{}
+	}
+	return goir.LocalEscape{
+		NoEscapeParamMask:      e.noEscapeParamMask,
+		ContentEscapeParamMask: e.contentEscapeParamMask,
+		ReadOnlyParamMask:      e.readOnlyParamMask,
+		RetAliasParamMask:      e.retAliasParamMask,
+		RetSlotParamMasks:      slices.Clone(e.retSlotParamMasks),
+		EnvFieldNoEscapeMask:   e.envFieldNoEscapeMask,
+	}
+}
+
 func (e EscapeSummary) ParamEscapes(idx int) bool {
 	if !e.known || idx < 0 || idx >= 64 {
 		return true

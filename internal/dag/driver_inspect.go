@@ -66,6 +66,9 @@ func (d *Driver) InspectSelectedPackages(
 	if err != nil {
 		return nil, metrics, err
 	}
+	if prepared.factsEncoding != nil {
+		defer prepared.factsEncoding.Close()
+	}
 	if prepared.pgoUnbind != nil {
 		defer prepared.pgoUnbind()
 	}

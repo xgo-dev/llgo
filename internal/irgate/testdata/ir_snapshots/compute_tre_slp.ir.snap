@@ -82,139 +82,123 @@ bb10:
   br label %bb11
 bb11:
   %v37 = phi i64 [ 0, %bb10 ], [ %v38, %bb18 ]
-  %v39 = phi ptr [ null, %bb10 ], [ %v40, %bb18 ]
-  %v41 = phi double [ 0x0000000000000000, %bb10 ], [ %v42, %bb18 ]
-  %v43 = phi double [ 0x0000000000000000, %bb10 ], [ %v44, %bb18 ]
-  %v45 = phi double [ 0x0000000000000000, %bb10 ], [ %v46, %bb18 ]
-  %v47 = phi double [ 0x0000000000000000, %bb10 ], [ %v48, %bb18 ]
-  %v49 = phi double [ 0x0000000000000000, %bb10 ], [ %v50, %bb18 ]
-  %v51 = phi double [ 0x0000000000000000, %bb10 ], [ %v52, %bb18 ]
-  %v53 = phi double [ 0x0000000000000000, %bb10 ], [ %v54, %bb18 ]
-  %v55 = icmp slt i64 %v37, 5
-  br i1 %v55, label %bb16, label %bb12
+  %v39 = icmp slt i64 %v37, 5
+  br i1 %v39, label %bb16, label %bb12
 bb12:
   br label %bb13
 bb13:
-  %v56 = phi i64 [ 0, %bb12 ], [ %v57, %bb15 ]
-  %v58 = icmp slt i64 %v56, 5
-  br i1 %v58, label %bb15, label %bb14
+  %v40 = phi i64 [ 0, %bb12 ], [ %v41, %bb15 ]
+  %v42 = icmp slt i64 %v40, 5
+  br i1 %v42, label %bb15, label %bb14
 bb14:
   %v3 = add i64 %v2, 1
   br label %bb1
 bb15:
-  %v59 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v56
-  %v60 = getelementptr inbounds i8, ptr %v59, i64 0
+  %v43 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v40
+  %v44 = getelementptr inbounds i8, ptr %v43, i64 0
+  %v45 = load double, ptr %v44, align 8
+  %v46 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v40
+  %v47 = load { double, double, double, double, double, double, double }, ptr %v46, align 8
+  %v48 = extractvalue { double, double, double, double, double, double, double } %v47, 3
+  %v49 = fmul contract double 0x3F847AE147AE147B, %v48
+  %v50 = call double @"llvm.fmuladd.f64"(double 0x3F847AE147AE147B, double %v48, double %v45)
+  store double %v50, ptr %v44, align 8
+  %v51 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v40
+  %v52 = getelementptr inbounds i8, ptr %v51, i64 8
+  %v53 = load double, ptr %v52, align 8
+  %v54 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v40
+  %v55 = load { double, double, double, double, double, double, double }, ptr %v54, align 8
+  %v56 = extractvalue { double, double, double, double, double, double, double } %v55, 4
+  %v57 = fmul contract double 0x3F847AE147AE147B, %v56
+  %v58 = call double @"llvm.fmuladd.f64"(double 0x3F847AE147AE147B, double %v56, double %v53)
+  store double %v58, ptr %v52, align 8
+  %v59 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v40
+  %v60 = getelementptr inbounds i8, ptr %v59, i64 16
   %v61 = load double, ptr %v60, align 8
-  %v62 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v56
+  %v62 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v40
   %v63 = load { double, double, double, double, double, double, double }, ptr %v62, align 8
-  %v64 = extractvalue { double, double, double, double, double, double, double } %v63, 3
+  %v64 = extractvalue { double, double, double, double, double, double, double } %v63, 5
   %v65 = fmul contract double 0x3F847AE147AE147B, %v64
   %v66 = call double @"llvm.fmuladd.f64"(double 0x3F847AE147AE147B, double %v64, double %v61)
   store double %v66, ptr %v60, align 8
-  %v67 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v56
-  %v68 = getelementptr inbounds i8, ptr %v67, i64 8
-  %v69 = load double, ptr %v68, align 8
-  %v70 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v56
-  %v71 = load { double, double, double, double, double, double, double }, ptr %v70, align 8
-  %v72 = extractvalue { double, double, double, double, double, double, double } %v71, 4
-  %v73 = fmul contract double 0x3F847AE147AE147B, %v72
-  %v74 = call double @"llvm.fmuladd.f64"(double 0x3F847AE147AE147B, double %v72, double %v69)
-  store double %v74, ptr %v68, align 8
-  %v75 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v56
-  %v76 = getelementptr inbounds i8, ptr %v75, i64 16
-  %v77 = load double, ptr %v76, align 8
-  %v78 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v56
-  %v79 = load { double, double, double, double, double, double, double }, ptr %v78, align 8
-  %v80 = extractvalue { double, double, double, double, double, double, double } %v79, 5
-  %v81 = fmul contract double 0x3F847AE147AE147B, %v80
-  %v82 = call double @"llvm.fmuladd.f64"(double 0x3F847AE147AE147B, double %v80, double %v77)
-  store double %v82, ptr %v76, align 8
-  %v57 = add i64 %v56, 1
+  %v41 = add i64 %v40, 1
   br label %bb13
 bb16:
-  %v83 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v37
-  %v84 = add i64 %v37, 1
+  %v67 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v37
+  %v68 = add i64 %v37, 1
   br label %bb17
 bb17:
-  %v85 = phi i64 [ %v84, %bb16 ], [ %v86, %bb19 ]
-  %v40 = phi ptr [ %v39, %bb16 ], [ %v87, %bb19 ]
-  %v42 = phi double [ %v41, %bb16 ], [ %v88, %bb19 ]
-  %v44 = phi double [ %v43, %bb16 ], [ %v89, %bb19 ]
-  %v46 = phi double [ %v45, %bb16 ], [ %v90, %bb19 ]
-  %v48 = phi double [ %v47, %bb16 ], [ %v91, %bb19 ]
-  %v50 = phi double [ %v49, %bb16 ], [ %v92, %bb19 ]
-  %v52 = phi double [ %v51, %bb16 ], [ %v93, %bb19 ]
-  %v54 = phi double [ %v53, %bb16 ], [ %v94, %bb19 ]
-  %v95 = icmp slt i64 %v85, 5
-  br i1 %v95, label %bb19, label %bb18
+  %v69 = phi i64 [ %v68, %bb16 ], [ %v70, %bb19 ]
+  %v71 = icmp slt i64 %v69, 5
+  br i1 %v71, label %bb19, label %bb18
 bb18:
   %v38 = add i64 %v37, 1
   br label %bb11
 bb19:
-  %v87 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v85
-  %v96 = getelementptr inbounds i8, ptr %v83, i64 0
+  %v72 = getelementptr inbounds [56 x i8], ptr %v0, i64 %v69
+  %v73 = getelementptr inbounds i8, ptr %v67, i64 0
+  %v74 = load double, ptr %v73, align 8
+  %v75 = getelementptr inbounds i8, ptr %v72, i64 0
+  %v76 = load double, ptr %v75, align 8
+  %v77 = fsub contract double %v74, %v76
+  %v78 = getelementptr inbounds i8, ptr %v67, i64 8
+  %v79 = load double, ptr %v78, align 8
+  %v80 = getelementptr inbounds i8, ptr %v72, i64 8
+  %v81 = load double, ptr %v80, align 8
+  %v82 = fsub contract double %v79, %v81
+  %v83 = getelementptr inbounds i8, ptr %v67, i64 16
+  %v84 = load double, ptr %v83, align 8
+  %v85 = getelementptr inbounds i8, ptr %v72, i64 16
+  %v86 = load double, ptr %v85, align 8
+  %v87 = fsub contract double %v84, %v86
+  %v88 = fmul contract double %v77, %v77
+  %v89 = fmul contract double %v82, %v82
+  %v90 = call double @"llvm.fmuladd.f64"(double %v82, double %v82, double %v88)
+  %v91 = fmul contract double %v87, %v87
+  %v92 = call double @"llvm.fmuladd.f64"(double %v87, double %v87, double %v90)
+  %v93 = call double @"llvm.sqrt.f64"(double %v92)
+  %v94 = fmul contract double %v92, %v93
+  %v95 = fdiv double 0x3F847AE147AE147B, %v94
+  %v96 = getelementptr inbounds i8, ptr %v67, i64 48
   %v97 = load double, ptr %v96, align 8
-  %v98 = getelementptr inbounds i8, ptr %v87, i64 0
-  %v99 = load double, ptr %v98, align 8
-  %v88 = fsub contract double %v97, %v99
-  %v100 = getelementptr inbounds i8, ptr %v83, i64 8
-  %v101 = load double, ptr %v100, align 8
-  %v102 = getelementptr inbounds i8, ptr %v87, i64 8
+  %v98 = fmul contract double %v97, %v95
+  %v99 = getelementptr inbounds i8, ptr %v72, i64 48
+  %v100 = load double, ptr %v99, align 8
+  %v101 = fmul contract double %v100, %v95
+  %v102 = getelementptr inbounds i8, ptr %v67, i64 24
   %v103 = load double, ptr %v102, align 8
-  %v89 = fsub contract double %v101, %v103
-  %v104 = getelementptr inbounds i8, ptr %v83, i64 16
-  %v105 = load double, ptr %v104, align 8
-  %v106 = getelementptr inbounds i8, ptr %v87, i64 16
-  %v107 = load double, ptr %v106, align 8
-  %v90 = fsub contract double %v105, %v107
-  %v108 = fmul contract double %v88, %v88
-  %v109 = fmul contract double %v89, %v89
-  %v110 = call double @"llvm.fmuladd.f64"(double %v89, double %v89, double %v108)
-  %v111 = fmul contract double %v90, %v90
-  %v91 = call double @"llvm.fmuladd.f64"(double %v90, double %v90, double %v110)
-  %v112 = call double @"llvm.sqrt.f64"(double %v91)
-  %v113 = fmul contract double %v91, %v112
-  %v92 = fdiv double 0x3F847AE147AE147B, %v113
-  %v114 = getelementptr inbounds i8, ptr %v83, i64 48
-  %v115 = load double, ptr %v114, align 8
-  %v93 = fmul contract double %v115, %v92
-  %v116 = getelementptr inbounds i8, ptr %v87, i64 48
-  %v117 = load double, ptr %v116, align 8
-  %v94 = fmul contract double %v117, %v92
-  %v118 = getelementptr inbounds i8, ptr %v83, i64 24
-  %v119 = load double, ptr %v118, align 8
-  %v120 = fmul contract double %v88, %v94
-  %v121 = fneg double %v88
-  %v122 = call double @"llvm.fmuladd.f64"(double %v121, double %v94, double %v119)
-  store double %v122, ptr %v118, align 8
-  %v123 = getelementptr inbounds i8, ptr %v83, i64 32
-  %v124 = load double, ptr %v123, align 8
-  %v125 = fmul contract double %v89, %v94
-  %v126 = fneg double %v89
-  %v127 = call double @"llvm.fmuladd.f64"(double %v126, double %v94, double %v124)
-  store double %v127, ptr %v123, align 8
-  %v128 = getelementptr inbounds i8, ptr %v83, i64 40
-  %v129 = load double, ptr %v128, align 8
-  %v130 = fmul contract double %v90, %v94
-  %v131 = fneg double %v90
-  %v132 = call double @"llvm.fmuladd.f64"(double %v131, double %v94, double %v129)
-  store double %v132, ptr %v128, align 8
-  %v133 = getelementptr inbounds i8, ptr %v87, i64 24
-  %v134 = load double, ptr %v133, align 8
-  %v135 = fmul contract double %v88, %v93
-  %v136 = call double @"llvm.fmuladd.f64"(double %v88, double %v93, double %v134)
-  store double %v136, ptr %v133, align 8
-  %v137 = getelementptr inbounds i8, ptr %v87, i64 32
-  %v138 = load double, ptr %v137, align 8
-  %v139 = fmul contract double %v89, %v93
-  %v140 = call double @"llvm.fmuladd.f64"(double %v89, double %v93, double %v138)
-  store double %v140, ptr %v137, align 8
-  %v141 = getelementptr inbounds i8, ptr %v87, i64 40
-  %v142 = load double, ptr %v141, align 8
-  %v143 = fmul contract double %v90, %v93
-  %v144 = call double @"llvm.fmuladd.f64"(double %v90, double %v93, double %v142)
-  store double %v144, ptr %v141, align 8
-  %v86 = add i64 %v85, 1
+  %v104 = fmul contract double %v77, %v101
+  %v105 = fneg double %v77
+  %v106 = call double @"llvm.fmuladd.f64"(double %v105, double %v101, double %v103)
+  store double %v106, ptr %v102, align 8
+  %v107 = getelementptr inbounds i8, ptr %v67, i64 32
+  %v108 = load double, ptr %v107, align 8
+  %v109 = fmul contract double %v82, %v101
+  %v110 = fneg double %v82
+  %v111 = call double @"llvm.fmuladd.f64"(double %v110, double %v101, double %v108)
+  store double %v111, ptr %v107, align 8
+  %v112 = getelementptr inbounds i8, ptr %v67, i64 40
+  %v113 = load double, ptr %v112, align 8
+  %v114 = fmul contract double %v87, %v101
+  %v115 = fneg double %v87
+  %v116 = call double @"llvm.fmuladd.f64"(double %v115, double %v101, double %v113)
+  store double %v116, ptr %v112, align 8
+  %v117 = getelementptr inbounds i8, ptr %v72, i64 24
+  %v118 = load double, ptr %v117, align 8
+  %v119 = fmul contract double %v77, %v98
+  %v120 = call double @"llvm.fmuladd.f64"(double %v77, double %v98, double %v118)
+  store double %v120, ptr %v117, align 8
+  %v121 = getelementptr inbounds i8, ptr %v72, i64 32
+  %v122 = load double, ptr %v121, align 8
+  %v123 = fmul contract double %v82, %v98
+  %v124 = call double @"llvm.fmuladd.f64"(double %v82, double %v98, double %v122)
+  store double %v124, ptr %v121, align 8
+  %v125 = getelementptr inbounds i8, ptr %v72, i64 40
+  %v126 = load double, ptr %v125, align 8
+  %v127 = fmul contract double %v87, %v98
+  %v128 = call double @"llvm.fmuladd.f64"(double %v87, double %v98, double %v126)
+  store double %v128, ptr %v125, align 8
+  %v70 = add i64 %v69, 1
   br label %bb17
 }
 

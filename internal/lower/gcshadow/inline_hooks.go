@@ -506,7 +506,7 @@ func skipInlineWBForFunc(fn *lir.Func) bool {
 	}
 	sym := fn.Spec.Sym
 	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
-		strings.HasSuffix(sym, "$resumeUnwind")
+		strings.Contains(sym, ".init$p") || strings.HasSuffix(sym, "$resumeUnwind")
 }
 
 func computeLIRLoopBlocks(fn *lir.Func) []bool {

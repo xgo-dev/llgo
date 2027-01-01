@@ -16,6 +16,7 @@ const (
 	pclnFlagPCShift2     uint32 = 1 << 3
 	pclnFlagWrapper      uint32 = 1 << 4
 	pclnFlagCoroBoundary uint32 = 1 << 5
+	pclnFlagOutline      uint32 = 1 << 6
 
 	pclnFnSizeMask uint32 = 0x00ffffff
 	pclnFlagsShift        = 24

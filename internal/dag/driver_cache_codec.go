@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 )
 
@@ -18,9 +19,28 @@ var (
 	keyManifestBinMagic = [4]byte{'L', 'L', 'K', 'M'}
 )
 
+type l1DiskLoc struct {
+	path string
+	off  int64
+}
+
 type depExportLookup struct {
 	knownPaths []string
 	lookup     func(pkgPath string) ([]byte, bool)
+	fileLookup func(pkgPath string) (compiler.ExportFileRef, bool)
+}
+
+func (e *l1Entry) diskLocation() (compiler.ExportFileRef, bool) {
+	if e == nil {
+		return compiler.ExportFileRef{}, false
+	}
+	if loc := e.diskLoc.Load(); loc != nil && loc.path != "" {
+		return compiler.ExportFileRef{Path: loc.path, Offset: loc.off}, true
+	}
+	if e.diskPath != "" {
+		return compiler.ExportFileRef{Path: e.diskPath, Offset: e.dataOff}, true
+	}
+	return compiler.ExportFileRef{}, false
 }
 
 func (e *l1Entry) ExportData() []byte {
@@ -92,12 +112,14 @@ func loadDiskL1(dc *DiskCache, l1Key [32]byte) (*l1Entry, bool) {
 		}
 		goVersion = string(verBuf)
 	}
-	return &l1Entry{
+	e := &l1Entry{
 		exportHash: exportHash,
 		goVersion:  goVersion,
 		diskPath:   ref.Path,
 		dataOff:    int64(40 + verLen),
-	}, true
+	}
+	e.diskLoc.Store(&l1DiskLoc{path: ref.Path, off: e.dataOff})
+	return e, true
 }
 
 func saveDiskL1(dc *DiskCache, l1Key [32]byte, e *l1Entry) {
@@ -105,13 +127,16 @@ func saveDiskL1(dc *DiskCache, l1Key [32]byte, e *l1Entry) {
 		return
 	}
 	data := e.ExportData()
-	buf := make([]byte, 4+32+4+len(e.goVersion)+len(data))
+	dataOff := int64(40 + len(e.goVersion))
+	buf := make([]byte, int(dataOff)+len(data))
 	copy(buf[0:4], diskL1BinMagic[:])
 	copy(buf[4:36], e.exportHash[:])
 	binary.LittleEndian.PutUint32(buf[36:40], uint32(len(e.goVersion)))
 	copy(buf[40:40+len(e.goVersion)], e.goVersion)
-	copy(buf[40+len(e.goVersion):], data)
-	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-l1-v3", l1Key), buf)
+	copy(buf[dataOff:], data)
+	if ref, err := dc.PutBytes(deriveDiskKey("llgo-disk-l1-v3", l1Key), buf); err == nil && ref.Path != "" {
+		e.diskLoc.Store(&l1DiskLoc{path: ref.Path, off: dataOff})
+	}
 }
 
 func encodeDiskL2Index(rec diskL2Index) []byte {

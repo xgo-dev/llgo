@@ -110,6 +110,21 @@ func enqueueSaveDiskL1L2(w *asyncDiskWriter, dc *DiskCache, l1Key, l2Key [32]byt
 	if hasL2 {
 		rec = snapshotDiskL2Index(l2)
 	}
+	// Encode compact export IR upfront so asyncDiskWriter holds only []byte
+	// (never *goir.Package) and l2.releaseFullPkg() can drop full GoIR
+	// immediately after lowering without waiting for background disk I/O.
+	var exportRaw []byte
+	if pkg != nil {
+		var already bool
+		exportRaw, already = encodeDiskL2ExportIR(dc, l2Key, pkg)
+		if hasL2 {
+			if already {
+				l2.markExportSaved(true)
+			} else if len(exportRaw) > 0 {
+				l2.setExportRaw(exportRaw)
+			}
+		}
+	}
 	w.Go(func() {
 		if l1 != nil {
 			saveDiskL1(dc, l1Key, l1)
@@ -117,8 +132,10 @@ func enqueueSaveDiskL1L2(w *asyncDiskWriter, dc *DiskCache, l1Key, l2Key [32]byt
 		if hasL2 {
 			saveDiskL2IndexRecord(dc, l2Key, rec)
 		}
-		if pkg != nil && saveDiskL2ExportIR(dc, l2Key, pkg) && hasL2 {
-			l2.exportSaved.Store(true)
+		if len(exportRaw) > 0 {
+			if saved, readable := saveDiskL2ExportIRBytes(dc, l2Key, exportRaw); saved && hasL2 {
+				l2.markExportSaved(readable)
+			}
 		}
 	})
 }
@@ -138,9 +155,22 @@ func enqueueSaveDiskL2ExportIR(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte
 	if dc == nil || pkg == nil {
 		return
 	}
+	exportRaw, already := encodeDiskL2ExportIR(dc, l2Key, pkg)
+	if already {
+		if l2 != nil {
+			l2.markExportSaved(true)
+		}
+		return
+	}
+	if len(exportRaw) == 0 {
+		return
+	}
+	if l2 != nil {
+		l2.setExportRaw(exportRaw)
+	}
 	w.Go(func() {
-		if saveDiskL2ExportIR(dc, l2Key, pkg) && l2 != nil {
-			l2.exportSaved.Store(true)
+		if saved, readable := saveDiskL2ExportIRBytes(dc, l2Key, exportRaw); saved && l2 != nil {
+			l2.markExportSaved(readable)
 		}
 	})
 }

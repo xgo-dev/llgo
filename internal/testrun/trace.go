@@ -28,6 +28,13 @@ type PoolHost interface {
 	WithConcurrencyPool(ctx context.Context, maxWorkers int) context.Context
 }
 
+// BudgetHost is an optional Host extension exposing the driver's shared
+// in-flight work memory budget so parallel test runs bound concurrent build
+// sessions relative to that budget without reducing per-build core utilization.
+type BudgetHost interface {
+	WorkBudgetBytes() int64
+}
+
 // ExecSlotHost is an optional Host extension allowing test binary execution to
 // share the unified CPU concurrency budget with builds and links.
 type ExecSlotHost interface {

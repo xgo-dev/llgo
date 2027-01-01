@@ -15,6 +15,10 @@ type analysisInput struct {
 	Options   ipa.PlanOptions
 }
 
+func (in *analysisInput) releasePayload() {
+	in.Summaries = nil
+}
+
 func (e *Exec) AnalyzeProgram(ctx context.Context, req *AnalyzeRequest) (*AnalyzeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -22,7 +26,7 @@ func (e *Exec) AnalyzeProgram(ctx context.Context, req *AnalyzeRequest) (*Analyz
 	if err := req.validate(); err != nil {
 		return nil, err
 	}
-	in := analysisInput{Options: req.Options, Summaries: make([][]byte, len(req.Summaries))}
+	in := &analysisInput{Options: req.Options, Summaries: make([][]byte, len(req.Summaries))}
 	for i, s := range req.Summaries {
 		data, err := goir.EncodeRawSummary(s)
 		if err != nil {
@@ -46,6 +50,7 @@ func serveAnalysis(ctx context.Context, msg *frame, enc io.Writer) error {
 	if err := msg.decode(&in); err != nil {
 		return err
 	}
+	msg.close()
 	req := AnalyzeRequest{Options: in.Options, Summaries: make([]*goir.RawSummary, len(in.Summaries))}
 	for i, data := range in.Summaries {
 		s, err := goir.DecodeRawSummary(data)
@@ -54,11 +59,14 @@ func serveAnalysis(ctx context.Context, msg *frame, enc io.Writer) error {
 		}
 		req.Summaries[i] = s
 	}
+	in.releasePayload()
 	res, err := new(Local).AnalyzeProgram(ctx, &req)
+	req.Summaries = nil
 	if err != nil {
 		return err
 	}
 	data, err := res.Facts.MarshalBinary()
+	res = nil
 	if err != nil {
 		return err
 	}

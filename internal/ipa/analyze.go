@@ -279,7 +279,7 @@ func isInitFuncSym(pkgPath, sym string) bool {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {
-		return rest[0] == '#' || rest[0] == '.'
+		return rest[0] == '#' || rest[0] == '.' || strings.HasPrefix(rest, "$p")
 	}
 	return false
 }

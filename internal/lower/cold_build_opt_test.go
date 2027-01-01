@@ -10,6 +10,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 func TestGlobalGCRootsStaticCompositeBacking(t *testing.T) {
@@ -150,6 +151,67 @@ func TestHugeLoopFreeInitMarksOptSize(t *testing.T) {
 	fnExt := extCGU.Func("example.com/extinit.init#1")
 	if fnExt == nil || (fnExt.Spec.Attr&lir.AttrOptNone) == 0 || (fnExt.Spec.Attr&lir.AttrNoInline) == 0 {
 		t.Fatalf("extreme (>32768 values) loop-free init expected AttrOptNone|AttrNoInline, got fn=%v", fnExt)
+	}
+}
+
+func TestHugeLoopFreeColdFuncMarksOptNoneUnlessPGOHotOrLooped(t *testing.T) {
+	makeHugeFuncPkg := func(pkgPath, sym string, nOps int, addLoop, pgoHot bool) *goir.Package {
+		pkg := goir.NewPackage(pkgPath, 8, 8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		sig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+		fb := pkg.NewFuncBuilder(sym, sig)
+		b0 := fb.NewBlock()
+		acc := fb.Param(0)
+		one := fb.AddConstInt(b0.BlockID(), i64, 1)
+		for range nOps {
+			acc = b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, acc, one).ID()
+		}
+		if addLoop {
+			bLoop := fb.NewBlock()
+			bExit := fb.NewBlock()
+			b0.Set(goir.Plain(bLoop.BlockID()))
+			phi := fb.AddPhi(bLoop.BlockID(), i64, acc)
+			next := bLoop.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, phi, one).ID()
+			zero := fb.AddConstInt(bLoop.BlockID(), i64, 0)
+			cond := bLoop.AddOp(goir.OpCmpLT, pkg.AddBasicType(goir.TypeBool), ssa.NoValue, 0, 0, 0, next, zero).ID()
+			spec := goir.If(cond, bLoop.BlockID(), bExit.BlockID())
+			spec.NewEdgePhis = map[int][]goir.PhiIncoming{0: {{Phi: phi, Value: next}}}
+			bLoop.Set(spec)
+			bExit.Set(goir.Ret(next))
+		} else {
+			b0.Set(goir.Ret(acc))
+		}
+		pkg.AddFunc(fb)
+		if pgoHot {
+			pkg.SetPGOHot(sym)
+		}
+		pkg.Freeze()
+		return pkg
+	}
+
+	const ops = 16500
+	coldCGU, err := lower.Run(makeHugeFuncPkg("example.com/giantcold", "example.com/giantcold.Work", ops, false, false), nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(cold): %v", err)
+	}
+	if fn := coldCGU.Func("example.com/giantcold.Work"); fn == nil || !fn.Spec.HasAttr(lir.AttrOptNone) || !fn.Spec.HasAttr(lir.AttrNoInline) {
+		t.Fatalf("huge loop-free cold func expected AttrOptNone|AttrNoInline, got %v", fn)
+	}
+
+	hotCGU, err := lower.Run(makeHugeFuncPkg("example.com/gianthot", "example.com/gianthot.Work", ops, false, true), nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(pgoHot): %v", err)
+	}
+	if fn := hotCGU.Func("example.com/gianthot.Work"); fn == nil || fn.Spec.HasAttr(lir.AttrOptNone) {
+		t.Fatalf("PGO-hot huge func must NOT set AttrOptNone, got %v", fn)
+	}
+
+	loopCGU, err := lower.Run(makeHugeFuncPkg("example.com/giantloop", "example.com/giantloop.Work", ops, true, false), nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(loop): %v", err)
+	}
+	if fn := loopCGU.Func("example.com/giantloop.Work"); fn == nil || fn.Spec.HasAttr(lir.AttrOptNone) {
+		t.Fatalf("huge looped func must NOT set AttrOptNone, got %v", fn)
 	}
 }
 

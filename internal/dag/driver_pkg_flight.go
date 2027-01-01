@@ -171,6 +171,7 @@ func (d *Driver) startGoPkgWithFlight(
 	workCost int64,
 	pkgAffinity int,
 	onAsyncErr func(error),
+	onMidEndDone func(),
 	counters *codegenCounters,
 	trace *traceRecorder,
 ) error {
@@ -262,10 +263,14 @@ func (d *Driver) startGoPkgWithFlight(
 		l2 := prep.l2ByPkg[pPath]
 		if pPath == prep.entryPkgPath {
 			l2.releasePkg()
+			l2.clearExportRawIfSaved()
 			maybeReclaimGiantPkgMemory(memEstBytes)
-		} else if l2.exportSaved.Load() {
+		} else if l2.hasExportBackup() {
 			l2.releaseFullPkg()
 			maybeReclaimGiantPkgMemory(memEstBytes)
+		}
+		if onMidEndDone != nil {
+			onMidEndDone()
 		}
 		if pPath != "runtime" {
 			localPl.needsRuntimeStartup = cguRequiresRuntimeStartup(cgu)

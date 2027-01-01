@@ -568,17 +568,7 @@ func (d *Driver) runFrontendDAG(
 				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
 				l2Key := mixL2InlineCostKey(computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir), compiler.PGOInlineCostLimit(spec, pkgPath))
 
-				depLookup := depExportLookup{
-					knownPaths: transDeps,
-					lookup: func(dp string) ([]byte, bool) {
-						if depIdx, ok := idxByPkg[dp]; ok {
-							if depL1 := l1Results[depIdx]; depL1 != nil {
-								return depL1.ExportData(), true
-							}
-						}
-						return nil, false
-					},
-				}
+				depLookup := newFrontDepExportLookup(transDeps, idxByPkg, l1Results)
 				goirPrio := max(srcBytes*8, 16<<10)
 				exportPrio := goirPrio
 				if critFrontEst != nil {
