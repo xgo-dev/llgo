@@ -213,6 +213,19 @@ func AddB(x int) int { return int(C.lib_add_b(C.int(x))) }
 		if err != nil {
 			t.Fatalf("LoadPackageGraph: %v", err)
 		}
+		libGraph, err := drv.LoadPackageGraph(cfg, "./lib")
+		if err != nil {
+			t.Fatalf("LoadPackageGraph(./lib): %v", err)
+		}
+		wantLoaded := 0
+		for _, n := range libGraph.Nodes {
+			if n != nil && n.PkgPath != "unsafe" {
+				wantLoaded++
+			}
+		}
+		if wantLoaded == 0 || wantLoaded >= len(fullGraph.Nodes)/2 {
+			t.Fatalf("unexpected fixture graph sizes: lib=%d full=%d", wantLoaded, len(fullGraph.Nodes))
+		}
 		var libRoot *packages.GraphNode
 		for _, r := range fullGraph.Roots {
 			if r != nil && r.Name == "lib" {
@@ -235,8 +248,9 @@ func AddB(x int) int { return int(C.lib_add_b(C.int(x))) }
 		if err != nil {
 			t.Fatalf("BuildNonMainPackages(filtered): %v", err)
 		}
-		if m.PackagesLoaded >= len(fullGraph.Nodes) {
-			t.Fatalf("filtered single-root build did not prune unrelated nodes: loaded=%d full=%d", m.PackagesLoaded, len(fullGraph.Nodes))
+		if m.PackagesLoaded != wantLoaded {
+			t.Fatalf("filtered single-root build loaded %d packages, want %d (lib-only; full graph has %d nodes)",
+				m.PackagesLoaded, wantLoaded, len(fullGraph.Nodes))
 		}
 		members, err := linker.InspectArchiveMembers(filepath.Join(modDir, "lib.a"))
 		if err != nil {
