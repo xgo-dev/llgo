@@ -43,7 +43,7 @@ func isColdStartupOrErrorFunc(pkgPath, sym string) bool {
 	if pkgPath == "runtime" || sym == "" {
 		return false
 	}
-	if isInitCaller(pkgPath, sym) || strings.HasPrefix(sym, pkgPath+".$mapinit.") {
+	if isInitCaller(pkgPath, sym) || strings.Contains(sym, ".$mapinit.") || strings.Contains(sym, ".$mapfill.") {
 		return true
 	}
 	return strings.HasSuffix(sym, ").Error")

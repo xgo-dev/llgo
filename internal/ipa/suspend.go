@@ -11,15 +11,12 @@ import (
 // SlotRecvMaySuspend reports whether concreteRecv may suspend when dispatched
 // through slotKey (reusing IPA's closed-world slotSuspRecvs table).
 func (p *ProgramFacts) SlotRecvMaySuspend(pkgPath, slotKey string, viaTypeAssert bool, concreteRecv string) bool {
-	if p == nil || p.IsSharedStdPkg(pkgPath) || p.UsesDynamicIfaceMethod() {
+	if p == nil || p.IsSharedStdPkg(pkgPath) || p.caps.PluginHostOpenWorld {
 		return true
 	}
 	p.ensureDetails()
 	if !p.IfaceSlotForPkg(pkgPath, slotKey).MaySuspend() {
 		return false
-	}
-	if !p.closedTypeDomain {
-		return true
 	}
 	suspRecvs, indexed := p.slotSuspRecvs[slotKey]
 	if !indexed {
@@ -28,11 +25,22 @@ func (p *ProgramFacts) SlotRecvMaySuspend(pkgPath, slotKey string, viaTypeAssert
 	if _, found := slices.BinarySearch(suspRecvs, concreteRecv); found {
 		return true
 	}
-	if goir.IsBasicTypeKey(concreteRecv) || p.visibleTypes[concreteRecv] || p.visibleTypes[canonicalRecvToBoxedKey(concreteRecv)] {
+	if p.closedTypeDomain {
+		if goir.IsBasicTypeKey(concreteRecv) || p.visibleTypes[concreteRecv] || p.visibleTypes[canonicalRecvToBoxedKey(concreteRecv)] {
+			return false
+		}
+		if viaTypeAssert && len(p.visibleTypes) > 0 {
+			return false
+		}
+		return true
+	}
+	if goir.IsBasicTypeKey(concreteRecv) || viaTypeAssert {
 		return false
 	}
-	if viaTypeAssert && len(p.visibleTypes) > 0 {
-		return false
+	if safeRecvs := p.slotSafeRecvs[slotKey]; len(safeRecvs) > 0 {
+		if _, found := slices.BinarySearch(safeRecvs, concreteRecv); found {
+			return false
+		}
 	}
 	return true
 }
@@ -57,6 +65,7 @@ func (p *ProgramFacts) writeParametricSliceHash(h hash.Hash, sharedStd bool, cal
 		h.Write([]byte(s))
 	}
 	writeBool(!sharedStd && p.closedTypeDomain)
+	writeBool(!sharedStd && !p.caps.PluginHostOpenWorld)
 	if sharedStd {
 		return
 	}
@@ -79,6 +88,11 @@ func (p *ProgramFacts) writeParametricSliceHash(h hash.Hash, sharedStd bool, cal
 				writeBool(ok)
 				writeU64(uint64(len(recvs)))
 				for _, r := range recvs {
+					writeStr(r)
+				}
+				safeRecvs := p.slotSafeRecvs[sf.SlotKey]
+				writeU64(uint64(len(safeRecvs)))
+				for _, r := range safeRecvs {
 					writeStr(r)
 				}
 			}
@@ -252,12 +266,12 @@ func ValueMaySuspend(
 			goir.IsNoReturnTrapSym(sym) {
 			return false
 		}
-		if facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.UsesDynamicIfaceMethod() {
+		if facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.caps.PluginHostOpenWorld {
 			return evalParametricCallMaySuspend(pkg, fn, v, 0, sym, pkgPath, facts, checkSym)
 		}
 		return checkSym(sym)
 	case goir.OpIfaceCall:
-		if facts == nil || facts.IsSharedStdPkg(pkgPath) || facts.UsesDynamicIfaceMethod() {
+		if facts == nil || facts.IsSharedStdPkg(pkgPath) || facts.caps.PluginHostOpenWorld {
 			return true
 		}
 		return facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v)).MaySuspend()
@@ -270,12 +284,12 @@ func ValueMaySuspend(
 			return false
 		}
 		if argSym != "" {
-			if facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.UsesDynamicIfaceMethod() {
+			if facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.caps.PluginHostOpenWorld {
 				return evalParametricCallMaySuspend(pkg, fn, v, 1, argSym, pkgPath, facts, checkSym)
 			}
 			return checkSym(argSym)
 		}
-		if factorySym != "" && facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.UsesDynamicIfaceMethod() {
+		if factorySym != "" && facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.caps.PluginHostOpenWorld {
 			if c1 := facts.FactoryClosureSym(factorySym); c1 != "" {
 				return evalParametricCallMaySuspend(pkg, fn, v, 1, c1, pkgPath, facts, checkSym)
 			}

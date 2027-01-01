@@ -36,7 +36,6 @@ bb0:
   %v19 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.string.<hash>", 0
   %v20 = insertvalue { ptr, ptr } %v19, ptr %v18, 1
   call void @"llvm.memset.p0.i64"(ptr align 8 %v1, i8 0, i64 8, i1 false)
-  call void @"llvm.memset.p0.i64"(ptr align 1 %v1, i8 0, i64 8, i1 false)
   %v21 = getelementptr inbounds i8, ptr %v1, i64 0
   store i64 %arg0, ptr %v21, align 8
   %v22 = load { i64 }, ptr %v1, align 8
@@ -298,7 +297,6 @@ bb0:
   %v7 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.string.<hash>", 0
   %v8 = insertvalue { ptr, ptr } %v7, ptr @"main.$cbox.0", 1
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
-  call void @"llvm.memset.p0.i64"(ptr align 1 %v0, i8 0, i64 8, i1 false)
   %v9 = getelementptr inbounds i8, ptr %v0, i64 0
   store ptr %arg0, ptr %v9, align 8
   %v10 = load { ptr }, ptr %v0, align 8
@@ -487,7 +485,6 @@ bb4:
   %v73 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int.<hash>", 0
   %v74 = insertvalue { ptr, ptr } %v73, ptr %v72, 1
   call void @"llvm.memset.p0.i64"(ptr align 8 %v3, i8 0, i64 8, i1 false)
-  call void @"llvm.memset.p0.i64"(ptr align 1 %v3, i8 0, i64 8, i1 false)
   %v75 = getelementptr inbounds i8, ptr %v3, i64 0
   store i64 %v70, ptr %v75, align 8
   %v76 = load { i64 }, ptr %v3, align 8

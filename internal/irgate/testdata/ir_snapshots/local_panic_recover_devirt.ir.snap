@@ -31,7 +31,6 @@ bb1:
 bb2:
   %v17 = sub i64 0, %arg0
   call void @"llvm.memset.p0.i64"(ptr align 8 %v1, i8 0, i64 8, i1 false)
-  call void @"llvm.memset.p0.i64"(ptr align 1 %v1, i8 0, i64 8, i1 false)
   %v18 = getelementptr inbounds i8, ptr %v1, i64 0
   store i64 %v17, ptr %v18, align 8
   %v19 = load { i64 }, ptr %v1, align 8
@@ -117,7 +116,6 @@ bb0:
 bb1:
   %v10 = sub i64 0, %arg0
   call void @"llvm.memset.p0.i64"(ptr align 8 %v1, i8 0, i64 8, i1 false)
-  call void @"llvm.memset.p0.i64"(ptr align 1 %v1, i8 0, i64 8, i1 false)
   %v11 = getelementptr inbounds i8, ptr %v1, i64 0
   store i64 %v10, ptr %v11, align 8
   %v12 = load { i64 }, ptr %v1, align 8

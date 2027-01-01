@@ -378,3 +378,120 @@ func (b *pkgBuilder) enqueueBoxedGenericMethods(concreteGoT gotypes.Type) {
 		b.enqueueGenericFuncOrExternal(orig, targs, instSig)
 	}
 }
+
+func classifyTypeParamConstraint(tp *gotypes.TypeParam, tpIdx map[*gotypes.TypeParam]int, nTP int) tpShapeCaps {
+	iface, ok := gotypes.Unalias(tp.Constraint()).Underlying().(*gotypes.Interface)
+	if !ok {
+		return tpShapeCaps{role: tpRoleNone}
+	}
+	if iface.NumMethods() > 0 {
+		return tpShapeCaps{role: tpRoleNone}
+	}
+	if iface.Empty() {
+		return tpShapeCaps{role: tpRoleOpaque}
+	}
+	if iface.IsComparable() && iface.NumEmbeddeds() == 0 {
+		return tpShapeCaps{role: tpRoleOpaque, usesEq: true}
+	}
+	if iface.IsComparable() {
+		return tpShapeCaps{role: tpRoleOpaque, usesEq: true, usesOrdered: true}
+	}
+	return tpShapeCaps{role: tpRoleNone}
+}
+
+func matchSliceOfTypeParamConstraint(tp *gotypes.TypeParam, tpIdx map[*gotypes.TypeParam]int) (int, bool) {
+	iface, ok := gotypes.Unalias(tp.Constraint()).Underlying().(*gotypes.Interface)
+	if !ok || iface.NumMethods() > 0 || iface.NumEmbeddeds() != 1 {
+		return -1, false
+	}
+	emb := iface.EmbeddedType(0)
+	if u, ok := emb.(*gotypes.Union); ok && u.Len() == 1 {
+		emb = u.Term(0).Type()
+	}
+	if sl, ok := gotypes.Unalias(emb).(*gotypes.Slice); ok {
+		if etp, ok := gotypes.Unalias(sl.Elem()).(*gotypes.TypeParam); ok {
+			if idx, found := tpIdx[etp]; found {
+				return idx, true
+			}
+		}
+	}
+	return -1, false
+}
+
+func isSafeSliceTPConvert(srcT, dstT gotypes.Type, tpIdx map[*gotypes.TypeParam]int, caps []tpShapeCaps) bool {
+	if srcT == nil || dstT == nil {
+		return false
+	}
+	checkPair := func(a, c gotypes.Type) bool {
+		tp, okA := gotypes.Unalias(a).(*gotypes.TypeParam)
+		sl, okC := gotypes.Unalias(c).(*gotypes.Slice)
+		if !okA || !okC {
+			return false
+		}
+		idx, ok := tpIdx[tp]
+		if !ok || caps[idx].role != tpRoleSliceOf {
+			return false
+		}
+		etp, okE := gotypes.Unalias(sl.Elem()).(*gotypes.TypeParam)
+		return okE && tpIdx[etp] == caps[idx].elemTPIdx
+	}
+	return checkPair(srcT, dstT) || checkPair(dstT, srcT)
+}
+
+func typeParamMask(t gotypes.Type, tpIdx map[*gotypes.TypeParam]int, seen map[gotypes.Type]bool) uint64 {
+	if t == nil {
+		return 0
+	}
+	u := gotypes.Unalias(t)
+	if seen[u] {
+		return 0
+	}
+	switch x := u.(type) {
+	case *gotypes.TypeParam:
+		if idx, ok := tpIdx[x]; ok && idx < 64 {
+			return uint64(1) << uint(idx)
+		}
+	case *gotypes.Pointer:
+		return typeParamMask(x.Elem(), tpIdx, seen)
+	case *gotypes.Slice:
+		return typeParamMask(x.Elem(), tpIdx, seen)
+	case *gotypes.Array:
+		return typeParamMask(x.Elem(), tpIdx, seen)
+	case *gotypes.Chan:
+		return typeParamMask(x.Elem(), tpIdx, seen)
+	case *gotypes.Map:
+		return typeParamMask(x.Key(), tpIdx, seen) | typeParamMask(x.Elem(), tpIdx, seen)
+	case *gotypes.Signature:
+		return typeParamMask(x.Params(), tpIdx, seen) | typeParamMask(x.Results(), tpIdx, seen)
+	case *gotypes.Tuple:
+		var m uint64
+		for i := range x.Len() {
+			m |= typeParamMask(x.At(i).Type(), tpIdx, seen)
+		}
+		return m
+	case *gotypes.Struct:
+		if seen == nil {
+			seen = make(map[gotypes.Type]bool)
+		}
+		seen[u] = true
+		var m uint64
+		for i := range x.NumFields() {
+			m |= typeParamMask(x.Field(i).Type(), tpIdx, seen)
+		}
+		return m
+	case *gotypes.Named:
+		if x.TypeArgs().Len() == 0 {
+			return 0
+		}
+		if seen == nil {
+			seen = make(map[gotypes.Type]bool)
+		}
+		seen[u] = true
+		var m uint64
+		for i := range x.TypeArgs().Len() {
+			m |= typeParamMask(x.TypeArgs().At(i), tpIdx, seen)
+		}
+		return m
+	}
+	return 0
+}
