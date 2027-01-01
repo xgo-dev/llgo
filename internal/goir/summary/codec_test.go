@@ -44,6 +44,12 @@ func buildRichRawSummary() *RawSummary {
 					{SigKey: "func(int)->(error)", TargetSym: repeatedSym},
 				},
 			},
+			GlobalBoxedTypeRoots: map[string][]uint32{
+				"example.com/pkg.palette": {0},
+			},
+			GlobalBoxedTypes: map[string][]string{
+				"example.com/pkg.palette": {repeatedType},
+			},
 			InitStmts: []InitStmtSummary{
 				{
 					ReachUses: ReachUses{UsesTypeLinks: true, RuntimeInit: UsesAlloc},
@@ -266,8 +272,8 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	if got := reflect.TypeOf(RawSummary{}).NumField(); got != 17 {
 		t.Fatalf("RawSummary field count changed (%d != 17); update codec.go", got)
 	}
-	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 7 {
-		t.Fatalf("ReachSummary field count changed (%d != 7); update codec.go", got)
+	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 9 {
+		t.Fatalf("ReachSummary field count changed (%d != 9); update codec.go", got)
 	}
 	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 51 {
 		t.Fatalf("FuncSummary field count changed (%d != 51); update codec.go", got)

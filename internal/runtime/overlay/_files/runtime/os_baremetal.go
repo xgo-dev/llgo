@@ -137,6 +137,13 @@ func osNanotime() int64 { return bmNanotimeHook() }
 func osSignalNanotime() int64 { return osNanotime() }
 
 //go:nosplit
+func osWalltime() (int64, int32) {
+	w := bmNanotimeHook()
+	sec := w / 1_000_000_000
+	return sec, int32(w - sec*1_000_000_000)
+}
+
+//go:nosplit
 func osWalltimeNs() int64 { return bmNanotimeHook() }
 
 func osGetRandom(dst *byte, n uintptr) {

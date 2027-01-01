@@ -177,8 +177,8 @@ func init() {
 		{
 			name:    "tool",
 			usage:   "llgo tool <tool> [args...]",
-			summary: "run specified llgo tool (compile, symbolize)",
-			long:    "Run an LLGo compiler tool (currently supported: compile, symbolize).",
+			summary: "run specified llgo tool (compile, reduce, symbolize)",
+			long:    "Run an LLGo compiler tool (currently supported: compile, reduce, symbolize).",
 			run:     runTool,
 		},
 		flashCommand(),
@@ -621,6 +621,10 @@ func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr i
 			name = cfg.Target.Name
 		}
 		fmt.Fprintf(stderr, "llgo run: target %q does not define an emulator\n", name)
+		return 1
+	}
+	if err := validateHostRunTarget(cfg.Target, &fl); err != nil {
+		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
 	}
 	tmpDir, err := os.MkdirTemp("", "llgo-run-*")

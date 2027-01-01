@@ -418,3 +418,72 @@ func TestSizeOptFastPathClosureGuard(t *testing.T) {
 		t.Fatalf("-Os must NOT confuse OpCallIndirect callee ArgID(0) with param 0:\n%s", ir)
 	}
 }
+
+func TestInitCallerSkipsNonTinySingleUsePrivateInlining(t *testing.T) {
+	buildPkg := func() (*goir.Package, *ipa.ProgramFacts) {
+		pkg := goir.NewPackage("example.com/initinl", 8, 8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		fnSig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+		initSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+
+		// Tiny leaf helper (cost <= 14): still allowed in init().
+		fbTiny := pkg.NewFuncBuilder("example.com/initinl.tinyLeaf", fnSig)
+		bt := fbTiny.NewBlock()
+		bt.Set(goir.Ret(bt.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, fbTiny.Param(0), bt.AddConstInt(i64, 1).ID()).ID()))
+		pkg.AddFunc(fbTiny)
+
+		// Non-tiny single-use private helper (cost ~ 32, like edge.info[*ast.X]):
+		// must NOT inline into init() even though localCalls == 1.
+		fbMed := pkg.NewFuncBuilder("example.com/initinl.singleUseInitHelper", fnSig)
+		bm := fbMed.NewBlock()
+		acc := fbMed.Param(0)
+		c1 := bm.AddConstInt(i64, 1).ID()
+		for range 30 {
+			acc = bm.AddOp(goir.OpXor, i64, 0, 0, 0, 0, acc, c1).ID()
+		}
+		bm.Set(goir.Ret(acc))
+		pkg.AddFunc(fbMed)
+
+		symTiny := pkg.AddSymbol("example.com/initinl.tinyLeaf")
+		symMed := pkg.AddSymbol("example.com/initinl.singleUseInitHelper")
+
+		fbInit := pkg.NewFuncBuilder("example.com/initinl.init", initSig)
+		bi := fbInit.NewBlock()
+		c0 := bi.AddConstInt(i64, 7).ID()
+		r1, m1 := bi.AddCall(fbInit.InitMem(), symTiny, []goir.TypeID{i64}, c0)
+		_, _ = bi.AddCall(m1.ID(), symMed, []goir.TypeID{i64}, r1[0].ID())
+		bi.Set(goir.Ret())
+		pkg.AddFunc(fbInit)
+
+		pkg.Freeze()
+		sum := goir.ComputeSummary(pkg)
+		facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{sum}, [32]byte{13})
+		return pkg, facts
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts inline.Options
+	}{
+		{"O2", inline.Options{MaxCost: inline.DefaultMaxCost}},
+		{"Os", inline.Options{OptimizeSize: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg, facts := buildPkg()
+			work := pkg.Derive()
+			if err := inline.Run(work, facts, tc.opts); err != nil {
+				t.Fatalf("inline.Run(%s): %v", tc.name, err)
+			}
+			if err := work.Verify(); err != nil {
+				t.Fatalf("work.Verify(%s): %v", tc.name, err)
+			}
+			initIR := work.Func("example.com/initinl.init").String()
+			if strings.Contains(initIR, "tinyLeaf") {
+				t.Fatalf("%s expected tinyLeaf inlined into init():\n%s", tc.name, initIR)
+			}
+			if !strings.Contains(initIR, "singleUseInitHelper") {
+				t.Fatalf("%s must NOT inline single-use non-tiny helper into init():\n%s", tc.name, initIR)
+			}
+		})
+	}
+}

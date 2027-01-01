@@ -147,19 +147,22 @@ type Plan struct {
 
 	// outputArgPos records the 1-based index of the output argument inside
 	// DirectArgs (0 when unset, e.g. on manually constructed Plan values).
-	outputArgPos    int
-	outputArgPrefix string
-	ltoObjArgPos    int
-	ltoObjArgPrefix string
-	linkerScript    string
-	workDir         string
-	fastLink        bool
-	stripWasmNames  bool
-	exportWasmMem   bool
-	crtMode         CRTMode
-	winCRT          WindowsCRT
-	platform        platformFamily
-	explicitInputs  []string
+	outputArgPos             int
+	outputArgPrefix          string
+	ltoObjArgPos             int
+	ltoObjArgPrefix          string
+	nonGlobalStripListBody   string
+	nonGlobalStripListArgPos int
+	nonGlobalStripListPrefix string
+	linkerScript             string
+	workDir                  string
+	fastLink                 bool
+	stripWasmNames           bool
+	exportWasmMem            bool
+	crtMode                  CRTMode
+	winCRT                   WindowsCRT
+	platform                 platformFamily
+	explicitInputs           []string
 }
 
 // Result summarizes a completed Link invocation.
@@ -391,6 +394,10 @@ func ConfigDigest(plan *Plan) [32]byte {
 		h.Write([]byte("llgo-linker-crt-v1\x00"))
 		h.Write([]byte{byte(plan.crtMode), byte(plan.winCRT)})
 	}
+	if plan.nonGlobalStripListBody != "" {
+		h.Write([]byte("llgo-linker-non-global-strip-v1\x00"))
+		writeHashString(h, plan.nonGlobalStripListBody)
+	}
 	for _, script := range collectLinkerScripts(plan, canonical) {
 		resolved := script
 		if !filepath.IsAbs(resolved) && plan.workDir != "" {
@@ -566,6 +573,13 @@ func LinkWithPlan(ctx context.Context, cfg Config, plan *Plan) (*Result, error) 
 		ltoObjPath := outPath + ".lto.o"
 		_ = os.RemoveAll(ltoObjPath)
 		execDirect[plan.ltoObjArgPos-1] = plan.ltoObjArgPrefix + ltoObjPath
+	}
+	if plan.nonGlobalStripListBody != "" && plan.nonGlobalStripListArgPos > 0 && plan.nonGlobalStripListArgPos <= len(execDirect) {
+		stripListPath := filepath.Join(tmpDir, "non-global-strip.list")
+		if err := os.WriteFile(stripListPath, []byte(plan.nonGlobalStripListBody), 0o600); err != nil {
+			return nil, fmt.Errorf("linker: write non-global strip list %s: %w", stripListPath, err)
+		}
+		execDirect[plan.nonGlobalStripListArgPos-1] = plan.nonGlobalStripListPrefix + stripListPath
 	}
 	execArgs := execDirect
 	if plan.ResponseBody != "" {

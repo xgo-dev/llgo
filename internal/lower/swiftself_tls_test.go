@@ -87,6 +87,18 @@ func TestLowerSwiftSelfTLS_AllCategoriesAndTargets(t *testing.T) {
 				sb0.Set(goir.Ret())
 				pkg.AddFunc(fbSig)
 
+				// Category 2c: Plan 9 assembly-callable runtime.memmove / memclrNoHeapPointers
+				// keep their C/ABI0 signatures without trailing swiftself (avoiding LTO arity
+				// mismatch with CALL runtime.memmove(SB)).
+				memmoveSig := pkg.AddFuncType([]goir.TypeID{ptrI64, ptrI64, i64T}, nil, directive.CallConvGo, false)
+				fbMM := pkg.NewFuncBuilder("runtime.memmove", memmoveSig)
+				fbMM.NewBlock().Set(goir.Ret())
+				pkg.AddFunc(fbMM)
+				memclrSig := pkg.AddFuncType([]goir.TypeID{ptrI64, i64T}, nil, directive.CallConvGo, false)
+				fbMC := pkg.NewFuncBuilder("runtime.memclrNoHeapPointers", memclrSig)
+				fbMC.NewBlock().Set(goir.Ret())
+				pkg.AddFunc(fbMC)
+
 				// Synthetic __llgo_simd_* helper must NOT receive swiftself.
 				pkg.NewFunc("__llgo_simd_vzeroupper", voidGoSig)
 				symSIMD := pkg.AddSymbol("__llgo_simd_vzeroupper")
@@ -157,6 +169,29 @@ func TestLowerSwiftSelfTLS_AllCategoriesAndTargets(t *testing.T) {
 				}
 				if !sawZeroDummy {
 					t.Fatal("async-signal-safe rtSigHandler must zero-initialize local_dummy_tls via OpMemset")
+				}
+
+				// Category 2c checks: runtime.memmove / memclrNoHeapPointers omit swiftself and gTLS reload.
+				mmFn := cgu.Func("runtime.memmove")
+				if len(mmFn.Spec.Sig.Params) != 3 {
+					t.Fatalf("runtime.memmove must keep 3 params without swiftself, got %+v", mmFn.Spec.Sig.Params)
+				}
+				for _, p := range mmFn.Spec.Sig.Params {
+					if p.IsSwiftSelf() {
+						t.Fatalf("runtime.memmove must not take swiftself param: %+v", mmFn.Spec.Sig.Params)
+					}
+				}
+				if hasSymAddr(mmFn, "runtime.gTLS") {
+					t.Fatal("runtime.memmove must NOT reference runtime.gTLS")
+				}
+				mcFn := cgu.Func("runtime.memclrNoHeapPointers")
+				if len(mcFn.Spec.Sig.Params) != 2 {
+					t.Fatalf("runtime.memclrNoHeapPointers must keep 2 params without swiftself, got %+v", mcFn.Spec.Sig.Params)
+				}
+				for _, p := range mcFn.Spec.Sig.Params {
+					if p.IsSwiftSelf() {
+						t.Fatalf("runtime.memclrNoHeapPointers must not take swiftself param: %+v", mcFn.Spec.Sig.Params)
+					}
 				}
 
 				// Synthetic __llgo_simd_* decl and call must NOT receive swiftself.

@@ -248,18 +248,27 @@ func osSignalNanotime() int64 {
 }
 
 //go:nosplit
-func osWalltimeNs() int64 {
+func osWalltime() (sec int64, nsec int32) {
 	if rtDSimOn {
 		if ns, ok := dsimWalltimeNs(); ok {
-			return ns
+			s := ns / 1_000_000_000
+			return s, int32(ns - s*1_000_000_000)
 		}
 	}
 	var ft winFiletime
 	winGetSystemTimeAsFileTime(&ft)
 	// Windows FILETIME epoch is 1601-01-01 in 100ns ticks; Unix epoch is 1970-01-01.
 	const unixEpochTicks int64 = 116444736000000000
-	ticks := (int64(ft.high) << 32) | int64(ft.low)
-	return (ticks - unixEpochTicks) * 100
+	ticks := ((int64(ft.high) << 32) | int64(ft.low)) - unixEpochTicks
+	sec = ticks / 10_000_000
+	nsec = int32((ticks - sec*10_000_000) * 100)
+	return sec, nsec
+}
+
+//go:nosplit
+func osWalltimeNs() int64 {
+	sec, nsec := osWalltime()
+	return sec*1_000_000_000 + int64(nsec)
 }
 
 func osGetRandom(dst *byte, n uintptr) {

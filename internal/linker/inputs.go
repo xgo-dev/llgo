@@ -56,7 +56,7 @@ func (p *Plan) ResolveExternalInputs() []ResolvedInput {
 	var out []ResolvedInput
 	addExplicitFile := func(arg string) {
 		arg = strings.TrimSpace(arg)
-		if arg == "" || arg == "\x00output" || consumeExplicit(arg) {
+		if arg == "" || arg == "\x00output" || arg == darwinNonGlobalStripPlaceholder || consumeExplicit(arg) {
 			return
 		}
 		resolved := resolvePlanPath(p.workDir, arg)
@@ -183,6 +183,7 @@ func (p *Plan) ResolveExternalInputs() []ResolvedInput {
 			"-needed_library", "-weak_library", "-reexport_library",
 			"-upward_library", "-lazy_library",
 			"-exported_symbols_list", "-unexported_symbols_list",
+			"-non_global_symbols_strip_list", "-non_global_symbols_no_strip_list",
 			"--version-script", "--dynamic-list",
 			"--retain-symbols-file", "--just-symbols":
 			if i+1 < len(tokens) {

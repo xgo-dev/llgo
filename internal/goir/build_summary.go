@@ -119,7 +119,13 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 
 	embIfaceSets := make(map[string][]string)
 	boxedGraph := newBoxedImplGraphBuilder(b, embIfaceSets)
-	boxedNodes, funcBoxedRoots := boxedGraph.buildForPackage(b.pkg)
+	boxedNodes, funcBoxedRoots, globalBoxedRoots := boxedGraph.buildForPackage(b.pkg)
+	if len(globalBoxedRoots) > 0 {
+		reach.GlobalBoxedTypeRoots = globalBoxedRoots
+	}
+	if globalBoxedTypes := collectGlobalBoxedTypes(b); len(globalBoxedTypes) > 0 {
+		reach.GlobalBoxedTypes = globalBoxedTypes
+	}
 	raw := &RawSummary{
 		PkgPath:           b.pkg.PkgPath(),
 		Reach:             reach,

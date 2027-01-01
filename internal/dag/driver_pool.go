@@ -21,11 +21,12 @@ const (
 	// runs first.
 	cpuWeightMask          int64 = (1 << 36) - 1
 	cpuAffinityMask        int64 = (1 << 12) - 1
-	cpuPrioExec            int64 = 9 << 48
-	cpuPrioLink            int64 = 8 << 48
-	cpuPrioFrontExport     int64 = 7 << 48
+	cpuPrioExec            int64 = 10 << 48
+	cpuPrioLink            int64 = 9 << 48
+	cpuPrioFrontExport     int64 = 8 << 48
 	cpuPrioFront           int64 = cpuPrioFrontExport
-	cpuPrioFrontGoIR       int64 = 6 << 48
+	cpuPrioFrontGoIR       int64 = 7 << 48
+	cpuPrioFrontPreParse   int64 = 6 << 48
 	cpuPrioCriticalCodegen int64 = 5 << 48
 	cpuPrioMidEnd          int64 = 4 << 48
 	cpuPrioHeavyCodegen    int64 = 3 << 48
@@ -468,6 +469,34 @@ func (d *Driver) getOrCompileFrontPkg(
 	if l1, l2, hit := d.lookupCachedFrontPkg(cfg, diskCache, pkgPath, srcDigest, l1Key, l2Key, srcBytes); hit {
 		return l1, l2, nil, stage12Timings{}, false, nil
 	}
+	return d.compileFrontPkgAfterMiss(
+		ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+		pkgNode, pkgPath, srcDigest, l1Key, l2Key, srcBytes, depLookup, preParsed,
+		cpuSem, estBytes, trace,
+	)
+}
+
+// compileFrontPkgAfterMiss compiles a package after the caller has already
+// observed a cache miss in lookupCachedFrontPkg, avoiding duplicate lookups.
+func (d *Driver) compileFrontPkgAfterMiss(
+	ctx context.Context,
+	cfg build.Config,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	diskCache *DiskCache,
+	diskWriter *asyncDiskWriter,
+	effectiveOverlay map[string][]byte,
+	ovIdx *overlayIndex,
+	pkgNode *packages.GraphNode,
+	pkgPath string,
+	srcDigest, l1Key, l2Key [32]byte,
+	srcBytes int64,
+	depLookup depExportLookup,
+	preParsed *parsedNodeFiles,
+	cpuSem *prioritySem,
+	estBytes int64,
+	trace *traceRecorder,
+) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, bool, error) {
 	useMemCache := d.usesDriverMemCache(cfg, diskCache)
 
 	compileOnce := func() frontFlightResult {

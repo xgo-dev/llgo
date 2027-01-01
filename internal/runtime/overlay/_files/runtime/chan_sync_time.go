@@ -448,7 +448,7 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 		return false
 	}
 	gp, canSusp := rtChanCurG()
-	if gp != nil && !gp.hasFlag(gFlagInlineSudog|gFlagInlineSema) && (!canSusp || (!gp.hasFlag(gFlagInlineLeaf) && ch.elemSize <= inlineLeafBufSize)) {
+	if gp != nil && !gp.hasFlag(gFlagInlineSudog|gFlagInlineSema|gFlagInlineNotify) && (!canSusp || (!gp.hasFlag(gFlagInlineLeaf) && ch.elemSize <= inlineLeafBufSize)) {
 		if canSusp {
 			elemPtr := val
 			if ch.elemSize > 0 {
@@ -560,7 +560,7 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 		return false, false
 	}
 	gp, canSusp := rtChanCurG()
-	if gp != nil && !gp.hasFlag(gFlagInlineSudog|gFlagInlineSema) && (!canSusp || !gp.hasFlag(gFlagInlineLeaf)) {
+	if gp != nil && !gp.hasFlag(gFlagInlineSudog|gFlagInlineSema|gFlagInlineNotify) && (!canSusp || !gp.hasFlag(gFlagInlineLeaf)) {
 		chanZeroRecvSlot(ch, val)
 		if canSusp {
 			frameRaw := chanParkInlineSuspend(gp, ch, val, false, waitReasonChanRecv)
@@ -618,7 +618,7 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 		return chanrecvFinish(ok, wakeSG)
 	}
 	gp, canSusp := rtChanCurG()
-	if gp != nil && !gp.hasFlag(gFlagInlineSudog|gFlagInlineSema) && (!canSusp || (!gp.hasFlag(gFlagInlineLeaf) && ch.elemSize <= inlineLeafBufSize)) {
+	if gp != nil && !gp.hasFlag(gFlagInlineSudog|gFlagInlineSema|gFlagInlineNotify) && (!canSusp || (!gp.hasFlag(gFlagInlineLeaf) && ch.elemSize <= inlineLeafBufSize)) {
 		chanZeroRecvSlot(ch, dst)
 		if canSusp {
 			var elemPtr unsafe.Pointer

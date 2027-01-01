@@ -287,6 +287,8 @@ func gcScanGAuxRoots(gp *g) {
 		if w.next != nil {
 			gcShade(unsafe.Pointer(w.next))
 		}
+	} else if gp.hasFlag(gFlagInlineNotify) {
+		gcScanInlineNotify(gp)
 	} else if gp.hasFlag(gFlagHasArg) && gp.inlineWait.elem != nil {
 		gcShade(gp.inlineWait.elem)
 	}
@@ -406,6 +408,8 @@ func rtResetGInlineSlow(gp *g) {
 	} else if gp.hasFlag(gFlagInlineSema) {
 		w := (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
 		w.addr, w.g, w.next, w.woken, w.isInline = nil, nil, nil, 0, false
+	} else if gp.hasFlag(gFlagInlineNotify) {
+		rtResetInlineNotify(gp)
 	} else if gp.hasFlag(gFlagHasArg) {
 		gp.inlineWait.elem = nil
 	}

@@ -263,12 +263,7 @@ func (a *analyzeState) indexSummaries(summaries []*goir.RawSummary) {
 				seenImp[imp] = true
 				a.importersOf[imp] = append(a.importersOf[imp], pkgPath)
 			}
-			for sym := range r.SymbolRefs {
-				if sym == "" {
-					continue
-				}
-				a.symRefsPkg[sym] = append(a.symRefsPkg[sym], pkgPath)
-			}
+			a.indexPkgSymOwners(pkgPath, r)
 			for idx, stmt := range r.InitStmts {
 				for _, def := range stmt.Defines {
 					if def == "" {
@@ -571,6 +566,9 @@ func (a *analyzeState) drainWorklists() {
 				for _, asmSym := range r.AsmRefs {
 					a.markSymReachableFrom(pkgPath, asmSym)
 				}
+				if isShared || a.pkgSeedAll[pkgPath] {
+					a.activateAllPkgGlobalBoxed(pkgPath, s)
+				}
 				if isShared {
 					// Keep all init statements in a shared stdlib package so its
 					// PrunedInitStmts and SliceHash stay entry-independent.
@@ -651,11 +649,7 @@ func (a *analyzeState) drainWorklists() {
 			}
 			for _, ownerPkg := range a.symRefsPkg[sym] {
 				a.markPkgReachable(ownerPkg)
-				if s := a.pkgByPath[ownerPkg]; s != nil && s.Reach != nil {
-					for _, ref := range s.Reach.SymbolRefs[sym] {
-						a.markSymReachableFrom(ownerPkg, ref)
-					}
-				}
+				a.activateGlobalSym(ownerPkg, sym)
 			}
 			// Zero-initialized package globals (e.g. log/internal.DefaultOutput)
 			// have no InitStmt or SymbolRefs, so mark their owning package reachable
