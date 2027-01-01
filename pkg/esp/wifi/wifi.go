@@ -1,9 +1,9 @@
 // Package wifi provides an experimental ESP32-C3/S3/S31 Wi-Fi binding.
 // Station association requires a trusted hardware entropy source (C3: RF-active
 // hardware RNG and exclusive SAR window; S31: LP TRNG; S3: WDEV RNG). ESP32-S3
-// supports STA, SoftAP and APSTA on the shared lwIP/DHCP path; C3 AP mode stays
-// rejected until its entropy ownership path is verified. Go crypto/rand is not
-// wired to this source yet. This port does not provide an IP stack itself;
+// supports STA, SoftAP and APSTA on the shared lwIP/DHCP path; C3 AP/APSTA use
+// the fail-closed C3 RF/SAR entropy provider and stay disabled if that provider
+// cannot supply random bytes. Go crypto/rand is not wired to this source yet. This port does not provide an IP stack itself;
 // pkg/esp/lwip provides one.
 //
 // The hardware backend is selected by llgo, baremetal and the chip tags

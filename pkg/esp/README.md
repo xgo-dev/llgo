@@ -28,7 +28,7 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `chipinfo` | C3, S3, S31 | eFuse model/revision/MAC and SPI flash JEDEC ID via RDID |
 | `wallclock` | C3, S3, S31 | Settable bare-metal wall clock anchored via `runtime.SetWallTime` (SNTP/TLS) |
 | `dac` | S3, S31 | 8-bit DAC API (S3 RTC DAC on GPIO17/18; S31 LP_DAC) |
-| `wifi` | C3 flash, S31 flash, S3 | Wi-Fi radio binding, trusted hardware entropy, STA/SoftAP/APSTA (C3: SAR/RNG + C3 blobs, AP rejected; S31: LP TRNG + shared S31 radio/Bluetooth OSAL; S3: WDEV RNG, STA/SoftAP/APSTA verified in esp-emu) |
+| `wifi` | C3 flash, S31 flash, S3 | Wi-Fi radio binding, trusted hardware entropy, STA/SoftAP/APSTA (C3: SAR/RNG + C3 blobs, STA/SoftAP/APSTA; S31: LP TRNG + shared S31 radio/Bluetooth OSAL; S3: WDEV RNG, STA/SoftAP/APSTA verified in esp-emu) |
 | `lwip` | C3 flash, S31 flash, S3 | Bare-metal lwIP 2.2.0 netif/DHCP stack; shares the radio arena and registers station netif hooks (S3 uses the PSRAM heap window or a 24 KiB SRAM fallback) |
 | `net` | C3 flash, S31 flash, S3 | Bounded-quantum TCP/UDP sockets over lwIP, with `esperr` transport sentinels and relative-ms deadlines |
 | `tls` | C3 flash, S31 flash, S3 | mbedTLS 4.1.1 client over the lwIP non-blocking socket ABI; fail-closed hardware entropy, wall-clock certificate dates, TLS 1.2/1.3, `Dial`/`Read`/`Write`/`Close`/`State` (S3 C allocations route to the radio arena; host-only `net.Conn` adapter) |
