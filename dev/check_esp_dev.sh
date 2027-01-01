@@ -329,6 +329,16 @@ if [[ "$quick" != 1 ]]; then
 				fail=1
 			fi
 		done
+		for target in esp32c3-flash-basic esp32s3 esp32s31-flash; do
+			log="$tmp/build-esp-audio-s31-$target.log"
+			if (cd "$root/_demo/esp-audio-s31" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -o "$tmp/esp-audio-s31-$target.elf" .) >"$log" 2>&1; then
+				echo "PASS build esp-audio-s31 ($target)"
+			else
+				echo "FAIL build esp-audio-s31 ($target)"
+				tail -n 20 "$log" | sed 's/^/  /'
+				fail=1
+			fi
+		done
 	fi
 
 	if [[ "$no_emu" != 1 ]]; then

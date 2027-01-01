@@ -18,6 +18,7 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `i2c` | C3, S3, S31 | I2C controller driver |
 | `spi` | C3, S3, S31 | SPI master driver |
 | `i2s` | C3, S3, S31 | I2S peripheral driver |
+| `es8311` | C3, S3, S31 | ES8311 I2C audio codec: init, sample-rate/MCLK dividers, DAC volume, mic gain and mute; transport interface for host tests (board demo: `_demo/esp-audio-s31`) |
 | `adc` | C3, S3, S31 | ADC oneshot/read support |
 | `temp` | C3, S3, S31 | Internal temperature sensor |
 | `touch` | S3, S31 | Capacitive touch sensor; C3 returns `ErrUnsupported` |
