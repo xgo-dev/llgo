@@ -482,11 +482,14 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 			visitChild(t.Key())
 			visitChild(t.Elem())
 		case TypeStruct:
+			var boxableSet, unexpSet map[string]struct{}
 			for fi := range t.NumFields() {
+				f := t.Field(fi)
 				ft := t.FieldType(fi)
 				visitChild(ft)
-				if t.Field(fi).Embedded {
-					if ck := typeKey(ft); ck != "" {
+				ck := typeKey(ft)
+				if f.Embedded {
+					if ck != "" {
 						addEmbed(pk, ck)
 					}
 					// Embedded interface fields promote dynamic methods onto this struct.
@@ -505,6 +508,36 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 							}
 						}
 					}
+				}
+				if ck == "" || ck == pk {
+					continue
+				}
+				if !f.Embedded && f.Name != "" && !token.IsExported(f.Name) {
+					if unexpSet == nil {
+						unexpSet = make(map[string]struct{})
+					}
+					unexpSet[ck] = struct{}{}
+				} else {
+					if boxableSet == nil {
+						boxableSet = make(map[string]struct{})
+					}
+					boxableSet[ck] = struct{}{}
+				}
+			}
+			if len(unexpSet) > 0 {
+				var unexpOnly []string
+				for ck := range unexpSet {
+					if _, also := boxableSet[ck]; !also {
+						unexpOnly = append(unexpOnly, ck)
+					}
+				}
+				if len(unexpOnly) > 0 {
+					slices.Sort(unexpOnly)
+					methodEdges = append(methodEdges, MethodTypeEdge{
+						Receiver:  pk,
+						MethodKey: "unexpfield:",
+						Types:     unexpOnly,
+					})
 				}
 			}
 		case TypeInterface:

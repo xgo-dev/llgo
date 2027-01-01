@@ -657,6 +657,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return nil
 
 	case goir.OpCall:
+		if fl.tryLowerPrunedReflectCall(v) {
+			return nil
+		}
 		return fl.lowerCall(v)
 
 	case goir.OpCallIndirect:

@@ -6,53 +6,31 @@ import (
 	"testing"
 )
 
-func buildV2VMImage(t *testing.T, batch CompactBatch, allowNested bool) ([]uint64, []byte) {
+func buildCompactVMImage(t *testing.T, batch CompactBatch) ([]uint64, []byte) {
 	t.Helper()
-	g := buildCompactStringGraph(batch, allowNested)
 	var img []byte
 	img = append(img, 0) // reserve offset 0 so all valid VAs are non-zero
-	rawOffs := make([]uint64, len(g.RawStrings))
-	for i, s := range g.RawStrings {
-		rawOffs[i] = uint64(len(img))
-		img = append(img, s...)
+	var rootOff uint64
+	hasRoot := batch.Pool != nil && batch.Pool.Root != ""
+	if hasRoot {
+		rootOff = uint64(len(img))
+		img = append(img, batch.Pool.Root...)
 		img = append(img, 0)
 	}
-	atomOffs := make([]uint64, len(g.Atoms))
-	for i, a := range g.Atoms {
-		atomOffs[i] = uint64(len(img))
-		if a.Tag == 0 {
-			img = append(img, a.Text...)
-			img = append(img, 0)
-			continue
+	poolOff := uint64(len(img))
+	if batch.Pool != nil && len(batch.Pool.Bytes) > 0 {
+		pb := append([]byte(nil), batch.Pool.Bytes...)
+		if hasRoot {
+			binary.LittleEndian.PutUint32(pb[0:4], uint32(int32(int64(rootOff)-int64(poolOff))))
 		}
-		img = append(img, a.Tag)
-		slotOff := uint64(len(img))
-		var parOff uint64
-		if a.ParentIsAtom {
-			parOff = atomOffs[a.ParentIdx]
-		} else {
-			parOff = rawOffs[a.ParentIdx]
-		}
-		var rel [4]byte
-		binary.LittleEndian.PutUint32(rel[:], uint32(int32(int64(parOff)-int64(slotOff))))
-		img = append(img, rel[:]...)
-		img = append(img, a.Text...)
-		img = append(img, 0)
+		img = append(img, pb...)
 	}
 	payOffs := make([]uint64, len(batch.Payloads))
 	for i, cp := range batch.Payloads {
 		payOffs[i] = uint64(len(img))
 		buf := append([]byte(nil), cp.Bytes...)
-		for ri, rel := range cp.Relocs {
-			tgt := g.Targets[i][ri]
-			var tgtOff uint64
-			if tgt.IsAtom {
-				tgtOff = atomOffs[tgt.Idx]
-			} else {
-				tgtOff = rawOffs[tgt.Idx]
-			}
-			slotOff := payOffs[i] + uint64(rel.Offset)
-			binary.LittleEndian.PutUint32(buf[rel.Offset:rel.Offset+4], uint32(int32(int64(tgtOff)-int64(slotOff))))
+		if cp.HasPoolRel {
+			binary.LittleEndian.PutUint32(buf[1:5], uint32(int32(int64(poolOff)-int64(payOffs[i]+1))))
 		}
 		img = append(img, buf...)
 	}
@@ -183,10 +161,10 @@ func TestCompactEncodeDecodeRoundTrip(t *testing.T) {
 		{GoName: "", FnSize: 16},
 	}
 
-	batch := EncodeCompactBatch(funcs)
-	for _, allowNested := range []bool{false, true} {
-		t.Run(fmt.Sprintf("nested=%v", allowNested), func(t *testing.T) {
-			payOffs, img := buildV2VMImage(t, batch, allowNested)
+	for _, shareAll := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shareAll=%v", shareAll), func(t *testing.T) {
+			batch := encodeCompactBatch(funcs, shareAll)
+			payOffs, img := buildCompactVMImage(t, batch)
 			const baseVA uint64 = 0x100000
 			readAtVM := func(addr uint64) ([]byte, bool) {
 				if addr < baseVA || addr-baseVA >= uint64(len(img)) {
@@ -194,8 +172,12 @@ func TestCompactEncodeDecodeRoundTrip(t *testing.T) {
 				}
 				return img[addr-baseVA:], true
 			}
+			validatedPools := make(map[uint64]uint64)
 			for i, f := range funcs {
 				cp := batch.Payloads[i]
+				if err := ValidateCompactPayload(img, payOffs[i], uint64(len(cp.Bytes)), cp.Flags, validatedPools); err != nil {
+					t.Fatalf("func[%d] %q ValidateCompactPayload: %v", i, f.GoName, err)
+				}
 				got, err := DecodeCompactPayload(baseVA+payOffs[i], img[payOffs[i]:], cp.Flags, readAtVM)
 				if err != nil {
 					t.Fatalf("func[%d] %q DecodeCompactPayload: %v", i, f.GoName, err)

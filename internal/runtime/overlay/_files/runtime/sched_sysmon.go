@@ -485,7 +485,7 @@ func rtSysmonKickIdleLocked(now int64) (needWake, overdueTimer bool) {
 //go:nosplit
 func rtEnterSyscallEnableMultiMSlow() {
 	if rtLiveGoroutines() > 1 {
-		rtEnableMultiMForce()
+		rtEnableMultiMForceIfHooked()
 	}
 }
 
@@ -501,7 +501,7 @@ func entersyscallblock() {
 		return
 	}
 	if rtMultiM == 0 && rtLiveGoroutines() > 1 {
-		rtEnableMultiMForce()
+		rtEnableMultiMForceIfHooked()
 	}
 	if p := ehActivePanicPtr(); p != nil {
 		mp.activePanic = p

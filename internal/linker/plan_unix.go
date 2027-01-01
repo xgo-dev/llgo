@@ -62,7 +62,8 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 	args = append(args, "-o")
 	outIdx := len(args)
 	args = append(args, cfg.Output)
-	if arch := darwinArch(cfg.Target); arch != "" {
+	arch := darwinArch(cfg.Target)
+	if arch != "" {
 		args = append(args, "-arch", arch)
 	}
 
@@ -71,6 +72,9 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 	if directLD {
 		tool = normalizeDirectLinker(cmp.Or(extLD, tools.Linker, "/usr/bin/ld"), platformDarwin)
 		args = append(args, "-platform_version", platform, minVer, minVer, "-syslibroot", tools.SDKPath)
+		if darwinSupportsFixupChains(platform, minVer, arch) && !hasDarwinFixupChainsFlag(cfg.Target.LDFlags, cfg.ExtraFlags, cfg.ExtLDFlags) {
+			args = append(args, "-fixup_chains")
+		}
 		if isSharedMode(cfg.BuildMode) {
 			args = append(args, "-dylib", "-install_name", "@rpath/"+filepath.Base(cfg.Output))
 		}

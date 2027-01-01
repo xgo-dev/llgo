@@ -393,17 +393,54 @@ func BuildExternalPCLNWithFingerprint(fingerprint [32]byte, linkedSyms map[strin
 		dedup = append(dedup, jf)
 	}
 
+	recs := make([]*FuncRecord, len(dedup))
+	for i, jf := range dedup {
+		pl, _, err := DecodePayload(jf.payload)
+		if err != nil {
+			return nil, fmt.Errorf("objpcln: decode unit payload for external pclntab: %w", err)
+		}
+		recs[i] = &FuncRecord{
+			GoName:    pl.GoName,
+			FnSize:    jf.fnSize,
+			Flags:     jf.flags,
+			Files:     pl.Files,
+			Lines:     pl.Lines,
+			InlNames:  pl.InlNames,
+			InlRanges: pl.InlRanges,
+		}
+	}
+	batch := EncodeCompactBatchForExternal(recs)
+
 	var payloadBuf bytes.Buffer
+	hasRoot := batch.Pool != nil && batch.Pool.Root != ""
+	if hasRoot {
+		payloadBuf.WriteString(batch.Pool.Root)
+		payloadBuf.WriteByte(0)
+	}
+	poolOff := int64(payloadBuf.Len())
+	if batch.Pool != nil && len(batch.Pool.Bytes) > 0 {
+		poolBytes := slices.Clone(batch.Pool.Bytes)
+		if hasRoot {
+			binary.LittleEndian.PutUint32(poolBytes[0:4], uint32(int32(0-poolOff)))
+		}
+		payloadBuf.Write(poolBytes)
+	}
+
 	entries := make([]ExternalEntry, len(dedup))
 	for i, jf := range dedup {
-		off := uint32(payloadBuf.Len())
-		payloadBuf.Write(jf.payload)
+		cp := batch.Payloads[i]
+		payOff := int64(payloadBuf.Len())
+		pBytes := slices.Clone(cp.Bytes)
+		if cp.HasPoolRel {
+			binary.LittleEndian.PutUint32(pBytes[1:5], uint32(int32(poolOff-(payOff+1))))
+		}
+		payloadBuf.Write(pBytes)
 		entries[i] = ExternalEntry{
 			LinkedPC:      jf.linkedPC,
 			FnSize:        jf.fnSize,
-			Flags:         jf.flags,
-			PayloadOffset: off,
-			PayloadLen:    uint32(len(jf.payload)),
+			Flags:         cp.Flags,
+			PayloadOffset: uint32(payOff),
+			PayloadLen:    uint32(len(pBytes)),
 		}
 	}
 
@@ -538,7 +575,14 @@ func ParseAndVerifyExternalPCLN(sidecarData, binData []byte) (*ExternalHeader, [
 
 	payloadStart := entStart + int(entBytes)
 	payloads := sidecarData[payloadStart : payloadStart+int(hdr.PayloadBytes)]
+	validatedPools := make(map[uint64]uint64, 1)
 	for i, e := range entries {
+		if e.Flags&FlagCompact != 0 {
+			if err := ValidateCompactPayload(payloads, uint64(e.PayloadOffset), uint64(e.PayloadLen), e.Flags, validatedPools); err != nil {
+				return nil, nil, nil, fmt.Errorf("objpcln: invalid compact payload for entry %d: %w", i, err)
+			}
+			continue
+		}
 		if err := ValidatePayload(payloads[e.PayloadOffset : e.PayloadOffset+e.PayloadLen]); err != nil {
 			return nil, nil, nil, fmt.Errorf("objpcln: invalid payload for entry %d: %w", i, err)
 		}

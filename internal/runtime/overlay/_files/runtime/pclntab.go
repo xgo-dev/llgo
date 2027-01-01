@@ -4,14 +4,14 @@ package runtime
 
 import "unsafe"
 
-// Compact linked .llgo_pcln reader (v1 external and v2 compact embedded),
-// virtual inline-frame PC table, and off-heap string join cache for
-// runtime.Caller, Callers, CallersFrames, FuncForPC, and Stack.
+// Virtual inline-frame PC table and runtime.Caller/Callers/CallersFrames/
+// FuncForPC/Stack adapter backed by the single canonical compact decoder in
+// pclntab_decode.go.
 
 const (
 	rtVirtPoolSize   = 2048
 	rtVirtHashSize   = 4096
-	rtMaxInlineDepth = 16
+	rtMaxInlineDepth = pclnMaxInlineDepth
 )
 
 type (
@@ -27,10 +27,6 @@ type (
 		file          string
 		line          int
 		fn            *Func
-	}
-	pclnInlNode struct {
-		idx, parent                 int32
-		nameIdx, callFileIdx, cLine uint32
 	}
 )
 
@@ -109,283 +105,23 @@ func rtInitPCLNBackground(fn unsafe.Pointer) {
 	newproc(fn, nil)
 }
 
-func pclnScanLinesV2(p uintptr, numFiles, pcOff uint64, pcShift uint, needEnd bool) (initFile uint32, initLine int64, leafFile, leafLine uint32, hasLine bool, nextP uintptr) {
-	var curPC, f0 uint64
-	if *(*byte)(unsafe.Pointer(p)) == 0 {
-		curPC, p = pclnReadULEB128(p + 1)
-		curPC <<= pcShift
-	}
-	ln0, p := pclnReadULEB128(p)
-	if numFiles > 1 {
-		f0, p = pclnReadULEB128(p)
-	}
-	initFile, initLine = uint32(f0), int64(ln0)
-	var lastLine [16]int32
-	curFile, curLine, altFile, altLine := initFile, initLine, ^uint32(0), int64(0)
-	if curFile < 16 {
-		lastLine[curFile] = int32(curLine)
-	}
-	done := curPC > pcOff
-	if !done {
-		hasLine, leafFile, leafLine = true, initFile, uint32(initLine)
-	}
-	for !done || needEnd {
-		op := *(*byte)(unsafe.Pointer(p))
-		p++
-		if op == 0 {
-			break
-		}
-		if op <= 2 {
-			var f uint32
-			if op == 1 {
-				f, p = pclnReadU32(p)
-			}
-			if !done {
-				if curFile < 16 {
-					lastLine[curFile] = int32(curLine)
-				}
-				if op == 2 {
-					altFile, curFile, altLine, curLine = curFile, altFile, curLine, altLine
-				} else {
-					altFile, altLine, curFile, curLine = curFile, curLine, f, 0
-					if curFile < 16 {
-						curLine = int64(lastLine[curFile])
-					}
-				}
-			}
-			continue
-		}
-		steps, ld := uint64(0), int64(0)
-		if op >= 0x20 {
-			steps, ld = uint64((op-0x20)>>4)+1, int64((op-0x20)&15)-4
-		} else {
-			if steps = uint64(op-4) + 1; op == 3 {
-				steps, p = pclnReadULEB128(p)
-			}
-			var zz uint64
-			zz, p = pclnReadULEB128(p)
-			ld = int64((zz >> 1) ^ -(zz & 1))
-		}
-		if !done {
-			if nextPC := curPC + (steps << pcShift); nextPC > pcOff {
-				done = true
-			} else {
-				curPC, curLine, leafFile, leafLine = nextPC, curLine+ld, curFile, uint32(curLine+ld)
-			}
-		}
-	}
-	return initFile, initLine, leafFile, leafLine, hasLine, p
-}
-
-func pclnV2Leaf(e *pclnRawEntry, pcOff uint64, needName, needInl bool) (hdr byte, pcShift uint, fnName string, filesBase, numFiles, inlBase, numInl, p uintptr, initFile uint32, initLine int64, leafFile string, leafLine int) {
-	base := uintptr(e.payload)
-	hdr = *(*byte)(unsafe.Pointer(base))
-	if e.flags&pclnFlagPCShift2 != 0 {
-		pcShift = 2
-	}
-	fnName, p = pclnV2Name(base, needName)
-	nf, ni := uint64((hdr>>3)&3), uint64((hdr>>5)&3)
-	if nf == 3 {
-		nf, p = pclnReadULEB128(p)
-	}
-	filesBase, numFiles, p = p, uintptr(nf), p+uintptr(nf)*4
-	if ni == 3 {
-		ni, p = pclnReadULEB128(p)
-	}
-	inlBase, numInl, p = p, uintptr(ni), p+uintptr(ni)*4
-	if hdr&2 == 0 {
-		return
-	}
-	if hdr&0x80 != 0 {
-		var ln uint64
-		ln, p = pclnReadULEB128(p)
-		initLine, leafFile, leafLine = int64(ln), pclnResolveAt(filesBase, numFiles, 0), int(ln)
-		return
-	}
-	var lf, ll uint32
-	var ok bool
-	initFile, initLine, lf, ll, ok, p = pclnScanLinesV2(p, uint64(numFiles), pcOff, pcShift, needInl)
-	if ok {
-		leafFile, leafLine = pclnResolveAt(filesBase, numFiles, lf), int(ll)
-	}
-	return
-}
-
-func pclnDecodeInlV2(p uintptr, initFile uint32, initLine int64, pcOff uint64, pcShift uint, fnName, leafFile string, leafLine int, filesBase, numFiles, inlBase, numInl, fnAddr uintptr, out *[rtMaxInlineDepth]rtLogicalFrame) int {
-	numNodes, p := pclnReadULEB128(p)
-	var stackNodes [256]pclnInlNode
-	var extNodes unsafe.Pointer
-	var allocSz uintptr
-	if numNodes > 256 {
-		allocSz = pclnPageAlign(uintptr(numNodes) * unsafe.Sizeof(pclnInlNode{}))
-		if extNodes = osAllocPages(allocSz); extNodes == nil {
-			out[0] = rtLogicalFrame{name: fnName, file: leafFile, line: leafLine, entry: fnAddr}
-			return 1
-		}
-	}
-	curCF, prevCL := initFile, initLine
-	for i := uint64(0); i < numNodes; i++ {
-		tag := *(*byte)(unsafe.Pointer(p))
-		p++
-		par, nIdx, ld := int32(-1), uint32((tag>>2)&7), int64(tag&3)
-		if pm := (tag >> 5) & 3; pm == 1 {
-			par = int32(i) - 1
-		} else if pm == 2 {
-			var pv uint32
-			pv, p = pclnReadU32(p)
-			par = int32(pv)
-		}
-		if tag&0x80 == 0 {
-			curCF, p = pclnReadU32(p)
-		}
-		if nIdx == 7 {
-			nIdx, p = pclnReadU32(p)
-		}
-		if ld == 3 {
-			var zz uint64
-			zz, p = pclnReadULEB128(p)
-			ld = int64((zz >> 1) ^ -(zz & 1))
-		}
-		prevCL += ld
-		node := pclnInlNode{int32(i), par, nIdx, curCF, uint32(prevCL)}
-		if extNodes == nil {
-			stackNodes[i] = node
-		} else {
-			*(*pclnInlNode)(unsafe.Add(extNodes, uintptr(i)*unsafe.Sizeof(pclnInlNode{}))) = node
-		}
-	}
-	numRanges, p := pclnReadULEB128(p)
-	var prevHi uint64
-	prevNid, matched := int32(-1), int32(-1)
-	for i := uint64(0); i < numRanges; i++ {
-		op := *(*byte)(unsafe.Pointer(p))
-		p++
-		var gap, rlen uint64
-		nid := prevNid
-		if op < 0x80 {
-			nid, gap, rlen = prevNid+int32(op>>6), uint64((op>>3)&7), uint64(op&7)+1
-		} else {
-			if op < 0xfd {
-				gap, rlen = uint64((op-0x80)>>3), uint64(op&7)+1
-			} else {
-				gap, p = pclnReadULEB128(p)
-				rlen, p = pclnReadULEB128(p)
-			}
-			if op == 0xfe {
-				nid = prevNid + 1
-			} else if op != 0xfd {
-				var nv uint32
-				nv, p = pclnReadU32(p)
-				nid = int32(nv)
-			}
-		}
-		lo := prevHi + gap
-		prevHi, prevNid = lo+rlen, nid
-		if pcOff < (prevHi << pcShift) {
-			if pcOff >= (lo<<pcShift) && nid >= 0 && uint64(nid) < numNodes {
-				matched = nid
-			}
-			break
-		}
-	}
-	count, curFile, curLine := 0, leafFile, leafLine
-	for cur := matched; cur >= 0 && uint64(cur) < numNodes && count < rtMaxInlineDepth-1; {
-		var nd pclnInlNode
-		if extNodes == nil {
-			nd = stackNodes[cur]
-		} else {
-			nd = *(*pclnInlNode)(unsafe.Add(extNodes, uintptr(cur)*unsafe.Sizeof(pclnInlNode{})))
-		}
-		out[count] = rtLogicalFrame{name: pclnResolveAt(inlBase, numInl, nd.nameIdx), file: curFile, line: curLine, entry: fnAddr, isInl: true}
-		count++
-		curFile, curLine = pclnResolveAt(filesBase, numFiles, nd.callFileIdx), int(nd.cLine)
-		if nd.parent >= cur {
-			break
-		}
-		cur = nd.parent
-	}
-	out[count] = rtLogicalFrame{name: fnName, file: curFile, line: curLine, entry: fnAddr}
-	if allocSz > 0 {
-		osFreePages(extNodes, allocSz)
-	}
-	return count + 1
-}
-
-func pclnReadV1Range(p uintptr, idx int32) pclnInlNode {
-	nIdx, p := pclnReadU32(p)
-	cfIdx, p := pclnReadU32(p)
-	cLn, p := pclnReadU32(p)
-	parP1, _ := pclnReadU32(p)
-	return pclnInlNode{idx, int32(parP1) - 1, nIdx, cfIdx, cLn}
-}
-
 func rtPCLNExpandAt(e *pclnRawEntry, queryPC uintptr, out *[rtMaxInlineDepth]rtLogicalFrame) int {
 	if e == nil || e.payload == nil || queryPC < e.fnAddr {
 		return 0
 	}
-	pcOff := uint64(queryPC - e.fnAddr)
-	if e.flags&pclnFlagCompact != 0 {
-		hdr, pcShift, fnName, filesBase, numFiles, inlBase, numInl, p, initFile, initLine, leafFile, leafLine := pclnV2Leaf(e, pcOff, true, true)
-		if hdr&4 == 0 {
-			out[0] = rtLogicalFrame{name: fnName, file: leafFile, line: leafLine, entry: e.fnAddr}
-			return 1
-		}
-		return pclnDecodeInlV2(p, initFile, initLine, pcOff, pcShift, fnName, leafFile, leafLine, filesBase, numFiles, inlBase, numInl, e.fnAddr, out)
-	}
-	fnName, p := pclnReadString(uintptr(e.payload))
-	numFiles, filesBase := pclnReadULEB128(p)
-	numLines, p := pclnReadULEB128(pclnSkipStrings(filesBase, numFiles))
-	curPC, lf, ll := uint64(0), ^uint64(0), uint64(0)
-	for i := uint64(0); i < numLines; i++ {
-		delta, p1 := pclnReadULEB128(p)
-		if curPC += delta; curPC > pcOff {
-			p = pclnSkipULEB128(p1, 2+(numLines-1-i)*3)
-			break
-		}
-		lf, p1 = pclnReadULEB128(p1)
-		ll, p = pclnReadULEB128(p1)
-	}
-	leafFile := pclnStringAt(filesBase, numFiles, lf)
-	numInlNames, inlNamesBase := pclnReadULEB128(p)
-	numInlRanges, rangesBase := pclnReadULEB128(pclnSkipStrings(inlNamesBase, numInlNames))
-	p = rangesBase
-	var matched [rtMaxInlineDepth]pclnInlNode
-	mCount := 0
-	for i := uint64(0); i < numInlRanges; i++ {
-		sOff, p1 := pclnReadULEB128(p)
-		eOff, p2 := pclnReadULEB128(p1)
-		if pcOff >= sOff && pcOff < eOff && mCount < rtMaxInlineDepth {
-			matched[mCount] = pclnReadV1Range(p2, int32(i))
-			mCount++
-		}
-		p = pclnSkipULEB128(p2, 4)
-	}
-	if mCount == 0 {
-		out[0] = rtLogicalFrame{name: fnName, file: leafFile, line: int(ll), entry: e.fnAddr}
-		return 1
-	}
-	deepest, deepestDepth := 0, -1
-	for j := 0; j < mCount; j++ {
-		d, prev := 0, matched[j].idx
-		for cur := matched[j].parent; cur >= 0 && cur < prev && uint64(cur) < numInlRanges && d < rtMaxInlineDepth; d++ {
-			prev, cur = cur, pclnReadV1Range(pclnSkipULEB128(rangesBase, uint64(cur)*6+2), cur).parent
-		}
-		if d > deepestDepth {
-			deepestDepth, deepest = d, j
+	var stackNodes [pclnInlStackCap]pclnInlNode
+	var refs [pclnMaxInlineDepth]pclnFrameRef
+	n := pclnExpandCore(*e, queryPC, true, &stackNodes, &refs)
+	for i := 0; i < n; i++ {
+		out[i] = rtLogicalFrame{
+			name:  rtPCLNInternFrameName(&refs[i]),
+			file:  rtPCLNInternFrameFile(&refs[i]),
+			line:  refs[i].line,
+			entry: refs[i].entry,
+			isInl: refs[i].isInl,
 		}
 	}
-	count, curFile, curLine, r := 0, leafFile, int(ll), matched[deepest]
-	for count < rtMaxInlineDepth-1 {
-		out[count] = rtLogicalFrame{name: pclnStringAt(inlNamesBase, numInlNames, uint64(r.nameIdx)), file: curFile, line: curLine, entry: e.fnAddr, isInl: true}
-		count++
-		curFile, curLine = pclnStringAt(filesBase, numFiles, uint64(r.callFileIdx)), int(r.cLine)
-		if r.parent < 0 || r.parent >= r.idx || uint64(r.parent) >= numInlRanges {
-			break
-		}
-		r = pclnReadV1Range(pclnSkipULEB128(rangesBase, uint64(r.parent)*6+2), r.parent)
-	}
-	out[count] = rtLogicalFrame{name: fnName, file: curFile, line: curLine, entry: e.fnAddr}
-	return count + 1
+	return n
 }
 
 func rtGoexitVirtPC() uintptr { return uintptr(unsafe.Pointer(&rtGoexitVirt)) }
@@ -447,14 +183,48 @@ func rtIsDeferUnwindSymName(name string) bool {
 	return false
 }
 
+const rtSkipLogicalFuncNames = "runtime.rtRuntimeErrorPanic\x00" +
+	"runtime.rtRangeFuncPanic\x00" +
+	"runtime.checkNil\x00" +
+	"runtime.checkBounds\x00" +
+	"runtime.checkSliceBounds\x00" +
+	"runtime.panicdivide\x00" +
+	"runtime.panicoverflow\x00" +
+	"runtime.panicshift\x00" +
+	"runtime.panicSliceConvert\x00" +
+	"runtime.panicunsafeslicelen\x00" +
+	"runtime.panicunsafeslicenilptr\x00" +
+	"runtime.panicunsafestringlen\x00" +
+	"runtime.panicunsafestringnilptr\x00" +
+	"runtime.ehBacktrace\x00" +
+	"runtime.ehBacktraceCallback\x00" +
+	"runtime.ehRaisePanicVal\x00" +
+	"runtime.ehRaiseFaultVal\x00" +
+	"runtime.rtPanicFault\x00" +
+	"runtime.rtArm64FaultTrampoline\x00" +
+	"runtime.rtCapturePanicStack\x00" +
+	"__llgo_rt_capture_panic_stack\x00" +
+	"runtime.panicDeferResume\x00" +
+	"runtime.ehDrivePanicDeferChild\x00" +
+	"runtime.goexitDeferResume\x00" +
+	"runtime.rtCallResume\x00"
+
 func rtIsSkipLogicalFunc(name string) bool {
-	switch name {
-	case "runtime.rtRuntimeErrorPanic", "runtime.rtRangeFuncPanic", "runtime.checkNil", "runtime.checkBounds", "runtime.checkSliceBounds", "runtime.panicdivide", "runtime.panicoverflow", "runtime.panicshift",
-		"runtime.panicSliceConvert", "runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr", "runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr",
-		"runtime.ehBacktrace", "runtime.ehBacktraceCallback", "runtime.ehRaisePanicVal", "runtime.ehRaiseFaultVal", "runtime.rtPanicFault", "runtime.rtArm64FaultTrampoline", "runtime.rtCapturePanicStack", "__llgo_rt_capture_panic_stack",
-		"runtime.panicDeferResume", "runtime.ehDrivePanicDeferChild", "runtime.goexitDeferResume",
-		"runtime.rtCallResume":
-		return true
+	n := len(name)
+	if n == 0 {
+		return false
+	}
+	list := rtSkipLogicalFuncNames
+	i := 0
+	for i < len(list) {
+		start := i
+		for i < len(list) && list[i] != 0 {
+			i++
+		}
+		if i-start == n && list[start:i] == name {
+			return true
+		}
+		i++
 	}
 	return false
 }
@@ -470,10 +240,10 @@ func rtPCLNFileLineForPC(pc uintptr) (file string, line int) {
 		return file, line
 	}
 	if e := rtPCLNFindEntry(pc); e != nil && e.payload != nil && pc >= e.fnAddr {
-		if e.flags&pclnFlagCompact != 0 {
-			_, _, _, _, _, _, _, _, _, _, file, line = pclnV2Leaf(e, uint64(pc-e.fnAddr), false, false)
-		} else if out := [rtMaxInlineDepth]rtLogicalFrame{}; rtPCLNExpandAt(e, pc, &out) > 0 {
-			file, line = out[0].file, out[0].line
+		var refs [pclnMaxInlineDepth]pclnFrameRef
+		if pclnExpandCore(*e, pc, false, nil, &refs) > 0 {
+			file = rtPCLNInternFrameFile(&refs[0])
+			line = refs[0].line
 		}
 		rtStorePCFileLine(pc, e.fnAddr, file, line)
 	}

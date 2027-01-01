@@ -489,16 +489,17 @@ func TestRuntimeMutexSTWAndLockNestingAudit(t *testing.T) {
 
 	// 3. Forbidden nested lock/alloc calls inside rtMutex critical sections.
 	forbiddenCalls := map[string]bool{
-		"coroPoolAlloc":             true,
-		"acquireSudog":              true,
-		"rtAllocZeroed":             true,
-		"osAllocPages":              true,
-		"osFreePages":               true,
-		"selectAcquireScratch":      true,
-		"selectReleaseScratch":      true,
-		"selectAcquireExtra":        true,
-		"selectReleaseExtraOS":      true,
-		"selectReleaseExtraManaged": true,
+		"coroPoolAlloc":                    true,
+		"acquireSudog":                     true,
+		"rtAllocZeroed":                    true,
+		"osAllocPages":                     true,
+		"osFreePages":                      true,
+		"selectAcquireScratch":             true,
+		"selectReleaseScratch":             true,
+		"selectAcquireExtra":               true,
+		"selectReleaseExtraOS":             true,
+		"rtInvokeSelectReleaseExtraOSHook": true,
+		"selectReleaseExtraManaged":        true,
 	}
 	callName := func(expr ast.Expr) string {
 		switch x := expr.(type) {

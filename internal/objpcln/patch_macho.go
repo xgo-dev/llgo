@@ -269,7 +269,8 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 
 	var (
 		batch      CompactBatch
-		graph      *compactStringGraph
+		hasRoot    bool
+		hasPool    bool
 		isWeakFunc []bool
 		nNewLocal  uint32
 		nNewExt    uint32
@@ -283,7 +284,8 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 			return nil, fmt.Errorf("objpcln: unsupported Mach-O CPU %v for compact PCLN", hdr.Cpu)
 		}
 		batch = EncodeCompactBatch(sortedFuncs)
-		graph = buildCompactStringGraph(batch, true)
+		hasRoot = batch.Pool != nil && batch.Pool.Root != ""
+		hasPool = batch.Pool != nil && len(batch.Pool.Bytes) > 0
 		isWeakFunc = make([]bool, len(sortedFuncs))
 		seenWeak := make(map[string]bool)
 		var numWeak, numNonWeak uint32
@@ -299,8 +301,14 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 			}
 			numNonWeak++
 		}
-		nNewLocal = uint32(len(graph.RawStrings)) + 2*numNonWeak
-		nNewExt = uint32(len(graph.Atoms)) + 2*numWeak
+		nNewLocal = 2 * numNonWeak
+		if hasRoot {
+			nNewLocal++
+		}
+		if hasPool {
+			nNewLocal++
+		}
+		nNewExt = 2 * numWeak
 	}
 	newSymCount := nNewLocal + nNewExt
 
@@ -379,18 +387,15 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 		}
 
 		// 1. Optional __TEXT,__llgo_pcln_str (S_CSTRING_LITERALS) for globally
-		//    linker-merged & dead-strippable raw C-strings (prefixes, roots, short paths).
-		rawSyms := make([]uint32, len(graph.RawStrings))
-		if len(graph.RawStrings) > 0 {
+		//    linker-merged /src/ root C-string.
+		var rootSym uint32
+		if hasRoot {
 			var strSecBuf bytes.Buffer
 			strSecAddr := nextVM
 			strSecIdx := uint8(len(keptSecs) + 1)
-			for i, s := range graph.RawStrings {
-				off := uint64(strSecBuf.Len())
-				strSecBuf.WriteString(s)
-				strSecBuf.WriteByte(0)
-				rawSyms[i] = addLocalSym(fmt.Sprintf("l_llgo_pclns_%d", i), strSecIdx, strSecAddr+off)
-			}
+			strSecBuf.WriteString(batch.Pool.Root)
+			strSecBuf.WriteByte(0)
+			rootSym = addLocalSym("l_llgo_pclns_0", strSecIdx, strSecAddr)
 			var strHdr macho.Section64
 			copy(strHdr.Name[:], "__llgo_pcln_str")
 			copy(strHdr.Seg[:], "__TEXT")
@@ -403,8 +408,8 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 			nextVM = strSecAddr + strHdr.Size
 		}
 
-		// 2. __TEXT,__llgo_pcln_data (S_REGULAR, 1-byte aligned): weak coalesced
-		//    compound string atoms followed by per-function compact payloads.
+		// 2. __TEXT,__llgo_pcln_data (S_REGULAR, 1-byte aligned): one per-CGU
+		//    front-coded string pool followed by per-function compact payloads.
 		pclnDataAddr := nextVM
 		pclnDataSecIdx := uint8(len(keptSecs) + 1)
 		var payBuf bytes.Buffer
@@ -416,30 +421,16 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 			_ = binary.Write(&dataRelocs, le, (tgtSym&0x00ffffff)|(2<<25)|(1<<27)|(unsRelType<<28))
 		}
 
-		atomSyms := make([]uint32, len(graph.Atoms))
-		for ai, a := range graph.Atoms {
-			atomOff := uint64(payBuf.Len())
-			atomSym := addWeakExtSym(pclnHashTag("_$ls$", a.SymKey), pclnDataSecIdx, pclnDataAddr+atomOff)
-			atomSyms[ai] = atomSym
-			if a.Tag == 0 {
-				payBuf.WriteString(a.Text)
-				payBuf.WriteByte(0)
-				continue
+		var poolSym uint32
+		if hasPool {
+			poolSym = addLocalSym("l_llgo_pclnpool", pclnDataSecIdx, pclnDataAddr)
+			payBuf.Write(batch.Pool.Bytes)
+			if hasRoot {
+				emitSubReloc(0, poolSym, rootSym)
 			}
-			payBuf.WriteByte(a.Tag)
-			neg1 := int32(-1)
-			_ = binary.Write(&payBuf, le, uint32(neg1))
-			payBuf.WriteString(a.Text)
-			payBuf.WriteByte(0)
-			var parSym uint32
-			if a.ParentIsAtom {
-				parSym = atomSyms[a.ParentIdx]
-			} else {
-				parSym = rawSyms[a.ParentIdx]
-			}
-			emitSubReloc(atomOff+1, atomSym, parSym)
 		}
 
+		neg1 := int32(-1)
 		paySyms := make([]uint32, len(sortedFuncs))
 		for i, f := range sortedFuncs {
 			cp := batch.Payloads[i]
@@ -452,17 +443,9 @@ func PatchMachO64(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, 
 			}
 			paySyms[i] = pSym
 			pBytes := slices.Clone(cp.Bytes)
-			tgts := graph.Targets[i]
-			for ri, rel := range cp.Relocs {
-				negOff := int32(-int64(rel.Offset))
-				le.PutUint32(pBytes[rel.Offset:rel.Offset+4], uint32(negOff))
-				var tgtSym uint32
-				if tgts[ri].IsAtom {
-					tgtSym = atomSyms[tgts[ri].Idx]
-				} else {
-					tgtSym = rawSyms[tgts[ri].Idx]
-				}
-				emitSubReloc(payOff+uint64(rel.Offset), pSym, tgtSym)
+			if cp.HasPoolRel {
+				le.PutUint32(pBytes[1:5], uint32(neg1))
+				emitSubReloc(payOff+1, pSym, poolSym)
 			}
 			payBuf.Write(pBytes)
 		}
