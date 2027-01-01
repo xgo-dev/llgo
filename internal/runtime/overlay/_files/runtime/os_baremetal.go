@@ -52,6 +52,15 @@ func bmAbortHook(code int32) {
 	}
 }
 
+//go:linkname bmSysrandFatal crypto/internal/sysrand.baremetalFatal
+func bmSysrandFatal() {
+	rtFatalWrite("crypto/rand: no trusted entropy source on bare metal\n")
+	osExit(2)
+	for {
+		// An abort hook must not let the entropy request return.
+	}
+}
+
 //go:linkname bmNanotimeHook C.llgo_baremetal_nanotime
 //llgointernal:weak
 //go:noinline

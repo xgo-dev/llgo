@@ -149,9 +149,10 @@ var platformOverlays = []platformOverlay{
 		Applies:    needsBareMetalGoarch,
 	},
 	{
-		// crypto/internal/sysrand's read is implemented per GOOS (getrandom,
-		// arc4random, ...); GOOS=none has none.
+		// Bare-metal targets have no system entropy backend. Replace the
+		// upstream reader, including its blocked-read warning timer.
 		ImportPath: "crypto/internal/sysrand",
+		Delete:     []string{"rand.go"},
 		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
 	},
 	{
