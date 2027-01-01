@@ -188,7 +188,7 @@ bb0:
   %v3 = getelementptr inbounds i8, ptr %v2, i64 8
   %v4 = load i64, ptr %v3, align 8
   %v5 = inttoptr i64 %v4 to ptr
-  %v6 = call i32 (ptr, ptr, ptr, ptr) %v5(ptr %arg0, ptr %v2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v6 = call i32 (ptr, ptr, ptr, ptr) %v5(ptr %arg0, ptr %v2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   %v7 = icmp ne i32 %v6, 0
   br i1 %v7, label %bb3, label %bb4
 bb1:

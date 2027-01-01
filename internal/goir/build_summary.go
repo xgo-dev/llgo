@@ -10,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir/summary"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 func finalizeRawSummary(
@@ -315,6 +316,8 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 	fvClass := classifyLocalFuncVals(f)
 
 	disallowInline := false
+	var dom *ssa.DomTree
+	var predCount []int
 
 	for bi := range f.NumBlocks() {
 		blk := f.BlockAt(bi)
@@ -382,8 +385,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 					dataRefs["runtime.exitsyscall"] = struct{}{}
 				}
 				if !v.HasFlag(FlagDirectCall) && !v.HasFlag(FlagNonNil) && !(pkgPath == "runtime" && f.IsNoSplit()) {
-					fs.LocalMayPanic = true
 					fs.RuntimeInit |= UsesPanic
+					if v.NumArgs() == 0 || !isLocalNonNilCallTarget(p, f, blk, v.Arg(0), &dom, &predCount) {
+						fs.LocalMayPanic = true
+					}
 				}
 				if !rtcontract.IsNonSuspendingRuntimeIndirect(pkgPath, sym) {
 					if v.NumArgs() > 0 {
@@ -424,8 +429,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 				}
 			case OpIfaceCall:
 				if !v.HasFlag(FlagNonNil) && !(pkgPath == "runtime" && f.IsNoSplit()) {
-					fs.LocalMayPanic = true
 					fs.RuntimeInit |= UsesPanic
+					if v.NumArgs() == 0 || !isLocalNonNilCallTarget(p, f, blk, v.Arg(0), &dom, &predCount) {
+						fs.LocalMayPanic = true
+					}
 				}
 				slot, reqSlots := ifaceCallSlotInfo(v)
 				if slot != "" {

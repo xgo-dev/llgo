@@ -78,36 +78,26 @@ func (a *analyzeState) propagateCallFacts() {
 		}
 	}
 
-	paramMeta := a.buildParamCallMeta(reachFuncs, funcID, calledSlots, funcSigIdx, sigIdxByKey, escRes)
-	paramIface := a.buildParamIfaceIndex(reachFuncs, funcID)
+	// Single-authority call-target and parametric call-site resolution view
+	// shared across MayAtomic, Safepoint/Panic/Recover/Alloc (with provenance),
+	// MaySuspend, and publishParametricFacts.
+	cr := a.newCallResolution(reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey, escRes)
 
 	// 1. Solve whole-program parametric atomic-operation reachability to resolve
 	//    LoopsNoSuspendIfNoAtomicCall and LoopExitParamMask without
 	//    misclassifying wrapped atomic spins or poisoning non-atomic helpers.
-	loopsNoSusp := a.solveLoopsNoSuspend(
-		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey, &paramMeta, &paramIface,
-	)
+	loopsNoSusp := a.solveLoopsNoSuspend(cr)
 
-	// 2. Solve MaySafepoint, MayPanic, MayRecover, and MayAlloc via flat O(V+E) CSR worklist.
-	spBits := a.solveSafepointAndPanic(
-		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey,
-	)
-	if a.attrTrace != nil {
-		a.recordAttrProvenance(reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey)
-	}
+	// 2. Solve MaySafepoint, MayPanic, MayRecover, and MayAlloc over the shared
+	//    callResolution view (recording attr/diag provenance in the same pass).
+	spRes := a.solveSafepointAndPanic(cr)
 
 	// 3. Solve parametric and closure-factory MaySuspend fixed point.
-	suspRes := a.solveParametricEffect(
-		effectModeSuspend,
-		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey, loopsNoSusp, &paramMeta, &paramIface,
-	)
+	suspRes := a.solveParametricEffect(effectModeSuspend, cr, loopsNoSusp)
 
-	slotBase := numFuncs
-	sigBase := numFuncs + len(calledSlots)
 	for si, sl := range calledSlots {
 		a.slotMaySusp[sl] = suspRes.slotMay[si]
-		a.slotMayPanic[sl] = spBits[slotBase+si]&spBitPanic != 0
-		a.slotMayRecover[sl] = spBits[slotBase+si]&spBitRecover != 0
+		a.slotSPBits[sl] = spRes.slotBits[si]
 	}
 
 	// Public FuncSigMaySuspendForPkg / FuncSigMayPanicForPkg are queried by
@@ -128,7 +118,7 @@ func (a *analyzeState) propagateCallFacts() {
 			if !ok || suspRes.may[tid] {
 				scopedSigSusp[sv.SigKey] = true
 			}
-			if !ok || spBits[tid]&spBitPanic != 0 {
+			if !ok || spRes.funcBits[tid]&spBitPanic != 0 {
 				scopedSigPanic[sv.SigKey] = true
 			}
 		}
@@ -141,7 +131,7 @@ func (a *analyzeState) propagateCallFacts() {
 			}
 			a.pf.funcSigNoSuspend[sk] = true
 		}
-		if spBits[sigBase+gi]&spBitPanic == 0 && !scopedSigPanic[sk] {
+		if spRes.sigBits[gi]&spBitPanic == 0 && !scopedSigPanic[sk] {
 			if a.pf.funcSigNoPanic == nil {
 				a.pf.funcSigNoPanic = make(map[string]bool)
 			}
@@ -152,7 +142,7 @@ func (a *analyzeState) propagateCallFacts() {
 	for uid, rec := range reachFuncs {
 		fs := rec.fs
 		ms := suspRes.may[uid]
-		b := spBits[uid]
+		b := spRes.funcBits[uid]
 		sp := b&spBitSafepoint != 0 || ms
 		pureLeaf := !sp && (fs.IsLocallyPureLeaf() || isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)))
 		a.pf.funcs[fs.Sym] = FuncFacts{
@@ -169,156 +159,7 @@ func (a *analyzeState) propagateCallFacts() {
 			escape:            escRes.summaryFor(uid, fs.Escape),
 		}
 	}
-	a.publishParametricFacts(reachFuncs, funcID, slotID, &paramMeta, &paramIface, suspRes)
-}
-
-// publishParametricFacts exports the minimal parametric interface/factory/invoke
-// metadata needed by ipa.ValueMaySuspend so coro call-site classification
-// matches IPA's parametric MaySuspend solver identically.
-func (a *analyzeState) publishParametricFacts(
-	reachFuncs []funcRecord,
-	funcID map[string]int,
-	slotID map[string]int,
-	paramMeta *paramCallMeta,
-	paramIface *paramIfaceIndex,
-	suspRes parametricEffectResult,
-) {
-	if a.isOpenIfaceWorld() || a.anyMissingReach {
-		return
-	}
-	neededSuspSlots := make(map[string]bool)
-	for uid, rec := range reachFuncs {
-		fs := rec.fs
-		if a.effectiveSharedStd[rec.pkgPath] {
-			continue
-		}
-		if fs.FactoryClosureSym != "" && fs.FactoryClosureParamMask == 0 {
-			if c1ID, ok := funcID[fs.FactoryClosureSym]; ok && !suspRes.base[c1ID] {
-				if a.pf.factoryClosures == nil {
-					a.pf.factoryClosures = make(map[string]string)
-				}
-				a.pf.factoryClosures[fs.Sym] = fs.FactoryClosureSym
-			}
-		}
-		if suspRes.base[uid] || suspRes.paramMask[uid] == 0 {
-			continue
-		}
-		// Publish read-only-verified parametric interface slots.
-		if slotMap := paramIface.funcSlots[uid]; len(slotMap) > 0 {
-			var list []ParamIfaceSlotFact
-			for pIdx, refs := range slotMap {
-				if suspRes.paramMask[uid]&(uint64(1)<<pIdx) == 0 {
-					continue
-				}
-				allSound := true
-				for _, ref := range refs {
-					if !paramMeta.paramSlotSound(uid, pIdx, ref.viaSliceElem, ref.fieldIdxPlus1) {
-						allSound = false
-						break
-					}
-				}
-				if !allSound {
-					continue
-				}
-				for _, ref := range refs {
-					list = append(list, ParamIfaceSlotFact{
-						ParamIdx:      pIdx,
-						FieldIdxPlus1: ref.fieldIdxPlus1,
-						ViaTypeAssert: ref.viaTypeAssert,
-						ViaSliceElem:  ref.viaSliceElem,
-						SlotKey:       ref.slotKey,
-					})
-					if si, ok := slotID[ref.slotKey]; ok && suspRes.slotMay[si] {
-						neededSuspSlots[ref.slotKey] = true
-					}
-				}
-			}
-			if len(list) > 0 {
-				slices.SortFunc(list, func(x, y ParamIfaceSlotFact) int {
-					if x.ParamIdx != y.ParamIdx {
-						return int(x.ParamIdx) - int(y.ParamIdx)
-					}
-					if x.FieldIdxPlus1 != y.FieldIdxPlus1 {
-						return int(x.FieldIdxPlus1) - int(y.FieldIdxPlus1)
-					}
-					if x.SlotKey < y.SlotKey {
-						return -1
-					}
-					if x.SlotKey > y.SlotKey {
-						return 1
-					}
-					return 0
-				})
-				if a.pf.paramIfaceSlots == nil {
-					a.pf.paramIfaceSlots = make(map[string][]ParamIfaceSlotFact)
-				}
-				a.pf.paramIfaceSlots[fs.Sym] = list
-			}
-		}
-		// Publish pure-invoke bits for complete 2nd-order callback consumers
-		// (e.g. slices.Sorted / slices.AppendSeq passing a pure yield).
-		var pureMask uint64
-		for pIdx := uint8(0); pIdx < 64; pIdx++ {
-			bit := uint64(1) << pIdx
-			if suspRes.paramMask[uid]&bit == 0 {
-				continue
-			}
-			if len(paramIface.funcSlots[uid][pIdx]) > 0 {
-				continue
-			}
-			sites, complete := paramMeta.paramInvokeComplete(uid, pIdx)
-			if !complete {
-				continue
-			}
-			allPure := true
-			for _, site := range sites {
-				if len(site.callArgs.ForwardParams) > 0 || len(site.callArgs.IfaceArgs) > 0 || len(site.callArgs.StaticArgs) == 0 {
-					allPure = false
-					break
-				}
-				for _, sa := range site.callArgs.StaticArgs {
-					sym, ok := paramMeta.resolveStaticSym(sa)
-					if !ok {
-						allPure = false
-						break
-					}
-					if sym == "" {
-						continue
-					}
-					if tid, okT := funcID[sym]; !okT || suspRes.may[tid] {
-						allPure = false
-						break
-					}
-				}
-				if !allPure {
-					break
-				}
-			}
-			if allPure {
-				pureMask |= bit
-			}
-		}
-		if pureMask != 0 {
-			if a.pf.paramPureInvoke == nil {
-				a.pf.paramPureInvoke = make(map[string]uint64)
-			}
-			a.pf.paramPureInvoke[fs.Sym] = pureMask
-		}
-	}
-	for sl := range neededSuspSlots {
-		var recvs []string
-		ref := paramIfaceSlotRef{slotKey: sl, viaTypeAssert: true}
-		for recv := range a.liveRecvSlots {
-			if eff, _, _ := a.ifaceSlotEffectForRecv(ref, recv, funcID, slotID, suspRes.may, suspRes.slotMay, paramMeta.boxedConcrete); eff {
-				recvs = append(recvs, recv)
-			}
-		}
-		slices.Sort(recvs)
-		if a.pf.slotSuspRecvs == nil {
-			a.pf.slotSuspRecvs = make(map[string][]string)
-		}
-		a.pf.slotSuspRecvs[sl] = recvs
-	}
+	a.publishParametricFacts(cr, suspRes)
 }
 
 // computeValidImmutableGlobals determines which defining-package ImmutableGlobals
@@ -360,7 +201,7 @@ func (a *analyzeState) computeValidImmutableGlobals(reachFuncs []funcRecord) map
 			if written[b.Sym] {
 				continue
 			}
-			if !initReach && b.Kind != goir.ImmutableGlobalNil {
+			if !initReach && b.Kind == goir.ImmutableGlobalFactory {
 				valid[b.Sym] = goir.ImmutableGlobalBinding{
 					Sym:     b.Sym,
 					Kind:    goir.ImmutableGlobalNil,
@@ -382,245 +223,504 @@ const (
 	spBitAll = spBitSafepoint | spBitPanic | spBitRecover | spBitAlloc
 )
 
-type revEdgePair struct {
-	src int32
-	dst int32
+type safepointResult struct {
+	funcBits []uint8
+	slotBits []uint8
+	sigBits  []uint8
 }
 
-type revCSR struct {
-	off   []int
-	edges []int32
+type safepointSolver struct {
+	cr            *callResolution
+	baseBits      []uint8
+	actualArgBits [][4]uint64
+	totalBits     []uint8
+	slotBits      []uint8
+	sigBits       []uint8
+	prov          *attrTraceRecorder
 }
 
-func (g revCSR) parents(nid int) []int32 {
-	return g.edges[g.off[nid]:g.off[nid+1]]
-}
-
-func buildRevCSR(total int, pairs []revEdgePair) revCSR {
-	deg := make([]int, total)
-	for _, p := range pairs {
-		deg[p.src]++
+func (a *analyzeState) solveSafepointAndPanic(cr *callResolution) safepointResult {
+	numFuncs := len(cr.reachFuncs)
+	s := &safepointSolver{
+		cr:            cr,
+		baseBits:      make([]uint8, numFuncs),
+		actualArgBits: make([][4]uint64, numFuncs),
+		totalBits:     make([]uint8, numFuncs),
+		slotBits:      make([]uint8, len(cr.calledSlots)),
+		sigBits:       make([]uint8, len(cr.funcSigIdx.sigs)),
 	}
-	off := make([]int, total+1)
-	for i := range total {
-		off[i+1] = off[i] + deg[i]
+	if a.attrTrace != nil {
+		s.prov = newAttrTraceRecorder(numFuncs)
 	}
-	edges := make([]int32, off[total])
-	cur := make([]int, total)
-	copy(cur, off[:total])
-	for _, p := range pairs {
-		edges[cur[p.src]] = p.dst
-		cur[p.src]++
+	s.initSeeds()
+	s.runFixpoint()
+	if s.prov != nil {
+		s.prov.finish(a.attrTrace)
 	}
-	return revCSR{off: off, edges: edges}
+	return safepointResult{
+		funcBits: s.totalBits,
+		slotBits: s.slotBits,
+		sigBits:  s.sigBits,
+	}
 }
 
-// walkSafepointGraph enumerates local seeds and reverse call/slot/signature
-// propagation edges once so solveSafepointAndPanic and attr provenance tracing
-// share an identical graph and seed classifier.
-func (a *analyzeState) walkSafepointGraph(
-	reachFuncs []funcRecord,
-	funcID map[string]int,
-	calledSlots []string,
-	slotID map[string]int,
-	slotDelegIDs [][]int,
-	funcSigIdx closedFuncSigIndex,
-	sigIdxByKey map[string]int,
-	onSeed func(nid int, bits uint8, tag, detail string),
-	onEdge func(src, dst int, tag, detail string),
-) {
-	slotBase := len(reachFuncs)
-	sigBase := slotBase + len(calledSlots)
+func (s *safepointSolver) addBase(uid int, bits uint8, tag, detail, nextNode string) bool {
+	if bits == 0 {
+		return false
+	}
+	added := bits &^ s.baseBits[uid]
+	if added == 0 {
+		return false
+	}
+	s.baseBits[uid] |= added
+	if s.prov != nil {
+		s.prov.recordNode("fn:"+s.cr.reachFuncs[uid].fs.Sym, added, formatAttrReason(tag, detail), nextNode)
+	}
+	return true
+}
 
-	for si, sl := range calledSlots {
-		nid := slotBase + si
-		targets := a.sortedSlotTargets[sl]
+func (s *safepointSolver) addSlotBits(si int, bits uint8, tag, detail, nextNode string) bool {
+	if bits == 0 {
+		return false
+	}
+	added := bits &^ s.slotBits[si]
+	if added == 0 {
+		return false
+	}
+	s.slotBits[si] |= added
+	if s.prov != nil {
+		s.prov.recordNode("slot:"+s.cr.calledSlots[si], added, formatAttrReason(tag, detail), nextNode)
+	}
+	return true
+}
+
+func (s *safepointSolver) addSigBits(gi int, bits uint8, tag, detail, nextNode string) bool {
+	if bits == 0 {
+		return false
+	}
+	added := bits &^ s.sigBits[gi]
+	if added == 0 {
+		return false
+	}
+	s.sigBits[gi] |= added
+	if s.prov != nil {
+		s.prov.recordNode("sig:"+s.cr.funcSigIdx.sigs[gi], added, formatAttrReason(tag, detail), nextNode)
+	}
+	return true
+}
+
+func (s *safepointSolver) addActualArg(uid int, pIdx uint8, bits uint8, tag, detail, nextNode string) bool {
+	if bits == 0 || pIdx >= 64 {
+		return false
+	}
+	pBit := uint64(1) << pIdx
+	var added uint8
+	for i := range 4 {
+		mask := uint8(1) << i
+		if bits&mask != 0 && s.actualArgBits[uid][i]&pBit == 0 {
+			s.actualArgBits[uid][i] |= pBit
+			added |= mask
+		}
+	}
+	if added == 0 {
+		return false
+	}
+	if s.prov != nil {
+		s.prov.recordArg(uid, pIdx, added, formatAttrReason(tag, detail), nextNode)
+	}
+	return true
+}
+
+func (s *safepointSolver) forwardActualArg(srcUID int, srcParam uint8, dstUID int, dstParam uint8) bool {
+	if srcParam >= 64 || dstParam >= 64 {
+		return false
+	}
+	srcBit := uint64(1) << srcParam
+	dstBit := uint64(1) << dstParam
+	var added uint8
+	for i := range 4 {
+		if s.actualArgBits[srcUID][i]&srcBit != 0 && s.actualArgBits[dstUID][i]&dstBit == 0 {
+			s.actualArgBits[dstUID][i] |= dstBit
+			added |= uint8(1) << i
+		}
+	}
+	if added == 0 {
+		return false
+	}
+	if s.prov != nil {
+		s.prov.forwardArg(srcUID, srcParam, dstUID, dstParam, added)
+	}
+	return true
+}
+
+func (s *safepointSolver) maskBits(uid int, mask uint64) uint8 {
+	if mask == 0 {
+		return 0
+	}
+	var out uint8
+	for i := range 4 {
+		if mask&s.actualArgBits[uid][i] != 0 {
+			out |= uint8(1) << i
+		}
+	}
+	return out
+}
+
+func (s *safepointSolver) seedIndirectSig(uid int, sk string) {
+	_, kind, reason := s.cr.resolveIndirectSig(uid, sk)
+	switch kind {
+	case indirectSigRuntimeHook:
+		s.addBase(uid, spBitSafepoint|spBitPanic, "runtime indirect hook", sk, "")
+	case indirectSigOpen:
+		s.addBase(uid, spBitAll, reason, "", "")
+	}
+}
+
+func (s *safepointSolver) initSeeds() {
+	cr := s.cr
+	a := cr.a
+
+	for si, sl := range cr.calledSlots {
 		if a.slotHasEmbeddedDeleg[sl] {
-			onSeed(nid, spBitAll, "embedded interface delegation", "")
+			s.addSlotBits(si, spBitPanic, "embedded interface delegation", "", "")
+		} else if a.slotNoDevirt[sl] {
+			s.addSlotBits(si, spBitPanic, "promoted embedded deref", "", "")
 		}
-		if len(targets) == 0 && !a.slotHasEmbeddedDeleg[sl] {
-			onSeed(nid, spBitSafepoint|spBitPanic|spBitAlloc, "no closed-world concrete target", "")
-			continue
-		}
-		for _, tgt := range targets {
-			if tid, ok := funcID[tgt]; ok {
-				onEdge(tid, nid, "impl", tgt)
+		if len(a.sortedSlotTargets[sl]) == 0 && !a.slotHasEmbeddedDeleg[sl] {
+			if a.anyMissingReach {
+				s.addSlotBits(si, spBitAll, "missing reach summary on empty slot", "", "")
 			} else {
-				onSeed(nid, spBitAll, "unresolved impl", tgt)
+				s.addSlotBits(si, spBitPanic, "no closed-world concrete target", "", "")
 			}
-		}
-		for _, esi := range slotDelegIDs[si] {
-			onEdge(slotBase+esi, nid, "delegates to", calledSlots[esi])
-		}
-	}
-
-	for gi, sk := range funcSigIdx.sigs {
-		nid := sigBase + gi
-		onSeed(nid, spBitSafepoint, "indirect function call", "")
-		if funcSigIdx.unknown[sk] {
-			onSeed(nid, spBitPanic|spBitRecover|spBitAlloc, "open indirect signature", "")
 			continue
 		}
-		if funcSigIdx.mayPanic[sk] {
-			onSeed(nid, spBitPanic, "reflect pointer-promoted method", sk)
-		}
-		for _, tid := range funcSigIdx.targets[sk] {
-			onEdge(tid, nid, "target", reachFuncs[tid].fs.Sym)
+		if unres := cr.slotUnresolved[si]; unres != "" {
+			s.addSlotBits(si, spBitAll, "unresolved impl", unres, "")
 		}
 	}
 
-	for uid, rec := range reachFuncs {
+	for gi, sk := range cr.funcSigIdx.sigs {
+		if cr.funcSigIdx.unknown[sk] {
+			s.addSigBits(gi, spBitAll, "open indirect signature", "", "")
+			continue
+		}
+		if cr.funcSigIdx.mayPanic[sk] {
+			s.addSigBits(gi, spBitPanic, "reflect pointer-promoted method", sk, "")
+		}
+		if len(cr.funcSigIdx.targets[sk]) > 0 {
+			s.addSigBits(gi, spBitSafepoint, "indirect function call", "", "")
+		}
+	}
+
+	for uid, rec := range cr.reachFuncs {
 		fs := rec.fs
 		if isPureStdIntrinsic(fs.Sym) {
 			if isStdIntrinsicMayPanic(fs.Sym) {
-				onSeed(uid, spBitPanic, "std intrinsic trap", "")
+				s.addBase(uid, spBitPanic, "std intrinsic trap", "", "")
 			}
+			s.totalBits[uid] = s.baseBits[uid]
 			continue
 		}
 		if fs.IsDecl && isArchSIMDIntrinsic(fs.Sym) {
 			if isArchSIMDMayPanic(fs.Sym) {
-				onSeed(uid, spBitPanic, "SIMD intrinsic trap", "")
+				s.addBase(uid, spBitPanic, "SIMD intrinsic trap", "", "")
 			}
+			s.totalBits[uid] = s.baseBits[uid]
 			continue
 		}
-		isShared := a.effectiveSharedStd[rec.pkgPath]
-		s := a.pkgByPath[rec.pkgPath]
+		pkg := a.pkgByPath[rec.pkgPath]
 		if fs.LocalAlloc {
-			onSeed(uid, spBitAlloc, "local heap allocation", "")
+			s.addBase(uid, spBitAlloc, "local heap allocation", "", "")
 		}
 		if fs.LocalSafepoint {
-			onSeed(uid, spBitSafepoint, "local GC safepoint", "")
+			s.addBase(uid, spBitSafepoint, "local GC safepoint", "", "")
 		} else if fs.LocalSuspend {
-			onSeed(uid, spBitSafepoint, "local suspend point", "")
+			s.addBase(uid, spBitSafepoint, "local suspend point", "", "")
 		} else if a.pf.loopPreemptActive && !fs.IsDecl && fs.HasLoop &&
 			!fs.SuppressLoopPreempt && !a.pkgSuppressLoopPreempt[rec.pkgPath] {
-			onSeed(uid, spBitSafepoint, "loop preemption poll", "")
+			s.addBase(uid, spBitSafepoint, "loop preemption poll", "", "")
 		}
 		if fs.LocalMayPanic {
-			onSeed(uid, spBitPanic, "local panic/trap/check", "")
-		} else if s == nil || s.Reach == nil {
-			onSeed(uid, spBitPanic, "missing package reach summary", "")
+			s.addBase(uid, spBitPanic, "local panic/trap/check", "", "")
+		} else if pkg == nil || pkg.Reach == nil {
+			s.addBase(uid, spBitPanic, "missing package reach summary", "", "")
 		}
 		if fs.LocalRecover {
-			onSeed(uid, spBitRecover, "local recover", "")
+			s.addBase(uid, spBitRecover, "local recover", "", "")
 		}
 		if fs.HasIndirectCall {
-			onSeed(uid, spBitAll, "unresolved indirect call", "")
-		} else if fs.ParamCallMask != 0 {
-			onSeed(uid, spBitAll, "calls callback parameter", "")
-		} else if len(fs.ParamIfaceCalls) > 0 {
-			onSeed(uid, spBitAll, "calls interface parameter", "")
-		} else if len(fs.FactoryClosureCalls) > 0 || fs.FactoryOwnerParamMask != 0 {
-			onSeed(uid, spBitAll, "calls factory closure", "")
-		} else if len(fs.GlobalFuncCalls) > 0 {
-			onSeed(uid, spBitAll, "calls mutable global func", "")
+			s.addBase(uid, spBitAll, "unresolved indirect call", "", "")
+		}
+		if reason := cr.paramFailReason[uid]; reason != "" {
+			s.addBase(uid, spBitAll, reason, "", "")
 		}
 
 		for _, c := range fs.DirectCalls {
 			if c == "" || isPureStdIntrinsic(c) {
 				if isStdIntrinsicMayPanic(c) {
-					onSeed(uid, spBitPanic, "std intrinsic trap", c)
+					s.addBase(uid, spBitPanic, "std intrinsic trap", c, "")
 				}
 				continue
 			}
 			if goir.IsNoReturnTrapSym(c) {
-				onSeed(uid, spBitSafepoint, "trap call", c)
+				s.addBase(uid, spBitSafepoint, "trap call", c, "")
 				if goir.IsDirectPanicTrapSym(c) {
-					onSeed(uid, spBitPanic, "direct panic trap", c)
+					s.addBase(uid, spBitPanic, "direct panic trap", c, "")
 				}
 				continue
 			}
-			if cid, ok := funcID[c]; ok {
-				onEdge(cid, uid, "calls", c)
-			} else if isArchSIMDIntrinsic(c) {
-				if isArchSIMDMayPanic(c) {
-					onSeed(uid, spBitPanic, "SIMD intrinsic trap", c)
+			if _, ok := cr.funcID[c]; !ok {
+				if isArchSIMDIntrinsic(c) {
+					if isArchSIMDMayPanic(c) {
+						s.addBase(uid, spBitPanic, "SIMD intrinsic trap", c, "")
+					}
+				} else {
+					s.addBase(uid, spBitAll, "unresolved call", c, "")
 				}
-			} else {
-				onSeed(uid, spBitAll, "unresolved call", c)
 			}
 		}
-		visitIfaceSlot := func(sl string) {
-			if sl == "" {
-				return
-			}
-			if a.isOpenIfaceWorld() || isShared {
-				onSeed(uid, spBitAll, "open-world iface call", sl)
-			} else if si, ok := slotID[sl]; ok {
-				onEdge(slotBase+si, uid, "iface call", sl)
-			} else {
-				onSeed(uid, spBitAll, "unindexed iface call", sl)
-			}
-		}
+
+		sOnly := cr.specialIfaceSlot[uid]
 		for _, sl := range fs.IfaceCallSlots {
-			visitIfaceSlot(sl)
+			if sl == "" || sOnly[sl] {
+				continue
+			}
+			if _, closed, reason := cr.resolveIfaceSlot(uid, sl); !closed {
+				s.addBase(uid, spBitAll, reason, "", "")
+			}
 		}
-		for _, pic := range fs.ParamIfaceCalls {
-			visitIfaceSlot(pic.SlotKey)
+		for _, gic := range fs.GlobalIfaceCalls {
+			rg := cr.resolveGlobalIfaceCall(uid, gic)
+			if rg.kind == globalIfaceNil || rg.kind == globalIfaceConcrete {
+				continue
+			}
+			if _, closed, reason := cr.resolveIfaceSlot(uid, rg.slotKey); !closed {
+				s.addBase(uid, spBitAll, reason, "", "")
+			}
 		}
 		for _, sk := range fs.IndirectCallSigs {
 			if sk == "" {
 				continue
 			}
-			if isNonSuspendingRuntimeSig(fs.Sym, rec.pkgPath, sk) {
-				onSeed(uid, spBitSafepoint|spBitPanic, "runtime indirect hook", sk)
+			s.seedIndirectSig(uid, sk)
+		}
+		for _, fc := range fs.FactoryClosureCalls {
+			if fres := cr.resolveFactoryCallSite(uid, fc); !fres.resolved {
+				s.seedIndirectSig(uid, fres.sigKey)
+			}
+		}
+		for _, gc := range fs.GlobalFuncCalls {
+			rg := cr.resolveGlobalFuncCall(uid, gc)
+			switch rg.kind {
+			case globalFuncNil:
+			case globalFuncDirect:
+				if _, okC := cr.funcID[rg.targetSym]; !okC && !isPureStdIntrinsic(rg.targetSym) && !isArchSIMDIntrinsic(rg.targetSym) {
+					s.addBase(uid, spBitAll, "unresolved call", rg.targetSym, "")
+				}
+			case globalFuncFactory:
+				if fres := cr.resolveFactoryCallSite(uid, rg.factorySite); !fres.resolved {
+					s.seedIndirectSig(uid, fres.sigKey)
+				}
+			case globalFuncSig:
+				s.seedIndirectSig(uid, rg.sigKey)
+			}
+		}
+		s.totalBits[uid] = s.baseBits[uid]
+	}
+}
+
+func (s *safepointSolver) runFixpoint() {
+	cr := s.cr
+	for changed := true; changed; {
+		changed = false
+
+		for si := range cr.calledSlots {
+			if s.slotBits[si] == spBitAll {
 				continue
 			}
-			if !funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
-				onSeed(uid, spBitAll, "open indirect call", sk)
-			} else if gi, ok := sigIdxByKey[sk]; ok {
-				onEdge(sigBase+gi, uid, "indirect call", sk)
-			} else {
-				onSeed(uid, spBitAll, "open indirect call", sk)
+			for _, tid := range cr.slotTargetIDs[si] {
+				if s.addSlotBits(si, s.totalBits[tid], "impl", cr.reachFuncs[tid].fs.Sym, "fn:"+cr.reachFuncs[tid].fs.Sym) {
+					changed = true
+				}
+			}
+			for _, esi := range cr.slotDelegIDs[si] {
+				if s.addSlotBits(si, s.slotBits[esi], "delegates to", cr.calledSlots[esi], "slot:"+cr.calledSlots[esi]) {
+					changed = true
+				}
+			}
+		}
+
+		for gi, sk := range cr.funcSigIdx.sigs {
+			if s.sigBits[gi] == spBitAll || cr.funcSigIdx.unknown[sk] {
+				continue
+			}
+			for _, tid := range cr.funcSigIdx.targets[sk] {
+				if s.addSigBits(gi, s.totalBits[tid], "target", cr.reachFuncs[tid].fs.Sym, "fn:"+cr.reachFuncs[tid].fs.Sym) {
+					changed = true
+				}
+			}
+		}
+
+		for uid, rec := range cr.reachFuncs {
+			if s.stepFunc(uid, rec) {
+				changed = true
 			}
 		}
 	}
 }
 
-func (a *analyzeState) solveSafepointAndPanic(
-	reachFuncs []funcRecord,
-	funcID map[string]int,
-	calledSlots []string,
-	slotID map[string]int,
-	slotDelegIDs [][]int,
-	funcSigIdx closedFuncSigIndex,
-	sigIdxByKey map[string]int,
-) []uint8 {
-	total := len(reachFuncs) + len(calledSlots) + len(funcSigIdx.sigs)
-	bits := make([]uint8, total)
-	pairs := make([]revEdgePair, 0, total*2)
+func (s *safepointSolver) stepFunc(uid int, rec funcRecord) bool {
+	cr := s.cr
+	fs := rec.fs
+	if isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)) {
+		return false
+	}
+	changed := false
 
-	a.walkSafepointGraph(
-		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey,
-		func(nid int, b uint8, _, _ string) { bits[nid] |= b },
-		func(src, dst int, _, _ string) {
-			pairs = append(pairs, revEdgePair{src: int32(src), dst: int32(dst)})
-		},
-	)
-
-	csr := buildRevCSR(total, pairs)
-	queue := make([]int, 0, total)
-	inQueue := make([]bool, total)
-	for id := range total {
-		if bits[id] != 0 {
-			inQueue[id] = true
-			queue = append(queue, id)
+	if s.baseBits[uid] != spBitAll {
+		sOnly := cr.specialIfaceSlot[uid]
+		for _, sl := range fs.IfaceCallSlots {
+			if sl == "" || sOnly[sl] {
+				continue
+			}
+			if si, closed, _ := cr.resolveIfaceSlot(uid, sl); closed {
+				if s.addBase(uid, s.slotBits[si], "iface call", sl, "slot:"+sl) {
+					changed = true
+				}
+			}
+		}
+		for _, gic := range fs.GlobalIfaceCalls {
+			rg := cr.resolveGlobalIfaceCall(uid, gic)
+			switch rg.kind {
+			case globalIfaceNil:
+			case globalIfaceConcrete:
+				cr.visitIfaceSlotForRecv(paramIfaceSlotRef{slotKey: rg.slotKey}, rg.concreteRecv,
+					func(kind ifaceTargetKind, id int, label, traceKey string) bool {
+						switch kind {
+						case ifaceTargetFunc:
+							if s.addBase(uid, s.totalBits[id], label, "", traceKey) {
+								changed = true
+							}
+						case ifaceTargetSlot:
+							if s.addBase(uid, s.slotBits[id], label, "", traceKey) {
+								changed = true
+							}
+						case ifaceTargetUnknown:
+							if s.addBase(uid, spBitAll, label, "", "") {
+								changed = true
+							}
+						}
+						return true
+					})
+			case globalIfaceSlot:
+				if si, closed, _ := cr.resolveIfaceSlot(uid, rg.slotKey); closed {
+					if s.addBase(uid, s.slotBits[si], "iface call", rg.slotKey, "slot:"+rg.slotKey) {
+						changed = true
+					}
+				}
+			}
+		}
+		for _, sk := range fs.IndirectCallSigs {
+			if sk == "" {
+				continue
+			}
+			if gi, kind, _ := cr.resolveIndirectSig(uid, sk); kind == indirectSigClosed {
+				if s.addBase(uid, s.sigBits[gi], "indirect call", sk, "sig:"+sk) {
+					changed = true
+				}
+			}
+		}
+		for _, cid := range cr.factoryConflictCalle[uid] {
+			csym := cr.reachFuncs[cid].fs.Sym
+			if s.addBase(uid, s.totalBits[cid], "calls", csym, "fn:"+csym) {
+				changed = true
+			}
 		}
 	}
-	for head := 0; head < len(queue); head++ {
-		nid := queue[head]
-		inQueue[nid] = false
-		nb := bits[nid]
-		for _, p32 := range csr.parents(nid) {
-			parent := int(p32)
-			if merged := bits[parent] | nb; merged != bits[parent] {
-				bits[parent] = merged
-				if !inQueue[parent] {
-					inQueue[parent] = true
-					queue = append(queue, parent)
+
+	peMap := cr.paramMeta.paramEdgeCallees[uid]
+	for _, c := range fs.DirectCalls {
+		if c == "" || isPureStdIntrinsic(c) || goir.IsNoReturnTrapSym(c) {
+			continue
+		}
+		cid, ok := cr.funcID[c]
+		if !ok || peMap[cid] {
+			continue
+		}
+		if s.addBase(uid, s.baseBits[cid], "calls", c, "fn:"+c) {
+			changed = true
+		}
+		if cr.paramMask[cid] != 0 {
+			if ch, _ := s.applyCalleeParamArgs(uid, cid, c, goir.ParamCallEdge{Callee: c}); ch {
+				changed = true
+			}
+		}
+	}
+
+	stepDirectEdge := func(callee string, e goir.ParamCallEdge) {
+		cid, ok := cr.funcID[callee]
+		if !ok {
+			return
+		}
+		if s.addBase(uid, s.baseBits[cid], "calls", callee, "fn:"+callee) {
+			changed = true
+		}
+		if cr.paramMask[cid] != 0 {
+			if ch, _ := s.applyCalleeParamArgs(uid, cid, callee, e); ch {
+				changed = true
+			}
+		}
+		if c1Sym := cr.reachFuncs[cid].fs.FactoryClosureSym; c1Sym != "" {
+			if c1ID, okC1 := cr.funcID[c1Sym]; okC1 && cr.factoryOwner[c1ID] == cid {
+				if s.feedFactoryArgs(uid, cid, cr.factoryOwnerMask[c1ID], e) {
+					changed = true
 				}
 			}
 		}
 	}
-	return bits
+	for _, e := range fs.ParamCallEdges {
+		stepDirectEdge(e.Callee, e)
+	}
+	for _, fc := range fs.FactoryClosureCalls {
+		if s.stepFactoryCallSite(uid, fc) {
+			changed = true
+		}
+	}
+	for _, gc := range fs.GlobalFuncCalls {
+		rg := cr.resolveGlobalFuncCall(uid, gc)
+		switch rg.kind {
+		case globalFuncDirect:
+			stepDirectEdge(rg.targetSym, rg.callArgs)
+		case globalFuncFactory:
+			if s.stepFactoryCallSite(uid, rg.factorySite) {
+				changed = true
+			}
+		case globalFuncSig:
+			if s.baseBits[uid] != spBitAll {
+				if gi, kind, _ := cr.resolveIndirectSig(uid, rg.sigKey); kind == indirectSigClosed {
+					if s.addBase(uid, s.sigBits[gi], "indirect call", rg.sigKey, "sig:"+rg.sigKey) {
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
+	if cr.paramMeta.dynCalled[uid] && s.stepDynCalled(uid, fs) {
+		changed = true
+	}
+
+	b := s.baseBits[uid] | s.maskBits(uid, cr.paramMask[uid])
+	oid := cr.factoryOwner[uid]
+	if oid >= 0 {
+		b |= s.maskBits(oid, cr.factoryOwnerMask[uid])
+	}
+	if added := b &^ s.totalBits[uid]; added != 0 {
+		s.totalBits[uid] |= added
+		if s.prov != nil {
+			s.recordTotalAdded(uid, added)
+		}
+		changed = true
+	}
+	return changed
 }

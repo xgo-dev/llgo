@@ -298,7 +298,23 @@ func analyzePkgUnexportedGlobals(
 			continue
 		}
 		if di.storeCount == 0 {
-			if di.glob.RelocsLen() != 0 {
+			if di.isIface && di.glob.RelocsLen() >= 1 {
+				for ri := range di.glob.RelocsLen() {
+					r := di.glob.Reloc(ri)
+					if r.Offset == 0 && r.Addend == 0 &&
+						(r.Kind == GlobalRelocITab || r.Kind == GlobalRelocTypeDesc) &&
+						r.TypeID != 0 && p.validTypeID(r.TypeID) {
+						if srcT := p.Type(r.TypeID); srcT.Valid() && srcT.Kind() != TypeInterface {
+							imm = append(imm, ImmutableGlobalBinding{
+								Sym:       g,
+								Kind:      ImmutableGlobalIfaceConcrete,
+								IsIface:   true,
+								StaticSym: srcT.String(),
+							})
+						}
+						break
+					}
+				}
 				continue
 			}
 			allZero := true
@@ -308,12 +324,24 @@ func analyzePkgUnexportedGlobals(
 					break
 				}
 			}
-			if allZero {
+			if !allZero {
+				continue
+			}
+			if di.glob.RelocsLen() == 0 {
 				imm = append(imm, ImmutableGlobalBinding{
 					Sym:     g,
 					Kind:    ImmutableGlobalNil,
 					IsIface: di.isIface,
 				})
+			} else if !di.isIface && di.glob.RelocsLen() == 1 {
+				r := di.glob.Reloc(0)
+				if r.Kind == GlobalRelocFuncVal && r.Offset == 0 && r.Addend == 0 && r.Sym != "" {
+					imm = append(imm, ImmutableGlobalBinding{
+						Sym:       g,
+						Kind:      ImmutableGlobalFunc,
+						StaticSym: r.Sym,
+					})
+				}
 			}
 		} else if di.storeCount == 1 {
 			switch {

@@ -47,21 +47,6 @@ func (m *paramCallMeta) resolveStaticSym(sa goir.ParamStaticArg) (string, bool) 
 	return "", false
 }
 
-func (m *paramCallMeta) paramSigFlag(uid int, pIdx uint8, sigFlags []bool) (bool, string) {
-	if !m.funcSigIdx.enabled || m.a.effectiveSharedStd[m.reachFuncs[uid].pkgPath] || m.reachFuncs[uid].pkgPath == "runtime" {
-		return true, ""
-	}
-	pm := m.paramSigID[uid]
-	if pm == nil {
-		return true, ""
-	}
-	gi, ok := pm[pIdx]
-	if !ok || gi < 0 {
-		return true, ""
-	}
-	return sigFlags[gi], m.funcSigIdx.sigs[gi]
-}
-
 func (m *paramCallMeta) paramReadOnly(uid int, pIdx uint8) bool {
 	return uid >= 0 && uid < len(m.escRes.ro) && pIdx < 64 && m.escRes.ro[uid]&(uint64(1)<<pIdx) != 0
 }
@@ -253,6 +238,16 @@ func (a *analyzeState) buildParamCallMeta(
 					markDyn(fvt.TargetSym)
 				}
 			}
+			for gSym, list := range pkg.Reach.GlobalBoxedTypes {
+				if !a.symReachable[gSym] {
+					continue
+				}
+				for _, bt := range list {
+					if bt != "" {
+						meta.boxedConcrete[bt] = true
+					}
+				}
+			}
 		}
 	}
 
@@ -371,29 +366,15 @@ func sameParamInvokeSite(a, b paramInvokeSite) bool {
 // to resolve LoopsNoSuspendIfNoAtomicCall and LoopExitParamMask accurately
 // (e.g. keeping os.ignoringEINTR non-atomic when every caller passes non-atomic
 // syscall closures, while staying sound whenever any caller passes an atomic spin).
-func (a *analyzeState) solveLoopsNoSuspend(
-	reachFuncs []funcRecord,
-	funcID map[string]int,
-	calledSlots []string,
-	slotID map[string]int,
-	slotDelegIDs [][]int,
-	funcSigIdx closedFuncSigIndex,
-	sigIdxByKey map[string]int,
-	paramMeta *paramCallMeta,
-	paramIface *paramIfaceIndex,
-) []bool {
-	atRes := a.solveParametricEffect(
-		effectModeAtomic,
-		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs,
-		funcSigIdx, sigIdxByKey, nil, paramMeta, paramIface,
-	)
+func (a *analyzeState) solveLoopsNoSuspend(cr *callResolution) []bool {
+	atRes := a.solveParametricEffect(effectModeAtomic, cr, nil)
 	if a.diag != nil {
-		a.recordAtomicDiag(reachFuncs, atRes)
+		a.recordAtomicDiag(cr.reachFuncs, atRes)
 	}
 
-	numFuncs := len(reachFuncs)
+	numFuncs := len(cr.reachFuncs)
 	loopsNoSusp := make([]bool, numFuncs)
-	for uid, rec := range reachFuncs {
+	for uid, rec := range cr.reachFuncs {
 		fs := rec.fs
 		if fs.LoopsNoSuspend {
 			loopsNoSusp[uid] = true
@@ -402,7 +383,7 @@ func (a *analyzeState) solveLoopsNoSuspend(
 		if fs.LoopsNoSuspendIfNoAtomicCall && !fs.LoopExitDynamic {
 			allNoAtomic := true
 			for _, c := range fs.LoopExitDirectCalls {
-				cid, ok := funcID[c]
+				cid, ok := cr.funcID[c]
 				if !ok || atRes.may[cid] {
 					allNoAtomic = false
 					break

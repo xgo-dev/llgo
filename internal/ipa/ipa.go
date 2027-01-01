@@ -194,21 +194,23 @@ func (f FuncFacts) ParamSuspendMask() uint64 { return f.paramSuspendMask }
 func (f FuncFacts) Escape() EscapeSummary    { return f.escape }
 
 // IfaceSlotFacts is the frozen closed-world RTA/WPD view of one interface method slot.
-// Zero value conservatively reports MaySuspend() == true and MayPanic() == true
-// for open-world, shared-stdlib, or unindexed interface slots.
+// Zero value conservatively reports MaySuspend(), MaySafepoint(), MayPanic(),
+// and MayRecover() == true for open-world, shared-stdlib, or unindexed slots.
 type IfaceSlotFacts struct {
-	monoTarget string
-	biTargets  [2]string
-	hasBi      bool
-	noSuspend  bool
-	noPanic    bool
-	noRecover  bool
-	escape     EscapeSummary
+	monoTarget  string
+	biTargets   [2]string
+	hasBi       bool
+	noSuspend   bool
+	noSafepoint bool
+	noPanic     bool
+	noRecover   bool
+	escape      EscapeSummary
 }
 
 func (s IfaceSlotFacts) MonomorphicTarget() (string, bool)   { return s.monoTarget, s.monoTarget != "" }
 func (s IfaceSlotFacts) BimorphicTargets() ([2]string, bool) { return s.biTargets, s.hasBi }
 func (s IfaceSlotFacts) MaySuspend() bool                    { return !s.noSuspend }
+func (s IfaceSlotFacts) MaySafepoint() bool                  { return !s.noSafepoint }
 func (s IfaceSlotFacts) MayPanic() bool                      { return !s.noPanic }
 func (s IfaceSlotFacts) MayRecover() bool                    { return !s.noRecover }
 func (s IfaceSlotFacts) Escape() EscapeSummary               { return s.escape }

@@ -1,0 +1,240 @@
+; LLGo Canonical Normalized LLVM IR Snapshot (target: linux/amd64, -O2)
+; Regenerate intentionally with: go test ./internal/irgate -run TestIRShowcaseFullSnapshot -update-ir-snapshots
+
+define hidden i64 @"main.callPureCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = call i64 @"main.applyChecked"(ptr captures(none) @"main.pureInc$fval", i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 %v0
+}
+
+define hidden i64 @"main.callPanicCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = call i64 @"main.applyChecked"(ptr captures(none) @"main.panicInc$fval", i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  ret i64 %v0
+}
+
+define hidden i64 @"main.callRecoverCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = call i64 @"main.applyChecked"(ptr captures(none) @"main.recoverInc$fval", i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  ret i64 %v0
+}
+
+define hidden i64 @"main.callPureIface"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.itab.main.doer.<hash>.main.pureDoer.<hash>", 0
+  %v1 = insertvalue { ptr, ptr } %v0, ptr @"runtime.gcZeroBase", 1
+  %v2 = call i64 @"main.runIfaceChecked"({ ptr, ptr } %v1, i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 %v2
+}
+
+define hidden i64 @"main.callPanicIface"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.itab.main.doer.<hash>.main.panicDoer.<hash>", 0
+  %v1 = insertvalue { ptr, ptr } %v0, ptr @"runtime.gcZeroBase", 1
+  %v2 = call i64 @"main.runIfaceChecked"({ ptr, ptr } %v1, i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  ret i64 %v2
+}
+
+define hidden i64 @"main.callPureFactory"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = load ptr, ptr @"main.globalPureStep", align 8
+  %v1 = icmp ne ptr %v0, null
+  br i1 %v1, label %bb2, label %bb1
+bb1:
+  ret i64 %arg0
+bb2:
+  %v2 = getelementptr i8, ptr %arg1, i64 32
+  store ptr %v0, ptr %v2, align 8
+  %v3 = load ptr, ptr %v0, align 8
+  %v4 = call i64 (i64, ptr) %v3(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 %v4
+}
+
+define hidden i64 @"main.callPanicFactory"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = load ptr, ptr @"main.globalPanicStep", align 8
+  %v1 = icmp ne ptr %v0, null
+  br i1 %v1, label %bb2, label %bb1
+bb1:
+  ret i64 %arg0
+bb2:
+  %v2 = getelementptr i8, ptr %arg1, i64 32
+  store ptr %v0, ptr %v2, align 8
+  %v3 = load ptr, ptr %v0, align 8
+  %v4 = call i64 (i64, ptr) %v3(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  ret i64 %v4
+}
+
+define hidden i64 @"main.callImmGlobalFunc"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = load ptr, ptr @"main.pureHook", align 8
+  %v1 = icmp ne ptr %v0, null
+  br i1 %v1, label %bb2, label %bb1
+bb1:
+  ret i64 %arg0
+bb2:
+  %v2 = getelementptr i8, ptr %arg1, i64 32
+  store ptr %v0, ptr %v2, align 8
+  %v3 = load ptr, ptr %v0, align 8
+  %v4 = call i64 (i64, ptr) %v3(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 %v4
+}
+
+define hidden i64 @"main.callImmNilFunc"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = load ptr, ptr @"main.deadHook", align 8
+  %v1 = icmp ne ptr %v0, null
+  br i1 %v1, label %bb2, label %bb1
+bb1:
+  ret i64 %arg0
+bb2:
+  %v2 = getelementptr i8, ptr %arg1, i64 32
+  store ptr %v0, ptr %v2, align 8
+  %v3 = load ptr, ptr %v0, align 8
+  %v4 = call i64 (i64, ptr) %v3(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 %v4
+}
+
+define hidden i64 @"main.deferAroundPureCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) personality ptr @__llgo_eh_personality {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = alloca [64 x i8], align 8
+  %v2 = alloca [8 x i8], align 8
+  %v3 = load ptr, ptr %arg1, align 8
+  store volatile i64 0, ptr %v0, align 8
+  store i64 1, ptr %v2, align 8
+  %v4 = load volatile i64, ptr %v0, align 8
+  %v5 = or i64 %v4, 1
+  store volatile i64 %v5, ptr %v0, align 8
+  %v6 = call i64 @"main.callPureCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb1
+bb1:
+  %v7 = load volatile i64, ptr %v0, align 8
+  %v8 = and i64 %v7, 1
+  %v9 = icmp ne i64 %v8, 0
+  br i1 %v9, label %bb2, label %bb3
+bb2:
+  %v10 = and i64 %v7, -2
+  store volatile i64 %v10, ptr %v0, align 8
+  %v11 = load i64, ptr %v2, align 8
+  invoke void @"main.cleanDefer"(i64 %v11) noinline
+          to label %bb3 unwind label %bb4
+bb3:
+  ret i64 %v6
+bb4:
+  %v12 = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  %v13 = extractvalue { ptr, i32 } %v12, 0
+  store ptr %v3, ptr %arg1, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v1, ptr %v13, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb5
+bb5:
+  %v14 = phi ptr [ %v13, %bb4 ]
+  %v15 = load volatile i64, ptr %v0, align 8
+  %v16 = and i64 %v15, 1
+  %v17 = icmp ne i64 %v16, 0
+  br i1 %v17, label %bb6, label %bb7
+bb6:
+  %v18 = and i64 %v15, -2
+  store volatile i64 %v18, ptr %v0, align 8
+  %v19 = load i64, ptr %v2, align 8
+  invoke void @"main.cleanDefer"(i64 %v19) noinline
+          to label %bb7 unwind label %bb8
+bb7:
+  %v20 = phi ptr [ %v14, %bb5 ], [ %v14, %bb6 ], [ %v21, %bb8 ]
+  %v22 = call i1 @__llgo_eh_end_catch(ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br i1 %v22, label %bb9, label %bb10
+bb8:
+  %v23 = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  %v21 = extractvalue { ptr, i32 } %v23, 0
+  store ptr %v3, ptr %arg1, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v1, ptr %v21, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb7
+bb9:
+  ret i64 0
+bb10:
+  %v24 = insertvalue { ptr, i32 } poison, ptr %v20, 0
+  %v25 = insertvalue { ptr, i32 } %v24, i32 0, 1
+  resume { ptr, i32 } %v25
+}
+
+define hidden i64 @"main.deferAroundPanicCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) personality ptr @__llgo_eh_personality {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = alloca [8 x i8], align 8
+  %v2 = alloca [64 x i8], align 8
+  %v3 = alloca [8 x i8], align 8
+  %v4 = alloca [32 x i8], align 16
+  %v5 = getelementptr i8, ptr %v4, i64 8
+  store i32 0, ptr %v5, align 4
+  %v6 = getelementptr i8, ptr %v4, i64 12
+  store i32 1, ptr %v6, align 4
+  %v7 = getelementptr i8, ptr %v4, i64 16
+  store ptr %v3, ptr %v7, align 8
+  %v8 = getelementptr i8, ptr %v4, i64 24
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v8, align 8
+  call void @"runtime.gcPushN"(ptr %arg1, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  store volatile i64 0, ptr %v1, align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
+  store i64 0, ptr %v0, align 8
+  store ptr %v0, ptr %v3, align 8
+  %v9 = load volatile i64, ptr %v1, align 8
+  %v10 = or i64 %v9, 1
+  store volatile i64 %v10, ptr %v1, align 8
+  %v11 = invoke i64 @"main.callPanicCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+          to label %bb2 unwind label %bb3
+bb1:
+  %v12 = load i64, ptr %v0, align 8
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 %v12
+bb2:
+  store i64 %v11, ptr %v0, align 8
+  br label %bb1
+bb3:
+  %v13 = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  %v14 = extractvalue { ptr, i32 } %v13, 0
+  store ptr %v4, ptr %arg1, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v14, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb4
+bb4:
+  %v15 = phi ptr [ %v14, %bb3 ]
+  %v16 = load volatile i64, ptr %v1, align 8
+  %v17 = and i64 %v16, 1
+  %v18 = icmp ne i64 %v17, 0
+  br i1 %v18, label %bb5, label %bb6
+bb5:
+  %v19 = and i64 %v16, -2
+  store volatile i64 %v19, ptr %v1, align 8
+  %v20 = load ptr, ptr %v3, align 8
+  %v21 = getelementptr i8, ptr %v4, i64 16
+  store ptr %v3, ptr %v21, align 8
+  invoke void @"main.deferAroundPanicCB$func1"(ptr captures(none) %v20, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+          to label %bb6 unwind label %bb7
+bb6:
+  %v22 = phi ptr [ %v15, %bb4 ], [ %v15, %bb5 ], [ %v23, %bb7 ]
+  %v24 = call i1 @__llgo_eh_end_catch(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br i1 %v24, label %bb8, label %bb9
+bb7:
+  %v25 = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  %v23 = extractvalue { ptr, i32 } %v25, 0
+  store ptr %v4, ptr %arg1, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v23, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb6
+bb8:
+  %v26 = load i64, ptr %v0, align 8
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 %v26
+bb9:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v27 = insertvalue { ptr, i32 } poison, ptr %v22, 0
+  %v28 = insertvalue { ptr, i32 } %v27, i32 0, 1
+  resume { ptr, i32 } %v28
+}
+

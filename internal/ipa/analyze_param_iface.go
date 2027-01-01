@@ -24,10 +24,10 @@ type paramIfaceIndex struct {
 	ifaceSetRecvs map[string][]string
 }
 
-func (a *analyzeState) buildParamIfaceIndex(
-	reachFuncs []funcRecord,
-	funcID map[string]int,
-) paramIfaceIndex {
+func (cr *callResolution) buildParamIfaceIndex() paramIfaceIndex {
+	a := cr.a
+	reachFuncs := cr.reachFuncs
+	funcID := cr.funcID
 	numFuncs := len(reachFuncs)
 	funcSlots := make([]map[uint8][]paramIfaceSlotRef, numFuncs)
 
@@ -71,9 +71,44 @@ func (a *analyzeState) buildParamIfaceIndex(
 		}
 	}
 
+	propagateEdge := func(uid, cid int, e goir.ParamCallEdge) bool {
+		if len(funcSlots[cid]) == 0 {
+			return false
+		}
+		edgeChanged := false
+		for _, pf := range e.ForwardParams {
+			if _, hasIfaceArg := findIfaceArg(e.IfaceArgs, pf.CalleeParam, pf.CalleeFieldP1); hasIfaceArg {
+				continue
+			}
+			slots := funcSlots[cid][pf.CalleeParam]
+			if len(slots) == 0 {
+				continue
+			}
+			for _, ref := range slots {
+				if ref.fieldIdxPlus1 != pf.CalleeFieldP1 {
+					continue
+				}
+				if pf.CalleeFieldP1 != 0 && ref.viaSliceElem {
+					continue
+				}
+				prop := paramIfaceSlotRef{
+					slotKey:       ref.slotKey,
+					viaTypeAssert: ref.viaTypeAssert,
+					viaSliceElem:  ref.viaSliceElem || pf.ViaSliceElem,
+					fieldIdxPlus1: pf.FieldIdxPlus1,
+				}
+				if addSlot(uid, pf.CallerParam, prop) {
+					edgeChanged = true
+				}
+			}
+		}
+		return edgeChanged
+	}
+
 	// Propagate interface-receiver slot requirements backward across ForwardParams
-	// (including []any element forwarding and local struct field pass-through),
-	// skipping parameters/fields already narrowed at the call site via IfaceArgs.
+	// on direct ParamCallEdges, resolved FactoryClosureCalls, and resolved
+	// GlobalFuncCalls (including []any element forwarding and local struct field
+	// pass-through), skipping parameters/fields narrowed via IfaceArgs.
 	for changed := true; changed; {
 		changed = false
 		for uid, rec := range reachFuncs {
@@ -81,34 +116,25 @@ func (a *analyzeState) buildParamIfaceIndex(
 				continue
 			}
 			for _, e := range rec.fs.ParamCallEdges {
-				cid, ok := funcID[e.Callee]
-				if !ok || len(funcSlots[cid]) == 0 {
-					continue
+				if cid, ok := funcID[e.Callee]; ok && propagateEdge(uid, cid, e) {
+					changed = true
 				}
-				for _, pf := range e.ForwardParams {
-					if _, hasIfaceArg := findIfaceArg(e.IfaceArgs, pf.CalleeParam, pf.CalleeFieldP1); hasIfaceArg {
-						continue
+			}
+			for _, fc := range rec.fs.FactoryClosureCalls {
+				if rf := cr.resolveFactoryCallSite(uid, fc); rf.resolved && propagateEdge(uid, rf.c1ID, fc.CallArgs) {
+					changed = true
+				}
+			}
+			for _, gc := range rec.fs.GlobalFuncCalls {
+				rg := cr.resolveGlobalFuncCall(uid, gc)
+				switch rg.kind {
+				case globalFuncDirect:
+					if cid, ok := funcID[rg.targetSym]; ok && propagateEdge(uid, cid, rg.callArgs) {
+						changed = true
 					}
-					slots := funcSlots[cid][pf.CalleeParam]
-					if len(slots) == 0 {
-						continue
-					}
-					for _, ref := range slots {
-						if ref.fieldIdxPlus1 != pf.CalleeFieldP1 {
-							continue
-						}
-						if pf.CalleeFieldP1 != 0 && ref.viaSliceElem {
-							continue
-						}
-						prop := paramIfaceSlotRef{
-							slotKey:       ref.slotKey,
-							viaTypeAssert: ref.viaTypeAssert,
-							viaSliceElem:  ref.viaSliceElem || pf.ViaSliceElem,
-							fieldIdxPlus1: pf.FieldIdxPlus1,
-						}
-						if addSlot(uid, pf.CallerParam, prop) {
-							changed = true
-						}
+				case globalFuncFactory:
+					if rf := cr.resolveFactoryCallSite(uid, rg.factorySite); rf.resolved && propagateEdge(uid, rf.c1ID, rg.factorySite.CallArgs) {
+						changed = true
 					}
 				}
 			}
@@ -160,94 +186,30 @@ func (a *analyzeState) buildParamIfaceIndex(
 	}
 }
 
-func (a *analyzeState) ifaceSlotEffectForRecv(
-	ref paramIfaceSlotRef,
-	concreteRecv string,
-	funcID map[string]int,
-	slotID map[string]int,
-	may []bool,
-	slotMay []bool,
-	boxedConcrete map[string]bool,
-) (eff bool, traceLabel string, traceKey string) {
-	bare := bareSlotKeyOf(ref.slotKey)
-	rmap := a.liveRecvSlots[concreteRecv]
-	if rmap == nil {
-		// Concrete types with zero methods (e.g. int, string, bool, plain data
-		// structs) are recorded in boxedConcrete when boxed into `any`, and can
-		// never satisfy a non-empty interface type assertion (`v.(fmt.Stringer)`).
-		if ref.viaTypeAssert && (boxedConcrete[concreteRecv] || boxedConcrete[canonicalRecvToBoxedKey(concreteRecv)]) {
-			return false, "", ""
-		}
-		return true, "iface-unknown-recv:" + concreteRecv, ""
-	}
-	if reqSlots := a.ifaceMethodSets[ref.slotKey]; len(reqSlots) > 1 {
-		for _, req := range reqSlots {
-			if _, ok := rmap[req]; !ok {
-				if ref.viaTypeAssert {
-					return false, "", ""
-				}
-				return true, "iface-missing-req:" + concreteRecv + "." + req, ""
+func (cr *callResolution) ifaceSlotHasEffectForRecv(ref paramIfaceSlotRef, concreteRecv string, may, slotMay []bool) (eff bool, lbl, tk string) {
+	cr.visitIfaceSlotForRecv(ref, concreteRecv, func(kind ifaceTargetKind, id int, label, traceKey string) bool {
+		switch kind {
+		case ifaceTargetFunc:
+			if may[id] {
+				eff, lbl, tk = true, label, traceKey
+				return false
 			}
+		case ifaceTargetSlot:
+			if slotMay[id] {
+				eff, lbl, tk = true, label, traceKey
+				return false
+			}
+		case ifaceTargetUnknown:
+			eff, lbl, tk = true, label, traceKey
+			return false
 		}
-	}
-	tgt, ok := rmap[bare]
-	if !ok {
-		if ref.viaTypeAssert {
-			return false, "", ""
-		}
-		return true, "iface-missing-method:" + concreteRecv + "." + bare, ""
-	}
-	if tgt.method != "" {
-		tid, okT := funcID[tgt.method]
-		if !okT {
-			return true, "iface-unindexed:" + tgt.method, ""
-		}
-		if may[tid] {
-			return true, "iface-cb:" + tgt.method, "fn:" + tgt.method
-		}
-		return false, "", ""
-	}
-	if tgt.embeddedSlot != "" {
-		esi, okS := slotID[tgt.embeddedSlot]
-		if !okS {
-			return true, "iface-unindexed-emb:" + tgt.embeddedSlot, ""
-		}
-		if slotMay[esi] {
-			return true, "iface-emb:" + tgt.embeddedSlot, "slot:" + tgt.embeddedSlot
-		}
-		return false, "", ""
-	}
-	return true, "iface-empty-target:" + concreteRecv, ""
-}
-
-func (a *analyzeState) ifaceSlotEffectForSetHash(
-	pi *paramIfaceIndex,
-	ref paramIfaceSlotRef,
-	ifaceSetHash string,
-	funcID map[string]int,
-	slotID map[string]int,
-	may []bool,
-	slotMay []bool,
-	boxedConcrete map[string]bool,
-) (eff bool, traceLabel string, traceKey string) {
-	key := "#" + ifaceSetHash
-	if _, known := a.ifaceMethodSets[key]; !known {
-		if si, ok := slotID[ref.slotKey]; ok && !slotMay[si] {
-			return false, "", ""
-		}
-		return true, "iface:" + ref.slotKey, "slot:" + ref.slotKey
-	}
-	recvs := pi.ifaceSetRecvs[key]
-	for _, recv := range recvs {
-		if e, lbl, tk := a.ifaceSlotEffectForRecv(ref, recv, funcID, slotID, may, slotMay, boxedConcrete); e {
-			return true, lbl, tk
-		}
-	}
-	return false, "", ""
+		return true
+	})
+	return eff, lbl, tk
 }
 
 func (s *parametricEffectSolver) applyCalleeParamArgs(uid, cid int, calleeLabel string, args goir.ParamCallEdge, mask uint64) (didChange bool, tainted bool) {
-	cIfaceMap := s.paramIface.funcSlots[cid]
+	cIfaceMap := s.cr.paramIface.funcSlots[cid]
 	for j := uint8(0); mask != 0 && j < 64; j++ {
 		bit := uint64(1) << j
 		if mask&bit == 0 {
@@ -255,7 +217,7 @@ func (s *parametricEffectSolver) applyCalleeParamArgs(uid, cid int, calleeLabel 
 		}
 		mask &^= bit
 		if ifaceSlots := cIfaceMap[j]; len(ifaceSlots) > 0 {
-			ch, tn := s.applyCalleeIfaceArg(uid, cid, j, bit, args, ifaceSlots)
+			ch, tn := s.applyCalleeIfaceArg(uid, cid, j, args, ifaceSlots)
 			if ch {
 				didChange = true
 			}
@@ -264,7 +226,7 @@ func (s *parametricEffectSolver) applyCalleeParamArgs(uid, cid int, calleeLabel 
 			}
 			continue
 		}
-		ch, tn := s.applyCalleeFuncArg(uid, cid, calleeLabel, j, bit, args)
+		ch, tn := s.applyCalleeFuncArg(uid, cid, calleeLabel, j, args)
 		if ch {
 			didChange = true
 		}
@@ -278,12 +240,12 @@ func (s *parametricEffectSolver) applyCalleeParamArgs(uid, cid int, calleeLabel 
 func (s *parametricEffectSolver) applyCalleeIfaceArg(
 	uid, cid int,
 	j uint8,
-	bit uint64,
 	args goir.ParamCallEdge,
 	ifaceSlots []paramIfaceSlotRef,
 ) (didChange bool, tainted bool) {
+	cr := s.cr
 	fallbackSlot := func(ref paramIfaceSlotRef) {
-		si, okS := s.slotID[ref.slotKey]
+		si, okS := cr.slotID[ref.slotKey]
 		if !okS || s.slotMay[si] {
 			tainted = true
 			nextPrefix := ""
@@ -299,74 +261,38 @@ func (s *parametricEffectSolver) applyCalleeIfaceArg(
 		}
 	}
 
-	// Group checks per slot ref because a *Struct parameter may carry distinct
-	// field indices (fieldIdxPlus1) while direct/slice params have fieldIdxPlus1==0.
 	for _, ref := range ifaceSlots {
-		if !s.paramMeta.paramSlotSound(cid, j, ref.viaSliceElem, ref.fieldIdxPlus1) {
+		if !cr.paramMeta.paramSlotSound(cid, j, ref.viaSliceElem, ref.fieldIdxPlus1) {
 			fallbackSlot(ref)
 			continue
 		}
 		if ia, hasIface := findIfaceArg(args.IfaceArgs, j, ref.fieldIdxPlus1); hasIface {
-			if ref.viaSliceElem {
-				if !ia.IsSliceLit {
-					fallbackSlot(ref)
-					continue
+			cr.visitIfaceArgTargets(ref, ia, func(kind ifaceTargetKind, id int, label, traceKey string) bool {
+				hit := false
+				switch kind {
+				case ifaceTargetFunc:
+					hit = s.may[id]
+				case ifaceTargetSlot:
+					hit = s.slotMay[id]
+				case ifaceTargetUnknown:
+					hit = true
 				}
-				for _, er := range ia.ElemRecvs {
-					if er == "" {
-						continue // nil element panics without suspending
+				if hit {
+					tainted = true
+					if s.markParamArg(cid, j, label, traceKey) {
+						didChange = true
 					}
-					var eff bool
-					var lbl, tk string
-					if er[0] == '#' {
-						eff, lbl, tk = s.a.ifaceSlotEffectForSetHash(s.paramIface, ref, er[1:], s.funcID, s.slotID, s.may, s.slotMay, s.paramMeta.boxedConcrete)
-					} else {
-						eff, lbl, tk = s.a.ifaceSlotEffectForRecv(ref, er, s.funcID, s.slotID, s.may, s.slotMay, s.paramMeta.boxedConcrete)
+					if s.setBase(uid, label, traceKey) {
+						didChange = true
 					}
-					if eff {
-						tainted = true
-						if s.markParamArg(cid, j, lbl, tk) {
-							didChange = true
-						}
-						if s.setBase(uid, lbl, tk) {
-							didChange = true
-						}
-						break
-					}
+					return false
 				}
-				continue
-			}
-			if ia.IsSliceLit {
-				fallbackSlot(ref)
-				continue
-			}
-			if ia.ConcreteRecv == "" && ia.IfaceSetHash == "" {
-				continue // Literal nil interface panics without suspending.
-			}
-			var eff bool
-			var lbl, tk string
-			if ia.ConcreteRecv != "" {
-				eff, lbl, tk = s.a.ifaceSlotEffectForRecv(ref, ia.ConcreteRecv, s.funcID, s.slotID, s.may, s.slotMay, s.paramMeta.boxedConcrete)
-			} else {
-				eff, lbl, tk = s.a.ifaceSlotEffectForSetHash(s.paramIface, ref, ia.IfaceSetHash, s.funcID, s.slotID, s.may, s.slotMay, s.paramMeta.boxedConcrete)
-			}
-			if eff {
-				tainted = true
-				if s.markParamArg(cid, j, lbl, tk) {
-					didChange = true
-				}
-				if s.setBase(uid, lbl, tk) {
-					didChange = true
-				}
-			}
+				return true
+			})
 			continue
 		}
 		if pf, hasFwd := findForwardParam(args.ForwardParams, j, ref.fieldIdxPlus1); hasFwd {
 			pBit := uint64(1) << pf.CallerParam
-			if s.paramMask[uid]&pBit == 0 {
-				s.paramMask[uid] |= pBit
-				didChange = true
-			}
 			if s.actualArg[uid]&pBit != 0 {
 				tainted = true
 				if s.forwardParamArg(uid, pf.CallerParam, cid, j) {
@@ -384,52 +310,33 @@ func (s *parametricEffectSolver) applyCalleeFuncArg(
 	uid, cid int,
 	calleeLabel string,
 	j uint8,
-	bit uint64,
 	args goir.ParamCallEdge,
 ) (didChange bool, tainted bool) {
-	if sa, hasStatic := findStaticArg(args.StaticArgs, j); hasStatic {
-		targetSym, resolved := s.resolveStaticSym(sa)
-		if !resolved {
-			effSig, sk := s.paramSigHasEffect(cid, j)
-			if effSig {
-				tainted = true
-				lblPrefix, lblSym, nextPrefix, nextSym := "dynamic-cb:", calleeLabel, "", ""
-				if sk != "" {
-					lblPrefix, lblSym, nextPrefix, nextSym = "funcsig:", sk, "sig:", sk
-				}
-				if s.markParamArgParts(cid, j, lblPrefix, lblSym, nextPrefix, nextSym) {
-					didChange = true
-				}
-				if s.setBaseParts(uid, lblPrefix, lblSym, nextPrefix, nextSym) {
-					didChange = true
-				}
-			}
-			return didChange, tainted
+	cr := s.cr
+	arg := cr.resolveFuncArg(cid, j, args)
+	switch arg.kind {
+	case funcArgStaticNil:
+		return false, false
+	case funcArgStaticUnknown:
+		tainted = true
+		if s.markParamArgParts(cid, j, "unknown-cb:", arg.targetSym, "", "") {
+			didChange = true
 		}
-		if targetSym == "" {
-			return false, false
+		if s.setBaseParts(uid, "unknown-cb:", arg.targetSym, "", "") {
+			didChange = true
 		}
-		tid, okT := s.funcID[targetSym]
-		if !okT {
-			tainted = true
-			if s.markParamArgParts(cid, j, "unknown-cb:", targetSym, "", "") {
-				didChange = true
-			}
-			if s.setBaseParts(uid, "unknown-cb:", targetSym, "", "") {
-				didChange = true
-			}
-			return didChange, tainted
-		}
+	case funcArgStaticFunc:
+		tid := arg.tid
 		// 2nd-order higher-order callback resolution (e.g. slices.Sorted(maps.Keys(m))):
 		// When targetSym is itself a pure parametric function (!base[tid],
 		// paramMask[tid] != 0, no unapplied factoryOwner) AND cid's invocations
 		// of param j are completely enumerated in paramInvokeSites[cid][j],
 		// evaluate targetSym strictly against cid's actual call-site arguments
 		// rather than tainting uid from unrelated callers of targetSym.
-		if !s.base[tid] && s.paramMask[tid] != 0 && s.factoryOwner[tid] < 0 {
-			if sites, complete := s.paramMeta.paramInvokeComplete(cid, j); complete {
+		if !s.base[tid] && cr.paramMask[tid] != 0 && cr.factoryOwner[tid] < 0 {
+			if sites, complete := cr.paramMeta.paramInvokeComplete(cid, j); complete {
 				for _, site := range sites {
-					ch, tn := s.applyCalleeParamArgs(uid, tid, targetSym, site.callArgs, s.paramMask[tid])
+					ch, tn := s.applyCalleeParamArgs(uid, tid, arg.targetSym, site.callArgs, cr.paramMask[tid])
 					if ch {
 						didChange = true
 					}
@@ -437,7 +344,7 @@ func (s *parametricEffectSolver) applyCalleeFuncArg(
 						tainted = true
 					}
 				}
-				if tainted && s.markParamArgParts(cid, j, "cb:", targetSym, "fn:", targetSym) {
+				if tainted && s.markParamArgParts(cid, j, "cb:", arg.targetSym, "fn:", arg.targetSym) {
 					didChange = true
 				}
 				return didChange, tainted
@@ -445,59 +352,51 @@ func (s *parametricEffectSolver) applyCalleeFuncArg(
 		}
 		if s.may[tid] {
 			tainted = true
-			if s.markParamArgParts(cid, j, "cb:", targetSym, "fn:", targetSym) {
+			if s.markParamArgParts(cid, j, "cb:", arg.targetSym, "fn:", arg.targetSym) {
 				didChange = true
 			}
 		}
 		if s.base[tid] {
 			tainted = true
-			if s.setBaseParts(uid, "cb:", targetSym, "fn:", targetSym) {
+			if s.setBaseParts(uid, "cb:", arg.targetSym, "fn:", arg.targetSym) {
 				didChange = true
 			}
-		} else if s.factoryOwner[tid] >= 0 && s.factoryOwnerMask[tid] != 0 {
-			if s.mergeFactoryOwner(uid, s.factoryOwner[tid], s.factoryOwnerMask[tid]) {
-				didChange = true
-			}
+		} else if cr.factoryOwner[tid] >= 0 && cr.factoryOwnerMask[tid] != 0 {
+			// Ownership propagation is already folded into cr.factoryOwner/factoryConflictCalle.
 		} else if s.may[tid] {
 			tainted = true
-			if s.setBaseParts(uid, "cb:", targetSym, "fn:", targetSym) {
+			if s.setBaseParts(uid, "cb:", arg.targetSym, "fn:", arg.targetSym) {
 				didChange = true
 			}
 		}
-		return didChange, tainted
-	}
-	if pf, hasFwd := findForwardParam(args.ForwardParams, j, 0); hasFwd {
-		pBit := uint64(1) << pf.CallerParam
-		if s.paramMask[uid]&pBit == 0 {
-			s.paramMask[uid] |= pBit
-			didChange = true
-		}
+	case funcArgForward:
+		pBit := uint64(1) << arg.callerParam
 		if s.actualArg[uid]&pBit != 0 {
 			tainted = true
-			if s.forwardParamArg(uid, pf.CallerParam, cid, j) {
+			if s.forwardParamArg(uid, arg.callerParam, cid, j) {
 				didChange = true
 			}
 		}
-		return didChange, tainted
-	}
-	effSig, sk := s.paramSigHasEffect(cid, j)
-	if effSig {
-		tainted = true
-		lblPrefix, lblSym, nextPrefix, nextSym := "dynamic-cb:", calleeLabel, "", ""
-		if sk != "" {
-			lblPrefix, lblSym, nextPrefix, nextSym = "funcsig:", sk, "sig:", sk
-		}
-		if s.markParamArgParts(cid, j, lblPrefix, lblSym, nextPrefix, nextSym) {
-			didChange = true
-		}
-		if s.setBaseParts(uid, lblPrefix, lblSym, nextPrefix, nextSym) {
-			didChange = true
+	case funcArgSig:
+		if !arg.sigClosed || s.sigMay[arg.sigID] {
+			tainted = true
+			lblPrefix, lblSym, nextPrefix, nextSym := "dynamic-cb:", calleeLabel, "", ""
+			if arg.sigClosed {
+				lblPrefix, lblSym, nextPrefix, nextSym = "funcsig:", arg.sigKey, "sig:", arg.sigKey
+			}
+			if s.markParamArgParts(cid, j, lblPrefix, lblSym, nextPrefix, nextSym) {
+				didChange = true
+			}
+			if s.setBaseParts(uid, lblPrefix, lblSym, nextPrefix, nextSym) {
+				didChange = true
+			}
 		}
 	}
 	return didChange, tainted
 }
 
 func (s *parametricEffectSolver) feedFactoryArgs(uid, cid int, fMask uint64, e goir.ParamCallEdge) bool {
+	cr := s.cr
 	changed := false
 	for j := uint8(0); fMask != 0 && j < 64; j++ {
 		bit := uint64(1) << j
@@ -505,107 +404,110 @@ func (s *parametricEffectSolver) feedFactoryArgs(uid, cid int, fMask uint64, e g
 			continue
 		}
 		fMask &^= bit
-		if sa, hasStatic := findStaticArg(e.StaticArgs, j); hasStatic {
-			targetSym, resolved := s.resolveStaticSym(sa)
-			if !resolved {
-				if s.actualArg[cid]&bit == 0 {
-					s.actualArg[cid] |= bit
-					changed = true
-				}
-				continue
-			}
-			if targetSym == "" {
-				continue
-			}
-			tid, okT := s.funcID[targetSym]
-			if !okT {
-				if s.markParamArgParts(cid, j, "unknown-cb:", targetSym, "", "") {
-					changed = true
-				}
-			} else if s.may[tid] {
-				if s.markParamArgParts(cid, j, "cb:", targetSym, "fn:", targetSym) {
-					changed = true
-				}
-			}
-		} else if pf, hasFwd := findForwardParam(e.ForwardParams, j, 0); hasFwd {
-			if s.forwardParamArg(uid, pf.CallerParam, cid, j) {
+		arg := cr.resolveFuncArg(cid, j, e)
+		switch arg.kind {
+		case funcArgStaticNil:
+		case funcArgStaticUnknown:
+			if s.markParamArgParts(cid, j, "unknown-cb:", arg.targetSym, "", "") {
 				changed = true
 			}
-		} else if s.actualArg[cid]&bit == 0 {
-			s.actualArg[cid] |= bit
-			changed = true
+		case funcArgStaticFunc:
+			if s.may[arg.tid] && s.markParamArgParts(cid, j, "cb:", arg.targetSym, "fn:", arg.targetSym) {
+				changed = true
+			}
+		case funcArgForward:
+			if cr.paramMask[uid]&(uint64(1)<<arg.callerParam) != 0 {
+				if s.forwardParamArg(uid, arg.callerParam, cid, j) {
+					changed = true
+				}
+			} else if gi, sk, closed := cr.resolveParamSig(cid, j); !closed || s.sigMay[gi] {
+				if closed {
+					if s.markParamArgParts(cid, j, "funcsig:", sk, "sig:", sk) {
+						changed = true
+					}
+				} else if s.markParamArg(cid, j, "factory-param-susp", "") {
+					changed = true
+				}
+			}
+		case funcArgSig:
+			if !arg.sigClosed || s.sigMay[arg.sigID] {
+				if arg.sigClosed {
+					if s.markParamArgParts(cid, j, "funcsig:", arg.sigKey, "sig:", arg.sigKey) {
+						changed = true
+					}
+				} else if s.markParamArg(cid, j, "factory-param-susp", "") {
+					changed = true
+				}
+			}
 		}
 	}
 	return changed
 }
 
-func (s *parametricEffectSolver) stepFactoryCallSite(uid int, rec funcRecord, isShared bool, fc goir.FactoryCallSite) bool {
+func (s *parametricEffectSolver) stepFactoryCallSite(uid int, fc goir.FactoryCallSite) bool {
+	cr := s.cr
 	changed := false
-	fid, okF := s.funcID[fc.FactoryEdge.Callee]
-	c1Sym := ""
-	if okF {
-		c1Sym = s.reachFuncs[fid].fs.FactoryClosureSym
-	}
-	c1ID, okC1 := s.funcID[c1Sym]
-	if !okF || c1Sym == "" || !okC1 {
-		sk := fc.CallArgs.Callee
-		if sk == "" || !s.funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" {
-			return s.setBase(uid, "non-factory:"+fc.FactoryEdge.Callee, "")
+	res := cr.resolveFactoryCallSite(uid, fc)
+	if !res.resolved {
+		gi, kind, reason := cr.resolveIndirectSig(uid, res.sigKey)
+		if kind == indirectSigOpen {
+			if reason == "has-indirect-call" {
+				reason = "non-factory:" + fc.FactoryEdge.Callee
+			}
+			return s.setBase(uid, reason, "")
 		}
-		if gi, okG := s.sigIdxByKey[sk]; !okG {
-			return s.setBase(uid, "unindexed-indirect-sig:"+sk, "")
-		} else if s.sigMay[gi] {
-			return s.setBase(uid, "funcsig:"+sk, "sig:"+sk)
+		if kind == indirectSigClosed && s.sigMay[gi] {
+			return s.setBaseParts(uid, "funcsig:", res.sigKey, "sig:", res.sigKey)
 		}
 		return false
 	}
-	if s.base[c1ID] && s.setBase(uid, "factory-closure:"+c1Sym, "fn:"+c1Sym) {
+	if s.base[res.c1ID] && s.setBaseParts(uid, "factory-closure:", res.c1Sym, "fn:", res.c1Sym) {
 		changed = true
 	}
-	if s.factoryOwner[c1ID] == fid {
-		fMask := s.factoryOwnerMask[c1ID]
+	if cr.factoryOwner[res.c1ID] == res.fid {
+		fMask := cr.factoryOwnerMask[res.c1ID]
 		for j := uint8(0); fMask != 0 && j < 64; j++ {
 			bit := uint64(1) << j
 			if fMask&bit == 0 {
 				continue
 			}
 			fMask &^= bit
-			if sa, hasStatic := findStaticArg(fc.FactoryEdge.StaticArgs, j); hasStatic {
-				targetSym, resolved := s.resolveStaticSym(sa)
-				if !resolved {
-					if s.setBase(uid, "dynamic-factory-cb:"+fc.FactoryEdge.Callee, "") {
-						changed = true
-					}
-					continue
-				}
-				if targetSym == "" {
-					continue
-				}
-				tid, okT := s.funcID[targetSym]
-				if !okT {
-					if s.setBase(uid, "unknown-factory-cb:"+targetSym, "") {
-						changed = true
-					}
-				} else if s.may[tid] && s.setBase(uid, "factory-cb:"+targetSym, "fn:"+targetSym) {
+			arg := cr.resolveFuncArg(res.fid, j, fc.FactoryEdge)
+			switch arg.kind {
+			case funcArgStaticNil:
+			case funcArgStaticUnknown:
+				if s.setBaseParts(uid, "unknown-factory-cb:", arg.targetSym, "", "") {
 					changed = true
 				}
-			} else if pf, hasFwd := findForwardParam(fc.FactoryEdge.ForwardParams, j, 0); hasFwd {
-				pBit := uint64(1) << pf.CallerParam
-				if s.paramMask[uid]&pBit == 0 {
-					s.paramMask[uid] |= pBit
+			case funcArgStaticFunc:
+				if s.may[arg.tid] && s.setBaseParts(uid, "factory-cb:", arg.targetSym, "fn:", arg.targetSym) {
 					changed = true
 				}
-			} else if s.setBase(uid, "dynamic-factory-cb:"+fc.FactoryEdge.Callee, "") {
-				changed = true
+			case funcArgForward:
+				if s.actualArg[uid]&(uint64(1)<<arg.callerParam) != 0 {
+					if s.forwardParamArg(uid, arg.callerParam, res.fid, j) {
+						changed = true
+					}
+				}
+			case funcArgSig:
+				if !arg.sigClosed || s.sigMay[arg.sigID] {
+					if arg.sigClosed {
+						if s.setBaseParts(uid, "funcsig:", arg.sigKey, "sig:", arg.sigKey) {
+							changed = true
+						}
+					} else if s.setBaseParts(uid, "dynamic-factory-cb:", fc.FactoryEdge.Callee, "", "") {
+						changed = true
+					}
+				}
 			}
 		}
-	} else if s.factoryOwner[c1ID] >= 0 && s.may[c1ID] {
-		if s.setBase(uid, "factory-closure:"+c1Sym, "fn:"+c1Sym) {
+	} else if cr.factoryOwner[res.c1ID] >= 0 && s.may[res.c1ID] {
+		if s.setBaseParts(uid, "factory-closure:", res.c1Sym, "fn:", res.c1Sym) {
 			changed = true
 		}
 	}
-	if mask := s.paramMask[c1ID]; mask != 0 {
-		if ch, _ := s.applyCalleeParamArgs(uid, c1ID, c1Sym, fc.CallArgs, mask); ch {
+	if mask := cr.paramMask[res.c1ID]; mask != 0 {
+		if ch, _ := s.applyCalleeParamArgs(uid, res.c1ID, res.c1Sym, fc.CallArgs, mask); ch {
 			changed = true
 		}
 	}
@@ -687,9 +589,9 @@ func (s *parametricEffectSolver) setBaseParts(uid int, lblPrefix, lblSym, nextPr
 	if s.trace != nil {
 		lbl := lblPrefix + lblSym
 		if nextPrefix == "" {
-			s.trace.recordFuncSeed(s.reachFuncs[uid].fs.Sym, lbl)
+			s.trace.recordFuncSeed(s.cr.reachFuncs[uid].fs.Sym, lbl)
 		} else {
-			s.trace.recordFuncEdge(s.reachFuncs[uid].fs.Sym, lbl, nextPrefix+nextSym)
+			s.trace.recordFuncEdge(s.cr.reachFuncs[uid].fs.Sym, lbl, nextPrefix+nextSym)
 		}
 	}
 	return true

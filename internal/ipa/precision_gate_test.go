@@ -85,7 +85,7 @@ func CallFormatPure(n int, s string) string {
 
 //go:noinline
 func CallFormatBlocking(ch chan string) string {
-	return FormatAll("tag", blockingItem{ch: ch})
+	return FormatAll("tag", blockingItem{ch: ch}) + "!"
 }
 
 //go:noinline
@@ -169,7 +169,7 @@ func UseSecondOrderPure(xs []int) int {
 
 //go:noinline
 func UseSecondOrderBlocking(xs []int, ch chan int) int {
-	return CollectSeqBlocking(MakeSliceSeq(xs), ch)
+	return CollectSeqBlocking(MakeSliceSeq(xs), ch) + 1
 }
 
 // 4. Parametric LoopsNoSuspendIfNoAtomicCall (ignoringEINTR-style wrapper):
@@ -224,7 +224,7 @@ func CallRetryAtomic(flag *atomic.Uint32) int {
 			return -1
 		}
 		return 1
-	})
+	}) + 1
 }
 `
 

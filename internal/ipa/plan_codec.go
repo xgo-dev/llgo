@@ -18,7 +18,7 @@ var (
 	errCorruptPlan  = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 31
+const planCodecVersion uint32 = 32
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a two-envelope binary format: a compact summary envelope (header flags,
@@ -124,7 +124,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		sf := p.ifaceSlots[k]
 		dw.WriteInternedString(k)
 		dw.WriteInternedString(sf.monoTarget)
-		dw.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic, sf.noRecover))
+		dw.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic, sf.noRecover, sf.noSafepoint))
 		if sf.hasBi {
 			dw.WriteInternedString(sf.biTargets[0])
 			dw.WriteInternedString(sf.biTargets[1])
@@ -392,13 +392,14 @@ func (p *ProgramFacts) decodeDetails() error {
 			k := r.ReadInternedString()
 			sf := IfaceSlotFacts{monoTarget: r.ReadInternedString()}
 			sfFlags := r.ReadUint8()
-			if r.Err() == nil && sfFlags & ^uint8(0x0f) != 0 {
+			if r.Err() == nil && sfFlags & ^uint8(0x1f) != 0 {
 				r.Failf("invalid IfaceSlotFacts flags 0x%x", sfFlags)
 			}
 			sf.hasBi = sfFlags&(1<<0) != 0
 			sf.noSuspend = sfFlags&(1<<1) != 0
 			sf.noPanic = sfFlags&(1<<2) != 0
 			sf.noRecover = sfFlags&(1<<3) != 0
+			sf.noSafepoint = sfFlags&(1<<4) != 0
 			if sf.hasBi {
 				sf.biTargets[0] = r.ReadInternedString()
 				sf.biTargets[1] = r.ReadInternedString()

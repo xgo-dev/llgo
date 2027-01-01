@@ -351,6 +351,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			writeFuncFacts(sf.biTargets[1], p.Func(sf.biTargets[1]))
 		}
 		writeBool(sf.noSuspend)
+		writeBool(sf.noSafepoint)
 		writeBool(sf.noPanic)
 		writeBool(sf.noRecover)
 		writeEscape(sf.escape)

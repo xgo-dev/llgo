@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 19
+const rawSummaryCodecVersion uint32 = 20
 
 func packReachUses(u ReachUses, extraBit bool) uint64 {
 	return bincodec.PackBits(
@@ -247,21 +247,6 @@ func (w *sumWriter) paramCallEdge(e *ParamCallEdge) {
 			w.WriteInternedString(ia.ConcreteRecv)
 			w.WriteInternedString(ia.IfaceSetHash)
 		}
-	}
-}
-
-func (w *sumWriter) paramCallEdges(edges []ParamCallEdge) {
-	w.WriteCount(len(edges))
-	for i := range edges {
-		w.paramCallEdge(&edges[i])
-	}
-}
-
-func (w *sumWriter) factoryCallSites(sites []FactoryCallSite) {
-	w.WriteCount(len(sites))
-	for i := range sites {
-		w.paramCallEdge(&sites[i].FactoryEdge)
-		w.paramCallEdge(&sites[i].CallArgs)
 	}
 }
 
@@ -523,39 +508,6 @@ func (r *sumReader) paramCallEdge() ParamCallEdge {
 		}
 	}
 	return e
-}
-
-func (r *sumReader) paramCallEdges() []ParamCallEdge {
-	n := r.ReadCountMin(3)
-	if r.Err() != nil || n == 0 {
-		return nil
-	}
-	out := make([]ParamCallEdge, n)
-	for i := range n {
-		out[i] = r.paramCallEdge()
-		if r.Err() != nil {
-			return nil
-		}
-	}
-	return out
-}
-
-func (r *sumReader) factoryCallSites() []FactoryCallSite {
-	n := r.ReadCountMin(6)
-	if r.Err() != nil || n == 0 {
-		return nil
-	}
-	out := make([]FactoryCallSite, n)
-	for i := range n {
-		out[i] = FactoryCallSite{
-			FactoryEdge: r.paramCallEdge(),
-			CallArgs:    r.paramCallEdge(),
-		}
-		if r.Err() != nil {
-			return nil
-		}
-	}
-	return out
 }
 
 func (r *sumReader) reachSummary() *ReachSummary {

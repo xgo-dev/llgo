@@ -52,35 +52,25 @@ bb0:
 
 define hidden i32 @"main.ShowcaseLinkMethodDynamicIface"({ ptr, ptr } %arg0, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
-  %v0 = alloca [24 x i8], align 8
-  %v1 = extractvalue { ptr, ptr } %arg0, 0
-  %v2 = extractvalue { ptr, ptr } %arg0, 1
-  %v3 = icmp eq ptr %v1, null
-  %v4 = call i1 @"llvm.expect.i1"(i1 %v3, i1 false)
-  br i1 %v4, label %bb1, label %bb2
+  %v0 = extractvalue { ptr, ptr } %arg0, 0
+  %v1 = extractvalue { ptr, ptr } %arg0, 1
+  %v2 = icmp eq ptr %v0, null
+  %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
+  br i1 %v3, label %bb1, label %bb2
 bb1:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
   unreachable
 bb2:
-  %v5 = getelementptr i8, ptr %v0, i64 16
-  store ptr null, ptr %v5, align 8
-  call void @"runtime.gcPush1"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  %v6 = getelementptr i8, ptr %v1, i64 32
-  %v7 = load ptr, ptr %v6, align 8
+  %v4 = getelementptr i8, ptr %v0, i64 32
+  %v5 = load ptr, ptr %v4, align 8
+  %v6 = call i32 (ptr, i32, ptr) %v5(ptr %v1, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v7 = extractvalue { ptr, ptr } %arg0, 0
   %v8 = extractvalue { ptr, ptr } %arg0, 1
-  %v9 = getelementptr i8, ptr %v0, i64 16
-  store ptr %v8, ptr %v9, align 8
-  %v10 = call i32 (ptr, i32, ptr) %v7(ptr %v2, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
-  %v11 = extractvalue { ptr, ptr } %arg0, 0
-  %v12 = extractvalue { ptr, ptr } %arg0, 1
-  %v13 = getelementptr i8, ptr %v11, i64 24
-  %v14 = load ptr, ptr %v13, align 8
-  %v15 = getelementptr i8, ptr %v0, i64 16
-  store ptr null, ptr %v15, align 8
-  %v16 = call i32 (ptr, i32, ptr) %v14(ptr %v12, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
-  %v17 = add i32 %v10, %v16
-  call void @"runtime.gcPop"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  ret i32 %v17
+  %v9 = getelementptr i8, ptr %v7, i64 24
+  %v10 = load ptr, ptr %v9, align 8
+  %v11 = call i32 (ptr, i32, ptr) %v10(ptr %v8, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v12 = add i32 %v6, %v11
+  ret i32 %v12
 }
 
 define hidden i32 @"main.ShowcaseLinkMethodReflect"(ptr %arg0, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) personality ptr @__llgo_eh_personality {

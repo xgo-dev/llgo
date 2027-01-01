@@ -209,35 +209,31 @@ bb12:
   %v66 = getelementptr inbounds i8, ptr %v52, i64 8
   %v67 = load { ptr, i64, i64 }, ptr %v66, align 8
   %v68 = extractvalue { ptr, i64, i64 } %v67, 1
-  %v69 = getelementptr i8, ptr %v5, i64 24
-  store ptr null, ptr %v69, align 8
-  %v70 = getelementptr i8, ptr %v5, i64 40
-  store ptr null, ptr %v70, align 8
-  %v71 = call i1 @"main.invokePayloadPred"(ptr captures(none) %arg2, { i64, i64 } %arg3, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v69 = call i1 @"main.invokePayloadPred"(ptr captures(none) %arg2, { i64, i64 } %arg3, ptr swiftself nonnull dereferenceable(64) %arg4)
   call void @"runtime.gcPop"(ptr %arg4, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  %v72 = insertvalue { i64, i1 } poison, i64 %v68, 0
-  %v73 = insertvalue { i64, i1 } %v72, i1 %v71, 1
-  ret { i64, i1 } %v73
+  %v70 = insertvalue { i64, i1 } poison, i64 %v68, 0
+  %v71 = insertvalue { i64, i1 } %v70, i1 %v69, 1
+  ret { i64, i1 } %v71
 bb13:
-  %v74 = getelementptr inbounds [16 x i8], ptr %v54, i64 %v56
-  %v75 = load { ptr, i64 }, ptr %v74, align 8
-  %v76 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.itab.io.Writer.<hash>.ptr.<hash>", 0
-  %v77 = insertvalue { ptr, ptr } %v76, ptr %v52, 1
-  %v78 = call { i64, { ptr, ptr } } @"io.WriteString"({ ptr, ptr } %v77, { ptr, i64 } %v75, ptr swiftself nonnull dereferenceable(64) %arg4)
-  %v79 = extractvalue { i64, { ptr, ptr } } %v78, 0
-  %v80 = extractvalue { i64, { ptr, ptr } } %v78, 1
+  %v72 = getelementptr inbounds [16 x i8], ptr %v54, i64 %v56
+  %v73 = load { ptr, i64 }, ptr %v72, align 8
+  %v74 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.itab.io.Writer.<hash>.ptr.<hash>", 0
+  %v75 = insertvalue { ptr, ptr } %v74, ptr %v52, 1
+  %v76 = call { i64, { ptr, ptr } } @"io.WriteString"({ ptr, ptr } %v75, { ptr, i64 } %v73, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v77 = extractvalue { i64, { ptr, ptr } } %v76, 0
+  %v78 = extractvalue { i64, { ptr, ptr } } %v76, 1
   %v57 = add i64 %v56, 1
   br label %bb14
 bb14:
-  %v81 = and i64 %v57, 1023
-  %v82 = icmp eq i64 %v81, 0
-  %v83 = call i1 @"llvm.expect.i1"(i1 %v82, i1 false)
-  br i1 %v83, label %bb15, label %bb17
+  %v79 = and i64 %v57, 1023
+  %v80 = icmp eq i64 %v79, 0
+  %v81 = call i1 @"llvm.expect.i1"(i1 %v80, i1 false)
+  br i1 %v81, label %bb15, label %bb17
 bb15:
-  %v84 = load atomic i32, ptr @"runtime.rtPreemptFlag" monotonic, align 4
-  %v85 = icmp ne i32 %v84, 0
-  %v86 = call i1 @"llvm.expect.i1"(i1 %v85, i1 false)
-  br i1 %v86, label %bb16, label %bb17
+  %v82 = load atomic i32, ptr @"runtime.rtPreemptFlag" monotonic, align 4
+  %v83 = icmp ne i32 %v82, 0
+  %v84 = call i1 @"llvm.expect.i1"(i1 %v83, i1 false)
+  br i1 %v84, label %bb16, label %bb17
 bb16:
   call preserve_mostcc void @"__llgo.pm.preemptPoll"(ptr swiftself nonnull dereferenceable(64) %arg4) cold nounwind
   br label %bb17
@@ -252,58 +248,58 @@ bb19:
   call void @"runtime.rtRangeFuncPanic"(i64 %v29, ptr swiftself nonnull dereferenceable(64) %arg4) cold
   unreachable
 bb20:
-  %v87 = getelementptr i8, ptr %v5, i64 32
-  store ptr null, ptr %v87, align 8
-  %v88 = getelementptr i8, ptr %v5, i64 40
-  store ptr null, ptr %v88, align 8
+  %v85 = getelementptr i8, ptr %v5, i64 32
+  store ptr null, ptr %v85, align 8
+  %v86 = getelementptr i8, ptr %v5, i64 40
+  store ptr null, ptr %v86, align 8
   call void @"runtime.mapiternext"(ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   br label %bb22
 bb21:
   store i8 1, ptr %v26, align 1
   br label %bb22
 bb22:
-  %v89 = load ptr, ptr %v3, align 8
-  %v90 = icmp ne ptr %v89, null
-  br i1 %v90, label %bb23, label %bb24
+  %v87 = load ptr, ptr %v3, align 8
+  %v88 = icmp ne ptr %v87, null
+  br i1 %v88, label %bb23, label %bb24
 bb23:
-  %v91 = load { ptr, i64 }, ptr %v89, align 8
-  %v92 = getelementptr i8, ptr %v3, i64 8
-  %v93 = load ptr, ptr %v92, align 8
-  %v94 = load i64, ptr %v93, align 8
+  %v89 = load { ptr, i64 }, ptr %v87, align 8
+  %v90 = getelementptr i8, ptr %v3, i64 8
+  %v91 = load ptr, ptr %v90, align 8
+  %v92 = load i64, ptr %v91, align 8
   br label %bb25
 bb24:
   br label %bb25
 bb25:
-  %v95 = phi { ptr, i64 } [ %v91, %bb23 ], [ zeroinitializer, %bb24 ]
-  %v96 = phi i64 [ %v94, %bb23 ], [ 0, %bb24 ]
-  br i1 %v90, label %bb5, label %bb4
+  %v93 = phi { ptr, i64 } [ %v89, %bb23 ], [ zeroinitializer, %bb24 ]
+  %v94 = phi i64 [ %v92, %bb23 ], [ 0, %bb24 ]
+  br i1 %v88, label %bb5, label %bb4
 bb26:
-  %v97 = extractvalue { ptr, i64 } %v95, 0
-  %v98 = getelementptr i8, ptr %v5, i64 32
+  %v95 = extractvalue { ptr, i64 } %v93, 0
+  %v96 = getelementptr i8, ptr %v5, i64 32
+  store ptr %v95, ptr %v96, align 8
+  %v97 = extractvalue { ptr, i64, i64 } %v32, 0
+  %v98 = getelementptr i8, ptr %v5, i64 40
   store ptr %v97, ptr %v98, align 8
-  %v99 = extractvalue { ptr, i64, i64 } %v32, 0
-  %v100 = getelementptr i8, ptr %v5, i64 40
-  store ptr %v99, ptr %v100, align 8
-  %v101 = getelementptr i8, ptr %v5, i64 48
-  store ptr null, ptr %v101, align 8
-  %v102 = call preserve_mostcc ptr @"__llgo.pm.growslice"(ptr %v33, i64 %v34, i64 %v35, i64 1, i64 16, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) cold
-  %v103 = load i64, ptr %v4, align 8
+  %v99 = getelementptr i8, ptr %v5, i64 48
+  store ptr null, ptr %v99, align 8
+  %v100 = call preserve_mostcc ptr @"__llgo.pm.growslice"(ptr %v33, i64 %v34, i64 %v35, i64 1, i64 16, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) cold
+  %v101 = load i64, ptr %v4, align 8
   br label %bb27
 bb27:
-  %v104 = phi ptr [ %v33, %bb6 ], [ %v102, %bb26 ]
-  %v105 = phi i64 [ %v35, %bb6 ], [ %v103, %bb26 ]
-  %v106 = getelementptr inbounds [16 x i8], ptr %v104, i64 %v34
-  %v107 = extractvalue { ptr, i64 } %v95, 0
-  call void @"__llgo.inline.gcWriteBarrier"(ptr %v106, ptr %v107, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  store { ptr, i64 } %v95, ptr %v106, align 8
-  %v108 = add i64 %v34, 1
-  %v109 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v104, 0
-  %v110 = insertvalue { ptr, i64, i64 } %v109, i64 %v108, 1
-  %v111 = insertvalue { ptr, i64, i64 } %v110, i64 %v105, 2
-  store { ptr, i64, i64 } %v111, ptr %v1, align 8
+  %v102 = phi ptr [ %v33, %bb6 ], [ %v100, %bb26 ]
+  %v103 = phi i64 [ %v35, %bb6 ], [ %v101, %bb26 ]
+  %v104 = getelementptr inbounds [16 x i8], ptr %v102, i64 %v34
+  %v105 = extractvalue { ptr, i64 } %v93, 0
+  call void @"__llgo.inline.gcWriteBarrier"(ptr %v104, ptr %v105, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  store { ptr, i64 } %v93, ptr %v104, align 8
+  %v106 = add i64 %v34, 1
+  %v107 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v102, 0
+  %v108 = insertvalue { ptr, i64, i64 } %v107, i64 %v106, 1
+  %v109 = insertvalue { ptr, i64, i64 } %v108, i64 %v103, 2
+  store { ptr, i64, i64 } %v109, ptr %v1, align 8
   store i64 0, ptr %v2, align 8
-  %v112 = xor i1 true, true
-  br i1 %v112, label %bb8, label %bb7
+  %v110 = xor i1 true, true
+  br i1 %v110, label %bb8, label %bb7
 }
 
 define hidden { ptr, i64 } @"main.SuspVariadicCaller"(ptr %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) personality ptr @__llgo_eh_personality {

@@ -20,7 +20,7 @@ func (fl *funcLowerer) isCalleeMaySafepoint(sym string) bool {
 			return false
 		}
 	}
-	return true
+	return !fl.enclosingFuncNoSafepoint()
 }
 
 func (fl *funcLowerer) collectCallKeepAlives(v goir.Value, lirArgs []ssa.ValueID) []ssa.ValueID {
@@ -152,40 +152,9 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 	if ls.needsCallSig() {
 		fl.lirFn.SetCallSig(callID, ls.sig)
 	}
-	if op == lir.OpCall {
-		if isNoUnwindRuntimeCall(sym) || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && !fl.pl.facts.Func(sym).MayPanic()) {
-			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-		}
-		if fl.isResumeFn {
-			if origSym, _, ok := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym()); ok && sym == origSym {
-				fl.lirFn.Value(callID).AddFlags(lir.FlagNoInline)
-			}
-		}
-	} else if op == lir.OpCallIndirect && fl.pl.facts != nil {
-		pkgPath := fl.pl.pkg.PkgPath()
-		switch v.Op() {
-		case goir.OpIfaceCall:
-			if !fl.pl.facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v)).MayPanic() {
-				fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-			}
-		case goir.OpCallIndirect:
-			if !v.HasFlag(goir.FlagDirectCall) && v.NumArgs() > 0 {
-				if pkgPath != "runtime" && !fl.pl.facts.FuncSigMayPanicForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type())) {
-					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-				}
-			} else if v.HasFlag(goir.FlagDirectCall) {
-				if fl.isResumeFn {
-					baseSym, _, _ := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym())
-					if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
-						fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-					}
-				} else if _, hasMeta := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym()); hasMeta {
-					if cf := fl.pl.facts.Func(fl.goFn.Sym()); cf.Reachable() && !cf.MayPanic() {
-						fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-					}
-				}
-			}
-		}
+	fl.applyCallNoUnwind(v, sym, op, callID)
+	if safepoint && fl.enclosingFuncNoSafepoint() {
+		safepoint = false
 	}
 	if safepoint {
 		fl.markSafepoint(callID, keepAlives)

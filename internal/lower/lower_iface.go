@@ -9,6 +9,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -590,7 +591,65 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 	if fl.pl.facts != nil && fl.pl.facts.UsesDynamicIfaceMethodForPkg(fl.pl.pkg.PkgPath()) {
 		fl.emitDynamicIfaceClosureCtx(itab, nMethods, methodIdx)
 	}
-	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, true)
+	sp := fl.pl.facts == nil || fl.pl.facts.IfaceSlotForPkg(fl.pl.pkg.PkgPath(), goir.IfaceCallSlotKey(v)).MaySafepoint()
+	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, sp)
+}
+
+func (fl *funcLowerer) enclosingFuncNoPanic() bool {
+	if fl.pl.facts == nil || fl.isResumeFn || isCoroDeferUnwindFunc(fl.pl.pkg, fl.goFn) {
+		return false
+	}
+	cf := fl.pl.facts.Func(fl.goFn.Sym())
+	return cf.Reachable() && !cf.MayPanic()
+}
+
+func (fl *funcLowerer) enclosingFuncNoSafepoint() bool {
+	if fl.pl.facts == nil || fl.isResumeFn || isCoroDeferUnwindFunc(fl.pl.pkg, fl.goFn) {
+		return false
+	}
+	cf := fl.pl.facts.Func(fl.goFn.Sym())
+	return cf.Reachable() && !cf.MaySafepoint()
+}
+
+func (fl *funcLowerer) applyCallNoUnwind(v goir.Value, sym string, op lir.Op, callID ssa.ValueID) {
+	if op == lir.OpCall {
+		if isNoUnwindRuntimeCall(sym) || (!rtcontract.IsDirectPanicSym(sym) && (fl.enclosingFuncNoPanic() || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && !fl.pl.facts.Func(sym).MayPanic()))) {
+			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+		}
+		if fl.isResumeFn {
+			if origSym, _, ok := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym()); ok && sym == origSym {
+				fl.lirFn.Value(callID).AddFlags(lir.FlagNoInline)
+			}
+		}
+		return
+	}
+	if op != lir.OpCallIndirect || fl.pl.facts == nil {
+		return
+	}
+	pkgPath := fl.pl.pkg.PkgPath()
+	switch v.Op() {
+	case goir.OpIfaceCall:
+		if fl.enclosingFuncNoPanic() || !fl.pl.facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v)).MayPanic() {
+			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+		}
+	case goir.OpCallIndirect:
+		if !v.HasFlag(goir.FlagDirectCall) && v.NumArgs() > 0 {
+			if fl.enclosingFuncNoPanic() || (pkgPath != "runtime" && !fl.pl.facts.FuncSigMayPanicForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type()))) {
+				fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+			}
+		} else if v.HasFlag(goir.FlagDirectCall) {
+			if fl.isResumeFn {
+				baseSym, _, _ := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym())
+				if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
+					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+				}
+			} else if _, hasMeta := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym()); hasMeta {
+				if cf := fl.pl.facts.Func(fl.goFn.Sym()); cf.Reachable() && !cf.MayPanic() {
+					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+				}
+			}
+		}
+	}
 }
 
 // emitDynamicIfaceClosureCtx propagates the closure context from a dynamic itab

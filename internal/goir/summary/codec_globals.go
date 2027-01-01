@@ -1,5 +1,53 @@
 package summary
 
+func (w *sumWriter) paramCallEdges(edges []ParamCallEdge) {
+	w.WriteCount(len(edges))
+	for i := range edges {
+		w.paramCallEdge(&edges[i])
+	}
+}
+
+func (w *sumWriter) factoryCallSites(sites []FactoryCallSite) {
+	w.WriteCount(len(sites))
+	for i := range sites {
+		w.paramCallEdge(&sites[i].FactoryEdge)
+		w.paramCallEdge(&sites[i].CallArgs)
+	}
+}
+
+func (r *sumReader) paramCallEdges() []ParamCallEdge {
+	n := r.ReadCountMin(3)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]ParamCallEdge, n)
+	for i := range n {
+		out[i] = r.paramCallEdge()
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
+func (r *sumReader) factoryCallSites() []FactoryCallSite {
+	n := r.ReadCountMin(6)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]FactoryCallSite, n)
+	for i := range n {
+		out[i] = FactoryCallSite{
+			FactoryEdge: r.paramCallEdge(),
+			CallArgs:    r.paramCallEdge(),
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
 func (w *sumWriter) ifaceImpls(impls []IfaceImpl) {
 	w.WriteCount(len(impls))
 	for i := range impls {

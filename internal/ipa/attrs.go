@@ -518,93 +518,141 @@ func formatAttrReason(tag, detail string) string {
 	return tag + " " + detail
 }
 
-// recordAttrProvenance computes shortest-path provenance for MayAlloc,
-// MaySafepoint, and MayPanic in a single pass over the shared safepoint graph.
-func (a *analyzeState) recordAttrProvenance(
-	reachFuncs []funcRecord,
-	funcID map[string]int,
-	calledSlots []string,
-	slotID map[string]int,
-	slotDelegIDs [][]int,
-	funcSigIdx closedFuncSigIndex,
-	sigIdxByKey map[string]int,
-) {
-	slotBase := len(reachFuncs)
-	sigBase := slotBase + len(calledSlots)
-	total := sigBase + len(funcSigIdx.sigs)
+var tracedSPBits = [4]uint8{spBitAlloc, spBitSafepoint, spBitPanic, spBitRecover}
 
-	type traceEdge struct {
-		parent int32
-		tag    string
-		detail string
-	}
-	rev := make([][]traceEdge, total)
-	traceBits := [4]uint8{spBitAlloc, spBitSafepoint, spBitPanic, spBitRecover}
-	var seedReason [4][]string
-	var queues [4][]int
+type attrCause struct {
+	reason   string
+	nextNode string
+}
+
+// attrTraceRecorder captures first-hit witness provenance for MayAlloc,
+// MaySafepoint, MayPanic, and MayRecover directly during solveSafepointAndPanic
+// so ExplainFuncAttrs and ExplainProgram share the exact unified solver.
+type attrTraceRecorder struct {
+	prov     [4]*attrProvenance
+	argCause [4][]map[uint8]attrCause
+}
+
+func newAttrTraceRecorder(numFuncs int) *attrTraceRecorder {
+	r := &attrTraceRecorder{}
 	for k := range 4 {
-		seedReason[k] = make([]string, total)
+		r.prov[k] = &attrProvenance{
+			reason: make(map[string]string),
+			next:   make(map[string]string),
+		}
+		r.argCause[k] = make([]map[uint8]attrCause, numFuncs)
 	}
+	return r
+}
 
-	a.walkSafepointGraph(
-		reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey,
-		func(nid int, bits uint8, tag, detail string) {
-			for k, mask := range traceBits {
-				if bits&mask != 0 && seedReason[k][nid] == "" {
-					seedReason[k][nid] = formatAttrReason(tag, detail)
-					queues[k] = append(queues[k], nid)
-				}
-			}
-		},
-		func(src, dst int, tag, detail string) {
-			rev[src] = append(rev[src], traceEdge{parent: int32(dst), tag: tag, detail: detail})
-		},
-	)
-
-	nodeName := func(nid int) string {
-		if nid < slotBase {
-			return "fn:" + reachFuncs[nid].fs.Sym
-		}
-		if nid < sigBase {
-			return "slot:" + calledSlots[nid-slotBase]
-		}
-		return "sig:" + funcSigIdx.sigs[nid-sigBase]
+func (r *attrTraceRecorder) recordNode(nodeKey string, bits uint8, reason, nextNode string) {
+	if r == nil || bits == 0 || nodeKey == "" {
+		return
 	}
-
-	buildProv := func(k int) *attrProvenance {
-		reasons := seedReason[k]
-		nextID := make([]int32, total)
-		for i := range nextID {
-			nextID[i] = -1
-		}
-		q := queues[k]
-		for head := 0; head < len(q); head++ {
-			cur := q[head]
-			for _, e := range rev[cur] {
-				p := int(e.parent)
-				if reasons[p] == "" {
-					reasons[p] = formatAttrReason(e.tag, e.detail)
-					nextID[p] = int32(cur)
-					q = append(q, p)
-				}
+	for k, mask := range tracedSPBits {
+		if bits&mask != 0 && r.prov[k].reason[nodeKey] == "" {
+			r.prov[k].reason[nodeKey] = reason
+			if nextNode != "" {
+				r.prov[k].next[nodeKey] = nextNode
 			}
 		}
-		prov := &attrProvenance{
-			reason: make(map[string]string, len(q)),
-			next:   make(map[string]string, len(q)),
-		}
-		for _, id := range q {
-			name := nodeName(id)
-			prov.reason[name] = reasons[id]
-			if nextID[id] >= 0 {
-				prov.next[name] = nodeName(int(nextID[id]))
-			}
-		}
-		return prov
 	}
+}
 
-	a.attrTrace.alloc = buildProv(0)
-	a.attrTrace.safepoint = buildProv(1)
-	a.attrTrace.panic = buildProv(2)
-	a.attrTrace.recover = buildProv(3)
+func (r *attrTraceRecorder) recordArg(uid int, pIdx uint8, bits uint8, reason, nextNode string) {
+	if r == nil || bits == 0 {
+		return
+	}
+	for k, mask := range tracedSPBits {
+		if bits&mask == 0 {
+			continue
+		}
+		m := r.argCause[k][uid]
+		if m == nil {
+			m = make(map[uint8]attrCause, 2)
+			r.argCause[k][uid] = m
+		}
+		if _, exists := m[pIdx]; !exists {
+			m[pIdx] = attrCause{reason: reason, nextNode: nextNode}
+		}
+	}
+}
+
+func (r *attrTraceRecorder) forwardArg(srcUID int, srcParam uint8, dstUID int, dstParam uint8, bits uint8) {
+	if r == nil || bits == 0 {
+		return
+	}
+	for k, mask := range tracedSPBits {
+		if bits&mask == 0 {
+			continue
+		}
+		c, ok := r.argCause[k][srcUID][srcParam]
+		if !ok {
+			continue
+		}
+		m := r.argCause[k][dstUID]
+		if m == nil {
+			m = make(map[uint8]attrCause, 2)
+			r.argCause[k][dstUID] = m
+		}
+		if _, exists := m[dstParam]; !exists {
+			m[dstParam] = c
+		}
+	}
+}
+
+func (r *attrTraceRecorder) recordParamEffect(cr *callResolution, uid int, pIdx uint8, bit uint8) {
+	if r == nil {
+		return
+	}
+	nodeKey := "fn:" + cr.reachFuncs[uid].fs.Sym
+	for k, mask := range tracedSPBits {
+		if bit&mask == 0 || r.prov[k].reason[nodeKey] != "" {
+			continue
+		}
+		if fwdCID, ok := cr.paramFwdCallee[uid][pIdx]; ok {
+			calleeSym := cr.reachFuncs[fwdCID].fs.Sym
+			r.prov[k].reason[nodeKey] = "calls " + calleeSym
+			r.prov[k].next[nodeKey] = "fn:" + calleeSym
+			continue
+		}
+		if c, ok := r.argCause[k][uid][pIdx]; ok {
+			r.prov[k].reason[nodeKey] = c.reason
+			if c.nextNode != "" {
+				r.prov[k].next[nodeKey] = c.nextNode
+			}
+			continue
+		}
+		r.prov[k].reason[nodeKey] = "calls callback parameter"
+	}
+}
+
+func (r *attrTraceRecorder) recordFactoryEffect(cr *callResolution, uid, ownerID int, pIdx uint8, bit uint8) {
+	if r == nil {
+		return
+	}
+	nodeKey := "fn:" + cr.reachFuncs[uid].fs.Sym
+	for k, mask := range tracedSPBits {
+		if bit&mask == 0 || r.prov[k].reason[nodeKey] != "" {
+			continue
+		}
+		if c, ok := r.argCause[k][ownerID][pIdx]; ok {
+			r.prov[k].reason[nodeKey] = c.reason
+			if c.nextNode != "" {
+				r.prov[k].next[nodeKey] = c.nextNode
+			}
+			continue
+		}
+		r.prov[k].reason[nodeKey] = "factory-param " + cr.reachFuncs[ownerID].fs.Sym
+	}
+}
+
+func (r *attrTraceRecorder) finish(dst *attrTraceSet) {
+	if r == nil || dst == nil {
+		return
+	}
+	dst.alloc = r.prov[0]
+	dst.safepoint = r.prov[1]
+	dst.panic = r.prov[2]
+	dst.recover = r.prov[3]
 }
