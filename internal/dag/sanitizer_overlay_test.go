@@ -179,10 +179,13 @@ func TestLinuxAMD64SanitizerOverlayParityAcrossPaths(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseCoroMode(%s): %v", tc.name, err)
 			}
-			unitOvCfg := buildOverlayConfig(
+			unitOvCfg, err := buildOverlayConfig(
 				linSpec, goTC, gcProfileOverlayTag(gcProf), coroMode.String(),
 				cfg.SanitizerEnabled(), true, cfg.BuildTags,
 			)
+			if err != nil {
+				t.Fatalf("buildOverlayConfig(%s): %v", tc.name, err)
+			}
 			unitPS, err := overlay.Resolve("runtime", unitOvCfg)
 			if err != nil {
 				t.Fatalf("overlay.Resolve(runtime, %s): %v", tc.name, err)

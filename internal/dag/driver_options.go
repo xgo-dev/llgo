@@ -21,6 +21,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/pgo"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -258,6 +259,13 @@ func validateBuildConfig(cfg build.Config) error {
 	if gv := strings.TrimSpace(cfg.GoVersion); gv != "" && !version.IsValid(gv) {
 		return fmt.Errorf("dag: invalid Go language version %q", cfg.GoVersion)
 	}
+	if cfg.Target != nil && !cfg.Target.IsEmpty() {
+		if _, err := resolveRuntimeCapability(cfg.Target, cfg.GCProfile, cfg.CoroMode); err != nil {
+			return err
+		}
+	} else if err := rtcontract.ValidateRuntimeModeSyntax(cfg.GCProfile, cfg.CoroMode); err != nil {
+		return fmt.Errorf("dag: %w", err)
+	}
 	return nil
 }
 
@@ -382,6 +390,10 @@ func (d *Driver) LoadPackageGraph(cfg build.Config, patterns ...string) (*packag
 	if err != nil {
 		return nil, err
 	}
+	rtCap, err := resolveRuntimeCapability(spec, cfg.GCProfile, cfg.CoroMode)
+	if err != nil {
+		return nil, err
+	}
 	goTC, err := d.resolveGoToolchain(cfg)
 	if err != nil {
 		return nil, err
@@ -390,7 +402,7 @@ func (d *Driver) LoadPackageGraph(cfg build.Config, patterns ...string) (*packag
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, _, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.SanitizerEnabled(), cfg.BuildTags, userOverlay)
+	effectiveOverlay, _, err := d.effectiveOverlayMapWithRuntime(spec, goTC, rtCap.GCName, rtCap.SchedName, cfg.SanitizerEnabled(), cfg.BuildTags, userOverlay)
 	if err != nil {
 		return nil, err
 	}

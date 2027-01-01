@@ -18,6 +18,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/opt"
 	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/pgo"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -302,7 +303,10 @@ func (b *bodyLookup) readFrom(p, sym string) (goir.Func, bool) {
 // Their implementation stays with the passes that consume or produce them.
 type CoroMode = coro.Mode
 
-const CoroStackless = coro.ModeStackless
+const (
+	CoroStackless = coro.ModeStackless
+	CoroNone      = coro.ModeNone
+)
 
 func BindPGO(spec *target.Spec, prof *pgo.Profile) func() {
 	return inline.BindPGO(spec, prof)
@@ -328,21 +332,12 @@ func GCRootRegisterSym(path string) string   { return lower.GCRootRegisterSym(pa
 func TypelinkRegisterSym(path string) string { return lower.TypelinkRegisterSym(path) }
 
 func ParseCoroMode(explicit string, spec *target.Spec) (coro.Mode, error) {
-	m := strings.ToLower(strings.TrimSpace(explicit))
-	if m == "" && spec != nil {
-		m = strings.ToLower(strings.TrimSpace(spec.Scheduler))
+	mode, err := rtcontract.ResolveSchedMode(spec, explicit)
+	if err != nil {
+		return coro.ModeStackless, err
 	}
-	if m == "" && spec != nil && spec.IsBareMetal() {
-		return coro.ModeNone, nil
-	}
-	switch m {
-	case "", "stackless", "cooperative", "tasks", "cores":
+	if mode.NeedsCoroSplit() {
 		return coro.ModeStackless, nil
-	case "none", "single":
-		return coro.ModeNone, nil
-	case "stackful", "pthread":
-		return coro.ModeStackless, fmt.Errorf("coroutine mode %q is not yet implemented by the runtime (supported: stackless, none)", m)
-	default:
-		return coro.ModeStackless, fmt.Errorf("unsupported coro mode %q", m)
 	}
+	return coro.ModeNone, nil
 }

@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -88,11 +89,18 @@ func (c Config) CacheKey() string {
 		wasm = c.Target.IsWasm()
 		emscripten = isEmscriptenWasmSpec(c.Target)
 		freestanding = isFreestandingConfig(c)
-		if gcProfile == "" {
-			gcProfile = strings.ToLower(strings.TrimSpace(c.Target.GC))
-		}
-		if scheduler == "" {
-			scheduler = strings.ToLower(strings.TrimSpace(c.Target.Scheduler))
+		if rtCap, err := rtcontract.ResolveRuntimeCapability(c.Target, c.GCProfile, c.Scheduler); err == nil {
+			gcProfile = rtCap.GCName
+			scheduler = rtCap.SchedName
+		} else {
+			if gcProfile == "" {
+				gcProfile = strings.ToLower(strings.TrimSpace(c.Target.GC))
+			}
+			if scheduler == "" {
+				scheduler = strings.ToLower(strings.TrimSpace(c.Target.Scheduler))
+			}
+			gcProfile = "invalid:" + gcProfile
+			scheduler = "invalid:" + scheduler
 		}
 	}
 	writeField(goos)
@@ -248,15 +256,11 @@ func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, 
 	if err != nil {
 		return nil, err
 	}
+	rtCap, err := rtcontract.ResolveRuntimeCapability(cfg.Target, cfg.GCProfile, cfg.Scheduler)
+	if err != nil {
+		return nil, fmt.Errorf("overlay: %w", err)
+	}
 	freestanding := isFreestandingConfig(cfg)
-	gcProfile := strings.ToLower(strings.TrimSpace(cfg.GCProfile))
-	if gcProfile == "" {
-		gcProfile = strings.ToLower(strings.TrimSpace(cfg.Target.GC))
-	}
-	scheduler := strings.ToLower(strings.TrimSpace(cfg.Scheduler))
-	if scheduler == "" {
-		scheduler = strings.ToLower(strings.TrimSpace(cfg.Target.Scheduler))
-	}
 
 	var embedDir string
 	switch pkgPath {
@@ -277,7 +281,7 @@ func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, 
 	})
 
 	buildTags := NormalizeBuildTags(cfg.BuildTags)
-	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, gcProfile, scheduler, cfg.Sanitizer, cfg.DisableMemProfile, buildTags)
+	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, rtCap, cfg.Sanitizer, cfg.DisableMemProfile, buildTags)
 
 	ps := &PackageSet{
 		ImportPath:        pkgPath,
@@ -285,8 +289,8 @@ func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, 
 		GoVersion:         goVer,
 		GoMinor:           goMinor,
 		Freestanding:      freestanding,
-		GCProfile:         gcProfile,
-		Scheduler:         scheduler,
+		GCProfile:         rtCap.GCName,
+		Scheduler:         rtCap.SchedName,
 		Sanitizer:         cfg.Sanitizer,
 		DisableMemProfile: cfg.DisableMemProfile,
 		BuildTags:         buildTags,
@@ -538,14 +542,12 @@ func isBareMetalStdioSpec(spec *target.Spec) bool {
 		slices.Contains(spec.BuildTags, "esp")
 }
 
-func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer, disableMemProfile bool, buildTags []string) func(string) bool {
+func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, rtCap rtcontract.RuntimeCapability, sanitizer, disableMemProfile bool, buildTags []string) func(string) bool {
 	isWasm := spec.IsWasm()
 	isEmscripten := isEmscriptenWasmSpec(spec)
 	isEmbedded := spec.IsBareMetal()
 	isBareMetalStdio := isBareMetalStdioSpec(spec)
 	isAVR := strings.EqualFold(spec.GOARCH, "avr") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Triple)), "avr")
-	isNoGC := isEmbedded && (gcProfile == "none" || gcProfile == "nogc" || gcProfile == "bump" || gcProfile == "leaking")
-	isSchedNone := isNoGC && (scheduler == "none" || scheduler == "single")
 	var userTags map[string]bool
 	if len(buildTags) > 0 {
 		userTags = make(map[string]bool, len(buildTags))
@@ -586,9 +588,13 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 		case "freestanding":
 			return freestanding
 		case "gc_nogc":
-			return isNoGC
+			return rtCap.OverlayNoGC
 		case "sched_none":
-			return isSchedNone
+			return rtCap.OverlaySchedNone
+		case "sched_coop":
+			return rtCap.SchedMode == rtcontract.SchedCooperative
+		case "sched_m":
+			return rtCap.SchedMode == rtcontract.SchedMultiM
 		case "llgo_sanitizer":
 			return sanitizer
 		case "llgo_mprof_pruned":

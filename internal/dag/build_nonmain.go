@@ -203,14 +203,8 @@ func (d *Driver) buildSingleNonMainRoot(
 	}
 	effDbg := effectiveBuildDebugInfo(prepared.spec, cfg, prepared.ldSpec, false)
 
-	gcProf, gcName, err := parseGCProfile(cfg.GCProfile, prepared.spec)
-	if err != nil {
-		return metrics, err
-	}
-	coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec)
-	if err != nil {
-		return metrics, err
-	}
+	gcProf, gcName := prepared.rtCap.GCProfile, prepared.rtCap.GCName
+	coroMode := coroModeFromCapability(prepared.rtCap)
 	ltoEnabled, err := parseLTOMode(cfg.LTO)
 	if err != nil {
 		return metrics, err

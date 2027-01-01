@@ -138,12 +138,13 @@ func TestLegacyBoardJSONMasksHostOSTags(t *testing.T) {
 
 func TestSchedMaxPSingleTargetBSSShrink(t *testing.T) {
 	cases := []struct {
-		name     string
-		spec     func(t *testing.T) *target.Spec
-		tags     []string
-		wantFile string
-		wantMaxP int64
-		maxAllPB int64
+		name      string
+		spec      func(t *testing.T) *target.Spec
+		gcProfile string
+		tags      []string
+		wantFile  string
+		wantMaxP  int64
+		maxAllPB  int64
 	}{
 		{
 			name: "cortex_m4_cooperative",
@@ -154,9 +155,10 @@ func TestSchedMaxPSingleTargetBSSShrink(t *testing.T) {
 				}
 				return s
 			},
-			wantFile: "sched_maxp_single.go",
-			wantMaxP: 1,
-			maxAllPB: 2700,
+			gcProfile: "compact",
+			wantFile:  "sched_maxp_single.go",
+			wantMaxP:  1,
+			maxAllPB:  2700,
 		},
 		{
 			name: "riscv32_cooperative",
@@ -171,37 +173,41 @@ func TestSchedMaxPSingleTargetBSSShrink(t *testing.T) {
 				clone.Finalize()
 				return &clone
 			},
-			wantFile: "sched_maxp_single.go",
-			wantMaxP: 1,
-			maxAllPB: 2700,
+			gcProfile: "compact",
+			wantFile:  "sched_maxp_single.go",
+			wantMaxP:  1,
+			maxAllPB:  2700,
 		},
 		{
 			name: "wasip1_wasm_single",
 			spec: func(t *testing.T) *target.Spec {
 				return resolveSpec(t, "wasip1", "wasm")
 			},
-			wantFile: "sched_maxp_single.go",
-			wantMaxP: 1,
-			maxAllPB: 2700,
+			gcProfile: "linear",
+			wantFile:  "sched_maxp_single.go",
+			wantMaxP:  1,
+			maxAllPB:  2700,
 		},
 		{
 			name: "wasip1_wasm_workers",
 			spec: func(t *testing.T) *target.Spec {
 				return resolveSpec(t, "wasip1", "wasm")
 			},
-			tags:     []string{"llgo.wasm.workers"},
-			wantFile: "sched_maxp_multi.go",
-			wantMaxP: 64,
-			maxAllPB: 64 * 2700,
+			gcProfile: "linear",
+			tags:      []string{"llgo.wasm.workers"},
+			wantFile:  "sched_maxp_multi.go",
+			wantMaxP:  64,
+			maxAllPB:  64 * 2700,
 		},
 		{
 			name: "darwin_arm64_multi",
 			spec: func(t *testing.T) *target.Spec {
 				return resolveSpec(t, "darwin", "arm64")
 			},
-			wantFile: "sched_maxp_multi.go",
-			wantMaxP: 64,
-			maxAllPB: 64 * 2700,
+			gcProfile: "precise",
+			wantFile:  "sched_maxp_multi.go",
+			wantMaxP:  64,
+			maxAllPB:  64 * 2700,
 		},
 	}
 
@@ -212,7 +218,7 @@ func TestSchedMaxPSingleTargetBSSShrink(t *testing.T) {
 				Target:       spec,
 				GoMinor:      27,
 				Freestanding: true,
-				GCProfile:    "compact",
+				GCProfile:    tc.gcProfile,
 				Scheduler:    "cooperative",
 				BuildTags:    tc.tags,
 			}

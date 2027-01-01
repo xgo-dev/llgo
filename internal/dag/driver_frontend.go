@@ -17,6 +17,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/specialize"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
@@ -83,6 +84,7 @@ func (e *l2Entry) asmSigsSnapshot() map[string]plan9asm.FuncSig {
 
 type preparedBuild struct {
 	spec               *target.Spec
+	rtCap              rtcontract.RuntimeCapability
 	goTC               *toolchain.GoToolchain
 	userOverlay        map[string][]byte
 	effectiveOverlay   map[string][]byte
@@ -146,6 +148,10 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
+	rtCap, err := resolveRuntimeCapability(spec, cfg.GCProfile, cfg.CoroMode)
+	if err != nil {
+		return nil, err
+	}
 	goTC, err := d.resolveGoToolchain(cfg)
 	if err != nil {
 		return nil, err
@@ -158,7 +164,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, ovIndex, err := d.effectiveOverlayWithIndex(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.SanitizerEnabled(), cfg.BuildTags, false, userOverlay)
+	effectiveOverlay, ovIndex, err := d.effectiveOverlayWithIndex(spec, goTC, rtCap.GCName, rtCap.SchedName, cfg.SanitizerEnabled(), cfg.BuildTags, false, userOverlay)
 	if err != nil {
 		return nil, err
 	}
@@ -293,6 +299,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 
 	prep := &preparedBuild{
 		spec:             spec,
+		rtCap:            rtCap,
 		goTC:             goTC,
 		userOverlay:      userOverlay,
 		effectiveOverlay: effectiveOverlay,
@@ -321,10 +328,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 			depDigests[p] = l2ByPkg[p].summaryDigest
 		}
 	}
-	coroMode, err := parseCoroMode(cfg.CoroMode, spec)
-	if err != nil {
-		return nil, err
-	}
+	coroMode := coroModeFromCapability(rtCap)
 	prep.disableDStack = disableDStackForBuild(spec, coroMode)
 	planOpts := ipa.PlanOptions{
 		EntryID:             entryPkgPath,
