@@ -100,6 +100,48 @@ func resolveCompactPoolEntry(poolAddr uint64, idx uint64, readAtVM func(uint64) 
 	return string(out), nil
 }
 
+// DecodeCompactPoolStrings decodes all string entries stored in a canonical
+// compactPool byte slice (e.g. the prefix of __llgo_pcln_data in a relocatable
+// object), optionally resolving root-prefixed entries against rootCString.
+func DecodeCompactPoolStrings(poolBytes, rootCString []byte) ([]string, error) {
+	if len(poolBytes) < 6 {
+		return nil, errors.New("objpcln: compact pool truncated")
+	}
+	count, n := binary.Uvarint(poolBytes[5:])
+	if n <= 0 {
+		return nil, errors.New("objpcln: invalid compact pool count")
+	}
+	const (
+		poolVA uint64 = 0x1000
+		rootVA uint64 = 0x2000
+	)
+	buf := append([]byte(nil), poolBytes...)
+	if len(rootCString) > 0 {
+		binary.LittleEndian.PutUint32(buf[0:4], uint32(int32(rootVA-poolVA)))
+	} else {
+		binary.LittleEndian.PutUint32(buf[0:4], 0)
+	}
+	readAt := func(va uint64) ([]byte, bool) {
+		switch va {
+		case poolVA:
+			return buf, true
+		case rootVA:
+			return rootCString, len(rootCString) > 0
+		default:
+			return nil, false
+		}
+	}
+	out := make([]string, count)
+	for i := range count {
+		s, err := resolveCompactPoolEntry(poolVA, i, readAt)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = s
+	}
+	return out, nil
+}
+
 // DecodeCompactPayload decodes a canonical compact PCLN payload at virtual
 // address payAddr using readAtVM to resolve the CGU/container compactPool.
 func DecodeCompactPayload(payAddr uint64, raw []byte, flags uint32, readAtVM func(uint64) ([]byte, bool)) (*DecodedPayload, error) {

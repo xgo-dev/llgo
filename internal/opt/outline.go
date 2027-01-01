@@ -224,10 +224,18 @@ func runOutlineWithConfig(work *goir.Package, facts *ipa.ProgramFacts, opts Opti
 	if work == nil || work.Policy().IsRuntimePkg() {
 		return nil
 	}
+	// Never outline unreachable functions: newly synthesized $outline#N helpers
+	// are absent from Stage 2 IPA and would otherwise be treated as live by
+	// LiveDefinedFuncsForPkg, resurrecting dead cross-package callees (e.g.
+	// time.parse$outline#0 pulling time.initLocal -> registry.OpenKey / syscall).
+	liveSet := facts.LiveDefinedFuncsForPkg(work, nil)
 	origCount := work.NumFuncs()
 	for fi := range origCount {
 		fn := work.FuncAt(fi)
 		if !fn.Valid() || !fn.IsDefined() {
+			continue
+		}
+		if liveSet != nil && !liveSet[fn.Sym()] {
 			continue
 		}
 		if opts.Target != nil && fn.NumValues() > outlineHugeOptNoneVals && inline.IsPGOHotFunc(opts.Target, fn.Sym()) {
