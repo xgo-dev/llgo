@@ -25,6 +25,7 @@ const darwinNonGlobalStripList = "" +
 	"_rtti.itab.*\n" +
 	"*$fval\n" +
 	"GCC_except_table*\n" +
+	"_OUTLINED_FUNCTION_*\n" +
 	"*.$static.*\n" +
 	"*.$str.*\n" +
 	"*.$strdata\n" +
@@ -36,6 +37,10 @@ const darwinNonGlobalStripList = "" +
 	"*.$zerobase\n" +
 	"*.$gcRoots\n" +
 	"*.$gcRootNode\n" +
+	"*.$gcMask.*\n" +
+	"*.$gcCoroBitmaps\n" +
+	"*.$*gcCoroNode\n" +
+	"*.$itabCache.*\n" +
 	"*.$typelinks\n" +
 	"*.$typelinkNode\n" +
 	"*..inittask\n"

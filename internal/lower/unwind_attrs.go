@@ -286,106 +286,6 @@ func symMayRecoverForPkg(pkg *goir.Package, facts *ipa.ProgramFacts, mayRecover 
 	return !isKnownNoRecoverCall(sym)
 }
 
-const (
-	ehWrapKindDeferUnwind = 1
-	ehWrapKindSingleBody  = 3
-	ehWrapKindTransparent = 4
-)
-
-func isReflectTransparentBridgeSym(pkgPath, sym string) bool {
-	switch pkgPath {
-	case "reflect":
-		return sym == "reflect.callReflect" || sym == "reflect.callMethod" ||
-			sym == "reflect.Value.call" || sym == "(reflect.Value).call"
-	case "runtime":
-		return sym == "runtime.reflectcall" || sym == "runtime.rtReflectCallDispatch"
-	}
-	return false
-}
-
-// ehWrapKind returns the runtime.ehEnterWrap kind for compiler-synthesized
-// transparent EH wrappers (carried via goir.PolicyWrapper -> lir.AttrWrapper),
-// genuine reflect/runtime dispatch bridges (initial and synthesized resumes),
-// and single-body $sb$resume trampolines so direct-defer recover() and active
-// physical Callers work identically without symbols or PCLN.
-func (fl *funcLowerer) ehWrapKind() int64 {
-	if fl.pl.opts.Target != nil && (fl.pl.opts.Target.IsWasm() || fl.pl.opts.Target.IsBareMetal()) {
-		return 0
-	}
-	pkgPath := fl.pl.pkg.PkgPath()
-	sym := fl.goFn.Sym()
-	ownerSym := sym
-	if fl.isResumeFn {
-		origSym, meta, hasMeta := resolveCoroOwnerMeta(fl.pl.pkg, sym)
-		if hasMeta {
-			ownerSym = origSym
-			if meta.IsSingleBody && pkgPath != "runtime" {
-				return ehWrapKindSingleBody
-			}
-		}
-	}
-	if isReflectTransparentBridgeSym(pkgPath, ownerSym) {
-		return ehWrapKindTransparent
-	}
-	if pkgPath == "runtime" {
-		return 0
-	}
-	if isCoroDeferUnwindFunc(fl.pl.pkg, fl.goFn) {
-		return ehWrapKindDeferUnwind
-	}
-	// Require positive compiler provenance (goir.PolicyWrapper or lir.AttrWrapper).
-	if !fl.goFn.IsWrapper() && !fl.lirFn.Spec.HasAttr(lir.AttrWrapper) {
-		return 0
-	}
-	if isRecoverOnlyDeferThunk(fl.goFn) {
-		return 0
-	}
-	if symMayRecoverForPkg(fl.pl.pkg, fl.pl.facts, fl.pl.mayRecover, sym) &&
-		wrapperMayDirectRecover(fl.pl.pkg, fl.pl.facts, fl.pl.mayRecover, fl.goFn) {
-		return ehWrapKindTransparent
-	}
-	return 0
-}
-
-func (fl *funcLowerer) emitEHWrapEnter(b0 ssa.BlockID) {
-	kind := fl.ehWrapKind()
-	if kind == 0 {
-		// Clear lir.AttrWrapper when a forwarding wrapper cannot reach depth-1
-		// recover() so PCLN FlagWrapper stays consistent with ehWrap.
-		if fl.lirFn.Spec.HasAttr(lir.AttrWrapper) &&
-			!fl.goFn.IsCoroResume() && !fl.goFn.IsCoroResumeUnwind() &&
-			!isRecoverOnlyDeferThunk(fl.goFn) &&
-			!isCoroOrDeferSkipWrapperSym(fl.goFn.Sym()) {
-			fl.lirFn.Spec.Attr &^= lir.AttrWrapper
-		}
-		return
-	}
-	// Prevent LLVM from inlining an ehEnterWrap-instrumented wrapper into a
-	// user caller (which would mark the caller's FP transparent) or tail-calling
-	// past ehLeaveWrap.
-	fl.lirFn.Spec.Attr |= lir.AttrNoInline | lir.AttrNoTailCalls
-	if fl.meta != nil {
-		fl.meta.hasEHWrap = true
-	}
-	kVal := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.i32T, kind, "")
-	tok := fl.lirFn.AddValue(b0, lir.OpCall, fl.tl.i32T, 0, "runtime.ehEnterWrap", kVal)
-	fl.lirFn.Value(tok).AddFlags(lir.FlagNoUnwind)
-	fl.ehWrapTok = tok
-}
-
-func (fl *funcLowerer) emitEHWrapLeaves() {
-	if fl.ehWrapTok == ssa.NoValue {
-		return
-	}
-	for bi := range fl.lirFn.NumBlocks() {
-		bid := ssa.BlockID(bi)
-		if fl.lirFn.Block(bid).Kind() == lir.BlockRet {
-			leave := fl.lirFn.AddValue(bid, lir.OpCall, fl.tl.voidT, 0, "runtime.ehLeaveWrap", fl.ehWrapTok)
-			fl.lirFn.Value(leave).AddFlags(lir.FlagNoUnwind)
-		}
-	}
-}
-
 func isRuntimeRecoverFrameSym(sym string) bool {
 	switch sym {
 	case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect",
@@ -665,7 +565,7 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 		strings.HasSuffix(sym, ".$deferChain") ||
 		(strings.HasSuffix(sym, ".$deferChain$resume") && goFn.IsCoroResume()))
 	isExprWrapper := goFn.IsWrapper() && strings.HasSuffix(sym, "$expr")
-	hasEHWrap := meta != nil && meta.hasEHWrap
+	hasEHWrap := meta != nil && (meta.hasEHWrap || meta.noInlineCalls)
 	if isUnwindHelper || isExprWrapper || hasEHWrap {
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))

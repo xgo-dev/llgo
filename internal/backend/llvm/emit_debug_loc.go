@@ -194,7 +194,9 @@ func valueNeedsLineTableDebugLoc(v *lir.Value, asyncUnwind bool) bool {
 // stack or synchronously trap, requiring !dbg / inlinedAt metadata in
 // lineTableOnly mode.
 func (e *emitter) valueNeedsLineTableInlChain(fs *funcState, v *lir.Value) bool {
-	return valueNeedsLineTableDebugLoc(v, e.opts.AsyncUnwind || fs.fn.Spec.HasAttr(lir.AttrUWTableAsync) || fs.fn.Spec.HasAttr(lir.AttrUWTableSync))
+	async := e.opts.AsyncUnwind || fs.fn.Spec.HasAttr(lir.AttrUWTableAsync) ||
+		(e.opts.DisableShrinkWrap && fs.fn.Spec.HasAttr(lir.AttrUWTableSync))
+	return valueNeedsLineTableDebugLoc(v, async)
 }
 
 func (e *emitter) debugLocForValue(fs *funcState, v *lir.Value) int {

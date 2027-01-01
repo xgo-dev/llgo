@@ -42,6 +42,7 @@ type Options struct {
 	// independently controls final object DWARF retention.
 	DebugInfo                       bool
 	LineTablesOnly                  bool // Emit source locs/inline sites without DWARF types or local vars
+	EmitPCLN                        bool // Native PCLN active: FlagSkip/FlagWrapper hide $sb$resume and $deferUnwind without ehEnterWrap
 	StringOverrides                 map[string]string
 	HideInternalSymbols             bool
 	InlineRuntimeHooks              bool // Attach alwaysinline GC/TLS hooks before Verify/ShardCGU

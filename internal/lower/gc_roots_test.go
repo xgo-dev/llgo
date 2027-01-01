@@ -465,7 +465,7 @@ func decodeGCRootsTable(t *testing.T, cgu *lir.CGU, pkgPath string, ws int64) (m
 		}
 	}
 	tbl := globalsBySym[pkgPath+".$gcRoots"]
-	if tbl == nil || !tbl.Const || tbl.Linkage != lir.LinkInternal || tbl.Vis != lir.VisHidden {
+	if tbl == nil || !tbl.Const || tbl.Linkage != lir.LinkPrivate || tbl.Vis != lir.VisHidden {
 		t.Fatalf("missing or invalid %s.$gcRoots global: %+v", pkgPath, tbl)
 	}
 	entrySz := 3 * ws
@@ -495,7 +495,7 @@ func decodeGCRootsTable(t *testing.T, cgu *lir.CGU, pkgPath string, ws int64) (m
 		if mRel, hasMask := relByOff[off+2*ws]; hasMask {
 			mg := globalsBySym[mRel.Sym]
 			wantBytes := ((sz / uint64(ws)) + 7) / 8
-			if mg == nil || !mg.Const || !mg.UnnamedAddr || mg.Linkage != lir.LinkInternal ||
+			if mg == nil || !mg.Const || !mg.UnnamedAddr || mg.Linkage != lir.LinkPrivate ||
 				mg.Vis != lir.VisHidden || mg.Align != 1 || uint64(len(mg.Data)) != wantBytes {
 				t.Fatalf("invalid mask global %q for %q: %+v (want %d bytes)", mRel.Sym, addrRel.Sym, mg, wantBytes)
 			}

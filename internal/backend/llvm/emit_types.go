@@ -256,11 +256,18 @@ func isDarwinArm64Target(spec *target.Spec, rt resolvedTarget) bool {
 		strings.HasPrefix(strings.ToLower(rt.triple), "aarch64")
 }
 
-func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind bool) bool {
+func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind, disableShrinkWrap bool) bool {
 	if fn == nil {
 		return false
 	}
-	async := asyncUnwind || fn.Spec.HasAttr(lir.AttrUWTableAsync) || fn.Spec.HasAttr(lir.AttrUWTableSync)
+	// Single-body $sb$resume trampolines carry FlagSkip in __llgo_pcln (never
+	// surfaced in runtime.Caller/Callers, pprof, MemProfile, or panic traces)
+	// and each calls a unique owner symbol, so MachineOutliner safely outlines
+	// their repeated prologues, epilogues, and ehPending checks.
+	if strings.HasSuffix(fn.Spec.Sym, "$sb$resume") {
+		return false
+	}
+	async := asyncUnwind || fn.Spec.HasAttr(lir.AttrUWTableAsync) || (disableShrinkWrap && fn.Spec.HasAttr(lir.AttrUWTableSync))
 	hasRet := false
 	var valBuf lir.Value
 	for bi := range fn.NumBlocks() {
@@ -278,7 +285,7 @@ func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind bool) bool {
 	return !hasRet
 }
 
-func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Func) (int, error) {
+func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Func, hasFuncDbg bool) (int, error) {
 	var attrs []string
 	optNone := spec.HasAttr(lir.AttrOptNone)
 	if optNone || spec.HasAttr(lir.AttrNoInline) {
@@ -363,15 +370,15 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 	if spec.HasAttr(lir.AttrNoTailCalls) {
 		attrs = append(attrs, `"disable-tail-calls"="true"`)
 	}
-	if isDef && e.dbg != nil {
+	if isDef && hasFuncDbg {
 		// Prevent LLVM's MachineOutliner from breaking -O0/-O1/-O2/-O3 debug or
-		// inlined frames; under -Os/-Oz allow MachineOutliner only on pure leaf
-		// functions without stack-visible calls or synchronous traps whose
-		// call-site line or DW_TAG_inlined_subroutine ranges must stay exact.
+		// inlined frames; under -Os/-Oz allow MachineOutliner on functions
+		// without a DWARF subprogram (e.g. synthesized RTTI eq/hash/thunk glue)
+		// and on pure leaf functions without stack-visible calls or traps.
 		// Upstream LLVM 23 promoted nooutline to an unquoted enum attribute;
 		// LLVM <= 22 and Apple Clang require the quoted string attribute.
 		needNoOutline := (e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz) ||
-			funcNeedsLineTableNoOutline(fn, e.opts.AsyncUnwind)
+			funcNeedsLineTableNoOutline(fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
 		if needNoOutline {
 			if e.compat.enumNoOutline {
 				attrs = append(attrs, "nooutline")

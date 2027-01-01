@@ -58,6 +58,7 @@ type LowerOptions struct {
 	Sanitizer                       bool
 	DebugInfo                       bool
 	LineTablesOnly                  bool
+	EmitPCLN                        bool
 	StringOverrides                 map[string]string
 	HideInternalSymbols             bool
 	InlineRuntimeHooks              bool
@@ -331,7 +332,7 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 	ssaCache.Reset()
 	unit, err := lower.Run(work, r.Facts, lower.Options{
 		Target: o.Target, GoVersion: o.GoVersion, GCCaps: o.GCCaps, Cache: ssaCache, DebugInfo: o.DebugInfo,
-		LineTablesOnly: o.LineTablesOnly, StringOverrides: o.StringOverrides,
+		LineTablesOnly: o.LineTablesOnly, EmitPCLN: o.EmitPCLN, StringOverrides: o.StringOverrides,
 		HideInternalSymbols: o.HideInternalSymbols, InlineRuntimeHooks: o.InlineRuntimeHooks,
 		DisableInline: o.DisableInline, DisableOpt: o.DisableOpt,
 		OptimizeSize: o.OptimizeSize, MinSize: o.MinSize, Sanitizer: o.Sanitizer,

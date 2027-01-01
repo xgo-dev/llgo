@@ -119,8 +119,8 @@ func main() {
 			continue
 		}
 		descNodes++
-		if !strings.HasPrefix(g.Sym, "main.$") || g.Linkage != lir.LinkInternal {
-			t.Fatalf("%s must be package-qualified LinkInternal (got linkage=%v)", g.Sym, g.Linkage)
+		if !strings.HasPrefix(g.Sym, "main.$") || g.Linkage != lir.LinkPrivate {
+			t.Fatalf("%s must be package-qualified LinkPrivate (got linkage=%v)", g.Sym, g.Linkage)
 		}
 		sawResume, sawBitmap := false, false
 		for _, rel := range g.Relocs {
@@ -152,7 +152,7 @@ func main() {
 	if descCalls == 0 {
 		t.Fatal("expected coroutine allocation calls referencing coroAllocFrameDesc / ensureFrame")
 	}
-	// Sharding MUST keep every $resume AND every $gcCoroNode LinkInternal (zero cross-shard promotion).
+	// Sharding MUST keep every $resume LinkInternal and every $gcCoroNode LinkPrivate (zero cross-shard promotion).
 	shards, err := lir.ShardCGU(cgu, lir.ShardOptions{MinFuncsToShard: 1, FixedBuckets: 2, TargetShardWeight: 1})
 	if err != nil {
 		t.Fatalf("ShardCGU: %v", err)
@@ -165,8 +165,8 @@ func main() {
 		}
 		for i := range sc.Globals {
 			g := &sc.Globals[i]
-			if strings.HasSuffix(g.Sym, "$gcCoroNode") && g.Linkage != lir.LinkInternal {
-				t.Fatalf("sharded %s promoted to %v, want LinkInternal", g.Sym, g.Linkage)
+			if strings.HasSuffix(g.Sym, "$gcCoroNode") && g.Linkage != lir.LinkPrivate {
+				t.Fatalf("sharded %s promoted to %v, want LinkPrivate", g.Sym, g.Linkage)
 			}
 		}
 	}

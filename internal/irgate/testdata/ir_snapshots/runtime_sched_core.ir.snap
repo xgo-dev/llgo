@@ -580,11 +580,7 @@ bb42:
   br i1 %v93, label %bb53, label %bb55
 bb43:
   notail call void @"runtime.rtSysmonWake"(ptr swiftself nonnull dereferenceable(64) %arg2)
-  %v94 = getelementptr i8, ptr %arg2, i64 60
-  %v95 = load i32, ptr %v94, align 4
-  %v96 = icmp ne i32 %v95, 0
-  %v97 = call i1 @"llvm.expect.i1"(i1 %v96, i1 false)
-  br i1 %v97, label %bb53, label %bb56
+  br label %bb44
 bb44:
   ret void
 bb45:
@@ -595,16 +591,12 @@ bb46:
 bb47:
   br label %bb48
 bb48:
-  %v98 = load i32, ptr @"runtime.rtMultiM", align 4
-  %v99 = icmp ne i32 %v98, 0
-  br i1 %v99, label %bb49, label %bb50
+  %v94 = load i32, ptr @"runtime.rtMultiM", align 4
+  %v95 = icmp ne i32 %v94, 0
+  br i1 %v95, label %bb49, label %bb50
 bb49:
   notail call void @"runtime.rtWakeDirectParkedG"(ptr captures(none) %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
-  %v100 = getelementptr i8, ptr %arg2, i64 60
-  %v101 = load i32, ptr %v100, align 4
-  %v102 = icmp ne i32 %v101, 0
-  %v103 = call i1 @"llvm.expect.i1"(i1 %v102, i1 false)
-  br i1 %v103, label %bb53, label %bb57
+  br label %bb50
 bb50:
   ret void
 bb51:
@@ -617,13 +609,9 @@ bb54:
   notail call void @"runtime.rtWakeP"(ptr swiftself nonnull dereferenceable(64) %arg2)
   ret void
 bb55:
-  %v104 = load atomic i32, ptr @"runtime.rtSysmonParked" monotonic, align 4
-  %v105 = icmp ne i32 %v104, 0
-  br i1 %v105, label %bb43, label %bb44
-bb56:
-  br label %bb44
-bb57:
-  br label %bb50
+  %v96 = load atomic i32, ptr @"runtime.rtSysmonParked" monotonic, align 4
+  %v97 = icmp ne i32 %v96, 0
+  br i1 %v97, label %bb43, label %bb44
 }
 
 define hidden void @"runtime.rtStepGResume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr %arg3, i64 %arg4, i32 %arg5, ptr swiftself nonnull dereferenceable(64) %arg6) personality ptr @__llgo_eh_personality {
@@ -2484,29 +2472,25 @@ bb36:
   br i1 %v55, label %bb37, label %bb38
 bb37:
   notail call void @"runtime.rtEnsurePForGo"(ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg0)
-  %v56 = getelementptr i8, ptr %arg0, i64 60
-  %v57 = load i32, ptr %v56, align 4
-  %v58 = icmp ne i32 %v57, 0
-  %v59 = call i1 @"llvm.expect.i1"(i1 %v58, i1 false)
-  br i1 %v59, label %bb45, label %bb46
+  br label %bb38
 bb38:
   ret void
 bb39:
-  %v60 = atomicrmw add ptr @"runtime.gcSTWWaiters", i32 1 seq_cst, align 4
-  %v61 = add i32 %v60, 1
-  %v62 = load atomic i32, ptr @"runtime.gcSTWRequested" seq_cst, align 4
-  %v63 = icmp ne i32 %v62, 0
-  br i1 %v63, label %bb40, label %bb41
+  %v56 = atomicrmw add ptr @"runtime.gcSTWWaiters", i32 1 seq_cst, align 4
+  %v57 = add i32 %v56, 1
+  %v58 = load atomic i32, ptr @"runtime.gcSTWRequested" seq_cst, align 4
+  %v59 = icmp ne i32 %v58, 0
+  br i1 %v59, label %bb40, label %bb41
 bb40:
   notail call void @"runtime.osFutexWait"(ptr captures(none) @"runtime.gcSTWSeq", i32 %v38, i64 1000000, ptr swiftself nonnull dereferenceable(64) %arg0)
-  %v64 = getelementptr i8, ptr %arg0, i64 60
-  %v65 = load i32, ptr %v64, align 4
-  %v66 = icmp ne i32 %v65, 0
-  %v67 = call i1 @"llvm.expect.i1"(i1 %v66, i1 false)
-  br i1 %v67, label %bb45, label %bb47
+  %v60 = getelementptr i8, ptr %arg0, i64 60
+  %v61 = load i32, ptr %v60, align 4
+  %v62 = icmp ne i32 %v61, 0
+  %v63 = call i1 @"llvm.expect.i1"(i1 %v62, i1 false)
+  br i1 %v63, label %bb45, label %bb46
 bb41:
-  %v68 = atomicrmw add ptr @"runtime.gcSTWWaiters", i32 -1 seq_cst, align 4
-  %v69 = add i32 %v68, -1
+  %v64 = atomicrmw add ptr @"runtime.gcSTWWaiters", i32 -1 seq_cst, align 4
+  %v65 = add i32 %v64, -1
   %v39 = load atomic i32, ptr @"runtime.gcSTWSeq" seq_cst, align 4
   br label %bb25
 bb42:
@@ -2515,14 +2499,12 @@ bb43:
   ret void
 bb44:
   %v40 = load atomic i32, ptr @"runtime.gcSTWSeq" seq_cst, align 4
-  %v70 = getelementptr inbounds i8, ptr %v1, i64 0
-  store atomic i32 4, ptr %v70 seq_cst, align 4
+  %v66 = getelementptr inbounds i8, ptr %v1, i64 0
+  store atomic i32 4, ptr %v66 seq_cst, align 4
   br label %bb25
 bb45:
   ret void
 bb46:
-  br label %bb38
-bb47:
   br label %bb41
 }
 

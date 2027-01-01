@@ -264,7 +264,10 @@ func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Op
 			}
 		}
 	}
-	emitEHWrap := pkgPath != "runtime" && (opts.Target == nil || (!opts.Target.IsWasm() && !opts.Target.IsBareMetal()))
+	// Return-Flag EH tracks direct-defer recover() depth via O(1) m.ehCallDepth
+	// and honors lir.AttrWrapper directly, so rtti.thunk.*/rtti.promoted.* never
+	// need runtime.ehEnterWrap(4)/ehLeaveWrap instrumentation.
+	emitEHWrap := false
 	return reflectdata.Options{
 		PruneMethodTables:            pruneMT,
 		KeepMethodMetadata:           keepMethodMeta,

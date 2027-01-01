@@ -1,7 +1,7 @@
 ; LLGo Canonical Normalized LLVM IR Snapshot (target: linux/amd64, -O2)
 ; Regenerate intentionally with: go test ./internal/irgate -run TestIRShowcaseFullSnapshot -update-ir-snapshots
 
-define hidden i64 @"main.ShowcaseRangeIter"({ ptr, i64 } %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) personality ptr @__llgo_eh_personality {
+define hidden i64 @"main.ShowcaseRangeIter"({ ptr, i64 } %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
 bb0:
   %v0 = alloca [8 x i8], align 8
   %v1 = alloca [8 x i8], align 8
@@ -204,29 +204,29 @@ bb32:
   %v83 = load i32, ptr %v82, align 4
   %v84 = icmp ne i32 %v83, 0
   %v85 = call i1 @"llvm.expect.i1"(i1 %v84, i1 false)
-  br i1 %v85, label %bb46, label %bb33
+  br i1 %v85, label %bb34, label %bb33
 bb33:
   %v86 = load i64, ptr %v1, align 8
   %v87 = icmp eq i64 %v86, 2
   %v88 = call i1 @"llvm.expect.i1"(i1 %v87, i1 false)
   br i1 %v88, label %bb28, label %bb17
 bb34:
-  %v89 = phi ptr [ %v90, %bb47 ], [ %v91, %bb48 ]
+  %v89 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store ptr %v8, ptr %arg1, align 8
   call void @__llgo_eh_enter_lpad(ptr %v6, ptr %v89, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb35
 bb35:
-  %v92 = phi ptr [ %v89, %bb34 ], [ %v93, %bb37 ]
-  %v94 = load volatile i64, ptr %v5, align 8
-  %v95 = and i64 %v94, 1
-  %v96 = icmp ne i64 %v95, 0
-  br i1 %v96, label %bb41, label %bb42
+  %v90 = phi ptr [ %v89, %bb34 ], [ %v91, %bb37 ]
+  %v92 = load volatile i64, ptr %v5, align 8
+  %v93 = and i64 %v92, 1
+  %v94 = icmp ne i64 %v93, 0
+  br i1 %v94, label %bb41, label %bb42
 bb36:
   unreachable
 bb37:
-  %v93 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v91 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store ptr %v8, ptr %arg1, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v6, ptr %v93, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  call void @__llgo_eh_enter_lpad(ptr %v6, ptr %v91, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   br label %bb35
 bb38:
   unreachable
@@ -235,54 +235,41 @@ bb39:
 bb40:
   unreachable
 bb41:
-  %v97 = and i64 %v94, -2
-  store volatile i64 %v97, ptr %v5, align 8
-  %v98 = load volatile ptr, ptr %v7, align 8
-  %v99 = getelementptr i8, ptr %arg1, i64 32
-  store ptr %v98, ptr %v99, align 8
-  %v100 = getelementptr i8, ptr %v8, i64 16
-  store ptr null, ptr %v100, align 8
-  %v101 = getelementptr i8, ptr %v2, i64 8
-  %v102 = getelementptr i8, ptr %v8, i64 24
-  store ptr %v101, ptr %v102, align 8
-  %v103 = getelementptr i8, ptr %v8, i64 40
-  store ptr %v7, ptr %v103, align 8
+  %v95 = and i64 %v92, -2
+  store volatile i64 %v95, ptr %v5, align 8
+  %v96 = load volatile ptr, ptr %v7, align 8
+  %v97 = getelementptr i8, ptr %arg1, i64 32
+  store ptr %v96, ptr %v97, align 8
+  %v98 = getelementptr i8, ptr %v8, i64 16
+  store ptr null, ptr %v98, align 8
+  %v99 = getelementptr i8, ptr %v2, i64 8
+  %v100 = getelementptr i8, ptr %v8, i64 24
+  store ptr %v99, ptr %v100, align 8
+  %v101 = getelementptr i8, ptr %v8, i64 40
+  store ptr %v7, ptr %v101, align 8
   notail call void @"main.ShowcaseRangeIter$func1$func1"(ptr swiftself nonnull dereferenceable(64) %arg1) noinline
-  %v104 = getelementptr i8, ptr %arg1, i64 60
-  %v105 = load i32, ptr %v104, align 4
-  %v106 = icmp ne i32 %v105, 0
-  %v107 = call i1 @"llvm.expect.i1"(i1 %v106, i1 false)
-  br i1 %v107, label %bb43, label %bb42
+  %v102 = getelementptr i8, ptr %arg1, i64 60
+  %v103 = load i32, ptr %v102, align 4
+  %v104 = icmp ne i32 %v103, 0
+  %v105 = call i1 @"llvm.expect.i1"(i1 %v104, i1 false)
+  br i1 %v105, label %bb43, label %bb42
 bb42:
-  %v108 = phi ptr [ %v92, %bb35 ], [ %v92, %bb41 ], [ %v109, %bb43 ]
-  %v110 = call i1 @__llgo_eh_end_catch(ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br i1 %v110, label %bb44, label %bb45
+  %v106 = phi ptr [ %v90, %bb35 ], [ %v90, %bb41 ], [ %v107, %bb43 ]
+  %v108 = call i1 @__llgo_eh_end_catch(ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br i1 %v108, label %bb44, label %bb45
 bb43:
-  %v109 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v107 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store ptr %v8, ptr %arg1, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v6, ptr %v109, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call void @__llgo_eh_enter_lpad(ptr %v6, ptr %v107, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb42
 bb44:
-  %v111 = load volatile i64, ptr %v0, align 8
+  %v109 = load volatile i64, ptr %v0, align 8
   call void @"runtime.gcPop"(ptr %arg1, ptr %v8, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  ret i64 %v111
+  ret i64 %v109
 bb45:
   call void @"runtime.gcPop"(ptr %arg1, ptr %v8, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v108, ptr swiftself nonnull dereferenceable(64) %arg1)
+  call void @"runtime.ehSetUnwind"(ptr %v106, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   ret i64 0
-bb46:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg1) cold noinline
-          to label %bb48 unwind label %bb47
-bb47:
-  %v112 = landingpad { ptr, i32 }
-          cleanup
-          catch ptr null
-  %v113 = extractvalue { ptr, i32 } %v112, 0
-  %v90 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v113, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br label %bb34
-bb48:
-  %v91 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br label %bb34
 }
 
 define hidden i64 @"main.ShowcaseDeferRecover"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {

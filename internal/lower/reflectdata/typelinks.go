@@ -488,7 +488,7 @@ func (e *emitter) emitTypelinks() {
 		e.addGlobalIfNew(lir.Global{
 			Sym:     tableSym,
 			TypeID:  tableT,
-			Linkage: lir.LinkInternal,
+			Linkage: lir.LinkPrivate,
 			Vis:     lir.VisHidden,
 			Const:   true,
 			Align:   4,
@@ -510,7 +510,7 @@ func (e *emitter) emitTypelinks() {
 		e.addGlobalIfNew(lir.Global{
 			Sym:     tableSym,
 			TypeID:  tableT,
-			Linkage: lir.LinkInternal,
+			Linkage: lir.LinkPrivate,
 			Vis:     lir.VisHidden,
 			Const:   true,
 			Align:   int32(wordAlign),
@@ -528,7 +528,7 @@ func (e *emitter) emitTypelinks() {
 	e.addGlobalIfNew(lir.Global{
 		Sym:     nodeSym,
 		TypeID:  nodeT,
-		Linkage: lir.LinkInternal,
+		Linkage: lir.LinkPrivate,
 		Vis:     lir.VisHidden,
 		Const:   false,
 		Align:   int32(wordAlign),

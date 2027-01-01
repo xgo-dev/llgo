@@ -2505,17 +2505,11 @@ bb5:
   %v64 = getelementptr i8, ptr %v0, i64 24
   store ptr null, ptr %v64, align 8
   %v65 = notail call ptr @"runtime.concatstrings"(ptr %v58, i64 %v59, ptr %v60, i64 %v61, ptr swiftself nonnull dereferenceable(64) %arg2)
-  %v66 = getelementptr i8, ptr %arg2, i64 60
-  %v67 = load i32, ptr %v66, align 4
-  %v68 = icmp ne i32 %v67, 0
-  %v69 = call i1 @"llvm.expect.i1"(i1 %v68, i1 false)
-  br i1 %v69, label %bb2, label %bb6
-bb6:
-  %v70 = add i64 %v59, %v61
-  %v71 = insertvalue { ptr, i64 } zeroinitializer, ptr %v65, 0
-  %v72 = insertvalue { ptr, i64 } %v71, i64 %v70, 1
+  %v66 = add i64 %v59, %v61
+  %v67 = insertvalue { ptr, i64 } zeroinitializer, ptr %v65, 0
+  %v68 = insertvalue { ptr, i64 } %v67, i64 %v66, 1
   call void @"runtime.gcPop"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  ret { ptr, i64 } %v72
+  ret { ptr, i64 } %v68
 }
 
 ; --- Package Specialization: fmt + encoding/binary + encoding/json (zero reflect) ---

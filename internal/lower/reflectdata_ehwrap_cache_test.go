@@ -57,7 +57,7 @@ func TestReflectdataExternalMayRecoverCacheSoundness(t *testing.T) {
 	}
 
 	pkg := buildPkg()
-	hasEHWrap := func(localRecover bool) bool {
+	hasEHWrap := func(localRecover bool) (bool, lir.FuncAttr) {
 		extSum := &goir.RawSummary{
 			PkgPath: "example.com/ext",
 			Funcs: []goir.FuncSummary{{
@@ -82,16 +82,19 @@ func TestReflectdataExternalMayRecoverCacheSoundness(t *testing.T) {
 			for vi := range b.NumValues() {
 				v := thunk.Value(b.ValueID(vi))
 				if v.Op == lir.OpCall && v.AuxSym == "runtime.ehEnterWrap" {
-					return true
+					return true, thunk.Spec.Attr
 				}
 			}
 		}
-		return false
+		return false, thunk.Spec.Attr
 	}
 
-	wrapFalse := hasEHWrap(false)
-	wrapTrue := hasEHWrap(true)
-	if !wrapFalse || !wrapTrue {
-		t.Fatalf("external boxed rtti.thunk must conservatively emit ehEnterWrap regardless of external MayRecover (false=%v, true=%v)", wrapFalse, wrapTrue)
+	wrapFalse, attrFalse := hasEHWrap(false)
+	wrapTrue, attrTrue := hasEHWrap(true)
+	if wrapFalse || wrapTrue {
+		t.Fatalf("rtti.thunk must omit obsolete ehEnterWrap(4) under Return-Flag EH (false=%v, true=%v)", wrapFalse, wrapTrue)
+	}
+	if attrFalse != attrTrue || attrFalse&lir.AttrWrapper == 0 {
+		t.Fatalf("external boxed rtti.thunk attrs must be identical and retain AttrWrapper regardless of external MayRecover (false=%#x, true=%#x)", attrFalse, attrTrue)
 	}
 }

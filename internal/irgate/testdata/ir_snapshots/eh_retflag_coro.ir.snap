@@ -36,16 +36,8 @@ bb1:
   ret i64 undef
 bb2:
   %v17 = notail call i64 @"main.mayPanicStep"(i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
-  %v18 = getelementptr i8, ptr %arg2, i64 60
-  %v19 = load i32, ptr %v18, align 4
-  %v20 = icmp ne i32 %v19, 0
-  %v21 = call i1 @"llvm.expect.i1"(i1 %v20, i1 false)
-  br i1 %v21, label %bb4, label %bb3
-bb3:
-  %v22 = add i64 %v5, %v17
-  ret i64 %v22
-bb4:
-  ret i64 0
+  %v18 = add i64 %v5, %v17
+  ret i64 %v18
 }
 
 ; attrs(main.CoroPlainUnwind$resume): "frame-pointer"="non-leaf" cold noinline nounwind

@@ -47,7 +47,7 @@ func (fl *funcLowerer) emitCachedAssertI2ITab(
 		fl.pl.cgu.Globals = append(fl.pl.cgu.Globals, lir.Global{
 			Sym:     cacheSym,
 			TypeID:  fl.tl.wordT,
-			Linkage: lir.LinkInternal,
+			Linkage: lir.LinkPrivate,
 			Vis:     lir.VisHidden,
 			Const:   false,
 			Align:   int32(fl.tl.addrSize),

@@ -132,7 +132,7 @@ bb15:
   %v87 = select i1 %v81, i8 8, i8 12
   call void @"runtime.gcPop"(ptr %arg4, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   notail call void @"runtime.panicBoundsCode"(i64 %v85, i64 %v86, i8 %v87, ptr swiftself nonnull dereferenceable(64) %arg4) cold
-  br label %bb28
+  br label %bb25
 bb16:
   %v88 = extractvalue { ptr, i64, i64 } %v55, 0
   %v89 = sub i64 3, 1
@@ -184,11 +184,16 @@ bb20:
   %v120 = getelementptr i8, ptr %v4, i64 24
   store ptr %v2, ptr %v120, align 8
   %v61 = notail call ptr @"runtime.makemap"(ptr @"rtti.type.map.<hash>", i64 2, ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg4)
-  %v121 = getelementptr i8, ptr %arg4, i64 60
-  %v122 = load i32, ptr %v121, align 4
-  %v123 = icmp ne i32 %v122, 0
-  %v124 = call i1 @"llvm.expect.i1"(i1 %v123, i1 false)
-  br i1 %v124, label %bb22, label %bb23
+  %v121 = notail call ptr @"runtime.mapassign_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 1, ptr swiftself nonnull dereferenceable(64) %arg4)
+  store i64 %arg0, ptr %v121, align 8
+  %v122 = notail call ptr @"runtime.mapassign_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 2, ptr swiftself nonnull dereferenceable(64) %arg4)
+  store i64 %arg1, ptr %v122, align 8
+  notail call void @"runtime.mapdelete_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 1, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v123 = getelementptr i8, ptr %arg4, i64 60
+  %v124 = load i32, ptr %v123, align 4
+  %v125 = icmp ne i32 %v124, 0
+  %v126 = call i1 @"llvm.expect.i1"(i1 %v125, i1 false)
+  br i1 %v126, label %bb22, label %bb23
 bb21:
   %v73 = load i64, ptr %v1, align 8
   br label %bb14
@@ -196,45 +201,22 @@ bb22:
   call void @"runtime.gcPop"(ptr %arg4, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   ret i64 0
 bb23:
-  %v125 = notail call ptr @"runtime.mapassign_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 1, ptr swiftself nonnull dereferenceable(64) %arg4)
-  %v126 = getelementptr i8, ptr %arg4, i64 60
-  %v127 = load i32, ptr %v126, align 4
-  %v128 = icmp ne i32 %v127, 0
-  %v129 = call i1 @"llvm.expect.i1"(i1 %v128, i1 false)
-  br i1 %v129, label %bb22, label %bb24
-bb24:
-  store i64 %arg0, ptr %v125, align 8
-  %v130 = notail call ptr @"runtime.mapassign_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 2, ptr swiftself nonnull dereferenceable(64) %arg4)
-  %v131 = getelementptr i8, ptr %arg4, i64 60
-  %v132 = load i32, ptr %v131, align 4
-  %v133 = icmp ne i32 %v132, 0
-  %v134 = call i1 @"llvm.expect.i1"(i1 %v133, i1 false)
-  br i1 %v134, label %bb22, label %bb25
-bb25:
-  store i64 %arg1, ptr %v130, align 8
-  notail call void @"runtime.mapdelete_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 1, ptr swiftself nonnull dereferenceable(64) %arg4)
-  %v135 = getelementptr i8, ptr %arg4, i64 60
-  %v136 = load i32, ptr %v135, align 4
-  %v137 = icmp ne i32 %v136, 0
-  %v138 = call i1 @"llvm.expect.i1"(i1 %v137, i1 false)
-  br i1 %v138, label %bb22, label %bb26
-bb26:
   notail call void @"runtime.mapclear"(ptr @"rtti.type.map.<hash>", ptr %v61, ptr swiftself nonnull dereferenceable(64) %arg4)
-  %v139 = getelementptr i8, ptr %arg4, i64 60
-  %v140 = load i32, ptr %v139, align 4
-  %v141 = icmp ne i32 %v140, 0
-  %v142 = call i1 @"llvm.expect.i1"(i1 %v141, i1 false)
-  br i1 %v142, label %bb22, label %bb27
-bb27:
-  %v143 = insertvalue { double, double } zeroinitializer, double %arg2, 0
-  %v44 = insertvalue { double, double } %v143, double %arg3, 1
+  %v127 = getelementptr i8, ptr %arg4, i64 60
+  %v128 = load i32, ptr %v127, align 4
+  %v129 = icmp ne i32 %v128, 0
+  %v130 = call i1 @"llvm.expect.i1"(i1 %v129, i1 false)
+  br i1 %v130, label %bb22, label %bb24
+bb24:
+  %v131 = insertvalue { double, double } zeroinitializer, double %arg2, 0
+  %v44 = insertvalue { double, double } %v131, double %arg3, 1
   call void @"llvm.memset.p0.i64"(ptr align 8 %v3, i8 0, i64 8, i1 false)
-  %v144 = fcmp olt double %arg3, %arg2
-  %v145 = fcmp une double %arg3, %arg3
-  %v146 = or i1 %v144, %v145
+  %v132 = fcmp olt double %arg3, %arg2
+  %v133 = fcmp une double %arg3, %arg3
+  %v134 = or i1 %v132, %v133
   call void @"runtime.gcPop"(ptr %arg4, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br i1 %v146, label %bb7, label %bb5
-bb28:
+  br i1 %v134, label %bb7, label %bb5
+bb25:
   ret i64 0
 }
 

@@ -54,7 +54,11 @@ func lowerReturnFlagEH(
 
 	var cguNoUnwind map[string]bool
 	if !hasFaultB1 {
-		cguNoUnwind = computeCGUNoUnwind(cgu, facts)
+		cguNoUnwind = computeCGUNoUnwind(cgu, facts, implicitNilFuncs)
+	}
+	var cguDef, cguMayNilFault map[string]bool
+	if implicitNilActive && !hasFaultB1 {
+		cguDef, cguMayNilFault = computeCGUMayNilFault(cgu, pkg, facts, implicitNilFuncs)
 	}
 
 	usedGTLS := false
@@ -92,8 +96,11 @@ func lowerReturnFlagEH(
 		needs := scanRetFlagEHNeeds(preFn, facts, cguNoUnwind)
 
 		usedImplicitNil := implicitNilFuncs[sym]
-		fnMayNilFault := implicitNilActive && (usedImplicitNil || isRuntimePkg || funcMayNilFaultForSym(pkg, facts, preFn, implicitNilFuncs, sym))
-		fnFaultB1 := (hasFaultB1 && !isRuntimePkg) || (implicitNilActive && (isRuntimePkg || fnMayNilFault))
+		_, factsKnown := factsMayNilFaultForSym(pkg, facts, sym)
+		fnMayNilFault := implicitNilActive && (usedImplicitNil || isRuntimePkg || funcMayNilFaultForSym(pkg, facts, preFn, implicitNilFuncs, sym) ||
+			(!factsKnown && cguMayNilFault[sym]))
+		fnFaultB1 := (hasFaultB1 && !isRuntimePkg) || (implicitNilActive && (isRuntimePkg || usedImplicitNil ||
+			(fnMayNilFault && needs.hasTier2LPad && hasNilFaultingTier2Invoke(preFn, cguDef, cguMayNilFault, facts, implicitNilFuncs))))
 		fnFaultUWAttr := faultUWAttr
 		if !hasFaultB1 {
 			if usedImplicitNil {
@@ -419,6 +426,7 @@ func rewriteFuncReturnFlagEH(
 
 		depthEntered := origBID != 0 || !trackDepth
 		terminated := false
+		var blkNonNilMaps map[ssa.ValueID]bool
 
 		for vi := range ob.NumValues() {
 			pv := preFn.Value(ob.ValueID(vi))
@@ -524,19 +532,28 @@ func rewriteFuncReturnFlagEH(
 			}
 			flags := pv.Flags
 			isUnwPlainCall := (pv.Op == lir.OpCall || pv.Op == lir.OpCallIndirect) &&
-				pv.ID != invokeCtrl && !isReturnFlagNonUnwindingCall(pv, facts, cguNoUnwind)
-			// Preserve zero-cleanup tail-return calls directly: if callee unwinds,
-			// gTLS.ehPending is already set and the caller checks it upon return.
-			isPassThroughTail := isUnwPlainCall &&
-				!cBoundaryUncaught &&
-				!trackDepth && len(curShadow) == 0 && needs.entryWrapTokVal == ssa.NoValue &&
-				!coroUnwRet && vi == ob.NumValues()-1 && ob.Kind() == lir.BlockRet &&
-				(ob.NumControls() == 0 || (ob.NumControls() == 1 && ob.Control(0) == pv.ID))
-			if isPassThroughTail {
+				pv.ID != invokeCtrl && !isReturnFlagNonUnwindingCall(pv, facts, cguNoUnwind) &&
+				!isCallSiteSafeNoPanicMapOp(preFn, pv, cgu.AddrSize, blkNonNilMaps)
+			if pv.Op == lir.OpCall && pv.ID != invokeCtrl && pv.NumArgs() >= 2 &&
+				(pv.AuxSym == "runtime.mapassign_faststr" || pv.AuxSym == "runtime.mapassign_fast64" || pv.AuxSym == "runtime.mapassign_fast32") {
+				if blkNonNilMaps == nil {
+					blkNonNilMaps = make(map[ssa.ValueID]bool, 4)
+				}
+				blkNonNilMaps[pv.ArgID(1)] = true
+			}
+			// Elide ehPending checks on calls whose remaining path to BlockRet
+			// performs the exact same cleanup (matching gcPop + depth--) and only
+			// pure non-memory/non-trapping ops: if callee unwinds, gTLS.ehPending
+			// stays set and the caller immediately branches to its unwind exit.
+			passThrough, canTail := false, false
+			if isUnwPlainCall && !cBoundaryUncaught && !coroUnwRet && needs.entryWrapTokVal == ssa.NoValue {
+				passThrough, canTail = isPassThroughUnwindCall(preFn, origBID, vi, len(curShadow), trackDepth)
+			}
+			if passThrough {
 				isUnwPlainCall = false
 			}
 			if (pv.Op == lir.OpCall || pv.Op == lir.OpCallIndirect) &&
-				(trackDepth || isUnwPlainCall || pv.ID == invokeCtrl) {
+				(trackDepth || isUnwPlainCall || pv.ID == invokeCtrl || (passThrough && !canTail)) {
 				flags &^= lir.FlagMustTail | lir.FlagTail
 			}
 			if flags != 0 {
@@ -596,6 +613,12 @@ func rewriteFuncReturnFlagEH(
 				recordPred(origBID, bNorm)
 				recordPred(origBID, bLPad)
 				postFn.SetBlock(curBlk, lir.BlockInvoke, []ssa.ValueID{valMap[invokeCtrl]}, []ssa.BlockID{newBlk[bNorm], newBlk[bLPad]})
+				copyRetFlagBlockDebug(postFn.Block(curBlk), ob)
+			} else if invokeCtrl != ssa.NoValue &&
+				preFn.Value(invokeCtrl).HasFlag(lir.FlagNoUnwind) &&
+				!blockStartsWithPhi(preFn.Block(bLPad)) {
+				recordPred(origBID, bNorm)
+				postFn.SetBlock(curBlk, lir.BlockPlain, nil, []ssa.BlockID{newBlk[bNorm]})
 				copyRetFlagBlockDebug(postFn.Block(curBlk), ob)
 			} else if preFn.Block(bNorm).Kind() == lir.BlockUnreachable && preFn.Block(bNorm).NumValues() == 0 {
 				recordPred(origBID, bLPad)

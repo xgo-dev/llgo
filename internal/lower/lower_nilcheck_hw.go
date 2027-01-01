@@ -108,18 +108,47 @@ func (fl *funcLowerer) ifaceCallFunOffset(v goir.Value) (funOff, methodIdx, nMet
 	return fl.tl.itabFunOffset() + methodIdx*fl.tl.wordSize, methodIdx, nMethods
 }
 
+// markGoNoInBounds marks id so GEPs derived from id omit LLVM's `inbounds`
+// flag. Required whenever an explicit OpNilCheck(p) is absorbed by a hardware
+// dereference through a derived FieldAddr/IndexAddr/PtrAdd so null+off never
+// produces LLVM `gep inbounds null` poison.
+func (fl *funcLowerer) markGoNoInBounds(id ssa.ValueID) {
+	if int(id) < 0 || int(id) >= fl.goFn.NumValues() {
+		return
+	}
+	if fl.goNoInBounds == nil {
+		fl.goNoInBounds = make([]bool, fl.goFn.NumValues())
+	}
+	fl.goNoInBounds[id] = true
+}
+
+func (fl *funcLowerer) isGuaranteedNonNilLoadAddr(addr goir.Value) bool {
+	if !addr.Valid() {
+		return false
+	}
+	if _, ok := rootLocalAllocDataID(addr); ok {
+		return true
+	}
+	if _, ok := fl.rootGlobalSym(addr); ok {
+		return true
+	}
+	return false
+}
+
 // findGuaranteedZeroPageAccess reports whether nilCheck(ptrID) at gb.Value(pos)
-// is immediately followed in the same basic block (with no intervening side
-// effect or trapping op) by a non-zero-sized OpLoad or OpStore whose accessed
-// byte range [off, off+sz) lies strictly within [0, 4096), returning that
-// paired memory op's ValueID so lowering marks it FlagVolatile (preventing
-// LLVM from DCE'ing, sinking, or folding null dereferences to poison).
+// is immediately followed along a straight-line single-predecessor path (same
+// block or up to 4 single-predecessor BlockPlain hops with no intervening side
+// effect or trapping op) by a non-zero-sized OpLoad, OpStore, or OpCallIndirect
+// whose accessed byte range [off, off+sz) lies strictly within [0, 4096),
+// returning that paired op's ValueID so lowering marks it FlagVolatile.
 func (fl *funcLowerer) findGuaranteedZeroPageAccess(
+	bid ssa.BlockID,
 	gb goir.Block,
 	pos int,
 	nilCheck goir.Value,
 	ptrID ssa.ValueID,
 	elided map[ssa.ValueID]bool,
+	inReach []bool,
 ) (ssa.ValueID, bool) {
 	argV := nilCheck.Arg(0)
 	if !argV.Valid() {
@@ -127,114 +156,306 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 	}
 	switch argV.Type().Kind() {
 	case goir.TypePointer, goir.TypeUnsafePtr:
+	case goir.TypeFunc:
+		if argV.Type().IsNativeFunc() {
+			return ssa.NoValue, false
+		}
 	default:
 		return ssa.NoValue, false
 	}
 	switch argV.Op() {
-	case goir.OpConstNil, goir.OpConstZero, goir.OpIfaceData,
-		goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd:
+	case goir.OpConstNil, goir.OpConstZero, goir.OpIfaceData:
 		return ssa.NoValue, false
 	}
 
 	derivedOff := map[ssa.ValueID]int64{ptrID: 0}
-	for j := pos + 1; j < gb.NumValues(); j++ {
-		w := gb.Value(j)
-		switch w.Op() {
-		case goir.OpFieldAddr:
-			if w.NumArgs() >= 1 {
-				if baseOff, ok := derivedOff[w.ArgID(0)]; ok {
-					argT := w.Arg(0).Type()
-					fIdx := int(w.AuxInt())
-					if argT.Kind() == goir.TypePointer && argT.Elem().Kind() == goir.TypeStruct &&
-						fIdx >= 0 && fIdx < argT.Elem().NumFields() {
-						derivedOff[w.ID()] = baseOff + argT.Elem().Field(fIdx).Offset
-					}
+	markDerivedNoInBounds := func() {
+		for id := range derivedOff {
+			fl.markGoNoInBounds(id)
+		}
+		cur := argV
+		for depth := 0; depth < 8 && cur.Valid(); depth++ {
+			switch cur.Op() {
+			case goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd:
+				fl.markGoNoInBounds(cur.ID())
+				if cur.NumArgs() == 0 {
+					return
 				}
+				cur = cur.Arg(0)
+			case goir.OpConvert:
+				if cur.NumArgs() == 0 {
+					return
+				}
+				cur = cur.Arg(0)
+			default:
+				return
 			}
-		case goir.OpIndexAddr:
-			if w.NumArgs() >= 2 {
-				if baseOff, ok := derivedOff[w.ArgID(0)]; ok {
-					idxV := w.Arg(1)
-					argT := w.Arg(0).Type()
-					if idxV.Op() == goir.OpConstInt && idxV.AuxInt() >= 0 &&
-						argT.Kind() == goir.TypePointer && argT.Elem().Kind() == goir.TypeArray {
-						off := baseOff + idxV.AuxInt()*argT.Elem().Elem().Size()
-						if off >= 0 {
-							derivedOff[w.ID()] = off
+		}
+	}
+
+	curBID := bid
+	curGB := gb
+	startPos := pos + 1
+	var seenBlks [4]ssa.BlockID
+	for hop := range 4 {
+		seenBlks[hop] = curBID
+		for j := startPos; j < curGB.NumValues(); j++ {
+			w := curGB.Value(j)
+			switch w.Op() {
+			case goir.OpFieldAddr:
+				if w.NumArgs() >= 1 {
+					if baseOff, ok := derivedOff[w.ArgID(0)]; ok {
+						argT := w.Arg(0).Type()
+						fIdx := int(w.AuxInt())
+						if argT.Kind() == goir.TypePointer && argT.Elem().Kind() == goir.TypeStruct &&
+							fIdx >= 0 && fIdx < argT.Elem().NumFields() {
+							off := baseOff + argT.Elem().Field(fIdx).Offset
+							if off >= 0 {
+								derivedOff[w.ID()] = off
+							}
 						}
 					}
 				}
-			}
-		case goir.OpConvert:
-			if w.NumArgs() == 0 {
-				return ssa.NoValue, false
-			}
-			sk, dk := w.Arg(0).Type().Kind(), w.Type().Kind()
-			if (sk == goir.TypePointer || sk == goir.TypeUnsafePtr) &&
-				(dk == goir.TypePointer || dk == goir.TypeUnsafePtr) {
-				if baseOff, ok := derivedOff[w.ArgID(0)]; ok {
-					derivedOff[w.ID()] = baseOff
-				}
-				continue
-			}
-			if (sk == goir.TypeSlice && (dk == goir.TypeString || dk == goir.TypeArray || dk == goir.TypePointer)) ||
-				(sk == goir.TypeString && dk == goir.TypeSlice) ||
-				(isIntTypeKind(sk) && dk == goir.TypeString) ||
-				(w.Type().IsNativeFunc() && sk == goir.TypeFunc) {
-				return ssa.NoValue, false
-			}
-		case goir.OpStore:
-			if w.NumArgs() >= 2 {
-				if off, ok := derivedOff[w.ArgID(0)]; ok {
-					valT := w.Arg(1).Type()
-					sz := valT.Size()
-					if sz > 0 && !isLargeAggregate(valT) && off >= 0 && off+sz <= implicitNilPageBytes {
-						return w.ID(), true
+			case goir.OpIndexAddr:
+				if w.NumArgs() >= 2 {
+					if baseOff, ok := derivedOff[w.ArgID(0)]; ok {
+						idxV := w.Arg(1)
+						argT := w.Arg(0).Type()
+						if idxV.Op() == goir.OpConstInt && idxV.AuxInt() >= 0 && argT.Kind() == goir.TypePointer {
+							stride := int64(-1)
+							if argT.Elem().Kind() == goir.TypeArray {
+								stride = argT.Elem().Elem().Size()
+							} else if w.Type().Kind() == goir.TypePointer {
+								stride = w.Type().Elem().Size()
+							}
+							if stride >= 0 {
+								off := baseOff + idxV.AuxInt()*stride
+								if off >= 0 {
+									derivedOff[w.ID()] = off
+								}
+							}
+						}
 					}
 				}
-			}
-			return ssa.NoValue, false
-		case goir.OpLoad:
-			if w.NumArgs() >= 1 {
-				if off, ok := derivedOff[w.ArgID(0)]; ok {
-					resTypes := fl.dataResultTypes(w)
-					if len(resTypes) == 1 {
-						elemT := resTypes[0]
-						sz := elemT.Size()
-						if sz > 0 && !isLargeAggregate(elemT) && off >= 0 && off+sz <= implicitNilPageBytes {
+			case goir.OpPtrAdd:
+				if w.NumArgs() >= 2 {
+					if baseOff, ok := derivedOff[w.ArgID(0)]; ok {
+						offV := w.Arg(1)
+						if offV.Op() == goir.OpConstInt && offV.AuxInt() >= 0 {
+							off := baseOff + offV.AuxInt()
+							if off >= 0 {
+								derivedOff[w.ID()] = off
+							}
+						}
+					}
+				}
+			case goir.OpConvert:
+				if w.NumArgs() == 0 {
+					return ssa.NoValue, false
+				}
+				sk, dk := w.Arg(0).Type().Kind(), w.Type().Kind()
+				if (sk == goir.TypePointer || sk == goir.TypeUnsafePtr) &&
+					(dk == goir.TypePointer || dk == goir.TypeUnsafePtr) {
+					if baseOff, ok := derivedOff[w.ArgID(0)]; ok {
+						derivedOff[w.ID()] = baseOff
+					}
+					continue
+				}
+				if (sk == goir.TypeSlice && (dk == goir.TypeString || dk == goir.TypeArray || dk == goir.TypePointer)) ||
+					(sk == goir.TypeString && dk == goir.TypeSlice) ||
+					(isIntTypeKind(sk) && dk == goir.TypeString) ||
+					(w.Type().IsNativeFunc() && sk == goir.TypeFunc) {
+					return ssa.NoValue, false
+				}
+			case goir.OpStore:
+				if w.NumArgs() >= 2 {
+					if off, ok := derivedOff[w.ArgID(0)]; ok {
+						valT := w.Arg(1).Type()
+						sz := valT.Size()
+						if sz > 0 && !isLargeAggregate(valT) && off >= 0 && off+sz <= implicitNilPageBytes {
+							markDerivedNoInBounds()
 							return w.ID(), true
 						}
 					}
 				}
-			}
-			return ssa.NoValue, false
-		case goir.OpNilCheck:
-			if !w.HasFlag(goir.FlagNonNil) && !elided[w.ID()] {
-				// Another plain pointer nil check produces the identical nil-deref
-				// panic; only interface or OpIfaceData checks (rtPanicWrap) act as
-				// panic-ordering barriers.
-				if w.NumArgs() == 0 || w.Arg(0).Type().Kind() == goir.TypeInterface || w.Arg(0).Op() == goir.OpIfaceData {
+				return ssa.NoValue, false
+			case goir.OpLoad:
+				if w.NumArgs() >= 1 {
+					if off, ok := derivedOff[w.ArgID(0)]; ok {
+						resTypes := fl.dataResultTypes(w)
+						if len(resTypes) == 1 {
+							elemT := resTypes[0]
+							sz := elemT.Size()
+							if sz > 0 && !isLargeAggregate(elemT) && off >= 0 && off+sz <= implicitNilPageBytes {
+								markDerivedNoInBounds()
+								return w.ID(), true
+							}
+						}
+					}
+					// Loads from provably non-nil local stack slots or globals
+					// cannot fault or alter observable state.
+					if fl.isGuaranteedNonNilLoadAddr(w.Arg(0)) {
+						continue
+					}
+				}
+				return ssa.NoValue, false
+			case goir.OpCallIndirect:
+				if !w.HasFlag(goir.FlagDirectCall) && w.NumArgs() >= 1 {
+					if off, ok := derivedOff[w.ArgID(0)]; ok && off == 0 && !w.Arg(0).Type().IsNativeFunc() {
+						markDerivedNoInBounds()
+						return w.ID(), true
+					}
+				}
+				return ssa.NoValue, false
+			case goir.OpNilCheck:
+				if !w.HasFlag(goir.FlagNonNil) && !elided[w.ID()] {
+					if w.NumArgs() == 0 || w.Arg(0).Type().Kind() == goir.TypeInterface || w.Arg(0).Op() == goir.OpIfaceData {
+						return ssa.NoValue, false
+					}
+				}
+			case goir.OpBoundsCheck, goir.OpSliceBoundsCheck:
+				if !w.HasFlag(goir.FlagInBounds) {
 					return ssa.NoValue, false
 				}
-			}
-		case goir.OpBoundsCheck, goir.OpSliceBoundsCheck:
-			if !w.HasFlag(goir.FlagInBounds) {
+			case goir.OpShl, goir.OpShr:
+				if w.NumArgs() < 2 {
+					return ssa.NoValue, false
+				}
+				rhs := w.Arg(1)
+				if isSignedIntKind(rhs.Type().Kind()) && !(rhs.Op() == goir.OpConstInt && rhs.AuxInt() >= 0) {
+					return ssa.NoValue, false
+				}
+			case goir.OpConstInt, goir.OpConstFloat, goir.OpConstString,
+				goir.OpConstNil, goir.OpConstZero, goir.OpUndef,
+				goir.OpGlobalAddr, goir.OpFuncAddr,
+				goir.OpSelectN, goir.OpMakeTuple,
+				goir.OpSliceLen, goir.OpSliceCap, goir.OpSlicePtr, goir.OpSliceSub,
+				goir.OpStringLen, goir.OpStringPtr,
+				goir.OpIfaceType, goir.OpIfaceData,
+				goir.OpAdd, goir.OpSub, goir.OpMul,
+				goir.OpAnd, goir.OpOr, goir.OpXor, goir.OpAndNot,
+				goir.OpNeg, goir.OpNot,
+				goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE:
+			default:
 				return ssa.NoValue, false
 			}
-		case goir.OpConstInt, goir.OpConstFloat, goir.OpConstString,
-			goir.OpConstNil, goir.OpConstZero, goir.OpUndef,
-			goir.OpGlobalAddr, goir.OpFuncAddr,
-			goir.OpSelectN, goir.OpMakeTuple,
-			goir.OpSliceLen, goir.OpSliceCap, goir.OpSlicePtr,
-			goir.OpStringLen, goir.OpStringPtr,
-			goir.OpIfaceType, goir.OpIfaceData,
-			goir.OpAdd, goir.OpSub, goir.OpMul,
-			goir.OpAnd, goir.OpOr, goir.OpXor, goir.OpAndNot,
-			goir.OpNeg, goir.OpNot,
-			goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE:
-		default:
-			return ssa.NoValue, false
 		}
+		if curGB.Kind() != goir.BlockPlain || curGB.NumSuccs() != 1 {
+			break
+		}
+		nextID := curGB.Succ(0)
+		cycled := false
+		for k := 0; k <= hop; k++ {
+			if seenBlks[k] == nextID {
+				cycled = true
+				break
+			}
+		}
+		if cycled {
+			break
+		}
+		nextGB := fl.goFn.Block(nextID)
+		reachPreds := 0
+		for pi := range nextGB.NumPreds() {
+			p := nextGB.PredEdge(pi).Block()
+			if int(p) < len(inReach) && inReach[p] {
+				reachPreds++
+			}
+		}
+		if reachPreds != 1 || (nextGB.NumValues() > 0 && nextGB.Value(0).Op() == goir.OpPhi) {
+			break
+		}
+		curBID = nextID
+		curGB = nextGB
+		startPos = 0
+	}
+	return ssa.NoValue, false
+}
+
+// findGuaranteedZeroPageIfaceCall reports whether an explicit OpNilCheck(iface)
+// is immediately followed along a straight-line single-predecessor path by an
+// OpIfaceCall on the same interface whose itab.fun load lies within [0, 4096).
+func (fl *funcLowerer) findGuaranteedZeroPageIfaceCall(
+	bid ssa.BlockID,
+	gb goir.Block,
+	pos int,
+	ifaceID ssa.ValueID,
+	elided map[ssa.ValueID]bool,
+	inReach []bool,
+) (ssa.ValueID, bool) {
+	curBID := bid
+	curGB := gb
+	startPos := pos + 1
+	var seenBlks [4]ssa.BlockID
+	for hop := range 4 {
+		seenBlks[hop] = curBID
+		for j := startPos; j < curGB.NumValues(); j++ {
+			w := curGB.Value(j)
+			switch w.Op() {
+			case goir.OpIfaceCall:
+				if w.NumArgs() >= 1 && w.ArgID(0) == ifaceID {
+					if funOff, _, _ := fl.ifaceCallFunOffset(w); funOff+fl.tl.wordSize <= implicitNilPageBytes {
+						return w.ID(), true
+					}
+				}
+				return ssa.NoValue, false
+			case goir.OpLoad:
+				if w.NumArgs() >= 1 && fl.isGuaranteedNonNilLoadAddr(w.Arg(0)) {
+					continue
+				}
+				return ssa.NoValue, false
+			case goir.OpNilCheck:
+				if !w.HasFlag(goir.FlagNonNil) && !elided[w.ID()] {
+					return ssa.NoValue, false
+				}
+			case goir.OpBoundsCheck, goir.OpSliceBoundsCheck:
+				if !w.HasFlag(goir.FlagInBounds) {
+					return ssa.NoValue, false
+				}
+			case goir.OpConstInt, goir.OpConstFloat, goir.OpConstString,
+				goir.OpConstNil, goir.OpConstZero, goir.OpUndef,
+				goir.OpGlobalAddr, goir.OpFuncAddr,
+				goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd,
+				goir.OpSelectN, goir.OpMakeTuple,
+				goir.OpSliceLen, goir.OpSliceCap, goir.OpSlicePtr, goir.OpSliceSub,
+				goir.OpStringLen, goir.OpStringPtr,
+				goir.OpIfaceType, goir.OpIfaceData,
+				goir.OpAdd, goir.OpSub, goir.OpMul,
+				goir.OpAnd, goir.OpOr, goir.OpXor, goir.OpAndNot,
+				goir.OpNeg, goir.OpNot,
+				goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE:
+			default:
+				return ssa.NoValue, false
+			}
+		}
+		if curGB.Kind() != goir.BlockPlain || curGB.NumSuccs() != 1 {
+			break
+		}
+		nextID := curGB.Succ(0)
+		cycled := false
+		for k := 0; k <= hop; k++ {
+			if seenBlks[k] == nextID {
+				cycled = true
+				break
+			}
+		}
+		if cycled {
+			break
+		}
+		nextGB := fl.goFn.Block(nextID)
+		reachPreds := 0
+		for pi := range nextGB.NumPreds() {
+			p := nextGB.PredEdge(pi).Block()
+			if int(p) < len(inReach) && inReach[p] {
+				reachPreds++
+			}
+		}
+		if reachPreds != 1 || (nextGB.NumValues() > 0 && nextGB.Value(0).Op() == goir.OpPhi) {
+			break
+		}
+		curBID = nextID
+		curGB = nextGB
+		startPos = 0
 	}
 	return ssa.NoValue, false
 }

@@ -3,7 +3,7 @@
 
 define hidden i64 @"main.DerefSmall"(ptr captures(none) readonly %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
 bb0:
-  %v0 = getelementptr inbounds i8, ptr %arg0, i64 8
+  %v0 = getelementptr i8, ptr %arg0, i64 8
   %v1 = load volatile i64, ptr %v0, align 8
   ret i64 %v1
 }
@@ -52,64 +52,76 @@ bb5:
 bb6:
   %v16 = extractvalue { ptr, ptr } %arg0, 1
   %v17 = notail call i64 @"(*main.dummyReaderA).Read"(ptr captures(none) readonly %v16, i64 1, ptr swiftself nonnull dereferenceable(64) %arg1)
-  br label %bb10
+  %v18 = getelementptr i8, ptr %arg1, i64 60
+  %v19 = load i32, ptr %v18, align 4
+  %v20 = icmp ne i32 %v19, 0
+  %v21 = call i1 @"llvm.expect.i1"(i1 %v20, i1 false)
+  br i1 %v21, label %bb20, label %bb22
 bb7:
-  %v18 = icmp eq ptr %v19, @"rtti.type.ptr.<hash>"
-  br i1 %v18, label %bb8, label %bb9
+  %v22 = icmp eq ptr %v23, @"rtti.type.ptr.<hash>"
+  br i1 %v22, label %bb8, label %bb9
 bb8:
-  %v20 = extractvalue { ptr, ptr } %arg0, 1
-  %v21 = notail call i64 @"(*main.dummyReaderB).Read"(ptr captures(none) readonly %v20, i64 1, ptr swiftself nonnull dereferenceable(64) %arg1)
-  br label %bb10
+  %v24 = extractvalue { ptr, ptr } %arg0, 1
+  %v25 = notail call i64 @"(*main.dummyReaderB).Read"(ptr captures(none) readonly %v24, i64 1, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v26 = getelementptr i8, ptr %arg1, i64 60
+  %v27 = load i32, ptr %v26, align 4
+  %v28 = icmp ne i32 %v27, 0
+  %v29 = call i1 @"llvm.expect.i1"(i1 %v28, i1 false)
+  br i1 %v29, label %bb20, label %bb21
 bb9:
-  %v22 = extractvalue { ptr, ptr } %arg0, 0
-  %v23 = extractvalue { ptr, ptr } %arg0, 1
-  %v24 = getelementptr i8, ptr %v22, i64 24
-  %v25 = load volatile ptr, ptr %v24, align 8
-  %v26 = notail call i64 (ptr, i64, ptr) %v25(ptr %v23, i64 1, ptr swiftself nonnull dereferenceable(64) %arg1)
-  %v27 = getelementptr i8, ptr %arg1, i64 60
-  %v28 = load i32, ptr %v27, align 4
-  %v29 = icmp ne i32 %v28, 0
-  %v30 = call i1 @"llvm.expect.i1"(i1 %v29, i1 false)
-  br i1 %v30, label %bb20, label %bb19
+  %v30 = extractvalue { ptr, ptr } %arg0, 0
+  %v31 = extractvalue { ptr, ptr } %arg0, 1
+  %v32 = getelementptr i8, ptr %v30, i64 24
+  %v33 = load volatile ptr, ptr %v32, align 8
+  %v34 = notail call i64 (ptr, i64, ptr) %v33(ptr %v31, i64 1, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v35 = getelementptr i8, ptr %arg1, i64 60
+  %v36 = load i32, ptr %v35, align 4
+  %v37 = icmp ne i32 %v36, 0
+  %v38 = call i1 @"llvm.expect.i1"(i1 %v37, i1 false)
+  br i1 %v38, label %bb20, label %bb19
 bb10:
-  %v13 = phi i64 [ %v17, %bb6 ], [ %v21, %bb8 ], [ %v26, %bb19 ]
+  %v13 = phi i64 [ %v34, %bb19 ], [ %v25, %bb21 ], [ %v17, %bb22 ]
   br label %bb5
 bb11:
-  %v31 = getelementptr i8, ptr %v0, i64 8
-  %v32 = load ptr, ptr %v31, align 8
+  %v39 = getelementptr i8, ptr %v0, i64 8
+  %v40 = load ptr, ptr %v39, align 8
   br label %bb12
 bb12:
-  %v3 = phi ptr [ null, %bb0 ], [ %v32, %bb11 ]
-  %v33 = icmp eq ptr %v3, @"rtti.type.ptr.<hash>"
-  br i1 %v33, label %bb4, label %bb1
+  %v3 = phi ptr [ null, %bb0 ], [ %v40, %bb11 ]
+  %v41 = icmp eq ptr %v3, @"rtti.type.ptr.<hash>"
+  br i1 %v41, label %bb4, label %bb1
 bb13:
-  %v34 = getelementptr i8, ptr %v4, i64 8
-  %v35 = load ptr, ptr %v34, align 8
+  %v42 = getelementptr i8, ptr %v4, i64 8
+  %v43 = load ptr, ptr %v42, align 8
   br label %bb14
 bb14:
-  %v19 = phi ptr [ null, %bb2 ], [ %v35, %bb13 ]
-  %v36 = icmp eq ptr %v19, @"rtti.type.ptr.<hash>"
-  br i1 %v36, label %bb6, label %bb7
+  %v23 = phi ptr [ null, %bb2 ], [ %v43, %bb13 ]
+  %v44 = icmp eq ptr %v23, @"rtti.type.ptr.<hash>"
+  br i1 %v44, label %bb6, label %bb7
 bb15:
   notail call void @"runtime.rtPanicWrap"(ptr @"rtti.type.main.dummyReaderB.<hash>", ptr @"main.$str.0", i64 4, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb20
 bb16:
-  %v37 = getelementptr inbounds i8, ptr %v6, i64 0
-  %v38 = load i64, ptr %v37, align 8
-  %v14 = mul i64 %v38, 1
+  %v45 = getelementptr inbounds i8, ptr %v6, i64 0
+  %v46 = load i64, ptr %v45, align 8
+  %v14 = mul i64 %v46, 1
   br label %bb5
 bb17:
   notail call void @"runtime.rtPanicWrap"(ptr @"rtti.type.main.dummyReaderA.<hash>", ptr @"main.$str.0", i64 4, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb20
 bb18:
-  %v39 = getelementptr inbounds i8, ptr %v9, i64 0
-  %v40 = load i64, ptr %v39, align 8
-  %v15 = add i64 %v40, 1
+  %v47 = getelementptr inbounds i8, ptr %v9, i64 0
+  %v48 = load i64, ptr %v47, align 8
+  %v15 = add i64 %v48, 1
   br label %bb5
 bb19:
   br label %bb10
 bb20:
   ret i64 0
+bb21:
+  br label %bb10
+bb22:
+  br label %bb10
 }
 
 define hidden i64 @"main.CallFunc"(ptr captures(none) %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
@@ -123,7 +135,7 @@ bb0:
 
 define hidden void @"main.NonLoopStore"(ptr captures(none) %arg0, ptr %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
-  %v0 = getelementptr inbounds i8, ptr %arg0, i64 0
+  %v0 = getelementptr i8, ptr %arg0, i64 0
   call void @"__llgo.inline.gcWriteBarrier"(ptr %v0, ptr %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   store volatile ptr %arg1, ptr %v0, align 8
   ret void
@@ -131,28 +143,28 @@ bb0:
 
 define hidden void @"main.DenseNonLoopInit"(ptr captures(none) %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = getelementptr inbounds i8, ptr %arg0, i64 0
+  %v0 = getelementptr i8, ptr %arg0, i64 0
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierCheck"(ptr %v0, ptr %arg1, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   store volatile ptr %arg1, ptr %v0, align 8
-  %v1 = getelementptr inbounds i8, ptr %arg0, i64 8
+  %v1 = getelementptr i8, ptr %arg0, i64 8
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierCheck"(ptr %v1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   store ptr %arg2, ptr %v1, align 8
-  %v2 = getelementptr inbounds i8, ptr %arg0, i64 16
+  %v2 = getelementptr i8, ptr %arg0, i64 16
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierCheck"(ptr %v2, ptr %arg1, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   store ptr %arg1, ptr %v2, align 8
-  %v3 = getelementptr inbounds i8, ptr %arg0, i64 24
+  %v3 = getelementptr i8, ptr %arg0, i64 24
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierCheck"(ptr %v3, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   store ptr %arg2, ptr %v3, align 8
-  %v4 = getelementptr inbounds i8, ptr %arg0, i64 32
+  %v4 = getelementptr i8, ptr %arg0, i64 32
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierCheck"(ptr %v4, ptr %arg1, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   store ptr %arg1, ptr %v4, align 8
-  %v5 = getelementptr inbounds i8, ptr %arg0, i64 40
+  %v5 = getelementptr i8, ptr %arg0, i64 40
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierCheck"(ptr %v5, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   store ptr %arg2, ptr %v5, align 8
-  %v6 = getelementptr inbounds i8, ptr %arg0, i64 48
+  %v6 = getelementptr i8, ptr %arg0, i64 48
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierCheck"(ptr %v6, ptr %arg1, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   store ptr %arg1, ptr %v6, align 8
-  %v7 = getelementptr inbounds i8, ptr %arg0, i64 56
+  %v7 = getelementptr i8, ptr %arg0, i64 56
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierCheck"(ptr %v7, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   store ptr %arg2, ptr %v7, align 8
   ret void
@@ -282,19 +294,9 @@ bb2:
   %v4 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.1", 0
   %v5 = insertvalue { ptr, i64 } %v4, i64 4, 1
   %v6 = notail call { ptr, ptr } @"main.makeAllocErr"(i64 %arg0, { ptr, i64 } %v5, ptr swiftself nonnull dereferenceable(64) %arg1)
-  %v7 = getelementptr i8, ptr %arg1, i64 60
-  %v8 = load i32, ptr %v7, align 4
-  %v9 = icmp ne i32 %v8, 0
-  %v10 = call i1 @"llvm.expect.i1"(i1 %v9, i1 false)
-  br i1 %v10, label %bb4, label %bb3
-bb3:
-  %v11 = insertvalue { i64, { ptr, ptr } } poison, i64 0, 0
-  %v12 = insertvalue { i64, { ptr, ptr } } %v11, { ptr, ptr } %v6, 1
-  ret { i64, { ptr, ptr } } %v12
-bb4:
-  %v13 = insertvalue { i64, { ptr, ptr } } poison, i64 0, 0
-  %v14 = insertvalue { i64, { ptr, ptr } } %v13, { ptr, ptr } zeroinitializer, 1
-  ret { i64, { ptr, ptr } } %v14
+  %v7 = insertvalue { i64, { ptr, ptr } } poison, i64 0, 0
+  %v8 = insertvalue { i64, { ptr, ptr } } %v7, { ptr, ptr } %v6, 1
+  ret { i64, { ptr, ptr } } %v8
 }
 
 define hidden void @"main.init"(ptr swiftself nonnull dereferenceable(64) %arg0) section ".text.startup" {
