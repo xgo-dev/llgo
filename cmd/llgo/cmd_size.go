@@ -149,9 +149,13 @@ func runSize(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		patterns = []string{"."}
 	}
 
-	// Direct binary inspection mode when user passes a linked executable without -why.
-	if !fl.why && len(patterns) == 1 {
+	// Direct binary inspection mode when user passes a linked executable.
+	if len(patterns) == 1 {
 		if binPath, ok := isExistingBinaryFile(wd, patterns[0]); ok {
+			if fl.why {
+				fmt.Fprintf(stderr, "llgo size: -why requires Go source packages (cannot compute causal IPA attribution from pre-built binary %q)\n", patterns[0])
+				return 2
+			}
 			rep, aerr := sizereport.Analyze(binPath, sizereport.Options{
 				Level:          normLevel,
 				IncludeDetails: true,
@@ -161,7 +165,7 @@ func runSize(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			pclnTab, _ := objpcln.LoadSymbolTable(binPath, "")
-			view := buildSizeDiagView(rep, binPath, "", normLevel, &fl, nil, pclnTab)
+			view := buildSizeDiagView(rep, binPath, "", normLevel, nil, &fl, nil, pclnTab)
 			if err := renderSizeOutput(stdout, view, normFmt); err != nil {
 				fmt.Fprintf(stderr, "llgo size: %v\n", err)
 				return 1
@@ -215,7 +219,8 @@ func runSize(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		srPkgs = append(srPkgs, sizereport.Package{Path: p.Path, Module: p.Module})
 	}
 	var artifacts []sizereport.Artifact
-	if pclnPath := targetBin + ".pclntab"; pclnPath != targetBin {
+	if targetBin != "" {
+		pclnPath := targetBin + ".pclntab"
 		if info, serr := os.Stat(pclnPath); serr == nil && info.Mode().IsRegular() {
 			artifacts = append(artifacts, sizereport.Artifact{
 				Path:   pclnPath,
@@ -241,7 +246,7 @@ func runSize(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	if displayName == "" {
 		displayName = filepath.Base(targetBin)
 	}
-	view := buildSizeDiagView(rep, displayName, diagRes.EntryPkgPath, normLevel, &fl, diagRes.Diag, pclnTab)
+	view := buildSizeDiagView(rep, displayName, diagRes.EntryPkgPath, normLevel, srPkgs, &fl, diagRes.Diag, pclnTab)
 	if err := renderSizeOutput(stdout, view, normFmt); err != nil {
 		fmt.Fprintf(stderr, "llgo size: %v\n", err)
 		return 1

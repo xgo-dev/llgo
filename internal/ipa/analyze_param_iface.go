@@ -290,14 +290,14 @@ func (s *maySuspendSolver) applyCalleeIfaceArg(
 	for _, ref := range ifaceSlots {
 		si, okS := s.slotID[ref.slotKey]
 		if !okS || s.slotMaySusp[si] {
-			nextKey := ""
+			nextPrefix := ""
 			if okS {
-				nextKey = "slot:" + ref.slotKey
+				nextPrefix = "slot:"
 			}
-			if s.markParamArgSusp(cid, j, "iface:"+ref.slotKey, nextKey) {
+			if s.markParamArgSuspParts(cid, j, "iface:", ref.slotKey, nextPrefix, ref.slotKey) {
 				didChange = true
 			}
-			if s.setBase(uid, "iface:"+ref.slotKey, nextKey) {
+			if s.setBaseParts(uid, "iface:", ref.slotKey, nextPrefix, ref.slotKey) {
 				didChange = true
 			}
 			break
@@ -319,14 +319,14 @@ func (s *maySuspendSolver) applyCalleeFuncArg(
 		if !resolved {
 			suspSig, sk := s.paramSigIsSusp(cid, j)
 			if suspSig {
-				srcKey, label := "", "dynamic-cb:"+calleeLabel
+				lblPrefix, lblSym, nextPrefix, nextSym := "dynamic-cb:", calleeLabel, "", ""
 				if sk != "" {
-					srcKey, label = "sig:"+sk, "funcsig:"+sk
+					lblPrefix, lblSym, nextPrefix, nextSym = "funcsig:", sk, "sig:", sk
 				}
-				if s.markParamArgSusp(cid, j, label, srcKey) {
+				if s.markParamArgSuspParts(cid, j, lblPrefix, lblSym, nextPrefix, nextSym) {
 					didChange = true
 				}
-				if s.setBase(uid, label, srcKey) {
+				if s.setBaseParts(uid, lblPrefix, lblSym, nextPrefix, nextSym) {
 					didChange = true
 				}
 			}
@@ -337,19 +337,19 @@ func (s *maySuspendSolver) applyCalleeFuncArg(
 		}
 		tid, okT := s.funcID[targetSym]
 		if !okT {
-			if s.markParamArgSusp(cid, j, "unknown-cb:"+targetSym, "") {
+			if s.markParamArgSuspParts(cid, j, "unknown-cb:", targetSym, "", "") {
 				didChange = true
 			}
-			if s.setBase(uid, "unknown-cb:"+targetSym, "") {
+			if s.setBaseParts(uid, "unknown-cb:", targetSym, "", "") {
 				didChange = true
 			}
 			return didChange
 		}
-		if s.maySusp[tid] && s.markParamArgSusp(cid, j, "cb:"+targetSym, "fn:"+targetSym) {
+		if s.maySusp[tid] && s.markParamArgSuspParts(cid, j, "cb:", targetSym, "fn:", targetSym) {
 			didChange = true
 		}
 		if s.baseMaySusp[tid] {
-			if s.setBase(uid, "cb:"+targetSym, "fn:"+targetSym) {
+			if s.setBaseParts(uid, "cb:", targetSym, "fn:", targetSym) {
 				didChange = true
 			}
 		} else if s.factoryOwner[tid] >= 0 && s.factoryOwnerMask[tid] != 0 {
@@ -357,7 +357,7 @@ func (s *maySuspendSolver) applyCalleeFuncArg(
 				didChange = true
 			}
 		} else if s.maySusp[tid] {
-			if s.setBase(uid, "cb:"+targetSym, "fn:"+targetSym) {
+			if s.setBaseParts(uid, "cb:", targetSym, "fn:", targetSym) {
 				didChange = true
 			}
 		}
@@ -376,14 +376,14 @@ func (s *maySuspendSolver) applyCalleeFuncArg(
 	}
 	suspSig, sk := s.paramSigIsSusp(cid, j)
 	if suspSig {
-		srcKey, label := "", "dynamic-cb:"+calleeLabel
+		lblPrefix, lblSym, nextPrefix, nextSym := "dynamic-cb:", calleeLabel, "", ""
 		if sk != "" {
-			srcKey, label = "sig:"+sk, "funcsig:"+sk
+			lblPrefix, lblSym, nextPrefix, nextSym = "funcsig:", sk, "sig:", sk
 		}
-		if s.markParamArgSusp(cid, j, label, srcKey) {
+		if s.markParamArgSuspParts(cid, j, lblPrefix, lblSym, nextPrefix, nextSym) {
 			didChange = true
 		}
-		if s.setBase(uid, label, srcKey) {
+		if s.setBaseParts(uid, lblPrefix, lblSym, nextPrefix, nextSym) {
 			didChange = true
 		}
 	}
@@ -412,11 +412,11 @@ func (s *maySuspendSolver) feedFactoryArgs(uid, cid int, fMask uint64, e goir.Pa
 			}
 			tid, okT := s.funcID[targetSym]
 			if !okT {
-				if s.markParamArgSusp(cid, j, "unknown-cb:"+targetSym, "") {
+				if s.markParamArgSuspParts(cid, j, "unknown-cb:", targetSym, "", "") {
 					changed = true
 				}
 			} else if s.maySusp[tid] {
-				if s.markParamArgSusp(cid, j, "cb:"+targetSym, "fn:"+targetSym) {
+				if s.markParamArgSuspParts(cid, j, "cb:", targetSym, "fn:", targetSym) {
 					changed = true
 				}
 			}

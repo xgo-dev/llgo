@@ -497,12 +497,6 @@ func (a *symAccumulator) add(rawName, section, category string, size uint64) {
 	if !ok {
 		pkg := a.res.resolvePackage(rawName)
 		mod := a.res.resolveModule(rawName)
-		if kind, isMeta := MetadataKind(name); isMeta && (pkg == "" || strings.HasPrefix(pkg, "rtti.") || strings.HasPrefix(pkg, "itab.")) {
-			pkg = kind
-			if mod == "" || strings.HasPrefix(mod, "rtti.") || strings.HasPrefix(mod, "itab.") {
-				mod = kind
-			}
-		}
 		s = &Symbol{
 			Name:     name,
 			Package:  pkg,

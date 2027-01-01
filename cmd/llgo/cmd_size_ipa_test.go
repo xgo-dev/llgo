@@ -7,6 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/objpcln"
+	"github.com/xgo-dev/llgo/internal/sizereport"
 )
 
 func writeSizeIPATestApp(t *testing.T) string {
@@ -289,5 +293,116 @@ func TestCLIIPAWhyTextAndJSON(t *testing.T) {
 	}
 	if !foundFastCalc {
 		t.Errorf("expected main.fastCalc in --attr=PkgInternal results: %+v", pkgIntView.Functions)
+	}
+}
+
+func TestSizeWindowsPEPCLNFallbackAndFlags(t *testing.T) {
+	// Simulate an lld-link Windows PE executable: valid PE sections with 0 COFF
+	// symbols, paired with an embedded .llgo_pcln table and IPA diagnostics.
+	rep := &sizereport.Report{
+		Binary:   "app.exe",
+		Format:   "pe",
+		Level:    sizereport.LevelPackage,
+		FileSize: 4096,
+		Total:    sizereport.Module{Code: 1000, ROData: 256, Data: 64, BSS: 128},
+		Modules: map[string]*sizereport.Module{
+			"(unknown .text)":  {Name: "(unknown .text)", Code: 1000},
+			"(unknown .rdata)": {Name: "(unknown .rdata)", ROData: 256},
+			"(unknown .data)":  {Name: "(unknown .data)", Data: 64},
+			"(unknown .bss)":   {Name: "(unknown .bss)", BSS: 128},
+		},
+		Sections: []sizereport.Section{
+			{Name: ".text", Category: sizereport.CatText, Size: 1000, Alloc: true},
+			{Name: ".rdata", Category: sizereport.CatROData, Size: 256, Alloc: true},
+			{Name: ".llgo_pcln", Category: sizereport.CatPCLN, Size: 192, Alloc: true},
+			{Name: ".bss", Category: sizereport.CatBSS, Size: 128, Alloc: true},
+			{Name: ".data", Category: sizereport.CatData, Size: 64, Alloc: true},
+		},
+	}
+	pcln := &objpcln.SymbolTable{
+		Entries: []objpcln.SymbolEntry{
+			{LinkedPC: 0x1000, FnSize: 120, Payload: &objpcln.DecodedPayload{GoName: "main.main"}},
+			{LinkedPC: 0x1100, FnSize: 300, Payload: &objpcln.DecodedPayload{GoName: "main.handleJob"}},
+			{LinkedPC: 0x1300, FnSize: 96, Flags: objpcln.FlagWrapper, Payload: &objpcln.DecodedPayload{GoName: "main.handleJob"}},
+			{LinkedPC: 0x1400, FnSize: 180, Payload: &objpcln.DecodedPayload{GoName: "main.(*Box[int]).Accum"}},
+			{LinkedPC: 0x1500, FnSize: 210, Payload: &objpcln.DecodedPayload{GoName: "main.(*Box[string]).Accum"}},
+			{LinkedPC: 0x1600, FnSize: 94, Payload: &objpcln.DecodedPayload{GoName: "runtime.gopark"}},
+		},
+	}
+	diag := &ipa.ProgramDiag{
+		Pkgs: map[string]*ipa.PkgDiag{
+			"main": {PkgPath: "main", Reachable: true, FuncCount: 4, SuspendCount: 2, ReachChain: []string{"main [entry]"}},
+		},
+		Funcs: map[string]*ipa.FuncDiag{
+			"main.handleJob": {
+				Sym:          "main.handleJob",
+				PkgPath:      "main",
+				Reachable:    true,
+				MaySuspend:   true,
+				ReachChain:   []string{"main.main [entry]", "main.handleJob [calls]"},
+				SuspendChain: []string{"fn:main.handleJob [call:runtime.gopark]", "fn:runtime.gopark [local-suspend]"},
+			},
+			"(*main.Box[int]).Accum": {
+				Sym:        "(*main.Box[int]).Accum",
+				PkgPath:    "main",
+				Reachable:  true,
+				ReachChain: []string{"main.main [entry]", "(*main.Box[int]).Accum [calls]"},
+			},
+		},
+	}
+	srPkgs := []sizereport.Package{
+		{Path: "main", Module: "example.com/winapp"},
+		{Path: "runtime", Module: "std"},
+	}
+
+	// 1. Package-level filtered view with --why --top=0 (unlimited).
+	fl := &sizeCLIFlags{why: true, top: 0, pkgPat: "main"}
+	view := buildSizeDiagView(rep, "main", "main", sizereport.LevelPackage, srPkgs, fl, diag, pcln)
+	if len(view.Packages) != 1 || view.Packages[0].Name != "main" || view.Packages[0].Code != 906 {
+		t.Fatalf("PE PCLN package synthesis = %+v, want single main bucket with 906 code bytes", view.Packages)
+	}
+	if len(view.Sections) != 5 {
+		t.Fatalf("-top=0 expected all 5 sections, got %d", len(view.Sections))
+	}
+	if view.WhyDetails == nil || view.WhyDetails.Coro.SplitFuncCount != 1 || view.WhyDetails.Coro.SingleBodyBytes != 96 {
+		t.Fatalf("PE PCLN coro split attribution = %+v", view.WhyDetails)
+	}
+	if len(view.WhyDetails.Coro.TopFunctions) != 1 || len(view.WhyDetails.Coro.TopFunctions[0].SuspendChain) == 0 {
+		t.Fatalf("PE PCLN coro top func missing SuspendChain: %+v", view.WhyDetails.Coro.TopFunctions)
+	}
+	if view.WhyDetails.Generics.GroupCount != 1 || view.WhyDetails.Generics.InstanceCount != 2 {
+		t.Fatalf("PE PCLN generics = %+v, want GroupCount=1 InstanceCount=2", view.WhyDetails.Generics)
+	}
+	// Verify PCLN method name main.(*Box[int]).Accum resolves IPA ReachChain via lookupFuncDiag.
+	var foundBoxReach bool
+	for _, s := range view.Symbols {
+		if s.Name == "main.(*Box[int]).Accum" && len(s.ReachChain) > 0 {
+			foundBoxReach = true
+		}
+	}
+	if !foundBoxReach {
+		t.Fatalf("expected PCLN method main.(*Box[int]).Accum to resolve IPA ReachChain: %+v", view.Symbols)
+	}
+
+	// 2. Module-level synthesis + exact -top=2 truncation on sections & buckets.
+	flMod := &sizeCLIFlags{why: false, top: 2}
+	modView := buildSizeDiagView(rep, "main", "main", sizereport.LevelModule, srPkgs, flMod, nil, pcln)
+	if len(modView.Sections) != 2 {
+		t.Fatalf("-top=2 expected exactly 2 sections, got %d", len(modView.Sections))
+	}
+	if len(modView.Packages) != 2 || modView.Packages[0].Name != "example.com/winapp" {
+		t.Fatalf("PE PCLN module synthesis = %+v, want example.com/winapp first", modView.Packages)
+	}
+
+	// 3. Passing -why with a pre-built binary path must fail with clear exit 2 error.
+	t.Setenv("LLGOENV", "off")
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	code := runCLI([]string{"size", "--why", exePath}, nil, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "-why requires Go source packages") {
+		t.Fatalf("llgo size --why <binary> = (code=%d, stderr=%q), want exit 2 clear error", code, errBuf.String())
 	}
 }

@@ -476,14 +476,14 @@ func (a *analyzeState) markPkgInternalFuncs() {
 	if a.diag != nil {
 		extReason = make(map[string]string)
 	}
-	mark := func(sym, why string) {
+	mark := func(sym, prefix, detail string) {
 		if sym == "" {
 			return
 		}
 		extRef[sym] = true
 		if extReason != nil {
 			if _, exists := extReason[sym]; !exists {
-				extReason[sym] = why
+				extReason[sym] = prefix + detail
 			}
 		}
 	}
@@ -497,12 +497,12 @@ func (a *analyzeState) markPkgInternalFuncs() {
 				return
 			}
 			if rec, ok := a.funcBySym[ref]; ok && rec.pkgPath != pkgPath {
-				mark(ref, "cross-pkg-ref:"+pkgPath)
+				mark(ref, "cross-pkg-ref:", pkgPath)
 			}
 		}
 		if r := s.Reach; r != nil {
 			for _, sym := range r.AsmRefs {
-				mark(sym, "asm-ref:"+pkgPath)
+				mark(sym, "asm-ref:", pkgPath)
 			}
 			for _, refs := range r.SymbolRefs {
 				for _, ref := range refs {
@@ -534,7 +534,7 @@ func (a *analyzeState) markPkgInternalFuncs() {
 					return
 				}
 				if publishedInl {
-					mark(ref, "inline-candidate-ref:"+fs.Sym)
+					mark(ref, "inline-candidate-ref:", fs.Sym)
 					return
 				}
 				markIfCrossPkg(ref)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -138,14 +139,37 @@ type sizeDiagView struct {
 func buildSizeDiagView(
 	rep *sizereport.Report,
 	displayName, entryPkg, level string,
+	srPkgs []sizereport.Package,
 	fl *sizeCLIFlags,
 	diag *ipa.ProgramDiag,
 	pclnTab *objpcln.SymbolTable,
 ) *sizeDiagView {
-	inlinedBySym, pclnInlinedSites := indexPCLNInlines(pclnTab)
 	symbols := rep.Symbols
-	if len(symbols) == 0 && pclnTab != nil && len(pclnTab.Entries) > 0 {
-		symbols = synthesizeSymbolsFromPCLN(pclnTab)
+	usedPCLNFallback := false
+	if pclnTab != nil && len(pclnTab.Entries) > 0 {
+		textSyms := 0
+		for _, s := range symbols {
+			if s.Category == sizereport.CatText {
+				textSyms++
+			}
+		}
+		if textSyms == 0 || textSyms*4 < len(pclnTab.Entries) {
+			pclnSyms := synthesizeSymbolsFromPCLN(pclnTab, srPkgs, diag)
+			if len(pclnSyms) > 0 {
+				merged := make([]sizereport.Symbol, 0, len(pclnSyms)+len(symbols))
+				merged = append(merged, pclnSyms...)
+				for _, s := range symbols {
+					if s.Category != sizereport.CatText {
+						merged = append(merged, s)
+					}
+				}
+				slices.SortFunc(merged, func(a, b sizereport.Symbol) int {
+					return cmp.Or(cmp.Compare(b.Size, a.Size), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Section, b.Section))
+				})
+				symbols = merged
+				usedPCLNFallback = true
+			}
+		}
 	}
 
 	view := &sizeDiagView{
@@ -181,7 +205,7 @@ func buildSizeDiagView(
 		})
 	}
 	for i, s := range rep.Sections {
-		if fl.top > 0 && i >= max(fl.top, 12) {
+		if fl.top > 0 && i >= fl.top {
 			break
 		}
 		view.Sections = append(view.Sections, sizeSectionView{
@@ -194,31 +218,52 @@ func buildSizeDiagView(
 		})
 	}
 
-	coroSummary := sizereport.SummarizeCoro(symbols)
-	coroByBase := make(map[string]sizereport.CoroFuncOverhead, len(coroSummary.Functions))
-	coroByPkg := make(map[string]uint64)
-	for _, cf := range coroSummary.Functions {
-		coroByBase[cf.BaseSymbol] = cf
-		if cf.Package != "" {
-			coroByPkg[cf.Package] += cf.ResumeBytes
+	var (
+		inlinedBySym     map[string][]string
+		pclnInlinedSites int
+		coroSummary      sizereport.CoroSummary
+		coroByBase       map[string]sizereport.CoroFuncOverhead
+		coroByPkg        map[string]uint64
+		rttiByPkg        map[string]uint64
+		genGroupsAll     []sizereport.GenericGroup
+		genCountByBase   map[string]int
+	)
+	if fl.why {
+		inlinedBySym, pclnInlinedSites = indexPCLNInlines(pclnTab)
+		coroSummary = sizereport.SummarizeCoro(symbols)
+		coroByBase = make(map[string]sizereport.CoroFuncOverhead, len(coroSummary.Functions))
+		coroByPkg = make(map[string]uint64)
+		for _, cf := range coroSummary.Functions {
+			coroByBase[cf.BaseSymbol] = cf
+			if cf.Package != "" {
+				coroByPkg[cf.Package] += cf.ResumeBytes
+			}
 		}
-	}
-	rttiByPkg := make(map[string]uint64)
-	for _, s := range symbols {
-		if _, ok := sizereport.MetadataKind(s.Name); ok && s.Package != "" {
-			rttiByPkg[s.Package] += s.Size
+		rttiByPkg = make(map[string]uint64)
+		for _, s := range symbols {
+			if _, ok := sizereport.MetadataKind(s.Name); ok {
+				bucket := s.Package
+				if level == sizereport.LevelModule && s.Module != "" {
+					bucket = s.Module
+				}
+				if bucket != "" {
+					rttiByPkg[bucket] += s.Size
+				}
+			}
 		}
-	}
-
-	genGroupsAll := sizereport.GroupGenerics(symbols)
-	genCountByBase := make(map[string]int, len(genGroupsAll))
-	for _, g := range genGroupsAll {
-		genCountByBase[g.Base] = g.Count
+		genGroupsAll = sizereport.GroupGenerics(symbols)
+		genCountByBase = make(map[string]int, len(genGroupsAll))
+		for _, g := range genGroupsAll {
+			genCountByBase[g.Base] = g.Count
+		}
 	}
 
 	// Build package / module buckets (skipped only when level == full).
 	if level != sizereport.LevelFull {
 		mods := rep.SortedModules()
+		if usedPCLNFallback {
+			mods = synthesizeModulesFromPCLN(rep, symbols, level)
+		}
 		bucketDenom := rep.Total.Flash()
 		if bucketDenom == 0 {
 			bucketDenom = rep.FileSize
@@ -263,9 +308,9 @@ func buildSizeDiagView(
 	if symDenom == 0 {
 		symDenom = rep.FileSize
 	}
-	bssLimit := minPositive(fl.top, 5)
-	if fl.top > 0 && bssLimit > 5 {
-		bssLimit = 5
+	bssLimit := 0 // 0 = unlimited when fl.top == 0
+	if fl.top > 0 {
+		bssLimit = min(fl.top, 5)
 	}
 	for _, s := range symbols {
 		if fl.pkgPat != "" && !matchDiagPattern(s.Package, fl.pkgPat) && !matchDiagPattern(s.Module, fl.pkgPat) {
@@ -275,7 +320,7 @@ func buildSizeDiagView(
 			continue
 		}
 		if s.Category == sizereport.CatBSS && fl.symPat == "" {
-			if len(view.BSSSymbols) < bssLimit {
+			if bssLimit == 0 || len(view.BSSSymbols) < bssLimit {
 				bv := sizeSymbolView{
 					Name:     s.Name,
 					Package:  s.Package,
@@ -345,20 +390,21 @@ func buildSizeDiagView(
 				SplitSyms:   cf.SplitSyms,
 			}
 			if diag != nil {
-				if fd := diag.Func(cf.BaseSymbol); fd != nil && len(fd.SuspendChain) > 0 {
+				if fd := lookupFuncDiag(diag, cf.BaseSymbol); fd != nil && len(fd.SuspendChain) > 0 {
 					entry.SuspendChain = fd.SuspendChain
 				}
 			}
 			why.Coro.TopFunctions = append(why.Coro.TopFunctions, entry)
 		}
 		if diag != nil {
-			roots, _ := diag.TaintHubs("MaySuspend", minPositive(fl.top, 8))
+			roots, _ := diag.TaintHubs("MaySuspend", fl.top)
 			why.Coro.TopSuspendRoots = roots
 		}
 
 		var filteredGen []sizereport.GenericGroup
 		var totalGenBytes uint64
 		var totalGenInsts int
+		var matchedGroups int
 		for _, g := range genGroupsAll {
 			if fl.pkgPat != "" && !matchDiagPattern(g.Package, fl.pkgPat) {
 				continue
@@ -366,6 +412,7 @@ func buildSizeDiagView(
 			if fl.symPat != "" && !matchDiagPattern(g.Base, fl.symPat) {
 				continue
 			}
+			matchedGroups++
 			totalGenBytes += g.TotalSize
 			totalGenInsts += g.Count
 			if fl.top == 0 || len(filteredGen) < fl.top {
@@ -374,7 +421,7 @@ func buildSizeDiagView(
 		}
 		why.Generics = sizeGenericsWhyView{
 			TotalBytes:    totalGenBytes,
-			GroupCount:    len(genGroupsAll),
+			GroupCount:    matchedGroups,
 			InstanceCount: totalGenInsts,
 			TextPercent:   pctOf(totalGenBytes, rep.Total.Code),
 			Groups:        filteredGen,
@@ -432,7 +479,7 @@ func populateSymbolWhy(
 		sv.InlinedCallees = inls
 	}
 	if diag != nil {
-		if fd := diag.Func(lookupSym); fd != nil && fd.Reachable {
+		if fd := lookupFuncDiag(diag, lookupSym); fd != nil && fd.Reachable {
 			sv.ReachChain = fd.ReachChain
 			sv.MaySuspend = fd.MaySuspend
 			sv.SuspendChain = fd.SuspendChain
@@ -442,82 +489,11 @@ func populateSymbolWhy(
 	}
 }
 
-func indexPCLNInlines(st *objpcln.SymbolTable) (map[string][]string, int) {
-	if st == nil || len(st.Entries) == 0 {
-		return nil, 0
-	}
-	out := make(map[string][]string)
-	totalSites := 0
-	for _, e := range st.Entries {
-		if e.Payload == nil || e.Payload.GoName == "" {
-			continue
-		}
-		totalSites += len(e.Payload.InlRanges)
-		if len(e.Payload.InlNames) == 0 {
-			continue
-		}
-		var callees []string
-		for _, n := range e.Payload.InlNames {
-			if n != "" && n != e.Payload.GoName {
-				callees = append(callees, n)
-			}
-		}
-		if len(callees) > 0 {
-			slices.Sort(callees)
-			out[e.Payload.GoName] = slices.Compact(callees)
-		}
-	}
-	return out, totalSites
-}
-
-func synthesizeSymbolsFromPCLN(st *objpcln.SymbolTable) []sizereport.Symbol {
-	out := make([]sizereport.Symbol, 0, len(st.Entries))
-	for _, e := range st.Entries {
-		if e.Payload == nil || e.Payload.GoName == "" || e.FnSize == 0 {
-			continue
-		}
-		name := sizereport.CanonicalSymbol(e.Payload.GoName)
-		pkg := pkgFromSymFallback(name)
-		out = append(out, sizereport.Symbol{
-			Name:     name,
-			Package:  pkg,
-			Module:   pkg,
-			Section:  "pcln",
-			Category: sizereport.CatText,
-			Size:     uint64(e.FnSize),
-		})
-	}
-	return out
-}
-
-func pkgFromSymFallback(sym string) string {
-	s := sym
-	if strings.HasPrefix(s, "(") {
-		if end := strings.Index(s, ")."); end > 1 {
-			s = strings.TrimPrefix(s[1:end], "*")
-		}
-	}
-	if br := strings.IndexByte(s, '['); br > 0 {
-		s = s[:br]
-	}
-	if dot := strings.LastIndexByte(s, '.'); dot > 0 {
-		return s[:dot]
-	}
-	return s
-}
-
 func pctOf(part, total uint64) float64 {
 	if total == 0 || part == 0 {
 		return 0
 	}
 	return float64(part) * 100 / float64(total)
-}
-
-func minPositive(v, fallback int) int {
-	if v > 0 {
-		return v
-	}
-	return fallback
 }
 
 func matchDiagPattern(value, pattern string) bool {

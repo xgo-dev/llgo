@@ -5,6 +5,33 @@ package sizereport
 
 import "strings"
 
+// SymbolResolver maps raw symbol names to package and module names using the
+// exact same attribution rules as Analyze.
+type SymbolResolver struct {
+	res *nameResolver
+}
+
+// NewSymbolResolver constructs a reusable symbol-to-package/module resolver.
+func NewSymbolResolver(pkgs []Package) *SymbolResolver {
+	return &SymbolResolver{res: newNameResolver(LevelPackage, pkgs)}
+}
+
+// ResolvePackage returns the owning Go package path (or synthetic bucket) for sym.
+func (s *SymbolResolver) ResolvePackage(sym string) string {
+	if s == nil || s.res == nil {
+		return moduleNameFromSymbol(sym)
+	}
+	return s.res.resolvePackage(sym)
+}
+
+// ResolveModule returns the owning Go module path (or synthetic bucket) for sym.
+func (s *SymbolResolver) ResolveModule(sym string) string {
+	if s == nil || s.res == nil {
+		return moduleNameFromSymbol(sym)
+	}
+	return s.res.resolveModule(sym)
+}
+
 // nameResolver maps symbol names to aggregation buckets based on the requested level.
 type nameResolver struct {
 	level       string
@@ -184,7 +211,49 @@ func trimSymbolForMatch(sym string) string {
 	if idx := strings.Index(name, "@"); idx >= 0 {
 		name = name[:idx]
 	}
+	if inner, ok := unwrapMetadataOwner(name); ok {
+		return inner
+	}
 	return unwrapMethodReceiver(name)
+}
+
+func unwrapMetadataOwner(sym string) (string, bool) {
+	var rest string
+	switch {
+	case strings.HasPrefix(sym, "rtti.type."):
+		rest = sym[len("rtti.type."):]
+	case strings.HasPrefix(sym, "rtti.thunk."):
+		rest = sym[len("rtti.thunk."):]
+	case strings.HasPrefix(sym, "rtti.promoted."):
+		rest = sym[len("rtti.promoted."):]
+	case strings.HasPrefix(sym, "rtti.eq."):
+		rest = sym[len("rtti.eq."):]
+	case strings.HasPrefix(sym, "itab."):
+		rest = sym[len("itab."):]
+		if comma := strings.IndexByte(rest, ','); comma > 0 {
+			rest = rest[:comma]
+		}
+	default:
+		return "", false
+	}
+	rest = unwrapMethodReceiver(rest)
+	for len(rest) > 0 {
+		if rest[0] == '*' {
+			rest = rest[1:]
+			continue
+		}
+		if rest[0] == '[' {
+			if closeIdx := strings.IndexByte(rest, ']'); closeIdx > 0 {
+				rest = rest[closeIdx+1:]
+				continue
+			}
+		}
+		break
+	}
+	if rest == "" {
+		return "", false
+	}
+	return rest, true
 }
 
 func unwrapMethodReceiver(sym string) string {

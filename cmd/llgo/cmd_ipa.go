@@ -33,7 +33,7 @@ func (f *ipaCLIFlags) bind(fs *flag.FlagSet) {
 	fs.BoolVar(&f.why, "why", false, "print exact causal propagation chains, interface receiver sets, and capability triggers")
 	fs.StringVar(&f.funcPat, "func", "", "filter functions by symbol substring or glob pattern")
 	fs.StringVar(&f.pkgPat, "pkg", "", "filter functions by package substring or glob pattern")
-	fs.StringVar(&f.attr, "attr", "", "filter functions by IPA attribute (MaySuspend, NoSuspend, MaySafepoint, MayPanic, MayRecover, MayAlloc, MayAtomic, PureLeaf, NoEscape, PkgInternal)")
+	fs.StringVar(&f.attr, "attr", "", "filter functions by IPA attribute (MaySuspend|NoSuspend, MaySafepoint|NoSafepoint, MayPanic|NoPanic, MayRecover|NoRecover, MayAlloc|NoAlloc, MayAtomic|NoAtomic, PureLeaf, NoEscape|MayEscape, PkgInternal)")
 	fs.IntVar(&f.top, "top", 20, "maximum functions and taint hubs to display (0 for all)")
 	fs.BoolVar(&f.all, "all", false, "include all reachable packages instead of only the entry package when no filter is specified")
 	fs.StringVar(&f.format, "format", "", "output format: text or json (default: text)")
@@ -359,14 +359,12 @@ func buildIPADiagView(diag *ipa.ProgramDiag, entryPkg, taintAttr string, fl *ipa
 			cmp.Compare(a.SlotKey, b.SlotKey),
 		)
 	})
-	slotLimit := minPositive(fl.top, 10)
-	if len(slots) > slotLimit {
-		slots = slots[:slotLimit]
+	if fl.top > 0 && len(slots) > fl.top {
+		slots = slots[:fl.top]
 	}
 	view.IfaceSlots = slots
 
-	hubLimit := minPositive(fl.top, 10)
-	view.TaintRoots, view.TaintHubs = diag.TaintHubs(taintAttr, hubLimit)
+	view.TaintRoots, view.TaintHubs = diag.TaintHubs(taintAttr, fl.top)
 	return view
 }
 

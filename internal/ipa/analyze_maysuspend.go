@@ -44,14 +44,50 @@ func (s *maySuspendSolver) markParamArgSusp(uid int, pIdx uint8, label, nextKey 
 	}
 	s.actualArgMaySusp[uid] |= bit
 	if s.a.trace != nil && label != "" {
-		k := (uint64(uid) << 6) | uint64(pIdx)
-		if s.paramArgLabel == nil {
-			s.paramArgLabel = make(map[uint64]string)
-			s.paramArgNext = make(map[uint64]string)
+		s.storeParamArgTrace(uid, pIdx, label, nextKey)
+	}
+	return true
+}
+
+func (s *maySuspendSolver) markParamArgSuspParts(uid int, pIdx uint8, lblPrefix, lblSym, nextPrefix, nextSym string) bool {
+	bit := uint64(1) << pIdx
+	if s.actualArgMaySusp[uid]&bit != 0 {
+		return false
+	}
+	s.actualArgMaySusp[uid] |= bit
+	if s.a.trace != nil && lblPrefix != "" {
+		nextKey := ""
+		if nextPrefix != "" {
+			nextKey = nextPrefix + nextSym
 		}
-		if _, exists := s.paramArgLabel[k]; !exists {
-			s.paramArgLabel[k] = label
-			s.paramArgNext[k] = nextKey
+		s.storeParamArgTrace(uid, pIdx, lblPrefix+lblSym, nextKey)
+	}
+	return true
+}
+
+func (s *maySuspendSolver) storeParamArgTrace(uid int, pIdx uint8, label, nextKey string) {
+	k := (uint64(uid) << 6) | uint64(pIdx)
+	if s.paramArgLabel == nil {
+		s.paramArgLabel = make(map[uint64]string)
+		s.paramArgNext = make(map[uint64]string)
+	}
+	if _, exists := s.paramArgLabel[k]; !exists {
+		s.paramArgLabel[k] = label
+		s.paramArgNext[k] = nextKey
+	}
+}
+
+func (s *maySuspendSolver) setBaseParts(uid int, lblPrefix, lblSym, nextPrefix, nextSym string) bool {
+	if s.baseMaySusp[uid] {
+		return false
+	}
+	s.baseMaySusp[uid] = true
+	if s.a.trace != nil {
+		lbl := lblPrefix + lblSym
+		if nextPrefix == "" {
+			s.a.trace.recordFuncSeed(s.reachFuncs[uid].fs.Sym, lbl)
+		} else {
+			s.a.trace.recordFuncEdge(s.reachFuncs[uid].fs.Sym, lbl, nextPrefix+nextSym)
 		}
 	}
 	return true
@@ -564,11 +600,11 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 				if slots := uIfaceMap[k]; len(slots) > 0 {
 					for _, ref := range slots {
 						if si, okS := s.slotID[ref.slotKey]; !okS || s.slotMaySusp[si] {
-							nextKey := ""
+							nextPrefix := ""
 							if okS {
-								nextKey = "slot:" + ref.slotKey
+								nextPrefix = "slot:"
 							}
-							if s.markParamArgSusp(uid, k, "iface:"+ref.slotKey, nextKey) {
+							if s.markParamArgSuspParts(uid, k, "iface:", ref.slotKey, nextPrefix, ref.slotKey) {
 								changed = true
 							}
 							break
@@ -577,11 +613,11 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 					continue
 				}
 				if suspSig, sk := s.paramSigIsSusp(uid, k); suspSig {
-					lbl, nextKey := "param-cb-susp", ""
 					if sk != "" {
-						lbl, nextKey = "funcsig:"+sk, "sig:"+sk
-					}
-					if s.markParamArgSusp(uid, k, lbl, nextKey) {
+						if s.markParamArgSuspParts(uid, k, "funcsig:", sk, "sig:", sk) {
+							changed = true
+						}
+					} else if s.markParamArgSusp(uid, k, "param-cb-susp", "") {
 						changed = true
 					}
 				}
@@ -597,11 +633,11 @@ func (s *maySuspendSolver) stepFunc(uid int, rec funcRecord) bool {
 				}
 				fMask &^= bit
 				if suspSig, sk := s.paramSigIsSusp(uid, k); suspSig {
-					lbl, nextKey := "factory-param-susp", ""
 					if sk != "" {
-						lbl, nextKey = "funcsig:"+sk, "sig:"+sk
-					}
-					if s.markParamArgSusp(uid, k, lbl, nextKey) {
+						if s.markParamArgSuspParts(uid, k, "funcsig:", sk, "sig:", sk) {
+							changed = true
+						}
+					} else if s.markParamArgSusp(uid, k, "factory-param-susp", "") {
 						changed = true
 					}
 				}

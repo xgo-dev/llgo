@@ -131,3 +131,48 @@ func TestAnalyzeDetailsMachOELFAndSummaries(t *testing.T) {
 		t.Fatalf("unexpected metadata summary: %+v", smeta)
 	}
 }
+
+func TestRTTIPerPackageAttribution(t *testing.T) {
+	pkgs := []Package{
+		{Path: "example.com/app", Module: "example.com/mod"},
+		{Path: "main", Module: "example.com/mod"},
+	}
+	res := NewSymbolResolver(pkgs)
+	cases := []struct {
+		sym      string
+		wantPkg  string
+		wantMod  string
+		wantKind string
+	}{
+		{"rtti.type.example.com/app.Box", "example.com/app", "example.com/mod", "rtti-type"},
+		{"rtti.type.*example.com/app.Box", "example.com/app", "example.com/mod", "rtti-type"},
+		{"rtti.thunk.(*example.com/app.Box).Get", "example.com/app", "example.com/mod", "rtti-helper"},
+		{"rtti.promoted.example.com/app.Wrap.Catch", "example.com/app", "example.com/mod", "rtti-helper"},
+		{"rtti.eq.main.Pair", "main", "example.com/mod", "rtti-helper"},
+		{"itab.*example.com/app.Box,io.Reader", "example.com/app", "example.com/mod", "itab"},
+		{"rtti.gcdata.0102", "(rtti)", "(rtti)", "rtti-gc"},
+		{"rtti.llgo.noscan.16", "(rtti)", "(rtti)", "rtti-gc"},
+		{"rtti.type.int", "(rtti)", "(rtti)", "rtti-type"},
+	}
+	acc := newSymAccumulator(newNameResolver(LevelPackage, pkgs))
+	for _, tc := range cases {
+		if got := res.ResolvePackage(tc.sym); got != tc.wantPkg {
+			t.Errorf("ResolvePackage(%q) = %q, want %q", tc.sym, got, tc.wantPkg)
+		}
+		if got := res.ResolveModule(tc.sym); got != tc.wantMod {
+			t.Errorf("ResolveModule(%q) = %q, want %q", tc.sym, got, tc.wantMod)
+		}
+		if kind, ok := MetadataKind(tc.sym); !ok || kind != tc.wantKind {
+			t.Errorf("MetadataKind(%q) = (%q, %v), want (%q, true)", tc.sym, kind, ok, tc.wantKind)
+		}
+		acc.add(tc.sym, "__const", CatROData, 64)
+	}
+	syms := acc.sorted()
+	if len(syms) != len(cases) {
+		t.Fatalf("accumulated %d symbols, want %d", len(syms), len(cases))
+	}
+	meta := SummarizeMetadata(&Report{Symbols: syms})
+	if meta.RTTISymbolBytes != uint64(len(cases)*64) || meta.RTTIItabBytes != 64 || meta.RTTIGCBytes != 128 {
+		t.Fatalf("unexpected RTTI metadata totals: %+v", meta)
+	}
+}
