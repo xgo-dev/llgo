@@ -103,6 +103,9 @@ func gcWaitFinalizersAfterGC(prevQueued uint64) {
 	lastYieldDurNs := int64(0)
 	for {
 		gcSTWCheck()
+		if rtDSimOn {
+			dsimOnFinalizerDrain(target, done)
+		}
 		gcFinLock.lock()
 		curDone := gcFinDone
 		curFinG := gcFinG

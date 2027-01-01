@@ -148,6 +148,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/toolcompile":     {allowedModuleImports: []string{"directive", "target", "toolchain", "types", "internal/diskcache"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
+	"internal/dsim":            {stdlibOnly: true},
 	"internal/irgate":          {stdlibOnly: true},
 	"internal/audit":           {stdlibOnly: true},
 }

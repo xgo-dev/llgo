@@ -598,6 +598,9 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool, mode uintptr) unsa
 			return p
 		}
 		p, dirty := gcAllocSmallRefill(mp, cls, ns, canCollect, needZero)
+		if rtDSimOn && canCollect {
+			dsimOnGCAllocSlow(mp, elemSize)
+		}
 		if needZero && dirty {
 			memclrNoHeapPointers(p, size)
 			dirty = false
@@ -641,6 +644,9 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool, mode uintptr) unsa
 		}
 	}
 	p, dirty := gcAllocLarge(mp, size, ns, needZero)
+	if rtDSimOn && canCollect {
+		dsimOnGCAllocSlow(mp, spanBytes)
+	}
 	if rate := gcMProfRate(); rate > 0 {
 		if profSize := gcMProfSize(size, spanBytes, noscan); gcMProfCharge(mp, profSize, rate, false) {
 			gcMProfSample(mp, p, profSize, rate)
