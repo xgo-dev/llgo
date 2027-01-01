@@ -21,8 +21,8 @@
 #     C files without a host path are listed with a reason in the ccov
 #     manifest).
 #
-# The full run adds the chip-tagged host test sweeps (`-tags esp32c3` and
-# `-tags esp32s3` coverage-gated, `-tags esp32s31` listed like the old branch),
+# The full run adds the chip-tagged host test sweeps (`-tags esp32c3`,
+# `-tags esp32s3` and `-tags esp32s31`, all coverage-gated),
 # an llgo build matrix of `_demo/esp-hello-dev` and `_demo/esp-periph-dev`
 # (gpio + i2c + spi + uart plus link probes for wdt/twai/lpcore/core1/fs/nvs/sdcard/usbhost/lcd/camera/sleep/pm)
 # across the ESP32-C3/S3/S31 targets, and the
@@ -263,12 +263,12 @@ if [[ "$quick" != 1 ]]; then
 	fi
 
 	echo
-	echo "== esp32s31-tagged host tests (coverage listed, not gated)"
+	echo "== esp32s31-tagged host tests (coverage gated)"
 	if ! go vet -tags esp32s31 ./pkg/esp/...; then
 		echo "VET (esp32s31 tags) FAILED"
 		fail=1
 	fi
-	if ! host_tests esp32s31 esp32s31 0; then
+	if ! host_tests esp32s31 esp32s31 1; then
 		echo "TEST (esp32s31 tags) FAILED"
 		fail=1
 	fi

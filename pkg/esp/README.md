@@ -102,8 +102,8 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
 ```
 
 - Go coverage: `go test -cover ./pkg/esp/...` gates every package with
-  statements at 90%; the same gate runs for `-tags esp32c3` and
-  `-tags esp32s3`, while `-tags esp32s31` is listed without a gate.
+  statements at 90%; the same gate runs for `-tags esp32c3`,
+  `-tags esp32s3` and `-tags esp32s31`.
   The touched compiler/runtime packages (`target`, `internal/dag`,
   `internal/linker`, `internal/firmware`, `internal/crosscompile`,
   `internal/runtime/overlay`, `internal/plan9asm`) get a coverage table
