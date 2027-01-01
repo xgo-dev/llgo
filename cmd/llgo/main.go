@@ -30,9 +30,22 @@ func printMetrics(w io.Writer, m *dag.BuildMetrics) {
 		fmt.Fprintf(w, "llgo: compiler_execs=%d compiler_sent=%d compiler_received=%d compiler_spawn=%s\n", stats.Processes.Load(), stats.BytesSent.Load(), stats.BytesReceived.Load(), time.Duration(stats.SpawnNanos.Load()))
 	}
 	d := m.StageDurations
+	var cacheSuffix strings.Builder
+	if m.SysrootHits > 0 {
+		fmt.Fprintf(&cacheSuffix, " sysroot_hits=%d", m.SysrootHits)
+	}
+	if m.RemoteHits > 0 {
+		fmt.Fprintf(&cacheSuffix, " remote_hits=%d", m.RemoteHits)
+	}
+	if m.RemotePuts > 0 {
+		fmt.Fprintf(&cacheSuffix, " remote_puts=%d", m.RemotePuts)
+	}
+	if m.RemoteErrors > 0 {
+		fmt.Fprintf(&cacheSuffix, " remote_errors=%d", m.RemoteErrors)
+	}
 	fmt.Fprintf(
 		w,
-		"llgo: plan_cache_hit=%v dep_summaries_decoded=%d pkgs_loaded=%d pkgs_stage2=%d spec_rewrites=%d spec_pruned=%d cgus_rebuilt=%d cgus_cache_hit=%d relinked=%v size=%d total=%s (load=%s spec=%s cgo=%s stage1=%s stage2=%s ipa=%s codegen_overhead=%s midend=%s lower=%s asm=%s llvm=%s link=%s)\n",
+		"llgo: plan_cache_hit=%v dep_summaries_decoded=%d pkgs_loaded=%d pkgs_stage2=%d spec_rewrites=%d spec_pruned=%d cgus_rebuilt=%d cgus_cache_hit=%d relinked=%v size=%d total=%s (load=%s spec=%s cgo=%s stage1=%s stage2=%s ipa=%s codegen_overhead=%s midend=%s lower=%s asm=%s llvm=%s link=%s)%s\n",
 		m.PlanCacheHit,
 		m.DepSummariesDecoded,
 		m.PackagesLoaded,
@@ -56,6 +69,7 @@ func printMetrics(w io.Writer, m *dag.BuildMetrics) {
 		d.Plan9Asm,
 		d.LLVM,
 		d.Link,
+		cacheSuffix.String(),
 	)
 }
 
@@ -214,6 +228,7 @@ func init() {
 				bindCleanFlags(fs, &fl)
 			},
 		},
+		cacheCommand(),
 		{
 			name:    "bug",
 			usage:   "llgo bug [-C dir] [-n]",
