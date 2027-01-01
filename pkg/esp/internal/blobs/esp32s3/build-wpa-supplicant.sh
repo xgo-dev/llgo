@@ -22,6 +22,20 @@ if [ ! -d "$IDF_PATH/examples/wifi/scan" ]; then
     exit 1
 fi
 
+# libnet80211.a in the S3 blob set is built from IDF v6.1.1, and the
+# supplicant's struct wpa_funcs ABI changed in v6.1.1 (an extra callback at
+# the end). Building from a v6.1.0 tree produces a blob whose esp_supplicant
+# callback table is 4 bytes short and traps after scan, so require the exact
+# release tag rather than trusting the directory name.
+if ! idf_tag="$(git -C "$IDF_PATH" describe --tags --exact-match 2>/dev/null)"; then
+    echo "error: IDF_PATH=$IDF_PATH is not a git checkout with an exact release tag (need v6.1.1)" >&2
+    exit 1
+fi
+if [ "$idf_tag" != "v6.1.1" ]; then
+    echo "error: IDF_PATH=$IDF_PATH is at $idf_tag; S3 libwpa_supplicant.a requires v6.1.1 (see pkg/esp/internal/blobs/esp32s3/MANIFEST.sha256)" >&2
+    exit 1
+fi
+
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
