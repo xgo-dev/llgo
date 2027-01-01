@@ -34,14 +34,36 @@ func (p *Package) Verify() error {
 				ptrSz = p.wordSize
 			}
 			for ri, rel := range g.relocs {
-				if rel.Sym == "" {
-					return fmt.Errorf("goir: global %q reloc[%d] has empty target sym", g.Sym, ri)
-				}
-				if rel.Kind != GlobalRelocAddr && rel.Kind != GlobalRelocFuncVal && rel.Kind != GlobalRelocFuncAddr {
+				switch rel.Kind {
+				case GlobalRelocAddr, GlobalRelocFuncVal, GlobalRelocFuncAddr:
+					if rel.Sym == "" {
+						return fmt.Errorf("goir: global %q reloc[%d] has empty target sym", g.Sym, ri)
+					}
+					if rel.TypeID != 0 || rel.IfaceTypeID != 0 {
+						return fmt.Errorf("goir: global %q reloc[%d] symbol reloc has unexpected TypeID/IfaceTypeID", g.Sym, ri)
+					}
+					if (rel.Kind == GlobalRelocFuncVal || rel.Kind == GlobalRelocFuncAddr) && rel.Addend != 0 {
+						return fmt.Errorf("goir: global %q reloc[%d] func reloc has non-zero addend %d", g.Sym, ri, rel.Addend)
+					}
+				case GlobalRelocTypeDesc:
+					if rel.Sym != "" || rel.Addend != 0 || rel.IfaceTypeID != 0 {
+						return fmt.Errorf("goir: global %q reloc[%d] invalid type descriptor reloc", g.Sym, ri)
+					}
+					if !p.validGlobalType(uint64(rel.TypeID)) || p.Type(rel.TypeID).Kind() == TypeInterface {
+						return fmt.Errorf("goir: global %q reloc[%d] invalid concrete TypeID %d", g.Sym, ri, rel.TypeID)
+					}
+				case GlobalRelocITab:
+					if rel.Sym != "" || rel.Addend != 0 {
+						return fmt.Errorf("goir: global %q reloc[%d] invalid itab reloc", g.Sym, ri)
+					}
+					if !p.validGlobalType(uint64(rel.TypeID)) || p.Type(rel.TypeID).Kind() == TypeInterface {
+						return fmt.Errorf("goir: global %q reloc[%d] invalid concrete TypeID %d", g.Sym, ri, rel.TypeID)
+					}
+					if !p.validGlobalType(uint64(rel.IfaceTypeID)) || p.Type(rel.IfaceTypeID).Kind() != TypeInterface || p.Type(rel.IfaceTypeID).NumMethods() == 0 {
+						return fmt.Errorf("goir: global %q reloc[%d] invalid interface TypeID %d", g.Sym, ri, rel.IfaceTypeID)
+					}
+				default:
 					return fmt.Errorf("goir: global %q reloc[%d] has invalid kind %d", g.Sym, ri, rel.Kind)
-				}
-				if (rel.Kind == GlobalRelocFuncVal || rel.Kind == GlobalRelocFuncAddr) && rel.Addend != 0 {
-					return fmt.Errorf("goir: global %q reloc[%d] func reloc has non-zero addend %d", g.Sym, ri, rel.Addend)
 				}
 				if int64(len(g.data)) < ptrSz || rel.Offset < 0 || rel.Offset > int64(len(g.data))-ptrSz {
 					return fmt.Errorf("goir: global %q reloc[%d] offset %d out of bounds [0,%d)", g.Sym, ri, rel.Offset, len(g.data))

@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 18
+const rawSummaryCodecVersion uint32 = 19
 
 func packReachUses(u ReachUses, extraBit bool) uint64 {
 	return bincodec.PackBits(
@@ -256,6 +256,17 @@ func (w *sumWriter) reachSummary(r *ReachSummary) {
 			w.funcSigTargets(r.GlobalFuncValSigs[k])
 		}
 	}
+	if len(r.GlobalBoxedTypeRoots) == 0 {
+		w.WriteUvarint(0)
+	} else {
+		keys := slices.Sorted(maps.Keys(r.GlobalBoxedTypeRoots))
+		w.WriteCount(len(keys))
+		for _, k := range keys {
+			w.WriteInternedString(k)
+			w.u32Slice(r.GlobalBoxedTypeRoots[k])
+		}
+	}
+	w.WriteInternedStringSliceMap(r.GlobalBoxedTypes)
 	w.WriteCount(len(r.InitStmts))
 	for i := range r.InitStmts {
 		st := &r.InitStmts[i]
@@ -511,6 +522,17 @@ func (r *sumReader) reachSummary() *ReachSummary {
 			out.GlobalFuncValSigs[k] = v
 		}
 	}
+	if nGBR := r.ReadCountMin(2); r.Err() == nil && nGBR > 0 {
+		out.GlobalBoxedTypeRoots = make(map[string][]uint32, nGBR)
+		for range nGBR {
+			k, v := r.ReadInternedString(), r.u32Slice()
+			if r.Err() != nil {
+				return nil
+			}
+			out.GlobalBoxedTypeRoots[k] = v
+		}
+	}
+	out.GlobalBoxedTypes = r.ReadInternedStringSliceMap()
 	if nStmts := r.ReadCountMin(4); r.Err() == nil && nStmts > 0 {
 		out.InitStmts = make([]InitStmtSummary, nStmts)
 		for i := range nStmts {

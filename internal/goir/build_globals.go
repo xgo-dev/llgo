@@ -62,15 +62,17 @@ func (b *pkgBuilder) registerGlobals() error {
 				g.SetRelocs(pre.relocs)
 				extraGlobals = pre.backing
 				b.recordStaticRelocRefs(sym, pre.relocs, pre.funcValSigs)
+				b.recordGlobalBoxed(sym, pre.boxed)
 				for _, bg := range pre.backing {
 					b.recordStaticRelocRefs(bg.Sym, bg.relocs, pre.funcValSigs)
 				}
 			} else if expr, ok := b.varExprs[v]; ok && expr != nil {
-				if data, relocs, backing, funcValSigs, ok := b.encodeTopLevelStaticInit(expr, v.Type(), false); ok {
+				if data, relocs, backing, funcValSigs, boxed, ok := b.encodeTopLevelStaticInit(expr, v.Type(), false); ok {
 					g.SetData(data)
 					g.SetRelocs(relocs)
 					extraGlobals = backing
 					b.recordStaticRelocRefs(sym, relocs, funcValSigs)
+					b.recordGlobalBoxed(sym, boxed)
 					for _, bg := range backing {
 						b.recordStaticRelocRefs(bg.Sym, bg.relocs, funcValSigs)
 					}

@@ -25,6 +25,8 @@ type staticInitEncoder struct {
 	u8TID                TypeID
 	hasU8TID             bool
 	pendingCstr          map[string]string
+	pendingIfaceBox      map[string]string
+	pendingBoxed         []pendingStaticBoxed
 	funcValSigs          map[string]TypeID
 	pendingFuncLits      []pendingStaticFuncLit
 	pendingMethodThunks  []pendingStaticMethodThunk
@@ -47,6 +49,14 @@ func (e *staticInitEncoder) commit() []Global {
 	b.staticFuncCount = e.nextFuncSeq
 	for cstr, sym := range e.pendingCstr {
 		b.staticCstrSyms[cstr] = sym
+	}
+	if len(e.pendingIfaceBox) > 0 {
+		if b.staticIface.boxSyms == nil {
+			b.staticIface.boxSyms = make(map[string]string, len(e.pendingIfaceBox))
+		}
+		for k, sym := range e.pendingIfaceBox {
+			b.staticIface.boxSyms[k] = sym
+		}
 	}
 	if len(e.pendingFuncLits) > 0 {
 		b.staticFuncLits = append(b.staticFuncLits, e.pendingFuncLits...)
@@ -72,14 +82,14 @@ func (e *staticInitEncoder) commit() []Global {
 	return e.pending
 }
 
-func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Type, allowPkgVarRead bool) ([]byte, []GlobalReloc, []Global, map[string]TypeID, bool) {
+func (b *pkgBuilder) encodeTopLevelStaticInit(expr ast.Expr, dstType gotypes.Type, allowPkgVarRead bool) ([]byte, []GlobalReloc, []Global, map[string]TypeID, []pendingStaticBoxed, bool) {
 	enc := b.newStaticInitEncoder(allowPkgVarRead, false)
 	data, relocs, ok := enc.encode(expr, dstType, true)
 	if !ok {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, nil, false
 	}
 	backing := enc.commit()
-	return data, relocs, backing, enc.funcValSigs, true
+	return data, relocs, backing, enc.funcValSigs, enc.pendingBoxed, true
 }
 
 func (e *staticInitEncoder) allocSym() string {
@@ -109,37 +119,6 @@ func (e *staticInitEncoder) putWord(dst []byte, v uint64) {
 	}
 }
 
-func (e *staticInitEncoder) encodePtrComposite(cl *ast.CompositeLit, dstType gotypes.Type, t Type) ([]byte, []GlobalReloc, bool) {
-	if e.disallowFreshMutable {
-		return nil, nil, false
-	}
-	ptrU, ok := gotypes.Unalias(dstType).Underlying().(*gotypes.Pointer)
-	if !ok {
-		return nil, nil, false
-	}
-	elemGoT := ptrU.Elem()
-	elemTID := e.b.types.lower(elemGoT)
-	elemT := e.b.pkg.Type(elemTID)
-	if elemT.Size() <= 0 {
-		return nil, nil, false
-	}
-	elemData, elemRelocs, ok := e.encodeComposite(cl, elemGoT, elemT, false)
-	if !ok || int64(len(elemData)) != elemT.Size() {
-		return nil, nil, false
-	}
-	sym := e.allocSym()
-	bg := Global{
-		Sym:      sym,
-		TypeID:   elemTID,
-		Internal: true,
-		Align:    int32(max(elemT.Align(), 1)),
-	}
-	bg.SetData(elemData)
-	bg.SetRelocs(elemRelocs)
-	e.pending = append(e.pending, bg)
-	return make([]byte, t.Size()), []GlobalReloc{{Offset: 0, Sym: sym}}, true
-}
-
 func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel bool) ([]byte, []GlobalReloc, bool) {
 	expr = ast.Unparen(expr)
 	if expr == nil {
@@ -148,6 +127,10 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 	b := e.b
 	tid := b.types.lower(dstType)
 	t := b.pkg.Type(tid)
+
+	if t.Kind() == TypeInterface {
+		return e.encodeInterface(expr, dstType, t)
+	}
 
 	if cl, ok := expr.(*ast.CompositeLit); ok {
 		// Elided pointer composite literal element (e.g. []*T{{...}}).
@@ -181,6 +164,7 @@ func (e *staticInitEncoder) encode(expr ast.Expr, dstType gotypes.Type, topLevel
 					for sym, sigTID := range payload.funcValSigs {
 						e.recordFuncValSig(sym, sigTID)
 					}
+					e.pendingBoxed = append(e.pendingBoxed, payload.boxed...)
 					return slices.Clone(payload.data), slices.Clone(payload.relocs), true
 				}
 			}
