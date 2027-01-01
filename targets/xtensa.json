@@ -11,7 +11,6 @@
 	"scheduler": "none",
 	"cflags": [
 		"-Werror",
-		"-fshort-enums",
 		"-Wno-macro-redefined",
 		"-fno-exceptions",
 		"-fno-unwind-tables",
