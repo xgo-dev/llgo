@@ -126,6 +126,12 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.
   `esp32c3-emu` is `esp32c3-basic` plus the UART0 console hook in
   `targets/device/esp/esp32c3-emu.c`.
+  Set `ESP_S31_EMU_IDF_BUILD` to an existing ESP32-S31 ESP-IDF build with
+  bootloader at `0x2000`, partition table at `0x8000` and factory app at
+  `0x10000` to also check that main return parks without a breakpoint or a
+  reboot (requires `esp-emu` 1.6.0+ and `esptool`). The check reuses the matrix
+  image, or builds it separately with `--no-demos`. An unset fixture skips
+  the S31 check; `--no-emu` and `--quick` skip both emulator checks.
 - Real-board smoke: `dev/esp_hw_smoke.sh` builds `_demo/esp-hello-dev`
   with `-target=esp32c3-flash-basic -obin`, flashes the app image at 0x10000
   behind the IDF bootloader and asserts the serial console prints

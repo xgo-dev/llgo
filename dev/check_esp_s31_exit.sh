@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Regress ESP32-S31 main return with esp-emu >= 1.6.0, using an existing
 # S31 IDF build with bootloader at 0x2000 and factory app at 0x10000.
-# Usage: dev/check_esp_s31_exit.sh IDF_BUILD_DIR
-# Optional: LLGO_BIN=/absolute/path/to/llgo. No serial port is opened.
+# Usage: dev/check_esp_s31_exit.sh IDF_BUILD_DIR [APP_BIN]
+# Without APP_BIN, build hello (optional LLGO_BIN override). No serial I/O.
 set -euo pipefail
 
-if [[ $# != 1 ]]; then
-	echo "usage: $0 IDF_BUILD_DIR" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+	echo "usage: $0 IDF_BUILD_DIR [APP_BIN]" >&2
 	exit 2
 fi
 idf="$(cd "$1" && pwd)"
@@ -26,14 +26,17 @@ for tool in esptool esp-emu; do
 	command -v "$tool" >/dev/null || { echo "missing $tool" >&2; exit 2; }
 done
 
-llgo="${LLGO_BIN:-$tmp/llgo}"
-if [[ -z "${LLGO_BIN:-}" ]]; then
-	(cd "$root" && env -u LLGO_ROOT go build -o "$llgo" ./cmd/llgo)
+app="${2:-$tmp/app.bin}"
+if [[ $# == 1 ]]; then
+	llgo="${LLGO_BIN:-$tmp/llgo}"
+	if [[ -z "${LLGO_BIN:-}" ]]; then
+		(cd "$root" && env -u LLGO_ROOT go build -o "$llgo" ./cmd/llgo)
+	fi
+	(cd "$root/_demo/esp-hello-dev" && env LLGO_ROOT="$root" "$llgo" build \
+		-force-esp-clang -target=esp32s31-flash -obin -o "$app" .)
 fi
-(cd "$root/_demo/esp-hello-dev" && env LLGO_ROOT="$root" "$llgo" build \
-	-force-esp-clang -target=esp32s31-flash -obin -o "$tmp/app.bin" .)
 esptool --chip esp32s31 merge-bin -o "$tmp/flash.bin" \
-	0x2000 "$boot" 0x8000 "$part" 0x10000 "$tmp/app.bin"
+	0x2000 "$boot" 0x8000 "$part" 0x10000 "$app"
 
 # Do not stop at the first hello: the regression occurs after main returns.
 log="$tmp/emu.log"

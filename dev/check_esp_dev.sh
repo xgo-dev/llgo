@@ -26,7 +26,8 @@
 # an llgo build matrix of `_demo/esp-hello-dev` and `_demo/esp-periph-dev`
 # (gpio + i2c + spi + uart plus link probes for wdt/twai/lpcore/core1/fs/nvs/sdcard/usbhost/lcd/camera/sleep/pm)
 # across the ESP32-C3/S3/S31 targets, and the
-# esp32c3-emu smoke (the emulator must print `hello esp baremetal`).
+# emulator checks: a hello smoke (esp32c3-emu by default) and an optional
+# ESP32-S31 main-return regression with an IDF boot fixture.
 #
 # Usage:
 #   dev/check_esp_dev.sh            # full check
@@ -43,7 +44,9 @@
 #   ESP_REQUIRE_C_COV=1     fail instead of skip when clang/llvm-cov is missing
 #   ESP_REQUIRE_REGSCHECK=1 fail instead of skip when no ESP-IDF tree is found
 #   ESP_IDF_DIR=path        ESP-IDF tree for regscheck (default: ~/esp/idf-v611)
-#   ESP_EMU_TARGET=...      target used for the emu smoke (esp32c3-emu)
+#   ESP_EMU_TARGET=...      target used for the hello smoke (esp32c3-emu)
+#   ESP_S31_EMU_IDF_BUILD=path  S31 IDF build with bootloader at 0x2000 and a
+#                             factory app at 0x10000; unset skips S31 emu
 #
 # Real-board smoke is a separate, optional script: dev/esp_hw_smoke.sh
 # (build + flash _demo/esp-hello-dev to a board and assert the console).
@@ -270,6 +273,9 @@ if [[ "$quick" != 1 ]]; then
 		fail=1
 	fi
 
+	s31_idf_build="${ESP_S31_EMU_IDF_BUILD:-}"
+	s31_app="$tmp/esp-hello-dev-esp32s31-flash.bin"
+	s31_build_failed=0
 	if [[ "$no_demos" != 1 ]]; then
 		echo
 		echo "== llgo build matrix (esp-hello-dev + esp-periph-dev, c3/s3/s31)"
@@ -278,9 +284,16 @@ if [[ "$quick" != 1 ]]; then
 		for demo in esp-hello-dev esp-periph-dev; do
 			for target in $build_targets; do
 				log="$tmp/build-$demo-$target.log"
-				if (cd "$root/_demo/$demo" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -o "$tmp/$demo-$target.elf" .) >"$log" 2>&1; then
+				output=( -o "$tmp/$demo-$target.elf" )
+				if [[ "$no_emu" == 0 && -n "$s31_idf_build" && "$demo/$target" == esp-hello-dev/esp32s31-flash ]]; then
+					output=( -obin -o "$s31_app" )
+				fi
+				if (cd "$root/_demo/$demo" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" "${output[@]}" .) >"$log" 2>&1; then
 					echo "PASS build $demo ($target)"
 				else
+					if [[ "${output[0]}" == -obin ]]; then
+						s31_build_failed=1
+					fi
 					echo "FAIL build $demo ($target)"
 					tail -n 20 "$log" | sed 's/^/  /'
 					fail=1
@@ -291,9 +304,9 @@ if [[ "$quick" != 1 ]]; then
 
 	if [[ "$no_emu" != 1 ]]; then
 		echo
-		echo "== emulator smoke (esp32c3-emu via llgo run -emulator)"
 		enum_llgo_bin
 		emu_target="${ESP_EMU_TARGET:-esp32c3-emu}"
+		echo "== emulator smoke ($emu_target via llgo run -emulator)"
 		emu_log="$tmp/emu-smoke.log"
 		emu_rc=0
 		(cd "$root/_demo/esp-hello-dev" && env LLGO_ROOT="$root" "$llgo_bin" run -force-esp-clang -target="$emu_target" -emulator .) >"$emu_log" 2>&1 || emu_rc=$?
@@ -307,6 +320,22 @@ if [[ "$quick" != 1 ]]; then
 			fail=1
 		else
 			echo "PASS emu smoke ($emu_target): hello esp baremetal"
+		fi
+
+		echo
+		echo "== ESP32-S31 emulator main-return regression"
+		if [[ -z "$s31_idf_build" ]]; then
+			echo "SKIP S31 emu: set ESP_S31_EMU_IDF_BUILD to an S31 factory boot fixture"
+		elif [[ "$s31_build_failed" == 1 ]]; then
+			echo "FAIL S31 emu: matrix app build failed"
+		else
+			s31_args=( "$s31_idf_build" )
+			if [[ "$no_demos" == 0 ]]; then
+				s31_args+=( "$s31_app" )
+			fi
+			if ! LLGO_BIN="$llgo_bin" "$root/dev/check_esp_s31_exit.sh" "${s31_args[@]}"; then
+				fail=1
+			fi
 		fi
 	fi
 fi
