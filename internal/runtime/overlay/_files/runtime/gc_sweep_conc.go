@@ -201,7 +201,17 @@ func gcMaybeFinishSweepLocked() (deadList, scavList *gcSpan, startedScav bool) {
 			return deadList, scavList, startedScav
 		}
 	}
-	if gcDeadSpanCount >= gcDeadDetachSpans || gcDeadSpanBytes >= gcDeadDetachBytes {
+	spanThresh := uintptr(gcDeadDetachSpans)
+	if ratio := gcSpanIdxLen >> 2; ratio > spanThresh {
+		spanThresh = ratio
+	}
+	byteThresh := uint64(gcDeadDetachBytes)
+	if !gcMemLimitUnderPressureLocked() {
+		if ratio := gcOSHeapBytes >> 3; ratio > byteThresh {
+			byteThresh = ratio
+		}
+	}
+	if uintptr(gcDeadSpanCount) >= spanThresh || gcDeadSpanBytes >= byteThresh {
 		deadList = gcDetachDeadSpansLocked()
 	}
 	return deadList, nil, false

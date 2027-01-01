@@ -202,8 +202,7 @@ func main() {
 		}
 	}()
 
-	var maxSTW2Ns uint64
-	minSTW2Ns := ^uint64(0)
+	var stw2Samples [4]uint64
 	var wg sync.WaitGroup
 	for w := 0; w < 4; w++ {
 		wg.Add(1)
@@ -227,17 +226,24 @@ func main() {
 	runtime.ReadMemStats(&beforeMS)
 
 	// Measure STW2 across explicit concurrent cycles on the live 350k-node graph.
-	for i := 0; i < 4; i++ {
+	for i := 0; i < len(stw2Samples); i++ {
 		runtime.GC()
 		var cycles, marked, bg, assist, stw1, stw2, wall uint64
 		readGCConcStats(&cycles, &marked, &bg, &assist, &stw1, &stw2, &wall)
-		if stw2 > maxSTW2Ns {
-			maxSTW2Ns = stw2
-		}
-		if stw2 < minSTW2Ns {
-			minSTW2Ns = stw2
-		}
+		stw2Samples[i] = stw2
 	}
+	for i := 1; i < len(stw2Samples); i++ {
+		v := stw2Samples[i]
+		j := i - 1
+		for j >= 0 && stw2Samples[j] > v {
+			stw2Samples[j+1] = stw2Samples[j]
+			j--
+		}
+		stw2Samples[j+1] = v
+	}
+	minSTW2Ns := stw2Samples[0]
+	p75STW2Ns := stw2Samples[2]
+	maxSTW2Ns := stw2Samples[3]
 
 	// Verify graph integrity after concurrent mark + concurrent sweep.
 	cur := root
@@ -274,8 +280,8 @@ func main() {
 	if stw2Cycles > 0 {
 		avgSweepNs = stw2Sweep / stw2Cycles
 	}
-	fmt.Printf("METRIC cycles=%d min_stw2_ns=%d max_stw2_ns=%d avg_sweep_ns=%d before_alloc=%d after_alloc=%d fin=%d clean=%d\n",
-		cycles, minSTW2Ns, maxSTW2Ns, avgSweepNs, beforeMS.HeapAlloc, afterMS.HeapAlloc, finDone.Load(), cleanDone.Load())
+	fmt.Printf("METRIC cycles=%d min_stw2_ns=%d p75_stw2_ns=%d max_stw2_ns=%d avg_sweep_ns=%d before_alloc=%d after_alloc=%d fin=%d clean=%d\n",
+		cycles, minSTW2Ns, p75STW2Ns, maxSTW2Ns, avgSweepNs, beforeMS.HeapAlloc, afterMS.HeapAlloc, finDone.Load(), cleanDone.Load())
 }
 `
 		bin := compileLLGOProgram(t, llgoBin, cacheDir, src)
@@ -288,8 +294,11 @@ func main() {
 		if m["avg_sweep_ns"] >= 2_000_000 {
 			t.Fatalf("in-STW2 sweep too high (avg_sweep_ns=%d >= 2ms), expected O(1) sweepGen flip", m["avg_sweep_ns"])
 		}
-		if m["min_stw2_ns"] >= 10_000_000 {
-			t.Fatalf("min STW2 pause too high (%d ns >= 10ms), expected sub-millisecond concurrent sweep", m["min_stw2_ns"])
+		if m["p75_stw2_ns"] >= 10_000_000 {
+			t.Fatalf("p75 STW2 pause too high (%d ns >= 10ms), expected sub-millisecond concurrent sweep", m["p75_stw2_ns"])
+		}
+		if m["max_stw2_ns"] >= 50_000_000 {
+			t.Fatalf("max STW2 pause too high (%d ns >= 50ms), expected bounded worst-case STW2", m["max_stw2_ns"])
 		}
 		if m["after_alloc"] >= m["before_alloc"]/2 {
 			t.Fatalf("expected ReadMemStats HeapAlloc to drop by >50%% after reclaiming 350k-node graph: before=%d after=%d",

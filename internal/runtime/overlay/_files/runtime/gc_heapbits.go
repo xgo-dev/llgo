@@ -145,34 +145,105 @@ func gcWriteSmallHeapBitsTiled(hb *uint64, startWord, slotWords, size uintptr, r
 	nBytes := (ptrWords + 7) >> 3
 	gcData := unsafe.Pointer(rt.gcData)
 	var elemOff uintptr
-	for ; elemOff <= size && elemSize <= size-elemOff; elemOff += elemSize {
-		elemBase := startWord + (elemOff >> uint(gcPtrShift))
+	if !single && ptrWords <= 64 {
+		var elemPat uint64
 		for b := uintptr(0); b < nBytes; b++ {
-			v := *(*byte)(unsafe.Add(gcData, b))
-			if v == 0 {
-				continue
+			elemPat |= uint64(*(*byte)(unsafe.Add(gcData, b))) << uint(b<<3)
+		}
+		if ptrWords < 64 {
+			elemPat &= (uint64(1) << uint(ptrWords)) - 1
+		}
+		if elemPat == 0 {
+			for ; elemOff <= size && elemSize <= size-elemOff; elemOff += elemSize {
 			}
-			remBits := ptrWords - (b << 3)
-			if remBits < 8 {
-				v &= (byte(1) << uint(remBits)) - 1
+		} else if elemSize == gcPtrSize && elemPat == 1 {
+			count := size >> uint(gcPtrShift)
+			if count > slotWords {
+				count = slotWords
+			}
+			gcHeapBitsUpdateRange(hb, startWord, count, true)
+			elemOff = count << uint(gcPtrShift)
+		} else {
+			curW := startWord >> 6
+			var curAcc uint64
+			for ; elemOff <= size && elemSize <= size-elemOff; elemOff += elemSize {
+				dstBit := startWord + (elemOff >> uint(gcPtrShift))
+				wIdx := dstBit >> 6
+				bitOff := uint(dstBit & 63)
+				if wIdx != curW {
+					if curAcc != 0 {
+						wp := gcHeapBitsWord(hb, curW)
+						rtAtomicStoreRelaxed64(wp, rtAtomicLoadRelaxed64(wp)|curAcc)
+						curAcc = 0
+					}
+					curW = wIdx
+				}
+				curAcc |= elemPat << bitOff
+				if bitOff != 0 && uintptr(bitOff)+ptrWords > 64 {
+					hi := elemPat >> (64 - bitOff)
+					if curAcc != 0 {
+						wp := gcHeapBitsWord(hb, curW)
+						rtAtomicStoreRelaxed64(wp, rtAtomicLoadRelaxed64(wp)|curAcc)
+					}
+					curW = wIdx + 1
+					curAcc = hi
+				}
+			}
+			if curAcc != 0 {
+				wp := gcHeapBitsWord(hb, curW)
+				rtAtomicStoreRelaxed64(wp, rtAtomicLoadRelaxed64(wp)|curAcc)
+			}
+		}
+	} else {
+		curW := startWord >> 6
+		var curAcc uint64
+		for ; elemOff <= size && elemSize <= size-elemOff; elemOff += elemSize {
+			elemBase := startWord + (elemOff >> uint(gcPtrShift))
+			for b := uintptr(0); b < nBytes; b++ {
+				v := *(*byte)(unsafe.Add(gcData, b))
 				if v == 0 {
 					continue
 				}
-			}
-			dstBit := elemBase + (b << 3)
-			wIdx := dstBit >> 6
-			bitOff := uint(dstBit & 63)
-			wp := gcHeapBitsWord(hb, wIdx)
-			rtAtomicStoreRelaxed64(wp, rtAtomicLoadRelaxed64(wp)|(uint64(v)<<bitOff))
-			if bitOff > 56 {
-				if hi := uint64(v) >> (64 - bitOff); hi != 0 {
-					wp1 := gcHeapBitsWord(hb, wIdx+1)
-					rtAtomicStoreRelaxed64(wp1, rtAtomicLoadRelaxed64(wp1)|hi)
+				remBits := ptrWords - (b << 3)
+				if remBits < 8 {
+					v &= (byte(1) << uint(remBits)) - 1
+					if v == 0 {
+						continue
+					}
+				}
+				dstBit := elemBase + (b << 3)
+				wIdx := dstBit >> 6
+				bitOff := uint(dstBit & 63)
+				if wIdx != curW {
+					if curAcc != 0 {
+						wp := gcHeapBitsWord(hb, curW)
+						rtAtomicStoreRelaxed64(wp, rtAtomicLoadRelaxed64(wp)|curAcc)
+						curAcc = 0
+					}
+					curW = wIdx
+				}
+				curAcc |= uint64(v) << bitOff
+				if bitOff > 56 {
+					hi := uint64(v) >> (64 - bitOff)
+					if curAcc != 0 {
+						wp := gcHeapBitsWord(hb, curW)
+						rtAtomicStoreRelaxed64(wp, rtAtomicLoadRelaxed64(wp)|curAcc)
+					}
+					curW = wIdx + 1
+					curAcc = hi
 				}
 			}
+			if single {
+				if curAcc != 0 {
+					wp := gcHeapBitsWord(hb, curW)
+					rtAtomicStoreRelaxed64(wp, rtAtomicLoadRelaxed64(wp)|curAcc)
+				}
+				return
+			}
 		}
-		if single {
-			return
+		if curAcc != 0 {
+			wp := gcHeapBitsWord(hb, curW)
+			rtAtomicStoreRelaxed64(wp, rtAtomicLoadRelaxed64(wp)|curAcc)
 		}
 	}
 	if elemOff < size {

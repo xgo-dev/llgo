@@ -397,11 +397,18 @@ func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typ
 		return nil
 	}
 
+	funcBySym := make(map[string]*lir.Func, len(cgu.Funcs))
+	for _, fn := range cgu.Funcs {
+		if fn != nil && fn.Spec.Sym != "" {
+			funcBySym[fn.Spec.Sym] = fn
+		}
+	}
+
 	items := pl.coroDescs.items
 	bitmapOffs := make([]int64, len(items))
 	var bitmapBlob []byte
 	for i, it := range items {
-		rf := cgu.Func(it.meta.ResumeSym)
+		rf := funcBySym[it.meta.ResumeSym]
 		if rf == nil || rf.NumBlocks() == 0 {
 			return fmt.Errorf("coro desc %s: missing lowered resume func %s", it.nodeSym, it.meta.ResumeSym)
 		}
