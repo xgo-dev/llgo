@@ -588,13 +588,15 @@ func auditGate7SourceInvariantsAST(t *testing.T, label string, idx *rtASTIndex) 
 		}
 	}
 	if info, ok := idx.byName["exitsyscall"]; ok && info.decl.Body != nil {
-		var sawSTW, sawSlow, sawSTWPark, clearsPanic bool
+		var sawSTW, sawCollector, sawSlow, sawSTWPark, clearsPanic bool
 		ast.Inspect(info.decl.Body, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.Ident:
 				switch x.Name {
 				case "gcSTWRequested":
 					sawSTW = true
+				case "gcCollectorM":
+					sawCollector = true
 				case "exitsyscallSlow":
 					sawSlow = true
 				case "gcSTWPark":
@@ -611,26 +613,29 @@ func auditGate7SourceInvariantsAST(t *testing.T, label string, idx *rtASTIndex) 
 			}
 			return true
 		})
-		if !sawSTW || !sawSlow || sawSTWPark || !clearsPanic {
-			t.Errorf("[Gate 7e] %s: exitsyscall (%s) must check STW (%v), delegate to exitsyscallSlow (%v) without calling gcSTWPark (%v), and clear activePanic (%v)",
-				label, info.file, sawSTW, sawSlow, sawSTWPark, clearsPanic)
+		if !sawSTW || !sawCollector || !sawSlow || sawSTWPark || !clearsPanic {
+			t.Errorf("[Gate 7e] %s: exitsyscall (%s) must check STW (%v) + gcCollectorM (%v), delegate to exitsyscallSlow (%v) without calling gcSTWPark (%v), and clear activePanic (%v)",
+				label, info.file, sawSTW, sawCollector, sawSlow, sawSTWPark, clearsPanic)
 		}
 	}
 	if info, ok := idx.byName["exitsyscallSlow"]; ok && info.decl.Body != nil {
-		var sawEnsureP, sawSTWPark bool
+		var sawEnsureP, sawSTWPark, sawGuard bool
 		ast.Inspect(info.decl.Body, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok {
-				if id.Name == "rtEnsurePForGo" {
+				switch id.Name {
+				case "rtEnsurePForGo":
 					sawEnsureP = true
-				} else if id.Name == "gcSTWPark" {
+				case "gcSTWPark":
 					sawSTWPark = true
+				case "rtExitsyscallShouldParkSTW", "gcCollectorM":
+					sawGuard = true
 				}
 			}
 			return true
 		})
-		if !sawEnsureP || sawSTWPark {
-			t.Errorf("[Gate 7e] %s: exitsyscallSlow (%s) must call rtEnsurePForGo (%v) and must not call gcSTWPark (%v)",
-				label, info.file, sawEnsureP, sawSTWPark)
+		if !sawEnsureP || sawSTWPark || !sawGuard {
+			t.Errorf("[Gate 7e] %s: exitsyscallSlow (%s) must call rtEnsurePForGo (%v), guard STW park against gcCollectorM (%v), and must not call gcSTWPark (%v)",
+				label, info.file, sawEnsureP, sawGuard, sawSTWPark)
 		}
 	}
 	if info, ok := idx.byName["rtEnsurePForGo"]; ok && info.decl.Body != nil {

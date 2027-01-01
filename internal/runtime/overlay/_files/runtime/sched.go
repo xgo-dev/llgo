@@ -471,7 +471,8 @@ func exitsyscall() {
 		return
 	}
 	if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-		if rtAtomicLoadSeq32(&mp.cSlow) != 0 || rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+		if rtAtomicLoadSeq32(&mp.cSlow) != 0 ||
+			(rtAtomicLoadSeq32(&gcSTWRequested) != 0 && unsafe.Pointer(mp) != rtAtomicLoadPtr(&gcCollectorM)) {
 			exitsyscallSlow(mp)
 			return
 		}
