@@ -52,14 +52,16 @@ PROVIDE ( USB_SERIAL_JTAG = 0x60043000 );
 /* Vendor-task stack pool and WiFi/BLE arena share the free SRAM band between
  * the scheduler stack top and the ROM lock counter. The stackless runtime no
  * longer uses fiber stacks for goroutines; only the WiFi/BLE vendor C tasks
- * take stacks from this 20 KiB pool. The 60 KiB WiFi/BLE arena follows it at
- * 0x3fccf100 and ends at 0x3fcde100, below the ROM lock counter
+ * take stacks from this 16 KiB pool. The 64 KiB WiFi/BLE arena follows it at
+ * 0x3fcce100 and ends at 0x3fcde100, below the ROM lock counter
  * (0x3fcde710). Keeping the arena out of the low .bss band gives the Go GC
  * heap the full band below .wifiiram (61,440 B more than when the arena sat
- * between .bss and the heap). */
+ * between .bss and the heap). The 64 KiB arena is required for BLE + WiFi
+ * coexistence: BLE init uses ~29 KiB and WiFi setup/scan/handshake uses the
+ * rest. */
 PROVIDE ( _fiber_stack_pool_start = 0x3fcca100 );
-PROVIDE ( _fiber_stack_pool_end = 0x3fccf100 ); /* 20 KiB vendor-task stack pool */
-PROVIDE ( _wifiarena_start = 0x3fccf100 ); /* 60 KiB WiFi/BLE arena ends at 0x3fcde100, below ROM lock counter 0x3fcde710 */
+PROVIDE ( _fiber_stack_pool_end = 0x3fcce100 ); /* 16 KiB vendor-task stack pool */
+PROVIDE ( _wifiarena_start = 0x3fcce100 ); /* 64 KiB WiFi/BLE arena ends at 0x3fcde100, below ROM lock counter 0x3fcde710 */
 
 PROVIDE ( _rom_slot_band_start = 0x3fcdf800 ); /* ROM WiFi/BLE pointer slots (0x3fcdf830..0x3fcdfffc) */
 PROVIDE ( _rom_slot_band_end = 0x3fce0000 );
@@ -76,8 +78,8 @@ PROVIDE ( _rom_slot_band_end = 0x3fce0000 );
  *   0x3FCBA000..0x3FCC6000   48 KiB  .wifiiram (IRAM alias 0x403BA000..0x403C6000)
  *   0x3FCC6000..0x3FCCA000   16 KiB  .stack (bootstrap / scheduler stack)
  *   0x3FCCA000..0x3FCCA100  256 B    .exc_safe
- *   0x3FCCA100..0x3FCCF100   20 KiB  vendor-task stack pool (NOLOAD)
- *   0x3FCCF100..0x3FCDE100   60 KiB  WiFi/BLE arena (NOLOAD, non-GC)
+ *   0x3FCCA100..0x3FCCE100   16 KiB  vendor-task stack pool (NOLOAD)
+ *   0x3FCCE100..0x3FCDE100   64 KiB  WiFi/BLE arena (NOLOAD, non-GC)
  *   0x3FCDF800..0x3FCE0000    2 KiB  ROM WiFi/BLE pointer slots (GC root band)
  */
 WIFI_IRAM_DATA_BASE = 0x3FCBA000;

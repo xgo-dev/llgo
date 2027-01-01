@@ -340,12 +340,12 @@ static void arena_lock_give(void) {
 }
 
 #if defined(__riscv)
-/* The C3 WiFi blob arena. The blob keeps ~34 KiB live, so 60 KiB leaves
- * ~26 KiB of headroom for scans, HTTP and TLS. A build whose GC heap
- * window is the scarcer resource (the net/http image) passes
+/* The C3 WiFi blob arena. BLE + WiFi coexistence keeps ~60 KiB live
+ * (BLE init ~29 KiB, WiFi setup/scan/WPA handshake the rest), so the default
+ * is 64 KiB. Builds that intentionally shrink the arena pass
  * -DLLGO_WIFI_ARENA_BYTES=49152 through the wifiarena48k build tag. */
 #ifndef LLGO_WIFI_ARENA_BYTES
-#define LLGO_WIFI_ARENA_BYTES (60 * 1024)
+#define LLGO_WIFI_ARENA_BYTES (64 * 1024)
 #endif
 static uint8_t s_static_wifi_arena[LLGO_WIFI_ARENA_BYTES] __attribute__((section(".wifiarena"), aligned(16)));
 #elif defined(__xtensa__)
