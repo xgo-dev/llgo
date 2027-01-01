@@ -43,6 +43,11 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `ota` | C3 flash, S31 flash | OTA application update: partition/otadata handling, streaming image validation (chip, flash mode, checksum, SHA-256) and HTTP(S) download via `pkg/esp/net`/`tls`; host-testable fake flash and connections |
 | `espnow` | C3 flash | ESP-NOW peer/send/receive binding over the C3 vendor `libespnow.a` stack; static C ring + Go pump, host-testable state machine; S31/S3/host builds use the honest stub |
 | `ble` | C3 flash, S31 (`esp32s31-f-flash`) | BLE central/peripheral API (scan, connect, GATT client/server, advertising); C3 uses NimBLE, S31 uses Bluedroid, host-testable state machines; S3/host builds use the honest stub |
+| `bt` | S31 (`esp32s31-f-flash`) | Classic Bluetooth Bluedroid API: lifecycle, SPP server data channel, GAP discovery and event mailbox; shares the S31 BTDM/Bluedroid stack with `ble`; host-testable state machines |
+| `bt/a2dpsink` | S31 (`esp32s31-f-flash`) | A2DP sink profile over `bt` (PSRAM PCM ring, decoded audio drain); host-testable state machine |
+| `bt/a2dpsrc` | S31 (`esp32s31-f-flash`) | A2DP source profile over `bt` (PSRAM PCM ring, SBC streaming); host-testable state machine |
+| `bt/avrc` | S31 (`esp32s31-f-flash`) | AVRCP controller profile over `bt`; host-testable state machine |
+| `bt/hfpclient` | S31 (`esp32s31-f-flash`) | HFP hands-free client profile over `bt` (HCI SCO audio); host-testable state machine |
 | `internal/nimble` | C3 flash (sources/headers) | Vendored ESP-IDF v6.1.1 NimBLE host, tinycrypt and C3 BTDM controller/VHCI/NPL glue; links `libbtdm_app_flash.a`/`libbtbb.a` |
 | `nvs` | C3, S3, S31 | NVS v2 key-value store on a flash partition (pure-Go store engine, fixed default offsets when no partition table entry names an NVS partition) |
 | `fs` | C3, S3, S31 | Copy-on-write flash filesystem: Format/Mount on a partition or explicit offset, Open/Read/Write/Seek/Stat/Remove/Rename/Mkdir/ReadDir |
