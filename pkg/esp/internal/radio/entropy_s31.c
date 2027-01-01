@@ -33,8 +33,32 @@
 #define S31_TRNG_NOISE_CRC_EN       (1u << 30)
 #define S31_TRNG_SAMPLE_EN          (1u << 31)
 
-static volatile int s_trng_enabled;
+static volatile int s_trng_hw_enabled;
+static volatile int s_trng_ready;
 static uint32_t s_last_word;
+static volatile unsigned int s_trng_lock;
+
+/* Serialize the shared TRNG state (s_last_word, enable/ready bits) across
+ * cores and same-hart interrupt callers. Mask local interrupts first so a
+ * same-hart ISR cannot spin against the interrupted holder, then take the
+ * cross-hart amoswap lock. */
+static inline uint32_t trng_lock(void) {
+    uint32_t mstatus;
+    unsigned int w;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(mstatus));
+    do {
+        w = 1u;
+        __asm__ volatile("amoswap.w.aq %0, %0, (%1)"
+                         : "+r"(w) : "r"(&s_trng_lock) : "memory");
+    } while (w != 0u);
+    return mstatus;
+}
+
+static inline void trng_unlock(uint32_t mstatus) {
+    __asm__ volatile("amoswap.w.rl zero, zero, (%0)"
+                     :: "r"(&s_trng_lock) : "memory");
+    __asm__ volatile("csrw mstatus, %0" :: "r"(mstatus));
+}
 
 static inline uint32_t reg_read(uint32_t addr) {
     return *(volatile uint32_t *)(uintptr_t)addr;
@@ -59,8 +83,8 @@ static void trng_wait_spacing(void) {
     }
 }
 
-static int trng_enable(void) {
-    if (s_trng_enabled) {
+static int trng_enable_hw(void) {
+    if (s_trng_hw_enabled) {
         return 0;
     }
     /* trng_ll_enable(): LP bus clock, reset pulse, module clock, sample and
@@ -78,7 +102,7 @@ static int trng_enable(void) {
     /* Let the first sample become available. */
     for (volatile int i = 0; i < 1000; i++) {
     }
-    s_trng_enabled = 1;
+    s_trng_hw_enabled = 1;
     return 0;
 }
 
@@ -104,14 +128,19 @@ static int trng_word(uint32_t *out) {
 }
 
 int espradio_entropy_ready(void) {
-    return s_trng_enabled ? 1 : 0;
+    /* Ready only after a valid hardware sample has passed trng_word's
+     * all-zero/all-one/repeated-word checks. Merely powering the block is
+     * not evidence that it is producing entropy. */
+    return s_trng_ready ? 1 : 0;
 }
 
 /* RF enable/disable hooks exist on the shared radio surface.  The S31 LP
  * TRNG is independent of the RF state, so no ownership transition is needed;
  * keep the calls as explicit state checks for the PHY adapter. */
 void espradio_entropy_rf_enable(void) {
-    (void)trng_enable();
+    uint32_t lock = trng_lock();
+    (void)trng_enable_hw();
+    trng_unlock(lock);
 }
 
 void espradio_entropy_rf_disable(void) {
@@ -124,7 +153,9 @@ int espradio_entropy_fill(void *buf, size_t len) {
     if (buf == NULL) {
         return -1;
     }
-    if (trng_enable() != 0) {
+    uint32_t lock = trng_lock();
+    if (trng_enable_hw() != 0) {
+        trng_unlock(lock);
         return -1;
     }
     uint8_t *p = (uint8_t *)buf;
@@ -138,13 +169,16 @@ int espradio_entropy_fill(void *buf, size_t len) {
             }
         }
         if (!ok) {
+            trng_unlock(lock);
             return -1;
         }
+        s_trng_ready = 1;
         size_t n = len < 4 ? len : 4;
         memcpy(p, &w, n);
         p += n;
         len -= n;
     }
+    trng_unlock(lock);
     return 0;
 }
 

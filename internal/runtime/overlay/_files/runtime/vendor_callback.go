@@ -42,7 +42,7 @@ type vendorCallbackState struct {
 //go:nosplit
 func rtVendorCallbackSuspend(buf unsafe.Pointer, stackLo, stackHi uintptr) int32 {
 	mp := gTLS.m
-	if mp == nil || buf == nil {
+	if mp == nil || buf == nil || stackLo == 0 || stackHi <= stackLo {
 		return 0
 	}
 	st := (*vendorCallbackState)(buf)
@@ -70,8 +70,6 @@ func rtVendorCallbackSuspend(buf unsafe.Pointer, stackLo, stackHi uintptr) int32
 		ehRestore(frame.activePanic, frame.ehSlot)
 		mp.activePanic = frame.activePanic
 		mp.activeLoop = frame.activeLoop
-	} else if stackLo == 0 || stackHi <= stackLo {
-		return 0
 	}
 
 	// The callback's shadow frames live on the vendor stack, while their

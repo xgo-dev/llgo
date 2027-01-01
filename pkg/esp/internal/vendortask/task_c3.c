@@ -33,6 +33,7 @@ extern void llgo_baremetal_abort(int32_t code) __attribute__((weak));
  * linker has no fiber pool, so fall back to the OSAL SRAM arena instead of
  * a Go-heap slice (a 4 KiB stack allocation exhausted the S31 Go heap). */
 extern void *llgo_osal_task_stack_alloc(unsigned long size) __attribute__((weak));
+extern void llgo_osal_task_stack_free(void *ptr) __attribute__((weak));
 
 void espradio_vtask_swap(uintptr_t *from_sp, uintptr_t *to_sp);
 
@@ -51,6 +52,14 @@ typedef struct espradio_vtask {
 static espradio_vtask_t vtask_pool[VTASK_MAX_TASKS];
 static uintptr_t pool_allocs[VTASK_POOL_MAX];
 static uint32_t pool_sizes[VTASK_POOL_MAX];
+
+/* S31 has no fiber pool: stacks come from the OSAL SRAM arena and may be
+ * 8-byte aligned while the context switch needs 16. Keep the raw allocation
+ * next to the aligned base so espradio_vtask_stack_free can return it. */
+#define VTASK_FALLBACK_MAX 16u
+static uintptr_t fallback_raw[VTASK_FALLBACK_MAX];
+static uintptr_t fallback_base[VTASK_FALLBACK_MAX];
+static uint32_t fallback_sizes[VTASK_FALLBACK_MAX];
 
 static inline uintptr_t align_up(uintptr_t v, uintptr_t a) {
     return (v + (a - 1)) & ~(a - 1);
@@ -306,7 +315,18 @@ void *espradio_vtask_stack_alloc(uint32_t size) {
                 return NULL;
             }
             uintptr_t aligned = align_up((uintptr_t)raw, VTASK_STACK_ALIGN);
-            return (void *)aligned;
+            for (uint32_t i = 0; i < VTASK_FALLBACK_MAX; i++) {
+                if (fallback_base[i] == 0) {
+                    fallback_raw[i] = (uintptr_t)raw;
+                    fallback_base[i] = aligned;
+                    fallback_sizes[i] = size;
+                    return (void *)aligned;
+                }
+            }
+            if (llgo_osal_task_stack_free != NULL) {
+                llgo_osal_task_stack_free(raw);
+            }
+            return NULL;
         }
         return NULL;
     }
@@ -357,19 +377,28 @@ void espradio_vtask_stack_free(void *ptr, uint32_t size) {
     }
     uintptr_t start = (uintptr_t)_fiber_stack_pool_start;
     uintptr_t end = (uintptr_t)_fiber_stack_pool_end;
-    if (start == 0 || end <= start) {
-        return;
-    }
     uintptr_t p = (uintptr_t)ptr;
-    if (p < start || p >= end) {
+    if (start != 0 && end > start && p >= start && p < end) {
+        for (uint32_t i = 0; i < VTASK_POOL_MAX; i++) {
+            if (pool_sizes[i] != 0 && pool_allocs[i] == p &&
+                (size == 0 || pool_sizes[i] == size)) {
+                memset((void *)p, 0, pool_sizes[i]);
+                pool_allocs[i] = 0;
+                pool_sizes[i] = 0;
+                return;
+            }
+        }
         return;
     }
-    for (uint32_t i = 0; i < VTASK_POOL_MAX; i++) {
-        if (pool_sizes[i] != 0 && pool_allocs[i] == p &&
-            (size == 0 || pool_sizes[i] == size)) {
-            memset((void *)p, 0, pool_sizes[i]);
-            pool_allocs[i] = 0;
-            pool_sizes[i] = 0;
+    for (uint32_t i = 0; i < VTASK_FALLBACK_MAX; i++) {
+        if (fallback_base[i] == p && (size == 0 || fallback_sizes[i] == size)) {
+            uintptr_t raw = fallback_raw[i];
+            fallback_raw[i] = 0;
+            fallback_base[i] = 0;
+            fallback_sizes[i] = 0;
+            if (llgo_osal_task_stack_free != NULL) {
+                llgo_osal_task_stack_free((void *)raw);
+            }
             return;
         }
     }

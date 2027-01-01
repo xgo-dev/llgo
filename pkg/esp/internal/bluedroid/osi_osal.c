@@ -923,6 +923,15 @@ void *llgo_osal_task_stack_alloc(unsigned long size) {
     return p;
 }
 
+/* Paired with llgo_osal_task_stack_alloc: vendor-task stacks that fall back
+ * to the OSAL arena are owned by the arena, so return them to its free list
+ * instead of leaking a block on every repeated vendortask.Run. */
+void llgo_osal_task_stack_free(void *ptr) {
+    if (ptr != NULL) {
+        osal_arena_free(ptr);
+    }
+}
+
 /* The BT controller's own allocator (r_orca_* / btdm osal). Its objects
  * carry the pointers the controller packs into 20-bit SRAM words, so they
  * must be served from the internal SRAM arena and never the PSRAM one
