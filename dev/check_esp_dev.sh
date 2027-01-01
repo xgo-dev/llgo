@@ -332,6 +332,16 @@ if [[ "$quick" != 1 ]]; then
 			fi
 		done
 		for target in esp32c3-flash-basic esp32s3 esp32s31-flash; do
+			log="$tmp/build-esp-perf-dev-$target.log"
+			if (cd "$root/_demo/esp-perf-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -goroutine-stack-size 8192 -o "$tmp/esp-perf-dev-$target.elf" .) >"$log" 2>&1; then
+				echo "PASS build esp-perf-dev ($target)"
+			else
+				echo "FAIL build esp-perf-dev ($target)"
+				tail -n 20 "$log" | sed 's/^/  /'
+				fail=1
+			fi
+		done
+		for target in esp32c3-flash-basic esp32s3 esp32s31-flash; do
 			log="$tmp/build-esp-opus-dev-$target.log"
 			if (cd "$root/_demo/esp-opus-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -o "$tmp/esp-opus-dev-$target.elf" .) >"$log" 2>&1; then
 				echo "PASS build esp-opus-dev ($target)"
