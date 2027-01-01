@@ -191,3 +191,107 @@ func TestEmitUMulFullValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestEmitUDivRemFullAMD64AndValidation(t *testing.T) {
+	buildCGU := func() *lir.CGU {
+		cgu := lir.NewCGU("example.com/udivrem", 8)
+		i64T := cgu.AddType(lir.PhysI64, 8, 8)
+		u64Pair := cgu.AddStructType(16, 8, false, i64T, i64T)
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     "example.com/udivrem.Div128",
+			Linkage: lir.LinkExternal,
+			Sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params:   []lir.ParamSpec{{TypeID: i64T}, {TypeID: i64T}, {TypeID: i64T}},
+				Results:  []lir.TypeID{u64Pair},
+			},
+		})
+		b := fn.AddBlock()
+		hi := fn.AddValue(b, lir.OpParam, i64T, 0, "hi")
+		lo := fn.AddValue(b, lir.OpParam, i64T, 1, "lo")
+		y := fn.AddValue(b, lir.OpParam, i64T, 2, "y")
+		pair := fn.AddValue(b, lir.OpHWIntrinsic, u64Pair, int64(lir.HWUDivRemFull), "", hi, lo, y)
+		fn.SetBlock(b, lir.BlockRet, []lir.ValueID{pair}, nil)
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("Verify: %v", err)
+		}
+		return cgu
+	}
+
+	for _, tc := range []struct{ goos, goarch string }{
+		{"linux", "amd64"},
+		{"windows", "amd64"},
+	} {
+		spec, err := target.Resolve(tc.goos, tc.goarch, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ir, err := llvm.EmitIR(buildCGU(), backend.Options{Target: spec, OptLevel: backend.OptO2})
+		if err != nil {
+			t.Fatalf("%s/%s EmitIR: %v", tc.goos, tc.goarch, err)
+		}
+		want := `call { i64, i64 } asm "divq $4", "={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}"(i64 %p1, i64 %p0, i64 %p2) nounwind memory(none)`
+		if !strings.Contains(ir, want) {
+			t.Fatalf("%s/%s missing expected divq inline asm %q:\n%s", tc.goos, tc.goarch, want, ir)
+		}
+	}
+
+	darwinARM64, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := llvm.EmitIR(buildCGU(), backend.Options{Target: darwinARM64, OptLevel: backend.OptO2}); err == nil {
+		t.Fatal("expected EmitIR error for HWUDivRemFull on darwin/arm64")
+	}
+
+	linuxAMD64, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		build func(cgu *lir.CGU)
+	}{
+		{
+			name: "wrong_arg_count",
+			build: func(cgu *lir.CGU) {
+				i64T := cgu.AddType(lir.PhysI64, 8, 8)
+				pairT := cgu.AddStructType(16, 8, false, i64T, i64T)
+				fn := cgu.AddFunc(lir.FuncSpec{
+					Sym: "example.com/err.DivTwoArgs", Linkage: lir.LinkExternal,
+					Sig: lir.FuncSig{CallConv: lir.CCGo, Params: []lir.ParamSpec{{TypeID: i64T}, {TypeID: i64T}}, Results: []lir.TypeID{pairT}},
+				})
+				b := fn.AddBlock()
+				p0 := fn.AddValue(b, lir.OpParam, i64T, 0, "hi")
+				p1 := fn.AddValue(b, lir.OpParam, i64T, 1, "lo")
+				r := fn.AddValue(b, lir.OpHWIntrinsic, pairT, int64(lir.HWUDivRemFull), "", p0, p1)
+				fn.SetBlock(b, lir.BlockRet, []lir.ValueID{r}, nil)
+			},
+		},
+		{
+			name: "non_i64_operand",
+			build: func(cgu *lir.CGU) {
+				i32T := cgu.AddType(lir.PhysI32, 4, 4)
+				pairT := cgu.AddStructType(8, 4, false, i32T, i32T)
+				fn := cgu.AddFunc(lir.FuncSpec{
+					Sym: "example.com/err.DivI32", Linkage: lir.LinkExternal,
+					Sig: lir.FuncSig{CallConv: lir.CCGo, Params: []lir.ParamSpec{{TypeID: i32T}, {TypeID: i32T}, {TypeID: i32T}}, Results: []lir.TypeID{pairT}},
+				})
+				b := fn.AddBlock()
+				p0 := fn.AddValue(b, lir.OpParam, i32T, 0, "hi")
+				p1 := fn.AddValue(b, lir.OpParam, i32T, 1, "lo")
+				p2 := fn.AddValue(b, lir.OpParam, i32T, 2, "y")
+				r := fn.AddValue(b, lir.OpHWIntrinsic, pairT, int64(lir.HWUDivRemFull), "", p0, p1, p2)
+				fn.SetBlock(b, lir.BlockRet, []lir.ValueID{r}, nil)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cgu := lir.NewCGU("example.com/err", 8)
+			tc.build(cgu)
+			if _, err := llvm.EmitIR(cgu, backend.Options{Target: linuxAMD64, OptLevel: backend.OptO2}); err == nil {
+				t.Fatalf("expected EmitIR error for %s", tc.name)
+			}
+		})
+	}
+}

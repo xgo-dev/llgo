@@ -379,7 +379,8 @@ func valueLocalMayPanic(p *Package, f Func, v Value) bool {
 	case OpIntrinsic:
 		return true
 	case OpCall:
-		return rtcontract.IsDirectPanicSym(v.SymName())
+		sym := v.SymName()
+		return rtcontract.IsDirectPanicSym(sym) || rtcontract.IntrinsicMayPanic(sym)
 	case OpDeferPush:
 		return v.SymName() == ""
 	}

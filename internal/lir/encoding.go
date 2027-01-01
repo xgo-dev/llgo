@@ -238,6 +238,7 @@ const (
 	HWUAddSat
 	HWSSubSat
 	HWUSubSat
+	HWUDivRemFull
 )
 
 // SIMDOp encodes fixed-vector operations carried in OpSIMD.AuxInt.

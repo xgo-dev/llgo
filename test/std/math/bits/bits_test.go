@@ -3,6 +3,7 @@ package bits_test
 import (
 	"math/big"
 	"math/bits"
+	"runtime"
 	"strconv"
 	"testing"
 )
@@ -322,9 +323,14 @@ func TestDivAndRem(t *testing.T) {
 		lo uint64
 		y  uint64
 	}{
+		{0, 0, 1},
 		{0, 12345, 10},
+		{0, 12345, 12345},
 		{1, 0, 3},
+		{1, 3, 3},
 		{0x7, 0xFFFFFFFFFFFFFFFD, 0xFFF},
+		{0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF},
+		{(1 << 63) - 1, 0xFFFFFFFFFFFFFFFF, 1 << 63},
 	}
 
 	for _, tt := range tests64 {
@@ -333,7 +339,24 @@ func TestDivAndRem(t *testing.T) {
 			t.Fatalf("Div64 hi=%x lo=%x y=%x got=(%x,%x) want=(%x,%x)", tt.hi, tt.lo, tt.y, q, r, wantQuo, wantRem)
 		}
 		if r := bits.Rem64(tt.hi, tt.lo, tt.y); r != wantRem {
-			t.Fatalf("Rem64 mismatch r=%x want=%x", r, wantRem)
+			t.Fatalf("Rem64 hi=%x lo=%x y=%x got=%x want=%x", tt.hi, tt.lo, tt.y, r, wantRem)
+		}
+	}
+
+	rem64OverflowTests := []struct {
+		hi, lo, y uint64
+	}{
+		{1, 0, 1},
+		{10, 20, 3},
+		{0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 1},
+		{0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF},
+		{0xFFFFFFFFFFFFFFFF, 0x123456789ABCDEF0, 0xFFFFFFFFFFFFFFFE},
+		{1 << 63, 1, 1 << 63},
+	}
+	for _, tt := range rem64OverflowTests {
+		_, wantRem := divRem128(tt.hi, tt.lo, tt.y)
+		if r := bits.Rem64(tt.hi, tt.lo, tt.y); r != wantRem {
+			t.Fatalf("Rem64 overflow hi=%x lo=%x y=%x got=%x want=%x", tt.hi, tt.lo, tt.y, r, wantRem)
 		}
 	}
 
@@ -342,8 +365,10 @@ func TestDivAndRem(t *testing.T) {
 		lo uint32
 		y  uint32
 	}{
+		{0, 0, 1},
 		{0, 65535, 17},
 		{5, 0, 13},
+		{0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFF},
 	}
 	for _, tt := range tests32 {
 		wantQuo, wantRem := divRem64From32(tt.hi, tt.lo, tt.y)
@@ -355,6 +380,22 @@ func TestDivAndRem(t *testing.T) {
 		}
 	}
 
+	rem32OverflowTests := []struct {
+		hi, lo, y uint32
+	}{
+		{1, 0, 1},
+		{10, 20, 3},
+		{0xFFFFFFFF, 0xFFFFFFFF, 1},
+		{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF},
+		{0xFFFFFFFF, 0x12345678, 0xFFFFFFFE},
+	}
+	for _, tt := range rem32OverflowTests {
+		_, wantRem := divRem64From32(tt.hi, tt.lo, tt.y)
+		if r := bits.Rem32(tt.hi, tt.lo, tt.y); r != wantRem {
+			t.Fatalf("Rem32 overflow hi=%x lo=%x y=%x got=%x want=%x", tt.hi, tt.lo, tt.y, r, wantRem)
+		}
+	}
+
 	tests := []struct {
 		hi uint
 		lo uint
@@ -362,6 +403,7 @@ func TestDivAndRem(t *testing.T) {
 	}{
 		{0, 99, 7},
 		{1, 0, 5},
+		{^uint(0) - 1, ^uint(0), ^uint(0)},
 	}
 	for _, tt := range tests {
 		wantQuo, wantRem := divRemUint(tt.hi, tt.lo, tt.y)
@@ -372,19 +414,61 @@ func TestDivAndRem(t *testing.T) {
 			t.Fatalf("Rem mismatch r=%x want=%x", r, wantRem)
 		}
 	}
+	if r := bits.Rem(10, 20, 3); r != func() uint { _, want := divRemUint(10, 20, 3); return want }() {
+		t.Fatalf("Rem overflow mismatch r=%x", r)
+	}
+}
+
+func assertRuntimePanic(t *testing.T, name, wantMsg string, fn func()) {
+	t.Helper()
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			t.Fatalf("%s: expected panic %q, got none", name, wantMsg)
+		}
+		rtErr, ok := rec.(runtime.Error)
+		if !ok {
+			t.Fatalf("%s: expected runtime.Error, got %T (%v)", name, rec, rec)
+		}
+		if got := rtErr.Error(); got != wantMsg {
+			t.Fatalf("%s: panic message = %q, want %q", name, got, wantMsg)
+		}
+	}()
+	fn()
 }
 
 func TestDivPanicsOnZero(t *testing.T) {
-	checkDivPanics(t)
-}
+	const (
+		wantDivZero  = "runtime error: integer divide by zero"
+		wantOverflow = "runtime error: integer overflow"
+	)
+	var zero64, one64 uint64 = 0, 1
+	var zero32, one32 uint32 = 0, 1
+	var zeroW, oneW uint = 0, 1
 
-func checkDivPanics(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("expected panic on division by zero")
-		}
-	}()
-	bits.Div32(0, 1, 0)
+	// Dynamic y == 0 (both hi == 0 and hi > 0 must report divide by zero, not overflow).
+	assertRuntimePanic(t, "Div64(0,1,0)", wantDivZero, func() { _, _ = bits.Div64(zero64, one64, zero64) })
+	assertRuntimePanic(t, "Div64(1,1,0)", wantDivZero, func() { _, _ = bits.Div64(one64, one64, zero64) })
+	assertRuntimePanic(t, "Div32(0,1,0)", wantDivZero, func() { _, _ = bits.Div32(zero32, one32, zero32) })
+	assertRuntimePanic(t, "Div32(1,1,0)", wantDivZero, func() { _, _ = bits.Div32(one32, one32, zero32) })
+	assertRuntimePanic(t, "Div(1,1,0)", wantDivZero, func() { _, _ = bits.Div(oneW, oneW, zeroW) })
+	assertRuntimePanic(t, "Rem64(1,1,0)", wantDivZero, func() { _ = bits.Rem64(one64, one64, zero64) })
+	assertRuntimePanic(t, "Rem32(1,1,0)", wantDivZero, func() { _ = bits.Rem32(one32, one32, zero32) })
+	assertRuntimePanic(t, "Rem(1,1,0)", wantDivZero, func() { _ = bits.Rem(oneW, oneW, zeroW) })
+
+	// Constant y == 0.
+	assertRuntimePanic(t, "const Div64(1,1,0)", wantDivZero, func() { _, _ = bits.Div64(1, 1, 0) })
+	assertRuntimePanic(t, "const Div32(0,1,0)", wantDivZero, func() { _, _ = bits.Div32(0, 1, 0) })
+	assertRuntimePanic(t, "const Rem64(1,1,0)", wantDivZero, func() { _ = bits.Rem64(1, 1, 0) })
+	assertRuntimePanic(t, "const Rem32(1,1,0)", wantDivZero, func() { _ = bits.Rem32(1, 1, 0) })
+
+	// Quotient overflow (y != 0 && hi >= y) for Div/Div64/Div32.
+	assertRuntimePanic(t, "Div64(1,0,1)", wantOverflow, func() { _, _ = bits.Div64(one64, zero64, one64) })
+	assertRuntimePanic(t, "Div64(5,0,3)", wantOverflow, func() { _, _ = bits.Div64(one64+4, zero64, one64+2) })
+	assertRuntimePanic(t, "Div32(1,0,1)", wantOverflow, func() { _, _ = bits.Div32(one32, zero32, one32) })
+	assertRuntimePanic(t, "Div(1,0,1)", wantOverflow, func() { _, _ = bits.Div(oneW, zeroW, oneW) })
+	assertRuntimePanic(t, "const Div64(1,0,1)", wantOverflow, func() { _, _ = bits.Div64(1, 0, 1) })
+	assertRuntimePanic(t, "const Div32(1,0,1)", wantOverflow, func() { _, _ = bits.Div32(1, 0, 1) })
 }
 
 func combineMulResult(hi, lo uint) *big.Int {
