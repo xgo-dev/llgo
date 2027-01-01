@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3flash || esp32s31)
+//go:build llgo && baremetal && (esp32c3flash || esp32s31 || esp32s3)
 
 /* lwip's PSRAM heap: the pool the mem.c mem_clib_* seam routes the stack's
  * allocations through (lwipopts.h defines mem_clib_malloc/free/calloc to the
@@ -27,6 +27,14 @@
 
 #include "lwip/sys.h"
 
+/* Xtensa (ESP32-S3) has a small newlib sbrk pool but its radio arena is
+ * shared with mbedTLS; keep lwIP on its own static SRAM fallback when PSRAM
+ * is absent or not yet mapped (the PSRAM path above still wins when present). */
+#if defined(__XTENSA__) && LP_SRAM_POOL_BYTES == 0
+#undef LP_SRAM_POOL_BYTES
+#define LP_SRAM_POOL_BYTES (24u * 1024u)
+#endif
+
 #if LP_SRAM_POOL_BYTES == 0
 /* C3 has no PSRAM and a tight Go heap window; share the radio arena, which
  * is already outside the GC heap and never collected. */
@@ -38,6 +46,9 @@ extern void espradio_arena_free(void *p);
  * without the .psram_bss section export. */
 __attribute__((weak)) uintptr_t llgo_psram_heap_start(void);
 extern uint8_t __psram_bss_end[] __attribute__((weak));
+#if defined(__XTENSA__)
+__attribute__((weak)) uintptr_t llgo_psram_heap_end(void);
+#endif
 
 /* The chip top: psram_seg ends at the 16 MiB boundary of the 0x50000000
  * window (targets/esp32s31-f-flash.memory.ld). Kept in one place here; the
@@ -202,9 +213,34 @@ static int lp_ensure(void) {
      * OUTSIDE the critical section: it is idempotent, internally ordered,
      * and far too slow to hold interrupts disabled over. Two concurrent
      * first callers both run it, then serialize below on the carve. */
+    uintptr_t base = 0;
+#if defined(__XTENSA__)
+    /* ESP32-S3 has no .psram_bss anchor: the board brings up the MMU window
+     * dynamically and exposes [start, end). The runtime reserves the first
+     * 5 MiB of that range for srmodels/espsr and starts the GC heap at
+     * +5 MiB (os_baremetal_psram.go). Put the lwIP pool at the top of the
+     * reserved span when PSRAM is large enough; on a <=5 MiB part the GC
+     * does not use PSRAM at all, so the first MiB after the srmodels slot
+     * is available. */
+    int have_psram = (llgo_psram_heap_start != 0 && llgo_psram_heap_end != 0 &&
+                      llgo_psram_heap_start() != 0);
+    if (have_psram) {
+        uintptr_t s = llgo_psram_heap_start();
+        uintptr_t e = llgo_psram_heap_end();
+        const uintptr_t gc_reserve = 5u << 20;
+        if (e > s && e - s >= gc_reserve + LP_POOL_BYTES) {
+            base = s + gc_reserve - LP_POOL_BYTES;
+        } else if (e > s && e - s >= (1u << 20) + LP_POOL_BYTES) {
+            base = s + (1u << 20);
+        }
+        base = (base + LP_ALIGN - 1u) & ~(uintptr_t)(LP_ALIGN - 1u);
+        if (base < s || base + LP_POOL_BYTES > e) {
+            base = 0;
+        }
+    }
+#else
     int have_psram = (llgo_psram_heap_start != 0 && __psram_bss_end != 0 &&
                       llgo_psram_heap_start() != 0);
-    uintptr_t base = 0;
     if (have_psram) {
         base = ((uintptr_t)__psram_bss_end + LP_ALIGN - 1u) &
                ~(uintptr_t)(LP_ALIGN - 1u);
@@ -212,6 +248,7 @@ static int lp_ensure(void) {
             base = 0;
         }
     }
+#endif
     lp_spin();
     ok = lp_psram_ok;
     if (ok < 0) {

@@ -209,6 +209,18 @@ __attribute__((weak)) void llgo_gc_set_alloc_hooks(void *m, void *c, void *r, vo
     (void)f;
 }
 
+/* The blob and mbedtls allocate through newlib malloc/calloc. Route them to
+ * the radio arena (outside the Go GC heap) instead of the 4 KiB _sbrk guard,
+ * matching c3_hal.c on RISC-V. */
+extern void *espradio_arena_alloc(size_t size);
+extern void *espradio_arena_calloc(size_t n, size_t size);
+extern void *espradio_arena_realloc(void *ptr, size_t new_size);
+extern void espradio_arena_free(void *ptr);
+void *__wrap_malloc(size_t size) { return espradio_arena_alloc(size); }
+void *__wrap_calloc(size_t n, size_t size) { return espradio_arena_calloc(n, size); }
+void *__wrap_realloc(void *ptr, size_t size) { return espradio_arena_realloc(ptr, size); }
+void __wrap_free(void *ptr) { espradio_arena_free(ptr); }
+
 int espradio_c3_wifi_get_rssi(int *out_rssi) {
     return (int)esp_wifi_sta_get_rssi(out_rssi);
 }
