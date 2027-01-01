@@ -519,7 +519,7 @@ static uint8_t s_push_data[BW_DATA_MAX];
 static uint16_t s_push_len;
 
 /* Written by the host task only (GAP callbacks and the command handler). */
-static volatile int s_inited, s_synced;
+static volatile int s_inited, s_synced, s_stack_inited;
 static uint8_t s_own_type;
 static uint32_t s_disc_op; /* op id of the running discovery, 0 = none */
 static uint32_t s_conn_op; /* op id of the running connect attempt, 0 = none */
@@ -1582,9 +1582,12 @@ static void bw_host_task(void *param)
     nimble_port_freertos_deinit();
 }
 
+extern void espradio_bt_sched_start(void);
+extern void llgo_nimble_store_config_init(void);
+
 int32_t llgo_ble_init(void)
 {
-    if (s_inited) {
+    if (s_inited || s_stack_inited) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -1604,6 +1607,7 @@ int32_t llgo_ble_init(void)
     if (e != ESP_OK) {
         return e;
     }
+    espradio_bt_sched_start();
 
     /* The prebuilt host blob sizes its msys mbuf pools for IDF's wifi+BT
      * memory budget and allocates their storage from the ESP heap, which a
@@ -1615,10 +1619,15 @@ int32_t llgo_ble_init(void)
      * allocation walks every registered mbuf pool, so the host draws from
      * this one whenever the blob's own are empty. */
     {
-        static os_membuf_t s_msys_supp_mem[OS_MEMPOOL_BYTES(BW_SUPP_MBUF_COUNT, BW_SUPP_MBUF_SIZE)];
+        extern void *llgo_bt_calloc(size_t n, size_t size);
+        static os_membuf_t *s_msys_supp_mem;
         static struct os_mempool s_msys_supp_mempool;
         static struct os_mbuf_pool s_msys_supp_mbufpool;
-        int rc = os_mempool_init(&s_msys_supp_mempool, BW_SUPP_MBUF_COUNT,
+        if (s_msys_supp_mem == NULL) {
+            s_msys_supp_mem = (os_membuf_t *)llgo_bt_calloc(1, OS_MEMPOOL_BYTES(BW_SUPP_MBUF_COUNT, BW_SUPP_MBUF_SIZE));
+        }
+        int rc = s_msys_supp_mem == NULL ? -1 :
+            os_mempool_init(&s_msys_supp_mempool, BW_SUPP_MBUF_COUNT,
                                  BW_SUPP_MBUF_SIZE, s_msys_supp_mem, "llgo_ms");
         if (rc == 0) {
             rc = os_mbuf_pool_init(&s_msys_supp_mbufpool, &s_msys_supp_mempool,
@@ -1627,7 +1636,6 @@ int32_t llgo_ble_init(void)
         if (rc == 0) {
             rc = os_msys_register(&s_msys_supp_mbufpool);
         }
-        printf("[c] supplemental msys rc=%d\n", rc);
     }
 
     ble_hs_cfg.sync_cb = bw_on_sync;
@@ -1635,7 +1643,17 @@ int32_t llgo_ble_init(void)
 
     ble_npl_event_init(&s_cmd_ev, bw_on_cmd, NULL);
 
-    e = nimble_port_freertos_init(bw_host_task);
+    s_stack_inited = 1;
+    return ESP_OK;
+}
+
+int32_t llgo_ble_start(void)
+{
+    if (!s_stack_inited || s_inited) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    llgo_nimble_store_config_init();
+    esp_err_t e = nimble_port_freertos_init(bw_host_task);
     if (e != ESP_OK) {
         ble_npl_event_deinit(&s_cmd_ev);
         return e;

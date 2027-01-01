@@ -11,9 +11,16 @@ import (
 //go:linkname cInitHost C.llgo_ble_init
 func cInitHost() int32
 
-func initHost() int32 {
+//go:linkname cStartHost C.llgo_ble_start
+func cStartHost() int32
+
+func preInitHost() int32 {
 	bleEnsureBoot()
 	return cInitHost()
+}
+
+func initHost() int32 {
+	return cStartHost()
 }
 
 //go:linkname deinitHost C.llgo_ble_deinit

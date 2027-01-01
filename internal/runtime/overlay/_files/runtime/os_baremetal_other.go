@@ -1,4 +1,4 @@
-//go:build llgo && embedded && !avr
+//go:build llgo && embedded && !avr && !esp
 
 package runtime
 

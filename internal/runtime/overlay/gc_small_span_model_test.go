@@ -90,7 +90,7 @@ func TestGCCompactSmallSpanPolicyModel(t *testing.T) {
 		t.Fatalf("gcIdleLargeBucketShift = %d, want 14", largeBucketShift)
 	}
 	if compactBytes != 4096 || maxClass != 13 || bitmapWords != 8 ||
-		spanBootLen != 16 || hdrSlabBytes != 4096 || idxBootLen != 512 || pageShift != 12 {
+		spanBootLen != 16 || hdrSlabBytes != 4096 || idxBootLen != 128 || pageShift != 12 {
 		t.Fatalf("unexpected compact constants: compact=%d maxClass=%d words=%d boot=%d hdrSlab=%d idxBoot=%d pageShift=%d",
 			compactBytes, maxClass, bitmapWords, spanBootLen, hdrSlabBytes, idxBootLen, pageShift)
 	}

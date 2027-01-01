@@ -11,6 +11,6 @@ const (
 	gcSpanHdrSlabBytes      uintptr = 4096
 	gcBitmapWords                   = 8
 	gcSpanBootLen                   = 16
-	gcSpanIdxBootLen                = 512
+	gcSpanIdxBootLen                = 128
 	gcPageCacheShift                = 12 // 4 KiB page granularity for compact spans
 )

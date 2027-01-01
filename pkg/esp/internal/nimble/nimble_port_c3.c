@@ -263,9 +263,9 @@ esp_err_t nimble_port_init(void) {
     ble_svc_gatt_init();
 
     /* Install the NVS-backed bond/CCCD store callbacks and restore any keys
-     * persisted by a previous boot before the host starts. */
-    ble_store_config_init();
-
+     * persisted by a previous boot before the host starts. Deferred to
+     * llgo_nimble_store_config_init so the Go host subscription is installed
+     * before the allocation-heavy store step runs. */
     s_port_inited = 1;
     return ESP_OK;
 
@@ -281,6 +281,11 @@ fail_ctrl:
     esp_bt_controller_disable();
     esp_bt_controller_deinit();
     return rc;
+}
+
+void llgo_nimble_store_config_init(void)
+{
+    ble_store_config_init();
 }
 
 void nimble_port_run(void) {

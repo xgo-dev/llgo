@@ -950,6 +950,27 @@ func (s *Subscription) Close() {
 	}
 }
 
+// NextInto waits up to timeoutMs and writes the next event into dst without
+// returning the large Event value by value.
+func (s *Subscription) NextInto(dst *Event, timeoutMs int32) error {
+	if s.popInto(dst) {
+		return nil
+	}
+	if timeoutMs <= 0 {
+		return ErrTimeout
+	}
+	deadline := int32(nowMs()) + timeoutMs
+	for {
+		gosched()
+		if s.popInto(dst) {
+			return nil
+		}
+		if int32(nowMs())-deadline >= 0 {
+			return ErrTimeout
+		}
+	}
+}
+
 // Next waits up to timeoutMs for the subscription's next event: (event, nil)
 // when one arrived, (zero Event, ErrTimeout) when the bound passed with
 // nothing. A non-positive timeout makes a single non-blocking check. The bound
@@ -976,14 +997,20 @@ func (s *Subscription) Next(timeoutMs int32) (Event, error) {
 	}
 }
 
+func (s *Subscription) popInto(dst *Event) bool {
+	if len(s.ch) == 0 {
+		return false
+	}
+	*dst = <-s.ch
+	return true
+}
+
 // pop takes one buffered event without blocking.
 func (s *Subscription) pop() (Event, bool) {
-	select {
-	case ev := <-s.ch:
-		return ev, true
-	default:
+	if len(s.ch) == 0 {
 		return Event{}, false
 	}
+	return <-s.ch, true
 }
 
 // pollEvents is the package's single mailbox consumer: drain up to
@@ -992,9 +1019,9 @@ func (s *Subscription) pop() (Event, bool) {
 // which also feeds the idle tasks and the watchdog. The tick is a measured
 // period (the glue reports portTICK_PERIOD_MS), not an assumed quantum.
 func pollEvents() {
+	var ev Event
 	for {
 		for n := 0; n < maxPollBatch; n++ {
-			var ev Event
 			if poll(&ev) != 1 {
 				break
 			}
@@ -1012,11 +1039,23 @@ func pollEvents() {
 // poller is parked in a blocking call, never mid-loop.
 func dispatch(ev Event) {
 	for _, s := range subscribers {
-		if s.delivers(&ev) {
-			select {
-			case s.ch <- ev:
-			default:
+		match := ev.Kind == EvOverflow
+		if !match {
+			if s.notif != nil {
+				match = ev.Kind == EvNotify && ev.ConnID == s.notif.conn && ev.AttHandle == s.notif.handle
+			} else if len(s.kinds) == 0 {
+				match = true
+			} else {
+				for _, k := range s.kinds {
+					if k == EventKind(ev.Kind) {
+						match = true
+						break
+					}
+				}
 			}
+		}
+		if match && len(s.ch) < cap(s.ch) {
+			s.ch <- ev
 		}
 	}
 }
@@ -1051,14 +1090,22 @@ func (s *Subscription) delivers(ev *Event) bool {
 // while Init waits is reported as BLE_HS_ECONTROLLER: nothing usable came up.
 func Init() error {
 	initSentinels()
-	sub := subscribeWith([]EventKind{EvSync, EvReset}, 2)
-	defer sub.Close()
+	// Start the poller before the C stack bring-up so its 10 ms tick keeps
+	// driving the cooperative scheduler while controller init runs.
+	warm := subscribeWith(nil, 1)
+	warm.Close()
 	// The lock is held before the bring-up: the wait for sync blocks (gosched
 	// plus vTaskDelay), and the idle park must not enter light sleep while
 	// the controller and host task are coming up.
 	if err := pm.HoldNoLightSleep(&noLightSleep, "ble"); err != nil {
 		return err
 	}
+	if err := espErr(preInitHost()); err != nil {
+		pm.ReleaseNoLightSleep(&noLightSleep)
+		return err
+	}
+	sub := subscribeWith([]EventKind{EvSync, EvReset}, 2)
+	defer sub.Close()
 	if err := espErr(initHost()); err != nil {
 		pm.ReleaseNoLightSleep(&noLightSleep)
 		return err

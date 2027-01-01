@@ -722,6 +722,7 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 	isEmscripten := isEmscriptenWasmSpec(spec)
 	isEmbedded := spec.IsBareMetal()
 	isAVR := strings.EqualFold(spec.GOARCH, "avr") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Triple)), "avr")
+	isESP := slices.Contains(spec.BuildTags, "esp")
 	// Bare-metal builds compile with GOOS=none even when a legacy board JSON
 	// still names a host GOOS.
 	goos := spec.GOOS
@@ -763,6 +764,8 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 			return isEmscripten
 		case "avr":
 			return isAVR
+		case "esp":
+			return isESP
 		case "embedded", "baremetal":
 			return isEmbedded
 		case "freestanding":

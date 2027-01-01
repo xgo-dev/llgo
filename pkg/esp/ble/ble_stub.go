@@ -15,6 +15,7 @@ import (
 // be mistaken for a real code.
 const errUnsupported = 0x7F00
 
+var preInitHost = func() int32 { return 0 }
 var initHost = func() int32 { return errUnsupported }
 var deinitHost = func() int32 { return errUnsupported }
 
