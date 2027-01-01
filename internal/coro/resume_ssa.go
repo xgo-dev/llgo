@@ -370,7 +370,11 @@ func planResumeSSAImpl(fn goir.Func, plan *funcPlan, g *resumeGraph, singleBody 
 	}
 	var allPhis []*absPhi
 
+	useSaveBuf := singleBody && plan.useSaveBuf
 	isTracked := func(vid ssa.ValueID) bool {
+		if useSaveBuf && plan.isSaveBufVal(vid) {
+			return false
+		}
 		return isSpillTrackedValue(fn, vid, plan.uncondRemat)
 	}
 	seedDef := func(nid int, origVal ssa.ValueID) {
@@ -415,7 +419,23 @@ func planResumeSSAImpl(fn goir.Func, plan *funcPlan, g *resumeGraph, singleBody 
 			}
 		case rnSeg:
 			ob := fn.Block(n.origB)
-			modMem := n.endSiteIdx >= 0
+			modMem := n.endSiteIdx >= 0 || (useSaveBuf && nid == g.entrySegID)
+			if useSaveBuf && n.segIdx == 0 {
+				for pos := range ob.NumValues() {
+					vid := ob.ValueID(pos)
+					if fn.Value(vid).Op() != goir.OpPhi {
+						break
+					}
+					if !isSaveBufOrigPhi(fn, plan, vid) {
+						continue
+					}
+					if plan.isSaveBufVal(vid) {
+						modMem = true
+					} else {
+						seedDef(nid, vid)
+					}
+				}
+			}
 			for pos := n.startPos; pos <= n.endPos && pos < ob.NumValues(); pos++ {
 				vid := ob.ValueID(pos)
 				v := fn.Value(vid)
@@ -423,7 +443,35 @@ func planResumeSSAImpl(fn goir.Func, plan *funcPlan, g *resumeGraph, singleBody 
 					if v.IsMemory() {
 						modMem = true
 					}
+					if useSaveBuf {
+						if plan.isSaveBufVal(vid) {
+							modMem = true
+						} else {
+							for ai := range v.NumArgs() {
+								if plan.isSaveBufVal(v.ArgID(ai)) {
+									modMem = true
+									break
+								}
+							}
+						}
+					}
 					seedDef(nid, vid)
+				}
+			}
+			if useSaveBuf && n.endSiteIdx < 0 {
+				for ci := range ob.NumControls() {
+					if plan.isSaveBufVal(ob.Control(ci)) {
+						modMem = true
+						break
+					}
+				}
+				if !modMem {
+					_ = visitSaveBufSuccPhiArgs(fn, plan, nodes, n, func(arg ssa.ValueID) error {
+						if plan.isSaveBufVal(arg) {
+							modMem = true
+						}
+						return nil
+					})
 				}
 			}
 			if modMem {
@@ -572,6 +620,13 @@ func planResumeSSAImpl(fn goir.Func, plan *funcPlan, g *resumeGraph, singleBody 
 		} else {
 			for ci := range ob.NumControls() {
 				if err := demandVal(ob.Control(ci), nid); err != nil {
+					return nil, err
+				}
+			}
+			if useSaveBuf {
+				if err := visitSaveBufSuccPhiArgs(fn, plan, nodes, n, func(arg ssa.ValueID) error {
+					return demandVal(arg, nid)
+				}); err != nil {
 					return nil, err
 				}
 			}

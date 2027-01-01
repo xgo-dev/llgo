@@ -583,16 +583,10 @@ func isDerivedFromSlot(fn *lir.Func, id ssa.ValueID, slots map[ssa.ValueID]bool)
 }
 
 // applyDeferRecoverCallAttrs enforces call-site frame and fault-recovery
-// preservation at -O2 (called explicitly from shadowJobs in lower.go):
-//   - Deferred invokes inside defer-bearing functions, non-runtime calls in
-//     $deferUnwind/$resumeUnwind helpers, and recover-reaching target calls in
-//     $expr method-expression wrappers receive lir.FlagNoInline so LLVM cannot
-//     collapse a deferred callee into its panicking caller or inline a
-//     recover-capable target method into a transparent wrapper.
-//   - Loads and stores touching defer_mask always receive lir.FlagVolatile;
-//     named-return and defer-arg stack slots receive lir.FlagVolatile only when
-//     fault recovery (runtime/debug.SetPanicOnFault) is reachable in facts so
-//     normal hot loops keep full register promotion, forwarding, and LICM.
+// preservation at -O2 (called from shadowJobs in lower.go): marks deferred
+// invokes and unwind/recover-wrapper calls FlagNoInline, marks defer_mask
+// volatile, and under SetPanicOnFault also marks deferLiveSlots and
+// gc_shadow_frame accesses volatile.
 func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts, mayRecover map[string]bool) {
 	if fn == nil || fn.NumBlocks() == 0 {
 		return
@@ -627,6 +621,13 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 		if facts == nil || facts.HasPanicOnFault() {
 			for _, slot := range meta.deferLiveSlots {
 				addSlot(slot)
+			}
+			// Mark gc_shadow_frame volatile under SetPanicOnFault so LLVM
+			// cannot CSE slot addresses from normal defer-exit into fault lpad.
+			for vi := range fn.Block(0).NumValues() {
+				if vid := fn.Block(0).ValueID(vi); fn.ValOp(vid) == lir.OpStackAlloc && fn.ValAuxSym(vid) == "gc_shadow_frame" {
+					addSlot(vid)
+				}
 			}
 		}
 		for bi := range fn.NumBlocks() {

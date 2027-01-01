@@ -223,6 +223,62 @@ func TestStackRangePerSafepointTrimmingAndDemandTagging(t *testing.T) {
 		}
 	})
 
+	t.Run("GoSRetOutCallSkipsEntryZeroAndRootsAfterCall", func(t *testing.T) {
+		cgu := lir.NewCGU("example.com/rangelive_sret", 8)
+		ty := newTestCGUTypes(cgu, 8)
+
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     "example.com/rangelive_sret.Caller",
+			Linkage: lir.LinkExternal,
+			Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ty.PtrT}}, Results: []lir.TypeID{ty.PtrT}},
+		})
+		b0 := fn.AddBlock()
+		p := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "p")
+		// 88-byte multi-result sret slot whose pointer-bearing StackRange covers [0, 80).
+		sretSlot := fn.AddValue(b0, lir.OpStackAlloc, ty.PtrT, 88, "sret_0")
+		sretCall := fn.AddValue(b0, lir.OpCall, ty.VoidT, int64(lir.CCGo), "example.com/rangelive_sret.Make", sretSlot, p)
+		fn.Value(sretCall).AddFlags(lir.FlagNoUnwind)
+		fn.SetCallSig(sretCall, lir.FuncSig{
+			CallConv: lir.CCGo,
+			Params: []lir.ParamSpec{
+				{TypeID: ty.PtrT, Attr: lir.ParamSRet, ByValSize: 88},
+				{TypeID: ty.PtrT},
+			},
+		})
+		gcMid := fn.AddValue(b0, lir.OpCall, ty.VoidT, 0, "runtime.GC")
+		fn.Value(gcMid).AddFlags(lir.FlagNoUnwind)
+		v := fn.AddValue(b0, lir.OpLoad, ty.PtrT, 8, "", sretSlot)
+		fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{v}, nil)
+
+		in := gcshadow.Input{
+			RootInput: liveness.RootInput{
+				GCRoots:    map[ssa.ValueID]bool{p: true, v: true},
+				Safepoints: map[ssa.ValueID]bool{sretCall: true, gcMid: true},
+			},
+			StackRanges: []gcshadow.StackRange{{Slot: sretSlot, Offset: 0, Size: 80, RTTISym: "rtti.method"}},
+		}
+		if err := gcshadow.Apply(cgu, 0, ty, in, gc.ProfilePrecise.Caps(), nil); err != nil {
+			t.Fatalf("gcshadow.Apply: %v", err)
+		}
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("cgu.Verify: %v", err)
+		}
+		got := cgu.Funcs[0]
+		for vi := range got.Block(0).NumValues() {
+			if mv := got.Block(0).Value(vi); mv.Op == lir.OpMemset && mv.ArgID(0) == sretSlot {
+				t.Fatal("CCGo ParamSRet out-only slot must skip prologue entry OpMemset")
+			}
+		}
+		baseAtMake, _, hasMake, _ := rangeStoresBeforeCall(got, "example.com/rangelive_sret.Make")
+		if hasMake && got.Value(baseAtMake).Op != lir.OpConstNull {
+			t.Fatalf("sret slot must stay dead (nil base) during ParamSRet call, got op=%v", got.Value(baseAtMake).Op)
+		}
+		baseAtGC, rttiAtGC, hasGC, hasRTTI := rangeStoresBeforeCall(got, "runtime.GC")
+		if !hasGC || got.Value(baseAtGC).Op == lir.OpConstNull || !hasRTTI || !isStrongRTTI(got, rttiAtGC, "rtti.method") {
+			t.Fatalf("sret slot must be strongly rooted at safepoint after ParamSRet call, got hasGC=%v hasRTTI=%v", hasGC, hasRTTI)
+		}
+	})
+
 	t.Run("NotInHeapNoDemandStaysStrongAtCallHandoff", func(t *testing.T) {
 		cgu := lir.NewCGU("example.com/rangelive_nih", 8)
 		ty := newTestCGUTypes(cgu, 8)

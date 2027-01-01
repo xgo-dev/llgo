@@ -444,6 +444,16 @@ func (b *pkgBuilder) computeTypeBoxedImpls(concreteGoT gotypes.Type, isDirect bo
 	return out
 }
 
+func cmpBoolOrder(a, b bool) int {
+	if a == b {
+		return 0
+	}
+	if !a {
+		return -1
+	}
+	return 1
+}
+
 func compareParamCallEdge(a, b ParamCallEdge) int {
 	if c := cmp.Compare(a.Callee, b.Callee); c != 0 {
 		return c
@@ -455,14 +465,9 @@ func compareParamCallEdge(a, b ParamCallEdge) int {
 		if c := cmp.Or(
 			cmp.Compare(a.StaticArgs[i].ParamIdx, b.StaticArgs[i].ParamIdx),
 			cmp.Compare(a.StaticArgs[i].TargetSym, b.StaticArgs[i].TargetSym),
+			cmpBoolOrder(a.StaticArgs[i].IsFactoryRet, b.StaticArgs[i].IsFactoryRet),
 		); c != 0 {
 			return c
-		}
-		if a.StaticArgs[i].IsFactoryRet != b.StaticArgs[i].IsFactoryRet {
-			if !a.StaticArgs[i].IsFactoryRet {
-				return -1
-			}
-			return 1
 		}
 	}
 	if c := cmp.Compare(len(a.ForwardParams), len(b.ForwardParams)); c != 0 {
@@ -472,6 +477,9 @@ func compareParamCallEdge(a, b ParamCallEdge) int {
 		if c := cmp.Or(
 			cmp.Compare(a.ForwardParams[i].CallerParam, b.ForwardParams[i].CallerParam),
 			cmp.Compare(a.ForwardParams[i].CalleeParam, b.ForwardParams[i].CalleeParam),
+			cmpBoolOrder(a.ForwardParams[i].ViaSliceElem, b.ForwardParams[i].ViaSliceElem),
+			cmp.Compare(a.ForwardParams[i].FieldIdxPlus1, b.ForwardParams[i].FieldIdxPlus1),
+			cmp.Compare(a.ForwardParams[i].CalleeFieldP1, b.ForwardParams[i].CalleeFieldP1),
 		); c != 0 {
 			return c
 		}
@@ -482,13 +490,32 @@ func compareParamCallEdge(a, b ParamCallEdge) int {
 	for i := range a.IfaceArgs {
 		if c := cmp.Or(
 			cmp.Compare(a.IfaceArgs[i].ParamIdx, b.IfaceArgs[i].ParamIdx),
+			cmp.Compare(a.IfaceArgs[i].FieldIdxPlus1, b.IfaceArgs[i].FieldIdxPlus1),
+			cmpBoolOrder(a.IfaceArgs[i].IsSliceLit, b.IfaceArgs[i].IsSliceLit),
 			cmp.Compare(a.IfaceArgs[i].ConcreteRecv, b.IfaceArgs[i].ConcreteRecv),
 			cmp.Compare(a.IfaceArgs[i].IfaceSetHash, b.IfaceArgs[i].IfaceSetHash),
+			slices.Compare(a.IfaceArgs[i].ElemRecvs, b.IfaceArgs[i].ElemRecvs),
 		); c != 0 {
 			return c
 		}
 	}
 	return 0
+}
+
+func sortAndCompactParamInvokeEdges(edges []ParamInvokeEdge) []ParamInvokeEdge {
+	if len(edges) == 0 {
+		return nil
+	}
+	cmpInv := func(a, b ParamInvokeEdge) int {
+		if c := cmp.Compare(a.ParamIdx, b.ParamIdx); c != 0 {
+			return c
+		}
+		return compareParamCallEdge(a.CallArgs, b.CallArgs)
+	}
+	slices.SortFunc(edges, cmpInv)
+	return slices.CompactFunc(edges, func(a, b ParamInvokeEdge) bool {
+		return cmpInv(a, b) == 0
+	})
 }
 
 func sortAndCompactParamCallEdges(edges []ParamCallEdge) []ParamCallEdge {
@@ -533,16 +560,13 @@ func sortAndCompactParamIfaceCalls(items []ParamIfaceCall) []ParamIfaceCall {
 		return nil
 	}
 	slices.SortFunc(items, func(a, b ParamIfaceCall) int {
-		if c := cmp.Or(cmp.Compare(a.ParamIdx, b.ParamIdx), cmp.Compare(a.SlotKey, b.SlotKey)); c != 0 {
-			return c
-		}
-		if a.ViaTypeAssert == b.ViaTypeAssert {
-			return 0
-		}
-		if !a.ViaTypeAssert {
-			return -1
-		}
-		return 1
+		return cmp.Or(
+			cmp.Compare(a.ParamIdx, b.ParamIdx),
+			cmp.Compare(a.SlotKey, b.SlotKey),
+			cmpBoolOrder(a.ViaTypeAssert, b.ViaTypeAssert),
+			cmpBoolOrder(a.ViaSliceElem, b.ViaSliceElem),
+			cmp.Compare(a.FieldIdxPlus1, b.FieldIdxPlus1),
+		)
 	})
 	return slices.Compact(items)
 }

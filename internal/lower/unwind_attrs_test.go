@@ -317,12 +317,15 @@ func PureLeaf(x int) int {
 		// control loaded on the recovered return block after __llgo_eh_end_catch).
 		deferMaskSlot := ssa.NoValue
 		namedNSlot := ssa.NoValue
+		shadowSlot := ssa.NoValue
 		for bi := range faultFn.NumBlocks() {
 			b := faultFn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
 				v := faultFn.Value(b.ValueID(vi))
 				if v.Op == lir.OpStackAlloc && v.AuxSym == "defer_mask" {
 					deferMaskSlot = v.ID
+				} else if v.Op == lir.OpStackAlloc && v.AuxSym == "gc_shadow_frame" {
+					shadowSlot = v.ID
 				}
 			}
 			if b.Kind() == lir.BlockRet && b.NumControls() >= 1 {
@@ -336,7 +339,7 @@ func PureLeaf(x int) int {
 			t.Fatalf("failed to locate slots: deferMask=%v namedN=%v", deferMaskSlot, namedNSlot)
 		}
 
-		volMaskOps, volNamedNOps := 0, 0
+		volMaskOps, volNamedNOps, volShadowOps := 0, 0, 0
 		for bi := range faultFn.NumBlocks() {
 			b := faultFn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
@@ -352,6 +355,8 @@ func PureLeaf(x int) int {
 					volMaskOps++
 				} else if dst == namedNSlot && v.HasFlag(lir.FlagVolatile) {
 					volNamedNOps++
+				} else if shadowSlot != ssa.NoValue && (dst == shadowSlot || (faultFn.Value(dst).Op == lir.OpFieldPtr && faultFn.Value(dst).NumArgs() > 0 && faultFn.Value(dst).Arg(0).ID == shadowSlot)) && v.HasFlag(lir.FlagVolatile) {
+					volShadowOps++
 				}
 			}
 		}
@@ -362,8 +367,16 @@ func PureLeaf(x int) int {
 			if volNamedNOps < 2 {
 				t.Fatalf("expected >=2 volatile ops on named return slot n when SetPanicOnFault reachable, got %d", volNamedNOps)
 			}
-		} else if volNamedNOps != 0 {
-			t.Fatalf("expected 0 volatile ops on named return slot n when SetPanicOnFault unreachable, got %d", volNamedNOps)
+			if shadowSlot != ssa.NoValue && volShadowOps == 0 {
+				t.Fatalf("expected volatile gc_shadow_frame ops when SetPanicOnFault reachable, got 0")
+			}
+		} else {
+			if volNamedNOps != 0 {
+				t.Fatalf("expected 0 volatile ops on named return slot n when SetPanicOnFault unreachable, got %d", volNamedNOps)
+			}
+			if volShadowOps != 0 {
+				t.Fatalf("expected 0 volatile gc_shadow_frame ops when SetPanicOnFault unreachable, got %d", volShadowOps)
+			}
 		}
 
 		for bi := range plainFn.NumBlocks() {

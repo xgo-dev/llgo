@@ -318,8 +318,7 @@ func analyzeSpecSafepoints(pkg *goir.Package, specFn goir.Func, facts *ipa.Progr
 			case goir.OpIfaceCall:
 				hasCall = true
 				sf := facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v))
-				mono, ok := sf.MonomorphicTarget()
-				if !ok || facts.ProgramCaps().PluginHostOpenWorld || facts.Func(mono).MaySafepoint() {
+				if facts.ProgramCaps().PluginHostOpenWorld || sf.MaySafepoint() {
 					maySafepoint = true
 				}
 			}

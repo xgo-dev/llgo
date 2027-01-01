@@ -169,6 +169,7 @@ func isImportedNonGenericNamed(p *Package, t Type, importedPkgs map[string]bool)
 
 type pkgTypeGraph struct {
 	typeChildren       map[string][]string
+	embeddedFields     map[string][]string
 	methodEdges        []MethodTypeEdge
 	funcTypes          []FuncTypeMeta
 	exportedMethodSigs []MethodFuncSig
@@ -229,6 +230,18 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 		if s == nil {
 			s = make(map[string]struct{}, 4)
 			childSets[parent] = s
+		}
+		s[child] = struct{}{}
+	}
+	embedSets := make(map[string]map[string]struct{})
+	addEmbed := func(parent, child string) {
+		if parent == "" || child == "" || parent == child {
+			return
+		}
+		s := embedSets[parent]
+		if s == nil {
+			s = make(map[string]struct{}, 2)
+			embedSets[parent] = s
 		}
 		s[child] = struct{}{}
 	}
@@ -414,6 +427,7 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 					NoRecvSigKey: noRecvSig,
 					RecvSigKey:   recvSig,
 					RecvFuncSig:  recvFuncSig,
+					TargetSym:    f.Sym(),
 					ParamSigs:    mParams,
 				})
 			}
@@ -469,7 +483,29 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 			visitChild(t.Elem())
 		case TypeStruct:
 			for fi := range t.NumFields() {
-				visitChild(t.FieldType(fi))
+				ft := t.FieldType(fi)
+				visitChild(ft)
+				if t.Field(fi).Embedded {
+					if ck := typeKey(ft); ck != "" {
+						addEmbed(pk, ck)
+					}
+					// Embedded interface fields promote dynamic methods onto this struct.
+					if ft.Kind() == TypeInterface && ft.NumMethods() > 0 {
+						for mi := range ft.NumMethods() {
+							m := ft.Method(mi)
+							if !token.IsExported(m.Name) {
+								continue
+							}
+							msig := ft.MethodSig(mi)
+							if noRecv := CanonicalFuncSigKey(msig); noRecv != "" {
+								exportedMethodSigs = append(exportedMethodSigs, MethodFuncSig{
+									Receiver:     pk,
+									NoRecvSigKey: noRecv,
+								})
+							}
+						}
+					}
+				}
 			}
 		case TypeInterface:
 			for mi := range t.NumMethods() {
@@ -501,6 +537,13 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 		typeChildren = make(map[string][]string, len(childSets))
 		for pk, cset := range childSets {
 			typeChildren[pk] = sortedKeys(cset)
+		}
+	}
+	var embeddedFields map[string][]string
+	if len(embedSets) > 0 {
+		embeddedFields = make(map[string][]string, len(embedSets))
+		for pk, eset := range embedSets {
+			embeddedFields[pk] = sortedKeys(eset)
 		}
 	}
 
@@ -543,6 +586,7 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 				cmp.Compare(a.NoRecvSigKey, b.NoRecvSigKey),
 				cmp.Compare(a.RecvSigKey, b.RecvSigKey),
 				cmp.Compare(a.RecvFuncSig, b.RecvFuncSig),
+				cmp.Compare(a.TargetSym, b.TargetSym),
 				cmpParamSigs(a.ParamSigs, b.ParamSigs),
 			)
 		}
@@ -554,6 +598,7 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 
 	return pkgTypeGraph{
 		typeChildren:       typeChildren,
+		embeddedFields:     embeddedFields,
 		methodEdges:        methodEdges,
 		funcTypes:          funcTypes,
 		exportedMethodSigs: exportedMethodSigs,

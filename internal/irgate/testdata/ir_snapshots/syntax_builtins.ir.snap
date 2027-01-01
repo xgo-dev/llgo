@@ -7,7 +7,7 @@ bb0:
   %v1 = alloca [8 x i8], align 8
   %v2 = alloca [184 x i8], align 8
   %v3 = alloca [8 x i8], align 8
-  %v4 = alloca [40 x i8], align 8
+  %v4 = alloca [40 x i8], align 16
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 32, i1 false)
   %v5 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v0, 0
   %v6 = insertvalue { ptr, i64, i64 } %v5, i64 2, 1
@@ -343,7 +343,7 @@ bb27:
 bb28:
   %v73 = getelementptr i8, ptr %v17, i64 24
   %v74 = load ptr, ptr %v73, align 8
-  %v75 = call i64 (ptr, ptr) %v74(ptr %v19, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v75 = call i64 (ptr, ptr) %v74(ptr %v19, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v76 = add i64 32, %v75
   ret i64 %v76
 }

@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/xgo-dev/llgo/internal/goir"
-	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -19,6 +18,12 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 	m := e.absGoIR[e.ssa.memOut[e.g.dispatchID]]
 
 	// 1. Read retSlot (its sole valid read window, iff non-nil).
+	var segSaveVals map[ssa.ValueID]ssa.ValueID
+	if e.saveBuf != nil {
+		segSaveVals = make(map[ssa.ValueID]ssa.ValueID)
+		e.curSegSaveVals = segSaveVals
+		defer func() { e.curSegSaveVals = nil }()
+	}
 	if s.resultsUsed && e.siteRetSlotPtr[si] != ssa.NoValue {
 		slotPtr := e.siteRetSlotPtr[si]
 		if e.siteRetSlotAllocType[si] != e.siteRetSlotType[si] {
@@ -26,21 +31,31 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 			slotPtr = b.AddOp(goir.OpConvert, h.ptrTo(e.siteRetSlotType[si]), ssa.NoValue, 0, 0, h.ptrTo(e.siteRetSlotType[si]), rawPtr).ID()
 		}
 		if len(s.resultTypes) == 1 {
-			if proj := s.resultProjs[0]; proj != ssa.NoValue && e.ssa.isValDemanded(nid, proj) {
+			if proj := s.resultProjs[0]; proj != ssa.NoValue && (e.ssa.isValDemanded(nid, proj) || e.plan.isSaveBufVal(proj)) {
 				rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{s.resultTypes[0]}, slotPtr)
 				m = mRead.ID()
-				e.bindLocal(nid, proj, rRes[0].ID())
+				if e.plan.isSaveBufVal(proj) {
+					m = e.saveBuf.emitStoreVal(e.fb, blk, m, proj, rRes[0].ID())
+					segSaveVals[proj] = rRes[0].ID()
+				} else {
+					e.bindLocal(nid, proj, rRes[0].ID())
+				}
 			}
 		} else {
 			for ri, rTID := range s.resultTypes {
 				proj := s.resultProjs[ri]
-				if proj == ssa.NoValue || !e.ssa.isValDemanded(nid, proj) {
+				if proj == ssa.NoValue || (!e.ssa.isValDemanded(nid, proj) && !e.plan.isSaveBufVal(proj)) {
 					continue
 				}
 				rfPtr := b.AddOp(goir.OpFieldAddr, h.ptrTo(rTID), ssa.NoValue, int64(ri), 0, 0, slotPtr)
 				rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{rTID}, rfPtr.ID())
 				m = mRead.ID()
-				e.bindLocal(nid, proj, rRes[0].ID())
+				if e.plan.isSaveBufVal(proj) {
+					m = e.saveBuf.emitStoreVal(e.fb, blk, m, proj, rRes[0].ID())
+					segSaveVals[proj] = rRes[0].ID()
+				} else {
+					e.bindLocal(nid, proj, rRes[0].ID())
+				}
 			}
 		}
 		// Large-aggregate retSlots (>64B) are registered in ShadowFrame.Ranges
@@ -62,9 +77,12 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 	//    When no safepoint/call/panic/resuspend is reachable before CoroDone,
 	//    the parent immediately unlinks and frees this frame upon return, so
 	//    clearing pointer slots here is provably dead.
-	needClearPtrs := e.nodeReachesSafepoint[nid]
+	needClearPtrs := e.nodeReachesSafepoint[nid] && e.saveBuf == nil
 	var clearPtrCount int
 	for _, origV := range site.LiveAcross {
+		if e.plan.isSaveBufVal(origV) {
+			continue
+		}
 		slotIdx := e.plan.valToSlot[origV]
 		if e.ssa.isValDemanded(nid, origV) {
 			if e.plan.deferStateInline && origV == e.plan.deferStateVal {
@@ -127,6 +145,12 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 	for _, rv := range s.rematValues {
 		if !e.ssa.isValDemanded(nid, rv) {
 			continue
+		}
+		if e.saveBuf != nil {
+			rvVal := e.fn.Value(rv)
+			for ai := range rvVal.NumArgs() {
+				m = e.ensureSaveBufLoaded(blk, m, rvVal.ArgID(ai), segSaveVals)
+			}
 		}
 		newID, mNext, err := cloneInstruction(e.work, e.fb, blk, e.fn.Value(rv), m, false, func(old ssa.ValueID) (ssa.ValueID, error) {
 			return e.lookupAt(nid, nil, old)
@@ -193,18 +217,55 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 		e.absGoIR[phi.id] = newPhi
 	}
 
+	var segSaveVals map[ssa.ValueID]ssa.ValueID
+	if e.saveBuf != nil {
+		segSaveVals = make(map[ssa.ValueID]ssa.ValueID)
+		e.curSegSaveVals = segSaveVals
+		defer func() { e.curSegSaveVals = nil }()
+		var err error
+		curMem, err = e.emitSaveBufSegPrologue(n, blk, curMem, wp, segSaveVals)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Track suspend-call result projections so saveBuf stores them ONLY on the
+	// post-check sync edge (never before isSusp check when results are undef!).
+	var endSiteProjs map[ssa.ValueID]bool
+	var endSiteSyncVals map[ssa.ValueID]ssa.ValueID
+	if e.saveBuf != nil && n.endSiteIdx >= 0 {
+		for _, rp := range e.plan.sites[n.endSiteIdx].resultProjs {
+			if e.plan.isSaveBufVal(rp) {
+				if endSiteProjs == nil {
+					endSiteProjs = make(map[ssa.ValueID]bool)
+				}
+				endSiteProjs[rp] = true
+			}
+		}
+	}
+
 	// Emit segment instructions (promoting unsafe OpAlloc -> OpHeapAlloc).
 	var segTuples map[ssa.ValueID]ssa.ValueID
 	type pendingResStore struct {
 		cellSlot ssa.ValueID
 		val      ssa.ValueID
 	}
+	type pendingSaveItem struct {
+		origV ssa.ValueID
+		val   ssa.ValueID
+	}
 	var pendingRes map[ssa.ValueID]pendingResStore
+	var pendingSave map[ssa.ValueID][]pendingSaveItem
 	for pos := n.startPos; pos <= n.endPos && pos < ob.NumValues(); pos++ {
 		vid := ob.ValueID(pos)
 		v := e.fn.Value(vid)
 		if v.Op() == goir.OpInitMem || v.Op() == goir.OpParam || v.Op() == goir.OpPhi {
 			continue
+		}
+		if e.saveBuf != nil {
+			for ai := range v.NumArgs() {
+				curMem = e.ensureSaveBufLoaded(blk, curMem, v.ArgID(ai), segSaveVals)
+			}
 		}
 		newID, nextMem, err := cloneInstruction(e.work, e.fb, blk, v, curMem, e.plan.promotedAllocs[vid], func(old ssa.ValueID) (ssa.ValueID, error) {
 			return e.lookupAt(nid, segTuples, old)
@@ -219,6 +280,22 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 			segTuples[vid] = newID
 		} else {
 			e.bindLocal(nid, vid, newID)
+			if e.saveBuf != nil && e.plan.isSaveBufVal(vid) {
+				segSaveVals[vid] = newID
+				if endSiteProjs[vid] {
+					if endSiteSyncVals == nil {
+						endSiteSyncVals = make(map[ssa.ValueID]ssa.ValueID)
+					}
+					endSiteSyncVals[vid] = newID
+				} else if v.Op() == goir.OpSelectN && v.NumArgs() > 0 && v.Arg(0).Type().IsTuple() {
+					if pendingSave == nil {
+						pendingSave = make(map[ssa.ValueID][]pendingSaveItem)
+					}
+					pendingSave[v.ArgID(0)] = append(pendingSave[v.ArgID(0)], pendingSaveItem{origV: vid, val: newID})
+				} else {
+					nextMem = e.saveBuf.emitStoreVal(e.fb, blk, nextMem, vid, newID)
+				}
+			}
 			if cellSlot, ok := e.namedResCellSlots[vid]; ok && nid == e.g.entrySegID {
 				if v.Op() == goir.OpSelectN && v.NumArgs() > 0 && v.Arg(0).Type().IsTuple() {
 					if pendingRes == nil {
@@ -230,11 +307,22 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 					nextMem = mSt.ID()
 				}
 			}
-			if pendingRes != nil && v.IsMemory() && v.Op() == goir.OpSelectN && v.NumArgs() > 0 {
-				if ps, ok := pendingRes[v.ArgID(0)]; ok {
-					delete(pendingRes, v.ArgID(0))
-					_, mSt := b.AddMemOp(goir.OpStore, nextMem, 0, 0, 0, nil, ps.cellSlot, ps.val)
-					nextMem = mSt.ID()
+			if v.IsMemory() && v.Op() == goir.OpSelectN && v.NumArgs() > 0 {
+				tID := v.ArgID(0)
+				if pendingRes != nil {
+					if ps, ok := pendingRes[tID]; ok {
+						delete(pendingRes, tID)
+						_, mSt := b.AddMemOp(goir.OpStore, nextMem, 0, 0, 0, nil, ps.cellSlot, ps.val)
+						nextMem = mSt.ID()
+					}
+				}
+				if pendingSave != nil {
+					if items, ok := pendingSave[tID]; ok {
+						delete(pendingSave, tID)
+						for _, it := range items {
+							nextMem = e.saveBuf.emitStoreVal(e.fb, blk, nextMem, it.origV, it.val)
+						}
+					}
 				}
 			}
 		}
@@ -254,15 +342,44 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 		bResusp := e.fb.AddBlock()
 		contEdge := n.succs[0]
 
-		e.absGoIR[e.ssa.memOut[nid]] = curMem
-		e.nodeVisited[nid] = true
+		if len(endSiteSyncVals) > 0 {
+			bSyncStore := e.fb.AddBlock()
+			e.fb.SetBlock(blk, goir.If(isSusp, bResusp, bSyncStore))
+			mSync := curMem
+			for _, rp := range e.plan.sites[n.endSiteIdx].resultProjs {
+				if val, ok := endSiteSyncVals[rp]; ok {
+					mSync = e.saveBuf.emitStoreVal(e.fb, bSyncStore, mSync, rp, val)
+				}
+			}
+			e.absGoIR[e.ssa.memOut[nid]] = mSync
+			e.nodeVisited[nid] = true
+			spec, err := e.wireEdge(goir.Plain(e.g.nodes[contEdge.to].fbBlock), 0, nid, contEdge)
+			if err != nil {
+				return err
+			}
+			e.fb.SetBlock(bSyncStore, spec)
+		} else {
+			e.absGoIR[e.ssa.memOut[nid]] = curMem
+			e.nodeVisited[nid] = true
 
-		spec, err := e.wireEdge(goir.If(isSusp, bResusp, e.g.nodes[contEdge.to].fbBlock), 1, nid, contEdge)
+			spec, err := e.wireEdge(goir.If(isSusp, bResusp, e.g.nodes[contEdge.to].fbBlock), 1, nid, contEdge)
+			if err != nil {
+				return err
+			}
+			e.fb.SetBlock(blk, spec)
+		}
+		return e.emitResumeResuspend(bResusp, curMem, newChildVal, n.endSiteIdx, nid, segTuples)
+	}
+
+	if e.saveBuf != nil {
+		for ci := range ob.NumControls() {
+			curMem = e.ensureSaveBufLoaded(blk, curMem, ob.Control(ci), segSaveVals)
+		}
+		var err error
+		curMem, err = e.prepareSaveBufSuccOrigPhis(n, blk, curMem, segTuples, segSaveVals)
 		if err != nil {
 			return err
 		}
-		e.fb.SetBlock(blk, spec)
-		return e.emitResumeResuspend(bResusp, curMem, newChildVal, n.endSiteIdx, nid, segTuples)
 	}
 
 	if mo := e.ssa.memOut[nid]; mo != 0 {
@@ -516,204 +633,4 @@ func (e *resumeEmitter) finalizeResumeReturn() {
 	if len(e.retMergeInMem) == 1 {
 		e.fb.SetBlockLoc(bDone, e.retMergeLoc, e.retMergeInlSite)
 	}
-}
-
-type deferPushInfo struct {
-	block      ssa.BlockID
-	pos        int
-	val        ssa.ValueID
-	handleVal  ssa.ValueID // data handle produced by OpDeferPush, if any
-	maySuspend bool
-}
-
-type funcSuspendScan struct {
-	deferPushes       []deferPushInfo
-	hasDeferRun       bool
-	hasNonDStackAlloc bool
-	uncondRemat       map[ssa.ValueID]bool
-	sites             []siteInfo
-	sitesByBlock      map[ssa.BlockID][]int
-}
-
-func scanFuncSuspendInfo(
-	pkg *goir.Package,
-	fn goir.Func,
-	rpo []ssa.BlockID,
-	facts *ipa.ProgramFacts,
-) funcSuspendScan {
-	return scanFuncSuspendInfoWithLocal(pkg, fn, rpo, facts, nil)
-}
-
-// scanFuncSuspendInfoWithLocal merges defer-push collection, suspend-site
-// discovery, unconditional-remat classification, and native-stack OpAlloc
-// detection into one RPO pass over reachable instructions (ignoring suspend
-// sites inside statically-dead constant branches such as `if boring.Enabled`).
-func scanFuncSuspendInfoWithLocal(
-	pkg *goir.Package,
-	fn goir.Func,
-	rpo []ssa.BlockID,
-	facts *ipa.ProgramFacts,
-	localMaySusp map[string]bool,
-) funcSuspendScan {
-	pkgPath := ""
-	if pkg != nil {
-		pkgPath = pkg.PkgPath()
-	}
-	constLive := goir.ConstReachableBlocks(fn)
-	type siteCand struct {
-		block      ssa.BlockID
-		pos        int
-		vid        ssa.ValueID
-		isDeferRun bool
-	}
-
-	var deferPushes []deferPushInfo
-	var pushByHandle map[ssa.ValueID]deferPushInfo
-	var uncondRemat map[ssa.ValueID]bool
-	var cands []siteCand
-	hasSuspDefer := false
-	hasDeferRun := false
-	hasNonDStackAlloc := false
-
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		blkLive := int(bid) < len(constLive) && constLive[bid]
-		for pos := range b.NumValues() {
-			vid := b.ValueID(pos)
-			v := fn.Value(vid)
-			op := v.Op()
-
-			if isUncondRematOp(op) {
-				if uncondRemat == nil {
-					uncondRemat = make(map[ssa.ValueID]bool)
-				}
-				uncondRemat[vid] = true
-				continue
-			}
-
-			switch op {
-			case goir.OpAlloc:
-				if !v.UsesDStack() {
-					hasNonDStackAlloc = true
-				}
-			case goir.OpDeferPush:
-				if !blkLive {
-					continue
-				}
-				sym := v.SymName()
-				maySusp := true
-				if sym != "" {
-					maySusp = lookupLocalOrFactMaySuspend(pkg, facts, localMaySusp, sym)
-				}
-				if maySusp {
-					hasSuspDefer = true
-				}
-				var handle ssa.ValueID
-				if v.Type().IsTuple() {
-					handle, _ = goir.FindAdjacentTupleProjs(b, pos, vid)
-				} else if !v.IsMemory() {
-					handle = vid
-				}
-				dp := deferPushInfo{
-					block:      bid,
-					pos:        pos,
-					val:        vid,
-					handleVal:  handle,
-					maySuspend: maySusp,
-				}
-				deferPushes = append(deferPushes, dp)
-				if handle != ssa.NoValue {
-					if pushByHandle == nil {
-						pushByHandle = make(map[ssa.ValueID]deferPushInfo)
-					}
-					pushByHandle[handle] = dp
-				}
-			case goir.OpDeferRun:
-				if !blkLive {
-					continue
-				}
-				hasDeferRun = true
-				cands = append(cands, siteCand{block: bid, pos: pos, vid: vid, isDeferRun: true})
-			default:
-				if blkLive && isNonDeferSuspendOp(pkg, pkgPath, fn, v, facts, localMaySusp) {
-					cands = append(cands, siteCand{block: bid, pos: pos, vid: vid})
-				}
-			}
-		}
-	}
-
-	var sites []siteInfo
-	var sitesByBlock map[ssa.BlockID][]int
-	for _, c := range cands {
-		v := fn.Value(c.vid)
-		if c.isDeferRun {
-			susp := hasSuspDefer
-			if v.NumArgs() > 0 && pushByHandle != nil {
-				if dp, ok := pushByHandle[v.ArgID(0)]; ok {
-					susp = dp.maySuspend
-				}
-			}
-			if !susp {
-				continue
-			}
-		}
-
-		b := fn.Block(c.block)
-		splitEnd := c.pos
-		var resProjs []ssa.ValueID
-		var resTypes []goir.TypeID
-		if v.Type().IsTuple() {
-			nRes := v.Type().NumTupleElems() - 1
-			resProjs = make([]ssa.ValueID, nRes)
-			resTypes = make([]goir.TypeID, nRes)
-			for ri := range nRes {
-				resTypes[ri] = v.Type().TupleElemID(ri)
-			}
-			for j := c.pos + 1; j < b.NumValues(); j++ {
-				pvid := b.ValueID(j)
-				pv := fn.Value(pvid)
-				if pv.Op() == goir.OpSelectN && pv.ArgID(0) == c.vid {
-					idx := int(pv.AuxInt())
-					if idx >= 0 && idx < nRes && !pv.IsMemory() {
-						resProjs[idx] = pvid
-					}
-					splitEnd = j
-				} else if pv.Op() != goir.OpSelectN {
-					break
-				}
-			}
-		} else if !v.IsMemory() {
-			resProjs = []ssa.ValueID{c.vid}
-			resTypes = []goir.TypeID{v.TypeID()}
-		}
-
-		if sitesByBlock == nil {
-			sitesByBlock = make(map[ssa.BlockID][]int)
-		}
-		si := len(sites)
-		sites = append(sites, siteInfo{
-			block:       c.block,
-			callVal:     c.vid,
-			callPos:     c.pos,
-			splitEndPos: splitEnd,
-			resultProjs: resProjs,
-			resultTypes: resTypes,
-		})
-		sitesByBlock[c.block] = append(sitesByBlock[c.block], si)
-	}
-
-	return funcSuspendScan{
-		deferPushes:       deferPushes,
-		hasDeferRun:       hasDeferRun,
-		uncondRemat:       uncondRemat,
-		hasNonDStackAlloc: hasNonDStackAlloc,
-		sites:             sites,
-		sitesByBlock:      sitesByBlock,
-	}
-}
-
-func isNonDeferSuspendOp(pkg *goir.Package, pkgPath string, fn goir.Func, v goir.Value, facts *ipa.ProgramFacts, localMaySusp map[string]bool) bool {
-	return ipa.ValueMaySuspend(pkg, fn, v, facts, func(sym string) bool {
-		return lookupLocalOrFactMaySuspend(pkg, facts, localMaySusp, sym)
-	}, false)
 }

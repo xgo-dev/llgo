@@ -167,12 +167,21 @@ func addrDerivedFromArg(loadAddr Value, arg Value) bool {
 	if !arg.Valid() {
 		return false
 	}
-	// Peel OpSlice/OpSliceDataPtr/OpConvert on arg too.
-	for arg.Valid() && (arg.Op() == OpSliceSub || arg.Op() == OpSlicePtr || arg.Op() == OpConvert) && arg.NumArgs() >= 1 {
-		if sameAddrVal(loadAddr, arg) {
-			return true
+	// Peel OpSlice/OpSliceDataPtr/OpConvert/OpMakeIface on arg too (e.g.
+	// `heap.Pop(&ready)` passing `&ready` boxed into container/heap.Interface).
+	for arg.Valid() {
+		if arg.Op() == OpSelectN && !arg.IsMemory() && arg.AuxInt() == 0 && arg.NumArgs() == 1 && arg.Arg(0).Op() == OpMakeIface {
+			arg = unwrapAddr(arg.Arg(0))
+			continue
 		}
-		arg = unwrapAddr(arg.Arg(0))
+		if (arg.Op() == OpSliceSub || arg.Op() == OpSlicePtr || arg.Op() == OpConvert || arg.Op() == OpMakeIface) && arg.NumArgs() >= 1 {
+			if sameAddrVal(loadAddr, arg) {
+				return true
+			}
+			arg = unwrapAddr(arg.Arg(0))
+			continue
+		}
+		break
 	}
 	cur := unwrapAddr(loadAddr)
 	for cur.Valid() {

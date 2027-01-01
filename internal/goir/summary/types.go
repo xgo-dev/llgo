@@ -192,28 +192,72 @@ type ParamStaticArg struct {
 
 // ParamForward records caller parameter CallerParam forwarded directly into
 // callee parameter CalleeParam at a direct call site.
+// When ViaSliceElem is true, CallerParam is a slice-of-interface parameter
+// whose element flows into CalleeParam.
+// When FieldIdxPlus1 > 0, CallerParam is a *Struct parameter whose field
+// (FieldIdxPlus1-1) flows into CalleeParam.
+// When CalleeFieldP1 > 0, the value flows into field (CalleeFieldP1-1) of
+// a local non-escaping *Struct passed at CalleeParam.
 type ParamForward struct {
-	CallerParam uint8
-	CalleeParam uint8
+	CallerParam   uint8
+	CalleeParam   uint8
+	ViaSliceElem  bool
+	FieldIdxPlus1 uint16
+	CalleeFieldP1 uint16
 }
 
 // ParamIfaceCall records an OpIfaceCall directly on interface-typed
 // OpParam(ParamIdx) (or on an OpTypeAssert of OpParam(ParamIdx) when
 // ViaTypeAssert is true, e.g. `if sw, ok := w.(io.StringWriter); ok`).
+// When ViaSliceElem is true, the interface receiver is loaded from a
+// slice-of-interface parameter (e.g. `...any`).
+// When FieldIdxPlus1 > 0, the interface receiver is loaded from field
+// (FieldIdxPlus1-1) of pointer-to-struct parameter ParamIdx.
 type ParamIfaceCall struct {
 	ParamIdx      uint8
 	SlotKey       string
 	ViaTypeAssert bool
+	ViaSliceElem  bool
+	FieldIdxPlus1 uint16
 }
 
-// ParamIfaceArg records a statically known concrete receiver type or narrower
-// multi-method interface qualifier passed as interface argument ParamIdx at a
-// direct call site. When both ConcreteRecv and IfaceSetHash are empty, the
-// argument is a literal nil interface.
+// ParamIfaceArg records a statically known concrete receiver type, narrower
+// multi-method interface qualifier, or fresh slice-of-interface literal passed
+// as argument ParamIdx at a direct call site.
+// When IsSliceLit is true, ElemRecvs holds the sorted deduplicated element
+// descriptors ("" for nil, "#hash" for narrowed interface set, else concrete
+// receiver type string).
+// When FieldIdxPlus1 > 0, this argument describes field (FieldIdxPlus1-1) of
+// a local non-escaping *Struct written immediately before the call.
+// When !IsSliceLit and ConcreteRecv == "" and IfaceSetHash == "", the argument
+// is a literal nil interface.
 type ParamIfaceArg struct {
-	ParamIdx     uint8
-	ConcreteRecv string
-	IfaceSetHash string
+	ParamIdx      uint8
+	ConcreteRecv  string
+	IfaceSetHash  string
+	ElemRecvs     []string
+	IsSliceLit    bool
+	FieldIdxPlus1 uint16
+}
+
+// Clone returns a deep copy of a.
+func (a ParamIfaceArg) Clone() ParamIfaceArg {
+	a.ElemRecvs = slices.Clone(a.ElemRecvs)
+	return a
+}
+
+// ParamInvokeEdge records the arguments passed at an OpCallIndirect site
+// invoking OpParam(ParamIdx) so IPA can resolve higher-order parametric
+// callbacks (such as iter.Seq consumers like slices.Sorted(maps.Keys(m))).
+type ParamInvokeEdge struct {
+	ParamIdx uint8
+	CallArgs ParamCallEdge
+}
+
+// Clone returns a deep copy of e.
+func (e ParamInvokeEdge) Clone() ParamInvokeEdge {
+	e.CallArgs = e.CallArgs.Clone()
+	return e
 }
 
 // ParamCallEdge summarizes one direct call site to Callee that accepts at least
@@ -232,7 +276,13 @@ type ParamCallEdge struct {
 func (e ParamCallEdge) Clone() ParamCallEdge {
 	e.StaticArgs = slices.Clone(e.StaticArgs)
 	e.ForwardParams = slices.Clone(e.ForwardParams)
-	e.IfaceArgs = slices.Clone(e.IfaceArgs)
+	if len(e.IfaceArgs) > 0 {
+		ia := make([]ParamIfaceArg, len(e.IfaceArgs))
+		for i, a := range e.IfaceArgs {
+			ia[i] = a.Clone()
+		}
+		e.IfaceArgs = ia
+	}
 	return e
 }
 
@@ -271,9 +321,10 @@ type ScopedFuncSigTarget struct {
 type ImmutableGlobalKind uint8
 
 const (
-	ImmutableGlobalNil     ImmutableGlobalKind = 0 // Zero-initialized (or stored nil in init)
-	ImmutableGlobalFunc    ImmutableGlobalKind = 1 // Stored StaticSym (OpFuncAddr / OpMakeClosure) in init
-	ImmutableGlobalFactory ImmutableGlobalKind = 2 // Stored OpCall(FactoryEdge) in init (e.g. sync.OnceFunc)
+	ImmutableGlobalNil           ImmutableGlobalKind = 0 // Zero-initialized (or stored nil in init)
+	ImmutableGlobalFunc          ImmutableGlobalKind = 1 // Stored StaticSym (OpFuncAddr / OpMakeClosure) in init
+	ImmutableGlobalFactory       ImmutableGlobalKind = 2 // Stored OpCall(FactoryEdge) in init (e.g. sync.OnceFunc)
+	ImmutableGlobalIfaceConcrete ImmutableGlobalKind = 3 // Stored concrete OpMakeIface recv (in StaticSym) in init
 )
 
 // ImmutableGlobalBinding records a candidate immutable binding for an unexported
@@ -337,12 +388,15 @@ func (m FuncTypeMeta) Clone() FuncTypeMeta {
 }
 
 // MethodFuncSig records the canonical Go function signatures of one exported
-// concrete method so IPA can scope reflect.MakeFunc over reflect-visible types.
+// concrete method (or embedded-interface promoted method when TargetSym == "")
+// so IPA can scope reflect.MakeFunc and (*reflect.rtype).Method precisely over
+// reflect-visible types.
 type MethodFuncSig struct {
 	Receiver     string     // CanonicalTypeKey of receiver type (Param(0))
 	NoRecvSigKey string     // CanonicalFuncSigKey of receiverless method type (Value.Method(i).Type())
 	RecvSigKey   string     // CanonicalFuncSigKey of receiver-prepended method type (Type.Method(i).Type)
 	RecvFuncSig  string     // Non-empty iff Receiver has Kind == TypeFunc (CanonicalFuncSigKey of Receiver)
+	TargetSym    string     // Concrete exported method symbol (empty for embedded-interface dynamic methods)
 	ParamSigs    []ParamSig // Receiverless non-variadic parameters of Kind == TypeFunc
 }
 
@@ -372,6 +426,8 @@ type FuncSummary struct {
 	ParamCallSigs                []ParamSig            // Canonical signatures for ParamCallMask bits
 	ParamIfaceCalls              []ParamIfaceCall      // OpIfaceCall invocations directly on interface-typed OpParam(k)
 	ParamCallEdges               []ParamCallEdge       // Direct call sites passing function-typed or interface-typed arguments
+	ParamInvokeEdges             []ParamInvokeEdge     // OpCallIndirect(OpParam(k), args...) sites for 2nd-order callback analysis
+	ParamInvokeIncompleteMask    uint64                // Bit k: OpParam(k) has an invocation without full CallArgs (e.g. OpDeferPush)
 	FactoryClosureSym            string                // Single closure symbol returned by a closure factory (e.g. sync.OnceFunc$func1)
 	FactoryClosureParamMask      uint64                // Factory params captured and invoked as callbacks by FactoryClosureSym
 	FactoryClosureCalls          []FactoryCallSite     // Invocations of closures returned by direct calls or immutable package-global func vars
@@ -440,6 +496,13 @@ func (f FuncSummary) Clone() FuncSummary {
 		}
 		f.ParamCallEdges = edges
 	}
+	if len(f.ParamInvokeEdges) > 0 {
+		edges := make([]ParamInvokeEdge, len(f.ParamInvokeEdges))
+		for i, e := range f.ParamInvokeEdges {
+			edges[i] = e.Clone()
+		}
+		f.ParamInvokeEdges = edges
+	}
 	if len(f.FactoryClosureCalls) > 0 {
 		edges := make([]FactoryCallSite, len(f.FactoryClosureCalls))
 		for i, e := range f.FactoryClosureCalls {
@@ -491,6 +554,7 @@ type RawSummary struct {
 	HasFuncBoxedImpls  bool                     // True when per-function boxed implementations are populated for RTA
 	IfaceMethodSets    map[string][]string      // Qualified multi-method OpIfaceCall slot key -> sorted required bare slot keys
 	TypeChildren       map[string][]string      // Canonical type key -> sorted direct structural child type keys
+	EmbeddedFields     map[string][]string      // Canonical struct type key -> sorted embedded field canonical type keys
 	MethodTypeChildren []MethodTypeEdge         // Defined concrete method signature param/result type edges
 	FuncTypes          []FuncTypeMeta           // Canonical signature and func-param metadata for func types in the type graph
 	ExportedMethodSigs []MethodFuncSig          // Canonical signature metadata for exported concrete methods in this package
@@ -518,6 +582,13 @@ func (s *RawSummary) Clone() *RawSummary {
 		tc = make(map[string][]string, len(s.TypeChildren))
 		for k, v := range s.TypeChildren {
 			tc[k] = slices.Clone(v)
+		}
+	}
+	var ef map[string][]string
+	if len(s.EmbeddedFields) > 0 {
+		ef = make(map[string][]string, len(s.EmbeddedFields))
+		for k, v := range s.EmbeddedFields {
+			ef[k] = slices.Clone(v)
 		}
 	}
 	var mtc []MethodTypeEdge
@@ -569,6 +640,7 @@ func (s *RawSummary) Clone() *RawSummary {
 		HasFuncBoxedImpls:  s.HasFuncBoxedImpls,
 		IfaceMethodSets:    ims,
 		TypeChildren:       tc,
+		EmbeddedFields:     ef,
 		MethodTypeChildren: mtc,
 		FuncTypes:          funcTypes,
 		ExportedMethodSigs: expMethods,

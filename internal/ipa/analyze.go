@@ -53,8 +53,7 @@ type analyzeState struct {
 	slotHasEmbeddedDeleg map[string]bool
 	slotDelegations      map[string]map[string]struct{}
 	slotMaySusp          map[string]bool
-	slotMayPanic         map[string]bool
-	slotMayRecover       map[string]bool
+	slotSPBits           map[string]uint8
 
 	allMTActivated      bool
 	openMTActivated     bool
@@ -149,8 +148,7 @@ func runAnalyzeState(summaries []*goir.RawSummary, opts PlanOptions, trace *mayS
 		slotHasEmbeddedDeleg:    make(map[string]bool),
 		slotDelegations:         make(map[string]map[string]struct{}),
 		slotMaySusp:             make(map[string]bool),
-		slotMayPanic:            make(map[string]bool),
-		slotMayRecover:          make(map[string]bool),
+		slotSPBits:              make(map[string]uint8),
 		allMTActivated:          opts.PluginHostOpenWorld,
 		openMTActivated:         opts.PluginHostOpenWorld,
 		methodMetaActivated:     opts.PluginHostOpenWorld,

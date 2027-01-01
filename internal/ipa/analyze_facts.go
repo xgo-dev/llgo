@@ -284,8 +284,9 @@ func (a *analyzeState) buildIfaceSlots() {
 		hasDeleg := a.slotHasEmbeddedDeleg[sl]
 		if len(targets) == 0 && !hasDeleg {
 			if !a.anyMissingReach {
-				// Closed-world unimplemented slot traps on nil iface without suspending or recovering.
-				a.pf.ifaceSlots[sl] = IfaceSlotFacts{noSuspend: true, noRecover: true}
+				// Closed-world unimplemented slot traps on nil iface without suspending,
+				// hitting a normal GC safepoint, or recovering.
+				a.pf.ifaceSlots[sl] = IfaceSlotFacts{noSuspend: true, noSafepoint: true, noRecover: true}
 			}
 			continue
 		}
@@ -299,13 +300,19 @@ func (a *analyzeState) buildIfaceSlots() {
 				sf.biTargets = [2]string{targets[0], targets[1]}
 			}
 		}
+		sb := a.slotSPBits[sl]
 		anySusp := a.slotMaySusp[sl]
-		anyPanic := a.slotNoDevirt[sl] || a.slotMayPanic[sl] || hasDeleg
-		anyRecover := a.slotNoDevirt[sl] || a.slotMayRecover[sl] || hasDeleg
+		anySP := anySusp || sb&spBitSafepoint != 0
+		anyPanic := a.slotNoDevirt[sl] || hasDeleg || sb&spBitPanic != 0
+		anyRecover := sb&spBitRecover != 0
 		for _, tgt := range targets {
 			tf := a.pf.Func(tgt)
 			if tf.MaySuspend() {
 				anySusp = true
+				anySP = true
+			}
+			if tf.MaySafepoint() {
+				anySP = true
 			}
 			if tf.MayPanic() {
 				anyPanic = true
@@ -313,11 +320,12 @@ func (a *analyzeState) buildIfaceSlots() {
 			if tf.MayRecover() {
 				anyRecover = true
 			}
-			if anySusp && anyPanic && anyRecover {
+			if anySusp && anySP && anyPanic && anyRecover {
 				break
 			}
 		}
 		sf.noSuspend = !anySusp
+		sf.noSafepoint = !anySP
 		sf.noPanic = !anyPanic
 		sf.noRecover = !anyRecover
 		if !hasDeleg && len(targets) > 0 {

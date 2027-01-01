@@ -46,146 +46,44 @@ func (d *diagTrace) recordPkgInternalReason(sym, reason string) {
 	d.pkgInternalReason[sym] = reason
 }
 
-func (a *analyzeState) recordAtomicDiag(
-	reachFuncs []funcRecord,
-	funcID map[string]int,
-	calledSlots []string,
-	slotID map[string]int,
-	slotDelegIDs [][]int,
-	funcSigIdx closedFuncSigIndex,
-	sigIdxByKey map[string]int,
-	mayAt []bool,
-	pairs []revEdgePair,
-) {
-	numFuncs := len(reachFuncs)
-	slotBase := numFuncs
-	sigBase := numFuncs + len(calledSlots)
-	total := sigBase + len(funcSigIdx.sigs)
-
-	reasons := make([]string, total)
-	nextID := make([]int32, total)
-	for i := range nextID {
-		nextID[i] = -1
-	}
-	var queue []int
-	seed := func(id int, reason string) {
-		if id < 0 || id >= total || reasons[id] != "" {
-			return
-		}
-		reasons[id] = reason
-		queue = append(queue, id)
-	}
-
-	for si, sl := range calledSlots {
-		nid := slotBase + si
-		targets := a.sortedSlotTargets[sl]
-		if len(targets) == 0 && !a.slotHasEmbeddedDeleg[sl] && a.anyMissingReach {
-			seed(nid, "missing-reach-empty-slot")
-		}
-		for _, tgt := range targets {
-			if _, ok := funcID[tgt]; !ok {
-				seed(nid, "unresolved impl "+tgt)
-			}
-		}
-	}
-	for gi, sk := range funcSigIdx.sigs {
-		if funcSigIdx.unknown[sk] {
-			seed(sigBase+gi, "open indirect signature")
-		}
-	}
-	for uid, rec := range reachFuncs {
-		fs := rec.fs
-		if isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)) {
-			continue
-		}
-		if rec.pkgPath == "runtime" {
-			if isRuntimeSyncPollSym(fs.Sym) {
-				seed(uid, "runtime sync poll")
-			}
-			continue
-		}
-		switch {
-		case fs.HasAtomicOp:
-			seed(uid, "local atomic op")
-		case fs.HasIndirectCall:
-			seed(uid, "unresolved indirect call")
-		case fs.FactoryOwnerParamMask != 0:
-			seed(uid, "factory callback")
-		}
-		isShared := a.effectiveSharedStd[rec.pkgPath]
-		for _, c := range fs.DirectCalls {
-			if c == "" || isPureStdIntrinsic(c) || goir.IsNoReturnTrapSym(c) || isArchSIMDIntrinsic(c) {
-				continue
-			}
-			if _, ok := funcID[c]; !ok {
-				seed(uid, "unresolved call "+c)
-			}
-		}
-		if a.isOpenIfaceWorld() || isShared {
-			if len(fs.IfaceCallSlots) > 0 {
-				seed(uid, "open-world iface call "+fs.IfaceCallSlots[0])
-			} else if len(fs.ParamIfaceCalls) > 0 {
-				seed(uid, "open-world iface call "+fs.ParamIfaceCalls[0].SlotKey)
-			}
-		}
-		if (!funcSigIdx.enabled || isShared) && len(fs.IndirectCallSigs) > 0 {
-			seed(uid, "open indirect call "+fs.IndirectCallSigs[0])
-		}
-	}
-	nodeName := func(nid int) string {
-		if nid < slotBase {
-			return "fn:" + reachFuncs[nid].fs.Sym
-		}
-		if nid < sigBase {
-			return "slot:" + calledSlots[nid-slotBase]
-		}
-		return "sig:" + funcSigIdx.sigs[nid-sigBase]
-	}
-	edgeLabel := func(src int) string {
-		if src < slotBase {
-			return "calls " + reachFuncs[src].fs.Sym
-		}
-		if src < sigBase {
-			return "iface " + calledSlots[src-slotBase]
-		}
-		return "indirect " + funcSigIdx.sigs[src-sigBase]
-	}
-
-	csr := buildRevCSR(total, pairs)
-	for head := 0; head < len(queue); head++ {
-		cur := queue[head]
-		lbl := edgeLabel(cur)
-		for _, p32 := range csr.parents(cur) {
-			p := int(p32)
-			if reasons[p] == "" {
-				reasons[p] = lbl
-				nextID[p] = int32(cur)
-				queue = append(queue, p)
-			}
-		}
-	}
-	for id := range total {
-		if mayAt[id] && reasons[id] == "" {
-			reasons[id] = "conservative atomic"
-			queue = append(queue, id)
-		}
-	}
-
-	mayAtMap := make(map[string]bool, numFuncs)
+func (a *analyzeState) recordAtomicDiag(reachFuncs []funcRecord, res parametricEffectResult) {
+	mayAtMap := make(map[string]bool, len(reachFuncs))
 	prov := &attrProvenance{
-		reason: make(map[string]string, len(queue)),
-		next:   make(map[string]string, len(queue)),
+		reason: make(map[string]string),
+		next:   make(map[string]string),
 	}
 	for uid, rec := range reachFuncs {
-		if mayAt[uid] {
+		if res.may[uid] {
 			mayAtMap[rec.fs.Sym] = true
 		}
 	}
-	for _, id := range queue {
-		name := nodeName(id)
-		prov.reason[name] = reasons[id]
-		if nextID[id] >= 0 {
-			prov.next[name] = nodeName(int(nextID[id]))
+	if tr := res.trace; tr != nil {
+		for sym, r := range tr.funcReason {
+			k := "fn:" + sym
+			prov.reason[k] = r
+			if nxt := tr.funcNext[sym]; nxt != "" {
+				prov.next[k] = nxt
+			}
+		}
+		for sl, r := range tr.slotReason {
+			k := "slot:" + sl
+			prov.reason[k] = r
+			if nxt := tr.slotNext[sl]; nxt != "" {
+				prov.next[k] = nxt
+			}
+		}
+		for sk, r := range tr.sigReason {
+			k := "sig:" + sk
+			prov.reason[k] = r
+			if nxt := tr.sigNext[sk]; nxt != "" {
+				prov.next[k] = nxt
+			}
+		}
+	}
+	for sym := range mayAtMap {
+		k := "fn:" + sym
+		if prov.reason[k] == "" {
+			prov.reason[k] = "conservative atomic"
 		}
 	}
 	a.diag.mayAtomic = mayAtMap

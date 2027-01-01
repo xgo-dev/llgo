@@ -19,6 +19,7 @@ type (
 	ParamIfaceCall         = summary.ParamIfaceCall
 	ParamIfaceArg          = summary.ParamIfaceArg
 	ParamCallEdge          = summary.ParamCallEdge
+	ParamInvokeEdge        = summary.ParamInvokeEdge
 	FactoryCallSite        = summary.FactoryCallSite
 	ScopedFuncSigTarget    = summary.ScopedFuncSigTarget
 	ImmutableGlobalKind    = summary.ImmutableGlobalKind
@@ -35,16 +36,17 @@ type (
 )
 
 const (
-	UsesAlloc              = summary.UsesAlloc
-	UsesConcurrency        = summary.UsesConcurrency
-	UsesArgs               = summary.UsesArgs
-	UsesPanic              = summary.UsesPanic
-	UsesGoSpawn            = summary.UsesGoSpawn
-	AllRuntimeInit         = summary.AllRuntimeInit
-	ImmutableGlobalNil     = summary.ImmutableGlobalNil
-	ImmutableGlobalFunc    = summary.ImmutableGlobalFunc
-	ImmutableGlobalFactory = summary.ImmutableGlobalFactory
-	MakeFuncGeneralBit     = summary.MakeFuncGeneralBit
+	UsesAlloc                    = summary.UsesAlloc
+	UsesConcurrency              = summary.UsesConcurrency
+	UsesArgs                     = summary.UsesArgs
+	UsesPanic                    = summary.UsesPanic
+	UsesGoSpawn                  = summary.UsesGoSpawn
+	AllRuntimeInit               = summary.AllRuntimeInit
+	ImmutableGlobalNil           = summary.ImmutableGlobalNil
+	ImmutableGlobalFunc          = summary.ImmutableGlobalFunc
+	ImmutableGlobalFactory       = summary.ImmutableGlobalFactory
+	ImmutableGlobalIfaceConcrete = summary.ImmutableGlobalIfaceConcrete
+	MakeFuncGeneralBit           = summary.MakeFuncGeneralBit
 )
 
 // BasicTypeKeys lists the sorted canonical type keys of all 18 predeclared Go

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/rtcontract"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 func sortedKeys(m map[string]struct{}) []string {
@@ -345,7 +346,11 @@ func valueLocalMayPanic(p *Package, f Func, v Value) bool {
 		return true
 	case OpCmpEQ, OpCmpNE:
 		if v.NumArgs() >= 1 {
-			return typeMayPanicAlg(v.Arg(0).Type())
+			t := v.Arg(0).Type()
+			if v.NumArgs() >= 2 && t.Kind() == TypeInterface && (isNilConstVal(v.Arg(0)) || isNilConstVal(v.Arg(1))) {
+				return false
+			}
+			return typeMayPanicAlg(t)
 		}
 		return false
 	case OpConvert:
@@ -383,6 +388,126 @@ func valueLocalMayPanic(p *Package, f Func, v Value) bool {
 		return rtcontract.IsDirectPanicSym(sym) || rtcontract.IntrinsicMayPanic(sym)
 	case OpDeferPush:
 		return v.SymName() == ""
+	}
+	return false
+}
+
+func unwrapCallTargetVal(v Value) Value {
+	for v.Valid() {
+		switch v.Op() {
+		case OpConvert:
+			if v.NumArgs() == 1 && v.Type().Kind() == v.Arg(0).Type().Kind() &&
+				(v.Type().Kind() == TypeFunc || v.Type().Kind() == TypeInterface) {
+				v = v.Arg(0)
+				continue
+			}
+		case OpSelectN:
+			if !v.IsMemory() && v.AuxInt() == 0 && v.NumArgs() == 1 {
+				src := v.Arg(0)
+				if src.Op() == OpMakeClosure || src.Op() == OpMakeIface {
+					v = src
+					continue
+				}
+			}
+		}
+		return v
+	}
+	return v
+}
+
+func isNilConstVal(v Value) bool {
+	return v.Valid() && (v.Op() == OpConstNil || v.Op() == OpConstZero)
+}
+
+// isLocalNonNilCallTarget reports whether an OpCallIndirect or OpIfaceCall
+// receiver/callee target in blk is locally proven non-nil (static func/closure,
+// concrete OpMakeIface, comma-ok OpTypeAssert true branch, or dominating
+// target != nil guard on the same SSA value).
+func isLocalNonNilCallTarget(p *Package, f Func, blk Block, target Value, dom **ssa.DomTree, predCount *[]int) bool {
+	if !target.Valid() {
+		return false
+	}
+	base := unwrapCallTargetVal(target)
+	switch base.Op() {
+	case OpFuncAddr, OpMakeClosure:
+		return true
+	case OpMakeIface:
+		var srcT Type
+		if base.AuxType() != 0 && p != nil && p.validTypeID(base.AuxType()) {
+			srcT = p.Type(base.AuxType())
+		} else if base.NumArgs() >= 1 {
+			srcT = base.Arg(0).Type()
+		}
+		if srcT.Valid() && srcT.Kind() != TypeInterface {
+			return true
+		}
+	}
+	if f.NumBlocks() <= 1 {
+		return false
+	}
+	if *dom == nil {
+		*dom = f.DomTree()
+	}
+	if *predCount == nil {
+		counts := make([]int, f.NumBlocks())
+		for _, bid := range (*dom).RPO() {
+			b := f.Block(bid)
+			for si := range b.NumSuccs() {
+				s := b.Succ(si)
+				if int(s) >= 0 && int(s) < len(counts) {
+					counts[s]++
+				}
+			}
+		}
+		*predCount = counts
+	}
+	dt := *dom
+	counts := *predCount
+	matchesTarget := func(v Value) bool {
+		if !v.Valid() {
+			return false
+		}
+		if v.ID() == target.ID() || v.ID() == base.ID() {
+			return true
+		}
+		u := unwrapCallTargetVal(v)
+		return u.Valid() && (u.ID() == target.ID() || u.ID() == base.ID())
+	}
+	cur := blk.id
+	for cur != ssa.NoBlock {
+		parent := dt.IDom(cur)
+		if parent == ssa.NoBlock || parent == cur {
+			break
+		}
+		if int(cur) >= 0 && int(cur) < len(counts) && counts[cur] == 1 {
+			pBlk := f.Block(parent)
+			if pBlk.Kind() == BlockIf && pBlk.NumControls() >= 1 && pBlk.NumSuccs() >= 2 {
+				isTrue := pBlk.Succ(0) == cur && pBlk.Succ(1) != cur
+				isFalse := pBlk.Succ(1) == cur && pBlk.Succ(0) != cur
+				if isTrue || isFalse {
+					cond := f.Value(pBlk.Control(0))
+					for cond.Valid() && cond.Op() == OpNot && cond.NumArgs() == 1 {
+						isTrue = !isTrue
+						isFalse = !isFalse
+						cond = cond.Arg(0)
+					}
+					if isTrue && cond.Valid() && cond.Op() == OpSelectN && !cond.IsMemory() && cond.AuxInt() == 1 && cond.NumArgs() == 1 {
+						ta := cond.Arg(0)
+						if ta.Valid() && ta.Op() == OpTypeAssert &&
+							base.Op() == OpSelectN && !base.IsMemory() && base.AuxInt() == 0 && base.NumArgs() == 1 && base.ArgID(0) == ta.ID() {
+							return true
+						}
+					}
+					if cond.Valid() && cond.NumArgs() == 2 && ((isTrue && cond.Op() == OpCmpNE) || (isFalse && cond.Op() == OpCmpEQ)) {
+						if (isNilConstVal(cond.Arg(0)) && matchesTarget(cond.Arg(1))) ||
+							(isNilConstVal(cond.Arg(1)) && matchesTarget(cond.Arg(0))) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		cur = parent
 	}
 	return false
 }

@@ -114,3 +114,84 @@ func TestCoroSIMDAlignmentAndCursorEligibility(t *testing.T) {
 		t.Fatalf("32B-aligned SIMD return must clear FrameHeaderFlagCursorOK (got flags=%#x)", flags)
 	}
 }
+
+func TestSingleBodySaveBufOverAlignedDistinctTypes(t *testing.T) {
+	pkg := goir.NewPackage("demo.simdmerge", 8, 8)
+	i32 := pkg.AddBasicType(goir.TypeInt32)
+	f32 := pkg.AddBasicType(goir.TypeFloat32)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	v256i := pkg.AddVectorType(i32, 8, 32)
+	v256f := pkg.AddVectorType(f32, 8, 32)
+
+	symYield := pkg.InternSymbol("demo.simdmerge.yield")
+	symSinkI := pkg.InternSymbol("demo.simdmerge.sinkI")
+	symSinkF := pkg.InternSymbol("demo.simdmerge.sinkF")
+	symSinkSum := pkg.InternSymbol("demo.simdmerge.sinkSum")
+
+	sig := pkg.AddFuncType(
+		[]goir.TypeID{v256i, v256f, i64, i64, i64, i64},
+		[]goir.TypeID{i64},
+		directive.CallConvGo,
+		false,
+	)
+	fb := pkg.NewFuncBuilder("demo.simdmerge.MultiSiteVectors", sig)
+	b0 := fb.NewBlock()
+	m := fb.InitMem()
+	// Create enough live i64 values across sites so saveBuf hub is selected
+	// (saveBuf also triggers whenever a single-body function has slotCastHeapBox).
+	vals := make([]ssa.ValueID, 12)
+	for i := range vals {
+		c := b0.AddConstInt(i64, int64(i+1))
+		vals[i] = b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, fb.Param(2+(i%4)), c.ID()).ID()
+	}
+	// Site 1: v256i live, v256f not yet consumed after site 2? Make them
+	// non-interfering by defining v256i before site 1, consuming before site 2,
+	// and defining v256f (via OpConstZero) after site 1 so both share one
+	// slotCastHeapBox frame slot with distinct GoIR types.
+	vA := b0.AddOp(goir.OpConstZero, v256i, ssa.NoValue, 0, 0, 0).ID()
+	_, m1 := b0.AddCall(m, symYield, nil)
+	_, m2 := b0.AddCall(m1.ID(), symSinkI, nil, vA)
+	vB := b0.AddOp(goir.OpConstZero, v256f, ssa.NoValue, 0, 0, 0).ID()
+	_, m3 := b0.AddCall(m2.ID(), symYield, nil)
+	_, m4 := b0.AddCall(m3.ID(), symSinkF, nil, vB)
+	// Site 3: neither vector live (tests dead nil edge on the shared slot).
+	_, m5 := b0.AddCall(m4.ID(), symYield, nil)
+	sum := vals[0]
+	for i := 1; i < len(vals); i++ {
+		sum = b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, sum, vals[i]).ID()
+	}
+	// Keep both params used once at entry so signature stays realistic.
+	_, m6 := b0.AddCall(m5.ID(), symSinkSum, nil, sum, fb.Param(0), fb.Param(1))
+	_ = m6
+	b0.Set(goir.Ret(sum))
+	pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	facts := makeFacts("demo.simdmerge",
+		goir.FuncSummary{Sym: "demo.simdmerge.yield", LocalSuspend: true},
+		goir.FuncSummary{Sym: "demo.simdmerge.sinkI"},
+		goir.FuncSummary{Sym: "demo.simdmerge.sinkF"},
+		goir.FuncSummary{Sym: "demo.simdmerge.sinkSum"},
+		goir.FuncSummary{
+			Sym:          "demo.simdmerge.MultiSiteVectors",
+			LocalSuspend: true,
+			DirectCalls:  []string{"demo.simdmerge.yield", "demo.simdmerge.sinkI", "demo.simdmerge.sinkF", "demo.simdmerge.sinkSum"},
+		},
+	)
+	layouts := make(map[string]*coro.FrameLayout)
+	out, err := coro.Lower(pkg, facts, coro.Options{
+		Mode:         coro.ModeStackless,
+		OptimizeSize: true,
+		Layouts:      layouts,
+	})
+	if err != nil {
+		t.Fatalf("coro.Lower(saveBuf over-aligned distinct types): %v", err)
+	}
+	fl := layouts["demo.simdmerge.MultiSiteVectors"]
+	if fl == nil || !fl.IsSingleBody() {
+		t.Fatalf("expected single-body layout for MultiSiteVectors, got %v", fl)
+	}
+	if err := out.Verify(); err != nil {
+		t.Fatalf("lowered package Verify failed: %v", err)
+	}
+}

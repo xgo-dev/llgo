@@ -133,6 +133,7 @@ type Options struct {
 	Mode                  Mode
 	Cache                 *ssa.Cache
 	OptimizeSize          bool // -Os/-Oz: single-body large loop-suspending funcs and Cold+MinSize acyclic $resume
+	DisableOpt            bool // -O0 / -gcflags=-N: keep loop/fast-path/large funcs on dual-body to avoid FastISel stack-frame bloat
 	DisableDStack         bool // Disable Per-G LIFO dstack lowering (e.g., freestanding, wasm, 32-bit, runtime)
 	SmallBodyThreshold    int  // Post-suspend instruction ceiling for Cold+MinSize (0 -> DefaultSmallBodyThreshold)
 	MaxInterferenceValues int  // Spill-set cap before linear slot fallback (0 -> DefaultMaxInterferenceValues)

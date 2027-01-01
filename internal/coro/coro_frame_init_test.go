@@ -104,17 +104,19 @@ func TestCoroFrameNoUndefInFullMergeSharedSuspend(t *testing.T) {
 		t.Fatalf("out.Verify: %v", err)
 	}
 
-	countAllocFrames := func(fn goir.Func) int {
-		n := 0
+	countFrameAllocs := func(fn goir.Func) (allocs, ensures int) {
 		for bi := range fn.NumBlocks() {
 			b := fn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
-				if fn.Value(b.ValueID(vi)).Op() == goir.OpCoroAllocFrame {
-					n++
+				v := fn.Value(b.ValueID(vi))
+				if v.Op() == goir.OpCoroAllocFrame {
+					allocs++
+				} else if v.Op() == goir.OpCall && out.Symbol(v.AuxSym()) == "__llgo.coro.ensureFrame" {
+					ensures++
 				}
 			}
 		}
-		return n
+		return allocs, ensures
 	}
 
 	checks := []struct {
@@ -144,7 +146,12 @@ func TestCoroFrameNoUndefInFullMergeSharedSuspend(t *testing.T) {
 		if isSB != tc.singleBody {
 			t.Fatalf("%s ResumeSym=%q singleBody=%v, want %v", tc.sym, meta.ResumeSym, isSB, tc.singleBody)
 		}
-		if gotAllocs := countAllocFrames(out.Func(tc.sym)); gotAllocs != 1 {
+		gotAllocs, gotEnsures := countFrameAllocs(out.Func(tc.sym))
+		if tc.singleBody {
+			if gotEnsures != 1 || gotAllocs != 0 {
+				t.Fatalf("%s single-body shared suspend got alloc=%d ensureFrame=%d, want alloc=0 ensureFrame=1", tc.sym, gotAllocs, gotEnsures)
+			}
+		} else if gotAllocs != 1 {
 			t.Fatalf("%s OpCoroAllocFrame count = %d, want 1 (fullMerge shared suspend)", tc.sym, gotAllocs)
 		}
 	}
