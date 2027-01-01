@@ -38,7 +38,7 @@ func main() {
 		return
 	}
 	if apstaMode {
-		if err := wifi.SetSTA("myssid", "mypassword"); err != nil {
+		if err := wifi.SetSTA(staSSID, staPass); err != nil {
 			println("ap: setsta failed:", err.Error())
 			return
 		}
@@ -62,6 +62,25 @@ func main() {
 			time.Sleep(50 * time.Millisecond)
 		}
 		println("ap: sta ip", wifi.IPString(wifi.GetIP()))
+		if peerHost != "" {
+			if got, err := espnet.Resolve(peerHost); err == nil {
+				if conn, err := espnet.Dial(got, 18080, 5000); err == nil {
+					_ = conn.SetDeadline(3000)
+					_, _ = conn.Write([]byte("ping-s3-sta"))
+					var buf [64]byte
+					if n, err := conn.Read(buf[:]); err == nil {
+						println("ap: sta tcp OK", string(buf[:n]))
+					} else {
+						println("ap: sta tcp read failed:", err.Error())
+					}
+					_ = conn.Close()
+				} else {
+					println("ap: sta tcp dial failed:", err.Error())
+				}
+			} else {
+				println("ap: sta resolve failed:", err.Error())
+			}
+		}
 	}
 	sub := wifi.Subscribe(wifi.EvAPStart, wifi.EvAPStaConnected,
 		wifi.EvAPStaDisconnected, wifi.EvAPStaIPAssigned)

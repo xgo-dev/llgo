@@ -14,8 +14,10 @@ esp-emu --chip esp32s3 --firmware app.bin --console usb-jtag \
   --wifi-fw-ap-password "" --timeout 15s
 ```
 
-For a real ESP32-S3 board, flash at offset 0x0 (backup the touched range
-first). Expected console lines:
+For a real ESP32-S3 board, copy `creds_local.go.example` to the gitignored
+`creds_local.go` with the local AP credentials and build APSTA with
+`-tags apsta,creds_local`. Flash at offset 0x0 after backing up the flash.
+Expected console lines:
 
 ```
 ap: up ip 192.168.4.1
