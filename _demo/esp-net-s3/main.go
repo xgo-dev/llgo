@@ -1,7 +1,7 @@
-// ESP32-S3 bare-metal network probe for the esp-emu user-mode network.
-// It scans the emulator's SoftAP, joins it over WPA2, gets a DHCP lease,
-// then exercises lwIP TCP/UDP, SNTP, mbedTLS and WebSocket against services
-// listening on the emulator gateway (host loopback 192.168.4.1).
+// ESP32-S3 bare-metal network probe for the esp-emu user-mode network or a
+// real LAN. It scans the AP, joins it over WPA2, gets a DHCP lease, then
+// exercises lwIP TCP/UDP, SNTP, mbedTLS and WebSocket against services at
+// peerHost (emu default: the host-loopback gateway 192.168.4.1).
 package main
 
 import (
@@ -16,15 +16,12 @@ import (
 )
 
 const (
-	gatewayIP = 192<<0 | 168<<8 | 4<<16 | 1<<24
-	tcpPort   = 18080
-	udpPort   = 18081
-	tlsPort   = 18443
-	wsPort    = 18082
-	// emu user-mode networking NATs UDP to the host, so a public NTP server
-	// works without binding port 123 on the host; override with the
-	// sntp_server build tag for an offline/local server.
-	sntpServer = "pool.ntp.org"
+	tcpPort = 18080
+	udpPort = 18081
+	tlsPort = 18443
+	wsPort  = 18082
+	// sntpHost defaults to a public NTP server for emu; local board builds
+	// override it in creds_local.go (for example a LAN NTP server).
 )
 
 func main() {
@@ -103,15 +100,15 @@ func main() {
 	}
 	println("net: ip", wifi.IPString(ip))
 
-	if got, err := espnet.Resolve("192.168.4.1"); err != nil {
+	peerIP, err := espnet.Resolve(peerHost)
+	if err != nil {
 		println("net: resolve failed:", err.Error())
 		return
-	} else {
-		println("net: resolve", wifi.IPString(got))
 	}
+	println("net: resolve", wifi.IPString(peerIP))
 
 	ok := true
-	conn, err := espnet.Dial(gatewayIP, tcpPort, 5000)
+	conn, err := espnet.Dial(peerIP, tcpPort, 5000)
 	if err != nil {
 		println("net: tcp dial failed:", err.Error())
 		ok = false
@@ -133,7 +130,7 @@ func main() {
 		_ = conn.Close()
 	}
 
-	udp, err := espnet.DialUDP(nil, &espnet.Addr{IP: gatewayIP, Port: udpPort})
+	udp, err := espnet.DialUDP(nil, &espnet.Addr{IP: peerIP, Port: udpPort})
 	if err != nil {
 		println("net: udp dial failed:", err.Error())
 		ok = false
@@ -157,7 +154,7 @@ func main() {
 
 	if emuGate {
 		println("net: SNTP SKIP (offline emu gate)")
-	} else if sec, err := sntp.Sync(sntpServer, 4000, 3); err != nil {
+	} else if sec, err := sntp.Sync(sntpHost, 4000, 3); err != nil {
 		println("net: sntp failed:", err.Error())
 		ok = false
 	} else {
@@ -168,7 +165,7 @@ func main() {
 		}
 	}
 
-	tc, err := tls.Dial("192.168.4.1:18443", 20000, &tls.Config{InsecureSkipVerify: true})
+	tc, err := tls.Dial(peerHost+":18443", 20000, &tls.Config{InsecureSkipVerify: true})
 	if err != nil {
 		println("net: tls failed:", err.Error())
 		ok = false
@@ -176,7 +173,7 @@ func main() {
 		st := tc.State()
 		println("net: TLS OK", st.Version, "certs", len(st.PeerCerts))
 		_ = tc.SetDeadline(5000)
-		if _, err := tc.Write([]byte("GET / HTTP/1.0\r\nHost: 192.168.4.1\r\nConnection: close\r\n\r\n")); err != nil {
+		if _, err := tc.Write([]byte("GET / HTTP/1.0\r\nHost: "+peerHost+"\r\nConnection: close\r\n\r\n")); err != nil {
 			println("net: tls write failed:", err.Error())
 			ok = false
 		} else {
@@ -193,12 +190,12 @@ func main() {
 	}
 
 	ws.Seed(uint64(time.Now().UnixNano()))
-	wconn, err := espnet.Dial(gatewayIP, wsPort, 5000)
+	wconn, err := espnet.Dial(peerIP, wsPort, 5000)
 	if err != nil {
 		println("net: ws dial failed:", err.Error())
 		ok = false
 	} else {
-		wc, err := ws.HandshakeURL(wconn, "192.168.4.1:18082", "/", 5000)
+		wc, err := ws.HandshakeURL(wconn, peerHost+":18082", "/", 5000)
 		if err != nil {
 			println("net: ws handshake failed:", err.Error())
 			ok = false

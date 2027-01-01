@@ -28,12 +28,12 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `chipinfo` | C3, S3, S31 | eFuse model/revision/MAC and SPI flash JEDEC ID via RDID |
 | `wallclock` | C3, S3, S31 | Settable bare-metal wall clock anchored via `runtime.SetWallTime` (SNTP/TLS) |
 | `dac` | S3, S31 | 8-bit DAC API (S3 RTC DAC on GPIO17/18; S31 LP_DAC) |
-| `wifi` | C3 flash, S31 flash; S3 emu | Wi-Fi radio binding, trusted hardware entropy and STA association (C3: SAR/RNG + C3 blobs; S31: LP TRNG + shared S31 radio/Bluetooth OSAL; S3: STA only, verified in esp-emu, AP rejected) |
-| `lwip` | C3 flash, S31 flash; S3 emu | Bare-metal lwIP 2.2.0 netif/DHCP stack; shares the radio arena and registers station netif hooks (S3 uses the PSRAM heap window or a 24 KiB SRAM fallback) |
-| `net` | C3 flash, S31 flash; S3 emu | Bounded-quantum TCP/UDP sockets over lwIP, with `esperr` transport sentinels and relative-ms deadlines |
-| `tls` | C3 flash, S31 flash; S3 emu | mbedTLS 4.1.1 client over the lwIP non-blocking socket ABI; fail-closed hardware entropy, wall-clock certificate dates, TLS 1.2/1.3, `Dial`/`Read`/`Write`/`Close`/`State` (S3 C allocations route to the radio arena; host-only `net.Conn` adapter) |
-| `ws` | all (host tests); C3/S31 flash, S3 emu on device | Pure-Go RFC 6455 WebSocket client over the transport `Conn` interface; SHA-1/base64 in-package, automatic ping/pong and close handshake |
-| `sntp` | C3 flash, S31 flash; S3 emu | SNTP client over `pkg/esp/net` UDP; anchors `pkg/esp/wallclock` / `runtime.SetWallTime` |
+| `wifi` | C3 flash, S31 flash, S3 | Wi-Fi radio binding, trusted hardware entropy and STA association (C3: SAR/RNG + C3 blobs; S31: LP TRNG + shared S31 radio/Bluetooth OSAL; S3: STA only, verified on hardware and in esp-emu, AP rejected) |
+| `lwip` | C3 flash, S31 flash, S3 | Bare-metal lwIP 2.2.0 netif/DHCP stack; shares the radio arena and registers station netif hooks (S3 uses the PSRAM heap window or a 24 KiB SRAM fallback) |
+| `net` | C3 flash, S31 flash, S3 | Bounded-quantum TCP/UDP sockets over lwIP, with `esperr` transport sentinels and relative-ms deadlines |
+| `tls` | C3 flash, S31 flash, S3 | mbedTLS 4.1.1 client over the lwIP non-blocking socket ABI; fail-closed hardware entropy, wall-clock certificate dates, TLS 1.2/1.3, `Dial`/`Read`/`Write`/`Close`/`State` (S3 C allocations route to the radio arena; host-only `net.Conn` adapter) |
+| `ws` | all (host tests); C3/S31/S3 on device | Pure-Go RFC 6455 WebSocket client over the transport `Conn` interface; SHA-1/base64 in-package, automatic ping/pong and close handshake |
+| `sntp` | C3 flash, S31 flash, S3 | SNTP client over `pkg/esp/net` UDP; anchors `pkg/esp/wallclock` / `runtime.SetWallTime` |
 | `internal/mbedtls` | C3, S3, S31 (archives) | Prebuilt mbedTLS 4.1.1 archives and headers (`_lib` RV32IMC, `_lib-f` RV32F, `_lib-s3` Xtensa) with reproducible build scripts and MANIFEST |
 | `opus` | C3, S3, S31 | Fixed-point Opus codec binding (encode/decode S16 PCM, packet-loss concealment, bitrate/complexity/frame-size ctls); prebuilt archives via `internal/opus` |
 | `internal/opus` | C3, S3, S31 (archives) | Prebuilt fixed-point Opus archives and headers (`_lib` C3/S31 soft-float, `_lib-f` S31 hard-float, `_lib-s3` Xtensa) with MANIFEST |
@@ -69,9 +69,9 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 (C3 SAR/RNG with a fail-closed gate; S31 LP TRNG), and STA association for C3
 and S31. `lwip` provides the bare-metal netif/DHCP stack and registers its
 hooks through the radio package; `net`, `tls`, `sntp`, and `ws` layer on that
-socket ABI and the wall-clock anchor. C3 and S31 have end-to-end TCP/UDP/TLS/SNTP/WS
-hardware validation; S3 has the same probe passing in esp-emu (no S3 hardware
-validation yet). `ota` builds on
+socket ABI and the wall-clock anchor. C3, S31 and S3 have end-to-end
+TCP/UDP/TLS/SNTP/WS hardware validation (S3 STA on both esp32s3 and
+esp32s3-psram; its emu gate is part of dev/check_esp_dev.sh). `ota` builds on
 `internal/flash` for partition/otadata and image validation and uses
 `net`/`tls` for downloads. Bluetooth is ported for C3 (NimBLE), S31
 (Bluedroid BLE and classic BT profiles), and S3 (NimBLE BLE).

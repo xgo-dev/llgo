@@ -23,6 +23,11 @@ Expected markers: `net: scan aps ... ap true`, `net: ip 192.168.4.2`,
 `net: TLS` uses `InsecureSkipVerify` because the local test server has a
 self-signed certificate. The default SNTP check uses `pool.ntp.org` through
 emu's user-mode NAT; build with `-tags emu_gate` to run offline (it skips the
-public SNTP lookup while keeping TCP/UDP/TLS/WS). Pass `-tags creds_local` with
-your own Wi-Fi credentials to build this probe for a board, but adjust the
-gateway/services first.
+public SNTP lookup while keeping TCP/UDP/TLS/WS).
+
+For a board on a real LAN, copy `creds_local.go.example` to the gitignored
+`creds_local.go`, fill in `wifiSSID`, `wifiPass`, `peerHost` (the host running
+the four local services, with the same ports) and `sntpHost`, then build with
+`-tags creds_local` (for example `-target=esp32s3-psram` or `-target=esp32s3`).
+The TLS server must listen on the LAN address reachable by the board; the
+probe still uses `InsecureSkipVerify` for the self-signed test certificate.

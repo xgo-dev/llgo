@@ -29,7 +29,8 @@
 
 /* Xtensa (ESP32-S3) has a small newlib sbrk pool but its radio arena is
  * shared with mbedTLS; keep lwIP on its own static SRAM fallback when PSRAM
- * is absent or not yet mapped (the PSRAM path above still wins when present). */
+ * is absent or not yet mapped (the PSRAM path above still wins when present).
+ * 24 KiB keeps the non-PSRAM Go heap window large enough for Wi-Fi + TLS. */
 #if defined(__XTENSA__) && LP_SRAM_POOL_BYTES == 0
 #undef LP_SRAM_POOL_BYTES
 #define LP_SRAM_POOL_BYTES (24u * 1024u)
