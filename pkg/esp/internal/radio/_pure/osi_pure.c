@@ -1,6 +1,6 @@
 //go:build llgo && baremetal && esp32c3flash
 
-#if defined(__riscv)
+#if defined(__riscv) || defined(ESPRADIO_HOST_TEST)
 /* Pure-C slices of osi.c that run on the host.
  *
  * The C3 queue implementation and the ets_timer slot table carry no

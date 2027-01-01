@@ -1,6 +1,6 @@
 //go:build llgo && baremetal && esp32c3flash
 
-#if defined(__riscv)
+#if defined(__riscv) || defined(ESPRADIO_HOST_TEST)
 /* Pure-C slice of netif.c that runs on the host.
  *
  * The RX ring, the TX retry gate and the MAC/stat accessors carry no

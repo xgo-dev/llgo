@@ -1,6 +1,6 @@
 //go:build llgo && baremetal && esp32c3flash
 
-#if defined(__riscv)
+#if defined(__riscv) || defined(ESPRADIO_HOST_TEST)
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>

@@ -49,6 +49,36 @@ type cExclusion struct {
 
 var cHarnesses = []cHarness{
 	{
+		name:    "arena_test",
+		min:     90,
+		targets: []string{"pkg/esp/internal/radio/arena.c"},
+		flags:   []string{"-DESPRADIO_HOST_TEST"},
+	},
+	{
+		name:    "esp_timer_shim_test",
+		min:     90,
+		targets: []string{"pkg/esp/internal/radio/esp_timer_shim.c"},
+		flags:   []string{"-DESPRADIO_HOST_TEST", "-Ihost_inc"},
+	},
+	{
+		name:    "lib_test",
+		min:     90,
+		targets: []string{"pkg/esp/internal/radio/lib.c"},
+		flags:   []string{"-DESPRADIO_HOST_TEST"},
+	},
+	{
+		name:    "netif_pure_test",
+		min:     90,
+		targets: []string{"pkg/esp/internal/radio/_pure/netif_pure.c"},
+		flags:   []string{"-DESPRADIO_HOST_TEST"},
+	},
+	{
+		name:    "osi_pure_test",
+		min:     90,
+		targets: []string{"pkg/esp/internal/radio/_pure/osi_pure.c"},
+		flags:   []string{"-DESPRADIO_HOST_TEST"},
+	},
+	{
 		// Host build of mmio.c: the four volatile 32-bit accessors and the
 		// weak-clock fallback of llgo_mmio_cycles (the Xtensa/RISC-V CSR
 		// branches are preprocessed out on the host).
@@ -70,6 +100,14 @@ var cHarnesses = []cHarness{
 }
 
 var cExcluded = []cExclusion{
+	{path: "pkg/esp/internal/radio/c3_hal.c", reason: "C3 Wi-Fi clock, interrupt threshold and scan glue; requires SoC MMIO and vendor archives"},
+	{path: "pkg/esp/internal/radio/c3_isr_base.c", reason: "C3 interrupt matrix routing through ROM and MMIO"},
+	{path: "pkg/esp/internal/radio/c3_phy_adapter.c", reason: "C3 PHY calibration and modem clock setup through ROM, MMIO and vendor archives"},
+	{path: "pkg/esp/internal/radio/c3_trap.c", reason: "C3 RISC-V trap entry and fixed-address interrupt register handling"},
+	{path: "pkg/esp/internal/radio/isr.c", reason: "C3 hardware ISR dispatch and publication using RISC-V fences"},
+	{path: "pkg/esp/internal/radio/netif.c", reason: "ROM pointer restoration and vendor callbacks; host-tested RX/TX logic is in netif_pure.c"},
+	{path: "pkg/esp/internal/radio/osi.c", reason: "Vendor OSI table and SoC callbacks; host-tested queue and event logic is in osi_pure.c"},
+	{path: "pkg/esp/internal/radio/radio.c", reason: "C3 Wi-Fi hardware bring-up and vendor PHY/Wi-Fi calls"},
 	{
 		path:   "pkg/esp/chipinfo/chipinfo_esp32c3.c",
 		reason: "bare-metal SPI flash RDID sequence on fixed SoC MMIO addresses, RISC-V CSR interrupt masking and ROM cache calls; no host path",
