@@ -225,7 +225,10 @@ int espradio_c3_scan_start(int blocking) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
     cfg.scan_time.active.min = 0;
-    cfg.scan_time.active.max = 300;
+    /* Keep the per-channel dwell short enough for C3 software coexistence:
+     * with BLE advertising active the scan shares the radio and a 300 ms
+     * dwell pushes a full 13-channel scan past the 5 s wait used by callers. */
+    cfg.scan_time.active.max = 100;
     cfg.scan_time.passive = 500;
     return (int)esp_wifi_scan_start(&cfg, blocking != 0);
 }

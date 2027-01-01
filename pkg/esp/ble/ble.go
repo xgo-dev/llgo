@@ -610,6 +610,10 @@ type ScanOptions struct {
 	Passive bool
 
 	// FilterDuplicates asks the controller to report each advertiser once.
+	// Some controllers (notably ESP32-C3) keep the duplicate-address cache
+	// across consecutive scans, so a periodic scan that reuses a subscription
+	// and expects fresh reports should leave this false or restart the scan
+	// state; with true a second scan can legitimately report zero new peers.
 	FilterDuplicates bool
 
 	// DurationMs bounds the scan on the controller side; 0 means "until
