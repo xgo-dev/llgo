@@ -1,6 +1,6 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s3)
 
-#if defined(__riscv)
+#if defined(__riscv) || defined(__XTENSA__)
 /* Bare-metal NimBLE port & ESP32-C3 VHCI transport bridge.
  *
  * Implements:
@@ -328,8 +328,13 @@ esp_err_t nimble_port_deinit(void) {
 
 esp_err_t nimble_port_freertos_init(nimble_host_task_fn_t host_task_fn) {
     if (!host_task_fn) return ESP_ERR_INVALID_ARG;
+#if defined(__XTENSA__)
+    const uint32_t host_stack = 16384u;
+#else
+    const uint32_t host_stack = 4096u;
+#endif
     int ok = (int)espradio_task_create_pinned_to_core(
-        (void *)host_task_fn, "nimble_host", 4096, NULL, 5, NULL, 0);
+        (void *)host_task_fn, "nimble_host", host_stack, NULL, 5, NULL, 0);
     return ok ? ESP_OK : ESP_ERR_NO_MEM;
 }
 

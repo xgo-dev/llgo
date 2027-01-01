@@ -1,9 +1,8 @@
-//go:build llgo && baremetal && (esp32c3 || esp32s31)
+//go:build llgo && baremetal && (esp32c3 || esp32s31 || esp32s3)
 
 package vendortask
 
 import (
-	"runtime"
 	"time"
 	"unsafe"
 )
@@ -99,7 +98,7 @@ func Run(fn, param unsafe.Pointer, stackDepth uint32) {
 		if d := int64(cTaskTakeDelay(ctx)); d > 0 {
 			time.Sleep(time.Duration(d))
 		} else {
-			runtime.Gosched()
+			proxyYield()
 		}
 	}
 }
@@ -150,3 +149,6 @@ func Sleep(ns int64) bool {
 	}
 	return true
 }
+
+// Supported reports whether stackful vendor tasks are available on this target.
+func Supported() bool { return true }

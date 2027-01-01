@@ -1,6 +1,6 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s3)
 
-#if defined(__riscv)
+#if defined(__riscv) || defined(__XTENSA__)
 /*
 * Copyright 2015-2019 Espressif Systems (Shanghai) PTE LTD
 *

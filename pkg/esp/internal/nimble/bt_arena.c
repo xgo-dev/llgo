@@ -1,6 +1,6 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s3)
 
-#if defined(__riscv)
+#if defined(__riscv) || defined(__XTENSA__)
 /* ESP32-C3 BLE heap: share the radio arena with WiFi.
  *
  * The C3 controller/NimBLE objects live in static/ROM tables the Go collector

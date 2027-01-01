@@ -1,7 +1,7 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s3)
 #if !defined(ESPRADIO_S31)
 
-#if defined(__riscv) || defined(ESPRADIO_HOST_TEST)
+#if defined(__riscv) || defined(__XTENSA__) || defined(ESPRADIO_HOST_TEST)
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>

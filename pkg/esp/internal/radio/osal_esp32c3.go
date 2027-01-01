@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s3)
 
 package radio
 
@@ -244,7 +244,11 @@ func espradio_task_create_pinned_to_core(taskFunc unsafe.Pointer, name *byte, st
 		// Park at the ready boundary so task_create returns its handle before
 		// the vendor C task starts running on its own stack.
 		<-start
-		vendortask.Run(taskFunc, param, stackDepth)
+		if vendortask.Supported() {
+			vendortask.Run(taskFunc, param, stackDepth)
+		} else {
+			cRunTask(taskFunc, param)
+		}
 	}()
 	for ready.Load() == 0 {
 		stepScheduler()

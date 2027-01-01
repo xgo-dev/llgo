@@ -1,5 +1,6 @@
 //go:build llgo && baremetal && esp32c3flash
 #if !defined(ESPRADIO_S31)
+#if defined(__riscv)
 
 #include <stdint.h>
 #include <stdio.h>
@@ -420,5 +421,7 @@ void esp_phy_disable(esp_phy_modem_t modem) {
     }
     espradio_phy_unlock();
 }
+
+#endif /* __riscv */
 
 #endif

@@ -1,6 +1,6 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s3)
 
-#if defined(__riscv)
+#if defined(__riscv) || defined(__XTENSA__)
 /* Bare-metal NimBLE Porting Layer (NPL) for llgo's cooperative fiber runtime.
  *
  * Tick rate: 100 Hz (10 ms per tick, matching MYNEWT_VAL_OS_TICKS_PER_SEC=100).

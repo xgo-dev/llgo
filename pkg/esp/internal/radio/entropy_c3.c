@@ -1,5 +1,6 @@
 //go:build llgo && baremetal && esp32c3flash
 #if !defined(ESPRADIO_S31)
+#if defined(__riscv)
 
 /*
  * Trusted hardware entropy for the C3 radio.
@@ -273,5 +274,7 @@ int32_t llgo_baremetal_rand_fill(void *buf, uint32_t len) {
     if (buf == NULL) return -1;
     return espradio_entropy_fill(buf, (size_t)len) == 0 ? 0 : -1;
 }
+
+#endif /* __riscv */
 
 #endif

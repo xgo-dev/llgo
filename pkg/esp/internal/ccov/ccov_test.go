@@ -456,7 +456,16 @@ func ownedCFiles(t *testing.T) []string {
 			if err != nil {
 				return err
 			}
-			if d.IsDir() || !strings.HasSuffix(path, ".c") {
+			if d.IsDir() {
+				// Build products under the ignored espsr scripts/obj tree are
+				// generated archive inputs, not owned C sources.
+				if rel, err := filepath.Rel(root, path); err == nil &&
+					strings.Contains(filepath.ToSlash(rel), "espsr/scripts/obj") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".c") {
 				return nil
 			}
 			rel, err := filepath.Rel(root, path)

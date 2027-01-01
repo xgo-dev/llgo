@@ -1,5 +1,6 @@
 //go:build llgo && baremetal && esp32c3flash
 #if !defined(ESPRADIO_S31)
+#include <stddef.h>
 
 #if defined(__riscv)
 #include <stdint.h>
@@ -290,6 +291,7 @@ uint8_t *esp_wifi_sta_get_rsnxe(uint8_t *bssid) { (void)bssid; return NULL; }
 
 #endif
 
+#if defined(__riscv)
 /* The vendor supplicant allocates through newlib malloc; route it to the
  * WiFi arena instead of the tiny newlib sbrk pool. */
 extern void *espradio_arena_alloc(size_t size);
@@ -302,4 +304,5 @@ void *__wrap_calloc(size_t n, size_t size) { return espradio_arena_calloc(n, siz
 void *__wrap_realloc(void *ptr, size_t size) { return espradio_arena_realloc(ptr, size); }
 void __wrap_free(void *ptr) { espradio_arena_free(ptr); }
 
+#endif /* __riscv */
 #endif

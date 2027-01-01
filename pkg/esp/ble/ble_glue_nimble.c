@@ -1,6 +1,6 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s3)
 
-#if defined(__riscv) && !defined(LLGO_TARGET_ESP32S31)
+#if (defined(__riscv) || defined(__XTENSA__)) && !defined(LLGO_TARGET_ESP32S31)
 /* NimBLE backend of pkg/esp/ble: the C glue between llgo-compiled Go code
  * and the ESP-IDF NimBLE host:
  * a BLE central (scan / connect / disconnect) plus a GATT client (discovery,

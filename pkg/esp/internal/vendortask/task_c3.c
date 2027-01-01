@@ -1,5 +1,7 @@
 //go:build llgo && baremetal && (esp32c3 || esp32s31)
 
+#if defined(__riscv)
+
 /* Minimal stackful context for vendor C tasks on ESP32-C3.
  *
  * Vendor Wi-Fi/OSAL tasks are long-lived C loops that call back into Go to
@@ -372,3 +374,5 @@ void espradio_vtask_stack_free(void *ptr, uint32_t size) {
         }
     }
 }
+
+#endif /* __riscv */

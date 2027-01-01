@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3flash || esp32s31)
+//go:build llgo && baremetal && (esp32c3flash || esp32s31 || esp32s3)
 
 // Bare-metal ESP32 flash build: llgo_ble_* C ABI resolved by the target's
 // BLE backend (NimBLE on C3, Bluedroid on S31).
