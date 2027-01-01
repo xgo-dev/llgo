@@ -263,6 +263,7 @@ int32_t espradio_queue_recv(void *queue, void *item, uint32_t block_time_tick) {
             return 0;
         }
         if (!forever && espradio_time_us_now() >= deadline) return 0;
+        if (espradio_in_hw_isr()) return 0;
         espradio_task_yield_go();
     }
 }

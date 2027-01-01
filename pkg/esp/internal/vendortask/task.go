@@ -33,6 +33,9 @@ func cTaskYield(ctx unsafe.Pointer)
 //go:linkname cTaskDone C.espradio_vtask_done
 func cTaskDone(ctx unsafe.Pointer) int32
 
+//go:linkname cOnStack C.espradio_vtask_on_stack
+func cOnStack(ctx unsafe.Pointer) int32
+
 //go:linkname cStackAlloc C.espradio_vtask_stack_alloc
 func cStackAlloc(size uint32) unsafe.Pointer
 
@@ -61,6 +64,9 @@ func freeStack(base unsafe.Pointer, size uint32, keep []byte) {
 // resumes on the Go stack and can suspend via runtime.Gosched or time.Sleep;
 // entering again resumes the C stack at the yield point.
 func Run(fn, param unsafe.Pointer, stackDepth uint32) {
+	if current != nil {
+		panic("vendortask: nested Run on a vendor stack")
+	}
 	size := normalizeStackSize(stackDepth)
 	base, top, keep := allocStack(size)
 	if base == nil || top == nil {
@@ -72,6 +78,8 @@ func Run(fn, param unsafe.Pointer, stackDepth uint32) {
 		panic("vendortask: create context failed")
 	}
 	t := &task{ctx: ctx, base: base, keep: keep, size: size}
+	prev := current
+	defer cleanupRun(prev, ctx, base, size, keep)
 	for {
 		current = t
 		cTaskEnter(ctx)
@@ -86,18 +94,28 @@ func Run(fn, param unsafe.Pointer, stackDepth uint32) {
 			runtime.Gosched()
 		}
 	}
+}
+
+func cleanupRun(prev *task, ctx, base unsafe.Pointer, size uint32, keep []byte) {
+	current = prev
 	cTaskDestroy(ctx)
 	freeStack(base, size, keep)
 }
 
 // Active reports whether execution is currently on a vendor task stack.
-func Active() bool { return current != nil }
+func Active() bool {
+	t := current
+	return t != nil && cOnStack(t.ctx) != 0
+}
+
+// OnStack reports whether the current machine stack belongs to a vendor task.
+func OnStack() bool { return Active() }
 
 // Yield switches a running vendor task back to the Go scheduler stack. It
-// returns false when called outside a vendor task.
+// returns false when called outside a vendor task or from an unrelated stack.
 func Yield() bool {
 	t := current
-	if t == nil {
+	if t == nil || cOnStack(t.ctx) == 0 {
 		return false
 	}
 	cTaskYield(t.ctx)
@@ -109,7 +127,7 @@ func Yield() bool {
 // vendor task.
 func Sleep(ns int64) bool {
 	t := current
-	if t == nil {
+	if t == nil || cOnStack(t.ctx) == 0 {
 		return false
 	}
 	t.delayNs = ns

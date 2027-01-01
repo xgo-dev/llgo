@@ -56,21 +56,34 @@ static void vtask_fail(void) {
     }
 }
 
+static void vtask_check_canary(espradio_vtask_t *t) {
+    if (t->stack_lo != NULL && *(volatile uint32_t *)t->stack_lo != VTASK_CANARY) {
+        vtask_fail();
+    }
+}
+
 static void vtask_check_stack(espradio_vtask_t *t, uintptr_t sp) {
     if (t->stack_lo == NULL) {
         return;
     }
-    if (sp < (uintptr_t)t->stack_lo + VTASK_FRAME_SIZE + 32u) {
+    /* Reserve one context frame plus a small call/ISR safety margin. Hardware
+     * interrupts use the dedicated trap stack in c3_trap.c, not this stack. */
+    if (sp < (uintptr_t)t->stack_lo + VTASK_FRAME_SIZE + 64u) {
         vtask_fail();
     }
-    if (*(volatile uint32_t *)t->stack_lo != VTASK_CANARY) {
-        vtask_fail();
-    }
+    vtask_check_canary(t);
+}
+
+static uintptr_t vtask_sp(void) {
+    uintptr_t sp;
+    __asm__ volatile("mv %0, sp" : "=r"(sp));
+    return sp;
 }
 
 static void espradio_vtask_entry(void *arg) {
     espradio_vtask_t *t = (espradio_vtask_t *)arg;
     t->fn(t->param);
+    vtask_check_stack(t, vtask_sp());
     t->done = 1;
     espradio_vtask_swap(&t->task_sp, &t->sched_sp);
     for (;;) {
@@ -123,7 +136,9 @@ void *espradio_vtask_create(void *fn, void *param, void *stack_lo, void *stack_h
     }
     uintptr_t lo = (uintptr_t)stack_lo;
     uintptr_t hi = (uintptr_t)stack_hi;
-    if (hi <= lo || hi - lo < VTASK_FRAME_SIZE + 32u || (hi & (VTASK_STACK_ALIGN - 1u)) != 0) {
+    if (hi <= lo || hi - lo < VTASK_FRAME_SIZE + 64u ||
+        (lo & (VTASK_STACK_ALIGN - 1u)) != 0 ||
+        (hi & (VTASK_STACK_ALIGN - 1u)) != 0) {
         return NULL;
     }
     espradio_vtask_t *t = NULL;
@@ -156,6 +171,12 @@ void espradio_vtask_destroy(void *ctx) {
     if (t == NULL) {
         return;
     }
+    vtask_check_canary(t);
+    if (t->stack_lo != NULL && t->stack_hi > t->stack_lo) {
+        memset(t->stack_lo, 0, (size_t)((uintptr_t)t->stack_hi - (uintptr_t)t->stack_lo));
+    }
+    t->task_sp = 0;
+    t->sched_sp = 0;
     t->in_use = 0;
 }
 
@@ -164,7 +185,9 @@ void espradio_vtask_enter(void *ctx) {
     if (t == NULL) {
         return;
     }
+    vtask_check_canary(t);
     espradio_vtask_swap(&t->sched_sp, &t->task_sp);
+    vtask_check_canary(t);
 }
 
 void espradio_vtask_yield(void *ctx) {
@@ -172,14 +195,22 @@ void espradio_vtask_yield(void *ctx) {
     if (t == NULL) {
         return;
     }
-    uintptr_t marker = 0;
-    vtask_check_stack(t, (uintptr_t)&marker);
+    vtask_check_stack(t, vtask_sp());
     espradio_vtask_swap(&t->task_sp, &t->sched_sp);
 }
 
 int32_t espradio_vtask_done(void *ctx) {
     espradio_vtask_t *t = (espradio_vtask_t *)ctx;
     return t != NULL ? (int32_t)t->done : 1;
+}
+
+int espradio_vtask_on_stack(void *ctx) {
+    espradio_vtask_t *t = (espradio_vtask_t *)ctx;
+    if (t == NULL || t->stack_lo == NULL || t->stack_hi <= t->stack_lo) {
+        return 0;
+    }
+    uintptr_t sp = vtask_sp();
+    return sp > (uintptr_t)t->stack_lo && sp <= (uintptr_t)t->stack_hi;
 }
 
 void *espradio_vtask_stack_alloc(uint32_t size) {
@@ -247,7 +278,9 @@ void espradio_vtask_stack_free(void *ptr, uint32_t size) {
         return;
     }
     for (uint32_t i = 0; i < VTASK_POOL_MAX; i++) {
-        if (pool_sizes[i] != 0 && pool_allocs[i] == p) {
+        if (pool_sizes[i] != 0 && pool_allocs[i] == p &&
+            (size == 0 || pool_sizes[i] == size)) {
+            memset((void *)p, 0, pool_sizes[i]);
             pool_allocs[i] = 0;
             pool_sizes[i] = 0;
             return;

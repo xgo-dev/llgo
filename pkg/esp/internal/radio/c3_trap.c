@@ -27,6 +27,13 @@ static volatile uint32_t s_hw_wifi_isr_count;
 static volatile uint32_t s_hw_bt_isr_count;
 static volatile uint32_t s_hw_other_isr_count;
 
+/* Hardware interrupts run on a dedicated stack: the interrupted vendor task
+ * stack may be within one trap frame of its limit, and the blob ISR needs
+ * room for its own C frames. mscratch holds the trap-stack top while normal
+ * code runs; the naked entry swaps it with sp. */
+#define C3_TRAP_STACK_SIZE 4096u
+static uint8_t s_trap_stack[C3_TRAP_STACK_SIZE] __attribute__((aligned(16)));
+
 typedef struct {
     void (*fn)(void *);
     void *arg;
@@ -138,6 +145,7 @@ void espradio_c3_irq_dispatch(uint32_t inum) {
 __attribute__((naked, aligned(4), section(".iram1.c3_trap")))
 void espradio_c3_trap_entry(void) {
     __asm__ volatile(
+        "csrrw sp, mscratch, sp\n"
         "addi sp, sp, -80\n"
         "sw ra,   0(sp)\n"
         "sw t0,   4(sp)\n"
@@ -196,6 +204,7 @@ void espradio_c3_trap_entry(void) {
         "lw a6,  56(sp)\n"
         "lw a7,  60(sp)\n"
         "addi sp, sp, 80\n"
+        "csrrw sp, mscratch, sp\n"
         "mret\n"
 
         /* Synchronous exception. */
@@ -223,6 +232,7 @@ void espradio_c3_trap_entry(void) {
         "lw a7,  60(sp)\n"
         "lw t0,  68(sp)\n"
         "addi sp, sp, 80\n"
+        "csrrw sp, mscratch, sp\n"
         "jr t0\n"
 
         /* Fatal exception: capture registers and report. */
@@ -230,7 +240,7 @@ void espradio_c3_trap_entry(void) {
         "csrr a1, mepc\n"
         "csrr a2, mtval\n"
         "lw a3, 0(sp)\n"
-        "addi a4, sp, 80\n"
+        "csrr a4, mscratch\n"
         "li t0, 0x600C2194\n"
         "li t1, 15\n"
         "sw t1, 0(t0)\n"
@@ -260,6 +270,8 @@ void espradio_c3_ensure_trap_vector(void) {
     uint32_t prev;
     __asm__ volatile("csrr %0, mtvec" : "=r"(prev));
     s_prev_mtvec = prev & ~3u;
+    uintptr_t trap_top = ((uintptr_t)s_trap_stack + C3_TRAP_STACK_SIZE) & ~(uintptr_t)15u;
+    __asm__ volatile("csrw mscratch, %0" : : "r"(trap_top));
     uintptr_t vec = ((uintptr_t)espradio_c3_vector_table) | 1u;
     __asm__ volatile("csrw mtvec, %0" : : "r"(vec));
     REG32(C3_INTC_THRESH_REG) = 1u;

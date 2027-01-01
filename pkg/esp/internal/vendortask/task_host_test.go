@@ -5,7 +5,7 @@ package vendortask
 import "testing"
 
 func TestHostStubs(t *testing.T) {
-	if Active() || Yield() || Sleep(1) {
+	if Active() || OnStack() || Yield() || Sleep(1) {
 		t.Fatal("host stubs must be inert")
 	}
 	defer func() {

@@ -246,7 +246,7 @@ static void event_lock(void) {
             printf("osi: event_lock waiting spins=%u queued=%u\n", spins, (unsigned)s_event_queued);
         }
 #endif
-        espradio_task_yield_go();
+        if (!espradio_in_hw_isr()) espradio_task_yield_go();
     }
 }
 static void event_unlock(void) {
@@ -444,7 +444,7 @@ esp_err_t esp_event_post(esp_event_base_t event_base, int32_t event_id, const vo
     s_event_queued++;
     event_unlock();
     // Keep esp_event_post asynchronous (IDF-like): wake scheduler and yield.
-    espradio_task_yield_go();
+    if (!espradio_in_hw_isr()) espradio_task_yield_go();
 #if ESPRADIO_OSI_DEBUG
     printf("osi: event_post queued base=%s id=%ld queued=%u\n",
            event_base ? event_base : "(null)", (long)event_id, (unsigned)s_event_queued);

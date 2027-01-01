@@ -9,5 +9,6 @@ func Run(fn, param unsafe.Pointer, stackDepth uint32) {
 }
 
 func Active() bool        { return false }
+func OnStack() bool       { return false }
 func Yield() bool         { return false }
 func Sleep(ns int64) bool { return false }

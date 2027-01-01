@@ -22,6 +22,9 @@ func __wrap_gettimeofday(tv, tz unsafe.Pointer) int32 {
 }
 
 func blobSleep(d time.Duration) {
+	if cInHWISR() {
+		return
+	}
 	ns := int64(max(d, time.Millisecond))
 	if vendortask.Sleep(ns) {
 		return

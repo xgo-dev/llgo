@@ -178,10 +178,25 @@ func schedOnce() bool {
 	return true
 }
 
+// stepScheduler advances the scheduler without running arbitrary Go code on
+// a vendor C stack. On a vendor stack it yields through the stackful context;
+// otherwise it takes one synchronous C->Go callback step.
+func stepScheduler() {
+	if vendortask.Active() {
+		vendortask.Yield()
+		return
+	}
+	rtCgoCallbackStep()
+}
+
 //export espradio_pump_sched_once
 func espradio_pump_sched_once() {
+	if cInHWISR() {
+		cSetKick()
+		return
+	}
 	if !schedOnce() {
-		rtCgoCallbackStep()
+		stepScheduler()
 	}
 }
 
@@ -216,6 +231,9 @@ func espradio_time_us_now() uint64 {
 
 //export espradio_task_create_pinned_to_core
 func espradio_task_create_pinned_to_core(taskFunc unsafe.Pointer, name *byte, stackDepth uint32, param unsafe.Pointer, prio uint32, taskHandle *unsafe.Pointer, coreID uint32) int32 {
+	if cInHWISR() {
+		return 0
+	}
 	var ready atomic.Uint32
 	start := make(chan struct{})
 	go func() {
@@ -229,7 +247,7 @@ func espradio_task_create_pinned_to_core(taskFunc unsafe.Pointer, name *byte, st
 		vendortask.Run(taskFunc, param, stackDepth)
 	}()
 	for ready.Load() == 0 {
-		rtCgoCallbackStep()
+		stepScheduler()
 	}
 	close(start)
 	return 1
@@ -249,8 +267,8 @@ func safeGosched() bool {
 	if wifiIntsOff > 0 || cInHWISR() {
 		return false
 	}
-	if vendortask.Yield() {
-		return true
+	if vendortask.Active() {
+		return vendortask.Yield()
 	}
 	rtCgoCallbackStep()
 	return true
@@ -258,8 +276,13 @@ func safeGosched() bool {
 
 //export espradio_task_yield_go
 func espradio_task_yield_go() {
+	if cInHWISR() {
+		cSetKick()
+		return
+	}
 	kickSchedThrottled()
-	if vendortask.Yield() {
+	if vendortask.Active() {
+		vendortask.Yield()
 		return
 	}
 	rtCgoCallbackStep()
@@ -267,8 +290,11 @@ func espradio_task_yield_go() {
 
 //export espradio_task_delay
 func espradio_task_delay(ticks uint32) {
+	if cInHWISR() {
+		return
+	}
 	const ticksPerMs = ticksPerSecond / 1000
-	ms := (ticks + ticksPerMs - 1) / ticksPerMs
+	ms := (uint64(ticks) + ticksPerMs - 1) / ticksPerMs
 	d := int64(ms) * int64(time.Millisecond)
 	if vendortask.Sleep(d) {
 		return
@@ -278,7 +304,11 @@ func espradio_task_delay(ticks uint32) {
 
 //export espradio_task_ms_to_tick
 func espradio_task_ms_to_tick(ms uint32) int32 {
-	return int32(ms * (ticksPerSecond / 1000))
+	v := uint64(ms) * uint64(ticksPerSecond/1000)
+	if v > 0x7fffffff {
+		v = 0x7fffffff
+	}
+	return int32(v)
 }
 
 //export espradio_wifi_int_disable
