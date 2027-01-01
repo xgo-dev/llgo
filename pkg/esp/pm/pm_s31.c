@@ -12,12 +12,14 @@
  */
 #include <stdint.h>
 
-extern void llgoS31SetTicksPerUs(unsigned int mhz);
+extern void llgoS31SetTicksPerUs(unsigned int mhz) __attribute__((weak));
 
 void llgo_pm_s31_update_cpu_frequency(uint32_t mhz)
 {
     ((void (*)(uint32_t))0x2f800044u)(mhz);
-    llgoS31SetTicksPerUs(mhz);
+    if (llgoS31SetTicksPerUs != 0) {
+        llgoS31SetTicksPerUs(mhz);
+    }
 }
 
 #endif /* defined(__riscv) */

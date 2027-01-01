@@ -24,7 +24,7 @@
  * elapsed segment at the old rate and switches the rate for the XTAL/BBPLL
  * light-sleep path, so the runtime clock stays consistent with the CPU. */
 extern unsigned int llgoTimeTicksPerUs(void);
-extern void llgoS3SetTicksPerUs(unsigned int mhz);
+extern void llgoS3SetTicksPerUs(unsigned int mhz) __attribute__((weak));
 
 #define S3_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -45,7 +45,9 @@ static uint32_t s_saved_mhz;
 static void s3_update_ticks(uint32_t mhz)
 {
     ((void (*)(uint32_t))S3_ROM_ETS_UPDATE_CPU_FREQ)(mhz);
-    llgoS3SetTicksPerUs(mhz);
+    if (llgoS3SetTicksPerUs != 0) {
+        llgoS3SetTicksPerUs(mhz);
+    }
 }
 
 void llgo_sleep_s3_regi2c_write_mask(uint8_t block, uint8_t host_id, uint8_t reg_addr,

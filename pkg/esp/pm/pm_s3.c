@@ -17,12 +17,14 @@
  */
 #include <stdint.h>
 
-extern void llgoS3SetTicksPerUs(unsigned int mhz);
+extern void llgoS3SetTicksPerUs(unsigned int mhz) __attribute__((weak));
 
 void llgo_pm_s3_update_cpu_frequency(uint32_t mhz)
 {
     ((void (*)(uint32_t))0x40001a4cu)(mhz);
-    llgoS3SetTicksPerUs(mhz);
+    if (llgoS3SetTicksPerUs != 0) {
+        llgoS3SetTicksPerUs(mhz);
+    }
 }
 
 #endif /* defined(__XTENSA__) */

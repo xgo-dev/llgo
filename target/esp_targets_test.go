@@ -16,6 +16,7 @@ func TestESPTargetsBringUpMatrix(t *testing.T) {
 		"esp32c3", "esp32c3-flash", "esp32c3-flash-basic", "esp32c3-emu",
 		"esp32s3", "esp32s3-psram",
 		"esp32s31", "esp32s31-flash", "esp32s31-f", "esp32s31-f-flash",
+		"esp32s31-flash-radio", "esp32s31-f-flash-radio",
 	}
 	// GOARCH names the CPU family so GOROOT file selection and arch build
 	// tags line up with the codegen triple (legacy TinyGo JSONs used "arm").
@@ -23,6 +24,7 @@ func TestESPTargetsBringUpMatrix(t *testing.T) {
 		"esp32c3": "riscv32", "esp32c3-flash": "riscv32", "esp32c3-flash-basic": "riscv32", "esp32c3-emu": "riscv32",
 		"esp32s3": "xtensa", "esp32s3-psram": "xtensa",
 		"esp32s31": "riscv32", "esp32s31-flash": "riscv32", "esp32s31-f": "riscv32", "esp32s31-f-flash": "riscv32",
+		"esp32s31-flash-radio": "riscv32", "esp32s31-f-flash-radio": "riscv32",
 		"esp32": "xtensa",
 	}
 	for _, name := range names {

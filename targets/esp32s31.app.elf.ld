@@ -10,9 +10,12 @@
 
 _heapEnd = ORIGIN(dram_seg) + LENGTH(dram_seg);
 
-/* SRAM kept for the Go collector heap above the OSAL SRAM arena (the arena
-   window is carved from the slack between .bss and this reserve). */
-OSAL_ARENA_HEAP_RESERVE = 24K;
+/* Optional internal-SRAM arena for the S31 OSAL/Bluedroid stack. Programs
+ * that do not link the radio leave .wifiarena empty and this reserve at zero,
+ * so everything after .bss is the Go collector heap. Radio builds opt in by
+ * linking their arena buffer in .wifiarena (the C3 pattern) or passing
+ * --defsym=S31_OSAL_ARENA_RESERVE=<bytes> (for example 131072). */
+PROVIDE(S31_OSAL_ARENA_RESERVE = 0);
 
 /* Default entry point */
 ENTRY(_start)
@@ -132,20 +135,30 @@ SECTIONS
 
     . = ALIGN(32 / 8);
     . = ALIGN(32 / 8);
-    /* OSAL SRAM arena window: the controller blob stores the pointers it
-       hands to the OLC/EMS layer as 20-bit SRAM offsets, so its allocations
-       must live in internal SRAM. Carve the slack between .bss and the
-       collector's floor for the arena. */
-    . = ALIGN(8);
-    __osal_arena_start = .;
-    __osal_arena_end = MAX(., _heapEnd - OSAL_ARENA_HEAP_RESERVE);
-    . = __osal_arena_end;
     . = ALIGN(4);
     _end = .; PROVIDE (end = .);
   } > dram_seg
 
-  /* Check if data + heap + stack exceeds RAM limit */
+  /* Dedicated DRAM for the S31 OSAL/Bluedroid allocator, outside the GC
+     conservative root window and outside the GC heap. Empty for non-radio
+     programs; radio builds contribute .wifiarena bytes or set
+     S31_OSAL_ARENA_RESERVE through --defsym. */
+  .wifiarena (NOLOAD) :
+  {
+    . = ALIGN(16);
+    __osal_arena_start = .;
+    _arena_start = .;
+    KEEP(*(.wifiarena))
+    . = ALIGN(16);
+    . += S31_OSAL_ARENA_RESERVE;
+    . = ALIGN(16);
+    __osal_arena_end = .;
+    _arena_end = .;
+  } > dram_seg
+
+  /* Check if data + arena + heap + stack exceeds RAM limit */
   ASSERT(_end <= _heapEnd, "region DRAM overflowed by .data and .bss sections")
+  ASSERT(__osal_arena_end <= _heapEnd, "OSAL arena overlaps heap end")
 
   /* Stabs debugging sections.  */
   .stab          0 : { *(.stab) }
@@ -183,8 +196,8 @@ SECTIONS
 }
 
 _globals_start = ALIGN(_data_start, 4);
-_globals_end = ALIGN(_end, 4);
-_heapStart = _end;
+_globals_end = ALIGN(_end, 4); /* end of .bss: the arena below is not a root */
+_heapStart = _arena_end;
 PROVIDE(__heap_start = _heapStart);
 PROVIDE(__heap_end = _heapEnd);
 _stack_top = __stack;
