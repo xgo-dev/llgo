@@ -424,10 +424,22 @@ func LoadExternalSymbolTable(pclntabPath, binPath string) (*SymbolTable, error) 
 	if err != nil {
 		return nil, err
 	}
+	readAtVM := func(addr uint64) ([]byte, bool) {
+		if addr >= uint64(len(payloads)) {
+			return nil, false
+		}
+		return payloads[addr:], true
+	}
 	entries := make([]SymbolEntry, 0, len(extEntries))
 	for _, ee := range extEntries {
 		raw := payloads[ee.PayloadOffset : ee.PayloadOffset+ee.PayloadLen]
-		pl, _, err := DecodePayload(raw)
+		var pl *DecodedPayload
+		var err error
+		if ee.Flags&FlagCompact != 0 {
+			pl, err = DecodeCompactPayload(uint64(ee.PayloadOffset), raw, ee.Flags, readAtVM)
+		} else {
+			pl, _, err = DecodePayload(raw)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("objpcln: decode external payload for 0x%x: %w", ee.LinkedPC, err)
 		}

@@ -70,3 +70,12 @@ func (fl *funcLowerer) lowerBlockExit(gb goir.Block) {
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockUnreachable, nil, nil)
 	}
 }
+
+func (fl *funcLowerer) tryLowerPrunedReflectCall(v goir.Value) bool {
+	if v.NumArgs() == 2 && fl.pl.facts.IsPrunedReflectCall(fl.pl.pkg.PkgPath(), v.SymName()) {
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.voidT, 0, "llvm.trap")
+		fl.bindSingleOrTuple(v, fl.getVal(v.ArgID(1)))
+		return true
+	}
+	return false
+}

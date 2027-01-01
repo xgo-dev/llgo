@@ -194,11 +194,7 @@ func ehFormatEntryName(buf *[ehStrBufCap]byte, pe pclnRawEntry) int {
 	if pe.payload == nil {
 		return 0
 	}
-	if pe.flags&pclnFlagCompact != 0 {
-		return ehPCLNFormatV2FuncName(buf, uintptr(pe.payload))
-	}
-	ptr, n, _ := ehPCLNReadStrSpan(uintptr(pe.payload))
-	return ehBufAppendBytes(buf, 0, ptr, n)
+	return pclnFormatFuncName(buf, uintptr(pe.payload))
 }
 
 //go:nosplit
@@ -238,19 +234,87 @@ func ehBufEquals(buf *[ehStrBufCap]byte, n int, lit string) bool {
 	return true
 }
 
+const (
+	ehSkipFrameNames = "runtime.ehBacktrace\x00" +
+		"runtime.ehBacktraceCallback\x00" +
+		"runtime.ehLinkInFlight\x00" +
+		"runtime.ehInitPanicChainAndTrace\x00" +
+		"runtime.ehPrintUncaughtAndExit\x00" +
+		"runtime.ehPrintTrace\x00" +
+		"runtime.ehRaisePanicVal\x00" +
+		"runtime.ehRaiseFaultVal\x00" +
+		"runtime.panicDeferResume\x00" +
+		"runtime.ehDrivePanicDeferChild\x00" +
+		"runtime.goexitDeferResume\x00" +
+		"runtime.rtPanicFault\x00" +
+		"runtime.rtArm64FaultTrampoline\x00" +
+		"runtime.rtCapturePanicStack\x00" +
+		"__llgo_rt_capture_panic_stack\x00" +
+		"runtime.rtRuntimeErrorPanic\x00" +
+		"runtime.rtRangeFuncPanic\x00" +
+		"runtime.checkNil\x00" +
+		"runtime.checkBounds\x00" +
+		"runtime.checkSliceBounds\x00" +
+		"runtime.panicdivide\x00" +
+		"runtime.panicoverflow\x00" +
+		"runtime.panicshift\x00" +
+		"runtime.panicSliceConvert\x00" +
+		"runtime.panicunsafeslicelen\x00" +
+		"runtime.panicunsafeslicenilptr\x00" +
+		"runtime.panicunsafestringlen\x00" +
+		"runtime.panicunsafestringnilptr\x00" +
+		"runtime.panicAssert\x00" +
+		"runtime.rtPanicAssertIface\x00" +
+		"runtime.rtPanicTypeAssertion\x00" +
+		"runtime.rtPanicWrap\x00" +
+		"runtime.rtPanicSendClosed\x00" +
+		"runtime.rtPanicCloseNil\x00" +
+		"runtime.rtPanicCloseClosed\x00" +
+		"runtime.rtPanicMakeChanSize\x00"
+
+	ehStopFrameNames = "runtime.rtStepGRunInitial\x00" +
+		"runtime.rtStepGResume\x00" +
+		"runtime.rtStepG\x00" +
+		"runtime.rtRunCoroChain\x00" +
+		"runtime.rtCoroRunInitial\x00" +
+		"runtime.rtCoroRunResume\x00" +
+		"runtime.rtRunMain\x00" +
+		"runtime.rtWorkerLoop\x00" +
+		"runtime.rtWorkerEntry\x00" +
+		"runtime.rtCallResume\x00" +
+		"runtime.rtCallFuncVal0\x00" +
+		"runtime.rtCallRawFn0\x00" +
+		"runtime.rtCallRawFn1\x00"
+)
+
+//go:noinline
 //go:nosplit
 //go:nowritebarrierrec
-func ehBufHasSuffix(buf *[ehStrBufCap]byte, n int, suffix string) bool {
-	if n < len(suffix) {
+func ehBufInNulList(buf *[ehStrBufCap]byte, n int, list string) bool {
+	if n <= 0 {
 		return false
 	}
-	off := n - len(suffix)
-	for i := 0; i < len(suffix); i++ {
-		if buf[off+i] != suffix[i] {
-			return false
+	i := 0
+	for i < len(list) {
+		start := i
+		for i < len(list) && list[i] != 0 {
+			i++
 		}
+		if i-start == n {
+			match := true
+			for k := 0; k < n; k++ {
+				if buf[k] != list[start+k] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return true
+			}
+		}
+		i++
 	}
-	return true
+	return false
 }
 
 //go:nosplit
@@ -259,87 +323,13 @@ func ehIsSkipFrameName(buf *[ehStrBufCap]byte, n int, printed int) bool {
 	if printed == 0 && ehBufEquals(buf, n, "runtime.gopanic") {
 		return true
 	}
-	if ehBufEquals(buf, n, "runtime.ehBacktrace") ||
-		ehBufEquals(buf, n, "runtime.ehBacktraceCallback") ||
-		ehBufEquals(buf, n, "runtime.ehLinkInFlight") ||
-		ehBufEquals(buf, n, "runtime.ehInitPanicChainAndTrace") ||
-		ehBufEquals(buf, n, "runtime.ehPrintUncaughtAndExit") ||
-		ehBufEquals(buf, n, "runtime.ehPrintTrace") ||
-		ehBufEquals(buf, n, "runtime.ehRaisePanicVal") ||
-		ehBufEquals(buf, n, "runtime.ehRaiseFaultVal") ||
-		ehBufEquals(buf, n, "runtime.panicDeferResume") ||
-		ehBufEquals(buf, n, "runtime.ehDrivePanicDeferChild") ||
-		ehBufEquals(buf, n, "runtime.goexitDeferResume") ||
-		ehBufEquals(buf, n, "runtime.rtPanicFault") ||
-		ehBufEquals(buf, n, "runtime.rtArm64FaultTrampoline") ||
-		ehBufEquals(buf, n, "runtime.rtCapturePanicStack") ||
-		ehBufEquals(buf, n, "__llgo_rt_capture_panic_stack") ||
-		ehBufEquals(buf, n, "runtime.rtRuntimeErrorPanic") ||
-		ehBufEquals(buf, n, "runtime.rtRangeFuncPanic") ||
-		ehBufEquals(buf, n, "runtime.checkNil") ||
-		ehBufEquals(buf, n, "runtime.checkBounds") ||
-		ehBufEquals(buf, n, "runtime.checkSliceBounds") ||
-		ehBufEquals(buf, n, "runtime.panicdivide") ||
-		ehBufEquals(buf, n, "runtime.panicoverflow") ||
-		ehBufEquals(buf, n, "runtime.panicshift") ||
-		ehBufEquals(buf, n, "runtime.panicSliceConvert") ||
-		ehBufEquals(buf, n, "runtime.panicunsafeslicelen") ||
-		ehBufEquals(buf, n, "runtime.panicunsafeslicenilptr") ||
-		ehBufEquals(buf, n, "runtime.panicunsafestringlen") ||
-		ehBufEquals(buf, n, "runtime.panicunsafestringnilptr") ||
-		ehBufEquals(buf, n, "runtime.panicAssert") ||
-		ehBufEquals(buf, n, "runtime.rtPanicAssertIface") ||
-		ehBufEquals(buf, n, "runtime.rtPanicTypeAssertion") ||
-		ehBufEquals(buf, n, "runtime.rtPanicWrap") ||
-		ehBufEquals(buf, n, "runtime.rtPanicSendClosed") ||
-		ehBufEquals(buf, n, "runtime.rtPanicCloseNil") ||
-		ehBufEquals(buf, n, "runtime.rtPanicCloseClosed") ||
-		ehBufEquals(buf, n, "runtime.rtPanicMakeChanSize") {
-		return true
-	}
-	return false
+	return ehBufInNulList(buf, n, ehSkipFrameNames)
 }
 
 //go:nosplit
 //go:nowritebarrierrec
 func ehIsStopFrameName(buf *[ehStrBufCap]byte, n int) bool {
-	return ehBufEquals(buf, n, "runtime.rtStepGRunInitial") ||
-		ehBufEquals(buf, n, "runtime.rtStepGResume") ||
-		ehBufEquals(buf, n, "runtime.rtStepG") ||
-		ehBufEquals(buf, n, "runtime.rtRunCoroChain") ||
-		ehBufEquals(buf, n, "runtime.rtCoroRunInitial") ||
-		ehBufEquals(buf, n, "runtime.rtCoroRunResume") ||
-		ehBufEquals(buf, n, "runtime.rtRunMain") ||
-		ehBufEquals(buf, n, "runtime.rtWorkerLoop") ||
-		ehBufEquals(buf, n, "runtime.rtWorkerEntry") ||
-		ehBufEquals(buf, n, "runtime.rtCallResume") ||
-		ehBufEquals(buf, n, "runtime.rtCallFuncVal0") ||
-		ehBufEquals(buf, n, "runtime.rtCallRawFn0") ||
-		ehBufEquals(buf, n, "runtime.rtCallRawFn1")
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func ehFormatFrameName(buf *[ehStrBufCap]byte, ref *ehPCLNFrameRef) int {
-	if ref.isV2 {
-		if ref.isInl {
-			return ehPCLNFormatV2Slot(buf, ref.inlBase, ref.numInl, ref.inlNameIdx)
-		}
-		return ehPCLNFormatV2FuncName(buf, ref.payload)
-	}
-	return ehBufAppendBytes(buf, 0, ref.v1NamePtr, ref.v1NameLen)
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func ehFormatFrameFile(buf *[ehStrBufCap]byte, ref *ehPCLNFrameRef) int {
-	if ref.isV2 {
-		if ref.fileIdx == ^uint32(0) {
-			return 0
-		}
-		return ehPCLNFormatV2Slot(buf, ref.filesBase, ref.numFiles, ref.fileIdx)
-	}
-	return ehBufAppendBytes(buf, 0, ref.v1FilePtr, ref.v1FileLen)
+	return ehBufInNulList(buf, n, ehStopFrameNames)
 }
 
 //go:nosplit
@@ -451,7 +441,7 @@ func ehPrintTrace(tr *ehPanicTrace) {
 					continue
 				}
 			}
-			if pe.flags&pclnFlagCompact != 0 {
+			if pe.payload != nil {
 				ehPrintOneFrame(&nameBuf, nLen, &fileBuf, 0, 0, rawPC, pe.fnAddr)
 				printed++
 				if pe.flags&pclnFlagOutline != 0 {
@@ -468,7 +458,7 @@ func ehPrintTrace(tr *ehPanicTrace) {
 		emittedAny := false
 		for k := 0; k < nLog; k++ {
 			ref := &refs[k]
-			nLen := ehFormatFrameName(&nameBuf, ref)
+			nLen := pclnFormatFrameName(&nameBuf, ref)
 			if printed > 0 && ehIsStopFrameName(&nameBuf, nLen) {
 				stop = true
 				break
@@ -487,7 +477,7 @@ func ehPrintTrace(tr *ehPanicTrace) {
 					continue
 				}
 			}
-			fLen := ehFormatFrameFile(&fileBuf, ref)
+			fLen := pclnFormatFrameFile(&fileBuf, ref)
 			ehPrintOneFrame(&nameBuf, nLen, &fileBuf, fLen, ref.line, rawPC, ref.entry)
 			printed++
 			emittedAny = true

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -366,8 +367,19 @@ func TestPCLNNoOutlinePreservesInlinedColdCalls(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read __llgo_pcln_data (dbg=%v): %v", dbgInfo, err)
 		}
-		if !bytes.Contains(pclnData, []byte("example.com/noout.nilPanicker")) {
-			t.Fatalf("dbg=%v: __llgo_pcln_data missing inlined nilPanicker callee", dbgInfo)
+		var pclnStr []byte
+		if sec := mf.Section("__llgo_pcln_str"); sec != nil {
+			pclnStr, err = sec.Data()
+			if err != nil {
+				t.Fatalf("read __llgo_pcln_str (dbg=%v): %v", dbgInfo, err)
+			}
+		}
+		poolStrs, err := objpcln.DecodeCompactPoolStrings(pclnData, pclnStr)
+		if err != nil {
+			t.Fatalf("decode compact PCLN pool (dbg=%v): %v", dbgInfo, err)
+		}
+		if !slices.Contains(poolStrs, "example.com/noout.nilPanicker") {
+			t.Fatalf("dbg=%v: __llgo_pcln_data compact pool missing inlined nilPanicker callee; pool=%v", dbgInfo, poolStrs)
 		}
 		_ = mf.Close()
 	}
