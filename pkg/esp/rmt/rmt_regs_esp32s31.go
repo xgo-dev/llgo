@@ -140,31 +140,54 @@ const (
 	rmtRxIdleThres uint32 = 1000
 )
 
+// rmtReg is the register window the S31 RMT group bring-up drives: the
+// baremetal backend binds it to pkg/esp/internal/mmio, host tests bind a
+// word map.
+type rmtReg interface {
+	read(addr uintptr) uint32
+	write(addr uintptr, v uint32)
+	set(addr uintptr, mask uint32)
+	clear(addr uintptr, mask uint32)
+}
+
+// mmioRmtReg binds rmtReg to the volatile mmio accessors.
+type mmioRmtReg struct{}
+
+func (mmioRmtReg) read(addr uintptr) uint32        { return mmio.Read32(addr) }
+func (mmioRmtReg) write(addr uintptr, v uint32)    { mmio.Write32(addr, v) }
+func (mmioRmtReg) set(addr uintptr, mask uint32)   { mmio.Set32(addr, mask) }
+func (mmioRmtReg) clear(addr uintptr, mask uint32) { mmio.Clear32(addr, mask) }
+
 // bmChipInitGroup brings the S31 RMT group up: memory power domain forced
 // on, group clock XTAL / 4 = 10 MHz, direct APB memory access and the
 // register clock forced on.
 func bmChipInitGroup() {
+	bmChipInitGroupReg(mmioRmtReg{})
+}
+
+// bmChipInitGroupReg is the register-window body of bmChipInitGroup.
+func bmChipInitGroupReg(reg rmtReg) {
 	// Force the RMT memory power domain on (rmt_ll_mem_force_power_on).
 	mem := hpSysBase + hpRmtMemLpCtrl
-	mmio.Set32(mem, hpRmtMemForceCtl)
-	mmio.Clear32(mem, hpRmtMemLpEn)
+	reg.set(mem, hpRmtMemForceCtl)
+	reg.clear(mem, hpRmtMemLpEn)
 	// Group clock: bus clock on, reset pulse, XTAL source, div 4 (num 0 /
 	// den 1), functional clock on.
 	ctrl := hpClkrstBase + hpClkrstRmtCtrl
-	mmio.Set32(ctrl, hpRmtSysClkEn)
-	mmio.Set32(ctrl, hpRmtRstEn)
-	mmio.Clear32(ctrl, hpRmtRstEn)
-	v := mmio.Read32(ctrl)
+	reg.set(ctrl, hpRmtSysClkEn)
+	reg.set(ctrl, hpRmtRstEn)
+	reg.clear(ctrl, hpRmtRstEn)
+	v := reg.read(ctrl)
 	v &^= hpRmtClkSrcMsk | hpRmtDivNumMsk | hpRmtNumerMsk | hpRmtDenomMsk
 	v |= (uint32(3) << hpRmtDivNumSh) | // divider integral 4 -> field 3
 		(uint32(0) << hpRmtNumerSh) |
 		(uint32(1) << hpRmtDenomSh) |
 		hpRmtClkEn
-	mmio.Write32(ctrl, v)
+	reg.write(ctrl, v)
 	// SYS_CONF: direct APB memory access, memory clock forced on, memory
 	// not forced down, register clock on.
-	sc := mmio.Read32(rmtBase + rmtRegSysConf)
+	sc := reg.read(rmtBase + rmtRegSysConf)
 	sc |= rmtSysApbFifoMask | rmtSysMemClkForceOn | rmtSysMemForcePu | rmtSysClkEn
 	sc &^= rmtSysMemForcePd
-	mmio.Write32(rmtBase+rmtRegSysConf, sc)
+	reg.write(rmtBase+rmtRegSysConf, sc)
 }
