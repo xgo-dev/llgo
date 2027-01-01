@@ -233,7 +233,7 @@ func chanIncQCount(ch *rtChan, q uint32) {
 }
 
 //go:nosplit
-func chansendTryLocked(ch *rtChan, val unsafe.Pointer) (sent, closed bool, wakeG *g) {
+func chansendTryLocked(ch *rtChan, val unsafe.Pointer) (sent, closed bool, wakeSG *sudog) {
 	if ch.closed {
 		return false, true, nil
 	}
@@ -242,7 +242,7 @@ func chansendTryLocked(ch *rtChan, val unsafe.Pointer) (sent, closed bool, wakeG
 			if sg.elem != nil && val != nil && ch.elemSize > 0 {
 				chanCopyElem(sg.elem, val, ch.elemSize, ch.elemHasPtr)
 			}
-			return true, false, completeSudog(sg, true, false)
+			return true, false, sg
 		}
 	}
 	if int(ch.qcount) < ch.cap {
@@ -259,14 +259,14 @@ func chansendTryLocked(ch *rtChan, val unsafe.Pointer) (sent, closed bool, wakeG
 }
 
 //go:nosplit
-func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool, wakeG *g) {
+func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool, wakeSG *sudog) {
 	if ch.cap == 0 {
 		for sg := ch.sendq.dequeue(); sg != nil; sg = ch.sendq.dequeue() {
 			if claimSudog(sg) {
 				if val != nil && sg.elem != nil && ch.elemSize > 0 {
 					chanCopyElem(val, sg.elem, ch.elemSize, ch.elemHasPtr)
 				}
-				return true, true, completeSudog(sg, true, false)
+				return true, true, sg
 			}
 		}
 	}
@@ -291,12 +291,12 @@ func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool,
 					ch.sendIdx = 0
 				}
 				q++
-				wakeG = completeSudog(sg, true, false)
+				wakeSG = sg
 				break
 			}
 		}
 		chanIncQCount(ch, q)
-		return true, true, wakeG
+		return true, true, wakeSG
 	}
 	if ch.closed {
 		if val != nil && ch.elemSize > 0 {
@@ -308,12 +308,12 @@ func chanrecvTryLocked(ch *rtChan, val unsafe.Pointer) (selected, received bool,
 }
 
 //go:nosplit
-func chansendFinish(closed bool, wakeG *g) bool {
+func chansendFinish(closed bool, wakeSG *sudog) bool {
 	if closed {
 		rtPanicSendClosed()
 		return false
 	}
-	rtSynctestWakeAndReady(wakeG)
+	chanWakeSudog(wakeSG)
 	return true
 }
 
@@ -333,6 +333,7 @@ func chanParkNil(reason uint8) {
 //go:nosplit
 func chanMainWaitSend(sg *sudog) bool {
 	rtMainWaitFlag(&sg.completed)
+	rtWaitDirectWakeBit(&sg.completed, sudogWakeDoneBit)
 	wasClosed := (rtAtomicLoadRelaxed32(&sg.completed) & sudogClosedBit) != 0
 	releaseSudog(sg)
 	return chansendFinish(wasClosed, nil)
@@ -341,6 +342,7 @@ func chanMainWaitSend(sg *sudog) bool {
 //go:nosplit
 func chanMainWaitRecv(sg *sudog, dst unsafe.Pointer, elemSize uintptr, zeroOnClose bool) bool {
 	rtMainWaitFlag(&sg.completed)
+	rtWaitDirectWakeBit(&sg.completed, sudogWakeDoneBit)
 	ok := (rtAtomicLoadRelaxed32(&sg.completed) & sudogSuccessBit) != 0
 	if zeroOnClose && !ok && dst != nil && elemSize > 0 {
 		chanZeroElem(dst, elemSize, sg.ch != nil && sg.ch.elemHasPtr)
@@ -354,7 +356,11 @@ func chanMainWaitRecv(sg *sudog, dst unsafe.Pointer, elemSize uintptr, zeroOnClo
 func chansendParkSlow(ch *rtChan, val unsafe.Pointer) bool {
 	gp, canSusp := rtChanCurG()
 	sg := acquireSudog()
-	sg.g, sg.ch, sg.elem, sg.meta = gp, ch, val, sudogMetaSendBit
+	meta := sudogMetaSendBit
+	if !canSusp {
+		meta |= sudogMetaDirectBit
+	}
+	sg.g, sg.ch, sg.elem, sg.meta = gp, ch, val, meta
 	var frameRaw unsafe.Pointer
 	if canSusp {
 		hdrSz := unsafe.Sizeof(leafChanSendFrame{})
@@ -368,13 +374,13 @@ func chansendParkSlow(ch *rtChan, val unsafe.Pointer) bool {
 		(*leafChanSendFrame)(frameRaw).sg = sg
 	}
 	ch.lock.lock()
-	if sent, closed, wakeG := chansendTryLocked(ch, val); sent || closed {
+	if sent, closed, wakeSG := chansendTryLocked(ch, val); sent || closed {
 		ch.lock.unlock()
 		if frameRaw != nil {
 			coroPoolFree(frameRaw)
 		}
 		releaseSudog(sg)
-		return chansendFinish(closed, wakeG)
+		return chansendFinish(closed, wakeSG)
 	}
 	ch.sendq.enqueue(sg)
 	if canSusp {
@@ -433,9 +439,9 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 		ch.lock.unlockWithM(mp)
 		return true
 	}
-	if sent, closed, wakeG := chansendTryLocked(ch, val); sent || closed {
+	if sent, closed, wakeSG := chansendTryLocked(ch, val); sent || closed {
 		ch.lock.unlockWithM(mp)
-		return chansendFinish(closed, wakeG)
+		return chansendFinish(closed, wakeSG)
 	}
 	if !block {
 		ch.lock.unlockWithM(mp)
@@ -459,6 +465,7 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 			return false
 		}
 		sg := initInlineSudog(gp, ch, val, true)
+		sg.meta |= sudogMetaDirectBit
 		ch.sendq.enqueue(sg)
 		ch.lock.unlockWithM(mp)
 		rtSynctestChanBlock(chRaw, gp, &sg.completed)
@@ -469,8 +476,8 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 }
 
 //go:nosplit
-func chanrecvFinish(ok bool, wakeG *g) bool {
-	rtSynctestWakeAndReady(wakeG)
+func chanrecvFinish(ok bool, wakeSG *sudog) bool {
+	chanWakeSudog(wakeSG)
 	return ok
 }
 
@@ -481,6 +488,9 @@ func chanrecvParkSlow(ch *rtChan, dst unsafe.Pointer, hasOk, isGo bool) (selecte
 	gp, canSusp := rtChanCurG()
 	sg := acquireSudog()
 	sg.g, sg.ch, sg.elem = gp, ch, dst
+	if !canSusp {
+		sg.meta = sudogMetaDirectBit
+	}
 	var frameRaw unsafe.Pointer
 	if canSusp {
 		if isGo {
@@ -498,13 +508,13 @@ func chanrecvParkSlow(ch *rtChan, dst unsafe.Pointer, hasOk, isGo bool) (selecte
 		}
 	}
 	ch.lock.lock()
-	if sel, ok, wakeG := chanrecvTryLocked(ch, dst); sel {
+	if sel, ok, wakeSG := chanrecvTryLocked(ch, dst); sel {
 		ch.lock.unlock()
 		if frameRaw != nil {
 			coroPoolFree(frameRaw)
 		}
 		releaseSudog(sg)
-		return true, chanrecvFinish(ok, wakeG)
+		return true, chanrecvFinish(ok, wakeSG)
 	}
 	ch.recvq.enqueue(sg)
 	if canSusp {
@@ -541,9 +551,9 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 	}
 	mp := gTLS.m
 	ch.lock.lockWithM(mp)
-	if sel, ok, wakeG := chanrecvTryLocked(ch, val); sel {
+	if sel, ok, wakeSG := chanrecvTryLocked(ch, val); sel {
 		ch.lock.unlockWithM(mp)
-		return true, chanrecvFinish(ok, wakeG)
+		return true, chanrecvFinish(ok, wakeSG)
 	}
 	if !block {
 		ch.lock.unlockWithM(mp)
@@ -560,6 +570,7 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 			return false, false
 		}
 		sg := initInlineSudog(gp, ch, val, false)
+		sg.meta |= sudogMetaDirectBit
 		ch.recvq.enqueue(sg)
 		ch.lock.unlockWithM(mp)
 		rtSynctestChanBlock(chRaw, gp, &sg.completed)
@@ -602,9 +613,9 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 		ch.lock.unlockWithM(mp)
 		return true
 	}
-	if sel, ok, wakeG := chanrecvTryLocked(ch, dst); sel {
+	if sel, ok, wakeSG := chanrecvTryLocked(ch, dst); sel {
 		ch.lock.unlockWithM(mp)
-		return chanrecvFinish(ok, wakeG)
+		return chanrecvFinish(ok, wakeSG)
 	}
 	gp, canSusp := rtChanCurG()
 	if gp != nil && !gp.hasFlag(gFlagInlineSudog|gFlagInlineSema) && (!canSusp || (!gp.hasFlag(gFlagInlineLeaf) && ch.elemSize <= inlineLeafBufSize)) {
@@ -626,6 +637,7 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 			return false
 		}
 		sg := initInlineSudog(gp, ch, dst, false)
+		sg.meta |= sudogMetaDirectBit
 		ch.recvq.enqueue(sg)
 		ch.lock.unlockWithM(mp)
 		rtSynctestChanBlock(chRaw, gp, &sg.completed)
@@ -634,19 +646,6 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 	ch.lock.unlockWithM(mp)
 	_, ok := chanrecvParkSlow(ch, dst, hasOk, true)
 	return ok
-}
-
-//go:nosplit
-func chanAppendWake(batch *[64]*g, n *int, extra **g, gp *g) {
-	if gp == nil {
-		return
-	}
-	if *n < len(batch) {
-		batch[*n] = gp
-		*n++
-	} else {
-		gp.schedNext, *extra = *extra, gp
-	}
 }
 
 //go:nosplit
@@ -666,40 +665,43 @@ func closechan(chRaw unsafe.Pointer) {
 	}
 	ch.closed = true
 	rtAtomicStore32(&ch.closedFlag, 1)
-	var wakeBatch [64]*g
-	nWake := 0
-	var extraWake *g
+	var wakeHead, wakeTail *sudog
 	for sg := ch.recvq.dequeue(); sg != nil; sg = ch.recvq.dequeue() {
 		if claimSudog(sg) {
 			if sg.elem != nil && ch.elemSize > 0 {
 				chanZeroElem(sg.elem, ch.elemSize, ch.elemHasPtr)
 			}
-			chanAppendWake(&wakeBatch, &nWake, &extraWake, completeSudog(sg, false, false))
+			chanAppendWakeSudog(&wakeHead, &wakeTail, sg)
 		}
 	}
 	for sg := ch.sendq.dequeue(); sg != nil; sg = ch.sendq.dequeue() {
 		if claimSudog(sg) {
-			chanAppendWake(&wakeBatch, &nWake, &extraWake, completeSudog(sg, false, true))
+			chanAppendWakeSudog(&wakeHead, &wakeTail, sg)
 		}
 	}
 	ch.lock.unlockWithM(mp)
+	if wakeHead == nil {
+		return
+	}
+	if wakeHead.next == nil {
+		if wakeHead.isDirect() {
+			chanWakeClosedDirectSudog(wakeHead)
+			return
+		}
+		rtSynctestWakeAndReady(completeSudog(wakeHead, false, wakeHead.isSend()))
+		return
+	}
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
-		for i := 0; i < nWake; i++ {
-			rtSynctestWakeAndReady(wakeBatch[i])
+		for wakeHead != nil {
+			sg := wakeHead
+			wakeHead = sg.next
+			sg.next = nil
+			if sg.isDirect() {
+				chanWakeClosedDirectSudog(sg)
+			} else {
+				rtSynctestWakeAndReady(completeSudog(sg, false, sg.isSend()))
+			}
 		}
-		for extraWake != nil {
-			gp := extraWake
-			extraWake = gp.schedNext
-			gp.schedNext = nil
-			rtSynctestWakeAndReady(gp)
-		}
-		return
-	}
-	if nWake == 1 && extraWake == nil {
-		goready(wakeBatch[0])
-		return
-	}
-	if nWake == 0 && extraWake == nil {
 		return
 	}
 	if rtMultiM != 0 {
@@ -708,16 +710,15 @@ func closechan(chRaw unsafe.Pointer) {
 		}
 	}
 	woken := 0
-	for i := 0; i < nWake; i++ {
-		if goreadyNoWake(wakeBatch[i], extraWake == nil && i == nWake-1) {
-			woken++
+	for wakeHead != nil {
+		sg := wakeHead
+		wakeHead = sg.next
+		sg.next = nil
+		if sg.isDirect() {
+			chanWakeClosedDirectSudog(sg)
+			continue
 		}
-	}
-	for extraWake != nil {
-		gp := extraWake
-		extraWake = gp.schedNext
-		gp.schedNext = nil
-		if goreadyNoWake(gp, extraWake == nil) {
+		if goreadyNoWake(completeSudog(sg, false, sg.isSend()), wakeHead == nil) {
 			woken++
 		}
 	}

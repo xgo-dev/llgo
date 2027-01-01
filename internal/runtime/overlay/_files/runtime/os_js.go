@@ -230,6 +230,26 @@ func rtJSRunMain(mainFn unsafe.Pointer) {
 	rtJSPump()
 }
 
+// gcCollectJSEventGStackObjsImpl pre-registers demand-tagged stack objects on
+// jsEventG.gcFrame during Step 0 (gcCollectAllStackObjs) before shading begins.
+//
+//go:nosplit
+func gcCollectJSEventGStackObjsImpl() {
+	if jsEventG.status != gIdle && jsEventG.status != gDead && jsEventG.gcFrame != nil {
+		gcCollectShadowStackObjs(jsEventG.gcFrame)
+	}
+}
+
+// gcScanJSEventGRootsImpl explicitly scans jsEventG during GC mark on js/wasm
+// so the unmanaged runtime.g struct stays excluded from runtime.$gcRoots.
+//
+//go:nosplit
+func gcScanJSEventGRootsImpl() {
+	if jsEventG.status != gIdle && jsEventG.status != gDead {
+		gcScanOneG(&jsEventG)
+	}
+}
+
 // rtJSResume handles wasm_exec.js resume() calls triggered by JS callbacks,
 // scheduled timeouts, or Node.js exit deadlock notifications.
 func rtJSResume() {
@@ -237,6 +257,8 @@ func rtJSResume() {
 		return
 	}
 	rtInitMainThread()
+	rtSetOptionalHook(&gcHookCollectOSStackObjs, rtFuncVal0Ptr(gcCollectJSEventGStackObjsImpl))
+	rtSetOptionalHook(&gcHookScanOSRoots, rtFuncVal0Ptr(gcScanJSEventGRootsImpl))
 	if jsTimeoutID != 0 {
 		id := jsTimeoutID
 		jsTimeoutID = 0
@@ -270,6 +292,7 @@ func rtJSResume() {
 }
 
 //go:nosplit
+//go:norace
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
 		return 0
@@ -299,6 +322,7 @@ func osNanotime() int64 {
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func osSignalNanotime() int64 {
 	return osNanotime()
 }

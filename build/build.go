@@ -74,6 +74,7 @@ type TestOptions struct {
 	BenchMem          bool                                // -benchmem: forward -test.benchmem
 	Count             int                                 // -count: forward -test.count=<n> when HasCount or Count > 0
 	HasCount          bool                                // True when -count was explicitly set (including -count=0)
+	CPU               string                              // -cpu: forward -test.cpu=<list> (comma-separated GOMAXPROCS values)
 	Short             bool                                // -short: forward -test.short
 	Timeout           string                              // -timeout: forward -test.timeout=<d>
 	Parallel          int                                 // -parallel: forward -test.parallel=<n> when > 0

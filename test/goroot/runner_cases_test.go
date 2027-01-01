@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -260,17 +261,36 @@ func runSingleFileCase(t *testing.T, repoRoot, goroot, goCmd, llgoBin string, tc
 	}
 
 	targetEnv := gorootTargetEnv(env)
-	goBuildStdout, goBuildStderr, goBuildExit, goBuildDur, err := runProgram(ws.workDir, goCmd, baselineCgoEnv(targetEnv), buildTimeout, gorootBuildArgs(false, opts.BuildFlags, goBin, buildTarget)...)
+	var (
+		goBuildStdout, goBuildStderr     []byte
+		goBuildExit                      int
+		goBuildDur                       time.Duration
+		goBuildErr                       error
+		llgoBuildStdout, llgoBuildStderr []byte
+		llgoBuildExit                    int
+		llgoBuildDur                     time.Duration
+		llgoBuildErr                     error
+		buildWG                          sync.WaitGroup
+	)
+	buildWG.Add(2)
+	go func() {
+		defer buildWG.Done()
+		goBuildStdout, goBuildStderr, goBuildExit, goBuildDur, goBuildErr = runProgram(ws.workDir, goCmd, baselineCgoEnv(targetEnv), buildTimeout, gorootBuildArgs(false, opts.BuildFlags, goBin, buildTarget)...)
+	}()
+	go func() {
+		defer buildWG.Done()
+		llgoBuildStdout, llgoBuildStderr, llgoBuildExit, llgoBuildDur, llgoBuildErr = runProgram(ws.workDir, llgoBin, targetEnv, buildTimeout, gorootBuildArgs(true, opts.BuildFlags, llgoOut, buildTarget)...)
+	}()
+	buildWG.Wait()
 	metrics.goBuild += goBuildDur
-	if cmdErr := requireSuccessfulExit(err, goBuildExit); cmdErr != nil {
+	metrics.llgoBuild += llgoBuildDur
+	if cmdErr := requireSuccessfulExit(goBuildErr, goBuildExit); cmdErr != nil {
 		return commandFailure("baseline go build", goBuildDur, cmdErr, goBuildStdout, goBuildStderr, goBuildExit)
 	}
 	if err := ensureBuiltBinary(goBin, "baseline go build"); err != nil {
 		return err
 	}
-	llgoBuildStdout, llgoBuildStderr, llgoBuildExit, llgoBuildDur, err := runProgram(ws.workDir, llgoBin, targetEnv, buildTimeout, gorootBuildArgs(true, opts.BuildFlags, llgoOut, buildTarget)...)
-	metrics.llgoBuild += llgoBuildDur
-	if cmdErr := requireSuccessfulExit(err, llgoBuildExit); cmdErr != nil {
+	if cmdErr := requireSuccessfulExit(llgoBuildErr, llgoBuildExit); cmdErr != nil {
 		return commandFailure("llgo build", llgoBuildDur, cmdErr, llgoBuildStdout, llgoBuildStderr, llgoBuildExit)
 	}
 	if err := ensureBuiltBinary(llgoOut, "llgo build"); err != nil {
@@ -459,19 +479,37 @@ func runBuildAndCompare(t *testing.T, casePath, workDir, rootDir string, env []s
 	llgoOut := gorootArtifactPath(rootDir, "llgo", true)
 	metrics := caseMetrics{}
 	targetEnv := gorootTargetEnv(env)
-
-	goBuildStdout, goBuildStderr, goBuildExit, goBuildDur, err := runProgram(workDir, goCmd, baselineCgoEnv(targetEnv), buildTimeout, gorootBuildArgs(false, goBuildFlags, goBin, ".")...)
+	llgoBuildFlags = gorootWasmCaseBuildFlags(casePath, llgoBuildFlags)
+	var (
+		goBuildStdout, goBuildStderr     []byte
+		goBuildExit                      int
+		goBuildDur                       time.Duration
+		goBuildErr                       error
+		llgoBuildStdout, llgoBuildStderr []byte
+		llgoBuildExit                    int
+		llgoBuildDur                     time.Duration
+		llgoBuildErr                     error
+		buildWG                          sync.WaitGroup
+	)
+	buildWG.Add(2)
+	go func() {
+		defer buildWG.Done()
+		goBuildStdout, goBuildStderr, goBuildExit, goBuildDur, goBuildErr = runProgram(workDir, goCmd, baselineCgoEnv(targetEnv), buildTimeout, gorootBuildArgs(false, goBuildFlags, goBin, ".")...)
+	}()
+	go func() {
+		defer buildWG.Done()
+		llgoBuildStdout, llgoBuildStderr, llgoBuildExit, llgoBuildDur, llgoBuildErr = runProgram(workDir, llgoBin, targetEnv, buildTimeout, gorootBuildArgs(true, llgoBuildFlags, llgoOut, ".")...)
+	}()
+	buildWG.Wait()
 	metrics.goBuild += goBuildDur
-	if cmdErr := requireSuccessfulExit(err, goBuildExit); cmdErr != nil {
+	metrics.llgoBuild += llgoBuildDur
+	if cmdErr := requireSuccessfulExit(goBuildErr, goBuildExit); cmdErr != nil {
 		return commandFailure("baseline go build", goBuildDur, cmdErr, goBuildStdout, goBuildStderr, goBuildExit)
 	}
 	if err := ensureBuiltBinary(goBin, "baseline go build"); err != nil {
 		return err
 	}
-	llgoBuildFlags = gorootWasmCaseBuildFlags(casePath, llgoBuildFlags)
-	llgoBuildStdout, llgoBuildStderr, llgoBuildExit, llgoBuildDur, err := runProgram(workDir, llgoBin, targetEnv, buildTimeout, gorootBuildArgs(true, llgoBuildFlags, llgoOut, ".")...)
-	metrics.llgoBuild += llgoBuildDur
-	if cmdErr := requireSuccessfulExit(err, llgoBuildExit); cmdErr != nil {
+	if cmdErr := requireSuccessfulExit(llgoBuildErr, llgoBuildExit); cmdErr != nil {
 		return commandFailure("llgo build", llgoBuildDur, cmdErr, llgoBuildStdout, llgoBuildStderr, llgoBuildExit)
 	}
 	if err := ensureBuiltBinary(llgoOut, "llgo build"); err != nil {

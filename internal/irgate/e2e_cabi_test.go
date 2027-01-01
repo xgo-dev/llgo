@@ -48,8 +48,8 @@ func main() { println("OV_OK", cFromDisk(10), cOnlyOverlay(5)) }
 // warm rebuild cache hit.
 func TestE2E_CGoDirectABIAndWarmCache(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cgodemo\n\ngo 1.24\n")

@@ -127,7 +127,7 @@ func rtInitMainThread() {
 		if rtMultiM == 0 {
 			rtAtomicStoreSeq32(&rtSingleMainM, 1)
 		}
-		if osSupportsThreads() && osAsymBarrier(true) {
+		if !rtSanitizerEnabled && osSupportsThreads() && osAsymBarrier(true) {
 			rtAtomicStoreRelaxed32(&rtAsymCBarrier, 1)
 		}
 	}
@@ -261,9 +261,10 @@ func rtExitIdleM(mp *mState) {
 			gcSTWCheck()
 			return
 		}
+		rePark := false
 		if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 			switch st {
-			case mCStateIdle, mCStateDetachedSTW:
+			case mCStateIdle, mCStateDetachedSTW, mCStateSTWParked:
 				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(st), uint32(mCStateGo)) {
 					if rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
 						if (rtAtomicLoadSeq32(&mp.cSlow) & mCSlowNeedAcquire) != 0 {
@@ -271,10 +272,10 @@ func rtExitIdleM(mp *mState) {
 						}
 						return
 					}
-					gcSTWPark()
-					return
+					rePark = true
+				} else {
+					continue
 				}
-				continue
 			case mCStateDetachedSysmon, mCStateDetachedBoth:
 				for rtAtomicLoadSeq32(&mp.retakePending) != 0 {
 					rtProcPause()
@@ -289,13 +290,23 @@ func rtExitIdleM(mp *mState) {
 						}
 						return
 					}
-					gcSTWPark()
-					return
+					rePark = true
+				} else {
+					continue
 				}
-				continue
 			}
 		}
 		seq := rtAtomicLoadSeq32(&gcSTWSeq)
+		if rePark {
+			// STW may already have observed mCStateDetachedSTW/mCStateSTWParked and
+			// be scanning mp; re-park without mutating mp.activePanic or stwFP.
+			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateSTWParked))
+			for rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+				gcSTWWait(seq)
+				seq = rtAtomicLoadSeq32(&gcSTWSeq)
+			}
+			continue
+		}
 		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 			gcSTWWait(seq)
 		} else {
@@ -308,6 +319,7 @@ func rtExitIdleM(mp *mState) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtWorkerEntry(arg unsafe.Pointer) unsafe.Pointer {
 	mp := (*mState)(arg)
 	gTLS.m, gTLS.curG, gTLS.gcFrame, gTLS.suspFrame, gTLS.closureCtx, gTLS.p = mp, nil, nil, nil, nil, nil
@@ -324,6 +336,9 @@ func rtWorkerEntry(arg unsafe.Pointer) unsafe.Pointer {
 	rtExitIdleM(mp)
 	rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)), unsafe.Pointer(&gTLS))
 	rtAtomicStoreSeq32(&mp.tlsGate, 1)
+	if rtDSimOn {
+		dsimOnWorkerStarted(mp)
+	}
 	if pp := rtAcquireIdlePForWorker(nil); pp != nil {
 		rtAttachP(mp, pp)
 	}
@@ -332,6 +347,9 @@ func rtWorkerEntry(arg unsafe.Pointer) unsafe.Pointer {
 	rtExitWorkerMPrepare(mp)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	rtExitWorkerMFinish(mp)
+	if rtDSimOn {
+		dsimOnWorkerExit(mp)
+	}
 	osThreadExit()
 	return nil
 }
@@ -384,6 +402,9 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			return true
 		}
 		gcSTWCheck()
+		if rtDSimOn {
+			dsimWorkerTurn(mp, dsimPtLoopTop)
+		}
 
 		curP := (*pState)(mp.p)
 		if curP != nil && curP.id >= rtNumProcs() {

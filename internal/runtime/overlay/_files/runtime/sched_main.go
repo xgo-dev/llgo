@@ -18,6 +18,7 @@ var (
 )
 
 //go:nosplit
+//go:norace
 func rtResolveCurrentG(t *tlsState, mp *mState) *g {
 	gp := (*g)(t.curG)
 	if gp == nil && mp != nil && mp.isMain && rtAtomicLoadRelaxed32(&rtSched.mainG.execKind) != gExecStackless {
@@ -462,7 +463,7 @@ func rtFinishMainG(gp *g) {
 	}
 	isGoexit := gp.hasFlag(gFlagGoexitPending | gFlagGoexitForceKill)
 	gp.status = gDead
-	gp.parkState = gParkNone
+	rtAtomicStoreRelaxed32(&gp.parkState, gParkNone)
 	rtResetGInlineFields(gp)
 	gp.clearFlag(gFlagGoexitPending | gFlagGoexitForceKill)
 	if isGoexit {
@@ -586,6 +587,9 @@ func rtRunMain(mainFn unsafe.Pointer) {
 		rtSchedStatIncFutexWake()
 	}
 	osFutexWake(&rtMainExited, 0x7fffffff)
+	if rtDSimOn {
+		dsimBeforeExit(0)
+	}
 	rtEnsurePForGo(mp)
 }
 

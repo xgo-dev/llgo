@@ -279,6 +279,7 @@ func TestAnalyzeTraceMetricsAndFileFormats(t *testing.T) {
 }
 
 func TestDriverTestUnifiedChromeTraceFlowsAndLanes(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX native testrun trace check requires unix")
 	}
@@ -289,7 +290,7 @@ func TestDriverTestUnifiedChromeTraceFlowsAndLanes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("target.Resolve: %v", err)
 	}
-	be, err := llvm.New(llvm.Config{})
+	be, err := llvm.New(llvm.Config{CacheDir: sharedPkgCache(t)})
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
 	}
@@ -463,7 +464,8 @@ func TestSharedFlightCancellationIsolation(t *testing.T) {
 	release := make(chan struct{})
 	var runs atomic.Int32
 
-	ctxA, cancelA := context.WithCancel(context.Background())
+	type buildKey struct{}
+	ctxA, cancelA := context.WithCancel(context.WithValue(context.Background(), buildKey{}, "leader"))
 	errACh := make(chan error, 1)
 	go func() {
 		_, _, err := f.Do(ctxA, "shared-key", func(runCtx context.Context) (int, error) {
@@ -471,6 +473,9 @@ func TestSharedFlightCancellationIsolation(t *testing.T) {
 			close(started)
 			select {
 			case <-release:
+				if got := runCtx.Value(buildKey{}); got != "leader" {
+					t.Errorf("shared work lost initiating build context, got %v", got)
+				}
 				return 42, nil
 			case <-runCtx.Done():
 				return 0, runCtx.Err()

@@ -55,26 +55,28 @@ func emitCCallAsymSetup(fn *lir.Func, tl *typeLowerer, entryBlk ssa.BlockID, mPt
 }
 
 // emitCCallEnter emits the m.cState = InC transition before a blocking C call,
-// returning the block where the C call should be placed. When asymTarget is
-// true, the hot path executes a monotonic store bracketed by single-thread
-// compiler fences (zero hardware barrier/atomic) with a cold SeqCst fallback.
+// returning the call block, the safepoint anchor(s) placed strictly before the
+// m.cState = InC store, and any intermediate blocks ending in mCStateInC. When
+// asymTarget is true, the hot path executes a monotonic store bracketed by
+// single-thread compiler fences (zero hardware barrier/atomic) with a cold
+// SeqCst fallback.
 func emitCCallEnter(
 	fn *lir.Func,
 	tl *typeLowerer,
 	blk ssa.BlockID,
 	cStatePtr, cInCVal, asymOn ssa.ValueID,
 	needEnter, asymTarget bool,
-) ssa.BlockID {
+) (bCall ssa.BlockID, enterSPs []ssa.ValueID, enterInCBlks []ssa.BlockID) {
 	if !needEnter {
-		return blk
+		return blk, nil, nil
 	}
 	if !asymTarget {
-		_ = fn.AddValue(blk, lir.OpAtomicStore, tl.voidT, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal)
-		return blk
+		st := fn.AddValue(blk, lir.OpAtomicStore, tl.voidT, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal)
+		return blk, []ssa.ValueID{st}, nil
 	}
 	bAsym := fn.AddBlock()
 	bSeq := fn.AddBlock()
-	bCall := fn.AddBlock()
+	bCall = fn.AddBlock()
 	fn.SetBlock(blk, lir.BlockIf, []ssa.ValueID{asymOn}, []ssa.BlockID{bAsym, bSeq})
 
 	fPre := fn.AddValue(bAsym, lir.OpFence, tl.voidT, lir.AtomicSeqCst, "")
@@ -84,25 +86,25 @@ func emitCCallEnter(
 	fn.Value(fPost).AddFlags(lir.FlagSingleThread)
 	fn.SetBlock(bAsym, lir.BlockPlain, nil, []ssa.BlockID{bCall})
 
-	_ = fn.AddValue(bSeq, lir.OpAtomicStore, tl.voidT, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal)
+	stSeq := fn.AddValue(bSeq, lir.OpAtomicStore, tl.voidT, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal)
 	fn.SetBlock(bSeq, lir.BlockPlain, nil, []ssa.BlockID{bCall})
-	return bCall
+	return bCall, []ssa.ValueID{fPre, stSeq}, []ssa.BlockID{bAsym, bSeq}
 }
 
 // emitCCallExit emits the m.cState = Go normal-return transition into bJoin
-// and returns the number of predecessor edges added to bJoin. When asymTarget
-// is true, the hot path executes a monotonic store + single-thread compiler
-// fence + monotonic load of m.cSlow (zero CAS/lock) with cold fallback.
+// and returns the number of predecessor edges added to bJoin, the exit blocks
+// that must keep the shadow frame active until m.cState returns to Go, and any
+// runtime.exitsyscall call IDs emitted on slow paths.
 func emitCCallExit(
 	fn *lir.Func,
 	tl *typeLowerer,
 	bNorm, bJoin ssa.BlockID,
 	cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn ssa.ValueID,
 	needExit, asymTarget bool,
-) int {
+) (nPreds int, exitBlks []ssa.BlockID, exitCalls []ssa.ValueID) {
 	if !needExit {
 		fn.SetBlock(bNorm, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
-		return 1
+		return 1, nil, nil
 	}
 	if !asymTarget {
 		bExitSlow := fn.AddBlock()
@@ -113,7 +115,7 @@ func emitCCallExit(
 		exitCall := fn.AddValue(bExitSlow, lir.OpCall, tl.voidT, 0, "runtime.exitsyscall")
 		fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
 		fn.SetBlock(bExitSlow, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
-		return 2
+		return 2, []ssa.BlockID{bExitSlow}, []ssa.ValueID{exitCall}
 	}
 	bExitAsym := fn.AddBlock()
 	bExitSeq := fn.AddBlock()
@@ -137,7 +139,41 @@ func emitCCallExit(
 	exitCall := fn.AddValue(bExitSlow, lir.OpCall, tl.voidT, 0, "runtime.exitsyscall")
 	fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
 	fn.SetBlock(bExitSlow, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
-	return 3
+	return 3, []ssa.BlockID{bExitAsym, bExitSeq, bExitSlow}, []ssa.ValueID{exitCall}
+}
+
+func (fl *funcLowerer) markNoSafepoint(ids ...ssa.ValueID) {
+	if len(ids) == 0 {
+		return
+	}
+	if fl.meta.noSafepointCalls == nil {
+		fl.meta.noSafepointCalls = make(map[ssa.ValueID]bool, len(ids))
+	}
+	for _, id := range ids {
+		fl.meta.noSafepointCalls[id] = true
+	}
+}
+
+func (fl *funcLowerer) markSafepointHoldBlocks(sp ssa.ValueID, blks []ssa.BlockID) {
+	if len(blks) == 0 {
+		return
+	}
+	if fl.meta.safepointHoldBlocks == nil {
+		fl.meta.safepointHoldBlocks = make(map[ssa.ValueID][]ssa.BlockID)
+	}
+	fl.meta.safepointHoldBlocks[sp] = append(fl.meta.safepointHoldBlocks[sp], blks...)
+}
+
+func (fl *funcLowerer) markNoEdgeSync(blks ...ssa.BlockID) {
+	if len(blks) == 0 {
+		return
+	}
+	if fl.meta.noEdgeSyncBlocks == nil {
+		fl.meta.noEdgeSyncBlocks = make(map[ssa.BlockID]bool, len(blks))
+	}
+	for _, b := range blks {
+		fl.meta.noEdgeSyncBlocks[b] = true
+	}
 }
 
 func isRuntimeOrSyscallCCallPkg(pkgPath string) bool {
@@ -406,7 +442,8 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	// entered cInC (exitsyscall on asymmetric targets or CAS 1->0 + cold
 	// exitsyscall otherwise, clear tls.suspFrame, and balanced exRootSlot
 	// handoff when NeedsShadowRoots is active).
-	emitFastUnwind := func(bUnw ssa.BlockID) {
+	emitFastUnwind := func(bUnw ssa.BlockID) (unwBlks []ssa.BlockID, unwNoSPCalls []ssa.ValueID) {
+		unwBlks = append(unwBlks, bUnw)
 		ex := fl.lirFn.AddValue(bUnw, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
 		if fl.pl.opts.GCCaps.NeedsShadowRoots {
 			exData := fl.lirFn.AddValue(bUnw, lir.OpCall, fl.tl.ptrT, 0, "runtime.ehPayloadData", ex)
@@ -415,6 +452,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 			_ = fl.lirFn.AddValue(bUnw, lir.OpStore, fl.tl.voidT, fl.tl.wordSize, "", exSlotPtr, exData)
 			pushEx := fl.lirFn.AddValue(bUnw, lir.OpCall, fl.tl.voidT, 0, "runtime.gcPush1", tlsVal, fl.exRootSlot)
 			fl.lirFn.Value(pushEx).AddFlags(lir.FlagNoUnwind)
+			unwNoSPCalls = append(unwNoSPCalls, exData, pushEx)
 		}
 
 		bHandoff := fl.lirFn.AddBlock()
@@ -422,15 +460,18 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 			if asymTarget {
 				exitCall := fl.lirFn.AddValue(bUnw, lir.OpCall, fl.tl.voidT, 0, "runtime.exitsyscall")
 				fl.lirFn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
+				unwNoSPCalls = append(unwNoSPCalls, exitCall)
 				fl.lirFn.SetBlock(bUnw, lir.BlockPlain, nil, []ssa.BlockID{bHandoff})
 			} else {
 				bSlow := fl.lirFn.AddBlock()
+				unwBlks = append(unwBlks, bSlow)
 				okUnw := fl.lirFn.AddValue(bUnw, lir.OpAtomicCmpXchg, fl.tl.i1T, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal, cGoVal)
 				fl.lirFn.Value(okUnw).AddFlags(lir.FlagLikely)
 				fl.lirFn.SetBlock(bUnw, lir.BlockIf, []ssa.ValueID{okUnw}, []ssa.BlockID{bHandoff, bSlow})
 
 				exitCall := fl.lirFn.AddValue(bSlow, lir.OpCall, fl.tl.voidT, 0, "runtime.exitsyscall")
 				fl.lirFn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
+				unwNoSPCalls = append(unwNoSPCalls, exitCall)
 				fl.lirFn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bHandoff})
 			}
 		} else {
@@ -457,19 +498,52 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 			_ = fl.lirFn.AddValue(bHandoff, lir.OpResume, fl.tl.voidT, 0, "", ex)
 			fl.lirFn.SetBlock(bHandoff, lir.BlockUnreachable, nil, nil)
 		}
+		return unwBlks, unwNoSPCalls
+	}
+
+	// Anchor GC safepoints strictly before m.cState = CStateInC so STW GC never
+	// observes concurrent shadow-frame spills after detaching the M. Keep all
+	// InC blocks inside the shadow region until m.cState returns to CStateGo.
+	recordInCSafepoints := func(
+		enterSPs []ssa.ValueID,
+		enterInCBlks []ssa.BlockID,
+		bCall, bNorm ssa.BlockID,
+		callID ssa.ValueID,
+		exitBlks []ssa.BlockID,
+		exitCalls []ssa.ValueID,
+		unwBlks []ssa.BlockID,
+		unwNoSPCalls []ssa.ValueID,
+	) {
+		if len(enterSPs) == 0 {
+			fl.markSafepoint(callID, keepAlives)
+			return
+		}
+		holdBlks := make([]ssa.BlockID, 0, 2+len(exitBlks)+len(unwBlks))
+		holdBlks = append(holdBlks, bCall, bNorm)
+		holdBlks = append(holdBlks, exitBlks...)
+		holdBlks = append(holdBlks, unwBlks...)
+		for _, sp := range enterSPs {
+			fl.markSafepoint(sp, keepAlives)
+			fl.markSafepointHoldBlocks(sp, holdBlks)
+		}
+		fl.markNoSafepoint(callID)
+		fl.markNoSafepoint(exitCalls...)
+		fl.markNoSafepoint(unwNoSPCalls...)
+		fl.markNoEdgeSync(enterInCBlks...)
+		fl.markNoEdgeSync(holdBlks...)
 	}
 
 	if !needsCFence {
-		bCall := emitCCallEnter(fl.lirFn, fl.tl, fl.curBlk, cStatePtr, cInCVal, asymOn, needEnter, asymTarget)
+		bCall, enterSPs, enterInCBlks := emitCCallEnter(fl.lirFn, fl.tl, fl.curBlk, cStatePtr, cInCVal, asymOn, needEnter, asymTarget)
 		callID := emitDirectOrIndirect(bCall)
-		fl.markSafepoint(callID, keepAlives)
 
 		bNorm := fl.lirFn.AddBlock()
 		bUnw := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(bCall, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bUnw})
 
-		_ = emitCCallExit(fl.lirFn, fl.tl, bNorm, bJoin, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, needExit, asymTarget)
-		emitFastUnwind(bUnw)
+		_, exitBlks, exitCalls := emitCCallExit(fl.lirFn, fl.tl, bNorm, bJoin, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, needExit, asymTarget)
+		unwBlks, unwNoSPCalls := emitFastUnwind(bUnw)
+		recordInCSafepoints(enterSPs, enterInCBlks, bCall, bNorm, callID, exitBlks, exitCalls, unwBlks, unwNoSPCalls)
 
 		fl.curBlk = bJoin
 		return fl.bindCallResults(v, ls, callID, sretSlot)
@@ -519,20 +593,20 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{fastOK}, []ssa.BlockID{bFast, bCold})
 
 	// Fast path: 0 setjmp, balanced inCSince entry + invoke + exit.
-	bFastCall := emitCCallEnter(fl.lirFn, fl.tl, bFast, cStatePtr, cInCVal, asymOn, needEnter, asymTarget)
+	bFastCall, fastEnterSPs, fastEnterInCBlks := emitCCallEnter(fl.lirFn, fl.tl, bFast, cStatePtr, cInCVal, asymOn, needEnter, asymTarget)
 	fastCallID := emitDirectOrIndirect(bFastCall)
-	fl.markSafepoint(fastCallID, keepAlives)
 
 	bFastNorm := fl.lirFn.AddBlock()
 	bFastUnw := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(bFastCall, lir.BlockInvoke, []ssa.ValueID{fastCallID}, []ssa.BlockID{bFastNorm, bFastUnw})
 
-	nFastPreds := emitCCallExit(fl.lirFn, fl.tl, bFastNorm, bJoin, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, needExit, asymTarget)
+	nFastPreds, fastExitBlks, fastExitCalls := emitCCallExit(fl.lirFn, fl.tl, bFastNorm, bJoin, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, needExit, asymTarget)
 	joinVals := make([]ssa.ValueID, 0, nFastPreds+1)
 	for range nFastPreds {
 		joinVals = append(joinVals, fastCallID)
 	}
-	emitFastUnwind(bFastUnw)
+	fastUnwBlks, fastUnwNoSPCalls := emitFastUnwind(bFastUnw)
+	recordInCSafepoints(fastEnterSPs, fastEnterInCBlks, bFastCall, bFastNorm, fastCallID, fastExitBlks, fastExitCalls, fastUnwBlks, fastUnwNoSPCalls)
 
 	// Cold path: out-of-line $cfence wrapper handles setjmp fence & cState exit internally.
 	coldCallID := fl.lirFn.AddValue(bCold, lir.OpCall, callRetType, int64(lir.CCGo), cfenceSym, coldArgs...)

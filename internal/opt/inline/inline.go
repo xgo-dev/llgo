@@ -48,6 +48,7 @@ type Options struct {
 	MaxCost         int32
 	HotMaxCost      int32             // Optional budget for PGO-hot call sites (defaults to 4*MaxCost)
 	OptimizeSize    bool              // -Os/-Oz: tighten inline budget and reject suspend/cold/alloc bloat
+	Race            bool              // -race: block inlining //go:norace callees into non-norace callers
 	PGO             *pgo.Profile      // Optional parsed Go CPU pprof profile for hot-edge inlining
 	HotEdges        map[string]uint64 // Optional PGO hotness weights keyed by "callerSym->calleeSym"
 	ReadBody        BodyReader        // Resolves imported frozen callee bodies from L2 cache
@@ -200,44 +201,11 @@ func thinWrapperCallTarget(caller goir.Func, liveBlks []bool) (ssa.ValueID, bool
 	return callID, true
 }
 
-func callForwardsParam(fn goir.Func, callVal goir.Value) bool {
-	if callVal.NumArgs() == 0 {
-		return false
-	}
-	// Walk backward through single-block value arguments (bounded by the tiny
-	// wrapper size) to verify at least one caller OpParam flows into the call.
-	visited := make([]bool, fn.NumValues())
-	stack := make([]ssa.ValueID, 0, callVal.NumArgs()+thinWrapperMaxOps)
-	for i := range callVal.NumArgs() {
-		aid := callVal.ArgID(i)
-		if int(aid) >= 0 && int(aid) < len(visited) && !visited[aid] {
-			visited[aid] = true
-			stack = append(stack, aid)
-		}
-	}
-	for len(stack) > 0 {
-		id := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		v := fn.Value(id)
-		if v.Op() == goir.OpParam {
-			return true
-		}
-		for i := range v.NumArgs() {
-			aid := v.ArgID(i)
-			if int(aid) >= 0 && int(aid) < len(visited) && !visited[aid] {
-				visited[aid] = true
-				stack = append(stack, aid)
-			}
-		}
-	}
-	return false
-}
-
 // bottomUpFuncOrder returns defined function indices in pkg ordered callees
 // before callers (postorder DFS over intra-package direct call edges) so
 // transitive local inlining completes in a single forward pass, together with
-// the intra-package direct call-site count for each local callee symbol.
-func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
+// intra-package direct call counts and address-taken symbols.
+func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int, map[string]bool) {
 	n := pkg.NumFuncs()
 	idxBySym := make(map[string]int, n)
 	for i := range n {
@@ -248,6 +216,15 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 	}
 	adj := make([][]int, n)
 	localCalls := make(map[string]int, n)
+	localAddrTaken := make(map[string]bool)
+	for gi := range pkg.NumGlobals() {
+		g := pkg.Global(gi)
+		for ri := range g.RelocsLen() {
+			if sym := g.Reloc(ri).Sym; sym != "" {
+				localAddrTaken[sym] = true
+			}
+		}
+	}
 	for i := range n {
 		f := pkg.FuncAt(i)
 		if !f.IsDefined() {
@@ -281,6 +258,10 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 								adj[i] = append(adj[i], targetIdx)
 							}
 						}
+					}
+				case goir.OpFuncAddr, goir.OpMakeClosure:
+					if sym := v.SymName(); sym != "" {
+						localAddrTaken[sym] = true
 					}
 				}
 			}
@@ -316,7 +297,7 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 			stack = stack[:tos]
 		}
 	}
-	return order, localCalls
+	return order, localCalls, localAddrTaken
 }
 
 // Run performs single-pass intra- and cross-package inlining (supporting both
@@ -340,7 +321,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	}
 
 	typeIdx := goir.NewTypeMapper(pkg)
-	order, localCallCount := bottomUpFuncOrder(pkg)
+	order, localCallCount, localAddrTaken := bottomUpFuncOrder(pkg)
 
 	type crossPkgEntry struct {
 		fn                  goir.Func
@@ -349,6 +330,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		eligible            bool
 		suppressLoopPreempt bool
 		runtimeHelper       bool
+		noRace              bool
 	}
 	crossCache := make(map[string]crossPkgEntry)
 	localCostCache := make(map[string]int32)
@@ -451,7 +433,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					bodyHasher.Hash(f) == cand.InlineBodyHash {
 					if c, sinfo := calleeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f) {
 						sup := cand.SuppressLoopPreempt || f.SuppressLoopPreempt() || f.IsNoSplit()
-						ent = crossPkgEntry{fn: f, cost: c, sizeInfo: sinfo, eligible: true, suppressLoopPreempt: sup}
+						ent = crossPkgEntry{fn: f, cost: c, sizeInfo: sinfo, eligible: true, suppressLoopPreempt: sup, noRace: cand.IsNoRace || f.IsNoRace()}
 					}
 				}
 			}
@@ -460,7 +442,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		return ent.fn, ent.cost, ent.sizeInfo, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
 	}
 
-	budgetForSite := func(callerSym string, callLine int64, calleeSym string, loopDepth int, crossPkg, isThinWrapperCall bool) int32 {
+	budgetForSite := func(callerSym string, callLine int64, callee goir.Func, loopDepth int, crossPkg, isThinWrapperCall bool) int32 {
+		calleeSym := callee.Sym()
 		budget := lim.maxCost
 		if loopDepth > 0 && lim.loopDepthBonusStep > 0 {
 			bonus := min(int32(loopDepth)*lim.loopDepthBonusStep, lim.maxLoopDepthBonus)
@@ -473,7 +456,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				budget = wrapperBudget
 			}
 		}
-		return budget
+		return singleUseLoopHelperBudget(callee, crossPkg, localCallCount[calleeSym], localAddrTaken[calleeSym], loopDepth, lim, budget, facts)
 	}
 
 	pkgSuppressLoopPreempt := pkg.Policy().SuppressLoopPreempt()
@@ -490,13 +473,15 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		if wrapperMayRecover(caller) || wrapperMayRecover(callee) {
 			return false
 		}
-		// Never inline across differing //go:nowritebarrier* policies when the
-		// callee contains write-barrier-eligible operations: inlining a
-		// nowritebarrier helper into a normal caller would inject barriers into
-		// GC/allocator code, while the reverse would silently drop barriers.
-		// Pointer-store-free leaves (such as pruned MemProfile stubs or small
-		// scalar helpers) remain freely inlineable.
+		// Preserve //go:nowritebarrier* boundaries whenever callee has WB ops,
+		// and preserve //go:norace under -race (never inline norace into instrumented).
 		if caller.IsNoWriteBarrier() != callee.IsNoWriteBarrier() && funcHasWriteBarrierOp(callee) {
+			return false
+		}
+		if opts.Race && !caller.IsNoRace() && (callee.IsNoRace() || (crossPkg && crossCache[callee.Sym()].noRace)) {
+			return false
+		}
+		if pkg.PkgPath() == "runtime" && callee.IsNoSplit() && !caller.IsNoSplit() && funcHasOpAlloc(callee) {
 			return false
 		}
 		// Never inline a loop-bearing callee that suppresses loop preemption
@@ -507,9 +492,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			return false
 		}
 		callLine := int64(callVal.Loc().Line)
-		budget := budgetForSite(caller.Sym(), callLine, callee.Sym(), loopDepth, crossPkg, isThinWrapperCall)
+		budget := budgetForSite(caller.Sym(), callLine, callee, loopDepth, crossPkg, isThinWrapperCall)
 		if opts.OptimizeSize {
-			budget = sizeInlineSiteBudget(caller, callVal, callee, sizeInfo, crossPkg, localCallCount[callee.Sym()], loopDepth, budget, facts)
+			budget = sizeInlineSiteBudget(caller, callVal, argOffset, callee, sizeInfo, crossPkg, localCallCount[callee.Sym()], loopDepth, budget, facts)
 		}
 		if cost < 0 || cost > budget {
 			return false

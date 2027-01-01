@@ -117,6 +117,12 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 	}
 
 	effectiveTags := effectiveTestBuildTags(cfg.BuildTags, cfg.GCProfile, spec)
+	cacheDir := strings.TrimSpace(cfg.CacheDir)
+	if ch, ok := host.(interface{ CacheDir(build.Config) string }); ok {
+		if c := strings.TrimSpace(ch.CacheDir(cfg)); c != "" {
+			cacheDir = c
+		}
+	}
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
@@ -129,6 +135,7 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 		ModFile:     cfg.ModFile,
 		ModCacheRW:  cfg.ModCacheRW,
 		Overlay:     effectiveOverlay,
+		CacheDir:    cacheDir,
 		Tests:       true,
 	}
 	testsGraph, err := pkgCfg.LoadGraph(patterns...)
@@ -268,6 +275,9 @@ func validateTestOptions(opts build.TestOptions) error {
 	if opts.Count < 0 {
 		return fmt.Errorf("dag: invalid test -count %d (must be >= 0)", opts.Count)
 	}
+	if err := validateTestCPUOption(opts.CPU); err != nil {
+		return err
+	}
 	if opts.Parallel < 0 {
 		return fmt.Errorf("dag: invalid test -parallel %d (must be >= 0)", opts.Parallel)
 	}
@@ -404,6 +414,7 @@ func loadTestHarnessGraphWithCover(
 		ModFile:     cfg.ModFile,
 		ModCacheRW:  cfg.ModCacheRW,
 		Overlay:     ov,
+		CacheDir:    cfg.CacheDir,
 	}
 	return pkgCfg.LoadGraph(virtualDir)
 }

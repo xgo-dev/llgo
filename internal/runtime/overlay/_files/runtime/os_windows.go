@@ -178,6 +178,7 @@ func winCloseHandle(h uintptr) int32
 func winGetCurrentThreadStackLimits(low, high *uintptr)
 
 //go:nosplit
+//go:norace
 func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if n <= 0 || p == nil {
 		return 0
@@ -223,6 +224,11 @@ func osScavengePages(p unsafe.Pointer, size uintptr) {
 
 //go:nosplit
 func osNanotime() int64 {
+	if rtDSimOn {
+		if ns, ok := dsimNanotime(); ok {
+			return ns
+		}
+	}
 	var c, f int64
 	winQueryPerfCounter(&c)
 	winQueryPerfFreq(&f)
@@ -236,12 +242,18 @@ func osNanotime() int64 {
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func osSignalNanotime() int64 {
 	return osNanotime()
 }
 
 //go:nosplit
 func osWalltimeNs() int64 {
+	if rtDSimOn {
+		if ns, ok := dsimWalltimeNs(); ok {
+			return ns
+		}
+	}
 	var ft winFiletime
 	winGetSystemTimeAsFileTime(&ft)
 	// Windows FILETIME epoch is 1601-01-01 in 100ns ticks; Unix epoch is 1970-01-01.
@@ -251,6 +263,11 @@ func osWalltimeNs() int64 {
 }
 
 func osGetRandom(dst *byte, n uintptr) {
+	if rtDSimOn {
+		if dsimGetRandom(dst, n) {
+			return
+		}
+	}
 	if n > 0 && dst != nil {
 		winBCryptGenRandom(nil, unsafe.Pointer(dst), uint32(n), winBcryptSystemPref)
 	}
@@ -281,19 +298,40 @@ func winTimeoutMs(ns int64) uint32 {
 	return uint32(ms)
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
+	}
+	if rtDSimOn {
+		if dsimSleepNs(ns) {
+			return
+		}
 	}
 	winSleep(winTimeoutMs(ns))
 }
 
 //go:nosplit
-func osYield() { winSwitchToThread() }
+func osYield() {
+	if rtDSimOn {
+		if dsimYield() {
+			return
+		}
+	}
+	winSwitchToThread()
+}
 
 //go:nosplit
-func osExit(code int32) { winExitProcess(uint32(code)) }
+func osExit(code int32) {
+	if rtDSimOn {
+		if code != 0 && dsimActive() {
+			dsimFail("runtime exited with non-zero status", uint64(uint32(code)), 0)
+		}
+	}
+	winExitProcess(uint32(code))
+}
 
 //go:nosplit
 func osFcntl(fd, cmd, arg int32) (int32, int32) {
@@ -329,10 +367,17 @@ func winFutexBucketFor(addr *uint32) *winFutexBucket {
 	return &winFutexBuckets[h&winFutexBucketMask]
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 	if addr == nil || timeoutNs == 0 {
 		return
+	}
+	if rtDSimOn {
+		if dsimFutexWait(addr, val, timeoutNs) {
+			return
+		}
 	}
 	if rtAtomicLoadSeq32(addr) != val {
 		return
@@ -365,6 +410,11 @@ func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 func osFutexWake(addr *uint32, count int32) {
 	if addr == nil || count <= 0 {
 		return
+	}
+	if rtDSimOn {
+		if dsimFutexWake(addr, count) {
+			return
+		}
 	}
 	b := winFutexBucketFor(addr)
 	a := uintptr(unsafe.Pointer(addr))
@@ -406,6 +456,7 @@ func osThreadStart(fn, arg unsafe.Pointer) bool {
 }
 
 //go:nosplit
+//go:norace
 func osThreadStackBounds(curFP uintptr) (uintptr, uintptr) {
 	if curFP == 0 {
 		return 0, 0

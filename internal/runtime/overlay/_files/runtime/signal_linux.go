@@ -124,6 +124,7 @@ func osSigClose(fd int32) int32 {
 }
 
 //go:nosplit
+//go:norace
 func osSigUnblockAndRaise(sig int32) {
 	linuxUnblockAndRaise(sig)
 }

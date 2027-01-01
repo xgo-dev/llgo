@@ -290,9 +290,10 @@ func rtReflectAddDynamicMethodOff(fn any) int32 {
 		rtDynMethodCapN = newCap
 		table = newBuf
 	}
+	storedPtr := rtWasmWrapDynIfaceMethodLocked(closurePtr, ftyp)
 	slot := (*unsafe.Pointer)(unsafe.Add(table, uintptr(id)*ptrSz))
-	rtAtomicStorePtrWB(slot, closurePtr)
-	rtDynMethodSetInsertLocked(closurePtr, ftyp)
+	rtAtomicStorePtrWB(slot, storedPtr)
+	rtDynMethodSetInsertLocked(storedPtr, ftyp)
 	rtAtomicStore32(&rtDynMethodNext, uint32(id+1))
 	rtAtomicStore32(&rtDynMethodCount, rtDynMethodCount+1)
 	rtDynMethodLock.unlock()
@@ -626,4 +627,5 @@ func gcScanDynIfaceRootsImpl() {
 			gcShade(snap.hashData)
 		}
 	}
+	gcScanWasmDynIfaceWraps()
 }

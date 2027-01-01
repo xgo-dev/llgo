@@ -30,11 +30,6 @@ type funcState struct {
 	dbg              *funcDebugState
 }
 
-func (fs *funcState) nextTmp(prefix string) string {
-	fs.tmpCounter++
-	return fmt.Sprintf("%%%s.%d", prefix, fs.tmpCounter)
-}
-
 func (e *emitter) emitFunc(fn *lir.Func) error {
 	cabiPlan, err := e.cabiPlanForFunc(fn)
 	if err != nil {
@@ -45,7 +40,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		retTy = cabiPlan.Ret.LLVMRetHeader()
 		cc = cabiPlan.LLVMCallConv
 	} else {
-		retTy, err = e.funcReturnType(fn.Spec.Sig)
+		retTy, err = e.funcReturnHeader(&fn.Spec)
 		if err != nil {
 			return err
 		}
@@ -551,6 +546,10 @@ func (e *emitter) emitStackAlloc(fs *funcState, v *lir.Value) {
 	if align == 0 {
 		size := v.AuxInt
 		switch {
+		case e.rt.isWasm && size >= 8:
+			// Wasm32 has 4-byte addresses but 8-byte Go words. Lowering
+			// leaves word alignment implicit, including for WASI timestamps.
+			align = 8
 		case size >= e.rt.addrSize || size <= 0:
 			align = e.rt.addrSize
 		case size >= 4:
@@ -739,11 +738,4 @@ func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
 	default:
 		return fmt.Errorf("llvm: %s unsupported BlockKind %s", fs.fn.Spec.Sym, b.Kind())
 	}
-}
-
-func blockLabel(bi int) string {
-	if bi == 0 {
-		return "entry"
-	}
-	return "b" + strconv.Itoa(bi)
 }

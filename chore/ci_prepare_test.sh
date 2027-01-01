@@ -125,14 +125,27 @@ git -C "$R7" commit -q -m "mixed"
 HEAD="$(git -C "$R7" rev-parse HEAD)"
 assert_classify "pr_mixed_code_and_docs_runs_ci" "true" --event-name pull_request --base-sha "$BASE" --head-sha "$HEAD" --repo "$R7"
 
+# 7b. Editing chore/ci_compat_std.sh triggers code CI (including macOS PR jobs).
+R7B="$TMP_DIR/r7b"
+BASE_7B="$(new_repo "$R7B")"
+mkdir -p "$R7B/chore"
+printf '#!/usr/bin/env bash\necho ok\n' > "$R7B/chore/ci_compat_std.sh"
+git -C "$R7B" add chore/ci_compat_std.sh
+git -C "$R7B" commit -q -m "ci script"
+HEAD_7B="$(git -C "$R7B" rev-parse HEAD)"
+assert_classify "pr_chore_ci_script_runs_ci" "true" --event-name pull_request --base-sha "$BASE_7B" --head-sha "$HEAD_7B" --repo "$R7B"
+
 # 8. Empty diff and invalid SHAs fail open (true).
 assert_classify "pr_empty_diff_fail_open" "true" --event-name pull_request --base-sha "$BASE" --head-sha "$BASE" --repo "$R7"
 assert_classify "pr_bad_sha_fail_open" "true" --event-name pull_request --base-sha "0000000" --head-sha "1111111" --repo "$R7"
 assert_classify "pr_missing_sha_fail_open" "true" --event-name pull_request --repo "$R7"
 
-# 9. Validate all CI shell scripts with bash -n.
+# 9. Validate all CI shell scripts with bash -n (and system /bin/bash on macOS).
 for sh in "$REPO_ROOT"/chore/ci_*.sh; do
   bash -n "$sh"
+  if [[ "$(uname -s)" == "Darwin" && -x /bin/bash ]]; then
+    /bin/bash -n "$sh"
+  fi
   echo "PASS [bash -n]: $(basename "$sh")"
 done
 
@@ -177,17 +190,30 @@ expected_needs = set(jobs.keys()) - {"ci-gate"}
 assert gate_needs == expected_needs, f"ci-gate needs={sorted(gate_needs)} want={sorted(expected_needs)}"
 print(f"PASS [ci-gate]: needs={sorted(gate_needs)}")
 
-macos_jobs = [k for k, v in jobs.items() if "macos" in str(v.get("runs-on", "")).lower()]
-assert macos_jobs == ["macos"], f"ci.yml must use exactly one macos job to avoid runner queue starvation, got {macos_jobs}"
-mj_if = str(jobs.get("macos", {}).get("if", ""))
-assert mj_if == "needs.prepare.outputs.run_code_ci == 'true'", (
-    f"macos.if must run by default on all code PRs and pushes without skipping Draft PRs: {mj_if!r}"
+macos_jobs = sorted(k for k, v in jobs.items() if "macos" in str(v.get("runs-on", "")).lower())
+assert macos_jobs == ["macos", "macos-gate"], f"ci.yml must split macOS into parallel macos + macos-gate jobs, got {macos_jobs}"
+for mj in macos_jobs:
+    mj_if = str(jobs.get(mj, {}).get("if", ""))
+    assert mj_if == "needs.prepare.outputs.run_code_ci == 'true'", (
+        f"{mj}.if must run by default on all code PRs and pushes without skipping Draft PRs: {mj_if!r}"
+    )
+    assert "draft" not in mj_if.lower(), f"{mj}.if must not skip Draft PRs: {mj_if!r}"
+macos_run = "\n".join(str(s.get("run", "")) for s in jobs["macos"]["steps"])
+macos_gate_run = "\n".join(str(s.get("run", "")) for s in jobs["macos-gate"]["steps"])
+assert "ci_curated_gate.sh" not in macos_run, "macos package job must not also run curated gate (handled in parallel by macos-gate)"
+assert "ci_curated_gate.sh" in macos_gate_run and "--mode unix" in macos_gate_run, (
+    "macos-gate job must execute chore/ci_curated_gate.sh --mode unix"
 )
-assert "draft" not in mj_if.lower(), f"macos.if must not skip Draft PRs: {mj_if!r}"
-assert int(jobs.get("macos", {}).get("timeout-minutes", 0)) >= 45, (
-    f"macos timeout-minutes must be >= 45 for combined packages + curated gate, got {jobs.get('macos', {}).get('timeout-minutes')!r}"
+assert "llgo-macos-ok" in macos_gate_run, "macos-gate job must execute native macOS smoke build/run"
+print(f"PASS [macos split]: parallel macos (timeout={jobs['macos']['timeout-minutes']}m) + macos-gate (timeout={jobs['macos-gate']['timeout-minutes']}m)")
+
+assert "linux-e2e" in jobs, "ci.yml must run TestE2E_* in parallel linux-e2e job to keep wall-clock <= 14m and e2b RSS bounded"
+linux_e2e_run = "\n".join(str(s.get("run", "")) for s in jobs["linux-e2e"]["steps"])
+assert "-run '^TestE2E_'" in linux_e2e_run and "-p 2 -parallel 4" in linux_e2e_run, (
+    "linux-e2e must run -run '^TestE2E_' with bounded -p 2 -parallel 4 concurrency"
 )
-print(f"PASS [macos.if]: {mj_if} (single macOS job, timeout={jobs['macos']['timeout-minutes']}m)")
+assert jobs["linux-e2e"].get("if") == "needs.prepare.outputs.run_code_ci == 'true'"
+print(f"PASS [linux-e2e split]: parallel bounded-RSS E2E job (timeout={jobs['linux-e2e']['timeout-minutes']}m)")
 
 assert "formal-models" not in jobs, "formal-models job must be folded into linux (no duplicate runner)"
 linux_run = "\n".join(str(s.get("run", "")) for s in jobs["linux"]["steps"])
@@ -218,13 +244,13 @@ with tempfile.TemporaryDirectory() as td:
     empty_log = os.path.join(td, "empty.json")
     open(empty_log, "w", encoding="utf-8").close()
 
-    def run_audit(events, rcs=("0", "0", "0")):
+    def run_audit(events, rcs=("0", "0")):
         log_path = os.path.join(td, "run.json")
         with open(log_path, "w", encoding="utf-8") as fh:
             for ev in events:
                 fh.write(ev + "\n")
         return subprocess.run(
-            [sys.executable, "-c", audit_py, exp_path, *rcs, log_path, empty_log, empty_log],
+            [sys.executable, "-c", audit_py, exp_path, *rcs, log_path, empty_log],
             capture_output=True, text=True,
         )
 
@@ -259,7 +285,7 @@ with tempfile.TemporaryDirectory() as td:
         _json.dumps({"Action": "output", "Package": "example.com/p1", "Test": "TestOther", "Output": "boom-detail\n"}),
         _json.dumps({"Action": "fail", "Package": "example.com/p1", "Test": "TestOther"}),
         _json.dumps({"Action": "fail", "Package": "example.com/p1", "Elapsed": 0.1}),
-    ], rcs=("1", "0", "0"))
+    ], rcs=("1", "0"))
     assert p_fail.returncode != 0 and "boom-detail" in p_fail.stderr, (
         f"formal audit must preserve failing test output: rc={p_fail.returncode} err={p_fail.stderr}"
     )
@@ -273,80 +299,104 @@ gate_cases = [
     ("draft_pr_macos_skipped_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "success",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
+    }),
+    ("draft_pr_macos_gate_skipped_fail", 1, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "skipped",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("draft_pr_all_success_pass", 0, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("draft_pr_macos_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "failure",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "failure", "MACOS_GATE_RESULT": "success",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
+    }),
+    ("draft_pr_macos_gate_failure_fail", 1, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "failure",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("draft_pr_linux_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "failure", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success",
+        "LINUX_RESULT": "failure", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
+        "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
+        "LEAN4_RESULT": "success",
+    }),
+    ("draft_pr_linux_e2e_failure_fail", 1, {
+        "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+        "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "failure", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("draft_pr_windows_gate_failure_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "failure",
         "LEAN4_RESULT": "success",
     }),
     ("ready_pr_macos_skipped_fail", 1, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("ready_pr_all_success_pass", 0, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("push_dev_macos_skipped_fail", 1, {
         "EVENT_NAME": "push", "PR_DRAFT": "",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "skipped",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("push_dev_all_success_pass", 0, {
         "EVENT_NAME": "push", "PR_DRAFT": "",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "true",
-        "LINUX_RESULT": "success", "LINUX_GATE_RESULT": "success",
-        "MACOS_RESULT": "success",
+        "LINUX_RESULT": "success", "LINUX_E2E_RESULT": "success", "LINUX_GATE_RESULT": "success",
+        "MACOS_RESULT": "success", "MACOS_GATE_RESULT": "success",
         "WINDOWS_RESULT": "success", "WINDOWS_GATE_RESULT": "success",
         "LEAN4_RESULT": "success",
     }),
     ("doc_only_pr_all_skipped_pass", 0, {
         "EVENT_NAME": "pull_request", "PR_DRAFT": "false",
         "PREPARE_RESULT": "success", "RUN_CODE_CI": "false",
-        "LINUX_RESULT": "skipped", "LINUX_GATE_RESULT": "skipped",
-        "MACOS_RESULT": "skipped",
+        "LINUX_RESULT": "skipped", "LINUX_E2E_RESULT": "skipped", "LINUX_GATE_RESULT": "skipped",
+        "MACOS_RESULT": "skipped", "MACOS_GATE_RESULT": "skipped",
         "WINDOWS_RESULT": "skipped", "WINDOWS_GATE_RESULT": "skipped",
         "LEAN4_RESULT": "skipped",
     }),
@@ -359,7 +409,7 @@ for name, want_rc, env_overrides in gate_cases:
     print(f"PASS [ci-gate {name}]: rc={proc.returncode}")
 
 # Verify macOS, Windows, and Linux all discover packages cleanly via go list ./... (no hardcoded package exclusions).
-for jname in ("linux", "macos", "windows"):
+for jname in ("linux", "linux-e2e", "macos", "windows"):
     jrun = "\n".join(str(s.get("run", "")) for s in jobs[jname]["steps"])
     assert "<(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')" in jrun, (
         f"{jname} job must discover packages via go list ./... excluding only dev/"
@@ -370,33 +420,125 @@ win_gate_run = "\n".join(str(s.get("run", "")) for s in jobs["windows-gate"]["st
 assert "--stage fast" in win_run and "--stage curated" in win_gate_run, (
     "windows and windows-gate must together cover --stage fast and --stage curated"
 )
-print("PASS [package discovery & windows split]: clean go list ./... and balanced windows fast+curated stages verified")
+assert "ORDERED_PKGS" in win_run and "Windows package ordering mismatch" in win_run, (
+    "windows job must apply fail-closed LPT package ordering"
+)
+setup_go_raw = open(os.path.join(root, ".github/actions/setup-go/action.yml"), encoding="utf-8").read()
+assert "Add-MpPreference -ExclusionPath" in setup_go_raw, (
+    "setup-go must configure best-effort Windows Defender exclusions on Windows runners"
+)
+setup_clang_raw = open(os.path.join(root, ".github/actions/setup-clang/action.yml"), encoding="utf-8").read()
+assert "llgo-llvm-slim-" in setup_clang_raw and "llgo-llvm-archives" not in setup_clang_raw, (
+    "setup-clang must cache the extracted slim Windows LLVM directory rather than re-extracting the .tar.xz archive"
+)
+assert '"llvm-config.exe"' in setup_clang_raw and "llvm-config --version" in setup_clang_raw, (
+    "setup-clang must keep and verify llvm-config.exe in the slim Windows toolchain"
+)
+print("PASS [package discovery, windows LPT & defender/slim-llvm]: verified")
 
 # 11. Validate compat.yml workflow invariants and sharded compat runners.
 compat_path = os.path.join(root, ".github/workflows/compat.yml")
 with open(compat_path, "r", encoding="utf-8") as fh:
     compat_data = yaml.safe_load(fh)
 compat_on = compat_data.get("on", compat_data.get(True, {}))
+compat_pr = compat_on.get("pull_request") or {}
+assert compat_pr.get("branches") == ["dev"], f"compat.yml pull_request.branches={compat_pr.get('branches')!r} want ['dev']"
+compat_pr_types = set(compat_pr.get("types") or [])
+assert compat_pr_types == want_pr_types, f"compat.yml pull_request.types={sorted(compat_pr_types)} want={sorted(want_pr_types)}"
+assert "ready_for_review" not in compat_pr_types, "compat.yml pull_request.types must not include ready_for_review"
+compat_conc = compat_data.get("concurrency") or {}
+assert "pull_request" in str(compat_conc.get("cancel-in-progress", "")) and "push" in str(compat_conc.get("cancel-in-progress", "")), (
+    f"compat.yml concurrency.cancel-in-progress must cancel both push and pull_request: {compat_conc!r}"
+)
+print(f"PASS [compat.yml PR alignment]: pull_request branches=['dev'], types={sorted(compat_pr_types)}, concurrency aligned")
+
 suite_opts = set(
     ((compat_on.get("workflow_dispatch") or {}).get("inputs") or {})
     .get("suite", {})
     .get("options")
     or []
 )
-required_suites = {"all", "std", "goroot", "windows", "extras", "arm64", "embedded-wasm", "self-host"}
+required_suites = {"all", "std", "tsan", "goroot", "windows", "extras", "arm64", "embedded-wasm", "self-host"}
 assert required_suites.issubset(suite_opts), f"compat.yml missing suite options: {sorted(required_suites - suite_opts)}"
 print(f"PASS [compat.yml suites]: {sorted(suite_opts)}")
 
 compat_jobs = compat_data.get("jobs", {})
+prep_out = compat_jobs["prepare"].get("outputs") or {}
+assert "run_code_ci" in prep_out and "suite" in prep_out, f"compat.yml prepare outputs missing run_code_ci/suite: {prep_out}"
+prep_run = "\n".join(str(s.get("run", "")) for s in compat_jobs["prepare"]["steps"])
+assert "ci_prepare_classify.sh" in prep_run and "suite=none" in prep_run, (
+    "compat.yml prepare must call ci_prepare_classify.sh and set suite=none on doc-only PRs"
+)
+assert "linux-arm64" not in compat_jobs, "linux-arm64 must be split into parallel linux-arm64-packages and linux-arm64-gate"
+for arm_job in ("linux-arm64-packages", "linux-arm64-gate"):
+    assert arm_job in compat_jobs, f"compat.yml missing {arm_job}"
+    assert compat_jobs[arm_job].get("if") == "needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'arm64'", (
+        f"{arm_job}.if unexpected: {compat_jobs[arm_job].get('if')!r}"
+    )
+    assert compat_jobs[arm_job].get("runs-on") == "ubuntu-24.04-arm", f"{arm_job} must run on ubuntu-24.04-arm"
+print("PASS [compat.yml linux-arm64 split]: parallel linux-arm64-packages + linux-arm64-gate verified")
+
+compat_gate = compat_jobs.get("compat-gate") or {}
+assert compat_gate.get("name") == "Full Compatibility gate", f"unexpected compat-gate name: {compat_gate.get('name')!r}"
+assert compat_gate.get("if") == "always()", f"compat-gate.if must be always(), got {compat_gate.get('if')!r}"
+compat_gate_needs = set(compat_gate.get("needs") or [])
+want_compat_gate_needs = set(compat_jobs.keys()) - {"compat-gate"}
+assert compat_gate_needs == want_compat_gate_needs, (
+    f"compat-gate needs={sorted(compat_gate_needs)} want={sorted(want_compat_gate_needs)}"
+)
+compat_gate_run = str(compat_gate["steps"][0]["run"])
+compat_gate_base = {
+    "EVENT_NAME": "pull_request",
+    "PREPARE_RESULT": "success",
+    "RUN_CODE_CI": "true",
+    "SUITE": "all",
+    "COMPAT_STD_RESULT": "success",
+    "COMPAT_TSAN_RESULT": "success",
+    "COMPAT_GOROOT_RESULT": "success",
+    "COMPAT_EXTRAS_RESULT": "success",
+    "WINDOWS_STD_RESULT": "success",
+    "WINDOWS_GOROOT_E2E_RESULT": "success",
+    "LINUX_ARM64_PACKAGES_RESULT": "success",
+    "LINUX_ARM64_GATE_RESULT": "success",
+    "EMBEDDED_WASM_RESULT": "success",
+    "SELF_HOST_RESULT": "success",
+    "MACOS_COMPAT_RESULT": "skipped",
+}
+compat_gate_cases = [
+    ("pr_all_required_success_pass", 0, {}),
+    ("pr_tsan_failure_fail", 1, {"COMPAT_TSAN_RESULT": "failure"}),
+    ("pr_goroot_skipped_fail", 1, {"COMPAT_GOROOT_RESULT": "skipped"}),
+    ("pr_arm64_gate_skipped_fail", 1, {"LINUX_ARM64_GATE_RESULT": "skipped"}),
+    ("pr_cancelled_fail", 1, {"SELF_HOST_RESULT": "cancelled"}),
+    ("pr_doc_only_skip_pass", 0, {
+        "RUN_CODE_CI": "false", "SUITE": "none",
+        "COMPAT_STD_RESULT": "skipped", "COMPAT_TSAN_RESULT": "skipped",
+        "COMPAT_GOROOT_RESULT": "skipped", "COMPAT_EXTRAS_RESULT": "skipped",
+        "WINDOWS_STD_RESULT": "skipped", "WINDOWS_GOROOT_E2E_RESULT": "skipped",
+        "LINUX_ARM64_PACKAGES_RESULT": "skipped", "LINUX_ARM64_GATE_RESULT": "skipped",
+        "EMBEDDED_WASM_RESULT": "skipped", "SELF_HOST_RESULT": "skipped",
+    }),
+    ("schedule_macos_skipped_fail", 1, {"EVENT_NAME": "schedule", "MACOS_COMPAT_RESULT": "skipped"}),
+    ("schedule_all_including_macos_pass", 0, {"EVENT_NAME": "schedule", "MACOS_COMPAT_RESULT": "success"}),
+]
+for name, want_rc, overrides in compat_gate_cases:
+    env = os.environ.copy()
+    env.update(compat_gate_base)
+    env.update(overrides)
+    proc = subprocess.run(["bash", "-c", compat_gate_run], env=env, capture_output=True, text=True)
+    assert proc.returncode == want_rc, (
+        f"compat-gate [{name}]: rc={proc.returncode} want={want_rc}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+print(f"PASS [compat-gate]: needs={sorted(compat_gate_needs)} and {len(compat_gate_cases)} evaluation cases verified")
 assert compat_jobs["compat-std"]["strategy"]["matrix"]["shard"] == [1, 2, 3, 4], "compat-std must have 4 shards"
 assert compat_jobs["windows-std"]["strategy"]["matrix"]["shard"] == [1, 2, 3], "windows-std must have 3 shards"
 goroot_inc = compat_jobs["compat-goroot"]["strategy"]["matrix"]["include"]
-assert len(goroot_inc) == 4, f"compat-goroot must have 4 shards, got {len(goroot_inc)}"
+assert len(goroot_inc) == 5, f"compat-goroot must have 5 shards, got {len(goroot_inc)}"
 assert {e["profile"] for e in goroot_inc} == {"compile-errorcheck-nonrun", "run-shard"}
 run_shards = sorted((e["shard"], e["shards"]) for e in goroot_inc if e["profile"] == "run-shard")
-assert run_shards == [(1, 3), (2, 3), (3, 3)], f"unexpected compat-goroot run shards: {run_shards}"
-assert compat_jobs["compat-goroot"]["if"] == "needs.prepare.outputs.suite == 'goroot'", (
-    f"compat-goroot must be shielded on default all runs and enabled on suite=goroot, got {compat_jobs['compat-goroot'].get('if')!r}"
+assert run_shards == [(1, 4), (2, 4), (3, 4), (4, 4)], f"unexpected compat-goroot run shards: {run_shards}"
+assert compat_jobs["compat-goroot"]["if"] == "needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'goroot'", (
+    f"compat-goroot must run on default all and suite=goroot runs, got {compat_jobs['compat-goroot'].get('if')!r}"
 )
 win_goroot_job = compat_jobs["windows-goroot-e2e"]
 assert win_goroot_job["if"] == "needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'windows' || needs.prepare.outputs.suite == 'goroot'", (
@@ -413,26 +555,80 @@ assert 'if [[ "${SUITE:-}" != "goroot" ]]; then' in win_goroot_run, (
 assert 'if [[ "${SUITE:-}" == "goroot" ]]; then' in win_goroot_run, (
     "windows-goroot-e2e must gate ci_compat_goroot.sh behind SUITE == goroot"
 )
-print("PASS [compat.yml matrices & goroot shielding]: compat-std=4, compat-goroot=4 (suite=goroot only), windows-std=3, windows-goroot-e2e gated")
+print("PASS [compat.yml matrices & goroot gating]: compat-std=4, compat-goroot=5 (all+goroot, required in gate), windows-std=3, windows-goroot-e2e gated")
 
 # Verify blocking promotions (no continue-on-error on self-host or embedded-wasm WASI smoke).
 assert not compat_jobs["self-host"].get("continue-on-error"), "self-host must be blocking (no continue-on-error)"
 for step in compat_jobs["embedded-wasm"]["steps"]:
     assert not step.get("continue-on-error"), f"embedded-wasm step {step.get('name')!r} must be blocking"
-print("PASS [compat.yml blocking]: self-host and embedded-wasm WASI smoke are blocking")
+compat_raw = open(compat_path, encoding="utf-8").read()
+assert "mindepth 1 -delete" not in compat_raw, "compat.yml must not wipe LLGO_CACHE before push runs (breaks PR/push parity)"
+assert "ci_prune_cache.sh" in compat_raw, "compat.yml must prune stale push cache via chore/ci_prune_cache.sh after runs"
+embed_wasm_run = "\n".join(str(s.get("run", "")) for s in compat_jobs["embedded-wasm"]["steps"])
+assert "-parallel 4 -run \"$PATTERN\"" in embed_wasm_run, (
+    "compat.yml embedded-wasm must bound TestE2E_(Embedded|Wasm) to -parallel 4 on e2b sandboxes"
+)
+print("PASS [compat.yml blocking, cache parity & embedded-wasm -parallel 4]: verified")
 
-# Verify minimal macOS runner policy: no macOS job runs on push, and no macOS matrix fan-out.
+# Verify compat-tsan Linux concurrency gate wiring and package list.
+tsan_job = compat_jobs["compat-tsan"]
+assert tsan_job["name"] == "Compatibility TSan concurrency (Linux)", f"unexpected compat-tsan name: {tsan_job.get('name')!r}"
+assert tsan_job["if"] == "needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'tsan'", (
+    f"compat-tsan.if must cover all and tsan suites, got {tsan_job.get('if')!r}"
+)
+assert not tsan_job.get("continue-on-error"), "compat-tsan must be blocking"
+tsan_run = "\n".join(str(s.get("run", "")) for s in tsan_job["steps"])
+assert "ci_compat_tsan.sh" in tsan_run, "compat-tsan job must invoke chore/ci_compat_tsan.sh"
+tsan_list = [
+    l.strip()
+    for l in subprocess.run(
+        ["bash", os.path.join(root, "chore/ci_compat_tsan.sh"), "--list-only"],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    if l.strip()
+]
+want_tsan_pkgs = [
+    "./std/sync/atomic",
+    "./std/context",
+    "./std/sync",
+    "./std/runtime",
+    "./go/sched",
+    "./go/concurrency",
+    "./go/multicore",
+]
+assert tsan_list == want_tsan_pkgs, f"ci_compat_tsan.sh --list-only={tsan_list}, want {want_tsan_pkgs}"
+tsan_script = open(os.path.join(root, "chore/ci_compat_tsan.sh"), encoding="utf-8").read()
+assert "./go/concurrency" in tsan_script and "-cpu=1,4 -count=2" in tsan_script, (
+    "ci_compat_tsan.sh must run ./go/concurrency with -cpu=1,4 -count=2"
+)
+assert "./go/sched" in tsan_script and "-cpu=1,4 -count=1" in tsan_script, (
+    "ci_compat_tsan.sh must run ./go/sched with -cpu=1,4 -count=1"
+)
+curated_script = open(os.path.join(root, "chore/ci_curated_gate.sh"), encoding="utf-8").read()
+assert "-O0 -cpu=1,4 -count=2" in curated_script and "GOGC=10" in curated_script and "-O2 -cpu=1,4 -count=2" in curated_script, (
+    "ci_curated_gate.sh must run ./go/concurrency at -O0 and -O2 GOGC=10 with -cpu=1,4 -count=2"
+)
+assert "-race -cpu=1,4 -count=1" in curated_script and "Darwin" in curated_script and "arm64" in curated_script, (
+    "ci_curated_gate.sh must run macOS arm64 TSan -race -cpu=1,4 on ./go/concurrency"
+)
+arm64_gate_run = "\n".join(str(s.get("run", "")) for s in compat_jobs["linux-arm64-gate"]["steps"])
+assert "-race -cpu=1,4" in arm64_gate_run and "./go/concurrency ./go/sched" in arm64_gate_run, (
+    "compat.yml linux-arm64-gate must run ARM64 TSan -race -cpu=1,4 on ./go/concurrency ./go/sched"
+)
+print(f"PASS [compat-tsan & high-density concurrency gates]: wired in compat.yml, ci_compat_tsan.sh ({len(tsan_list)} pkgs), ci_curated_gate.sh, and linux-arm64-gate")
+
+# Verify minimal macOS runner policy: no macOS job runs on push or pull_request, and no macOS matrix fan-out.
 for jname, jcfg in compat_jobs.items():
     runs_on = str(jcfg.get("runs-on", ""))
     if "macos" in runs_on.lower():
         jif = str(jcfg.get("if", ""))
-        assert "schedule" in jif and "push" not in jif, (
-            f"macOS job {jname!r} must only run on schedule/workflow_dispatch, not push: {jif!r}"
+        assert "schedule" in jif and "workflow_dispatch" in jif and "push" not in jif and "pull_request" not in jif, (
+            f"macOS job {jname!r} must only run on schedule/workflow_dispatch (never push or pull_request): {jif!r}"
         )
         assert "matrix" not in (jcfg.get("strategy") or {}), (
             f"macOS job {jname!r} must not fan out a matrix"
         )
-print("PASS [compat.yml macOS policy]: zero macOS jobs on push, no macOS matrix fan-out")
+print("PASS [compat.yml macOS policy]: zero macOS jobs on push/pull_request, no macOS matrix fan-out")
 
 # Verify ci_compat_goroot.sh --print-xfail produces valid YAML with zero duplicates and zero overlap with notapplicable.yaml.
 xfail_proc = subprocess.run(
@@ -459,12 +655,15 @@ for entry in merged_xfail["xfails"]:
     assert na_key not in na_keys, f"goroot xfail overlaps notapplicable.yaml: {na_key}"
 print(f"PASS [compat goroot xfail overlay]: {len(seen_xf)} xfails, zero duplicates, zero notapplicable overlap")
 
-# Verify ci_compat_std.sh deterministic shard coverage across Unix (4 shards) and Windows (3 shards).
+# Verify ci_compat_std.sh deterministic shard coverage across Unix (4 shards) and Windows (3 shards),
+# plus intentionally empty shard handling (using system /bin/bash on macOS to cover Bash 3.2).
+STD_SHARD_BASH = "/bin/bash" if (sys.platform == "darwin" and os.access("/bin/bash", os.X_OK)) else "bash"
+
 def check_std_sharding(mode, shards, goos, expected_excluded):
     all_assigned = []
     for s in range(1, shards + 1):
         cmd = [
-            "bash", os.path.join(root, "chore/ci_compat_std.sh"),
+            STD_SHARD_BASH, os.path.join(root, "chore/ci_compat_std.sh"),
             "--mode", mode, "--shard", str(s), "--shards", str(shards), "--list-only",
         ]
         if s == shards:
@@ -503,11 +702,42 @@ def check_std_sharding(mode, shards, goos, expected_excluded):
         assert "./windows" in assigned_set, "windows mode must include ./windows"
     else:
         assert "./std/runtime/abicall" in assigned_set, "unix mode must include ./std/runtime/abicall"
+        assert "./go/sched" in assigned_set, "unix mode must include ./go/sched"
     assert "./std/runtime/pprof" in assigned_set, f"{mode} mode must include ./std/runtime/pprof"
-    print(f"PASS [compat std sharding {mode}]: {shards} shards, {len(actual_std)} std pkgs + {len(assigned_set) - len(actual_std)} non-std pkgs, zero dupes/drops")
+
+    empty_proc = subprocess.run(
+        [
+            STD_SHARD_BASH, os.path.join(root, "chore/ci_compat_std.sh"),
+            "--mode", mode, "--shard", "500", "--shards", "500", "--list-only",
+        ],
+        env=env, capture_output=True, text=True,
+    )
+    assert empty_proc.returncode == 0 and empty_proc.stdout.strip() == "", (
+        f"{mode} empty shard 500/500 failed under {STD_SHARD_BASH}: "
+        f"rc={empty_proc.returncode} out={empty_proc.stdout!r} err={empty_proc.stderr!r}"
+    )
+    print(f"PASS [compat std sharding {mode}]: {shards} shards + empty shard ({STD_SHARD_BASH}), {len(actual_std)} std pkgs + {len(assigned_set) - len(actual_std)} non-std pkgs, zero dupes/drops")
 
 check_std_sharding("unix", 4, "linux", set())
 check_std_sharding("windows", 3, "windows", set())
+
+# Also verify ci_compat_std.sh --mode windows when GOOS/GOARCH are unset (exercises env GOOS=windows path).
+win_unset_env = os.environ.copy()
+win_unset_env.pop("GOOS", None)
+win_unset_env.pop("GOARCH", None)
+win_unset_env["GOWORK"] = "off"
+win_unset_proc = subprocess.run(
+    [
+        STD_SHARD_BASH, os.path.join(root, "chore/ci_compat_std.sh"),
+        "--mode", "windows", "--list-only",
+    ],
+    env=win_unset_env, capture_output=True, text=True,
+)
+assert win_unset_proc.returncode == 0 and "./windows" in win_unset_proc.stdout.splitlines(), (
+    f"windows mode with unset GOOS failed under {STD_SHARD_BASH}: "
+    f"rc={win_unset_proc.returncode} err={win_unset_proc.stderr!r}"
+)
+print(f"PASS [compat std windows unset GOOS ({STD_SHARD_BASH})]: ./windows discovered cleanly")
 
 # Verify native CGO_ENABLED=1 and CGO_ENABLED=0 `go list` under test/ never fail on non-cgo .c files.
 for cgo_val in ("1", "0"):
@@ -721,6 +951,141 @@ assert cmds[1].startswith("release create v1.2.0 --generate-notes --verify-tag .
 assert "--prerelease" not in cmds[1]
 assert outs.get("created") == "true"
 print("PASS [release.yml publish unit tests]: existing-release clobber upload, new prerelease create, and new stable create verified")
+
+# 9) Verify PR/push cache parity in ci.yml (no pre-run push wipe; unique scopes; post-run ci_prune_cache.sh).
+ci_raw = open(os.path.join(root, ".github/workflows/ci.yml"), encoding="utf-8").read()
+assert "mindepth 1 -delete" not in ci_raw, "ci.yml must not wipe LLGO_CACHE before push runs (breaks PR/push parity)"
+assert "ci_prune_cache.sh" in ci_raw, "ci.yml must prune stale push cache via chore/ci_prune_cache.sh after runs"
+cache_scopes = []
+want_cache_jobs = {"linux", "linux-e2e", "linux-gate", "macos", "macos-gate", "windows", "windows-gate"}
+seen_cache_jobs = set()
+for jname, jcfg in jobs.items():
+    jrun = "\n".join(str(s.get("run", "")) for s in (jcfg.get("steps") or []))
+    for st in jcfg.get("steps") or []:
+        if st.get("uses") == "./.github/actions/setup-llgo-cache":
+            seen_cache_jobs.add(jname)
+            w = st.get("with") or {}
+            cache_scopes.append(w.get("scope"))
+            assert w.get("mode") == "${{ github.event_name == 'pull_request' && 'restore' || 'both' }}", (
+                f"{jname} setup-llgo-cache mode must preserve PR/push parity, got {w.get('mode')!r}"
+            )
+            assert "ci_prune_cache.sh" in jrun, f"{jname} must prune stale push cache via ci_prune_cache.sh"
+assert seen_cache_jobs == want_cache_jobs, f"cache jobs={sorted(seen_cache_jobs)} want={sorted(want_cache_jobs)}"
+assert len(cache_scopes) == len(set(cache_scopes)), f"duplicate setup-llgo-cache scopes in ci.yml: {cache_scopes}"
+with tempfile.TemporaryDirectory() as td:
+    cdir = os.path.join(td, "cache")
+    os.makedirs(os.path.join(cdir, "olddir"), exist_ok=True)
+    os.makedirs(os.path.join(cdir, "newdir"), exist_ok=True)
+    oldf = os.path.join(cdir, "olddir", "stale.bin")
+    with open(oldf, "wb") as fh:
+        fh.write(b"x" * (2 * 1024 * 1024))
+    mark = os.path.join(td, "cache.mark")
+    open(mark, "wb").close()
+    os.utime(oldf, (1700000000, 1700000000))
+    os.utime(mark, (1700000100, 1700000100))
+    newf = os.path.join(cdir, "newdir", "fresh.bin")
+    with open(newf, "wb") as fh:
+        fh.write(b"y" * 1024)
+    os.utime(newf, (1700000200, 1700000200))
+    subprocess.run(["bash", os.path.join(root, "chore/ci_prune_cache.sh"), cdir, mark, "1"], check=True)
+    assert not os.path.exists(oldf), "stale file must be pruned when over threshold"
+    assert not os.path.exists(os.path.join(cdir, "olddir")), "empty stale dir must be pruned"
+    assert os.path.exists(newf), "fresh file newer than mark must be preserved"
+print("PASS [ci.yml cache parity & ci_prune_cache.sh]: verified")
+
+# 10) Bash 3.2 compatibility & syntax check for every `shell: bash` run block in ci.yml.
+import re as _re
+bash_blocks = 0
+for jname, jcfg in jobs.items():
+    for idx, st in enumerate(jcfg.get("steps") or []):
+        if st.get("shell") != "bash" or "run" not in st:
+            continue
+        bash_blocks += 1
+        script = str(st["run"])
+        step_label = f"{jname}.steps[{idx}]({st.get('name', '')})"
+        # Bash 3.2 (macOS /bin/bash) rejects heredocs inside process substitutions (< <(... <<...)).
+        for m in _re.finditer(r"<\s*<\(", script):
+            rest = script[m.start():]
+            # Find matching ')' for the process substitution at a conservative depth scan.
+            depth = 0
+            end_pos = len(rest)
+            for pos in range(rest.index("("), len(rest)):
+                ch = rest[pos]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = pos + 1
+                        break
+            chunk = rest[:end_pos]
+            assert "<<" not in chunk, (
+                f"{step_label} puts a heredoc inside process substitution (< <(...)), which breaks macOS Bash 3.2:\n{chunk[:200]}"
+            )
+        # Bare `trap 'rm -rf "$TMP_DIR"' EXIT` masks Bash 3.2 set -u failures with exit 0.
+        assert "trap 'rm -rf \"$TMP_DIR\"' EXIT" not in script, (
+            f"{step_label} must use cleanup() + STEP_OK EXIT trap so Bash 3.2 preserves non-zero exit codes"
+        )
+        if "trap cleanup EXIT" in script:
+            assert "STEP_OK=0" in script and "STEP_OK=1" in script, (
+                f"{step_label} cleanup trap must guard with STEP_OK=0 .. STEP_OK=1"
+            )
+        # Validate bash syntax via `bash -n` (and system `/bin/bash -n` on macOS).
+        sanitized = _re.sub(r"\$\{\{[^}]*\}\}", "GA_EXPR", script)
+        chk = subprocess.run(["bash", "-n"], input=sanitized, capture_output=True, text=True)
+        assert chk.returncode == 0, f"{step_label} failed bash -n:\n{chk.stderr}"
+        if sys.platform == "darwin" and os.access("/bin/bash", os.X_OK):
+            chk32 = subprocess.run(["/bin/bash", "-n"], input=sanitized, capture_output=True, text=True)
+            assert chk32.returncode == 0, f"{step_label} failed /bin/bash -n:\n{chk32.stderr}"
+assert bash_blocks > 0
+# Verify macos-gate includes a real system /bin/bash (Bash 3.2) regression check for chore/ci_compat_std.sh.
+bash32_steps = [
+    s for s in jobs["macos-gate"]["steps"]
+    if "/bin/bash" in str(s.get("run", "")) and "ci_compat_std.sh" in str(s.get("run", ""))
+]
+assert len(bash32_steps) == 1, (
+    f"macos-gate must have a dedicated system /bin/bash (Bash 3.2) ci_compat_std.sh regression step, found {len(bash32_steps)}"
+)
+bash32_run = str(bash32_steps[0].get("run", ""))
+assert "/bin/bash --version" in bash32_run and "version 3.2." in bash32_run, (
+    "macos-gate Bash 3.2 step must check system /bin/bash version 3.2 on Darwin"
+)
+assert "/bin/bash -n" in bash32_run and "chore/ci_*.sh" in bash32_run, (
+    "macos-gate Bash 3.2 step must syntax-check chore/ci_*.sh with /bin/bash -n"
+)
+assert "--mode unix" in bash32_run and "--shards 4" in bash32_run and "--list-only" in bash32_run, (
+    "macos-gate Bash 3.2 step must run ci_compat_std.sh unix sharding under /bin/bash"
+)
+assert "./go/sched" in bash32_run and "^\\./std/" in bash32_run, (
+    "macos-gate Bash 3.2 step must verify ./go/sched and ./std/* across unix shards"
+)
+assert "--shard 500 --shards 500 --list-only" in bash32_run, (
+    "macos-gate Bash 3.2 step must verify empty shard 500/500 exits 0 with empty output under /bin/bash"
+)
+if os.access("/bin/bash", os.X_OK):
+    b32_proc = subprocess.run(
+        ["/bin/bash", "-c", bash32_run],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    assert b32_proc.returncode == 0, (
+        f"macos-gate Bash 3.2 regression step failed under /bin/bash: rc={b32_proc.returncode}\n"
+        f"stdout={b32_proc.stdout}\nstderr={b32_proc.stderr}"
+    )
+print("PASS [macos-gate Bash 3.2 regression check]: wired in ci.yml and verified under /bin/bash")
+# Verify fail-closed package count guards exist on macos, linux, and linux-e2e.
+assert '"${#ORDERED_PKGS[@]}" -ne "${#PKGS[@]}"' in macos_run, "macos must assert ORDERED_PKGS count matches PKGS"
+assert '"${#PKGS[@]}" -eq 0' in macos_run, "macos must fail closed when zero packages are discovered"
+assert '"${#RACE_PKGS[@]}" -ne $((${#PKGS[@]} - 1))' in linux_run, "linux must assert RACE_PKGS count matches PKGS-1"
+assert '"${#E2E_PKGS[@]}" -eq 0' in linux_e2e_run, "linux-e2e must fail closed when zero E2E packages are discovered"
+# Verify Linux e2b OOM safeguards: bounded Pass 1 (-p 4 -parallel 4), Pass 2 (-parallel 4), and Pass 3 (keep GOMEMLIMIT).
+assert "-race -buildvcs=false -count=1 -p 4 -parallel 4" in linux_run, "linux Pass 1 must bound -race concurrency to -p 4 -parallel 4"
+assert "-parallel 4 -timeout 20m ./internal/runtime/overlay" in linux_run and "PASS2_PAR=8" not in linux_run, (
+    "linux Pass 2 overlay must stay bounded at -parallel 4 on e2b sandboxes"
+)
+assert "unset GOMEMLIMIT" not in linux_run, "linux Pass 3 must keep GOMEMLIMIT bounded on e2b sandboxes"
+print(f"PASS [ci.yml bash 3.2 compatibility & bash -n]: {bash_blocks} bash steps + fail-closed package guards + Linux e2b RSS bounds verified")
 PYEOF
 fi
 

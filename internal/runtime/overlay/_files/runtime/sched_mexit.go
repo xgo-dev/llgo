@@ -36,7 +36,11 @@ func rtCallerMustHandoffSpawn() bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtSpawnHandoffPush(mp *mState) bool {
-	if mp == nil || rtAtomicLoadSeq32(&rtSysmonStarted) == 0 {
+	// Require rtSysmonStarted == 2 (sysmon OS thread confirmed started) so an
+	// in-flight/failed osThreadStart or test-suppressed sysmon (state 1) never
+	// strands an unstarted worker mState in rtSpawnHandoffHead and leaks
+	// rtSpawningMs.
+	if mp == nil || rtAtomicLoadSeq32(&rtSysmonStarted) != 2 {
 		return false
 	}
 	rtSpawnHandoffLock.lock()
@@ -55,10 +59,23 @@ func rtSpawnHandoffPush(mp *mState) bool {
 //go:nosplit
 //go:nowritebarrierrec
 func rtStartWorkerMThread(entry unsafe.Pointer, mp *mState) bool {
-	if rtCallerMustHandoffSpawn() {
-		return rtSpawnHandoffPush(mp)
+	if rtDSimOn {
+		dsimPreSpawnWorker(mp)
 	}
-	return osThreadStart(entry, unsafe.Pointer(mp))
+	var ok bool
+	if rtCallerMustHandoffSpawn() {
+		ok = rtSpawnHandoffPush(mp)
+	} else {
+		ok = osThreadStart(entry, unsafe.Pointer(mp))
+	}
+	if rtDSimOn {
+		if ok {
+			dsimWaitWorkerSpawned(mp)
+		} else {
+			dsimCancelSpawnWorker(mp)
+		}
+	}
+	return ok
 }
 
 // rtDrainSpawnHandoffs runs exclusively on the clean sysmon template thread
@@ -84,6 +101,9 @@ func rtDrainSpawnHandoffs() {
 		rtSpawnHandoffLock.unlock()
 
 		if entry == nil || !osThreadStart(entry, unsafe.Pointer(mp)) {
+			if rtDSimOn {
+				dsimCancelSpawnWorker(mp)
+			}
 			rtFreeUnstartedWorkerM(mp)
 			rtAtomicXadd32(&rtActiveWorkers, -1)
 			rtAtomicXadd32(&rtSpawningMs, -1)
@@ -149,10 +169,14 @@ func rtRecycleExitedWorkerM(mp *mState) {
 	if mp == nil || mp.id <= 0 || !mp.registered {
 		return
 	}
-	gcWorkerMLock.lock()
+	lockM := gTLS.m
+	if lockM == mp {
+		lockM = nil
+	}
+	gcWorkerMLock.lockWithM(lockM)
 	mp.pWaitNext = gcWorkerMExitedHead
 	gcWorkerMExitedHead = uintptr(unsafe.Pointer(mp))
-	gcWorkerMLock.unlock()
+	gcWorkerMLock.unlockWithM(lockM)
 }
 
 // rtPopRecycledWorkerM pops and resets a previously exited worker mState
@@ -173,7 +197,6 @@ func rtPopRecycledWorkerM() *mState {
 	mp.pWaitPrev = 0
 	gcWorkerMLock.unlock()
 
-	mp.isMain = false
 	mp.spinning = false
 	mp.activeLoop = false
 	mp.inWorkerLoop = false
@@ -187,15 +210,11 @@ func rtPopRecycledWorkerM() *mState {
 	rtAtomicStoreRelaxed32(&mp.parkFutex, 0)
 	mp.schedPollTicks = 0
 	rtAtomicStoreRelaxed32(&mp.syscallTick, 0)
-	mp.sysmonSyscallTick = 0
 	rtAtomicStoreSeq32(&mp.retakePending, 0)
 	rtAtomicStoreSeq32(&mp.inSyscallDetached, 0)
-	mp.sysmonInCSince = 0
 	rtAtomicStoreRelaxed32(&mp.preemptRunSeq, 0)
 	rtAtomicStoreSeq32(&mp.preemptState, rtPreemptStateClear)
 	rtAtomicStoreRelaxed32(&mp.preemptInStepG, 0)
-	mp.preemptLastSeq = 0
-	mp.preemptSinceNs = 0
 	mp.goidCache = 0
 	mp.goidCacheEnd = 0
 	mp.stackLo = 0
@@ -214,14 +233,14 @@ func rtPopRecycledWorkerM() *mState {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtExitWorkerMPrepare(mp *mState) {
 	if mp == nil || mp.isMain || mp.id <= 0 {
 		return
 	}
 	rtStopSpinning(mp, false)
 	rtPreemptClearM(mp)
-	mp.preemptInStepG = 0
-	mp.preemptSinceNs = 0
+	rtAtomicStoreRelaxed32(&mp.preemptInStepG, 0)
 	mp.lockedThread = 0
 	// Keep mp.exitAfterG == 1 through rtExitWorkerMFinish so any rtWakeP
 	// spawn delegates to the clean sysmon template thread rather than cloning
@@ -253,6 +272,7 @@ func rtExitWorkerMPrepare(mp *mState) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtExitWorkerMFinish(mp *mState) {
 	if mp == nil || mp.isMain || mp.id <= 0 {
 		return

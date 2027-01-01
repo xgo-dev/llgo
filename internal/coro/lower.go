@@ -166,6 +166,9 @@ func lowerPreparedFunc(
 		if err := lowerSingleBodyFunc(work, fn, plan, *helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
 			return fmt.Errorf("coro: lower single-body %s: %w", fn.Sym(), err)
 		}
+		if err := verifyLoweredCoroFrameStores(work.Func(fn.Sym()), framePtrTID); err != nil {
+			return err
+		}
 	} else {
 		plan.layout.resumeSym = allocateResumeSym(baseOccupied, fn.Sym(), false)
 		if err := lowerInitialFunc(work, fn, plan, *helpers, framePtrTID, slotTIDs); err != nil {
@@ -173,6 +176,12 @@ func lowerPreparedFunc(
 		}
 		if err := buildResumeFunc(work, fn, plan, *helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
 			return fmt.Errorf("coro: build resume %s: %w", fn.Sym(), err)
+		}
+		if err := verifyLoweredCoroFrameStores(work.Func(fn.Sym()), framePtrTID); err != nil {
+			return err
+		}
+		if err := verifyLoweredCoroFrameStores(work.Func(plan.layout.resumeSym), framePtrTID); err != nil {
+			return err
 		}
 	}
 

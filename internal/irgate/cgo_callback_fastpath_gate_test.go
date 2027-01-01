@@ -34,10 +34,14 @@ type QsortCmp func(a, b unsafe.Pointer) int32
 func cQsort(base unsafe.Pointer, num, size uintptr, cmp QsortCmp)
 
 var sinkPtr *int32
+var gateBias int32 = 1
 var gateCh chan int32
 
 //export ExportGateAdd
 func ExportGateAdd(a, b int32) int32 { return a + b }
+
+//export ExportGateGlobal
+func ExportGateGlobal(a int32) int32 { return a + gateBias }
 
 func cmpHelper(a, b unsafe.Pointer) int32 {
 	return *(*int32)(a) - *(*int32)(b)
@@ -95,7 +99,7 @@ func main() {
 	cQsort(unsafe.Pointer(&vals[0]), uintptr(len(vals)), unsafe.Sizeof(int32(0)), panicNonLeafCmp)
 	cQsort(unsafe.Pointer(&vals[0]), uintptr(len(vals)), unsafe.Sizeof(int32(0)), suspendNonLeafCmp)
 	cQsort(unsafe.Pointer(&vals[0]), uintptr(len(vals)), unsafe.Sizeof(int32(0)), runtimeNonLeafCmp)
-	println("GATE_OK", ExportGateAdd(vals[0], vals[4]))
+	println("GATE_OK", ExportGateAdd(vals[0], vals[4])+ExportGateGlobal(0)-1)
 }
 `)
 
@@ -105,7 +109,6 @@ func main() {
 		OptLevel:  build.OptO2,
 		GCProfile: "precise",
 		CoroMode:  "stackless",
-		CacheDir:  sharedE2ECache(t),
 	}, false, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages(-O2): %v", err)
@@ -169,10 +172,21 @@ func main() {
 		}
 	}
 
-	// 3. Exported C-ABI wrapper passes expectInC=0.
+	// 3a. Pure scalar leaf //export uses zero-guard direct fast path.
 	expFn := mod.funcs["ExportGateAdd"]
-	if expFn == nil || !strings.Contains(expFn.raw, `"runtime.cgocallbackEnter"(i32 0,`) {
-		t.Fatalf("ExportGateAdd must pass expectInC=0 to runtime.cgocallbackEnter:\n%v", expFn)
+	if expFn == nil {
+		t.Fatal("missing ExportGateAdd in -O2 IR")
+	}
+	for _, forbidden := range []string{"runtime.cgocallbackEnter", "runtime.cgocallbackExit", "runtime.cgocallbackUnwind", "runtime.tlsPtr"} {
+		if strings.Contains(expFn.raw, forbidden) {
+			t.Errorf("ExportGateAdd must not call %s:\n%s", forbidden, expFn.raw)
+		}
+	}
+
+	// 3b. Global-reading //export wrapper retains expectInC=0 guard.
+	expGlob := mod.funcs["ExportGateGlobal"]
+	if expGlob == nil || !strings.Contains(expGlob.raw, `"runtime.cgocallbackEnter"(i32 0,`) {
+		t.Fatalf("ExportGateGlobal must pass expectInC=0 to runtime.cgocallbackEnter:\n%v", expGlob)
 	}
 
 	// 4. Compile & execute the -O2 binary and verify host ASM of pure-leaf $ctram.cdecl.

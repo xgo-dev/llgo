@@ -595,6 +595,13 @@ type proveVerifier struct {
 	err   error
 }
 
+func maybeNewProveVerifier(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, loops []*ssa.Loop, ivFacts map[ssa.BlockID][]indVarFact) *proveVerifier {
+	if !goir.VerifyEnabled() {
+		return nil
+	}
+	return newProveVerifier(fn, dt, rpo, loops, ivFacts)
+}
+
 func newProveVerifier(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, loops []*ssa.Loop, ivFacts map[ssa.BlockID][]indVarFact) *proveVerifier {
 	pv := &proveVerifier{
 		fn:    fn,
@@ -603,6 +610,28 @@ func newProveVerifier(fn goir.Func, dt *ssa.DomTree, rpo []ssa.BlockID, loops []
 	}
 	pv.err = verifyIndVarFacts(fn, dt, loops, ivFacts)
 	return pv
+}
+
+func (pv *proveVerifier) checkNilElim(ft *factsTable, bid ssa.BlockID, pos int, site, ptr, resPtr ssa.ValueID) {
+	if pv == nil || pv.err != nil {
+		return
+	}
+	arg := ptr
+	if !ft.isNonNil(ptr) {
+		arg = resPtr
+	}
+	pv.check(ft, WitnessNilCheck, bid, pos, site, arg, ssa.NoValue, ssa.NoValue)
+}
+
+func (pv *proveVerifier) checkBoundsElim(ft *factsTable, bid ssa.BlockID, pos int, site, idx, length, canonLen ssa.ValueID) {
+	if pv == nil || pv.err != nil {
+		return
+	}
+	provedLen := length
+	if !ft.isInBounds(idx, length) {
+		provedLen = canonLen
+	}
+	pv.check(ft, WitnessBoundsCheck, bid, pos, site, idx, provedLen, ssa.NoValue)
 }
 
 func (pv *proveVerifier) check(ft *factsTable, kind CheckWitnessKind, bid ssa.BlockID, pos int, site, a0, a1, a2 ssa.ValueID) {

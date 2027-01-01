@@ -658,3 +658,19 @@ func minSignedForType(t goir.Type) int64 {
 	}
 	return math.MinInt64
 }
+
+func scanInterestingProveOps(fn goir.Func, rpo []ssa.BlockID) (interesting, hasCheckOrIndex bool) {
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			switch fn.Value(b.ValueID(vi)).Op() {
+			case goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
+				goir.OpIndexAddr, goir.OpStringIndex:
+				return true, true
+			case goir.OpLoad, goir.OpStore, goir.OpIfaceCall, goir.OpCallIndirect:
+				interesting = true
+			}
+		}
+	}
+	return interesting, false
+}

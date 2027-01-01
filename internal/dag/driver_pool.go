@@ -4,6 +4,7 @@ import (
 	"context"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
@@ -16,16 +17,21 @@ const (
 	// High-bit priority bands packed into prioritySem weights (higher wakes
 	// first). Every CPU-bound step shares one GOMAXPROCS-bounded cpuSem so
 	// total concurrent workers never oversubscribe the machine while critical
-	// work (test_exec, link, frontend, midend, heavy shared stdlib) runs first.
-	cpuWeightMask         int64 = (1 << 36) - 1
-	cpuAffinityMask       int64 = (1 << 12) - 1
-	cpuPrioExec           int64 = 7 << 48
-	cpuPrioLink           int64 = 6 << 48
-	cpuPrioFront          int64 = 5 << 48
-	cpuPrioMidEnd         int64 = 4 << 48
-	cpuPrioHeavyCodegen   int64 = 3 << 48
-	cpuPrioNormalCodegen  int64 = 2 << 48
-	sharedHeavyShardFloor int64 = 32768
+	// work (test_exec, link, frontend export, GoIR, solo codegen, midend)
+	// runs first.
+	cpuWeightMask          int64 = (1 << 36) - 1
+	cpuAffinityMask        int64 = (1 << 12) - 1
+	cpuPrioExec            int64 = 9 << 48
+	cpuPrioLink            int64 = 8 << 48
+	cpuPrioFrontExport     int64 = 7 << 48
+	cpuPrioFront           int64 = cpuPrioFrontExport
+	cpuPrioFrontGoIR       int64 = 6 << 48
+	cpuPrioCriticalCodegen int64 = 5 << 48
+	cpuPrioMidEnd          int64 = 4 << 48
+	cpuPrioHeavyCodegen    int64 = 3 << 48
+	cpuPrioNormalCodegen   int64 = 2 << 48
+	sharedHeavyShardFloor  int64 = 32768
+	criticalShardFloor     int64 = 262144
 )
 
 func packCPUPriority(band int64, affinity int, weight int64) int64 {
@@ -35,6 +41,9 @@ func packCPUPriority(band int64, affinity int, weight int64) int64 {
 }
 
 func codegenCPUPriority(isShared bool, pkgAffinity int, taskWeight int64) int64 {
+	if taskWeight >= criticalShardFloor {
+		return packCPUPriority(cpuPrioCriticalCodegen, 0, taskWeight)
+	}
 	if taskWeight >= sharedHeavyShardFloor {
 		return packCPUPriority(cpuPrioHeavyCodegen, 0, taskWeight)
 	}
@@ -49,8 +58,48 @@ func codegenCPUPriority(isShared bool, pkgAffinity int, taskWeight int64) int64 
 	return packCPUPriority(cpuPrioNormalCodegen, aff, taskWeight)
 }
 
+// midendGuardCap sizes concurrent in-process midend+lower capacity based on
+// workerCap and host RAM so multi-core hosts saturate during ramp-up and L3
+// cache-hit lowers while low-RAM containers remain strictly bounded.
 func midendGuardCap(workerCap int) int {
-	return max(min(max(workerCap/4, 2), 4), 1)
+	return midendGuardCapForLimit(workerCap, effectiveNativeCodegenMemLimit())
+}
+
+func midendGuardCapForLimit(workerCap int, memLimit int64) int {
+	w := max(workerCap, 1)
+	if memLimit > 0 && memLimit <= giantShardLowMemLimit {
+		return max(min(max(w/4, 2), 4), 1)
+	}
+	return w
+}
+
+// midendGuardSlots reserves weighted midGuard slots for GoIR packages in
+// in-process mode. Giant/heavy packages stay strictly capped to protect peak
+// Go heap RSS, while normal packages burst up to full workerCap when cpuSem
+// has idle cores (ramp-up and L3 cache-hit lowering) and throttle back when
+// LLVM shards already saturate cpuSem.
+func midendGuardSlots(midCap int, memEstBytes int64, isExec bool, cpuInUse, cpuCap int) int {
+	if isExec || midCap <= 1 {
+		return 1
+	}
+	switch {
+	case memEstBytes >= 16<<20:
+		return min(max(midCap/2, 2), midCap)
+	case memEstBytes >= 4<<20:
+		return min(max(midCap/4, 2), midCap)
+	case cpuCap > 2 && cpuInUse >= cpuCap-2:
+		return min(max(midCap/4, 2), midCap)
+	default:
+		return 1
+	}
+}
+
+func frontInFlightCap(workerCap int) int {
+	w := max(workerCap, 1)
+	if w == 1 {
+		return 1
+	}
+	return w + min(max(w/4, 1), 4)
 }
 
 func linkGuardCap(workerCap int) int {
@@ -71,47 +120,74 @@ type frontFlightResult struct {
 }
 
 type frontFlightCall struct {
-	done chan struct{}
-	res  frontFlightResult
+	l1Ready chan struct{}
+	l1Once  sync.Once
+	l1      *l1Entry
+	done    chan struct{}
+	res     frontFlightResult
+}
+
+func (c *frontFlightCall) publishL1(l1 *l1Entry) {
+	if l1 == nil {
+		return
+	}
+	c.l1Once.Do(func() {
+		c.l1 = l1
+		close(c.l1Ready)
+	})
 }
 
 // frontFlight deduplicates concurrent frontend compilation of identical
 // (l1Key, l2Key) packages across parallel test or build sessions sharing one
-// Driver, avoiding redundant cold stdlib parsing and GoIR construction without
-// serializing packages behind a warm-up barrier.
+// Driver, publishing L1 export data as soon as type checking finishes so
+// downstream importers unblock before GoIR construction completes.
 type frontFlight struct {
 	mu       sync.Mutex
 	inFlight map[frontFlightKey]*frontFlightCall
 }
 
-func (f *frontFlight) Do(key frontFlightKey, buildFn func() frontFlightResult) (frontFlightResult, bool) {
+func (f *frontFlight) Start(key frontFlightKey, buildFn func(onL1 func(*l1Entry)) frontFlightResult) (*frontFlightCall, bool) {
 	f.mu.Lock()
 	if f.inFlight == nil {
 		f.inFlight = make(map[frontFlightKey]*frontFlightCall)
 	}
 	if c, ok := f.inFlight[key]; ok {
 		f.mu.Unlock()
-		<-c.done
-		return c.res, true
+		return c, true
 	}
-	c := &frontFlightCall{done: make(chan struct{})}
+	c := &frontFlightCall{
+		l1Ready: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
 	f.inFlight[key] = c
 	f.mu.Unlock()
 
-	completed := false
-	defer func() {
-		if !completed {
-			c.res = frontFlightResult{err: errInFlightAborted}
-		}
-		f.mu.Lock()
-		delete(f.inFlight, key)
-		f.mu.Unlock()
-		close(c.done)
+	go func() {
+		completed := false
+		defer func() {
+			if !completed {
+				c.res = frontFlightResult{err: errInFlightAborted}
+			}
+			if c.res.l1 != nil {
+				c.publishL1(c.res.l1)
+			}
+			f.mu.Lock()
+			delete(f.inFlight, key)
+			f.mu.Unlock()
+			close(c.done)
+		}()
+		c.res = buildFn(c.publishL1)
+		completed = true
 	}()
+	return c, false
+}
 
-	c.res = buildFn()
-	completed = true
-	return c.res, false
+func (f *frontFlight) Do(key frontFlightKey, buildFn func() frontFlightResult) (frontFlightResult, bool) {
+	c, shared := f.Start(key, func(func(*l1Entry)) frontFlightResult {
+		return buildFn()
+	})
+	<-c.done
+	return c.res, shared
 }
 
 // buildWorkerPool coordinates one unified GOMAXPROCS-bounded CPU semaphore
@@ -223,6 +299,151 @@ func (d *Driver) acquireLinkSlot(ctx context.Context, pool *buildWorkerPool) (fu
 	}, nil
 }
 
+func (d *Driver) lookupCachedFrontPkg(
+	cfg build.Config,
+	diskCache *DiskCache,
+	pkgPath string,
+	srcDigest, l1Key, l2Key [32]byte,
+	srcBytes int64,
+) (*l1Entry, *l2Entry, bool) {
+	useMemCache := d.usesDriverMemCache(cfg, diskCache)
+	if useMemCache {
+		if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
+			if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
+				return l1, l2, true
+			}
+		}
+	}
+	if diskL1, ok1 := loadDiskL1(diskCache, l1Key); ok1 {
+		if diskL2, ok2 := loadDiskL2Index(diskCache, l2Key); ok2 {
+			l2 := newL2EntryFromDisk(pkgPath, srcDigest, l2Key, diskL2)
+			if l2.srcBytes <= 0 {
+				l2.srcBytes = srcBytes
+			}
+			if useMemCache {
+				d.l1Cache.Put(l1Key, diskL1, 256)
+				d.l2Cache.Put(l2Key, l2, 1024)
+			}
+			return diskL1, l2, true
+		}
+	}
+	return nil, nil, false
+}
+
+// startDecoupledFrontPkg starts a frontend compile via frontFlight, releasing
+// cpuSem and publishing L1 export data immediately after type checking so
+// downstream importers unblock before GoIR construction runs.
+func (d *Driver) startDecoupledFrontPkg(
+	ctx context.Context,
+	cfg build.Config,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	diskCache *DiskCache,
+	diskWriter *asyncDiskWriter,
+	effectiveOverlay map[string][]byte,
+	ovIdx *overlayIndex,
+	pkgNode *packages.GraphNode,
+	pkgPath string,
+	srcDigest, l1Key, l2Key [32]byte,
+	srcBytes int64,
+	depLookup depExportLookup,
+	preParsed *parsedNodeFiles,
+	cpuSem *prioritySem,
+	exportPrio int64,
+	goirPrio int64,
+	trace *traceRecorder,
+) (*frontFlightCall, bool) {
+	useMemCache := d.usesDriverMemCache(cfg, diskCache)
+	buildFn := func(onL1 func(*l1Entry)) frontFlightResult {
+		if useMemCache {
+			if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
+				if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
+					onL1(l1)
+					return frontFlightResult{l1: l1, l2: l2}
+				}
+			}
+		}
+		var releaseCPU func()
+		if cpuSem != nil {
+			rel, aerr := cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFrontExport, 0, exportPrio))
+			if aerr != nil {
+				return frontFlightResult{err: aerr}
+			}
+			releaseCPU = rel
+		}
+		curLane := trace.acquireLane()
+		defer func() {
+			if curLane > 0 {
+				trace.releaseLane(curLane)
+			}
+			if releaseCPU != nil {
+				releaseCPU()
+			}
+		}()
+
+		var hook frontExportTransition
+		if !d.isExecCompiler() {
+			hook = func(data []byte, hash [32]byte, s1Start time.Time) (int, time.Time, traceSpanRef, error) {
+				s1End := time.Now()
+				s1Ref := trace.recordSpan("stage1:"+pkgPath, "stage1", curLane, s1Start, s1End, map[string]any{"pkg": pkgPath})
+				if curLane > 0 {
+					trace.releaseLane(curLane)
+					curLane = 0
+				}
+				if releaseCPU != nil {
+					releaseCPU()
+					releaseCPU = nil
+				}
+				onL1(&l1Entry{
+					exportData: data,
+					exportHash: hash,
+					goVersion:  pkgNode.GoVersion,
+				})
+				if cpuSem != nil {
+					rel2, aerr := cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFrontGoIR, 0, goirPrio))
+					if aerr != nil {
+						return 0, time.Time{}, s1Ref, aerr
+					}
+					releaseCPU = rel2
+				}
+				curLane = trace.acquireLane()
+				return curLane, time.Now(), s1Ref, nil
+			}
+		}
+
+		builtL1, builtL2, pkgDiags, timings, err := d.compileStage12PackageWithHook(
+			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+			pkgNode, pkgPath, srcDigest, l2Key, srcBytes, depLookup, preParsed, trace, curLane, hook,
+		)
+		if err != nil {
+			return frontFlightResult{diags: pkgDiags, err: err}
+		}
+		pkg := builtL2.pkg
+		if useMemCache {
+			d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
+			d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		}
+		enqueueSaveDiskL1L2(diskWriter, diskCache, l1Key, l2Key, builtL1, builtL2, pkg)
+		return frontFlightResult{l1: builtL1, l2: builtL2, diags: pkgDiags, timings: timings}
+	}
+
+	if !useMemCache {
+		c := &frontFlightCall{
+			l1Ready: make(chan struct{}),
+			done:    make(chan struct{}),
+		}
+		go func() {
+			defer close(c.done)
+			c.res = buildFn(c.publishL1)
+			if c.res.l1 != nil {
+				c.publishL1(c.res.l1)
+			}
+		}()
+		return c, false
+	}
+	return d.frontFlight.Start(frontFlightKey{l1: l1Key, l2: l2Key}, buildFn)
+}
+
 // getOrCompileFrontPkg loads a package's L1/L2 frontend artifacts from memory
 // or disk cache, or compiles them once via frontFlight bounded by cpuSem.
 func (d *Driver) getOrCompileFrontPkg(
@@ -233,34 +454,24 @@ func (d *Driver) getOrCompileFrontPkg(
 	diskCache *DiskCache,
 	diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte,
-	overlayDigest [32]byte,
+	ovIdx *overlayIndex,
 	pkgNode *packages.GraphNode,
 	pkgPath string,
 	srcDigest, l1Key, l2Key [32]byte,
-	depExports func() map[string][]byte,
+	srcBytes int64,
+	depLookup depExportLookup,
 	preParsed *parsedNodeFiles,
 	cpuSem *prioritySem,
 	estBytes int64,
 	trace *traceRecorder,
 ) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, bool, error) {
-	if !cfg.ForceRebuild {
-		if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
-			if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
-				return l1, l2, nil, stage12Timings{}, false, nil
-			}
-		}
+	if l1, l2, hit := d.lookupCachedFrontPkg(cfg, diskCache, pkgPath, srcDigest, l1Key, l2Key, srcBytes); hit {
+		return l1, l2, nil, stage12Timings{}, false, nil
 	}
-	if diskL1, ok1 := loadDiskL1(diskCache, l1Key); ok1 {
-		if diskL2, ok2 := loadDiskL2Index(diskCache, l2Key); ok2 {
-			l2 := newL2EntryFromDisk(pkgPath, srcDigest, l2Key, diskL2)
-			d.l1Cache.Put(l1Key, diskL1, int64(len(diskL1.exportData))+128)
-			d.l2Cache.Put(l2Key, l2, 1024)
-			return diskL1, l2, nil, stage12Timings{}, false, nil
-		}
-	}
+	useMemCache := d.usesDriverMemCache(cfg, diskCache)
 
 	compileOnce := func() frontFlightResult {
-		if !cfg.ForceRebuild {
+		if useMemCache {
 			if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
 				if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
 					return frontFlightResult{l1: l1, l2: l2}
@@ -268,7 +479,7 @@ func (d *Driver) getOrCompileFrontPkg(
 			}
 		}
 		if cpuSem != nil {
-			release, aerr := cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFront, 0, estBytes))
+			release, aerr := cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFrontExport, 0, estBytes))
 			if aerr != nil {
 				return frontFlightResult{err: aerr}
 			}
@@ -276,21 +487,23 @@ func (d *Driver) getOrCompileFrontPkg(
 		}
 		lane := trace.acquireLane()
 		builtL1, builtL2, pkgDiags, timings, err := d.compileStage12Package(
-			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, overlayDigest,
-			pkgNode, pkgPath, srcDigest, l2Key, depExports(), preParsed, trace, lane,
+			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+			pkgNode, pkgPath, srcDigest, l2Key, srcBytes, depLookup, preParsed, trace, lane,
 		)
 		trace.releaseLane(lane)
 		if err != nil {
 			return frontFlightResult{diags: pkgDiags, err: err}
 		}
 		pkg := builtL2.pkg
-		d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
-		d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		if useMemCache {
+			d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
+			d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		}
 		enqueueSaveDiskL1L2(diskWriter, diskCache, l1Key, l2Key, builtL1, builtL2, pkg)
 		return frontFlightResult{l1: builtL1, l2: builtL2, diags: pkgDiags, timings: timings}
 	}
 
-	if cfg.ForceRebuild {
+	if !useMemCache {
 		res := compileOnce()
 		return res.l1, res.l2, res.diags, res.timings, res.err == nil, res.err
 	}

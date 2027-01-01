@@ -14,6 +14,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/opt/devirtualize"
+	"github.com/xgo-dev/llgo/internal/opt/ehlocal"
 	"github.com/xgo-dev/llgo/internal/opt/escape"
 	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/opt/preempt"
@@ -31,7 +32,9 @@ type Options struct {
 	ReadBody        inline.BodyReader        // L2-cache-backed cross-package callee body lookup for inline/devirtualize
 	ReadRuntimeBody inline.BodyReader        // Optional audited runtime helper body lookup for inline
 	DisableInline   bool                     // Honor per-package -gcflags=-l by skipping GoIR inlining
+	FastO0          bool                     // Unoptimized (-O0) non-runtime build: skip optional devirtualize and prove passes
 	OptimizeSize    bool                     // -Os/-Oz: apply size-conscious GoIR inlining discipline
+	Race            bool                     // -race: preserve //go:norace boundaries during GoIR inlining
 	Passes          []Pass                   // Optional pass list override (defaults to DefaultPasses())
 	SSAFuncDump     string                   // LLGOSSAFUNC=<sym>: dump textual IR after each pass
 	DumpWriter      io.Writer                // Output sink for SSAFuncDump
@@ -57,6 +60,9 @@ func DefaultPasses() []Pass {
 		{
 			Name: "devirtualize",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				if opts.FastO0 {
+					return nil
+				}
 				return devirtualize.Run(work, facts, devirtualize.Options{
 					GuardedWPD: true,
 					Debug:      opts.DebugOpt,
@@ -80,6 +86,7 @@ func DefaultPasses() []Pass {
 					Target:          opts.Target,
 					MaxCost:         maxCost,
 					OptimizeSize:    opts.OptimizeSize,
+					Race:            opts.Race,
 					ReadBody:        opts.ReadBody,
 					ReadRuntimeBody: opts.ReadRuntimeBody,
 					Cache:           opts.Cache,
@@ -91,6 +98,9 @@ func DefaultPasses() []Pass {
 		{
 			Name: "devirtualize-post-inline",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				if opts.FastO0 {
+					return nil
+				}
 				return devirtualize.Run(work, facts, devirtualize.Options{
 					GuardedWPD: true,
 					IfaceOnly:  true,
@@ -104,6 +114,9 @@ func DefaultPasses() []Pass {
 		{
 			Name: "prove",
 			Fn: func(work *goir.Package, _ *ipa.ProgramFacts, opts Options) error {
+				if opts.FastO0 {
+					return nil
+				}
 				return prove.Run(work, prove.Options{
 					Cache:      opts.Cache,
 					Debug:      opts.DebugProve,
@@ -118,6 +131,22 @@ func DefaultPasses() []Pass {
 					Debug:      opts.DebugOpt,
 					DiagWriter: opts.DiagWriter,
 					SpecFacts:  opts.SpecFacts,
+				})
+			},
+		},
+		{
+			Name: "ehlocal",
+			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				if opts.FastO0 || opts.DisableInline {
+					return nil
+				}
+				return ehlocal.Run(work, facts, ehlocal.Options{
+					OptimizeSize: opts.OptimizeSize,
+					Race:         opts.Race,
+					ReadBody:     opts.ReadBody,
+					Debug:        opts.DebugOpt,
+					DiagWriter:   opts.DiagWriter,
+					SpecFacts:    opts.SpecFacts,
 				})
 			},
 		},

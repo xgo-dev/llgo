@@ -1,16 +1,16 @@
 package dag
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"slices"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -66,7 +66,7 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	tyI32 := cgu.AddType(lir.PhysI32, 4, i32Align)
 	tyPtr := cgu.AddType(lir.PhysPtr, addrSize, ptrAlign)
 
-	useSwiftSelf := lower.TargetSupportsSwiftSelfTLS(spec)
+	useSwiftSelf := compiler.TargetSupportsSwiftSelfTLS(spec)
 	usesRuntimeTLS := useSwiftSelf && (opts.useRuntimeTLS || len(initSyms) > 0 || initArgsEnvSym != "" || opts.runMainSym != "" || opts.pclnLoadPolicy != 0 || opts.workerStackSize > 0)
 	var tlsSpec lir.ParamSpec
 	if useSwiftSelf {
@@ -517,7 +517,7 @@ func planExeEntryMain(
 	if gcProf.Caps().NeedsShadowRoots {
 		for _, pkgPath := range prepared.reachableOrder {
 			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasGCRoots {
-				gcRootInits = append(gcRootInits, lower.GCRootRegisterSym(pkgPath))
+				gcRootInits = append(gcRootInits, compiler.GCRootRegisterSym(pkgPath))
 			}
 		}
 	}
@@ -526,7 +526,7 @@ func planExeEntryMain(
 	if prepared.facts != nil && (prepared.facts.ProgramCaps().NeedsTypeLinks || !prepared.facts.ClosedTypeDomain()) && hasRuntimePkg {
 		for _, pkgPath := range prepared.reachableOrder {
 			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasTypelinks {
-				typelinkInits = append(typelinkInits, lower.TypelinkRegisterSym(pkgPath))
+				typelinkInits = append(typelinkInits, compiler.TypelinkRegisterSym(pkgPath))
 			}
 		}
 	}
@@ -600,10 +600,10 @@ func planExeEntryMain(
 		}
 	}
 	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && hasRtSchedMain && prepared.facts != nil {
-		if coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec); err == nil && coroMode == coro.ModeStackless {
+		if coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec); err == nil && coroMode == compiler.CoroStackless {
 			mainSym := prepared.entryPkgPath + ".main"
 			caps := prepared.facts.ProgramCaps()
-			if prepared.facts.Func(mainSym).MaySuspend() ||
+			if prepared.facts.EntryMainMaySuspend(mainSym) ||
 				(caps.RuntimeInitFlags&goir.UsesConcurrency) != 0 ||
 				cfg.PCLNLoad == build.PCLNLoadBackground ||
 				!prepared.facts.ClosedTypeDomain() {
@@ -623,6 +623,7 @@ func planExeEntryMain(
 }
 
 func (d *Driver) getOrBuildEntryMain(
+	ctx context.Context,
 	diskCache *DiskCache,
 	spec *target.Spec,
 	initSyms []string,
@@ -644,11 +645,11 @@ func (d *Driver) getOrBuildEntryMain(
 	if ref, hit := getCachedObjectRef(diskCache, key, needPCLN); hit {
 		return ref, nil
 	}
-	return d.objFlight.Do(key, func() (ArtifactRef, error) {
+	return d.doObjFlight(diskCache, key, func() (ArtifactRef, error) {
 		if ref, hit := getCachedObjectRef(diskCache, key, needPCLN); hit {
 			return ref, nil
 		}
-		out, cerr := d.backend.CompileCGU(cgu, backendOpts)
+		out, cerr := d.emitCGU(ctx, cgu, backendOpts)
 		if cerr != nil {
 			return ArtifactRef{}, fmt.Errorf("dag: compile synthesized entry main CGU: %w", cerr)
 		}

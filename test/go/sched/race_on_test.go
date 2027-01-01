@@ -1,5 +1,5 @@
-//go:build race
+//go:build !llgo && race
 
 package sched_test
 
-const raceEnabled = true
+func isRaceEnabled() bool { return true }

@@ -4,9 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"go/ast"
-	"go/token"
-	gotypes "go/types"
 	"maps"
 	"os"
 	"path/filepath"
@@ -17,25 +14,22 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/opt"
-	"github.com/xgo-dev/llgo/internal/parser"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
-	"github.com/xgo-dev/llgo/types"
 )
 
 const runtimeUnitRevision = "llgo-purego-runtime-unit-v12"
 
 type cachedOverlay struct {
-	files  map[string][]byte
-	digest [32]byte
+	files map[string][]byte
+	index *overlayIndex
 }
 
 func cguDefinesExternalFunc(cgu *lir.CGU, sym string) bool {
@@ -66,111 +60,76 @@ func loadRuntimeInitMeta(dc *DiskCache, metaKey [32]byte) (bool, bool) {
 }
 
 func (d *Driver) buildRuntimeUnitCGU(
+	ctx context.Context,
 	ps *overlay.PackageSet,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	prof *pgo.Profile,
 	cfg build.Config,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
+	rtOpts backend.Options,
 ) (*lir.CGU, error) {
 	rtGC, err := resolveRuntimeUnitGCFlags(cfg, goTC)
 	if err != nil {
 		return nil, err
 	}
-	fset := token.NewFileSet()
-	astFiles := make([]*ast.File, 0, len(ps.Sources))
-	fileDirs := make([]*directive.FileDirectives, 0, len(ps.Sources))
-	for _, sf := range ps.Sources {
-		pf, perr := parser.ParseFile(fset, sf.Name, sf.Src, spec.GOOS, spec.GOARCH, directive.ScopeRuntime)
-		if perr != nil {
-			return nil, fmt.Errorf("dag: parse runtime/%s: %w", sf.Name, perr)
-		}
-		if ds := pf.Diagnostics(); len(ds) != 0 {
-			return nil, fmt.Errorf("dag: directive errors in runtime/%s: %v", sf.Name, ds)
-		}
-		astFiles = append(astFiles, pf.AST)
-		fileDirs = append(fileDirs, pf.Directives)
+	cc := d.compilerAPI()
+	files := make([]compiler.SourceFile, len(ps.Sources))
+	for i, sf := range ps.Sources {
+		files[i] = compiler.SourceFile{Name: sf.Name, Data: sf.Src}
 	}
-
-	info := &gotypes.Info{
-		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-		Instances:  make(map[*ast.Ident]gotypes.Instance),
-		Defs:       make(map[*ast.Ident]gotypes.Object),
-		Uses:       make(map[*ast.Ident]gotypes.Object),
-		Implicits:  make(map[ast.Node]gotypes.Object),
-		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:     make(map[ast.Node]*gotypes.Scope),
-	}
-	tcfg := &types.Config{
-		Target:    spec,
+	front, err := cc.CompilePackage(ctx, &compiler.CompileRequest{
+		PkgPath:   "runtime",
 		Scope:     directive.ScopeRuntime,
+		Target:    spec,
 		GoVersion: ps.GoVersion,
-		Importer:  types.ImporterFromExportData(nil, nil),
-	}
-	tpkg, err := tcfg.Check(fset, "runtime", astFiles, fileDirs, info)
-	if err != nil {
-		return nil, fmt.Errorf("dag: typecheck pure-Go runtime: %w", err)
-	}
-
-	goPkg, err := goir.BuildPackage(goir.BuildConfig{
-		Dirs:         fileDirs,
-		GOOS:         spec.GOOS,
-		GOARCH:       spec.GOARCH,
-		Scope:        directive.ScopeRuntime,
-		GoWordSize:   spec.WordSize(),
-		PhysAddrSize: spec.PtrSize(),
-		TrimPath:     d.buildNodeTrimPath(cfg.TrimPath, nil, goTC),
-	}, tpkg, fset, astFiles, info)
-	if err != nil {
-		return nil, fmt.Errorf("dag: goir.BuildPackage pure-Go runtime: %w", err)
-	}
-
-	facts, err := ipa.AnalyzeChecked([]*goir.RawSummary{goPkg.Summary()}, ipa.PlanOptions{
-		EntryID:        "runtime",
-		KeepAllSafeStd: []string{"runtime"},
+		Files:     files,
+		TrimPath:  d.buildNodeTrimPath(cfg.TrimPath, nil, goTC),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("dag: ipa verify pure-Go runtime: %w", err)
+		return nil, fmt.Errorf("dag: compile pure-Go runtime: %w", err)
 	}
-	work := goPkg.Derive()
-	// Keep runtime GoIR inlining and inline runtime hooks unthrottled so
-	// //go:nosplit zero-alloc invariants (closechan, winProf*, maps) hold under
-	// -Os/-Oz while LLVM backend codegen still optimizes machine code for size.
-	if err := opt.RunOn(work, facts, opt.Options{
-		Target:        spec,
-		DisableInline: rtGC.DisableInline || rtGC.DisableOpt,
-	}); err != nil {
-		return nil, fmt.Errorf("dag: stage 4 opt pure-Go runtime: %w", err)
-	}
-	if err := coro.LowerInto(work, facts, coro.Options{
-		Mode:          coroMode,
-		DisableDStack: true,
-	}); err != nil {
-		return nil, fmt.Errorf("dag: stage 5 coro pure-Go runtime: %w", err)
-	}
-	if err := work.VerifyAndFreeze(); err != nil {
-		return nil, fmt.Errorf("dag: midend verify pure-Go runtime: %w", err)
+	if len(front.Diagnostics) != 0 {
+		return nil, fmt.Errorf("dag: directive errors in runtime: %v", front.Diagnostics)
 	}
 
+	// This unit is absent from the application graph. Analyze it separately,
+	// keeping all runtime entry points that synthesized code may reference.
+	plan, err := cc.AnalyzeProgram(ctx, &compiler.AnalyzeRequest{
+		Summaries: []*goir.RawSummary{front.Package.Summary()},
+		Options: ipa.PlanOptions{
+			EntryID:        "runtime",
+			KeepAllSafeStd: []string{"runtime"},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("dag: analyze pure-Go runtime: %w", err)
+	}
+
+	if plan == nil || plan.Facts == nil {
+		return nil, fmt.Errorf("dag: analyze pure-Go runtime: compiler returned no facts")
+	}
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	effDbg := effectiveBuildDebugInfo(spec, cfg, ldSpec, false)
-	needLineTables := !effDbg && spec != nil && !spec.IsBareMetal() &&
-		((!spec.IsWasm() && cfg.PCLNMode != build.PCLNNone) || (spec.IsWasm() && cfg.PCLNMode == build.PCLNExternal))
-	cgu, err := lower.Run(work, facts, lower.Options{
-		Target:                          spec,
-		GoVersion:                       ps.GoVersion,
-		GCCaps:                          gcProf.Caps(),
-		DebugInfo:                       effDbg || needLineTables,
-		LineTablesOnly:                  needLineTables,
-		DisableSingleThreadCCallElision: true,
-		SaturatingFloatToInt:            rtGC.SaturatingFloatToInt,
-		DisableInline:                   rtGC.DisableInline,
-		DisableOpt:                      rtGC.DisableOpt,
+	// Runtime uses its regular inlining budget even at -Os/-Oz to preserve
+	// //go:nosplit invariants. LLVM still honors the selected size mode.
+	opts := makeLowerOptions(spec, ps.GoVersion, gcProf, effDbg, cfg.PCLNMode, nil)
+	opts.CoroMode = coroMode
+	opts.DisableDStack = true
+	opts.DisableSingleThreadCCallElision = true
+	opts.SaturatingFloatToInt = rtGC.SaturatingFloatToInt
+	opts.DisableInline = rtGC.DisableInline
+	opts.DisableOpt = rtGC.DisableOpt
+	opts.Race = cfg.Race
+	opts.PGO = prof
+	out, err := cc.GenerateCode(ctx, &compiler.CodegenRequest{
+		Package: front.Package, Facts: plan.Facts, Options: opts, BackendOptions: rtOpts,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("dag: stage 6 lower pure-Go runtime: %w", err)
+		return nil, fmt.Errorf("dag: generate pure-Go runtime: %w", err)
 	}
-	return cgu, nil
+	return out.CGU, nil
 }
 
 type synthRuntimeResult struct {
@@ -189,7 +148,7 @@ func (d *Driver) startRuntimeUnitAsync(
 	prepared *preparedBuild,
 	cfg build.Config,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	maxWorkers int,
@@ -203,7 +162,7 @@ func (d *Driver) startRuntimeUnitAsync(
 	go func() {
 		rtStart := time.Now()
 		refs, hasInit, rerr := d.getOrBuildRuntimeUnitWithTrace(
-			ctx, diskCache, prepared.spec, prepared.goTC, cfg, gcProf, coroMode,
+			ctx, diskCache, prepared.spec, prepared.goTC, prepared.pgoProfile, cfg, gcProf, coroMode,
 			baseCodegenCfg, backendOpts, maxWorkers, codegenSem, trace,
 		)
 		rtRef := trace.recordSpan("runtime_unit", "stage7", 0, rtStart, time.Now(), map[string]any{"shards": len(refs)})
@@ -214,9 +173,8 @@ func (d *Driver) startRuntimeUnitAsync(
 }
 
 // getOrBuildRuntimeUnit compiles the pure-Go runtime from internal/runtime/overlay
-// directly through the real 7-stage compiler pipeline (parser -> types -> goir ->
-// ipa -> opt -> coro -> lower -> backend.CompileCGU), cached across sessions and
-// processes in DiskCache. It coordinates concurrent builds via a per-manifest OS
+// through the same compiler as application packages, caching artifacts across
+// sessions and processes. It coordinates concurrent builds via a per-manifest OS
 // file lock and routes shard compiles through codegenSem so peak backend
 // concurrency never exceeds maxWorkers.
 func (d *Driver) getOrBuildRuntimeUnit(
@@ -224,15 +182,16 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	diskCache *DiskCache,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	prof *pgo.Profile,
 	cfg build.Config,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	maxWorkers int,
 	codegenSem *prioritySem,
 ) ([]ArtifactRef, bool, error) {
-	return d.getOrBuildRuntimeUnitWithTrace(ctx, diskCache, spec, goTC, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, maxWorkers, codegenSem, nil)
+	return d.getOrBuildRuntimeUnitWithTrace(ctx, diskCache, spec, goTC, prof, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, maxWorkers, codegenSem, nil)
 }
 
 func (d *Driver) getOrBuildRuntimeUnitWithTrace(
@@ -240,9 +199,10 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 	diskCache *DiskCache,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	prof *pgo.Profile,
 	cfg build.Config,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	maxWorkers int,
@@ -306,18 +266,18 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 		}
 	}
 
-	cgu, cerr := d.buildRuntimeUnitCGU(ps, spec, goTC, cfg, gcProf, coroMode)
-	if cerr != nil {
-		return nil, false, cerr
-	}
-	hasInit := cguDefinesExternalFunc(cgu, "runtime.init")
-
 	rtOpts := backendOpts
 	if rtGC.DisableOpt {
 		rtOpts.OptLevel = backend.OptO0
 	} else if rtOpts.OptLevel == backend.OptO0 {
 		rtOpts.OptLevel = backend.OptO2
 	}
+	cgu, cerr := d.buildRuntimeUnitCGU(ctx, ps, spec, goTC, prof, cfg, gcProf, coroMode, rtOpts)
+	if cerr != nil {
+		return nil, false, cerr
+	}
+	hasInit := cguDefinesExternalFunc(cgu, "runtime.init")
+
 	shards, serr := lir.ShardCGU(cgu, lir.ShardOptions{
 		TargetShardWeight: 4096,
 		SoloFuncWeight:    16384,
@@ -344,7 +304,7 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 				if err := tCtx.Err(); err != nil {
 					return err
 				}
-				ref, err := d.objFlight.Do(sk, func() (ArtifactRef, error) {
+				ref, err := d.doObjFlight(diskCache, sk, func() (ArtifactRef, error) {
 					if ref, hit := getCachedObjectRef(diskCache, sk, needPCLN); hit {
 						return ref, nil
 					}
@@ -358,7 +318,7 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 					cgLane := trace.acquireLane()
 					defer trace.releaseLane(cgLane)
 					llvmStart := time.Now()
-					compiled, cerr := d.backend.CompileCGU(shardCGU, rtOpts)
+					compiled, cerr := d.emitCGU(tCtx, shardCGU, rtOpts)
 					if cerr != nil {
 						return ArtifactRef{}, fmt.Errorf("dag: stage 7 compile pure-Go runtime shard %s: %w", shardCGU.ID, cerr)
 					}
@@ -477,29 +437,32 @@ func (d *Driver) effectiveOverlayMapWithRuntime(spec *target.Spec, goTC *toolcha
 	return d.effectiveOverlayMapWithMemProfile(spec, goTC, gcProf, sched, sanitizer, buildTags, false, user)
 }
 
-func (d *Driver) effectiveOverlayMapWithMemProfile(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool, user map[string][]byte) (map[string][]byte, [32]byte, error) {
+func (d *Driver) effectiveOverlayWithIndex(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool, user map[string][]byte) (map[string][]byte, *overlayIndex, error) {
 	var base cachedOverlay
 	if goTC != nil && goTC.GOROOT != "" && spec != nil {
 		var err error
 		base, err = d.cachedRuntimeOverlayWithMemProfile(spec, goTC, gcProf, sched, sanitizer, buildTags, disableMemProfile)
 		if err != nil {
-			return nil, [32]byte{}, fmt.Errorf("dag: build runtime overlay map: %w", err)
+			return nil, nil, fmt.Errorf("dag: build runtime overlay map: %w", err)
 		}
 	}
 	if len(base.files) == 0 {
-		return user, computeOverlayDigest(user), nil
+		idx := newOverlayIndex(user)
+		return user, idx, nil
 	}
 	if len(user) == 0 {
-		return base.files, base.digest, nil
+		return base.files, base.index, nil
 	}
-	out := make(map[string][]byte, len(base.files)+len(user))
-	for k, v := range base.files {
-		out[k] = v
+	idx := mergeOverlayIndex(base.index, user)
+	return idx.files, idx, nil
+}
+
+func (d *Driver) effectiveOverlayMapWithMemProfile(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool, user map[string][]byte) (map[string][]byte, [32]byte, error) {
+	files, idx, err := d.effectiveOverlayWithIndex(spec, goTC, gcProf, sched, sanitizer, buildTags, disableMemProfile, user)
+	if err != nil {
+		return nil, [32]byte{}, err
 	}
-	for k, v := range user {
-		out[k] = v
-	}
-	return out, computeOverlayDigest(out), nil
+	return files, idx.Digest(), nil
 }
 
 func (d *Driver) cachedRuntimeOverlay(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string) (cachedOverlay, error) {
@@ -521,9 +484,10 @@ func (d *Driver) cachedRuntimeOverlayWithMemProfile(spec *target.Spec, goTC *too
 	if err != nil {
 		return cachedOverlay{}, err
 	}
+	idx := newOverlayIndex(built)
 	entry := cachedOverlay{
-		files:  built,
-		digest: computeOverlayDigest(built),
+		files: built,
+		index: idx,
 	}
 	d.overlayMu.Lock()
 	d.overlayMaps[key] = entry
@@ -575,11 +539,15 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		return nil
 	}
 	rtOverlayDir := filepath.Clean(filepath.Join(prep.goTC.GOROOT, "src", "runtime"))
-	if userOverlayTouchesDir(cfg.Overlay, rtOverlayDir, origRTNode.Dir) {
+	userOv := prep.userOverlay
+	if userOv == nil {
+		userOv = cfg.Overlay
+	}
+	if userOverlayTouchesDir(userOv, rtOverlayDir, origRTNode.Dir) {
 		return nil
 	}
-	prunedOverlay, prunedDigest, err := d.effectiveOverlayMapWithMemProfile(
-		spec, prep.goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, true, cfg.Overlay,
+	prunedOverlay, prunedIndex, err := d.effectiveOverlayWithIndex(
+		spec, prep.goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, true, userOv,
 	)
 	if err != nil {
 		return err
@@ -588,8 +556,8 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	seen := make(map[string]bool, len(origRTNode.GoFiles)+2)
 	goFiles := make([]string, 0, len(origRTNode.GoFiles))
 	for _, gf := range origRTNode.GoFiles {
-		if data, inOrig := lookupOverlay(gf, nil, prep.effectiveOverlay); inOrig && data != nil {
-			if next, inPruned := lookupOverlay(gf, nil, prunedOverlay); !inPruned || next == nil {
+		if data, inOrig := prep.overlayIndex.lookup(gf, nil); inOrig && data != nil {
+			if next, inPruned := prunedIndex.lookup(gf, nil); !inPruned || next == nil {
 				continue
 			}
 		}
@@ -614,7 +582,7 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	rtNode := *origRTNode
 	rtNode.GoFiles = goFiles
 
-	srcDigest, err := d.computeNodeSourceDigest(&rtNode, "runtime", spec, prep.goTC, effectiveTags, prunedOverlay)
+	srcDigest, srcBytes, err := d.computeNodeSourceDigestWithIndex(&rtNode, "runtime", spec, prep.goTC, effectiveTags, prunedIndex)
 	if err != nil {
 		return fmt.Errorf("dag: digest pruned runtime: %w", err)
 	}
@@ -627,25 +595,31 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 	}
 	prunedL2Key := computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, rtNode.PkgPath, rtNode.Dir)
 
+	useMemCache := d.usesDriverMemCache(cfg, diskCache)
 	var prunedL2 *l2Entry
-	if cached, ok := d.l2Cache.Get(prunedL2Key); ok && !cfg.ForceRebuild {
+	if cached, ok := d.l2Cache.Get(prunedL2Key); ok && useMemCache {
 		prunedL2 = cached
 	} else if diskL2, ok := loadDiskL2Index(diskCache, prunedL2Key); ok {
 		prunedL2 = newL2EntryFromDisk("runtime", srcDigest, prunedL2Key, diskL2)
-		d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
+		if prunedL2.srcBytes <= 0 {
+			prunedL2.srcBytes = srcBytes
+		}
+		if useMemCache {
+			d.l2Cache.Put(prunedL2Key, prunedL2, 1024)
+		}
 	} else {
 		var releaseCPU func()
 		if pool := buildWorkerPoolFrom(ctx); pool != nil && pool.cpuSem != nil {
 			var aerr error
-			releaseCPU, aerr = pool.cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFront, 0, estimateSourceWorkBytes(&rtNode, prunedOverlay)))
+			releaseCPU, aerr = pool.cpuSem.Acquire(ctx, packCPUPriority(cpuPrioFront, 0, max(srcBytes*8, 16<<10)))
 			if aerr != nil {
 				return aerr
 			}
 		}
 		lane := trace.acquireLane()
 		_, builtL2, _, _, cerr := d.compileStage12Package(
-			ctx, cfg, spec, prep.goTC, diskCache, prep.diskWriter, prunedOverlay, prunedDigest,
-			&rtNode, "runtime", srcDigest, prunedL2Key, prep.depExportsFor("runtime"), nil, trace, lane,
+			ctx, cfg, spec, prep.goTC, diskCache, prep.diskWriter, prunedOverlay, prunedIndex,
+			&rtNode, "runtime", srcDigest, prunedL2Key, srcBytes, prep.depExportLookupFor("runtime"), nil, trace, lane,
 		)
 		trace.releaseLane(lane)
 		if releaseCPU != nil {
@@ -655,13 +629,15 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 			return cerr
 		}
 		pkg := builtL2.pkg
-		d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		if useMemCache {
+			d.l2Cache.Put(prunedL2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		}
 		enqueueSaveDiskL1L2(prep.diskWriter, diskCache, [32]byte{}, prunedL2Key, nil, builtL2, pkg)
 		prunedL2 = builtL2
 	}
 
 	prep.effectiveOverlay = prunedOverlay
-	prep.overlayDigest = prunedDigest
+	prep.overlayIndex = prunedIndex
 	prep.nodeByPkg["runtime"] = &rtNode
 	prep.l2ByPkg["runtime"] = prunedL2
 	return nil

@@ -43,19 +43,20 @@ func Run(pkg *goir.Package, opts Options) error {
 		}
 	}
 
+	nonNilRetFuncs := computeNonNilRetFuncs(pkg, externWeakGlobals)
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
 		if !fn.IsDefined() {
 			continue
 		}
-		if err := proveFunc(pkg, fn, externWeakGlobals, opts); err != nil {
+		if err := proveFunc(pkg, fn, externWeakGlobals, nonNilRetFuncs, opts); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]bool, opts Options) error {
+func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFuncs map[string]bool, opts Options) error {
 	// O(1) feature fast-skip: functions without checks, memory/index ops, or
 	// nil-checked indirect/interface calls skip DomTree/Loops zero-clone.
 	if !fn.HasFeature(goir.FeatHasCheckOrMem | goir.FeatHasIfaceCall | goir.FeatHasIndirectCall) {
@@ -69,27 +70,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 	}
 
 	// Confirm at least one reachable block has an interesting op before Loops.
-	interesting := false
-	hasCheckOrIndex := false
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for vi := range b.NumValues() {
-			switch fn.Value(b.ValueID(vi)).Op() {
-			case goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
-				goir.OpIndexAddr, goir.OpStringIndex:
-				interesting = true
-				hasCheckOrIndex = true
-			case goir.OpLoad, goir.OpStore, goir.OpIfaceCall, goir.OpCallIndirect:
-				interesting = true
-			}
-			if hasCheckOrIndex {
-				break
-			}
-		}
-		if hasCheckOrIndex {
-			break
-		}
-	}
+	interesting, hasCheckOrIndex := scanInterestingProveOps(fn, rpo)
 	if !interesting {
 		return nil
 	}
@@ -107,6 +88,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 
 	loops := fn.Loops()
 	ivFacts := findLoopIndVars(fn, dt, loops)
+	bsFacts := findBSearchLoopBounds(fn, dt, loops)
 	irred := goir.FindIrreducibleCycleEntries(fn, dt)
 	loopHeaders := make(map[ssa.BlockID]bool, len(loops)+len(irred))
 	for _, L := range loops {
@@ -117,10 +99,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 	}
 
 	ft := newFactsTable(fn)
-	var pv *proveVerifier
-	if goir.VerifyEnabled() {
-		pv = newProveVerifier(fn, dt, rpo, loops, ivFacts)
-	}
+	pv := maybeNewProveVerifier(fn, dt, rpo, loops, ivFacts)
 	slc := newSliceLoadScope(fn, dt, loops, irred)
 	pls := newPureLoadScope(fn, !slc.enabled)
 	if pls.enabled {
@@ -186,6 +165,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 				ft.addRel(ivf.iv, ivf.maxRelVal, true, false)
 			}
 		}
+		for _, bf := range bsFacts[bid] {
+			ft.applyBSearchLoopFact(fn, dt, bid, bf)
+		}
 
 		b := fn.Block(bid)
 		for vi := range b.NumValues() {
@@ -232,6 +214,10 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 						}
 					case goir.OpMakeIface:
 						if v.AuxInt() == 0 && ft.isNonNil(src.ID()) {
+							ft.markNonNil(vid)
+						}
+					case goir.OpCall:
+						if v.AuxInt() == 0 && nonNilRetFuncs[src.SymName()] {
 							ft.markNonNil(vid)
 						}
 					case goir.OpSliceMake:
@@ -405,15 +391,15 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 						}
 						ft.addRel(vid, srcID, false, true)
 						ft.addRel(srcID, vid, false, true)
-					case isUnsignedKind(sk) && isSignedIntKind(dk) && dstT.Size() > srcT.Size():
-						if ur, ok := ft.getUintRange(srcID); ok && ur.max <= math.MaxInt64 {
+					case isUnsignedKind(sk) && isSignedIntKind(dk) && dstT.Size() >= srcT.Size():
+						if ur, ok := ft.getUintRange(srcID); ok && ur.max <= uint64(maxSignedForType(dstT)) {
 							ft.tightenRange(vid, int64(ur.min), int64(ur.max))
 							ft.tightenUintRange(vid, ur.min, ur.max)
+							ft.addRel(vid, srcID, false, true)
+							ft.addRel(srcID, vid, false, true)
+							ft.addRel(vid, srcID, false, false)
+							ft.addRel(srcID, vid, false, false)
 						}
-						ft.addRel(vid, srcID, false, true)
-						ft.addRel(srcID, vid, false, true)
-						ft.addRel(vid, srcID, false, false)
-						ft.addRel(srcID, vid, false, false)
 					case isSignedIntKind(sk) && isUnsignedKind(dk) && dstT.Size() >= srcT.Size():
 						if r, ok := ft.getRange(srcID); ok && r.min >= 0 {
 							ft.tightenUintRange(vid, uint64(r.min), uint64(r.max))
@@ -423,6 +409,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 						}
 					}
 				}
+
+			case goir.OpShr:
+				ft.applyShrFacts(v)
 
 			case goir.OpAdd:
 				if v.NumArgs() == 2 && isSignedIntKind(v.Type().Kind()) {
@@ -558,11 +547,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 					ptr := v.ArgID(0)
 					resPtr := pls.resolve(ptr)
 					if ft.isNonNil(ptr) || ft.isNonNil(resPtr) {
-						nonNilArg := ptr
-						if !ft.isNonNil(ptr) {
-							nonNilArg = resPtr
-						}
-						pv.check(ft, WitnessNilCheck, bid, vi, vid, nonNilArg, ssa.NoValue, ssa.NoValue)
+						pv.checkNilElim(ft, bid, vi, vid, ptr, resPtr)
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant NilCheck %s on %s\n", fn.Sym(), vid, ptr)
@@ -581,11 +566,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 					idx, length := pls.resolve(v.ArgID(0)), pls.resolve(v.ArgID(1))
 					canonLen := ft.resolveCanon(length)
 					if ft.isInBounds(idx, length) || (canonLen != length && ft.isInBounds(idx, canonLen)) {
-						provedLen := length
-						if !ft.isInBounds(idx, length) {
-							provedLen = canonLen
-						}
-						pv.check(ft, WitnessBoundsCheck, bid, vi, vid, idx, provedLen, ssa.NoValue)
+						pv.checkBoundsElim(ft, bid, vi, vid, idx, length, canonLen)
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant BoundsCheck %s (%s < %s)\n", fn.Sym(), vid, idx, length)
@@ -705,10 +686,11 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 		}
 
 		// Recurse into dominator-tree children, attaching branch facts when an edge
-		// from bid uniquely dominates child.
+		// from bid uniquely dominates child (allowing natural-loop back-edges whose
+		// sources are dominated by child).
 		for _, child := range dt.Children(bid) {
 			childMark := ft.push()
-			if b.Kind() == goir.BlockIf && b.Succ(0) != b.Succ(1) && hasSingleReachablePred(fn, dt, child, bid) {
+			if b.Kind() == goir.BlockIf && b.Succ(0) != b.Succ(1) && hasUniqueEntryPredFrom(fn, dt, child, bid) {
 				if b.Succ(0) == child {
 					ft.applyCond(b.Control(0), true)
 				} else if b.Succ(1) == child {

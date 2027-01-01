@@ -257,4 +257,43 @@ func spoofLockSlow(m *Mutex) int32 { return m.state }
 	if r, p := countRelaxed(spoofPkg, "(*internal/sync.Mutex).lockSlow"); r != 0 || p != 1 {
 		t.Fatalf("linkname spoof expected 0 relaxed / 1 plain load, got %d/%d", r, p)
 	}
+
+	// Genuine GOROOT sync.Pool (ScopeStdPatch): ONLY p.local in (*sync.Pool).{pin,getSlow}.
+	poolSrc := `package sync
+
+import "unsafe"
+
+type Pool struct {
+	local     unsafe.Pointer
+	localSize uintptr
+}
+
+func (p *Pool) pin() (unsafe.Pointer, uintptr) {
+	return p.local, p.localSize
+}
+
+func (p *Pool) getSlow() (unsafe.Pointer, uintptr) {
+	return p.local, p.localSize
+}
+
+func (p *Pool) pinSlow() unsafe.Pointer {
+	return p.local
+}
+`
+	stdPoolPkg, _ := buildCrossPkgGoIR(t, spec, "sync", directive.ScopeStdPatch, poolSrc, nil)
+	if r, p := countRelaxed(stdPoolPkg, "(*sync.Pool).pin"); r != 1 || p != 1 {
+		t.Fatalf("ScopeStdPatch (*sync.Pool).pin: relaxed=%d plain=%d, want 1/1 (local=relaxed, localSize=plain)", r, p)
+	}
+	if r, p := countRelaxed(stdPoolPkg, "(*sync.Pool).getSlow"); r != 1 || p != 1 {
+		t.Fatalf("ScopeStdPatch (*sync.Pool).getSlow: relaxed=%d plain=%d, want 1/1 (local=relaxed, localSize=plain)", r, p)
+	}
+	if r, p := countRelaxed(stdPoolPkg, "(*sync.Pool).pinSlow"); r != 0 || p != 1 {
+		t.Fatalf("ScopeStdPatch (*sync.Pool).pinSlow: relaxed=%d plain=%d, want 0/1", r, p)
+	}
+	userPoolPkg, _ := buildCrossPkgGoIR(t, spec, "sync", directive.ScopeUser, poolSrc, nil)
+	for _, sym := range []string{"(*sync.Pool).pin", "(*sync.Pool).getSlow"} {
+		if r, _ := countRelaxed(userPoolPkg, sym); r != 0 {
+			t.Fatalf("ScopeUser spoofed %s unexpectedly emitted %d FlagRelaxedAtomic loads", sym, r)
+		}
+	}
 }

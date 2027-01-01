@@ -25,6 +25,7 @@ type Action struct {
 	Stage    string
 	Priority int
 	EstBytes int64
+	WorkCost int64 // Optional LPT scheduling cost (defaults to weighted EstBytes when <= 0)
 	Deps     []string
 	Run      func(ctx context.Context) error
 }
@@ -191,8 +192,14 @@ func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport,
 	}
 
 	weights := make([]int64, n)
+	workCosts := make([]int64, n)
 	for i := range n {
 		weights[i] = s.budget.Weight(actions[i].EstBytes)
+		if actions[i].WorkCost > 0 {
+			workCosts[i] = actions[i].WorkCost
+		} else {
+			workCosts[i] = weights[i]
+		}
 	}
 	// Downstream critical-path estimate (larger value => more urgent bottleneck).
 	critScore := make([]int64, n)
@@ -202,7 +209,7 @@ func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport,
 		for _, v := range dependents[u] {
 			maxChild = max(maxChild, critScore[v])
 		}
-		critScore[u] = weights[u] + maxChild
+		critScore[u] = workCosts[u] + maxChild
 	}
 
 	ready := make(readyHeap, 0, n)

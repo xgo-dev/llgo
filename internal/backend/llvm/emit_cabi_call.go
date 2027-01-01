@@ -188,7 +188,7 @@ func (e *emitter) marshalCABIArg(fs *funcState, vid, argIdx int, t cabi.Target, 
 		slot := fmt.Sprintf("%%cabi.call.%d.p%d", vid, argIdx)
 		al := max(pp.Align, 1)
 		if pp.IsLIRPtr {
-			e.emitCABIMemcpy(slot, valStr, max(pp.Size, 1), al, 1)
+			e.emitCABIMemcpy(fs, slot, valStr, max(pp.Size, 1), al, 1)
 		} else {
 			at, err := e.llvmType(argVal.TypeID)
 			if err != nil {
@@ -216,9 +216,9 @@ func (e *emitter) marshalCABIArg(fs *funcState, vid, argIdx int, t cabi.Target, 
 		*usesAlloca = true
 		slot := fmt.Sprintf("%%cabi.call.%d.p%d", vid, argIdx)
 		bufSz, bufAl := cabi.CoerceBufferLayout(t, pp.Size, pp.Align, pp.CoerceTypes, pp.CoerceOffsets)
-		e.emitCABIMemsetZero(slot, bufSz, bufAl)
+		e.emitCABIMemsetZero(fs, slot, bufSz, bufAl)
 		if pp.IsLIRPtr {
-			e.emitCABIMemcpy(slot, valStr, max(pp.Size, 1), bufAl, 1)
+			e.emitCABIMemcpy(fs, slot, valStr, max(pp.Size, 1), bufAl, 1)
 		} else {
 			at, err := e.llvmType(argVal.TypeID)
 			if err != nil {

@@ -2,6 +2,7 @@ package gotest
 
 import (
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -130,5 +131,43 @@ func TestEscapeStringSnapshot(t *testing.T) {
 		if got := escapeEqual(s, want) || s == "Before"; !got {
 			t.Fatal("read region", s, want)
 		}
+	}
+}
+
+type syncOnceLazyState struct {
+	once   sync.Once
+	values []int
+	sorted []int
+}
+
+func (s *syncOnceLazyState) lazyInit() *syncOnceLazyState {
+	s.once.Do(func() {
+		s.sorted = append([]int(nil), s.values...)
+	})
+	return s
+}
+
+func (s *syncOnceLazyState) has(v int) bool {
+	s.lazyInit()
+	for _, x := range s.sorted {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSyncOnceFastPathNoAlloc(t *testing.T) {
+	st := &syncOnceLazyState{values: []int{1, 3, 7}}
+	if !st.has(3) || st.has(2) {
+		t.Fatal("unexpected lookup result before warmup")
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if !st.has(7) {
+			t.Fatal("missing expected element")
+		}
+	})
+	if allocs > 0 {
+		t.Fatalf("sync.Once fast path allocated %.2f times per run, want 0", allocs)
 	}
 }

@@ -110,6 +110,7 @@ func osSigClose(fd int32) int32 {
 }
 
 //go:nosplit
+//go:norace
 func osSigUnblockAndRaise(sig int32) {
 	if sig >= 1 && sig <= 32 {
 		mask := uint32(1) << uint(sig-1)

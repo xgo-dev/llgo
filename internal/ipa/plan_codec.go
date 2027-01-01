@@ -2,6 +2,7 @@ package ipa
 
 import (
 	"cmp"
+	"encoding/binary"
 	"errors"
 	"maps"
 	"slices"
@@ -12,22 +13,32 @@ import (
 )
 
 var (
-	planCodecMagic = [8]byte{'L', 'L', 'G', 'O', 'I', 'P', 'A', '1'}
-	errCorruptPlan = errors.New("ipa: corrupt serialized ProgramFacts")
+	planCodecMagic  = [8]byte{'L', 'L', 'G', 'O', 'I', 'P', 'A', '1'}
+	planDetailMagic = [8]byte{'L', 'L', 'G', 'O', 'I', 'P', 'D', '1'}
+	errCorruptPlan  = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 27
+const planCodecVersion uint32 = 30
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
-// a compact, versioned binary representation with a deduplicated string table
-// suitable for cross-process on-disk PlanCache persistence.
+// a two-envelope binary format: a compact summary envelope (header flags,
+// package reachability/init facts, and SliceHashes) followed by a detail
+// envelope (per-function, interface-slot, factory, and inline tables) so warm
+// cache hits can decode only the summary envelope without unpacking large
+// per-function maps unless a package actually misses codegen cache.
 func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	if p == nil {
 		return nil, errors.New("ipa: cannot marshal nil ProgramFacts")
 	}
+	p.ensureDetails()
 
-	w := binWriter{Encoder: bincodec.NewInternedEncoder(8192, 512)}
-	w.WriteUvarint(bincodec.PackBits(
+	reflectCallReflectReach := p.funcs["reflect.callReflect"].reachable
+	reflectCallMethodReach := p.funcs["reflect.callMethod"].reachable
+	mainFF, mainPresent := p.funcs["main.main"]
+	mainMaySuspend := !mainPresent || mainFF.maySuspend
+
+	sw := binWriter{Encoder: bincodec.NewInternedEncoder(2048, 128)}
+	sw.WriteUvarint(bincodec.PackBits(
 		p.hasCCallback,
 		p.closedTypeDomain,
 		p.caps.UsesReflect,
@@ -44,31 +55,48 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		p.usesMemProfile,
 		p.usesNumCgoCall,
 		p.caps.UsesDynamicIfaceMethod,
+		reflectCallReflectReach,
+		reflectCallMethodReach,
+		mainMaySuspend,
 	))
-	w.WriteUint8(uint8(p.caps.RuntimeInitFlags))
-
-	w.WriteInternedStrings(slices.Sorted(maps.Keys(p.visibleTypes)))
-	w.WriteInternedStrings(p.liveMethodNames)
+	sw.WriteUint8(uint8(p.caps.RuntimeInitFlags))
 
 	pkgKeys := slices.Sorted(maps.Keys(p.packages))
-	w.WriteCount(len(pkgKeys))
+	sw.WriteCount(len(pkgKeys))
 	for _, k := range pkgKeys {
 		pf := p.packages[k]
-		w.WriteInternedString(k)
-		w.WriteUint8(bincodec.PackBits8(pf.Reachable, pf.ReachableInit, pf.InitPure, pf.KeepAllSafeStd))
-		w.WriteCount(len(pf.PrunedInitStmts))
+		sw.WriteInternedString(k)
+		sw.WriteUint8(bincodec.PackBits8(pf.Reachable, pf.ReachableInit, pf.InitPure, pf.KeepAllSafeStd))
+		sw.WriteCount(len(pf.PrunedInitStmts))
 		for _, idx := range pf.PrunedInitStmts {
-			w.WriteUvarint(uint64(idx))
+			sw.WriteUvarint(uint64(idx))
 		}
-		w.WriteInternedStrings(pf.InitCalls)
+		sw.WriteInternedStrings(pf.InitCalls)
 	}
 
+	shKeys := slices.Sorted(maps.Keys(p.pkgSliceHash))
+	sw.WriteCount(len(shKeys))
+	for _, k := range shKeys {
+		h := p.pkgSliceHash[k]
+		sw.WriteInternedString(k)
+		sw.WriteRaw(h[:])
+	}
+
+	sumRaw, err := sw.FinishEnvelope(planCodecMagic[:], planCodecVersion)
+	if err != nil {
+		return nil, err
+	}
+
+	dw := binWriter{Encoder: bincodec.NewInternedEncoder(8192, 512)}
+	dw.WriteInternedStrings(slices.Sorted(maps.Keys(p.visibleTypes)))
+	dw.WriteInternedStrings(p.liveMethodNames)
+
 	fnKeys := slices.Sorted(maps.Keys(p.funcs))
-	w.WriteCount(len(fnKeys))
+	dw.WriteCount(len(fnKeys))
 	for _, k := range fnKeys {
 		ff := p.funcs[k]
-		w.WriteInternedString(k)
-		w.WriteUvarint(bincodec.PackBits(
+		dw.WriteInternedString(k)
+		dw.WriteUvarint(bincodec.PackBits(
 			ff.reachable,
 			ff.maySuspend,
 			ff.maySafepoint,
@@ -79,32 +107,33 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 			ff.mayAlloc,
 			ff.paramCount != 0,
 			ff.mayRecover,
+			ff.pkgInternal,
 		))
 		if ff.paramSuspendMask != 0 {
-			w.WriteUvarint(ff.paramSuspendMask)
+			dw.WriteUvarint(ff.paramSuspendMask)
 		}
 		if ff.paramCount != 0 {
-			w.WriteUint8(ff.paramCount)
+			dw.WriteUint8(ff.paramCount)
 		}
-		w.escapeSummary(ff.escape)
+		dw.escapeSummary(ff.escape)
 	}
 
 	slotKeys := slices.Sorted(maps.Keys(p.ifaceSlots))
-	w.WriteCount(len(slotKeys))
+	dw.WriteCount(len(slotKeys))
 	for _, k := range slotKeys {
 		sf := p.ifaceSlots[k]
-		w.WriteInternedString(k)
-		w.WriteInternedString(sf.monoTarget)
-		w.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic, sf.noRecover))
+		dw.WriteInternedString(k)
+		dw.WriteInternedString(sf.monoTarget)
+		dw.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic, sf.noRecover))
 		if sf.hasBi {
-			w.WriteInternedString(sf.biTargets[0])
-			w.WriteInternedString(sf.biTargets[1])
+			dw.WriteInternedString(sf.biTargets[0])
+			dw.WriteInternedString(sf.biTargets[1])
 		}
-		w.escapeSummary(sf.escape)
+		dw.escapeSummary(sf.escape)
 	}
 
-	w.WriteInternedStrings(slices.Sorted(maps.Keys(p.funcSigNoSuspend)))
-	w.WriteInternedStrings(slices.Sorted(maps.Keys(p.funcSigNoPanic)))
+	dw.WriteInternedStrings(slices.Sorted(maps.Keys(p.funcSigNoSuspend)))
+	dw.WriteInternedStrings(slices.Sorted(maps.Keys(p.funcSigNoPanic)))
 
 	fkList := make([]FactoryKey, 0, len(p.factoryMethods))
 	for k := range p.factoryMethods {
@@ -116,36 +145,75 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		}
 		return cmp.Compare(a.SlotKey, b.SlotKey)
 	})
-	w.WriteCount(len(fkList))
+	dw.WriteCount(len(fkList))
 	for _, k := range fkList {
-		w.WriteInternedString(k.CallSym)
-		w.WriteInternedString(k.SlotKey)
-		w.WriteInternedString(p.factoryMethods[k])
+		dw.WriteInternedString(k.CallSym)
+		dw.WriteInternedString(k.SlotKey)
+		dw.WriteInternedString(p.factoryMethods[k])
 	}
 
 	inlKeys := slices.Sorted(maps.Keys(p.inlineSummaries))
-	w.WriteCount(len(inlKeys))
+	dw.WriteCount(len(inlKeys))
 	for _, k := range inlKeys {
-		w.WriteInternedString(k)
+		dw.WriteInternedString(k)
 		fs := p.inlineSummaries[k]
-		summary.EncodeFuncSummary(w.Encoder, &fs)
+		summary.EncodeFuncSummary(dw.Encoder, &fs)
 	}
 
-	shKeys := slices.Sorted(maps.Keys(p.pkgSliceHash))
-	w.WriteCount(len(shKeys))
-	for _, k := range shKeys {
-		h := p.pkgSliceHash[k]
-		w.WriteInternedString(k)
-		w.WriteRaw(h[:])
+	detRaw, err := dw.FinishEnvelope(planDetailMagic[:], planCodecVersion)
+	if err != nil {
+		return nil, err
 	}
 
-	return w.FinishEnvelope(planCodecMagic[:], planCodecVersion)
+	out := make([]byte, 16+len(sumRaw)+len(detRaw))
+	copy(out[0:8], planCodecMagic[:])
+	binary.LittleEndian.PutUint32(out[8:12], planCodecVersion)
+	binary.LittleEndian.PutUint32(out[12:16], uint32(len(sumRaw)))
+	copy(out[16:16+len(sumRaw)], sumRaw)
+	copy(out[16+len(sumRaw):], detRaw)
+	return out, nil
 }
 
-// UnmarshalProgramFacts decodes a serialized ProgramFacts snapshot produced by
-// MarshalBinary into a frozen read-only ProgramFacts.
+// UnmarshalProgramFacts decodes and fully validates a serialized ProgramFacts
+// snapshot produced by MarshalBinary.
 func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
-	d := bincodec.NewDecoder(data, errCorruptPlan)
+	p, err := UnmarshalProgramFactsLazy(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.decodeDetails(); err != nil {
+		return nil, err
+	}
+	p.detailRaw = nil
+	p.detailDecoded = true
+	return p, nil
+}
+
+// UnmarshalProgramFactsLazy decodes only the compact summary envelope (header
+// flags, package reachability/init facts, and SliceHashes) upfront and defers
+// unpacking per-function, interface-slot, factory, and inline tables until the
+// first query that requires them.
+func UnmarshalProgramFactsLazy(data []byte) (*ProgramFacts, error) {
+	if len(data) < 16 {
+		return nil, errCorruptPlan
+	}
+	if !slices.Equal(data[0:8], planCodecMagic[:]) {
+		return nil, errCorruptPlan
+	}
+	if binary.LittleEndian.Uint32(data[8:12]) != planCodecVersion {
+		return nil, errCorruptPlan
+	}
+	sumLen := int(binary.LittleEndian.Uint32(data[12:16]))
+	if sumLen <= 0 || 16+sumLen > len(data) {
+		return nil, errCorruptPlan
+	}
+	sumRaw := data[16 : 16+sumLen]
+	detRaw := data[16+sumLen:]
+	if len(detRaw) < 12 || !slices.Equal(detRaw[0:8], planDetailMagic[:]) || binary.LittleEndian.Uint32(detRaw[8:12]) != planCodecVersion {
+		return nil, errCorruptPlan
+	}
+
+	d := bincodec.NewDecoder(sumRaw, errCorruptPlan)
 	if !d.ReadEnvelopeHeader(planCodecMagic[:], planCodecVersion) {
 		return nil, d.Err()
 	}
@@ -153,7 +221,7 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 
 	p := &ProgramFacts{}
 	hdrFlags := r.ReadUvarint()
-	if r.Err() == nil && hdrFlags & ^uint64(0xffff) != 0 {
+	if r.Err() == nil && hdrFlags & ^uint64(0x7ffff) != 0 {
 		r.Failf("invalid header flags 0x%x", hdrFlags)
 	}
 	p.hasCCallback = hdrFlags&(1<<0) != 0
@@ -172,13 +240,11 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 	p.usesMemProfile = hdrFlags&(1<<13) != 0
 	p.usesNumCgoCall = hdrFlags&(1<<14) != 0
 	p.caps.UsesDynamicIfaceMethod = hdrFlags&(1<<15) != 0
+	p.reflectCallReflectReach = hdrFlags&(1<<16) != 0
+	p.reflectCallMethodReach = hdrFlags&(1<<17) != 0
+	p.mainMaySuspend = hdrFlags&(1<<18) != 0
+	p.summaryQuickFlagsSet = true
 	p.caps.RuntimeInitFlags = goir.RuntimeInitFlags(r.ReadUint8())
-
-	p.visibleTypes = r.readStringSet()
-	p.liveMethodNames = r.ReadInternedStrings()
-	if len(p.liveMethodNames) > 0 {
-		p.liveMethodNamesHash = computeLiveMethodNamesHash(p.liveMethodNames)
-	}
 
 	if nPkgs := r.ReadCountMin(4); r.Err() == nil {
 		p.packages = make(map[string]PkgFacts, nPkgs)
@@ -212,12 +278,49 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		}
 	}
 
+	if nSH := r.ReadCountMin(33); r.Err() == nil {
+		p.pkgSliceHash = make(map[string][32]byte, nSH)
+		for range nSH {
+			k := r.ReadInternedString()
+			raw := r.ReadRaw(32)
+			if r.Err() != nil {
+				break
+			}
+			var h [32]byte
+			copy(h[:], raw)
+			p.pkgSliceHash[k] = h
+		}
+	}
+
+	if err := r.ExpectEOF(); err != nil {
+		return nil, err
+	}
+	p.detailRaw = detRaw
+	return p, nil
+}
+
+func (p *ProgramFacts) decodeDetails() error {
+	if len(p.detailRaw) == 0 {
+		return nil
+	}
+	d := bincodec.NewDecoder(p.detailRaw, errCorruptPlan)
+	if !d.ReadEnvelopeHeader(planDetailMagic[:], planCodecVersion) {
+		return d.Err()
+	}
+	r := binReader{Decoder: d}
+
+	p.visibleTypes = r.readStringSet()
+	p.liveMethodNames = r.ReadInternedStrings()
+	if len(p.liveMethodNames) > 0 {
+		p.liveMethodNamesHash = computeLiveMethodNamesHash(p.liveMethodNames)
+	}
+
 	if nFuncs := r.ReadCountMin(3); r.Err() == nil {
 		p.funcs = make(map[string]FuncFacts, nFuncs)
 		for range nFuncs {
 			k := r.ReadInternedString()
 			ffFlags := r.ReadUvarint()
-			if r.Err() == nil && ffFlags & ^uint64(0x3ff) != 0 {
+			if r.Err() == nil && ffFlags & ^uint64(0x7ff) != 0 {
 				r.Failf("invalid FuncFacts flags 0x%x", ffFlags)
 			}
 			var psm uint64
@@ -237,6 +340,7 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 				noNormalSafepoint: ffFlags&(1<<4) != 0,
 				baseMaySuspend:    ffFlags&(1<<5) != 0,
 				mayAlloc:          ffFlags&(1<<7) != 0,
+				pkgInternal:       ffFlags&(1<<10) != 0,
 				paramCount:        pc,
 				paramSuspendMask:  psm,
 				escape:            r.escapeSummary(),
@@ -300,22 +404,9 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		}
 	}
 
-	if nSH := r.ReadCountMin(33); r.Err() == nil {
-		p.pkgSliceHash = make(map[string][32]byte, nSH)
-		for range nSH {
-			k := r.ReadInternedString()
-			raw := r.ReadRaw(32)
-			if r.Err() != nil {
-				break
-			}
-			var h [32]byte
-			copy(h[:], raw)
-			p.pkgSliceHash[k] = h
-		}
-	}
-
 	if err := r.ExpectEOF(); err != nil {
-		return nil, err
+		return err
 	}
-	return p, nil
+	p.detailDecoded = true
+	return nil
 }

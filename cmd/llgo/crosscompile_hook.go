@@ -9,6 +9,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
+
 	"github.com/xgo-dev/llgo/internal/crosscompile"
 	"github.com/xgo-dev/llgo/internal/dag"
 	"github.com/xgo-dev/llgo/target"
@@ -129,6 +130,10 @@ func configureCrossCompileToolchain(cfg *build.Config, fileEnv map[string]string
 }
 
 func newDriverForBuildConfig(cfg *build.Config, fileEnv map[string]string, wd string) (*dag.Driver, error) {
+	return newDriverForCompilerMode(cfg, fileEnv, wd, modeInProcess, nil)
+}
+
+func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode, trace *dag.ActionTrace) (*dag.Driver, error) {
 	clangOverride, err := configureCrossCompileToolchain(cfg, fileEnv, wd)
 	if err != nil {
 		return nil, err
@@ -151,7 +156,7 @@ func newDriverForBuildConfig(cfg *build.Config, fileEnv map[string]string, wd st
 	if clangPath == "" {
 		clangPath = pickEnvValue("LLGO_CLANG", fileEnv, "")
 	}
-	be, err := llvm.New(llvm.Config{ClangPath: clangPath})
+	be, err := llvm.New(llvm.Config{ClangPath: clangPath, CacheDir: effCacheDir})
 	if err != nil {
 		return nil, err
 	}
@@ -163,13 +168,23 @@ func newDriverForBuildConfig(cfg *build.Config, fileEnv map[string]string, wd st
 			return nil, err
 		}
 	}
+	client, err := mode.client()
+	if err != nil {
+		_ = be.Close()
+		return nil, err
+	}
 	drv, err := dag.NewDriver(dag.DriverConfig{
+		ActionTrace: trace,
+		Compiler:    client,
 		Backend:     be,
 		CacheDir:    effCacheDir,
 		GoToolchain: goTC,
 		ClangPath:   be.ClangPath(),
 	})
 	if err != nil {
+		if client != nil {
+			_ = client.Close()
+		}
 		_ = be.Close()
 		return nil, err
 	}

@@ -18,32 +18,34 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-var e2eSharedCacheDir string
+func sharedTestDriver(t *testing.T) *dag.Driver {
+	t.Helper()
+	drv, _ := sharedTestDriverWithBackend(t)
+	return drv
+}
 
-func TestMain(m *testing.M) {
-	var tempCacheDir string
-	if envCache := strings.TrimSpace(os.Getenv("LLGO_CACHE")); envCache != "" {
-		if absCache, err := filepath.Abs(envCache); err == nil {
-			e2eSharedCacheDir = absCache
-		} else {
-			e2eSharedCacheDir = envCache
-		}
-		_ = os.MkdirAll(e2eSharedCacheDir, 0o700)
-	} else if dir, err := os.MkdirTemp("", "llgo-dag-e2e-cache-*"); err == nil {
-		tempCacheDir = dir
-		e2eSharedCacheDir = dir
+func sharedTestDriverWithBackend(t *testing.T) (*dag.Driver, *llvm.Backend) {
+	t.Helper()
+	if runtime.GOARCH == "wasm" {
+		t.Skip("native compile-link-run tests skipped under wasm")
 	}
-	code := m.Run()
-	if tempCacheDir != "" {
-		_ = os.RemoveAll(tempCacheDir)
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX native E2E harness skipped on windows")
 	}
-	os.Exit(code)
+	drv, be, err := dag.SharedTestDriver()
+	if err != nil {
+		t.Fatalf("sharedTestDriver: %v", err)
+	}
+	if be == nil || be.ClangPath() == "" {
+		t.Skip("clang not found on PATH; skipping native E2E compile-link-run tests")
+	}
+	return drv, be
 }
 
 func sharedE2ECache(t *testing.T) string {
 	t.Helper()
-	if e2eSharedCacheDir != "" {
-		return e2eSharedCacheDir
+	if dir := dag.SharedTestCacheDir(); dir != "" {
+		return dir
 	}
 	return filepath.Join(t.TempDir(), "cache")
 }
@@ -60,7 +62,7 @@ func requireNativeToolchain(t *testing.T) (*target.Spec, *llvm.Backend) {
 	if err != nil {
 		t.Fatalf("target.Resolve host: %v", err)
 	}
-	be, err := llvm.New(llvm.Config{})
+	be, err := llvm.New(llvm.Config{CacheDir: dag.SharedTestCacheDir()})
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
 	}
@@ -87,7 +89,7 @@ func newTestDriver(t *testing.T, be *llvm.Backend, cacheDir string) *dag.Driver 
 
 func newIRInspectDriver(t *testing.T) *dag.Driver {
 	t.Helper()
-	be, err := llvm.New(llvm.Config{})
+	be, err := llvm.New(llvm.Config{CacheDir: dag.SharedTestCacheDir()})
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
 	}
@@ -160,8 +162,8 @@ func runNativeBinary(t *testing.T, binPath string) string {
 // consecutively with `-ldflags -X` values A -> B -> A against one warm cache.
 func TestE2E_LDFlagsX_ConsecutiveWarmBuilds(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/xapp\n\ngo 1.24\n")
@@ -179,11 +181,13 @@ func main() {
 }
 `)
 
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	buildAndRun := func(tag, val string) (string, *dag.BuildMetrics) {
 		t.Helper()
 		binPath := filepath.Join(t.TempDir(), "xapp-"+tag)
 		res, m, err := drv.BuildWithMetrics(context.Background(), build.Config{
 			Dir:        modDir,
+			CacheDir:   cacheDir,
 			OutputPath: binPath,
 			Target:     spec,
 			OptLevel:   build.OptO2,
@@ -222,8 +226,8 @@ func main() {
 // and warm in-place entry edit builds plus Chrome trace build timings.
 func TestE2E_WarmEntryEdit_PlanCacheHitAndStageTimings(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/warmapp\n\ngo 1.24\n")
@@ -259,6 +263,7 @@ func main() {
 
 	buildCfg := build.Config{
 		Dir:        modDir,
+		CacheDir:   filepath.Join(t.TempDir(), "cache"),
 		OutputPath: binPath,
 		Target:     spec,
 		OptLevel:   build.OptO2,
@@ -451,8 +456,8 @@ func measureObjectTextBytes(t *testing.T, objBytes []byte) (totalObj int, textBy
 // shrink-wrapped shadow GC, small-callee inlining, and 2-symbol stackless coro.
 func TestE2E_PreciseShadowGC_And_Coro2Symbol_Measurements(t *testing.T) {
 	t.Parallel()
-	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, sharedE2ECache(t))
+	spec, _ := requireNativeToolchain(t)
+	drv, be := sharedTestDriverWithBackend(t)
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/measure\n\ngo 1.24\n")
@@ -492,13 +497,13 @@ func main() {
 }
 `)
 
-	arts, _, err := drv.InspectPackages(context.Background(), build.Config{
+	arts, _, err := drv.InspectSelectedPackages(context.Background(), build.Config{
 		Dir:       modDir,
 		Target:    spec,
 		OptLevel:  build.OptO2,
 		GCProfile: "precise",
 		CoroMode:  "stackless",
-	}, true, ".")
+	}, true, map[string]bool{"main": true}, ".")
 	if err != nil {
 		t.Fatalf("InspectPackages failed: %v", err)
 	}

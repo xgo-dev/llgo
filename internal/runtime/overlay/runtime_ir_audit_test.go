@@ -11,6 +11,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -21,6 +22,7 @@ type rtASTFunc struct {
 	decl     *ast.FuncDecl
 	noSplit  bool
 	noInline bool
+	noRace   bool
 	noWB     bool
 	noWBRec  bool
 }
@@ -100,6 +102,7 @@ func TestRuntimeSourceAttributesAndIRAudit(t *testing.T) {
 			auditGate3NoSplitDeferZeroRet(t, tc.goos+"/"+tc.goarch+"/full", fullAST)
 			auditGate4ColdPathNoInline(t, tc.goos+"/"+tc.goarch, fsAST, cgu)
 			auditGate5ResumeAllowlistLIR(t, tc.goos+"/"+tc.goarch+"/fs", cgu)
+			auditGate5NativeFinalizerSyscallLIR(t, tc.goos+"/"+tc.goarch+"/fs", cgu)
 			if tc.goarch == "arm64" {
 				auditGate6DekkerRCscLIR(t, tc.goos+"/"+tc.goarch, cgu)
 			}
@@ -114,6 +117,7 @@ func TestRuntimeSourceAttributesAndIRAudit(t *testing.T) {
 		cgu := compileNonFreestandingRuntimeCGU(t, spec)
 		auditGate1NoSplitLIR(t, "darwin/arm64/full", fullAST, cgu)
 		auditGate5ResumeAllowlistLIR(t, "darwin/arm64/full", cgu)
+		auditGate5NativeFinalizerSyscallLIR(t, "darwin/arm64/full", cgu)
 	})
 
 	t.Run("ast_extra_targets", func(t *testing.T) {
@@ -143,15 +147,19 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 	t.Helper()
 	allocatorEntrypoints := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject":     true,
-		"runtime.gcAllocObjectSlow": true,
-		"runtime.rtGCWriteBarrier":  true, "runtime.rtGCWriteBarrierRange": true,
+		"runtime.gcAllocNoScanUninit": true,
+		"runtime.gcAllocNoScanRaw":    true,
+		"runtime.gcAllocObject":       true,
+		"runtime.gcAllocObjectSlow":   true,
+		"runtime.rtGCWriteBarrier":    true, "runtime.rtGCWriteBarrierRange": true,
 	}
 	forbiddenNoSplit := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
-		"runtime.gcAllocObject":     true,
-		"runtime.gcAllocObjectSlow": true,
-		"runtime.gcPush":            true, "runtime.gcPush1": true, "runtime.gcPush2": true,
+		"runtime.gcAllocNoScanUninit": true,
+		"runtime.gcAllocNoScanRaw":    true,
+		"runtime.gcAllocObject":       true,
+		"runtime.gcAllocObjectSlow":   true,
+		"runtime.gcPush":              true, "runtime.gcPush1": true, "runtime.gcPush2": true,
 		"runtime.gcPush3": true, "runtime.gcPush4": true, "runtime.gcPushN": true,
 		"runtime.gcPop": true, "runtime.checkNil": true,
 		"__llgo.inline.gcPush": true, "__llgo.inline.gcPush1": true, "__llgo.inline.gcPush2": true,
@@ -354,6 +362,85 @@ func auditGate5ResumeAllowlistLIR(t *testing.T, label string, cgu *lir.CGU) {
 	slices.Sort(unexpected)
 	if len(unexpected) > 0 {
 		t.Errorf("[Gate 5] %s: unexpected runtime $resume functions: %v", label, unexpected)
+	}
+}
+
+// auditGate5NativeFinalizerSyscallLIR ensures runtime.gcInvokeFinalizer never
+// executes a heap allocation, GC write barrier, defer push, or STW safepoint
+// between runtime.entersyscall and the native C-ABI finalizer call. Otherwise
+// a concurrent STW GC restores m.cState = mCStateGo via gcSTWPark and trips
+// cgocallbackEnter(1) on entry to the native finalizer callback.
+func auditGate5NativeFinalizerSyscallLIR(t *testing.T, label string, cgu *lir.CGU) {
+	t.Helper()
+	fn := cgu.Func("runtime.gcInvokeFinalizer")
+	if fn == nil || fn.NumBlocks() == 0 {
+		return
+	}
+	type workItem struct {
+		blk   int
+		start int
+	}
+	var queue []workItem
+	for bi := range fn.NumBlocks() {
+		blk := fn.Block(ssa.BlockID(bi))
+		for vi := range blk.NumValues() {
+			v := blk.Value(vi)
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.entersyscall" {
+				queue = append(queue, workItem{blk: bi, start: vi + 1})
+			}
+		}
+	}
+	if len(queue) == 0 {
+		if !strings.HasPrefix(label, "wasip1/") && !strings.HasPrefix(label, "js/") {
+			t.Errorf("[Gate 5] %s: runtime.gcInvokeFinalizer missing runtime.entersyscall", label)
+		}
+		return
+	}
+	visited := make([]bool, fn.NumBlocks())
+	for len(queue) > 0 {
+		item := queue[0]
+		queue = queue[1:]
+		if item.start == 0 {
+			if visited[item.blk] {
+				continue
+			}
+			visited[item.blk] = true
+		}
+		blk := fn.Block(ssa.BlockID(item.blk))
+		stopped := false
+		for vi := item.start; vi < blk.NumValues(); vi++ {
+			v := blk.Value(vi)
+			if v.Op == lir.OpCallIndirect {
+				stopped = true
+				break
+			}
+			if v.Op != lir.OpCall {
+				continue
+			}
+			sym := v.AuxSym
+			if sym == "runtime.exitsyscall" {
+				stopped = true
+				break
+			}
+			if strings.HasPrefix(sym, "runtime.gcAlloc") ||
+				strings.HasPrefix(sym, "runtime.gcSTW") ||
+				strings.HasPrefix(sym, "runtime.gcWriteBarrier") ||
+				strings.HasPrefix(sym, "runtime.rtGCWriteBarrier") ||
+				sym == "runtime.KeepAlive" ||
+				sym == "runtime.deferPush" ||
+				sym == "runtime.deferproc" {
+				t.Errorf("[Gate 5] %s: runtime.gcInvokeFinalizer calls %s after runtime.entersyscall before native finalizer call", label, sym)
+			}
+		}
+		if stopped {
+			continue
+		}
+		for siIdx := range blk.NumSuccs() {
+			si := int(blk.Succ(siIdx))
+			if si >= 0 && si < fn.NumBlocks() && !visited[si] {
+				queue = append(queue, workItem{blk: si, start: 0})
+			}
+		}
 	}
 }
 

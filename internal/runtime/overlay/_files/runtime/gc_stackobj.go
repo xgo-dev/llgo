@@ -283,6 +283,7 @@ func gcCollectAllStackObjs() {
 		}
 	}
 	gcCollectSchedStackObjs()
+	gcCollectOSStackObjs()
 	gcStackObjFinalize()
 }
 

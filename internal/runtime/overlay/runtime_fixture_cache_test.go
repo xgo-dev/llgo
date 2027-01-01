@@ -357,6 +357,8 @@ func buildRuntimeOverlayAST(cfg overlay.Config) (*rtASTIndex, error) {
 					info.noSplit = true
 				case directive.KindGoNoInline:
 					info.noInline = true
+				case directive.KindGoNoRace:
+					info.noRace = true
 				case directive.KindGoNoWriteBarrier:
 					info.noWB = true
 				case directive.KindGoNoWriteBarrierRec:

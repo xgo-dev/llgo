@@ -139,35 +139,49 @@ func (fl *funcLowerer) emitFuncAddr(fn *gotypes.Func, sym string, sig *gotypes.S
 	})
 }
 
-// stdSyncMutexStateLoadFlags tags benign non-atomic spin-reads of Mutex.state
-// inside GOROOT internal/sync.Mutex.{TryLock,lockSlow,unlockSlow} with
-// FlagRelaxedAtomic.
+// stdSyncMutexStateLoadFlags tags benign non-atomic reads of GOROOT sync
+// synchronization fields with FlagRelaxedAtomic:
+//   - internal/sync.Mutex.state in {TryLock,lockSlow,unlockSlow} (spin-reads)
+//   - sync.Pool.local in (*sync.Pool).pin (load-consume paired with pinSlow's
+//     atomic.StorePointer(&p.local, ...))
 //
 // Rationale: LLGo does not set Go's "race" build tag (internal/race.Enabled is
-// false), so GOROOT's race.Acquire/race.Release hooks in internal/sync/mutex.go
-// are compiled out; instead, the LLVM backend applies sanitize_thread per
-// function (after inlining) to all compiled functions, including every
-// internal/sync.Mutex method and its coroutine $resume splits, so TSan still
-// observes all CompareAndSwapInt32/AddInt32 and runtime semaphore happens-before
-// edges (including successful TryLock). Tagging only the benign m.state reads
-// here -- gated on genuine ScopeStdPatch + internal/sync package provenance so
-// user modules or //go:linkname cannot spoof it -- survives both cross-package
-// inlining (e.g. TryLock inlined into sync.Mutex.TryLock or user callers) and
-// coroutine splitting, and lowers to a barrier-free monotonic atomic i32 load
-// on desktop OS targets.
+// false), so GOROOT's race.Acquire/race.Release hooks are compiled out;
+// instead, the LLVM backend applies sanitize_thread per function (after
+// inlining) to all compiled functions, so TSan observes all atomic CAS/Add/
+// StorePointer and runtime semaphore happens-before edges. Tagging only these
+// benign stdlib reads -- gated on genuine ScopeStdPatch + package provenance
+// so user modules or //go:linkname cannot spoof them -- survives cross-package
+// inlining and coroutine splitting, and lowers to barrier-free monotonic
+// loads on normal desktop OS targets (and acquire under TSan for pointer
+// load-consume so TSan models C11 consume-to-acquire promotion).
 func (fl *funcLowerer) stdSyncMutexStateLoadFlags(sel *gotypes.Selection) ValueFlags {
-	if sel == nil || fl.b.cfg.Scope != directive.ScopeStdPatch || fl.b.rawPkg.Path() != "internal/sync" {
+	if sel == nil || fl.b.cfg.Scope != directive.ScopeStdPatch {
 		return 0
 	}
-	switch fl.sym {
-	case "(*internal/sync.Mutex).TryLock",
-		"(*internal/sync.Mutex).lockSlow",
-		"(*internal/sync.Mutex).unlockSlow":
+	var wantField, wantType string
+	switch fl.b.rawPkg.Path() {
+	case "internal/sync":
+		switch fl.sym {
+		case "(*internal/sync.Mutex).TryLock",
+			"(*internal/sync.Mutex).lockSlow",
+			"(*internal/sync.Mutex).unlockSlow":
+			wantField, wantType = "state", "Mutex"
+		default:
+			return 0
+		}
+	case "sync":
+		switch fl.sym {
+		case "(*sync.Pool).pin", "(*sync.Pool).getSlow":
+			wantField, wantType = "local", "Pool"
+		default:
+			return 0
+		}
 	default:
 		return 0
 	}
 	field, ok := sel.Obj().(*gotypes.Var)
-	if !ok || field == nil || field.Name() != "state" || field.Pkg() != fl.b.rawPkg {
+	if !ok || field == nil || field.Name() != wantField || field.Pkg() != fl.b.rawPkg {
 		return 0
 	}
 	recv := gotypes.Unalias(sel.Recv())
@@ -175,7 +189,7 @@ func (fl *funcLowerer) stdSyncMutexStateLoadFlags(sel *gotypes.Selection) ValueF
 		recv = gotypes.Unalias(ptr.Elem())
 	}
 	named, ok := recv.(*gotypes.Named)
-	if !ok || named.Obj() == nil || named.Obj().Name() != "Mutex" || named.Obj().Pkg() != fl.b.rawPkg {
+	if !ok || named.Obj() == nil || named.Obj().Name() != wantType || named.Obj().Pkg() != fl.b.rawPkg {
 		return 0
 	}
 	return FlagRelaxedAtomic

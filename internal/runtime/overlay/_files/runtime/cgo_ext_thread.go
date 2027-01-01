@@ -10,8 +10,6 @@ const cbFrameInlineCap = 16
 
 // cbSavedFrame captures scheduler, shadow-stack, and EH state across one C->Go callback.
 type cbSavedFrame struct {
-	cState      int32
-	activeLoop  bool
 	shadowTop   *shadowFrame
 	suspFrame   unsafe.Pointer
 	curG        unsafe.Pointer
@@ -21,6 +19,8 @@ type cbSavedFrame struct {
 	ehWrapFence uint64
 	unwindRoot  unsafe.Pointer
 	dstackTop   unsafe.Pointer
+	cState      int32
+	activeLoop  bool
 }
 
 // rtCBStack is a thread-private unmanaged stack of active cbSavedFrame records.
@@ -74,8 +74,12 @@ func cbStackAt(st *rtCBStack, idx uintptr) *cbSavedFrame {
 	return (*cbSavedFrame)(unsafe.Add(unsafe.Pointer(base), idx*unsafe.Sizeof(cbSavedFrame{})))
 }
 
+//go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func cbStackEnsureForM(mp *mState) *rtCBStack {
+	rtRegisterSyncProcPinSlowHook()
+	rtSetOptionalHook(&gcHookScanExtThreadRoots, rtFuncVal0Ptr(gcScanExtThreadRootsImpl))
 	if mp == nil {
 		return nil
 	}
@@ -100,13 +104,13 @@ func cbStackEnsureForM(mp *mState) *rtCBStack {
 		rtOOM()
 	}
 	st := (*rtCBStack)(raw)
-	st.heapNode = true
-	mp.cbStack = raw
+	st.heapNode, mp.cbStack = true, raw
 	return st
 }
 
 //go:noinline
 //go:nosplit
+//go:nowritebarrierrec
 func cbStackGrow(st *rtCBStack) {
 	entrySz := unsafe.Sizeof(cbSavedFrame{})
 	curCap := st.cap
@@ -132,21 +136,18 @@ func cbStackGrow(st *rtCBStack) {
 	if st.depth > 0 {
 		memmove(newBuf, src, st.depth*entrySz)
 	}
-	oldBuf := unsafe.Pointer(st.buf)
-	oldBytes := st.osBytes
-	st.buf = (*cbSavedFrame)(newBuf)
-	st.cap = newBytes / entrySz
-	st.osBytes = newBytes
+	oldBuf, oldBytes := unsafe.Pointer(st.buf), st.osBytes
+	st.buf, st.cap, st.osBytes = (*cbSavedFrame)(newBuf), newBytes/entrySz, newBytes
 	if oldBuf != nil && oldBytes > 0 {
 		osFreePages(oldBuf, oldBytes)
 	}
 }
 
 //go:nosplit
-func cbStackPush(mp *mState, frame cbSavedFrame) {
-	st := cbStackEnsureForM(mp)
+//go:nowritebarrierrec
+func cbStackPushSlot(st *rtCBStack) *cbSavedFrame {
 	if st == nil {
-		return
+		return nil
 	}
 	if st.cap == 0 {
 		st.cap = cbFrameInlineCap
@@ -154,38 +155,36 @@ func cbStackPush(mp *mState, frame cbSavedFrame) {
 	if st.depth >= st.cap {
 		cbStackGrow(st)
 	}
-	*cbStackAt(st, st.depth) = frame
+	slot := cbStackAt(st, st.depth)
 	st.depth++
+	return slot
 }
 
 //go:nosplit
-func cbStackPop(mp *mState) (cbSavedFrame, bool) {
+//go:nowritebarrierrec
+func cbStackPop(mp *mState) (*cbSavedFrame, bool) {
 	if mp == nil || mp.cbStack == nil {
-		return cbSavedFrame{}, false
+		return nil, false
 	}
 	st := (*rtCBStack)(mp.cbStack)
 	if st.depth == 0 {
-		return cbSavedFrame{}, false
+		return nil, false
 	}
 	st.depth--
-	slot := cbStackAt(st, st.depth)
-	f := *slot
-	memclrNoHeapPointers(unsafe.Pointer(slot), unsafe.Sizeof(cbSavedFrame{}))
-	return f, true
+	return cbStackAt(st, st.depth), true
 }
 
 //go:nosplit
+//go:nowritebarrierrec
 func cbStackReset(st *rtCBStack) {
 	if st == nil {
 		return
 	}
 	if st.buf != nil && st.osBytes > 0 {
 		osFreePages(unsafe.Pointer(st.buf), st.osBytes)
-		st.buf = nil
-		st.osBytes = 0
+		st.buf, st.osBytes = nil, 0
 	}
-	st.depth = 0
-	st.cap = cbFrameInlineCap
+	st.depth, st.cap = 0, cbFrameInlineCap
 	memclrNoHeapPointers(unsafe.Pointer(&st.inline[0]), unsafe.Sizeof(st.inline))
 }
 
@@ -221,10 +220,13 @@ func gcExtEnableMultiM() {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtAttachForeignM() *mState {
 	if gTLS.m != nil {
 		return gTLS.m
 	}
+	rtRegisterSyncProcPinSlowHook()
+	rtSetOptionalHook(&gcHookScanExtThreadRoots, rtFuncVal0Ptr(gcScanExtThreadRootsImpl))
 	if rtAtomicLoad32(&rtMainInited) == 0 {
 		rtInitMainThread()
 		return gTLS.m
@@ -255,10 +257,7 @@ func rtAttachForeignM() *mState {
 		}
 		rtAtomicXadd64(&gcExtThreadReuses, 1)
 		// Bind gTLS.m before rtExitIdleM so STW parks mp (mp.tls stays nil).
-		gTLS.m = mp
-		gTLS.p = nil
-		gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
-		gTLS.preemptFlag = 0
+		gTLS.m, gTLS.p, gTLS.mcache, gTLS.preemptFlag = mp, nil, unsafe.Pointer(&mp.tlab[0]), 0
 		rtExitIdleM(mp)
 	} else {
 		sz, ok := gcExtAlignPage(unsafe.Sizeof(gcExtThreadNode{}))
@@ -271,10 +270,7 @@ func rtAttachForeignM() *mState {
 		}
 		node = (*gcExtThreadNode)(raw)
 		mp = &node.m
-		mp.id = -1
-		mp.cState = mCStateIdle
-		mp.extNode = raw
-		mp.cbStack = unsafe.Pointer(&node.cbStack)
+		mp.id, mp.cState, mp.extNode, mp.cbStack = -1, mCStateIdle, raw, unsafe.Pointer(&node.cbStack)
 		node.cbStack.cap = cbFrameInlineCap
 		// Arm the OS thread-exit hook BEFORE registering mp into rtAllM.
 		if !rtRegisterExtThreadExitHook(unsafe.Pointer(mp)) {
@@ -282,41 +278,25 @@ func rtAttachForeignM() *mState {
 			rtFatalWrite("fatal error: runtime: failed to arm external thread exit hook\n")
 			osExit(2)
 		}
-		node.extG.goid = rtNextGoid(nil)
-		node.extG.role = gRoleForeignExt
+		node.extG.goid, node.extG.role, node.extG.m, node.extG.status = rtNextGoid(nil), gRoleForeignExt, mp, gIdle
 		rtAtomicStoreRelaxed32(&node.extG.execKind, gExecDirectThread)
-		node.extG.m = mp
-		node.extG.status = gIdle
-		gTLS.m = mp
-		gTLS.p = nil
-		gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
-		gTLS.preemptFlag = 0
+		gTLS.m, gTLS.p, gTLS.mcache, gTLS.preemptFlag = mp, nil, unsafe.Pointer(&mp.tlab[0]), 0
 		rtRegisterM(mp)
 		rtExitIdleM(mp)
 	}
 
 	rtAtomicXadd64(&gcExtThreadAttaches, 1)
-	mp.stackLo = 0
-	mp.stackHi = 0
-	mp.tlabCharged = 0
+	mp.stackLo, mp.stackHi, mp.tlabCharged = 0, 0, 0
 	mp.randState = uint64(osNanotime()) ^ 0x9e3779b97f4a7c15
 	if mp.randState == 0 {
 		mp.randState = 0x2545f4914f6cdd1d
 	}
-	node.extG.m = mp
-	node.extG.gcFrame = nil
-	node.extG.rootFrame = nil
-	node.extG.activeFrame = nil
+	node.extG.m, node.extG.gcFrame, node.extG.rootFrame, node.extG.activeFrame = mp, nil, nil, nil
 	node.extG.status = gRunning
 
-	gTLS.gcFrame = nil
-	gTLS.suspFrame = nil
-	gTLS.closureCtx = nil
-	gTLS.curG = unsafe.Pointer(&node.extG)
-	gTLS.m = mp
-	gTLS.p = nil
-	gTLS.mcache = unsafe.Pointer(&mp.tlab[0])
-	gTLS.preemptFlag = 0
+	gTLS.gcFrame, gTLS.suspFrame, gTLS.closureCtx = nil, nil, nil
+	gTLS.curG, gTLS.m, gTLS.p = unsafe.Pointer(&node.extG), mp, nil
+	gTLS.mcache, gTLS.preemptFlag = unsafe.Pointer(&mp.tlab[0]), 0
 	rtExtPublishTLS(mp)
 	rtExtCallbackBegin(mp)
 	return mp
@@ -382,50 +362,53 @@ func rtExtCallbackEnd(mp *mState) {
 }
 
 //go:nosplit
+//go:nowritebarrier
 func cgocallbackEnter(expectInC int32) int32 {
-	rtRegisterSyncProcPinSlowHook()
-	rtSetOptionalHook(&gcHookScanExtThreadRoots, rtFuncVal0Ptr(gcScanExtThreadRootsImpl))
 	mp := gTLS.m
 	if mp == nil {
 		mp = rtAttachForeignM()
 		mp.cbUnwindRoot = nil
+		st := (*rtCBStack)(mp.cbStack)
+		if st == nil {
+			st = cbStackEnsureForM(mp)
+		}
+		if slot := cbStackPushSlot(st); slot != nil {
+			if mp.id < 0 {
+				*slot = cbSavedFrame{cState: mCStateIdle, curG: gTLS.curG}
+				return mCStateIdle
+			}
+			*slot = cbSavedFrame{cState: mCStateGo, shadowTop: gTLS.gcFrame, curG: gTLS.curG}
+		}
 		if mp.id < 0 {
-			cbStackPush(mp, cbSavedFrame{cState: mCStateIdle, curG: gTLS.curG})
 			return mCStateIdle
 		}
-		cbStackPush(mp, cbSavedFrame{cState: mCStateGo, shadowTop: gTLS.gcFrame, curG: gTLS.curG})
 		return mCStateGo
 	}
-
+	st := (*rtCBStack)(mp.cbStack)
+	if st == nil {
+		st = cbStackEnsureForM(mp)
+	}
 	savedUnwindRoot := mp.cbUnwindRoot
-	prev := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
+	prev := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
 	if expectInC != 0 && mp.id >= 0 && prev == mCStateGo {
 		rtFatalWrite("fatal error: llgo: C callback entered Go while m.cState==Go (outer C call was wrongly marked //llgo:nonblocking)\n")
 		osExit(2)
 	}
-
-	savedActiveLoop := mp.activeLoop
-	var activeFlag int32
+	savedActiveLoop, activeFlag := mp.activeLoop, int32(0)
 	if savedActiveLoop {
-		activeFlag = cbSavedActiveBit
-		mp.activeLoop = false
+		activeFlag, mp.activeLoop = cbSavedActiveBit, false
 	}
-
-	hasOuterCB := mp.cbStack != nil && (*rtCBStack)(mp.cbStack).depth > 0
-	restoreState := mCStateGo
-	republishTLS := false
+	restoreState, republishTLS := mCStateGo, false
 	if prev != mCStateGo {
-		if prev != mCStateInC && mp.id < 0 && !hasOuterCB {
+		if prev != mCStateInC && mp.id < 0 && st.depth == 0 {
 			rtExitIdleM(mp)
-			restoreState = mCStateIdle
-			republishTLS = true
+			restoreState, republishTLS = mCStateIdle, true
 		} else {
 			exitsyscall()
 			restoreState = mCStateInC
 		}
 		mp.activePanic = nil
 	}
-
 	if mp.extNode != nil {
 		node := (*gcExtThreadNode)(mp.extNode)
 		node.extG.status = gRunning
@@ -437,24 +420,19 @@ func cgocallbackEnter(expectInC int32) int32 {
 		rtAtomicStoreRelaxed32(&gTLS.preemptFlag, 0)
 		rtExtPublishTLS(mp)
 	}
-
-	prevPanic, prevSlot := ehSaveAndClear()
-	cbStackPush(mp, cbSavedFrame{
-		cState:      restoreState,
-		activeLoop:  savedActiveLoop,
-		shadowTop:   gTLS.gcFrame,
-		suspFrame:   gTLS.suspFrame,
-		curG:        gTLS.curG,
-		closureCtx:  gTLS.closureCtx,
-		activePanic: prevPanic,
-		ehSlot:      prevSlot,
-		ehWrapFence: ehWrapSaveFence(mp),
-		unwindRoot:  savedUnwindRoot,
-		dstackTop:   dstackTop(),
-	})
-	gTLS.suspFrame = nil
-	gTLS.closureCtx = nil
-	mp.cbUnwindRoot = nil
+	var prevPanic, prevSlot unsafe.Pointer
+	if ehInUnwind() {
+		prevPanic, prevSlot = ehSaveAndClear()
+	}
+	if slot := cbStackPushSlot(st); slot != nil {
+		*slot = cbSavedFrame{
+			shadowTop: gTLS.gcFrame, suspFrame: gTLS.suspFrame, curG: gTLS.curG, closureCtx: gTLS.closureCtx,
+			activePanic: prevPanic, ehSlot: prevSlot, ehWrapFence: ehWrapSaveFence(mp),
+			unwindRoot: savedUnwindRoot, dstackTop: dstackTop(),
+			cState: restoreState, activeLoop: savedActiveLoop,
+		}
+	}
+	gTLS.suspFrame, gTLS.closureCtx, mp.cbUnwindRoot = nil, nil, nil
 	return restoreState | activeFlag
 }
 
@@ -486,23 +464,21 @@ func rtExtCallbackCleanupBeforeIdle(mp *mState) {
 }
 
 //go:nosplit
+//go:nowritebarrier
 func cgocallbackExit(saved int32) {
 	mp := gTLS.m
 	if mp == nil {
 		return
 	}
-	restore := saved & 0xFF
-	activeLoop := (saved & cbSavedActiveBit) != 0
+	restore, activeLoop := saved&0xFF, (saved&cbSavedActiveBit) != 0
 	if frame, ok := cbStackPop(mp); ok {
-		restore = frame.cState
-		activeLoop = frame.activeLoop
-		gTLS.gcFrame = frame.shadowTop
-		gTLS.suspFrame = frame.suspFrame
-		gTLS.curG = frame.curG
-		gTLS.closureCtx = frame.closureCtx
+		restore, activeLoop = frame.cState, frame.activeLoop
+		gTLS.gcFrame, gTLS.suspFrame, gTLS.curG, gTLS.closureCtx = frame.shadowTop, frame.suspFrame, frame.curG, frame.closureCtx
 		mp.cbUnwindRoot = frame.unwindRoot
 		ehWrapRestoreFence(mp, frame.ehWrapFence)
-		ehRestore(frame.activePanic, frame.ehSlot)
+		if frame.activePanic != nil || frame.ehSlot != nil || ehInUnwind() {
+			ehRestore(frame.activePanic, frame.ehSlot)
+		}
 	} else if mp.tls == nil {
 		// Called during external thread teardown after mp.tls was detached.
 		gTLS.curG = nil
@@ -511,9 +487,9 @@ func cgocallbackExit(saved int32) {
 	isOutermost := mp.cbStack == nil || (*rtCBStack)(mp.cbStack).depth == 0
 	if restore == mCStateInC || (restore == mCStateIdle && !isOutermost) {
 		mp.activePanic = ehActivePanicPtr()
-		rtAtomicXadd32(&mp.syscallTick, 1)
+		rtAtomicStoreRelaxed32(&mp.syscallTick, rtAtomicLoadRelaxed32(&mp.syscallTick)+1)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
-		if rtMultiM != 0 && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 && rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
 			rtSysmonWake()
 		}
 	} else if restore == mCStateIdle {
@@ -523,44 +499,40 @@ func cgocallbackExit(saved int32) {
 }
 
 //go:nosplit
+//go:nowritebarrier
 func cgocallbackUnwind(saved int32, exData unsafe.Pointer) {
 	gTLS.suspFrame = nil
 	mp := gTLS.m
 	if mp == nil {
 		return
 	}
-	restore := saved & 0xFF
-	activeLoop := (saved & cbSavedActiveBit) != 0
+	restore, activeLoop := saved&0xFF, (saved&cbSavedActiveBit) != 0
 	var savedUnwindRoot unsafe.Pointer
 	if frame, ok := cbStackPop(mp); ok {
-		restore = frame.cState
-		activeLoop = frame.activeLoop
-		gTLS.gcFrame = frame.shadowTop
-		gTLS.suspFrame = frame.suspFrame
-		gTLS.curG = frame.curG
-		gTLS.closureCtx = frame.closureCtx
+		restore, activeLoop = frame.cState, frame.activeLoop
+		gTLS.gcFrame, gTLS.suspFrame, gTLS.curG, gTLS.closureCtx = frame.shadowTop, frame.suspFrame, frame.curG, frame.closureCtx
 		savedUnwindRoot = frame.unwindRoot
 		ehWrapRestoreFence(mp, frame.ehWrapFence)
-		ehRestore(frame.activePanic, frame.ehSlot)
+		if frame.activePanic != nil || frame.ehSlot != nil || ehInUnwind() {
+			ehRestore(frame.activePanic, frame.ehSlot)
+		}
 		dstackUnwindTo(frame.dstackTop)
 	}
 	mp.activeLoop = activeLoop
-
 	isOutermost := mp.cbStack == nil || (*rtCBStack)(mp.cbStack).depth == 0
 	isGoEx := ehIsGoException(exData)
 	if restore == mCStateIdle && isOutermost && mp.id < 0 && isGoEx {
 		ehUnlinkAndCrashUncaught(exData)
 	}
+	mp.cbUnwindRoot = savedUnwindRoot
 	if isGoEx {
 		mp.cbUnwindRoot = exData
-	} else {
-		mp.cbUnwindRoot = savedUnwindRoot
 	}
 	if restore == mCStateInC || (restore == mCStateIdle && !isOutermost) {
 		mp.activePanic = ehActivePanicPtr()
-		rtAtomicXadd32(&mp.syscallTick, 1)
+		rtAtomicStoreRelaxed32(&mp.syscallTick, rtAtomicLoadRelaxed32(&mp.syscallTick)+1)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC))
-		if rtMultiM != 0 && rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 && rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
 			rtSysmonWake()
 		}
 	} else if restore == mCStateIdle {
@@ -580,8 +552,7 @@ func gcExtDrainMCaches(mp *mState) {
 		for tail.next != nil {
 			tail = tail.next
 		}
-		mp.sudogCache = nil
-		mp.sudogCacheCnt = 0
+		mp.sudogCache, mp.sudogCacheCnt = nil, 0
 		rtSudogLock.lock()
 		tail.next = rtSudogPool
 		rtSudogPool = head
@@ -594,6 +565,7 @@ func gcExtDrainMCaches(mp *mState) {
 //
 //go:noinline
 //go:nosplit
+//go:nowritebarrier
 func rtExtThreadDestructor(raw unsafe.Pointer) {
 	if raw == nil {
 		return
@@ -617,8 +589,7 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	gcExtDrainMCaches(mp)
 	cbStackReset(&node.cbStack)
 	ehWrapRelease(mp)
-	node.extG.status = gIdle
-	node.extG.gcFrame = nil
+	node.extG.status, node.extG.gcFrame = gIdle, nil
 	rtResetGInlineFields(&node.extG)
 	mp.ehPanic, mp.ehSlot, mp.activePanic = nil, nil, nil
 	mp.cbUnwindRoot, mp.mainWaitRoot, mp.pendingUnwindEx = nil, nil, nil
@@ -666,9 +637,7 @@ func gcScanExtThreadRootsImpl() {
 		var activeGC *shadowFrame
 		var activeSusp, activeCurG unsafe.Pointer
 		if t != nil {
-			activeGC = t.gcFrame
-			activeSusp = t.suspFrame
-			activeCurG = t.curG
+			activeGC, activeSusp, activeCurG = t.gcFrame, t.suspFrame, t.curG
 		}
 		var extGPtr unsafe.Pointer
 		if mp.extNode != nil {

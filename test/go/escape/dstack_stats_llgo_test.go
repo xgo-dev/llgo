@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 	_ "unsafe"
 )
 
@@ -42,10 +43,23 @@ func TestDStackZeroSlabLeakOnGExit(t *testing.T) {
 		}
 	}
 	runtime.GC()
-	runtime.Gosched()
 
+	// Wait boundedly for worker Ms returning from defer wg.Done() to finish
+	// rtFinishGOnM -> rtFreeGOnP -> rtDStackReleaseAll(gp). Real slab leaks
+	// still fail deterministically once the deadline expires.
 	var activeAfter, allocsAfter, freesAfter, reusesAfter uint64
-	rtDStackStats(&activeAfter, &allocsAfter, &freesAfter, &reusesAfter)
+	deadline := time.Now().Add(2 * time.Second)
+	for i := 0; ; i++ {
+		rtDStackStats(&activeAfter, &allocsAfter, &freesAfter, &reusesAfter)
+		if activeAfter <= activeBefore || !time.Now().Before(deadline) {
+			break
+		}
+		if i < 16 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
 	t.Logf("dstack stats: active=%d->%d allocs=%d->%d frees=%d->%d reuses=%d->%d",
 		activeBefore, activeAfter, allocsBefore, allocsAfter, freesBefore, freesAfter, reusesBefore, reusesAfter)
 

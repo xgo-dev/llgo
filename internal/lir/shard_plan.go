@@ -29,12 +29,13 @@ const (
 // the exact canonical ContentHash matching MaterializeShard(plan, idx).Hash
 // without cloning or verifying the shard CGU.
 type ShardPlanEntry struct {
-	Index       int
-	ID          string
-	Kind        ShardKind
-	Bucket      int
-	Weight      int
-	ContentHash [32]byte
+	Index          int
+	ID             string
+	Kind           ShardKind
+	Bucket         int
+	Weight         int
+	ScheduleWeight int64
+	ContentHash    [32]byte
 
 	funcIndices       []int    // Owned defined func indices in source CGU.Funcs
 	helperIndices     []int    // Replicated helper func indices, sorted by symbol
@@ -81,6 +82,7 @@ func (p *ShardPlan) Entry(idx int) ShardPlanEntry {
 func (p *ShardPlan) ShardID(idx int) string       { return p.entries[idx].ID }
 func (p *ShardPlan) ContentHash(idx int) [32]byte { return p.entries[idx].ContentHash }
 func (p *ShardPlan) Weight(idx int) int           { return p.entries[idx].Weight }
+func (p *ShardPlan) ScheduleWeight(idx int) int64 { return p.entries[idx].ScheduleWeight }
 
 // Materialize clones, remaps, verifies, and freezes shard idx on demand.
 func (p *ShardPlan) Materialize(idx int) (*CGU, error) {
@@ -144,6 +146,7 @@ func makeBypassPlan(cgu *CGU, fc FrozenCGU) (*ShardPlan, error) {
 			ID:               cgu.ID,
 			Kind:             ShardBypass,
 			Weight:           ShardWeight(cgu),
+			ScheduleWeight:   bypassScheduleWeight(cgu),
 			ContentHash:      hash,
 			funcIndices:      funcIdxs,
 			declIndices:      declIdxs,
@@ -273,12 +276,17 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 
 	// 2. Separate oversized solo units from ordinary units.
 	var soloUnits, ordinaryUnits []plannedUnit
-	totalCodeWeight := 0
-	nRealUnits := 0
+	totalCodeWeight, nRealUnits, heavyUnits, veryHeavyUnits := 0, 0, 0, 0
 	for _, u := range units {
 		totalCodeWeight += u.weight
 		if !strings.HasPrefix(u.baseSym, "rtti.") {
 			nRealUnits++
+		}
+		if u.weight >= 1536 {
+			heavyUnits++
+			if u.weight >= 3072 {
+				veryHeavyUnits++
+			}
 		}
 		if u.weight >= opts.SoloFuncWeight {
 			soloUnits = append(soloUnits, u)
@@ -290,8 +298,12 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		nRealUnits = len(units)
 	}
 
-	// Small/medium-package bypass.
-	if len(soloUnits) == 0 && (nRealUnits < opts.MinFuncsToShard || totalCodeWeight <= opts.TargetShardWeight) {
+	// Bypass small/medium packages while sharding heavy mid-size packages
+	// whose total weight or multiple heavy functions create long compile tails.
+	heavyDefaultPkg := opts.MinFuncsToShard == DefaultMinFuncsToShard &&
+		nRealUnits >= 16 &&
+		(totalCodeWeight >= opts.TargetShardWeight*2 || (veryHeavyUnits >= 2 && heavyUnits >= 4 && totalCodeWeight >= opts.TargetShardWeight/2))
+	if len(soloUnits) == 0 && !heavyDefaultPkg && (totalCodeWeight <= opts.TargetShardWeight || nRealUnits < opts.MinFuncsToShard) {
 		return makeBypassPlan(cgu, fc)
 	}
 	if len(soloUnits) == 1 && len(ordinaryUnits) == 0 && fc.NumGlobals() == 0 {
@@ -553,6 +565,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		}
 		e.debugSubprogIdxs = subprogs
 		e.Weight = computePlannedShardWeight(fc, &e, cachedFuncWeight)
+		e.ScheduleWeight = computePlannedShardScheduleWeight(fc, &e, cachedFuncWeight)
 		e.ContentHash = hashPlannedShard(cgu, &e, promotedSym, scratch)
 		entries[sIdx] = e
 	}

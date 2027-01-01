@@ -42,6 +42,7 @@ type rtTraceFlushWaiter struct {
 	next      *rtTraceFlushWaiter
 	targetSeq uint64
 	waitEOF   bool
+	direct    bool
 	woken     uint32
 }
 
@@ -306,8 +307,12 @@ func rtTraceWakeFlushWaiters() {
 		wakeHead = node.next
 		node.next = nil
 		gp := node.g
-		rtAtomicStore32(&node.woken, 1)
-		goready(gp)
+		if node.direct {
+			rtWakeDirectFlag(gp, &node.woken, 1, rtDirectWakeDone)
+		} else {
+			rtAtomicStore32(&node.woken, 1)
+			goready(gp)
+		}
 	}
 }
 
@@ -546,7 +551,8 @@ func rtTraceAdvance(stopTrace bool) {
 	}
 	w.next = rtTraceWaitHead
 	rtTraceWaitHead = w
-	if rtCanSuspend() {
+	w.direct = !rtCanSuspend()
+	if !w.direct {
 		gopark(waitReasonSema)
 		rtTraceLock.unlock()
 		rtAtomicStore32(&rtTraceFlushBusy, 0)
@@ -564,6 +570,7 @@ func rtTraceAdvance(stopTrace bool) {
 		goready(readerG)
 	}
 	rtMainWaitFlag(&w.woken)
+	rtWaitDirectWakeDone(&w.woken, rtDirectWakeDone)
 }
 
 //go:nosplit

@@ -15,15 +15,23 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/cover"
 	"github.com/xgo-dev/llgo/internal/linker"
-	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
+
+// Resolve the environment once, before looking up objects or starting
+// workers. Lowering and replay must use the same value as the cache key.
+func disableDStackForBuild(spec *target.Spec, mode compiler.CoroMode) bool {
+	return mode != compiler.CoroStackless || spec.IsFreestanding() || spec.GOARCH == "wasm" ||
+		spec.GOOS == "wasip1" || spec.GOOS == "js" || spec.WordSize() != 8 || spec.PtrSize() != 8 ||
+		os.Getenv("LLGO_NO_DSTACK") != ""
+}
 
 type parsedNodeFiles struct {
 	node       *packages.GraphNode
@@ -186,6 +194,7 @@ func releasePreparedForLink(prep *preparedBuild) {
 	releaseAllL2Pkgs(prep)
 	prep.l2ByPkg = nil
 	prep.facts = nil
+	prep.factsEncoding = nil
 	prep.nodeByPkg = nil
 	prep.transDepsByPkg = nil
 	prep.effectiveOverlay = nil
@@ -258,6 +267,17 @@ func (d *Driver) effectiveDiskCacheForConfig(cfg build.Config) (*DiskCache, erro
 	})
 }
 
+func (d *Driver) usesDriverMemCache(cfg build.Config, diskCache *DiskCache) bool {
+	return !cfg.ForceRebuild && (diskCache == nil || diskCache == d.diskCache)
+}
+
+func (d *Driver) doObjFlight(diskCache *DiskCache, key [32]byte, fn func() (ArtifactRef, error)) (ArtifactRef, error) {
+	if diskCache != nil && diskCache != d.diskCache {
+		key = deriveDiskKey(diskCache.Dir(), key)
+	}
+	return d.objFlight.Do(key, fn)
+}
+
 func effectiveUserOverlay(cfg build.Config) (map[string][]byte, error) {
 	if strings.TrimSpace(cfg.OverlayFile) == "" {
 		return cfg.Overlay, nil
@@ -293,34 +313,29 @@ func resolveConfigFilePath(dir, p string) string {
 	return filepath.Clean(p)
 }
 
+// mixBuildOptionsDigest folds module-resolution build flags into a package
+// source digest. Per-package overlay files are already hashed individually in
+// computeNodeSourceDigestWithIndex, so -overlay never invalidates untouched
+// packages globally.
 func mixBuildOptionsDigest(base [32]byte, cfg build.Config) ([32]byte, error) {
 	modMode := strings.TrimSpace(cfg.ModMode)
 	modFile := strings.TrimSpace(cfg.ModFile)
-	overlayFile := strings.TrimSpace(cfg.OverlayFile)
-	if modMode == "" && modFile == "" && !cfg.ModCacheRW && overlayFile == "" {
+	if modMode == "" && modFile == "" && !cfg.ModCacheRW {
 		return base, nil
 	}
 	h := sha256.New()
-	writeLenStr(h, "llgo-build-opts-v1")
+	writeLenStr(h, "llgo-build-opts-v2")
 	h.Write(base[:])
 	writeLenStr(h, modMode)
 	h.Write([]byte{boolByte(cfg.ModCacheRW)})
-	for _, item := range []struct {
-		tag  string
-		path string
-	}{
-		{"modfile", modFile},
-		{"overlay", overlayFile},
-	} {
-		writeLenStr(h, item.tag)
-		if item.path == "" {
-			h.Write([]byte{0})
-			continue
-		}
-		abs := resolveConfigFilePath(cfg.Dir, item.path)
+	writeLenStr(h, "modfile")
+	if modFile == "" {
+		h.Write([]byte{0})
+	} else {
+		abs := resolveConfigFilePath(cfg.Dir, modFile)
 		raw, err := os.ReadFile(abs)
 		if err != nil {
-			return [32]byte{}, fmt.Errorf("dag: digest %s %q: %w", item.tag, item.path, err)
+			return [32]byte{}, fmt.Errorf("dag: digest modfile %q: %w", modFile, err)
 		}
 		h.Write([]byte{1})
 		writeLenStr(h, abs)
@@ -367,6 +382,10 @@ func (d *Driver) LoadPackageGraph(cfg build.Config, patterns ...string) (*packag
 		return nil, err
 	}
 	effectiveTags := effectiveBuildTagsForConfig(cfg.BuildTags, cfg.GCProfile, spec)
+	cacheDir := strings.TrimSpace(cfg.CacheDir)
+	if cacheDir == "" && d.diskCache != nil {
+		cacheDir = d.diskCache.Dir()
+	}
 	pkgCfg := packages.Config{
 		Dir:         cfg.Dir,
 		Target:      spec,
@@ -376,6 +395,7 @@ func (d *Driver) LoadPackageGraph(cfg build.Config, patterns ...string) (*packag
 		ModFile:     cfg.ModFile,
 		ModCacheRW:  cfg.ModCacheRW,
 		Overlay:     effectiveOverlay,
+		CacheDir:    cacheDir,
 	}
 	return pkgCfg.LoadGraph(patterns...)
 }
@@ -418,7 +438,7 @@ func bindBuildPGO(spec *target.Spec, prof *pgo.Profile) (*target.Spec, func()) {
 		return spec, func() {}
 	}
 	cp := *spec
-	return &cp, inline.BindPGO(&cp, prof)
+	return &cp, compiler.BindPGO(&cp, prof)
 }
 
 func setupBuildPGOAndCover(
@@ -427,6 +447,7 @@ func setupBuildPGOAndCover(
 	goTC *toolchain.GoToolchain,
 	effectiveTags []string,
 	effectiveOverlay map[string][]byte,
+	cacheDir string,
 	graph *packages.Graph,
 	preloaded *packages.Graph,
 ) (*target.Spec, *pgo.Profile, [32]byte, func(), error) {
@@ -436,7 +457,7 @@ func setupBuildPGOAndCover(
 	}
 	boundSpec, unbind := bindBuildPGO(spec, pgoProf)
 	if isBuildCoverEnabled(cfg) && preloaded == nil {
-		if err := instrumentBuildGraphForCover(cfg, boundSpec, goTC, effectiveTags, effectiveOverlay, graph); err != nil {
+		if err := instrumentBuildGraphForCover(cfg, boundSpec, goTC, effectiveTags, effectiveOverlay, cacheDir, graph); err != nil {
 			unbind()
 			return spec, nil, [32]byte{}, func() {}, err
 		}
@@ -499,6 +520,7 @@ func instrumentBuildGraphForCover(
 	goTC *toolchain.GoToolchain,
 	effectiveTags []string,
 	effectiveOverlay map[string][]byte,
+	cacheDir string,
 	graph *packages.Graph,
 ) error {
 	if !isBuildCoverEnabled(cfg) || graph == nil {
@@ -520,6 +542,7 @@ func instrumentBuildGraphForCover(
 			ModFile:     cfg.ModFile,
 			ModCacheRW:  cfg.ModCacheRW,
 			Overlay:     effectiveOverlay,
+			CacheDir:    cacheDir,
 			Mode:        packages.NeedName,
 		}
 		loaded, err := pkgCfg.Load(cfg.CoverPkg...)
@@ -600,6 +623,7 @@ func instrumentBuildGraphForCover(
 			ModFile:     cfg.ModFile,
 			ModCacheRW:  cfg.ModCacheRW,
 			Overlay:     effectiveOverlay,
+			CacheDir:    cacheDir,
 		}
 		atomicGraph, err := pkgCfg.LoadGraph("sync/atomic")
 		if err != nil {

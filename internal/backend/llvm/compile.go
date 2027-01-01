@@ -238,40 +238,59 @@ func instantiateCC1Args(tmpl cc1Template, outPath string) []string {
 }
 
 func (b *Backend) lookupOrProbeCC1(baseArgs []string, emitBitcode, ltoThin bool) (cc1Template, bool) {
+	return b.lookupOrProbeCC1WithSync(baseArgs, emitBitcode, ltoThin, b.clangIsApple)
+}
+
+func (b *Backend) lookupOrProbeCC1WithSync(baseArgs []string, emitBitcode, ltoThin, syncProbe bool) (cc1Template, bool) {
 	key := cc1CacheKey(baseArgs, emitBitcode, ltoThin)
 	b.cc1Mu.Lock()
 	if tmpl, ok := b.cc1Cache[key]; ok {
 		b.cc1Mu.Unlock()
 		return tmpl, true
 	}
-	if b.closed.Load() || b.cc1Probing[key] {
+	if done, inflight := b.cc1Probing[key]; inflight {
+		b.cc1Mu.Unlock()
+		if !syncProbe {
+			return cc1Template{}, false
+		}
+		<-done
+		b.cc1Mu.Lock()
+		tmpl, ok := b.cc1Cache[key]
+		b.cc1Mu.Unlock()
+		return tmpl, ok
+	}
+	if b.closed.Load() {
 		b.cc1Mu.Unlock()
 		return cc1Template{}, false
 	}
 	if b.cc1Probing == nil {
-		b.cc1Probing = make(map[string]bool)
+		b.cc1Probing = make(map[string]chan struct{})
 	}
-	b.cc1Probing[key] = true
-
-	// On Apple clang (/usr/bin/clang xcrun shim), direct -cc1 cuts per-CGU
-	// launch overhead in half (~9ms saved), so probe synchronously once.
-	// On integrated-cc1 toolchains (e.g. Homebrew LLVM 22), probe in the
-	// background so single-CGU or first-wave calls pay zero probe latency.
-	if b.clangIsApple {
-		b.cc1Mu.Unlock()
-		tmpl := b.probeCC1Template(baseArgs, emitBitcode, ltoThin)
-		b.storeCC1Template(key, tmpl)
-		return tmpl, true
-	}
-
+	b.cc1Probing[key] = make(chan struct{})
 	b.probeWG.Add(1)
 	b.cc1Mu.Unlock()
-	baseCopy := slices.Clone(baseArgs)
-	go func() {
+
+	runProbe := func(args []string) cc1Template {
 		defer b.probeWG.Done()
-		tmpl := b.probeCC1Template(baseCopy, emitBitcode, ltoThin)
-		b.storeCC1Template(key, tmpl)
-	}()
+		var tmpl cc1Template
+		defer func() {
+			b.storeCC1Template(key, tmpl)
+		}()
+		tmpl = b.probeCC1Template(args, emitBitcode, ltoThin)
+		return tmpl
+	}
+
+	// On Apple clang (/usr/bin/clang xcrun shim) or when synchronous probing is
+	// requested to populate the direct llc -O0 template once, probe
+	// synchronously. Concurrent syncProbe callers wait on the in-flight channel
+	// above so they never race past an unfinished probe and drop target flags
+	// such as -mrelocation-model pic.
+	if syncProbe {
+		return runProbe(baseArgs), true
+	}
+
+	baseCopy := slices.Clone(baseArgs)
+	go runProbe(baseCopy)
 	return cc1Template{}, false
 }
 
@@ -281,23 +300,30 @@ func (b *Backend) storeCC1Template(key string, tmpl cc1Template) {
 		b.cc1Cache = make(map[string]cc1Template)
 	}
 	b.cc1Cache[key] = tmpl
+	done := b.cc1Probing[key]
 	delete(b.cc1Probing, key)
 	var snapshot map[string]cc1Template
 	if b.clangIDValid && tmpl.Valid {
 		snapshot = cloneCC1Map(b.cc1Cache)
 	}
 	b.cc1Mu.Unlock()
+	if done != nil {
+		close(done)
+	}
 
 	if snapshot != nil {
 		rec := clangProbeRecord{
-			Identity: b.clangID,
-			Version:  b.clangVersion,
-			CC1:      snapshot,
+			Identity:   b.clangID,
+			Version:    b.clangVersion,
+			CC1:        snapshot,
+			LLCPath:    b.llcPath,
+			LLCStat:    b.llcStat,
+			LLCChecked: true,
 		}
 		memClangProbeMu.Lock()
 		memClangProbes[b.clangID] = rec
 		memClangProbeMu.Unlock()
-		saveDiskClangProbe(rec)
+		saveDiskClangProbe(rec, b.cacheDir)
 	}
 }
 

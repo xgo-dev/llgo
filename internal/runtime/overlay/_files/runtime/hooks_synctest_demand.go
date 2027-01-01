@@ -24,6 +24,7 @@ var (
 	gcHookSynctestChanBlock    unsafe.Pointer
 	gcHookSynctestSelectBlock  unsafe.Pointer
 	gcHookSynctestWakeAndReady unsafe.Pointer
+	gcHookSynctestWakeOnly     unsafe.Pointer
 	gcHookSynctestSemaAcquire  unsafe.Pointer
 	gcHookSynctestSemaRelease  unsafe.Pointer
 	gcHookSynctestNotifyWait   unsafe.Pointer
@@ -180,6 +181,19 @@ func rtSynctestWakeAndReady(gp *g) {
 		}
 	}
 	goready(gp)
+}
+
+//go:nosplit
+func rtSynctestWakeOnly(gp *g) {
+	if gp == nil {
+		return
+	}
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		if fv := rtAtomicLoadPtr(&gcHookSynctestWakeOnly); fv != nil {
+			fn := *(*func(*g))(unsafe.Pointer(&fv))
+			fn(gp)
+		}
+	}
 }
 
 //go:nosplit

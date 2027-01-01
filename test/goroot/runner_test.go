@@ -48,7 +48,10 @@ var (
 	flagMinMemPct     = flag.Int("min-memory-free-percent", 15, "minimum system-wide free memory percentage required to start and continue a command; 0 disables the check")
 	flagMinSwapMiB    = flag.Int64("min-swap-free-mib", 512, "minimum free swap in MiB required to start and continue a command; 0 disables the check")
 	flagMemPoll       = flag.Duration("memory-pressure-poll", time.Second, "system memory pressure sampling interval")
+	flagWorkers       = flag.Int("workers", 0, "maximum concurrent GOROOT cases (0 selects a bounded host default; 1 runs sequentially)")
 )
+
+var writeCaseResultMu sync.Mutex
 
 var defaultGoRootTestDirs = []string{
 	".",
@@ -180,9 +183,9 @@ type caseWorkspace struct {
 type gorootProgress struct {
 	mu         sync.Mutex
 	total      int
-	current    int
-	casePath   string
-	caseStart  time.Time
+	started    int
+	completed  int
+	active     map[string]time.Time
 	suiteStart time.Time
 	done       bool
 }
@@ -190,6 +193,7 @@ type gorootProgress struct {
 func startGorootProgress(total int, interval time.Duration) (*gorootProgress, func()) {
 	progress := &gorootProgress{
 		total:      total,
+		active:     make(map[string]time.Time),
 		suiteStart: time.Now(),
 	}
 	if interval <= 0 {
@@ -218,9 +222,10 @@ func startGorootProgress(total int, interval time.Duration) (*gorootProgress, fu
 
 func (p *gorootProgress) StartCase(index int, casePath string) {
 	p.mu.Lock()
-	p.current = index
-	p.casePath = casePath
-	p.caseStart = time.Now()
+	if index > p.started {
+		p.started = index
+	}
+	p.active[casePath] = time.Now()
 	p.done = false
 	p.mu.Unlock()
 	fmt.Fprintf(os.Stderr, "goroot case START %d/%d: %s\n", index, p.total, casePath)
@@ -228,39 +233,76 @@ func (p *gorootProgress) StartCase(index int, casePath string) {
 
 func (p *gorootProgress) FinishCase(casePath string) {
 	p.mu.Lock()
-	if p.casePath != casePath {
+	start, ok := p.active[casePath]
+	if !ok {
 		p.mu.Unlock()
 		return
 	}
-	elapsed := time.Since(p.caseStart)
-	current := p.current
+	delete(p.active, casePath)
+	p.completed++
+	elapsed := time.Since(start)
+	completed := p.completed
 	total := p.total
-	p.casePath = ""
-	p.caseStart = time.Time{}
-	p.done = current >= total
+	p.done = completed >= total
 	p.mu.Unlock()
 
-	fmt.Fprintf(os.Stderr, "goroot case END %d/%d: %s (%s)\n", current, total, casePath, elapsed.Round(time.Millisecond))
+	fmt.Fprintf(os.Stderr, "goroot case END %d/%d: %s (%s)\n", completed, total, casePath, elapsed.Round(time.Millisecond))
 }
 
 func (p *gorootProgress) Log() {
 	p.mu.Lock()
-	current := p.current
+	completed := p.completed
 	total := p.total
-	casePath := p.casePath
-	caseElapsed := time.Since(p.caseStart)
 	totalElapsed := time.Since(p.suiteStart)
 	done := p.done
+	var oldestPath string
+	var oldestStart time.Time
+	nActive := len(p.active)
+	for path, st := range p.active {
+		if oldestPath == "" || st.Before(oldestStart) {
+			oldestPath = path
+			oldestStart = st
+		}
+	}
 	p.mu.Unlock()
 
 	if done {
 		return
 	}
-	if casePath == "" {
-		fmt.Fprintf(os.Stderr, "goroot runner progress: waiting for next case after %s\n", totalElapsed.Round(time.Second))
+	if nActive == 0 {
+		fmt.Fprintf(os.Stderr, "goroot runner progress: waiting for next case after %s (%d/%d done)\n", totalElapsed.Round(time.Second), completed, total)
 		return
 	}
-	fmt.Fprintf(os.Stderr, "goroot runner progress: case %d/%d running for %s, total %s: %s\n", current, total, caseElapsed.Round(time.Second), totalElapsed.Round(time.Second), casePath)
+	fmt.Fprintf(os.Stderr, "goroot runner progress: %d/%d done (%d active, oldest %s for %s), total %s\n", completed, total, nActive, oldestPath, time.Since(oldestStart).Round(time.Second), totalElapsed.Round(time.Second))
+}
+
+func defaultGorootWorkers() int {
+	if *flagWorkers > 0 {
+		return *flagWorkers
+	}
+	if runtime.GOOS == "windows" {
+		return 2
+	}
+	w := runtime.GOMAXPROCS(0) / 2
+	if w < 2 {
+		w = 2
+	}
+	if w > 6 {
+		w = 6
+	}
+	return w
+}
+
+func isExclusiveGorootCase(tc testCase, hasTimeoutOverride bool) bool {
+	if hasTimeoutOverride {
+		return true
+	}
+	base := filepath.Base(tc.RelPath)
+	switch base {
+	case "rangegen.go", "gcgort.go", "stackobj.go", "stackobj2.go", "stackobj3.go":
+		return true
+	}
+	return strings.HasPrefix(base, "stress")
 }
 
 func TestGoRootRunCases(t *testing.T) {
@@ -339,73 +381,99 @@ func TestGoRootRunCases(t *testing.T) {
 		}
 		return
 	}
-	t.Setenv("STDLIB_IMPORTCFG", writeStdlibImportCfg(t, goCmd))
+	stdlibImportCfg := writeStdlibImportCfg(t, goCmd)
 
 	llgoBin := *flagLLGO
 	if llgoBin == "" {
 		llgoBin = buildLLGOBinary(t, repoRoot, goCmd)
 	}
 
-	fmt.Fprintf(os.Stderr, "goroot=%s goversion=%s platform=%s wasm_profile=%s shard=%d/%d cases=%d directive_mode=%s\n", goroot, envInfo.GOVERSION, targetPlatform, *flagWasmProfile, *flagShardI, *flagShardN, len(cases), mode.Name)
+	workers := defaultGorootWorkers()
+	var (
+		caseGate sync.RWMutex
+		sem      = make(chan struct{}, workers)
+	)
+
+	fmt.Fprintf(os.Stderr, "goroot=%s goversion=%s platform=%s wasm_profile=%s shard=%d/%d cases=%d workers=%d directive_mode=%s\n", goroot, envInfo.GOVERSION, targetPlatform, *flagWasmProfile, *flagShardI, *flagShardN, len(cases), workers, mode.Name)
 	progress, stopProgress := startGorootProgress(len(cases), *flagProgress)
 	defer stopProgress()
-	for i, tc := range cases {
-		tc := tc
-		t.Run(tc.RelPath, func(t *testing.T) {
-			progress.StartCase(i+1, tc.RelPath)
-			defer progress.FinishCase(tc.RelPath)
-			match, reason := xfails.Match(envInfo.GOVERSION, targetPlatform, tc)
-			flaky, flakyReason := xfails.MatchFlaky(envInfo.GOVERSION, targetPlatform, tc)
-			notApply, notApplyReason := notApplicable.Match(envInfo.GOVERSION, targetPlatform, tc)
-			if match && notApply {
-				writeCaseResult(os.Stdout, tc, caseResultConfigurationFail)
-				t.Fatalf("case matches both xfail and not-applicable expectations: xfail=%s; not applicable=%s", reason, notApplyReason)
-			}
-			if notApply {
-				writeCaseResult(os.Stdout, tc, caseResultNotApplicable)
-				t.Skipf("skipping not-applicable case: %s", notApplyReason)
-			}
-			if reason := targetLayoutSkip(targetPlatform, tc); reason != "" {
-				writeCaseResult(os.Stdout, tc, caseResultHostSkip)
-				t.Skipf("skipping target-layout-limited case: %s", reason)
-			}
-			if match, reason := xfails.MatchHostSkip(envInfo.GOVERSION, hostPlatform, tc); match {
-				writeCaseResult(os.Stdout, tc, caseResultHostSkip)
-				t.Skipf("skipping host-unsafe case: %s", reason)
-			}
-			if reason := hostedThreadResourceSkip(hostPlatform, targetPlatform, os.Getenv("RUNNER_ENVIRONMENT"), tc); reason != "" {
-				writeCaseResult(os.Stdout, tc, caseResultHostSkip)
-				t.Skipf("skipping host-resource-limited case: %s", reason)
-			}
-			runTimeout := *flagRunTO
-			if timeout, reason, ok := xfails.MatchTimeout(envInfo.GOVERSION, targetPlatform, tc); ok {
-				runTimeout = timeout
-				t.Logf("using timeout override %s: %s", timeout, reason)
-			}
-			buildTimeout := effectiveBuildTimeout(*flagBuildTO, runTimeout)
-			err := runCase(t, repoRoot, goroot, goCmd, llgoBin, tc, buildTimeout, runTimeout)
-			var resourceErr *resourceLimitError
-			if errors.As(err, &resourceErr) {
-				writeCaseResult(os.Stdout, tc, caseResultResourceFail)
-				t.Fatalf("resource guard stopped case: %v", err)
-			}
-			writeCaseResult(os.Stdout, tc, classifyCaseResult(err, match, flaky))
-			switch {
-			case err == nil && match:
-				t.Logf("xfail case passed: %s", reason)
-			case err == nil && flaky:
-				t.Logf("flaky case passed: %s", flakyReason)
-			case err != nil && match:
-				// Keep the underlying diagnostic visible: an xfail can become a
-				// different failure when a toolchain or host environment changes.
-				t.Logf("expected failure: %s\n%.4096s", reason, err)
-			case err != nil && flaky:
-				t.Logf("known flaky failure: %s\n%.4096s", flakyReason, err)
-			case err != nil:
-				t.Fatal(err)
-			}
-		})
-	}
+	t.Run("cases", func(t *testing.T) {
+		for i, tc := range cases {
+			i := i
+			tc := tc
+			t.Run(tc.RelPath, func(t *testing.T) {
+				if workers > 1 {
+					t.Parallel()
+				}
+				match, reason := xfails.Match(envInfo.GOVERSION, targetPlatform, tc)
+				flaky, flakyReason := xfails.MatchFlaky(envInfo.GOVERSION, targetPlatform, tc)
+				notApply, notApplyReason := notApplicable.Match(envInfo.GOVERSION, targetPlatform, tc)
+				if match && notApply {
+					writeCaseResult(os.Stdout, tc, caseResultConfigurationFail)
+					t.Fatalf("case matches both xfail and not-applicable expectations: xfail=%s; not applicable=%s", reason, notApplyReason)
+				}
+				if notApply {
+					writeCaseResult(os.Stdout, tc, caseResultNotApplicable)
+					t.Skipf("skipping not-applicable case: %s", notApplyReason)
+				}
+				if reason := targetLayoutSkip(targetPlatform, tc); reason != "" {
+					writeCaseResult(os.Stdout, tc, caseResultHostSkip)
+					t.Skipf("skipping target-layout-limited case: %s", reason)
+				}
+				if match, reason := xfails.MatchHostSkip(envInfo.GOVERSION, hostPlatform, tc); match {
+					writeCaseResult(os.Stdout, tc, caseResultHostSkip)
+					t.Skipf("skipping host-unsafe case: %s", reason)
+				}
+				if reason := hostedThreadResourceSkip(hostPlatform, targetPlatform, os.Getenv("RUNNER_ENVIRONMENT"), tc); reason != "" {
+					writeCaseResult(os.Stdout, tc, caseResultHostSkip)
+					t.Skipf("skipping host-resource-limited case: %s", reason)
+				}
+				runTimeout := *flagRunTO
+				timeout, timeoutReason, hasTimeout := xfails.MatchTimeout(envInfo.GOVERSION, targetPlatform, tc)
+				if hasTimeout {
+					runTimeout = timeout
+					t.Logf("using timeout override %s: %s", timeout, timeoutReason)
+				}
+				buildTimeout := effectiveBuildTimeout(*flagBuildTO, runTimeout)
+
+				if workers > 1 {
+					if isExclusiveGorootCase(tc, hasTimeout) {
+						caseGate.Lock()
+						defer caseGate.Unlock()
+					} else {
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						caseGate.RLock()
+						defer caseGate.RUnlock()
+					}
+				}
+				progress.StartCase(i+1, tc.RelPath)
+				defer progress.FinishCase(tc.RelPath)
+
+				err := runCaseWithImportCfg(t, repoRoot, goroot, goCmd, llgoBin, stdlibImportCfg, tc, buildTimeout, runTimeout)
+				var resourceErr *resourceLimitError
+				if errors.As(err, &resourceErr) {
+					writeCaseResult(os.Stdout, tc, caseResultResourceFail)
+					t.Fatalf("resource guard stopped case: %v", err)
+				}
+				writeCaseResult(os.Stdout, tc, classifyCaseResult(err, match, flaky))
+				switch {
+				case err == nil && match:
+					t.Logf("xfail case passed: %s", reason)
+				case err == nil && flaky:
+					t.Logf("flaky case passed: %s", flakyReason)
+				case err != nil && match:
+					// Keep the underlying diagnostic visible: an xfail can become a
+					// different failure when a toolchain or host environment changes.
+					t.Logf("expected failure: %s\n%.4096s", reason, err)
+				case err != nil && flaky:
+					t.Logf("known flaky failure: %s\n%.4096s", flakyReason, err)
+				case err != nil:
+					t.Fatal(err)
+				}
+			})
+		}
+	})
 }
 
 func targetLayoutSkip(targetPlatform string, tc testCase) string {
@@ -455,6 +523,8 @@ func classifyCaseResult(err error, xfail, flaky bool) caseResult {
 }
 
 func writeCaseResult(w io.Writer, tc testCase, result caseResult) {
+	writeCaseResultMu.Lock()
+	defer writeCaseResultMu.Unlock()
 	fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", caseResultPrefix, tc.RelPath, tc.Directive, result)
 }
 

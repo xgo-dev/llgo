@@ -110,6 +110,7 @@ type MethodSpec struct {
 	Type    reflect.Type // method signature without receiver
 	Pointer bool         // true for (*T) receiver, false for (T) receiver
 	Func    func(args []reflect.Value) []reflect.Value
+	RawIfn  any // optional pre-built closure or compiled Go func registered directly
 }
 
 // Reporter abstracts *testing.T so the exact same scenario suite executes both

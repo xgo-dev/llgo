@@ -25,7 +25,7 @@ import (
 const (
 	backendID       = "llvm-ir"
 	adapterVersion  = "v1"
-	emitterRevision = "llvm22-textual-ir-v14"
+	emitterRevision = "llvm22-textual-ir-v15"
 )
 
 // Config configures the pure-Go textual LLVM IR backend adapter.
@@ -41,12 +41,19 @@ type Config struct {
 	// TempDir optionally overrides the directory used for short-lived compiler
 	// output files (defaults to os.TempDir()).
 	TempDir string
+
+	// CacheDir optionally specifies the build cache directory used to persist
+	// toolchain probe metadata (clang version, -cc1 templates, and sibling llc).
+	CacheDir string
 }
 
 // Backend translates verified lir.CGU units into LLVM 22 textual IR, native
 // object files (.o), or LLVM bitcode (.bc) with zero CGo dependencies.
 type Backend struct {
 	clangPath    string
+	llcPath      string
+	llcStat      clangStatIdentity
+	cacheDir     string
 	clangVersion string
 	clangMajor   int
 	clangIsApple bool
@@ -59,7 +66,7 @@ type Backend struct {
 
 	cc1Mu      sync.Mutex
 	cc1Cache   map[string]cc1Template
-	cc1Probing map[string]bool
+	cc1Probing map[string]chan struct{}
 	probeWG    sync.WaitGroup
 }
 
@@ -68,6 +75,36 @@ var (
 	_ backend.IRCompiler   = (*Backend)(nil)
 	_ backend.ClangLocator = (*Backend)(nil)
 )
+
+// ActionConfig preserves the resolved toolchain and flags for child compilers.
+func (b *Backend) ActionConfig() backend.ActionConfig {
+	return backend.ActionConfig{ClangPath: b.clangPath, ExtraArgs: slices.Clone(b.extraArgs), TempDir: b.tempDir, CacheDir: b.cacheDir}
+}
+
+// IRReplayConfig captures the toolchain identity without its local paths.
+func (b *Backend) IRReplayConfig() backend.IRReplayConfig {
+	return backend.IRReplayConfig{ClangVersion: b.clangVersion, ExtraArgs: slices.Clone(b.extraArgs)}
+}
+
+// NewForAction binds the LLVM implementation at the executable entry point.
+func NewForAction(cfg backend.ActionConfig) (backend.Backend, error) {
+	if replay := cfg.Replay; replay != nil {
+		// Textual IR needs no clang. Recompute the fingerprint with this
+		// emitter's revision and the recorded version and arguments.
+		if replay.ClangVersion == "" {
+			return nil, errors.New("llvm: missing recorded clang version")
+		}
+		return &Backend{
+			clangVersion: replay.ClangVersion,
+			extraArgs:    slices.Clone(replay.ExtraArgs),
+			fingerprint:  computeFingerprint(replay.ClangVersion, replay.ExtraArgs),
+		}, nil
+	}
+	return New(Config{
+		ClangPath: cfg.ClangPath, ExtraArgs: cfg.ExtraArgs,
+		TempDir: cfg.TempDir, CacheDir: cfg.CacheDir,
+	})
+}
 
 // New creates a pure-Go textual LLVM IR backend adapter.
 // If cfg.ClangPath is explicitly set and cannot be located, New returns an error.
@@ -85,14 +122,20 @@ func New(cfg Config) (*Backend, error) {
 	var clangID clangStatIdentity
 	var clangIDValid bool
 	var cachedCC1 map[string]cc1Template
+	var llcPath string
+	var llcStat clangStatIdentity
+	cacheDir := strings.TrimSpace(cfg.CacheDir)
 	if clangPath != "" {
-		clangVersion, clangID, clangIDValid, cachedCC1 = resolveClangProbeInfo(clangPath)
+		clangVersion, clangID, clangIDValid, cachedCC1, llcPath, llcStat = resolveClangProbeInfo(clangPath, cacheDir)
 		clangMajor, clangIsApple = parseClangMajorVersion(clangVersion)
 	}
 
 	extra := slices.Clone(cfg.ExtraArgs)
 	b := &Backend{
 		clangPath:    clangPath,
+		llcPath:      llcPath,
+		llcStat:      llcStat,
+		cacheDir:     cacheDir,
 		clangVersion: clangVersion,
 		clangMajor:   clangMajor,
 		clangIsApple: clangIsApple,
@@ -231,9 +274,12 @@ type cc1Template struct {
 }
 
 type clangProbeRecord struct {
-	Identity clangStatIdentity      `json:"id"`
-	Version  string                 `json:"version"`
-	CC1      map[string]cc1Template `json:"cc1,omitempty"`
+	Identity   clangStatIdentity      `json:"id"`
+	Version    string                 `json:"version"`
+	CC1        map[string]cc1Template `json:"cc1,omitempty"`
+	LLCPath    string                 `json:"llc_path,omitempty"`
+	LLCStat    clangStatIdentity      `json:"llc_stat,omitempty"`
+	LLCChecked bool                   `json:"llc_checked,omitempty"`
 }
 
 var (
@@ -266,6 +312,15 @@ func statClangIdentity(clangPath string) (clangStatIdentity, bool) {
 	return id, true
 }
 
+func clangProbeCachePathFor(cacheDir string) string {
+	if dir := strings.TrimSpace(cacheDir); dir != "" {
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			return filepath.Join(dir, clangProbeCacheName)
+		}
+	}
+	return clangProbeCachePath()
+}
+
 func clangProbeCachePath() string {
 	if dir := strings.TrimSpace(os.Getenv("LLGO_CACHE")); dir != "" {
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
@@ -284,8 +339,8 @@ func clangProbeCachePath() string {
 	return ""
 }
 
-func loadDiskClangProbe(id clangStatIdentity) (clangProbeRecord, bool) {
-	p := clangProbeCachePath()
+func loadDiskClangProbe(id clangStatIdentity, cacheDir string) (clangProbeRecord, bool) {
+	p := clangProbeCachePathFor(cacheDir)
 	if p == "" {
 		return clangProbeRecord{}, false
 	}
@@ -300,8 +355,8 @@ func loadDiskClangProbe(id clangStatIdentity) (clangProbeRecord, bool) {
 	return rec, true
 }
 
-func saveDiskClangProbe(rec clangProbeRecord) {
-	p := clangProbeCachePath()
+func saveDiskClangProbe(rec clangProbeRecord, cacheDir string) {
+	p := clangProbeCachePathFor(cacheDir)
 	if p == "" || rec.Version == "" || rec.Version == "unknown" {
 		return
 	}
@@ -340,38 +395,74 @@ func cloneCC1Map(src map[string]cc1Template) map[string]cc1Template {
 	return dst
 }
 
-func resolveClangProbeInfo(clangPath string) (string, clangStatIdentity, bool, map[string]cc1Template) {
+func resolveClangProbeInfo(clangPath, cacheDir string) (string, clangStatIdentity, bool, map[string]cc1Template, string, clangStatIdentity) {
 	id, ok := statClangIdentity(clangPath)
 	if !ok {
-		return probeClangVersion(clangPath), clangStatIdentity{}, false, nil
+		return probeClangVersion(clangPath), clangStatIdentity{}, false, nil, "", clangStatIdentity{}
 	}
 	memClangProbeMu.RLock()
 	if rec, hit := memClangProbes[id]; hit {
 		memClangProbeMu.RUnlock()
-		return rec.Version, id, true, cloneCC1Map(rec.CC1)
+		return rec.Version, id, true, cloneCC1Map(rec.CC1), validateCachedLLC(rec), rec.LLCStat
 	}
 	memClangProbeMu.RUnlock()
 
-	if rec, hit := loadDiskClangProbe(id); hit {
+	if rec, hit := loadDiskClangProbe(id, cacheDir); hit {
+		updated := false
+		if !rec.LLCChecked || validateCachedLLC(rec) == "" {
+			major, isApple := parseClangMajorVersion(rec.Version)
+			if lp, ls, ok := discoverSiblingLLC(clangPath, id.RealPath, major, isApple); ok {
+				rec.LLCPath = lp
+				rec.LLCStat = ls
+				updated = true
+			} else if rec.LLCPath != "" {
+				rec.LLCPath = ""
+				rec.LLCStat = clangStatIdentity{}
+				updated = true
+			}
+			if !rec.LLCChecked {
+				rec.LLCChecked = true
+				updated = true
+			}
+		}
 		memClangProbeMu.Lock()
 		memClangProbes[id] = clangProbeRecord{
-			Identity: rec.Identity,
-			Version:  rec.Version,
-			CC1:      cloneCC1Map(rec.CC1),
+			Identity:   rec.Identity,
+			Version:    rec.Version,
+			CC1:        cloneCC1Map(rec.CC1),
+			LLCPath:    rec.LLCPath,
+			LLCStat:    rec.LLCStat,
+			LLCChecked: rec.LLCChecked,
 		}
 		memClangProbeMu.Unlock()
-		return rec.Version, id, true, cloneCC1Map(rec.CC1)
+		if updated {
+			saveDiskClangProbe(rec, cacheDir)
+		}
+		return rec.Version, id, true, cloneCC1Map(rec.CC1), validateCachedLLC(rec), rec.LLCStat
 	}
 
 	ver := probeClangVersion(clangPath)
+	var llcPath string
+	var llcStat clangStatIdentity
 	if ver != "" && ver != "unknown" {
-		rec := clangProbeRecord{Identity: id, Version: ver}
+		major, isApple := parseClangMajorVersion(ver)
+		if lp, ls, found := discoverSiblingLLC(clangPath, id.RealPath, major, isApple); found {
+			llcPath = lp
+			llcStat = ls
+		}
+		rec := clangProbeRecord{
+			Identity:   id,
+			Version:    ver,
+			LLCPath:    llcPath,
+			LLCStat:    llcStat,
+			LLCChecked: true,
+		}
 		memClangProbeMu.Lock()
 		memClangProbes[id] = rec
 		memClangProbeMu.Unlock()
-		saveDiskClangProbe(rec)
+		saveDiskClangProbe(rec, cacheDir)
 	}
-	return ver, id, true, nil
+	return ver, id, true, nil, llcPath, llcStat
 }
 
 func probeClangVersion(clangPath string) string {

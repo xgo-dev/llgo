@@ -508,10 +508,17 @@ func TestServerBackgroundReadNonSocketSyscallConnFallback(t *testing.T) {
 }
 
 func TestClientTransportKeepAliveRetryTimeoutAndLargePost(t *testing.T) {
+	releaseSlow := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSlowHandler := func() { releaseOnce.Do(func() { close(releaseSlow) }) }
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/slow-header":
-			time.Sleep(120 * time.Millisecond)
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+			}
 			io.WriteString(w, "slow")
 		case "/echo":
 			body, err := io.ReadAll(r.Body)
@@ -524,12 +531,15 @@ func TestClientTransportKeepAliveRetryTimeoutAndLargePost(t *testing.T) {
 			io.WriteString(w, "ok")
 		}
 	}))
+	// Register srv.Close before releaseSlowHandler so LIFO defers unblock any
+	// in-flight /slow-header handler before srv.Close waits for active handlers.
 	defer srv.Close()
+	defer releaseSlowHandler()
 
 	tr := &http.Transport{
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   32,
-		ResponseHeaderTimeout: 50 * time.Millisecond,
+		ResponseHeaderTimeout: 5 * time.Second,
 	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr}
@@ -563,9 +573,16 @@ func TestClientTransportKeepAliveRetryTimeoutAndLargePost(t *testing.T) {
 		t.Fatalf("keep-alive GET failed: %v", err)
 	}
 
-	// 2. ResponseHeaderTimeout fires while waiting for the response.
-	if resp, err := client.Get(srv.URL + "/slow-header"); err == nil {
-		resp.Body.Close()
+	// 2. ResponseHeaderTimeout fires deterministically while /slow-header blocks.
+	trTimeout := &http.Transport{
+		MaxIdleConnsPerHost:   2,
+		ResponseHeaderTimeout: 50 * time.Millisecond,
+	}
+	defer trTimeout.CloseIdleConnections()
+	respTimeout, err := (&http.Client{Transport: trTimeout}).Get(srv.URL + "/slow-header")
+	releaseSlowHandler()
+	if err == nil {
+		respTimeout.Body.Close()
 		t.Fatal("expected ResponseHeaderTimeout error, got nil")
 	}
 

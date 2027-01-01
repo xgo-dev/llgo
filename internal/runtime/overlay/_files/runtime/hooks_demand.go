@@ -4,9 +4,9 @@ package runtime
 
 import "unsafe"
 
-// Optional runtime subsystem hook slots. Prefixed with "gcHook" so lowering's
-// isGCTrackedGlobal excludes them from GC global-root scanning (all stored
-// *funcval pointers point to immutable static globals).
+// Optional runtime subsystem hook slots. Classified as RuntimeGCRootUnmanaged
+// in internal/lower/gc_roots_runtime_registry.go because all stored *funcval
+// pointers refer strictly to immutable static globals.
 var (
 	gcHookScanFinRoots        unsafe.Pointer
 	gcHookProcessFinalizers   unsafe.Pointer
@@ -14,9 +14,15 @@ var (
 	gcHookScanPinnedRoots     unsafe.Pointer
 	gcHookScanExtThreadRoots  unsafe.Pointer
 	gcHookScanDynIfaceRoots   unsafe.Pointer
+	gcHookScanTypelinkRoots   unsafe.Pointer
+	gcHookScanReflectRoots    unsafe.Pointer
+	gcHookScanProfRoots       unsafe.Pointer
+	gcHookScanOSRoots         unsafe.Pointer
+	gcHookCollectOSStackObjs  unsafe.Pointer
 	gcHookWeakSweepClear      unsafe.Pointer
 	gcHookSynctestSweep       unsafe.Pointer
 	gcHookTimersCleanZombies  unsafe.Pointer
+	gcHookProfDrain           unsafe.Pointer
 	gcHookCollectMultiM       unsafe.Pointer
 	gcHookMutatorAssist       unsafe.Pointer
 	gcHookDriveConcCycle      unsafe.Pointer
@@ -110,6 +116,26 @@ func gcScanDynIfaceRoots() { rtInvokeOptionalHook(&gcHookScanDynIfaceRoots) }
 
 //go:nosplit
 //go:nowritebarrierrec
+func gcScanTypelinkRoots() { rtInvokeOptionalHook(&gcHookScanTypelinkRoots) }
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcScanReflectRoots() { rtInvokeOptionalHook(&gcHookScanReflectRoots) }
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcScanProfRoots() { rtInvokeOptionalHook(&gcHookScanProfRoots) }
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcScanOSRoots() { rtInvokeOptionalHook(&gcHookScanOSRoots) }
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcCollectOSStackObjs() { rtInvokeOptionalHook(&gcHookCollectOSStackObjs) }
+
+//go:nosplit
+//go:nowritebarrierrec
 func weakSweepClear() { rtInvokeOptionalHook(&gcHookWeakSweepClear) }
 
 //go:nosplit
@@ -119,3 +145,7 @@ func gcSynctestSweep() { rtInvokeOptionalHook(&gcHookSynctestSweep) }
 //go:nosplit
 //go:nowritebarrierrec
 func rtTimersCleanZombiesSTW() { rtInvokeOptionalHook(&gcHookTimersCleanZombies) }
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcProfDrainSTW() { rtInvokeOptionalHook(&gcHookProfDrain) }
