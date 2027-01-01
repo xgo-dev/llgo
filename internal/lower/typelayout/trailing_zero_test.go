@@ -214,3 +214,81 @@ func TestLowerOverAlignedStructAndNestedPadding(t *testing.T) {
 		}
 	})
 }
+
+func TestLower32BitLLVM64AlignStructPacking(t *testing.T) {
+	// Issue #2810: ARM32 and Windows/386 have Go I64Align=4 while LLVM's
+	// DataLayout aligns i64/double to 8 bytes. Unpacked { i8, double } or
+	// { i32, i64 } would lay out at size 16 with field 1 at offset 8 instead
+	// of Go's size 12 and offset 4, overflowing 12-byte stack slots.
+	for _, tc := range []struct {
+		goos, goarch string
+		wantPacked   bool
+	}{
+		{"linux", "arm", true},
+		{"windows", "386", true},
+		{"linux", "386", false},
+	} {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			spec, err := target.Resolve(tc.goos, tc.goarch, "")
+			if err != nil {
+				t.Fatalf("target.Resolve: %v", err)
+			}
+			pkg := goir.NewPackage("example.com/s32", 4, 4)
+			u8 := pkg.AddBasicType(goir.TypeUint8)
+			i32 := pkg.AddBasicType(goir.TypeInt32)
+			i64 := pkg.AddBasicType(goir.TypeInt64)
+			f64 := pkg.AddBasicType(goir.TypeFloat64)
+
+			// struct { B byte; F float64 }: Go size 12, align 4, F@4.
+			bfT := pkg.AddStructType("example.com/s32.BF", []goir.FieldDesc{
+				{Name: "B", PkgPath: "example.com/s32", TypeID: u8, Offset: 0},
+				{Name: "F", PkgPath: "example.com/s32", TypeID: f64, Offset: 4},
+			})
+			// struct { A int32; B int64 }: Go size 12, align 4, B@4.
+			i32i64T := pkg.AddStructType("example.com/s32.I32I64", []goir.FieldDesc{
+				{Name: "A", PkgPath: "example.com/s32", TypeID: i32, Offset: 0},
+				{Name: "B", PkgPath: "example.com/s32", TypeID: i64, Offset: 4},
+			})
+			// struct { A int64; B byte }: Go size 12, align 4, B@8.
+			i64bT := pkg.AddStructType("example.com/s32.I64B", []goir.FieldDesc{
+				{Name: "A", PkgPath: "example.com/s32", TypeID: i64, Offset: 0},
+				{Name: "B", PkgPath: "example.com/s32", TypeID: u8, Offset: 8},
+			})
+			arrI64bT := pkg.AddArrayType(i64bT, 2)
+			pkg.Freeze()
+
+			cgu := lir.NewCGU("example.com/s32", 4)
+			m := typelayout.NewMapper(pkg, cgu, spec)
+
+			check := func(name string, tid goir.TypeID, wantSize, wantF1Off int64) {
+				t.Helper()
+				phys, err := m.LowerMemType(tid)
+				if err != nil {
+					t.Fatalf("LowerMemType(%s): %v", name, err)
+				}
+				pt := cgu.Type(phys)
+				if pt.IsPacked() != tc.wantPacked {
+					t.Fatalf("%s: IsPacked=%v, want %v", name, pt.IsPacked(), tc.wantPacked)
+				}
+				if got := llvmAllocSize(cgu, phys); got != wantSize {
+					t.Fatalf("%s: LLVM alloc size=%d, want %d", name, got, wantSize)
+				}
+				idx := m.StructPhysFieldIndices(tid)
+				if len(idx) != 2 || pt.FieldOffset(idx[1]) != wantF1Off {
+					t.Fatalf("%s: field 1 offset=%d (idx=%v), want %d", name, pt.FieldOffset(idx[1]), idx, wantF1Off)
+				}
+			}
+			check("BF", bfT, 12, 4)
+			check("I32I64", i32i64T, 12, 4)
+			check("I64B", i64bT, 12, 8)
+
+			arrPhys, err := m.LowerMemType(arrI64bT)
+			if err != nil {
+				t.Fatalf("LowerMemType([2]I64B): %v", err)
+			}
+			if got := llvmAllocSize(cgu, arrPhys); got != 24 {
+				t.Fatalf("[2]I64B LLVM alloc size = %d, want 24", got)
+			}
+		})
+	}
+}

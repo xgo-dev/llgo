@@ -65,10 +65,11 @@ func (b FlexBool) MarshalJSON() ([]byte, error) {
 
 // Info summarizes canonical ABI word/pointer/alignment and capability metadata.
 type Info struct {
-	PtrSize  int64
-	WordSize int64
-	I64Align int64
-	Caps     Caps
+	PtrSize      int64
+	WordSize     int64
+	I64Align     int64
+	LLVMI64Align int64
+	Caps         Caps
 }
 
 // Spec describes a resolved compilation target (native OS/arch, Wasm profile, or MCU board).
@@ -231,6 +232,26 @@ func (s *Spec) UsesDwarfEH() bool {
 		goos == "freebsd" || goos == "netbsd" || goos == "openbsd" ||
 		strings.Contains(triple, "linux") || strings.Contains(triple, "darwin") ||
 		strings.Contains(triple, "macosx") || strings.Contains(triple, "freebsd")
+}
+
+// UsesReturnFlagEH reports whether s lowers panic/defer/recover via portable
+// return-flag unwinding (lowerFreestandingEH + runtime/eh_stub.go) rather than
+// DWARF/Itanium unwind tables or Win64 SEH (.pdata/.xdata).
+func (s *Spec) UsesReturnFlagEH() bool {
+	if s == nil {
+		return false
+	}
+	if s.IsFreestanding() {
+		return true
+	}
+	if s.IsWindows() {
+		goarch := strings.ToLower(strings.TrimSpace(s.GOARCH))
+		triple := strings.ToLower(strings.TrimSpace(s.Triple))
+		isAMD64 := s.info.Caps.Has(CapX86_64) || goarch == "amd64" || goarch == "x86_64" ||
+			strings.HasPrefix(triple, "x86_64") || strings.HasPrefix(triple, "amd64")
+		return !isAMD64
+	}
+	return false
 }
 
 // IsBareMetal reports whether s targets a bare-metal embedded environment

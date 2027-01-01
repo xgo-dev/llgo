@@ -290,3 +290,37 @@ func TestSpecIsWasmAndUsesDwarfEHNilAndUnfinalized(t *testing.T) {
 		}
 	}
 }
+
+func TestLLVMI64AlignAndReturnFlagEH(t *testing.T) {
+	cases := []struct {
+		goos, goarch     string
+		wantGoI64Align   int64
+		wantLLVMI64Align int64
+		wantReturnFlagEH bool
+	}{
+		{"darwin", "arm64", 8, 8, false},
+		{"linux", "amd64", 8, 8, false},
+		{"linux", "386", 4, 4, false},
+		{"linux", "arm", 4, 8, false},
+		{"windows", "amd64", 8, 8, false},
+		{"windows", "386", 4, 8, true},
+		{"windows", "arm64", 8, 8, true},
+		{"wasip1", "wasm", 8, 8, true},
+		{"none", "avr", 1, 1, true},
+		{"none", "riscv32", 4, 8, true},
+	}
+	for _, tc := range cases {
+		spec, err := Resolve(tc.goos, tc.goarch, "")
+		if err != nil {
+			t.Fatalf("Resolve(%s/%s): %v", tc.goos, tc.goarch, err)
+		}
+		info := spec.Info()
+		if info.I64Align != tc.wantGoI64Align || info.LLVMI64Align != tc.wantLLVMI64Align {
+			t.Errorf("%s/%s: I64Align=%d LLVMI64Align=%d, want %d/%d",
+				tc.goos, tc.goarch, info.I64Align, info.LLVMI64Align, tc.wantGoI64Align, tc.wantLLVMI64Align)
+		}
+		if got := spec.UsesReturnFlagEH(); got != tc.wantReturnFlagEH {
+			t.Errorf("%s/%s: UsesReturnFlagEH() = %v, want %v", tc.goos, tc.goarch, got, tc.wantReturnFlagEH)
+		}
+	}
+}

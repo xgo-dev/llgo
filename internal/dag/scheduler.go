@@ -7,8 +7,69 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 )
+
+// isDerivedCancel reports whether err is a context.Canceled error produced by
+// an internal derived context while parentCtx is still active.
+func isDerivedCancel(parentCtx context.Context, err error) bool {
+	return err != nil &&
+		(parentCtx == nil || parentCtx.Err() == nil) &&
+		errors.Is(err, context.Canceled)
+}
+
+// preferNonCancelErr preserves the first root error while preventing an
+// internal derived context.Canceled from masking a real diagnostic error.
+func preferNonCancelErr(parentCtx context.Context, cur, cand error) error {
+	if cand == nil {
+		return cur
+	}
+	if cur == nil {
+		return cand
+	}
+	if isDerivedCancel(parentCtx, cur) && !isDerivedCancel(parentCtx, cand) {
+		return cand
+	}
+	return cur
+}
+
+// dagErrLatch is the single-authority error recorder for decoupled DAG runs.
+// It triggers derived cancellation on the first error and guarantees that a
+// real diagnostic error is never masked by a derived context.Canceled.
+type dagErrLatch struct {
+	parentCtx context.Context
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	err       error
+}
+
+func newDAGErrLatch(parentCtx context.Context, cancel context.CancelFunc) *dagErrLatch {
+	return &dagErrLatch{
+		parentCtx: parentCtx,
+		cancel:    cancel,
+	}
+}
+
+func (l *dagErrLatch) Record(err error) {
+	if err == nil {
+		return
+	}
+	l.mu.Lock()
+	first := l.err == nil
+	l.err = preferNonCancelErr(l.parentCtx, l.err, err)
+	if first && l.cancel != nil {
+		l.cancel()
+	}
+	l.mu.Unlock()
+}
+
+func (l *dagErrLatch) Err() error {
+	l.mu.Lock()
+	err := l.err
+	l.mu.Unlock()
+	return err
+}
 
 // Standard pipeline action priorities (lower value runs earlier).
 const (
@@ -273,9 +334,7 @@ func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport,
 			c := <-doneCh
 			running--
 			inFlight -= c.weight
-			if c.err != nil && firstErr == nil {
-				firstErr = c.err
-			}
+			firstErr = preferNonCancelErr(ctx, firstErr, c.err)
 		}
 	}
 
@@ -318,9 +377,7 @@ func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport,
 		}
 
 		if running == 0 {
-			if firstErr == nil {
-				firstErr = runCtx.Err()
-			}
+			firstErr = preferNonCancelErr(ctx, firstErr, runCtx.Err())
 			break
 		}
 
@@ -342,8 +399,9 @@ func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport,
 				stageWall[actions[c.idx].Stage] += dur
 			}
 			if c.err != nil {
-				if firstErr == nil {
-					firstErr = c.err
+				prev := firstErr
+				firstErr = preferNonCancelErr(ctx, firstErr, c.err)
+				if prev == nil {
 					cancel()
 				}
 				continue
@@ -363,9 +421,7 @@ func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport,
 			}
 
 		case <-runCtx.Done():
-			if firstErr == nil {
-				firstErr = runCtx.Err()
-			}
+			firstErr = preferNonCancelErr(ctx, firstErr, runCtx.Err())
 			drainRunning()
 			return nil, firstErr
 		}

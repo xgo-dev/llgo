@@ -1,0 +1,288 @@
+; LLGo Canonical Normalized LLVM IR Snapshot (target: linux/amd64, -O2)
+; Regenerate intentionally with: go test ./internal/irgate -run TestIRShowcaseFullSnapshot -update-ir-snapshots
+
+define hidden { i64, i64 } @"main.BitsDiv64"(i64 %arg0, i64 %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = icmp eq i64 %arg2, 0
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb2:
+  %v2 = icmp uge i64 %arg0, %arg2
+  %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
+  br i1 %v3, label %bb3, label %bb4
+bb3:
+  call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb4:
+  %v4 = call { i64, i64 } asm "divq $4", "={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}"(i64 %arg1, i64 %arg0, i64 %arg2) nounwind memory(none)
+  %v5 = extractvalue { i64, i64 } %v4, 0
+  %v6 = extractvalue { i64, i64 } %v4, 1
+  %v7 = insertvalue { i64, i64 } poison, i64 %v5, 0
+  %v8 = insertvalue { i64, i64 } %v7, i64 %v6, 1
+  ret { i64, i64 } %v8
+}
+
+define hidden i64 @"main.BitsRem64"(i64 %arg0, i64 %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = icmp eq i64 %arg2, 0
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb2:
+  %v2 = icmp uge i64 %arg0, %arg2
+  br i1 %v2, label %bb3, label %bb4
+bb3:
+  %v3 = urem i64 %arg0, %arg2
+  br label %bb4
+bb4:
+  %v4 = phi i64 [ %arg0, %bb2 ], [ %v3, %bb3 ]
+  %v5 = call { i64, i64 } asm "divq $4", "={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}"(i64 %arg1, i64 %v4, i64 %arg2) nounwind memory(none)
+  %v6 = extractvalue { i64, i64 } %v5, 1
+  ret i64 %v6
+}
+
+define hidden { i64, i64 } @"main.BitsDiv"(i64 %arg0, i64 %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = icmp eq i64 %arg2, 0
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb2:
+  %v2 = icmp uge i64 %arg0, %arg2
+  %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
+  br i1 %v3, label %bb3, label %bb4
+bb3:
+  call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb4:
+  %v4 = call { i64, i64 } asm "divq $4", "={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}"(i64 %arg1, i64 %arg0, i64 %arg2) nounwind memory(none)
+  %v5 = extractvalue { i64, i64 } %v4, 0
+  %v6 = extractvalue { i64, i64 } %v4, 1
+  %v7 = insertvalue { i64, i64 } poison, i64 %v5, 0
+  %v8 = insertvalue { i64, i64 } %v7, i64 %v6, 1
+  ret { i64, i64 } %v8
+}
+
+define hidden i64 @"main.BitsRem"(i64 %arg0, i64 %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = icmp eq i64 %arg2, 0
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb2:
+  %v2 = icmp uge i64 %arg0, %arg2
+  br i1 %v2, label %bb3, label %bb4
+bb3:
+  %v3 = urem i64 %arg0, %arg2
+  br label %bb4
+bb4:
+  %v4 = phi i64 [ %arg0, %bb2 ], [ %v3, %bb3 ]
+  %v5 = call { i64, i64 } asm "divq $4", "={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}"(i64 %arg1, i64 %v4, i64 %arg2) nounwind memory(none)
+  %v6 = extractvalue { i64, i64 } %v5, 1
+  ret i64 %v6
+}
+
+define hidden { i32, i32 } @"main.BitsDiv32"(i32 %arg0, i32 %arg1, i32 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = icmp eq i32 %arg2, 0
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb2:
+  %v2 = icmp uge i32 %arg0, %arg2
+  %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
+  br i1 %v3, label %bb3, label %bb4
+bb3:
+  call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb4:
+  %v4 = zext i32 %arg0 to i64
+  %v5 = shl i64 %v4, 32
+  %v6 = zext i32 %arg1 to i64
+  %v7 = or i64 %v5, %v6
+  %v8 = zext i32 %arg2 to i64
+  %v9 = udiv i64 %v7, %v8
+  %v10 = urem i64 %v7, %v8
+  %v11 = trunc i64 %v9 to i32
+  %v12 = trunc i64 %v10 to i32
+  %v13 = insertvalue { i32, i32 } poison, i32 %v11, 0
+  %v14 = insertvalue { i32, i32 } %v13, i32 %v12, 1
+  ret { i32, i32 } %v14
+}
+
+define hidden i32 @"main.BitsRem32"(i32 %arg0, i32 %arg1, i32 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = icmp eq i32 %arg2, 0
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  unreachable
+bb2:
+  %v2 = zext i32 %arg0 to i64
+  %v3 = shl i64 %v2, 32
+  %v4 = zext i32 %arg1 to i64
+  %v5 = or i64 %v3, %v4
+  %v6 = zext i32 %arg2 to i64
+  %v7 = urem i64 %v5, %v6
+  %v8 = trunc i64 %v7 to i32
+  ret i32 %v8
+}
+
+define hidden { i64, i64, { ptr, i64 } } @"main.BitsDiv64Recover"(i64 %arg0, i64 %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) personality ptr @__llgo_eh_personality {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = alloca [8 x i8], align 8
+  %v2 = alloca [16 x i8], align 8
+  %v3 = alloca [8 x i8], align 8
+  %v4 = alloca [64 x i8], align 8
+  %v5 = alloca [8 x i8], align 8
+  %v6 = alloca [48 x i8], align 8
+  %v7 = getelementptr i8, ptr %v6, i64 8
+  store i32 0, ptr %v7, align 4
+  %v8 = getelementptr i8, ptr %v6, i64 12
+  store i32 2, ptr %v8, align 4
+  %v9 = getelementptr i8, ptr %v6, i64 16
+  store ptr %v2, ptr %v9, align 8
+  %v10 = getelementptr i8, ptr %v6, i64 24
+  store ptr @"rtti.type.string.<hash>", ptr %v10, align 8
+  %v11 = getelementptr i8, ptr %v6, i64 32
+  store ptr %v5, ptr %v11, align 8
+  %v12 = getelementptr i8, ptr %v6, i64 40
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v12, align 8
+  call void @"runtime.gcPushN"(ptr %arg3, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  store volatile i64 0, ptr %v3, align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
+  store i64 0, ptr %v0, align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v1, i8 0, i64 8, i1 false)
+  store i64 0, ptr %v1, align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v2, i8 0, i64 16, i1 false)
+  %v13 = insertvalue { ptr, i64 } zeroinitializer, ptr null, 0
+  %v14 = insertvalue { ptr, i64 } %v13, i64 0, 1
+  store { ptr, i64 } %v14, ptr %v2, align 8
+  store ptr %v2, ptr %v5, align 8
+  %v15 = load volatile i64, ptr %v3, align 8
+  %v16 = or i64 %v15, 1
+  store volatile i64 %v16, ptr %v3, align 8
+  %v17 = icmp eq i64 %arg2, 0
+  %v18 = call i1 @"llvm.expect.i1"(i1 %v17, i1 false)
+  br i1 %v18, label %bb2, label %bb3
+bb1:
+  %v19 = load volatile i64, ptr %v3, align 8
+  %v20 = and i64 %v19, 1
+  %v21 = icmp ne i64 %v20, 0
+  br i1 %v21, label %bb10, label %bb11
+bb2:
+  invoke void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+          to label %bb4 unwind label %bb5
+bb3:
+  %v22 = icmp uge i64 %arg0, %arg2
+  %v23 = call i1 @"llvm.expect.i1"(i1 %v22, i1 false)
+  br i1 %v23, label %bb7, label %bb8
+bb4:
+  unreachable
+bb5:
+  %v24 = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  %v25 = extractvalue { ptr, i32 } %v24, 0
+  store ptr %v6, ptr %arg3, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v4, ptr %v25, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb6
+bb6:
+  %v26 = phi ptr [ %v25, %bb5 ], [ %v27, %bb12 ]
+  %v28 = load volatile i64, ptr %v3, align 8
+  %v29 = and i64 %v28, 1
+  %v30 = icmp ne i64 %v29, 0
+  br i1 %v30, label %bb13, label %bb14
+bb7:
+  invoke void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+          to label %bb9 unwind label %bb5
+bb8:
+  %v31 = call { i64, i64 } asm "divq $4", "={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}"(i64 %arg1, i64 %arg0, i64 %arg2) nounwind memory(none)
+  %v32 = extractvalue { i64, i64 } %v31, 0
+  %v33 = extractvalue { i64, i64 } %v31, 1
+  store i64 %v32, ptr %v0, align 8
+  store i64 %v33, ptr %v1, align 8
+  %v34 = load i64, ptr %v0, align 8
+  %v35 = load i64, ptr %v1, align 8
+  %v36 = insertvalue { ptr, i64 } zeroinitializer, ptr null, 0
+  %v37 = insertvalue { ptr, i64 } %v36, i64 0, 1
+  store i64 %v34, ptr %v0, align 8
+  store i64 %v35, ptr %v1, align 8
+  store { ptr, i64 } %v37, ptr %v2, align 8
+  br label %bb1
+bb9:
+  unreachable
+bb10:
+  %v38 = and i64 %v19, -2
+  store volatile i64 %v38, ptr %v3, align 8
+  %v39 = load ptr, ptr %v5, align 8
+  invoke void @"main.BitsDiv64Recover$func1"(ptr captures(none) %v39, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+          to label %bb11 unwind label %bb12
+bb11:
+  %v40 = load i64, ptr %v0, align 8
+  %v41 = load i64, ptr %v1, align 8
+  %v42 = load { ptr, i64 }, ptr %v2, align 8
+  call void @"runtime.gcPop"(ptr %arg3, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v43 = insertvalue { i64, i64, { ptr, i64 } } poison, i64 %v40, 0
+  %v44 = insertvalue { i64, i64, { ptr, i64 } } %v43, i64 %v41, 1
+  %v45 = insertvalue { i64, i64, { ptr, i64 } } %v44, { ptr, i64 } %v42, 2
+  ret { i64, i64, { ptr, i64 } } %v45
+bb12:
+  %v46 = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  %v27 = extractvalue { ptr, i32 } %v46, 0
+  store ptr %v6, ptr %arg3, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v4, ptr %v27, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb6
+bb13:
+  %v47 = and i64 %v28, -2
+  store volatile i64 %v47, ptr %v3, align 8
+  %v48 = load ptr, ptr %v5, align 8
+  %v49 = getelementptr i8, ptr %v6, i64 16
+  store ptr %v2, ptr %v49, align 8
+  %v50 = getelementptr i8, ptr %v6, i64 32
+  store ptr %v5, ptr %v50, align 8
+  invoke void @"main.BitsDiv64Recover$func1"(ptr captures(none) %v48, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+          to label %bb14 unwind label %bb15
+bb14:
+  %v51 = phi ptr [ %v26, %bb6 ], [ %v26, %bb13 ], [ %v52, %bb15 ]
+  %v53 = call i1 @__llgo_eh_end_catch(ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br i1 %v53, label %bb16, label %bb17
+bb15:
+  %v54 = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  %v52 = extractvalue { ptr, i32 } %v54, 0
+  store ptr %v6, ptr %arg3, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v4, ptr %v52, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  br label %bb14
+bb16:
+  %v55 = load i64, ptr %v0, align 8
+  %v56 = load i64, ptr %v1, align 8
+  %v57 = load { ptr, i64 }, ptr %v2, align 8
+  call void @"runtime.gcPop"(ptr %arg3, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v58 = insertvalue { i64, i64, { ptr, i64 } } poison, i64 %v55, 0
+  %v59 = insertvalue { i64, i64, { ptr, i64 } } %v58, i64 %v56, 1
+  %v60 = insertvalue { i64, i64, { ptr, i64 } } %v59, { ptr, i64 } %v57, 2
+  ret { i64, i64, { ptr, i64 } } %v60
+bb17:
+  call void @"runtime.gcPop"(ptr %arg3, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v61 = insertvalue { ptr, i32 } poison, ptr %v51, 0
+  %v62 = insertvalue { ptr, i32 } %v61, i32 0, 1
+  resume { ptr, i32 } %v62
+}
+
