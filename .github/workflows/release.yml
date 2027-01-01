@@ -172,7 +172,7 @@ jobs:
         uses: ./.github/actions/setup-go
 
       - name: Build archives and Linux packages with GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@v7
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_CURRENT_TAG: ${{ needs.prepare.outputs.release_tag }}
