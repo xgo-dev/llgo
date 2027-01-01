@@ -361,6 +361,30 @@ if [[ "$quick" != 1 ]]; then
 				fail=1
 			fi
 		done
+		log="$tmp/build-esp-ble-pair-periph.log"
+		if (cd "$root/_demo/esp-ble-pair" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s3 -o "$tmp/esp-ble-pair-periph.elf" ./periph) >"$log" 2>&1; then
+			echo "PASS build esp-ble-pair (periph, esp32s3)"
+		else
+			echo "FAIL build esp-ble-pair (periph, esp32s3)"
+			tail -n 20 "$log" | sed 's/^/  /'
+			fail=1
+		fi
+		log="$tmp/build-esp-ble-pair-central.log"
+		if (cd "$root/_demo/esp-ble-pair" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32c3-flash-basic -o "$tmp/esp-ble-pair-central.elf" ./central) >"$log" 2>&1; then
+			echo "PASS build esp-ble-pair (central, esp32c3-flash-basic)"
+		else
+			echo "FAIL build esp-ble-pair (central, esp32c3-flash-basic)"
+			tail -n 20 "$log" | sed 's/^/  /'
+			fail=1
+		fi
+		log="$tmp/build-esp-sleep-s31.log"
+		if (cd "$root/_demo/esp-sleep-s31" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s31-flash -o "$tmp/esp-sleep-s31.elf" .) >"$log" 2>&1; then
+			echo "PASS build esp-sleep-s31 (esp32s31-flash)"
+		else
+			echo "FAIL build esp-sleep-s31 (esp32s31-flash)"
+			tail -n 20 "$log" | sed 's/^/  /'
+			fail=1
+		fi
 		for target in esp32s31-f-flash esp32s3-psram esp32s3-psram-flash; do
 			log="$tmp/build-esp-wakenet-dev-$target.log"
 			if (cd "$root/_demo/esp-wakenet-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -o "$tmp/esp-wakenet-dev-$target.elf" .) >"$log" 2>&1; then
