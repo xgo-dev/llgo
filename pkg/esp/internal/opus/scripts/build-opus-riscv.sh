@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Build the bare-metal soft-float RISC-V (ESP32-C3/S31) libopus_llgo.a from
-# the esp-opus component's fixed-point C sources plus pkg/esp/opus/opus_glue.c.
-# The dev C3/S31 targets use rv32imc/lp32 (no FPU), so the archive must be
-# built with -march=rv32imc_zicsr -mabi=ilp32; the old hard-float archive is
-# not ABI-compatible with those targets.
+# Build a bare-metal RISC-V (ESP32-C3/S31) libopus_llgo.a from the esp-opus
+# component's fixed-point C sources plus pkg/esp/opus/opus_glue.c.
+# C3 and soft-float S31 use rv32imc_zicsr / ilp32; the hard-float S31
+# (esp32s31.f) target needs a separate archive built with MARCH/MABI below
+# (for example MARCH=rv32imafc_zicsr_zifencei MABI=ilp32f).
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT="${OUT:-$DIR/../_lib/libopus_llgo.a}"
+MARCH="${MARCH:-rv32imc_zicsr}"
+MABI="${MABI:-ilp32}"
 SR_ROOT="${SR_ROOT:-/Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/xiaozhi-dev/idfproj/managed_components}"
 SRC="${SRC:-$SR_ROOT/78__esp-opus}"
 TC="${TC:-$HOME/.espressif/tools/riscv32-esp-elf/esp-15.2.0_20251204/riscv32-esp-elf}"
@@ -19,7 +21,7 @@ OBJ="$DIR/obj-riscv"
 mkdir -p "$OBJ" "$(dirname "$OUT")"
 
 FLAGS=(
-  -march=rv32imc_zicsr -mabi=ilp32 -O2 -ffunction-sections -fdata-sections
+  -march="$MARCH" -mabi="$MABI" -O2 -ffunction-sections -fdata-sections
   -DFIXED_POINT=1 -DDISABLE_FLOAT_API -DHAVE_ALLOCA_H -DHAVE_LRINT
   -DHAVE_LRINTF -DHAVE_MEMORY_H -DUSE_ALLOCA -DOPUS_BUILD
   -I"$SRC" -I"$SRC/celt" -I"$SRC/silk" -I"$SRC/silk/fixed" -I"$SRC/src"

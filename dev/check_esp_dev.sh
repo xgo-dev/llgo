@@ -359,6 +359,14 @@ if [[ "$quick" != 1 ]]; then
 			tail -n 20 "$log" | sed 's/^/  /'
 			fail=1
 		fi
+		log="$tmp/build-esp-voice-loop-s31.log"
+		if (cd "$root/_demo/esp-voice-loop-s31" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s31-f-flash -o "$tmp/esp-voice-loop-s31.elf" .) >"$log" 2>&1; then
+			echo "PASS build esp-voice-loop-s31 (esp32s31-f-flash)"
+		else
+			echo "FAIL build esp-voice-loop-s31 (esp32s31-f-flash)"
+			tail -n 20 "$log" | sed 's/^/  /'
+			fail=1
+		fi
 	fi
 
 	if [[ "$no_emu" != 1 ]]; then
