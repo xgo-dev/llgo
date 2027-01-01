@@ -48,6 +48,16 @@ func globRunqPushBatch(head, tail *g, n uint32) {
 		return
 	}
 	tail.schedNext = nil
+	if rtDSimOn {
+		cur := head
+		for i := uint32(0); i < n && cur != nil; i++ {
+			dsimOnGReady(cur)
+			if cur == tail {
+				break
+			}
+			cur = cur.schedNext
+		}
+	}
 	rtSchedLock.lock()
 	if rtSched.globTail != nil {
 		rtSched.globTail.schedNext = head
@@ -60,9 +70,6 @@ func globRunqPushBatch(head, tail *g, n uint32) {
 	rtSchedLock.unlock()
 	if rtSchedStatsOn {
 		rtSchedStatIncRunqPutGlobal()
-	}
-	if rtDSimOn {
-		dsimOnGReady(head)
 	}
 }
 

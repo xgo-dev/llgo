@@ -146,9 +146,22 @@ func dsimIsGInAnyRunq(target *g) bool {
 	return false
 }
 
-// dsimCheckNoLostRunnableG verifies that every gRunnable goroutine in rtAllG
-// (and mainG) is either currently bound to an active M or present in a P or
-// global runqueue. Catches lost/dropped goroutines on the exact step they occur.
+//go:nosplit
+//go:nowritebarrierrec
+func dsimMarkAccountedG(gp *g, epoch uint32) {
+	if gp == nil {
+		return
+	}
+	idx1 := gp.allGIdx
+	if idx1 > 0 && idx1 <= dsimGMarkCap {
+		rtDSim.gMark[idx1-1] = epoch
+	}
+}
+
+// dsimCheckNoLostRunnableG verifies in a single O(M + queued + G) mark-and-check
+// pass that every gRunnable goroutine in rtAllG is either currently bound to an
+// active M or present in a P or global runqueue. Catches lost/dropped goroutines
+// on the exact step they occur.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -159,12 +172,57 @@ func dsimCheckNoLostRunnableG() {
 	if rtAtomicLoadSeq32(&rtSpawningMs) != 0 {
 		return
 	}
+	epoch := rtDSim.gMarkEpoch + 1
+	if epoch == 0 {
+		for i := range rtDSim.gMark {
+			rtDSim.gMark[i] = 0
+		}
+		epoch = 1
+	}
+	rtDSim.gMarkEpoch = epoch
+
+	// Pass 1: mark goroutines currently bound to any M.
+	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+		if mp.tls != nil {
+			dsimMarkAccountedG((*g)(mp.tls.curG), epoch)
+		}
+	}
+	// Pass 2: mark goroutines queued in the global runqueue.
+	for gp := rtSched.globHead; gp != nil; gp = gp.schedNext {
+		dsimMarkAccountedG(gp, epoch)
+	}
+	// Pass 3: mark goroutines in every P's runnext and local ring buffer.
+	hi := int32(rtAtomicLoadRelaxed32(&rtHighWaterP))
+	if hi < 1 {
+		hi = 1
+	}
+	if hi > rtMaxP {
+		hi = rtMaxP
+	}
+	for i := int32(0); i < hi; i++ {
+		pp := &rtAllP[i]
+		dsimMarkAccountedG((*g)(rtAtomicLoadPtr(&pp.runnext)), epoch)
+		h := rtAtomicLoad32(&pp.runqHead)
+		t := rtAtomicLoad32(&pp.runqTail)
+		for j := h; j != t; j++ {
+			dsimMarkAccountedG(pRunqSlotLoad(pp, j), epoch)
+		}
+	}
+	// Pass 4: verify every gRunnable goroutine in rtAllG was marked.
 	for i := uint32(0); i < rtAllGLen; i++ {
 		gp := rtAllGAt(i)
 		if gp == nil || gp.status != gRunnable {
 			continue
 		}
-		// Skip if currently bound as curG on any M.
+		idx1 := gp.allGIdx
+		if idx1 > 0 && idx1 <= dsimGMarkCap {
+			if rtDSim.gMark[idx1-1] == epoch {
+				continue
+			}
+			dsimFail("lost runnable goroutine not in any P or global runqueue", gp.goid, uint64(gp.flags))
+			return
+		}
+		// Overflow fallback only if allGIdx == 0 or > dsimGMarkCap.
 		bound := false
 		for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 			if mp.tls != nil && (*g)(mp.tls.curG) == gp {
@@ -172,10 +230,7 @@ func dsimCheckNoLostRunnableG() {
 				break
 			}
 		}
-		if bound {
-			continue
-		}
-		if !dsimIsGInAnyRunq(gp) {
+		if !bound && !dsimIsGInAnyRunq(gp) {
 			dsimFail("lost runnable goroutine not in any P or global runqueue", gp.goid, uint64(gp.flags))
 			return
 		}

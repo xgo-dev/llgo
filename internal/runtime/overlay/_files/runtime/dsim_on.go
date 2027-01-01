@@ -38,6 +38,7 @@ const (
 	dsimMaxMs    = 64
 	dsimRingCap  = 256
 	dsimRingMask = dsimRingCap - 1
+	dsimGMarkCap = 4096
 
 	dsimClockBaseNs int64  = 1_000_000_000
 	dsimWallBaseNs  int64  = 1_700_000_000_000_000_000
@@ -120,8 +121,10 @@ type dsimStateBlock struct {
 	eventSeq        uint64
 	allocSlowCount  uint64
 	maxSteps        uint64
+	gMarkEpoch      uint32
 	slots           [dsimMaxMs]dsimMSlot
 	ring            [dsimRingCap]dsimEvent
+	gMark           [dsimGMarkCap]uint32
 }
 
 var rtDSim dsimStateBlock
