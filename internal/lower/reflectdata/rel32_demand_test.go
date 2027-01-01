@@ -67,7 +67,9 @@ func TestRel32RTTIRelocationsAndTypelinksAcrossTargets(t *testing.T) {
 		wantRel32 bool
 	}{
 		{"darwin_arm64", "darwin", "arm64", 8, true, true},
+		{"darwin_amd64", "darwin", "amd64", 8, true, false},
 		{"linux_arm64", "linux", "arm64", 8, true, true},
+		{"linux_amd64", "linux", "amd64", 8, true, true},
 		{"linux_386", "linux", "386", 4, true, true},
 		{"windows_amd64", "windows", "amd64", 8, true, true},
 		{"darwin_shared_fallback", "darwin", "arm64", 8, false, false},

@@ -7,7 +7,30 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/target"
 )
+
+// isMachOX86 reports whether spec targets x86/x86_64 Mach-O (e.g. darwin/amd64,
+// ios/amd64), where X86_64_RELOC_SUBTRACTOR / GENERIC_RELOC_SECTDIFF forbid
+// undefined/external symbols in subtraction expressions.
+func isMachOX86(spec *target.Spec) bool {
+	if spec == nil {
+		return false
+	}
+	triple := strings.ToLower(strings.TrimSpace(spec.Triple))
+	isMachO := spec.IsDarwin() || spec.Caps().Has(target.CapMachO) ||
+		spec.GOOS == "darwin" || spec.GOOS == "ios" ||
+		strings.Contains(triple, "apple-darwin") ||
+		strings.Contains(triple, "apple-macosx") ||
+		strings.Contains(triple, "apple-ios")
+	if !isMachO {
+		return false
+	}
+	return spec.GOARCH == "amd64" || spec.GOARCH == "386" ||
+		strings.HasPrefix(triple, "x86_64") ||
+		strings.HasPrefix(triple, "i386") ||
+		strings.HasPrefix(triple, "i686")
+}
 
 // useRel32RTTI reports whether this build can encode TypeOff, TextOff,
 // Imethod.Typ, PtrToThis, and $typelinks using direct 4-byte base-relative
@@ -16,15 +39,18 @@ import (
 //
 // Gated on HideInternalSymbols (executable/archive builds where RTTI and Go
 // method symbols are hidden so ELF PIC linkers accept PREL32 without dynamic
-// relocations) and non-Wasm/non-embedded 32/64-bit targets (Wasm separates
-// linear memory from function table indices; 16-bit AVR is Harvard).
+// relocations), non-Wasm/non-embedded 32/64-bit targets (Wasm separates linear
+// memory from function table indices; 16-bit AVR is Harvard), and excluding
+// Mach-O x86/x86_64 (whose subtractor relocations cannot reference external
+// cross-object symbols).
 func (e *emitter) useRel32RTTI() bool {
 	return e.opts.HideInternalSymbols &&
 		e.addrSize >= 4 &&
 		e.opts.Target != nil &&
 		!e.opts.Target.IsWasm() &&
 		!e.opts.Target.IsBareMetal() &&
-		!e.opts.Target.IsEmbedded()
+		!e.opts.Target.IsEmbedded() &&
+		!isMachOX86(e.opts.Target)
 }
 
 type typeDescBuilder struct {
