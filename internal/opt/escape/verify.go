@@ -88,13 +88,14 @@ func VerifyFuncReadOnlyParamMask(
 }
 
 type allocVerifyState struct {
-	isNonEscRoot   []bool
-	taint          []bool
-	roBytesTaint   []bool
-	rootHoldsTaint []bool
-	hasROBytes     bool
-	callProjs      map[ssa.ValueID][]slotProj
-	lazyUsers      [][]ssa.ValueID
+	isNonEscRoot      []bool
+	taint             []bool
+	roBytesTaint      []bool
+	rootHoldsTaint    []bool
+	rootHoldsExtTaint []bool
+	hasROBytes        bool
+	callProjs         map[ssa.ValueID][]slotProj
+	lazyUsers         [][]ssa.ValueID
 }
 
 func (st *allocVerifyState) users(fn goir.Func) [][]ssa.ValueID {
@@ -113,11 +114,12 @@ func verifyFuncAllocEscape(
 ) error {
 	nVals := fn.NumValues()
 	st := &allocVerifyState{
-		isNonEscRoot:   make([]bool, nVals),
-		taint:          make([]bool, nVals),
-		roBytesTaint:   make([]bool, nVals),
-		rootHoldsTaint: make([]bool, nVals),
-		callProjs:      make(map[ssa.ValueID][]slotProj),
+		isNonEscRoot:      make([]bool, nVals),
+		taint:             make([]bool, nVals),
+		roBytesTaint:      make([]bool, nVals),
+		rootHoldsTaint:    make([]bool, nVals),
+		rootHoldsExtTaint: make([]bool, nVals),
+		callProjs:         make(map[ssa.ValueID][]slotProj),
 	}
 
 	hasAnyRoot := false
@@ -183,6 +185,12 @@ func propagateAllocTaint(
 		markRootHolds := func(r ssa.ValueID) {
 			if r != ssa.NoValue && !st.rootHoldsTaint[r] {
 				st.rootHoldsTaint[r] = true
+				changed = true
+			}
+		}
+		markRootHoldsExt := func(r ssa.ValueID) {
+			if r != ssa.NoValue && !st.rootHoldsExtTaint[r] {
+				st.rootHoldsExtTaint[r] = true
 				changed = true
 			}
 		}
@@ -339,9 +347,20 @@ func propagateAllocTaint(
 
 				case goir.OpStore:
 					if v.NumArgs() >= 2 && st.taint[v.ArgID(1)] {
-						roots, _ := resolveStoreRoots(fn, v.ArgID(0))
-						for _, r := range roots {
+						dstRoots, _ := resolveStoreRoots(fn, v.ArgID(0))
+						valRoots, valSink := resolveStoreRoots(fn, v.ArgID(1))
+						for _, r := range dstRoots {
 							markRootHolds(r)
+							if valSink || len(valRoots) == 0 {
+								markRootHoldsExt(r)
+								continue
+							}
+							for _, vr := range valRoots {
+								if vr != r {
+									markRootHoldsExt(r)
+									break
+								}
+							}
 						}
 					}
 
@@ -353,6 +372,9 @@ func propagateAllocTaint(
 								dstRoots, _ := resolveStoreRoots(fn, v.ArgID(0))
 								for _, dr := range dstRoots {
 									markRootHolds(dr)
+									if sr != dr || st.rootHoldsExtTaint[sr] {
+										markRootHoldsExt(dr)
+									}
 								}
 								break
 							}
@@ -462,11 +484,31 @@ func checkAllocSinks(
 				}
 
 			case goir.OpChanSelect:
-				if !v.HasFlag(goir.FlagNonBlock) {
-					for ai := range v.NumArgs() {
-						if st.taint[v.ArgID(ai)] {
-							return fmt.Errorf("escape verify: %s %s passes non-escaping pointer %s to blocking OpChanSelect",
-								fn.Sym(), vid, v.ArgID(ai))
+				// OpChanSelect (both non-blocking and blocking) reads its cas0
+				// descriptor synchronously before suspending and never retains
+				// cas0 past runtime.selectgo. The local cas0 root may remain
+				// non-escaping (stack or FlagCrossSuspend Per-G LIFO dstack)
+				// and hold self-interior pointers (e.g. &cas0.valSlot), while
+				// any external non-escaping pointer stored into cas0 (such as
+				// a send payload) or a zero-copy read-only []byte(s) is unsound.
+				for ai := range v.NumArgs() {
+					arg := v.ArgID(ai)
+					if st.hasROBytes && st.roBytesTaint[arg] {
+						return fmt.Errorf("escape verify: %s %s mutates zero-copy read-only []byte(s) via OpChanSelect",
+							fn.Sym(), vid)
+					}
+					if !st.taint[arg] {
+						continue
+					}
+					roots, sinkEsc := resolveStoreRoots(fn, arg)
+					if sinkEsc {
+						return fmt.Errorf("escape verify: %s %s passes non-escaping pointer %s with unresolved root to OpChanSelect",
+							fn.Sym(), vid, arg)
+					}
+					for _, r := range roots {
+						if st.rootHoldsExtTaint[r] {
+							return fmt.Errorf("escape verify: %s %s passes OpChanSelect descriptor %s (root %s) holding external non-escaping payload",
+								fn.Sym(), vid, arg, r)
 						}
 					}
 				}

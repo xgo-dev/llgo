@@ -409,4 +409,75 @@ func TestFormalEscapeVerifySoundnessAndBugInjection(t *testing.T) {
 			t.Fatalf("expected stack *int64 append+copy escape error, got: %v", err)
 		}
 	})
+
+	t.Run("BlockingSelectCas0SelfInteriorVsExternalPayload", func(t *testing.T) {
+		t.Parallel()
+		pkg := goir.NewPackage("example.com/escsel", 8, 8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		pi64 := pkg.AddPointerType(i64)
+		uptr := pkg.AddBasicType(goir.TypeUnsafePtr)
+		bufT := pkg.AddStructType("casBuf", []goir.FieldDesc{
+			{Name: "casElem", TypeID: uptr, Offset: 0},
+			{Name: "slot", TypeID: i64, Offset: 8},
+			{Name: "payload", TypeID: pi64, Offset: 16},
+		})
+		pBufT := pkg.AddPointerType(bufT)
+		pUptr := pkg.AddPointerType(uptr)
+		pPi64 := pkg.AddPointerType(pi64)
+		sig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+
+		// Positive: blocking OpChanSelect cas0 tagged FlagCrossSuspend holding a
+		// self-interior pointer (&buf.slot stored into buf.casElem) is sound.
+		fbOK := pkg.NewFuncBuilder("example.com/escsel.BlockingSelfInteriorOK", sig)
+		bOK := fbOK.NewBlock()
+		c1 := bOK.AddConstInt(i64, 1)
+		bufOK, m1 := bOK.AddMemOp(goir.OpHeapAlloc, fbOK.InitMem(), 0, 0, bufT, []goir.TypeID{pBufT})
+		bufOK[0].Arg(0).AddFlags(goir.FlagCrossSuspend)
+		elemFld := bOK.AddOp(goir.OpFieldAddr, pUptr, ssa.NoValue, 0, 0, 0, bufOK[0].ID())
+		slotFld := bOK.AddOp(goir.OpFieldAddr, pi64, ssa.NoValue, 1, 0, 0, bufOK[0].ID())
+		slotUptr := bOK.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, slotFld.ID())
+		_, m2 := bOK.AddMemOp(goir.OpStore, m1.ID(), 0, 0, 0, nil, elemFld.ID(), slotUptr.ID())
+		casUptr := bOK.AddOp(goir.OpConvert, uptr, ssa.NoValue, 0, 0, uptr, elemFld.ID())
+		_, _ = bOK.AddMemOp(goir.OpChanSelect, m2.ID(), 0, 0, 0, nil, casUptr.ID(), c1.ID())
+		bOK.Set(goir.Ret())
+		pkg.AddFunc(fbOK)
+
+		if err := escape.VerifySoundness(pkg, nil, nil); err != nil {
+			t.Fatalf("blocking OpChanSelect with self-interior FlagCrossSuspend cas0 must pass: %v", err)
+		}
+
+		// Negative: blocking OpChanSelect cas0 holding an external non-escaping
+		// stack/dstack payload MUST fail VerifySoundness.
+		pkgBad := goir.NewPackage("example.com/escselbad", 8, 8)
+		i64b := pkgBad.AddBasicType(goir.TypeInt64)
+		pi64b := pkgBad.AddPointerType(i64b)
+		uptrb := pkgBad.AddBasicType(goir.TypeUnsafePtr)
+		bufTb := pkgBad.AddStructType("casBuf", []goir.FieldDesc{
+			{Name: "casElem", TypeID: uptrb, Offset: 0},
+			{Name: "slot", TypeID: i64b, Offset: 8},
+			{Name: "payload", TypeID: pi64b, Offset: 16},
+		})
+		pBufTb := pkgBad.AddPointerType(bufTb)
+		pUptrb := pkgBad.AddPointerType(uptrb)
+		pPi64b := pkgBad.AddPointerType(pi64b)
+		sigb := pkgBad.AddFuncType(nil, nil, directive.CallConvGo, false)
+		fbBad := pkgBad.NewFuncBuilder("example.com/escselbad.BlockingExternalPayloadBad", sigb)
+		bBad := fbBad.NewBlock()
+		c1b := bBad.AddConstInt(i64b, 1)
+		bufBad, mb1 := bBad.AddMemOp(goir.OpHeapAlloc, fbBad.InitMem(), 0, 0, bufTb, []goir.TypeID{pBufTb})
+		bufBad[0].Arg(0).AddFlags(goir.FlagCrossSuspend)
+		extLocal, mb2 := bBad.AddMemOp(goir.OpAlloc, mb1.ID(), 0, 0, i64b, []goir.TypeID{pi64b})
+		payFld := bBad.AddOp(goir.OpFieldAddr, pPi64b, ssa.NoValue, 2, 0, 0, bufBad[0].ID())
+		_, mb3 := bBad.AddMemOp(goir.OpStore, mb2.ID(), 0, 0, 0, nil, payFld.ID(), extLocal[0].ID())
+		elemFldb := bBad.AddOp(goir.OpFieldAddr, pUptrb, ssa.NoValue, 0, 0, 0, bufBad[0].ID())
+		casUptrb := bBad.AddOp(goir.OpConvert, uptrb, ssa.NoValue, 0, 0, uptrb, elemFldb.ID())
+		_, _ = bBad.AddMemOp(goir.OpChanSelect, mb3.ID(), 0, 0, 0, nil, casUptrb.ID(), c1b.ID())
+		bBad.Set(goir.Ret())
+		pkgBad.AddFunc(fbBad)
+		_ = pPi64
+
+		if err := escape.VerifySoundness(pkgBad, nil, nil); err == nil || !strings.Contains(err.Error(), "holding external non-escaping payload") {
+			t.Fatalf("expected external non-escaping payload in OpChanSelect error, got: %v", err)
+		}
+	})
 }
