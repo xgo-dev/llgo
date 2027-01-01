@@ -1,4 +1,4 @@
-//go:build esp32c3
+//go:build llgo && baremetal && esp32c3flash
 
 #include <stdint.h>
 #include <stdio.h>
