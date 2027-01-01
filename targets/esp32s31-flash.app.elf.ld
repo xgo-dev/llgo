@@ -18,7 +18,7 @@
 # maps linearly inside its page pair. The offsets chain from SIZEOF, which is
 # exactly the byte count the writer stores per section.
 
-STACK_SIZE = 8K;
+PROVIDE(STACK_SIZE = 8K);
 
 /* Optional internal-SRAM arena for the S31 OSAL/Bluedroid stack. Programs
  * that do not link the radio leave the .wifiarena input section empty and

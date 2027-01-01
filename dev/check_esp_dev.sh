@@ -395,6 +395,18 @@ if [[ "$quick" != 1 ]]; then
 			tail -n 20 "$log" | sed 's/^/  /'
 			fail=1
 		fi
+		log="$tmp/build-esp-voice-net-s31.log"
+		vn_tags=()
+		if [[ -f "$root/_demo/esp-voice-net-s31/creds_local.go" ]]; then
+			vn_tags=(-tags creds_local)
+		fi
+		if (cd "$root/_demo/esp-voice-net-s31" && env LLGO_ROOT="$root" "$llgo_bin" build "${vn_tags[@]}" -force-esp-clang -target=esp32s31-f-flash-voice -o "$tmp/esp-voice-net-s31.elf" .) >"$log" 2>&1; then
+			echo "PASS build esp-voice-net-s31 (esp32s31-f-flash-voice)"
+		else
+			echo "FAIL build esp-voice-net-s31 (esp32s31-f-flash-voice)"
+			tail -n 20 "$log" | sed 's/^/  /'
+			fail=1
+		fi
 	fi
 
 	if [[ "$no_emu" != 1 ]]; then
