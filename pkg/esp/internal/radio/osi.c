@@ -669,10 +669,17 @@ static int espradio_nvs_erase_key(uint32_t handle, const char* key) {
     return 0;
 }
 
+extern int espradio_entropy_fill(void *buf, size_t len);
+
 static int espradio_get_random(uint8_t *buf, size_t len) {
-    (void)buf;
+    if (len == 0) {
+        return 0;
+    }
+    if (buf == NULL) {
+        return -1;
+    }
     /* Unlike esp_fill_random, the OSI callback can report failure. */
-    return len == 0 ? 0 : -1;
+    return espradio_entropy_fill(buf, len) == 0 ? 0 : -1;
 }
 
 static int espradio_get_time(void *t) {

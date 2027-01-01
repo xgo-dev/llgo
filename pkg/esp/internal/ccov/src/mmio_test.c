@@ -43,5 +43,31 @@ int main(void) {
 #else
     assert(llgo_mmio_cycles() == 0u);
 #endif
+    /* SAR ownership tokens: shared ADC/temp/RF exclude the exclusive
+     * entropy window and vice versa. */
+    assert(llgo_sar_owner_acquire(0u) == -1);
+    assert(llgo_sar_owner_acquire(0x10u) == -1);
+    assert(llgo_sar_owner_acquire(3u) == -1);
+    assert(llgo_sar_owner_acquire(1u) == 0);
+    assert(llgo_sar_owner_acquire(1u) == 0);
+    assert(llgo_sar_owner_acquire(2u) == 0);
+    assert(llgo_sar_owner_acquire(4u) == 0);
+    assert(llgo_sar_owner_acquire(8u) == -1);
+    llgo_sar_owner_release(1u);
+    llgo_sar_owner_release(1u);
+    llgo_sar_owner_release(1u); /* underflow ignored */
+    llgo_sar_owner_release(2u);
+    llgo_sar_owner_release(4u);
+    assert(llgo_sar_owner_acquire(8u) == 0);
+    assert(llgo_sar_owner_acquire(1u) == -1);
+    assert(llgo_sar_owner_acquire(2u) == -1);
+    assert(llgo_sar_owner_acquire(4u) == -1);
+    assert(llgo_sar_owner_acquire(8u) == -1);
+    llgo_sar_owner_release(8u);
+    llgo_sar_owner_release(8u);
+    llgo_sar_owner_release(0u);
+    llgo_sar_owner_release(0x10u);
+    assert(llgo_sar_owner_acquire(1u) == 0);
+    llgo_sar_owner_release(1u);
     return 0;
 }

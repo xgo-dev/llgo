@@ -329,6 +329,10 @@ func init_(unit, bitwidth int32) int32 {
 		// the unit is already claimed (s_adc_unit_claim fails)
 		return espErrNotFound
 	}
+	if !mmio.SARAcquire(mmio.SAROwnerADC) {
+		// the exclusive pre-RF entropy window owns the SAR block
+		return espErrInvalidState
+	}
 	c3PowerAcquire()
 	c3Up[unit] = true
 	c3Cfg[unit] = 0
@@ -411,6 +415,7 @@ func deinit_(unit int32) int32 {
 	c3Up[unit] = false
 	c3Cfg[unit] = 0
 	c3PowerRelease()
+	mmio.SARRelease(mmio.SAROwnerADC)
 	return 0
 }
 

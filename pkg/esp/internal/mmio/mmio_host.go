@@ -34,6 +34,18 @@ func Clear32(addr uintptr, mask uint32) {
 	panic(noRegisterLayer)
 }
 
+// SARAcquire reports that no SAR ownership layer exists in a hosted build.
+func SARAcquire(owner uint32) bool {
+	_ = owner
+	panic(noRegisterLayer)
+}
+
+// SARRelease reports that no SAR ownership layer exists in a hosted build.
+func SARRelease(owner uint32) {
+	_ = owner
+	panic(noRegisterLayer)
+}
+
 // Cycles reports that no cycle counter exists in a hosted build.
 func Cycles() uint32 {
 	panic(noRegisterLayer)

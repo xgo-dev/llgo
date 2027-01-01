@@ -188,9 +188,13 @@ func install(rangeMinC, rangeMaxC, allowPD int32) int32 {
 	}
 	bmRecMin = tsensNotUsed
 	bmRecMax = tsensNotUsed
+	if !mmio.SARAcquire(mmio.SAROwnerTSens) {
+		return erInvalidState // exclusive entropy window owns the SAR block
+	}
 	bmRegi2cSarUp1()     // sar_tsens_ctrl.c:45
 	bmChipPowerOn(hwReg) // bus clock, reset pulse, sensor power (+ clock select)
 	if !bmSetRange(tsensAttributes[bmIdx].regVal) {
+		mmio.SARRelease(mmio.SAROwnerTSens)
 		return erFail // the bridge never went idle
 	}
 	bmDeltaT = parseDeltaT(mmio.Read32(efuseBase + efuseRdSysPart1D4))
@@ -299,5 +303,6 @@ func uninstall() int32 {
 	bmRecMax = tsensNotUsed
 	bmDeltaT = 0
 	bmHasDeltaT = false
+	mmio.SARRelease(mmio.SAROwnerTSens)
 	return 0
 }

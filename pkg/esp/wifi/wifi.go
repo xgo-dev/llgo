@@ -1,6 +1,10 @@
 // Package wifi provides an experimental ESP32-C3 flash Wi-Fi binding.
-// Station association is disabled until the target has a trusted entropy
-// source. This port does not provide an IP stack.
+// Station association requires a trusted hardware entropy source: on ESP32-C3
+// the RF-active hardware RNG and exclusive SAR window feed esp_random and
+// esp_fill_random, which fail closed outside those windows. AP/APSTA mode is
+// still rejected until its authentication path has the same guarantee. Go
+// crypto/rand is not wired to this source yet. This port does not provide an
+// IP stack.
 //
 // The hardware backend is selected by llgo, baremetal and esp32c3flash.
 // Other builds use host stubs. Consume events with either Subscribe or Poll,

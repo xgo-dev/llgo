@@ -161,12 +161,20 @@ int espradio_c3_wifi_set_max_tx_power(int qdbm) {
 }
 
 int espradio_c3_wifi_stop(void) {
-    return (int)esp_wifi_stop();
+    int rc = (int)esp_wifi_stop();
+    extern void espradio_entropy_rf_disable(void);
+    espradio_entropy_rf_disable();
+    return rc;
 }
 
 int espradio_c3_wifi_disconnect(void) {
     extern esp_err_t esp_wifi_disconnect_internal(void);
     return (int)esp_wifi_disconnect_internal();
+}
+
+int espradio_c3_wifi_connect_internal(void) {
+    extern esp_err_t esp_wifi_connect_internal(void);
+    return (int)esp_wifi_connect_internal();
 }
 
 int espradio_c3_wifi_get_rssi(int *out_rssi) {
@@ -280,3 +288,15 @@ bool esp_wifi_skip_supp_pmkcaching(void) { return false; }
 uint8_t *esp_wifi_sta_get_rsnxe(uint8_t *bssid) { (void)bssid; return NULL; }
 
 #endif
+
+/* The vendor supplicant allocates through newlib malloc; route it to the
+ * WiFi arena instead of the tiny newlib sbrk pool. */
+extern void *espradio_arena_alloc(size_t size);
+extern void *espradio_arena_calloc(size_t n, size_t size);
+extern void *espradio_arena_realloc(void *ptr, size_t new_size);
+extern void espradio_arena_free(void *ptr);
+
+void *__wrap_malloc(size_t size) { return espradio_arena_alloc(size); }
+void *__wrap_calloc(size_t n, size_t size) { return espradio_arena_calloc(n, size); }
+void *__wrap_realloc(void *ptr, size_t size) { return espradio_arena_realloc(ptr, size); }
+void __wrap_free(void *ptr) { espradio_arena_free(ptr); }

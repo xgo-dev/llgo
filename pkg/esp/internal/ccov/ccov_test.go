@@ -107,6 +107,7 @@ var cExcluded = []cExclusion{
 	{path: "pkg/esp/internal/radio/netif.c", reason: "ROM pointer restoration and vendor callbacks; host-tested RX/TX logic is in netif_pure.c"},
 	{path: "pkg/esp/internal/radio/osi.c", reason: "Vendor OSI table and SoC callbacks; host-tested queue and event logic is in osi_pure.c"},
 	{path: "pkg/esp/internal/radio/radio.c", reason: "C3 Wi-Fi hardware bring-up and vendor PHY/Wi-Fi calls"},
+	{path: "pkg/esp/internal/radio/entropy_c3.c", reason: "C3 hardware entropy: SAR ADC RNG window and RNG_DATA register pacing on fixed SoC MMIO/analog-I2C addresses; no host path"},
 	{path: "pkg/esp/internal/vendortask/task_c3.c", reason: "RV32 context switch (naked assembly) and fixed-address C3 fiber stack pool allocation; depends on the RV32 ABI/stack layout, no host path"},
 	{
 		path:   "pkg/esp/chipinfo/chipinfo_esp32c3.c",

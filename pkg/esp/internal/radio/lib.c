@@ -179,16 +179,26 @@ _Noreturn void __wrap_abort(void) {
 }
 
 /* The supplicant uses these for authentication. Neither ABI has an
- * error return, so a nonempty request must not return without entropy. */
+ * error return, so a nonempty request must not return without entropy.
+ * The hardware provider is linked on the C3 flash target; the weak reference
+ * keeps the host harness and other targets fail-closed. */
+extern int espradio_entropy_fill(void *buf, size_t len) __attribute__((weak));
+
 void esp_fill_random(void *buf, size_t len) {
-    (void)buf;
-    if (len != 0) {
+    if (len == 0) {
+        return;
+    }
+    if (buf == NULL || espradio_entropy_fill == NULL || espradio_entropy_fill(buf, len) != 0) {
         __wrap_abort();
     }
 }
 
 uint32_t esp_random(void) {
-    __wrap_abort();
+    uint32_t v = 0;
+    if (espradio_entropy_fill == NULL || espradio_entropy_fill(&v, sizeof(v)) != 0) {
+        __wrap_abort();
+    }
+    return v;
 }
 
 void __wrap__exit(int code) {

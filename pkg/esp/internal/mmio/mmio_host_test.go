@@ -28,4 +28,6 @@ func TestHostStubsPanic(t *testing.T) {
 	expectPanic(t, "Set32", func() { Set32(0x1000, 1) })
 	expectPanic(t, "Clear32", func() { Clear32(0x1000, 1) })
 	expectPanic(t, "Cycles", func() { Cycles() })
+	expectPanic(t, "SARAcquire", func() { SARAcquire(SAROwnerADC) })
+	expectPanic(t, "SARRelease", func() { SARRelease(SAROwnerADC) })
 }

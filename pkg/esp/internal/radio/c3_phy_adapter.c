@@ -24,6 +24,8 @@ extern int register_chipv7_phy(const esp_phy_init_data_t *init_data,
                                esp_phy_calibration_mode_t cal_mode);
 extern void phy_wakeup_init(void);
 extern void phy_close_rf(void);
+extern void espradio_entropy_rf_enable(void);
+extern void espradio_entropy_rf_disable(void);
 extern void phy_init_flag(void);
 extern void phy_xpd_tsens(void);
 extern void phy_init_param_set(uint8_t param);
@@ -398,6 +400,7 @@ void esp_phy_enable(esp_phy_modem_t modem) {
     }
     phy_set_modem_flag(modem);
     phy_track_pll();
+    espradio_entropy_rf_enable();
     espradio_phy_unlock();
 }
 
@@ -412,6 +415,7 @@ void esp_phy_disable(esp_phy_modem_t modem) {
         phy_digital_regs_store();
         phy_close_rf();
         phy_xpd_tsens();
+        espradio_entropy_rf_disable();
     }
     espradio_phy_unlock();
 }

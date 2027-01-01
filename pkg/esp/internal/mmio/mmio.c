@@ -80,3 +80,67 @@ unsigned int llgo_mmio_cycles(void)
     return llgoRiscv32Cycle ? llgoRiscv32Cycle() : 0;
 }
 #endif
+
+/* SAR (APB_SARADC / temperature sensor) ownership accounting shared by the
+ * C3 ADC, temperature and radio entropy paths. One peripheral block backs the
+ * ADC units, the temperature sensor and the bootloader-style entropy window.
+ * The entropy window needs the block exclusively; ADC/temp/RF users may share
+ * it with each other, but never while an entropy window is open. The counters
+ * are touched only from task context and the core has one hart. */
+#define LLGO_SAR_ADC     (1u << 0)
+#define LLGO_SAR_TSENS   (1u << 1)
+#define LLGO_SAR_RF      (1u << 2)
+#define LLGO_SAR_ENTROPY (1u << 3)
+
+static volatile uint32_t llgo_sar_adc_refs;
+static volatile uint32_t llgo_sar_tsens_refs;
+static volatile uint32_t llgo_sar_rf_refs;
+static volatile uint32_t llgo_sar_entropy_refs;
+
+int llgo_sar_owner_acquire(uint32_t owner)
+{
+    if (owner == LLGO_SAR_ENTROPY) {
+        if (llgo_sar_entropy_refs != 0u || llgo_sar_adc_refs != 0u ||
+            llgo_sar_tsens_refs != 0u || llgo_sar_rf_refs != 0u) {
+            return -1;
+        }
+        llgo_sar_entropy_refs = 1u;
+        return 0;
+    }
+    if (llgo_sar_entropy_refs != 0u) {
+        return -1;
+    }
+    switch (owner) {
+    case LLGO_SAR_ADC:
+        llgo_sar_adc_refs++;
+        return 0;
+    case LLGO_SAR_TSENS:
+        llgo_sar_tsens_refs++;
+        return 0;
+    case LLGO_SAR_RF:
+        llgo_sar_rf_refs++;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+void llgo_sar_owner_release(uint32_t owner)
+{
+    switch (owner) {
+    case LLGO_SAR_ADC:
+        if (llgo_sar_adc_refs != 0u) llgo_sar_adc_refs--;
+        break;
+    case LLGO_SAR_TSENS:
+        if (llgo_sar_tsens_refs != 0u) llgo_sar_tsens_refs--;
+        break;
+    case LLGO_SAR_RF:
+        if (llgo_sar_rf_refs != 0u) llgo_sar_rf_refs--;
+        break;
+    case LLGO_SAR_ENTROPY:
+        llgo_sar_entropy_refs = 0u;
+        break;
+    default:
+        break;
+    }
+}

@@ -61,6 +61,20 @@ func Set32(addr uintptr, mask uint32)
 //go:linkname Clear32 C.llgo_mmio_clear32
 func Clear32(addr uintptr, mask uint32)
 
+//go:linkname sarOwnerAcquire C.llgo_sar_owner_acquire
+func sarOwnerAcquire(owner uint32) int32
+
+//go:linkname sarOwnerRelease C.llgo_sar_owner_release
+func sarOwnerRelease(owner uint32)
+
+// SARAcquire claims a SAR ownership token. The entropy token is exclusive;
+// it fails while any ADC, temperature or RF owner holds the block, and the
+// other tokens fail while an entropy window is open.
+func SARAcquire(owner uint32) bool { return sarOwnerAcquire(owner) == 0 }
+
+// SARRelease releases one ownership token.
+func SARRelease(owner uint32) { sarOwnerRelease(owner) }
+
 // Cycles returns the low 32 bits of the chip's free-running cycle counter, the
 // tick source the driver deadlines are measured against: the RISC-V cycle CSR
 // on ESP32-C3/ESP32-S31 (160 MHz, 6.25 ns/tick) and the Xtensa CCOUNT register

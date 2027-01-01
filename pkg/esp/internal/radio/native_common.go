@@ -60,6 +60,9 @@ func cSTASetConfig(ssid *byte, ssidLen int32, pwd *byte, pwdLen int32) int32
 //go:linkname cWiFiDisconnectInternal C.espradio_c3_wifi_disconnect
 func cWiFiDisconnectInternal() int32
 
+//go:linkname cWiFiConnectInternal C.espradio_c3_wifi_connect_internal
+func cWiFiConnectInternal() int32
+
 //go:linkname cScanStart C.espradio_c3_scan_start
 func cScanStart(blocking int32) int32
 

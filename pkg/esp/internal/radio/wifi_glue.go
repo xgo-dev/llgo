@@ -6,6 +6,7 @@ package radio
 // by pkg/esp/wifi on the esp32c3-flash target without FreeRTOS or ESP-IDF.
 
 import (
+	_ "github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -408,10 +409,21 @@ func llgo_wifi_set_max_tx_power(qdbm int32) int32 {
 	return cSetMaxTxPower(qdbm)
 }
 
+//go:linkname cEntropyReady C.espradio_entropy_ready
+func cEntropyReady() int32
+
 //export llgo_wifi_connect
 func llgo_wifi_connect() int32 {
-	// The supplicant cannot authenticate without a trusted entropy source.
-	return espErrNotSupported
+	if wifiStarted.Load() == 0 {
+		return espErrWiFiNotStart
+	}
+	if wifiMode.Load() != 1 {
+		return espErrWiFiMode
+	}
+	// The C entropy provider stays fail-closed: every esp_random /
+	// esp_fill_random / OSI get_random call checks the active RF/SAR source.
+	// The vendor connect path enables the PHY before generating its nonce.
+	return cWiFiConnectInternal()
 }
 
 //export llgo_wifi_disconnect

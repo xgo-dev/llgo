@@ -1,12 +1,22 @@
 /* Host coverage harness for radio/_wrap/lib.c. Replaces _write with a capture
  * buffer and drives the printf formatter across every conversion, flag and
  * width branch, plus puts/putchar and the _sbrk bump allocator. */
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+static int entropy_ok;
+int espradio_entropy_fill(void *buf, size_t len) {
+    if (!entropy_ok) return -1;
+    memset(buf, 0x5a, len);
+    return 0;
+}
+
 #include "../../radio/lib.c"
 #include <assert.h>
 #include <limits.h>
 #include <setjmp.h>
 #include <stdio.h>
-#include <string.h>
 
 static char cap[4096];
 static size_t cap_len;
@@ -164,11 +174,24 @@ int main(void) {
     CHECK(__wrap__sbrk(1 << 20) == (void *)-1);
     CHECK(__wrap__sbrk_r(NULL, 8) == (char *)a + 16);
 
-    /* Escape through the capture writer before the terminal halt. */
+    /* The hardware provider succeeds only in an active entropy window;
+     * otherwise both nonempty ABI calls halt through the abort path. */
     reset();
     esp_fill_random(NULL, 0);
     CHECK(write_calls == 0);
+    entropy_ok = 1;
+    uint8_t got[4] = {0};
+    esp_fill_random(got, sizeof got);
+    CHECK(got[0] == 0x5a && got[3] == 0x5a);
+    CHECK(esp_random() == 0x5a5a5a5au);
     expect_abort = 1;
+    if (setjmp(abort_jump) == 0) {
+        esp_fill_random(NULL, 1);
+        CHECK(0);
+    }
+    CHECK(expect("\n*** ABORT ***\n") == 0);
+    entropy_ok = 0;
+    reset();
     if (setjmp(abort_jump) == 0) {
         uint8_t byte;
         esp_fill_random(&byte, sizeof byte);
