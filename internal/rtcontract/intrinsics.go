@@ -15,6 +15,8 @@ const (
 	IntrinsicPortable
 	IntrinsicBaselineRoundFP
 	IntrinsicARM64
+	IntrinsicAMD64
+	IntrinsicAMD64Or32Bit
 	IntrinsicNativeAtomic
 	IntrinsicNativeAtomic64
 	IntrinsicNativeAtomicPtr
@@ -75,6 +77,12 @@ var intrinsicTable = map[string]IntrinsicKind{
 	"math/bits.Sub":                        IntrinsicPortable,
 	"math/bits.Sub64":                      IntrinsicPortable,
 	"math/bits.Sub32":                      IntrinsicPortable,
+	"math/bits.Div":                        IntrinsicAMD64Or32Bit,
+	"math/bits.Div64":                      IntrinsicAMD64,
+	"math/bits.Div32":                      IntrinsicPortable,
+	"math/bits.Rem":                        IntrinsicAMD64Or32Bit,
+	"math/bits.Rem64":                      IntrinsicAMD64,
+	"math/bits.Rem32":                      IntrinsicPortable,
 	"internal/runtime/sys.TrailingZeros64": IntrinsicPortable,
 	"internal/runtime/sys.TrailingZeros32": IntrinsicPortable,
 	"internal/runtime/sys.TrailingZeros8":  IntrinsicPortable,
@@ -224,6 +232,11 @@ func IsARM64(spec *target.Spec) bool {
 	return spec != nil && spec.GOARCH == "arm64"
 }
 
+// IsAMD64 reports whether spec targets x86-64 (amd64).
+func IsAMD64(spec *target.Spec) bool {
+	return spec != nil && spec.GOARCH == "amd64"
+}
+
 // HasBaselineRoundFP reports whether the target baseline ISA provides hardware
 // floating-point floor/ceil/trunc instructions without requiring optional CPU
 // feature flags (ARM64 FRINT* and WebAssembly f64.{floor,ceil,trunc}).
@@ -268,6 +281,12 @@ func HasHardwareIntrinsic(sym string, spec *target.Spec) bool {
 		return spec == nil || HasBaselineRoundFP(spec)
 	case IntrinsicARM64:
 		return spec == nil || IsARM64(spec)
+	case IntrinsicAMD64:
+		// Matches IntrinsicARM64: target-agnostic callers (spec == nil) treat
+		// arch-specific intrinsics as available; target-aware lowering gates on IsAMD64.
+		return spec == nil || IsAMD64(spec)
+	case IntrinsicAMD64Or32Bit:
+		return spec == nil || !isWordSize64(spec) || IsAMD64(spec)
 	case IntrinsicNativeAtomic:
 		return spec == nil || !spec.IsFreestanding()
 	case IntrinsicNativeAtomic64:
@@ -292,15 +311,30 @@ func HasHardwareIntrinsic(sym string, spec *target.Spec) bool {
 	return false
 }
 
+// IntrinsicMayPanic reports whether a compiler-lowered hardware intrinsic sym
+// can raise a Go runtime panic (divide-by-zero or integer overflow) and must
+// therefore keep MayPanic and unwind edges while remaining non-suspending.
+func IntrinsicMayPanic(sym string) bool {
+	switch sym {
+	case "math/bits.Div", "math/bits.Div64", "math/bits.Div32",
+		"math/bits.Rem", "math/bits.Rem64", "math/bits.Rem32":
+		return true
+	}
+	return false
+}
+
 // IsNoPanicDecl reports whether a bodyless Go declaration sym is proven
 // non-panicking on a target with the given Go word size (4 or 8).
 // Covers AttrNoPanic runtime helpers, AttrReadOnly assembly/runtime helpers,
-// and hardware intrinsics (gating 64-bit stdlib atomics on wordSize == 8
-// because 32-bit targets perform 8-byte alignment checks that may call
-// panicUnaligned).
+// and non-panicking hardware intrinsics (gating 64-bit stdlib atomics on
+// wordSize == 8 because 32-bit targets perform 8-byte alignment checks that
+// may call panicUnaligned).
 func IsNoPanicDecl(sym string, wordSize int64) bool {
 	if Lookup(sym).HasAny(AttrNoPanic | AttrReadOnly) {
 		return true
+	}
+	if IntrinsicMayPanic(sym) {
+		return false
 	}
 	kind, ok := intrinsicTable[sym]
 	if !ok {

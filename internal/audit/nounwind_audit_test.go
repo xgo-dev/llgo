@@ -75,6 +75,7 @@ var unwindSinks = map[string]bool{
 	"runtime.checkSliceBounds":        true,
 	"runtime.panicBoundsCode":         true,
 	"runtime.panicdivide":             true,
+	"runtime.panicoverflow":           true,
 	"runtime.panicshift":              true,
 	"runtime.panicSliceConvert":       true,
 	"runtime.panicunsafeslicelen":     true,

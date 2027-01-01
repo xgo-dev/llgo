@@ -255,6 +255,13 @@ func (p *rtReflectPackedArgs) pushFloat(bits uint64, sz uintptr) {
 		*(*uint64)(dst) = bits
 		return
 	}
+	if GOARCH == "386" {
+		p.pushInt(uintptr(uint32(bits)), 4)
+		if sz > 4 {
+			p.pushInt(uintptr(uint32(bits>>32)), 4)
+		}
+		return
+	}
 	if p.floatIdx < p.maxFloatRegs {
 		p.floats[p.floatIdx] = bits
 		p.floatIdx++

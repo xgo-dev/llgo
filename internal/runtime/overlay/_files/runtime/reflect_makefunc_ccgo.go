@@ -127,7 +127,7 @@ func rtPlanCCGoReturn(ftyp *rtABIFuncType) rtCCGoRetPlan {
 		case "amd64":
 			plan.hiddenSRet = totalInts > 3 || totalFloats > 2
 		case "386":
-			plan.hiddenSRet = totalInts > 2 || totalFloats > 0
+			plan.hiddenSRet = totalInts > 3 || totalFloats > 2
 		case "arm":
 			plan.hiddenSRet = totalInts > 4 || totalFloats > 0
 		}
@@ -544,6 +544,9 @@ func (w *rtCCGoRetWriter) writeValue(t *rtABIType, src unsafe.Pointer) {
 		w.writeIntWord(uintptr(*(*uint32)(src)))
 	case abi.Int64, abi.Uint64:
 		if rtMakeFuncPtrSize == 4 {
+			// Both RetCC_X86_32_C and RetCC_ARM_AAPCS_Common assign split i64
+			// return halves sequentially (no even-register alignment on ARM
+			// returns, unlike CC_ARM_AAPCS parameter passing).
 			w.writeIntWord(uintptr(*(*uint32)(src)))
 			w.writeIntWord(uintptr(*(*uint32)(unsafe.Add(src, 4))))
 		} else {
@@ -552,12 +555,24 @@ func (w *rtCCGoRetWriter) writeValue(t *rtABIType, src unsafe.Pointer) {
 	case abi.Int, abi.Uint, abi.Uintptr, abi.UnsafePointer, abi.Pointer, abi.Chan, abi.Map, abi.Func:
 		w.writeIntWord(*(*uintptr)(src))
 	case abi.Float32:
-		w.writeFloatBits(uint64(*(*uint32)(src)))
+		if GOARCH == "386" {
+			f64 := float64(*(*float32)(src))
+			w.writeFloatBits(*(*uint64)(unsafe.Pointer(&f64)))
+		} else {
+			w.writeFloatBits(uint64(*(*uint32)(src)))
+		}
 	case abi.Float64:
 		w.writeFloatBits(*(*uint64)(src))
 	case abi.Complex64:
-		w.writeFloatBits(uint64(*(*uint32)(src)))
-		w.writeFloatBits(uint64(*(*uint32)(unsafe.Add(src, 4))))
+		if GOARCH == "386" {
+			f0 := float64(*(*float32)(src))
+			f1 := float64(*(*float32)(unsafe.Add(src, 4)))
+			w.writeFloatBits(*(*uint64)(unsafe.Pointer(&f0)))
+			w.writeFloatBits(*(*uint64)(unsafe.Pointer(&f1)))
+		} else {
+			w.writeFloatBits(uint64(*(*uint32)(src)))
+			w.writeFloatBits(uint64(*(*uint32)(unsafe.Add(src, 4))))
+		}
 	case abi.Complex128:
 		w.writeFloatBits(*(*uint64)(src))
 		w.writeFloatBits(*(*uint64)(unsafe.Add(src, 8)))
@@ -640,6 +655,9 @@ func rtPackGoABIResultsToCCGo(ftyp *rtABIFuncType, retOffset uintptr, regs *abi.
 			rtGoABICopyFromRegs(t, unsafe.Pointer(&tmp[0]), regs, &ir, &fr)
 			w.writeValue(t, unsafe.Pointer(&tmp[0]))
 		}
+	}
+	if GOARCH == "386" && w.floatIdx > 0 {
+		*rtRawIntAt(&rawRets.ints, 7) = uintptr(w.floatIdx)
 	}
 }
 

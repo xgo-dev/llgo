@@ -50,6 +50,7 @@ func (g *Global) IsTLS() bool { return g.TLSModel != TLSNone }
 type CGU struct {
 	ID           string
 	AddrSize     int64 // Target physical address/pointer width in bytes (4 for ILP32/Wasm32, 8 for LP64/Wasm64)
+	LLVMI64Align int64 // Optional LLVM DataLayout ABI alignment for i64/f64 (0 => use PhysType.Align)
 	Hash         [32]byte
 	types        []physTypeRecord
 	Globals      []Global
@@ -63,6 +64,7 @@ type CGU struct {
 	frozen                atomic.Bool
 	frozenID              string
 	frozenAddrSize        int64
+	frozenLLVMI64Align    int64
 	frozenHash            [32]byte
 	frozenNumTypes        int
 	frozenNumGlobals      int
@@ -236,6 +238,7 @@ func (c *CGU) ReplaceFunc(idx int, fn *Func) {
 // post-lowering LIR passes such as pure-Go Function Multi-Versioning.
 func (c *CGU) CloneMutable() *CGU {
 	dst := NewCGU(c.ID, c.AddrSize)
+	dst.LLVMI64Align = c.LLVMI64Align
 	tr := newTypeRemapper(c.types, &dst.types, false)
 	for i := range c.types {
 		tr.remap(TypeID(i))

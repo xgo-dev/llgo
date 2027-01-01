@@ -45,21 +45,24 @@ const (
 )
 
 var llgoEnvKeyAccess = map[string]envKeyAccess{
-	"GOARCH":         envKeyWritable,
-	"GOFLAGS":        envKeyWritable,
-	"GOOS":           envKeyWritable,
-	"GOROOT":         envKeyWritable,
-	"LLGOENV":        envKeyReadOnly,
-	"LLGO_CACHE":     envKeyWritable,
-	"LLGO_CLANG":     envKeyWritable,
-	"LLGO_CPU":       envKeyReadOnly,
-	"LLGO_CRT":       envKeyWritable,
-	"LLGO_FEATURES":  envKeyReadOnly,
-	"LLGO_GC":        envKeyWritable,
-	"LLGO_ROOT":      envKeyWritable,
-	"LLGO_SCHEDULER": envKeyWritable,
-	"LLGO_TARGET":    envKeyWritable,
-	"LLGO_TRIPLE":    envKeyReadOnly,
+	"GOARCH":                     envKeyWritable,
+	"GOFLAGS":                    envKeyWritable,
+	"GOOS":                       envKeyWritable,
+	"GOROOT":                     envKeyWritable,
+	"LLGOENV":                    envKeyReadOnly,
+	"LLGO_CACHE":                 envKeyWritable,
+	"LLGO_CLANG":                 envKeyWritable,
+	"LLGO_CPU":                   envKeyReadOnly,
+	"LLGO_CRT":                   envKeyWritable,
+	"LLGO_FEATURES":              envKeyReadOnly,
+	"LLGO_GC":                    envKeyWritable,
+	"LLGO_REMOTE_CACHE":          envKeyWritable,
+	"LLGO_REMOTE_CACHE_READONLY": envKeyWritable,
+	"LLGO_ROOT":                  envKeyWritable,
+	"LLGO_SCHEDULER":             envKeyWritable,
+	"LLGO_SYSROOT_CACHE":         envKeyWritable,
+	"LLGO_TARGET":                envKeyWritable,
+	"LLGO_TRIPLE":                envKeyReadOnly,
 }
 
 type envVarEntry struct {
@@ -278,6 +281,14 @@ func collectEnvEntriesInDir(targetFlag string, fileEnv map[string]string, envPat
 	defClang := resolveDefaultClang()
 	effClang := resolveEffectiveClang(fileEnv, defClang)
 	effCacheDir := pickEnvValue("LLGO_CACHE", fileEnv, defCacheDir)
+	exePath := ""
+	if executablePath != nil {
+		exePath, _ = executablePath()
+	}
+	defSysrootCache := dag.DetectSysrootCacheDir(exePath)
+	effSysrootCache := pickEnvValue("LLGO_SYSROOT_CACHE", fileEnv, defSysrootCache)
+	effRemoteCache := dag.RedactRemoteURL(pickEnvValue("LLGO_REMOTE_CACHE", fileEnv, ""))
+	effRemoteReadOnly := pickEnvValue("LLGO_REMOTE_CACHE_READONLY", fileEnv, "")
 	effGOFLAGS := resolveGOFLAGSValue(fileEnv)
 
 	defSpec, _ := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
@@ -315,8 +326,11 @@ func collectEnvEntriesInDir(targetFlag string, fileEnv map[string]string, envPat
 		{name: "LLGO_CRT", value: eff.crt, defVal: def.crt},
 		{name: "LLGO_FEATURES", value: eff.features, defVal: def.features},
 		{name: "LLGO_GC", value: eff.gc, defVal: def.gc},
+		{name: "LLGO_REMOTE_CACHE", value: effRemoteCache, defVal: ""},
+		{name: "LLGO_REMOTE_CACHE_READONLY", value: effRemoteReadOnly, defVal: ""},
 		{name: "LLGO_ROOT", value: effLLGORoot, defVal: defLLGORoot},
 		{name: "LLGO_SCHEDULER", value: eff.sched, defVal: def.sched},
+		{name: "LLGO_SYSROOT_CACHE", value: effSysrootCache, defVal: defSysrootCache},
 		{name: "LLGO_TARGET", value: effTargetName, defVal: ""},
 		{name: "LLGO_TRIPLE", value: eff.triple, defVal: def.triple},
 	}

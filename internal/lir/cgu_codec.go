@@ -10,7 +10,7 @@ import (
 
 // This format is private to the compiler tools. Bump the version whenever
 // the record layout or an enum changes, including newly added values.
-const cguHeader = "LLGOLIR\x05"
+const cguHeader = "LLGOLIR\x07"
 
 var errInvalidCGU = errors.New("lir: invalid CGU encoding")
 
@@ -182,6 +182,7 @@ func present[T any](w *cguCodec, p **T) bool {
 func (w *cguCodec) unit(c *CGU) {
 	w.string(&c.ID)
 	number(w, &c.AddrSize)
+	number(w, &c.LLVMI64Align)
 	if w.reading {
 		w.raw(c.Hash[:])
 	} else {

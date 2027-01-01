@@ -67,7 +67,15 @@ func TestFreestandingEHLoweringEliminatesDwarfEHAndLeavesDarwinUntouched(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
-		specs = append(specs, wasi, cm3)
+		win386, err := target.Resolve("windows", "386", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		winArm64, err := target.Resolve("windows", "arm64", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		specs = append(specs, wasi, cm3, win386, winArm64)
 
 		for _, spec := range specs {
 			pkg := buildDeferRecoverTestPkg(t, spec)

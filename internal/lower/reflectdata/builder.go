@@ -3,6 +3,7 @@ package reflectdata
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -115,6 +116,19 @@ func (b *typeDescBuilder) addNameOffWithPkg(name, tag, pkgPath string, exported,
 	return off
 }
 
+// writeNameOff populates an abi.NameOff field at off using a direct 4-byte
+// base-rel32 offset to a deduplicated LinkOnceODR rtti.name.* global when
+// Rel32 RTTI is enabled, or embeds the abi.Name payload inline otherwise.
+func (b *typeDescBuilder) writeNameOff(off int64, name, tag, pkgPath string, exported, embedded bool) {
+	if b.e.useRel32RTTI() {
+		nameSym := b.e.emitABINameGlobalWithPkg(name, tag, pkgPath, exported, embedded)
+		b.putBaseRel32(off, nameSym)
+		return
+	}
+	nameOff := b.addNameOffWithPkg(name, tag, pkgPath, exported, embedded)
+	binary.LittleEndian.PutUint32(b.buf[off:off+4], uint32(nameOff))
+}
+
 func (b *typeDescBuilder) writeABITypeHeader(
 	size, ptrData int64,
 	hash uint32,
@@ -123,6 +137,10 @@ func (b *typeDescBuilder) writeABITypeHeader(
 	strExported bool,
 ) {
 	ws := b.e.wordSize
+	if b.e.useRel32RTTI() && strName != "" && !strings.HasPrefix(strName, "*") {
+		tflag |= tflagExtraStar
+		strName = "*" + strName
+	}
 	b.e.putWord(b.buf[0:ws], uint64(size))
 	b.e.putWord(b.buf[ws:2*ws], uint64(ptrData))
 	binary.LittleEndian.PutUint32(b.buf[2*ws:2*ws+4], hash)
@@ -132,8 +150,9 @@ func (b *typeDescBuilder) writeABITypeHeader(
 	b.buf[2*ws+7] = kind
 	b.putPtr(2*ws+8, eqValSym)
 	b.putPtr(3*ws+8, gcDataSym)
-	strOff := b.addNameOff(strName, "", strExported, false)
-	binary.LittleEndian.PutUint32(b.buf[4*ws+8:4*ws+12], uint32(strOff))
+	if strName != "" {
+		b.writeNameOff(4*ws+8, strName, "", "", strExported, false)
+	}
 }
 
 // writePtrToThis populates abi.Type.PtrToThis using a direct 4-byte base-rel32
@@ -222,8 +241,7 @@ func (e *emitter) writeInlineInterfaceMethods(t goir.Type, b *typeDescBuilder, i
 		if !exported && m.PkgPath != "" && m.PkgPath != ifacePkg {
 			namePkg = m.PkgPath
 		}
-		nameOff := b.addNameOffWithPkg(m.Name, "", namePkg, exported, false)
-		binary.LittleEndian.PutUint32(b.buf[base:base+4], uint32(nameOff))
+		b.writeNameOff(base, m.Name, "", namePkg, exported, false)
 		sigT := t.MethodSig(i)
 		e.enqueueType(sigT)
 		b.putBaseRel32(base+4, e.typeSym(sigT))

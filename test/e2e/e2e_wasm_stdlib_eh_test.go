@@ -541,3 +541,97 @@ func main() {
 		t.Logf("wasmtime EH PASS + uncaught exit=%d", exitErr.ExitCode())
 	})
 }
+
+// TestWasm32ReflectCallNativeCallbackArray verifies issue #3189 end-to-end on
+// wasip1/wasm: 4-byte //llgo:cdecl native function pointers inside scalars,
+// arrays ([2]Callback64), structs, and reflect.MakeFunc flatten to bare i32
+// leaves instead of 8-byte GoPtrMemT { ptr, i32 } pairs.
+func TestWasm32ReflectCallNativeCallbackArray(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("wasm-ld"); err != nil {
+		t.Skip("wasm-ld not found on PATH")
+	}
+
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/wasm_cdecl_cb\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(`package main
+
+import (
+	"fmt"
+	"reflect"
+)
+
+//llgo:cdecl
+type Callback64 func(int64) int64
+
+type Box struct{ F Callback64 }
+type Pair struct {
+	F   Callback64
+	Tag uint32
+}
+
+func add10(x int64) int64 { return x + 10 }
+func mul2(x int64) int64  { return x * 2 }
+
+func echoScalar(x Callback64) Callback64     { return x }
+func echoArr2(x [2]Callback64) [2]Callback64 { return x }
+func echoPair(x Pair) (Pair, uint32)         { return x, 1234567 }
+func echoNested(x [2]Box) [2]Box             { return x }
+
+func main() {
+	c1, c2 := Callback64(add10), Callback64(mul2)
+	v0 := reflect.ValueOf(echoScalar).Call([]reflect.Value{reflect.ValueOf(c1)})[0].Interface().(Callback64)
+	if v0(5) != 15 {
+		panic("scalar")
+	}
+	v1 := reflect.ValueOf(echoArr2).Call([]reflect.Value{reflect.ValueOf([2]Callback64{c1, c2})})[0].Interface().([2]Callback64)
+	if v1[0](5) != 15 || v1[1](5) != 10 {
+		panic("arr2")
+	}
+	out2 := reflect.ValueOf(echoPair).Call([]reflect.Value{reflect.ValueOf(Pair{F: c2, Tag: 77})})
+	p2 := out2[0].Interface().(Pair)
+	if p2.F(9) != 18 || p2.Tag != 77 || out2[1].Uint() != 1234567 {
+		panic("pair")
+	}
+	v3 := reflect.ValueOf(echoNested).Call([]reflect.Value{reflect.ValueOf([2]Box{{c1}, {c2}})})[0].Interface().([2]Box)
+	if v3[0].F(4) != 14 || v3[1].F(4) != 8 {
+		panic("nested")
+	}
+	mf := reflect.MakeFunc(reflect.TypeOf(echoArr2), func(args []reflect.Value) []reflect.Value {
+		in := args[0].Interface().([2]Callback64)
+		return []reflect.Value{reflect.ValueOf([2]Callback64{in[1], in[0]})}
+	}).Interface().(func([2]Callback64) [2]Callback64)
+	swapped := mf([2]Callback64{c1, c2})
+	if swapped[0](5) != 10 || swapped[1](5) != 15 {
+		panic("makefunc")
+	}
+	fmt.Println("PASS wasm32 cdecl callback reflect")
+}
+`), 0o600); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	wasmOut := filepath.Join(t.TempDir(), "wasm_cdecl_cb.wasm")
+	llgoBuild(t, buildOpts{
+		Dir:    modDir,
+		Output: wasmOut,
+		Opt:    "-O2",
+		Env:    []string{"GOOS=wasip1", "GOARCH=wasm"},
+	})
+	wasmtime, err := exec.LookPath("wasmtime")
+	if err != nil {
+		t.Skip("wasmtime not found on PATH; WASI build succeeded")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, wasmtime, wasmOut)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("wasmtime failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "PASS wasm32 cdecl callback reflect") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}

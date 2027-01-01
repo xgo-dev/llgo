@@ -104,6 +104,7 @@ func isAllowedPureLeafColdTrapSym(sym string) bool {
 		"runtime.checkSliceBounds",
 		"runtime.panicBoundsCode",
 		"runtime.panicdivide",
+		"runtime.panicoverflow",
 		"runtime.panicshift",
 		"runtime.panicSliceConvert",
 		"runtime.panicunsafeslicelen",

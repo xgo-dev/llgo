@@ -4,8 +4,9 @@ package runtime
 
 import "unsafe"
 
-// Scheduler-backed EH state accessors for Wasm and embedded targets with the
-// goroutine scheduler enabled (gTLS.m carries per-M ehSlot and ehPanic).
+// Scheduler-backed EH state accessors for return-flag EH targets (Wasm,
+// non-amd64 Windows, and embedded targets with the goroutine scheduler
+// enabled), where gTLS.m carries per-M ehSlot and ehPanic.
 
 var (
 	ehFallbackSlot  unsafe.Pointer

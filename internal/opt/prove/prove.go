@@ -128,15 +128,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 	replaceTupleData := make(map[ssa.ValueID]ssa.ValueID)
 	addFlags := make(map[ssa.ValueID]goir.ValueFlags)
 
-	var dfs func(bid ssa.BlockID)
-	dfs = func(bid ssa.BlockID) {
-		mark := ft.push()
-		defer ft.pop(mark)
-		slcMark := slc.push()
-		defer slc.pop(slcMark)
-		plsMark := pls.push()
-		defer pls.pop(plsMark)
-
+	visitBlock := func(bid ssa.BlockID) {
 		if bid != fn.EntryBlock() {
 			if loopHeaders[bid] {
 				if !slc.safeLoop[bid] {
@@ -697,25 +689,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 				pls.clear()
 			}
 		}
-
-		// Recurse into dominator-tree children, attaching branch facts when an edge
-		// from bid uniquely dominates child (allowing natural-loop back-edges whose
-		// sources are dominated by child).
-		for _, child := range dt.Children(bid) {
-			childMark := ft.push()
-			if b.Kind() == goir.BlockIf && b.Succ(0) != b.Succ(1) && hasUniqueEntryPredFrom(fn, dt, child, bid) {
-				if b.Succ(0) == child {
-					ft.applyCond(b.Control(0), true)
-				} else if b.Succ(1) == child {
-					ft.applyCond(b.Control(0), false)
-				}
-			}
-			dfs(child)
-			ft.pop(childMark)
-		}
 	}
 
-	dfs(fn.EntryBlock())
+	walkDomTreeIterative(fn, dt, ft, slc, pls, visitBlock)
 
 	if len(eliminate) == 0 && len(addFlags) == 0 {
 		return nil
