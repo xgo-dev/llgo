@@ -66,8 +66,8 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		args = append(args, "-arch", arch)
 	}
 
-	var stripArgPos int
-	var stripArgPrefix string
+	var ltoObjIdx, stripArgPos int
+	var ltoObjPrefix, stripArgPrefix string
 	if directLD {
 		tool = normalizeDirectLinker(cmp.Or(extLD, tools.Linker, "/usr/bin/ld"), platformDarwin)
 		args = append(args, "-platform_version", platform, minVer, minVer, "-syslibroot", tools.SDKPath)
@@ -80,21 +80,7 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		if cfg.MapFile != "" {
 			args = append(args, "-map", cfg.MapFile)
 		}
-		if cfg.LTOMode != LTOOff {
-			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
-				if isDarwinLLDLinker(tool) {
-					args = append(args, "--lto-O"+ltoNum)
-				} else {
-					args = append(args, "-mllvm", "-O"+ltoNum)
-				}
-			}
-		}
-		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
-			args = append(args, "-cache_path_lto", cfg.LTOCacheDir)
-		}
-		if cfg.DisableShrinkWrap && cfg.LTOMode != LTOOff {
-			args = append(args, "-mllvm", "-enable-shrink-wrap=false")
-		}
+		args, ltoObjIdx, ltoObjPrefix = appendDarwinLTOArgs(args, cfg, tools, tool, extLD, true)
 	} else {
 		if tools.SDKPath != "" {
 			args = append(args, "-isysroot", tools.SDKPath)
@@ -112,15 +98,7 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 			args = append(args, "-Wl,-map,"+cfg.MapFile)
 		}
 		args = appendClangLTO(args, cfg, "-Wl,-cache_path_lto,")
-		if cfg.LTOMode != LTOOff {
-			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
-				if isDarwinLLDLinker(cmp.Or(extLD, tools.Linker)) {
-					args = append(args, "-Wl,--lto-O"+ltoNum)
-				} else {
-					args = append(args, "-Wl,-mllvm,-O"+ltoNum)
-				}
-			}
-		}
+		args, ltoObjIdx, ltoObjPrefix = appendDarwinLTOArgs(args, cfg, tools, tool, extLD, false)
 		args = appendSanitizersAndPGO(args, cfg)
 	}
 
@@ -134,6 +112,8 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 	args = appendExtraFlags(args, cfg.ExtraFlags, directLD)
 	args = appendExtraFlags(args, cfg.ExtLDFlags, directLD)
 	plan := newDirectPlan(tool, args, outIdx, "")
+	plan.ltoObjArgPos = ltoObjIdx
+	plan.ltoObjArgPrefix = ltoObjPrefix
 	if stripArgPos > 0 {
 		plan.nonGlobalStripListBody = darwinNonGlobalStripList
 		plan.nonGlobalStripListArgPos = stripArgPos

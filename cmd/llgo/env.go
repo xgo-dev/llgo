@@ -307,6 +307,13 @@ func collectEnvEntriesInDir(targetFlag string, fileEnv map[string]string, envPat
 	if specErr != nil && effTargetName != "" {
 		return nil, specErr
 	}
+	if effSpec != nil {
+		if goarm64 := pickEnvValue("GOARM64", fileEnv, ""); goarm64 != "" {
+			if err := target.ApplyGOARM64(effSpec, goarm64); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	eff := extractSpecFields(effSpec, reqGOOS, reqGOARCH)
 	eff.gc = pickEnvValue("LLGO_GC", fileEnv, eff.gc)

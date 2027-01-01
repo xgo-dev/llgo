@@ -402,6 +402,11 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 	if s := strings.TrimSpace(f.cpu); s != "" {
 		spec.CPU = s
 	}
+	if goarm64 := pickEnvValue("GOARM64", fileEnv, ""); goarm64 != "" {
+		if err := target.ApplyGOARM64(spec, goarm64); err != nil {
+			return build.Config{}, err
+		}
+	}
 	if s := strings.TrimSpace(f.mattr); s != "" {
 		spec.Features = s
 	}

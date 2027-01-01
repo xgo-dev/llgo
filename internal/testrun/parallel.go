@@ -142,7 +142,11 @@ func buildSinglePackageTest(
 			return nil, nil, fmt.Errorf("dag: instrument coverage for %s: %w", tgt.pkgPath, err)
 		}
 	}
-	testMainSrc, err := generateTestMainSourceWithCover(dt, covInfo)
+	testMode := build.ModeExe
+	if cfg.Test.CompileOnly && isLibraryTestBuildMode(cfg.Mode) {
+		testMode = cfg.Mode
+	}
+	testMainSrc, err := generateTestMainSourceWithOptions(dt, covInfo, testMode)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dag: generate testmain for %s: %w", tgt.pkgPath, err)
 	}
@@ -164,7 +168,7 @@ func buildSinglePackageTest(
 	}()
 
 	buildCfg := cfg
-	buildCfg.Mode = build.ModeExe
+	buildCfg.Mode = testMode
 	buildCfg.OutputPath = outPath
 	buildCfg.LDFlags = withTestBinaryLDFlags(cfg.LDFlags)
 	cmdPkgs := slices.Clone(cfg.CmdLinePkgs)

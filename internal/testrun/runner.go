@@ -100,6 +100,9 @@ func Run(ctx context.Context, host Host, cfg build.Config, patterns ...string) (
 	if err := validateTestOptions(cfg.Test); err != nil {
 		return nil, err
 	}
+	if isLibraryTestBuildMode(cfg.Mode) && !cfg.Test.CompileOnly {
+		return nil, fmt.Errorf("dag: test -buildmode=%s requires -c", testBuildModeName(cfg.Mode))
+	}
 	ctx, finishTrace := beginTestTrace(ctx, host, &cfg)
 	defer finishTrace(&retErr)
 
@@ -590,10 +593,7 @@ func resolveTestOutputPath(cfg build.Config, tgt *testTarget, spec *target.Spec,
 	if base == "" || base == "." || base == string(filepath.Separator) {
 		base = "pkg"
 	}
-	binName := base + ".test"
-	if spec != nil && spec.IsWindows() {
-		binName += ".exe"
-	}
+	binName := testArtifactFileName(base, cfg.Mode, spec)
 
 	if cfg.OutputPath != "" {
 		p := cfg.OutputPath
@@ -639,6 +639,50 @@ func resolveTestOutputPath(cfg build.Config, tgt *testTarget, spec *target.Spec,
 		return "", "", false, fmt.Errorf("dag: create temp test dir: %w", err)
 	}
 	return filepath.Join(tmpDir, binName), tmpDir, false, nil
+}
+
+func testBuildModeName(mode build.BuildMode) string {
+	switch mode {
+	case build.ModeCArchive:
+		return "c-archive"
+	case build.ModeCShared:
+		return "c-shared"
+	case build.ModePlugin:
+		return "plugin"
+	default:
+		return "exe"
+	}
+}
+
+func testArtifactFileName(base string, mode build.BuildMode, spec *target.Spec) string {
+	switch mode {
+	case build.ModeCArchive:
+		return "lib" + base + ".test.a"
+	case build.ModeCShared:
+		switch {
+		case spec != nil && spec.IsDarwin():
+			return "lib" + base + ".test.dylib"
+		case spec != nil && spec.IsWindows():
+			return "lib" + base + ".test.dll"
+		default:
+			return "lib" + base + ".test.so"
+		}
+	case build.ModePlugin:
+		switch {
+		case spec != nil && spec.IsDarwin():
+			return base + ".test.dylib"
+		case spec != nil && spec.IsWindows():
+			return base + ".test.dll"
+		default:
+			return base + ".test.so"
+		}
+	default:
+		name := base + ".test"
+		if spec != nil && spec.IsWindows() {
+			name += ".exe"
+		}
+		return name
+	}
 }
 
 func buildTestBinaryArgs(opts build.TestOptions) []string {

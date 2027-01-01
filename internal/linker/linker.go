@@ -149,6 +149,8 @@ type Plan struct {
 	// DirectArgs (0 when unset, e.g. on manually constructed Plan values).
 	outputArgPos             int
 	outputArgPrefix          string
+	ltoObjArgPos             int
+	ltoObjArgPrefix          string
 	nonGlobalStripListBody   string
 	nonGlobalStripListArgPos int
 	nonGlobalStripListPrefix string
@@ -481,14 +483,16 @@ func canonicalizeArgs(plan *Plan, args []string) []string {
 			}
 		}
 	}
-	// Canonicalize transient linker map output paths so different staging dirs
-	// share identical ConfigDigest values.
+	// Canonicalize transient linker map and Darwin LTO debug object paths so
+	// different staging dirs share identical ConfigDigest values.
 	for i := 0; i < len(out); i++ {
-		if out[i] == "-map" && i+1 < len(out) {
-			out[i+1] = "\x00map"
+		if (out[i] == "-map" || out[i] == "-object_path_lto") && i+1 < len(out) {
+			out[i+1] = "\x00" + out[i][1:]
 			i++
 		} else if strings.HasPrefix(out[i], "-Wl,-map,") {
 			out[i] = "-Wl,-map,\x00map"
+		} else if strings.HasPrefix(out[i], "-Wl,-object_path_lto,") {
+			out[i] = "-Wl,-object_path_lto,\x00object_path_lto"
 		}
 	}
 	return out
@@ -564,6 +568,11 @@ func LinkWithPlan(ctx context.Context, cfg Config, plan *Plan) (*Result, error) 
 	execDirect := slices.Clone(plan.DirectArgs)
 	if plan.outputArgPos > 0 && plan.outputArgPos <= len(execDirect) {
 		execDirect[plan.outputArgPos-1] = plan.outputArgPrefix + tmpOut
+	}
+	if plan.ltoObjArgPos > 0 && plan.ltoObjArgPos <= len(execDirect) {
+		ltoObjPath := outPath + ".lto.o"
+		_ = os.RemoveAll(ltoObjPath)
+		execDirect[plan.ltoObjArgPos-1] = plan.ltoObjArgPrefix + ltoObjPath
 	}
 	if plan.nonGlobalStripListBody != "" && plan.nonGlobalStripListArgPos > 0 && plan.nonGlobalStripListArgPos <= len(execDirect) {
 		stripListPath := filepath.Join(tmpDir, "non-global-strip.list")

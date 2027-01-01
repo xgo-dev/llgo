@@ -324,6 +324,8 @@ func validateExtraLDFlag(tok string) error {
 func isDisallowedLinkerArg(tok string) bool {
 	low := strings.ToLower(tok)
 	switch {
+	case tok == "-object_path_lto" || strings.HasPrefix(tok, "-object_path_lto="):
+		return false
 	case strings.HasPrefix(tok, "-o"):
 		return true
 	case tok == "--output", strings.HasPrefix(tok, "--output="):
